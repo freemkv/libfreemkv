@@ -987,3 +987,25 @@ fn contains_sc(data: &[u8], sc_type: u8) -> bool {
     data.windows(4)
         .any(|w| w[0] == 0x00 && w[1] == 0x00 && w[2] == 0x01 && w[3] == sc_type)
 }
+
+// An entry-point header opens a random-access point (SMPTE 421M §6.2) whether or not a
+// sequence header precedes it in the AU: the picture is a keyframe, carrying the active
+// sequence header then the entry point, so a seek there decodes.
+#[test]
+fn an_entry_point_without_a_sequence_header_is_a_self_contained_keyframe() {
+    let sh = [0x00, 0x00, 0x01, SC_SEQUENCE_HEADER, 0xC0, 0, 0, 0, 0, 0];
+    let ep = [0x00, 0x00, 0x01, SC_ENTRY_POINT, 0x40, 0x00];
+    let pic = |ptype: u8| vec![0x00, 0x00, 0x01, SC_FRAME, ptype];
+    let mut p = Vc1Parser::new();
+    let first = p.parse(&make_pes([&sh[..], &ep[..], &pic(0xC0)].concat(), Some(0)));
+    assert!(first[0].keyframe);
+    assert!(!p.parse(&make_pes(pic(0x00), Some(3_750)))[0].keyframe);
+
+    let f = p.parse(&make_pes([&ep[..], &pic(0xC0)].concat(), Some(7_500)));
+    assert_eq!(f.len(), 1);
+    assert!(
+        f[0].keyframe,
+        "an entry-point picture is a random-access point"
+    );
+    assert_eq!(f[0].data, [&sh[..], &ep[..], &pic(0xC0)].concat());
+}

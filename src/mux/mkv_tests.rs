@@ -5874,3 +5874,114 @@ fn cluster_sizes_are_unknown_until_finish_then_exact_and_seekable() {
         );
     }
 }
+
+// Issue #123. A VC-1 track is `V_MS/VFW/FOURCC`, whose block timestamps every player and
+// muxer reads as DTS (FFmpeg `ms_compat`, VLC `b_dts_only`, mkvmerge, GStreamer): the
+// blocks must rise in decode order, and the reader must rebuild the PTS from them.
+#[test]
+fn vc1_vfw_blocks_carry_decode_order_timestamps_and_read_back_their_pts() {
+    let seq = [0x00, 0x00, 0x01, 0x0F, 0xC0, 0, 0, 0, 0, 0];
+    let ep = [0x00, 0x00, 0x01, 0x0E, 0x40, 0x00];
+    let pic = |ptype: u8| vec![0x00, 0x00, 0x01, 0x0D, ptype];
+    let mut cp = vec![0u8; 40];
+    cp[16..20].copy_from_slice(b"WVC1");
+    cp.extend_from_slice(&seq);
+    cp.extend_from_slice(&ep);
+    let t = video_track_with_codec_private(Codec::Vc1, cp);
+    assert_eq!(t.codec_id, ebml::CODEC_VC1);
+
+    // Decode order I P B B P B B; display slots one frame (3 750 ticks) apart from 1 s.
+    let slots = [1i64, 4, 2, 3, 7, 5, 6];
+    let types = [0xC0u8, 0x00, 0x80, 0x80, 0x00, 0x80, 0x80];
+    let pts = |slot: i64| crate::mux::codec::pts_to_ns(90_000 + slot * 3_750);
+    let shared = Arc::new(Mutex::new(Cursor::new(Vec::new())));
+    // The fixture app stamp: not a freemkv release that wrote VC-1 PTS.
+    let mut muxer =
+        MkvMuxer::new_with_timing(SharedWriter(shared.clone()), &[t], &[], None, 0.0, &[]).unwrap();
+    for (i, (&slot, &ptype)) in slots.iter().zip(&types).enumerate() {
+        let data = if i == 0 {
+            [&seq[..], &ep[..], &pic(ptype)].concat()
+        } else {
+            pic(ptype)
+        };
+        muxer
+            .write_frame(0, pts(slot), i == 0, &data, None, None)
+            .unwrap();
+    }
+    muxer.finish().unwrap();
+    let data = shared.lock().unwrap().clone().into_inner();
+
+    let blocks: Vec<i64> = all_block_timestamps(&data).iter().map(|b| b.2).collect();
+    assert_eq!(blocks.len(), slots.len());
+    assert!(
+        blocks.windows(2).all(|w| w[0] < w[1]),
+        "VfW blocks rise in decode order: {blocks:?}"
+    );
+    // DTS: each B at its own PTS, each P one anchor back (h222 reorder depth 1).
+    let tick = |ns: i64| ns / 100_000;
+    for (i, want) in [(2usize, 2i64), (3, 3), (5, 5), (6, 6)] {
+        assert_eq!(
+            blocks[i] - blocks[1],
+            tick(pts(want)) - tick(pts(1)),
+            "block {i}"
+        );
+    }
+    assert_eq!(blocks[4] - blocks[1], tick(pts(4)) - tick(pts(1)));
+
+    let mut s = crate::mux::mkvstream::MkvStream::open(Cursor::new(data)).unwrap();
+    let mut back = Vec::new();
+    while let Some(f) = crate::pes::PesSource::read(&mut s).unwrap() {
+        back.push(f.pts);
+    }
+    assert_eq!(back.len(), slots.len());
+    for (i, &slot) in slots.iter().enumerate() {
+        let got = back[i] - back[0];
+        let want = pts(slot) - pts(slots[0]);
+        assert!(
+            (got - want).abs() <= 100_000,
+            "frame {i}: PTS {got} read back, {want} written"
+        );
+    }
+}
+
+// A VC-1 file from a freemkv release that stamped PTS reads back unchanged.
+#[test]
+fn vc1_from_a_freemkv_release_that_stamped_pts_reads_back_as_stamped() {
+    let mut cp = vec![0u8; 40];
+    cp[16..20].copy_from_slice(b"WVC1");
+    cp.extend_from_slice(&[0x00, 0x00, 0x01, 0x0F, 0xC0, 0, 0, 0, 0, 0]);
+    cp.extend_from_slice(&[0x00, 0x00, 0x01, 0x0E, 0x40, 0x00]);
+    let t = video_track_with_codec_private(Codec::Vc1, cp);
+    let shared = Arc::new(Mutex::new(Cursor::new(Vec::new())));
+    let mut muxer = MkvMuxer::new_with_app(
+        SharedWriter(shared.clone()),
+        &[t],
+        &[],
+        None,
+        0.0,
+        &[],
+        "freemkv 1.8.11 (g0000000)",
+    )
+    .unwrap();
+    // An I then a P: rebuilt, the I would take the P's block timestamp; a file of a
+    // release that stamped PTS hands every block's timestamp back as it is.
+    let pic = |ptype: u8| vec![0x00, 0x00, 0x01, 0x0D, ptype];
+    muxer
+        .write_frame(0, 0, true, &pic(0xC0), None, None)
+        .unwrap();
+    muxer
+        .write_frame(0, 41_666_667, false, &pic(0x00), None, None)
+        .unwrap();
+    muxer.finish().unwrap();
+    let data = shared.lock().unwrap().clone().into_inner();
+    let mut s = crate::mux::mkvstream::MkvStream::open(Cursor::new(data.clone())).unwrap();
+    let mut back = Vec::new();
+    while let Some(f) = crate::pes::PesSource::read(&mut s).unwrap() {
+        back.push(f.pts);
+    }
+    let blocks: Vec<i64> = all_block_timestamps(&data)
+        .iter()
+        .map(|b| b.2 * 100_000)
+        .collect();
+    assert_eq!(back, blocks, "legacy file: block timestamps are the PTS");
+}
