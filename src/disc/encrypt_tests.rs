@@ -721,7 +721,7 @@ fn matrix_and_route(d: &Disc, drive: &crate::drive::Drive) -> (Vec<bool>, Option
         .into_iter()
         .map(|(n, _)| n)
         .collect();
-    assert_eq!(names, ["freemkv", "LD", "AACS", "DVD"]);
+    assert_eq!(names, ["freemkv", "AACS", "DVD"]);
     let did: Vec<_> = d
         .unlocker_matrix(drive)
         .into_iter()
@@ -733,10 +733,7 @@ fn matrix_and_route(d: &Disc, drive: &crate::drive::Drive) -> (Vec<bool>, Option
 #[test]
 fn bus_route_firmware_unlocker_named_by_what_ran() {
     let ok = scan_cert_disc(0x10, true, Some(hs_with(true, None)), None);
-    for (name, did) in [
-        ("freemkv", [true, false, false, false]),
-        ("LD", [false, true, false, false]),
-    ] {
+    for (name, did) in [("freemkv", [true, false, false])] {
         let mut drive = crate::drive::Drive::from_transport_for_test(Box::new(NullScsi));
         drive.set_unlocker_name_for_test(name);
         let (matrix, route) = matrix_and_route(&ok, &drive);
@@ -754,7 +751,7 @@ fn bus_route_host_cert_on_a_stock_drive() {
     let drive = crate::drive::Drive::from_transport_for_test(Box::new(NullScsi));
     let ok = scan_cert_disc(0x10, true, Some(hs_with(false, Some([0x22; 16]))), None);
     let (matrix, route) = matrix_and_route(&ok, &drive);
-    assert_eq!(matrix, [false, false, true, false]);
+    assert_eq!(matrix, [false, true, false]);
     assert_eq!(route, Some(BusRoute::HostCert));
     assert_eq!(BusRoute::HostCert.name(), "AACS");
 }
@@ -765,7 +762,7 @@ fn bus_route_css_auth_for_a_dvd() {
     dvd.format = DiscFormat::Dvd;
     let mut drive = crate::drive::Drive::from_transport_for_test(Box::new(NullScsi));
     let (matrix, route) = matrix_and_route(&dvd, &drive);
-    assert_eq!(matrix, [false, false, false, true]);
+    assert_eq!(matrix, [false, false, true]);
     assert_eq!(route, Some(BusRoute::CssAuth));
     assert_eq!(BusRoute::CssAuth.name(), "DVD");
     // A firmware-unlocked drive still runs CSS auth; the firmware route is reported.
@@ -784,26 +781,23 @@ fn bus_route_none_when_nothing_did_work() {
     assert_eq!(route, None);
 }
 
-// Identity vs runtime: `claimed_by` answers from the DriveId via the unlock
-// crate's `claims`; `unlocked_by` only from what init recorded.
+// No unlocker claims drives by identity alone — detection is SCSI-based.
+// `unlocked_by` records what init found at runtime.
 #[test]
-fn claimed_by_is_the_identity_fact_and_unlocked_by_the_runtime_one() {
+fn no_drive_is_claimed_by_identity_and_unlocked_by_is_the_runtime_fact() {
     let mut drive = crate::drive::Drive::from_transport_for_test(Box::new(NullScsi));
     assert_eq!(drive.claimed_by(), None);
     assert!(!drive.has_profile());
     assert_eq!(drive.platform_name(), "Unknown");
-    let catalog = freemkv_unlock::ld::profiles().expect("bundled catalog parses");
-    let p = &catalog.mt1959_b[0].identity;
-    let id = &mut drive.drive_id;
-    id.vendor_id = p.vendor_id.clone();
-    id.product_id = p.product_id.clone();
-    id.product_revision = p.product_revision.clone();
-    id.vendor_specific = p.vendor_specific.clone();
-    id.firmware_date = p.firmware_date.clone();
-    assert_eq!(drive.claimed_by(), Some("LD"));
-    assert!(drive.has_profile());
+    drive.drive_id.vendor_id = "ASUS".into();
+    drive.drive_id.product_id = "BW-16D1HT".into();
+    assert_eq!(
+        drive.claimed_by(),
+        None,
+        "detection is SCSI-based, not identity"
+    );
+    assert!(!drive.has_profile());
     assert_eq!(drive.unlocked_by(), None, "claiming is not unlocking");
-    assert_eq!(drive.platform_name(), "LD");
     drive.set_unlocker_name_for_test("freemkv");
     assert_eq!(drive.unlocked_by(), Some("freemkv"));
     assert_eq!(drive.platform_name(), "freemkv", "what ran wins");

@@ -35,15 +35,13 @@ fn unlocker_names_are_derived_from_the_real_unlockers() {
         unlocker_routes(),
         vec![
             ("freemkv", BusRoute::Firmware("freemkv")),
-            ("LD", BusRoute::Firmware("LD")),
             ("AACS", BusRoute::HostCert),
             ("DVD", BusRoute::CssAuth),
         ],
         "the matrix is the firmware set then the disc set, in dispatch order"
     );
-    // Split point: the leading names are exactly the firmware set.
     let fw: Vec<&str> = firmware_unlockers().iter().map(|u| u.name()).collect();
-    assert_eq!(fw, vec!["freemkv", "LD"]);
+    assert_eq!(fw, vec!["freemkv"]);
 }
 
 // `is_drive_unlocker` classifies a matched unlocker name against the real
