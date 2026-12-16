@@ -67,6 +67,8 @@ pub(crate) mod stdio;
 pub(crate) mod timeline;
 pub(crate) mod ts;
 pub(crate) mod tsmux;
+// PTS of VC-1 read from a Matroska VfW-compatibility (decode-order) track.
+pub(crate) mod vfw_pts;
 // Per-picture video index (FVI model) consumed by fvi_sink; pure data,
 // serialization-independent.
 #[allow(dead_code)]

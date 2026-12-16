@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **VC-1 in MKV plays in sync at its full frame rate (freemkv#123).** Matroska stores VC-1 as `V_MS/VFW/FOURCC`, whose block timestamps FFmpeg, VLC, GStreamer and mkvmerge all read as decode timestamps. freemkv wrote presentation timestamps, which go backwards at every B-picture. Players then dropped and misplaced frames. VC-1 blocks now carry the decode timestamp, derived as the M2TS and `mpg://` outputs derive theirs. Reading an MKV rebuilds the presentation timestamp of a VC-1 track from those decode timestamps (MakeMKV and mkvmerge files included); a file written by freemkv 1.8.11 or earlier reads back as before.
+- **VC-1 entry points are keyframes.** A picture that opens an entry point is a random-access point (SMPTE 421M §6.2) even without a sequence header in front of it. It is now marked as a keyframe and carries the active sequence header and entry point, so seeking and resync land on it.
+
 ## [1.8.11] — 2026-11-21
 
 ### Changed

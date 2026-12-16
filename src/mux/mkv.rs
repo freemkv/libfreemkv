@@ -4,6 +4,7 @@
 //! Designed for streaming writes: clusters are written as data arrives,
 //! cues and seek head are finalized at the end.
 
+use super::decode_ts::DtsDeriver;
 use super::ebml;
 // Clip-boundary timeline-continuity corrector — shared verbatim with the
 // `demux://` sink.
@@ -15,6 +16,7 @@ use crate::disc::{
 // the fixtures below name the variants directly.
 #[cfg(test)]
 use crate::disc::Resolution;
+use std::collections::VecDeque;
 use std::io::{self, Seek, Write};
 
 // ── CICP colour codes (ITU-T H.273) ──────────────────────────────────────────
@@ -795,6 +797,18 @@ pub struct MkvMuxer<W: Write + Seek> {
     codec_private_reserves: TrackMap<u64>,
     /// Per MPEG-2 video track: the DefaultDuration measured from the kept frames.
     frame_rate_fixups: TrackMap<FrameRateFixup>,
+    /// Per track: the DTS deriver of a `V_MS/VFW/FOURCC` video track (VC-1), else `None`.
+    /// A VfW-compatibility track stores decode-order timestamps, the AVI convention:
+    /// FFmpeg (`matroskadec` `ms_compat`, `matroskaenc` `write_dts`), VLC (`b_dts_only`),
+    /// GStreamer and mkvmerge (`m_use_dts` for VC-1) all write and read DTS there. A PTS
+    /// in display order reads back as a DTS going backwards at every B-picture.
+    vfw_dts: Vec<Option<DtsDeriver>>,
+    /// Kept frames of every track, in arrival order, held while a VfW deriver's
+    /// start-up window waits for the unit that resolves it.
+    dts_hold: VecDeque<HeldBlock>,
+    dts_hold_bytes: usize,
+    /// Smallest and largest PTS (ns) in `dts_hold`.
+    dts_hold_span: Option<(i64, i64)>,
 }
 
 // Deferred DefaultDuration correction for an MPEG-2 video track: the header holds the
@@ -979,6 +993,28 @@ const CLUSTER_DURATION_TICKS: i64 = 2_000 * 1_000_000 / TIMESTAMP_SCALE_NS;
 // Maximum block-relative timestamp in the signed 16-bit SimpleBlock/Block field; a frame
 // outside this forces a new cluster so `as i16` never wraps.
 const MAX_BLOCK_REL: i64 = i16::MAX as i64;
+
+// Offset added to every 90 kHz PTS handed to a VfW deriver: the continuous timeline can
+// start near 0, where the deriver's below-zero clamp would bend the first DTS. One PTS
+// wrap keeps every value positive; it is removed again from the DTS returned.
+const VFW_DTS_BIAS_90K: i64 = 1 << 33;
+
+// Start-up hold cap for a VfW deriver's window, as the M2TS and mpg sinks use (design
+// §2.3 "1 s of IR timeline or 64 MiB"); past it the window resolves over what it holds.
+const DTS_HOLD_CAP_NS: i64 = 1_000_000_000;
+const DTS_HOLD_CAP_BYTES: usize = 64 * 1024 * 1024;
+
+/// A kept frame held while a VfW deriver's start-up window is open.
+struct HeldBlock {
+    track_idx: usize,
+    /// PTS on the continuous timeline (ns).
+    pts_ns: i64,
+    keyframe: bool,
+    data: Vec<u8>,
+    duration_ns: Option<u64>,
+    block_additional: Option<Vec<u8>>,
+    discard_padding_ns: i64,
+}
 
 /// Nanoseconds to timestamp ticks, at least 1 so a duration never truncates to 0.
 fn ns_to_ticks(ns: u64) -> u64 {
@@ -1534,6 +1570,16 @@ impl<W: Write + Seek> MkvMuxer<W> {
             opening_capture: None,
             codec_private_reserves,
             frame_rate_fixups,
+            vfw_dts: tracks
+                .iter()
+                .map(|t| {
+                    (t.track_type == ebml::TRACK_TYPE_VIDEO && t.codec_id == ebml::CODEC_VC1)
+                        .then(|| DtsDeriver::for_codec(Codec::Vc1, t.codec_private.as_deref()))
+                })
+                .collect(),
+            dts_hold: VecDeque::new(),
+            dts_hold_bytes: 0,
+            dts_hold_span: None,
         })
     }
 
@@ -1757,6 +1803,112 @@ impl<W: Write + Seek> MkvMuxer<W> {
             f.min_pts_ns = f.min_pts_ns.min(pts_ns);
             f.max_pts_ns = f.max_pts_ns.max(pts_ns);
         }
+
+        // A VfW-compatibility track is stamped with DTS: its deriver takes every kept
+        // frame in decode order, on the continuous timeline (so a clip join is one clock).
+        if let Some(d) = self.vfw_dts.get_mut(track_idx).and_then(Option::as_mut) {
+            d.push(super::codec::ns_to_ticks(pts_ns) + VFW_DTS_BIAS_90K, data);
+        }
+        if self.dts_hold.is_empty() && !self.vfw_dts_pending() {
+            return self.write_block(
+                track_idx,
+                pts_ns,
+                keyframe,
+                data,
+                duration_ns,
+                block_additional,
+                discard_padding_ns,
+            );
+        }
+        // A start-up window is open: hold every track's frames in arrival order until
+        // it resolves, so the replay keeps the interleave the source had.
+        self.hold_block(HeldBlock {
+            track_idx,
+            pts_ns,
+            keyframe,
+            data: data.to_vec(),
+            duration_ns,
+            block_additional: block_additional.map(<[u8]>::to_vec),
+            discard_padding_ns,
+        });
+        if self.dts_hold_over_cap() {
+            for d in self.vfw_dts.iter_mut().flatten() {
+                d.release_cap();
+            }
+        }
+        if self.vfw_dts_pending() {
+            return Ok(());
+        }
+        self.drain_dts_hold()
+    }
+
+    // Whether a VfW track's deriver still waits for the unit that resolves its window.
+    fn vfw_dts_pending(&self) -> bool {
+        self.vfw_dts.iter().flatten().any(DtsDeriver::pending)
+    }
+
+    fn hold_block(&mut self, held: HeldBlock) {
+        self.dts_hold_bytes += held.data.len();
+        let (lo, hi) = self.dts_hold_span.unwrap_or((held.pts_ns, held.pts_ns));
+        self.dts_hold_span = Some((lo.min(held.pts_ns), hi.max(held.pts_ns)));
+        self.dts_hold.push_back(held);
+    }
+
+    fn dts_hold_over_cap(&self) -> bool {
+        let span = self.dts_hold_span.map_or(0, |(lo, hi)| hi - lo);
+        span > DTS_HOLD_CAP_NS || self.dts_hold_bytes > DTS_HOLD_CAP_BYTES
+    }
+
+    // Replay the held frames through the block writer, in arrival order.
+    fn drain_dts_hold(&mut self) -> io::Result<()> {
+        self.dts_hold_bytes = 0;
+        self.dts_hold_span = None;
+        while let Some(h) = self.dts_hold.pop_front() {
+            self.write_block(
+                h.track_idx,
+                h.pts_ns,
+                h.keyframe,
+                &h.data,
+                h.duration_ns,
+                h.block_additional.as_deref(),
+                h.discard_padding_ns,
+            )?;
+        }
+        Ok(())
+    }
+
+    // The block timestamp (ns) of `track_idx`'s next frame at `pts_ns`: its DTS on a VfW
+    // track (the deriver's decision for the oldest frame not yet written), else its PTS.
+    // A frame whose DTS equals its PTS (`Some(None)`) keeps its exact PTS.
+    fn block_time_ns(&mut self, track_idx: usize, pts_ns: i64) -> i64 {
+        let Some(d) = self.vfw_dts.get_mut(track_idx).and_then(Option::as_mut) else {
+            return pts_ns;
+        };
+        let resolved = d.pop();
+        debug_assert!(
+            resolved.is_some(),
+            "a VfW frame is written only once its DTS is resolved"
+        );
+        match resolved.flatten() {
+            Some(dts) => super::codec::pts_to_ns(dts - VFW_DTS_BIAS_90K),
+            None => pts_ns,
+        }
+    }
+
+    // Write one kept frame's block. On a VfW track the block carries the frame's DTS.
+    #[allow(clippy::too_many_arguments)]
+    fn write_block(
+        &mut self,
+        track_idx: usize,
+        pts_ns: i64,
+        keyframe: bool,
+        data: &[u8],
+        duration_ns: Option<u64>,
+        block_additional: Option<&[u8]>,
+        discard_padding_ns: i64,
+    ) -> io::Result<()> {
+        let is_video = self.track_is_video.get(track_idx).copied().unwrap_or(false);
+        let pts_ns = self.block_time_ns(track_idx, pts_ns);
         let raw_ticks = pts_ns / TIMESTAMP_SCALE_NS;
 
         // Clusters normally open on a video keyframe so Cues resolve to a seekable
@@ -2052,6 +2204,12 @@ impl<W: Write + Seek> MkvMuxer<W> {
     }
 
     pub(crate) fn finish(mut self) -> io::Result<()> {
+        // End of input resolves a VfW start-up window still open (a title of one
+        // picture); its held frames go out before anything is finalized.
+        for d in self.vfw_dts.iter_mut().flatten() {
+            d.finish();
+        }
+        self.drain_dts_hold()?;
         // An MP2 track shorter than the tracker's look settles on its base count now.
         let pending: Vec<(usize, u64, u8, u8)> = self
             .channel_fixups

@@ -116,6 +116,43 @@ fn vc1_picture(frame_rbsp: &[u8], seq_header: Option<&[u8]>) -> Option<Vc1Pic> {
     })
 }
 
+/// The first sequence header BDU (`00 00 01 0F` up to the next start code) in `es`: a
+/// codec private's BITMAPINFOHEADER extra data, or an access unit.
+pub(crate) fn seq_header_in(es: &[u8]) -> Option<&[u8]> {
+    let mut i = 0;
+    while let Some(pos) = find_start_code(es, i) {
+        if es.get(pos + 3) == Some(&SC_SEQUENCE_HEADER) {
+            let end = find_start_code(es, pos + 4).unwrap_or(es.len());
+            return Some(&es[pos..end]);
+        }
+        i = pos + 4;
+    }
+    None
+}
+
+/// Whether access unit `au` codes a reference picture: `Some(true)` for I, P, skipped,
+/// and a field pair without a B field; `Some(false)` for B and BI, which nothing
+/// references (SMPTE 421M §7.1.1.4). A sequence header inside `au` replaces
+/// `seq_header` first. `None` without a frame BDU or an advanced-profile sequence header.
+pub(crate) fn au_is_reference(au: &[u8], seq_header: &mut Option<Vec<u8>>) -> Option<bool> {
+    let mut i = 0;
+    while let Some(pos) = find_start_code(au, i) {
+        match au.get(pos + 3) {
+            Some(&SC_SEQUENCE_HEADER) => {
+                let end = find_start_code(au, pos + 4).unwrap_or(au.len());
+                *seq_header = Some(au[pos..end].to_vec());
+            }
+            Some(&SC_FRAME) => {
+                let pic = vc1_picture(au.get(pos + 4..)?, seq_header.as_deref())?;
+                return Some(matches!(pic, Vc1Pic::Intra | Vc1Pic::Predicted));
+            }
+            _ => {}
+        }
+        i = pos + 4;
+    }
+    None
+}
+
 pub struct Vc1Parser {
     // First-seen seq_header + entry_point seed MKV codecPrivate. A redefined
     // body must be emitted IN-BAND at each occurrence, and at every keyframe
@@ -303,8 +340,10 @@ impl CodecParser for Vc1Parser {
             i = pos + 4;
         }
 
-        // Keyframe = this PES contains a sequence header (I-frame indicator in BD)
-        let keyframe = has_seq_header;
+        // Keyframe = a random-access point: an entry-point header opens one (SMPTE 421M
+        // §6.2), and a sequence header is always followed by one. The prefix below makes
+        // the keyframe self-contained (active sequence header, then entry point).
+        let keyframe = has_seq_header || has_entry_point;
 
         // Build the in-band prefix in canonical SMPTE 421M order — seq_header
         // (0x0F) then entry_point (0x0E) — using each header's redefined body if

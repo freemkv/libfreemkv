@@ -1009,3 +1009,36 @@ fn an_entry_point_without_a_sequence_header_is_a_self_contained_keyframe() {
     );
     assert_eq!(f[0].data, [&sh[..], &ep[..], &pic(0xC0)].concat());
 }
+
+// B and BI pictures are never referenced; I, P and skipped pictures are anchors. The
+// sequence header inside the AU decides how the picture header is read.
+#[test]
+fn au_is_reference_tells_anchors_from_b_pictures() {
+    let prog = [0x00, 0x00, 0x01, SC_SEQUENCE_HEADER, 0xC0, 0, 0, 0, 0, 0];
+    let int = [0x00, 0x00, 0x01, SC_SEQUENCE_HEADER, 0xC0, 0, 0, 0, 0, 0x40];
+    let pic = |b: u8| vec![0x00, 0x00, 0x01, SC_FRAME, b];
+    let mut seq = None;
+    assert_eq!(
+        au_is_reference(&pic(0xC0), &mut seq),
+        None,
+        "no sequence header yet"
+    );
+    assert_eq!(
+        au_is_reference(&[&prog[..], &pic(0xC0)].concat(), &mut seq),
+        Some(true)
+    );
+    assert_eq!(au_is_reference(&pic(0x00), &mut seq), Some(true), "P");
+    assert_eq!(au_is_reference(&pic(0xF0), &mut seq), Some(true), "skipped");
+    assert_eq!(au_is_reference(&pic(0x80), &mut seq), Some(false), "B");
+    assert_eq!(au_is_reference(&pic(0xE0), &mut seq), Some(false), "BI");
+    // Interlaced: FCM 11 + FPTYPE 100 is a B/B field pair; 011 a P/P pair.
+    assert_eq!(
+        au_is_reference(&[&int[..], &pic(0b1110_0000)].concat(), &mut seq),
+        Some(false)
+    );
+    assert_eq!(au_is_reference(&pic(0b1101_1000), &mut seq), Some(true));
+    assert_eq!(
+        seq_header_in(&[&[0u8; 41][..], &int[..]].concat()),
+        Some(&int[..])
+    );
+}

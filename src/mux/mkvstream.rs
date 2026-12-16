@@ -308,6 +308,46 @@ struct ReadState {
     additions_dropped: u64,
     /// Cumulative `BlockAdditional` payload bytes dropped on read-back.
     additions_dropped_bytes: u64,
+    /// PTS rebuild for VC-1 VfW-compatibility tracks, whose block timestamps are
+    /// decode-order (see `vfw_pts`); `None` when the file has none, or was written by a
+    /// freemkv that stamped VC-1 blocks with PTS.
+    vfw_pts: Option<super::vfw_pts::VfwPts>,
+}
+
+// The last freemkv release that stamped VC-1 (`V_MS/VFW/FOURCC`) blocks with PTS; later
+// releases stamp DTS, as every other VfW writer does.
+const LAST_PTS_STAMPED_VFW: (u32, u32, u32) = (1, 8, 11);
+
+// The PTS rebuild for `title`'s VC-1 VfW tracks, unless the file is a freemkv one whose
+// VC-1 blocks already carry PTS (a release up to `LAST_PTS_STAMPED_VFW`, or the bare
+// `"freemkv"` app string of older builds).
+fn vfw_pts_for(
+    title: &DiscTitle,
+    codec_privates: &[(u16, Vec<u8>)],
+    tracks: &TrackTable,
+    probe: &MkvProbe,
+) -> Option<super::vfw_pts::VfwPts> {
+    let apps = [probe.muxing_app.as_deref(), probe.writing_app.as_deref()];
+    let pts_stamped = apps.into_iter().flatten().any(|app| {
+        app.trim() == "freemkv"
+            || parse_freemkv_version(app).is_some_and(|v| v <= LAST_PTS_STAMPED_VFW)
+    });
+    if pts_stamped {
+        return None;
+    }
+    let vc1 = title.streams.iter().enumerate().filter_map(|(idx, s)| {
+        matches!(s, crate::disc::Stream::Video(v) if v.codec == crate::disc::Codec::Vc1).then(
+            || {
+                let num = tracks.num_of(idx);
+                let cp = codec_privates
+                    .iter()
+                    .find(|(n, _)| Some(*n) == num)
+                    .map(|(_, cp)| cp.clone());
+                (idx, cp)
+            },
+        )
+    });
+    super::vfw_pts::VfwPts::new(vc1)
 }
 
 impl ReadState {
@@ -959,8 +999,9 @@ impl MkvStream {
             codec_privates,
             ts_scale_ns,
             tracks,
-            probe: _,
+            probe,
         } = parse_mkv_header(&mut reader, true)?;
+        let vfw_pts = vfw_pts_for(&disc_title, &codec_privates, &tracks, &probe);
         let mut stream = Self {
             disc_title,
             mvc: None,
@@ -975,6 +1016,7 @@ impl MkvStream {
                 pending: std::collections::VecDeque::new(),
                 additions_dropped: 0,
                 additions_dropped_bytes: 0,
+                vfw_pts,
             })),
         };
         stream.resolve_pcm_depths()?;
@@ -1407,9 +1449,38 @@ impl MkvStream {
     }
 }
 
+impl MkvStream {
+    fn vfw_pts(&mut self) -> Option<&mut super::vfw_pts::VfwPts> {
+        match &mut self.mode {
+            Mode::Read(rs) => rs.vfw_pts.as_mut(),
+            Mode::Write(_) => None,
+        }
+    }
+}
+
 impl crate::pes::PesSource for MkvStream {
     fn read(&mut self) -> io::Result<Option<crate::pes::PesFrame>> {
-        self.read_parsed()
+        if self.vfw_pts().is_none() {
+            return self.read_parsed();
+        }
+        // A VC-1 VfW track's blocks are decode-ordered: frames leave once their PTS is
+        // rebuilt, every track in read order.
+        loop {
+            if let Some(frame) = self.vfw_pts().and_then(super::vfw_pts::VfwPts::pop) {
+                return Ok(Some(frame));
+            }
+            let next = self.read_parsed()?;
+            let Some(v) = self.vfw_pts() else {
+                return Ok(next);
+            };
+            match next {
+                Some(frame) => v.push(frame),
+                None => {
+                    v.finish();
+                    return Ok(v.pop());
+                }
+            }
+        }
     }
 
     fn info(&self) -> &crate::disc::DiscTitle {
