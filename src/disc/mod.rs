@@ -3336,11 +3336,13 @@ impl Disc {
         let mut max_ch = 0u8;
         let mut count = 0usize;
         for s in &t.streams {
-            if let Stream::Audio(a) = s {
+            if let Stream::Audio(a) = s
+                && !a.secondary
+            {
                 count += 1;
                 if matches!(
                     a.codec,
-                    Codec::TrueHd | Codec::DtsHdMa | Codec::DtsHdHr | Codec::Lpcm | Codec::Flac
+                    Codec::TrueHd | Codec::DtsHdMa | Codec::Lpcm | Codec::Flac
                 ) {
                     lossless = 1;
                 }

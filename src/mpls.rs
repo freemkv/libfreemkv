@@ -16,8 +16,11 @@ pub(crate) struct Playlist {
     pub version: String,
     /// Play items in playback order
     pub play_items: Vec<PlayItem>,
-    /// Streams from the first play item's STN table
+    /// Streams from the primary (longest populated) play item's STN table,
+    /// unioned with any additional streams present in other play items.
     pub streams: Vec<StreamEntry>,
+    /// Index in `play_items` whose STN table supplied the primary stream list.
+    pub primary_play_item: usize,
     /// Playlist marks (chapter points, etc.)
     pub marks: Vec<PlaylistMark>,
     /// AppInfoPlayList PlayList_playback_type (byte 45): 1 sequential, 2 random,
@@ -105,10 +108,9 @@ pub struct StreamEntry {
 /// [`Error::MplsParse`] on a malformed header, or when truncation leaves no play item;
 /// a truncated item list keeps the items before the damage (warned, `truncated`).
 ///
-/// Note: [`Playlist::streams`] is extracted ONLY from the first play
-/// item's STN table. Multi-item playlists whose later items carry a
-/// different codec/track set are not fully represented by `streams`;
-/// callers selecting tracks for mux should account for this.
+/// [`Playlist::streams`] uses the longest PlayItem with a non-empty STN table as
+/// primary (so a short intro bumper never hides feature tracks) and unions any
+/// additional `(stream_type, pid)` entries from other PlayItems.
 pub fn parse(data: &[u8]) -> Result<Playlist> {
     if data.len() < 40 {
         return Err(Error::MplsParse);
@@ -137,7 +139,7 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
     // so a truncated/fuzz input can't force a large reservation that the
     // bounds-checked loop never fills. 256 covers any realistic playlist.
     let mut play_items = Vec::with_capacity(num_play_items.min(256));
-    let mut streams = Vec::new();
+    let mut item_stns: Vec<(usize, u32, Vec<StreamEntry>)> = Vec::new();
     let mut pos = 10;
     let mut truncated = false;
     let mut dropped = false;
@@ -185,125 +187,14 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
         } else {
             32
         };
+        let pi_index = play_items.len();
         // `>=`: the 16-byte STN header spans item[stn_offset..stn_offset+16], so a
         // stream-less STN table ending exactly at the item boundary is still read.
-        if item_idx == 0 && item.len() >= stn_offset + 16 {
-            // STN header: length(2) + reserved(2) + counts(8) + reserved(4) = 16 bytes
-            let n_video = item[stn_offset + 4] as usize;
-            let n_audio = item[stn_offset + 5] as usize;
-            let n_pg = item[stn_offset + 6] as usize;
-            let n_ig = item[stn_offset + 7] as usize;
-            let n_sec_audio = item[stn_offset + 8] as usize;
-            let n_sec_video = item[stn_offset + 9] as usize;
-            let n_pip_pg = item[stn_offset + 10] as usize;
-            let n_dv = item[stn_offset + 11] as usize;
-
-            let mut spos = stn_offset + 16;
-
-            // Primary video
-            for _ in 0..n_video {
-                if let Some((entry, next)) = parse_stream_entry(item, spos, STREAM_CATEGORY_VIDEO) {
-                    streams.push(entry);
-                    spos = next;
-                } else {
-                    stn_entry_unreadable("primary video");
-                    break;
-                }
-            }
-            // Primary audio
-            for _ in 0..n_audio {
-                if let Some((entry, next)) = parse_stream_entry(item, spos, STREAM_CATEGORY_AUDIO) {
-                    streams.push(entry);
-                    spos = next;
-                } else {
-                    stn_entry_unreadable("primary audio");
-                    break;
-                }
-            }
-            // PG/TextST then PiP PG in one loop, before IG, no ref block (libbluray
-            // _parse_stn, reverse-engineered player layout).
-            for i in 0..n_pg + n_pip_pg {
-                if let Some((mut entry, next)) =
-                    parse_stream_entry(item, spos, STREAM_CATEGORY_PG_SUBTITLE)
-                {
-                    entry.secondary = i >= n_pg;
-                    streams.push(entry);
-                    spos = next;
-                } else {
-                    stn_entry_unreadable("PG subtitle");
-                    break;
-                }
-            }
-            // IG (skip but advance)
-            for _ in 0..n_ig {
-                if let Some((_, next)) = parse_stream_entry(item, spos, STREAM_CATEGORY_IG) {
-                    spos = next;
-                } else {
-                    stn_entry_unreadable("IG");
-                    break;
-                }
-            }
-            // Secondary audio
-            for _ in 0..n_sec_audio {
-                if let Some((mut entry, next)) =
-                    parse_stream_entry(item, spos, STREAM_CATEGORY_AUDIO)
-                {
-                    entry.stream_type = STREAM_CATEGORY_SECONDARY_AUDIO;
-                    entry.secondary = true;
-                    streams.push(entry);
-                    // Skip extra ref bytes: num_refs(1) + reserved(1) + refs + padding
-                    if next < item.len() {
-                        let n_refs = item[next] as usize;
-                        spos = next + 2 + n_refs + (n_refs % 2);
-                    } else {
-                        spos = next;
-                    }
-                } else {
-                    stn_entry_unreadable("secondary audio");
-                    break;
-                }
-            }
-            // Secondary video (PiP)
-            for _ in 0..n_sec_video {
-                if let Some((mut entry, next)) =
-                    parse_stream_entry(item, spos, STREAM_CATEGORY_VIDEO)
-                {
-                    entry.stream_type = STREAM_CATEGORY_SECONDARY_VIDEO;
-                    entry.secondary = true;
-                    streams.push(entry);
-                    // Skip extra ref bytes (audio refs + PG refs). `next < item.len()`
-                    // matches the sibling secondary blocks; the inner
-                    // `after_arefs < item.len()` re-guards the second read near the end.
-                    if next < item.len() {
-                        let n_arefs = item[next] as usize;
-                        let after_arefs = next + 2 + n_arefs + (n_arefs % 2);
-                        if after_arefs < item.len() {
-                            let n_prefs = item[after_arefs] as usize;
-                            spos = after_arefs + 2 + n_prefs + (n_prefs % 2);
-                        } else {
-                            spos = after_arefs;
-                        }
-                    } else {
-                        spos = next;
-                    }
-                } else {
-                    stn_entry_unreadable("secondary video");
-                    break;
-                }
-            }
-            // Dolby Vision enhancement layer
-            for _ in 0..n_dv {
-                if let Some((mut entry, next)) =
-                    parse_stream_entry(item, spos, STREAM_CATEGORY_VIDEO)
-                {
-                    entry.stream_type = STREAM_CATEGORY_DV_EL;
-                    entry.secondary = true;
-                    streams.push(entry);
-                    spos = next;
-                } else {
-                    stn_entry_unreadable("Dolby Vision enhancement layer");
-                    break;
-                }
+        if item.len() >= stn_offset + 16 {
+            let dur = out_time.saturating_sub(in_time);
+            let parsed = parse_stn_table(item, stn_offset);
+            if !parsed.is_empty() {
+                item_stns.push((pi_index, dur, parsed));
             }
         }
 
@@ -316,6 +207,8 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
 
         pos += 2 + item_length;
     }
+
+    let (streams, primary_play_item) = merge_play_item_stns(item_stns);
 
     if truncated {
         if play_items.is_empty() {
@@ -361,6 +254,7 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
         version,
         play_items,
         streams,
+        primary_play_item,
         marks,
         playback_type,
         truncated: truncated || dropped,
@@ -376,7 +270,172 @@ fn stn_entry_unreadable(kind: &str) {
     );
 }
 
+// Parse one PlayItem's STN table starting at `stn_offset`.
+fn parse_stn_table(item: &[u8], stn_offset: usize) -> Vec<StreamEntry> {
+    let mut streams = Vec::new();
+    // STN header: length(2) + reserved(2) + counts(8) + reserved(4) = 16 bytes
+    let n_video = item[stn_offset + 4] as usize;
+    let n_audio = item[stn_offset + 5] as usize;
+    let n_pg = item[stn_offset + 6] as usize;
+    let n_ig = item[stn_offset + 7] as usize;
+    let n_sec_audio = item[stn_offset + 8] as usize;
+    let n_sec_video = item[stn_offset + 9] as usize;
+    let n_pip_pg = item[stn_offset + 10] as usize;
+    let n_dv = item[stn_offset + 11] as usize;
+
+    let mut spos = stn_offset + 16;
+
+    for _ in 0..n_video {
+        if let Some((entry, next)) = parse_stream_entry(item, spos, STREAM_CATEGORY_VIDEO) {
+            streams.push(entry);
+            spos = next;
+        } else {
+            stn_entry_unreadable("primary video");
+            return streams;
+        }
+    }
+    for _ in 0..n_audio {
+        if let Some((entry, next)) = parse_stream_entry(item, spos, STREAM_CATEGORY_AUDIO) {
+            streams.push(entry);
+            spos = next;
+        } else {
+            stn_entry_unreadable("primary audio");
+            return streams;
+        }
+    }
+    // PG/TextST then PiP PG in one loop, before IG, no ref block.
+    for i in 0..n_pg + n_pip_pg {
+        if let Some((mut entry, next)) = parse_stream_entry(item, spos, STREAM_CATEGORY_PG_SUBTITLE)
+        {
+            entry.secondary = i >= n_pg;
+            streams.push(entry);
+            spos = next;
+        } else {
+            stn_entry_unreadable("PG subtitle");
+            return streams;
+        }
+    }
+    for _ in 0..n_ig {
+        if let Some((_, next)) = parse_stream_entry(item, spos, STREAM_CATEGORY_IG) {
+            spos = next;
+        } else {
+            stn_entry_unreadable("IG");
+            return streams;
+        }
+    }
+    for _ in 0..n_sec_audio {
+        if let Some((mut entry, next)) = parse_stream_entry(item, spos, STREAM_CATEGORY_AUDIO) {
+            entry.stream_type = STREAM_CATEGORY_SECONDARY_AUDIO;
+            entry.secondary = true;
+            streams.push(entry);
+            if next < item.len() {
+                let n_refs = item[next] as usize;
+                spos = next + 2 + n_refs + (n_refs % 2);
+            } else {
+                spos = next;
+            }
+        } else {
+            stn_entry_unreadable("secondary audio");
+            return streams;
+        }
+    }
+    for _ in 0..n_sec_video {
+        if let Some((mut entry, next)) = parse_stream_entry(item, spos, STREAM_CATEGORY_VIDEO) {
+            entry.stream_type = STREAM_CATEGORY_SECONDARY_VIDEO;
+            entry.secondary = true;
+            streams.push(entry);
+            if next < item.len() {
+                let n_arefs = item[next] as usize;
+                let after_arefs = next + 2 + n_arefs + (n_arefs % 2);
+                if after_arefs < item.len() {
+                    let n_prefs = item[after_arefs] as usize;
+                    spos = after_arefs + 2 + n_prefs + (n_prefs % 2);
+                } else {
+                    spos = after_arefs;
+                }
+            } else {
+                spos = next;
+            }
+        } else {
+            stn_entry_unreadable("secondary video");
+            return streams;
+        }
+    }
+    for _ in 0..n_dv {
+        if let Some((mut entry, next)) = parse_stream_entry(item, spos, STREAM_CATEGORY_VIDEO) {
+            entry.stream_type = STREAM_CATEGORY_DV_EL;
+            entry.secondary = true;
+            streams.push(entry);
+            spos = next;
+        } else {
+            stn_entry_unreadable("Dolby Vision enhancement layer");
+            return streams;
+        }
+    }
+    streams
+}
+
+fn is_usable_feature_entry(e: &StreamEntry) -> bool {
+    e.coding_type != 0
+        && e.pid != 0
+        && !(e.stream_type == STREAM_CATEGORY_PG_SUBTITLE && e.secondary)
+}
+
+// Primary STN comes from the longest PlayItem with usable streams, unioned by PID
+// with other PlayItems (never adding a second primary video or duplicate PIDs).
+fn merge_play_item_stns(
+    mut item_stns: Vec<(usize, u32, Vec<StreamEntry>)>,
+) -> (Vec<StreamEntry>, usize) {
+    if item_stns.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let best_idx = item_stns
+        .iter()
+        .enumerate()
+        .max_by_key(|(idx, (_, dur, entries))| {
+            let usable = entries.iter().any(is_usable_feature_entry);
+            (usable, *dur, std::cmp::Reverse(*idx))
+        })
+        .map_or(0, |(idx, _)| idx);
+    let primary_play_item = item_stns[best_idx].0;
+    let mut out = std::mem::take(&mut item_stns[best_idx].2);
+
+    for (_, _, entries) in item_stns {
+        for entry in entries {
+            if entry.coding_type == 0 || entry.pid == 0 {
+                continue;
+            }
+            if entry.stream_type == STREAM_CATEGORY_VIDEO
+                && out.iter().any(|e| {
+                    e.stream_type == STREAM_CATEGORY_VIDEO && e.coding_type != 0 && e.pid != 0
+                })
+            {
+                continue;
+            }
+            if let Some(pos) = out.iter().position(|e| e.pid == entry.pid) {
+                let old_unusable = out[pos].coding_type == 0
+                    || (out[pos].stream_type == STREAM_CATEGORY_PG_SUBTITLE && out[pos].secondary);
+                let new_is_pip_pg =
+                    entry.stream_type == STREAM_CATEGORY_PG_SUBTITLE && entry.secondary;
+                if old_unusable && !new_is_pip_pg {
+                    out[pos] = entry;
+                }
+                continue;
+            }
+            out.push(entry);
+        }
+    }
+    (out, primary_play_item)
+}
+
 impl Playlist {
+    /// Clip ID of the play item whose STN table supplied the primary stream list.
+    pub fn primary_clip_id(&self) -> Option<&str> {
+        self.play_items
+            .get(self.primary_play_item)
+            .or_else(|| self.play_items.first())
+            .map(|pi| pi.clip_id.as_str())
+    }
     /// The items play once each, in order, with none missing.
     pub fn plays_in_order(&self) -> bool {
         self.playback_type == Some(1) && !self.truncated
@@ -484,7 +543,7 @@ fn parse_stream_entry(item: &[u8], pos: usize, stream_type: u8) -> Option<(Strea
             // Exception: PG/IG in an audio slot uses PG layout: coding_type(1) + language(3)
             if coding_type == c::PG || coding_type == c::IG {
                 if sa.len() >= 4 {
-                    language = String::from_utf8_lossy(&sa[1..4]).to_string();
+                    language = decode_bd_lang(&sa[1..4]);
                 }
             } else {
                 if sa.len() >= 2 {
@@ -492,7 +551,7 @@ fn parse_stream_entry(item: &[u8], pos: usize, stream_type: u8) -> Option<(Strea
                     audio_rate = sa[1] & 0x0F;
                 }
                 if sa.len() >= 5 {
-                    language = String::from_utf8_lossy(&sa[2..5]).to_string();
+                    language = decode_bd_lang(&sa[2..5]);
                 }
             }
         }
@@ -506,7 +565,7 @@ fn parse_stream_entry(item: &[u8], pos: usize, stream_type: u8) -> Option<(Strea
                 1
             };
             if let Some(lang) = sa.get(lang_at..lang_at + 3) {
-                language = String::from_utf8_lossy(lang).to_string();
+                language = decode_bd_lang(lang);
             }
         }
         _ => {}
@@ -529,6 +588,24 @@ fn parse_stream_entry(item: &[u8], pos: usize, stream_type: u8) -> Option<(Strea
         },
         sa_end,
     ))
+}
+
+// Decode a 3-byte BD-ROM ISO 639-2 language field; NUL/blank/non-letter bytes become empty.
+pub(crate) fn decode_bd_lang(raw: &[u8]) -> String {
+    let trimmed = raw
+        .iter()
+        .copied()
+        .skip_while(|&b| b == 0 || b.is_ascii_whitespace())
+        .collect::<Vec<u8>>();
+    let end = trimmed
+        .iter()
+        .rposition(|&b| b != 0 && !b.is_ascii_whitespace())
+        .map_or(0, |i| i + 1);
+    let clean = &trimmed[..end];
+    if clean.is_empty() || !clean.iter().all(|b| b.is_ascii_alphabetic()) {
+        return String::new();
+    }
+    String::from_utf8_lossy(clean).into_owned()
 }
 
 #[cfg(test)]

@@ -125,16 +125,16 @@ fn parse_program_info(data: &[u8]) -> Vec<ClpiStream> {
                 // and secondary audio (AC-3+ secondary, DTS-HD secondary)
                 c::LPCM..=c::DTS_HD_MA | c::AC3_PLUS_SECONDARY | c::DTS_HD_SECONDARY => {
                     if sci.len() >= 5 {
-                        language = String::from_utf8_lossy(&sci[2..5]).to_string();
+                        language = crate::mpls::decode_bd_lang(&sci[2..5]);
                     }
                 }
                 // TextST: coding_type + character_code + 3-byte language
                 c::TEXT_SUBTITLE if sci.len() >= 5 => {
-                    language = String::from_utf8_lossy(&sci[2..5]).to_string();
+                    language = crate::mpls::decode_bd_lang(&sci[2..5]);
                 }
                 // PG, IG: coding_type + 3-byte language [+ char_code for PG]
                 c::PG | c::IG if sci.len() >= 4 => {
-                    language = String::from_utf8_lossy(&sci[1..4]).to_string();
+                    language = crate::mpls::decode_bd_lang(&sci[1..4]);
                 }
                 _ => {}
             }

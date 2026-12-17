@@ -394,8 +394,8 @@ impl Disc {
             .streams
             .iter()
             .filter_map(|s| {
-                // Skip empty/padding entries (coding_type 0x00)
-                if s.coding_type == 0 {
+                // Skip empty/padding entries (coding_type 0x00) and unassigned PID 0.
+                if s.coding_type == 0 || s.pid == 0 {
                     return None;
                 }
                 let codec = Codec::from_coding_type(s.coding_type);
@@ -432,9 +432,10 @@ impl Disc {
                         measured_cicp: None,
                     })),
                     2 | 5 => {
-                        // Guard: if coding_type is the PGS subtitle codec (0x90), this
-                        // is a misaligned stream -- treat as subtitle, not audio
-                        if matches!(codec, Codec::Pgs) {
+                        // Guard: misaligned PG (0x90) is a subtitle; misaligned IG (0x91) is skipped.
+                        if s.coding_type == crate::consts::coding_type::IG {
+                            None
+                        } else if matches!(codec, Codec::Pgs) {
                             Some(Stream::Subtitle(SubtitleStream {
                                 pid: s.pid,
                                 codec,

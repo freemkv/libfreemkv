@@ -265,11 +265,77 @@ pub(crate) fn subpicture_stream_id(ctl: u32, aspect: DvdAspect) -> Option<u8> {
         return None;
     }
     let shift = match aspect {
-        DvdAspect::R4x3 => 24, // vm_get_subp_stream "/* 4:3 */": "subp_control[subpN] >> 24) & 0x1f"
-        DvdAspect::R16x9 => 16, // "mode == 0 - widescreen": "subp_control[subpN] >> 16) & 0x1f"
+        DvdAspect::R4x3 => 24, // vm_get_subp_stream "/* 4:3 */": "subp_control[subpN] >> 24"
+        DvdAspect::R16x9 => 16, // "mode == 0 - widescreen": "subp_control[subpN] >> 16"
     };
     // VLC ps.h: "( i_id&0xe0 ) == 0x20 ) /* 0x20 -> 0x3f */" is the subpicture sub-stream.
     Some(0x20 | ((ctl >> shift) & 0x1F) as u8)
+}
+
+/// Resolve on-wire VobSub sub-stream ids (`0x20..=0x3F`) for all logical subtitle entries
+/// of one PGC. 4:3 uses the 4:3 field; 16:9 uses the `wide` field when populated, falling
+/// back to letterbox/pan-scan/4:3 without breaking duplicate-`ctl` dedup or stealing a
+/// later stream's declared `wide` id.
+pub(crate) fn resolve_subpicture_ids(ctls: &[u32], aspect: DvdAspect) -> Vec<Option<u8>> {
+    if aspect == DvdAspect::R4x3 {
+        return ctls
+            .iter()
+            .map(|&ctl| subpicture_stream_id(ctl, aspect))
+            .collect();
+    }
+
+    let field = |ctl: u32, shift: u32| ((ctl >> shift) & 0x1F) as u8;
+    let present = |ctl: u32| ctl & 0x8000_0000 != 0;
+
+    // Case 1: authoring left `wide == 0` on every present entry; pick the first alternate
+    // field (`letterbox`, `pan_scan`, `4:3`) that carries non-zero ids and apply uniformly.
+    let any_nonzero_wide = ctls.iter().any(|&ctl| present(ctl) && field(ctl, 16) != 0);
+    if !any_nonzero_wide {
+        let alt_shift = [8u32, 0, 24]
+            .into_iter()
+            .find(|&sh| ctls.iter().any(|&ctl| present(ctl) && field(ctl, sh) != 0));
+        let shift = alt_shift.unwrap_or(16);
+        return ctls
+            .iter()
+            .map(|&ctl| present(ctl).then(|| 0x20 | field(ctl, shift)))
+            .collect();
+    }
+
+    // Case 2: normal 16:9 PGC with declared `wide` ids. Reserve all declared `wide` bits
+    // so no fallback can steal a later stream's real `wide` id, and keep duplicate `ctl`s
+    // identical so `dvd.rs` still deduplicates them.
+    let mut reserved_wide: u32 = 0;
+    for &ctl in ctls {
+        if present(ctl) {
+            reserved_wide |= 1u32 << field(ctl, 16);
+        }
+    }
+    let mut claimed: u32 = 0;
+    let mut seen_ctls: Vec<u32> = Vec::new();
+    let mut out = Vec::with_capacity(ctls.len());
+    for &ctl in ctls {
+        if !present(ctl) {
+            out.push(None);
+            continue;
+        }
+        let wide = field(ctl, 16);
+        let duplicate_ctl = seen_ctls.contains(&ctl);
+        if !duplicate_ctl {
+            seen_ctls.push(ctl);
+        }
+        let chosen = if wide == 0 && !duplicate_ctl && (claimed & 1) != 0 {
+            [8u32, 0, 24]
+                .into_iter()
+                .map(|sh| field(ctl, sh))
+                .find(|&n| n != 0 && ((reserved_wide | claimed) & (1u32 << n)) == 0)
+                .unwrap_or(0)
+        } else {
+            wide
+        };
+        claimed |= 1u32 << chosen;
+        out.push(Some(0x20 | chosen));
+    }
+    out
 }
 
 /// DVD subtitle stream attributes.

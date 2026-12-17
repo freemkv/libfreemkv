@@ -102,7 +102,7 @@ fn add_playlist_labels(
     labels: &mut Vec<StreamLabel>,
     seen: &mut HashSet<super::StreamId>,
 ) {
-    let clip0 = playlist.play_items.first().map(|pi| pi.clip_id.as_str());
+    let clip0 = playlist.primary_clip_id();
     add_stream_labels(clip0, &playlist.streams, labels, seen);
 }
 
@@ -160,7 +160,7 @@ pub(crate) fn stash_playlist(name: &str, playlist: crate::mpls::Playlist) {
             return;
         }
         stash.entries += n;
-        let clip0 = playlist.play_items.into_iter().next().map(|pi| pi.clip_id);
+        let clip0 = playlist.primary_clip_id().map(str::to_string);
         let streams = playlist.streams;
         stash
             .by_name
@@ -241,10 +241,11 @@ fn add_stream_labels(
 // disc::bluray's stream list.
 fn label_type_for(entry: &crate::mpls::StreamEntry) -> Option<StreamLabelType> {
     use crate::consts::coding_type as c;
-    if entry.coding_type == 0 {
+    if entry.coding_type == 0 || entry.pid == 0 {
         return None;
     }
     match entry.stream_type {
+        2 | 5 if entry.coding_type == c::IG => None,
         2 | 5 if entry.coding_type == c::PG => Some(StreamLabelType::Subtitle),
         2 | 5 => Some(StreamLabelType::Audio),
         // PiP PG is the secondary-video overlay, not a stream of the title.

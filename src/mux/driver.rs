@@ -62,6 +62,9 @@ pub struct MuxOptions {
     /// 0-based index of the title to mux in the source's layout (a container source has
     /// one title, 0). Out of range is [`Error::MuxTrackRange`].
     pub title_index: usize,
+    /// Optional ISO 639 language code (`"deu"`, `"de"`, `"ger"`, etc.) to mark as the
+    /// default output audio track (`FlagDefault=1` in MKV). `None` keeps the disc's default.
+    pub default_audio_language: Option<String>,
 }
 
 /// The result of a [`mux_with_keys`] run.
@@ -176,7 +179,14 @@ fn mux_routed(
     if let Some(n) = &name {
         info.playlist = n.clone();
     }
-    drive_mux(stream, dest_url, ctx, name.as_deref(), Some(&info))
+    drive_mux_with(
+        stream,
+        dest_url,
+        ctx,
+        name.as_deref(),
+        Some(&info),
+        opts.default_audio_language.as_deref(),
+    )
 }
 
 // The PES stream of `opts.title_index` read from `source`: the one place that turns any
@@ -527,12 +537,24 @@ fn mux_run_completed(interrupted: bool, finalize_failed: bool, halt_cancelled: b
 // The reader-agnostic driver body: headers → gate → sink → pump → finish.
 // Split out so it can be unit-tested against a synthetic Stream (the
 // injection seam), independent of which constructor built `stream`.
+#[cfg(test)]
 fn drive_mux(
+    stream: Box<dyn PesSource>,
+    dest_url: &str,
+    ctx: &Ctx,
+    playlist_name: Option<&str>,
+    source: Option<&SourceInfo>,
+) -> std::io::Result<MuxOutcome> {
+    drive_mux_with(stream, dest_url, ctx, playlist_name, source, None)
+}
+
+fn drive_mux_with(
     mut stream: Box<dyn PesSource>,
     dest_url: &str,
     ctx: &Ctx,
     playlist_name: Option<&str>,
     source: Option<&SourceInfo>,
+    default_audio_language: Option<&str>,
 ) -> std::io::Result<MuxOutcome> {
     let halt = &ctx.halt;
     // Title assembled from the scanned metadata; the playlist name (disc name)
@@ -699,7 +721,8 @@ fn drive_mux(
         progress: &flush,
         halt,
     };
-    let (mut output_stream, file) = open_output(dest, &out_title, source, out_flush)?;
+    let (mut output_stream, file) =
+        open_output(dest, &out_title, source, out_flush, default_audio_language)?;
     for track in 0..num_streams {
         output_stream.set_track_timing(track, stream.track_timing(track))?;
     }
@@ -1008,12 +1031,13 @@ fn open_output(
     title: &DiscTitle,
     source: Option<&SourceInfo>,
     flush: super::resolve::OutputFlush<'_>,
+    default_audio_language: Option<&str>,
 ) -> std::io::Result<super::pes_output::Opened> {
     #[cfg(test)]
     if let Some(sink) = tests::TEST_SINK.with(|s| s.borrow_mut().take()) {
         return Ok((sink, None));
     }
-    dest?.open(title, source, Some(&flush))
+    dest?.open_with_default_audio(title, source, Some(&flush), default_audio_language)
 }
 
 // What the write consumer hands back once the container is finalised.

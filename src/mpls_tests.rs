@@ -1429,7 +1429,7 @@ fn truncated_play_item_errors_only_when_nothing_is_left() {
 }
 
 #[test]
-fn streams_come_only_from_first_play_item() {
+fn extra_primary_video_from_later_play_item_is_not_added() {
     let v1 = build_stream_entry_video(0x1011, 0x1B, 6, 1, None);
     let v2 = build_stream_entry_video(0x1012, 0x1B, 6, 1, None);
     let data = build_mpls_raw_items(&[item_with_stn(1, &[v1]), item_with_stn(1, &[v2])]);
@@ -1437,6 +1437,7 @@ fn streams_come_only_from_first_play_item() {
     assert_eq!(pl.play_items.len(), 2);
     assert_eq!(pl.streams.len(), 1);
     assert_eq!(pl.streams[0].pid, 0x1011);
+    assert_eq!(pl.primary_play_item, 0);
 }
 
 #[test]
@@ -1451,6 +1452,7 @@ fn duration_ticks_sums_and_saturates_inverted_items() {
         version: String::new(),
         play_items: vec![pi(10, 110), pi(500, 100), pi(0, 50)],
         streams: vec![],
+        primary_play_item: 0,
         marks: vec![],
         playback_type: Some(1),
         truncated: false,
@@ -1502,4 +1504,62 @@ fn short_audio_attributes_do_not_panic() {
     assert_eq!(pl.streams[0].audio_format, 6);
     assert_eq!(pl.streams[0].language, "");
     assert_eq!(pl.streams[1].language, "");
+}
+
+#[test]
+fn multi_play_item_prefers_longest_stn_and_unions_extra_pids() {
+    let build_item = |clip: &[u8; 5], out_time: u32, counts: [u8; 8], entries: &[Vec<u8>]| {
+        let mut it = play_item_20(clip, 1, 0, out_time);
+        it.resize(32, 0);
+        it.extend_from_slice(&[0u8; 4]);
+        it.extend_from_slice(&counts);
+        it.extend_from_slice(&[0u8; 4]);
+        for e in entries {
+            it.extend_from_slice(e);
+        }
+        it
+    };
+    let bumper = build_item(
+        b"00001",
+        90_000,
+        [1, 1, 0, 0, 0, 0, 0, 0],
+        &[
+            build_stream_entry_video(0x1011, 0x1B, 6, 1, None),
+            build_stream_entry_audio(0x1100, 0x81, 3, 1, b"eng"),
+        ],
+    );
+    let feature = build_item(
+        b"00002",
+        90_000_000,
+        [1, 2, 1, 0, 0, 0, 0, 0],
+        &[
+            build_stream_entry_video(0x1011, 0x1B, 6, 1, None),
+            build_stream_entry_audio(0x1100, 0x83, 6, 1, b"eng"),
+            build_stream_entry_audio(0x1101, 0x81, 6, 1, b"deu"),
+            build_stream_entry_pg(0x1200, 0x90, b"deu"),
+        ],
+    );
+    let pl = parse(&build_mpls_raw_items(&[bumper, feature])).expect("parse");
+    assert_eq!(pl.primary_play_item, 1);
+    assert_eq!(pl.primary_clip_id(), Some("00002"));
+    let pids: Vec<u16> = pl.streams.iter().map(|s| s.pid).collect();
+    assert_eq!(pids, vec![0x1011, 0x1100, 0x1101, 0x1200]);
+    assert_eq!(
+        pl.streams[1].coding_type, 0x83,
+        "feature codec wins on shared PID"
+    );
+    assert_eq!(pl.streams[2].language, "deu");
+    assert_eq!(pl.streams[3].language, "deu");
+}
+
+#[test]
+fn nul_padded_language_decodes_to_empty() {
+    let mut it = item_with_stn(
+        0,
+        &[build_stream_entry_audio(0x1100, 0x81, 6, 1, b"\0\0\0")],
+    );
+    it[32 + 5] = 1; // n_audio
+    let pl = parse(&build_mpls_raw_items(&[it])).expect("parse");
+    assert_eq!(pl.streams.len(), 1);
+    assert_eq!(pl.streams[0].language, "");
 }

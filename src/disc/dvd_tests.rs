@@ -3148,3 +3148,28 @@ fn a_beyond_cell_past_u32_sectors_still_holds_the_roster() {
         assert_no_dvd_roster(&titles);
     }
 }
+
+#[test]
+fn resolve_subpicture_16x9_uses_alternate_field_without_stealing_wide_ids() {
+    use crate::ifo::{DvdAspect, resolve_subpicture_ids};
+    // Case 1: all wide nibbles are 0, letterbox holds distinct ids (and duplicates stay equal).
+    let all_zero_wide = [
+        0x8000_0000,
+        0x8000_0100,
+        0x8000_0100,
+        0x0000_0200,
+        0x8000_0200,
+    ];
+    assert_eq!(
+        resolve_subpicture_ids(&all_zero_wide, DvdAspect::R16x9),
+        vec![Some(0x20), Some(0x21), Some(0x21), None, Some(0x22)]
+    );
+
+    // Case 2: normal 16:9 where stream 2 declares wide=1 (0x21); stream 1's duplicate ctl
+    // deduplicates onto 0x20 and a distinct wide=0 stream never steals stream 2's 0x21.
+    let mixed = [0x8000_0100, 0x8000_0100, 0x8000_0102, 0x8001_0300];
+    assert_eq!(
+        resolve_subpicture_ids(&mixed, DvdAspect::R16x9),
+        vec![Some(0x20), Some(0x20), Some(0x22), Some(0x21)]
+    );
+}

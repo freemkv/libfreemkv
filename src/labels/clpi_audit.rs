@@ -131,21 +131,22 @@ pub fn audit(reader: &mut dyn SectorSource, udf: &UdfFs) -> ClpiVsMplsAudit {
         }
     });
 
-    // MPLS: `streams` is the first PlayItem's STN_table, so it describes that clip.
+    // MPLS: `streams` comes from the primary PlayItem's STN table.
     let mut mpls_by_key: BTreeMap<(String, u16), (u8, String)> = BTreeMap::new();
     let mut mpls_clips: Vec<String> = Vec::new();
     for_each_dir_file(reader, udf, "/BDMV/PLAYLIST", ".mpls", |_, data| {
         let Ok(pl) = crate::mpls::parse(&data) else {
             return;
         };
-        // A first clip is covered only if its STN kept a stream to compare.
-        if let Some(pi) = pl.play_items.first()
+        // A primary clip is covered only if its STN kept a stream to compare.
+        if let Some(clip_id) = pl.primary_clip_id()
             && pl.streams.iter().any(|s| s.pid != 0)
         {
-            mpls_clips.push(pi.clip_id.clone());
+            let clip_id = clip_id.to_string();
+            mpls_clips.push(clip_id.clone());
             for s in pl.streams.iter().filter(|s| s.pid != 0) {
                 mpls_by_key
-                    .entry((pi.clip_id.clone(), s.pid))
+                    .entry((clip_id.clone(), s.pid))
                     .or_insert_with(|| (s.coding_type, s.language.clone()));
             }
         }

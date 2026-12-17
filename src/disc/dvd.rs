@@ -253,9 +253,13 @@ impl Disc {
                 let mut extents: Vec<Extent> = Vec::new();
                 // A cell read whole for want of its unit chain is a read plan, not exact content.
                 let mut exact = true;
-                for cell in &dvd_title.cells[feature_start..] {
+                let feature_cells = &dvd_title.cells[feature_start..];
+                let skip_secondary = feature_cells
+                    .iter()
+                    .any(|c| !ifo::CellCategory::decode(c.category).is_secondary_block_piece());
+                for cell in feature_cells {
                     let category = ifo::CellCategory::decode(cell.category);
-                    if category.is_secondary_block_piece() {
+                    if skip_secondary && category.is_secondary_block_piece() {
                         continue;
                     }
                     let whole =
@@ -296,9 +300,13 @@ impl Disc {
                 // Absent streams get no track; a repeated physical id keeps the first.
                 let mut subtitle_streams: Vec<Stream> = Vec::new();
                 let mut kept_langs: [Option<&str>; 32] = [None; 32];
-                for (s, ctl) in ts.subtitle_streams.iter().zip(dvd_title.spst_ctl) {
-                    let Some(sub_id) = crate::ifo::subpicture_stream_id(ctl, ts.video.aspect)
-                    else {
+                let n_subs = ts.subtitle_streams.len().min(dvd_title.spst_ctl.len());
+                let resolved_ids = crate::ifo::resolve_subpicture_ids(
+                    &dvd_title.spst_ctl[..n_subs],
+                    ts.video.aspect,
+                );
+                for (s, sub_id) in ts.subtitle_streams.iter().zip(resolved_ids) {
+                    let Some(sub_id) = sub_id else {
                         continue;
                     };
                     let slot = &mut kept_langs[(sub_id & 0x1F) as usize];

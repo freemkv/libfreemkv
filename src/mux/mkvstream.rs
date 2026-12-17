@@ -656,6 +656,48 @@ fn extract_mvc_params(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     Some((subset_sps?, pps?))
 }
 
+// Normalize ISO 639-1 / 639-2/B / 639-2/T / BCP-47 tags to lowercase ISO 639-2/T
+// so `"de"`, `"de-DE"`, `"ger"`, and `"deu"` all match identically.
+fn canonical_audio_lang(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "und" {
+        return String::new();
+    }
+    let iso = crate::labels::vocab::iso639_1_to_iso639_2(&trimmed).unwrap_or(&trimmed);
+    let mapped = match iso {
+        "alb" => "sqi",
+        "arm" => "hye",
+        "baq" => "eus",
+        "bur" => "mya",
+        "chi" | "cmn" | "yue" => "zho",
+        "cze" => "ces",
+        "dut" => "nld",
+        "fre" => "fra",
+        "geo" => "kat",
+        "ger" => "deu",
+        "gre" => "ell",
+        "ice" => "isl",
+        "mac" => "mkd",
+        "mao" => "mri",
+        "may" => "msa",
+        "mol" | "rum" => "ron",
+        "nob" | "nno" => "nor",
+        "per" => "fas",
+        "scc" => "srp",
+        "scr" => "hrv",
+        "slo" => "slk",
+        "tib" => "bod",
+        "wel" => "cym",
+        other => other,
+    };
+    mapped.to_string()
+}
+
 impl MkvStream {
     /// Create for writing PES frames → MKV container. Codec privates come from
     /// `title.codec_privates` (populated by the input stream).
@@ -668,6 +710,18 @@ impl MkvStream {
         writer: Box<dyn WriteSeek + Send>,
         title: &DiscTitle,
         output_path: Option<&std::path::Path>,
+    ) -> io::Result<Self> {
+        Self::create_with_default_audio(writer, title, output_path, None)
+    }
+
+    /// Like [`Self::create`], optionally overriding which primary audio track carries
+    /// `FlagDefault=1` by matching `default_audio_language` (falling back to the disc's
+    /// first primary audio track when absent or unmatched).
+    pub fn create_with_default_audio(
+        writer: Box<dyn WriteSeek + Send>,
+        title: &DiscTitle,
+        output_path: Option<&std::path::Path>,
+        default_audio_language: Option<&str>,
     ) -> io::Result<Self> {
         // Blu-ray 3D (MVC): a dependent (right-eye) view is NOT its own track — it's
         // folded into the base track as per-frame BlockAdditional. Detect it here so
@@ -689,6 +743,7 @@ impl MkvStream {
         let skip_stream_idx = if mvc_active { dep_stream_idx } else { None };
 
         let mut tracks = Vec::new();
+        let mut track_primary_normal = Vec::new();
         let mut has_default_video = false;
         let mut has_default_audio = false;
         // `title.streams` index → muxer track index (`None` = the dependent view,
@@ -727,8 +782,45 @@ impl MkvStream {
                 let cp = title.codec_privates.get(idx).and_then(|c| c.as_deref());
                 track.bit_depth = super::codec::lpcm::output_depth(cp);
             }
+            let is_primary_normal = matches!(
+                s,
+                crate::disc::Stream::Audio(a)
+                    if !a.secondary && a.purpose == crate::disc::LabelPurpose::Normal
+            );
             stream_to_track.push(Some(tracks.len()));
             tracks.push(track);
+            track_primary_normal.push(is_primary_normal);
+        }
+
+        // Prefer a normal main audio track over commentary/descriptive when choosing the
+        // default audio track, and apply any caller-requested language override on top.
+        let mut chosen_audio = default_audio_language
+            .map(canonical_audio_lang)
+            .filter(|s| !s.is_empty())
+            .and_then(|pref| {
+                tracks.iter().enumerate().position(|(i, t)| {
+                    t.track_type == 2
+                        && track_primary_normal[i]
+                        && canonical_audio_lang(&t.language) == pref
+                })
+            });
+        if chosen_audio.is_none()
+            && let Some(cur) = tracks
+                .iter()
+                .position(|t| t.track_type == 2 && t.is_default)
+            && !track_primary_normal[cur]
+        {
+            chosen_audio = tracks
+                .iter()
+                .enumerate()
+                .position(|(i, t)| t.track_type == 2 && track_primary_normal[i]);
+        }
+        if let Some(chosen) = chosen_audio {
+            for (i, t) in tracks.iter_mut().enumerate() {
+                if t.track_type == 2 {
+                    t.is_default = i == chosen;
+                }
+            }
         }
 
         // The MVC merge needs a dependent, a distinct base and a built base track (an unmapped

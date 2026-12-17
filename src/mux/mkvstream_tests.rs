@@ -4675,3 +4675,67 @@ fn blockless_block_group_is_counted_not_silent() {
     assert_eq!(crate::pes::PesSource::errors(&stream), 1);
     assert!(crate::pes::PesSource::lost_bytes(&stream) > 0);
 }
+
+#[test]
+fn default_audio_language_overrides_primary_normal_track_only() {
+    let audio = |pid: u16, lang: &str, secondary: bool, purpose: crate::disc::LabelPurpose| {
+        crate::disc::Stream::Audio(crate::disc::AudioStream {
+            pid,
+            codec: Codec::Ac3,
+            channels: crate::disc::AudioChannels::Stereo,
+            language: lang.into(),
+            sample_rate: crate::disc::SampleRate::S48,
+            secondary,
+            purpose,
+            label: Default::default(),
+        })
+    };
+    let mut title = h264_title();
+    title.streams.extend([
+        audio(0x1100, "eng", false, crate::disc::LabelPurpose::Normal),
+        audio(0x1101, "deu", false, crate::disc::LabelPurpose::Commentary),
+        audio(0x1102, "deu", true, crate::disc::LabelPurpose::Normal),
+        audio(0x1103, "deu", false, crate::disc::LabelPurpose::Normal),
+    ]);
+    title.codec_privates.extend([None, None, None, None]);
+
+    let defaults = |pref: Option<&str>| -> Vec<bool> {
+        let s = MkvStream::create_with_default_audio(
+            Box::new(Cursor::new(Vec::new())),
+            &title,
+            None,
+            pref,
+        )
+        .unwrap();
+        pending_tracks(&s)
+            .iter()
+            .filter(|t| t.track_type == 2)
+            .map(|t| t.is_default)
+            .collect()
+    };
+
+    // None keeps the disc's first primary normal track (English).
+    assert_eq!(defaults(None), vec![true, false, false, false]);
+    // Matches ISO 639-1, 639-2/B, 639-2/T, and BCP-47; skips Commentary and secondary.
+    for tag in ["de", "ger", "deu", "de-DE"] {
+        assert_eq!(
+            defaults(Some(tag)),
+            vec![false, false, false, true],
+            "{tag}"
+        );
+    }
+    // Unmatched preference keeps disc default.
+    assert_eq!(defaults(Some("jpn")), vec![true, false, false, false]);
+}
+
+#[test]
+fn canonical_audio_lang_handles_bcp47_and_deprecated_codes() {
+    assert_eq!(canonical_audio_lang("de-DE"), "deu");
+    assert_eq!(canonical_audio_lang("pt_BR"), "por");
+    assert_eq!(canonical_audio_lang("scr"), "hrv");
+    assert_eq!(canonical_audio_lang("scc"), "srp");
+    assert_eq!(canonical_audio_lang("mol"), "ron");
+    assert_eq!(canonical_audio_lang("nob"), "nor");
+    assert_eq!(canonical_audio_lang("cmn"), "zho");
+    assert_eq!(canonical_audio_lang("und"), "");
+}

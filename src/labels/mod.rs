@@ -557,6 +557,23 @@ fn anchor_score(
     Some(confirmed)
 }
 
+// Primary clip whose STN table supplied a title's streams (longest PlayItem, tie -> first).
+fn primary_clip_id(clips: &[crate::disc::Clip]) -> &str {
+    clips
+        .iter()
+        .enumerate()
+        .max_by_key(|(idx, c)| {
+            let ticks = c.out_time.saturating_sub(c.in_time) as u64;
+            let weight = if ticks > 0 {
+                ticks
+            } else {
+                (c.duration_secs.max(0.0) * 45_000.0) as u64
+            };
+            (weight, std::cmp::Reverse(*idx))
+        })
+        .map_or("", |(_, c)| c.clip_id.as_str())
+}
+
 // Apply a pre-extracted set of labels to titles' streams: 4 tiers, most certain first — anchor
 // title, anchor-proved PID, StreamId, then language-checked ordinal fallback.
 pub(crate) fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle]) {
@@ -581,11 +598,11 @@ pub(crate) fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle]) {
             }) else {
                 continue;
             };
-            // ONLY the anchor's first clip: `disc::bluray` builds streams from
-            // `play_items[0]`'s STN table, the only clip these PIDs were seen in.
-            // A later clip could reuse the PID for a different stream otherwise.
-            if let Some(clip) = title.clips.first() {
-                pid_map.insert((clip.clip_id.as_str(), pid), pos);
+            // Key against the primary (longest) clip whose STN table supplied
+            // the feature's streams, never a short shared intro bumper.
+            let clip_id = primary_clip_id(&title.clips);
+            if !clip_id.is_empty() {
+                pid_map.insert((clip_id, pid), pos);
             }
         }
         tracing::info!(
@@ -619,10 +636,8 @@ pub(crate) fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle]) {
         let mut audio_idx: u16 = 0;
         let mut sub_idx: u16 = 0;
         let DiscTitle { clips, streams, .. } = title;
-        // The clip whose STN table this title's stream list was built from —
-        // `disc::bluray` takes the streams from the first play item — so it is
-        // the clip half of every id that can match a stream of this title.
-        let clip0: &str = clips.first().map_or("", |c| &*c.clip_id);
+        // The primary (longest) clip whose STN table supplied this title's streams.
+        let clip0: &str = primary_clip_id(clips);
 
         // Anchor PID facts for this title: only those recorded against clip0, the
         // clip its stream table came from (a later clip may reuse a PID).

@@ -2105,6 +2105,7 @@ fn an_mpg_source_remuxes_to_mkv() {
         raw: false,
         selection: Default::default(),
         title_index: 0,
+        ..Default::default()
     };
     let out = {
         let _g = crate::sector::prefetched::holder_test_lock();

@@ -977,6 +977,7 @@ fn mux_iso_reports_reader_progress_to_the_ctx() {
         raw: false,
         selection: Default::default(),
         title_index: 0,
+        ..Default::default()
     };
     let halt = Halt::new();
     let out = mux_with_keys(
@@ -1106,6 +1107,7 @@ fn mux_session_missing_reader_is_clean_error_not_panic() {
         raw: false,
         selection: Default::default(),
         title_index: 0,
+        ..Default::default()
     };
     let halt = Halt::new();
     let err = mux_with_keys(
@@ -1180,6 +1182,7 @@ fn mux_session_out_of_range_title_is_clean_error_not_panic() {
         raw: false,
         selection: Default::default(),
         title_index: num_titles + 5,
+        ..Default::default()
     };
     let halt = Halt::new();
     let err = mux_with_keys(
@@ -2252,6 +2255,7 @@ fn keyed_opts() -> MuxOptions {
         raw: false,
         selection: Default::default(),
         title_index: 0,
+        ..Default::default()
     }
 }
 

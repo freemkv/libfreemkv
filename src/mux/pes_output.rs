@@ -146,6 +146,16 @@ impl<'u> PesOutput<'u> {
         source: Option<&SourceInfo>,
         flush: Option<&OutputFlush>,
     ) -> io::Result<Opened> {
+        self.open_with_default_audio(title, source, flush, None)
+    }
+
+    pub(crate) fn open_with_default_audio(
+        self,
+        title: &DiscTitle,
+        source: Option<&SourceInfo>,
+        flush: Option<&OutputFlush>,
+        default_audio_language: Option<&str>,
+    ) -> io::Result<Opened> {
         let unfiled = |sink: io::Result<Box<dyn PesSink>>| sink.map(|sink| (sink, None));
         match self {
             PesOutput::Mkv(path) => {
@@ -157,7 +167,15 @@ impl<'u> PesOutput<'u> {
                     let (file, id) = writeback_file(path, title.size_bytes, flush)?;
                     let writer: Box<dyn super::WriteSeek + Send> =
                         Box::new(std::io::BufWriter::with_capacity(IO_BUF_SIZE, file));
-                    Ok((Box::new(MkvStream::create(writer, title, Some(path))?), id))
+                    Ok((
+                        Box::new(MkvStream::create_with_default_audio(
+                            writer,
+                            title,
+                            Some(path),
+                            default_audio_language,
+                        )?),
+                        id,
+                    ))
                 })
             }
             PesOutput::Mp4(path) => {

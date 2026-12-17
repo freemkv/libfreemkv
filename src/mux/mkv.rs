@@ -867,7 +867,9 @@ struct ChannelFixup {
     /// Channel count the IFO claimed (already written at `value_offset`); 0 when unknown and
     /// the Matroska default of 1 was written as a placeholder (DTS only).
     claimed: u8,
-    /// True once the first frame has been parsed and the value finalised.
+    /// Channel count currently written at `value_offset`.
+    written: u8,
+    /// True once no further channel-count updates are needed for this track.
     corrected: bool,
     /// Which bitstream describes the count.
     source: ChannelSource,
@@ -882,6 +884,8 @@ enum ChannelSource {
     MpegLayerII(super::codec::mp2_channels::ChannelTracker),
     /// DTS-HD extension substream total, else core `AMODE` + `LFF` + XCh.
     Dts,
+    /// TrueHD major sync channel count.
+    TrueHd,
 }
 
 /// Deferred PGS forced-subtitle detection state for one PGS subtitle track.
@@ -1468,19 +1472,19 @@ impl<W: Write + Seek> MkvMuxer<W> {
                     ebml::CODEC_AC3 => Some(ChannelSource::Ac3),
                     ebml::CODEC_MP2 => Some(ChannelSource::MpegLayerII(Default::default())),
                     ebml::CODEC_DTS => Some(ChannelSource::Dts),
+                    ebml::CODEC_TRUEHD => Some(ChannelSource::TrueHd),
                     _ => None,
                 };
                 // Omit Channels when unknown (0), which Matroska reads as 1, rather than
                 // fabricate a count. DTS-HD from a Blu-ray playlist has none, so DTS writes
                 // that default as a placeholder for the first frame to correct.
                 let channels = match (track.channels, &source) {
-                    (0, Some(ChannelSource::Dts)) => 1,
+                    (0, Some(ChannelSource::Dts | ChannelSource::TrueHd)) => 1,
                     (n, _) => n,
                 };
                 if channels > 0 {
-                    // Capture the offset of the 1-byte Channels value so an AC-3, MP2 or DTS
-                    // track can correct it from its bitstream (the IFO count is unreliable);
-                    // written explicitly so the in-place single-byte rewrite stays valid.
+                    // Capture the offset of the 1-byte Channels value so an AC-3, MP2, DTS or
+                    // TrueHD track can correct it from its bitstream.
                     ebml::write_id(&mut writer, ebml::CHANNELS)?;
                     ebml::write_size(&mut writer, 1)?;
                     let value_offset = writer.stream_position()?;
@@ -1491,6 +1495,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                             ChannelFixup {
                                 value_offset,
                                 claimed: track.channels,
+                                written: channels,
                                 corrected: false,
                                 source,
                             },
@@ -2113,24 +2118,29 @@ impl<W: Write + Seek> MkvMuxer<W> {
             *b += data.len() as u64;
         }
 
-        // Correct Channels from the first frame the bitstream describes: the DVD IFO count is
-        // unreliable (5.1 on a 2.0 AC-3 stream; an MP2 program count on a stereo base layer).
-        // Byte width is unchanged, so the patch is a single-byte in-place rewrite.
+        // Correct Channels from the bitstream. For AC-3/DTS/TrueHD, if the opening frame
+        // was <= 2 ch (e.g. a stereo intro bumper), stay open to upgrade to 5.1/7.1 later.
         if let Some(fixup) = self.channel_fixups.get_mut(&track_idx)
             && !fixup.corrected
         {
+            let is_mp2 = matches!(fixup.source, ChannelSource::MpegLayerII(_));
             let actual = match &mut fixup.source {
                 ChannelSource::Ac3 => super::codec::ac3::acmod_channels(data).filter(|&c| c > 0),
-                // A frame that proves nothing leaves the IFO value in place; the tracker settles
-                // on the first verified frame or after its bounded look (never on a failure).
                 ChannelSource::MpegLayerII(t) => t.observe(data),
                 ChannelSource::Dts => super::codec::dts::au_channels(data),
+                ChannelSource::TrueHd => {
+                    super::codec::truehd::truehd_channels_from_stream(data).filter(|&c| c > 0)
+                }
             };
-            // None: frame too short or no valid header; keep the IFO value, retry next frame.
             if let Some(actual) = actual {
-                fixup.corrected = true;
-                let (offset, claimed) = (fixup.value_offset, fixup.claimed);
-                self.patch_channels(track_idx, offset, claimed, actual)?;
+                if is_mp2 || actual > 2 {
+                    fixup.corrected = true;
+                }
+                if actual != fixup.written {
+                    let (offset, claimed) = (fixup.value_offset, fixup.claimed);
+                    fixup.written = actual;
+                    self.patch_channels(track_idx, offset, claimed, actual)?;
+                }
             }
         }
 
@@ -2199,11 +2209,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 "tag=mp2.channels track={track} declared={claimed} stored={actual} frames={frames} extension_signalled={ext} last_fallback={last:?}",
             );
         }
-        if actual == claimed {
-            return Ok(());
-        }
-        // An unknown count (DTS placeholder) is filled in, not contradicted.
-        if claimed > 0 {
+        if claimed > 0 && actual != claimed {
             tracing::warn!(
                 target: "mux",
                 "audio track {track}: IFO claimed {claimed} channels but the stored bitstream carries {actual}; trusting the bitstream",
@@ -2223,19 +2229,21 @@ impl<W: Write + Seek> MkvMuxer<W> {
         }
         self.drain_dts_hold()?;
         // An MP2 track shorter than the tracker's look settles on its base count now.
-        let pending: Vec<(usize, u64, u8, u8)> = self
+        let pending: Vec<(usize, u64, u8, u8, u8)> = self
             .channel_fixups
             .iter_mut()
             .filter(|(_, f)| !f.corrected)
             .filter_map(|(&i, f)| match &mut f.source {
-                ChannelSource::MpegLayerII(t) => {
-                    t.finish().map(|n| (i, f.value_offset, f.claimed, n))
-                }
-                ChannelSource::Ac3 | ChannelSource::Dts => None,
+                ChannelSource::MpegLayerII(t) => t
+                    .finish()
+                    .map(|n| (i, f.value_offset, f.claimed, f.written, n)),
+                ChannelSource::Ac3 | ChannelSource::Dts | ChannelSource::TrueHd => None,
             })
             .collect();
-        for (track, offset, claimed, actual) in pending {
-            self.patch_channels(track, offset, claimed, actual)?;
+        for (track, offset, claimed, written, actual) in pending {
+            if actual != written {
+                self.patch_channels(track, offset, claimed, actual)?;
+            }
         }
         // Order matters: a title the seam plan dropped ENTIRELY also has zero frames,
         // and `MkvInvalid` is classified as a skippable empty nav/menu stub — so that
