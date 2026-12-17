@@ -89,6 +89,10 @@ fn a_waiting_anchor_is_placed_once_the_held_run_outgrows_its_bound() {
     }
     v.push(frame(0, T, pic(B)));
     let out = drain(&mut v);
+    assert!(
+        (41_700_000..=41_720_000).contains(&FALLBACK_PERIOD_NS),
+        "23.976 fps fallback period must be ~41.7 ms, got {FALLBACK_PERIOD_NS} ns"
+    );
     assert_eq!(out[0], (0, FALLBACK_PERIOD_NS));
     assert_eq!(out[MAX_HELD + 1], (0, T));
     assert_eq!(out.len(), MAX_HELD + 2);

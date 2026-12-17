@@ -335,18 +335,21 @@ fn vfw_pts_for(
     if pts_stamped {
         return None;
     }
-    let vc1 = title.streams.iter().enumerate().filter_map(|(idx, s)| {
-        matches!(s, crate::disc::Stream::Video(v) if v.codec == crate::disc::Codec::Vc1).then(
-            || {
-                let num = tracks.num_of(idx);
-                let cp = codec_privates
-                    .iter()
-                    .find(|(n, _)| Some(*n) == num)
-                    .map(|(_, cp)| cp.clone());
-                (idx, cp)
-            },
-        )
-    });
+    let vc1 = title
+        .streams
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            matches!(s, crate::disc::Stream::Video(v) if v.codec == crate::disc::Codec::Vc1)
+        })
+        .map(|(idx, _)| {
+            let num = tracks.num_of(idx);
+            let cp = codec_privates
+                .iter()
+                .find(|(n, _)| Some(*n) == num)
+                .map(|(_, cp)| cp.clone());
+            (idx, cp)
+        });
     super::vfw_pts::VfwPts::new(vc1)
 }
 

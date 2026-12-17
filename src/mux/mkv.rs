@@ -1004,6 +1004,17 @@ const VFW_DTS_BIAS_90K: i64 = 1 << 33;
 const DTS_HOLD_CAP_NS: i64 = 1_000_000_000;
 const DTS_HOLD_CAP_BYTES: usize = 64 * 1024 * 1024;
 
+/// Borrowed frame payload passed to `MkvMuxer::write_block`.
+struct BlockRef<'a> {
+    track_idx: usize,
+    pts_ns: i64,
+    keyframe: bool,
+    data: &'a [u8],
+    duration_ns: Option<u64>,
+    block_additional: Option<&'a [u8]>,
+    discard_padding_ns: i64,
+}
+
 /// A kept frame held while a VfW deriver's start-up window is open.
 struct HeldBlock {
     track_idx: usize,
@@ -1810,7 +1821,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
             d.push(super::codec::ns_to_ticks(pts_ns) + VFW_DTS_BIAS_90K, data);
         }
         if self.dts_hold.is_empty() && !self.vfw_dts_pending() {
-            return self.write_block(
+            return self.write_block(BlockRef {
                 track_idx,
                 pts_ns,
                 keyframe,
@@ -1818,7 +1829,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 duration_ns,
                 block_additional,
                 discard_padding_ns,
-            );
+            });
         }
         // A start-up window is open: hold every track's frames in arrival order until
         // it resolves, so the replay keeps the interleave the source had.
@@ -1855,7 +1866,9 @@ impl<W: Write + Seek> MkvMuxer<W> {
     }
 
     fn dts_hold_over_cap(&self) -> bool {
-        let span = self.dts_hold_span.map_or(0, |(lo, hi)| hi - lo);
+        let span = self
+            .dts_hold_span
+            .map_or(0, |(lo, hi)| hi.saturating_sub(lo));
         span > DTS_HOLD_CAP_NS || self.dts_hold_bytes > DTS_HOLD_CAP_BYTES
     }
 
@@ -1864,15 +1877,15 @@ impl<W: Write + Seek> MkvMuxer<W> {
         self.dts_hold_bytes = 0;
         self.dts_hold_span = None;
         while let Some(h) = self.dts_hold.pop_front() {
-            self.write_block(
-                h.track_idx,
-                h.pts_ns,
-                h.keyframe,
-                &h.data,
-                h.duration_ns,
-                h.block_additional.as_deref(),
-                h.discard_padding_ns,
-            )?;
+            self.write_block(BlockRef {
+                track_idx: h.track_idx,
+                pts_ns: h.pts_ns,
+                keyframe: h.keyframe,
+                data: &h.data,
+                duration_ns: h.duration_ns,
+                block_additional: h.block_additional.as_deref(),
+                discard_padding_ns: h.discard_padding_ns,
+            })?;
         }
         Ok(())
     }
@@ -1896,17 +1909,16 @@ impl<W: Write + Seek> MkvMuxer<W> {
     }
 
     // Write one kept frame's block. On a VfW track the block carries the frame's DTS.
-    #[allow(clippy::too_many_arguments)]
-    fn write_block(
-        &mut self,
-        track_idx: usize,
-        pts_ns: i64,
-        keyframe: bool,
-        data: &[u8],
-        duration_ns: Option<u64>,
-        block_additional: Option<&[u8]>,
-        discard_padding_ns: i64,
-    ) -> io::Result<()> {
+    fn write_block(&mut self, block: BlockRef<'_>) -> io::Result<()> {
+        let BlockRef {
+            track_idx,
+            pts_ns,
+            keyframe,
+            data,
+            duration_ns,
+            block_additional,
+            discard_padding_ns,
+        } = block;
         let is_video = self.track_is_video.get(track_idx).copied().unwrap_or(false);
         let pts_ns = self.block_time_ns(track_idx, pts_ns);
         let raw_ticks = pts_ns / TIMESTAMP_SCALE_NS;

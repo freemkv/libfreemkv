@@ -724,11 +724,10 @@ fn sysfs_identity(name: &str) -> (String, String, String) {
     (read("vendor"), read("model"), read("rev"))
 }
 
-// Optical names from the kernel's lists under `sys_class`, and whether they are
-// type-filtered: type-5 `sg*` plus `sr*` with no sg node (SG_IO works on it). The
-// scsi_generic class is missing while the `sg` module is not loaded; then only `sr*`
-// is listed. Without sysfs, every `sg*` node in `dev`, unfiltered for the caller's
-// INQUIRY check.
+/// Optical names from the kernel's lists under `sys_class`, and whether they are
+/// type-filtered: type-5 `sg*` plus `sr*` with no sg node (SG_IO works on it). The
+/// `scsi_generic` class is missing while the `sg` module is not loaded; then only `sr*`
+/// is listed. Without sysfs, every `sg*` node in `dev`, unfiltered for INQUIRY checks.
 pub(crate) fn enumerate_sg_names(sys_class: &Path, dev: &Path) -> (Vec<String>, bool) {
     let optical = |device: &Path| {
         std::fs::read_to_string(device.join("type")).is_ok_and(|t| t.trim() == SCSI_TYPE_OPTICAL)

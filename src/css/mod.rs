@@ -346,6 +346,11 @@ fn crack_key_scan(
                 }
                 // A drive-level Stop ends the scan now — it is not a failed batch.
                 Err(crate::error::Error::Halted) => return CrackOutcome::Halted,
+                // Dead bus / terminated source: stop scanning immediately instead of
+                // grinding through thousands of sectors on an unplugged drive.
+                Err(e) if e.is_scsi_transport_failure() || e.is_source_terminated() => {
+                    return CrackOutcome::Unreadable(e);
+                }
                 // A failed batch still counts toward the budget so a damaged
                 // region can't loop forever. A CSS-locked failure proves
                 // encryption; a long enough run means the gate is shut.

@@ -1376,12 +1376,12 @@ impl std::fmt::Display for Error {
             Error::StagedCopySizeMismatch { have, want } => {
                 write!(f, "E{}: {have}/{want}", self.code())
             }
-            // `tag` is raw user input: escape control characters.
             Error::StreamIndexOutOfRange {
                 class,
                 requested,
                 count,
             } => write!(f, "E{}: {class} {requested} ({count})", self.code()),
+            // `tag` is raw user input: escape control characters.
             Error::StreamLanguageUnknown { tag } => {
                 write!(f, "E{}: {}", self.code(), tag.escape_debug())
             }

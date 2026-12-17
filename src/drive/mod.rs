@@ -1312,10 +1312,8 @@ impl Drive {
                     "Drive::read checked_exec failed"
                 );
 
-                // A dead-bus / disconnected-drive fault (SCSI 0xFF, IoError, DeviceNotFound)
-                // is NOT a dirty/scratched sector: preserve the transport error (E4000 / E5000 /
-                // E1000) rather than flattening it into E6000 ("disc may be dirty or scratched").
-                // `is_scsi_transport_failure()` remains true and `scsi_sense()` remains None.
+                // Preserve dead-bus / disconnected-drive faults (E4000/E5000/E1000)
+                // rather than flattening them into E6000 ("disc may be dirty").
                 if e.is_scsi_transport_failure() {
                     return Err(e);
                 }

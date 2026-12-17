@@ -154,7 +154,10 @@ pub(crate) fn try_defer(buf: &[u8], make: impl FnOnce() -> Job) -> bool {
         let Some(slot) = a.as_mut() else {
             return false;
         };
-        let inside = at >= slot.base && at - slot.base + buf.len() <= slot.cap;
+        let inside = at
+            .checked_sub(slot.base)
+            .and_then(|off| off.checked_add(buf.len()))
+            .is_some_and(|end| end <= slot.cap);
         if !inside || buf.is_empty() {
             return false;
         }

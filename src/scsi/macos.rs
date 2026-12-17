@@ -51,10 +51,9 @@ struct ShimDriveInfo {
 // shim_open_exclusive's result when the cancel byte was set (`SHIM_CANCELLED` in the shim).
 const SHIM_CANCELLED: i32 = -6;
 
-// Apple SCSITask.h SCSIServiceResponse values: only TASK_COMPLETE (2) and
-// LINK_COMMAND_COMPLETE (3) carry a real SPC-4 SCSI status byte in task_status.
-// SERVICE_DELIVERY_OR_TARGET_FAILURE (1) puts an IOKit delivery error (1..=5,
-// e.g. 4 = kSCSITaskStatus_DeviceNotPresent) in task_status instead.
+// Apple SCSITask.h: only TASK_COMPLETE (2) and LINK_COMMAND_COMPLETE (3) carry an
+// SPC-4 SCSI status; SERVICE_DELIVERY_OR_TARGET_FAILURE (1) puts a delivery error (1..=5)
+// in task_status (e.g. 4 = kSCSITaskStatus_DeviceNotPresent).
 const K_SCSI_SERVICE_RESPONSE_TASK_COMPLETE: u8 = 2;
 const K_SCSI_SERVICE_RESPONSE_LINK_COMMAND_COMPLETE: u8 = 3;
 
@@ -170,10 +169,15 @@ fn capture_reopen_target(selector: &str) -> ReopenTarget {
 /// unique `(vendor, model, firmware)` match across enumerated optical drives
 /// so we never hijack a second identical drive.
 fn find_reopen_selector(target: &ReopenTarget, drives: &[super::DriveInfo]) -> Option<String> {
+    let has_identity = !target.vendor.is_empty() || !target.model.is_empty();
+    let identity_matches = |d: &super::DriveInfo| {
+        d.vendor == target.vendor && d.model == target.model && d.firmware == target.firmware
+    };
     if let Some(exact) = drives.iter().find(|d| {
-        bsd_name_of(Path::new(&d.path)).ok() == Some(target.selector.as_str())
+        (bsd_name_of(Path::new(&d.path)).ok() == Some(target.selector.as_str())
             || d.path == target.selector
-            || d.display_name == target.selector
+            || d.display_name == target.selector)
+            && (!has_identity || identity_matches(d))
     }) {
         return Some(
             bsd_name_of(Path::new(&exact.path))
@@ -181,12 +185,10 @@ fn find_reopen_selector(target: &ReopenTarget, drives: &[super::DriveInfo]) -> O
                 .to_string(),
         );
     }
-    if target.vendor.is_empty() && target.model.is_empty() {
+    if !has_identity {
         return None;
     }
-    let mut matches = drives.iter().filter(|d| {
-        d.vendor == target.vendor && d.model == target.model && d.firmware == target.firmware
-    });
+    let mut matches = drives.iter().filter(|d| identity_matches(d));
     let first = matches.next()?;
     if matches.next().is_some() {
         // Ambiguous: multiple drives share the same vendor/model/firmware.
@@ -216,11 +218,11 @@ pub struct MacScsiTransport {
     last_progress: Option<u16>,
     /// Target identity for reopen-after-fault (`None` for selftest fake devices).
     reopen_target: Option<ReopenTarget>,
-    /// Cancellation token used for bounded reopen waits.
-    halt: Halt,
-    /// True after a transport fault whose reopen attempt did not succeed yet;
-    /// prevents repeated multi-second reopen stalls on subsequent commands.
+    /// True after a transport fault closed the IOKit handle; cleared once reopened.
     handle_dead: bool,
+    /// True once a bounded reopen wait timed out, preventing repeated multi-second
+    /// stalls on subsequent commands while the drive remains gone.
+    reopen_exhausted: bool,
 }
 
 unsafe impl Send for MacScsiTransport {}
@@ -256,13 +258,24 @@ impl MacScsiTransport {
         Ok(MacScsiTransport {
             last_progress: None,
             reopen_target: Some(reopen_target),
-            halt: halt.clone(),
             handle_dead: false,
+            reopen_exhausted: false,
         })
     }
 
-    fn try_reopen_once(&mut self) -> Result<bool> {
-        self.halt.check()?;
+    fn mark_faulted(&mut self) {
+        if self.reopen_target.is_none() {
+            return;
+        }
+        unsafe { shim_close() };
+        self.handle_dead = true;
+        self.reopen_exhausted = false;
+    }
+
+    fn try_reopen_once(&mut self, halt: Option<&Halt>) -> Result<bool> {
+        if let Some(h) = halt {
+            h.check()?;
+        }
         let Some(target) = self.reopen_target.as_ref() else {
             return Ok(false);
         };
@@ -272,7 +285,8 @@ impl MacScsiTransport {
         };
         let mut sel_c = selector.as_bytes().to_vec();
         sel_c.push(0);
-        let rc = unsafe { shim_open_exclusive(sel_c.as_ptr(), cancel_byte(&self.halt)) };
+        let cancel = halt.map_or(std::ptr::null(), cancel_byte);
+        let rc = unsafe { shim_open_exclusive(sel_c.as_ptr(), cancel) };
         if rc == SHIM_CANCELLED {
             return Err(Error::Halted);
         }
@@ -282,6 +296,7 @@ impl MacScsiTransport {
                 t.selector = selector.clone();
             }
             self.handle_dead = false;
+            self.reopen_exhausted = false;
             tracing::info!(
                 target: "freemkv::scsi::macos",
                 old_selector = %old_selector,
@@ -293,49 +308,44 @@ impl MacScsiTransport {
         Ok(false)
     }
 
-    /// Tear down the dead IOKit handle and wait up to `REOPEN_BUDGET` for the
-    /// drive to re-enumerate (e.g. after a USB bridge reset) and reopen it.
-    /// Does not retry the failed command itself — callers still see the fault.
-    fn recover_after_transport_fault(&mut self) {
-        if self.reopen_target.is_none() {
-            return;
+    /// Wait up to `budget` for a faulted drive to re-enumerate and reopen it.
+    /// Called from [`ScsiTransport::prepare`] with the active op token so Stop
+    /// cancels within one `WAIT_SLICE` and teardown/Drop never stalls for 8 s.
+    fn recover_with_budget(&mut self, budget: Duration, halt: Option<&Halt>) -> Result<()> {
+        if !self.handle_dead || self.reopen_target.is_none() {
+            return Ok(());
         }
-        unsafe { shim_close() };
-        self.handle_dead = true;
-        if self.halt.is_cancelled() {
-            return;
-        }
+        // Teardown/raw callers (no token) or an already-exhausted wait try once without blocking.
+        let Some(halt) = halt.filter(|_| !self.reopen_exhausted) else {
+            let _ = self.try_reopen_once(halt)?;
+            return Ok(());
+        };
         let started = Instant::now();
-        let deadline = started + REOPEN_BUDGET;
+        let deadline = started + budget;
         tracing::warn!(
             target: "freemkv::scsi::macos",
-            budget_ms = REOPEN_BUDGET.as_millis() as u64,
+            budget_ms = budget.as_millis() as u64,
             "macOS transport fault: waiting for drive re-enumeration to reopen"
         );
         loop {
-            match self.try_reopen_once() {
-                Ok(true) => {
-                    tracing::info!(
-                        target: "freemkv::scsi::macos",
-                        elapsed_ms = started.elapsed().as_millis() as u64,
-                        "macOS drive recovery succeeded"
-                    );
-                    return;
-                }
-                Err(Error::Halted) => return,
-                Ok(false) | Err(_) => {}
+            if self.try_reopen_once(Some(halt))? {
+                tracing::info!(
+                    target: "freemkv::scsi::macos",
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "macOS drive recovery succeeded"
+                );
+                return Ok(());
             }
             if Instant::now() >= deadline {
+                self.reopen_exhausted = true;
                 tracing::warn!(
                     target: "freemkv::scsi::macos",
                     elapsed_ms = started.elapsed().as_millis() as u64,
                     "macOS drive did not reappear within reopen budget"
                 );
-                return;
+                return Ok(());
             }
-            if self.halt.wait(REOPEN_POLL_INTERVAL).is_err() {
-                return;
-            }
+            halt.wait(REOPEN_POLL_INTERVAL)?;
         }
     }
 }
@@ -348,6 +358,16 @@ impl Drop for MacScsiTransport {
 }
 
 impl ScsiTransport for MacScsiTransport {
+    fn prepare(&mut self, timeout_ms: u32, halt: Option<&Halt>) -> Result<()> {
+        if let Some(h) = halt {
+            h.check()?;
+        }
+        let budget = REOPEN_BUDGET.min(Duration::from_millis(u64::from(
+            super::effective_timeout_ms(timeout_ms),
+        )));
+        self.recover_with_budget(budget, halt)
+    }
+
     fn last_sense_progress(&self) -> Option<u16> {
         self.last_progress
     }
@@ -392,17 +412,14 @@ impl ScsiTransport for MacScsiTransport {
         // so it cannot drift per platform again.
         let cdb_len = super::checked_cdb_len(cdb, K_MAX_CDB_SIZE)?;
 
-        // If a previous transport fault left the handle closed, try one quick
-        // non-blocking reopen before giving up immediately (avoiding repeated
-        // multi-second stalls on a permanently unplugged drive).
-        if self.handle_dead {
-            if !self.try_reopen_once()? {
-                return Err(Error::ScsiError {
-                    opcode: cdb.first().copied().unwrap_or(0),
-                    status: super::SCSI_STATUS_TRANSPORT_FAILURE,
-                    sense: None,
-                });
-            }
+        // If a previous fault left the handle closed, try one quick non-blocking
+        // reopen (raw callers skip `prepare()`) before fast-failing.
+        if self.handle_dead && !self.try_reopen_once(None)? {
+            return Err(Error::ScsiError {
+                opcode: cdb.first().copied().unwrap_or(0),
+                status: super::SCSI_STATUS_TRANSPORT_FAILURE,
+                sense: None,
+            });
         }
 
         let exec_t0 = Instant::now();
@@ -436,7 +453,7 @@ impl ScsiTransport for MacScsiTransport {
                 exec_elapsed_ms,
                 "shim_execute failed"
             );
-            self.recover_after_transport_fault();
+            self.mark_faulted();
             return Err(Error::ScsiError {
                 opcode,
                 status: super::SCSI_STATUS_TRANSPORT_FAILURE,
@@ -444,10 +461,8 @@ impl ScsiTransport for MacScsiTransport {
             });
         }
 
-        // Apple SCSITask.h: ExecuteTaskSync returns kIOReturnSuccess even when
-        // serviceResponse == kSCSIServiceResponse_SERVICE_DELIVERY_OR_TARGET_FAILURE (1).
-        // In that case task_status is Apple's 1..=5 delivery-error enum (e.g.
-        // 4 = DeviceNotPresent, 5 = DeliveryFailure), NOT an SPC-4 SCSI status.
+        // SERVICE_DELIVERY_OR_TARGET_FAILURE (1) returns kIOReturnSuccess with an Apple
+        // delivery-error enum (1..=5, e.g. 4 = DeviceNotPresent) in task_status, not SPC-4.
         if service_response != K_SCSI_SERVICE_RESPONSE_TASK_COMPLETE
             && service_response != K_SCSI_SERVICE_RESPONSE_LINK_COMMAND_COMPLETE
         {
@@ -460,7 +475,7 @@ impl ScsiTransport for MacScsiTransport {
                 exec_elapsed_ms,
                 "macOS SCSI service delivery failure (device disconnected or bus reset)"
             );
-            self.recover_after_transport_fault();
+            self.mark_faulted();
             return Err(Error::ScsiError {
                 opcode,
                 status: super::SCSI_STATUS_TRANSPORT_FAILURE,

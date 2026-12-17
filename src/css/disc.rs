@@ -265,6 +265,7 @@ fn key_group(
             }
             Ok(s) => sample = Some(s),
             Err(Error::Halted) => return Err(Error::Halted),
+            Err(e) if crate::whole_disc::fatal(&e) => return Err(e),
             // An unreadable sample proves no key: the crack below decides.
             Err(_) => {}
         }
@@ -276,6 +277,7 @@ fn key_group(
         // Clear so far: a scrambled sector read later is keyed then (see `decrypt`).
         super::CrackOutcome::Unencrypted => Ok(DecryptKeys::None),
         super::CrackOutcome::Halted => Err(Error::Halted),
+        super::CrackOutcome::Unreadable(e) if crate::whole_disc::fatal(&e) => Err(e),
         // Too little read to prove a key: degrade like a clear verdict; damage stays a
         // counted hole, and `decrypt` still keys or refuses any scrambled pack it reads.
         super::CrackOutcome::Unreadable(e) => {
@@ -400,6 +402,7 @@ fn sample_scrambled(
                 }
             }
             Err(Error::Halted) => return Err(Error::Halted),
+            Err(e) if e.is_scsi_transport_failure() || e.is_source_terminated() => return Err(e),
             Err(e) if e.scsi_sense().is_some_and(|s| s.is_css_locked()) => {}
             Err(e) => {
                 first_err.get_or_insert(e);

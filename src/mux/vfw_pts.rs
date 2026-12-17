@@ -15,12 +15,12 @@ use crate::mux::codec::vc1;
 use crate::pes::PesFrame;
 use std::collections::VecDeque;
 
-// Frames held behind one waiting anchor before it is placed from the frame period: a
-// real B run is a handful of pictures, so only a damaged stream reaches this.
-const MAX_HELD: usize = 256;
+// Frames held behind one waiting anchor before it is placed from the frame period: high
+// enough for multi-track TrueHD (~50 AUs/frame) across a B-run, bounded on stalled video.
+const MAX_HELD: usize = 4096;
 
 // Frame period assumed before one is measured (23.976 fps, the film rate of a disc).
-const FALLBACK_PERIOD_NS: i64 = 1_001_000_000 / 24_000;
+const FALLBACK_PERIOD_NS: i64 = 1_001_000_000_000 / 24_000;
 
 /// Rebuilds the PTS of every VC-1 VfW track's frames; passes other tracks through.
 pub(crate) struct VfwPts {
@@ -48,7 +48,10 @@ impl Track {
     // Where the waiting anchor is presented when no next anchor comes: one frame after
     // the latest picture decoded behind it.
     fn tail_pts(&self) -> Option<i64> {
-        Some(self.last_dts? + self.period.unwrap_or(FALLBACK_PERIOD_NS))
+        Some(
+            self.last_dts?
+                .saturating_add(self.period.unwrap_or(FALLBACK_PERIOD_NS)),
+        )
     }
 }
 
@@ -86,30 +89,31 @@ impl VfwPts {
             base,
         } = &mut *self;
         let index = *base + queue.len() as u64;
-        let Some(t) = tracks.get_mut(frame.track).and_then(Option::as_mut) else {
-            queue.push_back((frame, true));
-            return;
-        };
-        let dts = frame.pts;
-        if let Some(last) = t.last_dts {
-            let step = dts - last;
-            if step > 0 && t.period.is_none_or(|p| step < p) {
+        if let Some(t) = tracks.get_mut(frame.track).and_then(Option::as_mut) {
+            let dts = frame.pts;
+            if let Some(last) = t.last_dts
+                && let Some(step) = dts.checked_sub(last)
+                && step > 0
+                && t.period.is_none_or(|p| step < p)
+            {
                 t.period = Some(step);
             }
-        }
-        t.last_dts = Some(t.last_dts.map_or(dts, |l| l.max(dts)));
-        match vc1::au_is_reference(&frame.data, &mut t.seq_header) {
-            Some(true) => {
-                if let Some(i) = t.open_anchor.replace(index) {
-                    place(queue, *base, i, dts);
+            t.last_dts = Some(t.last_dts.map_or(dts, |l| l.max(dts)));
+            match vc1::au_is_reference(&frame.data, &mut t.seq_header) {
+                Some(true) => {
+                    if let Some(i) = t.open_anchor.replace(index) {
+                        place(queue, *base, i, dts);
+                    }
+                    queue.push_back((frame, false));
                 }
-                queue.push_back((frame, false));
+                // B / BI: presented as decoded. Undecodable header: kept as read.
+                _ => {
+                    frame.pts = dts;
+                    queue.push_back((frame, true));
+                }
             }
-            // B / BI: presented as decoded. Undecodable header: kept as read.
-            _ => {
-                frame.pts = dts;
-                queue.push_back((frame, true));
-            }
+        } else {
+            queue.push_back((frame, true));
         }
         if queue.len() > MAX_HELD {
             self.place_front();
