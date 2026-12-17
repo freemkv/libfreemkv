@@ -196,6 +196,69 @@ impl SgIoTransport {
         fd
     }
 
+    // Close the dead/detached fd and reopen in the background (with inline fallback
+    // if the recovery-thread cap is reached or spawning fails).
+    fn schedule_reopen(&mut self) {
+        let old_fd = self.fd;
+        self.fd = -1;
+        let path = self.device_path.clone();
+        let recovery = self.fd_recovery.clone();
+        let dead = self.dead.clone();
+
+        // Cap outstanding recovery threads (past MAX a sustained wedge spawns
+        // unbounded threads); the atomic reservation lives in `fd_handoff`. A
+        // failed spawn (resource limit) gives the slot back and works inline.
+        let closed_async = reserve_recovery_slot(&RECOVERY_THREADS, MAX_RECOVERY_THREADS) && {
+            let spawned = std::thread::Builder::new().spawn(move || {
+                if old_fd >= 0 {
+                    unsafe { libc::close(old_fd) };
+                }
+                release_recovery_slot(&RECOVERY_THREADS);
+            });
+            if spawned.is_err() {
+                release_recovery_slot(&RECOVERY_THREADS);
+            }
+            spawned.is_ok()
+        };
+        if !closed_async && old_fd >= 0 {
+            unsafe { libc::close(old_fd) };
+        }
+
+        let reopened_async = reserve_recovery_slot(&RECOVERY_THREADS, MAX_RECOVERY_THREADS) && {
+            let thread_path = path.clone();
+            let pending = self.reopen_pending.clone();
+            pending.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let thread_pending = pending.clone();
+            let spawned = std::thread::Builder::new().spawn(move || {
+                let new_fd = Self::reopen_fd(&thread_path);
+                if new_fd >= 0 {
+                    // Hand the fd to the transport. Comes back to us only if
+                    // nobody there will ever close it: another recovery thread
+                    // won the slot, or Drop already tore the transport down.
+                    if let Some(orphan) = publish_recovered_fd(&recovery, &dead, new_fd) {
+                        unsafe { libc::close(orphan) };
+                    }
+                }
+                // After the publish: a waiter that sees zero re-checks the slot.
+                thread_pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                release_recovery_slot(&RECOVERY_THREADS);
+            });
+            if spawned.is_err() {
+                pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                release_recovery_slot(&RECOVERY_THREADS);
+            }
+            spawned.is_ok()
+        };
+        if !reopened_async {
+            // Over the cap or no thread: reopen inline (blocking this call
+            // briefly); a failure leaves fd < 0 (DeviceNotFound from then on).
+            let new_fd = Self::reopen_fd(&path);
+            if new_fd >= 0 {
+                self.fd = new_fd;
+            }
+        }
+    }
+
     // Map errno from a failed open(): EACCES -> DevicePermission, ENOENT/ENXIO/
     // ENODEV -> DeviceNotFound, else (EMFILE, EIO, EBUSY) IoError, so the real
     // cause is not reported as an unplug. No English text (app layer localizes).
@@ -425,14 +488,20 @@ impl ScsiTransport for SgIoTransport {
             DataDirection::FromDevice => SG_DXFER_FROM_DEV,
             DataDirection::ToDevice => SG_DXFER_TO_DEV,
         };
+        // Only pass a data buffer when transferring data; matches macOS/Windows.
+        let (dxfer_len, dxferp) = if direction == DataDirection::None {
+            (0u32, std::ptr::null_mut())
+        } else {
+            (data.len() as u32, data.as_mut_ptr())
+        };
         let mut sense = [0u8; 32];
         let mut hdr: sg_io_hdr = unsafe { std::mem::zeroed() };
         hdr.interface_id = b'S' as i32;
         hdr.dxfer_direction = dxfer_direction;
         hdr.cmd_len = cmd_len;
         hdr.mx_sb_len = sense.len() as u8;
-        hdr.dxfer_len = data.len() as u32;
-        hdr.dxferp = data.as_mut_ptr();
+        hdr.dxfer_len = dxfer_len;
+        hdr.dxferp = dxferp;
         hdr.cmdp = cdb.as_ptr();
         hdr.sbp = sense.as_mut_ptr();
         hdr.timeout = super::effective_timeout_ms(timeout_ms);
@@ -446,14 +515,24 @@ impl ScsiTransport for SgIoTransport {
 
         if ret < 0 {
             let errno = std::io::Error::last_os_error();
+            let raw_errno = errno.raw_os_error().unwrap_or(0);
             tracing::warn!(
                 target: "freemkv::scsi",
                 phase = "ioctl_err",
                 opcode = opcode,
-                errno = errno.raw_os_error().unwrap_or(0),
+                errno = raw_errno,
                 exec_elapsed_ms,
                 "ioctl(SG_IO) returned <0"
             );
+            // A USB drive reset/re-enumeration often fails ioctl(SG_IO) directly with
+            // ENODEV/ENXIO/EIO rather than returning 0 with host_status != 0. Close the
+            // detached fd and schedule reopen so subsequent commands can recover cleanly.
+            if matches!(raw_errno, libc::ENODEV | libc::ENXIO | libc::EIO) {
+                if removal == Some(ALLOW) {
+                    self.allow_transport_failed = true;
+                }
+                self.schedule_reopen();
+            }
             return Err(Error::IoError { source: errno });
         }
 
@@ -477,68 +556,7 @@ impl ScsiTransport for SgIoTransport {
             if removal == Some(ALLOW) {
                 self.allow_transport_failed = true;
             }
-            // Spawn recovery: close old fd, open new one in background.
-            // This prevents the main thread from blocking on close() while
-            // the kernel finishes the previous ioctl.
-            let old_fd = self.fd;
-            self.fd = -1;
-            let path = self.device_path.clone();
-            let recovery = self.fd_recovery.clone();
-            let dead = self.dead.clone();
-
-            // Cap outstanding recovery threads (past MAX a sustained wedge spawns
-            // unbounded threads); the atomic reservation lives in `fd_handoff`. A
-            // failed spawn (resource limit) gives the slot back and works inline.
-            let closed_async = reserve_recovery_slot(&RECOVERY_THREADS, MAX_RECOVERY_THREADS) && {
-                let spawned = std::thread::Builder::new().spawn(move || {
-                    if old_fd >= 0 {
-                        unsafe { libc::close(old_fd) };
-                    }
-                    release_recovery_slot(&RECOVERY_THREADS);
-                });
-                if spawned.is_err() {
-                    release_recovery_slot(&RECOVERY_THREADS);
-                }
-                spawned.is_ok()
-            };
-            if !closed_async && old_fd >= 0 {
-                unsafe { libc::close(old_fd) };
-            }
-
-            let reopened_async = reserve_recovery_slot(&RECOVERY_THREADS, MAX_RECOVERY_THREADS)
-                && {
-                    let thread_path = path.clone();
-                    let pending = self.reopen_pending.clone();
-                    pending.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                    let thread_pending = pending.clone();
-                    let spawned = std::thread::Builder::new().spawn(move || {
-                        let new_fd = Self::reopen_fd(&thread_path);
-                        if new_fd >= 0 {
-                            // Hand the fd to the transport. Comes back to us only if
-                            // nobody there will ever close it: another recovery thread
-                            // won the slot, or Drop already tore the transport down.
-                            if let Some(orphan) = publish_recovered_fd(&recovery, &dead, new_fd) {
-                                unsafe { libc::close(orphan) };
-                            }
-                        }
-                        // After the publish: a waiter that sees zero re-checks the slot.
-                        thread_pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                        release_recovery_slot(&RECOVERY_THREADS);
-                    });
-                    if spawned.is_err() {
-                        pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                        release_recovery_slot(&RECOVERY_THREADS);
-                    }
-                    spawned.is_ok()
-                };
-            if !reopened_async {
-                // Over the cap or no thread: reopen inline (blocking this call
-                // briefly); a failure leaves fd < 0 (DeviceNotFound from then on).
-                let new_fd = Self::reopen_fd(&path);
-                if new_fd >= 0 {
-                    self.fd = new_fd;
-                }
-            }
+            self.schedule_reopen();
 
             return Err(Error::ScsiError {
                 opcode: cdb[0],
@@ -579,7 +597,7 @@ impl ScsiTransport for SgIoTransport {
             self.prevent_held = false;
         }
         let resid = hdr.resid.max(0) as usize;
-        let bytes_transferred = data.len().saturating_sub(resid);
+        let bytes_transferred = (dxfer_len as usize).saturating_sub(resid);
         tracing::trace!(
             target: "freemkv::scsi",
             phase = "ok",

@@ -752,10 +752,11 @@ fn stalled_read_fails_only_that_cdb() {
         .rule_n(is_read, FakeMode::Stall, 1);
     let mut d = Drive::from_transport(Box::new(t));
     let mut buf = vec![0u8; 2048];
-    assert!(matches!(
-        d.read(1, 1, &mut buf, false),
-        Err(Error::DiscRead { .. })
-    ));
+    let err = d.read(1, 1, &mut buf, false).unwrap_err();
+    assert!(
+        err.is_scsi_transport_failure(),
+        "stalled READ must surface as transport failure (not dirty-disc E6000), got {err:?}"
+    );
     assert!(d.read(2, 1, &mut buf, false).is_ok());
     assert_eq!(fake.count(is_read), 2);
 }

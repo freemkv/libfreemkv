@@ -1312,6 +1312,14 @@ impl Drive {
                     "Drive::read checked_exec failed"
                 );
 
+                // A dead-bus / disconnected-drive fault (SCSI 0xFF, IoError, DeviceNotFound)
+                // is NOT a dirty/scratched sector: preserve the transport error (E4000 / E5000 /
+                // E1000) rather than flattening it into E6000 ("disc may be dirty or scratched").
+                // `is_scsi_transport_failure()` remains true and `scsi_sense()` remains None.
+                if e.is_scsi_transport_failure() {
+                    return Err(e);
+                }
+
                 // /dev/sr0 pread fallback (Linux only): sr_mod auto-retries reads
                 // (~5x). Empirically (BU40N + UHD disc, 2026-05-08) this recovers
                 // ~50% of bad sectors that a single-shot SG_IO READ misses.

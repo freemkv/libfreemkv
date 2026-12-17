@@ -712,6 +712,11 @@ fn read_transport_failure_status_preserved_for_marginal_routing() {
     let err = d.read(7, 1, &mut buf, false).unwrap_err();
     assert!(err.is_scsi_transport_failure());
     assert!(err.scsi_sense().is_none());
+    assert_eq!(
+        err.code(),
+        crate::error::E_SCSI_ERROR,
+        "a dead-bus transport failure must surface as E4000, not dirty-disc E6000: got {err}"
+    );
 }
 
 // extract_scsi_context must map the two dead-bus faults (IoError,

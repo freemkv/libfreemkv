@@ -12,6 +12,7 @@ use crate::error::{Error, Result};
 use crate::halt::Halt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 // Native calls run on the operation thread, retaining its diagnostic subscriber.
 #[unsafe(no_mangle)]
@@ -50,6 +51,19 @@ struct ShimDriveInfo {
 // shim_open_exclusive's result when the cancel byte was set (`SHIM_CANCELLED` in the shim).
 const SHIM_CANCELLED: i32 = -6;
 
+// Apple SCSITask.h SCSIServiceResponse values: only TASK_COMPLETE (2) and
+// LINK_COMMAND_COMPLETE (3) carry a real SPC-4 SCSI status byte in task_status.
+// SERVICE_DELIVERY_OR_TARGET_FAILURE (1) puts an IOKit delivery error (1..=5,
+// e.g. 4 = kSCSITaskStatus_DeviceNotPresent) in task_status instead.
+const K_SCSI_SERVICE_RESPONSE_TASK_COMPLETE: u8 = 2;
+const K_SCSI_SERVICE_RESPONSE_LINK_COMMAND_COMPLETE: u8 = 3;
+
+// Bounded wait for a USB optical drive to re-enumerate after a transport fault
+// (bus/port reset) before giving up on reopen. Sliced via Halt::wait so Stop
+// cancels within WAIT_SLICE (20 ms).
+const REOPEN_BUDGET: Duration = Duration::from_secs(8);
+const REOPEN_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
 unsafe extern "C" {
     fn shim_open_exclusive(bsd_name: *const u8, cancel: *const u8) -> i32;
     fn shim_close();
@@ -63,6 +77,7 @@ unsafe extern "C" {
         sense_out: *mut u8,
         sense_len: u32,
         task_status_out: *mut u8,
+        service_response_out: *mut u8,
         transfer_count: *mut u64,
         timeout_ms: u32,
     ) -> i32;
@@ -114,9 +129,98 @@ fn map_shim_open_error(rc: i32, path: String, kr: u32) -> Error {
     }
 }
 
+/// Drive identity captured at open time so a USB re-enumeration (which assigns
+/// a fresh IOKit registry ID) can be uniquely matched during reopen-after-fault.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReopenTarget {
+    selector: String,
+    vendor: String,
+    model: String,
+    firmware: String,
+}
+
+fn capture_reopen_target(selector: &str) -> ReopenTarget {
+    let drives = list_drives();
+    let matched = drives.iter().find(|d| {
+        d.path == selector
+            || d.display_name == selector
+            || bsd_name_of(Path::new(&d.path)).ok() == Some(selector)
+    });
+    match matched {
+        Some(d) => ReopenTarget {
+            selector: bsd_name_of(Path::new(&d.path))
+                .unwrap_or(selector)
+                .to_string(),
+            vendor: d.vendor.clone(),
+            model: d.model.clone(),
+            firmware: d.firmware.clone(),
+        },
+        None => ReopenTarget {
+            selector: selector.to_string(),
+            vendor: String::new(),
+            model: String::new(),
+            firmware: String::new(),
+        },
+    }
+}
+
+/// Pick the selector to reopen after a transport fault.
+///
+/// Prefers the exact original selector if still present; otherwise requires a
+/// unique `(vendor, model, firmware)` match across enumerated optical drives
+/// so we never hijack a second identical drive.
+fn find_reopen_selector(target: &ReopenTarget, drives: &[super::DriveInfo]) -> Option<String> {
+    if let Some(exact) = drives.iter().find(|d| {
+        bsd_name_of(Path::new(&d.path)).ok() == Some(target.selector.as_str())
+            || d.path == target.selector
+            || d.display_name == target.selector
+    }) {
+        return Some(
+            bsd_name_of(Path::new(&exact.path))
+                .unwrap_or(&exact.path)
+                .to_string(),
+        );
+    }
+    if target.vendor.is_empty() && target.model.is_empty() {
+        return None;
+    }
+    let mut matches = drives.iter().filter(|d| {
+        d.vendor == target.vendor && d.model == target.model && d.firmware == target.firmware
+    });
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        // Ambiguous: multiple drives share the same vendor/model/firmware.
+        return None;
+    }
+    Some(
+        bsd_name_of(Path::new(&first.path))
+            .unwrap_or(&first.path)
+            .to_string(),
+    )
+}
+
+fn delivery_status_name(task_status: u8) -> &'static str {
+    match task_status {
+        1 => "TaskTimeoutOccurred",
+        2 => "ProtocolTimeoutOccurred",
+        3 => "DeviceNotResponding",
+        4 => "DeviceNotPresent",
+        5 => "DeliveryFailure",
+        0xFF => "NoStatus",
+        _ => "Unknown",
+    }
+}
+
 pub struct MacScsiTransport {
     /// The last command's sense-key specific progress indication (§2.11).
     last_progress: Option<u16>,
+    /// Target identity for reopen-after-fault (`None` for selftest fake devices).
+    reopen_target: Option<ReopenTarget>,
+    /// Cancellation token used for bounded reopen waits.
+    halt: Halt,
+    /// True after a transport fault whose reopen attempt did not succeed yet;
+    /// prevents repeated multi-second reopen stalls on subsequent commands.
+    handle_dead: bool,
 }
 
 unsafe impl Send for MacScsiTransport {}
@@ -126,6 +230,7 @@ impl MacScsiTransport {
     /// being cancelled, and a cancelled open is [`Error::Halted`] (stop design §2.9 M2).
     pub fn open(device: &Path, halt: &Halt) -> Result<Self> {
         let bsd_name = bsd_name_of(device)?;
+        let reopen_target = capture_reopen_target(bsd_name);
 
         // Enforce single-instance: the shim's global handle can't back two
         // live transports safely. Bail rather than corrupt shared state.
@@ -150,7 +255,88 @@ impl MacScsiTransport {
 
         Ok(MacScsiTransport {
             last_progress: None,
+            reopen_target: Some(reopen_target),
+            halt: halt.clone(),
+            handle_dead: false,
         })
+    }
+
+    fn try_reopen_once(&mut self) -> Result<bool> {
+        self.halt.check()?;
+        let Some(target) = self.reopen_target.as_ref() else {
+            return Ok(false);
+        };
+        let drives = list_drives();
+        let Some(selector) = find_reopen_selector(target, &drives) else {
+            return Ok(false);
+        };
+        let mut sel_c = selector.as_bytes().to_vec();
+        sel_c.push(0);
+        let rc = unsafe { shim_open_exclusive(sel_c.as_ptr(), cancel_byte(&self.halt)) };
+        if rc == SHIM_CANCELLED {
+            return Err(Error::Halted);
+        }
+        if rc == 0 {
+            let old_selector = target.selector.clone();
+            if let Some(t) = self.reopen_target.as_mut() {
+                t.selector = selector.clone();
+            }
+            self.handle_dead = false;
+            tracing::info!(
+                target: "freemkv::scsi::macos",
+                old_selector = %old_selector,
+                new_selector = %selector,
+                "macOS drive reopened after transport fault"
+            );
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Tear down the dead IOKit handle and wait up to `REOPEN_BUDGET` for the
+    /// drive to re-enumerate (e.g. after a USB bridge reset) and reopen it.
+    /// Does not retry the failed command itself — callers still see the fault.
+    fn recover_after_transport_fault(&mut self) {
+        if self.reopen_target.is_none() {
+            return;
+        }
+        unsafe { shim_close() };
+        self.handle_dead = true;
+        if self.halt.is_cancelled() {
+            return;
+        }
+        let started = Instant::now();
+        let deadline = started + REOPEN_BUDGET;
+        tracing::warn!(
+            target: "freemkv::scsi::macos",
+            budget_ms = REOPEN_BUDGET.as_millis() as u64,
+            "macOS transport fault: waiting for drive re-enumeration to reopen"
+        );
+        loop {
+            match self.try_reopen_once() {
+                Ok(true) => {
+                    tracing::info!(
+                        target: "freemkv::scsi::macos",
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "macOS drive recovery succeeded"
+                    );
+                    return;
+                }
+                Err(Error::Halted) => return,
+                Ok(false) | Err(_) => {}
+            }
+            if Instant::now() >= deadline {
+                tracing::warn!(
+                    target: "freemkv::scsi::macos",
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "macOS drive did not reappear within reopen budget"
+                );
+                return;
+            }
+            if self.halt.wait(REOPEN_POLL_INTERVAL).is_err() {
+                return;
+            }
+        }
     }
 }
 
@@ -198,12 +384,28 @@ impl ScsiTransport for MacScsiTransport {
 
         let mut sense = [0u8; K_SENSE_DATA_SIZE];
         let mut task_status: u8 = 0xFF;
+        let mut service_response: u8 = K_SCSI_SERVICE_RESPONSE_TASK_COMPLETE;
         let mut transfer_count: u64 = 0;
 
         // Reject an over-length CDB rather than truncating it; the guard
         // lives in `scsi::checked_cdb_len`, shared with Linux and Windows
         // so it cannot drift per platform again.
         let cdb_len = super::checked_cdb_len(cdb, K_MAX_CDB_SIZE)?;
+
+        // If a previous transport fault left the handle closed, try one quick
+        // non-blocking reopen before giving up immediately (avoiding repeated
+        // multi-second stalls on a permanently unplugged drive).
+        if self.handle_dead {
+            if !self.try_reopen_once()? {
+                return Err(Error::ScsiError {
+                    opcode: cdb.first().copied().unwrap_or(0),
+                    status: super::SCSI_STATUS_TRANSPORT_FAILURE,
+                    sense: None,
+                });
+            }
+        }
+
+        let exec_t0 = Instant::now();
         let kr = unsafe {
             shim_execute(
                 cdb.as_ptr(),
@@ -214,24 +416,53 @@ impl ScsiTransport for MacScsiTransport {
                 sense.as_mut_ptr(),
                 K_SENSE_DATA_SIZE as u32,
                 &mut task_status,
+                &mut service_response,
                 &mut transfer_count,
                 // SCSITaskLib.h SetTimeoutDuration: zero is "Wait Forever", so 0 becomes the default.
                 super::effective_timeout_ms(timeout_ms),
             )
         };
+        let exec_elapsed_ms = exec_t0.elapsed().as_millis() as u64;
 
+        let opcode = cdb.first().copied().unwrap_or(0);
         if kr != 0 {
             // Log the IOKit return before collapsing it — `execute()` used
             // to discard `kr` with no tracing, unlike Linux/Windows, leaving
             // resource contention and a real hardware wedge indistinguishable.
             tracing::warn!(
                 target: "freemkv::scsi",
-                opcode = cdb.first().copied().unwrap_or(0),
+                opcode,
                 kr,
+                exec_elapsed_ms,
                 "shim_execute failed"
             );
+            self.recover_after_transport_fault();
             return Err(Error::ScsiError {
-                opcode: cdb.first().copied().unwrap_or(0),
+                opcode,
+                status: super::SCSI_STATUS_TRANSPORT_FAILURE,
+                sense: None,
+            });
+        }
+
+        // Apple SCSITask.h: ExecuteTaskSync returns kIOReturnSuccess even when
+        // serviceResponse == kSCSIServiceResponse_SERVICE_DELIVERY_OR_TARGET_FAILURE (1).
+        // In that case task_status is Apple's 1..=5 delivery-error enum (e.g.
+        // 4 = DeviceNotPresent, 5 = DeliveryFailure), NOT an SPC-4 SCSI status.
+        if service_response != K_SCSI_SERVICE_RESPONSE_TASK_COMPLETE
+            && service_response != K_SCSI_SERVICE_RESPONSE_LINK_COMMAND_COMPLETE
+        {
+            tracing::warn!(
+                target: "freemkv::scsi",
+                opcode,
+                service_response,
+                task_status,
+                delivery_reason = delivery_status_name(task_status),
+                exec_elapsed_ms,
+                "macOS SCSI service delivery failure (device disconnected or bus reset)"
+            );
+            self.recover_after_transport_fault();
+            return Err(Error::ScsiError {
+                opcode,
                 status: super::SCSI_STATUS_TRANSPORT_FAILURE,
                 sense: None,
             });
@@ -242,7 +473,7 @@ impl ScsiTransport for MacScsiTransport {
             self.last_progress =
                 parsed.and_then(|_| super::parse_sense_progress(&sense, K_SENSE_DATA_SIZE as u8));
             return Err(Error::ScsiError {
-                opcode: cdb.first().copied().unwrap_or(0),
+                opcode,
                 status: task_status,
                 sense: parsed,
             });
@@ -253,7 +484,7 @@ impl ScsiTransport for MacScsiTransport {
             // Clamp to the buffer length (matches Linux's structural bound)
             // so a lying drive/shim can't produce a bytes_transferred that
             // exceeds the buffer a future caller might slice with.
-            bytes_transferred: (transfer_count as usize).min(data.len()),
+            bytes_transferred: (transfer_count as usize).min(buf_len as usize),
             sense,
         })
     }

@@ -825,7 +825,8 @@ void shim_close(void) {
 int shim_execute(const unsigned char *cdb, unsigned char cdb_len,
                  void *buf, unsigned int buf_len, int data_in,
                  unsigned char *sense_out, unsigned int sense_len,
-                 unsigned char *task_status_out, unsigned long long *transfer_count,
+                 unsigned char *task_status_out, unsigned char *service_response_out,
+                 unsigned long long *transfer_count,
                  unsigned int timeout_ms) {
     if (!g_handle.scsi) return -1;
 
@@ -857,15 +858,23 @@ int shim_execute(const unsigned char *cdb, unsigned char cdb_len,
     SCSI_Sense_Data sense;
     memset(&sense, 0, sizeof(sense));
     SCSITaskStatus status = 0xFF;
+    SCSIServiceResponse service_response = kSCSIServiceResponse_TASK_COMPLETE;
     UInt64 count = 0;
 
     IOReturn kr = (*task)->ExecuteTaskSync(task, &sense, &status, &count);
+    if (kr == kIOReturnSuccess && (*task)->GetSCSIServiceResponse) {
+        SCSIServiceResponse sr = kSCSIServiceResponse_TASK_COMPLETE;
+        if ((*task)->GetSCSIServiceResponse(task, &sr) == kIOReturnSuccess) {
+            service_response = sr;
+        }
+    }
 
     if (sense_out && sense_len > 0) {
         size_t copy = sense_len < sizeof(sense) ? sense_len : sizeof(sense);
         memcpy(sense_out, &sense, copy);
     }
     if (task_status_out) *task_status_out = (unsigned char)status;
+    if (service_response_out) *service_response_out = (unsigned char)service_response;
     if (transfer_count) *transfer_count = count;
 
     (*task)->Release(task);
@@ -1012,9 +1021,10 @@ static IOReturn selftest_set_sg(void *task, SCSITaskSGElement *sg, UInt8 entries
 static IOReturn selftest_set_timeout(void *task, UInt32 ms) {
     (void)task; g_selftest_timeout_ms = ms; return kIOReturnSuccess;
 }
-// What the fake's ExecuteTaskSync reports; defaults to success (GOOD, 0 bytes, no sense).
+// What the fake's ExecuteTaskSync reports; defaults to success (GOOD, TASK_COMPLETE, 0 bytes, no sense).
 static volatile IOReturn g_selftest_kr;
 static volatile SCSITaskStatus g_selftest_status;
+static volatile SCSIServiceResponse g_selftest_service_response = kSCSIServiceResponse_TASK_COMPLETE;
 static volatile UInt64 g_selftest_count;
 static UInt8 g_selftest_sense[32];
 
@@ -1027,12 +1037,19 @@ static IOReturn selftest_execute(void *task, SCSI_Sense_Data *sense, SCSITaskSta
     return g_selftest_kr;
 }
 
+static IOReturn selftest_get_service_response(void *task, SCSIServiceResponse *out_sr) {
+    (void)task;
+    if (out_sr) *out_sr = g_selftest_service_response;
+    return kIOReturnSuccess;
+}
+
 static SCSITaskInterface g_selftest_task_vt = {
     .Release = selftest_release,
     .SetCommandDescriptorBlock = selftest_set_cdb,
     .SetScatterGatherEntries = selftest_set_sg,
     .SetTimeoutDuration = selftest_set_timeout,
     .ExecuteTaskSync = selftest_execute,
+    .GetSCSIServiceResponse = selftest_get_service_response,
 };
 static SCSITaskInterface *g_selftest_task = &g_selftest_task_vt;
 
@@ -1054,6 +1071,7 @@ __attribute__((visibility("hidden"))) int shim_selftest_install_fake_device(void
     g_selftest_timeout_ms = 0;
     g_selftest_kr = kIOReturnSuccess;
     g_selftest_status = kSCSITaskStatus_GOOD;
+    g_selftest_service_response = kSCSIServiceResponse_TASK_COMPLETE;
     g_selftest_count = 0;
     memset(g_selftest_sense, 0, sizeof(g_selftest_sense));
     pthread_mutex_unlock(&g_handle_lock);
@@ -1061,15 +1079,22 @@ __attribute__((visibility("hidden"))) int shim_selftest_install_fake_device(void
 }
 
 // Sets what the fake device's next tasks report: IOReturn, SCSI status, bytes moved, and
-// (32 bytes, or NULL for none) the sense data.
+// (32 bytes, or NULL for none) the sense data. Resets serviceResponse to TASK_COMPLETE.
 __attribute__((visibility("hidden"))) void shim_selftest_set_execute(int kr, unsigned char status,
                                                                      unsigned long long count,
                                                                      const unsigned char *sense) {
     g_selftest_kr = (IOReturn)kr;
     g_selftest_status = (SCSITaskStatus)status;
+    g_selftest_service_response = kSCSIServiceResponse_TASK_COMPLETE;
     g_selftest_count = count;
     memset(g_selftest_sense, 0, sizeof(g_selftest_sense));
     if (sense) memcpy(g_selftest_sense, sense, sizeof(g_selftest_sense));
+}
+
+// Overrides the SCSIServiceResponse reported by the fake task (e.g.,
+// kSCSIServiceResponse_SERVICE_DELIVERY_OR_TARGET_FAILURE = 1).
+__attribute__((visibility("hidden"))) void shim_selftest_set_service_response(unsigned char sr) {
+    g_selftest_service_response = (SCSIServiceResponse)sr;
 }
 
 // Makes shim_open_exclusive treat any BSD selector as an optical drive (its

@@ -524,6 +524,7 @@ impl ScsiTransport for SptiTransport {
         data: &mut [u8],
         timeout_ms: u32,
     ) -> Result<ScsiResult> {
+        let exec_t0 = std::time::Instant::now();
         self.last_progress = None;
         // Zero the data buffer for reads to prevent returning uninitialized data
         // if the driver doesn't fully update DataTransferLength.
@@ -555,7 +556,12 @@ impl ScsiTransport for SptiTransport {
                 sense: None,
             });
         }
-        sptwb.spt.DataTransferLength = data.len() as u32;
+        let transfer_len = if direction == DataDirection::None {
+            0usize
+        } else {
+            data.len()
+        };
+        sptwb.spt.DataTransferLength = transfer_len as u32;
         // Round up to the next whole second (SPTI's TimeOutValue has no
         // sub-second resolution) rather than truncating — truncation
         // broke 1500ms fast-reads on Drive::read.
@@ -566,13 +572,13 @@ impl ScsiTransport for SptiTransport {
         // SCSI/SAS HBAs, where misalignment fails the IOCTL outright).
         let mask = self.alignment_mask;
         let needs_bounce =
-            !data.is_empty() && mask != 0 && (data.as_mut_ptr() as usize) & mask != 0;
-        let data_ptr: *mut u8 = if data.is_empty() {
+            transfer_len > 0 && mask != 0 && (data.as_mut_ptr() as usize) & mask != 0;
+        let data_ptr: *mut u8 = if transfer_len == 0 {
             std::ptr::null_mut()
         } else if needs_bounce {
             // Over-allocate by `mask` so an aligned start exists within. Reused
             // across commands; not resized again until the copy-back below.
-            let want = data.len() + mask;
+            let want = transfer_len + mask;
             if self.bounce.len() < want {
                 self.bounce.resize(want, 0);
             }
@@ -584,7 +590,7 @@ impl ScsiTransport for SptiTransport {
             // after.)
             if direction == DataDirection::ToDevice {
                 unsafe {
-                    std::ptr::copy_nonoverlapping(data.as_ptr(), aligned_ptr, data.len());
+                    std::ptr::copy_nonoverlapping(data.as_ptr(), aligned_ptr, transfer_len);
                 }
             }
             aligned_ptr
@@ -633,6 +639,7 @@ impl ScsiTransport for SptiTransport {
             "Windows SCSI driver response (reported length is not proof of device acceptance)"
         );
 
+        let exec_elapsed_ms = exec_t0.elapsed().as_millis() as u64;
         if ok == 0 {
             // Capture the Win32 error before returning — this hot path used
             // to omit it, collapsing struct-layout bugs, access-denied, and
@@ -641,6 +648,7 @@ impl ScsiTransport for SptiTransport {
                 target: "freemkv::scsi",
                 opcode = cdb.first().copied().unwrap_or(0),
                 last_error,
+                exec_elapsed_ms,
                 "DeviceIoControl(IOCTL_SCSI_PASS_THROUGH_DIRECT) failed"
             );
             // Driver-level failure. Bubble up; in-library handle recovery
@@ -671,7 +679,7 @@ impl ScsiTransport for SptiTransport {
         // Clamp to the caller's buffer length, matching Linux/macOS: a
         // driver that reports DataTransferLength > data.len() must never let
         // callers read past the buffer they handed in.
-        let transferred = (sptwb.spt.DataTransferLength as usize).min(data.len());
+        let transferred = (sptwb.spt.DataTransferLength as usize).min(transfer_len);
 
         // If we bounced a FROM-device read, copy the aligned scratch back
         // into the caller's buffer (only the bytes actually transferred).

@@ -1,7 +1,7 @@
 use super::{
-    K_MAX_CDB_SIZE, MacScsiTransport, OPEN, SHIM_CANCELLED, ShimDriveInfo, bsd_name_of,
-    cancel_byte, cstr_to_str, device_path_for_selector, disc_presence, drive_info_from_shim,
-    map_shim_open_error,
+    K_MAX_CDB_SIZE, MacScsiTransport, OPEN, ReopenTarget, SHIM_CANCELLED, ShimDriveInfo,
+    bsd_name_of, cancel_byte, cstr_to_str, device_path_for_selector, disc_presence,
+    drive_info_from_shim, find_reopen_selector, map_shim_open_error,
 };
 use crate::error::Error;
 use crate::halt::{Halt, WAIT_SLICE};
@@ -212,6 +212,9 @@ fn execute_rejects_an_oversized_cdb_before_the_shim() {
     assert_eq!(unsafe { shim_selftest_install_fake_device() }, 0);
     let mut transport = MacScsiTransport {
         last_progress: None,
+        reopen_target: None,
+        halt: Halt::new(),
+        handle_dead: false,
     };
     for len in [K_MAX_CDB_SIZE + 1, 256 + 6] {
         let r = transport.execute(&vec![0u8; len], DataDirection::None, &mut [], 1_000);
@@ -251,6 +254,7 @@ unsafe extern "C" {
     fn shim_selftest_install_fake_device() -> i32;
     fn shim_selftest_last_timeout_ms() -> u32;
     fn shim_selftest_set_execute(kr: i32, status: u8, count: u64, sense: *const u8);
+    fn shim_selftest_set_service_response(sr: u8);
     fn shim_selftest_fake_optical(on: i32);
 }
 
@@ -547,6 +551,9 @@ fn shim_selftest_timeout_ms_is_passed_through() {
     assert_eq!(unsafe { shim_selftest_install_fake_device() }, 0);
     let mut transport = MacScsiTransport {
         last_progress: None,
+        reopen_target: None,
+        halt: Halt::new(),
+        handle_dead: false,
     };
     for timeout_ms in [1, 5_000, 10_000, 12_345, 60_000] {
         let r = transport.execute(&[0u8; 6], DataDirection::None, &mut [], timeout_ms);
@@ -597,6 +604,9 @@ fn execute_on_fake(
     };
     let mut transport = MacScsiTransport {
         last_progress: None,
+        reopen_target: None,
+        halt: Halt::new(),
+        handle_dead: false,
     };
     let r = transport.execute(&[0u8; 6], DataDirection::FromDevice, data, 1_000);
     (transport, r)
@@ -663,4 +673,97 @@ fn shim_selftest_transfer_count_is_clamped_to_the_buffer() {
         let (_t, r) = execute_on_fake(0, 0, count, None, &mut [0u8; 512]);
         assert_eq!(r.expect("GOOD").bytes_transferred, want, "count {count}");
     }
+}
+
+/// Apple SCSITask.h: ExecuteTaskSync returns kIOReturnSuccess even when
+/// serviceResponse == kSCSIServiceResponse_SERVICE_DELIVERY_OR_TARGET_FAILURE (1)
+/// and task_status == kSCSITaskStatus_DeviceNotPresent (4). That must classify
+/// as SCSI_STATUS_TRANSPORT_FAILURE (0xFF), never as a drive-returned status 4.
+#[test]
+fn shim_selftest_service_delivery_failure_classifies_as_transport_failure() {
+    let _globals = FakeDeviceGuard(shim_globals());
+    for delivery_status in [1u8, 2, 3, 4, 5] {
+        assert!(
+            !OPEN.swap(true, Ordering::Acquire),
+            "OPEN held outside SHIM_GLOBALS"
+        );
+        assert_eq!(unsafe { shim_selftest_install_fake_device() }, 0);
+        unsafe {
+            shim_selftest_set_execute(0, delivery_status, 0, std::ptr::null());
+            // kSCSIServiceResponse_SERVICE_DELIVERY_OR_TARGET_FAILURE = 1
+            shim_selftest_set_service_response(1);
+        }
+        let mut transport = MacScsiTransport {
+            last_progress: None,
+            reopen_target: None,
+            halt: Halt::new(),
+            handle_dead: false,
+        };
+        let r = transport.execute(
+            &[0x3B, 0x02, 0x93, 0, 0, 0, 0, 0, 4, 0],
+            DataDirection::ToDevice,
+            &mut [0u8; 4],
+            1_000,
+        );
+        match r {
+            Err(
+                err @ Error::ScsiError {
+                    opcode: 0x3B,
+                    status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+                    sense: None,
+                },
+            ) => assert!(err.is_scsi_transport_failure()),
+            other => panic!(
+                "delivery_status={delivery_status}: expected transport failure, got {other:?}"
+            ),
+        }
+        drop(transport);
+    }
+}
+
+#[test]
+fn find_reopen_selector_matches_reenumerated_drive_uniquely_and_refuses_ambiguity() {
+    let target = ReopenTarget {
+        selector: "ioreg:1001".into(),
+        vendor: "VENDOR".into(),
+        model: "BD-RW TEST-A".into(),
+        firmware: "1.02".into(),
+    };
+    let drive = |id: &str, model: &str| crate::scsi::DriveInfo {
+        path: id.into(),
+        display_name: id.into(),
+        vendor: "VENDOR".into(),
+        model: model.into(),
+        firmware: "1.02".into(),
+    };
+
+    // Exact selector still present -> keep it.
+    assert_eq!(
+        find_reopen_selector(&target, &[drive("ioreg:1001", "BD-RW TEST-A")]),
+        Some("ioreg:1001".into())
+    );
+    // USB re-enumeration assigned a new registry ID -> uniquely matched by identity.
+    assert_eq!(
+        find_reopen_selector(
+            &target,
+            &[
+                drive("ioreg:2001", "BD-RW TEST-A"),
+                drive("ioreg:2002", "BD-RW TEST-B"),
+            ]
+        ),
+        Some("ioreg:2001".into())
+    );
+    // Two identical drives present after old ID vanished -> refuse rather than hijack.
+    assert_eq!(
+        find_reopen_selector(
+            &target,
+            &[
+                drive("ioreg:3001", "BD-RW TEST-A"),
+                drive("ioreg:3002", "BD-RW TEST-A"),
+            ]
+        ),
+        None
+    );
+    // Drive disappeared completely -> None.
+    assert_eq!(find_reopen_selector(&target, &[]), None);
 }
