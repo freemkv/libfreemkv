@@ -2118,12 +2118,11 @@ impl<W: Write + Seek> MkvMuxer<W> {
             *b += data.len() as u64;
         }
 
-        // Correct Channels from the bitstream. For AC-3/DTS/TrueHD, if the opening frame
-        // was <= 2 ch (e.g. a stereo intro bumper), stay open to upgrade to 5.1/7.1 later.
+        // Correct Channels from the first frame the bitstream describes (IFO counts can be
+        // unreliable, and DTS-HD/TrueHD may arrive after an intro PlayItem).
         if let Some(fixup) = self.channel_fixups.get_mut(&track_idx)
             && !fixup.corrected
         {
-            let is_mp2 = matches!(fixup.source, ChannelSource::MpegLayerII(_));
             let actual = match &mut fixup.source {
                 ChannelSource::Ac3 => super::codec::ac3::acmod_channels(data).filter(|&c| c > 0),
                 ChannelSource::MpegLayerII(t) => t.observe(data),
@@ -2133,9 +2132,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 }
             };
             if let Some(actual) = actual {
-                if is_mp2 || actual > 2 {
-                    fixup.corrected = true;
-                }
+                fixup.corrected = true;
                 if actual != fixup.written {
                     let (offset, claimed) = (fixup.value_offset, fixup.claimed);
                     fixup.written = actual;
