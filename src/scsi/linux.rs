@@ -23,7 +23,7 @@ const SG_DXFER_FROM_DEV: i32 = -3;
 const SG_FLAG_Q_AT_HEAD: u32 = 0x10;
 // sg(4): size this fd's reserved buffer, which a command no larger than it reuses.
 const SG_SET_RESERVED_SIZE: u32 = 0x2275;
-/// The reserve: the largest transfer this transport issues (`max_transfer_bytes`, 1 MiB).
+/// Upper bound for the reserved buffer and detected read transfer limit.
 const SG_RESERVED_BYTES: libc::c_int = 1 << 20;
 
 /// Width of `sg_io_hdr.cmdp` as far as SG_IO is concerned: `cmd_len` is a
@@ -83,6 +83,7 @@ pub struct SgIoTransport {
     // must never be able to plant a descriptor it does not own (I/O safety).
     fd: i32,
     device_path: std::path::PathBuf,
+    max_transfer: usize,
     /// Single-slot mailbox a background recovery thread publishes a freshly
     /// opened fd into. Drained by `execute()`, or claimed by `Drop` if the
     /// transport dies first. The protocol — and the memory ordering that makes
@@ -101,6 +102,45 @@ pub struct SgIoTransport {
     reopen_pending: Arc<std::sync::atomic::AtomicUsize>,
     /// The last command's sense-key specific progress indication (§2.11).
     last_progress: Option<u16>,
+}
+
+/// Conservative fallback when Linux does not expose a queue limit.
+const FALLBACK_TRANSFER_BYTES: usize = 120 * 1024;
+
+/// Resolve the block queue behind an SG or block device and read its limits.
+fn detect_transfer_limit(sys: &Path, device: &Path) -> usize {
+    let Some(name) = device.file_name().and_then(|n| n.to_str()) else {
+        return FALLBACK_TRANSFER_BYTES;
+    };
+
+    let block = if name.starts_with("sg") {
+        let dir = sys
+            .join("class/scsi_generic")
+            .join(name)
+            .join("device/block");
+        std::fs::read_dir(dir)
+            .ok()
+            .and_then(|entries| entries.flatten().next())
+            .map(|entry| entry.file_name())
+    } else {
+        Some(std::ffi::OsString::from(name))
+    };
+
+    let Some(block) = block else {
+        return FALLBACK_TRANSFER_BYTES;
+    };
+
+    let queue = sys.join("block").join(block).join("queue");
+
+    ["max_hw_sectors_kb", "max_sectors_kb"]
+        .iter()
+        .filter_map(|field| std::fs::read_to_string(queue.join(field)).ok())
+        .filter_map(|value| value.trim().parse::<usize>().ok())
+        .filter(|&kb| kb >= 2)
+        .filter_map(|kb| kb.checked_mul(1024))
+        .min()
+        .unwrap_or(FALLBACK_TRANSFER_BYTES)
+        .min(SG_RESERVED_BYTES as usize)
 }
 
 impl SgIoTransport {
@@ -158,7 +198,9 @@ impl SgIoTransport {
             return Err((Self::map_open_error(&err, &device), err.raw_os_error()));
         }
         reserve_sg_buffer(fd);
+        let max_transfer = detect_transfer_limit(Path::new("/sys"), &device);
         Ok(SgIoTransport {
+            max_transfer,
             fd,
             device_path: device,
             fd_recovery: Arc::new(AtomicI32::new(super::fd_handoff::EMPTY)),
@@ -432,6 +474,10 @@ impl Drop for SgIoTransport {
 }
 
 impl ScsiTransport for SgIoTransport {
+    fn max_transfer_bytes(&self) -> usize {
+        self.max_transfer
+    }
+
     fn prepare(&mut self, timeout_ms: u32, halt: Option<&crate::halt::Halt>) -> Result<()> {
         self.prepare_fd(timeout_ms, halt)
     }
@@ -786,8 +832,8 @@ fn node_number(name: &str) -> u32 {
         .unwrap_or(u32::MAX)
 }
 
-// Size the sg reserve buffer to the largest read, so a read reuses it instead of the driver
-// allocating and freeing kernel pages per command. Best effort: a non-sg node refuses it.
+// Request a reserve covering the maximum supported read, so reads can reuse it
+// instead of allocating kernel pages per command. Best effort: a non-sg node refuses it.
 fn reserve_sg_buffer(fd: i32) -> bool {
     let size: libc::c_int = SG_RESERVED_BYTES;
     // SAFETY: SG_SET_RESERVED_SIZE reads one int through the pointer during the call only.
@@ -862,3 +908,7 @@ mod enumerate_tests;
 #[cfg(test)]
 #[path = "linux_reserve_tests.rs"]
 mod reserve_tests;
+
+#[cfg(test)]
+#[path = "linux_transfer_limit_tests.rs"]
+mod transfer_limit_tests;

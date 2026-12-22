@@ -395,8 +395,8 @@ pub trait ScsiTransport: Send {
     /// into chunks by the caller ([`crate::Drive::read`]) — otherwise the
     /// transport fails the whole command.
     ///
-    /// Default is a conservative 1 MiB, safe on every platform. Windows overrides with the
-    /// adapter's real `MaximumTransferLength`
+    /// Default is 1 MiB. Linux overrides with the detected device queue
+    /// limit, and Windows uses the adapter's `MaximumTransferLength`.
     fn max_transfer_bytes(&self) -> usize {
         1 << 20
     }

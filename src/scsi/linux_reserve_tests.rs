@@ -7,7 +7,10 @@ fn the_reserve_covers_the_largest_transfer() {
     let path = td.path().join("node.bin");
     std::fs::write(&path, [0u8; 16]).unwrap();
     let t = SgIoTransport::open(&path).expect("opens");
-    assert_eq!(SG_RESERVED_BYTES as usize, t.max_transfer_bytes());
+    assert!(
+        t.max_transfer_bytes() > 0 && t.max_transfer_bytes() <= SG_RESERVED_BYTES as usize,
+        "transfer limit must be positive and fit within the requested reserve"
+    );
 }
 
 // Only an sg node takes the reserve: anything else refuses it and nothing breaks.
