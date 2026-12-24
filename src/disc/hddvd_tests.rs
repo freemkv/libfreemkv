@@ -2875,3 +2875,51 @@ fn parse_xpl_titles_marks_a_title_with_a_clip_lacking_title_times() {
         assert!(!titles[0].complete, "{times}");
     }
 }
+
+// A bus that dies, or a Stop, under anything the titles are made of ends the scan: the disc's
+// playlist, the clip order, a clip's File Entry, or the clip head its streams are found in.
+// Read on without them, titles would be missing, split in parts or short of tracks.
+#[test]
+fn a_dead_bus_under_the_title_sources_ends_the_scan() {
+    use crate::error::Error;
+    let playlist_disc = || {
+        let mut disc = MemDisc::new();
+        let evos = [("FEATURE_1.EVO", 2000, 5000), ("FEATURE_2.EVO", 1800, 9000)];
+        let udf = make_hddvd_fs_xpl(&mut disc, &evos, SYNTH_XPL.as_bytes());
+        (disc, udf)
+    };
+    let vti_disc = || {
+        let mut disc = MemDisc::new();
+        let files = vec![
+            file("FEATURE_1.EVO", 100, 5000, 2000 * 2048, true),
+            file_with("HV000I01.VTI", 102, 3900, vec![0u8; 64], false),
+        ];
+        lay_hddvd_clips(&mut disc, files);
+        let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+        (disc, udf)
+    };
+    type Fixture<'a> = &'a dyn Fn() -> (MemDisc, crate::udf::UdfFs);
+    let cases: [(&str, Fixture<'_>, u32); 4] = [
+        ("playlist", &playlist_disc, 4000),
+        ("File Entry", &playlist_disc, 100),
+        ("clip head", &playlist_disc, 5000),
+        ("clip order", &vti_disc, 3900),
+    ];
+    for (what, fixture, lba) in cases {
+        let scan = |fault: fn() -> Error, sectors: u32| {
+            let (disc, udf) = fixture();
+            let mut src = FaultyDisc::new(disc, &[PART_START + lba], fault, sectors);
+            Disc::scan_hddvd_titles(&mut src, &udf, None).map(|titles| titles.len())
+        };
+        let stop: fn() -> Error = || Error::Halted;
+        for fault in BUS_FAULTS.into_iter().chain([stop]) {
+            let r = scan(fault, 0);
+            assert!(
+                matches!(&r, Err(e) if e.code() == fault().code()),
+                "{what}: {r:?}"
+            );
+        }
+        assert!(scan(bad_sector, 0).is_ok(), "{what}: a bad sector");
+        assert!(scan(failed_read_call, 500_000).is_ok(), "{what}: an image");
+    }
+}

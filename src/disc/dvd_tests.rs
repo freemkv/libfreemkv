@@ -2144,7 +2144,7 @@ fn scan_dvd_titles_dropped_head_adjusts_duration_and_chapters() {
 }
 
 // VIDEO_TS / VTS IFOs are garbage or real, BUPs are garbage or real.
-fn scan_ifo_bup(ifo_ok: bool, bup_ok: bool) -> Result<Vec<DiscTitle>> {
+fn ifo_bup_disc(ifo_ok: bool, bup_ok: bool) -> (MemDisc, crate::udf::UdfFs) {
     let mut disc = MemDisc::new();
     let vmg = build_vmg(&[(1, 1, 1)]);
     let vts = build_vts_cells(1000, 0x00, &[(0, 99, 0x00, 0x10)], &[1]);
@@ -2164,6 +2164,11 @@ fn scan_ifo_bup(ifo_ok: bool, bup_ok: bool) -> Result<Vec<DiscTitle>> {
             spec("VTS_01_0.BUP", 66, 8000, pick(bup_ok, &vts)),
         ],
     );
+    (disc, udf)
+}
+
+fn scan_ifo_bup(ifo_ok: bool, bup_ok: bool) -> Result<Vec<DiscTitle>> {
+    let (mut disc, udf) = ifo_bup_disc(ifo_ok, bup_ok);
     Disc::scan_dvd_titles(&mut disc, &udf, None).map(|r| r.0)
 }
 
@@ -3278,4 +3283,52 @@ fn a_dead_bus_in_the_unit_walk_is_the_bus_error() {
     }
     let r = walk(failed_ioctl, 500_000);
     assert!(matches!(r, Ok(None)), "{r:?}");
+}
+
+// Where `ifo_bup_disc` keeps its IFOs and their backups.
+const VMG_IFO: u32 = PART_START + 5000;
+const VTS_IFO: u32 = PART_START + 6000;
+const VMG_BUP: u32 = PART_START + 7000;
+const VTS_BUP: u32 = PART_START + 8000;
+
+// A bus fault under an IFO tries its backup once, as a damaged IFO does. When the backup is no
+// help the scan ends with the bus error: "no titles" would look like an empty disc.
+#[test]
+fn a_dead_bus_under_an_ifo_and_its_backup_ends_the_scan() {
+    use crate::error::Error;
+    use crate::udf::fixture::{BUS_FAULTS, FaultyDisc, bad_sector, failed_read_call};
+    let scan = |bup_ok: bool, at: &[u32], fault: fn() -> Error, sectors: u32| {
+        let (disc, udf) = ifo_bup_disc(true, bup_ok);
+        let mut src = FaultyDisc::new(disc, at, fault, sectors);
+        let titles = Disc::scan_dvd_titles(&mut src, &udf, None).map(|r| r.0.len());
+        (titles, src.reads)
+    };
+    for fault in BUS_FAULTS {
+        for ifo in [VMG_IFO, VTS_IFO] {
+            let (r, _) = scan(true, &[ifo], fault, 0);
+            assert_eq!(r.ok(), Some(1), "{ifo}: the backup reads");
+            let (r, _) = scan(false, &[ifo], fault, 0);
+            assert!(
+                matches!(&r, Err(e) if e.code() == fault().code()),
+                "{ifo}, bad backup: {r:?}"
+            );
+        }
+        for pair in [[VMG_IFO, VMG_BUP], [VTS_IFO, VTS_BUP]] {
+            let (r, reads) = scan(true, &pair, fault, 0);
+            assert!(
+                matches!(&r, Err(e) if e.code() == fault().code()),
+                "{pair:?}: {r:?}"
+            );
+            for copy in pair {
+                let tries = reads.iter().filter(|&&lba| lba == copy).count();
+                assert_eq!(tries, 1, "{pair:?}: {copy}");
+            }
+        }
+    }
+    // Damage, and a bad range of an image file, cost the titles under them and no more.
+    for pair in [[VMG_IFO, VMG_BUP], [VTS_IFO, VTS_BUP]] {
+        assert_eq!(scan(true, &pair, bad_sector, 0).0.ok(), Some(0));
+        let image = scan(true, &pair, failed_read_call, 500_000).0;
+        assert_eq!(image.ok(), Some(0));
+    }
 }

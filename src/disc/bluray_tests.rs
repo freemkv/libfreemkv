@@ -3264,11 +3264,12 @@ fn parse_playlist_drops_unassigned_and_ig_entries_from_the_audio_slots() {
     assert_eq!(t.streams.len(), 2, "{:?}", t.streams);
 }
 
-// A whole scan binds the authoring tool's labels by the clip that carries each stream, on
-// titles of several clips too. Only the scan knows those clips, so the record it keeps has to
-// last from the title pass to the label pass.
-#[test]
-fn a_scan_binds_labels_on_titles_of_several_clips() {
+const LABELS_LBA: u32 = PART_START + 31_000;
+const NAV_INDEX_LBA: u32 = PART_START + 31_100;
+
+// Two titles of two clips each and the authoring tool's label list (at LABELS_LBA) for the
+// first one, plus an index.bdmv (at NAV_INDEX_LBA) that starts nothing.
+fn labelled_two_clip_disc() -> MemDisc {
     let feature: StnItem = (
         b"00001",
         7000,
@@ -3330,7 +3331,13 @@ fn a_scan_binds_labels_on_titles_of_several_clips() {
     let bdmv = dir(
         "BDMV",
         20,
-        vec![],
+        vec![file_with(
+            "index.bdmv",
+            131,
+            31_100,
+            b"INDX0200".to_vec(),
+            false,
+        )],
         vec![
             dir("STREAM", 22, streams.collect(), vec![]),
             dir("CLIPINF", 24, clipinf.collect(), vec![]),
@@ -3341,7 +3348,15 @@ fn a_scan_binds_labels_on_titles_of_several_clips() {
     let mut disc = MemDisc::new();
     build_udf_skeleton(&mut disc, 10);
     lay_dir(&mut disc, &dir("", 10, vec![], vec![bdmv]));
+    disc
+}
 
+// A whole scan binds the authoring tool's labels by the clip that carries each stream, on
+// titles of several clips too. Only the scan knows those clips, so the record it keeps has to
+// last from the title pass to the label pass.
+#[test]
+fn a_scan_binds_labels_on_titles_of_several_clips() {
+    let mut disc = labelled_two_clip_disc();
     let scanned =
         Disc::scan_image(&mut disc, 500_000, &crate::disc::ScanOptions::default()).expect("scan");
     let purposes = |id: u16| -> Vec<(u16, LabelPurpose)> {
@@ -3358,4 +3373,64 @@ fn a_scan_binds_labels_on_titles_of_several_clips() {
         purposes(801),
         [(0x1200, main), (0x1100, main), (0x1101, commentary)]
     );
+}
+
+// A bus that dies under a playlist, a .clpi or a stream file's entry ends the scan with its
+// error: dropping the title would hand back a shorter list that looks complete. A bad sector
+// there, or a bad range of an image file, still costs only the titles that need it.
+#[test]
+fn a_dead_bus_under_a_playlist_or_a_clip_ends_the_scan() {
+    let scan = |lba: u32, fault: fn() -> Error, sectors: u32| {
+        let mut disc = MemDisc::new();
+        let udf = two_playlist_bd_fs(&mut disc);
+        let mut src = FaultyDisc::new(disc, &[PART_START + lba], fault, sectors);
+        Disc::scan_bluray_titles(&mut src, &udf, None).map(|titles| titles.len())
+    };
+    // 00801.mpls, 00001.clpi and the File Entry of 00001.m2ts, with the titles left.
+    for (lba, left) in [(40_000, 1), (8_000, 0), (100, 0)] {
+        for fault in BUS_FAULTS {
+            let r = scan(lba, fault, 0);
+            assert!(
+                matches!(&r, Err(e) if e.code() == fault().code()),
+                "{lba}: {r:?}"
+            );
+        }
+        assert_eq!(scan(lba, bad_sector, 0).ok(), Some(left), "{lba}");
+        let image = scan(lba, failed_read_call, 500_000);
+        assert_eq!(image.ok(), Some(left), "{lba}: image");
+    }
+}
+
+// Labels are an extra: a bus fault under them leaves the scan its titles and is logged. A Stop
+// there ends the scan as anywhere else.
+#[test]
+fn a_bus_fault_under_the_labels_keeps_the_titles_and_is_logged() {
+    let scan = |fault: fn() -> Error| {
+        let mut src = FaultyDisc::new(labelled_two_clip_disc(), &[LABELS_LBA], fault, 0);
+        Disc::scan_image(&mut src, 500_000, &crate::disc::ScanOptions::default())
+    };
+    for fault in BUS_FAULTS {
+        let (r, events) = crate::testlog::capture(|| scan(fault));
+        assert_eq!(r.expect("the titles are whole").titles.len(), 2);
+        let code = fault().code().to_string();
+        assert!(
+            events.iter().any(|e| e.level == tracing::Level::WARN
+                && e.field("phase") == Some("labels")
+                && e.field("error_code") == Some(code.as_str())),
+            "{events:?}"
+        );
+    }
+    let stopped = scan(|| Error::Halted);
+    assert!(matches!(stopped, Err(Error::Halted)));
+}
+
+// The disc's own navigation decides which title is the main one, so a dead bus under it is no
+// "the disc names none".
+#[test]
+fn a_dead_bus_under_the_navigation_ends_the_scan() {
+    for fault in BUS_FAULTS {
+        let mut src = FaultyDisc::new(labelled_two_clip_disc(), &[NAV_INDEX_LBA], fault, 0);
+        let r = Disc::scan_image(&mut src, 500_000, &crate::disc::ScanOptions::default());
+        assert!(matches!(&r, Err(e) if e.code() == fault().code()));
+    }
 }

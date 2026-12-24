@@ -260,3 +260,87 @@ pub(crate) fn file_ads(name: &str, icb_lba: u32, ads: &[(u32, u32)], long_ad: bo
         ads: ads.to_vec(),
     }
 }
+
+/// `inner`, except that a read covering a sector in `at` fails with `fault`.
+pub(crate) struct FaultyDisc<S> {
+    pub(crate) inner: S,
+    pub(crate) at: Vec<u32>,
+    pub(crate) fault: fn() -> crate::error::Error,
+    /// The size it states; 0 is a live drive.
+    pub(crate) sectors: u32,
+    /// The first sector of every read.
+    pub(crate) reads: Vec<u32>,
+}
+
+impl<S> FaultyDisc<S> {
+    pub(crate) fn new(
+        inner: S,
+        at: &[u32],
+        fault: fn() -> crate::error::Error,
+        sectors: u32,
+    ) -> Self {
+        FaultyDisc {
+            inner,
+            at: at.to_vec(),
+            fault,
+            sectors,
+            reads: Vec::new(),
+        }
+    }
+}
+
+impl<S: SectorSource> SectorSource for FaultyDisc<S> {
+    fn capacity_sectors(&self) -> u32 {
+        self.sectors
+    }
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        recovery: bool,
+    ) -> crate::error::Result<usize> {
+        self.reads.push(lba);
+        let covered = lba..lba.saturating_add(u32::from(count));
+        if self.at.iter().any(|at| covered.contains(at)) {
+            return Err((self.fault)());
+        }
+        self.inner.read_sectors(lba, count, buf, recovery)
+    }
+}
+
+/// A command that timed out, as every backend reports it.
+pub(crate) fn timed_out() -> crate::error::Error {
+    crate::error::Error::ScsiError {
+        opcode: 0x28,
+        status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+        sense: None,
+    }
+}
+
+/// A failed ioctl on a drive, or a failed read of an image file.
+pub(crate) fn failed_read_call() -> crate::error::Error {
+    crate::error::Error::IoError {
+        source: std::io::Error::from(std::io::ErrorKind::Other),
+    }
+}
+
+/// An unplugged drive.
+pub(crate) fn unplugged() -> crate::error::Error {
+    crate::error::Error::DeviceNotFound {
+        path: String::new(),
+    }
+}
+
+/// A sector the drive could not read.
+pub(crate) fn bad_sector() -> crate::error::Error {
+    crate::error::Error::DiscRead {
+        sector: 0,
+        status: Some(0x02),
+        sense: None,
+    }
+}
+
+/// The ways a drive's bus fails.
+pub(crate) const BUS_FAULTS: [fn() -> crate::error::Error; 3] =
+    [timed_out, failed_read_call, unplugged];

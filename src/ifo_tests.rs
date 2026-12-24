@@ -2782,3 +2782,31 @@ fn command_table_must_fit_the_data() {
     data[0xE4..0xE6].copy_from_slice(&0u16.to_be_bytes());
     assert_eq!(command_flow_in_order(&data, 0), Some(false));
 }
+
+/// An IFO that keeps fewer titles than declared defers to its BUP. When the bus dies under the
+/// BUP nobody knows what it holds, so the short list is no answer; a bad sector leaves it.
+#[test]
+fn parse_vts_returns_the_bus_error_when_the_bup_could_hold_more_titles() {
+    use crate::udf::fixture::{BUS_FAULTS, FaultyDisc, bad_sector};
+    let (_, good) = bup_fixture();
+    let mut damaged = good.clone();
+    // Second PGC entry's offset: point it past the end of the table.
+    damaged[2 * 2048 + 8 + 8 + 4..2 * 2048 + 8 + 8 + 8]
+        .copy_from_slice(&0x00ff_ffffu32.to_be_bytes());
+    let parse = |fault: fn() -> Error| {
+        let (mut disc, udf) = video_ts_disc(vec![
+            ("VTS_01_0.IFO", damaged.clone()),
+            ("VTS_01_0.BUP", good.clone()),
+        ]);
+        let bup_lba = udf
+            .file_start_lba(&mut disc, "/VIDEO_TS/VTS_01_0.BUP")
+            .unwrap();
+        let mut src = FaultyDisc::new(disc, &[bup_lba], fault, 0);
+        parse_vts(&mut src, &udf, 1, &[(1, 1), (1, 2)]).map(|ts| ts.titles.len())
+    };
+    for fault in BUS_FAULTS {
+        let r = parse(fault);
+        assert!(matches!(&r, Err(e) if e.code() == fault().code()), "{r:?}");
+    }
+    assert_eq!(parse(bad_sector).ok(), Some(1));
+}

@@ -1415,3 +1415,21 @@ fn a_dead_bus_under_the_certificate_fails_the_key_input_read() {
     let r = Disc::read_aacs_inputs_from_reader(&mut src, &udf);
     assert!(matches!(&r, Err(e) if e.is_scsi_transport_failure()));
 }
+
+// Whether an HD DVD's packs are scrambled is judged from samples, so a dead bus under them
+// gives no verdict: not "encrypted" from the directory alone, nor "clear" from the rest.
+#[test]
+fn a_dead_bus_under_the_scramble_samples_is_the_bus_error() {
+    let mut rig = Rig::new(hddvd_disc_with(false), |t| {
+        t.fail_read = Some(Box::new(|lba, n, _| {
+            let evo = PART_START + 5_000..PART_START + 6_000;
+            (lba < evo.end && lba + n as u32 > evo.start).then(|| transport_fault(0x28))
+        }));
+    });
+    let r = Disc::identify(&mut rig.drive);
+    assert!(
+        matches!(&r, Err(e) if e.is_scsi_transport_failure()),
+        "{:?}",
+        r.map(|d| d.encrypted)
+    );
+}
