@@ -942,7 +942,7 @@ const DTS_EXT_AUDIO_XCH: u32 = 0;
 
 // Channel count of one access unit, for Matroska Channels: the first EXSS asset's
 // `nuTotalNumChs` when present (DTS-HD 7.1 carries a 5.1 core), else the core header.
-// `None` when neither can be read.
+// `None` when neither can be read. See also `lacks_channel_total`.
 pub(crate) fn au_channels(au: &[u8]) -> Option<u8> {
     if au.starts_with(&DTS_HD_EXT_SYNC) {
         return exss_total_channels(au);
@@ -950,10 +950,22 @@ pub(crate) fn au_channels(au: &[u8]) -> Option<u8> {
     if !au.starts_with(&DTS_CORE_SYNC) {
         return None;
     }
-    au.get(exss_start(au, dts_core_frame_size(au))..)
-        .filter(|ext| ext.starts_with(&DTS_HD_EXT_SYNC))
+    exss_behind_core(au)
         .and_then(exss_total_channels)
         .or_else(|| core_channels(au))
+}
+
+// The extension substream of an access unit that opens with a core, if it has one.
+fn exss_behind_core(au: &[u8]) -> Option<&[u8]> {
+    au.get(exss_start(au, dts_core_frame_size(au))..)
+        .filter(|ext| ext.starts_with(&DTS_HD_EXT_SYNC))
+}
+
+/// Whether `au` has an extension substream behind its core whose channel total cannot be
+/// read: `au_channels` then gives the core's count, which may not be the stream's.
+pub(crate) fn lacks_channel_total(au: &[u8]) -> bool {
+    au.starts_with(&DTS_CORE_SYNC)
+        && exss_behind_core(au).is_some_and(|ext| exss_total_channels(ext).is_none())
 }
 
 // Core count: AMODE channels, plus the LFE (LFF) and an XCh rear centre.

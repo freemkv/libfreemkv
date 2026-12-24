@@ -146,6 +146,13 @@ impl DtsDeriver {
         }
     }
 
+    /// The units with a PTS above `limit` carried damaged timestamps: they no longer order
+    /// the units to come, and the next DTS only has to pass `limit`.
+    pub(crate) fn forget_above(&mut self, limit: i64) {
+        self.core.top.retain(|&pts| pts <= limit);
+        self.core.dts_last = self.core.dts_last.map(|d| d.min(limit));
+    }
+
     /// End of input: resolve an open window over the units available.
     pub(crate) fn finish(&mut self) {
         self.core.resolve_window(false);

@@ -467,12 +467,22 @@ fn to_iso639_t(code: &str) -> String {
     iso639_b_to_t(code).map_or_else(|| code.to_ascii_lowercase(), str::to_string)
 }
 
+// Whether `code` names one member of the general language `ISO639_B_TO_T` maps it to
+// (Mandarin and Cantonese of Chinese, Bokmal and Nynorsk of Norwegian), not a synonym of it.
+pub(crate) fn is_specific_language(code: &str) -> bool {
+    ["cmn", "yue", "nob", "nno"]
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(code))
+}
+
 // Equal after /B -> /T, ASCII-case-insensitively; allocation-free (runs per slot per title).
-fn same_language(a: &str, b: &str) -> bool {
+// A specific code matches its general one, but two different specific codes never match.
+pub(crate) fn same_language(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
-        || iso639_b_to_t(a)
-            .unwrap_or(a)
-            .eq_ignore_ascii_case(iso639_b_to_t(b).unwrap_or(b))
+        || !(is_specific_language(a) && is_specific_language(b))
+            && iso639_b_to_t(a)
+                .unwrap_or(a)
+                .eq_ignore_ascii_case(iso639_b_to_t(b).unwrap_or(b))
 }
 
 /// Stricter form of [`languages_compatible`]: both sides actually state a

@@ -657,7 +657,8 @@ fn extract_mvc_params(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
 }
 
 // Normalize ISO 639-1 / 639-2/B / 639-2/T / BCP-47 tags to lowercase ISO 639-2/T
-// so `"de"`, `"de-DE"`, `"ger"`, and `"deu"` all match identically.
+// so `"de"`, `"de-DE"`, `"ger"`, and `"deu"` all match identically. A code more specific
+// than its general language (`"yue"`) stays itself.
 fn canonical_audio_lang(raw: &str) -> String {
     let trimmed = raw
         .trim()
@@ -669,6 +670,9 @@ fn canonical_audio_lang(raw: &str) -> String {
         return String::new();
     }
     let iso = crate::labels::vocab::iso639_1_to_iso639_2(&trimmed).unwrap_or(&trimmed);
+    if crate::labels::is_specific_language(iso) {
+        return iso.to_string();
+    }
     // The table label matching uses, so both agree on what is one language.
     crate::labels::iso639_b_to_t(iso).unwrap_or(iso).to_string()
 }
@@ -774,11 +778,16 @@ impl MkvStream {
             .map(canonical_audio_lang)
             .filter(|s| !s.is_empty())
             .and_then(|pref| {
-                tracks.iter().enumerate().position(|(i, t)| {
-                    t.track_type == 2
-                        && track_primary_normal[i]
-                        && canonical_audio_lang(&t.language) == pref
-                })
+                let first = |matches: &dyn Fn(&str) -> bool| {
+                    tracks.iter().enumerate().position(|(i, t)| {
+                        t.track_type == 2
+                            && track_primary_normal[i]
+                            && matches(&canonical_audio_lang(&t.language))
+                    })
+                };
+                // The code asked for wins; else its general language, or a member of it.
+                first(&|lang| lang == pref)
+                    .or_else(|| first(&|lang| crate::labels::same_language(lang, &pref)))
             });
         if chosen_audio.is_none()
             && let Some(cur) = tracks

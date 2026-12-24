@@ -804,6 +804,9 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// start-up window waits for the unit that resolves it.
     dts_hold: VecDeque<HeldBlock>,
     dts_hold_bytes: usize,
+    /// Per track, used on a VfW one: damaged timestamps far ahead in the PTS its deriver
+    /// takes, and in the block timestamps written.
+    vfw_jumps: Vec<(ForwardJump, ForwardJump)>,
     /// Smallest and largest PTS (ns) in `dts_hold`.
     dts_hold_span: Option<(i64, i64)>,
 }
@@ -873,6 +876,32 @@ struct ChannelFixup {
     tally: ChannelTally,
     /// Which bitstream describes the count.
     source: ChannelSource,
+    /// File offset of the 3-byte layout ("5.1") that ends a generated TrueHD track name.
+    name_layout: Option<u64>,
+}
+
+// The layout text of a generated label with `channels` channels; always 3 bytes ("7.1").
+fn layout_text(channels: u8) -> Option<String> {
+    let layout = crate::disc::AudioChannels::from_count(channels);
+    let label = crate::labels::generate_audio_label(&Codec::TrueHd, &layout, false);
+    let (_, text) = label.rsplit_once(' ')?;
+    is_layout_text(text).then(|| text.to_string())
+}
+
+fn is_layout_text(text: &str) -> bool {
+    matches!(text.as_bytes(), [n, b'.', lfe] if n.is_ascii_digit() && lfe.is_ascii_digit())
+}
+
+// Whether `name` is the label this crate generates for a TrueHD track of a known layout, so
+// its last 3 bytes may be rewritten. Any other name is the disc's or the user's.
+fn is_generated_truehd_name(name: &str) -> bool {
+    use crate::labels::{generate_audio_label, generate_audio_label_atmos};
+    let unknown = crate::disc::AudioChannels::Unknown;
+    name.rsplit_once(' ').is_some_and(|(brand, layout)| {
+        is_layout_text(layout)
+            && (brand == generate_audio_label(&Codec::TrueHd, &unknown, false)
+                || brand == generate_audio_label_atmos(&Codec::TrueHd, &unknown, false))
+    })
 }
 
 // Frames in a row that must state one channel count before it is taken as content: about
@@ -883,10 +912,13 @@ const CHANNEL_STRETCH: u32 = 16;
 /// layouts on one track (a stereo bumper, then a 5.1 feature), so the opening clip must not
 /// decide. The rule: the count that most frames state, counting only stretches of at least
 /// [`CHANNEL_STRETCH`] frames, the larger count on a tie. A track with no such stretch keeps
-/// the first count read.
+/// the first count read. A DTS core count that may not be the whole stream's has no vote: it
+/// stands only while nothing better is read.
 #[derive(Default)]
 struct ChannelTally {
     first: Option<u8>,
+    /// The first count without a vote.
+    core: Option<u8>,
     /// The stretch under way: its count and length in frames.
     run: Option<(u8, u32)>,
     /// Frames in long enough stretches, per count.
@@ -918,12 +950,20 @@ impl ChannelTally {
         is_first
     }
 
+    /// Notes a count without a vote; true when it is the first count of any kind.
+    fn add_core(&mut self, channels: u8) -> bool {
+        let is_first = self.first.is_none() && self.core.is_none();
+        self.core.get_or_insert(channels);
+        is_first
+    }
+
     fn main_content(&self) -> Option<u8> {
         self.frames
             .iter()
             .max_by_key(|&&(channels, n)| (n, channels))
             .map(|&(channels, _)| channels)
             .or(self.first)
+            .or(self.core)
     }
 }
 
@@ -1059,6 +1099,46 @@ const VFW_DTS_BIAS_90K: i64 = 1 << 33;
 // §2.3 "1 s of IR timeline or 64 MiB"); past it the window resolves over what it holds.
 const DTS_HOLD_CAP_NS: i64 = 1_000_000_000;
 const DTS_HOLD_CAP_BYTES: usize = 64 * 1024 * 1024;
+
+// How far a VfW timestamp must leave its neighbours to be a jump, not B-picture reorder.
+const VFW_JUMP_NS: i64 = 1_000_000_000;
+
+/// Finds a damaged timestamp far ahead in one track's decode-order timestamps: they jump
+/// forward by more than a bound, then come back to where they were. Until they do it may be
+/// a real gap; once they have run on past the jump for the bound, it was one.
+#[derive(Clone, Default)]
+struct ForwardJump {
+    /// Largest timestamp taken as good so far.
+    max: Option<i64>,
+    /// An unconfirmed jump: the largest timestamp before it, and where it landed.
+    jump: Option<(i64, i64)>,
+}
+
+impl ForwardJump {
+    /// Takes the next timestamp. `Some(limit)` when it shows that the ones above `limit`
+    /// were damaged.
+    fn push(&mut self, ts: i64, bound: i64) -> Option<i64> {
+        let Some(max) = self.max else {
+            self.max = Some(ts);
+            return None;
+        };
+        if ts > max.saturating_add(bound) {
+            let before = self.jump.map_or(max, |(before, _)| before);
+            self.jump = Some((before, ts));
+        } else if let Some((before, landed)) = self.jump {
+            if ts < max.saturating_sub(bound) && ts > before.saturating_sub(bound) {
+                self.jump = None;
+                self.max = Some(before.max(ts));
+                return Some(before);
+            }
+            if ts > landed.saturating_add(bound) {
+                self.jump = None;
+            }
+        }
+        self.max = Some(max.max(ts));
+        None
+    }
+}
 
 /// Borrowed frame payload passed to `MkvMuxer::write_block`.
 struct BlockRef<'a> {
@@ -1313,8 +1393,12 @@ impl<W: Write + Seek> MkvMuxer<W> {
             ebml::write_uint(&mut writer, ebml::FLAG_LACING, 0)?;
             ebml::write_string(&mut writer, ebml::CODEC_ID, track.codec_id)?;
             ebml::write_string(&mut writer, ebml::LANGUAGE, &track.language)?;
+            let mut name_layout = None;
             if !track.name.is_empty() {
                 ebml::write_string(&mut writer, ebml::TRACK_NAME, &track.name)?;
+                if track.codec_id == ebml::CODEC_TRUEHD && is_generated_truehd_name(&track.name) {
+                    name_layout = Some(writer.stream_position()? - 3);
+                }
             }
 
             if !track.is_default {
@@ -1552,6 +1636,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                                 settled: false,
                                 tally: ChannelTally::default(),
                                 source,
+                                name_layout,
                             },
                         );
                     }
@@ -1649,6 +1734,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 .collect(),
             dts_hold: VecDeque::new(),
             dts_hold_bytes: 0,
+            vfw_jumps: vec![Default::default(); tracks.len()],
             dts_hold_span: None,
         })
     }
@@ -1877,7 +1963,12 @@ impl<W: Write + Seek> MkvMuxer<W> {
         // A VfW-compatibility track is stamped with DTS: its deriver takes every kept
         // frame in decode order, on the continuous timeline (so a clip join is one clock).
         if let Some(d) = self.vfw_dts.get_mut(track_idx).and_then(Option::as_mut) {
-            d.push(super::codec::ns_to_ticks(pts_ns) + VFW_DTS_BIAS_90K, data);
+            let ticks = |ns| super::codec::ns_to_ticks(ns) + VFW_DTS_BIAS_90K;
+            let jumps = self.vfw_jumps.get_mut(track_idx);
+            if let Some(limit) = jumps.and_then(|(pts, _)| pts.push(pts_ns, VFW_JUMP_NS)) {
+                d.forget_above(ticks(limit));
+            }
+            d.push(ticks(pts_ns), data);
         }
         if self.dts_hold.is_empty() && !self.vfw_dts_pending() {
             return self.write_block(BlockRef {
@@ -2013,13 +2104,16 @@ impl<W: Write + Seek> MkvMuxer<W> {
 
         // Strictly-monotonic timestamps: nudge a truncated/backward tick to prev+1. Video
         // stamped with PTS is EXEMPT (B-frames step back); a VfW track holds DTS, which must
-        // rise, and two DTS closer than a tick would share one.
+        // rise from the last good one: a damaged timestamp far ahead pins nothing behind it.
         let is_vfw = matches!(self.vfw_dts.get(track_idx), Some(Some(_)));
-        let pts_ticks = block_ts(
-            is_video && !is_vfw,
-            self.last_pts_ticks.get(&track_idx).copied(),
-            pts_ticks,
-        );
+        let mut prev = self.last_pts_ticks.get(&track_idx).copied();
+        if is_vfw
+            && let Some((_, blocks)) = self.vfw_jumps.get_mut(track_idx)
+            && let Some(good) = blocks.push(pts_ticks, VFW_JUMP_NS / TIMESTAMP_SCALE_NS)
+        {
+            prev = Some(good);
+        }
+        let pts_ticks = block_ts(is_video && !is_vfw, prev, pts_ticks);
 
         let needs_new_cluster = !self.cluster_open
             || (is_video_key && (pts_ticks - self.cluster_ts_ticks) >= CLUSTER_DURATION_TICKS);
@@ -2191,8 +2285,17 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 if matches!(fixup.source, ChannelSource::MpegLayerII(_)) {
                     fixup.settled = true;
                     self.settle_channels(track_idx, actual)?;
-                } else if fixup.tally.add(actual) {
-                    self.write_channels(track_idx, actual)?;
+                } else {
+                    let core_only = matches!(fixup.source, ChannelSource::Dts)
+                        && super::codec::dts::lacks_channel_total(data);
+                    let is_first = if core_only {
+                        fixup.tally.add_core(actual)
+                    } else {
+                        fixup.tally.add(actual)
+                    };
+                    if is_first {
+                        self.write_channels(track_idx, actual)?;
+                    }
                 }
             }
         }
@@ -2237,12 +2340,13 @@ impl<W: Write + Seek> MkvMuxer<W> {
     }
 
     // The track's channel count is decided: say so when the declared one was wrong (and, for
-    // MP2, what decided it, right or wrong), and make the header state it.
+    // MP2, what decided it, right or wrong), and make the header state it, as does a TrueHD
+    // track name generated from the declared one.
     fn settle_channels(&mut self, track: usize, actual: u8) -> io::Result<()> {
         let Some(fixup) = self.channel_fixups.get(&track) else {
             return Ok(());
         };
-        let claimed = fixup.claimed;
+        let (claimed, name_layout) = (fixup.claimed, fixup.name_layout);
         if let ChannelSource::MpegLayerII(t) = &fixup.source {
             let (frames, last) = t.evidence();
             let ext = t.extension_signalled();
@@ -2256,6 +2360,12 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 target: "mux",
                 "audio track {track}: IFO claimed {claimed} channels but the stored bitstream carries {actual}; trusting the bitstream",
             );
+        }
+        if let Some(at) = name_layout
+            && actual != claimed
+            && let Some(text) = layout_text(actual)
+        {
+            self.patch_bytes(&[(at, text.into_bytes())])?;
         }
         self.write_channels(track, actual)
     }

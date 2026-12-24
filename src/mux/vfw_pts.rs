@@ -22,6 +22,10 @@ const MAX_HELD: usize = 4096;
 // 64 MiB, so a frame count alone bounds nothing. Far above any real run between anchors.
 const MAX_HELD_BYTES: usize = 64 << 20;
 
+// Steps shorter than this (200 pictures a second) are no frame period: two decode timestamps
+// that fell in one Matroska tick are written one tick apart.
+const MIN_PERIOD_NS: i64 = 5_000_000;
+
 // Frame period assumed before one is measured (23.976 fps, the film rate of a disc).
 const FALLBACK_PERIOD_NS: i64 = 1_001_000_000_000 / 24_000;
 
@@ -43,9 +47,10 @@ struct Track {
     seq_header: Option<Vec<u8>>,
     /// Read-order index of the anchor waiting for the next one.
     open_anchor: Option<u64>,
-    /// Latest DTS read (ns).
+    /// The DTS of the latest picture read (ns), not the largest: a damaged timestamp far
+    /// ahead must not place the anchors after it.
     last_dts: Option<i64>,
-    /// Smallest positive DTS step seen (ns).
+    /// Smallest DTS step seen that can be a frame (ns).
     period: Option<i64>,
     /// A picture whose type could not be read was reported.
     untyped_reported: bool,
@@ -104,12 +109,12 @@ impl VfwPts {
             let dts = frame.pts;
             if let Some(last) = t.last_dts
                 && let Some(step) = dts.checked_sub(last)
-                && step > 0
+                && step >= MIN_PERIOD_NS
                 && t.period.is_none_or(|p| step < p)
             {
                 t.period = Some(step);
             }
-            t.last_dts = Some(t.last_dts.map_or(dts, |l| l.max(dts)));
+            t.last_dts = Some(dts);
             match vc1::au_is_reference(&frame.data, &mut t.seq_header) {
                 Some(true) => {
                     if let Some(i) = t.open_anchor.replace(index) {
