@@ -97,3 +97,77 @@ fn a_waiting_anchor_is_placed_once_the_held_run_outgrows_its_bound() {
     assert_eq!(out[MAX_HELD + 1], (0, T));
     assert_eq!(out.len(), MAX_HELD + 2);
 }
+
+// The hold is bounded in bytes as well as frames: large frames behind a waiting anchor
+// leave once more than 64 MiB are held, however many VC-1 tracks have an anchor waiting in front.
+#[test]
+fn the_held_run_is_bounded_in_bytes() {
+    const BLOCK: usize = 8 << 20;
+    const BOUND: usize = 64 << 20;
+    for vc1_tracks in [1usize, 3] {
+        let mut v = VfwPts::new((0..vc1_tracks).map(|t| (t, Some(SEQ.to_vec())))).unwrap();
+        for t in 0..vc1_tracks {
+            v.push(frame(t, 0, pic(I)));
+        }
+        let mut held = 0;
+        let mut out = Vec::new();
+        for k in 1..=20 {
+            v.push(frame(vc1_tracks, k, vec![0; BLOCK]));
+            held += BLOCK;
+            while let Some(f) = v.pop() {
+                if f.track == vc1_tracks {
+                    held -= f.data.len();
+                }
+                out.push((f.track, f.pts));
+            }
+            assert!(held <= BOUND, "{vc1_tracks} VC-1 tracks: {held} bytes held");
+            assert_eq!(
+                out.is_empty(),
+                k < 8,
+                "{vc1_tracks} VC-1 tracks: the anchor waits up to the bound ({k})"
+            );
+        }
+        for (t, got) in out.iter().take(vc1_tracks).enumerate() {
+            assert_eq!(*got, (t, FALLBACK_PERIOD_NS), "placed as at the frame cap");
+        }
+        assert_eq!(out.len(), vc1_tracks + 20, "read order, nothing lost");
+    }
+}
+
+// Access units without a frame start code (WVC1 from an ASF source) reorder like any other.
+#[test]
+fn bare_frame_payloads_are_reordered_too() {
+    let mut v = VfwPts::new([(0, Some(SEQ.to_vec()))]).unwrap();
+    for (k, &t) in [I, P, B, B, P, B, B].iter().enumerate() {
+        v.push(frame(0, k as i64 * T, vec![t, 0x55]));
+    }
+    v.finish();
+    let pts: Vec<i64> = drain(&mut v).into_iter().map(|(_, p)| p / T).collect();
+    assert_eq!(pts, [1, 4, 2, 3, 7, 5, 6]);
+}
+
+// Pictures whose type cannot be read keep their decode timestamp as PTS, which may be
+// wrong: said once per track.
+#[test]
+fn unreadable_picture_types_are_reported_once_per_track() {
+    let (out, events) = crate::testlog::capture(|| {
+        let mut v = VfwPts::new([(0, None), (1, None)]).unwrap();
+        for k in 0..4 {
+            v.push(frame(0, k * T, pic(I)));
+            v.push(frame(1, k * T, pic(P)));
+        }
+        drain(&mut v)
+    });
+    assert_eq!(out.len(), 8);
+    assert!(
+        out.iter()
+            .enumerate()
+            .all(|(i, f)| f.1 == (i as i64 / 2) * T)
+    );
+    let warned: Vec<_> = events
+        .iter()
+        .filter(|e| e.target == "mux" && e.level == tracing::Level::WARN)
+        .filter_map(|e| e.field("track"))
+        .collect();
+    assert_eq!(warned, ["0", "1"]);
+}

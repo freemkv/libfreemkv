@@ -1550,9 +1550,8 @@ fn pes_header_spanning_two_packets_is_fully_skipped() {
 
 #[test]
 fn unaligned_feed_reassembles_across_call_boundary() {
-    // 16 MiB ISO batches never divide evenly into 192-byte BD-TS
-    // packets, so a packet may straddle two feed() calls. The remainder
-    // buffer must splice the boundary packet without losing data.
+    // A feed need not end on a 192-byte packet boundary, so a packet may straddle two
+    // feed() calls. The remainder buffer must splice it without losing data.
     let pid = 0x1011;
     let mut full = es_packet_exact(pid, true, &{
         let mut v = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x00, 0x00];
@@ -2416,9 +2415,14 @@ fn pes_buffer_capacity_follows_the_pid_s_recent_pes_sizes() {
             data.extend(es_packet_exact(pid, i == 0, chunk));
         }
     }
-    let out = demux.feed(&data);
+    // Up to the second PES's first packet: its buffer is allocated and all but empty.
+    let second = data.len() / 2 + BD_SOURCE_PACKET_BYTES;
+    let out = demux.feed(&data[..second]);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.len(), 60_000);
-    assert!(demux.assemblers[0].buffer.capacity() >= 60_000);
+    let next = &demux.assemblers[0].buffer;
+    assert!(next.len() < 200, "{} bytes of the second PES", next.len());
+    assert!(next.capacity() >= 60_000, "{}", next.capacity());
+    assert!(demux.feed(&data[second..]).is_empty());
     assert_eq!(demux.flush()[0].data, out[0].data);
 }

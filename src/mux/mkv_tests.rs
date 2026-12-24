@@ -5944,44 +5944,323 @@ fn vc1_vfw_blocks_carry_decode_order_timestamps_and_read_back_their_pts() {
     }
 }
 
-// A VC-1 file from a freemkv release that stamped PTS reads back unchanged.
-#[test]
-fn vc1_from_a_freemkv_release_that_stamped_pts_reads_back_as_stamped() {
+// A progressive advanced-profile VC-1 track, its sequence header and entry point in the
+// WVC1 BITMAPINFOHEADER.
+fn vc1_track() -> MkvTrack {
     let mut cp = vec![0u8; 40];
     cp[16..20].copy_from_slice(b"WVC1");
     cp.extend_from_slice(&[0x00, 0x00, 0x01, 0x0F, 0xC0, 0, 0, 0, 0, 0]);
     cp.extend_from_slice(&[0x00, 0x00, 0x01, 0x0E, 0x40, 0x00]);
-    let t = video_track_with_codec_private(Codec::Vc1, cp);
+    video_track_with_codec_private(Codec::Vc1, cp)
+}
+
+fn vc1_pic(ptype: u8) -> Vec<u8> {
+    vec![0x00, 0x00, 0x01, 0x0D, ptype]
+}
+const VC1_I: u8 = 0xC0;
+const VC1_P: u8 = 0x00;
+const VC1_B: u8 = 0x80;
+
+// `frames` (track, PTS in ns, keyframe, data) muxed as a file stamped `app`, with the events
+// the mux logged.
+fn mux_stamped(
+    app: &str,
+    tracks: &[MkvTrack],
+    frames: &[(usize, i64, bool, Vec<u8>)],
+) -> (Vec<u8>, Vec<crate::testlog::CapturedEvent>) {
     let shared = Arc::new(Mutex::new(Cursor::new(Vec::new())));
-    let mut muxer = MkvMuxer::new_with_app(
-        SharedWriter(shared.clone()),
-        &[t],
-        &[],
-        None,
-        0.0,
-        &[],
-        "freemkv 1.8.11 (g0000000)",
-    )
-    .unwrap();
-    // An I then a P: rebuilt, the I would take the P's block timestamp; a file of a
-    // release that stamped PTS hands every block's timestamp back as it is.
-    let pic = |ptype: u8| vec![0x00, 0x00, 0x01, 0x0D, ptype];
-    muxer
-        .write_frame(0, 0, true, &pic(0xC0), None, None)
-        .unwrap();
-    muxer
-        .write_frame(0, 41_666_667, false, &pic(0x00), None, None)
-        .unwrap();
-    muxer.finish().unwrap();
+    let writer = SharedWriter(shared.clone());
+    let ((), events) = crate::testlog::capture(|| {
+        let mut muxer = MkvMuxer::new_with_app(writer, tracks, &[], None, 0.0, &[], app).unwrap();
+        for (t, pts, kf, data) in frames {
+            muxer.write_frame(*t, *pts, *kf, data, None, None).unwrap();
+        }
+        muxer.finish().unwrap();
+    });
     let data = shared.lock().unwrap().clone().into_inner();
-    let mut s = crate::mux::mkvstream::MkvStream::open(Cursor::new(data.clone())).unwrap();
-    let mut back = Vec::new();
+    (data, events)
+}
+
+// The PTS of every frame of `track` as this crate reads them back.
+fn read_back_pts(data: &[u8], track: usize) -> Vec<i64> {
+    let mut s = crate::mux::mkvstream::MkvStream::open(Cursor::new(data.to_vec())).unwrap();
+    let mut out = Vec::new();
     while let Some(f) = crate::pes::PesSource::read(&mut s).unwrap() {
-        back.push(f.pts);
+        if f.track == track {
+            out.push(f.pts);
+        }
     }
-    let blocks: Vec<i64> = all_block_timestamps(&data)
-        .iter()
-        .map(|b| b.2 * 100_000)
-        .collect();
-    assert_eq!(back, blocks, "legacy file: block timestamps are the PTS");
+    out
+}
+
+// The last stamp whose VC-1 blocks hold PTS: a reader takes them as they are.
+const PTS_STAMPED: &str = "freemkv 1.8.11 (g0000000)";
+
+// VC-1 blocks hold PTS up to 1.8.11 and in the older builds that wrote a bare "freemkv", and
+// read back as stamped. From 1.8.12 on they hold DTS: the I takes the P's block timestamp.
+#[test]
+fn vc1_block_timestamps_are_read_by_the_release_that_wrote_them() {
+    let frames = [
+        (0, 0, true, vc1_pic(VC1_I)),
+        (0, 41_666_667, false, vc1_pic(VC1_P)),
+    ];
+    for (app, holds_pts) in [
+        (PTS_STAMPED, true),
+        ("freemkv", true),
+        ("freemkv 1.8.12 (g0000000)", false),
+        ("freemkv 1.9.0 (g0000000)", false),
+        (crate::MUX_APP, false),
+    ] {
+        let (data, _) = mux_stamped(app, &[vc1_track()], &frames);
+        let back = read_back_pts(&data, 0);
+        let blocks: Vec<i64> = all_block_timestamps(&data)
+            .iter()
+            .map(|b| b.2 * 100_000)
+            .collect();
+        assert_eq!(blocks.len(), 2, "{app}");
+        if holds_pts {
+            assert_eq!(back, blocks, "{app}: block timestamps are the PTS");
+        } else {
+            assert_eq!(back[0], blocks[1], "{app}: the I is shown at the P's DTS");
+            assert!(back[1] > back[0], "{app}: {back:?}");
+        }
+    }
+}
+
+// Block timestamps of a VfW track are DTS: they rise from block to block, also where two
+// decode timestamps fall in one Matroska tick. The hold cap (over 1 s of audio behind the
+// first picture) and pictures sharing one PTS both bring them that close.
+#[test]
+fn vc1_block_timestamps_rise_strictly_after_rounding_to_the_tick() {
+    const S: i64 = 1_000_000_000;
+    const T: i64 = 41_666_667;
+    let mut capped = vec![(0, S, true, vc1_pic(VC1_I))];
+    capped.extend((0..40).map(|i| (1, S + i * 32_000_000, true, vec![0u8; 8])));
+    capped.extend([
+        (0, S + 3 * T, false, vc1_pic(VC1_P)),
+        (0, S + T, false, vc1_pic(VC1_B)),
+        (0, S + 2 * T, false, vc1_pic(VC1_B)),
+        (0, S + 6 * T, false, vc1_pic(VC1_P)),
+    ]);
+    let same_pts = vec![
+        (0, S, true, vc1_pic(VC1_I)),
+        (0, S, false, vc1_pic(VC1_P)),
+        (0, S, false, vc1_pic(VC1_P)),
+        (0, S + T, false, vc1_pic(VC1_P)),
+    ];
+    for (what, frames, pictures) in [("hold cap", capped, 5), ("one PTS", same_pts, 4)] {
+        let (data, _) = mux_stamped(PTS_STAMPED, &[vc1_track(), make_audio_track()], &frames);
+        // This stamp hands the block timestamps back as they are.
+        let blocks = read_back_pts(&data, 0);
+        assert_eq!(blocks.len(), pictures, "{what}");
+        assert!(
+            blocks.windows(2).all(|w| w[0] < w[1]),
+            "{what}: blocks must rise in decode order: {blocks:?}"
+        );
+    }
+}
+
+// Decode timestamps the VfW deriver had to correct are reported when the file is finished,
+// as the M2TS and mpg sinks report theirs; a clean track says nothing.
+#[test]
+fn corrected_vc1_decode_timestamps_are_reported_at_finish() {
+    const T: i64 = 41_666_667;
+    let reported = |pts: [i64; 3]| -> Vec<(String, String)> {
+        let frames = [
+            (0, pts[0], true, vc1_pic(VC1_I)),
+            (0, pts[1], false, vc1_pic(VC1_P)),
+            (0, pts[2], false, vc1_pic(VC1_P)),
+        ];
+        let (_, events) = mux_stamped(PTS_STAMPED, &[vc1_track()], &frames);
+        events
+            .iter()
+            .filter(|e| e.level == tracing::Level::WARN)
+            .filter_map(|e| {
+                let order = e.field("dts_order_violations")?;
+                let hold = e.field("dts_hold_overflow")?;
+                Some((order.to_string(), hold.to_string()))
+            })
+            .collect()
+    };
+    assert_eq!(reported([T, T, T]), [("1".to_string(), "0".to_string())]);
+    assert!(reported([T, 2 * T, 3 * T]).is_empty(), "a clean track");
+}
+
+// Every settled MP2 track leaves its evidence line in the diagnostics, also when the
+// declared count was right and no byte is rewritten.
+#[test]
+fn mp2_channel_evidence_is_logged_when_the_declared_count_is_right() {
+    let lines = |claimed, frames: &[Vec<u8>]| {
+        let (ch, diag) = mp2_channels_written(claimed, frames);
+        assert_eq!(ch, claimed);
+        diag.into_iter()
+            .filter(|m| m.contains("tag=mp2.channels"))
+            .collect::<Vec<_>>()
+    };
+    // Settled at the end of the track, then while it is being written.
+    let at_end = lines(2, &[mp2(STEREO_256)]);
+    assert_eq!(at_end.len(), 1, "{at_end:?}");
+    assert!(at_end[0].contains("declared=2 stored=2"), "{at_end:?}");
+    let in_stream = lines(6, &run(mc_frame(MC_3_2_LFE)));
+    assert_eq!(in_stream.len(), 1, "{in_stream:?}");
+    assert!(
+        in_stream[0].contains("declared=6 stored=6"),
+        "{in_stream:?}"
+    );
+}
+
+// AC-3 BSI prefixes (bsid 8): 2/0, and 3/2 with the LFE.
+const AC3_2_0: [u8; 8] = [0x0B, 0x77, 0, 0, 0, 8 << 3, 0x40, 0];
+const AC3_5_1: [u8; 8] = [0x0B, 0x77, 0, 0, 0, 8 << 3, 0xE1, 0];
+
+// A TrueHD access unit opening with a major sync whose `format_info` is given.
+fn truehd_au(format_info: u32) -> Vec<u8> {
+    let mut au = vec![0u8; 32];
+    au[4..8].copy_from_slice(&0xF872_6FBAu32.to_be_bytes());
+    au[8..12].copy_from_slice(&format_info.to_be_bytes());
+    au
+}
+
+// (codec, stereo frame, multichannel frame, its channel count)
+fn channel_fixture() -> [(&'static str, Vec<u8>, Vec<u8>, u8); 3] {
+    use super::super::codec::dts::tests::dts_au;
+    [
+        (ebml::CODEC_AC3, AC3_2_0.to_vec(), AC3_5_1.to_vec(), 6),
+        (
+            ebml::CODEC_DTS,
+            dts_au(2, 0, false, None),
+            dts_au(9, 1, false, Some(8)),
+            8,
+        ),
+        // 6-channel presentation L/R only; 8-channel presentation 7.1.
+        (ebml::CODEC_TRUEHD, truehd_au(1 << 15), truehd_au(0x1F), 8),
+    ]
+}
+
+// `n` frames of `a`, then `m` of `b`.
+fn stretches<'a>(a: &'a [u8], n: usize, b: &'a [u8], m: usize) -> Vec<&'a [u8]> {
+    let mut v = vec![a; n];
+    v.resize(n + m, b);
+    v
+}
+
+// Channels states the count of the main content: neither a short stereo bumper before a
+// multichannel feature nor a short multichannel trailer before a stereo one decides it.
+#[test]
+fn channels_state_the_main_content_not_the_opening_clip() {
+    for (codec, stereo, multi, n) in channel_fixture() {
+        for declared in [n, 1] {
+            let bumper = stretches(&stereo, 20, &multi, 60);
+            assert_eq!(
+                channels_after(codec, declared, &bumper),
+                Some(n),
+                "{codec}, declared {declared}: stereo bumper"
+            );
+            let trailer = stretches(&multi, 20, &stereo, 60);
+            assert_eq!(
+                channels_after(codec, declared, &trailer),
+                Some(2),
+                "{codec}, declared {declared}: multichannel trailer"
+            );
+        }
+    }
+}
+
+// A few frames that state another count (damage, a stray sync word) are no content of their
+// own, whether they open the track or fall inside it.
+#[test]
+fn a_stray_channel_count_does_not_displace_the_track_s_own() {
+    for (codec, stereo, multi, n) in channel_fixture() {
+        let mut inside = stretches(&stereo, 40, &multi, 3);
+        inside.extend(std::iter::repeat_n(&stereo[..], 20));
+        let opening = stretches(&multi, 3, &stereo, 60);
+        for frames in [inside, opening] {
+            assert_eq!(channels_after(codec, n, &frames), Some(2), "{codec}");
+        }
+    }
+}
+
+// A declared count that the main content bears out is not reported as wrong because a
+// bumper disagreed with it.
+#[test]
+fn a_bumper_does_not_warn_about_a_correct_declared_count() {
+    for (codec, stereo, multi, n) in channel_fixture() {
+        let (_, ev) = crate::testlog::capture(|| {
+            channels_after(codec, n, &stretches(&stereo, 20, &multi, 60))
+        });
+        assert!(
+            !ev.iter().any(|e| e.message().contains("IFO claimed")),
+            "{codec}"
+        );
+    }
+}
+
+// `MuxOptions::default_audio_language` reaches the MKV writer through the whole mux: the
+// requested track alone is the default one in the output; without it, the first is.
+#[test]
+fn the_default_audio_language_option_reaches_the_output_file() {
+    use crate::disc::{AudioChannels, LabelPurpose, SampleRate, Stream};
+    let dir = tempfile::tempdir().unwrap();
+    let audio = |pid: u16, lang: &str| {
+        Stream::Audio(AudioStream {
+            pid,
+            codec: Codec::Ac3,
+            channels: AudioChannels::Stereo,
+            language: lang.into(),
+            sample_rate: SampleRate::S48,
+            secondary: false,
+            purpose: LabelPurpose::Normal,
+            label: Default::default(),
+        })
+    };
+    let title = crate::disc::DiscTitle {
+        streams: vec![audio(0x1100, "eng"), audio(0x1101, "deu")],
+        codec_privates: vec![None, None],
+        ..crate::disc::DiscTitle::empty()
+    };
+    let src = dir.path().join("in.mkv");
+    let file = std::fs::File::create(&src).unwrap();
+    let mut s = crate::mux::mkvstream::MkvStream::create(Box::new(file), &title, None).unwrap();
+    for i in 0..10i64 {
+        for track in 0..2 {
+            let frame = crate::pes::PesFrame {
+                track,
+                pts: i * 32_000_000,
+                keyframe: true,
+                data: AC3_2_0.to_vec(),
+                duration_ns: None,
+                discard_padding_ns: 0,
+                source: None,
+                coding: None,
+            };
+            crate::pes::PesSink::write(&mut s, &frame).unwrap();
+        }
+    }
+    crate::pes::PesSink::finish(&mut s).unwrap();
+    drop(s);
+
+    let defaults = |lang: Option<&str>| -> Vec<bool> {
+        let dst = dir
+            .path()
+            .join(format!("out-{}.mkv", lang.unwrap_or("none")));
+        crate::mux::mux_url(
+            &format!("mkv://{}", src.display()),
+            None,
+            &format!("mkv://{}", dst.display()),
+            &crate::mux::driver::MuxOptions {
+                default_audio_language: lang.map(str::to_string),
+                ..Default::default()
+            },
+            &crate::ctx::Ctx::default(),
+        )
+        .unwrap();
+        let data = std::fs::read(&dst).unwrap();
+        // The element is written only to say "not the default".
+        track_entries(&data)
+            .iter()
+            .map(|&te| child_uint(&data, te, ebml::FLAG_DEFAULT) != Some(0))
+            .collect()
+    };
+    assert_eq!(defaults(None), [true, false]);
+    assert_eq!(defaults(Some("de")), [false, true]);
 }
