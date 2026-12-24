@@ -523,3 +523,72 @@ fn pid_zero_is_skipped_and_first_duplicate_pid_wins() {
     assert_eq!(a.rows.len(), 1, "{:?}", a.rows);
     assert_eq!(a.class_counts(), (0, 0, 1, 0), "{:?}", a.rows);
 }
+
+// A stream only the bumper clip carries is compared with the bumper's CLPI, not reported as
+// missing from the feature's; the bumper's own copy of a shared PID gets no orphan row.
+#[test]
+fn a_unioned_stream_is_audited_against_the_clip_that_carries_it() {
+    use super::super::clpi_orphan_tests::{build_clpi, build_mpls_items};
+    use crate::consts::coding_type as c;
+    use crate::udf::fixture::*;
+    let dir = |name: &str, icb: u32, files| DirSpec {
+        name: name.to_string(),
+        icb_lba: icb,
+        dir_data_lba: icb + 1,
+        files,
+        subdirs: vec![],
+    };
+    let bumper = build_clpi(&[(0x1100, c::AC3, "eng"), (0x1105, c::AC3, "fra")]);
+    let feature = build_clpi(&[(0x1100, c::TRUEHD, "eng")]);
+    let clipinf = dir(
+        "CLIPINF",
+        24,
+        vec![
+            file_with("00001.clpi", 26, 8000, bumper, false),
+            file_with("00002.clpi", 27, 8100, feature, false),
+        ],
+    );
+    let mpls = build_mpls_items(&[
+        (
+            b"00001",
+            20,
+            &[(0x1100, c::AC3, "eng"), (0x1105, c::AC3, "fra")],
+        ),
+        (b"00002", 7000, &[(0x1100, c::TRUEHD, "eng")]),
+    ]);
+    let playlist = dir(
+        "PLAYLIST",
+        30,
+        vec![file_with("00800.mpls", 32, 8200, mpls, false)],
+    );
+    let root = DirSpec {
+        name: String::new(),
+        icb_lba: 10,
+        dir_data_lba: 11,
+        files: Vec::new(),
+        subdirs: vec![DirSpec {
+            name: "BDMV".to_string(),
+            icb_lba: 20,
+            dir_data_lba: 21,
+            files: Vec::new(),
+            subdirs: vec![clipinf, playlist],
+        }],
+    };
+    let mut disc = MemDisc::new();
+    build_udf_skeleton(&mut disc, 10);
+    lay_dir(&mut disc, &root);
+    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let a = audit(&mut disc, &udf);
+    let rows: Vec<_> = a
+        .rows
+        .iter()
+        .map(|r| (r.clip.as_str(), r.pid, r.class()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("00001", 0x1105, ClpiVsMplsClass::Match),
+            ("00002", 0x1100, ClpiVsMplsClass::Match),
+        ]
+    );
+}

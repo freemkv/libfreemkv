@@ -503,3 +503,30 @@ fn unit_aligned_widened_read_error_releases_the_scratch() {
     assert!(big.iter().all(|&b| b == 7));
     assert_eq!(r.scratch.capacity(), 0);
 }
+
+/// A file whose grid is off the copy's batches widens every full batch by a unit: the buffer
+/// that takes is kept between batches, while a wider one-off read's is freed.
+#[test]
+fn unit_aligned_keeps_the_scratch_of_a_widened_full_batch() {
+    let batch = crate::sector::read_stage::READ_BATCH_SECTORS;
+    let mut r = reader(vec![(1, 30_000, 1)]);
+    let mut buf = vec![0u8; batch as usize * 2048];
+    let widened = (batch as usize + UNIT as usize) * 2048;
+    for k in 1..3 {
+        assert_eq!(
+            r.read_sectors(k * batch, batch as u16, &mut buf, false)
+                .unwrap(),
+            buf.len()
+        );
+        assert_eq!(buf[0], (k * batch) as u8);
+        assert_eq!(r.inner.reads.last().unwrap().1, batch as u16 + UNIT as u16);
+        assert!(
+            r.scratch.capacity() >= widened,
+            "batch {k}: the scratch was freed"
+        );
+    }
+    let mut wide = vec![0u8; batch as usize * 4 * 2048];
+    r.read_sectors(3 * batch, batch as u16 * 4, &mut wide, false)
+        .unwrap();
+    assert_eq!(r.scratch.capacity(), 0, "a one-off wide read's scratch");
+}

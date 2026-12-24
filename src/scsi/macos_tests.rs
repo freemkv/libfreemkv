@@ -771,3 +771,108 @@ fn find_reopen_selector_matches_reenumerated_drive_uniquely_and_refuses_ambiguit
     // Drive disappeared completely -> None.
     assert_eq!(find_reopen_selector(&target, &[]), None);
 }
+
+// ── Reopen after a fault ───────────────────────────────────────────────────
+
+// A transport over the fake device that may reopen a drive no machine has: the reopen path
+// runs up to the registry search, which finds nothing. Holds SHIM_GLOBALS's OPEN bit.
+fn reopenable_transport() -> MacScsiTransport {
+    assert!(
+        !OPEN.swap(true, Ordering::Acquire),
+        "OPEN held outside SHIM_GLOBALS"
+    );
+    assert_eq!(unsafe { shim_selftest_install_fake_device() }, 0);
+    MacScsiTransport {
+        last_progress: None,
+        reopen_target: Some(ReopenTarget {
+            selector: "freemkv-no-such-device".into(),
+            vendor: "FREEMKV".into(),
+            model: "NO SUCH DRIVE".into(),
+            firmware: "0".into(),
+        }),
+        handle_dead: false,
+        reopen_exhausted: false,
+    }
+}
+
+fn is_transport_failure<T>(r: &crate::error::Result<T>) -> bool {
+    matches!(r, Err(e) if e.is_scsi_transport_failure())
+}
+
+/// A fault closes the handle, and no later command is issued on it while the drive stays
+/// gone, even if a device answers there again: only a reopen may clear it.
+#[test]
+fn shim_selftest_a_fault_closes_the_handle_until_a_reopen() {
+    let _globals = FakeDeviceGuard(shim_globals());
+    let mut t = reopenable_transport();
+    unsafe { shim_selftest_set_execute(0x2c2, 0, 0, std::ptr::null()) };
+    let r = t.execute(&[0u8; 6], DataDirection::None, &mut [], 1_000);
+    assert!(is_transport_failure(&r), "{r:?}");
+    assert!(t.handle_dead, "the fault must mark the handle dead");
+    assert!(!t.reopen_exhausted, "a new fault gets its full reopen wait");
+
+    // Installing succeeds only because the fault closed the old handle.
+    assert_eq!(unsafe { shim_selftest_install_fake_device() }, 0);
+    let r = t.execute(&[0u8; 6], DataDirection::None, &mut [], 1_000);
+    assert!(is_transport_failure(&r), "{r:?}");
+    assert!(t.handle_dead);
+}
+
+/// The reopen wait ends at its budget and is not repeated while the drive stays gone; a new
+/// fault starts it afresh.
+#[test]
+fn shim_selftest_the_reopen_wait_is_spent_once_per_fault() {
+    let _globals = FakeDeviceGuard(shim_globals());
+    let mut t = reopenable_transport();
+    let halt = Halt::new();
+    t.recover_with_budget(Duration::from_secs(30), Some(&halt))
+        .expect("nothing to recover");
+    t.mark_faulted();
+
+    let budget = Duration::from_millis(300);
+    let t0 = Instant::now();
+    t.recover_with_budget(budget, Some(&halt)).expect("spent");
+    assert!(t0.elapsed() >= budget, "gave up after {:?}", t0.elapsed());
+    assert!(t.handle_dead && t.reopen_exhausted);
+
+    let t0 = Instant::now();
+    t.recover_with_budget(Duration::from_secs(30), Some(&halt))
+        .expect("one attempt");
+    assert!(
+        t0.elapsed() < Duration::from_secs(10),
+        "waited again: {:?}",
+        t0.elapsed()
+    );
+    assert!(t.handle_dead);
+
+    t.mark_faulted();
+    assert!(!t.reopen_exhausted, "a new fault gets a new wait");
+}
+
+/// A Stop ends the reopen wait `Halted`, whether it lands before or during it.
+#[test]
+fn shim_selftest_a_stop_ends_the_reopen_wait() {
+    let _globals = FakeDeviceGuard(shim_globals());
+    let mut t = reopenable_transport();
+    t.mark_faulted();
+    let halt = Halt::new();
+    let canceller = {
+        let halt = halt.clone();
+        thread::spawn(move || {
+            thread::sleep(CANCEL_AFTER);
+            halt.cancel();
+        })
+    };
+    let t0 = Instant::now();
+    let r = t.recover_with_budget(Duration::from_secs(30), Some(&halt));
+    assert!(matches!(r, Err(Error::Halted)), "{r:?}");
+    assert!(
+        t0.elapsed() < Duration::from_secs(10),
+        "took {:?}",
+        t0.elapsed()
+    );
+    canceller.join().expect("canceller thread");
+    assert!(!t.reopen_exhausted, "a Stop is not a spent wait");
+    let r = t.prepare(1_000, Some(&halt));
+    assert!(matches!(r, Err(Error::Halted)), "{r:?}");
+}

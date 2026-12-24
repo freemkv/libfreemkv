@@ -1494,6 +1494,38 @@ fn overlapped_decrypt_is_byte_identical_to_the_serial_read() {
     }
 }
 
+// A widened read decrypts at once and leaves the stage no job; it still goes through the
+// stage, so it cannot overtake the batch being decrypted before it.
+#[test]
+fn a_batch_without_deferred_decrypts_keeps_its_place_behind_the_stage() {
+    let _serial = serial();
+    with_watchdog(Duration::from_secs(30), || {
+        let (plain, cipher) = overlap_unit();
+        let reader = overlap_reader(UnitImage::new(cipher, vec![0]), &[(0, 6000)], None);
+        // 90 sectors on the unit grid (deferred), then 3 off it (widened, no job).
+        let extents: Vec<Extent> = (0..10)
+            .flat_map(|k| {
+                let at = |start_lba, sector_count| Extent {
+                    start_lba,
+                    sector_count,
+                };
+                [at(k * 300, 90), at(k * 300 + 100, 3)]
+            })
+            .collect();
+        let want: Vec<u8> = extents
+            .iter()
+            .flat_map(|e| e.start_lba..e.start_lba + e.sector_count)
+            .flat_map(|l| UnitImage::sector(&plain, &[0], l).to_vec())
+            .collect();
+        let before = stage_runs();
+        let mut pf = PrefetchedSectorSource::new(reader, extents, 90, &Ctx::default()).unwrap();
+        let (got, last) = drain_direct(&mut pf, 90, 1000);
+        assert!(matches!(last, Ok(0)), "{last:?}");
+        assert_eq!(stage_runs() - before, 10, "only the on-grid reads defer");
+        assert!(got == want, "a batch without jobs left its place");
+    });
+}
+
 // A unit decrypt that fails in the stage arrives after every earlier batch, in order, and
 // ends the stream: no later batch, then the latched dead source.
 #[test]

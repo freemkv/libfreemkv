@@ -3063,3 +3063,146 @@ fn a_shuffle_playall_is_no_wrapper() {
     assert_eq!(titles.len(), 4);
     assert_no_roster(&titles);
 }
+
+// ── Label binding over a playlist's PlayItem union ──────────────────────────
+
+use crate::labels::clpi_orphan_tests::{StnItem, build_mpls_items};
+use crate::labels::{StreamId, StreamLabel, StreamLabelType};
+
+// Scans one title per `(file name, play items)` inside a playlist stash, as `Disc::scan` does,
+// then binds `labels` to them.
+fn titles_labelled(playlists: &[(&str, &[StnItem<'_>])], labels: &[StreamLabel]) -> Vec<DiscTitle> {
+    let mut disc = MemDisc::new();
+    let clips = [
+        ("00010", 100, 400, 5000),
+        ("00020", 100, 400, 9000),
+        ("00030", 100, 400, 13_000),
+    ];
+    let udf = make_bdmv_fs(&mut disc, &clips);
+    let _stash = crate::labels::stash_scope();
+    let mut titles: Vec<DiscTitle> = playlists
+        .iter()
+        .map(|(name, items)| {
+            Disc::parse_playlist(&mut disc, &udf, name, &build_mpls_items(items))
+                .expect("scan")
+                .expect("title")
+        })
+        .collect();
+    crate::labels::apply_labels(labels, &mut titles);
+    titles
+}
+
+fn audio_name(stream_id: Option<StreamId>, slot: u16, lang: &str, variant: &str) -> StreamLabel {
+    StreamLabel {
+        stream_id,
+        stream_number: slot,
+        stream_type: StreamLabelType::Audio,
+        language: lang.into(),
+        name: String::new(),
+        purpose: LabelPurpose::Normal,
+        qualifier: crate::disc::LabelQualifier::None,
+        codec_hint: String::new(),
+        variant: variant.into(),
+    }
+}
+
+// `(PID, label)` of each audio track.
+fn audio_labels(t: &DiscTitle) -> Vec<(u16, String)> {
+    t.audio_streams()
+        .map(|a| (a.pid, a.label.to_string()))
+        .collect()
+}
+
+/// Two playlists share the long clip and each adds a short one of its own that reuses a PID
+/// for another stream. The anchor's label for that PID stays with the anchor's short clip.
+#[test]
+fn an_anchor_label_does_not_reach_another_clips_stream_on_the_same_pid() {
+    let vendor = [
+        audio_name(None, 1, "eng", "Main"),
+        audio_name(None, 2, "fra", "Dub"),
+        audio_name(None, 3, "eng", "Commentary"),
+    ];
+    let feature: StnItem = (
+        b"00010",
+        7000,
+        &[(0x1100, 0x83, "eng"), (0x1101, 0x81, "fra")],
+    );
+    let titles = titles_labelled(
+        &[
+            (
+                "00800.mpls",
+                &[feature, (b"00020", 60, &[(0x1103, 0x81, "eng")])],
+            ),
+            (
+                "00801.mpls",
+                &[feature, (b"00030", 60, &[(0x1103, 0x81, "spa")])],
+            ),
+        ],
+        &vendor,
+    );
+    let anchor = audio_labels(&titles[0]);
+    assert_eq!(
+        anchor,
+        [
+            (0x1100, "(Main)".to_string()),
+            (0x1101, "(Dub)".to_string()),
+            (0x1103, "(Commentary)".to_string()),
+        ]
+    );
+    let other = audio_labels(&titles[1]);
+    assert_eq!(
+        other[..2],
+        anchor[..2],
+        "the shared clip's streams keep theirs"
+    );
+    assert_eq!(other[2], (0x1103, String::new()), "another clip's stream");
+}
+
+/// The longest PlayItem may list no usable stream: its title's streams come from the item
+/// that does, and a label naming that clip binds to them.
+#[test]
+fn a_label_binds_by_the_clip_that_supplied_the_streams_not_the_longest_clip() {
+    let id = |clip: &str| {
+        Some(StreamId {
+            clip_id: clip.into(),
+            pid: 0x1100,
+        })
+    };
+    let labels = [
+        audio_name(id("00010"), 1, "eng", "Longest"),
+        audio_name(id("00020"), 1, "eng", "Supplier"),
+    ];
+    let items: [StnItem; 2] = [
+        (b"00010", 7000, &[]),
+        (b"00020", 600, &[(0x1100, 0x81, "eng")]),
+    ];
+    let titles = titles_labelled(&[("00800.mpls", &items)], &labels);
+    assert_eq!(
+        audio_labels(&titles[0]),
+        [(0x1100, "(Supplier)".to_string())]
+    );
+}
+
+/// A short intro in front of the feature does not name the feature's streams.
+#[test]
+fn a_label_binds_by_the_feature_clip_behind_a_short_intro() {
+    let id = |clip: &str| {
+        Some(StreamId {
+            clip_id: clip.into(),
+            pid: 0x1100,
+        })
+    };
+    let labels = [
+        audio_name(id("00010"), 1, "eng", "Intro"),
+        audio_name(id("00020"), 1, "eng", "Feature"),
+    ];
+    let items: [StnItem; 2] = [
+        (b"00010", 20, &[(0x1100, 0x81, "eng")]),
+        (b"00020", 7000, &[(0x1100, 0x83, "eng")]),
+    ];
+    let titles = titles_labelled(&[("00800.mpls", &items)], &labels);
+    assert_eq!(
+        audio_labels(&titles[0]),
+        [(0x1100, "(Feature)".to_string())]
+    );
+}

@@ -1507,3 +1507,34 @@ fn an_unnamed_slot_does_not_disqualify_a_title() {
         ]
     );
 }
+
+/// A crafted union of STN tables can hold more streams than a `u16` slot numbers. Slots past
+/// the last one are unnumbered: no overflow, and none wraps round onto a vendor label.
+#[test]
+fn streams_past_the_last_slot_number_take_no_vendor_label() {
+    let n = usize::from(u16::MAX) + 2;
+    let audio_labels = vec![
+        audio_label(1, "eng", "", "First"),
+        audio_label(2, "eng", "", "Second"),
+    ];
+    let one = audio(0x1100, Codec::Ac3, AudioChannels::Surround51, "eng");
+    let mut titles = vec![title_with(vec![one; n])];
+    apply_labels(&audio_labels, &mut titles);
+    let named: Vec<usize> = titles[0]
+        .streams
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| matches!(s, Stream::Audio(a) if !a.label.is_empty()))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(named, [0, 1]);
+
+    let sub_labels = vec![
+        sub_label(1, "eng", LabelQualifier::Forced),
+        sub_label(2, "eng", LabelQualifier::Forced),
+    ];
+    let mut titles = vec![title_with(vec![subtitle(0x1200, "eng"); n])];
+    apply_labels(&sub_labels, &mut titles);
+    let forced = sub_state(&titles[0]).iter().filter(|s| s.1).count();
+    assert_eq!(forced, 2);
+}

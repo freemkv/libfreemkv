@@ -4527,6 +4527,42 @@ fn canonical_order_breaks_equal_size_ties_on_audio_richness() {
     );
 }
 
+/// The scan's own sort breaks an equal-size, equal-duration tie on audio richness, before
+/// extra video, extra subtitles and the playlist number.
+#[test]
+fn the_main_feature_sort_puts_the_richer_audio_first() {
+    const CAP: u64 = 50_000_000_000;
+    let named = |id: u16, audio: &[(Codec, AudioChannels)]| DiscTitle {
+        playlist_id: id,
+        ..title_with_audio(audio)
+    };
+    let mut stereo = named(1, &[(Codec::Ac3, AudioChannels::Stereo)]);
+    for pid in [0x1200, 0x1201] {
+        stereo.streams.push(Stream::Subtitle(SubtitleStream {
+            pid,
+            codec: Codec::Pgs,
+            language: "eng".into(),
+            forced: false,
+            qualifier: LabelQualifier::None,
+            codec_data: None,
+        }));
+    }
+    let two_stereo = [(Codec::Ac3, AudioChannels::Stereo); 2];
+    let mut titles = vec![
+        stereo,
+        named(2, &two_stereo),
+        named(3, &[(Codec::Ac3, AudioChannels::Surround51)]),
+        named(4, &[(Codec::DtsHdMa, AudioChannels::Stereo)]),
+    ];
+    Disc::sort_titles_by_main_feature(&mut titles, CAP, None, None);
+    let ids: Vec<u16> = titles.iter().map(|t| t.playlist_id).collect();
+    assert_eq!(
+        ids,
+        [4, 3, 2, 1],
+        "lossless, then channels, then track count"
+    );
+}
+
 // ── detect_disc_format: the MKB-less BDMV fallback ────────────────────
 // No readable MKB falls back to video resolution: UHD PROMOTES to
 // DiscFormat::Uhd, everything else is clamped UP to BluRay (never DVD).

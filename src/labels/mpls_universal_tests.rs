@@ -668,3 +668,46 @@ fn parse_reuses_the_scans_stashed_playlists() {
     let after = format!("{:?}", parse(&mut disc, &udf).expect("labels").labels);
     assert_eq!(after, fresh, "the stash outlived its scope");
 }
+
+/// The playlist's stream list is a union over its PlayItems: a stream is named by the clip
+/// whose STN lists it, so one PID in two short clips stays two streams.
+#[test]
+fn a_unioned_stream_is_named_by_the_clip_that_carries_it() {
+    use super::super::clpi_orphan_tests::build_mpls_items;
+    let playlist = |extra: &[u8; 5], lang| {
+        let feature = [(0x1100, 0x83, "eng")];
+        let short = [(0x1100, 0x81, "eng"), (0x1103, 0x81, lang)];
+        let items = [(b"00010", 7000, &feature[..]), (extra, 60, &short[..])];
+        crate::mpls::parse(&build_mpls_items(&items)).expect("mpls")
+    };
+    let labels = labels_from_playlists(&[playlist(b"00020", "eng"), playlist(b"00030", "spa")]);
+    let got: Vec<_> = labels
+        .iter()
+        .map(|l| {
+            let id = l
+                .stream_id
+                .as_ref()
+                .expect("an MPLS label names its stream");
+            (id.clip_id.as_str(), id.pid, l.language.as_str())
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("00010", 0x1100, "eng"),
+            ("00020", 0x1103, "eng"),
+            ("00030", 0x1103, "spa"),
+        ]
+    );
+}
+
+/// A crafted table can list more streams than a `u16` slot numbers: no overflow, and the
+/// repeats of one stream stay one label.
+#[test]
+fn more_streams_than_a_slot_number_holds_do_not_overflow() {
+    let n = usize::from(u16::MAX) + 2;
+    let audio = playlist_with(vec![audio_entry(0x1100, 0x81, 6, 1, "eng"); n]);
+    assert_eq!(labels_from_playlists(&[audio]).len(), 1);
+    let subs = playlist_with(vec![pg_entry(0x1200, "eng"); n]);
+    assert_eq!(labels_from_playlists(&[subs]).len(), 1);
+}

@@ -129,3 +129,45 @@ fn pieces_index_helpers_match_the_linear_forms() {
         assert_eq!(index.touching(&query), want);
     }
 }
+
+/// SG_IO's `ioctl` failing on a live drive is a dead bus (E5000), never an unreadable unit;
+/// the same errno from an image file is damage under that unit alone.
+#[test]
+fn a_failed_ioctl_on_a_drive_is_fatal_and_an_image_read_error_is_not() {
+    struct DeadIoctl;
+    impl crate::scsi::ScsiTransport for DeadIoctl {
+        fn execute(
+            &mut self,
+            _: &[u8],
+            _: crate::scsi::DataDirection,
+            _: &mut [u8],
+            _: u32,
+        ) -> Result<crate::scsi::ScsiResult> {
+            Err(Error::IoError {
+                source: std::io::Error::from_raw_os_error(5),
+            })
+        }
+    }
+    struct BadImage;
+    impl SectorSource for BadImage {
+        fn capacity_sectors(&self) -> u32 {
+            1000
+        }
+        fn read_sectors(&mut self, _: u32, _: u16, _: &mut [u8], _: bool) -> Result<usize> {
+            Err(Error::IoError {
+                source: std::io::Error::from_raw_os_error(5),
+            })
+        }
+    }
+    let mut drive = crate::drive::Drive::from_transport_for_test(Box::new(DeadIoctl));
+    let r = read_unit(&mut drive, 30);
+    assert!(matches!(r, Err(Error::IoError { .. })), "{r:?}");
+    let mut sampler = Sampler::new(&mut drive);
+    assert!(sampler.unit(30).is_err());
+    assert_eq!(sampler.stats().faults, 0, "a dead bus is not a soft fault");
+
+    let mut image = BadImage;
+    let mut sampler = Sampler::new(&mut image);
+    assert!(matches!(sampler.unit(30), Ok(None)));
+    assert_eq!(sampler.stats().faults, 1);
+}

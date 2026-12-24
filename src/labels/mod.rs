@@ -1451,11 +1451,11 @@ mod apply_tests;
 #[path = "mod_fill_gaps_sort_tests.rs"]
 mod fill_gaps_sort_tests;
 
-// ── CLPI fixtures (shared with clpi_audit tests) ────────────────────────────
+// ── CLPI and MPLS fixtures (shared with the audit, label and disc tests) ────
 
 #[cfg(test)]
 #[path = "mod_clpi_orphan_tests.rs"]
-mod clpi_orphan_tests;
+pub(crate) mod clpi_orphan_tests;
 
 // ── apply(): independent feature-hint pass (issue #45 menu-walk) ─────────────
 

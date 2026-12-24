@@ -3346,6 +3346,72 @@ fn probe_reports_a_terminated_source() {
     assert!(matches!(r, Err(Error::SourceTerminated)), "{r:?}");
 }
 
+/// A drive whose reads of `dead` fail as Linux reports a dead bus: SG_IO's `ioctl` errno, and
+/// no capacity stated. `from` is the shortest read that fails.
+struct DeadBus {
+    inner: MemSource,
+    dead: (u32, u32),
+    from: u16,
+    capacity: u32,
+}
+
+impl SectorSource for DeadBus {
+    fn capacity_sectors(&self) -> u32 {
+        self.capacity
+    }
+    fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], r: bool) -> Result<usize> {
+        let end = lba + u32::from(count);
+        if count >= self.from && self.dead.0 < end && lba < self.dead.1 {
+            return Err(Error::IoError {
+                source: std::io::Error::from_raw_os_error(5),
+            });
+        }
+        self.inner.read_sectors(lba, count, buf, r)
+    }
+}
+
+/// A bus that dies while an HD DVD's units are sampled, or later in its key proof, ends the
+/// acquisition with the drive's error; an image file's bad range stays unreadable units.
+#[test]
+fn a_dead_bus_ends_an_hddvd_acquisition_with_the_drive_error() {
+    let files = [
+        BdFile::new("HVDVD_TS/FEATURE.EVO", 0, None).with_clip(ps_clip_keyed(60, 1)),
+        BdFile::new("BDMV/index.bdmv", 1, None),
+    ];
+    let uk_ro = unit_key_ro(AacsVersion::V10, &[[0xEE; 16]], &[1]);
+    let mut img = encrypted_bd_image(&files, &uk_ro);
+    encrypt_ps(&mut img, 0, &K1);
+    let disc = disc_over(&img, &uk_ro, &[&[0]], DiscFormat::HdDvd);
+    let fx = Fx { img, disc };
+    let (start, sectors) = fx.file(0);
+    // From 4 sectors up only the proof's windows fail: every sampled unit still reads.
+    for from in [1u16, 4] {
+        for capacity in [0, fx.disc.capacity_sectors] {
+            let mut src = DeadBus {
+                inner: MemSource::new(fx.img.image.clone()),
+                dead: (start, start + sectors),
+                from,
+                capacity,
+            };
+            let calls = Calls::default();
+            let r = resolve_with(
+                &fx,
+                &mut src,
+                KeyScope::Titles(vec![0]),
+                &[Spec::keydb(&[K1], &calls)],
+                AcquireOptions::default(),
+                &FakeClock::default(),
+            );
+            let drive_error = matches!(r, Err(Error::IoError { .. }));
+            assert_eq!(
+                drive_error,
+                capacity == 0,
+                "reads of {from}+ sectors fail, capacity {capacity}: {r:?}"
+            );
+        }
+    }
+}
+
 // ── Pipeline 3a: evidence with no captured identity (KA9) ─────────────────
 
 /// KA9: evidence whose disc hash was never captured is still looked up by its title-key

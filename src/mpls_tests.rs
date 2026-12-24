@@ -1563,3 +1563,111 @@ fn nul_padded_language_decodes_to_empty() {
     assert_eq!(pl.streams.len(), 1);
     assert_eq!(pl.streams[0].language, "");
 }
+
+// A PlayItem on `clip` lasting `ticks`, whose STN holds `entries` with `counts`.
+fn item_with_counts(clip: &[u8; 5], ticks: u32, counts: [u8; 8], entries: &[Vec<u8>]) -> Vec<u8> {
+    let mut it = play_item_20(clip, 1, 0, ticks);
+    it.resize(32, 0);
+    it.extend_from_slice(&[0u8; 4]);
+    it.extend_from_slice(&counts);
+    it.extend_from_slice(&[0u8; 4]);
+    for e in entries {
+        it.extend_from_slice(e);
+    }
+    it
+}
+
+/// The longest item whose STN names a usable stream is primary: one listing nothing, or only
+/// padding and PiP subtitles, never is, however long.
+#[test]
+fn the_primary_play_item_is_the_longest_with_a_usable_stream() {
+    let audio = || build_stream_entry_audio(0x1100, 0x81, 6, 1, b"eng");
+    let supplier = item_with_counts(b"00002", 9_000, [0, 1, 0, 0, 0, 0, 0, 0], &[audio()]);
+    let unusable = [
+        item_with_counts(b"00001", 90_000, [0; 8], &[]),
+        item_with_counts(
+            b"00001",
+            90_000,
+            [0, 1, 0, 0, 0, 0, 0, 0],
+            &[build_stream_entry_audio(0x1100, 0, 6, 1, b"eng")],
+        ),
+        item_with_counts(
+            b"00001",
+            90_000,
+            [0, 0, 0, 0, 0, 0, 1, 0],
+            &[build_stream_entry_pg(0x1200, 0x90, b"eng")],
+        ),
+    ];
+    for (case, first) in unusable.into_iter().enumerate() {
+        let pl = parse(&build_mpls_raw_items(&[first, supplier.clone()])).expect("parse");
+        assert_eq!(pl.primary_clip_id(), Some("00002"), "case {case}");
+        assert_eq!(pl.streams[0].pid, 0x1100, "case {case}");
+        assert_eq!(pl.streams[0].coding_type, 0x81, "case {case}");
+    }
+    // Equal lengths: the first item wins.
+    let twin = |clip| item_with_counts(clip, 9_000, [0, 1, 0, 0, 0, 0, 0, 0], &[audio()]);
+    let pl = parse(&build_mpls_raw_items(&[twin(b"00003"), twin(b"00004")])).expect("parse");
+    assert_eq!(pl.primary_clip_id(), Some("00003"));
+}
+
+/// The union is by PID: a later item's entry replaces only a primary one that is padding or a
+/// PiP subtitle, in place, and neither its own padding nor a PiP subtitle replaces anything.
+#[test]
+fn a_later_items_entry_replaces_only_an_unusable_one() {
+    let primary = item_with_counts(
+        b"00001",
+        90_000,
+        [0, 2, 0, 0, 0, 0, 1, 0],
+        &[
+            build_stream_entry_audio(0x1100, 0x83, 6, 1, b"eng"),
+            build_stream_entry_audio(0x1101, 0, 6, 1, b"und"),
+            build_stream_entry_pg(0x1200, 0x90, b"und"),
+        ],
+    );
+    let real = item_with_counts(
+        b"00002",
+        9_000,
+        [0, 3, 1, 0, 0, 0, 0, 0],
+        &[
+            build_stream_entry_audio(0x1100, 0x81, 6, 1, b"spa"),
+            build_stream_entry_audio(0x1101, 0x81, 6, 1, b"fra"),
+            build_stream_entry_audio(0x1102, 0, 6, 1, b"ita"),
+            build_stream_entry_pg(0x1200, 0x90, b"deu"),
+        ],
+    );
+    let pip = item_with_counts(
+        b"00003",
+        9_000,
+        [0, 0, 0, 0, 0, 0, 2, 0],
+        &[
+            build_stream_entry_pg(0x1200, 0x90, b"jpn"),
+            build_stream_entry_pg(0x1201, 0x90, b"kor"),
+        ],
+    );
+    let list = |items: &[Vec<u8>]| -> Vec<(u16, u8, String, bool)> {
+        let pl = parse(&build_mpls_raw_items(items)).expect("parse");
+        let row = |s: &StreamEntry| (s.pid, s.coding_type, s.language.clone(), s.secondary);
+        pl.streams.iter().map(row).collect()
+    };
+    let kor = (0x1201, 0x90, "kor".to_string(), true);
+    let eng = (0x1100, 0x83, "eng".to_string(), false);
+    assert_eq!(
+        list(&[primary.clone(), real, pip.clone()]),
+        [
+            eng.clone(),
+            (0x1101, 0x81, "fra".to_string(), false),
+            (0x1200, 0x90, "deu".to_string(), false),
+            kor.clone(),
+        ]
+    );
+    // Only the PiP item: it replaces neither the padding nor the primary's PiP subtitle.
+    assert_eq!(
+        list(&[primary, pip]),
+        [
+            eng,
+            (0x1101, 0, "und".to_string(), false),
+            (0x1200, 0x90, "und".to_string(), true),
+            kor,
+        ]
+    );
+}

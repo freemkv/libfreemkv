@@ -3173,3 +3173,26 @@ fn resolve_subpicture_16x9_uses_alternate_field_without_stealing_wide_ids() {
         vec![Some(0x20), Some(0x20), Some(0x22), Some(0x21)]
     );
 }
+
+/// PGC_SPST_CTL byte 1 is the widescreen stream number (mpucoder), and 0 is a valid one:
+/// with one distinct entry nothing collides, so a 16:9 title keeps wide stream 0x20.
+#[test]
+fn resolve_subpicture_16x9_keeps_wide_stream_zero_when_nothing_collides() {
+    use crate::ifo::{DvdAspect, resolve_subpicture_ids};
+    let ids = |ctls: &[u32]| resolve_subpicture_ids(ctls, DvdAspect::R16x9);
+    // The usual anamorphic layout: 0x20 widescreen, 0x21 letterbox.
+    assert_eq!(ids(&[0x8000_0100]), vec![Some(0x20)]);
+    // Two languages sharing one physical stream, and an absent entry with other ids.
+    assert_eq!(
+        ids(&[0x8000_0100, 0x0000_0200, 0x8000_0100]),
+        vec![Some(0x20), None, Some(0x20)]
+    );
+    // Pan-scan and 4:3 ids are no reason to leave wide stream 0 either.
+    assert_eq!(ids(&[0x8100_0002]), vec![Some(0x20)]);
+    assert_eq!(ids(&[0x8000_0000]), vec![Some(0x20)]);
+    // Distinct entries that all say wide 0 do collide: letterbox tells them apart (#122).
+    assert_eq!(
+        ids(&[0x8000_0100, 0x8000_0200]),
+        vec![Some(0x21), Some(0x22)]
+    );
+}

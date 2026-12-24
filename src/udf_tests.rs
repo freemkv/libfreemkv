@@ -1812,6 +1812,89 @@ fn prefetch_ranges_keeps_the_sectors_before_a_failed_batch() {
 }
 
 #[test]
+fn prefetch_ranges_reads_ranges_a_few_sectors_apart_in_one_command() {
+    // Clip info files laid back to back: only each one's first sector is wanted, and one
+    // command per file costs the drive far more than the sectors between them.
+    let mut inner = CountReader::new();
+    {
+        let mut br = BufferedSectorReader::new(&mut inner, 32);
+        let heads = [(700, 1), (703, 1), (705, 2), (711, 1)];
+        br.prefetch_ranges(&heads).unwrap();
+        for (start, count) in heads {
+            for lba in start..start + count {
+                assert_eq!(
+                    br.prefetched_sector(lba),
+                    Some(&CountReader::expected(lba)[..])
+                );
+            }
+        }
+    }
+    assert_eq!(inner.calls, 1);
+    assert_eq!(inner.sectors_read, 12);
+}
+
+#[test]
+fn prefetch_ranges_does_not_read_across_a_wide_gap() {
+    let mut inner = CountReader::new();
+    BufferedSectorReader::new(&mut inner, 64)
+        .prefetch_ranges(&[(700, 1), (717, 1)])
+        .unwrap();
+    assert_eq!((inner.calls, inner.sectors_read), (2, 2));
+}
+
+#[test]
+fn prefetch_ranges_keeps_the_near_ranges_after_a_failed_one() {
+    // Ranges close enough to share a command still fail alone.
+    struct FailsAt(u32);
+    impl SectorSource for FailsAt {
+        fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], _: bool) -> Result<usize> {
+            if (lba..lba + count as u32).contains(&self.0) {
+                return Err(Error::UdfBufferTooSmall);
+            }
+            buf[..count as usize * 2048].fill(7);
+            Ok(count as usize * 2048)
+        }
+    }
+    let mut inner = FailsAt(14);
+    let mut br = BufferedSectorReader::new(&mut inner, 2);
+    br.prefetch_ranges(&[(10, 2), (14, 2), (18, 2)]).unwrap();
+    for lba in [10u32, 11, 18, 19] {
+        assert!(br.is_prefetched(lba), "sector {lba} should be cached");
+    }
+    for lba in [14u32, 15] {
+        assert!(
+            !br.is_prefetched(lba),
+            "sector {lba} is in the failed range"
+        );
+    }
+}
+
+#[test]
+fn a_stop_ends_prefetch_ranges_with_halted_and_reads_no_later_range() {
+    struct StopsAt(u32, Vec<u32>);
+    impl SectorSource for StopsAt {
+        fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], _: bool) -> Result<usize> {
+            self.1.push(lba);
+            if (lba..lba + count as u32).contains(&self.0) {
+                return Err(Error::Halted);
+            }
+            buf[..count as usize * 2048].fill(7);
+            Ok(count as usize * 2048)
+        }
+    }
+    let mut inner = StopsAt(42, Vec::new());
+    {
+        let mut br = BufferedSectorReader::new(&mut inner, 2);
+        let r = br.prefetch_ranges(&[(10, 2), (40, 4), (100, 2)]);
+        assert!(matches!(r, Err(Error::Halted)), "{r:?}");
+        // What was read before the Stop stays.
+        assert!(br.is_prefetched(11) && br.is_prefetched(41));
+        assert!(!br.is_prefetched(42) && !br.is_prefetched(100));
+    }
+    assert_eq!(inner.1, [10, 40, 42]);
+}
+
+#[test]
 fn metadata_sector_ranges_covers_the_structure_and_each_small_files_extents() {
     // The prefetch plan decides what's bulk-read before scanning: UDF
     // structure, every non-STREAM ICB, RECORDED extents under the size cap,
