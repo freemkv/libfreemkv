@@ -18,9 +18,9 @@ mod windows;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod fd_handoff;
 
-// Which drive to reopen after a fault, for the backends whose handle a fault closes. Compiled
-// everywhere for the same reason.
-#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+// Which drive to reopen after a fault, for the backends whose handle a fault closes. Its tests
+// run everywhere.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 mod reopen;
 
 use crate::error::{Error, Result};
@@ -352,6 +352,30 @@ pub(crate) fn parse_sense_progress(sense: &[u8], sb_len_wr: u8) -> Option<u16> {
             None
         }
         _ => None,
+    }
+}
+
+// SPC-4 ASC 29h: POWER ON, RESET, OR BUS DEVICE RESET OCCURRED, and its variants.
+const ASC_RESET_OCCURRED: u8 = 0x29;
+
+/// The drive reports that it was reset: its settings and sessions may be gone.
+pub(crate) fn reports_reset(e: &Error) -> bool {
+    e.scsi_sense()
+        .is_some_and(|s| s.is_unit_attention() && s.asc == ASC_RESET_OCCURRED)
+}
+
+/// What the first command is answered, unsent, after a drive that had left the bus was
+/// reopened: the 06/29/00 the drive itself had for whoever came first, which was the system.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn came_back(opcode: u8) -> Error {
+    Error::ScsiError {
+        opcode,
+        status: 0x02,
+        sense: Some(ScsiSense {
+            sense_key: SENSE_KEY_UNIT_ATTENTION,
+            asc: ASC_RESET_OCCURRED,
+            ascq: 0x00,
+        }),
     }
 }
 

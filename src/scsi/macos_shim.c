@@ -278,12 +278,16 @@ static kern_return_t shim_main_port(mach_port_t *mp) {
 // (retained), 2 = stop (svc released).
 typedef int (*optical_visit_fn)(io_service_t svc, void *ctx);
 
-static io_service_t for_each_optical_service(mach_port_t mp, optical_visit_fn visit, void *ctx) {
+// `failed`, when given, is set if a class could not be listed: services may be missing.
+static io_service_t visit_optical_services(mach_port_t mp, optical_visit_fn visit, void *ctx,
+                                           int *failed) {
     for (int i = 0; k_optical_services[i]; i++) {
         CFMutableDictionaryRef matching = IOServiceMatching(k_optical_services[i]);
-        if (!matching) continue;
         io_iterator_t iter;
-        if (IOServiceGetMatchingServices(mp, matching, &iter) != KERN_SUCCESS) continue;
+        if (!matching || IOServiceGetMatchingServices(mp, matching, &iter) != KERN_SUCCESS) {
+            if (failed) *failed = 1;
+            continue;
+        }
         io_service_t svc;
         while ((svc = IOIteratorNext(iter)) != 0) {
             // A service matched by an earlier class was already visited.
@@ -308,6 +312,10 @@ static io_service_t for_each_optical_service(mach_port_t mp, optical_visit_fn vi
         IOObjectRelease(iter);
     }
     return 0;
+}
+
+static io_service_t for_each_optical_service(mach_port_t mp, optical_visit_fn visit, void *ctx) {
+    return visit_optical_services(mp, visit, ctx, NULL);
 }
 
 static int parse_registry_id_selector(const char *selector, uint64_t *registry_id) {
@@ -964,7 +972,8 @@ int shim_media_present(const char *selector) {
 // ── Registry-based drive enumeration ──────────────────────────────────────
 //
 // Walks optical (BD/DVD/CD) service entries in the IOKit registry. No exclusive
-// access, no SCSI commands, no unmounts. Returns up to max_entries drives.
+// access, no SCSI commands, no unmounts. Returns up to max_entries drives, and sets
+// `incomplete` if the registry could not be read in full.
 
 typedef struct { ShimDriveInfo *out; int count; int max; } ListCtx;
 
@@ -984,21 +993,21 @@ static int visit_list(io_service_t svc, void *ctx) {
     return lc->count >= lc->max ? 2 : 0;
 }
 
-int shim_list_drives(ShimDriveInfo *out, int max_entries) {
+int shim_list_drives(ShimDriveInfo *out, int max_entries, int *incomplete) {
     mach_port_t mp;
+    if (incomplete) *incomplete = 1;
     if (max_entries <= 0 || shim_main_port(&mp) != kIOReturnSuccess) return 0;
 
     ListCtx lc = { out, 0, max_entries };
-    for_each_optical_service(mp, visit_list, &lc);
+    int failed = 0;
+    visit_optical_services(mp, visit_list, &lc, &failed);
+    if (incomplete) *incomplete = failed;
     return lc.count;
 }
 
-// The USB serial number of the drive an `ioreg:` selector names, for telling identical drives
-// apart. Read from the nearest USB device above the optical service: that is the drive or its
-// bridge, never the hub it is plugged into. Returns 1 with `out` filled, else 0 with it empty.
-int shim_drive_serial(const char *selector, char *out, size_t out_len) {
-    if (!out || out_len == 0) return 0;
-    out[0] = 0;
+// The nearest USB device above the drive an `ioreg:` selector names: the drive or its bridge,
+// never the hub it is plugged into. 0 for none; else the caller releases it.
+static io_registry_entry_t usb_device_of(const char *selector) {
     mach_port_t mp;
     uint64_t registry_id = 0;
     if (shim_main_port(&mp) != kIOReturnSuccess
@@ -1012,6 +1021,33 @@ int shim_drive_serial(const char *selector, char *out, size_t out_len) {
         IOObjectRelease(entry);
         entry = kr == KERN_SUCCESS ? parent : 0;
     }
+    return entry;
+}
+
+// The port that USB device is on (its locationID: bus and hub ports, the same each time a
+// device enumerates there). Returns 1 with `out` set, else 0.
+int shim_drive_port(const char *selector, uint32_t *out) {
+    if (!out) return 0;
+    *out = 0;
+    io_registry_entry_t entry = usb_device_of(selector);
+    if (!entry) return 0;
+    CFTypeRef location = IORegistryEntryCreateCFProperty(entry, CFSTR("locationID"),
+        kCFAllocatorDefault, 0);
+    IOObjectRelease(entry);
+    int64_t value = 0;
+    int ok = location && CFGetTypeID(location) == CFNumberGetTypeID()
+        && CFNumberGetValue((CFNumberRef)location, kCFNumberSInt64Type, &value);
+    if (location) CFRelease(location);
+    if (ok) *out = (uint32_t)value;
+    return ok ? 1 : 0;
+}
+
+// The USB serial number of that device, for telling identical drives apart. Returns 1 with
+// `out` filled, else 0 with it empty.
+int shim_drive_serial(const char *selector, char *out, size_t out_len) {
+    if (!out || out_len == 0) return 0;
+    out[0] = 0;
+    io_registry_entry_t entry = usb_device_of(selector);
     if (!entry) return 0;
     CFTypeRef serial = IORegistryEntryCreateCFProperty(entry, CFSTR("USB Serial Number"),
         kCFAllocatorDefault, 0);

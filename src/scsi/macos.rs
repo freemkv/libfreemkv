@@ -76,9 +76,10 @@ unsafe extern "C" {
         transfer_count: *mut u64,
         timeout_ms: u32,
     ) -> i32;
-    fn shim_list_drives(out: *mut ShimDriveInfo, max_entries: i32) -> i32;
+    fn shim_list_drives(out: *mut ShimDriveInfo, max_entries: i32, incomplete: *mut i32) -> i32;
     fn shim_media_present(bsd_name: *const u8) -> i32;
     fn shim_drive_serial(selector: *const u8, out: *mut u8, out_len: usize) -> i32;
+    fn shim_drive_port(selector: *const u8, out: *mut u32) -> i32;
 }
 
 // Strip the /dev/ (or raw-device /dev/r) prefix off a device path,
@@ -125,20 +126,19 @@ fn map_shim_open_error(rc: i32, path: String, kr: u32) -> Error {
     }
 }
 
-// The drives present, as the reopen after a fault compares them.
-fn seen_drives(drives: &[super::DriveInfo]) -> Vec<SeenDrive> {
-    drives.iter().map(seen_drive).collect()
+// The drives present, as the reopen after a fault compares them; `None` if IOKit cannot say.
+fn seen_drives() -> Option<Vec<SeenDrive>> {
+    let (drives, complete) = listed_drives();
+    complete.then(|| drives.iter().map(seen_drive).collect())
 }
 
 fn seen_drive(d: &super::DriveInfo) -> SeenDrive {
     let node = bsd_name_of(Path::new(&d.path)).unwrap_or(&d.path);
+    // A registry entry is never reused; a `diskN` name goes to the next disc mounted.
+    let entry = if node.starts_with("ioreg:") { node } else { "" };
     SeenDrive {
-        // A registry entry is never reused; a `diskN` name goes to the next disc mounted.
-        place: if node.starts_with("ioreg:") {
-            node.to_string()
-        } else {
-            String::new()
-        },
+        entry: entry.to_string(),
+        place: drive_port(node),
         node: node.to_string(),
         vendor: d.vendor.clone(),
         model: d.model.clone(),
@@ -158,11 +158,24 @@ fn drive_serial(selector: &str) -> String {
     cstr_to_str(&serial).trim().to_string()
 }
 
+// The USB port the drive behind an `ioreg:` selector is plugged into: the same after it was
+// away, when its registry entry is a new one. Empty for a drive that is not on USB.
+fn drive_port(selector: &str) -> String {
+    let mut selector = selector.as_bytes().to_vec();
+    selector.push(0);
+    let mut location = 0u32;
+    // SAFETY: `selector` is NUL-terminated and the shim writes one u32, both during the call.
+    match unsafe { shim_drive_port(selector.as_ptr(), &mut location) } {
+        1 => format!("usb:{location:08x}"),
+        _ => String::new(),
+    }
+}
+
 // What tells the drive `selector` names from the others present. A drive the listing does not
 // show leaves nothing to find it by again.
 fn capture_reopen_target(selector: &str) -> ReopenTarget {
     let drives = list_drives();
-    let present = seen_drives(&drives);
+    let present: Vec<SeenDrive> = drives.iter().map(seen_drive).collect();
     drives
         .iter()
         .zip(&present)
@@ -194,6 +207,8 @@ pub struct MacScsiTransport {
     /// True once a bounded reopen wait timed out, preventing repeated multi-second
     /// stalls on subsequent commands while the drive remains gone.
     reopen_exhausted: bool,
+    /// The drive left the bus and was found again; no command was told yet.
+    came_back: bool,
 }
 
 unsafe impl Send for MacScsiTransport {}
@@ -231,13 +246,16 @@ impl MacScsiTransport {
             reopen_target: Some(reopen_target),
             handle_dead: false,
             reopen_exhausted: false,
+            came_back: false,
         })
     }
 
     fn mark_faulted(&mut self) {
-        if self.reopen_target.is_none() {
+        let Some(target) = self.reopen_target.as_mut() else {
             return;
-        }
+        };
+        // First of all: who else is there now?
+        target.note_present(seen_drives().as_deref());
         unsafe { shim_close() };
         self.handle_dead = true;
         self.reopen_exhausted = false;
@@ -254,7 +272,7 @@ impl MacScsiTransport {
         let Some(target) = self.reopen_target.as_mut() else {
             return Ok(false);
         };
-        let Some(drive) = target.find(&seen_drives(&list_drives())) else {
+        let Some(drive) = seen_drives().and_then(|present| target.find(&present)) else {
             return Ok(false);
         };
         let mut sel_c = drive.node.as_bytes().to_vec();
@@ -273,6 +291,7 @@ impl MacScsiTransport {
                 new_selector = %drive.node,
                 "macOS drive reopened after transport fault"
             );
+            self.came_back |= target.came_back(&drive);
             target.moved_to(drive);
             self.handle_dead = false;
             self.reopen_exhausted = false;
@@ -383,6 +402,10 @@ impl ScsiTransport for MacScsiTransport {
             });
         }
 
+        if std::mem::take(&mut self.came_back) {
+            return Err(super::came_back(cdb.first().copied().unwrap_or(0)));
+        }
+
         let exec_t0 = Instant::now();
         let kr = unsafe {
             shim_execute(
@@ -469,6 +492,11 @@ impl ScsiTransport for MacScsiTransport {
 // ── Drive enumeration (registry-based, no exclusive access) ──────────────
 
 pub(super) fn list_drives() -> Vec<super::DriveInfo> {
+    listed_drives().0
+}
+
+// `list_drives`, and whether the IOKit registry could be read in full.
+fn listed_drives() -> (Vec<super::DriveInfo>, bool) {
     let empty = ShimDriveInfo {
         device_selector: [0; 32],
         vendor: [0; 32],
@@ -480,13 +508,13 @@ pub(super) fn list_drives() -> Vec<super::DriveInfo> {
     let mut capacity = 16usize;
     loop {
         let mut buf = vec![empty; capacity];
-        let count = unsafe { shim_list_drives(buf.as_mut_ptr(), buf.len() as i32) }.max(0) as usize;
+        let mut incomplete = 0;
+        let count = unsafe { shim_list_drives(buf.as_mut_ptr(), buf.len() as i32, &mut incomplete) }
+            .max(0) as usize;
         if count < capacity || capacity >= 4096 {
-            return buf
-                .iter()
-                .take(count.min(capacity))
-                .filter_map(drive_info_from_shim)
-                .collect();
+            let listed = buf.iter().take(count.min(capacity));
+            let drives = listed.filter_map(drive_info_from_shim).collect();
+            return (drives, incomplete == 0);
         }
         capacity *= 2;
     }

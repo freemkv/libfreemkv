@@ -3,8 +3,11 @@
 //! A fault can take a drive off the bus for seconds, and it comes back under another device
 //! number or registry entry. Another drive opened in its place would feed a rip the wrong
 //! disc, which is worse than giving up. So [`ReopenTarget`] remembers from open time what
-//! tells the drive from the others present, and names a drive only when nothing else on the
-//! system could be mistaken for it.
+//! tells the drive from the others present. It is found again where it was, or anywhere by a
+//! serial number no other drive shares; else it counts as lost.
+//!
+//! Two swaps cannot be told from a return: a drive of the same model without a serial number
+//! put into the lost one's port, and one with the same (cloned) number attached after the fault.
 //!
 //! Only what the system already knows is compared: a bridge that just faulted is sent no
 //! command to ask who it is. The rules hold on every platform and are tested on all of them.
@@ -31,8 +34,10 @@ pub(crate) fn reopen_budget(timeout_ms: u32) -> Duration {
 pub(crate) struct SeenDrive {
     /// What the platform opens it by now (`sg3`, `ioreg:4295000001`).
     pub(crate) node: String,
-    /// What only this drive can answer to: its IOKit registry entry, or the port it is
-    /// plugged into. Never a number the system hands to the next drive.
+    /// The name of this one attachment, never given to another (IOKit's registry entry).
+    /// Empty where the system has none, as on Linux.
+    pub(crate) entry: String,
+    /// The port it is plugged into. Never a number the system hands to the next drive.
     pub(crate) place: String,
     pub(crate) vendor: String,
     pub(crate) model: String,
@@ -49,14 +54,24 @@ impl SeenDrive {
         self.same_model(other) && self.serial == other.serial
     }
 
-    // Nothing known rules out that the two are one drive: a missing serial proves nothing.
+    fn is_nameless(&self) -> bool {
+        self.vendor.is_empty() && self.model.is_empty()
+    }
+
+    // Nothing known rules out that the two are one drive: a missing name or serial proves
+    // nothing.
     fn could_be(&self, other: &Self) -> bool {
-        self.same_model(other)
+        (self.same_model(other) || self.is_nameless() || other.is_nameless())
             && (self.serial == other.serial || self.serial.is_empty() || other.serial.is_empty())
     }
 
     fn at_same_place(&self, other: &Self) -> bool {
         !self.place.is_empty() && self.place == other.place
+    }
+
+    /// The drive never went away: this is the attachment `other` was.
+    pub(crate) fn is_same_attachment(&self, other: &Self) -> bool {
+        !self.entry.is_empty() && self.entry == other.entry
     }
 }
 
@@ -65,8 +80,8 @@ impl SeenDrive {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ReopenTarget {
     drive: SeenDrive,
-    /// A second drive that could pass for this one was seen. From then on "the only one
-    /// left" may be that one, so only the same place counts.
+    /// A second drive that could pass for this one was seen, or could not be ruled out. From
+    /// then on a serial number proves nothing, so only the same place counts.
     twin_seen: bool,
 }
 
@@ -86,11 +101,29 @@ impl ReopenTarget {
         }
     }
 
+    /// Look for a twin when a fault is reported, before anything waits: one attached since the
+    /// open would later be the only match. `None`: the list could not be read, so there may be
+    /// one.
+    pub(crate) fn note_present(&mut self, present: Option<&[SeenDrive]>) {
+        let is_twin = |d: &SeenDrive| {
+            d.could_be(&self.drive)
+                && !d.at_same_place(&self.drive)
+                && !d.is_same_attachment(&self.drive)
+        };
+        let twin = present.is_none_or(|list| list.iter().any(is_twin));
+        self.twin_seen |= twin;
+    }
+
     /// The faulted drive among those `present`, or `None` while it is not there or cannot be
     /// told from another one.
     pub(crate) fn find(&mut self, present: &[SeenDrive]) -> Option<SeenDrive> {
         let alike: Vec<&SeenDrive> = present.iter().filter(|d| d.could_be(&self.drive)).collect();
         self.twin_seen |= alike.len() > 1;
+
+        let same = |d: &&SeenDrive| d.is_same_attachment(&self.drive);
+        if let Some(d) = present.iter().find(same) {
+            return Some(d.clone());
+        }
 
         let mut in_place = present.iter().filter(|d| d.at_same_place(&self.drive));
         if let (Some(d), None) = (in_place.next(), in_place.next())
@@ -98,9 +131,11 @@ impl ReopenTarget {
         {
             return Some(d.clone());
         }
-        let nameless = self.drive.vendor.is_empty() && self.drive.model.is_empty();
+        // Elsewhere only a serial number names it: without one, the only match may be a drive
+        // attached after the fault while this one is gone for good.
+        let named = !self.drive.is_nameless() && !self.drive.serial.is_empty();
         match alike[..] {
-            [d] if !self.twin_seen && !nameless && d.same_identity(&self.drive) => Some(d.clone()),
+            [d] if named && !self.twin_seen && d.same_identity(&self.drive) => Some(d.clone()),
             _ => None,
         }
     }
@@ -110,8 +145,14 @@ impl ReopenTarget {
         self.drive = drive;
     }
 
+    /// Whether `drive`, which [`find`](Self::find) returned, went away and came back.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn came_back(&self, drive: &SeenDrive) -> bool {
+        !drive.is_same_attachment(&self.drive)
+    }
+
     /// What the drive was last opened by.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn node(&self) -> &str {
         &self.drive.node
     }

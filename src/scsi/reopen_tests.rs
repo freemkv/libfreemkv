@@ -7,6 +7,7 @@ use crate::error::Error;
 fn drive(node: &str, place: &str, serial: &str) -> SeenDrive {
     SeenDrive {
         node: node.into(),
+        entry: String::new(),
         place: place.into(),
         vendor: "VENDOR".into(),
         model: "BD-RW TEST-A".into(),
@@ -113,6 +114,80 @@ fn a_twin_seen_while_waiting_is_remembered() {
     assert_eq!(target.find(&[x.clone(), y]), None);
     assert_eq!(target.find(&[x]), None);
     assert_eq!(target.find(std::slice::from_ref(&a)), Some(a));
+}
+
+// A twin attached during the rip is listed when the fault is reported. The first drive then
+// goes for good: the twin is the only match from then on, and is not taken, not even by a
+// (cloned) serial number.
+#[test]
+fn a_twin_attached_before_the_fault_is_not_taken() {
+    for serial in ["", "S1"] {
+        let (a, b) = (
+            drive("sg1", "port-1", serial),
+            drive("sg2", "port-2", serial),
+        );
+        // The faulted drive may still be listed, or not.
+        for at_fault in [vec![b.clone()], vec![a.clone(), b.clone()]] {
+            let mut target = ReopenTarget::new(a.clone(), std::slice::from_ref(&a));
+            target.note_present(Some(&at_fault));
+            assert_eq!(target.find(std::slice::from_ref(&b)), None, "{serial:?}");
+            let back = drive("sg3", "port-1", serial);
+            assert_eq!(
+                found_node(&mut target, &[b.clone(), back]),
+                Some("sg3".into())
+            );
+        }
+    }
+}
+
+// Alone at the fault, by a list that could be read, the drive is still known by its serial
+// number elsewhere; a list that could not be read may have hidden a twin.
+#[test]
+fn an_unreadable_list_at_the_fault_may_hide_a_twin() {
+    let a = drive("sg1", "port-1", "S1");
+    let other = other_model(drive("sg2", "port-2", ""));
+    let moved = drive("sg3", "port-9", "S1");
+    let mut target = ReopenTarget::new(a.clone(), std::slice::from_ref(&a));
+    target.note_present(Some(&[a.clone(), other]));
+    assert_eq!(
+        target.find(std::slice::from_ref(&moved)),
+        Some(moved.clone())
+    );
+
+    let mut target = ReopenTarget::new(a.clone(), std::slice::from_ref(&a));
+    target.note_present(None);
+    assert_eq!(target.find(&[moved]), None);
+    assert_eq!(target.find(std::slice::from_ref(&a)), Some(a.clone()));
+
+    // A drive the system has no name for yet may be a twin too.
+    let unnamed = SeenDrive {
+        node: "sg4".into(),
+        ..SeenDrive::default()
+    };
+    let mut target = ReopenTarget::new(a.clone(), std::slice::from_ref(&a));
+    target.note_present(Some(&[unnamed]));
+    assert_eq!(target.find(&[drive("sg3", "port-9", "S1")]), None);
+}
+
+// Where the system names an attachment for good, the drive that never left is known by it even
+// among twins on a shared port; back under a new name it was away.
+#[test]
+fn a_drive_that_never_left_is_known_by_its_attachment() {
+    let attached = |entry: &str| SeenDrive {
+        entry: entry.into(),
+        ..drive(entry, "port-1", "")
+    };
+    let (a, b) = (attached("ioreg:1"), attached("ioreg:2"));
+    let mut target = ReopenTarget::new(a.clone(), &[a.clone(), b.clone()]);
+    target.note_present(Some(&[a.clone(), b.clone()]));
+    let found = target.find(&[b.clone(), a.clone()]).expect("still there");
+    assert_eq!(found, a);
+    assert!(!target.came_back(&found));
+    assert_eq!(target.find(&[b]), None);
+
+    let mut target = ReopenTarget::new(a.clone(), &[a]);
+    let back = target.find(&[attached("ioreg:3")]).expect("on its port");
+    assert!(target.came_back(&back));
 }
 
 #[test]

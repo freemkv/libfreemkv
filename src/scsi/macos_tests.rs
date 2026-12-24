@@ -1,8 +1,8 @@
 use super::{
     K_MAX_CDB_SIZE, MacScsiTransport, OPEN, ReopenTarget, SHIM_CANCELLED, SeenDrive, ShimDriveInfo,
     bsd_name_of, cancel_byte, cstr_to_str, device_path_for_selector, disc_presence,
-    drive_info_from_shim, drive_serial, map_shim_open_error, seen_drive, shim_open_exclusive,
-    shim_open_quick,
+    drive_info_from_shim, drive_port, drive_serial, map_shim_open_error, seen_drive,
+    shim_open_exclusive, shim_open_quick,
 };
 use crate::error::Error;
 use crate::halt::{Halt, WAIT_SLICE};
@@ -216,6 +216,7 @@ fn execute_rejects_an_oversized_cdb_before_the_shim() {
         reopen_target: None,
         handle_dead: false,
         reopen_exhausted: false,
+        came_back: false,
     };
     for len in [K_MAX_CDB_SIZE + 1, 256 + 6] {
         let r = transport.execute(&vec![0u8; len], DataDirection::None, &mut [], 1_000);
@@ -557,6 +558,7 @@ fn shim_selftest_timeout_ms_is_passed_through() {
         reopen_target: None,
         handle_dead: false,
         reopen_exhausted: false,
+        came_back: false,
     };
     for timeout_ms in [1, 5_000, 10_000, 12_345, 60_000] {
         let r = transport.execute(&[0u8; 6], DataDirection::None, &mut [], timeout_ms);
@@ -610,6 +612,7 @@ fn execute_on_fake(
         reopen_target: None,
         handle_dead: false,
         reopen_exhausted: false,
+        came_back: false,
     };
     let r = transport.execute(&[0u8; 6], DataDirection::FromDevice, data, 1_000);
     (transport, r)
@@ -701,6 +704,7 @@ fn shim_selftest_service_delivery_failure_classifies_as_transport_failure() {
             reopen_target: None,
             handle_dead: false,
             reopen_exhausted: false,
+            came_back: false,
         };
         let r = transport.execute(
             &[0x3B, 0x02, 0x93, 0, 0, 0, 0, 0, 4, 0],
@@ -724,10 +728,10 @@ fn shim_selftest_service_delivery_failure_classifies_as_transport_failure() {
     }
 }
 
-// A registry entry names one drive for as long as the system runs; a BSD name goes to the next
-// disc mounted, so it is no place to look for a drive again.
+// A registry entry names one attachment for as long as the system runs; a BSD name goes to the
+// next disc mounted, so it does not. Neither of these is a drive, so neither has a port.
 #[test]
-fn only_a_registry_entry_is_a_drive_s_place() {
+fn only_a_registry_entry_names_an_attachment() {
     let listed = |path: &str| {
         seen_drive(&crate::scsi::DriveInfo {
             path: path.into(),
@@ -739,16 +743,18 @@ fn only_a_registry_entry_is_a_drive_s_place() {
     };
     let by_entry = listed("ioreg:1001");
     assert_eq!(by_entry.node, "ioreg:1001");
-    assert_eq!(by_entry.place, "ioreg:1001");
+    assert_eq!(by_entry.entry, "ioreg:1001");
+    assert_eq!(by_entry.place, "");
     assert_eq!(by_entry.model, "BD-RW TEST-A");
     let by_name = listed("/dev/disk4");
     assert_eq!(by_name.node, "disk4");
+    assert_eq!(by_name.entry, "");
     assert_eq!(by_name.place, "");
 }
 
-// Asking for the serial number of what is no drive is answered with none.
+// Asking for the serial number or the port of what is no drive is answered with none.
 #[test]
-fn a_selector_that_names_no_drive_has_no_serial() {
+fn a_selector_that_names_no_drive_has_no_serial_and_no_port() {
     for selector in [
         "ioreg:0",
         "ioreg:18446744073709551615",
@@ -757,6 +763,7 @@ fn a_selector_that_names_no_drive_has_no_serial() {
         "ioreg:x",
     ] {
         assert_eq!(drive_serial(selector), "", "{selector:?}");
+        assert_eq!(drive_port(selector), "", "{selector:?}");
     }
 }
 
@@ -775,7 +782,8 @@ fn reopenable_transport() -> MacScsiTransport {
         reopen_target: Some(ReopenTarget::new(
             SeenDrive {
                 node: "ioreg:18446744073709551615".into(),
-                place: "ioreg:18446744073709551615".into(),
+                entry: "ioreg:18446744073709551615".into(),
+                place: String::new(),
                 vendor: "FREEMKV".into(),
                 model: "NO SUCH DRIVE".into(),
                 firmware: "0".into(),
@@ -785,6 +793,7 @@ fn reopenable_transport() -> MacScsiTransport {
         )),
         handle_dead: false,
         reopen_exhausted: false,
+        came_back: false,
     }
 }
 
@@ -809,6 +818,23 @@ fn shim_selftest_a_fault_closes_the_handle_until_a_reopen() {
     let r = t.execute(&[0u8; 6], DataDirection::None, &mut [], 1_000);
     assert!(is_transport_failure(&r), "{r:?}");
     assert!(t.handle_dead);
+}
+
+/// The first command to a drive that was away and is back is told so, as the drive itself would
+/// have; the next one is sent.
+#[test]
+fn shim_selftest_a_drive_that_came_back_says_so_once() {
+    let _globals = FakeDeviceGuard(shim_globals());
+    let mut t = reopenable_transport();
+    unsafe { shim_selftest_set_execute(0, 0, 0, std::ptr::null()) };
+    t.came_back = true;
+    let r = t.execute(&[0u8; 6], DataDirection::None, &mut [], 1_000);
+    assert!(
+        matches!(&r, Err(e) if crate::scsi::reports_reset(e)),
+        "{r:?}"
+    );
+    let r = t.execute(&[0u8; 6], DataDirection::None, &mut [], 1_000);
+    assert!(!matches!(&r, Err(e) if crate::scsi::reports_reset(e)));
 }
 
 /// The reopen wait ends at its budget and is not repeated while the drive stays gone; a new

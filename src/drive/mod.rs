@@ -104,6 +104,10 @@ pub struct Drive {
     progress: Option<Liveness>,
     /// AGIDs allocated through this Drive and not yet invalidated (§2.2 ledger).
     agids: u8,
+    /// What `init` or a scan set up in the drive, and whether it is still there.
+    setup: Setup,
+    /// `init` switched PER on, which the drive had off: a reset switches it off again.
+    per_is_ours: bool,
     /// Commands that failed at the transport through [`Drive::dispatch`]; `init`
     /// compares it across the unlock to leave a just-faulted drive alone (#75).
     transport_faults: u64,
@@ -132,6 +136,21 @@ pub struct Drive {
     /// Test-only: every [`Drive::pause`] lasts `1 / time_scale` of the asked time.
     #[cfg(test)]
     time_scale: u32,
+}
+
+/// What a Drive set up in the drive (unlock, AACS session, settings), all of it lost when the
+/// drive loses its power.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Setup {
+    /// Nothing: a reset takes nothing away.
+    None,
+    /// Just made. An unlock may reset the drive, which then reports it to the next command.
+    Fresh,
+    InPlace,
+    /// The drive reported a reset since; not checked yet.
+    Doubtful,
+    /// Gone. What this drive would read could be bus-encrypted and look good.
+    Lost,
 }
 
 /// Which token a Drive checks every CDB against (stop design §2.2).
@@ -254,6 +273,8 @@ impl Drive {
             slot,
             progress: None,
             agids: 0,
+            setup: Setup::None,
+            per_is_ours: false,
             transport_faults: 0,
             bus_stage: crate::sector::bus_removal::BusStage::Passthrough,
             bus_gate: None,
@@ -275,6 +296,10 @@ impl Drive {
     /// read in software; `Passthrough` (a firmware/vendor unlock, or a non-bus
     /// disc) is a no-op. Every reader above the drive inherits the result.
     pub fn set_bus_stage(&mut self, stage: crate::sector::bus_removal::BusStage) {
+        let session = matches!(stage, crate::sector::bus_removal::BusStage::AacsHostKey(_));
+        if session && self.setup == Setup::None {
+            self.setup = Setup::InPlace;
+        }
         self.bus_stage = stage;
     }
 
@@ -467,11 +492,64 @@ impl Drive {
             None => self.on_detached_exec(),
             Some(t) => t.check()?,
         }
-        let r = self.dispatch(cdb, dir, buf, timeout_ms, token.as_ref());
-        if is_read_class(cdb) {
+        let read = is_read_class(cdb);
+        if read {
+            self.ensure_set_up()?;
+        }
+        let mut r = self.dispatch(cdb, dir, buf, timeout_ms, token.as_ref());
+        if read {
+            // It answered with a reset instead of the sectors: read again if it is still set up.
+            if self.setup == Setup::Doubtful {
+                self.ensure_set_up()?;
+                r = self.dispatch(cdb, dir, buf, timeout_ms, token.as_ref());
+            }
             self.check_token()?;
         }
         r
+    }
+
+    // Before sectors are read: a drive that was reset may have lost what was set up in it, and
+    // could then return bus-encrypted or marginal sectors as good ones. For the caller such a
+    // drive is gone, as one off the bus is: open it again and set it up.
+    fn ensure_set_up(&mut self) -> Result<()> {
+        if self.setup == Setup::Doubtful {
+            let kept = self.kept_its_settings()?;
+            tracing::warn!(
+                target: "freemkv::drive",
+                phase = "drive_reset",
+                kept,
+                "the drive reports a reset; without its settings it must be opened and set up again"
+            );
+            self.setup = if kept { Setup::InPlace } else { Setup::Lost };
+        }
+        if self.setup == Setup::Lost {
+            return Err(Error::DeviceNotFound {
+                path: self.device_path.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    // Whether the PER setting survived the reset, and with it whatever else a power loss takes.
+    // Without that setting to go by, no. `Err`: a Stop, or the bus failed under the question.
+    fn kept_its_settings(&mut self) -> Result<bool> {
+        if !self.per_is_ours {
+            return Ok(false);
+        }
+        let faults = self.transport_faults;
+        // Twice: the drive may answer the first with its own report of the reset.
+        for _ in 0..2 {
+            let page = self.mode_sense_page(MODE_PAGE_ERROR_RECOVERY);
+            self.check_token()?;
+            if self.transport_faults != faults {
+                return Err(crate::unlock_bridge::unlock_transport_error());
+            }
+            if let Some(sense) = page {
+                let flags = error_recovery_flags_at(&sense).map(|at| sense[at]);
+                return Ok(flags.is_some_and(|f| f & ERP_FLAG_PER != 0));
+            }
+        }
+        Ok(false)
     }
 
     /// A CDB inside a critical section entered before any cancel (§2.4 row 4): not
@@ -542,6 +620,17 @@ impl Drive {
         }
         if r.as_ref().is_err_and(Error::is_scsi_transport_failure) {
             self.transport_faults += 1;
+        }
+        match (&r, self.setup) {
+            (Ok(_), Setup::Fresh) => self.setup = Setup::InPlace,
+            // A reset reported after a fault is that fault's.
+            (Err(e), Setup::Fresh) if e.is_scsi_transport_failure() => {
+                self.setup = Setup::InPlace;
+            }
+            (Err(e), Setup::InPlace) if crate::scsi::reports_reset(e) => {
+                self.setup = Setup::Doubtful;
+            }
+            _ => {}
         }
         r
     }
@@ -834,6 +923,8 @@ impl Drive {
             .unwrap_or("Unknown")
     }
 
+    /// The path the drive was opened by. After a reconnect the drive may have another one, and
+    /// the system may give this one to another drive: list the drives before opening it again.
     pub fn device_path(&self) -> &str {
         &self.device_path
     }
@@ -882,16 +973,20 @@ impl Drive {
     /// Drive-prep runs for every disc, DVD included: drive features are
     /// disc-independent, and the AACS/CSS handshakes run later, gated on disc kind.
     /// A transport fault aborts init; other errors fall through to stock mode.
+    ///
+    /// A drive that later loses its power loses this too. Its reads then fail with
+    /// [`Error::DeviceNotFound`] until it is opened, initialized and scanned again.
     pub fn init(&mut self) -> Result<()> {
+        self.ensure_set_up()?;
         let t0 = std::time::Instant::now();
         tracing::info!(target: "freemkv::drive", phase = "init", "begin");
         // Drive-prep runs for EVERY disc, DVD INCLUDED — drive features are
         // disc-independent; AACS/CSS handshakes run LATER, gated on disc kind. A
         // transport fault aborts init (v1.1.0 invariant); other errors fall through.
         let drive_id = self.drive_id.clone();
-        let faults_before = self.transport_faults;
+        let faults_at_start = self.transport_faults;
         let (matched, unlock_res) = crate::unlock_bridge::run_features(self, &drive_id);
-        let unlock_faults = self.transport_faults - faults_before;
+        let unlock_faults = self.transport_faults - faults_at_start;
         // §2.3 reclassification: a Stop is `Halted` before any other result mapping, so
         // the refused CDBs it caused never read as a dead bus.
         self.check_token()?;
@@ -942,6 +1037,14 @@ impl Drive {
             if self.transport_faults == faults_before {
                 self.enable_recovered_error_reporting();
             }
+        }
+        if r.is_ok() {
+            let faulted = self.transport_faults != faults_at_start;
+            self.setup = if faulted {
+                Setup::InPlace
+            } else {
+                Setup::Fresh
+            };
         }
         tracing::info!(
             target: "freemkv::drive",
@@ -1081,6 +1184,8 @@ impl Drive {
             tracing::debug!(target: "freemkv::drive", "MODE SENSE error-recovery page unavailable; leaving drive defaults");
             return false;
         };
+        let per_was_off =
+            error_recovery_flags_at(&sense).is_some_and(|at| sense[at] & ERP_FLAG_PER == 0);
         let Some(payload) = build_error_recovery_select_payload(&sense) else {
             tracing::debug!(target: "freemkv::drive", "error-recovery page malformed/short; leaving drive defaults");
             return false;
@@ -1102,6 +1207,7 @@ impl Drive {
         let mut buf = payload;
         match self.exec(&cdb, crate::scsi::DataDirection::ToDevice, &mut buf, 5_000) {
             Ok(_) => {
+                self.per_is_ours |= per_was_off;
                 tracing::info!(target: "freemkv::drive", phase = "error_recovery", "recovered-error reporting enabled (PER=1) — marginal reads will surface instead of committing silently");
                 true
             }
@@ -1720,10 +1826,9 @@ fn select_drive_with_media<P>(
     }
 }
 
-// MODE SENSE(10) Error Recovery page -> MODE SELECT(10) payload enabling
-// recovered-error reporting (PER/TB set, DTE/PS cleared), other bits kept.
-// None if too short or not the error-recovery page.
-fn build_error_recovery_select_payload(sense: &[u8]) -> Option<Vec<u8>> {
+// Where the flags byte of the Error Recovery page lies in a MODE SENSE(10) answer. None if the
+// answer is too short or is not that page.
+fn error_recovery_flags_at(sense: &[u8]) -> Option<usize> {
     // SPC-4 §7.5.5: the mode parameter list is Mode Data Length + 2 bytes; the
     // transfer count may over-report (ignored residue) and pad with zeros.
     let mode_data_len = usize::from(u16::from_be_bytes([*sense.first()?, *sense.get(1)?]));
@@ -1737,18 +1842,24 @@ fn build_error_recovery_select_payload(sense: &[u8]) -> Option<Vec<u8>> {
     if page_off.checked_add(3)? > sense.len() {
         return None;
     }
-    if sense[page_off] & 0x3F != MODE_PAGE_ERROR_RECOVERY {
-        return None;
-    }
-    let mut payload = sense.to_vec();
+    (sense[page_off] & 0x3F == MODE_PAGE_ERROR_RECOVERY).then_some(page_off + 2)
+}
+
+// MODE SENSE(10) Error Recovery page -> MODE SELECT(10) payload enabling
+// recovered-error reporting (PER/TB set, DTE/PS cleared), other bits kept.
+// None if too short or not the error-recovery page.
+fn build_error_recovery_select_payload(sense: &[u8]) -> Option<Vec<u8>> {
+    let flags = error_recovery_flags_at(sense)?;
+    let mode_data_len = usize::from(u16::from_be_bytes([sense[0], sense[1]]));
+    let mut payload = sense[..sense.len().min(mode_data_len + 2)].to_vec();
     // Header: mode-data-length is reserved on SELECT — zero it.
     payload[0] = 0;
     payload[1] = 0;
     // Page byte 0: clear PS (SENSE-only).
-    payload[page_off] &= !MODE_PAGE_PS_BIT;
+    payload[flags - 2] &= !MODE_PAGE_PS_BIT;
     // Flags byte: PER on, TB on, DTE off. Retry count (next byte) untouched.
-    payload[page_off + 2] |= ERP_FLAG_PER | ERP_FLAG_TB;
-    payload[page_off + 2] &= !ERP_FLAG_DTE;
+    payload[flags] |= ERP_FLAG_PER | ERP_FLAG_TB;
+    payload[flags] &= !ERP_FLAG_DTE;
     Some(payload)
 }
 

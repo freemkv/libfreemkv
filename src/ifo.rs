@@ -579,7 +579,7 @@ pub(crate) fn parse_vmg_with(
                 title_sets.push(ts)
             }
             // A Stop or a dead bus is no placeholder title set: omitting it here would
-            // silently truncate the scan. Both copies were tried by then.
+            // silently truncate the scan.
             Err(e) if fatal_read_of(reader, &e) => return Err(e),
             Err(e) => {
                 // Some discs carry placeholder TT_SRPT entries for title sets that
@@ -850,8 +850,8 @@ pub(crate) fn with_txtdt(mut vmg: Vec<u8>, txtdt: &[u8]) -> Vec<u8> {
 // ── VTS parser ──────────────────────────────────────────────────────────────
 
 /// Parse VTS_XX_0.IFO for one title set, falling back to its VTS_XX_0.BUP copy when the
-/// IFO fails or keeps fewer titles than `titles_info` declares. A bus fault under the IFO also
-/// tries the BUP, once; one under the BUP is returned, as what it holds is then unknown.
+/// IFO fails or keeps fewer titles than `titles_info` declares. `Err` for a
+/// Stop or a dead bus under either: what the copy holds is then unknown.
 ///
 /// `titles_info` is a list of (chapter_count, vts_title_number) from TT_SRPT.
 fn parse_vts(
@@ -866,7 +866,7 @@ fn parse_vts(
     match parse_vts_file(reader, udf, &path, &path, vts_number, titles_info) {
         Ok(ts) if ts.titles.len() >= titles_info.len() => return Ok(ts),
         Ok(ts) => partial = Some(ts),
-        Err(e) if matches!(e, Error::Halted) || e.is_source_terminated() => return Err(e),
+        Err(e) if fatal_read_of(reader, &e) => return Err(e),
         Err(e) => err = Some(e),
     }
     let bup = format!("/VIDEO_TS/VTS_{vts_number:02}_0.BUP");

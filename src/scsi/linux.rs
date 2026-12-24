@@ -125,15 +125,15 @@ fn drive_behind((block, dev): DeviceNo, sys: &Path) -> Option<SeenDrive> {
     seen_drive(node.file_name()?.to_str()?, &node.join("device"))
 }
 
-// The optical drives sysfs lists now. Without sysfs none: a bare node says nothing about the
+// The optical drives sysfs lists now; `None` without sysfs: a bare node says nothing about the
 // drive behind it, and a bridge that just faulted is not sent an INQUIRY.
-fn present_drives(sys: &Path) -> Vec<SeenDrive> {
+fn present_drives(sys: &Path) -> Option<Vec<SeenDrive>> {
     let class = sys.join("class");
     let (names, from_sysfs) = enumerate_sg_names(&class, Path::new("/dev"));
     if !from_sysfs {
-        return Vec::new();
+        return None;
     }
-    names
+    let seen = names
         .iter()
         .filter_map(|name| {
             let kind = if name.starts_with("sr") {
@@ -143,7 +143,8 @@ fn present_drives(sys: &Path) -> Vec<SeenDrive> {
             };
             seen_drive(name, &class.join(kind).join(name).join("device"))
         })
-        .collect()
+        .collect();
+    Some(seen)
 }
 
 // What sysfs says of the SCSI device directory `device` behind the node `name`: the kernel's
@@ -153,6 +154,7 @@ fn seen_drive(name: &str, device: &Path) -> Option<SeenDrive> {
     let read = |field: &str| sysfs_text(&device.join(field));
     Some(SeenDrive {
         node: name.to_string(),
+        entry: String::new(),
         place: port_of(&device).unwrap_or_default(),
         vendor: read("vendor"),
         model: read("model"),
@@ -230,6 +232,8 @@ pub struct SgIoTransport {
 struct Whereabouts {
     path: PathBuf,
     target: ReopenTarget,
+    /// The drive left the bus and was found again; no command was told yet.
+    came_back: bool,
 }
 
 /// What a reopen thread needs of the transport it works for.
@@ -245,6 +249,12 @@ impl Reopener {
     // One attempt. `faulted` is the handle a fault just ended, which this closes; without it
     // the device was found gone before, and the drive is looked for.
     fn run(self, faulted: Option<i32>) {
+        // First of all, as the open below can block: who else is there now?
+        if faulted.is_some() {
+            let present = present_drives(Path::new(SYSFS));
+            let mut w = whereabouts(&self.whereabouts);
+            w.target.note_present(present.as_deref());
+        }
         let reopened = match faulted {
             Some(old) => self.reopen_same_device(old),
             None => self.reopen_found_drive(),
@@ -289,7 +299,7 @@ impl Reopener {
     // the device number: between the listing and the open it could go to another drive.
     fn reopen_found_drive(&self) -> Option<i32> {
         let sys = Path::new(SYSFS);
-        let present = present_drives(sys);
+        let present = present_drives(sys)?;
         let (drive, old_path) = {
             let mut w = whereabouts(&self.whereabouts);
             (w.target.find(&present)?, w.path.clone())
@@ -320,6 +330,7 @@ impl Reopener {
             let mut w = whereabouts(&self.whereabouts);
             w.path = path;
             w.target.moved_to(drive);
+            w.came_back = true;
             return Some(fd);
         }
         None
@@ -385,7 +396,9 @@ impl SgIoTransport {
     // Records what tells this drive from the others present, while all of them are.
     fn remember_drive(&self, sys: &Path) {
         if let Some(drive) = device_of(self.fd).and_then(|d| drive_behind(d, sys)) {
-            let target = ReopenTarget::new(drive, &present_drives(sys));
+            let present = present_drives(sys);
+            let mut target = ReopenTarget::new(drive, present.as_deref().unwrap_or_default());
+            target.note_present(present.as_deref());
             whereabouts(&self.whereabouts).target = target;
         }
     }
@@ -412,6 +425,7 @@ impl SgIoTransport {
             whereabouts: Arc::new(Mutex::new(Whereabouts {
                 path: device,
                 target: ReopenTarget::default(),
+                came_back: false,
             })),
             fd_recovery: Arc::new(AtomicI32::new(super::fd_handoff::EMPTY)),
             prevent_held: false,
@@ -696,6 +710,9 @@ impl ScsiTransport for SgIoTransport {
 
         // Direct raw callers intentionally wait without an operation token.
         self.prepare_fd(timeout_ms, None)?;
+        if std::mem::take(&mut whereabouts(&self.whereabouts).came_back) {
+            return Err(super::came_back(opcode));
+        }
 
         if data.len() > u32::MAX as usize {
             return Err(Error::ScsiError {

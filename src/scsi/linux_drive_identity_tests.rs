@@ -65,7 +65,7 @@ fn one_drive(node: &str, bus: &str, host: u32, serial: Option<&str>) -> SeenDriv
         serial,
     };
     lay_sysfs(sys.path(), &[fake]);
-    let mut seen = present_drives(sys.path());
+    let mut seen = present_drives(sys.path()).expect("sysfs");
     assert_eq!(seen.len(), 1, "{seen:?}");
     let mut seen = seen.remove(0);
     // The tree's own place on this machine is no part of the port.
@@ -110,10 +110,11 @@ fn the_drive_s_own_serial_is_preferred() {
     lay_sysfs(sys.path(), &[fake]);
     let device = sys.path().join("class/scsi_generic/sg1/device");
     std::fs::write(device.join("vpd_pg80"), b"\x05\x80\x00\x08 KZ12345").unwrap();
-    assert_eq!(present_drives(sys.path())[0].serial, "KZ12345");
+    let serial = || present_drives(sys.path()).expect("sysfs").remove(0).serial;
+    assert_eq!(serial(), "KZ12345");
     // A page without text is no number.
     std::fs::write(device.join("vpd_pg80"), b"\x05\x80\x00\x02  ").unwrap();
-    assert_eq!(present_drives(sys.path())[0].serial, "BRIDGE");
+    assert_eq!(serial(), "BRIDGE");
 }
 
 // The drive behind an open handle is found by device number, and is the listed one.
@@ -135,7 +136,7 @@ fn a_device_number_leads_to_the_listed_drive() {
         },
     ];
     lay_sysfs(sys.path(), &fakes);
-    let listed = present_drives(sys.path());
+    let listed = present_drives(sys.path()).expect("sysfs");
     assert_eq!(listed.len(), 2, "{listed:?}");
     let sg1 = drive_behind((false, libc::makedev(21, 1)), sys.path());
     assert_eq!(sg1.as_ref(), Some(&listed[0]));
@@ -147,11 +148,13 @@ fn a_device_number_leads_to_the_listed_drive() {
     );
 }
 
-// Without sysfs nothing is known of any drive, so none is listed as a candidate.
+// Without sysfs nothing is known of any drive, which is not the same as no drive.
 #[test]
-fn no_sysfs_lists_no_drive_to_reopen() {
+fn no_sysfs_is_no_list() {
     let sys = tempfile::tempdir().unwrap();
-    assert!(present_drives(sys.path()).is_empty());
+    assert_eq!(present_drives(sys.path()), None);
+    std::fs::create_dir_all(sys.path().join("class/scsi_generic")).unwrap();
+    assert_eq!(present_drives(sys.path()), Some(Vec::new()));
 }
 
 #[test]

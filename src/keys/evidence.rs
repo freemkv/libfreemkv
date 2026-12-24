@@ -641,6 +641,7 @@ pub(crate) fn read_unit(reader: &mut dyn SectorSource, lba: u32) -> Result<Optio
 /// what was read: a [`fatal_read`], or a live drive's failed `ioctl`. That one is an `IoError`,
 /// as is an image file's bad range. A file states its capacity
 /// ([`SectorSource::capacity_sectors`]) and a drive has none to state, so that tells them apart.
+/// A scan's reader has told a sector that hangs the drive from a dead bus before this sees it.
 pub(crate) fn fatal_read_of(reader: &dyn SectorSource, e: &Error) -> bool {
     fatal_read(e) || (matches!(e, Error::IoError { .. }) && reader.capacity_sectors() == 0)
 }
