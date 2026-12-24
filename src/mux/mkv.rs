@@ -874,18 +874,36 @@ struct ChannelFixup {
     settled: bool,
     /// The counts an AC-3, DTS or TrueHD track's frames stated.
     tally: ChannelTally,
+    /// The core counts of DTS frames whose extension states no total.
+    core_tally: ChannelTally,
     /// Which bitstream describes the count.
     source: ChannelSource,
     /// File offset of the 3-byte layout ("5.1") that ends a generated TrueHD track name.
     name_layout: Option<u64>,
 }
 
-// The layout text of a generated label with `channels` channels; always 3 bytes ("7.1").
-fn layout_text(channels: u8) -> Option<String> {
-    let layout = crate::disc::AudioChannels::from_count(channels);
+/// A channel count and how many of its channels are LFE (0 where the source does not say;
+/// only TrueHD names need it).
+type Layout = (u8, u8);
+
+// The layout text of a generated label for `channels`; always 3 bytes ("7.1"). Named as
+// `correct_truehd_stream` names it.
+fn layout_text((channels, lfe): Layout) -> Option<String> {
+    use crate::disc::AudioChannels;
+    let layout = match AudioChannels::from_layout(channels.saturating_sub(lfe), lfe) {
+        AudioChannels::Unknown => AudioChannels::from_count(channels),
+        named => named,
+    };
     let label = crate::labels::generate_audio_label(&Codec::TrueHd, &layout, false);
     let (_, text) = label.rsplit_once(' ')?;
     is_layout_text(text).then(|| text.to_string())
+}
+
+// The layout of the first TrueHD major sync in `data`.
+fn truehd_layout(data: &[u8]) -> Option<Layout> {
+    use super::codec::truehd::{truehd_channels, truehd_lfe, truehd_sync_info_from_stream};
+    let info = truehd_sync_info_from_stream(data)?.format_info;
+    Some((truehd_channels(info)?, truehd_lfe(info)))
 }
 
 fn is_layout_text(text: &str) -> bool {
@@ -912,22 +930,25 @@ const CHANNEL_STRETCH: u32 = 16;
 /// layouts on one track (a stereo bumper, then a 5.1 feature), so the opening clip must not
 /// decide. The rule: the count that most frames state, counting only stretches of at least
 /// [`CHANNEL_STRETCH`] frames, the larger count on a tie. A track with no such stretch keeps
-/// the first count read. A DTS core count that may not be the whole stream's has no vote: it
-/// stands only while nothing better is read.
+/// the first count read. Frames that state only a DTS core's count are tallied apart, see
+/// [`ChannelTally::main_content`].
 #[derive(Default)]
 struct ChannelTally {
-    first: Option<u8>,
-    /// The first count without a vote.
-    core: Option<u8>,
+    first: Option<Layout>,
+    /// The largest count any frame stated.
+    largest: u8,
     /// The stretch under way: its count and length in frames.
     run: Option<(u8, u32)>,
-    /// Frames in long enough stretches, per count.
-    frames: Vec<(u8, u64)>,
+    /// Frames in long enough stretches, per count (with its latest LFE count).
+    frames: Vec<(Layout, u64)>,
 }
 
 impl ChannelTally {
-    /// Counts one frame stating `channels`; true for the first one.
-    fn add(&mut self, channels: u8) -> bool {
+    /// Counts one frame stating `layout`.
+    fn add(&mut self, layout: Layout) {
+        let channels = layout.0;
+        self.first.get_or_insert(layout);
+        self.largest = self.largest.max(channels);
         let len = match self.run {
             Some((c, len)) if c == channels => len.saturating_add(1),
             _ => 1,
@@ -940,30 +961,34 @@ impl ChannelTally {
             } else {
                 1
             };
-            match self.frames.iter_mut().find(|(c, _)| *c == channels) {
-                Some((_, total)) => *total += n,
-                None => self.frames.push((channels, n)),
-            }
+            Self::credit(&mut self.frames, layout, n);
         }
-        let is_first = self.first.is_none();
-        self.first.get_or_insert(channels);
-        is_first
     }
 
-    /// Notes a count without a vote; true when it is the first count of any kind.
-    fn add_core(&mut self, channels: u8) -> bool {
-        let is_first = self.first.is_none() && self.core.is_none();
-        self.core.get_or_insert(channels);
-        is_first
+    fn credit(frames: &mut Vec<(Layout, u64)>, layout: Layout, n: u64) {
+        match frames.iter_mut().find(|((c, _), _)| *c == layout.0) {
+            Some((known, total)) => {
+                *known = layout;
+                *total += n;
+            }
+            None => frames.push((layout, n)),
+        }
     }
 
-    fn main_content(&self) -> Option<u8> {
-        self.frames
-            .iter()
-            .max_by_key(|&&(channels, n)| (n, channels))
-            .map(|&(channels, _)| channels)
+    /// The main content's layout. `core` holds the frames whose extension states no total,
+    /// so only their core's count is known: it counts like any other, unless a larger count
+    /// was read on the track, which shows it to be a part.
+    fn main_content(&self, core: &ChannelTally) -> Option<Layout> {
+        let mut frames = self.frames.clone();
+        for &(layout, n) in core.frames.iter().filter(|f| f.0.0 >= self.largest) {
+            Self::credit(&mut frames, layout, n);
+        }
+        frames
+            .into_iter()
+            .max_by_key(|&((channels, _), n)| (n, channels))
+            .map(|(layout, _)| layout)
             .or(self.first)
-            .or(self.core)
+            .or(core.first)
     }
 }
 
@@ -1100,42 +1125,41 @@ const VFW_DTS_BIAS_90K: i64 = 1 << 33;
 const DTS_HOLD_CAP_NS: i64 = 1_000_000_000;
 const DTS_HOLD_CAP_BYTES: usize = 64 * 1024 * 1024;
 
-// How far a VfW timestamp must leave its neighbours to be a jump, not B-picture reorder.
-const VFW_JUMP_NS: i64 = 1_000_000_000;
+// How far ahead a VfW timestamp must jump to be suspected of damage: a corrupt one is off by
+// minutes, while pictures held for seconds (variable-rate WVC1) reorder by seconds.
+const VFW_JUMP_SECS: i64 = 10;
+const NS_PER_SEC: i64 = 1_000_000_000;
+
+// Pictures after which a jump that has not come back is a real gap; damage runs are short.
+const VFW_JUMP_PICTURES: u32 = 32;
 
 /// Finds a damaged timestamp far ahead in one track's decode-order timestamps: they jump
-/// forward by more than a bound, then come back to where they were. Until they do it may be
-/// a real gap; once they have run on past the jump for the bound, it was one.
+/// forward by more than [`VFW_JUMP_SECS`], then come back to within a second of where the
+/// jump began. Anything else in between is more damage, or a real gap.
 #[derive(Clone, Default)]
 struct ForwardJump {
     /// Largest timestamp taken as good so far.
     max: Option<i64>,
-    /// An unconfirmed jump: the largest timestamp before it, and where it landed.
-    jump: Option<(i64, i64)>,
+    /// An open jump: the largest timestamp before it, and the pictures seen since.
+    jump: Option<(i64, u32)>,
 }
 
 impl ForwardJump {
-    /// Takes the next timestamp. `Some(limit)` when it shows that the ones above `limit`
-    /// were damaged.
-    fn push(&mut self, ts: i64, bound: i64) -> Option<i64> {
-        let Some(max) = self.max else {
-            self.max = Some(ts);
-            return None;
-        };
-        if ts > max.saturating_add(bound) {
-            let before = self.jump.map_or(max, |(before, _)| before);
-            self.jump = Some((before, ts));
-        } else if let Some((before, landed)) = self.jump {
-            if ts < max.saturating_sub(bound) && ts > before.saturating_sub(bound) {
+    /// Takes the next timestamp, in units of which `second` make a second. `Some(limit)`
+    /// when it shows that the ones above `limit` were damaged.
+    fn push(&mut self, ts: i64, second: i64) -> Option<i64> {
+        let max = *self.max.get_or_insert(ts);
+        self.max = Some(max.max(ts));
+        if let Some((before, seen)) = self.jump {
+            if ts.saturating_sub(before).saturating_abs() <= second {
                 self.jump = None;
                 self.max = Some(before.max(ts));
                 return Some(before);
             }
-            if ts > landed.saturating_add(bound) {
-                self.jump = None;
-            }
+            self.jump = (seen < VFW_JUMP_PICTURES).then_some((before, seen + 1));
+        } else if ts > max.saturating_add(VFW_JUMP_SECS * second) {
+            self.jump = Some((max, 0));
         }
-        self.max = Some(max.max(ts));
         None
     }
 }
@@ -1635,6 +1659,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                                 written: channels,
                                 settled: false,
                                 tally: ChannelTally::default(),
+                                core_tally: ChannelTally::default(),
                                 source,
                                 name_layout,
                             },
@@ -1965,7 +1990,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         if let Some(d) = self.vfw_dts.get_mut(track_idx).and_then(Option::as_mut) {
             let ticks = |ns| super::codec::ns_to_ticks(ns) + VFW_DTS_BIAS_90K;
             let jumps = self.vfw_jumps.get_mut(track_idx);
-            if let Some(limit) = jumps.and_then(|(pts, _)| pts.push(pts_ns, VFW_JUMP_NS)) {
+            if let Some(limit) = jumps.and_then(|(pts, _)| pts.push(pts_ns, NS_PER_SEC)) {
                 d.forget_above(ticks(limit));
             }
             d.push(ticks(pts_ns), data);
@@ -2107,11 +2132,12 @@ impl<W: Write + Seek> MkvMuxer<W> {
         // rise from the last good one: a damaged timestamp far ahead pins nothing behind it.
         let is_vfw = matches!(self.vfw_dts.get(track_idx), Some(Some(_)));
         let mut prev = self.last_pts_ticks.get(&track_idx).copied();
-        if is_vfw
-            && let Some((_, blocks)) = self.vfw_jumps.get_mut(track_idx)
-            && let Some(good) = blocks.push(pts_ticks, VFW_JUMP_NS / TIMESTAMP_SCALE_NS)
-        {
-            prev = Some(good);
+        if is_vfw && let Some((_, blocks)) = self.vfw_jumps.get_mut(track_idx) {
+            let second = NS_PER_SEC / TIMESTAMP_SCALE_NS;
+            let good = blocks.push(pts_ticks, second);
+            // Without a clear return the block still never waits for one far ahead.
+            let near = |p: &i64| p.saturating_sub(pts_ticks) <= VFW_JUMP_SECS * second;
+            prev = good.or(prev.filter(near));
         }
         let pts_ticks = block_ts(is_video && !is_vfw, prev, pts_ticks);
 
@@ -2272,29 +2298,31 @@ impl<W: Write + Seek> MkvMuxer<W> {
             && !fixup.settled
         {
             let actual = match &mut fixup.source {
-                ChannelSource::Ac3 => super::codec::ac3::acmod_channels(data).filter(|&c| c > 0),
-                ChannelSource::MpegLayerII(t) => t.observe(data),
-                ChannelSource::Dts => super::codec::dts::au_channels(data),
+                ChannelSource::Ac3 => super::codec::ac3::acmod_channels(data).map(|c| (c, 0)),
+                ChannelSource::MpegLayerII(t) => t.observe(data).map(|c| (c, 0)),
+                ChannelSource::Dts => super::codec::dts::au_channels(data).map(|c| (c, 0)),
                 // Every access unit is looked at but few hold a major sync: find it with the
                 // vectorised search, then parse from there.
                 ChannelSource::TrueHd => memchr::memmem::find(data, &[0xF8, 0x72, 0x6F, 0xBA])
-                    .and_then(|at| super::codec::truehd::truehd_channels_from_stream(&data[at..]))
-                    .filter(|&c| c > 0),
+                    .and_then(|at| truehd_layout(&data[at..])),
             };
-            if let Some(actual) = actual {
+            if let Some(actual) = actual.filter(|&(channels, _)| channels > 0) {
                 if matches!(fixup.source, ChannelSource::MpegLayerII(_)) {
                     fixup.settled = true;
                     self.settle_channels(track_idx, actual)?;
                 } else {
                     let core_only = matches!(fixup.source, ChannelSource::Dts)
                         && super::codec::dts::lacks_channel_total(data);
-                    let is_first = if core_only {
-                        fixup.tally.add_core(actual)
+                    // A core's count is written only while nothing else was read.
+                    let is_first = fixup.tally.first.is_none()
+                        && !(core_only && fixup.core_tally.first.is_some());
+                    if core_only {
+                        fixup.core_tally.add(actual);
                     } else {
-                        fixup.tally.add(actual)
-                    };
+                        fixup.tally.add(actual);
+                    }
                     if is_first {
-                        self.write_channels(track_idx, actual)?;
+                        self.write_channels(track_idx, actual.0)?;
                     }
                 }
             }
@@ -2342,7 +2370,8 @@ impl<W: Write + Seek> MkvMuxer<W> {
     // The track's channel count is decided: say so when the declared one was wrong (and, for
     // MP2, what decided it, right or wrong), and make the header state it, as does a TrueHD
     // track name generated from the declared one.
-    fn settle_channels(&mut self, track: usize, actual: u8) -> io::Result<()> {
+    fn settle_channels(&mut self, track: usize, layout: Layout) -> io::Result<()> {
+        let actual = layout.0;
         let Some(fixup) = self.channel_fixups.get(&track) else {
             return Ok(());
         };
@@ -2362,8 +2391,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
             );
         }
         if let Some(at) = name_layout
-            && actual != claimed
-            && let Some(text) = layout_text(actual)
+            && let Some(text) = layout_text(layout)
         {
             self.patch_bytes(&[(at, text.into_bytes())])?;
         }
@@ -2417,22 +2445,22 @@ impl<W: Write + Seek> MkvMuxer<W> {
         self.warn_vfw_dts();
         // Every frame is in: AC-3, DTS and TrueHD settle on their main content's count, an
         // MP2 track shorter than the tracker's look on its base count.
-        let settled: Vec<(usize, u8)> = self
+        let settled: Vec<(usize, Layout)> = self
             .channel_fixups
             .iter_mut()
             .filter(|(_, f)| !f.settled)
             .filter_map(|(&i, f)| {
                 let count = match &mut f.source {
-                    ChannelSource::MpegLayerII(t) => t.finish(),
+                    ChannelSource::MpegLayerII(t) => t.finish().map(|c| (c, 0)),
                     ChannelSource::Ac3 | ChannelSource::Dts | ChannelSource::TrueHd => {
-                        f.tally.main_content()
+                        f.tally.main_content(&f.core_tally)
                     }
                 };
                 Some((i, count?))
             })
             .collect();
-        for (track, actual) in settled {
-            self.settle_channels(track, actual)?;
+        for (track, layout) in settled {
+            self.settle_channels(track, layout)?;
         }
         // Order matters: a title the seam plan dropped ENTIRELY also has zero frames,
         // and `MkvInvalid` is classified as a skippable empty nav/menu stub — so that
