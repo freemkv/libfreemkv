@@ -2643,6 +2643,18 @@ fn init_ends_the_lost_state() {
     assert!(matches!(r, Ok(2048)), "{r:?}");
 }
 
+// The return may be noticed only by init's own first command. The unlock from before is gone
+// then too, unless this init made a new one.
+#[test]
+fn an_init_that_finds_the_drive_was_away_forgets_the_old_unlock() {
+    let state = SharedDrive::default();
+    let mut d = session(&state, true);
+    lose_power(&state);
+    d.init().expect("init");
+    assert_eq!(d.unlocked_by(), None, "this init unlocked nothing");
+    assert_eq!(read_a_sector(&mut d).ok(), Some(2048));
+}
+
 // A scan wires the session's key in at its end. A drive that was away since the handshake no
 // longer has that session; one that was away before it does.
 #[test]
