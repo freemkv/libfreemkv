@@ -4735,13 +4735,13 @@ fn canonical_audio_lang_handles_bcp47_and_deprecated_codes() {
     assert_eq!(canonical_audio_lang("scr"), "hrv");
     assert_eq!(canonical_audio_lang("scc"), "srp");
     assert_eq!(canonical_audio_lang("mol"), "ron");
-    assert_eq!(canonical_audio_lang("nob"), "nor");
-    assert_eq!(canonical_audio_lang("cmn"), "zho");
+    assert_eq!(canonical_audio_lang("nob"), "nob");
+    assert_eq!(canonical_audio_lang("cmn"), "cmn");
     assert_eq!(canonical_audio_lang("und"), "");
 }
 
-// Every ISO 639-2/B code, and the withdrawn and more specific codes discs carry, names the
-// same language as its /T code.
+// Every ISO 639-2/B code and every withdrawn code discs carry names the same language as its
+// /T code. A specific code keeps its own name, and matches the general one.
 #[test]
 fn canonical_audio_lang_maps_every_bibliographic_and_withdrawn_code() {
     for (code, want) in [
@@ -4750,8 +4750,6 @@ fn canonical_audio_lang_maps_every_bibliographic_and_withdrawn_code() {
         ("baq", "eus"),
         ("bur", "mya"),
         ("chi", "zho"),
-        ("cmn", "zho"),
-        ("yue", "zho"),
         ("cze", "ces"),
         ("dut", "nld"),
         ("fre", "fra"),
@@ -4764,8 +4762,6 @@ fn canonical_audio_lang_maps_every_bibliographic_and_withdrawn_code() {
         ("may", "msa"),
         ("mol", "ron"),
         ("rum", "ron"),
-        ("nob", "nor"),
-        ("nno", "nor"),
         ("per", "fas"),
         ("scc", "srp"),
         ("scr", "hrv"),
@@ -4777,8 +4773,17 @@ fn canonical_audio_lang_maps_every_bibliographic_and_withdrawn_code() {
         assert_eq!(canonical_audio_lang(&code.to_ascii_uppercase()), want);
         assert_eq!(canonical_audio_lang(want), want);
     }
+    for (code, general) in [
+        ("cmn", "zho"),
+        ("yue", "zho"),
+        ("nob", "nor"),
+        ("nno", "nor"),
+    ] {
+        assert_eq!(canonical_audio_lang(code), code);
+        assert!(crate::labels::same_language(code, general), "{code}");
+    }
     // Two-letter codes reach the same names; an unknown code stays itself.
-    assert_eq!(canonical_audio_lang("nb"), "nor");
+    assert_eq!(canonical_audio_lang("nb"), "nob");
     assert_eq!(canonical_audio_lang("mo"), "ron");
     assert_eq!(canonical_audio_lang("qaa"), "qaa");
 }

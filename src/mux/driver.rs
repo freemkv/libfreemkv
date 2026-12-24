@@ -972,9 +972,10 @@ const TRUEHD_PROBE_BYTES: usize = 8 * 1024 * 1024;
 // Bytes of one TrueHD track kept for the major-sync parse.
 const TRUEHD_PROBE_TRACK_BYTES: usize = 1024 * 1024;
 
-// Header completion (BUG-6): a playlist labels a 7.1/Atmos TrueHD track 5.1, so read on into
-// `buffered` until each TrueHD track shows a major sync (at most `TRUEHD_PROBE_BYTES`) and
-// label it from that. `Ok(false)` when a Stop ended the read.
+/// Header completion (BUG-6): a playlist labels a 7.1/Atmos TrueHD track 5.1, so read on into
+/// `buffered` until each TrueHD track shows a major sync (at most `TRUEHD_PROBE_BYTES`) and
+/// label it from that. `Ok(false)` when a Stop ended the read. A title that opens with a
+/// bumper gets the bumper's layout here; the MKV writer corrects it when it finishes.
 fn complete_truehd(
     stream: &mut dyn PesSource,
     buffered: &mut Vec<PesFrame>,
