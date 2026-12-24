@@ -2784,7 +2784,8 @@ fn command_table_must_fit_the_data() {
 }
 
 /// An IFO that keeps fewer titles than declared defers to its BUP. When the bus dies under the
-/// BUP nobody knows what it holds, so the short list is no answer; a bad sector leaves it.
+/// BUP nobody knows what it holds, so the short list is no answer; damage there leaves it. (The
+/// scan's reads tell a dead bus from a sector that hangs the drive before this sees either.)
 #[test]
 fn parse_vts_returns_the_bus_error_when_the_bup_could_hold_more_titles() {
     use crate::udf::fixture::{BUS_FAULTS, FaultyDisc, bad_sector};

@@ -2413,3 +2413,131 @@ fn set_speed_sends_set_streaming_then_set_cd_speed() {
         ]
     );
 }
+
+// ── A drive that was reset ───────────────────────────────────────────────
+
+// What a [`ResettableDrive`] holds.
+#[derive(Default)]
+struct DriveState {
+    /// The PER bit of its error-recovery page.
+    reports_recovered: bool,
+    /// UNIT ATTENTIONs (29h) still to be answered.
+    attentions: u32,
+    reads: u32,
+}
+
+// A drive that answers MODE SENSE and MODE SELECT for the error-recovery page and READs, and
+// reports a reset the way SPC-4 has it: the next command is answered 06/29/00 and not run.
+struct ResettableDrive(std::sync::Arc<std::sync::Mutex<DriveState>>);
+
+impl ScsiTransport for ResettableDrive {
+    fn execute(
+        &mut self,
+        cdb: &[u8],
+        _direction: DataDirection,
+        data: &mut [u8],
+        _timeout_ms: u32,
+    ) -> Result<ScsiResult> {
+        let mut drive = self.0.lock().unwrap();
+        if drive.attentions > 0 {
+            drive.attentions -= 1;
+            return Err(Error::ScsiError {
+                opcode: cdb[0],
+                status: 0x02,
+                sense: Some(crate::scsi::ScsiSense {
+                    sense_key: crate::scsi::SENSE_KEY_UNIT_ATTENTION,
+                    asc: 0x29,
+                    ascq: 0x00,
+                }),
+            });
+        }
+        // An 8-byte header without block descriptors, then the page: code, length, flags.
+        const FLAGS: usize = 10;
+        match cdb[0] {
+            SCSI_MODE_SENSE => {
+                data.fill(0);
+                data[1] = 18;
+                data[8] = MODE_PAGE_ERROR_RECOVERY;
+                data[9] = 0x0A;
+                data[FLAGS] = if drive.reports_recovered {
+                    ERP_FLAG_PER
+                } else {
+                    0
+                };
+            }
+            SCSI_MODE_SELECT => drive.reports_recovered = data[FLAGS] & ERP_FLAG_PER != 0,
+            crate::scsi::SCSI_READ_10 => drive.reads += 1,
+            _ => {}
+        }
+        Ok(ScsiResult {
+            status: 0,
+            bytes_transferred: data.len(),
+            sense: [0u8; 32],
+        })
+    }
+}
+
+fn resettable() -> (Drive, std::sync::Arc<std::sync::Mutex<DriveState>>) {
+    let state = std::sync::Arc::<std::sync::Mutex<DriveState>>::default();
+    let drive = Drive::from_transport_for_test(Box::new(ResettableDrive(state.clone())));
+    (drive, state)
+}
+
+fn read_a_sector(d: &mut Drive) -> Result<usize> {
+    d.read(100, 1, &mut [0u8; 2048], false)
+}
+
+// A drive that lost its power lost its unlock, its AACS session and its settings with it. What
+// it then reads could be bus-encrypted, or marginal, and look good: no sector is read until
+// the caller has opened and set the drive up again.
+#[test]
+fn a_drive_that_lost_its_setup_is_not_read_on() {
+    use crate::sector::bus_removal::BusStage;
+    let set_up: [fn(&mut Drive); 2] = [
+        |d| d.init().expect("init"),
+        |d| d.set_bus_stage(BusStage::from_read_data_key(Some([7; 16]))),
+    ];
+    for set_up in set_up {
+        let (mut d, state) = resettable();
+        set_up(&mut d);
+        assert_eq!(read_a_sector(&mut d).ok(), Some(2048));
+        *state.lock().unwrap() = DriveState {
+            attentions: 1,
+            ..DriveState::default()
+        };
+        for _ in 0..3 {
+            let r = read_a_sector(&mut d);
+            assert!(
+                matches!(&r, Err(e) if e.is_scsi_transport_failure()),
+                "{r:?}"
+            );
+        }
+        assert_eq!(state.lock().unwrap().reads, 0);
+        // The tray still answers.
+        assert!(d.eject().is_ok());
+    }
+}
+
+// The setting `init` gave the drive is still there: the reset took nothing, and the read it
+// was reported to is sent again.
+#[test]
+fn a_reset_that_left_the_setup_is_read_on() {
+    let (mut d, state) = resettable();
+    d.init().expect("init");
+    assert_eq!(read_a_sector(&mut d).ok(), Some(2048));
+    for attentions in [1, 2] {
+        state.lock().unwrap().attentions = attentions;
+        let r = read_a_sector(&mut d);
+        assert!(matches!(r, Ok(2048)), "{attentions}: {r:?}");
+    }
+}
+
+// A drive nobody set up has nothing to lose: the report fails one read, as before.
+#[test]
+fn a_reset_of_a_drive_without_a_setup_fails_one_read() {
+    let (mut d, state) = resettable();
+    state.lock().unwrap().attentions = 1;
+    let r = read_a_sector(&mut d);
+    assert!(matches!(r, Err(Error::DiscRead { .. })), "{r:?}");
+    assert_eq!(read_a_sector(&mut d).ok(), Some(2048));
+}

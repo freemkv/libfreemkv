@@ -379,60 +379,16 @@ fn role_paths_bd_uhd_disc_yields_no_hddvd_candidates() {
     );
 }
 
-// The errors `Drive::read` returns raw when the bus, not the medium, failed.
-fn bus_faults() -> Vec<crate::error::Error> {
+// A Stop, a source that is gone and a dead bus end the walk at the first copy. A sector that
+// only hangs the drive never gets here as a bus fault: the scan's reads tell the two apart.
+#[test]
+fn read_first_ends_at_once_on_a_stop_or_a_dead_source() {
     use crate::error::Error;
-    vec![
-        Error::ScsiError {
-            opcode: 0x28,
-            status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
-            sense: None,
-        },
-        Error::IoError {
-            source: std::io::Error::from(std::io::ErrorKind::Other),
-        },
-        Error::DeviceNotFound {
-            path: "/dev/sg0".into(),
-        },
-    ]
-}
-
-// One read of the primary copy that dies on the bus (a host-side timeout) is followed by the
-// duplicate: the drive is usually back for the next command.
-#[test]
-fn read_first_tries_the_duplicate_after_a_bus_fault_on_the_primary() {
-    for fault in bus_faults() {
-        let name = format!("{fault:?}");
-        let mut fault = Some(fault);
-        let out = super::read_first(&["primary", "duplicate"], |p| match p {
-            "primary" => Err(fault.take().expect("the primary is read once")),
-            _ => Ok(vec![0xAA]),
-        });
-        assert_eq!(out.ok(), Some(vec![0xAA]), "{name}");
-    }
-}
-
-// A second bus fault is a dead bus: it is returned as it is, and no further copy is tried.
-#[test]
-fn read_first_returns_the_bus_error_after_a_second_bus_fault() {
-    for code in bus_faults().iter().map(|e| e.code()) {
-        let mut tried = Vec::new();
-        let err = super::read_first(&["primary", "duplicate", "third"], |p| {
-            tried.push(p.to_string());
-            let same = bus_faults().into_iter().find(|e| e.code() == code);
-            Err(same.expect("one of the faults"))
-        })
-        .unwrap_err();
-        assert_eq!(err.code(), code);
-        assert_eq!(tried, ["primary", "duplicate"]);
-    }
-}
-
-// A Stop and a source that is gone end the walk at the first copy.
-#[test]
-fn read_first_ends_at_once_on_a_stop_or_a_terminated_source() {
-    use crate::error::Error;
-    let stops: [fn() -> Error; 2] = [|| Error::Halted, || Error::SourceTerminated];
+    let stops: [fn() -> Error; 3] = [
+        || Error::Halted,
+        || Error::SourceTerminated,
+        crate::udf::fixture::timed_out,
+    ];
     for stop in stops {
         let mut tried = 0;
         let err = super::read_first(&["primary", "duplicate"], |_| {

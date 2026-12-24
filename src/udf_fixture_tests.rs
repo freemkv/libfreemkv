@@ -261,8 +261,22 @@ pub(crate) fn file_ads(name: &str, icb_lba: u32, ads: &[(u32, u32)], long_ad: bo
     }
 }
 
+/// How a [`FaultyDisc`] goes on after a read of its bad sectors failed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AfterFault {
+    /// Every read of those sectors fails, every other one works: a sector that hangs the drive.
+    SameSectors,
+    /// Nothing fails any more: one command timed out.
+    Clears,
+    /// Every read fails: the bus is dead.
+    Dead,
+}
+
 /// `inner`, except that a read covering a sector in `at` fails with `fault`.
 pub(crate) struct FaultyDisc<S> {
+    after: AfterFault,
+    /// `reads` before the first failed one, that one included.
+    pub(crate) failed_at: Option<usize>,
     pub(crate) inner: S,
     pub(crate) at: Vec<u32>,
     pub(crate) fault: fn() -> crate::error::Error,
@@ -280,12 +294,19 @@ impl<S> FaultyDisc<S> {
         sectors: u32,
     ) -> Self {
         FaultyDisc {
+            after: AfterFault::SameSectors,
+            failed_at: None,
             inner,
             at: at.to_vec(),
             fault,
             sectors,
             reads: Vec::new(),
         }
+    }
+
+    pub(crate) fn after(mut self, after: AfterFault) -> Self {
+        self.after = after;
+        self
     }
 }
 
@@ -302,7 +323,14 @@ impl<S: SectorSource> SectorSource for FaultyDisc<S> {
     ) -> crate::error::Result<usize> {
         self.reads.push(lba);
         let covered = lba..lba.saturating_add(u32::from(count));
-        if self.at.iter().any(|at| covered.contains(at)) {
+        let hit = self.at.iter().any(|at| covered.contains(at));
+        let fails = match self.after {
+            AfterFault::SameSectors => hit,
+            AfterFault::Clears => hit && self.failed_at.is_none(),
+            AfterFault::Dead => hit || self.failed_at.is_some(),
+        };
+        if fails {
+            self.failed_at.get_or_insert(self.reads.len());
             return Err((self.fault)());
         }
         self.inner.read_sectors(lba, count, buf, recovery)

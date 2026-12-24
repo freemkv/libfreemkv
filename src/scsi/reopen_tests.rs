@@ -25,27 +25,39 @@ fn found_node(target: &mut ReopenTarget, present: &[SeenDrive]) -> Option<String
 }
 
 #[test]
-fn the_drive_is_found_again_in_its_place_or_by_its_identity() {
+fn the_drive_is_found_again_in_its_place() {
     let a = drive("sg1", "port-1", "");
     let b = other_model(drive("sg2", "port-2", ""));
     let mut target = ReopenTarget::new(a.clone(), &[a.clone(), b.clone()]);
     assert_eq!(target.find(&[a.clone(), b.clone()]), Some(a));
-    // Back under another number, in its place or in another one.
+    // Back under another number.
     let renumbered = drive("sg5", "port-1", "");
     assert_eq!(
         found_node(&mut target, &[b.clone(), renumbered]),
         Some("sg5".into())
-    );
-    let moved = drive("sg6", "port-9", "");
-    assert_eq!(
-        found_node(&mut target, &[b.clone(), moved]),
-        Some("sg6".into())
     );
     // Not back yet; another model never stands in for it, not even in its place.
     assert_eq!(target.find(&[]), None);
     assert_eq!(target.find(std::slice::from_ref(&b)), None);
     let took_its_place = other_model(drive("sg1", "port-1", ""));
     assert_eq!(target.find(&[took_its_place]), None);
+}
+
+// A drive elsewhere without a serial number may be one plugged in after the fault, while the
+// lost one never comes back: it is the only match on the system, and the wrong drive.
+#[test]
+fn a_drive_without_a_serial_is_not_looked_for_elsewhere() {
+    let a = drive("sg1", "port-1", "");
+    let mut target = ReopenTarget::new(a.clone(), std::slice::from_ref(&a));
+    let late = drive("sg1", "port-2", "");
+    assert_eq!(target.find(std::slice::from_ref(&late)), None);
+    assert_eq!(target.find(&[late]), None, "nor by a later command");
+    assert_eq!(target.find(std::slice::from_ref(&a)), Some(a));
+    // A serial number names it anywhere.
+    let a = drive("sg1", "port-1", "S1");
+    let mut target = ReopenTarget::new(a.clone(), &[a]);
+    let moved = drive("sg6", "port-9", "S1");
+    assert_eq!(found_node(&mut target, &[moved]), Some("sg6".into()));
 }
 
 // Two identical drives, a disc in each, and the faulted one is still off the bus: the other is
@@ -131,9 +143,9 @@ fn an_unidentified_drive_is_only_found_in_its_place() {
 
 #[test]
 fn a_reopened_drive_is_looked_for_where_it_moved_to() {
-    let a = drive("sg1", "port-1", "");
+    let a = drive("sg1", "port-1", "S1");
     let mut target = ReopenTarget::new(a.clone(), &[a]);
-    let moved = drive("sg3", "port-2", "");
+    let moved = drive("sg3", "port-2", "S1");
     let found = target.find(std::slice::from_ref(&moved)).expect("found");
     target.moved_to(found);
     assert_eq!(target.node(), "sg3");

@@ -3291,44 +3291,39 @@ const VTS_IFO: u32 = PART_START + 6000;
 const VMG_BUP: u32 = PART_START + 7000;
 const VTS_BUP: u32 = PART_START + 8000;
 
-// A bus fault under an IFO tries its backup once, as a damaged IFO does. When the backup is no
-// help the scan ends with the bus error: "no titles" would look like an empty disc.
+// An IFO whose sector hangs the drive is a damaged IFO: its backup is used, and without one
+// only the titles under it are lost. A bus that dies there ends the scan, at once: "no titles"
+// would look like an empty disc.
 #[test]
-fn a_dead_bus_under_an_ifo_and_its_backup_ends_the_scan() {
+fn a_hanging_ifo_uses_its_backup_and_a_dead_bus_ends_the_scan() {
     use crate::error::Error;
-    use crate::udf::fixture::{BUS_FAULTS, FaultyDisc, bad_sector, failed_read_call};
-    let scan = |bup_ok: bool, at: &[u32], fault: fn() -> Error, sectors: u32| {
+    use crate::udf::fixture::{AfterFault, BUS_FAULTS, FaultyDisc, bad_sector, failed_read_call};
+    let scan = |bup_ok: bool, at: &[u32], fault: fn() -> Error, sectors: u32, after| {
         let (disc, udf) = ifo_bup_disc(true, bup_ok);
-        let mut src = FaultyDisc::new(disc, at, fault, sectors);
-        let titles = Disc::scan_dvd_titles(&mut src, &udf, None).map(|r| r.0.len());
-        (titles, src.reads)
+        let mut src = FaultyDisc::new(disc, at, fault, sectors).after(after);
+        let opts = crate::disc::ScanOptions::default();
+        let titles = Disc::scan_fs(&mut src, 500_000, &opts, udf).map(|d| d.titles.len());
+        (titles, src.reads.len() - src.failed_at.unwrap_or(0))
     };
-    for fault in BUS_FAULTS {
-        for ifo in [VMG_IFO, VTS_IFO] {
-            let (r, _) = scan(true, &[ifo], fault, 0);
-            assert_eq!(r.ok(), Some(1), "{ifo}: the backup reads");
-            let (r, _) = scan(false, &[ifo], fault, 0);
-            assert!(
-                matches!(&r, Err(e) if e.code() == fault().code()),
-                "{ifo}, bad backup: {r:?}"
-            );
+    let hangs = AfterFault::SameSectors;
+    for pair in [[VMG_IFO, VMG_BUP], [VTS_IFO, VTS_BUP]] {
+        for fault in BUS_FAULTS.into_iter().chain([bad_sector as fn() -> Error]) {
+            let (r, _) = scan(true, &pair[..1], fault, 0, hangs);
+            assert!(matches!(r, Ok(1)), "{pair:?}: the backup reads: {r:?}");
+            let (r, _) = scan(false, &pair[..1], fault, 0, hangs);
+            assert!(matches!(r, Ok(0)), "{pair:?}, bad backup: {r:?}");
+            let (r, _) = scan(true, &pair, fault, 0, hangs);
+            assert!(matches!(r, Ok(0)), "{pair:?}: {r:?}");
         }
-        for pair in [[VMG_IFO, VMG_BUP], [VTS_IFO, VTS_BUP]] {
-            let (r, reads) = scan(true, &pair, fault, 0);
+        let (image, _) = scan(true, &pair, failed_read_call, 500_000, hangs);
+        assert!(matches!(image, Ok(0)), "{pair:?}, image: {image:?}");
+        for fault in BUS_FAULTS {
+            let (r, later) = scan(true, &pair[..1], fault, 0, AfterFault::Dead);
             assert!(
                 matches!(&r, Err(e) if e.code() == fault().code()),
                 "{pair:?}: {r:?}"
             );
-            for copy in pair {
-                let tries = reads.iter().filter(|&&lba| lba == copy).count();
-                assert_eq!(tries, 1, "{pair:?}: {copy}");
-            }
+            assert!(later <= 1, "{pair:?}: {later} more reads of a dead bus");
         }
-    }
-    // Damage, and a bad range of an image file, cost the titles under them and no more.
-    for pair in [[VMG_IFO, VMG_BUP], [VTS_IFO, VTS_BUP]] {
-        assert_eq!(scan(true, &pair, bad_sector, 0).0.ok(), Some(0));
-        let image = scan(true, &pair, failed_read_call, 500_000).0;
-        assert_eq!(image.ok(), Some(0));
     }
 }

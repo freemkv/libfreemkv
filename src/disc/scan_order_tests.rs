@@ -1265,17 +1265,37 @@ fn image_scan_has_no_layer_map() {
     );
 }
 
-// A bus that is dead under the key file ends a live scan with the bus error; it is not an
-// unreadable key file (E7031), which would send the user to clean the disc.
+fn covers(lba: u32, n: u16, at: &[u32]) -> bool {
+    at.iter().any(|x| (lba..lba + u32::from(n)).contains(x))
+}
+
+// Every read of the sectors `at` times out and every other one works: sectors that hang the
+// drive.
+fn hangs_at(at: &'static [u32]) -> Option<ReadFail> {
+    Some(Box::new(move |lba, n, _| {
+        covers(lba, n, at).then(|| transport_fault(0x28))
+    }))
+}
+
+// From the first read of the sectors `at` on, every read times out: the bus is dead.
+fn dies_at(at: &'static [u32]) -> Option<ReadFail> {
+    Some(Box::new(move |lba, n, before| {
+        (covers(lba, n, at) || before.iter().any(|c| touches(c, at))).then(|| transport_fault(0x28))
+    }))
+}
+
+// A key file whose sector hangs the drive is an unreadable key file (E7031), and the disc is
+// scanned on. A bus that dies there ends the scan with the bus error: E7031 would send the
+// user to clean the disc.
 #[test]
-fn a_dead_bus_under_the_key_file_is_the_bus_error() {
-    let mut rig = Rig::new(bd_disc(Some(false)), |t| {
-        t.fail_read = Some(Box::new(|lba, n, _| {
-            (lba..lba + n as u32)
-                .contains(&UK_LBA)
-                .then(|| transport_fault(0x28))
-        }));
-    });
+fn a_hanging_key_file_is_recorded_and_a_dead_bus_under_it_ends_the_scan() {
+    let mut rig = Rig::new(bd_disc(Some(false)), |t| t.fail_read = hangs_at(&[UK_LBA]));
+    let d = Disc::scan(&mut rig.drive, &with_hc()).expect("the scan goes on");
+    assert!(d.aacs.is_none() && !d.titles.is_empty());
+    let recorded = d.aacs_error.as_ref().map(|e| e.code());
+    assert_eq!(recorded, Some(KEY_FILE_CODE));
+
+    let mut rig = Rig::new(bd_disc(Some(false)), |t| t.fail_read = dies_at(&[UK_LBA]));
     let r = Disc::scan(&mut rig.drive, &with_hc());
     assert!(
         matches!(&r, Err(e) if e.is_scsi_transport_failure()),
@@ -1284,70 +1304,41 @@ fn a_dead_bus_under_the_key_file_is_the_bus_error() {
     );
 }
 
-// A bus that is dead under the content certificate or the MKB ends the scan too: taken for a
-// missing file, either would leave a disc that looks scanned with the wrong bus encryption,
-// key stride or MKB.
+// The same under the content certificate and the MKB. Taken for a missing file, either would
+// leave a disc that looks scanned with the wrong bus encryption, key stride or MKB.
 #[test]
-fn a_dead_bus_under_the_certificate_or_the_mkb_is_the_bus_error() {
-    for lba in [CERT_LBA, MKB_LBA] {
-        let mut rig = Rig::new(bd_disc(Some(true)), |t| {
-            t.fail_read = Some(Box::new(move |at, n, _| {
-                (at..at + n as u32)
-                    .contains(&lba)
-                    .then(|| transport_fault(0x28))
-            }));
-        });
+fn a_hanging_certificate_or_mkb_is_scanned_past_and_a_dead_bus_is_not() {
+    let files: [&'static [u32]; 2] = [&[CERT_LBA], &[MKB_LBA]];
+    for at in files {
+        let mut rig = Rig::new(bd_disc(Some(true)), |t| t.fail_read = hangs_at(at));
+        let d = Disc::scan(&mut rig.drive, &with_hc()).expect("the scan goes on");
+        assert!(!d.titles.is_empty(), "{at:?}");
+
+        let mut rig = Rig::new(bd_disc(Some(true)), |t| t.fail_read = dies_at(at));
         let r = Disc::scan(&mut rig.drive, &with_hc());
         assert!(
             matches!(&r, Err(e) if e.is_scsi_transport_failure()),
-            "lba {lba}: {:?}",
+            "{at:?}: {:?}",
             r.map(|d| d.aacs_error)
         );
     }
 }
 
-// The fast identify names the format by the MKB, so a dead bus there is no answer either.
+// The fast identify names the format by the MKB: one that hangs the drive leaves the answer of
+// a disc without it, a dead bus gives none.
 #[test]
-fn identify_returns_the_bus_error_for_a_dead_bus_under_the_mkb() {
-    let mut rig = Rig::new(bd_disc(Some(false)), |t| {
-        t.fail_read = Some(Box::new(|lba, n, _| {
-            (lba..lba + n as u32)
-                .contains(&MKB_LBA)
-                .then(|| transport_fault(0x28))
-        }));
-    });
+fn identify_goes_on_past_a_hanging_mkb_and_ends_on_a_dead_bus() {
+    let mut rig = Rig::new(bd_disc(Some(false)), |t| t.fail_read = hangs_at(&[MKB_LBA]));
+    let id = Disc::identify(&mut rig.drive).expect("the disc is identified");
+    assert_eq!(id.format, DiscFormat::BluRay);
+
+    let mut rig = Rig::new(bd_disc(Some(false)), |t| t.fail_read = dies_at(&[MKB_LBA]));
     let r = Disc::identify(&mut rig.drive);
     assert!(
         matches!(&r, Err(e) if e.is_scsi_transport_failure()),
         "{:?}",
         r.map(|d| d.format)
     );
-}
-
-// A source of `sectors` sectors whose reads covering `lba` fail with `fault`; 0 sectors is a
-// live drive.
-struct FaultAt {
-    mem: MemDisc,
-    lba: u32,
-    fault: fn() -> Error,
-    sectors: u32,
-}
-impl crate::sector::SectorSource for FaultAt {
-    fn capacity_sectors(&self) -> u32 {
-        self.sectors
-    }
-    fn read_sectors(&mut self, lba: u32, n: u16, buf: &mut [u8], rec: bool) -> Result<usize> {
-        if (lba..lba + n as u32).contains(&self.lba) {
-            return Err((self.fault)());
-        }
-        self.mem.read_sectors(lba, n, buf, rec)
-    }
-}
-
-fn failed_ioctl() -> Error {
-    Error::IoError {
-        source: std::io::Error::from(std::io::ErrorKind::Other),
-    }
 }
 
 // bd_disc with `files` alone in its AACS directory.
@@ -1375,61 +1366,73 @@ const INDEX_LBA: u32 = PART_START + 630;
 fn a_dead_bus_under_the_index_ends_a_capture_that_needs_it() {
     use super::encrypt::{CaptureFrom, capture};
     let uk = || file_with("Unit_Key_RO.inf", 40, 600, vec![0xAB; 64], false);
-    let source = |files, fault, sectors| FaultAt {
-        mem: bd_disc_with_aacs(files),
-        lba: INDEX_LBA,
-        fault,
-        sectors,
+    let source = |files, fault, sectors| {
+        FaultyDisc::new(bd_disc_with_aacs(files), &[INDEX_LBA], fault, sectors)
     };
-    let faults: [fn() -> Error; 2] = [|| transport_fault(0x28), failed_ioctl];
     for from in [CaptureFrom::Image, CaptureFrom::Live] {
-        for fault in faults {
-            let mut src = source(vec![uk()], fault, 0);
+        for fault in BUS_FAULTS {
+            let mut src = source(vec![uk()], fault, 0).after(AfterFault::Dead);
             let udf = crate::udf::read_filesystem(&mut src).expect("udf");
             let r = capture(&mut src, &udf, from);
             assert!(matches!(&r, Err(e) if e.code() == fault().code()));
         }
         // The certificate says it all: the index is not needed.
         let cert = file_with("Content000.cer", 41, 610, cert(false), false);
-        let mut src = source(vec![uk(), cert], faults[0], 0);
+        let mut src = source(vec![uk(), cert], timed_out, 0);
         let udf = crate::udf::read_filesystem(&mut src).expect("udf");
         assert!(capture(&mut src, &udf, from).is_ok());
     }
-    let mut image = source(vec![uk()], failed_ioctl, 9_999);
+    let mut image = source(vec![uk()], failed_read_call, 9_999);
     let udf = crate::udf::read_filesystem(&mut image).expect("udf");
     let cap = capture(&mut image, &udf, CaptureFrom::Image).expect("the image is read on");
     assert_eq!(cap.version, 2, "UHD's stride when nothing says");
 }
 
-// The key files read for a key service carry the stride too: not one guessed for want of a
-// certificate the dead bus hid.
+// The key files read for a key service carry the stride too. A certificate that hangs the drive
+// leaves it to the MKB; a dead bus is no answer, so none is guessed.
 #[test]
-fn a_dead_bus_under_the_certificate_fails_the_key_input_read() {
-    let mut src = FaultAt {
-        mem: bd_disc(Some(false)),
-        lba: CERT_LBA,
-        fault: || transport_fault(0x28),
-        sectors: 0,
+fn the_key_input_read_goes_on_past_a_hanging_certificate_only() {
+    let read = |after: AfterFault| {
+        let mem = bd_disc(Some(false));
+        let mut src = FaultyDisc::new(mem, &[CERT_LBA], timed_out, 0).after(after);
+        let udf = crate::udf::read_filesystem(&mut src).expect("udf");
+        Disc::read_aacs_inputs_from_reader(&mut src, &udf).map(|(inf, _, version)| (inf, version))
     };
-    let udf = crate::udf::read_filesystem(&mut src).expect("udf");
-    let r = Disc::read_aacs_inputs_from_reader(&mut src, &udf);
-    assert!(matches!(&r, Err(e) if e.is_scsi_transport_failure()));
+    let hang = read(AfterFault::SameSectors);
+    assert_eq!(hang.ok(), Some((vec![0xAB; 64], 1)));
+    let dead = read(AfterFault::Dead);
+    assert!(matches!(&dead, Err(e) if e.is_scsi_transport_failure()));
 }
 
-// Whether an HD DVD's packs are scrambled is judged from samples, so a dead bus under them
-// gives no verdict: not "encrypted" from the directory alone, nor "clear" from the rest.
+// Whether an HD DVD's packs are scrambled is judged from samples. One timeout costs nothing;
+// sectors that hang the drive leave the directory's word (encrypted); a dead bus no verdict.
 #[test]
-fn a_dead_bus_under_the_scramble_samples_is_the_bus_error() {
-    let mut rig = Rig::new(hddvd_disc_with(false), |t| {
-        t.fail_read = Some(Box::new(|lba, n, _| {
-            let evo = PART_START + 5_000..PART_START + 6_000;
-            (lba < evo.end && lba + n as u32 > evo.start).then(|| transport_fault(0x28))
-        }));
-    });
-    let r = Disc::identify(&mut rig.drive);
+fn the_scramble_samples_survive_a_timeout_and_end_on_a_dead_bus() {
+    let in_evo =
+        |lba: u32, n: u16| lba < PART_START + 6_000 && lba + u32::from(n) > PART_START + 5_000;
+    let identify = move |fail: ReadFail| {
+        let mut rig = Rig::new(hddvd_disc_with(false), |t| t.fail_read = Some(fail));
+        Disc::identify(&mut rig.drive).map(|id| id.encrypted)
+    };
+    let evo_read = move |c: &Vec<u8>| {
+        is_read10(c) && {
+            let (lba, n) = read_range(c);
+            in_evo(lba, n as u16)
+        }
+    };
+    let once = identify(Box::new(move |lba, n, before| {
+        (in_evo(lba, n) && !before.iter().any(evo_read)).then(|| transport_fault(0x28))
+    }));
+    assert!(matches!(once, Ok(false)), "{once:?}");
+    let hangs = identify(Box::new(move |lba, n, _| {
+        in_evo(lba, n).then(|| transport_fault(0x28))
+    }));
+    assert!(matches!(hangs, Ok(true)), "{hangs:?}");
+    let dead = identify(Box::new(move |lba, n, before| {
+        (in_evo(lba, n) || before.iter().any(evo_read)).then(|| transport_fault(0x28))
+    }));
     assert!(
-        matches!(&r, Err(e) if e.is_scsi_transport_failure()),
-        "{:?}",
-        r.map(|d| d.encrypted)
+        matches!(&dead, Err(e) if e.is_scsi_transport_failure()),
+        "{dead:?}"
     );
 }

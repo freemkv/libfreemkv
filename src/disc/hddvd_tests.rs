@@ -2876,11 +2876,11 @@ fn parse_xpl_titles_marks_a_title_with_a_clip_lacking_title_times() {
     }
 }
 
-// A bus that dies, or a Stop, under anything the titles are made of ends the scan: the disc's
-// playlist, the clip order, a clip's File Entry, or the clip head its streams are found in.
-// Read on without them, titles would be missing, split in parts or short of tracks.
+// Under anything the titles are made of (the disc's playlist, the clip order, a clip's File
+// Entry, the clip head its streams are found in) a sector that hangs the drive is damage, and
+// the scan goes on. A bus that dies there, or a Stop, ends it.
 #[test]
-fn a_dead_bus_under_the_title_sources_ends_the_scan() {
+fn a_hanging_title_source_is_damage_and_a_dead_bus_ends_the_scan() {
     use crate::error::Error;
     let playlist_disc = || {
         let mut disc = MemDisc::new();
@@ -2906,20 +2906,43 @@ fn a_dead_bus_under_the_title_sources_ends_the_scan() {
         ("clip order", &vti_disc, 3900),
     ];
     for (what, fixture, lba) in cases {
-        let scan = |fault: fn() -> Error, sectors: u32| {
+        let scan = |fault: fn() -> Error, sectors: u32, after: AfterFault| {
             let (disc, udf) = fixture();
-            let mut src = FaultyDisc::new(disc, &[PART_START + lba], fault, sectors);
-            Disc::scan_hddvd_titles(&mut src, &udf, None).map(|titles| titles.len())
+            let mut src = FaultyDisc::new(disc, &[PART_START + lba], fault, sectors).after(after);
+            let opts = crate::disc::ScanOptions::default();
+            Disc::scan_fs(&mut src, 500_000, &opts, udf).map(|d| d.titles.len())
         };
-        let stop: fn() -> Error = || Error::Halted;
-        for fault in BUS_FAULTS.into_iter().chain([stop]) {
-            let r = scan(fault, 0);
+        for fault in BUS_FAULTS {
+            let r = scan(fault, 0, AfterFault::SameSectors);
+            assert!(matches!(r, Ok(n) if n > 0), "{what}: {r:?}");
+            let r = scan(fault, 0, AfterFault::Dead);
             assert!(
                 matches!(&r, Err(e) if e.code() == fault().code()),
                 "{what}: {r:?}"
             );
         }
-        assert!(scan(bad_sector, 0).is_ok(), "{what}: a bad sector");
-        assert!(scan(failed_read_call, 500_000).is_ok(), "{what}: an image");
+        let r = scan(|| Error::Halted, 0, AfterFault::SameSectors);
+        assert!(matches!(r, Err(Error::Halted)), "{what}: {r:?}");
+        let same = AfterFault::SameSectors;
+        assert!(scan(bad_sector, 0, same).is_ok(), "{what}: a bad sector");
+        let image = scan(failed_read_call, 500_000, same);
+        assert!(image.is_ok(), "{what}: an image");
     }
+}
+
+// The clip head is read in one large command that nothing below repeats: one timeout there must
+// not cost the clip its tracks.
+#[test]
+fn one_timeout_under_a_clip_head_loses_no_track() {
+    let tracks = |at: &[u32]| {
+        let mut disc = MemDisc::new();
+        let udf = make_hddvd_fs_with_evo(&mut disc, &synthetic_evo());
+        let mut src = FaultyDisc::new(disc, at, timed_out, 0).after(AfterFault::Clears);
+        let opts = crate::disc::ScanOptions::default();
+        let disc = Disc::scan_fs(&mut src, 500_000, &opts, udf).expect("scan");
+        disc.titles[0].streams.len()
+    };
+    let healthy = tracks(&[]);
+    assert!(healthy > 0);
+    assert_eq!(tracks(&[PART_START + 5000]), healthy);
 }
