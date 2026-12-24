@@ -21,6 +21,10 @@ use crate::error::Result;
 ///
 /// Wrap the inner source in [`DecryptingSectorSource`] to get
 /// plaintext sectors out of an encrypted disc.
+///
+/// A source between a [`DecryptingSectorSource`] and a
+/// [`PrefetchedSectorSource`](prefetched::PrefetchedSectorSource) must not look at, copy or
+/// change the bytes: the decrypt may still be to come. Wrap the prefetcher to see plaintext.
 pub trait SectorSource: Send {
     /// Total capacity in sectors. An image, folder or file source must state its size, and a
     /// wrapper must forward its inner source's.

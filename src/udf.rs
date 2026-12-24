@@ -2241,6 +2241,10 @@ impl<S: SectorSource + ?Sized> BufferedSectorReader<'_, S> {
 }
 
 impl<S: SectorSource + ?Sized> SectorSource for BufferedSectorReader<'_, S> {
+    fn capacity_sectors(&self) -> u32 {
+        self.inner.capacity_sectors()
+    }
+
     fn read_sectors(
         &mut self,
         lba: u32,

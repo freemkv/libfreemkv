@@ -547,13 +547,6 @@ pub fn truehd_lfe(format_info: u32) -> u8 {
     }
 }
 
-/// Scan a demuxed TrueHD elementary-stream chunk for the first major sync and
-/// decode its true channel count. The stream may interleave AC-3; we scan for
-/// the major-sync word anywhere and read the following `format_info`.
-pub fn truehd_channels_from_stream(data: &[u8]) -> Option<u8> {
-    truehd_sync_info_from_stream(data).and_then(|s| truehd_channels(s.format_info))
-}
-
 /// Real sample rate (Hz) from a TrueHD major-sync `format_info` word.
 ///
 /// The 4-bit `ratebits` nibble sits in `format_info` bits 31..28, the same word

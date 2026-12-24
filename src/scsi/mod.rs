@@ -18,6 +18,11 @@ mod windows;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod fd_handoff;
 
+// Which drive to reopen after a fault, for the backends whose handle a fault closes. Compiled
+// everywhere for the same reason.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+mod reopen;
+
 use crate::error::{Error, Result};
 use std::path::Path;
 

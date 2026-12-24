@@ -2232,7 +2232,7 @@ impl Disc {
         // Authoritative here — the same MKB-driven detector the full scan uses
         // (no titles needed: BD/UHD/FMTS come from the MKB generation). It no
         // longer defaults to BluRay or defers UHD/FMTS to the full scan.
-        let format = Self::detect_disc_format(&mut buffered, &udf_fs, &[]);
+        let format = Self::detect_disc_format(&mut buffered, &udf_fs, &[])?;
         let encrypted = aacs_dir_present(&udf_fs)
             && (format != DiscFormat::HdDvd
                 || hddvd::hddvd_content_scrambled(&mut buffered, &udf_fs) != Some(false));
@@ -2360,7 +2360,7 @@ impl Disc {
     ///
     /// A live AACS disc whose `Unit_Key_RO.inf` cannot be read is warned and scanned on,
     /// with [`Error::AacsKeyFileUnreadable`] recorded and every key refused. A dead bus
-    /// during a handshake aborts the scan.
+    /// under the AACS files or during a handshake aborts the scan.
     /// `opts.halt` is the scan's op token unless the drive has one attached (§2.2).
     pub fn scan(session: &mut Drive, opts: &ScanOptions) -> Result<Self> {
         let mut session = session.alias(opts.halt.as_ref());
@@ -2699,8 +2699,8 @@ impl Disc {
     }
 
     // AACS major version driving the Unit_Key_RO.inf parse stride: the content certificate,
-    // then the MKB type, then index.bdmv, through the shared `resolve_aacs_version`. `Err` only
-    // for a Stop.
+    // then the MKB type, then index.bdmv, as the scan's capture takes it. `Err` for a Stop or a
+    // dead bus.
     fn read_aacs_version(
         reader: &mut dyn SectorSource,
         udf_fs: &udf::UdfFs,
@@ -2710,11 +2710,11 @@ impl Disc {
             &crate::aacs::role_paths(udf_fs, crate::aacs::AacsRole::ContentCert),
             |p| udf_fs.read_file(reader, p),
         );
-        if matches!(cert, Err(Error::Halted)) {
-            return Err(Error::Halted);
-        }
+        let cert = match cert {
+            Err(e) if crate::keys::evidence::fatal_read_of(reader, &e) => return Err(e),
+            cert => cert.ok(),
+        };
         let cert_major = cert
-            .ok()
             .as_deref()
             .and_then(crate::aacs::inf::parse_content_cert)
             .map(|c| c.version.major());
@@ -2726,8 +2726,7 @@ impl Disc {
                  or index.bdmv"
             );
         }
-        let index = encrypt::index_is_uhd(udf_fs, reader)?;
-        Ok(crate::aacs::mkb::resolve_aacs_version(cert_major, mkb, index).major())
+        encrypt::stride_version(udf_fs, reader, cert_major, mkb)
     }
 
     /// Reads the AACS MKB's real record stream — NOT its ~128 MiB zero padding. Reads a bounded
@@ -2923,7 +2922,8 @@ impl Disc {
             Some((cap, bus)) => encrypt::resolve_aacs(cap, &bus),
             None => (None, None),
         };
-        // Playlists the title scan parses are kept for the labels pass below (one parse).
+        // The labels pass below binds by the clip that carries each stream, which only the title
+        // scan's playlists say: the record must live until then. Also saves a second parse.
         let _playlist_stash = crate::labels::stash_scope();
 
         // 3. Titles + container — dispatched by on-disc tree (HD-DVD/DVD peers,
@@ -3023,7 +3023,7 @@ impl Disc {
 
         // 5. Format (AACS MKB generation → BD/UHD/FMTS; tree → HD-DVD/DVD), layers and
         //    region: the DVD's VMG mask, region-free UHD, otherwise not statically recorded.
-        let format = Self::detect_disc_format(reader, &udf_fs, &titles);
+        let format = Self::detect_disc_format(reader, &udf_fs, &titles)?;
         let layers = format.layers(capacity);
         let region = dvd_region.unwrap_or_else(|| format.default_region());
 
@@ -3334,12 +3334,12 @@ impl Disc {
 
     // The disc format, from tree (HD-DVD/DVD are tree-level peers) and AACS
     // MKB generation (within BDMV/, the MKB Type record decides BD/UHD/FMTS).
-    // Unencrypted/MKB-less BD falls back to resolution, never below BluRay.
+    // Unencrypted/MKB-less BD falls back to resolution, never below BluRay. `Err`: Stop, dead bus.
     fn detect_disc_format(
         reader: &mut dyn SectorSource,
         udf_fs: &crate::udf::UdfFs,
         titles: &[DiscTitle],
-    ) -> DiscFormat {
+    ) -> Result<DiscFormat> {
         use crate::aacs::mkb::{AacsVersion, mkb_type};
         // Tree priority MUST match the title-scan dispatch (BDMV → HVDVD_TS →
         // VIDEO_TS): otherwise a disc carrying two trees would be classified as
@@ -3349,13 +3349,14 @@ impl Disc {
             let mkb_paths = crate::aacs::role_paths(udf_fs, crate::aacs::AacsRole::Mkb);
             match crate::aacs::read_first(&mkb_paths, |p| udf_fs.read_file_prefix(reader, p, 64)) {
                 Ok(mkb) => match mkb_type(&mkb).map(|t| t.generation()) {
-                    Some(AacsVersion::V21) => return DiscFormat::Fmts,
-                    Some(AacsVersion::V20) => return DiscFormat::Uhd,
-                    Some(AacsVersion::V10) => return DiscFormat::BluRay,
+                    Some(AacsVersion::V21) => return Ok(DiscFormat::Fmts),
+                    Some(AacsVersion::V20) => return Ok(DiscFormat::Uhd),
+                    Some(AacsVersion::V10) => return Ok(DiscFormat::BluRay),
                     None => {}
                 },
                 // No MKB at all is an unencrypted disc, not a fault.
                 Err(Error::AacsNoKeys) => {}
+                Err(e) if crate::keys::evidence::fatal_read_of(reader, &e) => return Err(e),
                 Err(e) => tracing::warn!(
                     target: "freemkv::scan",
                     error_code = e.code(),
@@ -3365,18 +3366,18 @@ impl Disc {
             // Unencrypted/unreadable MKB: refine by resolution, but a BD-tree disc
             // is never below Blu-ray — `detect_format` can return Dvd for an SD
             // bonus title, which must not mis-tag a BDMV disc (mis-sizes the ECC sweep).
-            return match Self::detect_format(titles) {
+            return Ok(match Self::detect_format(titles) {
                 DiscFormat::Uhd => DiscFormat::Uhd,
                 _ => DiscFormat::BluRay,
-            };
+            });
         }
         if udf_fs.find_dir("/HVDVD_TS").is_some() {
-            return DiscFormat::HdDvd;
+            return Ok(DiscFormat::HdDvd);
         }
         if udf_fs.find_dir("/VIDEO_TS").is_some() {
-            return DiscFormat::Dvd;
+            return Ok(DiscFormat::Dvd);
         }
-        DiscFormat::Unknown
+        Ok(DiscFormat::Unknown)
     }
 
     fn detect_format(titles: &[DiscTitle]) -> DiscFormat {
@@ -3459,6 +3460,9 @@ impl<'a> FileReadAhead<'a> {
 }
 
 impl SectorSource for FileReadAhead<'_> {
+    fn capacity_sectors(&self) -> u32 {
+        self.inner.capacity_sectors()
+    }
     fn unmapped_stream_files(&self) -> &[crate::sector::bus_removal::UnmappedStreamFile] {
         self.inner.unmapped_stream_files()
     }

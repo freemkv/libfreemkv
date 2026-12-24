@@ -1793,3 +1793,59 @@ fn a_cancelled_probe_asserts_nothing_from_its_cache() {
     halt.cancel();
     assert!(!forced_after(&halt, &mut cache));
 }
+
+// A crafted title can name thousands of PGS PIDs over tens of thousands of extents: extents
+// that need the same tracks share one list of them, and one that needs others gets its own.
+#[test]
+fn extents_that_need_the_same_tracks_share_one_list() {
+    let pids: Vec<u16> = (0x1200..0x1300).collect();
+    let extents: Vec<Extent> = (0..1000)
+        .map(|i| Extent {
+            start_lba: i * 10,
+            sector_count: 1,
+        })
+        .collect();
+    let mut cache = ForcedProbeCache::new();
+    // Track 0x1200 is known for extent 500 already.
+    let known = CachedEvidence {
+        evidence: TrackEvidence {
+            observed: true,
+            ..Default::default()
+        },
+        covered: 1,
+    };
+    cache.insert((5000, 1, 0x1200), known);
+    let mut evidence: HashMap<u16, TrackEvidence> =
+        pids.iter().map(|&p| (p, Default::default())).collect();
+    let todo = plan_probe(&extents, &pids, |n| n, &cache, &mut evidence, None).expect("no Stop");
+    assert_eq!(todo.len(), 1000);
+    assert_eq!(todo[499].1[..], pids[..]);
+    assert_eq!(todo[500].1[..], pids[1..]);
+    assert!(evidence[&0x1200].observed);
+    let lists = todo.windows(2).filter(|w| !Rc::ptr_eq(&w[0].1, &w[1].1));
+    assert_eq!(lists.count(), 2, "before, at and behind extent 500");
+
+    let halt = crate::halt::Halt::new();
+    halt.cancel();
+    let stopped = plan_probe(&extents, &pids, |n| n, &cache, &mut evidence, Some(&halt));
+    assert!(stopped.is_none());
+}
+
+// The cache stops growing at its cap; what it holds is still improved.
+#[test]
+fn the_evidence_cache_is_bounded() {
+    let seen = |displays| CachedEvidence {
+        evidence: TrackEvidence {
+            displays,
+            ..Default::default()
+        },
+        covered: 1,
+    };
+    let mut cache = ForcedProbeCache::new();
+    for lba in 0..5 {
+        memoise(&mut cache, (lba, 1, 0x1200), seen(1), 3);
+    }
+    assert_eq!(cache.len(), 3);
+    memoise(&mut cache, (0, 1, 0x1200), seen(7), 3);
+    assert_eq!(cache[&(0, 1, 0x1200)].evidence.displays, 7);
+}

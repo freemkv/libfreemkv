@@ -430,9 +430,9 @@ fn languages_compatible(a: &str, b: &str) -> bool {
     a.is_empty() || b.is_empty() || same_language(a, b)
 }
 
-// ISO 639-2/B -> /T for the twenty languages that differ (MPLS keeps the raw /B code, vendor
-// labels go through vocab::lang, /T), then withdrawn and more specific codes discs carry.
-const ISO639_B_TO_T: [(&str, &str); 27] = [
+// Two codes of one language: ISO 639-2/B -> /T for the twenty languages that differ (MPLS keeps
+// the raw /B code, vendor labels go through vocab::lang, /T), then withdrawn codes discs carry.
+const ISO639_B_TO_T: [(&str, &str); 23] = [
     ("alb", "sqi"),
     ("arm", "hye"),
     ("baq", "eus"),
@@ -453,21 +453,30 @@ const ISO639_B_TO_T: [(&str, &str); 27] = [
     ("slo", "slk"),
     ("tib", "bod"),
     ("wel", "cym"),
-    ("cmn", "zho"),
-    ("yue", "zho"),
     ("mol", "ron"),
-    ("nob", "nor"),
-    ("nno", "nor"),
     ("scc", "srp"),
     ("scr", "hrv"),
 ];
 
+// One language of several that a general code covers, and that code: Mandarin and Cantonese of
+// Chinese, Bokmal and Nynorsk of Norwegian. No synonyms: each is a language of its own.
+const SPECIFIC_LANGUAGES: [(&str, &str); 4] = [
+    ("cmn", "zho"),
+    ("yue", "zho"),
+    ("nob", "nor"),
+    ("nno", "nor"),
+];
+
+fn lookup(table: &[(&str, &'static str)], code: &str) -> Option<&'static str> {
+    table
+        .iter()
+        .find(|(from, _)| from.eq_ignore_ascii_case(code))
+        .map(|&(_, to)| to)
+}
+
 // The /T code for a /B `code` (ASCII-case-insensitive), or `None` when the two agree.
 pub(crate) fn iso639_b_to_t(code: &str) -> Option<&'static str> {
-    ISO639_B_TO_T
-        .iter()
-        .find(|(b, _)| b.eq_ignore_ascii_case(code))
-        .map(|&(_, t)| t)
+    lookup(&ISO639_B_TO_T, code)
 }
 
 #[cfg(test)]
@@ -475,22 +484,29 @@ fn to_iso639_t(code: &str) -> String {
     iso639_b_to_t(code).map_or_else(|| code.to_ascii_lowercase(), str::to_string)
 }
 
-// Whether `code` names one member of the general language `ISO639_B_TO_T` maps it to
-// (Mandarin and Cantonese of Chinese, Bokmal and Nynorsk of Norwegian), not a synonym of it.
-pub(crate) fn is_specific_language(code: &str) -> bool {
-    ["cmn", "yue", "nob", "nno"]
-        .iter()
-        .any(|c| c.eq_ignore_ascii_case(code))
+// The general code of a language named by its own specific one (`yue` -> `zho`), else `None`.
+fn general_language(code: &str) -> Option<&'static str> {
+    lookup(&SPECIFIC_LANGUAGES, code)
 }
 
-// Equal after /B -> /T, ASCII-case-insensitively; allocation-free (runs per slot per title).
-// A specific code matches its general one, but two different specific codes never match.
-pub(crate) fn same_language(a: &str, b: &str) -> bool {
+// Whether `code` names one language of a general code's several, see [`SPECIFIC_LANGUAGES`].
+pub(crate) fn is_specific_language(code: &str) -> bool {
+    general_language(code).is_some()
+}
+
+// The same code, or two spellings of it. Allocation-free, as are the ones below (they run per
+// slot per title).
+fn same_code(a: &str, b: &str) -> bool {
+    let (a, b) = (iso639_b_to_t(a).unwrap_or(a), iso639_b_to_t(b).unwrap_or(b));
     a.eq_ignore_ascii_case(b)
-        || !(is_specific_language(a) && is_specific_language(b))
-            && iso639_b_to_t(a)
-                .unwrap_or(a)
-                .eq_ignore_ascii_case(iso639_b_to_t(b).unwrap_or(b))
+}
+
+// The same code, or a specific language and its general code. Two specific languages of one
+// general code never match.
+pub(crate) fn same_language(a: &str, b: &str) -> bool {
+    same_code(a, b)
+        || general_language(a).is_some_and(|general| same_code(general, b))
+        || general_language(b).is_some_and(|general| same_code(a, general))
 }
 
 /// Stricter form of [`languages_compatible`]: both sides actually state a
@@ -500,24 +516,45 @@ fn languages_agree(a: &str, b: &str) -> bool {
     !a.is_empty() && same_language(a, b)
 }
 
-// The VENDOR label occupying 1-based STN slot `n` of `stream_type`, if any (derived labels bind
-// by StreamId instead, not by slot).
-fn label_at(labels: &[StreamLabel], stream_type: StreamLabelType, n: u16) -> Option<&StreamLabel> {
-    labels
-        .iter()
-        .find(|l| l.stream_id.is_none() && l.stream_type == stream_type && l.stream_number == n)
+/// The vendor labels, by the STN slot each names (derived labels bind by StreamId instead,
+/// not by slot). Built once per list: a crafted disc can pair thousands of labels with
+/// thousands of streams in hundreds of titles.
+struct VendorSlots<'a> {
+    labels: &'a [StreamLabel],
+    // (type, slot) -> index into `labels`; the first label of a slot counts.
+    by_slot: std::collections::HashMap<(u8, u16), usize>,
+    // Per type, the highest slot named, or 0. A list whose top slot is 9 describes a table
+    // with at least nine slots, so a title with six streams cannot be that table.
+    extent: [usize; 2],
 }
 
-/// The highest STN slot the vendor list names for `stream_type`, or 0 when it
-/// names none. A list whose top slot is 9 is describing a table with at least
-/// nine slots, so a title with six streams cannot be that table.
-fn vendor_extent(labels: &[StreamLabel], stream_type: StreamLabelType) -> usize {
-    labels
-        .iter()
-        .filter(|l| l.stream_id.is_none() && l.stream_type == stream_type)
-        .map(|l| l.stream_number as usize)
-        .max()
-        .unwrap_or(0)
+impl<'a> VendorSlots<'a> {
+    fn of(labels: &'a [StreamLabel]) -> Self {
+        let mut by_slot = std::collections::HashMap::new();
+        let mut extent = [0usize; 2];
+        for (i, l) in labels.iter().enumerate() {
+            if l.stream_id.is_none() {
+                let tag = type_tag(l.stream_type);
+                by_slot.entry((tag, l.stream_number)).or_insert(i);
+                let top = &mut extent[tag as usize];
+                *top = (*top).max(l.stream_number.into());
+            }
+        }
+        VendorSlots {
+            labels,
+            by_slot,
+            extent,
+        }
+    }
+
+    // Index in the label list of the label occupying 1-based STN slot `n` of `stream_type`.
+    fn position(&self, stream_type: StreamLabelType, n: u16) -> Option<usize> {
+        self.by_slot.get(&(type_tag(stream_type), n)).copied()
+    }
+
+    fn label(&self, stream_type: StreamLabelType, n: u16) -> Option<&'a StreamLabel> {
+        self.position(stream_type, n).map(|i| &self.labels[i])
+    }
 }
 
 /// The (PID, language) of each stream of `stream_type` in the title, in
@@ -536,21 +573,24 @@ fn slots_of(title: &DiscTitle, stream_type: StreamLabelType) -> impl Iterator<It
 // Find the title the label list is actually describing, for one stream type: the title whose
 // per-slot language sequence best matches (fewest contradictions, most confirmations).
 fn find_anchor(
-    labels: &[StreamLabel],
+    vendor: &VendorSlots<'_>,
     titles: &[DiscTitle],
     stream_type: StreamLabelType,
 ) -> Option<usize> {
-    let extent = vendor_extent(labels, stream_type);
-    // (confirmed slots, stream count, title index) — most confirmed wins, then
+    if vendor.by_slot.is_empty() {
+        return None;
+    }
+    let extent = vendor.extent[type_tag(stream_type) as usize];
+    // (slots confirmed, stream count, title index) — most confirmed wins, then
     // the longest table, then title order (which is duration-descending).
-    let mut best: Option<(usize, usize, usize)> = None;
+    let mut best: Option<(Confirmed, usize, usize)> = None;
     for (idx, title) in titles.iter().enumerate() {
         let n = slots_of(title, stream_type).count();
         if n < MIN_ANCHOR_STREAMS || n < extent {
             continue;
         }
         // A zero-confirmation title (e.g. all-empty label languages) proves nothing.
-        let Some(score) = anchor_score(labels, title, stream_type).filter(|&s| s > 0) else {
+        let Some(score) = anchor_score(vendor, title, stream_type).filter(|s| s.any > 0) else {
             continue;
         };
         if best.is_none_or(|(bs, bn, _)| (score, n) > (bs, bn)) {
@@ -560,23 +600,33 @@ fn find_anchor(
     best.map(|(_, _, idx)| idx)
 }
 
-// How strongly this title matches the vendor label list (count of confirmed slots), or None if
-// it contradicts and can't be the table.
+// How many slots of a title a label list confirms. A slot whose codes agree directly outranks
+// one that only matches through a general code: `yue`, `zho` labels also fit a playlist that
+// has the two the other way round.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Confirmed {
+    directly: usize,
+    any: usize,
+}
+
+// How strongly this title matches the vendor label list, or None if it contradicts and can't
+// be the table.
 fn anchor_score(
-    labels: &[StreamLabel],
+    vendor: &VendorSlots<'_>,
     title: &DiscTitle,
     stream_type: StreamLabelType,
-) -> Option<usize> {
-    let mut confirmed = 0usize;
+) -> Option<Confirmed> {
+    let mut confirmed = Confirmed::default();
     for (i, (_, lang)) in slots_of(title, stream_type).enumerate() {
-        let Some(l) = label_at(labels, stream_type, slot_number(i + 1)) else {
+        let Some(l) = vendor.label(stream_type, slot_number(i + 1)) else {
             continue; // slot the vendor list never named
         };
         if !languages_compatible(&l.language, lang) {
             return None;
         }
         if languages_agree(&l.language, lang) {
-            confirmed += 1;
+            confirmed.any += 1;
+            confirmed.directly += usize::from(same_code(l.language.trim(), lang.trim()));
         }
     }
     Some(confirmed)
@@ -587,24 +637,21 @@ fn anchor_score(
 pub(crate) fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle]) {
     use std::collections::HashMap;
 
+    let vendor = VendorSlots::of(labels);
     // Clip id -> PID -> index into `labels`, harvested from the anchor title of each
     // stream type. Keyed by the clip that carries the stream because a PID is only unique
     // within one clip: two unrelated .m2ts files both open their audio at 0x1100.
     let mut pids_by_clip: HashMap<String, HashMap<u16, usize>> = HashMap::new();
     let mut anchors: [Option<usize>; 2] = [None; 2];
     for stream_type in [StreamLabelType::Audio, StreamLabelType::Subtitle] {
-        let Some(anchor) = find_anchor(labels, titles, stream_type) else {
+        let Some(anchor) = find_anchor(&vendor, titles, stream_type) else {
             continue;
         };
         anchors[type_tag(stream_type) as usize] = Some(anchor);
         let title = &titles[anchor];
         let clips = mpls_universal::title_clips(title);
         for (i, (pid, _)) in slots_of(title, stream_type).enumerate() {
-            let Some(pos) = labels.iter().position(|l| {
-                l.stream_id.is_none()
-                    && l.stream_type == stream_type
-                    && l.stream_number == slot_number(i + 1)
-            }) else {
+            let Some(pos) = vendor.position(stream_type, slot_number(i + 1)) else {
                 continue;
             };
             // A stream whose clip is unknown proves nothing about another title's.
@@ -647,7 +694,7 @@ pub(crate) fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle]) {
             let idx = slot_number(nth);
             let clip = clips.as_ref().map(|c| c.clip(pid));
             if anchors[type_tag(stream_type) as usize] == Some(title_idx)
-                && let Some(l) = label_at(labels, stream_type, idx)
+                && let Some(l) = vendor.label(stream_type, idx)
             {
                 return Some((l, true));
             }
@@ -661,7 +708,8 @@ pub(crate) fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle]) {
             {
                 return Some((&labels[pos], true));
             }
-            label_at(labels, stream_type, idx)
+            vendor
+                .label(stream_type, idx)
                 .filter(|l| languages_compatible(&l.language, lang))
                 .map(|l| (l, false))
         };

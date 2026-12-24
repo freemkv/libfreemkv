@@ -993,6 +993,35 @@ int shim_list_drives(ShimDriveInfo *out, int max_entries) {
     return lc.count;
 }
 
+// The USB serial number of the drive an `ioreg:` selector names, for telling identical drives
+// apart. Read from the nearest USB device above the optical service: that is the drive or its
+// bridge, never the hub it is plugged into. Returns 1 with `out` filled, else 0 with it empty.
+int shim_drive_serial(const char *selector, char *out, size_t out_len) {
+    if (!out || out_len == 0) return 0;
+    out[0] = 0;
+    mach_port_t mp;
+    uint64_t registry_id = 0;
+    if (shim_main_port(&mp) != kIOReturnSuccess
+        || !parse_registry_id_selector(selector, &registry_id)) return 0;
+
+    io_registry_entry_t entry = find_bdsvc_by_registry_id(mp, registry_id);
+    while (entry && !IOObjectConformsTo(entry, "IOUSBHostDevice")
+           && !IOObjectConformsTo(entry, "IOUSBDevice")) {
+        io_registry_entry_t parent = 0;
+        kern_return_t kr = IORegistryEntryGetParentEntry(entry, kIOServicePlane, &parent);
+        IOObjectRelease(entry);
+        entry = kr == KERN_SUCCESS ? parent : 0;
+    }
+    if (!entry) return 0;
+    CFTypeRef serial = IORegistryEntryCreateCFProperty(entry, CFSTR("USB Serial Number"),
+        kCFAllocatorDefault, 0);
+    IOObjectRelease(entry);
+    int ok = cfstring_to_cstr(serial, out, out_len);
+    if (serial) CFRelease(serial);
+    if (!ok) out[0] = 0;
+    return ok;
+}
+
 // ── shim_selftest hooks (stop design §5.1 LM1) ────────────────────────────
 //
 // Entry points for macos.rs's `shim_selftest_*` tests. They drive the same static

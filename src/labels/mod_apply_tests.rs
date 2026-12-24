@@ -694,7 +694,11 @@ fn a_single_stream_title_cannot_anchor_the_label_list() {
         vec![subtitle(0x12A4, "eng")],
     )];
     assert_eq!(
-        find_anchor(&labels, &titles, StreamLabelType::Subtitle),
+        find_anchor(
+            &VendorSlots::of(&labels),
+            &titles,
+            StreamLabelType::Subtitle
+        ),
         None,
     );
 }
@@ -1148,7 +1152,10 @@ fn slot_lookup_never_returns_a_label_that_names_its_own_stream() {
         derived_sub("00002", 0x1200, 1, "fra"),
         sub_label(1, "eng", LabelQualifier::Sdh),
     ];
-    let found = label_at(&labels, StreamLabelType::Subtitle, 1).expect("slot 1 is vendor's");
+    let vendor = VendorSlots::of(&labels);
+    let found = vendor
+        .label(StreamLabelType::Subtitle, 1)
+        .expect("slot 1 is vendor's");
     assert_eq!(found.language, "eng");
     assert_eq!(found.qualifier, LabelQualifier::Sdh);
 }
@@ -1172,7 +1179,11 @@ fn the_derived_floor_cannot_veto_the_anchor() {
         ],
     )];
     assert_eq!(
-        find_anchor(&labels, &titles, StreamLabelType::Subtitle),
+        find_anchor(
+            &VendorSlots::of(&labels),
+            &titles,
+            StreamLabelType::Subtitle
+        ),
         Some(0),
         "the feature reproduces every slot the VENDOR named"
     );
@@ -1205,7 +1216,11 @@ fn the_anchor_is_the_title_that_confirms_most_of_the_list() {
         ),
     ];
     assert_eq!(
-        find_anchor(&labels, &titles, StreamLabelType::Subtitle),
+        find_anchor(
+            &VendorSlots::of(&labels),
+            &titles,
+            StreamLabelType::Subtitle
+        ),
         Some(1)
     );
 }
@@ -1383,7 +1398,11 @@ fn an_all_empty_language_list_anchors_to_no_title() {
         ),
     ];
     assert_eq!(
-        find_anchor(&labels, &titles, StreamLabelType::Subtitle),
+        find_anchor(
+            &VendorSlots::of(&labels),
+            &titles,
+            StreamLabelType::Subtitle
+        ),
         None
     );
 }
@@ -1495,7 +1514,11 @@ fn a_title_shorter_than_the_vendor_list_cannot_anchor_it() {
         ),
     ];
     assert_eq!(
-        find_anchor(&labels, &titles, StreamLabelType::Subtitle),
+        find_anchor(
+            &VendorSlots::of(&labels),
+            &titles,
+            StreamLabelType::Subtitle
+        ),
         Some(1),
         "only the three-stream title can hold a list whose top slot is 3"
     );
@@ -1520,7 +1543,11 @@ fn an_unnamed_slot_does_not_disqualify_a_title() {
         ],
     )];
     assert_eq!(
-        find_anchor(&labels, &titles, StreamLabelType::Subtitle),
+        find_anchor(
+            &VendorSlots::of(&labels),
+            &titles,
+            StreamLabelType::Subtitle
+        ),
         Some(0)
     );
     apply_labels(&labels, &mut titles);
@@ -1614,7 +1641,7 @@ fn the_anchor_prefers_codes_that_agree_directly_over_a_longer_playlist() {
         (vec![right.clone(), swapped], 0),
     ] {
         assert_eq!(
-            find_anchor(&labels, &titles, StreamLabelType::Audio),
+            find_anchor(&VendorSlots::of(&labels), &titles, StreamLabelType::Audio),
             Some(want)
         );
     }
@@ -1625,7 +1652,41 @@ fn the_anchor_prefers_codes_that_agree_directly_over_a_longer_playlist() {
         vec![track(0x1100, "zho"), track(0x1101, "cmn")],
     );
     assert_eq!(
-        find_anchor(&labels, &[general], StreamLabelType::Audio),
+        find_anchor(
+            &VendorSlots::of(&labels),
+            &[general],
+            StreamLabelType::Audio
+        ),
         Some(0)
     );
+}
+
+// The slot index answers as a scan of the list does: the first vendor label of a slot counts,
+// one that names its own stream never does, and the top slot is per type.
+#[test]
+fn the_vendor_slot_index_answers_as_a_scan_of_the_list() {
+    let labels = vec![
+        derived_sub("00002", 0x1200, 9, "fra"),
+        sub_label(2, "eng", LabelQualifier::Sdh),
+        sub_label(2, "deu", LabelQualifier::None),
+        audio_label(5, "eng", "", ""),
+        sub_label(3, "spa", LabelQualifier::None),
+    ];
+    let vendor = VendorSlots::of(&labels);
+    let (audio, sub) = (StreamLabelType::Audio, StreamLabelType::Subtitle);
+    for stream_type in [audio, sub] {
+        for n in 0..=10 {
+            let scan = labels.iter().position(|l| {
+                l.stream_id.is_none() && l.stream_type == stream_type && l.stream_number == n
+            });
+            assert_eq!(vendor.position(stream_type, n), scan, "slot {n}");
+        }
+    }
+    assert_eq!(vendor.position(sub, 2), Some(1));
+    assert_eq!(vendor.extent, [5, 3]);
+
+    // Labels that all name their own stream anchor nothing.
+    let derived = [derived_sub("00001", 0x1200, 1, "eng")];
+    let title = title_on_clip("00800.mpls", "00001", vec![subtitle(0x1200, "eng"); 2]);
+    assert_eq!(find_anchor(&VendorSlots::of(&derived), &[title], sub), None);
 }

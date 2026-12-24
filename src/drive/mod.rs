@@ -1156,8 +1156,9 @@ impl Drive {
     /// `recovery=true` uses `crate::scsi::READ_RECOVERY_TIMEOUT_MS` (60 s, matches sg_dd) for
     /// the `freemkv_engine::recovery::patch` pass; `recovery=false` uses
     /// `crate::scsi::READ_TIMEOUT_MS` (10 s) for `freemkv_engine::recovery::copy`'s fast
-    /// skip-forward sweep. On any failure returns `Err(DiscRead)` immediately; orchestration
-    /// handles retry policy.
+    /// skip-forward sweep. Fails at once; orchestration handles retry policy: `DiscRead` when
+    /// the drive could not read the sectors, and the transport's own error (`ScsiError` with
+    /// status FFh, `IoError`, `DeviceNotFound`) when the bus or the drive is gone.
     pub fn read(&mut self, lba: u32, count: u16, buf: &mut [u8], recovery: bool) -> Result<usize> {
         // Bulk path: FUA off (the drive cache IS the streaming throughput).
         self.read_fua(lba, count, buf, recovery, false)
@@ -1241,8 +1242,8 @@ impl Drive {
     }
 
     // Single READ(10) for up to `count` sectors at `lba`, timeout already
-    // resolved by the caller. On failure returns `Err(DiscRead)` with
-    // `sector = lba`; a short transfer is treated as a failed read.
+    // resolved by the caller. A failed or short read is `Err(DiscRead)` with
+    // `sector = lba`; a transport failure is returned as it is.
     fn read_one(
         &mut self,
         lba: u32,

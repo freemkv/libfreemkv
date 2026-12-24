@@ -4588,7 +4588,7 @@ fn dts_channels_warn_only_when_a_declared_count_is_wrong() {
             crate::testlog::capture(|| channels_written(ebml::CODEC_DTS, declared, &hd_7_1));
         assert_eq!(got, Some(8));
         ev.iter()
-            .filter(|e| e.level == tracing::Level::WARN && e.message().contains("IFO claimed"))
+            .filter(|e| e.level == tracing::Level::WARN && e.message().contains("declared with"))
             .count()
     };
     assert_eq!(warns(0), 0);
@@ -6189,7 +6189,7 @@ fn a_bumper_does_not_warn_about_a_correct_declared_count() {
             channels_after(codec, n, &stretches(&stereo, 20, &multi, 60))
         });
         assert!(
-            !ev.iter().any(|e| e.message().contains("IFO claimed")),
+            !ev.iter().any(|e| e.message().contains("declared with")),
             "{codec}"
         );
     }

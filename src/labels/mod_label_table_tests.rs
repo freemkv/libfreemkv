@@ -518,3 +518,22 @@ fn generated_labels_are_shared_static_text() {
         ""
     );
 }
+
+// The /B -> /T table holds spellings of one language only; a specific language is no spelling
+// of its general code, so normalising one must leave it alone.
+#[test]
+fn the_synonym_table_names_no_specific_language() {
+    for (from, to) in ISO639_B_TO_T {
+        assert!(!is_specific_language(from) && !is_specific_language(to));
+        assert_eq!(iso639_b_to_t(to), None, "{to} is the end of its chain");
+    }
+    for (code, general) in SPECIFIC_LANGUAGES {
+        assert!(is_specific_language(code) && is_specific_language(&code.to_uppercase()));
+        assert!(!is_specific_language(general));
+        assert_eq!(iso639_b_to_t(code), None);
+        assert!(same_language(code, general) && !same_code(code, general));
+        for (other, _) in SPECIFIC_LANGUAGES {
+            assert_eq!(same_language(code, other), code == other, "{code}, {other}");
+        }
+    }
+}

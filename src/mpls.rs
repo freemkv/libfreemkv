@@ -12,6 +12,10 @@ use crate::error::{Error, Result};
 // reaches it only with 262 streams in every item, where real items list a few dozen.
 const MAX_STN_ENTRIES: usize = 262_144;
 
+// The highest PID an elementary stream can have: PIDs are 13 bits and 0x1FFF is the null packet.
+// Entries above it are dropped, which bounds the streams of one playlist.
+const MAX_STREAM_PID: u16 = 0x1FFE;
+
 /// Parsed MPLS playlist.
 #[derive(Debug)]
 pub(crate) struct Playlist {
@@ -150,6 +154,7 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
     let mut item_stns: Vec<(usize, u32, Vec<StreamEntry>)> = Vec::new();
     let mut stn_entries = 0usize;
     let mut stn_full = false;
+    let mut impossible_pids = 0usize;
     let mut pos = 10;
     let mut truncated = false;
     let mut dropped = false;
@@ -202,8 +207,11 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
         // stream-less STN table ending exactly at the item boundary is still read.
         if item.len() >= stn_offset + 16 && !stn_full {
             let dur = out_time.saturating_sub(in_time);
-            let parsed = parse_stn_table(item, stn_offset);
+            let mut parsed = parse_stn_table(item, stn_offset);
             stn_entries += parsed.len();
+            let listed = parsed.len();
+            parsed.retain(|e| e.pid <= MAX_STREAM_PID);
+            impossible_pids += listed - parsed.len();
             if stn_entries > MAX_STN_ENTRIES {
                 tracing::warn!(
                     target: "freemkv::mpls",
@@ -228,6 +236,13 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
         pos += 2 + item_length;
     }
 
+    if impossible_pids > 0 {
+        tracing::warn!(
+            target: "freemkv::mpls",
+            dropped = impossible_pids,
+            "stream entries naming a PID above 0x1FFE are dropped"
+        );
+    }
     let (streams, stream_items, primary_play_item) = merge_play_item_stns(item_stns);
 
     if truncated {

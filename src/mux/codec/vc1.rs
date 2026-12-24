@@ -286,8 +286,8 @@ impl CodecParser for Vc1Parser {
             return Vec::new();
         }
 
-        // MKV block timecodes are PRESENTATION timestamps; use PTS, not DTS —
-        // DTS presents B-frames in decode order (judder, broken seeking).
+        // A frame carries its PRESENTATION timestamp whatever the output: a muxer that writes
+        // decode timestamps (MKV's V_MS/VFW/FOURCC, M2TS, mpg) derives them from it.
         // Fall back to DTS only if PTS is absent.
         let explicit_pts = pes.pts.or(pes.dts).map(pts_to_ns);
         let dts = pes.pts.and(pes.dts).map(pts_to_ns);

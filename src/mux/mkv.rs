@@ -939,7 +939,7 @@ struct ChannelTally {
     largest: u8,
     /// The stretch under way: its count and length in frames.
     run: Option<(u8, u32)>,
-    /// Frames in long enough stretches, per count (with its latest LFE count).
+    /// Frames in long enough stretches, per layout.
     frames: Vec<(Layout, u64)>,
 }
 
@@ -966,27 +966,30 @@ impl ChannelTally {
     }
 
     fn credit(frames: &mut Vec<(Layout, u64)>, layout: Layout, n: u64) {
-        match frames.iter_mut().find(|((c, _), _)| *c == layout.0) {
-            Some((known, total)) => {
-                *known = layout;
-                *total += n;
-            }
+        match frames.iter_mut().find(|(known, _)| *known == layout) {
+            Some((_, total)) => *total += n,
             None => frames.push((layout, n)),
         }
     }
 
-    /// The main content's layout. `core` holds the frames whose extension states no total,
-    /// so only their core's count is known: it counts like any other, unless a larger count
-    /// was read on the track, which shows it to be a part.
+    /// The main content's layout: its count, then the layout most frames of that count have.
+    /// `core` holds the frames whose extension states no total, so only their core's count is
+    /// known: it counts like any other, unless a larger count was read on the track, which
+    /// shows it to be a part. Known limit: a plain 5.1 DTS bumper is such a larger count, so
+    /// a stereo DTS-HD feature that states no total is declared as 5.1.
     fn main_content(&self, core: &ChannelTally) -> Option<Layout> {
         let mut frames = self.frames.clone();
         for &(layout, n) in core.frames.iter().filter(|f| f.0.0 >= self.largest) {
             Self::credit(&mut frames, layout, n);
         }
+        let of_count = |channels: u8| -> u64 {
+            let same = frames.iter().filter(|((c, _), _)| *c == channels);
+            same.map(|(_, n)| n).sum()
+        };
         frames
-            .into_iter()
-            .max_by_key(|&((channels, _), n)| (n, channels))
-            .map(|(layout, _)| layout)
+            .iter()
+            .max_by_key(|&&((channels, _), n)| (of_count(channels), channels, n))
+            .map(|&(layout, _)| layout)
             .or(self.first)
             .or(core.first)
     }
@@ -2387,7 +2390,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         if claimed > 0 && actual != claimed {
             tracing::warn!(
                 target: "mux",
-                "audio track {track}: IFO claimed {claimed} channels but the stored bitstream carries {actual}; trusting the bitstream",
+                "audio track {track}: declared with {claimed} channels but the stored bitstream carries {actual}; trusting the bitstream",
             );
         }
         if let Some(at) = name_layout

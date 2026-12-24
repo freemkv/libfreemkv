@@ -1,7 +1,7 @@
 use super::{
-    K_MAX_CDB_SIZE, MacScsiTransport, OPEN, ReopenTarget, SHIM_CANCELLED, ShimDriveInfo,
+    K_MAX_CDB_SIZE, MacScsiTransport, OPEN, ReopenTarget, SHIM_CANCELLED, SeenDrive, ShimDriveInfo,
     bsd_name_of, cancel_byte, cstr_to_str, device_path_for_selector, disc_presence,
-    drive_info_from_shim, find_reopen_selector, map_shim_open_error, shim_open_exclusive,
+    drive_info_from_shim, drive_serial, map_shim_open_error, seen_drive, shim_open_exclusive,
     shim_open_quick,
 };
 use crate::error::Error;
@@ -724,55 +724,40 @@ fn shim_selftest_service_delivery_failure_classifies_as_transport_failure() {
     }
 }
 
+// A registry entry names one drive for as long as the system runs; a BSD name goes to the next
+// disc mounted, so it is no place to look for a drive again.
 #[test]
-fn find_reopen_selector_matches_reenumerated_drive_uniquely_and_refuses_ambiguity() {
-    let target = ReopenTarget {
-        selector: "ioreg:1001".into(),
-        vendor: "VENDOR".into(),
-        model: "BD-RW TEST-A".into(),
-        firmware: "1.02".into(),
+fn only_a_registry_entry_is_a_drive_s_place() {
+    let listed = |path: &str| {
+        seen_drive(&crate::scsi::DriveInfo {
+            path: path.into(),
+            display_name: "disk4".into(),
+            vendor: "VENDOR".into(),
+            model: "BD-RW TEST-A".into(),
+            firmware: "1.02".into(),
+        })
     };
-    let drive = |id: &str, model: &str| crate::scsi::DriveInfo {
-        path: id.into(),
-        display_name: id.into(),
-        vendor: "VENDOR".into(),
-        model: model.into(),
-        firmware: "1.02".into(),
-    };
+    let by_entry = listed("ioreg:1001");
+    assert_eq!(by_entry.node, "ioreg:1001");
+    assert_eq!(by_entry.place, "ioreg:1001");
+    assert_eq!(by_entry.model, "BD-RW TEST-A");
+    let by_name = listed("/dev/disk4");
+    assert_eq!(by_name.node, "disk4");
+    assert_eq!(by_name.place, "");
+}
 
-    // Exact selector still present -> keep it when identity matches, refuse if another drive took it.
-    assert_eq!(
-        find_reopen_selector(&target, &[drive("ioreg:1001", "BD-RW TEST-A")]),
-        Some("ioreg:1001".into())
-    );
-    assert_eq!(
-        find_reopen_selector(&target, &[drive("ioreg:1001", "BD-RW TEST-B")]),
-        None
-    );
-    // USB re-enumeration assigned a new registry ID -> uniquely matched by identity.
-    assert_eq!(
-        find_reopen_selector(
-            &target,
-            &[
-                drive("ioreg:2001", "BD-RW TEST-A"),
-                drive("ioreg:2002", "BD-RW TEST-B"),
-            ]
-        ),
-        Some("ioreg:2001".into())
-    );
-    // Two identical drives present after old ID vanished -> refuse rather than hijack.
-    assert_eq!(
-        find_reopen_selector(
-            &target,
-            &[
-                drive("ioreg:3001", "BD-RW TEST-A"),
-                drive("ioreg:3002", "BD-RW TEST-A"),
-            ]
-        ),
-        None
-    );
-    // Drive disappeared completely -> None.
-    assert_eq!(find_reopen_selector(&target, &[]), None);
+// Asking for the serial number of what is no drive is answered with none.
+#[test]
+fn a_selector_that_names_no_drive_has_no_serial() {
+    for selector in [
+        "ioreg:0",
+        "ioreg:18446744073709551615",
+        "disk4",
+        "",
+        "ioreg:x",
+    ] {
+        assert_eq!(drive_serial(selector), "", "{selector:?}");
+    }
 }
 
 // ── Reopen after a fault ───────────────────────────────────────────────────
@@ -787,12 +772,17 @@ fn reopenable_transport() -> MacScsiTransport {
     assert_eq!(unsafe { shim_selftest_install_fake_device() }, 0);
     MacScsiTransport {
         last_progress: None,
-        reopen_target: Some(ReopenTarget {
-            selector: "freemkv-no-such-device".into(),
-            vendor: "FREEMKV".into(),
-            model: "NO SUCH DRIVE".into(),
-            firmware: "0".into(),
-        }),
+        reopen_target: Some(ReopenTarget::new(
+            SeenDrive {
+                node: "ioreg:18446744073709551615".into(),
+                place: "ioreg:18446744073709551615".into(),
+                vendor: "FREEMKV".into(),
+                model: "NO SUCH DRIVE".into(),
+                firmware: "0".into(),
+                serial: String::new(),
+            },
+            &[],
+        )),
         handle_dead: false,
         reopen_exhausted: false,
     }

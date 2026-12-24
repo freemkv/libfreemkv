@@ -249,9 +249,9 @@ pub(crate) fn merge_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
 }
 
 /// Reads through `inner` on each content file's AACS unit grid: a read touching a span
-/// is widened to whole units of that span (sweep batches, `write_image` batches and
-/// patch's single-sector reads are not unit multiples). A unit whose head lies outside
-/// its span fails loud.
+/// is widened to whole units of that span. Sweep batches and patch's single-sector reads
+/// are not unit multiples; `write_image` batches are, but sit on LBA 0's grid, which a file
+/// need not share. A unit whose head lies outside its span fails loud.
 pub struct UnitAligned<S> {
     inner: S,
     spans: Vec<UnitSpan>,

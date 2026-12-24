@@ -179,14 +179,10 @@ lsusb
 Verify the drive appears in the USB device list. If it does not show up, the drive is not visible to the host at all -- check cables, power, and USB port.
 
 ```bash
-ls /dev/sg*
+ls -l /dev/sg* /dev/sr*
 ```
 
-On Linux, optical drives appear as `/dev/sg*` devices (the SCSI Generic interface). freemkv uses `/dev/sg*`, not `/dev/sr*`. If `lsusb` shows the device but no `/dev/sg*` entry exists, the `sg` kernel module may not be loaded:
-
-```bash
-sudo modprobe sg
-```
+On Linux, an optical drive has a block device, `/dev/sr*`, and, while the `sg` kernel module is loaded, a SCSI Generic device, `/dev/sg*`. freemkv uses the `/dev/sg*` device when there is one and `/dev/sr*` otherwise, so a missing `sg` module does not hide a drive. If `lsusb` shows the drive but it has neither device, the kernel did not attach it: see the kernel messages below.
 
 ### Check Kernel Messages
 
@@ -203,7 +199,7 @@ Look for:
 
 ### Permission Issues
 
-On most Linux distributions, `/dev/sg*` devices are owned by `root:disk` or `root:cdrom` with restricted permissions. Running freemkv as an unprivileged user will fail with permission errors.
+On most Linux distributions, `/dev/sg*` and `/dev/sr*` devices are owned by `root:disk` or `root:cdrom` with restricted permissions. Running freemkv as an unprivileged user will fail with permission errors.
 
 Options:
 
@@ -225,6 +221,7 @@ Options:
 
   ```
   SUBSYSTEM=="scsi_generic", ATTRS{type}=="5", MODE="0666"
+  SUBSYSTEM=="block", KERNEL=="sr[0-9]*", MODE="0666"
   ```
 
   Then reload udev rules:
@@ -307,7 +304,7 @@ When something goes wrong during a rip, gather this information before filing an
 3. **Connection type:** USB (with bridge chipset if known) or direct SATA.
 4. **Operating system and kernel:** `uname -a`.
 5. **Kernel messages during the failure:** `dmesg | tail -50` immediately after the crash.
-6. **SCSI device:** which `/dev/sg*` the drive was on, and whether it changed after the failure.
+6. **SCSI device:** which `/dev/sg*` or `/dev/sr*` the drive was on, and whether it changed after the failure.
 7. **The disc:** title, format (BD/DVD/UHD), condition.
 
 Include all of the above in bug reports. SCSI transport errors that resolve with the `US_FL_IGNORE_RESIDUE` quirk or by switching to direct SATA are bridge firmware bugs, not freemkv bugs.

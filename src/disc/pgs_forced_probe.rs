@@ -13,6 +13,7 @@ use crate::mux::codec::pgs::{ForcedTracker, PgsParser};
 use crate::mux::ts::TsDemuxer;
 use crate::sector::SectorSource;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use crate::consts::SECTOR_BYTES;
 // Read the clip in ~2 MiB chunks: a whole number of AACS aligned units (3 sectors / 6144 B;
@@ -186,6 +187,90 @@ impl CachedEvidence {
 // still de-dupe.
 pub(crate) type ForcedProbeCache = HashMap<(u32, u32, u16), CachedEvidence>;
 
+// Most entries the cache holds, about 40 MB: a disc needs its clips' extents times their PGS
+// tracks, a crafted one could ask for half a billion. Past it an extent is read again.
+const MAX_CACHED_EVIDENCE: usize = 1 << 20;
+
+// Memoise what a read of one extent showed about one track, never replacing a richer memo with
+// a thinner one: facts merge monotonically, and the larger coverage is the conservative claim.
+fn memoise(
+    cache: &mut ForcedProbeCache,
+    key: (u32, u32, u16),
+    fresh: CachedEvidence,
+    max_entries: usize,
+) {
+    use std::collections::hash_map::Entry;
+    let full = cache.len() >= max_entries;
+    match cache.entry(key) {
+        Entry::Occupied(mut known) => {
+            let prev = known.get_mut();
+            prev.evidence.observed |= fresh.evidence.observed;
+            prev.evidence.non_forced |= fresh.evidence.non_forced;
+            prev.evidence.forced_seen |= fresh.evidence.forced_seen;
+            // MAX, not sum: the two reads overlap on the same extent, so adding them would
+            // count the same display sets twice and inflate the count the demotion shape test
+            // reads.
+            prev.evidence.displays = prev.evidence.displays.max(fresh.evidence.displays);
+            prev.evidence.sampled &= fresh.evidence.sampled;
+            prev.covered = prev.covered.max(fresh.covered);
+        }
+        Entry::Vacant(slot) if !full => {
+            slot.insert(fresh);
+        }
+        Entry::Vacant(_) => {}
+    }
+}
+
+// Tracks an extent must be read for. Extents that need the same ones share the list: a crafted
+// title can have thousands of each.
+type ProbeWork = Vec<(crate::disc::Extent, Rc<[u16]>)>;
+
+// Split a title's evidence into what the cache already knows, merged into `evidence`, and the
+// tracks each extent must still be read for. `wanted` is the coverage a run would give an
+// extent of that many sectors. `None` once stopped: the list may have millions of entries.
+fn plan_probe(
+    extents: &[crate::disc::Extent],
+    pg_pids: &[u16],
+    wanted: impl Fn(u32) -> u32,
+    cache: &ForcedProbeCache,
+    evidence: &mut HashMap<u16, TrackEvidence>,
+    halt: Option<&crate::halt::Halt>,
+) -> Option<ProbeWork> {
+    let mut todo: ProbeWork = Vec::new();
+    let mut fresh: Vec<u16> = Vec::new();
+    for ext in extents {
+        if halt.is_some_and(|h| h.is_cancelled()) {
+            return None;
+        }
+        let wanted = wanted(ext.sector_count);
+        fresh.clear();
+        for &pid in pg_pids {
+            match cache.get(&(ext.start_lba, ext.sector_count, pid)) {
+                // The entry covers at least as much of the extent as this run
+                // meant to, or settles the track outright.
+                Some(hit) if hit.answers(wanted) => {
+                    if let Some(slot) = evidence.get_mut(&pid) {
+                        slot.merge(hit.evidence);
+                    }
+                }
+                // No entry, or one whose coverage doesn't support this run's claim —
+                // includes a PGS PID a previous playlist didn't declare, so it's
+                // genuinely probed.
+                _ => fresh.push(pid),
+            }
+        }
+        if fresh.is_empty() {
+            continue;
+        }
+        let pids = match todo.last() {
+            Some((_, last)) if **last == fresh[..] => Rc::clone(last),
+            _ => Rc::from(&fresh[..]),
+        };
+        todo.push((*ext, pids));
+    }
+    Some(todo)
+}
+
 // Why the read loop stopped — decides whether observations may be applied as an authoritative
 // verdict: "not forced" is positive evidence (sound however the loop stopped); "forced" is an
 // absence claim.
@@ -276,29 +361,13 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
     // Per extent, the tracks whose evidence must be READ because the cache has
     // nothing usable for them. A track already answered by the cache is not
     // demuxed again from that extent, so its evidence is counted exactly once.
-    let mut todo: Vec<(crate::disc::Extent, Vec<u16>)> = Vec::new();
-    for ext in &title.extents {
-        let wanted = planned_coverage(ext.sector_count, share(ext.sector_count));
-        let mut fresh: Vec<u16> = Vec::new();
-        for &pid in &pg_pids {
-            match cache.get(&(ext.start_lba, ext.sector_count, pid)) {
-                // The entry covers at least as much of the extent as this run
-                // meant to, or settles the track outright.
-                Some(hit) if hit.answers(wanted) => {
-                    if let Some(slot) = evidence.get_mut(&pid) {
-                        slot.merge(hit.evidence);
-                    }
-                }
-                // No entry, or one whose coverage doesn't support this run's claim —
-                // includes a PGS PID a previous playlist didn't declare, so it's
-                // genuinely probed.
-                _ => fresh.push(pid),
-            }
-        }
-        if !fresh.is_empty() {
-            todo.push((*ext, fresh));
-        }
-    }
+    let wanted = |sector_count: u32| planned_coverage(sector_count, share(sector_count));
+    let Some(todo) = plan_probe(&title.extents, &pg_pids, wanted, cache, &mut evidence, halt)
+    else {
+        // Stopped part way: as after a cut-short read, only "not forced" may be said.
+        apply_verdicts(title, &verdicts(&evidence, false));
+        return;
+    };
 
     // Compose what is known so far for one track: the evidence carried in from
     // other extents / the cache, plus what THIS extent's trackers have seen.
@@ -527,24 +596,8 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
                     evidence: ev,
                     covered,
                 };
-                // Never replace a richer memo with a thinner one (a re-read under a
-                // smaller share would downgrade it): facts merge monotonically, and
-                // the coverage claimed is the larger of the two, which is conservative.
-                cache
-                    .entry((ext.start_lba, ext.sector_count, pid))
-                    .and_modify(|prev| {
-                        prev.evidence.observed |= fresh.evidence.observed;
-                        prev.evidence.non_forced |= fresh.evidence.non_forced;
-                        prev.evidence.forced_seen |= fresh.evidence.forced_seen;
-                        // MAX, not sum: the two reads overlap on the same extent,
-                        // so adding them would count the same display sets twice
-                        // and inflate the count the demotion shape test reads.
-                        prev.evidence.displays =
-                            prev.evidence.displays.max(fresh.evidence.displays);
-                        prev.evidence.sampled &= fresh.evidence.sampled;
-                        prev.covered = prev.covered.max(fresh.covered);
-                    })
-                    .or_insert(fresh);
+                let key = (ext.start_lba, ext.sector_count, pid);
+                memoise(cache, key, fresh, MAX_CACHED_EVIDENCE);
             }
         }
         if let Some(reason) = cut_short {

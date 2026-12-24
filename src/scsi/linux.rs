@@ -3,18 +3,22 @@
 //! `execute()` is one syscall: `ioctl(fd, SG_IO, &hdr)` blocks until the
 //! kernel completes the command (success, error, or its own timeout). No
 //! userspace abort or SG_SCSI_RESET: the kernel mid-layer runs its own error
-//! ladder. On a transport-level failure the fd is closed and reopened (on
-//! detached threads, see `fd_handoff`), so the fd is NOT stable across one.
+//! ladder. On a transport-level failure the fd is replaced (on detached threads, see
+//! `fd_handoff`), so it is NOT stable across one. The device may be gone for seconds and
+//! return under another number: `reopen` decides which drive is the same one.
 
 use super::fd_handoff::{
     AtomicBool, AtomicI32, DropUnlock, await_recovered_fd, claim_for_teardown, drop_unlock_fd,
     drop_unlock_plan, publish_recovered_fd, release_recovery_slot, reserve_recovery_slot,
     take_recovered_fd,
 };
+use super::reopen::{ReopenTarget, SeenDrive, reopen_budget, reopen_within};
 use super::{DataDirection, ScsiResult, ScsiTransport};
 use crate::error::{Error, Result};
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 const SG_IO: u32 = 0x2285;
 const SG_DXFER_NONE: i32 = -1;
@@ -39,10 +43,10 @@ const ALLOW: u8 = 0b00;
 const PREVENT: u8 = 0b01;
 
 /// Cap on detached fd-recovery threads outstanding at once (process-wide).
-/// A sustained bridge wedge would otherwise spawn 2 threads per failed ioctl
+/// A sustained bridge wedge would otherwise spawn a thread per failed ioctl
 /// with no bound; past the cap, recovery runs inline instead of spawning.
 const MAX_RECOVERY_THREADS: usize = 8;
-static RECOVERY_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static RECOVERY_THREADS: AtomicUsize = AtomicUsize::new(0);
 
 #[repr(C)]
 #[allow(non_camel_case_types)]
@@ -78,11 +82,128 @@ const _: () = assert!(std::mem::size_of::<sg_io_hdr>() == 88);
 #[cfg(target_pointer_width = "32")]
 const _: () = assert!(std::mem::size_of::<sg_io_hdr>() == 64);
 
+/// Where the kernel describes its devices.
+const SYSFS: &str = "/sys";
+
+// An ioctl(SG_IO) errno that says the handle's device is gone or was reset: a USB drive that
+// resets often fails the ioctl itself instead of reporting a host_status.
+fn device_is_gone(errno: i32) -> bool {
+    matches!(errno, libc::ENODEV | libc::ENXIO | libc::EIO)
+}
+
+// A device number, and whether it is a block device's.
+type DeviceNo = (bool, libc::dev_t);
+
+// The device an open handle is on.
+fn device_of(fd: i32) -> Option<DeviceNo> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fstat only writes `st`, which outlives the call.
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return None;
+    }
+    match st.st_mode & libc::S_IFMT {
+        libc::S_IFCHR => Some((false, st.st_rdev)),
+        libc::S_IFBLK => Some((true, st.st_rdev)),
+        _ => None,
+    }
+}
+
+// The device a node names now, found out without opening it.
+fn device_at(path: &Path) -> Option<DeviceNo> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let meta = std::fs::metadata(path).ok()?;
+    let kind = meta.file_type();
+    (kind.is_char_device() || kind.is_block_device()).then(|| (kind.is_block_device(), meta.rdev()))
+}
+
+// The drive sysfs has behind a device number. By number, not by node name: a container can
+// map a node under any name.
+fn drive_behind((block, dev): DeviceNo, sys: &Path) -> Option<SeenDrive> {
+    let class = if block { "block" } else { "char" };
+    let number = format!("{}:{}", libc::major(dev), libc::minor(dev));
+    let node = std::fs::canonicalize(sys.join("dev").join(class).join(number)).ok()?;
+    seen_drive(node.file_name()?.to_str()?, &node.join("device"))
+}
+
+// The optical drives sysfs lists now. Without sysfs none: a bare node says nothing about the
+// drive behind it, and a bridge that just faulted is not sent an INQUIRY.
+fn present_drives(sys: &Path) -> Vec<SeenDrive> {
+    let class = sys.join("class");
+    let (names, from_sysfs) = enumerate_sg_names(&class, Path::new("/dev"));
+    if !from_sysfs {
+        return Vec::new();
+    }
+    names
+        .iter()
+        .filter_map(|name| {
+            let kind = if name.starts_with("sr") {
+                "block"
+            } else {
+                "scsi_generic"
+            };
+            seen_drive(name, &class.join(kind).join(name).join("device"))
+        })
+        .collect()
+}
+
+// What sysfs says of the SCSI device directory `device` behind the node `name`: the kernel's
+// own INQUIRY answers from when it found the drive.
+fn seen_drive(name: &str, device: &Path) -> Option<SeenDrive> {
+    let device = std::fs::canonicalize(device).ok()?;
+    let read = |field: &str| sysfs_text(&device.join(field));
+    Some(SeenDrive {
+        node: name.to_string(),
+        place: port_of(&device).unwrap_or_default(),
+        vendor: read("vendor"),
+        model: read("model"),
+        firmware: read("rev"),
+        serial: serial_of(&device),
+    })
+}
+
+fn sysfs_text(file: &Path) -> String {
+    std::fs::read_to_string(file)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+// The port a SCSI device hangs on: its sysfs path up to the host adapter (for USB, the bus
+// port), then channel:target:lun. The hostN between them is a number the kernel reuses.
+fn port_of(device: &Path) -> Option<String> {
+    let is_host = |part: &str| {
+        part.strip_prefix("host")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let path = device.to_str()?;
+    let parts: Vec<&str> = path.split('/').collect();
+    let host = parts.iter().position(|part| is_host(part))?;
+    let (_, address) = parts.last()?.split_once(':')?;
+    Some(format!("{}/{address}", parts[..host].join("/")))
+}
+
+// The drive's serial number: its own (VPD page 80h as the kernel read it: a 4-byte header,
+// then text), else that of the USB device it is or sits behind, never of a hub above it.
+fn serial_of(device: &Path) -> String {
+    let page = std::fs::read(device.join("vpd_pg80")).unwrap_or_default();
+    let own = String::from_utf8_lossy(page.get(4..).unwrap_or_default())
+        .trim_matches(|c: char| c == '\0' || c.is_whitespace())
+        .to_string();
+    if !own.is_empty() {
+        return own;
+    }
+    device
+        .ancestors()
+        .find(|dir| dir.join("idVendor").exists())
+        .map(|usb| sysfs_text(&usb.join("serial")))
+        .unwrap_or_default()
+}
+
 pub struct SgIoTransport {
     // Private: execute()/Drop close whatever these hold, so safe code outside
     // must never be able to plant a descriptor it does not own (I/O safety).
     fd: i32,
-    device_path: std::path::PathBuf,
+    /// Where the drive is and what tells it from any other.
+    whereabouts: Arc<Mutex<Whereabouts>>,
     /// Single-slot mailbox a background recovery thread publishes a freshly
     /// opened fd into. Drained by `execute()`, or claimed by `Drop` if the
     /// transport dies first. The protocol — and the memory ordering that makes
@@ -98,9 +219,116 @@ pub struct SgIoTransport {
     /// nothing will ever drain the slot again.
     dead: Arc<AtomicBool>,
     /// Reopen threads still running; the next command waits on them, not ENODEV.
-    reopen_pending: Arc<std::sync::atomic::AtomicUsize>,
+    reopen_pending: Arc<AtomicUsize>,
+    /// The wait for a faulted drive ran out; until it is back, a command tries only once.
+    reopen_spent: bool,
     /// The last command's sense-key specific progress indication (§2.11).
     last_progress: Option<u16>,
+}
+
+/// The node the handle was opened by, and the drive behind it.
+struct Whereabouts {
+    path: PathBuf,
+    target: ReopenTarget,
+}
+
+/// What a reopen thread needs of the transport it works for.
+#[derive(Clone)]
+struct Reopener {
+    whereabouts: Arc<Mutex<Whereabouts>>,
+    slot: Arc<AtomicI32>,
+    dead: Arc<AtomicBool>,
+    pending: Arc<AtomicUsize>,
+}
+
+impl Reopener {
+    // One attempt. `faulted` is the handle a fault just ended, which this closes; without it
+    // the device was found gone before, and the drive is looked for.
+    fn run(self, faulted: Option<i32>) {
+        let reopened = match faulted {
+            Some(old) => self.reopen_same_device(old),
+            None => self.reopen_found_drive(),
+        };
+        // Hand the fd to the transport. Comes back to us only if nobody there will ever close
+        // it: another recovery thread won the slot, or Drop already tore the transport down.
+        if let Some(fd) = reopened
+            && let Some(orphan) = publish_recovered_fd(&self.slot, &self.dead, fd)
+        {
+            unsafe { libc::close(orphan) };
+        }
+        // After the publish: a waiter that sees zero re-checks the slot.
+        self.pending.fetch_sub(1, Ordering::AcqRel);
+        // Last, as closing a wedged handle can block.
+        if let Some(old) = faulted {
+            unsafe { libc::close(old) };
+        }
+    }
+
+    // The node again, while `old` still holds its device: the kernel gives a device number to
+    // another drive only once every handle on the old one is closed, so what opens here under
+    // the same number is the same drive. Once that one is gone the open fails (ENODEV).
+    fn reopen_same_device(&self, old: i32) -> Option<i32> {
+        let path = whereabouts(&self.whereabouts).path.clone();
+        let fd = SgIoTransport::reopen_fd(&path);
+        if fd < 0 {
+            return None;
+        }
+        if device_of(fd).is_some() && device_of(fd) == device_of(old) {
+            return Some(fd);
+        }
+        tracing::warn!(
+            target: "freemkv::scsi",
+            device = %path.display(),
+            "the node now is another device; not reopening it"
+        );
+        unsafe { libc::close(fd) };
+        None
+    }
+
+    // The drive, wherever sysfs now has it. Checked once more on the open handle, which holds
+    // the device number: between the listing and the open it could go to another drive.
+    fn reopen_found_drive(&self) -> Option<i32> {
+        let sys = Path::new(SYSFS);
+        let present = present_drives(sys);
+        let (drive, old_path) = {
+            let mut w = whereabouts(&self.whereabouts);
+            (w.target.find(&present)?, w.path.clone())
+        };
+        let is_it = |device: Option<DeviceNo>| {
+            device.and_then(|d| drive_behind(d, sys)).as_ref() == Some(&drive)
+        };
+        // In a container the node can have another name than the kernel's: the old path first.
+        for path in [old_path.clone(), Path::new("/dev").join(&drive.node)] {
+            if !is_it(device_at(&path)) {
+                continue;
+            }
+            let fd = SgIoTransport::open_fd(&path);
+            if fd < 0 {
+                continue;
+            }
+            if !is_it(device_of(fd)) {
+                unsafe { libc::close(fd) };
+                continue;
+            }
+            reserve_sg_buffer(fd);
+            tracing::info!(
+                target: "freemkv::scsi",
+                old = %old_path.display(),
+                new = %path.display(),
+                "drive reopened after a transport fault"
+            );
+            let mut w = whereabouts(&self.whereabouts);
+            w.path = path;
+            w.target.moved_to(drive);
+            return Some(fd);
+        }
+        None
+    }
+}
+
+// Never held while a device is opened, so a wedged reopen cannot block a command here.
+fn whereabouts(shared: &Mutex<Whereabouts>) -> MutexGuard<'_, Whereabouts> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl SgIoTransport {
@@ -111,7 +339,6 @@ impl SgIoTransport {
         if let Some(halt) = halt {
             halt.check()?;
         }
-        let t0 = std::time::Instant::now();
         // Check if a background recovery has produced a new fd.
         if let Some(recovered) = take_recovered_fd(&self.fd_recovery) {
             // Close the old fd if it's still valid.
@@ -119,37 +346,59 @@ impl SgIoTransport {
                 unsafe { libc::close(self.fd) };
             }
             self.fd = recovered;
-        } else if self.fd < 0 {
-            // A transport fault reopens on a thread: wait for it (up to this
-            // command's timeout) rather than fail the next command as an unplug.
-            let budget = std::time::Duration::from_millis(u64::from(super::effective_timeout_ms(
-                timeout_ms,
-            )));
-            match await_recovered_fd(&self.fd_recovery, &self.reopen_pending, budget, halt)? {
-                Some(recovered) => self.fd = recovered,
-                None => {
-                    tracing::warn!(
-                        target: "freemkv::scsi",
-                        device = %self.device_path.display(),
-                        waited_ms = t0.elapsed().as_millis() as u64,
-                        "no device handle after a transport fault; the reopen did not complete"
-                    );
-                    return Err(Error::DeviceNotFound {
-                        path: self.device_path.display().to_string(),
-                    });
-                }
-            }
         }
-
+        if self.fd >= 0 {
+            return Ok(());
+        }
+        let t0 = std::time::Instant::now();
+        let mut spent = self.reopen_spent;
+        let budget = reopen_budget(timeout_ms);
+        let found = reopen_within(budget, &mut spent, halt, |limit| {
+            self.try_reopen(limit, halt)
+        })?;
+        self.reopen_spent = spent && found.is_none();
+        let Some(fd) = found else {
+            let path = whereabouts(&self.whereabouts).path.display().to_string();
+            tracing::warn!(
+                target: "freemkv::scsi",
+                device = %path,
+                waited_ms = t0.elapsed().as_millis() as u64,
+                "no device handle after a transport fault; the drive was not found again"
+            );
+            return Err(Error::DeviceNotFound { path });
+        };
+        self.fd = fd;
         Ok(())
+    }
+
+    // One attempt at a new handle, for up to `limit`: the reopen still running, else a new one.
+    fn try_reopen(&self, limit: Duration, halt: Option<&crate::halt::Halt>) -> Result<Option<i32>> {
+        if self.reopen_pending.load(Ordering::Acquire) == 0 {
+            if let Some(fd) = take_recovered_fd(&self.fd_recovery) {
+                return Ok(Some(fd));
+            }
+            self.start_reopen(None);
+        }
+        await_recovered_fd(&self.fd_recovery, &self.reopen_pending, limit, halt)
+    }
+
+    // Records what tells this drive from the others present, while all of them are.
+    fn remember_drive(&self, sys: &Path) {
+        if let Some(drive) = device_of(self.fd).and_then(|d| drive_behind(d, sys)) {
+            let target = ReopenTarget::new(drive, &present_drives(sys));
+            whereabouts(&self.whereabouts).target = target;
+        }
     }
 
     /// Open a SCSI device for use.
     pub fn open(device: &Path) -> Result<Self> {
-        Self::open_with_errno(device).map_err(|(e, _)| e)
+        let transport = Self::open_with_errno(device).map_err(|(e, _)| e)?;
+        transport.remember_drive(Path::new(SYSFS));
+        Ok(transport)
     }
 
-    // `open`, also handing back the failed open(2)'s errno.
+    // `open`, also handing back the failed open(2)'s errno. Such a transport does not know its
+    // drive: after a fault it is reopened only while the device never went away.
     fn open_with_errno(device: &Path) -> std::result::Result<Self, (Error, Option<i32>)> {
         let device = Self::resolve_to_sg(device);
         let fd = Self::open_fd(&device);
@@ -160,12 +409,16 @@ impl SgIoTransport {
         reserve_sg_buffer(fd);
         Ok(SgIoTransport {
             fd,
-            device_path: device,
+            whereabouts: Arc::new(Mutex::new(Whereabouts {
+                path: device,
+                target: ReopenTarget::default(),
+            })),
             fd_recovery: Arc::new(AtomicI32::new(super::fd_handoff::EMPTY)),
             prevent_held: false,
             allow_transport_failed: false,
             dead: Arc::new(AtomicBool::new(false)),
-            reopen_pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            reopen_pending: Arc::new(AtomicUsize::new(0)),
+            reopen_spent: false,
             last_progress: None,
         })
     }
@@ -196,67 +449,36 @@ impl SgIoTransport {
         fd
     }
 
-    // Close the dead/detached fd and reopen in the background (with inline fallback
-    // if the recovery-thread cap is reached or spawning fails).
+    // Give the faulted fd up and reopen its device in the background, if it is still there.
     fn schedule_reopen(&mut self) {
-        let old_fd = self.fd;
-        self.fd = -1;
-        let path = self.device_path.clone();
-        let recovery = self.fd_recovery.clone();
-        let dead = self.dead.clone();
+        let old = std::mem::replace(&mut self.fd, -1);
+        self.reopen_spent = false;
+        self.start_reopen((old >= 0).then_some(old));
+    }
 
-        // Cap outstanding recovery threads (past MAX a sustained wedge spawns
-        // unbounded threads); the atomic reservation lives in `fd_handoff`. A
-        // failed spawn (resource limit) gives the slot back and works inline.
-        let closed_async = reserve_recovery_slot(&RECOVERY_THREADS, MAX_RECOVERY_THREADS) && {
+    // Run one reopen attempt on a detached thread, as open(2) and close(2) on a wedged device
+    // can block. Past the cap (a sustained wedge would spawn without bound), or when the spawn
+    // fails (a resource limit), it runs inline.
+    fn start_reopen(&self, faulted: Option<i32>) {
+        let job = Reopener {
+            whereabouts: self.whereabouts.clone(),
+            slot: self.fd_recovery.clone(),
+            dead: self.dead.clone(),
+            pending: self.reopen_pending.clone(),
+        };
+        job.pending.fetch_add(1, Ordering::AcqRel);
+        if reserve_recovery_slot(&RECOVERY_THREADS, MAX_RECOVERY_THREADS) {
+            let on_thread = job.clone();
             let spawned = std::thread::Builder::new().spawn(move || {
-                if old_fd >= 0 {
-                    unsafe { libc::close(old_fd) };
-                }
+                on_thread.run(faulted);
                 release_recovery_slot(&RECOVERY_THREADS);
             });
-            if spawned.is_err() {
-                release_recovery_slot(&RECOVERY_THREADS);
+            if spawned.is_ok() {
+                return;
             }
-            spawned.is_ok()
-        };
-        if !closed_async && old_fd >= 0 {
-            unsafe { libc::close(old_fd) };
+            release_recovery_slot(&RECOVERY_THREADS);
         }
-
-        let reopened_async = reserve_recovery_slot(&RECOVERY_THREADS, MAX_RECOVERY_THREADS) && {
-            let thread_path = path.clone();
-            let pending = self.reopen_pending.clone();
-            pending.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            let thread_pending = pending.clone();
-            let spawned = std::thread::Builder::new().spawn(move || {
-                let new_fd = Self::reopen_fd(&thread_path);
-                if new_fd >= 0 {
-                    // Hand the fd to the transport. Comes back to us only if
-                    // nobody there will ever close it: another recovery thread
-                    // won the slot, or Drop already tore the transport down.
-                    if let Some(orphan) = publish_recovered_fd(&recovery, &dead, new_fd) {
-                        unsafe { libc::close(orphan) };
-                    }
-                }
-                // After the publish: a waiter that sees zero re-checks the slot.
-                thread_pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                release_recovery_slot(&RECOVERY_THREADS);
-            });
-            if spawned.is_err() {
-                pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                release_recovery_slot(&RECOVERY_THREADS);
-            }
-            spawned.is_ok()
-        };
-        if !reopened_async {
-            // Over the cap or no thread: reopen inline (blocking this call
-            // briefly); a failure leaves fd < 0 (DeviceNotFound from then on).
-            let new_fd = Self::reopen_fd(&path);
-            if new_fd >= 0 {
-                self.fd = new_fd;
-            }
-        }
+        job.run(faulted);
     }
 
     // Map errno from a failed open(): EACCES -> DevicePermission, ENOENT/ENXIO/
@@ -524,10 +746,8 @@ impl ScsiTransport for SgIoTransport {
                 exec_elapsed_ms,
                 "ioctl(SG_IO) returned <0"
             );
-            // A USB drive reset/re-enumeration often fails ioctl(SG_IO) directly with
-            // ENODEV/ENXIO/EIO rather than returning 0 with host_status != 0. Close the
-            // detached fd and schedule reopen so subsequent commands can recover cleanly.
-            if matches!(raw_errno, libc::ENODEV | libc::ENXIO | libc::EIO) {
+            // Give the detached handle up, so that later commands can find the drive again.
+            if device_is_gone(raw_errno) {
                 if removal == Some(ALLOW) {
                     self.allow_transport_failed = true;
                 }
@@ -845,6 +1065,10 @@ pub(crate) fn pread_uncached(fd: i32, buf: &mut [u8], offset: i64) -> isize {
 #[cfg(test)]
 #[path = "linux_recovery_device_tests.rs"]
 mod recovery_device_tests;
+
+#[cfg(test)]
+#[path = "linux_drive_identity_tests.rs"]
+mod drive_identity_tests;
 
 // ── CDB guard wiring ───────────────────────────────────────────────────────
 #[cfg(test)]

@@ -7,6 +7,7 @@
 //! Drive enumeration and the media-presence probe use the IOKit registry directly and never
 //! take exclusive access.
 
+use super::reopen::{ReopenTarget, SeenDrive, reopen_budget, reopen_within};
 use super::{DataDirection, ScsiResult, ScsiTransport};
 use crate::error::{Error, Result};
 use crate::halt::Halt;
@@ -57,12 +58,6 @@ const SHIM_CANCELLED: i32 = -6;
 const K_SCSI_SERVICE_RESPONSE_TASK_COMPLETE: u8 = 2;
 const K_SCSI_SERVICE_RESPONSE_LINK_COMMAND_COMPLETE: u8 = 3;
 
-// Bounded wait for a USB optical drive to re-enumerate after a transport fault
-// (bus/port reset) before giving up on reopen. Sliced via Halt::wait so Stop
-// cancels within WAIT_SLICE (20 ms).
-const REOPEN_BUDGET: Duration = Duration::from_secs(8);
-const REOPEN_POLL_INTERVAL: Duration = Duration::from_millis(250);
-
 unsafe extern "C" {
     fn shim_open_exclusive(bsd_name: *const u8, cancel: *const u8) -> i32;
     fn shim_open_quick(bsd_name: *const u8) -> i32;
@@ -83,6 +78,7 @@ unsafe extern "C" {
     ) -> i32;
     fn shim_list_drives(out: *mut ShimDriveInfo, max_entries: i32) -> i32;
     fn shim_media_present(bsd_name: *const u8) -> i32;
+    fn shim_drive_serial(selector: *const u8, out: *mut u8, out_len: usize) -> i32;
 }
 
 // Strip the /dev/ (or raw-device /dev/r) prefix off a device path,
@@ -129,77 +125,51 @@ fn map_shim_open_error(rc: i32, path: String, kr: u32) -> Error {
     }
 }
 
-/// Drive identity captured at open time so a USB re-enumeration (which assigns
-/// a fresh IOKit registry ID) can be uniquely matched during reopen-after-fault.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ReopenTarget {
-    selector: String,
-    vendor: String,
-    model: String,
-    firmware: String,
+// The drives present, as the reopen after a fault compares them.
+fn seen_drives(drives: &[super::DriveInfo]) -> Vec<SeenDrive> {
+    drives.iter().map(seen_drive).collect()
 }
 
+fn seen_drive(d: &super::DriveInfo) -> SeenDrive {
+    let node = bsd_name_of(Path::new(&d.path)).unwrap_or(&d.path);
+    SeenDrive {
+        // A registry entry is never reused; a `diskN` name goes to the next disc mounted.
+        place: if node.starts_with("ioreg:") {
+            node.to_string()
+        } else {
+            String::new()
+        },
+        node: node.to_string(),
+        vendor: d.vendor.clone(),
+        model: d.model.clone(),
+        firmware: d.firmware.clone(),
+        serial: drive_serial(node),
+    }
+}
+
+// The USB serial number of the drive behind an `ioreg:` selector; empty when it has none.
+fn drive_serial(selector: &str) -> String {
+    let mut selector = selector.as_bytes().to_vec();
+    selector.push(0);
+    let mut serial = [0u8; 128];
+    // SAFETY: `selector` is NUL-terminated and the shim writes at most `serial.len()` bytes,
+    // both only during the call.
+    unsafe { shim_drive_serial(selector.as_ptr(), serial.as_mut_ptr(), serial.len()) };
+    cstr_to_str(&serial).trim().to_string()
+}
+
+// What tells the drive `selector` names from the others present. A drive the listing does not
+// show leaves nothing to find it by again.
 fn capture_reopen_target(selector: &str) -> ReopenTarget {
     let drives = list_drives();
-    let matched = drives.iter().find(|d| {
-        d.path == selector
-            || d.display_name == selector
-            || bsd_name_of(Path::new(&d.path)).ok() == Some(selector)
-    });
-    match matched {
-        Some(d) => ReopenTarget {
-            selector: bsd_name_of(Path::new(&d.path))
-                .unwrap_or(selector)
-                .to_string(),
-            vendor: d.vendor.clone(),
-            model: d.model.clone(),
-            firmware: d.firmware.clone(),
-        },
-        None => ReopenTarget {
-            selector: selector.to_string(),
-            vendor: String::new(),
-            model: String::new(),
-            firmware: String::new(),
-        },
-    }
-}
-
-/// Pick the selector to reopen after a transport fault.
-///
-/// Prefers the exact original selector if still present; otherwise requires a
-/// unique `(vendor, model, firmware)` match across enumerated optical drives
-/// so we never hijack a second identical drive.
-fn find_reopen_selector(target: &ReopenTarget, drives: &[super::DriveInfo]) -> Option<String> {
-    let has_identity = !target.vendor.is_empty() || !target.model.is_empty();
-    let identity_matches = |d: &super::DriveInfo| {
-        d.vendor == target.vendor && d.model == target.model && d.firmware == target.firmware
-    };
-    if let Some(exact) = drives.iter().find(|d| {
-        (bsd_name_of(Path::new(&d.path)).ok() == Some(target.selector.as_str())
-            || d.path == target.selector
-            || d.display_name == target.selector)
-            && (!has_identity || identity_matches(d))
-    }) {
-        return Some(
-            bsd_name_of(Path::new(&exact.path))
-                .unwrap_or(&exact.path)
-                .to_string(),
-        );
-    }
-    if !has_identity {
-        return None;
-    }
-    let mut matches = drives.iter().filter(|d| identity_matches(d));
-    let first = matches.next()?;
-    if matches.next().is_some() {
-        // Ambiguous: multiple drives share the same vendor/model/firmware.
-        return None;
-    }
-    Some(
-        bsd_name_of(Path::new(&first.path))
-            .unwrap_or(&first.path)
-            .to_string(),
-    )
+    let present = seen_drives(&drives);
+    drives
+        .iter()
+        .zip(&present)
+        .find(|(d, seen)| d.path == selector || d.display_name == selector || seen.node == selector)
+        .map_or_else(ReopenTarget::default, |(_, seen)| {
+            ReopenTarget::new(seen.clone(), &present)
+        })
 }
 
 fn delivery_status_name(task_status: u8) -> &'static str {
@@ -281,14 +251,13 @@ impl MacScsiTransport {
         if let Some(h) = halt {
             h.check()?;
         }
-        let Some(target) = self.reopen_target.as_ref() else {
+        let Some(target) = self.reopen_target.as_mut() else {
             return Ok(false);
         };
-        let drives = list_drives();
-        let Some(selector) = find_reopen_selector(target, &drives) else {
+        let Some(drive) = target.find(&seen_drives(&list_drives())) else {
             return Ok(false);
         };
-        let mut sel_c = selector.as_bytes().to_vec();
+        let mut sel_c = drive.node.as_bytes().to_vec();
         sel_c.push(0);
         let rc = match halt {
             Some(h) => unsafe { shim_open_exclusive(sel_c.as_ptr(), cancel_byte(h)) },
@@ -298,18 +267,15 @@ impl MacScsiTransport {
             return Err(Error::Halted);
         }
         if rc == 0 {
-            let old_selector = target.selector.clone();
-            if let Some(t) = self.reopen_target.as_mut() {
-                t.selector = selector.clone();
-            }
-            self.handle_dead = false;
-            self.reopen_exhausted = false;
             tracing::info!(
                 target: "freemkv::scsi::macos",
-                old_selector = %old_selector,
-                new_selector = %selector,
+                old_selector = target.node(),
+                new_selector = %drive.node,
                 "macOS drive reopened after transport fault"
             );
+            target.moved_to(drive);
+            self.handle_dead = false;
+            self.reopen_exhausted = false;
             return Ok(true);
         }
         Ok(false)
@@ -324,37 +290,27 @@ impl MacScsiTransport {
         }
         // Teardown/raw callers (no token) try once without waiting. An already-exhausted wait
         // is not repeated either: one attempt, which a Stop still ends.
-        let Some(halt) = halt.filter(|_| !self.reopen_exhausted) else {
-            let _ = self.try_reopen_once(halt)?;
-            return Ok(());
-        };
-        let started = Instant::now();
-        let deadline = started + budget;
-        tracing::warn!(
-            target: "freemkv::scsi::macos",
-            budget_ms = budget.as_millis() as u64,
-            "macOS transport fault: waiting for drive re-enumeration to reopen"
-        );
-        loop {
-            if self.try_reopen_once(Some(halt))? {
-                tracing::info!(
-                    target: "freemkv::scsi::macos",
-                    elapsed_ms = started.elapsed().as_millis() as u64,
-                    "macOS drive recovery succeeded"
-                );
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                self.reopen_exhausted = true;
-                tracing::warn!(
-                    target: "freemkv::scsi::macos",
-                    elapsed_ms = started.elapsed().as_millis() as u64,
-                    "macOS drive did not reappear within reopen budget"
-                );
-                return Ok(());
-            }
-            halt.wait(REOPEN_POLL_INTERVAL)?;
+        if halt.is_some() && !self.reopen_exhausted {
+            tracing::warn!(
+                target: "freemkv::scsi::macos",
+                budget_ms = budget.as_millis() as u64,
+                "macOS transport fault: waiting for drive re-enumeration to reopen"
+            );
         }
+        let started = Instant::now();
+        let mut spent = self.reopen_exhausted;
+        let found = reopen_within(budget, &mut spent, halt, |_| {
+            Ok(self.try_reopen_once(halt)?.then_some(()))
+        })?;
+        if spent && !self.reopen_exhausted && found.is_none() {
+            tracing::warn!(
+                target: "freemkv::scsi::macos",
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "macOS drive did not reappear within reopen budget"
+            );
+        }
+        self.reopen_exhausted = spent && found.is_none();
+        Ok(())
     }
 }
 
@@ -370,10 +326,7 @@ impl ScsiTransport for MacScsiTransport {
         if let Some(h) = halt {
             h.check()?;
         }
-        let budget = REOPEN_BUDGET.min(Duration::from_millis(u64::from(
-            super::effective_timeout_ms(timeout_ms),
-        )));
-        self.recover_with_budget(budget, halt)
+        self.recover_with_budget(reopen_budget(timeout_ms), halt)
     }
 
     fn last_sense_progress(&self) -> Option<u16> {

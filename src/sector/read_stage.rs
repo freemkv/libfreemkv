@@ -491,8 +491,8 @@ mod live_tests;
 /// Content reads are issued in multiples of the AACS aligned unit (3 sectors) so the
 /// decrypt step always sees whole units.
 pub(crate) const AACS_UNIT_SECTORS: u32 = crate::aacs::content::ALIGNED_UNIT_SECTORS;
-/// Read batch in sectors for content streaming (a throughput knob, not a
-/// correctness one). A multiple of 3 so AACS units stay whole.
+/// Read batch in sectors for content streaming and whole-disc copies (a throughput knob,
+/// not a correctness one). A multiple of 3 so AACS units stay whole.
 pub(crate) const READ_BATCH_SECTORS: u32 = 1536; // 3 MiB, multiple of 3
 /// Bounded per-extent retries on a read that fails before a recorded hole.
 pub(crate) const READ_RETRIES: u32 = 3;

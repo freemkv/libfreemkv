@@ -27,7 +27,7 @@ const NO_NEXT_ILVU: u32 = 0x7FFF_FFFF;
 
 // An interleaved cell's own units, following each unit's nav pack, clipped to the cell (at most
 // one read per cell sector, `halt` polled before each). `Ok(None)` when a pack does not read
-// whole or parse, which leaves the caller the cell's range; a Stop is `Err(Halted)`.
+// whole or parse, which leaves the caller the cell's range; `Err` for a Stop or a dead bus.
 fn interleaved_units(
     reader: &mut dyn SectorSource,
     vob_start: u32,
@@ -46,7 +46,8 @@ fn interleaved_units(
         };
         match reader.read_sectors(lba, 1, &mut buf, false) {
             Ok(n) if n >= buf.len() => {}
-            Err(Error::Halted) => return Err(Error::Halted),
+            // Not a damaged chain: the cell's whole range would add another program's units.
+            Err(e) if crate::keys::evidence::fatal_read_of(reader, &e) => return Err(e),
             Ok(_) | Err(_) => return Ok(None),
         }
         let is_nav = buf[..4] == [0, 0, 1, 0xBA]

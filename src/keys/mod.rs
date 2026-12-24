@@ -16,7 +16,7 @@
 //! readable unit is never withheld; one that no held key opens is a loud stop.
 
 mod arrival;
-mod evidence;
+pub(crate) mod evidence;
 mod fmts;
 #[cfg(doctest)]
 mod public_api_cannot_decrypt_aacs;

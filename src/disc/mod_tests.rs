@@ -1245,7 +1245,7 @@ fn detect_format_from_mkb_generation() {
         lay_dir(&mut disc, &root);
         let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
         assert_eq!(
-            Disc::detect_disc_format(&mut disc, &udf, &[]),
+            Disc::detect_disc_format(&mut disc, &udf, &[]).expect("format"),
             expected,
             "MKB type {raw:#010x}"
         );
@@ -1274,7 +1274,7 @@ fn detect_format_hddvd_from_tree() {
     lay_dir(&mut disc, &root);
     let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
     assert_eq!(
-        Disc::detect_disc_format(&mut disc, &udf, &[]),
+        Disc::detect_disc_format(&mut disc, &udf, &[]).expect("format"),
         DiscFormat::HdDvd
     );
 }
@@ -4613,18 +4613,18 @@ fn mkb_less_bdmv_disc_is_promoted_to_uhd_by_resolution_and_clamped_up_otherwise(
 
     let uhd = [title_with_video(Codec::Hevc, Resolution::R2160p)];
     assert_eq!(
-        Disc::detect_disc_format(&mut disc, &udf, &uhd),
+        Disc::detect_disc_format(&mut disc, &udf, &uhd).expect("format"),
         DiscFormat::Uhd,
         "a 2160p BDMV disc with no MKB is a UHD"
     );
     let hd = [title_with_video(Codec::H264, Resolution::R1080p)];
     assert_eq!(
-        Disc::detect_disc_format(&mut disc, &udf, &hd),
+        Disc::detect_disc_format(&mut disc, &udf, &hd).expect("format"),
         DiscFormat::BluRay
     );
     let sd = [title_with_video(Codec::Mpeg2, Resolution::R480i)];
     assert_eq!(
-        Disc::detect_disc_format(&mut disc, &udf, &sd),
+        Disc::detect_disc_format(&mut disc, &udf, &sd).expect("format"),
         DiscFormat::BluRay,
         "an SD title on a BDMV disc must never downgrade the disc to DVD"
     );
@@ -6012,7 +6012,7 @@ fn detect_disc_format_falls_back_to_the_duplicate_mkb() {
     lay_dir(&mut disc, &root);
     let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
     assert_eq!(
-        Disc::detect_disc_format(&mut disc, &udf, &[]),
+        Disc::detect_disc_format(&mut disc, &udf, &[]).expect("format"),
         DiscFormat::Uhd
     );
 }

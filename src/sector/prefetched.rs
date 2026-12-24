@@ -36,14 +36,17 @@ pub type Batch = std::result::Result<Vec<u8>, std::io::Error>;
 ///
 /// Its [`SectorSource::read_sectors`] is a compatibility path that copies each batch into the
 /// caller's buffer; [`into_channels`](Self::into_channels) hands batches over without a copy.
+///
+/// Over an image a batch may be decrypted after `read_sectors` returned it, so a source between
+/// the decrypting reader and this one must not look at, copy or change the bytes.
 pub struct PrefetchedSectorSource {
     rx: Receiver<Batch>,
     /// Recycle channel — consumer returns drained buffers here; the
     /// producer re-fills them in place. Lets the producer/consumer
-    /// reuse a fixed pool of `PREFETCH_CHANNEL_DEPTH+1` buffers
-    /// instead of `Vec::new()`-ing one per batch (musl mallocng
-    /// cross-thread alloc/free was the dominant cost in the demux
-    /// thread before this).
+    /// reuse a pool of `PREFETCH_CHANNEL_DEPTH+1` buffers, and one
+    /// more once a batch defers its decrypt, instead of
+    /// `Vec::new()`-ing one per batch (musl mallocng cross-thread
+    /// alloc/free was the dominant cost in the demux thread before).
     recycle_tx: Sender<Vec<u8>>,
     /// The producer (a Drive holder for a disc or image, §2.5): joined on drop.
     producer: Option<Producer>,

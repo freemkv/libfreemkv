@@ -67,7 +67,7 @@ output.finish()?;
 ```
 
 To open a specific device instead of the first drive, use `Drive::open(Path::new("/dev/sg4"))`.
-`Drive::probe_disc()` probes the disc surface for the best read speeds.
+Read-speed calibration is part of `Drive::init()`; `Drive::probe_disc()` does nothing and is kept for existing callers.
 
 ### Multi-pass recovery rip
 

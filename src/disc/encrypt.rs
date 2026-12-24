@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::error::{Error, Result};
+use crate::keys::evidence::fatal_read_of;
 use crate::sector::SectorSource;
 use crate::udf;
 
@@ -128,14 +129,15 @@ pub(crate) fn handshake_class_error(e: &Error) -> Option<Error> {
 }
 
 // `Some(true)` for an `INDX0300` index.bdmv, `Some(false)` for another INDX version, `None`
-// when there is no readable index (HD DVD, damage). `Err` only for a Stop.
+// when there is no readable index (HD DVD, damage). `Err` for a Stop or a dead bus, which say
+// nothing about the index.
 pub(super) fn index_is_uhd(
     udf_fs: &udf::UdfFs,
     reader: &mut dyn SectorSource,
 ) -> Result<Option<bool>> {
     let index = match udf_fs.read_file_prefix(reader, "/BDMV/index.bdmv", 8) {
         Ok(index) => index,
-        Err(Error::Halted) => return Err(Error::Halted),
+        Err(e) if fatal_read_of(reader, &e) => return Err(e),
         Err(_) => return Ok(None),
     };
     let version = index.get(..8).and_then(|v| v.strip_prefix(b"INDX"));
@@ -143,20 +145,37 @@ pub(super) fn index_is_uhd(
 }
 
 // Positive UHD evidence independent of the cert: index.bdmv version "0300"
-// (BD-ROM Part 3) or an AACS2 MKB. Unknown is `false`; `Err` only for a Stop.
+// (BD-ROM Part 3) or an AACS2 MKB. Unknown is `false`; `Err` for a Stop or a dead bus.
 fn disc_is_uhd(udf_fs: &udf::UdfFs, reader: &mut dyn SectorSource) -> Result<bool> {
     use crate::aacs::mkb::{AacsVersion, mkb_type};
     if index_is_uhd(udf_fs, reader)? == Some(true) {
         return Ok(true);
     }
-    let mkb = match udf_fs.read_file_prefix(reader, crate::aacs::PATH_MKB_RO, 64) {
+    let paths = crate::aacs::role_paths(udf_fs, crate::aacs::AacsRole::Mkb);
+    let mkb = match crate::aacs::read_first(&paths, |p| udf_fs.read_file_prefix(reader, p, 64)) {
         Ok(mkb) => mkb,
-        Err(Error::Halted) => return Err(Error::Halted),
+        Err(e) if fatal_read_of(reader, &e) => return Err(e),
         Err(_) => return Ok(false),
     };
     Ok(mkb_type(&mkb)
         .map(|t| t.generation())
         .is_some_and(|g| matches!(g, AacsVersion::V20 | AacsVersion::V21)))
+}
+
+// The `Unit_Key_RO.inf` stride version through the shared resolver: cert, then MKB type, then
+// index.bdmv. The index is read only when the first two leave the answer open, so a fault
+// under it never ends a scan that does not need it.
+pub(super) fn stride_version(
+    udf_fs: &udf::UdfFs,
+    reader: &mut dyn SectorSource,
+    cert_major: Option<u8>,
+    mkb: &[u8],
+) -> Result<u8> {
+    let with = |index| crate::aacs::mkb::resolve_aacs_version(cert_major, mkb, index).major();
+    if with(Some(true)) == with(Some(false)) {
+        return Ok(with(None));
+    }
+    Ok(with(index_is_uhd(udf_fs, reader)?))
 }
 
 /// A disc's AACS files, read before any AACS command is sent to the drive.
@@ -180,7 +199,9 @@ pub(super) enum CaptureFrom {
     Live,
 }
 
-// Reads the AACS key files (plain READs, no AACS command). `Err` only for a Stop.
+// Reads the AACS key files (plain READs, no AACS command). `Err` for a Stop or a dead bus only:
+// what a dead bus hides would be taken for a missing file, and the scan would name the wrong
+// bus encryption, key stride or MKB and look complete.
 pub(super) fn capture(
     reader: &mut dyn SectorSource,
     udf_fs: &udf::UdfFs,
@@ -188,11 +209,11 @@ pub(super) fn capture(
 ) -> Result<AacsCapture> {
     use crate::aacs;
     let live = from != CaptureFrom::Image;
-    let mut uk_ro = aacs::read_first(&aacs::role_paths(udf_fs, aacs::AacsRole::UnitKey), |p| {
+    let read = aacs::read_first(&aacs::role_paths(udf_fs, aacs::AacsRole::UnitKey), |p| {
         udf_fs.read_file(reader, p)
     });
-    match (&uk_ro, from) {
-        (Err(Error::Halted), _) => return Err(Error::Halted),
+    let uk_ro = match (read, from) {
+        (Err(e), _) if fatal_read_of(reader, &e) => return Err(e),
         (Err(e), CaptureFrom::Live) => {
             tracing::warn!(
                 target: "freemkv::scan",
@@ -200,16 +221,16 @@ pub(super) fn capture(
                 error_code = e.code(),
                 "Unit_Key_RO.inf unreadable; scanning on, titles needing keys will not be keyed."
             );
-            uk_ro = Err(Error::AacsKeyFileUnreadable);
+            Err(Error::AacsKeyFileUnreadable)
         }
-        _ => {}
-    }
+        (read, _) => read,
+    };
     let cc_raw = match aacs::read_first(
         &aacs::role_paths(udf_fs, aacs::AacsRole::ContentCert),
         |p| udf_fs.read_file(reader, p),
     ) {
         Ok(raw) => Some(raw),
-        Err(Error::Halted) => return Err(Error::Halted),
+        Err(e) if fatal_read_of(reader, &e) => return Err(e),
         Err(Error::AacsNoKeys) => None,
         Err(e) => {
             tracing::warn!(
@@ -230,7 +251,7 @@ pub(super) fn capture(
     // The bounded MKB reader, not `read_file` (the ~128 MiB padded MKB would fail).
     let mkb = match Disc::read_mkb_content(reader, udf_fs) {
         Ok(m) => m,
-        Err(Error::Halted) => return Err(Error::Halted),
+        Err(e) if fatal_read_of(reader, &e) => return Err(e),
         Err(e) => {
             tracing::info!(
                 target: "freemkv::disc",
@@ -241,12 +262,8 @@ pub(super) fn capture(
             Vec::new()
         }
     };
-    // Stride version through the shared resolver (cert, then MKB type, then index.bdmv),
-    // the same one `read_aacs_version` uses.
-    let index = index_is_uhd(udf_fs, reader)?;
-    let version =
-        aacs::mkb::resolve_aacs_version(cc.as_ref().map(|c| c.version.major()), &mkb, index)
-            .major();
+    let cert_major = cc.as_ref().map(|c| c.version.major());
+    let version = stride_version(udf_fs, reader, cert_major, &mkb)?;
     Ok(AacsCapture {
         uk_ro,
         cert_bee: cc.map(|c| c.bus_encryption),

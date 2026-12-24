@@ -15,10 +15,11 @@ use crate::io::block_sink::{BlockSink, Finish, IsoSink};
 use crate::sector::SectorSource;
 use std::path::Path;
 
-/// Sectors per read/write batch. 3 MiB — large enough that per-call overhead disappears
-/// against a file-backed source, and a whole number of 3-sector AACS units, so a stream file
-/// on LBA 0's unit grid reads in place, with no unit read twice across a batch boundary.
-const BATCH_SECTORS: u32 = 1536;
+/// Sectors per read/write batch, the batch every whole-disc read uses: `UnitAligned` sizes the
+/// scratch it keeps for it. 3 MiB is large enough that per-call overhead disappears against a
+/// file-backed source, and a whole number of 3-sector AACS units, so a stream file on LBA 0's
+/// unit grid reads in place, with no unit read twice across a batch boundary.
+const BATCH_SECTORS: u32 = crate::sector::read_stage::READ_BATCH_SECTORS;
 
 /// Write `total_sectors` sectors from `reader` to `dest`.
 ///

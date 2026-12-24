@@ -112,23 +112,28 @@ pub(crate) fn role_paths(udf: &crate::udf::UdfFs, role: AacsRole) -> Vec<String>
 
 /// Walk an AACS role's candidate paths, returning the first that reads.
 ///
-/// AACS ships a `/AACS/DUPLICATE/` copy of every managed file so a bad primary
-/// read can fall through to the backup. A missing candidate (`UdfNotFound`) and a
-/// failed read (`DiscRead`) are both retriable: the walk moves on rather than
-/// aborting. After all candidates are tried, a remembered `DiscRead` propagates
-/// (more informative than `AacsNoKeys`); if every candidate was merely absent, the
-/// result is `AacsNoKeys`. Any other error is a hard failure (parse, corruption)
-/// and propagates immediately.
+/// AACS ships a `/AACS/DUPLICATE/` copy of every managed file so a bad primary read can
+/// fall through to the backup. A missing candidate, a failed read (`DiscRead`) and one
+/// failure of the bus (a timed-out command, after which the drive is usually back) move on
+/// to the next. A second bus failure is a dead bus and is returned at once, as is any other
+/// error, a Stop and a source that is gone included. With no candidate left, the last failed
+/// read is returned, or `AacsNoKeys` when every candidate was merely absent.
 pub(crate) fn read_first<S, F>(candidates: &[S], mut read: F) -> crate::error::Result<Vec<u8>>
 where
     S: AsRef<str>,
     F: FnMut(&str) -> crate::error::Result<Vec<u8>>,
 {
     let mut deferred: Option<crate::error::Error> = None;
+    let mut bus_failed = false;
     for path in candidates {
         match read(path.as_ref()) {
             Ok(buf) => return Ok(buf),
             Err(crate::error::Error::UdfNotFound { .. }) => continue,
+            Err(e) if e.is_scsi_transport_failure() && !bus_failed => {
+                bus_failed = true;
+                deferred = Some(e);
+            }
+            Err(e) if e.is_scsi_transport_failure() => return Err(e),
             Err(e @ crate::error::Error::DiscRead { .. }) => {
                 deferred = Some(e);
                 continue;

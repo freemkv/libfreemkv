@@ -802,7 +802,7 @@ fn truehd_channels_scan_finds_major_sync() {
     let mut data = vec![0xAA, 0xBB];
     data.extend_from_slice(&0xF872_6FBAu32.to_be_bytes());
     data.extend_from_slice(&0x0000_001Fu32.to_be_bytes());
-    assert_eq!(truehd_channels_from_stream(&data), Some(8));
+    assert_eq!(channels_in(&data), Some(8));
 }
 
 // --- truehd_channels: per-bit mask channel counts (MLP channel table) ---
@@ -866,7 +866,12 @@ fn truehd_channels_none_when_both_fields_zero() {
     assert_eq!(truehd_channels(1 << 20), None);
 }
 
-// --- truehd_channels_from_stream: major-sync variant bit + scan ---
+// --- truehd_sync_info_from_stream: major-sync variant bit + scan ---
+
+// The channel count of the first major sync in `data`, as the MKV writer reads it.
+fn channels_in(data: &[u8]) -> Option<u8> {
+    truehd_sync_info_from_stream(data).and_then(|s| truehd_channels(s.format_info))
+}
 
 #[test]
 fn channels_from_stream_rejects_mlp_sync_0xfb() {
@@ -877,7 +882,7 @@ fn channels_from_stream_rejects_mlp_sync_0xfb() {
     data.extend_from_slice(&0xF872_6FBBu32.to_be_bytes());
     data.extend_from_slice(&0x0000_001Fu32.to_be_bytes());
     assert_eq!(
-        truehd_channels_from_stream(&data),
+        channels_in(&data),
         None,
         "an MLP (0xBB) major sync must not be decoded as TrueHD format_info"
     );
@@ -885,7 +890,7 @@ fn channels_from_stream_rejects_mlp_sync_0xfb() {
     let mut data = vec![0x00];
     data.extend_from_slice(&0xF872_6FBAu32.to_be_bytes());
     data.extend_from_slice(&0x0000_001Fu32.to_be_bytes());
-    assert_eq!(truehd_channels_from_stream(&data), Some(8));
+    assert_eq!(channels_in(&data), Some(8));
 }
 
 #[test]
@@ -915,7 +920,7 @@ fn mlp_sync_0xfb_yields_no_sample_rate_or_atmos() {
 fn channels_from_stream_none_without_major_sync() {
     // No major sync anywhere → None, no panic, scan terminates.
     let data = vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
-    assert_eq!(truehd_channels_from_stream(&data), None);
+    assert_eq!(channels_in(&data), None);
 }
 
 #[test]
@@ -923,7 +928,7 @@ fn channels_from_stream_too_short_for_format_info() {
     // Sync present but fewer than 8 bytes total → the `p + 8 <= len` guard
     // prevents reading format_info out of bounds → None.
     let data = 0xF872_6FBAu32.to_be_bytes().to_vec(); // 4 bytes only
-    assert_eq!(truehd_channels_from_stream(&data), None);
+    assert_eq!(channels_in(&data), None);
 }
 
 #[test]
@@ -933,7 +938,7 @@ fn channels_from_stream_unaligned_sync() {
     let mut data = vec![0xAA, 0xBB, 0xCC];
     data.extend_from_slice(&0xF872_6FBAu32.to_be_bytes());
     data.extend_from_slice(&(0x1Fu32).to_be_bytes());
-    assert_eq!(truehd_channels_from_stream(&data), Some(8));
+    assert_eq!(channels_in(&data), Some(8));
 }
 
 // --- AU length field: 12-bit mask, partial AU, is_major_sync keyframe ---
