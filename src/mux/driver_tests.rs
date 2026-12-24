@@ -393,6 +393,57 @@ fn truehd_labels_complete_from_the_stream_for_every_sink() {
     }
 }
 
+// A playlist that opens with a stereo bumper: the label is made from the first major sync, so
+// the finished file states the feature's layout in Channels and in the track name.
+#[test]
+fn a_truehd_track_name_describes_the_feature_not_the_bumper() {
+    use crate::disc::{AudioChannels, AudioStream, Codec, LabelPurpose, SampleRate, Stream};
+    let au = |format_info: u32| {
+        let mut au = vec![0u8; 32];
+        au[4..8].copy_from_slice(&0xF872_6FBAu32.to_be_bytes());
+        au[8..12].copy_from_slice(&format_info.to_be_bytes());
+        au
+    };
+    let mut s = FakeStream::new(0);
+    s.info.streams = vec![Stream::Audio(AudioStream {
+        pid: 0x1100,
+        codec: Codec::TrueHd,
+        channels: AudioChannels::Surround51,
+        language: "eng".into(),
+        sample_rate: SampleRate::S48,
+        secondary: false,
+        purpose: LabelPurpose::Normal,
+        label: crate::labels::generate_audio_label(
+            &Codec::TrueHd,
+            &AudioChannels::Surround51,
+            false,
+        ),
+    })];
+    for i in 0..80 {
+        s.frames.push_back(PesFrame {
+            discard_padding_ns: 0,
+            track: 0,
+            pts: i * 10_000_000,
+            keyframe: true,
+            data: au(if i < 20 { 1 << 15 } else { 0x1F }),
+            duration_ns: None,
+            source: None,
+            coding: None,
+        });
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("o.mkv");
+    let url = format!("mkv://{}", out.display());
+    drive_mux(Box::new(s), &url, &Ctx::default(), None, None).expect("muxes cleanly");
+    let file = std::fs::File::open(&out).unwrap();
+    let back = crate::mux::mkvstream::MkvStream::open(file).unwrap();
+    let Stream::Audio(a) = &back.info().streams[0] else {
+        panic!("audio")
+    };
+    assert_eq!(a.channels, AudioChannels::Surround71);
+    assert_eq!(a.label, "Dolby TrueHD 7.1");
+}
+
 // A never-syncing TrueHD title with `n` non-sync frames of `size` bytes each.
 fn unsynced_truehd_stream(n: usize, size: usize) -> FakeStream {
     use crate::disc::{AudioChannels, AudioStream, Codec, LabelPurpose, SampleRate, Stream};
