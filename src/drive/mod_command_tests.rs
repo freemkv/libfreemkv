@@ -2524,11 +2524,11 @@ fn assert_reads_as_lost(d: &mut Drive, state: &SharedDrive) {
     assert_eq!(state.lock().unwrap().reads, before, "no READ is sent");
 }
 
-// A reset that a drive on the bus reports took no power from it: the read it answered with the
-// report is sent again, whatever is set up and whatever became of the settings, and the log
-// has one line for them all.
+// A drive that reports a reset without having left the bus is read on, and the log says so once.
+// The read that was answered with the report is sent again, but not where an unlock or a session
+// could be gone: there it fails, and a sweep stops on it.
 #[test]
-fn a_reset_reported_on_the_bus_fails_no_read() {
+fn a_reset_reported_on_the_bus_does_not_end_the_reading() {
     for unlocked in [false, true] {
         for keeps_settings in [false, true] {
             let state = SharedDrive::default();
@@ -2540,7 +2540,12 @@ fn a_reset_reported_on_the_bus_fails_no_read() {
                     drive.reports_recovered &= keeps_settings;
                     drop(drive);
                     let r = read_a_sector(&mut d);
-                    assert!(matches!(r, Ok(2048)), "unlocked {unlocked}: {r:?}");
+                    if unlocked {
+                        assert!(matches!(r, Err(Error::DiscRead { .. })), "{r:?}");
+                    } else {
+                        assert!(matches!(r, Ok(2048)), "{r:?}");
+                    }
+                    assert_eq!(read_a_sector(&mut d).ok(), Some(2048));
                 }
             });
             let warned = events
@@ -2611,7 +2616,8 @@ fn a_drive_that_left_and_kept_its_setup_is_read_on() {
     drop(session(&state, true));
     assert!(state.lock().unwrap().reports_recovered);
     let mut second = session(&state, true);
-    for attentions in [vec![], vec![0x29]] {
+    // The last: its own report of the reset first, then that of a new disc.
+    for attentions in [vec![], vec![0x29], vec![0x28, 0x29]] {
         let mut drive = state.lock().unwrap();
         (drive.returned, drive.attentions) = (true, attentions);
         drop(drive);
