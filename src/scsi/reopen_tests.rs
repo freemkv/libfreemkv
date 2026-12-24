@@ -185,6 +185,10 @@ fn a_drive_that_never_left_is_known_by_its_attachment() {
     assert!(!target.came_back(&found));
     assert_eq!(target.find(&[b]), None);
 
+    // The name alone does not make another drive this one.
+    let mut target = ReopenTarget::new(a.clone(), std::slice::from_ref(&a));
+    assert_eq!(target.find(&[other_model(a.clone())]), None);
+
     let mut target = ReopenTarget::new(a.clone(), &[a]);
     let back = target.find(&[attached("ioreg:3")]).expect("on its port");
     assert!(target.came_back(&back));

@@ -83,6 +83,7 @@ fn a_drive_is_described_from_sysfs() {
     assert_eq!(seen.model, "BD-RE BU40N");
     assert_eq!(seen.firmware, "1.03");
     assert_eq!(seen.serial, "0123456789");
+    assert_ne!(seen.entry, "", "what the kernel calls this attachment");
 }
 
 // A drive back on its port gets new host and node numbers and keeps its place; another port

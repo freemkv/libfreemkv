@@ -1436,3 +1436,31 @@ fn the_scramble_samples_survive_a_timeout_and_end_on_a_dead_bus() {
         "{dead:?}"
     );
 }
+
+// A drive that hangs on a sector is reset for it, and may say so to the next command. The
+// report spoils neither the repeat nor the probe that tells the sector from a dead bus: the
+// scan goes on, on a drive that init set up too.
+#[test]
+fn a_hanging_sector_followed_by_a_reset_report_does_not_end_the_scan() {
+    for init in [false, true] {
+        let reported = AtomicBool::new(true);
+        let mut rig = Rig::new(bd_disc(Some(false)), |t| {
+            t.fail_read = Some(Box::new(move |lba, n, _| {
+                if !reported.swap(true, Ordering::Relaxed) {
+                    return Some(check(6, 0x29, 0, 0x28));
+                }
+                covers(lba, n, &[UK_LBA]).then(|| {
+                    reported.store(false, Ordering::Relaxed);
+                    transport_fault(0x28)
+                })
+            }));
+        });
+        if init {
+            rig.drive.init().expect("init");
+        }
+        let d = Disc::scan(&mut rig.drive, &with_hc()).expect("the scan goes on");
+        assert!(!d.titles.is_empty(), "init {init}");
+        let recorded = d.aacs_error.as_ref().map(|e| e.code());
+        assert_eq!(recorded, Some(KEY_FILE_CODE), "init {init}");
+    }
+}

@@ -182,17 +182,19 @@ fn a_device_that_stayed_is_reopened_after_a_fault() {
     assert!(transport.fd >= 0);
 }
 
-// The first command to a drive that was away and is back is told so, as the drive itself would
-// have; the next one is sent.
+// That a drive was away and is back is said once, before a command is sent; the commands are
+// then sent as ever.
 #[test]
 fn a_drive_that_came_back_says_so_once() {
     let mut transport = SgIoTransport::open(Path::new("/dev/null")).expect("open /dev/null");
     whereabouts(&transport.whereabouts).came_back = true;
-    let r = transport.execute(&TUR, DataDirection::None, &mut [], 5_000);
+    let halt = crate::halt::Halt::new();
+    let r = transport.prepare(5_000, Some(&halt));
     assert!(
         matches!(&r, Err(e) if crate::scsi::reports_reset(e)),
         "{r:?}"
     );
+    assert!(transport.prepare(5_000, Some(&halt)).is_ok());
     // /dev/null refuses SG_IO: an ioctl error proves the command was sent.
     let r = transport.execute(&TUR, DataDirection::None, &mut [], 5_000);
     assert!(matches!(r, Err(Error::IoError { .. })), "{r:?}");

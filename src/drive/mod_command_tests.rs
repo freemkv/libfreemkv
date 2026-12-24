@@ -2414,23 +2414,45 @@ fn set_speed_sends_set_streaming_then_set_cd_speed() {
     );
 }
 
-// ── A drive that was reset ───────────────────────────────────────────────
+// ── A drive that was reset, or left the bus ──────────────────────────────
 
 // What a [`ResettableDrive`] holds.
 #[derive(Default)]
 struct DriveState {
     /// The PER bit of its error-recovery page.
     reports_recovered: bool,
-    /// UNIT ATTENTIONs (29h) still to be answered.
-    attentions: u32,
+    /// UNIT ATTENTIONs still to be answered, by additional sense code.
+    attentions: Vec<u8>,
+    /// It left the bus and was opened again; the transport has not said so yet.
+    returned: bool,
     reads: u32,
 }
 
-// A drive that answers MODE SENSE and MODE SELECT for the error-recovery page and READs, and
-// reports a reset the way SPC-4 has it: the next command is answered 06/29/00 and not run.
+fn attention(opcode: u8, asc: u8) -> Error {
+    Error::ScsiError {
+        opcode,
+        status: 0x02,
+        sense: Some(crate::scsi::ScsiSense {
+            sense_key: crate::scsi::SENSE_KEY_UNIT_ATTENTION,
+            asc,
+            ascq: 0x00,
+        }),
+    }
+}
+
+// A drive that answers MODE SENSE and MODE SELECT for the error-recovery page and READs. A
+// reset it reports as SPC-4 has it: the next command is answered 06/29/00 and not run. That it
+// left the bus its transport reports, before a command is sent.
 struct ResettableDrive(std::sync::Arc<std::sync::Mutex<DriveState>>);
 
 impl ScsiTransport for ResettableDrive {
+    fn prepare(&mut self, _timeout_ms: u32, _halt: Option<&Halt>) -> Result<()> {
+        match std::mem::take(&mut self.0.lock().unwrap().returned) {
+            true => Err(attention(0, 0x29)),
+            false => Ok(()),
+        }
+    }
+
     fn execute(
         &mut self,
         cdb: &[u8],
@@ -2439,17 +2461,8 @@ impl ScsiTransport for ResettableDrive {
         _timeout_ms: u32,
     ) -> Result<ScsiResult> {
         let mut drive = self.0.lock().unwrap();
-        if drive.attentions > 0 {
-            drive.attentions -= 1;
-            return Err(Error::ScsiError {
-                opcode: cdb[0],
-                status: 0x02,
-                sense: Some(crate::scsi::ScsiSense {
-                    sense_key: crate::scsi::SENSE_KEY_UNIT_ATTENTION,
-                    asc: 0x29,
-                    ascq: 0x00,
-                }),
-            });
+        if let Some(asc) = drive.attentions.pop() {
+            return Err(attention(cdb[0], asc));
         }
         // An 8-byte header without block descriptors, then the page: code, length, flags.
         const FLAGS: usize = 10;
@@ -2477,67 +2490,149 @@ impl ScsiTransport for ResettableDrive {
     }
 }
 
-fn resettable() -> (Drive, std::sync::Arc<std::sync::Mutex<DriveState>>) {
-    let state = std::sync::Arc::<std::sync::Mutex<DriveState>>::default();
-    let drive = Drive::from_transport_for_test(Box::new(ResettableDrive(state.clone())));
-    (drive, state)
+type SharedDrive = std::sync::Arc<std::sync::Mutex<DriveState>>;
+
+// A session on `state`'s drive, initialized, with a firmware unlock in force if `unlocked`.
+fn session(state: &SharedDrive, unlocked: bool) -> Drive {
+    let mut d = Drive::from_transport_for_test(Box::new(ResettableDrive(state.clone())));
+    d.init().expect("init");
+    if unlocked {
+        d.set_unlocker_name_for_test("TEST");
+    }
+    assert_eq!(read_a_sector(&mut d).ok(), Some(2048));
+    d
 }
 
 fn read_a_sector(d: &mut Drive) -> Result<usize> {
     d.read(100, 1, &mut [0u8; 2048], false)
 }
 
-// A drive that lost its power lost its unlock, its AACS session and its settings with it. What
-// it then reads could be bus-encrypted, or marginal, and look good: no sector is read until
-// the caller has opened and set the drive up again.
+// The drive was away and lost its power: every setting is back at its default.
+fn lose_power(state: &SharedDrive) {
+    *state.lock().unwrap() = DriveState {
+        returned: true,
+        ..DriveState::default()
+    };
+}
+
+fn assert_reads_as_lost(d: &mut Drive, state: &SharedDrive) {
+    let before = state.lock().unwrap().reads;
+    for _ in 0..3 {
+        let r = read_a_sector(d);
+        assert!(matches!(r, Err(Error::DeviceNotFound { .. })), "{r:?}");
+    }
+    assert_eq!(state.lock().unwrap().reads, before, "no READ is sent");
+}
+
+// A reset that a drive on the bus reports took no power from it: the read it answered with the
+// report is sent again, whatever is set up and whatever became of the settings, and the log
+// has one line for them all.
 #[test]
-fn a_drive_that_lost_its_setup_is_not_read_on() {
-    use crate::sector::bus_removal::BusStage;
-    let set_up: [fn(&mut Drive); 2] = [
-        |d| d.init().expect("init"),
-        |d| d.set_bus_stage(BusStage::from_read_data_key(Some([7; 16]))),
-    ];
-    for set_up in set_up {
-        let (mut d, state) = resettable();
-        set_up(&mut d);
-        assert_eq!(read_a_sector(&mut d).ok(), Some(2048));
-        *state.lock().unwrap() = DriveState {
-            attentions: 1,
-            ..DriveState::default()
-        };
-        for _ in 0..3 {
-            let r = read_a_sector(&mut d);
-            assert!(
-                matches!(&r, Err(e) if e.is_scsi_transport_failure()),
-                "{r:?}"
-            );
+fn a_reset_reported_on_the_bus_fails_no_read() {
+    for unlocked in [false, true] {
+        for keeps_settings in [false, true] {
+            let state = SharedDrive::default();
+            let mut d = session(&state, unlocked);
+            let (_, events) = crate::testlog::capture(|| {
+                for _ in 0..3 {
+                    let mut drive = state.lock().unwrap();
+                    drive.attentions = vec![0x29];
+                    drive.reports_recovered &= keeps_settings;
+                    drop(drive);
+                    let r = read_a_sector(&mut d);
+                    assert!(matches!(r, Ok(2048)), "unlocked {unlocked}: {r:?}");
+                }
+            });
+            let warned = events
+                .iter()
+                .filter(|e| e.level == tracing::Level::WARN)
+                .filter(|e| e.field("phase") == Some("drive_reset"));
+            assert_eq!(warned.count(), 1, "{events:?}");
         }
-        assert_eq!(state.lock().unwrap().reads, 0);
-        // The tray still answers.
-        assert!(d.eject().is_ok());
     }
 }
 
-// The setting `init` gave the drive is still there: the reset took nothing, and the read it
-// was reported to is sent again.
+// Another unit attention is no reset: a disc that may have been changed fails its read.
 #[test]
-fn a_reset_that_left_the_setup_is_read_on() {
-    let (mut d, state) = resettable();
-    d.init().expect("init");
-    assert_eq!(read_a_sector(&mut d).ok(), Some(2048));
-    for attentions in [1, 2] {
-        state.lock().unwrap().attentions = attentions;
-        let r = read_a_sector(&mut d);
-        assert!(matches!(r, Ok(2048)), "{attentions}: {r:?}");
-    }
-}
-
-// A drive nobody set up has nothing to lose: the report fails one read, as before.
-#[test]
-fn a_reset_of_a_drive_without_a_setup_fails_one_read() {
-    let (mut d, state) = resettable();
-    state.lock().unwrap().attentions = 1;
+fn a_changed_disc_still_fails_the_read_it_is_reported_to() {
+    let state = SharedDrive::default();
+    let mut d = session(&state, false);
+    state.lock().unwrap().attentions = vec![0x28];
     let r = read_a_sector(&mut d);
     assert!(matches!(r, Err(Error::DiscRead { .. })), "{r:?}");
     assert_eq!(read_a_sector(&mut d).ok(), Some(2048));
+}
+
+// A drive that left the bus may have lost its power, and with it an unlock or an AACS session.
+// What it then reads could be bus-encrypted and look good, so nothing is read.
+#[test]
+fn a_drive_that_left_and_lost_its_setup_is_not_read_on() {
+    use crate::sector::bus_removal::BusStage;
+    let state = SharedDrive::default();
+    let mut d = session(&state, true);
+    lose_power(&state);
+    assert_reads_as_lost(&mut d, &state);
+    // The tray still answers.
+    assert!(d.eject().is_ok());
+
+    // A host-key session, on a drive init never ran on: nothing proves that it survived.
+    let state = SharedDrive::default();
+    let mut d = Drive::from_transport_for_test(Box::new(ResettableDrive(state.clone())));
+    d.set_bus_stage(BusStage::from_read_data_key(Some([7; 16])));
+    assert_eq!(read_a_sector(&mut d).ok(), Some(2048));
+    // Whichever command the return is reported to.
+    lose_power(&state);
+    assert_eq!(d.drive_status(), DriveStatus::DiscPresent);
+    assert_reads_as_lost(&mut d, &state);
+}
+
+// Without an unlock or a session no sector can come back bus-encrypted: a stock drive, a DVD
+// and a clear disc are read on.
+#[test]
+fn a_stock_drive_that_left_is_read_on() {
+    let state = SharedDrive::default();
+    let mut d = session(&state, false);
+    for _ in 0..2 {
+        lose_power(&state);
+        let r = read_a_sector(&mut d);
+        assert!(matches!(r, Ok(2048)), "{r:?}");
+    }
+    let mut d = Drive::from_transport_for_test(Box::new(ResettableDrive(state.clone())));
+    lose_power(&state);
+    let r = read_a_sector(&mut d);
+    assert!(matches!(r, Ok(2048)), "never initialized: {r:?}");
+}
+
+// The PER setting read as on at init, and still on after the return, proves that the drive kept
+// its power. Who switched it on does not matter: it stays on from one session to the next.
+#[test]
+fn a_drive_that_left_and_kept_its_setup_is_read_on() {
+    let state = SharedDrive::default();
+    drop(session(&state, true));
+    assert!(state.lock().unwrap().reports_recovered);
+    let mut second = session(&state, true);
+    for attentions in [vec![], vec![0x29]] {
+        let mut drive = state.lock().unwrap();
+        (drive.returned, drive.attentions) = (true, attentions);
+        drop(drive);
+        let r = read_a_sector(&mut second);
+        assert!(matches!(r, Ok(2048)), "{r:?}");
+    }
+}
+
+// init sets the drive up again, so it ends that state. The old session's key opens nothing any
+// more: a new scan has to make the next one.
+#[test]
+fn init_ends_the_lost_state() {
+    use crate::sector::bus_removal::BusStage;
+    let state = SharedDrive::default();
+    let mut d = session(&state, true);
+    d.set_bus_stage(BusStage::from_read_data_key(Some([7; 16])));
+    lose_power(&state);
+    assert_reads_as_lost(&mut d, &state);
+    d.init().expect("init after the loss");
+    assert!(matches!(d.bus_stage, BusStage::Passthrough));
+    assert_eq!(d.unlocked_by(), None, "this init unlocked nothing");
+    let r = read_a_sector(&mut d);
+    assert!(matches!(r, Ok(2048)), "{r:?}");
 }

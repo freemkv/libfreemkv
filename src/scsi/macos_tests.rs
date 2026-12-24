@@ -820,19 +820,21 @@ fn shim_selftest_a_fault_closes_the_handle_until_a_reopen() {
     assert!(t.handle_dead);
 }
 
-/// The first command to a drive that was away and is back is told so, as the drive itself would
-/// have; the next one is sent.
+/// That a drive was away and is back is said once, before a command is sent; the commands are
+/// then sent as ever.
 #[test]
 fn shim_selftest_a_drive_that_came_back_says_so_once() {
     let _globals = FakeDeviceGuard(shim_globals());
     let mut t = reopenable_transport();
     unsafe { shim_selftest_set_execute(0, 0, 0, std::ptr::null()) };
     t.came_back = true;
-    let r = t.execute(&[0u8; 6], DataDirection::None, &mut [], 1_000);
+    let halt = Halt::new();
+    let r = t.prepare(1_000, Some(&halt));
     assert!(
         matches!(&r, Err(e) if crate::scsi::reports_reset(e)),
         "{r:?}"
     );
+    assert!(t.prepare(1_000, Some(&halt)).is_ok());
     let r = t.execute(&[0u8; 6], DataDirection::None, &mut [], 1_000);
     assert!(!matches!(&r, Err(e) if crate::scsi::reports_reset(e)));
 }
