@@ -493,21 +493,29 @@ pub struct Clip {
     pub marks_on_pes_clock: bool,
 }
 
-/// `Disc::canonical_title_order`'s keys, in its priority order (derived `Ord` compares
-/// fields top to bottom).
+/// The canonical title order, highest priority first (derived `Ord` compares fields top to
+/// bottom): the scan sorts by it and `Disc::canonical_title_order` compares it.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct CanonicalKey {
+    // A title bigger than the whole disc is a "play-all" composite (its size double-counts
+    // shared clips): below every real title.
     oversize: bool,
+    // The main feature is physically the largest. Duration and clip count are not robust: a
+    // decoy play-all runs long but is tiny. Validated on 23 discs.
     size: std::cmp::Reverse<u64>,
     duration: std::cmp::Reverse<TotalF64>,
+    // Equal-size twins: a full-audio main over a stereo-only one.
     richness: std::cmp::Reverse<(u8, u8, usize)>,
+    // Issue #45: what audio richness misses (Dolby Vision EL, an extra subtitle).
     video: std::cmp::Reverse<usize>,
     subtitles: std::cmp::Reverse<usize>,
+    // Issue #45: among seamless siblings (same body, another logo) the lowest number.
     playlist_id: u16,
 }
 
-/// `Disc::main_feature_order`'s keys: nav, authoring (both preferred), composite
-/// (demoted), plausible video (preferred), then the canonical order.
+/// The main-feature order the scan sorts by and `Disc::main_feature_order` compares: nav,
+/// authoring (both preferred), composite (demoted), plausible video (preferred), then the
+/// canonical order.
 type MainFeatureKey = (
     std::cmp::Reverse<bool>,
     std::cmp::Reverse<bool>,
@@ -3119,44 +3127,17 @@ impl Disc {
         }
     }
 
+    /// Compare two titles by [`Self::CANONICAL_TITLE_ORDER_KEYS`], the order the scan sorts by.
     pub fn canonical_title_order(
         a: &DiscTitle,
         b: &DiscTitle,
         capacity_bytes: u64,
     ) -> std::cmp::Ordering {
-        // A title bigger than the whole disc is a "play-all" composite (size
-        // double-counts shared clips) — demote it below real titles. `capacity_bytes
-        // == 0` means UNKNOWN (READ CAPACITY failed), so the gate stays inert then.
-        let capacity_known = capacity_bytes > 0;
-        let a_oversize = capacity_known && a.size_bytes > capacity_bytes;
-        let b_oversize = capacity_known && b.size_bytes > capacity_bytes;
-        a_oversize
-            .cmp(&b_oversize)
-            // PRIMARY: largest physical size = the main feature — robust where
-            // duration/clip-count are not, since a decoy play-all runs long but
-            // is tiny. Validated on 23 discs against the old clip-count key.
-            .then_with(|| b.size_bytes.cmp(&a.size_bytes))
-            // Tiebreak for equal-size twins: longer duration, then richer audio
-            // (a full-audio main vs a stereo-only twin) — prefer lossless-multichannel.
-            .then_with(|| b.duration_secs.total_cmp(&a.duration_secs))
-            .then_with(|| Self::audio_richness(b).cmp(&Self::audio_richness(a)))
-            // Issue #45: before the lowest-id key, prefer the STREAM-RICHER sibling on
-            // the axes audio_richness misses (extra video = Dolby Vision EL; extra
-            // subtitle). True siblings match both and fall through to lowest-id.
-            .then_with(|| b.video_streams().count().cmp(&a.video_streams().count()))
-            .then_with(|| {
-                b.subtitle_streams()
-                    .count()
-                    .cmp(&a.subtitle_streams().count())
-            })
-            // Final determinism (issue #45): among equal-size seamless siblings
-            // (Alita 00800-00808, same body + different logo) pick the LOWEST
-            // playlist_id. Inert where an earlier key separates the pair.
-            .then_with(|| a.playlist_id.cmp(&b.playlist_id))
+        Self::canonical_key(a, capacity_bytes).cmp(&Self::canonical_key(b, capacity_bytes))
     }
 
-    // `canonical_title_order` as a sort key, so a sort computes each title's audio
-    // richness and stream counts once instead of in every comparison.
+    // The one definition of the canonical order, as a sort key: a sort computes each title's
+    // audio richness and stream counts once. Capacity 0 is UNKNOWN: nothing is oversize.
     fn canonical_key(t: &DiscTitle, capacity_bytes: u64) -> CanonicalKey {
         use std::cmp::Reverse;
         CanonicalKey {
@@ -3170,8 +3151,8 @@ impl Disc {
         }
     }
 
-    // `main_feature_order` as a sort key: the rank flags, video plausibility, then the
-    // canonical key, each computed once per title.
+    // The one definition of the main-feature order, as a sort key: the rank flags, video
+    // plausibility, then the canonical key, each computed once per title.
     fn main_feature_key(t: &DiscTitle, r: &TitleRank, capacity_bytes: u64) -> MainFeatureKey {
         use std::cmp::Reverse;
         (
@@ -3304,12 +3285,11 @@ impl Disc {
         ra: &TitleRank,
         rb: &TitleRank,
     ) -> std::cmp::Ordering {
-        rb.nav
-            .cmp(&ra.nav)
-            .then_with(|| rb.authoring.cmp(&ra.authoring))
-            .then_with(|| ra.composite.cmp(&rb.composite))
-            .then_with(|| b.has_probable_video().cmp(&a.has_probable_video()))
-            .then_with(|| Self::canonical_title_order(a, b, capacity_bytes))
+        Self::main_feature_key(a, ra, capacity_bytes).cmp(&Self::main_feature_key(
+            b,
+            rb,
+            capacity_bytes,
+        ))
     }
 
     /// Sort `titles` so `titles[0]` is the main feature: precompute the global

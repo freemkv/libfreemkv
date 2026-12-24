@@ -207,7 +207,11 @@ impl Disc {
         {
             *complete = false;
         }
-        // The labels pass reuses this STN table instead of reading the playlist again.
+        // The labels pass binds by the clip carrying each stream, and reuses these STN tables
+        // instead of reading the playlist again.
+        if title.is_some() {
+            crate::labels::stash_title_clips(filename, &parsed);
+        }
         crate::labels::stash_playlist(filename, parsed);
         Ok(title)
     }

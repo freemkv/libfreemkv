@@ -20,7 +20,8 @@ name: qa
 on:
   push:
     # A docs-only push runs nothing heavy: promote and the release gate fall back to
-    # the last commit this ran on (see their docs_base).
+    # the last commit this ran on (see docs_base in freemkv/freemkv,
+    # .github/workflows/promote.yml).
     paths-ignore: ['.github/release-notes/**', '.github/ISSUE_TEMPLATE/**', '.github/QA.md', 'CHANGELOG.md', 'CONTRIBUTING.md', 'CODE_OF_CONDUCT.md', 'GOVERNANCE.md', 'ROADMAP.md', 'RELEASE.md', 'TROUBLESHOOTING.md', 'fuzz/README.md']
     branches: [qa]
   workflow_dispatch:

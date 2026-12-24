@@ -4,7 +4,15 @@
 
 ### Changed
 
-- Built against freemkv-unlock 1.8.13, whose Pioneer Renesas runtime unlock now writes its low-RAM callback pointers with verified 512-byte read-modify-write transfers so USB-SATA bridges no longer hang on 4-byte `WRITE BUFFER` writes. No other library changes.
+- Built against freemkv-unlock 1.8.13, whose Pioneer Renesas runtime unlock now writes its low-RAM callback pointers with verified 512-byte read-modify-write transfers so USB-SATA bridges no longer hang on 4-byte `WRITE BUFFER` writes.
+
+### Fixed
+
+- **16:9 DVDs keep the widescreen subtitles.** 1.8.12 took the letterbox subtitle stream whenever every entry of a title said widescreen stream 0, which is the usual layout of a disc with one subtitle language: the subtitles came out misplaced or empty. Stream 0 is used again, and the letterbox, pan-scan and 4:3 numbers only tell apart languages that would otherwise share it.
+- **Blu-ray track labels follow the clip that carries the track.** On a playlist of several clips, a label such as "Commentary" could land on another playlist's track with the same PID, or be lost when the longest clip lists no streams.
+- **An unplugged or reset drive is reported as such while keys are resolved (Linux).** A failed `ioctl` during key acquisition is again a drive error (E5000), not an unreadable part of the disc.
+- **Stop works while a faulted drive is reopened (macOS).** A command sent before the drive was back could unmount the disc and retry for tens of seconds without listening to Stop. It now makes one quick attempt; the wait for the drive stays, and a Stop ends it.
+- A crafted Blu-ray playlist can no longer stall a scan for minutes, and a crafted BD-J jar can no longer make it use gigabytes of memory.
 
 ## [1.8.12] — 2026-12-18
 

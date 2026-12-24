@@ -621,7 +621,11 @@ fn kept_class_sweep_replays_like_a_fresh_sweep() {
         w.finish().expect("finish");
     }
     let len = MINIMAL_CLASS.len() as u64;
-    for start in [u64::MAX, 2 * len, 2 * len + 1, len - 1, 0] {
+    let parsed = ClassFile::parse(MINIMAL_CLASS).expect("class").heap_bytes();
+    let starts = [u64::MAX, 2 * len, 2 * len + 1, len - 1, 0];
+    // Every class held parsed, the first alone, and none: the replay is the same.
+    let rooms = [MAX_SWEEP_PARSED_BYTES, parsed, 0];
+    for (start, room) in starts.into_iter().flat_map(|s| rooms.map(|r| (s, r))) {
         let mut fresh_budget = start;
         let mut fresh = Vec::new();
         for_each_class_budgeted(&mut open(buf.clone()), &mut fresh_budget, |n, _| {
@@ -629,9 +633,16 @@ fn kept_class_sweep_replays_like_a_fresh_sweep() {
         });
         let mut kept_budget = start;
         let mut first = Vec::new();
-        let sweep = ClassSweep::record(&mut open(buf.clone()), &mut kept_budget, |n, _| {
+        let mut jar = open(buf.clone());
+        let sweep = ClassSweep::record_within(&mut jar, &mut kept_budget, room, |n, _| {
             first.push(n.to_string())
         });
+        let held = |e: &&SweptClass| matches!(e.class, KeptClass::Parsed(_));
+        assert_eq!(
+            sweep.entries.iter().filter(held).count(),
+            sweep.entries.len().min(room / parsed),
+            "parsed classes held at {start} in {room}"
+        );
         assert_eq!(
             (&first, kept_budget),
             (&fresh, fresh_budget),
@@ -662,4 +673,48 @@ fn kept_class_sweep_replays_like_a_fresh_sweep() {
             "by name at {start}"
         );
     }
+}
+
+// A class file of a few dense constant-pool entries parses to many times its size: a sweep
+// holds parsed classes up to its cap and the bytes of the rest, and still replays them all.
+#[test]
+fn a_kept_sweep_bounds_the_parsed_classes_it_holds() {
+    use std::io::Write as _;
+    // 65534 CONSTANT_Class entries of 3 bytes each, then an empty class body.
+    let mut class = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52, 0xFF, 0xFF];
+    class.extend([7u8, 0, 1].repeat(65_534));
+    class.extend([0u8; 14]);
+    let parsed = ClassFile::parse(&class).expect("class").heap_bytes();
+    assert!(parsed > 4 * class.len(), "{parsed} of {}", class.len());
+    let mut buf = Vec::new();
+    {
+        let mut w = zip::ZipWriter::new(Cursor::new(&mut buf));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for i in 0..5 {
+            w.start_file(format!("{i}.class"), opts)
+                .expect("start_file");
+            w.write_all(&class).expect("write");
+        }
+        w.finish().expect("finish");
+    }
+    let room = 2 * parsed + parsed / 2;
+    let mut budget = PARSE_INFLATE_BUDGET;
+    let sweep = ClassSweep::record_within(&mut open(buf), &mut budget, room, |_, _| {});
+    let held: usize = sweep
+        .entries
+        .iter()
+        .map(|e| match &e.class {
+            KeptClass::Parsed(c) => c.heap_bytes(),
+            KeptClass::Bytes(_) | KeptClass::Unusable => 0,
+        })
+        .sum();
+    assert_eq!(held, 2 * parsed, "two fit in {room}");
+    let mut replayed = 0;
+    sweep.for_each(&mut budget, |_, c| {
+        assert_eq!(c.constant_pool.len(), 65_535);
+        replayed += 1;
+    });
+    assert_eq!(replayed, 5);
+    assert_eq!(budget, PARSE_INFLATE_BUDGET - 10 * class.len() as u64);
 }

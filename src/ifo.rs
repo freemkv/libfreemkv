@@ -273,9 +273,9 @@ pub(crate) fn subpicture_stream_id(ctl: u32, aspect: DvdAspect) -> Option<u8> {
 }
 
 /// Resolve on-wire VobSub sub-stream ids (`0x20..=0x3F`) for all logical subtitle entries
-/// of one PGC. 4:3 uses the 4:3 field; 16:9 uses the `wide` field when populated, falling
-/// back to letterbox/pan-scan/4:3 without breaking duplicate-`ctl` dedup or stealing a
-/// later stream's declared `wide` id.
+/// of one PGC. 4:3 uses the 4:3 field; 16:9 uses the `wide` field (0 is a valid id), falling
+/// back to letterbox/pan-scan/4:3 only for distinct entries that collide on wide 0, without
+/// breaking duplicate-`ctl` dedup or stealing a later stream's declared `wide` id.
 pub(crate) fn resolve_subpicture_ids(ctls: &[u32], aspect: DvdAspect) -> Vec<Option<u8>> {
     if aspect == DvdAspect::R4x3 {
         return ctls
@@ -287,13 +287,19 @@ pub(crate) fn resolve_subpicture_ids(ctls: &[u32], aspect: DvdAspect) -> Vec<Opt
     let field = |ctl: u32, shift: u32| ((ctl >> shift) & 0x1F) as u8;
     let present = |ctl: u32| ctl & 0x8000_0000 != 0;
 
-    // Case 1: authoring left `wide == 0` on every present entry; pick the first alternate
-    // field (`letterbox`, `pan_scan`, `4:3`) that carries non-zero ids and apply uniformly.
+    // Case 1: every present entry says wide 0. Entries collide there only if they are distinct
+    // streams: apply the first alternate field (`letterbox`, `pan_scan`, `4:3`) that tells
+    // them apart. With none to do so (one stream, or repeats of it) wide 0 stands.
     let any_nonzero_wide = ctls.iter().any(|&ctl| present(ctl) && field(ctl, 16) != 0);
     if !any_nonzero_wide {
-        let alt_shift = [8u32, 0, 24]
-            .into_iter()
-            .find(|&sh| ctls.iter().any(|&ctl| present(ctl) && field(ctl, sh) != 0));
+        let alt_shift = [8u32, 0, 24].into_iter().find(|&sh| {
+            let mut ids = ctls
+                .iter()
+                .filter(|&&ctl| present(ctl))
+                .map(|&ctl| field(ctl, sh));
+            let first = ids.next();
+            ids.any(|id| Some(id) != first)
+        });
         let shift = alt_shift.unwrap_or(16);
         return ctls
             .iter()

@@ -1538,3 +1538,22 @@ fn streams_past_the_last_slot_number_take_no_vendor_label() {
     let forced = sub_state(&titles[0]).iter().filter(|s| s.1).count();
     assert_eq!(forced, 2);
 }
+
+/// A title on several clips whose scan left no record does not say which clip carries a
+/// stream: a label naming the longest, or the first, is not bound as this stream's own.
+#[test]
+fn a_stream_whose_clip_is_unknown_takes_no_label_by_id() {
+    let labels = vec![
+        derived_audio("00001", 0x1100, 1, "eng", "Dolby Atmos"),
+        derived_audio("00002", 0x1100, 1, "eng", "Dolby Atmos"),
+    ];
+    let stream = || audio(0x1100, Codec::TrueHd, AudioChannels::Surround71, "eng");
+    let mut titles = vec![
+        title_on_clips("00800.mpls", &["00001", "00002"], vec![stream()]),
+        title_on_clips("00801.mpls", &["00002", "00002"], vec![stream()]),
+    ];
+    apply_labels(&labels, &mut titles);
+    let label = |t: &DiscTitle| t.audio_streams().next().map(|a| a.label.to_string());
+    assert_eq!(label(&titles[0]).as_deref(), Some(""));
+    assert_eq!(label(&titles[1]).as_deref(), Some("Dolby Atmos"));
+}

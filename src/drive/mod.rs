@@ -1610,6 +1610,8 @@ fn open_block_device_for_sg(sg_path: &Path) -> Option<std::os::unix::io::RawFd> 
     }
 }
 
+// `capacity_sectors` stays at its default 0: key acquisition tells a drive from an image file
+// by it (`keys::evidence::fatal_read_of`), so a dead bus is never taken for an unreadable unit.
 impl SectorSource for Drive {
     fn read_sectors(
         &mut self,

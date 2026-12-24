@@ -46,6 +46,11 @@ const MAX_STRUCT_SECTORS: u32 = 32_768;
 // memory a crafted extent chain shared by many entries can force.
 pub(crate) const MAX_WALK_RANGES: usize = 65_536;
 
+// Prefetch ranges at most this far apart (16 KiB) are read as one: passing over a few sectors
+// costs a drive far less than another command, and a scan wants only the first sector of each
+// `.clpi`, which lie back to back.
+const PREFETCH_GAP_SECTORS: u32 = 8;
+
 // Cap on one contiguous `prefetch` (16 MiB), so a disc-controlled length can't drive a huge alloc.
 const MAX_PREFETCH_RUN_SECTORS: u32 = 8192;
 
@@ -2067,9 +2072,9 @@ impl<S: SectorSource + ?Sized> BufferedSectorReader<'_, S> {
 
     /// Pre-read multiple sector ranges into the permanent prefetch cache (bulk-loads
     /// AACS/MPLS/CLPI/META before scanning), capped at MAX_PREFETCH_SECTORS to bound RAM
-    /// against a crafted UDF. Each range is read straight into one contiguous run. A Stop
-    /// ends it with `Halted` between (or within) ranges; any other failed batch skips the
-    /// rest of that range.
+    /// against a crafted UDF. Ranges at most PREFETCH_GAP_SECTORS apart are read, and kept, as
+    /// one contiguous run. A Stop ends it with `Halted` between (or within) ranges; any other
+    /// failed batch skips to the next range that starts past it.
     pub(crate) fn prefetch_ranges(&mut self, ranges: &[(u32, u32)]) -> crate::error::Result<()> {
         // 2048 bytes/sector → 128 Ki sectors ≈ 256 MiB of permanent cache.
         const MAX_PREFETCH_SECTORS: u64 = 128 * 1024;
@@ -2078,11 +2083,22 @@ impl<S: SectorSource + ?Sized> BufferedSectorReader<'_, S> {
         let mut done: u64 = 0;
         let mut hb = crate::progress::Heartbeat::new("udf_prefetch");
         let mut result = Ok(());
-        'ranges: for &(start, count) in ranges {
+        let mut next = 0;
+        'ranges: while let Some(&(start, count)) = ranges.get(next) {
+            next += 1;
             // Clamp to u32 LBA space: unconstrained Uint32 ADs left `start + count`
             // unbounded, so a range near the top overflowed `start + offset` below
             // (debug panic; release wrap seeded the permanent cache at low LBAs).
-            let count = count.min(u32::MAX - start);
+            let mut count = count.min(u32::MAX - start);
+            // Join the ranges that follow within the gap.
+            while let Some(&(s, c)) = ranges.get(next) {
+                let end = start + count;
+                if s < start || s > end.saturating_add(PREFETCH_GAP_SECTORS) {
+                    break;
+                }
+                count = count.max(s.saturating_add(c) - start);
+                next += 1;
+            }
             let room = MAX_PREFETCH_SECTORS
                 .saturating_sub(cached)
                 .min(count as u64);
@@ -2094,7 +2110,7 @@ impl<S: SectorSource + ?Sized> BufferedSectorReader<'_, S> {
                     self.push_run(start, data);
                     break 'ranges;
                 }
-                hb.tick(done, total);
+                hb.tick(done.min(total), total);
                 let batch = (count - offset)
                     .min(self.batch as u32)
                     .min((MAX_PREFETCH_SECTORS - cached) as u32) as u16;
@@ -2109,6 +2125,12 @@ impl<S: SectorSource + ?Sized> BufferedSectorReader<'_, S> {
                         self.push_run(start, data);
                         result = Err(crate::error::Error::Halted);
                         break 'ranges;
+                    }
+                    // Only the range it was in is given up: back to the first joined one past
+                    // the failed batch. Each retry starts later, so this ends.
+                    let failed_end = start + offset + batch as u32;
+                    while next > 1 && ranges[next - 1].0 >= failed_end {
+                        next -= 1;
                     }
                     break;
                 }

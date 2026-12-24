@@ -19,7 +19,7 @@ pub(crate) mod deluxe;
 pub(crate) mod fox;
 pub(crate) mod jar;
 mod mpls_universal;
-pub(crate) use mpls_universal::{stash_playlist, stash_scope};
+pub(crate) use mpls_universal::{stash_playlist, stash_scope, stash_title_clips};
 mod paramount;
 mod pixelogic;
 mod png_filenames;
@@ -410,6 +410,12 @@ const MIN_ANCHOR_STREAMS: usize = 2;
 // so 0 is unused; only stream_id-bearing labels may carry it.
 const NO_STN_SLOT: u16 = 0;
 
+// The slot number of a title's `n`th stream (1-based) of one type. A crafted union of STN
+// tables can list more than a `u16` counts: those have no slot, rather than a wrapped one.
+fn slot_number(n: usize) -> u16 {
+    u16::try_from(n).unwrap_or(NO_STN_SLOT)
+}
+
 // A stated feature playlist runs at least this long (seconds); a sub-minute
 // stated duration is a decoy (Fox name=feature, Paramount _Start_Angle), never
 // the feature. Inert when no duration is stated. Shared by fox and paramount.
@@ -544,7 +550,7 @@ fn anchor_score(
 ) -> Option<usize> {
     let mut confirmed = 0usize;
     for (i, (_, lang)) in slots_of(title, stream_type).enumerate() {
-        let Some(l) = label_at(labels, stream_type, (i + 1) as u16) else {
+        let Some(l) = label_at(labels, stream_type, slot_number(i + 1)) else {
             continue; // slot the vendor list never named
         };
         if !languages_compatible(&l.language, lang) {
@@ -557,32 +563,15 @@ fn anchor_score(
     Some(confirmed)
 }
 
-// Primary clip whose STN table supplied a title's streams (longest PlayItem, tie -> first).
-fn primary_clip_id(clips: &[crate::disc::Clip]) -> &str {
-    clips
-        .iter()
-        .enumerate()
-        .max_by_key(|(idx, c)| {
-            let ticks = c.out_time.saturating_sub(c.in_time) as u64;
-            let weight = if ticks > 0 {
-                ticks
-            } else {
-                (c.duration_secs.max(0.0) * 45_000.0) as u64
-            };
-            (weight, std::cmp::Reverse(*idx))
-        })
-        .map_or("", |(_, c)| c.clip_id.as_str())
-}
-
 // Apply a pre-extracted set of labels to titles' streams: 4 tiers, most certain first — anchor
 // title, anchor-proved PID, StreamId, then language-checked ordinal fallback.
 pub(crate) fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle]) {
     use std::collections::HashMap;
 
-    // `(clip id, PID) -> index into `labels``, harvested from the anchor title
-    // of each stream type. Keyed by clip because a PID is only unique within
-    // one clip: two unrelated .m2ts files both open their audio at 0x1100.
-    let mut pid_map: HashMap<(&str, u16), usize> = HashMap::new();
+    // Clip id -> PID -> index into `labels`, harvested from the anchor title of each
+    // stream type. Keyed by the clip that carries the stream because a PID is only unique
+    // within one clip: two unrelated .m2ts files both open their audio at 0x1100.
+    let mut pids_by_clip: HashMap<String, HashMap<u16, usize>> = HashMap::new();
     let mut anchors: [Option<usize>; 2] = [None; 2];
     for stream_type in [StreamLabelType::Audio, StreamLabelType::Subtitle] {
         let Some(anchor) = find_anchor(labels, titles, stream_type) else {
@@ -590,19 +579,19 @@ pub(crate) fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle]) {
         };
         anchors[type_tag(stream_type) as usize] = Some(anchor);
         let title = &titles[anchor];
+        let clips = mpls_universal::title_clips(title);
         for (i, (pid, _)) in slots_of(title, stream_type).enumerate() {
             let Some(pos) = labels.iter().position(|l| {
                 l.stream_id.is_none()
                     && l.stream_type == stream_type
-                    && l.stream_number == (i + 1) as u16
+                    && l.stream_number == slot_number(i + 1)
             }) else {
                 continue;
             };
-            // Key against the primary (longest) clip whose STN table supplied
-            // the feature's streams, never a short shared intro bumper.
-            let clip_id = primary_clip_id(&title.clips);
-            if !clip_id.is_empty() {
-                pid_map.insert((clip_id, pid), pos);
+            // A stream whose clip is unknown proves nothing about another title's.
+            if let Some(clips) = &clips {
+                let of_clip = pids_by_clip.entry(clips.clip(pid).to_string());
+                of_clip.or_default().insert(pid, pos);
             }
         }
         tracing::info!(
@@ -612,17 +601,10 @@ pub(crate) fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle]) {
             "label list anchored to a title by its stream-language sequence",
         );
     }
-    // The map borrows the titles it was built from; copy it out so the
-    // binding pass can take `&mut`, grouped by clip so each title looks up its own.
-    let mut pids_by_clip: HashMap<String, HashMap<u16, usize>> = HashMap::new();
-    for ((c, p), v) in pid_map {
-        pids_by_clip.entry(c.to_string()).or_default().insert(p, v);
-    }
-    let no_pids = HashMap::new();
 
-    // Labels that name their own stream, indexed by that name. The id was read
-    // from the same STN / ProgramInfo table `disc::bluray` built the stream
-    // from, so equality here is the same elementary stream by construction.
+    // Labels that name their own stream, indexed by that name. The id was read from the
+    // STN / ProgramInfo table of the clip that carries the stream, so equality here is
+    // the same elementary stream by construction.
     let by_id: HashMap<(&str, u16), usize> = labels
         .iter()
         .enumerate()
@@ -633,31 +615,29 @@ pub(crate) fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle]) {
         });
 
     for (title_idx, title) in titles.iter_mut().enumerate() {
-        let mut audio_idx: u16 = 0;
-        let mut sub_idx: u16 = 0;
-        let DiscTitle { clips, streams, .. } = title;
-        // The primary (longest) clip whose STN table supplied this title's streams.
-        let clip0: &str = primary_clip_id(clips);
-
-        // Anchor PID facts for this title: only those recorded against clip0, the
-        // clip its stream table came from (a later clip may reuse a PID).
-        let known_pids = pids_by_clip.get(clip0).unwrap_or(&no_pids);
+        let mut audio_idx = 0usize;
+        let mut sub_idx = 0usize;
+        // The clip that carries each of this title's streams. Unknown, no PID fact applies:
+        // the stream falls to the language-checked ordinal.
+        let clips = mpls_universal::title_clips(title);
 
         // Resolve one stream to (label, authoritative). Authoritative means the
         // label is known to belong to THIS stream rather than guessed onto it
         // (tiers 1-3 of the doc comment above); only tier 4, the bare ordinal, isn't.
-        let resolve = |stream_type: StreamLabelType, idx: u16, pid: u16, lang: &str| {
+        let resolve = |stream_type: StreamLabelType, nth: usize, pid: u16, lang: &str| {
+            let idx = slot_number(nth);
+            let clip = clips.as_ref().map(|c| c.clip(pid));
             if anchors[type_tag(stream_type) as usize] == Some(title_idx)
                 && let Some(l) = label_at(labels, stream_type, idx)
             {
                 return Some((l, true));
             }
-            if let Some(pos) = known_pids.get(&pid).copied()
+            if let Some(pos) = clip.and_then(|c| pids_by_clip.get(c)?.get(&pid)).copied()
                 && labels[pos].stream_type == stream_type
             {
                 return Some((&labels[pos], true));
             }
-            if let Some(pos) = by_id.get(&(clip0, pid)).copied()
+            if let Some(pos) = clip.and_then(|c| by_id.get(&(c, pid))).copied()
                 && labels[pos].stream_type == stream_type
             {
                 return Some((&labels[pos], true));
@@ -667,7 +647,7 @@ pub(crate) fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle]) {
                 .map(|l| (l, false))
         };
 
-        for stream in streams.iter_mut() {
+        for stream in title.streams.iter_mut() {
             match stream {
                 // A dependent extension track holds no vendor slot and keeps its marker label.
                 Stream::Audio(a) if a.is_mp2_extension() => {}

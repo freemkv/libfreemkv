@@ -12,9 +12,11 @@ use crate::sector::{DecryptingSectorSource, SectorSource};
 pub(crate) const UNIT: u64 =
     (crate::aacs::content::ALIGNED_UNIT_LEN / crate::consts::SECTOR_BYTES) as u64;
 
-/// Largest misaligned-edge scratch a [`UnitAligned`] keeps between reads (a live drive's
-/// widest batch plus a unit); a larger one is freed after its read.
-const SCRATCH_KEEP_BYTES: usize = 2 << 20;
+/// Largest scratch a [`UnitAligned`] keeps between reads: one full batch widened by a unit,
+/// which every batch over a file off the batches' grid needs. A larger one is freed.
+const SCRATCH_KEEP_BYTES: usize = (crate::sector::read_stage::READ_BATCH_SECTORS as usize
+    + UNIT as usize)
+    * crate::consts::SECTOR_BYTES;
 
 /// Units probed per unplayed content file: its first unit, then evenly across it.
 const PROBES: u64 = 32;
@@ -444,7 +446,7 @@ impl<S: SectorSource> SectorSource for UnitAligned<S> {
                         .as_ref()
                         .map_or(0, |&g| g.saturating_sub(skip).min(want));
                     buf[off..off + have].copy_from_slice(&self.scratch[skip..skip + have]);
-                    // Only misaligned edges come here; a large one is not kept for the reader's life.
+                    // Kept for the next widened batch; a one-off wider read's is not.
                     if self.scratch.capacity() > SCRATCH_KEEP_BYTES {
                         self.scratch = Vec::new();
                     }

@@ -95,7 +95,7 @@ URLs use the `scheme://path` format. Bare paths are rejected.
 | Scheme | Input | Output | Transport |
 |--------|-------|--------|-----------|
 | `disc://` | Yes | -- | Optical drive via SCSI (live Read policy: adaptive batches, recovery read, skip or fail) |
-| `iso://` / `dir://` | Yes | Yes | Disc image file or folder (image Read policy) |
+| `iso://` / `dir://` | Yes | Whole disc only | Disc image file or folder (image Read policy) |
 | `mkv://` (MkvStream) | Yes | Yes | Matroska container |
 | `mp4://` | Yes | Yes | MP4 container |
 | `mpg://` | Yes | Yes | MPEG program stream |
@@ -104,10 +104,13 @@ URLs use the `scheme://path` format. Bare paths are rejected.
 | `stdio://` (StdioStream) | Yes (stdin) | Yes (stdout) | Raw byte pipe |
 | `null://` (NullStream) | -- | Yes | Discard sink (byte counter for benchmarks) |
 
+`iso://` and `dir://` are written by whole-disc copies (`write_image`, `Disc::extract_tree`), not by `output()`, which
+refuses them with `StreamReadOnly`.
+
 There are also output-only schemes for per-track files (`demux://`, `video://`, `audio://`, `sub://`) and for
 side files (`fvi://`, `chapters://`, `json://`).
 
-Inputs implement `PesSource` (`read()`) and outputs `PesSink` (`write()`); a format that is both implements both. `open_source()` / `input()` open every input URL (`disc://` included) and `output()` every output URL.
+Inputs implement `PesSource` (`read()`) and outputs `PesSink` (`write()`); a format that is both implements both. `open_source()` / `input()` open every input URL (`disc://` included) and `output()` every other output URL.
 
 ### Keys
 

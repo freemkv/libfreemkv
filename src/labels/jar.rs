@@ -652,19 +652,31 @@ fn walk_entries<Z: Read + Seek, R>(
     None
 }
 
-/// One budgeted sweep of a jar's `.class` entries, kept so later passes reuse it: each
-/// class is inflated and parsed once, and every replay charges its budget exactly as a
-/// fresh sweep of the jar would (same order, sizes and stopping point).
+// Cap on the parsed classes one `ClassSweep` holds. A parsed class can be ten times its bytes,
+// so a tiny jar of dense constant pools would otherwise fill memory under the inflate budget.
+const MAX_SWEEP_PARSED_BYTES: usize = 64 * 1024 * 1024;
+
+/// One budgeted sweep of a jar's `.class` entries, kept so later passes reuse it: each class
+/// is inflated once, and every replay charges its budget exactly as a fresh sweep of the jar
+/// would (same order, sizes and stopping point). Classes are held parsed up to
+/// [`MAX_SWEEP_PARSED_BYTES`], and past it as their bytes, parsed again by each replay.
 pub(crate) struct ClassSweep {
     entries: Vec<SweptClass>,
 }
 
-// One charged `.class` entry; `class` is `None` when its read or parse failed.
+// One charged `.class` entry.
 struct SweptClass {
     index: usize,
     name: String,
     len: u64,
-    class: Option<ClassFile>,
+    class: KeptClass,
+}
+
+enum KeptClass {
+    Parsed(ClassFile),
+    Bytes(Box<[u8]>),
+    // Its read or parse failed.
+    Unusable,
 }
 
 impl ClassSweep {
@@ -673,6 +685,16 @@ impl ClassSweep {
     pub(crate) fn record<Z: Read + Seek>(
         archive: &mut ZipArchive<Z>,
         budget: &mut u64,
+        f: impl FnMut(&str, &ClassFile),
+    ) -> Self {
+        Self::record_within(archive, budget, MAX_SWEEP_PARSED_BYTES, f)
+    }
+
+    // `record` holding at most `room` bytes of parsed classes.
+    fn record_within<Z: Read + Seek>(
+        archive: &mut ZipArchive<Z>,
+        budget: &mut u64,
+        mut room: usize,
         mut f: impl FnMut(&str, &ClassFile),
     ) -> Self {
         let mut entries = Vec::new();
@@ -691,6 +713,16 @@ impl ClassSweep {
                 if let Some(c) = &class {
                     f(name, c);
                 }
+                let class = match class {
+                    Some(c) => match room.checked_sub(c.heap_bytes()) {
+                        Some(left) => {
+                            room = left;
+                            KeptClass::Parsed(c)
+                        }
+                        None => KeptClass::Bytes(bytes.into()),
+                    },
+                    None => KeptClass::Unusable,
+                };
                 entries.push(SweptClass {
                     index: i,
                     name: name.to_string(),
@@ -741,8 +773,13 @@ impl ClassSweep {
                 return None;
             }
             *budget -= e.len;
-            if let Some(r) = e.class.as_ref().and_then(|c| f(&e.name, c)) {
-                return Some(r);
+            let r = match &e.class {
+                KeptClass::Parsed(c) => f(&e.name, c),
+                KeptClass::Bytes(b) => ClassFile::parse(b).ok().and_then(|c| f(&e.name, &c)),
+                KeptClass::Unusable => None,
+            };
+            if r.is_some() {
+                return r;
             }
         }
         None

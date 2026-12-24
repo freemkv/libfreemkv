@@ -21,6 +21,8 @@ pub(crate) struct Playlist {
     pub streams: Vec<StreamEntry>,
     /// Index in `play_items` whose STN table supplied the primary stream list.
     pub primary_play_item: usize,
+    /// Index in `play_items` whose STN table supplied each entry of `streams`.
+    pub stream_items: Vec<usize>,
     /// Playlist marks (chapter points, etc.)
     pub marks: Vec<PlaylistMark>,
     /// AppInfoPlayList PlayList_playback_type (byte 45): 1 sequential, 2 random,
@@ -108,9 +110,9 @@ pub struct StreamEntry {
 /// [`Error::MplsParse`] on a malformed header, or when truncation leaves no play item;
 /// a truncated item list keeps the items before the damage (warned, `truncated`).
 ///
-/// [`Playlist::streams`] uses the longest PlayItem with a non-empty STN table as
-/// primary (so a short intro bumper never hides feature tracks) and unions any
-/// additional `(stream_type, pid)` entries from other PlayItems.
+/// [`Playlist::streams`] is the STN table of the longest PlayItem that lists a usable
+/// stream (so a short intro bumper never hides feature tracks), plus the PIDs only other
+/// PlayItems list. The PID alone is the key, and one primary video is kept.
 pub fn parse(data: &[u8]) -> Result<Playlist> {
     if data.len() < 40 {
         return Err(Error::MplsParse);
@@ -208,7 +210,7 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
         pos += 2 + item_length;
     }
 
-    let (streams, primary_play_item) = merge_play_item_stns(item_stns);
+    let (streams, stream_items, primary_play_item) = merge_play_item_stns(item_stns);
 
     if truncated {
         if play_items.is_empty() {
@@ -255,6 +257,7 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
         play_items,
         streams,
         primary_play_item,
+        stream_items,
         marks,
         playback_type,
         truncated: truncated || dropped,
@@ -382,12 +385,14 @@ fn is_usable_feature_entry(e: &StreamEntry) -> bool {
 }
 
 // Primary STN comes from the longest PlayItem with usable streams, unioned by PID
-// with other PlayItems (never adding a second primary video or duplicate PIDs).
+// with other PlayItems (never adding a second primary video or duplicate PIDs). Returns the
+// streams, the play item each came from, and the primary play item.
 fn merge_play_item_stns(
     mut item_stns: Vec<(usize, u32, Vec<StreamEntry>)>,
-) -> (Vec<StreamEntry>, usize) {
+) -> (Vec<StreamEntry>, Vec<usize>, usize) {
+    use std::collections::hash_map::{Entry, HashMap};
     if item_stns.is_empty() {
-        return (Vec::new(), 0);
+        return (Vec::new(), Vec::new(), 0);
     }
     let best_idx = item_stns
         .iter()
@@ -399,33 +404,49 @@ fn merge_play_item_stns(
         .map_or(0, |(idx, _)| idx);
     let primary_play_item = item_stns[best_idx].0;
     let mut out = std::mem::take(&mut item_stns[best_idx].2);
+    let mut items = vec![primary_play_item; out.len()];
+    // First position of each PID: the tables are disc-controlled, so no scan of `out` per entry.
+    let mut at: HashMap<u16, usize> = HashMap::with_capacity(out.len());
+    for (pos, e) in out.iter().enumerate() {
+        at.entry(e.pid).or_insert(pos);
+    }
+    let mut has_video = out
+        .iter()
+        .any(|e| e.stream_type == STREAM_CATEGORY_VIDEO && e.coding_type != 0 && e.pid != 0);
 
-    for (_, _, entries) in item_stns {
+    for (item, _, entries) in item_stns {
         for entry in entries {
             if entry.coding_type == 0 || entry.pid == 0 {
                 continue;
             }
-            if entry.stream_type == STREAM_CATEGORY_VIDEO
-                && out.iter().any(|e| {
-                    e.stream_type == STREAM_CATEGORY_VIDEO && e.coding_type != 0 && e.pid != 0
-                })
-            {
+            let is_video = entry.stream_type == STREAM_CATEGORY_VIDEO;
+            if is_video && has_video {
                 continue;
             }
-            if let Some(pos) = out.iter().position(|e| e.pid == entry.pid) {
-                let old_unusable = out[pos].coding_type == 0
-                    || (out[pos].stream_type == STREAM_CATEGORY_PG_SUBTITLE && out[pos].secondary);
-                let new_is_pip_pg =
-                    entry.stream_type == STREAM_CATEGORY_PG_SUBTITLE && entry.secondary;
-                if old_unusable && !new_is_pip_pg {
+            match at.entry(entry.pid) {
+                Entry::Occupied(known) => {
+                    let pos = *known.get();
+                    let old_unusable = out[pos].coding_type == 0
+                        || (out[pos].stream_type == STREAM_CATEGORY_PG_SUBTITLE
+                            && out[pos].secondary);
+                    let new_is_pip_pg =
+                        entry.stream_type == STREAM_CATEGORY_PG_SUBTITLE && entry.secondary;
+                    if !old_unusable || new_is_pip_pg {
+                        continue;
+                    }
                     out[pos] = entry;
+                    items[pos] = item;
                 }
-                continue;
+                Entry::Vacant(new) => {
+                    new.insert(out.len());
+                    out.push(entry);
+                    items.push(item);
+                }
             }
-            out.push(entry);
+            has_video |= is_video;
         }
     }
-    (out, primary_play_item)
+    (out, items, primary_play_item)
 }
 
 impl Playlist {
@@ -436,6 +457,17 @@ impl Playlist {
             .or_else(|| self.play_items.first())
             .map(|pi| pi.clip_id.as_str())
     }
+
+    /// Clip ID of the play item whose STN table supplied `streams[index]`: the clip that
+    /// carries that PID. A PID names a stream only within one clip.
+    pub fn stream_clip_id(&self, index: usize) -> Option<&str> {
+        self.stream_items
+            .get(index)
+            .and_then(|&item| self.play_items.get(item))
+            .map(|pi| pi.clip_id.as_str())
+            .or_else(|| self.primary_clip_id())
+    }
+
     /// The items play once each, in order, with none missing.
     pub fn plays_in_order(&self) -> bool {
         self.playback_type == Some(1) && !self.truncated

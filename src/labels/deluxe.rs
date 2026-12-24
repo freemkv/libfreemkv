@@ -52,7 +52,7 @@ fn parse_with_budget(
         }
 
         // Phase A — master enums (Language / Purpose / VideoFormat / Region / Studio).
-        // Its sweep is kept: Phases C and D reuse the parsed classes, never re-inflating.
+        // Its sweep is kept: Phases C and D reuse the classes, never re-inflating.
         let mut kept = None;
         let enums =
             identify_master_enums_in(&mut Classes::Keep(&mut *archive, &mut kept), &mut budget);
@@ -367,7 +367,7 @@ fn identify_master_enums(
 
 /// The `.class` entries a Deluxe phase walks: a jar swept fresh, a jar swept while the
 /// sweep is kept (Phase A), or the kept sweep (Phases C and D), so each class of the
-/// jar is inflated and parsed once per parse. Budget charges are the same either way.
+/// jar is inflated once per parse. Budget charges are the same either way.
 enum Classes<'a> {
     #[cfg(test)]
     Jar(&'a mut jar::Jar),

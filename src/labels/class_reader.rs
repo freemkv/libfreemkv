@@ -295,6 +295,32 @@ impl ClassFile {
         })
     }
 
+    /// Heap bytes this class holds, an allocator header per block included (an estimate).
+    pub(crate) fn heap_bytes(&self) -> usize {
+        fn block(bytes: usize) -> usize {
+            const HEADER: usize = 16;
+            if bytes == 0 { 0 } else { bytes + HEADER }
+        }
+        fn attributes(list: &[Attribute]) -> usize {
+            block(size_of_val(list)) + list.iter().map(|a| block(a.info.len())).sum::<usize>()
+        }
+        fn members(list: &[Member]) -> usize {
+            let nested = list.iter().map(|m| attributes(&m.attributes));
+            block(size_of_val(list)) + nested.sum::<usize>()
+        }
+        let pool = &self.constant_pool.entries;
+        let text = pool.iter().map(|e| match e {
+            CpInfo::Utf8(s) => block(s.capacity()),
+            _ => 0,
+        });
+        block(pool.capacity() * size_of::<CpInfo>())
+            + text.sum::<usize>()
+            + block(size_of_val(&self.interfaces[..]))
+            + members(&self.fields)
+            + members(&self.methods)
+            + attributes(&self.attributes)
+    }
+
     pub fn this_class_name(&self) -> Option<&str> {
         self.constant_pool.class_name(self.this_class)
     }

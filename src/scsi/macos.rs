@@ -65,6 +65,7 @@ const REOPEN_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 unsafe extern "C" {
     fn shim_open_exclusive(bsd_name: *const u8, cancel: *const u8) -> i32;
+    fn shim_open_quick(bsd_name: *const u8) -> i32;
     fn shim_close();
     fn shim_last_open_kr() -> i32;
     fn shim_execute(
@@ -272,6 +273,10 @@ impl MacScsiTransport {
         self.reopen_exhausted = false;
     }
 
+    /// One attempt to find the drive again and reopen it. With a token it is the full open
+    /// (unmount, exclusive-access retries), every wait ended by a Stop. Without one nothing
+    /// could end those waits, so it is the shim's quick open, which waits for nothing and
+    /// fails while the disc is mounted or another process holds the drive.
     fn try_reopen_once(&mut self, halt: Option<&Halt>) -> Result<bool> {
         if let Some(h) = halt {
             h.check()?;
@@ -285,8 +290,10 @@ impl MacScsiTransport {
         };
         let mut sel_c = selector.as_bytes().to_vec();
         sel_c.push(0);
-        let cancel = halt.map_or(std::ptr::null(), cancel_byte);
-        let rc = unsafe { shim_open_exclusive(sel_c.as_ptr(), cancel) };
+        let rc = match halt {
+            Some(h) => unsafe { shim_open_exclusive(sel_c.as_ptr(), cancel_byte(h)) },
+            None => unsafe { shim_open_quick(sel_c.as_ptr()) },
+        };
         if rc == SHIM_CANCELLED {
             return Err(Error::Halted);
         }
@@ -315,7 +322,8 @@ impl MacScsiTransport {
         if !self.handle_dead || self.reopen_target.is_none() {
             return Ok(());
         }
-        // Teardown/raw callers (no token) or an already-exhausted wait try once without blocking.
+        // Teardown/raw callers (no token) try once without waiting. An already-exhausted wait
+        // is not repeated either: one attempt, which a Stop still ends.
         let Some(halt) = halt.filter(|_| !self.reopen_exhausted) else {
             let _ = self.try_reopen_once(halt)?;
             return Ok(());
@@ -412,8 +420,8 @@ impl ScsiTransport for MacScsiTransport {
         // so it cannot drift per platform again.
         let cdb_len = super::checked_cdb_len(cdb, K_MAX_CDB_SIZE)?;
 
-        // If a previous fault left the handle closed, try one quick non-blocking
-        // reopen (raw callers skip `prepare()`) before fast-failing.
+        // If a previous fault left the handle closed, try one quick reopen that waits for
+        // nothing (raw callers skip `prepare()`; there is no token here) before fast-failing.
         if self.handle_dead && !self.try_reopen_once(None)? {
             return Err(Error::ScsiError {
                 opcode: cdb.first().copied().unwrap_or(0),

@@ -1,7 +1,8 @@
 use super::{
     K_MAX_CDB_SIZE, MacScsiTransport, OPEN, ReopenTarget, SHIM_CANCELLED, ShimDriveInfo,
     bsd_name_of, cancel_byte, cstr_to_str, device_path_for_selector, disc_presence,
-    drive_info_from_shim, find_reopen_selector, map_shim_open_error,
+    drive_info_from_shim, find_reopen_selector, map_shim_open_error, shim_open_exclusive,
+    shim_open_quick,
 };
 use crate::error::Error;
 use crate::halt::{Halt, WAIT_SLICE};
@@ -256,6 +257,8 @@ unsafe extern "C" {
     fn shim_selftest_set_execute(kr: i32, status: u8, count: u64, sense: *const u8);
     fn shim_selftest_set_service_response(sr: u8);
     fn shim_selftest_fake_optical(on: i32);
+    fn shim_selftest_unmounts() -> i32;
+    fn shim_selftest_obtain_busy(quick: i32, cancel: *const u8) -> i32;
 }
 
 /// A wait that is never cancelled would run this long; every cancelled wait must end far sooner.
@@ -875,4 +878,40 @@ fn shim_selftest_a_stop_ends_the_reopen_wait() {
     assert!(!t.reopen_exhausted, "a Stop is not a spent wait");
     let r = t.prepare(1_000, Some(&halt));
     assert!(matches!(r, Err(Error::Halted)), "{r:?}");
+}
+
+/// The reopen inside `execute` has no token to stop it, so it waits for nothing: it begins no
+/// unmount of a drive it resolved, where the full open does.
+#[test]
+fn shim_selftest_a_quick_open_begins_no_unmount() {
+    let _globals = shim_globals();
+    let _fake = FakeOptical::on();
+    let selector = c"freemkv-no-such-device".as_ptr().cast::<u8>();
+    let before = unsafe { shim_selftest_unmounts() };
+    // The stand-in is no MMC device: both opens end at the plugin (-2), past the unmount step.
+    assert_eq!(unsafe { shim_open_quick(selector) }, -2);
+    assert_eq!(unsafe { shim_selftest_unmounts() }, before);
+    let halt = Halt::new();
+    assert_eq!(
+        unsafe { shim_open_exclusive(selector, cancel_byte(&halt)) },
+        -2
+    );
+    assert_eq!(unsafe { shim_selftest_unmounts() }, before + 1);
+}
+
+/// A drive another process holds costs a quick open one attempt and no retry sleep; the full
+/// open's retries end on a Stop.
+#[test]
+fn shim_selftest_a_quick_open_tries_exclusive_access_once() {
+    let _globals = shim_globals();
+    let t0 = Instant::now();
+    assert_eq!(unsafe { shim_selftest_obtain_busy(1, std::ptr::null()) }, 1);
+    assert!(
+        t0.elapsed() < Duration::from_millis(450),
+        "slept between attempts: {:?}",
+        t0.elapsed()
+    );
+    let (rc, wake) = cancel_during(|c| unsafe { shim_selftest_obtain_busy(0, c) });
+    assert_eq!(rc, SHIM_CANCELLED);
+    assert!(wake <= WAKE_BOUND, "retries woke {wake:?} after the cancel");
 }

@@ -632,12 +632,21 @@ pub(crate) fn read_unit(reader: &mut dyn SectorSource, lba: u32) -> Result<Optio
     let mut buf = vec![0u8; crate::aacs::content::ALIGNED_UNIT_LEN];
     match reader.read_sectors(lba, UNIT as u16, &mut buf, false) {
         Ok(n) if n == buf.len() => Ok(Some(buf)),
-        Err(e) if fatal_read(&e) => Err(e),
+        Err(e) if fatal_read_of(reader, &e) => Err(e),
         _ => Ok(None),
     }
 }
 
-pub(crate) fn fatal_read(e: &Error) -> bool {
+/// Whether `e`, from a read of `reader`, ends the acquisition instead of leaving a unit unread:
+/// a [`fatal_read`], or a live drive's failed `ioctl`. That one is an `IoError`, as is an image
+/// file's bad range, which costs only its units. A file states its capacity
+/// ([`SectorSource::capacity_sectors`]) and a drive has none to state, so that tells them apart.
+pub(crate) fn fatal_read_of(reader: &dyn SectorSource, e: &Error) -> bool {
+    fatal_read(e) || (matches!(e, Error::IoError { .. }) && reader.capacity_sectors() == 0)
+}
+
+// Fatal whatever was read: a Stop, a gone source, a transport failure the drive reported.
+fn fatal_read(e: &Error) -> bool {
     matches!(e, Error::Halted)
         || e.is_source_terminated()
         || (e.is_scsi_transport_failure() && !matches!(e, Error::IoError { .. }))

@@ -1637,8 +1637,8 @@ fn canonical_title_order_prefers_stream_richer_sibling_issue_45() {
     );
 }
 
-// The scan sorts by precomputed keys; they must order titles exactly as the public
-// comparators do, ties and oversize demotion included.
+// The scan sorts by precomputed keys and the public comparators compare the same keys:
+// both must give one order, ties, NaN durations and oversize demotion included.
 #[test]
 fn cached_title_keys_order_like_the_comparators() {
     let cap = 50_000_000_000u64;

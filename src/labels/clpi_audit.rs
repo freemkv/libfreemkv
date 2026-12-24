@@ -5,9 +5,10 @@
 //! `(coding_type, language)` seen per source, then classifies each key as CLPI-only,
 //! MPLS-only, Match, or Divergent.
 //!
-//! Each PlayItem has its own STN_table and only the first item's is parsed, so only a
-//! playlist's first-item clip whose STN kept a stream is auditable; other clips are
-//! left out entirely (CLPI-only means a real orphan PID, not "never compared").
+//! A playlist's streams are its primary PlayItem's STN table plus the PIDs only other
+//! PlayItems list, each compared with the clip that carries it. Only a primary clip whose
+//! STN kept a stream is audited in full; any other clip gets rows for the PIDs it added and
+//! no others (CLPI-only means a real orphan PID, not "never compared").
 //!
 //! [`audit`] returns [`ClpiVsMplsAudit`]; diagnostic only, not used by
 //! label selection.
@@ -131,28 +132,31 @@ pub fn audit(reader: &mut dyn SectorSource, udf: &UdfFs) -> ClpiVsMplsAudit {
         }
     });
 
-    // MPLS: `streams` comes from the primary PlayItem's STN table.
+    // MPLS: each stream under the clip whose STN table lists it.
     let mut mpls_by_key: BTreeMap<(String, u16), (u8, String)> = BTreeMap::new();
     let mut mpls_clips: Vec<String> = Vec::new();
     for_each_dir_file(reader, udf, "/BDMV/PLAYLIST", ".mpls", |_, data| {
         let Ok(pl) = crate::mpls::parse(&data) else {
             return;
         };
+        let primary = pl.primary_clip_id();
+        let mut primary_listed = false;
+        for (i, s) in pl.streams.iter().enumerate().filter(|(_, s)| s.pid != 0) {
+            let Some(clip_id) = pl.stream_clip_id(i) else {
+                continue;
+            };
+            primary_listed |= Some(clip_id) == primary;
+            mpls_by_key
+                .entry((clip_id.to_string(), s.pid))
+                .or_insert_with(|| (s.coding_type, s.language.clone()));
+        }
         // A primary clip is covered only if its STN kept a stream to compare.
-        if let Some(clip_id) = pl.primary_clip_id()
-            && pl.streams.iter().any(|s| s.pid != 0)
-        {
-            let clip_id = clip_id.to_string();
-            mpls_clips.push(clip_id.clone());
-            for s in pl.streams.iter().filter(|s| s.pid != 0) {
-                mpls_by_key
-                    .entry((clip_id.clone(), s.pid))
-                    .or_insert_with(|| (s.coding_type, s.language.clone()));
-            }
+        if let Some(clip_id) = primary.filter(|_| primary_listed) {
+            mpls_clips.push(clip_id.to_string());
         }
     });
 
-    // Merge views over auditable clips (those an MPLS STN describes).
+    // Merge views over auditable clips (those a primary STN describes).
     let covered: std::collections::BTreeSet<&str> = mpls_clips.iter().map(String::as_str).collect();
     let mut keys: std::collections::BTreeSet<&(String, u16)> = clpi_by_key
         .keys()

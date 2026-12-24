@@ -1047,7 +1047,7 @@ fn prove_hddvd(
         let mut buf = vec![0u8; n as usize * PACK_LEN];
         let got = match reader.read_sectors(lba, n as u16, &mut buf, false) {
             Ok(got) => got.min(buf.len()),
-            Err(e) if super::evidence::fatal_read(&e) => return Err(e),
+            Err(e) if super::evidence::fatal_read_of(reader, &e) => return Err(e),
             Err(_) => continue,
         };
         let mut cpi = None;

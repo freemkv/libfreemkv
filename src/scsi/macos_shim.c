@@ -534,12 +534,13 @@ static void da_claim_done(DADiskRef disk, DADissenterRef dissenter, void *ctx) {
     da_claim_result_release(r);
 }
 
-// Best-effort: claim the disk and register the mount-approval dissenter.
+// Best-effort: claim the disk and register the mount-approval dissenter, waiting up to
+// `wait_ms` for the claim (0: ask for it and go on; da_release settles it either way).
 // Returns 1 if claimed. The caller proceeds either way — ObtainExclusiveAccess
 // remains the hard gate; the claim is what keeps DA from remounting after it.
-static int da_hold(const char *bsd_name, const volatile uint8_t *cancel) {
+static int da_hold(const char *bsd_name, uint32_t wait_ms, const volatile uint8_t *cancel) {
     // Hold the lock only for the g_da_bsd / g_handle field mutations below; it
-    // is dropped before the bounded 5 s wait so legit claim waits aren't
+    // is dropped before the bounded claim wait so legit claim waits aren't
     // serialized behind it (and re-taken just to publish g_handle.da_claimed).
     pthread_mutex_lock(&g_handle_lock);
     strncpy(g_da_bsd, bsd_name, sizeof(g_da_bsd) - 1);
@@ -566,11 +567,11 @@ static int da_hold(const char *bsd_name, const volatile uint8_t *cancel) {
         da_claim_release, NULL, da_claim_done, r);
     pthread_mutex_unlock(&g_handle_lock);
 
-    // Bounded wait (5 s) so a wedged DA can't hang open(). On timeout the
+    // Bounded wait so a wedged DA can't hang open(). On timeout the
     // callback may still fire: keep our ref in da_pending for da_release,
     // which reaps it (and unclaims a late success) once callbacks are stopped.
     int claimed = 0;
-    int waited = sliced_sem_wait(r->sem, SHIM_DA_CLAIM_MS, cancel);
+    int waited = sliced_sem_wait(r->sem, wait_ms, cancel);
     int timed_out = waited != 0;
     if (!timed_out) {
         claimed = r->ok;
@@ -634,7 +635,28 @@ static volatile int g_selftest_fake_optical;
 
 int32_t shim_last_open_kr(void) { return g_last_open_kr; }
 
-int shim_open_exclusive(const char *selector, const volatile uint8_t *cancel) {
+// Unmounts begun by shim_open; the selftests check that a quick open begins none.
+static volatile int g_unmounts;
+
+// Take exclusive access: up to 10 attempts SHIM_SETTLE_MS apart while the unmount is not yet
+// released, or a single one when `quick`. SHIM_CANCELLED on cancel; else 0, with the last
+// attempt's result in `kr_out`.
+static int obtain_exclusive(SCSITaskDeviceInterface **scsi, int quick,
+                            const volatile uint8_t *cancel, kern_return_t *kr_out) {
+    int attempts = quick ? 1 : 10;
+    for (int attempt = 1; attempt <= attempts; attempt++) {
+        diagnostic("stage=ObtainExclusiveAccess attempt=%d", attempt);
+        *kr_out = (*scsi)->ObtainExclusiveAccess(scsi);
+        diagnostic_result("ObtainExclusiveAccess", *kr_out);
+        if (*kr_out == kIOReturnSuccess || quick) return 0;
+        if (sliced_sleep(SHIM_SETTLE_MS, cancel) == SHIM_CANCELLED) return SHIM_CANCELLED;
+    }
+    return 0;
+}
+
+// `quick`: one attempt that waits for nothing (no unmount, no access retry, no claim wait), for
+// a caller with no token to stop it. It fails where the disc has been mounted again.
+static int shim_open(const char *selector, const volatile uint8_t *cancel, int quick) {
     kern_return_t kr;
     HRESULT hr;
     SInt32 score = 0;
@@ -701,7 +723,8 @@ int shim_open_exclusive(const char *selector, const volatile uint8_t *cancel) {
     // killed unmount is fine: ObtainExclusiveAccess below is the real gate (-5).
     // No settle sleep after it: a drive not yet released is waited for by the
     // ObtainExclusiveAccess retry loop, so a prompt unmount costs no fixed delay.
-    if (bsd_name[0]) {
+    if (bsd_name[0] && !quick) {
+        g_unmounts++;
         char *const argv[] = {
             "diskutil", "unmountDisk", "force", bsd_name, NULL
         };
@@ -753,14 +776,7 @@ int shim_open_exclusive(const char *selector, const volatile uint8_t *cancel) {
         return -4;
     }
 
-    int cancelled = 0;
-    for (int retry = 0; retry < 10; retry++) {
-        diagnostic("stage=ObtainExclusiveAccess attempt=%d", retry + 1);
-        kr = (*g_handle.scsi)->ObtainExclusiveAccess(g_handle.scsi);
-        diagnostic_result("ObtainExclusiveAccess", kr);
-        if (kr == kIOReturnSuccess) break;
-        if (sliced_sleep(SHIM_SETTLE_MS, cancel) == SHIM_CANCELLED) { cancelled = 1; break; }
-    }
+    int cancelled = obtain_exclusive(g_handle.scsi, quick, cancel, &kr) == SHIM_CANCELLED;
     if (kr != kIOReturnSuccess) {
         g_last_open_kr = (int32_t)kr;
         (*g_handle.scsi)->Release(g_handle.scsi);
@@ -788,15 +804,24 @@ int shim_open_exclusive(const char *selector, const volatile uint8_t *cancel) {
     // dereferences a g_handle field it read before acquiring the lock, so a
     // teardown in the gap just leaves fresh state to overwrite. If any of those
     // allocations fails it returns early (0 → no claim). The lock is deliberately
-    // NOT held across da_hold's ~5 s self-locking claim wait, which would
+    // NOT held across da_hold's self-locking claim wait (up to 5 s), which would
     // serialize every open behind it.
     // A cancel during the claim wait undoes the whole open; da_release reaps the pending claim.
-    if (bsd_name[0] && da_hold(bsd_name, cancel) == SHIM_CANCELLED) {
+    if (bsd_name[0] && da_hold(bsd_name, quick ? 0 : SHIM_DA_CLAIM_MS, cancel) == SHIM_CANCELLED) {
         shim_close();
         return SHIM_CANCELLED;
     }
 
     return 0;
+}
+
+int shim_open_exclusive(const char *selector, const volatile uint8_t *cancel) {
+    return shim_open(selector, cancel, 0);
+}
+
+// One attempt at a drive already resolved once, without waiting; see shim_open.
+int shim_open_quick(const char *selector) {
+    return shim_open(selector, NULL, 1);
 }
 
 void shim_close(void) {
@@ -1021,6 +1046,11 @@ static IOReturn selftest_set_sg(void *task, SCSITaskSGElement *sg, UInt8 entries
 static IOReturn selftest_set_timeout(void *task, UInt32 ms) {
     (void)task; g_selftest_timeout_ms = ms; return kIOReturnSuccess;
 }
+// The fake's ObtainExclusiveAccess: always held elsewhere, each attempt counted.
+static volatile int g_selftest_obtain_attempts;
+static IOReturn selftest_obtain_busy(void *self) {
+    (void)self; g_selftest_obtain_attempts++; return kIOReturnExclusiveAccess;
+}
 // What the fake's ExecuteTaskSync reports; defaults to success (GOOD, TASK_COMPLETE, 0 bytes, no sense).
 static volatile IOReturn g_selftest_kr;
 static volatile SCSITaskStatus g_selftest_status;
@@ -1057,6 +1087,7 @@ static SCSITaskInterface **selftest_create_task(void *self) { (void)self; return
 
 static SCSITaskDeviceInterface g_selftest_device_vt = {
     .Release = selftest_release,
+    .ObtainExclusiveAccess = selftest_obtain_busy,
     .ReleaseExclusiveAccess = selftest_release_exclusive,
     .CreateSCSITask = selftest_create_task,
 };
@@ -1102,3 +1133,16 @@ __attribute__((visibility("hidden"))) void shim_selftest_set_service_response(un
 __attribute__((visibility("hidden"))) void shim_selftest_fake_optical(int on) { g_selftest_fake_optical = on; }
 
 __attribute__((visibility("hidden"))) unsigned int shim_selftest_last_timeout_ms(void) { return g_selftest_timeout_ms; }
+
+// Unmounts shim_open has begun so far in this process.
+__attribute__((visibility("hidden"))) int shim_selftest_unmounts(void) { return g_unmounts; }
+
+// Runs the exclusive-access step on a drive another process holds; the attempts it made, or
+// SHIM_CANCELLED.
+__attribute__((visibility("hidden"))) int shim_selftest_obtain_busy(int quick, const volatile uint8_t *cancel) {
+    kern_return_t kr = kIOReturnSuccess;
+    g_selftest_obtain_attempts = 0;
+    int rc = obtain_exclusive(&g_selftest_device, quick, cancel, &kr);
+    if (rc == SHIM_CANCELLED) return rc;
+    return kr == kIOReturnExclusiveAccess ? g_selftest_obtain_attempts : 0;
+}
