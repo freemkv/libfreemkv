@@ -2,22 +2,13 @@
 
 ## [1.8.13] — UNRELEASED
 
-### Fixed
+### Changed
 
-- **MKV audio tracks state the channel count of their main content.** The count was taken from the first frame that decoded, so a short stereo bumper ahead of the feature left a 5.1 or 7.1 AC-3, DTS or TrueHD track declared as 2 channels. It is now the count most of the track's frames carry, and the layout in a generated TrueHD track name follows it.
-- **VC-1 read back from MKV.** Access units without a frame start code (WVC1 from ASF sources) are reordered like the others instead of keeping their decode timestamp as presentation timestamp, and a file whose VC-1 track stalls can no longer make the reader hold gigabytes of other tracks' frames.
-- **VC-1 block timestamps in MKV always rise.** The first two pictures of a title, or pictures sharing one timestamp, could be written with the same block timestamp. After a damaged timestamp far ahead, the pictures that follow are back at their own time instead of being ordered by it.
-- **A requested default audio language prefers its exact code.** Asking for Cantonese (`yue`) could flag a Mandarin track, and Nynorsk a Bokmål one. The exact code now wins, a track tagged with the general language comes next, and a different specific code never matches.
-- `write_image` returns an error, and leaves no empty image behind, when the system refuses its writer thread; it panicked.
-- Stream labels in Bokmål, Nynorsk, Mandarin, Cantonese or a withdrawn code (`mol`, `scc`, `scr`) match a stream tagged with the general or current language code; two different specific codes still do not match each other.
+- Built against freemkv-unlock 1.8.13, whose Pioneer Renesas runtime unlock now writes its low-RAM callback pointers with verified 512-byte read-modify-write transfers so USB-SATA bridges no longer hang on 4-byte `WRITE BUFFER` writes.
 
 ### Removed
 
 - `MkvStream::create_with_default_audio` is no longer public; set `MuxOptions::default_audio_language`.
-
-### Changed
-
-- Built against freemkv-unlock 1.8.13, whose Pioneer Renesas runtime unlock now writes its low-RAM callback pointers with verified 512-byte read-modify-write transfers so USB-SATA bridges no longer hang on 4-byte `WRITE BUFFER` writes.
 
 ### Fixed
 
@@ -26,6 +17,12 @@
 - **An unplugged or reset drive is reported as such while keys are resolved (Linux).** A failed `ioctl` during key acquisition is again a drive error (E5000), not an unreadable part of the disc.
 - **Stop works while a faulted drive is reopened (macOS).** A command sent before the drive was back could unmount the disc and retry for tens of seconds without listening to Stop. It now makes one quick attempt; the wait for the drive stays, and a Stop ends it.
 - A crafted Blu-ray playlist can no longer stall a scan for minutes, and a crafted BD-J jar can no longer make it use gigabytes of memory.
+- **MKV audio tracks state the channel count of their main content.** The count was taken from the first frame that decoded, so a short stereo bumper ahead of the feature left a 5.1 or 7.1 AC-3, DTS or TrueHD track declared as 2 channels. It is now the count most of the track's frames carry, and the layout in a generated TrueHD track name follows it.
+- **VC-1 read back from MKV.** Access units without a frame start code (WVC1 from ASF sources) are reordered like the others instead of keeping their decode timestamp as presentation timestamp, and a file whose VC-1 track stalls can no longer make the reader hold gigabytes of other tracks' frames.
+- **VC-1 block timestamps in MKV always rise.** The first two pictures of a title, or pictures sharing one timestamp, could be written with the same block timestamp. After a damaged timestamp far ahead, the pictures that follow are back at their own time instead of being ordered by it.
+- **A requested default audio language prefers its exact code.** Asking for Cantonese (`yue`) could flag a Mandarin track, and Nynorsk a Bokmål one. The exact code now wins, a track tagged with the general language comes next, and a different specific code never matches.
+- `write_image` returns an error, and leaves no empty image behind, when the system refuses its writer thread; it panicked.
+- Stream labels in Bokmål, Nynorsk, Mandarin, Cantonese or a withdrawn code (`mol`, `scc`, `scr`) match a stream tagged with the general or current language code; two different specific codes still do not match each other.
 
 ## [1.8.12] — 2026-12-18
 
