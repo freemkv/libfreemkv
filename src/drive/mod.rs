@@ -104,10 +104,14 @@ pub struct Drive {
     progress: Option<Liveness>,
     /// AGIDs allocated through this Drive and not yet invalidated (§2.2 ledger).
     agids: u8,
-    /// What `init` or a scan set up in the drive, and whether it is still there.
+    /// Whether an unlock or AACS session in force is still there.
     setup: Setup,
-    /// `init` switched PER on, which the drive had off: a reset switches it off again.
-    per_is_ours: bool,
+    /// `init` read PER as on. That setting ends with the drive's power, as an unlock does.
+    per_at_init: bool,
+    /// The drive left the bus and came back since `init` or the last AACS handshake began.
+    returned: bool,
+    /// A reset the drive reported was logged.
+    reset_logged: bool,
     /// Commands that failed at the transport through [`Drive::dispatch`]; `init`
     /// compares it across the unlock to leave a just-faulted drive alone (#75).
     transport_faults: u64,
@@ -138,18 +142,15 @@ pub struct Drive {
     time_scale: u32,
 }
 
-/// What a Drive set up in the drive (unlock, AACS session, settings), all of it lost when the
-/// drive loses its power.
+/// Whether the unlock or AACS session a Drive counts on is still in force in the drive. It ends
+/// with the drive's power, and sectors read without it can be bus-encrypted and look good.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Setup {
-    /// Nothing: a reset takes nothing away.
-    None,
-    /// Just made. An unlock may reset the drive, which then reports it to the next command.
-    Fresh,
+    /// It is, or there is none.
     InPlace,
-    /// The drive reported a reset since; not checked yet.
+    /// The drive left the bus and came back; not checked yet.
     Doubtful,
-    /// Gone. What this drive would read could be bus-encrypted and look good.
+    /// Nothing shows that it survived. `init` ends this.
     Lost,
 }
 
@@ -273,8 +274,10 @@ impl Drive {
             slot,
             progress: None,
             agids: 0,
-            setup: Setup::None,
-            per_is_ours: false,
+            setup: Setup::InPlace,
+            per_at_init: false,
+            returned: false,
+            reset_logged: false,
             transport_faults: 0,
             bus_stage: crate::sector::bus_removal::BusStage::Passthrough,
             bus_gate: None,
@@ -296,11 +299,38 @@ impl Drive {
     /// read in software; `Passthrough` (a firmware/vendor unlock, or a non-bus
     /// disc) is a no-op. Every reader above the drive inherits the result.
     pub fn set_bus_stage(&mut self, stage: crate::sector::bus_removal::BusStage) {
-        let session = matches!(stage, crate::sector::bus_removal::BusStage::AacsHostKey(_));
-        if session && self.setup == Setup::None {
-            self.setup = Setup::InPlace;
-        }
         self.bus_stage = stage;
+        // The drive was away after the handshake this key is from.
+        if self.returned && self.setup == Setup::InPlace && self.has_session() {
+            self.setup = Setup::Doubtful;
+        }
+    }
+
+    /// An AACS handshake begins: what happened to the drive before does not touch its session.
+    pub(crate) fn begin_session(&mut self) {
+        self.returned = false;
+    }
+
+    // Whether reads count on an unlock or a session: only then can a sector come back
+    // bus-encrypted and be taken for a plain one, or be decrypted with a dead key.
+    fn counts_on_setup(&self) -> bool {
+        self.unlocked_by.is_some() || self.has_session()
+    }
+
+    fn has_session(&self) -> bool {
+        matches!(
+            self.bus_stage,
+            crate::sector::bus_removal::BusStage::AacsHostKey(_)
+        )
+    }
+
+    // The unlock and the session are void: whatever comes next is set up from nothing.
+    fn forget_setup(&mut self) {
+        self.unlocked_by = None;
+        self.oem_vid = None;
+        self.bus_stage = crate::sector::bus_removal::BusStage::Passthrough;
+        self.bus_gate = None;
+        self.setup = Setup::InPlace;
     }
 
     /// Gate host-key de-bussing with the disc's stream-file bus map (built by
@@ -498,9 +528,13 @@ impl Drive {
         }
         let mut r = self.dispatch(cdb, dir, buf, timeout_ms, token.as_ref());
         if read {
-            // It answered with a reset instead of the sectors: read again if it is still set up.
+            // The drive was away, and this was not sent: go on only if it is still set up.
             if self.setup == Setup::Doubtful {
                 self.ensure_set_up()?;
+                r = self.dispatch(cdb, dir, buf, timeout_ms, token.as_ref());
+            }
+            // Answered with the report of a reset instead of the sectors: ask again.
+            if self.setup == Setup::InPlace && r.as_ref().is_err_and(crate::scsi::reports_reset) {
                 r = self.dispatch(cdb, dir, buf, timeout_ms, token.as_ref());
             }
             self.check_token()?;
@@ -508,17 +542,16 @@ impl Drive {
         r
     }
 
-    // Before sectors are read: a drive that was reset may have lost what was set up in it, and
-    // could then return bus-encrypted or marginal sectors as good ones. For the caller such a
-    // drive is gone, as one off the bus is: open it again and set it up.
+    // Before sectors are read from a drive that was away: it may have lost its power. For the
+    // caller a drive without its setup is gone, as one off the bus is, until `init` runs.
     fn ensure_set_up(&mut self) -> Result<()> {
         if self.setup == Setup::Doubtful {
             let kept = self.kept_its_settings()?;
             tracing::warn!(
                 target: "freemkv::drive",
-                phase = "drive_reset",
+                phase = "drive_returned",
                 kept,
-                "the drive reports a reset; without its settings it must be opened and set up again"
+                "the drive left the bus and is back; without its settings it must be set up again"
             );
             self.setup = if kept { Setup::InPlace } else { Setup::Lost };
         }
@@ -530,26 +563,32 @@ impl Drive {
         Ok(())
     }
 
-    // Whether the PER setting survived the reset, and with it whatever else a power loss takes.
-    // Without that setting to go by, no. `Err`: a Stop, or the bus failed under the question.
+    // Whether the PER setting `init` read as on is on now: the drive kept its power, and with it
+    // the unlock and the session. `Err`: a Stop, or the bus failed under the question.
     fn kept_its_settings(&mut self) -> Result<bool> {
-        if !self.per_is_ours {
+        if !self.per_at_init {
             return Ok(false);
         }
         let faults = self.transport_faults;
         // Twice: the drive may answer the first with its own report of the reset.
         for _ in 0..2 {
-            let page = self.mode_sense_page(MODE_PAGE_ERROR_RECOVERY);
+            let on = self.reads_per_on();
             self.check_token()?;
             if self.transport_faults != faults {
                 return Err(crate::unlock_bridge::unlock_transport_error());
             }
-            if let Some(sense) = page {
-                let flags = error_recovery_flags_at(&sense).map(|at| sense[at]);
-                return Ok(flags.is_some_and(|f| f & ERP_FLAG_PER != 0));
+            if let Some(on) = on {
+                return Ok(on);
             }
         }
         Ok(false)
+    }
+
+    // The PER bit as the drive has it now; `None` without a readable error-recovery page.
+    fn reads_per_on(&mut self) -> Option<bool> {
+        let sense = self.mode_sense_page(MODE_PAGE_ERROR_RECOVERY)?;
+        let at = error_recovery_flags_at(&sense)?;
+        Some(sense[at] & ERP_FLAG_PER != 0)
     }
 
     /// A CDB inside a critical section entered before any cancel (§2.4 row 4): not
@@ -602,7 +641,20 @@ impl Drive {
         let busy = self.progress.as_ref().map(Liveness::busy);
         let mut dispatched = false;
         let r = (|| {
-            self.scsi.as_mut().prepare(timeout_ms, token)?;
+            if let Err(e) = self.scsi.as_mut().prepare(timeout_ms, token) {
+                if !crate::scsi::reports_reset(&e) {
+                    return Err(e);
+                }
+                // From here, before any command: the drive had left the bus and is open again.
+                self.returned = true;
+                if self.counts_on_setup() && self.setup == Setup::InPlace {
+                    self.setup = Setup::Doubtful;
+                }
+                if self.setup != Setup::InPlace && is_read_class(cdb) {
+                    return Err(e);
+                }
+                self.scsi.as_mut().prepare(timeout_ms, token)?;
+            }
             // Preparation can wait for recovery; Stop during that wait must
             // prevent every ordinary CDB, including non-READ commands.
             if let Some(token) = token {
@@ -621,16 +673,14 @@ impl Drive {
         if r.as_ref().is_err_and(Error::is_scsi_transport_failure) {
             self.transport_faults += 1;
         }
-        match (&r, self.setup) {
-            (Ok(_), Setup::Fresh) => self.setup = Setup::InPlace,
-            // A reset reported after a fault is that fault's.
-            (Err(e), Setup::Fresh) if e.is_scsi_transport_failure() => {
-                self.setup = Setup::InPlace;
-            }
-            (Err(e), Setup::InPlace) if crate::scsi::reports_reset(e) => {
-                self.setup = Setup::Doubtful;
-            }
-            _ => {}
+        if dispatched && r.as_ref().is_err_and(crate::scsi::reports_reset) && !self.reset_logged {
+            self.reset_logged = true;
+            tracing::warn!(
+                target: "freemkv::drive",
+                phase = "drive_reset",
+                opcode = cdb.first().copied().unwrap_or(0),
+                "the drive reports that it was reset; going on (further reports are not logged)"
+            );
         }
         r
     }
@@ -974,19 +1024,33 @@ impl Drive {
     /// disc-independent, and the AACS/CSS handshakes run later, gated on disc kind.
     /// A transport fault aborts init; other errors fall through to stock mode.
     ///
-    /// A drive that later loses its power loses this too. Its reads then fail with
-    /// [`Error::DeviceNotFound`] until it is opened, initialized and scanned again.
+    /// An unlocked drive, or one with an AACS session, that leaves the bus and comes back may
+    /// have lost that. If it cannot be shown to have kept it, its reads fail with
+    /// [`Error::DeviceNotFound`] until this has run again. The disc must then be scanned again.
     pub fn init(&mut self) -> Result<()> {
-        self.ensure_set_up()?;
+        let was_lost = self.setup != Setup::InPlace;
+        if was_lost {
+            self.forget_setup();
+        }
+        let r = self.init_drive();
+        if r.is_err() && was_lost {
+            self.setup = Setup::Lost;
+        }
+        r
+    }
+
+    fn init_drive(&mut self) -> Result<()> {
+        self.per_at_init = false;
+        self.returned = false;
         let t0 = std::time::Instant::now();
         tracing::info!(target: "freemkv::drive", phase = "init", "begin");
         // Drive-prep runs for EVERY disc, DVD INCLUDED — drive features are
         // disc-independent; AACS/CSS handshakes run LATER, gated on disc kind. A
         // transport fault aborts init (v1.1.0 invariant); other errors fall through.
         let drive_id = self.drive_id.clone();
-        let faults_at_start = self.transport_faults;
+        let faults_before = self.transport_faults;
         let (matched, unlock_res) = crate::unlock_bridge::run_features(self, &drive_id);
-        let unlock_faults = self.transport_faults - faults_at_start;
+        let unlock_faults = self.transport_faults - faults_before;
         // §2.3 reclassification: a Stop is `Halted` before any other result mapping, so
         // the refused CDBs it caused never read as a dead bus.
         self.check_token()?;
@@ -1037,14 +1101,15 @@ impl Drive {
             if self.transport_faults == faults_before {
                 self.enable_recovered_error_reporting();
             }
+            if self.transport_faults == faults_before {
+                self.per_at_init = self.reads_per_on() == Some(true);
+            }
         }
-        if r.is_ok() {
-            let faulted = self.transport_faults != faults_at_start;
-            self.setup = if faulted {
-                Setup::InPlace
-            } else {
-                Setup::Fresh
-            };
+        if r.is_ok() && self.setup != Setup::InPlace {
+            // It was away meanwhile. This unlock is a new one, an AACS session is not.
+            self.bus_stage = crate::sector::bus_removal::BusStage::Passthrough;
+            self.bus_gate = None;
+            self.setup = Setup::InPlace;
         }
         tracing::info!(
             target: "freemkv::drive",
@@ -1184,8 +1249,6 @@ impl Drive {
             tracing::debug!(target: "freemkv::drive", "MODE SENSE error-recovery page unavailable; leaving drive defaults");
             return false;
         };
-        let per_was_off =
-            error_recovery_flags_at(&sense).is_some_and(|at| sense[at] & ERP_FLAG_PER == 0);
         let Some(payload) = build_error_recovery_select_payload(&sense) else {
             tracing::debug!(target: "freemkv::drive", "error-recovery page malformed/short; leaving drive defaults");
             return false;
@@ -1207,7 +1270,6 @@ impl Drive {
         let mut buf = payload;
         match self.exec(&cdb, crate::scsi::DataDirection::ToDevice, &mut buf, 5_000) {
             Ok(_) => {
-                self.per_is_ours |= per_was_off;
                 tracing::info!(target: "freemkv::drive", phase = "error_recovery", "recovered-error reporting enabled (PER=1) — marginal reads will surface instead of committing silently");
                 true
             }

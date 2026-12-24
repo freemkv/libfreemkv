@@ -207,7 +207,7 @@ pub struct MacScsiTransport {
     /// True once a bounded reopen wait timed out, preventing repeated multi-second
     /// stalls on subsequent commands while the drive remains gone.
     reopen_exhausted: bool,
-    /// The drive left the bus and was found again; no command was told yet.
+    /// The drive left the bus and was found again; `prepare` has not said so yet.
     came_back: bool,
 }
 
@@ -345,7 +345,11 @@ impl ScsiTransport for MacScsiTransport {
         if let Some(h) = halt {
             h.check()?;
         }
-        self.recover_with_budget(reopen_budget(timeout_ms), halt)
+        self.recover_with_budget(reopen_budget(timeout_ms), halt)?;
+        match std::mem::take(&mut self.came_back) {
+            true => Err(super::came_back()),
+            false => Ok(()),
+        }
     }
 
     fn last_sense_progress(&self) -> Option<u16> {
@@ -394,16 +398,13 @@ impl ScsiTransport for MacScsiTransport {
 
         // If a previous fault left the handle closed, try one quick reopen that waits for
         // nothing (raw callers skip `prepare()`; there is no token here) before fast-failing.
-        if self.handle_dead && !self.try_reopen_once(None)? {
+        // A drive found here after it left the bus fails this one command: `prepare` says it.
+        if self.handle_dead && (!self.try_reopen_once(None)? || self.came_back) {
             return Err(Error::ScsiError {
                 opcode: cdb.first().copied().unwrap_or(0),
                 status: super::SCSI_STATUS_TRANSPORT_FAILURE,
                 sense: None,
             });
-        }
-
-        if std::mem::take(&mut self.came_back) {
-            return Err(super::came_back(cdb.first().copied().unwrap_or(0)));
         }
 
         let exec_t0 = Instant::now();

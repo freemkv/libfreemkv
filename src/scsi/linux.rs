@@ -154,13 +154,22 @@ fn seen_drive(name: &str, device: &Path) -> Option<SeenDrive> {
     let read = |field: &str| sysfs_text(&device.join(field));
     Some(SeenDrive {
         node: name.to_string(),
-        entry: String::new(),
+        entry: attachment_of(&device),
         place: port_of(&device).unwrap_or_default(),
         vendor: read("vendor"),
         model: read("model"),
         firmware: read("rev"),
         serial: serial_of(&device),
     })
+}
+
+// The kernel's number for this device directory. It counts them up (since 4.14), so a drive
+// that went away and is back has another one.
+fn attachment_of(device: &Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(device)
+        .map(|m| m.ino().to_string())
+        .unwrap_or_default()
 }
 
 fn sysfs_text(file: &Path) -> String {
@@ -232,7 +241,7 @@ pub struct SgIoTransport {
 struct Whereabouts {
     path: PathBuf,
     target: ReopenTarget,
-    /// The drive left the bus and was found again; no command was told yet.
+    /// The drive left the bus and was found again; `prepare` has not said so yet.
     came_back: bool,
 }
 
@@ -329,8 +338,8 @@ impl Reopener {
             );
             let mut w = whereabouts(&self.whereabouts);
             w.path = path;
+            w.came_back |= w.target.came_back(&drive);
             w.target.moved_to(drive);
-            w.came_back = true;
             return Some(fd);
         }
         None
@@ -669,7 +678,11 @@ impl Drop for SgIoTransport {
 
 impl ScsiTransport for SgIoTransport {
     fn prepare(&mut self, timeout_ms: u32, halt: Option<&crate::halt::Halt>) -> Result<()> {
-        self.prepare_fd(timeout_ms, halt)
+        self.prepare_fd(timeout_ms, halt)?;
+        match std::mem::take(&mut whereabouts(&self.whereabouts).came_back) {
+            true => Err(super::came_back()),
+            false => Ok(()),
+        }
     }
 
     fn last_sense_progress(&self) -> Option<u16> {
@@ -710,9 +723,6 @@ impl ScsiTransport for SgIoTransport {
 
         // Direct raw callers intentionally wait without an operation token.
         self.prepare_fd(timeout_ms, None)?;
-        if std::mem::take(&mut whereabouts(&self.whereabouts).came_back) {
-            return Err(super::came_back(opcode));
-        }
 
         if data.len() > u32::MAX as usize {
             return Err(Error::ScsiError {

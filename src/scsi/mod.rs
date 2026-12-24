@@ -358,18 +358,20 @@ pub(crate) fn parse_sense_progress(sense: &[u8], sb_len_wr: u8) -> Option<u16> {
 // SPC-4 ASC 29h: POWER ON, RESET, OR BUS DEVICE RESET OCCURRED, and its variants.
 const ASC_RESET_OCCURRED: u8 = 0x29;
 
-/// The drive reports that it was reset: its settings and sessions may be gone.
+/// The report of a reset. From `execute` it is the drive's own; from `prepare` it is
+/// `came_back`'s.
+#[cfg(any(feature = "rip", test))]
 pub(crate) fn reports_reset(e: &Error) -> bool {
     e.scsi_sense()
         .is_some_and(|s| s.is_unit_attention() && s.asc == ASC_RESET_OCCURRED)
 }
 
-/// What the first command is answered, unsent, after a drive that had left the bus was
-/// reopened: the 06/29/00 the drive itself had for whoever came first, which was the system.
+/// What [`ScsiTransport::prepare`] says, once, after a drive that had left the bus was opened
+/// again: 06/29/00. The drive's own report went to the system, which was there first.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn came_back(opcode: u8) -> Error {
+pub(crate) fn came_back() -> Error {
     Error::ScsiError {
-        opcode,
+        opcode: 0,
         status: 0x02,
         sense: Some(ScsiSense {
             sense_key: SENSE_KEY_UNIT_ATTENTION,
@@ -407,6 +409,9 @@ pub trait ScsiTransport: Send {
     /// Prepare userspace transport state before dispatch. Operation callers may
     /// supply a token so waits can stop before any hardware command is issued.
     /// Raw execution and permitted post-cancel work use no token.
+    ///
+    /// A backend that had to open its drive again because it left the bus says so once, with a
+    /// 06/29/00 `ScsiError`. It is ready then: the next call succeeds.
     fn prepare(&mut self, _timeout_ms: u32, _halt: Option<&crate::halt::Halt>) -> Result<()> {
         Ok(())
     }

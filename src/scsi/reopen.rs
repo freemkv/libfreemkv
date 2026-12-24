@@ -8,6 +8,8 @@
 //!
 //! Two swaps cannot be told from a return: a drive of the same model without a serial number
 //! put into the lost one's port, and one with the same (cloned) number attached after the fault.
+//! On macOS both bays of one USB enclosure are one port and one number, so a second drive that
+//! appears there after the open, while the first is gone for good, is the first case too.
 //!
 //! Only what the system already knows is compared: a bridge that just faulted is sent no
 //! command to ask who it is. The rules hold on every platform and are tested on all of them.
@@ -34,8 +36,8 @@ pub(crate) fn reopen_budget(timeout_ms: u32) -> Duration {
 pub(crate) struct SeenDrive {
     /// What the platform opens it by now (`sg3`, `ioreg:4295000001`).
     pub(crate) node: String,
-    /// The name of this one attachment, never given to another (IOKit's registry entry).
-    /// Empty where the system has none, as on Linux.
+    /// The system's own number for this one attachment: another one after the drive was away.
+    /// Empty where it is not known.
     pub(crate) entry: String,
     /// The port it is plugged into. Never a number the system hands to the next drive.
     pub(crate) place: String,
@@ -120,7 +122,12 @@ impl ReopenTarget {
         let alike: Vec<&SeenDrive> = present.iter().filter(|d| d.could_be(&self.drive)).collect();
         self.twin_seen |= alike.len() > 1;
 
-        let same = |d: &&SeenDrive| d.is_same_attachment(&self.drive);
+        // Named by its attachment, and in no contradiction with the rest.
+        let same = |d: &&SeenDrive| {
+            d.is_same_attachment(&self.drive)
+                && d.same_identity(&self.drive)
+                && (self.drive.place.is_empty() || d.at_same_place(&self.drive))
+        };
         if let Some(d) = present.iter().find(same) {
             return Some(d.clone());
         }
@@ -146,7 +153,6 @@ impl ReopenTarget {
     }
 
     /// Whether `drive`, which [`find`](Self::find) returned, went away and came back.
-    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn came_back(&self, drive: &SeenDrive) -> bool {
         !drive.is_same_attachment(&self.drive)
     }

@@ -2636,3 +2636,44 @@ fn init_ends_the_lost_state() {
     let r = read_a_sector(&mut d);
     assert!(matches!(r, Ok(2048)), "{r:?}");
 }
+
+// A scan wires the session's key in at its end. A drive that was away since the handshake no
+// longer has that session; one that was away before it does.
+#[test]
+fn a_session_the_drive_left_before_it_was_wired_in_is_not_counted_on() {
+    use crate::sector::bus_removal::BusStage;
+    for left_after_the_handshake in [false, true] {
+        let state = SharedDrive::default();
+        let mut d = session(&state, false);
+        if !left_after_the_handshake {
+            lose_power(&state);
+            assert_eq!(read_a_sector(&mut d).ok(), Some(2048));
+        }
+        d.begin_session();
+        if left_after_the_handshake {
+            lose_power(&state);
+            assert_eq!(read_a_sector(&mut d).ok(), Some(2048));
+        }
+        d.set_bus_stage(BusStage::from_read_data_key(Some([7; 16])));
+        if left_after_the_handshake {
+            assert_reads_as_lost(&mut d, &state);
+        } else {
+            assert_eq!(read_a_sector(&mut d).ok(), Some(2048));
+        }
+    }
+}
+
+// An unlocked drive that was away while a later init failed is as lost as before.
+#[test]
+fn a_failed_init_does_not_end_the_lost_state() {
+    let state = SharedDrive::default();
+    let mut d = session(&state, true);
+    lose_power(&state);
+    assert_reads_as_lost(&mut d, &state);
+    d.halt();
+    assert!(matches!(d.init(), Err(Error::Halted)));
+    d.attach(&Halt::new());
+    assert_reads_as_lost(&mut d, &state);
+    d.init().expect("init");
+    assert_eq!(read_a_sector(&mut d).ok(), Some(2048));
+}

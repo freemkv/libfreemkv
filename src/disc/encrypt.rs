@@ -492,6 +492,7 @@ pub(super) fn aacs_bus_step(
     opts: &ScanOptions,
 ) -> Result<BusOutcome> {
     let t0 = std::time::Instant::now();
+    session.begin_session();
     let r = bus_step_guard(session, |s| Disc::do_handshake_cert(s, opts))?;
     tracing::info!(
         target: "freemkv::scan",
