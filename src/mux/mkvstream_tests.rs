@@ -4837,3 +4837,60 @@ fn the_default_audio_flag_skips_a_leading_track_that_is_not_the_main_programme()
     ];
     assert_eq!(defaults(&no_programme, None), [true, false]);
 }
+
+// The requested code itself wins over the general language, and a different specific code of
+// that language never answers for it: Cantonese does not flag a Mandarin track.
+#[test]
+fn a_requested_default_audio_language_prefers_its_exact_code() {
+    let flagged = |langs: &[&str], pref: &str| -> usize {
+        let mut title = h264_title();
+        for (i, &lang) in langs.iter().enumerate() {
+            title
+                .streams
+                .push(crate::disc::Stream::Audio(crate::disc::AudioStream {
+                    pid: 0x1100 + i as u16,
+                    codec: Codec::Ac3,
+                    channels: crate::disc::AudioChannels::Stereo,
+                    language: lang.into(),
+                    sample_rate: crate::disc::SampleRate::S48,
+                    secondary: false,
+                    purpose: crate::disc::LabelPurpose::Normal,
+                    label: Default::default(),
+                }));
+            title.codec_privates.push(None);
+        }
+        let s = MkvStream::create_with_default_audio(
+            Box::new(Cursor::new(Vec::new())),
+            &title,
+            None,
+            Some(pref),
+        )
+        .unwrap();
+        let flags: Vec<bool> = pending_tracks(&s)
+            .iter()
+            .filter(|t| t.track_type == 2)
+            .map(|t| t.is_default)
+            .collect();
+        assert_eq!(flags.iter().filter(|&&d| d).count(), 1, "{langs:?} {pref}");
+        flags.iter().position(|&d| d).unwrap()
+    };
+    let cases: [(&[&str], &str, usize); 11] = [
+        // The exact code, wherever it is listed.
+        (&["cmn", "yue"], "yue", 1),
+        (&["zho", "yue"], "yue", 1),
+        (&["nob", "nno"], "nno", 1),
+        (&["nob", "nno"], "nn-NO", 1),
+        (&["cmn", "zho"], "chi", 1),
+        (&["cmn", "chi"], "zh", 1),
+        // Only another specific code: no match, the disc's first track stays.
+        (&["eng", "cmn"], "yue", 0),
+        (&["eng", "nob"], "nno", 0),
+        // The general language answers when the exact code is absent, both ways.
+        (&["eng", "zho"], "yue", 1),
+        (&["eng", "cmn"], "zho", 1),
+        (&["eng", "nno"], "no", 1),
+    ];
+    for (langs, pref, want) in cases {
+        assert_eq!(flagged(langs, pref), want, "{langs:?} {pref}");
+    }
+}

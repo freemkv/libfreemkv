@@ -171,3 +171,15 @@ fn unreadable_picture_types_are_reported_once_per_track() {
         .collect();
     assert_eq!(warned, ["0", "1"]);
 }
+
+// The last anchor is placed from the pictures around it, not from a damaged block timestamp
+// far ahead of them.
+#[test]
+fn the_last_anchor_is_placed_after_the_latest_picture_not_the_largest_timestamp() {
+    let mut v = VfwPts::new([(0, Some(SEQ.to_vec()))]).unwrap();
+    for (dts, ptype) in [(0, I), (T, P), (2 * T, P), (5_000 * T, B), (4 * T, P)] {
+        v.push(frame(0, dts, pic(ptype)));
+    }
+    v.finish();
+    assert_eq!(drain(&mut v).last(), Some(&(0, 5 * T)));
+}

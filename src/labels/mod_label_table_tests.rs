@@ -442,6 +442,27 @@ fn a_playlist_hint_is_empty_only_without_id_and_filename() {
     assert!(!name.is_empty());
 }
 
+// A specific code is its general language, but two of them are two languages: a label for the
+// one must never settle on, or be agreed with by, a stream of the other.
+#[test]
+fn two_specific_codes_of_one_general_language_never_match() {
+    for (a, b, general) in [
+        ("cmn", "yue", ["zho", "chi"]),
+        ("nob", "nno", ["nor", "NOR"]),
+    ] {
+        for (x, y) in [(a, b), (b, a)] {
+            assert!(!same_language(x, y), "{x} vs {y}");
+            assert!(!languages_compatible(x, y), "{x} vs {y}");
+            assert!(!languages_agree(&x.to_ascii_uppercase(), y), "{x} vs {y}");
+            for g in general {
+                assert!(same_language(x, g) && same_language(g, x), "{x} vs {g}");
+            }
+        }
+    }
+    // Withdrawn codes are synonyms, not members.
+    assert!(same_language("mol", "ron") && same_language("mol", "rum"));
+}
+
 // The allocation-free comparisons answer as the lowercasing forms they replaced: language
 // equality across /B and /T codes and case, and codec-hint substring checks.
 #[test]

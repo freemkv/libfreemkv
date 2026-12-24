@@ -6264,3 +6264,179 @@ fn the_default_audio_language_option_reaches_the_output_file() {
     assert_eq!(defaults(None), [true, false]);
     assert_eq!(defaults(Some("de")), [false, true]);
 }
+
+// A title whose opening window hit the hold cap has its first two blocks one tick apart.
+// That step is no frame period: the last anchor, which no later one places, still comes one
+// frame after the last picture when the file is read back.
+#[test]
+fn vc1_blocks_a_tick_apart_do_not_become_the_frame_period_on_read_back() {
+    const S: i64 = 1_000_000_000;
+    const T: i64 = 41_666_667;
+    let mut frames = vec![(0, S, true, vc1_pic(VC1_I))];
+    frames.extend((0..40).map(|i| (1, S + i * 32_000_000, true, vec![0u8; 8])));
+    for (slot, ptype) in [
+        (3, VC1_P),
+        (1, VC1_B),
+        (2, VC1_B),
+        (6, VC1_P),
+        (4, VC1_B),
+        (5, VC1_B),
+    ] {
+        frames.push((0, S + slot * T, false, vc1_pic(ptype)));
+    }
+    let tracks = [vc1_track(), make_audio_track()];
+    let (data, _) = mux_stamped("freemkv 1.8.12 (g0000000)", &tracks, &frames);
+    let back = read_back_pts(&data, 0);
+    assert_eq!(back.len(), 7);
+    let after_the_last_b = back[4] - back[6];
+    assert!(
+        (after_the_last_b - T).abs() <= 200_000,
+        "the last anchor is {after_the_last_b} ns after the last B: {back:?}"
+    );
+}
+
+// Block timestamps (ns, first block 0) of a VC-1 track whose pictures, in decode order, sit
+// at these display slots of one frame each, within the marks of one long clip that their
+// byte offsets name (so a timestamp far off its neighbours is kept, not trimmed).
+fn vc1_blocks_at_slots(slots: &[i64]) -> Vec<i64> {
+    const T: i64 = 41_666_667;
+    let clip = crate::disc::Clip {
+        marks_on_pes_clock: true,
+        feed_span: Some((0, 1 << 30)),
+        clip_id: "00000".into(),
+        in_time: 100 * 45_000,
+        out_time: 4000 * 45_000,
+        duration_secs: 3900.0,
+        source_packets: 0,
+    };
+    let shared = Arc::new(Mutex::new(Cursor::new(Vec::new())));
+    let writer = SharedWriter(shared.clone());
+    let mut muxer =
+        MkvMuxer::new_with_app(writer, &[vc1_track()], &[], None, 0.0, &[], PTS_STAMPED).unwrap();
+    muxer.set_clips(&[clip]);
+    for (i, &slot) in slots.iter().enumerate() {
+        // I P B B P B B ...
+        let ptype = match i {
+            0 => VC1_I,
+            _ if i % 3 == 1 => VC1_P,
+            _ => VC1_B,
+        };
+        let pts = 100_000_000_000 + slot * T;
+        let byte = Some(i as u64 * 10_000);
+        muxer
+            .write_frame_at(0, pts, i == 0, &vc1_pic(ptype), None, None, byte, None)
+            .unwrap();
+    }
+    muxer.finish().unwrap();
+    let data = shared.lock().unwrap().clone().into_inner();
+    read_back_pts(&data, 0)
+}
+
+// One or two damaged timestamps minutes ahead of their neighbours do not hold the pictures
+// after them there: the next good picture is back at its place, within the reorder depth,
+// and from the next B on every block has the timestamp it has in the undamaged stream.
+#[test]
+fn vc1_blocks_recover_at_the_next_good_picture_after_a_timestamp_far_ahead() {
+    const T: i64 = 41_666_667;
+    let good = [1i64, 4, 2, 3, 7, 5, 6, 10, 8, 9, 13, 11, 12, 16, 14, 15];
+    let want = vc1_blocks_at_slots(&good);
+    assert!(want.windows(2).all(|w| w[0] < w[1]), "{want:?}");
+    for damaged in [&[(4usize, 5_000i64)][..], &[(4, 5_000), (5, 5_010)]] {
+        let mut slots = good;
+        for &(i, slot) in damaged {
+            slots[i] = slot;
+        }
+        let got = vc1_blocks_at_slots(&slots);
+        assert_eq!(got.len(), good.len());
+        let next = 4 + damaged.len();
+        for i in next..good.len() {
+            let off = (got[i] - want[i]).abs();
+            let allowed = if i < 8 { 2 * T + 200_000 } else { 100_000 };
+            assert!(off <= allowed, "{damaged:?}: block {i} is {off} ns off");
+        }
+        assert!(
+            got[next..].windows(2).all(|w| w[0] < w[1]),
+            "{damaged:?}: {got:?}"
+        );
+    }
+}
+
+// Missing content is no damage: the timestamps behind a real gap stay where they are and
+// keep rising, and a single picture far behind its neighbours does not step back.
+#[test]
+fn vc1_blocks_rise_across_a_real_gap_and_a_picture_far_behind() {
+    let gap = vc1_blocks_at_slots(&[1, 4, 2, 3, 804, 802, 803, 807, 805, 806, 810, 808, 809]);
+    assert!(gap.windows(2).all(|w| w[0] < w[1]), "{gap:?}");
+    assert!(gap[5] - gap[4] > 30_000_000_000, "{gap:?}");
+    let behind = vc1_blocks_at_slots(&[101, 104, 102, 103, 107, 5, 106, 110, 108, 109]);
+    assert!(behind.windows(2).all(|w| w[0] < w[1]), "{behind:?}");
+}
+
+// A DTS access unit whose extension substream states no channel total (no static fields):
+// a 5.1 core that may be the core of a 7.1 stream.
+fn dts_hd_au_without_a_total() -> Vec<u8> {
+    let mut au = super::super::codec::dts::tests::dts_au(9, 1, false, Some(8));
+    // bStaticFieldsPresent, bit 67 of the extension behind the 96-byte core.
+    au[96 + 8] &= !0x10;
+    au
+}
+
+// Such access units cast no vote, however many there are and whether they come first or
+// later. A track with nothing else still takes the core's count over a guess.
+#[test]
+fn dts_hd_frames_without_a_readable_total_cast_no_vote() {
+    use super::super::codec::dts::tests::dts_au;
+    let core_only = dts_hd_au_without_a_total();
+    let full = dts_au(9, 1, false, Some(8));
+    for frames in [
+        stretches(&full, 20, &core_only, 60),
+        stretches(&core_only, 60, &full, 20),
+        stretches(&core_only, 60, &full, 3),
+        stretches(&full, 3, &core_only, 60),
+    ] {
+        for declared in [0, 6] {
+            assert_eq!(
+                channels_after(ebml::CODEC_DTS, declared, &frames),
+                Some(8),
+                "declared {declared}"
+            );
+        }
+    }
+    let nothing_else = stretches(&core_only, 40, &core_only, 0);
+    for declared in [0, 6] {
+        assert_eq!(
+            channels_after(ebml::CODEC_DTS, declared, &nothing_else),
+            Some(6)
+        );
+    }
+}
+
+// The layout in a generated TrueHD track name follows the settled channel count, as the
+// name was made from the opening clip too. A name that is not the generated one is kept.
+#[test]
+fn a_generated_truehd_name_states_the_main_content_s_layout() {
+    let (stereo, main) = (truehd_au(1 << 15), truehd_au(0x1F));
+    for (name, want) in [
+        ("Dolby TrueHD 2.0", "Dolby TrueHD 7.1"),
+        ("Dolby TrueHD Atmos 2.0", "Dolby TrueHD Atmos 7.1"),
+        ("Dolby TrueHD", "Dolby TrueHD"),
+        ("Isolated Score 2.0", "Isolated Score 2.0"),
+    ] {
+        let mut audio = make_audio_track();
+        audio.codec_id = ebml::CODEC_TRUEHD;
+        audio.channels = 2;
+        audio.name = name.into();
+        let mut frames = vec![(0usize, 0i64, true, vec![1u8, 2])];
+        for (i, au) in stretches(&stereo, 20, &main, 60).into_iter().enumerate() {
+            frames.push((1, i as i64 * 20_000_000, true, au.to_vec()));
+        }
+        let (data, _) = mux_to_bytes(&[make_video_track(), audio], &[], &frames);
+        let (start, size) = track_entries(&data)[1];
+        let (_, off, len) = master_children(&data, start, size)
+            .into_iter()
+            .find(|(id, _, _)| *id == ebml::TRACK_NAME)
+            .expect("a track name");
+        let got = std::str::from_utf8(&data[off..off + len as usize]).unwrap();
+        assert_eq!(got, want);
+    }
+}
