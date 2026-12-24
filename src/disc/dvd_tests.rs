@@ -3196,3 +3196,21 @@ fn resolve_subpicture_16x9_keeps_wide_stream_zero_when_nothing_collides() {
         vec![Some(0x21), Some(0x22)]
     );
 }
+
+/// Of the fields that could tell wide-0 entries apart, the one that separates the most wins,
+/// so no language is lost to a field that repeats an id; letterbox wins a tie.
+#[test]
+fn resolve_subpicture_16x9_takes_the_field_that_separates_the_most_entries() {
+    use crate::ifo::{DvdAspect, resolve_subpicture_ids};
+    let ids = |ctls: &[u32]| resolve_subpicture_ids(ctls, DvdAspect::R16x9);
+    // Letterbox 1, 1, 2; pan-scan 1, 2, 3.
+    assert_eq!(
+        ids(&[0x8000_0101, 0x8000_0102, 0x8000_0203]),
+        vec![Some(0x21), Some(0x22), Some(0x23)]
+    );
+    // Letterbox 1, 2; pan-scan 3, 4.
+    assert_eq!(
+        ids(&[0x8000_0103, 0x8000_0204]),
+        vec![Some(0x21), Some(0x22)]
+    );
+}

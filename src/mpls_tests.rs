@@ -1672,3 +1672,33 @@ fn a_later_items_entry_replaces_only_an_unusable_one() {
         ]
     );
 }
+
+/// The STN entries one playlist may hold are bounded. Past the bound the play items are all
+/// kept, no further table is read, and the playlist says it is not whole.
+#[test]
+fn stn_entries_past_the_cap_are_dropped_and_mark_the_playlist_truncated() {
+    const PER_ITEM: usize = 255;
+    let table = |pid: u16| vec![build_stream_entry_audio(pid, 0x81, 6, 1, b"eng"); PER_ITEM];
+    let counts = [0, PER_ITEM as u8, 0, 0, 0, 0, 0, 0];
+    // 1028 items hold 262,140 entries; one more passes 262,144.
+    let mut items = vec![item_with_counts(b"00001", 90_000, counts, &table(0x1100)); 1028];
+    let whole = parse(&build_mpls_raw_items(&items)).expect("parse");
+    assert!(!whole.truncated);
+    items.push(item_with_counts(b"00002", 9_000, counts, &table(0x1101)));
+    // Small enough to fit under the bound: still not read once a table was dropped.
+    items.push(item_with_counts(
+        b"00003",
+        9_000,
+        [0, 1, 0, 0, 0, 0, 0, 0],
+        &[build_stream_entry_audio(0x1102, 0x81, 6, 1, b"eng")],
+    ));
+    let (pl, events) =
+        crate::testlog::capture(|| parse(&build_mpls_raw_items(&items)).expect("parse"));
+    assert_eq!(pl.play_items.len(), 1030);
+    assert!(pl.streams.iter().all(|s| s.pid == 0x1100));
+    assert!(pl.truncated, "a cut stream list must not read as whole");
+    let warned = |e: &&crate::testlog::CapturedEvent| {
+        e.target == "freemkv::mpls" && e.level == tracing::Level::WARN
+    };
+    assert_eq!(events.iter().filter(warned).count(), 1, "{events:?}");
+}

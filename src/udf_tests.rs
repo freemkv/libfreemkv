@@ -1870,6 +1870,68 @@ fn prefetch_ranges_keeps_the_near_ranges_after_a_failed_one() {
 }
 
 #[test]
+fn prefetch_ranges_keeps_the_healthy_ranges_of_a_failed_command() {
+    // One command covers three ranges. A bad sector between them costs none of them, and one
+    // inside a range costs that range alone.
+    struct FailsAt(u32);
+    impl SectorSource for FailsAt {
+        fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], _: bool) -> Result<usize> {
+            if (lba..lba + count as u32).contains(&self.0) {
+                return Err(Error::UdfBufferTooSmall);
+            }
+            for i in 0..count as u32 {
+                let off = i as usize * 2048;
+                buf[off..off + 2048].copy_from_slice(&CountReader::expected(lba + i));
+            }
+            Ok(count as usize * 2048)
+        }
+    }
+    for (bad, lost) in [(701u32, None), (704, None), (703, Some(703u32))] {
+        let mut inner = FailsAt(bad);
+        let mut br = BufferedSectorReader::new(&mut inner, 32);
+        br.prefetch_ranges(&[(700, 1), (703, 1), (706, 1), (900, 2)])
+            .unwrap();
+        for lba in [700u32, 703, 706, 900, 901] {
+            let want = (lost != Some(lba)).then(|| CountReader::expected(lba));
+            assert_eq!(
+                br.prefetched_sector(lba),
+                want.as_ref().map(|s| &s[..]),
+                "sector {lba} with {bad} unreadable"
+            );
+        }
+        assert!(!br.is_prefetched(bad), "the bad sector {bad} has no data");
+    }
+    // The command covers one range and the bad sector in the gap behind it.
+    let mut inner = FailsAt(702);
+    let mut br = BufferedSectorReader::new(&mut inner, 4);
+    br.prefetch_ranges(&[(700, 1), (707, 1)]).unwrap();
+    assert!(br.is_prefetched(700) && br.is_prefetched(707));
+}
+
+#[test]
+fn a_stop_while_a_failed_command_is_read_again_is_halted() {
+    struct FailsThenStops(Vec<u32>);
+    impl SectorSource for FailsThenStops {
+        fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], _: bool) -> Result<usize> {
+            self.0.push(lba);
+            if count > 1 {
+                return Err(Error::UdfBufferTooSmall);
+            }
+            if lba == 703 {
+                return Err(Error::Halted);
+            }
+            buf[..2048].fill(7);
+            Ok(2048)
+        }
+    }
+    let mut inner = FailsThenStops(Vec::new());
+    let r =
+        BufferedSectorReader::new(&mut inner, 32).prefetch_ranges(&[(700, 1), (703, 1), (706, 1)]);
+    assert!(matches!(r, Err(Error::Halted)), "{r:?}");
+    assert_eq!(inner.0, [700, 700, 703], "nothing is read after the Stop");
+}
+
+#[test]
 fn a_stop_ends_prefetch_ranges_with_halted_and_reads_no_later_range() {
     struct StopsAt(u32, Vec<u32>);
     impl SectorSource for StopsAt {

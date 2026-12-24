@@ -1266,17 +1266,27 @@ fn title_on_clips(playlist: &str, clip_ids: &[&str], streams: Vec<Stream>) -> Di
     }
 }
 
-// Spec: the anchor proves a (clip, PID) fact only for the clip its stream table was READ
-// FROM (the first play item), never every clip it plays.
+// Record, as the title scan does, that the STN of `supplier` lists every stream of the title
+// `playlist`, which goes on to play `next`. Needs an open stash scope.
+fn record_supplier(playlist: &str, supplier: &[u8; 5], next: &[u8; 5]) {
+    let one = [(0x1100, 0x81, "eng")];
+    let items = [(supplier, 3600, &one[..]), (next, 3600, &one[..])];
+    let mpls = super::clpi_orphan_tests::build_mpls_items(&items);
+    stash_title_clips(playlist, &crate::mpls::parse(&mpls).expect("mpls"));
+}
+
+// Spec: the anchor proves a (clip, PID) fact only for the clip whose STN supplied the
+// stream, never every clip it plays.
 #[test]
 fn an_anchor_proves_pids_only_for_the_clip_its_table_came_from() {
     let labels = vec![
         sub_label(1, "eng", LabelQualifier::Sdh),
         sub_label(2, "fra", LabelQualifier::None),
     ];
+    let _stash = stash_scope();
+    record_supplier("00800.mpls", b"00082", b"00090");
     let mut titles = vec![
-        // The anchor: its stream table is clip 00082's (the first play
-        // item); it merely CONTINUES into 00090.
+        // The anchor: clip 00082's STN supplied its streams; it merely CONTINUES into 00090.
         title_on_clips(
             "00800.mpls",
             &["00082", "00090"],
@@ -1286,6 +1296,8 @@ fn an_anchor_proves_pids_only_for_the_clip_its_table_came_from() {
         // (PIDs are only unique within a clip) but is Spanish, so the
         // anchor's English SDH slot doesn't describe it.
         title_on_clips("00451.mpls", &["00090"], vec![subtitle(0x1200, "spa")]),
+        // On the supplying clip the fact holds, language stated or not.
+        title_on_clips("00452.mpls", &["00082"], vec![subtitle(0x1200, "")]),
     ];
     apply_labels(&labels, &mut titles);
 
@@ -1303,16 +1315,24 @@ fn an_anchor_proves_pids_only_for_the_clip_its_table_came_from() {
         "a PID in a clip the anchor's table never described is not that \
              table's stream 1"
     );
+    assert_eq!(
+        sub_state(&titles[2]),
+        vec![(0x1200, false, LabelQualifier::Sdh)],
+        "the anchor's fact was never recorded: this test proves nothing"
+    );
 }
 
-// Spec: an anchor PID fact reaches a title only through that title's FIRST clip (its
-// stream table's clip), not any later clip it merely plays.
+// Spec: an anchor PID fact reaches a title only through the clip whose STN supplied that
+// title's stream, not any later clip it merely plays.
 #[test]
 fn an_anchor_pid_fact_does_not_reach_a_title_through_a_later_clip() {
     let labels = vec![
         sub_label(1, "eng", LabelQualifier::Sdh),
         sub_label(2, "fra", LabelQualifier::None),
     ];
+    let _stash = stash_scope();
+    record_supplier("00800.mpls", b"00082", b"00090");
+    record_supplier("00451.mpls", b"00050", b"00082");
     let mut titles = vec![
         title_on_clips(
             "00800.mpls",
@@ -1325,11 +1345,17 @@ fn an_anchor_pid_fact_does_not_reach_a_title_through_a_later_clip() {
             &["00050", "00082"],
             vec![subtitle(0x1200, "spa")],
         ),
+        title_on_clips("00452.mpls", &["00082"], vec![subtitle(0x1200, "")]),
     ];
     apply_labels(&labels, &mut titles);
     assert_eq!(
         sub_state(&titles[1]),
         vec![(0x1200, false, LabelQualifier::None)]
+    );
+    assert_eq!(
+        sub_state(&titles[2]),
+        vec![(0x1200, false, LabelQualifier::Sdh)],
+        "the anchor's fact was never recorded: this test proves nothing"
     );
 }
 

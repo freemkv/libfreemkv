@@ -712,3 +712,46 @@ fn more_streams_than_a_slot_number_holds_do_not_overflow() {
     let subs = playlist_with(vec![pg_entry(0x1200, "eng"); n]);
     assert_eq!(labels_from_playlists(&[subs]).len(), 1);
 }
+
+/// The record of which clip carries each PID is bounded over the scan, like the stash of
+/// streams: past the cap a title has none, and a title adding no PID is still recorded.
+#[test]
+fn the_recorded_stream_clips_are_capped_per_scan() {
+    let play_item = |clip: &str| crate::mpls::PlayItem {
+        clip_id: clip.to_string(),
+        in_time: 0,
+        out_time: 0,
+        connection_condition: 1,
+    };
+    // Clip 00002 supplies every one of `n` PIDs; the primary clip is 00001.
+    let adding = |n: u16| {
+        let streams = (1..=n).map(|pid| audio_entry(pid, 0x81, 6, 1, "eng"));
+        let mut pl = playlist_on("00001", streams.collect());
+        pl.play_items.push(play_item("00002"));
+        pl.stream_items = vec![1; usize::from(n)];
+        pl
+    };
+    let clip = |id: &str| crate::disc::Clip {
+        clip_id: id.into(),
+        in_time: 0,
+        out_time: 0,
+        duration_secs: 60.0,
+        source_packets: 0,
+        feed_span: None,
+        marks_on_pes_clock: true,
+    };
+    let title = |name: &str| DiscTitle {
+        playlist: name.into(),
+        clips: vec![clip("00001"), clip("00002")],
+        ..DiscTitle::empty()
+    };
+    let _scope = stash_scope();
+    stash_title_clips("00001.mpls", &adding(40_000));
+    stash_title_clips("00002.mpls", &adding(40_000));
+    stash_title_clips("00003.mpls", &adding(0));
+    let first = title_clips(&title("00001.mpls")).expect("within the cap");
+    assert_eq!((first.clip(40_000), first.clip(40_001)), ("00002", "00001"));
+    assert!(title_clips(&title("00002.mpls")).is_none(), "past the cap");
+    let none_added = title_clips(&title("00003.mpls")).expect("costs nothing");
+    assert_eq!(none_added.clip(7), "00001");
+}
