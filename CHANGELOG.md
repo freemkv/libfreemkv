@@ -4,7 +4,7 @@
 
 ### Changed
 
-- Built against freemkv-unlock 1.8.13, whose Pioneer Renesas runtime unlock now writes its low-RAM callback pointers with verified 512-byte read-modify-write transfers so USB-SATA bridges no longer hang on 4-byte `WRITE BUFFER` writes.
+- Built against freemkv-unlock 1.8.13, whose Pioneer Renesas runtime unlock now writes its low-RAM callback pointers with verified 512-byte read-modify-write transfers wherever the drive has room for them, because some USB-SATA bridges hang on 4-byte `WRITE BUFFER` writes. Where there is no room it still uses the 4-byte ones.
 
 ### Removed
 

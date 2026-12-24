@@ -85,6 +85,11 @@ impl<'a> ScanReads<'a> {
         if let Some(e) = self.refusal() {
             return Err(e);
         }
+        // The report of a reset says nothing about the sectors: ask for them again.
+        let read = |src: &mut dyn SectorSource, buf: &mut [u8]| match read(src, buf) {
+            Err(e) if crate::scsi::reports_reset(&e) => read(src, buf),
+            got => got,
+        };
         let mut got = read(&mut *self.inner, buf);
         // One timeout may be a passing one: a read is judged by its second failure.
         let repeated = count == 1 && self.repeats_singles;

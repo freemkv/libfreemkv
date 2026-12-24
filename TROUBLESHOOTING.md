@@ -24,7 +24,7 @@ USB-SATA bridges translate between the USB Mass Storage protocol (BOT or UAS) an
 Specific failure modes:
 
 - **Incorrect residue reporting.** The bridge claims a different number of bytes transferred than what actually occurred. The Linux USB storage driver sees this discrepancy as a protocol violation and resets the port to recover. The `US_FL_IGNORE_RESIDUE` quirk exists specifically for this class of bug (see `drivers/usb/storage/transport.c` in the Linux kernel).
-- **Bridge firmware crash.** On some Initio bridges, a malformed SCSI error response from the drive causes the bridge MCU to hang entirely. The USB controller sees the device stop responding and initiates a port reset. The bridge recovers (it re-enumerates), but the rip is dead -- all state is lost.
+- **Bridge firmware crash.** On some Initio bridges, a malformed SCSI error response from the drive causes the bridge MCU to hang entirely. The USB controller sees the device stop responding and initiates a port reset. The bridge recovers (it re-enumerates). freemkv looks for the drive again for a few seconds; if it does not come back in time, or was unlocked and lost that, the rip stops. What was read into a disc image is kept, so start or resume the rip again rather than deleting the image.
 - **Sense data corruption.** The bridge forwards garbled or truncated sense data to the host, which the SCSI midlayer cannot parse, leading to a transport reset.
 
 This is a hardware + firmware problem, not a software bug. The same drive connected via direct SATA does not exhibit these symptoms.
