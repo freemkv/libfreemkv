@@ -6467,17 +6467,24 @@ fn dts_hd_frames_without_a_readable_total_yield_only_to_a_larger_one() {
     assert_eq!(channels_after(ebml::CODEC_DTS, 6, &trailer), Some(2));
 }
 
-// The name a TrueHD track called `name` and declared with `channels` has in the finished file:
-// 20 access units with the first `format_info`, then 60 with the second.
+// As `truehd_name_over`, for 20 access units with the first `format_info`, then 60 with the second.
 fn truehd_name_after(name: &str, channels: u8, opening: u32, main: u32) -> String {
+    truehd_name_over(name, channels, &[(opening, 20), (main, 60)])
+}
+
+// The name a TrueHD track called `name` and declared with `channels` has in the finished file
+// of `(format_info, access units)` stretches.
+fn truehd_name_over(name: &str, channels: u8, content: &[(u32, usize)]) -> String {
     let mut audio = make_audio_track();
     audio.codec_id = ebml::CODEC_TRUEHD;
     audio.channels = channels;
     audio.name = name.into();
-    let (opening, main) = (truehd_au(opening), truehd_au(main));
     let mut frames = vec![(0usize, 0i64, true, vec![1u8, 2])];
-    for (i, au) in stretches(&opening, 20, &main, 60).into_iter().enumerate() {
-        frames.push((1, i as i64 * 20_000_000, true, au.to_vec()));
+    let units = content
+        .iter()
+        .flat_map(|&(info, n)| std::iter::repeat_n(truehd_au(info), n));
+    for (i, au) in units.enumerate() {
+        frames.push((1, i as i64 * 20_000_000, true, au));
     }
     let (data, _) = mux_to_bytes(&[make_video_track(), audio], &[], &frames);
     let (start, size) = track_entries(&data)[1];
@@ -6517,5 +6524,22 @@ fn a_rewritten_truehd_name_tells_layouts_with_one_count_apart() {
         ("Dolby TrueHD 2.1", 3, LR | LFE, LR | C, "Dolby TrueHD 3.0"),
     ] {
         assert_eq!(truehd_name_after(name, channels, opening, main), want);
+    }
+}
+
+// The LFE in the name is the main content's, as its count is: a short clip with another layout
+// of the same count, before or behind the feature, does not change it.
+#[test]
+fn a_short_clip_does_not_change_the_lfe_in_a_truehd_name() {
+    const LR: u32 = 1;
+    const C: u32 = 1 << 1;
+    const LFE: u32 = 1 << 2;
+    let (two_one, three) = (LR | LFE, LR | C);
+    for (content, want) in [
+        ([(two_one, 60), (three, 20)], "Dolby TrueHD 2.1"),
+        ([(three, 20), (two_one, 60)], "Dolby TrueHD 2.1"),
+        ([(three, 60), (two_one, 20)], "Dolby TrueHD 3.0"),
+    ] {
+        assert_eq!(truehd_name_over("Dolby TrueHD 2.1", 3, &content), want);
     }
 }

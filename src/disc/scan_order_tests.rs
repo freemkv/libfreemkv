@@ -1264,3 +1264,154 @@ fn image_scan_has_no_layer_map() {
         (None, d.format.layers(d.capacity_sectors))
     );
 }
+
+// A bus that is dead under the key file ends a live scan with the bus error; it is not an
+// unreadable key file (E7031), which would send the user to clean the disc.
+#[test]
+fn a_dead_bus_under_the_key_file_is_the_bus_error() {
+    let mut rig = Rig::new(bd_disc(Some(false)), |t| {
+        t.fail_read = Some(Box::new(|lba, n, _| {
+            (lba..lba + n as u32)
+                .contains(&UK_LBA)
+                .then(|| transport_fault(0x28))
+        }));
+    });
+    let r = Disc::scan(&mut rig.drive, &with_hc());
+    assert!(
+        matches!(&r, Err(e) if e.is_scsi_transport_failure()),
+        "{:?}",
+        r.map(|d| d.aacs_error)
+    );
+}
+
+// A bus that is dead under the content certificate or the MKB ends the scan too: taken for a
+// missing file, either would leave a disc that looks scanned with the wrong bus encryption,
+// key stride or MKB.
+#[test]
+fn a_dead_bus_under_the_certificate_or_the_mkb_is_the_bus_error() {
+    for lba in [CERT_LBA, MKB_LBA] {
+        let mut rig = Rig::new(bd_disc(Some(true)), |t| {
+            t.fail_read = Some(Box::new(move |at, n, _| {
+                (at..at + n as u32)
+                    .contains(&lba)
+                    .then(|| transport_fault(0x28))
+            }));
+        });
+        let r = Disc::scan(&mut rig.drive, &with_hc());
+        assert!(
+            matches!(&r, Err(e) if e.is_scsi_transport_failure()),
+            "lba {lba}: {:?}",
+            r.map(|d| d.aacs_error)
+        );
+    }
+}
+
+// The fast identify names the format by the MKB, so a dead bus there is no answer either.
+#[test]
+fn identify_returns_the_bus_error_for_a_dead_bus_under_the_mkb() {
+    let mut rig = Rig::new(bd_disc(Some(false)), |t| {
+        t.fail_read = Some(Box::new(|lba, n, _| {
+            (lba..lba + n as u32)
+                .contains(&MKB_LBA)
+                .then(|| transport_fault(0x28))
+        }));
+    });
+    let r = Disc::identify(&mut rig.drive);
+    assert!(
+        matches!(&r, Err(e) if e.is_scsi_transport_failure()),
+        "{:?}",
+        r.map(|d| d.format)
+    );
+}
+
+// A source of `sectors` sectors whose reads covering `lba` fail with `fault`; 0 sectors is a
+// live drive.
+struct FaultAt {
+    mem: MemDisc,
+    lba: u32,
+    fault: fn() -> Error,
+    sectors: u32,
+}
+impl crate::sector::SectorSource for FaultAt {
+    fn capacity_sectors(&self) -> u32 {
+        self.sectors
+    }
+    fn read_sectors(&mut self, lba: u32, n: u16, buf: &mut [u8], rec: bool) -> Result<usize> {
+        if (lba..lba + n as u32).contains(&self.lba) {
+            return Err((self.fault)());
+        }
+        self.mem.read_sectors(lba, n, buf, rec)
+    }
+}
+
+fn failed_ioctl() -> Error {
+    Error::IoError {
+        source: std::io::Error::from(std::io::ErrorKind::Other),
+    }
+}
+
+// bd_disc with `files` alone in its AACS directory.
+fn bd_disc_with_aacs(files: Vec<FileSpec>) -> MemDisc {
+    let mut mem = bd_disc(Some(false));
+    lay_dir(
+        &mut mem,
+        &DirSpec {
+            name: "AACS".into(),
+            icb_lba: 20,
+            dir_data_lba: 21,
+            files,
+            subdirs: vec![],
+        },
+    );
+    mem
+}
+
+const INDEX_LBA: u32 = PART_START + 630;
+
+// index.bdmv decides the key stride, and for a drive the bus encryption, only when neither the
+// certificate nor the MKB says: then a dead bus under it ends the capture. An image's bad
+// range is no dead bus: the image is read on without it.
+#[test]
+fn a_dead_bus_under_the_index_ends_a_capture_that_needs_it() {
+    use super::encrypt::{CaptureFrom, capture};
+    let uk = || file_with("Unit_Key_RO.inf", 40, 600, vec![0xAB; 64], false);
+    let source = |files, fault, sectors| FaultAt {
+        mem: bd_disc_with_aacs(files),
+        lba: INDEX_LBA,
+        fault,
+        sectors,
+    };
+    let faults: [fn() -> Error; 2] = [|| transport_fault(0x28), failed_ioctl];
+    for from in [CaptureFrom::Image, CaptureFrom::Live] {
+        for fault in faults {
+            let mut src = source(vec![uk()], fault, 0);
+            let udf = crate::udf::read_filesystem(&mut src).expect("udf");
+            let r = capture(&mut src, &udf, from);
+            assert!(matches!(&r, Err(e) if e.code() == fault().code()));
+        }
+        // The certificate says it all: the index is not needed.
+        let cert = file_with("Content000.cer", 41, 610, cert(false), false);
+        let mut src = source(vec![uk(), cert], faults[0], 0);
+        let udf = crate::udf::read_filesystem(&mut src).expect("udf");
+        assert!(capture(&mut src, &udf, from).is_ok());
+    }
+    let mut image = source(vec![uk()], failed_ioctl, 9_999);
+    let udf = crate::udf::read_filesystem(&mut image).expect("udf");
+    let cap = capture(&mut image, &udf, CaptureFrom::Image).expect("the image is read on");
+    assert_eq!(cap.version, 2, "UHD's stride when nothing says");
+}
+
+// The key files read for a key service carry the stride too: not one guessed for want of a
+// certificate the dead bus hid.
+#[test]
+fn a_dead_bus_under_the_certificate_fails_the_key_input_read() {
+    let mut src = FaultAt {
+        mem: bd_disc(Some(false)),
+        lba: CERT_LBA,
+        fault: || transport_fault(0x28),
+        sectors: 0,
+    };
+    let udf = crate::udf::read_filesystem(&mut src).expect("udf");
+    let r = Disc::read_aacs_inputs_from_reader(&mut src, &udf);
+    assert!(matches!(&r, Err(e) if e.is_scsi_transport_failure()));
+}

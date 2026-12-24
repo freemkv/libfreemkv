@@ -1761,3 +1761,35 @@ fn exhausted_on_one_extent_does_not_skip_a_later_extent_owing_another_track() {
         "extent B still owes evidence for track Y and must be read"
     );
 }
+
+// The Stop is looked at while the work list is built, not only before a read: a cancelled
+// probe claims nothing from the cache either, as a probe cut short claims no absence.
+#[test]
+fn a_cancelled_probe_asserts_nothing_from_its_cache() {
+    let pid = 0x1200u16;
+    let one_sector = vec![Extent {
+        start_lba: 0,
+        sector_count: 1,
+    }];
+    let mut reader = TsReader {
+        data: ts_stream(pid, &pcs_display(true)),
+        pos: 0,
+    };
+    let mut cache = ForcedProbeCache::new();
+    let mut first = pgs_title(pid, false);
+    first.extents = one_sector.clone();
+    probe_and_set_forced(&mut reader, &mut first, &mut cache, None);
+
+    let forced_after = |halt: &crate::halt::Halt, cache: &mut ForcedProbeCache| {
+        let mut title = pgs_title(pid, false);
+        title.extents = one_sector.clone();
+        let mut unread = EndlessReader { served: 0 };
+        probe_and_set_forced(&mut unread, &mut title, cache, Some(halt));
+        assert_eq!(unread.served, 0, "the cache answers for the extent");
+        matches!(&title.streams[0], Stream::Subtitle(s) if s.forced)
+    };
+    let halt = crate::halt::Halt::new();
+    assert!(forced_after(&halt, &mut cache), "answered from the cache");
+    halt.cancel();
+    assert!(!forced_after(&halt, &mut cache));
+}

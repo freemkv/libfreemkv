@@ -1702,3 +1702,48 @@ fn stn_entries_past_the_cap_are_dropped_and_mark_the_playlist_truncated() {
     };
     assert_eq!(events.iter().filter(warned).count(), 1, "{events:?}");
 }
+
+/// A transport stream has 13-bit PIDs and 0x1FFF is its null packet, so an entry naming a
+/// higher PID can carry nothing: it is dropped from every table, with one warning, which
+/// bounds the streams a crafted union can hold.
+#[test]
+fn stn_entries_with_an_impossible_pid_are_dropped() {
+    let audio = |pid: u16| build_stream_entry_audio(pid, 0x81, 6, 1, b"eng");
+    let counts = [0, 3, 0, 0, 0, 0, 0, 0];
+    let items = [
+        item_with_counts(
+            b"00001",
+            90_000,
+            counts,
+            &[audio(0x1100), audio(0x1FFF), audio(0x1FFE)],
+        ),
+        item_with_counts(
+            b"00002",
+            9_000,
+            counts,
+            &[audio(0x2000), audio(0x1101), audio(0xFFFF)],
+        ),
+    ];
+    let (pl, events) =
+        crate::testlog::capture(|| parse(&build_mpls_raw_items(&items)).expect("parse"));
+    let pids: Vec<u16> = pl.streams.iter().map(|s| s.pid).collect();
+    assert_eq!(pids, [0x1100, 0x1FFE, 0x1101]);
+    assert_eq!(pl.stream_items, [0, 0, 1]);
+    let warned = events
+        .iter()
+        .filter(|e| e.target == "freemkv::mpls" && e.level == tracing::Level::WARN);
+    assert_eq!(warned.count(), 1, "{events:?}");
+
+    // Every PID a u16 can name, spread over many items: only the 8190 usable ones are left.
+    let items: Vec<Vec<u8>> = (1..=u16::MAX)
+        .collect::<Vec<_>>()
+        .chunks(255)
+        .map(|pids| {
+            let entries: Vec<_> = pids.iter().map(|&p| audio(p)).collect();
+            let counts = [0, pids.len() as u8, 0, 0, 0, 0, 0, 0];
+            item_with_counts(b"00001", 90_000, counts, &entries)
+        })
+        .collect();
+    let pl = parse(&build_mpls_raw_items(&items)).expect("parse");
+    assert_eq!(pl.streams.len(), 0x1FFE);
+}

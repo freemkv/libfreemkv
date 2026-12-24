@@ -3206,3 +3206,156 @@ fn a_label_binds_by_the_feature_clip_behind_a_short_intro() {
         [(0x1100, "(Feature)".to_string())]
     );
 }
+
+// A clip's stream file is resolved once per scan; the playlists after the first must still be
+// told it was the 3D `.ssif`, or they lose the right-eye stream and their real size.
+#[test]
+fn every_playlist_over_a_3d_clip_is_3d() {
+    let mut disc = MemDisc::new();
+    let udf = make_bdmv_fs_ssif(&mut disc, &[("00001", 1000, 400, 5000)]);
+    let mpls = build_mpls(
+        &[PiSpec {
+            clip_id: *b"00001",
+            in_time: 0,
+            out_time: 60 * 45000,
+        }],
+        (1, 0, 0, 0, 0, 0, 0, 0),
+        &[se_video(0x1011, 0x1B)],
+        &[],
+    );
+    let mut memo = ClipMemo::new(&udf);
+    let mut complete = true;
+    for name in ["00800.mpls", "00801.mpls"] {
+        let t = Disc::parse_playlist_memo(&mut disc, &udf, name, &mpls, &mut memo, &mut complete)
+            .expect("scan")
+            .expect("title");
+        let video: Vec<u16> = t.video_streams().map(|v| v.pid).collect();
+        assert_eq!(video, [0x1011, 0x1012], "{name}");
+        assert_eq!(t.size_bytes, 1000 * 2048, "{name}");
+    }
+}
+
+// An unassigned entry (PID 0) and an IG entry in the audio slots are no audio tracks: they
+// would never carry data, and would shift every vendor label after them by a slot.
+#[test]
+fn parse_playlist_drops_unassigned_and_ig_entries_from_the_audio_slots() {
+    let mut disc = MemDisc::new();
+    let udf = make_bdmv_fs(&mut disc, &[("00001", 100, 400, 5000)]);
+    let mpls = build_mpls(
+        &[PiSpec {
+            clip_id: *b"00001",
+            in_time: 0,
+            out_time: 60 * 45000,
+        }],
+        (0, 4, 0, 0, 0, 0, 0, 0),
+        &[
+            se_audio(0x1100, 0x81, b"eng"),
+            se_audio(0, 0x81, b"deu"),
+            se_pg(0x1400, crate::consts::coding_type::IG, b"spa"),
+            se_audio(0x1101, 0x81, b"fra"),
+        ],
+        &[],
+    );
+    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+        .expect("scan")
+        .expect("title");
+    let audio: Vec<u16> = t.audio_streams().map(|a| a.pid).collect();
+    assert_eq!(audio, [0x1100, 0x1101]);
+    assert_eq!(t.streams.len(), 2, "{:?}", t.streams);
+}
+
+// A whole scan binds the authoring tool's labels by the clip that carries each stream, on
+// titles of several clips too. Only the scan knows those clips, so the record it keeps has to
+// last from the title pass to the label pass.
+#[test]
+fn a_scan_binds_labels_on_titles_of_several_clips() {
+    let feature: StnItem = (
+        b"00001",
+        7000,
+        &[(0x1100, 0x81, "eng"), (0x1101, 0x81, "eng")],
+    );
+    let logo: StnItem = (b"00002", 60, &[]);
+    // This title's own streams come from its longer first clip, so the feature's tracks sit
+    // one slot later than the label list says.
+    let longer: StnItem = (b"00003", 7100, &[(0x1200, 0x81, "fra")]);
+    let playlists = [
+        file_with(
+            "00800.mpls",
+            120,
+            30_000,
+            build_mpls_items(&[feature, logo]),
+            false,
+        ),
+        file_with(
+            "00801.mpls",
+            121,
+            30_100,
+            build_mpls_items(&[longer, feature]),
+            false,
+        ),
+    ];
+    let xml = br#"<playlists><playlist name="Feature" id="00800" aud="eng,eng" aud_com1_idx="1"/></playlists>"#;
+    let dir = |name: &str, icb_lba, files, subdirs| DirSpec {
+        name: name.to_string(),
+        icb_lba,
+        dir_data_lba: icb_lba + 1,
+        files,
+        subdirs,
+    };
+    let clips = 1..=3u32;
+    let streams = clips.clone().map(|n| {
+        file(
+            &format!("{n:05}.m2ts"),
+            100 + n,
+            5000 * n,
+            1000 * 2048,
+            true,
+        )
+    });
+    let clipinf = clips.map(|n| {
+        file_with(
+            &format!("{n:05}.clpi"),
+            110 + n,
+            20_000 + n,
+            build_clpi(4000),
+            false,
+        )
+    });
+    let jar = dir(
+        "00000",
+        32,
+        vec![file_with("playlists.xml", 130, 31_000, xml.to_vec(), false)],
+        vec![],
+    );
+    let bdmv = dir(
+        "BDMV",
+        20,
+        vec![],
+        vec![
+            dir("STREAM", 22, streams.collect(), vec![]),
+            dir("CLIPINF", 24, clipinf.collect(), vec![]),
+            dir("PLAYLIST", 26, playlists.into(), vec![]),
+            dir("JAR", 30, vec![], vec![jar]),
+        ],
+    );
+    let mut disc = MemDisc::new();
+    build_udf_skeleton(&mut disc, 10);
+    lay_dir(&mut disc, &dir("", 10, vec![], vec![bdmv]));
+
+    let scanned =
+        Disc::scan_image(&mut disc, 500_000, &crate::disc::ScanOptions::default()).expect("scan");
+    let purposes = |id: u16| -> Vec<(u16, LabelPurpose)> {
+        let title = scanned.titles.iter().find(|t| t.playlist_id == id);
+        title
+            .expect("both playlists are titles")
+            .audio_streams()
+            .map(|a| (a.pid, a.purpose))
+            .collect()
+    };
+    let (main, commentary) = (LabelPurpose::Normal, LabelPurpose::Commentary);
+    assert_eq!(purposes(800), [(0x1100, main), (0x1101, commentary)]);
+    assert_eq!(
+        purposes(801),
+        [(0x1200, main), (0x1100, main), (0x1101, commentary)]
+    );
+}

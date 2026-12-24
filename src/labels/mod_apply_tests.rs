@@ -1583,3 +1583,49 @@ fn a_stream_whose_clip_is_unknown_takes_no_label_by_id() {
     assert_eq!(label(&titles[0]).as_deref(), Some(""));
     assert_eq!(label(&titles[1]).as_deref(), Some("Dolby Atmos"));
 }
+
+// A label for Mandarin and one for the general Chinese code match each other's streams, so a
+// playlist with the two swapped confirms as many slots as the right one. The one whose codes
+// agree directly is the table, however long the other is.
+#[test]
+fn the_anchor_prefers_codes_that_agree_directly_over_a_longer_playlist() {
+    let labels = vec![
+        audio_label(1, "yue", "", "Dub"),
+        audio_label(2, "zho", "", "Commentary"),
+    ];
+    let track = |pid: u16, lang: &str| audio(pid, Codec::Ac3, AudioChannels::Stereo, lang);
+    // `chi` is the /B spelling of `zho`, so it agrees directly.
+    let right = title_on_clip(
+        "00800.mpls",
+        "00001",
+        vec![track(0x1100, "yue"), track(0x1101, "chi")],
+    );
+    let swapped = title_on_clip(
+        "00801.mpls",
+        "00002",
+        vec![
+            track(0x1100, "zho"),
+            track(0x1101, "yue"),
+            track(0x1102, "eng"),
+        ],
+    );
+    for (titles, want) in [
+        (vec![swapped.clone(), right.clone()], 1),
+        (vec![right.clone(), swapped], 0),
+    ] {
+        assert_eq!(
+            find_anchor(&labels, &titles, StreamLabelType::Audio),
+            Some(want)
+        );
+    }
+    // A match through the general code still anchors when nothing agrees better.
+    let general = title_on_clip(
+        "00802.mpls",
+        "00003",
+        vec![track(0x1100, "zho"), track(0x1101, "cmn")],
+    );
+    assert_eq!(
+        find_anchor(&labels, &[general], StreamLabelType::Audio),
+        Some(0)
+    );
+}

@@ -4823,3 +4823,25 @@ fn file_index_matches_the_path_lookup() {
     assert!(idx.get("00002.m2ts").is_none());
     assert!(FileIndex::of(None).get("00001.m2ts").is_none());
 }
+
+// 0 sectors means "a live drive" to key acquisition, so a read cache over an image must
+// state the image's size.
+#[test]
+fn the_buffered_reader_states_its_source_s_capacity() {
+    struct Image(u32);
+    impl SectorSource for Image {
+        fn capacity_sectors(&self) -> u32 {
+            self.0
+        }
+        fn read_sectors(&mut self, _: u32, n: u16, buf: &mut [u8], _: bool) -> Result<usize> {
+            let bytes = usize::from(n) * 2048;
+            buf[..bytes].fill(0);
+            Ok(bytes)
+        }
+    }
+    for sectors in [0, 12_345] {
+        let mut inner = Image(sectors);
+        let br = BufferedSectorReader::new(&mut inner, 8);
+        assert_eq!(br.capacity_sectors(), sectors);
+    }
+}

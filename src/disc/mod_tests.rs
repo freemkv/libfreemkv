@@ -1637,67 +1637,90 @@ fn canonical_title_order_prefers_stream_richer_sibling_issue_45() {
     );
 }
 
-// The scan sorts by precomputed keys and the public comparators compare the same keys:
-// both must give one order, ties, NaN durations and oversize demotion included.
+// The rank flags outrank every physical key, in this order: the disc's own navigation, the
+// authoring hint, then standalone before composite.
 #[test]
-fn cached_title_keys_order_like_the_comparators() {
-    let cap = 50_000_000_000u64;
-    let mut state = 0x853C_49E6_748F_EA9Bu64;
-    let mut next = |m: u64| {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        state % m
+fn main_feature_order_ranks_nav_then_authoring_then_standalone() {
+    use std::cmp::Ordering;
+    let rank = |nav, authoring, composite| TitleRank {
+        nav,
+        authoring,
+        composite,
     };
-    for _ in 0..50 {
-        let mut titles: Vec<DiscTitle> = (0..12u16)
-            .map(|id| {
-                let mut t = title_with_video(Codec::Hevc, Resolution::R2160p);
-                t.playlist_id = 800 + (next(6) as u16) * 10 + id;
-                t.size_bytes = [1, 2, 60_000][next(3) as usize] * 1_000_000;
-                t.duration_secs = [600.0, 7200.0, f64::NAN][next(3) as usize];
-                for _ in 0..next(3) {
-                    t.streams.push(Stream::Subtitle(SubtitleStream {
-                        pid: 0x1200,
-                        codec: Codec::Pgs,
-                        language: "eng".into(),
-                        forced: false,
-                        qualifier: LabelQualifier::None,
-                        codec_data: None,
-                    }));
-                }
-                if next(2) == 0 {
-                    t.streams.clear();
-                }
-                t
-            })
-            .collect();
-        let ranks: Vec<TitleRank> = (0..titles.len())
-            .map(|_| TitleRank {
-                nav: next(5) == 0,
-                authoring: next(4) == 0,
-                composite: next(3) == 0,
-            })
-            .collect();
-        let ids = |v: &[DiscTitle]| v.iter().map(|t| t.playlist_id).collect::<Vec<_>>();
-        let mut by_cmp = titles.clone();
-        by_cmp.sort_by(|a, b| Disc::canonical_title_order(a, b, cap));
-        let mut by_key = titles.clone();
-        by_key.sort_by_cached_key(|t| Disc::canonical_key(t, cap));
-        assert_eq!(ids(&by_key), ids(&by_cmp));
-        let mut dec_cmp: Vec<(TitleRank, DiscTitle)> =
-            ranks.iter().copied().zip(titles.clone()).collect();
-        dec_cmp.sort_by(|(ra, a), (rb, b)| Disc::main_feature_order(a, b, cap, ra, rb));
-        let mut dec_key: Vec<(TitleRank, DiscTitle)> = ranks
-            .iter()
-            .copied()
-            .zip(std::mem::take(&mut titles))
-            .collect();
-        dec_key.sort_by_cached_key(|(r, t)| Disc::main_feature_key(t, r, cap));
-        let pid =
-            |v: &[(TitleRank, DiscTitle)]| v.iter().map(|p| p.1.playlist_id).collect::<Vec<_>>();
-        assert_eq!(pid(&dec_key), pid(&dec_cmp));
+    let (yes, no) = (true, false);
+    let best_first = [
+        rank(yes, yes, no),
+        rank(yes, yes, yes),
+        rank(yes, no, no),
+        rank(yes, no, yes),
+        rank(no, yes, no),
+        rank(no, yes, yes),
+        rank(no, no, no),
+        rank(no, no, yes),
+    ];
+    // Every later title is larger and longer, so size alone would reverse the order.
+    let titles: Vec<DiscTitle> = (1..=best_first.len() as u16)
+        .map(|i| DiscTitle {
+            playlist_id: i,
+            size_bytes: u64::from(i) * 1_000_000_000,
+            duration_secs: f64::from(i) * 600.0,
+            ..title_with_video(Codec::Hevc, Resolution::R2160p)
+        })
+        .collect();
+    let cap = 50_000_000_000;
+    for a in 0..titles.len() {
+        for b in a + 1..titles.len() {
+            let order = |x: usize, y: usize| {
+                Disc::main_feature_order(
+                    &titles[x],
+                    &titles[y],
+                    cap,
+                    &best_first[x],
+                    &best_first[y],
+                )
+            };
+            assert_eq!(order(a, b), Ordering::Less, "{a} before {b}");
+            assert_eq!(order(b, a), Ordering::Greater, "{b} after {a}");
+        }
     }
+}
+
+// The scan's own sort, where the disc's navigation, its labels and its sizes each name another
+// title, and where the navigation names a title that wraps a shorter complete cut.
+#[test]
+fn the_navigated_title_wins_over_the_hint_and_over_being_a_composite() {
+    let hint = |id| crate::labels::FeaturePlaylistHint {
+        playlist_id: Some(id),
+        filename: None,
+    };
+    let sorted = |mut titles: Vec<DiscTitle>, hinted: Option<u16>, nav: Option<u16>| {
+        let hinted = hinted.map(hint);
+        Disc::sort_titles_by_main_feature(&mut titles, 88_000_000_000, hinted.as_ref(), nav);
+        titles.iter().map(|t| t.playlist_id).collect::<Vec<_>>()
+    };
+    let three = || {
+        vec![
+            bd_title("00800.mpls", 800, 7000.0, 40_000_000_000, &["00001"]),
+            bd_title("00801.mpls", 801, 7200.0, 50_000_000_000, &["00002"]),
+            bd_title("00802.mpls", 802, 7300.0, 60_000_000_000, &["00003"]),
+        ]
+    };
+    assert_eq!(sorted(three(), None, None), [802, 801, 800]);
+    assert_eq!(sorted(three(), Some(801), None), [801, 802, 800]);
+    assert_eq!(sorted(three(), Some(801), Some(800)), [800, 801, 802]);
+
+    let wrapper_and_cut = || {
+        let clips = ["00001", "00336"];
+        vec![
+            bd_title("00245.mpls", 245, 8350.3, 78_427_502_592, &clips),
+            bd_title_chaptered("00001.mpls", 1, 8038.4, 76_525_627_392, &["00001"], 12),
+        ]
+    };
+    assert!(Disc::rank_titles(&wrapper_and_cut(), None, None)[0].composite);
+    assert_eq!(sorted(wrapper_and_cut(), None, None), [1, 245]);
+    // A hint never promotes a composite; the disc's own navigation does.
+    assert_eq!(sorted(wrapper_and_cut(), Some(245), None), [1, 245]);
+    assert_eq!(sorted(wrapper_and_cut(), Some(1), Some(245)), [245, 1]);
 }
 
 // L088: canonical_title_order's final tiebreak (playlist_id) is a real sort
@@ -6341,4 +6364,63 @@ fn clip_id_reads_prints_and_compares_like_a_string() {
     let copy = id.clone();
     assert!(std::ptr::eq(id.as_str(), copy.as_str()));
     assert!(ClipId::default().is_empty());
+}
+
+// Only primary tracks count as audio richness, and DTS-HD High Resolution is lossy: neither a
+// PiP commentary nor a DTS-HD HR track lifts a title over its twin.
+#[test]
+fn audio_richness_ignores_secondary_tracks_and_ranks_dts_hd_hr_as_lossy() {
+    use std::cmp::Ordering;
+    const CAP: u64 = 50_000_000_000;
+    let main = [(Codec::Ac3, AudioChannels::Surround51)];
+    let plain = title_with_audio(&main);
+    let mut with_pip = title_with_audio(&main);
+    let mut pip = title_with_audio(&[(Codec::DtsHdMa, AudioChannels::Surround71)])
+        .streams
+        .remove(0);
+    if let Stream::Audio(a) = &mut pip {
+        a.secondary = true;
+    }
+    with_pip.streams.push(pip);
+    assert_eq!(
+        Disc::canonical_title_order(&with_pip, &plain, CAP),
+        Ordering::Equal
+    );
+
+    let hr = title_with_audio(&[(Codec::DtsHdHr, AudioChannels::Surround51)]);
+    assert_eq!(
+        Disc::canonical_title_order(&hr, &plain, CAP),
+        Ordering::Equal
+    );
+    let lossless = title_with_audio(&[(Codec::DtsHdMa, AudioChannels::Stereo)]);
+    assert_eq!(
+        Disc::canonical_title_order(&lossless, &hr, CAP),
+        Ordering::Less
+    );
+}
+
+// The per-file read-ahead states its source's size, as every wrapper must: 0 would mean a
+// live drive.
+#[test]
+fn the_file_read_ahead_states_its_source_s_capacity() {
+    struct Image;
+    impl SectorSource for Image {
+        fn capacity_sectors(&self) -> u32 {
+            12_345
+        }
+        fn read_sectors(&mut self, _: u32, n: u16, _: &mut [u8], _: bool) -> Result<usize> {
+            Ok(usize::from(n) * 2048)
+        }
+    }
+    let mut image = Image;
+    let ahead = FileReadAhead {
+        inner: &mut image,
+        extents: Vec::new(),
+        cache: Vec::new(),
+        cache_lba: 0,
+        cached: 0,
+        batching: true,
+        last: None,
+    };
+    assert_eq!(ahead.capacity_sectors(), 12_345);
 }

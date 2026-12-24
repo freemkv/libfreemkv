@@ -1781,20 +1781,22 @@ fn a_mapped_read_builds_one_unit_key_schedule_per_key() {
     assert!(buf == plain);
 }
 
-// The prebuilt-schedule unit decrypt is the per-call one, byte for byte.
+// A unit decrypt returns the plaintext, with the key given or its prebuilt schedule.
 #[test]
-fn decrypt_unit_with_a_prebuilt_schedule_matches_decrypt_unit() {
+fn decrypt_unit_and_its_prebuilt_schedule_form_return_the_plaintext() {
     for (salt, key) in [(1u8, [0x10u8; 16]), (77, [0xEF; 16]), (200, [0x00; 16])] {
         let mut c = clear_ts_unit();
         c[0] |= 0xC0;
         c.iter_mut().skip(16).step_by(7).for_each(|b| *b ^= salt);
+        let plain = c.clone();
         aacs_encrypt_unit_for_test(&mut c, &key);
+        assert!(c != plain, "salt {salt}: nothing was encrypted");
         let mut a = c.clone();
         aacs::content::decrypt_unit(&mut a, &key);
+        assert!(a == plain, "salt {salt}");
         let schedule = aacs::crypto::unit_key_cipher(&key);
-        let mut b = c.clone();
-        aacs::content::decrypt_unit_with(&mut b, &schedule);
-        assert_eq!(a, b, "salt {salt}");
+        aacs::content::decrypt_unit_with(&mut c, &schedule);
+        assert!(c == plain, "salt {salt}: prebuilt schedule");
     }
 }
 

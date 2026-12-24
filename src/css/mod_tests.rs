@@ -1460,3 +1460,58 @@ fn a_small_buffer_descrambles_serially_with_the_same_result() {
     assert!(wire == plain);
     assert_eq!(k, key);
 }
+
+// A dead bus or a source that is gone ends the crack scan at that read, with the error itself:
+// it is neither ground through the sector budget nor taken for a clear or dirty disc.
+#[test]
+fn a_dead_bus_ends_the_crack_scan_at_once() {
+    // Clear sectors up to `dies_at`, then nothing but the fault.
+    struct Dies {
+        reads: u32,
+        dies_at: u32,
+        fault: fn() -> Error,
+    }
+    impl SectorSource for Dies {
+        fn read_sectors(&mut self, lba: u32, n: u16, buf: &mut [u8], _: bool) -> Result<usize> {
+            self.reads += 1;
+            if lba >= self.dies_at {
+                return Err((self.fault)());
+            }
+            buf[..usize::from(n) * 2048].fill(0);
+            Ok(usize::from(n) * 2048)
+        }
+    }
+    let faults: [fn() -> Error; 4] = [
+        || Error::ScsiError {
+            opcode: 0x28,
+            status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+            sense: None,
+        },
+        || Error::IoError {
+            source: std::io::Error::from(std::io::ErrorKind::Other),
+        },
+        || Error::DeviceNotFound {
+            path: String::new(),
+        },
+        || Error::SourceTerminated,
+    ];
+    let extents = [Extent {
+        start_lba: 0,
+        sector_count: 10_000,
+    }];
+    for fault in faults {
+        for (dies_at, reads) in [(0, 1), (32, 3)] {
+            let mut src = Dies {
+                reads: 0,
+                dies_at,
+                fault,
+            };
+            let outcome = crack_key_outcome(&mut src, &extents, 16, None);
+            assert!(
+                matches!(&outcome, CrackOutcome::Unreadable(e) if e.code() == fault().code()),
+                "{outcome:?}"
+            );
+            assert_eq!(src.reads, reads, "{outcome:?}");
+        }
+    }
+}

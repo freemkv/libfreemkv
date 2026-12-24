@@ -3214,3 +3214,68 @@ fn resolve_subpicture_16x9_takes_the_field_that_separates_the_most_entries() {
         vec![Some(0x21), Some(0x22)]
     );
 }
+
+// Category bytes that mark every cell as another angle's piece leave no first angle to prefer:
+// the title keeps all its cells instead of being listed with a duration and no sectors.
+#[test]
+fn a_title_of_only_secondary_angle_cells_keeps_its_cells() {
+    let t = scan_cells(&[(0, 99, 0x90, 0x10), (200, 299, 0xD0, 0x10)], &[1, 2], 2);
+    let sectors: Vec<u32> = t.extents.iter().map(|e| e.sector_count).collect();
+    assert_eq!(sectors, [100, 100]);
+    assert_eq!(t.size_bytes, 200 * 2048);
+    assert!((t.duration_secs - 20.0).abs() < 0.01, "{}", t.duration_secs);
+}
+
+// A dead bus in the unit walk ends it: the cell's whole range, the answer to a damaged chain,
+// would put another program's units into the title. An image's bad range is such a damage.
+#[test]
+fn a_dead_bus_in_the_unit_walk_is_the_bus_error() {
+    use crate::error::Error;
+    struct FaultFrom<'a> {
+        inner: &'a mut MemDisc,
+        lba: u32,
+        fault: fn() -> Error,
+        sectors: u32,
+    }
+    impl SectorSource for FaultFrom<'_> {
+        fn capacity_sectors(&self) -> u32 {
+            self.sectors
+        }
+        fn read_sectors(
+            &mut self,
+            lba: u32,
+            count: u16,
+            buf: &mut [u8],
+            recovery: bool,
+        ) -> crate::error::Result<usize> {
+            if lba >= self.lba {
+                return Err((self.fault)());
+            }
+            self.inner.read_sectors(lba, count, buf, recovery)
+        }
+    }
+    let timed_out: fn() -> Error = || Error::ScsiError {
+        opcode: 0x28,
+        status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+        sense: None,
+    };
+    let failed_ioctl: fn() -> Error = || Error::IoError {
+        source: std::io::Error::from(std::io::ErrorKind::Other),
+    };
+    let walk = |fault, sectors| {
+        let mut disc = three_unit_chain();
+        let mut reader = FaultFrom {
+            inner: &mut disc,
+            lba: 130,
+            fault,
+            sectors,
+        };
+        super::interleaved_units(&mut reader, 0, &icell(100, 159), None)
+    };
+    for fault in [timed_out, failed_ioctl] {
+        let r = walk(fault, 0);
+        assert!(matches!(&r, Err(e) if e.code() == fault().code()), "{r:?}");
+    }
+    let r = walk(failed_ioctl, 500_000);
+    assert!(matches!(r, Ok(None)), "{r:?}");
+}

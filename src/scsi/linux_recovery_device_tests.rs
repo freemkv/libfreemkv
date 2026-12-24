@@ -63,3 +63,121 @@ fn execute_waits_for_a_pending_reopen() {
     assert!(matches!(r, Err(Error::IoError { .. })), "got {r:?}");
     assert_eq!(transport.fd, fd);
 }
+
+const TUR: [u8; 6] = [0x00, 0, 0, 0, 0, 0];
+
+// A transport whose device can be taken away: its node is a link to a pty's slave end, and
+// closing the master end makes ioctl(SG_IO) on it fail with EIO, as a reset USB drive does.
+struct PtyDevice {
+    dir: tempfile::TempDir,
+    master: Option<std::fs::File>,
+    transport: SgIoTransport,
+}
+
+impl PtyDevice {
+    fn open() -> Self {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        // SAFETY: plain libc calls on a descriptor this function owns and hands to `File`.
+        let (master, slave) = unsafe {
+            let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
+            assert!(fd >= 0, "posix_openpt");
+            let master = std::fs::File::from_raw_fd(fd);
+            assert_eq!(libc::grantpt(fd), 0);
+            assert_eq!(libc::unlockpt(fd), 0);
+            let mut name: [libc::c_char; 64] = [0; 64];
+            assert_eq!(libc::ptsname_r(fd, name.as_mut_ptr(), name.len()), 0);
+            let name = std::ffi::CStr::from_ptr(name.as_ptr()).to_bytes().to_vec();
+            (master, name)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let node = dir.path().join("sg0");
+        std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(&slave), &node).unwrap();
+        let transport = SgIoTransport::open(&node).expect("open the slave end");
+        PtyDevice {
+            dir,
+            master: Some(master),
+            transport,
+        }
+    }
+
+    // Takes the device away and issues the command that finds out.
+    fn fault(&mut self) {
+        drop(self.master.take().expect("one fault per device"));
+        let r = self
+            .transport
+            .execute(&TUR, DataDirection::None, &mut [], 1_000);
+        match r {
+            Err(Error::IoError { source }) => assert_eq!(source.raw_os_error(), Some(libc::EIO)),
+            other => panic!("expected EIO, got {other:?}"),
+        }
+        assert_eq!(self.transport.fd, -1, "the faulted handle is given up");
+    }
+}
+
+// The kernel hands a freed device number to the next drive it finds. After a fault the node
+// may therefore be another device: it must not be opened in place of the lost one.
+#[test]
+fn a_node_that_now_is_another_device_is_not_taken() {
+    let mut d = PtyDevice::open();
+    let node = d.dir.path().join("sg0");
+    std::fs::remove_file(&node).unwrap();
+    std::os::unix::fs::symlink("/dev/null", &node).unwrap();
+    d.fault();
+    for _ in 0..2 {
+        let r = d
+            .transport
+            .execute(&TUR, DataDirection::None, &mut [], 1_000);
+        assert!(matches!(r, Err(Error::DeviceNotFound { .. })), "{r:?}");
+        assert_eq!(d.transport.fd, -1);
+    }
+}
+
+// A drive that is away gets a bounded wait from the next command with a token, once per fault;
+// later commands try once more each, and a Stop ends the wait.
+#[test]
+fn prepare_waits_a_bounded_time_for_a_drive_that_is_away() {
+    use crate::halt::Halt;
+    use std::time::Instant;
+    let mut d = PtyDevice::open();
+    d.fault();
+    let halt = Halt::new();
+
+    let t0 = Instant::now();
+    let r = d.transport.prepare(600, Some(&halt));
+    let took = t0.elapsed();
+    assert!(matches!(r, Err(Error::DeviceNotFound { .. })), "{r:?}");
+    assert!(took >= Duration::from_millis(600), "gave up after {took:?}");
+
+    let t0 = Instant::now();
+    let r = d.transport.prepare(30_000, Some(&halt));
+    let took = t0.elapsed();
+    assert!(matches!(r, Err(Error::DeviceNotFound { .. })), "{r:?}");
+    assert!(took < Duration::from_secs(5), "waited again: {took:?}");
+
+    let mut d = PtyDevice::open();
+    d.fault();
+    let stop = halt.clone();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        stop.cancel();
+    });
+    let t0 = Instant::now();
+    let r = d.transport.prepare(30_000, Some(&halt));
+    let took = t0.elapsed();
+    canceller.join().unwrap();
+    assert!(matches!(r, Err(Error::Halted)), "{r:?}");
+    assert!(took < Duration::from_secs(5), "took {took:?}");
+}
+
+// A device that is still there after a fault (a timeout, a bridge wedge) is reopened, and the
+// next command runs on the new handle.
+#[test]
+fn a_device_that_stayed_is_reopened_after_a_fault() {
+    let mut transport = SgIoTransport::open(Path::new("/dev/null")).expect("open /dev/null");
+    transport.schedule_reopen();
+    let r = transport.execute(&TUR, DataDirection::None, &mut [], 5_000);
+    // /dev/null refuses SG_IO: an ioctl error proves the command reached the reopened node.
+    assert!(matches!(r, Err(Error::IoError { .. })), "got {r:?}");
+    assert!(transport.fd >= 0);
+}

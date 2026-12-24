@@ -878,10 +878,24 @@ fn encrypted_units_a_bad_probe_is_skipped_but_a_halt_or_dead_bus_ends_sampling()
     let out = encrypted_units_outside(&mut src, &[bd_extent(1000, 90)], f, 1000, &[]);
     assert_eq!(src.reads.len(), 6, "the rest of the extent is still probed");
     assert_eq!(out.len(), 15 * 4 + 5);
-    let mut src = LoggedSource::new();
-    src.fail_at = Some(1075);
-    src.fail_with = || Error::Halted;
-    let out = encrypted_units_outside(&mut src, &[bd_extent(1000, 90)], f, 1000, &[]);
-    assert_eq!(src.reads.len(), 2);
-    assert_eq!(out.len(), 15, "what was read before the stop is kept");
+    let ends: [fn() -> Error; 3] = [
+        || Error::Halted,
+        || Error::ScsiError {
+            opcode: 0x28,
+            status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+            sense: None,
+        },
+        || Error::IoError {
+            source: std::io::Error::from(std::io::ErrorKind::Other),
+        },
+    ];
+    for fail_with in ends {
+        let mut src = LoggedSource::new();
+        src.fail_at = Some(1075);
+        src.fail_with = fail_with;
+        let extents = [bd_extent(1000, 90), bd_extent(5000, 90)];
+        let out = encrypted_units_outside(&mut src, &extents, f, 1000, &[]);
+        assert_eq!(src.reads.len(), 2, "{:?}", fail_with());
+        assert_eq!(out.len(), 15, "what was read before the stop is kept");
+    }
 }

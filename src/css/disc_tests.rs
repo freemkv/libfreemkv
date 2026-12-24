@@ -741,3 +741,40 @@ fn clear_verdict_group_refuses_an_unverified_key_at_read_time() {
     assert!(matches!(r, Err(Error::WholeDiscKeyMissing)), "{r:?}");
     assert!(matches!(css.groups[1].keys, DecryptKeys::None));
 }
+
+fn bus_fault() -> Error {
+    Error::ScsiError {
+        opcode: 0x28,
+        status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+        sense: None,
+    }
+}
+
+// A dead bus while a VOB group is keyed is the bus error, wherever it strikes; the group is
+// never keyed `None`, as if its files were clear but the disc dirty.
+#[test]
+fn a_dead_bus_while_keying_a_group_is_the_bus_error() {
+    let set = spans(&[(0, 2000)]);
+    let is_bus = |e: Option<Error>| e.is_some_and(|e| e.is_scsi_transport_failure());
+
+    // In the crack: this group has no title set to borrow a key from.
+    let mut src = SampleSource::new(2000, |_| Some(bus_fault()));
+    let r = key_group(&[], &group(1, None), &mut src, &set, None);
+    assert!(is_bus(r.err()));
+    assert_eq!(src.reads.len(), 1, "{:?}", src.reads);
+
+    // In the sample its title set's key is verified on: the crack is not tried after it.
+    let titles = [group(1, Some(A))];
+    let mut menu = group(1, None);
+    menu.relative = Some(0);
+    let mut src = SampleSource::new(2000, |_| Some(bus_fault()));
+    let r = key_group(&titles, &menu, &mut src, &set, None);
+    assert!(is_bus(r.err()));
+    assert_eq!(src.reads.len(), 1, "{:?}", src.reads);
+
+    // Part of the sample was read first: still no sample.
+    let mut src = SampleSource::new(2000, |lba| (lba > 0).then(bus_fault));
+    let r = sample_scrambled(&mut src, &set, None);
+    assert!(is_bus(r.err()));
+    assert_eq!(src.reads.len(), 2, "{:?}", src.reads);
+}
