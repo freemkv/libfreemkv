@@ -6361,6 +6361,50 @@ fn vc1_blocks_recover_at_the_next_good_picture_after_a_timestamp_far_ahead() {
     }
 }
 
+// Damaged timestamps come in any order: a second one below the first, or further ahead still,
+// is not yet the return.
+#[test]
+fn vc1_blocks_recover_from_a_falling_and_a_rising_run_of_damaged_timestamps() {
+    let good = [1i64, 4, 2, 3, 7, 5, 6, 10, 8, 9, 13, 11, 12, 16, 14, 15];
+    let want = vc1_blocks_at_slots(&good);
+    for damaged in [[5_000, 4_000], [5_000, 5_120], [5_000, 9_000]] {
+        let mut slots = good;
+        slots[4..6].copy_from_slice(&damaged);
+        let got = vc1_blocks_at_slots(&slots);
+        for i in 8..good.len() {
+            let off = (got[i] - want[i]).abs();
+            assert!(off <= 100_000, "{damaged:?}: block {i} is {off} ns off");
+        }
+    }
+}
+
+// When more than a second is lost behind the damage the return cannot be told from other
+// damage, but the pictures after it are still not held at the damaged timestamp.
+#[test]
+fn vc1_blocks_are_not_pinned_when_content_is_lost_behind_a_damaged_timestamp() {
+    const T: i64 = 41_666_667;
+    let slots = [1i64, 4, 2, 3, 5_000, 5_010, 86, 90, 88, 89, 93, 91, 92];
+    let got = vc1_blocks_at_slots(&slots);
+    // Block 1 is stamped at the first slot. A decode timestamp is at most one anchor back.
+    for i in 7..slots.len() {
+        let off = (got[i] - got[1] - (slots[i] - slots[0]) * T).abs();
+        assert!(off <= 4 * T + 200_000, "block {i} is {off} ns off: {got:?}");
+    }
+    assert!(got[6..].windows(2).all(|w| w[0] < w[1]), "{got:?}");
+}
+
+// Variable-rate WVC1 holds pictures for seconds, so plain B-picture reorder steps back by
+// seconds: I 0, P 3, B 1.5, P 6, B 4.5 s keep their decode timestamps 0, 1.5, 3, 4.5 s.
+#[test]
+fn sparse_vc1_pictures_are_not_taken_for_damaged_timestamps() {
+    const T: i64 = 41_666_667;
+    let got = vc1_blocks_at_slots(&[1, 73, 37, 145, 109]);
+    let from_the_i: Vec<i64> = got[1..].iter().map(|b| b - got[1]).collect();
+    for (at, want) in from_the_i.iter().zip([0, 36, 72, 108]) {
+        assert!((at - want * T).abs() <= 200_000, "{from_the_i:?}");
+    }
+}
+
 // Missing content is no damage: the timestamps behind a real gap stay where they are and
 // keep rising, and a single picture far behind its neighbours does not step back.
 #[test]
@@ -6381,10 +6425,11 @@ fn dts_hd_au_without_a_total() -> Vec<u8> {
     au
 }
 
-// Such access units cast no vote, however many there are and whether they come first or
-// later. A track with nothing else still takes the core's count over a guess.
+// Such access units say nothing against a larger total read anywhere on the track, however
+// many there are and whether they come first or later. Without one they vote with the core's
+// count: a feature made of them does not lose to a stereo bumper.
 #[test]
-fn dts_hd_frames_without_a_readable_total_cast_no_vote() {
+fn dts_hd_frames_without_a_readable_total_yield_only_to_a_larger_one() {
     use super::super::codec::dts::tests::dts_au;
     let core_only = dts_hd_au_without_a_total();
     let full = dts_au(9, 1, false, Some(8));
@@ -6402,41 +6447,75 @@ fn dts_hd_frames_without_a_readable_total_cast_no_vote() {
             );
         }
     }
-    let nothing_else = stretches(&core_only, 40, &core_only, 0);
-    for declared in [0, 6] {
-        assert_eq!(
-            channels_after(ebml::CODEC_DTS, declared, &nothing_else),
-            Some(6)
-        );
+    let plain_stereo = dts_au(2, 0, false, None);
+    let hd_stereo = dts_au(2, 0, false, Some(2));
+    for frames in [
+        stretches(&core_only, 40, &core_only, 0),
+        stretches(&plain_stereo, 20, &core_only, 60),
+        stretches(&hd_stereo, 20, &core_only, 60),
+    ] {
+        for declared in [0, 6] {
+            assert_eq!(
+                channels_after(ebml::CODEC_DTS, declared, &frames),
+                Some(6),
+                "declared {declared}"
+            );
+        }
     }
+    // The main content still decides between the two.
+    let trailer = stretches(&core_only, 20, &plain_stereo, 60);
+    assert_eq!(channels_after(ebml::CODEC_DTS, 6, &trailer), Some(2));
+}
+
+// The name a TrueHD track called `name` and declared with `channels` has in the finished file:
+// 20 access units with the first `format_info`, then 60 with the second.
+fn truehd_name_after(name: &str, channels: u8, opening: u32, main: u32) -> String {
+    let mut audio = make_audio_track();
+    audio.codec_id = ebml::CODEC_TRUEHD;
+    audio.channels = channels;
+    audio.name = name.into();
+    let (opening, main) = (truehd_au(opening), truehd_au(main));
+    let mut frames = vec![(0usize, 0i64, true, vec![1u8, 2])];
+    for (i, au) in stretches(&opening, 20, &main, 60).into_iter().enumerate() {
+        frames.push((1, i as i64 * 20_000_000, true, au.to_vec()));
+    }
+    let (data, _) = mux_to_bytes(&[make_video_track(), audio], &[], &frames);
+    let (start, size) = track_entries(&data)[1];
+    let (_, off, len) = master_children(&data, start, size)
+        .into_iter()
+        .find(|(id, _, _)| *id == ebml::TRACK_NAME)
+        .expect("a track name");
+    String::from_utf8(data[off..off + len as usize].to_vec()).unwrap()
 }
 
 // The layout in a generated TrueHD track name follows the settled channel count, as the
 // name was made from the opening clip too. A name that is not the generated one is kept.
 #[test]
 fn a_generated_truehd_name_states_the_main_content_s_layout() {
-    let (stereo, main) = (truehd_au(1 << 15), truehd_au(0x1F));
     for (name, want) in [
         ("Dolby TrueHD 2.0", "Dolby TrueHD 7.1"),
         ("Dolby TrueHD Atmos 2.0", "Dolby TrueHD Atmos 7.1"),
         ("Dolby TrueHD", "Dolby TrueHD"),
         ("Isolated Score 2.0", "Isolated Score 2.0"),
     ] {
-        let mut audio = make_audio_track();
-        audio.codec_id = ebml::CODEC_TRUEHD;
-        audio.channels = 2;
-        audio.name = name.into();
-        let mut frames = vec![(0usize, 0i64, true, vec![1u8, 2])];
-        for (i, au) in stretches(&stereo, 20, &main, 60).into_iter().enumerate() {
-            frames.push((1, i as i64 * 20_000_000, true, au.to_vec()));
-        }
-        let (data, _) = mux_to_bytes(&[make_video_track(), audio], &[], &frames);
-        let (start, size) = track_entries(&data)[1];
-        let (_, off, len) = master_children(&data, start, size)
-            .into_iter()
-            .find(|(id, _, _)| *id == ebml::TRACK_NAME)
-            .expect("a track name");
-        let got = std::str::from_utf8(&data[off..off + len as usize]).unwrap();
-        assert_eq!(got, want);
+        assert_eq!(truehd_name_after(name, 2, 1 << 15, 0x1F), want);
+    }
+}
+
+// Layouts of one channel count are told apart by the LFE: 8-channel presentation bits L/R,
+// C and LFE.
+#[test]
+fn a_rewritten_truehd_name_tells_layouts_with_one_count_apart() {
+    const LR: u32 = 1;
+    const C: u32 = 1 << 1;
+    const LFE: u32 = 1 << 2;
+    for (name, channels, opening, main, want) in [
+        ("Dolby TrueHD 2.0", 2, LR, LR | C, "Dolby TrueHD 3.0"),
+        ("Dolby TrueHD 2.0", 2, LR, LR | LFE, "Dolby TrueHD 2.1"),
+        ("Dolby TrueHD 2.0", 2, LR, LR | C | LFE, "Dolby TrueHD 3.1"),
+        // One count, two layouts.
+        ("Dolby TrueHD 2.1", 3, LR | LFE, LR | C, "Dolby TrueHD 3.0"),
+    ] {
+        assert_eq!(truehd_name_after(name, channels, opening, main), want);
     }
 }
