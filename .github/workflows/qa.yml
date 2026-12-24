@@ -31,13 +31,15 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Jobs listed in the variables CI_LINUX_ARM and CI_MAC_ARM (ids, comma-separated, no spaces) run on our
+# own machines; the others, and every pull request from a fork, run on GitHub's.
 jobs:
   # Single source of truth for the MSRV — see ci.yml. Jobs that build/test AT
   # the MSRV read `needs.resolve-msrv.outputs.v` from Cargo.toml's rust-version;
   # clippy (cross-lint) runs on stable instead.
   resolve-msrv:
     if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',resolve-msrv,') && '["self-hosted","linux-arm"]' || '"ubuntu-latest"') }}
     timeout-minutes: 5
     outputs:
       v: ${{ steps.msrv.outputs.v }}
@@ -102,7 +104,7 @@ jobs:
       fail-fast: false
       matrix:
         os: ['ubuntu-latest', 'macos-latest']
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_MAC_ARM), ',release-tests,') && matrix.os == 'macos-latest' && '["self-hosted","mac-arm"]' || toJSON(matrix.os)) }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
