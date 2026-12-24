@@ -533,8 +533,10 @@ impl Drive {
                 self.ensure_set_up()?;
                 r = self.dispatch(cdb, dir, buf, timeout_ms, token.as_ref());
             }
-            // Answered with the report of a reset instead of the sectors: ask again.
-            if self.setup == Setup::InPlace && r.as_ref().is_err_and(crate::scsi::reports_reset) {
+            // Answered with the report of a reset instead of the sectors: ask again, unless they
+            // could now come back without the unlock or the session. Then the report is the
+            // answer, on which a sweep stops.
+            if !self.counts_on_setup() && r.as_ref().is_err_and(crate::scsi::reports_reset) {
                 r = self.dispatch(cdb, dir, buf, timeout_ms, token.as_ref());
             }
             self.check_token()?;
@@ -570,8 +572,8 @@ impl Drive {
             return Ok(false);
         }
         let faults = self.transport_faults;
-        // Twice: the drive may answer the first with its own report of the reset.
-        for _ in 0..2 {
+        // A drive that came back can answer with two reports first: a reset and a new disc.
+        for _ in 0..3 {
             let on = self.reads_per_on();
             self.check_token()?;
             if self.transport_faults != faults {
@@ -641,11 +643,13 @@ impl Drive {
         let busy = self.progress.as_ref().map(Liveness::busy);
         let mut dispatched = false;
         let r = (|| {
-            if let Err(e) = self.scsi.as_mut().prepare(timeout_ms, token) {
-                if !crate::scsi::reports_reset(&e) {
+            let mut told = false;
+            while let Err(e) = self.scsi.as_mut().prepare(timeout_ms, token) {
+                if told || !crate::scsi::reports_reset(&e) {
                     return Err(e);
                 }
                 // From here, before any command: the drive had left the bus and is open again.
+                told = true;
                 self.returned = true;
                 if self.counts_on_setup() && self.setup == Setup::InPlace {
                     self.setup = Setup::Doubtful;
@@ -653,7 +657,6 @@ impl Drive {
                 if self.setup != Setup::InPlace && is_read_class(cdb) {
                     return Err(e);
                 }
-                self.scsi.as_mut().prepare(timeout_ms, token)?;
             }
             // Preparation can wait for recovery; Stop during that wait must
             // prevent every ordinary CDB, including non-READ commands.
