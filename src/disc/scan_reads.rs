@@ -10,11 +10,12 @@ use crate::consts::SECTOR_BYTES;
 use crate::error::{Error, Result};
 use crate::keys::evidence::fatal_read_of;
 use crate::sector::SectorSource;
+use crate::udf::BufferedSectorReader;
 
 // The UDF anchor (ECMA-167 3/8.4.2.1): every scan has read it to get this far.
 const KNOWN_GOOD_LBA: u32 = 256;
 
-// Large reads that failed twice, after which none is repeated: with many hanging sectors every
+// Reads that failed twice, after which none is repeated: with many hanging sectors every
 // repeat costs a whole timeout.
 const MAX_FAILED_REPEATS: u8 = 2;
 
@@ -25,6 +26,8 @@ pub(super) struct ScanReads<'a> {
     inner: &'a mut dyn SectorSource,
     ended: Option<Error>,
     failed_repeats: u8,
+    /// `inner` itself reads a failed single sector a second time.
+    repeats_singles: bool,
 }
 
 impl<'a> ScanReads<'a> {
@@ -33,6 +36,19 @@ impl<'a> ScanReads<'a> {
             inner,
             ended: None,
             failed_repeats: 0,
+            repeats_singles: false,
+        }
+    }
+
+    /// Over the live scan's buffered reader, which repeats a failed single sector itself: once
+    /// more here would cost another two timeouts.
+    pub(super) fn buffered<S>(inner: &'a mut BufferedSectorReader<'_, S>) -> Self
+    where
+        S: SectorSource + ?Sized,
+    {
+        Self {
+            repeats_singles: true,
+            ..Self::new(inner)
         }
     }
 
@@ -70,8 +86,9 @@ impl<'a> ScanReads<'a> {
             return Err(e);
         }
         let mut got = read(&mut *self.inner, buf);
-        // The buffered reader below repeats a failed single sector itself.
-        if count > 1 && self.failed_repeats < MAX_FAILED_REPEATS && self.is_bus_fault(&got) {
+        // One timeout may be a passing one: a read is judged by its second failure.
+        let repeated = count == 1 && self.repeats_singles;
+        if !repeated && self.failed_repeats < MAX_FAILED_REPEATS && self.is_bus_fault(&got) {
             let again = read(&mut *self.inner, buf);
             if self.is_bus_fault(&again) {
                 self.failed_repeats += 1;

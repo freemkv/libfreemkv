@@ -1,7 +1,9 @@
 //! A sector that hangs the drive against a dead bus.
 
 use super::*;
-use crate::udf::fixture::{AfterFault, BUS_FAULTS, FaultyDisc, MemDisc, failed_read_call};
+use crate::udf::fixture::{
+    AfterFault, BUS_FAULTS, FaultyDisc, MemDisc, failed_read_call, timed_out,
+};
 
 const BAD: u32 = 5_000;
 
@@ -34,7 +36,7 @@ fn a_hanging_sector_is_an_unreadable_one() {
             assert!(read(&mut reads, BAD + 1, 1).is_ok());
         }
         assert!(matches!(reads.verdict(Ok(7)), Ok(7)));
-        let per_round = [BAD, KNOWN_GOOD_LBA, BAD + 1];
+        let per_round = [BAD, BAD, KNOWN_GOOD_LBA, BAD + 1];
         assert_eq!(src.reads, [per_round, per_round].concat());
     }
 }
@@ -52,7 +54,7 @@ fn a_dead_bus_ends_the_reading_with_its_first_error() {
         }
         let r = reads.verdict(Ok(()));
         assert!(matches!(&r, Err(e) if e.code() == fault().code()), "{r:?}");
-        assert_eq!(src.reads, [BAD, KNOWN_GOOD_LBA]);
+        assert_eq!(src.reads, [BAD, BAD, KNOWN_GOOD_LBA]);
     }
 }
 
@@ -85,24 +87,35 @@ fn other_failures_pass_through() {
     assert_eq!(src.reads, [BAD]);
 }
 
-// A large read is repeated once, since nothing below does it. With many hanging sectors the
-// repeats end, so they do not double the time.
+// A read is repeated once, whatever its size. With many hanging sectors the repeats end, so
+// they do not double the time.
 #[test]
-fn a_large_read_is_repeated_and_the_repeats_are_bounded() {
-    for fault in BUS_FAULTS {
+fn a_read_is_repeated_and_the_repeats_are_bounded() {
+    for (fault, count) in BUS_FAULTS.into_iter().flat_map(|f| [(f, 1), (f, 8)]) {
         let mut src = faulty(&[BAD], fault, 0, AfterFault::Clears);
-        assert!(read(&mut ScanReads::new(&mut src), BAD, 8).is_ok());
+        assert!(read(&mut ScanReads::new(&mut src), BAD, count).is_ok());
         assert_eq!(src.reads, [BAD, BAD]);
 
         let mut src = faulty(&[BAD], fault, 0, AfterFault::SameSectors);
         let mut reads = ScanReads::new(&mut src);
         for _ in 0..10 {
-            assert!(matches!(
-                read(&mut reads, BAD, 8),
-                Err(Error::DiscRead { .. })
-            ));
+            let r = read(&mut reads, BAD, count);
+            assert!(matches!(r, Err(Error::DiscRead { .. })), "{r:?}");
         }
         let hung = src.reads.iter().filter(|&&lba| lba == BAD).count();
         assert_eq!(hung, 10 + usize::from(MAX_FAILED_REPEATS));
+    }
+}
+
+// The live scan's buffered reader has repeated a single sector already, and passes a larger
+// read straight on: over it each is still sent twice, not more.
+#[test]
+fn over_the_buffered_reader_each_read_is_sent_twice() {
+    for count in [1, 8] {
+        let mut src = faulty(&[BAD], timed_out, 0, AfterFault::SameSectors);
+        let mut buffered = BufferedSectorReader::new(&mut src, 16);
+        let r = read(&mut ScanReads::buffered(&mut buffered), BAD, count);
+        assert!(matches!(r, Err(Error::DiscRead { .. })), "{r:?}");
+        assert_eq!(src.reads, [BAD, BAD, KNOWN_GOOD_LBA], "{count} sectors");
     }
 }

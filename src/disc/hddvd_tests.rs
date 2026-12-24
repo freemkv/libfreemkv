@@ -2930,19 +2930,23 @@ fn a_hanging_title_source_is_damage_and_a_dead_bus_ends_the_scan() {
     }
 }
 
-// The clip head is read in one large command that nothing below repeats: one timeout there must
-// not cost the clip its tracks.
+// One timeout under the clip head must not cost the clip its tracks, whether the head is one
+// sector or a large read.
 #[test]
 fn one_timeout_under_a_clip_head_loses_no_track() {
-    let tracks = |at: &[u32]| {
+    let tracks = |sectors: usize, at: &[u32]| {
         let mut disc = MemDisc::new();
-        let udf = make_hddvd_fs_with_evo(&mut disc, &synthetic_evo());
+        let mut evo = synthetic_evo();
+        evo.resize(sectors * crate::consts::SECTOR_BYTES, 0);
+        let udf = make_hddvd_fs_with_evo(&mut disc, &evo);
         let mut src = FaultyDisc::new(disc, at, timed_out, 0).after(AfterFault::Clears);
         let opts = crate::disc::ScanOptions::default();
         let disc = Disc::scan_fs(&mut src, 500_000, &opts, udf).expect("scan");
         disc.titles[0].streams.len()
     };
-    let healthy = tracks(&[]);
-    assert!(healthy > 0);
-    assert_eq!(tracks(&[PART_START + 5000]), healthy);
+    for sectors in [1, 4] {
+        let healthy = tracks(sectors, &[]);
+        assert!(healthy > 0);
+        assert_eq!(tracks(sectors, &[PART_START + 5000]), healthy, "{sectors}");
+    }
 }

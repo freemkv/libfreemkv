@@ -2230,7 +2230,7 @@ impl Disc {
     pub fn identify(session: &mut Drive) -> Result<DiscId> {
         let (capacity, mut buffered, udf_fs) = Self::read_udf(session)?;
 
-        let mut reads = ScanReads::new(&mut buffered);
+        let mut reads = ScanReads::buffered(&mut buffered);
         let read = Self::identify_files(&mut reads, &udf_fs);
         let (meta_title, format, encrypted) = reads.verdict(read)?;
         let layers = format.layers(capacity);
@@ -2417,7 +2417,7 @@ impl Disc {
             } else {
                 encrypt::CaptureFrom::Live
             };
-            let mut reads = ScanReads::new(&mut buffered);
+            let mut reads = ScanReads::buffered(&mut buffered);
             let cap = encrypt::capture(&mut reads, &udf_fs, from);
             let cap = reads.verdict(cap)?;
             let bus = if !dvd {
@@ -2460,7 +2460,7 @@ impl Disc {
         let streams = Self::bus_stream_files(&mut buffered, &udf_fs, bus_key.is_some(), rereads)?;
 
         tracing::info!(target: "freemkv::scan", "phase: parsing titles/streams");
-        let mut reads = ScanReads::new(&mut buffered);
+        let mut reads = ScanReads::buffered(&mut buffered);
         let disc = Self::finish(&mut reads, capacity, udf_fs, aacs, opts, op.as_ref());
         let disc = reads.verdict(disc)?;
         tracing::info!(target: "freemkv::scan", titles = disc.titles.len(), format = ?disc.content_format, "phase: titles parsed");
@@ -2700,8 +2700,7 @@ impl Disc {
         Ok(disc)
     }
 
-    // Reads a disc's AACS key-input files: (Unit_Key_RO.inf, MKB) raw bytes. Shared body for
-    // read_aacs_inputs (ISO) / read_aacs_inputs_from_drive (live drive).
+    // Reads a disc's AACS key-input files from an image or a folder.
     pub(crate) fn read_aacs_inputs_from_reader(
         reader: &mut dyn SectorSource,
         udf_fs: &udf::UdfFs,
@@ -2711,6 +2710,7 @@ impl Disc {
         reads.verdict(inputs)
     }
 
+    // (Unit_Key_RO.inf, MKB) raw bytes and the AACS major version, for images and drives alike.
     fn read_key_files(
         reader: &mut dyn SectorSource,
         udf_fs: &udf::UdfFs,
@@ -2909,7 +2909,9 @@ impl Disc {
     pub fn read_aacs_inputs_from_drive(drive: &mut Drive) -> Result<(Vec<u8>, Vec<u8>, u8)> {
         // No READ CAPACITY: the key files do not need the disc size.
         let (mut reader, udf_fs) = Self::open_udf(drive)?;
-        Self::read_aacs_inputs_from_reader(&mut reader, &udf_fs)
+        let mut reads = ScanReads::buffered(&mut reader);
+        let inputs = Self::read_key_files(&mut reads, &udf_fs);
+        reads.verdict(inputs)
     }
 
     // Image scan body (no SCSI): capture the AACS files, then `finish`. A missing

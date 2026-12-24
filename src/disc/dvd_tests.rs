@@ -3323,7 +3323,8 @@ fn a_hanging_ifo_uses_its_backup_and_a_dead_bus_ends_the_scan() {
                 matches!(&r, Err(e) if e.code() == fault().code()),
                 "{pair:?}: {r:?}"
             );
-            assert!(later <= 1, "{pair:?}: {later} more reads of a dead bus");
+            // Its repeat, and the read of a known-good sector.
+            assert!(later <= 2, "{pair:?}: {later} more reads of a dead bus");
         }
     }
 }
