@@ -163,12 +163,18 @@ pub(crate) struct PlaylistStreams {
 // Cap on STN entries the stash holds; past it a playlist is read again, as before.
 const MAX_STASHED_ENTRIES: usize = 65_536;
 
+// Cap on the PIDs the title records name by another clip than their primary one. A real title
+// adds a handful; a crafted one could add 65,535.
+const MAX_TITLE_PIDS: usize = 65_536;
+
 #[derive(Default)]
 struct Stash {
     by_name: HashMap<String, PlaylistStreams>,
     entries: usize,
     // Per title playlist: the clips carrying its streams, for the binding pass.
     titles: HashMap<String, Rc<StreamClips>>,
+    // PIDs those records name besides their primary clip's.
+    title_pids: usize,
 }
 
 thread_local! {
@@ -201,13 +207,18 @@ pub(crate) fn stash_scope() -> StashScope {
 }
 
 /// Record which clip carries each stream of the title scanned from the file `name`, when a
-/// scope is open.
+/// scope is open. Past [`MAX_TITLE_PIDS`] none is kept: that title's streams then bind as
+/// those of an unknown clip do.
 pub(crate) fn stash_title_clips(name: &str, playlist: &crate::mpls::Playlist) {
     STASH.with(|s| {
         if let Some(stash) = s.borrow_mut().as_mut()
             && let Some(clips) = StreamClips::of(playlist)
         {
-            stash.titles.insert(name.to_string(), Rc::new(clips));
+            let pids = stash.title_pids.saturating_add(clips.added.len());
+            if pids <= MAX_TITLE_PIDS {
+                stash.title_pids = pids;
+                stash.titles.insert(name.to_string(), Rc::new(clips));
+            }
         }
     });
 }

@@ -29,7 +29,8 @@ pub(crate) use windows as platform;
 
 use std::fs::File;
 #[cfg(not(any(unix, windows)))]
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
+use std::io::{Seek, SeekFrom};
 use std::path::Path;
 
 use crate::error::{Error, Result};
@@ -83,9 +84,19 @@ pub struct FileSectorSource {
     prefetch_window: macos::PrefetchWindow,
 }
 
+// The source's length: `stated` by its metadata or, where that is 0 (a device node opened as an
+// image, `iso:///dev/sr0`), the end a seek finds. One that cannot seek stays 0. Reads are
+// positioned, so where this leaves the file does not matter.
+fn source_len(stated: u64, file: &mut impl Seek) -> u64 {
+    match stated {
+        0 => file.seek(SeekFrom::End(0)).unwrap_or(0),
+        len => len,
+    }
+}
+
 impl FileSectorSource {
     /// Open an existing ISO file for reading. Capacity is derived
-    /// from `metadata().len() / 2048`. Returns
+    /// from its length / 2048 (a device node's is found by a seek). Returns
     /// [`Error::IsoTooLarge`] if the file would exceed the 32-bit
     /// LBA address space (~8 TB).
     ///
@@ -94,10 +105,11 @@ impl FileSectorSource {
     /// macOS read advice is deferred until a stream has been observed.
     pub fn open(path: &Path) -> Result<Self> {
         let file = File::open(path).map_err(|e| Error::IoError { source: e })?;
-        let len = file
+        let stated = file
             .metadata()
             .map_err(|e| Error::IoError { source: e })?
             .len();
+        let len = source_len(stated, &mut &file);
         let sectors = len / SECTOR_BYTES_U64;
         if sectors > u32::MAX as u64 {
             return Err(Error::IsoTooLarge {
@@ -127,11 +139,12 @@ impl FileSectorSource {
     /// source, mpg-output-design v5 §4 step 2, J13).
     pub(crate) fn open_padded(path: &Path) -> Result<Self> {
         let mut s = Self::open(path)?;
-        let len = s
+        let stated = s
             .file
             .metadata()
             .map_err(|e| Error::IoError { source: e })?
             .len();
+        let len = source_len(stated, &mut s.file);
         let sectors = len.div_ceil(SECTOR_BYTES_U64);
         if sectors > u32::MAX as u64 {
             return Err(Error::IsoTooLarge {
@@ -226,6 +239,8 @@ impl FileSectorSource {
             .file
             .metadata()
             .map(|m| m.len())
+            .ok()
+            .filter(|&len| len > 0)
             .unwrap_or(self.capacity as u64 * SECTOR_BYTES_U64);
         Error::ImageEndsBeforeRead { lba, have, want }
     }

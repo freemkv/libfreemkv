@@ -504,3 +504,19 @@ fn reads_are_positioned_whatever_the_cursor() {
         }
     }
 }
+
+// A device node's metadata states length 0: its size is where a seek to the end lands. A
+// stated length is taken as it is, and a source that cannot seek stays unknown.
+#[test]
+fn a_length_the_metadata_does_not_state_is_found_by_a_seek() {
+    struct NoSeek;
+    impl Seek for NoSeek {
+        fn seek(&mut self, _: SeekFrom) -> std::io::Result<u64> {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+    }
+    let mut device = std::io::Cursor::new(vec![0u8; 5 * SECTOR_BYTES]);
+    assert_eq!(source_len(0, &mut device), 5 * SECTOR_BYTES_U64);
+    assert_eq!(source_len(7, &mut device), 7);
+    assert_eq!(source_len(0, &mut NoSeek), 0);
+}

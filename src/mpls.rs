@@ -7,6 +7,11 @@
 
 use crate::error::{Error, Result};
 
+// Cap on the STN entries one playlist holds: a 64 MiB file could name 17 million. 262,144 x 40
+// bytes, doubled by `Vec` growth, plus the languages is about 25 MB; a playlist of 1000 items
+// reaches it only with 262 streams in every item, where real items list a few dozen.
+const MAX_STN_ENTRIES: usize = 262_144;
+
 /// Parsed MPLS playlist.
 #[derive(Debug)]
 pub(crate) struct Playlist {
@@ -28,8 +33,8 @@ pub(crate) struct Playlist {
     /// AppInfoPlayList PlayList_playback_type (byte 45): 1 sequential, 2 random,
     /// 3 shuffle. `None` when the header has no AppInfoPlayList before the PlayList.
     pub playback_type: Option<u8>,
-    /// A PlayItem was dropped or the list was cut short: `play_items` is not the
-    /// whole playlist.
+    /// A PlayItem or an STN table was dropped or the list was cut short: `play_items` or
+    /// `streams` is not the whole playlist.
     pub truncated: bool,
 }
 
@@ -107,8 +112,9 @@ pub struct StreamEntry {
 /// Parse an MPLS file from raw bytes.
 ///
 /// `data` is the raw contents of a `BDMV/PLAYLIST/*.mpls` file. Returns
-/// [`Error::MplsParse`] on a malformed header, or when truncation leaves no play item;
-/// a truncated item list keeps the items before the damage (warned, `truncated`).
+/// [`Error::MplsParse`] on a malformed header, or when truncation leaves no play item. The
+/// items before the damage are kept, and the STN tables up to `MAX_STN_ENTRIES` stream
+/// entries; either cut is warned about and sets `truncated`.
 ///
 /// [`Playlist::streams`] is the STN table of the longest PlayItem that lists a usable
 /// stream (so a short intro bumper never hides feature tracks), plus the PIDs only other
@@ -142,6 +148,8 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
     // bounds-checked loop never fills. 256 covers any realistic playlist.
     let mut play_items = Vec::with_capacity(num_play_items.min(256));
     let mut item_stns: Vec<(usize, u32, Vec<StreamEntry>)> = Vec::new();
+    let mut stn_entries = 0usize;
+    let mut stn_full = false;
     let mut pos = 10;
     let mut truncated = false;
     let mut dropped = false;
@@ -192,10 +200,20 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
         let pi_index = play_items.len();
         // `>=`: the 16-byte STN header spans item[stn_offset..stn_offset+16], so a
         // stream-less STN table ending exactly at the item boundary is still read.
-        if item.len() >= stn_offset + 16 {
+        if item.len() >= stn_offset + 16 && !stn_full {
             let dur = out_time.saturating_sub(in_time);
             let parsed = parse_stn_table(item, stn_offset);
-            if !parsed.is_empty() {
+            stn_entries += parsed.len();
+            if stn_entries > MAX_STN_ENTRIES {
+                tracing::warn!(
+                    target: "freemkv::mpls",
+                    item_idx,
+                    cap = MAX_STN_ENTRIES,
+                    "too many stream entries; the tables of this and the later items are dropped"
+                );
+                stn_full = true;
+                dropped = true;
+            } else if !parsed.is_empty() {
                 item_stns.push((pi_index, dur, parsed));
             }
         }

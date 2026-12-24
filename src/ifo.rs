@@ -288,19 +288,21 @@ pub(crate) fn resolve_subpicture_ids(ctls: &[u32], aspect: DvdAspect) -> Vec<Opt
     let present = |ctl: u32| ctl & 0x8000_0000 != 0;
 
     // Case 1: every present entry says wide 0. Entries collide there only if they are distinct
-    // streams: apply the first alternate field (`letterbox`, `pan_scan`, `4:3`) that tells
-    // them apart. With none to do so (one stream, or repeats of it) wide 0 stands.
+    // streams: apply the alternate field (`letterbox`, `pan_scan`, `4:3`; first on a tie) that
+    // gives the most different ids. With none to tell them apart, wide 0 stands.
     let any_nonzero_wide = ctls.iter().any(|&ctl| present(ctl) && field(ctl, 16) != 0);
     if !any_nonzero_wide {
-        let alt_shift = [8u32, 0, 24].into_iter().find(|&sh| {
-            let mut ids = ctls
-                .iter()
-                .filter(|&&ctl| present(ctl))
-                .map(|&ctl| field(ctl, sh));
-            let first = ids.next();
-            ids.any(|id| Some(id) != first)
-        });
-        let shift = alt_shift.unwrap_or(16);
+        let distinct = |shift: u32| {
+            let ids = ctls.iter().filter(|&&ctl| present(ctl));
+            ids.fold(0u32, |seen, &ctl| seen | (1 << field(ctl, shift)))
+                .count_ones()
+        };
+        let mut shift = 16;
+        for alt in [8u32, 0, 24] {
+            if distinct(alt) > distinct(shift) {
+                shift = alt;
+            }
+        }
         return ctls
             .iter()
             .map(|&ctl| present(ctl).then(|| 0x20 | field(ctl, shift)))

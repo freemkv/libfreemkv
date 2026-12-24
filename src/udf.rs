@@ -1995,6 +1995,33 @@ pub(crate) struct BufferedSectorReader<'a, S: SectorSource + ?Sized = dyn Sector
     prefetched: Vec<PrefetchRun>,
 }
 
+// 2048 bytes/sector → 128 Ki sectors ≈ 256 MiB of permanent prefetch cache.
+const MAX_PREFETCH_SECTORS: u64 = 128 * 1024;
+
+// What `prefetch_ranges` has cached (counted against MAX_PREFETCH_SECTORS) and read so far.
+struct PrefetchLoad {
+    cached: u64,
+    done: u64,
+    total: u64,
+    hb: crate::progress::Heartbeat,
+}
+
+// How one prefetched run ended.
+enum PrefetchEnd {
+    Done,
+    // The cache is full.
+    Full,
+    Halted,
+    // The command over these sectors `[from, to)` failed.
+    Failed(u32, u32),
+}
+
+// The end of `count` sectors at `start`, clamped to u32 LBA space: both are unconstrained disc
+// Uint32s, and a wrapped end would seed the permanent cache at low LBAs.
+fn clamped_end(start: u32, count: u32) -> u32 {
+    start.saturating_add(count)
+}
+
 /// One prefetched run: `data` holds whole sectors starting at `start`.
 struct PrefetchRun {
     start: u32,
@@ -2073,76 +2100,103 @@ impl<S: SectorSource + ?Sized> BufferedSectorReader<'_, S> {
     /// Pre-read multiple sector ranges into the permanent prefetch cache (bulk-loads
     /// AACS/MPLS/CLPI/META before scanning), capped at MAX_PREFETCH_SECTORS to bound RAM
     /// against a crafted UDF. Ranges at most PREFETCH_GAP_SECTORS apart are read, and kept, as
-    /// one contiguous run. A Stop ends it with `Halted` between (or within) ranges; any other
-    /// failed batch skips to the next range that starts past it.
+    /// one contiguous run. A Stop ends it with `Halted` between (or within) ranges. Any other
+    /// failed command costs the rest of the range it lay in or, where it covered more than one
+    /// range's sectors, has each range it covered read alone.
     pub(crate) fn prefetch_ranges(&mut self, ranges: &[(u32, u32)]) -> crate::error::Result<()> {
-        // 2048 bytes/sector → 128 Ki sectors ≈ 256 MiB of permanent cache.
-        const MAX_PREFETCH_SECTORS: u64 = 128 * 1024;
-        let total: u64 = ranges.iter().map(|&(_, c)| c as u64).sum();
-        let mut cached: u64 = self.prefetched.iter().map(|r| r.sectors() as u64).sum();
-        let mut done: u64 = 0;
-        let mut hb = crate::progress::Heartbeat::new("udf_prefetch");
+        let mut load = PrefetchLoad {
+            cached: self.prefetched.iter().map(|r| r.sectors() as u64).sum(),
+            done: 0,
+            total: ranges.iter().map(|&(_, c)| c as u64).sum(),
+            hb: crate::progress::Heartbeat::new("udf_prefetch"),
+        };
         let mut result = Ok(());
         let mut next = 0;
         'ranges: while let Some(&(start, count)) = ranges.get(next) {
+            let first = next;
             next += 1;
-            // Clamp to u32 LBA space: unconstrained Uint32 ADs left `start + count`
-            // unbounded, so a range near the top overflowed `start + offset` below
-            // (debug panic; release wrap seeded the permanent cache at low LBAs).
-            let mut count = count.min(u32::MAX - start);
+            let mut end = clamped_end(start, count);
             // Join the ranges that follow within the gap.
             while let Some(&(s, c)) = ranges.get(next) {
-                let end = start + count;
                 if s < start || s > end.saturating_add(PREFETCH_GAP_SECTORS) {
                     break;
                 }
-                count = count.max(s.saturating_add(c) - start);
+                end = end.max(clamped_end(s, c));
                 next += 1;
             }
-            let room = MAX_PREFETCH_SECTORS
-                .saturating_sub(cached)
-                .min(count as u64);
-            let mut data = Vec::with_capacity(room as usize * SECTOR_BYTES);
-            let mut offset = 0u32;
-            while offset < count {
-                if cached >= MAX_PREFETCH_SECTORS {
-                    // Cache cap hit: later LBAs are still served by the sliding window.
-                    self.push_run(start, data);
-                    break 'ranges;
-                }
-                hb.tick(done.min(total), total);
-                let batch = (count - offset)
-                    .min(self.batch as u32)
-                    .min((MAX_PREFETCH_SECTORS - cached) as u32) as u16;
-                let at = data.len();
-                data.resize(at + batch as usize * SECTOR_BYTES, 0);
-                if let Err(e) =
-                    self.inner
-                        .read_sectors(start + offset, batch, &mut data[at..], true)
-                {
-                    data.truncate(at);
-                    if matches!(e, crate::error::Error::Halted) {
-                        self.push_run(start, data);
-                        result = Err(crate::error::Error::Halted);
-                        break 'ranges;
-                    }
-                    // Only the range it was in is given up: back to the first joined one past
-                    // the failed batch. Each retry starts later, so this ends.
-                    let failed_end = start + offset + batch as u32;
-                    while next > 1 && ranges[next - 1].0 >= failed_end {
-                        next -= 1;
-                    }
+            let (bad, bad_end) = match self.prefetch_run(start, end, &mut load) {
+                PrefetchEnd::Done => continue,
+                PrefetchEnd::Full => break,
+                PrefetchEnd::Halted => {
+                    result = Err(crate::error::Error::Halted);
                     break;
                 }
-                cached += batch as u64;
-                offset += batch as u32;
-                done += batch as u64;
+                PrefetchEnd::Failed(bad, bad_end) => (bad, bad_end),
+            };
+            // The failed command's sectors of each range it covered.
+            let hit: Vec<(u32, u32)> = ranges[first..next]
+                .iter()
+                .map(|&(s, c)| (s.max(bad), clamped_end(s, c)))
+                .filter(|&(s, e)| s < e && s < bad_end)
+                .collect();
+            // Read them alone, unless the command lay inside one range: that one is damaged.
+            let inside_one = matches!(hit[..], [(s, e)] if s <= bad && e >= bad_end);
+            if !inside_one {
+                for (s, e) in hit {
+                    match self.prefetch_run(s, e, &mut load) {
+                        // A range that fails alone too is left to the sliding window.
+                        PrefetchEnd::Done | PrefetchEnd::Failed(..) => {}
+                        PrefetchEnd::Full => break 'ranges,
+                        PrefetchEnd::Halted => {
+                            result = Err(crate::error::Error::Halted);
+                            break 'ranges;
+                        }
+                    }
+                }
             }
-            self.push_run(start, data);
+            // Go on at the first joined range past the failed command: always a later one.
+            while ranges[next - 1].0 >= bad_end {
+                next -= 1;
+            }
         }
         self.prefetched.sort_unstable_by_key(|r| r.start);
         self.merge_overlapping_runs();
         result
+    }
+
+    // Read `[start, end)` into one run, keeping what was read before any failure.
+    fn prefetch_run(&mut self, start: u32, end: u32, load: &mut PrefetchLoad) -> PrefetchEnd {
+        let room = MAX_PREFETCH_SECTORS.saturating_sub(load.cached);
+        let room = room.min((end - start) as u64);
+        let mut data = Vec::with_capacity(room as usize * SECTOR_BYTES);
+        let mut lba = start;
+        let mut outcome = PrefetchEnd::Done;
+        while lba < end {
+            if load.cached >= MAX_PREFETCH_SECTORS {
+                // Cache cap hit: later LBAs are still served by the sliding window.
+                outcome = PrefetchEnd::Full;
+                break;
+            }
+            load.hb.tick(load.done.min(load.total), load.total);
+            let batch = (end - lba)
+                .min(self.batch as u32)
+                .min((MAX_PREFETCH_SECTORS - load.cached) as u32) as u16;
+            let at = data.len();
+            data.resize(at + batch as usize * SECTOR_BYTES, 0);
+            if let Err(e) = self.inner.read_sectors(lba, batch, &mut data[at..], true) {
+                data.truncate(at);
+                outcome = match e {
+                    crate::error::Error::Halted => PrefetchEnd::Halted,
+                    _ => PrefetchEnd::Failed(lba, lba + batch as u32),
+                };
+                break;
+            }
+            load.cached += batch as u64;
+            load.done += batch as u64;
+            lba += batch as u32;
+        }
+        self.push_run(start, data);
+        outcome
     }
 
     fn push_run(&mut self, start: u32, mut data: Vec<u8>) {

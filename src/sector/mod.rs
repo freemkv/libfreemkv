@@ -22,8 +22,12 @@ use crate::error::Result;
 /// Wrap the inner source in [`DecryptingSectorSource`] to get
 /// plaintext sectors out of an encrypted disc.
 pub trait SectorSource: Send {
-    /// Total capacity in sectors, if known. Default `0` = unknown
-    /// (e.g. live drives that haven't completed `READ CAPACITY` yet).
+    /// Total capacity in sectors. An image, folder or file source must state its size, and a
+    /// wrapper must forward its inner source's.
+    ///
+    /// `0`, the default, is read as a live drive, which states none. Key acquisition goes by
+    /// it: a drive's failed `ioctl` (an [`IoError`](crate::Error::IoError)) is a dead bus and
+    /// ends it, while an `IoError` from a source of known size costs only the units under it.
     fn capacity_sectors(&self) -> u32 {
         0
     }

@@ -318,7 +318,9 @@ const PARSERS: &[(&str, DetectFn, ParseFn)] = &[
 /// This is 100% optional — if anything fails, streams are untouched.
 /// Returns the disc's authoring-designated feature playlist when a parser
 /// surfaced one (`None` otherwise), so the caller can bias title selection
-/// toward it. Label binding onto streams is a side effect on `titles`.
+/// toward it. Label binding onto streams is a side effect on `titles`. A label that names its
+/// stream by clip binds to a title on several clips only during a [`Disc`](crate::Disc) scan,
+/// which alone knows which clip carries each stream.
 pub fn apply(
     reader: &mut dyn SectorSource,
     udf: &UdfFs,
