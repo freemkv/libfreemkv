@@ -4,7 +4,7 @@
 //! Designed for streaming writes: clusters are written as data arrives,
 //! cues and seek head are finalized at the end.
 
-use super::decode_ts::DtsDeriver;
+use super::decode_ts::{DtsCounters, DtsDeriver};
 use super::ebml;
 // Clip-boundary timeline-continuity corrector — shared verbatim with the
 // `demux://` sink.
@@ -670,10 +670,10 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// Until then a Cluster carries the EBML unknown size, so a cut-short file still parses.
     cluster_sizes: Vec<(u64, u64)>,
     cluster_ts_ticks: i64,
-    /// Reusable scratch buffer for assembling ONE BlockGroup before it is written with a single
-    /// `write_all`; building it in memory means its size is known before it reaches the file,
-    /// so no `start_master`/ `end_master` back-patch seek is needed. Kept on the muxer so the
-    /// allocation is made once, not per frame.
+    /// Reusable scratch buffer for ONE BlockGroup's head and trailer, not its payloads: the
+    /// frame and an MVC dependent AU are written from their own slices (`write_block_group`).
+    /// Built in memory, the group's size is known before it reaches the file, so there is no
+    /// back-patch seek. Kept on the muxer so the allocation is made once, not per frame.
     block_group_buf: Vec<u8>,
     base_pts_ticks: Option<i64>,
     /// Last block timecode (TimestampScale ticks, relative to base_pts) written
@@ -682,11 +682,11 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// the same tick (or tick back one from rounding).
     last_pts_ticks: TrackMap<i64>,
     /// Per-track-index flag: true if the track is video. The strictly-monotonic
-    /// block-timestamp nudge must be skipped for EVERY video track, not just
-    /// track 0 — a title can carry a second video track (e.g. a Dolby Vision
-    /// enhancement layer at index 1) whose B-frame PTS is just as legitimately
-    /// non-monotonic. Keying the exemption on track type (not index) keeps that
-    /// EL's true PTS instead of clobbering it to prev+1ms.
+    /// block-timestamp nudge must be skipped for EVERY video track stamped with PTS
+    /// (all but a VfW one, see `vfw_dts`), not just track 0 — a title can carry a
+    /// second video track (e.g. a Dolby Vision enhancement layer at index 1) whose
+    /// B-frame PTS is just as legitimately non-monotonic. Keying the exemption on
+    /// track type (not index) keeps that EL's true PTS instead of clobbering it.
     track_is_video: Vec<bool>,
     /// Per-track-index flag: true if the track is a subtitle track
     /// (`track_type == 17`). A subtitle block must NEVER be written as a bare
@@ -761,12 +761,9 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// at a keyframe on a different track (or at 0, a self-reference, when the
     /// primary had not produced one yet). Indexed by `track_idx`.
     last_video_keyframe_ticks: Vec<Option<i64>>,
-    /// Per-AC-3-audio-track channel-correction state. The DVD IFO audio nibble
-    /// is unreliable, so the channel count written in the track header is
-    /// corrected from the first frame's bitstream (AC-3 `acmod`, MPEG audio Layer II header
-    /// and `mc_header`). Each entry records the file offset of the 1-byte Channels value
-    /// (to patch in place) and the IFO-claimed count (to warn on disagreement);
-    /// `corrected` flips once patched so we only act on the first frame.
+    /// Per AC-3, MP2, DTS and TrueHD track: what its bitstream says about the channel count
+    /// the header states, which an IFO or a playlist may have wrong or not at all.
+    /// See [`ChannelFixup`].
     channel_fixups: TrackMap<ChannelFixup>,
     /// Deferred PGS forced-subtitle detection. A PGS subtitle track reserves a
     /// 1-byte `FlagForced` value up-front; as its display sets are written, the
@@ -859,20 +856,75 @@ fn uint_len(v: u64) -> usize {
 const CODEC_PRIVATE_RESERVE: usize = 16;
 
 /// Deferred Channels correction: the track header's `Channels` byte is written up-front from
-/// the (unreliable) IFO count; on the first frame the bitstream can describe, it is rewritten
-/// from what the stored stream actually carries.
+/// the (unreliable) declared count and rewritten from what the stored stream carries. MP2
+/// settles by its own tracker. AC-3, DTS and TrueHD take the first count read, so a file cut
+/// short has one, and settle in `finish()` on the count of the main content ([`ChannelTally`]).
 struct ChannelFixup {
     /// Absolute file offset of the 1-byte Channels value in the Tracks element.
     value_offset: u64,
-    /// Channel count the IFO claimed (already written at `value_offset`); 0 when unknown and
-    /// the Matroska default of 1 was written as a placeholder (DTS only).
+    /// Channel count the IFO or playlist declared; 0 when unknown and the Matroska default
+    /// of 1 was written as a placeholder (DTS and TrueHD).
     claimed: u8,
     /// Channel count currently written at `value_offset`.
     written: u8,
-    /// True once no further channel-count updates are needed for this track.
-    corrected: bool,
+    /// An MP2 track's tracker has settled: no more frames to look at.
+    settled: bool,
+    /// The counts an AC-3, DTS or TrueHD track's frames stated.
+    tally: ChannelTally,
     /// Which bitstream describes the count.
     source: ChannelSource,
+}
+
+// Frames in a row that must state one channel count before it is taken as content: about
+// half a second of AC-3. Fewer are damage or a stray sync word.
+const CHANNEL_STRETCH: u32 = 16;
+
+/// Which channel count a track's main content has. A playlist can join clips of different
+/// layouts on one track (a stereo bumper, then a 5.1 feature), so the opening clip must not
+/// decide. The rule: the count that most frames state, counting only stretches of at least
+/// [`CHANNEL_STRETCH`] frames, the larger count on a tie. A track with no such stretch keeps
+/// the first count read.
+#[derive(Default)]
+struct ChannelTally {
+    first: Option<u8>,
+    /// The stretch under way: its count and length in frames.
+    run: Option<(u8, u32)>,
+    /// Frames in long enough stretches, per count.
+    frames: Vec<(u8, u64)>,
+}
+
+impl ChannelTally {
+    /// Counts one frame stating `channels`; true for the first one.
+    fn add(&mut self, channels: u8) -> bool {
+        let len = match self.run {
+            Some((c, len)) if c == channels => len.saturating_add(1),
+            _ => 1,
+        };
+        self.run = Some((channels, len));
+        if len >= CHANNEL_STRETCH {
+            // The frames that opened the stretch count once it proves long enough.
+            let n = if len == CHANNEL_STRETCH {
+                u64::from(len)
+            } else {
+                1
+            };
+            match self.frames.iter_mut().find(|(c, _)| *c == channels) {
+                Some((_, total)) => *total += n,
+                None => self.frames.push((channels, n)),
+            }
+        }
+        let is_first = self.first.is_none();
+        self.first.get_or_insert(channels);
+        is_first
+    }
+
+    fn main_content(&self) -> Option<u8> {
+        self.frames
+            .iter()
+            .max_by_key(|&&(channels, n)| (n, channels))
+            .map(|&(channels, _)| channels)
+            .or(self.first)
+    }
 }
 
 enum ChannelSource {
@@ -1047,10 +1099,11 @@ fn monotonic_ts(prev: Option<i64>, pts_ticks: i64) -> i64 {
     }
 }
 
-// Per-track block timestamp: monotonic nudge applies to AUDIO/SUBTITLE only; video is UNCHANGED
-// (B-frame PTS is legitimately non-monotonic), keyed on `is_video` not track index.
-fn block_ts(is_video: bool, prev: Option<i64>, pts_ticks: i64) -> i64 {
-    if is_video {
+// Per-track block timestamp: a track in presentation order (`reordered`: video stamped with
+// PTS) is UNCHANGED, as B-frame PTS legitimately steps back. Audio, subtitles and a VfW
+// track's DTS get the monotonic nudge.
+fn block_ts(reordered: bool, prev: Option<i64>, pts_ticks: i64) -> i64 {
+    if reordered {
         pts_ticks
     } else {
         monotonic_ts(prev, pts_ticks)
@@ -1476,8 +1529,8 @@ impl<W: Write + Seek> MkvMuxer<W> {
                     _ => None,
                 };
                 // Omit Channels when unknown (0), which Matroska reads as 1, rather than
-                // fabricate a count. DTS-HD from a Blu-ray playlist has none, so DTS writes
-                // that default as a placeholder for the first frame to correct.
+                // fabricate a count. A Blu-ray playlist may state none for DTS-HD or TrueHD:
+                // those write that default as a placeholder for the bitstream to correct.
                 let channels = match (track.channels, &source) {
                     (0, Some(ChannelSource::Dts | ChannelSource::TrueHd)) => 1,
                     (n, _) => n,
@@ -1496,7 +1549,8 @@ impl<W: Write + Seek> MkvMuxer<W> {
                                 value_offset,
                                 claimed: track.channels,
                                 written: channels,
-                                corrected: false,
+                                settled: false,
+                                tally: ChannelTally::default(),
                                 source,
                             },
                         );
@@ -1957,11 +2011,12 @@ impl<W: Write + Seek> MkvMuxer<W> {
         // the `as u64` write; clamp to t=0 instead of corrupting the timeline.
         let pts_ticks = (raw_ticks - base).max(0);
 
-        // Strictly-monotonic timestamps — AUDIO/SUBTITLE ONLY: nudge a truncated/
-        // backward PES tick to prev+1 (inaudible). VIDEO is EXEMPT: B-frame PTS is
-        // legitimately non-monotonic and forcing it makes decoders reject the DTS.
+        // Strictly-monotonic timestamps: nudge a truncated/backward tick to prev+1. Video
+        // stamped with PTS is EXEMPT (B-frames step back); a VfW track holds DTS, which must
+        // rise, and two DTS closer than a tick would share one.
+        let is_vfw = matches!(self.vfw_dts.get(track_idx), Some(Some(_)));
         let pts_ticks = block_ts(
-            is_video,
+            is_video && !is_vfw,
             self.last_pts_ticks.get(&track_idx).copied(),
             pts_ticks,
         );
@@ -2118,25 +2173,26 @@ impl<W: Write + Seek> MkvMuxer<W> {
             *b += data.len() as u64;
         }
 
-        // Correct Channels from the first frame the bitstream describes (IFO counts can be
-        // unreliable, and DTS-HD/TrueHD may arrive after an intro PlayItem).
+        // Read the channel count this frame states (see `ChannelFixup` for the rule).
         if let Some(fixup) = self.channel_fixups.get_mut(&track_idx)
-            && !fixup.corrected
+            && !fixup.settled
         {
             let actual = match &mut fixup.source {
                 ChannelSource::Ac3 => super::codec::ac3::acmod_channels(data).filter(|&c| c > 0),
                 ChannelSource::MpegLayerII(t) => t.observe(data),
                 ChannelSource::Dts => super::codec::dts::au_channels(data),
-                ChannelSource::TrueHd => {
-                    super::codec::truehd::truehd_channels_from_stream(data).filter(|&c| c > 0)
-                }
+                // Every access unit is looked at but few hold a major sync: find it with the
+                // vectorised search, then parse from there.
+                ChannelSource::TrueHd => memchr::memmem::find(data, &[0xF8, 0x72, 0x6F, 0xBA])
+                    .and_then(|at| super::codec::truehd::truehd_channels_from_stream(&data[at..]))
+                    .filter(|&c| c > 0),
             };
             if let Some(actual) = actual {
-                fixup.corrected = true;
-                if actual != fixup.written {
-                    let (offset, claimed) = (fixup.value_offset, fixup.claimed);
-                    fixup.written = actual;
-                    self.patch_channels(track_idx, offset, claimed, actual)?;
+                if matches!(fixup.source, ChannelSource::MpegLayerII(_)) {
+                    fixup.settled = true;
+                    self.settle_channels(track_idx, actual)?;
+                } else if fixup.tally.add(actual) {
+                    self.write_channels(track_idx, actual)?;
                 }
             }
         }
@@ -2180,25 +2236,14 @@ impl<W: Write + Seek> MkvMuxer<W> {
         Ok(())
     }
 
-    /// Finish the MKV file: write Cues element.
-    ///
-    /// A cluster only opens on a keyframe from the PRIMARY VIDEO TRACK, not necessarily index 0
-    /// (see `cluster_driver`). The caller must deliver a keyframe on that track
-    /// before/alongside other-track data, or every `write_frame` is silently dropped; `finish`
-    /// then returns `Error::MkvInvalid` rather than emit a structurally valid but empty MKV.
-    // Rewrites a track's 1-byte Channels value in place when the bitstream disagrees.
-    fn patch_channels(
-        &mut self,
-        track: usize,
-        offset: u64,
-        claimed: u8,
-        actual: u8,
-    ) -> io::Result<()> {
-        if let Some(ChannelFixup {
-            source: ChannelSource::MpegLayerII(t),
-            ..
-        }) = self.channel_fixups.get(&track)
-        {
+    // The track's channel count is decided: say so when the declared one was wrong (and, for
+    // MP2, what decided it, right or wrong), and make the header state it.
+    fn settle_channels(&mut self, track: usize, actual: u8) -> io::Result<()> {
+        let Some(fixup) = self.channel_fixups.get(&track) else {
+            return Ok(());
+        };
+        let claimed = fixup.claimed;
+        if let ChannelSource::MpegLayerII(t) = &fixup.source {
             let (frames, last) = t.evidence();
             let ext = t.extension_signalled();
             tracing::debug!(
@@ -2212,12 +2257,46 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 "audio track {track}: IFO claimed {claimed} channels but the stored bitstream carries {actual}; trusting the bitstream",
             );
         }
-        self.writer.seek(std::io::SeekFrom::Start(offset))?;
-        self.writer.write_all(&[actual])?;
-        self.writer.seek(std::io::SeekFrom::Start(self.pos))?;
-        Ok(())
+        self.write_channels(track, actual)
     }
 
+    // Rewrites a track's 1-byte Channels value in place unless it already holds `actual`.
+    fn write_channels(&mut self, track: usize, actual: u8) -> io::Result<()> {
+        let Some(fixup) = self
+            .channel_fixups
+            .get_mut(&track)
+            .filter(|f| f.written != actual)
+        else {
+            return Ok(());
+        };
+        fixup.written = actual;
+        let offset = fixup.value_offset;
+        self.patch_bytes(&[(offset, vec![actual])])
+    }
+
+    // Report the VfW block timestamps the deriver had to correct or guess, as the M2TS and
+    // mpg sinks report theirs.
+    fn warn_vfw_dts(&self) {
+        let mut c = DtsCounters::default();
+        for d in self.vfw_dts.iter().flatten() {
+            c += d.counters();
+        }
+        if c != DtsCounters::default() {
+            tracing::warn!(
+                target: "mux",
+                dts_order_violations = c.order_violations,
+                dts_hold_overflow = c.hold_overflow,
+                "mkv: VC-1 block timestamps (DTS) needed correction"
+            );
+        }
+    }
+
+    /// Finish the MKV file: write Cues element.
+    ///
+    /// A cluster only opens on a keyframe from the PRIMARY VIDEO TRACK, not necessarily index 0
+    /// (see `cluster_driver`). The caller must deliver a keyframe on that track
+    /// before/alongside other-track data, or every `write_frame` is silently dropped; `finish`
+    /// then returns `Error::MkvInvalid` rather than emit a structurally valid but empty MKV.
     pub(crate) fn finish(mut self) -> io::Result<()> {
         // End of input resolves a VfW start-up window still open (a title of one
         // picture); its held frames go out before anything is finalized.
@@ -2225,22 +2304,25 @@ impl<W: Write + Seek> MkvMuxer<W> {
             d.finish();
         }
         self.drain_dts_hold()?;
-        // An MP2 track shorter than the tracker's look settles on its base count now.
-        let pending: Vec<(usize, u64, u8, u8, u8)> = self
+        self.warn_vfw_dts();
+        // Every frame is in: AC-3, DTS and TrueHD settle on their main content's count, an
+        // MP2 track shorter than the tracker's look on its base count.
+        let settled: Vec<(usize, u8)> = self
             .channel_fixups
             .iter_mut()
-            .filter(|(_, f)| !f.corrected)
-            .filter_map(|(&i, f)| match &mut f.source {
-                ChannelSource::MpegLayerII(t) => t
-                    .finish()
-                    .map(|n| (i, f.value_offset, f.claimed, f.written, n)),
-                ChannelSource::Ac3 | ChannelSource::Dts | ChannelSource::TrueHd => None,
+            .filter(|(_, f)| !f.settled)
+            .filter_map(|(&i, f)| {
+                let count = match &mut f.source {
+                    ChannelSource::MpegLayerII(t) => t.finish(),
+                    ChannelSource::Ac3 | ChannelSource::Dts | ChannelSource::TrueHd => {
+                        f.tally.main_content()
+                    }
+                };
+                Some((i, count?))
             })
             .collect();
-        for (track, offset, claimed, written, actual) in pending {
-            if actual != written {
-                self.patch_channels(track, offset, claimed, actual)?;
-            }
+        for (track, actual) in settled {
+            self.settle_channels(track, actual)?;
         }
         // Order matters: a title the seam plan dropped ENTIRELY also has zero frames,
         // and `MkvInvalid` is classified as a skippable empty nav/menu stub — so that

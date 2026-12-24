@@ -3,8 +3,8 @@
 //! VC-1 uses start codes similar to MPEG-2.
 //! Sequence header (0x0F) contains codec initialization data.
 //! Frame start = Frame header start code (0x0D).
-//! I-frames (keyframes) are signalled by the presence of a Sequence Header
-//! (0x0F) in the PES, per the BD VC-1 convention (see `parse`).
+//! A keyframe is a picture that opens an entry point: its PES carries an entry-point
+//! header (0x0E), with or without a sequence header (0x0F) in front (see `parse`).
 
 use super::coding::{CodingType, PictureInfo};
 use super::decodable::{Decodable, Need};
@@ -133,24 +133,35 @@ pub(crate) fn seq_header_in(es: &[u8]) -> Option<&[u8]> {
 /// Whether access unit `au` codes a reference picture: `Some(true)` for I, P, skipped,
 /// and a field pair without a B field; `Some(false)` for B and BI, which nothing
 /// references (SMPTE 421M §7.1.1.4). A sequence header inside `au` replaces
-/// `seq_header` first. `None` without a frame BDU or an advanced-profile sequence header.
+/// `seq_header` first. `None` without a picture or an advanced-profile sequence header.
 pub(crate) fn au_is_reference(au: &[u8], seq_header: &mut Option<Vec<u8>>) -> Option<bool> {
+    let is_reference = |payload: &[u8], seq_header: Option<&[u8]>| {
+        vc1_picture(payload, seq_header).map(|pic| matches!(pic, Vc1Pic::Intra | Vc1Pic::Predicted))
+    };
+    // Whether `au` can be a bare frame payload: it neither opens with a start code nor
+    // holds a header.
+    let mut bare = find_start_code(au, 0).is_none_or(|p| au[..p].iter().any(|&b| b != 0));
     let mut i = 0;
     while let Some(pos) = find_start_code(au, i) {
         match au.get(pos + 3) {
             Some(&SC_SEQUENCE_HEADER) => {
                 let end = find_start_code(au, pos + 4).unwrap_or(au.len());
                 *seq_header = Some(au[pos..end].to_vec());
+                bare = false;
             }
-            Some(&SC_FRAME) => {
-                let pic = vc1_picture(au.get(pos + 4..)?, seq_header.as_deref())?;
-                return Some(matches!(pic, Vc1Pic::Intra | Vc1Pic::Predicted));
-            }
+            Some(&SC_ENTRY_POINT) => bare = false,
+            Some(&SC_FRAME) => return is_reference(au.get(pos + 4..)?, seq_header.as_deref()),
             _ => {}
         }
         i = pos + 4;
     }
-    None
+    // WVC1 in ASF and VfW may leave the frame start code out: the picture header is then
+    // the first byte, and only a field or slice start code follows it.
+    if bare {
+        is_reference(au, seq_header.as_deref())
+    } else {
+        None
+    }
 }
 
 pub struct Vc1Parser {

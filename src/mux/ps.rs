@@ -891,7 +891,7 @@ fn parse_pes_packet(data: &[u8]) -> Option<PsPacket> {
             pts: None,
             dts: None,
             data: payload.to_vec(),
-            // Stamped by the demuxer (extract_packets) when a source base is
+            // Stamped by the demuxer (extract_from) when a source base is
             // threaded; the free function has no absolute offset of its own.
             source: None,
         });
@@ -973,7 +973,7 @@ fn finish_packet(
         pts,
         dts,
         data: es_data,
-        // Stamped by the demuxer (extract_packets) when a source base is threaded.
+        // Stamped by the demuxer (extract_from) when a source base is threaded.
         source: None,
     })
 }

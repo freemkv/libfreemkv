@@ -1,6 +1,34 @@
 use super::*;
 use crate::error::Result as FmResult;
 
+thread_local! {
+    // The next writer thread this thread starts is refused, once (see `spawn_writer`).
+    pub(super) static REFUSE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// At a thread limit the copy fails with the OS error, not a panic, and the image created
+// for it does not stay behind.
+#[test]
+fn a_refused_writer_thread_is_an_error_and_leaves_no_image() {
+    let td = tempfile::tempdir().unwrap();
+    let dest = td.path().join("refused.iso");
+    let mut src = PatternSource {
+        sectors: 4,
+        short_after: None,
+    };
+    REFUSE_THREAD.with(|r| r.set(true));
+    let r = write_image(&mut src, &dest, 4, &Ctx::default());
+    let Err(Error::IoError { source }) = &r else {
+        panic!("{r:?}");
+    };
+    assert_eq!(source.kind(), std::io::ErrorKind::WouldBlock);
+    assert!(!dest.exists(), "an empty image was left behind");
+    assert_eq!(
+        write_image(&mut src, &dest, 4, &Ctx::default()).unwrap(),
+        4 * SECTOR_BYTES as u64
+    );
+}
+
 /// A source that yields a deterministic byte per sector, so the written
 /// image can be checked positionally rather than just by length.
 struct PatternSource {

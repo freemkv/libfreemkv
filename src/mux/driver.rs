@@ -63,7 +63,9 @@ pub struct MuxOptions {
     /// one title, 0). Out of range is [`Error::MuxTrackRange`].
     pub title_index: usize,
     /// Optional ISO 639 language code (`"deu"`, `"de"`, `"ger"`, etc.) to mark as the
-    /// default output audio track (`FlagDefault=1` in MKV). `None` keeps the disc's default.
+    /// default output audio track (`FlagDefault=1` in MKV). `None`, or a language no track
+    /// has, takes the disc's first primary audio track; if that is a commentary, descriptive
+    /// or other track beside the main programme, the first normal primary track instead.
     pub default_audio_language: Option<String>,
 }
 
