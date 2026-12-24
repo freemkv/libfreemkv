@@ -669,33 +669,8 @@ fn canonical_audio_lang(raw: &str) -> String {
         return String::new();
     }
     let iso = crate::labels::vocab::iso639_1_to_iso639_2(&trimmed).unwrap_or(&trimmed);
-    let mapped = match iso {
-        "alb" => "sqi",
-        "arm" => "hye",
-        "baq" => "eus",
-        "bur" => "mya",
-        "chi" | "cmn" | "yue" => "zho",
-        "cze" => "ces",
-        "dut" => "nld",
-        "fre" => "fra",
-        "geo" => "kat",
-        "ger" => "deu",
-        "gre" => "ell",
-        "ice" => "isl",
-        "mac" => "mkd",
-        "mao" => "mri",
-        "may" => "msa",
-        "mol" | "rum" => "ron",
-        "nob" | "nno" => "nor",
-        "per" => "fas",
-        "scc" => "srp",
-        "scr" => "hrv",
-        "slo" => "slk",
-        "tib" => "bod",
-        "wel" => "cym",
-        other => other,
-    };
-    mapped.to_string()
+    // The table label matching uses, so both agree on what is one language.
+    crate::labels::iso639_b_to_t(iso).unwrap_or(iso).to_string()
 }
 
 impl MkvStream {
@@ -714,10 +689,11 @@ impl MkvStream {
         Self::create_with_default_audio(writer, title, output_path, None)
     }
 
-    /// Like [`Self::create`], optionally overriding which primary audio track carries
-    /// `FlagDefault=1` by matching `default_audio_language` (falling back to the disc's
-    /// first primary audio track when absent or unmatched).
-    pub fn create_with_default_audio(
+    /// Like [`Self::create`], with `FlagDefault=1` on the first primary audio track in
+    /// `default_audio_language`. When absent or unmatched, the disc's first primary track
+    /// has it, unless that is a commentary, descriptive or other track beside the main
+    /// programme: then the first normal primary track, if the title has one.
+    pub(crate) fn create_with_default_audio(
         writer: Box<dyn WriteSeek + Send>,
         title: &DiscTitle,
         output_path: Option<&std::path::Path>,

@@ -422,9 +422,9 @@ fn languages_compatible(a: &str, b: &str) -> bool {
     a.is_empty() || b.is_empty() || same_language(a, b)
 }
 
-// ISO 639-2/B -> /T for the twenty languages that differ. MPLS keeps the raw /B code while
-// vendor labels go through vocab::lang (/T).
-const ISO639_B_TO_T: [(&str, &str); 20] = [
+// ISO 639-2/B -> /T for the twenty languages that differ (MPLS keeps the raw /B code, vendor
+// labels go through vocab::lang, /T), then withdrawn and more specific codes discs carry.
+const ISO639_B_TO_T: [(&str, &str); 27] = [
     ("alb", "sqi"),
     ("arm", "hye"),
     ("baq", "eus"),
@@ -445,10 +445,17 @@ const ISO639_B_TO_T: [(&str, &str); 20] = [
     ("slo", "slk"),
     ("tib", "bod"),
     ("wel", "cym"),
+    ("cmn", "zho"),
+    ("yue", "zho"),
+    ("mol", "ron"),
+    ("nob", "nor"),
+    ("nno", "nor"),
+    ("scc", "srp"),
+    ("scr", "hrv"),
 ];
 
 // The /T code for a /B `code` (ASCII-case-insensitive), or `None` when the two agree.
-fn iso639_b_to_t(code: &str) -> Option<&'static str> {
+pub(crate) fn iso639_b_to_t(code: &str) -> Option<&'static str> {
     ISO639_B_TO_T
         .iter()
         .find(|(b, _)| b.eq_ignore_ascii_case(code))

@@ -18,6 +18,9 @@ use std::collections::VecDeque;
 // Frames held behind one waiting anchor before it is placed from the frame period: high
 // enough for multi-track TrueHD (~50 AUs/frame) across a B-run, bounded on stalled video.
 const MAX_HELD: usize = 4096;
+// Companion byte cap, as `MAX_PENDING_BYTES` is for the writer: one MKV frame may hold
+// 64 MiB, so a frame count alone bounds nothing. Far above any real run between anchors.
+const MAX_HELD_BYTES: usize = 64 << 20;
 
 // Frame period assumed before one is measured (23.976 fps, the film rate of a disc).
 const FALLBACK_PERIOD_NS: i64 = 1_001_000_000_000 / 24_000;
@@ -28,6 +31,8 @@ pub(crate) struct VfwPts {
     tracks: Vec<Option<Track>>,
     /// Frames in read order, with whether their PTS is final.
     queue: VecDeque<(PesFrame, bool)>,
+    /// Payload bytes in `queue`.
+    held_bytes: usize,
     /// Read-order index of `queue[0]`.
     base: u64,
 }
@@ -42,6 +47,8 @@ struct Track {
     last_dts: Option<i64>,
     /// Smallest positive DTS step seen (ns).
     period: Option<i64>,
+    /// A picture whose type could not be read was reported.
+    untyped_reported: bool,
 }
 
 impl Track {
@@ -72,11 +79,13 @@ impl VfwPts {
                 open_anchor: None,
                 last_dts: None,
                 period: None,
+                untyped_reported: false,
             });
         }
         tracks.iter().any(Option::is_some).then(|| Self {
             tracks,
             queue: VecDeque::new(),
+            held_bytes: 0,
             base: 0,
         })
     }
@@ -86,8 +95,10 @@ impl VfwPts {
         let Self {
             tracks,
             queue,
+            held_bytes,
             base,
         } = &mut *self;
+        *held_bytes += frame.data.len();
         let index = *base + queue.len() as u64;
         if let Some(t) = tracks.get_mut(frame.track).and_then(Option::as_mut) {
             let dts = frame.pts;
@@ -106,8 +117,16 @@ impl VfwPts {
                     }
                     queue.push_back((frame, false));
                 }
-                // B / BI: presented as decoded. Undecodable header: kept as read.
-                _ => {
+                // B / BI: presented as decoded. Unreadable type: kept as read, which is
+                // wrong for an anchor, so it is reported.
+                reference => {
+                    if reference.is_none() && !std::mem::replace(&mut t.untyped_reported, true) {
+                        tracing::warn!(
+                            target: "mux",
+                            track = frame.track,
+                            "mkv read-back: a VC-1 picture's type could not be read; such pictures keep their decode timestamp as PTS"
+                        );
+                    }
                     frame.pts = dts;
                     queue.push_back((frame, true));
                 }
@@ -115,18 +134,28 @@ impl VfwPts {
         } else {
             queue.push_back((frame, true));
         }
-        if queue.len() > MAX_HELD {
+        if self.over_bound() {
             self.place_front();
         }
     }
 
+    fn over_bound(&self) -> bool {
+        self.queue.len() > MAX_HELD || self.held_bytes > MAX_HELD_BYTES
+    }
+
     /// The next frame whose PTS is final, in read order.
     pub(crate) fn pop(&mut self) -> Option<PesFrame> {
+        // Another VC-1 track's anchor may wait next in line with the run still too long.
+        if !self.queue.front()?.1 && self.over_bound() {
+            self.place_front();
+        }
         if !self.queue.front()?.1 {
             return None;
         }
+        let (frame, _) = self.queue.pop_front()?;
         self.base += 1;
-        self.queue.pop_front().map(|(f, _)| f)
+        self.held_bytes -= frame.data.len();
+        Some(frame)
     }
 
     /// End of input: place every waiting anchor, so [`pop`](Self::pop) drains the rest.
@@ -135,6 +164,7 @@ impl VfwPts {
             tracks,
             queue,
             base,
+            ..
         } = self;
         for t in tracks.iter_mut().flatten() {
             if let (Some(i), Some(pts)) = (t.open_anchor.take(), t.tail_pts()) {

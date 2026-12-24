@@ -2,6 +2,18 @@
 
 ## [1.8.13] — UNRELEASED
 
+### Fixed
+
+- **MKV audio tracks state the channel count of their main content.** The count was taken from the first frame that decoded, so a short stereo bumper ahead of the feature left a 5.1 or 7.1 AC-3, DTS or TrueHD track declared as 2 channels. It is now the count most of the track's frames carry.
+- **VC-1 read back from MKV.** Access units without a frame start code (WVC1 from ASF sources) are reordered like the others instead of keeping their decode timestamp as presentation timestamp, and a file whose VC-1 track stalls can no longer make the reader hold gigabytes of other tracks' frames.
+- **VC-1 block timestamps in MKV always rise.** The first two pictures of a title, or pictures sharing one timestamp, could be written with the same block timestamp.
+- `write_image` returns an error, and leaves no empty image behind, when the system refuses its writer thread; it panicked.
+- Stream labels in Bokmål, Nynorsk, Mandarin, Cantonese or a withdrawn code (`mol`, `scc`, `scr`) match a stream tagged with the general or current language code.
+
+### Removed
+
+- `MkvStream::create_with_default_audio` is no longer public; set `MuxOptions::default_audio_language`.
+
 ### Changed
 
 - Built against freemkv-unlock 1.8.13, whose Pioneer Renesas runtime unlock now writes its low-RAM callback pointers with verified 512-byte read-modify-write transfers so USB-SATA bridges no longer hang on 4-byte `WRITE BUFFER` writes. No other library changes.

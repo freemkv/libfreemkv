@@ -347,11 +347,10 @@ impl TsDemuxer {
     /// aligned input by buffering leftover bytes between calls. Returns
     /// completed PES packets.
     ///
-    /// 16 MiB ISO batches never divide evenly into 192-byte BD-TS packets, so
-    /// every call after the first carries a remainder. Rather than copying
-    /// remainder + new input into a combined Vec, this splices exactly one
-    /// boundary packet from a stack buffer, then processes the rest of `data`
-    /// in place — zero-copy on the bulk path, one 192-byte copy at the boundary.
+    /// An ISO batch (1536 sectors) is a whole number of 192-byte packets, but a read cut
+    /// short, an extent tail or another source's chunk need not be. Such a remainder is not
+    /// joined with the next input into a combined Vec: one boundary packet is spliced from
+    /// a stack buffer, then the rest of `data` is processed in place.
     pub fn feed(&mut self, data: &[u8]) -> Vec<PesPacket> {
         // Reset any base a prior `feed_at` left behind, so mixing the two entry
         // points is safe and a stale running base can't leak into the next packet.

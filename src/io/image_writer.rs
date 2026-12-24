@@ -84,7 +84,7 @@ fn copy_out(
     let (to_writer, batches) = crossbeam_channel::bounded::<(u32, usize, Vec<u8>)>(0);
     let (recycle, recycled) = crossbeam_channel::bounded::<Vec<u8>>(BUFFERS);
     std::thread::scope(|scope| {
-        let writer = scope.spawn(move || {
+        let write = move || {
             let mut sink = sink;
             let mut written: u64 = 0;
             for (lba, len, buf) in batches {
@@ -99,7 +99,9 @@ fn copy_out(
                 let _ = recycle.send(buf);
             }
             (sink, Ok(()))
-        });
+        };
+        // A refused thread drops the sink here, so the caller can remove its empty image.
+        let writer = spawn_writer(scope, write).map_err(|source| Error::IoError { source })?;
         let read = read_batches(
             reader,
             total_sectors,
@@ -122,6 +124,21 @@ fn copy_out(
             }
         }
     })
+}
+
+// Start the writer thread. `Scope::spawn` panics when the OS refuses a thread; this returns
+// the error. A test can have it refused (thread-local seam).
+fn spawn_writer<'scope, T: Send + 'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    run: impl FnOnce() -> T + Send + 'scope,
+) -> std::io::Result<std::thread::ScopedJoinHandle<'scope, T>> {
+    #[cfg(test)]
+    if tests::REFUSE_THREAD.with(std::cell::Cell::take) {
+        return Err(std::io::ErrorKind::WouldBlock.into());
+    }
+    std::thread::Builder::new()
+        .name("freemkv-image-writer".into())
+        .spawn_scoped(scope, run)
 }
 
 /// Batch buffers in flight: one being read, one being written.
