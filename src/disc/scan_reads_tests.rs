@@ -119,3 +119,50 @@ fn over_the_buffered_reader_each_read_is_sent_twice() {
         assert_eq!(src.reads, [BAD, BAD, KNOWN_GOOD_LBA], "{count} sectors");
     }
 }
+
+// A drive that times out once, and answers the next command with the report of its reset.
+#[derive(Default)]
+struct ResetByATimeout {
+    reads: Vec<u32>,
+}
+
+impl SectorSource for ResetByATimeout {
+    fn capacity_sectors(&self) -> u32 {
+        0
+    }
+    fn read_sectors(&mut self, lba: u32, n: u16, _: &mut [u8], _: bool) -> Result<usize> {
+        self.reads.push(lba);
+        match self.reads.len() {
+            1 => Err(timed_out()),
+            // As a `Drive` with an unlock or a session in force passes it on.
+            2 => Err(Error::DiscRead {
+                sector: u64::from(lba),
+                status: Some(0x02),
+                sense: Some(crate::scsi::ScsiSense {
+                    sense_key: crate::scsi::SENSE_KEY_UNIT_ATTENTION,
+                    asc: 0x29,
+                    ascq: 0,
+                }),
+            }),
+            _ => Ok(usize::from(n) * SECTOR_BYTES),
+        }
+    }
+}
+
+// The report says nothing about the sectors: they are asked for again, and one timeout is not
+// taken for damage.
+#[test]
+fn the_report_of_a_reset_is_not_the_answer_to_a_repeat() {
+    for count in [1, 8] {
+        let mut src = ResetByATimeout::default();
+        let r = read(&mut ScanReads::new(&mut src), BAD, count);
+        assert!(r.is_ok(), "{count} sectors: {r:?}");
+        assert_eq!(src.reads, [BAD; 3]);
+
+        let mut src = ResetByATimeout::default();
+        let mut buffered = BufferedSectorReader::new(&mut src, 16);
+        let r = read(&mut ScanReads::buffered(&mut buffered), BAD, count);
+        assert!(r.is_ok(), "buffered, {count} sectors: {r:?}");
+        assert_eq!(src.reads, [BAD; 3]);
+    }
+}
