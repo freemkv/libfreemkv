@@ -1057,6 +1057,7 @@ impl Drive {
         // §2.3 reclassification: a Stop is `Halted` before any other result mapping, so
         // the refused CDBs it caused never read as a dead bus.
         self.check_token()?;
+        let unlocked_now = matches!(unlock_res, Ok(Some(_)));
         let r: Result<()> = match unlock_res {
             Ok(Some(unlocked)) => {
                 // Record which firmware unlocker ran, not the id-only lookup.
@@ -1109,7 +1110,12 @@ impl Drive {
             }
         }
         if r.is_ok() && self.setup != Setup::InPlace {
-            // It was away meanwhile. This unlock is a new one, an AACS session is not.
+            // It was away meanwhile. An unlock this run made is new; an older one, or an AACS
+            // session, is gone.
+            if !unlocked_now {
+                self.unlocked_by = None;
+                self.oem_vid = None;
+            }
             self.bus_stage = crate::sector::bus_removal::BusStage::Passthrough;
             self.bus_gate = None;
             self.setup = Setup::InPlace;
