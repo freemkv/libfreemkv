@@ -1040,6 +1040,62 @@ impl SectorSource for RecoveryReads<'_> {
     }
 }
 
+// Reads for a step whose code takes any failed read for an absent file: keeps the first Stop or
+// bus fault it hits, for the scan to judge. The step itself is told the source is gone.
+struct BusWatch<'a> {
+    inner: &'a mut dyn SectorSource,
+    fault: Option<Error>,
+}
+
+impl<'a> BusWatch<'a> {
+    fn new(inner: &'a mut dyn SectorSource) -> Self {
+        Self { inner, fault: None }
+    }
+
+    fn note(&mut self, read: Result<usize>) -> Result<usize> {
+        match read {
+            Err(e) if crate::keys::evidence::fatal_read_of(&*self.inner, &e) => {
+                self.fault.get_or_insert(e);
+                Err(Error::SourceTerminated)
+            }
+            read => read,
+        }
+    }
+}
+
+impl SectorSource for BusWatch<'_> {
+    fn capacity_sectors(&self) -> u32 {
+        self.inner.capacity_sectors()
+    }
+    fn read_sectors(&mut self, lba: u32, n: u16, buf: &mut [u8], recovery: bool) -> Result<usize> {
+        let read = self.inner.read_sectors(lba, n, buf, recovery);
+        self.note(read)
+    }
+    fn read_sectors_fua(
+        &mut self,
+        lba: u32,
+        n: u16,
+        buf: &mut [u8],
+        recovery: bool,
+        fua: bool,
+    ) -> Result<usize> {
+        let read = self.inner.read_sectors_fua(lba, n, buf, recovery, fua);
+        self.note(read)
+    }
+    fn set_speed(&mut self, kbs: u16) {
+        self.inner.set_speed(kbs)
+    }
+    fn set_unit_base(&mut self, lba: u32) {
+        self.inner.set_unit_base(lba)
+    }
+    fn unmapped_stream_files(&self) -> &[crate::sector::bus_removal::UnmappedStreamFile] {
+        self.inner.unmapped_stream_files()
+    }
+    fn random_access(&self) -> bool {
+        self.inner.random_access()
+    }
+}
+
 // A read fault a re-read may clear: not a dead transport, a gone source or an image's end.
 fn rereadable(e: &Error) -> bool {
     !(e.is_scsi_transport_failure()
@@ -2235,7 +2291,7 @@ impl Disc {
         let format = Self::detect_disc_format(&mut buffered, &udf_fs, &[])?;
         let encrypted = aacs_dir_present(&udf_fs)
             && (format != DiscFormat::HdDvd
-                || hddvd::hddvd_content_scrambled(&mut buffered, &udf_fs) != Some(false));
+                || hddvd::hddvd_content_scrambled(&mut buffered, &udf_fs)? != Some(false));
         let layers = format.layers(capacity);
 
         Ok(DiscId {
@@ -2360,7 +2416,7 @@ impl Disc {
     ///
     /// A live AACS disc whose `Unit_Key_RO.inf` cannot be read is warned and scanned on,
     /// with [`Error::AacsKeyFileUnreadable`] recorded and every key refused. A dead bus
-    /// under the AACS files or during a handshake aborts the scan.
+    /// under the AACS files, the titles or the navigation, or in a handshake, ends the scan.
     /// `opts.halt` is the scan's op token unless the drive has one attached (§2.2).
     pub fn scan(session: &mut Drive, opts: &ScanOptions) -> Result<Self> {
         let mut session = session.alias(opts.halt.as_ref());
@@ -2938,7 +2994,7 @@ impl Disc {
             )
         } else if udf_fs.find_dir("/HVDVD_TS").is_some() {
             // An AACS directory over EVOs whose packs are all unscrambled is a decrypted rip.
-            if encrypted && hddvd::hddvd_content_scrambled(reader, &udf_fs) == Some(false) {
+            if encrypted && hddvd::hddvd_content_scrambled(reader, &udf_fs)? == Some(false) {
                 tracing::info!(
                     target: "freemkv::scan",
                     "HD DVD carries an AACS directory but its EVO packs are clear: not encrypted"
@@ -2965,7 +3021,20 @@ impl Disc {
 
         // 4. Metadata + labels
         let meta_title = Self::read_meta_title(reader, &udf_fs);
-        let feature_hint = crate::labels::apply(reader, &udf_fs, &mut titles);
+        // Labels name tracks and may be missing, the titles are whole without them: a bus fault
+        // here is logged and the scan goes on, to meet a bus that stays dead at the next read.
+        let mut watched = BusWatch::new(reader);
+        let feature_hint = crate::labels::apply(&mut watched, &udf_fs, &mut titles);
+        match watched.fault.take() {
+            None => {}
+            Some(Error::Halted) => return Err(Error::Halted),
+            Some(e) => tracing::warn!(
+                target: "freemkv::scan",
+                phase = "labels",
+                error_code = e.code(),
+                "bus fault while the track labels were read; some may be missing"
+            ),
+        }
 
         // Authoritative signal: run the disc's own HDMV First-Play nav (`bdnav` VM)
         // to see which playlist it plays; BDMV only, `None` on BD-J/non-convergence,
@@ -2989,7 +3058,13 @@ impl Disc {
                 })
                 .map(|t| t.playlist_id)
                 .collect();
-            crate::bdnav::resolve_feature(reader, &udf_fs, |id| candidates.contains(&id))
+            let picked =
+                crate::bdnav::resolve_feature(&mut watched, &udf_fs, |id| candidates.contains(&id));
+            // Without the navigation another title could become the main one, unnoticed.
+            if let Some(e) = watched.fault.take() {
+                return Err(e);
+            }
+            picked
         } else {
             // DVD: the First-Play nav pick resolved during `scan_dvd_titles`.
             // Restrict it to a video-bearing title, the same guard the BD path

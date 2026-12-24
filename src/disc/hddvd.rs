@@ -6,6 +6,7 @@
 //! clip-name heuristic when no playlist parses.
 
 use super::*;
+use crate::keys::evidence::fatal_read_of;
 use crate::mux::ps::{PsDemuxer, dvd_audio_pid};
 use crate::sector::SectorSource;
 use crate::udf;
@@ -50,12 +51,15 @@ const SCRAMBLE_SAMPLE_EVOS: usize = 3;
 /// Whether an HD DVD's EVOs are AACS-scrambled, judged per pack (`[HD]` §4.3.2:
 /// `PES_scrambling_control` is `01` on an encrypted pack). A rip keeps a renamed AACS
 /// directory (`ANY!`, `AAC!`) over clear EVOs, so the directory alone proves nothing.
-/// Samples windows of the largest EVOs; `None` when no window could be read.
+/// Samples windows of the largest EVOs; `None` when no window could be read. `Err` for a Stop or
+/// a dead bus: the samples left would be a verdict on the wrong evidence.
 pub(crate) fn hddvd_content_scrambled(
     reader: &mut dyn SectorSource,
     udf_fs: &udf::UdfFs,
-) -> Option<bool> {
-    let dir = udf_fs.find_dir("/HVDVD_TS")?;
+) -> Result<Option<bool>> {
+    let Some(dir) = udf_fs.find_dir("/HVDVD_TS") else {
+        return Ok(None);
+    };
     let mut evos: Vec<(&str, u64)> = dir
         .entries
         .iter()
@@ -65,8 +69,10 @@ pub(crate) fn hddvd_content_scrambled(
     evos.sort_by_key(|e| std::cmp::Reverse(e.1));
     let mut read_any = false;
     for (name, _) in evos.into_iter().take(SCRAMBLE_SAMPLE_EVOS) {
-        let Ok(exts) = udf_fs.file_extents(reader, &format!("/HVDVD_TS/{name}")) else {
-            continue;
+        let exts = match udf_fs.file_extents(reader, &format!("/HVDVD_TS/{name}")) {
+            Ok(exts) => exts,
+            Err(e) if fatal_read_of(reader, &e) => return Err(e),
+            Err(_) => continue,
         };
         let total: u64 = exts.iter().map(|e| u64::from(e.1)).sum();
         for w in 1..=SCRAMBLE_SAMPLE_WINDOWS {
@@ -82,8 +88,10 @@ pub(crate) fn hddvd_content_scrambled(
             };
             let n = (u64::from(left) - off).min(u64::from(SCRAMBLE_SAMPLE_SECTORS)) as u32;
             let mut buf = vec![0u8; n as usize * crate::consts::SECTOR_BYTES];
-            let Ok(got) = reader.read_sectors(lba + off as u32, n as u16, &mut buf, false) else {
-                continue;
+            let got = match reader.read_sectors(lba + off as u32, n as u16, &mut buf, false) {
+                Ok(got) => got,
+                Err(e) if fatal_read_of(reader, &e) => return Err(e),
+                Err(_) => continue,
             };
             read_any = true;
             let pack_scrambled = |p: &[u8; crate::consts::SECTOR_BYTES]| {
@@ -95,11 +103,11 @@ pub(crate) fn hddvd_content_scrambled(
                 .iter()
                 .any(pack_scrambled)
             {
-                return Some(true);
+                return Ok(Some(true));
             }
         }
     }
-    read_any.then_some(false)
+    Ok(read_any.then_some(false))
 }
 
 // Parses the ADVANCED-VTS VTI clip-name table (authored order): collects every NUL-terminated
@@ -227,12 +235,9 @@ fn probe_evo_streams(
             let chunk = &mut buf[..n as usize * crate::consts::SECTOR_BYTES];
             match reader.read_sectors(lba, n, chunk, false) {
                 Ok(_) => {}
-                // A live-drive Stop surfaces HERE, via `Drive::checked_exec`
-                // failing with `Halted`. Swallowing it like other read errors
+                // A Stop or a dead bus surfaces HERE. Swallowing it like other read errors
                 // would report an un-probed clip as probed.
-                Err(crate::error::Error::Halted) => {
-                    return Err(crate::error::Error::Halted);
-                }
+                Err(e) if fatal_read_of(reader, &e) => return Err(e),
                 Err(e) => {
                     tracing::warn!(
                         target: "freemkv::disc",
@@ -687,7 +692,7 @@ fn read_xpl_capped(
 }
 
 /// Read the Advanced-Content playlist `ADV_OBJ/VPLST*.XPL`, if present. `Err` only on
-/// `Halted`; an unreadable or oversized playlist is logged and reads as absent.
+/// a Stop or a dead bus; an unreadable or oversized playlist is logged and reads as absent.
 fn read_adv_obj_xpl(reader: &mut dyn SectorSource, udf_fs: &udf::UdfFs) -> Result<Option<Vec<u8>>> {
     let Some(dir) = udf_fs.find_dir("/ADV_OBJ") else {
         return Ok(None);
@@ -710,7 +715,7 @@ fn read_adv_obj_xpl(reader: &mut dyn SectorSource, udf_fs: &udf::UdfFs) -> Resul
             );
             Ok(None)
         }
-        Err(crate::error::Error::Halted) => Err(crate::error::Error::Halted),
+        Err(e) if fatal_read_of(reader, &e) => Err(e),
         Err(e) => {
             tracing::warn!(
                 target: "freemkv::disc",
@@ -855,8 +860,7 @@ fn compose_xpl_titles(
 
 impl Disc {
     // Scans HD-DVD titles from HVDVD_TS/.evo clips, joining feature clips via the VTI (or one
-    // title per clip if unparseable). Halted is the only Err this returns (cancellation),
-    // everything else best-effort.
+    // title per clip if unparseable). `Err` for a Stop or a dead bus, everything else best-effort.
     pub(super) fn scan_hddvd_titles(
         reader: &mut dyn SectorSource,
         udf_fs: &udf::UdfFs,
@@ -893,6 +897,7 @@ impl Disc {
             None => Vec::new(),
             Some(n) => match udf_fs.read_file(reader, &format!("/HVDVD_TS/{n}")) {
                 Ok(bytes) => parse_vti_clip_order(&bytes),
+                Err(e) if fatal_read_of(reader, &e) => return Err(e),
                 Err(e) => {
                     tracing::warn!(
                         target: "freemkv::disc",
@@ -933,7 +938,7 @@ impl Disc {
                     );
                     unusable.insert(name.to_ascii_lowercase());
                 }
-                Err(crate::error::Error::Halted) => return Err(crate::error::Error::Halted),
+                Err(e) if fatal_read_of(reader, &e) => return Err(e),
                 // EVERY other failure (scratched ICB, dead AD chain, embedded
                 // data, ...) means no truthful read plan; used to fall through
                 // a bare `Err(_) => {}`, unmarked and unlogged.

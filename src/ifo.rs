@@ -9,6 +9,7 @@
 
 use crate::disc::{Codec, Resolution};
 use crate::error::{Error, Result};
+use crate::keys::evidence::fatal_read_of;
 use crate::sector::SectorSource;
 use crate::udf::UdfFs;
 
@@ -577,10 +578,9 @@ pub(crate) fn parse_vmg_with(
                 complete &= ts.titles.len() >= titles_info.len();
                 title_sets.push(ts)
             }
-            // Halted means the drive itself stopped, not that this title set is a
-            // placeholder — once set, every later parse_vts call also fails, so
-            // swallowing it here would silently truncate the scan. Propagate it.
-            Err(Error::Halted) => return Err(Error::Halted),
+            // A Stop or a dead bus is no placeholder title set: omitting it here would
+            // silently truncate the scan. Both copies were tried by then.
+            Err(e) if fatal_read_of(reader, &e) => return Err(e),
             Err(e) => {
                 // Some discs carry placeholder TT_SRPT entries for title sets that
                 // aren't really there, so one failure isn't fatal — but it must not
@@ -850,7 +850,8 @@ pub(crate) fn with_txtdt(mut vmg: Vec<u8>, txtdt: &[u8]) -> Vec<u8> {
 // ── VTS parser ──────────────────────────────────────────────────────────────
 
 /// Parse VTS_XX_0.IFO for one title set, falling back to its VTS_XX_0.BUP copy when the
-/// IFO fails or keeps fewer titles than `titles_info` declares.
+/// IFO fails or keeps fewer titles than `titles_info` declares. A bus fault under the IFO also
+/// tries the BUP, once; one under the BUP is returned, as what it holds is then unknown.
 ///
 /// `titles_info` is a list of (chapter_count, vts_title_number) from TT_SRPT.
 fn parse_vts(
@@ -865,7 +866,7 @@ fn parse_vts(
     match parse_vts_file(reader, udf, &path, &path, vts_number, titles_info) {
         Ok(ts) if ts.titles.len() >= titles_info.len() => return Ok(ts),
         Ok(ts) => partial = Some(ts),
-        Err(Error::Halted) => return Err(Error::Halted),
+        Err(e) if matches!(e, Error::Halted) || e.is_source_terminated() => return Err(e),
         Err(e) => err = Some(e),
     }
     let bup = format!("/VIDEO_TS/VTS_{vts_number:02}_0.BUP");
@@ -878,7 +879,7 @@ fn parse_vts(
             tracing::warn!(target: "freemkv::scan", vts = vts_number, "VTS IFO bad; using BUP");
             Ok(ts)
         }
-        Err(Error::Halted) => Err(Error::Halted),
+        Err(e) if fatal_read_of(reader, &e) => Err(e),
         _ => match (partial, err) {
             (Some(ts), _) => Ok(ts),
             (None, Some(e)) => Err(e),

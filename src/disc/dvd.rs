@@ -3,18 +3,28 @@
 use super::selection_partition::Reach;
 use super::*;
 use crate::ifo;
+use crate::keys::evidence::fatal_read_of;
 use crate::sector::SectorSource;
 use crate::udf;
 
-// Reads and parses a VMG copy (VIDEO_TS.IFO or .BUP), returning its bytes for dvdnav reuse.
+// Reads and parses one VMG copy (VIDEO_TS.IFO or .BUP), returning its bytes for dvdnav reuse. The
+// outer `Err` ends the scan: a Stop, or a bus dead under a title set and its own backup. The inner
+// one is this copy failing, by a bus fault too: the other copy is still to try.
 fn load_vmg(
     reader: &mut dyn SectorSource,
     udf_fs: &udf::UdfFs,
     path: &str,
-) -> Result<(Vec<u8>, ifo::DvdInfo)> {
-    let bytes = udf_fs.read_file(reader, path)?;
-    let info = ifo::parse_vmg_with(reader, udf_fs, Some(&bytes))?;
-    Ok((bytes, info))
+) -> Result<Result<(Vec<u8>, ifo::DvdInfo)>> {
+    let bytes = match udf_fs.read_file(reader, path) {
+        Ok(bytes) => bytes,
+        Err(e) if matches!(e, Error::Halted) || e.is_source_terminated() => return Err(e),
+        Err(e) => return Ok(Err(e)),
+    };
+    match ifo::parse_vmg_with(reader, udf_fs, Some(&bytes)) {
+        Ok(info) => Ok(Ok((bytes, info))),
+        Err(e) if fatal_read_of(reader, &e) => Err(e),
+        Err(e) => Ok(Err(e)),
+    }
 }
 
 // Navigation pack layout: the DSI packet starts at byte 0x400 of the pack, its data after the
@@ -47,7 +57,7 @@ fn interleaved_units(
         match reader.read_sectors(lba, 1, &mut buf, false) {
             Ok(n) if n >= buf.len() => {}
             // Not a damaged chain: the cell's whole range would add another program's units.
-            Err(e) if crate::keys::evidence::fatal_read_of(reader, &e) => return Err(e),
+            Err(e) if fatal_read_of(reader, &e) => return Err(e),
             Ok(_) | Err(_) => return Ok(None),
         }
         let is_nav = buf[..4] == [0, 0, 1, 0xBA]
@@ -119,7 +129,7 @@ fn program_names(
 }
 
 impl Disc {
-    // Scan DVD titles; a cancelled read is Err(Error::Halted), never an empty list. Also
+    // Scan DVD titles; a Stop or a dead bus is `Err`, never a short or empty list. Also
     // returns the nav-resolved main feature (or None) and the VMG's region coding.
     pub(super) fn scan_dvd_titles(
         reader: &mut dyn SectorSource,
@@ -132,15 +142,16 @@ impl Disc {
         // Read VIDEO_TS.IFO once and reuse for both the VMG parse and the nav
         // resolver below; otherwise the VTS reads in parse_vmg evict the single
         // sector-cache window, forcing a duplicate physical read of the same file.
-        let (vmg_bytes, dvd_info) = match load_vmg(reader, udf_fs, "/VIDEO_TS/VIDEO_TS.IFO") {
+        let (vmg_bytes, dvd_info) = match load_vmg(reader, udf_fs, "/VIDEO_TS/VIDEO_TS.IFO")? {
             Ok(v) => v,
-            Err(Error::Halted) => return Err(Error::Halted),
-            Err(ifo_err) => match load_vmg(reader, udf_fs, "/VIDEO_TS/VIDEO_TS.BUP") {
+            Err(ifo_err) => match load_vmg(reader, udf_fs, "/VIDEO_TS/VIDEO_TS.BUP")? {
                 Ok(v) => {
                     tracing::warn!(target: "freemkv::scan", code = ifo_err.code(), "dvd: VIDEO_TS.IFO bad; using BUP");
                     v
                 }
-                Err(Error::Halted) => return Err(Error::Halted),
+                // The bus failed under one copy and the other is no help: not an empty disc.
+                Err(e) if fatal_read_of(reader, &e) => return Err(e),
+                Err(_) if fatal_read_of(reader, &ifo_err) => return Err(ifo_err),
                 Err(bup_err) => {
                     // Neither copy usable: nothing to enumerate (a missing pair is not a fault).
                     let missing = |e: &Error| matches!(e, Error::UdfNotFound { .. });

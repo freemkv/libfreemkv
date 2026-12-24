@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::clpi;
+use crate::keys::evidence::fatal_read_of;
 use crate::mpls;
 use crate::sector::SectorSource;
 use crate::udf;
@@ -55,7 +56,7 @@ impl<'a> ClipMemo<'a> {
 
     // A clip's extents from UDF allocation descriptors (dual-layer discs split files across
     // layers): STREAM/SSIF/<clip>.ssif (3D, both eyes), else STREAM/<clip>.{m2ts,fmts,ssif}.
-    // Returns (extents, from the SSIF, first non-absence failure code); Halted propagates.
+    // Returns (extents, from the SSIF, first non-absence failure code); `Err`: Stop, dead bus.
     fn resolve_extents(
         &self,
         reader: &mut dyn SectorSource,
@@ -75,8 +76,8 @@ impl<'a> ClipMemo<'a> {
             let path = format!("/BDMV/STREAM/{sub}{name}");
             match udf_fs.entry_extents(reader, entry, &path) {
                 Ok(exts) => return Ok((Some(exts.into()), i == 0, unresolved)),
-                // The operator cancelling: propagated before any classification.
-                Err(Error::Halted) => return Err(Error::Halted),
+                // A Stop or a dead bus says nothing about the clip: the scan ends with it.
+                Err(e) if fatal_read_of(reader, &e) => return Err(e),
                 Err(Error::UdfNotFound { .. }) => {}
                 Err(e) => {
                     unresolved.get_or_insert(e.code());
@@ -89,7 +90,7 @@ impl<'a> ClipMemo<'a> {
 
 impl Disc {
     // Scan Blu-ray titles from MPLS playlists. `halt` is polled between playlists and once more
-    // after the loop; a Halted read propagates instead of being swallowed.
+    // after the loop; a Stop or a dead bus ends the scan instead of shortening the list.
     pub(super) fn scan_bluray_titles(
         reader: &mut dyn SectorSource,
         udf_fs: &udf::UdfFs,
@@ -116,10 +117,9 @@ impl Disc {
                     let file = by_name.get(&entry.name).unwrap_or(entry);
                     let mpls_data = match udf_fs.read_entry(reader, file) {
                         Ok(data) => data,
-                        // A cancel that lands on the LAST `.mpls` used to end
-                        // the loop with nothing to show for it and still
-                        // return `Ok`, so the truncation was invisible.
-                        Err(Error::Halted) => return Err(Error::Halted),
+                        // Not this playlist's fault: a title dropped for it would leave a
+                        // shorter list that looks complete.
+                        Err(e) if fatal_read_of(reader, &e) => return Err(e),
                         // Every other read failure keeps the pre-existing
                         // best-effort skip: one unreadable playlist is not a
                         // reason to abandon the disc, but it holds the roster.
@@ -273,10 +273,9 @@ impl Disc {
                     .and_then(|head| clpi::packet_count(&head))
                 {
                     Ok(n) => n,
-                    // The operator's Stop, not a disc defect: every remaining command
-                    // fails the same way once the drive's flag is set, so classifying
-                    // it as unresolvable would truncate the title list at success.
-                    Err(Error::Halted) => return Err(Error::Halted),
+                    // A Stop or a dead bus, not a disc defect: classifying it as an
+                    // unresolvable clip would truncate the title list at success.
+                    Err(e) if fatal_read_of(reader, &e) => return Err(e),
                     Err(e) => {
                         // The REAL code, not a fixed one: DiscRead, UdfNotFound and
                         // ClpiParse are different populations, and flattening them
@@ -604,7 +603,19 @@ impl Disc {
 
                 if let Some(entry) = target {
                     let path = format!("{}/{}", dl_path, entry.name);
-                    if let Ok(data) = udf_fs.read_file(reader, &path) {
+                    let data = udf_fs.read_file(reader, &path);
+                    if let Err(e) = &data
+                        && !matches!(e, Error::Halted)
+                    {
+                        // Only the disc's display name is lost; the volume id stands in.
+                        tracing::warn!(
+                            target: "freemkv::scan",
+                            phase = "meta_title",
+                            error_code = e.code(),
+                            "disc title file unreadable"
+                        );
+                    }
+                    if let Ok(data) = data {
                         let xml = String::from_utf8_lossy(&data);
                         if let Some(start) = xml.find("<di:name>") {
                             let s = start + "<di:name>".len();
