@@ -63,6 +63,25 @@ fn iso639_b_codes_map_to_their_t_codes() {
     assert_eq!(to_iso639_t("eng"), "eng");
 }
 
+// The withdrawn and more specific codes the default-audio choice maps match here too.
+#[test]
+fn withdrawn_and_specific_language_codes_match_their_language() {
+    for (code, t) in [
+        ("cmn", "zho"),
+        ("yue", "zho"),
+        ("mol", "ron"),
+        ("nob", "nor"),
+        ("nno", "nor"),
+        ("scc", "srp"),
+        ("scr", "hrv"),
+    ] {
+        assert!(same_language(code, t), "{code}");
+        assert!(same_language(code, code), "{code}");
+    }
+    assert!(same_language("mol", "rum"));
+    assert!(!same_language("scc", "scr"));
+}
+
 #[test]
 fn audio_channel_layouts_have_their_own_text() {
     for (ch, want) in [

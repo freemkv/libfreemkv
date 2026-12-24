@@ -4739,3 +4739,101 @@ fn canonical_audio_lang_handles_bcp47_and_deprecated_codes() {
     assert_eq!(canonical_audio_lang("cmn"), "zho");
     assert_eq!(canonical_audio_lang("und"), "");
 }
+
+// Every ISO 639-2/B code, and the withdrawn and more specific codes discs carry, names the
+// same language as its /T code.
+#[test]
+fn canonical_audio_lang_maps_every_bibliographic_and_withdrawn_code() {
+    for (code, want) in [
+        ("alb", "sqi"),
+        ("arm", "hye"),
+        ("baq", "eus"),
+        ("bur", "mya"),
+        ("chi", "zho"),
+        ("cmn", "zho"),
+        ("yue", "zho"),
+        ("cze", "ces"),
+        ("dut", "nld"),
+        ("fre", "fra"),
+        ("geo", "kat"),
+        ("ger", "deu"),
+        ("gre", "ell"),
+        ("ice", "isl"),
+        ("mac", "mkd"),
+        ("mao", "mri"),
+        ("may", "msa"),
+        ("mol", "ron"),
+        ("rum", "ron"),
+        ("nob", "nor"),
+        ("nno", "nor"),
+        ("per", "fas"),
+        ("scc", "srp"),
+        ("scr", "hrv"),
+        ("slo", "slk"),
+        ("tib", "bod"),
+        ("wel", "cym"),
+    ] {
+        assert_eq!(canonical_audio_lang(code), want, "{code}");
+        assert_eq!(canonical_audio_lang(&code.to_ascii_uppercase()), want);
+        assert_eq!(canonical_audio_lang(want), want);
+    }
+    // Two-letter codes reach the same names; an unknown code stays itself.
+    assert_eq!(canonical_audio_lang("nb"), "nor");
+    assert_eq!(canonical_audio_lang("mo"), "ron");
+    assert_eq!(canonical_audio_lang("qaa"), "qaa");
+}
+
+// With no preference, or one nothing matches, a commentary, descriptive or secondary track
+// listed first gives the default flag to the first normal primary track; with none of those
+// in the title the disc's first primary track keeps it.
+#[test]
+fn the_default_audio_flag_skips_a_leading_track_that_is_not_the_main_programme() {
+    use crate::disc::LabelPurpose;
+    let defaults = |audio: &[(&str, bool, LabelPurpose)], pref: Option<&str>| -> Vec<bool> {
+        let mut title = h264_title();
+        for (i, &(lang, secondary, purpose)) in audio.iter().enumerate() {
+            title
+                .streams
+                .push(crate::disc::Stream::Audio(crate::disc::AudioStream {
+                    pid: 0x1100 + i as u16,
+                    codec: Codec::Ac3,
+                    channels: crate::disc::AudioChannels::Stereo,
+                    language: lang.into(),
+                    sample_rate: crate::disc::SampleRate::S48,
+                    secondary,
+                    purpose,
+                    label: Default::default(),
+                }));
+            title.codec_privates.push(None);
+        }
+        let s = MkvStream::create_with_default_audio(
+            Box::new(Cursor::new(Vec::new())),
+            &title,
+            None,
+            pref,
+        )
+        .unwrap();
+        pending_tracks(&s)
+            .iter()
+            .filter(|t| t.track_type == 2)
+            .map(|t| t.is_default)
+            .collect()
+    };
+    for leading in [LabelPurpose::Commentary, LabelPurpose::Descriptive] {
+        let audio = [
+            ("eng", false, leading),
+            ("eng", true, LabelPurpose::Normal),
+            ("eng", false, LabelPurpose::Normal),
+            ("deu", false, LabelPurpose::Normal),
+        ];
+        for pref in [None, Some("jpn"), Some("und")] {
+            assert_eq!(defaults(&audio, pref), [false, false, true, false]);
+        }
+        assert_eq!(defaults(&audio, Some("de")), [false, false, false, true]);
+    }
+    let no_programme = [
+        ("eng", false, LabelPurpose::Commentary),
+        ("deu", false, LabelPurpose::Descriptive),
+    ];
+    assert_eq!(defaults(&no_programme, None), [true, false]);
+}

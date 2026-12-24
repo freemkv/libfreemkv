@@ -1894,13 +1894,13 @@ fn write_progress_fed_during_header_drain() {
     // increase is reported when the pump ends.
     let writes = events.writes.load(Ordering::SeqCst);
     assert!(
-        (1..=K as u64).contains(&writes),
+        (2..=K as u64).contains(&writes),
         "the buffered header frames must feed BytesWritten on drain ({writes})"
     );
 }
 
 // `BytesWritten` is rate-limited: a fast pump of many frames reports a handful of
-// times, not once per frame.
+// times, not once per frame, and an increase the limit held back is reported at the end.
 #[test]
 fn write_progress_is_rate_limited() {
     const N: usize = 500;
@@ -1931,7 +1931,7 @@ fn write_progress_is_rate_limited() {
     assert!(out.completed);
     let writes = events.writes.load(Ordering::SeqCst);
     assert!(
-        (1..N as u64 / 4).contains(&writes),
+        (2..N as u64 / 4).contains(&writes),
         "{writes} BytesWritten for {N} frames"
     );
     assert!(events.last.load(Ordering::SeqCst) <= out.bytes_written);

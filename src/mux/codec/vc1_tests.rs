@@ -1042,3 +1042,50 @@ fn au_is_reference_tells_anchors_from_b_pictures() {
         Some(&int[..])
     );
 }
+
+// WVC1 in ASF and VfW may leave the frame start code out: the payload then opens with the
+// picture header, and a field picture's second field still has its own start code.
+#[test]
+fn au_is_reference_reads_a_bare_frame_payload_from_its_first_byte() {
+    let prog = vec![0x00, 0x00, 0x01, SC_SEQUENCE_HEADER, 0xC0, 0, 0, 0, 0, 0];
+    let int = vec![0x00, 0x00, 0x01, SC_SEQUENCE_HEADER, 0xC0, 0, 0, 0, 0, 0x40];
+    let mut seq = Some(prog);
+    for (first, want, what) in [
+        (0xC0u8, true, "I"),
+        (0x00, true, "P"),
+        (0xF0, true, "skipped"),
+        (0x80, false, "B"),
+        (0xE0, false, "BI"),
+    ] {
+        assert_eq!(
+            au_is_reference(&[first, 0x55, 0xAA], &mut seq),
+            Some(want),
+            "{what}"
+        );
+    }
+    // Field-interlace, FCM 11: FPTYPE 100 is a B/B pair, 011 a P/P pair.
+    let mut seq = Some(int);
+    let pair = |first: u8| [&[first, 0x12][..], &[0x00, 0x00, 0x01, 0x0C, 0x80]].concat();
+    assert_eq!(au_is_reference(&pair(0b1110_0000), &mut seq), Some(false));
+    assert_eq!(au_is_reference(&pair(0b1101_1000), &mut seq), Some(true));
+}
+
+// What holds no readable picture still has no answer: no sequence header, no bytes, or
+// headers alone, whose own bytes are not a picture header.
+#[test]
+fn au_is_reference_does_not_guess_without_a_picture_or_a_sequence_header() {
+    let prog = vec![0x00, 0x00, 0x01, SC_SEQUENCE_HEADER, 0xC0, 0, 0, 0, 0, 0];
+    let ep = [0x00, 0x00, 0x01, SC_ENTRY_POINT, 0x40, 0x00];
+    assert_eq!(au_is_reference(&[0x80, 0x55], &mut None), None);
+    let mut seq = Some(prog.clone());
+    assert_eq!(au_is_reference(&[], &mut seq), None);
+    assert_eq!(au_is_reference(&ep, &mut seq), None);
+    assert_eq!(
+        au_is_reference(&[&prog[..], &ep[..]].concat(), &mut seq),
+        None
+    );
+    assert_eq!(
+        au_is_reference(&[0x00, 0x00, 0x01, 0x0C, 0x80], &mut seq),
+        None
+    );
+}
