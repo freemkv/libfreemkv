@@ -66,7 +66,7 @@ jobs:
   rc-tag:
     # A manual dispatch from another branch must not stamp a candidate.
     if: github.ref_name == 'qa'
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',rc-tag,') && '["self-hosted","linux-arm"]' || '"ubuntu-latest"') }}
     timeout-minutes: 10
     permissions:
       contents: write
@@ -139,7 +139,7 @@ jobs:
   # target is how a lint that CI rejects reaches a push.
   cross-lint:
     if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',cross-lint-linux,') && '["self-hosted","linux-arm","dispatch:ram=4G","dispatch:cpu=4"]' || '"ubuntu-latest"') }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -159,7 +159,8 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           workspaces: libfreemkv
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: rustup target add x86_64-unknown-linux-gnu
+      - run: cargo clippy --all-targets --target x86_64-unknown-linux-gnu -- -D warnings
         working-directory: libfreemkv
 
   # Windows compiles the tests but does not run them, matching the policy
