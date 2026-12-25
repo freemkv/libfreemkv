@@ -104,7 +104,7 @@ jobs:
       fail-fast: false
       matrix:
         os: ['ubuntu-latest', 'macos-latest']
-    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_MAC_ARM), ',release-tests,') && matrix.os == 'macos-latest' && '["self-hosted","native","macOS","ARM64"]' || toJSON(matrix.os)) }}
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_MAC_ARM), ',release-tests,') && matrix.os == 'macos-latest' && '["self-hosted","native","macOS","ARM64"]' || (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',release-tests,') && matrix.os == 'ubuntu-latest' && '["self-hosted","linux-arm","dispatch:ram=4G","dispatch:cpu=4"]' || toJSON(matrix.os)) }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -169,7 +169,8 @@ jobs:
   # without this they are first built at release time.
   windows-build:
     needs: resolve-msrv
-    runs-on: windows-latest
+    # Our Macs cross-compile it when CI_NATIVE lists windows-build.
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_NATIVE), ',windows-build,') && '["self-hosted","native","macOS","ARM64"]' || '"windows-latest"') }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -183,8 +184,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ needs.resolve-msrv.outputs.v }}
+      # Our Macs have cargo-xwin and Microsoft's SDK.
+      - if: runner.os == 'macOS'
+        run: |
+          rustup target add x86_64-pc-windows-msvc --toolchain ${{ needs.resolve-msrv.outputs.v }}
+          { echo XWIN=xwin; echo "WIN_FLAGS=--target x86_64-pc-windows-msvc"; } >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           workspaces: libfreemkv
-      - run: cargo build --release --tests
+      - run: cargo ${XWIN:-} build --release --tests ${WIN_FLAGS:-}
+        shell: bash
         working-directory: libfreemkv
