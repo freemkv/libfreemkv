@@ -17,6 +17,13 @@
 - HD DVD: with several Title Key Files, the one that belongs to the playlist in use is read.
 - A command lost during the drive handshake is reported as a missing bus key (E7025), not as a rejected host certificate (E7015).
 - An unreadable MKB is logged as a warning, and the backup copy of the content certificate is used when the first cannot be read.
+- **HD DVD Title Keys from several sources are combined.** The first source that opened anything was final. A Title Key the content names and no source holds is now refused before the rip (E7022), and keys are checked on the titles being ripped, not only on the main title.
+- **A damaged spot no longer refuses a disc whose key is held.** On a disc with several CPS units one garbled unit per file was enough; the file's next units now decide.
+- **Whole-disc copies no longer crawl on a file no key opens.** Each of its units cost an extra read. A copy whose first unit of a file belongs to another key still decrypts the rest.
+- The online source is still asked for a disc's other files, and for the forensic keys, after it had no key for one file, and when the title-key file declares no CPS unit. A source that keeps giving the same key, or has no forensic set, is not asked over and over.
+- A title in the clear is no longer refused for the main title's missing key.
+- A disc too damaged to ask a key source with is refused with the read error (E6000), a drive lost during the lookup with the drive's error, and a Stop as a Stop. One sector that hangs the drive no longer ends the lookup.
+- Waiting to ask a silent key service again no longer counts as an idle disc.
 
 ## [1.8.13] — 2026-12-25
 
