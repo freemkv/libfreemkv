@@ -359,8 +359,8 @@ dependencies = [
 
 [[package]]
 name = "freemkv-unlock"
-version = "1.8.13"
-source = "git+https://github.com/freemkv/freemkv-unlock?tag=v1.8.13#96ef950efddd502ce576faf0fbe29f2233d584b3"
+version = "1.8.14"
+source = "git+https://github.com/freemkv/freemkv-unlock?tag=v1.8.14#f59ec063570513d2d4e64939e0b13b243f493346"
 dependencies = [
  "aes",
  "anyhow",
@@ -485,7 +485,7 @@ checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 
 [[package]]
 name = "libfreemkv"
-version = "1.8.13"
+version = "1.8.14"
 dependencies = [
  "aes",
  "base64",
