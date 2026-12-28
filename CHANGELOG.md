@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.8.15] — UNRELEASED
+
+### Added
+
+- `KeySource::host_certs_with_halt` and `aacs::host_certs::collect_host_certs_with_halt`: reading host certificates under a Stop. The default calls `host_certs`.
+
+### Fixed
+
+- **HD DVD: a video file stored in several places on the disc is decrypted correctly.** The first packs of a later part could be opened with another file's key information and come out as garbage, with no error.
+- **HD DVD: video after an unreadable hole is no longer written as garbage** when the packs around it show that the key information changed in the hole. It is blanked and counted as damage.
+- A Stop while a key source reads its host certificates ends the scan as stopped, not as "no host certificate".
+
 ## [1.8.14] — 2026-12-28
 
 ### Added
