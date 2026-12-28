@@ -152,6 +152,11 @@ impl Arrival {
                         }
                         self.clear_strike(span.3);
                         s
+                    } else if let Some(other) =
+                        self.other_key(&buf[range.clone()], s, candidate, unit_keys)
+                    {
+                        self.cache.set(id, Proof::Provisional(other, at));
+                        other
                     } else {
                         self.unopened(inner, lba, buf, u, &[s], unit_keys)?;
                         buf[range].fill(0);
@@ -185,6 +190,22 @@ impl Arrival {
     fn held(&self, candidate: Option<usize>) -> impl Iterator<Item = usize> {
         let rest = (0..self.base).filter(move |&s| Some(s) != candidate);
         candidate.into_iter().chain(rest)
+    }
+
+    // The held key besides the provisional `s` that opens `unit`, for an image copy: that one
+    // never stops at a conflict, so the unit that made `s` provisional may be the odd one.
+    fn other_key(
+        &self,
+        unit: &[u8],
+        s: usize,
+        candidate: Option<usize>,
+        unit_keys: &[(u32, [u8; 16])],
+    ) -> Option<usize> {
+        if !matches!(self.stop, StopKind::Image) {
+            return None;
+        }
+        self.held(candidate)
+            .find(|&k| k != s && self.opens(unit, &unit_keys[k].1))
     }
 
     /// Unit `u`, which no key of `witnesses` opens: `Ok` is damage, to blank. KS-4 \[BD\]

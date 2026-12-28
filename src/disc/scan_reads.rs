@@ -19,10 +19,10 @@ const KNOWN_GOOD_LBA: u32 = 256;
 // repeat costs a whole timeout.
 const MAX_FAILED_REPEATS: u8 = 2;
 
-/// A scan's reader. A sector that hangs the drive fails as an unreadable one
-/// ([`Error::DiscRead`]). A Stop, a gone source or a dead bus ends the reading: every read from
-/// then on fails at once, and [`verdict`](Self::verdict) gives the scan the first error.
-pub(super) struct ScanReads<'a> {
+/// The reader of a scan or a key acquisition. A sector that hangs the drive fails as an
+/// unreadable one ([`Error::DiscRead`]). A Stop, a gone source or a dead bus ends the reading:
+/// every read from then on fails at once, and [`verdict`](Self::verdict) gives the first error.
+pub(crate) struct ScanReads<'a> {
     inner: &'a mut dyn SectorSource,
     ended: Option<Error>,
     failed_repeats: u8,
@@ -31,7 +31,7 @@ pub(super) struct ScanReads<'a> {
 }
 
 impl<'a> ScanReads<'a> {
-    pub(super) fn new(inner: &'a mut dyn SectorSource) -> Self {
+    pub(crate) fn new(inner: &'a mut dyn SectorSource) -> Self {
         Self {
             inner,
             ended: None,
@@ -54,7 +54,7 @@ impl<'a> ScanReads<'a> {
 
     /// `result` of the work done over these reads, or the error that ended them: a step may
     /// have taken it for a missing file and gone on.
-    pub(super) fn verdict<T>(self, result: Result<T>) -> Result<T> {
+    pub(crate) fn verdict<T>(self, result: Result<T>) -> Result<T> {
         self.ended.map_or(result, Err)
     }
 
@@ -122,7 +122,7 @@ impl<'a> ScanReads<'a> {
                 lba,
                 count,
                 error_code = e.code(),
-                "the drive no longer answers; ending the scan"
+                "the drive no longer answers; ending the reads"
             );
             return self.end(e);
         }

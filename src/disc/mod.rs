@@ -24,7 +24,7 @@ pub mod profile;
 mod protection;
 pub use protection::ProtectionLabel;
 mod scan_reads;
-use scan_reads::ScanReads;
+pub(crate) use scan_reads::ScanReads;
 mod selection;
 mod selection_partition;
 pub use selection::{ContentSegment, EpisodeEvidence, TitleSelectionEvidence};

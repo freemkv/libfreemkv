@@ -18,6 +18,10 @@ const BATCH_UNITS: usize = crate::keysource::MIN_SAMPLE_UNITS;
 /// step 11: "≤ 2 phases × the readable index-1 segments (≤ 16)").
 const MAX_ANCHOR_ATTEMPTS: usize = 16;
 
+// Requests per phase without the set: every index-1 batch asks the same question, a second one
+// only allows for a batch that read wrong.
+const MAX_PHASE_REQUESTS: usize = 2;
+
 /// The disc's forensic layout: its segments, the forensic clip and each segment's sectors.
 pub(crate) struct Layout {
     pub(crate) segments: Vec<Segment>,
@@ -145,11 +149,14 @@ pub(crate) fn anchor(
     halt: Option<&Halt>,
     ask: &mut AskFn,
 ) -> Result<Anchor> {
-    let mut asked = false;
+    let mut asked = [0usize; 2];
     let mut failure: Option<Error> = None;
     let anchors = layout.segments.iter().filter(|s| s.index == 1);
     for seg in anchors.take(MAX_ANCHOR_ATTEMPTS) {
         for phase in [0usize, 1] {
+            if asked[phase] >= MAX_PHASE_REQUESTS {
+                continue;
+            }
             if halt.is_some_and(|h| h.is_cancelled()) {
                 return Err(Error::Halted);
             }
@@ -163,7 +170,7 @@ pub(crate) fn anchor(
             if batch.len() < BATCH_UNITS {
                 continue;
             }
-            asked = true;
+            asked[phase] += 1;
             match ask(&batch) {
                 // KS-26 (evidence): a non-empty reply to an index-1 batch is the whole set.
                 Ok(Some(keys)) if !keys.is_empty() => return Ok(Anchor::Keys(keys)),
@@ -175,7 +182,7 @@ pub(crate) fn anchor(
             }
         }
     }
-    Ok(if asked {
+    Ok(if asked != [0; 2] {
         Anchor::Missing(failure)
     } else {
         Anchor::Pending

@@ -14,6 +14,7 @@ use crate::aacs::hddvd::{
 use crate::aacs::trace::{KeyNode, KeyOutcome, KeyStep, ResolutionTrace};
 use crate::ctx::Ctx;
 use crate::decrypt::{AacsKeyMap, Phase};
+use crate::disc::ScanReads;
 use crate::disc::{ContentFormat, Extent};
 use crate::error::{Error, Result};
 use crate::halt::{Halt, Liveness};
@@ -36,8 +37,8 @@ const SAMPLE_CAP: usize = 32;
 // Most keys taken from one source answer: real discs declare few CPS units; a source cannot
 // flood the pool or starve a later source.
 const MAX_POOL_KEYS: usize = 256;
-// Times one source may answer a base-key request with no key: one answer speaks for the samples
-// sent, but a disc the source does not know must not cost an upload per piece.
+// Times one source may answer a base-key request with no new key: one answer speaks for the
+// samples sent, but a disc the source does not know must not cost an upload per piece.
 const MAX_EMPTY_ANSWERS: u8 = 2;
 /// Bytes of sampled ciphertext held at once over all pieces: far more than a real disc's files
 /// need, a bound for a crafted one listing files without end.
@@ -168,7 +169,7 @@ struct Run<'a> {
     sources: Vec<Box<dyn KeySource>>,
     // Sources that failed: never asked again, for base or forensic keys.
     dead: Vec<bool>,
-    // Base-key requests each source answered with no key (`MAX_EMPTY_ANSWERS`), and whether it
+    // Base-key requests each source answered with no new key (`MAX_EMPTY_ANSWERS`), and whether it
     // was asked for base keys at all.
     empties: Vec<u8>,
     asked: Vec<bool>,
@@ -209,6 +210,19 @@ impl Run<'_> {
             .map(|s| (s, units.iter().filter(|u| self.opens(u, s)).count()))
             .filter(|&(_, n)| n > 0)
             .max_by_key(|&(s, n)| (n, std::cmp::Reverse(s)))
+    }
+
+    // Source `i`'s answer to a base-key request into the pool. `false`: every key was held
+    // already, which is no more use to a piece they do not open than an empty answer.
+    fn take(&mut self, i: usize, keys: &[[u8; 16]]) -> bool {
+        let held = self.pool.len();
+        let who = self.sources[i].label();
+        self.add_keys(keys, who);
+        let new = self.pool.len() > held;
+        if !new {
+            self.empties[i] = self.empties[i].saturating_add(1);
+        }
+        new
     }
 
     // Add keys to the pool (deduplicated): the pool only grows during `resolve`.
@@ -521,7 +535,18 @@ pub(crate) fn acquire(
     if let Some(s) = seed {
         run.add_keys(&s.0.pool, "seed");
     }
-    let result = decide(ev, sampler, &disc_hash, n_decl, seed, &mut run);
+    // The drive's end is the result whatever a step made of the failed read, and a sector that
+    // only hangs it is damage.
+    let mut reads = ScanReads::new(sampler.source());
+    let result = decide(
+        ev,
+        &mut Sampler::new(&mut reads),
+        &disc_hash,
+        n_decl,
+        seed,
+        &mut run,
+    );
+    let result = reads.verdict(result);
     // Every source is dropped here: nothing can ask after `acquire` (LK7).
     let trace = std::mem::take(&mut run.trace);
     drop(run.sources);
@@ -890,10 +915,10 @@ fn resolve_per_unit(
         let mut keys = false;
         for i in live {
             run.check_halt()?;
-            if let Asked::Keys(k, _) = run.ask(i, &samples, false)? {
+            if let Asked::Keys(k, _) = run.ask(i, &samples, false)?
+                && run.take(i, &k)
+            {
                 keys = true;
-                let who = run.sources[i].label();
-                run.add_keys(&k, who);
                 settle(run, sampler, &mut ps[lead], &mut room)?;
                 if ps[lead].verdict != Verdict::Ask {
                     break;
@@ -1155,9 +1180,11 @@ fn resolve_hddvd(
 }
 
 // The units an HD DVD's sources are asked with: the main title's when it is in scope. Damage
-// that leaves too few there is made up for with the units the probes found.
+// that leaves too few there is made up for with the units the probes found, and a scope with too
+// few of its own with the main title's all the same: a source answers for the disc.
 fn hddvd_samples(ev: &KeyEvidence, ps: &[Probed], sampler: &mut Sampler) -> Vec<Vec<u8>> {
-    let samples = sampler.main_samples(main_in_scope(ev), MIN_SAMPLE_UNITS, &[]);
+    let main = main_in_scope(ev);
+    let mut samples = sampler.main_samples(main, MIN_SAMPLE_UNITS, &[]);
     if samples.len() >= MIN_SAMPLE_UNITS {
         return samples;
     }
@@ -1169,10 +1196,15 @@ fn hddvd_samples(ev: &KeyEvidence, ps: &[Probed], sampler: &mut Sampler) -> Vec<
         .take(MIN_SAMPLE_UNITS)
         .collect();
     if probed.len() > samples.len() {
-        probed
-    } else {
-        samples
+        samples = probed;
     }
+    if samples.len() < MIN_SAMPLE_UNITS && main.is_none() {
+        let disc = sampler.main_samples(ev.main.as_ref(), MIN_SAMPLE_UNITS, &[]);
+        if disc.len() > samples.len() {
+            samples = disc;
+        }
+    }
+    samples
 }
 
 // The main title, when a piece in scope holds any of it.
@@ -1216,6 +1248,8 @@ struct HdKey {
     who: &'static str,
     // It opened packs that name it, not only packs nothing can check.
     proven: bool,
+    // A key it came with did.
+    vouched: bool,
 }
 
 // The Title Keys gathered from the sources, each judged on the packs in scope.
@@ -1246,7 +1280,8 @@ impl HdKeys {
     }
 
     // Take `who`'s keys, but for those that fail the packs naming them. A set that only fails is
-    // another disc's: none of it is taken, not even the keys no pack names.
+    // another disc's: none of it is taken, not even the keys no pack names. Nor is a set of such
+    // keys alone: nothing checks them, and the rip would decrypt with a wrong one unnoticed.
     fn add(
         &mut self,
         ev: &KeyEvidence,
@@ -1285,6 +1320,11 @@ impl HdKeys {
                 return Ok(());
             }
         }
+        let named = |n: &u32| packs.named.binary_search(n).is_ok();
+        if !packs.named.is_empty() && !keys.iter().any(|(n, _)| named(n)) {
+            tracing::warn!(target: "freemkv::keys", who, keys = keys.len(), "no HD DVD pack read names a Title Key this source gave: ignored");
+            return Ok(());
+        }
         for ((num, key), t) in keys.into_iter().zip(tallies) {
             if t.fails(floor) {
                 continue;
@@ -1294,9 +1334,10 @@ impl HdKeys {
                 key,
                 who,
                 proven: t.proves(),
+                vouched: proven,
             };
             match self.held.iter_mut().find(|k| k.num == num) {
-                Some(old) if new.proven && !old.proven => *old = new,
+                Some(old) if (new.proven, new.vouched) > (old.proven, old.vouched) => *old = new,
                 Some(_) => {}
                 None => self.held.push(new),
             }
@@ -1554,7 +1595,7 @@ fn resolve_bd(
         let samples = borrow_samples(run, &ps, i);
         if samples.len() < MIN_SAMPLE_UNITS {
             // Step 9.2: too little ciphertext to ask with: Lazy, proven on arrival.
-            ps[i].verdict = Verdict::Lazy(None);
+            ps[i].verdict = Verdict::Lazy(run.best(&ps[i].enc).map(|b| b.0));
             continue;
         }
         let live = run.live();
@@ -1564,10 +1605,10 @@ fn resolve_bd(
         }
         let mut keys = false;
         for s in live {
-            if let Asked::Keys(k, _) = run.ask(s, &samples, false)? {
+            if let Asked::Keys(k, _) = run.ask(s, &samples, false)?
+                && run.take(s, &k)
+            {
                 keys = true;
-                let who = run.sources[s].label();
-                run.add_keys(&k, who);
                 if run.judge(&ps[i]) != Verdict::Ask {
                     break;
                 }
