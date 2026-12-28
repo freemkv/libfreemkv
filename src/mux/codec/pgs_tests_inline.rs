@@ -158,16 +158,16 @@ fn post_gap_segment_is_not_spliced_onto_pending_set() {
 
 #[test]
 fn post_gap_pts_segments_are_skipped_until_next_pcs() {
-    // Complete pending set (PCS + END) survives the gap; the PTS-bearing
+    // A complete set (PCS + END) is out before the gap; the PTS-bearing
     // post-gap orphans are dropped up to the next PCS.
     let mut parser = PgsParser::new();
     let _ = parser.parse(&make_pes(pcs_bytes(1), Some(90000)));
-    let _ = parser.parse(&make_pes(vec![0x80, 0x00, 0x00], Some(90000)));
+    let out = parser.parse(&make_pes(vec![0x80, 0x00, 0x00], Some(90000)));
+    assert_eq!(out.len(), 1, "the END segment completes the set");
+    assert_eq!(out[0].duration_ns, None);
     let mut gap = make_pes(vec![0x15, 0x00, 0x02, 0xAA, 0xBB], Some(180000));
     gap.discontinuity = true;
-    let out = parser.parse(&gap);
-    assert_eq!(out.len(), 1, "complete held subtitle is emitted");
-    assert_eq!(out[0].duration_ns, Some(DEFAULT_PGS_DURATION_NS));
+    assert!(parser.parse(&gap).is_empty());
     assert!(
         parser
             .parse(&make_pes(vec![0x80, 0x00, 0x00], Some(180000)))
@@ -214,15 +214,14 @@ fn pcs_after_gap_drops_an_incomplete_pending_set() {
 }
 
 #[test]
-fn pcs_after_gap_emits_a_complete_pending_set() {
+fn pcs_after_gap_does_not_repeat_a_complete_set() {
     let mut parser = PgsParser::new();
     let _ = parser.parse(&make_pes(pcs_bytes(1), Some(90000)));
-    let _ = parser.parse(&make_pes(vec![0x80, 0x00, 0x00], Some(90000)));
+    let out = parser.parse(&make_pes(vec![0x80, 0x00, 0x00], Some(90000)));
+    assert_eq!(out.len(), 1);
     let mut next = make_pes(pcs_bytes(1), Some(180000));
     next.discontinuity = true;
-    let out = parser.parse(&next);
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].duration_ns, Some(1_000_000_000));
+    assert!(parser.parse(&next).is_empty());
 }
 
 #[test]

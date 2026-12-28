@@ -437,6 +437,93 @@ fn build_demux_state_bdts_empty_streams_builds_no_demuxer() {
     assert!(ps.is_none());
 }
 
+// A 192-byte source packet of `pid` whose payload is exactly `payload` (stuffed adaptation field).
+fn pg_packet(pid: u16, pusi: bool, cc: u8, payload: &[u8]) -> Vec<u8> {
+    let mut p = vec![0, 0, 0, 0, 0x47, (pid >> 8) as u8, pid as u8, 0x10 | cc];
+    if pusi {
+        p[5] |= 0x40;
+    }
+    if payload.len() < 184 {
+        p[7] |= 0x20;
+        let af = 183 - payload.len();
+        p.push(af as u8);
+        if af > 0 {
+            p.push(0);
+            p.resize(8 + 1 + af, 0xFF);
+        }
+    }
+    p.extend_from_slice(payload);
+    assert_eq!(p.len(), 192);
+    p
+}
+
+// The packets of one subtitle PES at PTS 0 that declares `declared` ES bytes.
+fn pg_pes(pid: u16, cc: u8, es: &[u8], declared: usize) -> Vec<Vec<u8>> {
+    let mut pes = vec![0, 0, 1, 0xBD];
+    pes.extend_from_slice(&(declared as u16 + 8).to_be_bytes());
+    pes.extend_from_slice(&[0x80, 0x80, 5, 0x21, 0, 1, 0, 1]);
+    pes.extend_from_slice(es);
+    pes.chunks(184)
+        .enumerate()
+        .map(|(i, c)| pg_packet(pid, i == 0, (cc + i as u8) & 15, c))
+        .collect()
+}
+
+fn pgs_title(pid: u16) -> DiscTitle {
+    let mut t = DiscTitle::empty();
+    t.streams
+        .push(crate::disc::Stream::Subtitle(crate::disc::SubtitleStream {
+            pid,
+            codec: crate::disc::Codec::Pgs,
+            language: "eng".into(),
+            forced: false,
+            qualifier: crate::labels::LabelQualifier::None,
+            codec_data: None,
+        }));
+    t
+}
+
+// A subtitle PES states its length, so it is passed on with its last packet. The next one
+// on the PID may be a minute away, and waiting for it stored the subtitle that late.
+#[test]
+fn a_subtitle_packet_is_complete_without_the_next_one() {
+    let pid = 0x1200;
+    let (_, _, ts, _) = build_demux_state(&pgs_title(pid), ContentFormat::BdTs);
+    let mut ts = ts.unwrap();
+    for (cc, len) in [(0, 3), (1, 170), (2, 171), (4, 500)] {
+        let es: Vec<u8> = (0..len).map(|i| i as u8).collect();
+        let packets = pg_pes(pid, cc, &es, es.len());
+        let (last, first) = packets.split_last().unwrap();
+        for p in first {
+            assert!(ts.feed(p).is_empty(), "{len} bytes: not complete yet");
+        }
+        let out = ts.feed(last);
+        assert_eq!(out.len(), 1, "{len} bytes: complete with its last packet");
+        assert_eq!(out[0].data, es);
+        assert_eq!(out[0].pts, Some(0));
+        assert!(!out[0].discontinuity);
+    }
+    assert!(ts.flush().is_empty(), "nothing is passed on twice");
+}
+
+// A wrong or absent length loses no bytes: they still come with the next PES or the end.
+#[test]
+fn a_subtitle_packet_with_a_wrong_length_loses_no_data() {
+    let pid = 0x1200;
+    let es: Vec<u8> = (0..500).map(|i| i as u8).collect();
+    for declared in [170, 300, 600] {
+        let (_, _, ts, _) = build_demux_state(&pgs_title(pid), ContentFormat::BdTs);
+        let mut ts = ts.unwrap();
+        let mut out = Vec::new();
+        for p in pg_pes(pid, 0, &es, declared) {
+            out.extend(ts.feed(&p));
+        }
+        out.extend(ts.flush());
+        let got: Vec<u8> = out.into_iter().flat_map(|p| p.data).collect();
+        assert_eq!(got, es, "declared {declared}");
+    }
+}
+
 // ── build_iso_pipeline: end-to-end highway wiring ──────────────────────
 
 /// An in-memory SectorSource that serves a fixed byte image. Reads beyond

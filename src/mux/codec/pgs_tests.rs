@@ -147,22 +147,25 @@ fn forced_subtitles_clear_before_an_hour_long_gap() {
         );
         assert_eq!(
             frame.duration_ns,
-            Some(if index % 2 == 0 { 3_000_000_000 } else { 0 })
+            if index % 2 == 0 { None } else { Some(0) },
+            "a display set is passed on before its end is known"
         );
     }
 }
 
 #[test]
-fn clear_emits_at_end_without_waiting_for_another_subtitle() {
+fn each_set_emits_at_end_without_waiting_for_another_subtitle() {
     let mut parser = PgsParser::new();
+    let visible = parser.parse(&packet(display(true, 0), Some(90_000)));
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].data, display(true, 0));
+    assert_eq!(visible[0].pts_ns, 1_000_000_000);
+    assert_eq!(visible[0].duration_ns, None);
     assert!(
         parser
-            .parse(&packet(display(true, 0), Some(90_000)))
+            .parse(&packet(pcs(0, false, 1), Some(360_000)))
             .is_empty()
     );
-    let visible = parser.parse(&packet(pcs(0, false, 1), Some(360_000)));
-    assert_eq!(visible.len(), 1);
-    assert_eq!(visible[0].duration_ns, Some(3_000_000_000));
     assert!(parser.parse(&packet(window(), None)).is_empty());
     let wipe = parser.parse(&packet(end(), None));
     assert_eq!(wipe.len(), 1);
@@ -174,8 +177,8 @@ fn clear_emits_at_end_without_waiting_for_another_subtitle() {
 #[test]
 fn complete_clear_in_one_pes_emits_display_and_clear_separately() {
     let mut parser = PgsParser::new();
-    parser.parse(&packet(display(false, 0), Some(90_000)));
-    let frames = parser.parse(&packet(clear(1), Some(270_000)));
+    let mut frames = parser.parse(&packet(display(false, 0), Some(90_000)));
+    frames.extend(parser.parse(&packet(clear(1), Some(270_000))));
     assert_eq!(frames.len(), 2);
     assert_eq!(frames[0].data, display(false, 0));
     assert_eq!(frames[1].data, clear(1));
@@ -229,10 +232,10 @@ fn incomplete_clear_does_not_absorb_the_next_display() {
     let mut parser = PgsParser::new();
     parser.parse(&packet(pcs(0, false, 0), Some(90_000)));
     let frames = parser.parse(&packet(display(true, 1), Some(180_000)));
-    assert_eq!(frames.len(), 1);
+    assert_eq!(frames.len(), 2);
     assert_eq!(frames[0].data, pcs(0, false, 0));
     assert_eq!(frames[0].duration_ns, Some(0));
-    assert_eq!(parser.flush()[0].data, display(true, 1));
+    assert_eq!(frames[1].data, display(true, 1));
 }
 
 #[test]
@@ -259,11 +262,9 @@ fn truncated_segment_length_cannot_fabricate_a_complete_clear() {
 #[test]
 fn clear_without_pts_never_uses_zero_as_its_timestamp() {
     let mut parser = PgsParser::new();
-    parser.parse(&packet(display(true, 0), Some(90_000)));
-    let frames = parser.parse(&packet(clear(1), None));
+    let frames = parser.parse(&packet(display(true, 0), Some(90_000)));
     assert_eq!(frames.len(), 1);
-    assert_eq!(frames[0].data, display(true, 0));
-    assert_eq!(frames[0].duration_ns, Some(DEFAULT_PGS_DURATION_NS));
+    assert!(parser.parse(&packet(clear(1), None)).is_empty());
     assert!(parser.flush().is_empty());
 }
 
@@ -272,10 +273,10 @@ fn clear_timestamp_and_source_come_from_clear_not_display() {
     let mut parser = PgsParser::new();
     let mut visible = packet(display(true, 0), Some(90_000));
     visible.source = Some(SourcePos::at_byte(111));
-    parser.parse(&visible);
+    let mut frames = parser.parse(&visible);
     let mut wipe = packet(clear(1), Some(270_000));
     wipe.source = Some(SourcePos::at_byte(222));
-    let frames = parser.parse(&wipe);
+    frames.extend(parser.parse(&wipe));
     assert_eq!(frames.len(), 2);
     assert_eq!(frames[0].source.unwrap().byte, 111);
     assert_eq!(frames[1].source.unwrap().byte, 222);
@@ -313,12 +314,12 @@ fn clear_only_track_is_not_mistaken_for_a_forced_track() {
 fn ordinary_and_forced_subtitles_share_the_same_clear_lifecycle() {
     for forced in [false, true] {
         let mut parser = PgsParser::new();
-        parser.parse(&packet(display(forced, 0), Some(90_000)));
-        let frames = parser.parse(&packet(clear(1), Some(270_000)));
+        let mut frames = parser.parse(&packet(display(forced, 0), Some(90_000)));
+        frames.extend(parser.parse(&packet(clear(1), Some(270_000))));
         assert_eq!(frames.len(), 2);
         assert_eq!(display_set_is_forced(&frames[0].data), Some(forced));
         assert_eq!(display_set_is_forced(&frames[1].data), None);
-        assert_eq!(frames[0].duration_ns, Some(2_000_000_000));
+        assert_eq!(frames[0].duration_ns, None);
     }
 }
 
@@ -328,13 +329,18 @@ fn mkv_roundtrip_preserves_display_clear_bytes_and_timestamps() {
     let bytes = mux(&original);
     let decoded = read_mkv(bytes.clone());
     assert_eq!(decoded.len(), 4);
-    for (before, after) in original.iter().zip(decoded) {
+    for (index, (before, after)) in original.iter().zip(decoded).enumerate() {
         // A subtitle-only MKV is rebased to its first input timestamp.
         assert_eq!(before.pts_ns - original[0].pts_ns, after.pts);
         assert_eq!(before.data, after.data);
         assert_eq!(
             after.duration_ns,
-            Some(before.duration_ns.unwrap().max(100_000))
+            Some(if index % 2 == 0 {
+                3_000_000_000
+            } else {
+                100_000
+            }),
+            "a display lasts until its clear"
         );
     }
     let reader = MkvStream::open(Cursor::new(bytes)).unwrap();
@@ -349,17 +355,17 @@ fn display_segment_pes_boundaries_do_not_change_the_bitmap_or_duration() {
     while pos < data.len() {
         let size = 3 + usize::from(u16::from_be_bytes([data[pos + 1], data[pos + 2]]));
         let pts = if pos == 0 { Some(90_000) } else { None };
-        assert!(
-            parser
-                .parse(&packet(data[pos..pos + size].to_vec(), pts))
-                .is_empty()
-        );
+        let frames = parser.parse(&packet(data[pos..pos + size].to_vec(), pts));
         pos += size;
+        if pos < data.len() {
+            assert!(frames.is_empty());
+        } else {
+            assert_eq!(frames.len(), 1, "complete with its END segment");
+            assert_eq!(frames[0].data, data);
+            assert_eq!(frames[0].pts_ns, 1_000_000_000);
+        }
     }
-    let frames = parser.parse(&packet(clear(1), Some(270_000)));
-    assert_eq!(frames.len(), 2);
-    assert_eq!(frames[0].data, data);
-    assert_eq!(frames[0].duration_ns, Some(2_000_000_000));
+    assert!(parser.flush().is_empty());
 }
 
 #[test]
@@ -409,10 +415,10 @@ fn pending_clear_memory_is_bounded_and_next_pcs_resynchronizes() {
 
 #[test]
 fn duration_cap_does_not_move_the_original_clear_timestamp() {
-    // A 40s span (> the 30s cap) clamps to the cap, not the 5s fallback
-    // (L053); the clear's own timestamp is untouched either way.
+    // A 40s span (> the 30s cap) of a set without its END clamps to the cap, not the
+    // 5s fallback (L053); the clear's own timestamp is untouched either way.
     let mut parser = PgsParser::new();
-    parser.parse(&packet(display(true, 0), Some(90_000)));
+    parser.parse(&packet(pcs(1, true, 0), Some(90_000)));
     let frames = parser.parse(&packet(clear(1), Some(41 * 90_000)));
     assert_eq!(frames.len(), 2);
     assert_eq!(frames[0].duration_ns, Some(MAX_PGS_DURATION_NS));
@@ -423,7 +429,7 @@ fn duration_cap_does_not_move_the_original_clear_timestamp() {
 #[test]
 fn negative_source_origin_keeps_relative_subtitle_timing() {
     let mut parser = PgsParser::new();
-    parser.parse(&packet(display(true, 0), Some(-90_000)));
+    parser.parse(&packet(pcs(1, true, 0), Some(-90_000)));
     let frames = parser.parse(&packet(clear(1), Some(180_000)));
     // pts_to_ns has sub-tick integer rounding for negative source timestamps.
     assert_eq!(frames[0].pts_ns, pts_to_ns(-90_000));
@@ -439,20 +445,16 @@ fn dense_dialogue_keeps_every_clear_and_does_not_accumulate_between_cues() {
     let mut parser = PgsParser::new();
     let mut tracker = ForcedTracker::new();
     for cue in 0..100u16 {
-        assert!(
-            parser
-                .parse(&packet(
-                    display(false, cue * 2),
-                    Some(i64::from(cue) * 270_000)
-                ))
-                .is_empty()
-        );
-        let frames = parser.parse(&packet(
+        let mut frames = parser.parse(&packet(
+            display(false, cue * 2),
+            Some(i64::from(cue) * 270_000),
+        ));
+        assert_eq!(frames.len(), 1);
+        frames.extend(parser.parse(&packet(
             clear(cue * 2 + 1),
             Some(i64::from(cue) * 270_000 + 180_000),
-        ));
+        )));
         assert_eq!(frames.len(), 2);
-        assert_eq!(frames[0].duration_ns, Some(2_000_000_000));
         assert_eq!(frames[1].data, clear(cue * 2 + 1));
         assert!(parser.pending.is_none());
         for frame in frames {
@@ -474,9 +476,10 @@ fn two_subtitle_tracks_keep_independent_clear_times_and_forced_flags_in_mkv() {
     let mut parsers = [PgsParser::new(), PgsParser::new()];
     let mut frames = Vec::new();
     for (track, start, stop, forced) in [(0, 0, 270_000, true), (1, 90_000, 450_000, false)] {
-        parsers[track].parse(&packet(display(forced, 0), Some(start)));
-        for frame in parsers[track].parse(&packet(clear(1), Some(stop))) {
-            frames.push((track, frame));
+        for (data, pts) in [(display(forced, 0), start), (clear(1), stop)] {
+            for frame in parsers[track].parse(&packet(data, Some(pts))) {
+                frames.push((track, frame));
+            }
         }
     }
     frames.sort_by_key(|(_, f)| f.pts_ns);

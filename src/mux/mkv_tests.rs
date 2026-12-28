@@ -3400,6 +3400,40 @@ fn vobsub_without_a_stop_ends_at_the_next_spu_or_the_cap() {
     assert_eq!(groups[1].duration, 100_000, "last one capped at 10 s");
 }
 
+// A PGS display set is written before its end is known: its duration is filled in from the
+// next set on ITS track, capped at 30 s, and it stands where it arrived in the file.
+#[test]
+fn an_open_pgs_block_ends_at_the_next_set_on_its_track() {
+    let tracks = [
+        make_video_track(),
+        make_subtitle_track(),
+        make_subtitle_track(),
+    ];
+    let set = |n| vec![0x16, n];
+    let data = mux_with_durations(
+        &tracks,
+        &[
+            (0, 0, true, vec![0xAA], None),
+            (1, 100_000_000, true, set(1), None),
+            (2, 200_000_000, true, set(2), None),
+            (0, 1_000_000_000, false, vec![0xBB], None),
+            (1, 2_100_000_000, true, set(3), Some(0)),
+            (1, 2_500_000_000, true, set(4), None),
+            (0, 40_000_000_000, true, vec![0xCC], None),
+            (1, 40_100_000_000, true, set(5), Some(0)),
+        ],
+    );
+    let groups: Vec<_> = all_block_groups(&data)
+        .iter()
+        .map(|g| (g.track, g.duration))
+        .collect();
+    assert_eq!(
+        groups,
+        [(2, 20_000), (3, 300_000), (2, 1), (2, 300_000), (2, 1)],
+        "ends at the next set; no next set, or one 37 s on: 30 s"
+    );
+}
+
 #[test]
 fn a_durationless_pgs_block_is_not_cut_to_one_second() {
     let data = mux_with_durations(
