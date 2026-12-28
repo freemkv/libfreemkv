@@ -243,6 +243,8 @@ impl Drive {
             device = %device.display(),
             vendor = %drive.drive_id.vendor_id.trim(),
             product = %drive.drive_id.product_id.trim(),
+            revision = %drive.drive_id.product_revision.trim(),
+            firmware_date = %drive.drive_id.firmware_date.trim(),
             elapsed_ms = t0.elapsed().as_millis() as u64,
             "end"
         );

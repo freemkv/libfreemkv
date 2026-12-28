@@ -5,6 +5,7 @@
 ### Added
 
 - `KeySource::host_certs_with_halt` and `aacs::host_certs::collect_host_certs_with_halt`: reading host certificates under a Stop. The default calls `host_certs`.
+- The log names the firmware revision and date of a drive that is opened.
 
 ### Fixed
 
