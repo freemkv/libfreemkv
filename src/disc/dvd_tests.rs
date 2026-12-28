@@ -3328,3 +3328,108 @@ fn a_hanging_ifo_uses_its_backup_and_a_dead_bus_ends_the_scan() {
         }
     }
 }
+
+// One title set whose two titles are versions of the same video: `build_vts`'s PGC twice,
+// title 2 on its own cells and control tables.
+fn two_version_vts(second_cells: &[(u32, u32)], ast: [&[u16]; 2], spst: [&[u32]; 2]) -> Vec<u8> {
+    let audio = [aud(AC3_6CH, b"de"), aud(AC3_6CH, b"en")];
+    let subs = [*b"de", *b"en", [0, 0]];
+    let cells = [(0, 99), (100, 999)];
+    let build = |cells: &[(u32, u32)], i: usize| {
+        let mut vts = build_vts(0, NTSC_16X9, &audio, &subs, cells, true);
+        set_ast(&mut vts, ast[i]);
+        set_spst(&mut vts, spst[i]);
+        vts
+    };
+    let mut vts = build(&cells, 0);
+    let pgcit = 2 * 2048;
+    let (first, second) = (pgcit + 0x100, pgcit + 0x800);
+    vts[second..second + 0x400].copy_from_slice(&build(second_cells, 1)[first..first + 0x400]);
+    vts[pgcit..pgcit + 2].copy_from_slice(&2u16.to_be_bytes());
+    vts[pgcit + 20..pgcit + 24].copy_from_slice(&0x800u32.to_be_bytes());
+    vts
+}
+
+fn scan_two_versions(vts: Vec<u8>) -> Vec<DiscTitle> {
+    let file = |name: &str, icb_lba, data_lba, contents| FileSpec {
+        name: name.into(),
+        icb_lba,
+        data_lba,
+        contents,
+    };
+    let mut disc = MemDisc::new();
+    let vmg = build_vmg(&[(1, 1, 1), (1, 1, 2)]);
+    let files = [
+        file("VIDEO_TS.IFO", 60, 5000, vmg),
+        file("VTS_01_0.IFO", 62, 6000, vts),
+    ];
+    let udf = build_video_ts_fs(&mut disc, &files);
+    let titles = Disc::scan_dvd_titles(&mut disc, &udf, None)
+        .expect("scan")
+        .0;
+    assert_eq!(titles.len(), 2);
+    titles
+}
+
+fn track_list(title: &DiscTitle) -> Vec<(u16, String)> {
+    let tracks = title.streams.iter().filter_map(|s| match s {
+        Stream::Audio(a) => Some((a.pid, a.language.to_string())),
+        Stream::Subtitle(s) => Some((s.pid, s.language.to_string())),
+        _ => None,
+    });
+    tracks.collect()
+}
+
+fn tracks(list: &[(u16, &str)]) -> Vec<(u16, String)> {
+    list.iter().map(|&(p, l)| (p, l.to_string())).collect()
+}
+
+// German title: German audio and the unnamed subtitle. English title: English audio and
+// both named subtitles.
+const VERSION_AST: [&[u16]; 2] = [&[0x8000, 0], &[0, 0x8100]];
+const VERSION_SPST: [&[u32]; 2] = [&[0, 0, 0x8002_0000], &[0x8000_0000, 0x8001_0000, 0]];
+
+/// #127: a disc with a German and an English version of an episode marks in each only that
+/// version's tracks, but both play the same video, which stores them all.
+#[test]
+fn versions_sharing_their_video_list_each_others_tracks_last() {
+    let titles = scan_two_versions(two_version_vts(
+        &[(1000, 1099), (100, 999)],
+        VERSION_AST,
+        VERSION_SPST,
+    ));
+    assert_eq!(
+        track_list(&titles[0]),
+        tracks(&[
+            (0xBD80, "deu"),
+            (0xBD81, "eng"),
+            (0x22, "und"),
+            (0x20, "deu"),
+            (0x21, "eng"),
+        ])
+    );
+    assert_eq!(
+        track_list(&titles[1]),
+        tracks(&[
+            (0xBD81, "eng"),
+            (0xBD80, "deu"),
+            (0x20, "deu"),
+            (0x21, "eng"),
+            (0x22, "und"),
+        ])
+    );
+}
+
+/// Titles of one set that play different video prove nothing about each other's tracks.
+#[test]
+fn titles_with_their_own_video_keep_only_their_own_tracks() {
+    let titles = scan_two_versions(two_version_vts(
+        &[(0, 99), (1000, 1899)],
+        VERSION_AST,
+        VERSION_SPST,
+    ));
+    assert_eq!(
+        track_list(&titles[0]),
+        tracks(&[(0xBD80, "deu"), (0x22, "und")])
+    );
+}
