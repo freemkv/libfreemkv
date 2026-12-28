@@ -586,7 +586,10 @@ fn hddvd_an_unchecked_wrong_key_never_displaces_the_right_one() {
 /// title's units are sent, as the source answers for the disc.
 #[test]
 fn hddvd_a_short_title_asks_with_the_main_titles_units() {
-    let fx = hddvd_fx(&[(1, K1, 270), (2, K2, 15)], &[&[0], &[1]]);
+    let mut fx = hddvd_fx(&[(1, K1, 270), (2, K2, 15)], &[&[0], &[1]]);
+    for t in &mut fx.disc.titles {
+        t.content_format = ContentFormat::MpegPs;
+    }
     let calls = Calls::default();
     resolve(&fx, titles(&[1]), &[hddvd_online(&[K1, K2], &calls)]).unwrap();
     let online = calls.of("online");
@@ -674,7 +677,8 @@ fn a_source_without_the_forensic_set_is_asked_a_few_times() {
 #[test]
 fn a_drive_lost_while_sampling_the_main_title_is_a_drive_error() {
     let fx = two_units();
-    let (start, sectors) = fx.file(0);
+    // The main title: of two titles this long, the last.
+    let (start, sectors) = fx.file(1);
     // Single units still read: the bus dies at the first larger read, the main title's.
     let mut src = DeadBus {
         from: 4,
