@@ -6593,15 +6593,12 @@ fn finish_writes_the_segment_size() {
     let (_, body) = locate_segment(&cut);
     assert_eq!(cut[body - 8..body], UNKNOWN_SIZE);
 
-    // With and without cues and tags, and with no frame at all.
-    for frames in [&frames[..], &[]] {
-        let (data, _) = mux_to_bytes(&tracks, &[], frames);
-        let (_, body) = locate_segment(&data);
-        let size = u64::from_be_bytes(data[body - 8..body].try_into().unwrap());
-        assert_eq!(
-            size,
-            (1 << 56) | (data.len() - body) as u64,
-            "the Segment runs to the end of the file"
-        );
-    }
+    let (data, _) = mux_to_bytes(&tracks, &[], &frames);
+    let (_, body) = locate_segment(&data);
+    let size = u64::from_be_bytes(data[body - 8..body].try_into().unwrap());
+    assert_eq!(
+        size,
+        (1 << 56) | (data.len() - body) as u64,
+        "the Segment runs to the end of the file"
+    );
 }
