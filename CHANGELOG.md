@@ -10,6 +10,7 @@
 ### Fixed
 
 - **A slow external drive no longer fails a finished write with E9056.** One flush call may now take 4.5 minutes on a local drive; no system reports progress inside it, and a USB drive emptying its cache can need more than the 60 s it had. A network folder keeps the 60 s.
+- **Blu-ray subtitles are no longer shown late.** A PGS subtitle was held until the next one arrived, to learn its length, so it stood in the file seconds after its video. A player that reads little ahead got it too late. It is now written as soon as it is complete, and an MKV gets the length filled in afterwards. The timestamps were right all along, so `ffmpeg -i old.mkv -map 0 -c copy new.mkv` repairs an existing file.
 - **MKV: the Segment size is written when the file is finished.** It was left at "unknown", which makes mkvmerge hang.
 - **HD DVD: a video file stored in several places on the disc is decrypted correctly.** The first packs of a later part could be opened with another file's key information and come out as garbage, with no error.
 - **HD DVD: video after an unreadable hole is no longer written as garbage** when the packs around it show that the key information changed in the hole. It is blanked and counted as damage.

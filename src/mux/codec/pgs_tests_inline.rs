@@ -247,14 +247,14 @@ fn segments_after_a_dropped_pcs_are_skipped_until_the_next_pcs() {
 }
 
 #[test]
-fn a_gap_resets_the_clear_scan_offset() {
+fn a_gap_resets_the_scan_offset() {
     let mut parser = PgsParser::new();
     let _ = parser.parse(&make_pes(pcs_bytes(0), Some(90000)));
-    assert_ne!(parser.clear_scan_offset, 0, "the clear PCS was walked");
+    assert_ne!(parser.scan_offset, 0, "the clear PCS was walked");
     let mut gap = make_pes(vec![0x17, 0x00, 0x00], None);
     gap.discontinuity = true;
     let _ = parser.parse(&gap);
-    assert_eq!(parser.clear_scan_offset, 0);
+    assert_eq!(parser.scan_offset, 0);
 }
 
 #[test]
@@ -707,22 +707,22 @@ fn a_lone_segment_emitted_directly_still_carries_provenance() {
 }
 
 #[test]
-fn clear_scan_offset_tracks_confirmed_segments_across_appends() {
-    // Deterministic (no wall-clock): after each append, `clear_scan_offset`
+fn scan_offset_tracks_confirmed_segments_across_appends() {
+    // Deterministic (no wall-clock): after each append, `scan_offset`
     // must sit at the buffer's confirmed end, proving the walk resumes
     // rather than rescanning from byte 0 every call (L026).
     let mut parser = PgsParser::new();
     let _ = parser.parse(&make_pes(pcs_bytes(0), Some(0)));
     // The opening clear PCS is itself one complete (non-END) segment, so
     // the very first call already confirms the whole 14-byte buffer.
-    assert_eq!(parser.clear_scan_offset, pcs_bytes(0).len());
+    assert_eq!(parser.scan_offset, pcs_bytes(0).len());
 
     let seg = vec![0x17u8, 0x00, 0x02, 0xAA, 0xBB]; // one complete 5-byte segment
     for i in 1..=20u32 {
         let _ = parser.parse(&make_pes(seg.clone(), None));
         let data_len = parser.pending.as_ref().unwrap().1.len();
         assert_eq!(
-            parser.clear_scan_offset, data_len,
+            parser.scan_offset, data_len,
             "after {i} appends the confirmed offset should track to the buffer end"
         );
     }
@@ -734,7 +734,7 @@ fn clear_scan_offset_tracks_confirmed_segments_across_appends() {
     let split_head = vec![0x17u8, 0x00, 0x07, 0xAA, 0xAA]; // 5 of 10 bytes
     let _ = parser.parse(&make_pes(split_head, None));
     assert_eq!(
-        parser.clear_scan_offset, before,
+        parser.scan_offset, before,
         "an incomplete trailing segment must not be confirmed"
     );
 
@@ -742,13 +742,13 @@ fn clear_scan_offset_tracks_confirmed_segments_across_appends() {
     let _ = parser.parse(&make_pes(vec![0xBB; 5], None)); // remaining 5 of 10
     let data_len = parser.pending.as_ref().unwrap().1.len();
     assert_eq!(
-        parser.clear_scan_offset, data_len,
+        parser.scan_offset, data_len,
         "completed split segment is now confirmed"
     );
 }
 
 #[test]
-fn complete_clear_pts_scan_steps_stay_linear_in_appends() {
+fn is_complete_scan_steps_stay_linear_in_appends() {
     // Deterministic (no wall-clock): N appends must cost O(N) walk
     // iterations, not O(N^2) (L026). A 2x-per-append budget has slack yet
     // still catches a quadratic regression, which blows it by orders of magnitude.

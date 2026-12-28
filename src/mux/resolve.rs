@@ -661,7 +661,13 @@ pub(crate) fn build_demux_state(title: &DiscTitle, format: ContentFormat) -> Dem
             if pids.is_empty() {
                 (None, None)
             } else {
-                (Some(super::ts::TsDemuxer::new(&pids)), None)
+                let mut ts = super::ts::TsDemuxer::new(&pids);
+                for s in &title.streams {
+                    if let crate::disc::Stream::Subtitle(s) = s {
+                        ts.complete_by_length(s.pid);
+                    }
+                }
+                (Some(ts), None)
             }
         }
     };

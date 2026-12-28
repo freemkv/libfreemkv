@@ -7,7 +7,10 @@
 //! (number_of_composition_objects > 0) starts a visible subtitle, and a
 //! later "empty" PCS (== 0) clears it. Preserve BOTH display sets: some
 //! decoders rely on the empty PCS + END even when Matroska carries a duration.
-//! Also set the visible block's `BlockDuration` to (clear_pts - display_pts).
+//!
+//! A set is emitted as soon as its END segment is in. Its end is not known yet then, so a
+//! visible set carries no duration and the muxer fills it in from the next set. Holding the
+//! set until its end stored it seconds after its video, and players showed it late.
 
 use super::{CodecParser, Frame, PesPacket, pts_to_ns};
 
@@ -188,22 +191,21 @@ impl ForcedTracker {
 /// to visible subtitles. Implements [`CodecParser`].
 pub struct PgsParser {
     /// The display set being accumulated, with the facts of the PES that
-    /// STARTED it. A set spans PES packets — it opens on a display PCS and
-    /// closes on the next one (or END for a clear) — so its timestamp and source are the
-    /// opening packet's, never the closing packet's. Same rule the other
+    /// STARTED it. A set spans PES packets — it opens on a PCS and closes on its
+    /// END (or the next PCS, if its END is lost) — so its timestamp and source are
+    /// the opening packet's, never the closing packet's. Same rule the other
     /// buffering parsers get from `PesBuf::front`.
     pending: Option<(super::pesbuf::PesFacts, Vec<u8>)>,
-    /// How many bytes of `pending`'s data [`Self::complete_clear_pts`] has already
+    /// How many bytes of `pending`'s data [`Self::is_complete`] has already
     /// walked and confirmed are complete segments (no END found among them).
-    /// Lets a pending clear set that accumulates many small appended PES
+    /// Lets a pending set that accumulates many small appended PES
     /// resume the segment walk where it left off instead of re-walking from
     /// byte 0 on every PES — that rescan is O(n^2) in the number of appends
-    /// (L026). Always 0 when `pending` doesn't hold a clear set; reset
-    /// whenever `pending` is assigned a fresh set.
-    clear_scan_offset: usize,
+    /// (L026). Reset whenever `pending` is assigned a fresh set.
+    scan_offset: usize,
     /// A gap was seen: discard segments until the next PCS starts a display set.
     skip_to_pcs: bool,
-    /// Test-only: total iterations of the `complete_clear_pts` walk loop,
+    /// Test-only: total iterations of the `is_complete` walk loop,
     /// proving the walk stays O(n) in the number of appends rather than
     /// O(n^2) (L026).
     #[cfg(test)]
@@ -221,25 +223,11 @@ impl PgsParser {
     pub fn new() -> Self {
         Self {
             pending: None,
-            clear_scan_offset: 0,
+            scan_offset: 0,
             skip_to_pcs: false,
             #[cfg(test)]
             scan_steps: 0,
         }
-    }
-
-    /// True when `data` is whole segments ending in END.
-    fn ends_with_end(data: &[u8]) -> bool {
-        let (mut off, mut last) = (0, 0);
-        while data.len() - off >= 3 {
-            let size = 3 + usize::from(u16::from_be_bytes([data[off + 1], data[off + 2]]));
-            if off + size > data.len() {
-                return false;
-            }
-            last = data[off];
-            off += size;
-        }
-        off == data.len() && last == SEGMENT_END
     }
 
     fn is_clear(data: &[u8]) -> bool {
@@ -247,15 +235,13 @@ impl PgsParser {
     }
 
     // Walk segment lengths for END (never search bitmap bytes for 0x80).
-    // Resumes from `clear_scan_offset` rather than rescanning `data` from 0
+    // Resumes from `scan_offset` rather than rescanning `data` from 0
     // every call, which is O(n^2) over many small appends (L026).
-    fn complete_clear_pts(&mut self) -> Option<i64> {
-        let (facts, data) = self.pending.as_ref()?;
-        if !Self::is_clear(data) {
-            return None;
-        }
-        let presentation_ns = facts.presentation_ns();
-        let mut offset = self.clear_scan_offset.min(data.len());
+    fn is_complete(&mut self) -> bool {
+        let Some((_, data)) = self.pending.as_ref() else {
+            return false;
+        };
+        let mut offset = self.scan_offset.min(data.len());
         let mut found_end = false;
         #[cfg(test)]
         let mut steps = 0u64;
@@ -276,19 +262,28 @@ impl PgsParser {
             }
             offset += size;
         }
-        self.clear_scan_offset = offset;
+        self.scan_offset = offset;
         #[cfg(test)]
         {
             self.scan_steps += steps;
         }
-        if found_end { presentation_ns } else { None }
+        found_end
     }
 
-    // One emission path for clear, replacement, malformed input and EOF.
+    // The pending set, complete: a visible one lasts until the next set.
+    fn emit_complete(&mut self) -> Option<Frame> {
+        let mut frame = self.emit_pending(None)?;
+        if !Self::is_clear(&frame.data) {
+            frame.duration_ns = None;
+        }
+        Some(frame)
+    }
+
+    // One emission path for replacement, malformed input and EOF.
     // Missing end times use the existing fallback only for visible sets.
     fn emit_pending(&mut self, end_pts_ns: Option<i64>) -> Option<Frame> {
         let (facts, data) = self.pending.take()?;
-        self.clear_scan_offset = 0;
+        self.scan_offset = 0;
         let start_pts = facts.presentation_ns().unwrap_or(0);
         let computed = end_pts_ns
             .map(|end| end.saturating_sub(start_pts).max(0) as u64)
@@ -358,15 +353,10 @@ impl CodecParser for PgsParser {
                     self.skip_to_pcs = false;
                     // A gap before this PCS cut the held set off from its END;
                     // closing it would emit a malformed display set.
-                    if pes.discontinuity
-                        && !self
-                            .pending
-                            .as_ref()
-                            .is_some_and(|(_, d)| Self::ends_with_end(d))
-                    {
+                    if pes.discontinuity {
                         self.pending = None;
                     }
-                    self.clear_scan_offset = 0;
+                    self.scan_offset = 0;
                     out.extend(self.emit_pending(Some(start)));
                     // The set's facts are THIS packet's — the one that opened
                     // it. `start` is that packet's PTS by construction.
@@ -387,18 +377,10 @@ impl CodecParser for PgsParser {
             // current display set, or non-standard layout. If we have
             // a pending display, append; otherwise emit as-is.
             None => {
-                // A gap: emit a complete held set (the lost PCS would have closed
-                // it), drop a truncated one, and skip orphans up to the next PCS.
+                // A gap: drop a truncated set, and skip orphans up to the next PCS.
                 if pes.discontinuity {
-                    if self
-                        .pending
-                        .as_ref()
-                        .is_some_and(|(_, d)| Self::ends_with_end(d))
-                    {
-                        out.extend(self.emit_pending(None));
-                    }
                     self.pending = None;
-                    self.clear_scan_offset = 0;
+                    self.scan_offset = 0;
                     self.skip_to_pcs = true;
                 }
                 if self.skip_to_pcs {
@@ -435,16 +417,15 @@ impl CodecParser for PgsParser {
         }
 
         // No need to wait for the next (possibly hour-distant) subtitle to
-        // release a completed clear. Its timestamp is the opening PCS's PTS.
-        if let Some(pts) = self.complete_clear_pts() {
-            out.extend(self.emit_pending(Some(pts)));
+        // release a completed set. Its timestamp is the opening PCS's PTS.
+        if self.is_complete() {
+            out.extend(self.emit_complete());
         }
     }
 
     fn flush(&mut self) -> Vec<Frame> {
-        // A display set is only emitted when the next PCS arrives; at EOS there
-        // is no follower, so without this the last subtitle would be silently
-        // dropped. Keep the fallback duration for a display with no known end.
+        // A set whose END never came is only emitted when the next PCS arrives; at
+        // EOS there is no follower, so without this it would be silently dropped.
         self.emit_pending(None).into_iter().collect()
     }
 

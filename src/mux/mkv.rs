@@ -723,9 +723,9 @@ pub struct MkvMuxer<W: Write + Seek> {
     dropped_pre_cluster: u64,
     /// Ticks the timeline origin sits before the first video keyframe.
     origin_lead_ticks: i64,
-    /// Per VobSub track: file offset of an open-ended block's 3-byte
+    /// Per subtitle track: file offset of an open-ended block's 3-byte
     /// BlockDuration value, and that block's timestamp in ticks.
-    vobsub_open_end: TrackMap<(u64, i64)>,
+    subtitle_open_end: TrackMap<(u64, i64)>,
     seek_fixups: Vec<SeekPositionFixup>,
     /// Absolute file offset of the CUES SeekHead entry (a fixed 21-byte Seek
     /// element). When `finish()` writes no Cues element (zero cue points), this
@@ -1067,12 +1067,10 @@ struct InterlacedRewrite {
 // AUs.
 const TIMESTAMP_SCALE_NS: i64 = 100_000;
 
-// BlockDuration for a durationless PGS block (issue #52): a PGS cue ends at the
-// next display set, so a long bound only caps a cue that is already replaced.
-const PGS_FALLBACK_BLOCK_DURATION_NS: i64 = 30_000_000_000;
-
-// A VobSub SPU with no stop command ends at the next SPU on its track (patched
-// in place), or after this cap. 100_000 ticks keeps the field 3 bytes wide.
+// A subtitle block whose end is unknown ends at the next block on its track (patched in
+// place), or after this cap: a PGS display set, and a VobSub SPU with no stop command.
+// Both values keep the field 3 bytes wide.
+const PGS_OPEN_END_TICKS: u64 = 300_000;
 const VOBSUB_OPEN_END_TICKS: u64 = 100_000;
 
 // VobSub SP_DCSQ delays count 1024 ticks of the 90 kHz clock.
@@ -1735,7 +1733,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
             frame_count: 0,
             dropped_pre_cluster: 0,
             origin_lead_ticks: 0,
-            vobsub_open_end: TrackMap::new(),
+            subtitle_open_end: TrackMap::new(),
             seek_fixups,
             cues_seek_entry_pos,
             info_offset,
@@ -2201,7 +2199,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         let duration_ticks = duration_ns.map(ns_to_ticks);
         // Defense in depth (issue #52): a SUBTITLE block must never be a bare
         // SimpleBlock (no DefaultDuration => unbounded cue, ffmpeg "Timestamps are
-        // unset"). Substitute a minimum fallback so it takes the BlockGroup arm.
+        // unset"). An unknown end gets a cap, patched when the next block shows it.
         let is_subtitle = self
             .track_is_subtitle
             .get(track_idx)
@@ -2212,25 +2210,24 @@ impl<W: Write + Seek> MkvMuxer<W> {
             .get(track_idx)
             .copied()
             .unwrap_or(false);
-        if is_vobsub && let Some((pos, start)) = self.vobsub_open_end.remove(&track_idx) {
-            let ticks = ((pts_ticks - start).max(1) as u64).min(VOBSUB_OPEN_END_TICKS);
+        let open_end_ticks = if is_vobsub {
+            VOBSUB_OPEN_END_TICKS
+        } else {
+            PGS_OPEN_END_TICKS
+        };
+        if is_subtitle && let Some((pos, start)) = self.subtitle_open_end.remove(&track_idx) {
+            let ticks = ((pts_ticks - start).max(1) as u64).min(open_end_ticks);
             self.patch_u24(pos, ticks)?;
         }
-        let mut vobsub_open = false;
         let duration_ticks = match duration_ticks {
             Some(dt) => Some(dt),
-            None if is_vobsub => match vobsub_display_ns(data).filter(|&ns| ns > 0) {
-                Some(ns) => Some(ns_to_ticks(ns)),
-                None => {
-                    vobsub_open = true;
-                    Some(VOBSUB_OPEN_END_TICKS)
-                }
-            },
-            None if is_subtitle => {
-                Some((PGS_FALLBACK_BLOCK_DURATION_NS / TIMESTAMP_SCALE_NS) as u64)
-            }
+            None if is_vobsub => vobsub_display_ns(data)
+                .filter(|&ns| ns > 0)
+                .map(ns_to_ticks),
             None => None,
         };
+        let open_end = is_subtitle && duration_ticks.is_none();
+        let duration_ticks = duration_ticks.or(open_end.then_some(open_end_ticks));
         // A BlockAdditional with BlockAddID=2 conforms only when the track declared
         // the matching mvcC mapping; if not (dependent-view params never captured
         // before the header was written), drop it and emit a plain block instead.
@@ -2276,8 +2273,8 @@ impl<W: Write + Seek> MkvMuxer<W> {
             self.write_simple_block(track_idx + 1, relative_ts, keyframe, data)?;
         }
         // BlockDuration is the group's last element: its 3 value bytes end the write.
-        if vobsub_open {
-            self.vobsub_open_end
+        if open_end {
+            self.subtitle_open_end
                 .insert(track_idx, (self.pos - 3, pts_ticks));
         }
         // Recorded per track (not a single global slot) so a later non-keyframe

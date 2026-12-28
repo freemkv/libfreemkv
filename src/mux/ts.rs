@@ -69,6 +69,11 @@ struct PesAssembler {
     /// Payload bytes since the PUSI while the PES header (fixed part or PTS/DTS) is still
     /// incomplete: h222 lets it span packets. Empty otherwise.
     head: Vec<u8>,
+    /// Pass a PES on as soon as it has the length it declares, not when the next one starts
+    /// ([`TsDemuxer::complete_by_length`]).
+    by_length: bool,
+    /// ES bytes the open PES declares; 0 = unbounded, or not `by_length`.
+    declared_len: usize,
     /// 4-bit continuity_counter of the last payload-bearing TS packet seen
     /// on this PID. A non-PUSI continuation whose CC is not `(prev + 1) & 0xf`
     /// — or whose adaptation field flags a discontinuity — means one or more
@@ -125,6 +130,8 @@ impl PesAssembler {
             active: false,
             header_remaining: 0,
             head: Vec::new(),
+            by_length: false,
+            declared_len: 0,
             last_cc: None,
             last_pusi: false,
             last_payload: LastPayload::None,
@@ -162,6 +169,7 @@ impl PesAssembler {
         self.dts = dts;
         self.active = true;
         self.pes_source = source;
+        self.declared_len = 0;
         completed
     }
 
@@ -222,6 +230,11 @@ impl PesAssembler {
         if header_len == 0 {
             self.drop_partial();
         } else {
+            if self.by_length {
+                // PES_packet_length counts from the byte after it (offset 6).
+                let len = usize::from(u16::from_be_bytes([head[4], head[5]]));
+                self.declared_len = (len + 6).saturating_sub(header_len);
+            }
             self.pts = pts;
             self.dts = dts;
             if header_len < head.len() {
@@ -232,6 +245,15 @@ impl PesAssembler {
         }
         self.head = head;
         self.head.clear();
+    }
+
+    // The open PES once it holds exactly the bytes it declares. It stays open without a
+    // timestamp, so bytes past a wrong length still follow with the next one.
+    fn take_complete(&mut self) -> Option<PesPacket> {
+        if self.declared_len == 0 || self.buffer.len() != self.declared_len {
+            return None;
+        }
+        self.start(None, None, self.pes_source)
     }
 
     /// Flush remaining data as a PES packet.
@@ -340,6 +362,14 @@ impl TsDemuxer {
             feed_base: 0,
             has_base: false,
             sync_lost_logged: false,
+        }
+    }
+
+    /// Pass each PES of `pid` on with its last packet when it declares its length. For a
+    /// sparse stream (subtitles): the next PES may be minutes away.
+    pub(crate) fn complete_by_length(&mut self, pid: u16) {
+        for a in self.assemblers.iter_mut().filter(|a| a.pid == pid) {
+            a.by_length = true;
         }
     }
 
@@ -629,6 +659,7 @@ impl TsDemuxer {
                 asm.push(payload);
             }
         }
+        completed.extend(asm.take_complete());
     }
 
     /// Flush all assemblers, returning any remaining PES packets.
