@@ -400,3 +400,89 @@ fn read_first_ends_at_once_on_a_stop_or_a_dead_source() {
         assert_eq!(tried, 1);
     }
 }
+
+// An HD DVD with the Title Key Files `vtkf` and the playlists `vplst`, in directory order.
+fn hddvd_unit_key_paths(vtkf: &[&str], vplst: &[&str]) -> Vec<String> {
+    use crate::udf::fixture::*;
+    let files = |names: &[&str], icb: u32, data: u32| -> Vec<_> {
+        (0u32..)
+            .zip(names)
+            .map(|(i, n)| file(n, icb + i, data + i * 10, 2048, true))
+            .collect()
+    };
+    let dir = |name: &str, lba: u32, files| DirSpec {
+        name: name.to_string(),
+        icb_lba: lba,
+        dir_data_lba: lba + 1,
+        files,
+        subdirs: vec![],
+    };
+    let mut aacs = vec![file("MKBROM.AACS", 100, 5000, 4096, true)];
+    aacs.extend(files(vtkf, 101, 5100));
+    let mut disc = MemDisc::new();
+    let root = DirSpec {
+        name: String::new(),
+        icb_lba: 10,
+        dir_data_lba: 11,
+        files: Vec::new(),
+        subdirs: vec![
+            dir("AACS", 20, aacs),
+            dir("ADV_OBJ", 30, files(vplst, 120, 6000)),
+        ],
+    };
+    build_udf_skeleton(&mut disc, 10);
+    lay_dir(&mut disc, &root);
+    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    super::role_paths(&udf, super::AacsRole::UnitKey).split_off(3)
+}
+
+// `[HD]` §3.4: "There is a name convention: VPLST%%%.XPL shall be accompanied by
+// VTKF%%%.AACS". The titles come from the first playlist listed, so its keys come first.
+#[test]
+fn the_title_key_file_of_the_playlist_in_use_is_tried_first() {
+    let two = ["VTKF100.AACS", "VTKF090.AACS"];
+    let (p090, p100) = ("/AACS/VTKF090.AACS", "/AACS/VTKF100.AACS");
+    let cases: [(&[&str], [&str; 2]); 6] = [
+        (&["VPLST100.XPL"], [p100, p090]),
+        (&["vplst100.xpl", "VPLST090.XPL"], [p100, p090]),
+        (&["VPLST090.XPL", "VPLST100.XPL"], [p090, p100]),
+        // No playlist, or none with a file of its number: sorted by name, as ever.
+        (&[], [p090, p100]),
+        (&["VPLST000.XPL"], [p090, p100]),
+        (&["VPLST.XPL"], [p090, p100]),
+    ];
+    for (vplst, want) in cases {
+        assert_eq!(hddvd_unit_key_paths(&two, vplst), want, "{vplst:?}");
+    }
+    // One file is used whatever the playlist is called.
+    assert_eq!(
+        hddvd_unit_key_paths(&["VTKF000.AACS"], &["VPLST100.XPL"]),
+        ["/AACS/VTKF000.AACS"]
+    );
+}
+
+// The backup directory holds a copy of the content certificate too, tried after both primaries.
+#[test]
+fn the_content_certificate_falls_back_to_its_duplicate() {
+    use crate::udf::fixture::*;
+    let mut disc = MemDisc::new();
+    let root = DirSpec {
+        name: String::new(),
+        icb_lba: 10,
+        dir_data_lba: 11,
+        files: Vec::new(),
+        subdirs: vec![],
+    };
+    build_udf_skeleton(&mut disc, 10);
+    lay_dir(&mut disc, &root);
+    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    assert_eq!(
+        super::role_paths(&udf, super::AacsRole::ContentCert),
+        [
+            "/AACS/Content000.cer",
+            "/AACS/Content001.cer",
+            "/AACS/DUPLICATE/Content000.cer",
+            "/AACS/DUPLICATE/Content001.cer",
+        ]
+    );
+}

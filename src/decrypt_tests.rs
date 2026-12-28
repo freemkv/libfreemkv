@@ -1809,3 +1809,132 @@ fn only_a_forensic_map_keeps_verify_tallies() {
         assert!(map.forensic, "{phase:?}");
     }
 }
+
+// One EVOBU of four packs: an NV_PCK, then three audio packs encrypted under its CPI.
+fn hd_evobu(ch: u32, kt: &[u8; 16]) -> Vec<u8> {
+    use crate::aacs::hddvd::encrypt_pack;
+    use crate::aacs::hddvd::tests::{audio_pack, cpi, nav_pack};
+    let c = cpi(2, ch);
+    let mut v = nav_pack(&c);
+    for seed in [3, 5, 7] {
+        let mut p = audio_pack(seed);
+        encrypt_pack(&mut p, kt, &c);
+        v.extend(p);
+    }
+    v
+}
+
+// A zero-filled hole may have held an NV_PCK: until the next one, a pack the CPI in force does
+// not open is blanked and counted. A small hole inside an EVOBU costs only itself.
+#[test]
+fn hddvd_packs_after_a_hole_are_checked_against_the_cpi_before_it() {
+    use crate::aacs::hddvd::tests::audio_pack;
+    let kt = [0x61; 16];
+    let map = AacsKeyMap::from_ranges(vec![(0, 100, 0)]);
+    let keys = hd_keys(&[(2, kt)]);
+    let enc = [hd_evobu(7, &kt), hd_evobu(8, &kt), hd_evobu(9, &kt)].concat();
+
+    // The hole takes the last pack of the first EVOBU and the NV_PCK of the second.
+    let mut buf = enc.clone();
+    buf[3 * 2048..5 * 2048].fill(0);
+    let r = decrypt_hddvd_packs(&mut buf, &keys, 0, &map, None, None).unwrap();
+    assert_eq!(r.blanked, 3, "the second EVOBU's packs");
+    assert!(buf[3 * 2048..8 * 2048].iter().all(|&b| b == 0));
+    assert!(buf[2048..2 * 2048] == audio_pack(3)[..], "before the hole");
+    assert!(
+        buf[9 * 2048..10 * 2048] == audio_pack(3)[..],
+        "after an NV_PCK"
+    );
+
+    let mut buf = enc;
+    buf[2 * 2048..3 * 2048].fill(0);
+    let r = decrypt_hddvd_packs(&mut buf, &keys, 0, &map, None, None).unwrap();
+    assert_eq!(r.blanked, 0);
+    assert!(buf[3 * 2048..4 * 2048] == audio_pack(7)[..]);
+}
+
+// An HL_PCK carries no scrambling flag. With no CPI known it is taken for encrypted only when a
+// scrambled pack shows its EVOBU is: "every HL_PCK on an AACS Disc is encrypted" (`[HD]`
+// §4.3.2) unless KEY_VF is 00, and then no pack of the EVOBU is.
+#[test]
+fn an_hl_pck_without_a_cpi_is_blanked_only_in_an_encrypted_evobu() {
+    use crate::aacs::hddvd::encrypt_pack;
+    use crate::aacs::hddvd::tests::{cpi, hl_pack};
+    let kt = [0x61; 16];
+    let map = AacsKeyMap::from_ranges(vec![(0, 100, 0)]);
+    let keys = hd_keys(&[(2, kt)]);
+    let mut hl = hl_pack();
+    encrypt_pack(&mut hl, &kt, &cpi(2, 6));
+    let scrambled = hd_evobu(6, &kt)[2048..2 * 2048].to_vec();
+    let mut buf = [hl.clone(), scrambled, hl, hd_evobu(7, &kt)].concat();
+    let r = decrypt_hddvd_packs(&mut buf, &keys, 0, &map, None, None).unwrap();
+    assert_eq!(r.blanked, 3);
+    assert!(buf[..3 * 2048].iter().all(|&b| b == 0));
+
+    // Nothing says this one is encrypted: it is kept, whatever the EVOBU after it is.
+    let mut buf = [hl_pack(), hd_evobu(7, &kt)].concat();
+    let r = decrypt_hddvd_packs(&mut buf, &keys, 0, &map, None, None).unwrap();
+    assert_eq!(r.blanked, 0);
+    assert!(buf[..2048] == hl_pack()[..]);
+}
+
+type PhasedRange = (u32, u32, usize, Phase);
+
+// The rule `from_ranges_phased` must keep, written out plainly: each stretch between two
+// bounds goes to the last range, in start order, that covers it.
+fn ranges_by_full_scan(mut ranges: Vec<PhasedRange>) -> (Vec<PhasedRange>, Vec<u32>) {
+    ranges.sort_by_key(|r| r.0);
+    let mut bounds: Vec<u32> = ranges.iter().flat_map(|r| [r.0, r.1]).collect();
+    bounds.sort_unstable();
+    bounds.dedup();
+    let (mut out, mut anchors): (Vec<PhasedRange>, Vec<u32>) = Default::default();
+    let mut last = None;
+    for w in bounds.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let covers = |r: &PhasedRange| r.0 <= a && b <= r.1 && r.0 < r.1;
+        let Some(win) = ranges.iter().rposition(covers) else {
+            continue;
+        };
+        if last == Some(win)
+            && let Some(prev) = out.last_mut()
+            && prev.1 == a
+        {
+            prev.1 = b;
+            continue;
+        }
+        let r = ranges[win];
+        out.push((a, b, r.2, r.3));
+        anchors.push(r.0);
+        last = Some(win);
+    }
+    (out, anchors)
+}
+
+// Overlapping, nested, touching, equal, empty and inverted ranges in any order.
+#[test]
+fn a_phased_map_gives_each_stretch_to_the_last_starting_range() {
+    let mut x = 0x9E37_79B9u32;
+    let mut next = |below: u32| {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        x % below
+    };
+    for case in 0..4000u32 {
+        let span = if case % 2 == 0 { 10 } else { 60 };
+        let ranges: Vec<PhasedRange> = (0..next(12) as usize)
+            .map(|i| {
+                let start = next(span);
+                let end = match next(8) {
+                    0 => next(span),
+                    _ => start + next(span / 2),
+                };
+                (start, end, i, [Phase::All, Phase::Even, Phase::Odd][i % 3])
+            })
+            .collect();
+        let (want, anchors) = ranges_by_full_scan(ranges.clone());
+        let map = AacsKeyMap::from_ranges_phased(ranges.clone());
+        assert_eq!(map.ranges(), &want[..], "{ranges:?}");
+        assert_eq!(map.anchors, anchors, "{ranges:?}");
+    }
+}

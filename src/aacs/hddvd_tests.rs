@@ -73,7 +73,8 @@ pub(crate) fn video_pack(seed: u8) -> Vec<u8> {
     v
 }
 
-fn hl_pack() -> Vec<u8> {
+/// An HL_PCK: no scrambling flag, whatever its EVOBU.
+pub(crate) fn hl_pack() -> Vec<u8> {
     let mut v = pack_header();
     v.extend_from_slice(&[0, 0, 1, PRIVATE_STREAM_2, 0x07, 0xEC, HLI_SUB_STREAM_ID]);
     v.resize(PACK_LEN, 0x5A);

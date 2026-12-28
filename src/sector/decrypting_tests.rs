@@ -1019,3 +1019,224 @@ fn a_wrong_fmts_key_still_stops_e7013() {
         Err(crate::error::Error::DecryptFailed)
     ));
 }
+
+// ── HD DVD: the CPI in force where a read starts (`[HD]` §4.3) ──
+
+type HdFault = Box<dyn Fn(u32, u16, usize) -> Option<crate::error::Error> + Send>;
+
+// An HD DVD clip at LBA 0. `fault` judges each read by its range and how many came before it.
+struct HdSource {
+    data: Vec<u8>,
+    fault: HdFault,
+    reads: Vec<(u32, u16)>,
+}
+
+impl SectorSource for HdSource {
+    fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], _: bool) -> Result<usize> {
+        let before = self.reads.len();
+        self.reads.push((lba, count));
+        if let Some(e) = (self.fault)(lba, count, before) {
+            return Err(e);
+        }
+        let (at, n) = (lba as usize * 2048, count as usize * 2048);
+        buf[..n].copy_from_slice(&self.data[at..at + n]);
+        Ok(n)
+    }
+}
+
+const HD_KT: [u8; 16] = [0x61; 16];
+
+// `n` packs, clear and encrypted under Title Key 1: an NV_PCK at each of `navs`, every one
+// with its own CPI, and audio packs, whose payload can be checked, after the first of them.
+fn hd_clip(n: usize, navs: &[usize]) -> (Vec<u8>, Vec<u8>) {
+    use crate::aacs::hddvd::encrypt_pack;
+    use crate::aacs::hddvd::tests::{audio_pack, cpi, nav_pack};
+    let (mut plain, mut enc) = (Vec::new(), Vec::new());
+    let mut cur = cpi(1, 0);
+    for i in 0..n {
+        if navs.contains(&i) {
+            cur = cpi(1, i as u32 + 1);
+            plain.extend(nav_pack(&cur));
+            enc.extend(nav_pack(&cur));
+            continue;
+        }
+        let mut pack = audio_pack(i as u8 | 1);
+        plain.extend_from_slice(&pack);
+        encrypt_pack(&mut pack, &HD_KT, &cur);
+        enc.extend(pack);
+    }
+    (plain, enc)
+}
+
+fn hd_reader(data: Vec<u8>, fault: HdFault) -> DecryptingSectorSource<HdSource> {
+    let keys = DecryptKeys::Aacs {
+        unit_keys: vec![(1, HD_KT)],
+        format: crate::disc::ContentFormat::MpegPs,
+    };
+    let map = crate::decrypt::AacsKeyMap::from_ranges(vec![(0, u32::MAX, 0)]);
+    let src = HdSource {
+        data,
+        fault,
+        reads: Vec::new(),
+    };
+    DecryptingSectorSource::new(src, Keying::ring(keys, Arc::new(map), None))
+}
+
+fn no_fault() -> HdFault {
+    Box::new(|_, _, _| None)
+}
+
+fn covers(lba: u32, n: u16, at: u32) -> bool {
+    (lba..lba + u32::from(n)).contains(&at)
+}
+
+fn bad_sector(lba: u32) -> crate::error::Error {
+    crate::error::Error::DiscRead {
+        sector: u64::from(lba),
+        status: None,
+        sense: None,
+    }
+}
+
+fn bus_fault() -> crate::error::Error {
+    crate::error::Error::ScsiError {
+        opcode: 0x28,
+        status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+        sense: None,
+    }
+}
+
+// `n` sectors at `lba`, which may start anywhere: the unit grid is the read's own.
+fn hd_read(dec: &mut DecryptingSectorSource<HdSource>, lba: u32, n: u16) -> Result<Vec<u8>> {
+    let mut buf = vec![0u8; usize::from(n) * 2048];
+    dec.set_unit_base(lba);
+    dec.read_sectors(lba, n, &mut buf, false)?;
+    Ok(buf)
+}
+
+fn packs(data: &[u8], from: usize, n: usize) -> &[u8] {
+    &data[from * 2048..(from + n) * 2048]
+}
+
+// A read of clear packs alone does not look for the CPI, so it knows none: the read that
+// continues it must look back, not take "unknown" for the CPI in force.
+#[test]
+fn an_unknown_hd_cpi_is_not_carried_to_the_next_read() {
+    let (plain, mut enc) = hd_clip(9, &[0]);
+    enc[5 * 2048..6 * 2048].copy_from_slice(packs(&plain, 5, 1));
+    let mut dec = hd_reader(enc, no_fault());
+    assert!(hd_read(&mut dec, 5, 1).unwrap() == packs(&plain, 5, 1));
+    assert!(hd_read(&mut dec, 6, 3).unwrap() == packs(&plain, 6, 3));
+    assert_eq!(dec.blanked_units(), 0);
+}
+
+// What the last NV_PCK said is carried, a CPI or none at all: no read is spent looking back.
+#[test]
+fn a_known_hd_cpi_is_carried_without_a_look_back() {
+    let (plain, enc) = hd_clip(12, &[0]);
+    let mut dec = hd_reader(enc.clone(), no_fault());
+    assert!(hd_read(&mut dec, 0, 4).unwrap() == packs(&plain, 0, 4));
+    assert!(hd_read(&mut dec, 4, 4).unwrap() == packs(&plain, 4, 4));
+    assert_eq!(dec.inner().reads, [(0, 4), (4, 4)]);
+
+    // An NV_PCK whose GCI packet (at byte 41) is too short for a CPI.
+    let mut short = enc;
+    short[45..47].copy_from_slice(&[0, 8]);
+    let mut dec = hd_reader(short, no_fault());
+    hd_read(&mut dec, 0, 4).unwrap();
+    hd_read(&mut dec, 4, 4).unwrap();
+    assert_eq!(dec.inner().reads, [(0, 4), (4, 4)]);
+    assert_eq!(dec.blanked_units(), 7, "encrypted packs without a CPI");
+}
+
+// The look-back goes on past its first 64-sector step, and stops at the first NV_PCK it finds.
+#[test]
+fn the_hd_look_back_goes_past_its_first_step() {
+    let (plain, enc) = hd_clip(203, &[0]);
+    let mut dec = hd_reader(enc, no_fault());
+    assert!(hd_read(&mut dec, 200, 3).unwrap() == packs(&plain, 200, 3));
+    assert_eq!(
+        dec.inner().reads,
+        [(200, 3), (136, 64), (72, 64), (8, 64), (0, 8)]
+    );
+    assert_eq!(dec.blanked_units(), 0);
+
+    let (plain, enc) = hd_clip(203, &[0, 190]);
+    let mut dec = hd_reader(enc, no_fault());
+    assert!(hd_read(&mut dec, 200, 3).unwrap() == packs(&plain, 200, 3));
+    assert_eq!(dec.inner().reads, [(200, 3), (136, 64)]);
+}
+
+// A bad sector before the NV_PCK does not hide it; one after it does, and costs few reads.
+#[test]
+fn a_bad_sector_does_not_hide_a_nearer_nv_pck() {
+    let (plain, enc) = hd_clip(103, &[0, 90]);
+    let at = |bad: u32| -> HdFault {
+        Box::new(move |lba, n, _| covers(lba, n, bad).then(|| bad_sector(bad)))
+    };
+    let mut dec = hd_reader(enc.clone(), at(60));
+    assert!(hd_read(&mut dec, 100, 3).unwrap() == packs(&plain, 100, 3));
+    assert_eq!(dec.blanked_units(), 0);
+
+    let mut dec = hd_reader(enc, at(99));
+    let got = hd_read(&mut dec, 100, 3).expect("damage never fails the read");
+    assert!(got.iter().all(|&b| b == 0));
+    assert_eq!(dec.blanked_units(), 3);
+    assert!(dec.inner().reads.len() <= 3, "{:?}", dec.inner().reads);
+}
+
+// A Stop or a dead source during the look-back ends the read; it is not damage.
+#[test]
+fn a_stop_or_a_dead_source_in_the_hd_look_back_ends_the_read() {
+    let (_, enc) = hd_clip(103, &[0]);
+    let ends: [fn() -> crate::error::Error; 3] = [
+        || crate::error::Error::Halted,
+        || crate::error::Error::SourceTerminated,
+        bus_fault,
+    ];
+    for end in ends {
+        let mut dec = hd_reader(
+            enc.clone(),
+            Box::new(move |_, _, before| (before > 0).then(end)),
+        );
+        let r = hd_read(&mut dec, 100, 3);
+        assert_eq!(r.map_err(|e| e.code()), Err(end().code()));
+        assert_eq!(dec.blanked_units(), 0, "nothing is counted as damage");
+    }
+}
+
+// A sector that hangs the drive fails like a dead bus, but the drive still reads elsewhere:
+// it is damage, and the read goes on.
+#[test]
+fn a_hanging_sector_in_the_hd_look_back_is_damage() {
+    let (plain, enc) = hd_clip(103, &[0, 90]);
+    let mut dec = hd_reader(
+        enc,
+        Box::new(|lba, n, _| covers(lba, n, 60).then(bus_fault)),
+    );
+    assert!(hd_read(&mut dec, 100, 3).unwrap() == packs(&plain, 100, 3));
+}
+
+// A zero-filled hole may have held an NV_PCK. The packs after it, in the next read or in one
+// that looks back across it, are blanked and counted when the older CPI does not open them.
+#[test]
+fn an_hd_cpi_from_before_a_hole_is_checked_in_a_later_read() {
+    let (plain, mut enc) = hd_clip(18, &[0, 10, 15]);
+    enc[8 * 2048..12 * 2048].fill(0);
+    let mut carried = hd_reader(enc.clone(), no_fault());
+    hd_read(&mut carried, 0, 12).unwrap();
+    let mut looked_back = hd_reader(enc, no_fault());
+    for (how, dec) in [("carried", &mut carried), ("looked back", &mut looked_back)] {
+        let got = hd_read(dec, 12, 6).unwrap();
+        assert!(packs(&got, 0, 3).iter().all(|&b| b == 0), "{how}");
+        assert!(packs(&got, 3, 3) == packs(&plain, 15, 3), "{how}");
+        assert_eq!(dec.blanked_units(), 3, "{how}");
+    }
+
+    // A hole that held no NV_PCK costs only itself.
+    let (plain, mut enc) = hd_clip(18, &[0]);
+    enc[8 * 2048..12 * 2048].fill(0);
+    let mut dec = hd_reader(enc, no_fault());
+    assert!(hd_read(&mut dec, 12, 6).unwrap() == packs(&plain, 12, 6));
+    assert_eq!(dec.blanked_units(), 0);
+}
