@@ -3354,6 +3354,24 @@ struct DeadBus {
     dead: (u32, u32),
     from: u16,
     capacity: u32,
+    /// The drive only hangs on `dead`, and answers everywhere else.
+    hangs: bool,
+    /// Its bus died: nothing reads any more.
+    gone: bool,
+}
+
+impl DeadBus {
+    /// A drive that is gone at its first read of `dead`.
+    fn drive(fx: &Fx, dead: (u32, u32)) -> Self {
+        DeadBus {
+            inner: MemSource::new(fx.img.image.clone()),
+            dead,
+            from: 1,
+            capacity: 0,
+            hangs: false,
+            gone: false,
+        }
+    }
 }
 
 impl SectorSource for DeadBus {
@@ -3362,7 +3380,9 @@ impl SectorSource for DeadBus {
     }
     fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], r: bool) -> Result<usize> {
         let end = lba + u32::from(count);
-        if count >= self.from && self.dead.0 < end && lba < self.dead.1 {
+        if self.gone || (count >= self.from && self.dead.0 < end && lba < self.dead.1) {
+            // An image file's bad range is only that.
+            self.gone = self.capacity == 0 && !self.hangs;
             return Err(Error::IoError {
                 source: std::io::Error::from_raw_os_error(5),
             });
@@ -3389,10 +3409,9 @@ fn a_dead_bus_ends_an_hddvd_acquisition_with_the_drive_error() {
     for from in [1u16, 4] {
         for capacity in [0, fx.disc.capacity_sectors] {
             let mut src = DeadBus {
-                inner: MemSource::new(fx.img.image.clone()),
-                dead: (start, start + sectors),
                 from,
                 capacity,
+                ..DeadBus::drive(&fx, (start, start + sectors))
             };
             let calls = Calls::default();
             let r = resolve_with(

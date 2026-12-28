@@ -556,3 +556,165 @@ fn the_forensic_set_ends_at_the_last_index_the_table_names() {
     assert_eq!(set.status().forensic, ForensicState::Resolved);
     assert_eq!(set.0.fmts_keys, [F1, F2]);
 }
+
+// ── What a review of the above found ────────────────────────────────────────
+
+/// A key under a number none of the packs read names was never checked: it does not stand in the
+/// way of the next source's key for that number, and the content it would garble is decrypted.
+#[test]
+fn hddvd_an_unchecked_wrong_key_never_displaces_the_right_one() {
+    // Title Key 1 is named only in the smallest file, past the last proof window.
+    let mut evobs = vec![(2u16, K2, 60usize); 13];
+    evobs.push((1, K1, 30));
+    let lists: Vec<[usize; 1]> = (0..evobs.len()).map(|i| [i]).collect();
+    let titles: Vec<&[usize]> = lists.iter().map(|t| &t[..]).collect();
+    let fx = hddvd_fx(&evobs, &titles);
+    let calls = Calls::default();
+    let specs = [
+        Spec::keydb(&[WRONG], &calls),
+        hddvd_online(&[K1, K2], &calls),
+    ];
+    let set = resolve(&fx, KeyScope::WholeDisc, &specs).expect("the online source holds both");
+    let mut r = set.title_reader(&fx.disc, 13, fx.source()).unwrap();
+    assert_eq!(
+        read(&mut r, &fx, 13, 0, 10).unwrap(),
+        fx.plain(fx.file(13).0, 10)
+    );
+}
+
+/// A short title beside the main one may hold too little ciphertext to ask with: the main
+/// title's units are sent, as the source answers for the disc.
+#[test]
+fn hddvd_a_short_title_asks_with_the_main_titles_units() {
+    let fx = hddvd_fx(&[(1, K1, 270), (2, K2, 15)], &[&[0], &[1]]);
+    let calls = Calls::default();
+    resolve(&fx, titles(&[1]), &[hddvd_online(&[K1, K2], &calls)]).unwrap();
+    let online = calls.of("online");
+    assert_eq!(online.len(), 1);
+    assert!(
+        online[0].samples >= MIN_SAMPLE_UNITS,
+        "{} samples",
+        online[0].samples
+    );
+}
+
+/// A file the held key opens in one unit, with one garbled and the rest unreadable, may still be
+/// copied: the reader decides unit by unit.
+#[test]
+fn a_badly_damaged_copy_with_a_key_that_opens_is_not_refused() {
+    let mut fx = fixture(&[stream(1, 10, Some(K1))], 1, &[&[0]]);
+    garble_keeping_sync(&mut fx, 0, 1);
+    let mut src = fx.source();
+    src.kill(fx.unit(0, 2), fx.unit(0, 10));
+    let calls = Calls::default();
+    let specs = [Spec::keydb(&[K1], &calls)];
+    resolve_from(&fx, &mut src, KeyScope::WholeDisc, &specs).expect("K1 opens a unit");
+}
+
+/// An answer that repeats a key already held is no answer for the file it was asked for: such a
+/// source is not asked again for each file.
+#[test]
+fn a_source_repeating_a_held_key_is_not_asked_for_every_file() {
+    let mut files = vec![stream(1, 10, Some(K1))];
+    files.extend((2..8).map(|n| stream(n, 10, Some(K2))));
+    let lists: Vec<[usize; 1]> = (0..files.len()).map(|i| [i]).collect();
+    let titles: Vec<&[usize]> = lists.iter().map(|t| &t[..]).collect();
+    for declared in [0, 7] {
+        let fx = fixture(&files, declared, &titles);
+        let calls = Calls::default();
+        let online = Spec {
+            answer: Answer::All,
+            ..Spec::online(&[K1], &calls)
+        };
+        let set = resolve(&fx, KeyScope::WholeDisc, &[online]).expect("K1 opens a file");
+        assert_eq!(set.status().keyed, 1, "{declared} declared");
+        assert!(
+            calls.len() <= 3,
+            "{declared} declared: {} requests",
+            calls.len()
+        );
+    }
+}
+
+/// A source without the forensic set is asked a few times for each phase, not once for every
+/// segment that could anchor it.
+#[test]
+fn a_source_without_the_forensic_set_is_asked_a_few_times() {
+    use crate::aacs::segment::Segment;
+    const SEGMENTS: u32 = 16;
+    const PACKETS: u32 = 16 * 32;
+    let segments = (0..SEGMENTS)
+        .map(|i| Segment {
+            index: 1,
+            start_spn: i * PACKETS,
+            end_spn: (i + 1) * PACKETS - 1,
+        })
+        .collect();
+    let sectors = SEGMENTS * 48;
+    let layout = crate::keys::fmts::Layout {
+        segments,
+        clip: vec![Extent {
+            start_lba: 0,
+            sector_count: sectors,
+        }],
+        ranges: Vec::new(),
+        unresolved: false,
+    };
+    let mut src = MemSource::new(vec![0u8; sectors as usize * 2048]);
+    let mut asked = 0;
+    let r = crate::keys::fmts::anchor(&mut src, &layout, None, &mut |_| {
+        asked += 1;
+        Ok(None)
+    });
+    assert!(matches!(r, Ok(crate::keys::fmts::Anchor::Missing(None))));
+    assert_eq!(asked, 4, "two segments, both phases");
+}
+
+/// A drive lost while the main title is sampled is the drive's error, not a missing key.
+#[test]
+fn a_drive_lost_while_sampling_the_main_title_is_a_drive_error() {
+    let fx = two_units();
+    let (start, sectors) = fx.file(0);
+    // Single units still read: the bus dies at the first larger read, the main title's.
+    let mut src = DeadBus {
+        from: 4,
+        ..DeadBus::drive(&fx, (start, start + sectors))
+    };
+    let calls = Calls::default();
+    let r = resolve_from(&fx, &mut src, titles(&[0]), &[Spec::keydb(&[], &calls)]);
+    assert!(matches!(r, Err(Error::IoError { .. })), "{r:?}");
+}
+
+/// One sector that hangs the drive is damage while the drive answers elsewhere: the forensic
+/// anchor goes on with the next units.
+#[test]
+fn a_hanging_sector_in_a_forensic_segment_does_not_end_the_acquisition() {
+    let fx = fmts_fixture();
+    let bad = fx.unit(1, 0);
+    let mut src = DeadBus {
+        hangs: true,
+        ..DeadBus::drive(&fx, (bad, bad + 1))
+    };
+    let calls = Calls::default();
+    let specs = [Spec::keydb(&[K1, K2], &calls), fmts_online(&calls)];
+    let set = resolve_from(&fx, &mut src, titles(&[2]), &specs).expect("one bad sector");
+    assert_eq!(set.status().forensic, ForensicState::Resolved);
+}
+
+/// An image copy whose first unit of an unproven file opened under another file's key still
+/// decrypts the units its own held key opens.
+#[test]
+fn an_image_tries_every_held_key_after_a_stray_first_unit() {
+    let (fx, set, src) = lazy_b_damaged(&[K1, K2], |fx| fx.reencrypt(1, 0, &K1));
+    let (b, n) = fx.file(1);
+    // No neighbour reads, so the stray unit proves K1 for now.
+    src.kill(fx.unit(1, 1), b + n);
+    let mut w = set.whole_disc_reader(&fx.disc, src.clone(), None).unwrap();
+    read(&mut w, &fx, 1, 0, 1).unwrap();
+    src.heal();
+    assert_eq!(
+        read(&mut w, &fx, 1, 1, 9).unwrap(),
+        fx.plain(fx.unit(1, 1), 9)
+    );
+    assert_eq!(w.blanked_units(), 0);
+}
