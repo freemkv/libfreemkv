@@ -3517,11 +3517,16 @@ fn ps_clip_keyed(sectors: usize, ptr: u16) -> Vec<u8> {
 // Encrypt file `f` (an HD DVD clip) per pack under Title Key `key` (`[HD]` §4.3.2), each pack
 // under the CPI of the NV_PCK before it; the plain copy keeps the clear packs.
 fn encrypt_ps(img: &mut EncryptedBdImage, f: usize, key: &[u8; 16]) {
-    use crate::aacs::hddvd::{PackKind, classify, encrypt_pack};
     let (start, sectors) = img.files[f];
+    encrypt_packs(img, start..start + sectors, key);
+}
+
+// `encrypt_ps` for a clip whose packs lie at `lbas`, in this order.
+fn encrypt_packs(img: &mut EncryptedBdImage, lbas: impl IntoIterator<Item = u32>, key: &[u8; 16]) {
+    use crate::aacs::hddvd::{PackKind, classify, encrypt_pack};
     let mut cpi = None;
-    for s in 0..sectors as usize {
-        let at = (start as usize + s) * 2048;
+    for lba in lbas {
+        let at = lba as usize * 2048;
         let pack = &mut img.image[at..at + 2048];
         match classify(pack) {
             PackKind::Nav(c) => cpi = c,

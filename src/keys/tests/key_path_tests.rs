@@ -466,6 +466,140 @@ fn hddvd_packs_nothing_can_check_are_best_effort() {
     assert!(calls.of("online").is_empty());
 }
 
+// Record file `b`'s data as a second extent of file `a`, in `a`'s UDF File Entry.
+fn append_extent(img: &mut EncryptedBdImage, a: usize, b: usize) {
+    let (len_a, len_b) = (img.files[a].1 * 2048, img.files[b].1 * 2048);
+    // A File Entry (tag 261) with one short allocation descriptor, `len` bytes long.
+    let entry = |s: &[u8], len: u32| {
+        s[..2] == 261u16.to_le_bytes()
+            && s[172..176] == 8u32.to_le_bytes()
+            && s[176..180] == len.to_le_bytes()
+    };
+    let second = img
+        .image
+        .chunks(2048)
+        .find(|s| entry(s, len_b))
+        .map(|s| s[176..184].to_vec())
+        .expect("the second file's entry");
+    let mut patched = 0;
+    for s in img.image.chunks_mut(2048).filter(|s| entry(s, len_a)) {
+        s[56..64].copy_from_slice(&u64::from(len_a + len_b).to_le_bytes());
+        s[172..176].copy_from_slice(&16u32.to_le_bytes());
+        s[184..192].copy_from_slice(&second);
+        patched += 1;
+    }
+    assert!(patched > 0, "the first file's entry");
+}
+
+// An HD DVD whose feature, file 0 going on in file 1, is one EVO of two extents. The first ends
+// in the middle of an EVOBU: packs 45..50 lie in the second, their NV_PCK in the first. File 2,
+// an EVO with CPIs of its own, lies between the two, or after them when `adjacent`.
+fn split_evo_fx(adjacent: bool) -> Fx {
+    let mut first = ps_clip_keyed(81, 1);
+    let second = first.split_off(45 * 2048);
+    let part = if adjacent { "B_PART.BIN" } else { "D_PART.BIN" };
+    let file = |name: &str, clip| BdFile::new(format!("HVDVD_TS/{name}"), 0, None).with_clip(clip);
+    let files = [
+        file("A_FEATURE.EVO", first),
+        file(part, second),
+        file("C_OTHER.EVO", ps_clip_keyed(30, 1)),
+        BdFile::new("BDMV/index.bdmv", 1, None),
+    ];
+    let uk_ro = unit_key_ro(AacsVersion::V10, &[[0xEE; 16]], &[1]);
+    let mut img = encrypted_bd_image(&files, &uk_ro);
+    let ((a, n), (b, m)) = (img.files[0], img.files[1]);
+    let follows = if adjacent { b } else { img.files[2].0 };
+    assert_eq!(a + n, follows, "the layout this fixture is about");
+    encrypt_packs(&mut img, (a..a + n).chain(b..b + m), &K1);
+    encrypt_ps(&mut img, 2, &K1);
+    append_extent(&mut img, 0, 1);
+    let disc = disc_over(&img, &uk_ro, &[&[0, 1], &[2]], DiscFormat::HdDvd);
+    Fx { img, disc }
+}
+
+// Whether the `n` packs at `lba` come out of `r` as they are on the plain disc.
+fn reads_plain<S: SectorSource>(r: &mut S, fx: &Fx, lba: u32, n: u32) -> bool {
+    let mut buf = vec![0u8; n as usize * 2048];
+    let got = r.read_sectors(lba, n as u16, &mut buf, false).unwrap();
+    assert_eq!(got, buf.len());
+    let at = lba as usize * 2048;
+    buf[..] == fx.img.plain[at..at + buf.len()]
+}
+
+/// An image copy reads an EVO's second extent right after the file that lies before it on the
+/// disc: its first packs open under the NV_PCK in the first extent, however the reads divide.
+#[test]
+fn hddvd_a_split_evo_opens_across_the_file_between_its_extents() {
+    let fx = split_evo_fx(false);
+    let specs = [Spec::keydb(&[K1], &Calls::default())];
+    let set = resolve(&fx, KeyScope::WholeDisc, &specs).unwrap();
+    let (start, end) = (fx.file(0).0, fx.file(1).0 + fx.file(1).1);
+    for batch in [end - start, 15, 7, 1] {
+        let mut r = set
+            .whole_disc_reader_keeping_names(&fx.disc, fx.source(), None)
+            .unwrap();
+        let mut at = start;
+        while at < end {
+            let n = batch.min(end - at);
+            assert!(reads_plain(&mut r, &fx, at, n), "{n} packs at {at}");
+            at += n;
+        }
+        assert_eq!(r.blanked_units(), 0, "batches of {batch}");
+    }
+}
+
+/// A read that starts at the first sector of an EVO's second extent, or inside it, looks back
+/// into the end of the first extent.
+#[test]
+fn hddvd_a_read_in_a_later_extent_looks_back_into_the_one_before() {
+    let fx = split_evo_fx(false);
+    let specs = [Spec::keydb(&[K1], &Calls::default())];
+    let set = resolve(&fx, titles(&[0]), &specs).unwrap();
+    for skip in [0, 2] {
+        let mut r = set.title_reader(&fx.disc, 0, fx.source()).unwrap();
+        let at = fx.file(1).0 + skip;
+        assert!(reads_plain(&mut r, &fx, at, 6), "{skip} packs in");
+        assert_eq!(r.blanked_units(), 0);
+    }
+}
+
+/// A title is read in file order, so what the last NV_PCK of one extent says is carried into the
+/// next extent: no read is spent looking back.
+#[test]
+fn hddvd_a_title_read_carries_the_cpi_into_the_next_extent() {
+    let fx = split_evo_fx(false);
+    let specs = [Spec::keydb(&[K1], &Calls::default())];
+    let set = resolve(&fx, titles(&[0]), &specs).unwrap();
+    let src = CountingSource::new(fx.source());
+    let log = src.log();
+    let mut r = set.title_reader(&fx.disc, 0, src).unwrap();
+    let (first, second) = (fx.file(0), fx.file(1));
+    assert!(reads_plain(&mut r, &fx, first.0, first.1));
+    assert!(reads_plain(&mut r, &fx, second.0, second.1));
+    let asked = [(first.0, first.1 as u16), (second.0, second.1 as u16)];
+    assert_eq!(log.reads(), asked);
+}
+
+/// An EVO recorded as several adjacent extents reads as one: no look-back at the seam.
+#[test]
+fn hddvd_adjacent_extents_cost_no_extra_read() {
+    let fx = split_evo_fx(true);
+    let specs = [Spec::keydb(&[K1], &Calls::default())];
+    let set = resolve(&fx, KeyScope::WholeDisc, &specs).unwrap();
+    let src = CountingSource::new(fx.source());
+    let log = src.log();
+    let mut r = set
+        .whole_disc_reader_keeping_names(&fx.disc, src, None)
+        .unwrap();
+    let start = fx.file(0).0;
+    let asked: Vec<(u32, u16)> = (0..9).map(|i| (start + i * 9, 9)).collect();
+    for &(lba, n) in &asked {
+        assert!(reads_plain(&mut r, &fx, lba, u32::from(n)), "at {lba}");
+    }
+    assert_eq!(log.reads(), asked);
+    assert_eq!(r.blanked_units(), 0);
+}
+
 // ── Evidence and the forensic layout ────────────────────────────────────────
 
 /// A title rip keys its title extents when the filesystem cannot be read again, except on a disc

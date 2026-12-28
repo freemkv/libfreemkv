@@ -1032,6 +1032,9 @@ struct HdSource {
 }
 
 impl SectorSource for HdSource {
+    fn capacity_sectors(&self) -> u32 {
+        (self.data.len() / 2048) as u32
+    }
     fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], _: bool) -> Result<usize> {
         let before = self.reads.len();
         self.reads.push((lba, count));
@@ -1049,8 +1052,14 @@ const HD_KT: [u8; 16] = [0x61; 16];
 // `n` packs, clear and encrypted under Title Key 1: an NV_PCK at each of `navs`, every one
 // with its own CPI, and audio packs, whose payload can be checked, after the first of them.
 fn hd_clip(n: usize, navs: &[usize]) -> (Vec<u8>, Vec<u8>) {
+    hd_av_clip(n, navs, |_| true)
+}
+
+// `hd_clip` with audio packs where `audio` says so, and video packs, which nothing can check,
+// elsewhere.
+fn hd_av_clip(n: usize, navs: &[usize], audio: impl Fn(usize) -> bool) -> (Vec<u8>, Vec<u8>) {
     use crate::aacs::hddvd::encrypt_pack;
-    use crate::aacs::hddvd::tests::{audio_pack, cpi, nav_pack};
+    use crate::aacs::hddvd::tests::{audio_pack, cpi, nav_pack, video_pack};
     let (mut plain, mut enc) = (Vec::new(), Vec::new());
     let mut cur = cpi(1, 0);
     for i in 0..n {
@@ -1060,7 +1069,10 @@ fn hd_clip(n: usize, navs: &[usize]) -> (Vec<u8>, Vec<u8>) {
             enc.extend(nav_pack(&cur));
             continue;
         }
-        let mut pack = audio_pack(i as u8 | 1);
+        let mut pack = match audio(i) {
+            true => audio_pack(i as u8 | 1),
+            false => video_pack(i as u8),
+        };
         plain.extend_from_slice(&pack);
         encrypt_pack(&mut pack, &HD_KT, &cur);
         enc.extend(pack);
@@ -1238,5 +1250,72 @@ fn an_hd_cpi_from_before_a_hole_is_checked_in_a_later_read() {
     enc[8 * 2048..12 * 2048].fill(0);
     let mut dec = hd_reader(enc, no_fault());
     assert!(hd_read(&mut dec, 12, 6).unwrap() == packs(&plain, 12, 6));
+    assert_eq!(dec.blanked_units(), 0);
+}
+
+// From a hole to the next NV_PCK all packs share one CPI. Packs that can be checked and do not
+// open show that it changed in the hole: the video packs between them are blanked and counted.
+#[test]
+fn hd_video_after_a_hole_goes_with_the_packs_that_can_be_checked() {
+    let (plain, mut enc) = hd_av_clip(30, &[0, 10, 20], |i| matches!(i, 13 | 16));
+    enc[8 * 2048..12 * 2048].fill(0);
+    let mut dec = hd_reader(enc, no_fault());
+    let got = hd_read(&mut dec, 0, 30).unwrap();
+    assert!(packs(&got, 0, 8) == packs(&plain, 0, 8), "before the hole");
+    assert!(packs(&got, 8, 12).iter().all(|&b| b == 0), "after it");
+    assert!(packs(&got, 20, 10) == packs(&plain, 20, 10), "next NV_PCK");
+    assert_eq!(dec.blanked_units(), 8);
+    assert_eq!(dec.inner().reads, [(0, 30)], "the read holds the stretch");
+}
+
+// The verdict on the packs after a hole does not depend on how the reads divide them: the
+// packs that can be checked may lie in a later read.
+#[test]
+fn an_hd_stretch_longer_than_a_read_has_one_verdict() {
+    let (plain, mut enc) = hd_av_clip(30, &[0, 10, 20], |i| matches!(i, 18 | 19));
+    enc[8 * 2048..12 * 2048].fill(0);
+    let mut want = plain;
+    want[8 * 2048..20 * 2048].fill(0);
+
+    let mut dec = hd_reader(enc.clone(), no_fault());
+    for at in (0..30).step_by(6) {
+        let got = hd_read(&mut dec, at, 6).unwrap();
+        assert!(got == packs(&want, at as usize, 6), "read at {at}");
+    }
+    assert_eq!(dec.blanked_units(), 8);
+
+    for at in 12..18 {
+        let mut dec = hd_reader(enc.clone(), no_fault());
+        let got = hd_read(&mut dec, at, 2).unwrap();
+        assert!(got == packs(&want, at as usize, 2), "starting at {at}");
+        assert_eq!(dec.blanked_units(), 2, "starting at {at}");
+    }
+}
+
+// One pack that does not open is damage, and so are several beside one that does: the CPI holds.
+#[test]
+fn damaged_packs_do_not_condemn_the_hd_video_beside_them() {
+    for (audio, bad) in [(13..14, 13..14), (13..16, 13..15)] {
+        let (mut want, mut enc) = hd_av_clip(20, &[0], |i| audio.contains(&i));
+        enc[8 * 2048..10 * 2048].fill(0);
+        want[8 * 2048..10 * 2048].fill(0);
+        for i in bad.clone() {
+            enc[i * 2048 + 1800] ^= 1;
+            want[i * 2048..(i + 1) * 2048].fill(0);
+        }
+        let mut dec = hd_reader(enc, no_fault());
+        assert!(hd_read(&mut dec, 0, 20).unwrap() == want, "{bad:?}");
+        assert_eq!(dec.blanked_units(), bad.len() as u64);
+    }
+}
+
+// Where no pack after a hole can be checked, nothing is blanked on suspicion.
+#[test]
+fn hd_video_nothing_can_check_after_a_hole_is_kept() {
+    let (mut want, mut enc) = hd_av_clip(20, &[0], |_| false);
+    enc[8 * 2048..10 * 2048].fill(0);
+    want[8 * 2048..10 * 2048].fill(0);
+    let mut dec = hd_reader(enc, no_fault());
+    assert!(hd_read(&mut dec, 0, 20).unwrap() == want);
     assert_eq!(dec.blanked_units(), 0);
 }
