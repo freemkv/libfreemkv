@@ -2,9 +2,16 @@
 
 ## [1.8.14] — UNRELEASED
 
-### Changed
+### Added
 
-- Carry the 1.8.14 unified release version; no code changes.
+- **A key service that fails says how.** Seven new error codes split E7028: the URL cannot be used (E7035), the token cannot be sent (E7036), the host does not resolve (E7037), the secure connection fails (E7038), no answer in time (E7039), the service answers with an error (E7040) and an unreadable reply (E7041). E7028 is left for a connection that is refused or dropped. `KEY_SERVICE_FAILURES`, `is_key_service_failure`, `key_service_may_recover` and `Error::key_service_failure` classify them.
+- The log says which key source failed, with its error code, on every retry and when it is given up.
+
+### Fixed
+
+- **A wrong key in the keydb no longer ends an HD DVD's lookup.** Title Keys that do not open the disc were refused at once (E7013); the next key source, such as the online one, is now asked.
+- When the keydb's key opens nothing on a one-unit Blu-ray and the online source then fails, the refusal names that failure instead of a wrong key (E7013).
+- **The online key source is asked on a disc with read errors.** On a disc that declares one CPS unit, when damage left fewer than 8 encrypted samples of the main title, a keydb miss was reported as "no key" (E7022) and the online source was never asked. The disc is now sampled unit by unit first.
 
 ## [1.8.13] — 2026-12-25
 

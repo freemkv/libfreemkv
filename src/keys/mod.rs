@@ -341,7 +341,7 @@ impl KeyRing {
     ///
     /// `Err` refuses the rip before any output: E7022 (a title piece is Missing), E7032 (an
     /// image or folder piece is Missing), E7013 (a single declared key opens none of the
-    /// ciphertext), E7026 (forensic keys Missing), E7028–30 (a source failed), `Halted`.
+    /// ciphertext), E7026 (forensic keys Missing), E7028–30 and E7035–41 (a source failed), `Halted`.
     pub fn acquire(
         ev: &KeyEvidence,
         sampler: &mut Sampler,
@@ -950,12 +950,7 @@ fn key_service_or_no_key(disc: &Disc) -> Error {
     })
 }
 
-/// The one list of key-service failures a scan can record on the disc.
+/// The key-service failure the scan recorded on the disc, if any.
 fn recorded_key_service_error(disc: &Disc) -> Option<Error> {
-    match disc.aacs_error {
-        Some(Error::KeyServiceUnavailable) => Some(Error::KeyServiceUnavailable),
-        Some(Error::KeyServiceUnauthorized) => Some(Error::KeyServiceUnauthorized),
-        Some(Error::KeyServiceRateLimited) => Some(Error::KeyServiceRateLimited),
-        _ => None,
-    }
+    disc.aacs_error.as_ref()?.key_service_failure()
 }

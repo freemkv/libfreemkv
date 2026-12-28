@@ -313,6 +313,13 @@ fn display_emits_no_english_words() {
         (Error::KeyServiceUnavailable, E_KEY_SERVICE_UNAVAILABLE),
         (Error::KeyServiceUnauthorized, E_KEY_SERVICE_UNAUTHORIZED),
         (Error::KeyServiceRateLimited, E_KEY_SERVICE_RATE_LIMITED),
+        (Error::KeyServiceUrlInvalid, E_KEY_SERVICE_URL_INVALID),
+        (Error::KeyServiceTokenInvalid, E_KEY_SERVICE_TOKEN_INVALID),
+        (Error::KeyServiceHostNotFound, E_KEY_SERVICE_HOST_NOT_FOUND),
+        (Error::KeyServiceTls, E_KEY_SERVICE_TLS),
+        (Error::KeyServiceTimeout, E_KEY_SERVICE_TIMEOUT),
+        (Error::KeyServiceServerError, E_KEY_SERVICE_SERVER_ERROR),
+        (Error::KeyServiceBadReply, E_KEY_SERVICE_BAD_REPLY),
         (Error::AacsKeyFileUnreadable, E_AACS_KEY_FILE_UNREADABLE),
         (Error::AacsNoUsableHostCert, E_AACS_NO_USABLE_HOST_CERT),
         (Error::WholeDiscKeyMissing, E_WHOLE_DISC_KEY_MISSING),
@@ -1377,4 +1384,50 @@ fn disc_read_with_a_non_standard_status_is_bridge_degradation() {
         sense: None,
     };
     assert!(!ok.is_bridge_degradation());
+}
+
+// Every key-service failure is told apart by its own code, is disc-level, survives the copy
+// a scan's record needs, and is never the "no key" verdict.
+#[test]
+fn every_key_service_failure_has_its_own_code_and_stops_the_disc() {
+    let all = [
+        Error::KeyServiceUnavailable,
+        Error::KeyServiceUnauthorized,
+        Error::KeyServiceRateLimited,
+        Error::KeyServiceUrlInvalid,
+        Error::KeyServiceTokenInvalid,
+        Error::KeyServiceHostNotFound,
+        Error::KeyServiceTls,
+        Error::KeyServiceTimeout,
+        Error::KeyServiceServerError,
+        Error::KeyServiceBadReply,
+    ];
+    assert_eq!(all.each_ref().map(Error::code), KEY_SERVICE_FAILURES);
+    for e in all {
+        let code = e.code();
+        assert!(is_key_service_failure(code) && code != E_NO_DISC_KEY);
+        assert_eq!(e.key_service_failure().map(|c| c.code()), Some(code));
+        let io: std::io::Error = e.into();
+        assert!(is_disc_level_no_key(&io), "E{code}");
+    }
+    assert!(!is_key_service_failure(E_NO_DISC_KEY));
+    assert!(Error::AacsVidNeedsDisc.key_service_failure().is_none());
+}
+
+// Only an outage may clear by itself: a bad URL or token needs the user, and a rate limit
+// must not be asked again at once.
+#[test]
+fn only_an_outage_may_recover_with_the_settings_unchanged() {
+    let stuck = KEY_SERVICE_FAILURES
+        .into_iter()
+        .filter(|code| !key_service_may_recover(*code));
+    assert_eq!(
+        stuck.collect::<Vec<_>>(),
+        [
+            E_KEY_SERVICE_UNAUTHORIZED,
+            E_KEY_SERVICE_RATE_LIMITED,
+            E_KEY_SERVICE_URL_INVALID,
+            E_KEY_SERVICE_TOKEN_INVALID,
+        ]
+    );
 }

@@ -108,10 +108,9 @@ pub const E_FMTS_KEY_MISSING: u16 = 7026;
 /// [`is_skippable_title_stub`] treats as a skippable per-title stub. [`is_disc_level_no_key`]
 /// classifies this code, so a multi-title rip loop fails fast on it.
 pub const E_CSS_NO_DISC_KEY: u16 = 7027;
-/// A key SOURCE could not be reached, or failed on its own side — transport
-/// error, DNS failure, timeout, TLS failure, an HTTP 5xx, or a reply the client
-/// could not read. The source never got as far as answering the question, so
-/// nothing at all is known about whether a key for this disc exists.
+/// A key SOURCE could not be reached: the connection was refused or dropped, or a failure
+/// with no code of its own (E7037–E7041 name the others). The source never got as far as
+/// answering the question, so nothing is known about whether a key for this disc exists.
 ///
 /// Deliberately NOT [`E_NO_DISC_KEY`], which asserts the OPPOSITE — every source answered and
 /// none holds a key. Transient: retry later.
@@ -141,6 +140,24 @@ pub const E_AACS_NO_USABLE_HOST_CERT: u16 = 7033;
 /// carries a `vidfp`: the key is derivable only from the disc's Volume ID.
 /// "the server must tell the two apart by code" (keys-upfront-design J11).
 pub const E_AACS_VID_NEEDS_DISC: u16 = 7034;
+/// The key service was never asked: its configured URL cannot be used (not `https`, no
+/// host, a bad port or character, or an address that is refused). Fix the URL.
+pub const E_KEY_SERVICE_URL_INVALID: u16 = 7035;
+/// The key service was never asked: the configured token holds characters no access
+/// token has, so it cannot be sent. Fix the token.
+pub const E_KEY_SERVICE_TOKEN_INVALID: u16 = 7036;
+/// The key service's host name did not resolve (DNS failure or timeout). Transient.
+pub const E_KEY_SERVICE_HOST_NOT_FOUND: u16 = 7037;
+/// The secure (TLS) connection to the key service failed: an untrusted certificate, or
+/// something on the way that intercepts the connection. Nothing was sent.
+pub const E_KEY_SERVICE_TLS: u16 = 7038;
+/// The key service was connected, then moved no data until the wait ran out. Transient.
+pub const E_KEY_SERVICE_TIMEOUT: u16 = 7039;
+/// The key service answered with an HTTP error of its own (5xx, or a status with no
+/// meaning here), not with a verdict about the disc. Transient.
+pub const E_KEY_SERVICE_SERVER_ERROR: u16 = 7040;
+/// The key service's reply could not be read: too large, not JSON, or a malformed key.
+pub const E_KEY_SERVICE_BAD_REPLY: u16 = 7041;
 // AACS 2.1 variant media-key chain (`MediaKeyVariantError`); 7105 is a reserved gap.
 pub const E_MKB_VARIANT_NOT_VARIANT: u16 = 7100;
 pub const E_MKB_VARIANT_INCOMPLETE: u16 = 7101;
@@ -633,9 +650,8 @@ pub enum Error {
     /// [`Error::NoDiscKey`], classified by [`is_disc_level_no_key`] — NOT
     /// [`is_skippable_title_stub`], which owns the per-title [`Error::CssKeyMissing`].
     CssNoDiscKey,
-    /// A key source could not be reached, or failed on its own side — transport
-    /// error, DNS failure, timeout, TLS failure, HTTP 5xx, or an unreadable /
-    /// unparseable reply. See [`E_KEY_SERVICE_UNAVAILABLE`]: the source never
+    /// A key source could not be reached: the connection was refused or dropped.
+    /// See [`E_KEY_SERVICE_UNAVAILABLE`]: the source never
     /// answered the question, so this is emphatically NOT [`Error::NoDiscKey`]
     /// (which asserts every source DID answer and none holds a key). Transient.
     ///
@@ -648,6 +664,22 @@ pub enum Error {
     /// A key source rate-limited the request (HTTP 429). See
     /// [`E_KEY_SERVICE_RATE_LIMITED`]. Back off and retry more slowly.
     KeyServiceRateLimited,
+    /// The key service's URL cannot be used; it was never asked. See
+    /// [`E_KEY_SERVICE_URL_INVALID`].
+    KeyServiceUrlInvalid,
+    /// The key service's token cannot be sent; it was never asked. See
+    /// [`E_KEY_SERVICE_TOKEN_INVALID`].
+    KeyServiceTokenInvalid,
+    /// The key service's host did not resolve. See [`E_KEY_SERVICE_HOST_NOT_FOUND`].
+    KeyServiceHostNotFound,
+    /// The TLS connection to the key service failed. See [`E_KEY_SERVICE_TLS`].
+    KeyServiceTls,
+    /// The key service stopped moving data. See [`E_KEY_SERVICE_TIMEOUT`].
+    KeyServiceTimeout,
+    /// The key service answered with an HTTP error. See [`E_KEY_SERVICE_SERVER_ERROR`].
+    KeyServiceServerError,
+    /// The key service's reply was unreadable. See [`E_KEY_SERVICE_BAD_REPLY`].
+    KeyServiceBadReply,
     /// The live-drive AACS cert-auth handshake (the OEM/AACS baseline route)
     /// could not run because NO host certificate was available from any key
     /// source. Host certs are keysource-served, never compiled in, so the OEM
@@ -1092,6 +1124,13 @@ impl Error {
             Error::KeyServiceUnavailable => E_KEY_SERVICE_UNAVAILABLE,
             Error::KeyServiceUnauthorized => E_KEY_SERVICE_UNAUTHORIZED,
             Error::KeyServiceRateLimited => E_KEY_SERVICE_RATE_LIMITED,
+            Error::KeyServiceUrlInvalid => E_KEY_SERVICE_URL_INVALID,
+            Error::KeyServiceTokenInvalid => E_KEY_SERVICE_TOKEN_INVALID,
+            Error::KeyServiceHostNotFound => E_KEY_SERVICE_HOST_NOT_FOUND,
+            Error::KeyServiceTls => E_KEY_SERVICE_TLS,
+            Error::KeyServiceTimeout => E_KEY_SERVICE_TIMEOUT,
+            Error::KeyServiceServerError => E_KEY_SERVICE_SERVER_ERROR,
+            Error::KeyServiceBadReply => E_KEY_SERVICE_BAD_REPLY,
             Error::AacsNoHostCert { .. } => E_AACS_NO_HOST_CERT,
             Error::AacsNoUsableHostCert => E_AACS_NO_USABLE_HOST_CERT,
             Error::AacsBusKeyUnavailable => E_AACS_BUS_KEY_UNAVAILABLE,
@@ -1583,25 +1622,71 @@ pub fn is_halt(e: &std::io::Error) -> bool {
 /// Whether an [`io::Error`](std::io::Error) is a **disc-level** key failure — the disc as a
 /// whole cannot be decrypted, so EVERY title will fail the same way. Distinct from a per-title
 /// skippable stub ([`is_skippable_title_stub`]). Covers `E_NO_DISC_KEY`, `E_KEYDB_LOAD`,
-/// `E_AACS_NO_KEYS`, `E_CSS_NO_DISC_KEY`, and the key-SOURCE failures
-/// (`E_KEY_SERVICE_UNAVAILABLE`/`UNAUTHORIZED`/ `RATE_LIMITED`) — a down/throttled/unauthorized
+/// `E_AACS_NO_KEYS`, `E_CSS_NO_DISC_KEY`, and the key-SOURCE failures ([`KEY_SERVICE_FAILURES`]):
+/// a down, throttled, unauthorized or misconfigured
 /// source fails every title too. A multi-title rip loop should fail fast rather than iterate.
 pub fn is_disc_level_no_key(e: &std::io::Error) -> bool {
+    error_code(e).is_some_and(|code| {
+        matches!(
+            code,
+            E_NO_DISC_KEY | E_KEYDB_LOAD | E_AACS_NO_KEYS | E_CSS_NO_DISC_KEY
+        ) || is_key_service_failure(code)
+    })
+}
+
+/// Every code a key service's failure can carry: it was never asked, or gave no verdict
+/// about the disc. None of them means the disc has no key.
+pub const KEY_SERVICE_FAILURES: [u16; 10] = [
+    E_KEY_SERVICE_UNAVAILABLE,
+    E_KEY_SERVICE_UNAUTHORIZED,
+    E_KEY_SERVICE_RATE_LIMITED,
+    E_KEY_SERVICE_URL_INVALID,
+    E_KEY_SERVICE_TOKEN_INVALID,
+    E_KEY_SERVICE_HOST_NOT_FOUND,
+    E_KEY_SERVICE_TLS,
+    E_KEY_SERVICE_TIMEOUT,
+    E_KEY_SERVICE_SERVER_ERROR,
+    E_KEY_SERVICE_BAD_REPLY,
+];
+
+/// Whether `code` is one of [`KEY_SERVICE_FAILURES`].
+pub fn is_key_service_failure(code: u16) -> bool {
+    KEY_SERVICE_FAILURES.contains(&code)
+}
+
+/// Whether asking the key service again, with the settings unchanged, may succeed: it was
+/// unreachable or failed on its own side. Not for a bad URL or token, or a rate limit.
+pub fn key_service_may_recover(code: u16) -> bool {
     matches!(
-        error_code(e),
-        Some(
-            E_NO_DISC_KEY
-                | E_KEYDB_LOAD
-                | E_AACS_NO_KEYS
-                | E_CSS_NO_DISC_KEY
-                | E_KEY_SERVICE_UNAVAILABLE
-                | E_KEY_SERVICE_UNAUTHORIZED
-                | E_KEY_SERVICE_RATE_LIMITED
-        )
+        code,
+        E_KEY_SERVICE_UNAVAILABLE
+            | E_KEY_SERVICE_HOST_NOT_FOUND
+            | E_KEY_SERVICE_TLS
+            | E_KEY_SERVICE_TIMEOUT
+            | E_KEY_SERVICE_SERVER_ERROR
+            | E_KEY_SERVICE_BAD_REPLY
     )
 }
 
 impl Error {
+    /// This error again when it is a key-service failure ([`KEY_SERVICE_FAILURES`]), which
+    /// carry no data; `None` for any other error.
+    pub fn key_service_failure(&self) -> Option<Error> {
+        Some(match self {
+            Error::KeyServiceUnavailable => Error::KeyServiceUnavailable,
+            Error::KeyServiceUnauthorized => Error::KeyServiceUnauthorized,
+            Error::KeyServiceRateLimited => Error::KeyServiceRateLimited,
+            Error::KeyServiceUrlInvalid => Error::KeyServiceUrlInvalid,
+            Error::KeyServiceTokenInvalid => Error::KeyServiceTokenInvalid,
+            Error::KeyServiceHostNotFound => Error::KeyServiceHostNotFound,
+            Error::KeyServiceTls => Error::KeyServiceTls,
+            Error::KeyServiceTimeout => Error::KeyServiceTimeout,
+            Error::KeyServiceServerError => Error::KeyServiceServerError,
+            Error::KeyServiceBadReply => Error::KeyServiceBadReply,
+            _ => return None,
+        })
+    }
+
     /// Borrow the drive-returned SPC-4 sense triple if this error is a
     /// [`Error::ScsiError`] carrying sense data. `None` for any other
     /// variant **and** for `ScsiError`s that represent a transport-layer

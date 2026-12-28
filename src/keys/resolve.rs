@@ -198,6 +198,15 @@ impl Run<'_> {
                 Ok((keys, info)) => {
                     let (matched, entry, store, miss) =
                         info.unwrap_or((false, None, None, Vec::new()));
+                    tracing::info!(
+                        target: "freemkv::keys",
+                        who,
+                        samples = samples.len(),
+                        forensic,
+                        keys = keys.len(),
+                        matched,
+                        "key source answered"
+                    );
                     self.km_needs_vid |= miss.contains(&KeyNode::NoVid);
                     let (path, outcome) = match (keys.is_empty(), matched) {
                         (false, _) => (vec![KeyNode::FoundUnitKeys], KeyOutcome::Resolved),
@@ -245,6 +254,7 @@ impl Run<'_> {
                             target: "freemkv::keys",
                             who,
                             waited_secs = waited.as_secs(),
+                            error_code = e.code(),
                             "key source gave no answer; retrying"
                         );
                         let pause = wait.min(NO_ANSWER_WINDOW - waited);
@@ -256,6 +266,13 @@ impl Run<'_> {
                         continue;
                     }
                     self.dead[i] = true;
+                    tracing::warn!(
+                        target: "freemkv::keys",
+                        who,
+                        error_code = e.code(),
+                        waited_ms = waited.as_millis() as u64,
+                        "key source failed; not asked again for this disc"
+                    );
                     self.trace.keys.push(KeyStep {
                         who,
                         path: Vec::new(),
@@ -590,6 +607,8 @@ fn resolve_one_unit(
     let mut order: Vec<usize> = (0..run.sources.len()).collect();
     order.sort_by_key(|&i| run.sources[i].answer_depends_on_samples());
     let mut tried: Vec<usize> = Vec::new();
+    // A sample-dependent source passed over here for want of ciphertext.
+    let mut thin = false;
     run.check_halt()?;
     for i in order {
         if slot.is_some() {
@@ -597,6 +616,7 @@ fn resolve_one_unit(
         }
         // Too little ciphertext to ask with unambiguously (KU step 9.2): the probed path decides.
         if run.sources[i].answer_depends_on_samples() && samples.len() < MIN_SAMPLE_UNITS {
+            thin = true;
             continue;
         }
         run.check_halt()?;
@@ -609,8 +629,9 @@ fn resolve_one_unit(
     }
     let Some(slot) = slot else {
         // Encrypted, sources asked, no key held at all: one declared unit means nothing in
-        // scope can be keyed, so refuse now rather than probe every piece to the same end.
-        if !tried.is_empty() && run.pool.is_empty() {
+        // scope can be keyed, so refuse now rather than probe every piece to the same end. Not
+        // while a source is still unasked: the probed path may find enough to ask it with.
+        if !thin && !tried.is_empty() && run.pool.is_empty() {
             let failure = run.first_failure.take();
             return Err(failure.unwrap_or_else(|| missing_error(&ev.scope, disc_hash)));
         }
@@ -930,7 +951,7 @@ fn resolve_hddvd(
     seed: Option<&KeyRing>,
     run: &mut Run,
 ) -> Result<Inner> {
-    let mut keys: Vec<(u32, [u8; 16])> = seed
+    let seeded: Vec<(u32, [u8; 16])> = seed
         .map(|s| {
             s.0.key_nums
                 .iter()
@@ -939,44 +960,46 @@ fn resolve_hddvd(
                 .collect()
         })
         .unwrap_or_default();
-    let mut origin = (!keys.is_empty()).then_some("seed");
-    if keys.is_empty() {
+    // Keys that do not open the packs are no answer: the next source is asked.
+    let mut wrong = false;
+    let mut found = None;
+    if !seeded.is_empty() {
+        match usable_hddvd(sampler, ev, &seeded, "seed", run.halt)? {
+            Some(proven) => found = Some((seeded, "seed", proven)),
+            None => wrong = true,
+        }
+    }
+    if found.is_none() {
         let samples = sampler.main_samples(ev.main.as_ref(), MIN_SAMPLE_UNITS, &[]);
         for i in 0..run.sources.len() {
-            if let Asked::Keys(k, idx) = run.ask(i, &samples, false)? {
-                let nums = idx.iter().map(|&i| title_key_number(ev, i));
-                keys = nums.zip(k).take(MAX_POOL_KEYS).collect();
-                origin = Some(run.sources[i].label());
-                break;
+            let Asked::Keys(k, idx) = run.ask(i, &samples, false)? else {
+                continue;
+            };
+            let nums = idx.iter().map(|&i| title_key_number(ev, i));
+            let keys: Vec<(u32, [u8; 16])> = nums.zip(k).take(MAX_POOL_KEYS).collect();
+            let who = run.sources[i].label();
+            match usable_hddvd(sampler, ev, &keys, who, run.halt)? {
+                Some(proven) => {
+                    found = Some((keys, who, proven));
+                    break;
+                }
+                None => wrong = true,
             }
         }
     }
-    if keys.is_empty() {
-        let failure = run.first_failure.take();
-        return Err(failure.unwrap_or_else(|| missing_error(&ev.scope, disc_hash)));
-    }
-    let proof = prove_hddvd(sampler.source(), ev.main.as_ref(), &keys, run.halt)?;
-    let proven = match proof {
-        HdProof::Wrong {
-            opened,
-            failed,
-            missing,
-        } => {
-            tracing::error!(target: "freemkv::keys", opened, failed, missing, code = crate::error::E_DECRYPT_FAILED, "the held Title Keys do not open the HD DVD's packs: wrong key");
-            return Err(Error::DecryptFailed);
-        }
-        HdProof::Proven(slots) => slots,
-        HdProof::Unproven => {
-            tracing::warn!(target: "freemkv::keys", "no decrypted HD DVD pack could be checked: keys applied unproven");
-            Vec::new()
-        }
+    let Some((keys, origin, proven)) = found else {
+        return Err(match run.first_failure.take() {
+            Some(failure) => failure,
+            None if wrong => Error::DecryptFailed,
+            None => missing_error(&ev.scope, disc_hash),
+        });
     };
     let mut inner = aacs_inner(run);
     inner.no_stream_files = ev.no_stream_files;
     inner.best_effort = proven.is_empty();
     inner.pool = keys.iter().map(|k| k.1).collect();
     inner.key_nums = keys.iter().map(|k| k.0).collect();
-    inner.origin = origin;
+    inner.origin = Some(origin);
     inner.proven = proven;
     inner.keyed = ev.pieces.len();
     let mut ranges = Vec::new();
@@ -988,6 +1011,34 @@ fn resolve_hddvd(
     inner.spans.sort_unstable_by_key(|s| s.0);
     inner.map = Arc::new(AacsKeyMap::from_ranges(ranges));
     Ok(inner)
+}
+
+// The pool slots of `who`'s Title Keys that opened packs (none when no pack could be checked:
+// applied unproven), or `None` when they do not open the disc.
+fn usable_hddvd(
+    sampler: &mut Sampler,
+    ev: &KeyEvidence,
+    keys: &[(u32, [u8; 16])],
+    who: &str,
+    halt: &Halt,
+) -> Result<Option<Vec<usize>>> {
+    Ok(
+        match prove_hddvd(sampler.source(), ev.main.as_ref(), keys, halt)? {
+            HdProof::Proven(slots) => Some(slots),
+            HdProof::Unproven => {
+                tracing::warn!(target: "freemkv::keys", who, "no decrypted HD DVD pack could be checked: keys applied unproven");
+                Some(Vec::new())
+            }
+            HdProof::Wrong {
+                opened,
+                failed,
+                missing,
+            } => {
+                tracing::warn!(target: "freemkv::keys", who, opened, failed, missing, code = crate::error::E_DECRYPT_FAILED, "these Title Keys do not open the HD DVD's packs: wrong key; asking the next source");
+                None
+            }
+        },
+    )
 }
 
 // A source's key `idx` is its position among the title-key file's present entries
@@ -1265,7 +1316,7 @@ fn borrow_samples(run: &Run, ps: &[Probed], i: usize) -> Vec<Vec<u8>> {
 }
 
 // Step 10: the `n_decl == 1` rule.
-fn apply_single_unit_rule(run: &Run, ps: &mut [Probed], n_decl: Option<usize>) -> Result<()> {
+fn apply_single_unit_rule(run: &mut Run, ps: &mut [Probed], n_decl: Option<usize>) -> Result<()> {
     // KS-14 [BD] §3.9.3: "Num_of_CPS_Unit field (16 bits) indicates the number of CPS Units
     // on the disc" — with one declared, a key proven on one piece keys them all.
     if n_decl != Some(1) {
@@ -1301,7 +1352,8 @@ fn apply_single_unit_rule(run: &Run, ps: &mut [Probed], n_decl: Option<usize>) -
             code = crate::error::E_DECRYPT_FAILED,
             "one CPS unit declared and the held key opens none of the ciphertext: wrong key"
         );
-        return Err(Error::DecryptFailed);
+        // A source that failed may hold the right one: its failure is what to act on.
+        return Err(run.first_failure.take().unwrap_or(Error::DecryptFailed));
     }
     Ok(())
 }

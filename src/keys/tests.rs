@@ -3829,3 +3829,146 @@ fn direct_folder_matches_decrypted_iso_to_folder_and_raw_is_unchanged() {
     crate::write_image(&mut reader, &raw, disc.capacity_sectors, &ctx).unwrap();
     assert_eq!(std::fs::read(raw).unwrap(), img.image);
 }
+
+/// KU §2.3 step 9.2 on a one-unit disc: read errors that leave the main title's sampling short
+/// of `MIN_SAMPLE_UNITS` must not end the lookup at the keydb's miss. The probed path reads
+/// unit by unit, finds enough ciphertext and asks the online source; the keydb is not re-asked.
+#[test]
+fn damaged_main_samples_still_reach_the_online_source_after_a_keydb_miss() {
+    let fx = fixture(&[stream(1, 90, Some(K1))], 1, &[&[0]]);
+    let mut src = fx.source();
+    // The sampler's windows are units 10-24, 25-39, 40-54, 55-69, 70-84 and 85-89: one dead
+    // unit in each of the first five leaves only the last window's five units.
+    for u in [11, 26, 41, 56, 71] {
+        let lba = fx.unit(0, u);
+        src.kill(lba, lba + 3);
+    }
+    let (start, sectors) = fx.file(0);
+    let extent = Extent {
+        start_lba: start,
+        sector_count: sectors,
+    };
+    let min = crate::keysource::MIN_SAMPLE_UNITS;
+    let sampled =
+        crate::keysource::encrypted_units_in(&mut src, &[extent], ContentFormat::BdTs, min);
+    assert!(
+        (1..min).contains(&sampled.len()),
+        "the fixture must leave too few samples, got {}",
+        sampled.len()
+    );
+
+    let calls = Calls::default();
+    let set = resolve_with(
+        &fx,
+        &mut src,
+        KeyScope::Titles(vec![0]),
+        &[Spec::keydb(&[], &calls), Spec::online(&[K1], &calls)],
+        AcquireOptions::default(),
+        &FakeClock::default(),
+    )
+    .expect("the online source holds the key");
+    assert_eq!(calls.of("keydb").len(), 1, "the keydb is asked once");
+    let online = calls.of("online");
+    assert_eq!(online.len(), 1, "the online source is asked");
+    assert!(online[0].samples >= min);
+    assert_eq!(set.status().keyed, 1);
+}
+
+// What a keydb can come back with short of a key that opens the disc.
+fn keydb_dead_ends(calls: &Calls) -> [(&'static str, Spec); 4] {
+    [
+        ("no entry", Spec::keydb(&[], calls)),
+        ("a key that opens nothing", Spec::keydb(&[WRONG], calls)),
+        (
+            "an entry that needs a VID",
+            Spec {
+                no_vid: true,
+                ..Spec::keydb(&[], calls)
+            },
+        ),
+        (
+            "an unreadable file",
+            Spec {
+                fails: Some(|| Error::KeydbLoad { path: "k".into() }),
+                ..Spec::keydb(&[], calls)
+            },
+        ),
+    ]
+}
+
+/// "Local keydb, then online": whatever the keydb comes back with short of a key that opens
+/// the disc, the online source is asked next and its key is used, on every AACS layout.
+#[test]
+fn every_keydb_dead_end_fails_over_to_the_online_source() {
+    let hddvd = {
+        let files = [
+            BdFile::new("HVDVD_TS/FEATURE.EVO", 0, None).with_clip(ps_clip_keyed(60, 1)),
+            BdFile::new("BDMV/index.bdmv", 1, None),
+        ];
+        let uk_ro = unit_key_ro(AacsVersion::V10, &[[0xEE; 16]], &[1]);
+        let mut img = encrypted_bd_image(&files, &uk_ro);
+        encrypt_ps(&mut img, 0, &K1);
+        let disc = disc_over(&img, &uk_ro, &[&[0]], DiscFormat::HdDvd);
+        Fx { img, disc }
+    };
+    for (layout, fx) in [
+        (
+            "one CPS unit",
+            fixture(&[stream(1, 90, Some(K1))], 1, &[&[0]]),
+        ),
+        (
+            "two CPS units",
+            fixture(&[stream(1, 90, Some(K1))], 2, &[&[0]]),
+        ),
+        ("HD DVD", hddvd),
+    ] {
+        for scope in [KeyScope::Titles(vec![0]), KeyScope::WholeDisc] {
+            let calls = Calls::default();
+            for (case, keydb) in keydb_dead_ends(&calls) {
+                let at = format!("{layout}, {scope:?}, keydb: {case}");
+                calls.0.lock().unwrap().clear();
+                let online = Spec {
+                    answer: Answer::All,
+                    ..Spec::online(&[K1], &calls)
+                };
+                let set = resolve(&fx, scope.clone(), &[keydb, online])
+                    .unwrap_or_else(|e| panic!("{at}: refused with {e}"));
+                assert_eq!(calls.of("keydb").len(), 1, "{at}");
+                assert_eq!(calls.of("online").len(), 1, "{at}");
+                assert!(set.status().keyed >= 1, "{at}");
+            }
+        }
+    }
+}
+
+/// A keydb key that opens the disc ends the lookup: the service is not asked.
+#[test]
+fn a_keydb_hit_never_asks_the_online_source() {
+    let calls = Calls::default();
+    let fx = fixture(&[stream(1, 90, Some(K1))], 1, &[&[0]]);
+    let specs = [Spec::keydb(&[K1], &calls), Spec::online(&[K1], &calls)];
+    resolve(&fx, KeyScope::Titles(vec![0]), &specs).unwrap();
+    assert!(calls.of("online").is_empty());
+}
+
+/// When the online source is asked after the keydb and fails, its failure is reported: not
+/// "no key" after a miss, nor "wrong key" (E7013) after a keydb key that opens nothing.
+#[test]
+fn a_failed_online_fallback_is_what_the_refusal_names() {
+    let fx = fixture(&[stream(1, 90, Some(K1))], 1, &[&[0]]);
+    for held in [Vec::new(), vec![WRONG]] {
+        let calls = Calls::default();
+        let online = Spec {
+            fails: Some(|| Error::KeyServiceTokenInvalid),
+            ..Spec::online(&[K1], &calls)
+        };
+        let specs = [Spec::keydb(&held, &calls), online];
+        assert_eq!(
+            code(resolve(&fx, KeyScope::Titles(vec![0]), &specs)),
+            crate::error::E_KEY_SERVICE_TOKEN_INVALID,
+            "{} keydb keys",
+            held.len()
+        );
+        assert_eq!(calls.of("online").len(), 1);
+    }
+}
