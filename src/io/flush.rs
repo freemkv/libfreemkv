@@ -168,9 +168,8 @@ impl Default for DurableTiming {
 /// (starting at the 1 MiB floor, doubling after a fast piece up to 64 MiB, halving after one
 /// over 2 s) and then the file; Linux NFS runs one flush while the mount's `mountstats` write
 /// counters report bytes; macOS (`F_FULLFSYNC`) and Windows (`FlushFileBuffers`) report the
-/// one call's completion. Fails with `SyncTimeout` (E9056) only after 60 s with no progress
-/// on a network folder, 4.5 minutes on a local drive; a cancelled `halt` returns `Halted` at
-/// once, leaking the worker.
+/// one call's completion. `SyncTimeout` (E9056): no progress for 60 s on a network folder or
+/// 4.5 minutes on a local drive. A cancelled `halt` returns at once, leaking the worker.
 pub fn durable_sync_file(
     file: &File,
     halt: Option<&Halt>,
