@@ -899,3 +899,20 @@ fn encrypted_units_a_bad_probe_is_skipped_but_a_halt_or_dead_bus_ends_sampling()
         assert_eq!(out.len(), 15, "what was read before the stop is kept");
     }
 }
+
+// An image file's bad range fails with an I/O error, as a dead drive's `ioctl` does. The source
+// states its size, so it is an image: only that probe is lost.
+#[test]
+fn read_encrypted_units_samples_past_an_images_bad_range() {
+    let bad = |i: usize| {
+        (i == 0).then(|| crate::error::Error::IoError {
+            source: std::io::Error::from_raw_os_error(5),
+        })
+    };
+    let mut src = ScriptedSource {
+        calls: Vec::new(),
+        fail: bad,
+    };
+    let got = read_encrypted_units(&mut src, &title_at(1000, 600), 3);
+    assert_eq!(got.len(), 3, "later probes are still sampled");
+}

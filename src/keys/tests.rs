@@ -847,8 +847,8 @@ fn one_sampled_unit_keys_its_piece_on_a_multi_unit_disc() {
     assert_eq!(read(&mut r, &fx, 1, 0, 10).unwrap(), fx.plain(b, 10));
 }
 
-/// LK22. A sample-independent source (a keydb) is asked once per resolve, and an online
-/// source once with one unit of every unopened piece: neither is asked again on a refusal.
+/// LK22. A sample-independent source (a keydb) is asked once per resolve. An online source that
+/// knows no key for the disc is asked with two files' units at most, not with every file's.
 #[test]
 fn sample_independent_source_asked_once() {
     let files: Vec<BdFile> = (1..=5).map(|i| stream(i, 10, Some(K2))).collect();
@@ -861,7 +861,7 @@ fn sample_independent_source_asked_once() {
     );
     assert_eq!(code(r), E7032);
     assert_eq!(calls.of("keydb").len(), 1);
-    assert_eq!(calls.of("online").len(), 1);
+    assert_eq!(calls.of("online").len(), 2);
 }
 
 /// LK23a (J13, J15). A source that gives no answer (transport class) for 20 s of simulated
@@ -3105,6 +3105,7 @@ fn a_source_halted_mid_request_keeps_the_asked_step() {
     );
 }
 
+mod key_path_tests;
 mod parity;
 mod parity_live;
 mod stop_tests;

@@ -167,3 +167,46 @@ fn session_token_wins_over_the_callers_in_resolve() {
     );
     assert!(!caller_tok.is_cancelled());
 }
+
+// A clock that notes whether the op's progress was busy during each wait.
+struct WaitSpy<'a> {
+    clock: Arc<FakeClock>,
+    progress: &'a Liveness,
+    busy: Mutex<Vec<bool>>,
+}
+
+impl Clock for WaitSpy<'_> {
+    fn now(&self) -> Duration {
+        self.clock.now()
+    }
+    fn sleep(&self, d: Duration, halt: &Halt) -> Result<()> {
+        self.busy.lock().unwrap().push(self.progress.is_busy());
+        self.clock.sleep(d, halt)
+    }
+}
+
+/// The wait before a retry is part of the request: with nothing busy, a launch probe's idle
+/// watchdog gives a disc up while its key service is still being retried.
+#[test]
+fn the_wait_before_a_retry_is_busy() {
+    let fx = fixture(&[stream(1, 10, Some(K1))], 1, &[&[0]]);
+    let progress = Liveness::new();
+    let clock = WaitSpy {
+        clock: Arc::default(),
+        progress: &progress,
+        busy: Mutex::default(),
+    };
+    let calls = Calls::default();
+    let mut online = Spec::online(&[K1], &calls);
+    online.clock = Some(clock.clock.clone());
+    online.down_until = Some(Duration::from_secs(5));
+    let opts = AcquireOptions {
+        liveness: Some(&progress),
+        ..Default::default()
+    };
+    let scope = KeyScope::Titles(vec![0]);
+    resolve_with(&fx, &mut fx.source(), scope, &[online], opts, &clock).unwrap();
+    let busy = clock.busy.lock().unwrap().clone();
+    assert_eq!(busy, [true, true, true], "waits of 1, 2 and 4 s");
+    assert!(!progress.is_busy(), "no busy span outlives resolve");
+}

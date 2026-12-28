@@ -1,0 +1,558 @@
+//! Key acquisition on damaged, multi-key, HD DVD and partly clear discs: which verdict a piece
+//! gets, what a source is asked, and what a refusal names.
+
+use super::*;
+use crate::keysource::MIN_SAMPLE_UNITS;
+
+fn titles(t: &[usize]) -> KeyScope {
+    KeyScope::Titles(t.to_vec())
+}
+
+fn resolve_from(
+    fx: &Fx,
+    src: &mut dyn SectorSource,
+    scope: KeyScope,
+    specs: &[Spec],
+) -> Result<KeyRing> {
+    let opts = AcquireOptions::default();
+    resolve_with(fx, src, scope, specs, opts, &FakeClock::default())
+}
+
+// ── On arrival ──────────────────────────────────────────────────────────────
+
+/// An image copy blanks a file no held key opens, unit by unit, without a read of its own for
+/// each unit: a side read per unit made such a copy take hours. A file a key opens still reads.
+#[test]
+fn a_file_no_held_key_opens_costs_an_image_copy_no_side_reads() {
+    const UNITS: u32 = 64;
+    let files = [stream(1, 10, Some(K1)), stream(2, UNITS, Some(K2))];
+    let fx = fixture(&files, 2, &[&[0], &[1]]);
+    let calls = Calls::default();
+    let set = resolve(&fx, KeyScope::WholeDisc, &[Spec::keydb(&[K1], &calls)]).unwrap();
+    let src = CountingSource::new(fx.source());
+    let log = src.log();
+    let mut w = set.whole_disc_reader(&fx.disc, src, None).unwrap();
+    let before = log.count();
+    for u in 0..UNITS {
+        let mut buf = vec![0xAAu8; ALIGNED_UNIT_LEN];
+        w.read_sectors(fx.unit(1, u), 3, &mut buf, true).unwrap();
+        assert!(buf.iter().all(|&b| b == 0), "unit {u} is blanked");
+    }
+    assert_eq!(w.blanked_units(), u64::from(UNITS));
+    let reads = log.count() - before;
+    assert!(
+        reads <= UNITS as usize + 4,
+        "{reads} reads for {UNITS} units: the piece is proven again for each unit"
+    );
+    assert_eq!(
+        read(&mut w, &fx, 0, 0, 10).unwrap(),
+        fx.plain(fx.unit(0, 0), 10)
+    );
+}
+
+// A source that is stopped after `left` more reads.
+struct StoppedAfter {
+    inner: Faulty,
+    left: u32,
+}
+
+impl SectorSource for StoppedAfter {
+    fn capacity_sectors(&self) -> u32 {
+        self.inner.capacity_sectors()
+    }
+    fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], r: bool) -> Result<usize> {
+        if self.left == 0 {
+            return Err(Error::Halted);
+        }
+        self.left -= 1;
+        self.inner.read_sectors(lba, count, buf, r)
+    }
+}
+
+/// A Stop during a side read ends the read as a Stop; it is no evidence about the unit.
+#[test]
+fn a_stop_during_a_side_read_is_a_stop() {
+    let (fx, set, src) = lazy_b(&[K1]);
+    let stopped = StoppedAfter {
+        inner: src,
+        left: 1,
+    };
+    let mut r = set.title_reader(&fx.disc, 0, stopped).unwrap();
+    let got = read(&mut r, &fx, 1, 4, 1);
+    assert!(matches!(got, Err(Error::Halted)), "{:?}", got.err());
+}
+
+// ── Several declared CPS units ──────────────────────────────────────────────
+
+/// A damaged first unit (its flag and sync intact, opening under no key) does not refuse a disc
+/// whose keys are held: the file's next units decide.
+#[test]
+fn a_damaged_first_unit_never_refuses_a_held_key() {
+    let files = [stream(1, 10, Some(K1)), stream(2, 10, Some(K2))];
+    let mut fx = fixture(&files, 2, &[&[0, 1]]);
+    garble_keeping_sync(&mut fx, 1, 0);
+    let calls = Calls::default();
+    let set =
+        resolve(&fx, titles(&[0]), &[Spec::keydb(&[K1, K2], &calls)]).expect("both keys are held");
+    assert_eq!(set.status().keyed, 2);
+    let mut r = set.title_reader(&fx.disc, 0, fx.source()).unwrap();
+    assert_eq!(
+        read(&mut r, &fx, 1, 1, 9).unwrap(),
+        fx.plain(fx.unit(1, 1), 9)
+    );
+}
+
+/// Two units that open prove a key; one does not while the file has more. A first unit under
+/// another held key does not key the file.
+#[test]
+fn one_unit_under_another_key_does_not_key_the_file() {
+    let files = [stream(1, 10, Some(K1)), stream(2, 10, Some(K2))];
+    let mut fx = fixture(&files, 2, &[&[0, 1]]);
+    fx.reencrypt(1, 0, &K1);
+    let calls = Calls::default();
+    let set = resolve(&fx, titles(&[0]), &[Spec::keydb(&[K1, K2], &calls)]).unwrap();
+    assert_eq!(set.status().keyed, 2);
+    let mut r = set.title_reader(&fx.disc, 0, fx.source()).unwrap();
+    assert_eq!(
+        read(&mut r, &fx, 1, 1, 9).unwrap(),
+        fx.plain(fx.unit(1, 1), 9),
+        "K2 keys the file"
+    );
+}
+
+/// When only one of a file's units opens and no source has another key, the file is left to the
+/// proof on arrival: neither keyed by that unit nor refused.
+#[test]
+fn a_file_with_one_opened_unit_is_left_to_arrival() {
+    let files = [stream(1, 10, Some(K1)), stream(2, 10, Some(K3))];
+    let mut fx = fixture(&files, 2, &[&[0], &[1]]);
+    fx.reencrypt(1, 0, &K1);
+    let calls = Calls::default();
+    let set = resolve(&fx, titles(&[0, 1]), &[Spec::keydb(&[K1], &calls)]).unwrap();
+    let (b, n) = fx.file(1);
+    assert_eq!(set.status().keyed, 1);
+    assert_eq!(set.lazy(), &[(b, b + n)]);
+}
+
+/// An empty answer is about the samples it was asked with: the next file is still asked for.
+#[test]
+fn an_empty_answer_for_one_file_still_asks_for_the_next() {
+    let files = [
+        stream(1, 10, Some(K1)),
+        stream(2, 10, Some(K2)),
+        stream(3, 10, Some(K3)),
+    ];
+    let fx = fixture(&files, 3, &[&[0], &[1], &[2]]);
+    let calls = Calls::default();
+    let specs = [Spec::keydb(&[K1], &calls), Spec::online(&[K3], &calls)];
+    let set = resolve(&fx, KeyScope::WholeDisc, &specs).unwrap();
+    assert_eq!(set.status().keyed, 2);
+    assert_eq!(calls.of("online").len(), 2);
+}
+
+/// A source with no base key for the forensic clip is still asked for the forensic set.
+#[test]
+fn an_empty_base_answer_still_asks_for_the_forensic_set() {
+    let fx = fmts_fixture();
+    let calls = Calls::default();
+    let mut online = fmts_online(&calls);
+    online.keys = Vec::new();
+    let specs = [Spec::keydb(&[K1], &calls), online];
+    let set = resolve(&fx, KeyScope::WholeDisc, &specs).expect("the forensic set is asked for");
+    assert_eq!(set.status().forensic, ForensicState::Resolved);
+    let base = calls.of("online").iter().filter(|c| !c.forensic).count();
+    assert_eq!(base, 1, "the clip's base units were asked with once");
+}
+
+/// A title-key file declaring no CPS unit does not leave the online source unasked.
+#[test]
+fn a_declared_count_of_zero_still_asks_the_online_source() {
+    let fx = fixture(&[stream(1, 10, Some(K1))], 0, &[&[0]]);
+    assert_eq!(fx.disc.declared_cps_units(), Some(0));
+    let calls = Calls::default();
+    let set = resolve(&fx, titles(&[0]), &[Spec::online(&[K1], &calls)])
+        .expect("the online source holds the key");
+    assert_eq!(set.status().keyed, 1);
+}
+
+/// KS-10: the files of one title share a key, so one empty answer covers them all. They do not
+/// use up the requests left for a file of another CPS unit, with or without an unreadable file.
+#[test]
+fn files_one_empty_answer_covers_leave_requests_for_the_others() {
+    let files = [
+        stream(1, 10, Some(K2)),
+        stream(2, 10, Some(K2)),
+        stream(3, 10, Some(K3)),
+        stream(4, 10, Some(K3)),
+    ];
+    let fx = fixture(&files, 2, &[&[0, 1], &[2], &[3]]);
+    for (dead, keyed) in [(false, 2), (true, 1)] {
+        let mut src = fx.source();
+        if dead {
+            let (d, n) = fx.file(3);
+            src.kill(d, d + n);
+        }
+        let calls = Calls::default();
+        let specs = [Spec::keydb(&[], &calls), Spec::online(&[K3], &calls)];
+        let set = resolve_from(&fx, &mut src, KeyScope::WholeDisc, &specs)
+            .unwrap_or_else(|e| panic!("dead={dead}: {e}"));
+        assert_eq!(set.status().keyed, keyed, "dead={dead}");
+        assert_eq!(calls.of("online").len(), 2, "dead={dead}");
+    }
+}
+
+/// SG23 on the path a disc with an unreadable file takes: files of two titles never lend each
+/// other units there either.
+#[test]
+fn an_unreadable_file_does_not_let_titles_lend_each_other_units() {
+    let files = [
+        stream(1, 4, Some(K2)),
+        stream(2, 5, Some(K2)),
+        stream(3, 10, Some(K1)),
+    ];
+    let fx = fixture(&files, 2, &[&[0], &[1], &[2]]);
+    let mut src = fx.source();
+    let (d, n) = fx.file(2);
+    src.kill(d, d + n);
+    let calls = Calls::default();
+    let specs = [Spec::online(&[K2], &calls)];
+    let r = resolve_from(&fx, &mut src, titles(&[0, 1, 2]), &specs);
+    assert!(r.is_err(), "no key is held");
+    assert_eq!(calls.len(), 0, "4 and 5 units are too few to ask with");
+}
+
+/// A whole-disc copy needs a file a held key opens, or may still open. A file in the clear is
+/// not one: a copy whose encrypted files are all blank is refused, whatever the declared count.
+#[test]
+fn a_clear_file_does_not_make_an_unkeyed_copy_usable() {
+    for parsed in [true, false] {
+        let files = [stream(1, 10, Some(K2)), stream(2, 10, None)];
+        let mut fx = fixture(&files, 2, &[&[0], &[1]]);
+        if !parsed {
+            fx.disc.aacs.as_mut().unwrap().uk_ro = vec![0u8; 8].into();
+        }
+        let calls = Calls::default();
+        let r = resolve(&fx, KeyScope::WholeDisc, &[Spec::keydb(&[K1], &calls)]);
+        assert_eq!(code(r), E7032, "declared count parsed: {parsed}");
+    }
+}
+
+/// A set acquired for another disc lends nothing: not its keys, not its Volume ID.
+#[test]
+fn a_seed_from_another_disc_is_not_used() {
+    let mut other = two_units();
+    other.disc.aacs.as_mut().unwrap().disc_hash = "0xffff".into();
+    let calls = Calls::default();
+    let seed = resolve(&other, titles(&[0]), &[Spec::keydb(&[K1], &calls)]).unwrap();
+    let mut fx = two_units();
+    fx.disc.aacs.as_mut().unwrap().volume_id = [0u8; 16];
+    let calls = Calls::default();
+    let opts = AcquireOptions {
+        seed: Some(&seed),
+        ..Default::default()
+    };
+    let r = resolve_with(
+        &fx,
+        &mut fx.source(),
+        titles(&[0]),
+        &[Spec::keydb(&[], &calls)],
+        opts,
+        &FakeClock::default(),
+    );
+    assert_eq!(code(r), E7022, "the other disc's key");
+    assert_eq!(calls.of("keydb")[0].vid, None, "the other disc's VID");
+}
+
+// ── One declared CPS unit ───────────────────────────────────────────────────
+
+/// A title in the clear needs no key, even when the disc's main title is encrypted and no
+/// source has its key.
+#[test]
+fn a_clear_title_is_not_refused_for_the_main_titles_key() {
+    let files = [stream(1, 20, Some(K1)), stream(2, 10, None)];
+    let fx = fixture(&files, 1, &[&[0], &[1]]);
+    let calls = Calls::default();
+    let specs = [Spec::keydb(&[], &calls)];
+    let set = resolve(&fx, titles(&[1]), &specs).expect("title 1 is in the clear");
+    assert_eq!((set.status().clear, set.status().keyed), (1, 0));
+    assert_eq!(code(resolve(&fx, titles(&[0]), &specs)), E7022);
+}
+
+/// When read errors leave too little ciphertext to ask the online source with, the refusal
+/// names the read error, not a missing key.
+#[test]
+fn a_disc_too_damaged_to_ask_with_is_a_read_error() {
+    let fx = fixture(&[stream(1, 90, Some(K1))], 1, &[&[0]]);
+    let mut src = fx.source();
+    let (start, end) = (fx.unit(0, 6), fx.unit(0, 90));
+    src.kill(start, end);
+    let calls = Calls::default();
+    let specs = [Spec::keydb(&[], &calls), Spec::online(&[K1], &calls)];
+    let r = resolve_from(&fx, &mut src, titles(&[0]), &specs);
+    assert!(calls.of("online").is_empty(), "too few units to ask with");
+    match r {
+        Err(Error::DiscRead { sector, .. }) => {
+            assert!((u64::from(start)..u64::from(end)).contains(&sector));
+        }
+        other => panic!("expected E6000, got {other:?}"),
+    }
+}
+
+// ── HD DVD ──────────────────────────────────────────────────────────────────
+
+// An HD DVD of one EVOB per `(TITLE_KEY_PTR, its Title Key, packs)`.
+fn hddvd_fx(evobs: &[(u16, [u8; 16], usize)], titles: &[&[usize]]) -> Fx {
+    let mut files: Vec<BdFile> = evobs
+        .iter()
+        .enumerate()
+        .map(|(i, &(ptr, _, packs))| {
+            BdFile::new(format!("HVDVD_TS/FEATURE{i}.EVO"), 0, None)
+                .with_clip(ps_clip_keyed(packs, ptr))
+        })
+        .collect();
+    files.push(BdFile::new("BDMV/index.bdmv", 1, None));
+    let uk_ro = unit_key_ro(AacsVersion::V10, &[[0xEE; 16]; 2], &[1]);
+    let mut img = encrypted_bd_image(&files, &uk_ro);
+    for (f, (_, key, _)) in evobs.iter().enumerate() {
+        encrypt_ps(&mut img, f, key);
+    }
+    let disc = disc_over(&img, &uk_ro, titles, DiscFormat::HdDvd);
+    Fx { img, disc }
+}
+
+// An online service that answers with its keys whatever the samples: the fake's match test
+// knows BD units only.
+fn hddvd_online(keys: &[[u8; 16]], calls: &Calls) -> Spec {
+    Spec {
+        answer: Answer::All,
+        ..Spec::online(keys, calls)
+    }
+}
+
+/// `[HD]` §4.3: a set that lacks a Title Key the content names is not final. The next source is
+/// asked, and what the sources give is combined.
+#[test]
+fn hddvd_sources_complete_each_others_title_keys() {
+    let fx = hddvd_fx(&[(1, K1, 60), (2, K2, 60)], &[&[0, 1]]);
+    let calls = Calls::default();
+    let specs = [Spec::keydb(&[K1], &calls), hddvd_online(&[K2], &calls)];
+    let set = resolve(&fx, titles(&[0]), &specs).expect("the two sources hold both keys");
+    assert_eq!(calls.of("online").len(), 1);
+    assert!(!set.status().best_effort);
+    let mut r = set.title_reader(&fx.disc, 0, fx.source()).unwrap();
+    for f in [0, 1] {
+        assert_eq!(
+            read(&mut r, &fx, f, 0, 20).unwrap(),
+            fx.plain(fx.file(f).0, 20),
+            "file {f}"
+        );
+    }
+}
+
+/// A Title Key the content names and no source holds is a missing key (E7022), refused before
+/// any output; a complete keydb asks nobody else.
+#[test]
+fn hddvd_a_title_key_no_source_holds_is_missing() {
+    let fx = hddvd_fx(&[(1, K1, 60), (2, K2, 60)], &[&[0, 1]]);
+    let calls = Calls::default();
+    let r = resolve(&fx, titles(&[0]), &[Spec::keydb(&[K1], &calls)]);
+    assert_eq!(code(r), E7022);
+    let calls = Calls::default();
+    let specs = [Spec::keydb(&[K1, K2], &calls), hddvd_online(&[], &calls)];
+    resolve(&fx, titles(&[0]), &specs).expect("the keydb holds both");
+    assert!(calls.of("online").is_empty());
+}
+
+/// The keys are proven on the title being ripped, not on the main title only.
+#[test]
+fn hddvd_keys_are_proven_on_the_titles_in_scope() {
+    let fx = hddvd_fx(&[(1, K1, 90), (2, K2, 60)], &[&[0], &[1]]);
+    let calls = Calls::default();
+    let r = resolve(&fx, titles(&[1]), &[Spec::keydb(&[K1], &calls)]);
+    assert_eq!(code(r), E7022, "title 1's key is not held");
+    let r = resolve(&fx, KeyScope::WholeDisc, &[Spec::keydb(&[K1], &calls)]);
+    assert_eq!(code(r), E7032, "a whole-disc copy holds title 1 too");
+    let set = resolve(&fx, titles(&[1]), &[Spec::keydb(&[K1, K2], &calls)]).unwrap();
+    let mut r = set.title_reader(&fx.disc, 1, fx.source()).unwrap();
+    assert_eq!(
+        read(&mut r, &fx, 1, 0, 20).unwrap(),
+        fx.plain(fx.file(1).0, 20)
+    );
+}
+
+/// The online service answers with one base key and no number of its own: the key belongs to the
+/// Title Key number whose packs it opens.
+#[test]
+fn hddvd_a_single_key_is_numbered_by_the_packs_it_opens() {
+    let fx = hddvd_fx(&[(2, K1, 60)], &[&[0]]);
+    let calls = Calls::default();
+    let set = resolve(&fx, titles(&[0]), &[hddvd_online(&[K1], &calls)])
+        .expect("K1 opens the packs that name Title Key 2");
+    let mut r = set.title_reader(&fx.disc, 0, fx.source()).unwrap();
+    assert_eq!(
+        read(&mut r, &fx, 0, 0, 20).unwrap(),
+        fx.plain(fx.file(0).0, 20)
+    );
+}
+
+/// One bad sector in every proof window does not make the packs around it uncheckable: a wrong
+/// key is still found out, and the next source asked.
+#[test]
+fn hddvd_a_bad_sector_does_not_let_a_wrong_key_pass() {
+    let fx = hddvd_fx(&[(1, K1, 60)], &[&[0]]);
+    let mut src = fx.source();
+    let bad = fx.file(0).0 + 55;
+    src.kill(bad, bad + 1);
+    let calls = Calls::default();
+    let specs = [Spec::keydb(&[WRONG], &calls), hddvd_online(&[K1], &calls)];
+    let set = resolve_from(&fx, &mut src, titles(&[0]), &specs).unwrap();
+    assert_eq!(calls.of("online").len(), 1, "the wrong key was found out");
+    assert!(!set.status().best_effort);
+    let mut r = set.title_reader(&fx.disc, 0, fx.source()).unwrap();
+    assert_eq!(
+        read(&mut r, &fx, 0, 0, 20).unwrap(),
+        fx.plain(fx.file(0).0, 20)
+    );
+}
+
+/// With too few samples left in a damaged main title, the units found while probing the files
+/// are sent: the online source is not asked with less than it accepts.
+#[test]
+fn hddvd_damaged_main_samples_are_topped_up_from_the_probes() {
+    let fx = hddvd_fx(&[(1, K1, 270)], &[&[0]]);
+    let mut src = fx.source();
+    // One dead unit in each of the sampler's first five windows (see
+    // `damaged_main_samples_still_reach_the_online_source_after_a_keydb_miss`).
+    for u in [11, 26, 41, 56, 71] {
+        let lba = fx.unit(0, u);
+        src.kill(lba, lba + 3);
+    }
+    let calls = Calls::default();
+    let specs = [Spec::keydb(&[], &calls), hddvd_online(&[K1], &calls)];
+    resolve_from(&fx, &mut src, titles(&[0]), &specs).unwrap();
+    let online = calls.of("online");
+    assert_eq!(online.len(), 1);
+    assert!(
+        online[0].samples >= MIN_SAMPLE_UNITS,
+        "{} samples",
+        online[0].samples
+    );
+}
+
+/// Packs on which no structural check applies prove nothing about a key: the first source's keys
+/// are used as best effort, and the status says so.
+#[test]
+fn hddvd_packs_nothing_can_check_are_best_effort() {
+    use crate::aacs::hddvd::tests::{cpi, nav_pack, video_pack};
+    let clip: Vec<u8> = (0..60)
+        .flat_map(|i| match i % 10 {
+            0 => nav_pack(&cpi(1, i + 1)),
+            _ => video_pack(i as u8),
+        })
+        .collect();
+    let files = [
+        BdFile::new("HVDVD_TS/FEATURE.EVO", 0, None).with_clip(clip),
+        BdFile::new("BDMV/index.bdmv", 1, None),
+    ];
+    let uk_ro = unit_key_ro(AacsVersion::V10, &[[0xEE; 16]], &[1]);
+    let mut img = encrypted_bd_image(&files, &uk_ro);
+    encrypt_ps(&mut img, 0, &K1);
+    let disc = disc_over(&img, &uk_ro, &[&[0]], DiscFormat::HdDvd);
+    let fx = Fx { img, disc };
+    let calls = Calls::default();
+    let specs = [Spec::keydb(&[K1], &calls), hddvd_online(&[K1], &calls)];
+    let set = resolve(&fx, titles(&[0]), &specs).unwrap();
+    assert_eq!((set.status().keyed, set.status().best_effort), (1, true));
+    assert!(calls.of("online").is_empty());
+}
+
+// ── Evidence and the forensic layout ────────────────────────────────────────
+
+/// A title rip keys its title extents when the filesystem cannot be read again, except on a disc
+/// that can carry forensic segments: those would be decrypted with the base key.
+#[test]
+fn an_unreadable_filesystem_is_only_fatal_to_a_title_rip_of_an_fmts_disc() {
+    for (format, refused) in [(DiscFormat::Fmts, true), (DiscFormat::BluRay, false)] {
+        let mut fx = two_units();
+        fx.disc.format = format;
+        let mut src = fx.source();
+        // The Anchor Volume Descriptor Pointer.
+        src.kill(256, 257);
+        let ctx = crate::ctx::Ctx::default();
+        let r = KeyEvidence::from_disc(&fx.disc, &mut src, titles(&[0]), &ctx);
+        assert_eq!(r.is_err(), refused, "{format:?}: {:?}", r.err());
+    }
+}
+
+/// A source that is gone while the forensic segments are read ends the acquisition; it is not
+/// "forensic keys pending" or an unknown phase.
+#[test]
+fn a_source_gone_at_the_forensic_segments_ends_the_acquisition() {
+    let fx = fmts_fixture();
+    for (from, to) in [(0, 16), (20, 36)] {
+        let mut src = fx.source();
+        src.fatal = true;
+        src.kill(fx.unit(1, from), fx.unit(1, to));
+        let calls = Calls::default();
+        let specs = [Spec::keydb(&[K1, K2], &calls), fmts_online(&calls)];
+        let r = resolve_from(&fx, &mut src, titles(&[2]), &specs);
+        assert!(
+            matches!(r, Err(Error::SourceTerminated)),
+            "units {from}..{to}: {r:?}"
+        );
+    }
+}
+
+// `fmts_fixture` with its second segment's packet range set to `start..=end`.
+fn fmts_second_segment(start: u32, end: u32) -> Fx {
+    let mut fx = fmts_fixture();
+    // An 8-byte header, a 16-byte record, then the second record's range at its byte 8.
+    let at = fx.file(2).0 as usize * 2048 + 8 + 16 + 8;
+    fx.img.image[at..at + 4].copy_from_slice(&start.to_be_bytes());
+    fx.img.image[at + 4..at + 8].copy_from_slice(&end.to_be_bytes());
+    fx
+}
+
+/// A segment need not start on a sector: one that starts inside a sector and ends in the next
+/// covers both, and is no reason to refuse the disc.
+#[test]
+fn a_segment_starting_inside_a_sector_has_a_sector_range() {
+    // Packets 645..=650: bytes 123840..124992, sectors 60 and 61 of the clip.
+    let fx = fmts_second_segment(645, 650);
+    let mut src = fx.source();
+    let fs = crate::udf::read_filesystem(&mut src).unwrap();
+    let layout = crate::keys::fmts::layout(&fs, &mut src)
+        .unwrap()
+        .expect("FMTS");
+    let c = fx.file(1).0;
+    assert!(!layout.unresolved);
+    assert_eq!(layout.ranges, [(c, c + 48, 1), (c + 60, c + 62, 2)]);
+}
+
+/// A segment that runs past the end of its clip has no sector range: the disc is refused (E7026),
+/// the segment is never decrypted as base content.
+#[test]
+fn a_segment_past_the_clips_end_refuses() {
+    let fx = fmts_second_segment(640, 1_000_000);
+    let calls = Calls::default();
+    let specs = [Spec::keydb(&[K1, K2], &calls), fmts_online(&calls)];
+    assert_eq!(code(resolve(&fx, titles(&[2]), &specs)), E7026);
+}
+
+/// A key service cannot flood the forensic set: keys past the last index the segment table names
+/// are not kept.
+#[test]
+fn the_forensic_set_ends_at_the_last_index_the_table_names() {
+    let fx = fmts_fixture();
+    let calls = Calls::default();
+    let mut online = fmts_online(&calls);
+    online.fmts.extend((0..300u32).map(|i| {
+        let mut k = [0u8; 16];
+        k[..4].copy_from_slice(&(i + 1).to_be_bytes());
+        k
+    }));
+    let specs = [Spec::keydb(&[K1], &calls), online];
+    let set = resolve(&fx, titles(&[2]), &specs).unwrap();
+    assert_eq!(set.status().forensic, ForensicState::Resolved);
+    assert_eq!(set.0.fmts_keys, [F1, F2]);
+}
