@@ -1872,7 +1872,7 @@ fn mux_to_bytes(
 /// segment_start = position immediately after Segment's id + size bytes.
 fn locate_segment(data: &[u8]) -> (usize, usize) {
     let segment_id_pos = find_id(data, ebml::SEGMENT).expect("segment id not found");
-    // Segment is written via write_id + write_unknown_size: 4 byte id + 8 byte size
+    // The Segment header is a 4 byte id + a fixed 8 byte size
     (segment_id_pos, segment_id_pos + 4 + 8)
 }
 
@@ -6541,5 +6541,33 @@ fn a_short_clip_does_not_change_the_lfe_in_a_truehd_name() {
         ([(three, 60), (two_one, 20)], "Dolby TrueHD 3.0"),
     ] {
         assert_eq!(truehd_name_over("Dolby TrueHD 2.1", 3, &content), want);
+    }
+}
+
+/// Issue #145: `finish` fills in the Segment size, so it ends exactly at the end of the
+/// file. RFC 9559 allows the unknown size only for live output, and mkvmerge hangs on it.
+/// A cut-short file keeps the unknown size.
+#[test]
+fn finish_writes_the_segment_size() {
+    let tracks = [make_video_track(), make_audio_track()];
+    let frames = frames_for(5.0, 1.0);
+    let mut cut = MkvMuxer::new(Cursor::new(Vec::new()), &tracks, None, 0.0, &[]).unwrap();
+    for (t, pts, kf, data) in &frames {
+        cut.write_frame(*t, *pts, *kf, data, None, None).unwrap();
+    }
+    let cut = cut.writer.into_inner();
+    let (_, body) = locate_segment(&cut);
+    assert_eq!(cut[body - 8..body], UNKNOWN_SIZE);
+
+    // With and without cues and tags, and with no frame at all.
+    for frames in [&frames[..], &[]] {
+        let (data, _) = mux_to_bytes(&tracks, &[], frames);
+        let (_, body) = locate_segment(&data);
+        let size = u64::from_be_bytes(data[body - 8..body].try_into().unwrap());
+        assert_eq!(
+            size,
+            (1 << 56) | (data.len() - body) as u64,
+            "the Segment runs to the end of the file"
+        );
     }
 }

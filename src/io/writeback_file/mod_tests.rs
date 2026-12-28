@@ -434,3 +434,19 @@ fn writeback_chunk_env_override_branches() {
     // With the var cleared, the default is returned.
     assert_eq!(writeback_chunk_bytes(), WRITEBACK_CHUNK_BYTES_DEFAULT);
 }
+
+/// A local drive gets minutes, not 60 s, to answer one flush: no system reports progress
+/// inside it, and a slow USB drive emptying its cache is still writing. The two waits of
+/// one `sync_all` stay inside the pipeline's join window, whose error says less.
+#[test]
+fn a_local_drive_gets_minutes_to_answer_a_flush() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = WritebackFile::create(&dir.path().join("out.iso")).unwrap();
+    let join = std::time::Duration::from_secs(crate::io::pipeline::JOIN_TIMEOUT_SECS);
+    assert!(
+        w.timing.stall >= std::time::Duration::from_secs(240),
+        "{:?}",
+        w.timing.stall
+    );
+    assert!(w.timing.stall * 2 < join, "{:?}", w.timing.stall);
+}
