@@ -302,18 +302,22 @@ impl Disc {
                 // 0x20+i: anamorphic discs interleave wide/letterbox/pan-scan variants).
                 // Absent streams get no track; a repeated physical id keeps the first.
                 let mut subtitle_streams: Vec<Stream> = Vec::new();
+                let mut unlisted: Vec<u16> = Vec::new();
                 let mut kept_langs: [Option<&str>; 32] = [None; 32];
                 let n_subs = ts.subtitle_streams.len().min(dvd_title.spst_ctl.len());
                 let resolved_ids = crate::ifo::resolve_subpicture_ids(
                     &dvd_title.spst_ctl[..n_subs],
                     ts.video.aspect,
                 );
-                for (s, sub_id) in ts.subtitle_streams.iter().zip(resolved_ids) {
-                    let Some(sub_id) = sub_id else {
-                        continue;
-                    };
+                let twins = version_twins(ts, vts_title_idx);
+                let own = ts.subtitle_streams.iter().zip(resolved_ids);
+                let own = own.filter_map(|(s, id)| Some((s, id?, false)));
+                for (s, sub_id, borrowed) in own.chain(twin_subtitles(ts, dvd_title, &twins)) {
                     let slot = &mut kept_langs[(sub_id & 0x1F) as usize];
                     if let Some(kept) = slot {
+                        if borrowed {
+                            continue;
+                        }
                         crate::diag::dvd_ctl_duplicate(
                             "spst",
                             ts.vts_number,
@@ -327,6 +331,9 @@ impl Disc {
                     *slot = Some(&s.language);
                     let (forced, qualifier) = subpicture_label(s.code_extension);
                     let pid = crate::mux::ps::dvd_subtitle_pid(sub_id).unwrap_or(sub_id as u16);
+                    if borrowed {
+                        unlisted.push(pid);
+                    }
                     subtitle_streams.push(Stream::Subtitle(SubtitleStream {
                         pid,
                         codec: Codec::DvdSub,
@@ -347,7 +354,10 @@ impl Disc {
                 }
 
                 let mut streams = vec![video_stream.clone()];
-                streams.extend(title_audio_streams(ts, dvd_title, title_number));
+                let (audio, unlisted_audio) =
+                    title_audio_streams(ts, dvd_title, title_number, &twins);
+                streams.extend(audio);
+                unlisted.extend(unlisted_audio);
                 streams.extend(subtitle_streams);
 
                 // The dropped head is angle pieces, which chapter times already leave out (an
@@ -411,6 +421,7 @@ impl Disc {
                             true => ContentSegment::from_cell_extents(&extents),
                             false => Vec::new(),
                         },
+                        unlisted,
                         ..Default::default()
                     },
                     playlist: format!("VTS_{:02}_{}.VOB", ts.vts_number, title_number),
@@ -528,10 +539,54 @@ fn warn_multi_pgc_titles(vmg: &[u8], info: &ifo::DvdInfo) {
     }
 }
 
+// The other titles of the set that are versions of title `at`: over half of its sectors are
+// cells they play too, so the tracks they mark present are stored in this title as well.
+fn version_twins(ts: &ifo::DvdTitleSet, at: usize) -> Vec<&ifo::DvdTitle> {
+    let sectors = |c: &ifo::DvdCell| u64::from(ifo::cell_sectors(c.first_sector, c.last_sector));
+    let cells = &ts.titles[at].cells;
+    let total: u64 = cells.iter().map(sectors).sum();
+    let others = ts.titles.iter().enumerate().filter(|&(i, _)| i != at);
+    others
+        .map(|(_, other)| other)
+        .filter(|other| {
+            let theirs: std::collections::HashSet<_> = (other.cells.iter())
+                .map(|c| (c.first_sector, c.last_sector))
+                .collect();
+            let shared = cells
+                .iter()
+                .filter(|c| theirs.contains(&(c.first_sector, c.last_sector)));
+            shared.map(sectors).sum::<u64>() * 2 > total
+        })
+        .collect()
+}
+
+// The subtitles `t` leaves unmarked and a twin marks, with the sub-stream id the twin gives
+// them; `true` says borrowed.
+fn twin_subtitles<'a>(
+    ts: &'a ifo::DvdTitleSet,
+    t: &ifo::DvdTitle,
+    twins: &[&ifo::DvdTitle],
+) -> Vec<(&'a ifo::DvdSubtitleAttr, u8, bool)> {
+    let n = ts.subtitle_streams.len().min(t.spst_ctl.len());
+    let ids: Vec<_> = (twins.iter())
+        .map(|twin| ifo::resolve_subpicture_ids(&twin.spst_ctl[..n], ts.video.aspect))
+        .collect();
+    (ts.subtitle_streams.iter().enumerate().take(n))
+        .filter(|&(i, _)| ifo::subpicture_stream_id(t.spst_ctl[i], ts.video.aspect).is_none())
+        .filter_map(|(i, s)| Some((s, ids.iter().find_map(|ids| ids[i])?, true)))
+        .collect()
+}
+
 // This title's audio tracks: logical stream i plays the physical stream its PGC_AST_CTL
 // names (libdvdnav semantics), absent streams get no track, a repeated physical id keeps
 // the first. A PGC marking nothing present keeps the positional ids rather than go silent.
-fn title_audio_streams(ts: &ifo::DvdTitleSet, t: &ifo::DvdTitle, title: u16) -> Vec<Stream> {
+// The streams only `twins` mark follow, and their PIDs are returned beside the tracks.
+fn title_audio_streams(
+    ts: &ifo::DvdTitleSet,
+    t: &ifo::DvdTitle,
+    title: u16,
+    twins: &[&ifo::DvdTitle],
+) -> (Vec<Stream>, Vec<u16>) {
     let declared = &ts.audio_streams;
     let any_present = declared
         .iter()
@@ -543,7 +598,20 @@ fn title_audio_streams(ts: &ifo::DvdTitleSet, t: &ifo::DvdTitle, title: u16) -> 
     }
     let mut kept: Vec<(u16, &str)> = Vec::new();
     let mut out = Vec::new();
-    for (i, (a, ctl)) in declared.iter().zip(t.ast_ctl).enumerate() {
+    let mut unlisted = Vec::new();
+    let own = declared.iter().zip(t.ast_ctl).enumerate();
+    let own = own.map(|(i, (a, ctl))| (i, a, ctl, false));
+    let borrowed = declared.iter().enumerate().filter_map(|(i, a)| {
+        let marked = |t: &ifo::DvdTitle| {
+            let ctl = t.ast_ctl.get(i).copied()?;
+            ifo::audio_stream_number(ctl).map(|_| ctl)
+        };
+        if !any_present || marked(t).is_some() {
+            return None;
+        }
+        Some((i, a, twins.iter().find_map(|twin| marked(twin))?, true))
+    });
+    for (i, a, ctl, borrowed) in own.chain(borrowed) {
         let n = if any_present {
             match ifo::audio_stream_number(ctl) {
                 Some(n) => n,
@@ -559,10 +627,16 @@ fn title_audio_streams(ts: &ifo::DvdTitleSet, t: &ifo::DvdTitle, title: u16) -> 
         let pid = ifo::audio_pid(a.codec, n).unwrap_or(0xBD00 + i as u16);
         crate::diag::dvd_audio_route(ts.vts_number, title, i, a, ctl, Some(pid));
         if let Some((_, first)) = kept.iter().find(|(p, _)| *p == pid) {
+            if borrowed {
+                continue;
+            }
             crate::diag::dvd_ctl_duplicate("ast", ts.vts_number, title, pid, first, &a.language);
             continue;
         }
         kept.push((pid, &a.language));
+        if borrowed {
+            unlisted.push(pid);
+        }
         out.push(Stream::Audio(AudioStream {
             pid,
             codec: a.codec,
@@ -580,6 +654,9 @@ fn title_audio_streams(ts: &ifo::DvdTitleSet, t: &ifo::DvdTitle, title: u16) -> 
             let Some(ext_pid) = crate::mux::ps::dvd_mpeg_audio_extension_pid(0xD0 | n) else {
                 continue;
             };
+            if borrowed {
+                unlisted.push(ext_pid);
+            }
             out.push(Stream::Audio(AudioStream {
                 pid: ext_pid,
                 codec: Codec::Mp2,
@@ -592,7 +669,7 @@ fn title_audio_streams(ts: &ifo::DvdTitleSet, t: &ifo::DvdTitle, title: u16) -> 
             }));
         }
     }
-    out
+    (out, unlisted)
 }
 
 #[cfg(test)]

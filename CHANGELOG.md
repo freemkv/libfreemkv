@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- **DVD: both versions of an episode list all their tracks.** Some discs hold each episode twice, one version per language, on the same video, and mark in each only that version's audio and subtitles. The tracks the other version marks are stored there too and are now listed after the title's own; `TitleSelectionEvidence::unlisted` names their PIDs (freemkv#127).
 - **A slow external drive no longer fails a finished write with E9056.** One flush call may now take 4.5 minutes on a local drive; no system reports progress inside it, and a USB drive emptying its cache can need more than the 60 s it had. A network folder keeps the 60 s.
 - **Blu-ray subtitles are no longer shown late.** A PGS subtitle was held until the next one arrived, to learn its length, so it stood in the file seconds after its video. A player that reads little ahead got it too late. It is now written as soon as it is complete, and an MKV gets the length filled in afterwards. The timestamps were right all along, so `ffmpeg -i old.mkv -map 0 -c copy new.mkv` repairs an existing file.
 - **MKV: the Segment size is written when the file is finished.** It was left at "unknown", which makes mkvmerge hang.

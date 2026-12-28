@@ -90,6 +90,10 @@ pub struct TitleSelectionEvidence {
     /// Authored content in play order; empty when the backend cannot describe it exactly.
     pub segments: Vec<ContentSegment>,
     pub episodes: EpisodeEvidence,
+    /// PIDs of tracks stored in this title that its own DVD track table leaves out: another
+    /// version of the same video lists them (say, the other language's). They come after
+    /// the title's own tracks and say nothing about which version this is.
+    pub unlisted: Vec<u16>,
 }
 
 #[cfg(test)]

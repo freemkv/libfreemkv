@@ -3418,6 +3418,8 @@ fn versions_sharing_their_video_list_each_others_tracks_last() {
             (0x22, "und"),
         ])
     );
+    assert_eq!(titles[0].selection_evidence.unlisted, [0x20, 0x21, 0xBD81]);
+    assert_eq!(titles[1].selection_evidence.unlisted, [0x22, 0xBD80]);
 }
 
 /// Titles of one set that play different video prove nothing about each other's tracks.
