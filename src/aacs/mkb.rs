@@ -62,7 +62,8 @@ pub fn walk_mkb(mkb: &[u8]) -> Vec<MkbRecord> {
 }
 
 // THE single MKB record-framing walker: 4-byte header (type + BE24 length) then body, stopping
-// at the `00 000000` end marker. `walk_mkb` and every other MKB walk are built on this.
+// at the `00 000000` end marker. Every walk of a whole MKB is built on this; `mkb_prefix_end`
+// repeats the framing and end rules, for it must tell a cut record from the end: change both.
 pub(crate) fn mkb_records(mkb: &[u8]) -> impl Iterator<Item = (usize, u8, usize)> + '_ {
     let mut pos = 0usize;
     std::iter::from_fn(move || {
@@ -95,8 +96,9 @@ pub(crate) fn mkb_find_body(records: &[MkbRecord], rec_type: u8) -> Option<&[u8]
 /// AACS protection generation a disc carries.
 ///
 /// The content cert type byte distinguishes V10 (`0x00`) from V20 (`0x10`; any other
-/// byte is rejected, see [`super::inf::parse_content_cert`]). A V21 disc carries a V20
-/// cert and is upgraded to `V21` only when the MKB has Variant records `0x2d`/`0x2f`.
+/// byte is rejected, see [`super::inf::parse_content_cert`]). A V21 disc carries a V20 cert, so
+/// [`resolve_aacs_version`] gives V20 for it: only the MKB type ([`MkbType::CategoryC21`])
+/// tells V21, and [`super::variant::is_variant_mkb`] the Variant records.
 ///
 /// Key-storage stride in `Unit_Key_RO.inf` is 48 bytes for V10 and 64
 /// bytes for V20 / V21.

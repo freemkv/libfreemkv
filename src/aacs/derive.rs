@@ -513,9 +513,9 @@ pub enum KeyCandidate {
 ///
 /// PURE DERIVATION — no unit sampling, no validation. `unit_keys` holds every
 /// CPS-unit key the disc's `Unit_Key_RO.inf` yields from the VUK (paired with
-/// its declared CPS-unit number); the caller runs
-/// `decrypt_unit` + `is_clean_ts` to find which one actually opens the
-/// disc. Rungs above the candidate are `None`.
+/// its declared CPS-unit number). Which of them opens the disc is proven by
+/// [`KeyRing::acquire`](crate::keys::KeyRing::acquire), which a [`KeySource`](crate::KeySource)
+/// hands its keys to. Rungs above the candidate are `None`.
 #[derive(Clone)]
 pub struct ResolvedChain {
     pub unit_keys: Vec<(u32, [u8; 16])>,

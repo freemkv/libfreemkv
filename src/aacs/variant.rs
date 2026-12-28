@@ -29,8 +29,8 @@ const KEY_CORRECTION_DATA: [u8; 16] = [0u8; 16];
 /// True iff `records` contains at least one Media Key Variant record.
 ///
 /// The real AACS 2.1 Variant markers — confirmed against a live variant MKB —
-/// are `0x2d` (Encrypted Media Key Variant Data / C) and `0x2f` (Variant Key
-/// Data table, 65,535×16). Both are absent from non-variant 1.0/2.0 MKBs (which
+/// are `0x2d` (the `VARIANTS` table and the Nonce; the C blocks are in `0x0c`) and `0x2f`
+/// (Variant Key Data table, 65,535×16). Both are absent from non-variant 1.0/2.0 MKBs (which
 /// carry only the classical `0x05` Media Key Data and no `0x0c`/`0x2d`/`0x2f`).
 /// The earlier `0x82`/`0x83` guess was speculative and never appeared in any
 /// real MKB.
@@ -377,7 +377,8 @@ fn km_from_slot_inputs(
         kmp[12 + i] ^= uv_bytes[i];
     }
 
-    // Bits 0x02 (SoftKCD) / 0x04 (online challenge) need out-of-band data we don't model.
+    // Bits 0x02 (SoftKCD) / 0x04 (online challenge) need out-of-band data we don't model. Under
+    // a key that does not cover this slot, Kmp is random and so are they.
     if kmp[15] & 0b0000_0010 != 0 {
         return Err(MediaKeyVariantError::SoftCorrectionRequired);
     }
@@ -417,11 +418,11 @@ fn km_from_slot_inputs(
 ///
 /// The one deterministic `Kp → Km` derivation for a variant MKB: tries `pk` (which arrives
 /// without its slot) against every slot and returns the Km for the slot whose full chain passes
-/// the Verify-Media-Key record, so an unverified key is never returned. VID-free — derive the
-/// VUK via [`super::derive::derive_vuk`]; `Kp` comes from [`walk_processing_key`]. Errors:
-/// `NotVariantMkb`, `MkbIncomplete` (also a slot's short tables), `ProcessingKeyUnavailable`
-/// (no slot verified), or, when a slot needs it, `SoftCorrectionRequired` /
-/// `OnlineChallengeRequired` / `VariantsTableUnavailable`.
+/// the Verify-Media-Key record, so an unverified key is never returned. VID-free. Errors:
+/// `NotVariantMkb`, `MkbIncomplete` (also a slot's short tables), `VariantsTableUnavailable`,
+/// and, when no slot verified, `ProcessingKeyUnavailable`, `SoftCorrectionRequired` or
+/// `OnlineChallengeRequired`. The last two read bits of a Kmp nothing has verified: on a real
+/// MKB of many slots they are also what a key that covers no slot gets.
 pub fn derive_media_key_variant(
     mkb_records: &[MkbRecord],
     pk: &[u8; 16],

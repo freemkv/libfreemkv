@@ -1294,3 +1294,44 @@ fn vid_only_surfaces_vid_with_absent_read_data_key() {
         "the VID must propagate even without an RDK"
     );
 }
+
+// No certificate and no index: an AACS 2.x MKB alone marks a live disc as UHD, so bus
+// encryption is assumed; a Blu-ray's MKB does not.
+#[test]
+fn a_missing_cert_and_index_leave_the_mkb_type_to_tell_a_uhd_disc() {
+    use crate::aacs::mkb::{MKB_20_CATEGORY_C, MKB_21_CATEGORY_C, MKB_TYPE_4_PRERECORDED};
+    for (mkb_type, uhd) in [
+        (MKB_20_CATEGORY_C, true),
+        (MKB_21_CATEGORY_C, true),
+        (MKB_TYPE_4_PRERECORDED, false),
+    ] {
+        let mut mkb = vec![0x10, 0x00, 0x00, 0x0C];
+        mkb.extend_from_slice(&mkb_type.to_be_bytes());
+        mkb.extend_from_slice(&77u32.to_be_bytes());
+        mkb.resize(64, 0);
+        let mut disc = MemDisc::new();
+        let udf = build_aacs_fs(
+            &mut disc,
+            &[
+                AacsFile {
+                    name: "Unit_Key_RO.inf",
+                    icb_lba: 60,
+                    data_lba: 5000,
+                    contents: vec![0xAB; 32],
+                },
+                AacsFile {
+                    name: "MKB_RO.inf",
+                    icb_lba: 62,
+                    data_lba: 6000,
+                    contents: mkb,
+                },
+            ],
+        );
+        let src = BusOutcome::Handshake(hs_with(false, None));
+        let st = vid_only(&udf, &mut disc, &src).expect("state");
+        assert_eq!(st.bus_encryption, uhd, "{mkb_type:#x}");
+        let err = super::aacs_verdict(st.bus_encryption, &src).map(|e| e.code());
+        let want = uhd.then_some(crate::error::E_AACS_BUS_KEY_UNAVAILABLE);
+        assert_eq!(err, want, "{mkb_type:#x}");
+    }
+}

@@ -691,16 +691,19 @@ fn read_xpl_capped(
     Ok((bytes.len() <= MAX_XPL_BYTES).then_some(bytes))
 }
 
+/// The name of the Advanced-Content playlist the titles are composed from: the first
+/// `ADV_OBJ/VPLST*.XPL` listed. Its number names its Title Key File too (`aacs::role_paths`).
+pub(crate) fn playlist_name(udf_fs: &udf::UdfFs) -> Option<&str> {
+    udf_fs.find_dir("/ADV_OBJ")?.entries.iter().find_map(|e| {
+        let lower = e.name.to_ascii_lowercase();
+        (!e.is_dir && lower.starts_with("vplst") && lower.ends_with(".xpl")).then_some(&*e.name)
+    })
+}
+
 /// Read the Advanced-Content playlist `ADV_OBJ/VPLST*.XPL`, if present. `Err` only on
 /// a Stop or a dead bus; an unreadable or oversized playlist is logged and reads as absent.
 fn read_adv_obj_xpl(reader: &mut dyn SectorSource, udf_fs: &udf::UdfFs) -> Result<Option<Vec<u8>>> {
-    let Some(dir) = udf_fs.find_dir("/ADV_OBJ") else {
-        return Ok(None);
-    };
-    let Some(name) = dir.entries.iter().find_map(|e| {
-        let lower = e.name.to_ascii_lowercase();
-        (!e.is_dir && lower.starts_with("vplst") && lower.ends_with(".xpl")).then(|| e.name.clone())
-    }) else {
+    let Some(name) = playlist_name(udf_fs) else {
         return Ok(None);
     };
     // The name came from the directory listing, so a failure is a real error.

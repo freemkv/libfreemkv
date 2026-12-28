@@ -280,14 +280,30 @@ impl AacsKeyMap {
         let mut anchors: Vec<u32> = Vec::with_capacity(ranges.len());
         let mut srcs: Vec<usize> = Vec::with_capacity(ranges.len());
         let mut overlapped = false;
+        // Every range's ends are bounds, so a range covers the stretch at `a` when it has
+        // started and not ended there. `open` holds the started ones, latest on top; the ended
+        // ones leave it when they surface, so they are counted apart. Empty ranges cover nothing.
+        let mut ends: Vec<u32> = ranges.iter().filter(|r| r.0 < r.1).map(|r| r.1).collect();
+        ends.sort_unstable();
+        let mut open = std::collections::BinaryHeap::new();
+        let (mut next, mut started, mut ended) = (0usize, 0usize, 0usize);
         for w in bounds.windows(2) {
             let (a, b) = (w[0], w[1]);
-            let mut cover = (0..ranges.len()).rev().filter(|&i| {
-                let r = ranges[i];
-                r.0 <= a && b <= r.1 && r.0 < r.1
-            });
-            let Some(win) = cover.next() else { continue };
-            overlapped |= cover.next().is_some();
+            while let Some(r) = ranges.get(next).filter(|r| r.0 <= a) {
+                if r.0 < r.1 {
+                    open.push(next);
+                    started += 1;
+                }
+                next += 1;
+            }
+            while ends.get(ended).is_some_and(|&end| end <= a) {
+                ended += 1;
+            }
+            while open.peek().is_some_and(|&i| ranges[i].1 <= a) {
+                open.pop();
+            }
+            let Some(&win) = open.peek() else { continue };
+            overlapped |= started - ended > 1;
             if srcs.last() == Some(&win)
                 && let Some(last) = disjoint.last_mut()
                 && last.1 == a
@@ -676,61 +692,102 @@ fn apply_aacs_map(
     Ok(failed)
 }
 
+/// What the last NV_PCK before an HD DVD pack says about it. Where no such NV_PCK is known,
+/// there is no `HdLead`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HdLead {
+    /// That NV_PCK's CPI; `None` when it carries none.
+    pub(crate) cpi: Option<aacs::hddvd::Cpi>,
+    /// A zero-filled hole follows that NV_PCK: it may have held a newer one.
+    pub(crate) after_hole: bool,
+}
+
 /// What a per-pack HD DVD decrypt of one read found.
 #[derive(Debug)]
 pub(crate) struct HdPacks {
-    /// The CPI in force after the read's last pack: the lead CPI of a read that follows it.
-    pub(crate) last_cpi: Option<aacs::hddvd::Cpi>,
-    /// Encrypted packs blanked because no NV_PCK before them gave their EVOBU's CPI.
+    /// What holds after the read's last pack: the lead of a read that follows it.
+    pub(crate) last: Option<HdLead>,
+    /// Encrypted packs blanked because the CPI of their EVOBU is not known.
     pub(crate) blanked: usize,
 }
 
 /// Decrypt the HD DVD packs of `buf` (read at `base_lba`) in place, per `[HD]` §4.3.4.
 ///
-/// Each NV_PCK sets the CPI for the packs after it; `lead` is the CPI in force at the first
-/// pack (from an earlier read). A pack flagged scrambled, or an HL_PCK under a valid KEY_VF, is
-/// decrypted with the Title Key its CPI's `TITLE_KEY_PTR` names (`unit_keys` numbers keys by
-/// that pointer); the map only says which sectors are keyed content. An encrypted pack with no
-/// CPI is blanked and counted. Ciphertext outside the map, under a Segment Key (KEY_VF `01`),
-/// or under a Title Key not held fails loud: shipping it would pass ciphertext as clear.
+/// Each NV_PCK sets the CPI for the packs after it; `lead` holds at the first pack. A scrambled
+/// pack, or an HL_PCK under a valid KEY_VF, opens under the Title Key its `TITLE_KEY_PTR` names
+/// (the number in `unit_keys`); the map only says which sectors are keyed content. An encrypted
+/// pack with no CPI, or one after a hole that fails its payload check, is blanked and counted.
+/// Ciphertext outside the map, under a Segment Key (KEY_VF `01`) or a Title Key not held fails
+/// loud, never passes as clear.
 pub(crate) fn decrypt_hddvd_packs(
     buf: &mut [u8],
     keys: &DecryptKeys,
     base_lba: u32,
     map: &AacsKeyMap,
     content: Option<&[(u32, u32)]>,
-    lead: Option<aacs::hddvd::Cpi>,
+    lead: Option<HdLead>,
 ) -> Result<HdPacks, crate::error::Error> {
-    use aacs::hddvd::{PACK_LEN, PackKind, classify, decrypt_pack, needs_key};
+    use aacs::hddvd::{PACK_LEN, PackKind, classify, decrypt_pack, needs_key, payload_check};
     let DecryptKeys::Aacs { unit_keys, .. } = keys else {
         return Ok(HdPacks {
-            last_cpi: lead,
+            last: lead,
             blanked: 0,
         });
     };
-    let mut cur = lead;
-    let mut jobs: Vec<Option<(&[u8; 16], aacs::hddvd::Cpi)>> =
+    let mut last = lead;
+    // Per pack: its key, its CPI, and whether that CPI is in doubt.
+    let mut jobs: Vec<Option<(&[u8; 16], aacs::hddvd::Cpi, bool)>> =
         Vec::with_capacity(buf.len() / PACK_LEN);
     let mut blank = Vec::new();
+    // An HL_PCK has no scrambling flag. Without a CPI it waits here until a scrambled pack shows
+    // that its EVOBU is encrypted (`[HD]` §4.3: then KEY_VF is valid, and so is the HL_PCK's).
+    let mut highlights = Vec::new();
+    let mut encrypted = false;
     let mut refusal: Option<&'static str> = None;
     for (i, pack) in buf.as_chunks::<PACK_LEN>().0.iter().enumerate() {
         jobs.push(None);
         let lba = base_lba.saturating_add(i as u32);
         let kind = classify(pack);
+        let hole = kind == PackKind::Clear && pack.iter().all(|&b| b == 0);
+        if hole || matches!(kind, PackKind::Nav(_)) {
+            // Another EVOBU starts here, or may have started in the hole.
+            highlights.clear();
+            encrypted = false;
+        }
         if let PackKind::Nav(cpi) = kind {
-            cur = cpi;
+            last = Some(HdLead {
+                cpi,
+                after_hole: false,
+            });
             continue;
         }
-        if content.is_some_and(|r| !lba_in_content_ranges(lba, r)) || !needs_key(kind, cur.as_ref())
+        if hole {
+            if let Some(l) = last.as_mut() {
+                l.after_hole = true;
+            }
+            continue;
+        }
+        let cpi = last.and_then(|l| l.cpi);
+        let unsure = kind == PackKind::Highlight && cpi.is_none();
+        if content.is_some_and(|r| !lba_in_content_ranges(lba, r))
+            || !(unsure || needs_key(kind, cpi.as_ref()))
         {
             continue;
         }
         if map.entry_for(lba).is_none() {
-            refusal.get_or_insert("encrypted pack outside every keyed range");
+            if !unsure {
+                refusal.get_or_insert("encrypted pack outside every keyed range");
+            }
             continue;
         }
-        let Some(cpi) = cur else {
-            blank.push(i);
+        let Some(cpi) = cpi else {
+            if unsure && !encrypted {
+                highlights.push(i);
+            } else {
+                encrypted = true;
+                blank.append(&mut highlights);
+                blank.push(i);
+            }
             continue;
         };
         if cpi.key_vf() != 0b10 {
@@ -738,7 +795,7 @@ pub(crate) fn decrypt_hddvd_packs(
             continue;
         }
         match unit_keys.iter().find(|(n, _)| *n == cpi.title_key_ptr()) {
-            Some((_, kt)) => jobs[i] = Some((kt, cpi)),
+            Some((_, kt)) => jobs[i] = Some((kt, cpi, last.is_some_and(|l| l.after_hole))),
             None => {
                 refusal.get_or_insert("the pack's Title Key is not held");
             }
@@ -748,9 +805,14 @@ pub(crate) fn decrypt_hddvd_packs(
         tracing::error!(target: "freemkv::decrypt", lba = base_lba, code = crate::error::E_DECRYPT_FAILED, why, "HD DVD pack cannot be decrypted");
         return Err(crate::error::Error::DecryptFailed);
     }
+    let unopened = AtomicUsize::new(0);
     let run = |(i, pack): (usize, &mut [u8])| {
-        if let Some((kt, cpi)) = jobs[i] {
+        if let Some((kt, cpi, in_doubt)) = jobs[i] {
             decrypt_pack(pack, kt, &cpi);
+            if in_doubt && payload_check(pack) == Some(false) {
+                pack.fill(0);
+                unopened.fetch_add(1, Ordering::Relaxed);
+            }
         }
     };
     // Three packs make one AACS unit's worth of work.
@@ -772,7 +834,7 @@ pub(crate) fn decrypt_hddvd_packs(
     for &i in &blank {
         buf[i * PACK_LEN..(i + 1) * PACK_LEN].fill(0);
     }
-    if let Some(&first) = blank.first() {
+    if let Some(&first) = blank.iter().min() {
         tracing::warn!(
             target: "freemkv::decrypt",
             lba = base_lba.saturating_add(first as u32),
@@ -780,9 +842,18 @@ pub(crate) fn decrypt_hddvd_packs(
             "encrypted HD DVD pack with no NV_PCK before it: blanked, the rip carries on"
         );
     }
+    let unopened = unopened.into_inner();
+    if unopened > 0 {
+        tracing::warn!(
+            target: "freemkv::decrypt",
+            lba = base_lba,
+            packs = unopened,
+            "HD DVD packs after a hole that the CPI before it does not open: blanked, the rip carries on"
+        );
+    }
     Ok(HdPacks {
-        last_cpi: cur,
-        blanked: blank.len(),
+        last,
+        blanked: blank.len() + unopened,
     })
 }
 

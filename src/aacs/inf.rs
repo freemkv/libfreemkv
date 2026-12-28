@@ -363,7 +363,7 @@ pub struct ContentCert {
     ///
     /// Cert type `0x00` → [`AacsVersion::V10`], `0x10` → [`AacsVersion::V20`];
     /// any other type does not parse. The certificate alone cannot distinguish
-    /// V20 from V21 — Variant detection happens after the MKB walk.
+    /// V20 from V21: only the MKB type does (`MkbType::CategoryC21`).
     pub version: AacsVersion,
 }
 

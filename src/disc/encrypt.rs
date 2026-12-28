@@ -11,8 +11,8 @@ use crate::udf;
 pub(super) struct HandshakeResult {
     pub volume_id: [u8; 16],
     pub read_data_key: Option<[u8; 16]>,
-    /// When `read_data_key` is `None` because the bus-key read FAILED (as opposed
-    /// to a path that never attempts it), the error code from `read_data_keys`.
+    /// Always `None`: the unlockers report a missing bus key, not why it is missing. So an
+    /// empty value in the `aacs_verdict` log says nothing about the bus-key read.
     pub read_data_key_err: Option<u16>,
     /// True when the VID came from an unlocker that unlocked the drive, so bus encryption is
     /// already removed AT THE DRIVE (firmware, not AKE). The bus-key gate must credit this the
@@ -54,7 +54,7 @@ pub(super) enum BusOutcome {
     FileOrIso,
     /// Live drive: the handshake (cert AKE or unlocker OEM VID) produced a result.
     Handshake(HandshakeResult),
-    /// Live drive: the handshake failed with this handshake-class error.
+    /// Live drive: the handshake failed with this error (the bus fault, if a command was lost).
     Failed(Error),
     /// Live drive claimed by a firmware unlocker with no VID.
     FirmwareUnlocked,
@@ -237,7 +237,7 @@ pub(super) fn capture(
                 target: "freemkv::scan",
                 phase = "aacs_capture",
                 error_code = e.code(),
-                "content certificate unreadable; assuming the V20/UHD Unit_Key_RO stride"
+                "content certificate unreadable; Unit_Key_RO stride from the MKB type or index.bdmv"
             );
             None
         }
@@ -252,12 +252,20 @@ pub(super) fn capture(
     let mkb = match Disc::read_mkb_content(reader, udf_fs) {
         Ok(m) => m,
         Err(e) if fatal_read_of(reader, &e) => return Err(e),
-        Err(e) => {
+        Err(Error::AacsNoKeys) => {
             tracing::info!(
                 target: "freemkv::disc",
                 phase = "scan_aacs_mkb",
+                "no MKB on the disc; continuing with an empty MKB (disc-hash lookups are unaffected)."
+            );
+            Vec::new()
+        }
+        Err(e) => {
+            tracing::warn!(
+                target: "freemkv::disc",
+                phase = "scan_aacs_mkb",
                 error_code = e.code(),
-                "MKB unreadable at scan; continuing with an empty MKB (disc-hash lookups are unaffected)."
+                "MKB unreadable at scan; continuing with an empty MKB: only a key found by disc hash can open this disc, and a \"no key\" refusal may be due to this"
             );
             Vec::new()
         }
@@ -358,7 +366,7 @@ struct AacsCertUnlocker<'a> {
     opts: &'a ScanOptions,
 }
 
-/// Why the AACS cert path produced no Volume ID (a dead bus is [`CertFail::Transport`]).
+/// Why the AACS cert path produced no Volume ID (a bus fault is [`CertFail::Transport`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CertUnlockFailure {
     /// No host cert was available from any source (detected before the unlocker runs).
@@ -371,7 +379,8 @@ enum CertUnlockFailure {
     VidUnavailable,
 }
 
-/// A failed cert route: the dead bus aborts the scan, every other failure is recorded.
+/// A failed cert route. A bus fault is recorded as a missing bus key, and ends the scan only if
+/// the drive no longer answers; every other failure is recorded as itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CertFail {
     Transport,
@@ -423,7 +432,7 @@ impl AacsCertUnlocker<'_> {
             freemkv_unlock::DiscKind::Aacs,
             &fu_certs,
         );
-        // `Ok(None)` with certs present = a rejected handshake. `Err` = dead bus.
+        // `Ok(None)` with certs present = a rejected handshake.
         let unlocked = match unlock_res {
             Ok(Some(u)) => u,
             Ok(None) => return Err(CertFail::Other(CertUnlockFailure::Rejected)),
@@ -458,7 +467,7 @@ fn unlock_error_to_error(e: CertUnlockFailure) -> Error {
 }
 
 /// Map a [`CertUnlockFailure`] to a structured [`crate::aacs::trace::UnlockOutcome`]
-/// for the resolution trace (English-free). Scan has no MKB generation to report.
+/// for the scan log (no trace records it). Scan has no MKB generation to report.
 fn cert_unlock_outcome(e: CertUnlockFailure) -> crate::aacs::trace::UnlockOutcome {
     use crate::aacs::trace::UnlockOutcome;
     match e {
@@ -485,8 +494,8 @@ pub(super) fn bus_step_guard<T>(
 }
 
 // The AACS bus step of a live scan, run after the AACS files are captured. A Stop during
-// the AKE is `Halted`; a transport fault is a failed handshake (as in 1.7): a key source
-// may still supply the key, and a truly dead bus fails the reads that follow.
+// the AKE is `Halted`. A transport fault is a failed handshake (as in 1.7), for a key source
+// may still supply the key, unless the drive no longer answers: a dead bus ends the scan.
 pub(super) fn aacs_bus_step(
     session: &mut crate::drive::Drive,
     opts: &ScanOptions,
@@ -505,12 +514,17 @@ pub(super) fn aacs_bus_step(
         Ok(CertRoute::Handshake(h)) => Ok(BusOutcome::Handshake(h)),
         Ok(CertRoute::FirmwareUnlocked) => Ok(BusOutcome::FirmwareUnlocked),
         Err(CertFail::Transport) => {
+            super::scan_reads::check_answers(session)?;
             tracing::warn!(
                 target: "freemkv::disc",
                 phase = "cert_handshake_transport_fault",
                 "AACS cert handshake hit a transport fault; continuing without its Volume ID — a key source may still supply this disc's key."
             );
-            Ok(BusOutcome::Failed(Error::AacsHostCertRejected))
+            // The drive never judged the certificate: `aacs_verdict` records this as a missing
+            // bus key (E7025), not as a rejected certificate.
+            Ok(BusOutcome::Failed(
+                crate::unlock_bridge::unlock_transport_error(),
+            ))
         }
         Err(CertFail::Other(f)) => {
             tracing::info!(

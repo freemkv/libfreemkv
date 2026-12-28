@@ -427,9 +427,15 @@ fn live_unreadable_mkb_is_not_fatal() {
                 .then(|| check(3, 0x11, 0, 0x28))
         }));
     });
-    let d =
-        Disc::scan(&mut rig.drive, &with_hc()).expect("a medium error in the MKB: scan goes on");
+    let (r, ev) = crate::testlog::capture(|| Disc::scan(&mut rig.drive, &with_hc()));
+    let d = r.expect("a medium error in the MKB: scan goes on");
     assert!(!d.titles.is_empty());
+    assert!(
+        aacs_warns(&ev)
+            .iter()
+            .any(|e| e.field("phase") == Some("scan_aacs_mkb") && e.field("error_code").is_some()),
+        "the MKB read failure must be visible: {ev:?}"
+    );
 }
 
 #[test]
@@ -505,7 +511,8 @@ fn bus_disc_failed_handshake_lists_titles_one_error_refuses_keys() {
 }
 
 // A transport fault mid-AKE is a failed handshake, as in 1.7 (BU40N field report): the
-// scan completes and a key source may still supply the key.
+// scan completes and a key source may still supply the key. The drive never judged the host
+// certificate, so the recorded cause is the missing bus key, not a rejected certificate.
 #[test]
 fn transport_fault_mid_ake_is_a_failed_handshake() {
     for bee in [true, false] {
@@ -520,11 +527,34 @@ fn transport_fault_mid_ake_is_a_failed_handshake() {
         );
         if bee {
             assert!(
-                matches!(d.aacs_error, Some(Error::AacsHostCertRejected)),
+                matches!(d.aacs_error, Some(Error::AacsBusKeyUnavailable)),
                 "{:?}",
                 d.aacs_error
             );
         }
+    }
+}
+
+// A bus that dies in the AKE ends the scan with the bus error, whether or not anything is left
+// to read from the disc.
+#[test]
+fn a_bus_that_dies_mid_ake_ends_the_scan() {
+    for bee in [true, false] {
+        let mut rig = Rig::new(bd_disc(Some(bee)), |t| {
+            t.fault_on = Some(is_send_host_cert);
+            t.fail_read = Some(Box::new(|_, _, before| {
+                before
+                    .iter()
+                    .any(|c| is_send_host_cert(c))
+                    .then(|| transport_fault(0x28))
+            }));
+        });
+        let r = Disc::scan(&mut rig.drive, &with_hc());
+        assert!(
+            matches!(&r, Err(e) if e.is_scsi_transport_failure()),
+            "bee={bee}: {:?}",
+            r.map(|d| d.aacs_error)
+        );
     }
 }
 

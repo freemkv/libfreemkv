@@ -162,8 +162,9 @@ impl fu::scsi::ScsiTransport for ScsiAdapter<'_> {
     }
 }
 
-// The one Error for an unlocker's `Transport` (dead bus): `Drive::init` and both
-// scan bus steps (AACS, CSS) abort with it.
+// The one Error for an unlocker's `Transport` (bus fault). `Drive::init` and the scan's CSS
+// step abort with it; the AACS step keeps it as its handshake failure, for a key source may
+// still open the disc.
 pub(crate) fn unlock_transport_error() -> crate::error::Error {
     crate::error::Error::ScsiError {
         opcode: 0,
@@ -209,7 +210,7 @@ fn run(
         match u.unlock(&mut adapter, &ctx) {
             Ok(None) => continue, // not this one's drive
             Ok(Some(unlocked)) => return (u.name(), Ok(Some(unlocked))),
-            Err(e) => return (u.name(), Err(e)), // dead bus — abort
+            Err(e) => return (u.name(), Err(e)), // no further unlocker is tried
         }
     }
     ("", Ok(None))

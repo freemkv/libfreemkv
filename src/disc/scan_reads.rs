@@ -146,6 +146,17 @@ impl<'a> ScanReads<'a> {
     }
 }
 
+/// `Err` when a scan of `source` cannot go on: a Stop, or a drive that no longer answers. For a
+/// command outside these reads that failed at the transport, which alone does not tell a dead
+/// bus from one lost command.
+pub(super) fn check_answers(source: &mut dyn SectorSource) -> Result<()> {
+    let mut sector = [0u8; SECTOR_BYTES];
+    let mut reads = ScanReads::new(source);
+    let read = reads.read_sectors_fua(KNOWN_GOOD_LBA, 1, &mut sector, false, true);
+    // An error that does not end the reads (a medium error) is still an answer.
+    reads.verdict(read.map(|_| ()).or(Ok(())))
+}
+
 impl SectorSource for ScanReads<'_> {
     fn capacity_sectors(&self) -> u32 {
         self.inner.capacity_sectors()

@@ -1,14 +1,15 @@
 //! `DecryptingSectorSource` — wrap any [`SectorSource`] to apply
 //! AACS / CSS in-place decryption on every read.
 //!
-//! The cipher code lives in [`crate::aacs`] and [`crate::css`]; this
-//! decorator calls [`crate::decrypt::decrypt_sectors`] after each read
-//! (a no-op for [`DecryptKeys::None`]).
+//! The cipher code lives in [`crate::aacs`] and [`crate::css`]. After each read an AACS source
+//! decrypts through its key map (per unit, or per pack on HD DVD; inside an armed prefetch
+//! buffer the unit decrypt is deferred), a DVD through its title keys, and any other source
+//! through [`crate::decrypt::decrypt_sectors`] (a no-op for [`DecryptKeys::None`]).
 //!
 //! Composition: `Drive` → `DecryptingSectorSource` → caller sees
 //! plaintext; `DecryptKeys::None` discs pass through unconditionally.
 
-use crate::decrypt::{DecryptKeys, decrypt_sectors, decrypt_sectors_in_content};
+use crate::decrypt::{DecryptKeys, HdLead, decrypt_sectors, decrypt_sectors_in_content};
 use crate::error::{E_CSS_KEY_MISSING, Result};
 use std::sync::Arc;
 
@@ -61,9 +62,10 @@ pub struct DecryptingSectorSource<S: SectorSource> {
     watch_css: bool,
     /// The crack's verdict was scrambled-but-uncrackable: every read refuses (E7023).
     refused: bool,
-    /// HD DVD: the sector after the last read and the CPI in force there, so a read that
-    /// continues it decrypts the packs before its first NV_PCK.
-    hd_cpi: Option<(u32, Option<crate::aacs::hddvd::Cpi>)>,
+    /// HD DVD: the sector after the last read and what its last NV_PCK says there, so a read
+    /// that continues it decrypts the packs before its first NV_PCK. `None` when no NV_PCK is
+    /// known: the next read looks back for one.
+    hd_lead: Option<(u32, HdLead)>,
     // HD DVD: the look-back read buffer, kept so a read that does not continue the last
     // one allocates nothing.
     hd_tmp: Vec<u8>,
@@ -171,7 +173,7 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
             stale_cpi: false,
             watch_css: false,
             refused: false,
-            hd_cpi: None,
+            hd_lead: None,
             hd_tmp: Vec::new(),
             css_titles: None,
         };
@@ -283,10 +285,9 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
         self
     }
 
-    /// Replace the configured keys without unwrapping the decorator.
-    /// Used by `DiscStream::set_raw()` to flip from encrypted-disc
-    /// decryption to a pass-through after the inner reader is already
-    /// owned by the wrapper. For new construction prefer [`new`].
+    /// Replace the configured keys without unwrapping the decorator. Nothing in this crate
+    /// does. Only the keys change: a key ring's map and on-arrival proof stay installed. For
+    /// new construction prefer [`new`].
     ///
     /// [`new`]: Self::new
     pub fn set_keys(&mut self, keys: DecryptKeys) {
@@ -327,7 +328,8 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
         self.inner
     }
 
-    // Decrypt `buf` with the active keys, gated by content ranges when set.
+    // Decrypt `buf` of a source with no key map: CSS or clear. `content` gates nothing here
+    // (see `decrypt_sectors_in_content`): CSS goes by its per-sector scramble flag.
     fn decrypt_buf(
         buf: &mut [u8],
         keys: &mut DecryptKeys,
@@ -435,7 +437,7 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
                 }
             )
         {
-            let lead = self.hd_lead_cpi(lba, &buf[..n]);
+            let lead = self.hd_lead(lba, &buf[..n])?;
             let run = crate::decrypt::decrypt_hddvd_packs(
                 &mut buf[..n],
                 &self.keys,
@@ -445,7 +447,7 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
                 lead,
             )?;
             let sectors = (n / crate::consts::SECTOR_BYTES) as u32;
-            self.hd_cpi = Some((lba.saturating_add(sectors), run.last_cpi));
+            self.hd_lead = run.last.map(|l| (lba.saturating_add(sectors), l));
             self.count_blanked(lba, run.blanked);
             return Ok(n);
         }
@@ -474,9 +476,8 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
             return Ok(n);
         }
 
-        // No map installed: `decrypt_buf` does CSS self-descramble / clear pass-through
-        // (units outside the content extents pass through untouched). A can't-decrypt
-        // (misalignment, or mapless AACS here — a bug) fails loud; broken TS is the muxer's concern.
+        // No map installed: CSS self-descramble (by each sector's flag, not the content
+        // extents) or clear pass-through. Mapless AACS here is a bug and fails loud.
         Self::decrypt_buf(&mut buf[..n], &mut self.keys, lba, content_ref)?;
         Ok(n)
     }
@@ -575,16 +576,16 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
         self.count_blanked(lba, n);
     }
 
-    // The CPI in force at the first pack of a read at `lba`: carried from the read it continues,
-    // else from the nearest NV_PCK before it. `None` when no pack before the read's first
-    // NV_PCK needs a key, or when none is found within `HD_LOOKBACK_SECTORS`.
-    fn hd_lead_cpi(&mut self, lba: u32, buf: &[u8]) -> Option<crate::aacs::hddvd::Cpi> {
+    // What the last NV_PCK before a read at `lba` says: carried from the read it continues, else
+    // from the nearest one before it. `None` when no pack before the read's first NV_PCK needs a
+    // key, or when none is found. `Err` for a Stop or a dead source only.
+    fn hd_lead(&mut self, lba: u32, buf: &[u8]) -> Result<Option<HdLead>> {
         use crate::aacs::hddvd::{PackKind, classify};
         use crate::consts::SECTOR_BYTES;
-        if let Some((next, cpi)) = self.hd_cpi
+        if let Some((next, lead)) = self.hd_lead
             && next == lba
         {
-            return cpi;
+            return Ok(Some(lead));
         }
         let wanted = buf
             .as_chunks::<SECTOR_BYTES>()
@@ -594,33 +595,64 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
             .take_while(|k| !matches!(k, PackKind::Nav(_)))
             .any(|k| matches!(k, PackKind::Scrambled | PackKind::Highlight));
         if !wanted {
-            return None;
+            return Ok(None);
         }
         let floor = lba.saturating_sub(HD_LOOKBACK_SECTORS);
-        let mut end = lba;
-        let tmp = &mut self.hd_tmp;
-        tmp.resize(HD_LOOKBACK_STEP as usize * SECTOR_BYTES, 0);
+        let (mut end, mut step, mut after_hole) = (lba, HD_LOOKBACK_STEP, false);
+        self.hd_tmp
+            .resize(HD_LOOKBACK_STEP as usize * SECTOR_BYTES, 0);
         while end > floor {
-            let start = end.saturating_sub(HD_LOOKBACK_STEP).max(floor);
-            let len = (end - start) as usize * SECTOR_BYTES;
-            let got = self
-                .inner
-                .read_sectors(start, (end - start) as u16, &mut tmp[..len], false)
-                .ok()?;
-            for pack in tmp[..got.min(len)]
-                .as_chunks::<SECTOR_BYTES>()
-                .0
-                .iter()
-                .rev()
-            {
-                if let PackKind::Nav(cpi) = classify(pack) {
-                    return cpi;
+            let n = step.min(end - floor);
+            let tmp = &mut self.hd_tmp[..n as usize * SECTOR_BYTES];
+            match self.inner.read_sectors(end - n, n as u16, tmp, false) {
+                Ok(got) if got >= tmp.len() => {}
+                read => {
+                    if let Err(e) = read {
+                        self.hd_look_back_failed(lba, e)?;
+                    }
+                    // Damage in this step: go on from the nearest sector in growing steps, so
+                    // that it hides no NV_PCK after it. Nothing is known across a bad sector.
+                    if n == 1 {
+                        break;
+                    }
+                    step = 1;
+                    continue;
                 }
             }
-            end = start;
+            for pack in tmp.as_chunks::<SECTOR_BYTES>().0.iter().rev() {
+                if let PackKind::Nav(cpi) = classify(pack) {
+                    return Ok(Some(HdLead { cpi, after_hole }));
+                }
+                after_hole |= pack.iter().all(|&b| b == 0);
+            }
+            end -= n;
+            step = (step * 2).min(HD_LOOKBACK_STEP);
         }
         tracing::warn!(target: "freemkv::decrypt", lba, "no NV_PCK found before an HD DVD read");
-        None
+        Ok(None)
+    }
+
+    // `Err` when `e`, from a look-back before `lba`, ends the read: a Stop, a gone source, or a
+    // transport fault after which `lba`, read a moment ago, does not read either. A sector that
+    // only hangs the drive is damage.
+    fn hd_look_back_failed(&mut self, lba: u32, e: crate::error::Error) -> Result<()> {
+        use crate::keys::evidence::fatal_read_of;
+        if matches!(e, crate::error::Error::Halted) || e.is_source_terminated() {
+            return Err(e);
+        }
+        if fatal_read_of(&self.inner, &e) {
+            let mut sector = [0u8; crate::consts::SECTOR_BYTES];
+            let probe = self
+                .inner
+                .read_sectors_fua(lba, 1, &mut sector, false, true);
+            if let Err(gone) = probe
+                && fatal_read_of(&self.inner, &gone)
+            {
+                return Err(gone);
+            }
+        }
+        tracing::debug!(target: "freemkv::decrypt", lba, error_code = e.code(), "a sector before an HD DVD read is unreadable");
+        Ok(())
     }
 
     fn count_blanked(&self, lba: u32, n: usize) {
