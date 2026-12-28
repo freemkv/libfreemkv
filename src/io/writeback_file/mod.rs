@@ -86,7 +86,8 @@ impl WritebackFile {
     /// or appended files).
     pub fn new(file: File) -> io::Result<Self> {
         let ops = super::flush::os_ops(&file);
-        Self::with_ops(file, ops, FlushTiming::default(), false)
+        let timing = FlushTiming::for_ops(&*ops);
+        Self::with_ops(file, ops, timing, false)
     }
 
     fn with_ops(
@@ -259,8 +260,8 @@ impl WritebackFile {
     /// Drain in-flight writeback, flush the rest, then the final flush
     /// ([`durable_sync_file`](crate::io::durable_sync_file)), in place of `File::sync_all`.
     /// It waits while the flush makes progress and fails with
-    /// [`E_SYNC_TIMEOUT`](crate::error::E_SYNC_TIMEOUT) only after 60 s without any (§2.10);
-    /// a cancelled [`set_halt`](Self::set_halt) token is [`E_HALTED`](crate::error::E_HALTED)
+    /// [`E_SYNC_TIMEOUT`](crate::error::E_SYNC_TIMEOUT) only after a stall window without any
+    /// (§2.10: 60 s on a network folder, 4.5 minutes on a local drive); a cancelled [`set_halt`](Self::set_halt) token is [`E_HALTED`](crate::error::E_HALTED)
     /// at once. Also [`E_SYNC_WORKER_LOST`](crate::error::E_SYNC_WORKER_LOST), or the OS error
     /// of a failed chunk writeback (sticky: later writes fail with it too).
     pub fn sync_all(&mut self) -> io::Result<()> {

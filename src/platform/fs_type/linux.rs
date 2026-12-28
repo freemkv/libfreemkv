@@ -29,16 +29,34 @@ fn classify_f_type(f_type: i64) -> FsType {
     }
 }
 
+// Network filesystems from `<linux/magic.h>` (CIFS_SUPER_MAGIC, SMB2_SUPER_MAGIC,
+// SMB_SUPER_MAGIC, CEPH_SUPER_MAGIC, AFS_SUPER_MAGIC). `f_type` may arrive sign-extended.
+const NETWORK_MAGICS: [u32; 5] = [0xFF53_4D42, 0xFE53_4D42, 0x517B, 0x00C3_6400, 0x5346_414F];
+
+// Whether an `f_type` is a network filesystem. Anything else counts as a drive, FUSE too:
+// it carries USB drives (ntfs-3g) and storage pools.
+fn is_network_f_type(f_type: i64) -> bool {
+    classify_f_type(f_type) == FsType::Nfs || NETWORK_MAGICS.contains(&(f_type as u32))
+}
+
+fn f_type_of(fd: RawFd) -> Option<i64> {
+    // SAFETY: an all-zero `statfs` is a valid value for the call to fill in.
+    let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `fstatfs` only writes the live out-buffer; a bad fd is an error return.
+    let rc = unsafe { libc::fstatfs(fd, &mut buf) };
+    #[allow(clippy::unnecessary_cast)]
+    (rc == 0).then_some(buf.f_type as i64)
+}
+
+/// Whether `fd` is open on a network filesystem; `false` if that cannot be told.
+pub(super) fn is_network_fd_impl(fd: RawFd) -> bool {
+    f_type_of(fd).is_some_and(is_network_f_type)
+}
+
 /// `fstatfs` classification of an open fd. Used by the writeback pipeline,
 /// which knows the open `File` but not its original path.
 pub(super) fn detect_fd_impl(fd: RawFd) -> FsType {
-    let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::fstatfs(fd, &mut buf) };
-    if rc != 0 {
-        return FsType::Unknown;
-    }
-    #[allow(clippy::unnecessary_cast)]
-    classify_f_type(buf.f_type as i64)
+    f_type_of(fd).map_or(FsType::Unknown, classify_f_type)
 }
 
 #[cfg(test)]

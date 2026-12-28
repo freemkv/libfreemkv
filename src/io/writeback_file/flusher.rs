@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use crate::error::Error;
 use crate::halt::{Halt, Stall, StallTimer, WAIT_SLICE};
-use crate::io::flush::{FlushOps, FlushProgress, FlushTiming, Sampler};
+use crate::io::flush::{FLUSH_STALL, FlushOps, FlushProgress, FlushTiming, Sampler};
 
 pub(super) struct Flusher {
     shared: Arc<Shared>,
@@ -156,7 +156,8 @@ impl Flusher {
     ) -> io::Result<()> {
         let progress = self.lock().flush.progress().clone();
         let mut timer = StallTimer::new(self.timing.stall, &progress);
-        let mut sampler = Sampler::new(self.timing.sample_every, self.timing.stall);
+        let mut sampler =
+            Sampler::new(self.timing.sample_every, self.timing.stall.min(FLUSH_STALL));
         let mut st = self.lock();
         loop {
             if let Some(e) = st.error {

@@ -2,8 +2,9 @@
 //!
 //! No OS reports progress inside one `fsync`, so a flush is made of bounded pieces and
 //! every completed piece is progress. A flush fails with `SyncTimeout` (E9056) only after
-//! 60 s with no progress (HR1, Q-B: "fail 60s after writing. detect, if writing keep going
-//! do nothing."); a Stop ends the wait at once.
+//! `FLUSH_STALL` (a network folder) or `LOCAL_FLUSH_STALL` (a drive) with no progress (HR1,
+//! Q-B: "fail 60s after writing. detect, if writing keep going do nothing."); a Stop ends
+//! the wait at once.
 
 use std::fs::File;
 use std::io;
@@ -15,8 +16,15 @@ use super::bounded::{BoundedError, bounded_syscall_stall};
 use crate::error::Error;
 use crate::halt::{Halt, Liveness, StallTimer};
 
-/// T12's window: this long with no flush progress is `SyncTimeout` (E9056).
+/// T12's window on a network folder, which can hang for good: this long with no flush
+/// progress is `SyncTimeout` (E9056).
 pub(crate) const FLUSH_STALL: Duration = Duration::from_secs(60);
+
+/// The same window on a local drive. One flush call can only be waited out: a USB or
+/// shingled drive emptying its cache writes for minutes and reports nothing, while a dead
+/// or unplugged one fails the call with an OS error. `sync_all`'s two waits (drain, final
+/// flush) fit inside the pipeline's join window (`JOIN_TIMEOUT_SECS`).
+pub(crate) const LOCAL_FLUSH_STALL: Duration = Duration::from_secs(270);
 
 /// A shared view of a file's durable-flush progress: the [`Liveness`] every accepted
 /// write and completed flush bumps, the bytes made durable, and the file length.
@@ -87,6 +95,10 @@ pub(crate) trait FlushOps: Send + Sync + 'static {
     fn finish(&self, file: &File) -> io::Result<()>;
     /// A counter that moves while one flush is blocked (Linux NFS `mountstats`).
     fn sample(&self) -> Option<u64>;
+    /// How long one flush may go without progress on this file's storage.
+    fn stall(&self) -> Duration {
+        FLUSH_STALL
+    }
 }
 
 /// Every duration and size of the flusher (§2.10), production values by default.
@@ -101,6 +113,16 @@ pub(crate) struct FlushTiming {
     pub(crate) chunk_max: u64,
     /// How often a blocked wait samples [`FlushOps::sample`].
     pub(crate) sample_every: Duration,
+}
+
+impl FlushTiming {
+    /// Production values, with the stall window of the storage behind `ops`.
+    pub(crate) fn for_ops(ops: &dyn FlushOps) -> Self {
+        Self {
+            stall: ops.stall(),
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for FlushTiming {
@@ -146,20 +168,20 @@ impl Default for DurableTiming {
 /// (starting at the 1 MiB floor, doubling after a fast piece up to 64 MiB, halving after one
 /// over 2 s) and then the file; Linux NFS runs one flush while the mount's `mountstats` write
 /// counters report bytes; macOS (`F_FULLFSYNC`) and Windows (`FlushFileBuffers`) report the
-/// one call's completion. Fails with `SyncTimeout` (E9056) only after 60 s with no
-/// progress; a cancelled `halt` returns `Halted` at once, leaking the worker.
+/// one call's completion. Fails with `SyncTimeout` (E9056) only after 60 s with no progress
+/// on a network folder, 4.5 minutes on a local drive; a cancelled `halt` returns `Halted` at
+/// once, leaking the worker.
 pub fn durable_sync_file(
     file: &File,
     halt: Option<&Halt>,
     on_progress: impl FnMut(u64, u64),
 ) -> io::Result<()> {
-    durable_sync_file_with(
-        file,
-        halt,
-        on_progress,
-        os_ops(file),
-        DurableTiming::default(),
-    )
+    let ops = os_ops(file);
+    let timing = DurableTiming {
+        stall: ops.stall(),
+        ..DurableTiming::default()
+    };
+    durable_sync_file_with(file, halt, on_progress, ops, timing)
 }
 
 // `durable_sync_file` over `ops`, with its timing as a parameter.
@@ -175,7 +197,7 @@ pub(crate) fn durable_sync_file_with(
     let file = Arc::new(file.try_clone()?);
     let progress = Liveness::new();
     let mut timer = StallTimer::new(timing.stall, &progress);
-    let mut sampler = Sampler::new(timing.sample_every, timing.stall);
+    let mut sampler = Sampler::new(timing.sample_every, timing.stall.min(FLUSH_STALL));
     let mut done = 0u64;
     let mut window = timing.window_min.max(1);
     // Linux local: consecutive windows, each completion is progress (§4.5).
@@ -270,7 +292,7 @@ impl Sampler {
             tracing::info!(
                 target: "freemkv::io",
                 waited_s = self.note_after.as_secs(),
-                "durable flush still in progress; waiting while it makes progress"
+                "durable flush still in progress; waiting for the drive"
             );
         }
         if now.duration_since(self.last_at) < self.every {
@@ -315,6 +337,15 @@ fn rc(r: libc::c_int) -> io::Result<()> {
     }
 }
 
+// The stall window of the storage a file is on.
+fn stall_for(network: bool) -> Duration {
+    if network {
+        FLUSH_STALL
+    } else {
+        LOCAL_FLUSH_STALL
+    }
+}
+
 // The production primitives for `file`.
 pub(crate) fn os_ops(file: &File) -> Arc<dyn FlushOps> {
     Arc::new(platform::OsFlushOps::for_file(file))
@@ -330,11 +361,12 @@ mod platform {
         ranged: bool,
         // On NFS: the file's path, to find its mount in /proc/self/mountstats.
         nfs_path: Option<String>,
+        network: bool,
     }
 
     impl OsFlushOps {
         pub(super) fn for_file(file: &File) -> Self {
-            use crate::platform::fs_type::{FsType, detect_fd};
+            use crate::platform::fs_type::{FsType, detect_fd, is_network_fd};
             let fd = file.as_raw_fd();
             let nfs = detect_fd(fd) == FsType::Nfs;
             let regular = file.metadata().is_ok_and(|m| m.is_file());
@@ -345,6 +377,7 @@ mod platform {
             Self {
                 ranged: regular && !nfs,
                 nfs_path,
+                network: is_network_fd(fd),
             }
         }
     }
@@ -393,6 +426,10 @@ mod platform {
             let text = std::fs::read_to_string("/proc/self/mountstats").ok()?;
             parse_mountstats(&text, path)
         }
+
+        fn stall(&self) -> Duration {
+            stall_for(self.network)
+        }
     }
 }
 
@@ -401,11 +438,19 @@ mod platform {
     use super::*;
     use std::os::unix::io::AsRawFd;
 
-    pub(super) struct OsFlushOps;
+    pub(super) struct OsFlushOps {
+        network: bool,
+    }
 
     impl OsFlushOps {
-        pub(super) fn for_file(_file: &File) -> Self {
-            Self
+        pub(super) fn for_file(file: &File) -> Self {
+            // SAFETY: an all-zero `statfs` is a valid value for the call to fill in.
+            let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid fd and a live out-buffer.
+            let known = unsafe { libc::fstatfs(file.as_raw_fd(), &mut fs) } == 0;
+            Self {
+                network: known && fs.f_flags & libc::MNT_LOCAL as u32 == 0,
+            }
         }
     }
 
@@ -435,6 +480,10 @@ mod platform {
         fn sample(&self) -> Option<u64> {
             None
         }
+
+        fn stall(&self) -> Duration {
+            stall_for(self.network)
+        }
     }
 }
 
@@ -442,12 +491,50 @@ mod platform {
 mod platform {
     use super::*;
 
-    pub(super) struct OsFlushOps;
+    pub(super) struct OsFlushOps {
+        network: bool,
+    }
 
     impl OsFlushOps {
-        pub(super) fn for_file(_file: &File) -> Self {
-            Self
+        pub(super) fn for_file(file: &File) -> Self {
+            Self {
+                network: on_network(file),
+            }
         }
+    }
+
+    // Whether `file` is open on a network share: `FileRemoteProtocolInfo` answers for a
+    // remote handle only, and fails for a local one.
+    #[cfg(windows)]
+    fn on_network(file: &File) -> bool {
+        use std::os::windows::io::AsRawHandle;
+
+        const FILE_REMOTE_PROTOCOL_INFO: i32 = 13;
+        unsafe extern "system" {
+            fn GetFileInformationByHandleEx(
+                file: *mut std::ffi::c_void,
+                class: i32,
+                info: *mut std::ffi::c_void,
+                size: u32,
+            ) -> i32;
+        }
+        // FILE_REMOTE_PROTOCOL_INFO is 116 bytes; `u64`s keep it aligned.
+        let mut info = [0u64; 16];
+        // SAFETY: a valid handle and a live buffer of the size passed.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle().cast(),
+                FILE_REMOTE_PROTOCOL_INFO,
+                info.as_mut_ptr().cast(),
+                std::mem::size_of_val(&info) as u32,
+            )
+        };
+        ok != 0
+    }
+
+    #[cfg(not(windows))]
+    fn on_network(_file: &File) -> bool {
+        false
     }
 
     impl FlushOps for OsFlushOps {
@@ -467,6 +554,10 @@ mod platform {
 
         fn sample(&self) -> Option<u64> {
             None
+        }
+
+        fn stall(&self) -> Duration {
+            stall_for(self.network)
         }
     }
 }

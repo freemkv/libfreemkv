@@ -28,6 +28,12 @@ pub fn detect_fd(fd: std::os::unix::io::RawFd) -> FsType {
     linux::detect_fd_impl(fd)
 }
 
+/// Whether the open `fd` is on a network filesystem (NFS, SMB, Ceph, AFS), where a call can
+/// hang for good. `false` when unsure.
+pub(crate) fn is_network_fd(fd: std::os::unix::io::RawFd) -> bool {
+    linux::is_network_fd_impl(fd)
+}
+
 #[cfg(test)]
 #[path = "mod_tests.rs"]
 mod tests;

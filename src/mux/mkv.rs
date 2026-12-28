@@ -1302,7 +1302,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         ebml::write_uint(&mut writer, ebml::EBML_DOC_TYPE_READ_VERSION, 2)?;
         ebml::end_master(&mut writer, ebml_pos)?;
 
-        // Segment (unknown size — we'll write cues at the end)
+        // Segment: the unknown size stands until `finish` fills it in (a cut-short file keeps it).
         ebml::write_id(&mut writer, ebml::SEGMENT)?;
         ebml::write_unknown_size(&mut writer)?;
         let segment_start = writer.stream_position()?;
@@ -2727,6 +2727,9 @@ impl<W: Write + Seek> MkvMuxer<W> {
             self.writer.write_all(&[0u8; 19])?;
         }
         self.writer.seek(std::io::SeekFrom::End(0))?;
+        // The Segment ends here. RFC 9559 §5.1: an unknown size is for live output, and
+        // mkvmerge hangs on it in a file.
+        ebml::end_master(&mut self.writer, self.segment_start - 8)?;
 
         self.writer.flush()?;
         Ok(())
