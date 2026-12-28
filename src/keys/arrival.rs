@@ -2,13 +2,15 @@
 //! `resolve` could not prove up front, the first time one of its encrypted units is read.
 //!
 //! A partner is another readable non-segment `Enc` unit of the piece, from the batch, else one
-//! backward and one forward side read (`recovery = false`, never retried, failures swallowed).
+//! backward and one forward side read (`recovery = false`, never retried; a bad sector there
+//! only means no partner, a Stop or a lost source ends the read).
 //! A held key opening the unit and a partner is `Proven`; else `Provisional` until another
 //! readable unit confirms it. A unit the key does not open is damage, blanked and counted,
 //! when a held key opens a partner or no partner is readable; it stops E7022 when
 //! another held key opens it, when partners are readable and none opens, or when a second
 //! partnerless unit (another LBA) opens under no key before any proof; never in a clear piece.
-//! An image or folder (`StopKind::Image`) never stops: those units are blanked and counted.
+//! An image or folder (`StopKind::Image`) never stops: a unit no held key opens is blanked and
+//! counted, with no partner looked for.
 
 use super::{KeyRing, Proof, ProofCache, StopKind};
 use crate::aacs::content::{
@@ -101,15 +103,7 @@ impl Arrival {
             && aacs_unit_on_grid(unit, self.format)
     }
 
-    // An unopenable unit stops a title rip (E7022); in an image it is blanked and counted.
-    fn refuse(&self, lba: u32, why: &'static str) -> Result<()> {
-        if matches!(self.stop, StopKind::Image) {
-            tracing::warn!(target: "freemkv::keys", lba, why, "no held key opens the unit: blanking it in the image");
-            return Ok(());
-        }
-        Err(self.stop(lba, why))
-    }
-
+    // The stop of an unopenable unit in a title rip (E7022).
     fn stop(&self, lba: u32, why: &'static str) -> Error {
         let err = self.stop.error();
         tracing::error!(
@@ -197,7 +191,8 @@ impl Arrival {
     /// §3.10.1: "The first 16 bytes of each Aligned Unit is used as the seed", and a garbled
     /// head can keep its CPI flag and TS sync. A wrong key opens no unit of the piece; damage
     /// fails one. So it stops only when another held key opens `u`, when readable partners
-    /// exist and no witness opens one, or at a second partnerless unopened unit.
+    /// exist and no witness opens one, or at a second partnerless unopened unit. An image never
+    /// stops, so there the partners are not even read.
     fn unopened(
         &self,
         inner: &mut dyn SectorSource,
@@ -207,6 +202,11 @@ impl Arrival {
         witnesses: &[usize],
         unit_keys: &[(u32, [u8; 16])],
     ) -> Result<()> {
+        // Blanked whatever its partners show: a file no held key opens must not cost an image
+        // copy a side read for each of its units.
+        if matches!(self.stop, StopKind::Image) {
+            return Ok(());
+        }
         let at = lba.saturating_add(u as u32 * UNIT as u32);
         let Some(span) = self.span_at(at) else {
             return Ok(());
@@ -215,11 +215,11 @@ impl Arrival {
         let unit = &buf[u * ALIGNED_UNIT_LEN..(u + 1) * ALIGNED_UNIT_LEN];
         let opens = |p: &[u8], s: usize| self.opens(p, &unit_keys[s].1);
         if self.held(candidate).any(|s| opens(unit, s)) {
-            return self.refuse(at, "another held key opens the unit");
+            return Err(self.stop(at, "another held key opens the unit"));
         }
         // No key held for a piece not resolved clear (a mux given no set): nothing to prove.
         if self.base == 0 && !self.pieces[span.3].2 {
-            return self.refuse(at, "no key held");
+            return Err(self.stop(at, "no key held"));
         }
         // A clear piece has no partners and no key to be wrong: a flagged unit is damage.
         if self.pieces[span.3].2 {
@@ -230,17 +230,17 @@ impl Arrival {
         if vouch(&batch) {
             return Ok(());
         }
-        let side = self.side_partners(inner, at, span);
+        let side = self.side_partners(inner, at, span)?;
         if vouch(&side) {
             return Ok(());
         }
         if !batch.is_empty() || !side.is_empty() {
-            return self.refuse(at, "no held key opens the unit or a partner");
+            return Err(self.stop(at, "no held key opens the unit or a partner"));
         }
         let mut strikes = self.strikes.lock().unwrap_or_else(|e| e.into_inner());
         match strikes.get_mut(span.3) {
             Some(Some(prev)) if *prev != at => {
-                self.refuse(at, "a second partnerless unit no held key opens")
+                Err(self.stop(at, "a second partnerless unit no held key opens"))
             }
             Some(slot) => {
                 *slot = Some(at);
@@ -311,7 +311,7 @@ impl Arrival {
         };
         let mut proven = find(&self.batch_partners(lba, buf, u, span.3));
         if proven.is_none() {
-            proven = find(&self.side_partners(inner, at, span));
+            proven = find(&self.side_partners(inner, at, span)?);
         }
         let id = self.pieces[span.3].0;
         match proven {
@@ -330,13 +330,13 @@ impl Arrival {
     }
 
     // Step 1.2: at most one backward and one forward side read inside U's span, each up to
-    // 32 units, `recovery = false`, never retried. A failure only means "no partner there".
+    // 32 units, `recovery = false`, never retried. A bad sector only means "no partner there".
     fn side_partners(
         &self,
         inner: &mut dyn SectorSource,
         at: u32,
         (start, end, anchor, piece): (u32, u32, u64, usize),
-    ) -> Vec<Vec<u8>> {
+    ) -> Result<Vec<Vec<u8>>> {
         // KS-1 [BD] §3.10.1: "encryption is applied to every Aligned Unit in the file"; units
         // on the file's own grid (KS-2, KS-7 Informative: sectors of a unit are contiguous).
         let first = crate::whole_disc::unit_head(start, anchor);
@@ -348,12 +348,12 @@ impl Arrival {
             if to <= from {
                 continue;
             }
-            let found = self.side_read(inner, from, to, piece);
+            let found = self.side_read(inner, from, to, piece)?;
             if !found.is_empty() {
-                return found;
+                return Ok(found);
             }
         }
-        Vec::new()
+        Ok(Vec::new())
     }
 
     fn side_read(
@@ -362,21 +362,22 @@ impl Arrival {
         from: u64,
         to: u64,
         piece: usize,
-    ) -> Vec<Vec<u8>> {
+    ) -> Result<Vec<Vec<u8>>> {
         let (Ok(lba), Ok(count)) = (u32::try_from(from), u16::try_from(to - from)) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let mut side = vec![0u8; count as usize * SECTOR_BYTES];
         match inner.read_sectors(lba, count, &mut side, false) {
-            Ok(n) => side[..n.min(side.len())]
+            Ok(n) => Ok(side[..n.min(side.len())]
                 .chunks(ALIGNED_UNIT_LEN)
                 .enumerate()
                 .filter(|&(j, c)| self.is_partner(lba + j as u32 * UNIT as u32, c, piece))
                 .map(|(_, c)| c.to_vec())
-                .collect(),
+                .collect()),
+            Err(e) if super::evidence::fatal_read_of(inner, &e) => Err(e),
             Err(e) => {
                 tracing::debug!(target: "freemkv::keys", lba, error = %e, "side read found no partner");
-                Vec::new()
+                Ok(Vec::new())
             }
         }
     }

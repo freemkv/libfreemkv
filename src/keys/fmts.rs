@@ -24,7 +24,7 @@ pub(crate) struct Layout {
     pub(crate) clip: Vec<Extent>,
     /// `[start, end)` sectors and index of each addressable segment.
     pub(crate) ranges: Vec<(u32, u32, u16)>,
-    /// A segment that straddles a clip extent: no defensible sector range.
+    /// A segment that straddles a clip extent or leaves the clip: no defensible sector range.
     pub(crate) unresolved: bool,
 }
 
@@ -58,24 +58,9 @@ pub(crate) fn layout(
     let mut ranges = Vec::with_capacity(segments.len());
     let mut unresolved = false;
     for seg in &segments {
-        let (start, end) = (
-            seg.start_spn as u64 * SPN_BYTES,
-            (seg.end_spn as u64 + 1) * SPN_BYTES,
-        );
-        let (Some(a), Some(b)) = (
-            clip_byte_to_lba(&clip, start),
-            clip_byte_to_lba(&clip, end.saturating_sub(1)),
-        ) else {
-            unresolved = true;
-            continue;
-        };
-        if seg.start_spn <= seg.end_spn
-            && b >= a
-            && (b - a) as u64 == (end - 1 - start) / SECTOR_BYTES_U64
-        {
-            ranges.push((a, b + 1, seg.index));
-        } else {
-            unresolved = true;
+        match segment_range(&clip, seg) {
+            Some((a, b)) => ranges.push((a, b, seg.index)),
+            None => unresolved = true,
         }
     }
     Ok(Some(Layout {
@@ -84,6 +69,20 @@ pub(crate) fn layout(
         ranges,
         unresolved,
     }))
+}
+
+// The `[start, end)` sectors `seg` touches, or `None` when they are not one run of the clip.
+fn segment_range(clip: &[Extent], seg: &Segment) -> Option<(u32, u32)> {
+    if seg.start_spn > seg.end_spn {
+        return None;
+    }
+    let first = seg.start_spn as u64 * SPN_BYTES;
+    let last = (seg.end_spn as u64 + 1) * SPN_BYTES - 1;
+    let a = clip_byte_to_lba(clip, first)?;
+    let b = clip_byte_to_lba(clip, last)?;
+    // Counted in the clip's sectors: a segment need not start on one.
+    let run = last / SECTOR_BYTES_U64 - first / SECTOR_BYTES_U64;
+    (u64::from(b.checked_sub(a)?) == run).then_some((a, b.saturating_add(1)))
 }
 
 /// What the index-1 anchor produced.
@@ -97,17 +96,19 @@ pub(crate) enum Anchor {
     Missing(Option<Error>),
 }
 
-// Aligned unit `index` of `seg`: clip byte `start_spn * 192 + index * 6144`.
+// Aligned unit `index` of `seg`: clip byte `start_spn * 192 + index * 6144`. `None`: a bad
+// sector, or past the clip. A Stop or a lost source is `Err`, never a fault.
 fn read_unit(
     reader: &mut dyn SectorSource,
     clip: &[Extent],
     seg: &Segment,
     index: usize,
-) -> Option<Vec<u8>> {
+) -> Result<Option<Vec<u8>>> {
     let byte = seg.start_spn as u64 * SPN_BYTES + index as u64 * ALIGNED_UNIT_LEN as u64;
-    let lba = clip_byte_to_lba(clip, byte)?;
-    // Any failed read is a fault here, a Stop included: the anchor goes Pending.
-    super::evidence::read_unit(reader, lba).ok().flatten()
+    match clip_byte_to_lba(clip, byte) {
+        Some(lba) => super::evidence::read_unit(reader, lba),
+        None => Ok(None),
+    }
 }
 
 /// Whether the forensic segments read in the clear: the first unit of each of up to
@@ -124,7 +125,7 @@ pub(crate) fn segments_clear(
     }
     for seg in layout.segments.iter().take(MAX_ANCHOR_ATTEMPTS) {
         halt.check()?;
-        match read_unit(reader, &layout.clip, seg, 0) {
+        match read_unit(reader, &layout.clip, seg, 0)? {
             Some(u) if !crate::aacs::content::aacs_unit_encrypted(&u, format) => {}
             _ => return Ok(false),
         }
@@ -152,12 +153,16 @@ pub(crate) fn anchor(
             if halt.is_some_and(|h| h.is_cancelled()) {
                 return Err(Error::Halted);
             }
-            let batch: Option<Vec<Vec<u8>>> = (0..BATCH_UNITS)
-                .map(|p| read_unit(reader, &layout.clip, seg, p * 2 + phase))
-                .collect();
-            let Some(batch) = batch else {
+            let mut batch = Vec::with_capacity(BATCH_UNITS);
+            for p in 0..BATCH_UNITS {
+                match read_unit(reader, &layout.clip, seg, p * 2 + phase)? {
+                    Some(u) => batch.push(u),
+                    None => break,
+                }
+            }
+            if batch.len() < BATCH_UNITS {
                 continue;
-            };
+            }
             asked = true;
             match ask(&batch) {
                 // KS-26 (evidence): a non-empty reply to an index-1 batch is the whole set.
@@ -193,6 +198,7 @@ pub(crate) fn phases(
             return Err(Error::Halted);
         }
         let tag = (i + 1) as u16;
+        let mut fatal = None;
         let probe = probe_index_phase(
             &layout.segments,
             tag,
@@ -200,8 +206,19 @@ pub(crate) fn phases(
             MAX_ANCHOR_ATTEMPTS,
             format,
             key,
-            |seg, unit| read_unit(reader, &layout.clip, seg, unit),
+            |seg, unit| {
+                if fatal.is_some() {
+                    return None;
+                }
+                read_unit(reader, &layout.clip, seg, unit).unwrap_or_else(|e| {
+                    fatal = Some(e);
+                    None
+                })
+            },
         );
+        if let Some(e) = fatal {
+            return Err(e);
+        }
         match probe {
             IndexProbe::Phase(p) => {
                 out.insert(tag, p);

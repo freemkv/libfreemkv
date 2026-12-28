@@ -187,3 +187,33 @@ fn fill_base_key_gaps_sorts_cuts_that_arrive_in_table_order_not_lba_order() {
     // The load-bearing invariant: exactly one range covers every content LBA.
     assert_gapless(&ext, &forensic, &fills);
 }
+
+// A segment has a sector range only where its sectors are one run on the disc: across two
+// extents of the clip that follow each other, never across a gap.
+#[test]
+fn a_segment_range_is_one_run_of_sectors() {
+    let clip = |second: u32| {
+        [100, second].map(|start_lba| Extent {
+            start_lba,
+            sector_count: 60,
+        })
+    };
+    let seg = |start_spn, end_spn| Segment {
+        index: 1,
+        start_spn,
+        end_spn,
+    };
+    // Packets 630..=650: bytes 120960..124992, sectors 59, 60 and 61; 60 is the second extent's.
+    assert_eq!(super::segment_range(&clip(500), &seg(630, 650)), None);
+    assert_eq!(
+        super::segment_range(&clip(160), &seg(630, 650)),
+        Some((159, 162))
+    );
+    assert_eq!(
+        super::segment_range(&clip(500), &seg(640, 671)),
+        Some((500, 503)),
+        "one whole unit"
+    );
+    assert_eq!(super::segment_range(&clip(500), &seg(650, 640)), None);
+    assert_eq!(super::segment_range(&clip(500), &seg(1270, 1280)), None);
+}

@@ -1,8 +1,8 @@
 //! Key sources — the layer that hands libfreemkv a disc's terminal Unit Keys.
 //!
 //! libfreemkv performs NO key lookup. An application resolves a disc's keys through one or more
-//! [`KeySource`]s, each an adapter over a backing store (a keydb file, a key server, the
-//! mapfile cache) that returns the disc's terminal **Unit Keys**
+//! [`KeySource`]s, each an adapter over a backing store (a keydb file, a key server) that
+//! returns the disc's terminal **Unit Keys**
 //! ([`crate::aacs::types::UnitKey`]), orchestrating derivation via the [`ResolveCtx`] handed to
 //! it and libfreemkv's own crypto primitives. libfreemkv owns the crypto; a source owns only
 //! PATH ORCHESTRATION.
@@ -18,8 +18,8 @@ use std::sync::Arc;
 /// The key service identifies a key by which of the submitted units it decrypts, so too few
 /// samples can return a key that matches an incidental unit rather than the one asked about (a
 /// false positive); this many make a request unambiguous. Canonical here so both
-/// `freemkv-keysources`'s online source and libfreemkv's own FMTS forensic query
-/// ([`crate::mux`]) agree on one value.
+/// `freemkv-keysources`'s online source and libfreemkv's own requests, the FMTS forensic one
+/// included ([`KeyRing::acquire`](crate::keys::KeyRing::acquire)), agree on one value.
 pub const MIN_SAMPLE_UNITS: usize = 8;
 
 /// A set of encrypted content-unit samples PROVEN to carry at least
@@ -346,8 +346,8 @@ pub trait KeySource {
     /// forensic index (element `i` carries `UnitKey.idx == i`, forensic index
     /// `i + 1`). The source hands back the COMPLETE set it holds; the caller
     /// trusts any non-empty result as all of them and never assumes a fixed count.
-    /// Defaults to empty: a source with no forensic material (a plain keydb, the
-    /// mapfile) opts out, and only an FMTS disc's key acquisition ever calls this.
+    /// Defaults to empty: a source with no forensic material (a plain keydb) opts
+    /// out, and only an FMTS disc's key acquisition ever calls this.
     fn get_fmts_indexes(&self, _ctx: &dyn ResolveCtx) -> Result<Vec<UnitKey>, Error> {
         Ok(Vec::new())
     }
@@ -363,22 +363,24 @@ pub trait KeySource {
         Vec::new()
     }
 
-    /// A short, stable identifier for this source kind (`"keydb"`, `"online"`,
-    /// `"mapfile"`, …). For logging which source produced a key, and for
-    /// composition/ordering. A format string, not user-facing English.
+    /// A short, stable identifier for this source kind (`"keydb"`, `"online"`, …). For
+    /// logging which source produced a key, and for composition/ordering. A format string,
+    /// not user-facing English.
     fn label(&self) -> &'static str {
         "source"
     }
 
     /// Whether this source's answer depends on the content samples it is sent. `true` (the
-    /// default): `KeyRing::resolve` asks it once per unopened piece, with that piece's
-    /// samples. `false` (a keydb keyed by disc hash): asked once per resolve (KU §2.3 step 8).
+    /// default): `KeyRing::acquire` asks it with the main title's samples when the disc declares
+    /// one CPS unit, else with those of a piece no held key opens, piece by piece until it has
+    /// answered twice with no key. `false` (a keydb keyed by disc hash): asked once per acquire
+    /// (KU §2.3 step 8).
     fn answer_depends_on_samples(&self) -> bool {
         true
     }
 
     /// Whether this source's most recent failed request got NO answer at all (DNS, connect or
-    /// idle stall: transport class). Only then does `resolve` retry it, until 60 s pass with no
+    /// idle stall: transport class). Only then does `acquire` retry it, until 60 s pass with no
     /// answer (KU §2.3 step 8, J13, J15). Default `false`: never retried, so a source that
     /// answered (a 5xx, 401, 429) is never asked twice.
     fn last_failure_was_transport(&self) -> bool {
@@ -468,10 +470,9 @@ pub(crate) fn encrypted_units_outside(
             // abandon the rest of the extent (the old `break` blinded the sampler).
             match reader.read_sectors(lba, count, &mut buf, false) {
                 Ok(_) => {}
-                // A Stop ends sampling: every remaining probe would only re-hit the drive.
-                Err(crate::error::Error::Halted) => return out,
-                // A dead bus or gone source is not a bad probe: stop rather than skip on.
-                Err(e) if e.is_scsi_transport_failure() || e.is_source_terminated() => return out,
+                // A Stop, a dead bus or a gone source is not a bad probe: every remaining one
+                // would only re-hit the drive.
+                Err(e) if crate::keys::evidence::fatal_read_of(reader, &e) => return out,
                 Err(_) => continue,
             }
             for i in 0..units_this as usize {

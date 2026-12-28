@@ -84,8 +84,8 @@ pub struct AcquireOptions<'a> {
     /// Filled with the per-source walk on `Ok` and on `Err` alike, so a refusal still says
     /// which source answered what. It holds labels, node enums and counts, never key bytes.
     pub trace: Option<&'a Mutex<ResolutionTrace>>,
-    /// The op's progress (stop design §2.1, T29): every source call runs
-    /// [`busy`](Liveness::busy) on it, and each source's ctx hands it out.
+    /// The op's progress (stop design §2.1, T29): every source call, and each wait before
+    /// a retry, runs [`busy`](Liveness::busy) on it, and each source's ctx hands it out.
     pub liveness: Option<&'a Liveness>,
 }
 
@@ -173,7 +173,7 @@ pub struct KeySetStatus {
     /// The `label()` of the source whose key keyed the first keyed piece (`"seed"` for a
     /// key the seed set held).
     pub origin: Option<&'static str>,
-    /// HD DVD: the single declared key was applied without proof (KU §2.6).
+    /// HD DVD: the Title Keys were applied without proof, as no pack could be checked (KU §2.6).
     pub best_effort: bool,
     /// Key-source requests `resolve` made (retries of one request count once).
     pub requests: u32,
@@ -340,8 +340,9 @@ impl KeyRing {
     /// format's own detector reads in the clear asks no source, whatever key files it declares.
     ///
     /// `Err` refuses the rip before any output: E7022 (a title piece is Missing), E7032 (an
-    /// image or folder piece is Missing), E7013 (a single declared key opens none of the
-    /// ciphertext), E7026 (forensic keys Missing), E7028–30 and E7035–41 (a source failed), `Halted`.
+    /// image or folder piece is Missing), E7013 (a single declared key, or an HD DVD's Title
+    /// Keys, open none of the ciphertext), E7026 (forensic keys Missing), E7028–30 and E7035–41
+    /// (a source failed), E6000 (read errors left too little to ask a source with), `Halted`.
     pub fn acquire(
         ev: &KeyEvidence,
         sampler: &mut Sampler,

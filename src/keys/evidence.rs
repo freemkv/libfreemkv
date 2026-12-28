@@ -4,10 +4,10 @@
 //! scanned disc through [`KeyEvidence::from_disc`].
 
 use super::KeyScope;
+use crate::aacs::mkb::{AacsVersion, mkb_type};
 use crate::ctx::Ctx;
 use crate::disc::{ContentFormat, Disc, DiscFormat, Extent};
 use crate::error::{Error, Result};
-use crate::halt::Halt;
 use crate::sector::SectorSource;
 use crate::whole_disc::{UNIT, UnitSpan, probe_units, unit_head};
 
@@ -67,6 +67,12 @@ impl Piece {
 
     pub(crate) fn ranges(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
         self.spans.iter().map(|&(s, n, _)| (s, s.saturating_add(n)))
+    }
+
+    // Whether one title plays both: only then may one lend the other samples (SG23), or one
+    // answer cover both (KS-10).
+    pub(crate) fn shares_title(&self, other: &Piece) -> bool {
+        self.titles.iter().any(|t| other.titles.contains(t))
     }
 
     // Unit heads on the piece's grid, as (first head, unit count) per span. A unit that
@@ -158,8 +164,9 @@ impl KeyEvidence {
 
     /// Evidence from a scanned disc over its raw `reader` (the interim adapter until the
     /// Layout stage supplies pieces). Reads the filesystem for the stream files and the
-    /// forensic layout. An unreadable filesystem fails a `WholeDisc` scope; a title scope
-    /// falls back to its title extents. A clear disc, or `KeyScope::None`, reads nothing.
+    /// forensic layout. An unreadable filesystem fails a `WholeDisc` scope and an AACS 2.1
+    /// disc, whose forensic layout it holds; another title scope falls back to its title
+    /// extents. A clear disc, or `KeyScope::None`, reads nothing.
     pub fn from_disc(
         disc: &Disc,
         reader: &mut dyn SectorSource,
@@ -196,6 +203,9 @@ impl KeyEvidence {
             _ => (0..disc.titles.len()).collect(),
         };
         let n_declared = disc.declared_cps_units();
+        // AACS 2.1: the only discs with forensic segments.
+        let forensic = disc.format == DiscFormat::Fmts
+            || mkb_type(&inputs.mkb).is_some_and(|t| t.generation() == AacsVersion::V21);
         ev.aacs = Some(AacsEvidence {
             version: inputs.version,
             mkb: inputs.mkb,
@@ -209,11 +219,12 @@ impl KeyEvidence {
         // the metadata partition prefetched, so the tree walk and every stream file's File
         // Entry cost a few commands, not one per sector.
         let mut buffered = crate::udf::BufferedSectorReader::new(reader, FS_BATCH_SECTORS);
-        // An unreadable filesystem fails a whole-disc copy (it would otherwise ship
-        // ciphertext); a title rip keys its title extents instead.
+        // An unreadable filesystem fails a whole-disc copy (it would otherwise ship ciphertext)
+        // and an FMTS disc (its segments would be keyed as base content); another title rip
+        // keys its title extents instead.
         let fs = match buffered_filesystem(&mut buffered) {
             Ok(fs) => Some(fs),
-            Err(e) if whole => return Err(e),
+            Err(e) if whole || forensic || fatal_read_of(&buffered, &e) => return Err(e),
             Err(e) => {
                 tracing::warn!(target: "freemkv::keys", error = %e, "no filesystem: keying title extents");
                 None
@@ -222,7 +233,7 @@ impl KeyEvidence {
         let files = match &fs {
             Some(fs) => match crate::whole_disc::content_files_in(fs, &mut buffered) {
                 Ok(f) => f,
-                Err(e) if whole => return Err(e),
+                Err(e) if whole || fatal_read_of(&buffered, &e) => return Err(e),
                 Err(e) => {
                     tracing::warn!(target: "freemkv::keys", error = %e, "no file list: keying title extents");
                     Vec::new()
@@ -232,8 +243,7 @@ impl KeyEvidence {
         };
         ev.no_stream_files = files.is_empty();
         ev.pieces = pieces(disc, &files, &sel, whole);
-        // HD DVD: listed whatever the declared count (acquisition judges a copy in the clear
-        // from its pieces before it refuses a multi-key HD DVD); it has no forensic layout.
+        // An HD DVD has no forensic layout.
         if !ev.container.aacs_per_pack() {
             ev.fmts = match &fs {
                 Some(fs) => super::fmts::layout(fs, &mut buffered)?,
@@ -464,13 +474,6 @@ pub(crate) struct ReadStats {
     pub(crate) slowest: std::time::Duration,
 }
 
-/// A sampled unit: `Enc` ciphertext, `Clear`, or a `Fault` (a soft read error).
-pub(crate) enum Sample {
-    Enc(Vec<u8>),
-    Clear,
-    Fault,
-}
-
 impl<'a> Sampler<'a> {
     /// A sampler over the raw source `reader`.
     pub fn new(reader: &'a mut dyn SectorSource) -> Self {
@@ -504,78 +507,6 @@ impl<'a> Sampler<'a> {
         r
     }
 
-    // Up to 32 units on `p`'s grid (KU §2.3 step 7), skipping FMTS segment units, each
-    // judged by the container's own encrypted test.
-    pub(crate) fn probe(
-        &mut self,
-        p: &Piece,
-        segments: &[(u32, u32)],
-        format: ContentFormat,
-        halt: &Halt,
-    ) -> Result<(u64, Vec<Sample>)> {
-        let (units, lbas) = probe_lbas(p, segments);
-        let mut out = Vec::new();
-        for lba in lbas {
-            halt.check()?;
-            out.push(match self.unit(lba)? {
-                Some(u) if crate::aacs::content::aacs_unit_encrypted(&u, format) => Sample::Enc(u),
-                Some(_) => Sample::Clear,
-                None => Sample::Fault,
-            });
-        }
-        Ok((units, out))
-    }
-
-    // The first encrypted unit on `p`'s probe grid, stopping there: a stream file sits in one
-    // CPS unit (KS-10), so one unit names its key. (grid units, the unit, soft faults seen).
-    pub(crate) fn first_encrypted(
-        &mut self,
-        p: &Piece,
-        segments: &[(u32, u32)],
-        format: ContentFormat,
-        halt: &Halt,
-    ) -> Result<(u64, Option<Vec<u8>>, usize)> {
-        let (units, lbas) = probe_lbas(p, segments);
-        let mut faults = 0;
-        for lba in lbas {
-            halt.check()?;
-            match self.unit(lba)? {
-                Some(u) if crate::aacs::content::aacs_unit_encrypted(&u, format) => {
-                    return Ok((units, Some(u), faults));
-                }
-                Some(_) => {}
-                None => faults += 1,
-            }
-        }
-        Ok((units, None, faults))
-    }
-
-    // Up to `n` encrypted units on `p`'s probe grid: enough ciphertext to ask a source for a
-    // unit the first request left unopened.
-    pub(crate) fn encrypted_units(
-        &mut self,
-        p: &Piece,
-        segments: &[(u32, u32)],
-        format: ContentFormat,
-        halt: &Halt,
-        n: usize,
-    ) -> Result<Vec<Vec<u8>>> {
-        let (_, lbas) = probe_lbas(p, segments);
-        let mut out = Vec::new();
-        for lba in lbas {
-            if out.len() >= n {
-                break;
-            }
-            halt.check()?;
-            if let Some(u) = self.unit(lba)?
-                && crate::aacs::content::aacs_unit_encrypted(&u, format)
-            {
-                out.push(u);
-            }
-        }
-        Ok(out)
-    }
-
     // Up to `n` encrypted units spread over the main feature, none from an FMTS segment
     // (`segments`: its units carry a forensic key, not the unit key).
     pub(crate) fn main_samples(
@@ -601,9 +532,9 @@ impl<'a> Sampler<'a> {
     }
 }
 
-// The units `probe` samples on `p`'s grid: (the grid's unit count, their LBAs), FMTS
-// segment units skipped.
-fn probe_lbas(p: &Piece, segments: &[(u32, u32)]) -> (u64, Vec<u32>) {
+// The units sampled on `p`'s grid (KU §2.3 step 7), at most 32: (the grid's unit count, their
+// LBAs), FMTS segment units skipped.
+pub(crate) fn probe_lbas(p: &Piece, segments: &[(u32, u32)]) -> (u64, Vec<u32>) {
     let grid = p.grid();
     let units: u64 = grid.iter().map(|g| g.1).sum();
     let mut out = Vec::new();

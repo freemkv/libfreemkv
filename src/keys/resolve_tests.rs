@@ -28,3 +28,41 @@ fn sector_at_refuses_an_lba_beyond_u32() {
     assert_eq!(sector_at(&e, 0), Some((u32::MAX, 10)));
     assert_eq!(sector_at(&e, 1), None);
 }
+
+// Every unit flagged encrypted.
+struct AllEncrypted;
+
+impl SectorSource for AllEncrypted {
+    fn capacity_sectors(&self) -> u32 {
+        1000
+    }
+    fn read_sectors(&mut self, _: u32, count: u16, buf: &mut [u8], _: bool) -> Result<usize> {
+        let n = count as usize * PACK_LEN;
+        buf[..n].fill(0xC0);
+        Ok(n)
+    }
+}
+
+// Sampled ciphertext is bounded over all pieces: units past the budget are not kept, and count
+// as unread, so their piece is left to the proof on arrival instead of being taken for clear.
+#[test]
+fn sampled_ciphertext_stays_within_its_budget() {
+    let mut src = AllEncrypted;
+    let mut sampler = Sampler::new(&mut src);
+    let mut room = 5 * ALIGNED_UNIT_LEN;
+    let mut probe = |room: &mut usize| {
+        let mut p = Probed::new(Piece::loose_file(60), &[]);
+        p.read_until(
+            usize::MAX,
+            &mut sampler,
+            ContentFormat::BdTs,
+            &Halt::new(),
+            room,
+        )
+        .unwrap();
+        (p.enc.len(), p.faults, p.bad)
+    };
+    assert_eq!(probe(&mut room), (5, 1, None));
+    assert_eq!(room, 0);
+    assert_eq!(probe(&mut room), (0, 1, None), "nothing kept, not clear");
+}
