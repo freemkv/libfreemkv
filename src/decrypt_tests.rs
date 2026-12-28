@@ -37,7 +37,10 @@ fn hddvd_packs_decrypt_under_the_title_key_their_cpi_names() {
     let r = decrypt_hddvd_packs(&mut buf, &keys, 0, &map, None, None).unwrap();
     assert_eq!(buf, plain);
     assert_eq!(r.blanked, 0);
-    assert_eq!(r.last_cpi.map(|c| c.title_key_ptr()), Some(2));
+    assert_eq!(
+        r.last.and_then(|l| l.cpi).map(|c| c.title_key_ptr()),
+        Some(2)
+    );
 }
 
 #[test]
@@ -48,7 +51,11 @@ fn hddvd_packs_before_the_first_nav_use_the_lead_cpi_or_are_blanked() {
     let keys = hd_keys(&[(2, kt)]);
     let (plain, enc) = hd_buf(9, 2, &kt);
     let mut buf = enc.clone();
-    decrypt_hddvd_packs(&mut buf, &keys, 0, &map, None, Some(cpi(2, 7))).unwrap();
+    let lead = HdLead {
+        cpi: Some(cpi(2, 7)),
+        after_hole: false,
+    };
+    decrypt_hddvd_packs(&mut buf, &keys, 0, &map, None, Some(lead)).unwrap();
     assert_eq!(buf, plain);
     let mut buf = enc.clone();
     let r = decrypt_hddvd_packs(&mut buf, &keys, 0, &map, None, None).unwrap();

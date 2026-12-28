@@ -33,6 +33,8 @@ pub const PATH_MKB_RO_DUPLICATE: &str = "/AACS/DUPLICATE/MKB_RO.inf";
 pub const PATH_MKB_RW: &str = "/AACS/MKB_RW.inf";
 pub const PATH_CONTENT_CERT: &str = "/AACS/Content000.cer";
 pub const PATH_CONTENT_CERT_ALT: &str = "/AACS/Content001.cer";
+const PATH_CONTENT_CERT_DUPLICATE: &str = "/AACS/DUPLICATE/Content000.cer";
+const PATH_CONTENT_CERT_ALT_DUPLICATE: &str = "/AACS/DUPLICATE/Content001.cer";
 
 /// An AACS key-input role. `role_paths` maps it to an ordered candidate path
 /// list (BD/UHD constants, then the discovered HD DVD files).
@@ -43,7 +45,7 @@ pub enum AacsRole {
     UnitKey,
     /// Media Key Block: BD/UHD `MKB_RO.inf` (then its DUPLICATE copy), HD DVD `MKBROM.AACS`.
     Mkb,
-    /// Content certificate: BD/UHD `Content000/001.cer`, HD DVD
+    /// Content certificate: BD/UHD `Content000/001.cer` (then their DUPLICATE copies), HD DVD
     /// `CONTENT_CERT.AACS` (byte 0 gives the AACS major).
     ContentCert,
 }
@@ -68,7 +70,7 @@ pub(crate) fn find_hddvd_aacs_dir(udf: &crate::udf::UdfFs) -> Option<&crate::udf
 
 // Ordered candidate paths for an AACS key role: fixed BD/UHD `/AACS/…` paths
 // first, then discovered HD DVD files (see `find_hddvd_aacs_dir`). UnitKey
-// appends every VTKF*.AACS found, sorted, since a disc may ship >1 variant.
+// appends every VTKF*.AACS found: the one of the playlist in use, then the rest by name.
 pub(crate) fn role_paths(udf: &crate::udf::UdfFs, role: AacsRole) -> Vec<String> {
     let mut v: Vec<String> = match role {
         AacsRole::UnitKey => vec![
@@ -77,7 +79,12 @@ pub(crate) fn role_paths(udf: &crate::udf::UdfFs, role: AacsRole) -> Vec<String>
             PATH_UNIT_KEY_RO_DUPLICATE,
         ],
         AacsRole::Mkb => vec![PATH_MKB_RO, PATH_MKB_RO_DUPLICATE],
-        AacsRole::ContentCert => vec![PATH_CONTENT_CERT, PATH_CONTENT_CERT_ALT],
+        AacsRole::ContentCert => vec![
+            PATH_CONTENT_CERT,
+            PATH_CONTENT_CERT_ALT,
+            PATH_CONTENT_CERT_DUPLICATE,
+            PATH_CONTENT_CERT_ALT_DUPLICATE,
+        ],
     }
     .into_iter()
     .map(String::from)
@@ -89,9 +96,9 @@ pub(crate) fn role_paths(udf: &crate::udf::UdfFs, role: AacsRole) -> Vec<String>
             AacsRole::Mkb => v.push(format!("/{d}/MKBROM.AACS")),
             AacsRole::ContentCert => v.push(format!("/{d}/CONTENT_CERT.AACS")),
             AacsRole::UnitKey => {
-                // Glob VTKF*.AACS (not fixed at VTKF000; Freedom ships VTKF090 +
-                // VTKF100), sorted for a deterministic try order. Each is bound to
-                // ONE playlist; caller tries in order, uses whichever's keys verify.
+                // Glob VTKF*.AACS (not fixed at VTKF000; Freedom ships VTKF090 + VTKF100).
+                // Callers use the first that reads, so the order decides the title keys and
+                // the disc hash.
                 let mut names: Vec<&str> = dir
                     .entries
                     .iter()
@@ -103,11 +110,24 @@ pub(crate) fn role_paths(udf: &crate::udf::UdfFs, role: AacsRole) -> Vec<String>
                     .map(|e| e.name.as_str())
                     .collect();
                 names.sort_unstable();
+                // `[HD]` §3.4: "VPLST%%%.XPL" shall be accompanied by "VTKF%%%.AACS", and no two
+                // playlists share one: the file of the playlist the titles come from is first.
+                let playlist = crate::disc::hddvd_playlist_name(udf)
+                    .and_then(|n| name_number(n, "VPLST", ".XPL"));
+                if let Some(number) = playlist {
+                    names.sort_by_key(|n| name_number(n, "VTKF", ".AACS") != Some(number));
+                }
                 v.extend(names.into_iter().map(|n| format!("/{d}/{n}")));
             }
         }
     }
     v
+}
+
+// The `%%%` of a `VPLST%%%.XPL` or `VTKF%%%.AACS` name; `None` when it has none.
+fn name_number<'a>(name: &'a str, prefix: &str, ext: &str) -> Option<&'a str> {
+    let end = name.len().checked_sub(ext.len())?;
+    name.get(prefix.len()..end).filter(|n| !n.is_empty())
 }
 
 /// Walk an AACS role's candidate paths, returning the first that reads.

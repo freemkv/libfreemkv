@@ -94,7 +94,8 @@ impl UnitKey {
     }
 }
 
-/// A per-disc entry from the key database.
+/// A per-disc entry from the key database. Unused by this crate, which never reads a keydb:
+/// the parser's own type is `freemkv_keysources::DiscEntry`.
 #[derive(Clone)]
 pub struct DiscEntry {
     /// Disc hash (20 bytes, hex)

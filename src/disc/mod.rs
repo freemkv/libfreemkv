@@ -17,6 +17,7 @@ pub(crate) use encrypt::handshake_class_error;
 mod extract;
 mod format;
 mod hddvd;
+pub(crate) use hddvd::playlist_name as hddvd_playlist_name;
 mod layer_map;
 pub use layer_map::{LayerMap, TrackPath, imgburn_dvd_descriptor, parse_bd_di, parse_dvd_pfi};
 pub(crate) mod pgs_forced_probe;

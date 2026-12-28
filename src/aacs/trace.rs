@@ -8,7 +8,8 @@
 /// key-resolution phase.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ResolutionTrace {
-    /// One step per unlocker consulted, in consultation order.
+    /// One step per unlocker consulted, in consultation order. Nothing in this crate records
+    /// one yet, so it is empty; the scan log carries the unlock outcome.
     pub unlock: Vec<UnlockStep>,
     /// One step per key source consulted, in consultation order.
     pub keys: Vec<KeyStep>,
@@ -24,7 +25,8 @@ impl ResolutionTrace {
 // ── Unlock phase ────────────────────────────────────────────────────────────
 
 /// One unlocker's contribution to the unlock phase. `who` is the unlocker's
-/// `name()` (a stable, product-neutral identifier), carried verbatim.
+/// `name()` (a stable, product-neutral identifier), carried verbatim. See
+/// [`ResolutionTrace::unlock`]: no step is recorded yet.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UnlockStep {
     pub who: String,
@@ -144,8 +146,8 @@ pub enum KeyOutcome {
     NoKey,
 }
 
-/// Where an acquired key came from, for the ring's trace and the engine's key status.
-/// Variants are ordered root-of-trust → per-disc leaf.
+/// Where an acquired key came from. Variants are ordered root-of-trust → per-disc leaf.
+/// Nothing in this crate produces one: the key trace names the source ([`KeyStep::who`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyOrigin {
     /// MKB + device keys → subset-difference tree → VUK
@@ -157,15 +159,15 @@ pub enum KeyOrigin {
     /// VUK found directly in KEYDB by disc hash
     KeyDb,
     /// Pre-decrypted unit keys taken directly from KEYDB by disc hash.
-    /// No VUK present in the entry — `AacsState::vuk` is `None`.
+    /// No VUK present in the entry.
     KeyDbUnitKeys,
     /// Unit key supplied directly by the caller (the external Unit Key path).
-    /// No keydb, no derivation — `AacsState::vuk` is `None`.
+    /// No keydb, no derivation.
     ExternalUk,
 }
 
 // No `KeyOrigin::name()`: the library holds ZERO user-facing English. Callers
-// map variants to display text (see freemkv's `disc_info::key_origin_label`).
+// map variants to display text.
 
 #[cfg(test)]
 #[path = "trace_tests.rs"]
