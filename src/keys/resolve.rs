@@ -1176,6 +1176,7 @@ fn resolve_hddvd(
     // `span_at` bisects: a fragmented file or interleaved pieces arrive out of LBA order.
     inner.spans.sort_unstable_by_key(|s| s.0);
     inner.map = Arc::new(AacsKeyMap::from_ranges(ranges));
+    inner.hd_extents = Arc::from(ev.hd_extents.as_slice());
     Ok(inner)
 }
 

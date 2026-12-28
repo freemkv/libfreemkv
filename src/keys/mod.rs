@@ -237,6 +237,8 @@ pub(crate) struct Inner {
     pub(crate) fmts_phases: HashMap<u16, crate::decrypt::Phase>,
     pub(crate) map: Arc<AacsKeyMap>,
     pub(crate) spans: Vec<UnitSpan>,
+    // HD DVD: the extents of the stream files recorded in several places.
+    pub(crate) hd_extents: Arc<[crate::sector::decrypting::HdExtent]>,
     // `resolve` found no stream file (no `/BDMV/STREAM` or `/HVDVD_TS`, or an empty one).
     pub(crate) no_stream_files: bool,
     pub(crate) arrival: Vec<ArrivalPiece>,
@@ -270,6 +272,7 @@ impl Inner {
             fmts_phases: HashMap::new(),
             map: Arc::new(AacsKeyMap::from_ranges(Vec::new())),
             spans: Vec::new(),
+            hd_extents: Arc::from(Vec::new()),
             no_stream_files: false,
             arrival: Vec::new(),
             lazy: Vec::new(),
@@ -608,7 +611,8 @@ impl KeyRing {
             spans
         };
         let dec = DecryptingSectorSource::new(inner, keying)
-            .with_content_ranges(Arc::from(crate::whole_disc::merge_ranges(content)));
+            .with_content_ranges(Arc::from(crate::whole_disc::merge_ranges(content)))
+            .with_hd_extents(i.hd_extents.clone());
         Ok(
             crate::whole_disc::UnitAligned::new(dec, i.spans.clone()).with_unit_size(
                 if self.content_format() == crate::disc::ContentFormat::BdTs {

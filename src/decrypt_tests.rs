@@ -53,7 +53,7 @@ fn hddvd_packs_before_the_first_nav_use_the_lead_cpi_or_are_blanked() {
     let mut buf = enc.clone();
     let lead = HdLead {
         cpi: Some(cpi(2, 7)),
-        after_hole: false,
+        trust: HdTrust::Sure,
     };
     decrypt_hddvd_packs(&mut buf, &keys, 0, &map, None, Some(lead)).unwrap();
     assert_eq!(buf, plain);

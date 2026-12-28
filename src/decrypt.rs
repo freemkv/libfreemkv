@@ -698,9 +698,32 @@ fn apply_aacs_map(
 pub(crate) struct HdLead {
     /// That NV_PCK's CPI; `None` when it carries none.
     pub(crate) cpi: Option<aacs::hddvd::Cpi>,
-    /// A zero-filled hole follows that NV_PCK: it may have held a newer one.
-    pub(crate) after_hole: bool,
+    pub(crate) trust: HdTrust,
 }
+
+/// Whether that CPI holds for the packs that follow. A zero-filled hole after the NV_PCK may
+/// have held a newer one; from the hole to the next NV_PCK or hole all packs share one CPI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HdTrust {
+    /// No hole follows the NV_PCK.
+    Sure,
+    /// A hole does, and the packs after it are not judged yet. The first of them is at this
+    /// LBA when it lies before the read.
+    Doubt(Option<u32>),
+    /// Judged: the packs after the hole do not show another CPI. Each is still checked alone.
+    Kept,
+    /// Judged: the hole held a newer NV_PCK, so the CPI of the packs after it is not known.
+    Stale,
+}
+
+/// Judges the packs after a hole: whether the CPI before it is stale for them. Given are the
+/// read (still encrypted), the LBA of the first pack, the CPI and the Title Key it names.
+pub(crate) type HdJudge<'a> = &'a mut dyn FnMut(
+    &[u8],
+    u32,
+    &[u8; 16],
+    &aacs::hddvd::Cpi,
+) -> Result<bool, crate::error::Error>;
 
 /// What a per-pack HD DVD decrypt of one read found.
 #[derive(Debug)]
@@ -711,14 +734,7 @@ pub(crate) struct HdPacks {
     pub(crate) blanked: usize,
 }
 
-/// Decrypt the HD DVD packs of `buf` (read at `base_lba`) in place, per `[HD]` §4.3.4.
-///
-/// Each NV_PCK sets the CPI for the packs after it; `lead` holds at the first pack. A scrambled
-/// pack, or an HL_PCK under a valid KEY_VF, opens under the Title Key its `TITLE_KEY_PTR` names
-/// (the number in `unit_keys`); the map only says which sectors are keyed content. An encrypted
-/// pack with no CPI, or one after a hole that fails its payload check, is blanked and counted.
-/// Ciphertext outside the map, under a Segment Key (KEY_VF `01`) or a Title Key not held fails
-/// loud, never passes as clear.
+/// [`decrypt_hddvd_packs_judged`] with no judge: after a hole each pack is checked alone.
 pub(crate) fn decrypt_hddvd_packs(
     buf: &mut [u8],
     keys: &DecryptKeys,
@@ -726,6 +742,34 @@ pub(crate) fn decrypt_hddvd_packs(
     map: &AacsKeyMap,
     content: Option<&[(u32, u32)]>,
     lead: Option<HdLead>,
+) -> Result<HdPacks, crate::error::Error> {
+    decrypt_hddvd_packs_judged(
+        buf,
+        keys,
+        base_lba,
+        map,
+        content,
+        lead,
+        &mut |_, _, _, _| Ok(false),
+    )
+}
+
+/// Decrypt the HD DVD packs of `buf` (read at `base_lba`) in place, per `[HD]` §4.3.4.
+///
+/// Each NV_PCK sets the CPI for the packs after it; `lead` holds at the first pack. A scrambled
+/// pack, or an HL_PCK under a valid KEY_VF, opens under the Title Key its `TITLE_KEY_PTR` names
+/// (the number in `unit_keys`); the map only says which sectors are keyed content. An encrypted
+/// pack with no CPI or a stale one (`judge`), or one after a hole that fails its payload check,
+/// is blanked and counted. Ciphertext outside the map, under a Segment Key (KEY_VF `01`) or a
+/// Title Key not held fails loud, never passes as clear.
+pub(crate) fn decrypt_hddvd_packs_judged(
+    buf: &mut [u8],
+    keys: &DecryptKeys,
+    base_lba: u32,
+    map: &AacsKeyMap,
+    content: Option<&[(u32, u32)]>,
+    lead: Option<HdLead>,
+    judge: HdJudge<'_>,
 ) -> Result<HdPacks, crate::error::Error> {
     use aacs::hddvd::{PACK_LEN, PackKind, classify, decrypt_pack, needs_key, payload_check};
     let DecryptKeys::Aacs { unit_keys, .. } = keys else {
@@ -739,6 +783,7 @@ pub(crate) fn decrypt_hddvd_packs(
     let mut jobs: Vec<Option<(&[u8; 16], aacs::hddvd::Cpi, bool)>> =
         Vec::with_capacity(buf.len() / PACK_LEN);
     let mut blank = Vec::new();
+    let mut stale = Vec::new();
     // An HL_PCK has no scrambling flag. Without a CPI it waits here until a scrambled pack shows
     // that its EVOBU is encrypted (`[HD]` §4.3: then KEY_VF is valid, and so is the HL_PCK's).
     let mut highlights = Vec::new();
@@ -757,13 +802,13 @@ pub(crate) fn decrypt_hddvd_packs(
         if let PackKind::Nav(cpi) = kind {
             last = Some(HdLead {
                 cpi,
-                after_hole: false,
+                trust: HdTrust::Sure,
             });
             continue;
         }
         if hole {
             if let Some(l) = last.as_mut() {
-                l.after_hole = true;
+                l.trust = HdTrust::Doubt(None);
             }
             continue;
         }
@@ -794,11 +839,21 @@ pub(crate) fn decrypt_hddvd_packs(
             refusal.get_or_insert("pack under a Segment Key or no valid key pointer");
             continue;
         }
-        match unit_keys.iter().find(|(n, _)| *n == cpi.title_key_ptr()) {
-            Some((_, kt)) => jobs[i] = Some((kt, cpi, last.is_some_and(|l| l.after_hole))),
-            None => {
-                refusal.get_or_insert("the pack's Title Key is not held");
-            }
+        let Some((_, kt)) = unit_keys.iter().find(|(n, _)| *n == cpi.title_key_ptr()) else {
+            refusal.get_or_insert("the pack's Title Key is not held");
+            continue;
+        };
+        if let Some(l) = last.as_mut()
+            && let HdTrust::Doubt(from) = l.trust
+        {
+            l.trust = match judge(&*buf, from.unwrap_or(lba), kt, &cpi)? {
+                true => HdTrust::Stale,
+                false => HdTrust::Kept,
+            };
+        }
+        match last.map(|l| l.trust) {
+            Some(HdTrust::Stale) => stale.push(i),
+            trust => jobs[i] = Some((kt, cpi, trust == Some(HdTrust::Kept))),
         }
     }
     if let Some(why) = refusal {
@@ -831,7 +886,7 @@ pub(crate) fn decrypt_hddvd_packs(
             .enumerate()
             .for_each(run),
     }
-    for &i in &blank {
+    for &i in blank.iter().chain(&stale) {
         buf[i * PACK_LEN..(i + 1) * PACK_LEN].fill(0);
     }
     if let Some(&first) = blank.iter().min() {
@@ -842,7 +897,7 @@ pub(crate) fn decrypt_hddvd_packs(
             "encrypted HD DVD pack with no NV_PCK before it: blanked, the rip carries on"
         );
     }
-    let unopened = unopened.into_inner();
+    let unopened = unopened.into_inner() + stale.len();
     if unopened > 0 {
         tracing::warn!(
             target: "freemkv::decrypt",

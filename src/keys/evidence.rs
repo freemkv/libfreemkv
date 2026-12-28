@@ -9,6 +9,7 @@ use crate::ctx::Ctx;
 use crate::disc::{ContentFormat, Disc, DiscFormat, Extent};
 use crate::error::{Error, Result};
 use crate::sector::SectorSource;
+use crate::sector::decrypting::HdExtent;
 use crate::whole_disc::{UNIT, UnitSpan, probe_units, unit_head};
 
 /// The identity a ring is bound to: [`KeyRing::is_for`](super::KeyRing::is_for) compares
@@ -131,6 +132,8 @@ pub struct KeyEvidence {
     pub(crate) main: Option<MainTitle>,
     pub(crate) container: ContentFormat,
     pub(crate) fmts: Option<super::fmts::Layout>,
+    // HD DVD: the extents of the stream files recorded in several places.
+    pub(crate) hd_extents: Vec<HdExtent>,
 }
 
 impl std::fmt::Debug for KeyEvidence {
@@ -186,6 +189,7 @@ impl KeyEvidence {
             }),
             container: disc.content_format,
             fmts: None,
+            hd_extents: Vec::new(),
         };
         let (Some(inputs), false) = (disc.inputs(), ev.scope == KeyScope::None) else {
             return Ok(ev);
@@ -244,7 +248,9 @@ impl KeyEvidence {
         ev.no_stream_files = files.is_empty();
         ev.pieces = pieces(disc, &files, &sel, whole);
         // An HD DVD has no forensic layout.
-        if !ev.container.aacs_per_pack() {
+        if ev.container.aacs_per_pack() {
+            ev.hd_extents = HdExtent::of_split_files(&files);
+        } else {
             ev.fmts = match &fs {
                 Some(fs) => super::fmts::layout(fs, &mut buffered)?,
                 None => None,

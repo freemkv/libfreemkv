@@ -1319,3 +1319,59 @@ fn hd_video_nothing_can_check_after_a_hole_is_kept() {
     assert!(hd_read(&mut dec, 0, 20).unwrap() == want);
     assert_eq!(dec.blanked_units(), 0);
 }
+
+// The files the packs of `an_hd_look_back_stays_in_its_file` belong to: a whole one, and two
+// whose extents alternate.
+fn hd_alternating(enc: Vec<u8>, fault: HdFault) -> DecryptingSectorSource<HdSource> {
+    let files = [
+        vec![(0, 2)],
+        vec![(2, 4), (12, 2), (22, 6)],
+        vec![(6, 6), (14, 8)],
+    ];
+    hd_reader(enc, fault).with_hd_extents(Arc::from(HdExtent::of_split_files(&files)))
+}
+
+// A look-back goes from extent to extent of its own file, also when it goes on after a bad
+// sector at an extent's edge, and ends at the file's first sector.
+#[test]
+fn an_hd_look_back_stays_in_its_file() {
+    // One NV_PCK leads each file, each with its own CPI; the second file holds video only.
+    let lay = |x: &[u8], f: &[u8], g: &[u8]| {
+        [
+            packs(x, 0, 2),
+            packs(f, 1, 4),
+            packs(g, 3, 6),
+            packs(f, 5, 2),
+            packs(g, 9, 8),
+            packs(f, 7, 6),
+        ]
+        .concat()
+    };
+    let (x, f, g) = (
+        hd_clip(2, &[0]),
+        hd_av_clip(13, &[1], |_| false),
+        hd_clip(17, &[3]),
+    );
+    let (plain, enc) = (lay(&x.0, &f.0, &g.0), lay(&x.1, &f.1, &g.1));
+    let mut in_order = hd_alternating(enc.clone(), no_fault());
+    for at in 0..28 {
+        let want = packs(&plain, at as usize, 1);
+        assert!(hd_read(&mut in_order, at, 1).unwrap() == want, "{at}");
+        let mut alone = hd_alternating(enc.clone(), no_fault());
+        assert!(hd_read(&mut alone, at, 1).unwrap() == want, "{at} alone");
+        assert_eq!(alone.blanked_units(), 0);
+    }
+    assert_eq!(in_order.blanked_units(), 0);
+
+    let mut headless = enc.clone();
+    headless[2 * 2048..3 * 2048].fill(0);
+    let bad: HdFault = Box::new(|lba, n, _| covers(lba, n, 12).then(|| bad_sector(12)));
+    for mut dec in [
+        hd_alternating(enc, bad),
+        hd_alternating(headless, no_fault()),
+    ] {
+        let got = hd_read(&mut dec, 22, 1).unwrap();
+        assert!(got.iter().all(|&b| b == 0), "no NV_PCK of its own file");
+        assert_eq!(dec.blanked_units(), 1);
+    }
+}
