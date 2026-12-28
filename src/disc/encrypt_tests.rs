@@ -1335,3 +1335,36 @@ fn a_missing_cert_and_index_leave_the_mkb_type_to_tell_a_uhd_disc() {
         assert_eq!(err, want, "{mkb_type:#x}");
     }
 }
+
+/// A key source whose certificate read is stopped part way: it cancels `halt`, then has none.
+struct StoppedCertSource(crate::halt::Halt);
+impl crate::KeySource for StoppedCertSource {
+    fn get_unit_keys(
+        &self,
+        _ctx: &dyn crate::keysource::ResolveCtx,
+    ) -> Result<Vec<crate::aacs::types::UnitKey>> {
+        Ok(Vec::new())
+    }
+    fn host_certs(&self, _mkb: Option<u32>) -> Vec<aacs::types::HostCert> {
+        self.0.cancel();
+        Vec::new()
+    }
+}
+
+#[test]
+fn a_stop_during_the_host_cert_read_is_not_a_missing_certificate() {
+    let halt = crate::halt::Halt::new();
+    let mut drive = crate::drive::Drive::from_transport_with(
+        Box::new(CountingTransport(Default::default())),
+        &halt,
+    );
+    let opts = ScanOptions {
+        key_sources: vec![Box::new(StoppedCertSource(halt.clone()))],
+        ..Default::default()
+    };
+    let r = Disc::do_handshake_cert(&mut drive, &opts);
+    assert!(
+        !matches!(r, Err(CertFail::Other(CertUnlockFailure::NoHostCert))),
+        "a Stop must not read as no host certificate"
+    );
+}
