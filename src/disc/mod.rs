@@ -2107,7 +2107,7 @@ pub struct ScanOptions {
     /// compiled into the library.
     pub credentials: Option<DriveCredentials>,
     /// The application's key-source layer. The handshake collects host certs
-    /// across these (via [`crate::KeySource::host_certs`]) for the OEM/AACS
+    /// across these (via [`crate::KeySource::host_certs_with_halt`]) for the OEM/AACS
     /// cert-auth route, unioned with [`Self::credentials`]. Empty by default —
     /// an ISO scan supplies none, and a live-drive caller that pre-extracted
     /// certs into `credentials` may leave it empty too. The library still

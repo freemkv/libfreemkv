@@ -995,7 +995,7 @@ impl crate::KeySource for CertSource {
 #[test]
 fn collect_host_certs_empty_when_no_credentials_no_sources() {
     let opts = ScanOptions::default();
-    assert!(Disc::collect_host_certs(&opts, None).is_empty());
+    assert!(crate::aacs::host_certs::collect_host_certs(&opts, None).is_empty());
 }
 
 /// A transport that counts every SCSI command issued (via a shared counter
@@ -1056,7 +1056,7 @@ fn collect_host_certs_from_credentials_only() {
         }),
         ..Default::default()
     };
-    let certs = Disc::collect_host_certs(&opts, None);
+    let certs = crate::aacs::host_certs::collect_host_certs(&opts, None);
     assert_eq!(certs.len(), 1);
     assert_eq!(certs[0].private_key, [1u8; 20]);
 }
@@ -1067,7 +1067,7 @@ fn collect_host_certs_from_key_source_only() {
         key_sources: vec![Box::new(CertSource(vec![fake_cert(2)]))],
         ..Default::default()
     };
-    let certs = Disc::collect_host_certs(&opts, None);
+    let certs = crate::aacs::host_certs::collect_host_certs(&opts, None);
     assert_eq!(certs.len(), 1);
     assert_eq!(certs[0].private_key, [2u8; 20]);
 }
@@ -1087,7 +1087,7 @@ fn collect_host_certs_unions_credentials_and_sources() {
         ],
         ..Default::default()
     };
-    let mut tags: Vec<u8> = Disc::collect_host_certs(&opts, None)
+    let mut tags: Vec<u8> = crate::aacs::host_certs::collect_host_certs(&opts, None)
         .iter()
         .map(|c| c.private_key[0])
         .collect();
@@ -1104,6 +1104,7 @@ fn unlock_errors_split_transport_from_recorded_failures() {
     let recorded = |u: U| match CertFail::from(u) {
         CertFail::Other(f) => f,
         CertFail::Transport => panic!("only Transport is a dead bus"),
+        CertFail::Stopped => panic!("an unlock error is not a Stop"),
     };
     // All-broken cert list (never reached the drive) is its own error —
     // distinct from truly having no cert to offer at all.
@@ -1367,4 +1368,41 @@ fn a_stop_during_the_host_cert_read_is_not_a_missing_certificate() {
         !matches!(r, Err(CertFail::Other(CertUnlockFailure::NoHostCert))),
         "a Stop must not read as no host certificate"
     );
+}
+
+/// A key source that reports the Stop itself, as one waiting on a pipe keydb does.
+struct HaltedCertSource;
+impl crate::KeySource for HaltedCertSource {
+    fn get_unit_keys(
+        &self,
+        _ctx: &dyn crate::keysource::ResolveCtx,
+    ) -> Result<Vec<crate::aacs::types::UnitKey>> {
+        Ok(Vec::new())
+    }
+    fn host_certs_with_halt(
+        &self,
+        _mkb: Option<u32>,
+        halt: Option<&crate::halt::Halt>,
+    ) -> Result<Vec<aacs::types::HostCert>> {
+        assert!(halt.is_some(), "the scan passes its token");
+        Err(Error::Halted)
+    }
+}
+
+// A Stop wins over certificates already gathered: no handshake is started with them.
+#[test]
+fn a_source_reporting_a_stop_ends_the_cert_route_as_stopped() {
+    let mut drive = crate::drive::Drive::from_transport_with(
+        Box::new(CountingTransport(Default::default())),
+        &crate::halt::Halt::new(),
+    );
+    let opts = ScanOptions {
+        credentials: Some(crate::DriveCredentials {
+            host_certs: vec![fake_cert(1)],
+        }),
+        key_sources: vec![Box::new(HaltedCertSource)],
+        ..Default::default()
+    };
+    let r = Disc::do_handshake_cert(&mut drive, &opts);
+    assert!(matches!(r, Err(CertFail::Stopped)));
 }

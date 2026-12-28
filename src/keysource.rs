@@ -363,6 +363,18 @@ pub trait KeySource {
         Vec::new()
     }
 
+    /// [`host_certs`](Self::host_certs) under a Stop: what the scan calls. A source that can
+    /// block while reading them (a keydb on a pipe) overrides this and returns
+    /// [`Error::Halted`] once `halt` is cancelled; a composite forwards it. An unreadable store
+    /// is no certificate, not an error. The default calls `host_certs`.
+    fn host_certs_with_halt(
+        &self,
+        mkb: Option<u32>,
+        _halt: Option<&crate::halt::Halt>,
+    ) -> Result<Vec<HostCert>, Error> {
+        Ok(self.host_certs(mkb))
+    }
+
     /// A short, stable identifier for this source kind (`"keydb"`, `"online"`, …). For
     /// logging which source produced a key, and for composition/ordering. A format string,
     /// not user-facing English.

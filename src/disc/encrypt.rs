@@ -384,6 +384,8 @@ enum CertUnlockFailure {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CertFail {
     Transport,
+    /// A Stop while the host certificates were read.
+    Stopped,
     Other(CertUnlockFailure),
 }
 
@@ -412,7 +414,10 @@ impl AacsCertUnlocker<'_> {
         &self,
         session: &mut crate::drive::Drive,
     ) -> std::result::Result<HandshakeResult, CertFail> {
-        let host_certs = Disc::collect_host_certs(self.opts, None);
+        let halt = session.token().cloned();
+        let host_certs =
+            crate::aacs::host_certs::collect_host_certs_with_halt(self.opts, None, halt.as_ref())
+                .map_err(|_| CertFail::Stopped)?;
         if host_certs.is_empty() {
             tracing::info!(
                 target: "freemkv::disc",
@@ -481,7 +486,7 @@ fn cert_unlock_outcome(e: CertUnlockFailure) -> crate::aacs::trace::UnlockOutcom
 
 // The scan's one bus step (§2.3), shared by AACS and CSS: the op token is checked before
 // and after, ahead of any result mapping; the Drive's `Liveness` is busy throughout, as
-// it spans the first keydb parse in `host_certs` (ST4-2).
+// it spans the first keydb parse for the host certificates (ST4-2).
 pub(super) fn bus_step_guard<T>(
     session: &mut crate::drive::Drive,
     step: impl FnOnce(&mut crate::drive::Drive) -> T,
@@ -513,6 +518,7 @@ pub(super) fn aacs_bus_step(
     match r {
         Ok(CertRoute::Handshake(h)) => Ok(BusOutcome::Handshake(h)),
         Ok(CertRoute::FirmwareUnlocked) => Ok(BusOutcome::FirmwareUnlocked),
+        Err(CertFail::Stopped) => Err(Error::Halted),
         Err(CertFail::Transport) => {
             super::scan_reads::check_answers(session)?;
             tracing::warn!(
@@ -579,15 +585,6 @@ impl Disc {
         AacsCertUnlocker { opts }
             .authenticate(session)
             .map(CertRoute::Handshake)
-    }
-
-    // Collects every AACS host cert the caller carries, from DriveCredentials AND the
-    // key-source layer, unioned. Empty means the graceful no-cert path.
-    fn collect_host_certs(
-        opts: &ScanOptions,
-        mkb: Option<u32>,
-    ) -> Vec<crate::aacs::types::HostCert> {
-        crate::aacs::host_certs::collect_host_certs(opts, mkb)
     }
 }
 
