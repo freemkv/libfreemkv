@@ -12,6 +12,11 @@
 - **A wrong key in the keydb no longer ends an HD DVD's lookup.** Title Keys that do not open the disc were refused at once (E7013); the next key source, such as the online one, is now asked.
 - When the keydb's key opens nothing on a one-unit Blu-ray and the online source then fails, the refusal names that failure instead of a wrong key (E7013).
 - **The online key source is asked on a disc with read errors.** On a disc that declares one CPS unit, when damage left fewer than 8 encrypted samples of the main title, a keydb miss was reported as "no key" (E7022) and the online source was never asked. The disc is now sampled unit by unit first.
+- **HD DVD: fewer readable packs are lost next to damage.** A read that starts inside a video unit could blank packs whose key information was readable just before it, and a Stop or a lost drive at that moment was counted as disc damage.
+- **HD DVD: packs after an unreadable hole** are no longer always decrypted with the key information from before it. Those that can be checked and do not open are blanked and counted.
+- HD DVD: with several Title Key Files, the one that belongs to the playlist in use is read.
+- A command lost during the drive handshake is reported as a missing bus key (E7025), not as a rejected host certificate (E7015).
+- An unreadable MKB is logged as a warning, and the backup copy of the content certificate is used when the first cannot be read.
 
 ## [1.8.13] — 2026-12-25
 
