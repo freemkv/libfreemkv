@@ -1860,6 +1860,61 @@ fn hddvd_packs_after_a_hole_are_checked_against_the_cpi_before_it() {
     assert!(buf[3 * 2048..4 * 2048] == audio_pack(7)[..]);
 }
 
+// A CPI that names no key belongs to an EVOBU in the clear. After a hole, encrypted packs show
+// that another EVOBU began in it: they have no CPI, so they are blanked and counted. The same
+// holds when a later read carries that CPI in.
+#[test]
+fn a_clear_evobu_before_a_hole_does_not_refuse_the_encrypted_one_after_it() {
+    use crate::aacs::hddvd::tests::{audio_pack, cpi, hl_pack, nav_pack};
+    let kt = [0x61; 16];
+    let map = AacsKeyMap::from_ranges(vec![(0, 100, 0)]);
+    let keys = hd_keys(&[(2, kt)]);
+    let mut clear = cpi(0, 7);
+    clear.0[0] = 0;
+    // Pack 2 is the hole; it held the NV_PCK of packs 3..=6. The next one is pack 7.
+    let enc = [
+        nav_pack(&clear),
+        audio_pack(9),
+        vec![0; 2048],
+        hl_pack(),
+        hd_evobu(8, &kt)[2048..].to_vec(),
+        hd_evobu(9, &kt),
+    ]
+    .concat();
+    for split in [0, 3, 5, 6] {
+        let mut buf = enc.clone();
+        let (first, second) = buf.split_at_mut(split * 2048);
+        let a = decrypt_hddvd_packs(first, &keys, 0, &map, None, None).unwrap();
+        let b = decrypt_hddvd_packs(second, &keys, split as u32, &map, None, a.last).unwrap();
+        assert_eq!(a.blanked + b.blanked, 4, "split at {split}");
+        assert!(buf[..2 * 2048] == enc[..2 * 2048], "split at {split}");
+        assert!(buf[2 * 2048..7 * 2048].iter().all(|&b| b == 0));
+        assert!(buf[8 * 2048..9 * 2048] == audio_pack(3)[..]);
+    }
+}
+
+// A key that is not held never looks like damage, also after a hole: neither the Title Key the
+// CPI names nor a Segment Key. Nor does a pack that contradicts a CPI no hole follows.
+#[test]
+fn a_missing_hddvd_key_refuses_after_a_hole_too() {
+    use crate::aacs::hddvd::tests::{cpi, nav_pack};
+    let kt = [0x61; 16];
+    let map = AacsKeyMap::from_ranges(vec![(0, 100, 0)]);
+    let keys = hd_keys(&[(2, kt)]);
+    let packs = hd_evobu(8, &kt)[2048..].to_vec();
+    for (key_vf, ptr, hole) in [(0x80, 3, true), (0x40, 2, true), (0x00, 2, false)] {
+        let mut c = cpi(ptr, 7);
+        c.0[0] = key_vf;
+        let between = vec![0; if hole { 2048 } else { 0 }];
+        let mut buf = [nav_pack(&c), between, packs.clone()].concat();
+        let r = decrypt_hddvd_packs(&mut buf, &keys, 0, &map, None, None);
+        assert!(
+            matches!(r, Err(crate::error::Error::DecryptFailed)),
+            "KEY_VF {key_vf:#x}: {r:?}"
+        );
+    }
+}
+
 // An HL_PCK carries no scrambling flag. With no CPI known it is taken for encrypted only when a
 // scrambled pack shows its EVOBU is: "every HL_PCK on an AACS Disc is encrypted" (`[HD]`
 // §4.3.2) unless KEY_VF is 00, and then no pack of the EVOBU is.

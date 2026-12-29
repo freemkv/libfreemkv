@@ -446,7 +446,7 @@ fn pgs_frame_with_duration_emits_clear_segment() {
 
 #[test]
 fn pgs_frame_without_duration_emits_no_clear() {
-    // No duration → no synthetic clear (the subtitle's wipe time is unknown).
+    // No duration → no synthetic clear before the next set or `finish`.
     let f = PesFrame {
         discard_padding_ns: 0,
         coding: None,
@@ -507,15 +507,38 @@ fn sup_compositions(bytes: &[u8]) -> Vec<(u32, u8)> {
     compositions
 }
 
-// A visible PCS with no duration has no known wipe time: neither write nor finish adds a clear.
+// The parser emits a set before its end is known. The next set ends it, however late; the last
+// one of a track, which nothing ends, is cleared after 5 s.
 #[test]
-fn pgs_sup_visible_pcs_without_duration_gets_no_clear_at_finish() {
-    let mut writer = PgsSupWriter::default();
-    let mut bytes = Vec::new();
-    let f = sup_frame(1_000_000_000, None, true);
-    writer.write_frame(&mut bytes, &f, f.pts).unwrap();
-    writer.finish(&mut bytes).unwrap();
-    assert_eq!(sup_compositions(&bytes), [(90_000, 1)]);
+fn pgs_sup_only_the_last_set_without_a_duration_is_cleared_at_finish() {
+    let show = |pts| sup_frame(pts, None, true);
+    let clear = |pts| sup_frame(pts, Some(0), false);
+    let s = 1_000_000_000;
+    let cases = [
+        (vec![show(s)], vec![(90_000, 1), (540_000, 0)]),
+        (
+            vec![show(s), show(20 * s)],
+            vec![(90_000, 1), (1_800_000, 1), (2_250_000, 0)],
+        ),
+        (
+            vec![show(s), clear(20 * s)],
+            vec![(90_000, 1), (1_800_000, 0)],
+        ),
+        (
+            vec![show(s), sup_frame(2 * s, Some(s as u64), true)],
+            vec![(90_000, 1), (180_000, 1), (270_000, 0)],
+        ),
+    ];
+    for (frames, want) in cases {
+        let mut writer = PgsSupWriter::default();
+        let mut bytes = Vec::new();
+        for f in &frames {
+            writer.write_frame(&mut bytes, f, f.pts).unwrap();
+        }
+        writer.finish(&mut bytes).unwrap();
+        writer.finish(&mut bytes).unwrap();
+        assert_eq!(sup_compositions(&bytes), want);
+    }
 }
 
 #[test]
