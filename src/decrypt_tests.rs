@@ -1881,6 +1881,7 @@ fn a_clear_evobu_before_a_hole_does_not_refuse_the_encrypted_one_after_it() {
         hd_evobu(9, &kt),
     ]
     .concat();
+    // Not 4: an HL_PCK ending a read is not blanked.
     for split in [0, 3, 5, 6] {
         let mut buf = enc.clone();
         let (first, second) = buf.split_at_mut(split * 2048);

@@ -796,6 +796,7 @@ pub(crate) fn decrypt_hddvd_packs_judged(
     let mut stale = Vec::new();
     // An HL_PCK has no scrambling flag. Without a CPI it waits here until a scrambled pack shows
     // that its EVOBU is encrypted (`[HD]` §4.3: then KEY_VF is valid, and so is the HL_PCK's).
+    // It waits to the end of the read only: ending one, it passes as it is, uncounted.
     let mut highlights = Vec::new();
     let mut encrypted = false;
     let mut refusal: Option<&'static str> = None;

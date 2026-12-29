@@ -1657,7 +1657,8 @@ pub fn is_key_service_failure(code: u16) -> bool {
 }
 
 /// Whether asking the key service again, with the settings unchanged, may succeed: it was
-/// unreachable or failed on its own side. Not for a bad URL or token, or a rate limit.
+/// unreachable, failed on its own side or gave an unusable reply (E7041, which a wrong URL can
+/// cause too). Not for a URL or token that cannot be sent, or a rate limit.
 pub fn key_service_may_recover(code: u16) -> bool {
     matches!(
         code,
