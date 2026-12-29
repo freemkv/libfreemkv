@@ -153,10 +153,12 @@ pub const E_KEY_SERVICE_HOST_NOT_FOUND: u16 = 7037;
 pub const E_KEY_SERVICE_TLS: u16 = 7038;
 /// The key service was connected, then moved no data until the wait ran out. Transient.
 pub const E_KEY_SERVICE_TIMEOUT: u16 = 7039;
-/// The key service answered with an HTTP error of its own (5xx, or a status with no
-/// meaning here), not with a verdict about the disc. Transient.
+/// The key service failed on its own side (HTTP 5xx, 408 or 425), so it gave no verdict
+/// about the disc. Transient.
 pub const E_KEY_SERVICE_SERVER_ERROR: u16 = 7040;
-/// The key service's reply could not be read: too large, not JSON, or a malformed key.
+/// What answered at the key service's URL gave no usable reply: a redirect or a status with
+/// no meaning here (a wrong URL), or a body that is damaged, too large, not JSON or holds a
+/// malformed key.
 pub const E_KEY_SERVICE_BAD_REPLY: u16 = 7041;
 // AACS 2.1 variant media-key chain (`MediaKeyVariantError`); 7105 is a reserved gap.
 pub const E_MKB_VARIANT_NOT_VARIANT: u16 = 7100;
@@ -676,9 +678,9 @@ pub enum Error {
     KeyServiceTls,
     /// The key service stopped moving data. See [`E_KEY_SERVICE_TIMEOUT`].
     KeyServiceTimeout,
-    /// The key service answered with an HTTP error. See [`E_KEY_SERVICE_SERVER_ERROR`].
+    /// The key service failed on its own side. See [`E_KEY_SERVICE_SERVER_ERROR`].
     KeyServiceServerError,
-    /// The key service's reply was unreadable. See [`E_KEY_SERVICE_BAD_REPLY`].
+    /// The key service gave no usable reply. See [`E_KEY_SERVICE_BAD_REPLY`].
     KeyServiceBadReply,
     /// The live-drive AACS cert-auth handshake (the OEM/AACS baseline route)
     /// could not run because NO host certificate was available from any key
