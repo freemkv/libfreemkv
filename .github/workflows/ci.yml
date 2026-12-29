@@ -16,8 +16,8 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# Jobs listed in the variable CI_LINUX_ARM (ids, comma-separated, no spaces) run on our
-# own machines; the others, and every pull request from a fork, run on GitHub's.
+# Runner: a job listed in CI_NATIVE, else in CI_LINUX_ARM (comma-separated, no spaces), runs on our
+# own machines. Entries are the names runs-on tests, not always job ids. Unlisted and forks: GitHub.
 jobs:
   # Single source of truth for the MSRV: `rust-version` in Cargo.toml. Every job
   # that builds AT the MSRV consumes needs.resolve-msrv.outputs.v so the floor
@@ -74,11 +74,11 @@ jobs:
           checkout: freemkv-unlock
           patch: freemkv-unlock
           self: libfreemkv
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
           components: clippy
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: ${{ needs.resolve-msrv.outputs.v }}
           components: rustfmt
@@ -105,7 +105,7 @@ jobs:
           checkout: freemkv-unlock
           patch: freemkv-unlock
           self: libfreemkv
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: ${{ needs.resolve-msrv.outputs.v }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
@@ -150,7 +150,7 @@ jobs:
           checkout: freemkv-unlock
           patch: freemkv-unlock
           self: libfreemkv
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: ${{ needs.resolve-msrv.outputs.v }}
           components: clippy
@@ -180,10 +180,12 @@ jobs:
           checkout: freemkv-unlock
           patch: freemkv-unlock
           self: libfreemkv
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
-      - uses: taiki-e/install-action@cargo-deny
+      - uses: taiki-e/install-action@4ce04ff71051d1d43b3c1166c70c1e8a958d8dc9 # v2
+        with:
+          tool: cargo-deny
       # Run from the repo dir so the generated .cargo/config.toml path patches apply.
       - run: cargo deny --all-features check advisories bans licenses sources
         working-directory: libfreemkv
@@ -236,7 +238,7 @@ jobs:
       # Dependents track the highest supported Rust — build on stable so this job
       # satisfies the highest dependent floor (the library's own lower MSRV, which
       # the `test` job verifies, cannot compile them).
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
@@ -272,7 +274,7 @@ jobs:
           checkout: freemkv-unlock
           patch: freemkv-unlock
           self: libfreemkv
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: ${{ needs.resolve-msrv.outputs.v }}
           components: llvm-tools-preview
