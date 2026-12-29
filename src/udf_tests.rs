@@ -4845,3 +4845,44 @@ fn the_buffered_reader_states_its_source_s_capacity() {
         assert_eq!(br.capacity_sectors(), sectors);
     }
 }
+
+#[test]
+fn prefetch_ranges_stops_at_the_cache_cap() {
+    // A crafted UDF can list extents of any size; the permanent cache must not follow them.
+    let mut inner = CountReader::new();
+    let cap = MAX_PREFETCH_SECTORS as u32;
+    {
+        let mut br = BufferedSectorReader::new(&mut inner, 1024);
+        br.prefetch_ranges(&[(0, cap + 100), (1_000_000, 4)])
+            .unwrap();
+        assert!(br.is_prefetched(cap - 1));
+        assert!(!br.is_prefetched(cap), "past the cap");
+        assert!(!br.is_prefetched(1_000_000), "nothing after a full cache");
+    }
+    assert_eq!(inner.sectors_read, cap as usize);
+}
+
+#[test]
+fn prefetch_ranges_stops_at_the_cache_cap_when_reading_ranges_alone() {
+    // A failed command over two ranges has each read alone; the cap holds there too.
+    struct BadSector(CountReader, u32);
+    impl SectorSource for BadSector {
+        fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], r: bool) -> Result<usize> {
+            if (lba..lba + u32::from(count)).contains(&self.1) {
+                return Err(Error::UdfBufferTooSmall);
+            }
+            self.0.read_sectors(lba, count, buf, r)
+        }
+    }
+    let cap = MAX_PREFETCH_SECTORS as u32;
+    // The bad sector lies in the gap between the two near ranges; 6 sectors of room are left.
+    let mut inner = BadSector(CountReader::new(), 1_000_002);
+    let mut br = BufferedSectorReader::new(&mut inner, 1024);
+    br.prefetch_ranges(&[(0, cap - 6), (1_000_000, 2), (1_000_004, 8), (2_000_000, 2)])
+        .unwrap();
+    let cached: u64 = br.prefetched.iter().map(|r| r.sectors() as u64).sum();
+    assert_eq!(cached, MAX_PREFETCH_SECTORS);
+    assert!(br.is_prefetched(1_000_007));
+    assert!(!br.is_prefetched(1_000_008), "past the cap");
+    assert!(!br.is_prefetched(2_000_000), "nothing after a full cache");
+}

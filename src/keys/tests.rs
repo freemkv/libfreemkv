@@ -3997,3 +3997,112 @@ fn a_failed_online_fallback_is_what_the_refusal_names() {
         assert_eq!(calls.of("online").len(), 1);
     }
 }
+
+/// An image whose HD DVD proof windows are all unreadable has no pack to hold a key against:
+/// the key given is applied best effort, not refused.
+#[test]
+fn an_hddvd_image_with_unreadable_proof_windows_applies_its_key_best_effort() {
+    let fx = media_fx(Media::HdDvd, Some(K1), 1);
+    let (start, sectors) = fx.file(0);
+    // From 4 sectors up only the proof's windows fail: every sampled unit still reads.
+    let mut src = DeadBus {
+        from: 4,
+        capacity: fx.disc.capacity_sectors,
+        ..DeadBus::drive(&fx, (start, start + sectors))
+    };
+    let calls = Calls::default();
+    let set = resolve_with(
+        &fx,
+        &mut src,
+        KeyScope::Titles(vec![0]),
+        &[Spec::keydb(&[K1], &calls)],
+        AcquireOptions::default(),
+        &FakeClock::default(),
+    )
+    .expect("the key is held");
+    assert!(set.status().best_effort);
+    assert_eq!(set.0.pool, [K1]);
+}
+
+// An HD DVD disc over one feature of `packs`, `title_keys` of them declared, with the sectors
+// of each `(from, to, key)` range of the feature encrypted under `key`.
+fn hddvd_fx(packs: Vec<u8>, title_keys: usize, ranges: &[(u32, u32, [u8; 16])]) -> Fx {
+    let files = [
+        BdFile::new("HVDVD_TS/FEATURE.EVO", 0, None).with_clip(packs),
+        BdFile::new("BDMV/index.bdmv", 1, None),
+    ];
+    let uk_ro = unit_key_ro(AacsVersion::V10, &vec![[0xEE; 16]; title_keys], &[1]);
+    let mut img = encrypted_bd_image(&files, &uk_ro);
+    let start = img.files[0].0;
+    for (from, to, key) in ranges {
+        encrypt_packs(&mut img, start + from..start + to, key);
+    }
+    let disc = disc_over(&img, &uk_ro, &[&[0]], DiscFormat::HdDvd);
+    Fx { img, disc }
+}
+
+/// In a set that opens the disc, one odd pack does not make a key wrong: a Title Key whose
+/// only checkable pack is damaged is still held.
+#[test]
+fn a_title_key_whose_one_checkable_pack_is_damaged_is_kept() {
+    use crate::aacs::hddvd::tests::{audio_pack, cpi, nav_pack, video_pack};
+    // Title Key 2 names sectors 10..30: video, and one audio pack at 11. The proof windows
+    // start at 10, 30 and 50, so only the first reads that pack.
+    let packs: Vec<u8> = (0..60usize)
+        .flat_map(|i| match i {
+            0 | 30 => nav_pack(&cpi(1, i as u32 + 1)),
+            10 => nav_pack(&cpi(2, i as u32 + 1)),
+            11 => audio_pack(i as u8 | 1),
+            12..30 => video_pack(i as u8),
+            _ if i % 3 == 1 => audio_pack(i as u8 | 1),
+            _ => video_pack(i as u8),
+        })
+        .collect();
+    let mut fx = hddvd_fx(packs, 2, &[(0, 10, K1), (10, 30, K2), (30, 60, K1)]);
+    let at = (fx.file(0).0 as usize + 11) * 2048;
+    fx.img.image[at + 1800] ^= 1;
+    let calls = Calls::default();
+    let set = resolve(
+        &fx,
+        KeyScope::Titles(vec![0]),
+        &[Spec::keydb(&[K1, K2], &calls)],
+    )
+    .expect("one damaged pack does not refuse the disc");
+    assert_eq!(set.0.key_nums, [1, 2]);
+    assert!(!set.status().best_effort);
+}
+
+/// A resolve seeded with an HD DVD's ring holds the seed's keys under their entry numbers and
+/// asks no source again.
+#[test]
+fn a_seeded_hddvd_resolve_reuses_the_seeds_numbered_keys() {
+    let fx = hddvd_fx(ps_clip_keyed(60, 2), 64, &[(0, 60, K1)]);
+    let calls = Calls::default();
+    let seed = resolve(
+        &fx,
+        KeyScope::Titles(vec![0]),
+        &[Spec::keydb(&[WRONG, K1], &calls)],
+    )
+    .unwrap();
+    let calls = Calls::default();
+    let opts = AcquireOptions {
+        seed: Some(&seed),
+        ..Default::default()
+    };
+    let set = resolve_with(
+        &fx,
+        &mut fx.source(),
+        KeyScope::Titles(vec![0]),
+        &[Spec::keydb(&[], &calls)],
+        opts,
+        &FakeClock::default(),
+    )
+    .expect("the seed holds the key");
+    assert!(calls.of("keydb").is_empty(), "no source is asked again");
+    assert_eq!(set.0.key_nums, seed.0.key_nums);
+    let mut r = set.title_reader(&fx.disc, 0, fx.source()).unwrap();
+    assert_eq!(
+        read(&mut r, &fx, 0, 0, 20).unwrap(),
+        fx.plain(fx.file(0).0, 20)
+    );
+}

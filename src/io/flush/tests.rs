@@ -1098,3 +1098,46 @@ fn sampler_waits_out_its_interval() {
         "the counter was not sampled early"
     );
 }
+
+// A network folder can hang for good and fails at 60 s; a drive emptying its cache gets longer.
+#[test]
+fn the_stall_window_follows_the_storage() {
+    assert_eq!(stall_for(true), Duration::from_secs(60));
+    assert_eq!(stall_for(false), LOCAL_FLUSH_STALL);
+}
+
+// Storage with a window of `W` whose final flush blocks until released.
+struct OwnWindowOps(Gate);
+
+impl FlushOps for OwnWindowOps {
+    fn chunk(&self, _file: &File) -> io::Result<()> {
+        Ok(())
+    }
+    fn range(&self, _file: &File, _off: u64, _len: u64) -> Option<io::Result<()>> {
+        None
+    }
+    fn finish(&self, _file: &File) -> io::Result<()> {
+        self.0.pass();
+        Ok(())
+    }
+    fn sample(&self) -> Option<u64> {
+        None
+    }
+    fn stall(&self) -> Duration {
+        W
+    }
+}
+
+#[test]
+fn durable_sync_file_takes_its_stall_window_from_the_storage() {
+    let (_d, f) = sized_file(K);
+    let gate = Gate::closed();
+    let ops = Arc::new(OwnWindowOps(gate.clone()));
+    let started = Instant::now();
+    let r = durable_sync_file_over(&f, None, |_, _| {}, ops);
+    gate.release();
+    let e = r.expect_err("a stalled flush fails");
+    assert!(is_sync_timeout(&e), "{e:?}");
+    // Far under the 60 s of the default timing.
+    assert!(started.elapsed() < Duration::from_secs(30));
+}

@@ -1406,3 +1406,39 @@ fn a_source_reporting_a_stop_ends_the_cert_route_as_stopped() {
     let r = Disc::do_handshake_cert(&mut drive, &opts);
     assert!(matches!(r, Err(CertFail::Stopped)));
 }
+
+/// A key source that fails to give its certificates costs only its own: those from the
+/// credentials and the other sources still reach the handshake.
+#[test]
+fn a_source_that_cannot_give_host_certs_costs_only_its_own() {
+    struct Unreadable;
+    impl crate::KeySource for Unreadable {
+        fn get_unit_keys(
+            &self,
+            _ctx: &dyn crate::keysource::ResolveCtx,
+        ) -> Result<Vec<crate::aacs::types::UnitKey>> {
+            Ok(Vec::new())
+        }
+        fn host_certs_with_halt(
+            &self,
+            _mkb: Option<u32>,
+            _halt: Option<&crate::halt::Halt>,
+        ) -> Result<Vec<aacs::types::HostCert>> {
+            Err(Error::KeyServiceUnavailable)
+        }
+    }
+    let opts = ScanOptions {
+        credentials: Some(crate::DriveCredentials {
+            host_certs: vec![fake_cert(1)],
+        }),
+        key_sources: vec![
+            Box::new(Unreadable),
+            Box::new(CertSource(vec![fake_cert(2)])),
+        ],
+        ..Default::default()
+    };
+    let certs = crate::aacs::host_certs::collect_host_certs_with_halt(&opts, None, None)
+        .expect("one bad source is no error");
+    let tags: Vec<u8> = certs.iter().map(|c| c.private_key[0]).collect();
+    assert_eq!(tags, [1, 2]);
+}
