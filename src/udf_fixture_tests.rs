@@ -270,6 +270,8 @@ pub(crate) enum AfterFault {
     Clears,
     /// Every read fails: the bus is dead.
     Dead,
+    /// As `SameSectors`, but the first read after it gets the report of a reset.
+    Reset,
 }
 
 /// `inner`, except that a read covering a sector in `at` fails with `fault`.
@@ -325,13 +327,24 @@ impl<S: SectorSource> SectorSource for FaultyDisc<S> {
         let covered = lba..lba.saturating_add(u32::from(count));
         let hit = self.at.iter().any(|at| covered.contains(at));
         let fails = match self.after {
-            AfterFault::SameSectors => hit,
+            AfterFault::SameSectors | AfterFault::Reset => hit,
             AfterFault::Clears => hit && self.failed_at.is_none(),
             AfterFault::Dead => hit || self.failed_at.is_some(),
         };
         if fails {
             self.failed_at.get_or_insert(self.reads.len());
             return Err((self.fault)());
+        }
+        if self.after == AfterFault::Reset && self.failed_at == Some(self.reads.len() - 1) {
+            return Err(crate::error::Error::DiscRead {
+                sector: u64::from(lba),
+                status: Some(0x02),
+                sense: Some(crate::scsi::ScsiSense {
+                    sense_key: 6,
+                    asc: 0x29,
+                    ascq: 0,
+                }),
+            });
         }
         self.inner.read_sectors(lba, count, buf, recovery)
     }

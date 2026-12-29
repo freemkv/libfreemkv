@@ -105,6 +105,21 @@ fn a_side_read_that_hangs_the_drive_is_not_a_lost_drive() {
     }
 }
 
+/// The hang made the drive report a reset. The drive hands that on only where reads count on an
+/// unlock or a session, which may be gone: the read beside the data must not swallow it.
+#[test]
+fn the_report_of_a_reset_after_a_side_read_ends_the_read() {
+    use crate::udf::fixture::{AfterFault, BUS_FAULTS, FaultyDisc};
+    for fault in BUS_FAULTS {
+        let (fx, set, src) = lazy_b(&[K1, K2]);
+        let beside = [fx.unit(1, 4), fx.unit(1, 6)];
+        let reset = FaultyDisc::new(src, &beside, fault, 0).after(AfterFault::Reset);
+        let mut r = set.title_reader(&fx.disc, 0, reset).unwrap();
+        let got = read(&mut r, &fx, 1, 5, 1);
+        assert!(got.is_err_and(|e| crate::scsi::reports_reset(&e)));
+    }
+}
+
 // ── Several declared CPS units ──────────────────────────────────────────────
 
 /// A damaged first unit (its flag and sync intact, opening under no key) does not refuse a disc
