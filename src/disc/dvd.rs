@@ -577,10 +577,9 @@ fn twin_subtitles<'a>(
         .collect()
 }
 
-// This title's audio tracks: logical stream i plays the physical stream its PGC_AST_CTL
-// names (libdvdnav semantics), absent streams get no track, a repeated physical id keeps
-// the first. A PGC marking nothing present keeps the positional ids rather than go silent.
-// The streams only `twins` mark follow, and their PIDs are returned beside the tracks.
+// Logical stream i plays the physical stream its PGC_AST_CTL names (libdvdnav semantics); absent
+// ones get no track, a repeated id keeps the first, none present keeps the positional ids.
+// Streams only `twins` mark follow, their PIDs returned beside the tracks.
 fn title_audio_streams(
     ts: &ifo::DvdTitleSet,
     t: &ifo::DvdTitle,
