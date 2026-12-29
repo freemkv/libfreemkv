@@ -726,6 +726,10 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// Per subtitle track: file offset of an open-ended block's 3-byte
     /// BlockDuration value, and that block's timestamp in ticks.
     subtitle_open_end: TrackMap<(u64, i64)>,
+    /// `(offset of the 3-byte value, duration in ticks)` of every open-ended block the next
+    /// one on its track ended before the cap, written by `finish()`. Until then the block
+    /// carries the cap: a seek back here would flush the write buffer for every subtitle.
+    subtitle_ends: Vec<(u64, u64)>,
     seek_fixups: Vec<SeekPositionFixup>,
     /// Absolute file offset of the CUES SeekHead entry (a fixed 21-byte Seek
     /// element). When `finish()` writes no Cues element (zero cue points), this
@@ -1067,8 +1071,8 @@ struct InterlacedRewrite {
 // AUs.
 const TIMESTAMP_SCALE_NS: i64 = 100_000;
 
-// A subtitle block whose end is unknown ends at the next block on its track (patched in
-// place), or after this cap: a PGS display set, and a VobSub SPU with no stop command.
+// A subtitle block whose end is unknown ends at the next block on its track (written by
+// `finish`), or after this cap: a PGS display set, and a VobSub SPU with no stop command.
 // Both values keep the field 3 bytes wide.
 const PGS_OPEN_END_TICKS: u64 = 300_000;
 const VOBSUB_OPEN_END_TICKS: u64 = 100_000;
@@ -1734,6 +1738,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
             dropped_pre_cluster: 0,
             origin_lead_ticks: 0,
             subtitle_open_end: TrackMap::new(),
+            subtitle_ends: Vec::new(),
             seek_fixups,
             cues_seek_entry_pos,
             info_offset,
@@ -1793,14 +1798,6 @@ impl<W: Write + Seek> MkvMuxer<W> {
         self.writer.seek(std::io::SeekFrom::Start(self.pos))?;
         self.codec_private_reserves.remove(&track);
         Ok(true)
-    }
-
-    // Overwrite a 3-byte big-endian value at `pos`, then return to the end.
-    fn patch_u24(&mut self, pos: u64, val: u64) -> io::Result<()> {
-        self.writer.seek(io::SeekFrom::Start(pos))?;
-        self.writer.write_all(&val.to_be_bytes()[5..])?;
-        self.writer.seek(io::SeekFrom::Start(self.pos))?;
-        Ok(())
     }
 
     // The frame path's writer: counts what it writes into `pos`.
@@ -2199,7 +2196,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         let duration_ticks = duration_ns.map(ns_to_ticks);
         // Defense in depth (issue #52): a SUBTITLE block must never be a bare
         // SimpleBlock (no DefaultDuration => unbounded cue, ffmpeg "Timestamps are
-        // unset"). An unknown end gets a cap, patched when the next block shows it.
+        // unset"). An unknown end gets a cap; the next block shows the end, for `finish`.
         let is_subtitle = self
             .track_is_subtitle
             .get(track_idx)
@@ -2216,8 +2213,11 @@ impl<W: Write + Seek> MkvMuxer<W> {
             PGS_OPEN_END_TICKS
         };
         if is_subtitle && let Some((pos, start)) = self.subtitle_open_end.remove(&track_idx) {
-            let ticks = ((pts_ticks - start).max(1) as u64).min(open_end_ticks);
-            self.patch_u24(pos, ticks)?;
+            let ticks = (pts_ticks - start).max(1) as u64;
+            // The block already carries the cap.
+            if ticks < open_end_ticks {
+                self.subtitle_ends.push((pos, ticks));
+            }
         }
         let duration_ticks = match duration_ticks {
             Some(dt) => Some(dt),
@@ -2364,6 +2364,22 @@ impl<W: Write + Seek> MkvMuxer<W> {
         }
         self.writer.seek(std::io::SeekFrom::Start(self.pos))?;
         self.cluster_sizes.clear();
+        Ok(())
+    }
+
+    // Write the end of each subtitle block another one ended over the cap it carries, in file
+    // order: the 3-byte BlockDuration value.
+    fn patch_subtitle_ends(&mut self) -> io::Result<()> {
+        if self.subtitle_ends.is_empty() {
+            return Ok(());
+        }
+        self.subtitle_ends.sort_unstable();
+        for &(at, ticks) in &self.subtitle_ends {
+            self.writer.seek(std::io::SeekFrom::Start(at))?;
+            self.writer.write_all(&ticks.to_be_bytes()[5..])?;
+        }
+        self.writer.seek(std::io::SeekFrom::Start(self.pos))?;
+        self.subtitle_ends.clear();
         Ok(())
     }
 
@@ -2515,6 +2531,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         // Close final cluster
         self.end_cluster()?;
         self.patch_cluster_sizes()?;
+        self.patch_subtitle_ends()?;
 
         // Correct FlagForced for PGS tracks from what the mux saw (in-place rewrite).
         // PROMOTE (0->1) a track whose displays all carry `forced_on_flag`. DEMOTE

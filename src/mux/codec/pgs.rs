@@ -9,8 +9,9 @@
 //! decoders rely on the empty PCS + END even when Matroska carries a duration.
 //!
 //! A set is emitted as soon as its END segment is in. Its end is not known yet then, so a
-//! visible set carries no duration and the muxer fills it in from the next set. Holding the
-//! set until its end stored it seconds after its video, and players showed it late.
+//! visible set carries no duration and its consumer fills it in: the MKV muxer from the next
+//! set, the `.sup` writer after the last one. Holding the set until its end stored it seconds
+//! after its video, and players showed it late.
 
 use super::{CodecParser, Frame, PesPacket, pts_to_ns};
 
@@ -23,7 +24,7 @@ const MAX_PGS_PENDING_BYTES: usize = 4 * 1024 * 1024;
 // Fallback on-screen dwell (5 s) for a display set whose real end is unknown (EOS
 // trailing set, no-PTS/truncated arms): a None duration on a DefaultDuration-less
 // subtitle track leaves ffmpeg "Timestamps are unset in a packet" (issue #52).
-const DEFAULT_PGS_DURATION_NS: u64 = 5_000_000_000;
+pub(crate) const DEFAULT_PGS_DURATION_NS: u64 = 5_000_000_000;
 // Cap on a COMPUTED span (clear_pts - display_pts): a missing intermediate PCS can
 // inflate one set to minutes. Past this the value is untrusted and the fallback
 // dwell is used instead; set well above any real dwell so long cues aren't clipped.
@@ -187,8 +188,9 @@ impl ForcedTracker {
     }
 }
 
-/// Stateful parser that preserves PGS display and clear sets, adding durations
-/// to visible subtitles. Implements [`CodecParser`].
+/// Stateful parser that preserves PGS display and clear sets. A visible set it saw complete
+/// carries no duration: nothing has ended it yet. Only one whose own END never came gets one.
+/// Implements [`CodecParser`].
 pub struct PgsParser {
     /// The display set being accumulated, with the facts of the PES that
     /// STARTED it. A set spans PES packets — it opens on a PCS and closes on its

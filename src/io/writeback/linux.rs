@@ -352,9 +352,9 @@ impl WritebackPipeline {
     }
 
     /// Caller is about to seek away from the current write region. Kicks off
-    /// the tail and resets tracking; never waits (MKV seeks every cluster), so
-    /// the pending chunk is waited at the next boundary or `finalize`, and an
-    /// un-waited range keeps its error for the final fsync.
+    /// the tail and resets tracking; never waits (the MKV muxer patches thousands of
+    /// places when it finishes), so the pending chunk is waited at the next boundary or
+    /// `finalize`, and an un-waited range keeps its error for the final fsync.
     pub(crate) fn handle_seek(&mut self, new_pos: u64) {
         let tail_len = self.pos.saturating_sub(self.last_flush_pos);
         if tail_len > 0 && self.waitable {

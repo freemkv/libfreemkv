@@ -7,6 +7,7 @@
 //! on-disk ES form (HEVC/H.264 Annex-B, PGS `.sup`, VobSub `.idx`).
 
 use crate::disc::{Chapter, Codec, DiscTitle, Stream as DiscStream};
+use crate::mux::codec::pgs::DEFAULT_PGS_DURATION_NS;
 use crate::mux::hevc::{
     append_length_prefixed_as_annex_b_sized, avcc_to_annex_b, hvcc_to_annex_b, nal_length_size,
 };
@@ -281,6 +282,9 @@ struct PgsSupWriter {
     // Delay a duration-derived clear until the next frame, so an original
     // clear (or replacement PCS) at that timestamp takes precedence.
     pending_clear: Option<(i64, u16, u16)>,
+    // The clear for the set on screen when nothing has said yet when it ends. The next set
+    // ends it, however late, so only `finish` writes this one.
+    open_set: Option<(i64, u16, u16)>,
     // Bytes of truncated trailing segments not written (a partial segment would
     // desync the `.sup` framing); reported at finish.
     truncated_bytes: u64,
@@ -412,19 +416,28 @@ impl EsWriter for PgsSupWriter {
         let (n, truncated) = Self::emit_segments(&f.data, pts90, pts90, w)?;
         written += n;
         self.truncated_bytes += truncated as u64;
-        // Retain fallback support for old MKVs that only carry durations, and
-        // for a final display without a clear. Never synthesize a clear OF a
-        // clear (nor of a standalone WDS/END segment).
-        if let Some(dur) = f.duration_ns.filter(|_| is_pcs && f.data[13] > 0) {
-            let end = pts_ns.saturating_add(i64::try_from(dur).unwrap_or(i64::MAX));
+        // A set with a duration (an MKV that only carries those, or a set whose END was lost)
+        // ends there. One without, as the parser emits every complete set, stays up to the
+        // next set. Never synthesize a clear OF a clear (nor of a WDS/END segment).
+        if is_pcs {
+            self.open_set = None;
+        }
+        if is_pcs && !is_clear {
+            let dwell = f.duration_ns.unwrap_or(DEFAULT_PGS_DURATION_NS);
+            let end = pts_ns.saturating_add(i64::try_from(dwell).unwrap_or(i64::MAX));
             let (w_px, h_px) = Self::pcs_dimensions(&f.data);
-            self.pending_clear = Some((end, w_px, h_px));
+            let clear = Some((end, w_px, h_px));
+            match f.duration_ns {
+                Some(_) => self.pending_clear = clear,
+                None => self.open_set = clear,
+            }
         }
         Ok(written)
     }
 
     fn finish(&mut self, w: &mut dyn Write) -> io::Result<()> {
-        if let Some((end, width, height)) = self.pending_clear.take() {
+        let last = self.pending_clear.take().or(self.open_set.take());
+        if let Some((end, width, height)) = last {
             let clear = Self::synthetic_clear_display_set(width, height);
             let pts = ns_to_90k(end);
             Self::emit_segments(&clear, pts, pts, w)?;

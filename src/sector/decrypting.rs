@@ -65,19 +65,24 @@ pub struct DecryptingSectorSource<S: SectorSource> {
     /// HD DVD: the EVOs recorded in several places, so that a look-back stays in its file.
     hd_extents: Arc<[HdExtent]>,
     /// HD DVD: the sector after the last read and what its last NV_PCK says there, so a read
-    /// that continues it decrypts the packs before its first NV_PCK. `None` when no NV_PCK is
-    /// known: the next read looks back for one.
-    hd_lead: Option<(u32, HdLead)>,
+    /// that continues it decrypts the packs before its first NV_PCK. The inner `None`: a
+    /// look-back found no NV_PCK, and the next would not either. The outer `None`: no pack
+    /// needed one, so nobody looked, and the next read does if it needs one.
+    hd_lead: Option<(u32, Option<HdLead>)>,
     // HD DVD: the buffer for reads beside a read, kept so a read that does not continue the
     // last one allocates nothing.
     hd_tmp: Vec<u8>,
     css_titles: Option<crate::css::disc::DiscKeys>,
 }
 
-// HD DVD: how far back a read that starts mid-EVOBU looks for the NV_PCK leading it, and in
-// what steps. An EVOBU lasts at most about a second (under 2000 packs at 30 Mbit/s).
+// HD DVD: how far back a read that starts mid-EVOBU looks for the NV_PCK leading it. An EVOBU
+// lasts at most about a second (under 2000 packs at 30 Mbit/s).
 const HD_LOOKBACK_SECTORS: u32 = 4096;
-const HD_LOOKBACK_STEP: u32 = 64;
+// HD DVD: how far on from a hole the packs are checked against the CPI before it. They end at
+// the next NV_PCK, so an EVOBU's length bounds these too.
+const HD_JUDGE_SECTORS: u32 = 4096;
+// HD DVD: the most sectors one read beside a read takes, backward or forward.
+const HD_SIDE_SECTORS: u32 = 64;
 
 // HD DVD: packs after a hole that must fail their payload check, none passing, before the CPI
 // from before the hole is stale for all of them. A stale CPI fails every check (random bytes
@@ -119,6 +124,12 @@ impl HdExtent {
     fn starting_at(all: &[HdExtent], lba: u32) -> Option<&HdExtent> {
         let i = all.binary_search_by_key(&lba, |x| x.start).ok()?;
         all.get(i)
+    }
+
+    // Where the file whose extent ends at `end` goes on.
+    fn following(all: &[HdExtent], end: u32) -> Option<u32> {
+        let next = all.iter().find(|x| x.prev_end == Some(end));
+        next.map(|x| x.start)
     }
 
     // How far back from `end` the sectors belong together: the last start before it, or LBA 0.
@@ -504,7 +515,7 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
                 }
             )
         {
-            let lead = self.hd_lead(lba, &buf[..n])?;
+            let (lead, looked) = self.hd_lead(lba, &buf[..n])?;
             let mut stretch = HdStretch {
                 inner: &mut self.inner,
                 tmp: &mut self.hd_tmp,
@@ -526,7 +537,8 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
                 &mut |read, from, kt, cpi| stretch.outdates(read, from, kt, cpi),
             )?;
             let sectors = (n / crate::consts::SECTOR_BYTES) as u32;
-            self.hd_lead = run.last.map(|l| (lba.saturating_add(sectors), l));
+            let known = looked || run.last.is_some();
+            self.hd_lead = known.then(|| (lba.saturating_add(sectors), run.last));
             self.count_blanked(lba, run.blanked);
             return Ok(n);
         }
@@ -598,31 +610,6 @@ fn detect_head(inner: &mut impl SectorSource, cap: u32) -> Result<Vec<u8>> {
     }
 }
 
-// `Err` when `e`, from a read beside the HD DVD read at `lba`, ends that read: a Stop, a gone
-// source, or a transport fault after which `lba`, read a moment ago, does not read either. A
-// sector that only hangs the drive is damage.
-fn hd_side_read_failed<S: SectorSource>(
-    inner: &mut S,
-    lba: u32,
-    e: crate::error::Error,
-) -> Result<()> {
-    use crate::keys::evidence::fatal_read_of;
-    if matches!(e, crate::error::Error::Halted) || e.is_source_terminated() {
-        return Err(e);
-    }
-    if fatal_read_of(&*inner, &e) {
-        let mut sector = [0u8; crate::consts::SECTOR_BYTES];
-        let probe = inner.read_sectors_fua(lba, 1, &mut sector, false, true);
-        if let Err(gone) = probe
-            && fatal_read_of(&*inner, &gone)
-        {
-            return Err(gone);
-        }
-    }
-    tracing::debug!(target: "freemkv::decrypt", lba, error_code = e.code(), "a sector beside an HD DVD read is unreadable");
-    Ok(())
-}
-
 // Reads the packs from a hole to the next NV_PCK, wherever they lie from the read at `lba`.
 struct HdStretch<'a, S> {
     inner: &'a mut S,
@@ -634,9 +621,19 @@ struct HdStretch<'a, S> {
 }
 
 impl<S: SectorSource> HdStretch<'_, S> {
-    // Whether the packs from `from` on show that `cpi`, from before the hole, is not theirs: at
-    // least `HD_STALE_FAILURES` fail their payload check under it and none passes. `read` holds
-    // the sectors at `lba`; others are read. The whole stretch counts, whatever `read` covers.
+    // The end of the extent of its file that `lba` lies in, inside the source.
+    fn extent_end(&self, lba: u32) -> u32 {
+        let end = HdExtent::ceiling(self.extents, lba);
+        match self.inner.capacity_sectors() {
+            0 => end,
+            cap => cap.min(end),
+        }
+    }
+
+    /// Whether the packs from `from` on show that `cpi`, from before the hole, is not theirs: at
+    /// least `HD_STALE_FAILURES` fail their payload check under it and none passes. `read` holds
+    /// the sectors at `lba`; others are read. The whole stretch counts, whatever `read` covers,
+    /// on into the next extent of a split file.
     fn outdates(
         &mut self,
         read: &[u8],
@@ -647,29 +644,35 @@ impl<S: SectorSource> HdStretch<'_, S> {
         use crate::aacs::hddvd::{PackKind, classify, decrypt_pack, payload_check};
         use crate::consts::SECTOR_BYTES;
         let held = (read.len() / SECTOR_BYTES) as u32;
-        let end = match self.inner.capacity_sectors() {
-            0 => HdExtent::ceiling(self.extents, from),
-            cap => cap.min(HdExtent::ceiling(self.extents, from)),
-        };
-        let (mut at, mut left, mut failed) = (from, HD_LOOKBACK_SECTORS, 0);
-        while left > 0 && at < end {
+        let mut end = self.extent_end(from);
+        let (mut at, mut left, mut failed) = (from, HD_JUDGE_SECTORS, 0);
+        while left > 0 {
+            if at >= end {
+                let Some(next) = HdExtent::following(self.extents, end) else {
+                    break;
+                };
+                (at, end) = (next, self.extent_end(next));
+                if at >= end {
+                    break;
+                }
+            }
             let mut n = left.min(end - at);
             let packs = if (self.lba..self.lba.saturating_add(held)).contains(&at) {
                 let skip = at - self.lba;
                 n = n.min(held - skip);
                 &read[skip as usize * SECTOR_BYTES..(skip + n) as usize * SECTOR_BYTES]
             } else {
-                n = n.min(HD_LOOKBACK_STEP);
+                n = n.min(HD_SIDE_SECTORS);
                 if at < self.lba {
                     n = n.min(self.lba - at);
                 }
-                self.tmp.resize(HD_LOOKBACK_STEP as usize * SECTOR_BYTES, 0);
+                self.tmp.resize(HD_SIDE_SECTORS as usize * SECTOR_BYTES, 0);
                 let tmp = &mut self.tmp[..n as usize * SECTOR_BYTES];
                 match self.inner.read_sectors(at, n as u16, tmp, false) {
                     Ok(got) if got >= tmp.len() => {}
                     Ok(_) => break,
                     Err(e) => {
-                        hd_side_read_failed(self.inner, self.lba, e)?;
+                        crate::keys::evidence::side_read_failed(self.inner, self.lba, e)?;
                         break;
                     }
                 }
@@ -761,15 +764,16 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
     /// What the last NV_PCK before a read at `lba`, in file order, says: carried from the read it
     /// continues, else from the nearest one before it. An EVO's later extent follows the end of
     /// the one before. `None` when no pack before the read's first NV_PCK needs a key, or when
-    /// none is found. `Err` for a Stop or a dead source only.
-    fn hd_lead(&mut self, lba: u32, buf: &[u8]) -> Result<Option<HdLead>> {
+    /// none is found; the flag tells them apart: whether anyone looked. `Err` for a Stop or a
+    /// dead source only.
+    fn hd_lead(&mut self, lba: u32, buf: &[u8]) -> Result<(Option<HdLead>, bool)> {
         use crate::aacs::hddvd::{PackKind, classify};
         use crate::consts::SECTOR_BYTES;
         let before = HdExtent::starting_at(&self.hd_extents, lba).and_then(|x| x.prev_end);
         if let Some((next, lead)) = self.hd_lead
             && next == before.unwrap_or(lba)
         {
-            return Ok(Some(lead));
+            return Ok((lead, true));
         }
         let wanted = buf
             .as_chunks::<SECTOR_BYTES>()
@@ -779,15 +783,15 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
             .take_while(|k| !matches!(k, PackKind::Nav(_)))
             .any(|k| matches!(k, PackKind::Scrambled | PackKind::Highlight));
         if !wanted {
-            return Ok(None);
+            return Ok((None, false));
         }
-        let (mut end, mut left, mut step) = (lba, HD_LOOKBACK_SECTORS, HD_LOOKBACK_STEP);
+        let (mut end, mut left, mut step) = (lba, HD_LOOKBACK_SECTORS, HD_SIDE_SECTORS);
         // Whether a hole was passed, and the first pack after the nearest one.
         let (mut hole, mut from) = (false, lba);
         // `end` was reached going back; it is not the end of an extent just entered.
         let mut arrived = true;
         self.hd_tmp
-            .resize(HD_LOOKBACK_STEP as usize * SECTOR_BYTES, 0);
+            .resize(HD_SIDE_SECTORS as usize * SECTOR_BYTES, 0);
         while left > 0 {
             if std::mem::take(&mut arrived)
                 && let Some(x) = HdExtent::starting_at(&self.hd_extents, end)
@@ -810,7 +814,7 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
                 Ok(got) if got >= tmp.len() => {}
                 read => {
                     if let Err(e) = read {
-                        hd_side_read_failed(&mut self.inner, lba, e)?;
+                        crate::keys::evidence::side_read_failed(&mut self.inner, lba, e)?;
                     }
                     // Damage in this step: go on from the nearest sector in growing steps, so
                     // that it hides no NV_PCK after it. Nothing is known across a bad sector.
@@ -827,7 +831,7 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
                         true => HdTrust::Doubt(Some(from)),
                         false => HdTrust::Sure,
                     };
-                    return Ok(Some(HdLead { cpi, trust }));
+                    return Ok((Some(HdLead { cpi, trust }), true));
                 }
                 hole |= pack.iter().all(|&b| b == 0);
                 if !hole {
@@ -837,10 +841,10 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
             end -= n;
             left -= n;
             arrived = true;
-            step = (step * 2).min(HD_LOOKBACK_STEP);
+            step = (step * 2).min(HD_SIDE_SECTORS);
         }
         tracing::warn!(target: "freemkv::decrypt", lba, "no NV_PCK found before an HD DVD read");
-        Ok(None)
+        Ok((None, true))
     }
 
     fn count_blanked(&self, lba: u32, n: usize) {
