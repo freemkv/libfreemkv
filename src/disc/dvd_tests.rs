@@ -3435,3 +3435,41 @@ fn titles_with_their_own_video_keep_only_their_own_tracks() {
         tracks(&[(0xBD80, "deu"), (0x22, "und")])
     );
 }
+
+// Versions of a title share over half of its sectors: a long recap or credits of half or less
+// does not make two episodes list each other's tracks.
+#[test]
+fn only_titles_sharing_over_half_their_sectors_are_versions() {
+    let cell = |first_sector, last_sector| ifo::DvdCell {
+        first_sector,
+        last_sector,
+        category: 0,
+        duration_secs: 1.0,
+    };
+    // 200 sectors each, of which `shared` are the same cell.
+    for (shared, twins) in [(80, 0), (100, 0), (102, 1)] {
+        let episode = |n: u8, rest: u32| {
+            let mut t = title(n, 1);
+            t.cells = vec![cell(0, shared - 1), cell(rest, rest + 199 - shared)];
+            t
+        };
+        let set = ifo::DvdTitleSet {
+            vts_number: 1,
+            vob_start_sector: 0,
+            video: ifo::DvdVideoAttr {
+                codec: Codec::Mpeg2,
+                resolution: Resolution::R480i,
+                aspect: ifo::DvdAspect::R16x9,
+                standard: ifo::TvSystem::Ntsc,
+            },
+            audio_streams: Vec::new(),
+            subtitle_streams: Vec::new(),
+            titles: vec![episode(1, 1000), episode(2, 5000)],
+        };
+        assert_eq!(
+            version_twins(&set, 0).len(),
+            twins,
+            "{shared} of 200 shared"
+        );
+    }
+}

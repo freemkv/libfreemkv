@@ -2695,3 +2695,77 @@ fn a_failed_init_does_not_end_the_lost_state() {
     d.init().expect("init");
     assert_eq!(read_a_sector(&mut d).ok(), Some(2048));
 }
+
+// How the MODE SENSE that checks a returned drive goes wrong.
+enum SenseFault {
+    // It fails at the transport.
+    Bus,
+    // A Stop ends it.
+    Stop(Halt),
+}
+
+type SharedFault = std::sync::Arc<std::sync::Mutex<Option<SenseFault>>>;
+
+// A [`ResettableDrive`] whose MODE SENSE goes wrong while a fault is set.
+struct FaultySense(ResettableDrive, SharedFault);
+
+impl ScsiTransport for FaultySense {
+    fn prepare(&mut self, timeout_ms: u32, halt: Option<&Halt>) -> Result<()> {
+        self.0.prepare(timeout_ms, halt)
+    }
+
+    fn execute(
+        &mut self,
+        cdb: &[u8],
+        direction: DataDirection,
+        data: &mut [u8],
+        timeout_ms: u32,
+    ) -> Result<ScsiResult> {
+        if cdb[0] == SCSI_MODE_SENSE {
+            match &*self.1.lock().unwrap() {
+                Some(SenseFault::Bus) => {
+                    return Err(crate::unlock_bridge::unlock_transport_error());
+                }
+                Some(SenseFault::Stop(halt)) => {
+                    halt.cancel();
+                    return Err(Error::Halted);
+                }
+                None => {}
+            }
+        }
+        self.0.execute(cdb, direction, data, timeout_ms)
+    }
+}
+
+// A MODE SENSE that fails or is stopped says nothing about the drive's settings: it is asked
+// again before the next read, and a drive that kept its power is read on.
+#[test]
+fn a_returned_drive_that_could_not_be_asked_is_asked_again() {
+    for stop in [false, true] {
+        let state = SharedDrive::default();
+        let fault = SharedFault::default();
+        let drive = FaultySense(ResettableDrive(state.clone()), fault.clone());
+        let mut d = Drive::from_transport_for_test(Box::new(drive));
+        d.init().expect("init");
+        d.set_unlocker_name_for_test("TEST");
+        assert_eq!(read_a_sector(&mut d).ok(), Some(2048));
+        let halt = Halt::new();
+        d.attach(&halt);
+        *fault.lock().unwrap() = Some(match stop {
+            true => SenseFault::Stop(halt.clone()),
+            false => SenseFault::Bus,
+        });
+        state.lock().unwrap().returned = true;
+        let r = read_a_sector(&mut d);
+        match stop {
+            true => assert!(matches!(r, Err(Error::Halted)), "{r:?}"),
+            false => assert!(r.is_err(), "{r:?}"),
+        }
+        assert_eq!(state.lock().unwrap().reads, 1, "no READ is sent");
+
+        *fault.lock().unwrap() = None;
+        d.attach(&Halt::new());
+        let r = read_a_sector(&mut d);
+        assert!(matches!(r, Ok(2048)), "stop {stop}: {r:?}");
+    }
+}

@@ -175,7 +175,16 @@ pub fn durable_sync_file(
     halt: Option<&Halt>,
     on_progress: impl FnMut(u64, u64),
 ) -> io::Result<()> {
-    let ops = os_ops(file);
+    durable_sync_file_over(file, halt, on_progress, os_ops(file))
+}
+
+// `durable_sync_file` over `ops`, with the stall window of their storage.
+fn durable_sync_file_over(
+    file: &File,
+    halt: Option<&Halt>,
+    on_progress: impl FnMut(u64, u64),
+    ops: Arc<dyn FlushOps>,
+) -> io::Result<()> {
     let timing = DurableTiming {
         stall: ops.stall(),
         ..DurableTiming::default()

@@ -1375,3 +1375,61 @@ fn an_hd_look_back_stays_in_its_file() {
         assert_eq!(dec.blanked_units(), 1);
     }
 }
+
+// The read at 12 of this clip judges the packs after its hole by reading on from 18.
+fn hd_clip_judged_ahead() -> (Vec<u8>, Vec<u8>) {
+    let (plain, mut enc) = hd_av_clip(30, &[0, 10, 20], |i| matches!(i, 18 | 19));
+    enc[8 * 2048..12 * 2048].fill(0);
+    (plain, enc)
+}
+
+// A Stop or a dead source in the forward read that judges the packs after a hole ends the
+// read; it does not keep them.
+#[test]
+fn a_stop_or_a_dead_source_after_an_hd_hole_ends_the_read() {
+    let (_, enc) = hd_clip_judged_ahead();
+    let ends: [fn() -> crate::error::Error; 3] = [
+        || crate::error::Error::Halted,
+        || crate::error::Error::SourceTerminated,
+        bus_fault,
+    ];
+    for end in ends {
+        // The second read of 12 is the probe of a dead bus.
+        let fault: HdFault =
+            Box::new(move |lba, _, before| (lba >= 18 || (lba == 12 && before > 0)).then(end));
+        let mut dec = hd_reader(enc.clone(), fault);
+        let r = hd_read(&mut dec, 12, 6);
+        assert_eq!(r.map_err(|e| e.code()), Err(end().code()));
+        assert_eq!(dec.blanked_units(), 0, "nothing is counted as damage");
+    }
+}
+
+// A bad sector in that forward read leaves nothing to judge by: the read succeeds and no pack
+// is blanked on suspicion.
+#[test]
+fn a_bad_sector_after_an_hd_hole_keeps_the_packs() {
+    let (_, enc) = hd_clip_judged_ahead();
+    let fault: HdFault = Box::new(|lba, n, _| covers(lba, n, 18).then(|| bad_sector(18)));
+    let mut dec = hd_reader(enc, fault);
+    hd_read(&mut dec, 12, 6).expect("damage never fails the read");
+    assert_eq!(dec.blanked_units(), 0);
+    assert!(dec.inner().reads.iter().any(|&(lba, _)| lba == 18));
+}
+
+// The packs after a hole are judged inside their own extent: what follows it belongs to
+// another file, under other CPIs.
+#[test]
+fn an_hd_stretch_stays_in_its_extent() {
+    // A file whose first extent ends at 12, then a file that opens with audio under its own CPI.
+    let (mut want, mut enc) = hd_av_clip(12, &[0], |_| false);
+    enc[8 * 2048..10 * 2048].fill(0);
+    want[8 * 2048..10 * 2048].fill(0);
+    let (_, next) = hd_clip(12, &[]);
+    enc.extend(next);
+    let files = [vec![(0, 12), (30, 4)]];
+    let mut dec =
+        hd_reader(enc, no_fault()).with_hd_extents(Arc::from(HdExtent::of_split_files(&files)));
+    assert!(hd_read(&mut dec, 0, 12).unwrap() == want);
+    assert_eq!(dec.blanked_units(), 0);
+    assert_eq!(dec.inner().reads, [(0, 12)], "nothing past the extent");
+}
