@@ -2557,6 +2557,31 @@ fn a_reset_reported_on_the_bus_does_not_end_the_reading() {
     }
 }
 
+// The block device is a second try at sectors the drive could not read. The report of a reset
+// is no such failure: with an unlock in force it is the answer there too.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_report_of_a_reset_is_not_read_around_on_the_block_device() {
+    use std::os::fd::IntoRawFd;
+    for unlocked in [false, true] {
+        let state = SharedDrive::default();
+        let mut d = session(&state, unlocked);
+        let block = tempfile::tempfile().unwrap();
+        block.set_len(101 * 2048).unwrap();
+        // The Drive closes it.
+        d.block_dev_fd = Some(block.into_raw_fd());
+        state.lock().unwrap().attentions = vec![0x29];
+        let r = d.read(100, 1, &mut [0u8; 2048], true);
+        if unlocked {
+            let reported = r.as_ref().is_err_and(crate::scsi::reports_reset);
+            assert!(reported, "{r:?}");
+        } else {
+            assert!(matches!(r, Ok(2048)), "{r:?}");
+        }
+        assert_eq!(read_a_sector(&mut d).ok(), Some(2048));
+    }
+}
+
 // Another unit attention is no reset: a disc that may have been changed fails its read.
 #[test]
 fn a_changed_disc_still_fails_the_read_it_is_reported_to() {

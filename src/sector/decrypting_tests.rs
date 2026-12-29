@@ -1197,6 +1197,31 @@ fn a_bad_sector_does_not_hide_a_nearer_nv_pck() {
     assert!(dec.inner().reads.len() <= 3, "{:?}", dec.inner().reads);
 }
 
+// A look-back that found nothing holds for the reads that continue it: the bad sector it ended
+// at is not read again by each of them. A read elsewhere looks for itself.
+#[test]
+fn an_hd_look_back_that_found_nothing_is_not_repeated() {
+    let (plain, enc) = hd_clip(115, &[0, 109]);
+    let bad: HdFault = Box::new(|lba, n, _| covers(lba, n, 99).then(|| bad_sector(99)));
+    let mut dec = hd_reader(enc, bad);
+    hd_read(&mut dec, 100, 3).unwrap();
+    let before = dec.inner().reads.len();
+    assert!(before > 1, "it looked back");
+    for at in [103, 106] {
+        let got = hd_read(&mut dec, at, 3).unwrap();
+        assert!(got.iter().all(|&b| b == 0), "no NV_PCK is known at {at}");
+    }
+    assert!(hd_read(&mut dec, 109, 6).unwrap() == packs(&plain, 109, 6));
+    assert_eq!(
+        dec.inner().reads[before..],
+        [(103, 3), (106, 3), (109, 6)],
+        "nothing but the reads asked for"
+    );
+    assert_eq!(dec.blanked_units(), 9);
+    hd_read(&mut dec, 103, 3).unwrap();
+    assert!(dec.inner().reads.len() > before + 4, "it looked back again");
+}
+
 // A Stop or a dead source during the look-back ends the read; it is not damage.
 #[test]
 fn a_stop_or_a_dead_source_in_the_hd_look_back_ends_the_read() {
@@ -1290,6 +1315,32 @@ fn an_hd_stretch_longer_than_a_read_has_one_verdict() {
         assert!(got == packs(&want, at as usize, 2), "starting at {at}");
         assert_eq!(dec.blanked_units(), 2, "starting at {at}");
     }
+}
+
+// The packs from a hole to the next NV_PCK go on in the split file's next extent, and so does
+// the search for one that can be checked.
+#[test]
+fn an_hd_stretch_is_judged_across_the_extents_of_its_file() {
+    // File `f` is recorded at 0..12 and 20..30, `g` between them. The hole takes the second
+    // NV_PCK of `f` (its pack 5); no pack of its first extent can be checked.
+    let f = hd_av_clip(22, &[0, 5, 20], |i| i >= 13);
+    let g = hd_clip(8, &[0]);
+    let lay = |f: &[u8], g: &[u8]| [packs(f, 0, 12), packs(g, 0, 8), packs(f, 12, 10)].concat();
+    let (mut want, mut enc) = (lay(&f.0, &g.0), lay(&f.1, &g.1));
+    enc[4 * 2048..6 * 2048].fill(0);
+    want[4 * 2048..12 * 2048].fill(0);
+    want[20 * 2048..28 * 2048].fill(0);
+    let files = [vec![(0, 12), (20, 10)], vec![(12, 8)]];
+    let extents = HdExtent::of_split_files(&files);
+    let mut dec = hd_reader(enc, no_fault()).with_hd_extents(Arc::from(extents));
+    for (at, n) in [(0, 12), (20, 10)] {
+        let got = hd_read(&mut dec, at, n).unwrap();
+        assert!(
+            got == packs(&want, at as usize, usize::from(n)),
+            "read at {at}"
+        );
+    }
+    assert_eq!(dec.blanked_units(), 14);
 }
 
 // One pack that does not open is damage, and so are several beside one that does: the CPI holds.

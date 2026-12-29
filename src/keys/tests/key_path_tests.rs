@@ -82,6 +82,29 @@ fn a_stop_during_a_side_read_is_a_stop() {
     assert!(matches!(got, Err(Error::Halted)), "{:?}", got.err());
 }
 
+/// A sector beside the data that only hangs the drive is no partner; a drive that no longer
+/// answers ends the read.
+#[test]
+fn a_side_read_that_hangs_the_drive_is_not_a_lost_drive() {
+    use crate::udf::fixture::{AfterFault, BUS_FAULTS, FaultyDisc};
+    for fault in BUS_FAULTS {
+        let (fx, set, src) = lazy_b(&[K1, K2]);
+        let beside = [fx.unit(1, 4), fx.unit(1, 6)];
+        let hangs = FaultyDisc::new(src.clone(), &beside, fault, 0);
+        let mut r = set.title_reader(&fx.disc, 0, hangs).unwrap();
+        let got = read(&mut r, &fx, 1, 5, 1).expect("the unit asked for is readable");
+        assert!(got == fx.plain(fx.unit(1, 5), 1));
+        let proof = set.proof_cache().get(fx.file(1).0);
+        assert_eq!(proof, Some(Proof::Provisional(1, fx.unit(1, 5))));
+
+        let (fx, set, src) = lazy_b(&[K1, K2]);
+        let dead = FaultyDisc::new(src, &beside, fault, 0).after(AfterFault::Dead);
+        let mut r = set.title_reader(&fx.disc, 0, dead).unwrap();
+        let got = read(&mut r, &fx, 1, 5, 1).map_err(|e| e.code());
+        assert_eq!(got.err(), Some(fault().code()));
+    }
+}
+
 // ── Several declared CPS units ──────────────────────────────────────────────
 
 /// A damaged first unit (its flag and sync intact, opening under no key) does not refuse a disc
@@ -615,6 +638,39 @@ fn an_unreadable_filesystem_is_only_fatal_to_a_title_rip_of_an_fmts_disc() {
         let ctx = crate::ctx::Ctx::default();
         let r = KeyEvidence::from_disc(&fx.disc, &mut src, titles(&[0]), &ctx);
         assert_eq!(r.is_err(), refused, "{format:?}: {:?}", r.err());
+    }
+}
+
+/// A sector of the filesystem that only hangs the drive costs a title rip what it holds; a
+/// drive that no longer answers ends the acquisition with its own error.
+#[test]
+fn a_hanging_filesystem_sector_does_not_end_a_title_rip() {
+    use crate::udf::fixture::{AfterFault, BUS_FAULTS, FaultyDisc};
+    let fx = two_units();
+    let ctx = crate::ctx::Ctx::default();
+    let mut src = CountingSource::new(fx.source());
+    let log = src.log();
+    KeyEvidence::from_disc(&fx.disc, &mut src, titles(&[0]), &ctx).unwrap();
+    // Every sector asked for but the anchor (256), which tells a hanging sector from a dead bus.
+    let reads = log.reads();
+    let asked: std::collections::BTreeSet<u32> = reads
+        .iter()
+        .map(|r| r.0)
+        .filter(|&lba| lba != 256)
+        .collect();
+    assert!(!asked.is_empty());
+    for bad in asked {
+        for fault in BUS_FAULTS {
+            let mut src = FaultyDisc::new(fx.source(), &[bad], fault, 0);
+            let ev = KeyEvidence::from_disc(&fx.disc, &mut src, titles(&[0]), &ctx);
+            let ev = ev.unwrap_or_else(|e| panic!("sector {bad}: {e:?}"));
+            assert!(!ev.pieces().is_empty(), "sector {bad}");
+
+            let mut src = FaultyDisc::new(fx.source(), &[bad], fault, 0).after(AfterFault::Dead);
+            let r = KeyEvidence::from_disc(&fx.disc, &mut src, titles(&[0]), &ctx);
+            let code = r.map(|_| ()).map_err(|e| e.code());
+            assert_eq!(code, Err(fault().code()), "sector {bad}");
+        }
     }
 }
 

@@ -5844,6 +5844,44 @@ fn frames_are_written_without_a_seek_and_the_position_is_tracked() {
     muxer.finish().unwrap();
 }
 
+// A subtitle block whose end is not known yet costs the frame path no seek back: it holds the
+// cap until `finish` writes the real duration.
+#[test]
+fn open_ended_subtitles_are_written_without_a_seek() {
+    let mut vobsub = make_subtitle_track();
+    vobsub.codec_id = ebml::CODEC_VOBSUB;
+    let tracks = [make_video_track(), make_subtitle_track(), vobsub];
+    let sink = SeekCounting {
+        cur: Cursor::new(Vec::new()),
+        seeks: 0,
+    };
+    let mut muxer = MkvMuxer::new(sink, &tracks, None, 0.0, &[]).unwrap();
+    muxer.writer.seeks = 0;
+    let set = [0x16u8, 0xAA];
+    // One DCSQ at offset 6: delay 0, next = itself, STA_DSP, CMD_END. No stop command.
+    let spu = [0u8, 12, 0, 6, 0xAB, 0xCD, 0, 0, 0, 6, 0x01, 0xFF];
+    let mut open = Vec::new();
+    for i in 0..20i64 {
+        let at = i * 1_000_000_000;
+        muxer.write_frame(0, at, true, &[0xAA], None, None).unwrap();
+        for (track, data, cap) in [
+            (1, &set[..], PGS_OPEN_END_TICKS),
+            (2, &spu[..], VOBSUB_OPEN_END_TICKS),
+        ] {
+            muxer
+                .write_frame(track, at + 500_000_000, true, data, None, None)
+                .unwrap();
+            open.push((muxer.pos as usize - 3, cap));
+        }
+    }
+    assert_eq!(muxer.writer.seeks, 0, "no seek back for a subtitle");
+    let written = muxer.writer.cur.get_ref();
+    for &(at, cap) in &open {
+        assert!(written[at..at + 3] == cap.to_be_bytes()[5..], "at {at}");
+    }
+    muxer.finish().unwrap();
+}
+
 // A cut-short file (no `finish`) has every Cluster at the EBML unknown size: the crate's
 // own reader still reads every frame written. After `finish` every size is the exact body
 // length as a fixed 8-byte VINT, the Clusters tile the file and every Cue lands on one.
