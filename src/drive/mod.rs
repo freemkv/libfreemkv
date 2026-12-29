@@ -1498,11 +1498,12 @@ impl Drive {
                     return Err(e);
                 }
 
-                // /dev/sr0 pread fallback (Linux only): sr_mod auto-retries reads
-                // (~5x). Empirically (BU40N + UHD disc, 2026-05-08) this recovers
-                // ~50% of bad sectors that a single-shot SG_IO READ misses.
+                // /dev/sr0 pread fallback: sr_mod auto-retries reads (~5x), which recovers ~50%
+                // of the bad sectors one SG_IO READ misses (BU40N, UHD disc, 2026-05-08). Not
+                // after the report of a reset, which `exec` made the answer.
                 #[cfg(target_os = "linux")]
                 if recovery
+                    && !(self.counts_on_setup() && crate::scsi::reports_reset(&e))
                     && let Some(fd) = self.block_dev_fd
                     && buf.len() >= count as usize * 2048
                 {

@@ -701,6 +701,16 @@ pub(crate) struct HdLead {
     pub(crate) trust: HdTrust,
 }
 
+impl HdLead {
+    // The CPI of the packs that follow, as far as it is known. One that names no key belongs to
+    // an EVOBU in the clear; after a hole it says nothing about an encrypted pack, which shows
+    // that another EVOBU began. One that names a key stays: not holding that key is no damage.
+    fn cpi_in_force(&self) -> Option<aacs::hddvd::Cpi> {
+        self.cpi
+            .filter(|c| self.trust == HdTrust::Sure || matches!(c.key_vf(), 0b01 | 0b10))
+    }
+}
+
 /// Whether that CPI holds for the packs that follow. A zero-filled hole after the NV_PCK may
 /// have held a newer one; from the hole to the next NV_PCK or hole all packs share one CPI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -759,9 +769,9 @@ pub(crate) fn decrypt_hddvd_packs(
 /// Each NV_PCK sets the CPI for the packs after it; `lead` holds at the first pack. A scrambled
 /// pack, or an HL_PCK under a valid KEY_VF, opens under the Title Key its `TITLE_KEY_PTR` names
 /// (the number in `unit_keys`); the map only says which sectors are keyed content. An encrypted
-/// pack with no CPI or a stale one (`judge`), or one after a hole that fails its payload check,
-/// is blanked and counted. Ciphertext outside the map, under a Segment Key (KEY_VF `01`) or a
-/// Title Key not held fails loud, never passes as clear.
+/// pack with no CPI, a stale one (`judge`) or one from a clear EVOBU before a hole, or that
+/// fails its payload check after a hole, is blanked and counted. Ciphertext outside the map,
+/// under a Segment Key (KEY_VF `01`) or a Title Key not held fails loud, never passes as clear.
 pub(crate) fn decrypt_hddvd_packs_judged(
     buf: &mut [u8],
     keys: &DecryptKeys,
@@ -812,7 +822,7 @@ pub(crate) fn decrypt_hddvd_packs_judged(
             }
             continue;
         }
-        let cpi = last.and_then(|l| l.cpi);
+        let cpi = last.and_then(|l| l.cpi_in_force());
         let unsure = kind == PackKind::Highlight && cpi.is_none();
         if content.is_some_and(|r| !lba_in_content_ranges(lba, r))
             || !(unsure || needs_key(kind, cpi.as_ref()))

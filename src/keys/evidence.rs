@@ -6,7 +6,7 @@
 use super::KeyScope;
 use crate::aacs::mkb::{AacsVersion, mkb_type};
 use crate::ctx::Ctx;
-use crate::disc::{ContentFormat, Disc, DiscFormat, Extent};
+use crate::disc::{ContentFormat, Disc, DiscFormat, Extent, ScanReads};
 use crate::error::{Error, Result};
 use crate::sector::SectorSource;
 use crate::sector::decrypting::HdExtent;
@@ -169,7 +169,8 @@ impl KeyEvidence {
     /// Layout stage supplies pieces). Reads the filesystem for the stream files and the
     /// forensic layout. An unreadable filesystem fails a `WholeDisc` scope and an AACS 2.1
     /// disc, whose forensic layout it holds; another title scope falls back to its title
-    /// extents. A clear disc, or `KeyScope::None`, reads nothing.
+    /// extents. A Stop, or a drive that no longer answers, ends it in every scope. A clear
+    /// disc, or `KeyScope::None`, reads nothing.
     pub fn from_disc(
         disc: &Disc,
         reader: &mut dyn SectorSource,
@@ -218,7 +219,22 @@ impl KeyEvidence {
             n_declared,
             volume_label: inputs.volume_label,
         });
-        let whole = ev.scope == KeyScope::WholeDisc;
+        // A sector of the filesystem that only hangs the drive is damage, as it is to the scan.
+        let mut reads = ScanReads::new(reader);
+        let read = ev.read_files(disc, &sel, forensic, &mut reads);
+        reads.verdict(read)?;
+        Ok(ev)
+    }
+
+    // The part of the evidence the filesystem holds: the pieces and the forensic layout.
+    fn read_files(
+        &mut self,
+        disc: &Disc,
+        sel: &[usize],
+        forensic: bool,
+        reader: &mut dyn SectorSource,
+    ) -> Result<()> {
+        let whole = self.scope == KeyScope::WholeDisc;
         // The filesystem the scan already read, re-read as the scan reads it: batched, with
         // the metadata partition prefetched, so the tree walk and every stream file's File
         // Entry cost a few commands, not one per sector.
@@ -245,18 +261,18 @@ impl KeyEvidence {
             },
             None => Vec::new(),
         };
-        ev.no_stream_files = files.is_empty();
-        ev.pieces = pieces(disc, &files, &sel, whole);
+        self.no_stream_files = files.is_empty();
+        self.pieces = pieces(disc, &files, sel, whole);
         // An HD DVD has no forensic layout.
-        if ev.container.aacs_per_pack() {
-            ev.hd_extents = HdExtent::of_split_files(&files);
+        if self.container.aacs_per_pack() {
+            self.hd_extents = HdExtent::of_split_files(&files);
         } else {
-            ev.fmts = match &fs {
+            self.fmts = match &fs {
                 Some(fs) => super::fmts::layout(fs, &mut buffered)?,
                 None => None,
             };
         }
-        Ok(ev)
+        Ok(())
     }
 }
 
@@ -581,6 +597,26 @@ pub(crate) fn read_unit(reader: &mut dyn SectorSource, lba: u32) -> Result<Optio
 /// A scan's reader has told a sector that hangs the drive from a dead bus before this sees it.
 pub(crate) fn fatal_read_of(reader: &dyn SectorSource, e: &Error) -> bool {
     fatal_read(e) || (matches!(e, Error::IoError { .. }) && reader.capacity_sectors() == 0)
+}
+
+/// `Err` when `e`, from a read beside the one that gave the data at `lba`, ends that read: a
+/// Stop, a gone source, or a transport fault after which `lba` does not read again either. A
+/// sector that only hangs the drive is damage.
+pub(crate) fn side_read_failed(inner: &mut dyn SectorSource, lba: u32, e: Error) -> Result<()> {
+    if matches!(e, Error::Halted) || e.is_source_terminated() {
+        return Err(e);
+    }
+    if fatal_read_of(inner, &e) {
+        let mut sector = [0u8; crate::consts::SECTOR_BYTES];
+        let probe = inner.read_sectors_fua(lba, 1, &mut sector, false, true);
+        if let Err(gone) = probe
+            && fatal_read_of(inner, &gone)
+        {
+            return Err(gone);
+        }
+    }
+    tracing::debug!(target: "freemkv::keys", lba, error_code = e.code(), "a sector beside a read is unreadable");
+    Ok(())
 }
 
 // Fatal whatever was read: a Stop, a gone source, a transport failure the drive reported.

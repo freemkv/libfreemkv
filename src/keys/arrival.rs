@@ -2,8 +2,8 @@
 //! `resolve` could not prove up front, the first time one of its encrypted units is read.
 //!
 //! A partner is another readable non-segment `Enc` unit of the piece, from the batch, else one
-//! backward and one forward side read (`recovery = false`, never retried; a bad sector there
-//! only means no partner, a Stop or a lost source ends the read).
+//! backward and one forward side read (`recovery = false`, never retried; a sector there that
+//! is bad or hangs the drive only means no partner, a Stop or a lost source ends the read).
 //! A held key opening the unit and a partner is `Proven`; else `Provisional` until another
 //! readable unit confirms it. A unit the key does not open is damage, blanked and counted,
 //! when a held key opens a partner or no partner is readable; it stops E7022 when
@@ -362,14 +362,14 @@ impl Arrival {
         // on the file's own grid (KS-2, KS-7 Informative: sectors of a unit are contiguous).
         let first = crate::whole_disc::unit_head(start, anchor);
         let last_end = anchor + (end as u64).saturating_sub(anchor) / UNIT * UNIT;
-        let at = at as u64;
-        let back = (first.max(at.saturating_sub(SIDE_UNITS * UNIT)), at);
-        let fwd = (at + UNIT, last_end.min(at + UNIT + SIDE_UNITS * UNIT));
+        let unit = at as u64;
+        let back = (first.max(unit.saturating_sub(SIDE_UNITS * UNIT)), unit);
+        let fwd = (unit + UNIT, last_end.min(unit + UNIT + SIDE_UNITS * UNIT));
         for (from, to) in [back, fwd] {
             if to <= from {
                 continue;
             }
-            let found = self.side_read(inner, from, to, piece)?;
+            let found = self.side_read(inner, at, (from, to), piece)?;
             if !found.is_empty() {
                 return Ok(found);
             }
@@ -377,11 +377,12 @@ impl Arrival {
         Ok(Vec::new())
     }
 
+    // The partners in sectors `from..to`, beside the unit at `at`.
     fn side_read(
         &self,
         inner: &mut dyn SectorSource,
-        from: u64,
-        to: u64,
+        at: u32,
+        (from, to): (u64, u64),
         piece: usize,
     ) -> Result<Vec<Vec<u8>>> {
         let (Ok(lba), Ok(count)) = (u32::try_from(from), u16::try_from(to - from)) else {
@@ -395,9 +396,8 @@ impl Arrival {
                 .filter(|&(j, c)| self.is_partner(lba + j as u32 * UNIT as u32, c, piece))
                 .map(|(_, c)| c.to_vec())
                 .collect()),
-            Err(e) if super::evidence::fatal_read_of(inner, &e) => Err(e),
             Err(e) => {
-                tracing::debug!(target: "freemkv::keys", lba, error = %e, "side read found no partner");
+                super::evidence::side_read_failed(inner, at, e)?;
                 Ok(Vec::new())
             }
         }
