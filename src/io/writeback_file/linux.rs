@@ -29,7 +29,15 @@ pub(super) fn preallocate(file: &File, size_bytes: u64) -> bool {
         rc == 0
     );
     let fd = file.as_raw_fd();
-    releasable(rc, detect_fd(fd), is_network_fd(fd))
+    let (kind, network) = (detect_fd(fd), is_network_fd(fd));
+    // A reservation that failed part-way may have taken blocks: give them back.
+    if rc != 0
+        && releasable(0, kind, network)
+        && let Err(e) = release(file)
+    {
+        tracing::debug!(target: "mux", error = %e, "WritebackFile partial reservation kept");
+    }
+    releasable(rc, kind, network)
 }
 
 // Whether a reservation is to be released at close: not on a network folder, where the

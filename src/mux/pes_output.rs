@@ -347,13 +347,30 @@ fn regular_identity(path: &Path) -> Option<(u64, u64)> {
     crate::io::artifact_lock::file_identity(path).ok()
 }
 
+// Free space a reservation leaves for everything else on the disk.
+const RESERVE_HEADROOM: u64 = 1024 * 1024 * 1024;
+
+// Whether reserving `size` leaves the headroom. `old` is what truncating the file there now
+// gives back. Free space that cannot be read is no reason to skip.
+fn reservation_fits(size: u64, free: Option<u64>, old: u64) -> bool {
+    free.is_none_or(|f| size.saturating_add(RESERVE_HEADROOM) <= f.saturating_add(old))
+}
+
 // A file output's bounded-cache writer, sharing `flush` when given, and its identity.
 fn writeback_file(
     path: &Path,
     size_hint: u64,
     flush: Option<&OutputFlush>,
 ) -> io::Result<(crate::io::WritebackFile, Option<(u64, u64)>)> {
-    let mut w = crate::io::WritebackFile::create_with_size_hint(path, size_hint)?;
+    // The reservation only speeds the write up: skip it where it would fill the disk.
+    let old = std::fs::metadata(path).map_or(0, |m| m.len());
+    let free = crate::io::tree_sink::available_space(path);
+    let mut w = if reservation_fits(size_hint, free, old) {
+        crate::io::WritebackFile::create_with_size_hint(path, size_hint)?
+    } else {
+        tracing::debug!(target: "mux", bytes = size_hint, "too little free space to reserve the output; written without a reservation");
+        crate::io::WritebackFile::create(path)?
+    };
     if let Some(f) = flush {
         w.set_flush_progress(f.progress.clone());
         w.set_halt(f.halt.clone());

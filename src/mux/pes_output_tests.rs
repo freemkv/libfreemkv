@@ -301,3 +301,15 @@ fn an_output_larger_than_the_disk_is_not_reserved() {
         "{events:?}"
     );
 }
+
+// The reservation leaves 1 GiB free, counting what truncating the old file gives back.
+#[test]
+fn a_reservation_fits_only_with_the_headroom_left() {
+    let size: u64 = 5 << 30;
+    let exact = size + RESERVE_HEADROOM;
+    assert!(reservation_fits(size, None, 0));
+    assert!(reservation_fits(size, Some(exact), 0));
+    assert!(!reservation_fits(size, Some(exact - 1), 0));
+    assert!(reservation_fits(size, Some(exact - 1), 1));
+    assert!(!reservation_fits(u64::MAX, Some(40 << 30), 0));
+}
