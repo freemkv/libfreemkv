@@ -191,9 +191,9 @@ fn stall_bound_rearms_on_progress_and_expires_without() {
     );
 }
 
-// Stuck closes are left behind only up to a limit: past it the caller closes.
+// Past the limit a close still never runs on the caller, and stuck ones do not hold it up.
 #[test]
-fn closes_over_the_limit_run_on_the_caller() {
+fn a_close_over_the_limit_never_runs_on_the_caller() {
     static STUCK: AtomicUsize = AtomicUsize::new(0);
     let gate = Arc::new(AtomicBool::new(false));
     for _ in 0..MAX_STUCK_CLOSES {
@@ -209,7 +209,12 @@ fn closes_over_the_limit_run_on_the_caller() {
     close_within(&STUCK, Duration::from_millis(10), move || {
         *r.lock().unwrap() = Some(thread::current().id());
     });
-    assert_eq!(*ran_on.lock().unwrap(), Some(thread::current().id()));
+    let t = Instant::now();
+    while ran_on.lock().unwrap().is_none() && t.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(2));
+    }
+    let id = ran_on.lock().unwrap().expect("the healthy close ran");
+    assert_ne!(id, thread::current().id());
     gate.store(true, Ordering::SeqCst);
     let t = Instant::now();
     while STUCK.load(Ordering::SeqCst) != 0 && t.elapsed() < Duration::from_secs(5) {

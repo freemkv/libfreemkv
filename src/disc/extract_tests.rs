@@ -3741,3 +3741,22 @@ fn a_folder_copy_mounts_by_a_backup_anchor() {
         .expect("extract");
     assert!(res.complete);
 }
+
+thread_local! {
+    static SYNCED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+// A folder's names are flushed once, after its last file.
+#[test]
+fn a_folder_is_flushed_once_not_once_per_file() {
+    let out = TmpDir::new("dir_sync");
+    let mut reader = crate::whole_disc::raw_whole_disc_reader(two_clip_disc());
+    let mut sink = TreeSink::create(out.path(), false)
+        .unwrap()
+        .with_dir_sync(|d| SYNCED.with_borrow_mut(|s| s.push(d.to_path_buf())));
+    let res = clear_disc()
+        .extract_into(&mut reader, &mut sink, &crate::ctx::Ctx::default())
+        .unwrap();
+    assert_eq!(res.files.len(), 2);
+    assert_eq!(SYNCED.take(), vec![out.path().join("BDMV/STREAM")]);
+}

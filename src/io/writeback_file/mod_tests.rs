@@ -599,24 +599,27 @@ impl FlushOps for StuckOps {
     }
 }
 
-// `end` meets a stall while a writeback error is latched: the error is what it returns,
-// and the drop still must not wait for the close.
-fn assert_a_hidden_stall_is_remembered(end: fn(&mut WritebackFile) -> io::Result<()>) {
-    const EIO: i32 = 5;
-    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let timing = FlushTiming {
+// A one second stall window over 1 KiB chunks.
+fn short_stall() -> FlushTiming {
+    FlushTiming {
         stall: std::time::Duration::from_secs(1),
         chunk_min: 1024,
         chunk_max: 1024,
         ..FlushTiming::default()
-    };
-    let file = tempfile::tempfile().unwrap();
-    let ops = Arc::new(StuckOps(released.clone()));
-    let mut w = WritebackFile::with_flush_ops(file, ops, timing).unwrap();
-    w.write_all(&[1u8; 1024]).unwrap();
-    w.pipeline.inject_error(EIO);
-    let e = end(&mut w).expect_err("the writeback error");
-    assert_eq!(e.raw_os_error(), Some(EIO));
+    }
+}
+
+// Write until the wait for room gives up.
+fn stall_by_writing(w: &mut WritebackFile) {
+    let r = (0..8).find_map(|_| w.write_all(&[1u8; 1024]).err());
+    assert_eq!(
+        r.as_ref().and_then(crate::error::error_code),
+        Some(crate::error::E_SYNC_TIMEOUT)
+    );
+}
+
+// Drop `w`, on storage that answers again only after 10 s: the drop must not wait for it.
+fn assert_the_drop_does_not_wait(w: WritebackFile, released: Arc<std::sync::atomic::AtomicBool>) {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(10));
         released.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -628,6 +631,21 @@ fn assert_a_hidden_stall_is_remembered(end: fn(&mut WritebackFile) -> io::Result
         "{:?}",
         t.elapsed()
     );
+}
+
+// `end` meets a stall while a writeback error is latched: the error is what it returns,
+// and the drop still must not wait for the close.
+fn assert_a_hidden_stall_is_remembered(end: fn(&mut WritebackFile) -> io::Result<()>) {
+    const EIO: i32 = 5;
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let file = tempfile::tempfile().unwrap();
+    let ops = Arc::new(StuckOps(released.clone()));
+    let mut w = WritebackFile::with_flush_ops(file, ops, short_stall()).unwrap();
+    w.write_all(&[1u8; 1024]).unwrap();
+    w.pipeline.inject_error(EIO);
+    let e = end(&mut w).expect_err("the writeback error");
+    assert_eq!(e.raw_os_error(), Some(EIO));
+    assert_the_drop_does_not_wait(w, released);
 }
 
 #[test]
@@ -721,4 +739,88 @@ fn a_drop_after_a_failed_sync_keeps_the_reservation() {
         blocks >= 64 * 1024 * 1024 / 512,
         "reservation released: {blocks} 512-byte blocks"
     );
+}
+
+// Two files of one output, on storage that stops answering.
+fn two_files_of_one_output(
+    released: &Arc<std::sync::atomic::AtomicBool>,
+) -> (WritebackFile, WritebackFile) {
+    let shared = FlushProgress::default();
+    let open = || {
+        let ops = Arc::new(StuckOps(released.clone()));
+        let file = tempfile::tempfile().unwrap();
+        let mut w = WritebackFile::with_flush_ops(file, ops, short_stall()).unwrap();
+        w.set_flush_progress(shared.for_file());
+        w
+    };
+    (open(), open())
+}
+
+// The storage is one: a file that never waited must not close inline after another stalled.
+#[test]
+fn a_stall_on_one_file_of_an_output_is_known_to_the_others() {
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (mut stalled, mut small) = two_files_of_one_output(&released);
+    small.write_all(b"small").unwrap();
+    stall_by_writing(&mut stalled);
+    assert_the_drop_does_not_wait(small, released.clone());
+}
+
+// A file whose flusher is behind must not wait out a second stall window.
+#[test]
+fn a_file_behind_a_stall_does_not_wait_it_out_again() {
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (mut stalled, mut small) = two_files_of_one_output(&released);
+    for _ in 0..3 {
+        small.write_all(&[1u8; 1024]).unwrap();
+    }
+    stall_by_writing(&mut stalled);
+    let t = std::time::Instant::now();
+    let r = small.write_all(&[1u8; 1024]);
+    let took = t.elapsed();
+    released.store(true, std::sync::atomic::Ordering::SeqCst);
+    let e = r.expect_err("the storage already gave up");
+    assert_eq!(
+        crate::error::error_code(&e),
+        Some(crate::error::E_SYNC_TIMEOUT)
+    );
+    assert!(took < std::time::Duration::from_millis(500), "{took:?}");
+}
+
+// A `WAIT_AFTER` that outlives the bound the test gives it.
+#[cfg(target_os = "linux")]
+fn slow_wait(_: std::os::unix::io::RawFd, _: u64, _: u64) -> i32 {
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    0
+}
+
+// The tail's wait times out inside the drop: the close must not then run inline.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_wait_that_times_out_in_the_drop_is_a_stall() {
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let file = tempfile::tempfile().unwrap();
+    let ops = Arc::new(StuckOps(released.clone()));
+    let mut w = WritebackFile::with_ops(file, ops, FlushTiming::default(), false).unwrap();
+    w.pipeline
+        .inject_wait(slow_wait, std::time::Duration::from_millis(30));
+    w.write_all(b"bytes").unwrap();
+    assert_the_drop_does_not_wait(w, released);
+}
+
+// The same when a write's wait timed out earlier and the drop waits for nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_wait_that_timed_out_in_a_write_is_a_stall_at_the_drop() {
+    const CHUNK: usize = 64 * 1024;
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let file = tempfile::tempfile().unwrap();
+    let ops = Arc::new(StuckOps(released.clone()));
+    let mut w = WritebackFile::with_ops(file, ops, FlushTiming::default(), false).unwrap();
+    w.pipeline = WritebackPipeline::new(&w.file, 0, CHUNK as u64);
+    w.pipeline
+        .inject_wait(slow_wait, std::time::Duration::from_millis(30));
+    w.write_all(&[1u8; CHUNK]).unwrap();
+    w.write_all(&[1u8; CHUNK]).unwrap();
+    assert_the_drop_does_not_wait(w, released);
 }

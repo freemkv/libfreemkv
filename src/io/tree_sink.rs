@@ -27,6 +27,8 @@ pub struct TreeSink {
     // Identities of the files this run published: a rename onto one of them is a collision.
     published: Arc<Mutex<HashSet<(u64, u64)>>>,
     halt: Option<Halt>,
+    // The directory flush (a seam so tests can count it).
+    sync_dir: fn(&Path),
 }
 
 impl TreeSink {
@@ -47,6 +49,7 @@ impl TreeSink {
             seen: HashMap::new(),
             published: Arc::default(),
             halt: None,
+            sync_dir: crate::io::fsync::dir,
         })
     }
 
@@ -68,6 +71,12 @@ impl TreeSink {
     #[cfg(test)]
     pub(crate) fn with_case_insensitive(mut self, yes: bool) -> Self {
         self.case_insensitive = yes;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_dir_sync(mut self, f: fn(&Path)) -> Self {
+        self.sync_dir = f;
         self
     }
 
@@ -151,6 +160,7 @@ impl TreeSink {
             final_path,
             size,
             published: self.published.clone(),
+            sync_dir: self.sync_dir,
         })
     }
 }
@@ -162,6 +172,7 @@ pub(crate) struct TreeFile {
     final_path: PathBuf,
     size: u64,
     published: Arc<Mutex<HashSet<(u64, u64)>>>,
+    sync_dir: fn(&Path),
 }
 
 impl TreeFile {
@@ -193,6 +204,7 @@ impl TreeFile {
             final_path,
             size,
             published,
+            sync_dir,
         } = self;
         // Exact declared length (an over-read last sector, an under-covered tail). Flush
         // first: on NFS a size change writes back dirty data with no stall bound.
@@ -219,7 +231,7 @@ impl TreeFile {
         // can lose the directory entry even though the rename returned. Best effort (a
         // failure is logged); no-op on Windows.
         if let Some(dir) = final_path.parent() {
-            crate::io::fsync::dir(dir);
+            sync_dir(dir);
         }
         Ok(())
     }

@@ -280,3 +280,58 @@ fn a_stopped_finish_leaves_the_length_alone() {
     let partial = dir.path().join("a.bin.partial");
     assert_eq!(std::fs::metadata(partial).unwrap().len(), 3);
 }
+
+// A name cut to fit still follows the rules every name does.
+#[test]
+fn a_cut_name_is_still_a_safe_name() {
+    let pad = |n: usize| " ".repeat(n);
+    let names = [
+        (format!(". {}a", pad(249)), "_"),
+        (format!(".{}abcdefg", pad(246)), "_"),
+        (format!("CON{}a", pad(250)), "_CON"),
+        (format!("CON{}a.txt", pad(250)), "_CON.txt"),
+        (format!(".{}.m2ts", pad(250)), ".m2ts"),
+    ];
+    for (name, want) in names {
+        assert_eq!(sanitize_component(&name), name, "precondition");
+        for unit in [char::len_utf16 as fn(char) -> usize, char::len_utf8] {
+            let got = fit_component(name.clone(), unit, |n| n.len() + ".partial".len() > 255);
+            assert_eq!(got, want);
+        }
+    }
+}
+
+// A name that is all dots and spaces up to the cut must not land beside the folder.
+#[test]
+fn a_cut_name_stays_inside_the_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let beside = dir.path().join("out.partial");
+    std::fs::write(&beside, b"keep").unwrap();
+    let out = dir.path().join("out");
+    let mut sink = TreeSink::create(&out, false).unwrap();
+    let name = format!(". {}a", " ".repeat(249));
+    let rel = sink.claim(Path::new(""), &name, "/x", false).unwrap();
+    let done = sink.begin(&rel, 1).and_then(|mut f| {
+        f.write(b"x")?;
+        f.finish()
+    });
+    assert_eq!(std::fs::read(&beside).unwrap(), b"keep");
+    assert!(done.is_ok(), "{done:?}");
+    assert_eq!(std::fs::read(out.join("_")).unwrap(), b"x");
+}
+
+// A volume that reads `<name>.partial` as a published file: a hard link stands in for it.
+#[test]
+fn a_partial_name_the_volume_reads_as_a_published_file_is_not_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let sink = TreeSink::create(dir.path(), false).unwrap();
+    let mut a = sink.begin(Path::new("a.bin"), 3).unwrap();
+    a.write(b"one").unwrap();
+    a.finish().unwrap();
+    std::fs::hard_link(dir.path().join("a.bin"), dir.path().join("b.bin.partial")).unwrap();
+    let mut b = sink.begin(Path::new("b.bin"), 3).unwrap();
+    b.write(b"two").unwrap();
+    b.finish().unwrap();
+    assert_eq!(std::fs::read(dir.path().join("a.bin")).unwrap(), b"one");
+    assert_eq!(std::fs::read(dir.path().join("b.bin")).unwrap(), b"two");
+}
