@@ -140,8 +140,9 @@ impl<'a> ClipMemo<'a> {
                 }
             }
         }
-        // Every candidate is empty: the clip has no data.
-        Ok((empty, false, unresolved))
+        // Every candidate that resolved is empty: the clip has no data. One that failed may
+        // have some.
+        Ok((empty.filter(|_| unresolved.is_none()), false, unresolved))
     }
 }
 
