@@ -251,7 +251,7 @@ fn cell_row_shows_raw_byte_and_verdict() {
     assert!(!row.contains("DROP"), "{row}");
 
     // 0x90 = in-block cell of an angle block (block_mode=2, block_type=1),
-    // shown dropped as a leading secondary piece.
+    // shown dropped as a secondary piece.
     let sec = crate::ifo::DvdCell {
         first_sector: 0,
         last_sector: 9,
@@ -262,7 +262,7 @@ fn cell_row_shows_raw_byte_and_verdict() {
     assert!(row.contains("cat=0x90"), "{row}");
     assert!(row.contains("block_mode=2"), "{row}");
     assert!(row.contains("block_type=1"), "{row}");
-    assert!(row.contains("DROP(leading-secondary-block-piece)"), "{row}");
+    assert!(row.contains("DROP(secondary-block-piece)"), "{row}");
 
     // The same secondary piece past the leading run is kept, as feature body.
     let row = dvd_cell_row(3, &sec, false);

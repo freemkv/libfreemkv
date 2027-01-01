@@ -78,27 +78,20 @@ pub fn hdr_str(h: HdrFormat) -> &'static str {
     }
 }
 
-// `channel_count`/`sample_rate_hz` used to live here as a HONEST duplicate of
-// the AudioChannels/SampleRate mappings; deleted now canonical accessors are honest.
-
 // ── DVD cell-category dump (from the IFO scan, pre-lowering) ─────────────────
 
 /// One formatted cell row for the DVD per-PGC cell table. Returned as a
 /// string so it can be unit-tested without a logger.
 ///
 /// Columns: `idx`, raw category (`cat=0xNN`) + decoded fields, first/last
-/// sector, duration, and the keep/drop verdict from the bug-4 leading-cell
-/// filter.
+/// sector, duration, and the keep/drop verdict the DVD lowering reaches.
 pub fn dvd_cell_row(idx: usize, cell: &crate::ifo::DvdCell, dropped: bool) -> String {
     let c = CellCategory::decode(cell.category);
-    // Per-cell keep/skip REASON (self-sufficient bug log): a dropped cell is a
-    // leading secondary angle/interleave piece; a kept cell is the first feature
-    // cell or genuine content. Makes the leading-cell-filter decision auditable.
+    // Why a cell is in or out: a dropped one is another angle's piece of a block.
     let verdict = if dropped {
-        "DROP(leading-secondary-block-piece)"
+        "DROP(secondary-block-piece)"
     } else if c.is_secondary_block_piece() {
-        // Kept despite being a secondary piece — only happens past the leading
-        // run (the filter stops at the first plain feature cell).
+        // Every cell of the feature is a secondary piece, so none is dropped.
         "keep(feature-body)"
     } else {
         "keep(plain-feature)"
@@ -140,8 +133,14 @@ pub fn dump_dvd_cells(vts: u8, title_num: u16, title: &DvdTitle) {
         title.chapters,
         title.duration_secs,
     );
+    // The lowering's rule (disc/dvd.rs): other angles are skipped once a primary cell exists.
+    let secondary =
+        |c: &crate::ifo::DvdCell| CellCategory::decode(c.category).is_secondary_block_piece();
+    let start = feature_start.min(title.cells.len());
+    let skip = title.cells[start..].iter().any(|c| !secondary(c));
     for (i, cell) in title.cells.iter().enumerate() {
-        tracing::debug!(target: DIAG, "{}", dvd_cell_row(i, cell, i < feature_start));
+        let dropped = i < start || (skip && secondary(cell));
+        tracing::debug!(target: DIAG, "{}", dvd_cell_row(i, cell, dropped));
     }
     // Chapter/PTT map (program → cumulative start time).
     for (i, &t) in title.chapter_times.iter().enumerate() {
