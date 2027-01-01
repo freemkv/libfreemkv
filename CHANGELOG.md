@@ -772,7 +772,7 @@
 - Disk space reserved for an output and not given back is now reported when the file closes.
 - Crafted images with many titles no longer slow down the forced-subtitle check.
 - A whole-disc copy no longer stops for good at an encrypted block that a file's layout splits in two places; the block is blanked, counted and reported.
-- An HD DVD whose key folder cannot be read is no longer taken for an unencrypted disc.
+- An HD DVD whose key folder or main film's file record cannot be read is no longer taken for an unencrypted disc.
 
 ## [1.8.15] — 2026-12-30
 
