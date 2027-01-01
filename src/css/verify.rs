@@ -113,6 +113,15 @@ pub(crate) fn raw_verdict_each(sectors: &[u8]) -> Verdict {
     Marks::of(sectors).verdict()
 }
 
+/// Whether `key` may open the packs marked scrambled among `sectors`: no check speaks against it.
+/// Packs that already read as plain carry stray bits; no key opens those.
+pub(crate) fn fits(key: &[u8; 5], sectors: &[u8]) -> bool {
+    let marked = sectors
+        .chunks(2048)
+        .filter(|s| raw_verdict([*s]) != Verdict::Pass);
+    verify_key(key, marked) != Verdict::Fail
+}
+
 /// Verify `key` on the scrambled packs among `sectors` (2048-byte chunks; clear ones are
 /// skipped). Stops at the first failing check.
 pub(crate) fn verify_key<'a>(

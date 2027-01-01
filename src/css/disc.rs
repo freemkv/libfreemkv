@@ -1,6 +1,6 @@
 //! DVD title-key selection for the shared sector decryption stage.
 
-use super::verify::{Verdict, raw_verdict_each, verify_key};
+use super::verify::{Marks, Verdict, fits, verify_key};
 use crate::decrypt::DecryptKeys;
 use crate::disc::Extent;
 use crate::error::{Error, Result};
@@ -25,6 +25,8 @@ struct Group {
     relative: Option<usize>,
     // Its sample did not settle whether it is scrambled: a marked pack no key opens is refused.
     suspect: bool,
+    // A key scan from a pack is run only with fewer of the group's sectors than this left.
+    scan_below: u64,
 }
 
 pub(crate) struct DiscKeys {
@@ -39,7 +41,7 @@ impl DiscKeys {
     /// 2. its own cracked key;
     /// 3. any other key recovered on the disc, before or after it, that verifies, nearest VTS first.
     ///
-    /// Scrambled sectors none of these opens refuse the copy (`WholeDiscKeyMissing`).
+    /// A file left without one is settled as read: refused (`WholeDiscKeyMissing`) or passed.
     pub(crate) fn new(
         fs: &UdfFs,
         reader: &mut dyn SectorSource,
@@ -82,6 +84,7 @@ impl DiscKeys {
                     None
                 },
                 suspect: false,
+                scan_below: u64::MAX,
             };
             for entry in files {
                 if !seen.insert(entry.meta_lba) {
@@ -237,65 +240,93 @@ impl DiscKeys {
         // Clear sectors belong to the same run: the CSS seam self-gates and
         // keeps its bounded retry cadence until the owner changes.
         for (start, end, owner) in self.runs(lba, buf.len() / 2048) {
-            // A file whose crack saw only clear sectors: a scrambled pack now is keyed from its own
-            // crib, else by a recovered key that verifies on the packs in hand, else left as it is
-            // when it already reads as plain, else refused rather than passed through scrambled.
-            if let Some(index) = owner
-                && matches!(self.groups[index].keys, DecryptKeys::None)
-            {
-                let run = &buf[start * 2048..end * 2048];
-                match super::crack_buffer(run) {
-                    None => {}
-                    Some(Some(title_key)) => {
-                        self.groups[index].keys = DecryptKeys::Css { title_key };
-                    }
-                    Some(None) => {
-                        let group = &self.groups[index];
-                        let found = first_opening(&self.groups, group, |k| {
-                            verify_key(k, run.chunks(2048)) == Verdict::Pass
-                        });
-                        let title_key = match found {
-                            Some(key) => {
-                                tracing::info!(
-                                    target: "freemkv::css",
-                                    file = %group.name,
-                                    "css: scrambled packs keyed with a verified key from another file"
-                                );
-                                Some(key)
-                            }
-                            // Clear packs: as they are, and the file is still watched.
-                            None if raw_verdict_each(run) == Verdict::Pass => None,
-                            // Another pack of the file may still give its key: one after this
-                            // one, else one shortly before it.
-                            None => {
-                                let first = run
-                                    .chunks(2048)
-                                    .position(|s| super::scrambled_at(s).is_some())
-                                    .unwrap_or(0);
-                                let at = lba.saturating_add((start + first) as u32);
-                                let key = match scan(&super::extents_from(&group.spans, at))? {
-                                    Some(key) => Some(key),
-                                    None => scan(&super::extents_before(
-                                        &group.spans,
-                                        at,
-                                        super::MAX_TRIES,
-                                    ))?
-                                    .filter(|k| verify_key(k, run.chunks(2048)) != Verdict::Fail),
-                                };
-                                Some(key.ok_or_else(|| refuse(group))?)
-                            }
-                        };
-                        if let Some(title_key) = title_key {
-                            self.groups[index].keys = DecryptKeys::Css { title_key };
-                        }
-                    }
-                }
-            }
+            let at = lba.saturating_add(start as u32);
+            let run = &mut buf[start * 2048..end * 2048];
             let keys = match owner {
-                Some(index) => &mut self.groups[index].keys,
+                Some(i) => {
+                    if matches!(self.groups[i].keys, DecryptKeys::None) {
+                        self.key_from_run(i, at, run, fallback, scan)?;
+                    }
+                    &mut self.groups[i].keys
+                }
                 None => &mut *fallback,
             };
-            crate::decrypt::decrypt_sectors(&mut buf[start * 2048..end * 2048], keys, 0)?;
+            crate::decrypt::decrypt_sectors(run, keys, 0)?;
+        }
+        Ok(())
+    }
+
+    // Group `i` has no key, and `run`, its sectors read at `at`, may hold marked packs: keyed from
+    // their own crib, else by a recovered key that verifies on them, else by a scan of the file.
+    // Without a key, scrambled ones are refused and stray bits left as they are.
+    fn key_from_run(
+        &mut self,
+        i: usize,
+        at: u32,
+        run: &[u8],
+        fallback: &DecryptKeys,
+        scan: &mut KeyScan<'_>,
+    ) -> Result<()> {
+        let marks = Marks::of(run);
+        if marks.none() || marks.proven_plain() {
+            return Ok(());
+        }
+        let group = &self.groups[i];
+        let mut key = super::crack_buffer(run).flatten();
+        if key.is_none() {
+            key = first_opening(&self.groups, group, |k| {
+                verify_key(k, run.chunks(2048)) == Verdict::Pass
+            });
+            if key.is_some() {
+                tracing::info!(
+                    target: "freemkv::css",
+                    file = %group.name,
+                    "css: scrambled packs keyed with a verified key from another file"
+                );
+            } else if marks.verdict() == Verdict::Pass {
+                return Ok(());
+            }
+        }
+        if key.is_none() {
+            let refused = marks.scrambled()
+                || group.suspect
+                || css_key(fallback).is_some()
+                || self.groups.iter().any(|g| css_key(&g.keys).is_some());
+            // Another pack of the file may still give its key: one after the first marked one
+            // here, else one shortly before it.
+            let first = run
+                .chunks(2048)
+                .position(|s| super::scrambled_at(s).is_some())
+                .unwrap_or(0);
+            let from = at.saturating_add(first as u32);
+            let rest = super::extents_from(&group.spans, from);
+            let left: u64 = rest.iter().map(|e| u64::from(e.sector_count)).sum();
+            if !refused && left >= group.scan_below {
+                return Ok(());
+            }
+            let usable = |k: &[u8; 5]| fits(k, run);
+            key = scan(&rest)?.filter(usable);
+            if key.is_none() {
+                let before = super::extents_before(&group.spans, from, super::MAX_TRIES);
+                key = scan(&before)?.filter(usable);
+            }
+            if key.is_none() {
+                if refused {
+                    return Err(refuse(group));
+                }
+                tracing::warn!(
+                    target: "freemkv::css",
+                    file = %group.name,
+                    lba = from,
+                    "css: a pack is marked scrambled, but no key opens it and nothing shows it is; passed as it is"
+                );
+                // The next scan waits until the copy is past the sectors this one tried.
+                self.groups[i].scan_below = left.saturating_sub(u64::from(super::MAX_TRIES));
+                return Ok(());
+            }
+        }
+        if let Some(title_key) = key {
+            self.groups[i].keys = DecryptKeys::Css { title_key };
         }
         Ok(())
     }
