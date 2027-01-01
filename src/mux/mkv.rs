@@ -729,21 +729,22 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// Cues were dropped to bound memory; said once.
     cues_thinned: bool,
     frame_count: u64,
-    /// Frames handed to `write_frame_at_with_padding` that were dropped because no cluster was
-    /// open yet (opens only on a keyframe from the primary video track). `finish()` fails on
-    /// `frame_count == 0` and logs this count; a PARTIAL drop is only logged.
+    /// Frames dropped because no cluster was open yet. With video only a keyframe of the primary
+    /// track opens one; without, frames ahead of any held keyframe and held frames older than the
+    /// one that opened the output count too. `finish()` fails on `frame_count == 0` and logs this
+    /// count; a PARTIAL drop is only logged.
     dropped_pre_cluster: u64,
     /// Audio and subtitles from between a clip's IN and its first usable keyframe, held until
     /// that keyframe opens a cluster. Without video: everything before the first frame that can
     /// open the output.
     pre_key: VecDeque<HeldBlock>,
-    /// Without video: the track whose frames open clusters.
+    /// Without video: the track whose keyframes open every cluster after the first.
     sound_driver: usize,
     /// Per track: DefaultDuration in ns (0 = none).
     default_durations: Vec<u64>,
     pre_key_bytes: usize,
-    // Without video: PTS of the first held keyframe that waits at most 1 s for the sound driver:
-    // sound, or any frame where all tracks are subtitles.
+    // Without video: PTS of the first held keyframe that waits at most SOUND_WAIT_NS for the
+    // sound driver: sound, or any frame where all tracks are subtitles.
     waits_since_ns: Option<i64>,
     /// Dependent-view units (BlockAdditional) dropped because the track declares no mapping.
     additionals_dropped: u64,
@@ -1205,6 +1206,9 @@ const DTS_HOLD_CAP_BYTES: usize = 64 * 1024 * 1024;
 // Frames, too: each costs more memory than its payload, and a flood of tiny ones can share
 // one timestamp.
 const DTS_HOLD_CAP_FRAMES: usize = 65_536;
+
+// Without video: how long other tracks wait for the sound driver before they open the output.
+const SOUND_WAIT_NS: i64 = 1_000_000_000;
 
 // How far ahead a timestamp must jump to be suspected of damage: in a VfW track's pictures, and
 // in the blocks of every track except a PTS-stamped primary video (so a second video track too).
@@ -2358,7 +2362,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 self.waits_since_ns = Some(pts_ns);
             }
             let waited =
-                (self.waits_since_ns).is_some_and(|t| pts_ns.saturating_sub(t) >= DTS_HOLD_CAP_NS);
+                (self.waits_since_ns).is_some_and(|t| pts_ns.saturating_sub(t) >= SOUND_WAIT_NS);
             // Half the cap: open rather than lose the oldest.
             let full = self.pre_key_bytes > DTS_HOLD_CAP_BYTES / 2
                 || self.pre_key.len() > DTS_HOLD_CAP_FRAMES / 2;
@@ -2773,10 +2777,11 @@ impl<W: Write + Seek> MkvMuxer<W> {
 
     /// Finish the MKV file: write Cues element.
     ///
-    /// A cluster opens on a keyframe of the primary video track; without video, on the first
-    /// sound track, or on the one heard first when that stays silent for 1 s. With video, the
-    /// caller must deliver its keyframe before or alongside other-track data, or every frame is
-    /// dropped and `finish` returns `Error::MkvInvalid` rather than emit an empty MKV.
+    /// A cluster opens on a keyframe of the primary video track. Without video the first one
+    /// opens on the earliest held keyframe of any track, and later ones on those of the sound
+    /// driver. With video, the caller must deliver its keyframe before or alongside other-track
+    /// data, or every frame is dropped and `finish` returns `Error::MkvInvalid` rather than emit
+    /// an empty MKV.
     pub(crate) fn finish(mut self) -> io::Result<()> {
         // End of input resolves a VfW start-up window still open (a title of one
         // picture); its held frames go out before anything is finalized.
@@ -2790,8 +2795,8 @@ impl<W: Write + Seek> MkvMuxer<W> {
         // No keyframe came for these.
         self.dropped_pre_cluster += self.pre_key.len() as u64;
         self.warn_vfw_dts();
-        // Every frame is in: AC-3, DTS and TrueHD settle on their main content's count, an
-        // MP2 track shorter than the tracker's look on its base count.
+        // Every frame is in: AC-3, E-AC-3, DTS and TrueHD settle on their main content's count,
+        // an MP2 track shorter than the tracker's look on its base count.
         let settled: Vec<(usize, Layout)> = self
             .channel_fixups
             .iter_mut()
