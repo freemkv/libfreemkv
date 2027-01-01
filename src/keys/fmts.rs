@@ -378,8 +378,8 @@ pub(crate) enum IndexProbe {
     /// At least one unit was decrypt-attempted, yet NEITHER parity came up
     /// clean under this index's key on any same-index segment → genuine wrong key.
     WrongKey,
-    /// No unit of any same-index segment was decrypt-attempted: every read faulted,
-    /// or what read held no ciphertext (a filled hole). Zero evidence, NOT a wrong key.
+    /// No unit of any same-index segment was decrypt-attempted: every read faulted, or what read
+    /// held no ciphertext (a filled hole) or a damaged seed. Zero evidence, NOT a wrong key.
     ReadFault,
 }
 
@@ -394,7 +394,7 @@ pub(crate) fn probe_index_phase(
     key: &[u8; 16],
     mut read: impl FnMut(&crate::aacs::segment::Segment, usize) -> Option<Vec<u8>>,
 ) -> IndexProbe {
-    use crate::aacs::content::{decrypt_unit, is_clean};
+    use crate::aacs::content::{aacs_unit_on_grid, decrypt_unit, is_clean};
     let mut any_tried = false;
     for seg in segments
         .iter()
@@ -407,6 +407,7 @@ pub(crate) fn probe_index_phase(
             for (phase_off, counter) in [(0usize, &mut even), (1usize, &mut odd)] {
                 if let Some(mut c) = read(seg, p * 2 + phase_off)
                     && holds_ciphertext(&c, format)
+                    && aacs_unit_on_grid(&c, format)
                 {
                     seg_tried = true;
                     decrypt_unit(&mut c, key);
