@@ -136,7 +136,7 @@ struct Track {
     /// Video: `hvcC`/`avcC`. Audio: AAC's ASC; other entries come from the first
     /// frame's bitstream (cached in `audio_entry`).
     codec_private: Vec<u8>,
-    /// Video: the coded size when `aspect` is set, else the resolution bucket's.
+    /// Video: the coded size when it is known and `aspect` is set, else the bucket's.
     width: u32,
     height: u32,
     /// Display shape, set only with a known coded size.
@@ -291,16 +291,25 @@ impl<W: Write + Seek> Mp4Sink<W> {
                         .resolution
                         .pixels()
                         .ok_or(crate::error::Error::Mp4UnknownResolution)?;
-                    // The coded size replaces the bucket only when the shape needs it and it
-                    // can be read: an aspect applied to a guessed size would stretch.
-                    let sized = v.display_aspect.and_then(|a| {
-                        crate::mux::decode_ts::coded_picture_size(v.codec, &cp)
-                            .filter(|&(w, h)| w <= 0xFFFF && h <= 0xFFFF)
-                            .map(|s| (s, a))
-                    });
-                    let ((w, h), aspect) = match sized {
-                        Some((size, a)) => (size, Some(a)),
-                        None => ((w, h), None),
+                    // The coded size replaces the bucket's where it can be read and the shape
+                    // is known: a stated aspect, or the bucket's own shape (the same ratio, or
+                    // squeezed in width only).
+                    let coded = crate::mux::decode_ts::coded_picture_size(v.codec, &cp)
+                        .filter(|&(w, h)| (1..=0xFFFF).contains(&w) && (1..=0xFFFF).contains(&h));
+                    let ((w, h), aspect) = match (coded, v.display_aspect) {
+                        (Some(size), Some(a)) => (size, Some(a)),
+                        (Some((cw, ch)), None) => {
+                            // 1088 is 1080 lines in whole macroblocks.
+                            let ch = if ch == 1088 && h == 1080 { h } else { ch };
+                            let same_shape =
+                                u64::from(cw) * u64::from(h) == u64::from(w) * u64::from(ch);
+                            if ch == h || same_shape {
+                                ((cw, ch), Some((w, h)))
+                            } else {
+                                ((w, h), None)
+                            }
+                        }
+                        (None, _) => ((w, h), None),
                     };
                     tracks.push(Track {
                         media: Media::Video,
