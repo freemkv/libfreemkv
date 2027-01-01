@@ -7067,3 +7067,81 @@ fn an_unknown_channel_count_is_said() {
         assert_eq!(said, want, "{channels}: {events:?}");
     }
 }
+
+// Only the primary video's jumps are judged by the timeline; a second one's must not
+// set the runtime either.
+#[test]
+fn a_damaged_timestamp_on_a_second_video_track_does_not_set_the_duration() {
+    const STEP: i64 = 40_000_000;
+    let mut frames = Vec::new();
+    for i in 0..51i64 {
+        for track in [0usize, 1] {
+            let far = i == 20 && track == 1;
+            let pts = i * STEP + if far { 18_000_000_000_000 } else { 0 };
+            frames.push((track, pts, i == 0, vec![0xAB; 1000]));
+        }
+    }
+    let tracks = [make_video_track(), make_video_track()];
+    let (data, _) = mux_to_bytes(&tracks, &[], &frames);
+    assert_eq!(find_duration_ticks(&data), Some(20_000.0));
+}
+
+#[test]
+fn a_damaged_keyframe_leaves_no_cue_and_costs_no_later_one() {
+    let mut frames = frames_for(32.0, 10.43);
+    let keys: Vec<usize> = (0..frames.len())
+        .filter(|&i| frames[i].0 == 0 && frames[i].2)
+        .collect();
+    let undamaged: Vec<u64> = keys
+        .iter()
+        .enumerate()
+        .filter(|&(n, _)| n != 1)
+        .map(|(_, &i)| (frames[i].1 / TIMESTAMP_SCALE_NS) as u64)
+        .collect();
+    assert_eq!(undamaged.len(), 3);
+    frames[keys[1]].1 += 3_600_000_000_000;
+    let tracks = [make_video_track(), make_audio_track()];
+    let (data, _) = mux_to_bytes(&tracks, &[], &frames);
+    let cues = parse_cues(&data);
+    assert!(cues.iter().all(|c| c.0 <= 320_000), "{cues:?}");
+    for want in undamaged {
+        assert!(
+            cues.iter().any(|c| c.0 == want && c.1 == 1),
+            "no cue at {want}: {cues:?}"
+        );
+    }
+}
+
+#[test]
+fn a_dts_track_whose_frames_state_no_channel_count_is_said() {
+    use super::super::codec::dts::tests::dts_au;
+    let said = |frame: &[u8]| {
+        let (got, ev) = crate::testlog::capture(|| channels_written(ebml::CODEC_DTS, 0, frame));
+        let n = ev
+            .iter()
+            .filter(|e| {
+                e.level == tracing::Level::WARN && e.message().contains("channel count is unknown")
+            })
+            .count();
+        (got, n)
+    };
+    assert_eq!(said(&[0u8; 16]), (Some(1), 1));
+    assert_eq!(said(&dts_au(9, 1, false, Some(8))), (Some(8), 0));
+}
+
+// Untrusted timestamps set the number of clusters: what is held for `finish()` is bounded.
+#[test]
+fn a_flood_of_clusters_is_held_in_bounded_memory() {
+    let tracks = [make_audio_track()];
+    let mut muxer = MkvMuxer::new(Cursor::new(Vec::new()), &tracks, None, 0.0, &[]).unwrap();
+    for i in 0..300_000i64 {
+        muxer
+            .write_frame(0, i * 3_000_000_000, true, &[1], None, None)
+            .unwrap();
+    }
+    assert!(muxer.cues.len() <= 1 << 18, "{} cues", muxer.cues.len());
+    let held = muxer.cluster_sizes.len();
+    assert!(held <= 1 << 16, "{held} cluster sizes");
+    assert_eq!(muxer.pos, muxer.writer.position());
+    muxer.finish().unwrap();
+}
