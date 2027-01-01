@@ -3646,3 +3646,9 @@ fn the_other_evos_are_tried_when_the_largest_are_blank() {
     let got = hddvd_content_scrambled(&mut disc, &udf).expect("verdict");
     assert_eq!(got, Some(true));
 }
+
+#[test]
+fn clear_packs_at_the_head_still_read_as_clear() {
+    assert_eq!(head_only_verdict(100, false), Some(false));
+    assert_eq!(head_only_verdict(10, false), Some(false));
+}
