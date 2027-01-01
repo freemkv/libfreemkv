@@ -1702,11 +1702,10 @@ impl<W: Write + Seek> MkvMuxer<W> {
                     ebml::CODEC_TRUEHD => Some(ChannelSource::TrueHd),
                     _ => None,
                 };
-                // Omit Channels when unknown (0), which Matroska reads as 1, rather than
-                // fabricate a count. A Blu-ray playlist may state none for DTS-HD or TrueHD:
-                // those write that default as a placeholder for the bitstream to correct.
+                // An unknown count (0) is left out, which Matroska reads as 1, rather than fabricated.
+                // Where the bitstream states it, that 1 is written as a placeholder to correct.
                 let channels = match (track.channels, &source) {
-                    (0, Some(ChannelSource::Dts | ChannelSource::TrueHd)) => 1,
+                    (0, Some(_)) => 1,
                     (n, _) => n,
                 };
                 let known_rate = track.sample_rate > 0.0;
@@ -2696,7 +2695,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                         f.tally.main_content(&f.core_tally)
                     }
                 };
-                // Only DTS and TrueHD are written with an unknown count.
+                // A count read from the bitstream may still be the placeholder.
                 if count.is_none() && f.claimed == 0 {
                     tracing::warn!(
                         target: "mux",
