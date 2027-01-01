@@ -445,12 +445,15 @@ pub(crate) fn encrypted_units_until(
     // starts late or lands in a clear stretch must still yield samples. Without any, key
     // acquisition probes every stream file instead.
     const PROBES_PER_EXTENT: u32 = 8;
+    // Reads with no wanted unit from the start before each further extent gets one probe.
+    const THIN_AFTER: u32 = 64;
 
     let mut out: Vec<Vec<u8>> = Vec::new();
     if n == 0 {
         return out;
     }
     let mut offset = 0u64;
+    let mut barren = 0u32;
     for ext in extents {
         // BD units are whole and run on across a file's extents (KS-1, KS-2): start at the first
         // one that begins in this extent. Files are whole units too, so clips keep the grid.
@@ -466,13 +469,18 @@ pub(crate) fn encrypted_units_until(
         if total_units == 0 {
             continue;
         }
+        let probes = if out.is_empty() && barren >= THIN_AFTER {
+            1
+        } else {
+            PROBES_PER_EXTENT
+        };
         // First unit not yet covered by an earlier probe: on a small extent the
         // probe windows overlap, and a re-read unit would be a duplicate sample.
         let mut next_unit = 0u32;
-        for p in 1..=PROBES_PER_EXTENT {
-            // Probe at p/(P+1) of the extent — spreads P points across it while
+        for p in 1..=probes {
+            // Probe at p/(P+1) of the extent: spreads P points across it while
             // skipping the clear nav at the very head.
-            let probe = ((total_units as u64 * p as u64) / (PROBES_PER_EXTENT as u64 + 1)) as u32;
+            let probe = ((total_units as u64 * p as u64) / (u64::from(probes) + 1)) as u32;
             let unit = probe.max(next_unit);
             if unit >= total_units {
                 continue;
@@ -515,6 +523,9 @@ pub(crate) fn encrypted_units_until(
                         return out;
                     }
                 }
+            }
+            if out.is_empty() {
+                barren += 1;
             }
         }
     }
