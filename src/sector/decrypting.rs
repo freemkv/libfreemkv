@@ -2,10 +2,9 @@
 //! AACS / CSS in-place decryption on every read.
 //!
 //! The cipher code lives in [`crate::aacs`] and [`crate::css`]. After each read an AACS source
-//! decrypts through its key map (per unit, or per pack on HD DVD; inside an armed prefetch
-//! buffer the unit decrypt is deferred). A DVD goes through its title keys, or its one key,
-//! which also blanks and counts the packs that key does not open. Any other source goes through
-//! [`crate::decrypt::decrypt_sectors`] (a no-op for [`DecryptKeys::None`]).
+//! decrypts through its key map (per unit, or per pack on HD DVD). A DVD goes through its title
+//! keys, or its one key, which also blanks and counts the packs that key does not open. Any other
+//! source goes through [`crate::decrypt::decrypt_sectors`] (a no-op for [`DecryptKeys::None`]).
 //!
 //! Composition: `Drive` → `DecryptingSectorSource` → caller sees
 //! plaintext; `DecryptKeys::None` discs pass through unconditionally.
@@ -568,8 +567,6 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
             _ => {}
         }
         let n = read?;
-        // A decrypt deferred beneath this reader runs first: every judgement below needs plaintext.
-        super::deferred::settle(&mut buf[..n])?;
         self.judge_detected(lba, &mut buf[..n])?;
         // A loose file has no content ranges of its own, so none are overridden.
         let on_grid = if self.stale_cpi {
@@ -656,20 +653,6 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
             return Ok(n);
         }
         if let Some(map) = self.key_map.clone() {
-            // Inside an armed prefetch buffer, the unit decrypt runs in the decrypt stage.
-            let aacs = matches!(self.keys, DecryptKeys::Aacs { .. });
-            let deferred = aacs
-                && super::deferred::try_defer(&buf[..n], || super::deferred::Job {
-                    lba,
-                    keys: self.keys.clone(),
-                    map: map.clone(),
-                    content: content.clone(),
-                    tally: self.tally(),
-                });
-            if deferred {
-                self.settle_blanked(lba, before, &buf[..n], damage + proven);
-                return Ok(n);
-            }
             let blanked = crate::decrypt::decrypt_sectors_mapped_in_content(
                 &mut buf[..n],
                 &self.keys,
@@ -1262,7 +1245,7 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
         super::deferred::count_blanked(&self.blanked.0, self.ctx.as_ref(), lba, sectors);
     }
 
-    // Where a deferred unit decrypt counts what it blanks: this reader's tally and run.
+    // This reader's tally and run, for a wrapper that blanks what it cuts off.
     pub(crate) fn tally(&self) -> super::deferred::Tally {
         super::deferred::Tally {
             blanked: self.blanked.0.clone(),
