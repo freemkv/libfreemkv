@@ -11,9 +11,10 @@ on:
     branches: [dev]
   pull_request:
 
-# Rapid dev pushes supersede their own in-progress runs instead of stacking.
+# Rapid dev pushes supersede their own in-progress runs instead of stacking. A lone version bump
+# skips the jobs below, so it has a group of its own and cancels no run that tests code.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: "${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version') && '-bump' || '' }}"
   cancel-in-progress: true
 
 # Runner: a job listed in CI_NATIVE, else in CI_LINUX_ARM (comma-separated, no spaces), runs on our
