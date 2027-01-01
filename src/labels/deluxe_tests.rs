@@ -2834,6 +2834,11 @@ fn an_untyped_binding_follows_its_siblings() {
         types_and_numbers(&[np(0, ac3()), np(1, StackVal::Unknown), np(0, ac3())]),
         [(audio, 1), (audio, 2), (audio, 3)]
     );
+    // `null` where the CodingType goes states "not audio": no sibling overrides it.
+    assert_eq!(
+        types_and_numbers(&[np(0, ac3()), np(0, StackVal::Null)]),
+        [(audio, 1), (StreamLabelType::Subtitle, 1)]
+    );
 }
 
 // ── Title tables: one wrapper per playlist ─────────────────────────────

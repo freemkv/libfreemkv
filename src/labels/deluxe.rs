@@ -779,6 +779,8 @@ pub(crate) enum StackVal {
     /// opaque. Lets the walker stay in sync past loads/computed
     /// values it doesn't understand.
     Unknown,
+    /// `aconst_null`: where a CodingType could go, it states "not audio".
+    Null,
     /// An opaque long or double: one value, two stack words (JVMS §2.11.1).
     Wide,
 }
@@ -1015,7 +1017,8 @@ impl<'a> BindingDecoder<'a> {
                 }
             }
             LCONST_0 | LCONST_1 | DCONST_0 | DCONST_1 | LDC2_W => self.push(StackVal::Wide),
-            // aconst_null, fconst_* (the int/long/double constants are taken above).
+            ACONST_NULL => self.push(StackVal::Null),
+            // fconst_* (the int/long/double constants are taken above).
             ACONST_NULL..=DCONST_1 => self.push(StackVal::Unknown),
             // ldc/ldc_w: push Int when the operand is an Integer
             // constant; otherwise push Unknown (we don't care about
@@ -1404,16 +1407,19 @@ fn interpret_streams(constructions: &[Construction], master: &MasterEnumTable) -
             continue;
         };
 
-        // An unrecognised CodingType name is not decisive: take the type from siblings.
-        if let (None, Some(name), Some(StreamLabelType::Audio)) =
-            (slot, unknown_coding, slot_kind(c, None, &slot_kinds))
-        {
-            coding_type = Some(name);
+        // A CodingType decides the list. Without one, `null` in its place says "not audio",
+        // and a binding that states neither takes its list from its siblings.
+        let kind = match slot {
+            Some(CodingSlot::Audio) => StreamLabelType::Audio,
+            Some(_) => StreamLabelType::Subtitle,
+            None if passes_null(c) => StreamLabelType::Subtitle,
+            None => slot_kind(c, None, &slot_kinds).unwrap_or(StreamLabelType::Subtitle),
+        };
+        // An unrecognised CodingType of an audio list keeps its name as the codec hint.
+        if kind == StreamLabelType::Audio && coding_type.is_none() {
+            coding_type = unknown_coding;
         }
 
-        // Audio when a CodingType is present (audio binding type
-        // always references org.bluray.ti.CodingType); subtitle
-        // otherwise.
         let codec_hint = coding_type
             .as_deref()
             .map(coding_type_to_codec_hint)
@@ -1423,7 +1429,7 @@ fn interpret_streams(constructions: &[Construction], master: &MasterEnumTable) -
         // Neither `+= 1` nor `saturating_add` is correct: saturation caused a
         // non-terminating loop in `criterion` and would peg every overflowing
         // stream at the SAME number. Exhausting the 1-based u16 space stops emission.
-        let (stream_type, stream_number) = if coding_type.is_some() {
+        let (stream_type, stream_number) = if kind == StreamLabelType::Audio {
             let Some(n) = audio_idx.checked_add(1) else {
                 tracing::warn!(
                     emitted = out.len(),
@@ -1496,10 +1502,17 @@ fn interpret_streams(constructions: &[Construction], master: &MasterEnumTable) -
     out
 }
 
+// Whether a construction passes `null`, as a subtitle binding may where a CodingType goes.
+fn passes_null(c: &Construction) -> bool {
+    c.args.iter().any(|a| matches!(a, StackVal::Null))
+}
+
 // Which stream list each binding type enumerates, learned from the constructions that DID
 // resolve a language; a type that resolved as both kinds is left out (no consistent answer).
+// A binding that states neither list counts as subtitles only when no sibling states one.
 fn slot_kinds(constructions: &[Construction]) -> HashMap<&str, Option<StreamLabelType>> {
     let mut kinds: HashMap<&str, Option<StreamLabelType>> = HashMap::new();
+    let mut untyped: Vec<&str> = Vec::new();
     for c in constructions {
         let mut has_lang = false;
         let mut slot = None;
@@ -1520,10 +1533,13 @@ fn slot_kinds(constructions: &[Construction]) -> HashMap<&str, Option<StreamLabe
         if !has_lang || slot == Some(CodingSlot::NoSlot) || (slot.is_none() && unknown) {
             continue;
         }
-        let kind = if slot == Some(CodingSlot::Audio) {
-            StreamLabelType::Audio
-        } else {
-            StreamLabelType::Subtitle
+        let kind = match slot {
+            Some(CodingSlot::Audio) => StreamLabelType::Audio,
+            None if !passes_null(c) => {
+                untyped.push(c.binding_type.as_str());
+                continue;
+            }
+            _ => StreamLabelType::Subtitle,
         };
         kinds
             .entry(c.binding_type.as_str())
@@ -1533,6 +1549,11 @@ fn slot_kinds(constructions: &[Construction]) -> HashMap<&str, Option<StreamLabe
                 }
             })
             .or_insert(Some(kind));
+    }
+    for binding_type in untyped {
+        kinds
+            .entry(binding_type)
+            .or_insert(Some(StreamLabelType::Subtitle));
     }
     kinds
 }
