@@ -1699,6 +1699,59 @@ fn packs_a_files_key_does_not_open_stay_scrambled_and_count() {
     assert_eq!(css.take_unopened(), 1);
 }
 
+// A whole-disc copy never hands on a pack it counts as lost still scrambled, wherever no key
+// opens it; the packs beside it stay as they are.
+#[test]
+fn packs_counted_as_lost_are_blanked() {
+    let hole = vec![0u8; 2048];
+    let foreign = crate::css::checkable_sectors(&C, 1, 2).0;
+    let none = &mut DecryptKeys::None;
+
+    // The file's own key does not open it.
+    let mut css = disc_keys(&[&[(10, 2)]]);
+    let (wire, plain) = crate::css::checkable_sectors(&A, 1, 1);
+    let mut buf = [wire, foreign.clone()].concat();
+    css.decrypt(10, &mut buf, none).unwrap();
+    assert!(buf == [plain, hole.clone()].concat());
+    assert_eq!(css.take_unopened(), 1);
+
+    // No key is found for the file; the pack with stray bits is not lost.
+    let mut css = disc_keys(&[&[(10, 2)], &[(20, 1)]]);
+    css.groups[0].keys = DecryptKeys::None;
+    let stray = stray_packs()[..2048].to_vec();
+    let mut buf = [stray.clone(), foreign.clone()].concat();
+    let (r, events) = crate::testlog::capture(|| css.decrypt(10, &mut buf, none));
+    r.unwrap();
+    assert!(buf == [stray, hole.clone()].concat());
+    assert_eq!(css.take_unopened(), 1);
+    assert!(
+        events.iter().any(|e| e.level == tracing::Level::WARN
+            && e.target == "freemkv::css"
+            && e.field("file").is_some()
+            && e.field("lba") == Some("10")
+            && e.field("packs") == Some("1")),
+        "{events:?}"
+    );
+
+    // A hidden VOB: a key opens the pack before it, then none opens any.
+    let mut css = disc_keys(&[&[(10_000, 10)]]);
+    css.hidden = Some(Hidden {
+        opened: Default::default(),
+        scans: Default::default(),
+        end: 0,
+        proven: false,
+    });
+    let (wire, plain) = sector(&A, true);
+    let mut buf = [wire, foreign.clone()].concat();
+    css.decrypt(100, &mut buf, none).unwrap();
+    assert!(buf == [plain, hole.clone()].concat());
+    assert_eq!(css.take_unopened(), 1);
+    let mut buf = foreign;
+    css.decrypt(20_000, &mut buf, none).unwrap();
+    assert!(buf == hole);
+    assert_eq!(css.take_unopened(), 1);
+}
+
 // A scan that gave no key may still have proven that the file's packs are ciphertext.
 #[test]
 fn packs_before_proven_ciphertext_are_counted() {
