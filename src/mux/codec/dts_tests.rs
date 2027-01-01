@@ -2600,3 +2600,72 @@ fn discarded_leading_extensions_are_reported() {
         e.level == tracing::Level::WARN && e.message().contains("outside any access unit")
     }));
 }
+
+// An empty packet that only says a gap came.
+fn gap_pes() -> PesPacket {
+    PesPacket {
+        discontinuity: true,
+        ..make_pes(Vec::new(), None)
+    }
+}
+
+#[test]
+fn a_damaged_extension_before_the_end_is_counted() {
+    let core = make_dts_core(512);
+    let cut_ext = &make_exss(40_000, None)[..200];
+    for gap in [false, true] {
+        let run = |data: Vec<u8>| {
+            let mut parser = DtsParser::new();
+            let mut frames = parser.parse(&make_pes(data, Some(90_000)));
+            if gap {
+                frames.extend(parser.parse(&gap_pes()));
+            } else {
+                frames.extend(parser.flush());
+            }
+            (frames.len(), parser.lost_units())
+        };
+        let mut data = [&core[..], cut_ext].concat();
+        for _ in 0..10 {
+            data.extend_from_slice(&core);
+        }
+        assert_eq!(run(data), (11, 1), "gap {gap}");
+        // Control: the end or the gap itself cut the extension.
+        assert_eq!(run([&core[..], cut_ext].concat()), (1, 0), "gap {gap}");
+    }
+}
+
+// `before` good DTS Express frames, one declaring 60 000 bytes in 256, then `behind` more.
+fn express_with_false_size(behind: usize) -> Vec<u8> {
+    let good = make_exss(256, None);
+    let mut data = good.repeat(3);
+    data.extend_from_slice(&make_exss(60_000, None)[..256]);
+    data.extend(good.repeat(behind));
+    data
+}
+
+#[test]
+fn a_dts_express_frame_with_a_false_size_gives_way_to_the_ones_inside_it() {
+    let mut parser = DtsParser::new();
+    let mut frames = parser.parse(&make_pes(express_with_false_size(300), Some(90_000)));
+    frames.extend(parser.flush());
+    assert_eq!(frames.len(), 303);
+    assert!(frames.iter().all(|f| f.data.len() == 256));
+    let step = frames[3].pts_ns - frames[0].pts_ns;
+    assert!((step - 4 * DTS_CORE_DUR_NS).abs() <= 4, "{step}");
+    assert_eq!(parser.lost_units(), 1);
+}
+
+#[test]
+fn a_false_dts_express_size_near_the_end_keeps_the_frames_behind_it() {
+    for gap in [false, true] {
+        let mut parser = DtsParser::new();
+        let mut frames = parser.parse(&make_pes(express_with_false_size(195), Some(90_000)));
+        if gap {
+            frames.extend(parser.parse(&gap_pes()));
+        } else {
+            frames.extend(parser.flush());
+        }
+        assert_eq!(frames.len(), 198, "gap {gap}");
+        assert_eq!(parser.lost_units(), 1, "gap {gap}");
+    }
+}

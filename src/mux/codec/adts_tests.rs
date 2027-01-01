@@ -2502,3 +2502,86 @@ fn adts_template_signals_7350_hz() {
     let t = adts_template(&[0x16, 0x10]).expect("AAC-LC, 7350 Hz, stereo");
     assert_eq!((t[2] >> 2) & 15, 12);
 }
+
+#[test]
+fn a_fault_after_frames_without_a_clock_is_counted() {
+    let mut seed = 37;
+    let mut p = AdtsParser::new();
+    p.parse(&make_pes(frame48(&mut seed, 300), Some(0)));
+    let three: Vec<u8> = (0..3).flat_map(|_| frame48(&mut seed, 300)).collect();
+    p.parse(&PesPacket {
+        discontinuity: true,
+        ..make_pes(three, None)
+    });
+    let mut data = bad48(&mut seed, 300);
+    data.extend(frame48(&mut seed, 300));
+    data.extend(frame48(&mut seed, 300));
+    p.parse(&make_pes(data, None));
+    p.flush();
+    assert_eq!(p.lost_units(), 1);
+
+    // Control: behind a raw first packet no frame has locked yet.
+    let mut p = AdtsParser::new();
+    p.parse(&make_pes(vec![0x21, 0x10, 0x05], Some(0)));
+    let mut data = bad48(&mut seed, 300);
+    data.extend(frame48(&mut seed, 300));
+    data.extend(frame48(&mut seed, 300));
+    p.parse(&make_pes(data, None));
+    p.flush();
+    assert_eq!(p.lost_units(), 0);
+}
+
+#[test]
+fn both_multi_block_warnings_are_reported() {
+    let mut seed = 41;
+    let (_, events) = crate::testlog::capture(|| {
+        let mut p = AdtsParser::new();
+        for i in 0..4 {
+            let mut f = frame48(&mut seed, 300);
+            if i == 0 {
+                f[1] = 0xF0; // protection_absent = 0
+            }
+            f[6] |= 1; // two raw_data_blocks
+            p.parse(&make_pes(f, Some(i * 3840)));
+        }
+        p.flush();
+    });
+    let warned = |what: &str| {
+        events
+            .iter()
+            .filter(|e| e.level == tracing::Level::WARN && e.message().contains(what))
+            .count()
+    };
+    assert_eq!(warned("with a CRC"), 1, "{events:?}");
+    assert_eq!(warned("stored whole"), 1, "{events:?}");
+}
+
+#[test]
+fn packets_before_the_first_header_are_reported() {
+    let reports = |packets: Vec<Vec<u8>>| {
+        let (lost, events) = crate::testlog::capture(|| {
+            let mut p = AdtsParser::new();
+            for data in packets {
+                p.parse(&make_pes(data, Some(0)));
+            }
+            p.flush();
+            p.lost_units()
+        });
+        assert_eq!(lost, 0);
+        events
+            .iter()
+            .filter(|e| e.level == tracing::Level::WARN)
+            .filter(|e| e.message().contains("before the first frame header"))
+            .map(|e| e.field("packets").map(str::to_string))
+            .collect::<Vec<_>>()
+    };
+    let mut seed = 43;
+    let mut first = noise(&mut seed, 40);
+    first[0] = 0x21; // no sync
+    first.extend_from_slice(&frame48(&mut seed, 300)[..100]);
+    let mut second = frame48(&mut seed, 300);
+    second.extend(frame48(&mut seed, 300));
+    assert_eq!(reports(vec![first, second]), [Some("1".to_string())]);
+    // Control: a track of raw packets only.
+    assert!(reports(vec![vec![0x21, 0x10, 0x05]; 3]).is_empty());
+}

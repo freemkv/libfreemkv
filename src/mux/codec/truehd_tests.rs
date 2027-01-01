@@ -1580,3 +1580,37 @@ fn a_unit_headed_0b77_is_not_cut_at_an_ac3_size() {
     u[4..].fill(0x11);
     assert_kept_between_units(headed_0b77(u, finalize_normal_parity));
 }
+
+#[test]
+fn damaged_major_syncs_behind_a_gap_are_counted() {
+    let mut parser = TrueHdParser::new();
+    let pre = [valid_major_sync(), valid_normal_au()].concat();
+    parser.parse(&make_pes(pre, Some(90_000)));
+    let mut ms_bad = valid_major_sync();
+    ms_bad[10] ^= 0xFF;
+    let post = [ms_bad.repeat(5), valid_major_sync()].concat();
+    parser.parse(&PesPacket {
+        discontinuity: true,
+        ..make_pes(post, Some(180_000))
+    });
+    parser.flush();
+    assert_eq!(parser.lost_units(), 5);
+}
+
+#[test]
+fn two_byte_units_before_a_major_sync_are_not_frames() {
+    let mut parser = TrueHdParser::new();
+    let data = [[0x00, 0x01].repeat(50_000), valid_major_sync()].concat();
+    let mut frames = parser.parse(&make_pes(data, Some(90_000)));
+    frames.extend(parser.flush());
+    assert_eq!(frames.len(), 1);
+}
+
+#[test]
+fn one_packet_cannot_make_unbounded_frames() {
+    let mut parser = TrueHdParser::new();
+    let data = [0x00, 0x02, 0x00, 0x00].repeat(70_000);
+    let frames = parser.parse(&make_pes(data, Some(90_000)));
+    assert_eq!(frames.len(), 65_536);
+    assert_eq!(parser.lost_units(), 1);
+}

@@ -2038,6 +2038,8 @@ fn a_false_sync_in_the_tail_behind_a_gap_is_no_loss() {
     let (p, frames) = parse_all(vec![ac3_pes(good.clone(), Some(90_000)), behind]);
     assert_eq!(frames.len(), 3);
     assert!(frames.iter().all(|f| f.data == good));
+    assert_eq!(frames[1].pts_ns, pts_to_ns(900_000));
+    assert_eq!(frames[2].pts_ns, pts_to_ns(900_000) + 32_000_000);
     assert_eq!(p.lost_units(), 0);
 
     // The next damaged frame is one again.
@@ -2057,4 +2059,16 @@ fn a_frame_cut_just_before_its_end_is_no_loss() {
         assert_eq!(frames.len(), 1, "{short}");
         assert_eq!(p.lost_units(), 0, "{short}");
     }
+}
+
+#[test]
+fn a_false_sync_before_the_first_frame_does_not_delay_it() {
+    let good = make_ac3_frame(0, 20);
+    let mut tail = [0x22u8; 40];
+    tail[10..16].copy_from_slice(&[0x0B, 0x77, 0x01, 0x01, 0x00, 0x40]);
+    let data = [&tail[..], &good, &good].concat();
+    let (p, frames) = parse_all(vec![ac3_pes(data, Some(90_000))]);
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].pts_ns, pts_to_ns(90_000));
+    assert_eq!(p.lost_units(), 0);
 }

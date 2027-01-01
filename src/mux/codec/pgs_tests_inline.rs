@@ -278,9 +278,10 @@ fn pending_buffer_is_capped() {
         "pending buffer {pending_len} exceeded cap {MAX_PGS_PENDING_BYTES}"
     );
 
-    // A following PCS still resyncs and emits the (capped) pending set.
+    // The cut set is left out; a following PCS resyncs.
     let frames = parser.parse(&make_pes(pcs_bytes(0), Some(180000)));
-    assert_eq!(frames.len(), 1);
+    assert!(frames.is_empty());
+    assert_eq!(parser.flush().len(), 1);
 }
 
 #[test]
@@ -784,8 +785,8 @@ fn an_over_cap_set_is_not_completed_over_its_hole() {
         assert!(parser.parse(&make_pes(segment, Some(90000))).is_empty());
     }
     let f = parser.parse(&make_pes(pcs_bytes(0), Some(180000)));
-    assert_eq!(f.len(), 1);
-    assert_eq!(f[0].data.len(), 14 + 63 * 65538);
+    assert!(f.is_empty(), "a set cut at the cap is not written");
+    assert_eq!(parser.lost_units(), 1);
 }
 
 #[test]

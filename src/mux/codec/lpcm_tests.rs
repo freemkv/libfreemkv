@@ -744,3 +744,40 @@ fn drops_are_summed_up_at_the_end() {
         })
     );
 }
+
+#[test]
+fn the_end_report_counts_kept_packets() {
+    let (lost, events) = crate::testlog::capture(|| {
+        let mut p = LpcmParser::new();
+        p.parse(&make_pes(bd(3, 0, &[0; 8]), Some(0)));
+        p.parse(&make_pes(bd(3, 1, &[1, 2, 3, 4]), Some(0)));
+        p.flush();
+        p.lost_units()
+    });
+    assert_eq!(lost, 1);
+    let mut warns = events.iter().filter(|e| e.level == tracing::Level::WARN);
+    assert!(
+        warns.any(|e| e.message().contains("(1 kept)")),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn cutting_24_bits_to_16_is_reported_once() {
+    let reports = |wide: &[u8]| {
+        let (_, events) = crate::testlog::capture(|| {
+            let mut p = LpcmParser::new();
+            p.parse(&make_pes(bd(3, 1, &[1, 2, 3, 4]), Some(0)));
+            p.parse(&make_pes(bd(3, 3, wide), None));
+            p.parse(&make_pes(bd(3, 3, wide), None));
+        });
+        events
+            .iter()
+            .filter(|e| e.level == tracing::Level::WARN)
+            .filter(|e| e.message().contains("loses its low byte"))
+            .count()
+    };
+    assert_eq!(reports(&[1, 2, 3, 4, 5, 6]), 1);
+    // Control: empty low bytes, so nothing is lost.
+    assert_eq!(reports(&[1, 2, 0, 4, 5, 0]), 0);
+}

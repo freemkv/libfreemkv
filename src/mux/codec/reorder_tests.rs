@@ -329,3 +329,22 @@ fn a_first_gop_without_a_timestamp_is_placed_before_the_next() {
     assert_eq!(pts[0], next - 3 * FALLBACK_FRAME_DUR_NS);
     assert!(pts.windows(2).all(|w| w[0] < w[1]), "{pts:?}");
 }
+
+#[test]
+fn a_run_of_untimed_opening_gops_is_placed_before_the_first_clock() {
+    use CodingType::*;
+    let next = 600_000_000_000;
+    let mut r = SparsePtsReorder::new();
+    let mut out = Vec::new();
+    for anchor in [None, None, Some(next)] {
+        for (k, ct) in [I, P, P].into_iter().enumerate() {
+            let pts = anchor.filter(|_| k == 0);
+            out.extend(r.push(pts, frame(ct, k == 0)));
+        }
+    }
+    out.extend(r.flush());
+    let pts: Vec<i64> = out.iter().map(|f| f.pts_ns).collect();
+    assert_eq!(pts.len(), 9);
+    assert_eq!(pts[0], next - 6 * FALLBACK_FRAME_DUR_NS);
+    assert!(pts.windows(2).all(|w| w[0] < w[1]), "{pts:?}");
+}

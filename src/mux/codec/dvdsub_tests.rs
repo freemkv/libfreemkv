@@ -115,23 +115,20 @@ fn multi_pes_spu_reassembled() {
 }
 
 #[test]
-fn flush_emits_truncated_trailing_spu() {
+fn flush_leaves_out_a_truncated_trailing_spu() {
     let mut parser = DvdSubParser::new(None);
     // Declared 100 bytes but only 6 ever arrive before EOF.
     let head = vec![0x00, 0x64, 0xDE, 0xAD, 0xBE, 0xEF];
     let f = parser.parse(&make_pes(head.clone(), Some(90000)));
     assert!(f.is_empty(), "incomplete SPU should not emit during parse");
-    let frames = parser.flush();
-    assert_eq!(frames.len(), 1, "EOF flush emits the partial SPU");
-    assert_eq!(frames[0].data, head);
-    assert_eq!(frames[0].pts_ns, 1_000_000_000);
+    assert!(parser.flush().is_empty(), "a partial SPU is not written");
 }
 
 #[test]
-fn real_pts_pes_force_emits_stale_pending_and_starts_new_spu() {
+fn real_pts_pes_drops_stale_pending_and_starts_new_spu() {
     // A lost continuation leaves an incomplete pending SPU. The NEXT real
-    // subtitle arrives with its own PTS — it must force-emit the stuck unit
-    // (truncated) and begin a fresh SPU, not be appended as a continuation.
+    // subtitle arrives with its own PTS — it must drop the stuck unit
+    // and begin a fresh SPU, not be appended as a continuation.
     let mut parser = DvdSubParser::new(None);
 
     // SPU 1 declares 100 bytes but only 6 arrive; the continuation is lost.
@@ -146,12 +143,9 @@ fn real_pts_pes_force_emits_stale_pending_and_starts_new_spu() {
     // SPU 2 arrives with a real PTS — declares 4 bytes, fully present.
     let head2 = vec![0x00, 0x04, 0x11, 0x22];
     let frames = parser.parse(&make_pes(head2.clone(), Some(180000)));
-    // First the truncated stale SPU 1, then complete SPU 2.
-    assert_eq!(frames.len(), 2, "stale flushed + new emitted");
-    assert_eq!(frames[0].data, head1, "stale SPU 1 emitted truncated");
-    assert_eq!(frames[0].pts_ns, 1_000_000_000, "SPU 1 keeps its PTS");
-    assert_eq!(frames[1].data, head2, "SPU 2 emitted fresh");
-    assert_eq!(frames[1].pts_ns, 2_000_000_000, "SPU 2 keeps its own PTS");
+    assert_eq!(frames.len(), 1, "stale SPU 1 left out, SPU 2 emitted");
+    assert_eq!(frames[0].data, head2, "SPU 2 emitted fresh");
+    assert_eq!(frames[0].pts_ns, 2_000_000_000, "SPU 2 keeps its own PTS");
 }
 
 #[test]
@@ -167,12 +161,12 @@ fn corrupt_oversized_size_recovers_on_next_real_pts() {
     // A no-PTS stray continuation appends (still stuck under the bad size).
     assert!(parser.parse(&make_pes(vec![0x04, 0x05], None)).is_empty());
 
-    // Next real subtitle (PTS present) recovers: stale flushed + new SPU.
+    // Next real subtitle (PTS present) recovers: stale dropped + new SPU.
     let good = vec![0x00, 0x04, 0xAA, 0xBB];
     let frames = parser.parse(&make_pes(good.clone(), Some(270000)));
-    assert_eq!(frames.len(), 2, "track recovers, not swallowed to EOF");
-    assert_eq!(frames[1].data, good);
-    assert_eq!(frames[1].pts_ns, 3_000_000_000);
+    assert_eq!(frames.len(), 1, "track recovers, not swallowed to EOF");
+    assert_eq!(frames[0].data, good);
+    assert_eq!(frames[0].pts_ns, 3_000_000_000);
 }
 
 #[test]
@@ -561,4 +555,49 @@ fn truncated_units_warn_once_and_are_counted() {
         .collect();
     assert_eq!(warns.len(), 2, "{warns:?}");
     assert_eq!(warns[1].field("units"), Some("50"));
+}
+
+#[test]
+fn damaged_units_are_dropped_and_counted_once() {
+    // (data, has a PTS, follows a gap), then the frames written and the units counted.
+    type Packet = (&'static [u8], bool, bool);
+    let cut: Packet = (&[0, 9, 1], true, false);
+    let whole: Packet = (&[0, 4, 1, 2], true, false);
+    let cases: &[(&[Packet], usize, u64)] = &[
+        (&[cut, whole], 1, 1),
+        (&[(&[0, 1, 2, 3, 4, 5], true, false)], 0, 1),
+        (&[cut], 0, 0),
+        (&[cut, (&[0, 4, 1, 2], true, true)], 1, 0),
+        (&[cut, (&[4, 5], false, true)], 0, 0),
+        // Short, but its control sequence is there: written.
+        (
+            &[(&[0, 20, 0, 4, 0, 0, 0, 4, 1, 0xFF], true, false), whole],
+            2,
+            0,
+        ),
+        (
+            &[
+                (&[0, 9, 1], true, false),
+                (&[2, 3, 4], false, false),
+                (&[5, 6, 7], false, false),
+            ],
+            1,
+            0,
+        ),
+    ];
+    for (i, (packets, frames, lost)) in cases.iter().enumerate() {
+        let mut parser = DvdSubParser::new(None);
+        let mut out = Vec::new();
+        for (n, &(data, timed, gap)) in packets.iter().enumerate() {
+            let mut pes = make_pes(data.to_vec(), timed.then(|| 90_000 * (n as i64 + 1)));
+            pes.discontinuity = gap;
+            out.extend(parser.parse(&pes));
+        }
+        out.extend(parser.flush());
+        assert_eq!(
+            (out.len(), parser.lost_units()),
+            (*frames, *lost),
+            "case {i}"
+        );
+    }
 }

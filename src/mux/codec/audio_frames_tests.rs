@@ -181,3 +181,33 @@ fn lock_placement_work_is_bounded() {
         "{walked} bytes walked for {fed} fed"
     );
 }
+
+#[test]
+fn lost_slots_are_claimed_once() {
+    let mut af = AudioFrames::new(
+        "test",
+        SyncSpec {
+            mask: 0xf0,
+            frame_len: |_| None,
+            fixed: |_| 0,
+            frame_ns: |_| None,
+            min_frame: 7,
+            unframed: true,
+        },
+    );
+    af.last_frame = Some((100, 1000));
+    af.unpinned = (6993, 0);
+    for _ in 0..2 {
+        let r = Resync {
+            skipped: 7,
+            start: Some(0),
+            advance: true,
+            mid: None,
+        };
+        let p = af.count(&r, 1_000_000, false, 1000);
+        af.end_run(0, p);
+    }
+    // No more than the bytes of both runs hold.
+    let dropped = af.dropped_frames();
+    assert!(dropped <= 7007 / 7 + 2, "{dropped}");
+}
