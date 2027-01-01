@@ -637,6 +637,18 @@
 - Blanked units near a gap at the end of a disc are counted once.
 - A disc whose unit key file is blank in every copy now has that recorded as the cause (E7031 in `Disc::aacs_error`).
 - Crafted discs can no longer stall the scan with shared descriptor chains or oversized HD DVD title key files.
+- Forced subtitles: a correct "forced" label is no longer cleared when another playlist adds a track to the same clip, and a track listed twice or read twice is counted once.
+- Scanning a disc with many near-identical playlists no longer reads the same clips again for each one, and uses bounded memory.
+- Blu-ray: a 3D clip with an empty interleaved file and an unreadable normal one is reported as unreadable, not as empty; an empty clip no longer adds to the title size.
+- Blu-ray: no episode list is claimed when the playlist folder itself is damaged.
+- HD DVD: blank (lost) areas no longer make an encrypted disc look decrypted.
+- HD DVD: bitmap subtitle streams that are not copied are now named in the log.
+- A drive that hangs on one filesystem sector no longer fails the scan as a lost drive; the backup anchor is used when the first one hangs.
+- A DVD that carries an AACS folder is shown and ripped as the DVD it is.
+- `UdfFs::metadata_sector_ranges` now covers the folders of discs without a metadata partition (DVD).
+- DVD folders: a VOB part cut by 32 sectors or fewer no longer shifts the next part, and a part of which nothing can be read is an error instead of a guess.
+- Blu-ray main title: menu programs that check which playlist just played, or compare the language the other way round, are followed correctly.
+- Folder copies: a file whose source fails midway no longer leaves its `.partial` behind.
 
 ## [1.8.15] — 2026-12-30
 
