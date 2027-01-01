@@ -282,7 +282,7 @@ impl Notes<'_> {
         self.damage.hit(bytes);
     }
 
-    fn invalid(&mut self, what: &str) {
+    fn damaged(&mut self, what: &str) {
         let code = crate::error::E_MP4_INVALID;
         tracing::warn!(target: "mux", code, track = self.track, "mp4: {what}");
         self.damage.hit(0);
@@ -446,12 +446,12 @@ impl Shared {
         let config = info.config.filter(|_| !over);
         self.config_left -= config.as_ref().map_or(0, Vec::len);
         if over {
-            notes.invalid("codec configuration is too large; it is left out");
+            notes.damaged("codec configuration is too large; it is left out");
         } else if video && matches!(codec, Codec::H264 | Codec::Hevc) && config.is_none() {
-            notes.invalid("video track has no codec configuration; it may not decode");
+            notes.damaged("video track has no codec configuration; it may not decode");
         }
         if info.hidden {
-            notes.invalid("a damaged box hides the video track's colour or Dolby Vision data");
+            notes.damaged("a damaged box hides the video track's colour or Dolby Vision data");
         }
 
         let resolution = match codec {
