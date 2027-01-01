@@ -86,7 +86,7 @@ pub struct DecryptingSectorSource<S: SectorSource> {
     /// The crack's verdict was scrambled-but-uncrackable: every read refuses (E7023, or E7022
     /// for an HD DVD's file).
     refused: bool,
-    /// A loose file whose head shows an HD DVD's NV_PCK: a scrambled pack needs an AACS key.
+    /// A loose file that shows an HD DVD's NV_PCK: a scrambled pack needs an AACS key.
     loose_hd: bool,
     /// HD DVD: the EVOs recorded in several places, so that a look-back stays in its file.
     hd_extents: Arc<[HdExtent]>,
@@ -386,6 +386,9 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
                         Ok(keys) => keys,
                         // A verdict, not a fault: kept, so a retry does not scan again (D3).
                         Err(e) if crate::error::error_code(&e) == Some(E_CSS_KEY_MISSING) => {
+                            if !self.loose_hd {
+                                self.loose_hd = shows_hd(&mut self.inner, cap, &opts.ctx.halt)?;
+                            }
                             self.detect = None;
                             self.refused = true;
                             return Err(self.no_key());
@@ -774,6 +777,28 @@ fn detect_head(inner: &mut impl SectorSource, cap: u32) -> Result<Vec<u8>> {
     }
 }
 
+// Whether an HD DVD's NV_PCK lies in the first `HD_LOOKBACK_SECTORS` of a loose file, past the
+// head already read. What cannot be read says nothing; a Stop or a dead source is an `Err`.
+fn shows_hd(inner: &mut impl SectorSource, cap: u32, halt: &crate::Halt) -> Result<bool> {
+    let end = cap.min(HD_LOOKBACK_SECTORS);
+    let mut lba = super::stage::HEAD_SECTORS;
+    while lba < end {
+        halt.check()?;
+        match read_head_at(inner, lba, end) {
+            Ok(head) => {
+                let mut packs = head.chunks(crate::consts::SECTOR_BYTES);
+                if packs.any(crate::aacs::hddvd::has_cpi) {
+                    return Ok(true);
+                }
+            }
+            Err(e) if crate::keys::evidence::fatal_read_of(&*inner, &e) => return Err(e),
+            Err(_) => {}
+        }
+        lba += super::stage::HEAD_SECTORS;
+    }
+    Ok(false)
+}
+
 // Reads the packs from a hole to the next NV_PCK, wherever they lie from the read at `lba`.
 struct HdStretch<'a, S> {
     inner: &'a mut S,
@@ -914,6 +939,12 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
                     }
                 }
             }
+        }
+        // A loose file's NV_PCK past its head: the packs after it need an AACS key.
+        if self.watch_css && self.css_rest.is_none() && !self.loose_hd {
+            self.loose_hd = buf
+                .chunks(crate::consts::SECTOR_BYTES)
+                .any(crate::aacs::hddvd::has_cpi);
         }
         if self.watch_css
             && let Some(i) = buf
