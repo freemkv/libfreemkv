@@ -32,13 +32,13 @@ struct Group {
     suspect: bool,
     // A key scan from a pack is run only with no more of the group's sectors than this left.
     scan_below: u64,
-    // As scan_below, for packs taken as scrambled.
-    cut_below: u64,
+    // As scan_below, for packs taken as scrambled, whatever ended the last scan.
+    sealed_below: u64,
     // A key a scan met that the packs then in hand did not take.
     ahead: Option<[u8; 5]>,
-    // The last scan ahead read every sector it tried and met no key: it ended with this many of
-    // the group's sectors left.
-    tried: u64,
+    // A position, not a count: the last scan ahead read every sector it tried and met no key, and
+    // ended with this many of the group's sectors left.
+    read_below: u64,
 }
 
 pub(crate) struct DiscKeys {
@@ -54,8 +54,9 @@ struct Hidden {
     // Where a key began to open packs: LBA -> (end of its gap, key). Sectors with the same next
     // owner lie in one gap.
     opened: BTreeMap<u64, (u64, [u8; 5])>,
-    // What key scans read: LBA -> (the sector after the last, the key met there). No sector is
-    // scanned twice: a scan from in between would meet the same key.
+    // What key scans tried: LBA -> (the sector after the last, the key met there). None is tried
+    // twice: a scan from in between would meet the same key, and one that could not be read is
+    // not read again for it.
     scans: BTreeMap<u64, (u64, Option<[u8; 5]>)>,
     // The end of the disc: no scan runs past it.
     end: u64,
@@ -133,9 +134,9 @@ impl DiscKeys {
                 },
                 suspect: false,
                 scan_below: u64::MAX,
-                cut_below: u64::MAX,
+                sealed_below: u64::MAX,
                 ahead: None,
-                tried: u64::MAX,
+                read_below: u64::MAX,
             };
             for entry in files {
                 if !seen.insert(entry.meta_lba) {
@@ -421,7 +422,7 @@ impl DiscKeys {
             let rest = super::extents_from(&group.spans, from);
             let left: u64 = rest.iter().map(|e| u64::from(e.sector_count)).sum();
             let limit = if sealed {
-                group.cut_below
+                group.sealed_below
             } else {
                 group.scan_below
             };
@@ -435,14 +436,17 @@ impl DiscKeys {
             let usable = |k: &[u8; 5]| opens_most(k, run);
             let got = scan(&rest)?;
             let (mut looked, mut proven) = (got.looked, got.marks.proven_cipher());
-            let tried = (got.key.is_none() && !got.missed).then_some(below);
+            let read_below = (got.key.is_none() && !got.missed).then_some(below);
             let mut met = got.key;
             key = met.filter(usable);
             if key.is_none() {
                 // Sectors an earlier scan ahead read whole, with no key in them, are not read again.
-                let max = group.tried.checked_sub(left).map_or(super::MAX_TRIES, |n| {
-                    n.min(u64::from(super::MAX_TRIES)) as u32
-                });
+                let max = group
+                    .read_below
+                    .checked_sub(left)
+                    .map_or(super::MAX_TRIES, |n| {
+                        n.min(u64::from(super::MAX_TRIES)) as u32
+                    });
                 let got = scan(&super::extents_before(&group.spans, from, max))?;
                 looked &= got.looked;
                 proven |= got.marks.proven_cipher();
@@ -454,6 +458,9 @@ impl DiscKeys {
                 if sealed && looked && proven && met.is_none() {
                     return Err(refuse(group));
                 }
+                // What the scans met settles what the packs in hand are.
+                let seen = proven || met.is_some();
+                let sealed = sealed || seen;
                 if sealed {
                     tracing::warn!(target: "freemkv::css", file = %group.name, lba = from, looked, "css: no key found opens these scrambled packs; they stay scrambled and are counted as lost");
                     self.unopened += marks.sealed();
@@ -462,14 +469,15 @@ impl DiscKeys {
                 }
                 // The next scan waits until the copy is past the sectors this one tried.
                 let group = &mut self.groups[i];
+                group.suspect |= seen;
                 if sealed {
-                    group.cut_below = below;
+                    group.sealed_below = below;
                 } else {
                     group.scan_below = below;
                 }
                 group.ahead = met;
-                if let Some(tried) = tried {
-                    group.tried = tried;
+                if let Some(read_below) = read_below {
+                    group.read_below = read_below;
                 }
                 return Ok(());
             }
@@ -528,7 +536,7 @@ impl DiscKeys {
                 .chain(self.groups.iter().filter_map(|g| css_key(&g.keys)))
                 .find(verifies);
         }
-        let mut scanned = false;
+        let (mut scanned, mut missed) = (false, false);
         if key.is_none() && found.is_none() && from < end {
             let seen = hidden.scans.range(..=from).next_back().map(|(_, s)| *s);
             found = match seen.filter(|s| from < s.0) {
@@ -551,6 +559,7 @@ impl DiscKeys {
                     let k = got.key.or(next.and_then(|n| n.1));
                     hidden.scans.insert(from, (until, k));
                     scanned = true;
+                    missed = got.missed;
                     k
                 }
             };
@@ -576,7 +585,7 @@ impl DiscKeys {
         };
         let Some((starts, left)) = opened else {
             if scanned {
-                tracing::warn!(target: "freemkv::css", lba = at, "css: packs of a VOB missing from the file list yield no key; they stay scrambled");
+                tracing::warn!(target: "freemkv::css", lba = at, missed, "css: packs of a VOB missing from the file list yield no key; they stay scrambled");
             }
             // Stray bits on a disc with no sign of CSS are no loss.
             if marks.scrambled()
@@ -736,8 +745,9 @@ enum Keyed {
     Open {
         suspect: bool,
     },
-    // None of the keys so far opens it; some of its packs. `proven`: its scan saw scrambling.
-    // `cut`: the scan stopped short or met only a few such packs, so no key for it is no refusal.
+    // None of the keys so far opens it; some of its packs. `proven`: its scan saw scrambling, or
+    // read too little to rule it out (kept as `suspect`). `cut`: the scan stopped short or met
+    // only a few such packs, so no key for it is no refusal.
     Locked {
         packs: Vec<u8>,
         proven: bool,
