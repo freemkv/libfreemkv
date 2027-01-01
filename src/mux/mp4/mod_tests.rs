@@ -1679,6 +1679,38 @@ fn a_damaged_picture_time_takes_its_free_slot() {
     }
 }
 
+fn sample_at(pts_ns: i64) -> Sample {
+    Sample {
+        offset: 0,
+        size: 1,
+        pts_ns,
+        keyframe: pts_ns == 0,
+    }
+}
+
+// A still held for 12 s, with B pictures coded after the picture that ends it.
+#[test]
+fn a_real_gap_with_b_pictures_across_it_is_kept() {
+    let order: [i64; 16] = [0, 3, 1, 2, 6, 4, 5, 9, 7, 8, 300, 10, 11, 303, 301, 302];
+    let mut samples = order.map(|n| sample_at(n * PICTURE_NS));
+    repair_far_pictures(&mut samples);
+    assert_eq!(samples.map(|s| s.pts_ns), order.map(|n| n * PICTURE_NS));
+}
+
+// 2:3 pulldown: pictures last 2 and 3 fields in turn. The free slot is the missing picture's.
+#[test]
+fn a_damaged_picture_among_pulldown_steps_takes_its_own_slot() {
+    let field = |n: i64| n * 1_001_000_000 / 60_000;
+    let mut fields: Vec<i64> = (0..120).map(|n| n / 2 * 5 + n % 2 * 2).collect();
+    // Two more short steps, so that the short one is the rate found.
+    fields.extend([fields[119] + 2, fields[119] + 4]);
+    let mut samples: Vec<Sample> = fields.iter().map(|&n| sample_at(field(n))).collect();
+    samples[80].pts_ns += 3_600_000_000_000;
+    repair_far_pictures(&mut samples);
+    let off = samples[80].pts_ns - field(fields[80]);
+    assert!(off.abs() <= field(1) + 1, "off by {off} ns");
+}
+
 // A Blu-ray title places by its clip marks, so a damaged time inside them arrives as is.
 #[test]
 fn a_damaged_picture_time_inside_the_clip_marks_takes_its_free_slot() {
