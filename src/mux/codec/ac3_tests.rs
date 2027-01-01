@@ -1870,3 +1870,18 @@ fn a_track_with_no_valid_frame_is_reported() {
     assert!(f.is_empty());
     assert_eq!(parser.dropped_frames(), 1);
 }
+
+// A dependent that fails its check still poisons the unit it belongs to.
+#[test]
+fn a_damaged_dependent_still_takes_its_unit() {
+    let core = make_ac3_frame(0, 20);
+    let dep = make_eac3_frame(1, 0, 96);
+    let mut dep_bad = dep.clone();
+    dep_bad[20] ^= 0xFF;
+    let unit = [core.clone(), dep].concat();
+    let data = [&unit[..], &core, &dep_bad, &unit].concat();
+    let (parser, f) = parse_all(vec![ac3_pes(data, Some(90_000))]);
+    let pts: Vec<i64> = f.iter().map(|f| f.pts_ns).collect();
+    assert_eq!(pts, slot_pts(&[0, 2]));
+    assert_eq!(parser.dropped_frames(), 1);
+}

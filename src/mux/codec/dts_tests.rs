@@ -2433,3 +2433,22 @@ fn damaged_cores_at_the_end_are_counted() {
     assert_slots(&frames, &[0, 1]);
     assert_eq!(parser.dropped_frames(), 3);
 }
+
+// Cores padded to four bytes vouch for their size: a sync inside one is payload.
+#[test]
+fn a_padded_core_is_not_searched() {
+    let core = make_dts_core(2013);
+    let mut with_sync = core.clone();
+    with_sync[500..516].copy_from_slice(&make_dts_core(1006)[..16]);
+    let cores = [&core, &with_sync, &core, &core];
+    let data: Vec<u8> = cores
+        .iter()
+        .flat_map(|c| c.iter().copied().chain([0; 3]))
+        .collect();
+    let mut parser = DtsParser::new();
+    let mut frames = parser.parse(&make_pes(data, Some(90_000)));
+    frames.extend(parser.flush());
+    let got: Vec<&[u8]> = frames.iter().map(|f| &f.data[..]).collect();
+    assert_eq!(got, cores.map(|c| &c[..]));
+    assert_eq!(parser.dropped_frames(), 0);
+}
