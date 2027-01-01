@@ -2358,7 +2358,8 @@ fn read_chapters_buf(r: &mut impl Read, size: u64) -> io::Result<Vec<u8>> {
 /// (start time + first ChapString, else a 1-based index) from a Chapters
 /// body, skipping hidden and disabled atoms.
 fn parse_chapters(body: &[u8]) -> io::Result<Vec<Chapter>> {
-    let mut editions: Vec<(bool, Vec<Chapter>, u64)> = Vec::new();
+    // Only the edition to be read is held.
+    let mut best: Option<(bool, Vec<Chapter>, u64)> = None;
     for_each_child(&mut &body[..], body.len() as u64, |r, cid, cs| {
         if cid != ebml::EDITION_ENTRY {
             return skip_bytes(r, cs);
@@ -2409,11 +2410,13 @@ fn parse_chapters(body: &[u8]) -> io::Result<Vec<Chapter>> {
             }
             _ => skip_bytes(r, cs),
         })?;
-        editions.push((is_default, out, over));
+        // The first default edition, else the first.
+        if best.as_ref().is_none_or(|b| is_default && !b.0) {
+            best = Some((is_default, out, over));
+        }
         Ok(())
     })?;
-    let pick = editions.iter().position(|e| e.0).unwrap_or(0);
-    let Some((_, chapters, over)) = editions.into_iter().nth(pick) else {
+    let Some((_, chapters, over)) = best else {
         return Ok(Vec::new());
     };
     if over > 0 {
