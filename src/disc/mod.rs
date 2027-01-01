@@ -3060,8 +3060,12 @@ impl Disc {
         let mut reads = ScanReads::buffered(&mut buffered);
         let mut failed = 0usize;
         let mut failed_bytes = 0u64;
+        let mut descriptors = 0u32;
         for (i, (rel, size, icb)) in wanted.into_iter().enumerate() {
-            if out.len() + failed >= MAX_FILES || failed_bytes > MAX_BYTES {
+            if out.len() + failed >= MAX_FILES
+                || failed_bytes > MAX_BYTES
+                || descriptors > udf::MAX_TOTAL_DIR_SECTORS
+            {
                 omitted += wanted_count - i;
                 break;
             }
@@ -3069,8 +3073,10 @@ impl Disc {
                 omitted += 1;
                 continue;
             }
-            // Bounded by the declared size, so a lying ICB cannot exceed the budget.
+            // Bounded by the declared size, so a lying ICB cannot exceed the budget. Its
+            // descriptor chain is walked twice: here and by the read.
             let read = FileReadAhead::new(&mut reads, &udf_fs, icb).and_then(|mut ra| {
+                descriptors = descriptors.saturating_add(ra.aeds.saturating_mul(2));
                 udf_fs.read_file_prefix(&mut ra, &format!("/{rel}"), size as usize)
             });
             match read {
@@ -3081,7 +3087,7 @@ impl Disc {
                 // Nothing more can be read; the verdict below says why.
                 Err(Error::Halted | Error::SourceTerminated) => break,
                 Err(e) => {
-                    // A failed file cost its declared size in reads.
+                    // A failed file cost at most its declared size in data reads.
                     failed += 1;
                     failed_bytes = failed_bytes.saturating_add(size);
                     tracing::warn!(target: "freemkv::scan", file = %rel, code = e.code(), "structure file unreadable; skipped");
@@ -3662,6 +3668,8 @@ struct FileReadAhead<'a> {
     // After a failed batch, read the rest of the file sector by sector.
     batching: bool,
     last: Option<(u32, Box<[u8; 2048]>)>,
+    // Continuation blocks its File Entry's chain has.
+    aeds: u32,
 }
 
 impl<'a> FileReadAhead<'a> {
@@ -3676,9 +3684,13 @@ impl<'a> FileReadAhead<'a> {
             cached: 0,
             batching: true,
             last: None,
+            aeds: 0,
         };
         // No extent list (e.g. ICB-embedded data) just means no read-ahead.
-        ra.extents = match fs.extents_abs_at(&mut ra, icb) {
+        let mut aeds = Vec::new();
+        let read = fs.extents_abs_noting(&mut ra, icb, &mut aeds);
+        ra.aeds = aeds.len() as u32;
+        ra.extents = match read {
             Ok(v) => v
                 .into_iter()
                 .filter(|e| e.recorded)

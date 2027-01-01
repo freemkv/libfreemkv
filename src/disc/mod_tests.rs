@@ -6518,6 +6518,7 @@ fn the_file_read_ahead_states_its_source_s_capacity() {
         cached: 0,
         batching: true,
         last: None,
+        aeds: 0,
     };
     assert_eq!(ahead.capacity_sectors(), 12_345);
 }
@@ -6793,6 +6794,7 @@ fn the_file_read_ahead_takes_a_short_read_for_a_failed_one() {
         cached: 0,
         batching: true,
         last: None,
+        aeds: 0,
     };
     let mut buf = [0u8; 2048];
     ahead
