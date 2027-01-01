@@ -9,7 +9,7 @@
 //!
 //! For MKV: codec ID "S_VOBSUB". All frames are keyframes.
 
-use super::{CodecParser, Frame, PesPacket, pts_to_ns};
+use super::{CodecParser, Frame, PesPacket};
 
 /// The largest DVD unit (its SPU_size is 16 bits), and the least any unit may buffer. An
 /// HD DVD unit may be larger, up to `MAX_HD_SPU_BYTES` (see `cap`).
@@ -19,15 +19,23 @@ const MAX_SPU_BYTES: usize = 0xFFFF;
 /// 1920x1080 bitmap.
 const MAX_HD_SPU_BYTES: usize = 4 * 1024 * 1024;
 
-/// Total size a unit declares: 16 bits, or for HD DVD zero and then 32 bits. `None`: malformed.
-fn declared_size(d: &[u8]) -> Option<usize> {
-    match usize::from(u16::from_be_bytes([*d.first()?, *d.get(1)?])) {
-        0 => {
-            let hd = u32::from_be_bytes(d.get(2..6)?.try_into().ok()?) as usize;
-            (6..=MAX_HD_SPU_BYTES).contains(&hd).then_some(hd)
-        }
-        1 => None,
-        n => Some(n),
+/// What a unit's first bytes say of its total size: 16 bits, or for HD DVD zero and then 32.
+enum Declared {
+    Size(usize),
+    /// The size field is not all here yet.
+    Partial,
+    Malformed,
+}
+
+fn declared_size(d: &[u8]) -> Declared {
+    match *d {
+        [0, 0, a, b, c, e, ..] => match u32::from_be_bytes([a, b, c, e]) as usize {
+            n @ 6..=MAX_HD_SPU_BYTES => Declared::Size(n),
+            _ => Declared::Malformed,
+        },
+        [] | [_] | [0, 0, ..] => Declared::Partial,
+        [0, 1, ..] => Declared::Malformed,
+        [a, b, ..] => Declared::Size(usize::from(u16::from_be_bytes([a, b]))),
     }
 }
 
@@ -52,9 +60,10 @@ fn cap(declared: usize) -> usize {
 pub struct DvdSubParser {
     /// Pre-formatted VobSub .idx palette header for codec_private.
     codec_data: Option<Vec<u8>>,
-    /// In-progress SPU reassembly: (facts of the PES that STARTED it, declared SPU_size, bytes).
+    /// In-progress SPU reassembly: (facts of the PES that STARTED it, declared SPU_size once its
+    /// field is in, bytes).
     /// An SPU spans PES packets, so its timestamp and source offset are the opening packet's.
-    pending: Option<(super::pesbuf::PesFacts, usize, Vec<u8>)>,
+    pending: Option<(super::pesbuf::PesFacts, Option<usize>, Vec<u8>)>,
     /// Units whose length was not the one they declare.
     mismatched: u64,
     /// Units damaged or short because of lost data.
@@ -81,29 +90,34 @@ impl DvdSubParser {
     /// Clears the buffer. Returns None if there is nothing to write: a unit cut short of
     /// its control sequence sets `cut` instead.
     fn take_if_complete(&mut self, force: bool) -> Option<Frame> {
-        let complete = match self.pending.as_ref() {
-            Some((_, size, buf)) => force || buf.len() >= *size,
-            None => false,
-        };
+        let complete = self
+            .pending
+            .as_ref()
+            .is_some_and(|(_, size, buf)| force || size.is_some_and(|n| buf.len() >= n));
         if !complete {
             return None;
         }
-        // `complete` is only true when `self.pending` was `Some` above, but
-        // borrow through `?` rather than a prod `unwrap()` on a fact the
-        // compiler can't see across the two lines.
         let (facts, size, data) = self.pending.take()?;
-        // One pad byte is allowed. A longer unit was completed with another one's bytes.
-        if data.len() < size || data.len() > size + 1 {
+        // One pad byte is allowed. A longer unit has a damaged size or another one's bytes.
+        let short = size.is_none_or(|n| data.len() < n);
+        let long = size.is_some_and(|n| data.len() > n + 1);
+        if short || long {
             let have = data.len();
+            let declared = size.unwrap_or(0);
             if self.mismatched == 0 {
-                tracing::warn!(target: "mux", have, declared = size, "dvdsub: a subpicture unit does not have its declared size; it is left out if it ends before its control sequence");
+                tracing::warn!(target: "mux", have, declared, "dvdsub: a subpicture unit does not have its declared size; it is left out if it ends before its control sequence");
             } else {
-                tracing::debug!(target: "mux", have, declared = size, "dvdsub: a subpicture unit does not have its declared size; it is left out if it ends before its control sequence");
+                tracing::debug!(target: "mux", have, declared, "dvdsub: a subpicture unit does not have its declared size; it is left out if it ends before its control sequence");
             }
             self.mismatched += 1;
         }
-        if data.len() < size && lacks_control(&data) {
-            self.cut = true;
+        if (short || long) && lacks_control(&data) {
+            // A short one may be cut by a join: the next packet tells. A long one is damaged.
+            if short {
+                self.cut = true;
+            } else {
+                self.lost += 1;
+            }
             return None;
         }
         // Guaranteed Some: `pending` is only ever created from a PES with
@@ -120,6 +134,14 @@ impl DvdSubParser {
             duration_ns: None,
         })
     }
+
+    // A malformed size is damage: the unit is left out and counted.
+    fn note_malformed(&mut self) {
+        self.lost += 1;
+        if !std::mem::replace(&mut self.malformed_warned, true) {
+            tracing::warn!(target: "mux", "dvdsub: a subpicture unit with a malformed size is left out");
+        }
+    }
 }
 
 impl CodecParser for DvdSubParser {
@@ -127,8 +149,8 @@ impl CodecParser for DvdSubParser {
         super::parse_cloned(self, pes)
     }
 
-    // The SPU's first PES is moved into the open unit (or emitted as a lone frame).
-    fn parse_into(&mut self, mut pes: PesPacket, out: &mut Vec<Frame>) {
+    // The SPU's first PES is moved into the open unit.
+    fn parse_into(&mut self, pes: PesPacket, out: &mut Vec<Frame>) {
         if pes.data.is_empty() {
             return;
         }
@@ -136,7 +158,7 @@ impl CodecParser for DvdSubParser {
         // PTS present == start of a new SPU (continuations carry none); a PTS
         // while `pending` is still open (lost continuation/corrupt SPU_size)
         // closes it rather than swallowing all later SPUs.
-        let pts = match pes.pts {
+        match pes.pts {
             None => {
                 // A gap truncated the open SPU; its continuation cannot be spliced.
                 if pes.discontinuity && self.pending.take().is_some() {
@@ -145,9 +167,23 @@ impl CodecParser for DvdSubParser {
                 if self.pending.is_some() {
                     // Continuation: append, bounded by the unit's cap.
                     if let Some((_, size, buf)) = self.pending.as_mut() {
-                        let room = cap(*size).saturating_sub(buf.len());
+                        let room = size.map_or(MAX_HD_SPU_BYTES, cap).saturating_sub(buf.len());
                         let take = room.min(pes.data.len());
                         buf.extend_from_slice(&pes.data[..take]);
+                        if size.is_none() {
+                            match declared_size(buf) {
+                                Declared::Size(n) => {
+                                    buf.truncate(cap(n));
+                                    *size = Some(n);
+                                }
+                                Declared::Partial => {}
+                                Declared::Malformed => {
+                                    self.pending = None;
+                                    self.note_malformed();
+                                    return;
+                                }
+                            }
+                        }
                     }
                     if let Some(frame) = self.take_if_complete(false) {
                         out.push(frame);
@@ -159,7 +195,7 @@ impl CodecParser for DvdSubParser {
                 // the same case, so drop here too (L054).
                 return;
             }
-            Some(pts) => {
+            Some(_) => {
                 if let Some(frame) = self.take_if_complete(true) {
                     // New SPU starting while a previous one is still open →
                     // flush stale.
@@ -169,38 +205,21 @@ impl CodecParser for DvdSubParser {
                 if std::mem::take(&mut self.cut) {
                     self.lost += u64::from(!pes.discontinuity);
                 }
-                pts
             }
-        };
+        }
 
-        // Start of a new SPU: it opens with its total size (see `declared_size`).
-        // `pts` is always real here — the no-PTS arm above always returns.
-        let pts_ns = pts_to_ns(pts);
-        // The size includes its own field. A malformed one is damage: the packet is left out.
-        // Under 6 bytes it may only be split across packets, and passes as a lone frame.
-        let Some(declared) = declared_size(&pes.data) else {
-            if pes.data.len() >= 6 {
-                self.lost += 1;
-                if !std::mem::replace(&mut self.malformed_warned, true) {
-                    tracing::warn!(target: "mux", "dvdsub: a subpicture unit with a malformed size is left out");
-                }
+        // A new SPU opens with its total size, which may itself be split across packets.
+        let declared = match declared_size(&pes.data) {
+            Declared::Size(n) => Some(n),
+            Declared::Partial => None,
+            Declared::Malformed => {
+                self.note_malformed();
                 return;
             }
-            out.push(Frame {
-                discontinuity: false,
-                coding: None,
-                source: super::pesbuf::PesFacts::of(&pes).source,
-                pts_ns,
-                keyframe: true,
-                data: std::mem::take(&mut pes.data),
-                duration_ns: None,
-            });
-            return;
         };
-
         let facts = super::pesbuf::PesFacts::of(&pes);
         let mut buf = pes.data;
-        buf.truncate(cap(declared));
+        buf.truncate(declared.map_or(MAX_HD_SPU_BYTES, cap));
         self.pending = Some((facts, declared, buf));
         if let Some(frame) = self.take_if_complete(false) {
             out.push(frame);
