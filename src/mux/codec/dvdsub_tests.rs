@@ -42,7 +42,7 @@ fn passthrough_data() {
 fn always_keyframe() {
     let mut parser = DvdSubParser::new(None);
     for i in 0..3u8 {
-        let data = vec![0x00, i, 0x00, i + 1];
+        let data = vec![0, 8, 0, 4, i, 0, 0, 4];
         let pes = make_pes(data, Some(90000 * i as i64));
         let frames = parser.parse(&pes);
         assert_eq!(frames.len(), 1);
@@ -170,16 +170,13 @@ fn corrupt_oversized_size_recovers_on_next_real_pts() {
 }
 
 #[test]
-fn declared_size_below_two_passes_through_as_lone_frame() {
-    // SPU_size includes its own 2-byte header, so a declared size < 2 is
-    // malformed. It must pass through as a lone frame, not emit an oversized
-    // unit or get stuck pending.
+fn an_unfinished_hd_size_is_not_a_frame() {
+    // A zero size opens the HD DVD form, whose 32-bit size is not all here.
     let mut parser = DvdSubParser::new(None);
-    let data = vec![0x00, 0x00, 0xAB, 0xCD]; // declared = 0
-    let frames = parser.parse(&make_pes(data.clone(), Some(90000)));
-    assert_eq!(frames.len(), 1);
-    assert_eq!(frames[0].data, data, "passed through whole");
-    assert!(parser.pending.is_none(), "no pending left open");
+    let f = parser.parse(&make_pes(vec![0x00, 0x00, 0xAB, 0xCD], Some(90000)));
+    assert!(f.is_empty());
+    assert!(parser.pending.is_some());
+    assert!(parser.flush().is_empty());
 }
 
 // ── YCbCr → RGB conversion tests ──────────────────────────────────────
@@ -369,13 +366,13 @@ fn spu_overshoot_emits_all_buffered_bytes() {
     // still emits with all buffered bytes (>= size triggers emit). Declared
     // 5, head 4, continuation 4 → 8 buffered, emits all 8.
     let mut parser = DvdSubParser::new(None);
-    let head = vec![0x00, 0x05, 0xAA, 0xBB]; // 4 of 5
+    let head = vec![0x00, 0x05, 0x00, 0x04]; // 4 of 5
     assert!(parser.parse(&make_pes(head, Some(90000))).is_empty());
     let f = parser.parse(&make_pes(vec![0xCC, 0xDD, 0xEE, 0xFF], None));
     assert_eq!(f.len(), 1);
     assert_eq!(
         f[0].data,
-        vec![0x00, 0x05, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF],
+        vec![0x00, 0x05, 0x00, 0x04, 0xCC, 0xDD, 0xEE, 0xFF],
         "all buffered bytes emitted, not truncated to declared size"
     );
 }
@@ -418,25 +415,22 @@ fn continuation_appends_bounded_by_max_spu() {
 // --- one-byte head: too short to carry SPU_size ---
 
 #[test]
-fn single_byte_head_passes_through_as_lone_frame() {
-    // < 2 bytes can't carry the SPU_size field → passed through as a lone
-    // frame, not stored pending.
+fn a_single_byte_head_waits_for_its_size() {
     let mut parser = DvdSubParser::new(None);
-    let f = parser.parse(&make_pes(vec![0xAB], Some(90000)));
-    assert_eq!(f.len(), 1);
-    assert_eq!(f[0].data, vec![0xAB]);
-    assert!(parser.pending.is_none());
+    assert!(parser.parse(&make_pes(vec![0xAB], Some(90000))).is_empty());
+    assert!(parser.pending.is_some());
+    assert!(parser.flush().is_empty());
+    assert_eq!(parser.lost_units(), 0);
 }
 
 #[test]
-fn declared_size_one_passes_through() {
-    // declared = 1 < 2 (the 2-byte header itself) is malformed → lone frame.
+fn a_declared_size_of_one_is_left_out() {
+    // declared = 1 is less than the 2-byte size field itself.
     let mut parser = DvdSubParser::new(None);
-    let data = vec![0x00, 0x01, 0xAB];
-    let f = parser.parse(&make_pes(data.clone(), Some(90000)));
-    assert_eq!(f.len(), 1);
-    assert_eq!(f[0].data, data);
+    let f = parser.parse(&make_pes(vec![0x00, 0x01, 0xAB], Some(90000)));
+    assert!(f.is_empty());
     assert!(parser.pending.is_none());
+    assert_eq!(parser.lost_units(), 1);
 }
 
 #[test]
@@ -584,6 +578,17 @@ fn damaged_units_are_dropped_and_counted_once() {
             1,
             0,
         ),
+        (
+            &[
+                (&[0, 5, 0, 20, 9, 9, 9, 9, 9], true, false),
+                (&[7; 15], false, false),
+                whole,
+            ],
+            1,
+            1,
+        ),
+        (&[(&[0, 3, 0, 20, 9, 9], true, false), whole], 1, 1),
+        (&[(&[0], true, false), whole], 1, 1),
     ];
     for (i, (packets, frames, lost)) in cases.iter().enumerate() {
         let mut parser = DvdSubParser::new(None);
@@ -599,5 +604,26 @@ fn damaged_units_are_dropped_and_counted_once() {
             (*frames, *lost),
             "case {i}"
         );
+    }
+}
+
+#[test]
+fn a_unit_whose_size_is_split_across_packets_is_reassembled() {
+    let cases: [(&[u8], &[u8]); 2] = [
+        (&[0, 0, 0, 0], &[0, 12, 0, 0, 0, 2, 0, 0]),
+        (&[0], &[8, 0, 4, 0, 0, 0, 4]),
+    ];
+    for (head, rest) in cases {
+        let mut parser = DvdSubParser::new(None);
+        assert!(
+            parser
+                .parse(&make_pes(head.to_vec(), Some(90_000)))
+                .is_empty()
+        );
+        let f = parser.parse(&make_pes(rest.to_vec(), None));
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].data, [head, rest].concat());
+        assert_eq!(f[0].pts_ns, 1_000_000_000);
+        assert_eq!(parser.lost_units(), 0);
     }
 }

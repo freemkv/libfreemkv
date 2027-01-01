@@ -1916,3 +1916,33 @@ fn a_lost_pci_leaves_its_gap() {
     assert_eq!(kept(&mut nav, packets), vec![100, 1_000, 1_900]);
     assert_eq!(nav.joins, 0);
 }
+
+#[test]
+fn packets_behind_a_header_with_a_damaged_length_are_counted() {
+    let pack = [0, 0, 1, 0xBA, 0x44, 0, 4, 0, 4, 1, 0, 0, 3, 0xF8];
+    let packet = [0, 0, 1, 0xC0, 0, 5, 0x80, 0, 0, 0x11, 0x22];
+    let next = [0, 0, 1, 0xC0, 0, 5, 0x80, 0, 0, 0x33, 0x44];
+    let lost = |id: u8, body: &[u8]| {
+        let mut data = vec![0, 0, 1, id];
+        data.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        data.extend_from_slice(body);
+        data.extend_from_slice(&next);
+        let mut d = PsDemuxer::new();
+        let out = d.feed_at(0, &data);
+        assert_eq!(out.len(), 1, "id {id:#04x}");
+        assert_eq!(out[0].data, [0x33, 0x44]);
+        d.lost_packets().load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let swallowed = [&pack[..], &packet].concat();
+    for id in [0xBB, 0xBC, 0xBE] {
+        assert_eq!(lost(id, &swallowed), 1, "id {id:#04x}");
+    }
+    assert_eq!(lost(0xBC, &packet), 0);
+    assert_eq!(lost(0xBE, &packet), 0);
+    assert_eq!(lost(0xBE, &[0xFF; 25]), 0);
+    let dvd_system_header = [
+        0x80, 0xC4, 0xE1, 0x04, 0xE1, 0x7F, 0xB9, 0xE0, 0xE8, 0xB8, 0xC0, 0x20, 0xBD, 0xE0, 0x3A,
+        0xBF, 0xE0, 0x02,
+    ];
+    assert_eq!(lost(0xBB, &dvd_system_header), 0);
+}

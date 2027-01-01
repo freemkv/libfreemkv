@@ -2068,3 +2068,39 @@ fn a_subtitle_cut_where_a_dvd_title_skips_a_cell_is_not_an_error() {
     assert_eq!(out[0].data, unit);
     assert_eq!(stream.errors(), 0);
 }
+
+#[test]
+fn video_the_assembler_gives_up_is_an_error() {
+    use crate::pes::PesSource as _;
+    let errors = |data: Vec<u8>| {
+        let mut title = DiscTitle::empty();
+        title.streams.push(crate::disc::Stream::Video(VideoStream {
+            pid: crate::mux::ps::DVD_VIDEO_PID,
+            codec: Codec::H264,
+            resolution: Resolution::R1080p,
+            frame_rate: FrameRate::F23_976,
+            hdr: HdrFormat::Sdr,
+            color_space: ColorSpace::Bt709,
+            display_aspect: None,
+            secondary: false,
+            label: Default::default(),
+            measured_cicp: None,
+        }));
+        let parser: Box<dyn CodecParser> = Box::new(CountingParser {
+            per_pes: 1,
+            flush_n: 0,
+            cp: None,
+        });
+        let pid = crate::mux::ps::DVD_VIDEO_PID;
+        let (mut stream, tx) = make_stream(title, vec![(pid, parser)], vec![(pid, 0)]);
+        tx.send(DemuxBatch::Ps(vec![ext_packet(0xE0, data)]))
+            .unwrap();
+        drain_stream(&mut stream, &tx);
+        stream.errors()
+    };
+    let aud = [0, 0, 1, 9];
+    let over_cap = vec![0xAB; crate::mux::au_assembly::MAX_AU_BUFFER + 16];
+    assert_eq!(errors([&aud[..], &over_cap].concat()), 1, "over the cap");
+    assert_eq!(errors(vec![0xAB; 64]), 1, "no access unit start");
+    assert_eq!(errors([&aud[..], &[0xAB; 64]].concat()), 0);
+}

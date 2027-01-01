@@ -1177,6 +1177,7 @@ fn gop_frame_cap_flushes_during_parse() {
     }
     let out = parser.parse(&make_pes(data, Some(0)));
     assert_eq!(out.len(), MAX_PENDING_FRAMES, "cap flushed one full run");
+    assert_eq!(parser.lost_units(), 1);
 }
 
 // Byte cap: few-but-huge pictures are force-flushed once the buffered bytes reach
@@ -1636,4 +1637,23 @@ fn untimed_pictures_are_reported_once() {
         .filter(|e| e.message().contains("placed from time 0"))
         .count();
     assert_eq!(warns, 1);
+}
+
+#[test]
+fn a_rate_change_without_a_clock_does_not_step_back() {
+    let mut faster = make_seq_header(720, 576, 3, 7);
+    faster.extend_from_slice(&gop_flags(false, false));
+    let mut pes = gop_ibbp(seq_gop(true, false), None);
+    pes.extend(gop_ibbp(faster, None));
+    let f = run(pes);
+    assert_eq!(pts_ms(&f)[..6], [80, 0, 40, 200, 120, 160]);
+    assert_eq!(pts_ms(&f)[6..], [275, 241, 258, 325, 291, 308]);
+}
+
+#[test]
+fn video_without_any_picture_is_counted() {
+    let mut parser = Mpeg2Parser::new();
+    let frames = parse_then_flush(&mut parser, &make_pes(vec![0xAB; 64], None));
+    assert!(frames.is_empty());
+    assert_eq!(parser.lost_units(), 1);
 }

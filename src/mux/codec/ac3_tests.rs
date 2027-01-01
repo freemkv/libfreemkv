@@ -2085,3 +2085,19 @@ fn a_false_sync_before_the_first_frame_does_not_delay_it() {
     assert_eq!(frames[0].pts_ns, pts_to_ns(90_000));
     assert_eq!(p.lost_units(), 0);
 }
+
+// At 48 kHz a frame has one size, so a tail a word or two short of it is no lost frame.
+#[test]
+fn a_tail_one_word_short_of_a_frame_after_a_gap_is_no_loss() {
+    let frame = make_ac3_frame(0, 30);
+    for cut in [1, 2] {
+        let mut parser = Ac3Parser::new();
+        assert_eq!(parser.parse(&ac3_pes(frame.clone(), Some(90_000))).len(), 1);
+        let mut gap = ac3_pes([&frame[cut..], &frame[..]].concat(), Some(95_760));
+        gap.discontinuity = true;
+        let f = parser.parse(&gap);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].pts_ns, pts_to_ns(95_760), "cut {cut}");
+        assert_eq!(parser.dropped_frames(), 0, "cut {cut}");
+    }
+}

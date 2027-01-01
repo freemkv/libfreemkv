@@ -2735,3 +2735,41 @@ fn a_vc1_header_split_before_its_extension_is_still_video() {
     assert_eq!(&out[0].data[..4], b"CCCC");
     assert!(out[0].discontinuity);
 }
+
+// A picture that declared more than arrived, with the stretch behind it unreadable to the end.
+#[test]
+fn a_picture_cut_by_a_hole_at_the_end_is_dropped() {
+    let pid = 0x1011;
+    let run = |declared: u16, es: &[u8], zeros: usize| {
+        let mut start = vec![0x00, 0x00, 0x01, 0xE0];
+        start.extend_from_slice(&declared.to_be_bytes());
+        start.extend_from_slice(&[0x80, 0x00, 0x00]);
+        start.extend_from_slice(es);
+        let mut data = ts_payload_packet(pid, true, 0, &start);
+        data.extend(vec![0u8; zeros * BD_SOURCE_PACKET_BYTES]);
+        let mut demux = TsDemuxer::new(&[pid]);
+        let mut out = demux.feed(&data);
+        out.extend(demux.flush());
+        out
+    };
+    assert_eq!(run(1000, b"AAAA", 32).len(), 0, "cut by the hole");
+    assert_eq!(run(1000, b"AAAA", 0).len(), 1, "no hole");
+    let whole = run(3 + 175, &[b'A'; 175], 32);
+    assert_eq!(whole.len(), 1, "complete before the hole");
+    assert_eq!(whole[0].data.len(), 175);
+}
+
+// An adaptation field of one flags byte with no flag set is stuffing: the PES ended there.
+#[test]
+fn a_picture_ended_by_two_stuffing_bytes_ahead_of_a_hole_is_kept() {
+    let pid = 0x1011;
+    for (flags, kept) in [(0x00, 2), (0x40, 1)] {
+        let mut data = ts_af_packet(pid, true, 0, Some(flags), &pes_start(&[b'A'; 173]));
+        data.extend(vec![0u8; 4 * BD_SOURCE_PACKET_BYTES]);
+        data.extend(ts_payload_packet(pid, true, 5, &pes_start(b"CCCC")));
+        let mut demux = TsDemuxer::new(&[pid]);
+        let mut out = demux.feed(&data);
+        out.extend(demux.flush());
+        assert_eq!(out.len(), kept, "flags {flags:#04x}");
+    }
+}
