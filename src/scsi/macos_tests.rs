@@ -260,6 +260,38 @@ unsafe extern "C" {
     fn shim_selftest_fake_optical(on: i32);
     fn shim_selftest_unmounts() -> i32;
     fn shim_selftest_obtain_busy(quick: i32, cancel: *const u8) -> i32;
+    fn shim_selftest_media_of_root(held: i32) -> i32;
+}
+
+#[test]
+fn a_disk_that_is_no_optical_drive_has_no_presence() {
+    let r = disc_presence(Path::new("/dev/disk0"));
+    assert!(matches!(r, Err(Error::DeviceNotFound { .. })), "{r:?}");
+}
+
+#[test]
+fn an_unplugged_drive_is_not_an_empty_one() {
+    let r = disc_presence(Path::new("ioreg:18446744073709551615"));
+    assert!(matches!(r, Err(Error::DeviceNotFound { .. })), "{r:?}");
+}
+
+/// Exclusive access hides the medium, so a drive this process holds is not "empty".
+#[test]
+fn a_drive_held_exclusively_is_not_reported_empty() {
+    let _globals = shim_globals();
+    assert_eq!(unsafe { shim_selftest_media_of_root(1) }, 2);
+    assert_eq!(unsafe { shim_selftest_media_of_root(0) }, 0);
+}
+
+#[test]
+fn the_last_attempt_is_not_waited_after() {
+    let t0 = Instant::now();
+    assert_eq!(
+        unsafe { shim_selftest_obtain_busy(0, std::ptr::null()) },
+        10
+    );
+    let took = t0.elapsed();
+    assert!(took < Duration::from_millis(4_900), "{took:?}");
 }
 
 /// A wait that is never cancelled would run this long; every cancelled wait must end far sooner.

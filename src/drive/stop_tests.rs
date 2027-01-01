@@ -1121,3 +1121,177 @@ fn recovery_stop_before_dispatch_keeps_agid_available_for_cleanup() {
     let seen = calls.lock().unwrap().clone();
     assert_eq!(seen, ["prepare cancellable", "prepare raw", "execute"]);
 }
+
+/// A Stop that lands during a best-effort command of `init` still ends it as `Halted`.
+#[test]
+fn a_stop_during_the_speed_command_ends_init() {
+    let h = Halt::new();
+    let h2 = h.clone();
+    let t = Script::new(move |c, d| {
+        d.fill(0);
+        if c[0] == crate::scsi::SCSI_SET_STREAMING {
+            h2.cancel();
+        }
+        good(d)
+    });
+    let mut d = Drive::from_transport_with(Box::new(t), &h);
+    let r = d.init();
+    assert!(matches!(r, Err(Error::Halted)), "{r:?}");
+}
+
+// A [`Script`] whose transport says once, while the flag is up, that the drive was away.
+struct Returned(Script, Arc<std::sync::atomic::AtomicBool>);
+
+impl ScsiTransport for Returned {
+    fn prepare(&mut self, _: u32, _: Option<&Halt>) -> Result<()> {
+        if !self.1.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Ok(());
+        }
+        Err(Error::ScsiError {
+            opcode: 0,
+            status: 2,
+            sense: Some(ScsiSense {
+                sense_key: crate::scsi::SENSE_KEY_UNIT_ATTENTION,
+                asc: 0x29,
+                ascq: 0x00,
+            }),
+        })
+    }
+
+    fn execute(
+        &mut self,
+        cdb: &[u8],
+        dir: DataDirection,
+        data: &mut [u8],
+        timeout_ms: u32,
+    ) -> Result<ScsiResult> {
+        self.0.execute(cdb, dir, data, timeout_ms)
+    }
+}
+
+/// LD goes on after a fault on its last SET CD SPEED without asking the drive again. A drive
+/// that left the bus there, lost its firmware and shows no Volume ID is not unlocked.
+#[test]
+fn an_unlock_lost_on_the_last_calibration_command_is_not_reported() {
+    let fu_id = freemkv_unlock::DriveId {
+        vendor_id: "HL-DT-ST".into(),
+        product_revision: "1.01".into(),
+        vendor_specific: "NM00100".into(),
+        firmware_date: "211711202000".into(),
+        ..Default::default()
+    };
+    let sig = freemkv_unlock::ld::profile(&fu_id)
+        .expect("a bundled LD profile")
+        .profile
+        .signature;
+    let away = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let raise = away.clone();
+    let mut faulted = false;
+    let t = Script::new(move |c, d| {
+        d.fill(0);
+        if c[0] == crate::scsi::SCSI_SET_CD_SPEED && !faulted {
+            faulted = true;
+            raise.store(true, std::sync::atomic::Ordering::SeqCst);
+            return Err(fault());
+        }
+        if c[0] == 0x3C && matches!(c[2], 0x44 | 0x77) && c[3] == 0 && c[8] == 64 {
+            d[0..4].copy_from_slice(&sig);
+            if !faulted {
+                d[12..16].copy_from_slice(&[0x4D, 0x4D, 0x6B, 0x76]);
+                d[16..20].copy_from_slice(&[0x4C, 0x62, 0x44, 0x72]);
+            }
+        } else if c == [0x3C, 0x01, 0x44, 0x10, 0xE1, 0xED, 0x00, 0x00, 0x24, 0x00] {
+            // The OEM VID read, refused by a drive without its firmware.
+            return Err(Error::ScsiError {
+                opcode: c[0],
+                status: 2,
+                sense: Some(ScsiSense {
+                    sense_key: crate::scsi::SENSE_KEY_ILLEGAL_REQUEST,
+                    asc: 0x24,
+                    ascq: 0x00,
+                }),
+            });
+        }
+        good(d)
+    });
+    let mut d = Drive::from_transport(Box::new(Returned(t, away)));
+    d.drive_id.vendor_id = fu_id.vendor_id.clone();
+    d.drive_id.product_revision = fu_id.product_revision.clone();
+    d.drive_id.vendor_specific = fu_id.vendor_specific.clone();
+    d.drive_id.firmware_date = fu_id.firmware_date.clone();
+    d.scale_time_for_test(1_000);
+    d.init().expect("init");
+    assert_eq!(d.unlocked_by(), None);
+}
+
+/// A drive an unlocker claims and does not unlock runs in stock mode, and the log says so.
+#[test]
+fn a_claimed_drive_that_was_not_unlocked_is_reported() {
+    for (after, want) in [
+        (AfterFault::LostFirmware, 1),
+        (AfterFault::StillUnlocked, 0),
+    ] {
+        let (_, events) = crate::testlog::capture(|| ld_init_with_a_calibration_fault(after));
+        let warned = events.iter().filter(|e| {
+            e.level == tracing::Level::WARN
+                && e.field("phase") == Some("init_not_unlocked")
+                && e.field("unlocker") == Some("LD")
+        });
+        assert_eq!(warned.count(), want, "{after:?}: {events:?}");
+    }
+}
+
+/// #75: a START UNIT that fails at the transport is a fault like a TUR's: silence, then one
+/// re-check.
+#[test]
+fn a_fault_on_start_unit_is_followed_by_silence() {
+    let log: Arc<Mutex<TimedLog>> = Arc::default();
+    let l2 = log.clone();
+    let mut turs = 0;
+    let t = Script::new(move |c, d| {
+        l2.lock().unwrap().push((Instant::now(), c.to_vec()));
+        match c[0] {
+            SCSI_TEST_UNIT_READY => {
+                turs += 1;
+                Err(if turs == 1 {
+                    not_ready(0x04, 0x02)
+                } else {
+                    fault()
+                })
+            }
+            SCSI_START_STOP_UNIT => Err(fault()),
+            _ => good(d),
+        }
+    });
+    let mut d = Drive::from_transport(Box::new(t));
+    let r = d.wait_ready_with(timing(MS(2_000), MS(200)));
+    assert!(
+        matches!(&r, Err(e) if e.is_scsi_transport_failure()),
+        "{r:?}"
+    );
+    let log = log.lock().unwrap().clone();
+    let ops: Vec<u8> = log.iter().map(|(_, c)| c[0]).collect();
+    assert_eq!(
+        ops,
+        [
+            SCSI_TEST_UNIT_READY,
+            SCSI_START_STOP_UNIT,
+            SCSI_TEST_UNIT_READY
+        ]
+    );
+    assert!(log[2].0 - log[1].0 >= MS(200), "silence after the fault");
+}
+
+/// #75: nothing follows a GET EVENT STATUS that failed at the transport.
+#[test]
+fn drive_status_leaves_a_faulted_bus_alone() {
+    let log: Arc<Mutex<Vec<u8>>> = Arc::default();
+    let l2 = log.clone();
+    let t = Script::new(move |c, _| {
+        l2.lock().unwrap().push(c[0]);
+        Err(fault())
+    });
+    let mut d = Drive::from_transport(Box::new(t));
+    assert_eq!(d.drive_status(), DriveStatus::Unknown);
+    assert_eq!(*log.lock().unwrap(), [SCSI_GET_EVENT_STATUS]);
+}

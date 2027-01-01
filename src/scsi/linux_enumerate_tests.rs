@@ -57,3 +57,14 @@ fn sg_nodes_in_dev_are_listed_unfiltered_without_sysfs() {
         (vec!["sg2".to_string(), "sg10".to_string()], false)
     );
 }
+
+#[test]
+fn a_drive_without_its_sg_node_is_opened_by_its_sr_node() {
+    let class = tempfile::tempdir().unwrap();
+    let dev = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(class.path().join("sg3/device/block/sr0")).unwrap();
+    assert_eq!(usable_node(class.path(), dev.path(), "sg3"), None);
+    std::fs::write(dev.path().join("sr0"), "").unwrap();
+    let sr = dev.path().join("sr0").display().to_string();
+    assert_eq!(usable_node(class.path(), dev.path(), "sg3"), Some(sr));
+}

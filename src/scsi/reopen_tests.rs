@@ -315,3 +315,15 @@ fn the_wait_is_bounded_by_the_command_s_timeout_and_eight_seconds() {
     assert_eq!(reopen_budget(0), REOPEN_BUDGET);
     assert_eq!(REOPEN_BUDGET, Duration::from_secs(8));
 }
+
+// Two bays on one port share a place, which names neither: a reopen must not bring it back.
+#[test]
+fn a_shared_place_stays_unknown_after_a_reopen() {
+    let (mut a, mut b) = (drive("sg1", "port-1", ""), drive("sg2", "port-1", ""));
+    a.entry = "1".into();
+    b.entry = "2".into();
+    let mut target = ReopenTarget::new(a.clone(), &[a.clone(), b.clone()]);
+    assert_eq!(target.find(&[a.clone(), b.clone()]), Some(a.clone()));
+    target.moved_to(a);
+    assert_eq!(target.find(&[b]), None);
+}

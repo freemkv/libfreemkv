@@ -635,6 +635,11 @@ impl SgIoTransport {
         Ok(())
     }
 
+    // The tray unlock at teardown.
+    fn unlock_on_drop(fd: i32) {
+        let _ = Self::raw_command(fd, &ALLOW_MEDIUM_REMOVAL, 3_000);
+    }
+
     fn to_c_path(device: &Path) -> Vec<u8> {
         use std::os::unix::ffi::OsStrExt;
         let path_bytes = device.as_os_str().as_bytes();
@@ -647,10 +652,14 @@ impl SgIoTransport {
     /// Resolve /dev/sr* -> /dev/sg* via sysfs. If already sg, returns as-is.
     /// Falls back to the original path if resolution fails.
     fn resolve_to_sg(device: &Path) -> std::path::PathBuf {
+        Self::resolve_to_sg_in(device, Path::new(SYSFS), Path::new("/dev"))
+    }
+
+    fn resolve_to_sg_in(device: &Path, sys: &Path, dev: &Path) -> std::path::PathBuf {
         // A bare node name (`sr0`, `sg3`) is that node under /dev, as `/dev/sr0` is.
         let dev_path;
         let device = if device.parent() == Some(Path::new("")) {
-            dev_path = Path::new("/dev").join(device);
+            dev_path = dev.join(device);
             dev_path.as_path()
         } else {
             device
@@ -665,12 +674,15 @@ impl SgIoTransport {
         }
 
         if dev_name.starts_with("sr") {
-            let sg_dir = format!("/sys/class/block/{}/device/scsi_generic", dev_name);
+            let sg_dir = sys
+                .join("class/block")
+                .join(dev_name)
+                .join("device/scsi_generic");
             if let Ok(mut entries) = std::fs::read_dir(&sg_dir)
                 && let Some(Ok(entry)) = entries.next()
             {
                 let sg_name = entry.file_name();
-                return std::path::PathBuf::from(format!("/dev/{}", sg_name.to_string_lossy()));
+                return dev.join(sg_name);
             }
         }
 
@@ -701,7 +713,7 @@ impl Drop for SgIoTransport {
             recovered,
         );
         let unlock_inline = |fd: i32| {
-            let _ = Self::raw_command(fd, &ALLOW_MEDIUM_REMOVAL, 3_000);
+            Self::unlock_on_drop(fd);
             close_all(&owned);
         };
         // Cap full = SG_IO calls already stuck: close without ALLOW rather than
@@ -714,7 +726,7 @@ impl Drop for SgIoTransport {
             DropUnlock::Detached(fd) => {
                 let fds = owned.clone();
                 let spawned = std::thread::Builder::new().spawn(move || {
-                    let _ = Self::raw_command(fd, &ALLOW_MEDIUM_REMOVAL, 3_000);
+                    Self::unlock_on_drop(fd);
                     close_all(&fds);
                     release_recovery_slot(&RECOVERY_THREADS);
                 });
@@ -933,10 +945,9 @@ pub(super) fn list_drives() -> Vec<super::DriveInfo> {
     let mut out = Vec::new();
     let (names, type_filtered) = enumerate_sg_names(Path::new("/sys/class"), Path::new("/dev"));
     for name in names {
-        let path = format!("/dev/{name}");
-        if !std::path::Path::new(&path).exists() {
+        let Some(path) = usable_node(Path::new(SG_CLASS), Path::new("/dev"), &name) else {
             continue;
-        }
+        };
 
         // Read sysfs-cached identity first: the kernel's own INQUIRY at
         // probe time, stashed under `.../sgN/device/`. Survives even when
@@ -995,6 +1006,12 @@ fn pick_identity(live: String, sysfs: &str) -> String {
 }
 
 const SG_CLASS: &str = "/sys/class/scsi_generic";
+
+/// The node to open the drive `name` by. `None` if it is not there.
+fn usable_node(_sg_class: &Path, dev: &Path, name: &str) -> Option<String> {
+    let path = dev.join(name);
+    path.exists().then(|| path.display().to_string())
+}
 
 /// The `/dev/srN` users know for `sgN`, from `<sg_class>/sgN/device/block/`;
 /// `path` when the node is already `srN` or sysfs has no block device for it.

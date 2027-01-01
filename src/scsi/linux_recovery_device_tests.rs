@@ -213,3 +213,26 @@ fn a_drive_found_again_brings_its_new_transfer_limit() {
         assert_eq!(whereabouts(&transport.whereabouts).path, moved);
     }
 }
+
+// A lock set after an ALLOW that died on the transport is owed an ALLOW again.
+#[test]
+fn a_new_lock_is_unlocked_again_on_drop() {
+    let mut transport = SgIoTransport::open(Path::new("/dev/null")).expect("open /dev/null");
+    transport.allow_transport_failed = true;
+    let prevent = [0x1E, 0, 0, 0, 1, 0];
+    // /dev/null refuses SG_IO: only what the transport notes of the attempt counts.
+    let _ = transport.execute(&prevent, DataDirection::None, &mut [], 1_000);
+    assert!(transport.prevent_held && !transport.allow_transport_failed);
+}
+
+#[cfg(feature = "rip")]
+#[test]
+fn a_failed_unlock_at_teardown_is_logged() {
+    use std::os::fd::AsRawFd;
+    let null = std::fs::File::open("/dev/null").unwrap();
+    let ((), events) = crate::testlog::capture(|| SgIoTransport::unlock_on_drop(null.as_raw_fd()));
+    let warned = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.field("phase") == Some("drop_unlock"));
+    assert_eq!(warned.count(), 1, "{events:?}");
+}

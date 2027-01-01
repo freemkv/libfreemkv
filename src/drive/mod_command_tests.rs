@@ -2421,8 +2421,12 @@ fn set_speed_sends_set_streaming_then_set_cd_speed() {
 struct DriveState {
     /// The PER bit of its error-recovery page.
     reports_recovered: bool,
+    /// The PER bit of its default page (PC = 10b), which a power cycle brings back.
+    default_per: bool,
     /// UNIT ATTENTIONs still to be answered, by additional sense code.
     attentions: Vec<u8>,
+    /// The additional sense code qualifier of those.
+    attention_ascq: u8,
     /// It left the bus and was opened again; the transport has not said so yet.
     returned: bool,
     reads: u32,
@@ -2462,7 +2466,11 @@ impl ScsiTransport for ResettableDrive {
     ) -> Result<ScsiResult> {
         let mut drive = self.0.lock().unwrap();
         if let Some(asc) = drive.attentions.pop() {
-            return Err(attention(cdb[0], asc));
+            let mut report = attention(cdb[0], asc);
+            if let Error::ScsiError { sense: Some(s), .. } = &mut report {
+                s.ascq = drive.attention_ascq;
+            }
+            return Err(report);
         }
         // An 8-byte header without block descriptors, then the page: code, length, flags.
         const FLAGS: usize = 10;
@@ -2472,11 +2480,13 @@ impl ScsiTransport for ResettableDrive {
                 data[1] = 18;
                 data[8] = MODE_PAGE_ERROR_RECOVERY;
                 data[9] = 0x0A;
-                data[FLAGS] = if drive.reports_recovered {
-                    ERP_FLAG_PER
+                let default_page = cdb[2] & 0xC0 == 0x80;
+                let per = if default_page {
+                    drive.default_per
                 } else {
-                    0
+                    drive.reports_recovered
                 };
+                data[FLAGS] = if per { ERP_FLAG_PER } else { 0 };
             }
             SCSI_MODE_SELECT => drive.reports_recovered = data[FLAGS] & ERP_FLAG_PER != 0,
             crate::scsi::SCSI_READ_10 => drive.reads += 1,
@@ -2509,8 +2519,12 @@ fn read_a_sector(d: &mut Drive) -> Result<usize> {
 
 // The drive was away and lost its power: every setting is back at its default.
 fn lose_power(state: &SharedDrive) {
-    *state.lock().unwrap() = DriveState {
+    let mut drive = state.lock().unwrap();
+    let default_per = drive.default_per;
+    *drive = DriveState {
         returned: true,
+        default_per,
+        reports_recovered: default_per,
         ..DriveState::default()
     };
 }
@@ -2814,4 +2828,126 @@ fn the_unit_head_is_fetched_with_the_short_timeout() {
     d.read_sectors(300, 1, &mut buf, true).unwrap();
     assert_eq!(&cdb.lock().unwrap()[2..6], &299u32.to_be_bytes());
     assert_eq!(*to.lock().unwrap(), crate::scsi::READ_TIMEOUT_MS);
+}
+
+// A drive whose own default is PER on reads it as on after a power cycle too.
+#[test]
+fn a_drive_that_reports_recovered_errors_by_default_proves_nothing() {
+    let state = SharedDrive::default();
+    {
+        let mut drive = state.lock().unwrap();
+        (drive.default_per, drive.reports_recovered) = (true, true);
+    }
+    let mut d = session(&state, true);
+    lose_power(&state);
+    assert_reads_as_lost(&mut d, &state);
+}
+
+// 06/29/01 is POWER ON OCCURRED: the unlock went with the power, whichever command is told.
+// 29/00 also follows a reset the unlock outlives.
+#[test]
+fn a_power_on_reported_to_another_command_is_checked_before_the_next_read() {
+    for (ascq, lost) in [(0x01, true), (0x00, false)] {
+        let state = SharedDrive::default();
+        let mut d = session(&state, true);
+        {
+            let mut drive = state.lock().unwrap();
+            (drive.attentions, drive.attention_ascq) = (vec![0x29], ascq);
+            drive.reports_recovered = false;
+        }
+        d.set_speed(0xFFFF);
+        if lost {
+            assert_reads_as_lost(&mut d, &state);
+        } else {
+            assert_eq!(read_a_sector(&mut d).ok(), Some(2048));
+        }
+    }
+}
+
+// The handle on /dev/srN from before a return reads nothing and pins the old number.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_block_device_of_before_a_return_is_closed() {
+    use std::os::fd::IntoRawFd;
+    let state = SharedDrive::default();
+    let mut d = session(&state, false);
+    // The Drive closes it.
+    d.block_dev_fd = Some(tempfile::tempfile().unwrap().into_raw_fd());
+    state.lock().unwrap().returned = true;
+    d.drive_status();
+    assert!(d.block_dev_fd.is_none());
+}
+
+#[test]
+fn init_forgets_the_volume_id_of_the_last_disc() {
+    let mut d = drive_with(vec![]);
+    d.set_oem_vid_for_test([1; 16]);
+    d.init().expect("init");
+    assert_eq!(d.oem_vid(), None);
+}
+
+// A drive without GET EVENT STATUS: the sense of TEST UNIT READY tells an empty drive.
+#[test]
+fn drive_status_without_events_tells_an_empty_drive() {
+    fn not_present(ascq: u8) -> Error {
+        Error::ScsiError {
+            opcode: 0,
+            status: 0x02,
+            sense: Some(crate::scsi::ScsiSense {
+                sense_key: 2,
+                asc: 0x3A,
+                ascq,
+            }),
+        }
+    }
+    fn status(err: fn() -> Error) -> DriveStatus {
+        Drive::from_transport_for_test(Box::new(AlwaysErr { err })).drive_status()
+    }
+    assert_eq!(status(|| not_present(0x01)), DriveStatus::NoDisc);
+    assert_eq!(status(|| not_present(0x02)), DriveStatus::TrayOpen);
+}
+
+// No media event, and one pending UNIT ATTENTION before TEST UNIT READY answers GOOD.
+struct OneAttention {
+    asked: bool,
+}
+
+impl ScsiTransport for OneAttention {
+    fn execute(
+        &mut self,
+        cdb: &[u8],
+        _direction: DataDirection,
+        data: &mut [u8],
+        _timeout_ms: u32,
+    ) -> Result<ScsiResult> {
+        let reply = |bytes_transferred| ScsiResult {
+            status: 0,
+            bytes_transferred,
+            sense: [0u8; 32],
+        };
+        // GET EVENT STATUS: nothing. GET CONFIGURATION (0x46): profile 0010h, DVD-ROM.
+        if cdb[0] == SCSI_GET_EVENT_STATUS {
+            return Ok(reply(0));
+        }
+        if !std::mem::replace(&mut self.asked, true) {
+            return Err(attention(cdb[0], 0x28));
+        }
+        if cdb[0] == crate::scsi::SCSI_GET_CONFIGURATION {
+            data.fill(0);
+            data[7] = 0x10;
+        }
+        Ok(reply(data.len()))
+    }
+}
+
+#[test]
+fn drive_status_without_events_sees_past_one_unit_attention() {
+    let mut d = Drive::from_transport_for_test(Box::new(OneAttention { asked: false }));
+    assert_eq!(d.drive_status(), DriveStatus::DiscPresent);
+}
+
+#[test]
+fn a_unit_attention_does_not_hide_a_dvd() {
+    let mut d = Drive::from_transport_for_test(Box::new(OneAttention { asked: false }));
+    assert!(d.disc_is_dvd());
 }

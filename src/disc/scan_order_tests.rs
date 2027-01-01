@@ -1564,3 +1564,17 @@ fn a_stop_after_the_title_scan_ends_an_image_scan() {
         got.map(|d| d.titles.len())
     );
 }
+
+// A bus key wired by an earlier scan is another disc's: metadata is never bus-encrypted.
+#[test]
+fn a_scan_does_not_use_the_last_disc_s_bus_key() {
+    let mut fresh = Rig::new(bd_disc(None), |_| {});
+    let disc = Disc::scan(&mut fresh.drive, &with_hc()).expect("scan");
+    let titles = disc.titles.len();
+    assert!(titles > 0);
+    let mut rig = Rig::new(bd_disc(None), |_| {});
+    let stage = crate::sector::bus_removal::BusStage::from_read_data_key(Some([7; 16]));
+    rig.drive.set_bus_stage(stage);
+    let disc = Disc::scan(&mut rig.drive, &with_hc()).expect("scan");
+    assert_eq!(disc.titles.len(), titles);
+}
