@@ -266,6 +266,7 @@ impl TreeSink {
             published: self.published.clone(),
             unsynced: self.unsynced.clone(),
             sync_dir: self.sync_dir,
+            halt: self.halt.clone(),
         })
     }
 
@@ -290,11 +291,11 @@ impl TreeSink {
         Ok(spare)
     }
 
-    /// Flush the folder of the last published file. Call once every file is published.
-    pub(crate) fn sync_last_dir(&self) {
-        if let Some(dir) = self.take_unsynced() {
-            (self.sync_dir)(&dir);
-        }
+    /// Flush the folder of the last published file. Call once every file is published. `false`
+    /// when a Stop ended the wait.
+    pub(crate) fn sync_last_dir(&self) -> bool {
+        self.take_unsynced()
+            .is_none_or(|dir| flush_dir(self.sync_dir, dir, self.halt.as_ref()))
     }
 
     /// The same when a Stop or an error ended the run: its storage may not answer, so the
@@ -323,6 +324,7 @@ pub(crate) struct TreeFile {
     published: Arc<Mutex<HashSet<(u64, u64)>>>,
     unsynced: Arc<Mutex<Option<PathBuf>>>,
     sync_dir: fn(&Path),
+    halt: Option<Halt>,
 }
 
 impl TreeFile {
@@ -354,6 +356,7 @@ impl TreeFile {
             published,
             unsynced,
             sync_dir,
+            halt,
         } = self;
         // Exact declared length (an over-read last sector, an under-covered tail). Flush
         // first: on NFS a size change writes back dirty data with no stall bound.
@@ -387,7 +390,7 @@ impl TreeFile {
             }
         };
         if let Some(left) = left {
-            sync_dir(&left);
+            let _ = flush_dir(sync_dir, left, halt.as_ref());
         }
         Ok(())
     }
@@ -450,6 +453,25 @@ fn may_hold_a_reservation(path: &Path) -> bool {
     return !crate::platform::fs_type::is_network_fd(std::os::fd::AsRawFd::as_raw_fd(&file));
     #[cfg(target_os = "macos")]
     return crate::io::flush::is_local(&file);
+}
+
+// Flushes folder `dir` off this thread, so that a Stop ends the wait for storage that hangs.
+// `false` when a Stop ended it: the folder may not answer. Best effort.
+fn flush_dir(sync_dir: fn(&Path), dir: PathBuf, halt: Option<&Halt>) -> bool {
+    use crate::io::bounded::{BoundedError, bounded_syscall, close_aside};
+    if halt.is_some_and(Halt::is_cancelled) {
+        close_aside(move || sync_dir(&dir));
+        return false;
+    }
+    let again = dir.clone();
+    match bounded_syscall(halt, std::time::Duration::MAX, move || sync_dir(&dir)) {
+        Ok(()) => true,
+        Err(BoundedError::WorkerLost) => {
+            sync_dir(&again);
+            true
+        }
+        Err(BoundedError::Halted | BoundedError::Timeout) => false,
+    }
 }
 
 // A failed write to the tree: a typed error (a stalled flush) stays itself.
