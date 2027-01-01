@@ -133,6 +133,7 @@ impl Disc {
         sink: &mut TreeSink,
         ctx: &crate::ctx::Ctx,
     ) -> Result<ExtractResult> {
+        sink.set_halt(&ctx.halt);
         // ── Phase 1: read the FS structure + all file extents (raw) ──────
         let fs = udf::read_filesystem(reader)?;
         let unmapped: Vec<u32> = reader
@@ -627,7 +628,9 @@ fn extract_one_file<S: SectorSource>(
     // extent walk (nav files are clear). Write verbatim, trimmed to size.
     if let Some(bytes) = &pf.inline {
         let n = (pf.size as usize).min(bytes.len());
-        file.write(&bytes[..n])?;
+        if stopped(file.write(&bytes[..n]))? {
+            return Ok((fr, true));
+        }
         fr.bytes_good = n as u64;
         // Data shorter than the declared size: the padded tail is lost, not good.
         let gap = pf.size - n as u64;
@@ -636,7 +639,9 @@ fn extract_one_file<S: SectorSource>(
         if gap > 0 {
             ctx.stats.add_skip(gap);
         }
-        file.finish()?;
+        if stopped(file.finish())? {
+            return Ok((fr, true));
+        }
         fr.complete = true;
         *done_bytes = done_bytes.saturating_add(pf.size);
         report(ctx, *done_bytes, *done_unreadable, total_bytes);
@@ -666,7 +671,9 @@ fn extract_one_file<S: SectorSource>(
             buf.resize(READ_BATCH_SECTORS as usize * SECTOR_BYTES, 0);
             while left > 0 {
                 let n = left.min(buf.len() as u64) as usize;
-                file.write(&buf[..n])?;
+                if stopped(file.write(&buf[..n]))? {
+                    return Ok((fr, true));
+                }
                 written = written.saturating_add(n as u64);
                 fr.bytes_good = fr.bytes_good.saturating_add(n as u64);
                 *done_bytes = done_bytes.saturating_add(n as u64);
@@ -710,7 +717,9 @@ fn extract_one_file<S: SectorSource>(
                 // Unreadable ranges were zero-filled by the extent walk; record the
                 // holes and keep going (no abort).
                 let lost = lost.min(usable as u64);
-                file.write(&buf[..usable])?;
+                if stopped(file.write(&buf[..usable]))? {
+                    return Ok((fr, true));
+                }
                 // Encrypted data the reader blanked is unreadable, not good bytes.
                 let blanked = (dec.blanked_bytes() - blanked_before).min(usable as u64 - lost);
                 let bad = lost + blanked;
@@ -741,9 +750,20 @@ fn extract_one_file<S: SectorSource>(
         ctx.stats.add_skip(gap);
         report(ctx, *done_bytes, *done_unreadable, total_bytes);
     }
-    file.finish()?;
+    if stopped(file.finish())? {
+        return Ok((fr, true));
+    }
     fr.complete = true;
     Ok((fr, false))
+}
+
+// Whether a Stop ended the output's own wait: the file then stays `.partial`.
+fn stopped(r: Result<()>) -> Result<bool> {
+    match r {
+        Ok(()) => Ok(false),
+        Err(Error::Halted) => Ok(true),
+        Err(e) => Err(e),
+    }
 }
 
 /// Emit the run's progress as an [`Event::Pass`](crate::Event::Pass).

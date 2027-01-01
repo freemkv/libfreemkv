@@ -140,8 +140,11 @@ impl TreeSink {
     pub(crate) fn begin(&self, rel: &Path, size: u64) -> Result<TreeFile> {
         let final_path = self.dest.join(rel);
         let partial = with_partial_suffix(&final_path);
-        let writer = crate::io::WritebackFile::create_with_size_hint(&partial, size)
+        let mut writer = crate::io::WritebackFile::create_with_size_hint(&partial, size)
             .map_err(write_failed)?;
+        if let Some(h) = &self.halt {
+            writer.set_halt(h.clone());
+        }
         Ok(TreeFile {
             writer,
             partial,
@@ -182,7 +185,7 @@ impl TreeFile {
         } = self;
         // Exact declared length (an over-read last sector, an under-covered tail). Flush
         // first: on NFS a size change writes back dirty data with no stall bound.
-        writer.flush().map_err(write_failed)?;
+        writer.flush_stoppable().map_err(write_failed)?;
         writer.set_len(size).map_err(write_failed)?;
         writer.sync_all().map_err(write_failed)?;
         drop(writer);

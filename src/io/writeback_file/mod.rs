@@ -377,6 +377,37 @@ impl WritebackFile {
         )
     }
 
+    // `flush`, with the token whose cancel ends its waits.
+    fn flush_with(&mut self, abort: Option<&Halt>) -> io::Result<()> {
+        self.file.flush()?;
+        self.pipeline.finalize_with(abort);
+        let unwatched = self.flusher.is_none() && self.flushable && self.written > 0;
+        // No flusher and no wait left (one just timed out): only a full flush gives a verdict.
+        let drained = match unwatched && self.pipeline.needs_flusher() {
+            // No thread for the flush: no verdict, as before; not a failed write.
+            true => self
+                .sync_durable(abort)
+                .or_else(|e| match crate::error::error_code(&e) {
+                    Some(crate::error::E_SYNC_WORKER_LOST) => Ok(()),
+                    _ => Err(e),
+                }),
+            false => self.drain(abort),
+        };
+        if drained.is_ok() {
+            self.pipeline.settle_late(abort);
+        }
+        let r = self.check_writeback().and(drained);
+        self.note_gave_up(&r);
+        r
+    }
+
+    /// `flush` that a cancelled [`set_halt`](Self::set_halt) token ends: for a file that is
+    /// not a container's committed close.
+    pub(crate) fn flush_stoppable(&mut self) -> io::Result<()> {
+        let halt = self.halt.clone();
+        self.flush_with(halt.as_ref())
+    }
+
     // Everything written handed to the flusher and made durable, if one runs. After a Stop
     // only this file's chunk completions are progress (a close on NFS stays bounded).
     fn drain(&self, abort: Option<&Halt>) -> io::Result<()> {
@@ -416,26 +447,7 @@ impl Write for WritebackFile {
     // by `flush` alone (m2ts behind a BufWriter) must still see a latched error. Stall-bounded
     // but not halt-aware: this is a container's close, which a Stop does not abandon (§2.5).
     fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()?;
-        self.pipeline.finalize();
-        let unwatched = self.flusher.is_none() && self.flushable && self.written > 0;
-        // No flusher and no wait left (one just timed out): only a full flush gives a verdict.
-        let drained = match unwatched && self.pipeline.needs_flusher() {
-            // No thread for the flush: no verdict, as before; not a failed write.
-            true => self
-                .sync_durable(None)
-                .or_else(|e| match crate::error::error_code(&e) {
-                    Some(crate::error::E_SYNC_WORKER_LOST) => Ok(()),
-                    _ => Err(e),
-                }),
-            false => self.drain(None),
-        };
-        if drained.is_ok() {
-            self.pipeline.settle_late(None);
-        }
-        let r = self.check_writeback().and(drained);
-        self.note_gave_up(&r);
-        r
+        self.flush_with(None)
     }
 }
 
