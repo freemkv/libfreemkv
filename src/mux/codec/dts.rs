@@ -706,6 +706,7 @@ impl CodecParser for DtsParser {
         // Mark where THIS PES's bytes begin, with its PTS: the emitted AU takes
         // the PTS of the PES covering its first byte (see `front_pts`), so an AU
         // whose core arrived earlier keeps that timestamp over later extensions.
+        let held = self.acc.len();
         let evicted = self.acc.push_with(
             &pes.data,
             super::pesbuf::PesFacts::of(pes).with_pts_ns(pts_ns),
@@ -718,6 +719,15 @@ impl CodecParser for DtsParser {
             let units = self.core_only_bytes().map_or(1, |n| (evicted / n).max(1));
             self.evicted += units as u64;
             tracing::warn!(target: "mux", bytes = evicted, "dts: the buffer limit was reached; the oldest bytes were discarded");
+            // The packet's own front went: its time names a lost unit, as in `skip_lost`.
+            if evicted > held
+                && pts_ns != self.last_front_pts
+                && let (Some(n), Some(dur_ns)) = (self.core_only_bytes(), self.good_dur_ns)
+            {
+                let lost = (evicted - held).div_ceil(n) as i64;
+                self.last_front_pts = pts_ns;
+                self.next_pts_ns = pts_ns.saturating_add(lost.saturating_mul(dur_ns));
+            }
         }
 
         loop {
@@ -955,6 +965,7 @@ impl DtsParser {
 /// the core alone.
 fn final_au_end(buf: &[u8], core_size: usize) -> usize {
     let mut pos = exss_start(buf, core_size);
+    let mut hops = 0;
     loop {
         let tail = &buf[pos..];
         if tail.is_empty() {
@@ -972,7 +983,15 @@ fn final_au_end(buf: &[u8], core_size: usize) -> usize {
         if buf[pos..].starts_with(&DTS_HD_EXT_SYNC) {
             match exss_frame_size(&buf[pos..]) {
                 // A fully-buffered extension substream belongs to this AU.
-                Some(sz) if sz >= SYNCWORD_BYTES && buf.len() >= pos + sz => pos += sz,
+                Some(sz) if sz >= SYNCWORD_BYTES && buf.len() >= pos + sz => {
+                    pos += sz;
+                    hops += 1;
+                    // Crafted headers can chain far: keep the core alone, as in
+                    // `next_core_boundary`.
+                    if hops > MAX_EXSS_PER_AU {
+                        return core_size;
+                    }
+                }
                 // Sized but truncated at EOS: a decoder would read past it; core only.
                 Some(sz) if sz >= SYNCWORD_BYTES => return core_size,
                 // Unsizeable: scan for the next core, as parse() does.
