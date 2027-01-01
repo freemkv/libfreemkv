@@ -474,7 +474,7 @@ pub(crate) fn decrypt_sectors_mapped_in_content(
         // CSS re-cracks into its title key, so it needs its own mutable copy.
         _ => {
             let mut keys = keys.clone();
-            decrypt_span(buf, &mut keys, base_lba, Some(map), content).map(|_| 0)
+            decrypt_span(buf, &mut keys).map(|_| 0)
         }
     }
 }
@@ -505,7 +505,8 @@ pub(crate) fn span_in_content_ranges(lba: u32, count: u32, ranges: &[(u32, u32)]
 }
 
 // AACS scheme step: apply `map`'s per-unit keys to `buf`, in-place — no key trial; the one
-// `is_clean` verdict is `Phase::Verify`'s keep-or-restore. Refusal belongs to `decrypt_span`.
+// `is_clean` verdict is `Phase::Verify`'s keep-or-restore. An encrypted unit no range
+// covers is refused here.
 fn apply_aacs_map(
     buf: &mut [u8],
     keys: &DecryptKeys,
@@ -1025,7 +1026,7 @@ pub fn decrypt_sectors(
     unit_key_idx: usize,
 ) -> Result<usize, crate::error::Error> {
     let _ = unit_key_idx;
-    decrypt_span(buf, keys, 0, None, None)
+    decrypt_span(buf, keys)
 }
 
 /// [`decrypt_sectors`] under its old signature. `unit_key_idx`, `base_lba` and `content_ranges`
@@ -1038,41 +1039,20 @@ pub fn decrypt_sectors_in_content(
     base_lba: u32,
     content_ranges: &[(u32, u32)],
 ) -> Result<usize, crate::error::Error> {
-    let _ = unit_key_idx;
-    decrypt_span(buf, keys, base_lba, None, Some(content_ranges))
+    let _ = (unit_key_idx, base_lba, content_ranges);
+    decrypt_span(buf, keys)
 }
 
-// THE decrypt orchestrator: every path into this crate's decryption goes through here. Resolve
-// a key for the span, apply it, refuse if none can be proven.
-fn decrypt_span(
-    buf: &mut [u8],
-    keys: &mut DecryptKeys,
-    base_lba: u32,
-    map: Option<&AacsKeyMap>,
-    content: Option<&[(u32, u32)]>,
-) -> Result<usize, crate::error::Error> {
-    let dropped: usize = match keys {
-        DecryptKeys::None => 0,
-        DecryptKeys::Aacs { .. } => {
-            // AACS decrypts EXCLUSIVELY via a resolved key map (missing key fails at
-            // RESOLVE time). No map here means the reader was built without one — the
-            // old trial-decrypt path is gone: it silently applied wrong keys on a miss.
-            let Some(map) = map else {
-                return Err(crate::error::Error::DecryptFailed);
-            };
-            // Honour the content-extent gate when present: units outside the disc's
-            // encrypted-content ranges are clear filesystem/nav and pass through.
-            apply_aacs_map(buf, keys, base_lba, map, content)?;
-            0
-        }
-        DecryptKeys::Css { title_key } => {
-            // CSS SELF-recovers: the title key changes per VOB region and is re-cracked
-            // constantly, but always FROM THE DATA ITSELF (see `css::descramble_region`),
-            // so it needs none of the external-input recovery seam AACS key-fetch uses.
-            css::descramble_region(buf, title_key)?
-        }
-    };
-    Ok(dropped)
+// The CSS and clear decrypt behind `decrypt_sectors`. AACS keys always fail here: they
+// decrypt only through the key map (`apply_aacs_map`, `decrypt_hddvd_packs_judged`).
+fn decrypt_span(buf: &mut [u8], keys: &mut DecryptKeys) -> Result<usize, crate::error::Error> {
+    match keys {
+        DecryptKeys::None => Ok(0),
+        DecryptKeys::Aacs { .. } => Err(crate::error::Error::DecryptFailed),
+        // CSS self-recovers: the title key changes per VOB region and is re-cracked from the
+        // data itself (see `css::descramble_region`).
+        DecryptKeys::Css { title_key } => css::descramble_region(buf, title_key),
+    }
 }
 
 #[cfg(test)]

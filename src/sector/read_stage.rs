@@ -565,9 +565,7 @@ pub(crate) fn whole_unit_batch(remaining: u32) -> u32 {
     batch
 }
 
-// Reads a batch (one retry); if it fails, re-reads it one AACS unit at a time, once each. A
-// media-bad unit zero-fills, unread, up to the first unit at/after its ECC block's end; past
-// MAX_FAILED_UNIT_READS the rest is zero-filled; an undecryptable unit loses only itself. Returns zero-filled bytes; Err = as `read_batch`.
+// Test wrapper of `read_batch_noting`, without the flag.
 #[cfg(test)]
 pub(crate) fn read_batch_narrowed<S: SectorSource + ?Sized>(
     dec: &mut S,
@@ -578,8 +576,9 @@ pub(crate) fn read_batch_narrowed<S: SectorSource + ?Sized>(
     read_batch_noting(dec, lba, count, buf, &mut false)
 }
 
-// `read_batch_narrowed`, setting `undecryptable` when the whole batch was refused by the
-// decrypt rather than the drive.
+// Reads a batch; returns the zero-filled bytes. Up to one unit: `READ_RETRIES` retries. Larger:
+// one retry, then unit by unit, once each; a media-bad unit also skips the rest of its ECC
+// block. Sets `undecryptable` when the decrypt, not the drive, refused the whole batch.
 fn read_batch_noting<S: SectorSource + ?Sized>(
     dec: &mut S,
     lba: u32,
@@ -645,8 +644,7 @@ fn read_batch_noting<S: SectorSource + ?Sized>(
     Ok(lost)
 }
 
-// One batch with bounded retries; Ok(false) = hole. Short reads retry; DecryptFailed holes
-// at once (never succeeds). Err = a Stop, a key-set stop, a dead bus or a dead source.
+// Test wrapper of `read_tries`: `false` is a hole.
 #[cfg(test)]
 pub(crate) fn read_batch<S: SectorSource + ?Sized>(
     dec: &mut S,
@@ -666,6 +664,8 @@ pub(crate) enum Tried {
     Undecryptable,
 }
 
+// One read with up to `retries` retries; a short read retries, an undecryptable one does
+// not. `Err` = a Stop, a key-set stop, a dead bus or a dead source.
 pub(crate) fn read_tries<S: SectorSource + ?Sized>(
     dec: &mut S,
     lba: u32,

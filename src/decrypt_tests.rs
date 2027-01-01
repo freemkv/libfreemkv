@@ -983,7 +983,7 @@ fn every_scheme_gives_the_same_verdict_when_no_key_can_be_proven() {
         format: ContentFormat::BdTs,
     };
     let mut buf = vec![0u8; ul];
-    let aacs_no_map = decrypt_span(&mut buf, &mut aacs_keys, 0, None, None)
+    let aacs_no_map = decrypt_span(&mut buf, &mut aacs_keys)
         .expect_err("an AACS reader with no key map cannot prove any key");
 
     // AACS, encrypted, mapped but the unit falls outside every range.
@@ -991,7 +991,7 @@ fn every_scheme_gives_the_same_verdict_when_no_key_can_be_proven() {
     aacs_encrypt_unit_for_test(&mut orphan, &[0xCCu8; 16]);
     let mut buf = orphan.to_vec();
     let empty = AacsKeyMap::from_ranges(vec![]);
-    let aacs_unmapped = decrypt_span(&mut buf, &mut aacs_keys, 0, Some(&empty), None)
+    let aacs_unmapped = apply_aacs_map(&mut buf, &aacs_keys, 0, &empty, None)
         .expect_err("an encrypted unit no range covers cannot be keyed");
 
     let want = crate::error::Error::DecryptFailed.code();
@@ -1012,7 +1012,7 @@ fn every_scheme_gives_the_same_verdict_when_no_key_can_be_proven() {
     let mut none_keys = DecryptKeys::None;
     let mut buf = vec![0u8; 2048];
     assert!(
-        decrypt_span(&mut buf, &mut none_keys, 0, None, None).is_ok(),
+        decrypt_span(&mut buf, &mut none_keys).is_ok(),
         "clear media has no key to prove and must pass through"
     );
 }
