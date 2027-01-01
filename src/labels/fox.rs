@@ -26,6 +26,7 @@
 //! </dcx>
 //! ```
 
+use super::mpls_universal::normalize_language;
 use super::{LabelPurpose, LabelQualifier, ParseResult, StreamLabel, StreamLabelType, xml};
 use crate::sector::SectorSource;
 use crate::udf::UdfFs;
@@ -247,11 +248,6 @@ fn subtitle_qualifier(ty: &str, form: &str) -> LabelQualifier {
     } else {
         LabelQualifier::None
     }
-}
-
-/// Trim + lowercase the raw ISO 639-2 code (`"eng"`, `"fra"`, ...).
-fn normalize_language(raw: &str) -> String {
-    raw.trim().to_ascii_lowercase()
 }
 
 // Phase 2 (design only, not implemented): newer Fox discs ship no loose `dcx.xml`,

@@ -402,7 +402,7 @@ fn has_mpls_extension(name: &str) -> bool {
 }
 
 // Lowercase and trim the raw 3-char ISO 639-2 code.
-fn normalize_language(raw: &str) -> String {
+pub(super) fn normalize_language(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
 }
 
