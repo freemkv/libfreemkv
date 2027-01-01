@@ -558,7 +558,7 @@ const ALLOW_BASELINE: &[(&str, &str, usize)] = &[
     ),
     (
         "src/io/tree_sink.rs",
-        r#"allow(clippy::unnecessary_cast,clippy::useless_conversion)"#,
+        r#"allow(clippy::unnecessary_cast)"#,
         1,
     ),
     (
