@@ -9,6 +9,7 @@
 //! Composition: `Drive` → `DecryptingSectorSource` → caller sees
 //! plaintext; `DecryptKeys::None` discs pass through unconditionally.
 
+use crate::consts::BD_SOURCE_PACKET_BYTES;
 use crate::decrypt::{DecryptKeys, HdLead, HdTrust, decrypt_sectors};
 use crate::error::{E_CSS_KEY_MISSING, Result};
 use std::sync::Arc;
@@ -803,7 +804,12 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
             let ts = crate::disc::ContentFormat::BdTs;
             for unit in buf.chunks_mut(ALIGNED_UNIT_LEN) {
                 if aacs_unit_seed_encrypted(unit, ts) && super::stage::clear_ts(unit) {
-                    crate::aacs::content::clear_copy_permission_indicator(unit, ts);
+                    // Past a byte slip only a slot with its sync in place has a header here.
+                    for p in unit.chunks_mut(BD_SOURCE_PACKET_BYTES) {
+                        if p.get(4) == Some(&0x47) {
+                            p[0] &= 0x3F;
+                        }
+                    }
                 }
             }
         }
