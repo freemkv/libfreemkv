@@ -87,9 +87,10 @@ pub struct Disc {
     /// `css_error` set: an image whose content could not be sampled.
     pub encrypted: bool,
     /// Why the AACS step fell short: the unit key file could not be read (`aacs` is `None`), or
-    /// the handshake of a bus-encrypted disc failed or gave no bus key (`aacs` is `Some`, and
-    /// reads that need it are refused). Without bus encryption a failed handshake is only
-    /// logged. A missing disc key is never recorded here: the scan looks none up,
+    /// is blank (`aacs` is `Some`; a key proven on the content still opens the disc), or the
+    /// handshake of a bus-encrypted disc failed or gave no bus key (`aacs` is `Some`, and reads
+    /// that need it are refused). Without bus encryption a failed handshake is only logged. A
+    /// missing disc key is never recorded here: the scan looks none up,
     /// [`KeyRing::acquire`](crate::keys::KeyRing::acquire) does. `None` when nothing failed or
     /// the disc has no AACS.
     pub aacs_error: Option<crate::error::Error>,
