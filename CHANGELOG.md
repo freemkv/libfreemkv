@@ -513,6 +513,12 @@
 - Audio, subtitle and video units lost to damage now count in the run's error total, so a damaged rip is no longer reported as clean.
 - New warnings for lost E-AC-3 extensions, cut DTS Express frames, full buffers, odd subtitle sizes, AAC frames with several blocks, and short E-AC-3 frames in MP4; repeated subtitle warnings are now limited.
 - VC-1: a damaged header can no longer fill the track header with megabytes of data.
+- A changed disc is also reported when the drive's transfer limit drops during the same read.
+- Linux: a Stop during a second try on the block device ends as a Stop, not as a read error.
+- A Stop while a drive reports that it lost power ends as a Stop, not as a missing drive.
+- Eject works on a drive that has several reports pending, and the tray is unlocked first.
+- macOS: a drive that is being read is no longer reported as missing, or as another drive, when a newly attached disk gets its old `diskN` name.
+- macOS: after a failed open, a disc ejected from another drive is reported as gone at once.
 
 ## [1.8.15] — 2026-12-30
 
