@@ -514,17 +514,31 @@ fn audio_and_subtitle_ids_do_not_share_numbers() {
     assert_eq!(audio, [1, 2]);
 }
 
-// An empty copy is one `read_jar_file` cannot use: the map exists and was not read.
+// An empty copy, a zero-filled one and one without an entry map nothing: the numbers are guesses.
 #[test]
 fn an_unreadable_number_map_lowers_confidence() {
     let sp = audio_info("a0", "ENG", "")
         + &audio_info("a1", "ENG", "COMMENTARY")
         + &audio_info("a2", "FRA", "");
-    let (mut disc, udf) = jar_disc(&[("streamproperties.xml", &sp), ("playbackconfig.xml", "")]);
-    let got = parse(&mut disc, &udf).expect("labels");
-    let languages: Vec<&str> = got.labels.iter().map(|l| l.language.as_str()).collect();
-    assert_eq!(languages, ["fra"]);
-    assert_eq!(got.confidence, crate::labels::Confidence::Medium);
+    for pc in ["", "\0\0\0\0\0\0\0\0", "<PlaybackConfig></PlaybackConfig>"] {
+        let (mut disc, udf) =
+            jar_disc(&[("streamproperties.xml", &sp), ("playbackconfig.xml", pc)]);
+        let got = parse(&mut disc, &udf).expect("labels");
+        let languages: Vec<&str> = got.labels.iter().map(|l| l.language.as_str()).collect();
+        assert_eq!(languages, ["fra"], "{pc:?}");
+        assert_eq!(got.confidence, crate::labels::Confidence::Medium, "{pc:?}");
+    }
+}
+
+#[test]
+fn guessed_numbers_keep_no_label_the_language_check_cannot_reject() {
+    for (first, second) in [("ENG", ""), ("ENG", "UND"), ("FRE", "FRA")] {
+        let sp = audio_info("a0", first, "") + &audio_info("a1", second, "COMMENTARY");
+        let (mut disc, udf) =
+            jar_disc(&[("streamproperties.xml", &sp), ("playbackconfig.xml", "")]);
+        let got = parse(&mut disc, &udf);
+        assert!(got.is_none(), "{first} {second:?}");
+    }
 }
 
 #[test]

@@ -997,3 +997,35 @@ fn jar_reads_are_bounded_per_scan() {
         assert!(counting.1 <= budget / 2048, "read {} sectors", counting.1);
     });
 }
+
+#[test]
+fn a_jar_costs_no_more_than_its_stated_size() {
+    use crate::udf::fixture::{PART_START, build_file_icb_ads};
+    let jar = stored_zip_of(&[("a/b".to_string(), vec![0x5A; 5000])]);
+    let size = jar.len();
+    let (mut disc, udf) = disc_with_jar(jar);
+    // The File Entry now allocates 4 MiB; the listing keeps the stated size.
+    disc.put_bytes(
+        PART_START + 32,
+        &build_file_icb_ads(&[(4000, 4 << 20)], true),
+    );
+    with_jar_cache(|| {
+        let mut counting = Counting(&mut disc, 0);
+        let seen: Option<()> = for_each_jar(&mut counting, &udf, |_, _| Some(()));
+        assert!(seen.is_some());
+        assert!(
+            counting.1 <= size.div_ceil(2048) as u64 + 8,
+            "read {} sectors",
+            counting.1
+        );
+        let held: usize = JAR_CACHE.with(|c| {
+            let c = c.borrow();
+            let jars = &c.as_ref().expect("cache").jars;
+            jars.values().map(|l| l.bytes.0.capacity()).sum()
+        });
+        assert!(
+            held <= size.next_multiple_of(2048),
+            "held {held} for {size}"
+        );
+    });
+}

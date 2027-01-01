@@ -1986,3 +1986,25 @@ fn a_long_loop_does_not_take_the_features_labels() {
     assert_eq!(purposes(&titles[1])[3], LabelPurpose::Commentary);
     assert_eq!(purposes(&titles[0]), [LabelPurpose::Normal]);
 }
+
+#[test]
+fn a_variant_beside_a_codec_hint_states_no_provisional_layout() {
+    for (codec, hint, want) in [
+        (Codec::TrueHd, "TrueHD", "(US) Dolby TrueHD"),
+        (Codec::TrueHd, "AC-3", "(US) Dolby TrueHD"),
+        (Codec::Lpcm, "LPCM", "(US) LPCM"),
+        (Codec::Ac3, "Dolby Digital", "(US) Dolby Digital 5.1"),
+    ] {
+        let mut titles = vec![title_with(vec![audio(
+            0x1100,
+            codec,
+            AudioChannels::Surround51,
+            "eng",
+        )])];
+        apply_labels(&[audio_label(1, "eng", hint, "US")], &mut titles);
+        let Stream::Audio(a) = &titles[0].streams[0] else {
+            panic!("expected audio stream");
+        };
+        assert_eq!(a.label, want, "{hint}");
+    }
+}

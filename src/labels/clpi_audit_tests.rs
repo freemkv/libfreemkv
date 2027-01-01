@@ -624,3 +624,92 @@ fn an_unreadable_playlist_hides_orphans() {
     let a = audit_orphan_tree(b"not an mpls".to_vec());
     assert_eq!(a.class_counts(), (0, 0, 1, 0), "{:?}", a.rows);
 }
+
+// A disc whose CLIPINF holds `clips` (at most 4, clip `n`'s data at `8000 + 100n`) and whose
+// PLAYLIST holds `playlists` (playlist `n`'s data at `8500 + 100n`).
+fn audit_disc(
+    clips: &[(&str, Vec<u8>)],
+    playlists: &[(&str, Vec<u8>)],
+) -> (crate::udf::fixture::MemDisc, UdfFs) {
+    use crate::udf::fixture::*;
+    let dir = |name: &str, icb: u32, files| DirSpec {
+        name: name.to_string(),
+        icb_lba: icb,
+        dir_data_lba: icb + 1,
+        files,
+        subdirs: vec![],
+    };
+    let files = |of: &[(&str, Vec<u8>)], icb: u32, data: u32| {
+        (0u32..)
+            .zip(of)
+            .map(|(n, (name, body))| file_with(name, icb + n, data + 100 * n, body.clone(), false))
+            .collect()
+    };
+    let clipinf = dir("CLIPINF", 24, files(clips, 26, 8000));
+    let playlist = dir("PLAYLIST", 30, files(playlists, 32, 8500));
+    let root = DirSpec {
+        name: String::new(),
+        icb_lba: 10,
+        dir_data_lba: 11,
+        files: Vec::new(),
+        subdirs: vec![DirSpec {
+            name: "BDMV".to_string(),
+            icb_lba: 20,
+            dir_data_lba: 21,
+            files: Vec::new(),
+            subdirs: vec![clipinf, playlist],
+        }],
+    };
+    let mut disc = MemDisc::new();
+    build_udf_skeleton(&mut disc, 10);
+    lay_dir(&mut disc, &root);
+    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    (disc, udf)
+}
+
+#[test]
+fn a_pid_a_later_play_item_repeats_is_no_orphan() {
+    use super::super::clpi_orphan_tests::{build_clpi, build_mpls_items};
+    use crate::consts::coding_type as c;
+    let both = [(0x1100, c::TRUEHD, "eng"), (0x1101, c::AC3, "fra")];
+    let (mut disc, udf) = audit_disc(
+        &[
+            ("00001.clpi", build_clpi(&both)),
+            ("00002.clpi", build_clpi(&both)),
+        ],
+        &[
+            (
+                "00001.mpls",
+                build_mpls_items(&[(b"00002", 20, &[(0x1100, c::TRUEHD, "eng")])]),
+            ),
+            (
+                "00800.mpls",
+                build_mpls_items(&[(b"00001", 7000, &both), (b"00002", 20, &both)]),
+            ),
+        ],
+    );
+    let a = audit(&mut disc, &udf);
+    assert_eq!(a.class_counts(), (0, 0, 3, 0), "{:?}", a.rows);
+}
+
+#[test]
+fn a_clip_no_row_needs_is_not_read() {
+    use super::super::clpi_orphan_tests::{build_clpi, build_mpls_items};
+    use crate::consts::coding_type as c;
+    use crate::udf::fixture::{FaultyDisc, PART_START, bad_sector};
+    let one = [(0x1100, c::TRUEHD, "eng")];
+    let (disc, udf) = audit_disc(
+        &[
+            ("00001.clpi", build_clpi(&one)),
+            ("00002.clpi", build_clpi(&one)),
+        ],
+        &[(
+            "00800.mpls",
+            build_mpls_items(&[(b"00001", 7000, &one), (b"00002", 20, &one)]),
+        )],
+    );
+    let mut disc = FaultyDisc::new(disc, &[], bad_sector, 0);
+    audit(&mut disc, &udf);
+    assert!(!disc.reads.contains(&(PART_START + 8100)));
+    assert!(disc.reads.contains(&(PART_START + 8000)));
+}
