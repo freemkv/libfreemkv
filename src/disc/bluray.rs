@@ -20,6 +20,11 @@ const PLAY_ALL_END_SLACK_TICKS: u64 = 45_000;
 
 // A clip's `(start, sectors)` extents, shared by every title naming the clip.
 type Extents = std::sync::Arc<[(u32, u32)]>;
+// A clip's resolution: (extents, from the SSIF, first non-absence failure code).
+type Resolved = (Option<Extents>, bool, Option<u16>);
+
+// Reads a failing clip file gets in one scan: a marginal sector often reads on a later try.
+const MAX_CLIP_TRIES: u8 = 8;
 
 /// Per-scan clip memo: each `.clpi` packet count and each clip's stream extents, keyed by
 /// clip_id, plus the STREAM and STREAM/SSIF directories indexed once by name.
@@ -27,6 +32,9 @@ pub(super) struct ClipMemo<'a> {
     pkts: std::collections::HashMap<String, u32>,
     // (extents, resolved from the .ssif): only clean resolutions are kept.
     exts: std::collections::HashMap<String, (Extents, bool)>,
+    // Failed `.clpi` reads and unclean resolutions: (tries, the last outcome).
+    bad_pkts: std::collections::HashMap<String, (u8, u16)>,
+    bad_exts: std::collections::HashMap<String, (u8, Resolved)>,
     stream: udf::FileIndex<'a>,
     ssif: udf::FileIndex<'a>,
     // One shared id per clip: every title naming the clip points at the same string.
@@ -38,6 +46,8 @@ impl<'a> ClipMemo<'a> {
         ClipMemo {
             pkts: std::collections::HashMap::new(),
             exts: std::collections::HashMap::new(),
+            bad_pkts: std::collections::HashMap::new(),
+            bad_exts: std::collections::HashMap::new(),
             stream: udf::FileIndex::of(udf_fs.find_dir("/BDMV/STREAM")),
             ssif: udf::FileIndex::of(udf_fs.find_dir("/BDMV/STREAM/SSIF")),
             ids: std::collections::HashSet::new(),
@@ -62,7 +72,7 @@ impl<'a> ClipMemo<'a> {
         reader: &mut dyn SectorSource,
         udf_fs: &udf::UdfFs,
         clip_id: &str,
-    ) -> Result<(Option<Extents>, bool, Option<u16>)> {
+    ) -> Result<Resolved> {
         let candidates = std::iter::once((&self.ssif, "SSIF/", "ssif"))
             .chain(CLIP_STREAM_EXTS.iter().map(|ext| (&self.stream, "", *ext)));
         // ABSENCE is the only benign failure — the fallback exists for it. DiscRead,
@@ -177,9 +187,9 @@ impl Disc {
         Self::parse_playlist_memo(reader, udf_fs, filename, data, &mut memo, &mut true)
     }
 
-    // As `parse_playlist`, with a caller-owned per-clip memo. Failures are never inserted,
-    // so a transient .clpi or extent error is retried by the next playlist. Clears `complete`
-    // when the playlist is unparseable, truncated or drops a clip; a sub-30s one is no loss.
+    // As `parse_playlist`, with a caller-owned per-clip memo: a failed clip read is tried
+    // `MAX_CLIP_TRIES` times a scan, then replayed. Clears `complete` when the playlist is
+    // unparseable, truncated or drops a clip; a sub-30s one is no loss.
     pub(super) fn parse_playlist_memo(
         reader: &mut dyn SectorSource,
         udf_fs: &udf::UdfFs,
@@ -263,15 +273,28 @@ impl Disc {
                 // Only the header is read (the packet count). A `.clpi` that cannot be
                 // read or parsed is NOT a benign miss: `duration_ticks` already claims
                 // the full runtime, so drop the title rather than ship it short.
-                let n = match udf_fs
-                    .read_file_prefix(reader, &clpi_path, clpi::HEADER_BYTES)
-                    .and_then(|head| clpi::packet_count(&head))
-                {
+                let known = memo.bad_pkts.get(&play_item.clip_id).copied();
+                let read = match known {
+                    Some((tries, code)) if tries >= MAX_CLIP_TRIES => Err(code),
+                    _ => match udf_fs
+                        .read_file_prefix(reader, &clpi_path, clpi::HEADER_BYTES)
+                        .and_then(|head| clpi::packet_count(&head))
+                    {
+                        Ok(n) => Ok(n),
+                        // A Stop or a dead bus, not a disc defect: classifying it as an
+                        // unresolvable clip would truncate the title list at success.
+                        Err(e) if fatal_read_of(reader, &e) => return Err(e),
+                        Err(e) => {
+                            let tries = known.map_or(0, |k| k.0) + 1;
+                            let failed = (tries, e.code());
+                            memo.bad_pkts.insert(play_item.clip_id.clone(), failed);
+                            Err(e.code())
+                        }
+                    },
+                };
+                let n = match read {
                     Ok(n) => n,
-                    // A Stop or a dead bus, not a disc defect: classifying it as an
-                    // unresolvable clip would truncate the title list at success.
-                    Err(e) if fatal_read_of(reader, &e) => return Err(e),
-                    Err(e) => {
+                    Err(code) => {
                         // The REAL code, not a fixed one: DiscRead, UdfNotFound and
                         // ClpiParse are different populations, and flattening them
                         // would send anyone triaging the first after the third.
@@ -279,7 +302,7 @@ impl Disc {
                             target: "freemkv::disc",
                             playlist = ?filename,
                             clip = ?play_item.clip_id,
-                            "E{}", e.code()
+                            "E{}", code
                         );
                         return Ok(None);
                     }
@@ -300,19 +323,26 @@ impl Disc {
                 // bytes are dropped downstream by PTS at the SeamPlan — see
                 // `SeamPlan::place` (src/mux/timeline.rs) `raw_ns >= in_ns && <= out_ns`.
                 let clpi_bytes = pkt_count as u64 * crate::consts::BD_SOURCE_PACKET_BYTES as u64;
-                // A clean resolution is memoized for every later playlist; a failed or
-                // fell-back one is retried (and logged) each time, as before the memo.
+                // A clean resolution is memoized; a failed or fell-back one is tried up to
+                // `MAX_CLIP_TRIES` times a scan, then replayed (and logged).
                 let (file_exts, from_ssif, unresolved) =
                     match memo.exts.get(play_item.clip_id.as_str()) {
                         Some((exts, ssif)) => (Some(std::sync::Arc::clone(exts)), *ssif, None),
-                        None => {
-                            let r = memo.resolve_extents(reader, udf_fs, &play_item.clip_id)?;
-                            if let (Some(exts), None) = (&r.0, r.2) {
-                                let hit = (std::sync::Arc::clone(exts), r.1);
-                                memo.exts.insert(play_item.clip_id.clone(), hit);
+                        None => match memo.bad_exts.get(play_item.clip_id.as_str()) {
+                            Some((tries, r)) if *tries >= MAX_CLIP_TRIES => r.clone(),
+                            known => {
+                                let tries = known.map_or(0, |k| k.0) + 1;
+                                let r = memo.resolve_extents(reader, udf_fs, &play_item.clip_id)?;
+                                if let (Some(exts), None) = (&r.0, r.2) {
+                                    let hit = (std::sync::Arc::clone(exts), r.1);
+                                    memo.exts.insert(play_item.clip_id.clone(), hit);
+                                } else {
+                                    let failed = (tries, r.clone());
+                                    memo.bad_exts.insert(play_item.clip_id.clone(), failed);
+                                }
+                                r
                             }
-                            r
-                        }
+                        },
                     };
                 // The .ssif interleaves the dependent view, so the CLPI count (base
                 // view only) under-sizes what the extents deliver.
