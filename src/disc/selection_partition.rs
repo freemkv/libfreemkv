@@ -247,14 +247,7 @@ fn partition(
             read.extend(sector_ranges(title));
         }
     }
-    read.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::new();
-    for (start, end) in read {
-        match merged.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => merged.push((start, end)),
-        }
-    }
+    let merged = crate::keys::evidence::joined_ranges(read, true);
     let blocked = (titles.iter().enumerate())
         .zip(&group_of)
         .filter(|(_, group)| group.is_none())

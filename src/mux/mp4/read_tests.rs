@@ -2422,9 +2422,9 @@ fn mvhd_timescale_version_1_reads_past_the_64_bit_times() {
     v1[0] = 1; // version 1
     v1[12..20].copy_from_slice(&0xDEAD_BEEF_CAFE_F00Du64.to_be_bytes()); // mod time
     v1[20..24].copy_from_slice(&90_000u32.to_be_bytes());
-    assert_eq!(mvhd_timescale(&v1), Some(90_000), "v1 timescale is at 20");
+    assert_eq!(header_timescale(&v1), Some(90_000), "v1 timescale is at 20");
     assert_eq!(
-        mvhd_timescale(&v1[..23]),
+        header_timescale(&v1[..23]),
         None,
         "a v1 mvhd too short to hold it yields nothing, not a partial read"
     );
@@ -2433,7 +2433,7 @@ fn mvhd_timescale_version_1_reads_past_the_64_bit_times() {
     v0[0] = 0;
     v0[4..12].copy_from_slice(&0xDEAD_BEEF_CAFE_F00Du64.to_be_bytes());
     v0[12..16].copy_from_slice(&600u32.to_be_bytes());
-    assert_eq!(mvhd_timescale(&v0), Some(600), "v0 timescale is at 12");
+    assert_eq!(header_timescale(&v0), Some(600), "v0 timescale is at 12");
 }
 
 // Only the leading empty edits and the FIRST media edit shape the offset, so

@@ -518,6 +518,16 @@ fn open_container(
     }
 }
 
+// The title `opts` asks for, the first by default, when the disc has it.
+fn title_index(disc: &crate::disc::Disc, opts: &InputOptions) -> io::Result<usize> {
+    let (index, count) = (opts.title_index.unwrap_or(0), disc.titles.len());
+    match count {
+        0 => Err(crate::error::Error::NoStreams.into()),
+        _ if index < count => Ok(index),
+        _ => Err(crate::error::Error::DiscTitleRange { index, count }.into()),
+    }
+}
+
 // Shared body of every IMAGE-level PES source (`iso://`/`dir://`) over the probe's reader
 // and layout (`open_source` scanned it, and judged a folder's AACS verdict from content).
 pub(crate) fn image_input_scanned<S>(
@@ -535,17 +545,7 @@ where
     // Pre-flight decrypt gate: fails fast on a scrambled-but-uncracked CSS disc or an
     // AACS disc with no key set (else muxes garbage). Per-title CSS is checked below.
     crate::keys::disc_gate(&disc, opts.raw).map_err(|e| -> io::Error { e.into() })?;
-    if disc.titles.is_empty() {
-        return Err(crate::error::Error::NoStreams.into());
-    }
-    let idx = opts.title_index.unwrap_or(0);
-    if idx >= disc.titles.len() {
-        return Err(crate::error::Error::DiscTitleRange {
-            index: idx,
-            count: disc.titles.len(),
-        }
-        .into());
-    }
+    let idx = title_index(&disc, opts)?;
     // Prune to selected audio/subtitle streams now, so the title clone and
     // `build_iso_pipeline` see the pruned list. Video always kept.
     opts.selection
@@ -587,17 +587,7 @@ fn keyed_image_input<S>(
 where
     S: SectorSource + Send + 'static,
 {
-    if disc.titles.is_empty() {
-        return Err(crate::error::Error::NoStreams.into());
-    }
-    let idx = opts.title_index.unwrap_or(0);
-    if idx >= disc.titles.len() {
-        return Err(crate::error::Error::DiscTitleRange {
-            index: idx,
-            count: disc.titles.len(),
-        }
-        .into());
-    }
+    let idx = title_index(&disc, opts)?;
     let scope = crate::keys::KeyScope::Titles(vec![idx]);
     crate::keys::check_decryptable(&disc, false, Some(set), &scope)
         .map_err(|e| -> io::Error { e.into() })?;

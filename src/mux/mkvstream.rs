@@ -419,10 +419,11 @@ impl crate::pes::PesSource for MkvStream {
     }
 
     fn track_timing(&self, track: usize) -> crate::pes::TrackTiming {
-        match &self.mode {
-            Mode::Read(rs) => rs.tracks.timings.get(track).copied().unwrap_or_default(),
-            _ => Default::default(),
-        }
+        let Mode::Read(rs) = &self.mode else {
+            return Default::default();
+        };
+        let row = rs.tracks.rows.get(track);
+        row.map(|t| t.timing).unwrap_or_default()
     }
 
     fn codec_private(&self, track: usize) -> Option<Vec<u8>> {

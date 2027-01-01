@@ -87,7 +87,7 @@ pub(crate) use truehd::correct_truehd_stream;
 #[cfg(test)]
 pub(crate) mod scan_order_tests;
 
-use crate::consts::{SECTOR_BYTES, SECTOR_BYTES_U64};
+use crate::consts::SECTOR_BYTES_U64;
 use crate::drive::Drive;
 use crate::error::{Error, Result};
 use crate::sector::SectorSource;
@@ -399,11 +399,6 @@ impl DiscId {
 }
 
 impl Disc {
-    /// Disc capacity in GiB (1024³ bytes), despite the name.
-    pub fn capacity_gb(&self) -> f64 {
-        self.capacity_sectors as f64 * SECTOR_BYTES as f64 / (1024.0 * 1024.0 * 1024.0)
-    }
-
     /// Scan a disc — parse filesystem, playlists, streams, and capture AACS
     /// inputs; the session must be open. Order: (1) DVD only: CSS bus-auth, (2) read
     /// capacity + UDF, (3) the AACS files (`Unit_Key_RO.inf`, content cert, MKB) with

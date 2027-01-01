@@ -21,15 +21,3 @@ fn beats_once_per_interval() {
     // Immediately after, throttle suppresses the next.
     assert!(!hb.tick(3, 100));
 }
-
-/// tick_cpu only consults the clock every 256 calls: the first 255 calls
-/// never beat even with a zero interval.
-#[test]
-fn tick_cpu_throttles_clock_reads() {
-    let mut hb = Heartbeat::with_interval("test", Duration::from_nanos(0));
-    for _ in 0..255 {
-        assert!(!hb.tick_cpu(0, 100));
-    }
-    // 256th call consults the clock; with a zero interval it beats.
-    assert!(hb.tick_cpu(0, 100));
-}

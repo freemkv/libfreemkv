@@ -89,29 +89,7 @@ pub(super) fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Re
 
         match id {
             ebml::INFO => {
-                // An unknown-size (u64::MAX) parent would drain children until
-                // an EOF read error instead of a clean MkvSourceInvalid; reject it for
-                // parity with the segment loop guard below.
-                if size == u64::MAX {
-                    return Err(crate::error::Error::MkvSourceInvalid.into());
-                }
-                let mut remaining = size;
-                while remaining > 0 {
-                    let (cid, cs, hlen) = ebml::read_element_header(r)?;
-                    // An inner child declaring EBML unknown size (cs == u64::MAX)
-                    // would overflow `hlen + cs` (debug panic) and is meaningless
-                    // for a sized parent — reject it.
-                    if cs == u64::MAX {
-                        return Err(crate::error::Error::MkvSourceInvalid.into());
-                    }
-                    // A child whose header+body exceeds bytes left in the parent is
-                    // malformed — reject rather than saturating `remaining` to 0
-                    // (mirrors the BLOCK_GROUP child-loop guard).
-                    let consumed = (hlen as u64).saturating_add(cs);
-                    if consumed > remaining {
-                        return Err(crate::error::Error::MkvSourceInvalid.into());
-                    }
-                    remaining -= consumed;
+                for_each_child(r, size, |r, cid, cs| {
                     match cid {
                         ebml::TIMESTAMP_SCALE => ts_scale = read_uint_or(r, cs, 1_000_000)?,
                         ebml::DURATION => duration_ticks = Some(read_float_bounded(r, cs)?),
@@ -123,82 +101,60 @@ pub(super) fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Re
                         }
                         ebml::MUXING_APP => muxing_app = read_header_text(r, cs)?,
                         ebml::WRITING_APP => writing_app = read_header_text(r, cs)?,
-                        _ => {
-                            skip_bytes(r, cs)?;
-                        }
+                        _ => skip_bytes(r, cs)?,
                     }
-                }
+                    Ok(())
+                })?;
                 got_info = true;
             }
             ebml::TRACKS => {
-                if size == u64::MAX {
-                    return Err(crate::error::Error::MkvSourceInvalid.into());
-                }
                 let earlier = probe_tracks.len();
-                let mut remaining = size;
-                while remaining > 0 {
-                    let (cid, cs, hlen) = ebml::read_element_header(r)?;
-                    if cs == u64::MAX {
+                for_each_child(r, size, |r, cid, cs| {
+                    if cid != ebml::TRACK_ENTRY {
+                        return skip_bytes(r, cs);
+                    }
+                    let mut t = parse_track(r, cs, &mut inflate_left)?;
+                    let number = t.row.num;
+                    // This crate's writer leaves out a count it does not know, so the
+                    // default of 1 is not meant. Info precedes Tracks in its files.
+                    if t.channels_unstated
+                        && muxing_app.as_deref().is_some_and(is_own_app)
+                        && let Some(crate::disc::Stream::Audio(a)) = &mut t.stream
+                        && a.codec != Codec::Lpcm
+                    {
+                        a.channels = AudioChannels::Unknown;
+                    }
+                    // Tracks may recur; its first copy is the one used (RFC 8794 11.1.17).
+                    if probe_tracks[..earlier].iter().any(|p| p.number == number) {
+                        return Ok(());
+                    }
+                    // TrackNumber is unique (RFC 9559 5.1.4.1.1); the count bounds allocation.
+                    if probe_tracks.len() >= MAX_TRACK_ENTRIES
+                        || probe_tracks.iter().any(|p| p.number == number)
+                    {
                         return Err(crate::error::Error::MkvSourceInvalid.into());
                     }
-                    // Reject a child that overruns the TRACKS body rather than
-                    // saturating `remaining` to 0 (same guard as BLOCK_GROUP).
-                    let consumed = (hlen as u64).saturating_add(cs);
-                    if consumed > remaining {
-                        return Err(crate::error::Error::MkvSourceInvalid.into());
+                    probe_tracks.push(t.probe);
+                    // A track of a type not carried is remembered; its blocks are no loss.
+                    if let Some(s) = t.stream {
+                        // Record the TrackNumber alongside the stream it maps
+                        // to, in the SAME order, so block routing never has to
+                        // guess that TrackNumbers are 1..=N.
+                        streams.push(s);
+                        declared.push(t.declared);
+                        tracks.rows.push(t.row);
+                    } else if !t.undecodable {
+                        tracks.ignored.push(number);
                     }
-                    remaining -= consumed;
-                    if cid == ebml::TRACK_ENTRY {
-                        let mut t = parse_track(r, cs, &mut inflate_left)?;
-                        // This crate's writer leaves out a count it does not know, so the
-                        // default of 1 is not meant. Info precedes Tracks in its files.
-                        if t.channels_unstated
-                            && muxing_app.as_deref().is_some_and(is_own_app)
-                            && let Some(crate::disc::Stream::Audio(a)) = &mut t.stream
-                            && a.codec != Codec::Lpcm
-                        {
-                            a.channels = AudioChannels::Unknown;
-                        }
-                        // Tracks may recur; its first copy is the one used (RFC 8794 11.1.17).
-                        if probe_tracks[..earlier].iter().any(|p| p.number == t.number) {
-                            continue;
-                        }
-                        // TrackNumber is unique (RFC 9559 5.1.4.1.1); the count bounds allocation.
-                        if probe_tracks.len() >= MAX_TRACK_ENTRIES
-                            || probe_tracks.iter().any(|p| p.number == t.number)
-                        {
+                    if let Some(cp) = t.codec_private {
+                        codec_private_bytes = codec_private_bytes.saturating_add(cp.len());
+                        if codec_private_bytes > MAX_CODEC_PRIVATE_TOTAL {
                             return Err(crate::error::Error::MkvSourceInvalid.into());
                         }
-                        probe_tracks.push(t.probe);
-                        // A track of a type not carried is remembered; its blocks are no loss.
-                        if let Some(s) = t.stream {
-                            // Record the TrackNumber alongside the stream it maps
-                            // to, in the SAME order, so block routing never has to
-                            // guess that TrackNumbers are 1..=N.
-                            streams.push(s);
-                            declared.push(t.declared);
-                            tracks.push(
-                                t.number,
-                                t.default_duration_ns,
-                                t.timing,
-                                t.pcm,
-                                t.pcm_infer,
-                                t.decode,
-                            );
-                        } else if !t.undecodable {
-                            tracks.ignored.push(t.number);
-                        }
-                        if let Some(cp) = t.codec_private {
-                            codec_private_bytes = codec_private_bytes.saturating_add(cp.len());
-                            if codec_private_bytes > MAX_CODEC_PRIVATE_TOTAL {
-                                return Err(crate::error::Error::MkvSourceInvalid.into());
-                            }
-                            codec_privates.push((t.number, cp));
-                        }
-                    } else {
-                        skip_bytes(r, cs)?;
+                        codec_privates.push((number, cp));
                     }
-                }
+                    Ok(())
+                })?;
                 got_tracks = true;
             }
             ebml::CHAPTERS if want_chapters && size != u64::MAX => {

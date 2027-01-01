@@ -113,6 +113,11 @@ fn pieces_index_helpers_match_the_linear_forms() {
             c.free(s, s + n),
             crate::whole_disc::subtract_ranges(&[(s, n)], &claimed)
         );
+        // Both walk by bisection: the sectors themselves settle it.
+        let held = |l: &u32| claimed.iter().any(|r| r.0 <= *l && *l < r.1);
+        let free: Vec<u32> = (s..s + n).filter(|l| !held(l)).collect();
+        let got = c.free(s, s + n).into_iter().flat_map(|(a, b)| a..b);
+        assert_eq!(got.collect::<Vec<_>>(), free);
         let mut new = rand_ranges(&mut state, 5, 400);
         new.retain(|&(s, e)| e > s);
         let mut naive = claimed.clone();

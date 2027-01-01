@@ -13,11 +13,7 @@ fn note_hidden_streams(udf_fs: &udf::UdfFs, scan: &mut StreamScan) {
     let hidden = crate::whole_disc::hidden_streams(udf_fs)
         .filter(|_| udf_fs.find_dir("/BDMV").is_some() || udf_fs.find_dir("/HVDVD_TS").is_none());
     if let Some(sector) = hidden {
-        let cut = Error::DiscRead {
-            sector: sector.into(),
-            status: None,
-            sense: None,
-        };
+        let cut = Error::unread(sector);
         let lost = crate::sector::bus_removal::UnmappedStreamFile::new;
         scan.unmapped.push(lost("/BDMV/STREAM".into(), 0, &cut));
     }

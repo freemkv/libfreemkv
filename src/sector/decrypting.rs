@@ -809,15 +809,11 @@ fn shows_hd(inner: &mut impl SectorSource, cap: u32, halt: &crate::Halt) -> Resu
     let mut lba = super::stage::HEAD_SECTORS;
     while lba < end {
         halt.check()?;
-        match read_head_at(inner, lba, end) {
-            Ok(head) => {
-                let mut packs = head.chunks(crate::consts::SECTOR_BYTES);
-                if packs.any(crate::aacs::hddvd::has_cpi) {
-                    return Ok(true);
-                }
-            }
-            Err(e) if crate::keys::evidence::fatal_read_of(&*inner, &e) => return Err(e),
-            Err(_) => {}
+        let head = read_head_at(inner, lba, end);
+        let head = crate::keys::evidence::survivable(head, &*inner)?.unwrap_or_default();
+        let mut packs = head.chunks(crate::consts::SECTOR_BYTES);
+        if packs.any(crate::aacs::hddvd::has_cpi) {
+            return Ok(true);
         }
         lba += super::stage::HEAD_SECTORS;
     }

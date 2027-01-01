@@ -225,43 +225,6 @@ fn inquiry_rejects_a_short_reply_and_parses_a_full_one() {
     assert_eq!(r.firmware, "1.03");
 }
 
-// Feature 010Ch is an 8-byte header plus a 20-byte descriptor (Additional
-// Length 10h): the allocation length must cover all 28 bytes.
-#[test]
-fn get_config_010c_returns_the_whole_descriptor() {
-    struct Fw(Vec<u8>);
-    impl ScsiTransport for Fw {
-        fn execute(
-            &mut self,
-            cdb: &[u8],
-            _dir: DataDirection,
-            data: &mut [u8],
-            _timeout_ms: u32,
-        ) -> Result<ScsiResult> {
-            let alloc = usize::from(u16::from_be_bytes([cdb[7], cdb[8]]));
-            let mut reply = vec![0, 0, 0, 24, 0, 0, 0, 0, 0x01, 0x0C, 0x00, 0x10];
-            reply.extend_from_slice(b"202101311259\0\0\0\0");
-            let n = reply.len().min(alloc).min(data.len());
-            data[..n].copy_from_slice(&reply[..n]);
-            self.0 = cdb.to_vec();
-            Ok(ScsiResult {
-                status: 0,
-                bytes_transferred: n,
-                sense: [0u8; 32],
-            })
-        }
-    }
-    let mut t = Fw(Vec::new());
-    let v = get_config_010c(&mut t).unwrap();
-    assert_eq!(v.len(), 28, "header + full 010Ch descriptor");
-    assert_eq!(&v[12..24], b"202101311259", "date through the minute");
-    // MMC-6 §6.6: RT=10b (one feature), Starting Feature 010Ch, Allocation Length 28.
-    assert_eq!(
-        t.0,
-        [SCSI_GET_CONFIGURATION, 0x02, 0x01, 0x0C, 0, 0, 0, 0, 28, 0]
-    );
-}
-
 // #75: a 06/28 (medium may have changed) re-polled away is still reported, so a poll
 // loop sees a disc swapped between two polls; other attentions are not a change.
 #[test]

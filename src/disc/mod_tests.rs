@@ -2501,39 +2501,6 @@ fn video_only_title_is_probable_video() {
 }
 
 #[test]
-fn disc_capacity_gb() {
-    // Single-layer BD-25: ~12,219,392 sectors
-    let disc = Disc {
-        volume_id: String::new(),
-        meta_title: None,
-        format: DiscFormat::BluRay,
-        capacity_sectors: 12_219_392,
-        capacity_bytes: 12_219_392u64 * 2048,
-        layers: 1,
-        titles: Vec::new(),
-        region: DiscRegion::Free,
-        aacs: None,
-        css: None,
-        encrypted: false,
-        aacs_error: None,
-        css_error: None,
-        layer_map: None,
-        content_format: ContentFormat::BdTs,
-    };
-    let gb = disc.capacity_gb();
-    // 12,219,392 * 2048 / 1073741824 = ~23.3 GB
-    assert!((gb - 23.3).abs() < 0.1, "expected ~23.3 GB, got {}", gb);
-
-    // Zero sectors
-    let disc_zero = Disc {
-        capacity_sectors: 0,
-        capacity_bytes: 0,
-        ..disc
-    };
-    assert_eq!(disc_zero.capacity_gb(), 0.0);
-}
-
-#[test]
 fn image_read_sectors_rejects_zero_capacity() {
     // A non-zero capacity passes through unchanged — the imaging read
     // domain is the disc's sector count.
@@ -3604,7 +3571,7 @@ fn correct_truehd_channels(reader: &mut dyn SectorSource, title: &mut DiscTitle)
     if n == 0 {
         return;
     }
-    let mut buf = vec![0u8; n as usize * SECTOR_BYTES];
+    let mut buf = vec![0u8; n as usize * crate::consts::SECTOR_BYTES];
     // Anchor the AACS unit-alignment gate to the title's start before probing;
     // otherwise DecryptingSectorSource's absolute `start_lba % 3` gate trips
     // DecryptFailed and TrueHD channels never get corrected. No-op for CSS/unencrypted.

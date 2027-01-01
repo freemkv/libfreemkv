@@ -12,7 +12,7 @@ use crate::disc::{ContentFormat, Disc, DiscFormat, Extent, ScanReads};
 use crate::error::{Error, Result};
 use crate::sector::SectorSource;
 use crate::sector::decrypting::HdExtent;
-use crate::whole_disc::{UNIT, UnitSpan, probe_units, unit_head};
+use crate::whole_disc::{UNIT, UnitSpan, probe_units, subtract_ranges, unit_head};
 use std::collections::BTreeMap;
 
 /// The identity a ring is bound to: [`KeyRing::is_for`](super::KeyRing::is_for) compares
@@ -345,16 +345,22 @@ pub(super) fn buffered_filesystem<S: SectorSource + ?Sized>(
     crate::udf::read_filesystem_buffered(reader, capacity)
 }
 
-pub(crate) fn sorted_ranges(mut v: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+// `v`, `[start, end)` ranges, sorted; overlapping and touching ones joined.
+pub(crate) fn sorted_ranges(v: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    joined_ranges(v, true)
+}
+
+// As [`sorted_ranges`]; ranges that only touch are joined when `touching`.
+pub(crate) fn joined_ranges<T: Copy + Ord>(mut v: Vec<(T, T)>, touching: bool) -> Vec<(T, T)> {
     v.sort_unstable();
-    let mut out: Vec<(u32, u32)> = Vec::with_capacity(v.len());
-    for (s, e) in v {
-        match out.last_mut() {
-            Some(last) if s <= last.1 => last.1 = last.1.max(e),
-            _ => out.push((s, e)),
+    v.dedup_by(|next, held| {
+        let joined = next.0 < held.1 || (touching && next.0 == held.1);
+        if joined {
+            held.1 = held.1.max(next.1);
         }
-    }
-    out
+        joined
+    });
+    v
 }
 
 // The pieces of `sel`: each content file the scope touches (on its own unit grid, KS-1),
@@ -520,18 +526,7 @@ impl Claimed {
         let held = self.0.range(..end).rev().map(|(&s, &e)| (s, e));
         let mut held: Vec<(u32, u32)> = held.take_while(|&(_, e)| e > start).collect();
         held.reverse();
-        let mut out = Vec::new();
-        let mut pos = start;
-        for (s, e) in held {
-            if s > pos {
-                out.push((pos, s));
-            }
-            pos = pos.max(e);
-        }
-        if pos < end {
-            out.push((pos, end));
-        }
-        out
+        subtract_ranges(&[(start, end - start)], &held)
     }
 
     // Hold `start..end` too, joined with the ranges it touches.
@@ -565,31 +560,18 @@ impl TitleRangeIndex {
         for &(t, s, e) in title_ranges {
             by_title.entry(t).or_default().push((s, e));
         }
-        for ranges in by_title.values_mut() {
-            ranges.sort_unstable();
-            // Ranges that only touch stay apart: an empty query between them meets neither.
-            ranges.dedup_by(|next, held| {
-                let joined = next.0 < held.1;
-                if joined {
-                    held.1 = held.1.max(next.1);
-                }
-                joined
-            });
-        }
+        // Ranges that only touch stay apart: an empty query between them meets neither.
+        let joined = by_title
+            .into_iter()
+            .map(|(t, r)| (t, joined_ranges(r, false)));
         TitleRangeIndex {
-            titles: by_title.into_iter().collect(),
+            titles: joined.collect(),
         }
     }
 
     // Ascending titles with an extent overlapping any of `query` (half-open).
     fn touching(&self, query: &[(u32, u32)]) -> Vec<usize> {
-        let meets = |r: &[(u32, u32)], &(a, b): &(u32, u32)| {
-            let i = r.partition_point(|x| {
-                super::step();
-                x.1 <= a
-            });
-            r.get(i).is_some_and(|x| x.0 < b)
-        };
+        let meets = |r: &[(u32, u32)], &(a, b): &(u32, u32)| super::overlaps(r, a, b);
         let hit = self
             .titles
             .iter()
@@ -743,11 +725,9 @@ pub(crate) fn probe_lbas(p: &Piece, segments: &[(u32, u32)]) -> (u64, Vec<u32>) 
 
 pub(crate) fn read_unit(reader: &mut dyn SectorSource, lba: u32) -> Result<Option<Vec<u8>>> {
     let mut buf = vec![0u8; crate::aacs::content::ALIGNED_UNIT_LEN];
-    match reader.read_sectors(lba, UNIT as u16, &mut buf, false) {
-        Ok(n) if n == buf.len() => Ok(Some(buf)),
-        Err(e) if fatal_read_of(reader, &e) => Err(e),
-        _ => Ok(None),
-    }
+    let read = reader.read_sectors(lba, UNIT as u16, &mut buf, false);
+    let whole = survivable(read, reader)? == Some(buf.len());
+    Ok(whole.then_some(buf))
 }
 
 /// Whether `e`, from a read of `reader`, ends an acquisition or a scan instead of costing only
@@ -757,6 +737,15 @@ pub(crate) fn read_unit(reader: &mut dyn SectorSource, lba: u32) -> Result<Optio
 /// A scan's reader has told a sector that hangs the drive from a dead bus before this sees it.
 pub(crate) fn fatal_read_of(reader: &dyn SectorSource, e: &Error) -> bool {
     fatal_read(e) || (matches!(e, Error::IoError { .. }) && reader.capacity_sectors() == 0)
+}
+
+/// What a read of `reader` gave, `None` where it failed for its own sectors only. `Err` when it
+/// ends the scan ([`fatal_read_of`]).
+pub(crate) fn survivable<T>(read: Result<T>, reader: &dyn SectorSource) -> Result<Option<T>> {
+    match read {
+        Err(e) if fatal_read_of(reader, &e) => Err(e),
+        read => Ok(read.ok()),
+    }
 }
 
 /// `Err` when `e`, from a read beside the one that gave the data at `lba`, ends that read: a

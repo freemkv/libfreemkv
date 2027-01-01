@@ -11,8 +11,9 @@ mod stop_tests;
 use crate::error::{Error, Result};
 use crate::halt::{Halt, Liveness};
 use crate::identity::DriveId;
-use crate::scsi::{SCSI_TEST_UNIT_READY, ScsiTransport};
+use crate::scsi::{DataDirection, SCSI_TEST_UNIT_READY, ScsiResult, ScsiTransport};
 use crate::sector::SectorSource;
+use crate::sector::bus_removal::{BusGate, BusMap, BusStage};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,17 +23,7 @@ pub(crate) use allow::CleanupCtx;
 /// The SCSI status and sense behind `e`. Status 0 means the error carries no SCSI context; an
 /// I/O error or a missing device counts as a transport failure (`FFh`), never as a bad sector.
 pub fn extract_scsi_context(e: &Error) -> (u8, Option<crate::scsi::ScsiSense>) {
-    match e {
-        Error::ScsiError { status, sense, .. } => (*status, *sense),
-        Error::DiscRead { status, sense, .. } => (status.unwrap_or(0), *sense),
-        // A failed `ioctl(SG_IO)` or vanished device is a dead-bus fault, not a
-        // recoverable bad sector — map to SCSI_STATUS_TRANSPORT_FAILURE so sweep /
-        // patch / fill_extents abort the pass instead of zero-filling a wedged device.
-        Error::IoError { .. } | Error::DeviceNotFound { .. } => {
-            (crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE, None)
-        }
-        _ => (0, None),
-    }
+    (e.scsi_status().unwrap_or(0), e.scsi_sense().copied())
 }
 
 // The system refused the command; the drive never saw it.
@@ -68,7 +59,6 @@ const SPIN_DOWN_IDLE_SECS: u64 = 5;
 /// Settle time after spin-up in [`Drive::spin_cycle`] before the caller reads
 /// again, so the first post-cycle read doesn't hit a transient NOT_READY.
 const SPIN_UP_SETTLE_SECS: u64 = 10;
-const SCSI_PREVENT_ALLOW_MEDIUM_REMOVAL: u8 = allow::PREVENT_ALLOW;
 const SCSI_GET_EVENT_STATUS: u8 = 0x4A;
 const SCSI_MODE_SENSE: u8 = 0x5A;
 const SCSI_MODE_SELECT: u8 = 0x55;
@@ -142,11 +132,11 @@ pub struct Drive {
     /// Defaults to [`BusStage::Passthrough`](crate::sector::bus_removal::BusStage)
     /// (firmware/vendor unlock de-busses at the drive, or the disc carries no bus
     /// encryption).
-    bus_stage: crate::sector::bus_removal::BusStage,
+    bus_stage: BusStage,
     /// Stream-file bus map gating the host-key de-bus per AACS aligned unit — clear
     /// UDF/nav sectors and CPI=0 units are left untouched. `None` = de-bus every read
     /// sector (a content-only reader). Ignored entirely under `BusStage::Passthrough`.
-    bus_gate: Option<crate::sector::bus_removal::BusGate>,
+    bus_gate: Option<BusGate>,
     /// Linux only: handle on the drive's block device (`/dev/sr*`), a second try for sectors
     /// that SCSI READ could not get, through `sr_mod`: it has recovered about half of the bad
     /// sectors one `SG_IO` READ missed. `None` while it cannot be opened; then the READ's error
@@ -168,8 +158,8 @@ pub struct Drive {
 
 /// A Drive's bus stage and the map that gates it.
 pub(crate) type BusWiring = (
-    crate::sector::bus_removal::BusStage,
-    Option<crate::sector::bus_removal::BusGate>,
+    BusStage,
+    Option<BusGate>,
     u32,                            // `power_events` when they were taken off
     Option<crate::scsi::ScsiSense>, // a changed disc not told yet
 );
@@ -323,7 +313,7 @@ impl Drive {
             untold_change: None,
             disc_read: false,
             transport_faults: 0,
-            bus_stage: crate::sector::bus_removal::BusStage::Passthrough,
+            bus_stage: BusStage::Passthrough,
             bus_gate: None,
             #[cfg(target_os = "linux")]
             block_dev_fd: None,
@@ -346,20 +336,18 @@ impl Drive {
     /// the unlock/handshake result. `AacsHostKey(rdk)` de-busses each content
     /// read in software; `Passthrough` (a firmware/vendor unlock, or a non-bus
     /// disc) is a no-op. Every reader above the drive inherits the result.
-    pub fn set_bus_stage(&mut self, stage: crate::sector::bus_removal::BusStage) {
+    pub fn set_bus_stage(&mut self, stage: BusStage) {
         self.bus_stage = stage;
         // The drive was away after the handshake this key is from.
-        let events_since = self.power_events != self.session_events;
-        if events_since && self.setup == Setup::InPlace && self.has_session() {
-            self.setup = Setup::Doubtful;
+        if self.power_events != self.session_events && self.has_session() {
+            self.doubt_setup();
         }
     }
 
     /// Take the bus stage and map off: metadata is never bus-encrypted, and the wired ones may
     /// be another disc's.
     pub(crate) fn take_bus_stage(&mut self) -> BusWiring {
-        let passthrough = crate::sector::bus_removal::BusStage::Passthrough;
-        let stage = std::mem::replace(&mut self.bus_stage, passthrough);
+        let stage = std::mem::replace(&mut self.bus_stage, BusStage::Passthrough);
         let untold = self.untold_change.take();
         (stage, self.bus_gate.take(), self.power_events, untold)
     }
@@ -369,8 +357,8 @@ impl Drive {
         self.set_bus_stage(stage);
         self.bus_gate = gate;
         // The drive was away, or lost power, while they were off.
-        if self.power_events != events && self.has_session() && self.setup == Setup::InPlace {
-            self.setup = Setup::Doubtful;
+        if self.power_events != events && self.has_session() {
+            self.doubt_setup();
         }
         self.untold_change = self.untold_change.or(untold);
     }
@@ -401,34 +389,41 @@ impl Drive {
     }
 
     fn has_session(&self) -> bool {
-        matches!(
-            self.bus_stage,
-            crate::sector::bus_removal::BusStage::AacsHostKey(_)
-        )
+        matches!(self.bus_stage, BusStage::AacsHostKey(_))
+    }
+
+    // The drive was away or lost its power: an unlock or a session there may be gone.
+    fn doubt_setup(&mut self) {
+        if self.counts_on_setup() && self.setup == Setup::InPlace {
+            self.setup = Setup::Doubtful;
+        }
+    }
+
+    // No unlock is in force, nor anything it gave.
+    fn forget_unlock(&mut self) {
+        self.unlocked_by = None;
+        self.css_unlocked = false;
+        self.oem_vid = None;
     }
 
     // The unlock and the session are void: whatever comes next is set up from nothing.
     fn forget_setup(&mut self) {
-        self.unlocked_by = None;
-        self.css_unlocked = false;
-        self.oem_vid = None;
-        self.bus_stage = crate::sector::bus_removal::BusStage::Passthrough;
+        self.forget_unlock();
+        self.bus_stage = BusStage::Passthrough;
         self.bus_gate = None;
         self.setup = Setup::InPlace;
     }
 
     /// Gate host-key de-bussing with the disc's stream-file bus map (built by
     /// [`crate::disc::Disc::scan`]); unset means every read sector is content.
-    pub fn set_bus_map(&mut self, map: Arc<crate::sector::bus_removal::BusMap>) {
-        self.bus_gate = Some(crate::sector::bus_removal::BusGate::new(map));
+    pub fn set_bus_map(&mut self, map: Arc<BusMap>) {
+        self.bus_gate = Some(BusGate::new(map));
     }
 
     /// [`set_bus_map`](Self::set_bus_map) over plain ranges, each treated as
     /// one unit-aligned stream file.
     pub fn set_bus_content_ranges(&mut self, ranges: Arc<[(u32, u32)]>) {
-        self.set_bus_map(Arc::new(crate::sector::bus_removal::BusMap::from_ranges(
-            &ranges,
-        )));
+        self.set_bus_map(Arc::new(BusMap::from_ranges(&ranges)));
     }
 
     /// The SOLE application of AACS bus decryption in the read path: under a
@@ -437,7 +432,7 @@ impl Drive {
     /// `read`/`read_fua` used by internal callers stay bus-encrypted while
     /// `SectorSource` readers above see plaintext content.
     fn remove_bus_encryption(&mut self, lba: u32, data: &mut [u8]) -> Result<()> {
-        let crate::sector::bus_removal::BusStage::AacsHostKey(rdk) = self.bus_stage.clone() else {
+        let BusStage::AacsHostKey(rdk) = self.bus_stage.clone() else {
             return Ok(());
         };
         let mut gate = self.bus_gate.take();
@@ -611,10 +606,10 @@ impl Drive {
     pub(crate) fn exec(
         &mut self,
         cdb: &[u8],
-        dir: crate::scsi::DataDirection,
+        dir: DataDirection,
         buf: &mut [u8],
         timeout_ms: u32,
-    ) -> Result<crate::scsi::ScsiResult> {
+    ) -> Result<ScsiResult> {
         crate::halt::diag::assert_may_block("Drive::exec", Duration::MAX);
         let token = self.slot.token().cloned();
         match &token {
@@ -721,8 +716,8 @@ impl Drive {
     // Send a command again past the unit attentions that answer it in place of its result.
     fn past_attentions(
         &mut self,
-        mut send: impl FnMut(&mut Self) -> Result<crate::scsi::ScsiResult>,
-    ) -> Result<crate::scsi::ScsiResult> {
+        mut send: impl FnMut(&mut Self) -> Result<ScsiResult>,
+    ) -> Result<ScsiResult> {
         let mut attentions = 0;
         loop {
             match send(self) {
@@ -739,8 +734,16 @@ impl Drive {
     }
 
     // The answer of a command whose error is not passed on.
-    fn answered(&mut self, r: Result<crate::scsi::ScsiResult>) -> Option<crate::scsi::ScsiResult> {
+    fn answered(&mut self, r: Result<ScsiResult>) -> Option<ScsiResult> {
         r.inspect_err(|e| self.keep_change_once_read(e)).ok()
+    }
+
+    // What a command reads into `buf`, past the unit attentions that answer it in place of that.
+    fn data_in(&mut self, cdb: &[u8], mut buf: Vec<u8>) -> Option<Vec<u8>> {
+        let dir = DataDirection::FromDevice;
+        let r = self.past_attentions(|d| d.exec(cdb, dir, &mut buf, 5_000));
+        buf.truncate(self.answered(r)?.bytes_transferred);
+        (!buf.is_empty()).then_some(buf)
     }
 
     // The PER bit as the drive has it now; `None` without a readable error-recovery page.
@@ -755,15 +758,25 @@ impl Drive {
         Some(sense[at] & ERP_FLAG_PER != 0)
     }
 
+    // A command that moves no data.
+    fn command(&mut self, cdb: &[u8], timeout_ms: u32) -> Result<ScsiResult> {
+        self.exec(cdb, DataDirection::None, &mut [], timeout_ms)
+    }
+
+    fn test_unit_ready(&mut self) -> Result<ScsiResult> {
+        let tur = [SCSI_TEST_UNIT_READY, 0, 0, 0, 0, 0];
+        self.command(&tur, crate::scsi::TUR_TIMEOUT_MS)
+    }
+
     /// A CDB inside a critical section entered before any cancel (§2.4 row 4): not
     /// checked against the token.
     pub(crate) fn exec_uncancellable(
         &mut self,
         cdb: &[u8],
-        dir: crate::scsi::DataDirection,
+        dir: DataDirection,
         buf: &mut [u8],
         timeout_ms: u32,
-    ) -> Result<crate::scsi::ScsiResult> {
+    ) -> Result<ScsiResult> {
         crate::halt::diag::assert_may_block("Drive::exec_uncancellable", Duration::MAX);
         self.dispatch(cdb, dir, buf, timeout_ms, None)
     }
@@ -774,11 +787,11 @@ impl Drive {
     pub(crate) fn exec_cleanup(
         &mut self,
         cdb: &[u8],
-        dir: crate::scsi::DataDirection,
+        dir: DataDirection,
         buf: &mut [u8],
         timeout_ms: u32,
         ctx: CleanupCtx,
-    ) -> Result<crate::scsi::ScsiResult> {
+    ) -> Result<ScsiResult> {
         crate::halt::diag::assert_may_block("Drive::exec_cleanup", Duration::MAX);
         let allowed = allow::allowed_after_cancel(cdb, self.ledger(), ctx);
         if self.is_halted() && !allowed {
@@ -797,11 +810,11 @@ impl Drive {
     fn dispatch(
         &mut self,
         cdb: &[u8],
-        dir: crate::scsi::DataDirection,
+        dir: DataDirection,
         buf: &mut [u8],
         timeout_ms: u32,
         token: Option<&Halt>,
-    ) -> Result<crate::scsi::ScsiResult> {
+    ) -> Result<ScsiResult> {
         let busy = self.progress.as_ref().map(Liveness::busy);
         let mut dispatched = false;
         let r = (|| {
@@ -823,9 +836,7 @@ impl Drive {
                 // number.
                 #[cfg(target_os = "linux")]
                 self.drop_block_fd();
-                if self.counts_on_setup() && self.setup == Setup::InPlace {
-                    self.setup = Setup::Doubtful;
-                }
+                self.doubt_setup();
                 if self.setup != Setup::InPlace && is_read_class(cdb) {
                     return Err(e);
                 }
@@ -850,9 +861,7 @@ impl Drive {
         }
         if dispatched && r.as_ref().is_err_and(crate::scsi::reports_power_on) {
             self.power_events += 1;
-            if self.counts_on_setup() && self.setup == Setup::InPlace {
-                self.setup = Setup::Doubtful;
-            }
+            self.doubt_setup();
         }
         if dispatched && r.as_ref().is_err_and(crate::scsi::reports_reset) && !self.reset_logged {
             self.reset_logged = true;
@@ -988,8 +997,6 @@ impl Drive {
     }
 
     pub(crate) fn wait_ready_with(&mut self, timing: WaitReadyTiming) -> Result<()> {
-        // SS-4 TEST UNIT READY: "provides a means to check if the logical unit is ready".
-        let tur = [SCSI_TEST_UNIT_READY, 0x00, 0x00, 0x00, 0x00, 0x00];
         let t0 = std::time::Instant::now();
         tracing::info!(target: "freemkv::drive", phase = "wait_ready", "begin");
         let mut hb = crate::progress::Heartbeat::new("wait_ready");
@@ -1010,13 +1017,8 @@ impl Drive {
         loop {
             attempt += 1;
             hb.tick(t0.elapsed().as_secs(), timing.window.as_secs());
-            let mut buf = [0u8; 0];
-            match self.exec(
-                &tur,
-                crate::scsi::DataDirection::None,
-                &mut buf,
-                crate::scsi::TUR_TIMEOUT_MS,
-            ) {
+            // SS-4 TEST UNIT READY: "provides a means to check if the logical unit is ready".
+            match self.test_unit_ready() {
                 Ok(_) => {
                     tracing::info!(
                         target: "freemkv::drive",
@@ -1133,12 +1135,7 @@ impl Drive {
             0x00,
         ];
         let mut buf = [0u8; 8];
-        let reply = self.exec(
-            &cdb,
-            crate::scsi::DataDirection::FromDevice,
-            &mut buf,
-            5_000,
-        );
+        let reply = self.exec(&cdb, DataDirection::FromDevice, &mut buf, 5_000);
 
         // MMC-6 §6.7: byte 5 is Media Status only when the Event Header (NEA flag +
         // Notification Class) announces a Media Event Descriptor. Otherwise decoding
@@ -1210,37 +1207,20 @@ impl Drive {
 
     // `drive_status` without a media event: the sense of TEST UNIT READY tells.
     fn status_by_test_unit_ready(&mut self) -> DriveStatus {
-        let tur = [SCSI_TEST_UNIT_READY, 0x00, 0x00, 0x00, 0x00, 0x00];
-        let mut attentions = 0;
-        loop {
-            let dir = crate::scsi::DataDirection::None;
-            let e = match self.exec(&tur, dir, &mut [], crate::scsi::TUR_TIMEOUT_MS) {
-                Ok(_) => return DriveStatus::DiscPresent,
-                Err(e) => e,
-            };
-            self.keep_change_once_read(&e);
-            let Some(sense) = e.scsi_sense() else {
-                return DriveStatus::Unknown;
-            };
-            if sense.is_unit_attention() {
-                if attentions < crate::scsi::MAX_ATTENTION_RETRIES {
-                    attentions += 1;
-                    continue;
-                }
-                return DriveStatus::NotReady;
-            }
-            if !sense.is_not_ready() {
-                return DriveStatus::Unknown;
-            }
+        let Err(e) = self.past_attentions(Self::test_unit_ready) else {
+            return DriveStatus::DiscPresent;
+        };
+        self.keep_change_once_read(&e);
+        match e.scsi_sense() {
+            Some(s) if s.is_unit_attention() => DriveStatus::NotReady,
             // SS-3 "2 3A 02": MEDIUM NOT PRESENT - TRAY OPEN.
-            if (sense.asc, sense.ascq) == (0x3A, 0x02) {
-                return DriveStatus::TrayOpen;
-            }
-            return match crate::scsi::not_ready_presence(sense.asc, sense.ascq) {
+            Some(s) if s.is_not_ready() && (s.asc, s.ascq) == (0x3A, 0x02) => DriveStatus::TrayOpen,
+            Some(s) if s.is_not_ready() => match crate::scsi::not_ready_presence(s.asc, s.ascq) {
                 crate::scsi::DiscPresence::Absent => DriveStatus::NoDisc,
                 crate::scsi::DiscPresence::Present => DriveStatus::DiscPresent,
                 crate::scsi::DiscPresence::Settling => DriveStatus::NotReady,
-            };
+            },
+            _ => DriveStatus::Unknown,
         }
     }
 
@@ -1277,7 +1257,7 @@ impl Drive {
         let (mut faulted, mut attentions) = (false, 0);
         loop {
             let mut buf = [0u8; 8];
-            let dir = crate::scsi::DataDirection::FromDevice;
+            let dir = DataDirection::FromDevice;
             let e = match self.exec(&cdb, dir, &mut buf, 5_000) {
                 Ok(r) => {
                     let profile = u16::from_be_bytes([buf[6], buf[7]]);
@@ -1389,8 +1369,7 @@ impl Drive {
                 Ok(())
             }
             Err(freemkv_unlock::UnlockError::Transport) => {
-                self.unlocked_by = None;
-                self.css_unlocked = false;
+                self.forget_unlock();
                 // The faulting command and its real error were logged by the unlock adapter.
                 tracing::warn!(
                     target: "freemkv::drive",
@@ -1464,20 +1443,16 @@ impl Drive {
                 }
                 return r;
             }
-            self.unlocked_by = None;
-            self.css_unlocked = false;
-            self.oem_vid = None;
+            self.forget_unlock();
             unlocked_now = false;
         }
         if r.is_ok() && self.setup != Setup::InPlace {
             // It was away meanwhile. An unlock this run made is new; an older one, or an AACS
             // session, is gone.
             if !unlocked_now {
-                self.unlocked_by = None;
-                self.css_unlocked = false;
-                self.oem_vid = None;
+                self.forget_unlock();
             }
-            self.bus_stage = crate::sector::bus_removal::BusStage::Passthrough;
+            self.bus_stage = BusStage::Passthrough;
             self.bus_gate = None;
             self.setup = Setup::InPlace;
         }
@@ -1495,8 +1470,7 @@ impl Drive {
     // The unlock of this run did not happen: one of an earlier run no longer counts. A drive an
     // unlocker claims by identity then runs in stock mode, and the log says so.
     fn note_not_unlocked(&mut self, error: Option<&freemkv_unlock::UnlockError>) {
-        self.unlocked_by = None;
-        self.css_unlocked = false;
+        self.forget_unlock();
         if let Some(unlocker) = self.claimed_by() {
             tracing::warn!(
                 target: "freemkv::drive",
@@ -1545,7 +1519,7 @@ impl Drive {
             0x00,
         ];
         let mut buf = vec![0u8; 256];
-        let dir = crate::scsi::DataDirection::FromDevice;
+        let dir = DataDirection::FromDevice;
         let r = self.exec(&cdb, dir, &mut buf, 5_000);
         let r = self.answered(r)?;
         crate::scsi::gc_feature_descriptor(&buf, r.bytes_transferred, feature_code)
@@ -1568,16 +1542,7 @@ impl Drive {
             0x08,
             0x00,
         ];
-        let mut buf = vec![0u8; 8];
-        let dir = crate::scsi::DataDirection::FromDevice;
-        let r = self.past_attentions(|d| d.exec(&cdb, dir, &mut buf, 5_000));
-        let r = self.answered(r)?;
-        let end = r.bytes_transferred.min(buf.len());
-        if end > 0 {
-            Some(buf[..end].to_vec())
-        } else {
-            None
-        }
+        self.data_in(&cdb, vec![0u8; 8])
     }
 
     /// Read MODE SENSE page data.
@@ -1594,16 +1559,7 @@ impl Drive {
             0xFC,
             0x00,
         ];
-        let mut buf = vec![0u8; 252];
-        let dir = crate::scsi::DataDirection::FromDevice;
-        let r = self.past_attentions(|d| d.exec(&cdb, dir, &mut buf, 5_000));
-        let r = self.answered(r)?;
-        let end = r.bytes_transferred.min(buf.len());
-        if end > 0 {
-            Some(buf[..end].to_vec())
-        } else {
-            None
-        }
+        self.data_in(&cdb, vec![0u8; 252])
     }
 
     /// Ask the drive to REPORT recovered/marginal reads instead of silently
@@ -1645,7 +1601,7 @@ impl Drive {
             0x00,
         ];
         let mut buf = payload;
-        match self.exec(&cdb, crate::scsi::DataDirection::ToDevice, &mut buf, 5_000) {
+        match self.exec(&cdb, DataDirection::ToDevice, &mut buf, 5_000) {
             Ok(_) => {
                 tracing::info!(target: "freemkv::drive", phase = "error_recovery", "recovered-error reporting enabled (PER=1) — marginal reads will surface instead of committing silently");
                 Some(was_on)
@@ -1661,28 +1617,7 @@ impl Drive {
     /// Read vendor-specific READ BUFFER data.
     pub fn read_buffer(&mut self, mode: u8, buffer_id: u8, length: u16) -> Option<Vec<u8>> {
         let cdb = crate::scsi::build_read_buffer(mode, buffer_id, 0, length as u32);
-        let mut buf = vec![0u8; length as usize];
-        let dir = crate::scsi::DataDirection::FromDevice;
-        let r = self.past_attentions(|d| d.exec(&cdb, dir, &mut buf, 5_000));
-        let r = self.answered(r)?;
-        let end = r.bytes_transferred.min(buf.len());
-        if end > 0 {
-            Some(buf[..end].to_vec())
-        } else {
-            None
-        }
-    }
-
-    /// Whether an unlocker unlocked this drive at `init()`.
-    #[deprecated(note = "use unlocked_by().is_some()")]
-    pub fn is_ready(&self) -> bool {
-        self.unlocked_by.is_some()
-    }
-
-    /// Whether an unlocker claims this drive by identity.
-    #[deprecated(note = "use claimed_by().is_some()")]
-    pub fn has_unlocker(&self) -> bool {
-        self.claimed_by().is_some()
+        self.data_in(&cdb, vec![0u8; length as usize])
     }
 
     /// Whether an unlocker claims this drive by identity.
@@ -1754,21 +1689,13 @@ impl Drive {
         // `count * 2048`, and without this an undersized buffer PANICKED out of the
         // public `read`/`read_fua` instead of returning `Err(DiscRead)` like the single-chunk path.
         if buf.len() < count as usize * 2048 {
-            return Err(Error::DiscRead {
-                sector: lba as u64,
-                status: None,
-                sense: None,
-            });
+            return Err(Error::unread(lba));
         }
         // The whole range must be addressable: READ(10) carries a 32-bit LBA, so a
         // request crossing `u32::MAX` has no valid CDB. `lba + done` was unchecked —
         // a debug panic, or in release a wrap to a low LBA read and returned as requested.
         if lba.checked_add(count.saturating_sub(1)).is_none() {
-            return Err(Error::DiscRead {
-                sector: lba as u64,
-                status: None,
-                sense: None,
-            });
+            return Err(Error::unread(lba));
         }
         let mut done: u32 = 0;
         let mut total: usize = 0;
@@ -1830,12 +1757,7 @@ impl Drive {
             cdb[1] = 0;
         }
 
-        match self.exec(
-            &cdb,
-            crate::scsi::DataDirection::FromDevice,
-            buf,
-            timeout_ms,
-        ) {
+        match self.exec(&cdb, DataDirection::FromDevice, buf, timeout_ms) {
             Ok(result) if result.bytes_transferred == count as usize * 2048 => {
                 Ok(result.bytes_transferred)
             }
@@ -1852,21 +1774,13 @@ impl Drive {
                     code = crate::error::E_DISC_READ,
                     "READ(10) returned GOOD status with a residual underrun; refusing the short transfer"
                 );
-                Err(Error::DiscRead {
-                    sector: lba as u64,
-                    status: None,
-                    sense: None,
-                })
+                Err(Error::unread(lba))
             }
             Err(Error::Halted) => Err(Error::Halted),
             // No sector failed, so this must not pass for a bad one, which readers may blank.
             Err(e) if is_refused(&e) => {
                 tracing::warn!(target: "freemkv::drive", lba, count, error = %e, "the system refused the READ");
-                Err(Error::ScsiError {
-                    opcode: crate::scsi::SCSI_READ_10,
-                    status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
-                    sense: None,
-                })
+                Err(Error::transport(crate::scsi::SCSI_READ_10))
             }
             Err(e) => {
                 let (status, sense) = extract_scsi_context(&e);
@@ -1949,12 +1863,7 @@ impl Drive {
             0x00,
         ];
         let mut buf = [0u8; 8];
-        let result = self.exec(
-            &cdb,
-            crate::scsi::DataDirection::FromDevice,
-            &mut buf,
-            5_000,
-        )?;
+        let result = self.exec(&cdb, DataDirection::FromDevice, &mut buf, 5_000)?;
         decode_read_capacity(&buf, result.bytes_transferred)
     }
 
@@ -1966,7 +1875,7 @@ impl Drive {
     pub fn set_speed(&mut self, speed_kbs: u16) {
         // SET STREAMING first: DVD and BD drives honour it where they ignore SET CD SPEED.
         let (cdb, mut desc) = crate::scsi::build_set_streaming(speed_kbs);
-        let dir = crate::scsi::DataDirection::ToDevice;
+        let dir = DataDirection::ToDevice;
         let mut sent = self.scsi_execute(&cdb, dir, &mut desc, 5_000);
         // A changed disc answered in place of the command: send it again. Not after a power-on
         // report: `init` starts over on that one.
@@ -1988,9 +1897,7 @@ impl Drive {
             }
         }
         let cdb = crate::scsi::build_set_cd_speed(speed_kbs);
-        let mut dummy = [0u8; 0];
-        if let Err(e) = self.scsi_execute(&cdb, crate::scsi::DataDirection::None, &mut dummy, 5_000)
-        {
+        if let Err(e) = self.command(&cdb, 5_000) {
             if matches!(e, Error::Halted) {
                 return;
             }
@@ -2005,7 +1912,7 @@ impl Drive {
     pub fn read_speed_kbs(&mut self) -> Option<u32> {
         let cdb = crate::scsi::build_get_performance();
         let mut buf = [0u8; 24];
-        let dir = crate::scsi::DataDirection::FromDevice;
+        let dir = DataDirection::FromDevice;
         let r = self.scsi_execute(&cdb, dir, &mut buf, 5_000);
         self.answered(r)?;
         crate::scsi::parse_get_performance(&buf)
@@ -2033,23 +1940,13 @@ impl Drive {
     /// sends nothing and leaves the tray unlocked. A changed disc reported here is given by the
     /// next read.
     pub fn lock_tray(&mut self) {
-        // SS-5 MMC-6 Table 329: Persistent 0, Prevent 1 = "Prevent State shall be set (Locked)".
-        let prevent = [
-            SCSI_PREVENT_ALLOW_MEDIUM_REMOVAL,
-            0x00,
-            0x00,
-            0x00,
-            0x01,
-            0x00,
-        ];
-        let mut buf = [0u8; 0];
         // Pre-check: a stopped op must not lock a tray it will never unlock.
         if self.is_halted() {
             return;
         }
+        // SS-5 MMC-6 Table 329: Persistent 0, Prevent 1 = "Prevent State shall be set (Locked)".
         let r = self.past_attentions(|d| {
-            let dir = crate::scsi::DataDirection::None;
-            let r = d.exec(&prevent, dir, &mut buf, 5_000);
+            let r = d.command(&allow::PREVENT_CDB, 5_000);
             if let Err(e) = &r {
                 d.keep_change(e);
             }
@@ -2067,18 +1964,9 @@ impl Drive {
     /// still sent after a Stop (§2.4), and Drop sends it again if the drive refused it.
     pub fn unlock_tray(&mut self) {
         // SS-5 MMC-6 Table 329: Persistent 0, Prevent 0 = "Prevent State shall be cleared (Unlocked)".
-        let allow = [
-            SCSI_PREVENT_ALLOW_MEDIUM_REMOVAL,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-        ];
-        let mut buf = [0u8; 0];
+        let dir = DataDirection::None;
         let r = self.past_attentions(|d| {
-            let dir = crate::scsi::DataDirection::None;
-            d.exec_cleanup(&allow, dir, &mut buf, 5_000, CleanupCtx::Plain)
+            d.exec_cleanup(&allow::ALLOW_CDB, dir, &mut [], 5_000, CleanupCtx::Plain)
         });
         // Best-effort (the tray-unlock is advisory), but a failure is worth a warn!
         // rather than a silent `let _`: a stuck PREVENT lock is a real symptom the
@@ -2101,13 +1989,8 @@ impl Drive {
     pub fn eject(&mut self) -> Result<()> {
         self.unlock_tray();
         // SS-6 MMC-6 Table 633: LoEj 1, Start 0 = "Eject the disc if permitted".
-        let eject_cdb = allow::EJECT_CDB;
-        let mut buf = [0u8; 0];
-        self.past_attentions(|d| {
-            let dir = crate::scsi::DataDirection::None;
-            d.exec(&eject_cdb, dir, &mut buf, 30_000)
-        })?;
-        Ok(())
+        self.past_attentions(|d| d.command(&allow::EJECT_CDB, 30_000))
+            .map(drop)
     }
 
     /// `DiscSession::finish(Finish::Eject)` (§2.4 row 2): the ALLOW, whoever locked the tray,
@@ -2116,13 +1999,9 @@ impl Drive {
     pub(crate) fn finish_eject(&mut self) -> Result<()> {
         self.unlock_tray();
         // SS-6 MMC-6 Table 633: LoEj 1, Start 0 = "Eject the disc if permitted".
-        let eject_cdb = allow::EJECT_CDB;
-        let mut buf = [0u8; 0];
-        self.past_attentions(|d| {
-            let dir = crate::scsi::DataDirection::None;
-            d.exec_cleanup(&eject_cdb, dir, &mut buf, 30_000, CleanupCtx::FinishEject)
-        })?;
-        Ok(())
+        let (dir, ctx) = (DataDirection::None, CleanupCtx::FinishEject);
+        self.past_attentions(|d| d.exec_cleanup(&allow::EJECT_CDB, dir, &mut [], 30_000, ctx))
+            .map(drop)
     }
 
     // START STOP UNIT with START=1, LoEj=0 (never ejects). Halted and a transport failure
@@ -2130,8 +2009,7 @@ impl Drive {
     fn start_unit(&mut self) -> Result<()> {
         // SS-6 MMC-6 Table 633: LoEj 0, Start 1 = "Start the disc and make ready for access".
         let start = [SCSI_START_STOP_UNIT, 0, 0, 0, 0x01, 0];
-        let mut buf = [0u8; 0];
-        match self.exec(&start, crate::scsi::DataDirection::None, &mut buf, 30_000) {
+        match self.command(&start, 30_000) {
             Err(e) if matches!(e, Error::Halted) || e.is_scsi_transport_failure() => Err(e),
             Err(e) => {
                 self.keep_change_once_read(&e);
@@ -2153,13 +2031,12 @@ impl Drive {
     pub fn spin_cycle(&mut self) -> Result<()> {
         let stop = [SCSI_START_STOP_UNIT, 0, 0, 0, 0x00, 0]; // START=0, LOEJ=0 → spin down
         let start = [SCSI_START_STOP_UNIT, 0, 0, 0, 0x01, 0]; // START=1, LOEJ=0 → spin up
-        let mut buf = [0u8; 0];
         // `exec` + `pause`, not blind `thread::sleep`: this ~15 s wait runs from the
         // recovery path, exactly when Stop is likely pressed. A half-finished spin
         // cycle is fine — the next command spins the drive back up.
-        self.exec(&stop, crate::scsi::DataDirection::None, &mut buf, 30_000)?;
+        self.command(&stop, 30_000)?;
         self.pause(Duration::from_secs(SPIN_DOWN_IDLE_SECS))?;
-        self.exec(&start, crate::scsi::DataDirection::None, &mut buf, 30_000)?;
+        self.command(&start, 30_000)?;
         self.pause(Duration::from_secs(SPIN_UP_SETTLE_SECS))?;
         Ok(())
     }
@@ -2167,10 +2044,10 @@ impl Drive {
     pub fn scsi_execute(
         &mut self,
         cdb: &[u8],
-        direction: crate::scsi::DataDirection,
+        direction: DataDirection,
         buf: &mut [u8],
         timeout_ms: u32,
-    ) -> Result<crate::scsi::ScsiResult> {
+    ) -> Result<ScsiResult> {
         self.exec(cdb, direction, buf, timeout_ms)
     }
 }
@@ -2304,7 +2181,7 @@ impl SectorSource for Drive {
     // Only a host-key stage leaves sectors bus-encrypted; firmware de-busses at the drive.
     fn unmapped_stream_files(&self) -> &[crate::sector::bus_removal::UnmappedStreamFile] {
         match (&self.bus_stage, &self.bus_gate) {
-            (crate::sector::bus_removal::BusStage::AacsHostKey(_), Some(g)) => g.map().unmapped(),
+            (BusStage::AacsHostKey(_), Some(g)) => g.map().unmapped(),
             _ => &[],
         }
     }

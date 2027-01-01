@@ -9,6 +9,7 @@
 //! private stream 1 (AC3, DTS, LPCM, subtitles via sub-stream ID)
 
 use super::codec::startcode::find_start_code;
+use crate::bytes::{be16_at, be32_at};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -368,7 +369,7 @@ impl VobuNav {
 fn pci_times(payload: &[u8]) -> Option<(i64, i64)> {
     // Substream 0x00, then PCI_GI: LBN (4), category (2), reserved (2), UOP control (4),
     // start time (4), end time (4).
-    let word = |o: usize| Some(u32::from_be_bytes(payload.get(o..o + 4)?.try_into().ok()?) as i64);
+    let word = |o| be32_at(payload, o).map(i64::from);
     let (start, end) = (word(13)?, word(17)?);
     (end > start).then_some((start, end))
 }
@@ -415,15 +416,11 @@ fn parse_dsi(payload: &[u8]) -> Option<Dsi> {
     if payload.first() != Some(&0x01) || payload.len() < 29 {
         return None;
     }
-    let word = |at: usize| {
-        Some(u32::from_be_bytes(
-            payload.get(at..at + 4)?.try_into().ok()?,
-        ))
-    };
+    let word = |at| be32_at(payload, at);
     // SML_PBI follows at 33: category (2), unit end (4), next unit start (4).
     let unit = || {
         Some(Unit {
-            category: u16::from_be_bytes(payload.get(33..35)?.try_into().ok()?),
+            category: be16_at(payload, 33)?,
             ilvu_ea: word(35)?,
             next_ilvu_sa: word(39)?,
         })
