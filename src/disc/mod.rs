@@ -59,8 +59,8 @@ pub struct Disc {
     pub capacity_sectors: u32,
     /// Disc capacity in bytes
     pub capacity_bytes: u64,
-    /// Number of layers (1 = single, 2 = dual): the drive's count when `layer_map` is
-    /// set, else estimated from capacity ([`DiscFormat::layers`])
+    /// Number of layers (1-4; 3 on a BD-100 or triple-layer HD DVD): the drive's count when
+    /// `layer_map` is set, else estimated from capacity ([`DiscFormat::layers`])
     pub layers: u8,
     /// Drive-reported layer layout (READ DISC STRUCTURE 00h); None for image input or
     /// when the drive did not answer
@@ -2084,9 +2084,9 @@ impl AacsState {
     }
 }
 
-// Redacting `Debug`: `AacsState` is public via `Disc.aacs` and carries VUK /
-// unit keys / bus key / volume id / raw .inf + MKB. Print only non-secret shape;
-// redact every key/secret field. Guarded by `aacs_state_and_key_debug_are_redacted`.
+// Redacting `Debug`: `AacsState` is public via `Disc.aacs` and carries the Volume ID and the
+// raw key-input files. The Volume ID prints as redacted, the files by length only. Guarded by
+// `aacs_state_debug_is_redacted`.
 impl std::fmt::Debug for AacsState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AacsState")
@@ -2167,13 +2167,15 @@ pub struct DiscId {
     pub volume_id: String,
     /// Disc title from META/DL/bdmt_eng.xml (e.g. "Sample Film")
     pub meta_title: Option<String>,
-    /// Disc format (BD, UHD, DVD) — UHD vs BD requires full scan to confirm
+    /// Disc format, from the file tree and the AACS MKB. A Blu-ray tree with no readable MKB
+    /// reads as [`DiscFormat::BluRay`]: only a full scan, which sees the titles, can tell a UHD
+    /// one
     pub format: DiscFormat,
     /// Disc capacity in sectors
     pub capacity_sectors: u32,
     /// Whether AACS directory exists (disc is likely encrypted)
     pub encrypted: bool,
-    /// Number of layers
+    /// Number of layers (1-3), estimated from capacity ([`DiscFormat::layers`])
     pub layers: u8,
 }
 
@@ -2281,9 +2283,9 @@ impl Disc {
         udf_fs: &udf::UdfFs,
     ) -> Result<(Option<String>, DiscFormat, bool)> {
         let meta_title = Self::read_meta_title(reader, udf_fs);
-        // Authoritative here — the same MKB-driven detector the full scan uses
-        // (no titles needed: BD/UHD/FMTS come from the MKB generation). It no
-        // longer defaults to BluRay or defers UHD/FMTS to the full scan.
+        // The full scan's detector, with no titles to go by: the MKB decides BD, UHD or FMTS,
+        // and a BD tree with no readable MKB is BluRay here even when the full scan finds UHD
+        // titles.
         let format = Self::detect_disc_format(reader, udf_fs, &[])?;
         let encrypted = aacs_dir_present(udf_fs)
             && (format != DiscFormat::HdDvd
@@ -3187,12 +3189,12 @@ impl Disc {
 
     // ── Internal helpers ────────────────────────────────────────────────────
 
-    /// Total ordering used to sort `Disc::titles` so `titles[0]` is the canonical main feature.
-    /// Sort priority: (1) real titles (`size_bytes <= capacity_bytes`, skipped when capacity is
-    /// UNKNOWN i.e. 0) before virtual "play-all" composites; (2) among real titles, LARGEST
-    /// physical size first; (3) tiebreak on longer duration. Not a plain duration sort: a
-    /// branching UHD's play-all can report an inflated duration/size exceeding the disc's
-    /// physical capacity. These are the [`Self::canonical_title_order`] sort keys.
+    /// The physical order of titles, highest priority first, as diagnostic tokens: titles that
+    /// fit the disc (skipped at capacity 0, unknown) before virtual play-alls, then larger size,
+    /// longer duration, richer audio, more video streams, more subtitles, lower playlist id.
+    /// The base of [`Self::main_feature_order`], which puts [`Self::MAIN_FEATURE_ORDER_KEYS`]
+    /// above it and gives `Disc::titles` its final order. Not a plain duration sort: a branching
+    /// disc's play-all can report more than the disc holds.
     pub const CANONICAL_TITLE_ORDER_KEYS: &'static [&'static str] = &[
         "fits-disc",
         "largest-size",
@@ -3382,9 +3384,9 @@ impl Disc {
     }
 
     /// Pairwise order over titles for MAIN-FEATURE selection, given each title's
-    /// precomputed [`TitleRank`]: authoring-designated feature first, then a
-    /// standalone title ahead of any composite that wraps it, then plausible
-    /// video ahead of none, then the physical [`Self::canonical_title_order`]
+    /// precomputed [`TitleRank`]: the disc's own nav pick first, then the
+    /// authoring-designated feature, then a standalone title ahead of any composite that wraps
+    /// it, then plausible video ahead of none, then the physical [`Self::canonical_title_order`]
     /// keys. [`Self::sort_titles_by_main_feature`] drives it so `titles[0]` is
     /// the selected main feature.
     pub fn main_feature_order(

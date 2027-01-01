@@ -112,8 +112,10 @@ impl<S: SectorSource> SectorSource for Masked<S> {
 }
 
 /// Plan the decrypted-name rename (root `AACS` → `SCAA`) of the ISO at `path`, reading
-/// `unreadable` `(start, count)` ranges as errors. `None` when there is nothing to rename:
-/// no `AACS` folder, or already renamed. Never writes.
+/// `unreadable` `(start, count)` ranges as errors. `None` when the main copy has nothing to
+/// rename: no `AACS` folder, or already renamed. That includes a rename cut short before the
+/// mirror was written: no plan repairs it, and [`check_image_names`] reports it as
+/// `Kept { Unexpected }`. Never writes.
 pub fn plan_image_names(path: &Path, unreadable: &[(u32, u32)]) -> Result<Option<ImageNames>> {
     let mut src = Masked::new(FileSectorSource::open(path)?, unreadable);
     let plan = match crate::udf::read_name_patches(&mut src, DECRYPTED_NAME_RULES)? {
@@ -147,8 +149,9 @@ pub fn plan_image_names(path: &Path, unreadable: &[(u32, u32)]) -> Result<Option
 /// Whether the ISO at `path` has renamed its root `AACS` folder: `SCAA` and no `AACS` is
 /// `Renamed`, a listed `AACS` is `Kept`, neither is `None` (no AACS folder). An unmountable
 /// image is `Kept { Damaged }` only for an `aacs` disc.
-/// `Renamed` needs a readable metadata mirror to agree with main, and reports
-/// `mirror_sectors_restored: 0`; the writer knows its own count.
+/// `Renamed` goes by the main copy. A readable mirror directory sector must agree with it; an
+/// unreadable or blank one has no say, but an unreadable mirror File Entry is
+/// `Kept { Damaged }`. Reports `mirror_sectors_restored: 0`; the writer knows its own count.
 pub fn check_image_names(
     path: &Path,
     unreadable: &[(u32, u32)],
