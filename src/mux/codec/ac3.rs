@@ -78,6 +78,8 @@ fn syncframe_size(d: &[u8], bsid: u8) -> usize {
 // Hard cap on the carry-over buffer: one worst-case straddling frame set (72 × 8192-byte
 // syncframes, Annex E) plus slack.
 const MAX_AC3_BUF: usize = 1024 * 1024;
+// Access units one call may return, as for TrueHD. In a full buffer that allows 256 bytes each.
+const MAX_UNITS_PER_CALL: usize = 65_536;
 
 pub struct Ac3Parser {
     /// Leftover bytes from previous PES (incomplete frame at end), each still
@@ -329,6 +331,20 @@ impl Ac3Parser {
         let mut ext_ahead = false;
 
         while pos < data.len() {
+            if frames.len() >= MAX_UNITS_PER_CALL {
+                // The open unit goes with the rest.
+                let (from, pts) = pending
+                    .take()
+                    .map_or((pos, frame_pts_ns), |au| (au.start, au.pts_ns));
+                let bytes = data.len() - from;
+                tracing::warn!(target: "mux", bytes, "ac3: too many access units in one packet; the rest of it is discarded");
+                self.tally
+                    .record_collateral_drop(pts, 0, bytes, "unit-limit");
+                self.behind_gap = true;
+                frame_pts_ns = pts;
+                (pos, unit_end, skipped) = (data.len(), data.len(), 0);
+                break;
+            }
             let Some(offset) = find_ac3_sync(&data[pos..]) else {
                 // Every byte but the last is proved sync-free (a syncword is two bytes and the
                 // second may still arrive).
