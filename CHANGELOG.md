@@ -649,6 +649,12 @@
 - DVD folders: a VOB part cut by 32 sectors or fewer no longer shifts the next part, and a part of which nothing can be read is an error instead of a guess.
 - Blu-ray main title: menu programs that check which playlist just played, or compare the language the other way round, are followed correctly.
 - Folder copies: a file whose source fails midway no longer leaves its `.partial` behind.
+- Blu-ray: the disc title is found when its file states it as `title`, or with another or no namespace prefix. The volume name was shown instead.
+- Labels (Deluxe): a stream list stored out of order is read in its own order.
+- Labels (Pixelogic): the feature's stream list is found in a project file with very many strings. No labels, or those of a menu list, were used.
+- Labels (Warner CTRM): a stream type the parser does not know is named in the log.
+- Main feature: when a jar's own playlist manifest cannot be read, the feature is no longer guessed from the menu's code.
+- Clip audit: files that a damaged folder list may hide are no longer reported as missing.
 
 ## [1.8.15] — 2026-12-30
 
