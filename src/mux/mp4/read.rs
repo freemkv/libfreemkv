@@ -146,7 +146,9 @@ impl<R: Read + Seek> Mp4Reader<R> {
 
             let StsdInfo {
                 codec,
+                width,
                 height,
+                pasp,
                 config,
                 cicp,
                 dolby_vision,
@@ -175,7 +177,12 @@ impl<R: Read + Seek> Mp4Reader<R> {
                     color_space: cicp.map_or(crate::disc::ColorSpace::Unknown, |c| {
                         color_space_from_primaries(c.primaries)
                     }),
-                    display_aspect: None,
+                    display_aspect: display_aspect(
+                        (width, height),
+                        pasp,
+                        find_box(trak, b"tkhd").and_then(tkhd_size),
+                        Resolution::from_height(height as u32),
+                    ),
                     // An unreadable video track is never the primary one.
                     secondary: matches!(codec, Codec::Unknown(_)),
                     label: Default::default(),
@@ -533,6 +540,15 @@ impl<R: Read + Seek + Send> PesSource for Mp4Reader<R> {
 
 // ── box tree navigation ──────────────────────────────────────────────────────
 
+// A file that ends inside a box header is malformed; any other read error is reported as is.
+fn header_err(e: io::Error) -> io::Error {
+    if e.kind() == io::ErrorKind::UnexpectedEof {
+        crate::error::Error::Mp4Invalid.into()
+    } else {
+        e
+    }
+}
+
 /// Read top-level boxes until `moov`, returning its payload (after the header).
 /// Skips over `ftyp`/`mdat`/etc. via seek; samples are read later by offset.
 fn read_moov<R: Read + Seek>(file: &mut R) -> io::Result<Vec<u8>> {
@@ -541,9 +557,7 @@ fn read_moov<R: Read + Seek>(file: &mut R) -> io::Result<Vec<u8>> {
     loop {
         let pos = file.stream_position()?;
         let mut hdr = [0u8; 8];
-        if file.read_exact(&mut hdr).is_err() {
-            return Err(crate::error::Error::Mp4Invalid.into());
-        }
+        file.read_exact(&mut hdr).map_err(header_err)?;
         let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
         let btype = [hdr[4], hdr[5], hdr[6], hdr[7]];
         // Total box size INCLUDING the header. `size==1` → 64-bit largesize in the
@@ -551,9 +565,7 @@ fn read_moov<R: Read + Seek>(file: &mut R) -> io::Result<Vec<u8>> {
         let box_size: u64 = match size32 {
             1 => {
                 let mut ext = [0u8; 8];
-                if file.read_exact(&mut ext).is_err() {
-                    return Err(crate::error::Error::Mp4Invalid.into());
-                }
+                file.read_exact(&mut ext).map_err(header_err)?;
                 u64::from_be_bytes(ext)
             }
             0 => file_end.saturating_sub(pos),
@@ -831,10 +843,51 @@ fn hdlr_type(b: &[u8]) -> Option<[u8; 4]> {
     (b.len() >= 12).then(|| [b[8], b[9], b[10], b[11]])
 }
 
+// tkhd display size (16.16 fixed point), both non-zero.
+fn tkhd_size(b: &[u8]) -> Option<(u32, u32)> {
+    let at = if *b.first()? == 1 { 88 } else { 76 };
+    if b.len() < at + 8 {
+        return None;
+    }
+    let (w, h) = (be32(b, at) >> 16, be32(b, at + 4) >> 16);
+    (w != 0 && h != 0).then_some((w, h))
+}
+
+// Display shape as a reduced `(w, h)` when it differs from the writer's pixel grid for
+// `res`: from `pasp`, else `tkhd`, else the coded size.
+fn display_aspect(
+    (width, height): (u16, u16),
+    pasp: Option<(u32, u32)>,
+    tkhd: Option<(u32, u32)>,
+    res: Resolution,
+) -> Option<(u32, u32)> {
+    let (w, h) = match (pasp, tkhd) {
+        (Some((hs, vs)), _) => (
+            u64::from(width) * u64::from(hs),
+            u64::from(height) * u64::from(vs),
+        ),
+        (None, Some((w, h))) => (u64::from(w), u64::from(h)),
+        (None, None) => (u64::from(width), u64::from(height)),
+    };
+    // No coded size means no shape to report.
+    if width == 0 || height == 0 || w == 0 || h == 0 {
+        return None;
+    }
+    let (bw, bh) = res.pixels()?;
+    if u128::from(w) * u128::from(bh) == u128::from(bw) * u128::from(h) {
+        return None;
+    }
+    let g = super::gcd(w, h);
+    Some((u32::try_from(w / g).ok()?, u32::try_from(h / g).ok()?))
+}
+
 /// Decoded first sample entry of an `stsd` box.
 struct StsdInfo {
     codec: Codec,
+    width: u16,
     height: u16,
+    /// Video `pasp` (hSpacing, vSpacing), both non-zero.
+    pasp: Option<(u32, u32)>,
     config: Option<Vec<u8>>,
     /// Video `colr`/`nclx` colour tags, when present.
     cicp: Option<MeasuredCicp>,
@@ -856,7 +909,9 @@ impl StsdInfo {
     fn unknown() -> Self {
         Self {
             codec: Codec::Unknown(0),
+            width: 0,
             height: 0,
+            pasp: None,
             config: None,
             cicp: None,
             dolby_vision: false,
@@ -903,6 +958,7 @@ fn parse_stsd(b: &[u8]) -> Option<StsdInfo> {
         if body.len() < 78 {
             return None;
         }
+        let width = be16(body, 24);
         let height = be16(body, 26);
         let children = &body[78..];
         let config = find_box(children, b"hvcC")
@@ -910,7 +966,12 @@ fn parse_stsd(b: &[u8]) -> Option<StsdInfo> {
             .map(|c| c.to_vec());
         Some(StsdInfo {
             codec,
+            width,
             height,
+            pasp: find_box(children, b"pasp")
+                .filter(|p| p.len() >= 8)
+                .map(|p| (be32(p, 0), be32(p, 4)))
+                .filter(|&(h, v)| h != 0 && v != 0),
             config,
             cicp: find_box(children, b"colr").and_then(parse_colr_nclx),
             dolby_vision: find_box(children, b"dvcC").is_some()
@@ -948,10 +1009,15 @@ fn parse_stsd(b: &[u8]) -> Option<StsdInfo> {
         let esds = (codec == Codec::Aac)
             .then(|| find_box(&body[children..], b"esds").and_then(parse_esds))
             .flatten();
-        // mp4a also carries MPEG-1/2 audio (objectTypeIndication 0x6B / 0x69).
+        // objectTypeIndication per the MP4RA registry; 0x00/0xFF state nothing, so mp4a's
+        // usual AAC.
         let (codec, config) = match esds {
             Some((0x69 | 0x6B, _)) => (Codec::Mp3, None),
-            Some((_, asc)) => (codec, asc),
+            Some((0xA5, _)) => (Codec::Ac3, None),
+            Some((0xA6, _)) => (Codec::Ac3Plus, None),
+            Some((0xA9..=0xAC, _)) => (Codec::Dts, None),
+            Some((0x40 | 0x66..=0x68 | 0x00 | 0xFF, asc)) => (codec, asc),
+            Some(_) => (Codec::Unknown(0), None),
             None => (codec, None),
         };
         // ETSI TS 102 366 F.3/F.5: the entry's ChannelCount is ignored for AC-3/E-AC-3;
@@ -959,6 +1025,13 @@ fn parse_stsd(b: &[u8]) -> Option<StsdInfo> {
         let channels = match codec {
             Codec::Ac3 => find_box(&body[children..], b"dac3").and_then(ac3_channels),
             Codec::Ac3Plus => find_box(&body[children..], b"dec3").and_then(ec3_channels),
+            // A mono ASC may be parametric stereo (14496-3 1.6.6), so the entry's count stands.
+            Codec::Aac => config
+                .as_deref()
+                .filter(|c| c.first().is_some_and(|b| b >> 3 != 29))
+                .and_then(super::audio::aac_config)
+                .map(|(c, _)| c)
+                .filter(|&c| c != 1),
             _ => None,
         }
         .unwrap_or(channels);
@@ -977,14 +1050,17 @@ fn parse_stsd(b: &[u8]) -> Option<StsdInfo> {
         };
         Some(StsdInfo {
             codec,
+            width: 0,
             height: 0,
+            pasp: None,
             config,
             cicp: None,
             dolby_vision: false,
             channels,
             sample_rate,
             dts_max_rate,
-            dts_hd: (codec == Codec::Dts).then_some(matches!(&fourcc, b"dtsh" | b"dtsl")),
+            dts_hd: (codec == Codec::Dts && &fourcc != b"mp4a")
+                .then_some(matches!(&fourcc, b"dtsh" | b"dtsl")),
         })
     }
 }

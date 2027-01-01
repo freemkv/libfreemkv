@@ -49,6 +49,11 @@ fn round_up_grain(x: u64) -> u64 {
     x.div_ceil(RESERVE_GRAIN).saturating_mul(RESERVE_GRAIN)
 }
 
+// Greatest common divisor, for reducing picture shapes. `gcd(0, 0)` is 0.
+fn gcd(a: u64, b: u64) -> u64 {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
 // Whether leftover reserved-hole slack can be closed: 0 needs no `free` box, 8+ bytes holds one
 // (8-byte box header). 1-7 bytes fits no box, so finish() falls back to moov-at-end.
 fn faststart_fits(gap: u64) -> bool {
