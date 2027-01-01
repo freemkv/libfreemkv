@@ -578,12 +578,12 @@ const ALLOW_BASELINE: &[(&str, &str, usize)] = &[
     ),
     (
         "src/labels/class_reader.rs",
-        r#"expect(dead_code,reason="parsedinfullperJVMS4.1;labelparsersreadthepoolandmethods")"#,
+        r#"expect(dead_code,reason="walkedinfullperJVMS4.1;labelparsersreadthepoolandmethods")"#,
         1,
     ),
     (
         "src/labels/class_reader.rs",
-        r#"expect(dead_code,reason="parsedinfullperJVMS4.5/4.6")"#,
+        r#"expect(dead_code,reason="walkedinfullperJVMS4.5/4.6;oftheattributesonly`Code`iskept")"#,
         1,
     ),
     (
