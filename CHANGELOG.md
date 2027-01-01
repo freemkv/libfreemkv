@@ -145,6 +145,8 @@
 - The log says when a supported drive could not be unlocked, why a returned drive could not be reopened, and when the tray could not be unlocked.
 - Network folders on the Linux kernel's AFS client are treated as network folders.
 - A build from a vendored copy no longer carries the surrounding repository's commit in its version.
+- **Good sectors of an unencrypted Blu-ray title that is stored in several parts are no longer blanked when it is ripped without keys.**
+- A whole-disc copy never writes the encrypted start of a unit that is split between two parts of a file as good data.
 
 ## [1.8.15] — 2026-12-30
 
