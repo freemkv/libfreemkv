@@ -192,12 +192,13 @@ impl Disc {
         // Free-space pre-check: refuse up front if the tree won't fit, before
         // writing a single file (best-effort; only enforced where the platform
         // exposes free space).
-        let required: u64 = planned
+        let total_bytes = planned
             .iter()
-            .map(|p| p.size)
-            .fold(0u64, |a, b| a.saturating_add(b));
+            .fold(0u64, |sum, p| sum.saturating_add(p.size));
+        // A file lost whole takes no space.
         let to_write: Vec<(&Path, u64)> = planned
             .iter()
+            .filter(|p| !p.unmapped)
             .map(|p| (p.host_rel.as_path(), p.size))
             .collect();
         sink.reserve(&to_write)?;
@@ -209,7 +210,6 @@ impl Disc {
         reader.observe(ctx);
 
         let mut result = ExtractResult::default();
-        let total_bytes = required;
         let mut done_bytes: u64 = 0;
         // Cumulative zero-filled-unreadable bytes, so the live progress channel
         // can report the good/unreadable split instead of pinning unreadable at 0.
