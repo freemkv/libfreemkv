@@ -5,27 +5,34 @@
 //! backward and one forward side read (`recovery = false`, never retried; a sector there that
 //! is bad or hangs the drive only means no partner, a Stop or a lost source ends the read).
 //! A held key opening the unit and a partner is `Proven`; else `Provisional` until another
-//! readable unit confirms it. A unit the key does not open is damage, blanked and counted,
-//! when a held key opens a partner or no partner is readable; it stops E7022 when
-//! another held key opens it, when partners are readable and none opens, or when a second
-//! partnerless unit (another LBA) opens under no key before any proof; never in a clear piece.
-//! An image or folder (`StopKind::Image`) never stops: a unit no held key opens is blanked and
-//! counted, with no partner looked for.
+//! readable unit confirms it. A later unit of a proven piece that the key does not open is
+//! damage too. A unit the key does not open is damage, blanked and counted, when a held key
+//! opens a partner or no partner is readable; it stops E7022 when another held key opens it,
+//! when partners are readable and none opens, or when a second partnerless unit (another LBA)
+//! opens under no key before any proof; never in a clear piece. An image or folder
+//! (`StopKind::Image`) never stops: a unit no held key opens is blanked and counted, with no
+//! partner looked for.
 
 use super::{KeyRing, Proof, ProofCache, StopKind};
 use crate::aacs::content::{
     ALIGNED_UNIT_LEN, aacs_unit_encrypted, aacs_unit_on_grid, clear_copy_permission_indicator,
-    decrypt_unit, is_clean,
+    decrypt_unit, decrypt_unit_with, is_clean, ts_unit_key_opens,
 };
+use crate::aacs::crypto::unit_key_cipher;
 use crate::consts::SECTOR_BYTES;
 use crate::disc::ContentFormat;
 use crate::error::{Error, Result};
 use crate::sector::SectorSource;
 use crate::whole_disc::UNIT;
-use std::sync::Mutex;
+use rayon::prelude::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 /// Units a side read covers at most, each way (KU §2.4: "up to 32 units").
 const SIDE_UNITS: u64 = 32;
+
+/// Units per task on the decrypt pool.
+const POOL_TASK_UNITS: usize = 32;
 
 /// The on-arrival proof a set's reader carries (KU §2.4). Holds the set's lazy and clear
 /// pieces, its base-key count, the FMTS segment ranges and the set's [`ProofCache`].
@@ -76,12 +83,11 @@ impl Arrival {
         (lba < s.1).then_some(s)
     }
 
-    fn in_segment(&self, lba: u32) -> bool {
-        let i = self.segments.partition_point(|s| s.0 <= lba);
-        i > 0 && lba < self.segments[i - 1].1
-    }
-
     fn opens(&self, unit: &[u8], key: &[u8; 16]) -> bool {
+        // BD-TS: each packet's head block gives the verdict of a full decrypt, without a copy.
+        if self.format == ContentFormat::BdTs && unit.len() == ALIGNED_UNIT_LEN {
+            return ts_unit_key_opens(unit, key);
+        }
         let mut u = unit.to_vec();
         decrypt_unit(&mut u, key);
         is_clean(&u, self.format)
@@ -98,7 +104,7 @@ impl Arrival {
         // a unit whose seed is damaged (no TS sync) opens under no key: damage, not a partner.
         unit.len() == ALIGNED_UNIT_LEN
             && self.span_at(lba).is_some_and(|s| s.3 == piece)
-            && !self.in_segment(lba)
+            && !super::evidence::in_segment(&self.segments, lba)
             && aacs_unit_encrypted(unit, self.format)
             && aacs_unit_on_grid(unit, self.format)
     }
@@ -131,18 +137,26 @@ impl Arrival {
         }
         let mut blanked = 0;
         let n_units = buf.len() / ALIGNED_UNIT_LEN;
+        // Units of a piece already proven need no partner and are no unit's evidence: decrypted
+        // together at the end.
+        let mut jobs: Vec<Option<usize>> = vec![None; n_units];
         for u in 0..n_units {
             let at = lba.saturating_add(u as u32 * UNIT as u32);
             let Some(span) = self.span_at(at) else {
                 continue;
             };
             let range = u * ALIGNED_UNIT_LEN..(u + 1) * ALIGNED_UNIT_LEN;
-            if self.in_segment(at) || !aacs_unit_encrypted(&buf[range.clone()], self.format) {
+            if super::evidence::in_segment(&self.segments, at)
+                || !aacs_unit_encrypted(&buf[range.clone()], self.format)
+            {
                 continue;
             }
             let (id, candidate, _) = self.pieces[span.3];
             let slot = match self.cache.get(id) {
-                Some(Proof::Proven(s)) => s,
+                Some(Proof::Proven(s)) => {
+                    jobs[u] = Some(s);
+                    continue;
+                }
                 Some(Proof::Provisional(s, from)) => {
                     // KU §2.4: another readable unit confirms a provisional key; one it does
                     // not open is damage or a stop (`unopened`).
@@ -173,8 +187,12 @@ impl Arrival {
                     }
                 },
             };
-            self.decrypt_proven(&mut buf[range], &unit_keys[slot].1);
+            let key = unit_key_cipher(&unit_keys[slot].1);
+            if !Self::decrypt_proven(&mut buf[range], &key, self.format) {
+                blanked += 1;
+            }
         }
+        blanked += self.decrypt_jobs(buf, &jobs, unit_keys);
         if blanked > 0 {
             tracing::warn!(
                 target: "freemkv::keys",
@@ -246,16 +264,17 @@ impl Arrival {
         if self.pieces[span.3].2 {
             return Ok(());
         }
-        let vouch = |ps: &[Vec<u8>]| ps.iter().any(|p| witnesses.iter().any(|&s| opens(p, s)));
-        let batch = self.batch_partners(lba, buf, u, span.3);
-        if vouch(&batch) {
+        let mut partners = false;
+        let mut vouches = |p: &[u8]| {
+            partners = true;
+            witnesses.iter().any(|&s| opens(p, s))
+        };
+        if self.batch_partners(lba, buf, u, span.3).any(&mut vouches)
+            || self.side_partners(inner, at, span, &mut vouches)?
+        {
             return Ok(());
         }
-        let side = self.side_partners(inner, at, span)?;
-        if vouch(&side) {
-            return Ok(());
-        }
-        if !batch.is_empty() || !side.is_empty() {
+        if partners {
             return Err(self.stop(at, "no held key opens the unit or a partner"));
         }
         let mut strikes = self.strikes.lock().unwrap_or_else(|e| e.into_inner());
@@ -280,22 +299,74 @@ impl Arrival {
     }
 
     // Unit `u`'s partners already in the batch, both ways (KU §2.4 step 1).
-    fn batch_partners(&self, lba: u32, buf: &[u8], u: usize, piece: usize) -> Vec<Vec<u8>> {
+    fn batch_partners<'b>(
+        &'b self,
+        lba: u32,
+        buf: &'b [u8],
+        u: usize,
+        piece: usize,
+    ) -> impl Iterator<Item = &'b [u8]> {
         buf.chunks(ALIGNED_UNIT_LEN)
             .enumerate()
-            .filter(|&(j, c)| {
+            .filter(move |&(j, c)| {
                 j != u && self.is_partner(lba.saturating_add(j as u32 * UNIT as u32), c, piece)
             })
-            .map(|(_, c)| c.to_vec())
-            .collect()
+            .map(|(_, c)| c)
     }
 
-    // Decrypt one unit with its proven key and mark it plaintext.
-    fn decrypt_proven(&self, unit: &mut [u8], key: &[u8; 16]) {
-        decrypt_unit(unit, key);
+    // Decrypt one unit of a proven piece and mark it plaintext. `false`: the key does not open
+    // it, so it is damage, zero-filled.
+    fn decrypt_proven(unit: &mut [u8], key: &aes::Aes128Enc, format: ContentFormat) -> bool {
+        decrypt_unit_with(unit, key);
+        if !is_clean(unit, format) {
+            unit.fill(0);
+            return false;
+        }
         // KS-5 [BD] §3.10.2: CPI "shall be set to 00₂ if the data is not encrypted" — a unit
         // freemkv decrypted, on-arrival proven included (KU §5.4).
-        clear_copy_permission_indicator(unit, self.format);
+        clear_copy_permission_indicator(unit, format);
+        true
+    }
+
+    // Decrypt the units `jobs` gives a key slot, on the decrypt pool when they are many. Returns
+    // how many their key did not open.
+    fn decrypt_jobs(
+        &self,
+        buf: &mut [u8],
+        jobs: &[Option<usize>],
+        unit_keys: &[(u32, [u8; 16])],
+    ) -> usize {
+        let n = jobs.iter().flatten().count();
+        if n == 0 {
+            return 0;
+        }
+        let format = self.format;
+        let schedules: Vec<OnceLock<aes::Aes128Enc>> =
+            unit_keys.iter().map(|_| OnceLock::new()).collect();
+        let failed = AtomicUsize::new(0);
+        let run = |(i, unit): (usize, &mut [u8])| {
+            let Some(slot) = jobs[i] else { return };
+            let key = schedules[slot].get_or_init(|| unit_key_cipher(&unit_keys[slot].1));
+            if !Self::decrypt_proven(unit, key, format) {
+                failed.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        match crate::decrypt::pool_for(n) {
+            Some(pool) => pool.install(|| {
+                buf.par_chunks_exact_mut(ALIGNED_UNIT_LEN)
+                    .enumerate()
+                    .with_min_len(POOL_TASK_UNITS)
+                    .for_each(run)
+            }),
+            None => buf
+                .as_chunks_mut::<ALIGNED_UNIT_LEN>()
+                .0
+                .iter_mut()
+                .map(|unit| unit.as_mut_slice())
+                .enumerate()
+                .for_each(run),
+        }
+        failed.into_inner()
     }
 
     // Find the held key for unit `u` of `buf` (KU §2.4 steps 1–2) and record it. `None`:
@@ -326,13 +397,16 @@ impl Arrival {
         self.clear_strike(span.3);
         // Step 1: partners already in the batch, both ways; then the side reads, also when
         // no batch partner opens (they may be damaged heads that kept their sync).
-        let find = |partners: &[Vec<u8>]| {
-            let opens = |s: usize| partners.iter().any(|p| self.opens(p, &unit_keys[s].1));
-            openers.iter().copied().find(|&s| opens(s))
-        };
-        let mut proven = find(&self.batch_partners(lba, buf, u, span.3));
+        let opens = |p: &[u8], s: usize| self.opens(p, &unit_keys[s].1);
+        let mut proven = openers.iter().copied().find(|&s| {
+            self.batch_partners(lba, buf, u, span.3)
+                .any(|p| opens(p, s))
+        });
         if proven.is_none() {
-            proven = find(&self.side_partners(inner, at, span)?);
+            self.side_partners(inner, at, span, &mut |p| {
+                proven = openers.iter().copied().find(|&s| opens(p, s));
+                proven.is_some()
+            })?;
         }
         let id = self.pieces[span.3].0;
         match proven {
@@ -350,14 +424,16 @@ impl Arrival {
         }
     }
 
-    // Step 1.2: at most one backward and one forward side read inside U's span, each up to
-    // 32 units, `recovery = false`, never retried. A bad sector only means "no partner there".
+    // Step 1.2: at most one backward and one forward side read inside U's span, each up to 32
+    // units, `recovery = false`, never retried, until `vouches` accepts a partner. A bad sector
+    // only means "no partner there".
     fn side_partners(
         &self,
         inner: &mut dyn SectorSource,
         at: u32,
         (start, end, anchor, piece): (u32, u32, u64, usize),
-    ) -> Result<Vec<Vec<u8>>> {
+        vouches: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<bool> {
         // KS-1 [BD] §3.10.1: "encryption is applied to every Aligned Unit in the file"; units
         // on the file's own grid (KS-2, KS-7 Informative: sectors of a unit are contiguous).
         let first = crate::whole_disc::unit_head(start, anchor);
@@ -366,15 +442,11 @@ impl Arrival {
         let back = (first.max(unit.saturating_sub(SIDE_UNITS * UNIT)), unit);
         let fwd = (unit + UNIT, last_end.min(unit + UNIT + SIDE_UNITS * UNIT));
         for (from, to) in [back, fwd] {
-            if to <= from {
-                continue;
-            }
-            let found = self.side_read(inner, at, (from, to), piece)?;
-            if !found.is_empty() {
-                return Ok(found);
+            if to > from && self.side_read(inner, at, (from, to), piece, vouches)? {
+                return Ok(true);
             }
         }
-        Ok(Vec::new())
+        Ok(false)
     }
 
     // The partners in sectors `from..to`, beside the unit at `at`.
@@ -384,9 +456,10 @@ impl Arrival {
         at: u32,
         (from, to): (u64, u64),
         piece: usize,
-    ) -> Result<Vec<Vec<u8>>> {
+        vouches: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<bool> {
         let (Ok(lba), Ok(count)) = (u32::try_from(from), u16::try_from(to - from)) else {
-            return Ok(Vec::new());
+            return Ok(false);
         };
         let mut side = vec![0u8; count as usize * SECTOR_BYTES];
         match inner.read_sectors(lba, count, &mut side, false) {
@@ -394,11 +467,10 @@ impl Arrival {
                 .chunks(ALIGNED_UNIT_LEN)
                 .enumerate()
                 .filter(|&(j, c)| self.is_partner(lba + j as u32 * UNIT as u32, c, piece))
-                .map(|(_, c)| c.to_vec())
-                .collect()),
+                .any(|(_, c)| vouches(c))),
             Err(e) => {
                 super::evidence::side_read_failed(inner, at, e)?;
-                Ok(Vec::new())
+                Ok(false)
             }
         }
     }

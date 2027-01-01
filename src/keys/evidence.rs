@@ -627,7 +627,7 @@ fn fatal_read(e: &Error) -> bool {
         || (e.is_scsi_transport_failure() && !matches!(e, Error::IoError { .. }))
 }
 
-fn in_segment(segments: &[(u32, u32)], lba: u32) -> bool {
+pub(super) fn in_segment(segments: &[(u32, u32)], lba: u32) -> bool {
     let i = segments.partition_point(|s| s.0 <= lba);
     i > 0 && lba < segments[i - 1].1
 }

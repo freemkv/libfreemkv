@@ -35,19 +35,3 @@ fn a_proof_covers_exactly_the_lbas_in_its_pieces() {
     assert!(!a.covers(99));
     assert!(!a.covers(200));
 }
-
-#[test]
-fn segment_lbas_are_start_inclusive_end_exclusive() {
-    let mut a = arrival(Vec::new());
-    a.segments = vec![(10, 20), (30, 40)];
-    for (lba, want) in [
-        (9, false),
-        (10, true),
-        (19, true),
-        (20, false),
-        (35, true),
-        (40, false),
-    ] {
-        assert_eq!(a.in_segment(lba), want, "lba {lba}");
-    }
-}
