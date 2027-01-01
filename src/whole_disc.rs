@@ -406,7 +406,8 @@ pub struct UnitAligned<S> {
     clear_straddles: bool,
     // The reader decrypts AACS: a cut-off unit's head must not pass as ciphertext.
     judge_heads: bool,
-    // A File Entry of a cut content folder: sectors outside `spans` may be unlisted ciphertext.
+    // The sector of a cut content folder, or of a stream file that cannot be located: sectors
+    // outside `spans` may be unlisted ciphertext.
     pub(crate) hidden_streams: Option<u32>,
     // Sectors in a row an image lost to I/O errors, over all walks.
     pub(crate) host_lost: u32,
@@ -446,6 +447,18 @@ impl<S: SectorSource> UnitAligned<S> {
                 batch: crate::sector::read_stage::READ_BATCH_SECTORS as u16,
             },
         }
+    }
+
+    // Whether every one of the `sectors` at `lba` lies in a content span.
+    pub(crate) fn covers(&self, lba: u32, sectors: u64) -> bool {
+        let (mut at, end) = (u64::from(lba), u64::from(lba) + sectors);
+        while at < end {
+            let Some((s, n, _)) = span_at(&self.spans, at) else {
+                return false;
+            };
+            at = u64::from(s) + u64::from(n);
+        }
+        true
     }
 
     pub(crate) fn with_unit_size(mut self, unit: u64) -> Self {

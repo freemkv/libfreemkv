@@ -803,7 +803,8 @@ impl KeyRing {
         halt: Option<&Halt>,
         whole: bool,
     ) -> Result<Self> {
-        // With no AACS state one lost File Entry costs that file, not the whole copy.
+        // With no AACS state one lost File Entry costs a folder copy that file, not the whole
+        // copy. An ISO copy is still refused: the file cannot be blanked there.
         let skip = whole && lost_aacs_state(disc);
         let (files, hidden) =
             Self::content_file_list(reader, halt, disc.capacity_sectors, whole, skip)?;
@@ -947,7 +948,8 @@ impl KeyRing {
     /// random-access `inner`, on each stream file's own unit grid. A readable unit no held
     /// key opens is blanked and counted. E7013 if the set is not for `disc`, does not cover the
     /// whole disc, or `inner` cannot seek; E7026 if forensic keys are Pending. When damage to
-    /// a content folder hides stream files, reads outside the listed files fail as a read error.
+    /// a content folder hides stream files, or one cannot be located, reads outside the listed
+    /// files fail as a read error.
     pub fn whole_disc_reader<S: SectorSource>(
         &self,
         disc: &Disc,
@@ -969,7 +971,8 @@ impl KeyRing {
 
     /// [`whole_disc_reader`](Self::whole_disc_reader) without the decrypted-name rename, for
     /// an ISO renamed once after its copy ([`plan_image_names`](crate::whole_disc::plan_image_names)).
-    /// A disc whose damaged content folder hides stream files is refused with a read error.
+    /// A disc with a stream file that damage hides, or that cannot be located, is refused with
+    /// a read error.
     pub fn whole_disc_reader_keeping_names<S: SectorSource>(
         &self,
         disc: &Disc,
@@ -978,7 +981,7 @@ impl KeyRing {
     ) -> Result<WholeDiscReader<S>> {
         let reader = self.whole_disc_reader_raw_names(disc, inner, halt)?;
         if let Some(sector) = reader.hidden_streams {
-            tracing::warn!(target: "freemkv::keys", sector, "a damaged folder hides stream files; a decrypted image would leave them encrypted");
+            tracing::warn!(target: "freemkv::keys", sector, "damage hides a stream file, or it cannot be located; a decrypted image would leave it encrypted");
             return Err(Error::DiscRead {
                 sector: sector.into(),
                 status: None,
