@@ -52,7 +52,8 @@ impl DropTally {
         self.poisoned
     }
 
-    /// Access units dropped as undecodable so far. Reported by [`Self::log_summary`] only.
+    /// Access units dropped as undecodable so far. [`Self::log_summary`] reports it, the audio
+    /// parsers expose it, and the LPCM parser warns on the first drop by it.
     pub(crate) fn dropped_frames(&self) -> u64 {
         self.dropped
     }

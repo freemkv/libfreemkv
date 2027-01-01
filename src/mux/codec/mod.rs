@@ -71,12 +71,12 @@ pub struct Frame {
     pub discontinuity: bool,
     /// Frame data (elementary stream bytes).
     pub data: Vec<u8>,
-    /// Optional duration in nanoseconds — only set by parsers that
-    /// can compute one (PGS pairs a display PCS with the following empty PCS;
-    /// AC-3, DTS, ADTS/MPEG audio, MPEG-2 and the reorder path also set it). When `Some`, the MKV muxer
-    /// emits a `BlockGroup` with `BlockDuration` instead of a
-    /// `SimpleBlock`; without it players guess the display interval
-    /// (subtitles linger past their end-time).
+    /// Optional duration in nanoseconds, set by parsers that can tell one: AC-3, DTS, ADTS/MPEG
+    /// audio, MPEG-2 and the reorder path. A complete visible PGS set has `None` (its consumer
+    /// ends it at the next set), a PGS clear has 0, and a PGS set whose END never came has the
+    /// time to the next set or a fallback. When `Some`, the MKV muxer emits a `BlockGroup` with
+    /// `BlockDuration` instead of a `SimpleBlock`; without it players guess the display
+    /// interval (subtitles linger past their end-time).
     pub duration_ns: Option<u64>,
     /// Codec-agnostic per-picture coding info, set by the video parsers that
     /// decode it (MPEG-2 fully; H.264/HEVC/VC-1 coding-type only); `None` for

@@ -820,22 +820,23 @@ impl CodecParser for HevcParser {
         record.push(3); // VPS, SPS, PPS
 
         // VPS array
-        record.push(0x20 | (NAL_VPS & 0x3F)); // array_completeness (0) + NAL type
+        // Each array: array_completeness (bit 7) = 0, since param sets are also re-asserted
+        // in-band, a reserved 0 bit, then the 6-bit NAL type.
+        record.push(NAL_VPS);
         record.extend_from_slice(&[0, 1]); // numNalus = 1
         record.push((vps.len() >> 8) as u8);
         record.push(vps.len() as u8);
         record.extend_from_slice(vps);
 
         // SPS array
-        // array_completeness = 0: param sets are also re-asserted in-band.
-        record.push(0x20 | (NAL_SPS & 0x3F));
+        record.push(NAL_SPS);
         record.extend_from_slice(&[0, 1]);
         record.push((sps.len() >> 8) as u8);
         record.push(sps.len() as u8);
         record.extend_from_slice(sps);
 
         // PPS array
-        record.push(0x20 | (NAL_PPS & 0x3F));
+        record.push(NAL_PPS);
         record.extend_from_slice(&[0, 1]);
         record.push((pps.len() >> 8) as u8);
         record.push(pps.len() as u8);
@@ -845,9 +846,9 @@ impl CodecParser for HevcParser {
     }
 }
 
-/// chroma_format_idc + bit depths parsed from an HEVC SPS RBSP, for the hvcC
-/// fixed header. Without these the record falsely advertised 8-bit 4:2:0, wrong
-/// for 10-bit Main 10 UHD (essentially all UHD content).
+/// What this crate reads from an HEVC SPS: chroma format and bit depths for the hvcC fixed
+/// header (without them 10-bit UHD is declared 8-bit 4:2:0), and the picture size, reorder
+/// depth and VUI picture period for [`parse_sps_size`] and [`parse_sps_dts`].
 struct SpsChroma {
     /// chroma_format_idc: 0 mono, 1 4:2:0, 2 4:2:2, 3 4:4:4.
     chroma_format_idc: u8,
@@ -1020,9 +1021,9 @@ pub(crate) fn parse_sps_size(sps: &[u8]) -> Option<(u32, u32)> {
     parse_sps_chroma(sps)?.size
 }
 
-// Parses chroma_format_idc and bit depths from a stored SPS NAL. Handles
-// emulation-prevention and sub-layer profile_tier_level. `None` if too short
-// or malformed (caller falls back to the 8-bit 4:2:0 default).
+// Parses a stored SPS NAL into `SpsChroma`; `parse_sps_size` and `parse_sps_dts` depend on its
+// later fields, so it must read to the end. `None` if too short or malformed up to the bit
+// depths (the hvcC caller then uses 8-bit 4:2:0).
 fn parse_sps_chroma(sps: &[u8]) -> Option<SpsChroma> {
     if sps.len() < 3 {
         return None;

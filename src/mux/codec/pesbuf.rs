@@ -10,7 +10,7 @@ use super::pts_to_ns;
 use crate::pes::SourcePos;
 
 // What a PES contributes to the bytes it carried, returned as a unit so a caller cannot mix
-// fields from different packets. Timestamps are raw, as the packet had them.
+// fields from different packets. The time is in nanoseconds, already converted.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct PesFacts {
     /// Presentation time in NANOSECONDS, already derived (see `of`). Stored
