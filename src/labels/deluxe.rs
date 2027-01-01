@@ -1801,7 +1801,7 @@ fn interpret<'c>(
                 Some(n) if n.eq_ignore_ascii_case("NoForcedDescriptive") => {
                     LabelPurpose::Descriptive
                 }
-                Some(n) => vocab::purpose(n),
+                Some(n) => vocab::purpose(super::cut_label(n)),
                 None => deluxe_purpose_to_label(o),
             },
             None => LabelPurpose::Normal,
