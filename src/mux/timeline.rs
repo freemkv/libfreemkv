@@ -550,6 +550,8 @@ pub(crate) struct TimelineContinuity {
     warned_gap: bool,
     // The deepest reorder dip below the frontier in this epoch.
     dip_ns: i64,
+    // Set by a sink whose clock cannot move back: a forward jump is never taken back.
+    pub(crate) forward_only: bool,
 }
 
 /// Most epochs retained for straggler resolution. A title has a handful; this
@@ -571,6 +573,7 @@ impl TimelineContinuity {
             damaged_above: None,
             warned_gap: false,
             dip_ns: 0,
+            forward_only: false,
         }
     }
 
@@ -597,6 +600,7 @@ impl TimelineContinuity {
             damaged_above: None,
             warned_gap: false,
             dip_ns: 0,
+            forward_only: false,
         }
     }
 
@@ -799,7 +803,10 @@ impl TimelineContinuity {
         self.jump = match self.jump {
             Some((before, n)) if n < JUMP_PICTURES => Some((before, n + 1)),
             Some(_) => None,
-            None if self.run >= JUMP_MIN_RUN && adj > high.saturating_add(FORWARD_JUMP_NS) => {
+            None if !self.forward_only
+                && self.run >= JUMP_MIN_RUN
+                && adj > high.saturating_add(FORWARD_JUMP_NS) =>
+            {
                 Some((high, 0))
             }
             None => None,

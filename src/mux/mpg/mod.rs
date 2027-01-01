@@ -298,6 +298,9 @@ impl<W: Write + Send> MpgSink<W> {
         let video_out = route[video_track].ok_or(crate::error::Error::MpgNoVideoTrack)?;
         let mut excluded = super::ps::UnstoredExtensions::new(title, "MPG");
         excluded.retain(|i| route[i].is_none());
+        let mut timeline = crate::mux::timeline::TimelineContinuity::with_clips(&title.clips);
+        // The pack clock only moves forward, so a return has to land after what is written.
+        timeline.forward_only = true;
         Ok(Self {
             title: title.clone(),
             lpcm: (0..outs.len())
@@ -322,7 +325,7 @@ impl<W: Write + Send> MpgSink<W> {
             writer: Some(writer),
             mux: None,
             excluded,
-            timeline: crate::mux::timeline::TimelineContinuity::with_clips(&title.clips),
+            timeline,
             origin_saturated: 0,
             frames: 0,
             finished: false,
@@ -718,10 +721,6 @@ impl<W: Write + Send> MpgSink<W> {
         ) else {
             return Ok(());
         };
-        if let Some(limit) = self.timeline.take_damaged_above() {
-            let limit = self.rel(limit);
-            self.deriver.forget_above(limit);
-        }
         // Drop video before the first keyframe: nothing decodes without it (tsmux's guard).
         if is_video && !frame.keyframe && !self.armed {
             return Ok(());
