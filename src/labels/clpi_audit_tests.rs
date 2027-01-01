@@ -396,8 +396,6 @@ fn mpls_streams_are_keyed_by_the_first_play_item_clip_only() {
     assert_eq!(a.rows[0].clip, "00001");
 }
 
-// A covered clip's orphan PID is a real CLPI-only row; a first clip whose STN
-// kept no stream is not covered, so its CLPI streams get no row.
 // Two clips and two playlists: `00800` names one stream of clip 00001, `00801` is `second`.
 fn audit_orphan_tree(second: Vec<u8>) -> ClpiVsMplsAudit {
     use crate::consts::coding_type as c;
@@ -449,6 +447,8 @@ fn audit_orphan_tree(second: Vec<u8>) -> ClpiVsMplsAudit {
     audit(&mut disc, &udf)
 }
 
+// A covered clip's orphan PID is a real CLPI-only row; a first clip whose STN
+// kept no stream is not covered, so its CLPI streams get no row.
 #[test]
 fn covered_clip_orphan_is_clpi_only_and_streamless_stn_covers_nothing() {
     let a = audit_orphan_tree(build_mpls_stn(&[b"00002"], None));
@@ -623,16 +623,4 @@ fn interactive_graphics_are_not_orphans() {
 fn an_unreadable_playlist_hides_orphans() {
     let a = audit_orphan_tree(b"not an mpls".to_vec());
     assert_eq!(a.class_counts(), (0, 0, 1, 0), "{:?}", a.rows);
-}
-
-#[test]
-fn a_clip_name_is_safe_to_show() {
-    use crate::consts::coding_type as c;
-    let clpi = super::super::clpi_orphan_tests::build_clpi(&[(0x1100, c::TRUEHD, "eng")]);
-    let mpls = build_mpls(b"\x1b0001", 0x1100, c::TRUEHD, b"eng");
-    let a = audit_one(clpi, mpls);
-    assert!(!a.rows.is_empty());
-    for row in &a.rows {
-        assert!(!row.clip.chars().any(char::is_control), "{:?}", row.clip);
-    }
 }

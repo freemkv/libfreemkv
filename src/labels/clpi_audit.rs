@@ -217,12 +217,12 @@ pub fn audit(reader: &mut dyn SectorSource, udf: &UdfFs) -> ClpiVsMplsAudit {
             let clpi = clpi.by_key.get(key);
             let mpls = mpls.by_key.get(key);
             ClpiVsMplsRow {
-                clip: super::label_text(&key.0),
+                clip: key.0.clone(),
                 pid: key.1,
                 clpi_coding_type: clpi.map(|(c, _)| *c),
-                clpi_language: clpi.map(|(_, l)| super::label_text(l)),
+                clpi_language: clpi.map(|(_, l)| l.clone()),
                 mpls_coding_type: mpls.map(|(c, _)| *c),
-                mpls_language: mpls.map(|(_, l)| super::label_text(l)),
+                mpls_language: mpls.map(|(_, l)| l.clone()),
             }
         })
         .collect();

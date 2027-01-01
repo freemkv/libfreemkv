@@ -1839,6 +1839,11 @@ fn title_labels(
         }
     }
 
+    // Many titles can share one array: compare it once.
+    for ids in &mut used {
+        ids.sort_unstable();
+        ids.dedup();
+    }
     let covered = [!used[0].is_empty(), !used[1].is_empty()];
     let has_bound = [0u8, 1].map(|tag| bound.iter().any(|(k, v)| k.0 == tag && v.is_some()));
     let mut out: Vec<StreamLabel> = bound.into_values().flatten().collect();
