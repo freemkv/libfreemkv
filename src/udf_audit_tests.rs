@@ -1488,3 +1488,105 @@ fn a_last_entry_ending_in_zeros_is_not_a_lost_sector() {
     let more = [whole, fid("z", 1008, false)].concat();
     assert_eq!(walk(&more, true).1, [5]);
 }
+
+// One bad File Entry or list sector costs that folder's files, not the mount.
+#[test]
+fn a_folder_that_cannot_be_read_is_listed_empty() {
+    for bad in [30, 31] {
+        let mount = |fault: fn() -> Error| {
+            let mut src = FaultyDisc::new(damaged_stream_disc(3), &[PART_START + bad], fault, 0);
+            read_filesystem(&mut src)
+        };
+        let fs = mount(fixture::bad_sector).expect("one damaged folder");
+        let stream = fs.find_dir("/BDMV/STREAM").expect("still listed");
+        assert!(stream.entries.is_empty(), "{bad}");
+        assert!(fs.cut_short(stream).is_some(), "{bad}");
+
+        assert!(matches!(mount(|| Error::Halted), Err(Error::Halted)));
+        assert!(mount(timed_out).is_err());
+    }
+}
+
+// A File Entry that did not read at listing is asked again when the file is read.
+#[test]
+fn a_file_listed_without_its_size_is_read_whole() {
+    let lay = |size: u64| {
+        let mut r = GenReader::new(0);
+        let mut icb = efe(8);
+        put_ad(&mut icb, 0, 2048, 10);
+        icb[56..64].copy_from_slice(&size.to_le_bytes());
+        r.over.insert(5, icb);
+        r
+    };
+    let mut entry = file("F", 5);
+    entry.size = 0;
+    let listed = entry.clone();
+    let fs = fs_of(0, 1, vec![entry]);
+
+    let mut r = lay(2048);
+    assert_eq!(fs.read_file(&mut r, "/F").expect("read").len(), 2048);
+    // A caller reading the listed size would take the file for an empty one.
+    let got = fs.read_entry_limited(&mut r, &listed, Some(0));
+    assert!(matches!(got, Err(Error::DiscRead { .. })), "{got:?}");
+
+    // A file that is empty stays empty.
+    let mut r = lay(0);
+    assert!(fs.read_file(&mut r, "/F").expect("read").is_empty());
+    let got = fs.read_entry_limited(&mut r, &listed, Some(0));
+    assert!(got.expect("empty").is_empty());
+}
+
+// A drive failing for good is given up on, not asked for every File Entry.
+#[test]
+fn a_walk_survives_one_lost_block_of_file_entries_and_no_failing_drive() {
+    let mount = |bad: u32| {
+        let at: Vec<u32> = (0..bad).map(|i| PART_START + 100 + i).collect();
+        let mut src = FaultyDisc::new(damaged_stream_disc(80), &at, fixture::bad_sector, 0);
+        let fs = read_filesystem(&mut src);
+        let mut failed: Vec<u32> = src.reads.clone();
+        failed.retain(|lba| at.contains(lba));
+        failed.sort_unstable();
+        failed.dedup();
+        (fs, failed.len())
+    };
+    let (fs, _) = mount(32);
+    let fs = fs.expect("one lost ECC block of File Entries");
+    let stream = fs.find_dir("/BDMV/STREAM").expect("stream");
+    assert_eq!(stream.entries.len(), 80);
+
+    let (fs, failed) = mount(80);
+    assert!(fs.is_err());
+    assert!(failed < 80, "{failed}");
+}
+
+// Names a folder's list holds but that cannot be listed make the listing incomplete.
+#[test]
+fn entries_that_cannot_be_listed_make_the_listing_incomplete() {
+    let mount = |list: &[u8]| {
+        let mut disc = MemDisc::new();
+        build_udf_skeleton(&mut disc, 10);
+        let mut root = efe(8);
+        put_ad(&mut root, 0, list.len() as u32, 11);
+        disc.put_bytes(PART_START + 10, &root);
+        disc.put_bytes(PART_START + 11, list);
+        disc.put_bytes(PART_START + 12, &fixture::build_file_icb(2048, 20, false));
+        disc.put_bytes(PART_START + 14, &fixture::build_file_icb(40, 15, false));
+        disc.put_bytes(PART_START + 15, &fid("X", 12, false));
+        read_filesystem(&mut disc).expect("mount")
+    };
+
+    let mut cut = fid("A", 12, false);
+    cut.extend_from_slice(&fid("B", 12, false)[..20]);
+    let fs = mount(&cut);
+    assert!(fs.listing_incomplete(), "a cut last entry");
+    assert_eq!(fs.root.entries.len(), 1);
+    assert_eq!(fs.root.entries[0].name, "A");
+
+    let fs = mount(&[fid("A", 12, false), fid("", 12, false)].concat());
+    assert!(fs.listing_incomplete(), "an entry with no name");
+
+    let fs = mount(&[fid("D1", 14, true), fid("D2", 14, true)].concat());
+    assert!(fs.listing_incomplete(), "a folder listed twice");
+    let first = fs.find_dir("/D1").expect("D1");
+    assert!(fs.cut_short(first).is_none(), "the first one is whole");
+}

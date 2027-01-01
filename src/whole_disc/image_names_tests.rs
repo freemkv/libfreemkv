@@ -338,3 +338,17 @@ fn a_damaged_root_folder_is_not_taken_for_one_without_aacs() {
     );
     assert_eq!(check_image_names(&iso.path, &[], false), None);
 }
+
+// Only the root holds the names to change: a damaged folder under it does not block them.
+#[test]
+fn a_damaged_subfolder_does_not_block_the_rename() {
+    let iso = iso(false);
+    let sector = {
+        let mut src = FileSectorSource::open(&iso.path).unwrap();
+        let fs = crate::udf::read_filesystem(&mut src).unwrap();
+        let stream = fs.find_dir("/BDMV/STREAM").unwrap();
+        fs.meta_to_abs(stream.meta_lba).unwrap()
+    };
+    let plan = plan_image_names(&iso.path, &[(sector, 1)]);
+    assert!(matches!(plan, Ok(Some(_))));
+}

@@ -3490,8 +3490,53 @@ fn a_clip_without_extents_is_logged_and_holds_the_roster() {
     );
 }
 
-// Twenty playlists over a clip with one bad sector: it is read at most eight times, and
-// every playlist's failure is still logged.
+// Thirty clips whose `.clpi` all fail, played by ten playlists: the repeats are shared.
+#[test]
+fn failing_clip_files_share_the_scans_repeats() {
+    let names: Vec<String> = (1..=30).map(|i| format!("{i:05}")).collect();
+    let clips: Vec<(&str, u32, u32, u32)> = (0u32..)
+        .zip(&names)
+        .map(|(i, name)| (name.as_str(), 4, 5000, 5000 + i * 10))
+        .collect();
+    let bad: Vec<u32> = (0..30).map(|i| PART_START + 6000 + i * 10).collect();
+    let items: Vec<PiSpec> = names
+        .iter()
+        .map(|name| PiSpec {
+            clip_id: name.as_bytes().try_into().expect("five digits"),
+            in_time: 0,
+            out_time: 2 * 45000,
+        })
+        .collect();
+    let mpls = build_mpls(&items, (0, 0, 0, 0, 0, 0, 0, 0), &[], &[]);
+
+    let mut disc = MemDisc::new();
+    let udf = make_bdmv_fs(&mut disc, &clips);
+    let mut src = FaultyDisc::new(disc, &bad, bad_sector, 0);
+    let mut memo = ClipMemo::new(&udf);
+    let (_, events) = crate::testlog::capture(|| {
+        for _ in 0..10 {
+            let title = Disc::parse_playlist_memo(
+                &mut src,
+                &udf,
+                "00001.mpls",
+                &mpls,
+                &mut memo,
+                &mut true,
+            )
+            .expect("scan");
+            assert!(title.is_some());
+        }
+    });
+    let reads = src.reads.iter().filter(|at| bad.contains(at)).count();
+    assert!(reads <= 38, "{reads}");
+    let warns = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.field("clip").is_some());
+    assert_eq!(warns.count(), 30);
+}
+
+// Twenty playlists over a clip with one bad sector: it is read at most eight times; a lost
+// stream file is logged for every playlist, a lost `.clpi` once.
 #[test]
 fn a_failing_clip_file_is_read_at_most_eight_times() {
     // The clip's `.clpi` data, then its stream file's ICB.
@@ -3521,7 +3566,8 @@ fn a_failing_clip_file_is_read_at_most_eight_times() {
         let warns = events
             .iter()
             .filter(|e| e.level == tracing::Level::WARN && e.field("clip") == Some("\"00001\""));
-        assert_eq!(warns.count(), 20, "{lba}: {events:?}");
+        let want = if lba == PART_START + 6000 { 1 } else { 20 };
+        assert_eq!(warns.count(), want, "{lba}: {events:?}");
     }
 }
 

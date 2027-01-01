@@ -2608,3 +2608,26 @@ fn the_pair_cap_counts_every_title_of_a_scan() {
         .filter(|e| e.message().contains("too many clips"));
     assert_eq!(capped.count(), 1, "{events:?}");
 }
+
+// A title's bookkeeping grows with its own cells, not with what earlier titles sampled.
+#[test]
+fn a_title_costs_its_own_cells_not_the_whole_list() {
+    let mut reader = EndlessReader { served: 0 };
+    let mut cache = ForcedProbeCache::new();
+    let mut probe = |extents: Vec<Extent>| {
+        let mut title = pgs_title(0x1200, true);
+        title.extents = extents;
+        probe_and_set_forced(&mut reader, &mut title, &mut cache, None);
+    };
+    let extent = |start_lba, sector_count| Extent {
+        start_lba,
+        sector_count,
+    };
+    probe((0..1000).map(|i| extent(i * 10, 1)).collect());
+    SEEN_STEPS.with(|c| c.set(0));
+    for i in 0..10 {
+        probe(vec![extent(1_000_000 + i * 10, 3)]);
+    }
+    let steps = SEEN_STEPS.with(std::cell::Cell::get);
+    assert!(steps <= 100, "{steps}");
+}

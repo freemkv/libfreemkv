@@ -3621,6 +3621,38 @@ fn head_only_verdict(count: u32, scrambled: bool) -> Option<bool> {
     hddvd_content_scrambled(&mut disc, &udf).expect("verdict")
 }
 
+// A root folder whose File Entry cannot be read may hold the keys: scrambled packs then keep the
+// disc encrypted.
+#[test]
+fn a_damaged_key_folder_does_not_pass_a_scrambled_hd_dvd_as_clear() {
+    let scan = |scrambled: bool| {
+        let mut disc = MemDisc::new();
+        let dir = |name: &str, icb_lba: u32, files| DirSpec {
+            name: name.to_string(),
+            icb_lba,
+            dir_data_lba: icb_lba + 1,
+            files,
+            subdirs: vec![],
+        };
+        let evo = file("FEATURE_1.EVO", 100, 5000, 300 * 2048, true);
+        let keys = file_with("MKBROM.AACS", 101, 6000, vec![1; 2048], true);
+        let root = DirSpec {
+            name: String::new(),
+            icb_lba: 10,
+            dir_data_lba: 11,
+            files: Vec::new(),
+            subdirs: vec![dir("HVDVD_TS", 20, vec![evo]), dir("ANY!", 30, vec![keys])],
+        };
+        build_udf_skeleton(&mut disc, 10);
+        lay_dir(&mut disc, &root);
+        put_video_packs(&mut disc, PART_START + 5000, 100, scrambled);
+        let mut src = FaultyDisc::new(disc, &[PART_START + 30], bad_sector, 0);
+        Disc::scan_image(&mut src, 500_000, &crate::disc::ScanOptions::default()).expect("scan")
+    };
+    assert!(scan(true).encrypted);
+    assert!(!scan(false).encrypted);
+}
+
 #[test]
 fn blank_windows_do_not_call_an_hd_dvd_clear() {
     assert_eq!(head_only_verdict(100, true), Some(true));

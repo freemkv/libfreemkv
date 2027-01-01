@@ -1142,15 +1142,15 @@ fn parse_udf_name_8bit_compression_id_8() {
     assert_eq!(parse_udf_name(&raw), "BDMV");
 }
 
-// A disc read failure fetching an entry's ICB must propagate, not become a
-// file size of zero (indistinguishable from a genuinely empty file).
+// One damaged File Entry costs its entry the size, not the walk; a Stop or a hung drive ends it.
 #[test]
-fn read_directory_propagates_an_icb_read_failure_instead_of_size_zero() {
+fn a_damaged_file_entry_lists_its_file_with_size_zero() {
     /// Serves every sector from an inner MemReader except one, which fails
     /// the way a bad sector does.
     struct FailingAt {
         inner: MemReader,
         fail_lba: u32,
+        fault: fn(u32) -> Error,
     }
     impl SectorSource for FailingAt {
         fn read_sectors(
@@ -1161,11 +1161,7 @@ fn read_directory_propagates_an_icb_read_failure_instead_of_size_zero() {
             recovery: bool,
         ) -> Result<usize> {
             if lba == self.fail_lba {
-                return Err(Error::DiscRead {
-                    sector: lba as u64,
-                    status: None,
-                    sense: None,
-                });
+                return Err((self.fault)(lba));
             }
             self.inner.read_sectors(lba, count, buf, recovery)
         }
@@ -1203,29 +1199,42 @@ fn read_directory_propagates_an_icb_read_failure_instead_of_size_zero() {
     assert_eq!(ok.entries.len(), 1);
     assert_eq!(ok.entries[0].size, 123);
 
-    let mut reader = FailingAt {
-        inner: MemReader::new(),
-        fail_lba: 7,
+    let walk = |fault: fn(u32) -> Error| {
+        let mut reader = FailingAt {
+            inner: MemReader::new(),
+            fail_lba: 7,
+            fault,
+        };
+        reader.inner.put(5, build_efe_icb(2048, 2048, 60));
+        reader.inner.put(60, dir);
+        reader.inner.put(7, build_efe_icb(123, 2048, 0));
+        read_directory(
+            &mut reader,
+            &mut 0,
+            &MetaMap::contiguous(0),
+            5,
+            "ROOT",
+            0,
+            &mut 0,
+            &mut HashSet::new(),
+            true,
+        )
     };
-    reader.inner.put(5, build_efe_icb(2048, 2048, 60));
-    reader.inner.put(60, dir);
-    reader.inner.put(7, build_efe_icb(123, 2048, 0));
 
-    let err = read_directory(
-        &mut reader,
-        &mut 0,
-        &MetaMap::contiguous(0),
-        5,
-        "ROOT",
-        0,
-        &mut 0,
-        &mut HashSet::new(),
-        true,
-    )
-    .expect_err("an unreadable entry ICB must fail the scan, not report size 0");
+    let root = walk(|lba| Error::DiscRead {
+        sector: u64::from(lba),
+        status: None,
+        sense: None,
+    })
+    .expect("one unreadable File Entry must not fail the walk");
+    assert_eq!(root.entries.len(), 1);
+    assert_eq!(root.entries[0].size, 0);
+
+    assert!(matches!(walk(|_| Error::Halted), Err(Error::Halted)));
+    let hung = walk(|_| crate::udf::fixture::timed_out());
     assert!(
-        matches!(err, Error::DiscRead { sector: 7, .. }),
-        "the propagated error must name the sector that failed, got {err:?}"
+        hung.is_err_and(|e| e.is_scsi_transport_failure()),
+        "a hung drive is no damaged entry"
     );
 }
 

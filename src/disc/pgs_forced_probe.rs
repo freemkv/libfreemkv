@@ -18,6 +18,12 @@ use crate::sector::SectorSource;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+// Ranges the sampled-sector bookkeeping walked, for the tests.
+#[cfg(test)]
+thread_local! {
+    static SEEN_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 use crate::consts::SECTOR_BYTES;
 // Read the clip in ~2 MiB chunks: a whole number of AACS aligned units (3 sectors / 6144 B;
 // 1023 = 341 units).
@@ -625,6 +631,8 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
     let cells = crate::udf::merge_ranges(&cells);
     let total: u64 = cells.iter().map(|c| u64::from(c.1)).sum();
     let repeat = shared_sectors(&cells, &cache.seen) * 2 > total;
+    #[cfg(test)]
+    SEEN_STEPS.with(|c| c.set(c.get() + cells.len() + cache.seen.len()));
     if repeat && cache.repeated >= REPEAT_BUDGET_SECTORS {
         if !std::mem::replace(&mut cache.warned, true) {
             tracing::warn!(

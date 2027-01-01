@@ -1010,3 +1010,26 @@ fn a_kept_reservation_is_reported() {
     assert_eq!(warns, 1, "{events:?}");
     assert!(!RELEASED.load(Ordering::SeqCst));
 }
+
+// A release skipped on degraded storage is still owed: the drop says it was kept.
+#[test]
+fn a_release_that_was_skipped_is_reported_at_the_drop() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static RELEASED: AtomicBool = AtomicBool::new(false);
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = WritebackFile::create(&dir.path().join("skipped.bin")).unwrap();
+    w.hinted = true;
+    w.release = |_| {
+        RELEASED.store(true, Ordering::SeqCst);
+        Ok(())
+    };
+    w.flush.note_gave_up();
+    w.release_reservation().unwrap();
+    assert!(w.hinted, "a skipped release is not a done one");
+    let (_, events) = crate::testlog::capture(|| drop(w));
+    let kept = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.message().contains("reservation kept"));
+    assert_eq!(kept.count(), 1, "{events:?}");
+    assert!(!RELEASED.load(Ordering::SeqCst));
+}

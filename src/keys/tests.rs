@@ -5162,3 +5162,58 @@ fn an_unreadable_key_file_still_passes_clear_content() {
         assert_eq!(got, want, "{media:?}: whole disc");
     }
 }
+
+// A file whose extents split an aligned unit: an image copy loses that unit, not the disc.
+#[test]
+fn an_image_copy_blanks_a_unit_split_between_extents() {
+    use crate::udf::fixture::MemDisc;
+    let mut plain = vec![0u8; 4 * ALIGNED_UNIT_LEN];
+    plain
+        .chunks_mut(192)
+        .for_each(|p| (p[0], p[4], p[5]) = (0xC0, 0x47, 9));
+    let mut wire = plain.clone();
+    for unit in wire.chunks_mut(ALIGNED_UNIT_LEN) {
+        assert!(encrypt_unit(unit, &K1));
+    }
+    let source = || {
+        let mut disc = MemDisc::new();
+        disc.put_bytes(100, &wire[..4 * 2048]);
+        disc.put_bytes(300, &wire[4 * 2048..]);
+        disc
+    };
+    let fx = two_units();
+    let mut set = KeyRing::keyed_for_test(&fx.disc, K1, &[(100, 104), (300, 308)]);
+    Arc::get_mut(&mut set.0).unwrap().spans = vec![(100, 4, 100), (300, 8, 299)];
+    // Unit 1 is sector 103, then 300 and 301.
+    let mut want = masked(&plain);
+    want[3 * 2048..6 * 2048].fill(0);
+
+    let mut r = set
+        .decrypting(source(), None, StopKind::Image, false)
+        .unwrap();
+    let (mut a, mut b) = (vec![1u8; 4 * 2048], vec![1u8; 8 * 2048]);
+    assert_eq!(r.read_sectors(100, 4, &mut a, false).unwrap(), a.len());
+    assert_eq!(r.read_sectors(300, 8, &mut b, false).unwrap(), b.len());
+    assert!(masked(&[a, b].concat()) == want);
+    assert_eq!(r.blanked_units(), 1);
+
+    // Sector by sector: the same bytes, counted once.
+    let mut r = set
+        .decrypting(source(), None, StopKind::Image, false)
+        .unwrap();
+    let mut got = Vec::new();
+    for lba in (100..104).chain(300..308) {
+        let mut one = vec![1u8; 2048];
+        r.read_sectors(lba, 1, &mut one, false).unwrap();
+        got.extend(one);
+    }
+    assert!(masked(&got) == want);
+    assert_eq!(r.blanked_units(), 1);
+
+    // A title rip still stops.
+    let mut r = set
+        .decrypting(source(), None, set.title_stop(), false)
+        .unwrap();
+    let got = r.read_sectors(300, 1, &mut [0u8; 2048], false);
+    assert!(matches!(got, Err(Error::DecryptFailed)), "{got:?}");
+}

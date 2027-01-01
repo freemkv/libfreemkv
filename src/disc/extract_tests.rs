@@ -1798,6 +1798,27 @@ fn an_unreadable_file_entry_loses_that_file_not_the_tree() {
     assert!(!res.complete && !res.halted);
 }
 
+// A File Entry that fails from the first read, the mount's, still costs only its file.
+#[test]
+fn a_file_entry_that_never_reads_loses_that_file_not_the_tree() {
+    let mut disc = FailAt(two_clip_disc(), PART_START + 24, Some(0x02), 1);
+    let out = TmpDir::new("never_fe");
+    let res = clear_disc()
+        .extract_tree(
+            &mut disc,
+            out.path(),
+            &ExtractOptions::default(),
+            &crate::ctx::Ctx::default(),
+        )
+        .expect("extract");
+    assert_eq!(
+        read_out(out.path(), "BDMV/STREAM/00002.m2ts"),
+        Some(vec![0x22; 3 * 2048])
+    );
+    assert!(read_out(out.path(), "BDMV/STREAM/00001.m2ts").is_none());
+    assert!(!res.complete && !res.halted);
+}
+
 // A bus that dies at the second read of one sector: from then on every read fails.
 struct DiesAt(MemDisc, u32, u32);
 impl SectorSource for DiesAt {
@@ -3528,10 +3549,13 @@ fn keyless_whole_disc_read_passes_a_clear_unit_split_across_extents() {
     let (clear, encrypted) = split_file_contents();
     let got = read_split_file(&clear, SPLIT_B).expect("clear content is not a decrypt failure");
     assert_eq!(got, clear[4 * SECTOR_BYTES..8 * SECTOR_BYTES]);
-    assert!(matches!(
-        read_split_file(&encrypted, SPLIT_B),
-        Err(Error::DecryptFailed)
-    ));
+    // The cut-off unit is blanked; the rest is as on the disc.
+    let got = read_split_file(&encrypted, SPLIT_B).expect("one unit is lost, not the copy");
+    assert!(got[..2 * SECTOR_BYTES].iter().all(|&b| b == 0));
+    assert_eq!(
+        got[2 * SECTOR_BYTES..],
+        encrypted[6 * SECTOR_BYTES..8 * SECTOR_BYTES]
+    );
 }
 
 // So does its head, at the end of the earlier extent.
@@ -3540,10 +3564,9 @@ fn keyless_whole_disc_read_never_passes_the_ciphertext_head_of_a_split_unit() {
     let (clear, encrypted) = split_file_contents();
     let got = read_split_file(&clear, SPLIT_A).expect("clear content is not a decrypt failure");
     assert_eq!(got, clear[..4 * SECTOR_BYTES]);
-    assert!(matches!(
-        read_split_file(&encrypted, SPLIT_A),
-        Err(Error::DecryptFailed)
-    ));
+    let got = read_split_file(&encrypted, SPLIT_A).expect("one unit is lost, not the copy");
+    assert_eq!(got[..3 * SECTOR_BYTES], encrypted[..3 * SECTOR_BYTES]);
+    assert!(got[3 * SECTOR_BYTES..].iter().all(|&b| b == 0));
 }
 
 // A folder whose entries are damaged is listed empty; the copy says it is not whole.

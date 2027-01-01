@@ -974,6 +974,43 @@ fn jar_with_manifest(manifest: (&str, &[u8]), damage: Option<&[u8]>) -> Vec<u8> 
     jar
 }
 
+// `disc` mounted again with the list of the folder at `icb` cut short.
+fn cut_list(disc: &mut MemDisc, icb: u32) -> crate::udf::UdfFs {
+    let at = crate::udf::fixture::PART_START + icb;
+    let mut block = [0u8; 2048];
+    disc.read_sectors(at, 1, &mut block, false).expect("icb");
+    block[56..64].copy_from_slice(&(1u64 << 20).to_le_bytes());
+    disc.put_bytes(at, &block);
+    crate::udf::read_filesystem(disc).expect("fs")
+}
+
+// A cut JAR, BDJO or PLAYLIST list may hide the jar or playlist that decides: no guess.
+#[test]
+fn a_cut_folder_list_gives_no_guess() {
+    let hint_with = |jar: Vec<u8>, icb: u32| {
+        let (mut disc, _) = build_disc(
+            vec![
+                ("00800.mpls", build_mpls(7000, 6)),
+                ("00801.mpls", build_mpls(9000, 6)),
+            ],
+            vec![("00000.jar", jar)],
+            vec![("00000.bdjo", bdjo_with_autostart("00000"))],
+        );
+        let udf = cut_list(&mut disc, icb);
+        resolve(&mut disc, &udf, &[]).and_then(|h| h.playlist_id)
+    };
+    let class = build_class(&["00800.mpls"]);
+    let guess = build_jar(&[("com/studio/MainXlet.class", class)]);
+    for icb in [52, 54, 50] {
+        assert_eq!(hint_with(guess.clone(), icb), None, "{icb}");
+    }
+    // A manifest states the feature: it is no guess.
+    let dcx: &[u8] = br#"<dcx><disc><playlist id="00800" name="feature" durs="7000">
+        <audio id="01" lang="eng"/><audio id="02" lang="fra"/></playlist></disc></dcx>"#;
+    let manifest = jar_with_manifest(("00000/dcx.xml", dcx), None);
+    assert_eq!(hint_with(manifest, 52), Some(800));
+}
+
 #[test]
 fn an_unreadable_manifest_is_not_replaced_by_a_guess() {
     let dcx: &[u8] = br#"<dcx><disc><playlist id="00800" name="feature" durs="7000">

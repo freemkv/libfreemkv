@@ -585,3 +585,37 @@ fn a_title_key_file_is_sized_as_its_path_opens_it() {
         ["/AACS/VTKF001.AACS"]
     );
 }
+
+// An image holds a lost sector as zeros: one inside a key file gives way to a whole copy.
+#[test]
+fn read_first_prefers_a_whole_copy_to_one_with_a_lost_sector() {
+    use crate::error::{Error, Result};
+    use crate::udf::fixture::failed_read_call;
+    let candidates = ["/AACS/Unit_Key_RO.inf", "/AACS/DUPLICATE/Unit_Key_RO.inf"];
+    let holed = [[1u8; 2048], [0; 2048], [1; 2048]].concat();
+    let read = |dup: Result<Vec<u8>>| {
+        let mut dup = Some(dup);
+        super::read_first(&candidates, |p| {
+            if p.contains("DUPLICATE") {
+                dup.take().expect("read once")
+            } else {
+                Ok(holed.clone())
+            }
+        })
+        .expect("a copy")
+    };
+    assert_eq!(read(Ok(vec![0xAA])), [0xAA]);
+    let missing = Error::UdfNotFound {
+        path: String::new(),
+    };
+    assert!(read(Err(missing)) == holed);
+    let bad = Error::DiscRead {
+        sector: 7,
+        status: None,
+        sense: None,
+    };
+    assert!(read(Err(bad)) == holed);
+    assert!(read(Err(failed_read_call())) == holed);
+    let also_holed = [[2u8; 2048], [0; 2048], [2; 2048]].concat();
+    assert!(read(Ok(also_holed)) == holed);
+}

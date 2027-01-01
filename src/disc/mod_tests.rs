@@ -7170,9 +7170,24 @@ fn a_hanging_sector_under_the_structure_mount_is_damage() {
     let disc = structure_image(vec![], vec![], vec![], vec![]);
     let mut src = FaultyDisc::new(disc, &[PART_START + 20], timed_out, 0);
     let got = Disc::read_structure_files(&mut src);
+    assert!(matches!(&got, Ok(files) if files.is_empty()), "{got:?}");
+}
+
+// A live map records a cut stream folder too: the files it hides stay bus-encrypted.
+#[test]
+fn live_bus_map_records_a_cut_stream_folder() {
+    use crate::udf::fixture::PART_START;
+    let (mut mem, _) = bus_fixture(0x80);
+    let mut icb = [0u8; 2048];
+    mem.read_sectors(PART_START + 30, 1, &mut icb, false)
+        .expect("read");
+    icb[56..64].copy_from_slice(&(1u64 << 20).to_le_bytes());
+    mem.put_bytes(PART_START + 30, &icb);
+    let udf = crate::udf::read_filesystem(&mut mem).expect("fs");
+    let scan = Disc::bus_stream_files(&mut mem, &udf, true, no_pause()).expect(SPEC_BD_3_7_NOTE);
     assert!(
-        matches!(&got, Err(e) if !e.is_scsi_transport_failure()),
-        "{got:?}"
+        unmapped_paths(&scan).contains(&"/BDMV/STREAM"),
+        "{SPEC_BD_3_7_NOTE}"
     );
 }
 

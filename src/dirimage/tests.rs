@@ -1385,6 +1385,27 @@ fn a_file_removed_after_planning_names_the_file() {
     assert!(err.to_string().contains("00000.m2ts"), "got {err}");
 }
 
+// An unplugged or unmounted folder is a lost source, not one changed file; its mount point may
+// stay behind, empty.
+#[test]
+fn a_folder_that_is_gone_is_an_io_error() {
+    for emptied in [false, true] {
+        let (s, _, _) = bdmv_scratch();
+        let mut img = DirImage::open(s.path()).unwrap();
+        let fs = udf::read_filesystem(&mut img).unwrap();
+        let (lba, sectors) = fs
+            .file_extents(&mut img, "/BDMV/STREAM/00000.m2ts")
+            .unwrap()[0];
+        std::fs::remove_dir_all(s.path()).unwrap();
+        if emptied {
+            std::fs::create_dir(s.path()).unwrap();
+        }
+        let mut buf = vec![0u8; sectors as usize * SECTOR];
+        let got = img.read_sectors(lba, sectors as u16, &mut buf, false);
+        assert!(matches!(got, Err(Error::IoError { .. })), "{got:?}");
+    }
+}
+
 /// UDF reserves Unique IDs 1-15; only the root may be below 16.
 #[test]
 fn synthesized_unique_ids_avoid_the_reserved_range() {

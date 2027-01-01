@@ -1728,3 +1728,50 @@ fn packs_before_proven_ciphertext_are_counted() {
         assert_eq!(calls.get(), 2, "at {at}");
     }
 }
+
+// A drive that cannot read any of these sectors of a folder image.
+struct BadSectors {
+    image: crate::DirImage,
+    bad: Vec<u32>,
+}
+
+impl SectorSource for BadSectors {
+    fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], r: bool) -> Result<usize> {
+        let read = lba..lba + u32::from(count);
+        if self.bad.iter().any(|at| read.contains(at)) {
+            return Err(disc_read(lba));
+        }
+        self.image.read_sectors(lba, count, buf, r)
+    }
+}
+
+// Every sample of a set fails, but its crack scan kept packs: they judge another set's key,
+// found before it or after it.
+#[test]
+fn a_set_with_an_unreadable_sample_takes_another_sets_key() {
+    for locked_first in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("VIDEO_TS");
+        std::fs::create_dir(&video).unwrap();
+        let mut locked = vec![0; 1024 * 2048];
+        locked[64 * 2048..72 * 2048].copy_from_slice(&crate::css::checkable_sectors(&A, 8, 2).0);
+        let (keyed_name, locked_name) = match locked_first {
+            false => ("VTS_01_1.VOB", "VTS_02_1.VOB"),
+            true => ("VTS_02_1.VOB", "VTS_01_1.VOB"),
+        };
+        std::fs::write(video.join(keyed_name), title_vob(&A, 1).0).unwrap();
+        std::fs::write(video.join(locked_name), locked).unwrap();
+        let mut image = crate::DirImage::open(dir.path()).unwrap();
+        let fs = crate::udf::read_filesystem(&mut image).unwrap();
+        let path = format!("/VIDEO_TS/{locked_name}");
+        let lba = fs.file_extents(&mut image, &path).unwrap()[0].0;
+        let bad = [0, 137, 274, 411, 548, 685, 822, 960].map(|n| lba + n);
+        let mut src = BadSectors {
+            image,
+            bad: bad.to_vec(),
+        };
+        let css = DiscKeys::new(&fs, &mut src, None).expect("the kept packs prove the key");
+        let locked_group = usize::from(!locked_first);
+        assert_eq!(css_key(&css.groups[locked_group].keys), Some(A));
+    }
+}

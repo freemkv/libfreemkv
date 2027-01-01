@@ -402,6 +402,33 @@ fn packs_of_a_failed_read_are_counted_once() {
     assert_eq!(css.take_unopened(), 1);
 }
 
+// Ciphertext a scan proved shows the disc has CSS: a later pack no key opens is counted even
+// where its own run shows nothing.
+#[test]
+fn packs_of_a_hidden_vob_before_proven_ciphertext_are_counted() {
+    use super::tests::{B, found, sector};
+    let mut css = hidden_vobs();
+    let (wire, _) = sector(&B, false);
+    let mut other = DecryptKeys::None;
+    let mut scans = 0;
+    for at in [PART_START + 50_000, PART_START + 50_010] {
+        let mut buf = wire.clone();
+        css.decrypt_scanning(at, &mut buf, &mut other, &mut |_| {
+            scans += 1;
+            found(None).map(|mut s| {
+                for _ in 0..4 {
+                    s.marks.add(Verdict::Fail);
+                }
+                s
+            })
+        })
+        .unwrap();
+        assert!(buf == wire);
+        assert_eq!(css.take_unopened(), 1, "{at}");
+    }
+    assert_eq!(scans, 1);
+}
+
 // A key is carried within the gap it opened, never back into an earlier one.
 #[test]
 fn a_hidden_key_does_not_open_an_earlier_gap() {

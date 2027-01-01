@@ -4248,3 +4248,50 @@ fn an_over_long_language_class_lists_no_subtitles() {
         assert_eq!(lists(&class, &masters, &language).1, want, "{len}");
     }
 }
+
+// A gap no stream can fill is an empty slot: list order is then no numbering.
+#[test]
+fn a_missing_element_no_stream_can_be_is_an_empty_slot() {
+    let ac3 = || StackVal::CodingType("DOLBY_AC3_AUDIO".into());
+    let helper = || Construction {
+        binding_type: "F".into(),
+        args: vec![],
+    };
+    let run = |streams: &[Construction], arrays: &[Vec<usize>]| {
+        let titles = [TitleTables {
+            playlist: 800,
+            arrays: vec![0],
+        }];
+        let (labels, _, covered) =
+            title_labels(streams, arrays, &titles, &lang_enum_master(), |_| None);
+        assert!(covered[0], "{arrays:?}");
+        assert!(labels.is_empty(), "{arrays:?}: {labels:?}");
+    };
+    let between = [np(0, ac3()), helper(), np(1, ac3())];
+    run(&between, &[vec![0, usize::MAX, 2]]);
+    let head = [np(0, ac3()), np(1, ac3())];
+    run(&head, &[vec![usize::MAX, 0, 1]]);
+    let held = [np(0, ac3()), np(1, ac3()), np(2, ac3())];
+    run(&held, &[vec![0, usize::MAX, 2], vec![1]]);
+}
+
+// A title whose list of a type cannot be read did not agree with the others.
+#[test]
+fn a_title_whose_list_cannot_be_read_did_not_agree() {
+    let ac3 = || StackVal::CodingType("DOLBY_AC3_AUDIO".into());
+    let streams = [
+        np(0, ac3()),
+        np(1, ac3()),
+        np(0, ac3()),
+        np(2, ac3()),
+        np(1, ac3()),
+    ];
+    let arrays = [vec![0, 1], vec![2, usize::MAX, 4]];
+    let title = |playlist, array| TitleTables {
+        playlist,
+        arrays: vec![array],
+    };
+    let titles = [title(800, 0), title(801, 1)];
+    let (labels, _, _) = title_labels(&streams, &arrays, &titles, &lang_enum_master(), |_| None);
+    assert!(labels.is_empty(), "{labels:?}");
+}
