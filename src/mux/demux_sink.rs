@@ -14,8 +14,8 @@ use crate::mux::hevc::{
     append_length_prefixed_as_annex_b_sized, avcc_to_annex_b, hvcc_to_annex_b, nal_length_size,
 };
 use crate::mux::mpg::pack::{
-    PACK_BYTES, PACK_HEADER_BYTES, PRIVATE_STREAM_1, PesFields, pack_header, padding_pes,
-    pes_header, stuff_pes_header,
+    MIN_PADDING_PES, PACK_BYTES, PACK_HEADER_BYTES, PRIVATE_STREAM_1, PesFields, pack_header,
+    padding_pes, pes_header, stuff_pes_header,
 };
 use crate::mux::timeline::TimelineContinuity;
 use crate::pes::{PesFrame, PesSink};
@@ -717,7 +717,9 @@ impl EsWriter for VobSubWriter {
             // Fill the pack: too small a gap for a padding packet is header stuffing.
             match PACK_BYTES - pack.len() {
                 0 => {}
-                gap @ 1..=5 => stuff_pes_header(&mut pack, PACK_HEADER_BYTES, gap),
+                gap if gap < MIN_PADDING_PES => {
+                    stuff_pes_header(&mut pack, PACK_HEADER_BYTES, gap);
+                }
                 gap => pack.extend(padding_pes(gap)),
             }
             w.write_all(&pack)?;
