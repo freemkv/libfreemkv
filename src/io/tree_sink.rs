@@ -32,6 +32,10 @@ pub struct TreeSink {
     unsynced: Arc<Mutex<Option<PathBuf>>>,
     // The directory flush (a seam so tests can count it).
     sync_dir: fn(&Path),
+    // Free space of the folder (a seam for tests).
+    free_space: fn(&Path) -> Option<u64>,
+    // A file's identity (a seam for tests).
+    identity: fn(&Path) -> io::Result<(u64, u64)>,
 }
 
 impl TreeSink {
@@ -54,6 +58,8 @@ impl TreeSink {
             halt: None,
             unsynced: Arc::default(),
             sync_dir: crate::io::fsync::dir,
+            free_space: available_space,
+            identity: file_identity,
         })
     }
 
@@ -81,6 +87,18 @@ impl TreeSink {
     #[cfg(test)]
     pub(crate) fn with_dir_sync(mut self, f: fn(&Path)) -> Self {
         self.sync_dir = f;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_free_space(mut self, f: fn(&Path) -> Option<u64>) -> Self {
+        self.free_space = f;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_identity(mut self, f: fn(&Path) -> io::Result<(u64, u64)>) -> Self {
+        self.identity = f;
         self
     }
 
@@ -130,10 +148,11 @@ impl TreeSink {
         Ok(())
     }
 
-    /// Refuse up front when `required` bytes will not fit (best-effort: only where the
-    /// platform reports free space).
-    pub(crate) fn reserve(&self, required: u64) -> Result<()> {
-        match available_space(&self.dest) {
+    /// Refuse up front when `files` (host path, bytes) will not fit (best-effort: only where
+    /// the platform reports free space).
+    pub(crate) fn reserve(&self, files: &[(&Path, u64)]) -> Result<()> {
+        let required = files.iter().fold(0u64, |sum, f| sum.saturating_add(f.1));
+        match (self.free_space)(&self.dest) {
             Some(available) if available < required => Err(Error::DirInsufficientSpace {
                 required,
                 available,
@@ -156,7 +175,7 @@ impl TreeSink {
         let mut partial = with_partial_suffix(&final_path);
         // The volume may read this name as a file already published (Unicode spelling):
         // never truncate that one, write under a name no disc file has.
-        let taken = file_identity(&partial).is_ok_and(|id| {
+        let taken = (self.identity)(&partial).is_ok_and(|id| {
             let done = self.published.lock().unwrap_or_else(|e| e.into_inner());
             done.contains(&id)
         });
@@ -469,6 +488,12 @@ pub(crate) fn is_windows_reserved(base: &str) -> bool {
     })
 }
 
+// Free bytes from a volume's block counts.
+#[cfg(unix)]
+fn free_bytes(_blocks: u64, available: u64, block_size: u64) -> Option<u64> {
+    Some(available.saturating_mul(block_size))
+}
+
 /// Available free bytes on the filesystem holding `dir`, or `None` when the
 /// platform doesn't expose it (the free-space gate is then skipped).
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -482,11 +507,10 @@ pub(crate) fn available_space(dir: &Path) -> Option<u64> {
     if rc != 0 {
         return None;
     }
-    // `statvfs` field integer widths differ by platform; cast both to `u64`
-    // for the product (no-op where already `u64` — allow lint for portability).
-    #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
-    let avail = (st.f_bavail as u64).saturating_mul(st.f_frsize as u64);
-    Some(avail)
+    // `statvfs` field widths differ by platform.
+    #[allow(clippy::unnecessary_cast)]
+    let (blocks, available, size) = (st.f_blocks as u64, st.f_bavail as u64, st.f_frsize as u64);
+    free_bytes(blocks, available, size)
 }
 
 // macOS `statvfs` counts blocks in 32 bits, which wraps on a large volume; `statfs` uses 64.
@@ -498,7 +522,10 @@ pub(crate) fn available_space(dir: &Path) -> Option<u64> {
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: `cpath` is NUL-terminated and outlives the call; `st` is a live out-buffer.
     let rc = unsafe { libc::statfs(cpath.as_ptr(), &mut st) };
-    (rc == 0).then(|| st.f_bavail.saturating_mul(u64::from(st.f_bsize)))
+    if rc != 0 {
+        return None;
+    }
+    free_bytes(st.f_blocks, st.f_bavail, u64::from(st.f_bsize))
 }
 
 // Windows has no `statvfs`; queries free space via `GetDiskFreeSpaceExW` (declared directly

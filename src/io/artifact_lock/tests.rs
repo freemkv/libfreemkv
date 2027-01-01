@@ -1386,3 +1386,31 @@ fn an_open_refusal_is_no_token_only_for_a_non_regular_file() {
     let eio = io::Error::from_raw_os_error(libc::EIO);
     assert!(!os::open_retryable(&eio, &gone));
 }
+
+// A volume that folds case gives both spellings one sidecar, which an OS lock that does not
+// exclude inside one process cannot tell.
+#[test]
+fn two_cases_of_one_name_have_one_holder_where_the_volume_folds() {
+    let (dir, out) = artifact();
+    let other = out.with_file_name("movie.iso");
+    let real_ids = |f: &File, p: &Path| (os::file_id(f), os::path_id(p));
+    let take = |path: &Path, window: Duration| {
+        ArtifactLock::acquire_ids(path, &[], &Halt::new(), window, &real_ids, &|_| Ok(true))
+    };
+    let holder = take(&out, WINDOW).expect("first taker");
+    let second = take(&other, Duration::from_millis(100));
+    if crate::io::tree_sink::dir_is_case_insensitive(dir.path()) {
+        assert!(
+            matches!(second, Err(Error::TimedOut { .. })),
+            "two holders of one file: {second:?}"
+        );
+        holder.delete().unwrap();
+        take(&other, WINDOW).expect("free again after delete");
+    } else {
+        drop(second.expect("two different files"));
+        // A sidecar removed from outside does not make the two names one file.
+        std::fs::remove_file(lock_path(&out)).unwrap();
+        take(&other, Duration::from_millis(100)).expect("still two different files");
+        drop(holder);
+    }
+}

@@ -1236,3 +1236,31 @@ fn durable_sync_file_takes_its_stall_window_from_the_storage() {
     // Far under the 60 s of the default timing.
     assert!(started.elapsed() < Duration::from_secs(30));
 }
+
+// Linux reports a writeback error to one fsync only.
+#[test]
+fn a_sync_error_is_not_forgotten_by_the_next_sync() {
+    let lost = Lost::default();
+    assert!(lost.check(Ok(())).is_ok());
+    assert!(lost.check(Err(io::Error::from_raw_os_error(5))).is_err());
+    let again = lost.check(Ok(())).expect_err("the error is still owed");
+    assert_eq!(again.raw_os_error(), Some(5));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_volume_without_a_full_flush_gets_a_plain_one() {
+    for errno in [libc::ENOTSUP, libc::ENODEV, libc::ENOTTY] {
+        let r = full_or_plain(Err(io::Error::from_raw_os_error(errno)), || Ok(()));
+        assert!(r.is_ok(), "errno {errno}: {r:?}");
+    }
+    let asked = std::cell::Cell::new(false);
+    let plain = || -> io::Result<()> {
+        asked.set(true);
+        Ok(())
+    };
+    let r = full_or_plain(Err(io::Error::from_raw_os_error(libc::EIO)), plain);
+    assert_eq!(r.unwrap_err().raw_os_error(), Some(libc::EIO));
+    assert!(full_or_plain(Ok(()), plain).is_ok());
+    assert!(!asked.get());
+}
