@@ -271,6 +271,14 @@ pub(crate) struct Inner {
 }
 
 impl Inner {
+    // Pieces left to the proof on arrival. With the segment table hidden the keyed ones are in
+    // `arrival` too (`build`), already proven.
+    pub(crate) fn lazy_pieces(&self) -> usize {
+        let hidden = self.segments_hidden && self.content_format == ContentFormat::BdTs;
+        let keyed = if hidden { self.keyed } else { 0 };
+        self.arrival.len().saturating_sub(self.clear + keyed)
+    }
+
     // A piece no key proved: its spans, and for a Blu-ray its on-arrival proof.
     fn add_unproven(&mut self, p: evidence::Piece) {
         self.spans.extend(p.spans.iter().copied());
@@ -468,7 +476,7 @@ impl KeyRing {
             declared: i.n_decl,
             keyed: i.keyed,
             clear: i.clear,
-            lazy: i.arrival.len() - i.clear.min(i.arrival.len()),
+            lazy: i.lazy_pieces(),
             forensic: i.forensic,
             origin: i.origin,
             best_effort: i.best_effort,
