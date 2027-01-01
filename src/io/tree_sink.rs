@@ -354,7 +354,8 @@ fn bound_component(name: &str, unit: fn(char) -> usize) -> String {
         room -= unit(c);
         stem.push(c);
     }
-    format!("{}{ext}", stem.trim_end_matches([' ', '.']))
+    // The cut can leave no name, or a reserved one: the rules every name follows, again.
+    sanitize_component(&format!("{}{ext}", stem.trim_end_matches([' ', '.'])))
 }
 
 // Cut `name` if the volume refuses it: by the host's own unit, then by bytes for a volume
