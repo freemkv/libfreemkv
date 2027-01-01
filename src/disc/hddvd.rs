@@ -507,9 +507,9 @@ fn xpl_depth_within_limit(text: &str) -> bool {
                 depth = depth.saturating_sub(1);
                 i = after(i, b">");
             }
-            Some(b'?') => i = after(i, b"?>"),
-            Some(b'!') if b[i..].starts_with(b"<!--") => i = after(i, b"-->"),
-            Some(b'!') if b[i..].starts_with(b"<![CDATA[") => i = after(i, b"]]>"),
+            Some(b'?') => i = after(i + 2, b"?>"),
+            Some(b'!') if b[i..].starts_with(b"<!--") => i = after(i + 4, b"-->"),
+            Some(b'!') if b[i..].starts_with(b"<![CDATA[") => i = after(i + 9, b"]]>"),
             // `<!DOCTYPE …>` and friends. An internal subset is not tracked;
             // `allow_dtd` is off by default, so such a document is rejected by
             // the parser anyway.
@@ -579,10 +579,16 @@ fn parse_xpl_titles(xpl: &[u8]) -> Vec<XplTitle> {
     };
     let text = String::from_utf8_lossy(xpl);
     if !xpl_depth_within_limit(&text) {
+        tracing::warn!(target: "freemkv::disc", "playlist nests too deep: not parsed");
         return Vec::new();
     }
-    let Ok(doc) = roxmltree::Document::parse(&text) else {
-        return Vec::new();
+    let doc = match roxmltree::Document::parse(&text) {
+        Ok(doc) => doc,
+        Err(e) => {
+            tracing::warn!(target: "freemkv::disc", error = %e,
+                "playlist is not valid XML: not parsed");
+            return Vec::new();
+        }
     };
     let local = |n: &roxmltree::Node, name: &str| n.tag_name().name() == name;
 
@@ -604,11 +610,12 @@ fn parse_xpl_titles(xpl: &[u8]) -> Vec<XplTitle> {
             .attribute("titleNumber")
             .and_then(|s| s.trim().parse::<u16>().ok())
             .unwrap_or(0);
-        let name = tnode
-            .attribute("displayName")
-            .or_else(|| tnode.attribute("id"))
-            .unwrap_or("")
-            .to_string();
+        let name = crate::labels::display_text(
+            tnode
+                .attribute("displayName")
+                .or_else(|| tnode.attribute("id"))
+                .unwrap_or(""),
+        );
         let duration_secs = tnode
             .attribute("titleDuration")
             .and_then(|s| parse_timecode(s, time_base))
@@ -774,7 +781,9 @@ fn compose_xpl_titles(
         }
         // A clip absent from the disc (or dropped by MAX_HDDVD_CLIPS) is equally
         // unrenderable: drop the title rather than emit it short.
-        if t.clips.iter().any(|c| !clip_extents.contains_key(&c.evo)) {
+        if let Some(gone) = t.clips.iter().find(|c| !clip_extents.contains_key(&c.evo)) {
+            tracing::warn!(target: "freemkv::disc", title = t.number, clip = ?gone.evo,
+                "playlist title names a clip that is not on the disc; title dropped");
             continue;
         }
         let mut extents = Vec::new();
