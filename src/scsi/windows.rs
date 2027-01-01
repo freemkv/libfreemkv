@@ -29,7 +29,7 @@ const PROPERTY_STANDARD_QUERY: u32 = 0;
 
 /// Conservative fallback when the adapter MaximumTransferLength query
 /// fails — 64 KiB is universally safe for SPTD on any Windows storage
-/// stack. Also the floor we clamp a reported value up to.
+/// stack. Also the floor for a reported length; the adapter's page limit may go below it.
 const WINDOWS_MIN_TRANSFER_BYTES: usize = 64 * 1024;
 
 const SCSI_IOCTL_DATA_OUT: u8 = 0;
@@ -86,8 +86,8 @@ struct StoragePropertyQuery {
     AdditionalParameters: [u8; 1],
 }
 
-// Prefix of `STORAGE_ADAPTER_DESCRIPTOR` (winioctl.h) up to `MaximumTransferLength`; the driver
-// fills the whole thing, we only read this prefix.
+// Mirrors `STORAGE_ADAPTER_DESCRIPTOR` (winioctl.h). The driver may fill less of it: trust only
+// what the returned byte count covers.
 #[repr(C)]
 #[allow(non_snake_case)]
 struct StorageAdapterDescriptor {
@@ -100,12 +100,12 @@ struct StorageAdapterDescriptor {
     AdapterScansDown: u8,
     CommandQueueing: u8,
     AcceleratedTransfer: u8,
-    // STORAGE_BUS_TYPE is an `int`-sized enum (4 bytes), not a byte: with
-    // the preceding BOOLEANs filling 20..24, `BusType` sits at offset 24
-    // and the USHORT version fields follow at 28/30, matching winioctl.h.
-    BusType: u32,
+    // BusType is a BYTE at 24; the USHORT versions follow at 26 and 28.
+    BusType: u8,
     BusMajorVersion: u16,
     BusMinorVersion: u16,
+    SrbType: u8,
+    AddressType: u8,
 }
 
 /// `STORAGE_DEVICE_NUMBER` (winioctl.h): DeviceType, DeviceNumber, PartitionNumber.
@@ -155,10 +155,9 @@ unsafe extern "system" {
 
 pub struct SptiTransport {
     handle: isize,
-    /// Adapter MaximumTransferLength in bytes, queried once at open via
-    /// IOCTL_STORAGE_QUERY_PROPERTY and clamped to at least
-    /// [`WINDOWS_MIN_TRANSFER_BYTES`]. A single READ larger than this fails
-    /// `DeviceIoControl` outright, so [`crate::Drive::read`] chunks to it.
+    /// Largest transfer in bytes, from the adapter's length and page limits, queried once at
+    /// open (see `transfer_limit`). A single READ larger than this fails `DeviceIoControl`
+    /// outright, so [`crate::Drive::read`] chunks to it.
     max_transfer: usize,
     /// Adapter `AlignmentMask` (STORAGE_ADAPTER_DESCRIPTOR, ntddscsi.h / winioctl.h), queried
     /// alongside `max_transfer`. `0` (common on USB bridges) means no alignment requirement; a
