@@ -426,6 +426,10 @@ impl TrueHdParser {
                     }
                     AuCheck::Corrupt(r) => {
                         if self.resync_pending {
+                            // A major sync that is here and fails is damage, not the gap's cut.
+                            if r == DropReason::MajorSyncCrc {
+                                self.gap_run = false;
+                            }
                             // Part of the current drop-forward run — collateral.
                             drop_reason = Some(DropReason::Resync);
                         } else {
