@@ -275,6 +275,7 @@ fn extended_major_sync_crc_validates_and_rejects() {
     for (i, b) in ms.iter_mut().enumerate().take(mshdr - 4) {
         *b = (0x37u8).wrapping_add((i as u8).wrapping_mul(0x53));
     }
+    ms[..4].copy_from_slice(&MAJOR_SYNC);
     ms[25] |= 1; // extension flag → selects the extended header size
     ms[26] = (ms[26] & 0x0F) | ((n as u8) << 4); // extension word count in high nibble
 
@@ -1360,6 +1361,9 @@ fn an_access_unit_carries_the_source_of_the_packet_it_began_in() {
 fn major_sync_header_size_needs_every_declared_byte() {
     let ms = |len: usize, ext: bool, n: u8| {
         let mut v = vec![0u8; len];
+        if len >= 4 {
+            v[..4].copy_from_slice(&MAJOR_SYNC);
+        }
         if ext && len > 26 {
             v[25] = 1;
             v[26] = n << 4;
@@ -1624,4 +1628,22 @@ fn drop_reason_labels_are_the_logged_names() {
     assert_eq!(DropReason::Length.as_str(), "length");
     assert_eq!(DropReason::Resync.as_str(), "resync");
     assert_eq!(DropReason::TrackPoisoned.as_str(), "track-poisoned");
+}
+
+// An MLP major sync has no extension flag: byte 25 belongs to the words its checksum covers.
+#[test]
+fn an_mlp_major_sync_has_no_header_extension() {
+    let mut u = make_truehd_unit(200);
+    u[4..8].copy_from_slice(&0xF872_6FBBu32.to_be_bytes());
+    u[29] |= 1;
+    finalize_major_sync(&mut u);
+    let mut bad = valid_normal_au();
+    bad[0] ^= 0x10;
+
+    let mut parser = TrueHdParser::new();
+    let mut frames = parser.parse(&make_pes([&u[..], &bad, &u].concat(), Some(90_000)));
+    frames.extend(parser.flush());
+    assert_eq!(mlp_major_sync_header_size(&u[4..]), Some(28));
+    assert_eq!(frames.len(), 2);
+    assert_eq!(parser.dropped_frames(), 1);
 }

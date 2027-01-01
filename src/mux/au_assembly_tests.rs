@@ -998,3 +998,14 @@ fn a_pts_fragment_opened_among_a_pictures_headers_times_that_picture() {
     let pts: Vec<_> = out.iter().map(|au| au.pts).collect();
     assert_eq!(pts, [Some(1000), None]);
 }
+
+#[test]
+fn one_push_cannot_make_unbounded_access_units() {
+    let mut a = AuAssembler::mpeg2();
+    let stream = [0x00, 0x00, 0x01, MP2_PICTURE].repeat(70_000);
+    assert_eq!(a.push(&stream, None, None, None, false).len(), 65_536);
+    let mut next = a.push(&bdu(MP2_PICTURE, 0x22, 10), None, None, None, false);
+    next.extend(a.flush());
+    assert_eq!(next.len(), 1);
+    assert!(next[0].discontinuity);
+}
