@@ -3036,3 +3036,17 @@ fn autodetect_under_a_cancelled_token_is_halted() {
     let e = r.err();
     assert!(matches!(e, Some(Error::Halted)), "{e:?}");
 }
+
+// The caller's "no drive" case is the one without a path.
+#[test]
+fn autodetect_names_no_path_for_a_node_that_is_gone() {
+    let paths = ["/dev/sg0".to_string()];
+    let r = autodetect_from(paths, None, |p| {
+        Err(Error::DeviceNotFound { path: p.into() })
+    });
+    let e = r.err();
+    assert!(
+        matches!(&e, Some(Error::DeviceNotFound { path }) if path.is_empty()),
+        "{e:?}"
+    );
+}
