@@ -85,8 +85,12 @@ fn parse_with_budget(
         // Phase C — find ALL binding-class candidates (audio + subtitle often
         // split across two classes on Deluxe). Each gets its own `<clinit>`
         // walk; constructions union into a single stream list.
-        let binding_classes =
-            find_binding_classes_in(&mut classes, &master_table.class_name_set(), &mut budget);
+        let binding_classes = find_binding_classes_in(
+            &mut classes,
+            &master_table.class_name_set(),
+            master_table.language_class(),
+            &mut budget,
+        );
         if binding_classes.is_empty() {
             tracing::info!(
                 jar = ?entry_name,
@@ -718,17 +722,28 @@ fn find_binding_classes(
     master_enum_classes: &HashSet<&str>,
     budget: &mut u64,
 ) -> Vec<(String, usize)> {
-    find_binding_classes_in(&mut Classes::Jar(archive), master_enum_classes, budget)
+    let language = master_enum_classes
+        .iter()
+        .find(|c| c.contains("Lang"))
+        .copied()
+        .unwrap_or_default();
+    find_binding_classes_in(
+        &mut Classes::Jar(archive),
+        master_enum_classes,
+        language,
+        budget,
+    )
 }
 
 fn find_binding_classes_in(
     classes: &mut Classes<'_, '_>,
     master_enum_classes: &HashSet<&str>,
+    language: &str,
     budget: &mut u64,
 ) -> Vec<(String, usize)> {
     const MIN_GETSTATIC: usize = 4;
-    // `(entry name, getstatic count, audio CodingTypes, lists subtitles)`.
-    let mut candidates: Vec<(String, usize, usize, bool)> = Vec::new();
+    // `(entry name, getstatic count, audio CodingTypes, lists subtitles, builds enum objects)`.
+    let mut candidates: Vec<(String, usize, usize, bool, bool)> = Vec::new();
     classes.for_each(budget, |class_name, class| {
         // A master enum's own <clinit> reads every constant into $VALUES; it is not a binding.
         if class
@@ -739,14 +754,13 @@ fn find_binding_classes_in(
         }
         let count = count_master_enum_getstatic(class, master_enum_classes);
         if count >= MIN_GETSTATIC {
-            let (audio, subtitles) = lists(class, master_enum_classes);
-            candidates.push((class_name.to_string(), count, audio, subtitles));
+            let (audio, subtitles, objects) = lists(class, master_enum_classes, language);
+            candidates.push((class_name.to_string(), count, audio, subtitles, objects));
         }
     });
     candidates.sort_by_key(|c| std::cmp::Reverse(c.1));
-    // Top candidates only — anything significantly below the top one
-    // is noise. We keep candidates whose count is at least 40% of the
-    // top, capped at 4 total (audio + subtitle + future use).
+    // Anything well below the top candidate is noise: keep at most 4 with at least 40% of its
+    // count. The two rescues below may each add one class, so at most 6 are decoded.
     let Some(top) = candidates.first().map(|c| c.1) else {
         return Vec::new();
     };
@@ -762,12 +776,14 @@ fn find_binding_classes_in(
     {
         candidates.push(dropped.remove(i));
     }
-    // And the mirror: many audios and few subtitles.
-    if candidates.iter().any(|c| c.2 > 0)
-        && !candidates.iter().any(|c| c.3)
-        && let Some(i) = dropped.iter().position(|c| c.2 == 0)
-    {
-        candidates.push(dropped.remove(i));
+    // And the mirror: many audios and few subtitles. A class known to list subtitles goes first;
+    // any other is a guess, not made when a kept class builds enum objects of its own.
+    if candidates.iter().any(|c| c.2 > 0) && !candidates.iter().any(|c| c.3) {
+        let guess = !candidates.iter().any(|c| c.4);
+        let known = dropped.iter().position(|c| c.2 == 0 && c.3);
+        if let Some(i) = known.or_else(|| dropped.iter().position(|c| guess && c.2 == 0)) {
+            candidates.push(dropped.remove(i));
+        }
     }
     for (class, count, ..) in &dropped {
         tracing::debug!(class = ?class, count, "deluxe: class below the binding cut, not read");
@@ -784,14 +800,19 @@ thread_local! {
     static DESCRIPTORS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-// What this class's `<clinit>` states it lists: how many audio `CodingType`s it reads, and
-// whether it lists subtitles (a subtitle `CodingType`, or a constructor taking a master enum
-// and no `CodingType`).
-fn lists(class: &ClassFile, master_enum_classes: &HashSet<&str>) -> (usize, bool) {
-    let (mut audio, mut subtitles) = (0, false);
+// What this class's `<clinit>` states it lists: its audio `CodingType` reads, whether it lists
+// subtitles (a subtitle `CodingType`, or a constructor taking a Language and no `CodingType`),
+// and whether it builds an object from any master enum.
+fn lists(
+    class: &ClassFile,
+    master_enum_classes: &HashSet<&str>,
+    language: &str,
+) -> (usize, bool, bool) {
+    let (mut audio, mut subtitles, mut objects) = (0, false, false);
     let Some(code) = clinit(class) else {
-        return (audio, subtitles);
+        return (audio, subtitles, objects);
     };
+    let mut judged: HashSet<*const u8> = HashSet::new();
     for insn in code.instructions() {
         if insn.opcode != GETSTATIC && insn.opcode != INVOKESPECIAL {
             continue;
@@ -811,20 +832,29 @@ fn lists(class: &ClassFile, master_enum_classes: &HashSet<&str>) -> (usize, bool
                 }
             }
         } else if member.name == "<init>"
+            && !subtitles
             && member.descriptor.len() <= MAX_DESCRIPTOR_BYTES
-            && !member.descriptor.contains('[')
-            && !member.descriptor.contains(BD_CODING_TYPE_CLASS)
+            // Each descriptor is read once: any number of instructions can name the same one.
+            && judged.insert(member.descriptor.as_ptr())
         {
+            // Tests count the descriptors read.
             #[cfg(test)]
             DESCRIPTORS_READ.with(|n| n.set(n.get() + 1));
-            // Each `L<class>;` parameter of the descriptor.
-            subtitles |= member.descriptor.split(';').any(|part| {
-                part.split_once('L')
-                    .is_some_and(|(_, class)| master_enum_classes.contains(class))
-            });
+            if !member.descriptor.contains('[') && !member.descriptor.contains(BD_CODING_TYPE_CLASS)
+            {
+                // Each `L<class>;` parameter of the descriptor.
+                for (_, class) in member
+                    .descriptor
+                    .split(';')
+                    .filter_map(|p| p.split_once('L'))
+                {
+                    subtitles |= class == language;
+                    objects |= master_enum_classes.contains(class);
+                }
+            }
         }
     }
-    (audio, subtitles)
+    (audio, subtitles, objects)
 }
 
 /// Count `getstatic` instructions in this class's `<clinit>` whose
@@ -1521,6 +1551,15 @@ impl MasterEnumTable {
                 .by_class
                 .get(class)
                 .is_some_and(|(kind, _)| matches!(*kind, "Language" | "Purpose"))
+    }
+
+    // The class of the Language enum, or "" when none was found.
+    fn language_class(&self) -> &str {
+        let found = self
+            .by_class
+            .iter()
+            .find(|(_, (kind, _))| *kind == "Language");
+        found.map_or("", |(class, _)| class.as_str())
     }
 
     fn class_name_set(&self) -> HashSet<&str> {
