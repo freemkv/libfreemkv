@@ -79,6 +79,20 @@ impl HoldMark {
         };
     }
 
+    /// An open failed: back to `before`. What was learned meanwhile of the drives let go stays.
+    pub(crate) fn put_back(&mut self, mut before: HoldMark) {
+        let seen = |m: &HoldMark| {
+            let mut now = self.let_go.iter();
+            now.any(|l| l.seen_again && l.is_same(&m.names))
+        };
+        let seen_itself = seen(&before);
+        before.seen_again |= seen_itself;
+        for m in &mut before.let_go {
+            m.seen_again |= seen(m);
+        }
+        *self = before;
+    }
+
     /// The held drive was opened again after a fault, now as `name`.
     pub(crate) fn retake(&mut self, name: &str) {
         self.released = None;

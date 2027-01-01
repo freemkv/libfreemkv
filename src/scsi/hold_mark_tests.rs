@@ -97,3 +97,17 @@ fn a_drive_of_ours_is_known_by_every_name() {
     assert_eq!(mark.names_with("ioreg:1"), names());
     assert!(mark.names_with("disk9").is_empty());
 }
+
+#[test]
+fn a_failed_open_keeps_what_was_seen_meanwhile() {
+    let t0 = Instant::now();
+    let mut mark = HoldMark::new();
+    mark.take(vec!["ioreg:8".into()], true, t0);
+    mark.release(t0);
+    mark.take(vec!["ioreg:7".into()], false, t0);
+    let before = mark.clone();
+    mark.retake("ioreg:7");
+    mark.answer("ioreg:8", Present, t0);
+    mark.put_back(before);
+    assert_eq!(mark.answer("ioreg:8", Absent, t0), Absent);
+}

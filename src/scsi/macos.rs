@@ -158,7 +158,7 @@ fn reopen_marked(node: &str, open: impl FnOnce() -> i32) -> i32 {
         0 => {}
         // Hidden from now on, not since the fault.
         SHIM_CANCELLED => hold().release(Instant::now()),
-        _ => *hold() = before,
+        _ => hold().put_back(before),
     }
     rc
 }
@@ -276,8 +276,12 @@ impl MacScsiTransport {
         }
 
         // Before the shim takes the drive, which hides its medium.
-        let before = hold().clone();
-        hold().take(names, disc_seen, Instant::now());
+        let before = {
+            let mut mark = hold();
+            let before = mark.clone();
+            mark.take(names, disc_seen, Instant::now());
+            before
+        };
 
         let mut bsd_c = bsd_name.as_bytes().to_vec();
         bsd_c.push(0);
@@ -290,7 +294,7 @@ impl MacScsiTransport {
                 // The drive may have been held already, and its medium is hidden for a while.
                 hold().release(Instant::now());
             } else {
-                *hold() = before;
+                hold().put_back(before);
             }
             // Release the single-instance lock taken by the OPEN.swap above;
             // a failed open must not leave it held or every later open wedges.
