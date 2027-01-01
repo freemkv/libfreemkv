@@ -2728,32 +2728,31 @@ impl<W: Write + Seek> MkvMuxer<W> {
         }
         self.patch_bytes(&interlaced_patches)?;
 
-        // Write Cues
+        // Cues and Tags are built in memory and written once: a size patched in the file costs
+        // two seeks and a flush per element.
         let cues_start = self.writer.stream_position()?;
         let cues_offset = cues_start - self.segment_start;
         let have_cues = !self.cues.is_empty();
-        if !self.cues.is_empty() {
-            let cues_pos = ebml::start_master(&mut self.writer, ebml::CUES)?;
+        let mut tail: Vec<u8> = Vec::new();
+        if have_cues {
+            let cues_pos = ebml::start_master_buf(&mut tail, ebml::CUES)?;
             for cue in &self.cues {
-                let cp_pos = ebml::start_master(&mut self.writer, ebml::CUE_POINT)?;
-                ebml::write_uint(&mut self.writer, ebml::CUE_TIME, cue.timestamp_ticks as u64)?;
-                let ctp_pos = ebml::start_master(&mut self.writer, ebml::CUE_TRACK_POSITIONS)?;
-                ebml::write_uint(&mut self.writer, ebml::CUE_TRACK, cue.track as u64)?;
-                ebml::write_uint(
-                    &mut self.writer,
-                    ebml::CUE_CLUSTER_POSITION,
-                    cue.cluster_pos,
-                )?;
-                ebml::end_master(&mut self.writer, ctp_pos)?;
-                ebml::end_master(&mut self.writer, cp_pos)?;
+                let cp_pos = ebml::start_master_buf(&mut tail, ebml::CUE_POINT)?;
+                ebml::write_uint(&mut tail, ebml::CUE_TIME, cue.timestamp_ticks as u64)?;
+                let ctp_pos = ebml::start_master_buf(&mut tail, ebml::CUE_TRACK_POSITIONS)?;
+                ebml::write_uint(&mut tail, ebml::CUE_TRACK, cue.track as u64)?;
+                ebml::write_uint(&mut tail, ebml::CUE_CLUSTER_POSITION, cue.cluster_pos)?;
+                ebml::end_master_buf_with(&mut tail, ctp_pos, 0)?;
+                ebml::end_master_buf_with(&mut tail, cp_pos, 0)?;
             }
-            ebml::end_master(&mut self.writer, cues_pos)?;
+            ebml::end_master_buf_with(&mut tail, cues_pos, 0)?;
         }
 
         // Per-track BPS statistics tags (mkvmerge convention): a reader that shows
         // container `BPS` (Windows Explorer) rather than computing it from stream
         // size gets a bitrate for EVERY track this way, not just CBR audio.
-        self.write_bps_tags()?;
+        self.append_bps_tags(&mut tail)?;
+        self.writer.write_all(&tail)?;
 
         // Back-patch SeekHead SeekPosition values now offsets are known. If no Cues
         // were written, skip the CUES fixup (else it'd point at whatever now sits at
@@ -2813,40 +2812,33 @@ impl<W: Write + Seek> MkvMuxer<W> {
     // Write a Tags master with a per-track BPS SimpleTag (bytes*8/duration),
     // mirroring mkvmerge so readers like Windows Explorer show a bitrate.
     // No-op when duration is unknown or no track carried any bytes.
-    fn write_bps_tags(&mut self) -> io::Result<()> {
+    fn append_bps_tags(&self, out: &mut Vec<u8>) -> io::Result<()> {
         if self.duration_secs <= 0.0 {
             return Ok(());
         }
         if self.track_bytes.iter().all(|&b| b == 0) {
             return Ok(());
         }
-        let tags_pos = ebml::start_master(&mut self.writer, ebml::TAGS)?;
-        // Snapshot to avoid borrowing self across the writer borrow.
-        let entries: Vec<(u64, u64)> = self
-            .track_uids
-            .iter()
-            .zip(self.track_bytes.iter())
-            .map(|(&uid, &bytes)| (uid, bytes))
-            .collect();
-        for (uid, bytes) in entries {
+        let tags_pos = ebml::start_master_buf(out, ebml::TAGS)?;
+        for (&uid, &bytes) in self.track_uids.iter().zip(self.track_bytes.iter()) {
             if bytes == 0 {
                 continue;
             }
             // bits per second = bytes * 8 / duration_secs, rounded to nearest.
             let bps = ((bytes as f64) * 8.0 / self.duration_secs).round() as u64;
-            let tag_pos = ebml::start_master(&mut self.writer, ebml::TAG)?;
+            let tag_pos = ebml::start_master_buf(out, ebml::TAG)?;
             // Targets → TagTrackUID (this tag applies to one track).
-            let targets_pos = ebml::start_master(&mut self.writer, ebml::TARGETS)?;
-            ebml::write_uint(&mut self.writer, ebml::TAG_TRACK_UID, uid)?;
-            ebml::end_master(&mut self.writer, targets_pos)?;
+            let targets_pos = ebml::start_master_buf(out, ebml::TARGETS)?;
+            ebml::write_uint(out, ebml::TAG_TRACK_UID, uid)?;
+            ebml::end_master_buf_with(out, targets_pos, 0)?;
             // SimpleTag(TagName="BPS", TagString="<bps>").
-            let st_pos = ebml::start_master(&mut self.writer, ebml::SIMPLE_TAG)?;
-            ebml::write_string(&mut self.writer, ebml::TAG_NAME, "BPS")?;
-            ebml::write_string(&mut self.writer, ebml::TAG_STRING, &bps.to_string())?;
-            ebml::end_master(&mut self.writer, st_pos)?;
-            ebml::end_master(&mut self.writer, tag_pos)?;
+            let st_pos = ebml::start_master_buf(out, ebml::SIMPLE_TAG)?;
+            ebml::write_string(out, ebml::TAG_NAME, "BPS")?;
+            ebml::write_string(out, ebml::TAG_STRING, &bps.to_string())?;
+            ebml::end_master_buf_with(out, st_pos, 0)?;
+            ebml::end_master_buf_with(out, tag_pos, 0)?;
         }
-        ebml::end_master(&mut self.writer, tags_pos)?;
+        ebml::end_master_buf_with(out, tags_pos, 0)?;
         Ok(())
     }
 
