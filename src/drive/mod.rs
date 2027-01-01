@@ -35,6 +35,14 @@ pub fn extract_scsi_context(e: &Error) -> (u8, Option<crate::scsi::ScsiSense>) {
     }
 }
 
+// The system refused the command; the drive never saw it.
+fn is_refused(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::DevicePermission { .. } | Error::DeviceLocked { .. }
+    )
+}
+
 /// Physical state of the drive tray and disc.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DriveStatus {
@@ -972,7 +980,7 @@ impl Drive {
                 // T5: a transport failure may be a hiccup, but polling a faulted bridge
                 // wedges it (#75): silence for the dead-bus budget, then one re-check; a
                 // second fault in a row is a dead bus. Any drive answer clears it.
-                Err(e) if e.is_scsi_transport_failure() => {
+                Err(e) if e.is_scsi_transport_failure() || is_refused(&e) => {
                     empty_run = 0;
                     if faulted {
                         tracing::warn!(target: "freemkv::drive", phase = "wait_ready", error = %e, "transport fault again after settling: the bus is dead, polling stops");
@@ -1737,7 +1745,7 @@ impl Drive {
         count: u16,
         buf: &mut [u8],
         timeout_ms: u32,
-        // `recovery` gates only the Linux /dev/sr0 pread fallback below; on
+        // `recovery` gates only the Linux block-device pread fallback below; on
         // other platforms it is intentionally unused.
         #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] recovery: bool,
         // FUA (Force Unit Access): when set, byte-1 bit 0x08 forces the drive to
@@ -1781,6 +1789,15 @@ impl Drive {
                 })
             }
             Err(Error::Halted) => Err(Error::Halted),
+            // No sector failed, so this must not pass for a bad one, which readers may blank.
+            Err(e) if is_refused(&e) => {
+                tracing::warn!(target: "freemkv::drive", lba, count, error = %e, "the system refused the READ");
+                Err(Error::ScsiError {
+                    opcode: crate::scsi::SCSI_READ_10,
+                    status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+                    sense: None,
+                })
+            }
             Err(e) => {
                 let (status, sense) = extract_scsi_context(&e);
                 tracing::warn!(
@@ -1812,6 +1829,7 @@ impl Drive {
                     // A Stop that landed since exec's check issues no blocking read.
                     self.check_token()?;
                     let n = crate::scsi::linux::pread_uncached(fd, &mut buf[..len], offset);
+                    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
                     if n == len as isize {
                         // A Stop during the blocking read discards the data, as `exec` does.
                         self.check_token()?;
@@ -1820,7 +1838,8 @@ impl Drive {
                             lba,
                             count,
                             bytes = len,
-                            "Drive::read recovered via /dev/sr0 pread fallback"
+                            drive = ?self.block_node.as_ref().map(|n| n.path()),
+                            "Drive::read recovered via the block device"
                         );
                         return Ok(len);
                     }
@@ -1833,8 +1852,9 @@ impl Drive {
                         lba,
                         count,
                         pread_ret = n as i64,
-                        errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
-                        "/dev/sr0 pread fallback also failed"
+                        errno,
+                        drive = ?self.block_node.as_ref().map(|n| n.path()),
+                        "the block device could not read it either"
                     );
                 }
 
