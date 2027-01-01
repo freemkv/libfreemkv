@@ -272,6 +272,8 @@ static const char *const k_optical_services[] = {
 static const char *const k_optical_drivers[] = {
     "IOBDBlockStorageDriver", "IODVDBlockStorageDriver", "IOCDBlockStorageDriver", NULL
 };
+// DVD and CD discs publish IODVDMedia / IOCDMedia, subclasses of IOMedia.
+static const char *const k_media_classes[] = { kIOMediaClass, NULL };
 
 static int conforms_to_any(io_object_t obj, const char *const *classes) {
     for (; *classes; classes++) {
@@ -354,24 +356,6 @@ static io_service_t find_bdsvc_by_registry_id(mach_port_t mp, uint64_t registry_
     return for_each_optical_service(mp, visit_registry_id, &registry_id);
 }
 
-static io_registry_entry_t find_iomedia_child(io_registry_entry_t parent) {
-    io_iterator_t iter;
-    kern_return_t kr = IORegistryEntryGetChildIterator(parent, kIOServicePlane, &iter);
-    if (kr != KERN_SUCCESS) return 0;
-
-    io_registry_entry_t child;
-    while ((child = IOIteratorNext(iter)) != 0) {
-        // DVD and CD discs publish IODVDMedia / IOCDMedia, subclasses of IOMedia.
-        if (IOObjectConformsTo(child, kIOMediaClass)) {
-            IOObjectRelease(iter);
-            return child;
-        }
-        IOObjectRelease(child);
-    }
-    IOObjectRelease(iter);
-    return 0;
-}
-
 static io_registry_entry_t find_child_of_class(io_registry_entry_t parent, const char *const *classes) {
     io_iterator_t iter;
     kern_return_t kr = IORegistryEntryGetChildIterator(parent, kIOServicePlane, &iter);
@@ -407,7 +391,7 @@ static int bdsvc_to_bsd_name(io_registry_entry_t bdsvc, char *buf, size_t buflen
     io_registry_entry_t driver = find_child_of_class(bdsvc, k_optical_drivers);
     if (!driver) return 0;
 
-    io_registry_entry_t media = find_iomedia_child(driver);
+    io_registry_entry_t media = find_child_of_class(driver, k_media_classes);
     IOObjectRelease(driver);
     if (!media) return 0;
 

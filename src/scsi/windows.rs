@@ -302,15 +302,15 @@ fn listed(path: &str, probed: Result<Option<super::DriveInfo>>) -> Option<super:
     match probed {
         Ok(Some(drive)) => Some(drive),
         Ok(None) => {
-            tracing::info!(path = %path, "skipping non-optical device");
+            tracing::info!(target: "freemkv::scsi", path = %path, "skipping non-optical device");
             None
         }
         Err(Error::DeviceNotFound { .. }) => {
-            tracing::info!(path = %path, "skipping a device that is gone");
+            tracing::info!(target: "freemkv::scsi", path = %path, "skipping a device that is gone");
             None
         }
         Err(e) => {
-            tracing::warn!(path = %path, error = %e, "the optical drive did not answer; listing it without its identity");
+            tracing::warn!(target: "freemkv::scsi", path = %path, error = %e, "the optical drive did not answer; listing it without its identity");
             Some(super::DriveInfo {
                 display_name: path.to_string(),
                 path: normalize_device_path(path),
@@ -398,7 +398,7 @@ fn cdrom_device_names() -> Vec<String> {
             return cdrom_names_from_multi_sz(&buf[..len as usize]);
         }
         if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER || buf.len() >= 16 * 1024 * 1024 {
-            tracing::warn!("QueryDosDeviceW failed; no CdRom devices listed");
+            tracing::warn!(target: "freemkv::scsi", "QueryDosDeviceW failed; no CdRom devices listed");
             return Vec::new();
         }
         buf.resize(buf.len() * 4, 0);

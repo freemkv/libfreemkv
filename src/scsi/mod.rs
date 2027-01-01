@@ -5,6 +5,12 @@
 //!   - `macos.rs` — IOKit SCSITaskDeviceInterface (exclusive access)
 //!   - `windows.rs` — SPTI (SCSI Pass-Through Interface)
 
+#[cfg(all(
+    not(feature = "scsi"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+compile_error!("libfreemkv needs its `scsi` feature on this platform");
+
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]

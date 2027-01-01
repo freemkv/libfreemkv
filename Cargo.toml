@@ -32,6 +32,7 @@ codegen-units = 1
 # `default = ["rip", "scsi"]` preserves today's full build byte-for-byte;
 # consumers wanting transport only use `default-features = false, features =
 # ["scsi"]`. `rip` implies `scsi` because the ripping tree reads through it.
+# Without `scsi` the crate does not build on Linux, macOS or Windows.
 [features]
 default = ["rip", "scsi"]
 scsi = ["dep:tracing"]

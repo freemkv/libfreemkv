@@ -1198,9 +1198,9 @@ fn display_name(sg_class: &std::path::Path, name: &str, path: &str) -> String {
         .map_or_else(|| path.to_string(), |sr| format!("/dev/{sr}"))
 }
 
-/// Read the kernel's cached INQUIRY identity strings for `sgN` from
-/// `/sys/class/scsi_generic/sgN/device/{vendor,model,rev}`. Empty strings
-/// when sysfs is unavailable (minimal container, non-Linux filesystem).
+/// Read the kernel's cached INQUIRY identity strings of the node `name` (`sgN` or `srN`):
+/// `device/{vendor,model,rev}` in its class directory under `sys` (`class_dir`). Empty
+/// strings when sysfs is unavailable (minimal container, non-Linux filesystem).
 fn sysfs_identity(sys: &Path, name: &str) -> (String, String, String) {
     let device = class_dir(sys, name).join("device");
     let read = |field: &str| -> String {
