@@ -155,7 +155,8 @@ impl<R: Read> Read for Metered<R> {
         if left == 0 {
             return Err(std::io::ErrorKind::Other.into());
         }
-        let n = self.source.read(out)?;
+        let room = usize::try_from(left).map_or(out.len(), |left| left.min(out.len()));
+        let n = self.source.read(&mut out[..room])?;
         self.left.set(Some(left.saturating_sub(n as u64)));
         Ok(n)
     }

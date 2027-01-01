@@ -4045,7 +4045,7 @@ fn only_invokespecial_keeps_a_slot_for_an_oversized_constructor() {
 
 #[test]
 fn an_unreadable_class_of_a_rejected_jar_is_not_high_confidence() {
-    let bad = vec![("com/bydeluxe/Lang.class", b"junk".to_vec())];
+    let bad = [("com/bydeluxe/Lang.class", b"junk".to_vec())];
     let good = title_jar(title_class(&[MAIN], &[(800, 0)], false), false);
     let playlists = [("00800.mpls", audio_playlist(b"00001", &ENG_FRA_SPA))];
     let (mut disc, udf) = bd_disc_jars(&[&bad[..], &good[..]], &playlists);
