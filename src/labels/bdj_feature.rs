@@ -263,9 +263,15 @@ fn tier2_score(
     let mut budget = super::ReadBudget::new();
     let mut reads = 0usize;
     let mut scored: Vec<(u16, u64, usize)> = Vec::with_capacity(hits.len());
+    let mut cut_ids: Vec<u16> = Vec::new();
     for id in hits {
-        let (secs, aud) = match stats.get(&id) {
-            Some(&stat) => stat,
+        let (secs, aud, cut) = match stats.get(&id) {
+            Some(&(secs, aud)) => {
+                let cut = files
+                    .get(&format!("{id:05}.mpls"))
+                    .is_some_and(|e| super::mpls_universal::was_cut(&e.name));
+                (secs, aud, cut)
+            }
             // Past the read budget the field is not resolvable.
             None if reads >= MAX_STAT_READS => return None,
             // The scan may have dropped it for a read failure: confirm by re-reading.
@@ -274,11 +280,23 @@ fn tier2_score(
                 mpls_stats(reader, udf, &files, &mut budget, id)?
             }
         };
+        if cut {
+            cut_ids.push(id);
+        }
         scored.push((id, secs, aud));
     }
     // Longest first; lowest id breaks a duration tie (deterministic).
     scored.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    choose_dominant(&scored).map(FeaturePlaylistHint::for_playlist)
+    let top = choose_dominant(&scored)?;
+    // A cut playlist's length is only its least: one that lost to the winner may be the longer.
+    if let Some(id) = cut_ids.iter().find(|&&id| id != top) {
+        tracing::warn!(
+            playlist = id,
+            "bdj menu-walk: a candidate playlist is damaged; the feature is not guessed"
+        );
+        return None;
+    }
+    Some(FeaturePlaylistHint::for_playlist(top))
 }
 
 // The dominant feature id, or None when the field is ambiguous. Requires the top
@@ -437,7 +455,7 @@ fn real_playlist_ids(udf: &UdfFs) -> HashSet<u16> {
     out
 }
 
-// (duration_secs, primary-audio-stream count) for one playlist id, or None if it
+// (duration_secs, primary-audio-stream count, cut short) for one playlist id, or None if it
 // cannot be read/parsed.
 fn mpls_stats(
     reader: &mut dyn SectorSource,
@@ -445,7 +463,7 @@ fn mpls_stats(
     files: &crate::udf::FileIndex<'_>,
     budget: &mut super::ReadBudget,
     id: u16,
-) -> Option<(u64, usize)> {
+) -> Option<(u64, usize, bool)> {
     let entry = files.get(&format!("{id:05}.mpls"))?;
     let data = budget.read(reader, udf, entry)?.ok()?;
     let pl = crate::mpls::parse(&data).ok()?;
@@ -455,7 +473,7 @@ fn mpls_stats(
         .filter(|s| s.stream_type == crate::mpls::STREAM_CATEGORY_AUDIO)
         .count();
     let secs = pl.duration_ticks() as f64 / crate::disc::MPLS_TICKS_PER_SEC;
-    Some((secs as u64, audio))
+    Some((secs as u64, audio, pl.truncated))
 }
 
 #[cfg(test)]

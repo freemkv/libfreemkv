@@ -163,6 +163,8 @@ struct Stash {
     titles: HashMap<String, Rc<StreamClips>>,
     // PIDs those records name besides their primary clip's.
     title_pids: usize,
+    // Files whose play item list was cut short.
+    cut: HashSet<String>,
 }
 
 thread_local! {
@@ -216,6 +218,9 @@ pub(crate) fn stash_playlist(name: &str, playlist: crate::mpls::Playlist) {
     STASH.with(|s| {
         let mut s = s.borrow_mut();
         let Some(stash) = s.as_mut() else { return };
+        if playlist.truncated {
+            stash.cut.insert(name.to_string());
+        }
         let n = playlist.streams.len();
         if stash.entries.saturating_add(n) > MAX_STASHED_ENTRIES {
             return;
@@ -227,6 +232,11 @@ pub(crate) fn stash_playlist(name: &str, playlist: crate::mpls::Playlist) {
             .by_name
             .insert(name.to_string(), PlaylistStreams { clips, streams });
     });
+}
+
+/// Whether the scan found the playlist file `name` cut short.
+pub(super) fn was_cut(name: &str) -> bool {
+    STASH.with(|s| s.borrow().as_ref().is_some_and(|s| s.cut.contains(name)))
 }
 
 /// The STN slots of playlist `{id:05}.mpls` that carry a label type, in table order, each with
