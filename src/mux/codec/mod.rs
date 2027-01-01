@@ -96,6 +96,44 @@ pub struct Frame {
 /// repeating a multi-MiB one would multiply a hostile stream thousands of times.
 pub(crate) const MAX_REASSERT_BYTES: usize = 4 * 1024;
 
+/// The part of a parameter set worth keeping: one byte more than a 16-bit length can carry, so a
+/// longer one is still refused for codecPrivate and never equals the set it was cut from.
+pub(crate) fn kept_set(nal: &[u8]) -> Vec<u8> {
+    nal[..nal.len().min(0x1_0000)].to_vec()
+}
+
+/// Most bytes of parameter sets that may be repeated ahead of the stream's own bytes.
+const MAX_REASSERT_CREDIT: usize = 64 * 1024;
+
+/// Bytes of parameter sets that may still be repeated at keyframes: refilled by the stream's own
+/// bytes, so crafted tiny keyframes cannot multiply it. Real pictures never use it up.
+pub(crate) struct ReassertCredit {
+    left: usize,
+    warned: bool,
+}
+
+impl ReassertCredit {
+    pub(crate) fn new() -> Self {
+        Self {
+            left: MAX_REASSERT_CREDIT,
+            warned: false,
+        }
+    }
+
+    pub(crate) fn refill(&mut self, bytes: usize) {
+        self.left = self.left.saturating_add(bytes).min(MAX_REASSERT_CREDIT);
+    }
+
+    pub(crate) fn take(&mut self, bytes: usize) -> bool {
+        let left = self.left.checked_sub(bytes);
+        if left.is_none() && !std::mem::replace(&mut self.warned, true) {
+            tracing::warn!(target: "mux", bytes, "keyframes smaller than their parameter sets: the sets are not repeated at each one");
+        }
+        self.left = left.unwrap_or(self.left);
+        left.is_some()
+    }
+}
+
 /// Report a parameter set too large to repeat at keyframes: a warning the first time, debug
 /// after that, so a hostile stream cannot flood the log.
 pub(crate) fn warn_oversized_param_set(codec: &'static str, bytes: usize, warned: &mut bool) {

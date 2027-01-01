@@ -10,8 +10,8 @@ use super::decodable::{Decodable, Need};
 use super::reorder::PicOrder;
 use super::startcode::{BitReader, find_start_code, skip_start_code};
 use super::{
-    CodecParser, Frame, MAX_REASSERT_BYTES, PesPacket, pts_or_last, pts_to_ns,
-    warn_oversized_param_set,
+    CodecParser, Frame, MAX_REASSERT_BYTES, PesPacket, ReassertCredit, kept_set, pts_or_last,
+    pts_to_ns, warn_oversized_param_set,
 };
 
 /// H.264 NAL unit types we care about.
@@ -80,6 +80,7 @@ pub struct H264Parser {
     gap: bool,
     /// PTS (ns) of the last frame: a PES without a timestamp repeats it.
     last_pts_ns: Option<i64>,
+    reassert: ReassertCredit,
 }
 
 impl Default for H264Parser {
@@ -108,6 +109,7 @@ impl H264Parser {
             last_keyframe: false,
             gap: false,
             last_pts_ns: None,
+            reassert: ReassertCredit::new(),
         }
     }
 
@@ -241,12 +243,12 @@ fn handle_param_set(
     if is_first || (changed && !*first_ok) {
         let ok = usable(nal);
         if is_first || ok {
-            *first = Some(nal.to_vec()); // seeds codecPrivate
+            *first = Some(kept_set(nal)); // seeds codecPrivate
             *first_ok = ok;
         }
     }
     if changed {
-        *cur = Some(nal.to_vec());
+        *cur = Some(kept_set(nal));
     }
     let oversized = nal.len() > MAX_REASSERT_BYTES;
     if changed && oversized {
@@ -264,10 +266,13 @@ fn handle_param_set(
 // Append the active parameter set `cur` to `prefix` (length-prefixed) so every keyframe is
 // self-contained. Unconditional (not only on change) so a decoder that silently dropped a param
 // set is self-healing.
-fn reassert_active(prefix: &mut Vec<u8>, cur: &Option<Vec<u8>>) {
+fn reassert_active(prefix: &mut Vec<u8>, cur: &Option<Vec<u8>>, credit: &mut ReassertCredit) {
     let Some(active) = cur.as_deref().filter(|s| s.len() <= MAX_REASSERT_BYTES) else {
         return;
     };
+    if !credit.take(active.len()) {
+        return;
+    }
     push_length_prefixed(prefix, active);
 }
 
@@ -277,6 +282,7 @@ impl CodecParser for H264Parser {
         if pes.data.is_empty() {
             return Vec::new();
         }
+        self.reassert.refill(pes.data.len());
 
         // MKV block timecodes are presentation timestamps (decode order stored,
         // player reorders). Use PTS not DTS: DTS presents B-frames in decode
@@ -310,7 +316,9 @@ impl CodecParser for H264Parser {
         // Pre-sized to input length plus PARAM_REASSERT_HEADROOM so the mux hot
         // path avoids repeated reallocs and the keyframe param-set re-assert
         // below can be spliced in front without reallocating (see that site).
-        let mut frame_data = Vec::with_capacity(pes.data.len() + 64 + PARAM_REASSERT_HEADROOM);
+        // A tiny picture reserves no more than its own size.
+        let headroom = PARAM_REASSERT_HEADROOM.min(pes.data.len());
+        let mut frame_data = Vec::with_capacity(pes.data.len() + 64 + headroom);
 
         // MVC dependent-view passthrough: keep ALL param sets in-band (the frame
         // is a self-contained BlockAdditional access unit), never strip/re-assert.
@@ -465,7 +473,7 @@ impl CodecParser for H264Parser {
                 if !inband.is_empty() {
                     prefix.extend_from_slice(inband);
                 } else if reassert {
-                    reassert_active(&mut prefix, cur);
+                    reassert_active(&mut prefix, cur, &mut self.reassert);
                 }
             }
             if !prefix.is_empty() {

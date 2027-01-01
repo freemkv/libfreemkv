@@ -8,8 +8,8 @@ use super::coding::{CodingType, PictureInfo};
 use super::decodable::{Decodable, Need};
 use super::startcode::{BitReader, find_start_code, skip_start_code};
 use super::{
-    CodecParser, Frame, MAX_REASSERT_BYTES, PesPacket, pts_or_last, pts_to_ns,
-    warn_oversized_param_set,
+    CodecParser, Frame, MAX_REASSERT_BYTES, PesPacket, ReassertCredit, kept_set, pts_or_last,
+    pts_to_ns, warn_oversized_param_set,
 };
 
 // HEVC NAL unit types
@@ -146,6 +146,7 @@ pub struct HevcParser {
     gap: bool,
     /// PTS (ns) of the last frame: a PES without a timestamp repeats it.
     last_pts_ns: Option<i64>,
+    reassert: ReassertCredit,
     // HDR10 static metadata from prefix/suffix SEI: mastering display (137) and
     // content light level (144), captured independently and sticky (first wins).
     // `hdr10()` needs the mastering SEI; content light is optional (some UHD discs omit it).
@@ -227,6 +228,7 @@ impl HevcParser {
             needs: std::collections::VecDeque::new(),
             gap: false,
             last_pts_ns: None,
+            reassert: ReassertCredit::new(),
             sei_mastering: None,
             sei_content_light: None,
             reorder: None,
@@ -382,12 +384,12 @@ fn handle_param_set(
     if is_first || (changed && !*first_ok) {
         let ok = usable(nal);
         if is_first || ok {
-            *first = Some(nal.to_vec()); // seeds codecPrivate
+            *first = Some(kept_set(nal)); // seeds codecPrivate
             *first_ok = ok;
         }
     }
     if changed {
-        *cur = Some(nal.to_vec());
+        *cur = Some(kept_set(nal));
     }
     let oversized = nal.len() > MAX_REASSERT_BYTES;
     if changed && oversized {
@@ -404,10 +406,13 @@ fn handle_param_set(
 
 // Appends the active parameter set `cur` to `prefix` so every keyframe is self-contained.
 // Unconditional (not just on divergence from codecPrivate) so a streaming decoder self-heals.
-fn reassert_active(prefix: &mut Vec<u8>, cur: &Option<Vec<u8>>) {
+fn reassert_active(prefix: &mut Vec<u8>, cur: &Option<Vec<u8>>, credit: &mut ReassertCredit) {
     let Some(active) = cur.as_deref().filter(|s| s.len() <= MAX_REASSERT_BYTES) else {
         return;
     };
+    if !credit.take(active.len()) {
+        return;
+    }
     push_length_prefixed(prefix, active);
 }
 
@@ -462,6 +467,7 @@ impl CodecParser for HevcParser {
         if pes.data.is_empty() {
             return Vec::new();
         }
+        self.reassert.refill(pes.data.len());
 
         // MKV block timecodes are presentation timestamps (decode order stored,
         // player reorders). Use PTS not DTS: DTS presents B-frames in decode
@@ -489,7 +495,9 @@ impl CodecParser for HevcParser {
         // Pre-sized to input length plus PARAM_REASSERT_HEADROOM: UHD frames are
         // 150-300 KB and an unsized Vec otherwise reallocs 5-7x per frame; the
         // headroom also lets the keyframe param-set re-assert splice in without reallocating.
-        let mut frame_data = Vec::with_capacity(data.len() + 64 + PARAM_REASSERT_HEADROOM);
+        // A tiny picture reserves no more than its own size.
+        let headroom = PARAM_REASSERT_HEADROOM.min(data.len());
+        let mut frame_data = Vec::with_capacity(data.len() + 64 + headroom);
 
         // Single-pass NAL scan: extract params, detect keyframes, build length-prefixed output
         let mut pos = 0;
@@ -637,7 +645,7 @@ impl CodecParser for HevcParser {
                 if !inband.is_empty() {
                     prefix.extend_from_slice(inband);
                 } else if keyframe {
-                    reassert_active(&mut prefix, cur);
+                    reassert_active(&mut prefix, cur, &mut self.reassert);
                 }
             }
             if !prefix.is_empty() {
@@ -668,7 +676,7 @@ impl CodecParser for HevcParser {
             #[cfg(test)]
             GUARD_DROPS.with(|c| c.set(c.get() + 1));
             tracing::warn!(
-                target: "freemkv::mux::hevc",
+                target: "mux",
                 src = ?pes.source,
                 frame_len = frame_data.len(),
                 keyframe,
@@ -789,7 +797,7 @@ impl CodecParser for HevcParser {
         // content). Fall back to it only if the SPS can't be parsed.
         let chroma = parse_sps_chroma(sps).unwrap_or_else(|| {
             tracing::warn!(
-                target: "freemkv::mux::hevc",
+                target: "mux",
                 "HEVC SPS unparseable; hvcC declares 8-bit 4:2:0"
             );
             SpsChroma {

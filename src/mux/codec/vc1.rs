@@ -11,8 +11,8 @@ use super::coding::{CodingType, PictureInfo};
 use super::decodable::{Decodable, Need};
 use super::startcode::{BitReader, find_start_code};
 use super::{
-    CodecParser, Frame, MAX_REASSERT_BYTES, PesPacket, pts_or_last, pts_to_ns,
-    warn_oversized_param_set,
+    CodecParser, Frame, MAX_REASSERT_BYTES, PesPacket, ReassertCredit, kept_set, pts_or_last,
+    pts_to_ns, warn_oversized_param_set,
 };
 
 const SC_SEQUENCE_HEADER: u8 = 0x0F;
@@ -177,6 +177,7 @@ pub struct Vc1Parser {
     held_headers: Option<HeldHeaders>,
     /// PTS (ns) of the last frame: a PES without a timestamp repeats it.
     last_pts_ns: Option<i64>,
+    reassert: ReassertCredit,
     /// Whether an anchor followed the last entry-point picture: a B before one is leading.
     anchor_since_entry: bool,
     /// An oversized parameter set was reported.
@@ -204,6 +205,7 @@ impl Vc1Parser {
             gap: false,
             held_headers: None,
             last_pts_ns: None,
+            reassert: ReassertCredit::new(),
             anchor_since_entry: false,
             oversized_warned: false,
         }
@@ -290,7 +292,7 @@ fn handle_header(
     }
     let changed = cur.as_deref() != Some(unit);
     if changed {
-        *cur = Some(unit.to_vec());
+        *cur = Some(kept_set(unit));
     }
     let oversized = unit.len() > MAX_REASSERT_BYTES;
     if changed && oversized {
@@ -315,6 +317,7 @@ impl CodecParser for Vc1Parser {
         if pes.data.is_empty() {
             return;
         }
+        self.reassert.refill(pes.data.len());
 
         // A frame carries its PRESENTATION timestamp whatever the output: a muxer that writes
         // decode timestamps (MKV's V_MS/VFW/FOURCC, M2TS, mpg) derives them from it.
@@ -437,7 +440,9 @@ impl CodecParser for Vc1Parser {
                 Some(body) => prefix.extend_from_slice(&body),
                 None => {
                     let active = self.cur_seq_header.as_deref();
-                    if let Some(active) = active.filter(|s| s.len() <= MAX_REASSERT_BYTES) {
+                    if let Some(active) = active
+                        .filter(|s| s.len() <= MAX_REASSERT_BYTES && self.reassert.take(s.len()))
+                    {
                         prefix.extend_from_slice(active);
                     }
                 }
@@ -447,7 +452,9 @@ impl CodecParser for Vc1Parser {
                 Some(body) => prefix.extend_from_slice(&body),
                 None => {
                     let active = self.cur_entry_point.as_deref();
-                    if let Some(active) = active.filter(|s| s.len() <= MAX_REASSERT_BYTES) {
+                    if let Some(active) = active
+                        .filter(|s| s.len() <= MAX_REASSERT_BYTES && self.reassert.take(s.len()))
+                    {
                         prefix.extend_from_slice(active);
                     }
                 }
