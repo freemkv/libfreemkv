@@ -53,10 +53,9 @@ pub struct Mpeg2Parser {
     /// Raw bytes of the last seen sequence header (+ sequence extension if
     /// present), captured for MKV codecPrivate.
     seq_header: Option<Vec<u8>>,
-    /// Reassembles PES fragments into complete access units (one coded picture
-    /// with its leading sequence/GOP headers) and carries each AU's start
-    /// timing / source / discontinuity forward — the shared machinery the
-    /// H.264/HEVC/VC-1 parsers also use, in its MPEG-2 mode.
+    /// Reassembles PES fragments into complete access units (one coded picture with its
+    /// leading sequence and GOP headers), carrying each one's timing, source and gap flag.
+    /// Only MPEG-2 does this in its parser: `PipelinedPesStream` owns the other codecs'.
     au_asm: crate::mux::au_assembly::AuAssembler,
     /// Full-frame presentation interval (ns) at the sequence-header display rate
     /// (`1/frame_rate`). The field period is half this. Per-frame durations are
@@ -87,6 +86,11 @@ pub struct Mpeg2Parser {
     last_tr: i64,
     /// PTS (ns) of the last picture emitted while no frame rate was known.
     last_unrated_pts: Option<i64>,
+    /// Pictures of the GOPs before the first timestamp, timed from display field 0, and
+    /// whether each is kept.
+    untimed: Vec<(Frame, bool)>,
+    /// `data` bytes held in `untimed`.
+    untimed_bytes: usize,
     /// Top-parity and `temporal_reference` of an unpaired first field picture; the next
     /// opposite-parity field with the same reference is its second field.
     pending_first_field: Option<(bool, i64)>,
@@ -160,6 +164,8 @@ impl Mpeg2Parser {
             origin_pts_ns: None,
             last_tr: 0,
             last_unrated_pts: None,
+            untimed: Vec::new(),
+            untimed_bytes: 0,
             pending_first_field: None,
             refs: 0,
             gop_closed: false,
@@ -208,7 +214,12 @@ impl Mpeg2Parser {
             let rate = parse_frame_rate(&h);
             self.seq_header = Some(h);
             if let Some((num, den)) = rate {
-                self.set_frame_duration(1_000_000_000i64 * i64::from(den) / i64::from(num));
+                let ns = 1_000_000_000i64 * i64::from(den) / i64::from(num);
+                // Held pictures are timed in the old rate's fields.
+                if ns != self.frame_duration_ns {
+                    self.release_untimed_at_zero(out);
+                }
+                self.set_frame_duration(ns);
             }
         }
         // closed_gop and broken_link: bits 6 and 5 of the GOP header's fourth byte.
@@ -410,16 +421,47 @@ impl Mpeg2Parser {
                 break;
             }
         }
-        let origin = self.origin_pts_ns.or(self.last_unrated_pts).unwrap_or(0);
+        // Without a clock yet, the pictures are held for the next GOP's.
+        let known = self.origin_pts_ns.or(self.last_unrated_pts);
+        let origin = known.unwrap_or(0);
         let keep = self.decodable(joined);
+        if known.is_some() {
+            self.release_untimed(origin, out);
+        }
         let gop = std::mem::take(&mut self.gop_buf);
         for ((i, mut bp), keep) in gop.into_iter().enumerate().zip(keep) {
             bp.frame.pts_ns = origin + field_period * (base + cum_before[i]) as i64;
             bp.frame.duration_ns = Some(bp.info.nb_fields() as u64 * field_period as u64);
-            self.emit(bp.frame, keep, out);
+            if known.is_some() {
+                self.emit(bp.frame, keep, out);
+            } else {
+                self.untimed_bytes += bp.frame.data.len();
+                self.untimed.push((bp.frame, keep));
+            }
         }
         // Dropped pictures keep their display slots, so every kept frame keeps its PTS.
         self.emitted_fields += gop_fields;
+        if self.untimed.len() >= MAX_PENDING_FRAMES || self.untimed_bytes >= MAX_PENDING_BYTES {
+            self.release_untimed_at_zero(out);
+            self.origin_pts_ns = Some(0);
+        }
+    }
+
+    // Emit the pictures held for a clock, now that display field 0 is at `origin`.
+    fn release_untimed(&mut self, origin: i64, out: &mut Vec<Frame>) {
+        self.untimed_bytes = 0;
+        for (mut f, keep) in std::mem::take(&mut self.untimed) {
+            f.pts_ns += origin;
+            self.emit(f, keep, out);
+        }
+    }
+
+    // No clock came for the held pictures: they are placed from time 0.
+    fn release_untimed_at_zero(&mut self, out: &mut Vec<Frame>) {
+        if !self.untimed.is_empty() {
+            tracing::warn!(target: "mux", "MPEG-2: pictures without any timestamp are placed from time 0");
+            self.release_untimed(0, out);
+        }
     }
 
     // Decide, in decode order, which buffered pictures decode from references this
@@ -450,6 +492,13 @@ impl Mpeg2Parser {
                 if std::mem::take(&mut self.gap) {
                     self.refs = 0;
                     own = true;
+                    // Pictures displayed before this I predict from an anchor that was lost.
+                    if !bp.second_field {
+                        self.gop_anchor_tr = None;
+                        if bp.gop.is_none() {
+                            self.gop_closed = false;
+                        }
+                    }
                 }
             }
             if !own {
@@ -518,6 +567,7 @@ impl CodecParser for Mpeg2Parser {
             self.process_au(au, &mut out);
         }
         self.flush_gop(&mut out);
+        self.release_untimed_at_zero(&mut out);
         self.drops.report("mpeg2");
         out
     }
