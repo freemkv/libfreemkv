@@ -1294,3 +1294,52 @@ fn an_endless_sequence_header_does_not_fill_codec_private() {
     let cp = p.codec_private().expect("BITMAPINFOHEADER");
     assert!(cp.len() < 200 * 1024, "got {}", cp.len());
 }
+
+// Tiny keyframes must not each repeat kilobytes of sequence header.
+#[test]
+fn tiny_keyframes_do_not_multiply_the_parameter_sets() {
+    let mut seq = vec![0x00, 0x00, 0x01, SC_SEQUENCE_HEADER, 0xC0];
+    seq.resize(4000, 0xAA);
+    let tiny = [
+        &[0x00, 0x00, 0x01, SC_ENTRY_POINT, 0x11, 0x22][..],
+        &[0x00, 0x00, 0x01, SC_FRAME, 0xC0],
+    ]
+    .concat();
+    let first = [seq, tiny.clone()].concat();
+    let mut parser = Vc1Parser::new();
+    let mut fed = first.len();
+    let mut frames = parser.parse(&make_pes(first, Some(0)));
+    for i in 1..=1000 {
+        fed += tiny.len();
+        frames.extend(parser.parse(&make_pes(tiny.clone(), Some(i * 3750))));
+    }
+    let out: usize = frames.iter().map(|f| f.data.len()).sum();
+    assert!(out <= 4 * fed + 64 * 1024, "{out} bytes out for {fed} fed");
+    let held: usize = frames
+        .iter()
+        .rev()
+        .take(100)
+        .map(|f| f.data.capacity())
+        .sum();
+    assert!(held <= 100 * 256, "{held} bytes held by 100 tiny frames");
+}
+
+#[test]
+fn a_huge_parameter_set_is_not_kept_whole() {
+    let mut au = vec![0x00, 0x00, 0x01, SC_SEQUENCE_HEADER, 0xC0];
+    au.resize(1 << 20, 0xAA);
+    au.extend_from_slice(&[0x00, 0x00, 0x01, SC_ENTRY_POINT, 0x40, 0x00]);
+    au.extend_from_slice(&[0x00, 0x00, 0x01, SC_FRAME, 0xC0]);
+    let mut parser = Vc1Parser::new();
+    let frames = parser.parse(&make_pes(au, Some(0)));
+    assert!(
+        parser
+            .cur_seq_header
+            .as_ref()
+            .is_some_and(|s| s.len() <= 65_536)
+    );
+    assert!(
+        frames[0].data.len() > 1 << 20,
+        "the source's header is written"
+    );
+}

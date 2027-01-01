@@ -1945,6 +1945,19 @@ fn packets_behind_a_header_with_a_damaged_length_are_counted() {
         0xBF, 0xE0, 0x02,
     ];
     assert_eq!(lost(0xBB, &dvd_system_header), 0);
+    // A padding length 16 bytes too long stops two bytes into the next packet's start code.
+    let mut data = vec![0, 0, 1, 0xBE, 0, 24];
+    data.extend_from_slice(&[0xFF; 8]);
+    data.extend_from_slice(&pack);
+    data.extend_from_slice(&[0, 0]);
+    data.extend_from_slice(&[1, 0xC0, 0, 5, 0x80, 0, 0, 0x33, 0x44]);
+    let mut d = PsDemuxer::new();
+    d.feed_at(0, &data);
+    d.flush();
+    assert_eq!(
+        d.lost_packets().load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
 }
 
 // A padding packet of length 0 ends where its own length field would start the next pack.
@@ -1959,4 +1972,121 @@ fn a_zero_length_padding_packet_against_a_pack_is_harmless() {
         d.lost_packets().load(std::sync::atomic::Ordering::Relaxed),
         0
     );
+}
+
+// --- Packets whose damaged length took in the packs behind them ---
+
+const SWALLOW_PACK: [u8; 14] = [0, 0, 1, 0xBA, 0x44, 0, 4, 0, 4, 1, 0, 0, 3, 0xF8];
+
+// A 2048-byte pack of one packet: `sub`, then `fill` to the end.
+fn dvd_pack(id: u8, sub: &[u8], fill: u8) -> Vec<u8> {
+    let mut p = SWALLOW_PACK.to_vec();
+    p.extend_from_slice(&[0, 0, 1, id, 0x07, 0xEC, 0x81, 0, 0]);
+    p.extend_from_slice(sub);
+    p.resize(2048, fill);
+    p
+}
+
+// The packets and loss count of `data`, the same however it is fed.
+fn demux_any_way(data: &[u8]) -> (Vec<PsPacket>, u64) {
+    let run = |step: usize| {
+        let mut d = PsDemuxer::new();
+        let mut out = Vec::new();
+        for (i, chunk) in data.chunks(step).enumerate() {
+            out.extend(d.feed_at((i * step) as u64, chunk));
+        }
+        out.extend(d.flush());
+        let lost = d.lost_packets().load(std::sync::atomic::Ordering::Relaxed);
+        (out, lost)
+    };
+    let (out, lost) = run(data.len());
+    let datas = |p: &[PsPacket]| p.iter().map(|p| p.data.clone()).collect::<Vec<_>>();
+    for step in [1, 7, 100, 2048] {
+        let (other, other_lost) = run(step);
+        assert!(datas(&other) == datas(&out), "feeds of {step}");
+        assert_eq!(other_lost, lost, "feeds of {step}");
+    }
+    (out, lost)
+}
+
+// Each packet's length, and its one fill value.
+fn fills(packets: &[PsPacket]) -> Vec<(usize, u8)> {
+    packets
+        .iter()
+        .map(|p| {
+            let first = p.data.first().copied().unwrap_or(0);
+            assert!(p.data.iter().all(|&b| b == first), "foreign bytes");
+            (p.data.len(), first)
+        })
+        .collect()
+}
+
+#[test]
+fn a_video_packet_that_swallowed_packs_gives_them_back() {
+    let mut data = [0x11, 0x22, 0x33, 0x44]
+        .map(|f| dvd_pack(0xE0, &[], f))
+        .concat();
+    data[18] = 0x17; // the first packet's length now runs to the fourth pack
+    let (out, lost) = demux_any_way(&data);
+    assert_eq!(
+        fills(&out),
+        [(2025, 0x11), (2025, 0x22), (2025, 0x33), (2025, 0x44)]
+    );
+    assert_eq!(lost, 1);
+}
+
+#[test]
+fn an_audio_packet_that_swallowed_packs_gives_them_back() {
+    for sub_id in [0x80, 0xA0] {
+        let sub = [sub_id, 1, 0, 1];
+        let mut data = [0x11, 0x22, 0x33, 0x44]
+            .map(|f| dvd_pack(0xBD, &sub, f))
+            .concat();
+        data[18] = 0x17;
+        let (out, lost) = demux_any_way(&data);
+        assert_eq!(
+            fills(&out),
+            [(2021, 0x11), (2021, 0x22), (2021, 0x33), (2021, 0x44)],
+            "sub-stream {sub_id:#04x}"
+        );
+        assert_eq!(lost, 1);
+
+        // The same with the first pack ending in a padding packet.
+        let mut first = SWALLOW_PACK.to_vec();
+        first.extend_from_slice(&[0, 0, 1, 0xBD, 0x07, 0x73, 0x81, 0, 0]);
+        first.extend_from_slice(&sub);
+        first.resize(first.len() + 1900, 0x11);
+        first.extend_from_slice(&[0, 0, 1, 0xBE, 0, 115]);
+        first.resize(2048, 0xFF);
+        data[..2048].copy_from_slice(&first);
+        data[18] = 0x17;
+        let (out, lost) = demux_any_way(&data);
+        assert_eq!(
+            fills(&out),
+            [(1900, 0x11), (2021, 0x22), (2021, 0x33), (2021, 0x44)],
+            "sub-stream {sub_id:#04x}, padded"
+        );
+        assert_eq!(lost, 1);
+    }
+}
+
+#[test]
+fn a_navigation_packet_that_swallowed_packs_is_counted() {
+    let mut data = SWALLOW_PACK.to_vec();
+    data.extend_from_slice(&[0, 0, 1, 0xBB, 0, 18]);
+    data.extend_from_slice(&[
+        0x80, 0xC4, 0xE1, 0x04, 0xE1, 0x7F, 0xB9, 0xE0, 0xE8, 0xB8, 0xC0, 0x20, 0xBD, 0xE0, 0x3A,
+        0xBF, 0xE0, 0x02,
+    ]);
+    // PCI, whose length 0x03D4 is damaged to 0x13D4, then DSI.
+    data.extend_from_slice(&[0, 0, 1, 0xBF, 0x13, 0xD4]);
+    data.resize(data.len() + 980, 0);
+    data.extend_from_slice(&[0, 0, 1, 0xBF, 0x03, 0xFA]);
+    data.resize(data.len() + 1018, 0);
+    data.extend(dvd_pack(0xE0, &[], 0x22));
+    data.extend(dvd_pack(0xE0, &[], 0x33));
+    let (out, lost) = demux_any_way(&data);
+    let video: Vec<PsPacket> = out.into_iter().filter(|p| p.stream_id == 0xE0).collect();
+    assert_eq!(fills(&video), [(2025, 0x22), (2025, 0x33)]);
+    assert_eq!(lost, 1);
 }

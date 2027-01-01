@@ -2113,3 +2113,35 @@ fn a_lost_short_frame_at_44100_is_counted() {
     parser.flush();
     assert_eq!(parser.dropped_frames(), 1);
 }
+
+// Work bound: failed frames that hold a good one just inside them are not all CRC-checked.
+#[test]
+fn failed_outer_frame_crc_work_is_bounded() {
+    let good = make_eac3_frame(0, 0, 8);
+    // A header declaring 4096 bytes, in front of two good frames.
+    let data = [&[0x0B, 0x77, 0x07, 0xFF, 0x3F, 0x80][..], &good, &good]
+        .concat()
+        .repeat(8192);
+    let len = data.len();
+    let mut parser = Ac3Parser::new();
+    OUTER_CRC_BYTES.with(|c| c.set(0));
+    parser.parse(&ac3_pes(data, Some(90_000)));
+    let checked = OUTER_CRC_BYTES.with(|c| c.get());
+    assert!(checked > 0, "the fixture must reach the CRC check");
+    assert!(
+        checked <= 5 * len + 64 * 1024,
+        "{checked} bytes checked for {len} fed"
+    );
+}
+
+#[test]
+fn one_packet_cannot_make_unbounded_frames() {
+    let mut parser = Ac3Parser::new();
+    let data = make_eac3_frame(0, 0, 8).repeat(70_000);
+    assert_eq!(parser.parse(&ac3_pes(data, Some(90_000))).len(), 65_536);
+    assert_eq!(parser.lost_units(), 1);
+    let two = make_eac3_frame(0, 0, 160).repeat(2);
+    let mut next = parser.parse(&ac3_pes(two, Some(900_000)));
+    next.extend(parser.flush());
+    assert_eq!(next.len(), 2);
+}

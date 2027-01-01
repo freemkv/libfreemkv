@@ -2219,13 +2219,21 @@ fn parse_drops_desynced_access_unit() {
     GUARD_DROPS.with(|c| c.set(0));
     FORCE_FRAMING_DESYNC.with(|c| c.set(true));
     let mut parser2 = HevcParser::new();
-    let dropped = parser2.parse(&make_pes(annex_b_access_unit(), Some(0)));
+    let (dropped, events) =
+        crate::testlog::capture(|| parser2.parse(&make_pes(annex_b_access_unit(), Some(0))));
     FORCE_FRAMING_DESYNC.with(|c| c.set(false));
     assert!(
         dropped.is_empty(),
         "a desynced access unit is dropped by parse(), not emitted"
     );
     assert_eq!(GUARD_DROPS.with(|c| c.get()), 1);
+    let targets: Vec<&str> = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN)
+        .filter(|e| e.message().contains("self-check failed"))
+        .map(|e| e.target.as_str())
+        .collect();
+    assert_eq!(targets, ["mux"]);
 }
 
 // The hook above is the only way to fire the guard: over arbitrary Annex-B input
@@ -3144,4 +3152,47 @@ fn alternating_oversized_parameter_sets_warn_once() {
         .filter(|e| e.message().contains("oversized parameter set"))
         .count();
     assert_eq!(warns, 1);
+}
+
+// Tiny keyframes must not each repeat kilobytes of parameter sets.
+#[test]
+fn tiny_keyframes_do_not_multiply_the_parameter_sets() {
+    let idr = nal_bytes(19, &[0x80]);
+    let first = [
+        nal_bytes(32, &[0x11; 4000]),
+        nal_bytes(33, &[0x11; 4000]),
+        nal_bytes(34, &[0x11; 4000]),
+        idr.clone(),
+    ]
+    .concat();
+    let mut parser = HevcParser::new();
+    let mut fed = first.len();
+    let mut frames = parser.parse(&make_pes(first, Some(0)));
+    for i in 1..=1000 {
+        fed += idr.len();
+        frames.extend(parser.parse(&make_pes(idr.clone(), Some(i * 3750))));
+    }
+    let out: usize = frames.iter().map(|f| f.data.len()).sum();
+    assert!(out <= 4 * fed + 64 * 1024, "{out} bytes out for {fed} fed");
+    let held: usize = frames
+        .iter()
+        .rev()
+        .take(100)
+        .map(|f| f.data.capacity())
+        .sum();
+    assert!(held <= 100 * 256, "{held} bytes held by 100 tiny frames");
+}
+
+#[test]
+fn a_huge_parameter_set_is_not_kept_whole() {
+    let au = [nal_bytes(34, &[0x11; 1 << 20]), nal_bytes(19, &[0x80])].concat();
+    let mut parser = HevcParser::new();
+    let frames = parser.parse(&make_pes(au, Some(0)));
+    assert!(parser.pps.as_ref().is_some_and(|s| s.len() <= 65_536));
+    assert!(parser.cur_pps.as_ref().is_some_and(|s| s.len() <= 65_536));
+    assert!(parser.codec_private().is_none());
+    assert!(
+        frames[0].data.len() > 1 << 20,
+        "the source's set is written"
+    );
 }

@@ -211,3 +211,33 @@ fn lost_slots_are_claimed_once() {
     let dropped = af.dropped_frames();
     assert!(dropped <= 7007 / 7 + 2, "{dropped}");
 }
+
+// Work bound: sizing a free-format header is a search of its own, and is charged as one.
+#[test]
+fn twin_search_charges_free_format_headers() {
+    use crate::mux::codec::CodecParser;
+    let mut data = Vec::new();
+    for i in 0..20_000usize {
+        if i % 2 == 0 {
+            data.extend_from_slice(&[0xFF, 0xE5, 0xEA]);
+            continue;
+        }
+        let k = i / 2;
+        let version = [0u8, 2, 3][k % 3];
+        let layer = [1u8, 2][(k / 3) % 2];
+        let rate = [0u8, 1, 2][(k / 6) % 3];
+        data.extend_from_slice(&[0xFF, 0xE0 | version << 3 | layer << 1 | 1, rate << 2]);
+    }
+    let len = data.len();
+    let mut parser = crate::mux::codec::mpegaudio::MpegAudioParser::new();
+    let mut pes = packet(data, Some(0));
+    pes.discontinuity = true;
+    TWIN_BYTES.with(|c| c.set(0));
+    parser.parse(&pes);
+    let searched = TWIN_BYTES.with(|c| c.get());
+    assert!(searched > 0, "the fixture must reach the twin search");
+    assert!(
+        searched <= 4 * len + 64 * 1024,
+        "{searched} bytes searched for {len} fed"
+    );
+}

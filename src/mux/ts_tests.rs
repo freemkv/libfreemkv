@@ -224,7 +224,9 @@ fn lone_packets_between_zero_filled_gaps_are_kept() {
     let mut data = vec![0u8; 5 * BD_SOURCE_PACKET_BYTES];
     data.extend(ts_payload_packet(pid, true, 0, &pes_start(b"AAAA")));
     data.extend(vec![0u8; 3 * BD_SOURCE_PACKET_BYTES]);
-    data.extend(ts_payload_packet(pid, true, 1, &pes_start(b"BBBB")));
+    let mut b = es_packet_exact(pid, true, &pes_start(b"BBBB"));
+    b[7] = (b[7] & 0xF0) | 1;
+    data.extend(b);
     data.extend(vec![0u8; 2 * BD_SOURCE_PACKET_BYTES]);
     let mut out = demux.feed(&data);
     out.extend(demux.flush());
@@ -2757,6 +2759,24 @@ fn a_picture_cut_by_a_hole_at_the_end_is_dropped() {
     let whole = run(3 + 175, &[b'A'; 175], 32);
     assert_eq!(whole.len(), 1, "complete before the hole");
     assert_eq!(whole[0].data.len(), 175);
+}
+
+#[test]
+fn an_unbounded_picture_cut_by_a_hole_at_the_end_is_dropped() {
+    let pid = 0x1011;
+    let run = |packet: Vec<u8>, zeros: usize| {
+        let mut data = packet;
+        data.extend(vec![0u8; zeros * BD_SOURCE_PACKET_BYTES]);
+        let mut demux = TsDemuxer::new(&[pid]);
+        let mut out = demux.feed(&data);
+        out.extend(demux.flush());
+        out.len()
+    };
+    let full = || ts_payload_packet(pid, true, 0, &pes_start(&[b'A'; 175]));
+    assert_eq!(run(full(), 32), 0, "cut by the hole");
+    assert_eq!(run(full(), 0), 1, "no hole");
+    let stuffed = es_packet_exact(pid, true, &pes_start(b"AAAA"));
+    assert_eq!(run(stuffed, 32), 1, "the stuffing says it ended");
 }
 
 // An adaptation field of one flags byte with no flag set is stuffing: the PES ended there.

@@ -1650,3 +1650,65 @@ fn an_mlp_major_sync_has_no_header_extension() {
     assert_eq!(frames.len(), 2);
     assert_eq!(parser.dropped_frames(), 1);
 }
+
+// A unit whose header parity fails.
+fn parity_broken_au() -> Vec<u8> {
+    let mut u = valid_normal_au();
+    u[0] ^= 0x10;
+    u
+}
+
+#[test]
+fn a_short_zero_run_does_not_hide_the_next_major_sync() {
+    let (sync, normal) = (valid_major_sync(), valid_normal_au());
+    let data = [&sync[..], &parity_broken_au(), &[0, 0], &sync, &normal].concat();
+    let mut parser = TrueHdParser::new();
+    let mut frames = parser.parse(&make_pes(data, Some(90_000)));
+    frames.extend(parser.flush());
+    let got: Vec<Vec<u8>> = frames.into_iter().map(|f| f.data).collect();
+    assert_eq!(got, [sync.clone(), sync, normal]);
+}
+
+#[test]
+fn units_zeroed_by_damage_are_a_loss() {
+    let (sync, normal) = (valid_major_sync(), valid_normal_au());
+    // The PTS of the unit behind the zeros, and of the sync after it.
+    let run = |third: i64, fourth: i64| {
+        let mut parser = TrueHdParser::new();
+        let head = [&sync[..], &normal, &normal].concat();
+        let mut frames = parser.parse(&make_pes(head, Some(90_000)));
+        frames.extend(parser.parse(&make_pes(vec![0; 600], Some(90_225))));
+        frames.extend(parser.parse(&make_pes(normal.clone(), Some(third))));
+        frames.extend(parser.parse(&make_pes(sync.clone(), Some(fourth))));
+        frames.extend(parser.flush());
+        let got: Vec<Vec<u8>> = frames.into_iter().map(|f| f.data).collect();
+        (got, parser.lost_units())
+    };
+    // Time passed over the zeros: units were there, so wait for the next major sync.
+    let (got, lost) = run(90_450, 90_525);
+    assert_eq!(
+        got,
+        [sync.clone(), normal.clone(), normal.clone(), sync.clone()]
+    );
+    assert!(lost >= 1);
+    // The zeros took no time: padding.
+    let (got, lost) = run(90_225, 90_300);
+    assert_eq!(got.len(), 5);
+    assert_eq!(lost, 0);
+}
+
+#[test]
+fn a_major_sync_with_a_damaged_length_is_not_a_frame() {
+    let first = valid_major_sync();
+    let mut damaged = valid_major_sync();
+    (damaged[0], damaged[1]) = (damaged[0] & 0xF0, 10);
+    let mut last = valid_major_sync();
+    last[100] = 1;
+    let data = [&first[..], &damaged, &last].concat();
+    let mut parser = TrueHdParser::new();
+    let mut frames = parser.parse(&make_pes(data, Some(90_000)));
+    frames.extend(parser.flush());
+    assert!(frames.iter().all(|f| f.data.len() != 20));
+    assert_eq!(frames.last().map(|f| &f.data), Some(&last));
+    assert!(parser.lost_units() >= 1);
+}

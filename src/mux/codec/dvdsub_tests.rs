@@ -563,6 +563,12 @@ fn damaged_units_are_dropped_and_counted_once() {
         (&[cut], 0, 0),
         (&[cut, (&[0, 4, 1, 2], true, true)], 1, 0),
         (&[cut, (&[4, 5], false, true)], 0, 0),
+        // A join on an empty packet: nothing is spliced onto the unit it ended.
+        (
+            &[cut, (&[], false, true), (&[3, 4, 5, 6, 7, 8], false, false)],
+            0,
+            0,
+        ),
         // Short, but its control sequence is there: written.
         (
             &[(&[0, 20, 0, 4, 0, 0, 0, 4, 1, 0xFF], true, false), whole],

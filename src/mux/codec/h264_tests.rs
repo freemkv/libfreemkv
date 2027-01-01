@@ -2578,3 +2578,45 @@ fn an_i_field_paired_with_a_p_field_does_not_halve_the_frame_period() {
     .collect();
     assert_eq!(field_nos(&pes).len(), 12);
 }
+
+// Tiny keyframes must not each repeat kilobytes of parameter sets.
+#[test]
+fn tiny_keyframes_do_not_multiply_the_parameter_sets() {
+    let idr = h264_nal(0x65, &[0x88]);
+    let first = [
+        h264_nal(0x67, &[0x11; 4000]),
+        h264_nal(0x68, &[0x11; 4000]),
+        idr.clone(),
+    ]
+    .concat();
+    let mut parser = H264Parser::new();
+    let mut fed = first.len();
+    let mut frames = parser.parse(&make_pes(first, Some(0)));
+    for i in 1..=1000 {
+        fed += idr.len();
+        frames.extend(parser.parse(&make_pes(idr.clone(), Some(i * 3750))));
+    }
+    let out: usize = frames.iter().map(|f| f.data.len()).sum();
+    assert!(out <= 4 * fed + 64 * 1024, "{out} bytes out for {fed} fed");
+    let held: usize = frames
+        .iter()
+        .rev()
+        .take(100)
+        .map(|f| f.data.capacity())
+        .sum();
+    assert!(held <= 100 * 256, "{held} bytes held by 100 tiny frames");
+}
+
+#[test]
+fn a_huge_parameter_set_is_not_kept_whole() {
+    let au = [h264_nal(0x68, &[0x11; 1 << 20]), h264_nal(0x65, &[0x88])].concat();
+    let mut parser = H264Parser::new();
+    let frames = parser.parse(&make_pes(au, Some(0)));
+    assert!(parser.pps.as_ref().is_some_and(|s| s.len() <= 65_536));
+    assert!(parser.cur_pps.as_ref().is_some_and(|s| s.len() <= 65_536));
+    assert!(parser.codec_private().is_none());
+    assert!(
+        frames[0].data.len() > 1 << 20,
+        "the source's set is written"
+    );
+}
