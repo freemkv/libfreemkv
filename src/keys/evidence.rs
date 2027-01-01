@@ -743,11 +743,9 @@ pub(crate) fn probe_lbas(p: &Piece, segments: &[(u32, u32)]) -> (u64, Vec<u32>) 
 
 pub(crate) fn read_unit(reader: &mut dyn SectorSource, lba: u32) -> Result<Option<Vec<u8>>> {
     let mut buf = vec![0u8; crate::aacs::content::ALIGNED_UNIT_LEN];
-    match reader.read_sectors(lba, UNIT as u16, &mut buf, false) {
-        Ok(n) if n == buf.len() => Ok(Some(buf)),
-        Err(e) if fatal_read_of(reader, &e) => Err(e),
-        _ => Ok(None),
-    }
+    let read = reader.read_sectors(lba, UNIT as u16, &mut buf, false);
+    let whole = survivable(read, reader)? == Some(buf.len());
+    Ok(whole.then_some(buf))
 }
 
 /// Whether `e`, from a read of `reader`, ends an acquisition or a scan instead of costing only
@@ -757,6 +755,15 @@ pub(crate) fn read_unit(reader: &mut dyn SectorSource, lba: u32) -> Result<Optio
 /// A scan's reader has told a sector that hangs the drive from a dead bus before this sees it.
 pub(crate) fn fatal_read_of(reader: &dyn SectorSource, e: &Error) -> bool {
     fatal_read(e) || (matches!(e, Error::IoError { .. }) && reader.capacity_sectors() == 0)
+}
+
+/// What a read of `reader` gave, `None` where it failed for its own sectors only. `Err` when it
+/// ends the scan ([`fatal_read_of`]).
+pub(crate) fn survivable<T>(read: Result<T>, reader: &dyn SectorSource) -> Result<Option<T>> {
+    match read {
+        Err(e) if fatal_read_of(reader, &e) => Err(e),
+        read => Ok(read.ok()),
+    }
 }
 
 /// `Err` when `e`, from a read beside the one that gave the data at `lba`, ends that read: a

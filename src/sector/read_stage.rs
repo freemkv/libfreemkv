@@ -450,11 +450,7 @@ impl ExtentWalk {
             tracing::warn!(target: "freemkv::io", lba, error = ?e, "the drive is gone; the read stops");
             return Err(match e {
                 // A bare OS error loses its code on the way out and reads as a failed write.
-                Error::IoError { .. } => Error::ScsiError {
-                    opcode: crate::scsi::SCSI_READ_10,
-                    status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
-                    sense: None,
-                },
+                Error::IoError { .. } => Error::transport(crate::scsi::SCSI_READ_10),
                 e => e,
             });
         }

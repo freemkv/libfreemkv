@@ -449,11 +449,7 @@ impl ScsiTransport for MacScsiTransport {
         // u32 for the shim, producing a short transfer reported as success
         // with the wrong byte count.
         if data.len() > u32::MAX as usize {
-            return Err(Error::ScsiError {
-                opcode: cdb.first().copied().unwrap_or(0),
-                status: super::SCSI_STATUS_TRANSPORT_FAILURE,
-                sense: None,
-            });
+            return Err(Error::transport(cdb.first().copied().unwrap_or(0)));
         }
 
         let data_in = match direction {
@@ -481,11 +477,7 @@ impl ScsiTransport for MacScsiTransport {
         // nothing (raw callers skip `prepare()`; there is no token here) before fast-failing.
         // A drive found here after it left the bus fails this one command: `prepare` says it.
         if self.handle_dead && (!self.try_reopen_once(Duration::ZERO, None)? || self.came_back) {
-            return Err(Error::ScsiError {
-                opcode: cdb.first().copied().unwrap_or(0),
-                status: super::SCSI_STATUS_TRANSPORT_FAILURE,
-                sense: None,
-            });
+            return Err(Error::transport(cdb.first().copied().unwrap_or(0)));
         }
 
         let exec_t0 = Instant::now();
@@ -520,11 +512,7 @@ impl ScsiTransport for MacScsiTransport {
                 "shim_execute failed"
             );
             self.mark_faulted();
-            return Err(Error::ScsiError {
-                opcode,
-                status: super::SCSI_STATUS_TRANSPORT_FAILURE,
-                sense: None,
-            });
+            return Err(Error::transport(opcode));
         }
 
         // SERVICE_DELIVERY_OR_TARGET_FAILURE (1) returns kIOReturnSuccess with an Apple
@@ -542,11 +530,7 @@ impl ScsiTransport for MacScsiTransport {
                 "macOS SCSI service delivery failure (device disconnected or bus reset)"
             );
             self.mark_faulted();
-            return Err(Error::ScsiError {
-                opcode,
-                status: super::SCSI_STATUS_TRANSPORT_FAILURE,
-                sense: None,
-            });
+            return Err(Error::transport(opcode));
         }
 
         if task_status != 0 {

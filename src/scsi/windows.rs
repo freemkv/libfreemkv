@@ -222,11 +222,7 @@ fn pass_through_error(code: u32, opcode: u8, path: &str) -> Error {
             path: path.to_string(),
             kr: code,
         },
-        _ => Error::ScsiError {
-            opcode,
-            status: super::SCSI_STATUS_TRANSPORT_FAILURE,
-            sense: None,
-        },
+        _ => Error::transport(opcode),
     }
 }
 
@@ -615,11 +611,7 @@ impl ScsiTransport for SptiTransport {
         // u32 below, producing a short transfer reported as success with the
         // wrong byte count.
         if data.len() > u32::MAX as usize {
-            return Err(Error::ScsiError {
-                opcode: cdb.first().copied().unwrap_or(0),
-                status: super::SCSI_STATUS_TRANSPORT_FAILURE,
-                sense: None,
-            });
+            return Err(Error::transport(cdb.first().copied().unwrap_or(0)));
         }
         let transfer_len = if direction == DataDirection::None {
             0usize
