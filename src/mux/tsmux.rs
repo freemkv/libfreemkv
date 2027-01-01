@@ -486,6 +486,17 @@ impl<W: Write> TsMuxer<W> {
         for d in self.dts.iter_mut().flatten() {
             d.forget_above(limit);
         }
+        let limit = limit as u64;
+        // The clock and the PAT/PMT schedule that the damage moved ahead restart at the next frame.
+        if self.stc.is_some_and(|stc| stc > limit * 300) {
+            self.stc = None;
+            self.last_pcr = None;
+            self.pcr_discontinuity = true;
+        }
+        if let Some((sent, hi)) = &mut self.last_psi {
+            *sent = (*sent).min(limit);
+            *hi = (*hi).min(limit);
+        }
     }
 
     fn deriver(&mut self, track: usize) -> &mut DtsDeriver {
