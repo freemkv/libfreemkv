@@ -63,6 +63,13 @@ pub(super) struct SyncSpec {
     pub unframed: bool,
 }
 
+impl SyncSpec {
+    /// Whether `d` opens with the syncword, as far as its bytes are here.
+    fn may_sync(&self, d: &[u8]) -> bool {
+        d.first().is_none_or(|&b| b == 0xff) && d.get(1).is_none_or(|&b| b & self.mask == self.mask)
+    }
+}
+
 // A run: bytes skipped, the slot of its first lost AU (None: no clock), whether a clock ran
 // before it (not after a gap), and the latest PES timestamp met inside it.
 struct Resync {
@@ -294,7 +301,7 @@ impl AudioFrames {
         let mut length_budget = 4 * self.buf.len() + 64 * 1024;
         while self.buf.len() - consumed >= min_header {
             let data = &self.buf.as_slice()[consumed..];
-            let sync = data[0] == 0xff && data[1] & self.sync.mask == self.sync.mask;
+            let sync = self.sync.may_sync(data);
             let Some(chained) = self.chains(data, min_header, eos) else {
                 break;
             };
@@ -365,17 +372,13 @@ impl AudioFrames {
     // Whether the packet's first byte opens a frame. A header is doubted only if its frame ends
     // inside the packet with no sync behind it while the chained frames further on have another key.
     fn opens_with_frame(&self, data: &[u8]) -> bool {
-        let mask = self.sync.mask;
-        let sync = |d: &[u8]| {
-            d.first().is_none_or(|&b| b == 0xff) && d.get(1).is_none_or(|&b| b & mask == mask)
-        };
-        if !sync(data) {
+        if !self.sync.may_sync(data) {
             return false;
         }
         let Some(next) = (self.sync.frame_len)(data).and_then(|n| data.get(n..)) else {
             return true;
         };
-        sync(next)
+        self.sync.may_sync(next)
             || self
                 .first_confirmed_header(data)
                 .is_none_or(|i| (self.sync.fixed)(&data[i..]) == (self.sync.fixed)(data))
@@ -404,10 +407,7 @@ impl AudioFrames {
         TWIN_BYTES.with(|c| c.set(c.get() + span));
         for i in 1..span {
             let d = &data[i..];
-            if d[0] != 0xff
-                || d.get(1)
-                    .is_none_or(|b| b & self.sync.mask != self.sync.mask)
-            {
+            if !self.sync.may_sync(d) {
                 continue;
             }
             // MPEG bitrate index 0 (free format) is sized by a search for the next header.
@@ -455,16 +455,12 @@ impl AudioFrames {
         // At EOS, in the stream's key, ending the data or before a truncated sync (random payload
         // holds false headers that may end anywhere).
         if next.len() < min_header {
-            let sync_start = next.first().is_none_or(|&b| b == 0xff)
-                && next
-                    .get(1)
-                    .is_none_or(|&b| b & self.sync.mask == self.sync.mask);
+            let sync_start = self.sync.may_sync(next);
             let key_ok = self.last_frame.is_none() || self.matches_last(data);
             return eos.then_some(sync_start && key_ok);
         }
-        let sync_next = next[0] == 0xff && next[1] & self.sync.mask == self.sync.mask;
         let Some(n2) = (self.sync.frame_len)(next) else {
-            return Some(sync_next && self.matches_last(data));
+            return Some(self.sync.may_sync(next) && self.matches_last(data));
         };
         if self.last_frame.is_none() || self.matches_last(data) {
             return Some(true);
@@ -492,9 +488,8 @@ impl AudioFrames {
         let Some(n) = (self.sync.frame_len)(data) else {
             return false;
         };
-        let mask = self.sync.mask;
         let in_doubt = match data.get(n..) {
-            Some(next) => next.len() >= 2 && !(next[0] == 0xff && next[1] & mask == mask),
+            Some(next) => next.len() >= 2 && !self.sync.may_sync(next),
             None => eos,
         };
         if !in_doubt {
@@ -517,13 +512,11 @@ impl AudioFrames {
         let ours = |i: usize| {
             data.get(i..)
                 .filter(|d| d.len() >= 4 && d[0] == 0xff && (self.sync.fixed)(d) == key)
-                .and_then(self.sync.frame_len)
         };
         for i in 1..span {
-            let d = &data[i..];
-            if d.len() < 4 || d[0] != 0xff || (self.sync.fixed)(d) != key {
+            let Some(d) = ours(i) else {
                 continue;
-            }
+            };
             // Free format (see `coterminal`): sized by a search, here and up to four times
             // behind it.
             let free = !self.sync.unframed && d[2] >> 4 == 0;
@@ -540,7 +533,7 @@ impl AudioFrames {
             let Some(m) = (self.sync.frame_len)(d) else {
                 continue;
             };
-            if ours(i + m).is_some()
+            if ours(i + m).and_then(self.sync.frame_len).is_some()
                 || (eos
                     && data.len() < i + m + min_header
                     && self.locks(d, min_header, true) == Some(true))
@@ -635,22 +628,14 @@ impl AudioFrames {
         ((self.sizes.1 / self.sizes.2.max(1)) as usize).max(self.sync.min_frame.max(1))
     }
 
-    fn by_bytes(&self, bytes: usize) -> i64 {
-        Self::div_round(bytes, self.yardstick())
-    }
-
-    fn div_round(bytes: usize, y: usize) -> i64 {
-        let y = y.max(1);
-        ((bytes + y / 2) / y) as i64
-    }
-
     // AUs a run no frame ended (EOS, a gap, a timestamp jump) lost, by its bytes over the mean
     // kept frame: at least one (the verified fault), at most what the bytes hold (I2).
     fn lost_by_bytes(&self, r: &Resync) -> i64 {
         if self.sizes.2 == 0 {
             return 1; // no kept frame to measure by: only the verified fault is known
         }
-        let n = self.by_bytes(r.skipped);
+        let y = self.yardstick();
+        let n = ((r.skipped + y / 2) / y) as i64;
         n.clamp(1, self.cap(r.skipped))
     }
 
@@ -704,38 +689,25 @@ impl AudioFrames {
     // Lost AUs are the clock skip the placement takes (I4), at least the verified fault. A
     // skip the bytes cannot hold is an unflagged discontinuity, counted by bytes (I2).
     fn count(&self, r: &Resync, stamp: i64, exact: bool, d: i64) -> Placed {
-        let Some(start) = r.start else {
-            let lost = self.lost_by_bytes(r) as u64;
-            return Placed {
-                stamp,
-                lost,
-                exact: false,
-                jumped: false,
-                bytes: r.skipped,
-                slots: lost as i64,
-            };
-        };
-        let skip = (stamp - start + d / 2).div_euclid(d);
+        let skip = r.start.map(|start| (stamp - start + d / 2).div_euclid(d));
         // Estimated runs since the clock was last pinned may have left their AUs to this skip.
         let (open_bytes, open_runs) = self.unpinned;
-        if skip > self.cap(r.skipped + open_bytes) + open_runs {
-            let lost = self.lost_by_bytes(r).min(skip) as u64;
-            return Placed {
-                stamp,
-                lost,
-                exact: false,
-                jumped: true,
-                bytes: r.skipped,
-                slots: lost as i64,
-            };
-        }
+        let most = self.cap(r.skipped + open_bytes) + open_runs;
+        let (lost, slots, exact, jumped) = match skip {
+            Some(skip) if skip <= most => (skip.max(1), skip.max(0), exact, false),
+            _ => {
+                let by_bytes = self.lost_by_bytes(r);
+                let lost = skip.map_or(by_bytes, |skip| by_bytes.min(skip));
+                (lost, lost, false, skip.is_some())
+            }
+        };
         Placed {
             stamp,
-            lost: skip.max(1) as u64,
+            lost: lost as u64,
             exact,
-            jumped: false,
+            jumped,
             bytes: r.skipped,
-            slots: skip.max(0),
+            slots,
         }
     }
 
