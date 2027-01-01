@@ -18,7 +18,7 @@ pub(crate) struct ClipInfo {
     pub source_packet_count: u32,
     /// Per-stream metadata from the ProgramInfo section (BD spec).
     /// Cross-validates the MPLS STN view — see `labels/clpi_audit.rs`.
-    /// Empty when program_info is missing or malformed.
+    /// Empty when the file has no ProgramInfo section.
     pub streams: Vec<ClpiStream>,
 }
 
@@ -55,8 +55,8 @@ pub(crate) fn packet_count(data: &[u8]) -> Result<u32> {
         .map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]])))
 }
 
-/// Parse a CLPI file from raw bytes. A file too short to hold the packet count still
-/// parses (count 0); only a bad magic or a head under 16 bytes errors.
+/// Parse a CLPI file from raw bytes. A file too short to hold the packet count still parses
+/// (count 0); a bad magic, a head under 16 bytes or an unreadable ProgramInfo errors.
 pub fn parse(data: &[u8]) -> Result<ClipInfo> {
     // Also the magic and length check the header offsets below rely on.
     let source_packet_count = packet_count(data)?;
@@ -66,15 +66,13 @@ pub fn parse(data: &[u8]) -> Result<ClipInfo> {
     // Header offsets
     let prog_info_start = u32::from_be_bytes([data[12], data[13], data[14], data[15]]) as usize;
 
-    // Parse ProgramInfo (per-stream language + codec), best-effort: malformed
-    // program_info doesn't fail the parse, just yields an empty streams list.
-    let in_range = prog_info_start
-        .checked_add(6)
-        .is_some_and(|end| end < data.len());
-    let streams = if prog_info_start > 0 && in_range {
-        parse_program_info(&data[prog_info_start..])
-    } else {
+    // No ProgramInfo is an empty list; one that cannot be read whole is a damaged file.
+    let streams = if prog_info_start == 0 {
         Vec::new()
+    } else {
+        data.get(prog_info_start..)
+            .and_then(parse_program_info)
+            .ok_or(Error::ClpiParse)?
     };
 
     Ok(ClipInfo {
@@ -84,13 +82,12 @@ pub fn parse(data: &[u8]) -> Result<ClipInfo> {
     })
 }
 
-// Parse the ProgramInfo section: per-stream (pid, coding_type, language).
-// On a structural mismatch, returns the fully validated entries parsed so far.
-fn parse_program_info(data: &[u8]) -> Vec<ClpiStream> {
+// Parse the ProgramInfo section: per-stream (pid, coding_type, language). `None` when it is cut.
+fn parse_program_info(data: &[u8]) -> Option<Vec<ClpiStream>> {
     use crate::consts::coding_type as c;
     let mut out = Vec::new();
     if data.len() < 6 {
-        return out;
+        return None;
     }
     // length: 4 bytes (skipped — we trust the section bounds in the
     // caller's slice and read the bytes that follow). Reserved 1 byte
@@ -100,7 +97,7 @@ fn parse_program_info(data: &[u8]) -> Vec<ClpiStream> {
     for _ in 0..num_programs {
         // Program header: 4 (spn) + 2 (pmt_pid) + 1 (num_streams) + 1 (num_groups) = 8 bytes
         if pos + 8 > data.len() {
-            return out;
+            return None;
         }
         let num_streams = data[pos + 6] as usize;
         pos += 8;
@@ -108,13 +105,13 @@ fn parse_program_info(data: &[u8]) -> Vec<ClpiStream> {
         for _ in 0..num_streams {
             // Stream header: 2 (pid) + 1 (sci_length) + sci bytes
             if pos + 3 > data.len() {
-                return out;
+                return None;
             }
             let pid = u16::from_be_bytes([data[pos], data[pos + 1]]);
             let sci_len = data[pos + 2] as usize;
             let sci_end = pos + 3 + sci_len;
             if sci_end > data.len() || sci_len < 1 {
-                return out;
+                return None;
             }
             let sci = &data[pos + 3..sci_end];
             let coding_type = sci[0];
@@ -151,7 +148,7 @@ fn parse_program_info(data: &[u8]) -> Vec<ClpiStream> {
             pos = sci_end;
         }
     }
-    out
+    Some(out)
 }
 
 #[cfg(test)]
