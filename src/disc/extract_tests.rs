@@ -4196,3 +4196,39 @@ fn a_lost_file_of_unknown_size_is_still_one_loss() {
         Some(vec![0x22; 3 * 2048])
     );
 }
+
+// A File Entry blank at the listing and at the size check: that file is lost, not the tree.
+#[test]
+fn a_file_entry_blank_twice_loses_that_file_only() {
+    let (out, res) = extract_with_blank_entry_reads(&[1, 2]);
+    assert!(read_out(out.path(), "BDMV/STREAM/00001.m2ts").is_none());
+    assert!(!res.complete);
+    assert_eq!(
+        read_out(out.path(), "BDMV/STREAM/00002.m2ts"),
+        Some(vec![0x22; 3 * 2048])
+    );
+}
+
+// A file that really holds no data stays a complete, empty file.
+#[test]
+fn an_empty_file_is_copied_empty_and_complete() {
+    let root = DirSpec {
+        name: String::new(),
+        icb_lba: 10,
+        dir_data_lba: 11,
+        files: vec![file("empty.bin", 24, 5000, Vec::new(), false)],
+        subdirs: vec![],
+    };
+    let mut disc = build_disc(root);
+    let out = TmpDir::new("empty_file");
+    let res = clear_disc()
+        .extract_tree(
+            &mut disc,
+            out.path(),
+            &ExtractOptions::default(),
+            &crate::ctx::Ctx::default(),
+        )
+        .expect("extract");
+    assert_eq!(read_out(out.path(), "empty.bin"), Some(Vec::new()));
+    assert!(res.complete);
+}
