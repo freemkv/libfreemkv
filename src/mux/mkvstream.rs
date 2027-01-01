@@ -319,6 +319,15 @@ fn read_uint_bounded(r: &mut impl Read, size: u64) -> io::Result<u64> {
     ebml::read_uint_val(r, checked_size(size, MAX_UINT_LEN)?)
 }
 
+// As `read_uint_bounded`; an empty element takes its declared default (RFC 8794 6.1).
+fn read_uint_or(r: &mut impl Read, size: u64, default: u64) -> io::Result<u64> {
+    if size == 0 {
+        Ok(default)
+    } else {
+        read_uint_bounded(r, size)
+    }
+}
+
 /// Read a bounded UTF-8 string element.
 fn read_string_bounded(r: &mut impl Read, size: u64) -> io::Result<String> {
     ebml::read_string_val(r, checked_size(size, MAX_STRING_LEN)?)
@@ -2150,7 +2159,7 @@ fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Result<MkvHea
                     }
                     remaining -= consumed;
                     match cid {
-                        ebml::TIMESTAMP_SCALE => ts_scale = read_uint_bounded(r, cs)?,
+                        ebml::TIMESTAMP_SCALE => ts_scale = read_uint_or(r, cs, 1_000_000)?,
                         ebml::DURATION => duration_ticks = Some(read_float_bounded(r, cs)?),
                         ebml::TITLE => {
                             title = read_string_bounded(r, cs)?;
@@ -2373,7 +2382,7 @@ fn parse_chapters(body: &[u8]) -> io::Result<Vec<Chapter>> {
                         Ok(())
                     }
                     ebml::CHAPTER_FLAG_ENABLED => {
-                        enabled = read_uint_bounded(r, cs)? != 0;
+                        enabled = read_uint_or(r, cs, 1)? != 0;
                         Ok(())
                     }
                     ebml::CHAPTER_DISPLAY => for_each_child(r, cs, |r, cid, cs| {
@@ -2725,8 +2734,12 @@ fn parse_video(r: &mut impl Read, size: u64) -> io::Result<VideoMeta> {
         match id {
             ebml::PIXEL_WIDTH => v.pixel_width = dim(read_uint_bounded(r, cs)?),
             ebml::PIXEL_HEIGHT => v.pixel_height = dim(read_uint_bounded(r, cs)?),
-            ebml::DISPLAY_WIDTH => v.display_width = Some(read_uint_bounded(r, cs)?),
-            ebml::DISPLAY_HEIGHT => v.display_height = Some(read_uint_bounded(r, cs)?),
+            ebml::DISPLAY_WIDTH => {
+                v.display_width = (cs > 0).then(|| read_uint_bounded(r, cs)).transpose()?;
+            }
+            ebml::DISPLAY_HEIGHT => {
+                v.display_height = (cs > 0).then(|| read_uint_bounded(r, cs)).transpose()?;
+            }
             DISPLAY_UNIT => v.display_unit = read_uint_bounded(r, cs)?,
             PIXEL_CROP_BOTTOM => v.crop[0] = read_uint_bounded(r, cs)?,
             PIXEL_CROP_TOP => v.crop[1] = read_uint_bounded(r, cs)?,
@@ -2757,6 +2770,10 @@ fn parse_video(r: &mut impl Read, size: u64) -> io::Result<VideoMeta> {
                         }
                         _ => return skip_bytes(r, ccs),
                     };
+                    // An empty code is the default, as an absent one is.
+                    if ccs == 0 {
+                        return Ok(());
+                    }
                     c[slot] = Some(read_uint_bounded(r, ccs)?);
                     Ok(())
                 })?;
@@ -2886,7 +2903,7 @@ fn parse_content_encodings(r: &mut impl Read, size: u64) -> io::Result<Encodings
         for_each_child(r, cs, |r, cid, ccs| {
             match cid {
                 CONTENT_ENCODING_ORDER => order = read_uint_bounded(r, ccs)?,
-                CONTENT_ENCODING_SCOPE => scope = read_uint_bounded(r, ccs)?,
+                CONTENT_ENCODING_SCOPE => scope = read_uint_or(r, ccs, 1)?,
                 CONTENT_ENCODING_TYPE => etype = read_uint_bounded(r, ccs)?,
                 CONTENT_COMPRESSION => for_each_child(r, ccs, |r, k, ks| {
                     match k {
@@ -3056,11 +3073,12 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
                     checked_size(cs, MAX_CODEC_PRIVATE)?,
                 )?)
             }
-            ebml::LANGUAGE => lang = read_string_bounded(r, cs)?,
+            // An empty one keeps the default.
+            ebml::LANGUAGE if cs > 0 => lang = read_string_bounded(r, cs)?,
             LANGUAGE_BCP47 => bcp47 = Some(read_string_bounded(r, cs)?),
             ebml::TRACK_NAME => name = read_string_bounded(r, cs)?,
             ebml::FLAG_FORCED => forced = read_uint_bounded(r, cs)? != 0,
-            ebml::FLAG_DEFAULT => flag_default = read_uint_bounded(r, cs)? != 0,
+            ebml::FLAG_DEFAULT => flag_default = read_uint_or(r, cs, 1)? != 0,
             ebml::VIDEO => video = parse_video(r, cs)?,
             // Optional metadata: a mapping that does not parse is ignored, not fatal.
             ebml::BLOCK_ADDITION_MAPPING if cs <= MAX_STRING_LEN => {
@@ -3089,7 +3107,7 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
                         // Clamp instead of `as u8`: a CHANNELS value that's a multiple of
                         // 256 would truncate to 0 (invalid) on a bare cast; saturate to
                         // u8::MAX so an absurd count degrades to "many", never to 0.
-                        ebml::CHANNELS => ch = read_uint_bounded(r, as_)?.min(u8::MAX as u64) as u8,
+                        ebml::CHANNELS => ch = read_uint_or(r, as_, 1)?.min(u8::MAX as u64) as u8,
                         ebml::BIT_DEPTH => bit_depth = read_uint_bounded(r, as_)?,
                         _ => {
                             skip_bytes(r, as_)?;
