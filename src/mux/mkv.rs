@@ -734,8 +734,11 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// `frame_count == 0` and logs this count; a PARTIAL drop is only logged.
     dropped_pre_cluster: u64,
     /// Audio and subtitles from between a clip's IN and its first usable keyframe, held until
-    /// that keyframe opens a cluster.
+    /// that keyframe opens a cluster. Without video: everything before the first frame that can
+    /// open the output.
     pre_key: VecDeque<HeldBlock>,
+    /// Without video: the track whose frames open clusters.
+    sound_driver: usize,
     pre_key_bytes: usize,
     /// Dependent-view units (BlockAdditional) dropped because the track declares no mapping.
     additionals_dropped: u64,
@@ -1837,6 +1840,13 @@ impl<W: Write + Seek> MkvMuxer<W> {
             dropped_pre_cluster: 0,
             pre_key: VecDeque::new(),
             pre_key_bytes: 0,
+            sound_driver: tracks
+                .iter()
+                .position(|t| {
+                    t.track_type != ebml::TRACK_TYPE_VIDEO
+                        && t.track_type != ebml::TRACK_TYPE_SUBTITLE
+                })
+                .unwrap_or(0),
             additionals_dropped: 0,
             origin_lead_ticks: 0,
             subtitle_open_end: TrackMap::new(),
@@ -2239,7 +2249,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 .into_iter()
                 .filter(|c| c.track != track || c.timestamp_ticks <= limit),
         );
-        if track_idx == self.primary_video_track.unwrap_or(0) {
+        if track_idx == self.cluster_driver() {
             self.last_key_cue_ticks = self.cues[from..]
                 .iter()
                 .rev()
@@ -2251,6 +2261,50 @@ impl<W: Write + Seek> MkvMuxer<W> {
     // The muxed runtime: the latest block end of any track.
     fn runtime_ticks(&self) -> i64 {
         self.max_block_ticks.iter().copied().max().unwrap_or(0)
+    }
+
+    // The track whose keyframes open clusters.
+    fn cluster_driver(&self) -> usize {
+        self.primary_video_track.unwrap_or(self.sound_driver)
+    }
+
+    // Sound (or any frame where all tracks are subtitles) has waited 1 s for the driving track.
+    fn sound_waits(&self, now_ns: i64) -> bool {
+        let sub = |t: usize| self.track_is_subtitle.get(t).copied().unwrap_or(false);
+        let all = self.track_is_subtitle.iter().all(|&s| s);
+        (self
+            .pre_key
+            .iter()
+            .find(|h| h.keyframe && (all || !sub(h.track_idx))))
+        .is_some_and(|h| now_ns.saturating_sub(h.pts_ns) >= DTS_HOLD_CAP_NS)
+    }
+
+    // Without video: open on the earliest held keyframe; the rest follows in arrival order.
+    fn open_from_held(&mut self) -> io::Result<()> {
+        let first = (self.pre_key.iter().enumerate())
+            .filter(|(_, h)| h.keyframe)
+            .min_by_key(|(_, h)| h.pts_ns)
+            .map(|(i, _)| i);
+        let Some(h) = first.and_then(|i| self.pre_key.remove(i)) else {
+            return Ok(());
+        };
+        let before = self.pre_key.len();
+        self.pre_key.retain(|o| o.pts_ns >= h.pts_ns);
+        self.dropped_pre_cluster += (before - self.pre_key.len()) as u64;
+        // Set first, so the nested call does not hold the opener again.
+        self.base_pts_ticks = Some(h.pts_ns / TIMESTAMP_SCALE_NS - self.origin_lead_ticks);
+        let driver = std::mem::replace(&mut self.sound_driver, h.track_idx);
+        let written = self.write_block(BlockRef {
+            track_idx: h.track_idx,
+            pts_ns: h.pts_ns,
+            keyframe: h.keyframe,
+            data: &h.data,
+            duration_ns: h.duration_ns,
+            block_additional: h.block_additional.as_deref(),
+            discard_padding_ns: h.discard_padding_ns,
+        });
+        self.sound_driver = driver;
+        written
     }
 
     // Holds a block that precedes the first keyframe; past the cap the oldest are dropped.
@@ -2281,11 +2335,36 @@ impl<W: Write + Seek> MkvMuxer<W> {
         let pts_ns = self.block_time_ns(track_idx, pts_ns);
         let raw_ticks = pts_ns / TIMESTAMP_SCALE_NS;
 
+        // Without video, hold until the sound track speaks or has kept others waiting.
+        if self.base_pts_ticks.is_none() && self.primary_video_track.is_none() {
+            // Nothing held can open the output yet: a frame that cannot either is not kept.
+            if !keyframe && self.pre_key.is_empty() {
+                self.dropped_pre_cluster += 1;
+                return Ok(());
+            }
+            self.hold_before_key(HeldBlock {
+                track_idx,
+                pts_ns,
+                keyframe,
+                data: data.to_vec(),
+                duration_ns,
+                block_additional: block_additional.map(<[u8]>::to_vec),
+                discard_padding_ns,
+            });
+            let sound_key = keyframe && track_idx == self.sound_driver;
+            // Half the cap: open rather than lose the oldest.
+            let full = self.pre_key_bytes > DTS_HOLD_CAP_BYTES / 2
+                || self.pre_key.len() > DTS_HOLD_CAP_FRAMES / 2;
+            return if sound_key || full || self.sound_waits(pts_ns) {
+                self.open_from_held()
+            } else {
+                Ok(())
+            };
+        }
+
         // Clusters normally open on a video keyframe so Cues resolve to a seekable
-        // IDR. For an audio/subtitle-only title (no video track) fall back to track
-        // 0's keyframes, or no cluster would ever open and every frame would drop.
-        let cluster_driver = self.primary_video_track.unwrap_or(0);
-        let is_video_key = keyframe && track_idx == cluster_driver;
+        // IDR. For an audio/subtitle-only title the sound driver's keyframes do.
+        let is_video_key = keyframe && track_idx == self.cluster_driver();
 
         // Base is the first *kept* keyframe, NOT the first frame seen: with B-frame
         // reordering the first frame seen can have a higher PTS, which would make
@@ -2310,9 +2389,8 @@ impl<W: Write + Seek> MkvMuxer<W> {
                             discard_padding_ns,
                         });
                     } else {
-                        // No cluster can open yet: that takes a keyframe on the cluster-driving
-                        // track (the primary video, or track 0 without video). Drop and count,
-                        // so an all-dropped run is an error at finish().
+                        // No cluster can open yet: that takes a keyframe of the primary video.
+                        // Drop and count, so an all-dropped run is an error at finish().
                         self.dropped_pre_cluster += 1;
                     }
                     return Ok(());
@@ -2683,10 +2761,10 @@ impl<W: Write + Seek> MkvMuxer<W> {
 
     /// Finish the MKV file: write Cues element.
     ///
-    /// A cluster only opens on a keyframe from the PRIMARY VIDEO TRACK, not necessarily index 0
-    /// (see `cluster_driver`). The caller must deliver a keyframe on that track
-    /// before/alongside other-track data, or every `write_frame_at_with_padding` is dropped;
-    /// `finish` then returns `Error::MkvInvalid` rather than emit a valid but empty MKV.
+    /// A cluster opens on a keyframe of the primary video track; without video, on the first
+    /// sound track, or on the one heard first when that stays silent for 1 s. With video, the
+    /// caller must deliver its keyframe before or alongside other-track data, or every frame is
+    /// dropped and `finish` returns `Error::MkvInvalid` rather than emit an empty MKV.
     pub(crate) fn finish(mut self) -> io::Result<()> {
         // End of input resolves a VfW start-up window still open (a title of one
         // picture); its held frames go out before anything is finalized.
@@ -2694,6 +2772,9 @@ impl<W: Write + Seek> MkvMuxer<W> {
             d.finish();
         }
         self.drain_dts_hold()?;
+        if self.primary_video_track.is_none() && self.base_pts_ticks.is_none() {
+            self.open_from_held()?;
+        }
         // No keyframe came for these.
         self.dropped_pre_cluster += self.pre_key.len() as u64;
         self.warn_vfw_dts();
@@ -2740,7 +2821,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 tracing::warn!(
                     target: "mux",
                     dropped = self.dropped_pre_cluster,
-                    driver_track = self.primary_video_track.unwrap_or(0),
+                    driver_track = self.cluster_driver(),
                     "every frame of the title was dropped: no keyframe arrived on the cluster-driving track; the title has no output"
                 );
             }
@@ -2754,7 +2835,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 target: "mux",
                 dropped = self.dropped_pre_cluster,
                 frames_written = self.frame_count,
-                driver_track = self.primary_video_track.unwrap_or(0),
+                driver_track = self.cluster_driver(),
                 "frames were discarded before the first cluster opened (no keyframe on the cluster-driving track had arrived yet); they are absent from the output"
             );
         }
