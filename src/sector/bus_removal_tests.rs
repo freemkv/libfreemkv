@@ -659,3 +659,17 @@ fn host_key_a_continuing_read_reuses_the_last_unit_decision() {
     assert_eq!(first, clear);
     assert!(g.cpi.is_empty());
 }
+
+// A head that cannot be read is asked for once per buffer, not once per sector.
+#[test]
+fn an_unreadable_head_is_read_once_per_buffer() {
+    let map = Arc::new(BusMap::from_files(vec![vec![(300, 3)]]));
+    let mut g = BusGate::new(map);
+    let mut buf = vec![0u8; 2 * SECTOR_BYTES];
+    let mut calls = 0;
+    g.debus(&mut buf, &[0x11; 16], 301, &mut |_| {
+        calls += 1;
+        None
+    });
+    assert_eq!(calls, 1);
+}

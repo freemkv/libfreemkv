@@ -509,3 +509,20 @@ fn halted_running_consumer_output_stays_partial() {
     assert!(!out.exists(), "an abandoned consumer never finalises");
     assert!(partial.exists());
 }
+
+// One flush call of a committed close may be silent for longer than the grace.
+#[test]
+fn a_stop_waits_for_one_silent_flush_of_a_committed_close() {
+    let (pipe, in_close) = scripted(Duration::from_secs(2), 0);
+    let halt = Halt::new();
+    let h2 = halt.clone();
+    let timing = JoinTiming {
+        join_window: Duration::from_secs(10),
+        grace: Duration::from_millis(50),
+    };
+    let caller = thread::spawn(move || pipe.finish_with_halt_timing(Some(&h2), timing));
+    wait_until(&in_close);
+    halt.cancel();
+    let r = caller.join().unwrap();
+    assert!(matches!(r, Ok(0)), "the close was given up: {r:?}");
+}

@@ -34,3 +34,35 @@ fn the_null_device_is_recognised() {
     assert!(is_null_device(Path::new("/dev/null")));
     assert!(!is_null_device(Path::new("/tmp/x.iso")));
 }
+
+// An `IsoSink` output that writes straight through, over `f`.
+fn out(f: File) -> BufWriter<File> {
+    BufWriter::with_capacity(0, f)
+}
+
+// A failed write moves the file position: the retry must seek back to its sector.
+#[test]
+fn a_retry_after_a_failed_write_seeks_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("retry.iso");
+    let mut sink = IsoSink::create(&path).unwrap();
+    sink.out = out(File::open(&path).unwrap());
+    assert!(sink.write_at(0, &[7u8; 2048]).is_err(), "read-only handle");
+    let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    f.seek(SeekFrom::Start(5 * 2048)).unwrap();
+    sink.out = out(f);
+    sink.write_at(0, &[7u8; 2048]).unwrap();
+    let got = std::fs::read(&path).unwrap();
+    assert_eq!(got.len(), 2048, "written at another sector");
+    assert!(got.iter().all(|&b| b == 7));
+}
+
+#[test]
+fn a_whole_batch_is_written_through() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("batch.iso");
+    let mut sink = IsoSink::create(&path).unwrap();
+    let batch = vec![1u8; 3 * 1024 * 1024];
+    sink.write_at(0, &batch).unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), batch.len() as u64);
+}

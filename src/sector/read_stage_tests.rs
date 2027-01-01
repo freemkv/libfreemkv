@@ -1141,3 +1141,193 @@ fn on_success_probes_up_after_a_sustained_clean_run_and_resets_the_streak() {
     }
     assert_eq!(b.current(), 64);
 }
+
+fn walk_over(sectors: u32, policy: ReadPolicy, unit_align: u16, ctx: &Ctx) -> ExtentWalk {
+    let extents = synthetic_title(sectors).extents;
+    ExtentWalk::new(extents, policy, unit_align, ctx).unwrap()
+}
+
+// A batch that is not a whole number of units would put the next read off the unit grid.
+#[test]
+fn a_recover_batch_off_the_unit_grid_is_rounded_down() {
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut reader = RecordingReader {
+        capacity: 200,
+        bad_sector: u32::MAX,
+        log: log.clone(),
+    };
+    let mut walk = walk_over(200, ReadPolicy::Recover { batch: 64 }, 3, &Ctx::default());
+    let mut buf = Vec::new();
+    while walk.next(&mut reader, &mut buf).unwrap() {}
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![(0, 63), (63, 63), (126, 63), (189, 11)]
+    );
+}
+
+#[test]
+fn a_lost_recover_batch_is_not_reported_as_read() {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rec = seen.clone();
+    let ctx = Ctx::default().with_events(std::sync::Arc::new(move |e: &Event<'_>| {
+        if let Event::BytesRead { bytes, total } = *e {
+            rec.lock().unwrap().push((bytes, total));
+        }
+    }));
+    let mut reader = StopInBadZoneReader {
+        halt: Halt::new(),
+        stop_at: usize::MAX,
+        reader_halted: false,
+        log: Default::default(),
+    };
+    let mut walk = walk_over(6, ReadPolicy::Recover { batch: 6 }, 1, &ctx);
+    assert!(walk.next(&mut reader, &mut Vec::new()).unwrap());
+    assert_eq!(*seen.lock().unwrap(), vec![(0, 12288)]);
+}
+
+// A source cut at 6 sectors; logs the LBA of every read.
+struct CutSource {
+    reads: Vec<u32>,
+}
+
+impl SectorSource for CutSource {
+    fn capacity_sectors(&self) -> u32 {
+        6
+    }
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        _recovery: bool,
+    ) -> crate::error::Result<usize> {
+        self.reads.push(lba);
+        let end = lba + u32::from(count);
+        if end > 6 {
+            return Err(Error::ImageEndsBeforeRead {
+                lba,
+                have: 6 * 2048,
+                want: u64::from(end) * 2048,
+            });
+        }
+        let bytes = usize::from(count) * 2048;
+        buf[..bytes].fill(1);
+        Ok(bytes)
+    }
+}
+
+// Past the end of a cut image no retry helps, and the cause is not disc damage.
+#[test]
+fn a_recover_read_past_the_images_end_is_a_named_hole() {
+    let mut reader = CutSource { reads: Vec::new() };
+    let mut walk = walk_over(9, ReadPolicy::Recover { batch: 3 }, 3, &Ctx::default());
+    let mut buf = Vec::new();
+    let ((), events) =
+        crate::testlog::capture(|| while walk.next(&mut reader, &mut buf).unwrap() {});
+    assert!(
+        buf.iter().all(|&b| b == 0),
+        "the third batch is zero-filled"
+    );
+    assert_eq!(walk.loss().bytes(), 6144);
+    assert_eq!(reader.reads.iter().filter(|&&l| l == 6).count(), 1);
+    let named = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.field("capacity") == Some("6"))
+        .count();
+    assert_eq!(named, 1, "{events:?}");
+}
+
+// A drive that reads everything, feeding a decrypt stage no held key satisfies.
+struct RefusingReader {
+    log: Vec<(u32, u16, bool)>,
+}
+
+impl SectorSource for RefusingReader {
+    fn capacity_sectors(&self) -> u32 {
+        6
+    }
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        _buf: &mut [u8],
+        recovery: bool,
+    ) -> crate::error::Result<usize> {
+        self.log.push((lba, count, recovery));
+        Err(Error::DecryptFailed)
+    }
+}
+
+#[test]
+fn a_decrypt_refusal_is_not_a_bad_sector() {
+    for skip_errors in [false, true] {
+        let mut reader = RefusingReader { log: Vec::new() };
+        let policy = ReadPolicy::Live {
+            batch: 6,
+            skip_errors,
+        };
+        let mut walk = walk_over(6, policy, 1, &Ctx::default());
+        let mut buf = Vec::new();
+        let r = loop {
+            match walk.next(&mut reader, &mut buf) {
+                Ok(true) => {}
+                other => break other,
+            }
+        };
+        assert!(
+            reader.log.iter().all(|&(_, _, recovery)| !recovery),
+            "skip={skip_errors}: recovery read of a readable sector: {:?}",
+            reader.log
+        );
+        if skip_errors {
+            assert!(matches!(r, Ok(false)), "{r:?}");
+            assert_eq!(walk.loss().bytes(), 6 * 2048);
+        } else {
+            let e = r.expect_err("no key opens it");
+            assert_eq!(e.code(), Error::DecryptFailed.code(), "{e}");
+            assert_eq!(
+                reader.log,
+                vec![(0, 6, false), (0, 3, false), (0, 1, false)]
+            );
+        }
+    }
+}
+
+// Shrinking a batch that was never used must not repeat the same read.
+#[test]
+fn a_short_tail_is_not_read_again_at_the_same_size() {
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut reader = RecordingReader {
+        capacity: 6,
+        bad_sector: 5,
+        log: log.clone(),
+    };
+    let policy = ReadPolicy::Live {
+        batch: 60,
+        skip_errors: true,
+    };
+    let mut walk = walk_over(6, policy, 1, &Ctx::default());
+    let mut buf = Vec::new();
+    while walk.next(&mut reader, &mut buf).unwrap() {}
+    let log = log.lock().unwrap();
+    assert_eq!(log.iter().filter(|&&r| r == (0, 6)).count(), 1, "{log:?}");
+}
+
+#[test]
+fn a_unit_lost_at_the_smallest_size_ends_the_clean_streak() {
+    let mut reader = RecordingReader {
+        capacity: 10,
+        bad_sector: 4,
+        log: Default::default(),
+    };
+    let policy = ReadPolicy::Live {
+        batch: 1,
+        skip_errors: true,
+    };
+    let mut walk = walk_over(10, policy, 1, &Ctx::default());
+    let mut buf = Vec::new();
+    for _ in 0..5 {
+        assert!(walk.next(&mut reader, &mut buf).unwrap());
+    }
+    assert_eq!(walk.adaptive.streak_sectors, 0);
+}
