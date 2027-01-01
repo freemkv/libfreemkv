@@ -92,8 +92,9 @@ impl DiscKeys {
         let mut titles = BTreeMap::new();
         let mut listed = 0usize;
         let mut unlisted = fs.listing_incomplete();
-        // Sectors the crack scans of all groups share.
-        let mut left = super::MAX_TRIES;
+        // Sectors the crack scans of all groups share, in eighths: a scan that finds no key costs
+        // eight times one that does.
+        let mut left = super::MAX_TRIES * 8;
         // ICBs already owned: an alias (any name, any group) adds no second owner.
         let mut seen = BTreeSet::new();
         for ((kind, set), mut files) in files {
@@ -555,9 +556,13 @@ fn key_group(
             Err(_) => {}
         }
     }
-    let budget = (*left).max(MIN_SCAN);
+    let budget = (*left).clamp(MIN_SCAN, super::MAX_TRIES);
     let scan = super::crack_key_scan(reader, &group.spans, CRACK_BATCH_SECTORS, halt, budget);
-    *left = left.saturating_sub(scan.tried);
+    let cost = match scan.outcome {
+        super::CrackOutcome::Cracked(_) => scan.tried,
+        _ => scan.tried.saturating_mul(8),
+    };
+    *left = left.saturating_sub(cost);
     // It stopped at less than a lone group's budget: what it did not find proves nothing.
     let cut = budget < super::MAX_TRIES && scan.tried >= budget;
     let proven = match scan.outcome {

@@ -312,7 +312,7 @@ pub(crate) struct Scan {
     pub(crate) outcome: CrackOutcome,
     /// Nothing was read, or more sectors failed to read than were read.
     pub(crate) lost: bool,
-    /// Sectors tried without a key; 0 for a scan that ended early.
+    /// Sectors tried; 0 for a scan a Stop or a dead source ended.
     pub(crate) tried: u32,
     /// The first marked packs that do not read as plain, to verify a key on.
     pub(crate) packs: Vec<u8>,
@@ -426,10 +426,14 @@ pub(crate) fn crack_key_scan(
                         // or an unencrypted title falsely reports E7023.
                         if let Some(at) = scrambled_at(sect) {
                             if let Some(key) = crack_pack_at(sect, at) {
-                                return Scan::ended(CrackOutcome::Cracked(CssState {
+                                let found = CrackOutcome::Cracked(CssState {
                                     title_key: key,
                                     crack_span,
-                                }));
+                                });
+                                return Scan {
+                                    tried,
+                                    ..Scan::ended(found)
+                                };
                             }
                             // Stray bits: a pack that already reads as plain is no evidence.
                             let verdict = verify::raw_verdict([sect]);
