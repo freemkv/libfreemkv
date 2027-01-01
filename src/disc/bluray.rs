@@ -110,6 +110,7 @@ impl<'a> ClipMemo<'a> {
         // ABSENCE is the only benign failure — the fallback exists for it. DiscRead,
         // UdfAdChainTooLong or UdfEmbeddedData mean bytes are unresolved.
         let mut unresolved: Option<u16> = None;
+        let mut empty: Option<Extents> = None;
         for (i, (dir, sub, ext)) in candidates.enumerate() {
             let name = format!("{clip_id}.{ext}");
             let Some(entry) = dir.get(&name) else {
@@ -117,7 +118,17 @@ impl<'a> ClipMemo<'a> {
             };
             let path = format!("/BDMV/STREAM/{sub}{name}");
             match udf_fs.entry_extents(reader, entry, &path) {
-                Ok(exts) => return Ok((Some(exts.into()), i == 0, unresolved)),
+                // A file with no data is no candidate while another may have some.
+                Ok(exts) if !exts.iter().any(|&(lba, n)| lba > 0 && n > 0) => {
+                    empty.get_or_insert(exts.into());
+                }
+                Ok(exts) => {
+                    if empty.is_some() {
+                        tracing::warn!(target: "freemkv::disc", clip = ?clip_id, used = %path,
+                            "E{}", crate::error::E_UDF_NO_USABLE_EXTENT);
+                    }
+                    return Ok((Some(exts.into()), i == 0, unresolved));
+                }
                 // A Stop or a dead bus says nothing about the clip: the scan ends with it.
                 Err(e) if fatal_read_of(reader, &e) => return Err(e),
                 Err(Error::UdfNotFound { .. }) => {}
@@ -126,7 +137,8 @@ impl<'a> ClipMemo<'a> {
                 }
             }
         }
-        Ok((None, false, unresolved))
+        // Every candidate is empty: the clip has no data.
+        Ok((empty, false, unresolved))
     }
 }
 
