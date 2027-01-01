@@ -259,6 +259,8 @@ pub struct Mp4Sink<W: Write + Seek> {
     ref_video: Option<usize>,
     /// Frames the timeline placed (the denominator for its drop count).
     frames_mapped: u64,
+    // Video frames ahead of their track's first keyframe, which nothing can decode.
+    dropped_pre_key: u64,
 }
 
 impl<W: Write + Seek> Mp4Sink<W> {
@@ -305,13 +307,10 @@ impl<W: Write + Seek> Mp4Sink<W> {
                         .filter(|&(w, h)| (1..=0xFFFF).contains(&w) && (1..=0xFFFF).contains(&h));
                     let lines = |(w, h)| (w, crate::mux::decode_ts::picture_lines(w, h));
                     let ((w, h), aspect) = match (coded, v.display_aspect) {
-                        // Square pixels over every coded line: none of them is padding.
-                        (Some((cw, ch)), Some(a))
-                            if u64::from(a.0) * u64::from(ch) == u64::from(a.1) * u64::from(cw) =>
-                        {
-                            ((cw, ch), Some(a))
+                        (Some((cw, ch)), Some(a)) => {
+                            let shown = crate::mux::decode_ts::shown_lines(cw, ch, Some(a));
+                            ((cw, shown), Some(a))
                         }
-                        (Some(size), Some(a)) => (lines(size), Some(a)),
                         (Some(size), None) => {
                             let (cw, ch) = lines(size);
                             // 1088 is 1080 lines in whole macroblocks.
@@ -408,6 +407,7 @@ impl<W: Write + Seek> Mp4Sink<W> {
             timeline: crate::mux::timeline::TimelineContinuity::with_clips(&title.clips),
             ref_video,
             frames_mapped: 0,
+            dropped_pre_key: 0,
             dropped: Vec::new(),
         })
     }
@@ -462,6 +462,13 @@ impl<W: Write + Seek> Mp4Sink<W> {
     fn finish_inner(&mut self) -> io::Result<()> {
         self.timeline
             .check_drops(self.timeline.dropped_total(), self.frames_mapped)?;
+        if self.dropped_pre_key > 0 {
+            tracing::warn!(
+                target: "mux",
+                dropped = self.dropped_pre_key,
+                "mp4: video frames before the first keyframe were left out"
+            );
+        }
         // Every drop below is recorded in `self.dropped` so `final_report()` cannot
         // keep claiming a track the file doesn't have; a `tracing::warn` alone left
         // the crate's own public report lying about the output.
@@ -605,6 +612,7 @@ impl<W: Write + Seek + Send> PesSink for Mp4Sink<W> {
             && !frame.keyframe
             && self.tracks[slot].samples.is_empty()
         {
+            self.dropped_pre_key += 1;
             return Ok(());
         }
         let offset = self.mdat_start + 16 + self.mdat_payload;

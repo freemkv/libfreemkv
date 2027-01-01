@@ -531,6 +531,15 @@ pub(crate) fn picture_lines(w: u32, h: u32) -> u32 {
     }
 }
 
+/// `picture_lines`, unless the stated `aspect` has square pixels over every coded line: then
+/// none of them is padding.
+pub(crate) fn shown_lines(w: u32, h: u32, aspect: Option<(u32, u32)>) -> u32 {
+    match aspect.filter(|&(n, d)| n > 0 && d > 0) {
+        Some((n, d)) if u64::from(n) * u64::from(h) == u64::from(d) * u64::from(w) => h,
+        _ => picture_lines(w, h),
+    }
+}
+
 /// The coded size and display shape of a video track where both are known: a stated aspect,
 /// or a coded size that keeps the nominal shape. `None`: the writer keeps its own rule.
 pub(crate) fn settled_picture(v: &VideoStream, private: &[u8]) -> Option<((u32, u32), (u32, u32))> {
@@ -540,7 +549,7 @@ pub(crate) fn settled_picture(v: &VideoStream, private: &[u8]) -> Option<((u32, 
         Codec::Vc1 => vc1::parse_vc1_resolution(vc1::seq_header_in(private)?)?,
         codec => coded_picture_size(codec, private)?,
     };
-    let size = (w, picture_lines(w, h));
+    let size = (w, shown_lines(w, h, v.display_aspect));
     if !(1..=0xFFFF).contains(&size.0) || !(1..=0xFFFF).contains(&size.1) {
         return None;
     }
