@@ -304,7 +304,8 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 // byte 0 (muxing header bytes as frame data); drop the track instead.
                 continue;
             }
-            let stsc = find_box(stbl, b"stsc").map(parse_stsc).unwrap_or_default();
+            let stsc_box = find_box(stbl, b"stsc");
+            let stsc = stsc_box.map(parse_stsc).unwrap_or_default();
             if stsc.is_empty() {
                 tracing::warn!(
                     track = track_idx,
@@ -346,6 +347,20 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 damage.hit(declared_bytes(stbl, file_len));
                 continue;
             }
+            // Entries the box lost start after the last held one. Its run holds to the end only if
+            // the samples run out in the last chunk; else only its first chunk is certain.
+            let stsc_cut = stsc_box.is_some_and(|b| be32(b, 4) as usize > stsc.len());
+            let n = match runs.last() {
+                Some(&(entry, start, end, per))
+                    if stsc_cut
+                        && entry + 1 == stsc.len()
+                        && placed - n as u64 >= u64::from(per) =>
+                {
+                    let unsure = ((end - start - 1) as u64).saturating_mul(u64::from(per));
+                    placed.saturating_sub(unsure).min(n as u64) as usize
+                }
+                _ => n,
+            };
             let sizes = table.parse(n);
             let offsets = sample_offsets(&sizes, &chunk_offsets, &stsc);
             // Charged once expanded, kept or not: a dropped track must not leave every later
@@ -379,8 +394,17 @@ impl<R: Read + Seek> Mp4Reader<R> {
             {
                 a.codec = mpeg_audio_layer(&mut file, file_len, offsets[0]).unwrap_or(a.codec);
             }
-            let other =
-                other_description_samples(stsd, find_box(stbl, b"stsc"), &runs).min(n as u64);
+            // `stsc` is not empty here, so its header is whole.
+            if stsc_cut {
+                tracing::warn!(
+                    track = track_idx,
+                    held = stsc.len(),
+                    kept = n,
+                    "mp4: stsc is cut short; samples it does not place are left out"
+                );
+                damage.hit(0);
+            }
+            let other = other_description_samples(stsd, stsc_box, &runs).min(n as u64);
             if other != 0 {
                 // Entries differing only in `btrt` or `colr` count too.
                 tracing::warn!(
