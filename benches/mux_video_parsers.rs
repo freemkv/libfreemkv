@@ -37,8 +37,11 @@ fn unit(out: &mut Vec<u8>, head: &[u8]) {
     out.extend_from_slice(head);
 }
 
-// What opens a picture, then the head of slice `s`.
-fn heads(codec: Codec, key: bool) -> (Vec<&'static [u8]>, fn(bool, usize) -> Vec<u8>) {
+// The head of slice `s`, from (key picture, s).
+type SliceHead = fn(bool, usize) -> Vec<u8>;
+
+// What opens a picture, then its slice heads.
+fn heads(codec: Codec, key: bool) -> (Vec<&'static [u8]>, SliceHead) {
     match codec {
         Codec::Hevc => {
             let mut h: Vec<&'static [u8]> = vec![&[0x46, 0x01, 0x50]];
