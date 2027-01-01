@@ -240,6 +240,12 @@ pub trait PesSource: Send {
     /// Read the next frame, or `Ok(None)` at end of stream.
     fn read(&mut self) -> std::io::Result<Option<PesFrame>>;
 
+    /// Whether the next [`read`](Self::read) returns a frame it already holds, so it cannot wait,
+    /// fail or end. The default, `false`, is always right.
+    fn has_buffered(&self) -> bool {
+        false
+    }
+
     /// The title being read: its tracks, codec setup, chapters. Stable across reads.
     fn info(&self) -> &crate::disc::DiscTitle;
 

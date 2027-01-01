@@ -3,7 +3,7 @@
 //! `run_mux`) each used to hand-roll.
 //!
 //! [`mux_with_keys`] DRIVES the existing pipeline via the same ISO pipeline builders
-//! and a [`WRITE_PIPELINE_DEPTH`]-deep write [`Pipeline`]; it does not replace either.
+//! and a write [`Pipeline`]; it does not replace either.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -38,6 +38,13 @@ pub(crate) fn url_medium(parsed: &StreamUrl) -> Medium {
 // `codec_private` never resolves fails fast instead of OOM-killing the process.
 // Also the most bytes queued for the write side.
 pub(crate) const HEADER_BUFFER_CAP_BYTES: usize = 512 * 1024 * 1024;
+
+// Frames go to the write consumer in groups, one wake-up for several small ones: a group is
+// sent at either limit, and before any read that may wait, so it delays no frame.
+const GROUP_FRAMES: usize = 8;
+const GROUP_BYTES: u64 = 64 * 1024;
+// Groups that wait for the consumer.
+const WRITE_GROUPS: usize = WRITE_PIPELINE_DEPTH / 2;
 
 // A larger CodecDelay is damage and is not applied.
 const MAX_CODEC_DELAY_NS: u64 = 1_000_000_000;
@@ -955,17 +962,19 @@ fn drive_mux_with(
     // written-byte count out to the driving thread for `BytesWritten`.
     let bytes = Arc::new(AtomicU64::new(0));
     let complete = Arc::new(AtomicBool::new(false));
+    let abandoned = Arc::new(AtomicBool::new(false));
     let sink = WriteSink {
         output: output_stream,
         bytes: bytes.clone(),
         late_configs: late_configs.clone(),
         complete: complete.clone(),
+        abandoned: abandoned.clone(),
         flush: flush.clone(),
     };
     let consumer_progress = flush.progress().clone();
     let pipe = Pipeline::spawn_named_with_progress(
         "freemkv-mux-consumer",
-        WRITE_PIPELINE_DEPTH,
+        WRITE_GROUPS,
         sink,
         consumer_progress,
     )
@@ -989,26 +998,34 @@ fn drive_mux_with(
     };
     // Frames are counted by their bytes from here until the consumer drops them.
     let queued = Arc::new(AtomicU64::new(0));
-    let wrap = |mut frame: PesFrame| {
-        // These outputs have no field for a codec delay: it comes off the timestamps.
+    let pack = |group: &mut FrameGroup| {
+        let FrameGroup { frames, cost, .. } = std::mem::take(group);
+        queued.fetch_add(cost, Ordering::AcqRel);
+        let queued = queued.clone();
+        Queued {
+            frames,
+            _held: HeldBytes { queued, cost },
+        }
+    };
+    // Send the group, first waiting for its bytes to fit (`fit`); false when no more can be sent.
+    let send = |group: &mut FrameGroup, fit: bool| {
+        (!fit || wait_for_bytes(&pipe, &queued, group.cost, halt))
+            && pipe.send_with_halt(pack(group), halt, deadline).is_ok()
+    };
+    // These outputs have no field for a codec delay: it comes off the timestamps.
+    let shifted = |mut frame: PesFrame| {
         if let Some(&delay) = delays.get(frame.track) {
             frame.pts = frame.pts.saturating_sub(delay);
         }
-        let cost = buffered_cost(&frame) as u64;
-        queued.fetch_add(cost, Ordering::AcqRel);
-        Queued {
-            frame,
-            _held: HeldBytes {
-                queued: queued.clone(),
-                cost,
-            },
-        }
+        frame
     };
+    let mut group = FrameGroup::default();
 
     // Buffered header frames first, in order. They are in memory already: no wait for room.
     for frame in buffered {
         late.sent(frame.track);
-        if pipe.send_with_halt(wrap(frame), halt, deadline).is_err() {
+        group.push(shifted(frame));
+        if !send(&mut group, false) {
             interrupted = true;
             consumer_died = !halt.is_cancelled() && !pipe.consumer_failed();
             break;
@@ -1028,18 +1045,16 @@ fn drive_mux_with(
             }
             match stream.read() {
                 Ok(Some(mut frame)) => {
-                    if !late_lpcm.admit(&*stream, &out_title, &mut frame) {
-                        continue;
+                    if late_lpcm.admit(&*stream, &out_title, &mut frame) {
+                        // Queued before the frame is sent, so the sink applies it first.
+                        if !late.waiting.is_empty() {
+                            collect_late_configs(&*stream, &mut late.waiting, &late_configs);
+                        }
+                        late.sent(frame.track);
+                        group.push(shifted(frame));
                     }
-                    // Queued before the frame is sent, so the sink applies it first.
-                    if !late.waiting.is_empty() {
-                        collect_late_configs(&*stream, &mut late.waiting, &late_configs);
-                    }
-                    late.sent(frame.track);
-                    let cost = buffered_cost(&frame) as u64;
-                    if !wait_for_bytes(&pipe, &queued, cost, halt)
-                        || pipe.send_with_halt(wrap(frame), halt, deadline).is_err()
-                    {
+                    let due = group.is_full() || (group.len > 0 && !stream.has_buffered());
+                    if due && !send(&mut group, true) {
                         interrupted = true;
                         consumer_died = !halt.is_cancelled() && !pipe.consumer_failed();
                         break;
@@ -1063,6 +1078,7 @@ fn drive_mux_with(
                     // read error, so prefer it — except Halt/join-timeout, not root causes.
                     match pipe.finish_with_halt(Some(halt)) {
                         Err(w @ (Error::Halted | Error::PipelineJoinTimeout)) => {
+                            abandoned.store(true, Ordering::Relaxed);
                             tracing::debug!(
                                 target: "mux",
                                 write_side = %w,
@@ -1087,6 +1103,11 @@ fn drive_mux_with(
         }
     }
 
+    // Frames held back when a Stop came are queued like those before them.
+    if group.len > 0 {
+        let _ = pipe.try_send(pack(&mut group));
+    }
+
     progress.last_word();
 
     if !late.waiting.is_empty() {
@@ -1102,6 +1123,7 @@ fn drive_mux_with(
         match finish_pumped(pipe, halt, consumer_died, &flush, ctx) {
             Ok(c) => (c.bytes, c.undelivered, false),
             Err(Error::Halted | Error::PipelineJoinTimeout) => {
+                abandoned.store(true, Ordering::Relaxed);
                 (bytes.load(Ordering::Relaxed), Vec::new(), true)
             }
             Err(e) => return Err(e.into()),
@@ -1309,10 +1331,31 @@ fn open_output(
     dest?.open_with_default_audio(title, source, Some(&flush), default_audio_language)
 }
 
-// A frame on its way to the write consumer. Its bytes count as queued until it is dropped,
-// whether it was written, or discarded by a consumer that failed.
+// The frames to send next, and what they cost.
+#[derive(Default)]
+struct FrameGroup {
+    frames: [Option<PesFrame>; GROUP_FRAMES],
+    len: usize,
+    cost: u64,
+}
+
+impl FrameGroup {
+    // Not on a full group.
+    fn push(&mut self, frame: PesFrame) {
+        self.cost += buffered_cost(&frame) as u64;
+        self.frames[self.len] = Some(frame);
+        self.len += 1;
+    }
+
+    fn is_full(&self) -> bool {
+        self.len == GROUP_FRAMES || self.cost >= GROUP_BYTES
+    }
+}
+
+// Frames on their way to the write consumer. Their bytes count as queued until they are dropped,
+// whether they were written, or discarded by a consumer that failed.
 struct Queued {
-    frame: PesFrame,
+    frames: [Option<PesFrame>; GROUP_FRAMES],
     _held: HeldBytes,
 }
 
@@ -1327,7 +1370,7 @@ impl Drop for HeldBytes {
     }
 }
 
-// Wait until `cost` more bytes fit the queue; a frame always goes into an empty one.
+// Wait until `cost` more bytes fit the queue; a group always goes into an empty one.
 // False on a Stop.
 fn wait_for_bytes<R: Send + 'static>(
     pipe: &Pipeline<Queued, R>,
@@ -1365,6 +1408,8 @@ struct WriteSink {
     // Set by the driver once the title was read to its end. Unset, the output is incomplete:
     // a failed or stopped read, or a panic that unwound past the driver.
     complete: Arc<AtomicBool>,
+    // Set once the driver gave up on this consumer: the rest of a group is not written.
+    abandoned: Arc<AtomicBool>,
     // The output's flush counters: told when a committed close begins.
     flush: FlushProgress,
 }
@@ -1433,12 +1478,18 @@ impl Sink<Queued> for WriteSink {
     type Output = SinkClose;
 
     fn apply(&mut self, queued: Queued) -> Result<Flow, Error> {
-        // `_held` keeps the bytes counted until the write has returned.
-        let Queued { frame, _held } = queued;
+        // `_held` keeps the bytes counted until the writes have returned.
+        let Queued { frames, _held } = queued;
         self.apply_late_configs()?;
-        self.output.write_owned(frame).map_err(Error::from)?;
-        self.bytes
-            .store(self.output.bytes_written(), Ordering::Relaxed);
+        for frame in frames.into_iter().flatten() {
+            if self.abandoned.load(Ordering::Relaxed) {
+                return Err(Error::Halted);
+            }
+            self.output.write_owned(frame).map_err(Error::from)?;
+            self.bytes
+                .store(self.output.bytes_written(), Ordering::Relaxed);
+            self.flush.progress().bump();
+        }
         Ok(Flow::Continue)
     }
 

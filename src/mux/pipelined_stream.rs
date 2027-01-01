@@ -653,6 +653,10 @@ impl PesSource for PipelinedPesStream {
         read
     }
 
+    fn has_buffered(&self) -> bool {
+        self.failed.is_none() && !self.pending_frames.is_empty()
+    }
+
     fn info(&self) -> &DiscTitle {
         &self.title
     }
