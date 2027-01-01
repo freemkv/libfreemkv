@@ -159,7 +159,14 @@ fn many_small_extents_are_sampled_across_the_title() {
         })
         .collect();
     let mut reader = Spy(Vec::new());
-    let (_, _, sampled, read) = read_evidence(&mut reader, &extents, &[0x20], None);
+    let (_, _, sampled, read) = read_evidence(
+        &mut reader,
+        &extents,
+        &[0x20],
+        None,
+        &mut Vec::new(),
+        &mut HashMap::new(),
+    );
     assert!(sampled);
     assert!(read <= PROBE_BUDGET_SECTORS, "read {read}");
     let last = reader.0.iter().map(|&(lba, _)| lba).max().unwrap();
