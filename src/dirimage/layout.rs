@@ -194,9 +194,11 @@ fn walk(dir: &Path, disc_path: &str, depth: u32, entries: &mut usize) -> Result<
         if is_excluded(&entry.file_name().to_string_lossy()) {
             continue;
         }
-        if *entries + read.len() >= MAX_ENTRIES {
+        // Counted as read: the names waiting at every level share one cap.
+        if *entries >= MAX_ENTRIES {
             return Err(Error::DirImageTooLarge);
         }
+        *entries += 1;
         read.push(entry);
     }
     // Deterministic order: the same folder must always produce the same image
@@ -215,10 +217,6 @@ fn walk(dir: &Path, disc_path: &str, depth: u32, entries: &mut usize) -> Result<
         // many: CS0 adds a byte.
         if crate::dirimage::encode::encode_cs0(&name).len() > MAX_CS0_NAME_BYTES {
             return Err(Error::DirNameTooLong { path: child_path });
-        }
-        *entries += 1;
-        if *entries > MAX_ENTRIES {
-            return Err(Error::DirImageTooLarge);
         }
         // Key uniqueness on the name AS THE READER WILL SEE IT (round-trip through
         // the same encoder/parser it uses): `parse_udf_name` trims/drops chars, so
