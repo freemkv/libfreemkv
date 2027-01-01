@@ -1138,6 +1138,8 @@ impl PesSink for DemuxSink {
         // layer doesn't drive epochs but carries B-frame reorder, which is what
         // the seam-crossing rule keys on.
         let is_video = self.video_tracks.contains(&frame.track);
+        // A dependent view is never flagged a keyframe; its anchors are its entry points.
+        let dependent = matches!(self.title.streams.get(frame.track), Some(DiscStream::Video(v)) if v.is_mvc_dependent());
         // See `MkvMuxer::write_frame`: `None` is material outside the
         // playlist's clip marks and is dropped rather than emitted.
         let Some(pts) = self.timeline.map_picture(
@@ -1147,7 +1149,7 @@ impl PesSink for DemuxSink {
             is_video,
             frame.source.map(|s| s.byte),
             is_video.then_some(crate::mux::timeline::SeamPic {
-                keyframe: frame.keyframe,
+                keyframe: frame.keyframe || (dependent && super::resync::mvc_anchor(&frame.data)),
                 coding: frame.coding,
             }),
         ) else {
