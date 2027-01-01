@@ -738,7 +738,6 @@ impl std::str::FromStr for ColorSpace {
     }
 }
 
-// ─── FromStr impls ─────────────────────────────────────────────────────────
 // Each `enum_str!` type has one (string, variant) table behind its Display and FromStr. Codec,
 // HdrFormat and ColorSpace write `name()` and `id()` by hand; their FromStr reads those back.
 
