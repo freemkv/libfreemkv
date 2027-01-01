@@ -300,7 +300,7 @@ fn detect_studio(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<String> {
                 .entries
                 .iter()
                 .find(|c| !c.is_dir && c.name.eq_ignore_ascii_case("config.xml"))?;
-            (config.size <= MAX_STUDIO_CONFIG_BYTES).then(|| (&e.name, config.size as usize))
+            (config.size <= MAX_STUDIO_CONFIG_BYTES).then_some((&e.name, config.size as usize))
         })
         .take(MAX_STUDIO_CONFIGS)
         .find_map(|(name, size)| {

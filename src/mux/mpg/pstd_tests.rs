@@ -321,7 +321,7 @@ fn a_tail_never_crosses_the_picture_start() {
     let p = m
         .plan_pes(0, 494, 0)
         .expect("the tail is sent, not stalled");
-    assert_eq!((p.len, p.start), (484, None));
+    assert_eq!((p.len, p.start), (484, false));
 }
 
 // An AU's first byte and its commencement byte share one PES: a PES ends before the next
@@ -332,14 +332,14 @@ fn a_pes_never_splits_an_au_from_its_picture_start() {
     m.push(0, au(9_000, 100, 0));
     m.push(0, au(12_600, 1_000, 20));
     let p = m.plan_pes(0, 200, 0).unwrap();
-    assert_eq!(p.start.map(|s| s.0), Some(0));
+    assert!(p.start);
     assert_eq!(
         p.len, 100,
         "stops at the next AU's first byte, not its picture start"
     );
     m.streams[0].queue[0].sent = 90;
     let tail = m.plan_pes(0, 30, 0).unwrap();
-    assert_eq!((tail.len, tail.start.map(|s| s.0)), (10, None));
+    assert_eq!((tail.len, tail.start), (10, false));
 }
 
 // A PES that carries a PTS begins at its AU's first byte, as a DVD encoder writes it: PS
@@ -352,7 +352,7 @@ fn a_pts_pes_begins_at_its_au() {
     m.push(0, au(12_600, 1_000, 20));
     m.streams[0].queue[0].sent = 90;
     let p = m.plan_pes(0, 1_000, 0).unwrap();
-    assert_eq!((p.len, p.start), (10, None), "the tail goes alone");
+    assert_eq!((p.len, p.start), (10, false), "the tail goes alone");
 }
 
 // An audio frame that fits one PES goes whole: PS readers time a frame by the PES its
