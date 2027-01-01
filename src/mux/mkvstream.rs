@@ -291,8 +291,10 @@ fn skip_bytes(r: &mut impl Read, n: u64) -> io::Result<()> {
 // size is checked against a cap first (OOM/panic guard).
 
 const MAX_BLOCK_SIZE: u64 = 64 * 1024 * 1024; // largest accepted SIMPLE_BLOCK payload
-// Bytes one file may inflate and then throw away.
+// Bytes one file may inflate and then throw away, output no block bytes paid for included.
 const MAX_REFUSED_INFLATE: usize = if cfg!(test) { 128 << 20 } else { 1 << 30 };
+// The most zlib can expand its input (zlib technical notes: 1032:1).
+const MAX_DEFLATE_RATIO: usize = 1032;
 /// Largest accepted CODEC_PRIVATE payload. hvcC/avcC/setup blobs are a
 /// few KB in practice; 16 MiB is far above any legitimate value.
 const MAX_CODEC_PRIVATE: u64 = 16 * 1024 * 1024;
@@ -416,6 +418,8 @@ struct ReadState {
     recheck: bool,
     /// Bytes this file may still inflate and then throw away.
     refused_left: usize,
+    // A read-ahead at open met this: `read` returns it after the frames ahead of it.
+    held_fault: Option<io::Error>,
     /// PTS rebuild for VC-1 VfW-compatibility tracks, whose block timestamps are
     /// decode-order (see `vfw_pts`); `None` when the file has none, or was written by a
     /// freemkv that stamped VC-1 blocks with PTS.
@@ -1412,6 +1416,7 @@ impl MkvStream {
                 damaged: false,
                 recheck: false,
                 refused_left: MAX_REFUSED_INFLATE,
+                held_fault: None,
                 vfw_pts,
             })),
         };
@@ -1430,11 +1435,8 @@ impl MkvStream {
             .collect();
         let mut buffered: Vec<crate::pes::PesFrame> = Vec::new();
         let mut bytes = 0usize;
-        while open.contains(&true)
-            && bytes < DTS_PROBE_BYTES
-            && buffered.len() < PCM_PROBE_MAX_FRAMES
-        {
-            let Some(f) = self.read_parsed()? else { break };
+        while open.contains(&true) && bytes < DTS_PROBE_BYTES && buffered.len() < PROBE_MAX_FRAMES {
+            let Some(f) = self.read_ahead()? else { break };
             bytes = bytes.saturating_add(f.data.len());
             if !f.data.is_empty()
                 && let Some(slot) = open.get_mut(f.track)
@@ -1456,7 +1458,7 @@ impl MkvStream {
     }
 
     // Decide the depth of each PCM track without BitDepth from its first blocks. Read-ahead
-    // stops at PCM_PROBE_BYTES, PCM_PROBE_MAX_FRAMES in all, or PCM_PROBE_FRAMES of the track.
+    // stops at PCM_PROBE_BYTES, PROBE_MAX_FRAMES in all, or PCM_PROBE_FRAMES of the track.
     fn resolve_pcm_depths(&mut self) -> io::Result<()> {
         let mut buffered: Vec<crate::pes::PesFrame> = Vec::new();
         // Indices into `buffered` per track, so a probe step never rescans every frame.
@@ -1476,7 +1478,7 @@ impl MkvStream {
                 break;
             }
             let end = if bytes.saturating_add(lace) >= PCM_PROBE_BYTES
-                || buffered.len() >= PCM_PROBE_MAX_FRAMES
+                || buffered.len() >= PROBE_MAX_FRAMES
             {
                 ProbeEnd::Capped
             } else {
@@ -1488,7 +1490,7 @@ impl MkvStream {
                 self.apply_pcm_decisions(&decided, &mut buffered);
                 continue;
             }
-            match self.read_parsed()? {
+            match self.read_ahead()? {
                 Some(f) => {
                     bytes = bytes.saturating_add(f.data.len());
                     if by_track.len() <= f.track {
@@ -1725,8 +1727,33 @@ fn apply_declared(track: &mut MkvTrack, s: &Stream, d: &DeclaredTrack) {
 }
 
 impl MkvStream {
+    // `read_parsed` for a read-ahead at open: a fault is held for `read`, a Stop is not.
+    fn read_ahead(&mut self) -> io::Result<Option<crate::pes::PesFrame>> {
+        match self.read_parsed() {
+            Err(e) if !crate::error::is_halt(&e) => {
+                tracing::warn!(
+                    target: "mux",
+                    error = %e,
+                    "mkv read-back: a read at open failed; it is reported after the frames ahead \
+                     of it"
+                );
+                if let Mode::Read(rs) = &mut self.mode {
+                    rs.held_fault = Some(e);
+                }
+                Ok(None)
+            }
+            read => read,
+        }
+    }
+
     // One parsed frame. A source cut short inside an element ends here, counted.
     fn read_parsed(&mut self) -> io::Result<Option<crate::pes::PesFrame>> {
+        if let Mode::Read(rs) = &mut self.mode
+            && rs.pending.is_empty()
+            && let Some(e) = rs.held_fault.take()
+        {
+            return Err(e);
+        }
         let read = self.read_next();
         if let Mode::Read(rs) = &mut self.mode {
             rs.parsed |= matches!(read, Ok(Some(_)));
@@ -2820,8 +2847,9 @@ struct PcmInfer {
 
 // Frames of one PCM track a depth probe may buffer before settling on a default.
 const PCM_PROBE_FRAMES: usize = 512;
-// Frames of all tracks a depth probe may buffer (empty blocks cost no payload bytes).
-const PCM_PROBE_MAX_FRAMES: usize = 1 << 16;
+// Frames of all tracks a read-ahead at open (PCM depth, DTS variant) may buffer; empty
+// blocks cost no payload bytes.
+const PROBE_MAX_FRAMES: usize = 1 << 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProbeEnd {
@@ -2937,7 +2965,7 @@ impl PcmIn {
     }
 }
 
-// Matroska Video>DisplayUnit (RFC 9559 5.1.4.1.28.13); 3 = aspect ratio, 4 = unknown.
+// Matroska Video>DisplayUnit (RFC 9559 5.1.4.1.28.14); 3 = aspect ratio, 4 = unknown.
 const DISPLAY_UNIT: u32 = 0x54B2;
 const DISPLAY_UNIT_UNKNOWN: u64 = 4;
 // Video>PixelCrop{Bottom,Top,Left,Right} (RFC 9559 5.1.4.1.28.8-11).
@@ -3367,8 +3395,8 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
     let mut bcp47: Option<Option<String>> = None;
     let mut stated = false;
     let mut video = VideoMeta::default();
-    // RFC 9559 5.1.4.1.29.3: Channels defaults to 1.
     let mut sr: Option<f64> = None;
+    // RFC 9559 5.1.4.1.29.3: Channels defaults to 1.
     let (mut ch, mut forced) = (1u8, false);
     let mut channels_unstated = true;
     let mut bit_depth = 0u64;
@@ -3417,7 +3445,16 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
             }
             // An empty one keeps the default.
             ebml::LANGUAGE if cs > 0 => {
-                lang = read_header_text(r, cs)?.unwrap_or_else(|| "und".into());
+                let text = read_header_text(r, cs)?.unwrap_or_else(|| "und".into());
+                // RFC 9559 12: an ISO 639-2 code may carry a country, as in "fre-ca".
+                lang = match text.split_once('-') {
+                    Some((code, _))
+                        if code.len() == 3 && code.bytes().all(|b| b.is_ascii_alphabetic()) =>
+                    {
+                        code.to_string()
+                    }
+                    _ => text,
+                };
                 stated = true;
             }
             LANGUAGE_BCP47 => bcp47 = Some(read_header_text(r, cs)?),
@@ -3952,7 +3989,11 @@ fn parse_block_counted(
                     budget = budget.saturating_sub(work.max(d.len()));
                     // What the steps inflated beyond the frame they gave was thrown away.
                     let kept = d.len().saturating_mul(steps.len());
-                    *refused_left = refused_left.saturating_sub(work.saturating_sub(kept));
+                    let paid = (len as usize).saturating_mul(MAX_DEFLATE_RATIO);
+                    // Charged: what was inflated beyond the frame, or beyond what the block's
+                    // own bytes can give.
+                    let unpaid = work.saturating_sub(kept).max(work.saturating_sub(paid));
+                    *refused_left = refused_left.saturating_sub(unpaid);
                     f.data = d;
                 }
                 Err(work) => {

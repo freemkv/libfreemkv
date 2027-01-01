@@ -375,7 +375,7 @@ fn a_zlib_bomb_is_refused_past_the_block_cap() {
 // A BitDepth-less PCM track next to a flood of empty blocks of another track.
 #[test]
 fn a_pcm_depth_probe_stops_buffering_at_a_frame_cap() {
-    let n = 3 * PCM_PROBE_MAX_FRAMES;
+    let n = 3 * PROBE_MAX_FRAMES;
     let mut c = el(ebml::CLUSTER, &[]);
     c.truncate(c.len() - 1);
     ebml::write_unknown_size(&mut c).unwrap();
@@ -395,7 +395,7 @@ fn a_pcm_depth_probe_stops_buffering_at_a_frame_cap() {
         panic!("read mode")
     };
     assert!(
-        rs.pending.len() <= PCM_PROBE_MAX_FRAMES,
+        rs.pending.len() <= PROBE_MAX_FRAMES,
         "{} frames buffered by the probe",
         rs.pending.len()
     );
