@@ -435,39 +435,104 @@ pub fn descramble_region(buf: &mut [u8], title_key: &mut [u8; 5]) -> crate::erro
     // on its first mismatch, then at most once every RECRACK_RETRY_EVERY.
     let mut mismatches_since_attempt: u32 = 0;
     let pool = crate::decrypt::pool_for(buf.len() / 2048);
-    // With a pool, a crib-less pack (it never moves the key) waits for phase 2 under the
-    // key in force at its place; a cribbed one may re-crack it, so it runs here, in order.
+    // Packs left for phase 2, each with its flags offset and the key it gets.
     let mut later: Vec<Option<(u8, [u8; 5])>> = Vec::new();
+    // Those of them whose crib the cached key missed, since a key was last proven.
+    let mut unproven: Vec<(usize, [u8; 10])> = Vec::new();
     // The pack test, NOT raw byte 0x14: this sees arbitrary regions (IFO/UDF/ISO 9660).
     // Measured: an IFO misread by 0x14 alone was destroyed, dropping titles 38→10.
-    for (i, chunk) in buf.chunks_mut(2048).enumerate() {
-        let Some(at) = (chunk.len() >= 2048).then(|| scrambled_at(chunk)).flatten() else {
+    for i in 0..buf.len() / 2048 {
+        let chunk = &mut buf[i * 2048..(i + 1) * 2048];
+        let Some(at) = scrambled_at(chunk) else {
             continue;
         };
-        with_flags_at_0x14(chunk, at, |chunk| match keyless::attack_crib(chunk) {
-            None if pool.is_some() => {
-                later.resize(i + 1, None);
-                later[i] = Some((at as u8, *title_key));
+        // With a pool a crib-less pack, which never moves the key, waits; so does one met
+        // while the key in force at its place is in doubt.
+        let wait = pool.is_some() || !unproven.is_empty();
+        let step = with_flags_at_0x14(chunk, at, |chunk| match keyless::attack_crib(chunk) {
+            None if wait => Step::Waits,
+            None => {
+                lfsr::descramble_sector(title_key, chunk);
+                Step::Done
             }
-            None => lfsr::descramble_sector(title_key, chunk),
             Some(crib) => descramble_cribbed(chunk, crib, title_key, &mut mismatches_since_attempt),
         });
+        if matches!(step, Step::Waits | Step::Unproven(_)) {
+            later.resize(i + 1, None);
+            later[i] = Some((at as u8, *title_key));
+        }
+        match step {
+            Step::Unproven(crib) => unproven.push((i, crib)),
+            Step::Proven => unproven.clear(),
+            Step::Fresh => rekey(buf, &mut later, &mut unproven, title_key),
+            Step::Done | Step::Waits => {}
+        }
     }
     // Phase 2: the waiting packs are independent, each under its recorded key.
-    if let (Some(pool), false) = (pool, later.is_empty()) {
+    if !later.is_empty() {
         let run = |(i, chunk): (usize, &mut [u8])| {
             if let Some(&Some((at, key))) = later.get(i) {
                 with_flags_at_0x14(chunk, usize::from(at), |s| lfsr::descramble_sector(&key, s));
             }
         };
-        pool.install(|| {
-            buf.par_chunks_mut(2048)
-                .enumerate()
-                .with_min_len(32)
-                .for_each(run)
-        });
+        match pool {
+            Some(pool) => pool.install(|| {
+                buf.par_chunks_mut(2048)
+                    .enumerate()
+                    .with_min_len(32)
+                    .for_each(run)
+            }),
+            None => buf.chunks_mut(2048).enumerate().for_each(run),
+        }
     }
     Ok(0)
+}
+
+// Gives the packs left scrambled since the key was last proven the `fresh` one, from the first
+// whose crib it opens. A later one whose crib it misses keeps the old key: a false crib.
+fn rekey(
+    buf: &[u8],
+    later: &mut [Option<(u8, [u8; 5])>],
+    unproven: &mut Vec<(usize, [u8; 10])>,
+    fresh: &[u8; 5],
+) {
+    let mut from = None;
+    let mut missed = Vec::new();
+    for (i, crib) in unproven.drain(..) {
+        let Some((at, _)) = later[i] else { continue };
+        let mut copy = [0u8; 2048];
+        copy.copy_from_slice(&buf[i * 2048..(i + 1) * 2048]);
+        with_flags_at_0x14(&mut copy, usize::from(at), |s| {
+            lfsr::descramble_sector(fresh, s)
+        });
+        if copy[0x80..0x80 + 10] == crib {
+            from.get_or_insert(i);
+        } else {
+            missed.push(i);
+        }
+    }
+    let Some(from) = from else { return };
+    for (i, slot) in later.iter_mut().enumerate().skip(from) {
+        if let Some((_, key)) = slot
+            && missed.binary_search(&i).is_err()
+        {
+            *key = *fresh;
+        }
+    }
+}
+
+// What one scrambled pack told `descramble_region`.
+enum Step {
+    /// Descrambled; it says nothing new about the key.
+    Done,
+    /// The cached key opened its crib.
+    Proven,
+    /// Crib-less: left scrambled until the key at its place is settled.
+    Waits,
+    /// The cached key missed its crib (given here) between two re-cracks: left scrambled.
+    Unproven([u8; 10]),
+    /// Its own crack gave a new key.
+    Fresh,
 }
 
 // One scrambled pack (flags at 0x14) with a crib, validated against it and re-cracked on a miss.
@@ -476,20 +541,21 @@ fn descramble_cribbed(
     crib: [u8; 10],
     title_key: &mut [u8; 5],
     mismatches_since_attempt: &mut u32,
-) {
+) -> Step {
     // Snapshot the ciphertext (chunk is exactly 2048 here) to restore it for a re-crack.
     let mut original = [0u8; 2048];
     original.copy_from_slice(chunk);
     lfsr::descramble_sector(title_key, chunk);
     if chunk[0x80..0x80 + 10] == crib[..] {
         *mismatches_since_attempt = 0; // validated: cached key still matches
-        return;
+        return Step::Proven;
     }
     *mismatches_since_attempt += 1;
     if *mismatches_since_attempt % RECRACK_RETRY_EVERY != 1 {
-        // Within a suppressed run, not yet due for its periodic retry —
-        // keep the cached key (already applied above).
-        return;
+        // Within a suppressed run, not yet due for its periodic retry: a retry further
+        // on may show the key changed here.
+        chunk.copy_from_slice(&original);
+        return Step::Unproven(crib);
     }
     // Due for an attempt: either the first mismatch of a run, or a
     // periodic retry into an ongoing one. Restore the ciphertext and
@@ -502,12 +568,14 @@ fn descramble_cribbed(
             *title_key = fresh;
             lfsr::descramble_sector(title_key, chunk);
             *mismatches_since_attempt = 0;
+            Step::Fresh
         }
         None => {
             // Re-crack found nothing; descramble with the CACHED key
             // anyway — mismatch+failure signals a crib false positive,
             // not a stale key (`DecryptFailed` here made discs unrippable).
             lfsr::descramble_sector(title_key, chunk);
+            Step::Done
         }
     }
 }
