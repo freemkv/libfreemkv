@@ -730,9 +730,7 @@ fn inquiry_alloc(scsi: &mut dyn ScsiTransport, alloc: usize) -> Result<InquiryRe
         IDENTIFY_TIMEOUT_MS,
     )?;
     if r.bytes_transferred < INQUIRY_MIN_LEN {
-        return Err(Error::IoError {
-            source: std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
-        });
+        return Err(Error::DriveInquiryShort);
     }
 
     Ok(InquiryResult {
