@@ -11,7 +11,7 @@ use crate::consts::SECTOR_BYTES;
 use crate::disc::{Codec, DiscTitle, Extent, LabelQualifier, Stream};
 use crate::mux::ps::PsDemuxer;
 use crate::sector::SectorSource;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 // Sectors per read (~2 MiB), the PGS probe's chunk.
 const CHUNK_SECTORS: u16 = 1023;
@@ -127,6 +127,8 @@ struct SpuEvidence {
     units: u32,
     /// At least one of them started with STA_DSP.
     non_forced: bool,
+    /// A pack of this track could not be descrambled: its units are not all known.
+    skipped: bool,
 }
 
 impl SpuEvidence {
@@ -151,8 +153,8 @@ enum StopReason {
 #[derive(Default)]
 pub(crate) struct DvdForcedProbeCache {
     known: HashMap<Vec<(u32, u32)>, TitleEvidence>,
-    // Extents of the titles probed so far.
-    seen: HashSet<(u32, u32)>,
+    // Sectors of the titles probed so far, as sorted, merged ranges.
+    seen: Vec<(u32, u32)>,
     // Sectors read for titles made mostly of those, and whether running out was logged.
     repeated: u32,
     warned: bool,
@@ -230,13 +232,11 @@ pub(crate) fn probe_and_set_forced(
         apply_forced(title, &forced, true);
         return;
     }
-    let sectors = |seen_only: bool| -> u64 {
-        key.iter()
-            .filter(|e| !seen_only || cache.seen.contains(*e))
-            .map(|e| u64::from(e.1))
-            .sum()
-    };
-    let repeat = sectors(true) * 2 > sectors(false);
+    let mut cells = key.clone();
+    cells.sort();
+    let cells = crate::udf::merge_ranges(&cells);
+    let total: u64 = cells.iter().map(|c| u64::from(c.1)).sum();
+    let repeat = shared_sectors(&cells, &cache.seen) * 2 > total;
     if repeat && cache.repeated >= REPEAT_BUDGET_SECTORS {
         if !std::mem::replace(&mut cache.warned, true) {
             tracing::warn!(
@@ -253,7 +253,9 @@ pub(crate) fn probe_and_set_forced(
     if repeat {
         cache.repeated = cache.repeated.saturating_add(sectors_read);
     }
-    cache.seen.extend(key.iter().copied());
+    cache.seen.extend_from_slice(&cells);
+    cache.seen.sort();
+    cache.seen = crate::udf::merge_ranges(&cache.seen);
     let conclusive = matches!(stop, StopReason::Exhausted | StopReason::Budget);
     let forced = apply_forced(title, &verdicts(&evidence, sampled), conclusive);
     tracing::debug!(
@@ -273,9 +275,25 @@ pub(crate) fn probe_and_set_forced(
             stop = ?stop,
             sectors_read,
             tracks = pids.len(),
-            "forced-subtitle probe truncated; verdicts limited and truncated extents not cached"
+            "forced-subtitle probe cut short; no verdict taken and nothing cached"
         );
     }
+}
+
+// Sectors two lists of sorted, merged ranges have in common.
+fn shared_sectors(a: &[(u32, u32)], b: &[(u32, u32)]) -> u64 {
+    let end = |r: (u32, u32)| u64::from(r.0) + u64::from(r.1);
+    let (mut i, mut j, mut shared) = (0, 0, 0u64);
+    while let (Some(&x), Some(&y)) = (a.get(i), b.get(j)) {
+        let from = u64::from(x.0.max(y.0));
+        shared += end(x).min(end(y)).saturating_sub(from);
+        if end(x) <= end(y) {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    shared
 }
 
 // The disc runs that title sectors `offset..offset + len` cover, counting along `extents` in
@@ -314,8 +332,8 @@ fn read_evidence(
         pids.iter().map(|&p| (p, SpuEvidence::default())).collect();
     let total: u64 = extents.iter().map(|e| u64::from(e.sector_count)).sum();
     let total = u32::try_from(total).unwrap_or(u32::MAX);
-    // Once every track has shown a non-forced SPU, nothing further can change a verdict.
-    let settled = |ev: &HashMap<u16, SpuEvidence>| ev.values().all(|e| e.non_forced);
+    // Once every track has shown a non-forced SPU or lost a pack, no verdict can change.
+    let settled = |ev: &HashMap<u16, SpuEvidence>| ev.values().all(|e| e.non_forced || e.skipped);
 
     let mut buf = vec![0u8; CHUNK_SECTORS as usize * SECTOR_BYTES];
     let mut css = Descrambler::default();
@@ -356,6 +374,9 @@ fn read_evidence(
                     if !clear {
                         observe(demux.flush(), &mut spus, &mut evidence);
                         spus.values_mut().for_each(SpuAssembler::gap);
+                        if let Some(e) = scrambled_pid(sector).and_then(|p| evidence.get_mut(&p)) {
+                            e.skipped = true;
+                        }
                         continue;
                     }
                     observe(demux.feed(sector), &mut spus, &mut evidence);
@@ -372,6 +393,17 @@ fn read_evidence(
         observe(demux.flush(), &mut spus, &mut evidence);
     }
     (evidence, StopReason::Exhausted, sampled, sectors_read)
+}
+
+// The subpicture track of a scrambled pack: CSS leaves the bytes before 0x80 clear.
+fn scrambled_pid(sector: &[u8]) -> Option<u16> {
+    let flags = crate::css::scrambled_at(sector)?;
+    if sector[flags - 3] != crate::consts::pes_stream_id::PRIVATE_STREAM_1 {
+        return None;
+    }
+    let at = flags + 3 + usize::from(*sector.get(flags + 2)?);
+    let sub = sector.get(at).filter(|_| at < 0x80)?;
+    crate::mux::ps::dvd_subtitle_pid(*sub)
 }
 
 // Feed demuxed packets to their tracks' SPU reassembly, recording each completed unit's start.
@@ -395,12 +427,13 @@ fn observe(
     }
 }
 
-// The tracks the evidence calls forced: seen, never non-forced, and over a sample at least
-// PROMOTE_MIN_DISPLAY_SETS units, the PGS probe's guard against one stray forced unit.
+// The tracks the evidence calls forced: seen, never non-forced, with no pack lost to CSS, and
+// over a sample at least PROMOTE_MIN_DISPLAY_SETS units, the PGS probe's guard against one
+// stray forced unit.
 fn verdicts(evidence: &HashMap<u16, SpuEvidence>, sampled: bool) -> HashMap<u16, SpuEvidence> {
     evidence
         .iter()
-        .filter(|(_, e)| e.units > 0 && !e.non_forced)
+        .filter(|(_, e)| e.units > 0 && !e.non_forced && !e.skipped)
         .filter(|(_, e)| !sampled || e.units >= PROMOTE_MIN_DISPLAY_SETS)
         .map(|(&p, &e)| (p, e))
         .collect()
