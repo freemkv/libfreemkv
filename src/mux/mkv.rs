@@ -424,9 +424,9 @@ impl MkvTrack {
     // Vision enhancement layer, a dvcC BlockAdditionMapping.
     fn try_video(v: &VideoStream) -> Option<Self> {
         let codec_id = codec_id(v.codec, CodecKind::Video)?;
-        // Unknown resolution -> `pixels()` reports (0, 0) (no default is fabricated),
-        // and the writer omits the optional PixelWidth/PixelHeight
-        // on 0 per RFC 9559 5.1.4.1.28-29.
+        // Unknown resolution: (0, 0), nothing is fabricated. PixelWidth and PixelHeight are
+        // mandatory in a Video element (RFC 9559), so the writer then leaves out the whole
+        // element, and the colour and scan type in it.
         let (w, h) = v.resolution.pixels().unwrap_or((0, 0));
         let (num, den) = v.frame_rate.as_fraction();
         let default_duration_ns = if num > 0 {
@@ -833,7 +833,7 @@ pub struct MkvMuxer<W: Write + Seek> {
 
 // Deferred DefaultDuration correction for an MPEG-2 video track: the header holds the
 // sequence rate (29.97 for NTSC), but soft-telecined film is 23.976 coded frames a second.
-// `finish()` rewrites it when the kept frames' PTS span measures another standard rate.
+// `finish()` rewrites it when the kept frames show another standard rate.
 struct FrameRateFixup {
     /// Absolute file offset of the DefaultDuration value, and its byte length.
     value_offset: u64,
@@ -1170,6 +1170,8 @@ const CLUSTER_DURATION_TICKS: i64 = 2_000 * 1_000_000 / TIMESTAMP_SCALE_NS;
 // Maximum block-relative timestamp in the signed 16-bit SimpleBlock/Block field; a frame
 // outside this forces a new cluster so `as i16` never wraps.
 const MAX_BLOCK_REL: i64 = i16::MAX as i64;
+// Minimum block-relative timestamp expressible in the signed 16-bit field.
+const MIN_BLOCK_REL: i64 = i16::MIN as i64;
 
 // Offset added to every 90 kHz PTS handed to a VfW deriver: the continuous timeline can
 // start near 0, where the deriver's below-zero clamp would bend the first DTS. One PTS
@@ -1184,16 +1186,16 @@ const DTS_HOLD_CAP_BYTES: usize = 64 * 1024 * 1024;
 // one timestamp.
 const DTS_HOLD_CAP_FRAMES: usize = 65_536;
 
-// How far ahead a timestamp must jump to be suspected of damage: a corrupt one is off by
-// minutes, while pictures held for seconds (variable-rate WVC1) reorder by seconds.
-const VFW_JUMP_SECS: i64 = 10;
+// How far ahead a timestamp must jump to be suspected of damage, on a VfW track's pictures
+// and on audio and subtitle blocks: a corrupt one is off by minutes, sparse WVC1 by seconds.
+const TS_JUMP_SECS: i64 = 10;
 const NS_PER_SEC: i64 = 1_000_000_000;
 
-// Pictures after which a jump that has not come back is a real gap; damage runs are short.
-const VFW_JUMP_PICTURES: u32 = 32;
+// Blocks after which a jump that has not come back is a real gap; damage runs are short.
+const TS_JUMP_BLOCKS: u32 = 32;
 
 /// Finds a damaged timestamp far ahead in one track's decode-order timestamps: they jump
-/// forward by more than [`VFW_JUMP_SECS`], then come back to within a second of where the
+/// forward by more than [`TS_JUMP_SECS`], then come back to within a second of where the
 /// jump began. Anything else in between is more damage, or a real gap.
 #[derive(Clone, Default)]
 struct ForwardJump {
@@ -1215,8 +1217,8 @@ impl ForwardJump {
                 self.max = Some(before.max(ts));
                 return Some(before);
             }
-            self.jump = (seen < VFW_JUMP_PICTURES).then_some((before, seen + 1));
-        } else if ts > max.saturating_add(VFW_JUMP_SECS * second) {
+            self.jump = (seen < TS_JUMP_BLOCKS).then_some((before, seen + 1));
+        } else if ts > max.saturating_add(TS_JUMP_SECS * second) {
             self.jump = Some((max, 0));
         }
         None
@@ -1250,8 +1252,6 @@ struct HeldBlock {
 fn ns_to_ticks(ns: u64) -> u64 {
     (ns as i64 / TIMESTAMP_SCALE_NS).max(1) as u64
 }
-/// Minimum block-relative timestamp expressible in the signed 16-bit field.
-const MIN_BLOCK_REL: i64 = i16::MIN as i64;
 
 // Force a per-track block timestamp to be strictly later than `prev` (the track's last
 // timestamp, `None` for the first frame); never moves it earlier.
@@ -1532,7 +1532,6 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 codec_private_reserves.insert(i, writer.stream_position()?);
                 writer.write_all(&ebml::void_element(CODEC_PRIVATE_RESERVE)?)?;
             }
-            // Pre-0.13's deferred codecPrivate path was removed as dead code.
 
             // DefaultDuration — frame duration in nanoseconds
             if track.default_duration_ns > 0 {
@@ -1567,7 +1566,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
 
             // DefaultDecodedFieldDuration: production video always passes 0 here
             // (emitting it made Windows Explorer report half fps / VFR, see
-            // `MkvTrack::video`); the guard still emits a valid element for other callers.
+            // `MkvTrack::try_video`); the guard still emits a valid element for other callers.
             if track.track_type == ebml::TRACK_TYPE_VIDEO
                 && track.interlaced
                 && track.field_duration_ns > 0
@@ -1932,8 +1931,9 @@ impl<W: Write + Seek> MkvMuxer<W> {
     }
     /// Drive seam correction from the title's PlayItem marks instead of inferring it from PTS
     /// jumps. Each clip is placed at the sum of the earlier clips' durations, so output runs
-    /// exactly as long as the playlist says. No-op for fewer than two clips or without usable
-    /// marks on the PES clock: DVD, HD-DVD and file sources keep the inference path.
+    /// exactly as long as the playlist says. A single clip is trimmed to its marks too. No-op
+    /// without usable marks on the PES clock: DVD, HD-DVD and file sources keep the
+    /// inference path.
     pub(crate) fn set_clips(&mut self, clips: &[crate::disc::Clip]) {
         self.continuity = TimelineContinuity::with_clips(clips);
     }
@@ -1966,13 +1966,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         )
     }
 
-    /// `write_frame` with the frame's SOURCE BYTE OFFSET, used to identify
-    /// which clip it came from under a seam plan (ambiguous by timestamp
-    /// alone inside an overlap). Pass `frame.source.map(|s| s.byte)`.
-    ///
-    /// `block_additional`, when `Some`, is a Matroska `BlockAdditional` (BlockAddID=2) for
-    /// Blu-ray 3D MVC dependent-view data; such a frame is always a `BlockGroup` with a
-    /// `ReferenceBlock` when not a keyframe. `None` for non-3D.
+    /// [`Self::write_frame_at_with_padding`] without padding, its coding made from `scan`.
     #[allow(clippy::too_many_arguments)]
     #[cfg(test)]
     pub fn write_frame_at(
@@ -2013,6 +2007,12 @@ impl<W: Write + Seek> MkvMuxer<W> {
         )
     }
 
+    /// Write one frame. `src_byte` is its source byte offset, which names its clip under a
+    /// seam plan. `coding` is the parser's picture info, for the scan type, the frame rate
+    /// and the trims at a clip mark. `discard_padding_ns` becomes DiscardPadding.
+    ///
+    /// `block_additional` is the dependent view of a Blu-ray 3D frame (BlockAddID 2), always
+    /// in a `BlockGroup`. `duration_ns` also selects a `BlockGroup`, else a `SimpleBlock`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_frame_at_with_padding(
         &mut self,
@@ -2275,7 +2275,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 *end = (*end).min(limit.max(0));
             }
             // Without a clear return the block still never waits for one far ahead.
-            let near = |p: &i64| p.saturating_sub(pts_ticks) <= VFW_JUMP_SECS * second;
+            let near = |p: &i64| p.saturating_sub(pts_ticks) <= TS_JUMP_SECS * second;
             prev = good.or(prev.filter(near));
         }
         let pts_ticks = block_ts(reordered, prev, pts_ticks);

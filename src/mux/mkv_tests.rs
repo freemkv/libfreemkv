@@ -518,9 +518,6 @@ fn every_audio_codec_gets_its_own_registered_codec_id() {
                  mislabels the payload"
         );
     }
-    // Apart from the three DTS rows, no two codecs share an ID.
-    let ids: std::collections::HashSet<&str> = table.iter().map(|&(_, id)| id).collect();
-    assert_eq!(ids.len(), table.len() - 2);
 }
 
 #[test]

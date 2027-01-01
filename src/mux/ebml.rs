@@ -202,18 +202,18 @@ pub fn start_master_buf(buf: &mut Vec<u8>, id: u32) -> io::Result<usize> {
     Ok(size_pos)
 }
 
-/// End a master element in an in-memory buffer: patch the 8-byte size field at
-/// `size_pos` (as returned by [`start_master_buf`]) with the body length.
-///
-/// Errors rather than panicking if `size_pos` does not name a placeholder that
-/// is still inside the buffer, or if the body exceeds the 7-byte VINT payload.
+/// [`end_master_buf_with`] for a body that ends with the buffer.
 #[cfg(test)]
 pub fn end_master_buf(buf: &mut [u8], size_pos: usize) -> io::Result<()> {
     end_master_buf_with(buf, size_pos, 0)
 }
 
-/// `end_master_buf` for a body that continues past the buffer: `outside` more body
-/// bytes are written straight from their own slice after the buffer (scatter write).
+/// End a master element in an in-memory buffer: patch the 8-byte size field at `size_pos`
+/// (from [`start_master_buf`]) with the body length. `outside` more body bytes are written
+/// from their own slice after the buffer (scatter write).
+///
+/// Errors rather than panicking if `size_pos` does not name a placeholder that is still
+/// inside the buffer, or if the body exceeds the 7-byte VINT payload.
 pub(crate) fn end_master_buf_with(buf: &mut [u8], size_pos: usize, outside: u64) -> io::Result<()> {
     let end = buf.len();
     let Some(body_start) = size_pos.checked_add(8) else {
