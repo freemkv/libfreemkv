@@ -260,6 +260,17 @@ pub(super) fn capture(
         &aacs::role_paths(udf_fs, aacs::AacsRole::ContentCert),
         |p| udf_fs.read_file(reader, p),
     ) {
+        // Every copy is blank (`read_first` warned): an unreadable certificate, not one that
+        // may hide bus encryption.
+        Ok(raw)
+            if raw
+                .iter()
+                .take(crate::consts::SECTOR_BYTES)
+                .all(|&b| b == 0) =>
+        {
+            cert_unreadable = true;
+            None
+        }
         Ok(raw) => Some(raw),
         Err(e) if fatal_read_of(reader, &e) => return Err(e),
         Err(Error::AacsNoKeys) => None,

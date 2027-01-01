@@ -375,6 +375,15 @@ pub fn parse_content_cert(data: &[u8]) -> Option<ContentCert> {
         return None;
     }
 
+    // An image holds a lost sector as zeros, and type 0x00 is a valid one: that is no certificate.
+    if data
+        .iter()
+        .take(crate::consts::SECTOR_BYTES)
+        .all(|&b| b == 0)
+    {
+        return None;
+    }
+
     // Layout: [0] type, [1] bit7 BEE flag, [14..20] cc_id. Only observed types
     // parse: 0x10 AACS2, 0x00 AACS1 (HD DVD's 0x00 is reverse-engineered from
     // retail discs); anything else is None.
