@@ -430,8 +430,8 @@ pub fn read_encrypted_units(
 }
 
 // Up to `n` units of `clips` (each clip's extents) that `wanted` accepts, none touching a `skip`
-// range `[start, end)` (FMTS segments: their units carry a forensic key). A Stop on `halt` ends
-// it before the next read, with what it has.
+// range `[start, end)`, sorted and disjoint (FMTS segments: their units carry a forensic key).
+// A Stop on `halt` ends it before the next read, with what it has.
 pub(crate) fn encrypted_units_until(
     reader: &mut dyn crate::sector::SectorSource,
     clips: &[&[crate::disc::Extent]],
@@ -517,8 +517,10 @@ pub(crate) fn encrypted_units_until(
                     }
                     let u = &buf[o..o + ALIGNED_UNIT_LEN];
                     let at = lba as u64 + (i as u64) * ALIGNED_UNIT_SECTORS as u64;
-                    let end = at + ALIGNED_UNIT_SECTORS as u64;
-                    if skip.iter().any(|&(s, e)| (s as u64) < end && at < e as u64) {
+                    let skipped = u32::try_from(at).is_ok_and(|s| {
+                        crate::keys::overlaps(skip, s, s.saturating_add(ALIGNED_UNIT_SECTORS))
+                    });
+                    if skipped {
                         continue;
                     }
                     if wanted(u) {
