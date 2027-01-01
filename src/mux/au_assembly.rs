@@ -130,8 +130,8 @@ enum Mode {
 }
 
 /// A timing mark at the absolute stream offset of the fragment that carried it. Its PTS/DTS
-/// go to the first AU that commences within `[off, end)` (ISO/IEC 13818-1 §2.4.3.7), else to
-/// the AU containing `off`.
+/// go to the first AU that commences within `[off, end)` (ITU-T H.222.0 §2.4.3.7; an MPEG-2 AU
+/// commences at its picture start code), else to the AU containing `off`.
 struct Mark {
     off: u64,
     /// Absolute offset one past the fragment's last byte.
@@ -404,9 +404,17 @@ impl AuAssembler {
             // Take the first Some of each field independently across marks in
             // [base, end_abs): one fragment may carry DTS where another carries PTS.
             let (mut pts, mut dts) = (None, None);
+            // An MPEG-2 access unit commences, for its PTS, at its picture start code.
+            let opens = match self.mode {
+                Mode::Mpeg2 => find_marker(&self.buf[..end], self.head, &[0x00])
+                    .map_or(self.base, |p| self.base + (p - self.head) as u64),
+                _ => self.base,
+            };
             while let Some(m) = self.marks.front() {
                 // A fragment opened inside this AU that runs past it times the next AU.
-                if m.off >= end_abs || (m.off > self.base && m.end > end_abs) {
+                if m.off >= end_abs
+                    || (m.off > self.base && m.end > end_abs && (m.off > opens || pts.is_some()))
+                {
                     break;
                 }
                 pts = pts.or(m.pts);
