@@ -170,6 +170,62 @@ pub(crate) fn carries_param_sets(codec: Codec, data: &[u8], n: usize) -> bool {
     })
 }
 
+// What a lost keyframe takes along: all up to the next keyframe, then that one's leading
+// pictures, unless it is an IDR.
+#[derive(Default, Clone, Copy)]
+pub(crate) enum KeyLoss {
+    #[default]
+    None,
+    Waiting,
+    Resumed(i64),
+}
+
+impl KeyLoss {
+    // Whether the unit is written. An empty one always is, and changes nothing.
+    pub(crate) fn admit(
+        &mut self,
+        codec: Codec,
+        data: &[u8],
+        n: usize,
+        key: bool,
+        pts: i64,
+    ) -> bool {
+        if data.is_empty() {
+            return true;
+        }
+        let whole = has_nal(data, n);
+        let slice = prefixed_nals(data, clamp_length_size(n))
+            .map(|(_, nal)| match codec {
+                Codec::H264 => nal[0] & 0x1F,
+                _ => (nal[0] >> 1) & 0x3F,
+            })
+            .find(|t| match codec {
+                Codec::H264 => (1..=5).contains(t),
+                _ => *t < 32,
+            });
+        if key {
+            let idr = matches!(
+                (codec, slice),
+                (Codec::H264, Some(5)) | (Codec::Hevc, Some(19 | 20))
+            );
+            *self = match *self {
+                _ if !whole => Self::Waiting,
+                Self::Waiting if !idr => Self::Resumed(pts),
+                _ => Self::None,
+            };
+            return whole;
+        }
+        // HEVC RADL (6, 7) needs only its own keyframe.
+        let radl = matches!((codec, slice), (Codec::Hevc, Some(6 | 7)));
+        whole
+            && match *self {
+                Self::None => true,
+                Self::Waiting => false,
+                Self::Resumed(k) => radl || pts >= k,
+            }
+    }
+}
+
 // Annex B form of length-prefixed `data`. A NAL that is not whole is left out, with all after
 // it (see `cut_tail`). `data` must not be Annex B: `00 00 00 01` reads as a 1-byte NAL.
 // A `length_size` outside 1..=4 reads as DEFAULT_NAL_LENGTH_SIZE.

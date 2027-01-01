@@ -10,6 +10,7 @@
 
 use super::fit::{FitReport, SkipReason};
 use crate::disc::{Codec, DiscTitle, Stream as DiscStream};
+use crate::mux::hevc::{KeyLoss, cut_tail, nal_length_size};
 use crate::mux::timeline::{
     DISCONTINUITY_BACKSTEP_NS, FORWARD_JUMP_NS, JUMP_PICTURES, JUMP_RETURN_NS,
 };
@@ -261,6 +262,10 @@ pub struct Mp4Sink<W: Write + Seek> {
     frames_mapped: u64,
     // Video frames ahead of their track's first keyframe, which nothing can decode.
     dropped_pre_key: u64,
+    // Per `tracks` slot: what a left-out keyframe takes along.
+    key_loss: Vec<KeyLoss>,
+    // Damaged video access units, and those left out behind a lost keyframe.
+    damaged_units: u64,
     /// The run's counters, told what damaged timestamps cost at finish.
     flush: Option<crate::io::FlushProgress>,
 }
@@ -393,6 +398,7 @@ impl<W: Write + Seek> Mp4Sink<W> {
             .iter()
             .find(|t| t.media == Media::Video)
             .map(|t| t.stream_idx);
+        let key_loss = vec![KeyLoss::default(); tracks.len()];
         Ok(Self {
             writer,
             title: title.clone(),
@@ -410,6 +416,8 @@ impl<W: Write + Seek> Mp4Sink<W> {
             ref_video,
             frames_mapped: 0,
             dropped_pre_key: 0,
+            key_loss,
+            damaged_units: 0,
             flush: None,
             dropped: Vec::new(),
         })
@@ -468,6 +476,17 @@ impl<W: Write + Seek> Mp4Sink<W> {
 
     fn finish_inner(&mut self) -> io::Result<()> {
         self.timeline.report_damaged(None, self.flush.as_ref());
+        if self.damaged_units > 0 {
+            tracing::warn!(
+                target: "mux",
+                frames = self.damaged_units,
+                "mp4: damaged video access units; what was not a whole NAL, and what predicted \
+                 from a lost keyframe, was left out"
+            );
+            if let Some(f) = &self.flush {
+                f.add_lost(self.damaged_units);
+            }
+        }
         self.timeline
             .check_drops(self.timeline.dropped_total(), self.frames_mapped)?;
         if self.dropped_pre_key > 0 {
@@ -615,6 +634,23 @@ impl<W: Write + Seek + Send> PesSink for Mp4Sink<W> {
             return Ok(());
         };
         self.frames_mapped += 1;
+        // Same rule as the Annex B outputs: no whole NAL, or behind a lost keyframe, is left out.
+        let n = is_video.then(|| {
+            let t = &self.tracks[slot];
+            nal_length_size(t.codec, Some(&t.codec_private))
+        });
+        if let Some(n) = n
+            && !self.key_loss[slot].admit(
+                self.tracks[slot].codec,
+                &frame.data,
+                n,
+                frame.keyframe,
+                pts_ns,
+            )
+        {
+            self.damaged_units += 1;
+            return Ok(());
+        }
         // Nothing decodes before the first video keyframe: it is not stored.
         if self.tracks[slot].media == Media::Video
             && !frame.keyframe
@@ -623,12 +659,15 @@ impl<W: Write + Seek + Send> PesSink for Mp4Sink<W> {
             self.dropped_pre_key += 1;
             return Ok(());
         }
+        let tail = n.map_or(0, |n| cut_tail(&frame.data, n));
+        self.damaged_units += u64::from(tail > 0);
+        let data = &frame.data[..frame.data.len() - tail];
         let offset = self.mdat_start + 16 + self.mdat_payload;
-        self.writer.write_all(&frame.data)?;
-        self.mdat_payload += frame.data.len() as u64;
+        self.writer.write_all(data)?;
+        self.mdat_payload += data.len() as u64;
         self.tracks[slot].samples.push(Sample {
             offset,
-            size: frame.data.len() as u32,
+            size: data.len() as u32,
             pts_ns,
             keyframe: frame.keyframe,
         });

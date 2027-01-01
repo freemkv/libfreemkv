@@ -11,8 +11,8 @@ use crate::io::WritebackFile;
 use crate::mux::codec::adts::{adts_frame, adts_template, raw_data_blocks};
 use crate::mux::codec::pgs::DEFAULT_PGS_DURATION_NS;
 use crate::mux::hevc::{
-    append_length_prefixed_as_annex_b_sized, avcc_to_annex_b, carries_param_sets, cut_tail,
-    has_nal, hvcc_to_annex_b, nal_length_size,
+    KeyLoss, append_length_prefixed_as_annex_b_sized, avcc_to_annex_b, carries_param_sets,
+    cut_tail, hvcc_to_annex_b, nal_length_size,
 };
 use crate::mux::mpg::pack::{
     MIN_PADDING_PES, PACK_BYTES, PACK_HEADER_BYTES, PRIVATE_STREAM_1, PesFields, pack_header,
@@ -369,6 +369,8 @@ struct AnnexBWriter {
     // Damaged access units, and whether any was written.
     cut: u64,
     wrote: bool,
+    // What a left-out keyframe takes along.
+    key_loss: KeyLoss,
     // Parameter sets reached the file, from the configuration or in band.
     has_params: bool,
 }
@@ -384,6 +386,7 @@ impl AnnexBWriter {
             wrote_params: false,
             length_size: nal_length_size(codec, codec_private),
             scratch: Vec::new(),
+            key_loss: KeyLoss::default(),
             cut: 0,
             wrote: false,
             has_params: false,
@@ -424,15 +427,16 @@ impl EsWriter for AnnexBWriter {
         true
     }
 
-    fn write_frame(&mut self, w: &mut dyn Write, f: &PesFrame, _pts: i64) -> io::Result<usize> {
-        // Reframe via the canonical length-prefixed->Annex-B converter (see
-        // `crate::mux::hevc`), which skips zero-length NALs and drops a truncated
-        // trailing NAL without panicking. Reuse `self.scratch` to avoid per-frame allocation.
-        if cut_tail(&f.data, self.length_size) > 0 {
+    fn write_frame(&mut self, w: &mut dyn Write, f: &PesFrame, pts: i64) -> io::Result<usize> {
+        // No whole NAL: left out, and after a lost keyframe so is what predicts from it. The
+        // converter (`crate::mux::hevc`) skips zero-length NALs and a truncated trailing NAL.
+        let n = self.length_size;
+        if !self.key_loss.admit(self.codec, &f.data, n, f.keyframe, pts) {
             self.cut += 1;
-            if !has_nal(&f.data, self.length_size) {
-                return Ok(0);
-            }
+            return Ok(0);
+        }
+        if cut_tail(&f.data, n) > 0 {
+            self.cut += 1;
         }
         if !self.has_params {
             self.has_params = carries_param_sets(self.codec, &f.data, self.length_size);
@@ -484,7 +488,8 @@ impl EsWriter for AnnexBWriter {
                 target: "mux",
                 codec = ?self.codec,
                 frames = self.cut,
-                "demux: damaged video access units; what was not a whole NAL was left out"
+                "demux: damaged video access units; what was not a whole NAL, and what predicted \
+                 from a lost keyframe, was left out"
             );
         }
         Ok(())
@@ -1656,12 +1661,8 @@ impl PesSink for DemuxSink {
         ) else {
             return Ok(());
         };
-        if drives {
-            // Delay reference: kept here, not in `TrackOut`, so the `audio://` kind filter
-            // cannot drop it. Earliest, not first: leading pictures decode after the one
-            // they precede.
-            self.ref_first_pts_ns = Some(self.ref_first_pts_ns.map_or(pts, |p| p.min(pts)));
-        }
+        // A picture left out is not a delay reference.
+        let mut written = true;
         if let Some(Some(t)) = self.tracks.get_mut(frame.track) {
             // Denominator = persisted frames only. A kind-filtered frame (video
             // in an `audio://` export) maps but writes no file; counting it masks
@@ -1670,7 +1671,13 @@ impl PesSink for DemuxSink {
             t.first_pts_ns.get_or_insert(pts);
             // A Stop ends the wait for room, not the write: every track is still settled.
             t.w.get_mut().finish_writes();
-            t.writer.write_frame(&mut t.w, frame, pts)?;
+            written = t.writer.write_frame(&mut t.w, frame, pts)? > 0 || frame.data.is_empty();
+        }
+        if drives && written {
+            // Delay reference: kept here, not in `TrackOut`, so the `audio://` kind filter
+            // cannot drop it. Earliest, not first: leading pictures decode after the one
+            // they precede.
+            self.ref_first_pts_ns = Some(self.ref_first_pts_ns.map_or(pts, |p| p.min(pts)));
         }
         Ok(())
     }

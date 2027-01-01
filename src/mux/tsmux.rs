@@ -7,8 +7,8 @@
 use super::codec::ns_to_ticks;
 use super::decode_ts::{DtsCounters, DtsDeriver};
 use super::hevc::{
-    append_length_prefixed_as_annex_b_sized, avcc_to_annex_b, carries_param_sets, cut_tail,
-    has_nal, hvcc_to_annex_b, nal_length_size, prefixed_nals,
+    KeyLoss, append_length_prefixed_as_annex_b_sized, avcc_to_annex_b, carries_param_sets,
+    cut_tail, has_nal, hvcc_to_annex_b, nal_length_size, prefixed_nals,
 };
 use super::ps::EXTENDED_STREAM_ID;
 use crate::disc::Codec;
@@ -131,6 +131,8 @@ pub struct TsMuxer<W: Write> {
     unkeyed: Vec<u64>,
     /// Pictures left out because the keyframe they follow was.
     behind_cut: u64,
+    /// Per-track: what a left-out keyframe takes along.
+    key_loss: Vec<KeyLoss>,
     /// Per video track: the online DTS deriver, built at its first frame.
     dts: Vec<Option<DtsDeriver>>,
     /// Per track: `Some(base)` for an MVC dependent view, whose deriver follows the base
@@ -183,6 +185,7 @@ impl<W: Write> TsMuxer<W> {
             arrival_armed: vec![false; n],
             unkeyed: vec![0; n],
             behind_cut: 0,
+            key_loss: vec![KeyLoss::default(); n],
             dts: (0..n).map(|_| None).collect(),
             mvc_base: vec![None; n],
             hold: VecDeque::new(),
@@ -456,20 +459,25 @@ impl<W: Write> TsMuxer<W> {
         }
         let is_video = is_video_pid(self.pids[track]);
 
-        // A keyframe with no whole NAL is left out, so it arms nothing: what follows waits
-        // for the next one. Decided here, ahead of the deriver and the hold.
-        if is_video
-            && keyframe
-            && !self.arrival_armed[track]
-            && self.mvc_base[track].is_none()
-            && self.is_nal_video(track)
-        {
-            let n = nal_length_size(
-                self.video_codec[track],
-                self.codec_privates[track].as_deref(),
-            );
-            if cut_tail(&data, n) > 0 && !has_nal(&data, n) {
-                self.cut[track] += 1;
+        // A unit with bytes but no whole NAL is left out; a keyframe takes what predicts from it
+        // along. Decided here, ahead of the deriver and the hold.
+        if is_video && self.is_nal_video(track) && !data.is_empty() {
+            let codec = self.video_codec[track];
+            let n = nal_length_size(codec, self.codec_privates[track].as_deref());
+            let whole = has_nal(&data, n);
+            // A dependent view has no keyframe of its own: only its own unit is judged.
+            let admitted = if self.mvc_base[track].is_some() {
+                whole
+            } else {
+                self.key_loss[track].admit(codec, &data, n, keyframe, pts_ns)
+            };
+            if !admitted {
+                if whole {
+                    self.behind_cut += 1;
+                    self.unkeyed[track] += u64::from(!self.arrival_armed[track]);
+                } else {
+                    self.cut[track] += 1;
+                }
                 return Ok(());
             }
         }
@@ -479,7 +487,6 @@ impl<W: Write> TsMuxer<W> {
         // view never has a keyframe; its base view's anchors it.
         if is_video && !keyframe && !self.arrival_armed[track] && self.mvc_base[track].is_none() {
             self.unkeyed[track] += 1;
-            self.behind_cut += u64::from(self.cut[track] > 0);
             return Ok(());
         }
         if is_video {
