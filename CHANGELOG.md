@@ -602,6 +602,11 @@
 - MPG, VOB and EVO: packets hidden behind a header with a damaged length are counted and logged.
 - Video data given up because no picture start was found, or because a picture passed the size limit, now counts as an error.
 - A crafted MPEG-2 stream with millions of tiny pictures in one packet can no longer exhaust memory.
+- DTS Express secondary tracks named by the disc's menu show their channels too ("DTS Express 2.0").
+- Deluxe labels are no longer rated fully reliable when part of another menu jar could not be read.
+- A crafted Blu-ray can no longer keep the label scan reading for hours through many copies of a damaged menu file.
+- A crafted menu jar can no longer make the label scan use gigabytes of memory or run for hours.
+- dbp labels are no longer rated fully reliable when a menu jar or a class in one could not be read.
 
 ## [1.8.15] — 2026-12-30
 
