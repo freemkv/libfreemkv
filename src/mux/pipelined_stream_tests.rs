@@ -1413,3 +1413,26 @@ fn dvd_highway_preserves_video_keyframe_and_duration() {
         "video routed to track 0 (cluster/cue open requires track 0)"
     );
 }
+
+// An audio-only head declares no video stream; a stream appearing later is still left out.
+#[test]
+fn an_mpg_with_no_video_reports_late_streams() {
+    let (stream, tx) = make_stream(DiscTitle::empty(), Vec::new(), Vec::new());
+    let mut stream = stream.with_video_stream_id(None);
+    let late = PsPacket {
+        source: None,
+        stream_id: 0xBD,
+        sub_stream_id: Some(0x81),
+        pts: None,
+        dts: None,
+        data: vec![0x0B, 0x77],
+    };
+    tx.send(DemuxBatch::Ps(vec![late])).unwrap();
+    tx.send(DemuxBatch::Eof).unwrap();
+    let (_, ev) = crate::testlog::capture(|| while stream.read().unwrap().is_some() {});
+    assert!(
+        ev.iter()
+            .any(|e| e.level == tracing::Level::WARN && e.message().contains("left out")),
+        "{ev:?}"
+    );
+}

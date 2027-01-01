@@ -1791,3 +1791,15 @@ fn a_stray_dip_widens_one_join_only() {
     let end = tc.high_ns.expect("frontier");
     assert_eq!(adj_video(&mut tc, 0), end + DISCONTINUITY_GAP_NS);
 }
+
+// A, B, A, B': B' shows B's file between other marks, which one read of it cannot give.
+#[test]
+fn a_repeat_with_other_marks_is_not_trusted() {
+    const M: u64 = 1_000_000;
+    let a = (0, 450_000, Some((0, M)));
+    let b = (0, 450_000, Some((M, 2 * M)));
+    let other = (450_000, 900_000, Some((M, 2 * M)));
+    assert!(SeamPlan::from_clips(&marked(&[a, b, a, other])).is_none());
+    let plan = SeamPlan::from_clips(&marked(&[a, b, a, b])).expect("equal marks");
+    assert!(plan.spans_trusted);
+}

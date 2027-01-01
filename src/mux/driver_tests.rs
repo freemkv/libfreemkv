@@ -3304,3 +3304,30 @@ fn a_late_16_bit_lpcm_track_is_demuxed_unchanged() {
         .expect("a .pcm file");
     assert_eq!(std::fs::read(pcm.path()).unwrap(), vec![0x11; 32 * frames]);
 }
+
+// A source whose drive is gone at the first read.
+struct LostSource(FakeStream);
+
+impl crate::pes::PesSource for LostSource {
+    fn read(&mut self) -> std::io::Result<Option<PesFrame>> {
+        Err(crate::error::Error::SourceTerminated.into())
+    }
+
+    fn info(&self) -> &DiscTitle {
+        &self.0.info
+    }
+}
+
+// A lost source is no completed export, whatever the label probe would have added.
+#[test]
+fn a_metadata_export_reports_a_lost_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("json://{}", dir.path().join("t.json").display());
+    let s = LostSource(unsynced_truehd_stream(4, 64));
+    let res = drive_mux(Box::new(s), &url, &Ctx::default(), None, None);
+    let err = res.expect_err("the source is gone");
+    assert_eq!(
+        crate::error::error_code(&err),
+        Some(crate::error::E_SOURCE_TERMINATED)
+    );
+}

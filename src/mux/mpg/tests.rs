@@ -2565,3 +2565,33 @@ fn a_map_pairing_an_extension_with_the_wrong_base_drops_it() {
         .collect();
     assert_eq!(pids, vec![0xC0, 0xC1]);
 }
+
+// The pack clock never moves back, so a return from damaged timestamps must land after them.
+#[test]
+fn a_damaged_forward_jump_does_not_strand_the_rest() {
+    let mut fx = fixture(&Opts {
+        secs: 3,
+        spu_tracks: 0,
+        lpcm: false,
+        ..Opts::default()
+    });
+    let video = fx.frames.iter_mut().filter(|f| f.track == 0);
+    for f in video.skip(20).take(2) {
+        f.pts += 600_000 * MS;
+    }
+    let r = run(&fx);
+    let pts: Vec<u64> = (r.parsed.pes.iter())
+        .filter(|x| x.key == (0xE0, None))
+        .filter_map(|x| x.pts)
+        .collect();
+    assert_eq!(pts.len(), 70);
+    assert!(pts.iter().all(|&p| p != 0), "{pts:?}");
+    assert!(
+        pts[22..].iter().all(|&p| p > 600 * 90_000),
+        "{:?}",
+        &pts[18..30]
+    );
+    let mut tail = pts[30..].to_vec();
+    tail.sort_unstable();
+    assert!(tail.windows(2).all(|w| w[1] - w[0] == 3_600), "{tail:?}");
+}
