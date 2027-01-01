@@ -54,7 +54,8 @@ pub struct ExtractResult {
     pub bytes_good: u64,
     /// Aggregate lost bytes — bad sectors AND undecryptable units (one bucket).
     pub bytes_unreadable: u64,
-    /// True when every file completed and no loss was recorded.
+    /// True when the run was not stopped, every file completed, no loss was recorded and every
+    /// folder's file list could be read whole.
     pub complete: bool,
     /// True when the run stopped early on an interrupt / progress halt.
     pub halted: bool,

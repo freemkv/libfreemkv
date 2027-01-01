@@ -261,7 +261,8 @@ impl DiscSession {
     /// Full structure scan. Forwards the session's [`KeySpec`] credentials /
     /// key-sources into `opts` (without clobbering anything the caller already
     /// set), runs [`Disc::scan`], stores the result, and returns a borrow. A failed
-    /// scan leaves the session's key sources in place for a retry, and no [`Disc`].
+    /// scan leaves the session's key sources in place for a retry, and no [`Disc`]; one refused
+    /// with [`Error::DeviceNotReady`] for want of a drive keeps the last one.
     pub fn scan(&mut self, opts: ScanOptions) -> Result<&Disc> {
         self.scan_checked(opts, None)
     }

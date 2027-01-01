@@ -6,8 +6,9 @@
 //! `dvd.cell`, `dvd.pgc`, `dvd.chap`, `dvd.vobs`, `dvd.vattr`, `dvd.aattr`, `dvd.sattr`,
 //! `dvd.astctl`, `dvd.spstctl`, `dvd.substream`, `dvd.aroute`, `mkv.track`, `mkv.opening.*`,
 //! `mp2.channels`) so a log scraper can filter. A DVD cell's category is shown raw (`0xNN`)
-//! beside its decode; IFO attributes only decoded. This module only reads already-parsed scan
-//! state.
+//! beside its decode; IFO attributes only decoded. The rows come from parsed scan state and the
+//! muxer's probes and tracks. [`OpeningCapture`] also writes a side file, `<output>.opening.bin`,
+//! of at most 32 MiB.
 
 use crate::disc::{ColorSpace, Disc, DiscTitle, FrameRate, HdrFormat, Resolution, Stream};
 use crate::ifo::{CellCategory, DvdTitle};
@@ -86,7 +87,7 @@ pub fn hdr_str(h: HdrFormat) -> &'static str {
 ///
 /// Columns: `idx`, raw category (`cat=0xNN`) + decoded fields, first/last
 /// sector, duration, and the keep/drop verdict the DVD lowering reaches.
-pub fn dvd_cell_row(idx: usize, cell: &crate::ifo::DvdCell, dropped: bool) -> String {
+pub(crate) fn dvd_cell_row(idx: usize, cell: &crate::ifo::DvdCell, dropped: bool) -> String {
     let c = CellCategory::decode(cell.category);
     // Why a cell is in or out: a dropped one is another angle's piece of a block.
     let verdict = if dropped {
@@ -121,7 +122,7 @@ seamless={} ilv={} stc={} angle={} plain={} first={} last={} dur={:.1}s {}",
 /// cells (and bug-4 leading-cell verdict) are dumped. Called from
 /// `scan_dvd_titles` while the `DvdTitle` is still in scope (the per-cell
 /// category byte is lowered away before the `Disc` exists).
-pub fn dump_dvd_cells(vts: u8, title_num: u16, title: &DvdTitle) {
+pub(crate) fn dump_dvd_cells(vts: u8, title_num: u16, title: &DvdTitle) {
     if !tracing::enabled!(target: DIAG, tracing::Level::DEBUG) {
         return;
     }
@@ -157,7 +158,7 @@ pub fn dump_dvd_cells(vts: u8, title_num: u16, title: &DvdTitle) {
 /// Emit the decoded IFO `video_attr` / `audio_attr` values for one DVD title set. The raw
 /// bytes are not kept by the parser, so they are not shown. Called from the IFO scan with the
 /// still-parsed `ifo::DvdTitleSet` view.
-pub fn dump_dvd_attrs(ts: &crate::ifo::DvdTitleSet) {
+pub(crate) fn dump_dvd_attrs(ts: &crate::ifo::DvdTitleSet) {
     if !tracing::enabled!(target: DIAG, tracing::Level::DEBUG) {
         return;
     }
@@ -219,7 +220,7 @@ pub fn dvd_ctl_duplicate(kind: &str, vts: u8, title: u16, id: u16, kept: &str, d
 
 /// Where one title routes a declared audio stream: its raw AST_CTL entry and the PID it
 /// muxes from, or `absent` when the PGC does not play it.
-pub fn dvd_audio_route(
+pub(crate) fn dvd_audio_route(
     vts: u8,
     title: u16,
     idx: usize,
