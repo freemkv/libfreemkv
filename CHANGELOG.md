@@ -420,6 +420,17 @@
 - Disc titles and "disc N of M" are read from UTF-16 disc-library files.
 - The clip audit reports unlisted subtitles of a main clip that it used to hide.
 - Crafted discs can no longer make label reading use excessive time or memory through repeated titles, huge names, or very many jars, playlists or play items.
+- A Stop now ends the scan of an image at the next read instead of near the end.
+- A Stop while a folder copy is still reading the disc's file system is reported as a Stop, not an error.
+- Extracting a disc's files no longer fails as a whole when a file's entry hangs the drive after it was listed: that file is counted lost and the rest is copied.
+- The layer break of a dual-layer DVD is reported even when the drive does not tell the disc's size.
+- HD DVD: a featurette is no longer joined to the main film.
+- HD DVD: tracks are found when the source returns less than was asked for, and a navigation file without a clip table is logged.
+- HD DVD: a crafted playlist can no longer stall a scan with huge numbers of attributes or namespaces.
+- Blu-ray: a wrong "forced" label is cleared in every playlist that shows the clip, also when the clip was first read only briefly or failed to read.
+- Blu-ray: a crafted disc can no longer make the disc-title search read without limit.
+- DVD: a damaged cell shared by many titles is tried twice, not once per title, when looking for forced subtitles, and a key search that could not read is tried again instead of being remembered as "not forced".
+- DVD: interleaved units that overlap are cut where the next begins, so a crafted disc cannot list the same sectors over and over.
 
 ## [1.8.15] — 2026-12-30
 
