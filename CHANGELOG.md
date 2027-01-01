@@ -252,6 +252,16 @@
 - A crafted H.264 or HEVC stream with a broken first parameter set can no longer stall the program.
 - VC-1 sequence headers sent in their own packet now reach the output with the picture they belong to.
 - Subtitle sets left out because of damage or a missing time, and video with no recognisable pictures, are now reported.
+- Dolby Digital, DTS, AAC, MP2 and TrueHD: one damaged length near the end of a title or before a damaged spot no longer takes the good sound behind it.
+- DTS, AAC and MP2: a damaged length in the middle of a title costs that one frame, not every frame it claims to cover.
+- Dolby Digital: a damaged frame no longer takes the good one before it, and the sound after it stays in time.
+- Dolby Digital: sound after a damaged spot starts at the right time also when a packet ends inside a frame's first bytes.
+- Dolby Digital and DTS: sound lost at the end of a track, before a gap or to a damaged frame start is counted in the log.
+- AAC: frames with several blocks keep all their sound when an MKV made by freemkv is turned into M2TS or AAC.
+- AAC: a layout that cannot be read, or a channel layout that is missing, is named in the log, and a configuration change is counted once per frame.
+- AAC and MP2: a source clock that steps back inside a damaged spot no longer lets a block of noise through.
+- AAC: a crafted stream can no longer slow the program down.
+- MP2 and MP3: a recording that starts in the middle of a frame no longer begins with a block no player can decode, also when the first packet holds no whole frame.
 
 ## [1.8.15] — 2026-12-30
 
