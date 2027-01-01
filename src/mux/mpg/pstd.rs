@@ -493,7 +493,7 @@ impl<W: Write> Mux<W> {
     }
 
     // Append one PES of stream `si` from `plan` to the pack `out`; update queue and buffer model.
-    // Each AU it completes goes to `done` as `(decoding time, offset in the pack of its last
+    // Each AU it completes goes to `done_aus` as `(decoding time, offset in the pack of its last
     // byte, oversize, offset of the PES)`.
     fn emit_pes(
         &mut self,

@@ -72,6 +72,8 @@ pub struct H264Parser {
     /// `(frame_num, bottom_field_flag, is a reference)` of a field picture still waiting for
     /// its second field.
     unpaired_field: Option<(u32, bool, bool)>,
+    /// Whether the last picture, or first field of a pair, was a keyframe.
+    last_keyframe: bool,
     /// A gap was seen and no frame has carried its flag yet.
     gap: bool,
     /// PTS (ns) of the last frame: a PES without a timestamp repeats it.
@@ -100,6 +102,7 @@ impl H264Parser {
             needs: std::collections::VecDeque::new(),
             order_sps: None,
             unpaired_field: None,
+            last_keyframe: false,
             gap: false,
             last_pts_ns: None,
         }
@@ -423,12 +426,17 @@ impl CodecParser for H264Parser {
             second_field = !self.gap
                 && !idr
                 && !both_fields
+                // An I field after a P field is a resume point of its own.
+                && (!keyframe || self.last_keyframe)
                 && matches!(
                     (first, field),
                     (Some((n, a, r1)), Some((m, b, r2))) if n == m && a != b && (r1 || !r2)
                 );
-            if !second_field && !both_fields {
-                self.unpaired_field = field;
+            if !second_field {
+                self.last_keyframe = keyframe;
+                if !both_fields {
+                    self.unpaired_field = field;
+                }
             }
         }
         // A B displayed before its random-access picture is a leading picture; an IDR has none.
