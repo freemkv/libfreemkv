@@ -1270,6 +1270,23 @@ pub(crate) fn open_block_ro(path: &str) -> i32 {
     }
 }
 
+/// Whether the open block node `fd` is on the same drive as the node `opened`. By device number:
+/// a container can map a node under any name. True where sysfs does not know one of them.
+pub(crate) fn is_same_drive(opened: &Path, fd: i32) -> bool {
+    match (device_at(opened), device_of(fd)) {
+        (Some(a), Some(b)) => same_drive(a, b, Path::new(SYSFS)),
+        _ => true,
+    }
+}
+
+fn same_drive(a: DeviceNo, b: DeviceNo, sys: &Path) -> bool {
+    let drive = |n: DeviceNo| std::fs::canonicalize(sysfs_node(n, sys)?.join("device")).ok();
+    match (drive(a), drive(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
 /// Close a block fd opened by [`open_block_ro`]; the caller must not reuse it.
 pub(crate) fn close_block_fd(fd: i32) {
     // SAFETY: the caller owns fd and passes it here exactly once.

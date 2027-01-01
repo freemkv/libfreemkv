@@ -153,6 +153,23 @@ fn a_device_number_leads_to_the_listed_drive() {
     );
 }
 
+// A block node is its drive's by device number, whatever name a container gave it.
+#[test]
+fn a_block_node_of_another_drive_is_told_apart() {
+    let sys = tempfile::tempdir().unwrap();
+    for (number, drive) in [("char/21:1", "a"), ("block/11:0", "a"), ("block/11:1", "b")] {
+        let (node, drive) = (sys.path().join("dev").join(number), sys.path().join(drive));
+        std::fs::create_dir_all(&node).unwrap();
+        std::fs::create_dir_all(&drive).unwrap();
+        symlink(drive, node.join("device")).unwrap();
+    }
+    let sg1 = (false, libc::makedev(21, 1));
+    let sr = |n| (true, libc::makedev(11, n));
+    assert!(same_drive(sg1, sr(0), sys.path()));
+    assert!(!same_drive(sg1, sr(1), sys.path()));
+    assert!(same_drive(sg1, sr(2), sys.path()), "not known to sysfs");
+}
+
 // Without sysfs nothing is known of any drive, which is not the same as no drive.
 #[test]
 fn no_sysfs_is_no_list() {

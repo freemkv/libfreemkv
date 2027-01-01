@@ -2038,6 +2038,15 @@ fn open_block_device_for_sg(sg_path: &Path) -> Option<std::os::unix::io::RawFd> 
             "Failed to open block device for fallback; sr0 fallback disabled"
         );
         None
+    } else if !crate::scsi::linux::is_same_drive(sg_path, fd) {
+        crate::scsi::linux::close_block_fd(fd);
+        tracing::warn!(
+            target: "freemkv::drive",
+            sg = %sg_path.display(),
+            block_path,
+            "the block node by that name is another drive's; no block fallback"
+        );
+        None
     } else {
         tracing::info!(
             target: "freemkv::drive",

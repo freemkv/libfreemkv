@@ -260,7 +260,12 @@ impl MacScsiTransport {
         if rc != 0 {
             // Before the flag: the next open overwrites it.
             let kr = unsafe { shim_last_open_kr() } as u32;
-            *hold() = before;
+            if rc == SHIM_CANCELLED {
+                // The drive may have been held already, and its medium is hidden for a while.
+                hold().release(Instant::now());
+            } else {
+                *hold() = before;
+            }
             // Release the single-instance lock taken by the OPEN.swap above;
             // a failed open must not leave it held or every later open wedges.
             OPEN.store(false, Ordering::Release);
@@ -312,6 +317,10 @@ impl MacScsiTransport {
             None => unsafe { shim_open_quick(sel_c.as_ptr()) },
         };
         if rc == SHIM_CANCELLED {
+            // As in `open`: hidden from now on, not since the fault.
+            let mut mark = hold();
+            mark.retake(&drive.node);
+            mark.release(Instant::now());
             return Err(Error::Halted);
         }
         if rc == 0 {

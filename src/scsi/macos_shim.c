@@ -868,8 +868,8 @@ static int shim_open(const char *selector, const volatile uint8_t *cancel, int q
         shim_close();
         return SHIM_CANCELLED;
     }
-    // A quick open does not wait for the answer.
-    if (!claimed && !quick) {
+    // Without a wait the answer is not known yet.
+    if (!claimed && claim_ms) {
         diagnostic("stage=DADiskClaim result=not_claimed; the system may mount the disc again");
     }
 
