@@ -218,7 +218,7 @@ impl DvdTitle {
         !self.truncated && !self.cells.is_empty() && !self.has_inverted_cell()
     }
 
-    fn has_inverted_cell(&self) -> bool {
+    pub(crate) fn has_inverted_cell(&self) -> bool {
         self.cells.iter().any(|c| c.last_sector < c.first_sector)
     }
 }

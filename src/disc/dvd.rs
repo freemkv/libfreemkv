@@ -214,8 +214,8 @@ impl Disc {
         let mut titles = Vec::new();
         let mut reach = Vec::new();
         let mut title_number: u16 = 0;
-        // Cleared when a title's cells are cut short: the cut title could prove a smaller
-        // roster than the disc authored.
+        // Cleared when a title's cells are cut short or damaged: such a title could prove a
+        // smaller roster than the disc authored.
         let mut complete = dvd_info.complete;
         // Titles share cells: each chain is walked once, and the units are bounded.
         let mut room = MAX_SCAN_UNITS;
@@ -467,7 +467,9 @@ impl Disc {
                     })
                     .collect();
 
-                complete &= !dvd_title.truncated;
+                // Cut short, or a damaged cell: some of its content is missing.
+                let cut = dvd_title.truncated || dvd_title.has_inverted_cell();
+                complete &= !cut;
                 let playback = dvd_info
                     .title_playback
                     .get(&(ts.vts_number, dvd_title.vts_title_num));
@@ -494,7 +496,7 @@ impl Disc {
                             && dvd_title.pgcs == 1
                             && one_sequential_pgc
                             && !buttons_jump
-                            && !dvd_title.truncated
+                            && !cut
                             && exact
                         {
                             true => ContentSegment::from_cell_extents(&extents),
