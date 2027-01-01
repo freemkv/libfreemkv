@@ -188,13 +188,6 @@ impl Mpeg2Parser {
         }
     }
 
-    /// Extract frame rate from a captured sequence header.
-    /// Returns (numerator, denominator) or None.
-    pub fn frame_rate(&self) -> Option<(u32, u32)> {
-        let hdr = self.seq_header.as_ref()?;
-        parse_frame_rate(hdr)
-    }
-
     // Decode + buffer one reassembled AU into the current GOP.
     fn process_au(&mut self, au: crate::mux::au_assembly::AssembledAu, out: &mut Vec<Frame>) {
         let data = au.data;
@@ -402,13 +395,16 @@ impl Mpeg2Parser {
     }
 
     // Adopt a frame period. The fields already shown were timed with the old one, so the
-    // origin moves to where they ended.
+    // origin moves to where they ended. Without a clock yet, they are recounted in new fields.
     fn set_frame_duration(&mut self, ns: i64) {
-        if ns != self.frame_duration_ns
-            && let Some(origin) = self.origin_pts_ns.as_mut()
-        {
-            *origin += self.frame_duration_ns / 2 * self.emitted_fields as i64;
-            self.emitted_fields = 0;
+        if ns != self.frame_duration_ns {
+            let shown = self.frame_duration_ns / 2 * self.emitted_fields as i64;
+            if let Some(origin) = self.origin_pts_ns.as_mut() {
+                *origin += shown;
+                self.emitted_fields = 0;
+            } else {
+                self.emitted_fields = (shown.max(0) as u64).div_ceil((ns / 2).max(1) as u64);
+            }
         }
         self.frame_duration_ns = ns;
     }
@@ -635,7 +631,7 @@ impl CodecParser for Mpeg2Parser {
     }
 
     fn lost_units(&self) -> u64 {
-        self.drops.lost()
+        self.drops.lost() + self.au_asm.lost_units()
     }
 }
 
