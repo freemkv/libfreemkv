@@ -11,6 +11,7 @@ fn drops_after_poison_are_collateral() {
             fixed: |_| 0,
             frame_ns: |_| None,
             min_frame: 7,
+            unframed: true,
         },
     );
     while !af.tally.is_poisoned() {
@@ -45,6 +46,7 @@ fn a_veto_does_not_outlive_its_buffer() {
             fixed: |_| 0,
             frame_ns: |_| Some(1000),
             min_frame: 4,
+            unframed: true,
         },
     );
     let mut frame = vec![0u8; 16];

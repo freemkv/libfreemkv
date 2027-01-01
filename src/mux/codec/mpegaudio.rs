@@ -212,6 +212,7 @@ impl MpegAudioParser {
                     },
                     // Smallest fixed-rate frame: ID '0' Layer III, 8 kbit/s at 24 kHz, 24 bytes.
                     min_frame: 24,
+                    unframed: false,
                 },
             ),
             free_size: None,

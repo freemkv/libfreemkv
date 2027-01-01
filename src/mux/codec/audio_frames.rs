@@ -4,21 +4,21 @@
 //! - I1: one run (corruption event) is exactly one verified fault; its other lost AUs are
 //!   collateral, so they never feed the poison gate.
 //! - I2: lost AUs are the clock skip taken, capped by the bytes (/ smallest frame + 1).
-//! - I3: emitted PTS never repeat or go backwards within a stream key: a lock waits for the
-//!   next timestamp, and an emission backstop continues from the last frame if needed.
+//! - I3: emitted PTS never repeat or go backwards within a stream key, except where the clock
+//!   restarts (a flagged gap, or a step back over 3 s): a lock waits for the next timestamp,
+//!   and an emission backstop continues from the last frame if needed.
 //! - I4: consistent timestamps are authoritative: they place the lock and count the run.
 //! - I5: without a timestamp, the lock takes the fewest slots the run allows (early, never
 //!   late). PTS error is at most the AUs lost between the frame's bracketing timestamps.
 //!
 //! A lock after a run or a gap must chain to a valid header (in a new key, twice); two
 //! candidates ending at one byte are both refused; at EOS a frame that cannot complete is none.
-//! Limit, even on a clean stream: a flagged gap (a BD clip's discontinuity_indicator too), then
-//! a key change with one frame before EOS or the next gap, loses that frame (it cannot chain
-//! twice): at worst 1-2 AUs at the end of a title that changes format.
+//! Limit: a key change just after a flagged gap, with one frame before EOS or a gap, loses it.
 
 use super::dropgate::DropTally;
 use super::pesbuf::{PesBuf, PesFacts};
 use super::{Frame, PesPacket};
+use crate::mux::timeline::DISCONTINUITY_BACKSTEP_NS;
 
 // Most bytes held after a lock while waiting for the next timestamp (see place_lock).
 const MAX_HOLD: usize = 64 * 1024;
@@ -46,6 +46,8 @@ pub(super) struct SyncSpec {
     pub frame_ns: fn(&[u8]) -> Option<u64>,
     /// Smallest legal frame in bytes: the I2 bound on the AUs a run's bytes can hold.
     pub min_frame: usize,
+    /// Packets may hold raw access units with no header (AAC). MPEG audio has no such form.
+    pub unframed: bool,
 }
 
 // A run: bytes skipped, the slot of its first lost AU (None: no clock), whether a clock ran
@@ -150,9 +152,10 @@ impl AudioFrames {
         if pes.discontinuity {
             // Bytes cleared at a gap are a fragment of an AU cut by the loss, not counted as one;
             // an open run is settled from its skipped bytes.
-            self.buf.clear();
+            self.clear_buf();
             self.settle_run();
             self.anchor = None;
+            self.emitted = None; // a new clock may start here
             self.header_due = false;
             // The PES after a gap may start inside an AU whose payload holds a false header.
             self.unlocked = true;
@@ -168,7 +171,18 @@ impl AudioFrames {
                 data = &data[at..];
             }
         }
-        if !self.framed && self.buf.is_empty() && data[0] != 0xff {
+        // MPEG audio joined mid-frame whose first header runs past this packet: frame from
+        // it, once it chains, instead of passing the fragment on as a frame.
+        let joined = !self.framed
+            && self.buf.is_empty()
+            && data[0] != 0xff
+            && !self.sync.unframed
+            && (1..data.len()).any(|i| {
+                data[i] == 0xff
+                    && (self.sync.frame_len)(&data[i..]).is_some_and(|n| i + n > data.len())
+            });
+        self.unlocked |= joined;
+        if !joined && !self.framed && self.buf.is_empty() && data[0] != 0xff {
             self.tally.record_kept();
             let pts_ns = facts.presentation_ns().unwrap_or(self.next_pts);
             self.next_pts = pts_ns;
@@ -185,7 +199,7 @@ impl AudioFrames {
         // Audio PES packets are small. Refuse pathological accumulation before
         // copying; a corrupt size must not grow memory without bound.
         if self.buf.len().saturating_add(pes.data.len()) > MAX_BUFFERED {
-            self.buf.clear();
+            self.clear_buf();
             self.tally.record_drop(
                 facts.presentation_ns().unwrap_or(self.next_pts),
                 0,
@@ -636,6 +650,10 @@ impl AudioFrames {
         let Some((key, last, d)) = self.emitted else {
             return;
         };
+        // Too far back for jitter or a misplaced lock: the source clock restarted.
+        if self.next_pts < last.saturating_sub(DISCONTINUITY_BACKSTEP_NS) {
+            return;
+        }
         if key == (self.sync.fixed)(&head) && self.next_pts <= last {
             if !std::mem::replace(&mut self.backstop_logged, true) {
                 tracing::debug!(target: "mux", pts_ns = self.next_pts, last_ns = last, "audio PTS would not advance; continuing from the last frame");
@@ -666,8 +684,13 @@ impl AudioFrames {
         header: impl FnMut(&[u8]) -> Option<Header>,
     ) -> Vec<Frame> {
         let frames = self.frame_buffered(min_header, true, header);
-        self.buf.clear();
+        self.clear_buf();
         frames
+    }
+
+    fn clear_buf(&mut self) {
+        self.buf.clear();
+        self.veto_end = None;
     }
 
     // EOS: frame what `header` can size now that no more data is coming, then drop the
@@ -683,7 +706,7 @@ impl AudioFrames {
             Vec::new()
         };
         self.settle_run();
-        self.buf.clear();
+        self.clear_buf();
         self.tally.log_summary();
         frames
     }

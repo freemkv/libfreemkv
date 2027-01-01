@@ -171,6 +171,7 @@ impl AdtsParser {
                     frame_ns: adts_frame_ns,
                     // [13818-7 §8.1.1.2] frame_length "including headers": at least 7 bytes.
                     min_frame: ADTS_HEADER_BYTES,
+                    unframed: true,
                 },
             ),
             config: None,
