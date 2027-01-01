@@ -413,10 +413,8 @@ impl Seek for WritebackFile {
 
 impl Drop for WritebackFile {
     fn drop(&mut self) {
-        // Run the pipeline's tail finalize (WAIT_AFTER + DONTNEED); otherwise a drop
-        // without `sync_all` leaves the trailing chunk in cache. No `self.file.sync_all()`
-        // here — `Drop`-triggered fsync would swallow errors; `finalize` is idempotent.
-        // A Stop: wait briefly, so a stalled drive still degrades and skips the release.
+        // Finalize the tail (idempotent), else it stays in cache; no `sync_all`, which would
+        // swallow its errors. On a Stop wait briefly: a stalled drive still degrades.
         if self.halt.as_ref().is_some_and(Halt::is_cancelled) {
             self.pipeline.hurry();
         }

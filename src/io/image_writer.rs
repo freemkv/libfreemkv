@@ -21,19 +21,14 @@ use std::path::Path;
 /// unit grid reads in place, with no unit read twice across a batch boundary.
 const BATCH_SECTORS: u32 = crate::sector::read_stage::READ_BATCH_SECTORS;
 
-/// Write `total_sectors` sectors from `reader` to `dest`.
-///
-/// Reads 1536-sector batches from LBA 0, writing each while the next is read; decrypts nothing.
-/// Batches sit on LBA 0's unit grid, not each file's: wrap an AACS decrypting source, or it
-/// fails the first misaligned batch ([`Error::DecryptFailed`]). Each written batch emits a
-/// cumulative `BytesWritten`; a Stop or an output that stops answering keeps the file, any
-/// other failure removes it.
+/// Write `total_sectors` sectors from `reader` to `dest` in 1536-sector batches from LBA 0;
+/// decrypts nothing. Batches ignore each file's unit grid, so wrap an AACS decrypting source.
+/// Each written batch emits a cumulative `BytesWritten`. A Stop or an output that stops
+/// answering keeps the file, any other failure removes it.
 ///
 /// # Errors
-///
-/// - [`Error::EmptyImage`] for zero sectors, [`Error::ShortImageRead`] for a short read
-///   (never zero-filled), [`Error::Halted`] for a Stop.
-/// - [`Error::IoError`], or whatever `read_sectors` or the flush returns.
+/// [`Error::EmptyImage`], [`Error::ShortImageRead`] (never zero-filled), [`Error::Halted`],
+/// [`Error::IoError`], or whatever `read_sectors` or the flush returns.
 pub fn write_image(
     reader: &mut dyn SectorSource,
     dest: &Path,

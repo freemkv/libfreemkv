@@ -11,6 +11,7 @@ fn finish_with_grace_accepts_duration_max() {
             &state,
             &Liveness::new(),
             Duration::MAX,
+            Duration::MAX,
             Error::Halted,
             &mut || {},
         )
@@ -991,6 +992,7 @@ fn abandon_loses_to_a_close_already_committed() {
         handle,
         &state,
         &Liveness::new(),
+        grace,
         grace,
         Error::Halted,
         &mut || {
