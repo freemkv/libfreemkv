@@ -49,11 +49,59 @@ const MAX_VTI_HITS: usize = 8192;
 const SCRAMBLE_SAMPLE_WINDOWS: u64 = 2;
 const SCRAMBLE_SAMPLE_SECTORS: u32 = 32;
 const SCRAMBLE_SAMPLE_EVOS: usize = 3;
+// More windows of an EVO tried when those sampled first hold only zeros: its head, then each
+// 17th of it.
+const SCRAMBLE_BLANK_WINDOWS: u64 = 16;
+
+// What one sample window of an EVO held.
+enum SampleHeld {
+    Scrambled,
+    Clear,
+    // Zeros, or nothing served: lost sectors of an image say nothing about the packs.
+    Blank,
+    Unread,
+}
+
+// Reads the window at sector `off` of the file that `exts` lays out.
+fn sample_window(
+    reader: &mut dyn SectorSource,
+    exts: &[(u32, u32)],
+    mut off: u64,
+) -> Result<SampleHeld> {
+    let Some(&(lba, left)) = exts.iter().find(|e| {
+        let hit = off < u64::from(e.1);
+        if !hit {
+            off -= u64::from(e.1);
+        }
+        hit
+    }) else {
+        return Ok(SampleHeld::Unread);
+    };
+    let n = (u64::from(left) - off).min(u64::from(SCRAMBLE_SAMPLE_SECTORS)) as u32;
+    let mut buf = vec![0u8; n as usize * crate::consts::SECTOR_BYTES];
+    let got = match reader.read_sectors(lba + off as u32, n as u16, &mut buf, false) {
+        Ok(got) => got,
+        Err(e) if fatal_read_of(reader, &e) => return Err(e),
+        Err(_) => return Ok(SampleHeld::Unread),
+    };
+    let served = &buf[..got.min(buf.len())];
+    let pack_scrambled = |p: &[u8; crate::consts::SECTOR_BYTES]| {
+        crate::aacs::hddvd::classify(p) == crate::aacs::hddvd::PackKind::Scrambled
+    };
+    let packs = served.as_chunks::<{ crate::consts::SECTOR_BYTES }>().0;
+    Ok(if packs.iter().any(pack_scrambled) {
+        SampleHeld::Scrambled
+    } else if served.iter().all(|&b| b == 0) {
+        SampleHeld::Blank
+    } else {
+        SampleHeld::Clear
+    })
+}
 
 /// Whether an HD DVD's EVOs are AACS-scrambled, judged per pack (`[HD]` §4.3.2:
 /// `PES_scrambling_control` is `01` on an encrypted pack). A rip keeps a renamed AACS
 /// directory (`ANY!`, `AAC!`) over clear EVOs, so the directory alone proves nothing.
-/// Samples windows of the largest EVOs; `None` when no window could be read. `Err` for a Stop or
+/// Samples windows of the largest EVOs; `None` when no window held data. `Err` for a Stop or
 /// a dead bus: the samples left would be a verdict on the wrong evidence.
 pub(crate) fn hddvd_content_scrambled(
     reader: &mut dyn SectorSource,
@@ -71,51 +119,58 @@ pub(crate) fn hddvd_content_scrambled(
     evos.sort_by_key(|e| std::cmp::Reverse(e.1));
     let mut read_any = false;
     let mut read_largest = false;
-    let largest_first = evos.into_iter().take(SCRAMBLE_SAMPLE_EVOS);
-    for (rank, (name, _)) in largest_first.enumerate() {
+    let mut blank = false;
+    for (rank, (name, _)) in evos.into_iter().enumerate() {
+        let sampled = rank < SCRAMBLE_SAMPLE_EVOS;
+        // Past the largest, EVOs are tried by their head, and only while all held blanks.
+        if !sampled && (read_any || !blank) {
+            break;
+        }
         let exts = match udf_fs.file_extents(reader, &format!("/HVDVD_TS/{name}")) {
             Ok(exts) => exts,
             Err(e) if fatal_read_of(reader, &e) => return Err(e),
             Err(_) => continue,
         };
         let total: u64 = exts.iter().map(|e| u64::from(e.1)).sum();
-        for w in 1..=SCRAMBLE_SAMPLE_WINDOWS {
-            let mut off = total * w / (SCRAMBLE_SAMPLE_WINDOWS + 1);
-            let Some(&(lba, left)) = exts.iter().find(|e| {
-                let hit = off < u64::from(e.1);
-                if !hit {
-                    off -= u64::from(e.1);
-                }
-                hit
-            }) else {
-                continue;
-            };
-            let n = (u64::from(left) - off).min(u64::from(SCRAMBLE_SAMPLE_SECTORS)) as u32;
-            let mut buf = vec![0u8; n as usize * crate::consts::SECTOR_BYTES];
-            let got = match reader.read_sectors(lba + off as u32, n as u16, &mut buf, false) {
-                Ok(got) => got,
-                Err(e) if fatal_read_of(reader, &e) => return Err(e),
-                Err(_) => continue,
-            };
-            read_any = true;
-            read_largest |= rank == 0;
-            let pack_scrambled = |p: &[u8; crate::consts::SECTOR_BYTES]| {
-                crate::aacs::hddvd::classify(p) == crate::aacs::hddvd::PackKind::Scrambled
-            };
-            if buf[..got.min(buf.len())]
-                .as_chunks::<{ crate::consts::SECTOR_BYTES }>()
-                .0
-                .iter()
-                .any(pack_scrambled)
-            {
-                return Ok(Some(true));
+        let (mut held, mut blank_here) = (false, false);
+        let thirds =
+            (1..=SCRAMBLE_SAMPLE_WINDOWS).map(|w| total * w / (SCRAMBLE_SAMPLE_WINDOWS + 1));
+        let first: Vec<u64> = if sampled { thirds.collect() } else { vec![0] };
+        for off in first {
+            match sample_window(reader, &exts, off)? {
+                SampleHeld::Scrambled => return Ok(Some(true)),
+                SampleHeld::Clear => held = true,
+                SampleHeld::Blank => blank_here = true,
+                SampleHeld::Unread => {}
             }
         }
+        // Only blanks call for more: unreadable windows alone cost a live disc no extra time.
+        if sampled && blank_here && !held {
+            for w in 0..=SCRAMBLE_BLANK_WINDOWS {
+                let off = total * w / (SCRAMBLE_BLANK_WINDOWS + 1);
+                match sample_window(reader, &exts, off)? {
+                    SampleHeld::Scrambled => return Ok(Some(true)),
+                    SampleHeld::Clear => {
+                        held = true;
+                        break;
+                    }
+                    SampleHeld::Blank | SampleHeld::Unread => {}
+                }
+            }
+        }
+        read_any |= held;
+        read_largest |= held && rank == 0;
+        blank |= blank_here;
     }
     if read_any && !read_largest {
         tracing::warn!(
             target: "freemkv::disc",
-            "taking the EVOs as clear, but no window of the largest one could be read"
+            "taking the EVOs as clear, but no window of the largest one held data"
+        );
+    } else if !read_any && blank {
+        tracing::warn!(
+            target: "freemkv::disc",
+            "every sampled EVO window is blank: taking the AACS folder's word"
         );
     }
     Ok(read_any.then_some(false))
