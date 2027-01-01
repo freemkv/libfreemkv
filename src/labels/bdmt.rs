@@ -145,7 +145,7 @@ fn bdmt_size_acceptable(size: u64) -> bool {
 
 /// True if `name` matches the `bdmt_<lang>.xml` convention with a
 /// 3-character ISO 639-2 lang code segment. Case-insensitive.
-fn is_bdmt_filename(name: &str) -> bool {
+pub(crate) fn is_bdmt_filename(name: &str) -> bool {
     lang_code_from_filename(name).is_some()
 }
 
@@ -156,8 +156,8 @@ fn lang_code_from_filename(name: &str) -> Option<String> {
     let lower = name.to_ascii_lowercase();
     let stem = lower.strip_suffix(".xml")?;
     let lang = stem.strip_prefix("bdmt_")?;
-    // ISO 639-2 codes are exactly 3 ASCII letters. Be strict — keeps
-    // us from picking up unrelated `bdmt_foo.xml` siblings.
+    // ISO 639-2 codes are exactly 3 ASCII letters: `bdmt_extra.xml` is no title file. The
+    // letters are not checked against the code list.
     if lang.len() != 3 || !lang.chars().all(|c| c.is_ascii_alphabetic()) {
         return None;
     }
@@ -280,6 +280,16 @@ pub(crate) fn is_placeholder_title(title: &str) -> bool {
     title.trim().eq_ignore_ascii_case("Blu-ray")
 }
 
+/// The title a bdmt document states as its `name`, else its `title` element, in any namespace
+/// prefix. `None` for markup, an empty element or a placeholder.
+pub(crate) fn title_element(xml_text: &str) -> Option<String> {
+    ["name", "title"].into_iter().find_map(|tag| {
+        xml::text(xml_text, tag)
+            .and_then(|s| field_text(&s))
+            .filter(|s| !is_placeholder_title(s))
+    })
+}
+
 /// Try title-bearing element variants in priority order. The `xml`
 /// helpers are case- and namespace-insensitive, so callers pass the
 /// bare local name (no `di:` prefix).
@@ -287,13 +297,8 @@ fn extract_title(xml_text: &str) -> Option<String> {
     // Priority: <di:name> (Paramount-style), then <di:title>, then nested
     // tableOfContents/titleName. xml::text trims, so an empty string here
     // means a genuinely empty element.
-    for tag in ["name", "title"] {
-        if let Some(s) = xml::text(xml_text, tag)
-            .and_then(|s| field_text(&s))
-            .filter(|s| !is_placeholder_title(s))
-        {
-            return Some(s);
-        }
+    if let Some(title) = title_element(xml_text) {
+        return Some(title);
     }
     // tableOfContents/titleName: search inside the toc block so we
     // don't accidentally pick a stray <titleName> from elsewhere.

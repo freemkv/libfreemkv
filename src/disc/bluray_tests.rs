@@ -2256,16 +2256,6 @@ fn read_meta_title_no_meta_dir_is_none() {
     assert_eq!(Disc::read_meta_title(&mut disc, &udf), None);
 }
 
-#[test]
-fn xml_text_decode_entities_and_cdata() {
-    assert_eq!(xml_text_decode("Tom &amp; Jerry"), "Tom & Jerry");
-    assert_eq!(
-        xml_text_decode("&lt;A&gt; &#65;&#x42; &bogus; &"),
-        "<A> AB &bogus; &"
-    );
-    assert_eq!(xml_text_decode("<![CDATA[Tom & Jerry]]>"), "Tom & Jerry");
-}
-
 // A clip whose stream file is absent under every name must drop the title (like a
 // missing .clpi), not keep it counting bytes that have no extents.
 #[test]
@@ -3563,14 +3553,6 @@ fn sd_video_reports_its_unknown_aspect() {
         });
         assert_eq!(warned, sd, "{events:?}");
     }
-}
-
-#[test]
-fn a_title_full_of_ampersands_decodes_in_linear_time() {
-    let s = "&".repeat(1 << 20);
-    let t = std::time::Instant::now();
-    assert!(xml_text_decode(&s) == s);
-    assert!(t.elapsed().as_secs() < 5);
 }
 
 // `/BDMV/META/DL` holding `files`, the n-th one's data at LBA `50000 + 10n`.

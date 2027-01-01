@@ -35,7 +35,7 @@ use crate::udf::UdfFs;
 // disc-level metadata via `labels::DiscMetadata`. The module itself
 // stays private — analyze() drives the parse path.
 pub use bdmt::DiscMetadata;
-pub(crate) use bdmt::{display_text, is_placeholder_title};
+pub(crate) use bdmt::{display_text, is_bdmt_filename, title_element};
 
 /// The one elementary stream a label describes, named the way the disc names
 /// it: a PID inside a clip. A PID is only unique within one clip — two

@@ -770,18 +770,15 @@ impl Disc {
                         }
                     };
                     let xml = xml_text(&data);
-                    if let Some(start) = xml.find("<di:name>") {
-                        let s = start + "<di:name>".len();
-                        if let Some(end) = xml[s..].find("</di:name>") {
-                            // Disc-authored text reaches terminals and file names:
-                            // control characters (decoded from `&#27;` too) are dropped.
-                            let title = crate::labels::display_text(&xml_text_decode(
-                                xml[s..s + end].trim(),
-                            ));
-                            if !title.is_empty() && !crate::labels::is_placeholder_title(&title) {
-                                return Some(title.chars().take(MAX_TITLE_CHARS).collect());
-                            }
-                        }
+                    // Other metadata may name a chapter or a scene: there only a literal
+                    // `di:name` counts.
+                    if !crate::labels::is_bdmt_filename(&entry.name) && !xml.contains("<di:name>") {
+                        continue;
+                    }
+                    // Control characters are dropped there: this text reaches terminals and
+                    // file names.
+                    if let Some(title) = crate::labels::title_element(&xml) {
+                        return Some(title.chars().take(MAX_TITLE_CHARS).collect());
                     }
                 }
             }
@@ -803,54 +800,6 @@ fn push_extents(file_exts: &[(u32, u32)], extents: &mut Vec<Extent>, feed_pos: &
                 feed_pos.saturating_add(sectors as u64 * crate::consts::SECTOR_BYTES as u64);
         }
     }
-}
-
-// Decode the five predefined XML entities and numeric char refs in element text, and unwrap a
-// CDATA section; unknown or malformed references are kept literally.
-fn xml_text_decode(raw: &str) -> String {
-    if let Some(inner) = raw
-        .strip_prefix("<![CDATA[")
-        .and_then(|r| r.strip_suffix("]]>"))
-    {
-        return inner.trim().to_string();
-    }
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        rest = &rest[amp..];
-        let head = &rest.as_bytes()[..rest.len().min(11)];
-        let decoded = head.iter().position(|&b| b == b';').and_then(|semi| {
-            let ent = &rest[1..semi];
-            let ch = match ent {
-                "amp" => Some('&'),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" => Some('\''),
-                _ => ent.strip_prefix('#').and_then(|n| {
-                    match n.strip_prefix(['x', 'X']) {
-                        Some(h) => u32::from_str_radix(h, 16).ok(),
-                        None => n.parse::<u32>().ok(),
-                    }
-                    .and_then(char::from_u32)
-                }),
-            };
-            ch.map(|c| (c, semi))
-        });
-        match decoded {
-            Some((c, semi)) => {
-                out.push(c);
-                rest = &rest[semi + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = &rest[1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
 }
 
 // Playlist audio_format 6 is "multi-channel" with no count. DTS-HD and DD+ reach 7.1 and
