@@ -1704,7 +1704,7 @@ fn ac3_frame_sizes_match_the_bit_rate_table() {
     for (i, &rate) in kbps.iter().enumerate() {
         for pad in 0..2 {
             let code = (2 * i + pad) as u8;
-            let size = |fscod: u8| ac3_frame_size(&[0x0B, 0x77, 0, 0, fscod << 6 | code, 0x40]);
+            let size = |fscod: u8| ac3_frame_size(&[0x0B, 0x77, 0, 0, (fscod << 6) | code, 0x40]);
             assert_eq!(size(0), rate * 2 * 2, "48 kHz, code {code}");
             assert_eq!(size(2), rate * 3 * 2, "32 kHz, code {code}");
             let words = rate * 1000 * 1536 / 44_100 / 16 + pad;
