@@ -1218,6 +1218,9 @@ const SOUND_WAIT_NS: i64 = 1_000_000_000;
 const TS_JUMP_SECS: i64 = super::timeline::FORWARD_JUMP_NS / NS_PER_SEC;
 const NS_PER_SEC: i64 = 1_000_000_000;
 
+// A seam-planned title whose first sample lies further than this after its IN lost its opening.
+const LOST_OPENING_TICKS: i64 = super::timeline::DISCONTINUITY_BACKSTEP_NS / TIMESTAMP_SCALE_NS;
+
 // Blocks after which a jump that has not come back is a real gap; damage runs are short.
 const TS_JUMP_BLOCKS: u32 = super::timeline::JUMP_PICTURES;
 
@@ -2391,7 +2394,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
             Some(b) => b,
             None => {
                 // The marks trimmed pictures ahead of the first usable keyframe: time 0 is
-                // the clip's IN, not that keyframe.
+                // the clip's IN, not that keyframe. The same holds when the opening is missing.
                 let cut = self
                     .primary_video_track
                     .is_some_and(|t| self.continuity.dropped_for(&[t]) > 0);
@@ -2414,8 +2417,13 @@ impl<W: Write + Seek> MkvMuxer<W> {
                     return Ok(());
                 }
                 let first = raw_ticks - self.origin_lead_ticks;
+                let lost_opening = first > LOST_OPENING_TICKS && self.continuity.seams.is_some();
                 // A VC-1 DTS may lie below 0.
-                let base = if cut { first.min(0) } else { first };
+                let base = if cut || lost_opening {
+                    first.min(0)
+                } else {
+                    first
+                };
                 self.base_pts_ticks = Some(base);
                 base
             }
