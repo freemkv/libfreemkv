@@ -477,7 +477,7 @@ mod platform {
         let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
         // SAFETY: a valid fd and a live out-buffer.
         let known = unsafe { libc::fstatfs(file.as_raw_fd(), &mut fs) } == 0;
-        known.then(|| fs.f_flags & libc::MNT_LOCAL as u32 != 0)
+        known.then_some(fs.f_flags & libc::MNT_LOCAL as u32 != 0)
     }
 
     // Whether `file` is known to be on a local mount.

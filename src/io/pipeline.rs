@@ -23,7 +23,7 @@ pub const JOIN_TIMEOUT_SECS: u64 = 600;
 // Grace after a halt or a join stall (T8, D2): a RUNNING consumer gets this long. A CLOSING
 // one waits in windows that re-arm on each progress bump (see `finish_with_grace`).
 const FINISH_GRACE_SECS: u64 = 5;
-// Longest silence of a healthy close: WAIT_AFTER's bound, twice a slow chunk.
+// How long a committed close may be silent after a Stop: WAIT_AFTER's bound, twice a slow chunk.
 const CLOSING_STALL: Duration = Duration::from_secs(30);
 
 // The join's stall window (T7) and grace (T8): a parameter so tests run in ms.

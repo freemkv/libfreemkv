@@ -264,7 +264,7 @@ fn cell_row_shows_raw_byte_and_verdict() {
     assert!(row.contains("block_type=1"), "{row}");
     assert!(row.contains("DROP(secondary-block-piece)"), "{row}");
 
-    // The same secondary piece past the leading run is kept, as feature body.
+    // The same piece is kept when every cell of the feature is a secondary one.
     let row = dvd_cell_row(3, &sec, false);
     assert!(row.contains("keep(feature-body)"), "{row}");
     assert!(!row.contains("keep(plain-feature)"), "{row}");
