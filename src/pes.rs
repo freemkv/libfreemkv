@@ -274,9 +274,10 @@ pub trait PesSource: Send {
 
     /// Cumulative count of read errors the source skipped past (zero-filled bad sectors,
     /// blanked damaged units, frames the resync gate dropped, units a codec parser lost to
-    /// damage, program stream packets dropped or cut short, a program stream's video it could
-    /// not carry, moves of an HD DVD's main video to another stream_id, playlist showings of a
-    /// clip that is read only once).
+    /// damage, access units the assembler cut or discarded at its size limits, program stream
+    /// packets dropped or cut short, a program stream's video it could not carry, moves of an
+    /// HD DVD's main video to another stream_id, playlist showings of a clip that is read only
+    /// once).
     fn errors(&self) -> u64 {
         0
     }
@@ -345,16 +346,8 @@ pub trait PesSink: Send {
 
 /// Wraps any output sink and counts bytes written.
 ///
-/// Progress tracking is a CLI concern — streams don't know their size.
-/// Wrap the output with `CountingStream`, then query `bytes_written()`.
-///
-/// ```text
-/// let mut output = CountingStream::new(libfreemkv::output(dest, &title, None)?);
-/// while let Some(frame) = input.read()? {
-///     output.write(&frame)?;
-///     let pct = output.bytes_written() as f64 / total as f64;
-/// }
-/// ```
+/// The mux driver wraps every sink in it: `MuxOutcome::bytes_written` and
+/// `Event::BytesWritten` come from this count.
 pub struct CountingStream {
     inner: Box<dyn PesSink>,
     written: u64,

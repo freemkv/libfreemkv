@@ -1164,8 +1164,8 @@ fn next_core_boundary(buf: &[u8], core_size: usize, seen: &mut BoundaryScan) -> 
     }
 }
 
-// Heuristic fallback (pre-fix behaviour): scan for the next core syncword whose decoded size is
-// plausible, used only when precise extension skipping can't proceed.
+// Fallback when the extensions cannot be skipped by size: scan for the next core syncword whose
+// decoded size is plausible.
 fn scan_for_next_core(
     buf: &[u8],
     from: usize,

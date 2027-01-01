@@ -40,8 +40,8 @@ thread_local! {
 // Most syncwords tried inside one failed frame: bounds the CRC work on crafted input.
 const MAX_INNER_SYNCS: usize = 8;
 
-// Header bits a stream keeps from frame to frame: byte 4 without its lowest bit (the 44.1 kHz
-// padding code) and the bsid.
+// Header bits a stream keeps from frame to frame: byte 4 without its lowest bit (AC-3: the
+// 44.1 kHz padding code; E-AC-3: lfeon, so the key does not tell the LFE apart) and the bsid.
 fn head_key(d: &[u8]) -> [u8; 2] {
     [d[4] & 0xFE, d[5] & 0xF8]
 }
