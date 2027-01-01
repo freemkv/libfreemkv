@@ -196,12 +196,12 @@ impl DiscKeys {
         buf: &mut [u8],
         fallback: &mut DecryptKeys,
     ) -> Result<()> {
-        self.decrypt_with(lba, buf, fallback, &mut |_| Ok(None))
+        self.decrypt_scanning(lba, buf, fallback, &mut |_| Ok(None))
     }
 
     // Decrypts `buf`, read at `lba`, each run under its file's key. `scan` looks for the key
     // of a file whose sample was clear, from the extents it is given.
-    pub(crate) fn decrypt_with(
+    pub(crate) fn decrypt_scanning(
         &mut self,
         lba: u32,
         buf: &mut [u8],
@@ -304,12 +304,12 @@ fn key_group(
         super::CrackOutcome::Cracked(state) => Ok(DecryptKeys::Css {
             title_key: state.title_key,
         }),
-        // Clear so far: a scrambled sector read later is keyed then (see `decrypt_with`).
+        // Clear so far: a scrambled sector read later is keyed then (see `decrypt_scanning`).
         super::CrackOutcome::Unencrypted => Ok(DecryptKeys::None),
         super::CrackOutcome::Halted => Err(Error::Halted),
         super::CrackOutcome::Unreadable(e) if crate::whole_disc::fatal(&e) => Err(e),
         // Too little read to prove a key: degrade like a clear verdict; damage stays a
-        // counted hole, and `decrypt_with` still keys or refuses any scrambled pack it reads.
+        // counted hole, and `decrypt_scanning` still keys or refuses any scrambled pack it reads.
         super::CrackOutcome::Unreadable(e) => {
             tracing::warn!(
                 target: "freemkv::css",

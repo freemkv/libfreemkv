@@ -514,7 +514,7 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
                 let batch = crate::css::disc::CRACK_BATCH_SECTORS;
                 crate::css::crack_rest(&mut *inner, rest, batch, halt)
             };
-            css.decrypt_with(lba, &mut buf[..n], &mut self.keys, &mut scan)?;
+            css.decrypt_scanning(lba, &mut buf[..n], &mut self.keys, &mut scan)?;
             return Ok(n);
         }
 

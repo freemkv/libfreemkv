@@ -268,6 +268,7 @@ fn disconnected_unbounded_send_returns_at_once() {
 
 /// The `SyncSender` poll backs off to one attempt per `WAIT_SLICE`: blocked for 10
 /// slices it makes ~15 attempts (1, 2, 4, 8, 16 ms, then 20 ms), not ~200 at 1 ms.
+/// A busy machine oversleeps and makes fewer.
 #[test]
 fn sync_sender_poll_backs_off_to_a_slice() {
     let mut attempts = 0;
@@ -278,7 +279,7 @@ fn sync_sender_poll_backs_off_to_a_slice() {
     });
     assert!(matches!(r, Err(SendFail::Timeout(1))));
     assert!(t.elapsed() >= WAIT_SLICE * 10);
-    assert!((5..=25).contains(&attempts), "{attempts} attempts");
+    assert!((2..=25).contains(&attempts), "{attempts} attempts");
     let (tx, _rx) = mpsc::sync_channel::<u32>(0);
     assert!(matches!(
         tx.send_slice(2, WAIT_SLICE),

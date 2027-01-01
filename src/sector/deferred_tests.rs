@@ -287,7 +287,7 @@ fn a_job_counts_the_unit_it_blanks() {
     unit[4] = 0x47;
     let armed = arm(&mut pool, plain.len());
     let t = tally();
-    let map = AacsKeyMap::from_ranges_phased(vec![(0, 12, 0, crate::decrypt::Phase::Even)]);
+    let map = AacsKeyMap::key_zero_even(0, 12);
     assert!(try_defer(&pool, || Job {
         map: Arc::new(map),
         ..job(0, (0, 12), &t)

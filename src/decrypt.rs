@@ -265,6 +265,12 @@ impl AacsKeyMap {
         Self::from_ranges(ranges.iter().map(|&(s, e)| (s, e, 0)).collect())
     }
 
+    /// Key 0 over the even units of `[start_lba, end_lba)`: a forensic range for tests.
+    #[cfg(test)]
+    pub(crate) fn key_zero_even(start: u32, end: u32) -> Self {
+        Self::from_ranges_phased(vec![(start, end, 0, Phase::Even)])
+    }
+
     /// Build a PHASE-AWARE map (FMTS): each range carries which unit-parity its key
     /// opens ([`Phase::Even`]/[`Phase::Odd`] for a forensic segment, [`Phase::All`]
     /// for base/CPS). Ranges are sorted; an LBA in no range is passed through.
