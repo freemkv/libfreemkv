@@ -555,7 +555,7 @@ pub(crate) fn parse_vmg_with(
         .ok_or(Error::IfoParse)?;
 
     // The whole file was read, so a TT_SRPT past its end does not exist.
-    if tt_srpt_offset + 8 > vmg_data.len() {
+    if tt_srpt_offset + TT_SRPT_HEADER_LEN > vmg_data.len() {
         return Err(Error::IfoParse);
     }
 
