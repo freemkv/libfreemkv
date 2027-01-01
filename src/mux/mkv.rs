@@ -922,7 +922,7 @@ struct ChannelFixup {
     /// Absolute file offset of the 1-byte Channels value in the Tracks element.
     value_offset: u64,
     /// Channel count the IFO or playlist declared; 0 when unknown and the Matroska default
-    /// of 1 was written as a placeholder (DTS and TrueHD).
+    /// of 1 was written as a placeholder (AC-3, MP2, DTS and TrueHD).
     claimed: u8,
     /// Channel count currently written at `value_offset`.
     written: u8,
@@ -1186,8 +1186,9 @@ const MIN_BLOCK_REL: i64 = i16::MIN as i64;
 // wrap keeps every value positive; it is removed again from the DTS returned.
 const VFW_DTS_BIAS_90K: i64 = 1 << 33;
 
-// Start-up hold cap for a VfW deriver's window, as the M2TS and mpg sinks use (design
-// §2.3 "1 s of IR timeline or 64 MiB"); past it the window resolves over what it holds.
+// Start-up hold caps, as the M2TS and mpg sinks use (design §2.3 "1 s of IR timeline or
+// 64 MiB"): past them a VfW window resolves over what it holds. The byte and frame caps
+// also bound the blocks held ahead of the first keyframe.
 const DTS_HOLD_CAP_NS: i64 = 1_000_000_000;
 const DTS_HOLD_CAP_BYTES: usize = 64 * 1024 * 1024;
 // Frames, too: each costs more memory than its payload, and a flood of tiny ones can share
@@ -1247,7 +1248,8 @@ struct BlockRef<'a> {
     discard_padding_ns: i64,
 }
 
-/// A kept frame held while a VfW deriver's start-up window is open.
+/// A kept frame held back: while a VfW deriver's start-up window is open, or ahead of the first
+/// keyframe.
 struct HeldBlock {
     track_idx: usize,
     /// PTS on the continuous timeline (ns).

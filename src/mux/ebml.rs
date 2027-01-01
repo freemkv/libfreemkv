@@ -476,10 +476,13 @@ pub const SEEK: u32 = 0x4DBB;
 /// reserved-but-unused region (e.g. the CUES SeekHead entry when no Cues element
 /// is written) so it carries no meaning to a parser.
 pub const VOID: u32 = 0xEC;
-/// CRC-32 (RFC 8794 11.3.1), and Position, PrevSize and Attachments (RFC 9559).
+/// CRC-32 (RFC 8794 11.3.1).
 pub const CRC_32: u32 = 0xBF;
+/// Position (RFC 9559).
 pub const POSITION: u32 = 0xA7;
+/// PrevSize (RFC 9559).
 pub const PREV_SIZE: u32 = 0xAB;
+/// Attachments (RFC 9559).
 pub const ATTACHMENTS: u32 = 0x1941_A469;
 
 pub const SEEK_ID: u32 = 0x53AB;
