@@ -720,8 +720,8 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// Per-track: whether the track declared an `mvcC` BlockAdditionMapping (its
     /// `mvc_params` was set at activation). A `BlockAdditional` with BlockAddID=2
     /// is only conforming when the track carries the matching mapping, so
-    /// `write_frame`'s additional is dropped for a track without it (e.g. the
-    /// dependent view's parameter sets were never captured before activation).
+    /// `write_frame_at_with_padding`'s additional is dropped for a track without it (e.g.
+    /// the dependent view's parameter sets were never captured before activation).
     track_has_mvc_mapping: Vec<bool>,
     /// Cross-clip timeline-continuity corrector (clip-boundary PTS rebasing).
     continuity: TimelineContinuity,
@@ -729,9 +729,9 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// Cues were dropped to bound memory; said once.
     cues_thinned: bool,
     frame_count: u64,
-    /// Frames handed to `write_frame` that were dropped because no cluster was open yet (opens
-    /// only on a keyframe from the primary video track). `finish()` fails on `frame_count == 0`
-    /// and logs this count; a PARTIAL drop is only logged.
+    /// Frames handed to `write_frame_at_with_padding` that were dropped because no cluster was
+    /// open yet (opens only on a keyframe from the primary video track). `finish()` fails on
+    /// `frame_count == 0` and logs this count; a PARTIAL drop is only logged.
     dropped_pre_cluster: u64,
     /// Audio and subtitles from between a clip's IN and its first usable keyframe, held until
     /// that keyframe opens a cluster.
@@ -2670,8 +2670,8 @@ impl<W: Write + Seek> MkvMuxer<W> {
     ///
     /// A cluster only opens on a keyframe from the PRIMARY VIDEO TRACK, not necessarily index 0
     /// (see `cluster_driver`). The caller must deliver a keyframe on that track
-    /// before/alongside other-track data, or every `write_frame` is dropped; `finish`
-    /// then returns `Error::MkvInvalid` rather than emit a structurally valid but empty MKV.
+    /// before/alongside other-track data, or every `write_frame_at_with_padding` is dropped;
+    /// `finish` then returns `Error::MkvInvalid` rather than emit a valid but empty MKV.
     pub(crate) fn finish(mut self) -> io::Result<()> {
         // End of input resolves a VfW start-up window still open (a title of one
         // picture); its held frames go out before anything is finalized.
