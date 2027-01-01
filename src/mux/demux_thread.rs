@@ -11,9 +11,9 @@
 use crossbeam_channel::{Receiver, Sender, bounded};
 use std::thread::JoinHandle;
 
-/// Output channel depth. Two batches in flight keeps the consumer
-/// (codec parser) busy without piling up demuxed bytes if it stalls.
-const DEMUX_CHANNEL_DEPTH: usize = 2;
+/// Output channel depth: one batch waits while the consumer (codec parser) works on another
+/// and the demuxer on a third.
+const DEMUX_CHANNEL_DEPTH: usize = 1;
 
 /// One demuxed batch flowing from the demux thread to the consumer.
 pub enum DemuxBatch {

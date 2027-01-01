@@ -8,11 +8,8 @@ use crate::error::{Error, Result};
 use crate::halt::Halt;
 use crate::io::WritebackFile;
 use std::fs::File;
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-
-// Below write_image's 3 MiB batch, so a batch goes straight through; small writes still collect.
-const ISO_BUFFER: usize = 1024 * 1024;
 
 /// The platform's null device: the path a whole-disc copy to `null://` writes to, so the
 /// copy runs (and its mapfile records the read) with nothing kept. `/dev/null` on Unix,
@@ -50,10 +47,10 @@ pub trait BlockSink: Send {
     fn finish(self: Box<Self>, how: Finish) -> Result<u64>;
 }
 
-/// A sector-exact image file. Sequential writes stream through a buffer; a write at another
-/// sector seeks there first.
+/// A sector-exact image file, written unbuffered: a whole-disc copy hands over whole batches.
+/// A write at another sector than the next seeks there first.
 pub struct IsoSink {
-    out: BufWriter<WritebackFile>,
+    out: WritebackFile,
     path: PathBuf,
     // The sector the file position is at; `None` after a failed write.
     at: Option<u64>,
@@ -65,9 +62,8 @@ pub struct IsoSink {
 impl IsoSink {
     /// Create (truncate) the image at `path`.
     pub fn create(path: &Path) -> Result<IsoSink> {
-        let file = WritebackFile::create(path).map_err(Error::from)?;
         Ok(IsoSink {
-            out: BufWriter::with_capacity(ISO_BUFFER, file),
+            out: WritebackFile::create(path).map_err(Error::from)?,
             path: path.to_path_buf(),
             at: Some(0),
             written: 0,
@@ -77,12 +73,12 @@ impl IsoSink {
 
     /// The Stop token its writes and final flush observe.
     pub(crate) fn set_halt(&mut self, halt: &Halt) {
-        self.out.get_mut().set_halt(halt.clone());
+        self.out.set_halt(halt.clone());
     }
 
     // Another handle to the image, to identify it after the sink is gone.
     pub(crate) fn handle(&self) -> Option<File> {
-        self.out.get_ref().try_clone_file().ok()
+        self.out.try_clone_file().ok()
     }
 
     #[cfg(test)]
@@ -105,16 +101,11 @@ impl BlockSink for IsoSink {
         Ok(())
     }
 
-    fn finish(self: Box<Self>, how: Finish) -> Result<u64> {
-        // `into_inner` (not `flush`) also surfaces buffered-write errors.
-        let mut file = self
-            .out
-            .into_inner()
-            .map_err(|e| Error::from(e.into_error()))?;
+    fn finish(mut self: Box<Self>, how: Finish) -> Result<u64> {
         if how == Finish::Complete {
-            // flush() only pushes bytes into the kernel: a crash or yanked volume could
+            // A write only reaches the kernel: a crash or yanked volume could
             // leave a truncated file reported as complete.
-            file.sync_all().map_err(Error::from)?;
+            self.out.sync_all().map_err(Error::from)?;
             // The file was just created: its directory entry needs its own fsync.
             let dir = match self.path.parent() {
                 Some(dir) if !dir.as_os_str().is_empty() => dir,

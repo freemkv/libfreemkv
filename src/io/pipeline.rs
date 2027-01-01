@@ -597,9 +597,16 @@ impl<I: Send + 'static, R: Send + 'static> Pipeline<I, R> {
     /// disconnected or failed, the halt fired, or the deadline elapsed. NOT a `foo_with_X`
     /// variant of [`Pipeline::send`] despite the name.
     pub fn send_with_halt(&self, item: I, halt: &Halt, deadline: Duration) -> Result<(), I> {
+        let mut pending = item;
+        // Room in the queue, as for most frames: no clock is read.
+        if !self.consumer_failed() && !halt.is_cancelled() {
+            pending = match self.tx.try_send(pending) {
+                Ok(()) => return Ok(()),
+                Err(e) => e.into_inner(),
+            };
+        }
         // `None` = a deadline past `Instant`'s range (e.g. `Duration::MAX`): unbounded.
         let end = Instant::now().checked_add(deadline);
-        let mut pending = item;
         loop {
             // The consumer's `apply` failed fatally: hand the item back now, or the
             // producer reads a whole title before `finish()` reports frame one's failure.

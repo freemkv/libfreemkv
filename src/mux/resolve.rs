@@ -15,15 +15,16 @@ use crate::sector::stage::Stage;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// I/O buffer size for file streams.
+/// I/O buffer size for file streams. Large, because the system spends less on a few large writes
+/// than on many small ones.
 pub(crate) const IO_BUF_SIZE: usize = 4 * 1024 * 1024;
 
-/// File-backed ISO mux read size: 3 MiB, a whole number of 6144-byte AACS units.
-/// The pipeline holds several batches at once (prefetch pool, demux channel), so
-/// 16 MiB batches pinned about 64 MiB per mux; a sequential file read gets OS
-/// readahead and gains nothing from the larger batch.
+/// File-backed ISO mux read size: 1 MiB, a whole number of 6144-byte AACS units.
+/// The pipeline holds several batches at once (prefetch pool, demux channel), so each
+/// MiB here is about 8 per mux; a sequential file read gets OS readahead and gains
+/// nothing from a larger batch.
 /// Image remux uses the same reader pipeline and should use this value too.
-pub const ISO_MUX_BATCH_SECTORS: u16 = 1536;
+pub const ISO_MUX_BATCH_SECTORS: u16 = 510;
 
 /// Parsed stream URL.
 #[derive(Debug, Clone)]

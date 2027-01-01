@@ -220,22 +220,24 @@ pub(crate) fn attack_crib(sector: &[u8]) -> Option<[u8; 10]> {
     if sector.len() < SECTOR_BYTES || sector[FLAG_BYTE] & 0x30 == 0 {
         return None;
     }
+    let clear = &sector[..ENCRYPTED_START];
     let mut best_plen: usize = 0;
     let mut best_p: usize = 0;
 
     // For all cycle lengths from 2 to 0x2F.
     for i in 2usize..0x30 {
         // Count bytes that repeat with cycle length i, scanning backward from
-        // 0x7F. `sec[0x7F - (j % i)] == sec[0x7F - j]`.
-        let mut j = i + 1;
+        // 0x7F. `sec[0x7F - (j % i)] == sec[0x7F - j]`; `k` is `j % i`.
+        let (mut j, mut k) = (i + 1, 1);
         while j < ENCRYPTED_START
-            && sector[ENCRYPTED_START - 1 - (j % i)] == sector[ENCRYPTED_START - 1 - j]
+            && clear[ENCRYPTED_START - 1 - k] == clear[ENCRYPTED_START - 1 - j]
         {
             if j > best_plen {
                 best_plen = j;
                 best_p = i;
             }
             j += 1;
+            k = if k + 1 == i { 0 } else { k + 1 };
         }
     }
 
