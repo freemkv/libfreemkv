@@ -224,8 +224,13 @@ impl Ac3Parser {
         pts
     }
 
-    fn close(&mut self, acc: &PesBuf, au: &PendingAu, out: &mut Vec<Frame>) {
-        if au.drop_reason.is_none() {
+    // `behind`: bytes no unit owns follow this one.
+    fn close(&mut self, acc: &PesBuf, au: &PendingAu, behind: bool, out: &mut Vec<Frame>) {
+        // A unit cut short by lost bytes does not replace the measure.
+        let short = behind && self.last_good.is_some_and(|g| au.exts < g.exts);
+        if short {
+            tracing::debug!(target: "mux", pts_ns = au.pts_ns, "ac3: an access unit lost its extension substreams");
+        } else if au.drop_reason.is_none() {
             self.last_good = Some(GoodUnit::of(au));
         }
         close_access_unit(&mut self.tally, acc, au, out);
@@ -345,8 +350,14 @@ impl Ac3Parser {
                 .is_some_and(|d| d.is_empty() || d.starts_with(&[0x0B, 0x77]));
             let extends =
                 says_extends && (!failed || self.expects_extension(pending.as_ref(), lands));
+            // An open unit with fewer substreams than the last good one has lost some: no measure.
             let good = match &pending {
-                Some(au) if au.drop_reason.is_none() => Some(GoodUnit::of(au)),
+                Some(au)
+                    if au.drop_reason.is_none()
+                        && self.last_good.is_none_or(|g| au.exts >= g.exts) =>
+                {
+                    Some(GoodUnit::of(au))
+                }
                 _ => self.last_good,
             };
             let dur_ns = match good {
@@ -370,7 +381,7 @@ impl Ac3Parser {
                 // it, so that one is not held and this unit keeps the timestamp it was given.
                 ext_ahead = extends;
                 if !extends && let Some(au) = pending.take() {
-                    self.close(acc, &au, &mut frames);
+                    self.close(acc, &au, start > au.end, &mut frames);
                 }
                 break;
             }
@@ -403,7 +414,7 @@ impl Ac3Parser {
                 }
             } else {
                 if let Some(au) = pending.take() {
-                    self.close(acc, &au, &mut frames);
+                    self.close(acc, &au, start > au.end, &mut frames);
                 }
                 if reason.is_none() {
                     self.head = Some(head_key(remaining));
@@ -444,7 +455,7 @@ impl Ac3Parser {
                     exts: au.exts,
                 });
             } else {
-                self.close(acc, &au, &mut frames);
+                self.close(acc, &au, at_eos || data.len() > au.end, &mut frames);
             }
         }
 
