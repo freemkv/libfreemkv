@@ -290,6 +290,8 @@ impl AudioFrames {
         let mut twin_budget = 4 * self.buf.len() + 64 * 1024;
         // Bytes that may be walked to place locks, for the same reason.
         let mut walk_budget = 64 * self.buf.len() + 64 * 1024;
+        // Bytes that may be searched for a frame inside a doubtful length, for the same reason.
+        let mut length_budget = 4 * self.buf.len() + 64 * 1024;
         while self.buf.len() - consumed >= min_header {
             let data = &self.buf.as_slice()[consumed..];
             let sync = data[0] == 0xff && data[1] & self.sync.mask == self.sync.mask;
@@ -302,7 +304,7 @@ impl AudioFrames {
             }
             let data = &self.buf.as_slice()[consumed..];
             let chained = chained && !twin;
-            if chained && self.false_length(data, min_header, eos) {
+            if chained && self.false_length(data, min_header, eos, &mut length_budget) {
                 self.skip_byte(consumed, sync);
                 consumed += 1;
                 continue;
@@ -483,7 +485,7 @@ impl AudioFrames {
     // Outside a run: the header's length is false if a frame of the stream that would lock
     // starts inside it. Looked for only in doubt: no sync where the frame ends, or, with no
     // more data coming, an end past the data.
-    fn false_length(&self, data: &[u8], min_header: usize, eos: bool) -> bool {
+    fn false_length(&self, data: &[u8], min_header: usize, eos: bool, budget: &mut usize) -> bool {
         if self.resync.is_some() || self.unlocked {
             return false;
         }
@@ -504,21 +506,44 @@ impl AudioFrames {
             data
         };
         let key = (self.sync.fixed)(head);
+        let span = n.min(data.len());
+        // Out of budget: not searched, so the header stands.
+        let Some(left) = budget.checked_sub(span) else {
+            return false;
+        };
+        *budget = left;
         #[cfg(test)]
-        LENGTH_BYTES.with(|c| c.set(c.get() + n.min(data.len())));
+        LENGTH_BYTES.with(|c| c.set(c.get() + span));
         let ours = |i: usize| {
             data.get(i..)
                 .filter(|d| d.len() >= 4 && d[0] == 0xff && (self.sync.fixed)(d) == key)
                 .and_then(self.sync.frame_len)
         };
-        (1..n.min(data.len())).any(|i| {
-            ours(i).is_some_and(|m| {
-                ours(i + m).is_some()
-                    || (eos
-                        && data.len() < i + m + min_header
-                        && self.locks(&data[i..], min_header, true) == Some(true))
-            })
-        })
+        for i in 1..span {
+            let d = &data[i..];
+            if d.len() < 4 || d[0] != 0xff || (self.sync.fixed)(d) != key {
+                continue;
+            }
+            // Free format (see `coterminal`): sized by a search, here and up to four times
+            // behind it.
+            if !self.sync.unframed && d[2] >> 4 == 0 {
+                let Some(left) = budget.checked_sub(5 * d.len().min(MAX_FREE_SEARCH)) else {
+                    return false;
+                };
+                *budget = left;
+            }
+            let Some(m) = (self.sync.frame_len)(d) else {
+                continue;
+            };
+            if ours(i + m).is_some()
+                || (eos
+                    && data.len() < i + m + min_header
+                    && self.locks(d, min_header, true) == Some(true))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn matches_last(&self, data: &[u8]) -> bool {
