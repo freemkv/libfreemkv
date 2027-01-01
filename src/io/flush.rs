@@ -737,10 +737,12 @@ mod platform {
     }
 }
 
-// The text `parse_mountstats` reads.
+// The text `parse_mountstats` reads. Any mount may hold non-UTF-8 bytes; the file's own path is
+// converted the same way, so the two still match.
 #[cfg(any(target_os = "linux", test))]
 fn mountstats_text(path: &std::path::Path) -> Option<String> {
-    std::fs::read_to_string(path).ok()
+    let raw = std::fs::read(path).ok()?;
+    Some(String::from_utf8_lossy(&raw).into_owned())
 }
 
 // The NFS client's write counter for the NFS mount holding `path` (longest mount point
@@ -782,7 +784,7 @@ pub(crate) fn parse_mountstats(text: &str, path: &str) -> Option<u64> {
 }
 
 // For a `device` line's remainder: the mount point's length if it is an NFS mount holding
-// `path`. Mount points escape a space as `\040`.
+// `path`. Mount points escape space, tab, newline and backslash in octal.
 #[cfg(any(target_os = "linux", test))]
 fn nfs_block(rest: &str, path: &str) -> Option<usize> {
     let (_, after) = rest.split_once(" mounted on ")?;
@@ -790,7 +792,11 @@ fn nfs_block(rest: &str, path: &str) -> Option<usize> {
     if !fstype.starts_with("nfs") {
         return None;
     }
-    let mnt = mnt.replace("\\040", " ");
+    let mnt = mnt
+        .replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\");
     let under = path == mnt
         || mnt == "/"
         || path
