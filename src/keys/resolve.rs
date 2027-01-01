@@ -690,7 +690,8 @@ fn resolve_one_unit(
     run: &mut Run,
 ) -> Result<Option<Inner>> {
     let (layout, clip) = scope_layout(ev);
-    let segments = layout_segments(layout);
+    // The disc's segments, in scope or not: the main title sampled may hold the clip.
+    let segments = layout_segments(ev.fmts.as_ref());
     let samples = sampler.main_samples(ev.main.as_ref(), MIN_SAMPLE_UNITS, &segments, run.halt)?;
     if samples.is_empty() {
         return Ok(None);
@@ -833,7 +834,8 @@ fn resolve_per_unit(
     n_decl: usize,
 ) -> Result<Option<Inner>> {
     let (layout, clip) = scope_layout(ev);
-    let segments = layout_segments(layout);
+    // The disc's segments, in scope or not: the main title sampled may hold the clip.
+    let segments = layout_segments(ev.fmts.as_ref());
     let mut room = MAX_SAMPLED_BYTES;
     let mut ps: Vec<Probed> = Vec::with_capacity(ev.pieces.len());
     for piece in &ev.pieces {
@@ -1760,7 +1762,7 @@ fn resolve_forensic(
         }
         super::fmts::Anchor::Pending => {
             let why = if layout.segments.iter().any(|s| s.index == 1) {
-                "every index-1 anchor read faulted"
+                "no index-1 anchor batch read as ciphertext"
             } else {
                 "the segment table has no addressable index-1 segment"
             };

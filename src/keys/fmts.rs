@@ -1,6 +1,7 @@
 //! FMTS (AACS 2.1) forensic keys up front (KU §5). No public spec: the `IndividualSegment.tbl`
 //! / `.fmts` model and the index-1 anchor contract are evidence (KS-25, KS-26).
 
+use super::evidence::holds_ciphertext;
 use crate::aacs::content::ALIGNED_UNIT_LEN;
 use crate::aacs::segment::{Segment, clip_byte_to_lba, parse_individual_segments};
 use crate::consts::SECTOR_BYTES_U64;
@@ -97,7 +98,8 @@ fn segment_range(clip: &[Extent], seg: &Segment) -> Option<(u32, u32)> {
 pub(crate) enum Anchor {
     /// The source's complete ordered forensic set (element i = index i + 1).
     Keys(Vec<[u8; 16]>),
-    /// No anchor batch was read: every index-1 read faulted, or no index-1 segment is addressable.
+    /// No anchor batch could be asked with: every index-1 read faulted or held no ciphertext,
+    /// or no index-1 segment is addressable.
     Pending,
     /// Anchors were read and asked with, and no source had the set; the first source
     /// failure, if any.
@@ -135,7 +137,7 @@ pub(crate) fn segments_clear(
     for seg in layout.segments.iter().take(MAX_ANCHOR_ATTEMPTS) {
         halt.check()?;
         match read_unit(reader, &layout.clip, seg, 0)? {
-            Some(u) if !crate::aacs::content::aacs_unit_encrypted(&u, format) => {}
+            Some(u) if !holds_ciphertext(&u, format) => {}
             _ => return Ok(false),
         }
     }
@@ -172,7 +174,9 @@ pub(crate) fn anchor(
                     None => break,
                 }
             }
-            if batch.len() < BATCH_UNITS {
+            // A batch with no ciphertext (a hole an image copy filled) is no anchor.
+            let sound = |u: &Vec<u8>| holds_ciphertext(u, ContentFormat::BdTs);
+            if batch.len() < BATCH_UNITS || !batch.iter().any(sound) {
                 continue;
             }
             asked[phase] += 1;
@@ -195,8 +199,8 @@ pub(crate) fn anchor(
 }
 
 /// Each index's decrypt phase under its key (KU §5.1, §5.3). `Ok(None)`: an index whose
-/// units read but decrypted clean in neither parity (a wrong key). An index whose every
-/// probe faulted is `Phase::Verify`.
+/// units read but decrypted clean in neither parity (a wrong key). An index with no unit to
+/// try is `Phase::Verify`.
 pub(crate) fn phases(
     reader: &mut dyn SectorSource,
     layout: &Layout,
@@ -267,12 +271,11 @@ fn resolve_tie_phase(even_clean: usize, odd_clean: usize) -> Option<Phase> {
 pub(crate) enum IndexProbe {
     /// A parity decrypted clean under this index's key (or a padding tie) → its phase.
     Phase(crate::decrypt::Phase),
-    /// At least one unit was READ and decrypt-attempted, yet NEITHER parity came up
+    /// At least one unit was decrypt-attempted, yet NEITHER parity came up
     /// clean under this index's key on any same-index segment → genuine wrong key.
     WrongKey,
-    /// EVERY probe read of every same-index segment faulted (`read` returned `None`
-    /// for all attempts) → zero decrypt evidence. A recoverable read fault, NOT a
-    /// wrong key: there is no data to conclude the key is bad.
+    /// No unit of any same-index segment was decrypt-attempted: every read faulted,
+    /// or what read held no ciphertext (a filled hole). Zero evidence, NOT a wrong key.
     ReadFault,
 }
 
@@ -287,20 +290,20 @@ pub(crate) fn probe_index_phase(
     key: &[u8; 16],
     mut read: impl FnMut(&crate::aacs::segment::Segment, usize) -> Option<Vec<u8>>,
 ) -> IndexProbe {
-    use crate::aacs::content::{aacs_unit_encrypted, decrypt_unit, is_clean};
-    let mut any_read = false;
+    use crate::aacs::content::{decrypt_unit, is_clean};
+    let mut any_tried = false;
     for seg in segments
         .iter()
         .filter(|s| s.index == tag)
         .take(max_segments)
     {
         let (mut even, mut odd) = (0usize, 0usize);
-        let mut seg_read = false;
+        let mut seg_tried = false;
         for p in 0..batch_units {
             for (phase_off, counter) in [(0usize, &mut even), (1usize, &mut odd)] {
                 if let Some(mut c) = read(seg, p * 2 + phase_off) {
-                    seg_read = true;
-                    if aacs_unit_encrypted(&c, format) {
+                    if holds_ciphertext(&c, format) {
+                        seg_tried = true;
                         decrypt_unit(&mut c, key);
                         if is_clean(&c, format) {
                             *counter += 1;
@@ -309,10 +312,10 @@ pub(crate) fn probe_index_phase(
                 }
             }
         }
-        if !seg_read {
-            continue; // every read of this segment faulted — try the next same-index one
+        if !seg_tried {
+            continue; // no unit of this segment was tried: try the next same-index one
         }
-        any_read = true;
+        any_tried = true;
         // A clean parity or padding tie (even == odd > 0) resolves the phase;
         // even == odd == 0 is this segment's wrong-key signature, but a
         // different same-index segment could still anchor, so keep trying.
@@ -320,7 +323,7 @@ pub(crate) fn probe_index_phase(
             return IndexProbe::Phase(phase);
         }
     }
-    if any_read {
+    if any_tried {
         IndexProbe::WrongKey
     } else {
         IndexProbe::ReadFault
