@@ -667,40 +667,25 @@ fn identify_master_enums_in(
     // Second pass: match each fingerprint against the candidate pool.
     let mut out = Vec::new();
     for fp in FINGERPRINTS {
-        let mut best: Option<(String, Vec<String>)> = None;
-        for (name, ldcs) in &candidates {
-            if !fp_matches(fp, ldcs) {
-                continue;
-            }
-            let count = ldcs.len();
-            // Prefer exact-count match; otherwise first hit wins.
-            match &best {
-                None => best = Some((name.clone(), ldcs.clone())),
-                Some((_, prev)) => {
-                    if count == fp.expected_count && prev.len() != fp.expected_count {
-                        best = Some((name.clone(), ldcs.clone()));
-                    }
-                }
-            }
-        }
-        if let Some((class_name, values)) = best {
-            out.push((fp.label, class_name, values));
-        }
+        // Prefer an exact-count match; otherwise (and on a tie) the first hit wins.
+        let fits = candidates.iter().filter(|(_, ldcs)| fp_matches(fp, ldcs));
+        let Some((class_name, values)) =
+            fits.min_by_key(|(_, ldcs)| ldcs.len() != fp.expected_count)
+        else {
+            continue;
+        };
+        let (fields, aliases) = fields_by_class.remove(class_name).unwrap_or_default();
+        out.push((
+            fp.label,
+            MasterEnum {
+                class_name: class_name.clone(),
+                values: values.clone(),
+                fields,
+                aliases,
+            },
+        ));
     }
-    out.into_iter()
-        .map(|(label, class_name, values)| {
-            let (fields, aliases) = fields_by_class.remove(&class_name).unwrap_or_default();
-            (
-                label,
-                MasterEnum {
-                    class_name,
-                    values,
-                    fields,
-                    aliases,
-                },
-            )
-        })
-        .collect()
+    out
 }
 
 // The constants' field names by ordinal, and the aliases: see `MasterEnum`.
@@ -711,16 +696,12 @@ type EnumFields = (Vec<String>, Vec<(String, u16)>);
 fn clinit_enum_fields(class: &super::class_reader::ClassFile) -> EnumFields {
     let (mut names, mut aliases) = EnumFields::default();
     let mut out_bytes = 0usize;
-    let Some(self_name) = class.this_class_name() else {
+    let self_name = class.this_class_name();
+    let self_name = self_name.filter(|name| name.len() <= MAX_NAME_BYTES);
+    let Some((self_name, code)) = self_name.zip(clinit(class)) else {
         return EnumFields::default();
     };
-    if self_name.len() > MAX_NAME_BYTES {
-        return EnumFields::default();
-    }
     let self_descriptor = format!("L{self_name};");
-    let Some(code) = clinit(class) else {
-        return EnumFields::default();
-    };
     let mut ordinals: HashMap<&str, u16> = HashMap::new();
     // The constant the instruction just before pushed.
     let mut pushed: Option<u16> = None;
@@ -837,12 +818,7 @@ fn fp_matches(fp: &Fingerprint, ldcs: &[String]) -> bool {
 /// exactly. Case-sensitive (enum names are stable strings, not free
 /// text).
 fn ldcs_match_prefix(ldcs: &[String], prefix: &[&str]) -> bool {
-    if ldcs.len() < prefix.len() {
-        return false;
-    }
-    ldcs.iter()
-        .zip(prefix.iter())
-        .all(|(got, want)| got == want)
+    ldcs.len() >= prefix.len() && ldcs.iter().zip(prefix).all(|(got, want)| got == want)
 }
 
 // ── Phase C: find the binding class ─────────────────────────────────────────
@@ -1021,24 +997,15 @@ fn lists(
 /// owning class is in `master_enum_classes`. Used by Phase C to find
 /// the binding class.
 fn count_master_enum_getstatic(class: &ClassFile, master_enum_classes: &HashSet<&str>) -> usize {
-    let mut count = 0usize;
     let Some(code) = clinit(class) else {
-        return count;
+        return 0;
     };
-    for insn in code.instructions() {
-        if insn.opcode != GETSTATIC {
-            continue;
-        }
-        let Some(member) = member(&class.constant_pool, &insn) else {
-            continue;
-        };
-        if member.class_name.len() <= MAX_NAME_BYTES
-            && master_enum_classes.contains(member.class_name)
-        {
-            count += 1;
-        }
-    }
-    count
+    code.instructions()
+        .filter(|insn| insn.opcode == GETSTATIC)
+        .filter_map(|insn| member(&class.constant_pool, &insn))
+        .filter(|m| m.class_name.len() <= MAX_NAME_BYTES)
+        .filter(|m| master_enum_classes.contains(m.class_name))
+        .count()
 }
 
 // ── Phase D: bytecode-level decoder for the binding class ───────────────────
@@ -1716,36 +1683,27 @@ impl<'a> BindingDecoder<'a> {
 // Counts argument values in a JVMS descriptor like `(IILjava/lang/String;LFoo;)V`.
 // One per field descriptor: a long/double arg is one (two-word) `StackVal::Wide`.
 fn parse_method_arg_count(descriptor: &str) -> usize {
-    let bytes = descriptor.as_bytes();
-    let mut i = 1; // skip leading '('
+    // Skip the leading '('.
+    let mut types = descriptor.as_bytes().get(1..).unwrap_or_default();
     let mut count = 0;
-    while i < bytes.len() && bytes[i] != b')' {
-        match bytes[i] {
-            b'[' => {
-                // array — consume the '[' and continue (the element
-                // descriptor follows).
-                i += 1;
-                continue;
-            }
-            b'L' => {
-                // reference type — skip to ';'.
-                while i < bytes.len() && bytes[i] != b';' {
-                    i += 1;
-                }
-                i += 1; // skip the ';'
+    loop {
+        match types {
+            // An array: its element descriptor follows and is what counts.
+            [b'[', rest @ ..] => types = rest,
+            // A reference type ends at its ';'.
+            [b'L', rest @ ..] => {
+                let end = rest.iter().position(|&b| b == b';');
+                types = &rest[end.map_or(rest.len(), |at| at + 1)..];
                 count += 1;
             }
-            b'B' | b'C' | b'D' | b'F' | b'I' | b'J' | b'S' | b'Z' => {
-                i += 1;
+            [b'B' | b'C' | b'D' | b'F' | b'I' | b'J' | b'S' | b'Z', ..] => {
+                types = &types[1..];
                 count += 1;
             }
-            _ => {
-                // Malformed — best-effort, stop.
-                break;
-            }
+            // The ')' or the end; a malformed descriptor counts up to its fault.
+            _ => return count,
         }
     }
-    count
 }
 
 // ── Master enum lookup table ────────────────────────────────────────────────
@@ -2394,14 +2352,10 @@ fn coding_type_to_codec_hint(field: &str) -> &str {
 // 3=Trivia, 4=Descriptive, 5=Score, 6=NoForced, 7=NoForcedDescriptive.
 fn deluxe_purpose_to_label(ordinal: u16) -> LabelPurpose {
     match ordinal {
-        0 => LabelPurpose::Normal,
         1 => LabelPurpose::Commentary,
-        2 => LabelPurpose::Normal, // PiP — picture in picture, treated as Normal
-        3 => LabelPurpose::Normal, // Trivia — bonus, treated as Normal
-        4 => LabelPurpose::Descriptive,
+        4 | 7 => LabelPurpose::Descriptive,
         5 => LabelPurpose::Score,
-        6 => LabelPurpose::Normal, // NoForced — semantic unclear; treat as Normal
-        7 => LabelPurpose::Descriptive, // NoForcedDescriptive
+        // PiP and Trivia are bonus streams, and what NoForced means is unclear: all Normal.
         _ => LabelPurpose::Normal,
     }
 }
