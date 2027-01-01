@@ -9,8 +9,8 @@
 //! the map so synthesized and mapped numbers never collide. See
 //! [`assign_stream_numbers`].
 //!
-//! A file that is there but cannot be read or maps nothing is a lost map: only labels the
-//! language check can verify are kept, at Medium.
+//! A file that is there but cannot be read, or whose entries map no stream of a type, is a lost
+//! map for that type: only its labels the language check can verify are kept, at Medium.
 
 use super::{LabelPurpose, LabelQualifier, ParseResult, StreamLabel, StreamLabelType, xml};
 use crate::sector::SectorSource;
@@ -43,15 +43,19 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
 
     // Stream number mapping from playbackconfig.xml
     let mut stream_map = NumberMap::default();
-    let mapped = match super::read_jar_file(reader, udf, "playbackconfig.xml") {
+    // Per type (audio, subtitle): its numbers are lost, so file order is a guess.
+    let lost = match super::read_jar_file(reader, udf, "playbackconfig.xml") {
         Some(pc_data) => {
-            parse_playback_config(&String::from_utf8_lossy(&pc_data), &mut stream_map);
-            stream_map.iter().any(|m| !m.is_empty())
+            let pc = String::from_utf8_lossy(&pc_data);
+            parse_playback_config(&pc, &mut stream_map);
+            lost_maps(&pc, &stream_infos, &stream_map)
         }
-        None => !super::jar_file_exists(udf, "playbackconfig.xml"),
+        None => [super::jar_file_exists(udf, "playbackconfig.xml"); 2],
     };
-    if !mapped {
+    if lost[0] || lost[1] {
         tracing::warn!(
+            audio = lost[0],
+            subtitle = lost[1],
             "criterion: playbackconfig.xml cannot be read or maps no stream; streams numbered in file order"
         );
     }
@@ -78,7 +82,7 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
 
     // Numbers are guesses now: the language check can catch a swap only between languages, and
     // only when every stream of the type states one.
-    if !mapped {
+    if lost[0] || lost[1] {
         let key = |l: &StreamLabel| {
             let code = super::stated(&l.language);
             let code = super::iso639_b_to_t(code).unwrap_or(code);
@@ -90,7 +94,9 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
             *seen.entry(key(l)).or_default() += 1;
         }
         labels.retain(|l| {
-            !seen.contains_key(&(l.stream_type, String::new())) && seen.get(&key(l)) == Some(&1)
+            !lost[usize::from(super::type_tag(l.stream_type))]
+                || (!seen.contains_key(&(l.stream_type, String::new()))
+                    && seen.get(&key(l)) == Some(&1))
         });
     }
 
@@ -98,11 +104,29 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
         return None;
     }
     // High: streamproperties.xml is fully structured. Medium: its number map was lost.
-    Some(if mapped {
-        ParseResult::high(labels)
-    } else {
+    Some(if lost[0] || lost[1] {
         ParseResult::medium(labels)
+    } else {
+        ParseResult::high(labels)
     })
+}
+
+// Which types have streams but lost their numbers: the map names none of them, and the file
+// lists the type or maps nothing at all. A type it just does not list is numbered in file order.
+fn lost_maps(pc: &str, infos: &[StreamInfo], map: &NumberMap) -> [bool; 2] {
+    let (mut listed, mut mapped) = ([false; 2], [false; 2]);
+    for info in infos {
+        let t = usize::from(super::type_tag(info.stream_type));
+        listed[t] = true;
+        mapped[t] |= map[t].contains_key(&info.id);
+    }
+    let pc = super::AsciiFolded(pc);
+    // An element of that name, with or without a namespace prefix.
+    let named = [
+        pc.contains("<audiostreams") || pc.contains(":audiostreams"),
+        pc.contains("<subtitlesstreams") || pc.contains(":subtitlesstreams"),
+    ];
+    [0, 1].map(|t: usize| listed[t] && !mapped[t] && (named[t] || !(mapped[0] || mapped[1])))
 }
 
 // Assign a 1-based stream number per StreamInfo. Map-assigned numbers win; unmapped streams get
