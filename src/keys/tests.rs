@@ -4337,3 +4337,14 @@ fn a_stop_ends_the_piece_merge() {
     let got = super::evidence::pieces(&fx.disc, &files, &[0], true, Some(&halt));
     assert!(matches!(got, Err(crate::error::Error::Halted)), "{got:?}");
 }
+
+// A live drive states no size; the key evidence takes the disc's to find a backup anchor.
+#[test]
+fn key_evidence_mounts_by_a_backup_anchor() {
+    use crate::udf::fixture::{FaultyDisc, bad_sector};
+    let fx = two_units();
+    let mut reader = FaultyDisc::new(fx.source(), &[256], bad_sector, 0);
+    let ctx = crate::ctx::Ctx::new(Halt::new());
+    let got = KeyEvidence::from_disc(&fx.disc, &mut reader, KeyScope::WholeDisc, &ctx);
+    assert!(got.is_ok(), "{:?}", got.err());
+}

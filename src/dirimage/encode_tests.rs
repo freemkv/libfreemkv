@@ -53,18 +53,16 @@ fn dstring_round_trips_through_the_production_parser() {
     assert_eq!(crate::udf::parse_dstring_for_test(&field), "FREEMKV");
 }
 
-/// L089: the PVD's interchange level must be 3 (not 2) — the level that
-/// permits a file to span multiple extents, needed for a large VOB/M2TS
-/// on a hybrid video disc. `file_set` already writes 3 for the same reason.
+/// UDF 2.2.2.1: interchange level 2 for a single-volume set, maximum 3.
 #[test]
-fn primary_volume_interchange_level_permits_multi_extent_files() {
+fn primary_volume_states_a_single_volume_set() {
     let pvd = primary_volume("FREEMKV", 16, 0);
     assert_eq!(
         (
             u16::from_le_bytes([pvd[60], pvd[61]]),
             u16::from_le_bytes([pvd[62], pvd[63]]),
         ),
-        (3, 3),
-        "PVD interchange level / max must be 3, permitting multi-extent files"
+        (2, 3),
+        "a single-volume set is level 2, maximum 3"
     );
 }

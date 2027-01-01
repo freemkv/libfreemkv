@@ -3592,3 +3592,45 @@ fn a_folder_nested_too_deep_makes_the_copy_incomplete() {
         .expect("extract");
     assert!(!res.complete);
 }
+
+// A blank directory sector loses the files it listed; the copy says it is not whole.
+#[test]
+fn a_blank_folder_makes_the_copy_incomplete() {
+    let mut disc = two_clip_disc();
+    disc.put_bytes(PART_START + 23, &[0u8; 2048]);
+    let out = TmpDir::new("blank_folder");
+    let res = clear_disc()
+        .extract_tree(
+            &mut disc,
+            out.path(),
+            &ExtractOptions::default(),
+            &crate::ctx::Ctx::default(),
+        )
+        .expect("extract");
+    assert!(res.files.is_empty());
+    assert!(!res.complete);
+}
+
+// A live drive states no size; the copy takes the disc's to find a backup anchor.
+#[test]
+fn a_folder_copy_mounts_by_a_backup_anchor() {
+    use crate::udf::fixture::{FaultyDisc, bad_sector};
+    let mut disc = two_clip_disc();
+    let mut anchor = [0u8; 2048];
+    anchor[0] = 2;
+    anchor[12..16].copy_from_slice(&9_999u32.to_le_bytes());
+    disc.put_bytes(9_999, &anchor);
+    let mut src = FaultyDisc::new(disc, &[256], bad_sector, 0);
+    let mut d = clear_disc();
+    d.capacity_sectors = 10_000;
+    let out = TmpDir::new("backup_anchor");
+    let res = d
+        .extract_tree(
+            &mut src,
+            out.path(),
+            &ExtractOptions::default(),
+            &crate::ctx::Ctx::default(),
+        )
+        .expect("extract");
+    assert!(res.complete);
+}
