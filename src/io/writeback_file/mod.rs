@@ -347,17 +347,17 @@ impl WritebackFile {
             .drain(halt.as_ref())
             .and_then(|()| self.sync_durable(halt.as_ref()));
         self.sync_failed |= synced.is_err();
+        // Noted here: a writeback error may replace this result below.
+        self.note_gave_up(&synced);
         if synced.is_ok() {
             self.pipeline.settle_late(halt.as_ref());
         }
         // A latched writeback error outranks fsync's verdict: the failed
         // WAIT_AFTER consumed it, so fsync can return 0 over lost data.
-        let r = match self.pipeline.error() {
+        match self.pipeline.error() {
             Some(e) => Err(e),
             None => synced.and_then(|()| self.release_reservation()),
-        };
-        self.note_gave_up(&r);
-        r
+        }
     }
 
     // The whole-file durable flush, stall-bounded.
@@ -396,9 +396,8 @@ impl WritebackFile {
         if drained.is_ok() {
             self.pipeline.settle_late(abort);
         }
-        let r = self.check_writeback().and(drained);
-        self.note_gave_up(&r);
-        r
+        self.note_gave_up(&drained);
+        self.check_writeback().and(drained)
     }
 
     /// `flush` that a cancelled [`set_halt`](Self::set_halt) token ends: for a file that is
