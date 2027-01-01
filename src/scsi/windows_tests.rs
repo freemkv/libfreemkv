@@ -193,3 +193,11 @@ fn the_transfer_limit_honours_the_page_limit() {
     assert_eq!(transfer_limit(1 << 20, 1), 4096);
     assert!(transfer_limit(u32::MAX, u32::MAX) <= u32::MAX as usize);
 }
+
+#[test]
+fn a_drive_letter_is_looked_up_in_every_form() {
+    for path in ["E", r"\\.\E:", "E:\\"] {
+        let names = names_of(path);
+        assert!(names.iter().any(|n| n == "E:"), "{path}: {names:?}");
+    }
+}

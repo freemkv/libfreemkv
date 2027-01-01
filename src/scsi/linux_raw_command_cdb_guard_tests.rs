@@ -133,3 +133,9 @@ fn resolve_to_sg_passes_sg_through_and_falls_back_otherwise() {
         "a non-sr, non-sg node is returned unchanged"
     );
 }
+
+#[test]
+fn commands_go_to_the_head_of_the_queue() {
+    // <scsi/sg.h>: 0x10 is Q_AT_TAIL.
+    assert_eq!(SG_FLAG_Q_AT_HEAD, 0x20);
+}

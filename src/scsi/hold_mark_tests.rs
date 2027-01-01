@@ -63,3 +63,17 @@ fn a_reopened_drive_is_held_again() {
     mark.take(names(), false, t0 + SECS(1));
     assert_eq!(mark.answer("disk4", Absent, t0 + SECS(1)), Settling);
 }
+
+// `disk4` goes to the next disc once the first drive is held, so B's open shows that name too.
+#[test]
+fn a_drive_let_go_before_another_was_opened_is_not_absent() {
+    let t0 = Instant::now();
+    let mut mark = held(true, t0);
+    mark.release(t0);
+    mark.take(vec!["ioreg:2".into(), "disk4".into()], false, t0);
+    assert_eq!(mark.answer("ioreg:1", Absent, t0 + SECS(1)), Settling);
+    assert_eq!(mark.answer("ioreg:1", Absent, t0 + SECS(10)), Absent);
+    assert_eq!(mark.answer("ioreg:2", Absent, t0), Absent);
+    // The name is B's now.
+    assert_eq!(mark.answer("disk4", Absent, t0), Absent);
+}

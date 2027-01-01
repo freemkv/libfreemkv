@@ -1344,16 +1344,37 @@ fn power_on(opcode: u8) -> Error {
 /// by the unlocker: from the first one on `tune` sees every CDB and may answer it with an error.
 /// After such an error a drive that does not keep its firmware gives no markers and no VID.
 fn ld_tuning(
-    mut tune: impl FnMut(&[u8], &mut [u8]) -> Option<Error> + Send + 'static,
+    tune: impl FnMut(&[u8], &mut [u8]) -> Option<Error> + Send + 'static,
     keeps_firmware: bool,
 ) -> (Result<()>, Drive, Vec<Vec<u8>>) {
-    let fu_id = freemkv_unlock::DriveId {
+    ld_tuning_under(&Halt::new(), tune, keeps_firmware)
+}
+
+// A catalogued LD (MT1959) drive's identity.
+fn ld_drive_id() -> freemkv_unlock::DriveId {
+    freemkv_unlock::DriveId {
         vendor_id: "HL-DT-ST".into(),
         product_revision: "1.01".into(),
         vendor_specific: "NM00100".into(),
         firmware_date: "211711202000".into(),
         ..Default::default()
-    };
+    }
+}
+
+fn identify_as(d: &mut Drive, id: &freemkv_unlock::DriveId) {
+    d.drive_id.vendor_id = id.vendor_id.clone();
+    d.drive_id.product_revision = id.product_revision.clone();
+    d.drive_id.vendor_specific = id.vendor_specific.clone();
+    d.drive_id.firmware_date = id.firmware_date.clone();
+}
+
+// `ld_tuning` under the op token `halt`.
+fn ld_tuning_under(
+    halt: &Halt,
+    mut tune: impl FnMut(&[u8], &mut [u8]) -> Option<Error> + Send + 'static,
+    keeps_firmware: bool,
+) -> (Result<()>, Drive, Vec<Vec<u8>>) {
+    let fu_id = ld_drive_id();
     let sig = freemkv_unlock::ld::profile(&fu_id)
         .expect("a bundled LD profile")
         .profile
@@ -1385,11 +1406,8 @@ fn ld_tuning(
         }
         good(d)
     });
-    let mut d = Drive::from_transport(Box::new(t));
-    d.drive_id.vendor_id = fu_id.vendor_id.clone();
-    d.drive_id.product_revision = fu_id.product_revision.clone();
-    d.drive_id.vendor_specific = fu_id.vendor_specific.clone();
-    d.drive_id.firmware_date = fu_id.firmware_date.clone();
+    let mut d = Drive::from_transport_with(Box::new(t), halt);
+    identify_as(&mut d, &fu_id);
     d.scale_time_for_test(1_000);
     let r = d.init();
     let log = log.lock().unwrap().clone();
@@ -1487,4 +1505,165 @@ fn a_power_on_report_without_a_power_loss_keeps_the_unlock() {
     r.expect("init");
     assert_eq!(speed_requests(&log), 2);
     assert_eq!(d.unlocked_by(), Some("LD"));
+}
+
+#[test]
+fn an_unlock_that_hit_a_transport_fault_leaves_the_drive_not_unlocked() {
+    let t = Script::new(|c, d| {
+        if c[0] == 0x3C {
+            return Err(fault());
+        }
+        d.fill(0);
+        good(d)
+    });
+    let mut d = Drive::from_transport(Box::new(t));
+    identify_as(&mut d, &ld_drive_id());
+    // As an earlier init left it.
+    d.set_unlocker_name_for_test("LD");
+    d.scale_time_for_test(1_000);
+    let r = d.init();
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(d.unlocked_by(), None);
+}
+
+// The power is lost under the first speed command, and the op is stopped before `init` ends.
+#[test]
+fn a_stop_after_a_power_loss_does_not_pass_for_a_kept_unlock() {
+    let halt = Halt::new();
+    let stop = halt.clone();
+    let (mut per, mut lost, mut sensed) = (0u8, false, 0);
+    let tune = move |c: &[u8], d: &mut [u8]| {
+        match c[0] {
+            crate::scsi::SCSI_SET_STREAMING if !lost => {
+                lost = true;
+                return Some(power_on(c[0]));
+            }
+            SCSI_MODE_SELECT => per = d.get(10).map_or(0, |flags| flags & ERP_FLAG_PER),
+            SCSI_MODE_SENSE if c[2] & 0x3F == MODE_PAGE_ERROR_RECOVERY => {
+                d[1] = 18;
+                d[8] = MODE_PAGE_ERROR_RECOVERY;
+                d[9] = 0x0A;
+                d[10] = if c[2] & 0xC0 == 0x80 { 0 } else { per };
+                if c[2] & 0xC0 == 0 {
+                    sensed += 1;
+                    if sensed == 2 {
+                        stop.cancel();
+                    }
+                }
+            }
+            _ => {}
+        }
+        None
+    };
+    let (r, mut d, _) = ld_tuning_under(&halt, tune, true);
+    assert!(matches!(r, Err(Error::Halted)), "{r:?}");
+    d.attach(&Halt::new());
+    let r = d.read(100, 1, &mut [0u8; 2048], false);
+    assert!(matches!(r, Err(Error::DeviceNotFound { .. })), "{r:?}");
+}
+
+// ── The block device fallback ────────────────────────────────────────────
+
+// The node a transport opened on `path` is on. A regular file named `srN` opens as one.
+#[cfg(target_os = "linux")]
+fn node_of(path: &Path) -> crate::scsi::linux::CurrentNode {
+    crate::scsi::linux::SgIoTransport::open(path)
+        .expect("open")
+        .current_node()
+}
+
+// 101 sectors of `byte`.
+#[cfg(target_os = "linux")]
+fn disc_file(path: &Path, byte: u8) {
+    std::fs::write(path, vec![byte; 101 * 2048]).expect("write");
+}
+
+// A drive whose every READ(10) is answered with `sense` (key, ASC, ASCQ).
+#[cfg(target_os = "linux")]
+fn drive_failing_reads(sense: (u8, u8, u8)) -> Drive {
+    let t = Script::new(move |c, d| {
+        if is_read(c) {
+            return Err(Error::ScsiError {
+                opcode: c[0],
+                status: 2,
+                sense: Some(ScsiSense {
+                    sense_key: sense.0,
+                    asc: sense.1,
+                    ascq: sense.2,
+                }),
+            });
+        }
+        d.fill(0);
+        good(d)
+    });
+    Drive::from_transport(Box::new(t))
+}
+
+// A drive that cannot read any sector.
+#[cfg(target_os = "linux")]
+fn unreadable_drive() -> Drive {
+    drive_failing_reads((crate::scsi::SENSE_KEY_MEDIUM_ERROR, 0x11, 0x05))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_block_node_that_could_not_be_opened_is_tried_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sr97");
+    disc_file(&path, 0xA5);
+    let node = node_of(&path);
+    std::fs::remove_file(&path).unwrap();
+    let mut d = unreadable_drive();
+    d.use_block_node(node);
+    disc_file(&path, 0xA5);
+    let mut buf = [0u8; 2048];
+    let r = d.read(100, 1, &mut buf, true);
+    assert!(matches!(r, Ok(2048)), "{r:?}");
+    assert!(buf.iter().all(|&b| b == 0xA5));
+}
+
+// The kernel's size of the device can be from before the disc was ready.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_block_device_that_was_too_small_is_opened_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, full) = (dir.path().join("sr97"), dir.path().join("full"));
+    std::fs::write(&path, []).unwrap();
+    let mut d = unreadable_drive();
+    d.use_block_node(node_of(&path));
+    let mut buf = [0u8; 2048];
+    let r = d.read(100, 1, &mut buf, true);
+    assert!(matches!(r, Err(Error::DiscRead { .. })), "{r:?}");
+    disc_file(&full, 0xA5);
+    std::fs::rename(&full, &path).unwrap();
+    let r = d.read(100, 1, &mut buf, true);
+    assert!(matches!(r, Ok(2048)), "{r:?}");
+}
+
+// Not ready, so no sector failed: the READ's answer stands. 04/3E is a bad sector's answer.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_drive_that_is_not_ready_is_not_read_around() {
+    use std::os::fd::IntoRawFd;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("block");
+    disc_file(&path, 0xA5);
+    let read = |sense| {
+        let mut d = drive_failing_reads(sense);
+        // The Drive closes it.
+        d.block_dev_fd = Some(std::fs::File::open(&path).unwrap().into_raw_fd());
+        d.read(100, 1, &mut [0u8; 2048], true)
+    };
+    let not_ready = crate::scsi::SENSE_KEY_NOT_READY;
+    for (asc, ascq) in [(0x04, 0x01), (0x3A, 0x00)] {
+        let r = read((not_ready, asc, ascq));
+        let told = r.as_ref().err().and_then(Error::scsi_sense);
+        assert!(
+            matches!(r, Err(Error::DiscRead { .. }))
+                && told.is_some_and(|s| (s.sense_key, s.asc, s.ascq) == (not_ready, asc, ascq)),
+            "{r:?}"
+        );
+    }
+    let r = read((not_ready, 0x04, 0x3E));
+    assert!(matches!(r, Ok(2048)), "{r:?}");
 }

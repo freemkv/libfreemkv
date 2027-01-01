@@ -544,9 +544,41 @@ impl DriveInfo {
 /// enumerated drive matches. This re-runs [`list_drives`] (identity and OS-name lookups,
 /// no disc I/O and no exclusive access).
 pub fn drive_info(path: &str) -> Option<DriveInfo> {
-    list_drives()
-        .into_iter()
-        .find(|d| d.path == path || d.display_name == path)
+    drive_named(list_drives(), &names_of(path))
+}
+
+// The listed drive that has one of `names`, the first name first.
+fn drive_named(drives: Vec<DriveInfo>, names: &[String]) -> Option<DriveInfo> {
+    let is = |a: &str, b: &str| a == b || (cfg!(windows) && a.eq_ignore_ascii_case(b));
+    let at = names.iter().find_map(|n| {
+        drives
+            .iter()
+            .position(|d| is(&d.path, n) || is(&d.display_name, n))
+    })?;
+    drives.into_iter().nth(at)
+}
+
+// Every name `list_drives` may have for the drive that `path` opens.
+fn names_of(path: &str) -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::names_of(path)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        macos::names_of(path)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        windows::names_of(path)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        vec![path.to_string()]
+    }
 }
 
 /// Enumerate optical drives present on the system.

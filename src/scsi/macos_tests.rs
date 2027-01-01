@@ -5,7 +5,7 @@ use super::{
 };
 use crate::error::Error;
 use crate::halt::{Halt, WAIT_SLICE};
-use crate::scsi::{DataDirection, ScsiTransport};
+use crate::scsi::{DataDirection, DiscPresence, ScsiTransport};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -1005,4 +1005,32 @@ fn shim_selftest_another_disk_with_the_freed_name_may_be_mounted() {
         unsafe { shim_selftest_mount_refused(c"disk0".as_ptr().cast()) },
         0
     );
+}
+
+/// A disc the system had not published yet at the open, but that the drive answered for, is
+/// still in the drive after the release.
+#[test]
+fn shim_selftest_a_disc_the_drive_answered_for_is_not_absent() {
+    let _globals = FakeDeviceGuard(shim_globals());
+    let t0 = Instant::now();
+    super::hold().take(vec!["ioreg:77".into()], false, t0);
+    let (transport, r) = execute_on_fake(0, 0, 0, None, &mut [0u8; 8]);
+    assert!(r.is_ok(), "{r:?}");
+    drop(transport);
+    super::hold().release(t0);
+    let seen = super::hold().answer("ioreg:77", DiscPresence::Absent, t0);
+    super::hold().take(Vec::new(), false, t0);
+    assert_eq!(seen, DiscPresence::Settling);
+}
+
+#[test]
+fn a_raw_disk_path_is_looked_up_by_its_names() {
+    let _globals = shim_globals();
+    let t0 = Instant::now();
+    super::hold().take(vec!["ioreg:42".into(), "disk98".into()], false, t0);
+    let names = super::names_of("/dev/rdisk98");
+    super::hold().take(Vec::new(), false, t0);
+    for want in ["disk98", "ioreg:42"] {
+        assert!(names.iter().any(|n| n == want), "{want}: {names:?}");
+    }
 }

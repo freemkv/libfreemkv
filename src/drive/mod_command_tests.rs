@@ -3206,3 +3206,57 @@ fn a_read_is_split_again_when_the_limit_drops_under_it() {
         assert!(matches!(r, Ok(n) if n == buf.len()), "{count}: {r:?}");
     }
 }
+
+// A changed disc is reported once. A speed command and the tray lock return no error, so the
+// next read gives it, and sends nothing.
+fn assert_the_next_read_tells_the_change(d: &mut Drive, state: &SharedDrive) {
+    let before = state.lock().unwrap().reads;
+    let r = read_a_sector(d);
+    let told = r.as_ref().err().and_then(Error::scsi_sense);
+    assert!(
+        matches!(r, Err(Error::DiscRead { .. }))
+            && told.is_some_and(|s| (s.sense_key, s.asc) == (6, 0x28)),
+        "{r:?}"
+    );
+    assert_eq!(state.lock().unwrap().reads, before, "no READ is sent");
+    assert_eq!(read_a_sector(d).ok(), Some(2048));
+}
+
+#[test]
+fn a_disc_change_told_to_a_speed_command_fails_the_next_read() {
+    let state = SharedDrive::default();
+    let mut d = session(&state, false);
+    state.lock().unwrap().attentions = vec![0x28];
+    d.set_speed(Drive::SPEED_MAX_KBPS);
+    assert_the_next_read_tells_the_change(&mut d, &state);
+}
+
+#[test]
+fn a_disc_change_told_to_the_tray_lock_fails_the_next_read() {
+    let state = SharedDrive::default();
+    let mut d = session(&state, false);
+    state.lock().unwrap().attentions = vec![0x28];
+    d.lock_tray();
+    assert_the_next_read_tells_the_change(&mut d, &state);
+}
+
+// Nor is the block device a way around it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_changed_disc_is_not_read_around_on_the_block_device() {
+    use std::os::fd::IntoRawFd;
+    let state = SharedDrive::default();
+    let mut d = session(&state, false);
+    let block = tempfile::tempfile().unwrap();
+    block.set_len(101 * 2048).unwrap();
+    // The Drive closes it.
+    d.block_dev_fd = Some(block.into_raw_fd());
+    state.lock().unwrap().attentions = vec![0x28];
+    let r = d.read(100, 1, &mut [0u8; 2048], true);
+    let told = r.as_ref().err().and_then(Error::scsi_sense);
+    assert!(
+        matches!(r, Err(Error::DiscRead { .. }))
+            && told.is_some_and(|s| (s.sense_key, s.asc) == (6, 0x28)),
+        "{r:?}"
+    );
+}

@@ -275,3 +275,47 @@ fn teardown_waits_for_the_unlock() {
     assert!(matches!(late, Ok(false)), "{late:?}");
     drop(go);
 }
+
+// A blocking open of an optical drive closes an open tray and fails while no disc is ready.
+#[test]
+fn the_block_handle_neither_waits_for_a_disc_nor_moves_the_tray() {
+    let fd = open_block_ro("/dev/null");
+    assert!(fd >= 0, "open /dev/null");
+    // SAFETY: F_GETFL takes no argument and passes no pointer.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    close_block_fd(fd);
+    assert!(flags & libc::O_NONBLOCK != 0, "flags {flags:#o}");
+}
+
+// A socket that lingers over unsent data stands in for a node whose last close waits for a
+// wedged drive.
+#[test]
+fn closing_the_block_handle_is_bounded() {
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, IntoRawFd};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut s = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    s.set_nonblocking(true).unwrap();
+    let chunk = vec![0u8; 64 * 1024];
+    while s.write(&chunk).is_ok_and(|n| n > 0) {}
+    std::thread::sleep(Duration::from_millis(50));
+    while s.write(&chunk).is_ok_and(|n| n > 0) {}
+    let linger = libc::linger {
+        l_onoff: 1,
+        l_linger: 5,
+    };
+    // SAFETY: setsockopt reads `linger`, of the length given, during the call only.
+    let rc = unsafe {
+        libc::setsockopt(
+            s.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            std::ptr::from_ref(&linger).cast(),
+            std::mem::size_of::<libc::linger>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(rc, 0, "SO_LINGER");
+    let t0 = std::time::Instant::now();
+    close_block_fd(s.into_raw_fd());
+    assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+}
