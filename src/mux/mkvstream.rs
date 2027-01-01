@@ -3053,15 +3053,22 @@ fn decode_content(
     Ok((data, work))
 }
 
+#[cfg(test)]
+thread_local! {
+    static INFLATED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 // Inflate a zlib stream, refusing (not truncating) output past `cap` bytes. `Err` is the
 // number of bytes inflated before it was refused or found corrupt.
 fn inflate_capped(data: &[u8], cap: usize) -> Result<Vec<u8>, usize> {
     let mut out = Vec::new();
     let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
-    match flate2::read::ZlibDecoder::new(data)
+    let read = flate2::read::ZlibDecoder::new(data)
         .take(limit)
-        .read_to_end(&mut out)
-    {
+        .read_to_end(&mut out);
+    #[cfg(test)]
+    INFLATED_BYTES.with(|c| c.set(c.get() + out.len()));
+    match read {
         Ok(_) if out.len() <= cap => Ok(out),
         _ => Err(out.len()),
     }

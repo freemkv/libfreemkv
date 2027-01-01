@@ -1179,3 +1179,69 @@ fn the_first_default_edition_wins() {
     assert_eq!(chapters.len(), 1);
     assert_eq!(chapters[0].name, "second");
 }
+
+#[test]
+fn a_void_after_the_segment_is_not_more_of_the_title() {
+    let (whole, _) = sized_segment(true);
+    let void = el(ebml::VOID, &[0; 5]);
+    let mut s = open([&whole[..], &void, &[0; 16]].concat());
+    assert_eq!(drain_all(&mut s).len(), 2);
+    assert_eq!(s.errors(), 0);
+
+    // A Cluster behind the Void is still the title.
+    let block = el(ebml::SIMPLE_BLOCK, &[0x81, 0, 0, 0x80, 9]);
+    let body = [uint(ebml::CLUSTER_TIMESTAMP, 0), block].concat();
+    let bytes = [whole, void, el(ebml::CLUSTER, &body)].concat();
+    assert_eq!(drain_all(&mut open(bytes)).len(), 3);
+}
+
+#[test]
+fn a_second_file_after_the_segment_is_reported() {
+    let (whole, _) = sized_segment(true);
+    for (copies, want) in [(1, 0), (2, 1)] {
+        let mut s = open(whole.repeat(copies));
+        let (frames, events) = crate::testlog::capture(|| drain_all(&mut s));
+        assert_eq!(frames.len(), 2, "{copies}");
+        assert_eq!(s.errors(), 0, "{copies}");
+        let warns = events_with(&events, "bytes after its Segment");
+        assert_eq!(warns.len(), want, "{copies}");
+    }
+}
+
+#[test]
+fn an_unstated_channel_count_of_our_own_file_is_unknown() {
+    use crate::disc::AudioChannels;
+    for (app, want) in [
+        ("freemkv 1.9.0", AudioChannels::Unknown),
+        ("libmatroska", AudioChannels::Mono),
+    ] {
+        let mut bytes = el(ebml::EBML, &[]);
+        ebml::write_id(&mut bytes, ebml::SEGMENT).unwrap();
+        ebml::write_unknown_size(&mut bytes).unwrap();
+        bytes.extend(el(ebml::INFO, &string(ebml::MUXING_APP, app)));
+        let track = entry(1, 2, ebml::CODEC_EAC3, &[]);
+        bytes.extend(el(ebml::TRACKS, &track));
+        match &open(bytes).info().streams[0] {
+            Stream::Audio(a) => assert_eq!(a.channels, want, "{app}"),
+            other => panic!("expected audio, got {other:?}"),
+        }
+    }
+}
+
+// Frames that are refused stop being inflated once the file has used its share.
+#[test]
+fn refused_frames_share_one_budget_per_file() {
+    let mut block = vec![0x81, 0x00, 0x00, 0x80];
+    block.extend(zlib(&vec![0u8; MAX_BLOCK_SIZE as usize + 1]));
+    let enc = encodings(&compression(None, &[]));
+    let bytes = mkv(
+        &[entry(1, 17, ebml::CODEC_VOBSUB, &enc)],
+        &cluster_of(&[&block[..]; 6]),
+    );
+    let mut s = open(bytes);
+    INFLATED_BYTES.with(|c| c.set(0));
+    assert!(drain_all(&mut s).is_empty());
+    assert_eq!(s.errors(), 6);
+    let inflated = INFLATED_BYTES.with(|c| c.get());
+    assert!(inflated <= 192 << 20, "{inflated}");
+}

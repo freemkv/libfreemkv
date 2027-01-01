@@ -1003,3 +1003,15 @@ fn eac3_frames_of_fewer_than_six_blocks_are_reported() {
         .count();
     assert_eq!(warns, 1);
 }
+
+#[test]
+fn bytes_ahead_of_the_syncword_do_not_trip_the_short_frame_warning() {
+    let f = [vec![0u8, 0], eac3_frame_5_1()].concat();
+    let (entry, events) = crate::testlog::capture(|| dolby_dts_sample_entry(Codec::Ac3Plus, &f, 0));
+    assert!(entry.is_some());
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.message().contains("fewer than six blocks"))
+    );
+}
