@@ -337,6 +337,23 @@ impl TrueHdParser {
                     }
                     skip += 4;
                 }
+                // Framing is not proven here, so the run may end inside a major sync: stop at it.
+                if (self.resync_pending || self.num_substreams.is_none())
+                    && !self.tally.is_poisoned()
+                {
+                    match self.major_sync_inside(skip) {
+                        SyncInside::At(i) => {
+                            if !self.resync_pending {
+                                self.resync_from = self.next_pts_ns;
+                            }
+                            self.misframed = true;
+                            self.acc.drain(i);
+                            continue;
+                        }
+                        SyncInside::Wait if !eos => break,
+                        SyncInside::Wait | SyncInside::No => {}
+                    }
+                }
                 self.acc.drain(skip);
                 #[cfg(test)]
                 {
