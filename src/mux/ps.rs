@@ -768,29 +768,16 @@ impl PsDemuxer {
                     pos = sc + 4;
                 }
                 PACK_HEADER_ID => {
-                    if sc + 5 > buf.len() {
-                        break; // wait for the marker byte
-                    }
-                    // The byte after 0x000001BA picks the layout per pack (design §4 step 1):
-                    // '01' is an H.222.0 pack (MS-2), '0010' an 11172-1 pack of 12 bytes with
-                    // no stuffing field; anything else is a lost sync, resynced below.
-                    let marker = buf[sc + 4];
-                    let pack_len = if marker >> 6 == 0b01 {
-                        if sc + 14 > buf.len() {
-                            break; // wait for more data
+                    // The marker picks the layout per pack (design §4 step 1); another one is a
+                    // lost sync.
+                    match pack_len(&buf[sc..]) {
+                        Some(0) => pos = sc + 4,
+                        Some(n) if sc + n <= buf.len() => {
+                            self.mpeg1 = n == 12;
+                            pos = sc + n;
                         }
-                        14 + (buf[sc + 13] & 0x07) as usize
-                    } else if marker >> 4 == 0b0010 {
-                        12
-                    } else {
-                        pos = sc + 4;
-                        continue;
-                    };
-                    if sc + pack_len > buf.len() {
-                        break;
+                        _ => break, // wait for more data
                     }
-                    self.mpeg1 = pack_len == 12;
-                    pos = sc + pack_len;
                 }
                 PROGRAM_STREAM_MAP_ID => {
                     // The map is length-prefixed (MS-8); kept once, never parsed as packets.
@@ -886,12 +873,18 @@ impl PsDemuxer {
                         e
                     };
 
+                    let Some(next) = own_end(buf, sc, end, self.mpeg1, flushing) else {
+                        break; // wait for more data
+                    };
                     let parsed = if self.mpeg1 {
-                        parse_mpeg1_packet(&buf[sc..end])
+                        parse_mpeg1_packet(&buf[sc..next])
                     } else {
-                        parse_pes_packet(&buf[sc..end])
+                        parse_pes_packet(&buf[sc..next])
                     };
                     if let Some(mut pkt) = parsed {
+                        if next != end {
+                            self.note_hidden(id, end - sc);
+                        }
                         if self.has_base {
                             pkt.source =
                                 Some(crate::pes::SourcePos::at_byte(self.buffer_base + sc as u64));
@@ -905,7 +898,7 @@ impl PsDemuxer {
                     } else if buf.get(sc + 6..end).is_some_and(holds_pack) {
                         self.note_hidden(id, end - sc);
                     }
-                    pos = end;
+                    pos = next;
                 }
                 _ => {
                     // Unknown start code — skip past it.
@@ -1014,24 +1007,132 @@ fn packet_follows(buf: &[u8], from: usize) -> bool {
     false
 }
 
-// Whether `body`, the inside of one packet, holds a pack header with a start code right behind
-// it: the packet's length was damaged and it swallowed what follows.
+// Length of the pack header at the start of `head`: 14 bytes and stuffing ('01', H.222.0) or 12
+// ('0010', 11172-1). 0: another marker, no pack header. `None`: more bytes are needed.
+fn pack_len(head: &[u8]) -> Option<usize> {
+    let marker = *head.get(4)?;
+    Some(if marker >> 6 == 0b01 {
+        14 + usize::from(*head.get(13)? & 0x07)
+    } else if marker >> 4 == 0b0010 {
+        12
+    } else {
+        0
+    })
+}
+
+// Each pack header inside `body`: its offset, and what follows it (empty when it is cut).
+fn packs(body: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
+    let mut pos = 0;
+    std::iter::from_fn(move || {
+        loop {
+            let sc = find_start_code(body, pos)?;
+            pos = sc + 3;
+            if body.get(sc + 3) != Some(&PACK_HEADER_ID) || body.len() < sc + 5 {
+                continue;
+            }
+            match pack_len(&body[sc..]) {
+                Some(0) => {}
+                Some(n) => return Some((sc, body.get(sc + n..).unwrap_or(&[]))),
+                None => return Some((sc, &[])),
+            }
+        }
+    })
+}
+
+// Whether `body`, the inside of one packet, holds a pack header with (the beginning of) a start
+// code right behind it: the packet's length was damaged and it swallowed what follows.
 fn holds_pack(body: &[u8]) -> bool {
+    packs(body)
+        .any(|(_, rest)| !rest.is_empty() && rest.iter().zip(&[0, 0, 1]).all(|(a, b)| a == b))
+}
+
+// Most pack headers tried inside one packet: bounds the work on crafted input.
+const MAX_SWALLOW_CHECKS: usize = 8;
+
+// Whether units run end to end from the pack header at `at` to or past `end`, a packet with
+// content among them. `None`: more bytes are needed.
+fn packets_run_over(buf: &[u8], at: usize, end: usize) -> Option<bool> {
+    let (mut pos, mut content) = (at, false);
+    while pos < end {
+        let head = &buf[pos..];
+        if head.iter().zip(&[0, 0, 1]).any(|(a, b)| a != b) {
+            return Some(false);
+        }
+        let id = *head.get(3)?;
+        pos += match id {
+            PROGRAM_END_ID => 4,
+            PACK_HEADER_ID => match pack_len(head)? {
+                0 => return Some(false),
+                n => n,
+            },
+            _ if id == SYSTEM_HEADER_ID || id == PROGRAM_STREAM_MAP_ID || is_pes_stream_id(id) => {
+                let len = usize::from(u16::from_be_bytes([*head.get(4)?, *head.get(5)?]));
+                if len == 0 {
+                    return Some(false);
+                }
+                content |= is_lost_packet(id);
+                6 + len
+            }
+            _ => return Some(false),
+        };
+    }
+    Some(content)
+}
+
+// Where the packet at `sc` really ends: before the packs its damaged length took in, else
+// `end`. A pack header is proof in video only; elsewhere packets must run from it over the
+// end. `None`: more bytes are needed.
+fn own_end(buf: &[u8], sc: usize, end: usize, mpeg1: bool, flushing: bool) -> Option<usize> {
+    let id = buf[sc + 3];
+    if !is_lost_packet(id) {
+        return Some(end);
+    }
+    let nav = id == PRIVATE_STREAM_2;
+    let head = if mpeg1 || nav {
+        6
+    } else {
+        9 + buf.get(sc + 8).map_or(0, |&n| usize::from(n))
+    };
+    let from = sc + head;
+    let Some(body) = buf.get(from..end) else {
+        return Some(end);
+    };
+    if (0xE0..=0xEF).contains(&id) {
+        let hit = packs(body).next().and_then(|_| find_ps_boundary(body, 0).0);
+        return Some(hit.map_or(end, |i| from + i));
+    }
+    for (i, _) in packs(body).take(MAX_SWALLOW_CHECKS) {
+        match packets_run_over(buf, from + i, end) {
+            Some(true) => {}
+            None if !flushing => return None,
+            _ => continue,
+        }
+        if nav {
+            // One that ends at a start code may be whole.
+            match buf.get(end..end + 3) {
+                Some(next) if next != [0, 0, 1] => {}
+                None if !flushing => return None,
+                _ => continue,
+            }
+        }
+        return Some(from + padding_before(&body[..i]).unwrap_or(i));
+    }
+    Some(end)
+}
+
+// Where a padding packet that ends exactly at the end of `body` begins.
+fn padding_before(body: &[u8]) -> Option<usize> {
     let mut pos = 0;
     while let Some(sc) = find_start_code(body, pos) {
-        let len = match (body.get(sc + 3), body.get(sc + 4)) {
-            (Some(&PACK_HEADER_ID), Some(m)) if m >> 6 == 0b01 => {
-                body.get(sc + 13).map(|b| 14 + usize::from(b & 0x07))
-            }
-            (Some(&PACK_HEADER_ID), Some(m)) if m >> 4 == 0b0010 => Some(12),
-            _ => None,
-        };
-        if len.is_some_and(|n| body[sc..].get(n..n + 3) == Some(&[0, 0, 1][..])) {
-            return true;
+        if let Some(&[id, hi, lo]) = body.get(sc + 3..sc + 6)
+            && id == crate::consts::pes_stream_id::PADDING_STREAM
+            && sc + 6 + usize::from(u16::from_be_bytes([hi, lo])) == body.len()
+        {
+            return Some(sc);
         }
         pos = sc + 3;
     }
-    false
+    None
 }
 
 // For an extended-stream-id (0xFD) PES, walk the optional PES-header fields to
