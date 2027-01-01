@@ -328,6 +328,11 @@
 - The limit on data held while waiting for codec headers counts the memory really used.
 - An output is no longer finished as a complete title when the program crashes while the title is being read.
 - DVD and MPG input: packets hidden behind a damaged header at the end of a title are logged and counted in the log.
+- Blu-ray labels: a TrueHD or PCM track with a regional variant is no longer named "5.1" when it has 7.1 channels.
+- Warner discs: a track no longer takes the name of a menu button in another language, commented-out menu entries are ignored, and accented names written as `\u00e7` are shown correctly.
+- Criterion discs: when the file that maps stream numbers is damaged, tracks whose label would be a guess are left unlabelled instead of possibly swapping the commentary and the main track.
+- Deluxe discs: when the first menu jar gives no usable labels the next one is read, and small subtitle lists are found in more cases.
+- The CLPI/MPLS audit no longer reports a stream as orphaned when a later clip of a playlist may list it, and no longer reads clip files it does not need.
 
 ## [1.8.15] — 2026-12-30
 
