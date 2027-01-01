@@ -271,7 +271,7 @@ pub(crate) fn scrambled_at(sector: &[u8]) -> Option<usize> {
 }
 
 // Run `f` on `sector` with its flags byte `at` presented at 0x14, where the LFSR and the
-// keyless crack read it; both bytes are put back after (a stuffed pack, m1/m2).
+// keyless crack read it; both bytes are put back after.
 fn with_flags_at_0x14<T>(sector: &mut [u8], at: usize, f: impl FnOnce(&mut [u8]) -> T) -> T {
     if at == 0x14 {
         return f(sector);
@@ -445,7 +445,7 @@ fn crack_key_scan(
 fn crack_pack_at(sect: &[u8], at: usize) -> Option<[u8; 5]> {
     #[cfg(test)]
     CRIB_SEARCHES.with(|n| n.set(n.get() + 1));
-    // A stuffed pack's flags sit past 0x14 (m1); a DVD-Video pack's never do.
+    // A stuffed pack's flags sit past 0x14; a DVD-Video pack's never do.
     if at == 0x14 {
         keyless::crack_title_key(sect)
     } else {

@@ -79,7 +79,7 @@ pub(crate) fn aes_ecb_decrypt(key: &[u8; 16], data: &[u8; 16]) -> [u8; 16] {
 
 /// AES-128-ECB decrypt a single block under an already-expanded key schedule. Split out of
 /// [`aes_ecb_decrypt`] for a candidate-scan loop that reuses one Processing Key's schedule
-/// across many `(uv, cvalue)` pairs instead of rebuilding it per candidate (L104).
+/// across many `(uv, cvalue)` pairs instead of rebuilding it per candidate.
 pub(crate) fn aes_ecb_decrypt_with_cipher(cipher: &Aes128, data: &[u8; 16]) -> [u8; 16] {
     let mut block: Array<u8, _> = (*data).into();
     cipher.decrypt_block(&mut block);
@@ -162,7 +162,7 @@ pub(crate) fn cbc_decrypt_blocks<C: BlockCipherDecrypt<BlockSize = U16>>(
     }
 }
 
-// Per-thread count of `aes_g` calls. Test-only: L103 hoists the slot-independent
+// Per-thread count of `aes_g` calls. Test-only: the variant chain hoists the slot-independent
 // `aes_g(kp, nonce)` out of the AACS 2.1 variant per-slot loop (~46k slots/disc), so a test
 // can assert it now runs once per variant MKB, not once per slot.
 #[cfg(test)]

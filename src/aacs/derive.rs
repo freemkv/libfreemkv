@@ -89,7 +89,7 @@ pub(crate) fn try_pk_against_tables(
 
     for pk in processing_keys {
         // `pk` is loop-invariant across every (uv, cvalue) candidate below (up to ~46k on a
-        // UHD MKB): build its AES-128 schedule once (L104) and reuse it via
+        // UHD MKB): build its AES-128 schedule once and reuse it via
         // `validate_processing_key_with_cipher`, byte-identical to `validate_processing_key`.
         let cipher = new_cipher_for(pk);
         for i in 0..num_uvs {
@@ -112,7 +112,7 @@ pub(crate) fn try_pk_against_tables(
 
 // Same relation as [`validate_processing_key`], but driven by a caller-supplied AES-128 key
 // schedule for `pk` instead of building one internally — the cvalue-loop fast path
-// ([`try_pk_against_tables`]) shares one schedule across every candidate for a given pk (L104).
+// ([`try_pk_against_tables`]) shares one schedule across every candidate for a given pk.
 fn validate_processing_key_with_cipher(
     cipher: &aes::Aes128,
     cvalue: &[u8],
