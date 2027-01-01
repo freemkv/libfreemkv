@@ -2557,12 +2557,12 @@ impl<W: Write + Seek> MkvMuxer<W> {
         let default_ns = self.default_durations.get(track_idx).copied().unwrap_or(0);
         let duration_ticks =
             duration_ticks.or_else(|| (grouped && default_ns > 0).then(|| ns_to_ticks(default_ns)));
-        // Offset of the referenced keyframe for a non-keyframe BlockGroup: inside a
-        // BlockGroup the SimpleBlock keyframe bit is reserved/0, so keyframe-ness is
-        // carried only by presence of a ReferenceBlock (gated to video; falls back to 0).
-        let reference = if keyframe || !is_video {
+        // A BlockGroup has no keyframe bit: a ReferenceBlock says the frame needs another one.
+        // Video names its keyframe; sound (TrueHD between major syncs) says 0, "not known"
+        // (RFC 9559 5.1.3.5.5). Subtitles never need one.
+        let reference = if keyframe || is_subtitle {
             None
-        } else {
+        } else if is_video {
             Some(
                 self.last_video_keyframe_ticks
                     .get(track_idx)
@@ -2571,6 +2571,8 @@ impl<W: Write + Seek> MkvMuxer<W> {
                     .map(|kf| kf - pts_ticks)
                     .unwrap_or(0),
             )
+        } else {
+            Some(0)
         };
         // A BlockGroup carries DiscardPadding, BlockDuration (PGS, AC-3, every MPEG-2
         // picture) or an MVC dependent view (a non-key base frame also gets its
