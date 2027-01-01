@@ -1668,16 +1668,17 @@ fn every_assembled_descriptor_has_a_valid_tag() {
                 while pos < len as usize {
                     let l_fi = data[pos + 19] as usize;
                     let l_iu = u16::from_le_bytes([data[pos + 36], data[pos + 37]]) as usize;
-                    let unpadded = 38 + l_iu + l_fi;
+                    // The checksum covers the padding (ECMA-167 4/14.4.9).
+                    let len = (38 + l_iu + l_fi).div_ceil(4) * 4;
                     assert_eq!(u16::from_le_bytes([data[pos], data[pos + 1]]), 257);
                     check(
                         &data,
                         pos,
-                        unpadded,
+                        len,
                         blk + (pos / SECTOR) as u32,
                         &format!("FID @ dir byte {pos}"),
                     );
-                    pos += unpadded.div_ceil(4) * 4;
+                    pos += len;
                 }
             }
             _ => {}
@@ -1869,4 +1870,89 @@ fn a_wild_title_offset_does_not_refuse_a_folder_missing_its_first_vob_part() {
     s.file("VIDEO_TS/VTS_01_0.IFO", &vts_ifo(SECTOR, 0, u32::MAX));
     s.file("VIDEO_TS/VTS_01_2.VOB", &pattern(2, SECTOR));
     DirImage::open(s.path()).expect("open");
+}
+
+// An IFO whose title set ends `last` sectors past it (VTSI_MAT 0x0C; 0x1C stays 0).
+fn sized_ifo(title: u32, last: u32) -> Vec<u8> {
+    let mut v = vts_ifo(SECTOR, 0, title);
+    v[0x0C..0x10].copy_from_slice(&last.to_be_bytes());
+    v
+}
+
+// Title set 1 (`VTS_01_1.VOB` of `vob` sectors, none for 0; its BUP with `bup`), then set 2.
+fn two_title_sets(tag: &str, last: u32, vob: usize, bup: bool) -> Scratch {
+    let s = Scratch::new(tag);
+    s.file("VIDEO_TS/VIDEO_TS.IFO", &vec![0u8; SECTOR]);
+    s.file("VIDEO_TS/VTS_01_0.IFO", &sized_ifo(1, last));
+    if vob > 0 {
+        s.file("VIDEO_TS/VTS_01_1.VOB", &pattern(1, vob * SECTOR));
+    }
+    if bup {
+        s.file("VIDEO_TS/VTS_01_0.BUP", &sized_ifo(1, last));
+    }
+    s.file("VIDEO_TS/VTS_02_0.IFO", &vts_ifo(SECTOR, 0, 1));
+    s.file("VIDEO_TS/VTS_02_1.VOB", &pattern(5, SECTOR));
+    s
+}
+
+// Sectors from `VTS_01_0.IFO` to `VIDEO_TS/<name>`.
+fn past_ifo(img: &mut DirImage, name: &str) -> u32 {
+    let ifo = ifo_lba(img);
+    let fs = udf::read_filesystem(img).unwrap();
+    let at = fs
+        .file_start_lba(img, &format!("/VIDEO_TS/{name}"))
+        .unwrap();
+    at - ifo
+}
+
+fn short_set_warnings(events: &[crate::testlog::CapturedEvent]) -> usize {
+    events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.message().contains("shorter than its IFO"))
+        .count()
+}
+
+#[test]
+fn a_missing_last_vob_part_leaves_a_hole() {
+    for (vob, bup) in [(3, true), (3, false), (0, true)] {
+        let s = two_title_sets("dvdlast", 99, vob, bup);
+        let (img, events) = crate::testlog::capture(|| DirImage::open(s.path()));
+        let mut img = img.unwrap();
+        let next = if bup { "VTS_01_0.BUP" } else { "VTS_02_0.IFO" };
+        assert_eq!(past_ifo(&mut img, next), 99, "{vob} sectors, bup {bup}");
+        let mut buf = vec![0xEEu8; SECTOR];
+        let ifo = ifo_lba(&mut img);
+        img.read_sectors(ifo + 4, 1, &mut buf, false).unwrap();
+        assert!(buf.iter().all(|&b| b == 0), "the hole reads as blank");
+        assert_eq!(short_set_warnings(&events), 1, "{events:?}");
+    }
+}
+
+// An authoring tool pads before the BUP: the BUP stays where the IFO puts it, quietly.
+#[test]
+fn padding_before_the_backup_is_kept() {
+    let s = two_title_sets("dvdpad", 17, 8, true);
+    let (img, events) = crate::testlog::capture(|| DirImage::open(s.path()));
+    let mut img = img.unwrap();
+    assert_eq!(past_ifo(&mut img, "VTS_01_0.BUP"), 17);
+    assert_eq!(short_set_warnings(&events), 0, "{events:?}");
+}
+
+#[test]
+fn an_empty_ifo_places_vobs_by_its_backup() {
+    let s = Scratch::new("dvdempty");
+    s.file("VIDEO_TS/VIDEO_TS.IFO", &vec![0u8; SECTOR]);
+    s.file("VIDEO_TS/VTS_01_0.IFO", &[]);
+    s.file("VIDEO_TS/VTS_01_0.BUP", &vts_ifo(SECTOR, 0, 64));
+    s.file("VIDEO_TS/VTS_01_1.VOB", &pattern(1, SECTOR));
+    let mut img = DirImage::open(s.path()).unwrap();
+    let fs = udf::read_filesystem(&mut img).unwrap();
+    // An empty file has no sector of its own: measure from the file before it.
+    let vmg = fs
+        .file_start_lba(&mut img, "/VIDEO_TS/VIDEO_TS.IFO")
+        .unwrap();
+    let vob = fs
+        .file_start_lba(&mut img, "/VIDEO_TS/VTS_01_1.VOB")
+        .unwrap();
+    assert_eq!(vob, vmg + 1 + 64);
 }

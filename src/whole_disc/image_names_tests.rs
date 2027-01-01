@@ -276,3 +276,65 @@ fn an_image_without_an_aacs_folder_has_no_names() {
     assert!(plan_image_names(&path, &[]).unwrap().is_none());
     assert_eq!(check_image_names(&path, &[], true), None);
 }
+
+#[test]
+fn masked_forwards_fua_speed_and_unit_base() {
+    #[derive(Default)]
+    struct Recording {
+        fua: Vec<bool>,
+        speeds: Vec<u16>,
+        bases: Vec<u32>,
+    }
+    impl SectorSource for Recording {
+        fn read_sectors(&mut self, _: u32, count: u16, _: &mut [u8], _: bool) -> Result<usize> {
+            Ok(usize::from(count) * SECTOR_BYTES)
+        }
+        fn read_sectors_fua(
+            &mut self,
+            lba: u32,
+            count: u16,
+            buf: &mut [u8],
+            recovery: bool,
+            fua: bool,
+        ) -> Result<usize> {
+            self.fua.push(fua);
+            self.read_sectors(lba, count, buf, recovery)
+        }
+        fn set_speed(&mut self, kbs: u16) {
+            self.speeds.push(kbs);
+        }
+        fn set_unit_base(&mut self, lba: u32) {
+            self.bases.push(lba);
+        }
+    }
+    let mut masked = Masked::new(Recording::default(), &[(5, 1)]);
+    let mut buf = [0u8; SECTOR_BYTES];
+    masked.read_sectors_fua(1, 1, &mut buf, true, true).unwrap();
+    masked.set_speed(7);
+    masked.set_unit_base(9);
+    assert_eq!(masked.inner.fua, [true]);
+    assert_eq!(masked.inner.speeds, [7]);
+    assert_eq!(masked.inner.bases, [9]);
+    let refused = masked.read_sectors_fua(5, 1, &mut buf, true, true);
+    assert!(
+        matches!(refused, Err(Error::DiscRead { sector: 5, .. })),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn a_damaged_root_folder_is_not_taken_for_one_without_aacs() {
+    let iso = iso(false);
+    let mut bytes = std::fs::read(&iso.path).unwrap();
+    // The tag of the entry after the parent's 40 bytes.
+    let at = iso.layout.root_dir as usize * SECTOR_BYTES + 40;
+    bytes[at..at + 2].fill(0xEE);
+    std::fs::write(&iso.path, &bytes).unwrap();
+    assert_eq!(
+        check_image_names(&iso.path, &[], true),
+        Some(DecryptedNames::Kept {
+            cause: NamesKept::Damaged
+        })
+    );
+    assert_eq!(check_image_names(&iso.path, &[], false), None);
+}

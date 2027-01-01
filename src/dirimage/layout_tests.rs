@@ -352,3 +352,37 @@ fn two_names_that_differ_only_by_case_are_refused() {
         "{got:?}"
     );
 }
+
+// Reading a directory fails with neither "not found" nor "permission denied".
+#[cfg(unix)]
+#[test]
+fn a_backup_that_fails_to_read_is_reported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ifo = tmp.path().join("VTS_01_0.IFO");
+    std::fs::write(&ifo, [0u8; 2048]).unwrap();
+    let node = |name: &str, host: PathBuf| FileNode {
+        name: name.into(),
+        disc_path: format!("/VIDEO_TS/{name}"),
+        host,
+        size: 2048,
+        mtime: None,
+        icb_lba: 0,
+        unique_id: 0,
+        extents: Vec::new(),
+    };
+    let mut dir = DirNode {
+        name: "VIDEO_TS".into(),
+        icb_lba: 0,
+        parent_icb_lba: 0,
+        data_lba: 0,
+        data_bytes: 0,
+        unique_id: 0,
+        dirs: Vec::new(),
+        files: vec![
+            node("VTS_01_0.IFO", ifo),
+            node("VTS_01_0.BUP", tmp.path().to_path_buf()),
+        ],
+    };
+    let got = place_video_ts(&mut dir, 0);
+    assert!(matches!(got, Err(Error::IoError { .. })), "{got:?}");
+}

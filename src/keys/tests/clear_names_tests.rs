@@ -360,3 +360,17 @@ fn whole_disc_reader_keeping_names_reads_the_original_names() {
         .collect();
     assert_eq!(names, ["Unit_Key_RO.inf"]);
 }
+
+// Sector 256 blank, as a rescue leaves it: the copy mounts by the backup anchor and, as the
+// rename takes none, keeps its names.
+#[test]
+fn a_keyed_copy_of_an_image_with_a_blank_anchor_keeps_its_names() {
+    let mut fx = fixture(&[stream(1, 2, Some(K1))], 1, &[&[0]]);
+    fx.img.image[256 * 2048..257 * 2048].fill(0);
+    let calls = Calls::default();
+    let keys = resolve(&fx, KeyScope::WholeDisc, &[Spec::keydb(&[K1], &calls)]).unwrap();
+    let mut reader = keys
+        .whole_disc_reader(&fx.disc, fx.source(), None)
+        .expect("a blank anchor must not refuse the copy");
+    assert_eq!(root_names(&mut reader), ["AACS", "BDMV"]);
+}

@@ -6812,3 +6812,18 @@ fn stream_content_ranges_reads_the_metadata_in_batches() {
     Disc::stream_content_ranges(&mut src).expect("ranges");
     assert!(src.reads.len() < 60, "{} reads", src.reads.len());
 }
+
+// A live drive states no size; staging takes the disc's to find a backup anchor.
+#[test]
+fn mkv_staging_ranges_mount_by_a_backup_anchor() {
+    use crate::udf::fixture::{FaultyDisc, bad_sector};
+    let (mut mem, _) = bus_fixture(0x80);
+    let mut anchor = [0u8; 2048];
+    anchor[0] = 2;
+    anchor[12..16].copy_from_slice(&9_999u32.to_le_bytes());
+    mem.put_bytes(9_999, &anchor);
+    let mut src = FaultyDisc::new(mem, &[256], bad_sector, 0);
+    let disc = make_test_disc(10_000, "UHD");
+    let r = disc.mkv_staging_ranges(&mut src, &[]).expect("scope");
+    assert!(covers(&r, 9_999), "the anchor it mounted by");
+}
