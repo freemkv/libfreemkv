@@ -74,8 +74,8 @@ pub enum ClpiVsMplsClass {
     /// PID seen in CLPI ProgramInfo but no MPLS STN table references
     /// it. Orphan on disc.
     ClpiOnly,
-    /// PID seen in MPLS STN table but no CLPI ProgramInfo includes it.
-    /// One of our parsers probably has a bug.
+    /// PID seen in MPLS STN table but no CLPI ProgramInfo includes it: the disc has no `.clpi`
+    /// for that clip, its `.clpi` leaves the stream out, or one of our parsers has a bug.
     MplsOnly,
     /// Both sources see this PID with the same coding_type + language.
     Match,

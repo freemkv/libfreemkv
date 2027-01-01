@@ -41,19 +41,22 @@ struct UnknownParts {
     seen: std::collections::BTreeSet<String>,
     /// Total occurrences, including ones past the retention cap.
     total: usize,
+    /// A distinct component was left out of `seen`.
+    truncated: bool,
 }
 
 impl UnknownParts {
     fn record(&mut self, part: &str) {
         self.total = self.total.saturating_add(1);
-        if self.seen.len() >= MAX_REPORTED_UNKNOWN {
-            return;
-        }
         // Char-wise truncation: `part` is uppercased disc text, not
         // guaranteed ASCII, and slicing by byte offset could split a
         // multi-byte char and panic.
-        self.seen
-            .insert(part.chars().take(MAX_UNKNOWN_LEN).collect());
+        let name: String = part.chars().take(MAX_UNKNOWN_LEN).collect();
+        if self.seen.len() < MAX_REPORTED_UNKNOWN {
+            self.seen.insert(name);
+        } else if !self.seen.contains(&name) {
+            self.truncated = true;
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -70,7 +73,7 @@ impl UnknownParts {
             components = ?names,
             distinct = self.seen.len(),
             occurrences = self.total,
-            truncated = self.seen.len() >= MAX_REPORTED_UNKNOWN,
+            truncated = self.truncated,
             "pixelogic: uncatalogued token components in this disc's label blob; \
              any editorial meaning they carry (forced / SDH / commentary / dub) \
              was NOT applied to the affected streams"
