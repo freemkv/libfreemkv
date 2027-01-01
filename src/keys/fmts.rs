@@ -485,49 +485,19 @@ pub(crate) fn filter_addressable_segments(
 pub(crate) fn gap_cuts(
     forensic_ranges: &[(u32, u32, usize, crate::decrypt::Phase)],
 ) -> Vec<(u32, u32)> {
-    let mut all: Vec<(u32, u32)> = forensic_ranges
-        .iter()
-        .map(|&(s, e, _, _)| (s, e))
-        .filter(|&(s, e)| s < e)
-        .collect();
-    all.sort_unstable();
-    let mut cuts: Vec<(u32, u32)> = Vec::with_capacity(all.len());
-    for (s, e) in all {
-        match cuts.last_mut() {
-            Some(last) if s <= last.1 => last.1 = last.1.max(e),
-            _ => cuts.push((s, e)),
-        }
-    }
-    cuts
+    let ends = forensic_ranges.iter().map(|r| (r.0, r.1));
+    super::evidence::sorted_ranges(ends.filter(|r| r.0 < r.1).collect())
 }
 
-// Back-fill LBA gaps NOT covered by forensic segment ranges with the base Unit Key, so the map
-// is a COMPLETE positive list over the title's content extents.
+// Back-fill LBA gaps of `content` (`(start, count)`) NOT covered by forensic segment ranges with
+// the base Unit Key, so the map is a COMPLETE positive list over the title's content extents.
 pub(crate) fn fill_gaps(
-    extents: &[crate::disc::Extent],
+    content: &[(u32, u32)],
     cuts: &[(u32, u32)],
     base_idx: usize,
-) -> Vec<(u32, u32, usize, crate::decrypt::Phase)> {
-    let mut fills = Vec::new();
-    for ext in extents {
-        let end = ext.start_lba.saturating_add(ext.sector_count);
-        let mut cur = ext.start_lba;
-        // Disjoint and sorted, so their ends ascend too.
-        for &(cs, ce) in &cuts[cuts.partition_point(|c| c.1 <= cur)..] {
-            super::step();
-            if cs >= end {
-                break;
-            }
-            if cs > cur {
-                fills.push((cur, cs, base_idx, crate::decrypt::Phase::All));
-            }
-            cur = cur.max(ce);
-        }
-        if cur < end {
-            fills.push((cur, end, base_idx, crate::decrypt::Phase::All));
-        }
-    }
-    fills
+) -> impl Iterator<Item = (u32, u32, usize, crate::decrypt::Phase)> {
+    let free = crate::whole_disc::subtract_ranges(content, cuts).into_iter();
+    free.map(move |(s, e)| (s, e, base_idx, crate::decrypt::Phase::All))
 }
 
 #[cfg(test)]
@@ -536,7 +506,11 @@ pub(crate) fn fill_base_key_gaps(
     forensic_ranges: &[(u32, u32, usize, crate::decrypt::Phase)],
     base_idx: usize,
 ) -> Vec<(u32, u32, usize, crate::decrypt::Phase)> {
-    fill_gaps(extents, &gap_cuts(forensic_ranges), base_idx)
+    let content: Vec<_> = extents
+        .iter()
+        .map(|e| (e.start_lba, e.sector_count))
+        .collect();
+    fill_gaps(&content, &gap_cuts(forensic_ranges), base_idx).collect()
 }
 
 #[cfg(test)]

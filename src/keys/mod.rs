@@ -36,7 +36,7 @@ thread_local! {
 }
 
 #[inline]
-fn step() {
+pub(crate) fn step() {
     #[cfg(test)]
     STEPS.with(|n| n.set(n.get() + 1));
 }
@@ -556,21 +556,8 @@ impl KeyRing {
 
     // Whether every sector of `extents` lies in a piece this set resolved.
     pub(crate) fn covers_extents(&self, extents: &[crate::disc::Extent]) -> bool {
-        let mut spans: Vec<(u64, u64)> = self
-            .0
-            .spans
-            .iter()
-            .map(|&(s, n, _)| (s as u64, s as u64 + n as u64))
-            .collect();
-        spans.sort_unstable();
-        // Touching or overlapping spans become one.
-        spans.dedup_by(|next, held| {
-            let joined = next.0 <= held.1;
-            if joined {
-                held.1 = held.1.max(next.1);
-            }
-            joined
-        });
+        let ends = |&(s, n, _): &UnitSpan| (u64::from(s), u64::from(s) + u64::from(n));
+        let spans = evidence::joined_ranges::<u64>(self.0.spans.iter().map(ends).collect(), true);
         extents.iter().all(|e| {
             let at = u64::from(e.start_lba);
             let end = at + u64::from(e.sector_count);
@@ -695,21 +682,13 @@ impl KeyRing {
         i.scope = KeyScope::WholeDisc;
         // Arrival spans must be disjoint: overlapping extents (a clip played twice, or one
         // inside another) merge into one span. Adjacent clips keep their own unit grids.
-        let mut ranges: Vec<(u32, u32)> = title
+        let ranges: Vec<(u32, u32)> = title
             .extents
             .iter()
             .filter(|e| e.sector_count > 0)
             .map(|e| (e.start_lba, e.start_lba.saturating_add(e.sector_count)))
             .collect();
-        ranges.sort_unstable();
-        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
-        for (s, e) in ranges {
-            match merged.last_mut() {
-                Some(last) if s < last.1 => last.1 = last.1.max(e),
-                _ => merged.push((s, e)),
-            }
-        }
-        for (s, e) in merged {
+        for (s, e) in evidence::joined_ranges(ranges, false) {
             i.add_unproven(evidence::Piece {
                 spans: vec![(s, e - s, s as u64)],
                 titles: Vec::new(),
