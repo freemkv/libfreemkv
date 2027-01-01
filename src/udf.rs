@@ -572,7 +572,7 @@ impl UdfFs {
             if !e.is_dir && in_stream {
                 // Only its descriptors are staged; an unmappable stream file is no obstacle.
                 if let Err(e) = self.extents_abs_noting(reader, e.meta_lba, &mut aeds)
-                    && crate::whole_disc::fatal(&e)
+                    && crate::keys::evidence::fatal_read_of(reader, &e)
                 {
                     return Err(e);
                 }
@@ -1150,7 +1150,7 @@ fn read_anchor(reader: &mut dyn SectorSource, capacity: u32) -> Result<(u32, [u8
         Ok(()) if has_anchor_tag(&avdp) => return Ok((ANCHOR_LBA, avdp)),
         // Read fine, no anchor: not a UDF disc unless a backup says otherwise.
         Ok(()) => Error::UdfNotFilesystem,
-        Err(e) if crate::whole_disc::fatal(&e) => return Err(e),
+        Err(e) if crate::keys::evidence::fatal_read_of(reader, &e) => return Err(e),
         Err(e) => e,
     };
     let last = capacity.saturating_sub(1);
@@ -1161,7 +1161,7 @@ fn read_anchor(reader: &mut dyn SectorSource, capacity: u32) -> Result<(u32, [u8
         }
         match read_sector(reader, lba, &mut avdp) {
             Ok(()) => {}
-            Err(e) if crate::whole_disc::fatal(&e) => return Err(e),
+            Err(e) if crate::keys::evidence::fatal_read_of(reader, &e) => return Err(e),
             Err(_) => continue,
         }
         if has_anchor_tag(&avdp) && avdp[12..16] == lba.to_le_bytes() {
@@ -1384,7 +1384,9 @@ fn mount(reader: &mut dyn SectorSource, scan: bool, capacity: u32) -> Result<Udf
                             meta_icb = icb;
                             fe = Some(lba);
                         }
-                        Err(e) if crate::whole_disc::fatal(&e) => return Err(e),
+                        Err(e) if crate::keys::evidence::fatal_read_of(reader, &e) => {
+                            return Err(e);
+                        }
                         Ok(()) => {}
                         Err(e) => mirror_err = Some(e),
                     }

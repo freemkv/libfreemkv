@@ -6,6 +6,7 @@
 //! unit grid ([`UnitAligned`]).
 
 use crate::error::{Error, Result};
+use crate::keys::evidence::fatal_read_of;
 use crate::sector::{DecryptingSectorSource, SectorSource};
 
 /// Sectors in one AACS aligned unit (6144 bytes).
@@ -59,15 +60,20 @@ pub(crate) fn prepare_decrypted_names<S: SectorSource>(
     // A sector that hangs the drive is damage here too: the copy goes on without the rename.
     let mut reads = crate::disc::ScanReads::new(&mut reader);
     let plan = crate::udf::read_name_patches(&mut reads, DECRYPTED_NAME_RULES);
-    let plan = match reads.verdict(plan) {
+    let plan = reads.verdict(plan);
+    // An image's failed read is one bad range; a drive's is a dead bus.
+    let plan = match plan {
         Ok(Some(plan)) => plan,
         Ok(None) if !require_udf => return Ok(reader),
         // Renaming takes no backup structures: an image that mounts only by one keeps its names.
         Ok(None) => {
             let mut reads = crate::disc::ScanReads::new(&mut reader);
             let mounted = crate::udf::read_filesystem_sized(&mut reads, capacity);
-            match reads.verdict(mounted) {
-                Err(e) if fatal(&e) || matches!(e, Error::UdfNotFilesystem) => return Err(e),
+            let mounted = reads.verdict(mounted);
+            match mounted {
+                Err(e) if fatal_read_of(&reader, &e) || matches!(e, Error::UdfNotFilesystem) => {
+                    return Err(e);
+                }
                 // As a damaged primary mount below: copy without the rename.
                 Err(e) => {
                     tracing::warn!(
@@ -86,7 +92,7 @@ pub(crate) fn prepare_decrypted_names<S: SectorSource>(
                 }
             }
         }
-        Err(e) if fatal(&e) => return Err(e),
+        Err(e) if fatal_read_of(&reader, &e) => return Err(e),
         // Damaged or unexpected metadata: copy without the rename, as 1.8.4 did.
         Err(e) => {
             tracing::warn!(
