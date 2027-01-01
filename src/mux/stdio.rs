@@ -35,6 +35,8 @@ pub struct StdioStream {
     timings: Vec<crate::pes::TrackTiming>,
     /// Frames carry the DiscardPadding extension (FMKV header v2).
     padded: bool,
+    /// The write side's output was ended, complete or cut short.
+    ended: bool,
 }
 
 impl StdioStream {
@@ -76,6 +78,7 @@ impl StdioStream {
             meta_parsed: false,
             timings: Vec::new(),
             padded: false,
+            ended: false,
         }
     }
 
@@ -94,6 +97,7 @@ impl StdioStream {
             meta_parsed: false,
             timings: Vec::new(),
             padded: false,
+            ended: false,
         }
     }
 
@@ -117,40 +121,21 @@ impl StdioStream {
             return Ok(());
         }
         if let Some(ref mut r) = self.reader {
-            // stdin cannot rewind, so any header failure after bytes were consumed is an error
-            // (never a misaligned frame read); only a clean zero-byte EOF is headerless.
-            let mut counted = Counted { inner: r, n: 0 };
-            let header = meta::read_header(&mut counted)?;
-            if header.is_none() && counted.n > 0 {
+            // stdin cannot rewind: a missing header, an empty input included, is an error.
+            let Some(m) = meta::read_header(r)? else {
                 return Err(crate::error::Error::NoMetadata.into());
-            }
-            if let Some(m) = header {
-                self.disc_title = m.to_title();
-                self.timings = (0..self.disc_title.streams.len())
-                    .map(|i| m.timing(i))
-                    .collect();
-                self.padded = m.frame_padding;
-                self.meta_parsed = true;
-            }
+            };
+            self.disc_title = m.to_title();
+            self.timings = (0..self.disc_title.streams.len())
+                .map(|i| m.timing(i))
+                .collect();
+            self.padded = m.frame_padding;
+            self.meta_parsed = true;
         }
         // Set only on success: a failed header leaves the next read() failing, not parsing
         // mid-header bytes as frames.
         self.header_read = true;
         Ok(())
-    }
-}
-
-// Counts the bytes a header probe consumed from a non-rewindable reader.
-struct Counted<'a, R: ?Sized> {
-    inner: &'a mut R,
-    n: u64,
-}
-
-impl<R: Read + ?Sized> Read for Counted<'_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let got = self.inner.read(buf)?;
-        self.n += got as u64;
-        Ok(got)
     }
 }
 
@@ -223,6 +208,21 @@ impl crate::pes::PesSink for StdioStream {
         if let Some(w) = &mut self.writer {
             w.flush()?;
         }
+        self.ended = true;
+        Ok(())
+    }
+
+    // The wire has no end marker: a lone byte is a cut frame header, which the reader reports
+    // as an unexpected end instead of a complete title.
+    fn finish_incomplete(&mut self) -> io::Result<()> {
+        if self.writer.is_none() || std::mem::replace(&mut self.ended, true) {
+            return Ok(());
+        }
+        self.ensure_header_written()?;
+        if let Some(w) = &mut self.writer {
+            w.write_all(&[0])?;
+            w.flush()?;
+        }
         Ok(())
     }
 
@@ -243,6 +243,15 @@ impl crate::pes::PesSink for StdioStream {
         }
         let tracks = self.disc_title.streams.len();
         super::network::set_timing(&mut self.timings, track, timing, tracks)
+    }
+}
+
+// A sink dropped before its end is cut short, as a `network://` sink is.
+impl Drop for StdioStream {
+    fn drop(&mut self) {
+        if self.header_written {
+            let _ = crate::pes::PesSink::finish_incomplete(self);
+        }
     }
 }
 
