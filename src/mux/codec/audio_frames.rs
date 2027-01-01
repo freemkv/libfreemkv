@@ -27,7 +27,7 @@ const MAX_HOLD: usize = 64 * 1024;
 // Most bytes buffered across packets before the stream is judged corrupt and the packet dropped.
 const MAX_BUFFERED: usize = 1024 * 1024;
 // Longest search for the header behind a free-format MPEG one (the Layer II ceiling).
-const MAX_FREE_SEARCH: usize = 1152 * 4;
+const MAX_FREE_SEARCH: usize = super::mpegaudio::MAX_FREE_L2_BYTES;
 
 // Test-only counts of the bytes searched for twin candidates, walked to place locks and
 // searched inside doubtful lengths, pinning those work bounds.

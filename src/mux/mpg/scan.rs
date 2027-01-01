@@ -277,7 +277,7 @@ fn probe_mpeg_audio(es: &[u8]) -> (Codec, AudioChannels, SampleRate) {
 fn probe_lpcm(es: &[u8]) -> (AudioChannels, SampleRate) {
     match es {
         [_, b, ..] => {
-            let hz = [48_000, 96_000, 44_100, 32_000][usize::from(b >> 4 & 3)];
+            let hz = crate::mux::codec::lpcm::DVD_RATES[usize::from(b >> 4 & 3)];
             (
                 AudioChannels::from_count((b & 7) + 1),
                 SampleRate::from_hz(hz),

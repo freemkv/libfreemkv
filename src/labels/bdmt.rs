@@ -166,11 +166,11 @@ fn lang_code_from_filename(name: &str) -> Option<String> {
 
 /// Tuple returned by [`parse_bdmt_xml`]: `(title, description?, disc_set?)`.
 /// Aliased so the function signature isn't a clippy::type-complexity offender.
-pub(crate) type BdmtFields = (String, Option<String>, Option<(u32, u32)>);
+type BdmtFields = (String, Option<String>, Option<(u32, u32)>);
 
 // Parse one bdmt_<lang>.xml document into (title, description?, disc_set?). None if no title
 // could be located.
-pub(crate) fn parse_bdmt_xml(xml_text: &str) -> Option<BdmtFields> {
+fn parse_bdmt_xml(xml_text: &str) -> Option<BdmtFields> {
     let title = cap_text(extract_title(xml_text)?);
     let description = xml::text(xml_text, "description")
         .and_then(|s| field_text(&s))
@@ -276,7 +276,7 @@ pub(crate) fn display_text(s: &str) -> String {
 
 /// True for the generic `Blu-ray` some discs (Warner's non-English bdmt files) put where
 /// the title belongs: not a title, so callers skip to the next candidate.
-pub(crate) fn is_placeholder_title(title: &str) -> bool {
+fn is_placeholder_title(title: &str) -> bool {
     title.trim().eq_ignore_ascii_case("Blu-ray")
 }
 

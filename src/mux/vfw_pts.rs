@@ -96,7 +96,7 @@ impl VfwPts {
     }
 
     /// Take one frame in read order (its `pts` is the block timestamp).
-    pub(crate) fn push(&mut self, mut frame: PesFrame) {
+    pub(crate) fn push(&mut self, frame: PesFrame) {
         let Self {
             tracks,
             queue,
@@ -132,7 +132,6 @@ impl VfwPts {
                             "mkv read-back: a VC-1 picture's type could not be read; such pictures keep their decode timestamp as PTS"
                         );
                     }
-                    frame.pts = dts;
                     queue.push_back((frame, true));
                 }
             }

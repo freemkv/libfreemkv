@@ -59,6 +59,7 @@ pub(crate) mod mpg;
 pub(crate) mod network;
 pub(crate) mod null;
 pub(crate) mod pes_output;
+pub(crate) mod picture;
 pub(crate) mod ps;
 pub(crate) mod resync;
 pub(crate) mod stdio;

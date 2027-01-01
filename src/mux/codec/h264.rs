@@ -5,13 +5,15 @@
 //! non-IDR recovery points BD titles use — see the intra promotion in `parse`).
 //! Each PES packet = one access unit = one frame.
 
+#[cfg(test)]
+use super::PARAM_REASSERT_REALLOCS;
 use super::coding::{CodingType, PictureInfo};
-use super::decodable::{Decodable, Need};
+use super::decodable::{Need, PictureOut};
 use super::reorder::PicOrder;
 use super::startcode::{BitReader, find_start_code, skip_start_code};
 use super::{
-    CodecParser, Frame, MAX_REASSERT_BYTES, PesPacket, ReassertCredit, kept_set, pts_or_last,
-    pts_to_ns, warn_oversized_param_set,
+    CodecParser, Frame, PARAM_REASSERT_HEADROOM, ParamSet, PesPacket, ReassertCredit,
+    lead_with_param_sets, pts_to_ns, push_length_prefixed,
 };
 
 /// H.264 NAL unit types we care about.
@@ -38,23 +40,8 @@ fn h264_slice_coding_type(slice_type: u32) -> Option<CodingType> {
 /// codecPrivate, detects IDR keyframes, and converts each PES access unit into
 /// length-prefixed NAL units. Implements [`CodecParser`].
 pub struct H264Parser {
-    // First-seen SPS/PPS seed the MKV codecPrivate (avcC). A stream may redefine
-    // a set mid-title under the same id with a different body; that occurrence
-    // must be emitted in-band, or it decodes against the stale avcC copy.
-    sps: Option<Vec<u8>>,
-    pps: Option<Vec<u8>>,
-    // Currently-active body of each type, distinct from the fixed `sps`/`pps`
-    // codecPrivate copy. Must be re-asserted in-band at every keyframe that
-    // doesn't carry it, or a decoder reverts to the stale avcC copy.
-    cur_sps: Option<Vec<u8>>,
-    cur_pps: Option<Vec<u8>>,
-    /// Whether the first-seen set can seed codecPrivate.
-    sps_ok: bool,
-    pps_ok: bool,
-    /// Display-order PTS reconstruction, enabled only on the program-stream
-    /// (HD-DVD EVO) path where the source stamps a PTS once per GOP. `None` on
-    /// the BD/UHD transport path, which carries a per-frame PTS.
-    reorder: Option<super::reorder::SparsePtsReorder>,
+    sps: ParamSet,
+    pps: ParamSet,
     /// MVC dependent-view (Blu-ray 3D right-eye) passthrough mode. When set, the
     /// parser does NOT strip SPS/PPS (nor re-assert at keyframes): every NAL —
     /// subset SPS (type 15), prefix (14), coded-slice-extension (20), PPS (8) —
@@ -64,12 +51,10 @@ pub struct H264Parser {
     mvc_passthrough: bool,
     /// An oversized parameter set was reported.
     oversized_warned: bool,
-    /// Which pictures decode from the pictures this output holds (not the MVC dependent
-    /// view, whose access units follow their base picture's fate).
-    decodable: Decodable,
-    /// What each frame held by `reorder` needs, in decode order.
-    needs: std::collections::VecDeque<Need>,
-    /// Slice-header layout of the active SPS, for field pairing and `reorder`.
+    /// PTS reordering, and which pictures decode from the pictures this output holds (not the
+    /// MVC dependent view, whose access units follow their base picture's fate).
+    pictures: PictureOut,
+    /// Slice-header layout of the active SPS, for field pairing and display reordering.
     order_sps: Option<SpsDtsInfo>,
     /// `(frame_num, bottom_field_flag, is a reference)` of a field picture still waiting for
     /// its second field.
@@ -78,8 +63,6 @@ pub struct H264Parser {
     last_keyframe: bool,
     /// A gap was seen and no frame has carried its flag yet.
     gap: bool,
-    /// PTS (ns) of the last frame: a PES without a timestamp repeats it.
-    last_pts_ns: Option<i64>,
     reassert: ReassertCredit,
 }
 
@@ -93,22 +76,15 @@ impl H264Parser {
     /// Create a fresh H.264 parser with no parameter sets captured yet.
     pub fn new() -> Self {
         Self {
-            sps: None,
-            pps: None,
-            cur_sps: None,
-            cur_pps: None,
-            sps_ok: false,
-            pps_ok: false,
-            reorder: None,
+            sps: ParamSet::default(),
+            pps: ParamSet::default(),
             mvc_passthrough: false,
             oversized_warned: false,
-            decodable: Decodable::new(false),
-            needs: std::collections::VecDeque::new(),
+            pictures: PictureOut::new(false),
             order_sps: None,
             unpaired_field: None,
             last_keyframe: false,
             gap: false,
-            last_pts_ns: None,
             reassert: ReassertCredit::new(),
         }
     }
@@ -117,7 +93,7 @@ impl H264Parser {
     /// No-op (leaves timestamps as parsed) for a transport-stream source.
     pub(crate) fn with_ps_reorder(mut self, enabled: bool) -> Self {
         if enabled {
-            self.reorder = Some(super::reorder::SparsePtsReorder::new());
+            self.pictures = PictureOut::reordering();
         }
         self
     }
@@ -128,55 +104,10 @@ impl H264Parser {
         self.mvc_passthrough = enabled;
         self
     }
-
-    /// Route a finished frame through the PTS reorderer when enabled, then keep it
-    /// only if it decodes from what this output holds.
-    fn finish(
-        &mut self,
-        explicit: Option<i64>,
-        dts: Option<i64>,
-        order: Option<PicOrder>,
-        frame: Frame,
-        need: Need,
-    ) -> Vec<Frame> {
-        match self.reorder.as_mut() {
-            Some(r) => {
-                self.needs.push_back(need);
-                let out = r.push_ordered(explicit, order, frame);
-                self.decide(out)
-            }
-            None => self
-                .decodable
-                .admit(frame, need, explicit, dts)
-                .into_iter()
-                .collect(),
-        }
-    }
-
-    // Decide frames the reorderer released (decode order, display PTS assigned).
-    fn decide(&mut self, frames: Vec<Frame>) -> Vec<Frame> {
-        frames
-            .into_iter()
-            .filter_map(|f| {
-                let need = self.needs.pop_front().unwrap_or(Need::Nothing);
-                let pts = Some(f.pts_ns);
-                self.decodable.admit(f, need, pts, None)
-            })
-            .collect()
-    }
 }
 
-// Bytes reserved at the front of every assembled access unit so the keyframe
-// param-set re-assert (SPS+PPS) can splice in without reallocating. Oversized
-// sets just reallocate once — correctness is unaffected. Mirrors HEVC parser.
-const PARAM_REASSERT_HEADROOM: usize = 1024;
-
-// Per-thread count of keyframe re-asserts that had to reallocate. Test-only:
-// proves the splice stays in-place rather than reasoning about it. See
-// `keyframe_param_reassert_does_not_reallocate_the_frame`. Mirrors HEVC.
 #[cfg(test)]
 thread_local! {
-    static PARAM_REASSERT_REALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SPS_PARSED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -206,17 +137,6 @@ fn unescape_ebsp(ebsp: &[u8], max_octets: usize) -> Vec<u8> {
     out
 }
 
-/// Append `nal` to `out` as a 4-byte big-endian length prefix + body. A NAL
-/// longer than `u32::MAX` can't be length-prefixed in the 4-byte field, so it
-/// is skipped rather than mis-framed. Unreachable in practice (no AU > 4 GiB).
-fn push_length_prefixed(out: &mut Vec<u8>, nal: &[u8]) {
-    let Ok(len) = u32::try_from(nal.len()) else {
-        return;
-    };
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(nal);
-}
-
 // Whether a parameter set can seed the avcC.
 fn sps_usable(n: &[u8]) -> bool {
     (4..=0xFFFF).contains(&n.len()) && parse_sps_dts_info(n).is_some()
@@ -224,43 +144,6 @@ fn sps_usable(n: &[u8]) -> bool {
 
 fn pps_usable(n: &[u8]) -> bool {
     (2..=0xFFFF).contains(&n.len())
-}
-
-// Handle an SPS/PPS NAL: strip/emit decision is against the ACTIVE set `cur`, not codecPrivate
-// `first`, so a switch back to the first-seen body is still told to the decoder.
-fn handle_param_set(
-    first: &mut Option<Vec<u8>>,
-    cur: &mut Option<Vec<u8>>,
-    first_ok: &mut bool,
-    nal: &[u8],
-    frame_data: &mut Vec<u8>,
-    usable: fn(&[u8]) -> bool,
-    warned: &mut bool,
-) {
-    let is_first = first.is_none();
-    let changed = cur.as_deref() != Some(nal);
-    // A first set that cannot be used gives way to the first one that can.
-    if is_first || (changed && !*first_ok) {
-        let ok = usable(nal);
-        if is_first || ok {
-            *first = Some(kept_set(nal)); // seeds codecPrivate
-            *first_ok = ok;
-        }
-    }
-    if changed {
-        *cur = Some(kept_set(nal));
-    }
-    let oversized = nal.len() > MAX_REASSERT_BYTES;
-    if changed && oversized {
-        warn_oversized_param_set("h264", nal.len(), warned);
-    }
-    // Strip the seeding occurrence (the decoder gets it from codecPrivate) and any NAL that
-    // does not change the active set. An oversized first set is not re-asserted later, so it
-    // goes out once here.
-    if !changed || (is_first && !oversized) {
-        return;
-    }
-    push_length_prefixed(frame_data, nal);
 }
 
 impl CodecParser for H264Parser {
@@ -317,27 +200,23 @@ impl CodecParser for H264Parser {
                 // in-band on any change. In MVC passthrough these fall through to
                 // the default arm so subset SPS/PPS stay in-band (self-contained AU).
                 NAL_SPS if !mvc => {
-                    if self.cur_sps.as_deref() != Some(nal) {
+                    if self.sps.cur.as_deref() != Some(nal) {
                         self.order_sps = parse_sps_dts_info(nal).or(self.order_sps);
                     }
-                    handle_param_set(
-                        &mut self.sps,
-                        &mut self.cur_sps,
-                        &mut self.sps_ok,
+                    self.sps.handle(
+                        "h264",
                         nal,
-                        &mut inband_sps,
                         sps_usable,
+                        &mut inband_sps,
                         &mut self.oversized_warned,
                     );
                 }
                 NAL_PPS if !mvc => {
-                    handle_param_set(
-                        &mut self.pps,
-                        &mut self.cur_pps,
-                        &mut self.pps_ok,
+                    self.pps.handle(
+                        "h264",
                         nal,
-                        &mut inband_pps,
                         pps_usable,
+                        &mut inband_pps,
                         &mut self.oversized_warned,
                     );
                 }
@@ -381,7 +260,7 @@ impl CodecParser for H264Parser {
                             _ => all_vcl_intra = false,
                         }
                     }
-                    if is_slice && !saw_vcl && self.reorder.is_some() {
+                    if is_slice && !saw_vcl && self.pictures.reorders() {
                         let sps = self.order_sps.as_ref();
                         order = sps.and_then(|s| parse_slice_order(nal, s));
                     }
@@ -451,39 +330,14 @@ impl CodecParser for H264Parser {
         // Repeat the active SPS/PPS at every keyframe the credit covers: a decoder that dropped one
         // recovers, and a stale avcC re-apply can't revert it. A type this AU redefined goes in-band
         // instead, in its place.
-        {
-            let repeat = keyframe && !mvc;
-            let [sps, pps] = self.reassert.take_all([
-                (self.cur_sps.as_deref()).filter(|_| repeat && inband_sps.is_empty()),
-                (self.cur_pps.as_deref()).filter(|_| repeat && inband_pps.is_empty()),
-            ]);
-            let mut prefix = Vec::new();
-            for (inband, active) in [(&inband_sps, sps), (&inband_pps, pps)] {
-                prefix.extend_from_slice(inband);
-                if let Some(active) = active {
-                    push_length_prefixed(&mut prefix, active);
-                }
-            }
-            if !prefix.is_empty() {
-                // Splice prefix into frame_data in place, sized via
-                // PARAM_REASSERT_HEADROOM to avoid the extra whole-frame alloc+copy
-                // per keyframe this used to cost. Mirrors the HEVC parser's fix.
-                #[cfg(test)]
-                let cap_before = frame_data.capacity();
-                frame_data.splice(0..0, prefix);
-                #[cfg(test)]
-                if frame_data.capacity() != cap_before {
-                    PARAM_REASSERT_REALLOCS.with(|c| c.set(c.get() + 1));
-                }
-            }
-        }
+        lead_with_param_sets(
+            &mut frame_data,
+            [(&inband_sps, &self.sps), (&inband_pps, &self.pps)],
+            keyframe && !mvc,
+            &mut self.reassert,
+        );
 
-        // Reordering assigns its own times; without it a missing one must not read as 0.
-        let pts_ns = if self.reorder.is_some() {
-            explicit_pts.unwrap_or(0)
-        } else {
-            pts_or_last(explicit_pts, &mut self.last_pts_ns)
-        };
+        let pts_ns = self.pictures.frame_pts(explicit_pts);
         let frame = Frame {
             // Coding-type only: H.264 field order is not decoded here, so
             // `field_order()` stays `None` — honestly absent, never guessed.
@@ -496,25 +350,17 @@ impl CodecParser for H264Parser {
             data: frame_data,
             duration_ns: None,
         };
-        self.finish(explicit_pts, dts, order, frame, need)
+        self.pictures.finish(explicit_pts, dts, order, frame, need)
     }
 
     fn flush(&mut self) -> Vec<Frame> {
-        let out = match self.reorder.as_mut() {
-            Some(r) => {
-                let out = r.flush();
-                self.decide(out)
-            }
-            None => Vec::new(),
-        };
-        self.decodable.drops.report("h264");
-        out
+        self.pictures.flush("h264")
     }
 
     fn codec_private(&self) -> Option<Vec<u8>> {
         // Build AVCDecoderConfigurationRecord from SPS + PPS
-        let sps = self.sps.as_ref()?;
-        let pps = self.pps.as_ref()?;
+        let sps = self.sps.first.as_ref()?;
+        let pps = self.pps.first.as_ref()?;
 
         if sps.len() < 4 {
             return None;
@@ -568,7 +414,7 @@ impl CodecParser for H264Parser {
     }
 
     fn lost_units(&self) -> u64 {
-        self.decodable.drops.lost()
+        self.pictures.lost()
     }
 }
 

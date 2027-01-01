@@ -120,14 +120,18 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
     })
 }
 
+// Tags opening the feature section, the authoritative one first.
+const FPL_TAG: &str = "FPL_";
+const MAIN_TAG: &str = "SEG_MainFeature";
+
 // Where the feature section starts: the first printable run that begins with `FPL_`, else with
 // `SEG_MainFeature` (see `assign_labels`). The string cap then counts from there.
 fn feature_start(data: &[u8]) -> Option<usize> {
-    [&b"FPL_"[..], &b"SEG_MainFeature"[..]]
+    [FPL_TAG.as_bytes(), MAIN_TAG.as_bytes()]
         .into_iter()
         .find_map(|tag| {
             memchr::memmem::find_iter(data, tag)
-                .find(|&at| at == 0 || !(0x20..=0x7E).contains(&data[at - 1]))
+                .find(|&at| at == 0 || !text::PRINTABLE.contains(&data[at - 1]))
         })
 }
 
@@ -138,7 +142,7 @@ fn assign_labels(strings: &[String], unknown: &mut UnknownParts) -> Vec<StreamLa
     // The authoritative per-feature stream list lives in `FPL_` (FeaturePlaylist), in
     // STN order. `SEG_*` menu segments can carry stray tokens, so anchor on `FPL_` when
     // present; fall back to `SEG_MainFeature` only if no `FPL_` section exists.
-    let has_fpl = strings.iter().any(|s| s.starts_with("FPL_"));
+    let has_fpl = strings.iter().any(|s| s.starts_with(FPL_TAG));
 
     let mut labels = Vec::new();
     let mut in_feature = false;
@@ -155,9 +159,9 @@ fn assign_labels(strings: &[String], unknown: &mut UnknownParts) -> Vec<StreamLa
     for s in strings {
         // Detect feature section start
         let is_start = if has_fpl {
-            s.starts_with("FPL_")
+            s.starts_with(FPL_TAG)
         } else {
-            s.starts_with("SEG_MainFeature")
+            s.starts_with(MAIN_TAG)
         };
         if is_start {
             if in_feature {
@@ -172,7 +176,7 @@ fn assign_labels(strings: &[String], unknown: &mut UnknownParts) -> Vec<StreamLa
         }
 
         // Detect section end
-        if in_feature && (s.starts_with("SEG_") || s.starts_with("SF_") || s.starts_with("FPL_")) {
+        if in_feature && (s.starts_with("SEG_") || s.starts_with("SF_") || s.starts_with(FPL_TAG)) {
             break;
         }
 

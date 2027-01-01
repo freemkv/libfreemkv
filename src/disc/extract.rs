@@ -796,20 +796,18 @@ fn extract_one_file<S: SectorSource>(
             // Clip the chunk to the remaining file size on the final extent.
             let remaining = pf.size.saturating_sub(written);
             let usable = chunk_bytes.min(remaining) as usize;
-            {
-                // Unreadable ranges were zero-filled by the extent walk; record the
-                // holes and keep going (no abort).
-                let lost = lost.min(usable as u64);
-                if stopped(file.write(&buf[..usable]))? {
-                    return Ok((fr, true));
-                }
-                // Encrypted data the reader blanked is unreadable, not good bytes.
-                let blanked = (dec.blanked_bytes() - blanked_before).min(usable as u64 - lost);
-                let bad = lost + blanked;
-                fr.bytes_good = fr.bytes_good.saturating_add(usable as u64 - bad);
-                fr.bytes_unreadable = fr.bytes_unreadable.saturating_add(bad);
-                *done_unreadable = done_unreadable.saturating_add(bad);
+            // Unreadable ranges were zero-filled by the extent walk; record the
+            // holes and keep going (no abort).
+            let lost = lost.min(usable as u64);
+            if stopped(file.write(&buf[..usable]))? {
+                return Ok((fr, true));
             }
+            // Encrypted data the reader blanked is unreadable, not good bytes.
+            let blanked = (dec.blanked_bytes() - blanked_before).min(usable as u64 - lost);
+            let bad = lost + blanked;
+            fr.bytes_good = fr.bytes_good.saturating_add(usable as u64 - bad);
+            fr.bytes_unreadable = fr.bytes_unreadable.saturating_add(bad);
+            *done_unreadable = done_unreadable.saturating_add(bad);
             written = written.saturating_add(usable as u64);
             *done_bytes = done_bytes.saturating_add(usable as u64);
             report(ctx, *done_bytes, *done_unreadable, total_bytes);

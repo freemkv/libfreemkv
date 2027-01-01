@@ -402,14 +402,14 @@ fn has_mpls_extension(name: &str) -> bool {
 }
 
 // Lowercase and trim the raw 3-char ISO 639-2 code.
-fn normalize_language(raw: &str) -> String {
+pub(super) fn normalize_language(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
 }
 
 /// Human-readable English name for an ISO 639-2 code, or empty if
 /// the code is unknown. Kept inline rather than in vocab because
 /// vocab is the *reverse* mapping (name → code).
-pub(crate) fn language_display_name(iso: &str) -> String {
+fn language_display_name(iso: &str) -> String {
     match iso {
         "eng" => "English",
         "fra" | "fre" => "French",
@@ -459,7 +459,7 @@ pub(crate) fn language_display_name(iso: &str) -> String {
 
 /// BD coding_type byte to codec name. Empty for a byte with no name here: VC-1, MVC, text
 /// subtitles, and values the spec does not define.
-pub(crate) fn codec_name(coding_type: u8) -> &'static str {
+fn codec_name(coding_type: u8) -> &'static str {
     use crate::consts::coding_type as c;
     match coding_type {
         c::MPEG2_VIDEO => "MPEG-2",

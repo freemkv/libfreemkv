@@ -10,7 +10,7 @@ use super::{CodecParser, Frame, PesPacket};
 
 const DTS_CORE_SYNC: [u8; 4] = [0x7F, 0xFE, 0x80, 0x01];
 // DTS-HD extension syncword.
-const DTS_HD_EXT_SYNC: [u8; 4] = [0x64, 0x58, 0x20, 0x25];
+pub(crate) const DTS_HD_EXT_SYNC: [u8; 4] = [0x64, 0x58, 0x20, 0x25];
 
 // What the wait for the next core has settled about the unit at the front of `acc`.
 #[derive(Clone, Copy, Default)]
@@ -1400,7 +1400,7 @@ fn core_header_drop_reason(au: &[u8]) -> Option<DropReason> {
 }
 
 // Channels per core AMODE, before the LFE (ETSI TS 102 114 Table 5-4).
-const DTS_AMODE_CHANNELS: [u8; DTS_AMODE_COUNT as usize] =
+pub(crate) const DTS_AMODE_CHANNELS: [u8; DTS_AMODE_COUNT as usize] =
     [1, 2, 2, 2, 2, 3, 3, 4, 4, 5, 6, 6, 6, 7, 8, 8];
 // Core EXT_AUDIO_ID of the XCh extension: one discrete rear-centre channel (DTS-ES 6.1).
 const DTS_EXT_AUDIO_XCH: u32 = 0;

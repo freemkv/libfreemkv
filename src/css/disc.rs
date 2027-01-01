@@ -360,7 +360,7 @@ impl DiscKeys {
         for (start, end, owner) in self.runs(lba, buf.len() / 2048) {
             let at = lba.saturating_add(start as u32);
             let run = &mut buf[start * 2048..end * 2048];
-            let keys = match owner {
+            match owner {
                 Some(i) => {
                     if matches!(self.groups[i].keys, DecryptKeys::None) {
                         self.key_from_run(i, at, run, fallback, scan)?;
@@ -372,15 +372,14 @@ impl DiscKeys {
                             self.unopened += sealed;
                         }
                     }
-                    continue;
                 }
                 None if self.hidden.is_some() => {
                     self.decrypt_hidden(at, run, fallback, scan)?;
-                    continue;
                 }
-                None => &mut *fallback,
-            };
-            crate::decrypt::decrypt_sectors(run, keys, 0)?;
+                None => {
+                    crate::decrypt::decrypt_sectors(run, fallback, 0)?;
+                }
+            }
         }
         Ok(())
     }

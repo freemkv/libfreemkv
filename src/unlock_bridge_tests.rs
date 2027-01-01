@@ -17,7 +17,7 @@ impl<F: FnMut() -> crate::error::Error + Send> crate::scsi::ScsiTransport for Er
 }
 
 fn adapt(e: impl FnMut() -> crate::error::Error + Send + 'static) -> fu::scsi::ScsiError {
-    let mut d = crate::drive::Drive::from_transport_for_test(Box::new(ErrTransport(e)));
+    let mut d = crate::drive::Drive::from_transport(Box::new(ErrTransport(e)));
     let mut adapter = ScsiAdapter::new(&mut d);
     let mut buf = [0u8; 0];
     adapter

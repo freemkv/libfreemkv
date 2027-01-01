@@ -12,12 +12,14 @@
 //! holds its output meanwhile), and one order guard keeps written DTS strictly increasing.
 //! Every anomaly is counted in [`DtsCounters`].
 
-use crate::disc::{Codec, VideoStream};
+use crate::disc::Codec;
 use crate::mux::codec::h264::{self, SpsDtsInfo};
 use crate::mux::codec::hevc;
 use crate::mux::codec::startcode::{find_start_code, skip_start_code};
-use crate::mux::codec::vc1;
 use std::collections::VecDeque;
+
+// Kept at this path for the MKV writer.
+pub(crate) use crate::mux::picture::settled_picture;
 
 /// Largest reorder depth honoured: H.264 MaxDpbFrames is at most 16. A larger parsed
 /// value (corrupt SPS) clamps here.
@@ -474,13 +476,13 @@ impl<'a> Iterator for LengthPrefixed<'a> {
 }
 
 // Units between Annex B start codes (the byte after `00 00 01` first).
-struct AnnexB<'a> {
+pub(super) struct AnnexB<'a> {
     es: &'a [u8],
     pos: Option<usize>,
 }
 
 impl<'a> AnnexB<'a> {
-    fn new(es: &'a [u8]) -> Self {
+    pub(super) fn new(es: &'a [u8]) -> Self {
         Self {
             es,
             pos: find_start_code(es, 0),
@@ -502,76 +504,6 @@ impl<'a> Iterator for AnnexB<'a> {
             }
         }
     }
-}
-
-/// Cropped luma size from the first SPS of an avcC/hvcC record.
-pub(crate) fn coded_picture_size(codec: Codec, record: &[u8]) -> Option<(u32, u32)> {
-    match codec {
-        Codec::H264 => {
-            let es = crate::mux::hevc::avcc_to_annex_b(record)?;
-            let sps = AnnexB::new(&es).find(|n| n.first().is_some_and(|b| b & 0x1F == 7))?;
-            h264::parse_sps_dts_info(sps)?.size
-        }
-        Codec::Hevc => {
-            let es = crate::mux::hevc::hvcc_to_annex_b(record)?;
-            let sps =
-                AnnexB::new(&es).find(|n| n.first().is_some_and(|b| (b >> 1) & 0x3F == 33))?;
-            hevc::parse_sps_size(sps)
-        }
-        _ => None,
-    }
-}
-
-/// The lines of a picture stored in whole macroblocks: 1088 for 1080, 2176 for 2160.
-pub(crate) fn picture_lines(w: u32, h: u32) -> u32 {
-    match (w, h) {
-        (1440 | 1920, 1088) => 1080,
-        (3840, 2176) => 2160,
-        _ => h,
-    }
-}
-
-/// `picture_lines`, unless the stated `aspect` has square pixels over every coded line: then
-/// none of them is padding.
-pub(crate) fn shown_lines(w: u32, h: u32, aspect: Option<(u32, u32)>) -> u32 {
-    match aspect.filter(|&(n, d)| n > 0 && d > 0) {
-        Some((n, d)) if u64::from(n) * u64::from(h) == u64::from(d) * u64::from(w) => h,
-        _ => picture_lines(w, h),
-    }
-}
-
-/// The coded size and display shape of a video track where both are known: a stated aspect,
-/// or a coded size that keeps the nominal shape. `None`: the writer keeps its own rule.
-pub(crate) fn settled_picture(v: &VideoStream, private: &[u8]) -> Option<((u32, u32), (u32, u32))> {
-    let nominal = v.resolution.pixels()?;
-    let (w, h) = match v.codec {
-        Codec::Mpeg2 => mpeg2_hd_size(private)?,
-        Codec::Vc1 => vc1::parse_vc1_resolution(vc1::seq_header_in(private)?)?,
-        codec => coded_picture_size(codec, private)?,
-    };
-    let size = (w, shown_lines(w, h, v.display_aspect));
-    if !(1..=0xFFFF).contains(&size.0) || !(1..=0xFFFF).contains(&size.1) {
-        return None;
-    }
-    if let Some(stated) = v.display_aspect.filter(|&(n, d)| n > 0 && d > 0) {
-        return Some((size, stated));
-    }
-    let same_shape =
-        u64::from(size.0) * u64::from(nominal.1) == u64::from(nominal.0) * u64::from(size.1);
-    (same_shape || (size == (1440, 1080) && nominal == (1920, 1080))).then_some((size, nominal))
-}
-
-// Size from an MPEG-2 sequence header, for HD only: SD keeps the writer's own rule, and so does
-// a size extension (ISO/IEC 13818-2 6.2.2.3), which no disc uses.
-fn mpeg2_hd_size(private: &[u8]) -> Option<(u32, u32)> {
-    let at = private.windows(4).position(|w| w == [0, 0, 1, 0xB3])?;
-    let b = private.get(at + 4..at + 7)?;
-    let w = u32::from(b[0]) << 4 | u32::from(b[1] >> 4);
-    let h = u32::from(b[1] & 0x0F) << 8 | u32::from(b[2]);
-    let extended = private.windows(7).any(|x| {
-        x[..4] == [0, 0, 1, 0xB5] && x[4] >> 4 == 1 && (x[5] & 0x01 != 0 || x[6] & 0xE0 != 0)
-    });
-    (!extended && (w > 720 || h > 576)).then_some((w, h))
 }
 
 /// One pushed IR frame awaiting `pop`.

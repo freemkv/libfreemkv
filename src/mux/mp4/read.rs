@@ -830,12 +830,9 @@ impl<R: Read + Seek> Mp4Reader<R> {
             // A coded size the resolution does not stand for is carried to a remux.
             if let DiscStream::Video(v) = &stream {
                 let (w, h) = (u32::from(width), u32::from(height));
-                let coded = (w, crate::mux::decode_ts::picture_lines(w, h));
+                let coded = (w, crate::mux::picture::picture_lines(w, h));
                 if width != 0 && height != 0 && v.resolution.pixels() != Some(coded) {
-                    let coded = (
-                        w,
-                        crate::mux::decode_ts::shown_lines(w, h, v.display_aspect),
-                    );
+                    let coded = (w, crate::mux::picture::shown_lines(w, h, v.display_aspect));
                     title.selection_evidence.declared.push(DeclaredTrack {
                         pid: v.pid,
                         default: false,

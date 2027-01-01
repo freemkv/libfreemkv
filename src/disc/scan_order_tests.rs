@@ -313,7 +313,7 @@ impl Rig {
             layer_answer: None,
         };
         f(&mut t);
-        let drive = Drive::from_transport_for_test(Box::new(t));
+        let drive = Drive::from_transport(Box::new(t));
         *halt.lock().unwrap() = Some(drive.halt_flag());
         Rig { drive, log }
     }
@@ -1706,7 +1706,7 @@ impl crate::scsi::ScsiTransport for ChangeOnTur {
 fn a_disc_change_told_before_an_identify_fails_no_read_after_it() {
     let changed = Arc::new(AtomicBool::new(false));
     let t = ChangeOnTur(ake(bd_disc(None), 0x0040), changed.clone());
-    let mut d = Drive::from_transport_for_test(Box::new(t));
+    let mut d = Drive::from_transport(Box::new(t));
     let mut buf = [0u8; 2048];
     d.read(256, 1, &mut buf, false)
         .expect("a sector of the disc");

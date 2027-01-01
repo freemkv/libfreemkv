@@ -338,7 +338,7 @@ impl<I: Send + 'static, R: Send + 'static> Pipeline<I, R> {
                 while let Ok(item) = rx.recv() {
                     let debug = debug_enabled();
                     if debug {
-                        tracing::debug!("Pipeline receive: item={}", std::any::type_name::<I>());
+                        tracing::debug!(target: "freemkv::pipeline", "Pipeline receive: item={}", std::any::type_name::<I>());
                     }
 
                     // Abandoned (grace expired, JoinHandle dropped): keep draining so a
@@ -367,12 +367,12 @@ impl<I: Send + 'static, R: Send + 'static> Pipeline<I, R> {
                         Ok(Flow::Stop) => {
                             stopped = true;
                             if debug {
-                                tracing::debug!("Pipeline: consumer returned Flow::Stop");
+                                tracing::debug!(target: "freemkv::pipeline", "Pipeline: consumer returned Flow::Stop");
                             }
                         }
                         Err(e) => {
                             if debug {
-                                tracing::debug!("Pipeline: apply error, stopping, err={:?}", e);
+                                tracing::debug!(target: "freemkv::pipeline", "Pipeline: apply error, stopping, err={:?}", e);
                             }
                             first_err = Some(e);
                             // Publish the failure so the producer stops feeding a dead
@@ -388,6 +388,7 @@ impl<I: Send + 'static, R: Send + 'static> Pipeline<I, R> {
                             // STALL event — a single slow apply. Keep it visible:
                             // its presence is a signal, not per-frame noise.
                             tracing::debug!(
+                                target: "freemkv::pipeline",
                                 "Pipeline apply: took {:.2}s, item={}",
                                 apply_elapsed.as_secs_f64(),
                                 std::any::type_name::<I>()
@@ -401,6 +402,7 @@ impl<I: Send + 'static, R: Send + 'static> Pipeline<I, R> {
                             let secs = summary_since.elapsed().as_secs_f64();
                             let avg_ms = (summary_nanos as f64 / summary_count as f64) / 1_000_000.0;
                             tracing::debug!(
+                                target: "freemkv::pipeline",
                                 "Pipeline apply summary: {} items in {:.1}s, avg {:.3}ms, {:.0} items/s, type={}",
                                 summary_count,
                                 secs,
@@ -421,6 +423,7 @@ impl<I: Send + 'static, R: Send + 'static> Pipeline<I, R> {
                     let secs = summary_since.elapsed().as_secs_f64();
                     let avg_ms = (summary_nanos as f64 / summary_count as f64) / 1_000_000.0;
                     tracing::debug!(
+                        target: "freemkv::pipeline",
                         "Pipeline apply summary (final): {} items in {:.1}s, avg {:.3}ms, type={}",
                         summary_count,
                         secs,
@@ -538,6 +541,7 @@ impl<I: Send + 'static, R: Send + 'static> Pipeline<I, R> {
                     if elapsed > Duration::from_millis(10) {
                         // BLOCKED event — back-pressure stall. Keep visible.
                         tracing::debug!(
+                            target: "freemkv::pipeline",
                             "Pipeline send: blocked {:.2}s, item={}",
                             elapsed.as_secs_f64(),
                             std::any::type_name::<I>()
@@ -558,12 +562,14 @@ impl<I: Send + 'static, R: Send + 'static> Pipeline<I, R> {
                     let elapsed = start.elapsed();
                     if elapsed > Duration::from_millis(10) {
                         tracing::debug!(
+                            target: "freemkv::pipeline",
                             "Pipeline send: blocked {:.2}s before channel closed, item={}",
                             elapsed.as_secs_f64(),
                             std::any::type_name::<I>()
                         );
                     } else {
                         tracing::debug!(
+                            target: "freemkv::pipeline",
                             "Pipeline send: failed after {:.3}ms",
                             elapsed.as_secs_f64() * 1000.0
                         );
@@ -621,6 +627,7 @@ impl<I: Send + 'static, R: Send + 'static> Pipeline<I, R> {
     fn refused(&self, item: I, why: &str) -> I {
         if debug_enabled() {
             tracing::debug!(
+                target: "freemkv::pipeline",
                 "Pipeline send_with_halt: {why}, returning item={}",
                 std::any::type_name::<I>()
             );

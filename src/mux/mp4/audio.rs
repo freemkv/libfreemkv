@@ -421,13 +421,12 @@ const DTS_SFREQ: [u32; 16] = [
     0, 8_000, 16_000, 32_000, 0, 0, 11_025, 22_050, 44_100, 0, 0, 12_000, 24_000, 48_000, 96_000,
     192_000,
 ];
-// DTS core base channel count per AMODE (ETSI TS 102 114 §5.3.1); matches the decodability
-// gate's DTS_AMODE_COUNT in dts.rs.
-const DTS_AMODE_CH: [u8; 16] = [1, 2, 2, 2, 2, 3, 3, 4, 4, 5, 6, 6, 6, 7, 8, 8];
+// DTS core base channel count per AMODE (ETSI TS 102 114 §5.3.1), as the parser counts them.
+const DTS_AMODE_CH: [u8; 16] = crate::mux::codec::dts::DTS_AMODE_CHANNELS;
 
 // Extension substream sync word, and the XLL (lossless) one inside it (FFmpeg
 // DCA_SYNCWORD_XLL).
-const DTS_EXSS_SYNC: [u8; 4] = [0x64, 0x58, 0x20, 0x25];
+const DTS_EXSS_SYNC: [u8; 4] = crate::mux::codec::dts::DTS_HD_EXT_SYNC;
 const DTS_XLL_SYNC: [u8; 4] = [0x41, 0xA2, 0x95, 0x47];
 
 /// Which DTS-HD variant an access unit is: lossless with an XLL component, else high

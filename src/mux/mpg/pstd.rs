@@ -930,15 +930,7 @@ impl<W: Write> Mux<W> {
 /// ES bytes of one DVD LPCM packing unit at `bits`; 1 for every other payload.
 fn lpcm_unit(payload: Payload, bits: u8) -> usize {
     match payload {
-        Payload::Lpcm { channels, .. } => {
-            let samples = crate::mux::codec::lpcm::dvd_unit_frames(channels, bits) * channels;
-            samples * 2
-                + match bits {
-                    24 => samples,
-                    20 => samples / 2,
-                    _ => 0,
-                }
-        }
+        Payload::Lpcm { channels, .. } => crate::mux::codec::lpcm::dvd_unit_bytes(channels, bits),
         _ => 1,
     }
 }

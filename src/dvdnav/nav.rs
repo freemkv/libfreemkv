@@ -13,7 +13,7 @@ use super::vmcmd::{self, Compare, Instr};
 use crate::consts::SECTOR_BYTES;
 use crate::ifo::{
     MAX_TT_SRPT_TITLES, PGC_CMD_TBL_PTR, TT_SRPT_ENTRY_LEN, TT_SRPT_HEADER_LEN, TT_SRPT_VTS_TTN,
-    TT_SRPT_VTSN, VMG_MAGIC, VMG_TT_SRPT_PTR,
+    TT_SRPT_VTSN, VMG_MAGIC, VMG_MIN_LEN, VMG_TT_SRPT_PTR,
 };
 use crate::sector::SectorSource;
 use crate::udf::UdfFs;
@@ -391,7 +391,7 @@ fn run_first_play(cmds: &[[u8; 8]]) -> Option<u8> {
 /// Pure and total: any malformed/hostile input returns `None`, never panics.
 /// This is the harness entry point.
 pub fn resolve_from_vmg(vmg: &[u8]) -> Option<ResolvedTitle> {
-    if vmg.len() < 0xC8 || &vmg[0..12] != VMG_MAGIC {
+    if vmg.len() < VMG_MIN_LEN || &vmg[0..12] != VMG_MAGIC {
         return None;
     }
     let cmds = fp_pre_commands(vmg)?;
