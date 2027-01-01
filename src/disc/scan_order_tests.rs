@@ -325,9 +325,11 @@ fn touches(c: &[u8], lbas: &[u32]) -> bool {
 }
 
 // AACS-path WARN+ events (the drive's per-CDB read diagnostics are out of scope).
+// Warnings but the drive's own, and the one for the fixture's index.bdmv, which is only a magic.
 fn aacs_warns(ev: &[crate::testlog::CapturedEvent]) -> Vec<&crate::testlog::CapturedEvent> {
     ev.iter()
         .filter(|e| e.level <= tracing::Level::WARN && e.target != "freemkv::drive")
+        .filter(|e| !e.message().starts_with("bdnav:"))
         .collect()
 }
 
