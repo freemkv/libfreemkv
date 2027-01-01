@@ -115,6 +115,11 @@ fn free_format_bytes(
     })
 }
 
+// The layer field counts down. [11172-3 §2.4.2.3] '11' Layer I, '10' Layer II, '01' Layer III.
+const LAYER_I: u8 = 0b11;
+pub(super) const LAYER_II: u8 = 0b10;
+const LAYER_III: u8 = 0b01;
+
 // [11172-3 §2.4.3.1] "N = 12 * bit_rate / sampling_frequency." (Layer I; [§2.1] "In Layer I a
 // slot equals four bytes") and "N = 144 * bit_rate / sampling_frequency." (Layers II/III, one
 // byte); [§2.4.2.3] padding_bit "'1'": "the frame contains an additional slot".
@@ -133,10 +138,10 @@ fn frame_header(data: &[u8], free_size: &mut Option<usize>, eos: bool) -> Option
             _ => 2,
         };
     let rates = match (version == 3, layer) {
-        (true, 3) => MPEG1_L1,
-        (true, 2) => MPEG1_L2,
+        (true, LAYER_I) => MPEG1_L1,
+        (true, LAYER_II) => MPEG1_L2,
         (true, _) => MPEG1_L3,
-        (false, 3) => MPEG2_L1,
+        (false, LAYER_I) => MPEG2_L1,
         (false, _) => MPEG2_L23,
     };
     let bitrate = rates[usize::from(data[2] >> 4)] * 1000;
@@ -144,12 +149,12 @@ fn frame_header(data: &[u8], free_size: &mut Option<usize>, eos: bool) -> Option
     // [11172-3 §2.4.2.1] frame: "In Layer I it contains information for 384 samples and in Layer
     // II for 1152 samples", "In Layer III ... 1152 samples"; 576 for ID '0' Layer III.
     let samples = match layer {
-        3 => 384,
-        1 if version != 3 => 576,
+        LAYER_I => 384,
+        LAYER_III if version != 3 => 576,
         _ => 1152,
     };
     let size = |bitrate: u32, padding: u32| -> usize {
-        if layer == 3 {
+        if layer == LAYER_I {
             ((12 * bitrate / rate + padding) * 4) as usize
         } else {
             ((samples / 8) * bitrate / rate + padding) as usize
@@ -158,8 +163,8 @@ fn frame_header(data: &[u8], free_size: &mut Option<usize>, eos: bool) -> Option
     let bytes = if bitrate == 0 {
         let pad = size(0, padding);
         let max = match layer {
-            3 => MAX_FREE_L1_BYTES,
-            2 => MAX_FREE_L2_BYTES,
+            LAYER_I => MAX_FREE_L1_BYTES,
+            LAYER_II => MAX_FREE_L2_BYTES,
             _ if version == 3 => MAX_FREE_L3_MPEG1_BYTES,
             _ => MAX_FREE_L3_MPEG2_BYTES,
         };

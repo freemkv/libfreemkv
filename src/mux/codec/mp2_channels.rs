@@ -13,6 +13,7 @@
 //! (PES `0xC0|n`) are muxed: with `ext_bit_stream_present` set the track holds just the MPEG-1
 //! channels.
 
+use super::mpegaudio::LAYER_II;
 use super::mpegaudio::MPEG1_L2 as LAYER_II_KBPS;
 
 /// 11172-3 §2.4.2.3: "The first 32 bits (four bytes) are header information".
@@ -64,8 +65,6 @@ pub(crate) struct Header {
 pub(crate) const MODE_SINGLE_CHANNEL: u8 = 0b11;
 /// 11172-3 §2.4.2.3 mode: "'01' joint_stereo (intensity_stereo and/or ms_stereo)".
 pub(crate) const MODE_JOINT_STEREO: u8 = 0b01;
-/// 11172-3 §2.4.2.3 Layer: "\"10\" Layer II".
-const LAYER_II: u8 = 0b10;
 
 impl Header {
     /// Parses the 32-bit header, or `None` when it is not a valid MPEG audio header.
