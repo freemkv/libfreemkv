@@ -1915,13 +1915,17 @@ fn main_samples_skip_forensic_segment_units() {
         format: ContentFormat::BdTs,
     };
     let mut sampler = Sampler::new(&mut src);
-    let skipped = sampler.main_samples(Some(&main), 32, &segments);
+    let skipped = sampler
+        .main_samples(Some(&main), 32, &segments, &Halt::new())
+        .unwrap();
     assert!(skipped.len() >= crate::keysource::MIN_SAMPLE_UNITS);
     assert!(
         skipped.iter().all(|u| opens(u, &K2)),
         "every sample is a base unit of the clip"
     );
-    let all = sampler.main_samples(Some(&main), 32, &[]);
+    let all = sampler
+        .main_samples(Some(&main), 32, &[], &Halt::new())
+        .unwrap();
     assert!(
         all.iter().any(|u| !opens(u, &K2)),
         "the clip's segments are sampled when not skipped"

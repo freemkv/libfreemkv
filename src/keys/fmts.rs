@@ -58,7 +58,11 @@ pub(crate) fn layout(
         tracing::warn!(target: "freemkv::keys", "fmts: forensic clip not identifiable");
         return Err(Error::FmtsKeyMissing);
     };
+    let listed = segments.len();
     let segments = filter_addressable_segments(segments, &clip);
+    if segments.len() < listed {
+        tracing::warn!(target: "freemkv::keys", listed, kept = segments.len(), "fmts: segments that start past the forensic clip were dropped");
+    }
     let mut ranges = Vec::with_capacity(segments.len());
     let mut unresolved = false;
     for seg in &segments {
@@ -93,7 +97,7 @@ fn segment_range(clip: &[Extent], seg: &Segment) -> Option<(u32, u32)> {
 pub(crate) enum Anchor {
     /// The source's complete ordered forensic set (element i = index i + 1).
     Keys(Vec<[u8; 16]>),
-    /// Every anchor batch read faulted: nothing to ask with (KU §5.4 Pending).
+    /// No anchor batch was read: every index-1 read faulted, or no index-1 segment is addressable.
     Pending,
     /// Anchors were read and asked with, and no source had the set; the first source
     /// failure, if any.
@@ -117,14 +121,15 @@ fn read_unit(
 
 /// Whether the forensic segments read in the clear: the first unit of each of up to
 /// [`MAX_ANCHOR_ATTEMPTS`] segments is readable and unflagged. `false` when a segment has no
-/// sector range or no unit was read.
+/// sector range or its unit does not read. A table with no addressable segment has nothing to
+/// disagree.
 pub(crate) fn segments_clear(
     reader: &mut dyn SectorSource,
     layout: &Layout,
     format: ContentFormat,
     halt: &Halt,
 ) -> Result<bool> {
-    if layout.unresolved || layout.segments.is_empty() {
+    if layout.unresolved {
         return Ok(false);
     }
     for seg in layout.segments.iter().take(MAX_ANCHOR_ATTEMPTS) {
@@ -157,11 +162,11 @@ pub(crate) fn anchor(
             if asked[phase] >= MAX_PHASE_REQUESTS {
                 continue;
             }
-            if halt.is_some_and(|h| h.is_cancelled()) {
-                return Err(Error::Halted);
-            }
             let mut batch = Vec::with_capacity(BATCH_UNITS);
             for p in 0..BATCH_UNITS {
+                if halt.is_some_and(|h| h.is_cancelled()) {
+                    return Err(Error::Halted);
+                }
                 match read_unit(reader, &layout.clip, seg, p * 2 + phase)? {
                     Some(u) => batch.push(u),
                     None => break,
@@ -215,6 +220,10 @@ pub(crate) fn phases(
             key,
             |seg, unit| {
                 if fatal.is_some() {
+                    return None;
+                }
+                if halt.is_some_and(|h| h.is_cancelled()) {
+                    fatal = Some(Error::Halted);
                     return None;
                 }
                 read_unit(reader, &layout.clip, seg, unit).unwrap_or_else(|e| {

@@ -2,8 +2,7 @@
 
 use super::evidence::{KeyEvidence, MainTitle, Piece, Sampler, probe_lbas, sorted_ranges};
 use super::{
-    AcquireOptions, ArrivalPiece, ForensicState, Inner, KeyResolution, KeyRing, KeyScope,
-    ProofCache, overlaps,
+    AcquireOptions, ArrivalPiece, ForensicState, Inner, KeyResolution, KeyRing, KeyScope, overlaps,
 };
 use crate::aacs::content::{
     ALIGNED_UNIT_LEN, aacs_unit_encrypted, decrypt_unit, is_clean, ts_unit_key_opens,
@@ -593,7 +592,6 @@ fn aacs_inner(run: &Run) -> Inner {
     let mut inner = Inner::empty();
     inner.aacs = true;
     inner.pool = run.pool.clone();
-    inner.proofs = ProofCache::default();
     inner
 }
 
@@ -692,7 +690,7 @@ fn resolve_one_unit(
 ) -> Result<Option<Inner>> {
     let (layout, clip) = scope_layout(ev);
     let segments = layout_segments(layout);
-    let samples = sampler.main_samples(ev.main.as_ref(), MIN_SAMPLE_UNITS, &segments);
+    let samples = sampler.main_samples(ev.main.as_ref(), MIN_SAMPLE_UNITS, &segments, run.halt)?;
     if samples.is_empty() {
         return Ok(None);
     }
@@ -866,7 +864,7 @@ fn resolve_per_unit(
     }
     // Sample-independent sources (a local keydb) give their whole answer once.
     if ps.iter().any(|p| p.verdict == Verdict::Ask) {
-        let main = sampler.main_samples(ev.main.as_ref(), MIN_SAMPLE_UNITS, &segments);
+        let main = sampler.main_samples(ev.main.as_ref(), MIN_SAMPLE_UNITS, &segments, run.halt)?;
         for i in 0..run.sources.len() {
             if run.sources[i].answer_depends_on_samples() {
                 continue;
@@ -1130,7 +1128,7 @@ fn resolve_hddvd(
         keys.add(ev, sampler.source(), seeded, "seed", run.halt)?;
     }
     if !keys.complete() {
-        let samples = hddvd_samples(ev, &scoped.ps, sampler);
+        let samples = hddvd_samples(ev, &scoped.ps, sampler, run.halt)?;
         for i in 0..run.sources.len() {
             let Asked::Keys(k, idx) = run.ask(i, &samples, false)? else {
                 continue;
@@ -1183,11 +1181,16 @@ fn resolve_hddvd(
 // The units an HD DVD's sources are asked with: the main title's when it is in scope. Damage
 // that leaves too few there is made up for with the units the probes found, and a scope with too
 // few of its own with the main title's all the same: a source answers for the disc.
-fn hddvd_samples(ev: &KeyEvidence, ps: &[Probed], sampler: &mut Sampler) -> Vec<Vec<u8>> {
+fn hddvd_samples(
+    ev: &KeyEvidence,
+    ps: &[Probed],
+    sampler: &mut Sampler,
+    halt: &Halt,
+) -> Result<Vec<Vec<u8>>> {
     let main = main_in_scope(ev);
-    let mut samples = sampler.main_samples(main, MIN_SAMPLE_UNITS, &[]);
+    let mut samples = sampler.main_samples(main, MIN_SAMPLE_UNITS, &[], halt)?;
     if samples.len() >= MIN_SAMPLE_UNITS {
-        return samples;
+        return Ok(samples);
     }
     let mut order: Vec<&Probed> = ps.iter().collect();
     order.sort_by_key(|p| (std::cmp::Reverse(p.piece.rank), p.id()));
@@ -1200,12 +1203,12 @@ fn hddvd_samples(ev: &KeyEvidence, ps: &[Probed], sampler: &mut Sampler) -> Vec<
         samples = probed;
     }
     if samples.len() < MIN_SAMPLE_UNITS && main.is_none() {
-        let disc = sampler.main_samples(ev.main.as_ref(), MIN_SAMPLE_UNITS, &[]);
+        let disc = sampler.main_samples(ev.main.as_ref(), MIN_SAMPLE_UNITS, &[], halt)?;
         if disc.len() > samples.len() {
             samples = disc;
         }
     }
-    samples
+    Ok(samples)
 }
 
 // The main title, when a piece in scope holds any of it.
@@ -1556,14 +1559,16 @@ fn resolve_bd(
                 .map(|e| (e.start_lba, e.start_lba.saturating_add(e.sector_count)))
                 .collect::<Vec<_>>()
         });
-        let mut samples: Vec<Vec<u8>> = Vec::new();
-        for p in ps.iter().filter(|p| {
-            main.as_ref()
-                .is_none_or(|m| p.ranges().any(|(s, e)| overlaps(m, s, e)))
-        }) {
-            samples.extend(p.enc.iter().take(MIN_SAMPLE_UNITS).cloned());
-        }
-        samples.truncate(SAMPLE_CAP);
+        let samples: Vec<Vec<u8>> = ps
+            .iter()
+            .filter(|p| {
+                main.as_ref()
+                    .is_none_or(|m| p.ranges().any(|(s, e)| overlaps(m, s, e)))
+            })
+            .flat_map(|p| p.enc.iter().take(MIN_SAMPLE_UNITS))
+            .take(SAMPLE_CAP)
+            .cloned()
+            .collect();
         for i in 0..run.sources.len() {
             if run.sources[i].answer_depends_on_samples() {
                 continue;
@@ -1753,7 +1758,12 @@ fn resolve_forensic(
             k
         }
         super::fmts::Anchor::Pending => {
-            tracing::warn!(target: "freemkv::keys", "fmts: every index-1 anchor read faulted: forensic keys pending");
+            let why = if layout.segments.iter().any(|s| s.index == 1) {
+                "every index-1 anchor read faulted"
+            } else {
+                "the segment table has no addressable index-1 segment"
+            };
+            tracing::warn!(target: "freemkv::keys", why, "fmts: forensic keys pending");
             return Ok(Forensic::Pending);
         }
         super::fmts::Anchor::Missing(failure) => {

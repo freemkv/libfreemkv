@@ -536,21 +536,24 @@ impl<'a> Sampler<'a> {
         main: Option<&MainTitle>,
         n: usize,
         segments: &[(u32, u32)],
-    ) -> Vec<Vec<u8>> {
+        halt: &crate::halt::Halt,
+    ) -> Result<Vec<Vec<u8>>> {
         let t0 = std::time::Instant::now();
         let out = main
             .map(|m| {
-                crate::keysource::encrypted_units_outside(
+                crate::keysource::encrypted_units_until(
                     self.reader,
                     &m.extents,
                     m.format,
                     n,
                     segments,
+                    Some(halt),
                 )
             })
             .unwrap_or_default();
         tracing::info!(target: "freemkv::keys", phase = "main_samples", wanted = n, got = out.len(), elapsed_ms = t0.elapsed().as_millis() as u64, "main-title samples read");
-        out
+        halt.check()?;
+        Ok(out)
     }
 }
 
