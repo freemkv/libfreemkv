@@ -284,15 +284,15 @@ fn fvi_sink_indexes_real_mpeg2_pipeline_output() {
         assert_eq!(opener["type"], "I", "a random-access point is an I-picture");
     }
 
-    // The two stamped source sectors (sector 0 region and sector 3 region) reach
-    // the index, in ascending order — provenance carried, never reconstructed.
+    // Every picture carries the source sector its bytes came from, in ascending order:
+    // three pictures in each of the two stamped regions (sectors 0 and 3).
     let src_sectors: Vec<u64> = records
         .iter()
         .filter_map(|r| r["src"]["sector"].as_u64())
         .collect();
     assert_eq!(
         src_sectors,
-        vec![0, 3],
+        [0, 0, 0, 3, 3, 3],
         "stamped src sectors must reach the .fvi in arrival order; got {src_sectors:?}"
     );
     // Per https://freemkv.org/docs/fvi-format/#9-provenance-and-recovery-semantics, `src.byte` is the AU's offset WITHIN its 2048-byte

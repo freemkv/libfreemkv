@@ -42,7 +42,9 @@ fn an_unlistable_target_is_refused_not_treated_as_empty() {
 }
 
 // A `FlushOps` whose final flush is the test's closure.
-struct FinishOps(Box<dyn Fn(&File) -> io::Result<()> + Send + Sync>);
+struct FinishOps(Box<FinishFn>);
+
+type FinishFn = dyn Fn(&File) -> io::Result<()> + Send + Sync;
 
 impl FlushOps for FinishOps {
     fn chunk(&self, _: &File) -> io::Result<()> {

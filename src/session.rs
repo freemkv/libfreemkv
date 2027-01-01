@@ -691,8 +691,11 @@ fn probe_title_body(
             // Only the whole units the read delivered are evidence.
             let read = (got / ALIGNED_UNIT_LEN).min(n as usize);
             let encrypted = buf
-                .chunks_exact(ALIGNED_UNIT_LEN)
+                .as_chunks::<ALIGNED_UNIT_LEN>()
+                .0
+                .iter()
                 .take(read)
+                .map(|u| &u[..])
                 .filter(|u| aacs_unit_on_grid(u, format) && aacs_unit_needs_decrypt(u, format))
                 .count();
             if encrypted * 2 > read {

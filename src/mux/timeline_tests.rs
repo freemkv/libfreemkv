@@ -1671,8 +1671,10 @@ fn extreme_video_pts_does_not_overflow_the_epoch_bump() {
     assert_eq!(tc.high_ns, Some(i64::MAX));
 }
 
-// Clips `(in, out, feed span)`, marks in 45 kHz ticks.
-fn marked(list: &[(u32, u32, Option<(u64, u64)>)]) -> Vec<crate::disc::Clip> {
+// `(in, out, feed span)`, marks in 45 kHz ticks.
+type Marks = (u32, u32, Option<(u64, u64)>);
+
+fn marked(list: &[Marks]) -> Vec<crate::disc::Clip> {
     list.iter()
         .enumerate()
         .map(|(i, &(in_time, out_time, feed_span))| crate::disc::Clip {
@@ -1753,7 +1755,7 @@ fn a_b_picture_before_a_contiguous_join_is_kept() {
 
 #[test]
 fn one_wild_timestamp_does_not_strand_a_track() {
-    let list: Vec<(u32, u32, Option<(u64, u64)>)> = (0..10u32)
+    let list: Vec<Marks> = (0..10u32)
         .map(|i| (i * 4_500_000, (i + 1) * 4_500_000, None))
         .collect();
     let mut plan = SeamPlan::from_clips(&marked(&list)).expect("plan");

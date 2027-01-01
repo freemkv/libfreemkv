@@ -856,11 +856,17 @@ fn code_attribute_rejects_length_past_its_body() {
     let mut info = Vec::new();
     info.extend_from_slice(&0u16.to_be_bytes()); // max_stack
     info.extend_from_slice(&0u16.to_be_bytes()); // max_locals
-    info.extend_from_slice(&0xFFFF_FFFFu32.to_be_bytes()); // code_length: absurd
+    info.extend_from_slice(&0x100u32.to_be_bytes()); // code_length
     info.extend_from_slice(&[0x00, 0x01]); // only 2 code bytes present
     assert!(matches!(
         parse_code_attribute(&info),
         Err(Error::UnexpectedEof { .. })
+    ));
+    // JVMS §4.7.3: code_length is less than 65536.
+    info[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
+    assert!(matches!(
+        parse_code_attribute(&info),
+        Err(Error::BadCodeAttribute)
     ));
 }
 
