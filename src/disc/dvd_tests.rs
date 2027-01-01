@@ -3707,3 +3707,32 @@ fn a_unit_that_runs_into_the_next_is_cut_there() {
         .collect();
     assert_eq!(spans, vec![(100, 1), (101, 10)]);
 }
+
+// A title with an inverted cell lost content: it could have been longer than the play-all.
+#[test]
+fn an_inverted_cell_has_no_segments_and_holds_the_dvd_roster() {
+    let programs = |first: (u32, u32)| {
+        programs_vts(&[
+            vec![first],
+            vec![(100, 129)],
+            vec![(200, 239)],
+            vec![(100, 129), (200, 239)],
+        ])
+    };
+    let (titles, _) = scan_disc(four_titles_vmg(), programs((1000, 1009)).0);
+    assert!(
+        (titles.iter()).any(|t| t.selection_evidence.episodes != EpisodeEvidence::Unknown),
+        "{titles:?}"
+    );
+
+    let (mut vts, at) = programs((1000, 1999));
+    let (titles, _) = scan_disc(four_titles_vmg(), vts.clone());
+    assert_no_dvd_roster(&titles);
+
+    // The cell now ends before it starts.
+    let last_sector = at[0] + 240 + 20;
+    vts[last_sector..last_sector + 4].copy_from_slice(&5u32.to_be_bytes());
+    let (titles, _) = scan_disc(four_titles_vmg(), vts);
+    assert!(titles[0].selection_evidence.segments.is_empty());
+    assert_no_dvd_roster(&titles);
+}

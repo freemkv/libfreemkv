@@ -1009,3 +1009,56 @@ fn an_unreadable_manifest_is_not_replaced_by_a_guess() {
     let damaged = jar_with_manifest(("app.properties", props), Some(&b"feature.playlist"[..]));
     assert_eq!(hint_of(vec![("00000.jar", damaged)]), Some(801));
 }
+
+// A manifest too large to read may name the feature, so Tier 2 must not answer in its place.
+#[test]
+fn an_oversized_feature_manifest_is_not_replaced_by_a_guess() {
+    let mut body = br#"<dcx><disc><playlist id="00800" name="feature" durs="7000">
+        <audio id="01" lang="eng"/><audio id="02" lang="fra"/></playlist></disc></dcx>"#
+        .to_vec();
+    body.resize(MAX_MANIFEST_BYTES + 16, b' ');
+    let jar = jar_with_manifest(("00000/dcx.xml", &body), None);
+    let (mut disc, udf) = build_disc(
+        vec![
+            ("00800.mpls", build_mpls(7000, 6)),
+            ("00801.mpls", build_mpls(9000, 6)),
+        ],
+        vec![("00000.jar", jar)],
+        vec![],
+    );
+    let (got, events) = crate::testlog::capture(|| resolve(&mut disc, &udf, &[]));
+    assert_eq!(got, None);
+    assert!(
+        events.iter().any(|e| e.level == tracing::Level::WARN
+            && e.field("entry").is_some_and(|v| v.contains("dcx.xml"))),
+        "{events:?}"
+    );
+}
+
+// Past the cap on autostart jars none is singled out: every jar is searched.
+#[test]
+fn too_many_autostart_jars_select_none() {
+    let named = |n: usize| {
+        let ids: Vec<String> = (0..n).map(|i| format!("{i:05}")).collect();
+        let apps: Vec<_> = ids.iter().map(|id| (1, id.as_str(), "")).collect();
+        let bdjo = bdjo_with_apps(&apps);
+        let (mut disc, udf) = build_disc(vec![], vec![], vec![("00000.bdjo", bdjo)]);
+        autostart_jar_ids(&mut disc, &udf).len()
+    };
+    assert_eq!(named(64), 64);
+    assert_eq!(named(100), 0);
+}
+
+#[test]
+fn the_candidate_playlists_are_read_within_a_budget() {
+    use super::super::read_budget_tests::{MAX_SECTORS, data_sectors, repeats, twelve};
+    let list = build_mpls(7000, 6);
+    let (mut disc, udf) = repeats("PLAYLIST", &twelve(".mpls"), &list, 64 << 20);
+    let ids: HashSet<u16> = (0..12).collect();
+    assert!(tier2_score(&mut disc, &udf, &ids, &ids, &[]).is_none());
+    assert!(
+        data_sectors(&disc) <= MAX_SECTORS,
+        "{}",
+        data_sectors(&disc)
+    );
+}

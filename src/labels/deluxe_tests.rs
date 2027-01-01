@@ -4100,3 +4100,102 @@ fn an_array_stored_from_index_one_keeps_its_order() {
     let r = parse(&mut disc, &udf).expect("deluxe labels");
     assert!(bound(&r, "fra").contains(&(2, Some(0x1101))));
 }
+
+// An element never stored between two streams leaves neither with a known slot.
+#[test]
+fn a_hole_in_an_array_numbers_no_stream() {
+    let table: &[SynStream] = &[
+        (0, "English", Some("Normal")),
+        (0, "English", Some("Commentary")),
+    ];
+    let class = title_class(&[table], &[(800, 0)], false);
+    let bind = with_store_indexes(class, &[0, 2]);
+    let streams = [(0x1100, "eng"), (0x1101, "eng"), (0x1102, "eng")];
+    let playlist = audio_playlist(b"00001", &streams);
+    let (mut disc, udf) = bd_disc(&title_jar(bind, true), &[("00800.mpls", playlist)]);
+    let got = parse(&mut disc, &udf);
+    assert!(
+        got.as_ref().is_none_or(|r| r
+            .labels
+            .iter()
+            .all(|l| l.purpose != LabelPurpose::Commentary)),
+        "{:?}",
+        got.map(|r| r.labels)
+    );
+}
+
+// A cap that drops bindings is logged, and the labels are not High.
+#[test]
+fn a_cut_binding_list_is_not_high_confidence() {
+    use super::super::Confidence;
+    let none: &[u8] = &[];
+    let across = vec![(none, MAX_CONSTRUCTIONS / 2 + 100); 2];
+    for binds in [across, vec![(none, 5000)]] {
+        let (mut disc, udf) = deluxe_disc_with(&binds);
+        let (r, events) = crate::testlog::capture(|| parse(&mut disc, &udf));
+        assert_eq!(r.expect("deluxe labels").confidence, Confidence::Medium);
+        assert!(
+            events.iter().any(|e| e.level == tracing::Level::WARN
+                && e.message().contains("more bindings than are kept")),
+            "{events:?}"
+        );
+    }
+}
+
+// A Language constant with no text: the enum's fields and texts do not line up.
+#[test]
+fn a_constant_without_a_text_is_drift() {
+    let master = MasterEnumTable::from(&[(
+        "Language",
+        MasterEnum {
+            class_name: "LanguageEnum".into(),
+            values: vec!["English".into()],
+            fields: vec!["a".into(), "b".into()],
+            aliases: Vec::new(),
+        },
+    )]);
+    let drift = |field: &str| {
+        let pool = ConstantPool::from_entries(vec![
+            CpInfo::Empty,
+            CpInfo::Utf8("LanguageEnum".into()),
+            CpInfo::Class { name_index: 1 },
+            CpInfo::Utf8(field.into()),
+            CpInfo::Utf8("LLanguageEnum;".into()),
+            CpInfo::NameAndType {
+                name_index: 3,
+                descriptor_index: 4,
+            },
+            CpInfo::Fieldref {
+                class_index: 2,
+                name_and_type_index: 5,
+            },
+        ]);
+        decode(&pool, &master, 4, &[GETSTATIC, 0, 6]).drift
+    };
+    assert_eq!(drift("a"), 0);
+    assert_eq!(drift("b"), 1);
+}
+
+// A class name too long to resolve names no Language class here either.
+#[test]
+fn an_over_long_language_class_lists_no_subtitles() {
+    for (len, want) in [(20, true), (300, false)] {
+        let language = "L".repeat(len);
+        let mut cp = Cp::new();
+        let slot = cp.class("com/bydeluxe/Slot").to_be_bytes();
+        let constant = cp.member(false, &language, "a", &format!("L{language};"));
+        let descriptor = format!("(Lorg/bluray/ti/CodingType;L{language};)V");
+        let init = cp.member(true, "com/bydeluxe/Slot", "<init>", &descriptor);
+        let mut code = vec![NEW];
+        code.extend(slot);
+        code.extend([DUP, ACONST_NULL, GETSTATIC]);
+        code.extend(constant);
+        code.push(INVOKESPECIAL);
+        code.extend(init);
+        code.push(POP);
+        let bytes = cp.into_class("Subs", code);
+        let class = ClassFile::parse(&bytes).expect("class");
+        let masters = HashSet::from([language.as_str()]);
+        assert_eq!(lists(&class, &masters, &language).1, want, "{len}");
+    }
+}

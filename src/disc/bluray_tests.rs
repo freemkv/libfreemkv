@@ -4117,3 +4117,30 @@ fn a_plain_name_outside_the_title_files_is_not_the_disc_title() {
         None
     );
 }
+
+// Only the packet count comes from the `.clpi`: without it the clip is sized by its extents.
+#[test]
+fn a_clip_whose_clpi_cannot_be_read_is_sized_by_its_extents() {
+    let mut disc = MemDisc::new();
+    let udf = make_bdmv_fs(&mut disc, &[("00001", 100, 400, 5000)]);
+    let mut src = FaultyDisc::new(disc, &[PART_START + 6000], bad_sector, 0);
+    let mpls = repeated_clip_mpls(60);
+    let (title, events) = crate::testlog::capture(|| {
+        Disc::parse_playlist(&mut src, &udf, "00001.mpls", &mpls).expect("scan")
+    });
+    let title = title.expect("title");
+    assert_eq!(title.size_bytes, 100 * 2048);
+    assert_eq!(title.clips[0].source_packets, 0);
+    let warns = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.field("clip").is_some());
+    assert_eq!(warns.count(), 1, "{events:?}");
+}
+
+#[test]
+fn a_clip_whose_clpi_does_not_parse_keeps_its_titles() {
+    let mut disc = MemDisc::new();
+    let udf = two_playlist_bd_fs_with_clpi(&mut disc, vec![0; 60]);
+    let titles = Disc::scan_bluray_titles(&mut disc, &udf, None).expect("scan");
+    assert_eq!(titles.len(), 2);
+}
