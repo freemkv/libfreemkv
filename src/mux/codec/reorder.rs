@@ -175,7 +175,8 @@ impl SparsePtsReorder {
                     // anchor plus the next anchor's own display offset.
                     let span = p_next - p_held;
                     let slots = held.count - d_held + d_next;
-                    if slots > 0 {
+                    // Pulldown rounds a GOP's span to whole fields: over 5% of fewer than 5 pictures.
+                    if slots > 0 && (self.dur_ns == 0 || slots >= 5) {
                         self.adopt_duration(span / slots);
                     }
                 }
