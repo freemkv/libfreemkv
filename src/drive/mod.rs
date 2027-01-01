@@ -1106,17 +1106,17 @@ impl Drive {
     // `drive_status` without a media event: the sense of TEST UNIT READY tells.
     fn status_by_test_unit_ready(&mut self) -> DriveStatus {
         let tur = [SCSI_TEST_UNIT_READY, 0x00, 0x00, 0x00, 0x00, 0x00];
-        // A drive can report a reset and a new disc before it answers.
         let mut attentions = 0;
         loop {
-            let e = match self.exec(&tur, crate::scsi::DataDirection::None, &mut [], 5_000) {
+            let dir = crate::scsi::DataDirection::None;
+            let e = match self.exec(&tur, dir, &mut [], crate::scsi::TUR_TIMEOUT_MS) {
                 Ok(_) => return DriveStatus::DiscPresent,
                 Err(e) => e,
             };
             let Some(sense) = e.scsi_sense() else {
                 return DriveStatus::Unknown;
             };
-            if sense.is_unit_attention() && attentions < 4 {
+            if sense.is_unit_attention() && attentions < crate::scsi::MAX_ATTENTION_RETRIES {
                 attentions += 1;
                 continue;
             }
@@ -1180,7 +1180,9 @@ impl Drive {
                 self.pause(WAIT_READY_DEAD_BUS_BUDGET)?;
                 continue;
             }
-            if e.scsi_sense().is_some_and(|s| s.is_unit_attention()) && attentions < 4 {
+            if e.scsi_sense().is_some_and(|s| s.is_unit_attention())
+                && attentions < crate::scsi::MAX_ATTENTION_RETRIES
+            {
                 attentions += 1;
                 continue;
             }
