@@ -561,3 +561,14 @@ fn an_old_empty_file_is_not_taken_for_a_published_one() {
     names.sort();
     assert_eq!(names, ["a.bin", "b.bin"]);
 }
+
+#[cfg(unix)]
+#[test]
+fn an_empty_published_file_under_another_name_is_still_a_collision() {
+    let dir = tempfile::tempdir().unwrap();
+    let sink = TreeSink::create(dir.path(), false).unwrap();
+    sink.begin(Path::new("a.bin"), 0).unwrap().finish().unwrap();
+    std::fs::hard_link(dir.path().join("a.bin"), dir.path().join("b.bin")).unwrap();
+    let r = sink.begin(Path::new("b.bin"), 0).unwrap().finish();
+    assert!(matches!(r, Err(Error::DirNameCollision { .. })), "{r:?}");
+}

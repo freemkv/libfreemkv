@@ -5073,3 +5073,19 @@ fn a_dead_sources_failure_outlives_an_unusable_forensic_set() {
         assert_eq!(code(r), E7028);
     }
 }
+
+#[test]
+fn an_unreadable_key_file_still_passes_clear_content() {
+    for media in MEDIA {
+        let mut fx = media_fx(media, None, 1);
+        lose_the_key_file(&mut fx);
+        let none = KeyRing::none();
+        let want = fx.plain(fx.file(0).0, MEDIA_UNITS);
+        let mut r = none.title_reader(&fx.disc, 0, fx.source()).unwrap();
+        let got = read(&mut r, &fx, 0, 0, MEDIA_UNITS).unwrap();
+        assert_eq!(got, want, "{media:?}: title");
+        let mut w = none.whole_disc_reader(&fx.disc, fx.source(), None).unwrap();
+        let got = read(&mut w, &fx, 0, 0, MEDIA_UNITS).unwrap();
+        assert_eq!(got, want, "{media:?}: whole disc");
+    }
+}
