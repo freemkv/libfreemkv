@@ -254,7 +254,7 @@ pub(crate) struct Inner {
     pub(crate) no_stream_files: bool,
     // A File Entry of a cut content folder, for a whole-disc set: no decrypted image.
     pub(crate) hidden_streams: Option<u32>,
-    // The forensic segment table may be hidden by damage.
+    // Damage may hide the forensic segment table, part of it, or the clip it describes.
     pub(crate) segments_hidden: bool,
     pub(crate) arrival: Vec<ArrivalPiece>,
     pub(crate) lazy: Vec<(u32, u32)>,

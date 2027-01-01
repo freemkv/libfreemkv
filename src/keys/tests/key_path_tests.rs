@@ -870,6 +870,7 @@ fn a_source_without_the_forensic_set_is_asked_a_few_times() {
         }],
         ranges: Vec::new(),
         unresolved: false,
+        holed: false,
     };
     let mut src = MemSource::new(vec![0xC0u8; sectors as usize * 2048]);
     let mut asked = 0;
@@ -1177,6 +1178,7 @@ fn blank_segments_do_not_use_up_the_anchor_requests() {
         }],
         ranges: Vec::new(),
         unresolved: false,
+        holed: false,
     };
     let mut image = vec![0u8; sectors as usize * 2048];
     for unit in image[96 * 2048..].chunks_mut(ALIGNED_UNIT_LEN) {
@@ -1472,6 +1474,7 @@ fn anchor_layout(n: u32) -> crate::keys::fmts::Layout {
         }],
         ranges: Vec::new(),
         unresolved: false,
+        holed: false,
     }
 }
 

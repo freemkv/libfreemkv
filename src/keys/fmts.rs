@@ -31,12 +31,38 @@ pub(crate) struct Layout {
     pub(crate) ranges: Vec<(u32, u32, u16)>,
     /// A segment that straddles a clip extent or leaves the clip: no defensible sector range.
     pub(crate) unresolved: bool,
+    /// A blank sector hides some of the table's records.
+    pub(crate) holed: bool,
 }
 
 // Bytes per source packet (the SPN unit).
 const SPN_BYTES: u64 = 192;
 
-/// Read the disc's forensic layout. `Ok(None)`: not FMTS (no or empty segment table); an unparseable table is refused.
+// Whether a sector of the table's header or records is all zero: a hole an image copy filled.
+// No record is all zero, its marker is 0x01000000.
+fn has_hole(tbl: &[u8]) -> bool {
+    let field = |at: usize| match tbl.get(at..at + 2) {
+        Some(b) => usize::from(u16::from_be_bytes([b[0], b[1]])),
+        None => 0,
+    };
+    let used = (8 + field(4) * field(6)).min(tbl.len());
+    tbl[..used]
+        .chunks(crate::consts::SECTOR_BYTES)
+        .any(|sector| sector.iter().all(|&b| b == 0))
+}
+
+// Damage where the layout should be, as the read error it stands for.
+fn unread(sector: u32) -> Error {
+    Error::DiscRead {
+        sector: sector.into(),
+        status: None,
+        sense: None,
+    }
+}
+
+/// Read the disc's forensic layout. `Ok(None)`: not FMTS (no or empty segment table).
+/// `FmtsKeyMissing`: a table that reads but does not parse, or no single forensic clip. Any
+/// other error: damage hides the table or the clip.
 pub(crate) fn layout(
     fs: &crate::udf::UdfFs,
     reader: &mut dyn SectorSource,
@@ -46,15 +72,36 @@ pub(crate) fn layout(
         Err(Error::UdfNotFound { .. }) => return Ok(None),
         Err(e) => return Err(e),
     };
-    let Some(segments) = parse_individual_segments(&tbl) else {
+    let holed = has_hole(&tbl);
+    let damage = |reader: &mut dyn SectorSource| {
+        unread(
+            fs.file_start_lba(reader, "/AACS/IndividualSegment.tbl")
+                .unwrap_or(0),
+        )
+    };
+    let Some(mut segments) = parse_individual_segments(&tbl) else {
+        if holed {
+            return Err(damage(reader));
+        }
         tracing::warn!(target: "freemkv::keys", "fmts: IndividualSegment.tbl present but unparseable");
         // Ok(None) would rip forensic units as base content: refuse.
         return Err(Error::FmtsKeyMissing);
     };
+    if holed {
+        // A record lies across each sector edge: the hole takes its index or its range.
+        segments.retain(|s| s.index != 0 && s.end_spn != 0);
+        // Index 1 anchors the set: without it nothing can be keyed.
+        if segments.iter().all(|s| s.index != 1) {
+            return Err(damage(reader));
+        }
+    }
     if segments.is_empty() {
         return Ok(None);
     }
     let Some(clip) = forensic_clip_extents(fs, reader)? else {
+        if let Some(sector) = crate::whole_disc::hidden_streams(fs) {
+            return Err(unread(sector));
+        }
         // No defensible anchor for the segment byte space: refuse rather than guess.
         tracing::warn!(target: "freemkv::keys", "fmts: forensic clip not identifiable");
         return Err(Error::FmtsKeyMissing);
@@ -78,6 +125,7 @@ pub(crate) fn layout(
         clip,
         ranges,
         unresolved,
+        holed,
     }))
 }
 

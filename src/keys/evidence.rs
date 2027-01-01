@@ -151,7 +151,7 @@ pub struct KeyEvidence {
     pub(crate) fmts: Option<super::fmts::Layout>,
     // HD DVD: the extents of the stream files recorded in several places.
     pub(crate) hd_extents: Vec<HdExtent>,
-    // A damaged AACS folder may hide the forensic segment table of an AACS 2.1 disc.
+    // Damage may hide the forensic segment table, part of it, or the clip it describes.
     pub(crate) segments_hidden: bool,
 }
 
@@ -297,10 +297,29 @@ impl KeyEvidence {
             self.hd_extents = HdExtent::of_split_files(&files);
         } else {
             self.fmts = match &fs {
-                Some(fs) => super::fmts::layout(fs, &mut buffered)?,
+                Some(fs) => match super::fmts::layout(fs, &mut buffered) {
+                    Ok(layout) => {
+                        self.segments_hidden = layout.as_ref().is_some_and(|l| l.holed);
+                        if self.segments_hidden {
+                            tracing::warn!(target: "freemkv::keys", code = crate::error::E_FMTS_KEY_MISSING, "a blank sector hides part of the forensic segment table: units the unit key does not open are blanked and counted");
+                        }
+                        layout
+                    }
+                    Err(e)
+                        if matches!(e, Error::FmtsKeyMissing) || fatal_read_of(&buffered, &e) =>
+                    {
+                        return Err(e);
+                    }
+                    Err(e) => {
+                        self.segments_hidden = true;
+                        tracing::warn!(target: "freemkv::keys", error = %e, code = crate::error::E_FMTS_KEY_MISSING, "the forensic segment table or its clip cannot be read: units the unit key does not open are blanked and counted");
+                        None
+                    }
+                },
                 None => None,
             };
             if forensic
+                && !self.segments_hidden
                 && self.fmts.is_none()
                 && let Some(fs) = &fs
             {
