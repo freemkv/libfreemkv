@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 use std::io::{self, Write};
 
 const SYNC_BYTE: u8 = 0x47;
-use crate::consts::TS_PAYLOAD_BYTES;
+use crate::consts::{BD_SOURCE_PACKET_BYTES, TS_PAYLOAD_BYTES};
 
 /// PIDs written as video: a video stream_id, DTS, and RAI on keyframes. `stream_id` and `emit`
 /// both consult it. Annex B conversion also needs an H.264/HEVC `video_codec`.
@@ -257,7 +257,7 @@ impl<W: Write> TsMuxer<W> {
             let cc = self.psi_cc[slot];
             self.psi_cc[slot] = (cc + 1) & 0x0F;
             let pusi = if i == 0 { 0x40 } else { 0 };
-            let mut pkt = [0xFFu8; 192];
+            let mut pkt = [0xFFu8; BD_SOURCE_PACKET_BYTES];
             pkt[..4].copy_from_slice(&self.arrival()?);
             pkt[4..8].copy_from_slice(&[SYNC_BYTE, pusi | (pid >> 8) as u8, pid as u8, 0x10 | cc]);
             pkt[8..8 + chunk.len()].copy_from_slice(chunk);
@@ -315,7 +315,7 @@ impl<W: Write> TsMuxer<W> {
         let base = (at / 300) & 0x1_FFFF_FFFF;
         let ext = at % 300;
         let flags = 0x10 | if self.pcr_discontinuity { 0x80 } else { 0 };
-        let mut pkt = [0xFFu8; 192];
+        let mut pkt = [0xFFu8; BD_SOURCE_PACKET_BYTES];
         pkt[..4].copy_from_slice(&((at & 0x3FFF_FFFF) as u32).to_be_bytes());
         pkt[4..14].copy_from_slice(&[
             SYNC_BYTE,
@@ -746,7 +746,7 @@ impl<W: Write> TsMuxer<W> {
             };
 
             // The whole packet is built on the stack and written with one call.
-            let mut pkt = [0xFFu8; 192];
+            let mut pkt = [0xFFu8; BD_SOURCE_PACKET_BYTES];
             pkt[..4].copy_from_slice(&tp_extra);
             pkt[4..8].copy_from_slice(&ts_header);
             if af_bytes > 0 {
