@@ -74,23 +74,23 @@ pub struct Disc {
     pub region: DiscRegion,
     /// AACS state -- None if disc is unencrypted or keys unavailable
     pub aacs: Option<AacsState>,
-    /// CSS state -- None if not a CSS-encrypted DVD
+    /// CSS key state from an image scan; `None` for a clear disc and for every live scan,
+    /// whose keys are cracked per title at read time
     pub css: Option<crate::css::CssState>,
-    /// Whether this disc requires decryption (AACS or CSS)
+    /// Whether the scan found protected content: AACS on any source, CSS on an image. A
+    /// live scan does not judge CSS, so it is false for a CSS DVD in a drive
+    /// ([`Disc::keys_per_title`]); its keys are cracked per title at read time. False with
+    /// `css_error` set: an image whose content could not be sampled.
     pub encrypted: bool,
     /// AACS resolution error when `encrypted` is true and `aacs` is None.
     /// Lets callers distinguish "no KEYDB found", "KEYDB failed to parse",
     /// "disc hash not in KEYDB", etc. None when AACS resolution wasn't
     /// attempted (unencrypted disc) or succeeded.
     pub aacs_error: Option<crate::error::Error>,
-    /// CSS crack failure: `Some(Error::CssKeyMissing)` when the scan SAW
-    /// scrambled sectors but could NOT recover a title key. `css` is `None`
-    /// in that case — but the disc is genuinely encrypted, so callers MUST
-    /// surface this hard error rather than treat `css.is_none()` as
-    /// "unencrypted" and mux scrambled MPEG as plaintext garbage. `None` when
-    /// no key was needed or one was recovered. Records the MAIN feature's
-    /// crack (whole-disc signal): gates convert it to `Error::CssNoDiscKey`,
-    /// not the per-title `Error::CssKeyMissing` this field itself carries.
+    /// Why an image scan has no CSS key. [`Error::CssKeyMissing`](crate::error::Error::CssKeyMissing):
+    /// scrambled sectors seen, no key found; every gate refuses the disc with `CssNoDiscKey`.
+    /// A read error: the content could not be sampled, each title's own crack decides. `None`
+    /// when no key was needed or one was recovered, and for a live scan.
     pub css_error: Option<crate::error::Error>,
     /// Content format (BD transport stream vs DVD program stream)
     pub content_format: ContentFormat,
@@ -2130,9 +2130,9 @@ pub struct ScanOptions {
     /// `KeyRing::resolve`).
     pub key_sources: Vec<Box<dyn crate::KeySource>>,
     /// Optional cooperative-cancellation token. When set, long scan-time
-    /// loops (notably the CSS known-plaintext crack, which can scan up to
-    /// 50_000 sectors on a live DVD) poll it and bail out cleanly so a
-    /// scan-phase watchdog or operator Stop is never stuck behind a hang.
+    /// loops (notably an image's CSS known-plaintext crack, up to 50_000 sectors) poll it
+    /// and bail out cleanly so a scan-phase watchdog or operator Stop is never stuck behind
+    /// a hang.
     pub halt: Option<crate::halt::Halt>,
     /// Read the PGS subtitle streams during the scan to detect forced-narrative
     /// tracks from their content (the `forced_on_flag`), matching what the mux
@@ -2455,7 +2455,8 @@ impl Disc {
         // The drive's own layer count (and DVD-family break) overrides the capacity
         // estimate; no answer keeps the estimate.
         if disc.format != DiscFormat::Unknown {
-            let dvd_family = matches!(disc.format, DiscFormat::Dvd | DiscFormat::HdDvd);
+            // The medium, not the tree: a BDMV tree can sit on a DVD (AVCHD).
+            let dvd_family = dvd || matches!(disc.format, DiscFormat::Dvd | DiscFormat::HdDvd);
             if let Some(m) = layer_map::read(session, dvd_family, disc.capacity_sectors) {
                 disc.layers = m.layers;
                 disc.layer_map = Some(m);
@@ -2685,6 +2686,15 @@ impl Disc {
             .unwrap_or(&[])
     }
 
+    // The scan saw scrambled sectors and found no key: a whole-disc refusal. A read error in
+    // `css_error` is no verdict; each title's own crack decides.
+    pub(crate) fn css_uncracked(&self) -> bool {
+        matches!(
+            self.css_error,
+            Some(Error::CssKeyMissing | Error::CssNoDiscKey)
+        )
+    }
+
     /// Scan a disc image (ISO or any SectorSource). No SCSI, no handshake.
     /// AACS resolution uses KEYDB VUK lookup only.
     pub fn scan_image(
@@ -2705,7 +2715,12 @@ impl Disc {
             let main_extents = Self::image_crack_extents(&disc.titles).to_vec();
             if !main_extents.is_empty() {
                 // Image reads aren't drive-batch-limited; use a generous batch.
-                match crate::css::crack_key_outcome(reader, &main_extents, 32, opts.halt.as_ref()) {
+                let mut reads = ScanReads::new(reader);
+                let halt = opts.halt.as_ref();
+                let outcome = crate::css::crack_key_outcome(&mut reads, &main_extents, 32, halt);
+                // A gone source or a Stop is not a verdict on the content.
+                reads.verdict(Ok(()))?;
+                match outcome {
                     crate::css::CrackOutcome::Cracked(state) => {
                         tracing::info!(target: "freemkv::scan", "image css: title key recovered via known-plaintext crack");
                         disc.css = Some(state);
@@ -2721,15 +2736,20 @@ impl Disc {
                     }
                     crate::css::CrackOutcome::Unencrypted => {}
                     crate::css::CrackOutcome::Halted => return Err(Error::Halted),
-                    // No verdict, but the image stays listable: the per-title crack
-                    // (the mux always re-cracks) reports the read fault for that title.
+                    // No verdict either way: record the read fault and refuse nothing. The
+                    // per-title crack (the mux always re-cracks) reports it for that title.
                     crate::css::CrackOutcome::Unreadable(e) => {
                         tracing::warn!(target: "freemkv::scan", code = e.code(), "image css: crack extent unreadable");
+                        disc.css_error = Some(e);
                     }
                 }
             }
         }
 
+        // As the live scan: a Stop after the last read still ends the scan.
+        if let Some(h) = &opts.halt {
+            h.check()?;
+        }
         Ok(disc)
     }
 
@@ -3128,8 +3148,7 @@ impl Disc {
             css,
             encrypted,
             aacs_error,
-            // CSS crack runs AFTER scan_with returns (in `scan` / `scan_image`),
-            // which set this when they observe scrambled-but-uncracked content.
+            // The image scan cracks CSS after this returns and sets it (`scan_image`).
             css_error: None,
             layer_map: None,
             content_format,

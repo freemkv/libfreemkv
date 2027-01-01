@@ -899,8 +899,9 @@ impl KeyRing {
 
 /// Whether `disc` can be decrypted with `keys` (KU §3.5). CSS is read from `disc.css` /
 /// `css_error`; an AACS disc needs a set for it, so `keys == None` is `AacsKeysMissing`.
+/// A read error in `css_error` is no verdict: the title's own crack decides.
 pub fn decrypt_status(disc: &Disc, keys: Option<&KeyRing>) -> DecryptStatus {
-    if disc.css_error.is_some() {
+    if disc.css_uncracked() {
         return DecryptStatus::CssNotCracked(Error::CssNoDiscKey);
     }
     if disc.css.is_some() {
@@ -929,6 +930,7 @@ pub fn decrypt_status(disc: &Disc, keys: Option<&KeyRing>) -> DecryptStatus {
 /// The pre-flight decrypt gate over a set (KU §3.5): `Ok` when `scope` can be decrypted
 /// from `keys`, else the typed refusal, before any output. `raw` always passes. CSS is read
 /// from `disc.css` / `css_error`; an AACS disc with no AACS set refuses.
+/// A read error in `css_error` is no verdict: the title's own crack decides.
 pub fn check_decryptable(
     disc: &Disc,
     raw: bool,
@@ -939,7 +941,7 @@ pub fn check_decryptable(
         return Ok(());
     }
     match keys {
-        Some(set) if set.is_aacs() && disc.css.is_none() && disc.css_error.is_none() => {
+        Some(set) if set.is_aacs() && disc.css.is_none() && !disc.css_uncracked() => {
             if !set.is_for(&disc.media_id()) {
                 return Err(KeyRing::caller_bug("key set is not for this disc"));
             }
@@ -984,7 +986,7 @@ pub(crate) fn disc_gate(disc: &Disc, raw: bool) -> Result<()> {
     }
     // Scrambled-but-uncracked CSS is a WHOLE-DISC verdict (`CssNoDiscKey`), never the
     // per-title `CssKeyMissing`, which would log "empty stub" per title and exit 0.
-    if disc.css_error.is_some() {
+    if disc.css_uncracked() {
         return Err(Error::CssNoDiscKey);
     }
     if !matches!(disc.decrypt_keys(), DecryptKeys::None) {
