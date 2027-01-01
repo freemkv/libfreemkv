@@ -596,7 +596,7 @@ pub(crate) fn parse_vmg_with(
         match parse_vts(reader, udf, vts_number, titles_info) {
             Ok(ts) => {
                 if ts.titles.iter().any(DvdTitle::has_inverted_cell) {
-                    tracing::warn!(target: "freemkv::scan", vts = vts_number, "a cell ends before it starts in every usable copy; its content is missing from the title");
+                    tracing::warn!(target: "freemkv::scan", vts = vts_number, "a cell ends before it starts in the copy of the title set in use; its content is missing from the title");
                 }
                 complete &= ts.titles.len() >= titles_info.len();
                 title_sets.push(ts)
