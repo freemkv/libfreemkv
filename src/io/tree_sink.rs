@@ -165,11 +165,22 @@ pub(crate) struct TreeFile {
 }
 
 impl TreeFile {
-    /// Append `data`. A failed write removes the `.partial`.
+    /// Append `data`. A failed write removes the `.partial`, unless a Stop or storage that
+    /// stopped answering ended it.
     pub(crate) fn write(&mut self, data: &[u8]) -> Result<()> {
         self.writer.write_all(data).map_err(|e| {
-            let _ = std::fs::remove_file(&self.partial);
-            write_failed(e)
+            let e = write_failed(e);
+            match &e {
+                Error::Halted => {}
+                // Removing could hang too.
+                Error::SyncTimeout | Error::SyncWorkerLost => {
+                    tracing::warn!(target: "freemkv::io", error = %e, "the folder stopped answering; the unfinished file is kept");
+                }
+                _ => {
+                    let _ = std::fs::remove_file(&self.partial);
+                }
+            }
+            e
         })
     }
 
