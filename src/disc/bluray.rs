@@ -359,11 +359,12 @@ impl Disc {
 
             let pkt_count: u32 = if let Some(&n) = memo.pkts.get(&play_item.clip_id) {
                 n
+            } else if seen_clips.contains(play_item.clip_id.as_str()) {
+                0 // its `.clpi` failed at the clip's first play item here
             } else {
                 let clpi_path = format!("/BDMV/CLIPINF/{}.clpi", play_item.clip_id);
-                // Only the header is read (the packet count). A `.clpi` that cannot be
-                // read or parsed is NOT a benign miss: `duration_ticks` already claims
-                // the full runtime, so drop the title rather than ship it short.
+                // Only the header is read (the packet count). Without it the clip is sized by its
+                // stream file's extents; a clip the disc lists no `.clpi` for gives no title.
                 let known = memo.bad_pkts.get(&play_item.clip_id).copied();
                 let read = match known {
                     Some((tries, code)) if tries >= MAX_CLIP_TRIES => Err(code),
@@ -383,8 +384,11 @@ impl Disc {
                         }
                     },
                 };
-                let n = match read {
-                    Ok(n) => n,
+                match read {
+                    Ok(n) => {
+                        memo.pkts.insert(play_item.clip_id.clone(), n);
+                        n
+                    }
                     Err(code) => {
                         // The REAL code, not a fixed one: DiscRead, UdfNotFound and
                         // ClpiParse are different populations, and flattening them
@@ -395,16 +399,19 @@ impl Disc {
                             clip = ?play_item.clip_id,
                             "E{}", code
                         );
-                        return Ok(None);
+                        let cut = udf_fs
+                            .find_dir("/BDMV/CLIPINF")
+                            .or_else(|| udf_fs.find_dir("/BDMV"))
+                            .is_some_and(|d| udf_fs.cut_short(d).is_some());
+                        if code == crate::error::E_UDF_NOT_FOUND && !cut {
+                            return Ok(None);
+                        }
+                        0
                     }
-                };
-                memo.pkts.insert(play_item.clip_id.clone(), n);
-                n
+                }
             };
 
-            // The clip is marked seen only after its .clpi parses. That ordering
-            // used to matter because a transient failure must not permanently
-            // suppress extents for a later PlayItem; kept as still-correct.
+            // Marked seen only now: a clip seen and not in `memo.pkts` is one whose `.clpi` failed.
             let first_ref = seen_clips.insert(play_item.clip_id.as_str());
 
             // Only fetch/push the physical extents and add to the
