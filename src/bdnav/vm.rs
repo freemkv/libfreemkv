@@ -333,8 +333,8 @@ fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Opti
                     npc = pc + 2;
                 }
             }
-            // SET (sub_grp 0). SETSYSTEM (sub_grp 1) only mutates system PSRs
-            // whose values the feature path does not branch on — skip it.
+            // SET (sub_grp 0). SETSYSTEM (sub_grp 1) writes player registers (PSRs) and is skipped:
+            // it is assumed, not checked, that no feature path branches on one it wrote.
             2 if c.sub_grp == 0 => {
                 let r: Option<u32> = match c.set_opt {
                     0x01 => Some(src), // MOVE
