@@ -692,6 +692,40 @@ fn rekey(
     }
 }
 
+/// [`descramble_region`], then judged: how many packs a check shows the key did not open. They
+/// are zero-filled, or with `keep` put back scrambled as they were. A pack that was plain under
+/// stray scramble bits is put back too, uncounted. One no check applies to stays descrambled.
+pub(crate) fn descramble_checked(
+    buf: &mut [u8],
+    title_key: &mut [u8; 5],
+    keep: bool,
+) -> crate::error::Result<u64> {
+    // The packs a check applies to as read: index, flags offset, whether plain already, bytes.
+    let mut judged: Vec<(usize, usize, bool, [u8; 2048])> = Vec::new();
+    for (i, pack) in buf.as_chunks::<2048>().0.iter().enumerate() {
+        if let Some(at) = scrambled_at(pack)
+            && let Some(plain) = verify::placed(pack, at)
+        {
+            judged.push((i, at, plain, *pack));
+        }
+    }
+    descramble_region(buf, title_key)?;
+    let mut sealed = 0;
+    for (i, at, plain, raw) in &judged {
+        let pack = &mut buf.as_chunks_mut::<2048>().0[*i];
+        if verify::placed(pack, *at) != Some(false) {
+            continue;
+        }
+        if *plain {
+            *pack = *raw;
+        } else if !verify::plain_all_the_same(pack, raw, *at) {
+            *pack = if keep { *raw } else { [0; 2048] };
+            sealed += 1;
+        }
+    }
+    Ok(sealed)
+}
+
 // What one scrambled pack told `descramble_region`.
 enum Step {
     /// Descrambled; it says nothing new about the key.

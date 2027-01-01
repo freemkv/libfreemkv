@@ -217,31 +217,32 @@ pub(crate) fn passed(key: &[u8; 5], sector: &[u8]) -> Option<(usize, bool)> {
     }
 }
 
-// The structure checks on one descrambled pack whose first PES flags byte is at `at`:
-// `Some((passed, true))`, `Some((_, false))` on any failed check, `None` when none applies.
-fn check_pack(s: &[u8; 2048], at: usize) -> Option<(usize, bool)> {
-    let stream_id = s[at - 3];
+// Where the payload of the pack's first PES starts and where that PES ends, from clear bytes. A
+// length past the pack is damaged metadata, not a verdict.
+fn pes_span(s: &[u8; 2048], at: usize) -> Option<(usize, usize)> {
     let pes_end = at + usize::from(u16::from_be_bytes([s[at - 2], s[at - 1]]));
     let payload = at + 3 + usize::from(s[at + 2]);
-    // A length past the pack is damaged metadata, not a verdict.
-    if pes_end > s.len() || payload > pes_end {
-        return None;
-    }
+    (pes_end <= s.len() && payload <= pes_end).then_some((payload, pes_end))
+}
+
+// A start code value MPEG-2 video may hold.
+fn valid_start_code(code: u8) -> bool {
+    !matches!(code, 0xB0 | 0xB1 | 0xB6 | 0xB9..=0xFF)
+}
+
+// The checks at places the clear bytes name: how many pass, `None` when one fails.
+fn placed_checks(s: &[u8; 2048], at: usize, payload: usize, pes_end: usize) -> Option<usize> {
     let mut passed = 0;
-    let mut tally = |ok: bool| {
-        passed += 1;
-        ok
-    };
     // The packet after this PES (usually padding) must start where the length says.
     if (ENCRYPTED_START..=s.len() - 6).contains(&pes_end) {
         let next = &s[pes_end..];
         let len = usize::from(u16::from_be_bytes([next[4], next[5]]));
-        let ok = next[..3] == [0, 0, 1] && next[3] >= 0xBC && pes_end + 6 + len <= s.len();
-        if !tally(ok) {
-            return Some((0, false));
+        if next[..3] != [0, 0, 1] || next[3] < 0xBC || pes_end + 6 + len > s.len() {
+            return None;
         }
+        passed += 1;
     }
-    match stream_id {
+    match s[at - 3] {
         0xBD if payload + 4 <= ENCRYPTED_START => {
             let sync: &[u8] = match s[payload] {
                 0x80..=0x87 => &[0x0B, 0x77],
@@ -256,39 +257,87 @@ fn check_pack(s: &[u8; 2048], at: usize) -> Option<(usize, bool)> {
                 && pointer != 0
                 && au >= ENCRYPTED_START
                 && au + sync.len() <= pes_end
-                && !tally(s[au..au + sync.len()] == *sync)
             {
-                return Some((0, false));
+                if s[au..au + sync.len()] != *sync {
+                    return None;
+                }
+                passed += 1;
             }
         }
-        0xE0..=0xEF => {
-            let valid = |code: u8| !matches!(code, 0xB0 | 0xB1 | 0xB6 | 0xB9..=0xFF);
-            if s[at] & 0x04 != 0
-                && payload >= ENCRYPTED_START
-                && payload + 4 <= pes_end
-                && !tally(s[payload..payload + 3] == [0, 0, 1] && valid(s[payload + 3]))
-            {
-                return Some((0, false));
+        0xE0..=0xEF
+            if s[at] & 0x04 != 0 && payload >= ENCRYPTED_START && payload + 4 <= pes_end =>
+        {
+            if s[payload..payload + 3] != [0, 0, 1] || !valid_start_code(s[payload + 3]) {
+                return None;
             }
-            // Start codes whose value byte is decrypted can fail a key; only one wholly past
-            // the clear bytes counts towards it (a clear prefix holds under any key).
-            let from = payload.max(ENCRYPTED_START - 3);
-            let mut found = false;
-            for i in from..pes_end.saturating_sub(3) {
-                if s[i..i + 3] == [0, 0, 1] {
-                    if !valid(s[i + 3]) {
-                        return Some((0, false));
-                    }
-                    found |= i >= ENCRYPTED_START;
-                }
-            }
-            if found {
-                tally(true);
-            }
+            passed += 1;
         }
         _ => {}
     }
+    Some(passed)
+}
+
+// The structure checks on one descrambled pack whose first PES flags byte is at `at`:
+// `Some((passed, true))`, `Some((_, false))` on any failed check, `None` when none applies.
+fn check_pack(s: &[u8; 2048], at: usize) -> Option<(usize, bool)> {
+    let (payload, pes_end) = pes_span(s, at)?;
+    let Some(mut passed) = placed_checks(s, at, payload, pes_end) else {
+        return Some((0, false));
+    };
+    if matches!(s[at - 3], 0xE0..=0xEF) {
+        // Start codes whose value byte is decrypted can fail a key; only one wholly past
+        // the clear bytes counts towards it (a clear prefix holds under any key).
+        let from = payload.max(ENCRYPTED_START - 3);
+        let mut found = false;
+        for i in from..pes_end.saturating_sub(3) {
+            if s[i..i + 3] == [0, 0, 1] {
+                if !valid_start_code(s[i + 3]) {
+                    return Some((0, false));
+                }
+                found |= i >= ENCRYPTED_START;
+            }
+        }
+        passed += usize::from(found);
+    }
     (passed > 0).then_some((passed, true))
+}
+
+/// What the checks at places the clear bytes name say of `pack`, whose flags byte is at `at`:
+/// `None` when none applies. Nothing is searched for, so it costs next to nothing per pack.
+pub(crate) fn placed(pack: &[u8; 2048], at: usize) -> Option<bool> {
+    let (payload, pes_end) = pes_span(pack, at)?;
+    match placed_checks(pack, at, payload, pes_end) {
+        Some(0) => None,
+        passed => Some(passed.is_some()),
+    }
+}
+
+/// Whether `pack`, descrambled from `raw`, is plain although [`placed`] fails it: an encoder's
+/// wrong pointer or filler, not the key's fault. Its crib shows, a start code or the filler of
+/// one value follows the PES, or the payload holds a start code (video) or a sync word (audio).
+/// A wrong key leaves such a sync word in about 3 % of packs, the other signs hardly ever.
+pub(crate) fn plain_all_the_same(pack: &[u8; 2048], raw: &[u8; 2048], at: usize) -> bool {
+    let Some((payload, pes_end)) = pes_span(pack, at) else {
+        return true;
+    };
+    let tail = &pack[pes_end..];
+    if tail.starts_with(&[0, 0, 1]) || (tail.len() >= 6 && tail.iter().all(|&b| b == tail[0])) {
+        return true;
+    }
+    let sign = |w: &[u8]| match pack[at - 3] {
+        0xBD => w[..2] == [0x0B, 0x77] || w[..] == [0x7F, 0xFE, 0x80, 0x01],
+        _ => w[..3] == [0, 0, 1],
+    };
+    // Audio from its first byte: a sync word before the place the pointer names shows that the
+    // pointer is wrong, not the key.
+    let from = match pack[at - 3] {
+        0xBD => payload + 4,
+        _ => ENCRYPTED_START,
+    };
+    let mut copy = *raw;
+    let crib = with_flags_at_0x14(&mut copy, at, |c| keyless::attack_crib(c));
+    crib.is_some_and(|crib| pack[0x80..0x8A] == crib)
+        || pack[from.min(pes_end)..pes_end].windows(4).any(sign)
 }
 
 #[cfg(test)]

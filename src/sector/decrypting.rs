@@ -433,7 +433,7 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
     /// Encrypted data this reader lost so far, in 6144-byte AACS units, rounded up (a pack is a
     /// third of one): AACS data and, in a DVD title read, CSS packs that no key opens, blanked
     /// (zero-filled) or left as they are where nothing can judge them; and, in a whole-disc read,
-    /// CSS packs no key was found for, left scrambled. The rip carries on past all of them.
+    /// CSS packs no key opens, left scrambled. The rip carries on past all of them.
     pub fn blanked_units(&self) -> u64 {
         self.blanked.0.units()
     }
@@ -641,7 +641,19 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
 
         // No map installed: CSS self-descramble (by each sector's flag, not the content
         // extents) or clear pass-through. Mapless AACS here is a bug and fails loud.
-        decrypt_sectors(&mut buf[..n], &mut self.keys, 0)?;
+        let sealed = match &mut self.keys {
+            DecryptKeys::Css { title_key } => {
+                crate::css::descramble_checked(&mut buf[..n], title_key, false)?
+            }
+            keys => {
+                decrypt_sectors(&mut buf[..n], keys, 0)?;
+                0
+            }
+        };
+        if sealed > 0 {
+            tracing::warn!(target: "freemkv::css", lba, packs = sealed, "css: the title's key does not open these packs: blanked and counted, the rip carries on");
+            self.count_blanked(lba, sealed);
+        }
         self.settle_blanked(lba, before, &buf[..n], damage + proven);
         Ok(n)
     }

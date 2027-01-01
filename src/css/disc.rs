@@ -360,7 +360,14 @@ impl DiscKeys {
                     if matches!(self.groups[i].keys, DecryptKeys::None) {
                         self.key_from_run(i, at, run, fallback, scan)?;
                     }
-                    &mut self.groups[i].keys
+                    if let DecryptKeys::Css { title_key } = &mut self.groups[i].keys {
+                        let sealed = super::descramble_checked(run, title_key, true)?;
+                        if sealed > 0 {
+                            tracing::warn!(target: "freemkv::css", file = %self.groups[i].name, lba = at, packs = sealed, "css: the file's key does not open these packs; they stay scrambled and are counted as lost");
+                            self.unopened += sealed;
+                        }
+                    }
+                    continue;
                 }
                 None if self.hidden.is_some() => {
                     self.decrypt_hidden(at, run, fallback, scan)?;
