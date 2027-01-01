@@ -992,7 +992,7 @@ fn cell_category_decode_bits() {
 }
 
 /// A normal single-angle feature (every cell category 0x00) is never
-/// filtered: feature_start_cell == 0, feature_cells == all cells. This is
+/// filtered: feature_start_cell == 0, all cells kept. This is
 /// the plain-single-angle-feature case — the filter must be a no-op.
 #[test]
 fn feature_filter_noop_on_plain_feature() {
@@ -1017,7 +1017,7 @@ fn feature_filter_noop_on_plain_feature() {
         reach: None,
     };
     assert_eq!(t.feature_start_cell(), 0);
-    assert_eq!(t.feature_cells().len(), 3);
+    assert_eq!(t.cells[t.feature_start_cell()..].len(), 3);
 }
 
 /// A leading interleaved/angle-block sub-cell (category marks a secondary
@@ -1047,7 +1047,7 @@ fn feature_filter_drops_leading_secondary_block_cells() {
         reach: None,
     };
     assert_eq!(t.feature_start_cell(), 2);
-    let fc = t.feature_cells();
+    let fc = &t.cells[t.feature_start_cell()..];
     assert_eq!(fc.len(), 2);
     assert_eq!(fc[0].first_sector, 20);
 }
@@ -1073,7 +1073,7 @@ fn feature_filter_never_empties_title() {
         reach: None,
     };
     assert_eq!(t.feature_start_cell(), 0);
-    assert_eq!(t.feature_cells().len(), 2);
+    assert_eq!(t.cells[t.feature_start_cell()..].len(), 2);
 }
 
 /// An empty title (no cells) returns 0 and an empty slice — no panic.
@@ -1096,7 +1096,7 @@ fn feature_filter_empty_cells() {
         reach: None,
     };
     assert_eq!(t.feature_start_cell(), 0);
-    assert!(t.feature_cells().is_empty());
+    assert!(t.cells[t.feature_start_cell()..].is_empty());
 }
 
 /// parse_pgc populates the new `category` + `duration_secs` cell fields

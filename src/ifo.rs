@@ -209,11 +209,6 @@ impl DvdTitle {
     pub fn feature_start_cell(&self) -> usize {
         leading_secondary_cells(&self.cells)
     }
-
-    /// The feature cells after the leading-cell filter ([`Self::feature_start_cell`]).
-    pub fn feature_cells(&self) -> &[DvdCell] {
-        &self.cells[self.feature_start_cell()..]
-    }
 }
 
 /// DVD TV system, from VTS_V_ATR `video_format` (byte 0 bits 5-4).
