@@ -1,9 +1,10 @@
 //! HD-DVD title scanning — `HVDVD_TS/` Enhanced-VOB (`.evo`) enumeration, a **tree-level peer**
 //! of DVD/Blu-ray with its own scanner (this file), a peer to [`Disc::scan_bluray_titles`].
 //! Title composition is authoritative, from the `ADV_OBJ/VPLST000.XPL` Advanced-Content
-//! playlist (parsed with `roxmltree` into one [`DiscTitle`] per `<Title>`, clips resolved via
-//! `.MAP` sidecars, container [`ContentFormat::MpegPs`]); falls back to the `HVA*.VTI`
-//! clip-name heuristic when no playlist parses.
+//! playlist (parsed with `roxmltree` into one [`DiscTitle`] per `<Title>`, clips named by their
+//! `.MAP` sidecar and read as the `.EVO` of the same stem, no `.MAP` file being read, container
+//! [`ContentFormat::MpegPs`]); falls back to the `HVA*.VTI` clip-name heuristic when no
+//! playlist parses.
 
 use super::*;
 use crate::consts::pes_stream_id::PRIVATE_STREAM_1;
@@ -170,11 +171,13 @@ fn parse_vti_clip_order(vti: &[u8]) -> Vec<String> {
 }
 
 // Whether a clip is a part of the split feature (case-insensitive): a name beginning `feature`
-// (`FEATURE_1`/`_2`, `feature`/`feature_Divide`) or a primary-EVOB part `PEVOB_<n>`.
+// (`FEATURE_1`/`_2`, `feature_Divide`) but not `featurette`, or a primary-EVOB part `PEVOB_<n>`.
 fn is_feature_clip(name: &str) -> bool {
     let base = name.rsplit_once('.').map(|(b, _)| b).unwrap_or(name);
     let lower = base.to_ascii_lowercase();
-    lower.starts_with("feature")
+    lower
+        .strip_prefix("feature")
+        .is_some_and(|rest| !rest.starts_with("tte"))
         || lower
             .strip_prefix("pevob_")
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
@@ -1087,7 +1090,17 @@ impl Disc {
         let order: Vec<String> = match vti_name {
             None => Vec::new(),
             Some(n) => match udf_fs.read_file(reader, &format!("/HVDVD_TS/{n}")) {
-                Ok(bytes) => parse_vti_clip_order(&bytes),
+                Ok(bytes) => {
+                    let order = parse_vti_clip_order(&bytes);
+                    if order.is_empty() {
+                        tracing::warn!(
+                            target: "freemkv::disc",
+                            vti = ?n,
+                            "no clip table in the VTI; without a playlist each clip is its own title"
+                        );
+                    }
+                    order
+                }
                 Err(e) if fatal_read_of(reader, &e) => return Err(e),
                 Err(e) => {
                     tracing::warn!(
