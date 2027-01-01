@@ -232,7 +232,7 @@ pub struct MemberRef<'a> {
 
 #[expect(
     dead_code,
-    reason = "parsed in full per JVMS 4.1; label parsers read the pool and methods"
+    reason = "walked in full per JVMS 4.1; label parsers read the pool and methods"
 )]
 pub struct ClassFile {
     pub minor_version: u16,
@@ -247,7 +247,10 @@ pub struct ClassFile {
     pub attributes: Vec<Attribute>,
 }
 
-#[expect(dead_code, reason = "parsed in full per JVMS 4.5/4.6")]
+#[expect(
+    dead_code,
+    reason = "walked in full per JVMS 4.5/4.6; of the attributes only `Code` is kept"
+)]
 pub struct Member {
     pub access_flags: u16,
     pub name_index: u16,
@@ -278,9 +281,9 @@ impl ClassFile {
         for _ in 0..interfaces_count {
             interfaces.push(r.u16("interface")?);
         }
-        let fields = read_members(&mut r)?;
-        let methods = read_members(&mut r)?;
-        let attributes = read_attributes(&mut r)?;
+        let fields = read_members(&mut r, &constant_pool)?;
+        let methods = read_members(&mut r, &constant_pool)?;
+        let attributes = read_attributes(&mut r, &constant_pool)?;
         Ok(ClassFile {
             minor_version,
             major_version,
@@ -552,14 +555,14 @@ fn decode_modified_utf8(bytes: &[u8]) -> std::result::Result<String, ()> {
 // Fields, methods, attributes
 // ---------------------------------------------------------------------------
 
-fn read_members(r: &mut Reader<'_>) -> Result<Vec<Member>> {
+fn read_members(r: &mut Reader<'_>, pool: &ConstantPool) -> Result<Vec<Member>> {
     let count = r.u16("members_count")? as usize;
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let access_flags = r.u16("member access")?;
         let name_index = r.u16("member name")?;
         let descriptor_index = r.u16("member descriptor")?;
-        let attributes = read_attributes(r)?;
+        let attributes = read_attributes(r, pool)?;
         out.push(Member {
             access_flags,
             name_index,
@@ -570,16 +573,21 @@ fn read_members(r: &mut Reader<'_>) -> Result<Vec<Member>> {
     Ok(out)
 }
 
-fn read_attributes(r: &mut Reader<'_>) -> Result<Vec<Attribute>> {
+// The attributes of one member or of the class. All are walked, but only the first `Code`, the
+// one `Member::code` reads, is kept: a crafted class can list millions of others.
+fn read_attributes(r: &mut Reader<'_>, pool: &ConstantPool) -> Result<Vec<Attribute>> {
     let count = r.u16("attributes_count")? as usize;
-    let mut out = Vec::with_capacity(count);
+    let mut code = None;
     for _ in 0..count {
         let name_index = r.u16("attribute name")?;
         let length = r.u32("attribute length")? as usize;
-        let info = r.slice(length, "attribute info")?.to_vec();
-        out.push(Attribute { name_index, info });
+        let info = r.slice(length, "attribute info")?;
+        if code.is_none() && pool.utf8(name_index) == Some("Code") {
+            let info = info.to_vec();
+            code = Some(Attribute { name_index, info });
+        }
     }
-    Ok(out)
+    Ok(code.into_iter().collect())
 }
 
 // ---------------------------------------------------------------------------
