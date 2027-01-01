@@ -4,12 +4,14 @@
 //! Detects keyframes (IRAP pictures: IDR, CRA, BLA).
 //! Each PES packet = one access unit = one frame.
 
+#[cfg(test)]
+use super::PARAM_REASSERT_REALLOCS;
 use super::coding::{CodingType, PictureInfo};
 use super::decodable::{Decodable, Need};
 use super::startcode::{BitReader, find_start_code, skip_start_code};
 use super::{
-    CodecParser, Frame, MAX_REASSERT_BYTES, PesPacket, ReassertCredit, kept_set, pts_or_last,
-    pts_to_ns, warn_oversized_param_set,
+    CodecParser, Frame, PARAM_REASSERT_HEADROOM, ParamSet, PesPacket, ReassertCredit,
+    lead_with_param_sets, pts_or_last, pts_to_ns, push_length_prefixed,
 };
 
 // HEVC NAL unit types
@@ -111,22 +113,9 @@ fn hevc_first_slice_coding_type(
 /// codecPrivate, detects IRAP keyframes, and converts each PES access unit into
 /// length-prefixed NAL units. Implements [`CodecParser`].
 pub struct HevcParser {
-    // First-seen param set of each type seeds the MKV codecPrivate (hvcC); a
-    // player re-applies it at every keyframe. A body that differs from this
-    // copy (mid-title redefinition) must be emitted in-band, or CABAC desyncs.
-    vps: Option<Vec<u8>>,
-    sps: Option<Vec<u8>>,
-    pps: Option<Vec<u8>>,
-    // Currently-active param-set body of each type, distinct from the fixed
-    // `vps/sps/pps` codecPrivate copy above. A player re-applies codecPrivate at
-    // every keyframe, so a mid-title redefinition must be re-emitted in-band. See `parse`.
-    cur_vps: Option<Vec<u8>>,
-    cur_sps: Option<Vec<u8>>,
-    cur_pps: Option<Vec<u8>>,
-    /// Whether the first-seen set can seed codecPrivate.
-    vps_ok: bool,
-    sps_ok: bool,
-    pps_ok: bool,
+    vps: ParamSet,
+    sps: ParamSet,
+    pps: ParamSet,
     /// `num_extra_slice_header_bits` of each PPS, indexed by `pps_pic_parameter_set_id`, so a
     /// slice's coding type uses the PPS it REFERENCES, not the last-active one. Fixed size:
     /// ids are 0..=63 (H.265 §7.4.3.3); an out-of-range id is ignored.
@@ -179,19 +168,6 @@ struct ContentLightLevel {
     max_pic_average_light_level: u16,
 }
 
-// Bytes reserved at the front of every assembled access unit so the keyframe
-// param-set re-assert (VPS+SPS+PPS, typically well under 1 KiB on BD/UHD
-// streams) can splice in without reallocating. Oversized sets just reallocate once.
-const PARAM_REASSERT_HEADROOM: usize = 1024;
-
-// Per-thread count of keyframe re-asserts that had to reallocate. Test-only:
-// proves the splice stays in-place rather than reasoning about it. See
-// `keyframe_param_reassert_does_not_reallocate_the_frame`.
-#[cfg(test)]
-thread_local! {
-    static PARAM_REASSERT_REALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 // Test-only: forces a framing desync just before the parse() self-check guard
 // so its drop branch is exercised end-to-end (frame_data is length-prefixed by
 // construction, so no real input desyncs it). See parse_drops_desynced_access_unit.
@@ -212,15 +188,9 @@ impl HevcParser {
     /// Create a fresh HEVC parser with no parameter sets captured yet.
     pub fn new() -> Self {
         Self {
-            vps: None,
-            sps: None,
-            pps: None,
-            cur_vps: None,
-            cur_sps: None,
-            cur_pps: None,
-            vps_ok: false,
-            sps_ok: false,
-            pps_ok: false,
+            vps: ParamSet::default(),
+            sps: ParamSet::default(),
+            pps: ParamSet::default(),
             pps_num_extra: [None; HEVC_MAX_PPS_COUNT],
             pending_clip_boundary: false,
             oversized_warned: false,
@@ -367,57 +337,10 @@ fn set_usable(n: &[u8]) -> bool {
     (3..=0xFFFF).contains(&n.len())
 }
 
-// Handles a VPS/SPS/PPS NAL: strip it (decoder already has it) or emit it in-band, tracking the
-// active body. Decision MUST be against `cur`, not the codecPrivate copy `first`
-fn handle_param_set(
-    first: &mut Option<Vec<u8>>,
-    cur: &mut Option<Vec<u8>>,
-    first_ok: &mut bool,
-    nal: &[u8],
-    frame_data: &mut Vec<u8>,
-    usable: fn(&[u8]) -> bool,
-    warned: &mut bool,
-) {
-    let is_first = first.is_none();
-    let changed = cur.as_deref() != Some(nal);
-    // A first set that cannot be used gives way to the first one that can.
-    if is_first || (changed && !*first_ok) {
-        let ok = usable(nal);
-        if is_first || ok {
-            *first = Some(kept_set(nal)); // seeds codecPrivate
-            *first_ok = ok;
-        }
-    }
-    if changed {
-        *cur = Some(kept_set(nal));
-    }
-    let oversized = nal.len() > MAX_REASSERT_BYTES;
-    if changed && oversized {
-        warn_oversized_param_set("hevc", nal.len(), warned);
-    }
-    // Strip the seeding occurrence (the decoder gets it from codecPrivate) and any NAL that
-    // does not change the active set. An oversized first set is not re-asserted later, so it
-    // goes out once here.
-    if !changed || (is_first && !oversized) {
-        return;
-    }
-    push_length_prefixed(frame_data, nal);
-}
-
 // Width of the NAL length prefix this parser writes (4-byte BE, `u32::to_be_bytes`).
 // MUST equal hvcC `lengthSizeMinusOne + 1` (byte 21, low bits = 3 => 4); a mismatch
 // is the framing desync a demuxer reports as "Invalid NAL unit size".
 const LENGTH_PREFIX_SIZE: usize = 4;
-
-// Appends `nal` as a 4-byte BE length prefix + body. Skipped (not
-// mis-framed) if `nal.len()` overflows u32 — unreachable in practice.
-fn push_length_prefixed(out: &mut Vec<u8>, nal: &[u8]) {
-    let Ok(len) = u32::try_from(nal.len()) else {
-        return;
-    };
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(nal);
-}
 
 /// Walk a length-prefixed NAL buffer (`[u32-BE len][body]` records) and confirm the records
 /// EXACTLY tile it: every declared length fits, none is zero, and the last body ends precisely
@@ -524,24 +447,20 @@ impl CodecParser for HevcParser {
 
                     match nal_type {
                         NAL_VPS => {
-                            handle_param_set(
-                                &mut self.vps,
-                                &mut self.cur_vps,
-                                &mut self.vps_ok,
+                            self.vps.handle(
+                                "hevc",
                                 &data[nal_start..end],
-                                &mut inband_vps,
                                 set_usable,
+                                &mut inband_vps,
                                 &mut self.oversized_warned,
                             );
                         }
                         NAL_SPS => {
-                            handle_param_set(
-                                &mut self.sps,
-                                &mut self.cur_sps,
-                                &mut self.sps_ok,
+                            self.sps.handle(
+                                "hevc",
                                 &data[nal_start..end],
-                                &mut inband_sps,
                                 sps_usable,
+                                &mut inband_sps,
                                 &mut self.oversized_warned,
                             );
                         }
@@ -556,13 +475,11 @@ impl CodecParser for HevcParser {
                             {
                                 *slot = hevc_num_extra_slice_header_bits(pps);
                             }
-                            handle_param_set(
-                                &mut self.pps,
-                                &mut self.cur_pps,
-                                &mut self.pps_ok,
-                                &data[nal_start..end],
-                                &mut inband_pps,
+                            self.pps.handle(
+                                "hevc",
+                                pps,
                                 set_usable,
+                                &mut inband_pps,
                                 &mut self.oversized_warned,
                             );
                         }
@@ -621,32 +538,16 @@ impl CodecParser for HevcParser {
         // A player re-applies hvcC param sets at every keyframe; if the source stopped repeating a
         // redefined one, that desyncs CABAC. Repeat the active sets at every keyframe the credit
         // covers; a redefined type goes instead.
-        {
-            let [vps, sps, pps] = self.reassert.take_all([
-                (self.cur_vps.as_deref()).filter(|_| keyframe && inband_vps.is_empty()),
-                (self.cur_sps.as_deref()).filter(|_| keyframe && inband_sps.is_empty()),
-                (self.cur_pps.as_deref()).filter(|_| keyframe && inband_pps.is_empty()),
-            ]);
-            let mut prefix = Vec::new();
-            for (inband, active) in [(&inband_vps, vps), (&inband_sps, sps), (&inband_pps, pps)] {
-                prefix.extend_from_slice(inband);
-                if let Some(active) = active {
-                    push_length_prefixed(&mut prefix, active);
-                }
-            }
-            if !prefix.is_empty() {
-                // Splice prefix into frame_data in place via PARAM_REASSERT_HEADROOM,
-                // avoiding the extra whole-frame alloc+copy per keyframe the old
-                // extend+reassign cost — ~7,200 keyframes, 14-28 GB/title on a 2h UHD.
-                #[cfg(test)]
-                let cap_before = frame_data.capacity();
-                frame_data.splice(0..0, prefix);
-                #[cfg(test)]
-                if frame_data.capacity() != cap_before {
-                    PARAM_REASSERT_REALLOCS.with(|c| c.set(c.get() + 1));
-                }
-            }
-        }
+        lead_with_param_sets(
+            &mut frame_data,
+            [
+                (&inband_vps, &self.vps),
+                (&inband_sps, &self.sps),
+                (&inband_pps, &self.pps),
+            ],
+            keyframe,
+            &mut self.reassert,
+        );
 
         // Test-only seam: append a stray byte so the guard below sees a desync,
         // exercising its drop branch end-to-end (no real input can desync here).
@@ -736,9 +637,9 @@ impl CodecParser for HevcParser {
 
     fn codec_private(&self) -> Option<Vec<u8>> {
         // HEVCDecoderConfigurationRecord (ISO 14496-15)
-        let vps = self.vps.as_ref()?;
-        let sps = self.sps.as_ref()?;
-        let pps = self.pps.as_ref()?;
+        let vps = self.vps.first.as_ref()?;
+        let sps = self.sps.first.as_ref()?;
+        let pps = self.pps.first.as_ref()?;
 
         // hvcC encodes each NAL's length as a 16-bit field; a param set over
         // 65535 bytes would truncate the length while full bytes are appended,

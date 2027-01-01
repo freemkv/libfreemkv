@@ -155,6 +155,115 @@ pub(crate) fn warn_oversized_param_set(codec: &'static str, bytes: usize, warned
     }
 }
 
+/// One kind of parameter set (SPS, PPS, ...) of an H.264 or HEVC stream.
+#[derive(Default)]
+pub(crate) struct ParamSet {
+    /// First-seen body: it seeds the MKV codecPrivate, which a player re-applies at every
+    /// keyframe, so a later body that differs must go in-band.
+    first: Option<Vec<u8>>,
+    /// Currently-active body, repeated in-band at every keyframe that does not carry one.
+    cur: Option<Vec<u8>>,
+    /// Whether `first` can seed codecPrivate.
+    first_ok: bool,
+}
+
+impl ParamSet {
+    /// Take in `nal`; it goes to `inband` unless the decoder has it already. Decided against the
+    /// ACTIVE body, not the codecPrivate one, so a switch back to the first-seen body is still
+    /// told to the decoder.
+    pub(crate) fn handle(
+        &mut self,
+        codec: &'static str,
+        nal: &[u8],
+        usable: fn(&[u8]) -> bool,
+        inband: &mut Vec<u8>,
+        warned: &mut bool,
+    ) {
+        let is_first = self.first.is_none();
+        let changed = self.cur.as_deref() != Some(nal);
+        // A first set that cannot be used gives way to the first one that can.
+        if is_first || (changed && !self.first_ok) {
+            let ok = usable(nal);
+            if is_first || ok {
+                self.first = Some(kept_set(nal)); // seeds codecPrivate
+                self.first_ok = ok;
+            }
+        }
+        if changed {
+            self.cur = Some(kept_set(nal));
+        }
+        let oversized = nal.len() > MAX_REASSERT_BYTES;
+        if changed && oversized {
+            warn_oversized_param_set(codec, nal.len(), warned);
+        }
+        // Strip the seeding occurrence (the decoder gets it from codecPrivate) and any NAL that
+        // does not change the active set. An oversized first set is not re-asserted later, so it
+        // goes out once here.
+        if !changed || (is_first && !oversized) {
+            return;
+        }
+        push_length_prefixed(inband, nal);
+    }
+}
+
+/// Append `nal` to `out` as a 4-byte big-endian length prefix + body. A NAL
+/// longer than `u32::MAX` can't be length-prefixed in the 4-byte field, so it
+/// is skipped rather than mis-framed. Unreachable in practice (no AU > 4 GiB).
+#[inline]
+pub(crate) fn push_length_prefixed(out: &mut Vec<u8>, nal: &[u8]) {
+    let Ok(len) = u32::try_from(nal.len()) else {
+        return;
+    };
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(nal);
+}
+
+/// Bytes reserved at the front of every assembled access unit so [`lead_with_param_sets`] can
+/// splice in without reallocating: the sets are typically well under 1 KiB on BD/UHD streams.
+/// Oversized sets just reallocate once.
+pub(crate) const PARAM_REASSERT_HEADROOM: usize = 1024;
+
+// Per-thread count of keyframe re-asserts that had to reallocate. Test-only:
+// proves the splice stays in-place rather than reasoning about it. See
+// `keyframe_param_reassert_does_not_reallocate_the_frame`.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PARAM_REASSERT_REALLOCS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Put parameter sets in front of an access unit, in the order of `sets`: for each kind what
+/// the unit redefined in-band, else with `repeat` the active body, as far as `credit` covers
+/// them. The order matters: a PPS is parsed against the SPS before it.
+pub(crate) fn lead_with_param_sets<const N: usize>(
+    frame_data: &mut Vec<u8>,
+    sets: [(&[u8], &ParamSet); N],
+    repeat: bool,
+    credit: &mut ReassertCredit,
+) {
+    let active = credit.take_all(
+        sets.map(|(inband, set)| (set.cur.as_deref()).filter(|_| repeat && inband.is_empty())),
+    );
+    let mut prefix = Vec::new();
+    for ((inband, _), active) in sets.into_iter().zip(active) {
+        prefix.extend_from_slice(inband);
+        if let Some(active) = active {
+            push_length_prefixed(&mut prefix, active);
+        }
+    }
+    if !prefix.is_empty() {
+        // Spliced in place, sized via PARAM_REASSERT_HEADROOM: a second whole-frame alloc+copy
+        // per keyframe would cost 14-28 GB over the ~7,200 keyframes of a 2h UHD title.
+        #[cfg(test)]
+        let cap_before = frame_data.capacity();
+        frame_data.splice(0..0, prefix);
+        #[cfg(test)]
+        if frame_data.capacity() != cap_before {
+            PARAM_REASSERT_REALLOCS.with(|c| c.set(c.get() + 1));
+        }
+    }
+}
+
 /// The PTS of a frame: its own, else the last one again. Time 0 would read as a jump back to
 /// the start of the title. 0 only before any timestamp was seen.
 pub(crate) fn pts_or_last(explicit: Option<i64>, last: &mut Option<i64>) -> i64 {
