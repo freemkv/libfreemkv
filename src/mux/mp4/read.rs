@@ -369,6 +369,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 dts_max_rate,
                 dts_hd,
                 config_over,
+                hidden,
             } = parse_stsd(stsd).unwrap_or_else(|| {
                 if matches!(handler, Some(h) if &h == b"vide" || &h == b"soun") {
                     tracing::warn!(
@@ -402,6 +403,15 @@ impl<R: Read + Seek> Mp4Reader<R> {
                     code = crate::error::E_MP4_INVALID,
                     track = track_idx,
                     "mp4: video track has no codec configuration; it may not decode"
+                );
+                damage.hit(0);
+            }
+            if hidden {
+                tracing::warn!(
+                    target: "mux",
+                    code = crate::error::E_MP4_INVALID,
+                    track = track_idx,
+                    "mp4: a damaged box hides the video track's colour or Dolby Vision data"
                 );
                 damage.hit(0);
             }
@@ -1300,6 +1310,8 @@ fn display_aspect(
 struct StsdInfo {
     /// A configuration box was larger than MAX_CONFIG and is left out.
     config_over: bool,
+    /// A damaged box hides colour, shape or Dolby Vision boxes behind it.
+    hidden: bool,
     codec: Codec,
     width: u16,
     height: u16,
@@ -1328,6 +1340,7 @@ impl StsdInfo {
     fn unknown() -> Self {
         Self {
             config_over: false,
+            hidden: false,
             codec: Codec::Unknown(0),
             width: 0,
             height: 0,
@@ -1386,6 +1399,7 @@ fn parse_stsd(b: &[u8]) -> Option<StsdInfo> {
         let config = found.filter(|c| c.len() <= MAX_CONFIG).map(<[u8]>::to_vec);
         Some(StsdInfo {
             config_over: found.is_some_and(|c| c.len() > MAX_CONFIG),
+            hidden: found.is_some() && hides(children, &[b"pasp", b"colr", b"dvcC", b"dvvC"]),
             codec,
             width,
             height,
@@ -1486,6 +1500,7 @@ fn parse_stsd(b: &[u8]) -> Option<StsdInfo> {
         };
         Some(StsdInfo {
             config_over: false,
+            hidden: false,
             codec,
             width: 0,
             height: 0,
