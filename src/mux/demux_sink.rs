@@ -11,8 +11,8 @@ use crate::io::WritebackFile;
 use crate::mux::codec::adts::{adts_frame, adts_template, raw_data_blocks};
 use crate::mux::codec::pgs::DEFAULT_PGS_DURATION_NS;
 use crate::mux::hevc::{
-    append_length_prefixed_as_annex_b_sized, avcc_to_annex_b, cut_tail, has_nal, hvcc_to_annex_b,
-    nal_length_size,
+    append_length_prefixed_as_annex_b_sized, avcc_to_annex_b, carries_param_sets, cut_tail,
+    has_nal, hvcc_to_annex_b, nal_length_size,
 };
 use crate::mux::mpg::pack::{
     MIN_PADDING_PES, PACK_BYTES, PACK_HEADER_BYTES, PRIVATE_STREAM_1, PesFields, pack_header,
@@ -20,6 +20,7 @@ use crate::mux::mpg::pack::{
 };
 use crate::mux::timeline::TimelineContinuity;
 use crate::pes::{PesFrame, PesSink};
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -368,6 +369,8 @@ struct AnnexBWriter {
     // Damaged access units, and whether any was written.
     cut: u64,
     wrote: bool,
+    // Parameter sets reached the file, from the configuration or in band.
+    has_params: bool,
 }
 
 impl AnnexBWriter {
@@ -383,6 +386,7 @@ impl AnnexBWriter {
             scratch: Vec::new(),
             cut: 0,
             wrote: false,
+            has_params: false,
         }
     }
 
@@ -430,6 +434,9 @@ impl EsWriter for AnnexBWriter {
                 return Ok(0);
             }
         }
+        if !self.has_params {
+            self.has_params = carries_param_sets(self.codec, &f.data, self.length_size);
+        }
         self.scratch.clear();
         self.scratch
             .reserve(self.params.len() + f.data.len() + (f.data.len() / 32) + 4);
@@ -446,6 +453,7 @@ impl EsWriter for AnnexBWriter {
             };
             scratch.splice(at..at, self.params.iter().copied());
             self.wrote_params = true;
+            self.has_params |= !self.params.is_empty();
         }
         w.write_all(&scratch)?;
         let n = scratch.len();
@@ -454,9 +462,9 @@ impl EsWriter for AnnexBWriter {
         Ok(n)
     }
 
-    // Every unit cut leaves an empty file.
+    // Video without parameter sets cannot be decoded, and every unit cut leaves an empty file.
     fn unframed(&self) -> bool {
-        self.cut > 0 && !self.wrote
+        (self.wrote && !self.has_params) || (self.cut > 0 && !self.wrote)
     }
 
     fn lost(&self) -> u64 {
@@ -464,6 +472,13 @@ impl EsWriter for AnnexBWriter {
     }
 
     fn finish(&mut self, _w: &mut dyn Write) -> io::Result<()> {
+        if self.wrote && !self.has_params {
+            tracing::warn!(
+                target: "mux",
+                codec = ?self.codec,
+                "demux: video track written without parameter sets; it will not decode"
+            );
+        }
         if self.cut > 0 {
             tracing::warn!(
                 target: "mux",
@@ -749,9 +764,10 @@ fn idx_settings(text: &str) -> Option<String> {
         .split(['\n', '\r'])
         .map(|l| l.trim_matches(|c: char| c.is_whitespace() || c == '\0'))
         .filter(|l| {
-            l.split_once(':').is_some_and(|(k, _)| {
-                IDX_SETTINGS.contains(&k.trim().to_ascii_lowercase().as_str())
-            })
+            !l.contains('\u{FFFD}')
+                && l.split_once(':').is_some_and(|(k, _)| {
+                    IDX_SETTINGS.contains(&k.trim().to_ascii_lowercase().as_str())
+                })
         })
         .map(|l| escape_controls(l, &[]))
         .collect();
@@ -777,9 +793,14 @@ struct VobSubWriter {
 impl VobSubWriter {
     fn new(idx_path: PathBuf, codec_private: Option<&[u8]>, lang: &str) -> Self {
         // codec_private for DvdSub is the `.idx` header text; only its settings lines are carried.
-        let settings = codec_private
-            .and_then(|b| std::str::from_utf8(b).ok())
-            .and_then(idx_settings);
+        let text = codec_private.map(String::from_utf8_lossy);
+        if matches!(text, Some(Cow::Owned(_))) {
+            tracing::warn!(
+                target: "mux",
+                "demux: the VobSub header is not all text; its damaged lines are left out"
+            );
+        }
+        let settings = text.as_deref().and_then(idx_settings);
         // The `id:` line takes an ISO 639-1 code; a language without one is left empty.
         let t = crate::labels::iso639_b_to_t(lang).unwrap_or(lang);
         let lang2 = crate::labels::vocab::iso639_2_to_iso639_1(t)
@@ -953,7 +974,10 @@ fn es_writer_for(
             Some(header) => Box::new(PrefixedWriter {
                 prefix: header.to_vec(),
             }),
-            None => Box::new(PassthroughWriter),
+            None => Box::new(RawWriter {
+                missing: "fLaC header",
+                warned: false,
+            }),
         },
         _ => Box::new(PassthroughWriter),
     }
