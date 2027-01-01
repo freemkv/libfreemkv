@@ -158,7 +158,9 @@ fn load_jar(
     if !charge_read(entry.size.saturating_add(2048)) {
         return None;
     }
-    let bytes = match udf.read_file(reader, &path) {
+    // No more than the stated size is read or held: that is what both budgets are charged.
+    let size = usize::try_from(entry.size).unwrap_or(usize::MAX);
+    let bytes = match udf.read_file_prefix(reader, &path, size) {
         Ok(bytes) => SharedBytes::from(bytes),
         Err(e) => {
             tracing::warn!(jar = ?entry.name, error_code = e.code(), "jar: cannot be read");
