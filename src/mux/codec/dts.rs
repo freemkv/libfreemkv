@@ -263,13 +263,27 @@ impl DtsParser {
         if let Some(t) = exss_timing(au) {
             self.exss_timing = Some(t);
         }
+        self.known_exss_dur_ns()
+    }
+
+    fn known_exss_dur_ns(&self) -> u64 {
         let (samples, rate) = self.exss_timing.unwrap_or((512, 48_000));
         (samples * 1_000_000_000 + rate / 2) / rate
     }
 
+    // The front extension frame's size is false: it is one lost unit, and `next` starts another.
+    // Its header is damaged, so its duration is the stream's.
+    fn drop_false_exss(&mut self, next: usize) {
+        let dur_ns = self.known_exss_dur_ns() as i64;
+        let pts = self.stamp_pts(self.front_pts(), dur_ns);
+        self.tally
+            .record_collateral_drop(pts, dur_ns, next, DropReason::FrameSize.as_str());
+        self.advance_to(next);
+    }
+
     /// Emit one frame per EXSS substream (core-less DTS Express).
     /// A valid core sync at or before the next EXSS leaves EXSS-only mode for good.
-    fn frame_exss(&mut self, out: &mut Vec<Frame>) -> Step {
+    fn frame_exss(&mut self, eos: bool, out: &mut Vec<Frame>) -> Step {
         let exss = find_sync(self.acc.as_slice(), &DTS_HD_EXT_SYNC);
         let core = self.next_core();
         if let Some(q) = core.filter(|&q| exss.is_none_or(|p| q <= p)) {
@@ -292,8 +306,15 @@ impl DtsParser {
             self.drop_exss_junk(SYNCWORD_BYTES);
             return Step::Continue;
         }
-        if self.acc.len() < sz {
+        if self.acc.len() < sz && !eos {
             return Step::Break;
+        }
+        if let Some(q) = exss_inside(self.acc.as_slice(), sz) {
+            self.drop_false_exss(q);
+            return Step::Continue;
+        }
+        if self.acc.len() < sz {
+            return Step::Break; // cut by the gap or the end
         }
         let au = self.acc.as_slice()[..sz].to_vec();
         let dur_ns = self.exss_duration_ns(&au) as i64;
@@ -507,6 +528,35 @@ fn size_vouched(buf: &[u8], core_size: usize, eos: bool) -> bool {
         })
 }
 
+// Where another extension frame starts inside the `sz` bytes the front one declares: its size
+// is then false. Without a doubt about the end, only a frame chained to a sync counts.
+fn exss_inside(buf: &[u8], sz: usize) -> Option<usize> {
+    let syncs = [DTS_HD_EXT_SYNC, DTS_CORE_SYNC];
+    let whole = |t: &[u8]| syncs.iter().any(|s| t.starts_with(s));
+    let maybe = |t: &[u8]| whole(t) || syncs.iter().any(|s| s.starts_with(t));
+    let behind = buf.get(sz..);
+    if behind.is_some_and(whole) {
+        return None;
+    }
+    let doubt = !behind.is_some_and(maybe);
+    let end = buf.len().min(sz + SYNCWORD_BYTES - 1);
+    let mut from = SYNCWORD_BYTES;
+    while let Some(rel) = find_sync(buf.get(from..end)?, &DTS_HD_EXT_SYNC) {
+        let q = from + rel;
+        let plausible =
+            exss_frame_size(&buf[q..]).filter(|n| (SYNCWORD_BYTES..=MAX_AU_BYTES).contains(n));
+        if let Some(n) = plausible {
+            match buf.get(q + n..).filter(|t| t.len() >= SYNCWORD_BYTES) {
+                Some(t) if whole(t) => return Some(q),
+                None if doubt => return Some(q),
+                _ => {}
+            }
+        }
+        from = q + SYNCWORD_BYTES;
+    }
+    None
+}
+
 // Extension substreams that open a unit's set (nExtSSIndex 0) in `data`.
 fn first_exss_count(data: &[u8]) -> usize {
     let (mut n, mut from) = (0, 0);
@@ -625,7 +675,7 @@ impl CodecParser for DtsParser {
 
         loop {
             if self.exss_only {
-                match self.frame_exss(&mut frames) {
+                match self.frame_exss(false, &mut frames) {
                     Step::Continue => continue,
                     _ => break,
                 }
@@ -775,7 +825,7 @@ impl DtsParser {
     // a damaged extension size had the parser waiting over later cores.
     fn flush_tail(&mut self) -> Vec<Frame> {
         let mut out = Vec::new();
-        let cut_before = self.core_only;
+        while self.exss_only && matches!(self.frame_exss(true, &mut out), Step::Continue) {}
         while self.acc.as_slice().starts_with(&DTS_CORE_SYNC) {
             // 0 for a header that is not fully buffered; a truncated core is never emitted.
             let core_size = dts_core_frame_size(self.acc.as_slice());
@@ -799,7 +849,13 @@ impl DtsParser {
                 self.drop_false_core(next);
                 continue;
             }
+            // With nothing behind it, the gap or the end cut this unit's extension.
+            let last = next == self.acc.len();
+            let before = self.core_only;
             self.emit_front(core_size, emit_end, next, &mut out);
+            if last {
+                self.core_only_edge += self.core_only - before;
+            }
         }
         // What is left starts with a core that is cut, or whose size is false with no good
         // core behind it: whole units of it were lost.
@@ -820,8 +876,6 @@ impl DtsParser {
             let pts = self.front_pts();
             self.tally.record_edge_drop(pts, 0, bytes, "truncated");
         }
-        // Extensions cut here were cut by the gap or the end.
-        self.core_only_edge += self.core_only - cut_before;
         self.clear_acc();
         out
     }
