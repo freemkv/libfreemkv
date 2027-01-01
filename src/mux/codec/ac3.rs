@@ -392,7 +392,7 @@ impl Ac3Parser {
                     && !undecided
                     && let Some(au) = pending.take()
                 {
-                    self.close(acc, &au, start > au.end, &mut frames);
+                    self.close(acc, &au, at_eos || start > au.end, &mut frames);
                 }
                 break;
             }

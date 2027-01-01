@@ -1996,3 +1996,21 @@ fn drop_reason_labels_are_the_logged_names() {
     .map(DropReason::as_str);
     assert_eq!(labels, ["track-poisoned", "bsid", "crc", "size"]);
 }
+
+// A dependent with damaged type bits, cut by a gap, is not a lost unit of its own.
+#[test]
+fn a_damaged_dependent_cut_by_a_gap_is_not_a_lost_unit() {
+    let i = make_eac3_frame(0, 0, 160);
+    let d = make_eac3_frame(1, 0, 256);
+    let mut bad = d.clone();
+    bad[2] &= 0x07;
+    let head = [&i[..], &d, &i, &bad[..200]].concat();
+    let after = PesPacket {
+        discontinuity: true,
+        ..ac3_pes([&i[..], &d].concat(), None)
+    };
+    let (parser, f) = parse_all(vec![ac3_pes(head, Some(90_000)), after]);
+    let pts: Vec<i64> = f.iter().map(|f| f.pts_ns).collect();
+    assert_eq!(pts, slot_pts(&[0, 1, 2]));
+    assert_eq!(parser.dropped_frames(), 0);
+}

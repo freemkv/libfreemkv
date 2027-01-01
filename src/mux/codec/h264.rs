@@ -62,10 +62,10 @@ pub struct H264Parser {
     /// dependent access unit suitable for a Matroska `BlockAdditional`. The base
     /// view's avcC/param-set stripping is unchanged (separate parser instance).
     mvc_passthrough: bool,
-    /// Which pictures decode from the pictures this output holds (not the MVC dependent
-    /// view, whose access units follow their base picture's fate).
     /// An oversized parameter set was reported.
     oversized_warned: bool,
+    /// Which pictures decode from the pictures this output holds (not the MVC dependent
+    /// view, whose access units follow their base picture's fate).
     decodable: Decodable,
     /// What each frame held by `reorder` needs, in decode order.
     needs: std::collections::VecDeque<Need>,

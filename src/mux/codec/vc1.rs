@@ -350,14 +350,12 @@ impl CodecParser for Vc1Parser {
                         self.width = w;
                         self.height = h;
                     }
-                    if let Some(v) =
-                        handle_header(
+                    if let Some(v) = handle_header(
                         &mut self.seq_header,
                         &mut self.cur_seq_header,
                         sh,
                         &mut self.oversized_warned,
-                    )
-                    {
+                    ) {
                         redefined_seq = Some(v);
                     }
                     if first_bad && res.is_some() {

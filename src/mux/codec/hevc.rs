@@ -135,10 +135,10 @@ pub struct HevcParser {
     // CRA_NUT -> BLA_W_LP so NoRaslOutput discards dangling RASL). Armed by the public
     // `mark_clip_boundary` hook (no in-tree caller); a CRA at a detected join is rewritten too.
     pending_clip_boundary: bool,
-    /// Which pictures decode from the pictures this output holds; also detects a join (the
-    /// PTS timeline moves at an IRAP).
     /// An oversized parameter set was reported.
     oversized_warned: bool,
+    /// Which pictures decode from the pictures this output holds; also detects a join (the
+    /// PTS timeline moves at an IRAP).
     decodable: Decodable,
     /// What each frame held by `reorder` needs, in decode order.
     needs: std::collections::VecDeque<Need>,
