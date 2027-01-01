@@ -10,6 +10,7 @@ use crate::disc::{
     AudioStream, ColorSpace, DiscTitle, HdrFormat, Stream, SubtitleStream, VideoStream,
 };
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::io::{self, Read, Write};
 
 /// Derive the color space from the HDR format, for metadata written before the
@@ -458,6 +459,9 @@ fn decode_codec_private(b64: &Option<String>) -> Option<Vec<u8>> {
         .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
 }
 
+// The wire track is a u8.
+const MAX_WIRE_TRACKS: usize = 256;
+
 /// Largest metadata JSON accepted.
 pub(super) const MAX_JSON_SIZE: usize = 10 * 1024 * 1024;
 
@@ -477,28 +481,76 @@ fn codec_private_mut(s: &mut MetaStream) -> &mut Option<String> {
     }
 }
 
+// Leaves out the next kind of text a header can do without; false when none is left.
+fn drop_text(meta: &mut M2tsMeta) -> bool {
+    if !meta.chapters.is_empty() {
+        meta.chapters.clear();
+        tracing::warn!(target: "mux", "the chapters do not fit the FMKV header; left out");
+        return true;
+    }
+    let mut named = !meta.title.is_empty();
+    meta.title.clear();
+    for s in &mut meta.streams {
+        if let MetaStream::Video { label, .. } | MetaStream::Audio { label, .. } = s {
+            named |= !label.is_empty();
+            label.clear();
+        }
+    }
+    if named {
+        tracing::warn!(target: "mux", "the title and track names do not fit the FMKV header; left out");
+        return true;
+    }
+    let mut long = false;
+    for s in &mut meta.streams {
+        if let MetaStream::Audio { language, .. } | MetaStream::Subtitle { language, .. } = s
+            && language.len() > 64
+        {
+            language.clear();
+            long = true;
+        }
+    }
+    if long {
+        tracing::warn!(target: "mux", "over-long language codes are left out of the FMKV header");
+    }
+    long
+}
+
 /// Write the metadata header to a writer. Padded to 192-byte boundary.
 pub fn write_header(w: &mut impl Write, meta: &M2tsMeta) -> io::Result<()> {
     // Serializing our own struct effectively cannot fail, but map the
     // error to a numeric crate variant rather than embedding serde's
     // English string into an io::Error (no-English rule).
     let text = |m: &M2tsMeta| serde_json::to_vec(m).map_err(|_| crate::error::Error::NoMetadata);
-    let mut json = text(meta)?;
-    if json.len() > MAX_JSON_SIZE {
-        // The reader refuses a larger header: give up init data, the largest first.
-        let mut cut = meta.clone();
-        while json.len() > MAX_JSON_SIZE {
-            let largest = (cut.streams.iter_mut().enumerate())
-                .filter_map(|(i, s)| codec_private_mut(s).as_ref().map(|c| (c.len(), i)))
-                .max();
-            let Some((bytes, track)) = largest else {
-                tracing::warn!(target: "mux", bytes = json.len(), "the FMKV header is larger than its reader accepts");
-                break;
-            };
-            *codec_private_mut(&mut cut.streams[track]) = None;
-            tracing::warn!(target: "mux", track, bytes, "a track's init data does not fit the FMKV header; left out");
-            json = text(&cut)?;
+    let mut cut = Cow::Borrowed(meta);
+    // The reader refuses more tracks than the wire can address.
+    if meta.streams.len() > MAX_WIRE_TRACKS {
+        let m = cut.to_mut();
+        m.streams.truncate(MAX_WIRE_TRACKS);
+        m.timings.retain(|t| t.track < MAX_WIRE_TRACKS);
+        tracing::warn!(target: "mux", streams = meta.streams.len(), "the FMKV header holds the first 256 tracks only");
+    }
+    let mut json = text(&cut)?;
+    // The reader also refuses a larger header: give up text when it alone does not fit, else
+    // init data, the largest first.
+    while json.len() > MAX_JSON_SIZE {
+        let m = cut.to_mut();
+        let init: usize = (m.streams.iter_mut())
+            .filter_map(|s| codec_private_mut(s).as_ref().map(String::len))
+            .sum();
+        if json.len().saturating_sub(init) > MAX_JSON_SIZE && drop_text(m) {
+            json = text(m)?;
+            continue;
         }
+        let largest = (m.streams.iter_mut().enumerate())
+            .filter_map(|(i, s)| codec_private_mut(s).as_ref().map(|c| (c.len(), i)))
+            .max();
+        let Some((bytes, track)) = largest else {
+            tracing::warn!(target: "mux", bytes = json.len(), "the FMKV header is larger than its reader accepts");
+            break;
+        };
+        *codec_private_mut(&mut m.streams[track]) = None;
+        tracing::warn!(target: "mux", track, bytes, "a track's init data does not fit the FMKV header; left out");
+        json = text(m)?;
     }
 
     // Guard the length field against truncation: `as u32` would silently wrap a
@@ -571,13 +623,13 @@ pub fn read_header(r: &mut impl Read) -> io::Result<Option<M2tsMeta>> {
     let mut meta: M2tsMeta =
         serde_json::from_slice(&json_buf).map_err(|_| crate::error::Error::NoMetadata)?;
     meta.frame_padding = magic[VERSION_BYTE] >= 2;
-    // The wire track is a u8: a frame can address at most 256 streams.
-    if meta.streams.len() > 256 {
+    // A frame can address no more streams than this.
+    if meta.streams.len() > MAX_WIRE_TRACKS {
         return Err(crate::error::Error::NoMetadata.into());
     }
-    // The wire track is a u8: cap untrusted timings so timing() stays O(256).
-    meta.timings.retain(|t| t.track < 256);
-    meta.timings.truncate(256);
+    // Cap untrusted timings so timing() stays O(256).
+    meta.timings.retain(|t| t.track < MAX_WIRE_TRACKS);
+    meta.timings.truncate(MAX_WIRE_TRACKS);
 
     // Skip padding to next 192-byte boundary (at most BD_SOURCE_PACKET_BYTES-1 bytes →
     // a stack buffer, no heap allocation).
