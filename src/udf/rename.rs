@@ -111,7 +111,7 @@ fn tag_checksum(tag: &[u8]) -> u8 {
 
 // A descriptor's existing tag checksum, and its CRC when it declares one (`crc_len` bytes from
 // 16). Rewriting the checksums of a corrupt descriptor would vouch for garbage.
-fn tag_intact(bytes: &[u8], crc_len: usize) -> bool {
+pub(super) fn tag_intact(bytes: &[u8], crc_len: usize) -> bool {
     bytes.len() >= 16
         && bytes[4] == tag_checksum(bytes)
         && (crc_len == 0
