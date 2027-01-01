@@ -210,12 +210,11 @@ impl SeamPlan {
                     // What follows is not a run of the span shown before the repeat.
                     prev_span = None;
                 }
-                None => {
-                    spans_trusted = false;
-                    break;
-                }
+                // It brought no bytes, so it owns none; its place on the timeline stays.
+                None => prev_span = None,
             }
         }
+        spans_trusted &= !by_byte.is_empty();
         if !spans_trusted {
             by_byte.clear();
             tracing::debug!(
@@ -237,8 +236,11 @@ impl SeamPlan {
         for c in clips {
             let in_ns = mpls_ticks_to_ns(c.in_time);
             let out_ns = mpls_ticks_to_ns(c.out_time);
-            if out_ns <= in_ns {
-                tracing::info!(
+            // Under trusted spans an empty clip holds nothing and takes no time. Without them
+            // its frames cannot be told from its neighbours', and inverted marks select nothing.
+            let empty = out_ns == in_ns && spans_trusted;
+            if out_ns <= in_ns && !empty {
+                tracing::warn!(
                     target: "freemkv::mux",
                     in_ns, out_ns,
                     "no seam plan: a clip's marks are empty or inverted"
@@ -261,11 +263,19 @@ impl SeamPlan {
             }
             out.push(SeamClip {
                 in_ns,
-                out_ns,
+                // No timestamp stands in an empty clip.
+                out_ns: if empty {
+                    in_ns.saturating_sub(1)
+                } else {
+                    out_ns
+                },
                 offset_ns: cum.saturating_sub(in_ns),
                 feed_span: c.feed_span,
             });
             cum = cum.saturating_add(out_ns - in_ns);
+        }
+        if cum == 0 {
+            return None;
         }
         // Log both flags once here: which placement strategy a title got was
         // previously invisible, and `distinct < clips` reveals when clips share a
@@ -293,9 +303,10 @@ impl SeamPlan {
             .map(|first| {
                 let same = |c: &&SeamClip| c.feed_span == out[first].feed_span;
                 let end = first + out[first..].iter().take_while(same).count();
-                let rising = out[first..end]
-                    .windows(2)
-                    .all(|w| w[0].out_ns <= w[1].in_ns);
+                // The binary search needs ordered OUT marks, which an empty clip's are not.
+                let run = &out[first..end];
+                let rising = run.iter().all(|c| c.in_ns <= c.out_ns)
+                    && run.windows(2).all(|w| w[0].out_ns <= w[1].in_ns);
                 Run { first, end, rising }
             })
             .collect();
@@ -331,7 +342,9 @@ impl SeamPlan {
 
     // Time the marks select, with what several clips select of one feed span counted once.
     fn promised_ns(&self) -> i64 {
+        // A clip without bytes has no time any frame could fill.
         let mut marks: Vec<(u64, i64, i64)> = (self.clips.iter().enumerate())
+            .filter(|(_, c)| !self.spans_trusted || c.feed_span.is_some())
             .map(|(i, c)| {
                 let span = c.feed_span.filter(|_| self.spans_trusted);
                 (span.map_or(i as u64, |s| s.0), c.in_ns, c.out_ns)
