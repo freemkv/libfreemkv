@@ -180,9 +180,7 @@ fn select_feature_playlist(text: &str) -> Option<&str> {
     while let Some((s, e)) = xml::find_element(text, "playlist", from) {
         let element = &text[s..e];
         from = e;
-        // `name` is read from the element; the opening tag's `name="feature"`
-        // is the first `name=` in document order, ahead of any nested child
-        // (nested `<audio>`/`<subtitle>` carry no `name`).
+        // `attr` reads the opening tag only: a nested child's attribute is never taken for it.
         let is_feature =
             xml::attr(element, "name").is_some_and(|n| n.eq_ignore_ascii_case("feature"));
         if !is_feature {

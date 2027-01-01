@@ -19,8 +19,7 @@
 /// represented as `Some("")`.
 pub fn attr(element: &str, name: &str) -> Option<String> {
     let bytes = element.as_bytes();
-    let name_lower = name.to_ascii_lowercase();
-    let name_bytes = name_lower.as_bytes();
+    let name_bytes = name.as_bytes();
     let mut i = 0;
     while i + name_bytes.len() < bytes.len() {
         // Skip over a quoted attribute value entirely so a name token
@@ -46,7 +45,7 @@ pub fn attr(element: &str, name: &str) -> Option<String> {
             i += 1;
             continue;
         }
-        if !slice_eq_ignore_case(&bytes[i..i + name_bytes.len()], name_bytes) {
+        if !bytes[i..i + name_bytes.len()].eq_ignore_ascii_case(name_bytes) {
             i += 1;
             continue;
         }
@@ -233,15 +232,6 @@ fn is_name_char(c: u8) -> bool {
 
 fn is_ws(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | b'\r')
-}
-
-fn slice_eq_ignore_case(a: &[u8], b_lower: &[u8]) -> bool {
-    if a.len() != b_lower.len() {
-        return false;
-    }
-    a.iter()
-        .zip(b_lower.iter())
-        .all(|(&x, &y)| x.to_ascii_lowercase() == y)
 }
 
 #[cfg(test)]

@@ -58,8 +58,8 @@ pub struct LangInfo {
 /// `None` means unrecognized input (never a guess).
 pub fn lang(text: &str) -> Option<LangInfo> {
     let lower = text.to_lowercase();
-    // Multi-word compounds first. Scan is positional (first hit wins),
-    // so COMPOUND_LANGS MUST stay ordered longest-first.
+    // Multi-word compounds first. The first hit wins, so a needle that contains another one
+    // must come before it in COMPOUND_LANGS.
     for (needle, code, variant) in COMPOUND_LANGS {
         if lower.contains(needle) {
             return Some(LangInfo { code, variant });
