@@ -1284,13 +1284,13 @@ __attribute__((visibility("hidden"))) void shim_selftest_set_execute(int kr, uns
     if (sense) memcpy(g_selftest_sense, sense, sizeof(g_selftest_sense));
 }
 
-// Overrides the SCSIServiceResponse reported by the fake task (e.g.,
-// kSCSIServiceResponse_SERVICE_DELIVERY_OR_TARGET_FAILURE = 1).
 // Sets what the fake task's SetScatterGatherEntries returns, until the next set_execute.
 __attribute__((visibility("hidden"))) void shim_selftest_set_sg_result(int kr) {
     g_selftest_sg_kr = (IOReturn)kr;
 }
 
+// Overrides the SCSIServiceResponse reported by the fake task (e.g.,
+// kSCSIServiceResponse_SERVICE_DELIVERY_OR_TARGET_FAILURE = 1).
 __attribute__((visibility("hidden"))) void shim_selftest_set_service_response(unsigned char sr) {
     g_selftest_service_response = (SCSIServiceResponse)sr;
 }

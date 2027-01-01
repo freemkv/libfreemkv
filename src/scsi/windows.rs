@@ -171,22 +171,6 @@ pub struct SptiTransport {
 // SptiTransport's fields are an isize HANDLE plus owned data: Send+Sync auto-derive;
 // `&mut self` on execute() enforces exclusive use, not absence of Sync.
 
-// The error of a failed pass-through. The handle is open for reading and writing, so
-// ERROR_ACCESS_DENIED (5) is another program's lock on the drive.
-fn pass_through_error(code: u32, opcode: u8, path: &str) -> Error {
-    match code {
-        5 => Error::DeviceLocked {
-            path: path.to_string(),
-            kr: code,
-        },
-        _ => Error::ScsiError {
-            opcode,
-            status: super::SCSI_STATUS_TRANSPORT_FAILURE,
-            sense: None,
-        },
-    }
-}
-
 // Normalize a device path to \\.\X: format.
 fn normalize_device_path(path: &str) -> String {
     if path.starts_with("\\\\.\\") {
@@ -226,6 +210,22 @@ fn map_open_error(err: &std::io::Error, path: &str) -> Error {
         2 | 3 | 15 | 20 | 55 | 123 | 161 | 433 | 1167 => Error::DeviceNotFound { path },
         _ => Error::IoError {
             source: std::io::Error::from_raw_os_error(code),
+        },
+    }
+}
+
+// The error of a failed pass-through. The handle is open for reading and writing, so
+// ERROR_ACCESS_DENIED (5) is another program's lock on the drive.
+fn pass_through_error(code: u32, opcode: u8, path: &str) -> Error {
+    match code {
+        5 => Error::DeviceLocked {
+            path: path.to_string(),
+            kr: code,
+        },
+        _ => Error::ScsiError {
+            opcode,
+            status: super::SCSI_STATUS_TRANSPORT_FAILURE,
+            sense: None,
         },
     }
 }

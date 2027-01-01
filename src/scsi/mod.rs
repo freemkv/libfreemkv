@@ -68,7 +68,6 @@ pub(crate) const TUR_TIMEOUT_MS: u32 = 5_000;
 
 // How many UNIT ATTENTIONs in a row are asked past: a drive can report a reset and a new disc
 // before it answers.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) const MAX_ATTENTION_RETRIES: u32 = 4;
 
 // Timeout for content READ (READ_10/12) on the ripping fast path

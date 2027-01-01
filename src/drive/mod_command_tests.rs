@@ -3369,7 +3369,8 @@ fn wait_ready_gives_a_locked_drive_up_early() {
 // Every command that does not pass its error on keeps a changed disc for the next read.
 #[test]
 fn a_disc_change_told_to_any_command_fails_the_next_read() {
-    let commands: [(&str, fn(&mut Drive)); 8] = [
+    type Command = fn(&mut Drive);
+    let commands: [(&str, Command); 8] = [
         ("mode_sense_page", |d| {
             d.mode_sense_page(0x01);
         }),

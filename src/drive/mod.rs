@@ -983,7 +983,7 @@ impl Drive {
                 Err(e) if e.is_scsi_transport_failure() || is_refused(&e) => {
                     empty_run = 0;
                     if faulted {
-                        tracing::warn!(target: "freemkv::drive", phase = "wait_ready", error = %e, "transport fault again after settling: the bus is dead, polling stops");
+                        tracing::warn!(target: "freemkv::drive", phase = "wait_ready", error = %e, "no command gets through after settling either: polling stops");
                         return Err(e);
                     }
                     faulted = true;
