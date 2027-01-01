@@ -635,6 +635,7 @@ impl KeyRing {
         };
         Ok(crate::whole_disc::UnitAligned::new(dec, i.spans.clone())
             .with_unit_size(unit)
+            .with_judged_heads(unit != 1)
             .with_clear_straddles(i.pool.is_empty()))
     }
 

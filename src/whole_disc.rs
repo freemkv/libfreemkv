@@ -285,7 +285,8 @@ pub(crate) fn merge_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
 /// is widened to whole units of that span. Sweep batches and patch's single-sector reads
 /// are not unit multiples; `write_image` batches are, but sit on LBA 0's grid, which a file
 /// need not share. A unit whose head lies outside its span fails loud, unless no key is held
-/// and its sectors there are clear TS.
+/// and its sectors there are clear TS. A key set's reader also fails the head of a unit its
+/// span cuts off when that head is flagged and not clear TS: it is ciphertext.
 pub struct UnitAligned<S> {
     inner: S,
     spans: Vec<UnitSpan>,
@@ -298,6 +299,15 @@ pub struct UnitAligned<S> {
     unit: u64,
     // No key is held: a straddling unit whose sectors are clear TS passes as read.
     clear_straddles: bool,
+    // The reader decrypts AACS: a cut-off unit's head must not pass as ciphertext.
+    judge_heads: bool,
+}
+
+// Whether `read`, from a unit head, ends in part of a unit that is flagged and not clear TS.
+fn ends_in_ciphertext(read: &[u8], unit: u64) -> bool {
+    let head = &read[read.len() - read.len() % (unit as usize * crate::consts::SECTOR_BYTES)..];
+    crate::aacs::content::aacs_unit_seed_encrypted(head, crate::disc::ContentFormat::BdTs)
+        && !clear_ts_from(head, 0)
 }
 
 // Whether `data`, starting `at` bytes into its Aligned Unit, is clear TS: every source packet
@@ -320,6 +330,7 @@ impl<S: SectorSource> UnitAligned<S> {
             scratch: Vec::new(),
             unit: UNIT,
             clear_straddles: false,
+            judge_heads: false,
             policy: crate::sector::read_stage::ReadPolicy::Recover {
                 batch: crate::sector::read_stage::READ_BATCH_SECTORS as u16,
             },
@@ -333,6 +344,11 @@ impl<S: SectorSource> UnitAligned<S> {
 
     pub(crate) fn with_clear_straddles(mut self, clear_straddles: bool) -> Self {
         self.clear_straddles = clear_straddles;
+        self
+    }
+
+    pub(crate) fn with_judged_heads(mut self, judge_heads: bool) -> Self {
+        self.judge_heads = judge_heads;
         self
     }
 
@@ -509,6 +525,9 @@ impl<S: SectorSource> SectorSource for UnitAligned<S> {
                         recovery,
                         fua,
                     )?;
+                    if self.judge_heads && ends_in_ciphertext(&dst[..got], self.unit) {
+                        return Err(Error::DecryptFailed);
+                    }
                     got.min(want)
                 } else {
                     self.scratch.resize(len, 0);
@@ -524,11 +543,18 @@ impl<S: SectorSource> SectorSource for UnitAligned<S> {
                         .as_ref()
                         .map_or(0, |&g| g.saturating_sub(skip).min(want));
                     buf[off..off + have].copy_from_slice(&self.scratch[skip..skip + have]);
+                    let cut = self.judge_heads
+                        && got
+                            .as_ref()
+                            .is_ok_and(|&g| ends_in_ciphertext(&self.scratch[..g], self.unit));
                     // Kept for the next widened batch; a one-off wider read's is not.
                     if self.scratch.capacity() > SCRATCH_KEEP_BYTES {
                         self.scratch = Vec::new();
                     }
                     got?;
+                    if cut {
+                        return Err(Error::DecryptFailed);
+                    }
                     have
                 };
                 if have < want {
