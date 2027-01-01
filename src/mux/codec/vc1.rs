@@ -3,8 +3,9 @@
 //! VC-1 uses start codes similar to MPEG-2.
 //! Sequence header (0x0F) contains codec initialization data.
 //! Frame start = Frame header start code (0x0D).
-//! A keyframe is a picture that opens an entry point: its PES carries an entry-point
-//! header (0x0E), with or without a sequence header (0x0F) in front (see `parse`).
+//! A keyframe is a picture that opens an entry point: an entry-point header (0x0E), with or
+//! without a sequence header (0x0F) in front, came in its own PES or in an earlier PES of
+//! headers only (see `parse_into`).
 
 use super::coding::{CodingType, PictureInfo};
 use super::decodable::{Decodable, Need};
@@ -461,7 +462,7 @@ impl CodecParser for Vc1Parser {
             .and_then(|fs| vc1_picture(data.get(fs + 4..)?, self.cur_seq_header.as_deref()));
         let need = match picture {
             None => Need::Nothing,
-            Some(_) if keyframe || entry_flags.is_some() => {
+            Some(_) if keyframe => {
                 self.anchor_since_entry = false;
                 let (broken, closed) = entry_flags.unwrap_or((false, false));
                 Need::Rap { closed, broken }

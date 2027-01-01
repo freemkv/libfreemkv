@@ -3,10 +3,10 @@
 //! Each matches the CRC defined by its format's bitstream specification, so a
 //! frame these routines flag as a CRC mismatch is exactly the frame a
 //! spec-conformant decoder would reject. All are MSB-first (non-reflected),
-//! init 0, no final XOR — the big-endian CRC variants. Each format transmits
-//! its CRC so that the residue over `data + transmitted_crc` is zero, which is
-//! exactly how these are used: compute over the whole frame (including its
-//! trailing CRC) and check `== 0`.
+//! init 0, no final XOR. `crc16_ansi` runs to the end of the frame, trailing CRC
+//! included (AC-3: from behind the syncword), and is zero for a good one.
+//! `crc16_mlp` covers only a prefix:
+//! `truehd::mlp_major_sync_crc_ok` finishes it against the stored check word.
 
 // The 256-entry byte table for an MSB-first CRC-16 with polynomial `poly`: entry `i`
 // is the CRC register after shifting `i << 8` through eight bit steps.
