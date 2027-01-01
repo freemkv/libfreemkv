@@ -329,8 +329,10 @@ pub(super) fn resolve_aacs(
     let (state, error) = match cap.uk_ro {
         Err(e) => (None, Some(e)),
         Ok(uk_ro) => {
-            // Zeros in every copy: kept, as keys proven on the content still open the disc.
-            let blank = aacs::starts_blank(&uk_ro);
+            // Zeros where the keys lie, in every copy: kept, as keys proven on the content still
+            // open the disc. An HD DVD's Title Key File has no such block.
+            let damaged = aacs::starts_blank(&uk_ro)
+                || (!uk_ro.starts_with(b"DVD_HD_V_TKF") && aacs::key_block_blank(&uk_ro));
             let dh = aacs::inf::disc_hash(&uk_ro);
             let state = AacsState {
                 version: cap.version,
@@ -342,7 +344,7 @@ pub(super) fn resolve_aacs(
                 uk_ro: uk_ro.into(),
                 mkb: cap.mkb.into(),
             };
-            let lost = blank.then_some(Error::AacsKeyFileUnreadable);
+            let lost = damaged.then_some(Error::AacsKeyFileUnreadable);
             (Some(state), aacs_verdict(cap.bus_encryption, bus).or(lost))
         }
     };
@@ -354,9 +356,9 @@ pub(super) fn resolve_aacs(
     let rdk_err = bus.handshake().and_then(|h| h.read_data_key_err);
     let has_vid = bus.handshake().is_some_and(handshake_has_volume_id);
     let recorded = error.as_ref().map(|e| e.code());
-    // A blank key file refuses nothing by itself: a key proven on the content still opens.
+    // A damaged key file refuses nothing by itself: a key proven on the content still opens.
     let verdict = if matches!(error, Some(Error::AacsKeyFileUnreadable)) && state.is_some() {
-        "AACS verdict: the unit key file is blank; only keys proven on the content open this disc"
+        "AACS verdict: the unit key file is blank or lost its keys; only keys proven on the content open this disc"
     } else {
         "AACS verdict: keys for this disc will be refused or cannot be derived"
     };

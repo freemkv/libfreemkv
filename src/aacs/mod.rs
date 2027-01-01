@@ -162,15 +162,17 @@ fn lost_inside(file: &[u8]) -> bool {
     false
 }
 
+// [`key_block_blank`] of a Unit Key file; other files have no such block.
+fn key_block_lost(path: &str, file: &[u8]) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    name.starts_with("unit_key_ro.") && key_block_blank(file)
+}
+
 // Whether a Unit Key file lost a sector its keys lie in. KS-12: the block starts at the offset
 // in bytes 0..4; KS-14: its first two bytes count the units. Keys lie at +48, 48 bytes apart
 // (more in AACS 2, where a shorter end is assumed).
-fn key_block_lost(path: &str, file: &[u8]) -> bool {
+pub(crate) fn key_block_blank(file: &[u8]) -> bool {
     const SECTOR: usize = crate::consts::SECTOR_BYTES;
-    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
-    if !name.starts_with("unit_key_ro.") {
-        return false;
-    }
     let Some(&[a, b, c, d]) = file.first_chunk::<4>() else {
         return false;
     };
@@ -204,6 +206,13 @@ fn same_file(a: &str, b: &str) -> bool {
     name(a) == name(b)
 }
 
+// Says that `used` stands in for `failed`, a different file.
+fn note_replaced(failed: Option<&str>, used: &str) {
+    if let Some(lost) = failed.filter(|p| !same_file(p, used)) {
+        tracing::warn!(target: "freemkv::disc", lost, used, "an AACS file is lost; a different one is used in its place and may not fit this disc's titles");
+    }
+}
+
 /// Walk an AACS role's candidate paths, returning the first that reads and is not blank.
 ///
 /// `/AACS/DUPLICATE/` copies every managed file. A missing candidate, a `DiscRead`, an `IoError`
@@ -220,6 +229,8 @@ where
     let mut deferred: Option<crate::error::Error> = None;
     let mut blank: Option<Vec<u8>> = None;
     let mut holed: Option<(&str, Vec<u8>)> = None;
+    // The first path that did not read or was blank.
+    let mut failed: Option<&str> = None;
     for path in candidates {
         let path: &str = path.as_ref();
         // Only a whole copy of the same file is better than one with a lost sector.
@@ -230,19 +241,29 @@ where
             Ok(buf) if starts_blank(&buf) => {
                 tracing::warn!(target: "freemkv::disc", path, "AACS file starts blank; trying its next copy");
                 blank.get_or_insert(buf);
+                failed.get_or_insert(path);
             }
             Ok(buf) if lost_inside(&buf) || key_block_lost(path, &buf) => {
                 tracing::warn!(target: "freemkv::disc", path, "AACS file holds an all-zero sector where its data must be, as a lost one is; a whole copy is preferred");
                 holed.get_or_insert((path, buf));
             }
-            Ok(buf) => return Ok(buf),
+            Ok(buf) => {
+                note_replaced(failed, path);
+                return Ok(buf);
+            }
             // An image's bad range, or a dead drive, which fails the next copy as well.
-            Err(e @ crate::error::Error::IoError { .. }) => deferred = Some(e),
+            Err(e @ crate::error::Error::IoError { .. }) => {
+                failed.get_or_insert(path);
+                tracing::warn!(target: "freemkv::disc", path, error_code = e.code(), "an AACS file cannot be read; trying the next one");
+                deferred = Some(e);
+            }
             Err(e) if crate::whole_disc::fatal(&e) => return Err(e),
             // A blank copy is in hand: only a Stop or a dead source is worse than it.
             Err(_) if blank.is_some() || holed.is_some() => {}
             Err(crate::error::Error::UdfNotFound { .. }) => {}
             Err(e @ crate::error::Error::DiscRead { .. }) => {
+                failed.get_or_insert(path);
+                tracing::warn!(target: "freemkv::disc", path, error_code = e.code(), "an AACS file cannot be read; trying the next one");
                 if !matches!(deferred, Some(crate::error::Error::IoError { .. })) {
                     deferred = Some(e);
                 }
@@ -250,7 +271,8 @@ where
             Err(e) => return Err(e),
         }
     }
-    if let Some((_, buf)) = holed {
+    if let Some((path, buf)) = holed {
+        note_replaced(failed, path);
         return Ok(buf);
     }
     if let Some(e @ crate::error::Error::IoError { .. }) = deferred {
