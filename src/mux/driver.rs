@@ -91,8 +91,9 @@ pub struct MuxOutcome {
     /// Number of streams in the muxed title.
     pub streams: usize,
     /// `title.streams` indices the output sink accepted frames for but could not
-    /// put in the finished container (`Stream::undelivered_streams`): `mp4://` audio
-    /// with no parseable sample entry, and `m2ts://` LPCM that BD LPCM can't carry.
+    /// put in the finished container, or wrote unplayable (`Stream::undelivered_streams`):
+    /// `mp4://` audio with no parseable sample entry, `m2ts://` LPCM that BD LPCM can't
+    /// carry, and `demux://` AAC or Opus it cannot frame.
     ///
     /// Non-empty means the file does NOT match the pre-mux plan even with `completed = true`. A
     /// caller reporting a successful export must report these too — a lossy outcome is never

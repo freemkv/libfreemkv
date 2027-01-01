@@ -330,10 +330,11 @@ pub trait PesSink: Send {
     }
 
     /// `info().streams` indices this sink PLANNED to carry (and accepted frames for) but
-    /// could not put in the finished container, valid after [`finish`](Self::finish).
-    /// Empty for every sink that writes everything it accepted, except `mp4://` (audio
-    /// with no parseable sample entry, known at finish) and `m2ts://` (LPCM BD LPCM can't
-    /// carry, known from creation).
+    /// could not put in the finished container, or wrote unplayable, valid after
+    /// [`finish`](Self::finish). Empty for every sink that writes all it accepted, except
+    /// `mp4://` (audio with no parseable sample entry, known at finish), `m2ts://` (LPCM BD
+    /// LPCM can't carry, known from creation) and `demux://` (AAC or Opus it cannot frame,
+    /// though on disk).
     fn undelivered_streams(&self) -> Vec<usize> {
         Vec::new()
     }

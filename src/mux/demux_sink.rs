@@ -7,6 +7,7 @@
 //! on-disk ES form (HEVC/H.264 Annex-B, PGS `.sup`, VobSub `.idx`).
 
 use crate::disc::{Chapter, Codec, DiscTitle, Stream as DiscStream};
+use crate::mux::codec::adts::{adts_frame, adts_template, raw_data_blocks};
 use crate::mux::codec::pgs::DEFAULT_PGS_DURATION_NS;
 use crate::mux::hevc::{
     append_length_prefixed_as_annex_b_sized, avcc_to_annex_b, hvcc_to_annex_b, nal_length_size,
@@ -186,15 +187,123 @@ trait EsWriter: Send {
     fn finish(&mut self, _w: &mut dyn Write) -> io::Result<()> {
         Ok(())
     }
+
+    /// Take a configuration that arrived after creation; `true` when it was used.
+    fn set_codec_private(&mut self, _cp: &[u8]) -> bool {
+        false
+    }
+
+    /// Frames were written that no decoder can read without the missing configuration.
+    fn unframed(&self) -> bool {
+        false
+    }
 }
 
-/// Verbatim pass-through: `frame.data` is already a standalone ES.
+/// Verbatim pass-through, for codecs whose frames are already a standalone ES.
 struct PassthroughWriter;
 
 impl EsWriter for PassthroughWriter {
     fn write_frame(&mut self, w: &mut dyn Write, f: &PesFrame, _pts: i64) -> io::Result<usize> {
         w.write_all(&f.data)?;
         Ok(f.data.len())
+    }
+}
+
+/// AAC writer: puts the ADTS header the parser stripped back on each access unit.
+struct AdtsWriter {
+    template: Option<[u8; 7]>,
+    unframed: bool,
+    too_long: u64,
+}
+
+impl AdtsWriter {
+    fn new(codec_private: Option<&[u8]>) -> Self {
+        Self {
+            template: codec_private.and_then(adts_template),
+            unframed: false,
+            too_long: 0,
+        }
+    }
+}
+
+impl EsWriter for AdtsWriter {
+    fn write_frame(&mut self, w: &mut dyn Write, f: &PesFrame, _pts: i64) -> io::Result<usize> {
+        let Some(template) = self.template else {
+            if !self.unframed {
+                tracing::warn!(
+                    target: "mux",
+                    "demux: AAC track has no configuration ADTS can carry; raw access units written"
+                );
+                self.unframed = true;
+            }
+            w.write_all(&f.data)?;
+            return Ok(f.data.len());
+        };
+        let blocks = raw_data_blocks(template, f.duration_ns);
+        let Some(framed) = adts_frame(template, &f.data, blocks) else {
+            self.too_long += 1;
+            return Ok(0);
+        };
+        w.write_all(&framed)?;
+        Ok(framed.len())
+    }
+
+    fn finish(&mut self, _w: &mut dyn Write) -> io::Result<()> {
+        if self.too_long > 0 {
+            tracing::warn!(
+                target: "mux",
+                frames = self.too_long,
+                "demux: AAC access units too long for ADTS were not written"
+            );
+        }
+        Ok(())
+    }
+
+    fn set_codec_private(&mut self, cp: &[u8]) -> bool {
+        let Some(template) = adts_template(cp) else {
+            return false;
+        };
+        self.template = Some(template);
+        true
+    }
+
+    fn unframed(&self) -> bool {
+        self.unframed
+    }
+}
+
+/// Opus writer: packets verbatim, which no decoder can split without a container.
+#[derive(Default)]
+struct RawWriter {
+    warned: bool,
+}
+
+impl EsWriter for RawWriter {
+    fn write_frame(&mut self, w: &mut dyn Write, f: &PesFrame, _pts: i64) -> io::Result<usize> {
+        if !self.warned {
+            tracing::warn!(target: "mux", "demux: Opus packets written without an Ogg container");
+            self.warned = true;
+        }
+        w.write_all(&f.data)?;
+        Ok(f.data.len())
+    }
+
+    fn unframed(&self) -> bool {
+        self.warned
+    }
+}
+
+/// FLAC writer: the `fLaC` header once, then the frames.
+struct PrefixedWriter {
+    prefix: Vec<u8>,
+}
+
+impl EsWriter for PrefixedWriter {
+    fn write_frame(&mut self, w: &mut dyn Write, f: &PesFrame, _pts: i64) -> io::Result<usize> {
+        let prefix = std::mem::take(&mut self.prefix);
+        w.write_all(&prefix)?;
+        w.write_all(&f.data)?;
+        Ok(prefix.len() + f.data.len())
     }
 }
 
@@ -307,6 +416,8 @@ const SEG_END: u8 = 0x80;
 const PCS_COMPOSITION_STATE_NORMAL: u8 = 0x00;
 /// PGS segment header on the wire (inside `frame.data`): type(1) + size(2 BE).
 const PGS_SEG_HEADER_LEN: usize = 3;
+// Offset of number_of_composition_objects in a PCS segment, its 3-byte header included.
+const PCS_OBJECT_COUNT_OFFSET: usize = 13;
 /// Byte offset of `width`/`height` within a PCS segment (after type+size).
 const PCS_WIDTH_OFFSET: usize = PGS_SEG_HEADER_LEN; // 3
 
@@ -398,10 +509,10 @@ impl PgsSupWriter {
 impl EsWriter for PgsSupWriter {
     fn write_frame(&mut self, w: &mut dyn Write, f: &PesFrame, pts_ns: i64) -> io::Result<usize> {
         let pts90 = ns_to_90k(pts_ns);
-        let is_pcs = f.data.first() == Some(&SEG_PCS) && f.data.len() > 13;
+        let is_pcs = f.data.first() == Some(&SEG_PCS) && f.data.len() > PCS_OBJECT_COUNT_OFFSET;
         let mut written = 0;
         // An authored clear states the real end, even past a duration the parser capped.
-        let is_clear = is_pcs && f.data[13] == 0;
+        let is_clear = is_pcs && f.data[PCS_OBJECT_COUNT_OFFSET] == 0;
         if let Some((end, width, height)) = self.pending_clear {
             if (end < pts_ns && !is_clear) || (end == pts_ns && !is_pcs) {
                 let clear = Self::synthetic_clear_display_set(width, height);
@@ -539,14 +650,18 @@ fn es_writer_for(
     idx_path: Option<PathBuf>,
     lang: &str,
 ) -> Box<dyn EsWriter> {
-    match codec {
-        Codec::Hevc | Codec::H264 => Box::new(AnnexBWriter::new(codec, codec_private)),
-        Codec::Pgs => Box::new(PgsSupWriter::default()),
-        Codec::DvdSub => Box::new(VobSubWriter::new(
-            idx_path.unwrap_or_else(|| PathBuf::from("subtitle.idx")),
-            codec_private,
-            lang,
-        )),
+    match (codec, idx_path) {
+        (Codec::Hevc | Codec::H264, _) => Box::new(AnnexBWriter::new(codec, codec_private)),
+        (Codec::Pgs, _) => Box::new(PgsSupWriter::default()),
+        (Codec::DvdSub, Some(idx)) => Box::new(VobSubWriter::new(idx, codec_private, lang)),
+        (Codec::Aac, _) => Box::new(AdtsWriter::new(codec_private)),
+        (Codec::Opus, _) => Box::new(RawWriter::default()),
+        (Codec::Flac, _) => match codec_private.filter(|c| c.starts_with(b"fLaC")) {
+            Some(header) => Box::new(PrefixedWriter {
+                prefix: header.to_vec(),
+            }),
+            None => Box::new(PassthroughWriter),
+        },
         _ => Box::new(PassthroughWriter),
     }
 }
@@ -642,7 +757,7 @@ fn xml_escape(s: &str) -> String {
 // Disc-derived text in a line-oriented or XML file: control chars (and U+FFFE / U+FFFF)
 // outside `allow` are written in their `escape_debug()` form, as `Error::DirNameCollision`
 // does, instead of raw.
-fn escape_controls(s: &str, allow: &[char]) -> String {
+pub(super) fn escape_controls(s: &str, allow: &[char]) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         if (c.is_control() && !allow.contains(&c)) || matches!(c, '\u{FFFE}' | '\u{FFFF}') {
@@ -688,7 +803,7 @@ pub struct DemuxSink {
     ref_video_track: Option<usize>,
     /// Every VIDEO track index, recorded before the kind filter drops slots.
     video_tracks: std::collections::HashSet<usize>,
-    /// First PTS seen on `ref_video_track`, even when that track has no `TrackOut`.
+    /// Earliest PTS seen on `ref_video_track`, even when that track has no `TrackOut`.
     /// `None` = no reference seen, so no delay is emitted (see `apply_delays`).
     ref_first_pts_ns: Option<i64>,
     timeline: TimelineContinuity,
@@ -763,9 +878,7 @@ impl DemuxSink {
                 None
             };
             let codec_private = title.codec_privates.get(idx).and_then(|o| o.as_deref());
-            let writer = es_writer_for(codec, codec_private, sidecar.clone(), &lang);
-
-            let _ = sidecar; // sidecar path is owned by the VobSub writer
+            let writer = es_writer_for(codec, codec_private, sidecar, &lang);
             tracks.push(Some(TrackOut {
                 path,
                 // Multi-GB video ES files get 1 MiB writes; audio and subtitles 64 KiB.
@@ -948,7 +1061,25 @@ impl DemuxSink {
 
 impl PesSink for DemuxSink {
     fn undelivered_streams(&self) -> Vec<usize> {
-        self.excluded.seen()
+        let mut out = self.excluded.seen();
+        out.extend(
+            self.tracks
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.as_ref().is_some_and(|t| t.writer.unframed()))
+                .map(|(i, _)| i),
+        );
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    fn set_codec_private(&mut self, track: usize, data: &[u8]) -> io::Result<bool> {
+        Ok(self
+            .tracks
+            .get_mut(track)
+            .and_then(Option::as_mut)
+            .is_some_and(|t| t.writer.set_codec_private(data)))
     }
 
     fn write(&mut self, frame: &PesFrame) -> io::Result<()> {
@@ -982,7 +1113,8 @@ impl PesSink for DemuxSink {
             // Delay reference: recorded here, not in the track's `TrackOut`, so
             // it survives the `audio://` / `sub://` kind filter dropping the
             // video output.
-            self.ref_first_pts_ns.get_or_insert(pts);
+            // The earliest, not the first: leading pictures decode after the one they precede.
+            self.ref_first_pts_ns = Some(self.ref_first_pts_ns.map_or(pts, |p| p.min(pts)));
         }
         if let Some(Some(t)) = self.tracks.get_mut(frame.track) {
             // Denominator = persisted frames only. A kind-filtered frame (video
