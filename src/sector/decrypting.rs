@@ -95,6 +95,8 @@ pub struct DecryptingSectorSource<S: SectorSource> {
     /// look-back found no NV_PCK, and the next would not either. The outer `None`: no pack
     /// needed one, so nobody looked, and the next read does if it needs one.
     hd_lead: Option<(u32, Option<HdLead>)>,
+    /// HD DVD: the single sector whose last recovery read failed; a look-back stops at it unread.
+    hd_bad: Option<u32>,
     // HD DVD: the buffer for reads beside a read, kept so a read that does not continue the
     // last one allocates nothing.
     hd_tmp: Vec<u8>,
@@ -284,6 +286,7 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
             loose_hd: false,
             hd_extents: Arc::from(Vec::new()),
             hd_lead: None,
+            hd_bad: None,
             hd_tmp: Vec::new(),
             css_titles: None,
         };
@@ -540,9 +543,21 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
             tracing::warn!(target: "freemkv::decrypt", lba, base = ?self.unit_base, "AACS content read off the unit grid");
             return Err(crate::error::Error::DecryptFailed);
         }
-        let n = self
-            .inner
-            .read_sectors_fua(lba, count, buf, recovery, fua)?;
+        let read = self.inner.read_sectors_fua(lba, count, buf, recovery, fua);
+        match &read {
+            Err(e) if count == 1 && recovery && !crate::whole_disc::fatal(e) => {
+                self.hd_bad = Some(lba);
+            }
+            Ok(_)
+                if self
+                    .hd_bad
+                    .is_some_and(|b| b >= lba && b - lba < u32::from(count)) =>
+            {
+                self.hd_bad = None;
+            }
+            _ => {}
+        }
+        let n = read?;
         // A decrypt deferred beneath this reader runs first: every judgement below needs plaintext.
         super::deferred::settle(&mut buf[..n])?;
         self.judge_detected(lba, &mut buf[..n])?;
@@ -1153,9 +1168,15 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
                     None => {}
                 }
             }
+            // Nothing is known across a bad sector, so one that just failed is not read again.
+            let reach = match self.hd_bad {
+                Some(bad) if bad < end => end - bad - 1,
+                _ => u32::MAX,
+            };
             let n = step
                 .min(left)
-                .min(end - HdExtent::floor(&self.hd_extents, end));
+                .min(end - HdExtent::floor(&self.hd_extents, end))
+                .min(reach);
             if n == 0 {
                 break;
             }
