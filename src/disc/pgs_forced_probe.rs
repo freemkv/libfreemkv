@@ -701,6 +701,9 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
             // Consecutive reads that came back with less than one AACS aligned unit, so
             // the read position could not move (see the short-read handling below).
             let mut stalled: u32 = 0;
+            // What the last such read gave, fed only if no longer read of it follows: display sets
+            // are counted, so feeding every try would count them again.
+            let mut short: Vec<u8> = Vec::new();
             while remaining > 0 {
                 // Bounded work and a responsive cancel: without these the probe
                 // reads the entire title whenever a track really is forced.
@@ -742,11 +745,11 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
                 };
                 if got == 0 {
                     // Less than one aligned unit came back: retry the same lba, at most
-                    // [`STALL_RETRY_LIMIT`] times. The bytes are fed once, on the last try:
-                    // display sets are counted, so a repeat would count twice.
+                    // [`STALL_RETRY_LIMIT`] times.
+                    short.clear();
+                    short.extend_from_slice(&buf[..n.min(want)]);
                     stalled += 1;
                     if stalled > STALL_RETRY_LIMIT {
-                        observe(demux.feed(&buf[..n.min(want)]), &mut parsers, &mut trackers);
                         tracing::debug!(
                             target: "freemkv::scan",
                             lba,
@@ -761,6 +764,7 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
                     continue;
                 }
                 stalled = 0;
+                short.clear();
                 observe(
                     demux.feed(&buf[..got as usize * SECTOR_BYTES]),
                     &mut parsers,
@@ -784,6 +788,7 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
                 }
             }
 
+            observe(demux.feed(&short), &mut parsers, &mut trackers);
             // Drain the window's tail: the demuxer holds the last PES open until the
             // next PUSI, which a sampled read may put in another window (or nowhere),
             // so without this every window loses its last display set.

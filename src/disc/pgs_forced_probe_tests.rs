@@ -437,6 +437,11 @@ fn read_error_keeps_a_track_that_already_settled_not_forced() {
         "an observed non-forced display set stands even when the read was cut short"
     );
     assert!(cache.is_empty(), "still an inconclusive run — not cached");
+    let failed = &cache.failed[&(0, 4)];
+    assert!(
+        failed.seen[0].1.non_forced,
+        "what the short read showed is kept"
+    );
 }
 
 #[test]
@@ -445,7 +450,10 @@ fn budget_stop_still_applies_the_forced_verdict() {
     // never fires for a genuinely forced track, so the budget is how a forced
     // verdict gets accepted from a bounded prefix; inconclusive would disable it.
     let pid = 0x1200u16;
-    let mut reader = PartialTsReader::new(ts_stream(pid, &pcs_display(true)), ThenWhat::Zeros);
+    // The whole first extent in one read: a shorter one is asked for again.
+    let mut data = ts_stream(pid, &pcs_display(true));
+    data.resize(4 * SECTOR_BYTES, 0);
+    let mut reader = PartialTsReader::new(data, ThenWhat::Zeros);
     let mut title = multi_read_pgs_title(pid, false); // vendor label: NOT forced
     let mut cache = ForcedProbeCache::new();
     probe_and_set_forced(&mut reader, &mut title, &mut cache, None);
@@ -922,11 +930,11 @@ impl SectorSource for RealThenZerosReader {
 #[test]
 fn carried_non_forced_evidence_stops_reading_a_content_free_extent() {
     let pid = 0x1200u16;
+    // The whole first extent in one read: a shorter one is asked for again.
+    let mut data = ts_stream(pid, &pcs_display(false));
+    data.resize(4 * SECTOR_BYTES, 0);
     let mut reader = RealThenZerosReader {
-        inner: TsReader {
-            data: ts_stream(pid, &pcs_display(false)),
-            pos: 0,
-        },
+        inner: TsReader { data, pos: 0 },
         served: 0,
     };
     let mut title = multi_read_pgs_title(pid, false);
@@ -2497,9 +2505,10 @@ fn a_play_all_title_does_not_spend_the_repeat_budget() {
     let mut set = track(0x1200, 0, 3000, 1334);
     set.forced = true;
     let mut reader = SyntheticClipReader::new(vec![set]);
+    // Whole aligned units, so the sets of every clip lie on its packet grid.
     let clip = |i: u32| Extent {
-        start_lba: i * 1_000_000,
-        sector_count: 1_000_000,
+        start_lba: i * 999_999,
+        sector_count: 999_999,
     };
     let mut cache = ForcedProbeCache::new();
     let mut play_all = pgs_title(0x1200, false);
