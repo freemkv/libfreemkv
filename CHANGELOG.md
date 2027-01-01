@@ -693,6 +693,15 @@
 - MP4 input: an oversized codec configuration is left out instead of using a lot of memory.
 - MPG: one damaged timestamp at the start no longer closes the start-up window early or puts a long gap before the title.
 - An input file whose name is not valid UTF-8 can no longer be overwritten by its own output.
+- DVD: packs the title's CSS key does not open are blanked and counted as lost, not written as noise. In a whole-disc copy they stay scrambled and are counted. Clear packs with stray scramble bits are no longer garbled.
+- Extracting a folder from an image on a failing disk no longer stops at the first bad spot. It is zero-filled and counted; only 64 MiB in a row without a good read ends the copy.
+- HD DVD: a damaged navigation pack that is not zero-filled no longer lets the packs after it be decrypted with the wrong key data. They are checked, and blanked and counted when they do not open.
+- HD DVD: the log says when packs after a damaged spot could not be checked.
+- HD DVD without a key: ciphertext read one sector at a time after a read error is blanked, counted and refused (E7022), not muxed.
+- An encrypted HD DVD `.evo` opened as a file or stream is refused for its missing AACS key (E7022), not for a CSS key (E7023).
+- DVD whole-disc copy: scrambled packs ahead of proven ciphertext are counted as lost also when damage cut the key search short.
+- DVD: when packs of a VOB missing from the file list find no key, the log says whether the search missed unreadable sectors.
+- HD DVD: an oversized title key file can no longer be read through a second directory entry of the same name.
 
 ## [1.8.15] — 2026-12-30
 
