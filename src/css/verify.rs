@@ -130,32 +130,39 @@ pub(crate) fn verify_key<'a>(
 ) -> Verdict {
     let mut passes = 0;
     for sector in sectors {
-        let Some(at) = (sector.len() >= 2048)
-            .then(|| scrambled_at(sector))
-            .flatten()
-        else {
-            continue;
-        };
-        let mut copy = [0u8; 2048];
-        copy.copy_from_slice(&sector[..2048]);
-        let crib = with_flags_at_0x14(&mut copy, at, |c| {
-            let crib = keyless::attack_crib(c);
-            lfsr::descramble_sector(key, c);
-            crib
-        });
-        if crib.is_some_and(|crib| copy[0x80..0x8A] == crib) {
-            passes += 1;
-        }
-        match check_pack(&copy, at) {
-            Some((n, true)) => passes += n,
-            Some((_, false)) => return Verdict::Fail,
-            None => {}
+        match passed(key, sector) {
+            Some((n, crib)) => passes += n + usize::from(crib),
+            None => return Verdict::Fail,
         }
     }
     if passes >= MIN_PASSES {
         Verdict::Pass
     } else {
         Verdict::Inconclusive
+    }
+}
+
+/// The checks `key` passes on the scrambled pack `sector`, and whether its crib shows
+/// (`(0, false)`: none applies, or it is clear); `None` when one fails.
+pub(crate) fn passed(key: &[u8; 5], sector: &[u8]) -> Option<(usize, bool)> {
+    let Some(at) = (sector.len() >= 2048)
+        .then(|| scrambled_at(sector))
+        .flatten()
+    else {
+        return Some((0, false));
+    };
+    let mut copy = [0u8; 2048];
+    copy.copy_from_slice(&sector[..2048]);
+    let crib = with_flags_at_0x14(&mut copy, at, |c| {
+        let crib = keyless::attack_crib(c);
+        lfsr::descramble_sector(key, c);
+        crib
+    });
+    let shows = crib.is_some_and(|crib| copy[0x80..0x8A] == crib);
+    match check_pack(&copy, at) {
+        Some((n, true)) => Some((n, shows)),
+        Some((_, false)) => None,
+        None => Some((0, shows)),
     }
 }
 

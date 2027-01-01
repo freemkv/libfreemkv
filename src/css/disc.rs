@@ -1,7 +1,7 @@
 //! DVD title-key selection for the shared sector decryption stage.
 
 use super::Search;
-use super::verify::{Marks, Verdict, fits, verify_key};
+use super::verify::{MIN_PASSES, Marks, Verdict, fits, passed, raw_verdict, verify_key};
 use crate::decrypt::DecryptKeys;
 use crate::disc::Extent;
 use crate::error::{Error, Result};
@@ -42,19 +42,24 @@ pub(crate) struct DiscKeys {
 
 // What is known of the sectors no listed file owns.
 struct Hidden {
-    // The key that last opened such packs, and the end of the gap it opened.
-    key: Option<([u8; 5], u64)>,
-    // A key scan has looked at the sectors below this one.
-    scanned_to: u64,
+    // Where a key began to open packs: LBA -> (end of its gap, key). Sectors with the same next
+    // owner lie in one gap.
+    opened: BTreeMap<u64, (u64, [u8; 5])>,
+    // What key scans read: LBA -> (the sector after the last, the key met there). No sector is
+    // scanned twice: a scan from in between would meet the same key.
+    scans: BTreeMap<u64, (u64, Option<[u8; 5]>)>,
     // The end of the disc: no scan runs past it.
     end: u64,
 }
 
+// Where each key begins to open a run's packs, by pack index.
+type Starts = Vec<(usize, [u8; 5])>;
+
 impl Default for Hidden {
     fn default() -> Self {
         Self {
-            key: None,
-            scanned_to: 0,
+            opened: BTreeMap::new(),
+            scans: BTreeMap::new(),
             end: u64::MAX,
         }
     }
@@ -445,38 +450,70 @@ impl DiscKeys {
         };
         let end = next_owner.min(hidden.end);
         let verifies = |k: &[u8; 5]| verify_key(k, run.chunks(2048)) == Verdict::Pass;
-        // Past the gap it opened, a key must verify: not failing there is no evidence.
-        let carried = hidden.key.filter(|(k, until)| {
-            if from < *until {
-                fits(k, run)
-            } else {
-                verifies(k)
-            }
-        });
-        let mut key = carried
-            .map(|(k, _)| k)
-            .or_else(|| super::crack_buffer(run).flatten())
-            .or_else(|| {
-                css_key(fallback)
-                    .into_iter()
-                    .chain(self.groups.iter().filter_map(|g| css_key(&g.keys)))
-                    .find(verifies)
-            });
-        let mut scanned = false;
-        if key.is_none() && from >= hidden.scanned_to && from < end {
-            let n = (end - from).min(u64::from(super::MAX_TRIES)) as u32;
-            let gap = [Extent {
-                start_lba: at,
-                sector_count: n,
-            }];
-            key = scan(&gap)?.key.filter(|k| fits(k, run));
-            // A scan stops at the key it finds, so only a fruitless one rules its sectors out.
-            if key.is_none() {
-                hidden.scanned_to = from + u64::from(n);
-            }
-            scanned = true;
+        let own = |o: Option<(&u64, &(u64, [u8; 5]))>| {
+            o.map(|(_, o)| *o).filter(|o| o.0 == end).map(|o| o.1)
+        };
+        // In the gap it opened, not failing is enough for a key; anywhere else it must verify.
+        let below = hidden.opened.range(..=from).next_back();
+        let near = own(below)
+            .or_else(|| own(hidden.opened.range(from..).next()))
+            .filter(|_| from < end);
+        let carried = match near {
+            Some(k) => Some(k).filter(|k| fits(k, run)),
+            None => below
+                .or_else(|| hidden.opened.iter().next())
+                .map(|(_, o)| o.1)
+                .filter(verifies),
+        };
+        let mut found = match carried {
+            Some(_) => None,
+            None => super::crack_buffer(run).flatten(),
+        };
+        let mut key = carried.or(found.filter(|k| fits(k, run)));
+        if key.is_none() && found.is_none() {
+            key = css_key(fallback)
+                .into_iter()
+                .chain(self.groups.iter().filter_map(|g| css_key(&g.keys)))
+                .find(verifies);
         }
-        let Some(title_key) = key else {
+        let mut scanned = false;
+        if key.is_none() && found.is_none() && from < end {
+            let seen = hidden.scans.range(..=from).next_back().map(|(_, s)| *s);
+            found = match seen.filter(|s| from < s.0) {
+                Some((_, k)) => k,
+                None => {
+                    let reach = end.min(from + u64::from(super::MAX_TRIES));
+                    // An earlier scan that starts within reach answers for the rest.
+                    let next = hidden
+                        .scans
+                        .range(from..reach)
+                        .next()
+                        .map(|(&a, s)| (a, s.1));
+                    let to = next.map_or(reach, |n| n.0);
+                    let got = scan(&[Extent {
+                        start_lba: at,
+                        sector_count: (to - from) as u32,
+                    }])?;
+                    let until = got.key.map_or(to, |_| from + u64::from(got.tried.max(1)));
+                    let k = got.key.or(next.and_then(|n| n.1));
+                    hidden.scans.insert(from, (until, k));
+                    scanned = true;
+                    k
+                }
+            };
+            key = found.filter(|k| fits(k, run));
+        }
+        let opened = match key {
+            Some(title_key) => {
+                let mut keys = DecryptKeys::Css { title_key };
+                crate::decrypt::decrypt_sectors(run, &mut keys, 0)?;
+                // A key changed inside the run holds for certain only after it.
+                let last = css_key(&keys).unwrap_or(title_key);
+                Some((vec![(0, title_key), (run.len() / 2048, last)], 0))
+            }
+            None => open_packs(run, &near.into_iter().chain(found).collect::<Vec<_>>())?,
+        };
+        let Some((starts, left)) = opened else {
             if scanned {
                 tracing::warn!(target: "freemkv::css", lba = at, "css: packs of a VOB missing from the file list yield no key; they stay scrambled");
             }
@@ -489,11 +526,90 @@ impl DiscKeys {
             }
             return Ok(());
         };
-        let mut keys = DecryptKeys::Css { title_key };
-        crate::decrypt::decrypt_sectors(run, &mut keys, 0)?;
-        hidden.key = css_key(&keys).map(|k| (k, end));
+        for (i, k) in starts {
+            let lba = from + i as u64;
+            if own(hidden.opened.range(..=lba).next_back()) != Some(k) {
+                hidden.opened.insert(lba, (end, k));
+            }
+        }
+        self.unopened += left;
         Ok(())
     }
+}
+
+// Opens the marked packs of `run` that one of `keys` is proven on, and those between such packs
+// or beside one with no pack that refuses every key in between. Where each key begins and the
+// packs left as they were; `None` when no key is proven on any.
+fn open_packs(run: &mut [u8], keys: &[[u8; 5]]) -> Result<Option<(Starts, u64)>> {
+    // One check passes by chance in about 1 pack in 10,000. A key is proven where its crib shows,
+    // or by MIN_PASSES checks in a stretch it never fails.
+    let judge = |k: &[u8; 5]| {
+        let mut of: Vec<Option<usize>> = run
+            .chunks(2048)
+            .map(|s| match raw_verdict([s]) {
+                Verdict::Pass => Some(0),
+                _ => passed(k, s).map(|(n, crib)| if crib { MIN_PASSES } else { n }),
+            })
+            .collect();
+        for stretch in of.split_mut(|n| n.is_none()) {
+            if stretch.iter().flatten().sum::<usize>() < MIN_PASSES {
+                stretch.fill(Some(0));
+            }
+        }
+        of
+    };
+    let of: Vec<_> = keys.iter().map(judge).collect();
+    // Per pack: the key proven on it, and whether every key fails on it.
+    let judged: Vec<(Option<[u8; 5]>, bool)> = (0..run.len() / 2048)
+        .map(|i| {
+            let proven = keys
+                .iter()
+                .zip(&of)
+                .find(|(_, of)| of[i].is_some_and(|n| n > 0));
+            (proven.map(|(k, _)| *k), of.iter().all(|of| of[i].is_none()))
+        })
+        .collect();
+    if judged.iter().all(|j| j.0.is_none()) {
+        return Ok(None);
+    }
+    // The nearest proven key on one side of each pack, and whether no refusing pack is between.
+    let side = |order: &mut dyn Iterator<Item = usize>| {
+        let mut out: Vec<(Option<[u8; 5]>, bool)> = vec![(None, true); judged.len()];
+        let mut near: (Option<[u8; 5]>, bool) = (None, true);
+        for i in order {
+            match judged[i] {
+                (Some(k), _) => near = (Some(k), true),
+                (None, true) => near.1 = false,
+                (None, false) => {}
+            }
+            out[i] = near;
+        }
+        out
+    };
+    let before = side(&mut (0..judged.len()));
+    let after = side(&mut (0..judged.len()).rev());
+    let mut starts = Starts::new();
+    let mut left = 0;
+    for (i, s) in run.chunks_mut(2048).enumerate() {
+        if super::scrambled_at(s).is_none() || raw_verdict([&*s]) == Verdict::Pass {
+            continue;
+        }
+        let key = match (before[i], after[i]) {
+            ((b, true), (a, true)) if a.is_none() || b.is_none() || a == b => a.or(b),
+            _ => None,
+        };
+        match key.filter(|k| passed(k, s).is_some()) {
+            // One pack at a time: a key found in one must not carry to the next.
+            Some(title_key) => {
+                crate::decrypt::decrypt_sectors(s, &mut DecryptKeys::Css { title_key }, 0)?;
+                if starts.last().map(|s| s.1) != Some(title_key) {
+                    starts.push((i, title_key));
+                }
+            }
+            None => left += 1,
+        }
+    }
+    Ok(Some((starts, left)))
 }
 
 // Sample batches spread across a group's spans when verifying a borrowed key.
