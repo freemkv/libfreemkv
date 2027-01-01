@@ -263,19 +263,6 @@ fn handle_param_set(
     push_length_prefixed(frame_data, nal);
 }
 
-// Append the active parameter set `cur` to `prefix` (length-prefixed) so every keyframe is
-// self-contained. Unconditional (not only on change) so a decoder that silently dropped a param
-// set is self-healing.
-fn reassert_active(prefix: &mut Vec<u8>, cur: &Option<Vec<u8>>, credit: &mut ReassertCredit) {
-    let Some(active) = cur.as_deref().filter(|s| s.len() <= MAX_REASSERT_BYTES) else {
-        return;
-    };
-    if !credit.take(active.len()) {
-        return;
-    }
-    push_length_prefixed(prefix, active);
-}
-
 impl CodecParser for H264Parser {
     fn parse(&mut self, pes: &PesPacket) -> Vec<Frame> {
         self.gap |= pes.discontinuity;
@@ -461,17 +448,20 @@ impl CodecParser for H264Parser {
             _ => Need::Anchor,
         };
 
-        // Every keyframe is self-contained: re-assert active SPS/PPS in-band so a
-        // decoder that dropped the set recovers, and a stale avcC re-apply can't
-        // revert it. A type this AU redefined goes in-band instead, in its place.
+        // Repeat the active SPS/PPS at every keyframe the credit covers: a decoder that dropped one
+        // recovers, and a stale avcC re-apply can't revert it. A type this AU redefined goes in-band
+        // instead, in its place.
         {
-            let reassert = keyframe && !mvc;
+            let repeat = keyframe && !mvc;
+            let [sps, pps] = self.reassert.take_all([
+                (self.cur_sps.as_deref()).filter(|_| repeat && inband_sps.is_empty()),
+                (self.cur_pps.as_deref()).filter(|_| repeat && inband_pps.is_empty()),
+            ]);
             let mut prefix = Vec::new();
-            for (inband, cur) in [(&inband_sps, &self.cur_sps), (&inband_pps, &self.cur_pps)] {
-                if !inband.is_empty() {
-                    prefix.extend_from_slice(inband);
-                } else if reassert {
-                    reassert_active(&mut prefix, cur, &mut self.reassert);
+            for (inband, active) in [(&inband_sps, sps), (&inband_pps, pps)] {
+                prefix.extend_from_slice(inband);
+                if let Some(active) = active {
+                    push_length_prefixed(&mut prefix, active);
                 }
             }
             if !prefix.is_empty() {

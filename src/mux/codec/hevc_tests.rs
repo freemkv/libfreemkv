@@ -1737,8 +1737,8 @@ fn redefined_pps_emitted_inline() {
     assert_eq!(count_pps(&f[0].data), 1, "redefined PPS must be inline");
 
     // PES3: PPS-B repeated on a non-keyframe slice — B is already active, so
-    // this carries no change and is stripped. Re-assertion for hvcC-reapplying
-    // players is handled by `reassert_active` at keyframes, not TRAIL_R slices.
+    // this carries no change and is stripped. The active sets are repeated
+    // at keyframes, not at TRAIL_R slices.
     let mut d = pps(0xBB);
     d.extend(slice());
     let f = parser.parse(&make_pes(d, Some(2)));

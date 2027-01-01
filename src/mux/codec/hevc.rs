@@ -404,18 +404,6 @@ fn handle_param_set(
     push_length_prefixed(frame_data, nal);
 }
 
-// Appends the active parameter set `cur` to `prefix` so every keyframe is self-contained.
-// Unconditional (not just on divergence from codecPrivate) so a streaming decoder self-heals.
-fn reassert_active(prefix: &mut Vec<u8>, cur: &Option<Vec<u8>>, credit: &mut ReassertCredit) {
-    let Some(active) = cur.as_deref().filter(|s| s.len() <= MAX_REASSERT_BYTES) else {
-        return;
-    };
-    if !credit.take(active.len()) {
-        return;
-    }
-    push_length_prefixed(prefix, active);
-}
-
 // Width of the NAL length prefix this parser writes (4-byte BE, `u32::to_be_bytes`).
 // MUST equal hvcC `lengthSizeMinusOne + 1` (byte 21, low bits = 3 => 4); a mismatch
 // is the framing desync a demuxer reports as "Invalid NAL unit size".
@@ -630,20 +618,20 @@ impl CodecParser for HevcParser {
             return Vec::new();
         }
 
-        // A player re-applies hvcC param sets at every keyframe; if the active
-        // set was redefined mid-title and the source stopped repeating it, the
-        // reversion desyncs CABAC. Re-assert at every keyframe; a redefined type goes instead.
+        // A player re-applies hvcC param sets at every keyframe; if the source stopped repeating a
+        // redefined one, that desyncs CABAC. Repeat the active sets at every keyframe the credit
+        // covers; a redefined type goes instead.
         {
+            let [vps, sps, pps] = self.reassert.take_all([
+                (self.cur_vps.as_deref()).filter(|_| keyframe && inband_vps.is_empty()),
+                (self.cur_sps.as_deref()).filter(|_| keyframe && inband_sps.is_empty()),
+                (self.cur_pps.as_deref()).filter(|_| keyframe && inband_pps.is_empty()),
+            ]);
             let mut prefix = Vec::new();
-            for (inband, cur) in [
-                (&inband_vps, &self.cur_vps),
-                (&inband_sps, &self.cur_sps),
-                (&inband_pps, &self.cur_pps),
-            ] {
-                if !inband.is_empty() {
-                    prefix.extend_from_slice(inband);
-                } else if keyframe {
-                    reassert_active(&mut prefix, cur, &mut self.reassert);
+            for (inband, active) in [(&inband_vps, vps), (&inband_sps, sps), (&inband_pps, pps)] {
+                prefix.extend_from_slice(inband);
+                if let Some(active) = active {
+                    push_length_prefixed(&mut prefix, active);
                 }
             }
             if !prefix.is_empty() {

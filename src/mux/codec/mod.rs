@@ -124,7 +124,18 @@ impl ReassertCredit {
         self.left = self.left.saturating_add(bytes).min(MAX_REASSERT_CREDIT);
     }
 
-    pub(crate) fn take(&mut self, bytes: usize) -> bool {
+    /// The active parameter sets to repeat at one keyframe: those of `sets` that are not too
+    /// large, or none when the credit does not cover them together.
+    pub(crate) fn take_all<'a, const N: usize>(
+        &mut self,
+        sets: [Option<&'a [u8]>; N],
+    ) -> [Option<&'a [u8]>; N] {
+        let sets = sets.map(|s| s.filter(|s| s.len() <= MAX_REASSERT_BYTES));
+        let bytes: usize = sets.iter().flatten().map(|s| s.len()).sum();
+        if self.take(bytes) { sets } else { [None; N] }
+    }
+
+    fn take(&mut self, bytes: usize) -> bool {
         let left = self.left.checked_sub(bytes);
         if left.is_none() && !std::mem::replace(&mut self.warned, true) {
             tracing::warn!(target: "mux", bytes, "keyframes smaller than their parameter sets: the sets are not repeated at each one");
@@ -138,9 +149,9 @@ impl ReassertCredit {
 /// after that, so a hostile stream cannot flood the log.
 pub(crate) fn warn_oversized_param_set(codec: &'static str, bytes: usize, warned: &mut bool) {
     if std::mem::replace(warned, true) {
-        tracing::debug!(target: "mux", codec, bytes, "oversized parameter set: written once, not repeated at keyframes");
+        tracing::debug!(target: "mux", codec, bytes, "oversized parameter set: not repeated at keyframes");
     } else {
-        tracing::warn!(target: "mux", codec, bytes, "oversized parameter set: written once, not repeated at keyframes");
+        tracing::warn!(target: "mux", codec, bytes, "oversized parameter set: not repeated at keyframes");
     }
 }
 

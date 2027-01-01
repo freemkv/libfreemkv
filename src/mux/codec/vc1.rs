@@ -425,49 +425,23 @@ impl CodecParser for Vc1Parser {
             }
         }
 
-        // Keyframe = a random-access point: an entry-point header opens one (SMPTE 421M
-        // §6.2), and a sequence header is always followed by one. The prefix below makes
-        // the keyframe self-contained (active sequence header, then entry point).
+        // Keyframe = a random-access point: an entry-point header opens one (SMPTE 421M §6.2), and a
+        // sequence header is always followed by one. The prefix below repeats the active headers there
+        // as far as the credit covers them.
         let keyframe = opens;
 
-        // Build the in-band prefix in canonical SMPTE 421M order — seq_header
-        // (0x0F) then entry_point (0x0E) — using each header's redefined body if
-        // changed else the active one, to avoid the scan-order-dependent [ep, seq] hazard.
-        let mut prefix: Vec<u8> = Vec::new();
-        if keyframe {
-            // seq_header slot: prefer the in-band-redefined body, else active.
-            match redefined_seq {
-                Some(body) => prefix.extend_from_slice(&body),
-                None => {
-                    let active = self.cur_seq_header.as_deref();
-                    if let Some(active) = active
-                        .filter(|s| s.len() <= MAX_REASSERT_BYTES && self.reassert.take(s.len()))
-                    {
-                        prefix.extend_from_slice(active);
-                    }
-                }
-            }
-            // entry_point slot: prefer the in-band-redefined body, else active.
-            match redefined_ep {
-                Some(body) => prefix.extend_from_slice(&body),
-                None => {
-                    let active = self.cur_entry_point.as_deref();
-                    if let Some(active) = active
-                        .filter(|s| s.len() <= MAX_REASSERT_BYTES && self.reassert.take(s.len()))
-                    {
-                        prefix.extend_from_slice(active);
-                    }
-                }
-            }
-        } else {
-            // Non-keyframe: only genuine redefinitions go into the prefix.
-            if let Some(body) = redefined_seq {
-                prefix.extend_from_slice(&body);
-            }
-            if let Some(body) = redefined_ep {
-                prefix.extend_from_slice(&body);
-            }
-        }
+        // The in-band prefix in canonical SMPTE 421M order, seq_header (0x0F) then entry_point (0x0E):
+        // each header's redefined body if changed, else at a keyframe the active one.
+        let [seq, ep] = self.reassert.take_all([
+            (self.cur_seq_header.as_deref()).filter(|_| keyframe && redefined_seq.is_none()),
+            (self.cur_entry_point.as_deref()).filter(|_| keyframe && redefined_ep.is_none()),
+        ]);
+        let mut prefix: Vec<u8> = [
+            redefined_seq.as_deref().or(seq),
+            redefined_ep.as_deref().or(ep),
+        ]
+        .map(Option::unwrap_or_default)
+        .concat();
 
         // An entry-point picture opens a segment; a B before the segment's next anchor is
         // leading (with CLOSED_ENTRY 0 it may predict from the anchor before the entry point).
