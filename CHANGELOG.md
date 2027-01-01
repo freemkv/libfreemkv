@@ -578,6 +578,13 @@
 - A crafted Blu-ray can no longer make the label scan read the same large file thousands of times, or use hundreds of MB for one menu class or jar.
 - Scanning a Blu-ray reads its menu jars from the drive less often.
 - The main feature is found from a menu manifest in more cases when another menu jar is damaged.
+- A DVD that also carries an AACS folder is ripped as the CSS disc it is, instead of being refused for a missing AACS key.
+- Scrambled packs in a DVD title that no key opens are counted as lost, and blanked where a check shows they are encrypted, instead of being written scrambled and unreported. A few of them no longer end the title.
+- On an AACS 2.1 disc whose damaged AACS folder hides the forensic segment table, units the unit key does not open are blanked and counted instead of being written as garbage.
+- On a Blu-ray whose file list is damaged, clips recorded in several pieces are decrypted whole instead of being blanked as damage after the first piece.
+- Stop works during the filesystem and key reads at the start of a rip from an image or folder, and one sector that hangs the drive in those reads no longer ends the rip.
+- A device key recovered from one disc works on every disc it opens.
+- Lost units at the end of a disc are counted once.
 
 ## [1.8.15] — 2026-12-30
 
