@@ -292,8 +292,8 @@ impl UdfFs {
         self.read_file_limited(reader, path, None)
     }
 
-    /// Read at most `max_bytes` of a file (rounded up to a whole sector),
-    /// stopping early rather than reading the whole file.
+    /// The first `max_bytes` bytes of a file, or all of it when shorter, without reading the
+    /// rest.
     ///
     /// Used to read only the real, record-length portion of the AACS
     /// `MKB_RO.inf` — allocated to a fixed ~128 MiB and zero-padded — instead
@@ -336,8 +336,8 @@ impl UdfFs {
         entry: &DirEntry,
         max_bytes: Option<usize>,
     ) -> Result<Vec<u8>> {
-        // `max_bytes == None` => read the whole file; `Some(n)` => read at most
-        // n bytes (rounded up to a sector) and skip the anti-DoS caps below.
+        // `max_bytes == None` => read the whole file; `Some(n)` => return at most n bytes
+        // (whole sectors are read, the tail is cut) and skip the anti-DoS caps below.
         let limit = max_bytes.unwrap_or(usize::MAX);
 
         // Tiny files (notably AACS `*.inf` key files) may store data embedded inline in
@@ -513,7 +513,8 @@ impl UdfFs {
     ///
     /// AACS BD Pre-recorded Book 0.953 §3.7: "the BEF shall be set to 0b for the sectors
     /// that do not correspond to Clip AV stream files under \BDMV\STREAM directory." None
-    /// of these is bus-encrypted. A file whose File Entry cannot be read is left out.
+    /// of these is bus-encrypted. A file outside the stream directory whose File Entry cannot be
+    /// read fails the walk: a staged image would silently lack its data.
     pub(crate) fn non_stream_ranges(
         &self,
         reader: &mut dyn SectorSource,
@@ -1000,6 +1001,17 @@ impl UdfFs {
         path: &str,
     ) -> Result<Vec<(u32, u32)>> {
         let abs = self.extents_abs_at(reader, entry.meta_lba)?;
+        // ECMA-167 4/12: space allocated past the information length is the file's tail, not
+        // its data. An unrecorded tail is dropped; a size of 0 may be an unread File Entry's.
+        let mut at = 0u64;
+        let abs: Vec<AbsExtent> = abs
+            .into_iter()
+            .filter(|e| {
+                let start = at;
+                at += u64::from(e.len);
+                e.recorded || entry.size == 0 || start < entry.size
+            })
+            .collect();
         // Refuse only a hole that OCCUPIES byte space (zero-length displaces
         // nothing, so `!recorded` alone wrongly drops fine titles). The hazard is
         // LENGTH: reading it splices undefined sectors in; dropping shifts later extents.
