@@ -7145,3 +7145,19 @@ fn a_flood_of_clusters_is_held_in_bounded_memory() {
     assert_eq!(muxer.pos, muxer.writer.position());
     muxer.finish().unwrap();
 }
+
+#[test]
+fn a_flood_of_open_ended_subtitles_is_held_in_bounded_memory() {
+    let tracks = [make_video_track(), make_subtitle_track()];
+    let mut muxer = MkvMuxer::new(Cursor::new(Vec::new()), &tracks, None, 0.0, &[]).unwrap();
+    muxer.write_frame(0, 0, true, &[0xAA], None, None).unwrap();
+    for i in 1..=70_000i64 {
+        muxer
+            .write_frame(1, i * 1_000_000, true, &[0x16, 0xAA], None, None)
+            .unwrap();
+    }
+    let held = muxer.subtitle_ends.len();
+    assert!(held <= 1 << 16, "{held} subtitle ends");
+    assert_eq!(muxer.pos, muxer.writer.position());
+    muxer.finish().unwrap();
+}

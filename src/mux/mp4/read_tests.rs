@@ -392,6 +392,12 @@ fn write_then_read_round_trip() {
     while let Some(f) = staged.read().unwrap() {
         again.push((f.track, f.data.len(), f.keyframe, f.data));
     }
+    // A Stop ends the next read of the file.
+    let ctx = crate::ctx::Ctx::default();
+    let mut stopped = crate::mux::resolve::input(&url, &Default::default(), &ctx).unwrap();
+    ctx.halt.cancel();
+    assert!(crate::error::is_halt(&stopped.read().expect_err("stopped")));
+    drop(stopped);
     let _ = std::fs::remove_file(&path);
     assert_eq!(again, got);
 }

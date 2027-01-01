@@ -1044,3 +1044,23 @@ fn an_unknown_element_past_eof_in_a_file_without_sizes_is_an_error() {
         Some(crate::error::E_MKV_SOURCE_INVALID)
     );
 }
+
+// Audio ahead of the first picture does not make a file cut inside that picture usable.
+#[test]
+fn a_cut_inside_the_first_picture_is_an_error() {
+    let audio: &[u8] = &[0x82, 0, 0, 0x80, 1];
+    let video: &[u8] = &[0x81, 0, 0, 0x80, 1, 2, 3];
+    let mut cluster = cluster_of(&[audio, video]);
+    cluster.pop();
+    let tracks = [
+        entry(1, 1, ebml::CODEC_H264, &[]),
+        entry(2, 2, ebml::CODEC_AC3, &[]),
+    ];
+    let mut s = open(mkv(&tracks, &cluster));
+    assert_eq!(s.read().unwrap().expect("audio").track, 1);
+    let e = s.read().unwrap_err();
+    assert_eq!(
+        crate::error::error_code(&e),
+        Some(crate::error::E_MKV_SOURCE_INVALID)
+    );
+}

@@ -341,7 +341,8 @@ struct ReadState {
     cluster_end: Option<u64>,
     /// The sized element being read.
     element: Option<Element>,
-    /// A frame was parsed: a source cut before its first one is invalid, not short.
+    /// A frame that can start an output was parsed: a main video keyframe, or any frame when
+    /// there is no main video. A source cut before it is invalid, not short.
     delivered: bool,
     /// Current cluster timestamp in TimestampScale *ticks* (not ms). Combined
     /// with each block's relative tick offset and scaled to nanoseconds via
@@ -1557,7 +1558,12 @@ impl MkvStream {
         let read = self.read_next();
         if let Mode::Read(rs) = &mut self.mode {
             match &read {
-                Ok(Some(_)) => rs.delivered = true,
+                Ok(Some(f)) if !rs.delivered => {
+                    let streams = &self.disc_title.streams;
+                    let video = |s: &Stream| matches!(s, Stream::Video(v) if !v.secondary);
+                    rs.delivered = !streams.iter().any(video)
+                        || (f.keyframe && streams.get(f.track).is_some_and(video));
+                }
                 Err(e)
                     if is_truncation(e)
                         && rs.reader.ended
