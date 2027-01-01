@@ -29,6 +29,19 @@
 - Reading an MKV no longer calls 1088 lines 2160p, and a video without a size is reported.
 - Reading an MKV that was cut short, or that has blocks of an undeclared track, counts the loss.
 - An MKV with very large track numbers (up to 65535) opens, and reading its last cue needs far fewer disk reads.
+- **macOS: copies to a network share that lacks full-sync support work.** A `dir://` copy failed on its first file, and a finished `iso://` image was deleted.
+- **An ISO copy no longer ends in one long flush.** Data is written out as it goes, a Stop works during the final flush, and a drive that stops answering is reported (E9056).
+- A failed ISO copy removes only the file it wrote: never a device, and not a link in place of its target.
+- **Linux: a write error on a very slow drive is no longer lost** when the wait for it took over 30 s, or when the muxer had moved back to patch the file. A slow drive is no longer pushed to 256 MiB write chunks and then treated as failing.
+- **A Stop while a finished file is being closed no longer gives up after 5 s.** The close may take up to 30 s without progress.
+- **A live rip that meets content no key opens no longer spends a minute re-reading each such spot**, and ends with E7013 when that is the cause, not with a read error.
+- A live rip no longer repeats the same failing read near the end of a video part.
+- Extracting from an ISO that was cut short says that the image is incomplete, and no longer retries the missing part.
+- macOS: disk space reserved for a title and not used is given back.
+- Windows: finished files with a path over 260 characters get their final name.
+- Folder copies: names too long for the target are shortened, and two names the volume treats as one stop the copy instead of overwriting a file.
+- Damaged units are no longer counted twice, and unreadable data is no longer counted as read.
+- Writing to the null device ends without a sync error.
 
 ## [1.8.15] — 2026-12-30
 
