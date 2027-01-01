@@ -512,6 +512,9 @@ static io_service_t find_bdsvc_from_iomedia(mach_port_t mp, const char *bsd_name
 
 static char g_da_bsd[32];
 
+// Registry ID of the drive this process holds exclusively, 0 for none. Read without the lock.
+static uint64_t g_held_id;
+
 // Dissent a remount only for OUR disk; every other disk is approved so we
 // never block the rest of the system's volumes.
 static DADissenterRef da_mount_approval(DADiskRef disk, void *ctx) {
@@ -521,6 +524,20 @@ static DADissenterRef da_mount_approval(DADiskRef disk, void *ctx) {
     int ours = (n && strcmp(n, g_da_bsd) == 0);
     pthread_mutex_unlock(&g_handle_lock);
     if (!ours) return NULL;
+    // Under exclusive access our media node is gone, and its name goes to the next disk attached.
+    uint64_t held = __atomic_load_n(&g_held_id, __ATOMIC_ACQUIRE);
+    io_service_t media = DADiskCopyIOMedia(disk);
+    if (held && media) {
+        io_service_t svc = optical_service_of_media(media);
+        uint64_t id = 0;
+        int known = svc && IORegistryEntryGetRegistryEntryID(svc, &id) == KERN_SUCCESS;
+        if (svc) IOObjectRelease(svc);
+        if (!svc || (known && id != held)) {
+            IOObjectRelease(media);
+            return NULL;
+        }
+    }
+    if (media) IOObjectRelease(media);
     return DADissenterCreate(kCFAllocatorDefault, kDAReturnBusy,
         CFSTR("freemkv is reading this disc"));
 }
@@ -655,9 +672,6 @@ static void da_release(void) {
 static volatile int32_t g_last_open_kr;
 // Selftest only: an unresolved BSD selector resolves to a stand-in service.
 static volatile int g_selftest_fake_optical;
-
-// Registry ID of the drive this process holds exclusively, 0 for none. Read without the lock.
-static uint64_t g_held_id;
 
 int32_t shim_last_open_kr(void) { return g_last_open_kr; }
 
