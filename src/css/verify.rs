@@ -108,17 +108,12 @@ impl Marks {
     /// Proof of scrambling: at least [`MIN_PASSES`] packs fail a structure check and as good as
     /// none reads as plain.
     pub(crate) fn proven_cipher(&self) -> bool {
-        self.many_fail() && self.mostly_cipher()
+        self.cipher >= MIN_PASSES && self.mostly_cipher()
     }
 
     /// A pack fails a structure check and as good as none reads as plain.
     pub(crate) fn mostly_cipher(&self) -> bool {
         self.cipher > 0 && self.plain.saturating_mul(1000) <= self.cipher + self.unjudged
-    }
-
-    /// At least [`MIN_PASSES`] packs fail a structure check.
-    pub(crate) fn many_fail(&self) -> bool {
-        self.cipher >= MIN_PASSES
     }
 
     /// Evidence of scrambling: a pack is ciphertext, or [`MIN_PASSES`] are marked that nothing

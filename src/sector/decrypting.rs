@@ -891,7 +891,9 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
             let mut key = if marks.proven_plain() {
                 None
             } else {
-                let ahead = self.css_ahead.filter(|k| opens_most(k, buf));
+                let ahead = self
+                    .css_ahead
+                    .filter(|k| raw != Verdict::Pass && opens_most(k, buf));
                 crate::css::crack_buffer(buf).flatten().or(ahead)
             };
             let rest = crate::css::extents_from(&extents, lba.saturating_add(i as u32));
@@ -922,11 +924,11 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
                     self.css_rest = None;
                     self.keys = DecryptKeys::Css { title_key };
                 }
-                // The rest of the title is ciphertext, and no key found opens these packs.
+                // The rest of the title is ciphertext, and no key was found in it.
                 None if raw == Verdict::Fail
                     && looked
-                    && self.css_seen.proven_cipher()
-                    && (self.css_ahead.is_none() || marks.many_fail()) =>
+                    && self.css_ahead.is_none()
+                    && self.css_seen.proven_cipher() =>
                 {
                     self.refused = true;
                     return Err(crate::error::Error::CssKeyMissing);
@@ -942,9 +944,9 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
                     };
                     self.count_blanked(lba, lost);
                     if scan && lost > 0 {
-                        tracing::warn!(target: "freemkv::css", lba, blanked, left = lost - blanked, "css: no key opens these scrambled packs; they are counted as lost, and blanked where a check shows they are ciphertext");
+                        tracing::warn!(target: "freemkv::css", lba, looked, blanked, left = lost - blanked, "css: no key found opens these scrambled packs; they are counted as lost, and blanked where a check shows they are ciphertext");
                     } else if scan {
-                        tracing::warn!(target: "freemkv::css", lba, "css: a pack is marked scrambled, but no key opens it and nothing shows it is; passed as it is");
+                        tracing::warn!(target: "freemkv::css", lba, looked, "css: a pack is marked scrambled, but no key was found for it and nothing shows it is; passed as it is");
                     }
                 }
             }
