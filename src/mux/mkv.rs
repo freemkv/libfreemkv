@@ -842,25 +842,21 @@ struct FrameRateFixup {
 // Fewest kept frames whose PTS span is taken as a measured frame period.
 const FRAME_RATE_MIN_FRAMES: u64 = 120;
 
-// The standard frame period (ns) within 0.5% of `measured`, if any.
-fn standard_frame_period_ns(measured: f64) -> Option<u64> {
-    use crate::disc::FrameRate;
-    [
-        FrameRate::F23_976,
-        FrameRate::F24,
-        FrameRate::F25,
-        FrameRate::F29_97,
-        FrameRate::F30,
-        FrameRate::F50,
-        FrameRate::F59_94,
-        FrameRate::F60,
-    ]
-    .iter()
-    .map(|r| {
+// The standard frame period (ns) within 0.5% of `measured`, if any. A rate and its 1000/1001
+// partner are both that near: the one of the declared rate's family is taken, as pulldown
+// turns 30 into 24 and 29.97 into 23.976.
+fn standard_frame_period_ns(measured: f64, declared_ns: u64) -> Option<u64> {
+    use crate::disc::FrameRate::*;
+    let periods = [F23_976, F24, F25, F29_97, F30, F50, F59_94, F60].map(|r| {
         let (num, den) = r.as_fraction();
-        (1_000_000_000u64 * den as u64) / num as u64
-    })
-    .find(|&ns| (measured - ns as f64).abs() <= ns as f64 * 0.005)
+        (den == 1001, (1_000_000_000u64 * den as u64) / num as u64)
+    });
+    let ntsc = periods.iter().any(|&(n, ns)| n && ns == declared_ns);
+    periods
+        .into_iter()
+        .filter(|&(_, ns)| (measured - ns as f64).abs() <= ns as f64 * 0.005)
+        .min_by_key(|&(n, _)| n != ntsc)
+        .map(|(_, ns)| ns)
 }
 
 // Bytes of the shortest big-endian encoding `ebml::write_uint` gives `v`.
@@ -2648,8 +2644,9 @@ impl<W: Write + Seek> MkvMuxer<W> {
             .values()
             .filter(|f| f.frames >= FRAME_RATE_MIN_FRAMES)
             .filter_map(|f| {
-                let measured = (f.max_pts_ns - f.min_pts_ns) as f64 / (f.frames - 1) as f64;
-                let ns = standard_frame_period_ns(measured)?;
+                let measured =
+                    f.max_pts_ns.saturating_sub(f.min_pts_ns) as f64 / (f.frames - 1) as f64;
+                let ns = standard_frame_period_ns(measured, f.initial_ns)?;
                 (ns != f.initial_ns && uint_len(ns) == f.value_len)
                     .then(|| (f.value_offset, ns.to_be_bytes()[8 - f.value_len..].to_vec()))
             })
