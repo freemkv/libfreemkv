@@ -381,13 +381,15 @@ impl CodecParser for H264Parser {
     }
 
     fn flush(&mut self) -> Vec<Frame> {
-        match self.reorder.as_mut() {
+        let out = match self.reorder.as_mut() {
             Some(r) => {
                 let out = r.flush();
                 self.decide(out)
             }
             None => Vec::new(),
-        }
+        };
+        self.decodable.drops.report("h264");
+        out
     }
 
     fn codec_private(&self) -> Option<Vec<u8>> {

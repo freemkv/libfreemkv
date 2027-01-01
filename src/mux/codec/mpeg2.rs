@@ -8,7 +8,7 @@
 //! PES, which would write truncated fragments).
 
 use super::coding::{CodingType, Mpeg2Coding, PictureInfo};
-use super::decodable::WRAP_NS;
+use super::decodable::{DropCount, WRAP_NS};
 use super::startcode::find_start_code;
 use super::{CodecParser, Frame, pts_to_ns};
 use crate::mux::ts::PesPacket;
@@ -121,6 +121,10 @@ pub struct Mpeg2Parser {
     carry_discontinuity: bool,
     /// A discontinuity was seen; `refs` resets at the I-picture the `ResyncGate` resumes on.
     gap: bool,
+    /// The current I-picture is the one resumed on after a gap.
+    after_gap: bool,
+    /// Pictures kept and left out, reported at end of stream.
+    drops: DropCount,
 }
 
 /// GOP header flags (ISO/IEC 13818-2 §6.3.8).
@@ -177,6 +181,8 @@ impl Mpeg2Parser {
             last_kept: false,
             carry_discontinuity: false,
             gap: false,
+            after_gap: false,
+            drops: DropCount::default(),
         }
     }
 
@@ -435,10 +441,14 @@ impl Mpeg2Parser {
                 }
             }
             // After a gap the gate drops (and counts) up to the next I, which holds none before it.
+            // A flag on the I itself is also how a clip join looks: not counted as loss.
+            let before = self.gap;
             self.gap |= bp.frame.discontinuity;
-            if self.gap && bp.frame.keyframe {
-                self.gap = false;
-                self.refs = 0;
+            if bp.frame.keyframe {
+                self.after_gap = before;
+                if std::mem::take(&mut self.gap) {
+                    self.refs = 0;
+                }
             }
             if bp.second_field {
                 keep.push(self.last_kept);
@@ -460,6 +470,8 @@ impl Mpeg2Parser {
                 }
             }
             self.last_kept = ok;
+            let after_gap = self.gap || self.after_gap;
+            self.drops.record(ok, after_gap);
             keep.push(ok);
         }
         keep
@@ -503,6 +515,7 @@ impl CodecParser for Mpeg2Parser {
             self.process_au(au, &mut out);
         }
         self.flush_gop(&mut out);
+        self.drops.report("mpeg2");
         out
     }
 

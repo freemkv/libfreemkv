@@ -40,6 +40,40 @@ const FALLBACK_PERIOD_NS: i64 = 1_000_000_000 / 24;
 // PTS steps below this are not a frame period (none is under 1/120 s).
 const MIN_PERIOD_NS: i64 = 5_000_000;
 
+// Steps before a segment's own period may lengthen the one in force.
+const MIN_SEG_STEPS: u8 = 3;
+
+/// Pictures left out because the output lacks one they are predicted from. After a gap they
+/// are damage; at a stream start or a join they are normal.
+#[derive(Default)]
+pub(crate) struct DropCount {
+    kept: u64,
+    dropped: u64,
+    /// The part of `dropped` that a gap caused.
+    lost: u64,
+}
+
+impl DropCount {
+    pub(crate) fn record(&mut self, kept: bool, after_gap: bool) {
+        if kept {
+            self.kept += 1;
+        } else {
+            self.dropped += 1;
+            self.lost += u64::from(after_gap);
+        }
+    }
+
+    /// Report once, at end of stream.
+    pub(crate) fn report(&self, codec: &'static str) {
+        let (kept, dropped, lost) = (self.kept, self.dropped, self.lost);
+        if lost > 0 || (kept == 0 && dropped > 0) {
+            tracing::warn!(target: "mux", codec, kept, dropped, lost, "video pictures left out: the pictures they are predicted from are missing");
+        } else if dropped > 0 {
+            tracing::debug!(target: "mux", codec, kept, dropped, "leading pictures left out at a stream start or join");
+        }
+    }
+}
+
 /// Per-stream decodability state; see the module docs.
 pub(crate) struct Decodable {
     /// Anchors the output holds, saturating at 2.
@@ -50,14 +84,21 @@ pub(crate) struct Decodable {
     rap_pts: Option<i64>,
     /// A discontinuity was seen; the held anchors reset at the next keyframe.
     gap: bool,
+    /// The current random-access picture is the one resumed on after a gap.
+    after_gap: bool,
+    /// Pictures kept and left out, reported by the parser at end of stream.
+    pub(super) drops: DropCount,
     /// A dropped picture's discontinuity flag, carried to the next emitted frame.
     carry_discontinuity: bool,
     /// Highest PTS seen (unwrapped ns): the display frontier a random-access picture continues.
     high: Option<i64>,
     /// Last PTS seen (unwrapped ns), for the frame period.
     last: Option<i64>,
-    /// Smallest PTS step seen between consecutive pictures (ns).
+    /// Frame period (ns) of the last finished random-access segment.
     period: Option<i64>,
+    /// Smallest step inside the current random-access segment (ns), and how many steps it holds.
+    seg_period: Option<i64>,
+    seg_steps: u8,
     /// Decode time (unwrapped ns: DTS, else PTS) of the last picture.
     last_decode: Option<i64>,
     /// Accumulated 33-bit wrap offset (ns).
@@ -77,10 +118,14 @@ impl Decodable {
             rap_closed: false,
             rap_pts: None,
             gap: false,
+            after_gap: false,
+            drops: DropCount::default(),
             carry_discontinuity: false,
             high: None,
             last: None,
             period: None,
+            seg_period: None,
+            seg_steps: 0,
             last_decode: None,
             wrap: 0,
             strict,
@@ -91,7 +136,18 @@ impl Decodable {
         let u = pts.saturating_add(self.wrap);
         match self.high {
             Some(h) if h.saturating_sub(u) > WRAP_NS / 2 => u.saturating_add(WRAP_NS),
+            Some(h) if u.saturating_sub(h) > WRAP_NS / 2 => u.saturating_sub(WRAP_NS),
             _ => u,
+        }
+    }
+
+    // The frame period in force. A shorter step counts at once; a longer period only once the
+    // current segment has a few steps, so a slower clip after a faster one is measured afresh.
+    fn frame_period(&self) -> Option<i64> {
+        match (self.seg_period, self.period) {
+            (Some(s), Some(p)) if self.seg_steps < MIN_SEG_STEPS => Some(s.min(p)),
+            (Some(s), _) => Some(s),
+            (None, p) => p,
         }
     }
 
@@ -101,7 +157,7 @@ impl Decodable {
     /// leading pictures, or (strict) steps back.
     pub(crate) fn joined(&self, pts: Option<i64>, dts: Option<i64>) -> bool {
         if let (Some(d), Some(last)) = (dts, self.last_decode) {
-            let p = self.period.unwrap_or(FALLBACK_PERIOD_NS);
+            let p = self.frame_period().unwrap_or(FALLBACK_PERIOD_NS);
             // A 2:3 pulldown frame decodes 1.5 periods after the one before it.
             let step = self.unwrap(d).saturating_sub(last);
             return step < p / 2 || step > p * 7 / 4;
@@ -112,11 +168,11 @@ impl Decodable {
         // A forward move is judged only once a frame period is measured.
         let window = |p: i64| (MAX_LEADING + 1) * p + p / 2;
         let step = self.unwrap(pts).saturating_sub(high);
-        let forward = self.period.is_some_and(|p| step > window(p));
+        let forward = self.frame_period().is_some_and(|p| step > window(p));
         let back = if self.strict {
             step < 0
         } else {
-            step < -window(self.period.unwrap_or(FALLBACK_PERIOD_NS))
+            step < -window(self.frame_period().unwrap_or(FALLBACK_PERIOD_NS))
         };
         forward || back
     }
@@ -126,14 +182,22 @@ impl Decodable {
     fn observe(&mut self, pts: i64, dts: Option<i64>, joined: bool) {
         let u = self.unwrap(pts);
         self.wrap = u.saturating_sub(pts);
-        if let Some(last) = self.last {
-            let d = u.saturating_sub(last).saturating_abs();
-            if !joined && d >= MIN_PERIOD_NS && self.period.is_none_or(|p| d < p) {
-                self.period = Some(d);
+        let decode = dts.map_or(u, |d| self.unwrap(d));
+        if !joined {
+            // The decode clock steps one frame at a time; PTS steps depend on the reordering.
+            let steps = [
+                self.last.map(|l| u.saturating_sub(l).saturating_abs()),
+                self.last_decode
+                    .map(|l| decode.saturating_sub(l).saturating_abs()),
+            ];
+            let step = steps.into_iter().flatten().filter(|&d| d >= MIN_PERIOD_NS);
+            if let Some(d) = step.min() {
+                self.seg_period = Some(self.seg_period.map_or(d, |p| p.min(d)));
+                self.seg_steps = self.seg_steps.saturating_add(1);
             }
         }
         self.last = Some(u);
-        self.last_decode = Some(dts.map_or(u, |d| self.unwrap(d)));
+        self.last_decode = Some(decode);
         self.high = Some(match self.high {
             Some(h) if !joined => h.max(u),
             _ => u,
@@ -154,12 +218,19 @@ impl Decodable {
         if let Some(p) = pts {
             self.observe(p, dts, joined);
         }
-        if frame.discontinuity {
-            self.gap = true;
+        if rap && (joined || self.seg_steps >= MIN_SEG_STEPS) {
+            self.period = self.frame_period();
+            self.seg_period = None;
+            self.seg_steps = 0;
         }
-        if self.gap && frame.keyframe {
-            self.gap = false;
-            self.held = 0;
+        // A flag on the keyframe itself is also how a clip join looks: not counted as loss.
+        let before = self.gap;
+        self.gap |= frame.discontinuity;
+        if frame.keyframe {
+            self.after_gap = before;
+            if std::mem::take(&mut self.gap) {
+                self.held = 0;
+            }
         }
         let ok = match need {
             Need::Nothing => true,
@@ -183,6 +254,8 @@ impl Decodable {
         if ok && matches!(need, Need::Rap { .. } | Need::Intra | Need::Anchor) {
             self.held = (self.held + 1).min(2);
         }
+        let after_gap = self.gap || self.after_gap;
+        self.drops.record(ok, after_gap);
         if ok {
             frame.discontinuity |= std::mem::take(&mut self.carry_discontinuity);
             Some(frame)

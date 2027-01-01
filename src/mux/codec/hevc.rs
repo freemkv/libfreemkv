@@ -680,13 +680,15 @@ impl CodecParser for HevcParser {
     }
 
     fn flush(&mut self) -> Vec<Frame> {
-        match self.reorder.as_mut() {
+        let out = match self.reorder.as_mut() {
             Some(r) => {
                 let out = r.flush();
                 self.decide(out)
             }
             None => Vec::new(),
-        }
+        };
+        self.decodable.drops.report("hevc");
+        out
     }
 
     fn codec_private(&self) -> Option<Vec<u8>> {
