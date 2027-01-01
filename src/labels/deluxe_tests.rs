@@ -1104,6 +1104,7 @@ fn lang_enum_master() -> MasterEnumTable {
         // `MasterEnumTable::from`), so the resolve tests below key on
         // "English"/"French"/"Spanish" directly.
         fields: Vec::new(),
+        aliases: Vec::new(),
     };
     MasterEnumTable::from(&[("Language", m)])
 }
@@ -1902,6 +1903,7 @@ fn disc_authored_control_characters_are_escaped_in_labels() {
             class_name: "LanguageEnum".into(),
             values: vec!["Xx\x1b[31mYy".into()],
             fields: Vec::new(),
+            aliases: Vec::new(),
         },
     )]);
     let constructions = vec![Construction {
@@ -1931,6 +1933,7 @@ fn language_value_supplies_the_qualifier_when_purpose_does_not() {
             class_name: "LanguageEnum".into(),
             values: vec!["English SDH".into(), "English RNIB".into()],
             fields: Vec::new(),
+            aliases: Vec::new(),
         },
     )]);
     let slot = |ord: u16| Construction {
@@ -2352,11 +2355,13 @@ fn universal_master() -> MasterEnumTable {
         class_name: pd.this_class_name().unwrap().to_string(),
         values: clinit_ldc_strings(&pd).unwrap(),
         fields: clinit_enum_field_names(&pd),
+        aliases: Vec::new(),
     };
     let lp_enum = MasterEnum {
         class_name: lp.this_class_name().unwrap().to_string(),
         values: clinit_ldc_strings(&lp).unwrap(),
         fields: clinit_enum_field_names(&lp),
+        aliases: Vec::new(),
     };
     MasterEnumTable::from(&[("Language", pd_enum), ("Purpose", lp_enum)])
 }
@@ -2655,6 +2660,7 @@ fn enum_of(class_name: &str, values: &[&str]) -> MasterEnum {
         class_name: class_name.into(),
         values: values.iter().map(|v| v.to_string()).collect(),
         fields: Vec::new(),
+        aliases: Vec::new(),
     }
 }
 
@@ -2768,7 +2774,7 @@ fn field_names_past_the_pool_cap_are_refused() {
         bytes: MAX_CANDIDATE_TOTAL_BYTES - 1,
         ..Default::default()
     };
-    assert!(!pool.insert_fields("a", vec!["xy".into()]));
+    assert!(!pool.insert_fields("a", (vec!["xy".into()], Vec::new())));
     assert!(pool.fields.is_empty());
 }
 

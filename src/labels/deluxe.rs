@@ -174,13 +174,24 @@ fn parse_with_budget(
                 lost: sweep.unusable(),
             })
         })?;
+        let jar = found.jar.clone();
         let Some(mut result) = rate(reader, udf, found, studio.as_deref(), budget) else {
             continue;
         };
         // A rejected jar showed that the disc has several stream lists: of a later jar only the
         // labels bound to a playlist of this disc count, for a bare slot may be another title's.
         if round > 0 {
+            let all = result.labels.len();
             result.labels.retain(|l| l.stream_id.is_some());
+            let dropped = all - result.labels.len();
+            if dropped > 0 {
+                tracing::warn!(
+                    jar = ?jar,
+                    dropped,
+                    kept = result.labels.len(),
+                    "deluxe: labels of a later jar that name no playlist of this disc are not used"
+                );
+            }
         }
         if !result.labels.is_empty() {
             return Some(result);
@@ -359,7 +370,7 @@ fn studio_value(after_name: &str) -> Option<String> {
 /// One identified master enum class.
 #[derive(Debug)]
 pub(crate) struct MasterEnum {
-    /// Obfuscated class name (e.g. `be.class`, `aw.class`).
+    /// JVM internal name (`be`, `com/x/Lang`); the jar entry name only for a class without one.
     pub class_name: String,
     /// Ordinal → string-value mapping, in declaration order (the `ldc`
     /// operands of each enum constant's construction).
@@ -372,6 +383,8 @@ pub(crate) struct MasterEnum {
     /// in a field of its own type, or when the pool cap dropped the names. The
     /// resolver then keys on `values`, and a reference that misses counts as drift.
     pub fields: Vec<String>,
+    /// Other fields of the enum's type that copy a constant (`DEFAULT = ENGLISH`): name, ordinal.
+    pub aliases: Vec<(String, u16)>,
 }
 
 // Fingerprint to identify a master enum class: matches if its first N ldcs
@@ -477,7 +490,7 @@ struct CandidatePool {
     /// labels for unchanged input.
     by_class: BTreeMap<String, Vec<String>>,
     /// `putstatic` field names of fingerprint-matching classes (Phase D's ordinals).
-    fields: HashMap<String, Vec<String>>,
+    fields: HashMap<String, EnumFields>,
     /// Retained bytes: class names plus every retained string and its handle.
     bytes: usize,
 }
@@ -502,9 +515,12 @@ impl CandidatePool {
 
     /// Retain `fields` for an already-inserted class, within the byte budget.
     /// Returns false when they were rejected (pool full).
-    fn insert_fields(&mut self, class_name: &str, fields: Vec<String>) -> bool {
-        let cost =
-            fields.len() * size_of::<String>() + fields.iter().map(String::len).sum::<usize>();
+    fn insert_fields(&mut self, class_name: &str, fields: EnumFields) -> bool {
+        let (names, aliases) = &fields;
+        let cost = names.len() * size_of::<String>()
+            + names.iter().map(String::len).sum::<usize>()
+            + aliases.len() * size_of::<(String, u16)>()
+            + aliases.iter().map(|a| a.0.len()).sum::<usize>();
         if self.bytes.saturating_add(cost) > MAX_CANDIDATE_TOTAL_BYTES {
             return false;
         }
@@ -579,7 +595,7 @@ fn identify_master_enums_in(
         }
         let key = class.this_class_name().unwrap_or(zip_name);
         if pool.insert(key, ldcs) {
-            if !pool.insert_fields(key, clinit_enum_field_names(class)) {
+            if !pool.insert_fields(key, clinit_enum_fields(class)) {
                 tracing::warn!(
                     class = ?key,
                     bytes = pool.bytes,
@@ -624,61 +640,99 @@ fn identify_master_enums_in(
     }
     out.into_iter()
         .map(|(label, class_name, values)| {
-            let fields = fields_by_class.remove(&class_name).unwrap_or_default();
+            let (fields, aliases) = fields_by_class.remove(&class_name).unwrap_or_default();
             (
                 label,
                 MasterEnum {
                     class_name,
                     values,
                     fields,
+                    aliases,
                 },
             )
         })
         .collect()
 }
 
+// The constants' field names by ordinal, and the aliases: see `MasterEnum`.
+type EnumFields = (Vec<String>, Vec<(String, u16)>);
+
 // Ordinal -> putstatic field-name mapping (mirrors clinit_ldc_strings' ordinal -> value), so
 // MasterEnumTable can resolve a binding class's `getstatic E.<field>` back to an ordinal.
-fn clinit_enum_field_names(class: &super::class_reader::ClassFile) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+fn clinit_enum_fields(class: &super::class_reader::ClassFile) -> EnumFields {
+    let (mut names, mut aliases) = EnumFields::default();
     let mut out_bytes = 0usize;
     let Some(self_name) = class.this_class_name() else {
-        return out;
+        return EnumFields::default();
     };
     if self_name.len() > MAX_NAME_BYTES {
-        return out;
+        return EnumFields::default();
     }
     let self_descriptor = format!("L{self_name};");
     let Some(code) = clinit(class) else {
-        return out;
+        return EnumFields::default();
     };
+    let mut ordinals: HashMap<&str, u16> = HashMap::new();
+    // The constant the instruction just before pushed.
+    let mut pushed: Option<u16> = None;
     for insn in code.instructions() {
-        if insn.opcode != PUTSTATIC {
+        let copied = pushed.take();
+        if insn.opcode != GETSTATIC && insn.opcode != PUTSTATIC {
             continue;
         }
-        let Some(idx) = insn.cp_index() else { continue };
-        let Some(member) = class.constant_pool.member_ref(idx) else {
+        let Some(member) = insn
+            .cp_index()
+            .and_then(|i| class.constant_pool.member_ref(i))
+        else {
             continue;
         };
-        if member.class_name.len() > MAX_NAME_BYTES {
-            continue;
-        }
         // Only the enum's own singleton fields (`Lself;` typed, owned by
         // this class) — skip auxiliary statics (`$VALUES` arrays, counters).
-        if member.class_name == self_name && member.descriptor == self_descriptor {
-            // Cap retained bytes too, not just the count — a CONSTANT_Utf8 name
-            // is an attacker-controlled u2 length (JVMS 4.4.7), like the sibling
-            // `clinit_ldc_strings` guards with MAX_CLINIT_LDC_BYTES.
-            if out.len() >= MAX_CLINIT_LDC_STRINGS
-                || out_bytes.saturating_add(member.name.len()) > MAX_CLINIT_LDC_BYTES
-            {
-                break;
+        if member.class_name.len() > MAX_NAME_BYTES
+            || member.class_name != self_name
+            || member.descriptor != self_descriptor
+        {
+            continue;
+        }
+        let short = member.name.len() <= MAX_NAME_BYTES;
+        if insn.opcode == GETSTATIC {
+            pushed = if short {
+                ordinals.get(member.name).copied()
+            } else {
+                None
+            };
+            continue;
+        }
+        // Cap retained bytes too, not just the count — a CONSTANT_Utf8 name
+        // is an attacker-controlled u2 length (JVMS 4.4.7), like the sibling
+        // `clinit_ldc_strings` guards with MAX_CLINIT_LDC_BYTES.
+        if names.len() + aliases.len() >= MAX_CLINIT_LDC_STRINGS
+            || out_bytes.saturating_add(member.name.len()) > MAX_CLINIT_LDC_BYTES
+        {
+            break;
+        }
+        out_bytes += member.name.len();
+        match copied {
+            Some(ordinal) => {
+                if short {
+                    ordinals.insert(member.name, ordinal);
+                }
+                aliases.push((member.name.to_string(), ordinal));
             }
-            out_bytes += member.name.len();
-            out.push(member.name.to_string());
+            None => {
+                if short {
+                    ordinals.insert(member.name, names.len() as u16);
+                }
+                names.push(member.name.to_string());
+            }
         }
     }
-    out
+    (names, aliases)
+}
+
+#[cfg(test)]
+fn clinit_enum_field_names(class: &super::class_reader::ClassFile) -> Vec<String> {
+    clinit_enum_fields(class).0
 }
 
 /// Every ldc/ldc_w String/Utf8 operand of the class's `<clinit>`, in order; None without one.
@@ -833,8 +887,8 @@ thread_local! {
 }
 
 // What this class's `<clinit>` states it lists: its audio `CodingType` reads, whether it lists
-// subtitles (a subtitle `CodingType`, or a constructor taking a Language and no `CodingType`),
-// and whether it builds an object from any master enum.
+// subtitles (a subtitle `CodingType`, or a constructor taking a Language with no `CodingType` or
+// a null one), and whether it builds an object from any master enum.
 fn lists(
     class: &ClassFile,
     master_enum_classes: &HashSet<&str>,
@@ -844,10 +898,22 @@ fn lists(
     let Some(code) = clinit(class) else {
         return (audio, subtitles, objects);
     };
-    let mut judged: HashSet<*const u8> = HashSet::new();
+    // By descriptor: whether it takes both a Language and a CodingType.
+    let mut judged: HashMap<*const u8, bool> = HashMap::new();
+    // Since the last `new` or `<init>`: a null was pushed, a CodingType constant was read.
+    let (mut null, mut coded) = (false, false);
     for insn in code.instructions() {
-        if insn.opcode != GETSTATIC && insn.opcode != INVOKESPECIAL {
-            continue;
+        match insn.opcode {
+            NEW => {
+                (null, coded) = (false, false);
+                continue;
+            }
+            ACONST_NULL => {
+                null = true;
+                continue;
+            }
+            GETSTATIC | INVOKESPECIAL => {}
+            _ => continue,
         }
         let Some(member) = insn
             .cp_index()
@@ -856,34 +922,43 @@ fn lists(
             continue;
         };
         if insn.opcode == GETSTATIC {
-            if member.class_name == BD_CODING_TYPE_CLASS && member.name.len() <= MAX_NAME_BYTES {
-                match coding_slot(member.name) {
-                    Some(CodingSlot::Audio) => audio += 1,
-                    Some(CodingSlot::Subtitle) => subtitles = true,
-                    _ => {}
+            if member.class_name == BD_CODING_TYPE_CLASS {
+                coded = true;
+                if member.name.len() <= MAX_NAME_BYTES {
+                    match coding_slot(member.name) {
+                        Some(CodingSlot::Audio) => audio += 1,
+                        Some(CodingSlot::Subtitle) => subtitles = true,
+                        _ => {}
+                    }
                 }
             }
-        } else if member.name == "<init>"
-            && !subtitles
-            && member.descriptor.len() <= MAX_DESCRIPTOR_BYTES
+        } else if member.name == "<init>" {
+            let untyped = null && !coded;
+            (null, coded) = (false, false);
+            if subtitles || member.descriptor.len() > MAX_DESCRIPTOR_BYTES {
+                continue;
+            }
             // Each descriptor is read once: any number of instructions can name the same one.
-            && judged.insert(member.descriptor.as_ptr())
-        {
-            // Tests count the descriptors read.
-            #[cfg(test)]
-            DESCRIPTORS_READ.with(|n| n.set(n.get() + 1));
-            if !member.descriptor.contains('[') && !member.descriptor.contains(BD_CODING_TYPE_CLASS)
-            {
-                // Each `L<class>;` parameter of the descriptor.
-                for (_, class) in member
-                    .descriptor
-                    .split(';')
-                    .filter_map(|p| p.split_once('L'))
-                {
-                    subtitles |= class == language;
-                    objects |= master_enum_classes.contains(class);
+            let takes_both = *judged.entry(member.descriptor.as_ptr()).or_insert_with(|| {
+                // Tests count the descriptors read.
+                #[cfg(test)]
+                DESCRIPTORS_READ.with(|n| n.set(n.get() + 1));
+                if member.descriptor.contains('[') {
+                    return false;
                 }
-            }
+                let coding = member.descriptor.contains(BD_CODING_TYPE_CLASS);
+                let mut takes_language = false;
+                // Each `L<class>;` parameter of the descriptor.
+                let parameters = member.descriptor.split(';');
+                for (_, class) in parameters.filter_map(|p| p.split_once('L')) {
+                    takes_language |= class == language;
+                    objects |= !coding && master_enum_classes.contains(class);
+                }
+                subtitles |= takes_language && !coding;
+                takes_language && coding
+            });
+            // `null` in the CodingType's place states a subtitle, as `interpret` reads it.
+            subtitles |= untyped && takes_both;
         }
     }
     (audio, subtitles, objects)
@@ -1567,11 +1642,12 @@ impl MasterEnumTable {
             } else {
                 &m.fields
             };
-            let field_map: HashMap<String, u16> = keys
+            let mut field_map: HashMap<String, u16> = keys
                 .iter()
                 .enumerate()
                 .map(|(i, v)| (v.clone(), i as u16))
                 .collect();
+            field_map.extend(m.aliases.iter().cloned());
             by_class.insert(m.class_name.clone(), (*kind, field_map));
             by_kind.insert(*kind, m.values.clone());
         }
