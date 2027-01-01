@@ -48,7 +48,7 @@ fn resolve_with_budget(
     known: &[PlaylistStat],
     mut budget: u64,
 ) -> Option<FeaturePlaylistHint> {
-    udf.find_dir("/BDMV/JAR")?;
+    let jar_dir = udf.find_dir("/BDMV/JAR")?;
     let real = real_playlist_ids(udf);
     // AUTOSTART app's jar(s) from the BDJO AMT. Empty → Tier 2 harvests every jar.
     let targets = autostart_jar_ids(reader, udf);
@@ -60,6 +60,15 @@ fn resolve_with_budget(
     let mut complete = !["/BDMV/JAR", "/BDMV/BDJO", "/BDMV/PLAYLIST"]
         .iter()
         .any(|dir| super::clpi_audit::list_cut(udf, dir));
+    // The same for a loose manifest that did not read, or that a folder's cut list may hide.
+    let hidden = jar_dir
+        .entries
+        .iter()
+        .any(|e| e.is_dir && udf.cut_short(e).is_some());
+    if hidden || jar::manifest_lost() {
+        tracing::warn!("bdj menu-walk: a loose manifest may be lost; the feature is not guessed");
+        complete = false;
+    }
     let stop = jar::visit_jars(reader, udf, |name, archive| {
         let is_target = targets.is_empty() || targets.contains(jar_stem(name));
         let Some(archive) = archive else {

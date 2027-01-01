@@ -80,6 +80,8 @@ struct JarCache {
     opens_left: u64,
     // Jars that were read whole and could not be opened.
     unopenable: HashSet<String>,
+    // A loose manifest that may name the feature could not be read.
+    manifest_lost: bool,
 }
 
 impl Default for JarCache {
@@ -92,6 +94,7 @@ impl Default for JarCache {
             frameworks: Default::default(),
             opens_left: MAX_SCAN_OPEN_BYTES,
             unopenable: Default::default(),
+            manifest_lost: false,
         }
     }
 }
@@ -123,6 +126,18 @@ pub(crate) fn with_jar_cache<R>(f: impl FnOnce() -> R) -> R {
     });
     let _reset = Reset(outer);
     f()
+}
+
+pub(super) fn note_manifest_lost() {
+    JAR_CACHE.with(|c| {
+        if let Some(cache) = c.borrow_mut().as_mut() {
+            cache.manifest_lost = true;
+        }
+    })
+}
+
+pub(super) fn manifest_lost() -> bool {
+    JAR_CACHE.with(|c| c.borrow().as_ref().is_some_and(|cache| cache.manifest_lost))
 }
 
 // What this scan may still read to open jars; no limit outside a scan.

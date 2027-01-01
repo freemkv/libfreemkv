@@ -1656,17 +1656,25 @@ pub(crate) fn read_jar_file(
         "{filename} is read by a label: list it in JAR_DIR_FILES so the scan prefetches it"
     );
     let mut budget = ReadBudget::new();
+    let mut lost = false;
     for (dir, file) in jar_files(udf, filename) {
         // Once the budget has run out (logged there), the remaining copies are not read.
-        let read = budget.read(reader, udf, file)?;
+        let Some(read) = budget.read(reader, udf, file) else {
+            lost = true;
+            break;
+        };
         let path = format!("/BDMV/JAR/{}/{}", dir.name, filename);
         match read {
             Ok(data) if !data.is_empty() => return Some(data),
             Ok(_) => tracing::warn!(file = ?path, "label manifest is empty"),
             Err(e) => {
                 tracing::warn!(file = ?path, error_code = e.code(), "label manifest cannot be read");
+                lost = true;
             }
         }
+    }
+    if lost && matches!(filename, "playlists.xml" | "dcx.xml") {
+        jar::note_manifest_lost();
     }
     None
 }
