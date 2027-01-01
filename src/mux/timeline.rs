@@ -92,6 +92,8 @@ struct TrackPos {
     last_out_ns: Option<i64>,
     /// What this video track's trims took from the pictures after them.
     refs: TrimRefs,
+    /// The clip on whose OUT mark a kept picture of this track sits.
+    out_taken: Option<usize>,
 }
 
 /// A video picture as the seam plan sees it: enough to keep its trims decodable.
@@ -354,18 +356,21 @@ impl SeamPlan {
         }
         // A picture on the OUT mark would share the next clip's first timestamp.
         let clip = self.cursors[track].clip;
-        let (cur, next) = (self.clips[clip], self.clips.get(clip + 1));
+        let (cur, next) = (self.clips[clip], self.clips.get(clip + 1).copied());
         let joins = next.is_some_and(|n| {
             n.in_ns != cur.out_ns || (self.spans_trusted && n.feed_span != cur.feed_span)
         });
         let on_out = joins && raw_ns >= cur.out_ns;
-        placed.map(|p| {
-            if on_out {
-                p.saturating_sub(DISCONTINUITY_GAP_NS)
-            } else {
-                p
-            }
-        })
+        // Untrusted spans: a second picture on a contiguous join's mark opens the next clip.
+        let shared = !joins && !self.spans_trusted && next.is_some() && raw_ns == cur.out_ns;
+        let p = placed?;
+        if on_out {
+            return Some(p.saturating_sub(DISCONTINUITY_GAP_NS));
+        }
+        if shared && self.cursors[track].out_taken.replace(clip) == Some(clip) {
+            return Some(p.saturating_add(DISCONTINUITY_GAP_NS));
+        }
+        Some(p)
     }
 
     /// Place a raw PTS for `track`, advancing that track's own clip cursor.
@@ -386,6 +391,7 @@ impl SeamPlan {
                     last_raw_ns: None,
                     last_out_ns: None,
                     refs: TrimRefs::default(),
+                    out_taken: None,
                 },
             );
             self.dropped.resize(track + 1, 0);
@@ -415,6 +421,7 @@ impl SeamPlan {
                     self.cursors[track].last_out_ns
                 },
                 refs: self.cursors[track].refs,
+                out_taken: self.cursors[track].out_taken,
             };
             if !placed {
                 // Outside its own clip's marks: material the playlist excludes
@@ -530,6 +537,7 @@ impl SeamPlan {
                     pos.last_out_ns
                 },
                 refs: pos.refs,
+                out_taken: pos.out_taken,
             }
         };
         if !placed {
