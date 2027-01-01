@@ -666,11 +666,17 @@ impl PsDemuxer {
         if self.has_base
             && let Some(sc) = find_start_code(&self.buffer, 0)
             && let Some(&id) = self.buffer.get(sc + 3)
-            && is_pes_stream_id(id)
-            && id != crate::consts::pes_stream_id::PADDING_STREAM
         {
-            self.malformed += 1;
-            tracing::warn!(target: "mux", stream_id = id, bytes = self.buffer.len() - sc, "ps: the last PES packet is cut short; it is left out");
+            let bytes = self.buffer.len() - sc;
+            if is_lost_packet(id) {
+                self.malformed += 1;
+                tracing::warn!(target: "mux", stream_id = id, bytes, "ps: the last PES packet is cut short; it is left out");
+            } else if matches!(id, SYSTEM_HEADER_ID | PROGRAM_STREAM_MAP_ID)
+                && packet_follows(&self.buffer, sc + 4)
+            {
+                self.malformed += 1;
+                tracing::warn!(target: "mux", stream_id = id, bytes, "ps: an unfinished header hides the packets after it; they are left out");
+            }
         }
         self.buffer.clear();
         // The buffer the cursor indexes into is gone.
@@ -951,6 +957,23 @@ fn is_pes_stream_id(id: u8) -> bool {
     // 0xBD-0xEF: private streams 1 and 2, padding, MPEG audio and video; plus the extended
     // stream id (0xFD: HD DVD VC-1 video). ECM/EMM (0xF0/0xF1) are not accepted.
     crate::consts::pes_stream_id::PAYLOAD_RANGE.contains(&id) || id == EXTENDED_STREAM_ID
+}
+
+// A packet whose loss is lost content: padding carries none.
+fn is_lost_packet(id: u8) -> bool {
+    is_pes_stream_id(id) && id != crate::consts::pes_stream_id::PADDING_STREAM
+}
+
+// Whether a packet with content starts at or after `from`.
+fn packet_follows(buf: &[u8], from: usize) -> bool {
+    let mut pos = from;
+    while let Some(sc) = find_start_code(buf, pos) {
+        if buf.get(sc + 3).is_some_and(|&id| is_lost_packet(id)) {
+            return true;
+        }
+        pos = sc + 3;
+    }
+    false
 }
 
 // For an extended-stream-id (0xFD) PES, walk the optional PES-header fields to
