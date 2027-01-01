@@ -2487,3 +2487,18 @@ fn a_missing_channel_layout_is_reported() {
     assert!(named(&[0x20; 16]), "the first element is no PCE");
     assert!(!named(&pce_51_block()));
 }
+
+#[test]
+fn several_raw_data_blocks_without_a_crc_are_reported() {
+    let mut f = adts_frame(400);
+    f[6] |= 1; // two raw_data_blocks
+    let w = warnings(&f, 3);
+    let seen = w.iter().filter(|m| m.contains("raw data blocks")).count();
+    assert_eq!(seen, 1, "{w:?}");
+}
+
+#[test]
+fn adts_template_signals_7350_hz() {
+    let t = adts_template(&[0x16, 0x10]).expect("AAC-LC, 7350 Hz, stereo");
+    assert_eq!((t[2] >> 2) & 15, 12);
+}

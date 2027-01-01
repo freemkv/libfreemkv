@@ -1814,3 +1814,105 @@ fn a_dvd_picture_flushed_at_eof_is_not_gated() {
     assert!(stream.read().unwrap().is_none());
     assert_eq!(stream.errors(), 0);
 }
+
+// --- Units the codec parsers lose to damage are errors ---
+
+// Every frame the stream has left, after the end of its input.
+fn drain_stream(
+    stream: &mut PipelinedPesStream,
+    tx: &Sender<DemuxBatch>,
+) -> Vec<crate::pes::PesFrame> {
+    use crate::pes::PesSource as _;
+    tx.send(DemuxBatch::Eof).unwrap();
+    let mut out = Vec::new();
+    while let Some(f) = stream.read().unwrap() {
+        out.push(f);
+    }
+    out
+}
+
+// A 128-byte AC-3 frame (48 kHz, bsid 8) with a good CRC.
+fn ac3_128() -> Vec<u8> {
+    let mut f = vec![0x01u8; 128];
+    f[..6].copy_from_slice(&[0x0B, 0x77, 0x01, 0x01, 0x00, 0x40]);
+    let crc = crate::mux::codec::crc::crc16_ansi(&f[2..126]);
+    f[126..].copy_from_slice(&crc.to_be_bytes());
+    f
+}
+
+// A stream of one parser on PID 0x1100, fed `packets`.
+fn run_one_track(
+    parser: Box<dyn CodecParser>,
+    packets: Vec<PesPacket>,
+) -> (PipelinedPesStream, Vec<crate::pes::PesFrame>) {
+    let (mut stream, tx) = make_stream(
+        DiscTitle::empty(),
+        vec![(0x1100, parser)],
+        vec![(0x1100, 0)],
+    );
+    tx.send(DemuxBatch::Ts(packets)).unwrap();
+    let out = drain_stream(&mut stream, &tx);
+    (stream, out)
+}
+
+#[test]
+fn a_damaged_audio_frame_is_an_error() {
+    use crate::pes::PesSource as _;
+    let mut bad = ac3_128();
+    bad[60] ^= 0xFF;
+    let packets = [ac3_128(), bad, ac3_128()]
+        .into_iter()
+        .zip([90_000, 92_880, 95_760])
+        .map(|(data, pts)| pes_at(0x1100, data, pts))
+        .collect();
+    let parser = Box::new(crate::mux::codec::ac3::Ac3Parser::new());
+    let (stream, out) = run_one_track(parser, packets);
+    assert_eq!(out.len(), 2);
+    assert_eq!(stream.errors(), 1);
+}
+
+#[test]
+fn pictures_the_parser_drops_after_a_gap_are_errors() {
+    use crate::mux::codec::mpeg2::Mpeg2Parser;
+    use crate::pes::PesSource as _;
+    let gop = [(1, 2), (3, 0), (3, 1), (2, 5)];
+    let pic = |head: Vec<u8>, ct, tr| ts_pes(0x1011, [head, m2_pic(ct, tr)].concat());
+    let mut packets = Vec::new();
+    for (i, (ct, tr)) in gop.into_iter().enumerate() {
+        let head = if i == 0 {
+            [m2_seq_header(), m2_gop()].concat()
+        } else {
+            Vec::new()
+        };
+        packets.push(pic(head, ct, tr));
+    }
+    let mut lost = pic(Vec::new(), 2, 8);
+    lost.discontinuity = true;
+    packets.push(lost);
+    for (i, (ct, tr)) in gop.into_iter().enumerate() {
+        let head = if i == 0 { m2_gop() } else { Vec::new() };
+        packets.push(pic(head, ct, tr));
+    }
+    // Only the first picture is timed, so the second GOP cannot read as a join.
+    for p in packets.iter_mut().skip(1) {
+        p.pts = None;
+    }
+    let parsers: Vec<(u16, Box<dyn CodecParser>)> = vec![(0x1011, Box::new(Mpeg2Parser::new()))];
+    let (mut stream, tx) = make_stream(video_title(false), parsers, vec![(0x1011, 0)]);
+    tx.send(DemuxBatch::Ts(packets)).unwrap();
+    drain_stream(&mut stream, &tx);
+    assert_eq!(stream.errors(), 3, "one at the gate, two in the parser");
+}
+
+#[test]
+fn a_subtitle_cut_by_a_gap_is_an_error() {
+    use crate::pes::PesSource as _;
+    let mut pcs = vec![0x16, 0x00, 0x0B];
+    pcs.resize(14, 0);
+    let mut end = ts_pes(0x1100, vec![0x80, 0x00, 0x00]);
+    end.discontinuity = true;
+    let packets = vec![ts_pes(0x1100, pcs), end];
+    let parser = Box::new(crate::mux::codec::pgs::PgsParser::new());
+    let (stream, _) = run_one_track(parser, packets);
+    assert_eq!(stream.errors(), 1);
+}

@@ -2014,3 +2014,15 @@ fn a_damaged_dependent_cut_by_a_gap_is_not_a_lost_unit() {
     assert_eq!(pts, slot_pts(&[0, 1, 2]));
     assert_eq!(parser.dropped_frames(), 0);
 }
+
+#[test]
+fn a_lost_dependent_is_reported() {
+    let i = make_eac3_frame(0, 0, 160);
+    let d = make_eac3_frame(1, 0, 256);
+    let z = vec![0u8; 256];
+    let data = [&i[..], &d, &i, &z, &i, &d, &i, &d].concat();
+    let (_, events) = crate::testlog::capture(|| parse_all(vec![ac3_pes(data, Some(90_000))]));
+    assert!(events.iter().any(|e| {
+        e.level == tracing::Level::WARN && e.message().contains("extension substreams")
+    }));
+}

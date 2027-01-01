@@ -989,3 +989,16 @@ fn a_dts_es_rear_centre_is_declared() {
     let core = parse_dts(&dts_au(9, 1, false, None)).expect("parsed");
     assert_eq!((core.channels, core.channel_layout & 0x0010), (6, 0));
 }
+
+fn eac3_frames_of_fewer_than_six_blocks_are_reported() {
+    let mut f = eac3_frame_5_1();
+    f[4] = 0x0F; // numblkscod 0: one block; acmod 7, lfeon
+    f.resize(128, 0);
+    let (entry, events) = crate::testlog::capture(|| dolby_dts_sample_entry(Codec::Ac3Plus, &f, 0));
+    assert!(entry.is_some());
+    let warns = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.message().contains("six blocks"))
+        .count();
+    assert_eq!(warns, 1);
+}

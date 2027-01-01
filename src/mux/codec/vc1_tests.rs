@@ -1282,3 +1282,15 @@ fn alternating_oversized_parameter_sets_warn_once() {
         .count();
     assert_eq!(warns, 1);
 }
+
+#[test]
+fn an_endless_sequence_header_does_not_fill_codec_private() {
+    let mut au = vec![0x00, 0x00, 0x01, SC_SEQUENCE_HEADER, 0xC0];
+    au.resize(au.len() + 1024 * 1024, 0xAA);
+    au.extend_from_slice(&[0x00, 0x00, 0x01, SC_ENTRY_POINT, 0x40, 0x00]);
+    au.extend_from_slice(&[0x00, 0x00, 0x01, SC_FRAME, 0xC0]);
+    let mut p = Vc1Parser::new();
+    p.parse(&make_pes(au, Some(0)));
+    let cp = p.codec_private().expect("BITMAPINFOHEADER");
+    assert!(cp.len() < 200 * 1024, "got {}", cp.len());
+}

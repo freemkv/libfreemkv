@@ -310,3 +310,22 @@ fn a_gop_of_a_few_pictures_does_not_retime_the_next_one() {
         assert!((x.pts_ns - want).abs() < 1000, "picture {i}: {}", x.pts_ns);
     }
 }
+
+#[test]
+fn a_first_gop_without_a_timestamp_is_placed_before_the_next() {
+    use CodingType::*;
+    let next = 1_000_000_000;
+    let mut r = SparsePtsReorder::new();
+    let mut out = Vec::new();
+    for anchor in [None, Some(next)] {
+        for (k, ct) in [I, P, P].into_iter().enumerate() {
+            let pts = anchor.filter(|_| k == 0);
+            out.extend(r.push(pts, frame(ct, k == 0)));
+        }
+    }
+    out.extend(r.flush());
+    let pts: Vec<i64> = out.iter().map(|f| f.pts_ns).collect();
+    assert_eq!(pts.len(), 6);
+    assert_eq!(pts[0], next - 3 * FALLBACK_FRAME_DUR_NS);
+    assert!(pts.windows(2).all(|w| w[0] < w[1]), "{pts:?}");
+}
