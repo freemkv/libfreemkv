@@ -1028,7 +1028,7 @@ fn codec_hint_consistent(hint: &str, codec: &crate::disc::Codec) -> bool {
     let says_dts_ma = h.contains("master audio") || h.contains("hd ma");
     let says_dts_hr = h.contains("high resolution") || h.contains("hd hr");
     let says_dts = !says_dts_ma && !says_dts_hr && h.contains("dts");
-    let says_lpcm = h.contains("lpcm") || h.contains("pcm");
+    let says_lpcm = h.contains("pcm");
     let says_atmos = h.contains("atmos");
     // DTS:X is an object-audio extension carried on a DTS-HD MA (or HR) core,
     // as Atmos rides TrueHD/DD+. The spec Codec enum has no DtsX variant, so a
