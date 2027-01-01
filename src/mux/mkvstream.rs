@@ -725,11 +725,11 @@ fn extract_mvc_params(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
         if len == 0 {
             continue;
         }
-        if i + len > data.len() {
+        let Some(end) = i.checked_add(len).filter(|&e| e <= data.len()) else {
             break;
-        }
-        let nal = &data[i..i + len];
-        i += len;
+        };
+        let nal = &data[i..end];
+        i = end;
         match nal[0] & 0x1F {
             15 if subset_sps.is_none() => subset_sps = Some(nal.to_vec()),
             8 if pps.is_none() => pps = Some(nal.to_vec()),

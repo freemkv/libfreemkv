@@ -129,12 +129,12 @@ pub(crate) fn append_length_prefixed_as_annex_b_sized(
             .iter()
             .fold(0usize, |acc, &b| (acc << 8) | b as usize);
         offset += length_size;
-        if offset + len > data.len() {
+        let Some(end) = offset.checked_add(len).filter(|&e| e <= data.len()) else {
             // Mid-NAL truncation (e.g. bad disc sector): drop the trailing
             // NAL, emit only the valid Annex-B prefix so far — never leak
             // raw length-prefixed bytes into the Annex-B stream.
             break;
-        }
+        };
         parsed_any = true;
         if len == 0 {
             // Zero-length prefix (e.g. damaged-sector padding) would emit an
@@ -143,8 +143,8 @@ pub(crate) fn append_length_prefixed_as_annex_b_sized(
             continue;
         }
         out.extend_from_slice(&START_CODE);
-        out.extend_from_slice(&data[offset..offset + len]);
-        offset += len;
+        out.extend_from_slice(&data[offset..end]);
+        offset = end;
     }
     if !parsed_any && !data.is_empty() {
         // Nothing parsed and no leading start code: pass bytes through
