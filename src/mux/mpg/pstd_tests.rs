@@ -504,3 +504,72 @@ fn a_long_queue_is_not_walked_for_every_pack() {
     let visits = m.visits.get();
     assert!(visits <= 200 * 1_000, "{visits} records walked");
 }
+
+// SHA-256 and counters of the stream `the_written_stream_is_pinned` writes.
+const PINNED_SHA256: &str = "";
+const PINNED_COUNTERS: &str = "";
+
+// The scheduler's bookkeeping must not move a byte: mixed streams, an oversize AU, a
+// lagging track, an empty AU and a re-base, pinned as written.
+#[test]
+fn the_written_stream_is_pinned() {
+    use sha2::Digest;
+    let stream = |stream_id, payload, buffer, sparse| StreamSpec {
+        stream_id,
+        payload,
+        buffer,
+        sparse,
+    };
+    let private = pack::PRIVATE_STREAM_1;
+    let streams = vec![
+        stream(0xE0, Payload::Plain, 0, false),
+        stream(private, Payload::Frames { sub_id: 0x80 }, 1, false),
+        stream(private, Payload::Frames { sub_id: 0x81 }, 1, false),
+        stream(private, Payload::SubId { sub_id: 0x20 }, 1, true),
+    ];
+    let buffer = |stream_id, size| BufferSpec {
+        stream_id,
+        scale_1024: true,
+        size,
+    };
+    let buffers = vec![buffer(0xE0, 232), buffer(private, 58)];
+    let mut m = Mux::new(Vec::new(), streams, buffers, Vec::new(), 25_200);
+    for i in 0..300u64 {
+        // A jump of 600 s from picture 200 on: the gap is re-based.
+        let j = if i < 200 { 0 } else { 600 * 90_000 };
+        let pts = 90_000 + i * 3_600 + j;
+        let len = if i == 100 {
+            300_000
+        } else {
+            2_000 + ((i * 7_919) % 30_000) as usize
+        };
+        let dts = (i % 3 != 0).then(|| pts - 3_600);
+        m.push(
+            0,
+            Au {
+                dts,
+                ..au(pts, len, 8)
+            },
+        );
+        let audio = if i == 290 { 0 } else { 1_792 };
+        m.push(1, au(pts, audio, 0));
+        if i < 75 {
+            m.push(2, au(pts, 1_792, 0));
+        }
+        if i == 50 || i == 250 {
+            m.push(3, au(pts, 3_000, 0));
+        }
+        m.pump(false).unwrap();
+    }
+    m.finish().unwrap();
+    let counters = format!("{:?}", m.counters());
+    let hash: String = sha2::Sha256::digest(m.into_writer())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        (hash.as_str(), counters.as_str()),
+        (PINNED_SHA256, PINNED_COUNTERS),
+        "the written stream moved; actual:\nPINNED_SHA256 = {hash:?}\nPINNED_COUNTERS = {counters:?}"
+    );
+}
