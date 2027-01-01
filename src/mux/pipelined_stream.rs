@@ -58,6 +58,8 @@ pub struct PipelinedPesStream {
     /// Per-track "is inter-coded video" flag (only video has cross-frame
     /// references the gate must protect). Indexed by stream index.
     is_video: Vec<bool>,
+    /// Per-track MVC dependent view, whose resync point is an anchor, not a keyframe.
+    is_mvc: Vec<bool>,
     /// Per-track access-unit assembler. On the PS path a program-stream video AU
     /// is split across many fixed-size PES fragments; this reassembles them to the
     /// codec's AU boundary so the parser sees AU-complete PES — the same shape the
@@ -146,6 +148,11 @@ impl PipelinedPesStream {
             .iter()
             .map(|s| matches!(s, crate::disc::Stream::Video(_)))
             .collect();
+        let is_mvc = title
+            .streams
+            .iter()
+            .map(|s| matches!(s, crate::disc::Stream::Video(v) if v.is_mvc_dependent()))
+            .collect();
         let resync = (0..title.streams.len())
             .map(|_| super::resync::ResyncGate::new())
             .collect();
@@ -184,6 +191,7 @@ impl PipelinedPesStream {
             dropped_ps: Default::default(),
             resync,
             is_video,
+            is_mvc,
             au_asm,
             field_merge,
             header_gate: super::header_gate::HeaderGate::default(),
@@ -298,6 +306,7 @@ impl PipelinedPesStream {
                 {
                     let is_video = self.is_video.get(track).copied().unwrap_or(false);
                     let pid = pes.pid;
+                    let is_mvc = self.is_mvc.get(track).copied().unwrap_or(false);
                     let mut parsed = std::mem::take(&mut self.parsed);
                     parser.parse_into(pes, &mut parsed);
                     for frame in parsed.drain(..) {
@@ -305,7 +314,8 @@ impl PipelinedPesStream {
                         // keyframe so no dangling-reference frame is emitted. Read PER-FRAME
                         // (post-gap picture); audio/subtitle admit, no-gate track emits as-is.
                         let gate = self.resync.get_mut(track);
-                        if gate_admits(gate, track, pid, is_video, false, &frame) {
+                        let anchor = is_mvc && super::resync::mvc_anchor(&frame.data);
+                        if gate_admits(gate, track, pid, is_video, anchor, &frame) {
                             self.pending_frames
                                 .push_back(PesFrame::from_codec_frame(track, frame));
                         }
@@ -458,6 +468,7 @@ impl PipelinedPesStream {
                     let pending = &mut self.pending_frames;
                     let resync = &mut self.resync;
                     let is_video = &self.is_video;
+                    let is_mvc = &self.is_mvc;
                     let au_asm = &mut self.au_asm;
                     let field_merge = &mut self.field_merge;
                     for (pid, parser) in self.parsers.iter_mut() {
@@ -482,7 +493,9 @@ impl PipelinedPesStream {
                         for frame in frames {
                             let gate = resync.get_mut(track);
                             let video = is_video.get(track).copied().unwrap_or(false);
-                            if gate_admits(gate, track, *pid, video, false, &frame) {
+                            let anchor = is_mvc.get(track).copied().unwrap_or(false)
+                                && super::resync::mvc_anchor(&frame.data);
+                            if gate_admits(gate, track, *pid, video, anchor, &frame) {
                                 pending.push_back(PesFrame::from_codec_frame(track, frame));
                             }
                         }

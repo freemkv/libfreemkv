@@ -87,3 +87,23 @@ fn discontinuity_landing_on_a_keyframe_emits_immediately() {
     assert!(!g.is_armed());
     assert_eq!(g.dropped_in_run(), 0);
 }
+
+#[test]
+fn an_mvc_anchor_is_read_from_the_first_nal_type_20() {
+    let au = |nals: &[&[u8]]| {
+        let mut out = Vec::new();
+        for n in nals {
+            out.extend_from_slice(&(n.len() as u32).to_be_bytes());
+            out.extend_from_slice(n);
+        }
+        out
+    };
+    // anchor_pic_flag, then a non-IDR that is no anchor, then an IDR, then an SVC NAL.
+    assert!(mvc_anchor(&au(&[&[0x14, 0x40, 0x00, 0x04]])));
+    assert!(!mvc_anchor(&au(&[&[0x14, 0x40, 0x00, 0x00]])));
+    assert!(mvc_anchor(&au(&[&[0x14, 0x00, 0x00, 0x00]])));
+    assert!(!mvc_anchor(&au(&[&[0x14, 0x80, 0x00, 0x04]])));
+    assert!(mvc_anchor(&au(&[&[0x18], &[0x14, 0x40, 0x00, 0x04]])));
+    assert!(!mvc_anchor(&au(&[&[0x65, 0x00, 0x00, 0x04]])));
+    assert!(!mvc_anchor(&[0, 0, 0, 9, 0x14]));
+}

@@ -87,6 +87,24 @@ impl ResyncGate {
     }
 }
 
+/// Whether a length-prefixed MVC dependent-view AU can be decoded from here: its first
+/// NAL type 20 is an anchor or IDR picture (H.264 H.7.3.1.1).
+pub(crate) fn mvc_anchor(data: &[u8]) -> bool {
+    let mut rest = data;
+    while let Some((len, tail)) = rest.split_first_chunk::<4>() {
+        let Some(nal) = tail.get(..u32::from_be_bytes(*len) as usize) else {
+            return false;
+        };
+        if let [h, b1, _, b3, ..] = *nal
+            && h & 0x1F == 20
+        {
+            return b1 & 0x80 == 0 && (b3 & 0x04 != 0 || b1 & 0x40 == 0);
+        }
+        rest = &tail[nal.len()..];
+    }
+    false
+}
+
 #[cfg(test)]
 #[path = "resync_tests.rs"]
 mod tests;
