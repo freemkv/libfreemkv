@@ -384,12 +384,17 @@ impl Drive {
         self.unlocked_by.is_some() || self.has_session()
     }
 
+    // Whether an error is a one-time report about the drive or its disc that must reach the
+    // caller. A reset matters only to an unlock or a session.
+    fn is_report(&self, e: &Error) -> bool {
+        (self.counts_on_setup() && crate::scsi::reports_reset(e))
+            || crate::scsi::reports_medium_change(e)
+    }
+
     // Whether an error is about the drive or its disc, not about a sector that failed.
     #[cfg(target_os = "linux")]
     fn report_stands(&self, e: &Error) -> bool {
-        (self.counts_on_setup() && crate::scsi::reports_reset(e))
-            || crate::scsi::reports_medium_change(e)
-            || is_loading(e)
+        self.is_report(e) || is_loading(e)
     }
 
     fn has_session(&self) -> bool {
@@ -1683,7 +1688,7 @@ impl Drive {
         let max_sectors = self.max_sectors();
         if u32::from(count) <= max_sectors {
             match self.read_one(lba, count, buf, timeout_ms, recovery, fua) {
-                Err(_) if self.max_sectors() < u32::from(count) => {}
+                Err(e) if self.max_sectors() < u32::from(count) && !self.is_report(&e) => {}
                 r => return r,
             }
         }
@@ -1724,7 +1729,7 @@ impl Drive {
                     total += n;
                     done += chunk;
                 }
-                Err(_) if self.max_sectors() < chunk => {}
+                Err(e) if self.max_sectors() < chunk && !self.is_report(&e) => {}
                 Err(e) => return Err(e),
             }
         }
