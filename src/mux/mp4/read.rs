@@ -46,6 +46,21 @@ struct SampleRef {
     keyframe: bool,
 }
 
+// Tracks and tables the reader could not take as written, surfaced through
+// `PesSource::errors` / `lost_bytes`.
+#[derive(Default)]
+struct Damage {
+    errors: u64,
+    bytes: u64,
+}
+
+impl Damage {
+    fn hit(&mut self, bytes: u64) {
+        self.errors = self.errors.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+}
+
 /// MP4 reader: a `Stream` source that emits a file's samples as PES frames.
 /// Generic over the backing reader so it works over a `File` (the `mp4://`
 /// source) or an in-memory `Cursor` (round-trip tests).
@@ -57,6 +72,7 @@ pub struct Mp4Reader<R: Read + Seek> {
     title: DiscTitle,
     samples: Vec<SampleRef>,
     cursor: usize,
+    damage: Damage,
 }
 
 impl<R: Read + Seek> Mp4Reader<R> {
@@ -75,6 +91,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
             .and_then(mvhd_timescale)
             .filter(|&t| t != 0);
 
+        let mut damage = Damage::default();
         let mut samples: Vec<SampleRef> = Vec::new();
         let mut codec_privates: Vec<Option<Vec<u8>>> = Vec::new();
         let mut track_idx = 0usize;
@@ -87,13 +104,17 @@ impl<R: Read + Seek> Mp4Reader<R> {
         // Bound the scan at MAX_TRACKS *matches* so a crafted moov packed with tiny
         // (8-byte) trak headers can't force the scan to materialize a Vec far
         // larger than the moov payload before the per-track cap below ever runs.
-        for trak in find_boxes_capped(&moov, b"trak", MAX_TRACKS) {
+        let mut traks = find_boxes_capped(&moov, b"trak", MAX_TRACKS);
+        // Mapped tracks first (stable), so an unmapped one never shifts their index or PID.
+        traks.sort_by_cached_key(|t| !mapped_entry(t));
+        for trak in traks {
             // `find_boxes_capped` yields at most MAX_TRACKS matches, so `track_idx`
             // never reaches MAX_TRACKS here (old runtime `break` was dead). Assert the
             // invariant instead so the per-track PID stays within u16 without dead flow.
             debug_assert!(track_idx < MAX_TRACKS, "trak scan exceeded MAX_TRACKS");
             let Some(mdia) = find_box(trak, b"mdia") else {
                 tracing::warn!(track = track_idx, "mp4: trak has no mdia, dropping track");
+                damage.hit(0);
                 continue;
             };
             let timescale = find_box(mdia, b"mdhd")
@@ -104,18 +125,21 @@ impl<R: Read + Seek> Mp4Reader<R> {
             let handler = find_box(mdia, b"hdlr").and_then(hdlr_type);
             let Some(minf) = find_box(mdia, b"minf") else {
                 tracing::warn!(track = track_idx, "mp4: mdia has no minf, dropping track");
+                damage.hit(0);
                 continue;
             };
             let Some(stbl) = find_box(minf, b"stbl") else {
                 tracing::warn!(track = track_idx, "mp4: minf has no stbl, dropping track");
+                damage.hit(0);
                 continue;
             };
             let Some(stsd) = find_box(stbl, b"stsd") else {
                 tracing::warn!(track = track_idx, "mp4: stbl has no stsd, dropping track");
+                damage.hit(declared_bytes(stbl, file_len));
                 continue;
             };
 
-            let Some(StsdInfo {
+            let StsdInfo {
                 codec,
                 height,
                 config,
@@ -125,14 +149,15 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 sample_rate: entry_sample_rate,
                 dts_max_rate,
                 dts_hd,
-            }) = parse_stsd(stsd)
-            else {
-                tracing::warn!(
-                    track = track_idx,
-                    "mp4: unrecognised stsd sample entry, dropping track"
-                );
-                continue;
-            };
+            } = parse_stsd(stsd).unwrap_or_else(|| {
+                if matches!(handler, Some(h) if &h == b"vide" || &h == b"soun") {
+                    tracing::warn!(
+                        track = track_idx,
+                        "mp4: sample entry not recognised; track kept as an unknown codec"
+                    );
+                }
+                StsdInfo::unknown()
+            });
 
             // Build the stream model for this track.
             let mut stream = match handler {
@@ -146,7 +171,8 @@ impl<R: Read + Seek> Mp4Reader<R> {
                         color_space_from_primaries(c.primaries)
                     }),
                     display_aspect: None,
-                    secondary: false,
+                    // An unreadable video track is never the primary one.
+                    secondary: matches!(codec, Codec::Unknown(_)),
                     label: Default::default(),
                     measured_cicp: cicp,
                 }),
@@ -165,6 +191,10 @@ impl<R: Read + Seek> Mp4Reader<R> {
                     purpose: LabelPurpose::Normal,
                     label: Default::default(),
                 }),
+                Some(h) if matches!(&h, b"sbtl" | b"subt" | b"text" | b"clcp") => {
+                    tracing::warn!(track = track_idx, "mp4: text or subtitle track is not read");
+                    continue;
+                }
                 _ => {
                     tracing::debug!(
                         track = track_idx,
@@ -198,6 +228,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
                     samples = n,
                     "mp4: stbl has samples but no stco/co64 chunk-offset table, dropping track"
                 );
+                damage.hit(declared_bytes(stbl, file_len));
                 // No chunk-offset table means every sample offset would resolve to file
                 // byte 0 (muxing header bytes as frame data); drop the track instead.
                 continue;
@@ -209,6 +240,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
                     samples = n,
                     "mp4: stbl has samples but no stsc sample-to-chunk map, dropping track"
                 );
+                damage.hit(declared_bytes(stbl, file_len));
                 // No sample-to-chunk map: samples can't be placed against the chunk
                 // offsets (they would pack from byte 0). Drop the track rather than
                 // emit header bytes as frame data — a valid stbl always has stsc.
@@ -225,6 +257,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
                     samples = n,
                     "mp4: stsc places fewer samples than stsz declares, dropping track"
                 );
+                damage.hit(declared_bytes(stbl, file_len));
                 continue;
             }
             // ISO 11172-3 layer field: `Mp3` from the esds OTI covers Layers I-III.
@@ -246,6 +279,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
                     samples = n,
                     "mp4: stts does not cover every sample, dropping track"
                 );
+                damage.hit(declared_bytes(stbl, file_len));
                 // Mirrors the stco/stsc guards above: drop rather than emit
                 // degenerate all-zero timing for the unmapped tail.
                 continue;
@@ -310,7 +344,8 @@ impl<R: Read + Seek> Mp4Reader<R> {
             track_idx += 1;
         }
 
-        if title.streams.is_empty() {
+        // A file with nothing but unknown codecs is not one this reader can read.
+        if !title.streams.iter().any(is_known) {
             return Err(crate::error::Error::Mp4Invalid.into());
         }
         title.codec_privates = codec_privates;
@@ -325,8 +360,48 @@ impl<R: Read + Seek> Mp4Reader<R> {
             title,
             samples,
             cursor: 0,
+            damage,
         })
     }
+}
+
+fn is_known(s: &DiscStream) -> bool {
+    let codec = match s {
+        DiscStream::Video(v) => v.codec,
+        DiscStream::Audio(a) => a.codec,
+        DiscStream::Subtitle(s) => s.codec,
+    };
+    !matches!(codec, Codec::Unknown(_))
+}
+
+// Whether a `trak`'s first sample entry is one this reader maps.
+fn mapped_entry(trak: &[u8]) -> bool {
+    find_box(trak, b"mdia")
+        .and_then(|b| find_box(b, b"minf"))
+        .and_then(|b| find_box(b, b"stbl"))
+        .and_then(|b| find_box(b, b"stsd"))
+        .is_some_and(|b| parse_stsd(b).is_some())
+}
+
+// Bytes a track's size table states, never more than the file holds.
+fn declared_bytes(stbl: &[u8], file_len: u64) -> u64 {
+    let sum = |sizes: Vec<u32>| sizes.into_iter().map(u64::from).sum::<u64>();
+    let total = match (find_box(stbl, b"stsz"), find_box(stbl, b"stz2")) {
+        (Some(b), _) if b.len() >= 12 => {
+            let count = be32(b, 8);
+            match be32(b, 4) {
+                0 => b[12..]
+                    .chunks_exact(4)
+                    .take(count as usize)
+                    .map(|c| u64::from(be32(c, 0)))
+                    .sum(),
+                size => u64::from(size).saturating_mul(u64::from(count)),
+            }
+        }
+        (None, Some(b)) => sum(parse_stz2(b, MAX_SAMPLE_COUNT)),
+        _ => 0,
+    };
+    total.min(file_len)
 }
 
 impl<R: Read + Seek + Send> PesSource for Mp4Reader<R> {
@@ -359,6 +434,14 @@ impl<R: Read + Seek + Send> PesSource for Mp4Reader<R> {
 
     fn info(&self) -> &DiscTitle {
         &self.title
+    }
+
+    fn errors(&self) -> u64 {
+        self.damage.errors
+    }
+
+    fn lost_bytes(&self) -> u64 {
+        self.damage.bytes
     }
 
     fn codec_private(&self, track: usize) -> Option<Vec<u8>> {
@@ -684,6 +767,23 @@ struct StsdInfo {
     dts_max_rate: Option<u32>,
     /// `Some(dtsh|dtsl)` for a DTS entry; `None` otherwise.
     dts_hd: Option<bool>,
+}
+
+impl StsdInfo {
+    // A sample entry this reader does not map: the track is still listed.
+    fn unknown() -> Self {
+        Self {
+            codec: Codec::Unknown(0),
+            height: 0,
+            config: None,
+            cicp: None,
+            dolby_vision: false,
+            channels: 0,
+            sample_rate: 0,
+            dts_max_rate: None,
+            dts_hd: None,
+        }
+    }
 }
 
 /// stsd → codec + dimensions + codec_private + channel count (first entry).
