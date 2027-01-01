@@ -721,8 +721,9 @@ fn scope_layout(ev: &KeyEvidence) -> (Option<&super::fmts::Layout>, Vec<(u32, u3
 /// is trusted as declared: the main title's samples ask the sources once, and the key that
 /// opens them keys every piece in scope. No per-piece probing (32 reads a piece: minutes of
 /// seeks on a many-clip disc). FMTS segment units are never samples; the segments are keyed
-/// by their forensic set. `None` (no ciphertext found, none in scope, or no key opens it) falls
-/// back to the probed path, which decides clear content and refusals.
+/// by their forensic set.
+/// `None` (no ciphertext found, too little to ask with, or held keys that do not open it)
+/// falls back to the probed path. Sources asked, no key held, ciphertext in scope: refused here.
 fn resolve_one_unit(
     ev: &KeyEvidence,
     sampler: &mut Sampler,
