@@ -203,9 +203,7 @@ fn program_info_multiple_streams_advance_correctly() {
     assert_eq!(clip.streams[2].language, "jpn");
 }
 
-// Best-effort: a stream whose sci_len runs past the section end
-// (`sci_end > data.len()`) returns streams collected so far (none
-// here), never panics — source returns `out` early on overflow.
+// A stream whose sci_len runs past the section end is a damaged file, never a panic.
 #[test]
 fn program_info_truncated_sci_no_panic() {
     // One stream claiming sci_len = 200 but with no body.
@@ -222,14 +220,13 @@ fn program_info_truncated_sci_no_panic() {
     pi.extend_from_slice(&(body.len() as u32).to_be_bytes());
     pi.extend_from_slice(&body);
     let data = build_clpi_with_proginfo(100, &pi, None);
-    let clip = parse(&data).expect("should not panic");
-    assert!(clip.streams.is_empty());
+    assert!(parse(&data).is_err());
 }
 
-/// parse_program_info rejects sci_len == 0 (`sci_len < 1` → return).
+/// parse_program_info rejects sci_len == 0.
 /// A zero-length stream_coding_info is unusable.
 #[test]
-fn program_info_zero_sci_len_yields_no_stream() {
+fn program_info_zero_sci_len_errs() {
     let mut body = Vec::new();
     body.push(0);
     body.push(1);
@@ -243,8 +240,7 @@ fn program_info_zero_sci_len_yields_no_stream() {
     pi.extend_from_slice(&(body.len() as u32).to_be_bytes());
     pi.extend_from_slice(&body);
     let data = build_clpi_with_proginfo(100, &pi, None);
-    let clip = parse(&data).expect("should parse");
-    assert!(clip.streams.is_empty());
+    assert!(parse(&data).is_err());
 }
 
 // Section-offset gates in `parse`: prog_info_start == 0 means "no ProgramInfo section" —
@@ -312,35 +308,35 @@ fn program_info_sci_len_one_yields_bare_stream() {
 /// num_programs(1)) there is nothing to read; the length guard must fire
 /// before `data[5]`.
 #[test]
-fn program_info_below_header_size_is_empty() {
+fn program_info_below_header_size_is_unreadable() {
     for len in 0..6usize {
-        assert!(parse_program_info(&vec![0u8; len]).is_empty(), "len={len}");
+        assert!(parse_program_info(&vec![0u8; len]).is_none(), "len={len}");
     }
 }
 
 /// A declared program whose 8-byte header runs past the section end must
 /// stop before reading num_streams at `data[pos + 6]`.
 #[test]
-fn program_info_truncated_program_header_is_empty() {
+fn program_info_truncated_program_header_is_unreadable() {
     // length(4) + reserved(1) + num_programs=1 (1) + only 4 of the 8
     // program-header bytes.
     let mut data = vec![0u8; 6];
     data[5] = 1;
     data.extend_from_slice(&[0u8; 4]);
-    assert!(parse_program_info(&data).is_empty());
+    assert!(parse_program_info(&data).is_none());
 }
 
 /// A declared stream whose 3-byte header (pid(2)+sci_len(1)) runs past
 /// the section end must stop before reading the PID.
 #[test]
-fn program_info_truncated_stream_header_is_empty() {
+fn program_info_truncated_stream_header_is_unreadable() {
     let mut data = vec![0u8; 6];
     data[5] = 1; // num_programs
     data.extend_from_slice(&[0u8; 8]); // program header
     data[6 + 6] = 1; // num_streams = 1
     data.extend_from_slice(&[0u8; 2]); // only 2 of the 3 stream bytes
     assert_eq!(data.len(), 16);
-    assert!(parse_program_info(&data).is_empty());
+    assert!(parse_program_info(&data).is_none());
 }
 
 /// TextST (0x92): coding_type + character_code + 3-byte language, so the
