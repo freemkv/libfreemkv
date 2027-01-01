@@ -315,6 +315,10 @@ fn memoise(
 // title can have thousands of each.
 type ProbeWork = Vec<(crate::disc::Extent, Rc<[u16]>)>;
 
+// PIDs the lists of one plan may hold of their own (2 MB); past it an extent is read for
+// every track.
+const MAX_OWN_PIDS: usize = 1 << 20;
+
 // Split a title's evidence into what the cache already knows, merged into `evidence`, and the
 // tracks each extent must still be read for. `wanted` is the coverage a run would give an
 // extent of that many sectors. `None` once stopped: the list may have millions of entries.
@@ -330,6 +334,8 @@ fn plan_probe(
     let mut todo: ProbeWork = Vec::new();
     let mut fresh: Vec<u16> = Vec::new();
     let mut reread: HashSet<u16> = HashSet::new();
+    let all: Rc<[u16]> = Rc::from(pg_pids);
+    let mut own = 0usize;
     for ext in extents {
         if halt.is_some_and(|h| h.is_cancelled()) {
             return None;
@@ -357,6 +363,21 @@ fn plan_probe(
             fresh.extend_from_slice(pg_pids);
         }
         let least = pg_pids.iter().map(|&p| cover(p)).min().unwrap_or(0);
+        // The list is chosen before the merge: past the cap it names every track.
+        let pids = if fresh.is_empty() {
+            None
+        } else if fresh.len() == pg_pids.len() {
+            Some(Rc::clone(&all))
+        } else if let Some((_, last)) = todo.last().filter(|(_, last)| **last == fresh[..]) {
+            Some(Rc::clone(last))
+        } else if own + fresh.len() <= MAX_OWN_PIDS {
+            own += fresh.len();
+            Some(Rc::from(&fresh[..]))
+        } else {
+            fresh.clear();
+            fresh.extend_from_slice(pg_pids);
+            Some(Rc::clone(&all))
+        };
         reread.clear();
         reread.extend(fresh.iter().copied());
         for &pid in pg_pids {
@@ -372,14 +393,9 @@ fn plan_probe(
                 hit.evidence
             });
         }
-        if fresh.is_empty() {
-            continue;
+        if let Some(pids) = pids {
+            todo.push((*ext, pids));
         }
-        let pids = match todo.last() {
-            Some((_, last)) if **last == fresh[..] => Rc::clone(last),
-            _ => Rc::from(&fresh[..]),
-        };
-        todo.push((*ext, pids));
     }
     Some(todo)
 }
