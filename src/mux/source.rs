@@ -128,7 +128,7 @@ pub fn open_source(url: &str, mut probe: ScanOptions, ctx: &Ctx) -> Result<Sourc
             }
         }
         StreamUrl::Dir { path } => {
-            super::resolve::validate_path(&path, "dir")?;
+            super::resolve::validate_dir_path(&path, "dir").map_err(Error::from)?;
             let (disc, reader) = probe_image(&path, true, &probe)?;
             Origin::Image {
                 path,

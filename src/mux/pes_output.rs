@@ -10,7 +10,8 @@ use super::fit::{FitReport, keep_fit};
 use super::network::NetworkStream;
 use super::null::NullStream;
 use super::resolve::{
-    IO_BUF_SIZE, OutputFlush, SinkCaps, StreamUrl, validate_file_path, validate_network_addr,
+    IO_BUF_SIZE, OutputFlush, SinkCaps, StreamUrl, validate_dir_path, validate_file_path,
+    validate_network_addr,
 };
 use super::stdio::StdioStream;
 use super::videomap::SourceInfo;
@@ -229,11 +230,11 @@ impl<'u> PesOutput<'u> {
             // The CLI's full `--demux/--naming/--delay/--container/--chapters` flags are not
             // here: this is the default option set, its base seeded from the playlist name.
             PesOutput::Demux(dir) => {
-                validate_file_path(dir, "demux")?;
+                validate_dir_path(dir, "demux")?;
                 unfiled(demux_sink_output(dir, title, DemuxOptions::default()))
             }
             PesOutput::Tracks { dir, kind, scheme } => {
-                validate_file_path(dir, scheme)?;
+                validate_dir_path(dir, scheme)?;
                 let opts = DemuxOptions {
                     kind_filter: Some(kind),
                     export_chapters: false,

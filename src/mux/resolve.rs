@@ -271,6 +271,17 @@ pub(crate) fn validate_file_path(path: &Path, scheme: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Validate that a folder path is non-empty. Unlike a file, `.`, `..` and `/` name one.
+pub(crate) fn validate_dir_path(path: &Path, scheme: &str) -> io::Result<()> {
+    if path.as_os_str().is_empty() {
+        return Err(crate::error::Error::StreamUrlMissingPath {
+            scheme: scheme.to_string(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
 /// Validate that a network address has host:port format.
 pub(crate) fn validate_network_addr(addr: &str) -> io::Result<()> {
     if addr.is_empty() {
