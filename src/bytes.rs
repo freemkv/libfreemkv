@@ -29,6 +29,11 @@ pub(crate) fn be64(b: &[u8], o: usize) -> u64 {
 }
 
 #[inline]
+pub(crate) fn le16(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes(take(b, o))
+}
+
+#[inline]
 pub(crate) fn le32(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes(take(b, o))
 }

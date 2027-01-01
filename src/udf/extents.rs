@@ -1,9 +1,8 @@
 //! Allocation extents: the metadata block map, and reading the extent list a File Entry
 //! records, continuation blocks included.
 
-use super::directory::{MAX_AD_BLOCKS, info_length};
 use super::{UdfFs, read_sector};
-use crate::bytes::le32;
+use crate::bytes::{le16, le32, le64};
 use crate::consts::SECTOR_BYTES;
 use crate::error::{Error, Result};
 use crate::sector::SectorSource;
@@ -81,6 +80,139 @@ pub(crate) struct AbsExtent {
     pub recorded: bool,
 }
 
+// Blocks of allocation descriptors followed for one file or folder.
+const MAX_AD_BLOCKS: usize = 256;
+
+// The sector of a File Entry (tag 261) or an Extended File Entry (266: UDF 2.50, used by BD-ROM),
+// whatever it turned out to hold.
+pub(super) struct FileEntry {
+    pub(super) abs: u32,
+    pub(super) icb: [u8; SECTOR_BYTES],
+}
+
+impl FileEntry {
+    pub(super) fn read(reader: &mut dyn SectorSource, abs: u32) -> Result<Self> {
+        let mut icb = [0u8; SECTOR_BYTES];
+        read_sector(reader, abs, &mut icb)?;
+        Ok(Self { abs, icb })
+    }
+
+    pub(super) fn tag(&self) -> u16 {
+        le16(&self.icb, 0)
+    }
+
+    pub(super) fn is_entry(&self) -> bool {
+        matches!(self.tag(), 261 | 266)
+    }
+
+    // ECMA-167 4/14.6.8 ICB Tag flags: Uint16 at offset 34, low 3 bits pick 0=short_ad,
+    // 1=long_ad, 2=extended_ad, 3=EMBEDDED (the file's or folder's bytes in the entry itself).
+    pub(super) fn embeds(&self) -> bool {
+        self.icb[34] & 0x07 == 3
+    }
+
+    // The information length (ECMA-167 4/14.9, 4/14.17).
+    pub(super) fn info_length(&self) -> u64 {
+        le64(&self.icb, 56)
+    }
+
+    // Where the allocation-descriptor field starts and its length, as stated: L_EA and L_AD are
+    // at 208 and 212 (4/14.17, tag 266) or at 168 and 172 (4/14.9), the field L_EA past them.
+    pub(super) fn ads(&self) -> (usize, usize) {
+        let at = if self.tag() == 266 { 208 } else { 168 };
+        let word = |o: usize| le32(&self.icb, o) as usize;
+        ((at + 8usize).saturating_add(word(at)), word(at + 4))
+    }
+
+    // That field's bytes. `Err` when this is no File Entry, or the field overruns the sector.
+    pub(super) fn field(&self) -> Result<&[u8]> {
+        let (at, len) = self.ads();
+        let held = at.checked_add(len).and_then(|end| self.icb.get(at..end));
+        (held.filter(|_| self.is_entry())).ok_or(Error::unread(self.abs))
+    }
+
+    // The list of extents the field starts. `seen` must come in empty: it is the loop guard, and
+    // gets every continuation block read.
+    pub(super) fn chain<'a>(&self, seen: &'a mut Vec<u32>) -> AdChain<'a> {
+        let (at, left) = self.ads();
+        let size = match self.icb[34] & 0x07 {
+            1 => 16, // Long AD
+            2 => 20, // Extended AD
+            // Short AD. Anything else is reserved by 4/14.6.8; fall back to the
+            // historical 8-byte stride rather than fail the whole title.
+            _ => 8,
+        };
+        AdChain {
+            block: self.icb,
+            at,
+            left,
+            size,
+            blocks: 1,
+            seen,
+            overran: false,
+        }
+    }
+}
+
+// The allocation descriptors of one file or folder, one at a time: the one walk over them.
+pub(super) struct AdChain<'a> {
+    block: [u8; SECTOR_BYTES],
+    // The next descriptor in `block`, the bytes the list has left from there, and one's size.
+    pub(super) at: usize,
+    pub(super) left: usize,
+    pub(super) size: usize,
+    blocks: usize,
+    seen: &'a mut Vec<u32>,
+    // At the end: the list ran past its block without a terminator.
+    pub(super) overran: bool,
+}
+
+impl AdChain<'_> {
+    // The next extent, `None` at the end of the list. A type-3 descriptor ("next extent of
+    // allocation descriptors") points at a block with the rest of them, never at data:
+    // `continues` turns it into a sector, or refuses it, before it is read.
+    pub(super) fn next_extent(
+        &mut self,
+        reader: &mut dyn SectorSource,
+        mut continues: impl FnMut(u32) -> Result<u32>,
+    ) -> Result<Option<IcbExtent>> {
+        loop {
+            let (off, held) = (self.at, self.left);
+            let room = self.block.len().saturating_sub(off);
+            if held.min(room) < self.size {
+                self.overran = held > room;
+                return Ok(None);
+            }
+            (self.at, self.left) = (off + self.size, held - self.size);
+            let raw = le32(&self.block, off);
+            let (kind, len) = (raw >> 30, raw & 0x3FFF_FFFF);
+            // Any AD whose 30-bit length is 0 ends the list (ECMA-167 4/12), whatever
+            // its type; continuation blocks' trailing zero padding stops here too.
+            if len == 0 {
+                self.overran = kind == 3 && held > room;
+                return Ok(None);
+            }
+            // Short and Long ADs carry the extent LBA at off+4. Extended ADs (20 bytes) place
+            // their extent_location lb_addr after three length fields, at off+12.
+            let lba = le32(&self.block, off + if self.size == 20 { 12 } else { 4 });
+            // Types 1/2 (ECMA-167 4/14.14.1.1) are sparse holes: no on-disc data, but the extent
+            // occupies `len` bytes of file space, so it is KEPT, as not recorded.
+            if kind != 3 {
+                let recorded = kind == 0;
+                return Ok(Some(IcbExtent { lba, len, recorded }));
+            }
+            let abs = continues(lba)?;
+            (self.at, self.left) = read_aed(reader, abs, &mut self.block, self.seen)?;
+            // Ending here instead would leave only PART of the file, which is worse than
+            // failing: see the error's own documentation.
+            self.blocks += 1;
+            if self.blocks > MAX_AD_BLOCKS {
+                return Err(Error::UdfAdChainTooLong);
+            }
+        }
+    }
+}
+
 impl UdfFs {
     // Returns the file's first RECORDED extent (not extents.first(), which may be an unrecorded
     // type-1 hole).
@@ -105,22 +237,12 @@ impl UdfFs {
         reader: &mut dyn SectorSource,
         meta_lba: u32,
     ) -> Result<Option<Vec<u8>>> {
-        let icb_abs = self.meta_to_abs(meta_lba)?;
-        let mut icb = [0u8; SECTOR_BYTES];
-        read_sector(reader, icb_abs, &mut icb)?;
-        let tag = u16::from_le_bytes([icb[0], icb[1]]);
-        if !matches!(tag, 261 | 266) {
-            return Ok(None);
-        }
-        // ICB Tag flags: u16 at absolute offset 34, low 3 bits select the AD
-        // type. 3 == data embedded inline in the ICB.
-        let icb_flags = u16::from_le_bytes([icb[34], icb[35]]);
-        if (icb_flags & 0x07) != 3 {
+        let entry = FileEntry::read(reader, self.meta_to_abs(meta_lba)?)?;
+        if !entry.is_entry() || !entry.embeds() {
             return Ok(None);
         }
         // For an embedded file the allocation-descriptor field holds the data itself.
-        let (at, len) = ad_field(&icb, tag).ok_or(Error::unread(icb_abs))?;
-        Ok(Some(icb[at..at + len].to_vec()))
+        Ok(Some(entry.field()?.to_vec()))
     }
 
     // Read ALL allocation extents for a file from its ICB, in file order,
@@ -142,126 +264,24 @@ impl UdfFs {
         meta_lba: u32,
         seen_aeds: &mut Vec<u32>,
     ) -> Result<Vec<IcbExtent>> {
-        let icb_abs = self.meta_to_abs(meta_lba)?;
-        let mut icb = [0u8; SECTOR_BYTES];
-        read_sector(reader, icb_abs, &mut icb)?;
-
-        let tag = u16::from_le_bytes([icb[0], icb[1]]);
-
-        // Extended File Entry (UDF 2.50, used by BD-ROM) or standard File Entry.
-        let bad_entry = || Error::unread(icb_abs);
-        if !matches!(tag, 261 | 266) {
-            return Err(bad_entry());
-        }
-        let (ad_offset, l_ad) = ad_field(&icb, tag).ok_or_else(bad_entry)?;
-
-        // AD type lives in ICB Tag flags (low 3 bits) at offset 34: 0=Short(8B),
-        // 1=Long(16B), 2=Extended(20B), 3=embedded. Must be honoured — a hardcoded
-        // 8-byte stride on Long-AD files reads impl_use garbage, truncating BD-ROM titles.
-        let icb_flags = u16::from_le_bytes([icb[34], icb[35]]);
-        let ad_type = (icb_flags & 0x07) as usize;
-        // Type 3 is EMBEDDED data (field holds file content, not ADs); misreading it as
-        // (length, LBA) pairs manufactures bogus extents a rip emits as stream data at
-        // rc=0, so this must ERROR. Only tiny files use it (2 KiB cap, e.g. AACS keys).
-        if ad_type == 3 {
+        let entry = FileEntry::read(reader, self.meta_to_abs(meta_lba)?)?;
+        let field = entry.field()?;
+        // EMBEDDED data is file content, not ADs; misreading it as (length, LBA) pairs
+        // manufactures bogus extents a rip emits as stream data at rc=0, so this must ERROR.
+        // Only tiny files use it (2 KiB cap, e.g. AACS keys).
+        if entry.embeds() {
             // ...except a zero-length file, legally encodable as embedded-with-nothing:
-            // no extents and no content, so return the empty list rather than error,
-            // matching what a zero-length file already produces today.
-            if l_ad == 0 {
-                return Ok(Vec::new());
-            }
-            return Err(Error::UdfEmbeddedData);
+            // no extents and no content, so the empty list.
+            return match field {
+                [] => Ok(Vec::new()),
+                _ => Err(Error::UdfEmbeddedData),
+            };
         }
-        let ad_size: usize = match ad_type {
-            0 => 8,  // Short AD
-            1 => 16, // Long AD
-            2 => 20, // Extended AD
-            // Anything else is reserved by 4/14.6.8; fall back to the
-            // historical 8-byte stride rather than fail the whole title.
-            _ => 8,
-        };
-
+        let mut chain = entry.chain(seen_aeds);
         let mut extents = Vec::new();
-
-        // Parse the first allocation-descriptor list from the ICB. A type-3 descriptor
-        // ("next extent of allocation descriptors") points at a continuation block in
-        // the metadata partition; follow the chain, bounding hops to avoid looping.
-        let mut block = icb;
-        let mut ad_start = ad_offset;
-        let mut ad_bytes = l_ad;
-        // Set only when a block ends the chain (no continuation pointer). Running out
-        // of hops instead leaves `extents` describing only PART of the file, which is
-        // worse than failing — see the error's own documentation.
-        let mut chain_ended = false;
-
-        for _ in 0..MAX_AD_BLOCKS {
-            let num_descriptors = ad_bytes / ad_size;
-            let mut next_block: Option<u32> = None;
-
-            for i in 0..num_descriptors {
-                let off = ad_start + i * ad_size;
-                if off + ad_size > block.len() {
-                    break;
-                }
-
-                let raw_len = le32(&block, off);
-                let extent_type = raw_len >> 30;
-                let data_len = raw_len & 0x3FFF_FFFF;
-                // Short and Long ADs carry the extent LBA at off+4. Extended
-                // ADs (20 bytes) place their extent_location lb_addr after
-                // three length fields, at off+12.
-                let lba_off = if ad_size == 20 { off + 12 } else { off + 4 };
-                let data_lba = le32(&block, lba_off);
-
-                // Any AD whose 30-bit length is 0 ends the list (ECMA-167 4/12), whatever
-                // its type; continuation blocks' trailing zero padding stops here too.
-                if data_len == 0 {
-                    break;
-                }
-                match extent_type {
-                    0 => extents.push(IcbExtent {
-                        lba: data_lba,
-                        len: data_len,
-                        recorded: true,
-                    }),
-                    // Types 1/2 (ECMA-167 4/14.14.1.1) are sparse holes: no on-disc data,
-                    // but the extent occupies `data_len` bytes of file space, so it must
-                    // be KEPT with `recorded: false` — dropping it silently truncates/corrupts.
-                    1 | 2 => extents.push(IcbExtent {
-                        lba: data_lba,
-                        len: data_len,
-                        recorded: false,
-                    }),
-                    3 => {
-                        // Continuation: the rest of the ADs live in the block
-                        // at data_lba (metadata-partition-relative). Stop
-                        // scanning this block and follow the pointer.
-                        next_block = Some(data_lba);
-                        break;
-                    }
-                    // Unreachable: `extent_type` is 2-bit `raw_len >> 30`, 0-3 all
-                    // handled above; kept as a conservative stop, not a panic. New
-                    // types must be handled here, else this silently truncates (as type 2 once was).
-                    _ => break,
-                }
-            }
-
-            match next_block {
-                Some(cont_lba) => {
-                    let abs = self.meta_to_abs(cont_lba)?;
-                    (ad_start, ad_bytes) = read_aed(reader, abs, &mut block, seen_aeds)?;
-                }
-                None => {
-                    chain_ended = true;
-                    break;
-                }
-            }
+        while let Some(extent) = chain.next_extent(reader, |rel| self.meta_to_abs(rel))? {
+            extents.push(extent);
         }
-
-        if !chain_ended {
-            return Err(Error::UdfAdChainTooLong);
-        }
-
         Ok(extents)
     }
 
@@ -281,12 +301,10 @@ impl UdfFs {
     // The size the File Entry at `meta_lba` states. `Err` for a bad tag, which the listing
     // shows as size 0.
     pub(crate) fn file_size_at(&self, reader: &mut dyn SectorSource, meta_lba: u32) -> Result<u64> {
-        let abs = self.meta_to_abs(meta_lba)?;
-        let mut icb = [0u8; SECTOR_BYTES];
-        read_sector(reader, abs, &mut icb)?;
-        match u16::from_le_bytes([icb[0], icb[1]]) {
-            261 | 266 => Ok(info_length(&icb)),
-            _ => Err(Error::unread(abs)),
+        let entry = FileEntry::read(reader, self.meta_to_abs(meta_lba)?)?;
+        match entry.is_entry() {
+            true => Ok(entry.info_length()),
+            false => Err(Error::unread(entry.abs)),
         }
     }
 
@@ -324,20 +342,10 @@ impl UdfFs {
     }
 }
 
-// Where the allocation-descriptor field of a File Entry (261) or Extended File Entry (266)
-// starts, and its length (ECMA-167 4/14.9, 4/14.17). `None` when it overruns the sector.
-pub(super) fn ad_field(icb: &[u8; SECTOR_BYTES], tag: u16) -> Option<(usize, usize)> {
-    let at = if tag == 266 { 208 } else { 168 };
-    let word = |o: usize| le32(icb, o) as usize;
-    let start = (at + 8usize).checked_add(word(at))?;
-    let len = word(at + 4);
-    (start.checked_add(len)? <= icb.len()).then_some((start, len))
-}
-
 // Load the continuation block a type-3 AD points at: an Allocation Extent Descriptor
 // (ECMA-167 4/14.5, tag 258, L_AD @20, ADs from 24). Returns (ad_start, ad_bytes).
 // A revisited, non-AED or overrunning block is an unfollowable chain (UdfAdChainTooLong).
-pub(super) fn read_aed(
+fn read_aed(
     reader: &mut dyn SectorSource,
     abs: u32,
     block: &mut [u8; SECTOR_BYTES],
@@ -349,7 +357,7 @@ pub(super) fn read_aed(
     seen.push(abs);
     read_sector(reader, abs, block)?;
     let l_ad = le32(block, 20) as usize;
-    if u16::from_le_bytes([block[0], block[1]]) != 258 || l_ad > block.len() - 24 {
+    if le16(block, 0) != 258 || l_ad > block.len() - 24 {
         return Err(Error::UdfAdChainTooLong);
     }
     Ok((24, l_ad))
