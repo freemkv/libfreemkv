@@ -267,9 +267,7 @@ impl Candidate<'_> {
 /// A playlist whose stated duration is sub-minute is never returned (the
 /// `_Start_Angle` decoy).
 fn find_feature_playlist(text: &str) -> Option<&str> {
-    let mut exact: Vec<Candidate> = Vec::new();
-    let mut feature_like: Vec<Candidate> = Vec::new();
-    let mut all: Vec<Candidate> = Vec::new();
+    let (mut exact, mut feature_like, mut all) = (None, None, None);
     let mut from = 0;
 
     while let Some((start, end)) = xml::find_element(text, "playlist", from) {
@@ -285,26 +283,24 @@ fn find_feature_playlist(text: &str) -> Option<&str> {
         let cand = Candidate { element, aud, dur };
 
         match xml::attr(element, "name") {
-            Some(name) if name.eq_ignore_ascii_case("Feature") => exact.push(cand),
-            Some(name) if names_feature(&name) => feature_like.push(cand),
+            // Tier 1: exact name="Feature": longest duration, then most audio, then first. A
+            // zero-audio exact feature is still valid (its id feeds the hint).
+            Some(name) if name.eq_ignore_ascii_case("Feature") => {
+                exact = better(exact, cand, Key::Duration, false);
+            }
+            // Tier 2: "feature"-word names (Sony `_Feature`, `Feature_A`, `Feature_B`) —
+            // longest duration, else most audio. Unlike the exact tier, a fuzzy name needs
+            // audio: a zero-audio `_Feature` is weaker evidence than tier 3's audio count.
+            Some(name) if names_feature(&name) => {
+                feature_like = better(feature_like, cand, Key::Duration, true);
+            }
             _ => {}
         }
-        all.push(cand);
+        // Tier 3: most audio across all playlists, longest duration as the tiebreak.
+        all = better(all, cand, Key::Audio, true);
     }
 
-    // Tier 1: exact name="Feature": longest duration, then most audio, then first. A
-    // zero-audio exact feature is still valid (its id feeds the hint).
-    if let Some(el) = pick(&exact, Key::Duration, false) {
-        return Some(el);
-    }
-    // Tier 2: "feature"-word names (Sony `_Feature`, `Feature_A`, `Feature_B`) —
-    // longest duration, else most audio. Unlike the exact tier, a fuzzy name needs
-    // audio: a zero-audio `_Feature` is weaker evidence than tier 3's audio count.
-    if let Some(el) = pick(&feature_like, Key::Duration, true) {
-        return Some(el);
-    }
-    // Tier 3: most audio across all playlists, longest duration as the tiebreak.
-    pick(&all, Key::Audio, true)
+    exact.or(feature_like).or(all).map(|c| c.element)
 }
 
 // Which signal dominates candidate ranking: duration (tiers 1-2) or audio-slot
@@ -315,27 +311,25 @@ enum Key {
     Audio,
 }
 
-// Choose the best candidate under `key`: skip sub-minute decoys; first-wins on a
-// full tie (strict `>`). When `require_audio`, a candidate needs at least one
-// audio slot to be eligible. `None` duration sorts below any stated duration.
-fn pick<'a>(cands: &[Candidate<'a>], key: Key, require_audio: bool) -> Option<&'a str> {
+// `best`, or `c` when it ranks higher under `key` (a full tie keeps the first). A sub-minute
+// decoy never ranks; with `require_audio`, nor does a candidate without an audio slot. `None`
+// duration sorts below any stated duration.
+fn better<'a>(
+    best: Option<Candidate<'a>>,
+    c: Candidate<'a>,
+    key: Key,
+    require_audio: bool,
+) -> Option<Candidate<'a>> {
     let rank = |c: &Candidate| match key {
         Key::Duration => (c.dur, c.aud as u64),
         Key::Audio => (Some(c.aud as u64), c.dur.unwrap_or(0)),
     };
-    let mut best: Option<&Candidate<'a>> = None;
-    for c in cands {
-        if c.is_sub_minute() {
-            continue;
-        }
-        if require_audio && c.aud == 0 {
-            continue;
-        }
-        if best.is_none_or(|b| rank(c) > rank(b)) {
-            best = Some(c);
-        }
+    let eligible = !c.is_sub_minute() && !(require_audio && c.aud == 0);
+    if eligible && best.as_ref().is_none_or(|b| rank(&c) > rank(b)) {
+        Some(c)
+    } else {
+        best
     }
-    best.map(|c| c.element)
 }
 
 #[cfg(test)]
