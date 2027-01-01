@@ -3478,6 +3478,7 @@ fn a_cut_stsc_is_counted() {
     let rd = open_with_stsc_count(&[10; 3], &[0, 20], 2);
     assert_eq!(rd.errors(), 1);
     assert_eq!(rd.samples.len(), 3);
+    assert_eq!(rd.lost_bytes(), 0);
     assert_eq!(open_with_stsc_count(&[10; 3], &[0, 20], 1).errors(), 0);
 }
 
@@ -3487,6 +3488,7 @@ fn a_cut_stsc_leaves_out_samples_of_unknown_place() {
     let rd = open_with_stsc_count(&[10; 7], &[0, 20, 40, 50, 60], 2);
     assert_eq!(rd.errors(), 1);
     assert_eq!(rd.samples.len(), 2);
+    assert_eq!(rd.lost_bytes(), 50);
 }
 
 #[test]

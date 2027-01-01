@@ -1844,3 +1844,13 @@ fn picture_times_far_apart_do_not_overflow_the_repair() {
     let mut samples = [far, 0, 20_000_000_000, 0].map(sample_at);
     repair_far_pictures(&mut samples);
 }
+
+// Steps of half the usual length are another rate, not pulldown.
+#[test]
+fn a_damaged_picture_after_a_part_at_double_rate_takes_its_own_slot() {
+    let at = |n: i64| 20_000_000 * n.min(60) + 40_000_000 * (n - 60).max(0);
+    let mut samples: Vec<Sample> = (0..160).map(|n| sample_at(at(n))).collect();
+    samples[120].pts_ns += 3_600_000_000_000;
+    repair_far_pictures(&mut samples);
+    assert_eq!(samples[120].pts_ns, at(120));
+}
