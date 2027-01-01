@@ -190,6 +190,7 @@ fn charge_read(n: u64) -> bool {
     });
     charged.unwrap_or(true)
 }
+
 // How many archives `open_zip` has parsed on this thread.
 #[cfg(test)]
 thread_local! {
@@ -699,6 +700,7 @@ impl<'a> ExtentReader<'a> {
         let (first, end) = ((from - base) / 2048, (to - base).div_ceil(2048));
         self.load(lba, base, len, first, end)
     }
+
     // Load a chunk holding `self.pos`: ending at it when reading backwards, else
     // starting at it. Only the extent's own bytes are exposed.
     fn fill(&mut self, backward: bool) -> std::io::Result<()> {
@@ -724,6 +726,7 @@ impl<'a> ExtentReader<'a> {
         self.rough = Some((u64::from(lba) + first, u64::from(lba) + end));
         self.load_one(lba, base, len, sec)
     }
+
     // The one sector `sec` of the extent at `lba`, beside a chunk that failed.
     fn load_one(&mut self, lba: u32, base: u64, len: u64, sec: u64) -> std::io::Result<()> {
         let at = u64::from(lba) + sec;
@@ -882,6 +885,7 @@ pub fn any_jar_has_prefix(reader: &mut dyn SectorSource, udf: &UdfFs, prefix: &s
     }
     false
 }
+
 /// Iterate every `.class` entry, parse it with [`class_reader`](super::class_reader)
 /// and call `f` until it returns `Some`. Entries that fail to read or parse are
 /// skipped. Every inflated byte is charged to `budget`; the walk stops once it is
