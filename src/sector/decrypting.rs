@@ -3,8 +3,9 @@
 //!
 //! The cipher code lives in [`crate::aacs`] and [`crate::css`]. After each read an AACS source
 //! decrypts through its key map (per unit, or per pack on HD DVD; inside an armed prefetch
-//! buffer the unit decrypt is deferred), a DVD through its title keys, and any other source
-//! through [`crate::decrypt::decrypt_sectors`] (a no-op for [`DecryptKeys::None`]).
+//! buffer the unit decrypt is deferred). A DVD goes through its title keys, or its one key,
+//! which also blanks and counts the packs that key does not open. Any other source goes through
+//! [`crate::decrypt::decrypt_sectors`] (a no-op for [`DecryptKeys::None`]).
 //!
 //! Composition: `Drive` → `DecryptingSectorSource` → caller sees
 //! plaintext; `DecryptKeys::None` discs pass through unconditionally.
@@ -83,6 +84,12 @@ pub struct DecryptingSectorSource<S: SectorSource> {
     watch_aacs: bool,
     /// Ciphertext packs in a row, over reads, with no pack between them that reads as plain.
     aacs_run: usize,
+    /// The sector after the last such read, and whether its last NV_PCK names a key.
+    aacs_nav: Option<(u32, bool)>,
+    /// A pack marked scrambled read as plain in it: the marks of this title are stale.
+    aacs_stray: bool,
+    /// Packs nothing can judge were passed on, and the log said so.
+    aacs_told: bool,
     /// The crack's verdict was scrambled-but-uncrackable: every read refuses (E7023, or E7022
     /// for an HD DVD's file).
     refused: bool,
@@ -282,6 +289,9 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
             css_halt: None,
             watch_aacs: false,
             aacs_run: 0,
+            aacs_nav: None,
+            aacs_stray: false,
+            aacs_told: false,
             refused: false,
             loose_hd: false,
             hd_extents: Arc::from(Vec::new()),
@@ -1040,19 +1050,37 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
             }
         }
         if self.watch_aacs {
-            use crate::aacs::hddvd::{PackKind, classify, payload_check};
+            use crate::aacs::hddvd::{PackKind, classify, is_hole, payload_check};
             const SECTOR: usize = crate::consts::SECTOR_BYTES;
             let (mut tested, mut plain, mut cipher) = (0usize, false, Vec::new());
+            // Marked packs no check applies to, and whether the NV_PCK before them names a key.
+            let mut unjudged: Vec<(usize, bool)> = Vec::new();
+            let mut keyed = self.aacs_nav.is_some_and(|(next, k)| next == lba && k);
             for (i, p) in buf.chunks(SECTOR).enumerate() {
+                let kind = classify(p);
+                match kind {
+                    PackKind::Nav(cpi) => {
+                        keyed = cpi.is_some_and(|c| matches!(c.key_vf(), 0b01 | 0b10));
+                    }
+                    // It may have been an NV_PCK.
+                    _ if is_hole(p) => keyed = false,
+                    _ => {}
+                }
                 let Some(clear) = payload_check(p) else {
+                    if kind == PackKind::Scrambled {
+                        unjudged.push((i, keyed));
+                    }
                     continue;
                 };
                 tested += 1;
-                match classify(p) {
+                match kind {
                     PackKind::Scrambled if !clear => cipher.push(i),
                     // Never encrypted, or encrypted without a flag: no word on the packs around it.
                     PackKind::Nav(_) | PackKind::Highlight => {}
-                    _ => plain = true,
+                    _ => {
+                        plain = true;
+                        self.aacs_stray |= kind == PackKind::Scrambled;
+                    }
                 }
             }
             self.aacs_run = match plain {
@@ -1066,12 +1094,27 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
                     disc_hash: String::new(),
                 });
             }
-            for &i in &cipher {
+            let sectors = (buf.len() / SECTOR) as u32;
+            self.aacs_nav = Some((lba.saturating_add(sectors), keyed));
+            // Among ciphertext a marked pack nothing judges is lost too; where a mark was stale
+            // it may be plain.
+            let among = self.aacs_run > 0 && !self.aacs_stray;
+            let (lost, passed) = match among {
+                true => (unjudged.len(), 0),
+                false => (0, unjudged.len()),
+            };
+            let sealed = unjudged.iter().filter(|u| among && u.1).map(|u| u.0);
+            for i in cipher.iter().copied().chain(sealed) {
                 buf[i * SECTOR..(i + 1) * SECTOR].fill(0);
             }
             if !cipher.is_empty() {
-                tracing::warn!(target: "freemkv::decrypt", lba, packs = cipher.len(), "packs marked scrambled fail their check and there is no key: blanked and counted");
-                self.count_blanked(lba, cipher.len() as u64);
+                tracing::warn!(target: "freemkv::decrypt", lba, packs = cipher.len(), unjudged = lost, "packs marked scrambled fail their check and there is no key: blanked and counted");
+            } else if (lost > 0 || passed > 0) && !self.aacs_told {
+                self.aacs_told = true;
+                tracing::warn!(target: "freemkv::decrypt", lba, lost, passed, "packs marked scrambled that nothing can check, and there is no key: counted as lost beside ciphertext, else passed as they are");
+            }
+            if cipher.len() + lost > 0 {
+                self.count_blanked(lba, (cipher.len() + lost) as u64);
             }
         }
         Ok(())
@@ -1087,7 +1130,8 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
         }
     }
 
-    // Refuse a read whose HD DVD packs are ciphertext.
+    // Watch an HD DVD title read with no key: lone ciphertext packs are blanked and counted, a read
+    // or a run of reads full of them is refused (E7022).
     pub(crate) fn refuse_aacs_packs(&mut self) {
         self.watch_aacs = true;
     }
