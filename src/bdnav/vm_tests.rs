@@ -618,3 +618,23 @@ fn a_called_object_sees_its_callers_playlist() {
     let index = idx(PlaybackObj::Hdmv { id_ref: 0 }, vec![]);
     assert_eq!(resolve(&index, &mobjs, &|id| id >= 800), Some(800));
 }
+
+#[test]
+fn resume_clears_the_saved_registers() {
+    let d = build(&[
+        &[jump_title(1)],
+        &[
+            call_object(2),
+            cmp_psr_eq(36, 0xffff),
+            play_pl(800),
+            play_pl(801),
+        ],
+        &[resume()],
+    ]);
+    let mobjs = mobj::parse(&d).unwrap();
+    let index = idx(
+        PlaybackObj::Hdmv { id_ref: 0 },
+        vec![PlaybackObj::Hdmv { id_ref: 1 }],
+    );
+    assert_eq!(resolve(&index, &mobjs, &|_| true), Some(800));
+}

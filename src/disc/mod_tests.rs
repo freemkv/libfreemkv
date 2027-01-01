@@ -7112,3 +7112,12 @@ fn a_hanging_descriptor_block_of_a_stream_file_does_not_end_the_staging() {
         "{ranges:?}"
     );
 }
+
+#[test]
+fn a_drive_that_dies_at_a_stream_file_s_descriptor_block_ends_the_staging() {
+    use crate::udf::fixture::{AfterFault, FaultyDisc, PART_START, timed_out};
+    let mem = stream_file_with_a_continuation_block();
+    let mut src = FaultyDisc::new(mem, &[PART_START + 900], timed_out, 0).after(AfterFault::Dead);
+    let got = make_test_disc(10_000, "UHD").mkv_staging_ranges(&mut src, &[]);
+    assert!(got.is_err(), "{got:?}");
+}
