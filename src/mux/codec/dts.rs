@@ -57,6 +57,10 @@ pub struct DtsParser {
     /// [`Self::stamp_pts`] usage) so every SURVIVING AU keeps the exact timestamp it
     /// would have had — a drop becomes a silence gap, never a shift.
     tally: super::dropgate::DropTally,
+    /// Bytes came for this track.
+    fed: bool,
+    /// Bytes discarded outside any access unit.
+    unframed: usize,
     /// A core sync has been framed, so extension-only PES are DTS-HD extensions.
     core_seen: bool,
     /// Core-less DTS Express (EXSS only): frames are chained EXSS substreams.
@@ -91,6 +95,8 @@ impl DtsParser {
             last_front_pts: PTS_UNSET,
             next_pts_ns: PTS_UNSET,
             tally: super::dropgate::DropTally::new("dts"),
+            fed: false,
+            unframed: 0,
             core_seen: false,
             exss_only: false,
             exss_timing: None,
@@ -574,6 +580,7 @@ impl CodecParser for DtsParser {
         if pes.data.is_empty() {
             return frames;
         }
+        self.fed = true;
         // A PES with no PTS (rare for audio, but legal) must NOT reset the
         // timeline to 0 — continue from the most recent known base.
         let pts_ns = super::pesbuf::PesFacts::of(pes)
@@ -627,12 +634,14 @@ impl CodecParser for DtsParser {
                 // sync split across PES packets can still be found next time.
                 if self.acc.len() > SYNCWORD_BYTES - 1 {
                     let tail = self.acc.len() - (SYNCWORD_BYTES - 1);
+                    self.unframed += tail;
                     self.drain_front(tail);
                 }
                 break;
             };
             self.core_seen = true;
             if start > 0 {
+                self.unframed += start;
                 self.drain_front(start);
                 // The sync `find_sync` located at offset `start` is now at
                 // offset 0 by construction, so a re-scan would be a redundant
@@ -726,6 +735,14 @@ impl CodecParser for DtsParser {
 
     fn flush(&mut self) -> Vec<Frame> {
         let out = self.flush_tail();
+        // Data came, and never a frame or a fault: say so rather than end silently.
+        if self.fed && self.tally.is_untouched() {
+            let pts = self.continuation_base_ns();
+            self.tally
+                .record_collateral_drop(pts, 0, self.unframed, "no-frame");
+        } else if self.unframed > MAX_AU_BYTES {
+            tracing::warn!(target: "mux", bytes = self.unframed, "dts: data outside any access unit was discarded");
+        }
         if self.core_only > 0 {
             tracing::warn!(target: "mux", "dts: {} access unit(s) kept as lossy core only: extension data damaged", self.core_only);
         }
