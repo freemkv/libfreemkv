@@ -282,10 +282,7 @@ static int conforms_to_any(io_object_t obj, const char *const *classes) {
 
 // The default IOKit port is MACH_PORT_NULL (kIOMainPortDefault), on every macOS: no
 // IOMainPort/IOMasterPort call, so no availability check the Rust link cannot resolve.
-static kern_return_t shim_main_port(mach_port_t *mp) {
-    *mp = MACH_PORT_NULL;
-    return kIOReturnSuccess;
-}
+static mach_port_t shim_main_port(void) { return MACH_PORT_NULL; }
 
 // Visitor result: 0 = continue (svc released), 1 = stop and return svc
 // (retained), 2 = stop (svc released).
@@ -731,12 +728,7 @@ static int shim_open(const char *selector, const volatile uint8_t *cancel, int q
     int is_registry_selector = parse_registry_id_selector(selector, &registry_id);
     char bsd_name[32] = {0};
     io_service_t svc = 0;
-    mach_port_t mp = MACH_PORT_NULL;
-    // On failure IOMainPort leaves `mp` untouched; never use it unchecked.
-    if (shim_main_port(&mp) != kIOReturnSuccess) {
-        pthread_mutex_unlock(&g_handle_lock);
-        return -1;
-    }
+    mach_port_t mp = shim_main_port();
     if (is_registry_selector) {
         svc = find_bdsvc_by_registry_id(mp, registry_id);
         if (svc) {
@@ -1015,8 +1007,7 @@ static int media_result(io_service_t svc) {
 // -1 (IOKit unavailable) or -2 (the selector names no optical drive). No unmount, no claim, no
 // SCSI command.
 int shim_media_present(const char *selector) {
-    mach_port_t mp;
-    if (shim_main_port(&mp) != kIOReturnSuccess) return -1;
+    mach_port_t mp = shim_main_port();
 
     uint64_t registry_id = 0;
     if (parse_registry_id_selector(selector, &registry_id)) {
@@ -1088,9 +1079,9 @@ static int visit_list(io_service_t svc, void *ctx) {
 }
 
 int shim_list_drives(ShimDriveInfo *out, int max_entries, int *incomplete) {
-    mach_port_t mp;
+    mach_port_t mp = shim_main_port();
     if (incomplete) *incomplete = 1;
-    if (max_entries <= 0 || shim_main_port(&mp) != kIOReturnSuccess) return 0;
+    if (max_entries <= 0) return 0;
 
     ListCtx lc = { out, 0, max_entries };
     int failed = 0;
@@ -1102,10 +1093,9 @@ int shim_list_drives(ShimDriveInfo *out, int max_entries, int *incomplete) {
 // The nearest USB device above the drive an `ioreg:` selector names: the drive or its bridge,
 // never the hub it is plugged into. 0 for none; else the caller releases it.
 static io_registry_entry_t usb_device_of(const char *selector) {
-    mach_port_t mp;
+    mach_port_t mp = shim_main_port();
     uint64_t registry_id = 0;
-    if (shim_main_port(&mp) != kIOReturnSuccess
-        || !parse_registry_id_selector(selector, &registry_id)) return 0;
+    if (!parse_registry_id_selector(selector, &registry_id)) return 0;
 
     io_registry_entry_t entry = find_bdsvc_by_registry_id(mp, registry_id);
     while (entry && !IOObjectConformsTo(entry, "IOUSBHostDevice")
