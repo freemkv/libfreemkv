@@ -89,11 +89,11 @@ pub fn crack_key(
 /// Outcome of a CSS crack scan. Without a key never pass scrambled sectors on as plain: refuse
 /// the content, or judge each scrambled sector when it is read.
 ///
-/// - `Cracked` — a scrambled sector yielded a title key.
-/// - `Unencrypted`: none of the (at most 50,000) sectors read was scrambled, stray bits aside:
-///   no proof, keep watching. `ScrambledUncracked`: scrambled or CSS-locked, no key recovered.
-/// - `Unreadable`: the source died, or more sectors failed than were read and none was scrambled.
-/// - `Halted` — cancelled by the halt token or a read returning `Halted`.
+/// - `Unencrypted`: nothing among the (at most 50,000) sectors read shows scrambling. A few marked
+///   packs that read as plain or cannot be judged are stray bits. No proof: keep watching.
+/// - `ScrambledUncracked`: scrambled or CSS-locked, no key recovered. `Cracked`: a key.
+/// - `Unreadable`: the source died, or more failed than was read and none was scrambled.
+/// - `Halted`: cancelled by the halt token or a read returning `Halted`.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum CrackOutcome {
@@ -334,10 +334,9 @@ pub(crate) fn crack_key_scan(
     let mut tried = 0u32;
     let mut buf = vec![0u8; batch as usize * 2048];
     let mut hb = crate::progress::Heartbeat::new("css_crack");
-    // Track whether ANY scrambled sector was observed: if the budget is
-    // exhausted with scrambled data seen but no key recovered, that's a HARD
-    // failure, not "unencrypted". See `CrackOutcome::ScrambledUncracked`.
-    let mut saw_scrambled = false;
+    // What the marked packs that yield no key are: scramble evidence with the budget
+    // exhausted is a HARD failure, not "unencrypted". See `CrackOutcome::ScrambledUncracked`.
+    let mut marks = verify::Marks::default();
     // Sense `05/6F/03` is positive proof of CSS encryption. Consecutive locked
     // reads mean the (global) bus-auth gate is shut, so the scan early-bails;
     // this resets on any readable batch, so an open-gate title never trips it.
@@ -409,8 +408,7 @@ pub(crate) fn crack_key_scan(
                                 }));
                             }
                             // Stray bits: a pack that already reads as plain is no evidence.
-                            saw_scrambled = saw_scrambled
-                                || verify::raw_verdict([sect]) != verify::Verdict::Pass;
+                            marks.add(verify::raw_verdict([sect]));
                         }
                         if tried >= MAX_TRIES {
                             break 'outer;
@@ -450,7 +448,7 @@ pub(crate) fn crack_key_scan(
     // inspected, or more unreadable than inspected, is no verdict: fail closed with the read
     // error (else as uncracked).
     let lost = tried > 0 && (inspected == 0 || failed > inspected);
-    let outcome = if saw_scrambled || saw_locked {
+    let outcome = if marks.scrambled() || saw_locked {
         CrackOutcome::ScrambledUncracked
     } else if lost {
         first_err.map_or(CrackOutcome::ScrambledUncracked, CrackOutcome::Unreadable)

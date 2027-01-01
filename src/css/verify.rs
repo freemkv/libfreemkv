@@ -56,23 +56,61 @@ pub(crate) fn raw_verdict<'a>(sectors: impl IntoIterator<Item = &'a [u8]>) -> Ve
     }
 }
 
-/// [`raw_verdict`] asked of each pack marked scrambled: `Pass` only when every one reads as
-/// plain, `Fail` when any is ciphertext.
-pub(crate) fn raw_verdict_each(sectors: &[u8]) -> Verdict {
-    let (mut marked, mut unjudged) = (false, false);
-    for s in sectors.chunks(2048).filter(|s| scrambled_at(s).is_some()) {
-        marked = true;
-        match raw_verdict([s]) {
-            Verdict::Fail => return Verdict::Fail,
-            Verdict::Inconclusive => unjudged = true,
-            Verdict::Pass => {}
+/// What the packs marked scrambled among some sectors are, as they stand.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Marks {
+    plain: usize,
+    cipher: usize,
+    unjudged: usize,
+}
+
+impl Marks {
+    pub(crate) fn of(sectors: &[u8]) -> Self {
+        let mut marks = Self::default();
+        for s in sectors.chunks(2048).filter(|s| scrambled_at(s).is_some()) {
+            marks.add(raw_verdict([s]));
+        }
+        marks
+    }
+
+    /// Counts one marked pack by its [`raw_verdict`].
+    pub(crate) fn add(&mut self, verdict: Verdict) {
+        match verdict {
+            Verdict::Pass => self.plain += 1,
+            Verdict::Fail => self.cipher += 1,
+            Verdict::Inconclusive => self.unjudged += 1,
         }
     }
-    if marked && !unjudged {
-        Verdict::Pass
-    } else {
-        Verdict::Inconclusive
+
+    pub(crate) fn none(&self) -> bool {
+        self.plain + self.cipher + self.unjudged == 0
     }
+
+    /// `Pass` only when every marked pack reads as plain, `Fail` when any is ciphertext.
+    pub(crate) fn verdict(&self) -> Verdict {
+        match (self.cipher, self.unjudged, self.plain) {
+            (1.., _, _) => Verdict::Fail,
+            (0, 0, 1..) => Verdict::Pass,
+            _ => Verdict::Inconclusive,
+        }
+    }
+
+    /// Enough packs read as plain, and none otherwise, to need no key search.
+    pub(crate) fn proven_plain(&self) -> bool {
+        self.plain >= MIN_PASSES && self.verdict() == Verdict::Pass
+    }
+
+    /// Evidence of scrambling: a pack is ciphertext, or [`MIN_PASSES`] are marked that nothing
+    /// judges. Ciphertext reads as plain about once in 10,000 packs, so a rare one clears nothing.
+    pub(crate) fn scrambled(&self) -> bool {
+        self.cipher > 0
+            || (self.unjudged >= MIN_PASSES && self.plain.saturating_mul(1000) <= self.unjudged)
+    }
+}
+
+/// [`raw_verdict`] asked of each pack marked scrambled: see [`Marks::verdict`].
+pub(crate) fn raw_verdict_each(sectors: &[u8]) -> Verdict {
+    Marks::of(sectors).verdict()
 }
 
 /// Verify `key` on the scrambled packs among `sectors` (2048-byte chunks; clear ones are
