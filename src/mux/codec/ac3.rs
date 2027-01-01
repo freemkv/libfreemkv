@@ -30,7 +30,8 @@ const MAX_FRAME_BYTES: usize = 8192;
 /// AC-3 (legacy) always carries 6 audio blocks × 256 samples = 1536 samples.
 const AC3_SAMPLES_PER_FRAME: u32 = 1536;
 
-// Test-only count of the bytes CRC-checked for inner candidates, pinning that work bound.
+// Test-only counts of the bytes CRC-checked, for inner candidates and for whole outer frames,
+// pinning those work bounds.
 #[cfg(test)]
 thread_local! {
     static INNER_CRC_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

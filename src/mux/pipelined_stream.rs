@@ -21,8 +21,8 @@ use std::io;
 // Most video bytes on another `stream_id`, with none on the routed one, before it is followed.
 const OTHER_VIDEO_RUN: usize = 1024 * 1024;
 
-/// [`PesSource`] over pre-demuxed `PesPacket` batches from a `DemuxThread`, running codec
-/// parse on the caller's thread.
+/// [`PesSource`] over the demuxed transport or program stream batches of a `DemuxThread`,
+/// running codec parse on the caller's thread.
 pub struct PipelinedPesStream {
     title: DiscTitle,
     parsers: Vec<(u16, Box<dyn CodecParser>)>,
