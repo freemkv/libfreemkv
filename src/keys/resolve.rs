@@ -1,8 +1,10 @@
 //! [`KeyRing::acquire`] (KU §2.3): pieces, probes, sources, verdicts, over [`KeyEvidence`].
 
 use super::evidence::{
-    KeyEvidence, MainTitle, Piece, Sampler, holds_ciphertext, plain_ts, probe_lbas, sorted_ranges,
+    KeyEvidence, MainTitle, Piece, Sampler, extent_ranges, holds_ciphertext, plain_ts, probe_lbas,
+    sorted_ranges,
 };
+use super::fmts::{Layout, segments_clear};
 use super::{
     AcquireOptions, ArrivalPiece, ForensicState, Inner, KeyResolution, KeyRing, KeyScope, overlaps,
 };
@@ -19,7 +21,7 @@ use crate::disc::ScanReads;
 use crate::disc::{ContentFormat, Extent};
 use crate::error::{Error, Result};
 use crate::halt::{Halt, Liveness};
-use crate::keysource::{DiscInputs, DiscInputsCtx, KeySource, MIN_SAMPLE_UNITS};
+use crate::keysource::{DiscInputs, DiscInputsCtx, KeySource, MIN_SAMPLE_UNITS, UnitKeyResolution};
 use crate::sector::SectorSource;
 use crate::session::KeySourceFactory;
 use std::collections::HashMap;
@@ -171,29 +173,57 @@ enum Asked {
     /// The keys, and each one's number (CPS unit / HD DVD Title Key entry).
     Keys(Vec<[u8; 16]>, Vec<u32>),
     Empty,
-    /// The source failed; the error is the run's `first_failure` if it came first.
-    Failed,
-    Skipped,
+    /// Not asked, or the source failed: the error is the run's `first_failure` if it came first.
+    Nothing,
 }
 
-// The state of one `resolve` run.
+// A key source and what it has said in this run.
+struct Source {
+    src: Box<dyn KeySource>,
+    // It failed: never asked again, for base or forensic keys.
+    dead: bool,
+    // It gave this disc's unit keys.
+    gave: bool,
+    // Base-key requests it answered with no new key (`MAX_EMPTY_ANSWERS`).
+    empties: u8,
+    // It was asked for base keys at all.
+    asked: bool,
+}
+
+impl Source {
+    fn new(src: Box<dyn KeySource>) -> Self {
+        Source {
+            src,
+            dead: false,
+            gave: false,
+            empties: 0,
+            asked: false,
+        }
+    }
+
+    fn needs_samples(&self) -> bool {
+        self.src.answer_depends_on_samples()
+    }
+
+    // Whether it has nothing more to say to a base-key request.
+    fn spent(&self) -> bool {
+        self.dead || self.empties >= MAX_EMPTY_ANSWERS
+    }
+}
+
+// One `resolve` run: what it keys, and its state.
 struct Run<'a> {
+    ev: &'a KeyEvidence,
+    // The CPS units the disc declares (KS-14); `None`: unparseable.
+    n_decl: Option<usize>,
+    seed: Option<&'a KeyRing>,
     halt: &'a Halt,
     // Keys taken from one answer at most.
     max_keys: usize,
     // The op's progress: busy around each source call (stop design §2.1 item 2).
     progress: Option<&'a Liveness>,
     clock: &'a dyn Clock,
-    format: ContentFormat,
-    sources: Vec<Box<dyn KeySource>>,
-    // Sources that failed: never asked again, for base or forensic keys.
-    dead: Vec<bool>,
-    // Sources that gave this disc's unit keys.
-    gave: Vec<bool>,
-    // Base-key requests each source answered with no new key (`MAX_EMPTY_ANSWERS`), and whether it
-    // was asked for base keys at all.
-    empties: Vec<u8>,
-    asked: Vec<bool>,
+    sources: Vec<Source>,
     inputs: Arc<DiscInputs>,
     // The title keys of `inputs`, parsed once per acquire.
     enc_keys: Arc<[[u8; 16]]>,
@@ -213,16 +243,39 @@ impl Run<'_> {
         self.halt.check()
     }
 
-    // Whether source `i` has nothing more to say to a base-key request.
-    fn spent(&self, i: usize) -> bool {
-        self.dead[i] || self.empties[i] >= MAX_EMPTY_ANSWERS
-    }
-
     // The sample-dependent sources that may still be asked for base keys.
     fn live(&self) -> Vec<usize> {
         (0..self.sources.len())
-            .filter(|&i| self.sources[i].answer_depends_on_samples() && !self.spent(i))
+            .filter(|&i| self.sources[i].needs_samples() && !self.sources[i].spent())
             .collect()
+    }
+
+    // The refusal for want of a key: the run's first source failure, else `missing`.
+    fn refusal(&mut self, missing: Error) -> Error {
+        self.first_failure.take().unwrap_or(missing)
+    }
+
+    fn missing_key(&self) -> Error {
+        match self.ev.scope {
+            KeyScope::WholeDisc => Error::WholeDiscKeyMissing,
+            _ => Error::NoDiscKey {
+                disc_hash: crate::hex::strip_hex_prefix(&self.inputs.disc_hash).to_string(),
+            },
+        }
+    }
+
+    // Ask the sources whose answer does not depend on `samples` (a local keydb), each once.
+    fn ask_independent(&mut self, samples: &[Vec<u8>]) -> Result<()> {
+        for i in 0..self.sources.len() {
+            if self.sources[i].needs_samples() {
+                continue;
+            }
+            self.check_halt()?;
+            if let Asked::Keys(k, _) = self.ask(i, samples, false)? {
+                self.add_keys(&k, self.sources[i].src.label());
+            }
+        }
+        Ok(())
     }
 
     // The held key that opens most of `units`, and how many it opens.
@@ -237,11 +290,10 @@ impl Run<'_> {
     // already, which is no more use to a piece they do not open than an empty answer.
     fn take(&mut self, i: usize, keys: &[[u8; 16]]) -> bool {
         let held = self.pool.len();
-        let who = self.sources[i].label();
-        self.add_keys(keys, who);
+        self.add_keys(keys, self.sources[i].src.label());
         let new = self.pool.len() > held;
         if !new {
-            self.empties[i] = self.empties[i].saturating_add(1);
+            self.sources[i].empties += 1;
         }
         new
     }
@@ -262,24 +314,23 @@ impl Run<'_> {
     fn opens(&self, unit: &[u8], slot: usize) -> bool {
         // BD-TS: decrypt only each packet's head block, the same verdict as a full decrypt;
         // a wrong key fails without a copy or a whole-unit CBC pass.
-        if self.format == ContentFormat::BdTs && unit.len() == ALIGNED_UNIT_LEN {
+        if self.ev.container == ContentFormat::BdTs && unit.len() == ALIGNED_UNIT_LEN {
             return ts_unit_key_opens(unit, &self.pool[slot]);
         }
         let mut u = unit.to_vec();
         decrypt_unit(&mut u, &self.pool[slot]);
-        is_clean(&u, self.format)
+        is_clean(&u, self.ev.container)
     }
 
     // One request to source `i` with `samples`, retried only while it gives no answer (J13,
     // J15): `last_failure_was_transport()`, backoff 1 s doubling to 8 s, given up after 60 s
     // with no answer. Any answer ends it; a given-up or answered-with-failure source is dead.
     fn ask(&mut self, i: usize, samples: &[Vec<u8>], forensic: bool) -> Result<Asked> {
-        if self.dead[i] || (!forensic && self.spent(i)) {
-            return Ok(Asked::Skipped);
+        let source = &mut self.sources[i];
+        if source.dead || (!forensic && source.spent()) {
+            return Ok(Asked::Nothing);
         }
-        if !forensic {
-            self.asked[i] = true;
-        }
+        source.asked |= !forensic;
         self.requests += 1;
         // Refcounts only: the ctx borrows the inputs, the parsed keys and `samples`.
         let (inputs, enc_keys) = (Arc::clone(&self.inputs), Arc::clone(&self.enc_keys));
@@ -296,36 +347,37 @@ impl Run<'_> {
                 return Err(stop);
             }
             attempted = true;
-            let src = &self.sources[i];
+            let src = &self.sources[i].src;
             let who = src.label().to_string();
             // Stop §2.1 item 2 (ST4-2): a source call (a keydb parse, a key-service call)
             // moves no CDB, so it is busy for the idle-only T29 probe.
             let busy = self.progress.map(Liveness::busy);
             let answer = if forensic {
-                src.get_fmts_indexes(&ctx).map(|k| (k, None))
-            } else {
-                src.resolve_unit_keys(&ctx).map(|r| {
-                    let info = (r.matched, r.matched_entry, r.store_entries, r.miss_path);
-                    (r.keys, Some(info))
+                src.get_fmts_indexes(&ctx).map(|keys| UnitKeyResolution {
+                    keys,
+                    ..Default::default()
                 })
+            } else {
+                src.resolve_unit_keys(&ctx)
             };
             drop(busy);
             match answer {
-                Ok((keys, info)) => {
-                    let (matched, entry, store, miss) =
-                        info.unwrap_or((false, None, None, Vec::new()));
+                Ok(answer) => {
+                    let (keys, miss) = (answer.keys, answer.miss_path);
                     tracing::info!(
                         target: "freemkv::keys",
                         who,
                         samples = samples.len(),
                         forensic,
                         keys = keys.len(),
-                        matched,
+                        matched = answer.matched,
                         "key source answered"
                     );
                     // It gave this disc's unit keys: the disc is there, its segment keys are not.
-                    let matched = matched || (forensic && self.gave[i]);
-                    self.gave[i] |= !forensic && !keys.is_empty();
+                    let source = &mut self.sources[i];
+                    let matched = answer.matched || (forensic && source.gave);
+                    source.gave |= !forensic && !keys.is_empty();
+                    source.empties += u8::from(!forensic && keys.is_empty());
                     self.km_needs_vid |= miss.contains(&KeyNode::NoVid);
                     let (path, outcome) = match (keys.is_empty(), matched) {
                         (false, _) => (vec![KeyNode::FoundUnitKeys], KeyOutcome::Resolved),
@@ -349,12 +401,9 @@ impl Run<'_> {
                         who,
                         path,
                         outcome,
-                        matched_entry: entry,
-                        store_entries: store,
+                        matched_entry: answer.matched_entry,
+                        store_entries: answer.store_entries,
                     });
-                    if keys.is_empty() && !forensic {
-                        self.empties[i] = self.empties[i].saturating_add(1);
-                    }
                     return Ok(if keys.is_empty() {
                         Asked::Empty
                     } else {
@@ -392,7 +441,7 @@ impl Run<'_> {
                         wait = (wait * 2).min(RETRY_CAP);
                         continue;
                     }
-                    self.dead[i] = true;
+                    self.sources[i].dead = true;
                     tracing::warn!(
                         target: "freemkv::keys",
                         who,
@@ -400,25 +449,19 @@ impl Run<'_> {
                         waited_ms = waited.as_millis() as u64,
                         "key source failed; not asked again for this disc"
                     );
-                    self.trace.keys.push(KeyStep {
-                        who,
-                        path: Vec::new(),
-                        outcome: KeyOutcome::NoKey,
-                        matched_entry: None,
-                        store_entries: None,
-                    });
+                    self.unanswered(i);
                     self.first_failure.get_or_insert(e);
-                    return Ok(Asked::Failed);
+                    return Ok(Asked::Nothing);
                 }
             }
         }
     }
 
-    // A request to source `i` went out and a Stop ended its retries with no answer: the
+    // A request to source `i` went out and got no answer, or a Stop ended its retries: the
     // trace keeps it, so a caller counting requests sees one was made.
     fn unanswered(&mut self, i: usize) {
         self.trace.keys.push(KeyStep {
-            who: self.sources[i].label().to_string(),
+            who: self.sources[i].src.label().to_string(),
             path: Vec::new(),
             outcome: KeyOutcome::NoKey,
             matched_entry: None,
@@ -483,15 +526,6 @@ pub(crate) fn whole_disc_pieces(
         .collect()
 }
 
-fn missing_error(scope: &KeyScope, disc_hash: &str) -> Error {
-    match scope {
-        KeyScope::WholeDisc => Error::WholeDiscKeyMissing,
-        _ => Error::NoDiscKey {
-            disc_hash: crate::hex::strip_hex_prefix(disc_hash).to_string(),
-        },
-    }
-}
-
 /// The body of [`KeyRing::acquire`] with an injected clock.
 pub(crate) fn acquire(
     ev: &KeyEvidence,
@@ -537,19 +571,16 @@ pub(crate) fn acquire(
     };
     let enc_keys: Arc<[[u8; 16]]> = crate::keysource::parse_enc_title_keys(&inputs).into();
     let built = sources();
-    let n_src = built.len();
     let vid_consumer = built.iter().any(|s| s.uses_vid());
     let mut run = Run {
+        ev,
+        n_decl,
+        seed,
         halt,
         max_keys: MAX_POOL_KEYS.max(n_decl.unwrap_or(0)),
         progress: opts.liveness,
         clock,
-        format: ev.container,
-        sources: built,
-        dead: vec![false; n_src],
-        gave: vec![false; n_src],
-        empties: vec![0; n_src],
-        asked: vec![false; n_src],
+        sources: built.into_iter().map(Source::new).collect(),
         inputs: Arc::new(inputs),
         enc_keys,
         pool: Vec::new(),
@@ -565,14 +596,7 @@ pub(crate) fn acquire(
     // The drive's end is the result whatever a step made of the failed read, and a sector that
     // only hangs it is damage.
     let mut reads = ScanReads::new(sampler.source()).with_halt(Some(halt));
-    let result = decide(
-        ev,
-        &mut Sampler::new(&mut reads),
-        &disc_hash,
-        n_decl,
-        seed,
-        &mut run,
-    );
+    let result = decide(&mut run, &mut Sampler::new(&mut reads));
     let result = reads.verdict(result);
     // Every source is dropped here: nothing can ask after `acquire` (LK7).
     let trace = std::mem::take(&mut run.trace);
@@ -617,7 +641,8 @@ pub(crate) fn acquire(
 
 // A fresh `Inner` for an AACS set with the evidence's facts, filled by the caller with the disc
 // identity.
-fn aacs_inner(ev: &KeyEvidence, run: &Run) -> Inner {
+fn aacs_inner(run: &Run) -> Inner {
+    let ev = run.ev;
     let mut inner = Inner::empty();
     inner.aacs = true;
     inner.no_stream_files = ev.no_stream_files;
@@ -627,18 +652,15 @@ fn aacs_inner(ev: &KeyEvidence, run: &Run) -> Inner {
     inner
 }
 
-// The pieces in scope with their probes, and the forensic layout when its clip is in scope.
-struct Scoped<'e> {
-    ps: Vec<Probed>,
-    layout: Option<&'e super::fmts::Layout>,
-    clip: Vec<(u32, u32)>,
-}
-
 // KU §2.3 steps 5–7, every AACS format: the evidence's pieces, the forensic layout when its
 // clip is in scope, and each piece probed by its container's own encrypted test.
-fn probe_scope<'e>(ev: &'e KeyEvidence, sampler: &mut Sampler, halt: &Halt) -> Result<Scoped<'e>> {
-    let (layout, clip) = scope_layout(ev);
-    let segments = layout_segments(layout);
+fn probe_scope<'e>(
+    run: &Run<'e>,
+    sampler: &mut Sampler,
+) -> Result<(Vec<Probed>, Option<&'e Layout>)> {
+    let ev = run.ev;
+    let layout = scope_layout(ev);
+    let segments = layout.map(Layout::segment_ranges).unwrap_or_default();
     let mut ps: Vec<Probed> = ev
         .pieces
         .iter()
@@ -663,7 +685,7 @@ fn probe_scope<'e>(ev: &'e KeyEvidence, sampler: &mut Sampler, halt: &Halt) -> R
         };
         let tp = std::time::Instant::now();
         let reads_before = sampler.stats().reads;
-        p.read_until(want, sampler, ev.container, halt, &mut room)?;
+        p.read_until(want, sampler, ev.container, run.halt, &mut room)?;
         held += p.enc.len();
         tracing::debug!(
             target: "freemkv::keys",
@@ -692,35 +714,44 @@ fn probe_scope<'e>(ev: &'e KeyEvidence, sampler: &mut Sampler, halt: &Halt) -> R
         elapsed_ms = t0.elapsed().as_millis() as u64,
         "sampled every piece before asking a key source"
     );
-    Ok(Scoped { ps, layout, clip })
+    Ok((ps, layout))
 }
 
-// The forensic segments' sectors, sorted and merged: no unit there is a unit-key sample.
-fn layout_segments(layout: Option<&super::fmts::Layout>) -> Vec<(u32, u32)> {
-    layout
-        .map(|l| sorted_ranges(l.ranges.iter().map(|&(s, e, _)| (s, e)).collect()))
-        .unwrap_or_default()
+// Whether a piece in scope holds any of `extents`.
+fn in_scope(ev: &KeyEvidence, extents: &[Extent]) -> bool {
+    let ranges = extent_ranges(extents);
+    let held = |p: &Piece| p.ranges().any(|(s, e)| overlaps(&ranges, s, e));
+    ev.pieces.iter().any(held)
 }
 
-// The forensic layout when its clip is in scope (KU §2.3 step 6), and that clip. Reads nothing.
-fn scope_layout(ev: &KeyEvidence) -> (Option<&super::fmts::Layout>, Vec<(u32, u32)>) {
-    let layout = ev.fmts.as_ref();
-    let clip: Vec<(u32, u32)> = layout
-        .map(|l| {
-            sorted_ranges(
-                l.clip
-                    .iter()
-                    .map(|e| (e.start_lba, e.start_lba.saturating_add(e.sector_count)))
-                    .collect(),
-            )
-        })
-        .unwrap_or_default();
-    let layout = layout.filter(|_| {
-        ev.pieces
-            .iter()
-            .any(|p| p.ranges().any(|(s, e)| overlaps(&clip, s, e)))
-    });
-    (layout, clip)
+// The forensic layout when its clip is in scope (KU §2.3 step 6). Reads nothing.
+fn scope_layout(ev: &KeyEvidence) -> Option<&Layout> {
+    ev.fmts.as_ref().filter(|l| in_scope(ev, &l.clip))
+}
+
+// The layout still to be keyed: none once its segments read clear beside content that does.
+fn encrypted_layout<'e>(
+    layout: Option<&'e Layout>,
+    content_clear: bool,
+    sampler: &mut Sampler,
+    run: &Run,
+) -> Result<Option<&'e Layout>> {
+    let clear = match layout {
+        Some(l) if content_clear => {
+            segments_clear(sampler.source(), l, run.ev.container, run.halt)?
+        }
+        _ => false,
+    };
+    Ok(layout.filter(|_| !clear))
+}
+
+// The pieces that no held key opens yet, largest title first.
+fn to_ask(ps: &[Probed]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..ps.len())
+        .filter(|&i| ps[i].verdict == Verdict::Ask)
+        .collect();
+    order.sort_by_key(|&i| (std::cmp::Reverse(ps[i].piece.rank), ps[i].id()));
+    order
 }
 
 /// KS-14 \[BD\] §3.9.3: one declared CPS unit is one Unit Key for every stream file, so the disc
@@ -731,16 +762,10 @@ fn scope_layout(ev: &KeyEvidence) -> (Option<&super::fmts::Layout>, Vec<(u32, u3
 /// `None` (no ciphertext found, too little to ask with, or held keys that do not open it)
 /// falls back to the probed path. No source left to ask, no key held, ciphertext in scope:
 /// refused here.
-fn resolve_one_unit(
-    ev: &KeyEvidence,
-    sampler: &mut Sampler,
-    disc_hash: &str,
-    seed: Option<&KeyRing>,
-    run: &mut Run,
-) -> Result<Option<Inner>> {
-    let (layout, clip) = scope_layout(ev);
+fn resolve_one_unit(run: &mut Run, sampler: &mut Sampler) -> Result<Option<Inner>> {
+    let ev = run.ev;
     // The disc's segments, in scope or not: the main title sampled may hold the clip.
-    let segments = layout_segments(ev.fmts.as_ref());
+    let segments = ev.segment_ranges();
     // With the segments hidden some samples can be forensic units, and one window can lie in a
     // segment: take the samples of several windows, and the key that opens the most.
     let wanted = match ev.segments_hidden {
@@ -761,7 +786,7 @@ fn resolve_one_unit(
     let mut slot = opener(run);
     // Sample-independent sources (a local keydb) before those that need the samples.
     let mut order: Vec<usize> = (0..run.sources.len()).collect();
-    order.sort_by_key(|&i| run.sources[i].answer_depends_on_samples());
+    order.sort_by_key(|&i| run.sources[i].needs_samples());
     let mut tried: Vec<usize> = Vec::new();
     // A sample-dependent source passed over here for want of ciphertext.
     let mut thin = false;
@@ -771,7 +796,7 @@ fn resolve_one_unit(
             break;
         }
         // Too little ciphertext to ask with unambiguously (KU step 9.2): the probed path decides.
-        if run.sources[i].answer_depends_on_samples() && samples.len() < MIN_SAMPLE_UNITS {
+        if run.sources[i].needs_samples() && samples.len() < MIN_SAMPLE_UNITS {
             thin = true;
             continue;
         }
@@ -780,15 +805,14 @@ fn resolve_one_unit(
         // A service may want one key to open all it is sent, which samples of several windows can
         // rule out: ask again with one window's.
         if matches!(answer, Asked::Empty)
-            && run.sources[i].answer_depends_on_samples()
+            && run.sources[i].needs_samples()
             && samples.len() > MIN_SAMPLE_UNITS
         {
             run.check_halt()?;
             answer = run.ask(i, &samples[..MIN_SAMPLE_UNITS], false)?;
         }
         if let Asked::Keys(k, _) = answer {
-            let who = run.sources[i].label();
-            run.add_keys(&k, who);
+            run.add_keys(&k, run.sources[i].src.label());
             slot = opener(run);
         }
         tried.push(i);
@@ -802,12 +826,11 @@ fn resolve_one_unit(
             && run.pool.is_empty()
             && any_encrypted(ev, sampler, &segments, run.halt)?
         {
-            let failure = run.first_failure.take();
-            return Err(failure.unwrap_or_else(|| missing_error(&ev.scope, disc_hash)));
+            return Err(run.refusal(run.missing_key()));
         }
         // Asked already: the probed path never asks these for a base key again.
         for i in tried {
-            run.empties[i] = MAX_EMPTY_ANSWERS;
+            run.sources[i].empties = MAX_EMPTY_ANSWERS;
         }
         return Ok(None);
     };
@@ -831,7 +854,7 @@ fn resolve_one_unit(
         samples = samples.len(),
         "one CPS unit declared: every piece keyed by the key that opens the main title"
     );
-    build(ev, sampler, ps, layout, clip, seed, run).map(Some)
+    build(run, sampler, ps, scope_layout(ev)).map(Some)
 }
 
 // Whether any piece in scope holds ciphertext, the largest title's looked at first: one unit
@@ -887,7 +910,7 @@ fn settle(
         if all_read || p.enc.len() >= MIN_SAMPLE_UNITS || (!deep && best.is_none()) {
             return Ok(());
         }
-        p.read_until(p.enc.len() + 1, sampler, run.format, run.halt, room)?;
+        p.read_until(p.enc.len() + 1, sampler, run.ev.container, run.halt, room)?;
     }
 }
 
@@ -897,17 +920,10 @@ fn settle(
 /// units, at most `n_decl` requests that bring keys. Every piece read clear and so do the
 /// forensic segments in scope: content in the clear, no source asked. `None` (an unopened piece
 /// and no source asked, though there is a source or a seed's key) leaves it to the probed path.
-fn resolve_per_unit(
-    ev: &KeyEvidence,
-    sampler: &mut Sampler,
-    disc_hash: &str,
-    seed: Option<&KeyRing>,
-    run: &mut Run,
-    n_decl: usize,
-) -> Result<Option<Inner>> {
-    let (layout, clip) = scope_layout(ev);
+fn resolve_per_unit(run: &mut Run, sampler: &mut Sampler, n_decl: usize) -> Result<Option<Inner>> {
+    let ev = run.ev;
     // The disc's segments, in scope or not: the main title sampled may hold the clip.
-    let segments = layout_segments(ev.fmts.as_ref());
+    let segments = ev.segment_ranges();
     let mut room = MAX_SAMPLED_BYTES;
     let mut ps: Vec<Probed> = Vec::with_capacity(ev.pieces.len());
     for piece in &ev.pieces {
@@ -934,40 +950,25 @@ fn resolve_per_unit(
     // The one encryption decision (`in_clear`): pieces and forensic segments in the clear ask
     // no source, forensic keys included.
     let all_clear = ps.iter().all(|p| p.verdict == Verdict::Clear);
-    let (layout, clip) = match layout {
-        Some(l)
-            if (all_clear || reads_clear(&ps, ev.container))
-                && super::fmts::segments_clear(sampler.source(), l, ev.container, run.halt)? =>
-        {
-            if all_clear {
-                tracing::info!(target: "freemkv::keys", pieces = ps.len(), "content and forensic segments in the clear: no key source asked");
-                return build(ev, sampler, ps, None, Vec::new(), seed, run).map(Some);
-            }
-            // Clear but for damage: no forensic keys to ask for.
-            (None, Vec::new())
-        }
-        l => (l, clip),
-    };
+    let scoped = scope_layout(ev);
+    let content_clear = all_clear || reads_clear(&ps, ev.container);
+    // Clear but for damage: no forensic keys to ask for.
+    let layout = encrypted_layout(scoped, content_clear, sampler, run)?;
+    if all_clear && scoped.is_some() && layout.is_none() {
+        tracing::info!(target: "freemkv::keys", pieces = ps.len(), "content and forensic segments in the clear: no key source asked");
+        return build(run, sampler, ps, None).map(Some);
+    }
     for p in &mut ps {
         settle(run, sampler, p, &mut room, false)?;
     }
     // Sample-independent sources (a local keydb) give their whole answer once.
-    if run.sources.iter().any(|s| !s.answer_depends_on_samples())
+    if run.sources.iter().any(|s| !s.needs_samples())
         && ps
             .iter()
             .any(|p| matches!(p.verdict, Verdict::Ask | Verdict::Lazy(_)))
     {
         let main = sampler.main_samples(ev.main.as_ref(), MIN_SAMPLE_UNITS, &segments, run.halt)?;
-        for i in 0..run.sources.len() {
-            if run.sources[i].answer_depends_on_samples() {
-                continue;
-            }
-            run.check_halt()?;
-            if let Asked::Keys(k, _) = run.ask(i, &main, false)? {
-                let who = run.sources[i].label();
-                run.add_keys(&k, who);
-            }
-        }
+        run.ask_independent(&main)?;
         for p in &mut ps {
             settle(run, sampler, p, &mut room, false)?;
         }
@@ -977,10 +978,7 @@ fn resolve_per_unit(
     let mut budget = n_decl;
     let mut thin = vec![false; ps.len()];
     let mut done = vec![false; ps.len()];
-    let mut order: Vec<usize> = (0..ps.len())
-        .filter(|&i| ps[i].verdict == Verdict::Ask)
-        .collect();
-    order.sort_by_key(|&i| (std::cmp::Reverse(ps[i].piece.rank), ps[i].id()));
+    let order = to_ask(&ps);
     for &lead in &order {
         run.check_halt()?;
         let live = run.live();
@@ -1063,7 +1061,7 @@ fn resolve_per_unit(
             }
         }
     }
-    let asked = run.asked.contains(&true);
+    let asked = run.sources.iter().any(|s| s.asked);
     // What is still open reads on, up to a request's units, before it is judged.
     let mut refused = false;
     for &i in &order {
@@ -1091,7 +1089,7 @@ fn resolve_per_unit(
             None if thin[i] || damage => Verdict::Lazy(None),
             // No source and no key: the probed path could only refuse the same way.
             None if run.sources.is_empty() && run.pool.is_empty() && p.ciphertext(ev.container) => {
-                return Err(missing_error(&ev.scope, disc_hash));
+                return Err(run.missing_key());
             }
             // No source to ask, only a seed's keys: the probed path decides.
             None if !asked => return Ok(None),
@@ -1099,7 +1097,7 @@ fn resolve_per_unit(
         };
         refused = p.verdict == Verdict::Missing && run.pool.is_empty();
     }
-    refuse_keyless(ev, run, &mut ps, layout.is_some(), disc_hash)?;
+    refuse_keyless(run, &mut ps, layout.is_some())?;
     tracing::info!(
         target: "freemkv::keys",
         phase = "per_cps_unit",
@@ -1107,7 +1105,7 @@ fn resolve_per_unit(
         pieces = ps.len(),
         "each piece keyed by the key that opens its sampled units"
     );
-    build(ev, sampler, ps, layout, clip, seed, run).map(Some)
+    build(run, sampler, ps, layout).map(Some)
 }
 
 /// The end of both per-piece paths. A whole-disc copy blanks a piece no held key opens (counted
@@ -1116,13 +1114,8 @@ fn resolve_per_unit(
 /// with the run's first source failure, else with the read error that left no source to ask,
 /// else as a missing key. Content that read clear but for damage, with no forensic layout left,
 /// is not refused: what a key would open is still caught on arrival.
-fn refuse_keyless(
-    ev: &KeyEvidence,
-    run: &mut Run,
-    ps: &mut [Probed],
-    forensic: bool,
-    disc_hash: &str,
-) -> Result<()> {
+fn refuse_keyless(run: &mut Run, ps: &mut [Probed], forensic: bool) -> Result<()> {
+    let ev = run.ev;
     if !forensic && reads_clear(ps, ev.container) {
         let unread = ps.iter().find(|p| p.enc.is_empty() && p.faults > 0);
         if unread.is_some() || run.first_failure.is_some() {
@@ -1173,11 +1166,8 @@ fn refuse_keyless(
     }) else {
         return Ok(());
     };
-    let err = run
-        .first_failure
-        .take()
-        .or_else(|| unread_error(run, ps))
-        .unwrap_or_else(|| missing_error(&ev.scope, disc_hash));
+    let missing = unread_error(run, ps).unwrap_or_else(|| run.missing_key());
+    let err = run.refusal(missing);
     tracing::error!(target: "freemkv::keys", lba = p.id(), code = err.code(), "a stream file in scope has no key; refusing before any output");
     Err(err)
 }
@@ -1185,10 +1175,8 @@ fn refuse_keyless(
 // The read error behind a refusal with no key held: a sample-dependent source was never asked,
 // and the units that did not read would have made a request. `None`: units too few in any case.
 fn unread_error(run: &Run, ps: &[Probed]) -> Option<Error> {
-    let mut dependent = (0..run.sources.len())
-        .filter(|&i| run.sources[i].answer_depends_on_samples())
-        .peekable();
-    if !run.pool.is_empty() || dependent.peek().is_none() || dependent.any(|i| run.asked[i]) {
+    let mut dependent = run.sources.iter().filter(|s| s.needs_samples()).peekable();
+    if !run.pool.is_empty() || dependent.peek().is_none() || dependent.any(|s| s.asked) {
         return None;
     }
     // The units a title's pieces could have lent each other.
@@ -1209,79 +1197,46 @@ fn unread_error(run: &Run, ps: &[Probed]) -> Option<Error> {
 // The one encryption decision, every AACS format and source (CSS makes it on its scramble
 // flag): content read in the clear asks no source, whatever key files the disc declares;
 // encrypted content is keyed by the format's rules, refused when no key is found.
-fn decide(
-    ev: &KeyEvidence,
-    sampler: &mut Sampler,
-    disc_hash: &str,
-    n_decl: Option<usize>,
-    seed: Option<&KeyRing>,
-    run: &mut Run,
-) -> Result<Inner> {
+fn decide(run: &mut Run, sampler: &mut Sampler) -> Result<Inner> {
+    let per_pack = run.ev.container.aacs_per_pack();
     // BD/UHD, FMTS included: trusted as declared (segment units are never unit-key samples).
-    if !ev.container.aacs_per_pack() {
-        let trusted = match n_decl {
-            Some(1) => resolve_one_unit(ev, sampler, disc_hash, seed, run)?,
-            Some(n) if n > 1 => resolve_per_unit(ev, sampler, disc_hash, seed, run, n)?,
+    if !per_pack {
+        let trusted = match run.n_decl {
+            Some(1) => resolve_one_unit(run, sampler)?,
+            Some(n) if n > 1 => resolve_per_unit(run, sampler, n)?,
             _ => None,
         };
         if let Some(inner) = trusted {
             return Ok(inner);
         }
     }
-    let scoped = probe_scope(ev, sampler, run.halt)?;
-    if in_clear(&scoped, sampler, ev.container, run.halt)? {
-        tracing::info!(target: "freemkv::keys", pieces = scoped.ps.len(), "content in the clear: no key source asked");
-        let ps: Vec<Probed> = scoped
-            .ps
-            .into_iter()
-            .map(|p| Probed {
-                verdict: Verdict::Clear,
-                ..p
-            })
-            .collect();
-        return build(ev, sampler, ps, None, Vec::new(), seed, run);
-    }
-    if ev.container.aacs_per_pack() {
-        resolve_hddvd(ev, scoped, sampler, disc_hash, seed, run)
-    } else {
-        resolve_bd(ev, scoped, sampler, disc_hash, n_decl, seed, run)
-    }
-}
-
-// Whether every piece's probes read clear (a piece with no whole unit holds no AACS unit)
-// and so do the forensic segments in scope.
-fn in_clear(
-    scoped: &Scoped,
-    sampler: &mut Sampler,
-    format: ContentFormat,
-    halt: &Halt,
-) -> Result<bool> {
-    let pieces_clear = scoped
-        .ps
+    let (mut ps, layout) = probe_scope(run, sampler)?;
+    // A piece with no whole unit holds no AACS unit.
+    let pieces_clear = ps
         .iter()
         .all(|p| p.units == 0 || (p.enc.is_empty() && p.faults == 0));
-    if !pieces_clear {
-        return Ok(false);
+    if pieces_clear && encrypted_layout(layout, true, sampler, run)?.is_none() {
+        tracing::info!(target: "freemkv::keys", pieces = ps.len(), "content in the clear: no key source asked");
+        for p in &mut ps {
+            p.verdict = Verdict::Clear;
+        }
+        return build(run, sampler, ps, None);
     }
-    match scoped.layout {
-        None => Ok(true),
-        Some(l) => super::fmts::segments_clear(sampler.source(), l, format, halt),
+    if per_pack {
+        resolve_hddvd(run, sampler, &ps)
+    } else {
+        resolve_bd(run, sampler, ps, layout)
     }
 }
 
 // `[HD]` §4.3: an HD DVD EVOBU is keyed by its CPI's `TITLE_KEY_PTR`, not by a CPS-unit map,
 // so every Title Key a source gives is held under its entry number and proven on decrypted
 // packs of the pieces in scope. Sources are asked until every number those packs name is held.
-fn resolve_hddvd(
-    ev: &KeyEvidence,
-    scoped: Scoped,
-    sampler: &mut Sampler,
-    disc_hash: &str,
-    seed: Option<&KeyRing>,
-    run: &mut Run,
-) -> Result<Inner> {
+fn resolve_hddvd(run: &mut Run, sampler: &mut Sampler, ps: &[Probed]) -> Result<Inner> {
+    let ev = run.ev;
     let mut keys = HdKeys::default();
-    let seeded: Vec<(u32, [u8; 16])> = seed
+    let seeded: Vec<(u32, [u8; 16])> = run
+        .seed
         .map(|s| {
             s.0.key_nums
                 .iter()
@@ -1294,11 +1249,11 @@ fn resolve_hddvd(
         keys.add(ev, sampler.source(), seeded, "seed", run.halt)?;
     }
     if !keys.complete() {
-        let samples = hddvd_samples(ev, &scoped.ps, sampler, run.halt)?;
+        let samples = hddvd_samples(ev, ps, sampler, run.halt)?;
         for i in 0..run.sources.len() {
             // Too few units can match a key by chance (`MIN_SAMPLE_UNITS`): such a source
             // is not asked.
-            if samples.len() < MIN_SAMPLE_UNITS && run.sources[i].answer_depends_on_samples() {
+            if samples.len() < MIN_SAMPLE_UNITS && run.sources[i].needs_samples() {
                 continue;
             }
             let Asked::Keys(k, idx) = run.ask(i, &samples, false)? else {
@@ -1306,7 +1261,7 @@ fn resolve_hddvd(
             };
             let nums = idx.iter().map(|&i| title_key_number(ev, i));
             let given = nums.zip(k).take(MAX_POOL_KEYS).collect();
-            let who = run.sources[i].label();
+            let who = run.sources[i].src.label();
             keys.add(ev, sampler.source(), given, who, run.halt)?;
             if keys.complete() {
                 break;
@@ -1315,13 +1270,12 @@ fn resolve_hddvd(
     }
     // With no pack read there is nothing to hold a key against: the first keys given are used.
     if !keys.complete() && (keys.held.is_empty() || keys.read()) {
-        return Err(match run.first_failure.take() {
-            Some(failure) => failure,
-            None if keys.wrong && !keys.held.iter().any(|k| k.proven) => Error::DecryptFailed,
-            None => {
-                unread_error(run, &scoped.ps).unwrap_or_else(|| missing_error(&ev.scope, disc_hash))
-            }
-        });
+        let missing = if keys.wrong && !keys.held.iter().any(|k| k.proven) {
+            Error::DecryptFailed
+        } else {
+            unread_error(run, ps).unwrap_or_else(|| run.missing_key())
+        };
+        return Err(run.refusal(missing));
     }
     let proven: Vec<usize> = (0..keys.held.len())
         .filter(|&s| keys.held[s].proven)
@@ -1331,7 +1285,7 @@ fn resolve_hddvd(
     if proven.is_empty() {
         tracing::warn!(target: "freemkv::keys", who = origin, "no decrypted HD DVD pack could be checked: keys applied unproven");
     }
-    let mut inner = aacs_inner(ev, run);
+    let mut inner = aacs_inner(run);
     inner.best_effort = proven.is_empty();
     inner.pool = keys.held.iter().map(|k| k.key).collect();
     inner.key_nums = keys.held.iter().map(|k| k.num).collect();
@@ -1385,17 +1339,7 @@ fn hddvd_samples(
 
 // The main title, when a piece in scope holds any of it.
 fn main_in_scope(ev: &KeyEvidence) -> Option<&MainTitle> {
-    ev.main.as_ref().filter(|m| {
-        let ranges = sorted_ranges(
-            m.extents
-                .iter()
-                .map(|e| (e.start_lba, e.start_lba.saturating_add(e.sector_count)))
-                .collect(),
-        );
-        ev.pieces
-            .iter()
-            .any(|p| p.ranges().any(|(s, e)| overlaps(&ranges, s, e)))
-    })
+    ev.main.as_ref().filter(|m| in_scope(ev, &m.extents))
 }
 
 // A source's key `idx` is its position among the title-key file's present entries
@@ -1717,41 +1661,20 @@ fn sector_at(extents: &[Extent], mut off: u64) -> Option<(u32, u32)> {
 
 // KU §2.3 steps 8–14 for BD/UHD content not in the clear, over `probe_scope`'s probes.
 fn resolve_bd(
-    ev: &KeyEvidence,
-    scoped: Scoped,
-    sampler: &mut Sampler,
-    disc_hash: &str,
-    n_decl: Option<usize>,
-    seed: Option<&KeyRing>,
     run: &mut Run,
+    sampler: &mut Sampler,
+    mut ps: Vec<Probed>,
+    layout: Option<&Layout>,
 ) -> Result<Inner> {
-    let format = ev.container;
-    let Scoped {
-        mut ps,
-        layout,
-        clip,
-    } = scoped;
     // Clear but for damage, the forensic segments too: no forensic keys to ask for.
-    let clear = layout.filter(|_| reads_clear(&ps, format));
-    let (layout, clip) = match clear {
-        Some(l) if super::fmts::segments_clear(sampler.source(), l, format, run.halt)? => {
-            (None, Vec::new())
-        }
-        _ => (layout, clip),
-    };
+    let content_clear = reads_clear(&ps, run.ev.container);
+    let layout = encrypted_layout(layout, content_clear, sampler, run)?;
     // Step 8: sample-independent sources, once, with the main title's samples.
     let needs_keys = ps
         .iter()
         .any(|p| p.units > 0 && (!p.enc.is_empty() || p.faults > 0));
     if needs_keys {
-        let main = ev.main.as_ref().map(|t| {
-            sorted_ranges(
-                t.extents
-                    .iter()
-                    .map(|e| (e.start_lba, e.start_lba.saturating_add(e.sector_count)))
-                    .collect(),
-            )
-        });
+        let main = run.ev.main.as_ref().map(|t| extent_ranges(&t.extents));
         let samples: Vec<Vec<u8>> = ps
             .iter()
             .filter(|p| {
@@ -1762,27 +1685,16 @@ fn resolve_bd(
             .take(SAMPLE_CAP)
             .cloned()
             .collect();
-        for i in 0..run.sources.len() {
-            if run.sources[i].answer_depends_on_samples() {
-                continue;
-            }
-            if let Asked::Keys(k, _) = run.ask(i, &samples, false)? {
-                let who = run.sources[i].label();
-                run.add_keys(&k, who);
-            }
-        }
+        run.ask_independent(&samples)?;
     }
     // Step 9: verdicts from the pool, then rule 2 for the rest, largest title first.
     for p in &mut ps {
         p.verdict = run.judge(p);
     }
-    let mut order: Vec<usize> = (0..ps.len())
-        .filter(|&i| ps[i].verdict == Verdict::Ask)
-        .collect();
-    order.sort_by_key(|&i| (std::cmp::Reverse(ps[i].piece.rank), ps[i].id()));
+    let order = to_ask(&ps);
     // Step 11: sample-dependent requests that bring keys ≤ n_decl (or the number of pieces, when
     // the file declares none or does not parse).
-    let mut budget = n_decl.filter(|&n| n > 0).unwrap_or(ps.len());
+    let mut budget = run.n_decl.filter(|&n| n > 0).unwrap_or(ps.len());
     // Pieces of a title whose other piece got no key from any source (KS-10).
     let mut covered = vec![false; ps.len()];
     // Pieces that had too few units to ask with.
@@ -1834,9 +1746,9 @@ fn resolve_bd(
             v => v,
         };
     }
-    apply_single_unit_rule(run, &mut ps, n_decl, layout.is_some())?;
-    refuse_keyless(ev, run, &mut ps, layout.is_some(), disc_hash)?;
-    build(ev, sampler, ps, layout, clip, seed, run)
+    apply_single_unit_rule(run, &mut ps, layout.is_some())?;
+    refuse_keyless(run, &mut ps, layout.is_some())?;
+    build(run, sampler, ps, layout)
 }
 
 // Step 9.2: this piece's unopened `Enc` units first, topped up from other unopened pieces
@@ -1881,19 +1793,14 @@ fn borrow_samples(
 }
 
 // Step 10: the `n_decl == 1` rule.
-fn apply_single_unit_rule(
-    run: &mut Run,
-    ps: &mut [Probed],
-    n_decl: Option<usize>,
-    forensic: bool,
-) -> Result<()> {
+fn apply_single_unit_rule(run: &mut Run, ps: &mut [Probed], forensic: bool) -> Result<()> {
     // KS-14 [BD] §3.9.3: "Num_of_CPS_Unit field (16 bits) indicates the number of CPS Units
     // on the disc" — with one declared, a key proven on one piece keys them all.
-    if n_decl != Some(1) {
+    if run.n_decl != Some(1) {
         return Ok(());
     }
     // A damaged seed on a clear disc is no evidence of a wrong key.
-    if !forensic && reads_clear(ps, run.format) {
+    if !forensic && reads_clear(ps, run.ev.container) {
         return Ok(());
     }
     if let Some(slot) = ps.iter().find_map(|p| match p.verdict {
@@ -1927,7 +1834,7 @@ fn apply_single_unit_rule(
             "one CPS unit declared and the held key opens none of the ciphertext: wrong key"
         );
         // A source that failed may hold the right one: its failure is what to act on.
-        return Err(run.first_failure.take().unwrap_or(Error::DecryptFailed));
+        return Err(run.refusal(Error::DecryptFailed));
     }
     Ok(())
 }
@@ -1938,20 +1845,17 @@ enum Forensic {
     Pending,
 }
 
-fn resolve_forensic(
-    sampler: &mut Sampler,
-    layout: &super::fmts::Layout,
-    seed: Option<&KeyRing>,
-    run: &mut Run,
-    format: ContentFormat,
-) -> Result<Forensic> {
+fn resolve_forensic(run: &mut Run, sampler: &mut Sampler, layout: &Layout) -> Result<Forensic> {
     if layout.unresolved {
         return Err(Error::FmtsKeyMissing);
     }
     let covers = |s: &KeyRing| {
         (layout.ranges.iter()).all(|&(_, _, i)| i > 0 && usize::from(i) <= s.0.fmts_keys.len())
     };
-    if let Some(s) = seed.filter(|s| s.0.forensic == ForensicState::Resolved && covers(s)) {
+    if let Some(s) = run
+        .seed
+        .filter(|s| s.0.forensic == ForensicState::Resolved && covers(s))
+    {
         return Ok(Forensic::Resolved(
             s.0.fmts_keys.clone(),
             s.0.fmts_phases.clone(),
@@ -1985,7 +1889,7 @@ fn resolve_forensic(
             return Ok(Forensic::Pending);
         }
         super::fmts::Anchor::Missing => {
-            return Err(run.first_failure.take().unwrap_or(Error::FmtsKeyMissing));
+            return Err(run.refusal(Error::FmtsKeyMissing));
         }
     };
     // Every segment must map to a held index key; a hole would fall to the base key.
@@ -1994,37 +1898,36 @@ fn resolve_forensic(
         .iter()
         .any(|&(_, _, idx)| idx == 0 || idx as usize > keys.len())
     {
-        return Err(run.first_failure.take().unwrap_or(Error::FmtsKeyMissing));
+        return Err(run.refusal(Error::FmtsKeyMissing));
     }
+    let format = run.ev.container;
     match super::fmts::phases(sampler.source(), layout, &keys, format, Some(halt))? {
         Some(p) => Ok(Forensic::Resolved(keys, p)),
-        None => Err(run.first_failure.take().unwrap_or(Error::FmtsKeyMissing)),
+        None => Err(run.refusal(Error::FmtsKeyMissing)),
     }
 }
 
 // The set over the judged `ps`. Step 14: maps from Keyed pieces (and the forensic ranges);
 // arrival pieces for the rest.
 fn build(
-    ev: &KeyEvidence,
+    run: &mut Run,
     sampler: &mut Sampler,
     ps: Vec<Probed>,
-    layout: Option<&super::fmts::Layout>,
-    clip: Vec<(u32, u32)>,
-    seed: Option<&KeyRing>,
-    run: &mut Run,
+    layout: Option<&Layout>,
 ) -> Result<Inner> {
-    let mut inner = aacs_inner(ev, run);
+    let proven_on_arrival = run.ev.container == ContentFormat::BdTs;
+    let mut inner = aacs_inner(run);
     // Step 6 (continued): forensic keys, reused from the seed or anchored once.
     let forensic = match layout {
         None => None,
-        Some(l) => Some(resolve_forensic(sampler, l, seed, run, ev.container)?),
+        Some(l) => Some(resolve_forensic(run, sampler, l)?),
     };
     let base = run.pool.len();
     let mut ranges: Vec<(u32, u32, usize, Phase)> = Vec::new();
     let mut seg_ranges: Vec<(u32, u32, usize, Phase)> = Vec::new();
     if let (Some(l), Some(f)) = (layout, &forensic) {
-        inner.forensic_clip = clip.clone();
-        inner.segments = sorted_ranges(l.ranges.iter().map(|&(s, e, _)| (s, e)).collect());
+        inner.forensic_clip = extent_ranges(&l.clip);
+        inner.segments = l.segment_ranges();
         match f {
             Forensic::Pending => inner.forensic = ForensicState::Pending,
             Forensic::Resolved(keys, phases) => {
@@ -2055,7 +1958,7 @@ fn build(
                 inner.origin = inner.origin.or(run.origin.get(slot).copied());
                 // The segment table is hidden: a unit this key does not open is a forensic one,
                 // or damage. The proof on arrival checks each, blanks and counts it.
-                if inner.segments_hidden && run.format == ContentFormat::BdTs {
+                if inner.segments_hidden && proven_on_arrival {
                     let id = p.id();
                     inner.proofs.set(id, super::Proof::Proven(slot));
                     inner.arrival.push(ArrivalPiece {
@@ -2078,7 +1981,7 @@ fn build(
                 }
                 // An HD DVD has no proof on arrival: its pack decrypt refuses what no key
                 // covers (E7013).
-                if run.format == ContentFormat::BdTs {
+                if proven_on_arrival {
                     inner.arrival.push(ArrivalPiece {
                         id: p.id(),
                         // Moved, not cloned: `ps` is consumed and `inner.spans` copied above.

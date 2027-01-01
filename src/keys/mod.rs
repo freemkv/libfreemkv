@@ -922,11 +922,7 @@ impl KeyRing {
         if !self.covers(&KeyScope::Titles(vec![idx])) {
             return Err(Self::caller_bug("title outside the key set's scope"));
         }
-        let extents: Vec<(u32, u32)> = title
-            .extents
-            .iter()
-            .map(|e| (e.start_lba, e.start_lba.saturating_add(e.sector_count)))
-            .collect();
+        let extents = evidence::extent_ranges(&title.extents);
         self.decrypting(inner, Some(&extents), self.title_stop(), false)
     }
 
