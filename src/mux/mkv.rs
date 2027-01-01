@@ -412,8 +412,8 @@ impl MkvTrack {
         }
     }
 
-    // Video track: language `und`, colour from `cicp_for_video`, and a dvcC
-    // BlockAdditionMapping when `hdr == DolbyVision`.
+    // Video track: language `und`, colour from `cicp_for_video`, and, for a disc's Dolby
+    // Vision enhancement layer, a dvcC BlockAdditionMapping.
     fn try_video(v: &VideoStream) -> Option<Self> {
         let codec_id = codec_id(v.codec, CodecKind::Video)?;
         // Unknown resolution -> `pixels()` reports (0, 0) (no default is fabricated),
@@ -441,6 +441,13 @@ impl MkvTrack {
             }
             _ => (w, h),
         };
+        if v.hdr == HdrFormat::DolbyVision && !v.secondary {
+            tracing::warn!(
+                target: "mux",
+                pid = v.pid,
+                "Dolby Vision profile of the source track is unknown; the MKV track is not signalled as Dolby Vision"
+            );
+        }
         Some(Self {
             track_type: ebml::TRACK_TYPE_VIDEO,
             codec_id,
@@ -470,18 +477,11 @@ impl MkvTrack {
             sample_rate: 0.0,
             channels: 0,
             bit_depth: 0,
-            // The DV layer (hdr=DolbyVision) carries the dvcC. A secondary DV track is the
-            // disc's EL + RPU stream beside the HDR10 base track: no BL, and the BL's
-            // compatibility id (6, UHD BD HDR10 base) as Dolby TS §7.2.2 and mkvmerge give.
-            dv_config: match (v.hdr, v.secondary) {
-                (HdrFormat::DolbyVision, true) => {
-                    Some(dolby_vision_config(7, dv_level_2160p(num, den), false, 6))
-                }
-                (HdrFormat::DolbyVision, false) => {
-                    Some(dolby_vision_config(7, dv_level_2160p(num, den), true, 0))
-                }
-                _ => None,
-            },
+            // The disc's DV track is its EL + RPU stream beside the HDR10 base track: no BL, and
+            // the BL's compatibility id (6, UHD BD HDR10 base), as Dolby TS §7.2.2 gives. A
+            // primary DV track's profile is not carried on the stream, so none is claimed.
+            dv_config: (v.hdr == HdrFormat::DolbyVision && v.secondary)
+                .then(|| dolby_vision_config(7, dv_level_2160p(num, den), false, 6)),
             // HDR10 static metadata is measured from the HEVC SEI at mux time, not known
             // at construction; the mux stream sets it before the header is written
             // (same deferred path FieldOrder uses). `None` here -> omitted unless seen.
@@ -939,7 +939,7 @@ const CHANNEL_STRETCH: u32 = 16;
 #[derive(Default)]
 struct ChannelTally {
     first: Option<Layout>,
-    /// The largest count any frame stated.
+    /// The largest count two frames in a row stated.
     largest: u8,
     /// The stretch under way: its count and length in frames.
     run: Option<(u8, u32)>,
@@ -952,12 +952,15 @@ impl ChannelTally {
     fn add(&mut self, layout: Layout) {
         let channels = layout.0;
         self.first.get_or_insert(layout);
-        self.largest = self.largest.max(channels);
         let len = match self.run {
             Some((c, len)) if c == channels => len.saturating_add(1),
             _ => 1,
         };
         self.run = Some((channels, len));
+        // One frame alone may be damage: a count is believed once two in a row state it.
+        if len >= 2 {
+            self.largest = self.largest.max(channels);
+        }
         if len >= CHANNEL_STRETCH {
             // The frames that opened the stretch count once it proves long enough.
             let n = if len == CHANNEL_STRETCH {
@@ -978,7 +981,7 @@ impl ChannelTally {
 
     /// The main content's layout: its count, then the layout most frames of that count have.
     /// `core` holds the frames whose extension states no total, so only their core's count is
-    /// known: it counts like any other, unless a larger count was read on the track, which
+    /// known: it counts like any other, unless a larger count was read twice in a row on the track, which
     /// shows it to be a part. Known limit: a plain 5.1 DTS bumper is such a larger count, so
     /// a stereo DTS-HD feature that states no total is declared as 5.1.
     fn main_content(&self, core: &ChannelTally) -> Option<Layout> {
@@ -1087,12 +1090,14 @@ fn vobsub_display_ns(spu: &[u8]) -> Option<u64> {
         Some(u16::from_be_bytes([*spu.get(at)?, *spu.get(at + 1)?]) as usize)
     };
     let mut dcsq = be16(2)?;
-    // Each DCSQ is at least 5 bytes, so a well-formed chain has bounded length.
-    for _ in 0..spu.len() / 5 + 1 {
+    // The chain only runs forward, and a DCSQ's commands end where the next one starts: each
+    // byte is looked at once, whatever the offsets say.
+    loop {
         let delay = be16(dcsq)? as u64;
         let next = be16(dcsq + 2)?;
+        let end = if next > dcsq { next } else { spu.len() };
         let mut at = dcsq + 4;
-        loop {
+        while at < end {
             let args = match *spu.get(at)? {
                 0x02 => return Some(delay * SPU_DELAY_NS),
                 0x00 | 0x01 => 0,
@@ -1104,12 +1109,12 @@ fn vobsub_display_ns(spu: &[u8]) -> Option<u64> {
             };
             at += 1 + args;
         }
-        if next == dcsq {
+        // The last DCSQ points at itself; one that points back is malformed.
+        if next <= dcsq {
             return None;
         }
         dcsq = next;
     }
-    None
 }
 
 // Nominal new-cluster interval (2 s) in TimestampScale ticks; a keyframe only opens a new
@@ -1129,6 +1134,9 @@ const VFW_DTS_BIAS_90K: i64 = 1 << 33;
 // §2.3 "1 s of IR timeline or 64 MiB"); past it the window resolves over what it holds.
 const DTS_HOLD_CAP_NS: i64 = 1_000_000_000;
 const DTS_HOLD_CAP_BYTES: usize = 64 * 1024 * 1024;
+// Frames, too: each costs more memory than its payload, and a flood of tiny ones can share
+// one timestamp.
+const DTS_HOLD_CAP_FRAMES: usize = 65_536;
 
 // How far ahead a VfW timestamp must jump to be suspected of damage: a corrupt one is off by
 // minutes, while pictures held for seconds (variable-rate WVC1) reorder by seconds.
@@ -2032,7 +2040,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
     }
 
     fn hold_block(&mut self, held: HeldBlock) {
-        self.dts_hold_bytes += held.data.len();
+        self.dts_hold_bytes += held.data.len() + held.block_additional.as_ref().map_or(0, Vec::len);
         let (lo, hi) = self.dts_hold_span.unwrap_or((held.pts_ns, held.pts_ns));
         self.dts_hold_span = Some((lo.min(held.pts_ns), hi.max(held.pts_ns)));
         self.dts_hold.push_back(held);
@@ -2042,7 +2050,9 @@ impl<W: Write + Seek> MkvMuxer<W> {
         let span = self
             .dts_hold_span
             .map_or(0, |(lo, hi)| hi.saturating_sub(lo));
-        span > DTS_HOLD_CAP_NS || self.dts_hold_bytes > DTS_HOLD_CAP_BYTES
+        span > DTS_HOLD_CAP_NS
+            || self.dts_hold_bytes > DTS_HOLD_CAP_BYTES
+            || self.dts_hold.len() > DTS_HOLD_CAP_FRAMES
     }
 
     // Replay the held frames through the block writer, in arrival order.
