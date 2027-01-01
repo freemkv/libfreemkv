@@ -547,6 +547,8 @@ fn apply_aacs_map(
     };
     // A failing FMTS unit another held key opens: a wrong mapped key, never damage.
     let opened_elsewhere = std::sync::atomic::AtomicBool::new(false);
+    // Clear units under a stale flag with a damaged packet: no evidence for or against a key.
+    let stale = AtomicUsize::new(0);
     // Each key's encrypt schedule, built the first time a unit of this read needs it (KS-4).
     let schedules: Vec<std::sync::OnceLock<aes::Aes128Enc>> = unit_keys
         .iter()
@@ -604,10 +606,15 @@ fn apply_aacs_map(
         if !aacs::content::aacs_unit_encrypted(chunk, format) {
             return;
         }
-        // KS-5: flagged but whole clear TS is a stale flag: decrypting it would garble it.
-        if crate::keys::evidence::plain_ts(chunk, format) && crate::keys::evidence::whole_ts(chunk)
-        {
-            aacs::content::clear_copy_permission_indicator(chunk, format);
+        // KS-5: flagged but clear TS is a stale flag: decrypting it would garble it. With a
+        // damaged packet it is damage, blanked as on arrival (`Arrival::process`).
+        if crate::keys::evidence::plain_ts(chunk, format) {
+            if crate::keys::evidence::whole_ts(chunk) {
+                aacs::content::clear_copy_permission_indicator(chunk, format);
+            } else {
+                chunk.fill(0);
+                stale.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             return;
         }
         // Bounds already proven above; index directly. Bus encryption was already
@@ -697,7 +704,16 @@ fn apply_aacs_map(
             "damaged AACS unit (fails its FMTS verify): blanked, the rip carries on"
         );
     }
-    Ok(failed)
+    let stale = stale.into_inner();
+    if stale > 0 {
+        tracing::warn!(
+            target: "freemkv::decrypt",
+            lba = base_lba,
+            units = stale,
+            "damaged clear unit under a stale CPI flag: blanked, the rip carries on"
+        );
+    }
+    Ok(failed + stale)
 }
 
 /// What the last NV_PCK before an HD DVD pack says about it. Where no such NV_PCK is known,
