@@ -7,6 +7,7 @@
 //! map is NOT parsed — reading is whole-clip via UDF and trimming is done at the
 //! playlist/timeline (PTS) level, not by EP-map SPN→sector seeking.
 
+use crate::bytes::{be32, be32_at};
 use crate::error::{Error, Result};
 
 /// Parsed CLPI clip info.
@@ -51,9 +52,7 @@ pub(crate) fn packet_count(data: &[u8]) -> Result<u32> {
     // ClipInfo section at offset 40
     // source_packet_count at offset 40 + 4(len) + 2(reserved) + 1(stream_type) + 1(app_type) + 4(reserved) + 4(ts_rate)
     // A file cut before [56..60] keeps its streams and reports 0 (unknown) packets.
-    Ok(data
-        .get(56..HEADER_BYTES)
-        .map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]])))
+    Ok(be32_at(data, 56).unwrap_or(0))
 }
 
 /// Parse a CLPI file from raw bytes. A file too short to hold the packet count still parses
@@ -65,7 +64,7 @@ pub fn parse(data: &[u8]) -> Result<ClipInfo> {
     let _ = source_packet_count;
 
     // Header offsets
-    let prog_info_start = u32::from_be_bytes([data[12], data[13], data[14], data[15]]) as usize;
+    let prog_info_start = be32(data, 12) as usize;
 
     // No ProgramInfo is an empty list; one that cannot be read whole is a damaged file.
     let streams = if prog_info_start == 0 {
@@ -87,65 +86,38 @@ pub fn parse(data: &[u8]) -> Result<ClipInfo> {
 fn parse_program_info(data: &[u8]) -> Option<Vec<ClpiStream>> {
     use crate::consts::coding_type as c;
     let mut out = Vec::new();
-    if data.len() < 6 {
-        return None;
-    }
     // The 4-byte length is not checked: the slice runs to the end of the file. Byte 4 is
     // reserved, num_programs is at 5.
-    let num_programs = data[5] as usize;
-    let mut pos = 6usize;
+    let (&[_, _, _, _, _, num_programs], mut rest) = data.split_first_chunk::<6>()?;
     for _ in 0..num_programs {
         // Program header: 4 (spn) + 2 (pmt_pid) + 1 (num_streams) + 1 (num_groups) = 8 bytes
-        if pos + 8 > data.len() {
-            return None;
-        }
-        let num_streams = data[pos + 6] as usize;
-        pos += 8;
-
-        for _ in 0..num_streams {
+        let (program, streams) = rest.split_first_chunk::<8>()?;
+        rest = streams;
+        for _ in 0..program[6] {
             // Stream header: 2 (pid) + 1 (sci_length) + sci bytes
-            if pos + 3 > data.len() {
-                return None;
-            }
-            let pid = u16::from_be_bytes([data[pos], data[pos + 1]]);
-            let sci_len = data[pos + 2] as usize;
-            let sci_end = pos + 3 + sci_len;
-            if sci_end > data.len() || sci_len < 1 {
-                return None;
-            }
-            let sci = &data[pos + 3..sci_end];
-            let coding_type = sci[0];
-
-            let mut language = String::new();
-
-            match coding_type {
-                // Video — MPEG-2, H.264, HEVC
-                c::MPEG2_VIDEO | c::H264 | c::HEVC => {}
+            let (&[pid_hi, pid_lo, sci_len], after) = rest.split_first_chunk::<3>()?;
+            let (sci, next) = after.split_at_checked(sci_len.into())?;
+            rest = next;
+            let &coding_type = sci.first()?;
+            let lang_at = match coding_type {
                 // Primary audio — LPCM, AC-3, DTS, TrueHD, AC-3+, DTS-HD HR, DTS-HD MA
                 // and secondary audio (AC-3+ secondary, DTS-HD secondary)
-                c::LPCM..=c::DTS_HD_MA | c::AC3_PLUS_SECONDARY | c::DTS_HD_SECONDARY => {
-                    if sci.len() >= 5 {
-                        language = crate::mpls::decode_bd_lang(&sci[2..5]);
-                    }
-                }
+                c::LPCM..=c::DTS_HD_MA | c::AC3_PLUS_SECONDARY | c::DTS_HD_SECONDARY => Some(2),
                 // TextST: coding_type + character_code + 3-byte language
-                c::TEXT_SUBTITLE if sci.len() >= 5 => {
-                    language = crate::mpls::decode_bd_lang(&sci[2..5]);
-                }
+                c::TEXT_SUBTITLE => Some(2),
                 // PG, IG: coding_type + 3-byte language [+ char_code for PG]
-                c::PG | c::IG if sci.len() >= 4 => {
-                    language = crate::mpls::decode_bd_lang(&sci[1..4]);
-                }
-                _ => {}
-            }
-
+                c::PG | c::IG => Some(1),
+                // Video has none.
+                _ => None,
+            };
+            let language = lang_at.and_then(|at| sci.get(at..at + 3));
             out.push(ClpiStream {
-                pid,
+                pid: u16::from_be_bytes([pid_hi, pid_lo]),
                 coding_type,
-                language,
+                language: language
+                    .map(crate::mpls::decode_bd_lang)
+                    .unwrap_or_default(),
             });
-
-            pos = sci_end;
         }
     }
     Some(out)

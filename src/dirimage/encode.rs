@@ -21,7 +21,7 @@
 
 use super::layout::{DirNode, Layout};
 use crate::error::{Error, Result};
-use crate::udf::descriptor_crc16 as crc16;
+use crate::udf::{descriptor_crc16 as crc16, tag_checksum};
 use std::collections::BTreeMap;
 
 // Logical block / sector size; aliases crate::consts::SECTOR_BYTES so the
@@ -61,7 +61,6 @@ pub(super) type MetaSectors = BTreeMap<u32, Box<[u8; SECTOR]>>;
 fn finish_tag(buf: &mut [u8], tag_id: u16, tag_loc: u32, desc_len: usize) {
     buf[0..2].copy_from_slice(&tag_id.to_le_bytes());
     buf[2..4].copy_from_slice(&DESC_VERSION.to_le_bytes());
-    buf[4] = 0; // checksum, filled below
     buf[5] = 0; // reserved
     buf[6..8].copy_from_slice(&0u16.to_le_bytes()); // tag serial number
     let crc_len = desc_len - 16;
@@ -69,14 +68,7 @@ fn finish_tag(buf: &mut [u8], tag_id: u16, tag_loc: u32, desc_len: usize) {
     buf[8..10].copy_from_slice(&crc.to_le_bytes());
     buf[10..12].copy_from_slice(&(crc_len as u16).to_le_bytes());
     buf[12..16].copy_from_slice(&tag_loc.to_le_bytes());
-    // ECMA-167 3/7.2.3: sum of bytes 0..16 EXCLUDING byte 4, modulo 256.
-    let sum: u32 = buf[0..16]
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| *i != 4)
-        .map(|(_, b)| *b as u32)
-        .sum();
-    buf[4] = (sum % 256) as u8;
+    buf[4] = tag_checksum(buf);
 }
 
 /// ECMA-167 1/7.2.1 charspec: type 0 (CS0) + "OSTA Compressed Unicode".
@@ -428,25 +420,24 @@ fn file_entry(
     Ok(s)
 }
 
+// File characteristics of a File Identifier Descriptor: a directory, and the parent's entry.
+const FID_DIR: u8 = 0x02;
+const FID_PARENT: u8 = 0x08;
+
 // ECMA-167 4/14.4 File Identifier Descriptor, appended to buf. FIDs pack with no padding beyond
 // the mandated 4-byte alignment and may span logical blocks.
-fn push_fid(buf: &mut Vec<u8>, name: &str, icb_lba: u32, is_dir: bool, is_parent: bool) {
+fn push_fid(buf: &mut Vec<u8>, dir: &DirNode, name: &str, icb_lba: u32, chars: u8) {
     let start = buf.len();
-    let name_field: Vec<u8> = if is_parent {
-        Vec::new()
-    } else {
-        encode_cs0(name)
+    let is_parent = chars & FID_PARENT != 0;
+    let name_field = match is_parent {
+        true => Vec::new(),
+        false => encode_cs0(name),
     };
     let l_fi = name_field.len();
-    let mut fid = vec![0u8; 38];
+    let len = super::layout::fid_len(name, is_parent);
+    buf.resize(start + len, 0);
+    let fid = &mut buf[start..];
     fid[16..18].copy_from_slice(&1u16.to_le_bytes()); // file version number
-    let mut chars = 0u8;
-    if is_dir {
-        chars |= 0x02;
-    }
-    if is_parent {
-        chars |= 0x08;
-    }
     fid[18] = chars;
     // Planner enforces `layout::MAX_CS0_NAME_BYTES` so this can't wrap in
     // practice; the assert states that invariant where it's relied on
@@ -458,44 +449,25 @@ fn push_fid(buf: &mut Vec<u8>, name: &str, icb_lba: u32, is_dir: bool, is_parent
     fid[19] = l_fi as u8;
     put_long_ad(&mut fid[20..36], SECTOR as u32, icb_lba);
     fid[36..38].copy_from_slice(&0u16.to_le_bytes()); // length of implementation use
-    buf.extend_from_slice(&fid);
-    buf.extend_from_slice(&name_field);
-    buf.resize(start + super::layout::fid_len(name, is_parent), 0);
+    fid[38..38 + l_fi].copy_from_slice(&name_field);
     // The padding is a field of the descriptor (ECMA-167 4/14.4.9), so the checksum covers it.
-    // The tag location is patched later.
-    let len = buf.len() - start;
-    finish_tag(&mut buf[start..], 257, 0, len);
+    // ECMA-167 3/7.2.2 makes the tag location the block of the descriptor, and a FID that
+    // spans two blocks records the block it STARTS in.
+    let block = dir.data_lba + (start / SECTOR) as u32;
+    finish_tag(fid, 257, block, len);
 }
 
 /// Serialize one directory's FID list (parent entry first, then children).
-pub(super) fn dir_fids(dir: &DirNode) -> Vec<u8> {
+fn dir_fids(dir: &DirNode) -> Vec<u8> {
     let mut buf = Vec::new();
-    push_fid(&mut buf, "", dir.parent_icb_lba, true, true);
+    push_fid(&mut buf, dir, "", dir.parent_icb_lba, FID_DIR | FID_PARENT);
     for sub in &dir.dirs {
-        push_fid(&mut buf, &sub.name, sub.icb_lba, true, false);
+        push_fid(&mut buf, dir, &sub.name, sub.icb_lba, FID_DIR);
     }
     for f in &dir.files {
-        push_fid(&mut buf, &f.name, f.icb_lba, false, false);
+        push_fid(&mut buf, dir, &f.name, f.icb_lba, 0);
     }
     buf
-}
-
-/// Patch every FID's tag location to the block it actually lands in. ECMA-167
-/// 3/7.2.2 makes the tag location the block of the descriptor, and a FID that
-/// spans two blocks records the block it STARTS in.
-fn fix_fid_tag_locations(buf: &mut [u8], first_block: u32) {
-    let mut pos = 0usize;
-    while pos + 38 <= buf.len() {
-        let l_fi = buf[pos + 19] as usize;
-        let l_iu = u16::from_le_bytes([buf[pos + 36], buf[pos + 37]]) as usize;
-        let len = (38 + l_iu + l_fi).div_ceil(4) * 4;
-        if pos + len > buf.len() {
-            break;
-        }
-        let block = first_block + (pos / SECTOR) as u32;
-        finish_tag(&mut buf[pos..pos + len], 257, block, len);
-        pos += len;
-    }
 }
 
 // ── Whole-image assembly ────────────────────────────────────────────────────
@@ -538,8 +510,7 @@ fn write_vds(out: &mut MetaSectors, layout: &Layout, start: u32) {
 /// Recursively emit one directory's File Entry and FID list, then its
 /// children's.
 fn write_dir(out: &mut MetaSectors, layout: &Layout, dir: &DirNode) -> Result<()> {
-    let mut fids = dir_fids(dir);
-    fix_fid_tag_locations(&mut fids, dir.data_lba);
+    let fids = dir_fids(dir);
     debug_assert_eq!(fids.len(), dir.data_bytes as usize);
 
     // Link count is 1 (own FID in parent) plus one per child dir's parent FID.
@@ -597,13 +568,12 @@ pub(super) fn encode(layout: &Layout) -> Result<MetaSectors> {
     );
     out.insert(LVID_START + 1, terminating(LVID_START + 1));
 
-    let avdp = anchor(MAIN_VDS_START, RESERVE_VDS_START, VDS_SECTORS, ANCHOR_LBA);
-    out.insert(ANCHOR_LBA, avdp);
-    let last = layout.total_sectors - 1;
-    out.insert(
-        last,
-        anchor(MAIN_VDS_START, RESERVE_VDS_START, VDS_SECTORS, last),
-    );
+    for lba in [ANCHOR_LBA, layout.total_sectors - 1] {
+        out.insert(
+            lba,
+            anchor(MAIN_VDS_START, RESERVE_VDS_START, VDS_SECTORS, lba),
+        );
+    }
 
     // Partition block 0 must hold the File Set Descriptor: `read_filesystem`
     // reads exactly `metadata_start` (== partition start on a single-partition

@@ -10,8 +10,8 @@
 //! equal signal it never clears.
 
 use super::pgs_forced_probe::{
-    MAX_EXTENT_FAILURES, PROBE_BUDGET_SECTORS, PROMOTE_MIN_DISPLAY_SETS, SampleWindow, StopReason,
-    plan_windows,
+    MAX_EXTENT_FAILURES, PROBE_BUDGET_SECTORS, PROMOTE_MIN_DISPLAY_SETS, SampleWindow, Sampled,
+    StopReason, plan_windows,
 };
 use crate::consts::SECTOR_BYTES;
 use crate::disc::{Codec, DiscTitle, Extent, LabelQualifier, Stream};
@@ -151,11 +151,7 @@ impl SpuEvidence {
 #[derive(Default)]
 pub(crate) struct DvdForcedProbeCache {
     known: HashMap<Vec<(u32, u32)>, TitleEvidence>,
-    // Sectors planned for the titles probed so far, as sorted, merged ranges.
-    seen: Vec<(u32, u32)>,
-    // Sectors read for titles made mostly of those, and whether running out was logged.
-    repeated: u32,
-    warned: bool,
+    sampled: Sampled,
     bad: Vec<BadRun>,
     searches: KeySearches,
 }
@@ -319,24 +315,22 @@ pub(crate) fn probe_and_set_forced(
         apply_forced(title, &forced, true);
         return;
     }
-    // A run that failed too often and lies whole in this title's plan would fail it again.
     // What this title will sample, not its whole extents: a thin sample of a play-all does not
     // make an episode's own a repeat.
-    let mut cells: Vec<(u32, u32)> = sample_plan(&title.extents)
+    let cells: Vec<(u32, u32)> = sample_plan(&title.extents)
         .1
         .iter()
         .flat_map(|w| title_runs(&title.extents, w.offset, w.len))
         .map(|(_, lba, n)| (lba, n))
         .collect();
-    let hopeless = cache.bad.iter().any(|b| b.tries >= MAX_EXTENT_FAILURES)
-        && cells.iter().any(|&(lba, n)| {
-            let end = u64::from(lba) + u64::from(n);
-            cache.bad.iter().any(|b| {
-                b.tries >= MAX_EXTENT_FAILURES
-                    && lba <= b.start
-                    && u64::from(b.start) + u64::from(b.sectors) <= end
-            })
-        });
+    // A run that failed too often and lies whole in this title's plan would fail it again.
+    let end = |at: u32, n: u32| u64::from(at) + u64::from(n);
+    let hopeless = cache.bad.iter().any(|b| {
+        b.tries >= MAX_EXTENT_FAILURES
+            && cells
+                .iter()
+                .any(|&(lba, n)| lba <= b.start && end(b.start, b.sectors) <= end(lba, n))
+    });
     if hopeless {
         tracing::debug!(
             target: "freemkv::scan",
@@ -346,18 +340,8 @@ pub(crate) fn probe_and_set_forced(
         return;
     }
 
-    cells.sort();
-    let cells = crate::udf::merge_ranges(&cells);
-    let total: u64 = cells.iter().map(|c| u64::from(c.1)).sum();
-    let repeat = shared_sectors(&cells, &cache.seen) * 2 > total;
-    if repeat && cache.repeated >= REPEAT_BUDGET_SECTORS {
-        if !std::mem::replace(&mut cache.warned, true) {
-            tracing::warn!(
-                target: "freemkv::scan",
-                title = title.playlist_id,
-                "forced-subtitle probe budget spent on repeated cells; such titles keep their IFO flags"
-            );
-        }
+    let (cells, repeat) = cache.sampled.judge(cells);
+    if repeat && cache.sampled.spent(REPEAT_BUDGET_SECTORS, title) {
         return;
     }
 
@@ -370,16 +354,10 @@ pub(crate) fn probe_and_set_forced(
         &mut cache.bad,
         &mut cache.searches,
     );
-    if repeat {
-        // A key search is reading too.
-        let searched = cache.searches.tried - before;
-        cache.repeated = cache
-            .repeated
-            .saturating_add(sectors_read.saturating_add(searched));
-    }
-    cache.seen.extend_from_slice(&cells);
-    cache.seen.sort();
-    cache.seen = crate::udf::merge_ranges(&cache.seen);
+    // A key search is reading too.
+    let searched = cache.searches.tried - before;
+    let read = sectors_read.saturating_add(searched);
+    cache.sampled.note(&cells, repeat, read);
     let conclusive = stop.absence_is_conclusive();
     let forced = apply_forced(title, &verdicts(&evidence, sampled), conclusive);
     tracing::debug!(
@@ -402,22 +380,6 @@ pub(crate) fn probe_and_set_forced(
             "forced-subtitle probe cut short; no verdict taken and nothing cached"
         );
     }
-}
-
-// Sectors two lists of sorted, merged ranges have in common.
-pub(super) fn shared_sectors(a: &[(u32, u32)], b: &[(u32, u32)]) -> u64 {
-    let end = |r: (u32, u32)| u64::from(r.0) + u64::from(r.1);
-    let (mut i, mut j, mut shared) = (0, 0, 0u64);
-    while let (Some(&x), Some(&y)) = (a.get(i), b.get(j)) {
-        let from = u64::from(x.0.max(y.0));
-        shared += end(x).min(end(y)).saturating_sub(from);
-        if end(x) <= end(y) {
-            i += 1;
-        } else {
-            j += 1;
-        }
-    }
-    shared
 }
 
 // The disc runs that title sectors `offset..offset + len` cover, counting along `extents` in
