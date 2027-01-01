@@ -327,9 +327,8 @@ impl Mpeg2Parser {
             frame: Frame {
                 pts_ns: 0,
                 keyframe,
-                // The assembler attributes the concealed-gap flag to the AU whose
-                // own bytes begin after the gap — the first post-gap picture — so
-                // it rides through GOP buffering/reorder to the ResyncGate.
+                // Set on the picture a gap cut and on the first one after it; it rides through
+                // GOP buffering to the ResyncGate.
                 discontinuity: au.discontinuity | std::mem::take(&mut self.headless_gap),
                 data,
                 duration_ns: None,
@@ -413,10 +412,7 @@ impl Mpeg2Parser {
                 break;
             }
         }
-        if self.origin_pts_ns.is_none() {
-            self.origin_pts_ns = self.last_unrated_pts;
-        }
-        let origin = self.origin_pts_ns.unwrap_or(0);
+        let origin = self.origin_pts_ns.or(self.last_unrated_pts).unwrap_or(0);
         let keep = self.decodable(joined);
         let gop = std::mem::take(&mut self.gop_buf);
         for ((i, mut bp), keep) in gop.into_iter().enumerate().zip(keep) {
