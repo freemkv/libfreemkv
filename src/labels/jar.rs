@@ -248,6 +248,10 @@ const EOCD_SEARCH: u64 = 65_535 + 22;
 pub(crate) const MAX_EOCD_PROBES: usize = 4;
 // Central-directory file header signature.
 const CDFH_SIG: &[u8; 4] = b"PK\x01\x02";
+// Cap on the central directory of a jar opened in place: about 200,000 entries.
+const MAX_CENTRAL_DIR_BYTES: u64 = 16 * 1024 * 1024;
+// ZIP64 end-of-central-directory locator: 20 bytes, directly before the EOCD.
+const ZIP64_LOCATOR_SIG: &[u8; 4] = b"PK\x06\x07";
 
 /// `Read + Seek` over a UDF file's absolute `(lba, byte length)` extents, fetching
 /// sectors on demand (one cached chunk, aligned to the read direction). Reads end at
@@ -318,7 +322,17 @@ impl<'a> ExtentReader<'a> {
             } else {
                 continue;
             };
-            self.cache_span(tail_start)?;
+            // With ZIP64 the zip reader takes the directory's size from a record not checked here.
+            let zip64 = match at.checked_sub(20) {
+                Some(l) => tail[l..l + 4] == ZIP64_LOCATOR_SIG[..],
+                None => eocd >= 20, // hidden before the tail: cannot be ruled out
+            };
+            if zip64 || cd_size > MAX_CENTRAL_DIR_BYTES {
+                tracing::warn!(cd_size, zip64, "jar: central directory not opened in place");
+                return None;
+            }
+            self.buf = tail;
+            self.buf_start = tail_start;
             return Some(offset);
         }
         None
@@ -364,6 +378,7 @@ impl<'a> ExtentReader<'a> {
         for &(lba, len) in &self.extents {
             if from < base + len {
                 if to > base + len {
+                    self.pos = from;
                     return self.fill(false);
                 }
                 let first = (from - base) / 2048;
