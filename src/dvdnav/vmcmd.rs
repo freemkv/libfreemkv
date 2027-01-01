@@ -5,8 +5,9 @@
 //!
 //! Bit model: the 8 bytes are a big-endian 64-bit word. `byte0` bits 7-5 are the
 //! command **type**; for type 1, `byte0` bit 4 selects Link (0) vs Jump (1), and
-//! `byte1` bits 3-0 are the sub-command. Compare predicates live in `byte1`
-//! bits 6-4 with the operands in bytes 2-5.
+//! `byte1` bits 3-0 are the sub-command. Compare predicates live in `byte1` bits 6-4; the
+//! operands are in bytes 2-5, or partly or wholly in bytes 6-7, by command type (`if_v1`,
+//! `if_v2`, `if_v3`).
 
 // Pure decode: no I/O, numeric semantics only. The registers and the executor are in
 // `super::nav`.
