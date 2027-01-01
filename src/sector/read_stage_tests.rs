@@ -1764,3 +1764,39 @@ fn a_probe_past_a_gap_counts_no_blanked_unit() {
     drain(&mut s, 2000, 0);
     assert_eq!(blanked.units(), 1);
 }
+
+// Ones, but for an I/O error on any read that touches `bad`.
+struct BadRange {
+    capacity: u32,
+    bad: std::ops::Range<u32>,
+}
+
+impl SectorSource for BadRange {
+    fn capacity_sectors(&self) -> u32 {
+        self.capacity
+    }
+    fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], _: bool) -> Result<usize> {
+        if lba < self.bad.end && lba + u32::from(count) > self.bad.start {
+            return Err(Error::IoError {
+                source: io::Error::from_raw_os_error(5),
+            });
+        }
+        let bytes = usize::from(count) * SECTOR_BYTES;
+        buf[..bytes].fill(1);
+        Ok(bytes)
+    }
+}
+
+#[test]
+fn a_bad_range_in_an_image_is_a_counted_hole() {
+    let mut reader = BadRange {
+        capacity: 60,
+        bad: 40..41,
+    };
+    let mut walk = walk_over(60, ReadPolicy::Recover { batch: 60 }, 3, &Ctx::default());
+    let mut buf = Vec::new();
+    assert!(matches!(walk.next(&mut reader, &mut buf), Ok(true)));
+    assert_eq!(walk.loss().bytes(), 21 * 2048);
+    assert!(buf[..39 * SECTOR_BYTES].iter().all(|&b| b == 1));
+    assert!(buf[39 * SECTOR_BYTES..].iter().all(|&b| b == 0));
+}

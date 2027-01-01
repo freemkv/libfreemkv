@@ -454,3 +454,19 @@ fn slipped_ts_matches_the_plain_form() {
     }
     assert!(slipped > 100 && slipped < cases.len(), "{slipped}");
 }
+
+#[test]
+fn a_byte_stream_of_an_hd_dvd_names_the_aacs_key() {
+    use crate::aacs::hddvd::encrypt_pack;
+    use crate::aacs::hddvd::tests::{audio_pack, cpi, nav_pack};
+    let cpi = cpi(1, 1);
+    let mut ps = nav_pack(&cpi);
+    let mut audio = audio_pack(3);
+    encrypt_pack(&mut audio, &[0x42; 16], &cpi);
+    ps.extend(audio);
+    let mut out = Vec::new();
+    let e = Stage::lazy(Cursor::new(ps), false)
+        .read_to_end(&mut out)
+        .unwrap_err();
+    assert_eq!(error_code(&e), Some(E_NO_DISC_KEY));
+}

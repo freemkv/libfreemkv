@@ -1675,3 +1675,45 @@ fn the_pass_through_warning_says_if_the_search_was_whole() {
         "{events:?}"
     );
 }
+
+#[test]
+fn packs_a_files_key_does_not_open_stay_scrambled_and_count() {
+    let mut css = disc_keys(&[&[(10, 3)]]);
+    let (first, first_plain) = crate::css::checkable_sectors(&A, 1, 1);
+    let foreign = crate::css::checkable_sectors(&C, 1, 2).0;
+    let (last, last_plain) = crate::css::checkable_sectors(&A, 1, 3);
+    let mut buf = [first, foreign.clone(), last].concat();
+    css.decrypt(10, &mut buf, &mut DecryptKeys::None).unwrap();
+    assert!(buf == [first_plain, foreign, last_plain].concat());
+    assert_eq!(css.take_unopened(), 1);
+}
+
+// A scan that gave no key may still have proven that the file's packs are ciphertext.
+#[test]
+fn packs_before_proven_ciphertext_are_counted() {
+    let mut css = disc_keys(&[&[(0, 200_000)]]);
+    css.groups[0].keys = DecryptKeys::None;
+    let (wire, _) = sector(&B, false);
+    let calls = std::cell::Cell::new(0);
+    let mut scan = |_: &[Extent]| {
+        calls.set(calls.get() + 1);
+        let mut marks = Marks::default();
+        for _ in 0..4 {
+            marks.add(Verdict::Fail);
+        }
+        found(None).map(|s| Search {
+            looked: false,
+            missed: true,
+            marks,
+            ..s
+        })
+    };
+    for at in [60_000, 60_100] {
+        let mut buf = wire.clone();
+        css.decrypt_scanning(at, &mut buf, &mut DecryptKeys::None, &mut scan)
+            .unwrap();
+        assert!(buf == wire);
+        assert_eq!(css.take_unopened(), 1, "at {at}");
+        assert_eq!(calls.get(), 2, "at {at}");
+    }
+}

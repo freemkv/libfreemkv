@@ -567,3 +567,21 @@ fn an_oversized_title_key_file_is_no_candidate() {
         ["/AACS/VTKF001.AACS"]
     );
 }
+
+#[test]
+fn a_title_key_file_is_sized_as_its_path_opens_it() {
+    let shadowed = [
+        ("VTKF000.AACS", 64 << 20),
+        ("vtkf000.aacs", 2480),
+        ("VTKF001.AACS", 2480),
+    ];
+    assert_eq!(
+        hddvd_unit_key_paths_sized(&shadowed, &[]),
+        ["/AACS/VTKF001.AACS"]
+    );
+    let twice = [("VTKF001.AACS", 2480), ("vtkf001.aacs", 2480)];
+    assert_eq!(
+        hddvd_unit_key_paths_sized(&twice, &[]),
+        ["/AACS/VTKF001.AACS"]
+    );
+}
