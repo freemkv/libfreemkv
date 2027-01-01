@@ -452,10 +452,6 @@ static io_service_t find_bdsvc_by_bsd_name(mach_port_t mp, const char *bsd_name)
     return for_each_optical_service(mp, visit_bsd_name, (void *)bsd_name);
 }
 
-// Find the optical service that owns the given BSD name by walking from
-// IOMedia upward. Used as fallback when bdsvc_to_bsd_name fails
-// (e.g. disc under exclusive access, no IOMedia child).
-// Chain: IOMedia -> IO*BlockStorageDriver -> IO*Services
 // The optical service an IOMedia hangs under (retained), or 0 for any other disk.
 static io_service_t optical_service_of_media(io_registry_entry_t media) {
     io_registry_entry_t driver = find_parent_of_class(media, k_optical_drivers);
@@ -465,6 +461,8 @@ static io_service_t optical_service_of_media(io_registry_entry_t media) {
     return bdsvc;
 }
 
+// As above, walking up from IOMedia: the fallback for when bdsvc_to_bsd_name fails (e.g. a disc
+// under exclusive access). Chain: IOMedia -> IO*BlockStorageDriver -> IO*Services.
 static io_service_t find_bdsvc_from_iomedia(mach_port_t mp, const char *bsd_name) {
     CFMutableDictionaryRef matching = IOServiceMatching("IOMedia");
     if (!matching) return 0;
@@ -868,6 +866,7 @@ void shim_close(void) {
         g_handle.plugin = NULL;
     }
     g_handle.exclusive = 0;
+    g_da_bsd[0] = 0;
     __atomic_store_n(&g_held_id, 0, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_handle_lock);
 }

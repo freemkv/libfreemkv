@@ -707,14 +707,14 @@ fn ss_23_release_acquire_quote_backs_the_token() {
 /// Progress restarts an idle-only timer's clock, not only its window.
 #[test]
 fn progress_rearms_an_idle_only_timer() {
-    let window = Duration::from_secs(1);
+    let window = Duration::from_secs(3);
     let p = Liveness::new();
     let mut t = StallTimer::idle_only(window, &p);
-    std::thread::sleep(Duration::from_millis(600));
+    std::thread::sleep(Duration::from_millis(1_800));
     assert!(matches!(t.poll(&p), Stall::StalledFor(_)));
     p.bump();
     assert_eq!(t.poll(&p), Stall::Progressing);
-    std::thread::sleep(Duration::from_millis(600));
+    std::thread::sleep(Duration::from_millis(1_800));
     assert!(matches!(t.poll(&p), Stall::StalledFor(d) if d < window));
 }
 

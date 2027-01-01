@@ -467,7 +467,7 @@ pub fn open(device: &Path) -> Result<Box<dyn ScsiTransport>> {
 }
 
 // Held by a test that opens a real drive, so it cannot race the shim selftests.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_os = "macos", feature = "rip"))]
 pub(crate) fn shim_test_lock() -> std::sync::MutexGuard<'static, ()> {
     macos::SHIM_TEST_LOCK
         .lock()
@@ -578,14 +578,12 @@ pub fn list_drives() -> Vec<DriveInfo> {
 
 /// Whether the drive at `path` holds a disc ([`DiscPresence`]).
 ///
-/// Issues TEST UNIT READY (cheapest SCSI op, no data transfer), re-issued after
-/// a UNIT ATTENTION (up to 4 times), and classifies the sense (derived from
-/// MMC-6 Table F.3). On macOS the answer comes from IOKit: `Present`, `Absent`, or `Settling`
-/// while this process holds the drive.
+/// Issues TEST UNIT READY, re-issued after a UNIT ATTENTION (up to 4 times), and classifies the
+/// sense (MMC-6 Table F.3). On macOS the answer comes from IOKit: `Present`, `Absent`, or
+/// `Settling` while this process holds the drive.
 ///
-/// **No internal recovery.** A wedged target surfaces as `Err(Error::ScsiError)` with `status
-/// == SCSI_STATUS_TRANSPORT_FAILURE` and `sense: None`, no bus/USB reset, no retry. Other
-/// non-NOT-READY sense is also `Err`.
+/// **No internal recovery**, no retry or reset: a wedged target is `Err(Error::ScsiError)` with
+/// status `SCSI_STATUS_TRANSPORT_FAILURE`. Other non-NOT-READY sense is also `Err`.
 pub fn disc_presence(path: &Path) -> Result<DiscPresence> {
     disc_presence_probe(path).map(|p| p.presence)
 }

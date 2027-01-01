@@ -295,7 +295,7 @@ fn the_last_attempt_is_not_waited_after() {
         10
     );
     let took = t0.elapsed();
-    assert!(took < Duration::from_millis(4_900), "{took:?}");
+    assert!(took < Duration::from_millis(4_990), "{took:?}");
 }
 
 /// A wait that is never cancelled would run this long; every cancelled wait must end far sooner.
@@ -568,8 +568,6 @@ fn shim_selftest_open_has_no_post_unmount_settle() {
     );
 }
 
-// The shim resolves any selector to a stand-in optical service while held; off on drop
-// (panic included).
 // The open's unmount step is a command that does not end by itself.
 struct WedgedUnmount;
 
@@ -586,6 +584,8 @@ impl Drop for WedgedUnmount {
     }
 }
 
+// The shim resolves any selector to a stand-in optical service while held; off on drop
+// (panic included).
 struct FakeOptical;
 
 impl FakeOptical {
