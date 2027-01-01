@@ -288,9 +288,12 @@ fn choose_dominant(scored: &[(u16, u64, usize)]) -> Option<u16> {
     }
 }
 
-// The jar ids of every AUTOSTART application across all `.bdjo` files. Empty when any
-// BDJO is unreadable or they are too much to read (a partial set would hide jars) —
-// Tier 2 then scans all.
+// Cap on distinct autostart jar ids: real discs name a few.
+const MAX_AUTOSTART_JARS: usize = if cfg!(test) { 64 } else { 4096 };
+
+// The jar ids of every AUTOSTART application across all `.bdjo` files. Empty when any BDJO is
+// unreadable, or they are too much to read or name too many jars (a partial set would hide
+// jars) — Tier 2 then scans all.
 fn autostart_jar_ids(reader: &mut dyn SectorSource, udf: &UdfFs) -> HashSet<String> {
     let mut out = HashSet::new();
     let Some(dir) = udf.find_dir("/BDMV/BDJO") else {
@@ -312,6 +315,12 @@ fn autostart_jar_ids(reader: &mut dyn SectorSource, udf: &UdfFs) -> HashSet<Stri
         for app in apps.iter().filter(|a| a.is_autostart()) {
             for id in app.jar_ids() {
                 out.insert(id);
+                if out.len() > MAX_AUTOSTART_JARS {
+                    tracing::warn!(
+                        "bdj menu-walk: too many autostart jars named; every jar is searched"
+                    );
+                    return HashSet::new();
+                }
             }
         }
     }
