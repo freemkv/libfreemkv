@@ -861,52 +861,7 @@ fn parse_playlist_unreadable_clip_icb_yields_no_title() {
 // code, while the (degraded 2D) title still ships.
 #[test]
 fn parse_playlist_logs_a_non_absence_ssif_failure_the_m2ts_fallback_hid() {
-    let mut disc = MemDisc::new();
-    let bdmv = DirSpec {
-        name: "BDMV".to_string(),
-        icb_lba: 20,
-        dir_data_lba: 21,
-        files: Vec::new(),
-        subdirs: vec![
-            DirSpec {
-                name: "STREAM".to_string(),
-                icb_lba: 22,
-                dir_data_lba: 23,
-                // The base view is healthy and resolves normally.
-                files: vec![file("00001.m2ts", 100, 5000, 1000 * 2048, true)],
-                subdirs: vec![DirSpec {
-                    name: "SSIF".to_string(),
-                    icb_lba: 26,
-                    dir_data_lba: 27,
-                    files: vec![file("00001.ssif", 104, 6000, 4096, false)],
-                    subdirs: vec![],
-                }],
-            },
-            DirSpec {
-                name: "CLIPINF".to_string(),
-                icb_lba: 24,
-                dir_data_lba: 25,
-                files: vec![file_with("00001.clpi", 102, 8000, build_clpi(4000), false)],
-                subdirs: vec![],
-            },
-        ],
-    };
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![bdmv],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    // Corrupt ONLY the SSIF's descriptor tag: structurally valid ICB
-    // behind a tag the parser rejects, i.e. what a garbled sector looks
-    // like. Not an absence — the directory entry is still there.
-    let mut icb = build_file_icb(4096, 6000, false);
-    icb[0..2].copy_from_slice(&999u16.to_le_bytes());
-    disc.put_bytes(PART_START + 104, &icb);
-    let udf = udf::read_filesystem(&mut disc).expect("fs");
+    let (mut disc, udf) = ssif_fallback_fs();
 
     // The fixture must really produce a NON-ABSENCE error on the SSIF and
     // a clean resolve on the .m2ts, or the behaviour under test is never
@@ -3662,4 +3617,78 @@ fn read_meta_title_falls_back_past_an_unusable_english_file() {
         Disc::read_meta_title(&mut src, &udf).as_deref(),
         Some("Der Film")
     );
+}
+
+// A healthy `00001.m2ts` beside a `00001.ssif` whose descriptor does not parse.
+fn ssif_fallback_fs() -> (MemDisc, udf::UdfFs) {
+    let mut disc = MemDisc::new();
+    let bdmv = DirSpec {
+        name: "BDMV".to_string(),
+        icb_lba: 20,
+        dir_data_lba: 21,
+        files: Vec::new(),
+        subdirs: vec![
+            DirSpec {
+                name: "STREAM".to_string(),
+                icb_lba: 22,
+                dir_data_lba: 23,
+                // The base view is healthy and resolves normally.
+                files: vec![file("00001.m2ts", 100, 5000, 1000 * 2048, true)],
+                subdirs: vec![DirSpec {
+                    name: "SSIF".to_string(),
+                    icb_lba: 26,
+                    dir_data_lba: 27,
+                    files: vec![file("00001.ssif", 104, 6000, 4096, false)],
+                    subdirs: vec![],
+                }],
+            },
+            DirSpec {
+                name: "CLIPINF".to_string(),
+                icb_lba: 24,
+                dir_data_lba: 25,
+                files: vec![file_with("00001.clpi", 102, 8000, build_clpi(4000), false)],
+                subdirs: vec![],
+            },
+        ],
+    };
+    let root = DirSpec {
+        name: String::new(),
+        icb_lba: 10,
+        dir_data_lba: 11,
+        files: Vec::new(),
+        subdirs: vec![bdmv],
+    };
+    build_udf_skeleton(&mut disc, 10);
+    lay_dir(&mut disc, &root);
+    // Corrupt ONLY the SSIF's descriptor tag: structurally valid ICB
+    // behind a tag the parser rejects, i.e. what a garbled sector looks
+    // like. Not an absence — the directory entry is still there.
+    let mut icb = build_file_icb(4096, 6000, false);
+    icb[0..2].copy_from_slice(&999u16.to_le_bytes());
+    disc.put_bytes(PART_START + 104, &icb);
+    let udf = udf::read_filesystem(&mut disc).expect("fs");
+
+    (disc, udf)
+}
+
+// An unclean resolution is kept for replay, so its list is paid for like a clean one.
+#[test]
+fn a_remembered_fallback_resolution_is_charged_once() {
+    let (mut disc, udf) = ssif_fallback_fs();
+    let pi = PiSpec {
+        clip_id: *b"00001",
+        in_time: 0,
+        out_time: 60 * 45000,
+    };
+    let mpls = build_mpls(&[pi], (0, 0, 0, 0, 0, 0, 0, 0), &[], &[]);
+    let mut memo = ClipMemo::new(&udf);
+    let mut cost = || {
+        let before = memo.room;
+        Disc::parse_playlist_memo(&mut disc, &udf, "00001.mpls", &mpls, &mut memo, &mut true)
+            .expect("scan")
+            .expect("title");
+        before - memo.room
+    };
+    let (first, second) = (cost(), cost());
+    assert_eq!(first - second, std::mem::size_of::<Extent>());
 }
