@@ -2420,7 +2420,7 @@ impl Disc {
     }
 
     fn scan_live(session: &mut Drive, opts: &ScanOptions) -> Result<Self> {
-        let dvd = session.disc_is_dvd();
+        let dvd = session.disc_is_dvd()?;
         // Max read speed; removes riplock on DVD.
         session.set_speed(Drive::SPEED_MAX_KBPS);
         match session.read_speed_kbs() {

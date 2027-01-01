@@ -1065,10 +1065,10 @@ impl Drive {
         &self.device_path
     }
 
-    // Current mounted-disc profile from GET CONFIGURATION (Current Profile,
-    // bytes 6-7). DVD is 0x0010..=0x001F, BD 0x0040..=0x0043. Stock MMC
-    // command, works before any drive unlock. None if unreadable.
-    fn current_profile(&mut self) -> Option<u16> {
+    // Current mounted-disc profile from GET CONFIGURATION (Current Profile, bytes 6-7), a stock
+    // MMC command that works before any unlock. `None` if the drive does not tell; only a Stop
+    // is an error.
+    fn current_profile(&mut self) -> Result<Option<u16>> {
         let cdb = [
             crate::scsi::SCSI_GET_CONFIGURATION,
             0x00, // RT=0: header carries the Current Profile
@@ -1081,26 +1081,40 @@ impl Drive {
             0x08, // allocation length = 8 (header only)
             0x00,
         ];
-        let mut buf = [0u8; 8];
-        let r = self
-            .exec(
-                &cdb,
-                crate::scsi::DataDirection::FromDevice,
-                &mut buf,
-                5_000,
-            )
-            .ok()?;
-        if r.bytes_transferred >= 8 {
-            Some(((buf[6] as u16) << 8) | buf[7] as u16)
-        } else {
-            None
+        let (mut faulted, mut attentions) = (false, 0);
+        loop {
+            let mut buf = [0u8; 8];
+            let dir = crate::scsi::DataDirection::FromDevice;
+            let e = match self.exec(&cdb, dir, &mut buf, 5_000) {
+                Ok(r) => {
+                    let profile = u16::from_be_bytes([buf[6], buf[7]]);
+                    return Ok((r.bytes_transferred >= 8).then_some(profile));
+                }
+                Err(Error::Halted) => return Err(Error::Halted),
+                Err(e) => e,
+            };
+            // #75: silence after a transport fault, then ask once more.
+            if e.is_scsi_transport_failure() && !faulted {
+                faulted = true;
+                tracing::warn!(target: "freemkv::drive", phase = "current_profile", error = %e, "transport fault: settling with no commands, then asking once more");
+                self.pause(WAIT_READY_DEAD_BUS_BUDGET)?;
+                continue;
+            }
+            if e.scsi_sense().is_some_and(|s| s.is_unit_attention()) && attentions < 4 {
+                attentions += 1;
+                continue;
+            }
+            tracing::warn!(target: "freemkv::drive", phase = "current_profile", error = %e, "the drive does not tell the disc type; going on as for a disc that is no DVD");
+            return Ok(None);
         }
     }
 
     /// True when the mounted disc is a DVD (profile family `0x0010..=0x001F`,
     /// plus DVD+RW DL `0x002A` and DVD+R DL `0x002B`).
-    pub(crate) fn disc_is_dvd(&mut self) -> bool {
-        matches!(self.current_profile(), Some(p) if (0x0010..=0x001F).contains(&p) || p == 0x002A || p == 0x002B)
+    pub(crate) fn disc_is_dvd(&mut self) -> Result<bool> {
+        Ok(
+            matches!(self.current_profile()?, Some(p) if (0x0010..=0x001F).contains(&p) || p == 0x002A || p == 0x002B),
+        )
     }
 
     /// Initialize drive — drive-prep unlock + init.

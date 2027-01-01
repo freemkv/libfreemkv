@@ -122,7 +122,7 @@ fn every_drive_cdb_goes_through_exec() {
     assert!(d.mode_sense_page(0x2A).is_none());
     assert!(d.read_buffer(2, 0xF1, 16).is_none());
     assert!(d.report_key_rpc_state().is_none());
-    assert!(!d.disc_is_dvd());
+    assert!(matches!(d.disc_is_dvd(), Err(Error::Halted)));
     assert!(!d.enable_recovered_error_reporting());
     assert!(matches!(d.eject(), Err(Error::Halted)));
     assert!(matches!(

@@ -425,7 +425,7 @@ fn disc_is_dvd_matches_only_dvd_profile_family() {
         let mut hdr = vec![0u8; 8];
         hdr[6] = (profile >> 8) as u8;
         hdr[7] = profile as u8;
-        drive_with(hdr).disc_is_dvd()
+        drive_with(hdr).disc_is_dvd().unwrap()
     };
     // DVD family → DVD (skip drive unlock, run stock for CSS).
     assert!(probe(0x0010), "DVD-ROM");
@@ -441,7 +441,7 @@ fn disc_is_dvd_matches_only_dvd_profile_family() {
     // Short / failed GET CONFIGURATION → no Current Profile → NOT DVD,
     // so the drive unlock still runs (safe default).
     assert!(
-        !drive_with(vec![0u8; 4]).disc_is_dvd(),
+        !drive_with(vec![0u8; 4]).disc_is_dvd().unwrap(),
         "short GET CONFIGURATION must default to not-DVD (unlock still runs)"
     );
 }
@@ -2959,7 +2959,7 @@ fn drive_status_without_events_sees_past_one_unit_attention() {
 #[test]
 fn a_unit_attention_does_not_hide_a_dvd() {
     let mut d = Drive::from_transport_for_test(Box::new(OneAttention { asked: false }));
-    assert!(d.disc_is_dvd());
+    assert!(d.disc_is_dvd().unwrap());
 }
 
 // No answer about the default page is no proof against the one read at init.
@@ -2974,4 +2974,43 @@ fn a_drive_that_answers_no_default_page_keeps_its_proof() {
     state.lock().unwrap().returned = true;
     let r = read_a_sector(&mut d);
     assert!(matches!(r, Ok(2048)), "{r:?}");
+}
+
+// A GET CONFIGURATION that faults the transport twice; everything else answers.
+struct FaultsTwice(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl ScsiTransport for FaultsTwice {
+    fn execute(
+        &mut self,
+        cdb: &[u8],
+        _direction: DataDirection,
+        data: &mut [u8],
+        _timeout_ms: u32,
+    ) -> Result<ScsiResult> {
+        if cdb[0] == crate::scsi::SCSI_GET_CONFIGURATION
+            && self.0.fetch_add(1, Ordering::SeqCst) < 2
+        {
+            return Err(Error::ScsiError {
+                opcode: cdb[0],
+                status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+                sense: None,
+            });
+        }
+        data.fill(0);
+        Ok(ScsiResult {
+            status: 0,
+            bytes_transferred: data.len(),
+            sense: [0u8; 32],
+        })
+    }
+}
+
+#[test]
+fn a_disc_type_is_asked_twice_of_a_faulting_drive_and_then_given_up() {
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut d = Drive::from_transport_for_test(Box::new(FaultsTwice(asked.clone())));
+    d.scale_time_for_test(1_000);
+    assert!(matches!(d.disc_is_dvd(), Ok(false)));
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    assert!(d.read(0, 1, &mut [0u8; 2048], false).is_ok());
 }
