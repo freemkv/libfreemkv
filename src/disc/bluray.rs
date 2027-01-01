@@ -267,10 +267,9 @@ impl Disc {
         Self::parse_playlist_memo(reader, udf_fs, filename, data, &mut memo, &mut true)
     }
 
-    // Parse one MPLS playlist into a DiscTitle. `Ok(None)`: under 30 s, or lost, which clears
-    // `complete` (as truncation and a dropped clip do). `Err`: a Stop, a gone source or a dead
-    // bus. A failed clip read is tried `MAX_CLIP_TRIES` times a scan, then replayed; `.clpi`
-    // repeats also share `MAX_CLPI_REPEATS`.
+    // One MPLS playlist as a DiscTitle. `Ok(None)`: under 30 s, or lost, which clears `complete`
+    // (as truncation and a dropped clip do). `Err`: a Stop, a gone source or a dead bus. A failed
+    // clip read is tried `MAX_CLIP_TRIES` times a scan (`.clpi`: `MAX_CLPI_REPEATS` too).
     pub(super) fn parse_playlist_memo(
         reader: &mut dyn SectorSource,
         udf_fs: &udf::UdfFs,
@@ -403,10 +402,8 @@ impl Disc {
                         n
                     }
                     Err(code) => {
-                        // The REAL code, not a fixed one: DiscRead, UdfNotFound and
-                        // ClpiParse are different populations, and flattening them
-                        // would send anyone triaging the first after the third.
-                        // Once per clip: later playlists only replay it.
+                        // The REAL code: DiscRead, UdfNotFound and ClpiParse are different
+                        // populations to triage. Once per clip: later playlists only replay it.
                         if known.is_none() {
                             tracing::warn!(
                                 target: "freemkv::disc",

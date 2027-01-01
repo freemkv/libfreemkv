@@ -2208,10 +2208,8 @@ fn walk_directory(
                     });
                 }
 
-                // Avoid consuming unrelated leaf FEs before extraction reads them.
-                // Only name planning omits leaf sizes, kept private to `read_name_patches`.
-                // A damaged File Entry costs this entry only: a file of unknown size, or an
-                // empty folder.
+                // Leaf FEs are read only for sizes, which only `read_name_patches` omits. A damaged
+                // File Entry costs this entry only: a file of unknown size, or an empty folder.
                 let mut unread = false;
                 let file_size = if read_leaf_sizes || is_dir {
                     match read_file_size(reader, meta, icb_lba) {
