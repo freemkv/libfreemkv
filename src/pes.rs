@@ -273,7 +273,8 @@ pub trait PesSource: Send {
     }
 
     /// Cumulative count of read errors the source skipped past (zero-filled bad sectors,
-    /// blanked damaged units, frames the resync gate dropped).
+    /// blanked damaged units, frames the resync gate dropped, a program
+    /// stream's video it could not carry).
     fn errors(&self) -> u64 {
         0
     }

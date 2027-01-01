@@ -82,6 +82,9 @@ pub struct PipelinedPesStream {
     head_scanned: bool,
     /// Packets of a video `stream_id` other than `video_stream_id`, dropped.
     other_video_packets: u64,
+    /// `mpg://` input with no video it can carry, and whether video packets then arrived.
+    no_video: bool,
+    video_left_out: bool,
     /// Read errors the Read stage skipped past (zero-filled), when it skips.
     read_loss: Option<std::sync::Arc<crate::sector::read_stage::ReadLoss>>,
 }
@@ -201,6 +204,8 @@ impl PipelinedPesStream {
             video_stream_id: None,
             head_scanned: false,
             other_video_packets: 0,
+            no_video: false,
+            video_left_out: false,
         }
     }
 
@@ -209,6 +214,7 @@ impl PipelinedPesStream {
     pub(crate) fn with_video_stream_id(mut self, id: Option<u8>) -> Self {
         self.head_scanned = true;
         self.video_stream_id = id;
+        self.no_video = id.is_none();
         self
     }
 
@@ -332,6 +338,9 @@ impl PipelinedPesStream {
                 && !nav.admit(&mut ps)
             {
                 continue;
+            }
+            if self.no_video && (0xE0..=0xEF).contains(&ps.stream_id) {
+                self.video_left_out = true;
             }
             if let Some(id) = self.video_stream_id
                 && (0xE0..=0xEF).contains(&ps.stream_id)
@@ -539,10 +548,14 @@ impl PesSource for PipelinedPesStream {
     }
 
     fn errors(&self) -> u64 {
-        // Read errors skipped past, blanked units, and frames the B1 gates dropped.
+        // Read errors skipped past, blanked units, frames the B1 gates dropped, and a
+        // program stream's video it could not carry.
         let dropped: u64 = self.resync.iter().map(|g| g.dropped_total()).sum();
         let skips = self.read_loss.as_ref().map_or(0, |l| l.skips());
-        skips + self.blanked.load(std::sync::atomic::Ordering::Relaxed) + dropped
+        skips
+            + self.blanked.load(std::sync::atomic::Ordering::Relaxed)
+            + dropped
+            + u64::from(self.video_left_out)
     }
 
     fn lost_bytes(&self) -> u64 {
