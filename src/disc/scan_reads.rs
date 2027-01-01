@@ -46,7 +46,7 @@ impl<'a> ScanReads<'a> {
 
     /// Over the live scan's buffered reader, which repeats a failed single sector itself: once
     /// more here would cost another two timeouts.
-    pub(super) fn buffered<S>(inner: &'a mut BufferedSectorReader<'_, S>) -> Self
+    pub(crate) fn buffered<S>(inner: &'a mut BufferedSectorReader<'_, S>) -> Self
     where
         S: SectorSource + ?Sized,
     {
@@ -124,10 +124,15 @@ impl<'a> ScanReads<'a> {
 
     // `e` failed the read at `lba` at the transport: damage if the drive still answers.
     fn judge(&mut self, lba: u32, count: u16, e: Error) -> Error {
+        // Asked when the failed read covers the anchor itself: the Volume Recognition
+        // Sequence (ECMA-167 2/8.3).
+        const OTHER_LBA: u32 = 16;
+        let covers = lba <= KNOWN_GOOD_LBA && KNOWN_GOOD_LBA - lba < u32::from(count);
+        let ask = if covers { OTHER_LBA } else { KNOWN_GOOD_LBA };
         let mut sector = [0u8; SECTOR_BYTES];
         let probe = self
             .inner
-            .read_sectors_fua(KNOWN_GOOD_LBA, 1, &mut sector, false, true);
+            .read_sectors_fua(ask, 1, &mut sector, false, true);
         if self.is_bus_fault(&probe) {
             tracing::warn!(
                 target: "freemkv::scan",
