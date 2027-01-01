@@ -34,9 +34,10 @@ pub enum PassKind {
 /// One located bad/not-yet-good range, annotated with the chapter and movie
 /// time it falls in. This is the *rendered* drilldown a client draws: the LBA
 /// and sector count place it on the disc map, while `chapter` and
-/// `time_offset_secs` tell the user *what* is affected. Computed by the library
-/// (which owns the mapfile and title) so no client ever re-derives it. If the
-/// mapfile becomes a mapdb, this type and its producer change; clients don't.
+/// `time_offset_secs` tell the user *what* is affected. Built by
+/// [`locate_ranges`](crate::disc::locate_ranges) from a mapfile's ranges and the title, so no
+/// client re-derives it. The mapfile belongs to the recovery engine: the passes this crate
+/// runs itself report no ranges.
 #[derive(Debug, Clone)]
 pub struct LocatedRange {
     /// First sector (LBA) of the range.

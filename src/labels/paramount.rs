@@ -258,8 +258,8 @@ impl Candidate<'_> {
 }
 
 /// Find the feature playlist element. Order, refined for Sony SM3 UHD:
-///   1. exact `name="Feature"` (case-insensitive) — longest-duration among any,
-///      else first;
+///   1. exact `name="Feature"` (case-insensitive): longest duration, then most audio, then
+///      first;
 ///   2. else any name containing the word "feature" (`_Feature`, `Feature_A`, …)
 ///      with at least one audio slot — longest-duration, else most audio;
 ///   3. else the most-audio playlist overall, breaking ties by longest duration.
@@ -292,7 +292,7 @@ fn find_feature_playlist(text: &str) -> Option<&str> {
         all.push(cand);
     }
 
-    // Tier 1: exact name="Feature" — longest duration, else first. A
+    // Tier 1: exact name="Feature": longest duration, then most audio, then first. A
     // zero-audio exact feature is still valid (its id feeds the hint).
     if let Some(el) = pick(&exact, Key::Duration, false) {
         return Some(el);
