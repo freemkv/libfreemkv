@@ -2920,21 +2920,27 @@ fn a_half_shown_clip_finishes() {
     sink.finish().expect("finishes");
 }
 
-// A single frame with a damaged far time says nothing about how much the window holds.
+// Frames of one damaged far time say nothing about how much the window holds.
 #[test]
-fn one_far_timestamp_does_not_close_the_origin_window() {
+fn far_timestamps_do_not_close_the_origin_window() {
     let fx = fixture(&Opts {
         lpcm: false,
         spu_tracks: 0,
         ..Opts::default()
     });
-    let mut sink = MpgSink::create(Vec::new(), &fx.title).expect("create");
-    let mut far = fx.frames.iter().find(|f| f.track == 1).unwrap().clone();
-    far.pts += 3_600_000 * MS;
-    sink.write(&far).expect("write");
     let video = fx.frames.iter().find(|f| f.track == 0).unwrap();
-    sink.write(video).expect("write");
-    assert!(sink.offset.is_none());
+    for n in [1, 2] {
+        let mut sink = MpgSink::create(Vec::new(), &fx.title).expect("create");
+        let mut far = fx.frames.iter().find(|f| f.track == 1).unwrap().clone();
+        far.pts += 3_600_000 * MS;
+        for _ in 0..n {
+            sink.write(&far).expect("write");
+            far.pts += 24 * MS;
+        }
+        sink.write(video).expect("write");
+        assert!(sink.offset.is_none(), "{n} far frames");
+        assert!(sink.deriver.pending(), "{n} far frames");
+    }
 }
 
 // One sound frame with a damaged early time must not push the whole title back.
@@ -2960,4 +2966,49 @@ fn a_lone_early_timestamp_is_not_the_start() {
         .and_then(|x| x.pts)
         .expect("video");
     assert!(first_video <= ORIGIN_TICKS as u64 + 90_000, "{first_video}");
+}
+
+// One damaged PES time stamps several sound frames: they are not the title's start.
+#[test]
+fn a_run_of_early_timestamps_is_not_the_start() {
+    // `n` frames of the first sound track, 24 ms apart from `from`, ahead of a late title.
+    let early = |from: i64, n: i64| {
+        let mut fx = fixture(&Opts {
+            lpcm: false,
+            spu_tracks: 0,
+            ..Opts::default()
+        });
+        for f in &mut fx.frames {
+            f.pts += 199_500 * MS;
+        }
+        let sound = fx.frames.iter().find(|f| f.track == 1).unwrap().clone();
+        let stamped: Vec<PesFrame> = (0..n)
+            .map(|k| PesFrame {
+                pts: from + k * 24 * MS,
+                ..sound.clone()
+            })
+            .collect();
+        fx.frames.splice(0..0, stamped);
+        fx
+    };
+    let r = run(&early(180_000 * MS, 2));
+    let first_video = r
+        .parsed
+        .pes
+        .iter()
+        .find(|x| x.key.0 == 0xE0)
+        .and_then(|x| x.pts)
+        .expect("video");
+    assert!(first_video <= ORIGIN_TICKS as u64 + 90_000, "{first_video}");
+    assert_eq!(r.counters.origin_dropped, 2);
+    // Over a second of them is a real start.
+    assert_eq!(run(&early(188_000 * MS, 50)).counters.origin_dropped, 0);
+}
+
+#[test]
+fn a_stray_byte_does_not_lose_the_palette() {
+    let clean = crate::mux::codec::dvdsub::format_palette(&[[0, 0x80, 0x80, 0x80]; 16], 720, 576);
+    let stray = [&b"# \xFF\n"[..], &clean[..]].concat();
+    assert!(idx_palette(&stray).is_some());
+    assert_eq!(idx_palette(&stray), idx_palette(&clean));
 }

@@ -1343,3 +1343,24 @@ fn a_huge_parameter_set_is_not_kept_whole() {
         "the source's header is written"
     );
 }
+
+#[test]
+fn a_keyframe_repeats_all_its_parameter_sets_or_none() {
+    let mut seq = vec![0x00, 0x00, 0x01, SC_SEQUENCE_HEADER, 0xC0];
+    seq.resize(4000, 0xAA);
+    let tiny = [
+        &[0x00, 0x00, 0x01, SC_ENTRY_POINT, 0x11, 0x22][..],
+        &[0x00, 0x00, 0x01, SC_FRAME, 0xC0],
+    ]
+    .concat();
+    let mut parser = Vc1Parser::new();
+    let mut frames = parser.parse(&make_pes([seq, tiny.clone()].concat(), Some(0)));
+    for i in 1..=1000 {
+        frames.extend(parser.parse(&make_pes(tiny.clone(), Some(i * 3750))));
+    }
+    let full = frames[0].data.len();
+    let bare = frames.iter().map(|f| f.data.len()).min().unwrap();
+    assert!(bare < 16, "{bare}");
+    let lengths = frames.iter().map(|f| f.data.len());
+    assert_eq!(lengths.filter(|&n| n != full && n != bare).max(), None);
+}

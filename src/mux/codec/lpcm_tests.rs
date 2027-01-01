@@ -861,3 +861,42 @@ fn a_damaged_first_dvd_packet_does_not_set_the_layout() {
     assert_eq!(all(&out), [1, 2, 3, 4, 1, 2, 3, 4]);
     assert_eq!(p.codec_private().as_deref(), Some(&b"DVLP\x10"[..]));
 }
+
+// A dropped packet's own time still sets the clock for the packets without one behind it.
+#[test]
+fn a_dropped_packet_with_a_time_moves_the_clock() {
+    let mut p = LpcmParser::new_dvd();
+    p.parse(&make_pes(dvd(0x01, &[0; 4]), Some(0)));
+    let mut damaged = make_pes(dvd(0xC1, &[0; 768]), Some(900_000));
+    damaged.discontinuity = true;
+    assert!(p.parse(&damaged).is_empty());
+    let got = p.parse(&make_pes(dvd(0x01, &[1, 2, 3, 4]), None));
+    assert_eq!(got.last().map(|f| f.pts_ns), Some(10_004_000_000));
+}
+
+// A held first packet with a damaged header still holds the track's sample blocks.
+#[test]
+fn a_damaged_first_dvd_packet_keeps_the_block_phase() {
+    let src: Vec<u8> = (0..60).collect();
+    let want = all(&LpcmParser::new_dvd().parse(&make_pes(dvd(0x81, &src), None)));
+    let later = [
+        make_pes(dvd(0x81, &src[20..40]), None),
+        make_pes(dvd(0x81, &src[40..]), None),
+    ];
+    let feed = |p: &mut dyn CodecParser| {
+        let frames: Vec<Frame> = later.iter().flat_map(|pes| p.parse(pes)).collect();
+        all(&frames)
+    };
+    let (_, mut p) = dvd_title_and_parser();
+    p.parse(&make_pes(dvd(0x80, &src[..20]), Some(0)));
+    assert_eq!(feed(p.as_mut()), want[12..60]);
+    assert_eq!(p.lost_units(), 1);
+
+    // Something lost behind the held packet: its tail is not used.
+    let (_, mut p) = dvd_title_and_parser();
+    p.parse(&make_pes(dvd(0x80, &src[..20]), Some(0)));
+    let mut lost = make_pes(Vec::new(), None);
+    lost.discontinuity = true;
+    p.parse(&lost);
+    assert_eq!(feed(p.as_mut()), feed(&mut LpcmParser::new_dvd()));
+}

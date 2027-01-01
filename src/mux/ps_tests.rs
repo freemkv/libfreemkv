@@ -2130,3 +2130,60 @@ fn nested_damaged_lengths_do_not_multiply_memory() {
         data.len()
     );
 }
+
+// A start code whose code byte is the first 0 of the next one does not hide the pack header.
+#[test]
+fn a_video_packet_ending_in_a_split_start_code_ends_at_the_pack() {
+    let unbounded = [
+        &[0, 0, 1, 0xE0, 0, 0, 0x80, 0, 0, 0xAA, 0, 0, 1][..],
+        &SWALLOW_PACK,
+        &[0, 0, 1, 0xE0, 0, 5, 0x80, 0, 0, 0x11, 0x22],
+    ]
+    .concat();
+    let (out, _) = demux_any_way(&unbounded);
+    assert_eq!(out[0].data, [0xAA, 0, 0, 1]);
+    assert_eq!(out[1].data, [0x11, 0x22]);
+
+    let mut data = [0x11, 0x22, 0x33].map(|f| dvd_pack(0xE0, &[], f)).concat();
+    data[2045..2048].copy_from_slice(&[0, 0, 1]);
+    data[18] = 0x17;
+    let (out, _) = demux_any_way(&data);
+    assert_eq!(out[0].data.len(), 2025);
+    assert!(out[0].data.ends_with(&[0, 0, 1]));
+}
+
+// A damaged length that runs past the end of the input does not take the packs behind it.
+#[test]
+fn a_damaged_length_at_the_end_gives_the_packs_back() {
+    for (id, sub, len) in [(0xE0, &[][..], 2025), (0xBD, &[0x80, 1, 0, 1][..], 2021)] {
+        let mut data = [0x11, 0x22, 0x33, 0x44]
+            .map(|f| dvd_pack(id, sub, f))
+            .concat();
+        data[18] = 0xF7;
+        let (out, lost) = demux_any_way(&data);
+        assert_eq!(
+            fills(&out),
+            [(len, 0x11), (len, 0x22), (len, 0x33), (len, 0x44)],
+            "id {id:#04x}"
+        );
+        assert_eq!(lost, 1, "id {id:#04x}");
+    }
+
+    let mut data = SWALLOW_PACK.to_vec();
+    data.extend_from_slice(&[0, 0, 1, 0xBB, 0, 18]);
+    data.extend_from_slice(&[
+        0x80, 0xC4, 0xE1, 0x04, 0xE1, 0x7F, 0xB9, 0xE0, 0xE8, 0xB8, 0xC0, 0x20, 0xBD, 0xE0, 0x3A,
+        0xBF, 0xE0, 0x02,
+    ]);
+    // PCI, whose length 0x03D4 is damaged to 0xF3D4, then DSI.
+    data.extend_from_slice(&[0, 0, 1, 0xBF, 0xF3, 0xD4]);
+    data.resize(data.len() + 980, 0);
+    data.extend_from_slice(&[0, 0, 1, 0xBF, 0x03, 0xFA]);
+    data.resize(data.len() + 1018, 0);
+    data.extend(dvd_pack(0xE0, &[], 0x22));
+    data.extend(dvd_pack(0xE0, &[], 0x33));
+    let (out, lost) = demux_any_way(&data);
+    let video: Vec<PsPacket> = out.into_iter().filter(|p| p.stream_id == 0xE0).collect();
+    assert_eq!(fills(&video), [(2025, 0x22), (2025, 0x33)]);
+    assert_eq!(lost, 1);
+}

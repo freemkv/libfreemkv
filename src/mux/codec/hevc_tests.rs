@@ -3196,3 +3196,25 @@ fn a_huge_parameter_set_is_not_kept_whole() {
         "the source's set is written"
     );
 }
+
+#[test]
+fn a_keyframe_repeats_all_its_parameter_sets_or_none() {
+    let idr = nal_bytes(19, &[0x80]);
+    let first = [
+        nal_bytes(32, &[0x11; 100]),
+        nal_bytes(33, &[0x11; 4000]),
+        nal_bytes(34, &[0x11; 100]),
+        idr.clone(),
+    ]
+    .concat();
+    let mut parser = HevcParser::new();
+    let mut frames = parser.parse(&make_pes(first, Some(0)));
+    for i in 1..=1000 {
+        frames.extend(parser.parse(&make_pes(idr.clone(), Some(i * 3750))));
+    }
+    let full = frames[0].data.len();
+    let bare = frames.iter().map(|f| f.data.len()).min().unwrap();
+    assert!(bare < 16, "{bare}");
+    let lengths = frames.iter().map(|f| f.data.len());
+    assert_eq!(lengths.filter(|&n| n != full && n != bare).max(), None);
+}

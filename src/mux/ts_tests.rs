@@ -2793,3 +2793,105 @@ fn a_picture_ended_by_two_stuffing_bytes_ahead_of_a_hole_is_kept() {
         assert_eq!(out.len(), kept, "flags {flags:#04x}");
     }
 }
+
+// A PES proven whole before a loss is seen is not in that loss.
+#[test]
+fn a_whole_pes_ahead_of_a_lost_start_is_kept() {
+    type Row = (Vec<u8>, Option<Vec<u8>>);
+    let pid = 0x1011;
+    let cc = |mut pkt: Vec<u8>, cc: u8| {
+        pkt[7] = (pkt[7] & 0xF0) | cc;
+        pkt
+    };
+    let exact = |payload: &[u8], n: u8| cc(es_packet_exact(pid, true, payload), n);
+    let declared = |len: u8| {
+        let mut pes = vec![0, 0, 1, 0xE0, 0, len, 0x80, 0, 0];
+        pes.extend([b'A'; 175]);
+        ts_payload_packet(pid, true, 0, &pes)
+    };
+    let mut bounded = vec![0, 0, 1, 0xBD, 0, 7, 0x80, 0, 0];
+    bounded.extend_from_slice(b"AAAA");
+    // The first PES, and its data when it must come out.
+    let firsts: [Row; 5] = [
+        (exact(&bounded, 0), Some(b"AAAA".to_vec())),
+        (exact(&pes_start(b"AAAA"), 0), Some(b"AAAA".to_vec())),
+        (declared(178), Some(vec![b'A'; 175])),
+        // Controls: no length and not stuffed, and short of its length.
+        (
+            ts_payload_packet(pid, true, 0, &pes_start(&[b'A'; 175])),
+            None,
+        ),
+        (declared(188), None),
+    ];
+    for (row, (first, kept)) in firsts.into_iter().enumerate() {
+        let mut errored = ts_payload_packet(pid, false, 1, &[b'B'; 184]);
+        errored[5] |= 0x80;
+        // The loss, and the counter of the start behind it.
+        let losses = [
+            (ts_payload_packet(pid, false, 2, &[b'B'; 184]), 3),
+            (errored, 2),
+            (null_marker_packet(), 1),
+        ];
+        for (loss, (damage, next)) in losses.into_iter().enumerate() {
+            let mut demux = TsDemuxer::new(&[pid]);
+            let mut out = demux.feed(&first);
+            out.extend(demux.feed(&damage));
+            out.extend(demux.feed(&exact(&pes_start(b"CCCC"), next)));
+            out.extend(demux.flush());
+            let want: Vec<(Vec<u8>, bool)> = (kept.clone().map(|d| (d, false)).into_iter())
+                .chain([(b"CCCC".to_vec(), true)])
+                .collect();
+            let got: Vec<(Vec<u8>, bool)> = (out.into_iter())
+                .map(|p| (p.data, p.discontinuity))
+                .collect();
+            assert_eq!(got, want, "first {row}, loss {loss}");
+        }
+    }
+}
+
+// An input that ends inside a packet lost that packet, and the picture it was part of.
+#[test]
+fn a_picture_cut_inside_a_packet_at_the_end_is_dropped() {
+    type Row = (Vec<u8>, Vec<u8>, bool, usize);
+    let pid = 0x1011;
+    let full = ts_payload_packet(pid, true, 0, &pes_start(&[b'A'; 175]));
+    let stuffed = es_packet_exact(pid, true, &pes_start(b"AAAA"));
+    let cut = ts_payload_packet(pid, false, 1, &[b'B'; 184])[..100].to_vec();
+    // First packet, what follows it, read by the mux, PES that come out.
+    let rows: [Row; 5] = [
+        (full.clone(), cut.clone(), true, 0),
+        (full.clone(), Vec::new(), true, 1),
+        (full.clone(), vec![0; 100], true, 1),
+        (stuffed, cut.clone(), true, 1),
+        // A probe stops anywhere: nothing is cut.
+        (full, cut, false, 1),
+    ];
+    for (row, (first, rest, mux, want)) in rows.into_iter().enumerate() {
+        let data = [first, rest].concat();
+        let mut demux = TsDemuxer::new(&[pid]);
+        let mut out = match mux {
+            true => demux.feed_at(0, &data),
+            false => demux.feed(&data),
+        };
+        let (tail, events) = crate::testlog::capture(|| demux.flush());
+        out.extend(tail);
+        assert_eq!(out.len(), want, "row {row}");
+        let warned = (events.iter())
+            .any(|e| e.level == tracing::Level::WARN && e.message().contains("lost its tail"));
+        assert_eq!(warned, want == 0, "row {row}");
+    }
+}
+
+#[test]
+fn a_pes_cut_in_its_header_at_the_end_is_reported() {
+    let pid = 0x1011;
+    let mut demux = TsDemuxer::new(&[pid]);
+    let packet = es_packet_exact(pid, true, &[0, 0, 1, 0xE0]);
+    assert!(demux.feed_at(0, &packet).is_empty());
+    let (out, events) = crate::testlog::capture(|| demux.flush());
+    assert!(out.is_empty());
+    let warned = (events.iter())
+        .filter(|e| e.level == tracing::Level::WARN && e.message().contains("cut in its header"))
+        .count();
+    assert_eq!(warned, 1);
+}

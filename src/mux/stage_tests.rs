@@ -353,3 +353,14 @@ fn a_loose_clip_finds_its_disc_folder_by_walking_up() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// The clip ends 100 bytes into its last packet: that frame is missing and counted.
+#[test]
+fn an_m2ts_cut_inside_a_packet_is_counted() {
+    let mut clip = clear_clip();
+    let whole = data(&read("m2ts", &clip, &Default::default()).unwrap().0);
+    clip.truncate(clip.len() - 92);
+    let (frames, errors) = read("m2ts", &clip, &Default::default()).unwrap();
+    assert_eq!(errors, 1);
+    assert_eq!(data(&frames)[..], whole[..whole.len() - 1]);
+}
