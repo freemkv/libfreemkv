@@ -1559,7 +1559,7 @@ impl Drive {
         ];
         let mut buf = vec![0u8; 8];
         let dir = crate::scsi::DataDirection::FromDevice;
-        let r = self.exec(&cdb, dir, &mut buf, 5_000);
+        let r = self.past_attentions(|d| d.exec(&cdb, dir, &mut buf, 5_000));
         let r = self.answered(r)?;
         let end = r.bytes_transferred.min(buf.len());
         if end > 0 {
@@ -1585,7 +1585,7 @@ impl Drive {
         ];
         let mut buf = vec![0u8; 252];
         let dir = crate::scsi::DataDirection::FromDevice;
-        let r = self.exec(&cdb, dir, &mut buf, 5_000);
+        let r = self.past_attentions(|d| d.exec(&cdb, dir, &mut buf, 5_000));
         let r = self.answered(r)?;
         let end = r.bytes_transferred.min(buf.len());
         if end > 0 {
@@ -1652,7 +1652,7 @@ impl Drive {
         let cdb = crate::scsi::build_read_buffer(mode, buffer_id, 0, length as u32);
         let mut buf = vec![0u8; length as usize];
         let dir = crate::scsi::DataDirection::FromDevice;
-        let r = self.exec(&cdb, dir, &mut buf, 5_000);
+        let r = self.past_attentions(|d| d.exec(&cdb, dir, &mut buf, 5_000));
         let r = self.answered(r)?;
         let end = r.bytes_transferred.min(buf.len());
         if end > 0 {
