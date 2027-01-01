@@ -13,6 +13,8 @@ use super::{CodecParser, Frame, PesPacket, pts_to_ns};
 const BD_LPCM_HEADER_SIZE: usize = 4;
 /// DVD LPCM audio header: emphasis|frame#, quant|rate|channels-1, dynamic range.
 const DVD_LPCM_HEADER_SIZE: usize = 3;
+/// A DVD PTS names an audio frame up to 1/600 s into the packet; a larger step is lost audio.
+const PTS_SLACK_NS: i64 = 2_000_000;
 
 /// BD channel_assignment -> (channels, destination index of each source channel).
 fn bd_layout(assign: u8) -> Option<(usize, &'static [usize])> {
@@ -226,6 +228,8 @@ pub struct LpcmParser {
     layout: Option<(usize, u32)>,
     /// Packets in another format than the first.
     changes: u64,
+    /// A loss inside a sample block has been reported.
+    phase_warned: bool,
     /// Packets refused for a reserved header code (counted, never poisoning).
     tally: super::dropgate::DropTally,
 }
@@ -248,6 +252,7 @@ impl LpcmParser {
             depth: None,
             layout: None,
             changes: 0,
+            phase_warned: false,
             tally: super::dropgate::DropTally::new("lpcm"),
         }
     }
@@ -271,6 +276,23 @@ impl LpcmParser {
         let rate = self.format.map_or(0, |f| f.channels_rate().1);
         self.anchor_ns
             .saturating_add(samples_to_ns(self.samples_since_anchor, rate))
+    }
+
+    // A dropped DVD packet still holds sample blocks: keep the tail that opens the next one, so
+    // later packets stay on the block boundary, and let the clock run over the rest.
+    fn skip_payload(&mut self, pes: &PesPacket) {
+        let Some(format) = self.format.filter(|_| !self.bd) else {
+            return;
+        };
+        if pes.discontinuity {
+            self.carry.clear();
+        }
+        let (unit, unit_frames) = format.unit();
+        self.carry
+            .extend_from_slice(&pes.data[DVD_LPCM_HEADER_SIZE..]);
+        let whole = self.carry.len() - self.carry.len() % unit;
+        self.carry.drain(..whole);
+        self.samples_since_anchor += (whole / unit * unit_frames) as u64;
     }
 }
 
@@ -297,6 +319,7 @@ impl CodecParser for LpcmParser {
             let pts = pes.pts.or(pes.dts).map_or(0, pts_to_ns);
             self.tally
                 .record_collateral_drop(pts, 0, pes.data.len(), "reserved-header");
+            self.skip_payload(pes);
             return Vec::new();
         };
         let (unit, unit_frames) = format.unit();
@@ -341,6 +364,13 @@ impl CodecParser for LpcmParser {
         } else {
             unit_frames
         };
+        if let Some(p) = pes.pts.or(pes.dts).map(pts_to_ns)
+            && lead > 0
+            && (p - samples_to_ns(lead as u64, rate) - predicted).abs() > PTS_SLACK_NS
+            && !std::mem::replace(&mut self.phase_warned, true)
+        {
+            tracing::warn!(target: "mux", pts_ns = p, "lpcm: audio lost in the middle of a sample block; the samples after it may be misaligned");
+        }
         self.anchor_ns = match pes.pts.or(pes.dts).map(pts_to_ns) {
             Some(p) => p.saturating_sub(samples_to_ns(lead as u64, rate)),
             None => predicted,
@@ -374,6 +404,12 @@ impl CodecParser for LpcmParser {
             data,
             duration_ns: None,
         }]
+    }
+
+    // Nothing is buffered that could be played; report the drops.
+    fn flush(&mut self) -> Vec<Frame> {
+        self.tally.log_summary();
+        Vec::new()
     }
 
     fn config_changes(&self) -> u64 {
