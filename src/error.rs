@@ -142,6 +142,10 @@ pub const E_AACS_NO_USABLE_HOST_CERT: u16 = 7033;
 /// carries a `vidfp`: the key is derivable only from the disc's Volume ID.
 /// "the server must tell the two apart by code" (keys-upfront-design J11).
 pub const E_AACS_VID_NEEDS_DISC: u16 = 7034;
+/// The drive refused the AACS login because this disc's format is incompatible with it
+/// (ILLEGAL REQUEST / incompatible-format on AGID allocation) — a UHD (AACS 2.0) disc in an
+/// AACS 1.0 Blu-ray drive. No host certificate can change it; not a transport fault.
+pub const E_AACS_DRIVE_INCOMPATIBLE: u16 = 7042;
 /// The key service was never asked: its configured URL cannot be used (not `https`, no
 /// host, a bad port or character, or an address that is refused). Fix the URL.
 pub const E_KEY_SERVICE_URL_INVALID: u16 = 7035;
@@ -719,6 +723,12 @@ pub enum Error {
     /// could not run: the drive gave no session (AGID), or the bus failed under it. Not raised
     /// for a disc without bus encryption or for an image.
     AacsBusKeyUnavailable,
+    /// The drive refused the AACS host-certificate login because this disc's format is one it
+    /// cannot authenticate: it answered the AGID allocation with ILLEGAL REQUEST /
+    /// incompatible-format. A UHD (AACS 2.0) disc in an AACS 1.0 Blu-ray drive does this. No
+    /// host certificate can change it, and it is not a transport fault — the disc needs a
+    /// UHD-capable drive or a firmware unlocker.
+    AacsDriveIncompatible,
     /// A live AACS disc's `Unit_Key_RO.inf` is missing or unreadable (both copies).
     /// Recorded in `Disc::aacs_error` (the scan goes on); every key is refused.
     /// Also recorded when the file is blank in every copy; keys proven on the content still
@@ -1141,6 +1151,7 @@ impl Error {
             Error::AacsNoHostCert { .. } => E_AACS_NO_HOST_CERT,
             Error::AacsNoUsableHostCert => E_AACS_NO_USABLE_HOST_CERT,
             Error::AacsBusKeyUnavailable => E_AACS_BUS_KEY_UNAVAILABLE,
+            Error::AacsDriveIncompatible => E_AACS_DRIVE_INCOMPATIBLE,
             Error::AacsKeyFileUnreadable => E_AACS_KEY_FILE_UNREADABLE,
             Error::WholeDiscKeyMissing => E_WHOLE_DISC_KEY_MISSING,
             Error::AacsVidNeedsDisc => E_AACS_VID_NEEDS_DISC,

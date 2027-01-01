@@ -126,6 +126,7 @@ pub(crate) fn handshake_class_error(e: &Error) -> Option<Error> {
         Error::AacsHostCertRejected => Some(Error::AacsHostCertRejected),
         Error::AacsVidUnavailable => Some(Error::AacsVidUnavailable),
         Error::AacsBusKeyUnavailable => Some(Error::AacsBusKeyUnavailable),
+        Error::AacsDriveIncompatible => Some(Error::AacsDriveIncompatible),
         _ => None,
     }
 }
@@ -512,6 +513,7 @@ fn cert_route_error(failure: CertRouteFailure) -> Error {
         CertRouteFailure::HostCertRejected => Error::AacsHostCertRejected,
         CertRouteFailure::DriveCertInvalid => Error::AacsCertVerify,
         CertRouteFailure::VidUnavailable => Error::AacsVidUnavailable,
+        CertRouteFailure::DriveIncompatible => Error::AacsDriveIncompatible,
         CertRouteFailure::Stopped => Error::Halted,
         // `DriveFault`, `Transport`, and a reason this crate does not know.
         _ => Error::AacsBusKeyUnavailable,
