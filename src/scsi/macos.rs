@@ -564,12 +564,14 @@ pub(super) fn list_drives() -> Vec<super::DriveInfo> {
     listed_drives().0
 }
 
-// Every name `list_drives` may have for the drive that `path` opens.
+// Every name `list_drives` may have for the drive that `path` opens. Of the names of a drive of
+// ours only those in the registry: its `diskN` can be another drive's by now.
 pub(super) fn names_of(path: &str) -> Vec<String> {
     let mut names = vec![path.to_string()];
     if let Ok(bsd) = bsd_name_of(Path::new(path)) {
         names.push(bsd.to_string());
-        names.extend(hold().names_with(bsd));
+        let ours = hold().names_with(bsd);
+        names.extend(ours.into_iter().filter(|n| n.starts_with("ioreg:")));
     }
     names
 }

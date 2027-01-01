@@ -1039,3 +1039,16 @@ fn a_raw_disk_path_is_looked_up_by_its_names() {
         assert!(names.iter().any(|n| n == want), "{want}: {names:?}");
     }
 }
+
+/// The `diskN` of a held drive goes to the next disc attached, which can be in another drive.
+#[test]
+fn a_registry_name_is_not_looked_up_by_an_old_disk_name() {
+    let _globals = shim_globals();
+    let t0 = Instant::now();
+    super::hold().take(vec!["ioreg:43".into(), "disk97".into()], false, t0);
+    super::hold().retake("ioreg:44");
+    let names = super::names_of("ioreg:43");
+    super::hold().take(Vec::new(), false, t0);
+    assert!(names.iter().any(|n| n == "ioreg:44"), "{names:?}");
+    assert!(!names.iter().any(|n| n == "disk97"), "{names:?}");
+}
