@@ -742,8 +742,6 @@ fn close_access_unit(
     }
     tally.record_kept();
     out.push(Frame {
-        discontinuity: false,
-        coding: None,
         // The packet covering this unit's FIRST byte — which is the packet its
         // PTS came from too, when the unit began in an earlier PES.
         source: acc.facts_at(au.start).source,
@@ -751,6 +749,7 @@ fn close_access_unit(
         keyframe: true,
         data: data[au.start..au.end].to_vec(),
         duration_ns: Some(au.duration_ns),
+        ..Frame::default()
     });
 }
 

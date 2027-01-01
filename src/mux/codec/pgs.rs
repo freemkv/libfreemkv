@@ -311,13 +311,12 @@ impl PgsParser {
             computed
         };
         Some(Frame {
-            discontinuity: false,
-            coding: None,
             source: facts.source,
             pts_ns: start_pts,
             keyframe: true,
             data,
             duration_ns: Some(duration),
+            ..Frame::default()
         })
     }
 }
@@ -426,8 +425,6 @@ impl CodecParser for PgsParser {
                     // (A missing PTS falls through to the drop path below: a
                     // bitmap with no timing reference would land at 00:00:00.)
                     out.push(Frame {
-                        discontinuity: false,
-                        coding: None,
                         // Emitted straight from THIS packet, so its facts are
                         // this packet's -- the same rule as a pending set,
                         // which takes the facts of the packet that opened it.
@@ -436,6 +433,7 @@ impl CodecParser for PgsParser {
                         keyframe: true,
                         data: std::mem::take(&mut pes.data),
                         duration_ns: Some(DEFAULT_PGS_DURATION_NS),
+                        ..Frame::default()
                     });
                 } else {
                     // No pending set AND no PTS: drop it. Emitting at pts_ns=0 would

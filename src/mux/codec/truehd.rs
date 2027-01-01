@@ -533,13 +533,11 @@ impl TrueHdParser {
             if let Some(keyframe) = emit_keyframe {
                 self.tally.record_kept();
                 frames.push(Frame {
-                    discontinuity: false,
-                    coding: None,
                     source: au_src,
                     pts_ns: pts,
                     keyframe,
                     data: au,
-                    duration_ns: None,
+                    ..Frame::default()
                 });
             } else if let Some(reason) = drop_reason {
                 let (dur, bytes, label) = (self.au_duration_ns, au.len(), reason.as_str());

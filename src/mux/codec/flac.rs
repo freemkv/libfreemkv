@@ -111,12 +111,11 @@ impl CodecParser for FlacParser {
         self.tally.record_kept();
         out.push(Frame {
             discontinuity: pes.discontinuity,
-            coding: None,
             source: super::pesbuf::PesFacts::of(&pes).source,
             pts_ns,
             keyframe: true,
             data: pes.data,
-            duration_ns: None,
+            ..Frame::default()
         });
     }
 

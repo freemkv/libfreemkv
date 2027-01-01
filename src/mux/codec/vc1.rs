@@ -10,7 +10,7 @@
 use super::coding::{CodingType, PictureInfo};
 use super::decodable::{Need, PictureOut};
 use super::startcode::{BitReader, RbspBytes, find_code, find_start_code};
-use super::{CodecParser, Frame, ParamSet, PesPacket, ReassertCredit, pts_to_ns};
+use super::{CodecParser, Frame, ParamSet, PesPacket, ReassertCredit};
 
 const SC_SEQUENCE_HEADER: u8 = 0x0F;
 const SC_ENTRY_POINT: u8 = 0x0E;
@@ -137,8 +137,6 @@ pub struct Vc1Parser {
     entry: ParamSet,
     /// PTS reordering, and which pictures decode from the pictures this output holds.
     pictures: PictureOut,
-    /// A gap was seen and no frame has carried its flag yet.
-    gap: bool,
     /// Headers that came in a PES of their own, held for the picture they open.
     held_headers: Option<HeldHeaders>,
     reassert: ReassertCredit,
@@ -160,7 +158,6 @@ impl Vc1Parser {
             seq: ParamSet::default(),
             entry: ParamSet::default(),
             pictures: PictureOut::new(true),
-            gap: false,
             held_headers: None,
             reassert: ReassertCredit::new(),
             anchor_since_entry: false,
@@ -210,17 +207,10 @@ impl CodecParser for Vc1Parser {
 
     // A frame with no header prefix keeps the PES payload rather than copying it.
     fn parse_into(&mut self, mut pes: PesPacket, out: &mut Vec<Frame>) {
-        self.gap |= pes.discontinuity;
-        if pes.data.is_empty() {
+        let Some((mut explicit_pts, mut dts)) = self.pictures.begin(&pes) else {
             return;
-        }
+        };
         self.reassert.refill(pes.data.len());
-
-        // A frame carries its PRESENTATION timestamp whatever the output: a muxer that writes
-        // decode timestamps (MKV's V_MS/VFW/FOURCC, M2TS, mpg) derives them from it.
-        // Fall back to DTS only if PTS is absent.
-        let mut explicit_pts = pes.pts.or(pes.dts).map(pts_to_ns);
-        let mut dts = pes.pts.and(pes.dts).map(pts_to_ns);
         // Whether a sequence or entry-point header is here.
         let mut opens = false;
         // BROKEN_LINK and CLOSED_ENTRY: the entry-point header's first two bits (§6.2.1).
@@ -352,19 +342,15 @@ impl CodecParser for Vc1Parser {
             None => std::mem::take(&mut pes.data),
         };
 
-        let ts_ns = self.pictures.frame_pts(explicit_pts);
         let closed = matches!(need, Need::Rap { closed: true, .. });
         let frame = Frame {
             // Coding type only: VC-1 field order is not decoded, so field_order() stays None.
             coding: picture
                 .map(|p| PictureInfo::coding_type_only(p.coding_type()).with_closed_gop(closed)),
             source: pes.source,
-            pts_ns: ts_ns,
             keyframe,
-            // This PES's gap flag, or that of an earlier one that gave no frame.
-            discontinuity: std::mem::take(&mut self.gap),
             data: frame_data,
-            duration_ns: None,
+            ..Frame::default()
         };
         out.extend(self.pictures.finish(explicit_pts, dts, None, frame, need));
     }

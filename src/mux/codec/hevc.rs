@@ -13,7 +13,7 @@ use super::startcode::{
 };
 use super::{
     CodecParser, Frame, PARAM_REASSERT_HEADROOM, ParamSet, PesPacket, ReassertCredit,
-    lead_with_param_sets, pts_to_ns, push_length_prefixed, push_u16_prefixed,
+    lead_with_param_sets, push_length_prefixed, push_u16_prefixed,
 };
 use crate::bytes::{be16, be32};
 
@@ -128,8 +128,6 @@ pub struct HevcParser {
     /// PTS reordering, and which pictures decode from the pictures this output holds; also
     /// detects a join (the PTS timeline moves at an IRAP).
     pictures: PictureOut,
-    /// A gap was seen and no frame has carried its flag yet.
-    gap: bool,
     reassert: ReassertCredit,
     // HDR10 static metadata from prefix/suffix SEI: mastering display (137) and
     // content light level (144), captured independently and sticky (first wins).
@@ -172,7 +170,6 @@ impl HevcParser {
             pps_num_extra: [None; HEVC_MAX_PPS_COUNT],
             oversized_warned: false,
             pictures: PictureOut::new(true),
-            gap: false,
             reassert: ReassertCredit::new(),
             sei_mastering: None,
             sei_content_light: None,
@@ -285,17 +282,10 @@ fn length_prefix_tiles(data: &[u8]) -> bool {
 
 impl CodecParser for HevcParser {
     fn parse(&mut self, pes: &PesPacket) -> Vec<Frame> {
-        self.gap |= pes.discontinuity;
-        if pes.data.is_empty() {
+        let Some((explicit_pts, dts)) = self.pictures.begin(pes) else {
             return Vec::new();
-        }
+        };
         self.reassert.refill(pes.data.len());
-
-        // MKV block timecodes are presentation timestamps (decode order stored,
-        // player reorders). Use PTS not DTS: DTS presents B-frames in decode
-        // order (visible judder) and breaks PTS-based seeking; fall back only if absent.
-        let explicit_pts = pes.pts.or(pes.dts).map(pts_to_ns);
-        let dts = pes.pts.and(pes.dts).map(pts_to_ns);
 
         // A join (mpls connection_condition isn't plumbed through the mux pipeline): an
         // IRAP whose PTS does not continue the timeline. Its RASL reference another clip.
@@ -470,7 +460,6 @@ impl CodecParser for HevcParser {
         // the mastering SEI is seen (at the first IRAP), riding the deferred-muxer path (reads it
         // from the first coded picture before the track header). `None` for SDR tracks.
         let hdr10 = self.hdr10();
-        let pts_ns = self.pictures.frame_pts(explicit_pts);
         let closed = matches!(need, Need::Rap { closed: true, .. });
         let frame = Frame {
             // Coding-type only: HEVC field order (pic_struct, from a pic_timing
@@ -480,12 +469,9 @@ impl CodecParser for HevcParser {
                 .map(PictureInfo::coding_type_only)
                 .map(|p| p.with_hdr10(hdr10).with_closed_gop(closed)),
             source: pes.source,
-            pts_ns,
             keyframe,
-            // This PES's gap flag, or that of an earlier one that gave no frame.
-            discontinuity: std::mem::take(&mut self.gap),
             data: frame_data,
-            duration_ns: None,
+            ..Frame::default()
         };
         self.pictures.finish(explicit_pts, dts, None, frame, need)
     }

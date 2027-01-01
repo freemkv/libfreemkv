@@ -387,13 +387,12 @@ impl CodecParser for PassthroughParser {
         // so the PES's discontinuity maps directly onto this frame. (Buffering
         // parsers must instead defer the flag to the next emitted frame.)
         out.push(Frame {
-            coding: None,
             source: pesbuf::PesFacts::of(&pes).source,
             pts_ns,
             keyframe: self.keyframe,
             discontinuity: pes.discontinuity,
             data: pes.data,
-            duration_ns: None,
+            ..Frame::default()
         });
     }
 

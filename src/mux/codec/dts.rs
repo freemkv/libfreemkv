@@ -151,8 +151,6 @@ impl DtsParser {
                 self.tally.record_kept();
                 self.good_dur_ns = Some(dur_ns);
                 out.push(Frame {
-                    discontinuity: false,
-                    coding: None,
                     // From the SAME packet as `au_pts` — both are the facts of
                     // the PES covering this unit's first byte.
                     source: src,
@@ -160,6 +158,7 @@ impl DtsParser {
                     keyframe: true,
                     data: au,
                     duration_ns: Some(dur_ns as u64),
+                    ..Frame::default()
                 });
             }
             Err(reason) => {
@@ -331,13 +330,12 @@ impl DtsParser {
         let src = self.front_source();
         self.tally.record_kept();
         out.push(Frame {
-            discontinuity: false,
-            coding: None,
             source: src,
             pts_ns: pts,
             keyframe: true,
             data: au,
             duration_ns: Some(dur_ns as u64),
+            ..Frame::default()
         });
         self.drain_front(sz);
         self.pending_pts = if self.acc.is_empty() {

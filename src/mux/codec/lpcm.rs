@@ -549,12 +549,11 @@ impl CodecParser for LpcmParser {
         self.tally.record_kept();
         vec![Frame {
             discontinuity: pes.discontinuity,
-            coding: None,
             source: super::pesbuf::PesFacts::of(pes).source,
             pts_ns,
             keyframe: true,
             data,
-            duration_ns: None,
+            ..Frame::default()
         }]
     }
 

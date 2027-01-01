@@ -15,7 +15,7 @@ use super::startcode::{
 };
 use super::{
     CodecParser, Frame, PARAM_REASSERT_HEADROOM, ParamSet, PesPacket, ReassertCredit,
-    lead_with_param_sets, pts_to_ns, push_length_prefixed, push_u16_prefixed,
+    lead_with_param_sets, push_length_prefixed, push_u16_prefixed,
 };
 
 /// H.264 NAL unit types we care about.
@@ -63,8 +63,6 @@ pub struct H264Parser {
     unpaired_field: Option<(u32, bool, bool)>,
     /// Whether the last picture, or first field of a pair, was a keyframe.
     last_keyframe: bool,
-    /// A gap was seen and no frame has carried its flag yet.
-    gap: bool,
     reassert: ReassertCredit,
 }
 
@@ -86,7 +84,6 @@ impl H264Parser {
             order_sps: None,
             unpaired_field: None,
             last_keyframe: false,
-            gap: false,
             reassert: ReassertCredit::new(),
         }
     }
@@ -130,17 +127,10 @@ fn pps_usable(n: &[u8]) -> bool {
 
 impl CodecParser for H264Parser {
     fn parse(&mut self, pes: &PesPacket) -> Vec<Frame> {
-        self.gap |= pes.discontinuity;
-        if pes.data.is_empty() {
+        let Some((explicit_pts, dts)) = self.pictures.begin(pes) else {
             return Vec::new();
-        }
+        };
         self.reassert.refill(pes.data.len());
-
-        // MKV block timecodes are presentation timestamps (decode order stored,
-        // player reorders). Use PTS not DTS: DTS presents B-frames in decode
-        // order (visible judder) and breaks PTS-based seeking; fall back only if absent.
-        let explicit_pts = pes.pts.or(pes.dts).map(pts_to_ns);
-        let dts = pes.pts.and(pes.dts).map(pts_to_ns);
 
         // Single pass: detect IDR keyframes, seed/strip param sets, and convert
         // Annex B (start-code prefixed) NALUs to length-prefixed NALUs (MKV with
@@ -273,7 +263,7 @@ impl CodecParser for H264Parser {
         let mut second_field = false;
         if saw_vcl {
             let first = self.unpaired_field.take();
-            second_field = !self.gap
+            second_field = !self.pictures.gap()
                 && !idr
                 && !both_fields
                 // An I field after a P field is a resume point of its own.
@@ -311,18 +301,14 @@ impl CodecParser for H264Parser {
             &mut self.reassert,
         );
 
-        let pts_ns = self.pictures.frame_pts(explicit_pts);
         let frame = Frame {
             // Coding-type only: H.264 field order is not decoded here, so
             // `field_order()` stays `None` — honestly absent, never guessed.
             coding: coding_type.map(PictureInfo::coding_type_only),
             source: pes.source,
-            pts_ns,
             keyframe,
-            // This PES's gap flag, or that of an earlier one that gave no frame.
-            discontinuity: std::mem::take(&mut self.gap),
             data: frame_data,
-            duration_ns: None,
+            ..Frame::default()
         };
         self.pictures.finish(explicit_pts, dts, order, frame, need)
     }
