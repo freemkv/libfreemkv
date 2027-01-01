@@ -257,9 +257,10 @@ pub trait PesSource: Send {
         None
     }
 
-    /// True when `codec_private` is available for every primary video track and every AAC
-    /// and LPCM track (the audio bounded by a short wait and EOF); callers buffer input
-    /// frames until then, since some formats (MKV) cannot write a track header without it.
+    /// True when `codec_private` is available for every primary video track and every Blu-ray
+    /// picture-in-picture video, AAC and LPCM track (these bounded by a short wait and EOF);
+    /// callers buffer input frames until then, since some formats (MKV) cannot write a track
+    /// header without it.
     fn headers_ready(&self) -> bool {
         true
     }

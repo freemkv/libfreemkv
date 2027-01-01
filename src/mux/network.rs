@@ -268,13 +268,11 @@ impl NetworkStream {
         })
     }
 
-    /// Set stream metadata (write side only). Returns self for chaining.
+    /// Set the title to send. Returns self for chaining.
     ///
-    /// Only meaningful on a [`connect`](Self::connect)-constructed
-    /// (write) stream — the title is sent in the FMKV header on first
-    /// write. On a [`listen`](Self::listen)-constructed (read) stream
-    /// the stored title is immediately overwritten by the header read in
-    /// `listen()`, so calling `meta()` there is a silent no-op.
+    /// For a [`connect`](Self::connect) (write) stream: the title goes out in the FMKV header on
+    /// the first write. On a [`listen`](Self::listen) (read) stream it would replace the title
+    /// read from the sender's header, so do not call it there.
     pub fn meta(mut self, dt: &DiscTitle) -> Self {
         self.disc_title = dt.clone();
         self

@@ -120,7 +120,7 @@ pub(crate) fn append_length_prefixed_as_annex_b_sized(
     let mut offset = 0;
     // True once at least one well-formed length prefix is consumed (even a
     // zero-length one): distinguishes "all NALs empty" (emit nothing) from
-    // "not length-prefixed at all" (pass through as already-Annex B).
+    // "not length-prefixed at all" (pass through unchanged).
     let mut parsed_any = false;
     while offset + length_size <= data.len() {
         // Big-endian over exactly `length_size` octets (ISO/IEC 14496-15: the
@@ -147,9 +147,8 @@ pub(crate) fn append_length_prefixed_as_annex_b_sized(
         offset = end;
     }
     if !parsed_any && !data.is_empty() {
-        // Nothing parsed and no leading start code: pass bytes through
-        // rather than discard them (recover-100% goal; a decoder can
-        // resync). Distinct from "parsed but every NAL was zero-length".
+        // Not even one length prefix parsed: pass the bytes through rather than discard them (a
+        // decoder can resync). Distinct from "parsed but every NAL was empty".
         out.extend_from_slice(data);
     }
 }

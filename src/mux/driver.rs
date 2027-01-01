@@ -122,12 +122,12 @@ impl MuxOutcome {
 }
 
 /// Mux `source` with the rip's up-front key set (KU §3.1): AACS reads go through the set's
-/// map and on-arrival proof, with no key lookup. With no AACS set (or `opts.raw`) CSS and
-/// clear content decrypt as before and a BD-TS disc refuses its first flagged unit (E7022).
-/// E7013 when the set is not for the disc or title; E7026 for Pending forensic keys.
-/// Unresolved codec headers are [`Error::MkvInvalid`], a zero-output drain
-/// [`Error::NoStreams`]. A Stop of `ctx.halt`, during the open or the pump alike, yields
-/// `completed = false, halted = true`, not an error.
+/// map and on-arrival proof, with no key lookup. With no AACS set CSS and clear content
+/// decrypt as before and a BD-TS disc refuses its first flagged unit (E7022). With `opts.raw`
+/// nothing is decrypted or refused: the output carries the disc's ciphertext. E7013 when the
+/// set is not for the disc or title; E7026 for Pending forensic keys. Unresolved codec headers
+/// are [`Error::MkvInvalid`], a zero-output drain [`Error::NoStreams`]. A Stop of `ctx.halt`,
+/// during the open or the pump, yields `completed = false, halted = true`, not an error.
 pub fn mux_with_keys(
     source: Source,
     keys: Option<&crate::keys::KeyRing>,
