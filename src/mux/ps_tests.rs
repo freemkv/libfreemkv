@@ -2090,3 +2090,43 @@ fn a_navigation_packet_that_swallowed_packs_is_counted() {
     assert_eq!(fills(&video), [(2025, 0x22), (2025, 0x33)]);
     assert_eq!(lost, 1);
 }
+
+// A pack header's bytes inside a whole private packet are its data, not damage.
+#[test]
+fn a_pack_pattern_inside_private_data_is_no_damage() {
+    let next = [0, 0, 1, 0xC0, 0, 5, 0x80, 0, 0, 0x33, 0x44];
+    let inner = [0, 0, 1, 0xC0, 0, 5, 0x80, 0, 0, 0x11, 0x22];
+    let held = [&SWALLOW_PACK[..], &inner].concat();
+    // Private stream 2, and private stream 1 behind a sub-stream header.
+    let subbed = [&[0x81, 0, 0, 0x80, 1, 0, 1][..], &SWALLOW_PACK, &[0x55; 20]].concat();
+    for (id, body) in [(0xBF, held), (0xBD, subbed)] {
+        let mut data = vec![0, 0, 1, id];
+        data.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        data.extend_from_slice(&body);
+        data.extend_from_slice(&next);
+        let (out, lost) = demux_any_way(&data);
+        assert_eq!(out.len(), 2, "id {id:#04x}");
+        if id == 0xBF {
+            assert_eq!(out[0].data, body);
+        } else {
+            assert!(out[0].data.ends_with(&body[7..]), "id {id:#04x}");
+        }
+        assert_eq!(out[1].data, [0x33, 0x44]);
+        assert_eq!(lost, 0);
+    }
+}
+
+#[test]
+fn nested_damaged_lengths_do_not_multiply_memory() {
+    let unit = [&SWALLOW_PACK[..], &[0, 0, 1, 0xE0, 0xFF, 0xFF, 0x80, 0, 0]].concat();
+    let data = unit.repeat(4000);
+    let mut d = PsDemuxer::new();
+    let mut out = d.feed_at(0, &data);
+    out.extend(d.flush());
+    let held: usize = out.iter().map(|p| p.data.capacity()).sum();
+    assert!(
+        held <= data.len(),
+        "{held} bytes held for {} fed",
+        data.len()
+    );
+}
