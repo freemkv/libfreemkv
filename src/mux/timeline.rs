@@ -498,7 +498,9 @@ impl SeamPlan {
         pic: SeamPic,
     ) -> Option<i64> {
         let placed = self.place(raw_ns, track, has_reorder, src_byte);
-        let was_broken = self.cursors[track].refs.broken;
+        // A lost leading reference costs the leading pictures behind it, up to the next keyframe.
+        let refs = &self.cursors[track].refs;
+        let was_broken = refs.broken || (refs.lead_broken && !pic.keyframe);
         let keep = self.cursors[track]
             .refs
             .admit(raw_ns, placed.is_some(), pic);

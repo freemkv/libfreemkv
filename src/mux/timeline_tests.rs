@@ -2306,6 +2306,22 @@ fn marks_that_place_nothing_give_no_plan() {
     );
 }
 
+// A leading reference whose time is damaged costs the leading pictures that follow it too.
+#[test]
+fn leading_pictures_lost_to_a_damaged_leading_reference_are_counted() {
+    let marks = (1_350_000, 9_000_000, Some((0, 500_000))); // 30 s to 200 s
+    let mut tc = TimelineContinuity::with_clips(&marked(&[marks]));
+    for (i, ms) in [100_000i64, 0, 99_880, 99_960, 100_120]
+        .into_iter()
+        .enumerate()
+    {
+        let byte = Some(i as u64 * 100);
+        tc.map_picture(ms * (S / 1000), true, 0, true, byte, Some(pic(i == 0)));
+    }
+    let cursors = &tc.seams.as_ref().expect("plan").cursors;
+    assert_eq!(cursors.iter().map(|c| c.damaged).sum::<u64>(), 3);
+}
+
 // Marks that trim the file at both ends, the IN mid-GOP, count nothing as damage.
 #[test]
 fn a_trim_at_a_mark_is_never_damage() {
