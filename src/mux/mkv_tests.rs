@@ -2472,7 +2472,7 @@ fn application_stamp_width_preserves_frames_and_seek_offsets() {
         assert_eq!(probe.last_cue_secs, Some(0.0));
         let (_, segment_start) = locate_segment(&data);
         let entries = parse_seekhead(&data);
-        assert_eq!(entries.len(), 3);
+        assert_eq!(entries.len(), 4);
         for (id, offset) in entries {
             let mut cursor = Cursor::new(&data[segment_start + offset as usize..]);
             assert_eq!(ebml::read_element_header(&mut cursor).unwrap().0, id);
@@ -2536,7 +2536,7 @@ fn seekhead_points_to_real_elements() {
     let (data, _) = mux_to_bytes(&tracks, &[], &frames_for(10.0, 1.0));
     let (_, seg_start) = locate_segment(&data);
     let entries = parse_seekhead(&data);
-    let required = [ebml::INFO, ebml::TRACKS, ebml::CUES];
+    let required = [ebml::INFO, ebml::TRACKS, ebml::CUES, ebml::TAGS];
     for &want_id in &required {
         let entry = entries
             .iter()
@@ -2560,14 +2560,29 @@ fn seekhead_omits_chapters_when_empty() {
     let entries = parse_seekhead(&data);
     assert_eq!(
         entries.len(),
-        3,
-        "expected 3 seek entries (Info, Tracks, Cues), got {}",
+        4,
+        "expected 4 seek entries (Info, Tracks, Cues, Tags), got {}",
         entries.len()
     );
     assert!(
         entries.iter().all(|(id, _)| *id != ebml::CHAPTERS),
         "seekhead should not contain Chapters entry when chapters are empty"
     );
+}
+
+// A file with no duration has no Tags, so its SeekHead names none.
+#[test]
+fn no_tags_voids_their_seekhead_entry() {
+    let one_frame = vec![(0usize, 0i64, true, vec![0xAAu8; 16])];
+    let (data, _) = mux_to_bytes(&[make_video_track()], &[], &one_frame);
+    assert!(
+        parse_seekhead(&data)
+            .iter()
+            .all(|(id, _)| *id != ebml::TAGS)
+    );
+    let mut source = crate::mux::mkvstream::MkvStream::open(Cursor::new(data)).unwrap();
+    let frame = crate::pes::PesSource::read(&mut source).unwrap().unwrap();
+    assert_eq!(frame.data, vec![0xAAu8; 16]);
 }
 
 // Collect every (cluster_ts, block_relative_ts_i16, absolute_ts) for all

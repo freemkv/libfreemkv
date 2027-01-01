@@ -748,6 +748,8 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// entry is overwritten with a Void so the SeekHead carries no pointer to a
     /// non-existent / wrong element.
     cues_seek_entry_pos: Option<u64>,
+    /// As `cues_seek_entry_pos`, for the Tags entry (no Tags without a duration).
+    tags_seek_entry_pos: Option<u64>,
     info_offset: u64,
     tracks_offset: u64,
     chapters_offset: Option<u64>,
@@ -1330,7 +1332,8 @@ impl<W: Write + Seek> MkvMuxer<W> {
         ebml::write_unknown_size(&mut writer)?;
         let segment_start = writer.stream_position()?;
 
-        // SeekHead with fixed-width SeekPosition placeholders. Order: Info, Tracks, [Chapters], Cues.
+        // SeekHead with fixed-width SeekPosition placeholders.
+        // Order: Info, Tracks, [Chapters], Cues, Tags.
         let mut seek_fixups: Vec<SeekPositionFixup> = Vec::new();
         let seekhead_pos = ebml::start_master(&mut writer, ebml::SEEK_HEAD)?;
         let mut targets: Vec<u32> = vec![ebml::INFO, ebml::TRACKS];
@@ -1338,6 +1341,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
             targets.push(ebml::CHAPTERS);
         }
         targets.push(ebml::CUES);
+        targets.push(ebml::TAGS);
         let seek_id_be = (ebml::SEEK as u16).to_be_bytes();
         let seek_inner_id_be = (ebml::SEEK_ID as u16).to_be_bytes();
         let seek_pos_id_be = (ebml::SEEK_POSITION as u16).to_be_bytes();
@@ -1345,10 +1349,14 @@ impl<W: Write + Seek> MkvMuxer<W> {
         // cue points) it can be overwritten with a Void at finish() instead of a
         // SeekHead pointer resolving to whatever element happens to land there.
         let mut cues_seek_entry_pos: Option<u64> = None;
+        let mut tags_seek_entry_pos: Option<u64> = None;
         for target_id in &targets {
             let entry_pos = writer.stream_position()?;
             if *target_id == ebml::CUES {
                 cues_seek_entry_pos = Some(entry_pos);
+            }
+            if *target_id == ebml::TAGS {
+                tags_seek_entry_pos = Some(entry_pos);
             }
             writer.write_all(&[seek_id_be[0], seek_id_be[1], 0x92])?;
             writer.write_all(&[seek_inner_id_be[0], seek_inner_id_be[1], 0x84])?;
@@ -1778,6 +1786,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
             subtitle_ends: Vec::new(),
             seek_fixups,
             cues_seek_entry_pos,
+            tags_seek_entry_pos,
             info_offset,
             tracks_offset,
             chapters_offset,
@@ -2759,14 +2768,19 @@ impl<W: Write + Seek> MkvMuxer<W> {
         // Per-track BPS statistics tags (mkvmerge convention): a reader that shows
         // container `BPS` (Windows Explorer) rather than computing it from stream
         // size gets a bitrate for EVERY track this way, not just CBR audio.
+        let tags_offset = cues_offset + tail.len() as u64;
+        let before_tags = tail.len();
         self.append_bps_tags(&mut tail)?;
+        let have_tags = tail.len() > before_tags;
         self.writer.write_all(&tail)?;
 
         // Back-patch SeekHead SeekPosition values now offsets are known. If no Cues
         // were written, skip the CUES fixup (else it'd point at whatever now sits at
         // `cues_offset` — Tags/EOF) and Void the whole entry below instead.
         for fixup in &self.seek_fixups {
-            if fixup.target_id == ebml::CUES && !have_cues {
+            if (fixup.target_id == ebml::CUES && !have_cues)
+                || (fixup.target_id == ebml::TAGS && !have_tags)
+            {
                 continue;
             }
             let offset = match fixup.target_id {
@@ -2778,6 +2792,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                     None => return Err(crate::error::Error::MkvUnencodable.into()),
                 },
                 ebml::CUES => cues_offset,
+                ebml::TAGS => tags_offset,
                 // The SeekHead reserves only the targets above.
                 _ => return Err(crate::error::Error::MkvUnencodable.into()),
             };
@@ -2802,11 +2817,17 @@ impl<W: Write + Seek> MkvMuxer<W> {
             }
         }
 
-        // Neutralise the unused CUES Seek entry with a Void of its size: nothing shifts.
-        if !have_cues && let Some(entry_pos) = self.cues_seek_entry_pos {
-            self.writer.seek(std::io::SeekFrom::Start(entry_pos))?;
-            self.writer
-                .write_all(&ebml::void_element(SEEK_ENTRY_LEN)?)?;
+        // A Seek entry whose element was not written becomes a Void of the same size, so the
+        // SeekHead points at nothing that is not there.
+        for (written, entry) in [
+            (have_cues, self.cues_seek_entry_pos),
+            (have_tags, self.tags_seek_entry_pos),
+        ] {
+            if !written && let Some(at) = entry {
+                self.writer.seek(std::io::SeekFrom::Start(at))?;
+                self.writer
+                    .write_all(&ebml::void_element(SEEK_ENTRY_LEN)?)?;
+            }
         }
         self.writer.seek(std::io::SeekFrom::End(0))?;
         // The Segment ends here. RFC 9559 §5.1: an unknown size is for live output, and
