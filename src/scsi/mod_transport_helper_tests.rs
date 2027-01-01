@@ -101,7 +101,7 @@ fn tur_disc_presence_retries_queued_unit_attentions() {
         presence(vec![ua(0x28), tur_err(2, 4, 1)]),
         (Ok(Settling), 2)
     ));
-    let five = (0..5).map(|_| ua(0x28)).collect();
+    let five = (0..5).map(|_| ua(0x29)).collect();
     assert!(
         matches!(presence(five), (Err(_), 5)),
         "attentions never clear"
