@@ -181,12 +181,11 @@ impl WritebackPipeline {
     // Wait briefly for a leaked WAIT_AFTER: once an fsync returned, it returns too.
     pub(crate) fn settle_late(&self, halt: Option<&Halt>) {
         let end = Instant::now() + LATE_WAIT;
+        let halt = halt.cloned().unwrap_or_default();
         while Arc::strong_count(&self.late) > 1
             && Instant::now() < end
-            && !halt.is_some_and(Halt::is_cancelled)
-        {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+            && halt.wait(Duration::from_millis(10)).is_ok()
+        {}
         // `strong_count` is a relaxed load: order the finished worker's errno store.
         std::sync::atomic::fence(Ordering::Acquire);
     }
