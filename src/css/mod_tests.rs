@@ -1407,10 +1407,10 @@ fn a_clear_head_then_unreadable_tail_is_not_unencrypted() {
     assert!(matches!(out, CrackOutcome::Unreadable(_)), "got {out:?}");
 }
 
-// A buffer big enough for the pool: crib-less packs descramble in parallel under the key in
-// force at their place, a cribbed pack re-cracks in order, and the result is the serial one.
+// Crib-less packs descramble under the key in force at their place, and a cribbed pack
+// re-cracks in order.
 #[test]
-fn a_pooled_descramble_keeps_each_packs_key_in_read_order() {
+fn a_large_descramble_keeps_each_packs_key_in_read_order() {
     let key_a = [0x0A, 0x1B, 0x2C, 0x3D, 0x4E];
     let key_b = [0x11, 0x22, 0x33, 0x44, 0x55];
     let (wire_a, plain_a) = checkable_sectors(&key_a, 150, 7);
@@ -1436,18 +1436,12 @@ fn a_pooled_descramble_keeps_each_packs_key_in_read_order() {
     }
     buf.extend_from_slice(&[0xC3; 100]);
     want.extend_from_slice(&[0xC3; 100]);
-    crate::decrypt::set_decrypt_threads(4);
     RECRACK_ATTEMPTS.with(|c| c.set(0));
     let mut key = key_a;
     let r = descramble_region(&mut buf, &mut key);
-    crate::decrypt::set_decrypt_threads(0);
     assert_eq!(r.unwrap(), 0);
     assert_eq!(key, key_b, "the key change is adopted");
-    assert_eq!(
-        RECRACK_ATTEMPTS.with(|c| c.get()),
-        1,
-        "one re-crack, on this thread"
-    );
+    assert_eq!(RECRACK_ATTEMPTS.with(|c| c.get()), 1, "one re-crack");
     for (i, (g, w)) in buf.chunks(2048).zip(want.chunks(2048)).enumerate() {
         assert!(g == w, "sector {i}");
     }

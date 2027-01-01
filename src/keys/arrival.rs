@@ -24,15 +24,11 @@ use crate::disc::ContentFormat;
 use crate::error::{Error, Result};
 use crate::sector::SectorSource;
 use crate::whole_disc::UNIT;
-use rayon::prelude::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::cell::OnceCell;
+use std::sync::Mutex;
 
 /// Units a side read covers at most, each way (KU §2.4: "up to 32 units").
 const SIDE_UNITS: u64 = 32;
-
-/// Units per task on the decrypt pool.
-const POOL_TASK_UNITS: usize = 32;
 
 /// The on-arrival proof a set's reader carries (KU §2.4). Holds the set's lazy and clear
 /// pieces, and the keyed ones too when the segment table is hidden (`segments_hidden`), its
@@ -370,45 +366,26 @@ impl Arrival {
         true
     }
 
-    // Decrypt the units `jobs` gives a key slot, on the decrypt pool when they are many. Returns
-    // how many their key did not open.
+    // Decrypt the units `jobs` gives a key slot. Returns how many their key did not open.
     fn decrypt_jobs(
         &self,
         buf: &mut [u8],
         jobs: &[Option<usize>],
         unit_keys: &[(u32, [u8; 16])],
     ) -> usize {
-        let n = jobs.iter().flatten().count();
-        if n == 0 {
-            return 0;
-        }
-        let format = self.format;
-        let schedules: Vec<OnceLock<aes::Aes128Enc>> =
-            unit_keys.iter().map(|_| OnceLock::new()).collect();
-        let failed = AtomicUsize::new(0);
-        let run = |(i, unit): (usize, &mut [u8])| {
-            let Some(slot) = jobs[i] else { return };
+        let schedules = vec![OnceCell::new(); unit_keys.len()];
+        let mut failed = 0;
+        for (unit, job) in buf
+            .as_chunks_mut::<ALIGNED_UNIT_LEN>()
+            .0
+            .iter_mut()
+            .zip(jobs)
+        {
+            let Some(slot) = *job else { continue };
             let key = schedules[slot].get_or_init(|| unit_key_cipher(&unit_keys[slot].1));
-            if !Self::decrypt_proven(unit, key, format) {
-                failed.fetch_add(1, Ordering::Relaxed);
-            }
-        };
-        match crate::decrypt::pool_for(n) {
-            Some(pool) => pool.install(|| {
-                buf.par_chunks_exact_mut(ALIGNED_UNIT_LEN)
-                    .enumerate()
-                    .with_min_len(POOL_TASK_UNITS)
-                    .for_each(run)
-            }),
-            None => buf
-                .as_chunks_mut::<ALIGNED_UNIT_LEN>()
-                .0
-                .iter_mut()
-                .map(|unit| unit.as_mut_slice())
-                .enumerate()
-                .for_each(run),
+            failed += usize::from(!Self::decrypt_proven(unit, key, self.format));
         }
-        failed.into_inner()
+        failed
     }
 
     // Find the held key for unit `u` of `buf` (KU §2.4 steps 1–2) and record it. `None`:

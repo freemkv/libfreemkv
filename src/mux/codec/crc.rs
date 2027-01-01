@@ -8,35 +8,50 @@
 //! `crc16_mlp` covers only a prefix:
 //! `truehd::mlp_major_sync_crc_ok` finishes it against the stored check word.
 
-// The 256-entry byte table for an MSB-first CRC-16 with polynomial `poly`: entry `i`
-// is the CRC register after shifting `i << 8` through eight bit steps.
-const fn crc16_table(poly: u16) -> [u16; 256] {
-    let mut table = [0u16; 256];
+// Byte tables for an MSB-first CRC-16 with polynomial `poly`: `[k][i]` is the CRC register
+// after the byte `i` and `k` zero bytes, so eight lookups advance it by eight bytes.
+const fn crc16_tables(poly: u16) -> [[u16; 256]; 8] {
+    let mut tables = [[0u16; 256]; 8];
     let mut i = 0;
     while i < 256 {
         let mut crc = (i as u16) << 8;
-        let mut bit = 0;
-        while bit < 8 {
-            crc = if crc & 0x8000 != 0 {
-                (crc << 1) ^ poly
-            } else {
-                crc << 1
-            };
-            bit += 1;
+        let mut k = 0;
+        while k < 8 {
+            let mut bit = 0;
+            while bit < 8 {
+                crc = if crc & 0x8000 != 0 {
+                    (crc << 1) ^ poly
+                } else {
+                    crc << 1
+                };
+                bit += 1;
+            }
+            tables[k][i] = crc;
+            k += 1;
         }
-        table[i] = crc;
         i += 1;
     }
-    table
+    tables
 }
 
-static CRC16_ANSI: [u16; 256] = crc16_table(0x8005);
-static CRC16_MLP: [u16; 256] = crc16_table(0x002D);
+static CRC16_ANSI: [[u16; 256]; 8] = crc16_tables(0x8005);
+static CRC16_MLP: [[u16; 256]; 8] = crc16_tables(0x002D);
 
-// One table lookup per byte; the same register the bitwise loop computes.
-fn crc16_with(table: &[u16; 256], data: &[u8]) -> u16 {
-    data.iter().fold(0u16, |crc, &b| {
-        (crc << 8) ^ table[usize::from((crc >> 8) as u8 ^ b)]
+fn crc16_with(t: &[[u16; 256]; 8], data: &[u8]) -> u16 {
+    let (words, rest) = data.as_chunks::<8>();
+    let crc = words.iter().fold(0u16, |crc, w| {
+        let [hi, lo] = crc.to_be_bytes();
+        t[7][usize::from(w[0] ^ hi)]
+            ^ t[6][usize::from(w[1] ^ lo)]
+            ^ t[5][usize::from(w[2])]
+            ^ t[4][usize::from(w[3])]
+            ^ t[3][usize::from(w[4])]
+            ^ t[2][usize::from(w[5])]
+            ^ t[1][usize::from(w[6])]
+            ^ t[0][usize::from(w[7])]
+    });
+    rest.iter().fold(crc, |crc, &b| {
+        (crc << 8) ^ t[0][usize::from((crc >> 8) as u8 ^ b)]
     })
 }
 

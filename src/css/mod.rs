@@ -23,8 +23,6 @@ pub(crate) mod verify;
 
 use crate::disc::Extent;
 use crate::sector::SectorSource;
-use rayon::iter::{IndexedParallelIterator, ParallelIterator};
-use rayon::slice::ParallelSliceMut;
 
 // Consecutive CSS-locked reads before the crack scan early-bails, instead of grinding the full
 // 50_000-sector budget. Resets to 0 on any readable batch.
@@ -600,8 +598,7 @@ pub fn descramble_region(buf: &mut [u8], title_key: &mut [u8; 5]) -> crate::erro
     // pending). Reset by a validated cache hit; a fresh run always attempts
     // on its first mismatch, then at most once every RECRACK_RETRY_EVERY.
     let mut mismatches_since_attempt: u32 = 0;
-    let pool = crate::decrypt::pool_for(buf.len() / 2048);
-    // Packs left for phase 2, each with its flags offset and the key it gets.
+    // Packs left for the end, each with its flags offset and the key it gets.
     let mut later: Vec<Option<(u8, [u8; 5])>> = Vec::new();
     // Those of them whose crib the cached key missed, since a key was last proven.
     let mut unproven: Vec<(usize, [u8; 10])> = Vec::new();
@@ -612,9 +609,8 @@ pub fn descramble_region(buf: &mut [u8], title_key: &mut [u8; 5]) -> crate::erro
         let Some(at) = scrambled_at(chunk) else {
             continue;
         };
-        // With a pool a crib-less pack, which never moves the key, waits; so does one met
-        // while the key in force at its place is in doubt.
-        let wait = pool.is_some() || !unproven.is_empty();
+        // A crib-less pack waits while the key in force at its place is in doubt.
+        let wait = !unproven.is_empty();
         let step = with_flags_at_0x14(chunk, at, |chunk| match keyless::attack_crib(chunk) {
             None if wait => Step::Waits,
             None => {
@@ -651,21 +647,9 @@ pub fn descramble_region(buf: &mut [u8], title_key: &mut [u8; 5]) -> crate::erro
     if !unproven.is_empty() {
         tracing::debug!(target: "freemkv::css", packs = unproven.len(), "css: packs the key does not fit yield no other; descrambled with it");
     }
-    // Phase 2: the waiting packs are independent, each under its recorded key.
-    if !later.is_empty() {
-        let run = |(i, chunk): (usize, &mut [u8])| {
-            if let Some(&Some((at, key))) = later.get(i) {
-                with_flags_at_0x14(chunk, usize::from(at), |s| lfsr::descramble_sector(&key, s));
-            }
-        };
-        match pool {
-            Some(pool) => pool.install(|| {
-                buf.par_chunks_mut(2048)
-                    .enumerate()
-                    .with_min_len(32)
-                    .for_each(run)
-            }),
-            None => buf.chunks_mut(2048).enumerate().for_each(run),
+    for (chunk, slot) in buf.as_chunks_mut::<2048>().0.iter_mut().zip(&later) {
+        if let Some((at, key)) = slot {
+            with_flags_at_0x14(chunk, usize::from(*at), |s| lfsr::descramble_sector(key, s));
         }
     }
     Ok(0)

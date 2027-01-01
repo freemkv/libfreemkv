@@ -306,3 +306,31 @@ fn descramble_output_depends_on_seed() {
         "different seeds must descramble differently"
     );
 }
+
+// The eight-bytes-a-step keystream equals the bytewise one (`scramble_sector`) under many
+// keys and seeds, over every byte of the body.
+#[test]
+fn word_keystream_matches_the_bytewise_cipher() {
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x.to_le_bytes()
+    };
+    for round in 0..2000 {
+        let (k, s) = (next(), next());
+        let key = match round {
+            0 => [0; 5],
+            1 => [0xFF; 5],
+            _ => [k[0], k[1], k[2], k[3], k[4]],
+        };
+        let mut sector: Vec<u8> = (0..256).flat_map(|_| next()).collect();
+        sector[0x14] = 0;
+        sector[0x54..0x59].copy_from_slice(if round < 2 { &[0; 5] } else { &s[..5] });
+        let plain = sector.clone();
+        scramble_sector(&key, &mut sector);
+        descramble_sector(&key, &mut sector);
+        assert!(sector == plain, "key {key:02X?}, seed {:02X?}", &s[..5]);
+    }
+}

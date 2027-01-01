@@ -17,7 +17,7 @@ const FLAG_BYTE: usize = 0x14;
 /// into TAB4. Used both to validate a candidate against the keystream and to
 /// re-derive the byte shifted in during the backward-clocking search.
 #[inline]
-pub(super) fn lfsr0_output_tap(x: u32) -> u32 {
+pub(super) const fn lfsr0_output_tap(x: u32) -> u32 {
     (((((((x >> 3) ^ x) >> 1) ^ x) >> 8) ^ x) >> 5) & 0xff
 }
 

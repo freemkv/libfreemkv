@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- **Much less CPU to decrypt.** DVD packs are descrambled eight bytes at a time, and every disc is decrypted on one thread, as sharing the work between cores cost more than it saved. The decrypt thread setting now only speeds up the search for a device key.
+- Checking Dolby Digital frames takes less CPU.
 - **AACS: a later key source is asked for a host certificate only when the earlier ones did not open the drive.** All sources were read before the first login, also when the first certificate worked. A drive that its firmware already opened asks none.
 - **AACS: each key source gives one host certificate, checked before the drive sees it.** One with a bad length, type, AACS signature or private key is never sent, and one on the disc's own revocation list is used only when there is no other. One source's revoked certificates no longer use up all three attempts.
 - **AACS: a failed login now says why.** Certificates that are all invalid are E7033, a drive whose own certificate is bad is E7005, a login that gives no Volume ID is E7017, and a drive that gives no login session is E7025. All of these were reported as a rejected host certificate (E7015).

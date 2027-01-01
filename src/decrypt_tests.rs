@@ -1146,20 +1146,15 @@ fn mapped_decrypt_skips_units_outside_content_ranges() {
     );
 }
 
-// Exercise the rayon parallel branch of `apply_aacs_map`: a buffer of far more than
-// `PARALLEL_MIN_UNITS` units on the multi-thread path must recover EVERY unit byte-for-
-// byte — i.e. `par_chunks_mut` keeps each `idx_in_buf` correct (a race/off-by-one corrupts units).
+// A buffer of an image batch's size under two keys recovers EVERY unit byte for byte.
 #[test]
-fn mapped_decrypt_parallel_path_recovers_every_unit() {
+fn a_large_mapped_decrypt_recovers_every_unit() {
     use crate::disc::ContentFormat;
     let key = [0x77u8; 16];
     let ul = aacs::content::ALIGNED_UNIT_LEN;
     let usz = (ul / 2048) as u32;
     let key2 = [0x78u8; 16];
-    // Force the parallel branch (else a 1-core runner / FREEMKV_THREADS=1 runs serial).
-    set_decrypt_threads(4);
-    assert!(decrypt_threads() > 1);
-    let n = PARALLEL_MIN_UNITS * 4; // well past the parallel threshold
+    let n = 512;
     let half = n / 2;
     // DISTINCT plaintext per unit and a second key for the upper half, so a
     // unit landing at the wrong index or under the wrong key is detectable.
@@ -1182,43 +1177,14 @@ fn mapped_decrypt_parallel_path_recovers_every_unit() {
     };
     let split = (half as u32) * usz;
     let map = AacsKeyMap::from_ranges(vec![(0, split, 0), (split, (n as u32) * usz, 1)]);
-    decrypt_sectors_mapped(&mut buf, &keys, 0, &map)
-        .expect("the parallel mapped decrypt must succeed");
+    decrypt_sectors_mapped(&mut buf, &keys, 0, &map).expect("the mapped decrypt must succeed");
     for i in 0..n {
         assert_eq!(
             &buf[i * ul..(i + 1) * ul],
             aacs::content::cpi_cleared(clear_of(i)).as_slice(),
-            "unit {i} must recover to its own plaintext on the parallel path"
+            "unit {i} must recover to its own plaintext"
         );
     }
-    set_decrypt_threads(0);
-}
-
-// A failed pool build is remembered: later calls go serial without re-running the builder.
-#[test]
-fn failed_pool_build_is_cached_not_retried() {
-    let slot = RwLock::new(None);
-    let failed = std::sync::atomic::AtomicBool::new(false);
-    let calls = std::cell::Cell::new(0u32);
-    for _ in 0..3 {
-        let got = pool_or_build(&slot, &failed, || {
-            calls.set(calls.get() + 1);
-            None
-        });
-        assert!(got.is_none());
-    }
-    assert_eq!(
-        calls.get(),
-        1,
-        "the failing builder must run once, not per call"
-    );
-    // A successful build is stored and reused.
-    let slot = RwLock::new(None);
-    let ok = std::sync::atomic::AtomicBool::new(false);
-    let build = || rayon::ThreadPoolBuilder::new().num_threads(1).build().ok();
-    let first = pool_or_build(&slot, &ok, build).expect("pool builds");
-    let second = pool_or_build(&slot, &ok, || None).expect("pool reused");
-    assert!(Arc::ptr_eq(&first, &second));
 }
 
 // Overlapping ranges are made disjoint (later start wins) so entry_for stays sound.
@@ -1680,19 +1646,7 @@ fn key_map_later_starting_range_wins_an_overlap_and_keeps_its_anchor() {
     assert_eq!(m.entry_for(50), Some((1, Phase::Odd, 40)));
 }
 
-// A live drive's reads (60-510 sectors, 20-170 units) stay below the fan-out threshold
-// only at its small end; an image batch always fans out; one thread never does.
-#[test]
-fn small_buffers_and_one_thread_decrypt_serially() {
-    assert!(!fans_out(20, 8), "a 60-sector read stays on its thread");
-    assert!(!fans_out(PARALLEL_MIN_UNITS - 1, 8));
-    assert!(fans_out(PARALLEL_MIN_UNITS, 2));
-    assert!(fans_out(2730, 8), "an 8190-sector batch fans out");
-    assert!(!fans_out(2730, 1), "one thread is serial");
-    assert!(!fans_out(0, 0));
-}
-
-// Unset, the pool is at most eight threads, whatever the cores; FREEMKV_THREADS still asks
+// Unset, the key search takes at most eight threads, whatever the cores; FREEMKV_THREADS still asks
 // for more, up to MAX_THREADS; a zero or missing setting means unset.
 #[test]
 fn default_thread_count_is_capped_at_eight() {
@@ -1704,10 +1658,9 @@ fn default_thread_count_is_capped_at_eight() {
     assert_eq!(default_threads(Some(1000), 4), MAX_THREADS);
 }
 
-// The same mapped decrypt below and above the fan-out threshold, serial and pooled, is
-// byte for byte the same: each pool task keeps its units' indices.
+// A whole buffer decrypts byte for byte as its units one at a time do.
 #[test]
-fn mapped_decrypt_matches_across_the_fan_out_threshold() {
+fn a_mapped_buffer_decrypts_as_its_units_do() {
     use crate::disc::ContentFormat;
     let key = [0x79u8; 16];
     let ul = aacs::content::ALIGNED_UNIT_LEN;
@@ -1716,11 +1669,7 @@ fn mapped_decrypt_matches_across_the_fan_out_threshold() {
         format: ContentFormat::BdTs,
     };
     let map = AacsKeyMap::from_ranges(vec![(0, u32::MAX, 0)]);
-    for n in [
-        PARALLEL_MIN_UNITS - 1,
-        PARALLEL_MIN_UNITS,
-        PARALLEL_MIN_UNITS + PARALLEL_TASK_UNITS + 1,
-    ] {
+    for n in [1, 127, 161] {
         let mut plain = Vec::with_capacity(n * ul);
         let mut buf = Vec::with_capacity(n * ul);
         for i in 0..n {
@@ -1741,18 +1690,16 @@ fn mapped_decrypt_matches_across_the_fan_out_threshold() {
     }
 }
 
-// An HD DVD read big enough to fan out decrypts every pack as the serial path does.
+// A large HD DVD read decrypts every pack.
 #[test]
-fn hddvd_packs_decrypt_the_same_on_the_pool() {
+fn every_pack_of_a_large_hddvd_read_decrypts() {
     let kt = [0x62; 16];
-    let n = PARALLEL_MIN_UNITS * 3 + 7;
+    let n = 391;
     let (plain, mut buf) = hd_buf(n, 0, &kt);
     let map = AacsKeyMap::from_ranges(vec![(0, n as u32, 0)]);
-    set_decrypt_threads(4);
     let r = decrypt_hddvd_packs(&mut buf, &hd_keys(&[(2, kt)]), 0, &map, None, None);
-    set_decrypt_threads(0);
     assert_eq!(r.unwrap().blanked, 0);
-    assert!(buf == plain, "every pack decrypted on the pool");
+    assert!(buf == plain, "every pack decrypted");
 }
 
 // One unit-key schedule per key a read uses, not one per unit (KS-4's AES-128E(Kcu, seed)
@@ -1762,7 +1709,7 @@ fn a_mapped_read_builds_one_unit_key_schedule_per_key() {
     use crate::aacs::crypto::UNIT_KEY_SCHEDULES;
     use crate::disc::ContentFormat;
     let (k1, k2, unused) = ([0x7Au8; 16], [0x7Bu8; 16], [0x7Cu8; 16]);
-    let n = 10; // below the fan-out threshold: decrypted on this thread
+    let n = 10;
     let mut plain = Vec::new();
     let mut buf = Vec::new();
     for i in 0..n {

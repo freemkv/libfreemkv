@@ -5,6 +5,7 @@ use super::crypto::*;
 use super::inf::*;
 use super::mkb::*;
 use super::types::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// `[C]` §3.2.5.1.4 Verify-Media-Key plaintext prefix.
 pub(super) const VERIFY_MAGIC: [u8; 8] = [0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF];
@@ -325,9 +326,6 @@ pub fn recover_dk_position(mkb: &[u8], key: &[u8; 16]) -> Option<DeviceKey> {
     // probe reuses this instead of re-deriving it per slot.
     let pk_zero_descent = aesg3(key, 1);
 
-    // Slots are independent, so a UHD MKB's ~181k (~26 s serial) share the decrypt pool. A valid
-    // MKB has one matching subset-difference, so which thread finds it is moot.
-    use rayon::prelude::*;
     let slot = |i: usize| -> Option<(u32, u8)> {
         let u_mask_shift = uvs[5 * i];
         if u_mask_shift >= 32 {
@@ -362,11 +360,36 @@ pub fn recover_dk_position(mkb: &[u8], key: &[u8; 16]) -> Option<DeviceKey> {
         }
         None
     };
+    // Slots are independent, so a UHD MKB's ~181k (~26 s serial) are shared out. A valid MKB
+    // has one matching subset-difference, so which thread finds it is moot.
+    const TASK: usize = 128;
     let n = num_uvs.min(n_cv);
-    let found = match crate::decrypt::pool_for(n) {
-        Some(pool) => pool.install(|| (0..n).into_par_iter().find_map_any(slot)),
-        None => (0..n).find_map(slot),
+    let next = AtomicUsize::new(0);
+    let search = || {
+        loop {
+            let at = next.fetch_add(TASK, Ordering::Relaxed);
+            if at >= n {
+                return None;
+            }
+            if let Some(hit) = (at..n.min(at + TASK)).find_map(slot) {
+                next.store(n, Ordering::Relaxed);
+                return Some(hit);
+            }
+        }
     };
+    let helpers = crate::decrypt::decrypt_threads().min(n.div_ceil(TASK));
+    let found = std::thread::scope(|scope| {
+        // One that cannot be spawned leaves its share to the others.
+        let helpers: Vec<_> = (1..helpers)
+            .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, search).ok())
+            .collect();
+        let own = search();
+        let theirs = helpers.into_iter().filter_map(|h| {
+            h.join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        });
+        theirs.fold(own, Option::or)
+    });
     found.and_then(|(uv, mask)| resolve_dk_node(mkb, key, uv, mask))
 }
 

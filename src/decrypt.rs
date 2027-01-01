@@ -2,31 +2,20 @@
 //! from disc scanning; handles AACS 1.0/2.0 and CSS transparently, and
 //! the caller never sees encrypted data unless explicitly bypassed.
 //!
-//! AACS aligned units decrypt independently, so buffers of at least `PARALLEL_MIN_UNITS`
-//! units parallelize across a rayon pool; smaller buffers use the serial path. Thread count
-//! resolves from [`set_decrypt_threads`], else `FREEMKV_THREADS`, else all cores (at most
-//! `DEFAULT_MAX_THREADS`; explicit settings up to [`MAX_THREADS`]).
+//! A read decrypts on the thread that asks for it: one core opens over 3 GB/s, far more than a
+//! disc or an image gives, and handing units to other cores costs more CPU than it saves. Only
+//! the search for a device key's place in an MKB uses more threads ([`decrypt_threads`]).
 
 use crate::aacs;
 use crate::css;
-use rayon::prelude::*;
+use std::cell::OnceCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
 
-/// Minimum units in a buffer (768 KiB) before it fans out to the pool: below this one core
-/// finishes sooner than waking and joining the workers (a live drive's 60-510 sector reads).
-const PARALLEL_MIN_UNITS: usize = 128;
-
-/// Fewest units one pool task takes, so a fanned-out buffer splits into a few large tasks.
-const PARALLEL_TASK_UNITS: usize = 32;
-
-/// Default decrypt pool size cap: eight AES-NI cores decrypt well over 10 GB/s, so more
-/// threads only sit parked for the life of the process.
+/// Default thread count cap of the key search.
 const DEFAULT_MAX_THREADS: usize = 8;
 
-/// Hard upper bound on configurable thread count. Anything larger is
-/// almost certainly a misconfiguration; rayon would happily allocate
-/// thousands of worker stacks otherwise.
+/// Hard upper bound on the configurable thread count. Anything larger is
+/// almost certainly a misconfiguration.
 pub const MAX_THREADS: usize = 64;
 
 /// Process-wide decrypt thread count override. `0` means "use env
@@ -34,77 +23,11 @@ pub const MAX_THREADS: usize = 64;
 /// order.
 static DECRYPT_THREADS: AtomicUsize = AtomicUsize::new(0);
 
-// Current rayon pool. `set_decrypt_threads` swaps it without leaking the old one; in-flight
-// calls hold their own `Arc` via `decrypt_pool` and finish on it.
-static DECRYPT_POOL: RwLock<Option<Arc<rayon::ThreadPool>>> = RwLock::new(None);
-// Set once a pool build fails (e.g. OS thread limit) so later reads go serial without retrying
-// the spawn every buffer; `set_decrypt_threads` clears it.
-static POOL_BUILD_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Configure how many threads to use for AACS unit decryption. A value
-/// of `0` resets to the env / default resolution. `1` forces serial.
-/// `N > 1` sets the pool size (capped at [`MAX_THREADS`]) and drops the live pool.
-///
-/// Thread-safe. Running decrypt calls finish on the pool they hold. The next large decrypt
-/// builds the new one, and runs serially if it cannot be built.
+/// Configure how many threads the search for a device key's place in an MKB uses. A value
+/// of `0` resets to the env / default resolution. `1` forces serial, and more than
+/// [`MAX_THREADS`] means [`MAX_THREADS`]. Reads always decrypt on their own thread.
 pub fn set_decrypt_threads(n: usize) {
-    let clamped = n.min(MAX_THREADS);
-    DECRYPT_THREADS.store(clamped, Ordering::Relaxed);
-    // Drop the existing pool so the next decrypt_pool() call rebuilds with the
-    // new thread count. Recover the guard on poisoning like `decrypt_pool` does —
-    // skipping the swap would keep the STALE pool alive, making the setting no-op.
-    let mut guard = DECRYPT_POOL.write().unwrap_or_else(|e| e.into_inner());
-    *guard = None;
-    POOL_BUILD_FAILED.store(false, Ordering::Relaxed);
-}
-
-// Get (or lazily build) the pool; `Arc` so in-flight work survives a concurrent
-// `set_decrypt_threads` swap. `None` if unbuildable (e.g. OS thread limit) — caller falls back
-// to serial.
-fn decrypt_pool() -> Option<Arc<rayon::ThreadPool>> {
-    pool_or_build(&DECRYPT_POOL, &POOL_BUILD_FAILED, || {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(decrypt_threads())
-            .thread_name(|i| format!("freemkv-decrypt-{i}"))
-            .build()
-            .ok()
-    })
-}
-
-// `slot` holds the pool; `failed` remembers a failed `build` so it is attempted (and logged) once.
-fn pool_or_build(
-    slot: &RwLock<Option<Arc<rayon::ThreadPool>>>,
-    failed: &std::sync::atomic::AtomicBool,
-    build: impl FnOnce() -> Option<rayon::ThreadPool>,
-) -> Option<Arc<rayon::ThreadPool>> {
-    // Fast path: pool already built. A poisoned read lock still yields a
-    // usable guard (the pool Arc is immutable once stored).
-    {
-        let guard = slot.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(pool) = guard.as_ref() {
-            return Some(Arc::clone(pool));
-        }
-    }
-    if failed.load(Ordering::Relaxed) {
-        return None;
-    }
-    // Slow path: build a new one under the write lock, recovering the guard on
-    // poisoning (a prior panic) rather than propagating a secondary panic — we
-    // simply rebuild. Double-check after acquiring in case another caller won.
-    let mut guard = slot.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(pool) = guard.as_ref() {
-        return Some(Arc::clone(pool));
-    }
-    if failed.load(Ordering::Relaxed) {
-        return None;
-    }
-    let Some(pool) = build().map(Arc::new) else {
-        failed.store(true, Ordering::Relaxed);
-        tracing::warn!("decrypt thread pool could not be built; decrypting serially");
-        return None;
-    };
-    *guard = Some(Arc::clone(&pool));
-    Some(pool)
+    DECRYPT_THREADS.store(n.min(MAX_THREADS), Ordering::Relaxed);
 }
 
 /// Current effective decrypt thread count. Resolution order:
@@ -116,19 +39,13 @@ pub fn decrypt_threads() -> usize {
     if explicit > 0 {
         return explicit;
     }
-    // Resolve `FREEMKV_THREADS` + `available_parallelism()` ONCE and cache it:
-    // this runs on the per-buffer decrypt hot path, so a getenv/alloc/syscall
-    // per call is pure overhead (the `set_decrypt_threads` override still works).
-    static DEFAULT_THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *DEFAULT_THREADS.get_or_init(|| {
-        let env = std::env::var("FREEMKV_THREADS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok());
-        let cores = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2);
-        default_threads(env, cores)
-    })
+    let env = std::env::var("FREEMKV_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok());
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    default_threads(env, cores)
 }
 
 // The unset-setting thread count: `FREEMKV_THREADS` when positive (up to `MAX_THREADS`), else
@@ -138,19 +55,6 @@ fn default_threads(env: Option<usize>, cores: usize) -> usize {
         Some(n) if n > 0 => n.min(MAX_THREADS),
         _ => cores.clamp(1, DEFAULT_MAX_THREADS),
     }
-}
-
-/// The decrypt pool for a buffer of `units` independent units (AACS units, CSS sectors),
-/// or `None` to decrypt it serially: one thread, a small buffer, or no pool to be had.
-pub(crate) fn pool_for(units: usize) -> Option<Arc<rayon::ThreadPool>> {
-    fans_out(units, decrypt_threads())
-        .then(decrypt_pool)
-        .flatten()
-}
-
-// Whether `units` on `threads` threads is worth the pool's wake and join.
-fn fans_out(units: usize, threads: usize) -> bool {
-    threads > 1 && units >= PARALLEL_MIN_UNITS
 }
 
 /// Resolved decryption state. [`decrypt_sectors`] takes it for clear and CSS content alike. AACS
@@ -539,27 +443,20 @@ fn apply_aacs_map(
 
     // Cheap safety net: a correct map decrypts CORRECT-PHASE forensic units to clean TS, so
     // a map bug surfaces as loud DecryptFailed, not silent corruption (verdict at the end).
-    let verify_failed = std::sync::atomic::AtomicBool::new(false);
+    let mut verify_failed = false;
     // Per mapped key: (failed, verified) FMTS units of this read; none without a forensic range.
-    let tally: Vec<[AtomicUsize; 2]> = if map.forensic {
-        unit_keys.iter().map(|_| Default::default()).collect()
-    } else {
-        Vec::new()
-    };
+    let mut tally = vec![[0usize; 2]; if map.forensic { unit_keys.len() } else { 0 }];
     // A failing FMTS unit another held key opens: a wrong mapped key, never damage.
-    let opened_elsewhere = std::sync::atomic::AtomicBool::new(false);
+    let mut opened_elsewhere = false;
     // Clear units under a stale flag with a damaged packet: no evidence for or against a key.
-    let stale = AtomicUsize::new(0);
+    let mut stale = 0;
     // Each key's encrypt schedule, built the first time a unit of this read needs it (KS-4).
-    let schedules: Vec<std::sync::OnceLock<aes::Aes128Enc>> = unit_keys
-        .iter()
-        .map(|_| std::sync::OnceLock::new())
-        .collect();
+    let schedules = vec![OnceCell::new(); unit_keys.len()];
     let cipher = |idx: usize| {
         schedules[idx].get_or_init(|| aacs::crypto::unit_key_cipher(&unit_keys[idx].1))
     };
 
-    let decrypt_one = |idx_in_buf: usize, chunk: &mut [u8]| {
+    for (idx_in_buf, chunk) in buf.chunks_mut(unit_len).enumerate() {
         let unit_lba = base_lba.saturating_add((idx_in_buf as u32) * unit_sectors);
         // Content-extent gate: a unit outside the disc's encrypted-content ranges is
         // clear filesystem / BDMV nav — pass it through untouched, never decrypting,
@@ -567,7 +464,7 @@ fn apply_aacs_map(
         if let Some(ranges) = content
             && !lba_in_content_ranges(unit_lba, ranges)
         {
-            return;
+            continue;
         }
         if chunk.len() != unit_len {
             // Trailing partial unit: normally a genuinely-clear tail, left as-is. But
@@ -576,36 +473,36 @@ fn apply_aacs_map(
             if map.entry_for(unit_lba).is_some()
                 && aacs::content::aacs_unit_seed_encrypted(chunk, format)
             {
-                verify_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                verify_failed = true;
             }
-            return;
+            continue;
         }
         // No range covers this LBA — expected for clear filesystem/nav, but an
         // ENCRYPTED unit outside every range is an orphan clip we cannot key;
         // emitting it verbatim would ship ciphertext as clear content.
         let Some((key_idx, phase, range_start)) = map.entry_for(unit_lba) else {
             if aacs::content::aacs_unit_seed_encrypted(chunk, format) {
-                verify_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                verify_failed = true;
             }
-            return;
+            continue;
         };
         // A flagged unit whose seed lacks its sync (damage, or a read cut off its grid) opens
         // under no key: blanked, never refused (`blank_damaged_units`, which readers run first).
         if !aacs::content::aacs_unit_on_grid(chunk, format) {
             chunk.fill(0);
-            return;
+            continue;
         }
         // PHASE GATE (FMTS forensic segment): the segment interleaves two variants
         // at the unit level. Decrypt ONLY our parity; leave the alternate half as
         // ciphertext (the muxer drops untouched ciphertext cleanly — no garble).
         if !unit_is_our_phase(unit_lba, range_start, unit_sectors, phase) {
-            return; // alternate half — leave as-is
+            continue; // alternate half — leave as-is
         }
         // Gate on the authoritative encrypted flag ONLY (CPI bits in the clear
         // seed): a clear unit is left untouched; an encrypted unit is decrypted
         // with its MAPPED key and trusted.
         if !aacs::content::aacs_unit_encrypted(chunk, format) {
-            return;
+            continue;
         }
         // KS-5: flagged but clear TS is a stale flag: decrypting it would garble it. With a
         // damaged packet it is damage, blanked as on arrival (`Arrival::process`).
@@ -614,9 +511,9 @@ fn apply_aacs_map(
                 aacs::content::clear_copy_permission_indicator(chunk, format);
             } else {
                 chunk.fill(0);
-                stale.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                stale += 1;
             }
-            return;
+            continue;
         }
         // Bounds already proven above; index directly. Bus encryption was already
         // removed by the drive's single de-bus point before this buffer arrived —
@@ -633,7 +530,7 @@ fn apply_aacs_map(
             } else {
                 chunk.copy_from_slice(&ciphertext); // flagged ciphertext: the muxer drops it
             }
-            return;
+            continue;
         }
         // Correct-phase forensic verify: a failing unit is blanked; the read is judged below.
         if matches!(phase, Phase::Even | Phase::Odd) {
@@ -641,7 +538,7 @@ fn apply_aacs_map(
             ciphertext.copy_from_slice(chunk);
             aacs::content::decrypt_unit_with(chunk, key);
             let clean = aacs::content::is_clean(chunk, format);
-            tally[key_idx][clean as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tally[key_idx][clean as usize] += 1;
             if !clean {
                 let opens = |j: usize| {
                     let mut c = ciphertext;
@@ -649,10 +546,10 @@ fn apply_aacs_map(
                     aacs::content::is_clean(&c, format)
                 };
                 if (0..unit_keys.len()).any(|j| j != key_idx && opens(j)) {
-                    opened_elsewhere.store(true, std::sync::atomic::Ordering::Relaxed);
+                    opened_elsewhere = true;
                 }
                 chunk.fill(0);
-                return;
+                continue;
             }
         } else {
             aacs::content::decrypt_unit_with(chunk, key);
@@ -660,34 +557,16 @@ fn apply_aacs_map(
         // KS-5 [BD] §3.10.2: CPI "shall be set to 00₂ if the data is not encrypted": a unit
         // we decrypted (damaged or not) is no longer ciphertext (KU design §5.4, K-13).
         aacs::content::clear_copy_permission_indicator(chunk, format);
-    };
-
-    match pool_for(buf.len() / unit_len) {
-        Some(pool) => pool.install(|| {
-            buf.par_chunks_mut(unit_len)
-                .enumerate()
-                .with_min_len(PARALLEL_TASK_UNITS)
-                .for_each(|(i, chunk)| decrypt_one(i, chunk));
-        }),
-        None => {
-            for (i, chunk) in buf.chunks_mut(unit_len).enumerate() {
-                decrypt_one(i, chunk);
-            }
-        }
     }
-    if verify_failed.load(std::sync::atomic::Ordering::Relaxed) {
+    if verify_failed {
         return Err(crate::error::Error::DecryptFailed);
     }
     // A wrong key fails every unit it keys (resolve's phase probe catches it first); damage
     // fails one. E7013 per key only: two or more failures, none verifying, or a failing unit
     // another held key opens. Lone failures under different keys are damage.
-    let tally: Vec<[usize; 2]> = tally
-        .into_iter()
-        .map(|t| t.map(|n| n.into_inner()))
-        .collect();
     let wrong = |t: &[usize; 2]| t[0] >= WRONG_KEY_FAILURES && t[1] == 0;
     let failed: usize = tally.iter().map(|t| t[0]).sum();
-    if opened_elsewhere.into_inner() || tally.iter().any(wrong) {
+    if opened_elsewhere || tally.iter().any(wrong) {
         tracing::error!(
             target: "freemkv::decrypt",
             lba = base_lba,
@@ -705,7 +584,6 @@ fn apply_aacs_map(
             "forensic unit does not verify under its mapped key (damage, or a wrong key for this segment): blanked and counted, the rip carries on"
         );
     }
-    let stale = stale.into_inner();
     if stale > 0 {
         tracing::warn!(
             target: "freemkv::decrypt",
@@ -817,10 +695,7 @@ pub(crate) fn decrypt_hddvd_packs_judged(
     };
     let mut last = lead;
     // Per key, its schedule: built once, by the first pack that needs it.
-    let schedules: Vec<std::sync::OnceLock<aes::Aes128>> = unit_keys
-        .iter()
-        .map(|_| std::sync::OnceLock::new())
-        .collect();
+    let schedules = vec![OnceCell::new(); unit_keys.len()];
     // Per pack: its key slot, its CPI, and whether that CPI is in doubt.
     let mut jobs: Vec<Option<(usize, aacs::hddvd::Cpi, bool)>> =
         Vec::with_capacity(buf.len() / PACK_LEN);
@@ -907,33 +782,17 @@ pub(crate) fn decrypt_hddvd_packs_judged(
         tracing::error!(target: "freemkv::decrypt", lba = base_lba, code = crate::error::E_DECRYPT_FAILED, why, "HD DVD pack cannot be decrypted");
         return Err(crate::error::Error::DecryptFailed);
     }
-    let unopened = AtomicUsize::new(0);
-    let run = |(i, pack): (usize, &mut [u8])| {
-        if let Some((slot, cpi, in_doubt)) = jobs[i] {
-            let kt =
-                schedules[slot].get_or_init(|| aacs::crypto::new_cipher_for(&unit_keys[slot].1));
-            decrypt_pack_with(pack, kt, &cpi);
-            if in_doubt && payload_check(pack) == Some(false) {
-                pack.fill(0);
-                unopened.fetch_add(1, Ordering::Relaxed);
-            }
+    let mut unopened = stale.len();
+    for (pack, job) in buf.as_chunks_mut::<PACK_LEN>().0.iter_mut().zip(&jobs) {
+        let Some((slot, cpi, in_doubt)) = *job else {
+            continue;
+        };
+        let kt = schedules[slot].get_or_init(|| aacs::crypto::new_cipher_for(&unit_keys[slot].1));
+        decrypt_pack_with(pack, kt, &cpi);
+        if in_doubt && payload_check(pack) == Some(false) {
+            pack.fill(0);
+            unopened += 1;
         }
-    };
-    // Three packs make one AACS unit's worth of work.
-    match pool_for(jobs.len() / 3) {
-        Some(pool) => pool.install(|| {
-            buf.par_chunks_exact_mut(PACK_LEN)
-                .enumerate()
-                .with_min_len(PARALLEL_TASK_UNITS * 3)
-                .for_each(run);
-        }),
-        None => buf
-            .as_chunks_mut::<PACK_LEN>()
-            .0
-            .iter_mut()
-            .map(|p| p.as_mut_slice())
-            .enumerate()
-            .for_each(run),
     }
     for &i in blank.iter().chain(&stale) {
         buf[i * PACK_LEN..(i + 1) * PACK_LEN].fill(0);
@@ -946,7 +805,6 @@ pub(crate) fn decrypt_hddvd_packs_judged(
             "encrypted HD DVD pack with no NV_PCK before it: blanked, the rip carries on"
         );
     }
-    let unopened = unopened.into_inner() + stale.len();
     if unopened > 0 {
         tracing::warn!(
             target: "freemkv::decrypt",

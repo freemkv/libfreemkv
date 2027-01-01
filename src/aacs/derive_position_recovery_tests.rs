@@ -1130,3 +1130,31 @@ fn a_key_recovered_by_descent_opens_its_own_slot_on_another_disc() {
         Some(p.mk)
     );
 }
+
+// A table long enough to be shared out between threads: the keyed slot is found in the first
+// share, in the last, and nowhere for a stranger, with one thread and with several.
+#[test]
+fn recover_dk_position_finds_the_slot_in_every_share_of_a_long_table() {
+    let p = plant_mkb();
+    for threads in [1, 4] {
+        crate::decrypt::set_decrypt_threads(threads);
+        for (slots, at) in [(1000, 3), (1000, 999), (129, 128)] {
+            let mut subdiff = [[12, 0, 0, 0x11, 0]].repeat(slots);
+            subdiff[at][0] = p.u_mask_shift;
+            subdiff[at][1..].copy_from_slice(&p.uv.to_be_bytes());
+            let mut cvalues = vec![[0x11u8; 16]; slots];
+            cvalues[at] = p.cv;
+            let mkb = [
+                rec(0x10, &[0, 0, 0, 0x20, 0, 0, 0, 0x52]),
+                rec(0x86, &p.mk_dv),
+                rec(0x04, subdiff.as_flattened()),
+                rec(0x05, cvalues.as_flattened()),
+            ]
+            .concat();
+            let found = recover_dk_position(&mkb, &p.dkey).expect("the planted slot");
+            assert_eq!((found.uv, found.u_mask_shift), (p.uv, p.u_mask_shift));
+            assert!(recover_dk_position(&mkb, &[0x42; 16]).is_none());
+        }
+    }
+    crate::decrypt::set_decrypt_threads(0);
+}

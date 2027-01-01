@@ -309,9 +309,9 @@ impl TrueHdParser {
                         let next_ok = buf[skip..].starts_with(&[0x0B, 0x77])
                             || self.truehd_at(skip) != Some(false);
                         let ac3 = ac3_boundary_corroborated(buf, skip)
-                            && (super::ac3::frame_crc_ok(&buf[..skip])
+                            && (next_ok
                                 || self.truehd_at(0) != Some(true)
-                                || next_ok);
+                                || super::ac3::frame_crc_ok(&buf[..skip]));
                         if ac3 {
                             self.acc.drain(skip);
                             continue;
