@@ -188,12 +188,9 @@ fn a_name_at_the_cap_is_accepted() {
             .as_nanos()
     ));
     std::fs::create_dir_all(dir.join("BDMV/STREAM")).expect("mkdir");
-    // One byte of name shorter, so the encoding lands exactly on the cap.
-    let name = "a".repeat(MAX_CS0_NAME_BYTES - 1);
-    assert_eq!(
-        crate::dirimage::encode::encode_cs0(&name).len(),
-        MAX_CS0_NAME_BYTES
-    );
+    // 254 characters encode to 255 bytes, the most a FID's length byte holds.
+    let name = "a".repeat(254);
+    assert_eq!(crate::dirimage::encode::encode_cs0(&name).len(), 255);
     std::fs::write(dir.join("BDMV/STREAM").join(&name), b"x").expect("write");
     assert!(
         plan(&dir).is_ok(),

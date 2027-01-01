@@ -27,9 +27,9 @@ const MAX_DEPTH: u32 = crate::udf::MAX_DIR_DEPTH;
 /// Upper bound on entries in the synthesized tree: the reader's own.
 const MAX_ENTRIES: usize = crate::udf::MAX_TOTAL_DIR_ENTRIES;
 
-// Longest OSTA CS0 encoding a FID can describe. Name-length field is one
-// byte (255 ceiling); 254 leaves no way to produce a value that wraps to 0.
-const MAX_CS0_NAME_BYTES: usize = 254;
+// Longest OSTA CS0 encoding a FID can describe: its name-length field is one byte (ECMA-167
+// 4/14.4).
+const MAX_CS0_NAME_BYTES: usize = 255;
 
 // Most subdirectories one directory may hold: link count is u16 (children + self), so `u16::MAX
 // - 1` is the last usable value. Lowered under cfg(test) only so the guard is actually
@@ -179,9 +179,9 @@ fn walk(dir: &Path, disc_path: &str, depth: u32, entries: &mut usize) -> Result<
         // skipped — following one can loop, and UDF has no link this maps onto.
         let ft = entry.file_type().map_err(Error::from)?;
         let child_path = format!("{}/{}", disc_path.trim_end_matches('/'), name);
-        // A FID records the encoded name length in ONE byte; a longer name would
-        // wrap it and desynchronise the directory, so refuse while planning. 255
-        // ASCII bytes (legal on ext4/APFS/NTFS) already exceeds it with CS0 added.
+        // A FID records the encoded name length in one byte; a longer name would wrap it and
+        // desynchronise the directory. 255 ASCII bytes (legal on ext4, APFS and NTFS) are one too
+        // many: CS0 adds a byte.
         if crate::dirimage::encode::encode_cs0(&name).len() > MAX_CS0_NAME_BYTES {
             return Err(Error::DirNameTooLong { path: child_path });
         }

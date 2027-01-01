@@ -933,7 +933,7 @@ pub enum Error {
     /// A name is too long to record in a UDF directory entry.
     ///
     /// The File Identifier Descriptor stores the encoded name length in ONE
-    /// byte, so a name whose OSTA CS0 encoding exceeds 254 bytes cannot be
+    /// byte, so a name whose OSTA CS0 encoding exceeds 255 bytes cannot be
     /// described. Truncating the length field instead would desynchronise the
     /// whole directory — every later entry in it would be read from the wrong
     /// offset — so an over-long name is refused while the tree is still being
