@@ -2702,14 +2702,28 @@ impl Disc {
     /// whole-disc encrypted-content map, unlike the title-only
     /// [`Self::encrypted_content_ranges`]. Reads the UDF tree from `reader`.
     ///
-    /// Fails closed with [`Error::BusStreamUnmapped`], naming them, when any stream
-    /// file's extents cannot be read: a map that silently omits one is not this map.
+    /// Fails closed with [`Error::BusStreamUnmapped`], naming them, when any stream file's
+    /// extents cannot be read or the folder's own list is cut short: a map that silently
+    /// omits a file is not this map.
     pub fn stream_content_ranges(reader: &mut dyn SectorSource) -> Result<Vec<(u32, u32)>> {
         let mut buffered = udf::BufferedSectorReader::new(reader, DEFAULT_BATCH_SECTORS_OPTICAL);
         let udf_fs = udf::read_filesystem_buffered(&mut buffered, 0)?;
         let mut reads = ScanReads::buffered(&mut buffered);
         let scan = Self::stream_file_extents(&mut reads, &udf_fs, FeRereads::new(None));
-        let scan = reads.verdict(scan)?;
+        let mut scan = reads.verdict(scan)?;
+        // HD DVD has no `/BDMV/STREAM` to map.
+        let hidden = crate::whole_disc::hidden_streams(&udf_fs).filter(|_| {
+            udf_fs.find_dir("/BDMV").is_some() || udf_fs.find_dir("/HVDVD_TS").is_none()
+        });
+        if let Some(sector) = hidden {
+            let cut = Error::DiscRead {
+                sector: sector.into(),
+                status: None,
+                sense: None,
+            };
+            let lost = crate::sector::bus_removal::UnmappedStreamFile::new;
+            scan.unmapped.push(lost("/BDMV/STREAM".into(), 0, &cut));
+        }
         crate::sector::bus_removal::unmapped_error(&scan.unmapped)?;
         Ok(crate::sector::bus_removal::BusMap::new(scan.files, &[]).covered_ranges())
     }
