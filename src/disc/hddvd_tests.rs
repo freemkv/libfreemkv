@@ -783,8 +783,6 @@ fn collect_es_routes_only_vc1_0xfd_to_video() {
         &mut video_pid,
         &mut audio,
     );
-    assert!(
-        video.is_empty(),
     // The VC-1 sub video (ext 0x56) is not the main video either.
     collect_es(
         &ps_pkt(0xFD, Some(0x56), vec![0xCC; 32]),
@@ -792,6 +790,8 @@ fn collect_es_routes_only_vc1_0xfd_to_video() {
         &mut video_pid,
         &mut audio,
     );
+    assert!(
+        video.is_empty(),
         "0xFD audio sub-stream not routed to video"
     );
     assert_eq!(video_pid, None, "0xFD audio did not stamp the video PID");
