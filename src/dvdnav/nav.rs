@@ -20,11 +20,6 @@ use crate::udf::UdfFs;
 /// u32 **byte** offset (from the start of VIDEO_TS.IFO) of the First-Play PGC.
 const VMGI_FP_PGC_PTR: usize = 0x84;
 
-/// Within a PGC, the command-table pointer is a u16 at `PGC + 0xE4` giving the
-/// command table's byte offset relative to the PGC start (DVD-Video PGC layout;
-/// the same layout `ifo::parse_pgc` reads for cell/program tables).
-const PGC_CMD_TBL_PTR: usize = 0xE4;
-
 /// Upper bound on commands executed before declaring non-convergence. A
 /// conformant First-Play routine reaches a title in a handful of steps; the cap
 /// stops a crafted command list (self-`Goto`, mutual jumps) from spinning.
@@ -57,7 +52,7 @@ const SET_AND: u8 = 9;
 const SET_OR: u8 = 10;
 const SET_XOR: u8 = 11;
 
-use crate::ifo::{MAX_TT_SRPT_TITLES, VMG_MAGIC, VMG_TT_SRPT_PTR};
+use crate::ifo::{MAX_TT_SRPT_TITLES, PGC_CMD_TBL_PTR, VMG_MAGIC, VMG_TT_SRPT_PTR};
 
 /// The title the First-Play navigation selects, in VMG coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1214,6 +1214,10 @@ fn dvd_lang_to_iso639_2(raw: &str) -> String {
 // PGC fields (libdvdread pgc_t): the next PGC's number, and the playback mode (0 = in order).
 const PGC_NEXT_PGCN: usize = 0x9C;
 const PGC_PG_PLAYBACK_MODE: usize = 0xA2;
+// Its u16 table offsets, from the PGC's start: commands, program map, cell playback.
+pub(crate) const PGC_CMD_TBL_PTR: usize = 0xE4;
+const PGC_PGM_MAP_PTR: usize = 0xE6;
+const PGC_CELL_PLAYBACK_PTR: usize = 0xE8;
 
 // Whether the PGC plays its programs in order and links to no next PGC.
 fn unchained_in_order(data: &[u8], pgc_offset: usize) -> Result<bool> {
@@ -1567,7 +1571,7 @@ fn cells_secs(cells: &[DvdCell]) -> f64 {
 
 // The 0-based cell program `pgn` (1-based) starts at, from the PGC's program map.
 fn program_first_cell(data: &[u8], pgc: usize, pgn: usize) -> Option<usize> {
-    let map = usize::from(be_u16(data, pgc.checked_add(0xE6)?).ok()?);
+    let map = usize::from(be_u16(data, pgc.checked_add(PGC_PGM_MAP_PTR)?).ok()?);
     let at = pgc.checked_add(map)?.checked_add(pgn.checked_sub(1)?)?;
     usize::from(byte_at(data, at).ok()?).checked_sub(1)
 }
@@ -1589,7 +1593,7 @@ pub(crate) fn parse_pgc(data: &[u8], pgc_offset: usize, chapters: u16) -> Result
     let duration_secs = bcd_to_secs(time_bytes);
 
     // Cell playback info table offset (relative to PGC start)
-    let cell_playback_offset = be_u16(data, pgc_offset + 0xE8)? as usize;
+    let cell_playback_offset = be_u16(data, pgc_offset + PGC_CELL_PLAYBACK_PTR)? as usize;
 
     // Parse cells
     let mut cells = Vec::with_capacity(num_cells);
@@ -1636,7 +1640,7 @@ pub(crate) fn parse_pgc(data: &[u8], pgc_offset: usize, chapters: u16) -> Result
     // Extract chapter times from program map + cell durations
     // PGC program map offset at 0xE6, maps program_number → first cell_number
     let chapter_times = {
-        let pgm_map_offset = be_u16(data, pgc_offset + 0xE6).unwrap_or(0) as usize;
+        let pgm_map_offset = be_u16(data, pgc_offset + PGC_PGM_MAP_PTR).unwrap_or(0) as usize;
         let nr_of_programs = byte_at(data, pgc_offset + 0x02).unwrap_or(0) as usize;
         let mut times = Vec::new();
         if pgm_map_offset > 0 && nr_of_programs > 0 && cell_playback_offset > 0 {
@@ -1809,7 +1813,7 @@ fn command_flow(raw: &[u8; 8]) -> Flow {
 /// post commands may only end the title, and the cell commands its cells run may not
 /// move playback. `None` otherwise or when unreadable.
 fn command_flow_in_order(data: &[u8], pgc_offset: usize) -> Option<bool> {
-    let rel = usize::from(be_u16(data, pgc_offset + 0xE4).ok()?);
+    let rel = usize::from(be_u16(data, pgc_offset + PGC_CMD_TBL_PTR).ok()?);
     if rel == 0 {
         return Some(false);
     }
@@ -1839,7 +1843,8 @@ fn command_flow_in_order(data: &[u8], pgc_offset: usize) -> Option<bool> {
     }
     // Each cell names its command by number (cell playback byte 3, 0 = none).
     let num_cells = usize::from(byte_at(data, pgc_offset + 0x03).ok()?);
-    let cell_base = pgc_offset + usize::from(be_u16(data, pgc_offset + 0xE8).ok()?);
+    let cell_base =
+        pgc_offset + usize::from(be_u16(data, pgc_offset + PGC_CELL_PLAYBACK_PTR).ok()?);
     for i in 0..num_cells {
         let Some(&n) = data.get(cell_base + i * 24 + 3) else {
             break;
