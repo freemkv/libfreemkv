@@ -54,7 +54,7 @@ pub(crate) enum Instr {
     JumpSsVmgmPgc {
         pgcn: u16,
     },
-    /// Call a sub-domain (raw retained; resume handled by the executor).
+    /// Call a sub-domain: a menu or the First-Play PGC. The First-Play executor stops at it.
     CallSs {
         sub: u8,
     },
