@@ -74,6 +74,42 @@ impl Claim {
         held.push(key.to_path_buf());
         Some(Claim(key.to_path_buf()))
     }
+
+    // Whether an earlier claim is this sidecar under another case: its spelling finds a file and
+    // the folder lists one name for both. Call with this sidecar created.
+    fn held_under_another_case(&self) -> bool {
+        let earlier: Vec<PathBuf> = {
+            let held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+            held.iter()
+                .take_while(|p| **p != self.0)
+                .filter(|p| p.parent() == self.0.parent() && folded(p) == folded(&self.0))
+                .cloned()
+                .collect()
+        };
+        earlier.iter().any(|p| std::fs::symlink_metadata(p).is_ok()) && listed_once(&self.0)
+    }
+}
+
+// A path's file name without case.
+fn folded(p: &Path) -> String {
+    p.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase()
+}
+
+// Whether the folder lists exactly one name that is `path`'s without case. One that cannot be
+// listed, or spells names its own way, gives no such answer.
+fn listed_once(path: &Path) -> bool {
+    let Some(entries) = path.parent().and_then(|dir| std::fs::read_dir(dir).ok()) else {
+        return false;
+    };
+    let name = folded(path);
+    entries
+        .flatten()
+        .filter(|e| folded(Path::new(&e.file_name())) == name)
+        .count()
+        == 1
 }
 
 impl Drop for Claim {
@@ -217,6 +253,15 @@ impl ArtifactLock {
                     continue;
                 }
                 Err(e) => return Err(Error::IoError { source: e }),
+            }
+            if claim.held_under_another_case() {
+                drop(file);
+                wait.slice(
+                    halt,
+                    &io::Error::from(io::ErrorKind::WouldBlock),
+                    Cause::Holder,
+                )?;
+                continue;
             }
             // SS-8 flock(2): "Only one process may hold an exclusive lock for a given file at
             // a given time." SS-10 LockFileEx: LOCKFILE_EXCLUSIVE_LOCK, FAIL_IMMEDIATELY.
