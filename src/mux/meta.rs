@@ -417,15 +417,7 @@ impl M2tsMeta {
 
 // Header text reaches track names, logs and terminals: control characters are escaped.
 fn shown(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if c.is_control() {
-            out.extend(c.escape_default());
-        } else {
-            out.push(c);
-        }
-    }
-    out
+    super::demux_sink::escape_controls(s, &[])
 }
 
 // Wire ids for the label enums (purpose shares json://'s ids); the neutral value is
