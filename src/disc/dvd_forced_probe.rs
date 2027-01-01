@@ -399,7 +399,7 @@ pub(crate) fn probe_and_set_forced(
 }
 
 // Sectors two lists of sorted, merged ranges have in common.
-fn shared_sectors(a: &[(u32, u32)], b: &[(u32, u32)]) -> u64 {
+pub(super) fn shared_sectors(a: &[(u32, u32)], b: &[(u32, u32)]) -> u64 {
     let end = |r: (u32, u32)| u64::from(r.0) + u64::from(r.1);
     let (mut i, mut j, mut shared) = (0, 0, 0u64);
     while let (Some(&x), Some(&y)) = (a.get(i), b.get(j)) {

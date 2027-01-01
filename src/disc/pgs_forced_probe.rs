@@ -8,6 +8,7 @@
 //! over each extent as sample windows ([`plan_windows`]). [`StopReason`] narrows what a
 //! truncated read may assert.
 
+use super::dvd_forced_probe::shared_sectors;
 use crate::disc::{Codec, DiscTitle, Stream};
 use crate::error::Error;
 use crate::mux::codec::CodecParser;
@@ -232,7 +233,20 @@ pub(crate) struct ForcedProbeCache {
     evidence: HashMap<(u32, u32, u16), CachedEvidence>,
     // Extents a read failed in, as (start, sectors).
     failed: HashMap<(u32, u32), FailedExtent>,
+    // Sectors sampled so far, as sorted and merged (start, sectors).
+    seen: Vec<(u32, u32)>,
+    // Sectors read for titles that mostly sample those again.
+    repeated: u32,
+    warned: bool,
 }
+
+// Sectors one scan may spend probing titles made mostly of sectors it has already sampled
+// (16 GiB): decoy playlists would cost a full budget each. Past it a title keeps its labels.
+const REPEAT_BUDGET_SECTORS: u32 = if cfg!(test) {
+    2 * PROBE_BUDGET_SECTORS
+} else {
+    64 * PROBE_BUDGET_SECTORS
+};
 
 impl ForcedProbeCache {
     pub(crate) fn new() -> Self {
@@ -554,6 +568,32 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
         return;
     }
 
+    // What this title will sample, not its whole extents: a thin sample of a clip (a
+    // play-all title) does not make a fuller one a repeat.
+    let mut cells: Vec<(u32, u32)> = todo
+        .iter()
+        .flat_map(|(e, _)| {
+            plan_windows(e.sector_count, share(e.sector_count))
+                .into_iter()
+                .filter_map(|w| Some((e.start_lba.checked_add(w.offset)?, w.len)))
+        })
+        .collect();
+    cells.sort_unstable();
+    let cells = crate::udf::merge_ranges(&cells);
+    let total: u64 = cells.iter().map(|c| u64::from(c.1)).sum();
+    let repeat = shared_sectors(&cells, &cache.seen) * 2 > total;
+    if repeat && cache.repeated >= REPEAT_BUDGET_SECTORS {
+        if !std::mem::replace(&mut cache.warned, true) {
+            tracing::warn!(
+                target: "freemkv::scan",
+                title = title.playlist_id,
+                "forced-subtitle probe budget spent on repeated clips; such titles keep their labels"
+            );
+        }
+        apply_verdicts(title, &verdicts(&evidence, false));
+        return;
+    }
+
     let mut buf = vec![0u8; CHUNK_SECTORS as usize * SECTOR_BYTES];
     let mut sectors_read: u32 = 0;
     // Record WHY the loop ended rather than leaving it implicit in the control
@@ -783,6 +823,13 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
             break 'outer;
         }
     }
+
+    if repeat {
+        cache.repeated = cache.repeated.saturating_add(sectors_read);
+    }
+    cache.seen.extend_from_slice(&cells);
+    cache.seen.sort_unstable();
+    cache.seen = crate::udf::merge_ranges(&cache.seen);
 
     let conclusive = stop.absence_is_conclusive();
     let verdicts = verdicts(&evidence, conclusive);
