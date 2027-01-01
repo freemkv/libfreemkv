@@ -76,6 +76,8 @@ pub struct PipelinedPesStream {
     blanked: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// `mpg://` input: the one video `stream_id` routed; other video ids are left out.
     video_stream_id: Option<u8>,
+    // The tracks came from a scan of the head, so one appearing later is left out.
+    head_scanned: bool,
     /// Packets of a video `stream_id` other than `video_stream_id`, dropped.
     other_video_packets: u64,
     /// Read errors the Read stage skipped past (zero-filled), when it skips.
@@ -153,12 +155,15 @@ impl PipelinedPesStream {
             blanked: std::sync::Arc::default(),
             read_loss: None,
             video_stream_id: None,
+            head_scanned: false,
             other_video_packets: 0,
         }
     }
 
-    // `mpg://`: route only video `stream_id` `id` (design §4: one video track).
+    // `mpg://`, whose tracks a head scan chose: route only video `stream_id` `id`
+    // (design §4: one video track).
     pub(crate) fn with_video_stream_id(mut self, id: Option<u8>) -> Self {
+        self.head_scanned = true;
         self.video_stream_id = id;
         self
     }
@@ -429,7 +434,7 @@ impl PipelinedPesStream {
                         tracing::info!(target: "mux", vobus = n, "left out VOBUs interleaved from another program");
                     }
                     super::ps::warn_undeclared_extensions(&self.mpeg_extension_packets);
-                    self.dropped_ps.report(self.video_stream_id.is_some());
+                    self.dropped_ps.report(self.head_scanned);
                     // Drain any AU a parser buffered past the last PES (DTS-HD tail, MPEG-2
                     // final GOP), routing through the SAME B1 gate — flush frames carry their
                     // own `discontinuity`, so a trailing dangling-ref frame must not bypass it.
