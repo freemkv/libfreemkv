@@ -20,14 +20,12 @@ const DATA_FLOOR: u32 = 4096;
 // number of blocks.
 pub(super) const MAX_AD_BYTES: u64 = 0x3FFF_F800;
 
-// Deepest directory nesting represented. Matches `udf.rs`'s `MAX_DIR_DEPTH`;
-// anything deeper is recorded but never descended into. Refuse rather than
-// silently drop the files under it.
-const MAX_DEPTH: u32 = 8;
+// Deepest directory nesting represented: the reader records anything deeper but never
+// descends into it, so refuse rather than silently drop the files under it.
+const MAX_DEPTH: u32 = crate::udf::MAX_DIR_DEPTH;
 
-/// Upper bound on entries in the synthesized tree, mirroring `udf.rs`'s
-/// `MAX_TOTAL_DIR_ENTRIES`.
-const MAX_ENTRIES: usize = 100_000;
+/// Upper bound on entries in the synthesized tree: the reader's own.
+const MAX_ENTRIES: usize = crate::udf::MAX_TOTAL_DIR_ENTRIES;
 
 // Longest OSTA CS0 encoding a FID can describe. Name-length field is one
 // byte (255 ceiling); 254 leaves no way to produce a value that wraps to 0.

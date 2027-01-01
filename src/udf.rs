@@ -97,6 +97,8 @@ pub struct UdfFs {
     /// Volume structures the mount read, `(start, sectors)`: anchor, descriptor sequence and
     /// File Set Descriptor. A staged image must hold them to mount again.
     mount_ranges: Vec<(u32, u32)>,
+    /// A folder was damaged or nested too deep: files are missing from the tree.
+    incomplete: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -235,6 +237,11 @@ impl UdfFs {
     #[cfg(test)]
     pub(crate) fn set_partition_start(&mut self, start: u32) {
         self.partition_start = start;
+    }
+
+    /// Whether a folder's files are missing from the tree (damaged, or nested too deep).
+    pub(crate) fn listing_incomplete(&self) -> bool {
+        self.incomplete
     }
 
     /// Physical partition start sector.
@@ -1400,7 +1407,8 @@ fn mount(reader: &mut dyn SectorSource, read_leaf_sizes: bool, capacity: u32) ->
     // root_lba is detected as a cycle immediately.
     let root_icb_key = ((meta.start() as u64) << 32) | root_lba as u64;
     let mut visited: HashSet<u64> = HashSet::from([root_icb_key]);
-    let root = read_directory(
+    let mut incomplete = false;
+    let root = walk_directory(
         reader,
         &mut 0,
         &meta,
@@ -1410,6 +1418,7 @@ fn mount(reader: &mut dyn SectorSource, read_leaf_sizes: bool, capacity: u32) ->
         &mut 0usize,
         &mut visited,
         read_leaf_sizes,
+        &mut incomplete,
     )?;
 
     let metadata_sectors = (metadata_size_bytes as u64).div_ceil(SECTOR_BYTES_U64) as u32;
@@ -1423,6 +1432,7 @@ fn mount(reader: &mut dyn SectorSource, read_leaf_sizes: bool, capacity: u32) ->
         meta_file_lba: meta_file_entry,
         meta_mirror,
         mount_ranges,
+        incomplete,
     })
 }
 
@@ -1612,20 +1622,42 @@ fn metadata_partition_map(lvd: &[u8; SECTOR_BYTES], map: usize) -> bool {
 /// Maximum directory nesting depth followed when building the tree.
 /// Bounds recursion on a corrupt/looping disc; real BD-ROM and DVD trees
 /// are far shallower (BDMV/BACKUP/BDJO is the deepest standard path at 3).
-const MAX_DIR_DEPTH: u32 = 8;
+pub(crate) const MAX_DIR_DEPTH: u32 = 8;
 
 // Global cap on directory entries (FIDs) visited across the tree walk. Real
 // discs have at most a few thousand; 100_000 makes a deep/cyclic attack tree
 // terminate in microseconds instead of an astronomical number of visits.
-const MAX_TOTAL_DIR_ENTRIES: usize = 100_000;
+pub(crate) const MAX_TOTAL_DIR_ENTRIES: usize = 100_000;
 
-// Tree-wide cap on directory sectors read (32 MiB); `sectors_read` below only bounds one
-// directory, and distinct subdirectory ICBs can each declare a full-size extent.
+// Tree-wide cap on directory sectors read, FID data and allocation-descriptor blocks alike
+// (32 MiB); `sectors_read` below only bounds one directory, and distinct subdirectory ICBs
+// can each declare a full-size extent.
 const MAX_TOTAL_DIR_SECTORS: u32 = 16_384;
 
-// Recursive UDF directory-tree walk (up to MAX_DIR_DEPTH); `budget` caps FIDs visited
-// tree-wide, `dir_sectors` caps sectors read tree-wide, `visited` detects ICB-LBA cycles.
-// Wide arg list is inherent to the walk, not a refactor smell.
+// Charges `n` sectors to the tree-wide directory read cap.
+fn charge_dir_sectors(dir_sectors: &mut u32, n: u32, meta: &MetaMap) -> Result<()> {
+    *dir_sectors = dir_sectors.saturating_add(n);
+    if *dir_sectors > MAX_TOTAL_DIR_SECTORS {
+        return Err(Error::DiscRead {
+            sector: meta.start() as u64,
+            status: None,
+            sense: None,
+        });
+    }
+    Ok(())
+}
+
+// Whether the zero tag at `pos` is damage, not padding: something is recorded after it, or a
+// whole sector from there on is blank, as a rescue leaves one it could not read.
+fn zero_tag_is_damage(fids: &[u8], pos: usize) -> bool {
+    fids[pos..].iter().any(|&b| b != 0)
+        || fids
+            .chunks(SECTOR_BYTES)
+            .skip(pos / SECTOR_BYTES)
+            .any(|c| c.iter().all(|&b| b == 0))
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn read_directory(
     reader: &mut dyn SectorSource,
@@ -1637,6 +1669,36 @@ fn read_directory(
     budget: &mut usize,
     visited: &mut HashSet<u64>,
     read_leaf_sizes: bool,
+) -> Result<DirEntry> {
+    walk_directory(
+        reader,
+        dir_sectors,
+        meta,
+        meta_lba,
+        name,
+        depth,
+        budget,
+        visited,
+        read_leaf_sizes,
+        &mut false,
+    )
+}
+
+// Recursive UDF directory-tree walk (up to MAX_DIR_DEPTH); `budget` caps FIDs visited
+// tree-wide, `dir_sectors` caps sectors read tree-wide, `visited` detects ICB-LBA cycles,
+// `incomplete` is set when a folder's files are left out. The wide arg list is the walk's.
+#[allow(clippy::too_many_arguments)]
+fn walk_directory(
+    reader: &mut dyn SectorSource,
+    dir_sectors: &mut u32,
+    meta: &MetaMap,
+    meta_lba: u32,
+    name: &str,
+    depth: u32,
+    budget: &mut usize,
+    visited: &mut HashSet<u64>,
+    read_leaf_sizes: bool,
+    incomplete: &mut bool,
 ) -> Result<DirEntry> {
     // Read ICB for this directory
     let icb_abs = meta.to_abs(meta_lba)?;
@@ -1776,14 +1838,7 @@ fn read_directory(
                         sense: None,
                     });
                 }
-                *dir_sectors = dir_sectors.saturating_add(sector_count);
-                if *dir_sectors > MAX_TOTAL_DIR_SECTORS {
-                    return Err(Error::DiscRead {
-                        sector: meta.start() as u64,
-                        status: None,
-                        sense: None,
-                    });
-                }
+                charge_dir_sectors(dir_sectors, sector_count, meta)?;
                 let base = dir_data.len();
                 dir_data.resize(base + add, 0);
                 for s in 0..sector_count {
@@ -1803,6 +1858,7 @@ fn read_directory(
 
             match next_block {
                 Some(cont_lba) => {
+                    charge_dir_sectors(dir_sectors, 1, meta)?;
                     let abs = meta.to_abs(cont_lba)?;
                     (ad_start, ad_bytes) = read_aed(reader, abs, &mut block, &mut seen_aeds)?;
                 }
@@ -1830,10 +1886,14 @@ fn read_directory(
         let fid_tag = u16::from_le_bytes([dir_data[pos], dir_data[pos + 1]]);
         // Zero is trailing padding; anything else inside the declared length is corruption.
         if fid_tag == 0 {
+            if zero_tag_is_damage(&dir_data, pos) {
+                tracing::warn!(target: "freemkv::udf", icb_abs, pos, "directory list breaks off in a blank sector; files after it are missing from every copy and stay encrypted in a whole-disc image");
+            }
             break;
         }
         if fid_tag != 257 {
             tracing::warn!(target: "freemkv::udf", fid_tag, icb_abs, "corrupt directory: bad FID tag");
+            *incomplete = true;
             // A subdirectory lists empty; the root keeps what parsed before the damage.
             if depth > 0 {
                 entries.clear();
@@ -1866,6 +1926,7 @@ fn read_directory(
             let name_end = name_start + l_fi;
             if name_end > dir_end {
                 tracing::warn!(target: "freemkv::udf", icb_abs, "corrupt directory: name overruns FID data");
+                *incomplete = true;
                 if depth > 0 {
                     entries.clear();
                 }
@@ -1913,7 +1974,7 @@ fn read_directory(
                         // Recurse into subdirectory. The depth cap guards against pathological
                         // nesting on a corrupt disc while covering real BD-ROM nesting
                         // (e.g. BDMV/BACKUP/BDJO/*.bdjo is 3 levels deep).
-                        let subdir = match read_directory(
+                        let subdir = match walk_directory(
                             reader,
                             dir_sectors,
                             meta,
@@ -1923,10 +1984,12 @@ fn read_directory(
                             budget,
                             visited,
                             read_leaf_sizes,
+                            incomplete,
                         ) {
                             // Unfollowable AD chain: lose only this dir, as Linux/libudfread do.
                             Err(e @ Error::UdfAdChainTooLong) => {
                                 tracing::warn!(target: "freemkv::udf", code = e.code(), icb_lba, "subdirectory listed empty");
+                                *incomplete = true;
                                 DirEntry {
                                     name: entry_name,
                                     is_dir: true,
@@ -1940,6 +2003,10 @@ fn read_directory(
                         entries.push(subdir);
                     }
                 } else {
+                    if is_dir {
+                        tracing::warn!(target: "freemkv::udf", icb_lba, "folder nested too deep: its files are not listed");
+                        *incomplete = true;
+                    }
                     entries.push(DirEntry {
                         name: entry_name,
                         is_dir,
@@ -1978,7 +2045,11 @@ fn read_file_size(reader: &mut dyn SectorSource, meta: &MetaMap, meta_lba: u32) 
         261 | 266 => Ok(u64::from_le_bytes([
             icb[56], icb[57], icb[58], icb[59], icb[60], icb[61], icb[62], icb[63],
         ])),
-        _ => Ok(0),
+        // The entry stays listed; its real size is unknown, and every read of it fails.
+        _ => {
+            tracing::warn!(target: "freemkv::udf", tag, sector = abs, "File Entry unreadable (bad tag); size unknown, listed as 0");
+            Ok(0)
+        }
     }
 }
 
