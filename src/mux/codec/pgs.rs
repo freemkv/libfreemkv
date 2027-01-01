@@ -206,6 +206,8 @@ pub struct PgsParser {
     scan_offset: usize,
     /// A gap was seen: discard segments until the next PCS starts a display set.
     skip_to_pcs: bool,
+    /// Display sets left out so far; reported at the end of the stream.
+    dropped: u64,
     /// Test-only: total iterations of the `is_complete` walk loop,
     /// proving the walk stays O(n) in the number of appends rather than
     /// O(n^2) (L026).
@@ -226,9 +228,15 @@ impl PgsParser {
             pending: None,
             scan_offset: 0,
             skip_to_pcs: false,
+            dropped: 0,
             #[cfg(test)]
             scan_steps: 0,
         }
+    }
+
+    fn note_drop(&mut self, why: &'static str) {
+        self.dropped += 1;
+        tracing::debug!(target: "mux", why, "PGS: display set left out");
     }
 
     fn is_clear(data: &[u8]) -> bool {
@@ -332,7 +340,9 @@ impl CodecParser for PgsParser {
 
         // A gap before this PCS cut the held set off from its END; emitting it would be malformed.
         if is_pcs && pes.discontinuity {
-            self.pending = None;
+            if self.pending.take().is_some() {
+                self.note_drop("cut by a gap");
+            }
             self.scan_offset = 0;
         }
 
@@ -341,6 +351,7 @@ impl CodecParser for PgsParser {
         // any pending set with a fallback and drop the header to resync on next PCS.
         if is_pcs && pes.data.len() <= PCS_NUM_OBJECTS_OFFSET {
             self.skip_to_pcs = true;
+            self.note_drop("its PCS is cut short");
             out.extend(self.emit_pending(None));
             return;
         }
@@ -372,6 +383,7 @@ impl CodecParser for PgsParser {
                 // Flush any prior pending with a fallback and skip this one.
                 None => {
                     self.skip_to_pcs = true;
+                    self.note_drop("no timestamp");
                     out.extend(self.emit_pending(None));
                 }
             },
@@ -381,7 +393,9 @@ impl CodecParser for PgsParser {
             None => {
                 // A gap: drop a truncated set, and skip orphans up to the next PCS.
                 if pes.discontinuity {
-                    self.pending = None;
+                    if self.pending.take().is_some() || !self.skip_to_pcs {
+                        self.note_drop("cut by a gap");
+                    }
                     self.scan_offset = 0;
                     self.skip_to_pcs = true;
                 }
@@ -413,10 +427,12 @@ impl CodecParser for PgsParser {
                         data: std::mem::take(&mut pes.data),
                         duration_ns: Some(DEFAULT_PGS_DURATION_NS),
                     });
+                } else {
+                    // No pending set AND no PTS: drop it. Emitting at pts_ns=0 would
+                    // place a stray bitmap at 00:00:00.000 with no timing reference
+                    // — same reason the no-PTS PCS arms above avoid the 0 sentinel.
+                    self.note_drop("no timestamp");
                 }
-                // No pending set AND no PTS: drop it. Emitting at pts_ns=0 would
-                // place a stray bitmap at 00:00:00.000 with no timing reference
-                // — same reason the no-PTS PCS arms above avoid the 0 sentinel.
             }
         }
 
@@ -428,6 +444,10 @@ impl CodecParser for PgsParser {
     }
 
     fn flush(&mut self) -> Vec<Frame> {
+        let dropped = std::mem::take(&mut self.dropped);
+        if dropped > 0 {
+            tracing::warn!(target: "mux", dropped, "PGS: subtitle display sets left out: cut by lost data, or without a timestamp");
+        }
         // A set whose END never came is only emitted when the next PCS arrives; at
         // EOS there is no follower, so without this it would be silently dropped.
         self.emit_pending(None).into_iter().collect()
