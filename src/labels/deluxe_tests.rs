@@ -4170,10 +4170,13 @@ fn only_an_empty_element_ends_numbering_by_order() {
         ([0, usize::MAX, 2], false),
         ([usize::MAX, 0, 1], false),
     ] {
-        let Listed::Unbound(kind) = table_of(&array, &streams, &kinds, &master) else {
+        let loose = loose_before(&streams, &[array.to_vec()], &kinds, &master);
+        let Listed::Unbound { empty: got, .. } =
+            table_of(&array, &streams, &kinds, &master, &loose)
+        else {
             panic!("{array:?} was numbered");
         };
-        assert_eq!(kind.is_some(), empty, "{array:?}");
+        assert_eq!(got, empty, "{array:?}");
     }
 }
 
