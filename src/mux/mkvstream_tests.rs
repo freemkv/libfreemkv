@@ -73,6 +73,10 @@ fn empty_merge() -> MvcMerge {
         dep_by_pts: std::collections::HashMap::new(),
         captured_params: None,
         orphan_deps: 0,
+        deps_seen: 0,
+        paired: 0,
+        unpaired: 0,
+        mapped: None,
     }
 }
 

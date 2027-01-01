@@ -578,6 +578,14 @@ struct MvcMerge {
     captured_params: Option<(Vec<u8>, Vec<u8>)>,
     /// Count of dependent AUs dropped with no matching base (diagnostic).
     orphan_deps: u64,
+    /// Dependent-view units received.
+    deps_seen: u64,
+    /// Base frames emitted with their dependent unit.
+    paired: u64,
+    /// Base frames emitted without one.
+    unpaired: u64,
+    /// Whether the written header maps the dependent view; `None` before it is written.
+    mapped: Option<bool>,
 }
 
 impl MvcMerge {
@@ -599,6 +607,7 @@ impl MvcMerge {
     ) -> Vec<(crate::pes::PesFrame, Option<Vec<u8>>)> {
         let mut out = Vec::new();
         if frame.track == self.dep_stream_idx {
+            self.deps_seen += 1;
             if self.captured_params.is_none() {
                 self.captured_params = extract_mvc_params(&frame.data);
             }
@@ -647,6 +656,11 @@ impl MvcMerge {
             if (front_ready || self.pending_base.len() > MVC_PAIR_WINDOW)
                 && let Some(pb) = self.pending_base.pop_front()
             {
+                if pb.additional.is_some() {
+                    self.paired += 1;
+                } else {
+                    self.unpaired += 1;
+                }
                 out.push((pb.frame, pb.additional));
                 continue;
             }
@@ -658,6 +672,11 @@ impl MvcMerge {
     fn flush(&mut self) -> Vec<(crate::pes::PesFrame, Option<Vec<u8>>)> {
         let mut out = Vec::new();
         for pb in self.pending_base.drain(..) {
+            if pb.additional.is_some() {
+                self.paired += 1;
+            } else {
+                self.unpaired += 1;
+            }
             out.push((pb.frame, pb.additional));
         }
         self.orphan_deps += self.dep_by_pts.len() as u64;
@@ -893,6 +912,10 @@ impl MkvStream {
                     dep_by_pts: std::collections::HashMap::new(),
                     captured_params: None,
                     orphan_deps: 0,
+                    deps_seen: 0,
+                    paired: 0,
+                    unpaired: 0,
+                    mapped: None,
                 }),
             _ => None,
         };
@@ -982,6 +1005,9 @@ impl MkvStream {
             &self.disc_title.chapters,
         )?;
         // Seam correction from the playlist's marks where the title has them.
+        if let Some(mvc) = self.mvc.as_mut() {
+            mvc.mapped = Some(muxer.has_mvc_mapping(mvc.base_track_idx));
+        }
         muxer.set_clips(&self.disc_title.clips);
         muxer.set_origin_lead_ns(pending.origin_lead_ns, pending.dropped_pre_origin);
         if let Some(path) = &pending.opening_capture_path {
@@ -1710,10 +1736,13 @@ impl crate::pes::PesSink for MkvStream {
         if let Some(mvc) = self.mvc.as_mut() {
             let tail = mvc.flush();
             let orphans = mvc.orphan_deps;
-            if orphans > 0 {
-                tracing::debug!(
+            if orphans > 0 || (mvc.unpaired > 0 && mvc.deps_seen > 0) {
+                tracing::warn!(
                     target: "mux",
-                    "MVC: {orphans} dependent-view access units had no matching base frame (dropped)"
+                    orphans,
+                    unpaired = mvc.unpaired,
+                    paired = mvc.paired,
+                    "3D: some access units of the two views did not pair; dependent-view units without a base frame are dropped, and base frames without one are 2D"
                 );
             }
             for (f, additional) in tail {
@@ -1752,8 +1781,16 @@ impl crate::pes::PesSink for MkvStream {
     }
 
     fn undelivered_streams(&self) -> Vec<usize> {
-        // Tracks Matroska has no mapping for, once their packets arrived.
-        self.excluded.seen()
+        // Tracks Matroska has no mapping for, once their packets arrived; and a 3D dependent
+        // view of which nothing was written.
+        let mut out = self.excluded.seen();
+        if let Some(m) = &self.mvc
+            && m.deps_seen > 0
+            && (m.mapped == Some(false) || m.paired == 0)
+        {
+            out.push(m.dep_stream_idx);
+        }
+        out
     }
 
     fn set_track_timing(
