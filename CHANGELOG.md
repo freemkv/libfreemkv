@@ -333,6 +333,18 @@
 - Criterion discs: when the file that maps stream numbers is damaged, tracks whose label would be a guess are left unlabelled instead of possibly swapping the commentary and the main track.
 - Deluxe discs: when the first menu jar gives no usable labels the next one is read, and small subtitle lists are found in more cases.
 - The CLPI/MPLS audit no longer reports a stream as orphaned when a later clip of a playlist may list it, and no longer reads clip files it does not need.
+- **Linux: the second try at bad sectors through /dev/sr0 works again when the disc was not ready at the start.** It was given up for the whole rip.
+- **Linux: opening a drive no longer closes an open tray, or locks it.** `Drive::open` locked the tray as a side effect; a caller that needs it locked calls `lock_tray`.
+- Linux: closing a drive that no longer answers does not hang on its block device.
+- **A disc swapped during a rip is noticed when the drive reports it to a speed or tray-lock command**, and when a recovery read follows the report or finds the drive not ready. Sectors of the new disc could be read as good.
+- A drive whose unlock failed on a bus fault is no longer reported as unlocked from an earlier run.
+- A Stop right after a drive lost its power during setup no longer leaves it looking unlocked.
+- **macOS: with two drives, the one let go first is no longer reported empty while its disc is still hidden by the system.**
+- macOS: a disc that appeared only after the drive was opened is no longer reported missing.
+- `drive_info` finds a drive by every name `Drive::open` takes, such as `sr0`, `/dev/cdrom`, `/dev/rdisk4` or `E`.
+- Linux: SCSI commands go to the head of the queue, as intended.
+- A drive that answers INQUIRY too briefly is reported as E9058, not as a bus failure.
+- A `dir://` source may hold names one byte longer (up to 254 ASCII characters).
 
 ## [1.8.15] — 2026-12-30
 
