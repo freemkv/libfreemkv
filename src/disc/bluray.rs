@@ -223,12 +223,7 @@ impl Disc {
         parsed: &mpls::Playlist,
         memo: &mut ClipMemo<'_>,
     ) -> Result<Option<DiscTitle>> {
-        // Calculate duration from play items
-        let duration_ticks: u64 = parsed
-            .play_items
-            .iter()
-            .map(|pi| (pi.out_time.saturating_sub(pi.in_time)) as u64)
-            .sum();
+        let duration_ticks = parsed.duration_ticks();
         let duration_secs = duration_ticks as f64 / MPLS_TICKS_PER_SEC;
 
         // Skip very short playlists
