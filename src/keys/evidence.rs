@@ -323,6 +323,10 @@ pub(crate) fn pieces(
     pieces_of(&disc.titles, files, sel, whole, halt)
 }
 
+// Title links all pieces may hold in all (32 MiB). Past it a piece keeps only its largest title:
+// it lends samples to fewer pieces, nothing else.
+const MAX_TITLE_LINKS: usize = 1 << 22;
+
 // `pieces` over a bare title list.
 pub(crate) fn pieces_of(
     titles: &[crate::disc::DiscTitle],
@@ -345,17 +349,26 @@ pub(crate) fn pieces_of(
     let touches = |ranges: &[(u32, u32)]| -> Vec<usize> { index.touching(ranges) };
     let mut claimed = Claimed::default();
     let mut out = Vec::new();
-    let push = |spans: Vec<UnitSpan>, out: &mut Vec<Piece>| {
+    let mut links = MAX_TITLE_LINKS;
+    let mut push = |spans: Vec<UnitSpan>, out: &mut Vec<Piece>| {
         let ranges: Vec<(u32, u32)> = spans
             .iter()
             .map(|&(s, n, _)| (s, s.saturating_add(n)))
             .collect();
-        let touched = touches(&ranges);
-        let rank = touched
+        let mut touched = touches(&ranges);
+        let largest = touched
             .iter()
-            .map(|&t| titles[t].size_bytes)
-            .max()
-            .unwrap_or(0);
+            .copied()
+            .max_by_key(|&t| titles[t].size_bytes);
+        let rank = largest.map_or(0, |t| titles[t].size_bytes);
+        if touched.len() > links {
+            if links > 0 {
+                tracing::warn!(target: "freemkv::keys", "too many titles play the same files; samples are shared between fewer of them");
+            }
+            links = 0;
+            touched = largest.into_iter().collect();
+        }
+        links = links.saturating_sub(touched.len());
         out.push(Piece {
             spans,
             titles: touched,
