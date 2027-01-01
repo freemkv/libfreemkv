@@ -1349,7 +1349,7 @@ fn range_chapter(lba: u32, title: &DiscTitle) -> (Option<u32>, Option<f64>) {
     if title.chapters.is_empty() {
         // The time needs no chapters.
         let timed = size > 0 && secs > 0.0;
-        return (None, timed.then(|| at as f64 / size as f64 * secs));
+        return (None, timed.then_some(at as f64 / size as f64 * secs));
     }
     chapter_at_offset(&title.chapters, at, secs, size)
         .map_or((None, None), |(ch, t)| (Some(ch as u32), Some(t)))
