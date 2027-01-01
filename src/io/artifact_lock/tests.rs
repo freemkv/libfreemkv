@@ -883,21 +883,23 @@ fn artifact_lock_kept_on_drop_deleted_on_delete() {
 fn artifact_lock_watches_extra_paths() {
     let (dir, out) = artifact();
     let mapfile = dir.path().join("Movie.iso.mapfile");
-    let holder = take(&out, WINDOW).expect("first taker");
+    // Long enough that a busy machine does not hold up every write of one window.
+    let window = WINDOW * 3;
+    let holder = take(&out, window).expect("first taker");
     let m2 = mapfile.clone();
     let writer = thread::spawn(move || {
         for i in 0..16u8 {
-            thread::sleep(WINDOW / 5);
+            thread::sleep(window / 5);
             std::fs::write(&m2, vec![i; usize::from(i) + 1]).unwrap();
         }
         drop(holder);
     });
     let t = Instant::now();
-    let got = ArtifactLock::acquire_within(&out, &[&mapfile], &Halt::new(), WINDOW);
+    let got = ArtifactLock::acquire_within(&out, &[&mapfile], &Halt::new(), window);
     let took = t.elapsed();
     writer.join().unwrap();
     assert!(got.is_ok(), "mapfile progress re-arms T10: {got:?}");
-    assert!(took >= WINDOW * 3, "waited for the holder: {took:?}");
+    assert!(took >= window * 3, "waited for the holder: {took:?}");
 }
 
 /// SP6 (SS-8, man7 flock(2)): "If a process uses open(2) (or similar) to obtain more
