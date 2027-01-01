@@ -186,6 +186,8 @@ struct Run<'a> {
     sources: Vec<Box<dyn KeySource>>,
     // Sources that failed: never asked again, for base or forensic keys.
     dead: Vec<bool>,
+    // Sources that gave this disc's unit keys.
+    gave: Vec<bool>,
     // Base-key requests each source answered with no new key (`MAX_EMPTY_ANSWERS`), and whether it
     // was asked for base keys at all.
     empties: Vec<u8>,
@@ -319,6 +321,9 @@ impl Run<'_> {
                         matched,
                         "key source answered"
                     );
+                    // It gave this disc's unit keys: the disc is there, its segment keys are not.
+                    let matched = matched || (forensic && self.gave[i]);
+                    self.gave[i] |= !forensic && !keys.is_empty();
                     self.km_needs_vid |= miss.contains(&KeyNode::NoVid);
                     let (path, outcome) = match (keys.is_empty(), matched) {
                         (false, _) => (vec![KeyNode::FoundUnitKeys], KeyOutcome::Resolved),
@@ -539,6 +544,7 @@ pub(crate) fn acquire(
         format: ev.container,
         sources: built,
         dead: vec![false; n_src],
+        gave: vec![false; n_src],
         empties: vec![0; n_src],
         asked: vec![false; n_src],
         inputs: Arc::new(inputs),
