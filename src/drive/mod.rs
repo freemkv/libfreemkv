@@ -988,6 +988,7 @@ impl Drive {
         let moved = Liveness::new();
         let mut stall = crate::halt::StallTimer::new(timing.window, &moved);
         let mut seen: Vec<Option<(u8, u8, u8)>> = Vec::new();
+        let mut last: Option<(u8, u8, u8)> = None;
         let mut best: Option<u16> = None;
         // The last TUR failed at the transport (cleared by any drive answer).
         let mut faulted = false;
@@ -1034,6 +1035,7 @@ impl Drive {
                     self.keep_change_once_read(&e);
                     faulted = false;
                     let sense = e.scsi_sense().map(|s| (s.sense_key, s.asc, s.ascq));
+                    last = sense;
                     // §2.11: a new answer in this wait is progress; the same one, or two
                     // known ones alternating, is not.
                     if !seen.contains(&sense) {
@@ -1093,6 +1095,8 @@ impl Drive {
             elapsed_ms = t0.elapsed().as_millis() as u64,
             window_ms = timing.window.as_millis() as u64,
             ceiling_hit,
+            last_sense = ?last,
+            answers = seen.len(),
             "device never became ready: no progress for the window, or the ceiling was hit"
         );
         Err(Error::DeviceNotReady {
@@ -2023,13 +2027,19 @@ impl Drive {
         if self.is_halted() {
             return;
         }
-        match self.exec(&prevent, crate::scsi::DataDirection::None, &mut buf, 5_000) {
-            Err(Error::Halted) => {}
+        let r = self.past_attentions(|d| {
+            let dir = crate::scsi::DataDirection::None;
+            let r = d.exec(&prevent, dir, &mut buf, 5_000);
+            if let Err(e) = &r {
+                d.keep_change(e);
+            }
+            r
+        });
+        match r {
+            Ok(_) | Err(Error::Halted) => {}
             Err(e) => {
-                self.keep_change(&e);
                 tracing::warn!(target: "freemkv::drive", error = %e, "PREVENT MEDIUM REMOVAL failed")
             }
-            Ok(_) => {}
         }
     }
 
