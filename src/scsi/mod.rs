@@ -1028,6 +1028,8 @@ pub(crate) fn align_up(p: usize, mask: usize) -> usize {
 pub(crate) fn prime_bounce(region: &mut [u8], data: &[u8], direction: DataDirection) {
     if direction == DataDirection::ToDevice {
         region.copy_from_slice(data);
+    } else {
+        region.fill(0);
     }
 }
 
