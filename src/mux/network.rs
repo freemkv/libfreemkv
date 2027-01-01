@@ -120,8 +120,8 @@ impl Read for HaltRead {
     }
 }
 
-// True if `ip` can never be a `network://` peer (unspecified, multicast, broadcast,
-// 0.0.0.0/8, Class E). Loopback, private, link-local and ULA are valid LAN targets.
+/// True if `ip` can never be a `network://` peer (unspecified, multicast, broadcast,
+/// 0.0.0.0/8, Class E). Loopback, private, link-local and ULA are valid LAN targets.
 pub fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {

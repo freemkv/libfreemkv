@@ -287,9 +287,7 @@ impl crate::pes::PesSource for StdioStream {
     }
 
     fn codec_private(&self, track: usize) -> Option<Vec<u8>> {
-        // Single source of truth: the title's own codec_privates. (The
-        // previous `stored_codec_privates` field was a redundant clone
-        // of exactly this, populated from the same header.)
+        // The title's own codec_privates are the single source.
         self.disc_title
             .codec_privates
             .get(track)

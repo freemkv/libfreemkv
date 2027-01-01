@@ -17,9 +17,8 @@ use std::io::{self, Write};
 const SYNC_BYTE: u8 = 0x47;
 use crate::consts::TS_PAYLOAD_BYTES;
 
-/// PID range treated as video (HEVC, triggers Annex-B conversion + RAI
-/// on keyframes). Both `write_frame` and `build_pes_header` consult this
-/// so a PID's stream_id and its NAL handling can never disagree.
+/// PIDs written as video: a video stream_id, DTS, and RAI on keyframes. `stream_id` and `emit`
+/// both consult it. Annex B conversion also needs an H.264/HEVC `video_codec`.
 pub(crate) const VIDEO_PID_RANGE: std::ops::RangeInclusive<u16> = 0x1011..=0x101F;
 
 // SMPTE RP 227: VC-1 is carried on extended_stream_id with this stream_id_extension.

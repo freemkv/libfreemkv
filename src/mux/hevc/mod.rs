@@ -97,9 +97,9 @@ pub(crate) fn nal_length_size(codec: crate::disc::Codec, record: Option<&[u8]>) 
     }
 }
 
-// Annex B form of length-prefixed `data`, written into caller-owned `out` to avoid an
-// allocation on hot per-frame paths. Non-length-prefixed input is appended unchanged (assumed
-// already Annex B).
+// Annex B form of length-prefixed `data`, appended to `out` (no per-frame allocation). Input
+// where not even one length prefix parses is appended unchanged. Annex B with 4-byte start
+// codes parses as 1-byte NALs, so callers must pass length-prefixed data.
 #[cfg(test)]
 pub(crate) fn append_length_prefixed_as_annex_b(out: &mut Vec<u8>, data: &[u8]) {
     append_length_prefixed_as_annex_b_sized(out, data, DEFAULT_NAL_LENGTH_SIZE);

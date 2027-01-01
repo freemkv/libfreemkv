@@ -138,7 +138,9 @@ pub struct M2tsStream {
 impl M2tsStream {
     /// Create for writing PES frames → BD-TS output.
     /// Writes FMKV metadata header, then muxes PES frames into BD transport stream.
-    /// LPCM that BD LPCM can't carry (e.g. 44.1 kHz DVD) is dropped from the output.
+    /// Dropped from the output and listed by `undelivered_streams`: LPCM that BD LPCM can't carry
+    /// (e.g. 44.1 kHz DVD), AAC whose config ADTS can't express, MPEG-2 extension tracks, and
+    /// tracks with no free PID.
     pub fn create(mut writer: impl Write + Send + 'static, title: &DiscTitle) -> io::Result<Self> {
         let mut out = title.clone();
         // The output is BD-TS (LPCM repacked) whatever the source; the header says so.

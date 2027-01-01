@@ -370,12 +370,9 @@ pub struct TsDemuxer {
 impl TsDemuxer {
     /// Create a new demuxer tracking the given PIDs.
     ///
-    /// Allocates a flat lookup table of `i32` slots — one per possible PID up
-    /// to `max(8192, max_pid + 1)`. The 8192 floor matches the BD-TS 13-bit
-    /// PID space (0..0x1FFF); the variable upper bound covers DVD program
-    /// streams, which may use 16-bit stream IDs above 8191. Worst case is
-    /// `u16::MAX × 4 bytes ≈ 256 KB`, bounded by the type. Empty `pids`
-    /// yields max_pid 0; the floor still produces a valid, unused table.
+    /// Allocates a flat lookup table of `i32` slots covering the 13-bit PID space (8192). It is
+    /// larger only if a caller passes a PID past 0x1FFF, at most `u16::MAX × 4 bytes ≈ 256 KB`.
+    /// Empty `pids` still produces a valid, unused table.
     pub fn new(pids: &[u16]) -> Self {
         // PID→assembler index is i32 (-1 = untracked); both PID count and index are
         // far below i32::MAX, so `i as i32` can never wrap negative and be misread as untracked.
