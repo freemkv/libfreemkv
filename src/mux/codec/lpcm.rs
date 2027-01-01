@@ -777,6 +777,17 @@ pub(crate) fn dvd_unit_frames(channels: usize, bits: u8) -> usize {
     if bits == 16 { 1 } else { dvd_block(channels).2 }
 }
 
+/// Bytes of one such unit: 2 a sample, plus its low bits (a byte at 24-bit, a nibble at 20).
+pub(crate) fn dvd_unit_bytes(channels: usize, bits: u8) -> usize {
+    let samples = dvd_unit_frames(channels, bits) * channels;
+    samples * 2
+        + match bits {
+            24 => samples,
+            20 => samples / 2,
+            _ => 0,
+        }
+}
+
 /// DVD LPCM bytes for 24-bit IR PCM `ir` (a whole number of units) at `bits`.
 pub(crate) fn dvd_pack(ir: &[u8], channels: usize, bits: u8, out: &mut Vec<u8>) {
     let samples = ir.as_chunks::<3>().0;
