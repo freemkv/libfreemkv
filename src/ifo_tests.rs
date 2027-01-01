@@ -3015,3 +3015,11 @@ fn a_title_table_with_lost_entries_defers_to_a_fuller_bup() {
     assert_eq!(info.title_sets[0].titles.len(), 2);
     assert!(info.complete);
 }
+
+#[test]
+fn a_title_table_with_nothing_left_is_left_to_the_caller() {
+    let (mut disc, udf) = disc_with_a_bup_table();
+    let vmg = vmg_at_sector(1, &[(1, 1, 0)]);
+    let info = parse_vmg_with(&mut disc, &udf, Some(&vmg)).expect("vmg");
+    assert!(info.title_playback.is_empty());
+}

@@ -1097,3 +1097,21 @@ fn stray_bits_are_no_scramble_evidence() {
     let got = outcome([stray_packs(), cipher].concat());
     assert!(got.is_scrambled_uncracked(), "{got:?}");
 }
+
+#[test]
+fn whole_disc_title_set_no_later_key_opens_is_refused() {
+    let (cw, cp) = crate::css::checkable_sectors(&C, 8, 6);
+    let (tw, tp) = title_vob(&A, 1);
+    let r = whole_disc_copy(&[("VTS_01_1.VOB", cw, cp), ("VTS_02_1.VOB", tw, tp)]);
+    assert!(matches!(r, Err(Error::WholeDiscKeyMissing)), "{r:?}");
+}
+
+#[test]
+fn a_stray_pack_does_not_pass_the_ciphertext_beside_it() {
+    let mut css = disc_keys(&[&[(10, 2)]]);
+    css.groups[0].keys = DecryptKeys::None;
+    let (wire, _) = sector(&B, false);
+    let mut buf = [stray_packs()[..2048].to_vec(), wire].concat();
+    let r = css.decrypt(10, &mut buf, &mut DecryptKeys::None);
+    assert!(matches!(r, Err(Error::WholeDiscKeyMissing)), "{r:?}");
+}
