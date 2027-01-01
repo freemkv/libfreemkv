@@ -295,10 +295,12 @@ fn pts_less_pes_after_gap_continues_the_timeline() {
         discontinuity: true,
         ..make_pes(make_dts_core(512), None)
     };
-    assert!(parser.parse(&gap).is_empty());
+    let pre = parser.parse(&gap);
+    assert_eq!(pre.len(), 1);
+    assert_eq!(pre[0].pts_ns, pts_to_ns(90_000) + DTS_CORE_DUR_NS);
     let tail = parser.flush();
     assert_eq!(tail.len(), 1);
-    assert_eq!(tail[0].pts_ns, pts_to_ns(90_000) + DTS_CORE_DUR_NS);
+    assert_eq!(tail[0].pts_ns, pts_to_ns(90_000) + 2 * DTS_CORE_DUR_NS);
 }
 
 // A core whose size is not a multiple of 4 is padded to a 4-byte boundary before its
@@ -2196,4 +2198,91 @@ fn exss_timing_reads_rate_code_and_duration_code() {
         (0, 3),
     ];
     assert_eq!(exss_timing(&exss_bits(&none, 16)), None);
+}
+
+// A unit that is complete when packets are lost after it is still emitted.
+#[test]
+fn a_complete_unit_before_a_gap_is_emitted() {
+    let mut parser = DtsParser::new();
+    let mut first = make_dts_core(512);
+    first.extend_from_slice(&make_exss(64, None));
+    assert!(parser.parse(&make_pes(first, Some(90_000))).is_empty());
+    let gap = PesPacket {
+        discontinuity: true,
+        ..make_pes(make_dts_core(512), Some(180_000))
+    };
+    let f = parser.parse(&gap);
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].data.len(), 576);
+    assert_eq!(f[0].pts_ns, pts_to_ns(90_000));
+    let tail = parser.flush();
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail[0].pts_ns, pts_to_ns(180_000));
+}
+
+#[test]
+fn a_damaged_extension_size_does_not_swallow_later_cores() {
+    let stream = |ext: &[u8], cores: usize| {
+        let mut data = make_dts_core(512);
+        data.extend_from_slice(ext);
+        for _ in 0..cores {
+            data.extend_from_slice(&make_dts_core(512));
+        }
+        data
+    };
+    let huge = long_form_exss(900_000, None);
+    let wrong = make_exss(40_000, None);
+    for (case, data, want) in [
+        ("over the cap", stream(&huge[..200], 4), 5),
+        ("past many cores", stream(&wrong[..200], 100), 101),
+        ("never reached", stream(&wrong[..200], 10), 11),
+        ("no later core", stream(&huge[..70_000], 0), 1),
+    ] {
+        let mut parser = DtsParser::new();
+        let mut frames = parser.parse(&make_pes(data, Some(90_000)));
+        frames.extend(parser.flush());
+        assert_eq!(frames.len(), want, "{case}");
+        assert!(frames.iter().all(|f| f.data.len() == 512), "{case}");
+    }
+}
+
+#[test]
+fn a_stripped_extension_is_reported() {
+    let warned = |data: Vec<u8>| {
+        let (_, events) = crate::testlog::capture(|| {
+            let mut parser = DtsParser::new();
+            parser.parse(&make_pes(data, Some(90_000)));
+            parser.flush();
+        });
+        events.iter().any(|e| {
+            e.level == tracing::Level::WARN
+                && e.target == "mux"
+                && e.message().contains("lossy core")
+        })
+    };
+    let mut damaged = make_dts_core(512);
+    damaged.extend_from_slice(&[0xAB; 300]);
+    damaged.extend_from_slice(&make_dts_core(512));
+    assert!(warned(damaged));
+    // Alignment padding is not a lost extension.
+    let mut padded = make_dts_core(2013);
+    padded.extend_from_slice(&[0; 3]);
+    padded.extend_from_slice(&make_dts_core(512));
+    assert!(!warned(padded));
+}
+
+// Work bound: resyncing through data with no core must not rescan the whole buffer per step.
+#[test]
+fn resync_without_a_core_is_linear() {
+    let bogus = [0x64, 0x58, 0x20, 0x25, 0, 0, 0, 0, 0, 0].repeat(2000);
+    let express = make_exss(64, None).repeat(500);
+    for (data, want) in [(bogus, 0), (express, 500)] {
+        let len = data.len();
+        let mut parser = DtsParser::new();
+        SCANNED.with(|c| c.set(0));
+        let frames = parser.parse(&make_pes(data, Some(90_000)));
+        let scanned = SCANNED.with(|c| c.get());
+        assert_eq!(frames.len(), want);
+        assert!(scanned <= 4 * len, "{scanned} bytes searched for {len} fed");
+    }
 }

@@ -668,3 +668,77 @@ fn dvd_header_matches_the_parser_and_ffmpeg() {
     assert_eq!(dvd_header(9, 48_000, 16), None);
     assert_eq!(dvd_header(0, 48_000, 16), None);
 }
+
+// A dropped DVD packet still holds sample blocks: later ones stay on the block boundary.
+#[test]
+fn a_dropped_packet_keeps_the_block_phase() {
+    let src: Vec<u8> = (0..60).collect(); // five 24-bit stereo blocks
+    let want = all(&LpcmParser::new_dvd().parse(&make_pes(dvd(0x81, &src), None)));
+    let mut p = LpcmParser::new_dvd();
+    p.parse(&make_pes(dvd(0x81, &src[..20]), None));
+    p.parse(&make_pes(dvd(0xC1, &src[20..40]), None));
+    let got = p.parse(&make_pes(dvd(0x81, &src[40..]), None));
+    assert_eq!(all(&got), want[36..60]);
+}
+
+#[test]
+fn a_loss_inside_a_block_is_reported() {
+    let (_, events) = crate::testlog::capture(|| {
+        let mut p = LpcmParser::new_dvd();
+        p.parse(&make_pes(dvd(0x81, &[0; 20]), Some(0)));
+        p.parse(&make_pes(dvd(0x81, &[0; 20]), Some(900)));
+    });
+    assert!(
+        events
+            .iter()
+            .any(|e| { e.level == tracing::Level::WARN && e.message().contains("misaligned") })
+    );
+}
+
+#[test]
+fn a_later_depth_is_converted_to_the_first() {
+    let mut p = LpcmParser::new();
+    p.parse(&make_pes(bd(3, 1, &[1, 2, 3, 4]), Some(0)));
+    let got = p.parse(&make_pes(bd(3, 3, &[1, 2, 3, 4, 5, 6]), None));
+    assert_eq!(all(&got), [1, 2, 4, 5]);
+    assert_eq!(p.config_changes(), 1);
+
+    let mut p = LpcmParser::new();
+    p.parse(&make_pes(bd(3, 3, &[1, 2, 3, 4, 5, 6]), Some(0)));
+    let got = p.parse(&make_pes(bd(3, 1, &[1, 2, 3, 4]), None));
+    assert_eq!(all(&got), [1, 2, 0, 3, 4, 0]);
+}
+
+#[test]
+fn a_later_channel_count_is_dropped_and_counted() {
+    let mut p = LpcmParser::new();
+    p.parse(&make_pes(bd(3, 1, &[0; 4]), Some(0)));
+    let got = p.parse(&make_pes(bd(9, 1, &[0; 12]), None));
+    assert!(got.is_empty());
+    assert_eq!(p.dropped_frames(), 1);
+    assert_eq!(p.config_changes(), 1);
+}
+
+#[test]
+fn a_dvd_layout_change_is_reported_not_dropped() {
+    let mut p = LpcmParser::new_dvd();
+    p.parse(&make_pes(dvd(0x05, &[0; 12]), Some(0)));
+    let got = p.parse(&make_pes(dvd(0x01, &[1, 2, 3, 4]), None));
+    assert_eq!(all(&got), [1, 2, 3, 4]);
+    assert_eq!(p.dropped_frames(), 0);
+    assert_eq!(p.config_changes(), 1);
+}
+
+#[test]
+fn drops_are_summed_up_at_the_end() {
+    let (_, events) = crate::testlog::capture(|| {
+        let mut p = LpcmParser::new();
+        p.parse(&make_pes(bd(3, 0, &[0; 8]), Some(0)));
+        p.flush();
+    });
+    assert!(
+        events.iter().any(|e| {
+            e.level == tracing::Level::WARN && e.message().contains("lpcm: dropped 1")
+        })
+    );
+}

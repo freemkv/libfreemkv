@@ -1394,3 +1394,54 @@ fn au_parity_window_must_lie_inside_the_au() {
         "trailing payload is outside"
     );
 }
+
+// After a gap the fragment's false length must not be followed past a real major sync.
+#[test]
+fn a_gap_inside_a_unit_relocks_at_the_next_major_sync() {
+    let mut parser = TrueHdParser::new();
+    let pre = [valid_major_sync(), valid_normal_au()].concat();
+    parser.parse(&make_pes(pre, Some(90_000)));
+    let mut data = vec![0x5F; 60];
+    data.extend_from_slice(&valid_major_sync());
+    for _ in 0..3 {
+        data.extend_from_slice(&valid_normal_au());
+    }
+    let mut gap = make_pes(data, Some(99_000));
+    gap.discontinuity = true;
+    let frames = parser.parse(&gap);
+    assert_eq!(frames.len(), 4);
+    assert!(frames[0].keyframe);
+    assert_eq!(frames[0].pts_ns, pts_to_ns(99_000));
+    assert_eq!(parser.dropped_frames(), 1);
+}
+
+#[test]
+fn a_false_length_does_not_step_over_a_major_sync() {
+    let mut bad = vec![0x55u8; 100];
+    bad[0] = 0x11;
+    bad[1] = 0x2C; // declares 600 bytes; parity fails
+    let data = [
+        valid_major_sync(),
+        bad,
+        valid_major_sync(),
+        valid_normal_au(),
+        valid_normal_au(),
+    ]
+    .concat();
+    let mut parser = TrueHdParser::new();
+    let frames = parser.parse(&make_pes(data, Some(90_000)));
+    assert_eq!(frames.len(), 4);
+    assert_eq!(frames[1].pts_ns, pts_to_ns(90_000) + 2 * AU_DURATION_NS);
+    assert_eq!(parser.dropped_frames(), 1);
+}
+
+#[test]
+fn a_flagged_join_adopts_a_small_step_back() {
+    let mut parser = TrueHdParser::new();
+    parser.parse(&make_pes(valid_major_sync(), Some(1_080_000)));
+    let data = [valid_major_sync(), valid_normal_au()].concat();
+    let mut join = make_pes(data, Some(900_000));
+    join.discontinuity = true;
+    let frames = parser.parse(&join);
+    assert_eq!(frames[0].pts_ns, pts_to_ns(900_000));
+}
