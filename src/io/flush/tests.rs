@@ -1277,3 +1277,22 @@ device nas:/new mounted on /mnt/nas with fstype nfs4 statvers=1.1
 ";
     assert_eq!(parse_mountstats(stacked, "/mnt/nas/movie.mkv"), Some(505));
 }
+
+// The kernel reports a failed writeback once; later flushes of the file must repeat it.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_os_flush_repeats_a_lost_error() {
+    let (_dir, file) = sized_file(4096);
+    let ops = platform::OsFlushOps::for_file(&file);
+    let eio = io::Error::from_raw_os_error(libc::EIO);
+    assert!(ops.lost.check(Err(eio)).is_err());
+    let finished = ops.finish(&file).expect_err("the lost error");
+    assert_eq!(finished.raw_os_error(), Some(libc::EIO));
+    let ranged = ops
+        .range(&file, 0, 4096)
+        .expect("local storage syncs ranges");
+    assert_eq!(
+        ranged.expect_err("the lost error").raw_os_error(),
+        Some(libc::EIO)
+    );
+}

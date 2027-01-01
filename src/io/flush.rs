@@ -483,7 +483,7 @@ mod platform {
         nfs_path: Option<String>,
         network: bool,
         // Outlives a given-up call, whose result would otherwise be lost.
-        lost: Lost,
+        pub(super) lost: Lost,
     }
 
     impl OsFlushOps {

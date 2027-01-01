@@ -616,3 +616,17 @@ fn one_far_audio_timestamp_does_not_move_the_clock() {
         assert_eq!((c.rebased_gaps, c.interleave_cap), (0, 0), "{far:?}");
     }
 }
+
+#[test]
+fn a_real_jump_seen_first_on_audio_is_still_rebased() {
+    let mut m = two_stream_mux();
+    for k in 0..200u64 {
+        let jump = if k >= 100 { TEN_MIN } else { 0 };
+        let pts = TEN_MIN + k * 3_600 + jump;
+        m.push(1, au(pts, 100, 0));
+        m.push(0, au(pts, 100, 0));
+        m.pump(false).unwrap();
+    }
+    m.finish().unwrap();
+    assert_eq!(m.counters().rebased_gaps, 1);
+}
