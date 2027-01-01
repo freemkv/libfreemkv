@@ -296,11 +296,11 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 codec_privates.push(config);
                 continue;
             }
-            let chunk_offsets = find_box(stbl, b"stco")
-                .map(|b| parse_stco(b, false))
-                .or_else(|| find_box(stbl, b"co64").map(|b| parse_stco(b, true)))
-                .unwrap_or_default();
-            if chunk_offsets.is_empty() {
+            let chunks = find_box(stbl, b"stco")
+                .map(|b| ChunkOffsets::new(b, false))
+                .or_else(|| find_box(stbl, b"co64").map(|b| ChunkOffsets::new(b, true)))
+                .filter(|c| c.len() > 0);
+            let Some(chunks) = chunks else {
                 tracing::warn!(
                     track = track_idx,
                     samples = n,
@@ -310,10 +310,10 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 // No chunk-offset table means every sample offset would resolve to file
                 // byte 0 (muxing header bytes as frame data); drop the track instead.
                 continue;
-            }
+            };
             let stsc_box = find_box(stbl, b"stsc");
-            let stsc = stsc_box.map(parse_stsc).unwrap_or_default();
-            if stsc.is_empty() {
+            let held = stsc_box.map_or(0, |b| table_entries(b, 12).len() / 12);
+            if held == 0 {
                 tracing::warn!(
                     track = track_idx,
                     samples = n,
@@ -325,7 +325,8 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 // emit header bytes as frame data — a valid stbl always has stsc.
                 continue;
             }
-            let runs = stsc_runs(&stsc, chunk_offsets.len());
+            let runs =
+                stsc_box.map_or_else(Vec::new, |b| stsc_runs(stsc_entries(b), chunks.len(), n));
             let placed = runs_capacity(&runs);
             if placed < n as u64 {
                 // The unplaced tail has no real offset, so carrying the track would read
@@ -356,12 +357,10 @@ impl<R: Read + Seek> Mp4Reader<R> {
             }
             // Entries the box lost start after the last held one. Its run holds to the end only if
             // the samples run out in the last chunk; else only its first chunk is certain.
-            let stsc_cut = stsc_box.is_some_and(|b| be32(b, 4) as usize > stsc.len());
+            let stsc_cut = stsc_box.is_some_and(|b| be32(b, 4) as usize > held);
             let kept = match runs.last() {
                 Some(&(entry, start, end, per))
-                    if stsc_cut
-                        && entry + 1 == stsc.len()
-                        && placed - n as u64 >= u64::from(per) =>
+                    if stsc_cut && entry + 1 == held && placed - n as u64 >= u64::from(per) =>
                 {
                     let unsure = ((end - start - 1) as u64).saturating_mul(u64::from(per));
                     placed.saturating_sub(unsure).min(n as u64) as usize
@@ -382,7 +381,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 .fold(0u64, u64::saturating_add);
             sizes.truncate(kept);
             let n = kept;
-            let offsets = sample_offsets(&sizes, &chunk_offsets, &stsc);
+            let offsets = place_samples(&sizes, &runs, |i| chunks.at(i));
             // Samples past the end of the file are left out, so a truncated file still reads.
             let in_file = sizes
                 .iter()
@@ -412,7 +411,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
             if stsc_cut {
                 tracing::warn!(
                     track = track_idx,
-                    held = stsc.len(),
+                    held,
                     kept = n,
                     "mp4: stsc is cut short; samples it does not place are left out"
                 );
@@ -1478,73 +1477,79 @@ impl<'a> SizeTable<'a> {
     }
 }
 
-/// stco (32-bit) / co64 (64-bit) → chunk offsets.
-fn parse_stco(b: &[u8], is64: bool) -> Vec<u64> {
-    // `< 8` vs `<= 8` is equivalent (same shape as `parse_stsd`, and stsc/stts/ctts/stss
-    // below): at `b.len() == 8` falling through still fails the per-entry guard on the
-    // first entry. `< 8` vs `== 8` is NOT equivalent: it panics on `be32(b, 4)`.
+// The whole `stride`-byte entries a counted table holds, at most as many as it declares.
+fn table_entries(b: &[u8], stride: usize) -> &[u8] {
+    // `< 8` vs `<= 8` is equivalent: at `b.len() == 8` no entry is held either way.
     if b.len() < 8 {
-        return Vec::new();
+        return &[];
     }
-    let count = be32(b, 4) as usize;
-    let stride = if is64 { 8 } else { 4 };
-    // `count` entries of `stride` bytes can't exceed the box body.
-    let mut out = Vec::with_capacity(count.min((b.len() - 8) / stride));
-    for i in 0..count {
-        let o = 8 + i * stride;
-        if o + stride > b.len() {
-            break;
+    let held = (be32(b, 4) as usize).min((b.len() - 8) / stride);
+    &b[8..8 + held * stride]
+}
+
+// Chunk offsets, `stco` (32-bit) or `co64`, read in place.
+struct ChunkOffsets<'a> {
+    entries: &'a [u8],
+    stride: usize,
+}
+
+impl<'a> ChunkOffsets<'a> {
+    fn new(b: &'a [u8], is64: bool) -> Self {
+        let stride = if is64 { 8 } else { 4 };
+        Self {
+            entries: table_entries(b, stride),
+            stride,
         }
-        if is64 {
-            out.push(u64::from_be_bytes([
-                b[o],
-                b[o + 1],
-                b[o + 2],
-                b[o + 3],
-                b[o + 4],
-                b[o + 5],
-                b[o + 6],
-                b[o + 7],
-            ]));
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len() / self.stride
+    }
+
+    fn at(&self, i: usize) -> u64 {
+        let o = i * self.stride;
+        let word = |o| u64::from(be32(self.entries, o));
+        if self.stride == 8 {
+            (word(o) << 32) | word(o + 4)
         } else {
-            out.push(be32(b, o) as u64);
+            word(o)
         }
     }
-    out
 }
 
-/// stsc → (first_chunk, samples_per_chunk) entries (1-based first_chunk).
-fn parse_stsc(b: &[u8]) -> Vec<(u32, u32)> {
-    // `< 8` vs `<= 8`: equivalent, see the proof at `parse_stco`.
-    if b.len() < 8 {
-        return Vec::new();
-    }
-    let count = be32(b, 4) as usize;
-    // Each entry is 12 bytes; `count` can't exceed what the box actually holds.
-    let mut out = Vec::with_capacity(count.min((b.len() - 8) / 12));
-    for i in 0..count {
-        let o = 8 + i * 12;
-        if o + 12 > b.len() {
-            break;
-        }
-        out.push((be32(b, o), be32(b, o + 4)));
-    }
-    out
+// `stsc` → (first_chunk, samples_per_chunk) entries (1-based first_chunk), read in place.
+fn stsc_entries(b: &[u8]) -> impl Iterator<Item = (u32, u32)> + '_ {
+    table_entries(b, 12)
+        .chunks_exact(12)
+        .map(|e| (be32(e, 0), be32(e, 4)))
 }
 
-// Chunk runs of `stsc` as (entry, start, end, per), never revisiting a chunk.
-fn stsc_runs(stsc: &[(u32, u32)], n_chunks: usize) -> Vec<(usize, usize, usize, u32)> {
+// Chunk runs of `stsc` as (entry, start, end, per), never revisiting a chunk. Runs holding no
+// sample are left out, and the walk stops once `n` samples are placed.
+fn stsc_runs(
+    entries: impl Iterator<Item = (u32, u32)>,
+    n_chunks: usize,
+    n: usize,
+) -> Vec<(usize, usize, usize, u32)> {
     let mut runs = Vec::new();
     let mut done = 0;
-    for (idx, &(first, per)) in stsc.iter().enumerate() {
+    let mut placed = 0u64;
+    let mut entries = entries.enumerate().peekable();
+    while let Some((idx, (first, per))) = entries.next() {
         let start = (first.saturating_sub(1) as usize).max(done);
-        let end = stsc
-            .get(idx + 1)
-            .map_or(n_chunks, |&(nf, _)| nf.saturating_sub(1) as usize)
+        let end = entries
+            .peek()
+            .map_or(n_chunks, |&(_, (nf, _))| nf.saturating_sub(1) as usize)
             .min(n_chunks);
         if start < end {
-            runs.push((idx, start, end, per));
             done = end;
+            if per > 0 {
+                runs.push((idx, start, end, per));
+                placed = placed.saturating_add(((end - start) as u64).saturating_mul(per.into()));
+                if placed >= n as u64 {
+                    break;
+                }
+            }
         }
     }
     runs
@@ -1557,27 +1562,26 @@ fn runs_capacity(runs: &[(usize, usize, usize, u32)]) -> u64 {
         .fold(0, u64::saturating_add)
 }
 
-/// Reconstruct per-sample file offsets from sizes + chunk offsets + stsc.
-fn sample_offsets(sizes: &[u32], chunk_offsets: &[u64], stsc: &[(u32, u32)]) -> Vec<u64> {
-    let n_chunks = chunk_offsets.len();
-    // Expand stsc → samples_per_chunk for every chunk.
-    let mut spc = vec![0u32; n_chunks];
-    for (_, start, end, per) in stsc_runs(stsc, n_chunks) {
-        spc[start..end].fill(per);
-    }
+/// Reconstruct per-sample file offsets from sizes + chunk offsets + the `stsc` runs.
+fn place_samples(
+    sizes: &[u32],
+    runs: &[(usize, usize, usize, u32)],
+    chunk_at: impl Fn(usize) -> u64,
+) -> Vec<u64> {
     let mut offsets = Vec::with_capacity(sizes.len());
-    let mut sidx = 0usize;
-    for (ci, &choff) in chunk_offsets.iter().enumerate() {
-        let mut off = choff;
-        for _ in 0..spc[ci] {
-            if sidx >= sizes.len() {
-                break;
+    let mut sizes = sizes.iter();
+    for &(_, start, end, per) in runs {
+        for chunk in start..end {
+            let mut off = chunk_at(chunk);
+            for _ in 0..per {
+                let Some(&size) = sizes.next() else {
+                    return offsets;
+                };
+                offsets.push(off);
+                // `off`/`size` are untrusted; saturate so a crafted co64 offset near
+                // u64::MAX can't overflow-panic (the read() EOF guard rejects it later).
+                off = off.saturating_add(u64::from(size));
             }
-            offsets.push(off);
-            // `choff`/`sizes` are untrusted; saturate so a crafted co64 offset near
-            // u64::MAX can't overflow-panic (the read() EOF guard rejects it later).
-            off = off.saturating_add(sizes[sidx] as u64);
-            sidx += 1;
         }
     }
     // Samples the stsc did not place have no known location: packing them after the last offset
@@ -1629,7 +1633,7 @@ fn other_description_samples(
     let other: Vec<bool> = entries.iter().map(|e| Some(e) != entries.first()).collect();
     runs.iter()
         .filter(|&&(entry, ..)| {
-            // `parse_stsc` yields only whole 12-byte entries, so the index is in the box.
+            // `stsc_entries` yields only whole 12-byte entries, so the index is in the box.
             let index = be32(stsc_box, 8 + 12 * entry + 8).max(1) as usize - 1;
             index != 0 && other.get(index).copied().unwrap_or(true)
         })
@@ -1641,7 +1645,7 @@ fn other_description_samples(
 /// caps the expansion — the caller passes the track's real sample count, past which
 /// entries are never read (and an untrusted run-length must not grow the Vec).
 fn parse_stts(b: &[u8], max: usize) -> Vec<u32> {
-    // `< 8` vs `<= 8`: equivalent, see the proof at `parse_stco`.
+    // `< 8` vs `<= 8`: equivalent, see `table_entries`.
     if b.len() < 8 {
         return Vec::new();
     }
@@ -1667,7 +1671,7 @@ fn parse_stts(b: &[u8], max: usize) -> Vec<u32> {
 /// ctts → per-sample composition offsets (version 0 unsigned / version 1 signed).
 /// `max` caps the expansion, as in [`parse_stts`].
 fn parse_ctts(b: &[u8], max: usize) -> Vec<i32> {
-    // `< 8` vs `<= 8`: equivalent, see the proof at `parse_stco`.
+    // `< 8` vs `<= 8`: equivalent, see `table_entries`.
     if b.len() < 8 {
         return Vec::new();
     }
@@ -1696,7 +1700,7 @@ fn parse_ctts(b: &[u8], max: usize) -> Vec<i32> {
 /// track has no more than its samples).
 fn parse_stss(b: &[u8], max: usize) -> std::collections::HashSet<u32> {
     let mut set = std::collections::HashSet::new();
-    // `< 8` vs `<= 8`: equivalent, see the proof at `parse_stco`.
+    // `< 8` vs `<= 8`: equivalent, see `table_entries`.
     if b.len() < 8 {
         return set;
     }

@@ -3584,3 +3584,18 @@ fn a_dts_hd_track_is_told_apart_from_its_first_sample() {
     assert_eq!(codec(b"dtsh", &core), Codec::Dts);
     assert_eq!(codec(b"dtsc", &ma), Codec::Dts);
 }
+
+// The tables read whole, as the tests above check them.
+fn parse_stco(b: &[u8], is64: bool) -> Vec<u64> {
+    let table = ChunkOffsets::new(b, is64);
+    (0..table.len()).map(|i| table.at(i)).collect()
+}
+
+fn parse_stsc(b: &[u8]) -> Vec<(u32, u32)> {
+    stsc_entries(b).collect()
+}
+
+fn sample_offsets(sizes: &[u32], chunks: &[u64], stsc: &[(u32, u32)]) -> Vec<u64> {
+    let runs = stsc_runs(stsc.iter().copied(), chunks.len(), sizes.len());
+    place_samples(sizes, &runs, |i| chunks[i])
+}
