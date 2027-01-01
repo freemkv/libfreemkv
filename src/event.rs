@@ -28,8 +28,9 @@ pub enum Event<'a> {
     /// While the output is flushed at the end: bytes made durable so far. At most 4 per
     /// second and none while nothing moves, so silence means a stalled flush (stop §4.5).
     BytesDurable { bytes: u64, total: u64 },
-    /// The output opened for `title` as it will be written: streams the sink refused are
-    /// left out (indices compact); `MuxOutcome::undelivered_streams` keeps source indices.
+    /// The output opened for `title`. Streams the sink refused at open are left out (indices
+    /// compact); `MuxOutcome::undelivered_streams` keeps source indices. Streams the
+    /// container's plan leaves out are still listed: `fit_report` for this title names them.
     /// `file` is the opened file's identity, read from the sink's handle
     /// ([`file_identity_of`](crate::io::artifact_lock::file_identity_of)); `None` for a
     /// non-file sink or when that fstat failed.
