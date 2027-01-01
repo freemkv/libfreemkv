@@ -1201,8 +1201,9 @@ fn an_image_with_a_bad_anchor_is_copied_without_the_rename() {
     use fixture::{FaultyDisc, failed_read_call};
     let disc = FaultyDisc::new(empty_root_disc(), &[256], failed_read_call, 5_000);
     let reader = crate::whole_disc::raw_whole_disc_reader(disc);
-    let (got, events) =
-        crate::testlog::capture(|| crate::whole_disc::prepare_decrypted_names(reader, true, 5_000));
+    let (got, events) = crate::testlog::capture(|| {
+        crate::whole_disc::prepare_decrypted_names(reader, true, 5_000, None)
+    });
     let err = got.err();
     assert!(err.is_none(), "{err:?}");
     assert!(
