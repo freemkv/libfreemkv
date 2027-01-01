@@ -30,6 +30,30 @@ pub(crate) enum Verdict {
     Inconclusive,
 }
 
+/// What the packs marked scrambled among `sectors` are as they stand: `Pass`, they already
+/// read as plain (stray bits); `Fail`, a structure check fails, so they are ciphertext.
+pub(crate) fn raw_verdict<'a>(sectors: impl IntoIterator<Item = &'a [u8]>) -> Verdict {
+    let mut passes = 0;
+    for sector in sectors {
+        let Ok(pack) = <&[u8; 2048]>::try_from(sector) else {
+            continue;
+        };
+        let Some(at) = scrambled_at(pack) else {
+            continue;
+        };
+        match check_pack(pack, at) {
+            Some((n, true)) => passes += n,
+            Some((_, false)) => return Verdict::Fail,
+            None => {}
+        }
+    }
+    if passes > 0 {
+        Verdict::Pass
+    } else {
+        Verdict::Inconclusive
+    }
+}
+
 /// Verify `key` on the scrambled packs among `sectors` (2048-byte chunks; clear ones are
 /// skipped). Stops at the first failing check.
 pub(crate) fn verify_key<'a>(

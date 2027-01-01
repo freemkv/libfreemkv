@@ -86,11 +86,11 @@ pub fn crack_key(
     crack_key_outcome(reader, extents, batch_sectors, None).into_state()
 }
 
-/// Outcome of a CSS crack scan. Only `Unencrypted` lets a caller treat the data as
-/// clear; every other non-`Cracked` outcome MUST hard-error.
+/// Outcome of a CSS crack scan. Only `Unencrypted` lets a caller go on without a key; every
+/// other non-`Cracked` outcome MUST hard-error.
 ///
 /// - `Cracked` — a scrambled sector yielded a title key.
-/// - `Unencrypted` — sectors were read and none was scrambled.
+/// - `Unencrypted`: none of the (at most 50,000) sectors read was scrambled: no proof, keep watching.
 /// - `ScrambledUncracked` — scrambled (or CSS-locked) sectors, no key recovered.
 /// - `Unreadable` — no sector could be read; carries the first read error.
 /// - `Halted` — cancelled by the halt token or a read returning `Halted`.
@@ -136,6 +136,36 @@ pub fn crack_key_outcome(
     halt: Option<&crate::halt::Halt>,
 ) -> CrackOutcome {
     crack_key_scan(reader, extents, batch_sectors, halt)
+}
+
+// `extents` from sector `lba` on: the one holding it, cut to start there, and those after it.
+pub(crate) fn extents_from(extents: &[Extent], lba: u32) -> Vec<Extent> {
+    let holds = |e: &Extent| {
+        lba.checked_sub(e.start_lba)
+            .is_some_and(|d| d < e.sector_count)
+    };
+    let Some(i) = extents.iter().position(holds) else {
+        return Vec::new();
+    };
+    let mut rest = extents[i..].to_vec();
+    rest[0].sector_count -= lba - rest[0].start_lba;
+    rest[0].start_lba = lba;
+    rest
+}
+
+// The key of packs met past a clear sample, scanned for from there on. `None`: no key found.
+pub(crate) fn crack_rest(
+    reader: &mut dyn SectorSource,
+    extents: &[Extent],
+    batch_sectors: u16,
+    halt: Option<&crate::halt::Halt>,
+) -> crate::error::Result<Option<[u8; 5]>> {
+    match crack_key_scan(reader, extents, batch_sectors, halt) {
+        CrackOutcome::Cracked(state) => Ok(Some(state.title_key)),
+        CrackOutcome::Halted => Err(crate::error::Error::Halted),
+        CrackOutcome::Unreadable(e) if crate::whole_disc::fatal(&e) => Err(e),
+        _ => Ok(None),
+    }
 }
 
 // A DVD title's key when the caller supplied none: [`crack_title_key`] over its extents. A

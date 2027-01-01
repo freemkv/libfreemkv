@@ -105,7 +105,15 @@ pub(crate) fn prepare_title<S: SectorSource>(
     if raw {
         keys = crate::decrypt::DecryptKeys::None;
     }
-    Ok(UnitAligned::new(DecryptingSectorSource::new(reader, keys), Vec::new()).with_policy(policy))
+    // A DVD title with no key had a clear sample, which proves nothing past it.
+    let watch = !raw
+        && format == crate::disc::ContentFormat::DvdPs
+        && matches!(keys, crate::decrypt::DecryptKeys::None);
+    let mut stage = DecryptingSectorSource::new(reader, keys);
+    if watch {
+        stage.watch_title_css(extents, policy.batch(), &ctx.halt);
+    }
+    Ok(UnitAligned::new(stage, Vec::new()).with_policy(policy))
 }
 
 /// The whole-disc reader for a raw (`--raw`) copy. It never decrypts: AACS ciphertext and

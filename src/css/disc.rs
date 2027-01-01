@@ -9,7 +9,7 @@ use crate::sector::SectorSource;
 use crate::udf::{DirEntry, MAX_WALK_RANGES, UdfFs};
 use std::collections::{BTreeMap, BTreeSet};
 
-const CRACK_BATCH_SECTORS: u16 = 64;
+pub(crate) const CRACK_BATCH_SECTORS: u16 = 64;
 
 struct Group {
     spans: Vec<Extent>,
@@ -186,11 +186,24 @@ impl DiscKeys {
         out
     }
 
+    #[cfg(test)]
     pub(crate) fn decrypt(
         &mut self,
         lba: u32,
         buf: &mut [u8],
         fallback: &mut DecryptKeys,
+    ) -> Result<()> {
+        self.decrypt_with(lba, buf, fallback, &mut |_| Ok(None))
+    }
+
+    // Decrypts `buf`, read at `lba`, each run under its file's key. `scan` looks for the key
+    // of a file whose sample was clear, from the extents it is given.
+    pub(crate) fn decrypt_with(
+        &mut self,
+        lba: u32,
+        buf: &mut [u8],
+        fallback: &mut DecryptKeys,
+        scan: &mut dyn FnMut(&[Extent]) -> Result<Option<[u8; 5]>>,
     ) -> Result<()> {
         // Clear sectors belong to the same run: the CSS seam self-gates and
         // keeps its bounded retry cadence until the owner changes.
@@ -212,14 +225,28 @@ impl DiscKeys {
                         let found = candidates(&self.groups, group, &[])
                             .into_iter()
                             .find(|k| verify_key(k, run.chunks(2048)) == Verdict::Pass);
-                        let Some(title_key) = found else {
-                            return Err(refuse(group));
+                        let title_key = match found {
+                            Some(key) => {
+                                tracing::info!(
+                                    target: "freemkv::css",
+                                    file = %group.name,
+                                    "css: scrambled packs keyed with a verified key from another file"
+                                );
+                                key
+                            }
+                            // A later pack of the file may still give its key.
+                            None => {
+                                let first = run
+                                    .chunks(2048)
+                                    .position(|s| super::scrambled_at(s).is_some())
+                                    .unwrap_or(0);
+                                let at = lba.saturating_add((start + first) as u32);
+                                match scan(&super::extents_from(&group.spans, at))? {
+                                    Some(key) => key,
+                                    None => return Err(refuse(group)),
+                                }
+                            }
                         };
-                        tracing::info!(
-                            target: "freemkv::css",
-                            file = %group.name,
-                            "css: scrambled packs keyed with a verified key from another file"
-                        );
                         self.groups[index].keys = DecryptKeys::Css { title_key };
                     }
                 }

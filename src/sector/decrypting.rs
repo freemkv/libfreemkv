@@ -60,8 +60,14 @@ pub struct DecryptingSectorSource<S: SectorSource> {
     detect: Option<Box<StageOptions>>,
     /// Loose BD-TS: a CPI-flagged unit that is clean TS is clear (its flag is stale).
     stale_cpi: bool,
-    /// A PS the crack left keyless: a scrambled pack read later is refused (E7023).
+    /// A PS the crack left keyless: a scrambled pack read later is keyed, else refused (E7023).
     watch_css: bool,
+    /// The title's extents, for a scan from a scrambled pack its clear sample did not reach.
+    css_rest: Option<(Vec<crate::disc::Extent>, u16, crate::Halt)>,
+    /// The rest of the title was scanned for packs nothing could judge: done once.
+    css_scanned: bool,
+    /// Ends the crack scan `css_titles` may start.
+    css_halt: Option<crate::Halt>,
     /// The crack's verdict was scrambled-but-uncrackable: every read refuses (E7023).
     refused: bool,
     /// HD DVD: the EVOs recorded in several places, so that a look-back stays in its file.
@@ -252,6 +258,9 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
             detect: None,
             stale_cpi: false,
             watch_css: false,
+            css_rest: None,
+            css_scanned: false,
+            css_halt: None,
             refused: false,
             hd_extents: Arc::from(Vec::new()),
             hd_lead: None,
@@ -282,6 +291,17 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
         self
     }
 
+    /// Watch a title whose crack sample was clear: a scrambled pack is keyed or refused.
+    pub(crate) fn watch_title_css(
+        &mut self,
+        extents: &[crate::disc::Extent],
+        batch: u16,
+        halt: &crate::Halt,
+    ) {
+        self.watch_css = true;
+        self.css_rest = Some((extents.to_vec(), batch, halt.clone()));
+    }
+
     /// Report each blanked unit to `ctx` too: an `UnitBlanked` event and its loss counter.
     pub(crate) fn observe(&mut self, ctx: &crate::ctx::Ctx) {
         self.ctx = Some(ctx.clone());
@@ -304,6 +324,7 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
             if !content.is_empty() {
                 self.content_ranges = Some(Arc::from(content));
             }
+            self.css_halt = halt.cloned();
             self.css_titles = Some(titles);
         }
         Ok(self)
@@ -480,9 +501,14 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
             .read_sectors_fua(lba, count, buf, recovery, fua)?;
         // A decrypt deferred beneath this reader runs first: every judgement below needs plaintext.
         super::deferred::settle(&mut buf[..n])?;
-        self.judge_detected(&mut buf[..n])?;
+        self.judge_detected(lba, &mut buf[..n])?;
         if let Some(css) = self.css_titles.as_mut() {
-            css.decrypt(lba, &mut buf[..n], &mut self.keys)?;
+            let (inner, halt) = (&mut self.inner, self.css_halt.as_ref());
+            let mut scan = |rest: &[crate::disc::Extent]| {
+                let batch = crate::css::disc::CRACK_BATCH_SECTORS;
+                crate::css::crack_rest(&mut *inner, rest, batch, halt)
+            };
+            css.decrypt_with(lba, &mut buf[..n], &mut self.keys, &mut scan)?;
             return Ok(n);
         }
 
@@ -718,8 +744,8 @@ fn read_head_at(inner: &mut impl SectorSource, lba: u32, cap: u32) -> Result<Vec
 impl<S: SectorSource> DecryptingSectorSource<S> {
     // The content-detected stage's per-read rules, before any key sees the bytes: a stale CPI
     // flag on clear TS is cleared (KS-5: "00₂ if the data is not encrypted"), and a
-    // keyless PS refuses a scrambled pack rather than pass ciphertext as clear.
-    fn judge_detected(&self, buf: &mut [u8]) -> Result<()> {
+    // keyless PS keys or refuses a scrambled pack rather than pass ciphertext as clear.
+    fn judge_detected(&mut self, lba: u32, buf: &mut [u8]) -> Result<()> {
         use crate::aacs::content::{ALIGNED_UNIT_LEN, aacs_unit_seed_encrypted};
         if self.stale_cpi {
             let ts = crate::disc::ContentFormat::BdTs;
@@ -732,11 +758,39 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
             }
         }
         if self.watch_css
-            && buf
+            && let Some(i) = buf
                 .chunks(crate::consts::SECTOR_BYTES)
-                .any(|c| crate::css::scrambled_at(c).is_some())
+                .position(|c| crate::css::scrambled_at(c).is_some())
         {
-            return Err(crate::error::Error::CssKeyMissing);
+            let Some((extents, batch, halt)) = self.css_rest.clone() else {
+                return Err(crate::error::Error::CssKeyMissing);
+            };
+            use crate::css::verify::Verdict;
+            let raw = crate::css::verify::raw_verdict(buf.chunks(crate::consts::SECTOR_BYTES));
+            let mut key = crate::css::crack_buffer(buf).flatten();
+            if key.is_none()
+                && (raw == Verdict::Fail || (raw == Verdict::Inconclusive && !self.css_scanned))
+            {
+                let rest = crate::css::extents_from(&extents, lba.saturating_add(i as u32));
+                key = crate::css::crack_rest(&mut self.inner, &rest, batch, Some(&halt))?;
+                self.css_scanned = true;
+                if key.is_none() && raw == Verdict::Inconclusive {
+                    tracing::warn!(target: "freemkv::css", lba, "css: a pack is marked scrambled, but no key opens it and nothing shows it is; passed as it is");
+                }
+            }
+            match key {
+                Some(title_key) => {
+                    self.watch_css = false;
+                    self.css_rest = None;
+                    self.keys = DecryptKeys::Css { title_key };
+                }
+                None if raw == Verdict::Fail => {
+                    self.refused = true;
+                    return Err(crate::error::Error::CssKeyMissing);
+                }
+                // Stray bits on a clear pack: as it is, and keep watching.
+                None => {}
+            }
         }
         Ok(())
     }
