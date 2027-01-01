@@ -607,6 +607,15 @@
 - A crafted Blu-ray can no longer keep the label scan reading for hours through many copies of a damaged menu file.
 - A crafted menu jar can no longer make the label scan use gigabytes of memory or run for hours.
 - dbp labels are no longer rated fully reliable when a menu jar or a class in one could not be read.
+- An encrypted disc with no key source configured is refused after a few reads instead of after sampling every stream file.
+- Discs that declare more than 256 CPS units can use all the keys a source returns.
+- A crafted disc with very long extent, clip or segment lists no longer slows key acquisition down.
+- Key samples and the folder encryption check follow each clip's own unit grid, also after a clip of an odd length.
+- The tray is locked even when the drive first reports a reset or a changed disc.
+- When a drive never gets ready, the log says what it last answered.
+- Key status no longer counts keyed files as unproven on AACS 2.1 discs whose segment table is unreadable.
+- macOS: a drive held by this process keeps answering to its disk name after it was reopened.
+- A folder-copy name collision reports the file name as it is spelled.
 
 ## [1.8.15] — 2026-12-30
 
