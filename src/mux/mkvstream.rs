@@ -2735,34 +2735,46 @@ fn vfw_fourcc_is_foreign(codec_private: Option<&[u8]>) -> bool {
     }
 }
 
-// Undo `steps` on one payload; the result may not exceed `cap` bytes (zlib bomb guard).
-fn decode_content(steps: &[Decode], mut data: Vec<u8>, cap: usize) -> io::Result<Vec<u8>> {
+// Undo `steps` on one payload; no step's result may exceed `cap` bytes (zlib bomb guard).
+// Either outcome carries the bytes inflated on the way: the work it cost.
+fn decode_content(
+    steps: &[Decode],
+    mut data: Vec<u8>,
+    cap: usize,
+) -> Result<(Vec<u8>, usize), usize> {
+    let mut work = 0usize;
     for step in steps {
         data = match step {
             Decode::Prefix(p) => {
                 if p.len().saturating_add(data.len()) > cap {
-                    return Err(crate::error::Error::MkvSourceInvalid.into());
+                    return Err(work);
                 }
                 [p.as_slice(), &data].concat()
             }
-            Decode::Zlib => inflate_capped(&data, cap)?,
+            Decode::Zlib => match inflate_capped(&data, cap) {
+                Ok(d) => {
+                    work = work.saturating_add(d.len());
+                    d
+                }
+                Err(n) => return Err(work.saturating_add(n)),
+            },
         };
     }
-    Ok(data)
+    Ok((data, work))
 }
 
-// Inflate a zlib stream, refusing (not truncating) output past `cap` bytes.
-fn inflate_capped(data: &[u8], cap: usize) -> io::Result<Vec<u8>> {
+// Inflate a zlib stream, refusing (not truncating) output past `cap` bytes. `Err` is the
+// number of bytes inflated before it was refused or found corrupt.
+fn inflate_capped(data: &[u8], cap: usize) -> Result<Vec<u8>, usize> {
     let mut out = Vec::new();
     let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
-    flate2::read::ZlibDecoder::new(data)
+    match flate2::read::ZlibDecoder::new(data)
         .take(limit)
         .read_to_end(&mut out)
-        .map_err(|_| io::Error::from(crate::error::Error::MkvSourceInvalid))?;
-    if out.len() > cap {
-        return Err(crate::error::Error::MkvSourceInvalid.into());
+    {
+        Ok(_) if out.len() <= cap => Ok(out),
+        _ => Err(out.len()),
     }
-    Ok(out)
 }
 
 // ISO 639-2 code for a BCP 47 tag's primary language subtag ("und" when unmappable).
@@ -2896,7 +2908,7 @@ fn parse_track(r: &mut impl Read, size: u64) -> io::Result<ParsedTrack> {
     // A CodecPrivate that cannot be undone makes the track undecodable, not the file.
     let codec_priv =
         match codec_priv.map(|cp| decode_content(&enc.private, cp, MAX_CODEC_PRIVATE as usize)) {
-            Some(Ok(cp)) => Some(cp),
+            Some(Ok((cp, _))) => Some(cp),
             Some(Err(_)) => {
                 tracing::warn!(
                     target: "mux",
@@ -3311,11 +3323,12 @@ fn parse_block_counted(
         if let Some(steps) = tracks.decode.get(f.track).filter(|s| !s.is_empty()) {
             let len = f.data.len() as u64;
             match decode_content(steps, std::mem::take(&mut f.data), budget) {
-                Ok(d) => {
-                    budget -= d.len();
+                Ok((d, work)) => {
+                    budget = budget.saturating_sub(work.max(d.len()));
                     f.data = d;
                 }
-                Err(_) => {
+                Err(work) => {
+                    budget = budget.saturating_sub(work);
                     lost.push(len);
                     continue;
                 }
