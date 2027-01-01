@@ -1775,3 +1775,26 @@ fn a_set_with_an_unreadable_sample_takes_another_sets_key() {
         assert_eq!(css_key(&css.groups[locked_group].keys), Some(A));
     }
 }
+
+// Most of a VOB's sectors lost: the scan proves no key missing, so the disc is not refused.
+#[test]
+fn a_scan_that_lost_most_of_a_vob_refuses_no_disc() {
+    let keys_with = |bad_at: &[u32]| {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("VIDEO_TS");
+        std::fs::create_dir(&video).unwrap();
+        std::fs::write(video.join("VTS_01_1.VOB"), title_vob(&A, 1).0).unwrap();
+        std::fs::write(video.join("VTS_05_1.VOB"), sector(&C, false).0.repeat(600)).unwrap();
+        let mut image = crate::DirImage::open(dir.path()).unwrap();
+        let fs = crate::udf::read_filesystem(&mut image).unwrap();
+        let path = "/VIDEO_TS/VTS_05_1.VOB";
+        let lba = fs.file_extents(&mut image, path).unwrap()[0].0;
+        let bad = bad_at.iter().map(|n| lba + n).collect();
+        let mut src = BadSectors { image, bad };
+        DiscKeys::new(&fs, &mut src, None).map(|_| ())
+    };
+    // One sector in each of the first six scan batches: most of the VOB is not read.
+    assert!(keys_with(&[0, 64, 128, 192, 256, 320]).is_ok());
+    // Read whole, its key is missing.
+    assert!(matches!(keys_with(&[]), Err(Error::WholeDiscKeyMissing)));
+}

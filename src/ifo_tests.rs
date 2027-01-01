@@ -3213,3 +3213,82 @@ fn an_unreadable_title_table_copy_is_reported() {
         "{events:?}"
     );
 }
+
+// A PGC time with an invalid BCD digit reads shorter than it is: the cells' own times are used.
+#[test]
+fn an_invalid_digit_in_the_pgc_time_gives_way_to_the_cells() {
+    let cells = [(0, [0x01, 0x45, 0x00, 0xC0], 0, 9)];
+    let pgc = build_pgc([0xFF, 0x45, 0x00, 0xC0], &cells, &[], None);
+    let (title, events) = crate::testlog::capture(|| parse_pgc(&pgc, 0, 1).expect("PGC"));
+    assert!(
+        (title.duration_secs - 6306.3).abs() < 1.0,
+        "{}",
+        title.duration_secs
+    );
+    let warns = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN)
+        .count();
+    assert_eq!(warns, 1, "{events:?}");
+}
+
+// The sectors of an inverted cell are unknown, so what a chain through it reaches is too.
+#[test]
+fn title_reach_through_an_inverted_cell_is_unknown() {
+    let inverted = build_pgc(bcd_secs(10), &[(0, bcd_secs(10), 109, 100)], &[1], None);
+    let data = build_pgcit(&[reach_pgc(0, 2), inverted]);
+    assert!(title_reach(&data, 0, 2, 0, Some(PART_1)).is_none());
+}
+
+// The IFO's own fault is named when the BUP takes over.
+#[test]
+fn using_the_bup_says_why() {
+    use crate::udf::fixture::{FaultyDisc, bad_sector};
+    let (_, good) = bup_fixture();
+    let (mut disc, udf) =
+        video_ts_disc(vec![("VTS_01_0.IFO", good.clone()), ("VTS_01_0.BUP", good)]);
+    let ifo_lba = udf
+        .file_start_lba(&mut disc, "/VIDEO_TS/VTS_01_0.IFO")
+        .unwrap();
+    let mut src = FaultyDisc::new(disc, &[ifo_lba], bad_sector, 0);
+    let (ts, events) = crate::testlog::capture(|| {
+        parse_vts(&mut src, &udf, 1, &[(1, 1), (1, 2)]).expect("BUP used")
+    });
+    assert_eq!(ts.titles.len(), 2);
+    let used = events
+        .iter()
+        .find(|e| e.message().contains("using BUP"))
+        .expect("said");
+    let code = bad_sector().code().to_string();
+    assert!(
+        used.field("code").is_some_and(|c| c.contains(&code)),
+        "{used:?}"
+    );
+}
+
+// A BUP that cannot stand in for a damaged IFO is said, with its own fault.
+#[test]
+fn a_bup_that_cannot_be_used_is_said() {
+    use crate::udf::fixture::{FaultyDisc, bad_sector};
+    let (_, good) = bup_fixture();
+    let mut damaged = good.clone();
+    // Second PGC entry's offset: point it past the end of the table.
+    damaged[2 * 2048 + 8 + 8 + 4..2 * 2048 + 8 + 8 + 8]
+        .copy_from_slice(&0x00ff_ffffu32.to_be_bytes());
+    let (mut disc, udf) = video_ts_disc(vec![("VTS_01_0.IFO", damaged), ("VTS_01_0.BUP", good)]);
+    let bup_lba = udf
+        .file_start_lba(&mut disc, "/VIDEO_TS/VTS_01_0.BUP")
+        .unwrap();
+    let mut src = FaultyDisc::new(disc, &[bup_lba], bad_sector, 0);
+    let (ts, events) = crate::testlog::capture(|| {
+        parse_vts(&mut src, &udf, 1, &[(1, 1), (1, 2)]).expect("the IFO's titles")
+    });
+    assert_eq!(ts.titles.len(), 1);
+    let code = bad_sector().code().to_string();
+    let said = events
+        .iter()
+        .filter(|e| e.message().contains("its BUP cannot be used"))
+        .filter(|e| e.field("code").is_some_and(|c| c.contains(&code)))
+        .count();
+    assert_eq!(said, 1, "{events:?}");
+}

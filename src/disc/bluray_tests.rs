@@ -4191,3 +4191,60 @@ fn a_clip_whose_clpi_does_not_parse_keeps_its_titles() {
     let titles = Disc::scan_bluray_titles(&mut disc, &udf, None).expect("scan");
     assert_eq!(titles.len(), 2);
 }
+
+// Every playlist that is dropped for a missing clip is named, not only the first.
+#[test]
+fn every_playlist_dropped_for_a_missing_clip_is_said() {
+    let mut disc = MemDisc::new();
+    let udf = make_bdmv_fs(&mut disc, &[("00001", 100, 400, 5000)]);
+    let items = [PiSpec {
+        clip_id: *b"00099",
+        in_time: 0,
+        out_time: 60 * 45_000,
+    }];
+    let mpls = build_mpls(&items, (0, 0, 0, 0, 0, 0, 0, 0), &[], &[]);
+    let mut memo = ClipMemo::new(&udf);
+    let mut complete = true;
+    let (_, events) = crate::testlog::capture(|| {
+        for name in ["00001.mpls", "00002.mpls", "00003.mpls"] {
+            let title =
+                Disc::parse_playlist_memo(&mut disc, &udf, name, &mpls, &mut memo, &mut complete)
+                    .expect("scan");
+            assert!(title.is_none());
+        }
+    });
+    let said = events
+        .iter()
+        .filter(|e| {
+            e.level == tracing::Level::WARN
+                && e.target == "freemkv::disc"
+                && e.field("clip").is_some_and(|c| c.contains("00099"))
+        })
+        .count();
+    assert_eq!(said, 3, "{events:?}");
+}
+
+// A play item that ends before it starts hides an unknown running time: no roster is proven.
+#[test]
+fn a_play_item_that_ends_before_it_starts_leaves_the_scan_incomplete() {
+    let mut disc = MemDisc::new();
+    let udf = make_bdmv_fs(&mut disc, &[("00001", 100, 400, 5000)]);
+    let items = [PiSpec {
+        clip_id: *b"00001",
+        in_time: 900_000,
+        out_time: 450_000,
+    }];
+    let mpls = build_mpls(&items, (0, 0, 0, 0, 0, 0, 0, 0), &[], &[]);
+    let mut memo = ClipMemo::new(&udf);
+    let mut complete = true;
+    Disc::parse_playlist_memo(
+        &mut disc,
+        &udf,
+        "00001.mpls",
+        &mpls,
+        &mut memo,
+        &mut complete,
+    )
+    .expect("scan");
+    assert!(!complete);
+}

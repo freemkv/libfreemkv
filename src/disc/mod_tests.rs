@@ -7208,3 +7208,51 @@ fn stream_content_ranges_fails_closed_when_the_folder_is_cut_short() {
         other => panic!("a file may be missing from the map: {other:?}"),
     }
 }
+
+// A scannable image of one encrypted 60-unit stream (`key` None: clear) under an AACS folder
+// whose name is lost from the root list.
+fn cut_root_image(key: Option<[u8; 16]>) -> crate::test_util::EncryptedBdImage {
+    use crate::test_util::{BdFile, encrypted_bd_image, unit_key_ro};
+    let uk_ro = unit_key_ro(crate::aacs::mkb::AacsVersion::V10, &[[0xEE; 16]], &[1]);
+    let files = [BdFile::new("BDMV/STREAM/00001.m2ts", 180, key)];
+    let mut img = encrypted_bd_image(&files, &uk_ro);
+    let mut src = img.source();
+    let fs = udf::read_filesystem(&mut src).expect("fs");
+    let list = fs.extents_abs_at(&mut src, fs.root.meta_lba).unwrap()[0].lba;
+    let at = (fs.metadata_start() + list - fs.partition_start()) as usize * 2048;
+    let name = img.image[at..at + 2048]
+        .windows(5)
+        .position(|w| w == b"\x08AACS")
+        .expect("the AACS entry");
+    // Control characters are dropped from a name: the entry reads as nameless.
+    img.image[at + name + 1..at + name + 5].fill(1);
+    let fs = udf::read_filesystem(&mut img.source()).expect("fs");
+    assert!(fs.find_dir("/AACS").is_none());
+    assert!(fs.cut_short(&fs.root).is_some());
+    img
+}
+
+fn scan_cut_root(img: &crate::test_util::EncryptedBdImage) -> Disc {
+    let mut src = img.source();
+    let cap = src.capacity_sectors();
+    Disc::scan_image(&mut src, cap, &ScanOptions::default()).expect("scan")
+}
+
+// A root list cut before the AACS folder says nothing: the ciphertext in the content does, and
+// none of it is written out as clear.
+#[test]
+fn a_cut_root_list_does_not_pass_ciphertext_as_clear() {
+    let img = cut_root_image(Some([7; 16]));
+    let disc = scan_cut_root(&img);
+    assert!(disc.encrypted);
+
+    let mut r = crate::keys::KeyRing::none()
+        .whole_disc_reader(&disc, img.source(), None)
+        .expect("reader");
+    let (start, sectors) = img.files[0];
+    let mut got = vec![1u8; sectors as usize * 2048];
+    r.read_sectors(start, sectors as u16, &mut got, false)
+        .expect("read");
+    assert!(r.blanked_units() > 0);
+    assert!(got.iter().all(|&b| b == 0));
+}

@@ -5249,3 +5249,78 @@ fn an_image_copy_keeps_a_clear_unit_split_between_extents() {
     assert!(masked(&[a, b].concat()) == masked(&plain));
     assert_eq!(r.blanked_units(), 0);
 }
+
+// A blank sector may have been the next NV_PCK: the packs behind it name no key until one comes,
+// so they do not count against the key in force before it.
+#[test]
+fn packs_after_a_lost_nv_pck_do_not_count_against_the_key() {
+    use crate::aacs::hddvd::tests::{audio_pack, cpi, nav_pack};
+    let packs: Vec<u8> = (0..60usize)
+        .flat_map(|i| match i {
+            0 | 10 | 16 => nav_pack(&cpi(1, i as u32 + 1)),
+            _ => audio_pack(i as u8 | 1),
+        })
+        .collect();
+    let mut fx = hddvd_fx(packs, 1, &[(0, 60, K1)]);
+    let opened = |fx: &Fx| {
+        let calls = Calls::default();
+        let specs = [Spec::keydb(&[K1], &calls)];
+        let set = resolve(fx, KeyScope::Titles(vec![0]), &specs).expect("the key is right");
+        set.0.key_nums.clone()
+    };
+    assert_eq!(opened(&fx), [1]);
+    let at = (fx.file(0).0 as usize + 16) * 2048;
+    fx.img.image[at..at + 2048].fill(0);
+    assert_eq!(opened(&fx), [1]);
+}
+
+// A seed that lacks a key the disc's segment table names is not enough: the sources are asked.
+#[test]
+fn a_seed_that_lacks_an_index_key_is_not_enough() {
+    let fx = fmts_fixture();
+    let calls = Calls::default();
+    let mut source = fmts_online(&calls);
+    source.keys = vec![K1, K2];
+    let mut seed = resolve(&fx, KeyScope::Titles(vec![2]), &[source]).expect("the seed");
+    Arc::get_mut(&mut seed.0).unwrap().fmts_keys.truncate(1);
+    let opts = AcquireOptions {
+        seed: Some(&seed),
+        ..Default::default()
+    };
+    let got = resolve_with(
+        &fx,
+        &mut fx.source(),
+        KeyScope::Titles(vec![2]),
+        &[Spec::keydb(&[K1, K2], &calls)],
+        opts,
+        &FakeClock::default(),
+    );
+    assert_eq!(code(got), E7026);
+}
+
+// A clear unit whose flag is stale is kept when two extents split it: its sync bytes show it.
+#[test]
+fn an_image_copy_keeps_a_stale_flagged_unit_split_between_extents() {
+    use crate::udf::fixture::MemDisc;
+    let mut plain = vec![0u8; 4 * ALIGNED_UNIT_LEN];
+    plain
+        .chunks_mut(192)
+        .for_each(|p| (p[0], p[4], p[5]) = (0xC0, 0x47, 9));
+    let mut wire = plain.clone();
+    for (i, unit) in wire.chunks_mut(ALIGNED_UNIT_LEN).enumerate() {
+        assert!(i == 1 || encrypt_unit(unit, &K1));
+    }
+    let mut disc = MemDisc::new();
+    disc.put_bytes(100, &wire[..4 * 2048]);
+    disc.put_bytes(300, &wire[4 * 2048..]);
+    let fx = two_units();
+    let mut set = KeyRing::keyed_for_test(&fx.disc, K1, &[(100, 104), (300, 308)]);
+    Arc::get_mut(&mut set.0).unwrap().spans = vec![(100, 4, 100), (300, 8, 299)];
+
+    let mut r = set.decrypting(disc, None, StopKind::Image, false).unwrap();
+    let (mut a, mut b) = (vec![1u8; 4 * 2048], vec![1u8; 8 * 2048]);
+    assert_eq!(r.read_sectors(100, 4, &mut a, false).unwrap(), a.len());
+    assert_eq!(r.read_sectors(300, 8, &mut b, false).unwrap(), b.len());
+    assert!(masked(&[a, b].concat()) == masked(&plain));
+    assert_eq!(r.blanked_units(), 0);
+}

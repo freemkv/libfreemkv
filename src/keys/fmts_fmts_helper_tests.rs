@@ -248,3 +248,23 @@ fn segments_are_looked_up_in_the_clips_extents() {
     assert_eq!(kept.len(), 2000);
     assert!(steps > 0 && steps <= 2000 * 16, "{steps} comparisons");
 }
+
+// Filling the gaps costs the cuts that lie in an extent, not every cut of the disc.
+#[test]
+fn gap_filling_looks_only_at_the_cuts_of_an_extent() {
+    use crate::decrypt::Phase::All;
+    let extents: Vec<Extent> = (0..2000)
+        .map(|i| Extent {
+            start_lba: i * 100,
+            sector_count: 50,
+        })
+        .collect();
+    let forensic: Vec<_> = (0..2000u32)
+        .map(|i| (i * 100 + 10, i * 100 + 20, 1, All))
+        .collect();
+    crate::keys::STEPS.with(|n| n.set(0));
+    let fills = super::fill_base_key_gaps(&extents, &forensic, 0);
+    let steps = crate::keys::STEPS.with(std::cell::Cell::get);
+    assert_eq!(fills.len(), 4000);
+    assert!(steps > 0 && steps <= 6000, "{steps}");
+}

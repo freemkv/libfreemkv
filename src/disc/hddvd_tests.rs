@@ -3184,7 +3184,10 @@ fn a_clear_verdict_without_the_largest_evo_is_logged() {
     };
     assert_eq!(verdict(&[]), (Some(false), false));
     let windows = [PART_START + 5000 + 100, PART_START + 5000 + 200];
-    assert_eq!(verdict(&windows), (Some(false), true));
+    // A further window of the largest one reads.
+    assert_eq!(verdict(&windows), (Some(false), false));
+    let all: Vec<u32> = (PART_START + 5000..PART_START + 5300).collect();
+    assert_eq!(verdict(&all), (Some(false), true));
 }
 
 // A two-part feature authored second part first: FEATURE_1 at 5000, FEATURE_2 at 8000.
@@ -3746,4 +3749,149 @@ fn blank_evos_are_tried_only_up_to_the_clip_cap() {
     data.sort_unstable();
     data.dedup();
     assert!(data.len() <= MAX_HDDVD_CLIPS, "{}", data.len());
+}
+
+// A ripped HD DVD that kept its (renamed) AACS folder: `evos` as (name, File Entry block, data
+// block, sectors), no packs laid.
+fn ripped_hd_dvd(evos: &[(&str, u32, u32, u32)]) -> MemDisc {
+    let dir = |name: &str, icb_lba: u32, files| DirSpec {
+        name: name.to_string(),
+        icb_lba,
+        dir_data_lba: icb_lba + 1,
+        files,
+        subdirs: vec![],
+    };
+    let evos = evos
+        .iter()
+        .map(|&(name, icb, data, sectors)| file(name, icb, data, u64::from(sectors) * 2048, true))
+        .collect();
+    let keys = file_with("MKBROM.AACS", 60, 4000, vec![1; 2048], true);
+    let root = DirSpec {
+        name: String::new(),
+        icb_lba: 10,
+        dir_data_lba: 11,
+        files: Vec::new(),
+        subdirs: vec![dir("HVDVD_TS", 20, evos), dir("ANY!", 30, vec![keys])],
+    };
+    let mut disc = MemDisc::new();
+    build_udf_skeleton(&mut disc, 10);
+    lay_dir(&mut disc, &root);
+    disc
+}
+
+// The File Entry of the feature fails at the mount and reads later: its size is learnt only
+// then, and it is sampled like the largest.
+#[test]
+fn a_feature_whose_size_came_late_is_sampled() {
+    let scan = |scrambled: bool| {
+        let mut disc = ripped_hd_dvd(&[
+            ("FEATURE_1.EVO", 100, 5000, 300),
+            ("TRAILER_1.EVO", 102, 8000, 100),
+            ("TRAILER_2.EVO", 103, 9000, 100),
+            ("TRAILER_3.EVO", 104, 10000, 100),
+        ]);
+        put_video_packs(&mut disc, PART_START + 5000, 300, scrambled);
+        for lba in [8000, 9000, 10000] {
+            put_video_packs(&mut disc, PART_START + lba, 100, false);
+        }
+        let mut src =
+            FaultyDisc::new(disc, &[PART_START + 100], bad_sector, 0).after(AfterFault::Clears);
+        Disc::scan_image(&mut src, 500_000, &crate::disc::ScanOptions::default()).expect("scan")
+    };
+    assert!(scan(true).encrypted);
+    assert!(!scan(false).encrypted);
+}
+
+// A 100-sector trailer ahead of a 3000-sector feature that ends the partition, after `damage`.
+fn trailer_and_feature(scrambled: bool, damage: fn(&mut MemDisc)) -> Disc {
+    let mut disc = ripped_hd_dvd(&[
+        ("TRAILER.EVO", 102, 4900, 100),
+        ("FEATURE_1.EVO", 100, 5000, 3000),
+    ]);
+    put_video_packs(&mut disc, PART_START + 4900, 100, false);
+    put_video_packs(&mut disc, PART_START + 5000, 3000, scrambled);
+    damage(&mut disc);
+    let opts = crate::disc::ScanOptions::default();
+    Disc::scan_image(&mut disc, PART_START + 8100, &opts).expect("scan")
+}
+
+// The feature's File Entry states its size but its extent list cannot be followed: its packs
+// are found in the sectors no EVO owns.
+#[test]
+fn a_feature_that_cannot_be_located_is_judged_by_the_disc() {
+    let damage = |disc: &mut MemDisc| {
+        let mut icb = [0u8; 2048];
+        disc.read_sectors(PART_START + 100, 1, &mut icb, false)
+            .expect("File Entry");
+        icb[212..216].copy_from_slice(&0xFFFFu32.to_le_bytes());
+        disc.put_bytes(PART_START + 100, &icb);
+    };
+    assert!(trailer_and_feature(true, damage).encrypted);
+    assert!(!trailer_and_feature(false, damage).encrypted);
+}
+
+// The feature's name is lost from the folder list, so no EVO listed is it.
+#[test]
+fn a_cut_evo_list_is_searched_for_scrambled_packs() {
+    let damage = |disc: &mut MemDisc| {
+        let mut list = [0u8; 2048];
+        disc.read_sectors(PART_START + 21, 1, &mut list, false)
+            .expect("folder list");
+        let name = b"FEATURE_1.EVO";
+        let at = list
+            .windows(name.len())
+            .position(|w| w == name)
+            .expect("the feature's entry");
+        list[at..at + name.len()].fill(1);
+        disc.put_bytes(PART_START + 21, &list);
+    };
+    assert!(trailer_and_feature(true, damage).encrypted);
+    assert!(!trailer_and_feature(false, damage).encrypted);
+}
+
+// A root list that lost a folder's name may have lost the key folder: the packs decide.
+#[test]
+fn a_cut_root_list_does_not_pass_a_scrambled_hd_dvd_as_clear() {
+    let scan = |scrambled: bool| {
+        let dir = |name: &str, icb_lba: u32, files| DirSpec {
+            name: name.to_string(),
+            icb_lba,
+            dir_data_lba: icb_lba + 1,
+            files,
+            subdirs: vec![],
+        };
+        let evo = file("FEATURE_1.EVO", 100, 5000, 300 * 2048, true);
+        let keys = file_with("MKBROM.AACS", 101, 6000, vec![1; 2048], true);
+        let root = DirSpec {
+            name: String::new(),
+            icb_lba: 10,
+            dir_data_lba: 11,
+            files: Vec::new(),
+            subdirs: vec![dir("HVDVD_TS", 20, vec![evo]), dir("\u{1}", 30, vec![keys])],
+        };
+        let mut disc = MemDisc::new();
+        build_udf_skeleton(&mut disc, 10);
+        lay_dir(&mut disc, &root);
+        put_video_packs(&mut disc, PART_START + 5000, 300, scrambled);
+        let opts = crate::disc::ScanOptions::default();
+        Disc::scan_image(&mut disc, 500_000, &opts).expect("scan")
+    };
+    assert!(scan(true).encrypted);
+    assert!(!scan(false).encrypted);
+}
+
+// A size not read at the mount is what the clip's extents hold.
+#[test]
+fn a_clip_listed_without_its_size_is_sized_from_its_extents() {
+    let mut disc = MemDisc::new();
+    make_hddvd_fs(
+        &mut disc,
+        &[("FEATURE_1.EVO", 300, 5000), ("TRAILER.EVO", 60, 12000)],
+    );
+    let mut src =
+        FaultyDisc::new(disc, &[PART_START + 100], bad_sector, 0).after(AfterFault::Clears);
+    let udf = crate::udf::read_filesystem(&mut src).expect("fs");
+    let titles = Disc::scan_hddvd_titles(&mut src, &udf, None).expect("scan");
+    let feature = titles.iter().find(|t| t.playlist == "FEATURE_1.EVO");
+    assert_eq!(feature.expect("the feature").size_bytes, 300 * 2048);
 }

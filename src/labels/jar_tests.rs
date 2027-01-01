@@ -1268,3 +1268,61 @@ fn a_detected_jar_without_labels_is_reported_as_detected() {
     assert!(logged("produced no labels"), "{events:?}");
     assert!(!logged("no label parser matched"), "{events:?}");
 }
+
+#[test]
+fn a_bad_sector_in_a_picture_costs_only_the_picture() {
+    use crate::udf::fixture::{FaultyDisc, PART_START, bad_sector};
+    let jar = stored_zip_of(&[
+        ("assets/bg.png".to_string(), vec![7; 200 * 1024]),
+        ("com/dbp/B.class".to_string(), MINIMAL_CLASS.to_vec()),
+    ]);
+    let (disc, udf) = disc_with_jar(jar);
+    let mut disc = FaultyDisc::new(disc, &[PART_START + 4000 + 40], bad_sector, 0);
+    let classes = visit_jars(&mut disc, &udf, |_, jar| {
+        let mut n = 0;
+        for_each_class_budgeted(jar?, &mut unbounded(), |_, _| n += 1);
+        Some(n)
+    });
+    assert_eq!(classes, Some(1));
+}
+
+// A stored zip of one empty entry whose directory lists it `headers` times, each with `extra`
+// bytes of extra fields.
+fn zip_with_extra_fields(headers: u16, extra: u16) -> Vec<u8> {
+    let mut jar = b"PK\x03\x04".to_vec();
+    jar.resize(30, 0);
+    let cd_offset = jar.len() as u32;
+    for n in 0..headers {
+        let name = format!("com/dbp/{n}");
+        let mut header = CDFH_SIG.to_vec();
+        header.resize(46, 0);
+        header[4] = 20;
+        header[6] = 20;
+        header[28..30].copy_from_slice(&(name.len() as u16).to_le_bytes());
+        header[30..32].copy_from_slice(&extra.to_le_bytes());
+        jar.extend(header);
+        jar.extend(name.as_bytes());
+        jar.resize(jar.len() + usize::from(extra), 0);
+    }
+    let cd_size = jar.len() as u32 - cd_offset;
+    let mut end = eocd(cd_size, cd_offset, 0);
+    for at in [8, 10] {
+        end[at..at + 2].copy_from_slice(&headers.to_le_bytes());
+    }
+    jar.extend(end);
+    jar
+}
+
+// The zip reader holds a value for every extra field: too many of their bytes are refused.
+#[test]
+fn a_jar_with_huge_extra_fields_is_not_opened() {
+    let (mut disc, udf) = disc_with_jar(zip_with_extra_fields(70, 65_532));
+    let (opened, events) =
+        crate::testlog::capture(|| visit_jars(&mut disc, &udf, |_, jar| Some(jar.is_some())));
+    assert_eq!(opened, Some(false));
+    assert!(
+        events
+            .iter()
+            .any(|e| e.message().contains("too many extra fields"))
+    );
+}
