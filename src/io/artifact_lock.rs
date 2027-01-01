@@ -157,9 +157,15 @@ impl ArtifactLock {
         if let Some(e) = os::foreign(&file, &|f| f.metadata()).map_err(failed)? {
             return Err(failed(e));
         }
-        match os::try_lock_exclusive(&file).map_err(failed)? {
-            true => Ok(Some(ArtifactLock { file, path, claim })),
-            false => Ok(None),
+        match os::try_lock_exclusive(&file) {
+            Ok(true) => Ok(Some(ArtifactLock { file, path, claim })),
+            Ok(false) => Ok(None),
+            // No locks on this volume, so nobody holds the file: do not leave it behind.
+            Err(e) => {
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+                Err(failed(e))
+            }
         }
     }
 

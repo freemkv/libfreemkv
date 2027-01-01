@@ -92,7 +92,11 @@ impl TreeSink {
     pub fn create(dest: &Path, force: bool) -> Result<TreeSink> {
         std::fs::create_dir_all(dest).map_err(write_failed)?;
         let claim = if force {
-            FolderClaim(Mutex::new(None))
+            // Never refused; held only so that a claim file left behind is removed.
+            let lock = ArtifactLock::try_acquire(&dest.join(CLAIM_NAME))
+                .ok()
+                .flatten();
+            FolderClaim(Mutex::new(lock))
         } else {
             // An unlistable folder is not known to be empty: refuse rather than mix trees.
             if dir_is_non_empty(dest).map_err(write_failed)? {
@@ -282,6 +286,15 @@ impl TreeSink {
             return Ok(partial);
         };
         let spare = spare_partial(final_path);
+        // A disc may hold a file of that very name: never empty it.
+        let rel = spare.strip_prefix(&self.dest).unwrap_or(&spare);
+        let mut key = rel.to_string_lossy().into_owned();
+        if self.case_insensitive {
+            key = key.to_lowercase();
+        }
+        if self.seen.contains_key(&key) {
+            return Err(Error::DirNameCollision { host: key });
+        }
         std::fs::File::create(&spare).map_err(write_failed)?;
         // Some volumes give every file one id: one the new file shares says nothing.
         if (self.identity)(&spare).ok() == Some(id) {
