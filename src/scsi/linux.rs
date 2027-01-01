@@ -736,17 +736,12 @@ impl SgIoTransport {
     // The end of a transport: unlock the tray through `unlock`, then close `owned`. `slot`: a
     // recovery thread is reserved for it.
     fn finish(unlock: Option<i32>, slot: bool, owned: Vec<i32>) {
-        let close_all = |fds: &[i32]| {
-            for &f in fds {
-                unsafe { libc::close(f) };
-            }
-        };
         match drop_unlock_plan(unlock, slot) {
             DropUnlock::Skip => {
                 if unlock.is_some() {
                     tracing::warn!(target: "freemkv::scsi", phase = "drop_unlock", "too many commands are stuck to unlock the tray; it may stay locked until the drive is power-cycled");
                 }
-                close_all(&owned);
+                close_bounded(owned);
             }
             DropUnlock::Detached(fd) => {
                 let fds = owned.clone();
@@ -1155,10 +1150,20 @@ fn first_usable(nodes: &[PathBuf], can_open: impl Fn(&Path) -> bool) -> Option<&
 }
 
 /// The node to open the drive `name` by: its own, else that of its block device (a user or a
-/// container may be given `/dev/srN` alone). `None` if neither is there.
+/// container may be given `/dev/srN` alone), else any node of this drive under another name.
+/// `None` if there is none. A node known to be another drive's is never taken.
 fn usable_node(sys: &Path, dev: &Path, name: &str) -> Option<String> {
+    let class = if name.starts_with("sr") {
+        "block"
+    } else {
+        "scsi_generic"
+    };
+    let device = sys.join("class").join(class).join(name).join("device");
+    let drive = std::fs::canonicalize(device).ok();
+    let behind =
+        |node: &Path| std::fs::canonicalize(sysfs_node(device_at(node)?, sys)?.join("device")).ok();
     let block = display_name(&sys.join("class/scsi_generic"), name, "");
-    let nodes: Vec<PathBuf> = [
+    let mut nodes: Vec<PathBuf> = [
         Some(std::ffi::OsStr::new(name)),
         Path::new(&block).file_name(),
     ]
@@ -1166,7 +1171,19 @@ fn usable_node(sys: &Path, dev: &Path, name: &str) -> Option<String> {
     .flatten()
     .map(|n| dev.join(n))
     .filter(|p| p.exists())
+    .filter(|p| drive.is_none() || behind(p).is_none_or(|d| Some(d) == drive))
     .collect();
+    if drive.is_some() {
+        for prefix in ["sg", "sr"] {
+            let mut names = dev_nodes(dev, prefix);
+            names.sort_by_key(|n| node_number(n));
+            for node in names.into_iter().map(|n| dev.join(n)) {
+                if !nodes.contains(&node) && behind(&node) == drive {
+                    nodes.push(node);
+                }
+            }
+        }
+    }
     first_usable(&nodes, can_open).map(|p| p.display().to_string())
 }
 
@@ -1288,7 +1305,7 @@ pub(super) fn disc_presence(path: &Path) -> Result<super::PresenceProbe> {
     let r = super::tur_disc_presence(|| {
         SgIoTransport::raw_command(fd, &cdb, crate::scsi::TUR_TIMEOUT_MS)
     });
-    unsafe { libc::close(fd) };
+    close_block_fd(fd);
     r
 }
 
@@ -1299,12 +1316,18 @@ pub(crate) fn open_block_ro(path: &str) -> i32 {
     let mut bytes = path.as_bytes().to_vec();
     bytes.push(0);
     // SAFETY: bytes is NUL-terminated and outlives the call.
-    unsafe {
+    let fd = unsafe {
         libc::open(
             bytes.as_ptr() as *const libc::c_char,
             libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
         )
+    };
+    if fd >= 0 {
+        // Only the pages asked for: readahead would send a damaged disc many more reads.
+        // SAFETY: fd was just opened; fadvise passes no pointers.
+        let _ = unsafe { libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_RANDOM) };
     }
+    fd
 }
 
 /// Whether the open block node `fd` is on the same drive as the node `opened`. By device number:
@@ -1336,16 +1359,29 @@ fn same_drive(a: DeviceNo, b: DeviceNo, sys: &Path) -> bool {
 /// a node makes the kernel unlock the tray, which a wedged drive can hold up for a long time, so
 /// the wait is bounded.
 pub(crate) fn close_block_fd(fd: i32) {
-    let close = move || {
-        // SAFETY: the caller owns fd and passes it here exactly once.
+    close_bounded(vec![fd]);
+}
+
+fn close_all(fds: &[i32]) {
+    for &fd in fds {
+        // SAFETY: the caller owns each fd and hands it over exactly once.
         unsafe { libc::close(fd) };
-    };
-    match run_bounded(DROP_UNLOCK_WAIT, close, || {}) {
+    }
+}
+
+// Close `fds` without waiting longer than `DROP_UNLOCK_WAIT` for a wedged drive.
+fn close_bounded(fds: Vec<i32>) {
+    if fds.is_empty() {
+        return;
+    }
+    let theirs = fds.clone();
+    match run_bounded(DROP_UNLOCK_WAIT, move || close_all(&theirs), || {}) {
         Ok(true) => {}
         Ok(false) => {
-            tracing::warn!(target: "freemkv::scsi", phase = "block_close", "the drive holds up the close of its block device; going on without waiting");
+            tracing::warn!(target: "freemkv::scsi", phase = "block_close", "the drive holds up the close of its device; going on without waiting");
         }
-        Err(_) => close(),
+        // No thread was started, so nothing is closed yet.
+        Err(_) => close_all(&fds),
     }
 }
 
