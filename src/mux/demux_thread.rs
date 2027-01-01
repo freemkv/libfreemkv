@@ -73,7 +73,6 @@ impl DemuxThread {
             .name("freemkv-demux".into())
             .spawn(move || {
                 let mut prof_started = std::time::Instant::now();
-                let mut prof_last_dump = prof_started;
                 let mut prof_read_ns: u128 = 0;
                 let mut prof_feed_ns: u128 = 0;
                 let mut prof_bytes: u64 = 0;
@@ -133,8 +132,7 @@ impl DemuxThread {
                             prof_feed_ns += t2.unwrap().duration_since(t1.unwrap()).as_nanos();
                             prof_bytes += n as u64;
                             let now = std::time::Instant::now();
-                            if now.duration_since(prof_last_dump)
-                                >= std::time::Duration::from_secs(5)
+                            if now.duration_since(prof_started) >= std::time::Duration::from_secs(5)
                             {
                                 let el = now.duration_since(prof_started).as_millis().max(1);
                                 let mbps = prof_bytes as u128 * 1000 / 1_000_000 / el;
@@ -146,7 +144,6 @@ impl DemuxThread {
                                     prof_read_ns / 10_000 / el,
                                     prof_feed_ns / 10_000 / el,
                                 );
-                                prof_last_dump = now;
                                 prof_started = now;
                                 prof_read_ns = 0;
                                 prof_feed_ns = 0;
