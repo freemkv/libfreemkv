@@ -35,6 +35,8 @@ pub const PATH_CONTENT_CERT: &str = "/AACS/Content000.cer";
 pub const PATH_CONTENT_CERT_ALT: &str = "/AACS/Content001.cer";
 const PATH_CONTENT_CERT_DUPLICATE: &str = "/AACS/DUPLICATE/Content000.cer";
 const PATH_CONTENT_CERT_ALT_DUPLICATE: &str = "/AACS/DUPLICATE/Content001.cer";
+// A Title Key File is a fixed 2480 bytes (AACS HD DVD Book, Table 3-8): one past this is none.
+const MAX_TITLE_KEY_FILE: u64 = 16 * 1024;
 
 /// An AACS key-input role. `role_paths` maps it to an ordered candidate path
 /// list (BD/UHD constants, then the discovered HD DVD files).
@@ -99,7 +101,7 @@ pub(crate) fn role_paths(udf: &crate::udf::UdfFs, role: AacsRole) -> Vec<String>
                 // Glob VTKF*.AACS (not fixed at VTKF000; Freedom ships VTKF090 + VTKF100).
                 // Callers use the first that reads, so the order decides the title keys and
                 // the disc hash.
-                let mut names: Vec<&str> = dir
+                let (usable, oversized): (Vec<_>, Vec<_>) = dir
                     .entries
                     .iter()
                     .filter(|e| !e.is_dir)
@@ -107,8 +109,12 @@ pub(crate) fn role_paths(udf: &crate::udf::UdfFs, role: AacsRole) -> Vec<String>
                         let u = e.name.to_ascii_uppercase();
                         u.starts_with("VTKF") && u.ends_with(".AACS")
                     })
-                    .map(|e| e.name.as_str())
-                    .collect();
+                    .partition(|e| e.size <= MAX_TITLE_KEY_FILE);
+                // One line, however many a crafted folder lists.
+                if let Some(e) = oversized.first() {
+                    tracing::warn!(target: "freemkv::disc", file = %e.name, size = e.size, "title key file is far too large; not used");
+                }
+                let mut names: Vec<&str> = usable.into_iter().map(|e| e.name.as_str()).collect();
                 names.sort_unstable();
                 // `[HD]` §3.4: "VPLST%%%.XPL" shall be accompanied by "VTKF%%%.AACS", and no two
                 // playlists share one: the file of the playlist the titles come from is first.
