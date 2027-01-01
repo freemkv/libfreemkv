@@ -4142,6 +4142,55 @@ fn a_cut_binding_list_is_not_high_confidence() {
     }
 }
 
+// A stream built between two stored ones is the element the walk could not name: list order may
+// still number it. With nothing built between them the element is empty.
+#[test]
+fn only_an_empty_element_ends_numbering_by_order() {
+    let master = MasterEnumTable::from(&[(
+        "Language",
+        MasterEnum {
+            class_name: "LanguageEnum".into(),
+            values: vec!["English".into(), "French".into(), "Spanish".into()],
+            fields: Vec::new(),
+            aliases: Vec::new(),
+        },
+    )]);
+    let streams: Vec<Construction> = (0..3)
+        .map(|ordinal| Construction {
+            binding_type: "SubtitleSlot".into(),
+            args: vec![StackVal::EnumRef {
+                kind: "Language",
+                ordinal,
+            }],
+        })
+        .collect();
+    let kinds = slot_kinds(&streams);
+    for (array, empty) in [
+        ([0, usize::MAX, 1], true),
+        ([0, usize::MAX, 2], false),
+        ([usize::MAX, 0, 1], false),
+    ] {
+        let Listed::Unbound(kind) = table_of(&array, &streams, &kinds, &master) else {
+            panic!("{array:?} was numbered");
+        };
+        assert_eq!(kind.is_some(), empty, "{array:?}");
+    }
+}
+
+// An object that takes many arrays but names no playlist is no title: nothing was cut.
+#[test]
+fn only_a_title_with_too_many_arrays_is_cut() {
+    let pool = ConstantPool::from_entries(vec![CpInfo::Empty]);
+    let master = MasterEnumTable::from(&[]);
+    let mut decoder = BindingDecoder::new(&pool, &master);
+    let mut args: Vec<StackVal> = (0..=MAX_TITLE_ARRAYS).map(StackVal::Array).collect();
+    decoder.title(&args);
+    assert!(!decoder.cut);
+    args.push(StackVal::Int(800));
+    decoder.title(&args);
+    assert!(decoder.cut);
+}
+
 // A Language constant with no text: the enum's fields and texts do not line up.
 #[test]
 fn a_constant_without_a_text_is_drift() {

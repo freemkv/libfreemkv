@@ -3491,7 +3491,7 @@ fn a_clip_without_extents_is_logged_and_holds_the_roster() {
 }
 
 // Twenty playlists over a clip with one bad sector: it is read at most eight times, and
-// every lost title is still logged.
+// every playlist's failure is still logged.
 #[test]
 fn a_failing_clip_file_is_read_at_most_eight_times() {
     // The clip's `.clpi` data, then its stream file's ICB.

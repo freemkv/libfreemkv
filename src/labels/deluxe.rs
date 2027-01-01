@@ -1293,13 +1293,11 @@ impl<'a> BindingDecoder<'a> {
                 _ => None,
             })
             .collect();
-        if arrays.len() > MAX_TITLE_ARRAYS {
-            self.cut = true;
-            arrays.truncate(MAX_TITLE_ARRAYS);
-        }
         if let Some(playlist) = playlist
             && !arrays.is_empty()
         {
+            self.cut |= arrays.len() > MAX_TITLE_ARRAYS;
+            arrays.truncate(MAX_TITLE_ARRAYS);
             if self.titles.len() < MAX_TITLES {
                 self.titles.push(TitleTables { playlist, arrays });
             } else {
@@ -2029,10 +2027,18 @@ fn table_of(
     let stated = states_slots(&stated);
     let missing = |i: &usize| *i >= streams.len();
     if !stated && array.iter().any(missing) {
-        let first = array.iter().position(|i| !missing(i)).unwrap_or(0);
-        let last = array.iter().rposition(|i| !missing(i)).unwrap_or(0);
-        let inner = array[first..=last].iter().any(missing);
-        return Listed::Unbound(inner.then_some(kind));
+        // A stream built between its neighbours may be the element the walk could not name.
+        let mut before: Option<usize> = None;
+        let (mut gap, mut empty) = (false, false);
+        for i in array {
+            if missing(i) {
+                gap = before.is_some();
+            } else {
+                empty |= gap && before.and_then(|b| b.checked_add(1)) == Some(*i);
+                (before, gap) = (Some(*i), false);
+            }
+        }
+        return Listed::Unbound(empty.then_some(kind));
     }
     let mut labels: Vec<StreamLabel> = labels.into_iter().map(|l| at_slot(l, stated)).collect();
     // Two titles may store one list in different orders.

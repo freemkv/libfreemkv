@@ -714,6 +714,17 @@
 - PGS subtitles: an oversized subtitle is left out and counted wherever its data starts.
 - Crafted files can no longer use excessive memory or time through tiny keyframes, huge parameter sets, or floods of tiny AC-3 or MP2 frames.
 - The HEVC parser's warnings now appear under the same log target as the other parsers'.
+- A Blu-ray title is no longer dropped because one clip-info file is damaged; its size then comes from the stream file.
+- Damaged ranges in a title without chapters now show their time in the movie.
+- A DVD title with a damaged cell entry is no longer used as proof of the disc's episode list.
+- A folder whose last file name ends in zero bytes at a sector boundary is no longer reported as damaged.
+- Collecting structure files for a bug report treats a sector that hangs the drive as damage, not as a lost drive.
+- The encrypted-sector map of a disc is refused when the stream folder's own list is cut short, instead of silently missing files.
+- Audio and subtitle labels from Deluxe menus are no longer shifted to the wrong track when the menu's list has a gap.
+- Deluxe labels that are incomplete or do not line up are rated lower and logged.
+- An oversized menu manifest no longer leads to a guessed main feature.
+- Crafted discs can no longer make the menu-label scan run for minutes or hold large amounts of memory.
+- Log messages about DVD backup files and label parsers now say what was really checked.
 
 ## [1.8.15] — 2026-12-30
 
