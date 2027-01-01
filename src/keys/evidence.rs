@@ -57,7 +57,7 @@ impl Disc {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Piece {
     pub spans: Vec<UnitSpan>,
-    /// The titles (indices) that play it: only pieces sharing a title lend samples (SG23).
+    /// The titles (indices, ascending) that play it: only pieces sharing one lend samples (SG23).
     pub titles: Vec<usize>,
     /// Size in bytes of the largest of those titles: pieces are asked largest first.
     pub rank: u64,
@@ -76,12 +76,17 @@ impl Piece {
     // Whether one title plays both: only then may one lend the other samples (SG23), or one
     // answer cover both (KS-10).
     pub(crate) fn shares_title(&self, other: &Piece) -> bool {
-        self.titles.iter().any(|t| {
-            other.titles.iter().any(|o| {
-                super::step();
-                o == t
-            })
-        })
+        let mut a = self.titles.iter().peekable();
+        let mut b = other.titles.iter().peekable();
+        while let (Some(x), Some(y)) = (a.peek(), b.peek()) {
+            super::step();
+            match x.cmp(y) {
+                std::cmp::Ordering::Equal => return true,
+                std::cmp::Ordering::Less => a.next(),
+                std::cmp::Ordering::Greater => b.next(),
+            };
+        }
+        false
     }
 
     // Unit heads on the piece's grid, as (first head, unit count) per span. A unit that
