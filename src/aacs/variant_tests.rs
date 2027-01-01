@@ -696,7 +696,7 @@ fn variant_km_for_slot_oracle(
     let kvn_block = aes_g(kp, nonce);
     let kvn = u16::from_be_bytes([kvn_block[14], kvn_block[15]]);
 
-    let v_for_uv = variants_for_uv(m.records, slot_index)
+    let v_for_uv = variants_for_uv(m.variants, slot_index)
         .ok_or(MediaKeyVariantError::VariantsTableUnavailable)?;
     let vkd_idx = kvn ^ v_for_uv;
     let off = (vkd_idx as usize) * 16;
@@ -733,7 +733,7 @@ fn variant_mkb_from_records<'a>(
     (
         nonce,
         VariantMkb {
-            records,
+            variants: records,
             vkd_table,
             cvalues,
             mk_dv,

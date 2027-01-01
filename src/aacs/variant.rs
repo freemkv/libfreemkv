@@ -223,7 +223,7 @@ pub enum MediaKeyVariantError {
     /// MKB is missing a required record (mk_dv, subset-difference,
     /// cvalues, variant data, or variant nonce).
     MkbIncomplete,
-    /// `device_keys` did not cover any uv slot in this MKB.
+    /// No uv slot of this MKB verified under the Processing Key.
     ProcessingKeyUnavailable,
     /// `Kmp[15]` carries bit `0x02`: the soft-correction path applies
     /// for this Precursor. Out of scope for the hardcoded-KCD chain.
@@ -306,7 +306,9 @@ fn variant_uv_slots(records: &[MkbRecord]) -> Option<Vec<(u32, usize)>> {
 /// a given Processing Key. Fetched once by [`derive_media_key_variant`] so the
 /// per-slot body stays a lean `(Kp, uv, slot)` call.
 struct VariantMkb<'a> {
-    records: &'a [MkbRecord],
+    /// The MKB's `0x2d` record alone (empty: none): what [`variants_for_uv`] looks up for every
+    /// slot.
+    variants: &'a [MkbRecord],
     vkd_table: &'a [u8],
     /// Per-slot C table from `0x0c` (16 bytes/slot), same index
     /// [`walk_processing_key`] uses. NOT `0x2d` (VARIANTS + Nonce).
@@ -344,7 +346,7 @@ fn variant_km_for_slot(
     let mut c_block = [0u8; 16];
     c_block.copy_from_slice(c_slice);
 
-    let variants_uv = variants_for_uv(m.records, slot_index);
+    let variants_uv = variants_for_uv(m.variants, slot_index);
     km_from_slot_inputs(kp, &c_block, uv, variants_uv, m.kvn, m.vkd_table, &m.mk_dv)
 }
 
@@ -433,8 +435,7 @@ pub fn derive_media_key_variant(
     let kvn_block = aes_g(pk, &nonce);
     let kvn = u16::from_be_bytes([kvn_block[14], kvn_block[15]]);
     let m = VariantMkb {
-        // Only the VARIANTS record: `variants_for_uv` looks it up again for every slot.
-        records: mkb_records
+        variants: mkb_records
             .iter()
             .find(|r| r.rec_type == REC_VARIANT_DATA_AND_NONCE)
             .map_or(&[][..], std::slice::from_ref),
