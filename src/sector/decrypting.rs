@@ -791,7 +791,25 @@ impl<S: SectorSource> HdStretch<'_, S> {
         title_key: &[u8; 16],
         cpi: &crate::aacs::hddvd::Cpi,
     ) -> Result<bool> {
-        use crate::aacs::hddvd::{PackKind, classify, decrypt_pack, payload_check};
+        let Some(failed) = self.failures(read, from, title_key, cpi)? else {
+            return Ok(false);
+        };
+        if failed < HD_STALE_FAILURES {
+            tracing::warn!(target: "freemkv::decrypt", lba = from, failed, "HD DVD packs after a hole: too few can be checked to tell whether the CPI before it still holds; those nothing can check are decrypted with it and may be garbage");
+        }
+        Ok(failed >= HD_STALE_FAILURES)
+    }
+
+    // How many packs of the stretch from `from` on fail their payload check under `cpi`; `None`
+    // when one passes, which shows that the CPI holds.
+    fn failures(
+        &mut self,
+        read: &[u8],
+        from: u32,
+        title_key: &[u8; 16],
+        cpi: &crate::aacs::hddvd::Cpi,
+    ) -> Result<Option<u32>> {
+        use crate::aacs::hddvd::{PackKind, classify, decrypt_pack, is_hole, payload_check};
         use crate::consts::SECTOR_BYTES;
         let held = (read.len() / SECTOR_BYTES) as u32;
         let mut end = self.extent_end(from);
@@ -830,19 +848,17 @@ impl<S: SectorSource> HdStretch<'_, S> {
             };
             for (i, pack) in packs.as_chunks::<SECTOR_BYTES>().0.iter().enumerate() {
                 match classify(pack) {
-                    _ if !(self.keyed)(at + i as u32) => return Ok(failed >= HD_STALE_FAILURES),
-                    PackKind::Nav(_) => return Ok(failed >= HD_STALE_FAILURES),
+                    _ if !(self.keyed)(at + i as u32) => return Ok(Some(failed)),
+                    PackKind::Nav(_) => return Ok(Some(failed)),
                     // Another hole: another NV_PCK may have been in it.
-                    PackKind::Clear if pack.iter().all(|&b| b == 0) => {
-                        return Ok(failed >= HD_STALE_FAILURES);
-                    }
+                    PackKind::Clear if is_hole(pack) => return Ok(Some(failed)),
                     PackKind::Scrambled => {}
                     PackKind::Clear | PackKind::Highlight => continue,
                 }
                 let mut plain = *pack;
                 decrypt_pack(&mut plain, title_key, cpi);
                 match payload_check(&plain) {
-                    Some(true) => return Ok(false),
+                    Some(true) => return Ok(None),
                     Some(false) => failed += 1,
                     None => {}
                 }
@@ -850,7 +866,7 @@ impl<S: SectorSource> HdStretch<'_, S> {
             at += n;
             left -= n;
         }
-        Ok(failed >= HD_STALE_FAILURES)
+        Ok(Some(failed))
     }
 }
 
@@ -1029,7 +1045,7 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
     /// none is found; the flag tells them apart: whether anyone looked. `Err` for a Stop or a
     /// dead source only.
     fn hd_lead(&mut self, lba: u32, buf: &[u8]) -> Result<(Option<HdLead>, bool)> {
-        use crate::aacs::hddvd::{PackKind, classify};
+        use crate::aacs::hddvd::{PackKind, classify, is_hole};
         use crate::consts::SECTOR_BYTES;
         let before = HdExtent::starting_at(&self.hd_extents, lba).and_then(|x| x.prev_end);
         if let Some((next, lead)) = self.hd_lead
@@ -1095,7 +1111,7 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
                     };
                     return Ok((Some(HdLead { cpi, trust }), true));
                 }
-                hole |= pack.iter().all(|&b| b == 0);
+                hole |= is_hole(pack);
                 if !hole {
                     from = end - n + i as u32;
                 }

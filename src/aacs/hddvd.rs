@@ -88,6 +88,13 @@ pub(crate) fn classify(pack: &[u8]) -> PackKind {
     }
 }
 
+/// Whether the sector is no pack at all: zero-filled, or damaged in its pack header or first
+/// start code. An EVOB is a run of packs (`[HD]` §4.3.2), so whatever was here is lost, and it
+/// may have been an NV_PCK.
+pub(crate) fn is_hole(pack: &[u8]) -> bool {
+    first_packet(pack).is_none_or(|o| pack.get(o..o + 3) != Some(&[0, 0, 1][..]))
+}
+
 // The CPI of the GCI packet in an NV_PCK whose first packet (the system header) is at `o`.
 fn nav_cpi(pack: &[u8], mut q: usize) -> Option<Cpi> {
     while q + 7 <= pack.len() && pack[q..q + 3] == [0, 0, 1] {

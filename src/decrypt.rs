@@ -736,8 +736,8 @@ impl HdLead {
     }
 }
 
-/// Whether that CPI holds for the packs that follow. A zero-filled hole after the NV_PCK may
-/// have held a newer one; from the hole to the next NV_PCK or hole all packs share one CPI.
+/// Whether that CPI holds for the packs that follow. A hole (a sector that is no pack) may have
+/// held a newer NV_PCK; from the hole to the next NV_PCK or hole all packs share one CPI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HdTrust {
     /// No hole follows the NV_PCK.
@@ -806,7 +806,9 @@ pub(crate) fn decrypt_hddvd_packs_judged(
     lead: Option<HdLead>,
     judge: HdJudge<'_>,
 ) -> Result<HdPacks, crate::error::Error> {
-    use aacs::hddvd::{PACK_LEN, PackKind, classify, decrypt_pack_with, needs_key, payload_check};
+    use aacs::hddvd::{
+        PACK_LEN, PackKind, classify, decrypt_pack_with, is_hole, needs_key, payload_check,
+    };
     let DecryptKeys::Aacs { unit_keys, .. } = keys else {
         return Ok(HdPacks {
             last: lead,
@@ -834,7 +836,7 @@ pub(crate) fn decrypt_hddvd_packs_judged(
         jobs.push(None);
         let lba = base_lba.saturating_add(i as u32);
         let kind = classify(pack);
-        let hole = kind == PackKind::Clear && pack.iter().all(|&b| b == 0);
+        let hole = is_hole(pack);
         if hole || matches!(kind, PackKind::Nav(_)) {
             // Another EVOBU starts here, or may have started in the hole.
             highlights.clear();
