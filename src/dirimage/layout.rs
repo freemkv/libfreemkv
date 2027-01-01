@@ -373,39 +373,51 @@ const MAX_VOB_SECTORS: u64 = 524_288;
 
 // The head of the file the scanner will take a set's VOB offsets from: the IFO, or its BUP when
 // the IFO is not one. `None` when neither is: the scanner rejects the set too.
-fn placement_head(files: &[FileNode], ifo: usize, group: u32) -> Result<Option<Vec<u8>>> {
+fn placement_head(ifo: &FileNode, bup: Option<&FileNode>, group: u32) -> Result<Option<Vec<u8>>> {
+    use std::io::ErrorKind::{NotFound, PermissionDenied};
     let magic = if group == 0 {
         crate::ifo::VMG_MAGIC
     } else {
         crate::ifo::VTS_MAGIC
     };
-    let head = read_head(&files[ifo].host, &files[ifo].disc_path, 0xC8)?;
-    if head.starts_with(magic) {
-        return Ok(Some(head));
-    }
-    let bup = files
-        .iter()
-        .find(|f| classify(&f.name).is_some_and(|c| c.group == group && c.role == Role::Backup))
-        .and_then(|f| read_head(&f.host, &f.disc_path, 0xC8).ok())
-        .filter(|h| h.starts_with(magic));
+    let short = match read_head(&ifo.host, &ifo.disc_path, 0xC8) {
+        Ok(head) if head.starts_with(magic) => return Ok(Some(head)),
+        Ok(_) => None,
+        Err(e @ Error::DirImagePlacement { .. }) => Some(e),
+        Err(e) => return Err(e),
+    };
+    let backup = match bup.map(|f| read_head(&f.host, &f.disc_path, 0xC8)) {
+        Some(Ok(head)) if head.starts_with(magic) => Some(head),
+        // The scan may read this BUP later and take offsets the plan never saw.
+        Some(Err(Error::IoError { source }))
+            if !matches!(source.kind(), NotFound | PermissionDenied) =>
+        {
+            return Err(Error::IoError { source });
+        }
+        _ => None,
+    };
     tracing::warn!(
         target: "freemkv::dirimage",
-        path = %files[ifo].disc_path.escape_debug(),
-        backup = bup.is_some(),
+        path = %ifo.disc_path.escape_debug(),
+        backup = backup.is_some(),
         "damaged IFO; VOB offsets come from its backup when that is readable"
     );
-    Ok(bup)
+    match (backup, short) {
+        (None, Some(e)) => Err(e),
+        (backup, _) => Ok(backup),
+    }
 }
 
 // Placement order and constraints for a `VIDEO_TS` folder. DVD-Video records VOB positions
 // INSIDE the IFOs, as offsets from the IFO's own first sector; placement must reproduce them
 // exactly or fail.
 fn place_video_ts(vts: &mut DirNode, start: u32) -> Result<u32> {
+    let classes: Vec<Option<Class>> = vts.files.iter().map(|f| classify(&f.name)).collect();
     let mut order: Vec<usize> = (0..vts.files.len()).collect();
     // Canonical on-disc order. Files the naming scheme does not cover (stray
     // extras) sort last and are placed unconstrained.
     order.sort_by_key(|&i| {
-        let r = classify(&vts.files[i].name);
+        let r = classes[i];
         (
             r.is_none(),
             r.map(|c| (c.group, c.order))
@@ -413,6 +425,23 @@ fn place_video_ts(vts: &mut DirNode, start: u32) -> Result<u32> {
             i,
         )
     });
+
+    // Sectors of each continuation part and the ones after it in its set, and each set's BUP.
+    let mut later = vec![0u64; vts.files.len()];
+    let mut sums: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+    for &i in order.iter().rev() {
+        if let Some(c) = classes[i].filter(|c| c.role == Role::Continuation) {
+            let sum = sums.entry(c.group).or_default();
+            *sum += vts.files[i].size.div_ceil(SECTOR as u64);
+            later[i] = *sum;
+        }
+    }
+    let mut backups: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    for (i, c) in classes.iter().enumerate() {
+        if let Some(c) = c.filter(|c| c.role == Role::Backup) {
+            backups.entry(c.group).or_insert(i);
+        }
+    }
 
     // Required start blocks, resolved as each IFO is placed.
     let mut menu_req: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
@@ -425,8 +454,20 @@ fn place_video_ts(vts: &mut DirNode, start: u32) -> Result<u32> {
     let mut cursor = start;
     // The last title VOB part placed, as `(group, order)`.
     let mut last_vob: Option<(u32, u32)> = None;
+    // Where the title VOBs of the set being placed end by its IFO, as (group, block).
+    let mut set_end: Option<(u32, u32)> = None;
     for &i in &order {
-        let class = classify(&vts.files[i].name);
+        let class = classes[i];
+        let same_set = class.is_some_and(|c| {
+            set_end.is_some_and(|(g, _)| g == c.group)
+                && matches!(
+                    c.role,
+                    Role::Ifo | Role::MenuVob | Role::TitleVob | Role::Continuation
+                )
+        });
+        if !same_set {
+            cursor = past_set_end(cursor, set_end.take());
+        }
         // Cell addresses run on across the parts: behind a missing one nothing lies where the
         // IFO says. A hole those cells cannot reach past reads as zeros, not as another file.
         if let Some(c) = class
@@ -438,17 +479,7 @@ fn place_video_ts(vts: &mut DirNode, start: u32) -> Result<u32> {
                 Some((g, o)) if g == c.group => (o + 1, None),
                 _ => (2, title_req.get(&c.group).copied()),
             };
-            let later: u64 = order
-                .iter()
-                .map(|&j| &vts.files[j])
-                .filter(|f| {
-                    classify(&f.name).is_some_and(|d| {
-                        d.group == c.group && d.role == Role::Continuation && d.order >= c.order
-                    })
-                })
-                .map(|f| f.size.div_ceil(SECTOR as u64))
-                .sum();
-            let hole = u64::from(c.order.saturating_sub(from)) * MAX_VOB_SECTORS + later;
+            let hole = u64::from(c.order.saturating_sub(from)) * MAX_VOB_SECTORS + later[i];
             // A damaged offset can point past any image: ignore it rather than refuse the folder.
             if let Some(start) = start
                 && u64::from(start) + hole <= u64::from(MAX_IMAGE_SECTORS)
@@ -492,7 +523,8 @@ fn place_video_ts(vts: &mut DirNode, start: u32) -> Result<u32> {
         if let Some(c) = class
             && c.role == Role::Ifo
         {
-            let head = placement_head(&vts.files, i, c.group)?;
+            let bup = backups.get(&c.group).map(|&b| &vts.files[b]);
+            let head = placement_head(&vts.files[i], bup, c.group)?;
             // One group per title set: `VTS_01_0.IFO` and `VTS_1_0.IFO` parse to
             // the same group, and a second insert would overwrite the first's
             // constraint, placing a VOB where the reader's IFO doesn't point.
@@ -513,12 +545,41 @@ fn place_video_ts(vts: &mut DirNode, start: u32) -> Result<u32> {
                     let title = be_u32(&head, 0xC4).unwrap_or(0);
                     if title != 0 {
                         title_req.insert(c.group, lba.saturating_add(title));
+                        // VTSI_MAT: the set's last sector at 0x0C, the IFO's at 0x1C. The
+                        // BUP is as long as the IFO and ends the set.
+                        let ends = be_u32(&head, 0x0C).unwrap_or(0);
+                        set_end = ends
+                            .checked_sub(be_u32(&head, 0x1C).unwrap_or(0))
+                            .filter(|&n| ends != 0 && n > title)
+                            .and_then(|n| lba.checked_add(n))
+                            .map(|end| (c.group, end));
                     }
                 }
             }
         }
     }
-    Ok(cursor)
+    Ok(past_set_end(cursor, set_end))
+}
+
+// The cursor moved to the end a set's IFO gives its title VOBs: behind a missing or cut last part
+// its cells read blank, not the next file. An end no set can have is a damaged IFO's: ignored.
+fn past_set_end(cursor: u32, set_end: Option<(u32, u32)>) -> u32 {
+    let Some((group, end)) = set_end.filter(|&(_, end)| end > cursor) else {
+        return cursor;
+    };
+    if u64::from(end - cursor) > 9 * MAX_VOB_SECTORS || end > MAX_IMAGE_SECTORS / 2 {
+        return cursor;
+    }
+    // Up to two ECC blocks are the padding an authoring tool leaves before the BUP.
+    if end - cursor > 32 {
+        tracing::warn!(
+            target: "freemkv::dirimage",
+            vts = group - 1,
+            missing_sectors = end - cursor,
+            "title set is shorter than its IFO says; the missing end reads as blank"
+        );
+    }
+    end
 }
 
 /// What a DVD-Video filename is, for placement purposes.
