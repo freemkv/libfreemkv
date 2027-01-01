@@ -106,8 +106,8 @@ impl Read for HaltRead {
         };
         loop {
             if halt.is_cancelled() {
-                // Halted maps to ErrorKind::Interrupted, which std's read_exact
-                // retries forever; abort with another kind and remap in `halted_or`.
+                // Abort with a kind std's read_exact does not retry (never `Interrupted`);
+                // `halted_or` turns it into `Error::Halted`.
                 self.halted = true;
                 return Err(io::ErrorKind::ConnectionAborted.into());
             }
