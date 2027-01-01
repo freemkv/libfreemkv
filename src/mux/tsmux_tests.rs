@@ -1980,3 +1980,57 @@ fn a_video_unit_with_no_whole_nal_is_left_out() {
         "raw bytes written"
     );
 }
+
+// A track that sends its own parameter sets is not given the record's ones again.
+#[test]
+fn a_track_with_sets_in_band_gets_no_repeat() {
+    let marker: &[u8] = &[0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE];
+    let mut hvcc = vec![0u8; 22];
+    hvcc.extend_from_slice(&[1, 32, 0, 1, 0, marker.len() as u8]);
+    hvcc.extend_from_slice(marker);
+    let mut sink: Vec<u8> = Vec::new();
+    {
+        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
+        mux.set_codec_private(0, hvcc).unwrap();
+        let idr = fake_hevc_nal(19, 50);
+        let first = [fake_hevc_nal(33, 20), idr.clone()].concat();
+        mux.write_frame(0, 0, true, &first).unwrap();
+        mux.write_frame(0, 41_000_000, true, &idr).unwrap();
+        mux.write_frame(0, 82_000_000, true, &idr).unwrap();
+        mux.finish().unwrap();
+    }
+    let bytes: Vec<u8> = parse_bd_ts(&sink)
+        .iter()
+        .filter(|p| p.pid == VIDEO_PID)
+        .flat_map(|p| p.payload.clone())
+        .collect();
+    let markers = bytes.windows(marker.len()).filter(|w| *w == marker);
+    assert_eq!(markers.count(), 1);
+}
+
+// A record cut after its SPS is said when the track starts, not again at each keyframe.
+#[test]
+fn a_truncated_record_is_not_warned_about_at_every_keyframe() {
+    let warns = |keyframes: i64| {
+        // avcC with one SPS and no PPS count.
+        let avcc = vec![1, 0x64, 0, 0x28, 0xFF, 0xE1, 0, 2, 0x67, 0x42];
+        let mut sink: Vec<u8> = Vec::new();
+        let ((), events) = crate::testlog::capture(|| {
+            let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
+            mux.set_video_codec(0, Codec::H264).unwrap();
+            mux.set_codec_private(0, avcc).unwrap();
+            for i in 0..keyframes {
+                let idr = [0, 0, 0, 2, 0x65, 0x88];
+                mux.write_frame(0, i * 41_000_000, true, &idr).unwrap();
+            }
+            mux.finish().unwrap();
+        });
+        events
+            .iter()
+            .filter(|e| e.level == tracing::Level::WARN && e.message().contains("avcC truncated"))
+            .count()
+    };
+    let once = warns(1);
+    assert!(once > 0);
+    assert_eq!(warns(3), once);
+}

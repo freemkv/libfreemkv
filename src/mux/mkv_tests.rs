@@ -7427,3 +7427,11 @@ fn sound_alone_goes_on_past_a_clock_reset() {
     assert!(at.windows(2).all(|w| w[1] > w[0]), "{at:?}");
     assert!(at[3] >= 20_000, "{at:?}");
 }
+
+#[test]
+fn one_damaged_sound_time_does_not_shift_the_rest() {
+    let mut times: Vec<i64> = (0..=20).map(|s| s * 1000).collect();
+    times.extend([3_000, 20_500, 21_500]);
+    let at = sound_block_ticks(&times);
+    assert_eq!(at[at.len() - 2..], [205_000, 215_000], "{at:?}");
+}
