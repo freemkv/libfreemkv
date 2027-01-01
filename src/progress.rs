@@ -101,7 +101,9 @@ pub struct PassProgress {
     pub disc_duration_secs: Option<f64>,
     /// How many bytes of the worst-case damage (unreadable + pending) fall
     /// within the main title's extents. Zero means none of the damage
-    /// affects the main movie — it's all in extras/menus.
+    /// affects the main movie: it is all in extras/menus. Except in
+    /// [`PassKind::Extract`], which does not work it out and always reports 0:
+    /// there only `bytes_unreadable_total` says what was lost.
     pub bytes_bad_in_main_title: u64,
     /// Main title duration in seconds. Same as disc_duration_secs when the
     /// disc has one dominant title, but separate so consumers can show both.

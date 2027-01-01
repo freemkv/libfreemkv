@@ -35,7 +35,8 @@ const SIDE_UNITS: u64 = 32;
 const POOL_TASK_UNITS: usize = 32;
 
 /// The on-arrival proof a set's reader carries (KU §2.4). Holds the set's lazy and clear
-/// pieces, its base-key count, the FMTS segment ranges and the set's [`ProofCache`].
+/// pieces, and the keyed ones too when the segment table is hidden (`segments_hidden`), its
+/// base-key count, the FMTS segment ranges and the set's [`ProofCache`].
 pub(crate) struct Arrival {
     // (start, end, anchor, piece index), sorted by start, disjoint.
     spans: Vec<(u32, u32, u64, usize)>,
@@ -124,11 +125,12 @@ impl Arrival {
         err
     }
 
-    /// Prove and decrypt the lazy-piece units of `buf`, read at `lba` on the unit grid.
-    /// Keyed pieces are left to the key map; segment units are untouched, and so are clear
-    /// units, but for a stale CPI flag, which is cleared. Returns how many damaged units it
-    /// blanked (see [`unopened`](Self::unopened)). With `only`, units outside those ranges are
-    /// left as they are.
+    /// Prove and decrypt the units of `buf`, read at `lba` on the unit grid, that lie in the
+    /// pieces held here. Pieces in the key map are left to it; with the segment table hidden a
+    /// keyed piece is here instead, already `Proven`. Segment units are untouched, and so are
+    /// clear units, but for a stale CPI flag, which is cleared. Returns how many damaged units
+    /// it blanked (see [`unopened`](Self::unopened)). With `only`, units outside those ranges
+    /// are left as they are.
     pub(crate) fn process(
         &self,
         inner: &mut dyn SectorSource,
