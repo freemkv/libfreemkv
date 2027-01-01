@@ -111,8 +111,8 @@ pub const TAB4: [u8; 256] = [
 
 /// Table 5: LFSR1 output permutation used in the keystream combiner.
 /// `TAB5[i] == TAB4[i] ^ 0xFF` (bitwise complement of the TAB4 bit-reversal
-/// table). Applied on the normal descramble/recrypt path (lfsr.rs) as well as
-/// in the key-recovery fallback ([`super::keyless`]).
+/// table). Applied by the descrambler ([`super::lfsr`]) and by the key recovery
+/// ([`super::keyless`]), the only source of a title key.
 pub const TAB5: [u8; 256] = [
     0xff, 0x7f, 0xbf, 0x3f, 0xdf, 0x5f, 0x9f, 0x1f, 0xef, 0x6f, 0xaf, 0x2f, 0xcf, 0x4f, 0x8f, 0x0f,
     0xf7, 0x77, 0xb7, 0x37, 0xd7, 0x57, 0x97, 0x17, 0xe7, 0x67, 0xa7, 0x27, 0xc7, 0x47, 0x87, 0x07,

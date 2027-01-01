@@ -25,7 +25,8 @@ struct Group {
     vts: u8,
     // The group whose key is the obvious one to test first: a menu's title set.
     relative: Option<usize>,
-    // Its sample did not settle whether it is scrambled: a marked pack no key opens is refused.
+    // Scrambling was seen in it, or its sample did not settle that: a marked pack no key opens
+    // is refused.
     suspect: bool,
     // A key scan from a pack is run only with fewer of the group's sectors than this left.
     scan_below: u64,
