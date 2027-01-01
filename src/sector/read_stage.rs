@@ -21,9 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 // Ramp back to the preferred batch size after this many clean sectors (100
 // MiB = 51,200 sectors) — long enough that noisy zones can't trigger a
 // premature probe, short enough an isolated failure doesn't lock size 1.
-const PROBE_THRESHOLD_SECTORS: u32 = (100 * 1024 * 1024 / SECTOR) as u32;
-
-const SECTOR: usize = crate::consts::SECTOR_BYTES;
+const PROBE_THRESHOLD_SECTORS: u32 = (100 * 1024 * 1024 / SECTOR_BYTES) as u32;
 
 /// How the Read stage reads a source (the transport's policy, X-1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -271,16 +269,20 @@ impl ExtentWalk {
                 let cap = u32::from(batch).min(READ_BATCH_SECTORS);
                 let cap = (cap - cap % self.unit_align).max(self.unit_align);
                 let sectors = whole_unit_batch(remaining).min(cap);
-                let bytes = sectors as usize * SECTOR;
+                let bytes = sectors as usize * SECTOR_BYTES;
                 buf.resize(bytes, 0);
                 let mut undecryptable = false;
-                let lost = read_batch_noting(reader, lba, sectors, buf, &mut undecryptable)?;
+                let mut holes = Vec::new();
+                let lost =
+                    read_batch_noting(reader, lba, sectors, buf, &mut undecryptable, &mut holes)?;
                 if undecryptable && !self.refused {
                     self.refused = true;
                     tracing::warn!(target: "freemkv::decrypt", lba, count = sectors, "no held key opens part of this read; each unit that stays closed is zero-filled");
                 }
                 if lost > 0 {
-                    self.skip(lba, lost);
+                    for &(at, bytes) in &holes {
+                        self.skip(at, bytes);
+                    }
                     let end = u64::from(lba) + u64::from(sectors);
                     let cap = reader.capacity_sectors();
                     if cap != 0 && end > u64::from(cap) && !self.short_warned {
@@ -328,15 +330,15 @@ impl ExtentWalk {
         } else {
             align
         };
-        let bytes = sectors as usize * SECTOR;
+        let bytes = sectors as usize * SECTOR_BYTES;
         buf.resize(bytes, 0);
         let n = reader.read_sectors(lba, sectors as u16, &mut buf[..bytes], false)?;
         // A short read must not desync the stream: advance by sectors actually read, and
         // reject a non-whole-sector count.
-        if n % SECTOR != 0 {
+        if n % SECTOR_BYTES != 0 {
             return Err(Error::ExtentNotUnitAligned);
         }
-        let read = (n / SECTOR) as u32;
+        let read = (n / SECTOR_BYTES) as u32;
         // A zero-byte read with extents left is not EOF and would spin forever.
         if read == 0 {
             return Err(Error::SourceTerminated);
@@ -455,7 +457,7 @@ impl ExtentWalk {
             } else {
                 (want - want % align) as u16
             };
-            let bytes = sectors as usize * SECTOR;
+            let bytes = sectors as usize * SECTOR_BYTES;
             buf.resize(bytes, 0);
             let res = reader.read_sectors(lba, sectors, &mut buf[..bytes], false);
             match res {
@@ -548,7 +550,7 @@ pub(crate) const AACS_UNIT_SECTORS: u32 = crate::aacs::content::ALIGNED_UNIT_SEC
 /// Read batch in sectors for content streaming and whole-disc copies (a throughput knob,
 /// not a correctness one). A multiple of 3 so AACS units stay whole.
 pub(crate) const READ_BATCH_SECTORS: u32 = 1536; // 3 MiB, multiple of 3
-/// Bounded per-extent retries on a read that fails before a recorded hole.
+/// Retries of a failed read of at most one AACS unit before it is a recorded hole.
 pub(crate) const READ_RETRIES: u32 = 3;
 /// Failed unit reads (one attempt each) per batch after which the rest is zero-filled unread.
 pub(crate) const MAX_FAILED_UNIT_READS: u32 = 4;
@@ -574,21 +576,32 @@ pub(crate) fn read_batch_narrowed<S: SectorSource + ?Sized>(
     count: u32,
     buf: &mut [u8],
 ) -> Result<u64> {
-    read_batch_noting(dec, lba, count, buf, &mut false)
+    read_batch_noting(dec, lba, count, buf, &mut false, &mut Vec::new())
+}
+
+// Note a zero-filled hole, joined to the one before it when they touch.
+fn note_hole(holes: &mut Vec<(u32, u64)>, lba: u32, bytes: u64) {
+    match holes.last_mut() {
+        Some((at, n)) if u64::from(*at) + *n / SECTOR_BYTES as u64 == u64::from(lba) => *n += bytes,
+        _ => holes.push((lba, bytes)),
+    }
 }
 
 // Reads a batch; returns the zero-filled bytes. Up to one unit: `READ_RETRIES` retries. Larger:
 // one retry, then unit by unit, once each; a media-bad unit also skips the rest of its ECC
-// block. Sets `undecryptable` when the decrypt, not the drive, refused the whole batch.
+// block. Sets `undecryptable` when the decrypt, not the drive, refused the whole batch, and
+// where the zero-filled bytes are (`holes`).
 fn read_batch_noting<S: SectorSource + ?Sized>(
     dec: &mut S,
     lba: u32,
     count: u32,
     buf: &mut [u8],
     undecryptable: &mut bool,
+    holes: &mut Vec<(u32, u64)>,
 ) -> Result<u64> {
     if count > 0 && lba.checked_add(count - 1).is_none() {
         buf.fill(0);
+        note_hole(holes, lba, buf.len() as u64);
         return Ok(buf.len() as u64);
     }
     if count <= AACS_UNIT_SECTORS {
@@ -598,6 +611,7 @@ fn read_batch_noting<S: SectorSource + ?Sized>(
             Tried::Media => {}
         }
         buf.fill(0);
+        note_hole(holes, lba, buf.len() as u64);
         return Ok(buf.len() as u64);
     }
     match read_tries(dec, lba, count, buf, 1)? {
@@ -620,10 +634,15 @@ fn read_batch_noting<S: SectorSource + ?Sized>(
         if tried == Tried::Undecryptable {
             unit.fill(0);
             lost += unit.len() as u64;
+            note_hole(holes, lba + off, unit.len() as u64);
             off += n;
             if failed >= MAX_FAILED_UNIT_READS {
                 buf[off as usize * SECTOR_BYTES..count as usize * SECTOR_BYTES].fill(0);
-                lost += u64::from(count - off) * SECTOR_BYTES as u64;
+                let rest = u64::from(count - off) * SECTOR_BYTES as u64;
+                if rest > 0 {
+                    note_hole(holes, lba + off, rest);
+                }
+                lost += rest;
                 off = count;
             }
             continue;
@@ -640,6 +659,7 @@ fn read_batch_noting<S: SectorSource + ?Sized>(
         let hole = &mut buf[off as usize * SECTOR_BYTES..next as usize * SECTOR_BYTES];
         hole.fill(0);
         lost += hole.len() as u64;
+        note_hole(holes, lba + off, hole.len() as u64);
         off = next;
     }
     Ok(lost)
