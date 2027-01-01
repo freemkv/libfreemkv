@@ -1044,6 +1044,8 @@ impl Disc {
         // borrow must end before the `udf_fs` reads below re-borrow it.
         let mut clips: Vec<(String, u64)> = Vec::new();
         let mut vti_name: Option<String> = None;
+        let mut listed = std::collections::HashSet::new();
+        let mut surplus = 0usize;
         for e in &ts_dir.entries {
             if e.is_dir {
                 continue;
@@ -1053,12 +1055,24 @@ impl Disc {
                 // Bounded by MAX_HDDVD_CLIPS. Surplus entries are DROPPED, not
                 // `break`ed on, so a crafted disc can't hide the `.vti` behind
                 // a wall of `.evo` names (each clip costs an ICB read + probe).
-                if clips.len() < MAX_HDDVD_CLIPS {
+                // A name listed twice is one clip: a lookup by path finds the first.
+                let first = listed.insert(lower);
+                if first && clips.len() < MAX_HDDVD_CLIPS {
                     clips.push((e.name.clone(), e.size));
+                } else if first {
+                    surplus += 1;
                 }
             } else if lower.ends_with(".vti") && vti_name.is_none() {
                 vti_name = Some(e.name.clone());
             }
+        }
+        if surplus > 0 {
+            tracing::warn!(
+                target: "freemkv::disc",
+                surplus,
+                cap = MAX_HDDVD_CLIPS,
+                "more clips than a scan lists; the surplus is left out"
+            );
         }
 
         // Authored clip order from the VTI clip table (empty if no VTI). The
