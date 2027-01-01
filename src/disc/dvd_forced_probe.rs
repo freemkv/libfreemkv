@@ -6,9 +6,12 @@
 //! was seen. Reads are bounded by the same budget and sample windows as the PGS probe, and the
 //! probe only ever SETS `forced`: the IFO code extension 9 is an equal signal it never clears.
 
-use super::pgs_forced_probe::{PROBE_BUDGET_SECTORS, PROMOTE_MIN_DISPLAY_SETS, plan_windows};
+use super::pgs_forced_probe::{
+    MAX_EXTENT_FAILURES, PROBE_BUDGET_SECTORS, PROMOTE_MIN_DISPLAY_SETS, StopReason, plan_windows,
+};
 use crate::consts::SECTOR_BYTES;
 use crate::disc::{Codec, DiscTitle, Extent, LabelQualifier, Stream};
+use crate::error::Error;
 use crate::mux::ps::PsDemuxer;
 use crate::sector::SectorSource;
 use std::collections::HashMap;
@@ -139,16 +142,6 @@ impl SpuEvidence {
     }
 }
 
-// Why the read loop stopped; as in the PGS probe, only a designed stop lets "no non-forced SPU
-// was seen" stand as a forced verdict.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum StopReason {
-    Exhausted,
-    Budget,
-    Halted,
-    ReadFailed,
-}
-
 /// Conclusive evidence of probed titles keyed by their extent list (with whether it was a
 /// sample), so a title reading the same cells as one already probed is not read again.
 #[derive(Default)]
@@ -159,6 +152,53 @@ pub(crate) struct DvdForcedProbeCache {
     // Sectors read for titles made mostly of those, and whether running out was logged.
     repeated: u32,
     warned: bool,
+    bad: Vec<BadRun>,
+    // Key searches that could not read, by the sectors they start with, and how often.
+    unkeyed: HashMap<Vec<(u32, u32)>, u8>,
+}
+
+// Disc sectors a probe's read failed in, and how often.
+struct BadRun {
+    start: u32,
+    sectors: u32,
+    tries: u8,
+}
+
+// Most bad runs remembered; past it a failing title is read again.
+const MAX_BAD_RUNS: usize = 1024;
+
+// Notes a failed read of `sectors` at `start`: a try of every known run it covers whole.
+fn note_bad(bad: &mut Vec<BadRun>, start: u32, sectors: u32) {
+    let end = |s: u32, n: u32| u64::from(s) + u64::from(n);
+    let mut known = false;
+    for b in bad.iter_mut() {
+        if start <= b.start && end(b.start, b.sectors) <= end(start, sectors) {
+            b.tries = b.tries.saturating_add(1);
+            known |= (b.start, b.sectors) == (start, sectors);
+        }
+    }
+    if !known && bad.len() < MAX_BAD_RUNS {
+        bad.push(BadRun {
+            start,
+            sectors,
+            tries: 1,
+        });
+    }
+}
+
+// The sectors a title's key search reads: its first `MAX_TRIES`.
+fn crack_head(extents: &[Extent]) -> Vec<(u32, u32)> {
+    let mut left = crate::css::MAX_TRIES;
+    let mut head = Vec::new();
+    for e in extents.iter().filter(|e| e.sector_count > 0) {
+        if left == 0 {
+            break;
+        }
+        let n = e.sector_count.min(left);
+        head.push((e.start_lba, n));
+        left -= n;
+    }
+    head
 }
 
 // One probed title's per-track evidence, and whether it rests on a sample.
@@ -174,23 +214,42 @@ struct Descrambler {
 
 impl Descrambler {
     // Leaves `sector` parseable (`Ok(true)`), or `Ok(false)` for a sector to skip; `Err` is a
-    // Stop during the crack.
+    // Stop or a read failure during the crack.
     fn clear(
         &mut self,
         sector: &mut [u8],
         reader: &mut dyn SectorSource,
         extents: &[Extent],
         halt: Option<&crate::halt::Halt>,
+        unkeyed: &mut HashMap<Vec<(u32, u32)>, u8>,
     ) -> Result<bool, StopReason> {
         if !crate::css::is_scrambled_pack(sector) {
             return Ok(true);
         }
         if !self.tried {
             self.tried = true;
+            let head = crack_head(extents);
+            if unkeyed
+                .get(&head)
+                .is_some_and(|&n| n >= MAX_EXTENT_FAILURES)
+            {
+                return Err(StopReason::ReadFailed);
+            }
             match crate::css::crack_key_outcome(reader, extents, CRACK_BATCH_SECTORS, halt) {
                 crate::css::CrackOutcome::Cracked(state) => self.key = Some(state.title_key),
                 crate::css::CrackOutcome::Halted => return Err(StopReason::Halted),
-                _ => {}
+                crate::css::CrackOutcome::Unreadable(e) => {
+                    tracing::warn!(
+                        target: "freemkv::scan",
+                        code = e.code(),
+                        "title key not found: the title does not read; forced subtitles not probed"
+                    );
+                    let tries = unkeyed.entry(head).or_default();
+                    *tries = tries.saturating_add(1);
+                    return Err(StopReason::ReadFailed);
+                }
+                crate::css::CrackOutcome::Unencrypted
+                | crate::css::CrackOutcome::ScrambledUncracked => {}
             }
         }
         Ok(match self.key.as_mut() {
@@ -233,6 +292,30 @@ pub(crate) fn probe_and_set_forced(
         apply_forced(title, &forced, true);
         return;
     }
+    // A run that failed too often and lies whole in this title's plan would fail it again.
+    let title_sectors: u64 = key.iter().map(|c| u64::from(c.1)).sum();
+    let title_sectors = u32::try_from(title_sectors).unwrap_or(u32::MAX);
+    let hopeless = cache.bad.iter().any(|b| b.tries >= MAX_EXTENT_FAILURES)
+        && plan_windows(title_sectors, PROBE_BUDGET_SECTORS)
+            .iter()
+            .flat_map(|w| title_runs(&title.extents, w.offset, w.len))
+            .any(|(_, lba, n)| {
+                let end = u64::from(lba) + u64::from(n);
+                cache.bad.iter().any(|b| {
+                    b.tries >= MAX_EXTENT_FAILURES
+                        && lba <= b.start
+                        && u64::from(b.start) + u64::from(b.sectors) <= end
+                })
+            });
+    if hopeless {
+        tracing::debug!(
+            target: "freemkv::scan",
+            title = title.playlist_id,
+            "forced-subtitle probe skipped: its cells failed to read before"
+        );
+        return;
+    }
+
     let mut cells = key.clone();
     cells.sort();
     let cells = crate::udf::merge_ranges(&cells);
@@ -249,15 +332,21 @@ pub(crate) fn probe_and_set_forced(
         return;
     }
 
-    let (evidence, stop, sampled, sectors_read) =
-        read_evidence(reader, &title.extents, &pids, halt);
+    let (evidence, stop, sampled, sectors_read) = read_evidence(
+        reader,
+        &title.extents,
+        &pids,
+        halt,
+        &mut cache.bad,
+        &mut cache.unkeyed,
+    );
     if repeat {
         cache.repeated = cache.repeated.saturating_add(sectors_read);
     }
     cache.seen.extend_from_slice(&cells);
     cache.seen.sort();
     cache.seen = crate::udf::merge_ranges(&cache.seen);
-    let conclusive = matches!(stop, StopReason::Exhausted | StopReason::Budget);
+    let conclusive = stop.absence_is_conclusive();
     let forced = apply_forced(title, &verdicts(&evidence, sampled), conclusive);
     tracing::debug!(
         target: "freemkv::scan",
@@ -328,6 +417,8 @@ fn read_evidence(
     extents: &[Extent],
     pids: &[u16],
     halt: Option<&crate::halt::Halt>,
+    bad: &mut Vec<BadRun>,
+    unkeyed: &mut HashMap<Vec<(u32, u32)>, u8>,
 ) -> (HashMap<u16, SpuEvidence>, StopReason, bool, u32) {
     let mut evidence: HashMap<u16, SpuEvidence> =
         pids.iter().map(|&p| (p, SpuEvidence::default())).collect();
@@ -362,13 +453,20 @@ fn read_evidence(
                 let want = count as usize * SECTOR_BYTES;
                 let got = match reader.read_sectors(lba, count, &mut buf[..want], false) {
                     Ok(n) => (n.min(want) / SECTOR_BYTES) as u32,
-                    Err(_) => return (evidence, StopReason::ReadFailed, true, sectors_read),
+                    Err(e) => {
+                        // A Stop or a gone source says nothing about these sectors.
+                        if !matches!(e, Error::Halted | Error::SourceTerminated) {
+                            note_bad(bad, lba, u32::from(count));
+                        }
+                        return (evidence, StopReason::ReadFailed, true, sectors_read);
+                    }
                 };
                 if got == 0 {
+                    note_bad(bad, lba, u32::from(count));
                     return (evidence, StopReason::ReadFailed, true, sectors_read);
                 }
                 for sector in buf[..got as usize * SECTOR_BYTES].chunks_mut(SECTOR_BYTES) {
-                    let clear = match css.clear(sector, reader, extents, halt) {
+                    let clear = match css.clear(sector, reader, extents, halt, unkeyed) {
                         Ok(clear) => clear,
                         Err(stop) => return (evidence, stop, true, sectors_read),
                     };
