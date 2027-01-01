@@ -8,16 +8,8 @@
 //! Decryption, alignment and read recovery belong to the prepared reader and Read stage.
 
 use super::Disc;
-#[cfg(test)]
-use crate::decrypt::DecryptKeys;
 use crate::error::{Error, Result};
 use crate::io::tree_sink::TreeSink;
-#[cfg(all(test, unix))]
-use crate::io::tree_sink::available_space;
-#[cfg(test)]
-use crate::io::tree_sink::{
-    dir_is_case_insensitive, probe_case_insensitive, sanitize_component, unique_probe_token,
-};
 use crate::sector::SectorSource;
 use crate::udf::{self, DirEntry, UdfFs};
 use std::ffi::OsString;
@@ -25,14 +17,7 @@ use std::path::{Path, PathBuf};
 
 use crate::consts::{SECTOR_BYTES, SECTOR_BYTES_U64};
 const READ_BATCH_SECTORS: u32 = crate::sector::read_stage::READ_BATCH_SECTORS;
-#[cfg(test)]
-use crate::css::disc::{is_title_vob, vts_group_of};
-#[cfg(test)]
-use crate::sector::DecryptingSectorSource;
-#[cfg(test)]
-use crate::sector::read_stage::{
-    MAX_FAILED_UNIT_READS, READ_RETRIES, read_batch, read_batch_narrowed, whole_unit_batch,
-};
+
 /// Options for [`Disc::extract_tree`].
 #[derive(Default)]
 pub struct ExtractOptions<'a> {

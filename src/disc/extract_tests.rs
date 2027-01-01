@@ -1,5 +1,16 @@
 use super::*;
+use crate::css::disc::{is_title_vob, vts_group_of};
 use crate::css::lfsr;
+use crate::decrypt::DecryptKeys;
+#[cfg(unix)]
+use crate::io::tree_sink::available_space;
+use crate::io::tree_sink::{
+    dir_is_case_insensitive, probe_case_insensitive, sanitize_component, unique_probe_token,
+};
+use crate::sector::DecryptingSectorSource;
+use crate::sector::read_stage::{
+    MAX_FAILED_UNIT_READS, READ_RETRIES, read_batch, read_batch_narrowed, whole_unit_batch,
+};
 use std::collections::HashMap;
 
 // ── Self-contained in-memory UDF fixture toolkit ──────────────────
