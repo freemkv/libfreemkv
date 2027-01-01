@@ -57,6 +57,7 @@ fn scan_type_follows_the_progressive_bit() {
     assert_eq!(res(576, false), Resolution::R576i);
     assert_eq!(res(576, true), Resolution::R576p);
     assert_eq!(res(1080, false), Resolution::R1080i);
+    assert_eq!(res(1088, false), Resolution::R1080i);
     assert_eq!(res(1080, true), Resolution::R1080p);
 }
 

@@ -153,7 +153,7 @@ fn probe_video(es: &[u8], map_type: Option<u8>) -> Option<Probed> {
         res = match (height, progressive) {
             (480, false) => Resolution::R480i,
             (576, false) => Resolution::R576i,
-            (1080, false) => Resolution::R1080i,
+            (1080 | 1088, false) => Resolution::R1080i,
             (h, _) => Resolution::from_height(h),
         };
         rate = match h[3] & 0x0F {
