@@ -192,9 +192,11 @@ pub struct ExtentWalk {
     bytes_read: u64,
     bytes_total: u64,
     loss: Arc<ReadLoss>,
-    // Each warned once per walk: a decrypt refusal, and a source cut short of a file.
+    // Each warned once per walk: a decrypt refusal, a source cut short of a file, and a drive
+    // that locked its scrambled sectors again.
     refused: bool,
     short_warned: bool,
+    css_locked_warned: bool,
     ctx: Ctx,
     // Live: sectors skipped in a row as past the disc's end.
     beyond: u32,
@@ -243,6 +245,7 @@ impl ExtentWalk {
             loss: Arc::default(),
             refused: false,
             short_warned: false,
+            css_locked_warned: false,
             ctx: ctx.clone(),
             beyond: 0,
             last_good: None,
@@ -562,6 +565,11 @@ impl ExtentWalk {
                 }
                 Err(e) => {
                     let e = self.soft(lba, e)?;
+                    if !self.css_locked_warned && e.scsi_sense().is_some_and(|s| s.is_css_locked())
+                    {
+                        self.css_locked_warned = true;
+                        tracing::warn!(target: "freemkv::css", lba, "the drive refuses to read scrambled sectors (05/6F/03), as after a reset; they are counted as lost, not disc damage: open the disc again");
+                    }
                     let past = lba_out_of_range(&e);
                     if !past {
                         self.beyond = 0;
