@@ -329,14 +329,14 @@ impl WritebackFile {
             && self.check_writeback().is_ok()
     }
 
-    // Release the reservation past EOF; `hinted` is set only off network folders. Skipped
-    // once degraded, failed or mid-flush: the setattr could then be a halt-blind wait.
-    // A failure only warns, unless it left the file with another length.
+    // Release the reservation past EOF; `hinted` is set only off network folders. Skipped once
+    // degraded, failed or mid-flush (a halt-blind wait), it is left for the drop to do or
+    // report. A failure only warns, unless it left the file with another length.
     fn release_reservation(&mut self) -> io::Result<()> {
-        let clean = self.trims_now();
-        if !std::mem::take(&mut self.hinted) || !clean {
+        if !self.hinted || !self.trims_now() {
             return Ok(());
         }
+        self.hinted = false;
         let before = self.file.metadata().map(|m| m.len());
         let Err(e) = (self.release)(&self.file) else {
             return Ok(());
