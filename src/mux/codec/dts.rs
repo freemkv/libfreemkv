@@ -380,6 +380,19 @@ impl DtsParser {
         first_core_candidate(&buf[..end], SYNCWORD_BYTES).filter(|&q| q < core_size)
     }
 
+    // On a core-only track: whether the front core declares less than the track's core size while
+    // what follows it ends where whole cores of that size do. Its size is then false.
+    fn is_short_core(&self, core_size: usize, next: usize) -> bool {
+        let buf = self.acc.as_slice();
+        self.core_only_bytes().is_some_and(|n| {
+            core_size < n
+                && next > core_size
+                && (next.is_multiple_of(n) || next.is_multiple_of(n.next_multiple_of(4)))
+                && !size_vouched(buf, core_size, true)
+                && is_lost_extension(&buf[core_size..next])
+        })
+    }
+
     // On a core-only track a core sync of implausible size is a damaged core, not extension
     // data of the one before it.
     fn is_damaged_core_at(&self, at: usize, end: usize) -> bool {
@@ -687,6 +700,10 @@ impl CodecParser for DtsParser {
             // When the extension boundary is GARBAGE (`ext_clean == false`), emit
             // the clean core ALONE (lossy) and drain past it to the next core; an
             // unsizeable-but-recognized extension is kept in full (lossless).
+            if !forced && !ext_clean && self.is_short_core(core_size, au_end) {
+                self.drop_false_core(au_end);
+                continue;
+            }
             let ext_clean = ext_clean && !self.is_damaged_core_at(core_size, au_end);
             let emit_end = if ext_clean { au_end } else { core_size };
             self.emit_front(core_size, emit_end, au_end, &mut frames);
@@ -746,6 +763,10 @@ impl DtsParser {
             }
             let next =
                 first_core_candidate(self.acc.as_slice(), emit_end).unwrap_or(self.acc.len());
+            if emit_end == core_size && self.is_short_core(core_size, next) {
+                self.drop_false_core(next);
+                continue;
+            }
             self.emit_front(core_size, emit_end, next, &mut out);
         }
         // What is left starts with a core that is cut, or whose size is false with no good
