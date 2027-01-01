@@ -1,7 +1,10 @@
-//! M2TS metadata header — embeds title/stream info in raw m2ts files.
+//! FMKV metadata header: title and stream info in front of an m2ts file, or of the PES frames
+//! on `stdio://` and `network://`.
 //!
-//! Format: `[8B magic] [4B json_len] [JSON] [padding to 192B boundary] [BD-TS data...]`
-//! Other tools skip the header during TS sync recovery (scan for 0x47).
+//! Format: `[8B magic] [4B json_len] [JSON] [padding to 192B boundary]`, then BD-TS data
+//! (m2ts; other tools skip the header during TS sync recovery, scanning for 0x47) or PES
+//! frames (wire; header version 2 adds a DiscardPadding extension to each). All three share
+//! this layout.
 
 use crate::disc::{
     AudioStream, ColorSpace, DiscTitle, HdrFormat, Stream, SubtitleStream, VideoStream,
