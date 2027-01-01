@@ -1441,6 +1441,22 @@ fn leading_pictures_lost_after_a_gap_are_reported_for_an_i_i_field_pair() {
         .filter(|e| e.level == tracing::Level::WARN)
         .map(|e| e.field("lost"))
         .collect();
-    // The B frame and the P frame, each pair counted once.
-    assert_eq!(lost, [Some("2")], "a pair counts once");
+    // Only the B pair: the P decodes from the I field the gate resumed on.
+    assert_eq!(lost, [Some("1")], "only the B pair, counted once");
+}
+
+#[test]
+fn a_p_after_an_i_field_resumed_on_is_kept() {
+    let first = field_pes(seq_gop(true, false), 1, 0, 0x01, Some(90_000));
+    let mut second = field_pes(Vec::new(), 1, 0, 0x02, None);
+    // Data lost between the I fields: the gate resumes on the second.
+    second.discontinuity = true;
+    let f = run(vec![
+        first,
+        second,
+        field_pes(Vec::new(), 2, 1, 0x01, None),
+        field_pes(Vec::new(), 2, 1, 0x02, None),
+    ]);
+    let types: Vec<_> = f.iter().map(|x| x.coding.unwrap().coding_type()).collect();
+    assert_eq!(types, [CodingType::I, CodingType::I, CodingType::P]);
 }

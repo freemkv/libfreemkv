@@ -54,12 +54,20 @@ impl PesFacts {
     }
 }
 
+// Test-only count of the marks visited or copied, pinning the work bounds of its users.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MARK_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 // The facts of the packet covering `off` within a PesBuf::marks_snapshot.
 // Same at-or-before rule as PesBuf::facts_at, for a scanner holding a
 // snapshot rather than the buffer.
 pub(crate) fn facts_for(marks: &[(usize, PesFacts)], off: usize) -> PesFacts {
     let mut found = PesFacts::default();
     for &(at, facts) in marks {
+        #[cfg(test)]
+        MARK_WORK.with(|c| c.set(c.get() + 1));
         if at > off {
             break;
         }
@@ -143,6 +151,8 @@ impl PesBuf {
     pub(crate) fn facts_at(&self, off: usize) -> PesFacts {
         let mut found = PesFacts::default();
         for &(at, facts) in &self.marks {
+            #[cfg(test)]
+            MARK_WORK.with(|c| c.set(c.get() + 1));
             if at > off {
                 break;
             }
@@ -186,6 +196,8 @@ impl PesBuf {
             self.head = 0;
         }
         let covering = self.facts_at(n);
+        #[cfg(test)]
+        MARK_WORK.with(|c| c.set(c.get() + self.marks.len()));
         self.marks.retain(|&(at, _)| at > n);
         for m in &mut self.marks {
             m.0 -= n;
@@ -229,6 +241,8 @@ impl PesBuf {
     // buffer's bytes are borrowed elsewhere. Use with facts_for, which applies
     // the same at-or-before rule as PesBuf::facts_at.
     pub(crate) fn marks_snapshot(&self) -> Vec<(usize, PesFacts)> {
+        #[cfg(test)]
+        MARK_WORK.with(|c| c.set(c.get() + self.marks.len()));
         self.marks.iter().copied().collect()
     }
 

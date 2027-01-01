@@ -94,3 +94,90 @@ fn twin_search_work_is_bounded() {
         "{searched} bytes searched for {len} fed"
     );
 }
+
+// An ADTS frame of `len` bytes at sampling frequency index `rate`, no CRC.
+fn adts(len: usize, rate: u8) -> Vec<u8> {
+    let mut f = vec![0u8; len];
+    f[..7].copy_from_slice(&[
+        0xFF,
+        0xF1,
+        0x40 | (rate << 2),
+        0x80 | (len >> 11) as u8,
+        (len >> 3) as u8,
+        ((len & 7) << 5) as u8 | 0x1F,
+        0xFC,
+    ]);
+    f
+}
+
+fn packet(data: Vec<u8>, pts: Option<i64>) -> PesPacket {
+    PesPacket {
+        source: None,
+        pid: 0x1100,
+        pts,
+        dts: None,
+        data,
+        discontinuity: false,
+    }
+}
+
+// Work bound: a lock waiting for a timestamp is not searched again for each small packet.
+#[test]
+fn a_lock_waiting_for_a_timestamp_is_not_searched_again() {
+    use crate::mux::codec::CodecParser;
+    use crate::mux::codec::pesbuf::MARK_WORK;
+    use crate::mux::codec::pts_to_ns;
+    // 1024 samples at 48 kHz in 90 kHz ticks.
+    const SLOT: i64 = 1920;
+    let good = adts(400, 3);
+    // Index 13 is reserved: the second frame is damaged.
+    let first = [good.clone(), adts(400, 13), good.repeat(2)].concat();
+    let trickle = good.repeat(10);
+    let fed = first.len() + trickle.len() + good.len();
+    let packets = 2 + trickle.len();
+
+    let mut parser = crate::mux::codec::adts::AdtsParser::new();
+    MARK_WORK.with(|c| c.set(0));
+    TWIN_BYTES.with(|c| c.set(0));
+    let mut f = parser.parse(&packet(first, Some(0)));
+    for &b in &trickle {
+        f.extend(parser.parse(&packet(vec![b], None)));
+    }
+    f.extend(parser.parse(&packet(good, Some(14 * SLOT))));
+    f.extend(parser.flush());
+    let work = MARK_WORK.with(|c| c.get());
+    let searched = TWIN_BYTES.with(|c| c.get());
+
+    let slots: Vec<i64> = [0].into_iter().chain(2..=14).collect();
+    assert_eq!(f.len(), slots.len());
+    for (frame, slot) in f.iter().zip(slots) {
+        let off = frame.pts_ns - pts_to_ns(slot * SLOT);
+        assert!(off.abs() <= 16, "slot {slot} is {off} ns off");
+    }
+    assert!(work <= 32 * packets, "{work} marks for {packets} packets");
+    assert!(
+        searched <= 4 * fed + 64 * 1024,
+        "{searched} bytes searched for {fed} fed"
+    );
+}
+
+// Work bound: headers that are placed and then refused must not each walk the held bytes.
+#[test]
+fn lock_placement_work_is_bounded() {
+    use crate::mux::codec::CodecParser;
+    let good = adts(400, 4);
+    // A CRC and several raw data blocks: sized, but refused.
+    let refused = [0xFF, 0xF0, 0x50, 0x80, 0x01, 0x3F, 0xFD, 0, 0].repeat(3000);
+    let fed = 3 * good.len() + refused.len();
+    let mut parser = crate::mux::codec::adts::AdtsParser::new();
+    WALKED.with(|c| c.set(0));
+    parser.parse(&packet(good.repeat(2), Some(0)));
+    parser.parse(&packet(refused, None));
+    parser.parse(&packet(good, Some(90_000)));
+    let walked = WALKED.with(|c| c.get());
+    assert!(walked > 0, "the fixture must reach the walk");
+    assert!(
+        walked <= 64 * fed + 64 * 1024,
+        "{walked} bytes walked for {fed} fed"
+    );
+}

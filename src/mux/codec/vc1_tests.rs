@@ -1262,3 +1262,23 @@ fn headers_in_their_own_pes_open_the_next_picture() {
         assert_eq!(f[2].keyframe, !gap, "gap {gap}");
     }
 }
+
+// A stream alternating two oversized headers is reported once, not at every change.
+#[test]
+fn alternating_oversized_parameter_sets_warn_once() {
+    let (_, events) = crate::testlog::capture(|| {
+        let mut parser = Vc1Parser::new();
+        for i in 0..6u8 {
+            let mut data = vec![0x00, 0x00, 0x01, 0x0E];
+            data.extend_from_slice(&[0xAB + i % 2; 5000]);
+            data.extend_from_slice(&[0x00, 0x00, 0x01, 0x0D, 0x80, 0x80]);
+            parser.parse(&make_pes(data, Some(90_000 + i64::from(i) * 3_600)));
+        }
+    });
+    let warns = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN)
+        .filter(|e| e.message().contains("oversized parameter set"))
+        .count();
+    assert_eq!(warns, 1);
+}

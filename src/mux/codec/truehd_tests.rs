@@ -1526,3 +1526,19 @@ fn an_unfinished_unit_at_the_end_is_counted() {
     parser.flush();
     assert_eq!(parser.dropped_frames(), 1);
 }
+
+// A stream that starts inside a unit: the fragment's bytes declare a length nothing proves.
+#[test]
+fn a_partial_unit_before_the_first_major_sync_is_skipped() {
+    let mut tail = vec![0x55u8; 600];
+    tail[..2].copy_from_slice(&[0x05, 0xDC]); // declares 3000 bytes
+    let data = [tail, valid_major_sync(), valid_normal_au().repeat(20)].concat();
+    let mut parser = TrueHdParser::new();
+    let mut frames = parser.parse(&make_pes(data, Some(90_000)));
+    frames.extend(parser.flush());
+    assert_eq!(frames.len(), 21);
+    assert_eq!(frames[0].data.len(), 200);
+    assert!(frames[0].keyframe);
+    assert_eq!(frames[0].pts_ns, pts_to_ns(90_000));
+    assert_eq!(parser.dropped_frames(), 0);
+}

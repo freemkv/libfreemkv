@@ -1885,3 +1885,86 @@ fn a_damaged_dependent_still_takes_its_unit() {
     assert_eq!(pts, slot_pts(&[0, 2]));
     assert_eq!(parser.dropped_frames(), 1);
 }
+
+// A PES that takes the buffer past its cap must not evict the unit held from the one before.
+#[test]
+fn a_pes_past_the_buffer_cap_does_not_replace_the_held_unit() {
+    let unit = make_eac3_frame(0, 0, 160);
+    let big = [vec![0; 16 * 1024 * 1024], unit.clone()].concat();
+    let (parser, f) = parse_all(vec![
+        ac3_pes(unit.clone(), Some(90_000)),
+        ac3_pes(big, Some(92_880)),
+    ]);
+    assert_eq!(f.len(), 2);
+    for frame in &f {
+        assert_eq!(frame.data, unit);
+    }
+    assert!(parser.dropped_frames() > 0);
+}
+
+// A unit that lost its dependent must not become the measure for the bytes lost with it.
+#[test]
+fn a_lost_dependent_does_not_delay_the_units_after_it() {
+    let i = make_eac3_frame(0, 0, 160);
+    let d = make_eac3_frame(1, 0, 256);
+    let z = vec![0u8; 256];
+    let head = [&i[..], &d, &i].concat();
+    let tail = [&z[..], &i, &d, &i, &d].concat();
+    for packets in [
+        vec![ac3_pes([&head[..], &tail].concat(), Some(90_000))],
+        vec![
+            ac3_pes(head.clone(), Some(90_000)),
+            ac3_pes(tail.clone(), None),
+        ],
+    ] {
+        let (parser, f) = parse_all(packets);
+        let pts: Vec<i64> = f.iter().map(|f| f.pts_ns).collect();
+        let lens: Vec<usize> = f.iter().map(|f| f.data.len()).collect();
+        assert_eq!(pts, slot_pts(&[0, 1, 2, 3]));
+        assert_eq!(lens, [416, 160, 416, 416]);
+        assert_eq!(parser.dropped_frames(), 0);
+    }
+}
+
+// A dependent whose type bits are damaged reads as a new unit; it is still this one's.
+#[test]
+fn a_dependent_with_a_damaged_type_still_takes_its_unit() {
+    let i = make_eac3_frame(0, 0, 160);
+    let d = make_eac3_frame(1, 0, 256);
+    let mut bad = d.clone();
+    bad[2] &= 0x07;
+    let head = [&i[..], &d, &i].concat();
+    let data = [&head[..], &bad, &i, &d].concat();
+    let split = head.len() + 100;
+    for packets in [
+        vec![ac3_pes(data.clone(), Some(90_000))],
+        vec![
+            ac3_pes(data[..split].to_vec(), Some(90_000)),
+            ac3_pes(data[split..].to_vec(), None),
+        ],
+    ] {
+        let (parser, f) = parse_all(packets);
+        let pts: Vec<i64> = f.iter().map(|f| f.pts_ns).collect();
+        assert_eq!(pts, slot_pts(&[0, 2]));
+        assert_eq!(parser.dropped_frames(), 1);
+    }
+}
+
+// Work bound: a held unit fed one byte at a time must not copy every mark for every byte.
+#[test]
+fn mark_work_of_a_held_unit_is_linear() {
+    use crate::mux::codec::pesbuf::MARK_WORK;
+    let dep = make_eac3_frame(1, 0, 4090);
+    let packets = 1 + dep.len();
+    let mut parser = Ac3Parser::new();
+    MARK_WORK.with(|c| c.set(0));
+    let mut f = parser.parse(&ac3_pes(make_eac3_frame(0, 0, 160), Some(90_000)));
+    for &b in &dep {
+        f.extend(parser.parse(&ac3_pes(vec![b], None)));
+    }
+    f.extend(parser.flush());
+    let work = MARK_WORK.with(|c| c.get());
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].data.len(), 4250);
+    assert!(work <= 32 * packets, "{work} marks for {packets} packets");
+}

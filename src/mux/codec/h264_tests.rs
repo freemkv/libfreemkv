@@ -2452,3 +2452,78 @@ fn a_gap_between_two_fields_breaks_the_pair() {
     let second = f.iter().find(|f| f.pts_ns == 100_000_000).expect("kept");
     assert!(second.discontinuity);
 }
+
+// A frame (`field` None) or field picture of a PAFF stream; `pts` and `dts` in ticks.
+fn paff_pes(
+    sps: bool,
+    hdr: u8,
+    slice_type: u32,
+    frame_num: u32,
+    field: Option<bool>,
+    pts: i64,
+    dts: i64,
+) -> PesPacket {
+    use crate::mux::decode_ts::test_es::H264Sps;
+    let mut d = Vec::new();
+    if sps {
+        d.extend([0, 0, 1]);
+        let field_sps = H264Sps {
+            frame_mbs_only: false,
+            ..H264Sps::default()
+        };
+        d.extend(field_sps.nal());
+    }
+    let structure = match field {
+        None => "0".to_string(),
+        Some(bottom) => format!("1{}", u8::from(bottom)),
+    };
+    let bits = format!("1{}1{frame_num:04b}{structure}1", ue_bits(slice_type));
+    d.extend(h264_nal(hdr, &bits_to_bytes(&bits)));
+    PesPacket {
+        dts: (dts != pts).then_some(dts),
+        ..make_pes(d, Some(pts))
+    }
+}
+
+// The frame period is a frame's, also when the stream holds field pairs.
+#[test]
+fn a_frame_picture_before_an_open_gop_in_a_paff_stream_is_not_a_join() {
+    let (top, bottom) = (Some(false), Some(true));
+    let pes: Vec<PesPacket> = [
+        (0x65, 7, 0, None, 2, 0),
+        (0x41, 5, 1, top, 8, 2),
+        (0x41, 5, 1, bottom, 9, 3),
+        (0x01, 6, 2, None, 4, 4),
+        (0x01, 6, 2, None, 6, 6),
+        (0x61, 7, 2, None, 14, 8),
+        (0x01, 6, 3, None, 10, 10),
+        (0x01, 6, 3, None, 12, 12),
+        (0x41, 5, 3, None, 20, 14),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (hdr, st, n, field, pts, dts))| {
+        paff_pes(i == 0, hdr, st, n, field, pts * 1_800, dts * 1_800)
+    })
+    .collect();
+    assert_eq!(field_nos(&pes), [2, 8, 9, 4, 6, 14, 10, 12, 20]);
+}
+
+// A stream alternating two oversized sets is reported once, not at every change.
+#[test]
+fn alternating_oversized_parameter_sets_warn_once() {
+    let (_, events) = crate::testlog::capture(|| {
+        let mut parser = H264Parser::new();
+        for i in 0..6u8 {
+            let mut data = h264_nal(0x68, &[0xCE + i % 2; 5000]);
+            data.extend(h264_nal(0x65, &[0x88, 0x80]));
+            parser.parse(&make_pes(data, Some(90_000 + i64::from(i) * 3_600)));
+        }
+    });
+    let warns = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN)
+        .filter(|e| e.message().contains("oversized parameter set"))
+        .count();
+    assert_eq!(warns, 1);
+}

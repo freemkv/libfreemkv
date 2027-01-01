@@ -25,10 +25,12 @@ const MAX_HOLD: usize = 64 * 1024;
 // Most bytes buffered across packets before the stream is judged corrupt and the packet dropped.
 const MAX_BUFFERED: usize = 1024 * 1024;
 
-// Test-only count of the bytes searched for twin candidates, pinning that work bound.
+// Test-only counts of the bytes searched for twin candidates and walked to place locks,
+// pinning those work bounds.
 #[cfg(test)]
 thread_local! {
     static TWIN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) struct Header {
@@ -575,10 +577,14 @@ impl AudioFrames {
             // Walk every chain from the lock to q. Unbroken, q places the lock exactly (I4);
             // otherwise it is estimated, leaving a slot for every walked frame and one lost AU
             // per break, and each later chain's lock is placed the same way (I3).
-            (None, Some((q, end))) => match self.walk_to(data, end) {
-                (walked, 0) => (q - walked, true),
-                (walked, breaks) => (self.split(r, q, walked, breaks, d), false),
-            },
+            (None, Some((q, end))) => {
+                #[cfg(test)]
+                WALKED.with(|c| c.set(c.get() + end));
+                match self.walk_to(data, end) {
+                    (walked, 0) => (q - walked, true),
+                    (walked, breaks) => (self.split(r, q, walked, breaks, d), false),
+                }
+            }
             (None, None) if eos || !adds_slots => (self.estimate(r, d), false),
             (None, None) if data.len() > MAX_HOLD => (self.estimate(r, d), false),
             (None, None) => return None,

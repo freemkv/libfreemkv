@@ -963,3 +963,22 @@ fn bytes_without_an_access_unit_start_are_reported_at_the_end() {
     assert_eq!(out.len(), 1);
     assert!(warns(&events).is_empty());
 }
+
+// Work bound: the bytes of a unit behind many gaps are searched once, not once per gap.
+#[test]
+fn many_gaps_in_one_unit_are_searched_once() {
+    let first = bdu(MP2_PICTURE, 0x10, 20);
+    let last = bdu(MP2_PICTURE, 0x22, 10);
+    let fed = first.len() + 1000 * 100 + last.len();
+    let mut a = AuAssembler::mpeg2();
+    let mut out = a.push(&first, None, None, None, false);
+    for _ in 0..1000 {
+        out.extend(a.push(&[0u8; 100], None, None, None, true));
+    }
+    out.extend(a.push(&last, None, None, None, false));
+    out.extend(a.flush());
+    let flags: Vec<bool> = out.iter().map(|au| au.discontinuity).collect();
+    assert_eq!(flags, [false, true]);
+    let scanned = a.gap_scanned;
+    assert!(scanned <= fed, "{scanned} bytes searched for {fed} fed");
+}
