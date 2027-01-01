@@ -16,6 +16,8 @@ const SYNC_BYTE: u8 = 0x47;
 // packet with adaptation-field discontinuity_indicator is treated as a
 // concealed-gap signal; only externally-authored markers reach this now.
 const NULL_PID: u16 = 0x1FFF;
+// A continuity_counter repeats every 16 packets (4 bits).
+const CC_CYCLE: usize = 16;
 
 /// A reassembled PES packet with timestamp info.
 #[derive(Debug, Clone)]
@@ -33,7 +35,7 @@ pub struct PesPacket {
     /// without a base offset (callers that don't need provenance).
     pub source: Option<crate::pes::SourcePos>,
     /// True when one or more packets for this stream were lost before this PES —
-    /// a continuity break (CC gap or discontinuity_indicator) on a tracked PID,
+    /// a continuity break (CC gap, zeroed stretch or short PES) on a tracked PID,
     /// or an externally-authored NULL-TS concealment marker (the mux itself no
     /// longer emits such markers). This PES is the FIRST whose data is entirely
     /// after the gap: a mid-frame loss drops the truncated partial and flags the
@@ -72,12 +74,19 @@ struct PesAssembler {
     /// Pass a PES on as soon as it has the length it declares, not when the next one starts
     /// ([`TsDemuxer::complete_by_length`]).
     by_length: bool,
-    /// ES bytes the open PES declares; 0 = unbounded, or not `by_length`.
+    /// ES bytes the open PES declares; 0 = unbounded.
     declared_len: usize,
+    /// The last PES header was a video one (or declared no length, which only video may).
+    picture: bool,
+    /// The last packet was stuffed, so the PES ended there.
+    ended: bool,
+    /// Packets lost since this PID's last packet, whatever their PID.
+    hole: usize,
+    /// The open PES continued across a hole of `CC_CYCLE` or more.
+    spliced: bool,
     /// 4-bit continuity_counter of the last payload-bearing TS packet seen
     /// on this PID. A non-PUSI continuation whose CC is not `(prev + 1) & 0xf`
-    /// — or whose adaptation field flags a discontinuity — means one or more
-    /// TS packets for this PID were dropped; splicing the new payload onto the
+    /// means one or more TS packets for this PID were dropped; splicing the new payload onto the
     /// partial PES would inject corrupt bytes. The partial PES is dropped and
     /// the assembler resyncs on the next PUSI. `None` until the first packet.
     last_cc: Option<u8>,
@@ -90,8 +99,8 @@ struct PesAssembler {
     /// Stamped at PES start, emitted on the completed packet — provenance is
     /// carried, never reconstructed downstream.
     pes_source: Option<crate::pes::SourcePos>,
-    /// Sticky "a gap occurred on this PID" flag. Set by a CC gap, an explicit
-    /// discontinuity_indicator, or the concealment marker; consumed by the NEXT
+    /// Sticky "a gap occurred on this PID" flag. Set by a CC gap, a dropped
+    /// partial PES, or the concealment marker; consumed by the NEXT
     /// PES this assembler completes — the first whose data is entirely post-gap —
     /// then cleared. A gap detected on a PUSI sets it AFTER `start()` so it rides
     /// the new PES, not the one just flushed. Drives B1 drop-to-keyframe.
@@ -132,6 +141,10 @@ impl PesAssembler {
             head: Vec::new(),
             by_length: false,
             declared_len: 0,
+            picture: false,
+            ended: false,
+            hole: 0,
+            spliced: false,
             last_cc: None,
             last_pusi: false,
             last_payload: LastPayload::None,
@@ -170,6 +183,7 @@ impl PesAssembler {
         self.active = true;
         self.pes_source = source;
         self.declared_len = 0;
+        self.spliced = false;
         completed
     }
 
@@ -215,7 +229,21 @@ impl PesAssembler {
         self.active = false;
         self.header_remaining = 0;
         self.head.clear();
+        self.declared_len = 0;
+        self.spliced = false;
         self.pending_discontinuity = true;
+    }
+
+    // The open PES lost bytes: a picture short of its length, or unbounded with a hole
+    // before its end; or any PES joined across a hole to the wrong length.
+    fn cut_short(&self, hole: usize, gap: bool, ended: bool) -> bool {
+        self.active
+            && !self.buffer.is_empty()
+            && match self.declared_len {
+                0 => hole > 0 && gap && !ended,
+                n if self.spliced => self.buffer.len() != n,
+                n => self.picture && (gap || hole > 0) && self.buffer.len() < n,
+            }
     }
 
     // Take PUSI payload bytes into the PES header; once it and its PTS/DTS are complete, set
@@ -230,11 +258,13 @@ impl PesAssembler {
         if header_len == 0 {
             self.drop_partial();
         } else {
-            if self.by_length {
-                // PES_packet_length counts from the byte after it (offset 6).
-                let len = usize::from(u16::from_be_bytes([head[4], head[5]]));
-                self.declared_len = (len + 6).saturating_sub(header_len);
-            }
+            // PES_packet_length counts from the byte after it (offset 6).
+            let len = usize::from(u16::from_be_bytes([head[4], head[5]]));
+            self.picture = len == 0 || (0xE0..=0xEF).contains(&head[3]);
+            self.declared_len = match len {
+                0 => 0,
+                n => (n + 6).saturating_sub(header_len),
+            };
             self.pts = pts;
             self.dts = dts;
             if header_len < head.len() {
@@ -250,7 +280,7 @@ impl PesAssembler {
     // The open PES once it holds exactly the bytes it declares. It stays open without a
     // timestamp, so bytes past a wrong length still follow with the next one.
     fn take_complete(&mut self) -> Option<PesPacket> {
-        if self.declared_len == 0 || self.buffer.len() != self.declared_len {
+        if !self.by_length || self.declared_len == 0 || self.buffer.len() != self.declared_len {
             return None;
         }
         self.start(None, None, self.pes_source)
@@ -259,6 +289,10 @@ impl PesAssembler {
     /// Flush remaining data as a PES packet.
     fn flush(&mut self) -> Option<PesPacket> {
         self.head.clear();
+        if self.declared_len > 0 && self.cut_short(self.hole, false, true) {
+            self.drop_partial();
+            return None;
+        }
         if self.active && !self.buffer.is_empty() {
             self.active = false;
             let discontinuity = self.pending_discontinuity;
@@ -329,6 +363,8 @@ pub struct TsDemuxer {
     has_base: bool,
     /// Set once sync loss has been logged, so a damaged input warns only once.
     sync_lost_logged: bool,
+    /// Bytes stepped over without a sync byte since the last packet.
+    skipped: usize,
 }
 
 impl TsDemuxer {
@@ -362,6 +398,7 @@ impl TsDemuxer {
             feed_base: 0,
             has_base: false,
             sync_lost_logged: false,
+            skipped: 0,
         }
     }
 
@@ -443,7 +480,9 @@ impl TsDemuxer {
             if data[offset + 4] != SYNC_BYTE {
                 // No sync byte: a zero-filled gap or a byte slip. Packets lost in a slip
                 // surface as CC gaps on their PIDs.
-                offset = self.resync(data, offset);
+                let next = self.resync(data, offset);
+                self.skipped += next - offset;
+                offset = next;
                 continue;
             }
             let packet = &data[offset..offset + BD_SOURCE_PACKET_BYTES];
@@ -519,7 +558,15 @@ impl TsDemuxer {
     ) {
         // Sync byte check skips malformed packets.
         if packet[4] != SYNC_BYTE {
+            self.skipped += BD_SOURCE_PACKET_BYTES;
             return;
+        }
+        // The stretch without sync is a hole in every PID already seen.
+        if self.skipped > 0 {
+            let lost = std::mem::take(&mut self.skipped).div_ceil(BD_SOURCE_PACKET_BYTES);
+            for a in self.assemblers.iter_mut().filter(|a| a.last_cc.is_some()) {
+                a.hole = a.hole.saturating_add(lost);
+            }
         }
         let ts = &packet[4..]; // 188-byte standard TS packet
 
@@ -591,16 +638,21 @@ impl TsDemuxer {
         // dropped packets. On a discontinuous non-PUSI continuation the partial PES has
         // a hole, so splicing would corrupt the ES — drop it and resync on the next PUSI.
         let cc = ts[3] & 0x0f;
-        // adaptation == 0x02 (AF only) already returned above, so only 0x03
-        // (AF + payload) can carry an adaptation field here.
-        let discontinuity_flag = adaptation == 0x03 && ts[4] > 0 && (ts[5] & 0x80) != 0;
         // A duplicate repeats the previous packet (same CC and payload; the adaptation field,
         // e.g. PCR, may differ): nothing new. A same-CC packet with other data is a gap.
-        let same_cc = asm.last_cc == Some(cc) && !discontinuity_flag;
+        let same_cc = asm.last_cc == Some(cc);
         if same_cc && asm.last_pusi == pusi && asm.last_payload.matches(feed, payload) {
             return;
         }
-        let cc_gap = same_cc || cc_is_gap(asm.last_cc, cc);
+        // Stuffing with no optional field means the PES had no more bytes to send.
+        let stuffed = adaptation == 0x03 && (ts[4] == 0 || (ts[4] > 1 && ts[5] & 0x1F == 0));
+        let ended = std::mem::replace(&mut asm.ended, stuffed);
+        let hole = std::mem::take(&mut asm.hole);
+        // A hole of a whole counter cycle can hide in step.
+        let in_step = hole >= CC_CYCLE && asm.picture && (pusi || asm.declared_len == 0);
+        // A gap means packets for this PID were lost. Sticky flag rides to the first
+        // post-gap PES so the codec consumer drops forward to the next keyframe (B1).
+        let gap = same_cc || cc_is_gap(asm.last_cc, cc) || in_step;
         asm.last_cc = Some(cc);
         asm.last_pusi = pusi;
         asm.last_payload = match at {
@@ -610,19 +662,25 @@ impl TsDemuxer {
             },
             None => LastPayload::owned(payload),
         };
-        // A gap means packets for this PID were lost. Sticky flag rides to the first
-        // post-gap PES so the codec consumer drops forward to the next keyframe (B1).
-        let gap = discontinuity_flag || cc_gap;
 
         if pusi {
             // Flush the previous PES first — a gap on this PUSI packet belongs to the PES
             // starting now (as does a lost PES whose header never completed). Set
             // `pending_discontinuity` after start(), else it stamps the pre-gap frame.
             let lost_head = !asm.head.is_empty();
+            let short = hole > 0 && asm.active && asm.buffer.len() < asm.declared_len;
+            if asm.cut_short(hole, gap, ended) {
+                tracing::trace!(
+                    target: "mux",
+                    pid = asm.pid,
+                    "PES lost its tail; dropping it",
+                );
+                asm.drop_partial();
+            }
             if let Some(prev) = asm.start(None, None, source) {
                 completed.push(prev);
             }
-            if gap || lost_head {
+            if gap || lost_head || short {
                 asm.pending_discontinuity = true;
             }
             asm.head.clear();
@@ -643,6 +701,9 @@ impl TsDemuxer {
                     asm.drop_partial();
                     return;
                 }
+            }
+            if hole >= CC_CYCLE && asm.active {
+                asm.spliced = true;
             }
             if !asm.head.is_empty() {
                 // The PES header is still arriving.
