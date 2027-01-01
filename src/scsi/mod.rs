@@ -995,9 +995,8 @@ pub(crate) fn sanitize_alignment_mask(raw: u32) -> usize {
     (smeared as usize).min(MAX_ALIGNMENT_MASK)
 }
 
-/// Conservative fallback when the adapter MaximumTransferLength query
-/// fails — 64 KiB is universally safe for SPTD on any Windows storage
-/// stack. Also the floor for a reported length; the adapter's page limit may go below it.
+/// The SPTD transfer limit for an adapter that reports none: 64 KiB is safe on any Windows
+/// storage stack. A limit the adapter does report is kept, even a lower one.
 #[cfg(any(target_os = "windows", test))]
 pub(crate) const WINDOWS_MIN_TRANSFER_BYTES: usize = 64 * 1024;
 
@@ -1006,7 +1005,10 @@ pub(crate) const WINDOWS_MIN_TRANSFER_BYTES: usize = 64 * 1024;
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn transfer_limit(max_length: u32, max_pages: u32) -> usize {
     const PAGE: usize = 4096;
-    let by_length = (max_length as usize).max(WINDOWS_MIN_TRANSFER_BYTES);
+    let by_length = match max_length {
+        0 => WINDOWS_MIN_TRANSFER_BYTES,
+        n => n as usize,
+    };
     match max_pages {
         0 => by_length,
         n => by_length.min((n as usize - 1).max(1).saturating_mul(PAGE)),
