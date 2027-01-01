@@ -129,20 +129,21 @@ pub(super) fn fid_len(name: &str, is_parent: bool) -> usize {
 
 /// Total FID bytes a directory's data extent must hold.
 fn dir_bytes(dirs: &[DirNode], files: &[FileNode]) -> usize {
-    let mut n = fid_len("", true);
-    for d in dirs {
-        n += fid_len(&d.name, false);
-    }
-    for f in files {
-        n += fid_len(&f.name, false);
-    }
-    n
+    let names = (dirs.iter().map(|d| &d.name)).chain(files.iter().map(|f| &f.name));
+    fid_len("", true) + names.map(|n| fid_len(n, false)).sum::<usize>()
+}
+
+// `dir` and every directory below it, each ahead of its own subdirectories.
+fn every_dir(dir: &DirNode) -> Vec<&DirNode> {
+    let mut all = vec![dir];
+    all.extend(dir.dirs.iter().flat_map(every_dir));
+    all
 }
 
 // Sectors of every directory's entry list: the reader refuses a tree past its own limit.
 fn dir_sectors(dir: &DirNode) -> u64 {
-    let own = dir_bytes(&dir.dirs, &dir.files).div_ceil(SECTOR) as u64;
-    own + dir.dirs.iter().map(dir_sectors).sum::<u64>()
+    let own = |d: &&DirNode| dir_bytes(&d.dirs, &d.files).div_ceil(SECTOR) as u64;
+    every_dir(dir).iter().map(own).sum()
 }
 
 // Metadata is materialized up front and held for the image's life, so bound its
@@ -782,38 +783,21 @@ fn place_generic(dir: &mut DirNode, cursor: &mut u32) -> Result<()> {
 }
 
 fn count_nodes(dir: &DirNode, dirs: &mut u32, files: &mut u32) {
-    *dirs += 1;
-    *files += dir.files.len() as u32;
-    for sub in &dir.dirs {
-        count_nodes(sub, dirs, files);
+    for d in every_dir(dir) {
+        *dirs += 1;
+        *files += d.files.len() as u32;
     }
-}
-
-/// Blocks for the File Entries and FID lists below `dir`; the FSD and
-/// Terminating Descriptor are added by `metadata_block_count`.
-fn metadata_blocks(dir: &DirNode) -> u64 {
-    let mut n = 1 + dir.files.len() as u64;
-    n += dir_bytes(&dir.dirs, &dir.files).div_ceil(SECTOR) as u64;
-    for sub in &dir.dirs {
-        n += metadata_blocks(sub);
-    }
-    n
 }
 
 // Reject a Blu-ray 3D tree: a real 3D disc's `.ssif` ALIASES the same sectors as its
 // base/dependent `.m2ts`, which this planner cannot express (it would allocate disjoint
 // copies).
 fn reject_ssif(root: &DirNode) -> Result<()> {
-    let Some(bdmv) = child_dir(root, "BDMV") else {
-        return Ok(());
-    };
-    let Some(stream) = child_dir(bdmv, "STREAM") else {
-        return Ok(());
-    };
-    if child_dir(stream, "SSIF").is_some() {
-        return Err(Error::DirImageSsifUnsupported);
+    let stream = child_dir(root, "BDMV").and_then(|bdmv| child_dir(bdmv, "STREAM"));
+    match stream.and_then(|stream| child_dir(stream, "SSIF")) {
+        Some(_) => Err(Error::DirImageSsifUnsupported),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 // Plan an image over `root`. `total_sectors` feeds the oversize gate that decides what `-t 1`
@@ -845,11 +829,11 @@ pub(super) fn plan(root: &Path) -> Result<Layout> {
     let mut cursor =
         u32::try_from(data_start_abs - part_start as u64).map_err(|_| Error::DirImageTooLarge)?;
 
-    if let Some(idx) = tree
+    let video_ts = tree
         .dirs
         .iter()
-        .position(|d| d.name.eq_ignore_ascii_case("VIDEO_TS"))
-    {
+        .position(|d| d.name.eq_ignore_ascii_case("VIDEO_TS"));
+    if let Some(idx) = video_ts {
         cursor = place_video_ts(&mut tree.dirs[idx], cursor)?;
         // `place_video_ts` places only the FILES directly inside VIDEO_TS (the ones
         // with IFO-relative constraints); subdirectories still need placing, or
@@ -857,16 +841,14 @@ pub(super) fn plan(root: &Path) -> Result<Layout> {
         for sub in tree.dirs[idx].dirs.iter_mut() {
             place_generic(sub, &mut cursor)?;
         }
-        for f in &mut tree.files {
-            cursor = place_file(f, cursor)?;
+    }
+    for f in &mut tree.files {
+        cursor = place_file(f, cursor)?;
+    }
+    for (i, sub) in tree.dirs.iter_mut().enumerate() {
+        if Some(i) != video_ts {
+            place_generic(sub, &mut cursor)?;
         }
-        for (i, sub) in tree.dirs.iter_mut().enumerate() {
-            if i != idx {
-                place_generic(sub, &mut cursor)?;
-            }
-        }
-    } else {
-        place_generic(&mut tree, &mut cursor)?;
     }
 
     let mut dir_count = 0;
@@ -924,27 +906,23 @@ pub(super) fn plan(root: &Path) -> Result<Layout> {
 /// Total bytes of file data the plan covers: the folder's size, behind `DirImage::data_bytes`.
 /// The capacity the scan sees is `Layout::total_sectors`.
 pub(super) fn total_data_bytes(dir: &DirNode) -> u64 {
-    let mut n: u64 = dir.files.iter().map(|f| f.size).sum();
-    for sub in &dir.dirs {
-        n += total_data_bytes(sub);
-    }
-    n
+    let files = every_dir(dir).into_iter().flat_map(|d| &d.files);
+    files.map(|f| f.size).sum()
 }
 
 /// Every file in the tree, depth-first, paired with its extents. The read path
 /// turns this into a sorted LBA → (file, offset) map.
 pub(super) fn flatten<'a>(dir: &'a DirNode, out: &mut Vec<&'a FileNode>) {
-    for f in &dir.files {
-        out.push(f);
-    }
-    for sub in &dir.dirs {
-        flatten(sub, out);
-    }
+    out.extend(every_dir(dir).into_iter().flat_map(|d| &d.files));
 }
 
-/// Metadata footprint in blocks; `plan` bounds it against `MAX_META_BYTES`.
+/// Metadata footprint in blocks, which `plan` bounds against `MAX_META_BYTES`: the FSD and its
+/// Terminating Descriptor, and each directory's File Entries and FID list.
 pub(super) fn metadata_block_count(root: &DirNode) -> u64 {
-    2 + metadata_blocks(root)
+    let entries = every_dir(root)
+        .into_iter()
+        .map(|d| 1 + d.files.len() as u64);
+    2 + entries.sum::<u64>() + dir_sectors(root)
 }
 
 #[cfg(test)]

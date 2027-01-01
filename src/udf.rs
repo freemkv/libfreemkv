@@ -36,7 +36,7 @@ use mount::{MetadataMirror, decode_metadata_file_extents, mount, open_volume};
 use mount::{metadata_file_location, metadata_partition_map};
 pub(crate) use names::{parse_dstring, parse_udf_name};
 pub(crate) use ranges::merge_ranges;
-pub(crate) use rename::{NamePlan, NameRule, SectorBytePatch};
+pub(crate) use rename::{NamePlan, NameRule, SectorBytePatch, tag_checksum};
 
 /// ECMA-167 descriptor CRC, shared by UDF authoring and same-length name edits.
 pub(crate) fn descriptor_crc16(data: &[u8]) -> u16 {

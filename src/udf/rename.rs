@@ -96,7 +96,7 @@ fn encoded_like(old: &[u8], replacement: &str, lba: u32) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn tag_checksum(tag: &[u8]) -> u8 {
+pub(crate) fn tag_checksum(tag: &[u8]) -> u8 {
     tag[..16]
         .iter()
         .enumerate()
