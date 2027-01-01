@@ -23,6 +23,10 @@ pub(crate) const MAX_AU_BUFFER: usize = 8 * 1024 * 1024;
 // `MAX_AU_BUFFER` mark-prune and could grow unbounded otherwise.
 const MAX_MARKS: usize = 64 * 1024;
 
+// Access units one push may return. Real pictures are far larger than the 1 KiB this allows for
+// in the largest PES.
+const MAX_AUS_PER_PUSH: usize = 65_536;
+
 /// One AU-complete unit drained from the buffer: its elementary-stream bytes plus
 /// the timing/source/discontinuity of the fragment that opened the AU.
 pub(crate) struct AssembledAu {
@@ -161,8 +165,9 @@ pub(crate) struct AuAssembler {
     /// fragment started inside the AU before it. Sticky, because the bytes a mark would name
     /// may be gone.
     pending_gap: bool,
-    /// Times the size cap discarded bytes or cut an AU short.
-    over_cap_events: u64,
+    /// Times data was given up: discarded or cut at a limit, or without an access unit start at
+    /// the end.
+    lost: u64,
     /// Incremental boundary-scan cursor: the offset into `buf` up to which the
     /// current AU has already been searched for its end without finding one. Each
     /// `push` resumes the boundary search from here instead of rescanning the
@@ -204,46 +209,30 @@ impl AuAssembler {
             Codec::Vc1 => Mode::Vc1,              // frame + preceding seq/entry headers
             _ => Mode::Passthrough,
         };
-        Self {
-            mode,
-            // Passthrough never writes `buf` (one fragment → one unit); only the
-            // reassembling modes need reserve. Avoids ~256 KiB per audio/subtitle
-            // stream (and every TS/BD stream, which never feeds the assembler).
-            buf: match mode {
-                Mode::Passthrough => Vec::new(),
-                _ => Vec::with_capacity(256 * 1024),
-            },
-            base: 0,
-            head: 0,
-            marks: VecDeque::new(),
-            sources: VecDeque::new(),
-            disc_marks: VecDeque::new(),
-            pending_gap: false,
-            over_cap_events: 0,
-            scan_pos: 0,
-            seen_unit: false,
-            opener_pos: 0,
-            #[cfg(test)]
-            copy_path_hits: 0,
-            #[cfg(test)]
-            moved: 0,
-            #[cfg(test)]
-            gap_scanned: 0,
-        }
+        // Passthrough never writes `buf`, so only the reassembling modes reserve any.
+        let capacity = match mode {
+            Mode::Passthrough => 0,
+            _ => 256 * 1024,
+        };
+        Self::with_mode(mode, capacity)
     }
 
     // An assembler that reassembles MPEG-2 access units, owned directly by the MPEG-2 parser.
     pub(crate) fn mpeg2() -> Self {
+        Self::with_mode(Mode::Mpeg2, 128 * 1024)
+    }
+
+    fn with_mode(mode: Mode, capacity: usize) -> Self {
         Self {
-            mode: Mode::Mpeg2,
-            buf: Vec::with_capacity(128 * 1024),
+            mode,
+            buf: Vec::with_capacity(capacity),
             base: 0,
             head: 0,
             marks: VecDeque::new(),
             sources: VecDeque::new(),
             disc_marks: VecDeque::new(),
             pending_gap: false,
-            over_cap_events: 0,
+            lost: 0,
             scan_pos: 0,
             seen_unit: false,
             opener_pos: 0,
@@ -346,6 +335,18 @@ impl AuAssembler {
         // Size of the last AU emitted, which `compact` shrinks the buffer toward.
         let mut last = 0usize;
         loop {
+            if out.len() >= MAX_AUS_PER_PUSH && self.head < self.buf.len() {
+                let bytes = self.buf.len() - self.head;
+                self.head += bytes;
+                self.base += bytes as u64;
+                self.reset_scan();
+                self.discard_gap_before(self.base);
+                self.note_over_cap(
+                    bytes,
+                    "too many access units in one packet; the rest was discarded",
+                );
+                break;
+            }
             // Locate the AU start code that opens the buffered run (resumes from
             // opener_pos so an unsynced junk run is scanned once, not per push).
             let Some(a0) = self.au_opener_resumable() else {
@@ -363,6 +364,7 @@ impl AuAssembler {
                 } else if force && self.buf[self.head..].iter().any(|&b| b != 0) {
                     // Zeros alone are stuffing.
                     tracing::warn!(target: "mux", bytes = len, "the stream ended without an access unit start; its bytes were discarded");
+                    self.lost += 1;
                     self.head += len;
                     self.base += len as u64;
                     self.reset_scan();
@@ -474,13 +476,18 @@ impl AuAssembler {
         out
     }
 
+    /// Times this assembler discarded data or cut an access unit short.
+    pub(crate) fn lost_units(&self) -> u64 {
+        self.lost
+    }
+
     // The first over-cap event of a stream is a warning, the rest are debug.
     fn note_over_cap(&mut self, bytes: usize, what: &'static str) {
-        self.over_cap_events += 1;
-        if self.over_cap_events == 1 {
-            tracing::warn!(target: "mux", bytes, "access unit assembly passed its size cap: {what}");
+        self.lost += 1;
+        if self.lost == 1 {
+            tracing::warn!(target: "mux", bytes, "access unit assembly hit a limit: {what}");
         } else {
-            tracing::debug!(target: "mux", bytes, "access unit assembly passed its size cap: {what}");
+            tracing::debug!(target: "mux", bytes, "access unit assembly hit a limit: {what}");
         }
     }
 

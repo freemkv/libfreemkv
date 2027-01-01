@@ -656,15 +656,16 @@ impl PesSource for PipelinedPesStream {
     }
 
     fn errors(&self) -> u64 {
-        // Read errors skipped, blanked units, B1 gate drops, what the parsers lost to damage,
-        // a program stream's lost packets and video it could not carry, and HD DVD video moves.
+        // Read errors, blanked units, B1 gate drops, what the parsers and the access-unit assembler
+        // lost, a program stream's lost packets and uncarried video, and HD DVD video moves.
         let dropped: u64 = self.resync.iter().map(|g| g.dropped_total()).sum();
         let parsed: u64 = self.parsers.iter().map(|(_, p)| p.lost_units()).sum();
+        let assembled: u64 = self.au_asm.iter().map(|a| a.lost_units()).sum();
         let skips = self.read_loss.as_ref().map_or(0, |l| l.skips());
         let left_out = u64::from(self.video_left_out) + self.video_moves;
         let packets =
             (self.demux_loss.as_ref()).map_or(0, |l| l.load(std::sync::atomic::Ordering::Relaxed));
-        skips + self.blanked.units() + dropped + parsed + left_out + packets
+        skips + self.blanked.units() + dropped + parsed + assembled + left_out + packets
     }
 
     fn lost_bytes(&self) -> u64 {
