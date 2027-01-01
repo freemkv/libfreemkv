@@ -86,9 +86,9 @@ pub enum MkvTrackKind {
 impl MkvTrackKind {
     fn from_track_type(t: u64) -> Self {
         match t {
-            1 => Self::Video,
-            2 => Self::Audio,
-            17 => Self::Subtitle,
+            ebml::TRACK_TYPE_VIDEO => Self::Video,
+            ebml::TRACK_TYPE_AUDIO => Self::Audio,
+            ebml::TRACK_TYPE_SUBTITLE => Self::Subtitle,
             n => Self::Other(n),
         }
     }
@@ -358,7 +358,7 @@ struct ReadState {
     /// is the only permitted translation between the two spaces.
     tracks: TrackTable,
     /// Frames decoded from a LACED Block that have not been handed out yet. One
-    /// Block can carry many frames (RFC 9559 §10.3) while `Stream::read` yields
+    /// Block can carry many frames (RFC 9559 §10.3) while `PesSource::read` yields
     /// one at a time, so the surplus waits here.
     pending: std::collections::VecDeque<crate::pes::PesFrame>,
     /// Units dropped on read-back: `BlockAdditions` of a track with a known codec (a 3D rip's
@@ -907,7 +907,7 @@ impl MkvStream {
         let excluded = super::ps::UnstoredExtensions::new(title, "Matroska");
         let mut unmapped = false;
         let declared = |s: &Stream| {
-            let pid = pid_of(s);
+            let pid = super::m2ts::stream_pid(s);
             title
                 .selection_evidence
                 .declared
@@ -936,8 +936,8 @@ impl MkvStream {
             // Only first video and first audio are default
             if track.is_default {
                 match track.track_type {
-                    1 if !has_default_video => has_default_video = true,
-                    2 if !has_default_audio => has_default_audio = true,
+                    ebml::TRACK_TYPE_VIDEO if !has_default_video => has_default_video = true,
+                    ebml::TRACK_TYPE_AUDIO if !has_default_audio => has_default_audio = true,
                     _ => track.is_default = false,
                 }
             }
@@ -966,7 +966,7 @@ impl MkvStream {
             .and_then(|pref| {
                 let first = |matches: &dyn Fn(&str) -> bool| {
                     tracks.iter().enumerate().position(|(i, t)| {
-                        t.track_type == 2
+                        t.track_type == ebml::TRACK_TYPE_AUDIO
                             && track_primary_normal[i]
                             && matches(&canonical_audio_lang(&t.language))
                     })
@@ -990,17 +990,16 @@ impl MkvStream {
         if chosen_audio.is_none()
             && let Some(cur) = tracks
                 .iter()
-                .position(|t| t.track_type == 2 && t.is_default)
+                .position(|t| t.track_type == ebml::TRACK_TYPE_AUDIO && t.is_default)
             && !track_primary_normal[cur]
         {
-            chosen_audio = tracks
-                .iter()
-                .enumerate()
-                .position(|(i, t)| t.track_type == 2 && track_primary_normal[i]);
+            chosen_audio = tracks.iter().enumerate().position(|(i, t)| {
+                t.track_type == ebml::TRACK_TYPE_AUDIO && track_primary_normal[i]
+            });
         }
         if let Some(chosen) = chosen_audio {
             for (i, t) in tracks.iter_mut().enumerate() {
-                if t.track_type == 2 {
+                if t.track_type == ebml::TRACK_TYPE_AUDIO {
                     t.is_default = i == chosen;
                 }
             }
@@ -1035,7 +1034,9 @@ impl MkvStream {
         // Defer muxer construction until the first coded picture arrives, so the
         // primary video track's FieldOrder is set from the parser's MEASURED value
         // before the header is written — never a guess.
-        let video_track = tracks.iter().position(|t| t.track_type == 1);
+        let video_track = tracks
+            .iter()
+            .position(|t| t.track_type == ebml::TRACK_TYPE_VIDEO);
 
         Ok(Self {
             disc_title: title.clone(),
@@ -2258,7 +2259,7 @@ fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Result<MkvHea
     }
     assign_free_pids(&mut streams);
     for (d, s) in declared.iter_mut().zip(&streams) {
-        d.pid = pid_of(s);
+        d.pid = super::m2ts::stream_pid(s);
     }
 
     // Clamp the (untrusted) scale to a positive i64 for the tick→ns multiply on
@@ -2441,15 +2442,6 @@ fn ts_pid_for_track(tnum: u16) -> io::Result<u16> {
     } else {
         pid as u16
     })
-}
-
-fn pid_of(s: &crate::disc::Stream) -> u16 {
-    use crate::disc::Stream;
-    match s {
-        Stream::Video(v) => v.pid,
-        Stream::Audio(a) => a.pid,
-        Stream::Subtitle(t) => t.pid,
-    }
 }
 
 // Give every stream without a PID the lowest free one of the audio/subtitle range.
@@ -3193,14 +3185,14 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
         Codec::Unknown(0)
     };
     let res = video.resolution();
-    let pixels = if ttype == 1 {
+    let pixels = if ttype == ebml::TRACK_TYPE_VIDEO {
         video.off_bucket_size(res)
     } else {
         None
     };
     let field_order = video
         .field_order
-        .filter(|_| ttype == 1 && res.is_interlaced());
+        .filter(|_| ttype == ebml::TRACK_TYPE_VIDEO && res.is_interlaced());
     let chs = AudioChannels::from_count(ch);
     // The standard rate within 0.1% of SamplingFrequency; any other rate is Unknown, never a
     // neighbouring bucket.
@@ -3220,7 +3212,9 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
     // can't wrap u16 (a 13-bit PID tops out at 0x1FFF). Only carried track types need one:
     // a dropped type never fails the file.
     let ts_pid = match ttype {
-        1 | 2 | 17 => ts_pid_for_track(tnum)?,
+        ebml::TRACK_TYPE_VIDEO | ebml::TRACK_TYPE_AUDIO | ebml::TRACK_TYPE_SUBTITLE => {
+            ts_pid_for_track(tnum)?
+        }
         _ => 0,
     };
 
@@ -3232,7 +3226,7 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
     };
     let cicp = video.cicp();
     let stream = match ttype {
-        1 => {
+        ebml::TRACK_TYPE_VIDEO => {
             if video.pixel_height == 0 {
                 tracing::warn!(
                     target: "mux",
@@ -3270,7 +3264,7 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
                 measured_cicp: cicp,
             }))
         }
-        2 => Some(crate::disc::Stream::Audio(AudioStream {
+        ebml::TRACK_TYPE_AUDIO => Some(crate::disc::Stream::Audio(AudioStream {
             pid: ts_pid,
             codec,
             channels: chs,
@@ -3280,7 +3274,7 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
             purpose: crate::disc::LabelPurpose::Normal,
             label: name.into(),
         })),
-        17 => Some(crate::disc::Stream::Subtitle(SubtitleStream {
+        ebml::TRACK_TYPE_SUBTITLE => Some(crate::disc::Stream::Subtitle(SubtitleStream {
             pid: ts_pid,
             codec,
             language: lang.as_str().into(),
@@ -3406,8 +3400,8 @@ const LACING_FIXED: u8 = 0b10;
 const LACING_EBML: u8 = 0b11;
 
 // Read one unsigned EBML VINT (RFC 8794 §4.4) from `d`'s head, returning
-// `(value, octet width)`. `None` on truncation or width > 8 octets. Unlike
-// `block_vint` (4-octet track-number decoder), lacing needs the full 1..=8.
+// `(value, octet width)`. `None` on truncation or width > 8 octets. Lacing sizes and
+// `block_vint`'s track numbers both use it.
 fn lace_vint(d: &[u8]) -> Option<(u64, usize)> {
     let first = *d.first()?;
     if first == 0 {
