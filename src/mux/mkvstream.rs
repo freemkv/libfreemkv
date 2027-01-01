@@ -577,13 +577,11 @@ impl ReadState {
     }
 }
 
-// Safety cap on frames buffered before the first video frame triggers muxer
-// construction (backstop for a pathological audio-only-prefix stream); past
-// it we build with no measured field order (logged) rather than buffer forever.
-const MAX_PENDING_FRAMES: usize = 4096;
-// Companion byte cap: frame count alone doesn't bound memory (a UHD frame is
-// hundreds of KB, so 4096 of them exceeds a gigabyte). Far above any real
-// audio-only prefix, and finite.
+// Most frames buffered before the first video frame builds the muxer: over 20 s of a UHD
+// title's sound (TrueHD is 1200 frames a second). Past it the build is logged, with no
+// measured field order.
+const MAX_PENDING_FRAMES: usize = 65_536;
+// Companion byte cap: a frame count alone does not bound memory.
 const MAX_PENDING_BYTES: usize = 64 << 20;
 // open() read-ahead cap while inferring PCM depths (plus at most one block).
 const PCM_PROBE_BYTES: usize = 64 << 20;
@@ -2555,7 +2553,7 @@ fn parse_chapters(body: &[u8]) -> io::Result<Vec<Chapter>> {
 /// Largest valid 13-bit MPEG-TS PID.
 const MAX_TS_PID: u32 = 0x1FFF;
 
-// Most TrackEntry elements accepted from one (untrusted) Tracks element.
+// Most TrackEntry elements accepted from one (untrusted) file, all its Tracks elements together.
 const MAX_TRACK_ENTRIES: usize = 512;
 
 // TrackEntry LanguageBCP47 (RFC 9559 5.1.4.1.21); when present, Language is ignored.
