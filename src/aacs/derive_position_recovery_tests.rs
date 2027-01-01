@@ -1086,3 +1086,16 @@ fn resolve_candidate_walks_a_device_key_down_to_the_unit_keys() {
     assert!(r.vuk == Some(Vuk(vuk)));
     assert_eq!(r.unit_keys, [(1, decrypt_unit_key(&vuk, &[0xAB; 16]))]);
 }
+
+// The key-schedule counter is thread-local: it sees only work done on the calling thread.
+#[test]
+fn a_small_mkb_is_searched_on_the_calling_thread() {
+    let (_dkey, _mk, _pk, _cv, mk_dv) = four_level_parts();
+    let slots: Vec<(u8, u32)> = (0..8u32)
+        .map(|i| (U_MASK_SHIFT, 0x0000_1100u32 + (i << 8)))
+        .collect();
+    let mkb = build_mkb(&slots, &[0u8; 8 * 16], &mk_dv);
+    KEY_EXPANSIONS.with(|c| c.set(0));
+    assert!(recover_dk_position(&mkb, &[0xFF; 16]).is_none());
+    assert!(KEY_EXPANSIONS.with(|c| c.get()) >= 8);
+}

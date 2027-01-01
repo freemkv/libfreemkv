@@ -57,9 +57,11 @@ fn rejects_title_count_over_the_cap() {
 }
 
 #[test]
-fn rejects_zero_titles() {
+fn zero_titles_need_a_first_play_or_top_menu() {
     let d = build(hdmv_obj(0), bdj_obj(), &[]);
-    assert!(parse(&d).is_none(), "num_titles == 0 must be rejected");
+    assert!(parse(&d).expect("parses").titles.is_empty());
+    let d = build(hdmv_obj(0xFFFF), hdmv_obj(0xFFFF), &[]);
+    assert!(parse(&d).is_none());
 }
 
 #[test]

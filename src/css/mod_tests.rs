@@ -1568,3 +1568,30 @@ fn extents_before_keeps_the_last_sectors_in_file_order() {
     assert!(before(0, 30).is_empty());
     assert!(before(300, 30).is_empty());
 }
+
+// The key changes behind a crib false positive, too close to the buffer's end for a periodic
+// retry.
+#[test]
+fn a_key_change_at_the_end_of_a_buffer_is_picked_up() {
+    let new_key = [0x11, 0x22, 0x33, 0x44, 0x55];
+    let seed = [0x00, 0xFF, 0x80, 0x7F, 0x01];
+    let real = crackable_sector(&new_key, &seed, 5);
+    let mut real_plain = real.clone();
+    lfsr::descramble_sector(&new_key, &mut real_plain);
+    let (last, last_plain) = checkable_sectors(&new_key, 1, 3);
+
+    let mut buf = false_positive_scrambled_pack().to_vec();
+    for _ in 0..3 {
+        buf.extend_from_slice(&real);
+    }
+    buf.extend_from_slice(&last);
+    let mut key = [0xAAu8; 5];
+    descramble_region(&mut buf, &mut key).unwrap();
+
+    assert_eq!(key, new_key);
+    let plain = [real_plain.repeat(3), last_plain].concat();
+    assert!(
+        buf[2048..] == plain,
+        "packs after the key change are garbled"
+    );
+}

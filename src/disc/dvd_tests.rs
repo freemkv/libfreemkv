@@ -3660,3 +3660,33 @@ fn a_dvd_title_size_saturates() {
     };
     assert_eq!(super::extents_bytes(&vec![e; (1 << 21) + 2]), u64::MAX);
 }
+
+// Title 3 is listed only by the BUP; First Play jumps to it.
+#[test]
+fn first_play_reaches_a_title_only_the_bup_lists() {
+    let mut disc = MemDisc::new();
+    let mut vmg = build_vmg(&[(1, 1, 1), (1, 2, 1), (1, 0, 0)]);
+    stamp_first_play_jumptt(&mut vmg, 3);
+    let mut bup = build_vmg(&[(1, 1, 1), (1, 2, 1), (1, 3, 1)]);
+    stamp_first_play_jumptt(&mut bup, 3);
+    let file = |name: &str, icb_lba, data_lba, contents| FileSpec {
+        name: name.into(),
+        icb_lba,
+        data_lba,
+        contents,
+    };
+    let vts = |start, last| build_vts(start, 0x00, &[], &[], &[(0, last)], false);
+    let udf = build_video_ts_fs(
+        &mut disc,
+        &[
+            file("VIDEO_TS.IFO", 60, 5000, vmg),
+            file("VIDEO_TS.BUP", 62, 5500, bup),
+            file("VTS_01_0.IFO", 64, 6000, vts(100, 9)),
+            file("VTS_02_0.IFO", 66, 7000, vts(200, 19)),
+            file("VTS_03_0.IFO", 68, 8000, vts(300, 29)),
+        ],
+    );
+    let (titles, nav_feature, _) = Disc::scan_dvd_titles(&mut disc, &udf, None).expect("scan");
+    assert_eq!(titles.len(), 3);
+    assert_eq!(nav_feature, Some(3));
+}
