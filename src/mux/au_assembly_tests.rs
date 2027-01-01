@@ -789,12 +789,12 @@ fn a_passthrough_assembler_reserves_no_buffer() {
 #[test]
 fn a_start_code_must_be_contiguous_to_open_an_au() {
     let marker = 0x09;
-    assert_eq!(find_start_code(&[0, 0xFF, 1, marker], 0, marker), None);
-    assert_eq!(find_start_code(&[0xFF, 0, 1, marker], 0, marker), None);
-    assert_eq!(find_start_code(&[0, 0, 2, marker], 0, marker), None);
-    assert_eq!(find_start_code(&[0, 0, 1, 0x10], 0, marker), None);
+    assert_eq!(find_marker(&[0, 0xFF, 1, marker], 0, &[marker]), None);
+    assert_eq!(find_marker(&[0xFF, 0, 1, marker], 0, &[marker]), None);
+    assert_eq!(find_marker(&[0, 0, 2, marker], 0, &[marker]), None);
+    assert_eq!(find_marker(&[0, 0, 1, 0x10], 0, &[marker]), None);
     assert_eq!(
-        find_start_code(&[7, 7, 7, 0, 0, 1, marker], 0, marker),
+        find_marker(&[7, 7, 7, 0, 0, 1, marker], 0, &[marker]),
         Some(3)
     );
 }

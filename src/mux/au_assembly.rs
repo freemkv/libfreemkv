@@ -9,6 +9,7 @@
 //! Self-framing codecs use [`Mode::Passthrough`] for a uniform code path.
 
 use crate::disc::Codec;
+use crate::mux::codec::startcode;
 use crate::pes::SourcePos;
 use std::collections::VecDeque;
 
@@ -48,11 +49,10 @@ impl SecondFieldMerge {
     // an SPS in the AU is taken first.
     fn field_of(&mut self, data: &[u8]) -> Option<(u32, bool)> {
         use crate::mux::codec::h264::{parse_slice_field_info, parse_sps_dts_info};
-        use crate::mux::codec::startcode::find_start_code;
-        let mut at = find_start_code(data, 0);
+        let mut at = startcode::find_start_code(data, 0);
         while let Some(p) = at {
             let start = p + 3;
-            let next = find_start_code(data, start);
+            let next = startcode::find_start_code(data, start);
             let nal = &data[start..next.unwrap_or(data.len())];
             match nal.first().map(|h| h & 0x1F) {
                 Some(7) => self.sps = parse_sps_dts_info(nal).or(self.sps.take()),
@@ -75,6 +75,7 @@ impl SecondFieldMerge {
             && held_field.is_some_and(|(f, b)| f == frame && b != bottom)
         {
             held.data.extend_from_slice(&au.data);
+            held.discontinuity |= au.discontinuity;
             *held_field = None;
             return Vec::new();
         }
@@ -128,17 +129,15 @@ enum Mode {
     Passthrough,
 }
 
-/// A timing/source mark taken at the absolute stream offset of a fragment that
-/// carried it, so it survives `buf.drain(..)`. Its source goes to the AU whose
-/// byte range contains `off`; its PTS/DTS to the first AU that commences within
-/// `[off, end)` (ISO/IEC 13818-1 §2.4.3.7), else to the AU containing `off`.
+/// A timing mark at the absolute stream offset of the fragment that carried it. Its PTS/DTS
+/// go to the first AU that commences within `[off, end)` (ISO/IEC 13818-1 §2.4.3.7), else to
+/// the AU containing `off`.
 struct Mark {
     off: u64,
     /// Absolute offset one past the fragment's last byte.
     end: u64,
     pts: Option<i64>,
     dts: Option<i64>,
-    source: Option<SourcePos>,
 }
 
 /// Reassembles PES fragments into AU-complete units. One per stream; stateful
@@ -147,19 +146,23 @@ pub(crate) struct AuAssembler {
     mode: Mode,
     /// Buffered elementary-stream bytes not yet emitted as a complete AU.
     buf: Vec<u8>,
-    /// Absolute stream offset of `buf[0]`, so marks (taken at absolute offsets)
-    /// survive `buf.drain(..)`.
+    /// Absolute stream offset of `buf[head]`, so marks (taken at absolute offsets)
+    /// survive the front of `buf` being reclaimed.
     base: u64,
-    /// Timing/source marks, in fragment order.
+    /// Bytes at the front of `buf` already emitted or trimmed; non-zero only inside `drain`.
+    head: usize,
+    /// Timing marks, in fragment order.
     marks: VecDeque<Mark>,
+    /// Source position of each fragment still buffered: `(off, end, source)`, absolute offsets.
+    sources: VecDeque<(u64, u64, SourcePos)>,
     /// Absolute offsets of fragments flagged with an upstream discontinuity.
     disc_marks: VecDeque<u64>,
-    /// A `MAX_AU_BUFFER` backstop discard happened and no AU has been emitted
-    /// since. Sticky rather than an offset mark, because the bytes it refers to
-    /// no longer exist: the discard is followed by a pre-sync trim that would
-    /// retire any mark placed at the new base, and the gap must outlive that.
-    /// Consumed by the next AU to emit. See `discard_gap_before`.
+    /// A gap precedes the next AU to emit: the backstop threw bytes away, or a flagged
+    /// fragment started inside the AU before it. Sticky, because the bytes a mark would name
+    /// may be gone.
     pending_gap: bool,
+    /// Times the size cap discarded bytes or cut an AU short.
+    over_cap_events: u64,
     /// Incremental boundary-scan cursor: the offset into `buf` up to which the
     /// current AU has already been searched for its end without finding one. Each
     /// `push` resumes the boundary search from here instead of rescanning the
@@ -208,9 +211,12 @@ impl AuAssembler {
                 _ => Vec::with_capacity(256 * 1024),
             },
             base: 0,
+            head: 0,
             marks: VecDeque::new(),
+            sources: VecDeque::new(),
             disc_marks: VecDeque::new(),
             pending_gap: false,
+            over_cap_events: 0,
             scan_pos: 0,
             seen_unit: false,
             opener_pos: 0,
@@ -227,9 +233,12 @@ impl AuAssembler {
             mode: Mode::Mpeg2,
             buf: Vec::with_capacity(128 * 1024),
             base: 0,
+            head: 0,
             marks: VecDeque::new(),
+            sources: VecDeque::new(),
             disc_marks: VecDeque::new(),
             pending_gap: false,
+            over_cap_events: 0,
             scan_pos: 0,
             seen_unit: false,
             opener_pos: 0,
@@ -283,18 +292,25 @@ impl AuAssembler {
             }];
         }
         let off = self.base + self.buf.len() as u64;
-        if pts.is_some() || dts.is_some() || source.is_some() {
+        if pts.is_some() || dts.is_some() {
             self.marks.push_back(Mark {
                 off,
                 end: off + data.len() as u64,
                 pts,
                 dts,
-                source,
             });
             // Backstop: zero-length/start-code-free fragments grow no bytes, so the
             // `buf`-size cap never prunes marks. Bound the deque directly instead.
             if self.marks.len() > MAX_MARKS {
                 self.marks.pop_front();
+            }
+        }
+        if let Some(s) = source
+            && !data.is_empty()
+        {
+            self.sources.push_back((off, off + data.len() as u64, s));
+            if self.sources.len() > MAX_MARKS {
+                self.sources.pop_front();
             }
         }
         if discontinuity {
@@ -320,6 +336,8 @@ impl AuAssembler {
             return Vec::new();
         }
         let mut out = Vec::new();
+        // Size of the last AU emitted, which `compact` shrinks the buffer toward.
+        let mut last = 0usize;
         loop {
             // Locate the AU start code that opens the buffered run (resumes from
             // opener_pos so an unsynced junk run is scanned once, not per push).
@@ -327,68 +345,89 @@ impl AuAssembler {
                 // No AU boundary buffered. Bound memory: drop all but a 3-byte
                 // tail (enough to catch a start-code prefix straddling the cut)
                 // once over the cap; otherwise wait for more data.
-                if self.buf.len() > MAX_AU_BUFFER {
-                    let drop = self.buf.len() - 3;
-                    self.buf.drain(..drop);
+                let len = self.buf.len() - self.head;
+                if len > MAX_AU_BUFFER {
+                    let drop = len - 3;
+                    self.head += drop;
                     self.base += drop as u64;
                     self.reset_scan();
                     self.discard_gap_before(self.base);
+                    self.note_over_cap(drop, "bytes without an access unit start were discarded");
                 }
                 break;
             };
-            if a0 > 0 {
+            if a0 > self.head {
                 // Leading bytes before the first AU boundary are a partial AU from
                 // before we synced (or junk) — discard them and any stale marks.
-                self.buf.drain(..a0);
-                self.base += a0 as u64;
+                let n = a0 - self.head;
+                self.head = a0;
+                self.base += n as u64;
                 self.reset_scan();
                 self.drop_marks_before(self.base);
                 continue;
             }
-            // The AU runs from here (buf[0]) to the NEXT AU boundary. The search
+            // The AU runs from here (buf[head]) to the NEXT AU boundary. The search
             // resumes from `scan_pos` (bytes already searched with no boundary),
             // so one AU spread across many fragments is scanned once, not per push.
+            let len = self.buf.len() - self.head;
+            let mut cut = false;
             let end = match self.au_boundary_resumable() {
                 Some(next) => next,
                 // No next boundary yet: on EOF (or over-cap backstop) the rest of
                 // the buffer is this AU; otherwise wait for more data.
                 None if force => self.buf.len(),
-                None if self.buf.len() > MAX_AU_BUFFER => self.buf.len(),
+                None if len > MAX_AU_BUFFER => {
+                    cut = true;
+                    self.buf.len()
+                }
                 None => break,
             };
-            if end == 0 {
+            if end == self.head {
                 break;
             }
-            let end_abs = self.base + end as u64;
+            let end_abs = self.base + (end - self.head) as u64;
 
             // Take the first Some of each field independently across marks in
-            // [base, end_abs): one fragment may carry source while another carries
-            // PTS, so reading only the front mark would drop a field.
-            let (mut pts, mut dts, mut source) = (None, None, None);
-            while self.marks.front().is_some_and(|m| m.off < end_abs) {
-                let m = self.marks.front_mut().unwrap();
-                source = source.or(m.source.take());
+            // [base, end_abs): one fragment may carry DTS where another carries PTS.
+            let (mut pts, mut dts) = (None, None);
+            while let Some(m) = self.marks.front() {
                 // A fragment opened inside this AU that runs past it times the next AU.
-                if m.off > self.base && m.end > end_abs {
+                if m.off >= end_abs || (m.off > self.base && m.end > end_abs) {
                     break;
                 }
-                let m = self.marks.pop_front().unwrap();
                 pts = pts.or(m.pts);
                 dts = dts.or(m.dts);
+                self.marks.pop_front();
             }
+            // The fragment holding the AU's first byte; several AUs may start in one fragment.
+            while self.sources.front().is_some_and(|s| s.1 <= self.base) {
+                self.sources.pop_front();
+            }
+            let source = self.sources.front().filter(|s| s.0 < end_abs).map(|s| s.2);
             // A backstop discard is a gap in its own right, independent of any
             // upstream signal: bytes were thrown away, so this AU does not
             // continue the last one emitted.
             let mut discontinuity = std::mem::take(&mut self.pending_gap);
-            if self.disc_marks.front().is_some_and(|&o| o < end_abs) {
-                discontinuity = true;
-            }
-            while self.disc_marks.front().is_some_and(|&o| o < end_abs) {
+            // A gap where the AU starts precedes it. A gap inside it cuts it (zeros there
+            // are only the next start code's stuffing), and the next AU follows the gap.
+            while let Some(o) = self.disc_marks.front().copied().filter(|&o| o < end_abs) {
                 self.disc_marks.pop_front();
+                if o <= self.base {
+                    discontinuity = true;
+                    continue;
+                }
+                self.pending_gap = true;
+                let from = self.head + (o - self.base) as usize;
+                discontinuity |= self.buf[from..end].iter().any(|&b| b != 0);
+            }
+            if cut {
+                self.pending_gap = true;
+                self.note_over_cap(len, "an unfinished access unit was emitted");
             }
 
             let data = self.take_front(end);
-            self.base += end as u64;
+            last = data.len();
+            self.base = end_abs;
             self.reset_scan();
             out.push(AssembledAu {
                 data,
@@ -398,32 +437,35 @@ impl AuAssembler {
                 discontinuity,
             });
         }
+        self.compact(last);
         out
     }
 
-    // Detach `buf[..end]` as the AU's own `Vec`, handing over the allocation rather than
-    // copying (falls back to a copy when `buf` is far larger than the AU).
+    // The first over-cap event of a stream is a warning, the rest are debug.
+    fn note_over_cap(&mut self, bytes: usize, what: &'static str) {
+        self.over_cap_events += 1;
+        if self.over_cap_events == 1 {
+            tracing::warn!(target: "mux", bytes, "access unit assembly passed its size cap: {what}");
+        } else {
+            tracing::debug!(target: "mux", bytes, "access unit assembly passed its size cap: {what}");
+        }
+    }
+
+    // Detach the AU ending at `end`: hand over the allocation when it is the buffer's front and
+    // about the AU's size, else copy it out and leave the rest in place for `compact`.
     fn take_front(&mut self, end: usize) -> Vec<u8> {
-        let cap = self.buf.capacity();
         let tail_len = self.buf.len() - end;
-        if cap > end.saturating_mul(2) {
+        if self.head > 0 || self.buf.capacity() > end.saturating_mul(2) {
             #[cfg(test)]
             {
                 self.copy_path_hits += 1;
             }
-            let data = self.buf[..end].to_vec();
-            #[cfg(test)]
-            {
-                self.moved += tail_len;
-            }
-            self.buf.drain(..end);
-            // Shrink toward this AU's actual need so `cap` drops under the `2*end`
-            // threshold and the next similarly-sized AU hands over instead of copying.
-            self.buf.shrink_to(end.max(tail_len));
+            let data = self.buf[self.head..end].to_vec();
+            self.head = end;
             return data;
         }
         // Replacement buffer: enough for the tail plus room to accumulate the next
-        // AU of about this size. NOT `cap`, which would re-pin the high-water mark.
+        // AU of about this size. NOT the old capacity, which would re-pin the high-water mark.
         let mut tail = Vec::with_capacity(end.max(tail_len));
         tail.extend_from_slice(&self.buf[end..]);
         let mut data = std::mem::replace(&mut self.buf, tail);
@@ -431,13 +473,31 @@ impl AuAssembler {
         data
     }
 
-    /// Reset the incremental boundary-scan cursor. Called whenever `buf[0]` moves
-    /// (an AU drained, or leading bytes discarded) so the next scan starts fresh
-    /// from the new AU opener.
+    // Drop the consumed front once per `drain`, so many small AUs in one fragment cost one move.
+    fn compact(&mut self, last_au: usize) {
+        if self.head == 0 {
+            return;
+        }
+        self.buf.drain(..self.head);
+        self.scan_pos -= self.head;
+        self.opener_pos -= self.head;
+        self.head = 0;
+        #[cfg(test)]
+        {
+            self.moved += self.buf.len();
+        }
+        // Shrink toward the last AU so the next one of its size is handed over, not copied.
+        if last_au > 0 {
+            self.buf.shrink_to(last_au.max(self.buf.len()));
+        }
+    }
+
+    /// Reset the incremental boundary-scan cursor. Called AFTER `head` moves (an AU
+    /// taken, or leading bytes discarded) so the next scan starts at the new AU opener.
     fn reset_scan(&mut self) {
-        self.scan_pos = 0;
+        self.scan_pos = self.head;
         self.seen_unit = false;
-        self.opener_pos = 0;
+        self.opener_pos = self.head;
     }
 
     /// Locate the first AU opener in `buf`, resuming the search from `opener_pos`
@@ -455,17 +515,17 @@ impl AuAssembler {
         }
     }
 
-    // Find the end of the AU that opens at `buf[0]`, resuming from `scan_pos`
+    // Find the end of the AU that opens at `buf[head]`, resuming from `scan_pos`
     // (and, for VC-1/MPEG-2, `seen_unit`) instead of rescanning the whole
     // buffer — O(total AU bytes) across all pushes, not O(bytes²/fragment).
     fn au_boundary_resumable(&mut self) -> Option<usize> {
         match self.mode {
             Mode::StartCode(marker) => {
                 // Resume from the furthest searched offset (never before 4, to skip the
-                // opening delimiter at buf[0]); find_start_code needs 4 bytes, so back
+                // opening delimiter at buf[head]); a start code needs 4 bytes, so back
                 // up 3 to catch a code straddling the previous buffer end.
-                let from = self.scan_pos.max(4);
-                match find_start_code(&self.buf, from, marker) {
+                let from = self.scan_pos.max(self.head + 4);
+                match find_marker(&self.buf, from, &[marker]) {
                     Some(e) => Some(e),
                     None => {
                         self.scan_pos = self.buf.len().saturating_sub(3).max(from);
@@ -483,28 +543,26 @@ impl AuAssembler {
     // carrying `seen_unit`; the AU ends at the next `frame`/`header` start
     // code once a frame is already seen. Advances both when no boundary found.
     fn scan_unit_boundary(&mut self, frame: u8, headers: &[u8]) -> Option<usize> {
-        let buf = &self.buf;
-        let mut i = self.scan_pos;
+        let mut at = self.scan_pos.max(self.head);
         let mut seen = self.seen_unit;
-        while i + 4 <= buf.len() {
-            if buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1 {
-                let c = buf[i + 3];
-                let is_frame = c == frame;
-                if (is_frame || headers.contains(&c)) && i > 0 && seen {
-                    // The AU ends at the next frame/header once a frame is seen.
-                    return Some(i);
-                }
-                if is_frame {
-                    seen = true;
-                }
-                i += 4;
-            } else {
-                i += 1;
+        while let Some(p) = startcode::find_start_code(&self.buf, at) {
+            let Some(&c) = self.buf.get(p + 3) else {
+                // The code byte is not in yet: look at this start code again.
+                self.scan_pos = p;
+                self.seen_unit = seen;
+                return None;
+            };
+            let is_frame = c == frame;
+            if seen && p > self.head && (is_frame || headers.contains(&c)) {
+                // The AU ends at the next frame/header once a frame is seen.
+                return Some(p);
             }
+            seen |= is_frame;
+            at = p + 4;
         }
-        // No boundary yet. Persist the scan state so the next append resumes here
-        // rather than rescanning from 0 (the i+=4 stride is preserved exactly).
-        self.scan_pos = i;
+        // No boundary yet. Persist the scan state so the next append resumes here,
+        // backed up 3 for a start code straddling the buffer end.
+        self.scan_pos = at.max(self.buf.len().saturating_sub(3));
         self.seen_unit = seen;
         None
     }
@@ -514,6 +572,9 @@ impl AuAssembler {
     fn drop_marks_before(&mut self, off: u64) {
         while self.marks.front().is_some_and(|m| m.end <= off) {
             self.marks.pop_front();
+        }
+        while self.sources.front().is_some_and(|s| s.1 <= off) {
+            self.sources.pop_front();
         }
         while self.disc_marks.front().is_some_and(|&o| o < off) {
             self.disc_marks.pop_front();
@@ -532,57 +593,23 @@ impl AuAssembler {
 /// `None` if no AU-opening start code is buffered yet.
 fn au_opener_from(mode: Mode, buf: &[u8], from: usize) -> Option<usize> {
     match mode {
-        Mode::StartCode(marker) => find_start_code(buf, from, marker),
+        Mode::StartCode(marker) => find_marker(buf, from, &[marker]),
         // Any of the three AU-opening BDU types opens a VC-1 access unit.
-        Mode::Vc1 => find_vc1_start(buf, from),
+        Mode::Vc1 => find_marker(buf, from, &[VC1_FRAME, VC1_ENTRY, VC1_SEQ]),
         // A sequence header, GOP header, or picture opens an MPEG-2 access unit.
-        Mode::Mpeg2 => find_mpeg2_start(buf, from),
+        Mode::Mpeg2 => find_marker(buf, from, &[MP2_PICTURE, MP2_SEQ, MP2_GOP]),
         Mode::Passthrough => None,
     }
 }
 
-/// Find the next `00 00 01 <marker>` start code at or after `from`.
-fn find_start_code(buf: &[u8], from: usize, marker: u8) -> Option<usize> {
-    let mut i = from;
-    while i + 4 <= buf.len() {
-        if buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1 && buf[i + 3] == marker {
-            return Some(i);
+/// The next `00 00 01 <code>` at or after `from` whose code byte is one of `codes`.
+fn find_marker(buf: &[u8], from: usize, codes: &[u8]) -> Option<usize> {
+    let mut at = from;
+    while let Some(p) = startcode::find_start_code(buf, at) {
+        if codes.contains(buf.get(p + 3)?) {
+            return Some(p);
         }
-        i += 1;
-    }
-    None
-}
-
-/// Find the next VC-1 AU-opening BDU start code (`00 00 01` followed by a
-/// sequence header, entry point, or frame) at or after `from`.
-fn find_vc1_start(buf: &[u8], from: usize) -> Option<usize> {
-    let mut i = from;
-    while i + 4 <= buf.len() {
-        if buf[i] == 0
-            && buf[i + 1] == 0
-            && buf[i + 2] == 1
-            && matches!(buf[i + 3], VC1_FRAME | VC1_ENTRY | VC1_SEQ)
-        {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Find the next MPEG-2 AU-opening start code (`00 00 01` followed by a picture,
-/// sequence header, or GOP header) at or after `from`.
-fn find_mpeg2_start(buf: &[u8], from: usize) -> Option<usize> {
-    let mut i = from;
-    while i + 4 <= buf.len() {
-        if buf[i] == 0
-            && buf[i + 1] == 0
-            && buf[i + 2] == 1
-            && matches!(buf[i + 3], MP2_PICTURE | MP2_SEQ | MP2_GOP)
-        {
-            return Some(i);
-        }
-        i += 1;
+        at = p + 3;
     }
     None
 }
