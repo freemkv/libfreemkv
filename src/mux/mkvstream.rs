@@ -4,6 +4,7 @@
 //! Write: PES frames in → MKV mux → Matroska container.
 
 use super::mkv::{MkvMuxer, MkvTrack};
+use super::mpg::{MAX_RUN, outlier_run};
 use super::{WriteSeek, ebml};
 use crate::disc::*;
 use std::borrow::Cow;
@@ -731,11 +732,63 @@ struct PendingMux {
     flush: Option<crate::io::FlushProgress>,
 }
 
+// 64 kbit/s: less than any real gap of the clock takes in the file.
+const MIN_TRACK_BYTES_PER_SEC: u64 = 8_000;
+
 impl PendingMux {
+    // Leave out a first run of sound that one missing or damaged timestamp put far ahead of all
+    // else. Only when its track goes on with the others and the bytes between hold no real gap.
+    fn drop_stray_run(&mut self, idr_pts: i64) {
+        use super::codec::ns_to_ticks;
+        let mut ends: Vec<(i64, usize)> = (self.buffered.iter())
+            .map(|(f, _)| (ns_to_ticks(f.pts), f.track))
+            .chain(std::iter::once((ns_to_ticks(idr_pts), usize::MAX)))
+            .collect();
+        ends.sort_unstable();
+        ends.truncate(MAX_RUN + 1);
+        let Some(n) = outlier_run(&ends) else {
+            return;
+        };
+        let ((last, track), (next, _)) = (ends[n - 1], ends[n]);
+        let sound = |t: &MkvTrack| t.track_type == ebml::TRACK_TYPE_AUDIO;
+        if !self.tracks.get(track).is_some_and(sound) {
+            return;
+        }
+        let is_stray = |f: &crate::pes::PesFrame| f.track == track && ns_to_ticks(f.pts) <= last;
+        let Some(at) = self.buffered.iter().rposition(|(f, _)| is_stray(f)) else {
+            return;
+        };
+        let on = (self.buffered[at + 1..].iter())
+            .find(|(f, _)| f.track == track && ns_to_ticks(f.pts) > last);
+        let (Some(stray), Some(on)) = (self.buffered[at].0.source, on.and_then(|(f, _)| f.source))
+        else {
+            return;
+        };
+        let gap_secs = ((next - last) / 90_000) as u64;
+        if on.byte < stray.byte || on.byte - stray.byte >= gap_secs * MIN_TRACK_BYTES_PER_SEC {
+            return;
+        }
+        let before = self.buffered.len();
+        self.buffered.retain(|(f, _)| !is_stray(f));
+        let frames = (before - self.buffered.len()) as u64;
+        tracing::warn!(
+            target: "mux",
+            track,
+            frames,
+            "MKV: sound with a missing or damaged first timestamp was left out"
+        );
+        if let Some(f) = &self.flush {
+            f.add_lost(frames);
+        }
+    }
+
     // Origin = earliest buffered frame of any selected track (and the IDR). Only for
     // Blu-ray, frames before the clip IN (`in_ns`) are outside the play item: they
     // are dropped (counted) and do not seed the origin.
     fn set_origin(&mut self, idr_pts: i64, in_ns: Option<i64>) {
+        if in_ns.is_none() {
+            self.drop_stray_run(idr_pts);
+        }
         let origin = self
             .buffered
             .iter()

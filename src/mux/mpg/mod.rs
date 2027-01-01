@@ -39,7 +39,7 @@ const HOLD_CAP_BYTES: usize = 64 * 1024 * 1024;
 /// 10 s: times this far from every other are judged alone.
 const FAR_TICKS: i64 = 900_000;
 /// Most units one damaged PES time is taken to cover.
-const MAX_RUN: usize = 16;
+pub(crate) const MAX_RUN: usize = 16;
 /// Arrival-domain bias: ticks are held as `tick − first tick + BIAS`, positive for any
 /// source that starts within ~13 h of its first frame, so the deriver never clamps.
 const BIAS: i64 = 1 << 32;
@@ -149,7 +149,7 @@ fn note_time(ends: &mut Vec<(i64, usize)>, at: (i64, usize), before: fn(i64, i64
 
 // How many of the outermost times `ends` are one output's run under 1 s long and over FAR_TICKS
 // from all others: the units one damaged PES time stamps.
-fn outlier_run(ends: &[(i64, usize)]) -> Option<usize> {
+pub(crate) fn outlier_run(ends: &[(i64, usize)]) -> Option<usize> {
     let gap = |w: &[(i64, usize)]| (w[1].0 - w[0].0).abs() > FAR_TICKS;
     let n = ends.windows(2).position(gap)? + 1;
     let (first, out) = ends[0];
