@@ -201,17 +201,36 @@ fn cached_jar(name: &str) -> Option<Jar> {
 ///
 /// "Top-level" means entries directly under `/BDMV/JAR/`, not nested under a subdir. A jar
 /// that cannot be read or opened is logged and skipped.
-pub fn for_each_jar<R, F>(reader: &mut dyn SectorSource, udf: &UdfFs, mut f: F) -> Option<R>
+pub fn for_each_jar<R, F>(reader: &mut dyn SectorSource, udf: &UdfFs, f: F) -> Option<R>
 where
     F: FnMut(&str, &mut DiscJar<'_>) -> Option<R>,
 {
-    visit_jars(reader, udf, |name, jar| match jar {
-        Some(jar) => f(name, jar),
-        None => {
-            tracing::warn!(jar = ?name, "jar: cannot be read or opened; any labels in it are skipped");
-            None
-        }
-    })
+    for_each_jar_except(reader, udf, &|_| false, f)
+}
+
+/// [`for_each_jar`] without the jars `skip` names: those are neither read nor opened.
+pub(crate) fn for_each_jar_except<R, F>(
+    reader: &mut dyn SectorSource,
+    udf: &UdfFs,
+    skip: &dyn Fn(&str) -> bool,
+    mut f: F,
+) -> Option<R>
+where
+    F: FnMut(&str, &mut DiscJar<'_>) -> Option<R>,
+{
+    visit_jars_skipping(
+        reader,
+        udf,
+        IN_MEMORY_JAR_BYTES,
+        skip,
+        |name, jar| match jar {
+            Some(jar) => f(name, jar),
+            None => {
+                tracing::warn!(jar = ?name, "jar: cannot be read or opened; any labels in it are skipped");
+                None
+            }
+        },
+    )
 }
 
 fn is_jar(e: &crate::udf::DirEntry) -> bool {

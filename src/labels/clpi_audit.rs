@@ -8,9 +8,9 @@
 //! A playlist's streams are its primary PlayItem's STN table plus the PIDs only other
 //! PlayItems list, each compared with the clip that carries it. Only a primary clip whose
 //! STN kept a stream is audited in full; any other clip gets rows for the PIDs it added and
-//! no others (CLPI-only means a real orphan PID, not "never compared"). A PID that
-//! a later PlayItem's own STN table may list gets no CLPI-only row. A clip whose CLPI cannot be
-//! read gets no rows.
+//! no others (CLPI-only means a real orphan PID, not "never compared"). A PID that a later
+//! PlayItem's own STN table may list gets no CLPI-only row. A clip whose CLPI cannot be read
+//! gets no rows.
 //!
 //! [`audit`] returns [`ClpiVsMplsAudit`]; diagnostic only, not used by
 //! label selection.
@@ -114,6 +114,8 @@ impl ClpiVsMplsAudit {
 
 // Cap on the entries one side keeps: far above any real disc, it bounds a crafted one.
 const MAX_AUDIT_ENTRIES: usize = 262_144;
+// Cap on the (clip, PID) pairs walked over all playlists: crafted ones can repeat the same pairs.
+const MAX_AUDIT_PAIRS: usize = 1 << 24;
 
 // One side of the audit: the first (coding type, language) seen per (clip, PID).
 #[derive(Default)]
@@ -158,6 +160,7 @@ pub fn audit(reader: &mut dyn SectorSource, udf: &UdfFs) -> ClpiVsMplsAudit {
     // is kept for one clip only, and a second primary video is not kept at all.
     let mut repeated: BTreeSet<(String, u16)> = BTreeSet::new();
     let mut later: BTreeSet<String> = BTreeSet::new();
+    let mut walked = 0usize;
     for_each_dir_file(
         reader,
         udf,
@@ -184,6 +187,18 @@ pub fn audit(reader: &mut dyn SectorSource, udf: &UdfFs) -> ClpiVsMplsAudit {
             if let Some(clip_id) = primary.filter(|_| primary_listed) {
                 covered.insert(clip_id.to_string());
             }
+            // The primary item's picture-in-picture subtitle gives way to a later item's stream.
+            if let Some(clip) = primary {
+                for (i, s) in pl.streams.iter().enumerate() {
+                    if s.pid != 0
+                        && s.coding_type == crate::consts::coding_type::PG
+                        && pl.stream_clip_id(i) != Some(clip)
+                        && repeated.len() < MAX_AUDIT_ENTRIES
+                    {
+                        repeated.insert((clip.to_string(), s.pid));
+                    }
+                }
+            }
             let clips: BTreeSet<&str> = pl
                 .play_items
                 .iter()
@@ -193,7 +208,8 @@ pub fn audit(reader: &mut dyn SectorSource, udf: &UdfFs) -> ClpiVsMplsAudit {
                 .collect();
             for clip in clips {
                 for s in pl.streams.iter().filter(|s| s.pid != 0) {
-                    if repeated.len() >= MAX_AUDIT_ENTRIES {
+                    walked += 1;
+                    if repeated.len() >= MAX_AUDIT_ENTRIES || walked > MAX_AUDIT_PAIRS {
                         if !mpls.cut {
                             tracing::warn!(
                                 "clpi audit: too many play items, orphans are not reported"

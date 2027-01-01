@@ -53,10 +53,11 @@ fn parse_with_budget(
     // A jar that decodes may still give no usable label: the walk then goes on with the next one.
     let mut tried: HashSet<String> = HashSet::new();
     for round in 0..MAX_RATED_JARS {
-        let found = jar::for_each_jar(reader, udf, |entry_name, archive| {
-            if !tried.insert(entry_name.to_string())
-                || !jar::has_path_prefix(archive, "com/bydeluxe/")
-            {
+        let done = tried.clone();
+        let skip = |name: &str| done.contains(name);
+        let found = jar::for_each_jar_except(reader, udf, &skip, |entry_name, archive| {
+            tried.insert(entry_name.to_string());
+            if !jar::has_path_prefix(archive, "com/bydeluxe/") {
                 return None;
             }
 
@@ -173,11 +174,15 @@ fn parse_with_budget(
                 lost: sweep.unusable(),
             })
         })?;
-        // A rejected jar showed that the disc has several stream lists: a later jar counts only
-        // when one of its lists names a playlist of this disc.
-        if let Some(result) = rate(reader, udf, found, studio.as_deref(), budget)
-            && (round == 0 || result.labels.iter().any(|l| l.stream_id.is_some()))
-        {
+        let Some(mut result) = rate(reader, udf, found, studio.as_deref(), budget) else {
+            continue;
+        };
+        // A rejected jar showed that the disc has several stream lists: of a later jar only the
+        // labels bound to a playlist of this disc count, for a bare slot may be another title's.
+        if round > 0 {
+            result.labels.retain(|l| l.stream_id.is_some());
+        }
+        if !result.labels.is_empty() {
             return Some(result);
         }
     }
