@@ -35,24 +35,32 @@ pub fn detect(reader: &mut dyn SectorSource, udf: &UdfFs) -> bool {
 pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> {
     // One inflate budget for every jar this parse sweeps.
     let mut budget = jar::PARSE_INFLATE_BUDGET;
+    // A jar, or a class in one, could not be read: it may have held labels.
+    let mut lost = false;
     jar::for_each_jar_with(
         reader,
         udf,
         jar::DBP_PREFIX,
         &|_| false,
         |_entry_name, archive| {
-            let archive = archive?;
+            let Some(archive) = archive else {
+                lost = true;
+                return None;
+            };
             if !jar::has_path_prefix(archive, jar::DBP_PREFIX) {
                 return None;
             }
-            let labels = scan_jar(archive, &mut budget);
+            let labels = scan_jar(archive, &mut budget, &mut lost);
             if labels.is_empty() {
-                None
-            } else {
-                // High confidence: TextField,Audio1,... is a stable anchor
-                // pattern + vocab routes language/purpose/qualifier.
-                Some(ParseResult::high(labels))
+                return None;
             }
+            if lost || budget == 0 {
+                tracing::warn!("dbp: not every jar and class was read; labels may be incomplete");
+                return Some(ParseResult::medium(labels));
+            }
+            // High confidence: TextField,Audio1,... is a stable anchor
+            // pattern + vocab routes language/purpose/qualifier.
+            Some(ParseResult::high(labels))
         },
     )
 }
@@ -60,6 +68,7 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
 fn scan_jar<Z: std::io::Read + std::io::Seek>(
     archive: &mut zip::ZipArchive<Z>,
     budget: &mut u64,
+    lost: &mut bool,
 ) -> Vec<StreamLabel> {
     // BTreeMap keeps the last-written label per stream slot deterministic.
     // The same TextField,Audio1,... string can appear in multiple classes
@@ -67,12 +76,17 @@ fn scan_jar<Z: std::io::Read + std::io::Seek>(
     let mut audios: BTreeMap<u16, String> = BTreeMap::new();
     let mut subs: BTreeMap<u16, String> = BTreeMap::new();
 
-    jar::for_each_class_budgeted(archive, budget, |_class_name, class| {
+    let _: Option<()> = jar::try_each_class_checked(archive, budget, |_class_name, class| {
+        let Some(class) = class else {
+            *lost = true;
+            return None;
+        };
         for (_idx, cp) in class.constant_pool.iter() {
             if let CpInfo::Utf8(s) = cp {
                 collect_textfield(s, &mut audios, &mut subs);
             }
         }
+        None
     });
 
     let mut out = Vec::new();

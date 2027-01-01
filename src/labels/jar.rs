@@ -43,7 +43,7 @@ impl AsRef<[u8]> for SharedBytes {
 }
 
 /// In-memory zip archive over a jar read from UDF. Cloning shares the bytes; callers pass it
-/// to [`has_path_prefix`], [`for_each_class_budgeted`], etc.
+/// to [`has_path_prefix`] and the class sweeps.
 #[cfg(test)]
 pub type Jar = ZipArchive<Cursor<SharedBytes>>;
 
@@ -756,6 +756,7 @@ pub fn any_jar_has_prefix(reader: &mut dyn SectorSource, udf: &UdfFs, prefix: &s
 /// and call `f` until it returns `Some`. Entries that fail to read or parse are
 /// skipped. Every inflated byte is charged to `budget`; the walk stops once it is
 /// spent, so a caller sweeping many jars bounds total inflation.
+#[cfg(test)]
 pub fn try_each_class_budgeted<Z: Read + Seek, R, F>(
     archive: &mut ZipArchive<Z>,
     budget: &mut u64,
@@ -767,8 +768,9 @@ where
     try_each_class_checked(archive, budget, |name, class| f(name, class?))
 }
 
-/// [`try_each_class_budgeted`] also offering, as `None`, each class that could not be read,
-/// so a caller can tell a complete sweep from a partial one.
+/// Parse each `.class` entry, as a sweep charged to `budget`, until `f` returns `Some`. A class
+/// that could not be read comes as `None`, so a caller can tell a complete sweep from a partial
+/// one; a class that reads but does not parse is skipped.
 pub(crate) fn try_each_class_checked<Z: Read + Seek, R>(
     archive: &mut ZipArchive<Z>,
     budget: &mut u64,
@@ -807,6 +809,7 @@ where
 }
 
 /// [`try_each_class_budgeted`] visiting every class (no short-circuit).
+#[cfg(test)]
 pub fn for_each_class_budgeted<Z: Read + Seek, F>(
     archive: &mut ZipArchive<Z>,
     budget: &mut u64,
@@ -939,8 +942,8 @@ enum KeptClass {
 }
 
 impl ClassSweep {
-    /// Sweep `archive` as [`for_each_class_budgeted`] does, calling `f` on each class,
-    /// and keep the sweep.
+    /// Sweep every `.class` entry of `archive`, calling `f` on each one that parses, and keep the
+    /// sweep.
     pub(crate) fn record<Z: Read + Seek>(
         archive: &mut ZipArchive<Z>,
         budget: &mut u64,
@@ -998,7 +1001,7 @@ impl ClassSweep {
             .count()
     }
 
-    /// [`for_each_class_budgeted`] over the kept sweep.
+    /// Calls `f` on each class of the kept sweep, charging `budget` as a fresh sweep would.
     pub(crate) fn for_each(&self, budget: &mut u64, mut f: impl FnMut(&str, &ClassFile)) {
         let _: Option<()> = self.replay(
             budget,

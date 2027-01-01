@@ -115,7 +115,7 @@ fn scan_jar_extracts_labels_from_real_class_entries() {
     ]);
     let mut archive = build_jar(&[("com/dbp/Menu.class", class_bytes)]);
 
-    let labels = scan_jar(&mut archive, &mut unbounded());
+    let labels = scan_jar(&mut archive, &mut unbounded(), &mut false);
 
     assert_eq!(
         labels.len(),
@@ -146,9 +146,9 @@ fn scan_jar_budget_is_shared_across_jars() {
     let mut first = build_jar(&[("com/dbp/A.class", class.clone())]);
     let mut second = build_jar(&[("com/dbp/B.class", class)]);
     let mut budget = len + len / 2;
-    assert_eq!(scan_jar(&mut first, &mut budget).len(), 1);
+    assert_eq!(scan_jar(&mut first, &mut budget, &mut false).len(), 1);
     assert_eq!(budget, len / 2);
-    assert!(scan_jar(&mut second, &mut budget).is_empty());
+    assert!(scan_jar(&mut second, &mut budget, &mut false).is_empty());
     assert_eq!(budget, 0);
 }
 
@@ -169,7 +169,7 @@ fn stream_numbers_come_from_the_token_not_iteration_order() {
     ]);
     let mut archive = build_jar(&[("com/dbp/Menu.class", class_bytes)]);
 
-    let labels = scan_jar(&mut archive, &mut unbounded());
+    let labels = scan_jar(&mut archive, &mut unbounded(), &mut false);
     let nums: Vec<(StreamLabelType, u16)> = labels
         .iter()
         .map(|l| (l.stream_type, l.stream_number))
