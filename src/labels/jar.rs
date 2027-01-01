@@ -170,6 +170,12 @@ fn load_jar(
             return None;
         }
     };
+    // Every entry the zip reader loads starts with this signature, wherever the directory is.
+    let headers = memchr::memmem::find_iter(bytes.as_ref(), CDFH_SIG);
+    if headers.take(MAX_JAR_ENTRIES + 1).count() > MAX_JAR_ENTRIES {
+        tracing::warn!(jar = ?entry.name, "jar: too many entries; not opened");
+        return None;
+    }
     JAR_CACHE.with(|c| {
         if let Some(cache) = c.borrow_mut().as_mut() {
             let len = bytes.0.len();
@@ -324,6 +330,8 @@ const CDFH_SIG: &[u8; 4] = b"PK\x01\x02";
 // Cap on the central directory of a jar opened in place. With `EOCD_SEARCH` added for the
 // records after it, it bounds the stretch of file the zip reader can load entries from.
 const MAX_CENTRAL_DIR_BYTES: u64 = 16 * 1024 * 1024;
+// Cap on the entries of a jar read whole: as many as a zip without ZIP64 can state.
+const MAX_JAR_ENTRIES: usize = u16::MAX as usize;
 // ZIP64 end-of-central-directory locator: 20 bytes, directly before the EOCD.
 const ZIP64_LOCATOR_SIG: &[u8; 4] = b"PK\x06\x07";
 
