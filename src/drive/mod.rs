@@ -1163,14 +1163,16 @@ impl Drive {
         if was_lost {
             self.forget_setup();
         }
-        let r = self.init_drive();
+        let r = self.init_drive(true);
         if r.is_err() && was_lost {
             self.setup = Setup::Lost;
         }
         r
     }
 
-    fn init_drive(&mut self) -> Result<()> {
+    // `may_repeat`: an unlock the drive lost during this run may be made once more.
+    fn init_drive(&mut self, mut may_repeat: bool) -> Result<()> {
+        let per_before = self.per_at_init;
         self.per_at_init = false;
         self.returned = false;
         self.session_events = self.power_events;
@@ -1186,15 +1188,20 @@ impl Drive {
         let (mut matched, mut unlock_res) = crate::unlock_bridge::run_features(self, &drive_id);
         // The drive left the bus and came back under the unlock, and no Volume ID shows that the
         // unlock outlived it (LD goes on after a fault on its last SET CD SPEED): once more.
-        if self.returned && matches!(&unlock_res, Ok(Some(u)) if u.vid.is_none()) {
+        if may_repeat && self.returned && matches!(&unlock_res, Ok(Some(u)) if u.vid.is_none()) {
+            may_repeat = false;
             self.returned = false;
             (matched, unlock_res) = crate::unlock_bridge::run_features(self, &drive_id);
         }
+        // It left the bus again under the repeat, or under the one run that was left.
+        let unproven = self.returned && matches!(&unlock_res, Ok(Some(u)) if u.vid.is_none());
         let unlock_faults = self.transport_faults - faults_before;
         // §2.3 reclassification: a Stop is `Halted` before any other result mapping, so
         // the refused CDBs it caused never read as a dead bus.
         self.check_token()?;
-        let unlocked_now = matches!(unlock_res, Ok(Some(_)));
+        // Power events counted up to here do not touch the unlock.
+        let mut kept_until = self.power_events;
+        let mut unlocked_now = matches!(unlock_res, Ok(Some(_)));
         let r: Result<()> = match unlock_res {
             Ok(Some(unlocked)) => {
                 // Record which firmware unlocker ran, not the id-only lookup.
@@ -1209,7 +1216,7 @@ impl Drive {
             // No firmware unlocker claimed the drive — a stock/cert-only drive;
             // the AACS cert route runs later at the handshake phase.
             Ok(None) => {
-                self.warn_not_unlocked(None);
+                self.note_not_unlocked(None);
                 Ok(())
             }
             Err(freemkv_unlock::UnlockError::Transport) => {
@@ -1223,7 +1230,7 @@ impl Drive {
                 Err(crate::unlock_bridge::unlock_transport_error())
             }
             Err(e) => {
-                self.warn_not_unlocked(Some(&e));
+                self.note_not_unlocked(Some(&e));
                 Ok(())
             }
         };
@@ -1248,6 +1255,10 @@ impl Drive {
             let mut was_on = None;
             if self.transport_faults == faults_before {
                 was_on = self.select_recovered_error_reporting();
+                // PER is still on from an earlier run: the drive kept its power until here.
+                if per_before && was_on == Some(true) {
+                    kept_until = self.power_events;
+                }
             }
             if self.transport_faults == faults_before {
                 // PER on proves nothing later if it is also the drive's default (PC = 10b); no
@@ -1259,6 +1270,29 @@ impl Drive {
         }
         // A Stop that landed during one of the best-effort commands still ends this as `Halted`.
         let r = r.and_then(|()| self.check_token());
+        // A power-on reported by the commands above is newer than the unlock.
+        if r.is_ok() && unlocked_now && (unproven || self.power_events != kept_until) {
+            // #75: no second unlock on a bus that faulted in this run.
+            let repeat = may_repeat && self.transport_faults == faults_before;
+            tracing::warn!(
+                target: "freemkv::drive",
+                phase = "init_unlock_lost",
+                unlocker = matched,
+                repeat,
+                "the drive lost its power after the unlock"
+            );
+            if repeat {
+                self.forget_setup();
+                let r = self.init_drive(false);
+                if r.is_err() {
+                    self.setup = Setup::Lost;
+                }
+                return r;
+            }
+            self.unlocked_by = None;
+            self.oem_vid = None;
+            unlocked_now = false;
+        }
         if r.is_ok() && self.setup != Setup::InPlace {
             // It was away meanwhile. An unlock this run made is new; an older one, or an AACS
             // session, is gone.
@@ -1281,8 +1315,10 @@ impl Drive {
         r
     }
 
-    // A drive an unlocker claims by identity, and did not unlock, runs in stock mode.
-    fn warn_not_unlocked(&self, error: Option<&freemkv_unlock::UnlockError>) {
+    // The unlock of this run did not happen: one of an earlier run no longer counts. A drive an
+    // unlocker claims by identity then runs in stock mode, and the log says so.
+    fn note_not_unlocked(&mut self, error: Option<&freemkv_unlock::UnlockError>) {
+        self.unlocked_by = None;
         if let Some(unlocker) = self.claimed_by() {
             tracing::warn!(
                 target: "freemkv::drive",
