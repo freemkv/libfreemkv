@@ -50,15 +50,10 @@ fn rejects_bad_magic_and_truncation() {
 
 #[test]
 fn rejects_title_count_over_the_cap() {
-    let mut d = build(hdmv_obj(0), bdj_obj(), &[bdj_obj()]);
-    // num_titles (u16) is at 48 (indexes_start) + 4 (index_len) + 12 + 12 = 76.
-    // Overwrite it with MAX_TITLES + 1: the cap must reject before any record
-    // read, so an attacker-huge count can't drive a 4097-entry parse/alloc.
-    d[76..78].copy_from_slice(&((MAX_TITLES as u16) + 1).to_be_bytes());
-    assert!(
-        parse(&d).is_none(),
-        "title count over MAX_TITLES must be rejected"
-    );
+    // Real records, so only the cap can reject the larger table.
+    let table = |n: usize| build(hdmv_obj(0), bdj_obj(), &vec![bdj_obj(); n]);
+    assert!(parse(&table(MAX_TITLES)).is_some());
+    assert!(parse(&table(MAX_TITLES + 1)).is_none());
 }
 
 #[test]
@@ -78,4 +73,12 @@ fn unknown_object_types_parse_as_unknown() {
     assert_eq!(idx.first_play, PlaybackObj::Unknown);
     assert_eq!(idx.top_menu, PlaybackObj::Unknown);
     assert_eq!(idx.titles[0], PlaybackObj::Unknown);
+}
+
+#[test]
+fn rejects_a_wrong_magic_on_a_whole_file() {
+    let mut d = build(hdmv_obj(0), bdj_obj(), &[bdj_obj()]);
+    assert!(parse(&d).is_some());
+    d[0] = b'X';
+    assert!(parse(&d).is_none());
 }

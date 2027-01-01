@@ -516,3 +516,43 @@ fn goto_line_zero_goes_on_with_the_next_command() {
     let vmgi = build_vmgi(&pre, 1, &[(2, 1)]);
     assert_eq!(resolve_from_vmg(&vmgi).map(|r| r.title), Some(1));
 }
+
+#[test]
+fn goto_past_the_list_abstains() {
+    let pre = [h("0001000000000009"), h("3002000000010000")];
+    let vmgi = build_vmgi(&pre, 1, &[(2, 1)]);
+    assert_eq!(resolve_from_vmg(&vmgi), None);
+}
+
+// Break, Exit, JumpSS and LinkPGCN leave the pre list: the JumpTT after them never runs.
+#[test]
+fn a_command_that_leaves_the_pre_list_abstains() {
+    for leave in [
+        "0002000000000000",
+        "3001000000000000",
+        "3006000101830000",
+        "2004000000000001",
+    ] {
+        let pre = [h(leave), h("3002000000010000")];
+        let vmgi = build_vmgi(&pre, 1, &[(2, 1)]);
+        assert_eq!(resolve_from_vmg(&vmgi), None, "{leave}");
+    }
+}
+
+#[test]
+fn a_goto_guarded_by_a_system_register_abstains() {
+    let pre = [h("0021008000000003"), h("3002000000010000")];
+    let vmgi = build_vmgi(&pre, 1, &[(2, 1)]);
+    assert_eq!(resolve_from_vmg(&vmgi), None);
+}
+
+// Only a mov replaces a register's value: every accumulating op keeps its taint.
+#[test]
+fn accumulating_ops_keep_a_registers_taint() {
+    for op in [3, 4, 5, 6, 7, 9, 10, 11] {
+        let mut vm = Vm::new();
+        vm.set(0, 1, false, 0, 0x80 + 20);
+        vm.set(0, op, true, 1, 0);
+        assert!(vm.reg_tainted(0), "op {op}");
+    }
+}

@@ -1175,27 +1175,32 @@ fn resolve_dvd_title_key_leaves_aacs_untouched() {
         start_lba: 0,
         sector_count: 4,
     }];
-    let mut keys = crate::decrypt::DecryptKeys::Aacs {
+    let aacs = crate::decrypt::DecryptKeys::Aacs {
         unit_keys: vec![(0, [0u8; 16])],
         format: crate::disc::ContentFormat::MpegPs,
     };
-    resolve_dvd_title_key(
-        &mut src,
-        &extents,
-        &mut keys,
-        4,
-        crate::disc::ContentFormat::MpegPs,
-        false,
-        None,
-    )
-    .expect("AACS title must be left untouched, not cracked");
-    assert!(
-        matches!(keys, crate::decrypt::DecryptKeys::Aacs { .. }),
-        "Aacs keys must survive unchanged"
-    );
+    let css = crate::decrypt::DecryptKeys::Css { title_key: [7; 5] };
+    // DvdPs, so only the held keys keep the crack from running.
+    for mut keys in [aacs, css] {
+        let held = std::mem::discriminant(&keys);
+        resolve_dvd_title_key(
+            &mut src,
+            &extents,
+            &mut keys,
+            4,
+            crate::disc::ContentFormat::DvdPs,
+            false,
+            None,
+        )
+        .expect("held keys must be left untouched, not cracked");
+        assert_eq!(std::mem::discriminant(&keys), held, "keys must survive");
+        if let crate::decrypt::DecryptKeys::Css { title_key } = keys {
+            assert_eq!(title_key, [7; 5]);
+        }
+    }
     assert!(
         src.reads.borrow().is_empty(),
-        "must not read for a crack when keys are already Aacs"
+        "held keys must not trigger a crack"
     );
 }
 
@@ -1511,4 +1516,36 @@ fn a_dead_bus_ends_the_crack_scan_at_once() {
             assert_eq!(src.reads, reads, "{outcome:?}");
         }
     }
+}
+
+#[test]
+fn a_stuffed_pack_is_cracked_at_its_own_flags() {
+    let key = [0x42, 0x13, 0x37, 0xBE, 0xEF];
+    let mut wire = vec![0u8; 2048];
+    dvd_pack_header(&mut wire, 0xE0);
+    wire[0x0D] = 0xF9; // pack_stuffing_length 1
+    wire[0x0E] = 0xFF;
+    wire[0x0F..0x13].copy_from_slice(&[0, 0, 1, 0xE0]);
+    wire[0x13..0x15].copy_from_slice(&[0x07, 0xC0]); // byte 0x14 has no scramble bits
+    wire[0x15] = 0x80;
+    wire[0x54..0x59].copy_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55]);
+    for (i, b) in wire.iter_mut().enumerate().skip(0x59) {
+        *b = (i % 4) as u8;
+    }
+    with_flags_at_0x14(&mut wire, 0x15, |s| lfsr::scramble_sector(&key, s));
+    assert_eq!(scrambled_at(&wire), Some(0x15));
+    assert_eq!(crack_buffer(&wire), Some(Some(key)));
+}
+
+#[test]
+fn flags_past_the_clear_header_are_not_judged() {
+    // A padding packet of `len` bytes ahead of the scrambled PES.
+    let lead = |len: usize| {
+        let mut p = vec![0xFF; len];
+        p[..4].copy_from_slice(&[0, 0, 1, 0xBE]);
+        p[4..6].copy_from_slice(&((len - 6) as u16).to_be_bytes());
+        p
+    };
+    assert_eq!(scrambled_at(&pack_after(&lead(107), 0xB0).1), Some(0x7F));
+    assert_eq!(scrambled_at(&pack_after(&lead(108), 0xB0).1), None);
 }

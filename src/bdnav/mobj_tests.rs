@@ -73,3 +73,11 @@ fn decode_cmd_masks_ignore_reserved_bits() {
     assert!(c.imm_op1 && c.imm_op2);
     assert_eq!((c.branch_opt, c.cmp_opt, c.set_opt), (0x0f, 0x03, 0x05));
 }
+
+#[test]
+fn rejects_a_wrong_magic_on_a_whole_file() {
+    let mut d = build(&[&[cmd((1 << 5) | 2, 0x80, 0, 0, 11, 0)]]);
+    assert!(parse(&d).is_some());
+    d[0] = b'X';
+    assert!(parse(&d).is_none());
+}

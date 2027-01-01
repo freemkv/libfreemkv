@@ -3604,3 +3604,26 @@ fn an_ifo_that_lists_no_titles_uses_its_bup() {
     let (titles, _, _) = Disc::scan_dvd_titles(&mut disc, &udf, None).expect("scan");
     assert_eq!(titles.len(), 1);
 }
+
+// The part table names a PGC the title set lacks: the PGC read is a guess, and so would
+// any name put on it be.
+#[test]
+fn scan_dvd_titles_puts_no_names_on_a_guessed_pgc() {
+    let vts = with_ptt(
+        build_vts_cells(1000, 0x00, &FOUR_CELLS, &[1, 2, 3, 4]),
+        &[(9, 1)],
+    );
+    let t = scan_vts_named(vts, 1, &[b"Opening"]);
+    assert_eq!(names(&t), ["1", "2", "3", "4"]);
+}
+
+// A part list shorter than TT_SRPT's chapter count costs no chapters.
+#[test]
+fn scan_dvd_titles_keeps_program_marks_when_the_part_list_is_short() {
+    let vts = with_ptt(
+        build_vts_cells(1000, 0x00, &FOUR_CELLS, &[1, 2, 3, 4]),
+        &[(1, 1), (1, 2)],
+    );
+    let t = scan_vts(vts, 4);
+    assert_eq!(t.chapters.len(), 4);
+}

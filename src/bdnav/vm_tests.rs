@@ -85,18 +85,22 @@ fn call_title_resolves_through_the_index_like_jump_title() {
 
 #[test]
 fn abstains_when_first_play_jumps_to_bdj_title() {
-    // Computed-title-number shape: First-Play computes a title number in a
-    // GPR and JumpTitles to it; the target title is BD-J → abstain (None).
-    let d = build(&[&[set_move_gpr(0xFEB & 0xfff, 2), {
-        // JumpTitle with dst = GPR[0xFEB].
-        cmd((1 << 5) | 1, 0x01, 0, 0, 0x0000_0FEB, 0)
-    }]]);
+    // First-Play computes a title number in GPR1 and jumps to it; title 2 is BD-J. Every
+    // wrong decode of the MOVE or the jump reaches a PlayPL instead.
+    let cmp = cmd((2 << 5) | (1 << 3), 0x40, 0x02, 0, 1, 2); // g1 == 2
+    let jump = cmd((1 << 5) | 1, 0x01, 0, 0, 1, 0); // JumpTitle GPR1
+    let d = build(&[
+        &[cmp, play_pl(802), set_move_gpr(1, 2), jump, play_pl(803)],
+        &[play_pl(800)],
+        &[play_pl(801)],
+    ]);
     let mobjs = mobj::parse(&d).unwrap();
-    // title 2 → titles[1] = BD-J.
-    let index = idx(
-        PlaybackObj::Hdmv { id_ref: 0 },
-        vec![PlaybackObj::Hdmv { id_ref: 5 }, PlaybackObj::BdJ],
-    );
+    let title = PlaybackObj::Hdmv { id_ref: 1 };
+    let index = Index {
+        first_play: PlaybackObj::Hdmv { id_ref: 0 },
+        top_menu: PlaybackObj::Hdmv { id_ref: 2 },
+        titles: vec![title, PlaybackObj::BdJ, title],
+    };
     assert_eq!(resolve(&index, &mobjs, &|_| true), None);
 }
 
@@ -466,7 +470,9 @@ fn power_on_psr_defaults_are_visible_to_compares() {
         let d = build(&[&[cmp, play_pl(1), play_pl(2)]]);
         let mobjs = mobj::parse(&d).unwrap();
         let index = idx(PlaybackObj::Hdmv { id_ref: 0 }, vec![]);
-        let got = resolve(&index, &mobjs, &|id| id == 1 || id == 2);
+        // The VM itself: `resolve` also varies the player settings.
+        let mut vm = Vm::new(&mobjs, &index);
+        let got = run(&mut vm, 0, &|id| id == 1 || id == 2);
         assert_eq!(got, Some(1), "PSR{psr} != {want:#x}");
     }
 }
@@ -515,4 +521,21 @@ fn resume_returns_to_the_command_after_the_call() {
     let mobjs = mobj::parse(&d).unwrap();
     let index = idx(PlaybackObj::Hdmv { id_ref: 0 }, vec![]);
     assert_eq!(resolve(&index, &mobjs, &|_| true), Some(800));
+}
+
+// A setting that only gates a non-feature playlist changes no pick.
+#[test]
+fn a_compare_that_gates_no_feature_keeps_the_pick() {
+    let d = build(&[&[cmp_psr_eq(20, 1), play_pl(99), play_pl(801)]]);
+    let mobjs = mobj::parse(&d).unwrap();
+    let index = idx(PlaybackObj::Hdmv { id_ref: 0 }, vec![]);
+    assert_eq!(resolve(&index, &mobjs, &|id| id == 801), Some(801));
+}
+
+#[test]
+fn resume_without_a_caller_does_nothing() {
+    let d = build(&[&[resume(), play_pl(900)]]);
+    let mobjs = mobj::parse(&d).unwrap();
+    let index = idx(PlaybackObj::Hdmv { id_ref: 0 }, vec![]);
+    assert_eq!(resolve(&index, &mobjs, &|_| true), Some(900));
 }

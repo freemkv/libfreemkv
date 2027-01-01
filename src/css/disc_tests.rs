@@ -171,21 +171,19 @@ fn prepared_reader(grouped: bool, same_read: bool) {
     std::fs::create_dir(&video).unwrap();
     let (title, _) = sector(&A, true);
     std::fs::write(video.join("VTS_01_1.VOB"), title).unwrap();
+    let (lead, _) = sector(&A, true);
     let (wire1, plain1) = sector(&B, true);
     let (wire2, plain2) = sector(&B, false);
-    let name = if grouped {
-        "VTS_01_0.VOB"
-    } else {
-        "VIDEO_TS.VOB"
-    };
-    std::fs::write(video.join(name), [wire1, wire2].concat()).unwrap();
+    // Not a VOB: no group owns it, so the disc key is the fallback.
+    let name = if grouped { "VTS_01_0.VOB" } else { "EXTRA.DAT" };
+    std::fs::write(video.join(name), [lead, wire1, wire2].concat()).unwrap();
     let mut image = crate::DirImage::open(dir.path()).unwrap();
     let fs = crate::udf::read_filesystem(&mut image).unwrap();
     let extents = fs
         .file_extents(&mut image, &format!("/VIDEO_TS/{name}"))
         .unwrap();
     assert_eq!(extents.len(), 1);
-    let lba = extents[0].0;
+    let lba = extents[0].0 + 1;
     let disc = crate::Disc {
         volume_id: String::new(),
         meta_title: None,
@@ -926,4 +924,21 @@ fn a_failed_sample_does_not_rule_out_the_title_sets_key() {
         matches!(got, Ok(DecryptKeys::Css { title_key }) if title_key == A),
         "the title set's key verifies on the menu's packs"
     );
+}
+
+// A clear title with a stray scramble bit past the sample reads as it always did.
+#[test]
+fn stray_scramble_bits_past_the_sample_are_left_alone() {
+    let (_, mut plain) = crate::css::checkable_sectors(&A, 4, 1);
+    for pack in plain.chunks_mut(2048) {
+        pack[0x14] |= 0x10;
+    }
+    let mut reader = late_title(plain.clone());
+    let scans = crate::css::CRACK_SCANS.with(|n| n.get());
+    let mut buf = vec![0; plain.len()];
+    reader
+        .read_sectors(PAST_SAMPLE, 4, &mut buf, false)
+        .unwrap();
+    assert!(buf == plain, "clear packs must pass untouched");
+    assert_eq!(crate::css::CRACK_SCANS.with(|n| n.get()), scans);
 }
