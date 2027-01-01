@@ -383,3 +383,15 @@ fn a_backup_that_fails_to_read_is_reported() {
     let got = place_video_ts(&mut dir, 0);
     assert!(matches!(got, Err(Error::IoError { .. })), "{got:?}");
 }
+
+#[test]
+fn an_unreadable_folder_is_named_in_the_log() {
+    let missing = std::env::temp_dir().join(format!("fmkv-missing-{}", std::process::id()));
+    let (got, events) = crate::testlog::capture(|| walk(&missing, "", 0, &mut 0));
+    assert!(matches!(got, Err(Error::IoError { .. })));
+    assert!(
+        events.iter().any(|e| e.level == tracing::Level::WARN
+            && e.field("path").is_some_and(|p| p.contains("fmkv-missing"))),
+        "{events:?}"
+    );
+}

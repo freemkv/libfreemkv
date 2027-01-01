@@ -5011,3 +5011,30 @@ fn one_hanging_sector_does_not_end_the_prefetch() {
         assert!(br.is_prefetched(lba), "{lba}");
     }
 }
+
+#[test]
+fn a_failed_batch_is_not_sent_again_for_the_sectors_before_the_bad_one() {
+    use fixture::{FaultyDisc, MemDisc, bad_sector};
+    let mut src = FaultyDisc::new(MemDisc::new(), &[40], bad_sector, 0);
+    let mut br = BufferedSectorReader::new(&mut src, 60);
+    let mut sector = [0u8; 2048];
+    for lba in 0..40 {
+        br.read_sectors(lba, 1, &mut sector, true)
+            .unwrap_or_else(|e| panic!("{lba}: {e:?}"));
+    }
+    let sent = br.inner_mut().reads.len();
+    assert!(sent <= 42, "{sent}");
+    assert!(br.read_sectors(40, 1, &mut sector, true).is_err());
+    br.read_sectors(41, 1, &mut sector, true)
+        .expect("past the bad sector");
+}
+
+#[test]
+fn a_stop_in_a_batch_is_not_followed_by_another_read() {
+    use fixture::{FaultyDisc, MemDisc};
+    let mut src = FaultyDisc::new(MemDisc::new(), &[0], || Error::Halted, 0);
+    let mut sector = [0u8; 2048];
+    let got = BufferedSectorReader::new(&mut src, 60).read_sectors(0, 1, &mut sector, true);
+    assert!(matches!(got, Err(Error::Halted)), "{got:?}");
+    assert_eq!(src.reads, [0]);
+}

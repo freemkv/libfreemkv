@@ -1651,3 +1651,45 @@ fn the_key_files_are_not_read_through_the_last_disc_s_bus_key() {
     assert!(matches!(wired.0, BusStage::AacsHostKey(_)));
     assert!(wired.1.is_some());
 }
+
+#[test]
+fn a_video_ts_tree_on_bd_media_gets_the_bd_layer_read() {
+    let mut di = vec![0u8; 4100];
+    di[..2].copy_from_slice(&4098u16.to_be_bytes());
+    di[4..6].copy_from_slice(b"DI");
+    di[12..15].copy_from_slice(b"BDO");
+    di[16] = 0x21;
+    let mut rig = Rig::new(dvd_disc(), |t| t.layer_answer = Some(di));
+    let d = Disc::scan(&mut rig.drive, &ScanOptions::default()).expect("scan");
+    layer_read_cdb(&rig, 0x01);
+    assert_eq!(d.layers, 2);
+}
+
+// bd_disc with sector 256 zeroed and the anchor at the rig's last sector instead.
+fn bd_disc_with_a_backup_anchor_only() -> MemDisc {
+    let mut mem = bd_disc(Some(false));
+    mem.put_bytes(256, &[0u8; 2048]);
+    let mut avdp = [0u8; 2048];
+    avdp[..2].copy_from_slice(&2u16.to_le_bytes());
+    avdp[12..16].copy_from_slice(&9_999u32.to_le_bytes());
+    mem.put_bytes(9_999, &avdp);
+    mem
+}
+
+#[test]
+fn the_key_files_are_read_by_a_backup_anchor() {
+    let mut rig = Rig::new(bd_disc_with_a_backup_anchor_only(), |_| {});
+    let (inf, _, _) = Disc::read_aacs_inputs_from_drive(&mut rig.drive).expect("key files");
+    assert_eq!(inf, vec![0xAB; 64]);
+    assert_eq!(rig.count(|c| c[0] == crate::scsi::SCSI_READ_CAPACITY), 1);
+}
+
+#[test]
+fn the_key_inputs_of_a_disc_without_an_mkb_are_read() {
+    let uk = file_with("Unit_Key_RO.inf", 40, 600, vec![0xAB; 64], false);
+    let mut mem = bd_disc_with_aacs(vec![uk]);
+    let udf = crate::udf::read_filesystem(&mut mem).expect("udf");
+    let (inf, mkb, _) = Disc::read_aacs_inputs_from_reader(&mut mem, &udf).expect("key inputs");
+    assert_eq!(inf, vec![0xAB; 64]);
+    assert!(mkb.is_empty());
+}

@@ -3418,3 +3418,62 @@ fn a_utf16_playlist_reads_as_its_utf8_twin() {
         assert_eq!(titles[0].number, 2);
     }
 }
+
+#[test]
+fn a_clip_naming_no_evo_is_logged() {
+    let xpl = r#"<Playlist><TitleSet timeBase="60fps">
+            <Title titleNumber="1" titleDuration="00:00:10:00">
+              <PrimaryAudioVideoClip titleTimeBegin="00:00:00:00" titleTimeEnd="00:00:05:00" clipTimeBegin="00:00:00:00" src="file:///x/A.MAP"/>
+              <PrimaryAudioVideoClip titleTimeBegin="00:00:05:00" titleTimeEnd="00:00:10:00" clipTimeBegin="00:00:00:00" src="file:///x/"/>
+            </Title></TitleSet></Playlist>"#;
+    let (_, events) = crate::testlog::capture(|| parse_xpl_titles(xpl.as_bytes()));
+    let warns: Vec<_> = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.field("nameless").is_some())
+        .collect();
+    assert_eq!(warns.len(), 1, "{events:?}");
+    assert_eq!(warns[0].field("nameless"), Some("1"));
+    assert_eq!(warns[0].field("title"), Some("1"));
+}
+
+#[test]
+fn clips_past_the_cap_are_logged() {
+    const ENTRIES: usize = MAX_HDDVD_CLIPS + 1;
+    let mut disc = MemDisc::new();
+    let specs: Vec<_> = (0..ENTRIES)
+        .map(|i| {
+            file(
+                &format!("C{i:05}.EVO"),
+                100_000 + i as u32,
+                1_000_000 + i as u32 * 8,
+                2048,
+                true,
+            )
+        })
+        .collect();
+    lay_hddvd_clips(&mut disc, specs);
+    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let (_, events) =
+        crate::testlog::capture(|| Disc::scan_hddvd_titles(&mut disc, &udf, None).expect("scan"));
+    let warns: Vec<_> = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.field("surplus").is_some())
+        .collect();
+    assert_eq!(warns.len(), 1);
+    assert_eq!(warns[0].field("surplus"), Some("1"));
+}
+
+#[test]
+fn a_clip_name_listed_twice_is_one_title() {
+    let mut disc = MemDisc::new();
+    lay_hddvd_clips(
+        &mut disc,
+        vec![
+            file("A.EVO", 100, 5_000, 2048, true),
+            file("A.EVO", 101, 6_000, 2048, true),
+        ],
+    );
+    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let titles = Disc::scan_hddvd_titles(&mut disc, &udf, None).expect("scan");
+    assert_eq!(titles.len(), 1);
+}

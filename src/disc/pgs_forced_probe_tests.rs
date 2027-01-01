@@ -2066,3 +2066,62 @@ fn a_smaller_playlist_over_a_probed_clip_does_not_read_it_again() {
     probe_and_set_forced(&mut reader, &mut alone, &mut cache, None);
     assert_eq!(reader.served, served);
 }
+
+// Fails any read that covers sector `bad`, counting every read.
+struct BadSector {
+    inner: SyntheticClipReader,
+    bad: u32,
+    calls: u32,
+}
+
+impl SectorSource for BadSector {
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        recovery: bool,
+    ) -> crate::error::Result<usize> {
+        self.calls += 1;
+        if (lba..lba + u32::from(count)).contains(&self.bad) {
+            return Err(crate::error::Error::DiscRead {
+                sector: u64::from(self.bad),
+                status: None,
+                sense: None,
+            });
+        }
+        self.inner.read_sectors(lba, count, buf, recovery)
+    }
+    fn capacity_sectors(&self) -> u32 {
+        u32::MAX
+    }
+}
+
+fn over_one_extent(pid: u16, sector_count: u32) -> DiscTitle {
+    let mut title = pgs_title(pid, false);
+    title.extents = vec![Extent {
+        start_lba: 0,
+        sector_count,
+    }];
+    title
+}
+
+#[test]
+fn a_damaged_clip_is_not_read_again_for_every_playlist() {
+    let mut reader = BadSector {
+        inner: SyntheticClipReader::new(Vec::new()),
+        bad: 3_000,
+        calls: 0,
+    };
+    let mut cache = ForcedProbeCache::new();
+    let mut probe = |reader: &mut BadSector| {
+        let mut title = over_one_extent(0x1200, 20_000);
+        probe_and_set_forced(reader, &mut title, &mut cache, None);
+    };
+    probe(&mut reader);
+    let first = reader.calls;
+    for _ in 0..9 {
+        probe(&mut reader);
+    }
+    assert!(reader.calls <= 2 * first, "{} after {first}", reader.calls);
+}

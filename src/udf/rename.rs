@@ -905,6 +905,24 @@ mod tests {
 
     const FOLDER: &[NameRule] = crate::whole_disc::DECRYPTED_NAME_RULES;
 
+    #[test]
+    fn bytes_past_the_information_length_do_not_stop_a_rename() {
+        let mut fixture = rename_fixture_at("/", None);
+        let owner = fixture.owner_lba as usize * SECTOR_BYTES;
+        let tag = u16::from_le_bytes([fixture.image[owner], fixture.image[owner + 1]]);
+        let ea_at = owner + if tag == 261 { 168 } else { 208 };
+        let l_ea = u32::from_le_bytes(fixture.image[ea_at..ea_at + 4].try_into().unwrap());
+        let ad = ea_at + 8 + l_ea as usize;
+        // One whole sector recorded: the list, then padding that is no descriptor.
+        fixture.image[ad..ad + 4].copy_from_slice(&2048u32.to_le_bytes());
+        let list_end = fixture.data_at + fixture.data_len;
+        fixture.image[list_end..fixture.data_at + SECTOR_BYTES].fill(0xEE);
+        let mut raw = crate::test_util::MemSource::new(fixture.image);
+        let fs = super::super::read_filesystem(&mut raw).expect("mount");
+        let patches = fs.name_patches(&mut raw, FOLDER).expect("rename plan");
+        assert!(!patches.is_empty());
+    }
+
     // The product rule renames the root directory's `AACS` FID (a directory, bit 0x02) to
     // `SCAA`: only that name and the checksums covering it change; every AACS file, OEM,
     // reads back under `/SCAA`.
