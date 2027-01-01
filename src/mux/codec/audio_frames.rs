@@ -24,6 +24,8 @@ use crate::mux::timeline::DISCONTINUITY_BACKSTEP_NS;
 const MAX_HOLD: usize = 64 * 1024;
 // Most bytes buffered across packets before the stream is judged corrupt and the packet dropped.
 const MAX_BUFFERED: usize = 1024 * 1024;
+// Longest search for the header behind a free-format MPEG one (the Layer II ceiling).
+const MAX_FREE_SEARCH: usize = 1152 * 4;
 
 // Test-only counts of the bytes searched for twin candidates and walked to place locks,
 // pinning those work bounds.
@@ -185,17 +187,19 @@ impl AudioFrames {
         // Preserve the existing raw-AAC/nonframed passthrough contract. Once
         // sync has been seen, later nonsync bytes are continuations, not units.
         let mut data = &pes.data[..];
-        if !self.framed && self.buf.is_empty() && data[0] != 0xff {
-            // A stream joined mid-frame: drop the fragment before a confirmed header.
-            if let Some(at) = self.first_confirmed_header(data) {
-                tracing::debug!(target: "mux", bytes = at, "skipped a leading partial audio frame");
-                data = &data[at..];
+        let first = !self.framed && self.buf.is_empty();
+        if first && !self.opens_with_frame(data) {
+            match self.first_confirmed_header(data) {
+                // A stream joined mid-frame: drop the fragment before a confirmed header.
+                Some(at) => {
+                    tracing::debug!(target: "mux", bytes = at, "skipped a leading partial audio frame");
+                    data = &data[at..];
+                }
+                // Nothing here proves a header: the first frame must chain. Raw AAC passes as it is.
+                None => self.unlocked |= data[0] == 0xff || !self.sync.unframed,
             }
         }
-        let headless = !self.framed && self.buf.is_empty() && data[0] != 0xff;
-        // MPEG audio has no headerless form: these bytes end a frame cut before the start, so
-        // they are skipped and the first frame must chain.
-        self.unlocked |= headless && !self.sync.unframed;
+        let headless = first && data[0] != 0xff;
         if headless && self.sync.unframed {
             self.raw_packets += 1;
             self.tally.record_kept();
@@ -353,6 +357,25 @@ impl AudioFrames {
         frames
     }
 
+    // Whether the packet's first byte opens a frame. A header is doubted only if its frame ends
+    // inside the packet with no sync behind it while the chained frames further on have another key.
+    fn opens_with_frame(&self, data: &[u8]) -> bool {
+        let mask = self.sync.mask;
+        let sync = |d: &[u8]| {
+            d.first().is_none_or(|&b| b == 0xff) && d.get(1).is_none_or(|&b| b & mask == mask)
+        };
+        if !sync(data) {
+            return false;
+        }
+        let Some(next) = (self.sync.frame_len)(data).and_then(|n| data.get(n..)) else {
+            return true;
+        };
+        sync(next)
+            || self
+                .first_confirmed_header(data)
+                .is_none_or(|i| (self.sync.fixed)(&data[i..]) == (self.sync.fixed)(data))
+    }
+
     // Two AUs cannot end at one byte. While resyncing, a candidate with another header inside it
     // ending where it ends is ambiguous (either may be a false header in corrupt payload), so
     // both are refused: one good frame lost rather than a junk AU emitted.
@@ -374,19 +397,29 @@ impl AudioFrames {
         *budget = left;
         #[cfg(test)]
         TWIN_BYTES.with(|c| c.set(c.get() + span));
-        let inner = (1..span).any(|i| {
+        for i in 1..span {
             let d = &data[i..];
-            if d[0] != 0xff {
-                return false;
+            if d[0] != 0xff
+                || d.get(1)
+                    .is_none_or(|b| b & self.sync.mask != self.sync.mask)
+            {
+                continue;
             }
             // MPEG bitrate index 0 (free format) is sized by a search for the next header.
-            #[cfg(test)]
             if !self.sync.unframed && d.get(2).is_some_and(|b| b >> 4 == 0) {
-                TWIN_BYTES.with(|c| c.set(c.get() + d.len().min(1152 * 4)));
+                let cost = d.len().min(MAX_FREE_SEARCH);
+                let Some(left) = budget.checked_sub(cost) else {
+                    return (false, None);
+                };
+                *budget = left;
+                #[cfg(test)]
+                TWIN_BYTES.with(|c| c.set(c.get() + cost));
             }
-            (self.sync.frame_len)(d) == Some(n - i)
-        });
-        (inner, inner.then_some(at + n))
+            if (self.sync.frame_len)(d) == Some(n - i) {
+                return (true, Some(at + n));
+            }
+        }
+        (false, None)
     }
 
     // Outside a resync every header stands. Inside one, a frame counts if a valid header
