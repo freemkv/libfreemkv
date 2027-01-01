@@ -350,7 +350,6 @@ fn css_dvd_disc(vts: Vec<u8>) -> crate::udf::fixture::MemDisc {
 // the token in `opts.halt` has to reach the crack, not a hardcoded `None`.
 #[test]
 fn scan_image_css_crack_honours_the_halt_token() {
-    use crate::udf::fixture::*;
     let vts = dvd_vts_bytes(1000, 10, 200); // a ~190-sector clear extent
     let mut disc = css_dvd_disc(vts);
     let halt = crate::halt::Halt::new();
@@ -6019,7 +6018,6 @@ fn read_mkb_content_releases_the_padding_capacity() {
 // A Stop during the image scan's forced-subtitle probe must not yield Ok(Disc).
 #[test]
 fn scan_image_stopped_during_forced_probe_is_halted() {
-    use crate::udf::fixture::*;
     let mut vts = dvd_vts_bytes(1000, 10, 200);
     // One "en" subpicture, carried by SPST_CTL 0.
     vts[0x254..0x256].copy_from_slice(&1u16.to_be_bytes());

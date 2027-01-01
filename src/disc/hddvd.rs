@@ -1059,9 +1059,8 @@ impl Disc {
             }
             let lower = e.name.to_ascii_lowercase();
             if lower.ends_with(HDDVD_CLIP_EXT) {
-                // Bounded by MAX_HDDVD_CLIPS. Surplus entries are DROPPED, not
-                // `break`ed on, so a crafted disc can't hide the `.vti` behind
-                // a wall of `.evo` names (each clip costs an ICB read + probe).
+                // Entries past MAX_HDDVD_CLIPS are dropped, not `break`ed on, so a wall of
+                // `.evo` names (each costs an ICB read + probe) can't hide the `.vti`.
                 // A name listed twice is one clip: a lookup by path finds the first.
                 let first = listed.insert(lower);
                 if first && clips.len() < MAX_HDDVD_CLIPS {

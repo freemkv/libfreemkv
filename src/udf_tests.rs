@@ -3241,7 +3241,9 @@ fn build_dir_icb_flagged(ad_type: u16, body: &[u8]) -> [u8; 2048] {
     let mut icb = [0u8; 2048];
     icb[0..2].copy_from_slice(&266u16.to_le_bytes());
     icb[34..36].copy_from_slice(&ad_type.to_le_bytes());
-    icb[56..64].copy_from_slice(&(body.len() as u64).to_le_bytes());
+    // Only an embedded list's length is known here; 0 states none.
+    let info = if ad_type == 3 { body.len() as u64 } else { 0 };
+    icb[56..64].copy_from_slice(&info.to_le_bytes());
     icb[208..212].copy_from_slice(&0u32.to_le_bytes()); // L_EA
     icb[212..216].copy_from_slice(&(body.len() as u32).to_le_bytes()); // L_AD
     icb[216..216 + body.len()].copy_from_slice(body);
