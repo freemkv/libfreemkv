@@ -266,10 +266,23 @@ fn probe_evo_streams(
             }
             let n = left.min(remaining).min(512) as u16;
             let chunk = &mut buf[..n as usize * crate::consts::SECTOR_BYTES];
-            match reader.read_sectors(lba, n, chunk, false) {
-                Ok(_) => {
-                    let pkts = demux.feed(chunk);
+            // A read that gives no whole sector is a failed one.
+            let read = match reader.read_sectors(lba, n, chunk, false) {
+                Ok(got) if got < crate::consts::SECTOR_BYTES => {
+                    Err(crate::error::Error::DiscRead {
+                        sector: u64::from(lba),
+                        status: None,
+                        sense: None,
+                    })
+                }
+                read => read,
+            };
+            let step = match read {
+                Ok(got) => {
+                    let served = got.min(chunk.len()) / crate::consts::SECTOR_BYTES;
+                    let pkts = demux.feed(&chunk[..served * crate::consts::SECTOR_BYTES]);
                     sample_packets(pkts, &mut videos, &mut audio, &mut unlisted, faults > 0);
+                    served as u32
                 }
                 // A Stop or a dead bus surfaces HERE. Swallowing it like other read errors
                 // would report an un-probed clip as probed.
@@ -295,11 +308,12 @@ fn probe_evo_streams(
                     if faults >= MAX_PROBE_FAULTS {
                         break 'outer;
                     }
+                    u32::from(n)
                 }
-            }
-            lba += n as u32;
-            left -= n as u32;
-            remaining -= n as u32;
+            };
+            lba += step;
+            left -= step;
+            remaining -= step;
         }
     }
     let pkts = demux.flush();
@@ -380,6 +394,9 @@ fn probe_evo_streams(
     Ok(streams)
 }
 
+// The private_stream_1 sub-ids of HD DVD's DD+ tracks.
+const DD_PLUS_SUB_IDS: std::ops::RangeInclusive<u8> = 0xC0..=0xC7;
+
 // The extended stream id, and its VC-1 main and sub video extensions.
 const EXTENDED_STREAM_ID: u8 = 0xFD;
 const VC1_STREAM_ID_EXT: u8 = 0x55;
@@ -411,7 +428,7 @@ fn note_unlisted(
 ) {
     let Some(sub) = pkt.sub_stream_id else { return };
     let missed = match pkt.stream_id {
-        PRIVATE_STREAM_1 => (0x80..=0xCF).contains(&sub) && !(0xC0..=0xC7).contains(&sub),
+        PRIVATE_STREAM_1 => (0x80..=0xCF).contains(&sub) && !DD_PLUS_SUB_IDS.contains(&sub),
         EXTENDED_STREAM_ID => !matches!(sub, VC1_STREAM_ID_EXT | VC1_SUB_VIDEO_EXT),
         _ => false,
     };
@@ -459,7 +476,7 @@ fn collect_es(
         }
     } else if pkt.stream_id == PRIVATE_STREAM_1
         && let Some(sub) = pkt.sub_stream_id
-        && (0xC0..=0xC7).contains(&sub)
+        && DD_PLUS_SUB_IDS.contains(&sub)
     {
         let slot = audio.entry(sub).or_default();
         if slot.len() < EVO_ES_SAMPLE_CAP {
