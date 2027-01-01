@@ -757,7 +757,9 @@ fn a_dead_bus_while_keying_a_group_is_the_bus_error() {
 
     // In the crack: this group has no title set to borrow a key from.
     let mut src = SampleSource::new(2000, |_| Some(bus_fault()));
-    let r = key_group(&[], &group(1, None), &mut src, &set, None);
+    let mut lone = group(1, None);
+    lone.spans = set.clone();
+    let r = key_group(&[], &lone, &mut src, None);
     assert!(is_bus(r.err()));
     assert_eq!(src.reads.len(), 1, "{:?}", src.reads);
 
@@ -765,8 +767,9 @@ fn a_dead_bus_while_keying_a_group_is_the_bus_error() {
     let titles = [group(1, Some(A))];
     let mut menu = group(1, None);
     menu.relative = Some(0);
+    menu.spans = set.clone();
     let mut src = SampleSource::new(2000, |_| Some(bus_fault()));
-    let r = key_group(&titles, &menu, &mut src, &set, None);
+    let r = key_group(&titles, &menu, &mut src, None);
     assert!(is_bus(r.err()));
     assert_eq!(src.reads.len(), 1, "{:?}", src.reads);
 
@@ -923,7 +926,7 @@ fn a_failed_sample_does_not_rule_out_the_title_sets_key() {
     let mut menu = group(1, None);
     menu.relative = Some(0);
     menu.spans = spans(&[(0, 8)]);
-    let got = key_group(&groups, &menu, &mut src, &menu.spans, None);
+    let got = key_group(&groups, &menu, &mut src, None);
     assert!(
         matches!(got, Ok(DecryptKeys::Css { title_key }) if title_key == A),
         "the title set's key verifies on the menu's packs"
