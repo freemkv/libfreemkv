@@ -947,6 +947,8 @@ fn build_ps_pipeline(
         sector_count: capacity,
     };
     let n = capacity.min(HEAD_SECTORS);
+    // A probe delivers nothing: what it blanks is counted when the mux reads it.
+    let probe = crate::sector::deferred::hold();
     // `--raw` still scans a descrambled head where a crack reaches one; the mux stays raw.
     let head = if opts.raw {
         match read_head(&mut open(false)?, n, ISO_MUX_BATCH_SECTORS) {
@@ -963,6 +965,7 @@ fn build_ps_pipeline(
     } else {
         read_head(&mut stage, n, ISO_MUX_BATCH_SECTORS)?
     };
+    drop(probe);
     let scan = super::mpg::scan::scan(&head)
         .ok_or_else(|| -> io::Error { crate::error::Error::NoStreams.into() })?;
     let streams = scan.streams;
