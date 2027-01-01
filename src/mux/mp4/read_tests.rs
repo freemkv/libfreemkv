@@ -2805,7 +2805,7 @@ fn frame_rate_and_duration_are_derived() {
 fn mpeg_audio_layer_reads_the_frame_header_directly() {
     let layer = |bytes: &[u8], offset: u64| {
         let mut c = std::io::Cursor::new(bytes.to_vec());
-        mpeg_audio_layer(&mut c, bytes.len() as u64, offset)
+        mpeg_audio_layer(&mut c, bytes.len() as u64, offset).unwrap()
     };
     assert_eq!(layer(&[0xFF, 0xFD], 0), Some(Codec::Mp2));
     assert_eq!(layer(&[0xFF, 0xFB], 0), Some(Codec::Mp3));

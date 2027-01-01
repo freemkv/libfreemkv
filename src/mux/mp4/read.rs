@@ -590,20 +590,30 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 );
                 damage.hit(cut_bytes);
             }
-            // ISO 11172-3 layer field: `Mp3` from the esds OTI covers Layers I-III.
             let first = samples.next(&mut At::default());
-            if let (DiscStream::Audio(a), Some(first)) = (&mut stream, &first)
-                && a.codec == Codec::Mp3
-            {
-                a.codec = mpeg_audio_layer(&mut file, file_len, first.offset).unwrap_or(a.codec);
-            }
-            // A `dtsh`/`dtsl` entry does not say which DTS-HD: the first sample does.
-            if let (DiscStream::Audio(a), Some(first)) = (&mut stream, &first)
-                && a.codec == Codec::Dts
-                && dts_hd == Some(true)
-            {
-                a.codec = dts_hd_variant(&mut file, file_len, first.offset, first.size)
-                    .unwrap_or(a.codec);
+            if let (DiscStream::Audio(a), Some(first)) = (&mut stream, &first) {
+                let found = match a.codec {
+                    // ISO 11172-3 layer field: `Mp3` from the esds OTI covers Layers I-III.
+                    Codec::Mp3 => mpeg_audio_layer(&mut file, file_len, first.offset),
+                    // A `dtsh`/`dtsl` entry does not say which DTS-HD: the first sample does.
+                    Codec::Dts if dts_hd == Some(true) => {
+                        dts_hd_variant(&mut file, file_len, first.offset, first.size)
+                    }
+                    _ => Ok(None),
+                };
+                match found {
+                    Ok(codec) => a.codec = codec.unwrap_or(a.codec),
+                    Err(e) => {
+                        tracing::warn!(
+                            track = track_idx,
+                            codec = ?a.codec,
+                            error = %e,
+                            "mp4: the first audio sample could not be read; the codec is the \
+                             one its sample entry states"
+                        );
+                        damage.hit(0);
+                    }
+                }
             }
             // `stsc` is not empty here, so its header is whole.
             if stsc_cut {
@@ -1516,22 +1526,26 @@ fn hdr_from_cicp(cicp: Option<MeasuredCicp>, dolby_vision: bool) -> HdrFormat {
 }
 
 /// Codec from the layer bits of the MPEG audio frame header at `offset`: Layer II is
-/// `Mp2`, Layer III `Mp3`; unreadable or Layer I gives `None` (caller keeps its label).
-fn mpeg_audio_layer<R: Read + Seek>(file: &mut R, file_len: u64, offset: u64) -> Option<Codec> {
-    if offset.checked_add(2)? > file_len {
-        return None;
+/// `Mp2`, Layer III `Mp3`; Layer I or no header gives `None` (caller keeps its label).
+fn mpeg_audio_layer<R: Read + Seek>(
+    file: &mut R,
+    file_len: u64,
+    offset: u64,
+) -> io::Result<Option<Codec>> {
+    if offset.checked_add(2).is_none_or(|end| end > file_len) {
+        return Ok(None);
     }
-    file.seek(SeekFrom::Start(offset)).ok()?;
+    file.seek(SeekFrom::Start(offset))?;
     let mut h = [0u8; 2];
-    file.read_exact(&mut h).ok()?;
+    file.read_exact(&mut h)?;
     if h[0] != 0xFF || h[1] & 0xE0 != 0xE0 {
-        return None;
+        return Ok(None);
     }
-    match (h[1] >> 1) & 3 {
+    Ok(match (h[1] >> 1) & 3 {
         2 => Some(Codec::Mp2),
         1 => Some(Codec::Mp3),
         _ => None,
-    }
+    })
 }
 
 // The DTS-HD variant of the sample at `offset`, from its first 64 KiB.
@@ -1540,15 +1554,15 @@ fn dts_hd_variant<R: Read + Seek>(
     file_len: u64,
     offset: u64,
     size: u32,
-) -> Option<Codec> {
+) -> io::Result<Option<Codec>> {
     let len = size.min(64 << 10);
-    if offset.checked_add(u64::from(len))? > file_len {
-        return None;
+    if (offset.checked_add(u64::from(len))).is_none_or(|end| end > file_len) {
+        return Ok(None);
     }
-    file.seek(SeekFrom::Start(offset)).ok()?;
+    file.seek(SeekFrom::Start(offset))?;
     let mut au = vec![0u8; len as usize];
-    file.read_exact(&mut au).ok()?;
-    super::audio::dts_hd_codec(&au)
+    file.read_exact(&mut au)?;
+    Ok(super::audio::dts_hd_codec(&au))
 }
 
 /// Nearest standard frame rate (the muxer's table) to the mean `stts` delta, else `Unknown`.
