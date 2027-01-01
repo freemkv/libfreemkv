@@ -560,6 +560,9 @@ fn unmapped_file(
     );
     *done_bytes = done_bytes.saturating_add(pf.size);
     *done_unreadable = done_unreadable.saturating_add(pf.size);
+    if pf.size > 0 {
+        ctx.stats.add_skip(pf.size);
+    }
     report(ctx, *done_bytes, *done_unreadable, total_bytes);
     let fr = FileResult {
         path: pf.host_rel.clone(),
@@ -601,6 +604,9 @@ fn extract_one_file<S: SectorSource>(
         let gap = pf.size - n as u64;
         fr.bytes_unreadable = gap;
         *done_unreadable = done_unreadable.saturating_add(gap);
+        if gap > 0 {
+            ctx.stats.add_skip(gap);
+        }
         file.finish()?;
         fr.complete = true;
         *done_bytes = done_bytes.saturating_add(pf.size);
@@ -705,6 +711,7 @@ fn extract_one_file<S: SectorSource>(
         fr.bytes_unreadable = fr.bytes_unreadable.saturating_add(gap);
         *done_unreadable = done_unreadable.saturating_add(gap);
         *done_bytes = done_bytes.saturating_add(gap);
+        ctx.stats.add_skip(gap);
     }
     file.finish()?;
     fr.complete = true;

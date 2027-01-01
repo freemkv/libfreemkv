@@ -86,7 +86,8 @@ impl Stats {
         }
     }
 
-    // One read error zero-filled `bytes` of output.
+    // One loss of `bytes` of output: a zero-filled read error, a file that could not be located,
+    // or a file's missing tail.
     pub(crate) fn add_skip(&self, bytes: u64) {
         self.read_skips.fetch_add(1, Ordering::Relaxed);
         self.bytes_lost.fetch_add(bytes, Ordering::Relaxed);
@@ -104,10 +105,10 @@ impl Stats {
 /// A snapshot of [`Stats`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LossReport {
-    /// Zero-filled read-error skips: one per skipped read (live mux) or lossy batch
-    /// (extract); the byte count is `bytes_lost`.
+    /// Losses: one per skipped read (live mux) or lossy batch, file lost whole or missing
+    /// tail (extract); the byte count is `bytes_lost`.
     pub read_skips: u64,
-    /// Bytes those skips zero-filled (blanked AACS units are not included).
+    /// Bytes those losses cost (blanked AACS units are not included).
     pub bytes_lost: u64,
     /// Damaged AACS units blanked (each one whole 6144-byte unit of zeros).
     pub units_blanked: u64,
