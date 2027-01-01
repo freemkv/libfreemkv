@@ -8,7 +8,7 @@
 //! own key material via [`KeySpec`], forwarded to [`ScanOptions`] at scan time.
 
 use crate::disc::{Disc, DiscId, DriveCredentials, ScanOptions};
-use crate::drive::{Drive, find_drive};
+use crate::drive::Drive;
 use crate::error::{Error, Result};
 use crate::halt::{Halt, Liveness};
 use crate::keysource::KeySource;
@@ -30,7 +30,7 @@ pub enum DeviceTarget {
     /// Open this exact device path (e.g. `/dev/sg0`).
     Path(PathBuf),
     /// Enumerate drives and pick one that currently has media
-    /// (see [`find_drive`]).
+    /// (see [`find_drive`](crate::find_drive)).
     Autodetect,
 }
 
@@ -126,7 +126,7 @@ fn restore_key_sources(spec: &mut KeySpec, opts: &mut ScanOptions, took: bool) {
 impl DiscSession {
     /// Open a drive and bring the SCSI transport up.
     ///
-    /// Resolves the device (`Autodetect` → [`find_drive`]), opens it (FATAL —
+    /// Resolves the device (`Autodetect` → [`find_drive`](crate::find_drive)), opens it (FATAL —
     /// the only hard failure here), then runs `wait_ready` → `init` →
     /// `probe_disc`. Those three are ADVISORY: a failure is logged and discarded, and
     /// the later [`Self::scan`] is the authoritative gate. A `wait_ready` that ends on
@@ -135,11 +135,7 @@ impl DiscSession {
     pub fn open(target: DeviceTarget, spec: KeySpec) -> Result<DiscSession> {
         let drive = match target {
             DeviceTarget::Path(ref path) => Drive::open(path)?,
-            // Autodetect yields an already-opened drive; a missing drive is a
-            // typed `DeviceNotFound` the application maps to its own message.
-            DeviceTarget::Autodetect => find_drive().ok_or_else(|| Error::DeviceNotFound {
-                path: String::new(),
-            })?,
+            DeviceTarget::Autodetect => crate::drive::autodetect(None)?,
         };
         Self::bring_up(drive, spec, None)
     }
@@ -151,13 +147,7 @@ impl DiscSession {
     pub fn open_with(target: DeviceTarget, spec: KeySpec, halt: &Halt) -> Result<DiscSession> {
         let drive = match target {
             DeviceTarget::Path(ref path) => Drive::open_with(path, halt)?,
-            DeviceTarget::Autodetect => {
-                let mut drive = find_drive().ok_or_else(|| Error::DeviceNotFound {
-                    path: String::new(),
-                })?;
-                drive.attach(halt);
-                drive
-            }
+            DeviceTarget::Autodetect => crate::drive::autodetect(Some(halt))?,
         };
         Self::bring_up(drive, spec, Some(halt.clone()))
     }
