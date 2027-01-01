@@ -697,8 +697,11 @@ fn clinit_enum_fields(class: &super::class_reader::ClassFile) -> EnumFields {
     let mut ordinals: HashMap<&str, u16> = HashMap::new();
     // The constant the instruction just before pushed.
     let mut pushed: Option<u16> = None;
+    // Whether the instruction just before pushed a null.
+    let mut after_null = false;
     for insn in code.instructions() {
         let copied = pushed.take();
+        let null = std::mem::replace(&mut after_null, insn.opcode == ACONST_NULL);
         if insn.opcode != GETSTATIC && insn.opcode != PUTSTATIC {
             continue;
         }
@@ -723,6 +726,10 @@ fn clinit_enum_fields(class: &super::class_reader::ClassFile) -> EnumFields {
             } else {
                 None
             };
+            continue;
+        }
+        // `static Lang current = null;`: a field that holds no constant takes no ordinal.
+        if null {
             continue;
         }
         // Cap retained bytes too, not just the count — a CONSTANT_Utf8 name
