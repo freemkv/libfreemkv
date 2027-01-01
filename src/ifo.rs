@@ -505,6 +505,12 @@ pub fn bcd_to_secs(bcd: &[u8]) -> f64 {
     }
 }
 
+// Whether hours, minutes and seconds of a playback time are BCD. The frame byte is left out: it
+// is worth less than a second.
+fn bcd_time_valid(t: &[u8]) -> bool {
+    t.iter().take(3).all(|b| b >> 4 <= 9 && b & 0x0F <= 9)
+}
+
 /// Decode one BCD byte to its decimal value.
 /// Returns 0 for invalid BCD (digit > 9).
 fn bcd_byte(b: u8) -> u32 {
@@ -982,15 +988,33 @@ fn parse_vts(
     let bup = format!("/VIDEO_TS/VTS_{vts_number:02}_0.BUP");
     let used = match parse_vts_file(reader, udf, &bup, &path, vts_number, titles_info) {
         Ok(ts) if partial.as_ref().is_none_or(|p| rank(&ts) > rank(p)) => {
-            tracing::warn!(target: "freemkv::scan", vts = vts_number, "VTS IFO bad; using BUP");
+            tracing::warn!(
+                target: "freemkv::scan",
+                vts = vts_number,
+                code = err.as_ref().map(|e: &Error| e.code()),
+                "VTS IFO bad; using BUP"
+            );
             ts
         }
         Err(e) if fatal_read_of(reader, &e) => return Err(e),
-        _ => match (partial, err) {
-            (Some(ts), _) => ts,
-            (None, Some(e)) => return Err(e),
-            (None, None) => return Err(Error::IfoParse),
-        },
+        other => {
+            // The same fault in both is said once, by the caller.
+            if let Err(e) = &other
+                && err.as_ref().is_none_or(|i| i.code() != e.code())
+            {
+                tracing::warn!(
+                    target: "freemkv::scan",
+                    vts = vts_number,
+                    code = e.code(),
+                    "VTS IFO incomplete or damaged, and its BUP cannot be used"
+                );
+            }
+            match (partial, err) {
+                (Some(ts), _) => ts,
+                (None, Some(e)) => return Err(e),
+                (None, None) => return Err(Error::IfoParse),
+            }
+        }
     };
     if rank(&used).1 < used.titles.len() {
         tracing::warn!(target: "freemkv::scan", vts = vts_number, "the part table in use does not place every title; the rest are matched to PGCs by position");
@@ -1372,8 +1396,8 @@ pub(crate) fn cell_sectors(first: u32, last: u32) -> u32 {
 }
 
 // `DvdTitle::reach`: the PGCs the parts name (none read: unknown) and their NextPGCN
-// chains, each in cell order (PGC mode 0), uncut, with commands that never leave it, the
-// chains acyclic, and no part links between PGCs. `own` is the title's PGC (0-based).
+// chains, each in cell order (PGC mode 0), uncut, no cell inverted, commands never leaving it,
+// acyclic, and no part links between PGCs. `own` is the title's PGC (0-based).
 fn title_reach(
     data: &[u8],
     pgcit_offset: usize,
@@ -1399,7 +1423,10 @@ fn title_reach(
         let offset = pgcit_offset.checked_add(be_u32(data, entry + 4).ok()? as usize)?;
         let title = parse_pgc(data, offset, 0).ok()?;
         by_part |= command_flow_in_order(data, offset)?;
-        if title.truncated || byte_at(data, offset + PGC_PG_PLAYBACK_MODE).ok()? != 0 {
+        if title.truncated
+            || title.has_inverted_cell()
+            || byte_at(data, offset + PGC_PG_PLAYBACK_MODE).ok()? != 0
+        {
             return None;
         }
         let to = usize::from(be_u16(data, offset + PGC_NEXT_PGCN).ok()?).checked_sub(1);
@@ -1700,10 +1727,18 @@ pub(crate) fn parse_pgc(data: &[u8], pgc_offset: usize, chapters: u16) -> Result
         );
     }
 
-    // Recalculate duration from cell times if PGC-level time is zero. Like the PGC time and
-    // the chapter marks, it counts an angle block once.
-    let duration_secs = if duration_secs == 0.0 && !cells.is_empty() {
+    // Recalculate duration from cell times if PGC-level time is zero or holds an invalid digit,
+    // which reads short. Like the PGC time and the chapter marks, it counts an angle block once.
+    let duration_secs = if cells.is_empty() {
+        duration_secs
+    } else if duration_secs == 0.0 {
         cells_secs(&cells)
+    } else if !bcd_time_valid(time_bytes) {
+        tracing::warn!(
+            target: "freemkv::scan",
+            "a PGC's playback time holds an invalid digit; its cells' own times are used"
+        );
+        cells_secs(&cells).max(duration_secs)
     } else {
         duration_secs
     };
