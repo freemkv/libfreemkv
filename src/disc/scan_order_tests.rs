@@ -544,7 +544,8 @@ fn each_login_failure_is_recorded_as_its_own_error() {
     };
     let mut unsigned = test_hc();
     unsigned.certificate[91] ^= 1;
-    let cases: [(Vec<_>, fn(&mut AkeMemTransport), u16, usize); 4] = [
+    type Break = fn(&mut AkeMemTransport);
+    let cases: [(Vec<_>, Break, u16, usize); 4] = [
         (vec![], |_| {}, E_AACS_NO_HOST_CERT, 0),
         (vec![unsigned], |_| {}, E_AACS_NO_USABLE_HOST_CERT, 0),
         (

@@ -1604,6 +1604,6 @@ fn a_certificate_on_the_disc_s_revocation_list_is_passed_over() {
         };
         let r = Disc::do_handshake_cert(&mut drive, &opts, mkb);
         assert!(matches!(r, Err(CertRouteFailure::HostCertRejected)));
-        assert_eq!(*sent.lock().unwrap(), [want.certificate.clone()]);
+        assert_eq!(*sent.lock().unwrap(), [&want.certificate[..]]);
     }
 }
