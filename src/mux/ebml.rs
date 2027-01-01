@@ -1,7 +1,8 @@
-//! EBML (Extensible Binary Meta Language) write primitives for Matroska.
+//! EBML (Extensible Binary Meta Language) primitives for Matroska.
 //!
-//! EBML uses variable-length integers for element IDs and sizes.
-//! This module provides low-level writers for constructing MKV files.
+//! EBML uses variable-length integers for element IDs and sizes. This module holds the
+//! writers, the bounded readers for untrusted input, and the element and codec ID tables
+//! that the muxer and the demuxer share.
 
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
@@ -135,6 +136,19 @@ pub fn write_binary(w: &mut impl Write, id: u32, data: &[u8]) -> io::Result<()> 
     write_id(w, id)?;
     write_size(w, data.len() as u64)?;
     w.write_all(data)
+}
+
+/// A Void element (0xEC) that occupies EXACTLY `total_len` bytes in place: 1-byte
+/// id + 1-byte size VINT + zeroed payload. Used to neutralise a fixed element
+/// without shifting the bytes after it. `total_len` must be in `2..=128`: a
+/// 127-byte payload would need size byte 0xFF, the reserved unknown-size VINT.
+pub fn void_element(total_len: usize) -> io::Result<Vec<u8>> {
+    if !(2..=128).contains(&total_len) {
+        return Err(crate::error::Error::MkvUnencodable.into());
+    }
+    let mut v = vec![VOID as u8, 0x80 | (total_len - 2) as u8];
+    v.resize(total_len, 0);
+    Ok(v)
 }
 
 /// Start a master element: write ID + placeholder size.
@@ -462,18 +476,6 @@ pub const SEEK: u32 = 0x4DBB;
 /// is written) so it carries no meaning to a parser.
 pub const VOID: u32 = 0xEC;
 
-/// A Void element (0xEC) that occupies EXACTLY `total_len` bytes in place: 1-byte
-/// id + 1-byte size VINT + zeroed payload. Used to neutralise a fixed element
-/// without shifting the bytes after it. `total_len` must be in `2..=128`: a
-/// 127-byte payload would need size byte 0xFF, the reserved unknown-size VINT.
-pub fn void_element(total_len: usize) -> io::Result<Vec<u8>> {
-    if !(2..=128).contains(&total_len) {
-        return Err(crate::error::Error::MkvUnencodable.into());
-    }
-    let mut v = vec![VOID as u8, 0x80 | (total_len - 2) as u8];
-    v.resize(total_len, 0);
-    Ok(v)
-}
 pub const SEEK_ID: u32 = 0x53AB;
 pub const SEEK_POSITION: u32 = 0x53AC;
 
@@ -514,9 +516,9 @@ pub const FIELD_ORDER: u32 = 0x9D;
 // FlagInterlaced values: 1 = interlaced, 2 = progressive (0 = undetermined).
 pub const INTERLACED_INTERLACED: u64 = 1;
 pub const INTERLACED_PROGRESSIVE: u64 = 2;
-// FieldOrder (RFC 9559 element 0x9D): 1 = TFF, 6 = BFF, 0 = progressive. Falls
-// back to TFF when top_field_first isn't measured (most interlaced content is TFF).
-// 0xFF is our sentinel for "undetermined / omit the element".
+// FieldOrder (RFC 9559 element 0x9D): 1 = TFF, 6 = BFF, 0 = progressive. Written only when
+// measured or declared by the source. 0xFF is our sentinel for "undetermined": the element
+// is left out.
 pub const FIELD_ORDER_TFF: u8 = 1;
 /// Bottom-field-first (RFC 9559 element 0x9D = 6). Emitted when the bitstream's
 /// measured top_field_first is false.
@@ -571,8 +573,8 @@ pub const BLOCK_ADD_ID: u32 = 0xEE;
 /// ReferenceBlock (RFC 9559 element 0xFB, child of BlockGroup) — signed
 /// timestamp (in TimestampScale ticks) of a block this one references, relative
 /// to this block's own timestamp. Its PRESENCE marks the Block as non-keyframe
-/// (a keyframe Block in a BlockGroup carries none). Written for non-keyframe
-/// video frames that must live in a BlockGroup to carry an MVC BlockAdditional.
+/// (a keyframe Block in a BlockGroup carries none). Written for every non-keyframe
+/// video frame stored in a BlockGroup.
 pub const REFERENCE_BLOCK: u32 = 0xFB;
 /// DiscardPadding (RFC 9559 §5.1.3.5.7): signed ns of decoded audio to drop.
 pub const DISCARD_PADDING: u32 = 0x75A2;
