@@ -374,8 +374,9 @@ impl std::fmt::Debug for InputOptions {
 /// Open a PES input stream (produces PES frames) for the run `ctx`: [`open_source`] then the
 /// PES stream of `opts.title_index`. Every input scheme opens here, `disc://` included (the
 /// drive is brought up and scanned with default [`crate::disc::ScanOptions`]). Its halt
-/// reaches the scan, crack, reads and demux and the network and stdin receives (`mkv://`
-/// and `mp4://` check it at each file read); image and PS reads report `BytesRead`; stats count loss.
+/// reaches the scan, crack, reads and demux and the network and stdin receives (`mkv://` and
+/// `mp4://` check it at each file read); image and PS reads report `BytesRead`; stats count
+/// loss.
 ///
 /// [`open_source`]: super::source::open_source
 pub fn input(
@@ -841,9 +842,9 @@ fn iso_pipeline_tail(
     // drops alternate-phase units, frames drift out of place near a join —
     // undetectable by the tile check. Fall back to timestamps if mismatched.
     let feed_matches_spans = extents == full_extents;
-    // The mux does not tally decrypt-quality misses (`lost_bytes()` is read-loss
-    // only); a missing key is an up-front resolve failure. The DVD AC-3 probe below is
-    // diagnostics only (routing is the scanner's PGC AST_CTL map).
+    // Units the decryption stage blanks are counted in `lost_bytes()` and `errors()` through
+    // `with_blanked`; a missing key fails before this. The DVD AC-3 probe below is diagnostics
+    // only (routing is the scanner's PGC AST_CTL map).
     let mut title = title;
     if !feed_matches_spans {
         tracing::info!(
@@ -1021,15 +1022,13 @@ fn build_m2ts_pipeline(
     use super::meta;
 
     const M2TS_SCAN_BYTES: usize = 1024 * 1024;
-    // As meta::read_header accepts.
-    const MAX_HEADER_JSON: usize = 10 * 1024 * 1024;
     let mut head = vec![0u8; M2TS_SCAN_BYTES];
     fill(&mut reader, &mut head, 0)?;
     // A long FMKV header (magic, u32 length, JSON, padding) runs past the scan: read its rest.
     if head.len() == M2TS_SCAN_BYTES && head.starts_with(b"FMKV") {
         let json = u32::from_be_bytes([head[8], head[9], head[10], head[11]]) as usize;
-        let need = json.saturating_add(12).div_ceil(192).saturating_mul(192);
-        if json <= MAX_HEADER_JSON && need > head.len() {
+        let need = meta::header_len(json);
+        if json <= meta::MAX_JSON_SIZE && need > head.len() {
             let from = head.len();
             head.resize(need, 0);
             fill(&mut reader, &mut head, from)?;

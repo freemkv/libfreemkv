@@ -455,6 +455,17 @@ fn decode_codec_private(b64: &Option<String>) -> Option<Vec<u8>> {
         .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
 }
 
+/// Largest metadata JSON accepted.
+pub(super) const MAX_JSON_SIZE: usize = 10 * 1024 * 1024;
+
+/// Bytes of a header holding `json_len` bytes of JSON, padding included.
+pub(super) fn header_len(json_len: usize) -> usize {
+    json_len
+        .saturating_add(MAGIC.len() + 4)
+        .div_ceil(BD_SOURCE_PACKET_BYTES)
+        .saturating_mul(BD_SOURCE_PACKET_BYTES)
+}
+
 /// Write the metadata header to a writer. Padded to 192-byte boundary.
 pub fn write_header(w: &mut impl Write, meta: &M2tsMeta) -> io::Result<()> {
     // Serializing our own struct effectively cannot fail, but map the
@@ -467,7 +478,7 @@ pub fn write_header(w: &mut impl Write, meta: &M2tsMeta) -> io::Result<()> {
     // metadata, but a v1.0 primitive shouldn't truncate.
     let json_len = u32::try_from(json.len()).map_err(|_| crate::error::Error::NoMetadata)?;
     let raw_len = 8 + 4 + json.len(); // magic + len + json
-    let padded_len = raw_len.div_ceil(BD_SOURCE_PACKET_BYTES) * BD_SOURCE_PACKET_BYTES;
+    let padded_len = header_len(json.len());
     let padding = padded_len - raw_len;
 
     let mut magic = MAGIC;
@@ -489,8 +500,6 @@ pub fn write_header(w: &mut impl Write, meta: &M2tsMeta) -> io::Result<()> {
 /// Returns None if magic bytes don't match. Consumes header bytes on success.
 /// Caller handles seek-back on failure if needed (e.g. for fallback PMT scan).
 pub fn read_header(r: &mut impl Read) -> io::Result<Option<M2tsMeta>> {
-    const MAX_JSON_SIZE: usize = 10 * 1024 * 1024; // 10 MB
-
     // Read the first byte alone so a zero-byte stream (legitimate headerless
     // file) stays Ok(None), while a stream that truncates mid-magic surfaces as
     // an error rather than being masked as "no header".
@@ -545,7 +554,7 @@ pub fn read_header(r: &mut impl Read) -> io::Result<Option<M2tsMeta>> {
     // Skip padding to next 192-byte boundary (at most BD_SOURCE_PACKET_BYTES-1 bytes →
     // a stack buffer, no heap allocation).
     let raw_len = 8 + 4 + json_len;
-    let padded_len = raw_len.div_ceil(BD_SOURCE_PACKET_BYTES) * BD_SOURCE_PACKET_BYTES;
+    let padded_len = header_len(json_len);
     let padding = padded_len - raw_len;
     if padding > 0 {
         let mut skip = [0u8; BD_SOURCE_PACKET_BYTES];
