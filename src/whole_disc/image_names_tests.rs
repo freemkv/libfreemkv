@@ -156,6 +156,10 @@ fn an_unread_main_directory_keeps_the_names_as_damaged() {
 fn a_disc_with_both_names_keeps_them_as_a_collision() {
     let iso = iso(true);
     let e = plan_image_names(&iso.path, &[]).unwrap_err();
+    assert!(
+        matches!(&e, Error::DirNameCollision { host } if host == "/SCAA"),
+        "{e:?}"
+    );
     assert_eq!(NamesKept::from_plan_error(&e, &[]), NamesKept::Collision);
     assert_eq!(
         check_image_names(&iso.path, &[], true),

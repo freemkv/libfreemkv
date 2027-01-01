@@ -3506,3 +3506,64 @@ fn keyless_whole_disc_read_passes_a_clear_unit_split_across_extents() {
     ));
     assert!(matches!(read_second(&encrypted), Err(Error::DecryptFailed)));
 }
+
+// A folder whose entries are damaged is listed empty; the copy says it is not whole.
+#[test]
+fn a_damaged_folder_makes_the_copy_incomplete() {
+    let mut disc = two_clip_disc();
+    disc.put_bytes(PART_START + 23, &[0xEE; 2048]);
+    let out = TmpDir::new("damaged_folder");
+    let (res, events) = crate::testlog::capture(|| {
+        clear_disc().extract_tree(
+            &mut disc,
+            out.path(),
+            &ExtractOptions::default(),
+            &crate::ctx::Ctx::default(),
+        )
+    });
+    let res = res.expect("extract");
+    assert!(res.files.is_empty());
+    assert!(!res.complete);
+    assert!(
+        events
+            .iter()
+            .any(|e| e.level == tracing::Level::WARN && e.target == "freemkv::extract"),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_folder_nested_too_deep_makes_the_copy_incomplete() {
+    let mut dir = DirSpec {
+        name: "d".to_string(),
+        icb_lba: 28,
+        dir_data_lba: 29,
+        files: vec![file("lost.bin", 60, 5000, vec![1; 2048], true)],
+        subdirs: vec![],
+    };
+    // Eight levels below the root are listed; this is the ninth.
+    for level in (0..9u32).rev() {
+        // The root's one child is BDMV.
+        if level == 0 {
+            dir.name = "BDMV".to_string();
+        }
+        dir = DirSpec {
+            name: "d".to_string(),
+            icb_lba: 10 + level * 2,
+            dir_data_lba: 11 + level * 2,
+            files: Vec::new(),
+            subdirs: vec![dir],
+        };
+    }
+    let mut disc = build_disc(dir);
+    let out = TmpDir::new("too_deep");
+    let res = clear_disc()
+        .extract_tree(
+            &mut disc,
+            out.path(),
+            &ExtractOptions::default(),
+            &crate::ctx::Ctx::default(),
+        )
+        .expect("extract");
+    assert!(!res.complete);
+}

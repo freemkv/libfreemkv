@@ -398,7 +398,17 @@ fn scan_image_unreadable_crack_extent_reports_the_read_error() {
     let mut src = Truncated(&mut disc);
     let scanned = Disc::scan_image(&mut src, 500_000, &ScanOptions::default())
         .expect("an unreadable crack extent must not make the image unlistable");
-    assert!(scanned.css.is_none() && scanned.css_error.is_none());
+    // The read error is recorded; nothing showed CSS, so the disc is not called encrypted.
+    assert!(scanned.css.is_none() && !scanned.encrypted);
+    assert!(
+        matches!(scanned.css_error, Some(Error::DiscRead { .. })),
+        "{:?}",
+        scanned.css_error
+    );
+    assert!(matches!(
+        crate::keys::decrypt_status(&scanned, None),
+        crate::keys::DecryptStatus::NotEncrypted
+    ));
     let title = &scanned.titles[0];
     let read_fault = Error::DiscRead {
         sector: title.extents[0].start_lba as u64,
@@ -4128,9 +4138,11 @@ fn resolution_from_height_bucket_boundaries() {
     assert_eq!(Resolution::from_height(720), Resolution::R720p);
     assert_eq!(Resolution::from_height(721), Resolution::R1080p);
     assert_eq!(Resolution::from_height(1080), Resolution::R1080p);
-    assert_eq!(Resolution::from_height(1081), Resolution::R2160p);
+    assert_eq!(Resolution::from_height(1088), Resolution::R1080p);
+    assert_eq!(Resolution::from_height(1089), Resolution::R2160p);
     assert_eq!(Resolution::from_height(2160), Resolution::R2160p);
-    assert_eq!(Resolution::from_height(2161), Resolution::R4320p);
+    assert_eq!(Resolution::from_height(2176), Resolution::R2160p);
+    assert_eq!(Resolution::from_height(2177), Resolution::R4320p);
 }
 
 // ── AudioChannels::from_count ─────────────────────────────────────────
@@ -5694,6 +5706,29 @@ fn mapfile_for_regular_output_is_the_output_path_plus_suffix() {
     );
 }
 
+// The disc name of a `{name}-{id}.mapfile` path.
+fn mapfile_stem(p: &std::path::Path) -> Option<&str> {
+    let name = p.file_name()?.to_str()?.strip_suffix(".mapfile")?;
+    name.rsplit_once('-').map(|(stem, _)| stem)
+}
+
+#[test]
+fn mapfile_for_dev_null_differs_between_discs() {
+    let null = std::path::Path::new("/dev/null");
+    let path_of = |title: &str| {
+        let mut disc = make_test_disc(1_000, "VOLUME_ID");
+        disc.meta_title = Some(title.into());
+        disc.mapfile_for(null)
+    };
+    assert_ne!(
+        path_of("\u{6620}\u{753b}\u{4e00}\u{5dfb}"),
+        path_of("\u{6620}\u{753b}\u{4e8c}\u{5dfb}")
+    );
+    let p = make_test_disc(1_000, "CON").mapfile_for(null);
+    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    assert!(!name.starts_with("CON."), "a Windows device name: {name}");
+}
+
 // /dev/null output cannot host a sibling mapfile, so it's named from the
 // disc, sanitized to [A-Za-z0-9-_] since it's used verbatim as a filename.
 #[test]
@@ -5702,17 +5737,11 @@ fn mapfile_for_dev_null_sanitizes_the_disc_name() {
     // Keeps: alphanumeric, '-', '_'. Replaces: space, '!', non-ASCII.
     disc.meta_title = Some("A-B_c1 d!é".into());
     let p = disc.mapfile_for(std::path::Path::new("/dev/null"));
-    assert_eq!(
-        p.file_name().and_then(|n| n.to_str()),
-        Some("A-B_c1_d__.mapfile")
-    );
+    assert_eq!(mapfile_stem(&p), Some("A-B_c1_d__"));
     // The UDF volume id is the fallback when the disc has no META/DL title.
     disc.meta_title = None;
     let p = disc.mapfile_for(std::path::Path::new("/dev/null"));
-    assert_eq!(
-        p.file_name().and_then(|n| n.to_str()),
-        Some("VOLUME_ID.mapfile")
-    );
+    assert_eq!(mapfile_stem(&p), Some("VOLUME_ID"));
 }
 
 // Not a guessable shared-temp path: a fresh dir this process created
@@ -6052,7 +6081,8 @@ fn read_capacity_rejects_a_short_transfer_instead_of_reporting_one_sector() {
 /// The scan's metadata prefetch on a BD tree loads only what the scan parses: nav, clip,
 /// BD-J object, jar, META XML, the label config files beside the jars and the primary AACS
 /// files. Backups, duplicates, image assets and unread AACS files stay on the disc (a
-/// fallback read of one still works, unprefetched). Other trees keep every file.
+/// fallback read of one still works, unprefetched). Other trees keep every file but their VOB
+/// and EVO streams.
 #[test]
 fn scan_prefetches_only_the_files_a_bd_scan_parses() {
     for p in [
@@ -6096,6 +6126,13 @@ fn scan_prefetches_only_the_files_a_bd_scan_parses() {
         "/AACS/DUPLICATE/x",
     ] {
         assert!(scan_parses(false, p), "{p}: a non-BD tree keeps every file");
+    }
+    for p in [
+        "/VIDEO_TS/VIDEO_TS.VOB",
+        "/VIDEO_TS/vts_01_1.vob",
+        "/HVDVD_TS/FEATURE.EVO",
+    ] {
+        assert!(!scan_parses(false, p), "{p} is a stream: leave it");
     }
 }
 
@@ -6423,4 +6460,245 @@ fn the_file_read_ahead_states_its_source_s_capacity() {
         last: None,
     };
     assert_eq!(ahead.capacity_sectors(), 12_345);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unknown_device_node_gets_the_optical_default() {
+    assert_eq!(
+        detect_max_batch_sectors("/dev/freemkv-no-such-node"),
+        DEFAULT_BATCH_SECTORS_OPTICAL
+    );
+}
+
+#[test]
+fn scan_image_source_lost_during_the_crack_is_an_error() {
+    struct Gone(crate::udf::fixture::MemDisc);
+    impl SectorSource for Gone {
+        fn read_sectors(&mut self, lba: u32, c: u16, b: &mut [u8], r: bool) -> Result<usize> {
+            if lba >= 9010 {
+                return Err(Error::SourceTerminated);
+            }
+            self.0.read_sectors(lba, c, b, r)
+        }
+    }
+    let mut src = Gone(dvd_image_with(&[0u8; 2048]));
+    match Disc::scan_image(&mut src, 500_000, &ScanOptions::default()) {
+        Err(e) => assert!(e.is_source_terminated(), "{e:?}"),
+        Ok(_) => panic!("a lost source is not a verdict on the disc"),
+    }
+}
+
+#[test]
+fn locate_ranges_places_a_range_that_runs_into_the_title() {
+    let title = title_for_range_chapter();
+    let into = locate_ranges(&[(990 * 2048, 20 * 2048)], &title);
+    assert_eq!(into.ranges[0].chapter, Some(1));
+    assert_eq!(into.ranges[0].time_offset_secs, Some(0.0));
+    let before = locate_ranges(&[(900 * 2048, 20 * 2048)], &title);
+    assert_eq!(before.ranges[0].chapter, None);
+}
+
+// A STREAM directory holding `files`, each `(name, ICB)`.
+fn stream_disc(files: &[(&str, u32)]) -> (crate::udf::fixture::MemDisc, udf::UdfFs) {
+    use crate::udf::fixture::*;
+    let dir = |name: &str, icb, files, subdirs| DirSpec {
+        name: name.into(),
+        icb_lba: icb,
+        dir_data_lba: icb + 1,
+        files,
+        subdirs,
+    };
+    let files = files
+        .iter()
+        .map(|&(name, icb)| file(name, icb, 1_000, 2048, true))
+        .collect();
+    let stream = dir("STREAM", 30, files, Vec::new());
+    let bdmv = dir("BDMV", 20, Vec::new(), vec![stream]);
+    let mut disc = MemDisc::new();
+    build_udf_skeleton(&mut disc, 10);
+    lay_dir(&mut disc, &dir("", 10, Vec::new(), vec![bdmv]));
+    let udf = udf::read_filesystem(&mut disc).expect("fs");
+    (disc, udf)
+}
+
+#[test]
+fn stream_file_extents_maps_a_shared_file_entry_once() {
+    let (mut mem, udf) = stream_disc(&[("00001.m2ts", 40), ("00002.m2ts", 40)]);
+    let scan = Disc::stream_file_extents(&mut mem, &udf, no_pause()).expect("scan");
+    assert_eq!(scan.files.len(), 1);
+}
+
+#[test]
+fn stream_file_extents_caps_its_total_extents() {
+    use crate::udf::fixture::PART_START;
+    let names: Vec<String> = (1..=5).map(|i| format!("{i:05}.m2ts")).collect();
+    let files: Vec<(&str, u32)> = names.iter().map(String::as_str).zip(40..).collect();
+    let (mut mem, udf) = stream_disc(&files);
+    // Five File Entries continue into one chain of 255 descriptor blocks.
+    let next_ad = (3u32 << 30) | 2048;
+    for &(_, icb) in &files {
+        let mut s = [0u8; 2048];
+        s[0..2].copy_from_slice(&266u16.to_le_bytes());
+        s[212..216].copy_from_slice(&8u32.to_le_bytes());
+        s[216..220].copy_from_slice(&next_ad.to_le_bytes());
+        s[220..224].copy_from_slice(&5_000u32.to_le_bytes());
+        mem.put_bytes(PART_START + icb, &s);
+    }
+    for block in 0..255u32 {
+        let mut s = [0u8; 2048];
+        s[0..2].copy_from_slice(&258u16.to_le_bytes());
+        let last = block == 254;
+        let l_ad: u32 = if last { 252 * 8 } else { 253 * 8 };
+        s[20..24].copy_from_slice(&l_ad.to_le_bytes());
+        for k in 0..252u32 {
+            let o = 24 + k as usize * 8;
+            let lba = 100_000 + (block * 252 + k) * 2;
+            s[o..o + 4].copy_from_slice(&2048u32.to_le_bytes());
+            s[o + 4..o + 8].copy_from_slice(&lba.to_le_bytes());
+        }
+        if !last {
+            s[2040..2044].copy_from_slice(&next_ad.to_le_bytes());
+            s[2044..2048].copy_from_slice(&(5_000 + block + 1).to_le_bytes());
+        }
+        mem.put_bytes(PART_START + 5_000 + block, &s);
+    }
+    let scan = Disc::stream_file_extents(&mut mem, &udf, no_pause()).expect("scan");
+    assert!(!scan.unmapped.is_empty());
+    let kept: usize = scan.files.iter().map(Vec::len).sum();
+    assert!(kept <= 262_144, "{kept} extents kept");
+}
+
+#[test]
+fn a_drive_lost_in_the_stream_walk_is_a_drive_error() {
+    use crate::udf::fixture::{PART_START, timed_out};
+    // Answers the first read of `lba` (the tree walk's), then nothing from the second on.
+    struct DiesOnSecondRead {
+        inner: crate::udf::fixture::MemDisc,
+        lba: u32,
+        seen: u32,
+    }
+    impl SectorSource for DiesOnSecondRead {
+        fn read_sectors(&mut self, lba: u32, n: u16, buf: &mut [u8], r: bool) -> Result<usize> {
+            if (lba..lba + u32::from(n)).contains(&self.lba) {
+                self.seen += 1;
+            }
+            if self.seen >= 2 {
+                return Err(timed_out());
+            }
+            self.inner.read_sectors(lba, n, buf, r)
+        }
+    }
+    let (inner, _) = bus_fixture(0x80);
+    let mut src = DiesOnSecondRead {
+        inner,
+        lba: PART_START + 40,
+        seen: 0,
+    };
+    let got = Disc::stream_content_ranges(&mut src);
+    assert!(
+        matches!(&got, Err(e) if e.is_scsi_transport_failure()),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn read_structure_files_stops_after_too_many_failed_bytes() {
+    use udf::fixture::{PART_START, build_file_icb, file};
+    const DECLARED: u64 = 40 << 20;
+    let playlists = (0..10)
+        .map(|i| file(&format!("{i:05}.mpls"), 100 + i, 1000 + i, DECLARED, false))
+        .collect();
+    let mut disc = structure_image(vec![], playlists, vec![], vec![]);
+    // One 2048-byte extent each, far short of the declared size: every read fails.
+    for i in 0..10u32 {
+        let mut icb = build_file_icb(DECLARED, 1000 + i, false);
+        icb[216..220].copy_from_slice(&2048u32.to_le_bytes());
+        disc.put_bytes(PART_START + 100 + i, &icb);
+    }
+    let (got, events) = crate::testlog::capture(|| Disc::read_structure_files(&mut disc));
+    got.expect("unreadable files are skipped");
+    let failed = events
+        .iter()
+        .filter(|e| e.message() == "structure file unreadable; skipped")
+        .count();
+    assert_eq!(failed, 2);
+}
+
+#[test]
+fn read_structure_files_reports_a_lost_drive() {
+    use udf::fixture::{AfterFault, FaultyDisc, PART_START, file_with, timed_out};
+    let playlists = vec![
+        file_with("00000.mpls", 100, 1000, vec![1; 100], false),
+        file_with("00001.mpls", 101, 1001, vec![2; 100], false),
+    ];
+    let disc = structure_image(vec![], playlists, vec![], vec![]);
+    let mut src = FaultyDisc::new(disc, &[PART_START + 1001], timed_out, 0).after(AfterFault::Dead);
+    let got = Disc::read_structure_files(&mut src);
+    assert!(
+        matches!(&got, Err(e) if e.is_scsi_transport_failure()),
+        "{:?}",
+        got.map(|f| f.len())
+    );
+}
+
+#[test]
+fn a_staged_image_mounts_with_a_moved_file_set_and_descriptor_chain() {
+    use crate::udf::fixture::PART_START;
+    let (mut mem, _) = bus_fixture(0x80);
+    let sector = |mem: &mut crate::udf::fixture::MemDisc, lba: u32| {
+        let mut s = [0u8; 2048];
+        mem.read_sectors(lba, 1, &mut s, false).expect("read");
+        s
+    };
+    // The File Set Descriptor moves to block 5, as the volume descriptor records.
+    let mut lvd = sector(&mut mem, 33);
+    lvd[252..256].copy_from_slice(&5u32.to_le_bytes());
+    mem.put_bytes(33, &lvd);
+    let fsd = sector(&mut mem, PART_START);
+    mem.put_bytes(PART_START + 5, &fsd);
+    mem.put_bytes(PART_START, &[0u8; 2048]);
+    // index.bdmv's descriptors continue in a block of their own.
+    let mut icb = sector(&mut mem, PART_START + 43);
+    icb[216..220].copy_from_slice(&((3u32 << 30) | 2048).to_le_bytes());
+    icb[220..224].copy_from_slice(&900u32.to_le_bytes());
+    mem.put_bytes(PART_START + 43, &icb);
+    let mut aed = [0u8; 2048];
+    aed[0..2].copy_from_slice(&258u16.to_le_bytes());
+    aed[20..24].copy_from_slice(&16u32.to_le_bytes());
+    aed[24..28].copy_from_slice(&2048u32.to_le_bytes());
+    aed[28..32].copy_from_slice(&500u32.to_le_bytes());
+    mem.put_bytes(PART_START + 900, &aed);
+
+    let disc = make_test_disc(10_000, "BD");
+    let ranges = disc.mkv_staging_ranges(&mut mem, &[]).expect("ranges");
+    let mut staged = mem.scoped(&ranges);
+    let fs = udf::read_filesystem(&mut staged).expect("the staged image mounts");
+    fs.read_file(&mut staged, "/BDMV/index.bdmv")
+        .expect("and reads its nav file");
+}
+
+#[test]
+fn mkv_staging_ranges_reads_in_batches() {
+    use udf::fixture::file_with;
+    let playlists = (0..200)
+        .map(|i| {
+            file_with(
+                &format!("{i:05}.mpls"),
+                100 + i,
+                1000 + i,
+                vec![1; 100],
+                false,
+            )
+        })
+        .collect();
+    let mut mem = structure_image(vec![], playlists, vec![], vec![]);
+    let mut src = CountingSource {
+        inner: &mut mem,
+        calls: 0,
+    };
+    make_test_disc(10_000, "BD")
+        .mkv_staging_ranges(&mut src, &[])
+        .expect("ranges");
+    assert!(src.calls < 60, "{} read commands", src.calls);
 }

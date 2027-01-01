@@ -137,9 +137,12 @@ fn two_names_the_reader_cannot_tell_apart_are_refused() {
 
     let got = plan(&dir);
     let _ = std::fs::remove_dir_all(&dir);
+    let Err(Error::DirNameCollision { host }) = &got else {
+        panic!("a name the reader cannot distinguish must be refused, got {got:?}");
+    };
     assert!(
-        matches!(got, Err(Error::DirNameCollision { .. })),
-        "a name the reader cannot distinguish must be refused, got {got:?}"
+        host == "/BDMV/STREAM/00000.m2ts" || host == "/BDMV/STREAM/ 00000.m2ts",
+        "the error names a real file: {host}"
     );
 }
 
@@ -215,8 +218,8 @@ fn the_subdir_cap_refuses_a_folder_with_too_many_subdirectories() {
 
     let err = plan(&dir).expect_err("more subdirectories than the link count can represent");
     assert!(
-        matches!(err, Error::DirImageFanout { .. }),
-        "expected DirImageFanout, got {err:?}"
+        matches!(&err, Error::DirImageFanout { path } if path == "/"),
+        "expected DirImageFanout at the root, got {err:?}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -286,4 +289,25 @@ fn the_nesting_cap_accepts_exactly_max_depth() {
     assert!(matches!(plan(&over), Err(Error::DirImageTooLarge)));
     let _ = std::fs::remove_dir_all(&ok);
     let _ = std::fs::remove_dir_all(&over);
+}
+
+// A folder name is the user's, and reaches the log: control characters are escaped.
+#[cfg(unix)]
+#[test]
+fn omitted_names_are_escaped_in_the_log() {
+    let dir = std::env::temp_dir().join(format!("fmkv-escape-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("BDMV")).unwrap();
+    std::fs::create_dir_all(dir.join("t")).unwrap();
+    std::fs::write(dir.join("BDMV/index.bdmv"), b"x").unwrap();
+    std::os::unix::fs::symlink(dir.join("t"), dir.join("BDMV/a\u{1b}[2Jb")).unwrap();
+    let (got, events) = crate::testlog::capture(|| plan(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+    got.expect("plan");
+    let path = events
+        .iter()
+        .find(|e| e.level == tracing::Level::WARN)
+        .and_then(|e| e.field("path"))
+        .expect("the omitted link is warned about");
+    assert!(!path.contains('\u{1b}'), "{path:?}");
 }
