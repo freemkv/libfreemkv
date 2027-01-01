@@ -183,6 +183,9 @@ pub(crate) struct AuAssembler {
     /// `handover_survives_a_large_au_instead_of_copying_every_later_one`.
     #[cfg(test)]
     copy_path_hits: usize,
+    /// Test-only: bytes moved to reclaim the front of `buf`.
+    #[cfg(test)]
+    moved: usize,
 }
 
 impl AuAssembler {
@@ -213,6 +216,8 @@ impl AuAssembler {
             opener_pos: 0,
             #[cfg(test)]
             copy_path_hits: 0,
+            #[cfg(test)]
+            moved: 0,
         }
     }
 
@@ -230,6 +235,8 @@ impl AuAssembler {
             opener_pos: 0,
             #[cfg(test)]
             copy_path_hits: 0,
+            #[cfg(test)]
+            moved: 0,
         }
     }
 
@@ -405,6 +412,10 @@ impl AuAssembler {
                 self.copy_path_hits += 1;
             }
             let data = self.buf[..end].to_vec();
+            #[cfg(test)]
+            {
+                self.moved += tail_len;
+            }
             self.buf.drain(..end);
             // Shrink toward this AU's actual need so `cap` drops under the `2*end`
             // threshold and the next similarly-sized AU hands over instead of copying.

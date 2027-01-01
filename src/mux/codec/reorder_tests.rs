@@ -210,3 +210,57 @@ fn single_anchor_uses_fallback_duration() {
     assert_eq!(pts, vec![1_000, 1_000 + d, 1_000 + 2 * d]);
     assert!(got.iter().all(|f| f.duration_ns == Some(d as u64)));
 }
+
+#[test]
+fn held_frames_do_not_keep_oversized_buffers() {
+    use CodingType::*;
+    let mut r = SparsePtsReorder::new();
+    for i in 0..20 {
+        let mut f = frame(P, i == 0);
+        let mut data = Vec::with_capacity(8 * 1024 * 1024);
+        data.extend_from_slice(&[0u8; 4]);
+        f.data = data;
+        r.push((i == 0).then_some(0), f);
+    }
+    let held: usize = r.cur.iter().map(|p| p.frame.data.capacity()).sum();
+    assert!(held <= MAX_GOP_BYTES, "holding {held} bytes");
+}
+
+// GOPs of one I and `len - 1` P pictures, each anchored at its I, flushed at the end.
+fn run_anchored(gops: &[(usize, i64)]) -> Vec<Frame> {
+    use CodingType::*;
+    let mut r = SparsePtsReorder::new();
+    let mut out = Vec::new();
+    for &(len, anchor) in gops {
+        for k in 0..len {
+            let f = frame(if k == 0 { I } else { P }, k == 0);
+            out.extend(r.push((k == 0).then_some(anchor), f));
+        }
+    }
+    out.extend(r.flush());
+    out
+}
+
+#[test]
+fn a_short_first_gop_does_not_set_the_duration_for_the_title() {
+    let dur = 41_708_333i64;
+    let f = run_anchored(&[(16, 0), (24, 24 * dur), (24, 48 * dur)]);
+    for (i, x) in f[16..40].iter().enumerate() {
+        let want = (24 + i as i64) * dur;
+        assert!((x.pts_ns - want).abs() < 1000, "picture {i}: {}", x.pts_ns);
+    }
+}
+
+#[test]
+fn one_gop_with_two_timestamps_is_spaced_by_them() {
+    use CodingType::*;
+    let dur = 33_366_666i64;
+    let mut r = SparsePtsReorder::new();
+    let mut out = Vec::new();
+    out.extend(r.push(Some(0), frame(I, true)));
+    out.extend(r.push(None, frame(P, false)));
+    out.extend(r.push(None, frame(P, false)));
+    out.extend(r.push(Some(3 * dur), frame(P, false)));
+    out.extend(r.flush());
+    assert!(out.iter().all(|f| f.duration_ns == Some(dur as u64)));
+}
