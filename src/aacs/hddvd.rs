@@ -8,7 +8,9 @@
 //! `PES_scrambling_control` is `01` (§4.3.2); an HL_PCK is always encrypted while KEY_VF is
 //! `01` or `10` (§4.3.2). NV_PCK and ADV_PCK are never encrypted (§4.3.1).
 
-use super::crypto::{aes_cbc_decrypt, aes_g};
+use super::crypto::{
+    aes_ecb_decrypt_with_cipher, cbc_decrypt_blocks, new_cipher_for, new_decrypt_cipher,
+};
 use crate::consts::SECTOR_BYTES;
 
 /// One HD DVD pack: a 2048-byte sector.
@@ -120,21 +122,34 @@ pub(crate) fn needs_key(kind: PackKind, cpi: Option<&Cpi>) -> bool {
 }
 
 /// `[HD]` §4.3.2: `Kc = AES-G(Kt, Dtk || CPI_lsb96)`, `Dtk` = pack bytes 84..88.
+#[cfg(test)]
 pub(crate) fn content_key(title_key: &[u8; 16], pack: &[u8], cpi: &Cpi) -> [u8; 16] {
+    content_key_with(&new_cipher_for(title_key), pack, cpi)
+}
+
+// `content_key` under the Title Key's prebuilt schedule: AES-G(k, d) = AES-128D(k, d) ⊕ d.
+fn content_key_with(title_key: &aes::Aes128, pack: &[u8], cpi: &Cpi) -> [u8; 16] {
     let mut d = [0u8; 16];
     d[..4].copy_from_slice(&pack[DTK_OFF..DTK_OFF + 4]);
     d[4..].copy_from_slice(&cpi.0[4..]);
-    aes_g(title_key, &d)
+    let mut kc = aes_ecb_decrypt_with_cipher(title_key, &d);
+    kc.iter_mut().zip(d).for_each(|(k, x)| *k ^= x);
+    kc
 }
 
 /// Decrypt one whole pack in place (`[HD]` §4.3.4 step 3) and mark a PES pack unscrambled.
 /// Bytes 0..128 are never touched but for that flag. A short slice is left alone.
 pub(crate) fn decrypt_pack(pack: &mut [u8], title_key: &[u8; 16], cpi: &Cpi) {
+    decrypt_pack_with(pack, &new_cipher_for(title_key), cpi);
+}
+
+/// [`decrypt_pack`] under the Title Key's prebuilt schedule: one per key, not per pack.
+pub(crate) fn decrypt_pack_with(pack: &mut [u8], title_key: &aes::Aes128, cpi: &Cpi) {
     if pack.len() != PACK_LEN {
         return;
     }
-    let kc = content_key(title_key, pack, cpi);
-    aes_cbc_decrypt(&kc, &mut pack[CLEAR_LEN..]);
+    let kc = content_key_with(title_key, pack, cpi);
+    cbc_decrypt_blocks(&new_decrypt_cipher(&kc), &mut pack[CLEAR_LEN..]);
     clear_scrambling(pack);
 }
 

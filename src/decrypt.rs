@@ -776,7 +776,7 @@ pub(crate) fn decrypt_hddvd_packs_judged(
     lead: Option<HdLead>,
     judge: HdJudge<'_>,
 ) -> Result<HdPacks, crate::error::Error> {
-    use aacs::hddvd::{PACK_LEN, PackKind, classify, decrypt_pack, needs_key, payload_check};
+    use aacs::hddvd::{PACK_LEN, PackKind, classify, decrypt_pack_with, needs_key, payload_check};
     let DecryptKeys::Aacs { unit_keys, .. } = keys else {
         return Ok(HdPacks {
             last: lead,
@@ -784,8 +784,13 @@ pub(crate) fn decrypt_hddvd_packs_judged(
         });
     };
     let mut last = lead;
-    // Per pack: its key, its CPI, and whether that CPI is in doubt.
-    let mut jobs: Vec<Option<(&[u8; 16], aacs::hddvd::Cpi, bool)>> =
+    // Per key, its schedule: built once, by the first pack that needs it.
+    let schedules: Vec<std::sync::OnceLock<aes::Aes128>> = unit_keys
+        .iter()
+        .map(|_| std::sync::OnceLock::new())
+        .collect();
+    // Per pack: its key slot, its CPI, and whether that CPI is in doubt.
+    let mut jobs: Vec<Option<(usize, aacs::hddvd::Cpi, bool)>> =
         Vec::with_capacity(buf.len() / PACK_LEN);
     let mut blank = Vec::new();
     let mut stale = Vec::new();
@@ -845,7 +850,11 @@ pub(crate) fn decrypt_hddvd_packs_judged(
             refusal.get_or_insert("pack under a Segment Key or no valid key pointer");
             continue;
         }
-        let Some((_, kt)) = unit_keys.iter().find(|(n, _)| *n == cpi.title_key_ptr()) else {
+        let Some((slot, (_, kt))) = unit_keys
+            .iter()
+            .enumerate()
+            .find(|(_, (n, _))| *n == cpi.title_key_ptr())
+        else {
             refusal.get_or_insert("the pack's Title Key is not held");
             continue;
         };
@@ -859,7 +868,7 @@ pub(crate) fn decrypt_hddvd_packs_judged(
         }
         match last.map(|l| l.trust) {
             Some(HdTrust::Stale) => stale.push(i),
-            trust => jobs[i] = Some((kt, cpi, trust == Some(HdTrust::Kept))),
+            trust => jobs[i] = Some((slot, cpi, trust == Some(HdTrust::Kept))),
         }
     }
     if let Some(why) = refusal {
@@ -868,8 +877,10 @@ pub(crate) fn decrypt_hddvd_packs_judged(
     }
     let unopened = AtomicUsize::new(0);
     let run = |(i, pack): (usize, &mut [u8])| {
-        if let Some((kt, cpi, in_doubt)) = jobs[i] {
-            decrypt_pack(pack, kt, &cpi);
+        if let Some((slot, cpi, in_doubt)) = jobs[i] {
+            let kt =
+                schedules[slot].get_or_init(|| aacs::crypto::new_cipher_for(&unit_keys[slot].1));
+            decrypt_pack_with(pack, kt, &cpi);
             if in_doubt && payload_check(pack) == Some(false) {
                 pack.fill(0);
                 unopened.fetch_add(1, Ordering::Relaxed);

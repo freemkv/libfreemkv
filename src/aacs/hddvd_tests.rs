@@ -1,4 +1,5 @@
 use super::*;
+use crate::aacs::crypto::{aes_cbc_decrypt, aes_g};
 
 // A pack header with no stuffing, SCR and mux rate zero.
 fn pack_header() -> Vec<u8> {
