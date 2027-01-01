@@ -11,6 +11,7 @@
 
 use super::vmcmd::{self, Compare, Instr};
 use crate::consts::SECTOR_BYTES;
+use crate::ifo::{MAX_TT_SRPT_TITLES, PGC_CMD_TBL_PTR, VMG_MAGIC, VMG_TT_SRPT_PTR};
 use crate::sector::SectorSource;
 use crate::udf::UdfFs;
 
@@ -51,8 +52,6 @@ const SET_RND: u8 = 8;
 const SET_AND: u8 = 9;
 const SET_OR: u8 = 10;
 const SET_XOR: u8 = 11;
-
-use crate::ifo::{MAX_TT_SRPT_TITLES, PGC_CMD_TBL_PTR, VMG_MAGIC, VMG_TT_SRPT_PTR};
 
 /// The title the First-Play navigation selects, in VMG coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

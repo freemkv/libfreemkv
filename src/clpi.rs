@@ -41,7 +41,8 @@ pub(crate) struct ClpiStream {
 pub(crate) const HEADER_BYTES: usize = 60;
 
 /// `source_packet_count` from a CLPI head (at least [`HEADER_BYTES`] of the file, or all
-/// of it). Same answer and errors as [`parse`]'s field, without the ProgramInfo walk.
+/// of it): the same value as [`parse`]'s field. It fails only on a bad magic or a head under 16
+/// bytes, never on ProgramInfo.
 pub(crate) fn packet_count(data: &[u8]) -> Result<u32> {
     // 16 bytes reach the section offsets; below that, nothing usable.
     if data.len() < 16 || &data[0..4] != b"HDMV" {
@@ -89,9 +90,8 @@ fn parse_program_info(data: &[u8]) -> Option<Vec<ClpiStream>> {
     if data.len() < 6 {
         return None;
     }
-    // length: 4 bytes (skipped — we trust the section bounds in the
-    // caller's slice and read the bytes that follow). Reserved 1 byte
-    // at offset 4. num_programs at offset 5.
+    // The 4-byte length is not checked: the slice runs to the end of the file. Byte 4 is
+    // reserved, num_programs is at 5.
     let num_programs = data[5] as usize;
     let mut pos = 6usize;
     for _ in 0..num_programs {

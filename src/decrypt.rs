@@ -43,12 +43,10 @@ static POOL_BUILD_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 
 /// Configure how many threads to use for AACS unit decryption. A value
 /// of `0` resets to the env / default resolution. `1` forces serial.
-/// `N > 1` builds a new rayon pool of size N (capped at [`MAX_THREADS`])
-/// and atomically replaces the live pool.
+/// `N > 1` sets the pool size (capped at [`MAX_THREADS`]) and drops the live pool.
 ///
-/// Thread-safe. Live decrypt calls keep their previously-acquired pool
-/// reference for the call; subsequent calls see the new pool. Pool
-/// construction is ~ms-scale; safe to call from a settings POST handler.
+/// Thread-safe. Running decrypt calls finish on the pool they hold. The next large decrypt
+/// builds the new one, and runs serially if it cannot be built.
 pub fn set_decrypt_threads(n: usize) {
     let clamped = n.min(MAX_THREADS);
     DECRYPT_THREADS.store(clamped, Ordering::Relaxed);
@@ -767,7 +765,7 @@ pub(crate) type HdJudge<'a> = &'a mut dyn FnMut(
 pub(crate) struct HdPacks {
     /// What holds after the read's last pack: the lead of a read that follows it.
     pub(crate) last: Option<HdLead>,
-    /// Encrypted packs blanked because the CPI of their EVOBU is not known.
+    /// Encrypted packs blanked: no CPI known, a stale one, or a payload check failed after a hole.
     pub(crate) blanked: usize,
 }
 

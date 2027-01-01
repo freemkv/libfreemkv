@@ -12,8 +12,9 @@
 // no English (numeric semantics only). The navigation executor and IFO/PCI
 // parsing build on top of this.
 
-/// A decoded navigation instruction. The variants the main-title resolver ([`super::nav`]) and
-/// its tests name are modelled; everything else is [`Instr::Other`].
+/// A decoded navigation instruction, as far as the main-title resolver ([`super::nav`]) and its
+/// tests need it. Command types 4-7 are [`Instr::Other`]; unknown special, link and jump
+/// sub-commands are [`Instr::Nop`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Instr {
     Nop,
