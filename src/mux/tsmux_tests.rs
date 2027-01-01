@@ -1874,6 +1874,19 @@ fn a_source_delimiter_is_not_doubled() {
 }
 
 #[test]
+fn a_delimiter_ahead_of_a_truncated_slice_writes_nothing_of_it() {
+    // A source delimiter, then a slice whose length prefix runs past the access unit.
+    let mut au = es::length_prefixed(&[vec![0x09, 0xF0]]);
+    au.extend_from_slice(&[0, 0, 0, 9, 0x65, 0x88]);
+    let out = h264_es(&[(true, au.clone()), (false, au)]);
+    let delimiter = [0, 0, 0, 1, 0x09, 0xF0];
+    let avcc = es::avcc(&es::sps_with_reorder(0).nal());
+    let params = crate::mux::hevc::avcc_to_annex_b(&avcc).unwrap();
+    assert_eq!(out[0], [&delimiter[..], &params].concat());
+    assert_eq!(out[1], delimiter);
+}
+
+#[test]
 fn a_field_pair_gets_a_delimiter_per_picture() {
     // Two slices with first_mb_in_slice 0: the two fields of one access unit.
     let au = es::length_prefixed(&[vec![0x41, 0x80, 0x11], vec![0x41, 0x80, 0x22]]);

@@ -434,10 +434,9 @@ impl<W: Write> TsMuxer<W> {
         }
         let is_video = is_video_pid(self.pids[track]);
 
-        // Arrival rules (design §2.3 rule 1): the drop guard and the origin seed run here,
-        // before the hold, so a replay in arrival order reaches the same decisions.
-        // Drop non-key video before any keyframe — decoder has no IDR or parameter sets.
-        // A dependent view never has a keyframe; the base view's anchors it.
+        // Arrival rules (design §2.3 rule 1) run before the hold, so a replay decides alike.
+        // Non-key video before any keyframe is dropped (no parameter sets). A dependent
+        // view never has a keyframe; its base view's anchors it.
         if is_video && !keyframe && !self.arrival_armed[track] && self.mvc_base[track].is_none() {
             self.unkeyed[track] = true;
             return Ok(());
@@ -656,10 +655,8 @@ impl<W: Write> TsMuxer<W> {
         };
         self.annex_b = annex_b;
         res?;
-        // A frame that survived the pre-keyframe drop guard above and reached
-        // the writer counts as emitted. `finish()` checks this so a zero-frame
-        // mux fails loudly instead of producing a header-only "success".
-        // A dependent view alone is not a video: it does not make the file non-empty.
+        // Counts frames that reached the writer: `finish()` fails a zero-frame mux instead
+        // of leaving a header-only "success". A dependent view alone does not count.
         if self.mvc_base[track].is_none() {
             self.frame_count += 1;
         }
@@ -900,6 +897,10 @@ fn append_access_unit(out: &mut Vec<u8>, codec: Codec, data: &[u8], n: usize, au
         .next()
         .filter(|(_, nal)| is_aud(nal))
         .map_or(0, |(at, nal)| at + n + nal.len());
+    // Nothing readable follows the source delimiter: the rest is not a NAL to copy.
+    if start > 0 && prefixed_nals(&data[start..], n).next().is_none() {
+        return;
+    }
     let second = h264
         .then(|| second_picture_at(data, n))
         .flatten()
