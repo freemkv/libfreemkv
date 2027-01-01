@@ -30,9 +30,8 @@ pub(crate) const CLIP_START_TOLERANCE_NS: i64 = 250_000_000;
 /// MPLS 45 kHz tick → nanoseconds. PlayItem `in_time`/`out_time` are 45 kHz
 /// (`disc::Clip`, and `disc/bluray.rs` divides by 45000.0 for the same reason).
 fn mpls_ticks_to_ns(ticks: u32) -> i64 {
-    // 1e9 / 45_000 = 22_222.22…, so scale first and divide once to avoid
-    // accumulating a per-clip rounding error across an 11-clip title.
-    (ticks as i64).saturating_mul(1_000_000_000) / 45_000
+    // Rounded as the PES PTS is, so a picture exactly on a mark compares equal to it.
+    crate::mux::codec::pts_to_ns(i64::from(ticks) * 2)
 }
 
 /// One clip's placement on the output timeline, derived from its PlayItem marks.
@@ -325,7 +324,20 @@ impl SeamPlan {
             self.dropped[track] = self.dropped[track].saturating_add(1);
             return None;
         }
-        placed
+        // A picture on the OUT mark would share the next clip's first timestamp.
+        let clip = self.cursors[track].clip;
+        let (cur, next) = (self.clips[clip], self.clips.get(clip + 1));
+        let joins = next.is_some_and(|n| {
+            n.in_ns != cur.out_ns || (self.spans_trusted && n.feed_span != cur.feed_span)
+        });
+        let on_out = joins && raw_ns >= cur.out_ns;
+        placed.map(|p| {
+            if on_out {
+                p.saturating_sub(DISCONTINUITY_GAP_NS)
+            } else {
+                p
+            }
+        })
     }
 
     /// Place a raw PTS for `track`, advancing that track's own clip cursor.
