@@ -2577,3 +2577,34 @@ fn titles_of_too_many_clips_and_tracks_keep_their_labels() {
     let warns = events.iter().filter(|e| e.level == tracing::Level::WARN);
     assert_eq!(warns.count(), 1, "{events:?}");
 }
+
+#[test]
+fn the_pair_cap_counts_every_title_of_a_scan() {
+    let others: Vec<u16> = (0x1201..0x1300).collect();
+    // 150 clips of 256 tracks: 38,400 pairs, under the cap of 65,536 alone.
+    let title = |first: u32| {
+        let mut t = labelled_title(LABELLED, &others, 150);
+        for (i, e) in (0u32..).zip(&mut t.extents) {
+            *e = Extent {
+                start_lba: first + 3 * i,
+                sector_count: 3,
+            };
+        }
+        t
+    };
+    let (mut one, mut two) = (title(0), title(100_000));
+    let mut reader = EndlessReader { served: 0 };
+    let mut cache = ForcedProbeCache::new();
+    let (_, events) = crate::testlog::capture(|| {
+        probe_and_set_forced(&mut reader, &mut one, &mut cache, None);
+        let after_one = reader.served;
+        assert!(after_one > 0);
+        probe_and_set_forced(&mut reader, &mut two, &mut cache, None);
+        assert_eq!(reader.served, after_one);
+    });
+    assert!(forced_flag(&two, LABELLED));
+    let capped = events
+        .iter()
+        .filter(|e| e.message().contains("too many clips"));
+    assert_eq!(capped.count(), 1, "{events:?}");
+}
