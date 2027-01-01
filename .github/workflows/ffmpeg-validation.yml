@@ -27,6 +27,7 @@ jobs:
           checkout: freemkv-unlock
           patch: freemkv-unlock
           self: libfreemkv
+      - uses: ./libfreemkv/.github/actions/c-compiler
       - name: Read the crate's MSRV
         id: msrv
         working-directory: libfreemkv
@@ -38,7 +39,13 @@ jobs:
         with:
           workspaces: libfreemkv
       - name: Install software encoders and decoders
-        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y ffmpeg
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo=$(command -v sudo || true)
+          $sudo apt-get -o Acquire::Retries=2 update
+          $sudo env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 \
+            install --no-install-recommends -y ffmpeg
       - name: Record tool versions
         run: |
           mkdir -p "$FREEMKV_FFMPEG_ARTIFACT_DIR"
