@@ -822,21 +822,28 @@ fn any_encrypted(
 }
 
 // Key `p` with the held key that opens two of its units, or its only encrypted one: a lone unit
-// may be damaged, or open under a wrong key. Reads on, up to the units a request carries, only
-// while a key is held and the units read decide nothing.
-fn settle(run: &Run, sampler: &mut Sampler, p: &mut Probed, room: &mut usize) -> Result<()> {
+// may be damaged, or open under a wrong key. Reads on while the units read decide nothing:
+// `deep`, up to the units a request carries; else only while a held key opens one.
+fn settle(
+    run: &Run,
+    sampler: &mut Sampler,
+    p: &mut Probed,
+    room: &mut usize,
+    deep: bool,
+) -> Result<()> {
     if p.verdict != Verdict::Ask || run.pool.is_empty() {
         return Ok(());
     }
     loop {
         let all_read = p.left.as_slice().is_empty();
-        if let Some((slot, n)) = run.best(&p.enc)
+        let best = run.best(&p.enc);
+        if let Some((slot, n)) = best
             && (n >= 2 || (all_read && p.enc.len() == 1))
         {
             p.verdict = Verdict::Keyed(slot);
             return Ok(());
         }
-        if all_read || p.enc.len() >= MIN_SAMPLE_UNITS {
+        if all_read || p.enc.len() >= MIN_SAMPLE_UNITS || (!deep && best.is_none()) {
             return Ok(());
         }
         p.read_until(p.enc.len() + 1, sampler, run.format, run.halt, room)?;
@@ -904,7 +911,7 @@ fn resolve_per_unit(
         l => (l, clip),
     };
     for p in &mut ps {
-        settle(run, sampler, p, &mut room)?;
+        settle(run, sampler, p, &mut room, false)?;
     }
     // Sample-independent sources (a local keydb) give their whole answer once.
     if ps
@@ -923,7 +930,7 @@ fn resolve_per_unit(
             }
         }
         for p in &mut ps {
-            settle(run, sampler, p, &mut room)?;
+            settle(run, sampler, p, &mut room, false)?;
         }
     }
     // Largest piece first, each unopened piece asks with its own ciphertext (topped up from its
@@ -931,22 +938,50 @@ fn resolve_per_unit(
     let mut budget = n_decl;
     let mut thin = vec![false; ps.len()];
     let mut done = vec![false; ps.len()];
-    while budget > 0 {
+    let mut order: Vec<usize> = (0..ps.len())
+        .filter(|&i| ps[i].verdict == Verdict::Ask)
+        .collect();
+    order.sort_by_key(|&i| (std::cmp::Reverse(ps[i].piece.rank), ps[i].id()));
+    for &lead in &order {
+        run.check_halt()?;
         let live = run.live();
-        let mut todo: Vec<usize> = (0..ps.len())
-            .filter(|&i| ps[i].verdict == Verdict::Ask && !done[i])
-            .collect();
-        todo.sort_by_key(|&i| (std::cmp::Reverse(ps[i].piece.rank), ps[i].id()));
-        let Some(&lead) = todo.first().filter(|_| !live.is_empty()) else {
+        if budget == 0 || live.is_empty() {
             break;
-        };
-        let mut samples: Vec<Vec<u8>> = Vec::new();
-        for &j in &todo {
-            let want = MIN_SAMPLE_UNITS - samples.len();
-            if want == 0 {
-                break;
-            }
-            if j == lead || ps[j].piece.shares_title(&ps[lead].piece) {
+        }
+        if ps[lead].verdict != Verdict::Ask || done[lead] {
+            continue;
+        }
+        // A held key may open its next units: then it needs no request.
+        settle(run, sampler, &mut ps[lead], &mut room, true)?;
+        if ps[lead].verdict != Verdict::Ask {
+            continue;
+        }
+        ps[lead].read_until(MIN_SAMPLE_UNITS, sampler, ev.container, run.halt, &mut room)?;
+        let mut samples: Vec<Vec<u8>> = ps[lead]
+            .enc
+            .iter()
+            .take(MIN_SAMPLE_UNITS)
+            .cloned()
+            .collect();
+        // KS-10: only its titles' pieces can lend it units, and a piece in no title has none.
+        if !ps[lead].piece.titles.is_empty() {
+            for &j in &order {
+                let want = MIN_SAMPLE_UNITS - samples.len();
+                if want == 0 {
+                    break;
+                }
+                if j == lead
+                    || done[j]
+                    || ps[j].verdict != Verdict::Ask
+                    || !ps[j].piece.shares_title(&ps[lead].piece)
+                {
+                    continue;
+                }
+                // A held key may key the lender, which then lends nothing.
+                settle(run, sampler, &mut ps[j], &mut room, true)?;
+                if ps[j].verdict != Verdict::Ask {
+                    continue;
+                }
                 ps[j].read_until(want, sampler, ev.container, run.halt, &mut room)?;
                 samples.extend(ps[j].enc.iter().take(want).cloned());
             }
@@ -964,7 +999,7 @@ fn resolve_per_unit(
                 && run.take(i, &k)
             {
                 keys = true;
-                settle(run, sampler, &mut ps[lead], &mut room)?;
+                settle(run, sampler, &mut ps[lead], &mut room, true)?;
                 if ps[lead].verdict != Verdict::Ask {
                     break;
                 }
@@ -973,7 +1008,7 @@ fn resolve_per_unit(
         if keys {
             budget -= 1;
             for p in &mut ps {
-                settle(run, sampler, p, &mut room)?;
+                settle(run, sampler, p, &mut room, false)?;
             }
         } else {
             // One title is one CPS unit (KS-10): no key for this piece is none for its others.
@@ -983,17 +1018,36 @@ fn resolve_per_unit(
         }
     }
     let asked = run.asked.contains(&true);
-    for (i, p) in ps.iter_mut().enumerate() {
-        if p.verdict == Verdict::Ask {
-            p.verdict = match run.best(&p.enc) {
-                // One unit of several opens: the reader decides from the units it reads.
-                Some((slot, _)) => Verdict::Lazy(Some(slot)),
-                None if thin[i] => Verdict::Lazy(None),
-                // No source to ask, only a seed's keys: the probed path decides.
-                None if !asked => return Ok(None),
-                None => Verdict::Missing,
-            };
+    // What is still open reads on, up to a request's units, before it is judged.
+    let mut refused = false;
+    for &i in &order {
+        if ps[i].verdict != Verdict::Ask {
+            continue;
         }
+        // With no key held one missing file refuses the scope: the rest need no reads.
+        if refused {
+            ps[i].verdict = Verdict::Missing;
+            continue;
+        }
+        run.check_halt()?;
+        settle(run, sampler, &mut ps[i], &mut room, true)?;
+        let p = &mut ps[i];
+        if p.verdict != Verdict::Ask {
+            continue;
+        }
+        p.read_until(MIN_SAMPLE_UNITS, sampler, ev.container, run.halt, &mut room)?;
+        // A few flagged units among clear ones, or none with a sound seed: damage, not a file
+        // whose key is missing.
+        let damage = p.enc.len() < MIN_SAMPLE_UNITS && (p.clear > 0 || !p.ciphertext(ev.container));
+        p.verdict = match run.best(&p.enc) {
+            // One unit of several opens: the reader decides from the units it reads.
+            Some((slot, _)) => Verdict::Lazy(Some(slot)),
+            None if thin[i] || damage => Verdict::Lazy(None),
+            // No source to ask, only a seed's keys: the probed path decides.
+            None if !asked => return Ok(None),
+            None => Verdict::Missing,
+        };
+        refused = p.verdict == Verdict::Missing && run.pool.is_empty();
     }
     refuse_keyless(ev, run, &mut ps, layout.is_some(), disc_hash)?;
     tracing::info!(
