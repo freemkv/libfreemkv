@@ -5191,11 +5191,15 @@ fn an_image_copy_blanks_a_unit_split_between_extents() {
     let mut r = set
         .decrypting(source(), None, StopKind::Image, false)
         .unwrap();
+    let ctx = crate::ctx::Ctx::default();
+    r.observe(&ctx);
     let (mut a, mut b) = (vec![1u8; 4 * 2048], vec![1u8; 8 * 2048]);
     assert_eq!(r.read_sectors(100, 4, &mut a, false).unwrap(), a.len());
     assert_eq!(r.read_sectors(300, 8, &mut b, false).unwrap(), b.len());
     assert!(masked(&[a, b].concat()) == want);
     assert_eq!(r.blanked_units(), 1);
+    // The run's loss counters hear of it too.
+    assert_eq!(ctx.stats.snapshot().units_blanked, 1);
 
     // Sector by sector: the same bytes, counted once.
     let mut r = set

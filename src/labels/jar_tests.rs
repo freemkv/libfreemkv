@@ -1326,3 +1326,45 @@ fn a_jar_with_huge_extra_fields_is_not_opened() {
             .any(|e| e.message().contains("too many extra fields"))
     );
 }
+
+// A Stop ends the jar at once: no open in place after it.
+#[test]
+fn a_stop_while_reading_a_jar_is_not_tried_in_place() {
+    use crate::udf::fixture::{FaultyDisc, PART_START};
+    let jar = stored_zip_of(&[("assets/bg.png".to_string(), vec![7; 200 * 1024])]);
+    let (disc, udf) = disc_with_jar(jar);
+    let bad = PART_START + 4000 + 40;
+    let mut disc = FaultyDisc::new(disc, &[bad], || crate::error::Error::Halted, 0);
+    let opened = visit_jars(&mut disc, &udf, |_, jar| Some(jar.is_some()));
+    assert_eq!(opened, Some(false));
+    assert_eq!(disc.failed_at, Some(disc.reads.len()));
+}
+
+// On a live drive each failed read can be a timeout: one jar costs a few, however many of its
+// classes lie beside the bad sector.
+#[test]
+fn a_jar_beside_a_bad_sector_costs_a_few_failed_reads() {
+    use crate::udf::fixture::{FaultyDisc, PART_START, bad_sector};
+    let mut entries: Vec<(String, Vec<u8>)> = (0..200)
+        .map(|n| (format!("com/dbp/C{n}.class"), MINIMAL_CLASS.to_vec()))
+        .collect();
+    entries.push(("assets/bg.png".to_string(), vec![7; 200 * 1024]));
+    let (disc, udf) = disc_with_jar(stored_zip_of(&entries));
+    let start = PART_START + 4000;
+    let bad = start + 20;
+    let mut disc = FaultyDisc::new(disc, &[bad], bad_sector, 0);
+    let _: Option<()> = visit_jars(&mut disc, &udf, |_, jar| {
+        for_each_class_budgeted(jar?, &mut unbounded(), |_, _| {});
+        None
+    });
+    let asked = disc.reads.iter().filter(|&&l| (start..=bad).contains(&l));
+    let asked = asked.count();
+    assert!(asked <= 5, "{asked}");
+}
+
+#[test]
+fn a_jar_with_ordinary_extra_fields_opens() {
+    let (mut disc, udf) = disc_with_jar(zip_with_extra_fields(1000, 36));
+    let opened = visit_jars(&mut disc, &udf, |_, jar| Some(jar.is_some()));
+    assert_eq!(opened, Some(true));
+}

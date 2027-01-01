@@ -605,6 +605,13 @@ fn read_first_prefers_a_whole_copy_to_one_with_a_lost_sector() {
         .expect("a copy")
     };
     assert_eq!(read(Ok(vec![0xAA])), [0xAA]);
+    // `.bak` is the renamed `.inf`: a copy of the same file.
+    let renamed = ["/AACS/Unit_Key_RO.inf", "/AACS/Unit_Key_RO.bak"];
+    let got = super::read_first(&renamed, |p| match p.ends_with(".bak") {
+        true => Ok(vec![0xAA]),
+        false => Ok(holed.clone()),
+    });
+    assert_eq!(got.expect("a copy"), [0xAA]);
     let missing = Error::UdfNotFound {
         path: String::new(),
     };
