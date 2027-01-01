@@ -597,6 +597,7 @@ impl<W: Write> TsMuxer<W> {
                         // undecodable; still arm the flag (retrying can't succeed) but warn
                         // instead of silently reporting success on parameter-set-free video.
                         None => tracing::warn!(
+                            target: "mux",
                             track,
                             codec = ?self.video_codec[track],
                             codec_private_len = cp.len(),
@@ -796,6 +797,7 @@ impl<W: Write> TsMuxer<W> {
         if c != DtsCounters::default() && !self.warned {
             self.warned = true;
             tracing::warn!(
+                target: "mux",
                 dts_order_violations = c.order_violations,
                 dts_hold_overflow = c.hold_overflow,
                 "bd-ts: video DTS needed correction (PTS-only or guarded AUs)"
@@ -803,6 +805,7 @@ impl<W: Write> TsMuxer<W> {
         }
         if self.late_frames > 0 {
             tracing::warn!(
+                target: "mux",
                 late_frames = self.late_frames,
                 "bd-ts: frames arrive after their DTS (source interleave over 1 s)"
             );
@@ -814,6 +817,7 @@ impl<W: Write> TsMuxer<W> {
         for (t, armed) in self.arrival_armed.iter().enumerate() {
             if is_video_pid(self.pids[t]) && !armed {
                 tracing::warn!(
+                    target: "mux",
                     track = t,
                     "bd-ts: video track never saw a keyframe; no video written"
                 );
