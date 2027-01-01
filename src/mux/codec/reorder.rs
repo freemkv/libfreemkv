@@ -69,7 +69,8 @@ pub(crate) struct SparsePtsReorder {
     /// time `cur` is drained into a completed GOP.
     cur_bytes: usize,
     /// The previously-completed GOP, held one step so its duration can be
-    /// calibrated from the next GOP's anchor before it is emitted.
+    /// calibrated from the next GOP's anchor before it is emitted. Before the first
+    /// timestamp, it is the whole run of untimed GOPs.
     held: Option<Gop>,
     /// Per-frame display duration (ns), measured from the anchors of each pair of GOPs; 0 until
     /// known.
@@ -159,7 +160,7 @@ impl SparsePtsReorder {
             .iter()
             .zip(&dispidx)
             .find_map(|(p, &d)| p.explicit.map(|pts| (pts, d)));
-        let gop = Gop {
+        let mut gop = Gop {
             pend,
             dispidx,
             count,
@@ -168,7 +169,28 @@ impl SparsePtsReorder {
 
         let mut out = Vec::new();
         match self.held.take() {
-            Some(held) => {
+            Some(mut held) => {
+                // No clock yet on either side: wait as one run, so the first timestamp places
+                // all of it.
+                let bytes = |g: &Gop| {
+                    g.pend
+                        .iter()
+                        .map(|p| p.frame.data.capacity())
+                        .sum::<usize>()
+                };
+                if !self.placed
+                    && held.anchor.is_none()
+                    && gop.anchor.is_none()
+                    && held.pend.len() + gop.pend.len() <= MAX_GOP_FRAMES
+                    && bytes(&held) + bytes(&gop) <= MAX_GOP_BYTES
+                {
+                    let before = held.count;
+                    held.dispidx.extend(gop.dispidx.iter().map(|d| d + before));
+                    held.pend.append(&mut gop.pend);
+                    held.count += gop.count;
+                    self.held = Some(held);
+                    return out;
+                }
                 // Calibrate a per-frame duration from the two anchors' spacing over
                 // their display-slot distance. Approximate, but each GOP re-locks
                 // its own origin, so this only sets intra-GOP spacing.
