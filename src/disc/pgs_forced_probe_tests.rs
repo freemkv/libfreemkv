@@ -2243,3 +2243,82 @@ fn a_later_failed_try_keeps_what_an_earlier_one_saw() {
     probe_and_set_forced(&mut reader, &mut titles[2], &mut cache, None);
     assert!(!forced_flag(&titles[2], 0x1200));
 }
+
+// A title over `extents` 2 GB clips with `label` marked forced and `others` not.
+fn labelled_title(label: u16, others: &[u16], extents: u32) -> DiscTitle {
+    let mut t = pgs_title(label, true);
+    for &pid in others {
+        t.streams.push(subtitle_stream(pid, false));
+        t.codec_privates.push(None);
+    }
+    t.extents = (0..extents)
+        .map(|i| Extent {
+            start_lba: i * 1_000_000,
+            sector_count: 1_000_000,
+        })
+        .collect();
+    t
+}
+
+const LABELLED: u16 = 0x1200;
+
+fn track(pid: u16, first_sector: u32, period_sectors: u32, count: u32) -> TrackShape {
+    TrackShape {
+        pid,
+        first_sector,
+        period_sectors,
+        count,
+        forced: false,
+    }
+}
+
+// Display sets the cache holds for the labelled track over the first clip.
+fn cached_displays(cache: &ForcedProbeCache) -> u32 {
+    cache
+        .get(&(0, 1_000_000, LABELLED))
+        .expect("cached")
+        .evidence
+        .displays
+}
+
+#[test]
+fn a_forced_label_is_judged_over_equal_coverage() {
+    let mut forced = track(0x1202, 6000, 3, 2);
+    forced.forced = true;
+    let mut reader = SyntheticClipReader::new(vec![
+        track(LABELLED, 3000, 140_517, 8),
+        track(0x1201, 0, 2046, 488),
+        forced,
+    ]);
+    let mut cache = ForcedProbeCache::new();
+    let mut first = labelled_title(LABELLED, &[0x1201, 0x1202], 4);
+    probe_and_set_forced(&mut reader, &mut first, &mut cache, None);
+    assert!(cached_displays(&cache) < 8);
+    let mut second = labelled_title(LABELLED, &[0x1201, 0x1202], 1);
+    probe_and_set_forced(&mut reader, &mut second, &mut cache, None);
+    assert!(forced_flag(&second, LABELLED));
+}
+
+#[test]
+fn the_early_exit_weighs_a_label_against_every_track() {
+    let mut shapes = vec![track(0x1201, 0, 510, 1960)];
+    for (first, period, count) in [
+        (300, 3000, 2),
+        (12_000, 3, 1),
+        (984_000, 3000, 4),
+        (140_814, 300, 50),
+    ] {
+        let mut t = track(LABELLED, first, period, count);
+        // Only the (12_000) set carries the flag: the disc uses it.
+        t.forced = count == 1;
+        shapes.push(t);
+    }
+    let mut reader = SyntheticClipReader::new(shapes);
+    let mut cache = ForcedProbeCache::new();
+    let mut first = labelled_title(LABELLED, &[0x1201], 4);
+    probe_and_set_forced(&mut reader, &mut first, &mut cache, None);
+    assert!(cached_displays(&cache) < 8);
+    let mut second = labelled_title(LABELLED, &[0x1201], 1);
+    probe_and_set_forced(&mut reader, &mut second, &mut cache, None);
+    assert!(!forced_flag(&second, LABELLED));
+}

@@ -1796,16 +1796,22 @@ fn a_file_that_cannot_be_opened_is_named_in_the_log() {
     std::fs::remove_file(&p).unwrap();
     std::os::unix::fs::symlink(&p, &p).unwrap();
     let mut buf = vec![0u8; SECTOR];
-    let (got, events) = crate::testlog::capture(|| img.read_sectors(lba, 1, &mut buf, false));
+    let (got, events) = crate::testlog::capture(|| {
+        let first = img.read_sectors(lba, 1, &mut buf, false);
+        (first, img.read_sectors(lba, 1, &mut buf, false))
+    });
     assert!(
-        matches!(got, Err(crate::error::Error::IoError { .. })),
+        matches!(got.0, Err(crate::error::Error::IoError { .. })),
         "{got:?}"
     );
     assert!(
-        events.iter().any(|e| e.level == tracing::Level::WARN
-            && e.field("path") == Some("/BDMV/STREAM/00000.m2ts")),
-        "{events:?}"
+        matches!(got.1, Err(crate::error::Error::IoError { .. })),
+        "{got:?}"
     );
+    let warns = events.iter().filter(|e| {
+        e.level == tracing::Level::WARN && e.field("path") == Some("/BDMV/STREAM/00000.m2ts")
+    });
+    assert_eq!(warns.count(), 1, "{events:?}");
 }
 
 #[test]
@@ -2010,4 +2016,54 @@ fn a_failed_read_names_the_file_once() {
             .is_some_and(|p| p.ends_with("00000.m2ts")),
         "{events:?}"
     );
+}
+
+// A title set whose second VOB part carries `nav` in sector 5, with the first part cut short.
+fn cut_part_set(tag: &str, nav: bool) -> Scratch {
+    let s = Scratch::new(tag);
+    let mut second = pattern(2, 100 * SECTOR);
+    if nav {
+        let pack = &mut second[5 * SECTOR..6 * SECTOR];
+        pack[..4].copy_from_slice(&[0, 0, 1, 0xBA]);
+        pack[0x400..0x404].copy_from_slice(&[0, 0, 1, 0xBF]);
+        pack[0x406] = 0x01;
+        // Its own sector within the set's title VOBs.
+        pack[0x40B..0x40F].copy_from_slice(&105u32.to_be_bytes());
+    }
+    s.file("VIDEO_TS/VIDEO_TS.IFO", &vec![0u8; SECTOR]);
+    s.file("VIDEO_TS/VTS_01_0.IFO", &sized_ifo(1, 201));
+    s.file("VIDEO_TS/VTS_01_1.VOB", &pattern(1, 3 * SECTOR));
+    s.file("VIDEO_TS/VTS_01_2.VOB", &second);
+    s.file("VIDEO_TS/VTS_01_0.BUP", &sized_ifo(1, 201));
+    s
+}
+
+#[test]
+fn a_cut_vob_part_does_not_move_the_next_one() {
+    let s = cut_part_set("dvdcut", true);
+    let mut img = DirImage::open(s.path()).unwrap();
+    assert_eq!(past_ifo(&mut img, "VTS_01_2.VOB"), 101);
+    let mut buf = vec![0xEEu8; SECTOR];
+    let ifo = ifo_lba(&mut img);
+    img.read_sectors(ifo + 50, 1, &mut buf, false).unwrap();
+    assert!(buf.iter().all(|&b| b == 0), "the cut reads as blank");
+    assert_eq!(past_ifo(&mut img, "VTS_01_0.BUP"), 201);
+
+    // With no navigation pack the part stays where it was, and the log names it.
+    let s = cut_part_set("dvdcutnonav", false);
+    let (img, events) = crate::testlog::capture(|| DirImage::open(s.path()));
+    let mut img = img.unwrap();
+    assert_eq!(past_ifo(&mut img, "VTS_01_2.VOB"), 4);
+    let named = events.iter().filter(|e| {
+        e.level == tracing::Level::WARN && e.field("path") == Some("/VIDEO_TS/VTS_01_2.VOB")
+    });
+    assert_eq!(named.count(), 1, "{events:?}");
+}
+
+#[test]
+fn a_folder_opened_by_a_dot_path_keeps_its_name() {
+    let s = Scratch::new("dotpath");
+    s.file("MY_MOVIE/BDMV/index.bdmv", b"INDX0200");
+    let img = DirImage::open(&s.path().join("MY_MOVIE/BDMV/..")).unwrap();
+    assert_eq!(img.volume_id(), "MY_MOVIE");
 }

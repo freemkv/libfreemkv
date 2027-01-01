@@ -6142,10 +6142,9 @@ fn read_capacity_rejects_a_short_transfer_instead_of_reporting_one_sector() {
 /// The scan's metadata prefetch on a BD tree loads only what the scan parses: nav, clip,
 /// BD-J object, jar, META XML, the label config files beside the jars and the primary AACS
 /// files. Backups, duplicates, image assets and unread AACS files stay on the disc (a
-/// fallback read of one still works, unprefetched). Other trees keep every file but their VOB
-/// and EVO streams.
+/// fallback read of one still works, unprefetched).
 #[test]
-fn scan_prefetches_only_the_files_a_bd_scan_parses() {
+fn scan_prefetches_only_the_files_a_scan_parses() {
     for p in [
         "/BDMV/index.bdmv",
         "/BDMV/MovieObject.bdmv",
@@ -6183,17 +6182,27 @@ fn scan_prefetches_only_the_files_a_bd_scan_parses() {
     }
     for p in [
         "/VIDEO_TS/VIDEO_TS.IFO",
-        "/HVDVD_TS/FEATURE.MAP",
-        "/AACS/DUPLICATE/x",
+        "/VIDEO_TS/vts_01_0.bup",
+        "/HVDVD_TS/HVA00001.VTI",
+        "/ADV_OBJ/VPLST001.XPL",
+        "/ANY!/MKBROM.AACS",
+        "/ANY!/VTKF090.AACS",
+        "/AACS/CONTENT_CERT.AACS",
+        "/AACS/MKB_RO.inf",
     ] {
-        assert!(scan_parses(false, p), "{p}: a non-BD tree keeps every file");
+        assert!(scan_parses(false, p), "{p} is parsed: prefetch it");
     }
     for p in [
         "/VIDEO_TS/VIDEO_TS.VOB",
         "/VIDEO_TS/vts_01_1.vob",
         "/HVDVD_TS/FEATURE.EVO",
+        "/HVDVD_TS/FEATURE.MAP",
+        "/AACS/DUPLICATE/x",
+        "/ADV_OBJ/MENU.ACA",
+        "/PCFILES/SETUP.EXE",
+        "/VIDEO_TS/EXTRA/a.IFO",
     ] {
-        assert!(!scan_parses(false, p), "{p} is a stream: leave it");
+        assert!(!scan_parses(false, p), "{p} is not parsed: leave it");
     }
 }
 
@@ -6991,4 +7000,46 @@ fn unmapped_stream_files_past_the_cap_share_one_name() {
         panic!("{err:?}");
     };
     assert_eq!(files.matches("/BDMV/STREAM/*").count(), 1);
+}
+
+// Damage outside the title has no movie time: it neither fills the list nor sets the gap.
+#[test]
+fn damage_outside_the_title_has_no_movie_time() {
+    let mut title = title_with_size(
+        204_800,
+        vec![Extent {
+            start_lba: 0,
+            sector_count: 100,
+        }],
+    );
+    title.duration_secs = 100.0;
+    let mut raw: Vec<(u64, u64)> = (0..50u64)
+        .map(|i| ((10_000 + i * 512) * 2048, 1 << 20))
+        .collect();
+    let outside = locate_ranges(&raw, &title);
+    assert_eq!(outside.largest_gap_ms, 0.0);
+
+    raw.push((0, 32_768));
+    let r = locate_ranges(&raw, &title);
+    assert_eq!(r.ranges[0].lba, 0);
+    assert_eq!(r.largest_gap_ms, r.main_at_risk_ms);
+    assert_eq!(r.truncated, 1);
+}
+
+#[test]
+fn every_codec_reads_back_from_its_display_name() {
+    for v in Codec::ALL_CODECS {
+        assert_eq!(v.to_string().parse::<Codec>(), Ok(*v), "{v}");
+    }
+}
+
+// A first record that frames nothing cannot change: the prefix does not grow.
+#[test]
+fn a_blank_mkb_is_not_read_past_its_first_prefix() {
+    let (mut disc, udf) = mkb_disc(Vec::new(), 20 * 1024 * 1024);
+    let mut src = SectorCount(&mut disc, 0);
+    let got = Disc::read_mkb_content(&mut src, &udf).expect("mkb");
+    assert_eq!(got.len(), 4 * 1024 * 1024);
+    let data_sectors = (4 * 1024 * 1024 / 2048) as u64;
+    assert!(src.1 <= data_sectors + 4, "read {} sectors", src.1);
 }

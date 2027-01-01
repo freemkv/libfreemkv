@@ -3860,3 +3860,157 @@ fn the_disc_title_search_is_bounded_over_all_folders() {
         .collect();
     assert!(data.len() <= 96, "{} title files read", data.len());
 }
+
+#[test]
+fn an_empty_ssif_does_not_hide_the_m2ts() {
+    let mut disc = MemDisc::new();
+    let ssif = DirSpec {
+        name: "SSIF".to_string(),
+        icb_lba: 26,
+        dir_data_lba: 27,
+        files: vec![file("00001.ssif", 104, 6000, 0, false)],
+        subdirs: vec![],
+    };
+    let stream = DirSpec {
+        name: "STREAM".to_string(),
+        icb_lba: 22,
+        dir_data_lba: 23,
+        files: vec![file("00001.m2ts", 100, 5000, 1000 * 2048, true)],
+        subdirs: vec![ssif],
+    };
+    let clipinf = DirSpec {
+        name: "CLIPINF".to_string(),
+        icb_lba: 24,
+        dir_data_lba: 25,
+        files: vec![file_with("00001.clpi", 102, 8000, build_clpi(4000), false)],
+        subdirs: vec![],
+    };
+    let bdmv = DirSpec {
+        name: "BDMV".to_string(),
+        icb_lba: 20,
+        dir_data_lba: 21,
+        files: Vec::new(),
+        subdirs: vec![stream, clipinf],
+    };
+    let root = DirSpec {
+        name: String::new(),
+        icb_lba: 10,
+        dir_data_lba: 11,
+        files: Vec::new(),
+        subdirs: vec![bdmv],
+    };
+    build_udf_skeleton(&mut disc, 10);
+    lay_dir(&mut disc, &root);
+    let udf = udf::read_filesystem(&mut disc).expect("fs");
+    let pi = PiSpec {
+        clip_id: *b"00001",
+        in_time: 0,
+        out_time: 60 * 45000,
+    };
+    let mpls = build_mpls(
+        &[pi],
+        (1, 0, 0, 0, 0, 0, 0, 0),
+        &[se_video(0x1011, 0x1B)],
+        &[],
+    );
+    let title = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+        .expect("scan")
+        .expect("title");
+    assert_eq!(title.extents.first().map(|e| e.sector_count), Some(1000));
+    let videos = title
+        .streams
+        .iter()
+        .filter(|s| matches!(s, Stream::Video(_)));
+    assert_eq!(videos.count(), 1);
+}
+
+// Counts the sectors read inside `[from, from + len)`.
+struct ReadsWithin {
+    disc: MemDisc,
+    from: u32,
+    len: u32,
+    sectors: u32,
+}
+
+impl SectorSource for ReadsWithin {
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        recovery: bool,
+    ) -> crate::error::Result<usize> {
+        self.sectors += (lba..lba + u32::from(count))
+            .filter(|&at| at >= self.from && at - self.from < self.len)
+            .count() as u32;
+        self.disc.read_sectors(lba, count, buf, recovery)
+    }
+}
+
+#[test]
+fn the_playlists_of_one_scan_are_read_up_to_a_limit() {
+    let mut disc = MemDisc::new();
+    let mut data = build_mpls(
+        &[PiSpec {
+            clip_id: *b"00001",
+            in_time: 0,
+            out_time: 7200 * 45000,
+        }],
+        (0, 0, 0, 0, 0, 0, 0, 0),
+        &[],
+        &[],
+    );
+    data.resize(1536 * 1024, 0);
+    let stream = DirSpec {
+        name: "STREAM".to_string(),
+        icb_lba: 22,
+        dir_data_lba: 23,
+        files: vec![file("00001.m2ts", 100, 5000, 1000 * 2048, true)],
+        subdirs: vec![],
+    };
+    let clipinf = DirSpec {
+        name: "CLIPINF".to_string(),
+        icb_lba: 24,
+        dir_data_lba: 25,
+        files: vec![file_with("00001.clpi", 102, 8000, build_clpi(4000), false)],
+        subdirs: vec![],
+    };
+    // Six names over one 1.5 MiB file.
+    let playlist = DirSpec {
+        name: "PLAYLIST".to_string(),
+        icb_lba: 26,
+        dir_data_lba: 27,
+        files: (801..=806)
+            .map(|i| {
+                let name = format!("00{i}.mpls");
+                file_with(&name, 104, 30000, data.clone(), false)
+            })
+            .collect(),
+        subdirs: vec![],
+    };
+    let bdmv = DirSpec {
+        name: "BDMV".to_string(),
+        icb_lba: 20,
+        dir_data_lba: 21,
+        files: Vec::new(),
+        subdirs: vec![stream, clipinf, playlist],
+    };
+    let root = DirSpec {
+        name: String::new(),
+        icb_lba: 10,
+        dir_data_lba: 11,
+        files: Vec::new(),
+        subdirs: vec![bdmv],
+    };
+    build_udf_skeleton(&mut disc, 10);
+    lay_dir(&mut disc, &root);
+    let udf = udf::read_filesystem(&mut disc).expect("fs");
+    let mut src = ReadsWithin {
+        disc,
+        from: PART_START + 30000,
+        len: 768,
+        sectors: 0,
+    };
+    Disc::scan_bluray_titles(&mut src, &udf, None).expect("scan");
+    assert!(src.sectors <= 2048, "read {} sectors", src.sectors);
+}

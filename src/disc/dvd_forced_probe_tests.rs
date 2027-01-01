@@ -501,3 +501,43 @@ fn a_title_whose_own_cells_give_the_key_is_still_probed() {
     forced_over(&mut reader, &[(0, 63)], &mut cache);
     assert!(forced_over(&mut reader, &[(64, 3), (0, 64)], &mut cache));
 }
+
+#[test]
+fn a_chg_colcon_shorter_than_its_own_size_does_not_parse() {
+    for n in [0u8, 1] {
+        let u = [0, 13, 0, 4, 0, 0, 0, 4, 0x07, 0, n, 0x00, CMD_END];
+        assert_eq!(spu_start(&u), None, "size {n}");
+    }
+}
+
+// `pack` at LBA 0, zeros everywhere else.
+struct OnePack(Vec<u8>);
+impl SectorSource for OnePack {
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        _recovery: bool,
+    ) -> crate::error::Result<usize> {
+        let n = count as usize * SECTOR_BYTES;
+        buf[..n].fill(0);
+        if lba == 0 {
+            buf[..SECTOR_BYTES].copy_from_slice(&self.0);
+        }
+        Ok(n)
+    }
+}
+
+#[test]
+fn a_search_that_found_no_key_is_not_run_again() {
+    // No periodic run ahead of 0x80, so no crib; only the scramble bits are set.
+    let mut lost = sector(0x20, &long_spu(STA_DSP, |i| ((i * 37 + 11) % 251) as u8));
+    lost[0x14] |= 0x30;
+    let mut reader = OnePack(lost);
+    let mut cache = DvdForcedProbeCache::default();
+    let before = crate::css::CRACK_SCANS.with(|n| n.get());
+    forced_over(&mut reader, &[(0, 50_000)], &mut cache);
+    forced_over(&mut reader, &[(0, 50_000), (60_000, 8)], &mut cache);
+    assert_eq!(crate::css::CRACK_SCANS.with(|n| n.get()) - before, 1);
+}
