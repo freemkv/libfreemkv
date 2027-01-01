@@ -229,6 +229,18 @@
 - A scan stopped at its very end leaves the drive's bus decryption as it was.
 - Listing a disc's stream file ranges needs far fewer drive commands.
 - HD DVD playlists and Blu-ray disc titles stored as UTF-16 are read.
+- HD DVD: the data reported lost to damage is no longer three times too large.
+- A damaged unit that falls between two reads is counted once.
+- Scanning a disc with very many stream files and unlocated ranges no longer takes minutes.
+- After a Stop, or when a network folder stops answering, freemkv no longer hangs while closing the output file.
+- Pressing Stop while a finished title is being closed no longer breaks the file: the close completes unless the storage stalls.
+- Stop takes effect at once while a local drive is slow to write.
+- Stop takes effect at once while a folder copy (`dir://`) is being flushed.
+- A folder copy keeps its unfinished file when the storage stops answering or on a Stop.
+- Long file names are shortened correctly on network folders that limit names by bytes (macOS, Windows).
+- macOS: free space on volumes over 16 TB is read correctly.
+- A drive that disconnects during a live rip is reported as a lost drive, not as a damaged disc.
+- Space reserved for an output file is released on more Linux filesystems, and a file left with a wrong length is reported as an error.
 
 ## [1.8.15] — 2026-12-30
 
