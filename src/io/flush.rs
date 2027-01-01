@@ -745,9 +745,10 @@ mod platform {
 pub(crate) fn parse_mountstats(text: &str, path: &str) -> Option<u64> {
     let mut best: Option<(usize, u64)> = None;
     let mut current: Option<(usize, u64)> = None;
+    // Of two mounts on one point the later listed is on top.
     let close = |cur: Option<(usize, u64)>, best: &mut Option<(usize, u64)>| {
         if let Some(c) = cur
-            && best.is_none_or(|b| c.0 > b.0)
+            && best.is_none_or(|b| c.0 >= b.0)
         {
             *best = Some(c);
         }
