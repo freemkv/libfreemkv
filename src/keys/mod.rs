@@ -74,9 +74,10 @@ pub(crate) fn test_keyed_source<S: SectorSource>(
 }
 
 /// What a rip decrypts, and so what `acquire` must key (KU §2.5).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum KeyScope {
     /// Nothing is decrypted (a raw copy): no key-source call at all.
+    #[default]
     None,
     /// These titles (indices into `Disc::titles`): an MKV/M2TS/MP4/demux rip.
     Titles(Vec<usize>),
@@ -166,11 +167,12 @@ impl std::fmt::Debug for ProofCache {
 }
 
 /// The forensic (AACS 2.1 FMTS) state of a set (KU §5).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ForensicState {
     /// No forensic clip in scope, or none that is known: every segment read clear, or damage
     /// hides the segment table or its clip. The log warns then, and a rip blanks and counts the
     /// units the unit key does not open.
+    #[default]
     None,
     /// The index keys and each index's phase are held.
     Resolved,
@@ -232,13 +234,44 @@ pub(crate) struct ArrivalPiece {
     pub(crate) clear: bool,
 }
 
-// Everything a set holds. Key bytes and the VID never leave the crate.
-pub(crate) struct Inner {
-    pub(crate) aacs: bool,
+// The disc a set is for, as far as known: what [`KeyRing::is_for`] compares, less the VID.
+#[derive(Clone)]
+pub(crate) struct SetDisc {
     pub(crate) disc_hash: String,
     pub(crate) capacity: u32,
     pub(crate) format: DiscFormat,
     pub(crate) content_format: ContentFormat,
+}
+
+impl Default for SetDisc {
+    fn default() -> Self {
+        SetDisc {
+            disc_hash: String::new(),
+            capacity: 0,
+            format: DiscFormat::BluRay,
+            content_format: ContentFormat::BdTs,
+        }
+    }
+}
+
+impl SetDisc {
+    // `disc_hash` is the one `is_for` compares: a capture without a hash is named by its
+    // title-key file.
+    fn of(disc: &Disc) -> Self {
+        SetDisc {
+            disc_hash: disc.media_id().disc_hash,
+            capacity: disc.capacity_sectors,
+            format: disc.format,
+            content_format: disc.content_format,
+        }
+    }
+}
+
+// Everything a set holds. Key bytes and the VID never leave the crate.
+#[derive(Default)]
+pub(crate) struct Inner {
+    pub(crate) aacs: bool,
+    pub(crate) disc: SetDisc,
     pub(crate) vid: Option<[u8; 16]>,
     pub(crate) n_decl: Option<usize>,
     pub(crate) scope: KeyScope,
@@ -276,57 +309,33 @@ impl Inner {
     // Pieces left to the proof on arrival. With the segment table hidden the keyed ones are in
     // `arrival` too (`build`), already proven.
     pub(crate) fn lazy_pieces(&self) -> usize {
-        let hidden = self.segments_hidden && self.content_format == ContentFormat::BdTs;
+        let hidden = self.segments_hidden && self.disc.content_format == ContentFormat::BdTs;
         let keyed = if hidden { self.keyed } else { 0 };
         self.arrival.len().saturating_sub(self.clear + keyed)
     }
 
-    // A piece no key proved: its spans, and for a Blu-ray its on-arrival proof.
-    fn add_unproven(&mut self, p: evidence::Piece) {
-        self.spans.extend(p.spans.iter().copied());
-        if self.content_format == ContentFormat::BdTs {
-            self.arrival.push(ArrivalPiece {
-                id: p.id(),
-                spans: p.spans,
-                candidate: None,
-                clear: false,
-            });
+    // A set over no key for all of `disc`: every one of `pieces` has its spans, and for a
+    // Blu-ray its on-arrival proof.
+    fn keyless(disc: SetDisc, pieces: Vec<Piece>) -> Self {
+        let mut i = Inner {
+            aacs: true,
+            scope: KeyScope::WholeDisc,
+            disc,
+            ..Inner::default()
+        };
+        for p in pieces {
+            i.spans.extend(p.spans.iter().copied());
+            if i.disc.content_format == ContentFormat::BdTs {
+                i.arrival.push(ArrivalPiece {
+                    id: p.id(),
+                    spans: p.spans,
+                    candidate: None,
+                    clear: false,
+                });
+            }
         }
-    }
-
-    fn empty() -> Self {
-        Inner {
-            aacs: false,
-            disc_hash: String::new(),
-            capacity: 0,
-            format: DiscFormat::BluRay,
-            content_format: ContentFormat::BdTs,
-            vid: None,
-            n_decl: None,
-            scope: KeyScope::None,
-            pool: Vec::new(),
-            key_nums: Vec::new(),
-            fmts_keys: Vec::new(),
-            fmts_phases: HashMap::new(),
-            map: Arc::new(AacsKeyMap::from_ranges(Vec::new())),
-            spans: Vec::new(),
-            hd_extents: Arc::from(Vec::new()),
-            no_stream_files: false,
-            hidden_streams: None,
-            segments_hidden: false,
-            arrival: Vec::new(),
-            lazy: Vec::new(),
-            proven: Vec::new(),
-            keyed: 0,
-            clear: 0,
-            forensic: ForensicState::None,
-            forensic_clip: Vec::new(),
-            segments: Vec::new(),
-            requests: 0,
-            best_effort: false,
-            origin: None,
-            proofs: ProofCache::default(),
-        }
+        i.spans.sort_unstable_by_key(|s| s.0);
+        i
     }
 }
 
@@ -344,7 +353,7 @@ impl std::fmt::Debug for KeyRing {
         let i = &self.0;
         f.debug_struct("KeyRing")
             .field("aacs", &i.aacs)
-            .field("disc_hash", &i.disc_hash)
+            .field("disc_hash", &i.disc.disc_hash)
             .field("scope", &i.scope)
             .field("keys", &"<redacted>")
             .field("keys_len", &i.pool.len())
@@ -426,7 +435,7 @@ impl KeyRing {
     /// a title of one whose title-key file was not read blanks and counts lone ciphertext packs,
     /// and ends with E7022 when a read is full of them.
     pub fn none() -> KeyRing {
-        KeyRing(Arc::new(Inner::empty()))
+        KeyRing(Arc::default())
     }
 
     /// Whether this set keys AACS content: `false` for [`none`](Self::none), which a caller
@@ -443,9 +452,10 @@ impl KeyRing {
         if !i.aacs {
             return true;
         }
-        if norm_hash(&media.disc_hash) != norm_hash(&i.disc_hash)
-            || media.format != i.format
-            || (media.capacity != 0 && i.capacity != 0 && media.capacity != i.capacity)
+        let disc = &i.disc;
+        if norm_hash(&media.disc_hash) != norm_hash(&disc.disc_hash)
+            || media.format != disc.format
+            || (media.capacity != 0 && disc.capacity != 0 && media.capacity != disc.capacity)
         {
             return false;
         }
@@ -546,7 +556,7 @@ impl KeyRing {
         }
         DecryptKeys::Aacs {
             unit_keys,
-            format: i.content_format,
+            format: i.disc.content_format,
         }
     }
 
@@ -617,16 +627,16 @@ impl KeyRing {
     // The E7022 stop for a title read of this set's disc.
     pub(crate) fn title_stop(&self) -> StopKind {
         StopKind::Title {
-            disc_hash: crate::hex::strip_hex_prefix(&self.0.disc_hash).to_string(),
+            disc_hash: crate::hex::strip_hex_prefix(&self.0.disc.disc_hash).to_string(),
         }
     }
 
     pub(crate) fn capacity(&self) -> u32 {
-        self.0.capacity
+        self.0.disc.capacity
     }
 
     pub(crate) fn content_format(&self) -> ContentFormat {
-        self.0.content_format
+        self.0.disc.content_format
     }
 
     // The decrypting view over `inner` for content touching `extents` (`None`: the whole
@@ -672,14 +682,14 @@ impl KeyRing {
     // extent is left to the on-arrival proof, which has no key to try, so the first
     // AACS-flagged unit stops with E7022 and clear units pass. For a mux given no AACS set.
     pub(crate) fn keyless_for(title: &crate::disc::DiscTitle, format: ContentFormat) -> Self {
-        Self(Arc::new(Self::keyless_inner(title, format)))
+        let disc = SetDisc {
+            content_format: format,
+            ..SetDisc::default()
+        };
+        Self::keyless_over(title, disc)
     }
 
-    fn keyless_inner(title: &crate::disc::DiscTitle, format: ContentFormat) -> Inner {
-        let mut i = Inner::empty();
-        i.aacs = true;
-        i.content_format = format;
-        i.scope = KeyScope::WholeDisc;
+    fn keyless_over(title: &crate::disc::DiscTitle, disc: SetDisc) -> Self {
         // Arrival spans must be disjoint: overlapping extents (a clip played twice, or one
         // inside another) merge into one span. Adjacent clips keep their own unit grids.
         let ranges: Vec<(u32, u32)> = title
@@ -688,27 +698,21 @@ impl KeyRing {
             .filter(|e| e.sector_count > 0)
             .map(|e| (e.start_lba, e.start_lba.saturating_add(e.sector_count)))
             .collect();
-        for (s, e) in evidence::joined_ranges(ranges, false) {
-            i.add_unproven(evidence::Piece {
-                spans: vec![(s, e - s, s as u64)],
-                titles: Vec::new(),
-                rank: 0,
-            });
-        }
-        i
+        let piece = |(s, e): (u32, u32)| Piece {
+            spans: vec![(s, e - s, s as u64)],
+            titles: Vec::new(),
+            rank: 0,
+        };
+        let pieces = evidence::joined_ranges(ranges, false);
+        let pieces = pieces.into_iter().map(piece).collect();
+        Self(Arc::new(Inner::keyless(disc, pieces)))
     }
 
     // `keyless_for` title `idx` of `disc`, carrying the disc's identity: its E7022 names the
     // disc, and it passes `is_for` on that disc (a Session mux given no set, over no key).
     pub(crate) fn keyless_for_disc(disc: &Disc, idx: usize) -> Option<Self> {
         let title = disc.titles.get(idx)?;
-        let mut i = Self::keyless_inner(title, disc.content_format);
-        // The same identity `is_for` compares: a capture without a hash is named by its
-        // title-key file.
-        i.disc_hash = disc.media_id().disc_hash;
-        i.format = disc.format;
-        i.capacity = disc.capacity_sectors;
-        Some(Self(Arc::new(i)))
+        Some(Self::keyless_over(title, SetDisc::of(disc)))
     }
 
     // This keyless set of one title, anchored on the grid of each file `title` plays (KS-1).
@@ -720,26 +724,16 @@ impl KeyRing {
         reader: &mut dyn SectorSource,
         halt: &Halt,
     ) -> Result<Self> {
-        if self.0.content_format != ContentFormat::BdTs || !reader.random_access() {
+        let disc = &self.0.disc;
+        if disc.content_format != ContentFormat::BdTs || !reader.random_access() {
             return Ok(self);
         }
         halt.check()?;
-        let (files, _) =
-            Self::content_file_list(reader, Some(halt), self.0.capacity, false, false)?;
+        let (files, _) = Self::content_file_list(reader, Some(halt), disc.capacity, false, false)?;
         halt.check()?;
-        let mut i = Inner::empty();
-        i.aacs = true;
-        i.scope = KeyScope::WholeDisc;
-        i.disc_hash = self.0.disc_hash.clone();
-        i.format = self.0.format;
-        i.capacity = self.0.capacity;
-        i.content_format = self.0.content_format;
         let titles = std::slice::from_ref(title);
-        for p in evidence::pieces_of(titles, &files, &[0], false, Some(halt))? {
-            i.add_unproven(p);
-        }
-        i.spans.sort_unstable_by_key(|s| s.0);
-        Ok(Self(Arc::new(i)))
+        let pieces = evidence::pieces_of(titles, &files, &[0], false, Some(halt))?;
+        Ok(Self(Arc::new(Inner::keyless(disc.clone(), pieces))))
     }
 
     // The content files' extents. An unreadable list fails a whole-disc copy (`whole`), as
@@ -795,18 +789,9 @@ impl KeyRing {
         let (files, hidden) =
             Self::content_file_list(reader, halt, disc.capacity_sectors, whole, skip)?;
         let all: Vec<usize> = (0..disc.titles.len()).collect();
-        let mut i = Inner::empty();
-        i.aacs = true;
-        i.scope = KeyScope::WholeDisc;
-        i.disc_hash = disc.media_id().disc_hash;
-        i.format = disc.format;
-        i.capacity = disc.capacity_sectors;
-        i.content_format = disc.content_format;
+        let pieces = evidence::pieces(disc, &files, &all, true, halt)?;
+        let mut i = Inner::keyless(SetDisc::of(disc), pieces);
         i.hidden_streams = hidden;
-        for p in evidence::pieces(disc, &files, &all, true, halt)? {
-            i.add_unproven(p);
-        }
-        i.spans.sort_unstable_by_key(|s| s.0);
         if disc.content_format == ContentFormat::MpegPs {
             i.hd_extents = Arc::from(crate::sector::decrypting::HdExtent::of_split_files(&files));
         }
@@ -817,17 +802,9 @@ impl KeyRing {
     // stand-in for a set `resolve` built over a disc they do not lay out.
     #[cfg(test)]
     pub(crate) fn keyed_for_test(disc: &Disc, key: [u8; 16], ranges: &[(u32, u32)]) -> Self {
-        let mut i = Inner::empty();
-        i.aacs = true;
-        i.disc_hash = disc
-            .aacs
-            .as_ref()
-            .map(|a| a.disc_hash.clone())
-            .unwrap_or_default();
-        i.capacity = disc.capacity_sectors;
-        i.format = disc.format;
-        i.content_format = disc.content_format;
-        i.scope = KeyScope::WholeDisc;
+        let mut i = Inner::keyless(SetDisc::of(disc), Vec::new());
+        let aacs = disc.aacs.as_ref();
+        i.disc.disc_hash = aacs.map(|a| a.disc_hash.clone()).unwrap_or_default();
         i.pool = vec![key];
         i.proven = vec![0];
         i.keyed = ranges.len();
@@ -841,14 +818,13 @@ impl KeyRing {
     // A loose clip file's set (no CPS-unit map): `held`'s base keys, proven on arrival over the
     // file's one piece. Title scope, so a unit no held key opens stops E7022 (KU §2.4).
     pub(crate) fn loose_file(held: Option<&KeyRing>, capacity: u32) -> Self {
-        let mut i = Inner::empty();
-        i.aacs = true;
+        let mut i = Inner::keyless(SetDisc::default(), Vec::new());
         i.scope = KeyScope::Titles(vec![0]);
-        i.capacity = capacity;
+        i.disc.capacity = capacity;
         if let Some(h) = held.filter(|h| h.is_aacs()) {
             i.pool = h.0.pool.clone();
             i.key_nums = h.0.key_nums.clone();
-            i.disc_hash = h.0.disc_hash.clone();
+            i.disc.disc_hash = h.0.disc.disc_hash.clone();
         }
         let piece = resolve::loose_file_piece(capacity);
         i.spans = piece.spans.clone();
@@ -864,9 +840,7 @@ impl KeyRing {
     // A set holding `keys` as base keys and no disc: a loose file's key set in tests.
     #[cfg(test)]
     pub(crate) fn held_for_test(keys: &[[u8; 16]]) -> Self {
-        let mut i = Inner::empty();
-        i.aacs = true;
-        i.scope = KeyScope::WholeDisc;
+        let mut i = Inner::keyless(SetDisc::default(), Vec::new());
         i.pool = keys.to_vec();
         i.proven = (0..keys.len()).collect();
         KeyRing(Arc::new(i))

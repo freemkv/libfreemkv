@@ -67,7 +67,7 @@ impl Arrival {
             base: i.pool.len(),
             segments,
             cache: i.proofs.clone(),
-            format: i.content_format,
+            format: i.disc.content_format,
             stop,
             strikes: Mutex::new(vec![None; i.arrival.len()]),
         }

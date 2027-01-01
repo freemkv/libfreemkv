@@ -615,10 +615,12 @@ pub(crate) fn acquire(
     // never a refusal or a set.
     halt.check()?;
     let mut inner = result?;
-    inner.disc_hash = disc_hash;
-    inner.capacity = media.capacity;
-    inner.format = media.format;
-    inner.content_format = ev.container;
+    inner.disc = super::SetDisc {
+        disc_hash,
+        capacity: media.capacity,
+        format: media.format,
+        content_format: ev.container,
+    };
     inner.vid = vid;
     inner.n_decl = n_decl;
     inner.scope = ev.scope.clone();
@@ -643,13 +645,14 @@ pub(crate) fn acquire(
 // identity.
 fn aacs_inner(run: &Run) -> Inner {
     let ev = run.ev;
-    let mut inner = Inner::empty();
-    inner.aacs = true;
-    inner.no_stream_files = ev.no_stream_files;
-    inner.hidden_streams = ev.hidden_streams;
-    inner.segments_hidden = ev.segments_hidden;
-    inner.pool = run.pool.clone();
-    inner
+    Inner {
+        aacs: true,
+        no_stream_files: ev.no_stream_files,
+        hidden_streams: ev.hidden_streams,
+        segments_hidden: ev.segments_hidden,
+        pool: run.pool.clone(),
+        ..Inner::default()
+    }
 }
 
 // KU §2.3 steps 5–7, every AACS format: the evidence's pieces, the forensic layout when its

@@ -132,7 +132,7 @@ fn unit_is_our_phase(unit_lba: u32, range_start: u32, unit_sectors: u32, phase: 
 /// Ranges are `[start_lba, end_lba)` → index into the `Aacs { unit_keys }`
 /// pool, sorted and disjoint. An LBA in no range (incl. clear nav/filesystem
 /// sectors) is passed through untouched — the map is a POSITIVE list only.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AacsKeyMap {
     // (start_lba, end_lba, key_idx, phase). An LBA in NO range is passed through
     // untouched — the map is a positive list of "this key here", nothing more.
