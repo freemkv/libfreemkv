@@ -10,8 +10,9 @@ pub(crate) const PACK_HEADER_BYTES: usize = 14;
 /// Offset in a pack of the byte holding the last bit of `system_clock_reference_base`
 /// (MS-4: the byte whose arrival time the SCR encodes).
 pub(crate) const SCR_BASE_LAST_BYTE: usize = 8;
-/// Shortest padding PES: start code, stream_id and `PES_packet_length`.
-pub(crate) const MIN_PADDING_PES: usize = 6;
+/// Shortest padding PES: its 6-byte header and one byte (a PES_packet_length of 0 is only
+/// for video in a transport stream, H.222.0 2.4.3.7).
+pub(crate) const MIN_PADDING_PES: usize = 7;
 /// Most stuffing bytes one pack header may carry (MS-3).
 pub(crate) const MAX_PACK_STUFFING: usize = 7;
 /// `rate_bound`: the largest 22-bit value, legal for any per-pack rate (design §2.4).
@@ -305,7 +306,7 @@ pub(crate) fn stuff_pes_header(body: &mut Vec<u8>, at: usize, n: usize) {
 pub(crate) fn padding_pes(total: usize) -> Vec<u8> {
     debug_assert!(total >= MIN_PADDING_PES);
     let mut p = vec![0x00, 0x00, 0x01, PADDING_STREAM];
-    p.extend_from_slice(&((total - MIN_PADDING_PES) as u16).to_be_bytes());
+    p.extend_from_slice(&((total - 6) as u16).to_be_bytes());
     p.resize(total, 0xFF);
     p
 }

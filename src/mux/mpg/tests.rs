@@ -1694,10 +1694,12 @@ fn clear_ps_with_lead(mpeg1: bool, stuffing: usize, lead: usize) -> (Vec<u8>, Ve
             pk.extend_from_slice(&es[at..at + n]);
             at += n;
         }
-        if pk.len() < 2048 {
-            let pad = 2048 - pk.len();
+        let pad = 2048 - pk.len();
+        if pad >= pack::MIN_PADDING_PES {
             pk.extend(pack::padding_pes(pad));
         }
+        // Too little for a padding packet: zeros, which readers skip.
+        pk.resize(2048, 0);
         assert_eq!(pk.len(), 2048);
         out.extend(pk);
         scr += 27_000;

@@ -613,7 +613,7 @@ impl<W: Write> Mux<W> {
         if !any && prefix.is_none() && !padding_only {
             return Ok(false);
         }
-        // Design §2.3 pack fill: a padding PES for ≥ 6 bytes; 1-5 bytes become PES-header
+        // Design §2.3 pack fill: a padding PES for ≥ 7 bytes; 1-6 bytes become PES-header
         // stuffing on the last PES (MS-13 "No more than 32"), keeping the pack header
         // unstuffed like a DVD VOB pack; pack stuffing (MS-3 ≤ 7) only with no PES at all.
         let mut stuffed = None;

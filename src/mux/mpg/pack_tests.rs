@@ -168,7 +168,7 @@ fn pes_header_fields() {
     assert_eq!(h[20] & 0x20, 0x20, "scale 1");
     let bare = pes_header(0xC0, &PesFields::default(), 10);
     assert_eq!(&bare[6..], &[0x81, 0x00, 0x00]);
-    assert_eq!(padding_pes(6), vec![0, 0, 1, 0xBE, 0, 0]);
+    assert_eq!(padding_pes(7), vec![0, 0, 1, 0xBE, 0, 1, 0xFF]);
     assert_eq!(padding_pes(9), vec![0, 0, 1, 0xBE, 0, 3, 0xFF, 0xFF, 0xFF]);
 }
 
