@@ -2655,3 +2655,22 @@ fn a_lone_video_on_a_picture_in_picture_pid_stays_primary() {
     data.extend(pmt_packet(0x0100, &[(0x1B, 0x1B00)]));
     assert_eq!(secondary_flags(&data), vec![false]);
 }
+
+// A bounded audio PES joined across a whole counter cycle stays in step but short.
+#[test]
+fn an_audio_pes_joined_across_a_hidden_hole_is_dropped() {
+    let pid = 0x1100;
+    let len = (3 + 175 + 33 * 184u16).to_be_bytes();
+    let mut start = vec![0x00, 0x00, 0x01, 0xBD, len[0], len[1], 0x80, 0x00, 0x00];
+    start.extend_from_slice(&[b'A'; 175]);
+    let mut data = ts_payload_packet(pid, true, 0, &start);
+    data.extend(vec![0u8; 32 * BD_SOURCE_PACKET_BYTES]);
+    data.extend(ts_payload_packet(pid, false, 1, &[b'B'; 184]));
+    data.extend(ts_payload_packet(pid, true, 2, &pes_start(b"CCCC")));
+    let mut demux = TsDemuxer::new(&[pid]);
+    let mut out = demux.feed(&data);
+    out.extend(demux.flush());
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(&out[0].data[..4], b"CCCC");
+    assert!(out[0].discontinuity);
+}
