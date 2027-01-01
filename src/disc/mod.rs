@@ -47,7 +47,7 @@ pub use profile::{AudioTrack, DiscProfile, SubtitleTrack, TitleProfile, VideoTra
 
 // ─── Public types ───────────────────────────────────────────────────────────
 
-/// A scanned Blu-ray disc.
+/// A scanned disc: DVD, Blu-ray, UHD or HD DVD.
 #[derive(Debug)]
 pub struct Disc {
     /// UDF Volume Identifier from Primary Volume Descriptor (always present)
@@ -83,11 +83,12 @@ pub struct Disc {
     /// ([`Disc::keys_per_title`]); its keys are cracked per title at read time. False with
     /// `css_error` set: an image whose content could not be sampled.
     pub encrypted: bool,
-    /// Why the AACS step fell short: the unit key file could not be read (`aacs` is `None`),
-    /// or the drive handshake gave no usable volume id or bus key (`aacs` is `Some`, and reads
-    /// that need it are refused). A missing disc key is never recorded here: the scan looks
-    /// none up, [`KeyRing::acquire`](crate::keys::KeyRing::acquire) does. `None` when nothing
-    /// failed or the disc has no AACS.
+    /// Why the AACS step fell short: the unit key file could not be read (`aacs` is `None`), or
+    /// the handshake of a bus-encrypted disc failed or gave no bus key (`aacs` is `Some`, and
+    /// reads that need it are refused). Without bus encryption a failed handshake is only
+    /// logged. A missing disc key is never recorded here: the scan looks none up,
+    /// [`KeyRing::acquire`](crate::keys::KeyRing::acquire) does. `None` when nothing failed or
+    /// the disc has no AACS.
     pub aacs_error: Option<crate::error::Error>,
     /// Why an image scan has no CSS key. [`Error::CssKeyMissing`](crate::error::Error::CssKeyMissing):
     /// scrambled sectors seen, no key found; every gate refuses the disc with `CssNoDiscKey`.
@@ -196,14 +197,14 @@ pub enum BdRegion {
     C,
 }
 
-/// A title (one MPLS playlist).
+/// A title: a Blu-ray playlist, a DVD title, or an HD DVD playlist title or clip.
 #[derive(Debug, Clone)]
 pub struct DiscTitle {
     /// Authored selection observations; unknown for synthetic or unsupported sources.
     pub selection_evidence: TitleSelectionEvidence,
-    /// Playlist filename (e.g. "00800.mpls")
+    /// Playlist filename (e.g. "00800.mpls"), or the scan's name for a title without one
     pub playlist: String,
-    /// Playlist number (e.g. 800)
+    /// Playlist number (e.g. 800), or the scan's own number for a title without one
     pub playlist_id: u16,
     /// Duration in seconds
     pub duration_secs: f64,
@@ -1482,6 +1483,8 @@ impl Codec {
         }
     }
 
+    // Every variant but `Unknown`, which `FromStr` falls back to. Add a new one here too: the
+    // compiler does not check this list.
     const ALL_CODECS: &[Codec] = &[
         Codec::Hevc,
         Codec::H264,
@@ -1834,6 +1837,8 @@ impl HdrFormat {
         }
     }
 
+    // Every variant: `FromStr` searches this list. Add a new one here too: the compiler does not
+    // check it.
     const ALL_HDR: &[HdrFormat] = &[
         HdrFormat::Sdr,
         HdrFormat::Hdr10,
@@ -1871,6 +1876,8 @@ impl ColorSpace {
         }
     }
 
+    // Every variant: `FromStr` searches this list. Add a new one here too: the compiler does not
+    // check it.
     const ALL_CS: &[ColorSpace] = &[
         ColorSpace::Bt709,
         ColorSpace::Bt2020,
@@ -2138,7 +2145,8 @@ impl DiscTitle {
 pub struct AacsState {
     /// AACS version (1 or 2)
     pub version: u8,
-    /// Whether bus encryption is enabled (always true for AACS 2.0 / UHD)
+    /// Whether the content certificate declares bus encryption. Without a usable one: true when
+    /// it does not parse, or on a live disc known to be UHD; else false
     pub bus_encryption: bool,
     /// MKB version from disc (e.g. 68, 77)
     pub mkb_version: Option<u32>,
@@ -2258,7 +2266,8 @@ pub struct DiscId {
     pub format: DiscFormat,
     /// Disc capacity in sectors
     pub capacity_sectors: u32,
-    /// Whether AACS directory exists (disc is likely encrypted)
+    /// Whether the disc is AACS-encrypted: it has an AACS directory and, on HD DVD, its packs
+    /// are not proven clear (a decrypted rip keeps the directory)
     pub encrypted: bool,
     /// Number of layers (1-3), estimated from capacity ([`DiscFormat::layers`])
     pub layers: u8,
