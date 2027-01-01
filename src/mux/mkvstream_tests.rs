@@ -5224,3 +5224,109 @@ fn mvc_merge_keeps_one_base_frame_past_the_byte_limit() {
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].1.as_deref(), Some(&[0x74u8][..]));
 }
+
+// An audio-only header with no blocks.
+fn unusual_audio_mkv(codec_id: &str, bit_depth: Option<u64>, rate: f64, channels: u64) -> Vec<u8> {
+    let mut entry = Vec::new();
+    ebml::write_uint(&mut entry, ebml::TRACK_NUMBER, 1).unwrap();
+    ebml::write_uint(&mut entry, ebml::TRACK_TYPE, 2).unwrap();
+    ebml::write_string(&mut entry, ebml::CODEC_ID, codec_id).unwrap();
+    let mut audio = Vec::new();
+    ebml::write_uint(&mut audio, ebml::CHANNELS, channels).unwrap();
+    ebml::write_float(&mut audio, ebml::SAMPLING_FREQUENCY, rate).unwrap();
+    if let Some(d) = bit_depth {
+        ebml::write_uint(&mut audio, ebml::BIT_DEPTH, d).unwrap();
+    }
+    ebml::write_binary(&mut entry, ebml::AUDIO, &audio).unwrap();
+    let mut tracks = Vec::new();
+    ebml::write_binary(&mut tracks, ebml::TRACK_ENTRY, &entry).unwrap();
+    let mut out = Vec::new();
+    ebml::write_id(&mut out, ebml::EBML).unwrap();
+    ebml::write_size(&mut out, 0).unwrap();
+    ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
+    ebml::write_unknown_size(&mut out).unwrap();
+    ebml::write_binary(&mut out, ebml::TRACKS, &tracks).unwrap();
+    out
+}
+
+#[test]
+fn an_unusual_rate_and_channel_count_survive_a_remux() {
+    let rate = [&[0xB5u8, 0x88][..], &32_000f64.to_be_bytes()].concat();
+    for (source, data, want) in [
+        (
+            unusual_audio_mkv(ebml::CODEC_AC3, None, 32_000.0, 2),
+            vec![0x0B, 0x77],
+            rate,
+        ),
+        (
+            unusual_audio_mkv(ebml::CODEC_PCM_LE, Some(16), 48_000.0, 10),
+            vec![0u8; 30],
+            vec![0x9F, 0x81, 10],
+        ),
+    ] {
+        let title = MkvStream::open(Cursor::new(source)).unwrap().info().clone();
+        let out = SharedOut::new();
+        let mut sink = MkvStream::create(Box::new(out.clone()), &title, None).unwrap();
+        sink.write(&av_frame(0, 0, true, data)).unwrap();
+        sink.finish().unwrap();
+        let bytes = out.bytes();
+        assert!(
+            bytes.windows(want.len()).any(|w| w == want),
+            "missing {want:02X?}"
+        );
+    }
+}
+
+// A gap in the timestamps is not part of the span the PCM depth is measured over.
+#[test]
+fn a_gap_after_the_first_pcm_block_does_not_lose_the_track() {
+    let block = [0x12u8, 0x34].repeat(960);
+    let mut blocks = vec![(0, block.clone())];
+    blocks.extend((0..20u64).map(|i| (2000 + 10 * i, block.clone())));
+    let bytes = pcm_mkv_blocks(ebml::CODEC_PCM_LE, None, &blocks);
+    let mut s = MkvStream::open(Cursor::new(bytes)).unwrap();
+    assert_eq!(stream_codec(&s.info().streams[0]), Codec::Lpcm);
+    let frames = drain(&mut s);
+    assert_eq!(frames.len(), 21);
+    assert_eq!(frames[0].data.len(), 1920 / 2 * 3);
+}
+
+#[test]
+fn a_header_cut_inside_a_value_is_an_invalid_source() {
+    let mut info = Vec::new();
+    ebml::write_uint(&mut info, ebml::TIMESTAMP_SCALE, 1_000_000).unwrap();
+    let mut bytes = Vec::new();
+    ebml::write_id(&mut bytes, ebml::EBML).unwrap();
+    ebml::write_size(&mut bytes, 0).unwrap();
+    ebml::write_id(&mut bytes, ebml::SEGMENT).unwrap();
+    ebml::write_unknown_size(&mut bytes).unwrap();
+    ebml::write_binary(&mut bytes, ebml::INFO, &info).unwrap();
+    bytes.pop();
+    let e = probe_mkv(&bytes[..]).unwrap_err();
+    assert!(is_mkv_source_invalid(&e), "{e:?}");
+    let e = MkvStream::open(Cursor::new(bytes))
+        .err()
+        .expect("cut header");
+    assert!(is_mkv_source_invalid(&e), "{e:?}");
+}
+
+// With no sized Segment or Cluster, a known element running past the end is a cut.
+#[test]
+fn a_skip_past_eof_in_a_file_without_sizes_is_counted() {
+    let mut cluster = Vec::new();
+    ebml::write_id(&mut cluster, ebml::CLUSTER).unwrap();
+    ebml::write_unknown_size(&mut cluster).unwrap();
+    let block = [0x81u8, 0x00, 0x00, 0x80, 0xAA];
+    ebml::write_id(&mut cluster, ebml::SIMPLE_BLOCK).unwrap();
+    ebml::write_size(&mut cluster, block.len() as u64).unwrap();
+    cluster.extend_from_slice(&block);
+    ebml::write_id(&mut cluster, ebml::VOID).unwrap();
+    ebml::write_size(&mut cluster, 1024 * 1024).unwrap();
+    cluster.extend_from_slice(&block);
+
+    let bytes = mkv_with_track_and_cluster(1, 1, &cluster);
+    let mut stream = MkvStream::open(Cursor::new(bytes)).unwrap();
+    assert!(stream.read().unwrap().is_some(), "first frame reads");
+    assert!(stream.read().unwrap().is_none());
+    assert_eq!((stream.errors(), stream.lost_bytes()), (1, 1 << 20));
+}

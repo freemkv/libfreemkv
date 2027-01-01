@@ -2177,3 +2177,24 @@ fn a_far_damaged_picture_after_a_short_real_step_is_taken_back() {
     let out: Vec<i64> = raw.iter().map(|&p| adj_video(&mut tc, p)).collect();
     assert_eq!(out, raw);
 }
+
+// Untrusted spans: the last picture of one clip and the first of the next can both sit on
+// the shared mark.
+#[test]
+fn two_pictures_on_an_untrusted_contiguous_join_get_two_times() {
+    let clips = marked(&[(0, 450_000, None), (450_000, 900_000, None)]);
+    let mut plan = SeamPlan::from_clips(&clips).expect("plan");
+    let out: Vec<i64> = [
+        (10 * S - F, true),
+        (10 * S, false),
+        (10 * S, true),
+        (10 * S + F, false),
+    ]
+    .into_iter()
+    .map(|(raw, key)| {
+        plan.place_picture(raw, 0, true, None, pic(key))
+            .expect("kept")
+    })
+    .collect();
+    assert!(out.windows(2).all(|w| w[0] < w[1]), "{out:?}");
+}

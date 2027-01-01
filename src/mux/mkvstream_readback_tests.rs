@@ -896,3 +896,119 @@ fn a_corrupt_laced_frame_leaves_the_budget_to_the_next() {
     let bad = [0x78, 0x9C, 0xFF, 0xFF, 0xFF];
     assert_eq!(read_zlib_lace(&bad, &zlib(b"good")), (1, 1));
 }
+
+// Info, one track, a Cluster and trailing metadata in a sized Segment. Also the offset of
+// the end of the first SimpleBlock.
+fn sized_segment(sized_cluster: bool) -> (Vec<u8>, usize) {
+    let group = [
+        el(ebml::BLOCK, &[0x81, 0, 1, 0, 4, 5]),
+        uint(ebml::BLOCK_DURATION, 32),
+    ]
+    .concat();
+    let head = [
+        uint(ebml::CLUSTER_TIMESTAMP, 0),
+        el(ebml::SIMPLE_BLOCK, &[0x81, 0, 0, 0x80, 1, 2, 3]),
+    ]
+    .concat();
+    let body = [
+        head.clone(),
+        el(ebml::VOID, &[0; 5]),
+        el(ebml::BLOCK_GROUP, &group),
+    ]
+    .concat();
+    let cluster = if sized_cluster {
+        el(ebml::CLUSTER, &body)
+    } else {
+        let mut c = el(ebml::CLUSTER, &[]);
+        c.truncate(c.len() - 1);
+        ebml::write_unknown_size(&mut c).unwrap();
+        c.extend_from_slice(&body);
+        c
+    };
+    let info_tracks = [
+        el(ebml::INFO, &[]),
+        el(ebml::TRACKS, &entry(1, 2, ebml::CODEC_AC3, &[])),
+    ]
+    .concat();
+    let segment = [
+        info_tracks.clone(),
+        cluster.clone(),
+        el(ebml::CUES, &[0; 20]),
+        el(ebml::TAGS, &[0; 20]),
+    ]
+    .concat();
+    let whole = [el(ebml::EBML, &[]), el(ebml::SEGMENT, &segment)].concat();
+    let cluster_at = whole.len() - segment.len() + info_tracks.len();
+    let first_end = cluster_at + (cluster.len() - body.len()) + head.len();
+    (whole, first_end)
+}
+
+// A file cut anywhere after its first frame ends with the loss counted, once.
+#[test]
+fn a_cut_at_any_byte_is_counted_once() {
+    for sized_cluster in [true, false] {
+        let (whole, first_end) = sized_segment(sized_cluster);
+        let mut s = open(whole.clone());
+        assert_eq!(drain_all(&mut s).len(), 2);
+        assert_eq!(s.errors(), 0);
+        for cut in first_end..whole.len() {
+            let mut s = open(whole[..cut].to_vec());
+            assert!(!drain_all(&mut s).is_empty(), "cut {cut}");
+            assert_eq!(s.errors(), 1, "cut {cut}");
+            assert!(s.lost_bytes() >= (whole.len() - cut) as u64, "cut {cut}");
+            assert!(s.read().unwrap().is_none(), "cut {cut}");
+            assert_eq!(s.errors(), 1, "cut {cut}");
+        }
+        // Cut inside the first block: no frame, so the source is invalid, not short.
+        let e = open(whole[..first_end - 1].to_vec()).read().unwrap_err();
+        assert_eq!(
+            crate::error::error_code(&e),
+            Some(crate::error::E_MKV_SOURCE_INVALID)
+        );
+    }
+}
+
+#[test]
+fn a_block_cut_in_a_file_without_sizes_is_counted() {
+    let block: &[u8] = &[0x81, 0, 0, 0x80, 1];
+    let mut bytes = mkv(
+        &[entry(1, 2, ebml::CODEC_AC3, &[])],
+        &cluster_of(&[block, block]),
+    );
+    bytes.pop();
+    let mut s = open(bytes);
+    assert_eq!(drain_all(&mut s).len(), 1);
+    assert_eq!((s.errors(), s.lost_bytes()), (1, 5));
+}
+
+#[test]
+fn a_void_before_the_segment_is_skipped() {
+    let mut bytes = mkv(
+        &[entry(1, 2, ebml::CODEC_AC3, &[])],
+        &one_block_cluster(1, &[1]),
+    );
+    let at = el(ebml::EBML, &[]).len();
+    bytes.splice(at..at, el(ebml::VOID, &[0; 3]));
+    probe_mkv(&bytes[..]).expect("probe");
+    probe_mkv_with_cues(Cursor::new(bytes.clone())).expect("probe with cues");
+    assert_eq!(drain_all(&mut open(bytes)).len(), 1);
+}
+
+// Compressed private data that is refused still uses up what the file may inflate.
+#[test]
+fn codec_private_bombs_share_one_budget() {
+    let enc = encodings(&[uint(CONTENT_ENCODING_SCOPE, 3), compression(Some(0), &[])].concat());
+    let bomb = zlib(&vec![0u8; MAX_CODEC_PRIVATE as usize + 1]);
+    let small = zlib(b"size: 720x480\npalette: 000000");
+    let entries: Vec<_> = [&bomb, &bomb, &bomb, &small]
+        .into_iter()
+        .zip(1u64..)
+        .map(|(private, n)| {
+            let mut extra = enc.clone();
+            ebml::write_binary(&mut extra, ebml::CODEC_PRIVATE, private).unwrap();
+            entry(n, 17, ebml::CODEC_VOBSUB, &extra)
+        })
+        .collect();
+    let s = open(mkv(&entries, &[]));
+    assert!(s.info().streams.is_empty());
+}
