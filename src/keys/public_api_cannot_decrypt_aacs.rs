@@ -1,5 +1,5 @@
 //! LK19 (KU §2.2): "within libfreemkv's public API, `KeyRing` is the only source of
-//! AACS-decrypted data". Each door below compiled before KU-X2 and must not compile now.
+//! AACS-decrypted data". Each door below must not compile.
 //! Per spec; do not change without a spec citation proving otherwise.
 //!
 //! `DecryptKeys::Aacs` construction (§2.2: "`#[non_exhaustive]` on the variant"):
@@ -18,24 +18,19 @@
 //! use libfreemkv::decrypt::{AacsKeyMap, Phase};
 //! let _ = AacsKeyMap::from_ranges_phased(vec![(0, 3, 0, Phase::All)]);
 //! ```
-//! `DecryptingSectorSource::with_key_map` (§2.2: "`pub(crate)`"):
-//! ```compile_fail
-//! use libfreemkv::{DecryptingSectorSource, FileSectorSource, decrypt::AacsKeyMap};
-//! fn f(s: DecryptingSectorSource<FileSectorSource>, m: std::sync::Arc<AacsKeyMap>) {
-//!     let _ = s.with_key_map(m);
+//! `sector::Keying::ring`, which installs a key map (crate-private):
+//! ```compile_fail,E0624
+//! let _ = libfreemkv::sector::Keying::ring;
+//! ```
+//! `KeyRing::key_map` and `KeyRing::decrypt_keys`, the map and keys it takes (crate-private):
+//! ```compile_fail,E0624
+//! fn f(r: &libfreemkv::keys::KeyRing) {
+//!     let _ = r.key_map();
 //! }
 //! ```
-//! `DecryptingSectorSource::set_key_map` (§2.2: "`pub(crate)`"):
-//! ```compile_fail
-//! use libfreemkv::{DecryptingSectorSource, FileSectorSource, decrypt::AacsKeyMap};
-//! fn f(s: &mut DecryptingSectorSource<FileSectorSource>, m: std::sync::Arc<AacsKeyMap>) {
-//!     s.set_key_map(m);
-//! }
-//! ```
-//! `DiscStream::with_key_map`, the same install on the live-drive stream:
-//! ```compile_fail
-//! fn f(s: libfreemkv::DiscStream, m: std::sync::Arc<libfreemkv::decrypt::AacsKeyMap>) {
-//!     let _ = s.with_key_map(m);
+//! ```compile_fail,E0624
+//! fn f(r: &libfreemkv::keys::KeyRing) {
+//!     let _ = r.decrypt_keys();
 //! }
 //! ```
 //! `aacs::content::decrypt_unit` (§2.2: "`pub(crate)`"):
