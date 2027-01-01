@@ -147,6 +147,22 @@
 - A build from a vendored copy no longer carries the surrounding repository's commit in its version.
 - **Good sectors of an unencrypted Blu-ray title that is stored in several parts are no longer blanked when it is ripped without keys.**
 - A whole-disc copy never writes the encrypted start of a unit that is split between two parts of a file as good data.
+- **An extracted folder with a clear leader clip is no longer taken for decrypted when the film itself is still encrypted.** A folder that is only partly decrypted can now be refused when there is no key.
+- **Discs with one subtitle track or two cuts of the film keep the disc's own SDH, forced and commentary labels.** Labels go to every title with the same tracks as the one they were written for.
+- **A failed rescan no longer leaves the previous disc's data in place.**
+- Descriptive audio that a disc marks as "descriptive service" is shown as descriptive.
+- A disc language name we do not know, or an "undetermined" stream language, no longer makes the disc's track labels go missing.
+- Criterion discs that reuse ids for audio and subtitles get the right labels on the right tracks.
+- Warner menus: a subtitle button that also names an audio track is read correctly. Menu files that are not UTF-8 are read instead of ignored.
+- Deluxe discs with many subtitles and few audio tracks keep their audio labels, and purposes follow the disc's own names. Pixelogic labels no longer shift when a track names only its language.
+- Menu jars over 64 MB, or stored in two pieces on the disc, are read for labels.
+- The disc's own "this is the feature" hint is used even when another label source is chosen, and is no longer read from the wrong element, a wrong duration, or a partly unreadable menu.
+- Disc-supplied label text is limited in length and cannot send control codes to a terminal. A disc title with a line break keeps the space between its words.
+- Crafted discs can no longer make label reading use very large amounts of memory or time.
+- Opening "any drive" now says why a drive could not be opened, and Stop works while drives are being searched.
+- The disc can be ejected or unlocked after a mux was refused, and progress keeps moving when it is attached late.
+- A drive that stops answering during identification is sent nothing more and the log says so. Drive names no longer contain NUL characters.
+- Label diagnostics: damaged clip files, unreadable jars and lost classes are reported instead of skipped silently, and codec hints no longer claim 5.1 where the disc does not say so.
 
 ## [1.8.15] — 2026-12-30
 
