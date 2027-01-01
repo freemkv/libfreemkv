@@ -464,11 +464,10 @@ fn write_binary_declares_exact_length() {
     assert_eq!(&buf[3..], &data);
 }
 
-// read_string_val — Matroska strings may be null-padded; the reader strips
-// trailing NULs but must preserve interior content and bytes consumed.
+// read_string_val — strings end at the first NUL; the declared length is always consumed.
 
 #[test]
-fn read_string_val_strips_only_trailing_nulls() {
+fn read_string_val_ends_at_the_first_null() {
     // "ab\0\0" → "ab"; interior content must not be touched.
     let raw = b"ab\0\0";
     let s = read_string_val(&mut Cursor::new(raw), raw.len()).unwrap();
@@ -477,11 +476,10 @@ fn read_string_val_strips_only_trailing_nulls() {
     let raw = b"\0\0\0";
     let s = read_string_val(&mut Cursor::new(raw), raw.len()).unwrap();
     assert_eq!(s, "");
-    // An interior NUL is NOT a terminator for the strip loop (it only pops
-    // from the tail), so "a\0b" keeps the interior NUL.
-    let raw = b"a\0b";
+    // Bytes after the first NUL are stale padding.
+    let raw = b"eng\0xx";
     let s = read_string_val(&mut Cursor::new(raw), raw.len()).unwrap();
-    assert_eq!(s.as_bytes(), b"a\0b");
+    assert_eq!(s, "eng");
 }
 
 // read_uint_val — big-endian assembly; an EBML uint never exceeds 8 bytes

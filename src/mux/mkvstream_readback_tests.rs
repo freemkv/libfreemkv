@@ -633,3 +633,208 @@ fn drain_all(s: &mut MkvStream) -> Vec<crate::pes::PesFrame> {
     }
     out
 }
+
+// The WARN/other events whose message contains `text`.
+fn events_with<'a>(
+    events: &'a [crate::testlog::CapturedEvent],
+    text: &str,
+) -> Vec<&'a crate::testlog::CapturedEvent> {
+    events
+        .iter()
+        .filter(|e| e.message().contains(text))
+        .collect()
+}
+
+#[test]
+fn a_dts_hd_track_is_told_apart_by_its_generated_name() {
+    for (name, want) in [
+        ("DTS-HD Master Audio 5.1", Codec::DtsHdMa),
+        ("DTS-HD Master Audio", Codec::DtsHdMa),
+        ("DTS-HD High Resolution 7.1", Codec::DtsHdHr),
+        ("DTS 5.1", Codec::Dts),
+        ("", Codec::Dts),
+        ("DTS-HD Master Audiophile", Codec::Dts),
+    ] {
+        let extra = string(ebml::TRACK_NAME, name);
+        let s = open(mkv(&[entry(1, 2, ebml::CODEC_DTS, &extra)], &[]));
+        match &s.info().streams[0] {
+            Stream::Audio(a) => assert_eq!(a.codec, want, "{name:?}"),
+            other => panic!("expected audio, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_dolby_vision_mapping_survives_remux() {
+    let mapping = |bl_byte: u8| {
+        let mut rec = vec![0u8; 24];
+        rec[..5].copy_from_slice(&[0x01, 0x00, 0x0E, bl_byte, 0x60]);
+        let body = [
+            uint(ebml::BLOCK_ADD_ID_TYPE, 0x6476_6343),
+            el(ebml::BLOCK_ADD_ID_EXTRA_DATA, &rec),
+        ]
+        .concat();
+        (el(ebml::BLOCK_ADDITION_MAPPING, &body), rec)
+    };
+
+    let (extra, rec) = mapping(0x36);
+    let v = video_with(&dims(1920, 1080), &extra);
+    assert_eq!(v.hdr, HdrFormat::DolbyVision);
+    assert!(v.secondary, "a record without a base layer is the EL");
+    let written = MkvTrack::video(&v).dv_config.unwrap();
+    assert_eq!(written[..5], rec[..5]);
+
+    let (extra, _) = mapping(0x37);
+    let v = video_with(&dims(1920, 1080), &extra);
+    assert_eq!(v.hdr, HdrFormat::DolbyVision);
+    assert!(!v.secondary);
+
+    let truncated = el(ebml::BLOCK_ADDITION_MAPPING, &[0x41]);
+    let v = video_with(&dims(1920, 1080), &truncated);
+    assert_eq!(v.hdr, HdrFormat::Sdr);
+}
+
+#[test]
+fn container_hdr10_values_are_reported_as_not_carried() {
+    let colour = el(ebml::COLOUR, &uint(ebml::MAX_CLL, 1000));
+    let video = [dims(3840, 2160), colour].concat();
+    let (_, events) = crate::testlog::capture(|| video_with(&video, &[]));
+    assert_eq!(events_with(&events, "not carried").len(), 1);
+}
+
+#[test]
+fn a_vobsub_palette_reaches_the_subtitle_stream() {
+    let idx = b"size: 720x480\npalette: 000000".to_vec();
+    let codec_data = |codec_id: &str| {
+        let extra = el(ebml::CODEC_PRIVATE, &idx);
+        let s = open(mkv(&[entry(1, 17, codec_id, &extra)], &[]));
+        match &s.info().streams[0] {
+            Stream::Subtitle(t) => t.codec_data.as_deref().map(<[u8]>::to_vec),
+            other => panic!("expected a subtitle, got {other:?}"),
+        }
+    };
+    assert_eq!(codec_data(ebml::CODEC_VOBSUB), Some(idx.clone()));
+    assert_eq!(codec_data(ebml::CODEC_PGS), None);
+}
+
+#[test]
+fn an_interlaced_track_stays_interlaced_on_remux() {
+    let interlaced = uint(ebml::FLAG_INTERLACED, 1);
+    for (w, h, want) in [
+        (720, 576, Resolution::R576i),
+        (720, 480, Resolution::R480i),
+        (1920, 1080, Resolution::R1080i),
+    ] {
+        let v = video_with(&[dims(w, h), interlaced.clone()].concat(), &[]);
+        assert_eq!(v.resolution, want);
+        assert!(MkvTrack::video(&v).interlaced);
+    }
+    let progressive = [dims(1920, 1080), uint(ebml::FLAG_INTERLACED, 2)].concat();
+    assert_eq!(video_with(&progressive, &[]).resolution, Resolution::R1080p);
+    let absent = video_with(&dims(1920, 1080), &[]);
+    assert_eq!(absent.resolution, Resolution::R1080p);
+}
+
+#[test]
+fn a_padded_height_is_1080_lines_and_a_missing_one_is_reported() {
+    assert_eq!(
+        video_with(&dims(1920, 1088), &[]).resolution,
+        Resolution::R1080p
+    );
+    let (_, events) = crate::testlog::capture(|| video_with(&[], &[]));
+    let warned = events_with(&events, "no PixelHeight");
+    assert_eq!(warned.len(), 1);
+    assert_eq!(warned[0].level, tracing::Level::WARN);
+}
+
+#[test]
+fn a_large_track_number_opens_with_a_free_pid() {
+    let entries = [
+        entry(1, 1, ebml::CODEC_H264, &[]),
+        entry(2, 2, ebml::CODEC_AC3, &[]),
+        entry(5000, 2, ebml::CODEC_AC3, &[]),
+    ];
+    let block = [0x53, 0x88, 0x00, 0x00, 0x80, 0xAB];
+    let mut s = open(mkv(&entries, &cluster_of(&[&block])));
+    let pids: Vec<u16> = s
+        .info()
+        .streams
+        .iter()
+        .map(|s| match s {
+            Stream::Video(v) => v.pid,
+            Stream::Audio(a) => a.pid,
+            Stream::Subtitle(t) => t.pid,
+        })
+        .collect();
+    assert_eq!(pids, [0x1011, 0x1100, 0x1101]);
+    let frames = drain_all(&mut s);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].track, 2);
+}
+
+#[test]
+fn a_source_cut_short_is_counted_not_a_clean_end() {
+    let block: &[u8] = &[0x81, 0, 0, 0x80, 1];
+    let tracks = el(ebml::TRACKS, &entry(1, 2, ebml::CODEC_AC3, &[]));
+    let body = [el(ebml::INFO, &[]), tracks, cluster_of(&[block])].concat();
+    // A sized Segment declaring `extra` bytes more than the file holds.
+    let sized = |extra: u64| {
+        let mut out = el(ebml::EBML, &[]);
+        ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
+        ebml::write_size(&mut out, body.len() as u64 + extra).unwrap();
+        out.extend_from_slice(&body);
+        out
+    };
+
+    let mut s = open(sized(100));
+    assert_eq!(drain_all(&mut s).len(), 1);
+    assert_eq!((s.errors(), s.lost_bytes()), (1, 100));
+    assert!(s.read().unwrap().is_none());
+    assert_eq!(s.errors(), 1, "counted once");
+
+    let mut s = open(sized(0));
+    drain_all(&mut s);
+    assert_eq!(s.errors(), 0);
+
+    let whole = mkv(&[entry(1, 2, ebml::CODEC_AC3, &[])], &cluster_of(&[block]));
+    let mut cut = whole.clone();
+    cut.extend_from_slice(&[0x1F, 0x43]);
+    let mut s = open(cut);
+    drain_all(&mut s);
+    assert_eq!((s.errors(), s.lost_bytes()), (1, 1));
+
+    let mut s = open(whole);
+    drain_all(&mut s);
+    assert_eq!(s.errors(), 0);
+}
+
+#[test]
+fn an_earlier_loss_does_not_silence_the_3d_warning() {
+    let group = [
+        el(ebml::BLOCK, &[0x81, 0x00, 0x00, 0x00, 0xDE]),
+        el(ebml::BLOCK_ADDITIONS, &[0u8; 4]),
+    ]
+    .concat();
+    let mut cluster = cluster_of(&[&[0x81, 0x00]]);
+    cluster.extend(el(ebml::BLOCK_GROUP, &group));
+    let mut s = open(mkv(&[entry(1, 2, ebml::CODEC_AC3, &[])], &cluster));
+    let (_, events) = crate::testlog::capture(|| drain_all(&mut s));
+    assert_eq!(events_with(&events, "base-view only").len(), 1);
+    assert_eq!(events_with(&events, "malformed").len(), 1);
+}
+
+#[test]
+fn a_block_of_an_undeclared_track_is_counted() {
+    let entries = [
+        entry(1, 2, ebml::CODEC_AC3, &[]),
+        entry(2, 18, "B_BUTTONS", &[]),
+    ];
+    let cluster = cluster_of(&[
+        &[0x81, 0, 0, 0x80, 1],
+        &[0x89, 0, 0, 0x80, 1],
+        &[0x82, 0, 0, 0x80, 1],
+    ]);
+    let mut s = open(mkv(&entries, &cluster));
+    assert_eq!(drain_all(&mut s).len(), 1);
+    assert_eq!((s.errors(), s.lost_bytes()), (1, 5));
+}

@@ -684,7 +684,7 @@ fn has_code(e: &io::Error, code: u16) -> bool {
 }
 
 #[test]
-fn ts_pid_for_track_maps_and_rejects_overflow() {
+fn ts_pid_for_track_maps_and_leaves_overflow_unassigned() {
     // Track 1 → video PID; track 2 → first audio PID base.
     assert_eq!(ts_pid_for_track(1).unwrap(), 0x1011);
     assert_eq!(ts_pid_for_track(2).unwrap(), 0x1100);
@@ -692,12 +692,9 @@ fn ts_pid_for_track_maps_and_rejects_overflow() {
     // Highest track that still lands inside the 13-bit PID space.
     // 0x1100 + (tnum-2) <= 0x1FFF  ⇒  tnum <= 0xF01.
     assert_eq!(ts_pid_for_track(0xF01).unwrap(), 0x1FFF);
-    // One past the edge must be rejected, not wrap u16.
-    assert!(is_mkv_source_invalid(&ts_pid_for_track(0xF02).unwrap_err()));
-    // Former overflow case (debug panic / release garbage PID) is rejected.
-    assert!(is_mkv_source_invalid(
-        &ts_pid_for_track(u16::MAX).unwrap_err()
-    ));
+    // Past the edge there is no PID of its own; it must not wrap u16.
+    assert_eq!(ts_pid_for_track(0xF02).unwrap(), 0);
+    assert_eq!(ts_pid_for_track(u16::MAX).unwrap(), 0);
     // Track 0 is invalid (1-based) and would underflow tnum-2.
     assert!(is_mkv_source_invalid(&ts_pid_for_track(0).unwrap_err()));
 }
@@ -4898,4 +4895,75 @@ fn a_requested_default_audio_language_prefers_its_exact_code() {
     for (langs, pref, want) in cases {
         assert_eq!(flagged(langs, pref), want, "{langs:?} {pref}");
     }
+}
+
+#[test]
+fn the_cue_probe_reads_in_blocks() {
+    struct CountReads {
+        cur: Cursor<Vec<u8>>,
+        reads: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+    impl io::Read for CountReads {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reads.set(self.reads.get() + 1);
+            io::Read::read(&mut self.cur, buf)
+        }
+    }
+    impl io::Seek for CountReads {
+        fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+            io::Seek::seek(&mut self.cur, pos)
+        }
+    }
+    let mut cues_body = Vec::new();
+    for i in 0..2000u64 {
+        let mut cp = Vec::new();
+        ebml::write_uint(&mut cp, ebml::CUE_TIME, i).unwrap();
+        cues_body.extend(master(ebml::CUE_POINT, &cp));
+    }
+    let cues = master(ebml::CUES, &cues_body);
+    let out = segment(&[&info_and_tracks(&[]), &cues]);
+    let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+    let probe = probe_mkv_with_cues(CountReads {
+        cur: Cursor::new(out),
+        reads: reads.clone(),
+    })
+    .unwrap();
+    assert!((probe.last_cue_secs.unwrap() - 1.999).abs() < 1e-9);
+    assert!(reads.get() < 200, "{} reads", reads.get());
+}
+
+// A dependent view that is not written is named in `undelivered_streams` and warned about.
+#[test]
+fn a_3d_title_whose_dependent_view_is_dropped_says_so() {
+    let run = |dep: Vec<u8>, dep_offset_ns: i64| {
+        crate::testlog::capture(|| {
+            let out = SharedOut::new();
+            let mut s = MkvStream::create(Box::new(out), &mvc_title(), None).unwrap();
+            for (i, pts) in [0i64, 41_708_333].into_iter().enumerate() {
+                s.write(&mvc_frame(0, pts, i == 0, vec![0x65, 0x88, i as u8]))
+                    .unwrap();
+                s.write(&mvc_frame(1, pts + dep_offset_ns, i == 0, dep.clone()))
+                    .unwrap();
+            }
+            s.finish().unwrap();
+            s.undelivered_streams()
+        })
+    };
+    let warned = |events: &[crate::testlog::CapturedEvent], text: &str| {
+        events
+            .iter()
+            .any(|e| e.level == tracing::Level::WARN && e.message().contains(text))
+    };
+
+    let (undelivered, events) = run(lp(&[&DEP_SLICE]), 0);
+    assert_eq!(undelivered, vec![1]);
+    assert!(warned(&events, "base-view (2D) only"));
+
+    let full = lp(&[&SUBSET_SPS, &DEP_PPS, &DEP_SLICE]);
+    let (undelivered, events) = run(full.clone(), 1_000_000);
+    assert_eq!(undelivered, vec![1]);
+    assert!(warned(&events, "did not pair"));
+
+    let (undelivered, _) = run(full, 0);
+    assert!(undelivered.is_empty());
 }
