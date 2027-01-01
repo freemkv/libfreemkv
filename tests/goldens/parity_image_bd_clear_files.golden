@@ -1,13 +1,13 @@
 resolve-whole status = KeySetStatus { proven: 0, declared: Some(2), keyed: 0, clear: 2, lazy: 0, forensic: None, origin: None, best_effort: false, requests: 0 }
 copy written = 8466432
-copy image = 8466432 bytes sha256:992da0a3dda9316f43a577b29a67f0ae
+copy image = 8466432 bytes sha256:8bcd3b6878d8a9df08e79ba65d4ff0a6
 copy blanked = 0
 extract result = good=73904 unreadable=0 complete=true halted=false files=[("SCAA/Unit_Key_RO.inf", 176, 0, true), ("BDMV/STREAM/00001.m2ts", 36864, 0, true), ("BDMV/STREAM/00002.m2ts", 36864, 0, true)]
 extract out BDMV/STREAM/00001.m2ts = 36864 bytes sha256:368a55d7eca3e25f6af377a6f1aec041
 extract out BDMV/STREAM/00002.m2ts = 36864 bytes sha256:368a55d7eca3e25f6af377a6f1aec041
 extract out SCAA/Unit_Key_RO.inf = 176 bytes sha256:082f4ba6afd92f29513cb435f292ae0b
 copy-raw written = 8466432
-copy-raw image = 8466432 bytes sha256:98778a03e8af5deb127b504109f70589
+copy-raw image = 8466432 bytes sha256:7ff4692bbe5f7ab90d4c0e14401a83fd
 extract-raw result = good=73904 unreadable=0 complete=true halted=false files=[("AACS/Unit_Key_RO.inf", 176, 0, true), ("BDMV/STREAM/00001.m2ts", 36864, 0, true), ("BDMV/STREAM/00002.m2ts", 36864, 0, true)]
 extract-raw out AACS/Unit_Key_RO.inf = 176 bytes sha256:082f4ba6afd92f29513cb435f292ae0b
 extract-raw out BDMV/STREAM/00001.m2ts = 36864 bytes sha256:368a55d7eca3e25f6af377a6f1aec041
