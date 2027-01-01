@@ -73,6 +73,9 @@ jobs:
             libfreemkv
             base
       - name: Build both
+        env:
+          # Function names and inlined calls for the profile below; the code is the same.
+          CARGO_PROFILE_BENCH_DEBUG: 1
         run: |
           set -euo pipefail
           args=(); for b in $BENCHES; do args+=(--bench "$b"); done
@@ -93,6 +96,22 @@ jobs:
                 (cd "$side" && cargo bench --bench "$b") 2>&1 | tee "results/$b-$round-$name.txt"
               done
             done
+          done
+      # Where the CPU of a whole rip goes, by function, for the new version only.
+      - name: Profile a rip
+        continue-on-error: true
+        env:
+          CARGO_PROFILE_BENCH_DEBUG: 1
+        run: |
+          set -euo pipefail
+          sudo apt-get -qq update && sudo apt-get -qq install -y linux-tools-common "linux-tools-$(uname -r)"
+          sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          cd libfreemkv
+          bin=$(cargo bench --no-run --bench rip --message-format=json | jq -r 'select(.executable != null) | .executable')
+          for only in bluray dvd; do
+            FREEMKV_BENCH_ONLY=$only perf record -q -e cpu-clock -F 2000 -o "/tmp/$only.data" "$bin"
+            perf report -i "/tmp/$only.data" --stdio --percent-limit 0.5 --sort comm,dso,symbol 2>/dev/null |
+              tee "../results/profile-$only.txt"
           done
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
