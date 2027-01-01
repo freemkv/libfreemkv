@@ -56,7 +56,10 @@ fn resolve_with_budget(
     // One pass: each jar is read once, swept for a Tier-1 manifest, then (when it
     // is a Tier-2 target) harvested for playlist locators.
     let mut candidates = HashSet::new();
-    let mut complete = true;
+    // A cut list may hide the jar that names the feature, or the playlist it names.
+    let mut complete = !["/BDMV/JAR", "/BDMV/BDJO", "/BDMV/PLAYLIST"]
+        .iter()
+        .any(|dir| super::clpi_audit::list_cut(udf, dir));
     let stop = jar::visit_jars(reader, udf, |name, archive| {
         let is_target = targets.is_empty() || targets.contains(jar_stem(name));
         let Some(archive) = archive else {

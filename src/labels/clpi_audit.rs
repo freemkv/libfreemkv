@@ -328,7 +328,7 @@ fn audit_within(reader: &mut dyn SectorSource, udf: &UdfFs, cap: usize) -> ClpiV
 
 // Whether files of `dir` may be missing from the tree: its own list is cut short, or it is not
 // listed and the list of `/BDMV` is.
-fn list_cut(udf: &UdfFs, dir: &str) -> bool {
+pub(super) fn list_cut(udf: &UdfFs, dir: &str) -> bool {
     let cut = udf
         .find_dir(dir)
         .or_else(|| udf.find_dir("/BDMV"))
@@ -336,7 +336,7 @@ fn list_cut(udf: &UdfFs, dir: &str) -> bool {
     if cut {
         tracing::warn!(
             dir,
-            "clpi audit: the folder's list is damaged; what it may hide is not reported"
+            "a folder's list is damaged; the files it may hide are not accounted for"
         );
     }
     cut
