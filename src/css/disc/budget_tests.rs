@@ -356,3 +356,40 @@ fn a_scan_for_a_hidden_vob_ends_with_the_disc() {
     .unwrap();
     assert_eq!(scanned, [(at, 10)]);
 }
+
+// A key found for one hidden VOB says nothing of the sectors behind it.
+#[test]
+fn a_second_hidden_vob_gets_a_scan_of_its_own() {
+    use super::tests::{A, B};
+    let at = PART_START + 50_000;
+    let mut css = hidden_vobs();
+    for (lba, key) in [(at, A), (at + 100, B)] {
+        let (mut buf, plain) = crate::css::checkable_sectors(&key, 8, 1);
+        css.decrypt_scanning(lba, &mut buf, &mut DecryptKeys::None, &mut |_| {
+            Ok(Some(key))
+        })
+        .unwrap();
+        assert!(buf == plain, "the VOB at {lba} stays scrambled");
+    }
+    assert_eq!(css.take_unopened(), 0);
+}
+
+// Packs of a read that fails are not counted: the read is repeated.
+#[test]
+fn packs_of_a_failed_read_are_counted_once() {
+    use super::tests::{C, sector};
+    // The last sector of the gap before the first listed VOB, then that VOB's own.
+    let at = PART_START + 10_010 - 1;
+    let wire = [sector(&C, false).0, sector(&C, false).0].concat();
+    let mut css = hidden_vobs();
+    let mut other = DecryptKeys::Css {
+        title_key: super::tests::A,
+    };
+    for _ in 0..2 {
+        let r = css.decrypt(at, &mut wire.clone(), &mut other);
+        assert!(matches!(r, Err(Error::WholeDiscKeyMissing)), "{r:?}");
+    }
+    css.decrypt(at, &mut wire[..2048].to_vec(), &mut other)
+        .unwrap();
+    assert_eq!(css.take_unopened(), 1);
+}

@@ -262,6 +262,7 @@ pub(crate) fn scrambled_at(sector: &[u8]) -> Option<usize> {
             return None;
         }
         match h[3] {
+            // MS-31: only these have `'10'` and PES_scrambling_control after the length.
             sid if has_pes_header(sid) => {
                 let at = p + 6;
                 // CSS leaves bytes before 0x80 clear; a header past them cannot be read.

@@ -113,8 +113,9 @@ pub struct LossReport {
     pub read_skips: u64,
     /// Bytes those losses cost (blanked AACS units are not included).
     pub bytes_lost: u64,
-    /// Damaged encrypted data blanked, in 6144-byte AACS units of zeros. HD DVD blanks
-    /// single 2048-byte packs: three make one unit, and the total is rounded up.
+    /// Encrypted data lost, in 6144-byte units: damaged AACS data, blanked to zeros, and CSS
+    /// packs of a VOB missing from a damaged file list, left scrambled. Single 2048-byte packs
+    /// (HD DVD, CSS) make a third of a unit each, and the total is rounded up.
     pub units_blanked: u64,
     /// Video frames dropped after a gap until the next keyframe.
     pub resync_dropped: u64,

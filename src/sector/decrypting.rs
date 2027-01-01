@@ -181,7 +181,7 @@ impl Drop for BlankTally {
     fn drop(&mut self) {
         let n = self.0.units();
         if n > 0 {
-            tracing::warn!(target: "freemkv::decrypt", units = n, "{n} damaged AACS units blanked");
+            tracing::warn!(target: "freemkv::decrypt", units = n, "{n} units of 6144 bytes lost: damaged AACS data blanked, or CSS packs left scrambled");
         }
     }
 }
@@ -410,9 +410,9 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
         self.unit_base = None;
     }
 
-    /// Damaged encrypted data this reader blanked (zero-filled) so far, in 6144-byte AACS
-    /// units, rounded up (an HD DVD pack is a third of one): data no key can open, read
-    /// damage the rip carries on past.
+    /// Encrypted data this reader lost so far, in 6144-byte AACS units, rounded up (a pack is a
+    /// third of one): damaged data blanked (zero-filled), which no key can open, and CSS packs
+    /// of a VOB missing from a damaged file list, left scrambled. The rip carries on past both.
     pub fn blanked_units(&self) -> u64 {
         self.blanked.0.units()
     }

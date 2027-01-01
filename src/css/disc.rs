@@ -304,6 +304,8 @@ impl DiscKeys {
         fallback: &mut DecryptKeys,
         scan: &mut KeyScan<'_>,
     ) -> Result<()> {
+        // What a failed read left is not counted: it is repeated.
+        self.unopened = 0;
         // Clear sectors belong to the same run: the CSS seam self-gates and
         // keeps its bounded retry cadence until the owner changes.
         for (start, end, owner) in self.runs(lba, buf.len() / 2048) {
@@ -448,7 +450,10 @@ impl DiscKeys {
                 sector_count: n,
             }];
             key = scan(&gap)?.filter(|k| fits(k, run));
-            hidden.scanned_to = from + u64::from(n);
+            // A scan stops at the key it finds, so only a fruitless one rules its sectors out.
+            if key.is_none() {
+                hidden.scanned_to = from + u64::from(n);
+            }
             scanned = true;
         }
         let Some(title_key) = key else {
@@ -561,7 +566,10 @@ fn key_group(
                 code = e.code(),
                 "css: key sample unreadable; scrambled packs are keyed or refused when read"
             );
-            return Ok(Keyed::Open { suspect: true });
+            if !cut {
+                return Ok(Keyed::Open { suspect: true });
+            }
+            true
         }
         // Clear so far: a scrambled sector read later is keyed then (see `decrypt_scanning`).
         super::CrackOutcome::Unencrypted if !cut => return Ok(Keyed::Open { suspect: false }),
