@@ -871,7 +871,7 @@ fn a_source_without_the_forensic_set_is_asked_a_few_times() {
         ranges: Vec::new(),
         unresolved: false,
     };
-    let mut src = MemSource::new(vec![0u8; sectors as usize * 2048]);
+    let mut src = MemSource::new(vec![0xC0u8; sectors as usize * 2048]);
     let mut asked = 0;
     let r = crate::keys::fmts::anchor(&mut src, &layout, None, &mut |_| {
         asked += 1;
@@ -929,4 +929,336 @@ fn an_image_tries_every_held_key_after_a_stray_first_unit() {
         fx.plain(fx.unit(1, 1), 9)
     );
     assert_eq!(w.blanked_units(), 0);
+}
+
+// ── A stale CPI flag ────────────────────────────────────────────────────────
+
+// Set the CPI flag of the first packet of units `0..10` of file `i`, which is clear TS.
+fn flag_stale(fx: &mut Fx, i: usize) {
+    for u in 0..10 {
+        let at = fx.unit(i, u) as usize * 2048;
+        fx.img.image[at] |= 0xC0;
+    }
+}
+
+/// KS-5 [BD] §3.10.2: CPI "shall be set to 00₂ if the data is not encrypted", so clear TS
+/// under a set flag is a stale flag: no source is asked and nothing is blanked.
+#[test]
+fn clear_ts_with_stale_flags_is_resolved_clear() {
+    for declared in [1, 2] {
+        let mut fx = fixture(&[stream(1, 10, None)], declared, &[&[0]]);
+        flag_stale(&mut fx, 0);
+        for keys in [&[][..], &[K1][..]] {
+            for scope in [titles(&[0]), KeyScope::WholeDisc] {
+                let calls = Calls::default();
+                let set = resolve(&fx, scope, &[Spec::keydb(keys, &calls)]).expect("clear TS");
+                assert_eq!(calls.len(), 0, "declared {declared}");
+                assert_eq!(set.status().clear, 1, "declared {declared}");
+                let mut r = set.title_reader(&fx.disc, 0, fx.source()).unwrap();
+                assert_eq!(
+                    read(&mut r, &fx, 0, 0, 10).unwrap(),
+                    fx.plain(fx.unit(0, 0), 10)
+                );
+                assert_eq!(r.blanked_units(), 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_stale_flag_in_a_clear_piece_is_kept() {
+    let mut fx = fixture(&[stream(1, 10, None)], 1, &[&[0]]);
+    let calls = Calls::default();
+    let set = resolve(&fx, KeyScope::WholeDisc, &[Spec::keydb(&[], &calls)]).unwrap();
+    let at = fx.unit(0, 4) as usize * 2048;
+    fx.img.image[at] |= 0xC0;
+    let mut w = set.whole_disc_reader(&fx.disc, fx.source(), None).unwrap();
+    assert_eq!(
+        read(&mut w, &fx, 0, 3, 3).unwrap(),
+        fx.plain(fx.unit(0, 3), 3)
+    );
+    assert_eq!(w.blanked_units(), 0);
+}
+
+/// A clear unit under a stale flag is neither proof for a key nor evidence against one.
+#[test]
+fn a_stale_flag_is_no_evidence_for_a_key() {
+    let (fx, set, src) = lazy_b_damaged(&[K1], |fx| {
+        let at = fx.unit(1, 5) as usize * 2048;
+        let plain = fx.img.plain[at..at + ALIGNED_UNIT_LEN].to_vec();
+        fx.img.image[at..at + ALIGNED_UNIT_LEN].copy_from_slice(&plain);
+        fx.img.image[at] |= 0xC0;
+    });
+    let b = fx.file(1).0;
+    let mut r = set.title_reader(&fx.disc, 0, src).unwrap();
+    assert_eq!(
+        read(&mut r, &fx, 1, 5, 1).expect("clear TS needs no key"),
+        fx.plain(fx.unit(1, 5), 1)
+    );
+    assert_eq!(set.proof_cache().get(b), None);
+    assert_eq!(code(read(&mut r, &fx, 1, 6, 1)), E7022);
+}
+
+/// One declared unit keys every file unprobed, a clear one under stale flags included: the
+/// key map must not decrypt it.
+#[test]
+fn a_stale_flag_in_a_keyed_piece_is_not_decrypted() {
+    let files = [stream(1, 10, Some(K1)), stream(2, 10, None)];
+    let mut fx = fixture(&files, 1, &[&[0, 1]]);
+    flag_stale(&mut fx, 1);
+    let calls = Calls::default();
+    let set = resolve(&fx, KeyScope::WholeDisc, &[Spec::keydb(&[K1], &calls)]).unwrap();
+    assert_eq!(set.status().keyed, 2);
+    let mut r = set.title_reader(&fx.disc, 0, fx.source()).unwrap();
+    assert_eq!(
+        read(&mut r, &fx, 1, 0, 10).unwrap(),
+        fx.plain(fx.unit(1, 0), 10)
+    );
+    assert_eq!(r.blanked_units(), 0);
+}
+
+// ── Damage on a clear disc ──────────────────────────────────────────────────
+
+// Two clear files in one title.
+fn clear_pair(declared: usize) -> Fx {
+    let files = [stream(1, 10, None), stream(2, 10, None)];
+    fixture(&files, declared, &[&[0, 1]])
+}
+
+#[test]
+fn one_bad_sector_does_not_refuse_a_clear_disc() {
+    for declared in [1, 2] {
+        for scope in [titles(&[0]), KeyScope::WholeDisc] {
+            let fx = clear_pair(declared);
+            let src = fx.source();
+            src.kill(fx.unit(0, 3), fx.unit(0, 3) + 1);
+            let calls = Calls::default();
+            let specs = [Spec::keydb(&[], &calls)];
+            let set = resolve_from(&fx, &mut src.clone(), scope, &specs).expect("clear disc");
+            assert_eq!(set.status().lazy, 1, "declared {declared}");
+            let mut r = set.title_reader(&fx.disc, 0, src).unwrap();
+            assert_eq!(
+                read(&mut r, &fx, 0, 0, 3).unwrap(),
+                fx.plain(fx.unit(0, 0), 3)
+            );
+            assert_eq!(
+                read(&mut r, &fx, 1, 0, 10).unwrap(),
+                fx.plain(fx.unit(1, 0), 10)
+            );
+        }
+    }
+}
+
+/// A damaged seed (KS-4) on a clear disc is damage, not ciphertext: the disc resolves. An
+/// image copy blanks the unit; a title rip with no key stops at it, E7022.
+#[test]
+fn a_damaged_seed_does_not_refuse_a_clear_disc() {
+    for declared in [1, 2] {
+        for keys in [&[][..], &[K1][..]] {
+            let mut fx = clear_pair(declared);
+            damage_seed(&mut fx, 0, 3);
+            let mut want = fx.plain(fx.unit(0, 0), 10);
+            want[3 * ALIGNED_UNIT_LEN..4 * ALIGNED_UNIT_LEN].fill(0);
+            let calls = Calls::default();
+            let specs = [Spec::keydb(keys, &calls)];
+
+            let set = resolve(&fx, KeyScope::WholeDisc, &specs).expect("clear disc");
+            let mut w = set.whole_disc_reader(&fx.disc, fx.source(), None).unwrap();
+            assert_eq!(read(&mut w, &fx, 0, 0, 10).unwrap(), want);
+            assert_eq!(w.blanked_units(), 1);
+
+            let set = resolve(&fx, titles(&[0]), &specs).expect("clear disc");
+            let mut r = set.title_reader(&fx.disc, 0, fx.source()).unwrap();
+            if keys.is_empty() {
+                assert_eq!(
+                    read(&mut r, &fx, 0, 0, 3).unwrap(),
+                    fx.plain(fx.unit(0, 0), 3)
+                );
+                assert_eq!(code(read(&mut r, &fx, 0, 3, 1)), E7022);
+            } else {
+                assert_eq!(read(&mut r, &fx, 0, 0, 10).unwrap(), want);
+                assert_eq!(r.blanked_units(), 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn one_bad_sector_does_not_probe_every_file_again() {
+    let files: Vec<BdFile> = (1..=12)
+        .map(|n| stream(n, 40, Some(K1)))
+        .chain(std::iter::once(stream(13, 10, None)))
+        .collect();
+    let own: Vec<[usize; 1]> = (0..13).map(|i| [i]).collect();
+    let own: Vec<&[usize]> = own.iter().map(|t| &t[..]).collect();
+    let fx = fixture(&files, 2, &own);
+    let src = fx.source();
+    src.kill(fx.unit(12, 3), fx.unit(12, 3) + 1);
+    let mut src = CountingSource::new(src);
+    let log = src.log();
+    let calls = Calls::default();
+    let specs = [Spec::keydb(&[K1], &calls)];
+    let set = resolve_from(&fx, &mut src, KeyScope::WholeDisc, &specs).unwrap();
+    assert_eq!(set.status().keyed, 12);
+    assert!(log.count() < 120, "{} reads", log.count());
+}
+
+// ── What a source is asked ──────────────────────────────────────────────────
+
+/// A clear clip holding one unit no key opens is damage: its title is not refused.
+#[test]
+fn a_clear_clip_with_one_unopenable_unit_is_left_to_arrival() {
+    let files = [stream(1, 10, Some(K1)), stream(2, 10, None)];
+    let mut fx = fixture(&files, 2, &[&[0, 1]]);
+    fx.reencrypt(1, 4, &WRONG);
+    let calls = Calls::default();
+    let specs = [Spec::keydb(&[K1, K2], &calls)];
+    let set = resolve(&fx, titles(&[0]), &specs).expect("damage is not a missing key");
+    let (b, n) = fx.file(1);
+    assert_eq!(set.lazy(), [(b, b + n)]);
+    let mut r = set.title_reader(&fx.disc, 0, fx.source()).unwrap();
+    let mut want = fx.plain(fx.unit(1, 3), 3);
+    want[ALIGNED_UNIT_LEN..2 * ALIGNED_UNIT_LEN].fill(0);
+    assert_eq!(read(&mut r, &fx, 1, 3, 3).unwrap(), want);
+    assert_eq!(r.blanked_units(), 1);
+}
+
+#[test]
+fn an_answer_reads_no_more_of_each_file_than_proves_it() {
+    let files: Vec<BdFile> = std::iter::once(stream(1, 20, Some(K1)))
+        .chain((2..=7).map(|n| stream(n, 10, Some(K2))))
+        .collect();
+    let own: Vec<[usize; 1]> = (0..7).map(|i| [i]).collect();
+    let own: Vec<&[usize]> = own.iter().map(|t| &t[..]).collect();
+    let fx = fixture(&files, 2, &own);
+    let mut src = CountingSource::new(fx.source());
+    let log = src.log();
+    let calls = Calls::default();
+    let specs = [Spec::online(&[K1, K2], &calls)];
+    let set = resolve_from(&fx, &mut src, KeyScope::WholeDisc, &specs).unwrap();
+    assert_eq!(set.status().keyed, 7);
+    assert_eq!(calls.of("online").len(), 2);
+    // Probe reads are one unit long.
+    let probes: Vec<usize> = (1..7)
+        .map(|i| {
+            let (b, n) = fx.file(i);
+            let inside = |&&(lba, len): &&(u32, u16)| len == 3 && lba >= b && lba < b + n;
+            log.reads().iter().filter(inside).count()
+        })
+        .collect();
+    let more = probes.iter().filter(|&&p| p > 2).count();
+    assert_eq!(more, 1, "only the file asked with reads on: {probes:?}");
+}
+
+/// The main title may be the forensic clip while another title is ripped: its segment units
+/// are still no sample for the unit key.
+#[test]
+fn main_samples_skip_forensic_units_when_the_clip_is_out_of_scope() {
+    let mut fx = fmts_fixture_keyed(Some(K2), 1);
+    fx.disc.titles.truncate(2);
+    let calls = Calls::default();
+    let set = resolve(&fx, titles(&[0]), &[fmts_online(&calls)]).expect("K2 opens the base");
+    assert_eq!(set.status().keyed, 1);
+    let first = &calls.of("online")[0];
+    assert!(first.units.iter().all(|u| opens(u, &K2)));
+}
+
+/// An image copy that filled a hole left zero anchor batches: they are not asked with, so
+/// they use up no request.
+#[test]
+fn blank_segments_do_not_use_up_the_anchor_requests() {
+    use crate::aacs::segment::Segment;
+    const PACKETS: u32 = 16 * 32;
+    let segments = (0..3)
+        .map(|i| Segment {
+            index: 1,
+            start_spn: i * PACKETS,
+            end_spn: (i + 1) * PACKETS - 1,
+        })
+        .collect();
+    let sectors = 3 * 48u32;
+    let layout = crate::keys::fmts::Layout {
+        segments,
+        clip: vec![Extent {
+            start_lba: 0,
+            sector_count: sectors,
+        }],
+        ranges: Vec::new(),
+        unresolved: false,
+    };
+    let mut image = vec![0u8; sectors as usize * 2048];
+    for unit in image[96 * 2048..].chunks_mut(ALIGNED_UNIT_LEN) {
+        unit.fill(0xC0);
+        unit[4] = 0x47;
+    }
+    let mut src = MemSource::new(image);
+    let r = crate::keys::fmts::anchor(&mut src, &layout, None, &mut |b| {
+        Ok((b[0][0] & 0xC0 != 0).then(|| vec![F1]))
+    });
+    assert!(matches!(r, Ok(crate::keys::fmts::Anchor::Keys(ref k)) if *k == [F1]));
+}
+
+// ── HD DVD and keyless copies ───────────────────────────────────────────────
+
+/// An HD DVD has no proof on arrival: a scrambled pack no key covers fails E7013, on a set
+/// resolved clear and on a keyless one alike.
+#[test]
+fn an_hd_dvd_never_blanks_packs_it_has_no_key_for() {
+    for scope in [titles(&[0]), KeyScope::WholeDisc] {
+        let mut fx = media_fx(Media::HdDvd, None, 1);
+        let calls = Calls::default();
+        let set = resolve(&fx, scope.clone(), &[Spec::keydb(&[], &calls)]).unwrap();
+        encrypt_ps(&mut fx.img, 0, &K1);
+        let got = if scope == KeyScope::WholeDisc {
+            let mut r = set.whole_disc_reader(&fx.disc, fx.source(), None).unwrap();
+            read(&mut r, &fx, 0, 0, 1)
+        } else {
+            let mut r = set.title_reader(&fx.disc, 0, fx.source()).unwrap();
+            read(&mut r, &fx, 0, 0, 1)
+        };
+        assert_eq!(code(got), E7013, "{scope:?}");
+    }
+    let fx = media_fx(Media::HdDvd, Some(K1), 1);
+    let none = KeyRing::none();
+    let mut r = none.title_reader(&fx.disc, 0, fx.source()).unwrap();
+    assert_eq!(code(read(&mut r, &fx, 0, 0, 1)), E7013);
+}
+
+/// KS-1 [BD] §3.10.1: "encryption is applied to every Aligned Unit in the file", so a file
+/// the list cannot give has no known unit grid: a keyless copy fails with the read error.
+#[test]
+fn a_keyless_copy_never_skips_a_file_it_could_not_list() {
+    let fx = two_units();
+    let mut src = fx.source();
+    let fs = crate::udf::read_filesystem(&mut src).unwrap();
+    let dir = fs.find_dir("/BDMV/STREAM").unwrap();
+    let entry = dir
+        .entries
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case("00002.m2ts"))
+        .unwrap();
+    let at = fs.metadata_start() + entry.meta_lba;
+    src.kill(at, at + 1);
+    let none = KeyRing::none();
+    let got = code(none.whole_disc_reader_keeping_names(&fx.disc, src.clone(), None));
+    assert!(got != E7022 && got != E7032, "the read error, not {got}");
+    assert!(none.title_reader(&fx.disc, 0, src).is_ok());
+}
+
+/// The unit that proved a key provisionally is a partner that opened, for the damage after
+/// it in the same read too.
+#[test]
+fn a_provisional_key_vouches_for_damage_in_its_own_batch() {
+    let (fx, set, src) = lazy_b_damaged(&[K1, K2], |fx| {
+        garble_keeping_sync(fx, 1, 6);
+        garble_keeping_sync(fx, 1, 7);
+    });
+    let (b, n) = fx.file(1);
+    src.kill(b, fx.unit(1, 5));
+    src.kill(fx.unit(1, 8), b + n);
+    let mut r = set.title_reader(&fx.disc, 0, src).unwrap();
+    let mut want = fx.plain(fx.unit(1, 5), 3);
+    want[ALIGNED_UNIT_LEN..].fill(0);
+    assert_eq!(read(&mut r, &fx, 1, 5, 3).expect("damage, not E7022"), want);
+    assert_eq!(r.blanked_units(), 2);
 }

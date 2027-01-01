@@ -181,3 +181,11 @@ fn a_range_touched_by_many_extents_gives_its_titles_once() {
     assert_eq!(got, (0..100).collect::<Vec<_>>());
     assert!(got.capacity() < 10_000, "{} slots held", got.capacity());
 }
+
+#[test]
+fn a_files_own_overlap_is_one_span() {
+    let files = [vec![(1000, 300), (1030, 3)]];
+    let pieces = pieces_of(&[], &files, &[], true, None).unwrap();
+    assert_eq!(pieces.len(), 1);
+    assert_eq!(pieces[0].spans, [(1000, 300, 1000)]);
+}
