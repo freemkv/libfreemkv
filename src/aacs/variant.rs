@@ -78,7 +78,7 @@ pub(crate) fn variant_key_data(records: &[MkbRecord]) -> Option<&[u8]> {
 // ── Subset-difference walk that exposes (Kp, uv) ──────────────────────────
 
 // Shared with the classical walk in super::derive to keep the SD tree byte-identical.
-use super::derive::{VERIFY_MAGIC, calc_pk_from_dk, calc_v_mask};
+use super::derive::{VERIFY_MAGIC, calc_pk_from_dk, calc_v_mask, sd_slots};
 
 /// Outcome of a subset-difference walk against an MKB. Carries the
 /// processing key and the matching `uv` slot — both needed as inputs
@@ -135,10 +135,7 @@ pub fn walk_processing_key(
     let cvalues = mkb_find_body(records, REC_MEDIA_KEY_VARIANT_DATA)
         .or_else(|| mkb_find_body(records, REC_MEDIA_KEY_DATA))?;
 
-    let num_uvs = uvs
-        .chunks(5)
-        .take_while(|c| c.len() == 5 && (c[0] & 0xC0) == 0)
-        .count();
+    let num_uvs = sd_slots(uvs);
 
     let variant_present = is_variant_mkb(records);
     for dk in device_keys {
@@ -146,11 +143,10 @@ pub fn walk_processing_key(
 
         for uvs_idx in 0..num_uvs {
             let p_uv = &uvs[1 + 5 * uvs_idx..];
-            // `num_uvs` came from `take_while(.. (c[0] & 0xC0) == 0)`, so every
-            // chunk in `0..num_uvs` already has clear revoked-marker bits.
+            // `sd_slots` stops at a revoked marker, so its bits are clear here.
             let u_mask_shift = uvs[5 * uvs_idx];
 
-            // 0x20..=0x3F pass the take_while but are out of range for a u32
+            // 0x20..=0x3F pass `sd_slots` but are out of range for a u32
             // shift; `wrapping_shl` would silently wrap (shift % 32) and match
             // a wrong uv slot. Disc-controlled byte: skip the slot instead.
             if u_mask_shift >= 32 {
@@ -294,20 +290,14 @@ fn variants_for_uv(records: &[MkbRecord], sd_slot_index: usize) -> Option<u16> {
 fn variant_uv_slots(records: &[MkbRecord]) -> Option<Vec<(u32, usize)>> {
     let uvs = mkb_find_body(records, REC_SUBSET_DIFFERENCE)?;
     let mut out = Vec::new();
-    let mut idx = 0usize;
-    while (idx + 1) * 5 <= uvs.len() {
+    for idx in 0..sd_slots(uvs) {
+        // Shifts of 32 and up are out of range and skipped, never wrapped.
         let u_mask_shift = uvs[5 * idx];
-        // The `0xC0` revoked-marker terminates the table (matches the walk's
-        // `take_while`). Shifts ≥ 32 are out of range and skipped, never wrapped.
-        if u_mask_shift & 0xC0 != 0 {
-            break;
-        }
         let p_uv = &uvs[1 + 5 * idx..];
         let uv = u32::from_be_bytes([p_uv[0], p_uv[1], p_uv[2], p_uv[3]]);
         if uv != 0 && u_mask_shift < 32 {
             out.push((uv, idx));
         }
-        idx += 1;
     }
     Some(out)
 }

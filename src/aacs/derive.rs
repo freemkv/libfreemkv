@@ -82,10 +82,7 @@ pub(crate) fn try_pk_against_tables(
     cvalues: &[u8],
     mk_dv: &[u8; 16],
 ) -> Option<[u8; 16]> {
-    let num_uvs = uvs
-        .chunks(5)
-        .take_while(|c| c.len() == 5 && (c[0] & 0xC0) == 0)
-        .count();
+    let num_uvs = sd_slots(uvs);
 
     for pk in processing_keys {
         // `pk` is loop-invariant across every (uv, cvalue) candidate below (up to ~46k on a
@@ -97,9 +94,6 @@ pub(crate) fn try_pk_against_tables(
                 continue;
             }
             let record_start = i * 5;
-            if record_start + 5 > uvs.len() {
-                continue;
-            }
             let uv = &uvs[record_start + 1..record_start + 5];
             let cv = &cvalues[i * 16..(i + 1) * 16];
             if let Some(mk) = validate_processing_key_with_cipher(&cipher, cv, uv, mk_dv) {
@@ -151,6 +145,14 @@ pub(crate) fn validate_processing_key(
     mk_dv: &[u8; 16],
 ) -> Option<[u8; 16]> {
     validate_processing_key_with_cipher(&new_cipher_for(pk), cvalue, uv, mk_dv)
+}
+
+/// Slots of an Explicit Subset-Difference record body: 5-byte entries up to the first one with a
+/// revoked marker (`0xC0`), which ends the table. Shared with [`super::variant`].
+pub(super) fn sd_slots(uvs: &[u8]) -> usize {
+    uvs.chunks(5)
+        .take_while(|c| c.len() == 5 && (c[0] & 0xC0) == 0)
+        .count()
 }
 
 /// Compute v_mask from a UV value. `[C]` §3.2.3. Shared with [`super::variant`].
@@ -236,10 +238,7 @@ fn dk_walk(t: &MkbTables<'_>, device_keys: &[DeviceKey]) -> Option<([u8; 16], [u
     let (mk_dv, uvs, cvalues) = (&t.mk_dv, t.uvs, t.cvalues);
 
     // Count UV entries
-    let num_uvs = uvs
-        .chunks(5)
-        .take_while(|c| c.len() == 5 && (c[0] & 0xC0) == 0)
-        .count();
+    let num_uvs = sd_slots(uvs);
 
     for dk in device_keys {
         let device_number = dk.node as u32;
@@ -249,8 +248,8 @@ fn dk_walk(t: &MkbTables<'_>, device_keys: &[DeviceKey]) -> Option<([u8; 16], [u
             let p_uv = &uvs[1 + 5 * uvs_idx..];
             let u_mask_shift = uvs[5 * uvs_idx]; // byte before the UV value
 
-            // `num_uvs` used `take_while(.. c[0] & 0xC0 == 0)`, so revoked-marker bits
-            // are already clear (no re-check). But shifts 32..=63 panic/wrap on `<<` and
+            // `sd_slots` stops at a revoked marker, so its bits are clear here.
+            // But shifts 32..=63 panic/wrap on `<<` and
             // the byte is disc-controlled, so skip an out-of-range slot rather than shift.
             if u_mask_shift >= 32 {
                 continue;
@@ -309,10 +308,7 @@ fn dk_walk(t: &MkbTables<'_>, device_keys: &[DeviceKey]) -> Option<([u8; 16], [u
 pub fn recover_dk_position(mkb: &[u8], key: &[u8; 16]) -> Option<DeviceKey> {
     let t = MkbTables::parse(mkb)?;
     let (mk_dv, uvs, cvalues) = (t.mk_dv, t.uvs, t.cvalues);
-    let num_uvs = uvs
-        .chunks(5)
-        .take_while(|c| c.len() == 5 && (c[0] & 0xC0) == 0)
-        .count();
+    let num_uvs = sd_slots(uvs);
     let n_cv = cvalues.len() / 16;
 
     // Hoisted once: the zero-descent Processing Key (device sits exactly at a record)
