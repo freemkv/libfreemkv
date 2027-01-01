@@ -557,6 +557,11 @@ pub(super) fn list_drives() -> Vec<super::DriveInfo> {
     listed_drives().0
 }
 
+// Every name `list_drives` may have for the drive that `path` opens.
+pub(super) fn names_of(path: &str) -> Vec<String> {
+    vec![path.to_string()]
+}
+
 // `list_drives`, and whether the IOKit registry could be read in full.
 fn listed_drives() -> (Vec<super::DriveInfo>, bool) {
     let empty = ShimDriveInfo {

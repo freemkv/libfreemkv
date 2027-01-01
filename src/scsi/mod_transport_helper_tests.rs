@@ -209,8 +209,14 @@ fn inquiry_rejects_a_short_reply_and_parses_a_full_one() {
             })
         }
     }
-    assert!(inquiry(&mut Inq(0)).is_err(), "zero-byte reply");
-    assert!(inquiry(&mut Inq(35)).is_err(), "truncated before firmware");
+    // Zero bytes, and one byte short of the firmware field.
+    for n in [0, 35] {
+        let e = inquiry(&mut Inq(n)).unwrap_err();
+        assert!(
+            matches!(e, Error::DriveInquiryShort) && !e.is_scsi_transport_failure(),
+            "{n} bytes: {e:?}"
+        );
+    }
     let r = inquiry(&mut Inq(36)).unwrap();
     assert_eq!(
         (r.vendor_id.as_str(), r.model.as_str()),

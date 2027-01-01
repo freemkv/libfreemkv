@@ -261,13 +261,6 @@ impl Drive {
             None => crate::scsi::open(device)?,
         };
         let mut drive = Self::bare(transport, device.to_string_lossy().to_string(), slot);
-        // The node the transport opened, which `device` may only lead to.
-        #[cfg(target_os = "linux")]
-        let opened = block_node.path();
-        #[cfg(target_os = "linux")]
-        {
-            drive.block_node = Some(block_node);
-        }
         drive.drive_id = DriveId::identify(&mut |cdb, dir, buf, t| drive.exec(cdb, dir, buf, t))?;
         tracing::info!(
             target: "freemkv::drive",
@@ -281,9 +274,7 @@ impl Drive {
             "end"
         );
         #[cfg(target_os = "linux")]
-        {
-            drive.block_dev_fd = open_block_device_for_sg(&opened);
-        }
+        drive.use_block_node(block_node);
         Ok(drive)
     }
 
@@ -764,6 +755,13 @@ impl Drive {
             );
         }
         r
+    }
+
+    // The node the drive is on, with a handle on it for the block fallback where one can be had.
+    #[cfg(target_os = "linux")]
+    fn use_block_node(&mut self, node: crate::scsi::linux::CurrentNode) {
+        self.block_dev_fd = open_block_device_for_sg(&node.path());
+        self.block_node = Some(node);
     }
 
     // Close the block fd; `read_one` opens the drive's new node when it next needs one.

@@ -1094,6 +1094,11 @@ pub(super) fn list_drives() -> Vec<super::DriveInfo> {
     out
 }
 
+// Every name `list_drives` may have for the drive that `path` opens.
+pub(super) fn names_of(path: &str) -> Vec<String> {
+    vec![path.to_string()]
+}
+
 /// Prefer the live INQUIRY answer over the sysfs-cached one, but fall
 /// back to sysfs when the live answer is empty (wedge / bridge bug).
 fn pick_identity(live: String, sysfs: &str) -> String {

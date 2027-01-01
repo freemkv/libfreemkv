@@ -185,6 +185,11 @@ fn normalize_device_path(path: &str) -> String {
     format!("\\\\.\\{}", path)
 }
 
+// Every name `list_drives` may have for the drive that `path` opens.
+pub(super) fn names_of(path: &str) -> Vec<String> {
+    vec![path.to_string()]
+}
+
 // Win32 code of a failed open -> Error, as on Linux: only a missing device is "not found".
 fn map_open_error(err: &std::io::Error, path: &str) -> Error {
     let path = path.to_string();

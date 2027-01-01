@@ -93,3 +93,9 @@ fn a_drive_that_came_back_is_tried_by_its_sr_node_too() {
         ["/dev/sr1", "/dev/sg4"].map(PathBuf::from)
     );
 }
+
+#[test]
+fn a_bare_node_name_is_looked_up_under_dev() {
+    let names = names_of("sr0");
+    assert!(names.iter().any(|n| n == "/dev/sr0"), "{names:?}");
+}
