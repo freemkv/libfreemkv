@@ -1079,6 +1079,10 @@ impl UdfFs {
                 e.recorded || entry.size == 0 || start < entry.size
             })
             .collect();
+        // `at` is what all extents hold. The rest of the file is nowhere on the disc.
+        if at < entry.size {
+            tracing::warn!(target: "freemkv::udf", path, size = entry.size, held = at, "file's extents hold less than its size; the rest is missing");
+        }
         // Refuse only a hole that OCCUPIES byte space (zero-length displaces
         // nothing, so `!recorded` alone wrongly drops fine titles). The hazard is
         // LENGTH: reading it splices undefined sectors in; dropping shifts later extents.
