@@ -246,14 +246,33 @@ fn a_drive_that_was_away_is_found_again() {
     assert!(matches!(error, Error::Halted), "{error:?}");
 
     virt.turn("on");
-    // 06/29/00, once; then the drive is ready.
+    comes_back_once(&mut scsi);
+    send(&mut scsi, &read10(701, 1), &mut sector).unwrap();
+    assert!(sector == *virt.sectors(701, 1));
+
+    // Away and back between two commands, under the same names: nobody saw it missing. The
+    // next command fails, never succeeds as if the drive still had its setup.
+    virt.turn("off");
+    virt.turn("on");
+    scsi.execute(
+        &read10(702, 1),
+        DataDirection::FromDevice,
+        &mut sector,
+        TIMEOUT_MS,
+    )
+    .unwrap_err();
+    comes_back_once(&mut scsi);
+    send(&mut scsi, &read10(702, 1), &mut sector).unwrap();
+    assert!(sector == *virt.sectors(702, 1));
+}
+
+// `prepare` says once that the drive was away, whoever took the drive's own report: a `Drive`
+// sets its unlock and bus key up again on that. Then the drive is ready.
+fn comes_back_once(scsi: &mut Transport) {
     let error = scsi.prepare(TIMEOUT_MS, Some(&Halt::new())).unwrap_err();
     let sense = *error.scsi_sense().unwrap();
     assert_eq!((sense.sense_key, sense.asc, sense.ascq), (6, 0x29, 0));
     scsi.prepare(TIMEOUT_MS, Some(&Halt::new())).unwrap();
-    sector.fill(0);
-    send(&mut scsi, &read10(701, 1), &mut sector).unwrap();
-    assert!(sector == *virt.sectors(701, 1));
 }
 
 #[test]
