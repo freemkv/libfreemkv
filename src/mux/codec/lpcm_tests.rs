@@ -1002,5 +1002,5 @@ fn packets_that_never_agree_are_bounded() {
             p.parse(&make_pes(dvd(header, &[0; 12]), None));
         }
     }
-    assert!(p.early.len() <= 17, "{} packets held", p.early.len());
+    assert!(p.early.len() <= 2, "{} packets held", p.early.len());
 }

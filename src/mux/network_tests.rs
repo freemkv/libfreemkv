@@ -320,6 +320,14 @@ fn finish_incomplete_resets_the_connection_at_once() {
     };
     let armed = Some(std::time::Duration::ZERO);
     assert_eq!(linger(&writer), armed);
+    // Taken back, so that only `finish_incomplete` can arm it again.
+    match &writer.mode {
+        Mode::Write { writer, .. } => socket2::SockRef::from(writer.get_ref())
+            .set_linger(None)
+            .unwrap(),
+        Mode::Read { .. } => unreachable!(),
+    }
+    assert_eq!(linger(&writer), None);
     writer.finish_incomplete().unwrap();
     assert_eq!(linger(&writer), armed);
     drop(writer);

@@ -504,3 +504,15 @@ fn a_damaged_resume_time_does_not_cost_the_hevc_gop() {
     assert!(admit(&unit(1 << 1), false, 1_040), "a trailing picture");
     assert!(!admit(&unit(9 << 1), false, 61_000), "a RASL picture");
 }
+
+// RADL pictures (6, 7) need only their own keyframe; RASL ones (8, 9) the lost one too.
+#[test]
+fn only_rasl_pictures_go_with_a_lost_keyframe() {
+    let mut state = KeyLoss::default();
+    let mut admit = |data: &[u8], key, pts| state.admit(Codec::Hevc, data, 4, key, pts);
+    assert!(!admit(&[0u8; 64], true, 0));
+    assert!(admit(&unit(21 << 1), true, 1_000));
+    for (nal_type, want) in [(6, true), (7, true), (8, false), (9, false)] {
+        assert_eq!(admit(&unit(nal_type << 1), false, 960), want, "{nal_type}");
+    }
+}
