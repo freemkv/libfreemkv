@@ -197,7 +197,6 @@ impl Mpeg2Parser {
             self.headless_gap |= au.discontinuity;
             return;
         };
-        let end = data.len();
         // Sequence and GOP headers precede the picture they introduce.
         let head = &data[..pic];
         let gop_header = find_code(head, 0, GOP_CODE);
@@ -236,23 +235,14 @@ impl Mpeg2Parser {
                 broken_link: b & 0x20 != 0,
             }
         });
-        // picture_coding_type: the full 3-bit value (bits 5-3 of data[pic+5]).
-        // 0 when the picture header is truncated (no coding type available).
-        let raw_coding_type = if pic + 5 < end {
-            (data[pic + 5] >> 3) & 0x07
-        } else {
-            0
-        };
-        // temporal_reference: the 10 bits immediately after the picture start
-        // code = display order within the GOP.
-        let tr = if pic + 5 < end {
-            ((i64::from(data[pic + 4]) << 2) | (i64::from(data[pic + 5]) >> 6)) & 0x3FF
-        } else {
-            0
+        // The 10 bits after the picture start code are temporal_reference, display order within the
+        // GOP; the next 3 are picture_coding_type. Both 0 when the picture header is truncated.
+        let (raw_tr, raw_coding_type) = match data[pic + 4..] {
+            [hi, lo, ..] => ((i64::from(hi) << 2) | i64::from(lo >> 6), (lo >> 3) & 0x07),
+            _ => (0, 0),
         };
         // A GOP header resets temporal_reference (ISO/IEC 13818-2 §6.3.9). A sequence header
         // does not, but it too starts a new run here.
-        let raw_tr = tr;
         let mut tr = if gop_boundary {
             raw_tr
         } else {
@@ -668,44 +658,43 @@ fn extract_seq_header(au: &[u8]) -> Option<Vec<u8>> {
 
 /// Parse frame rate code from sequence header.
 fn parse_frame_rate(hdr: &[u8]) -> Option<(u32, u32)> {
-    if hdr.len() < 8 {
+    let frame_rate_code = usize::from(hdr.get(7)? & 0x0F);
+    if frame_rate_code == 0 {
         return None;
     }
-    let frame_rate_code = (hdr[7] & 0x0F) as usize;
-    if frame_rate_code == 0 || frame_rate_code >= FRAME_RATES.len() {
-        return None;
+    FRAME_RATES.get(frame_rate_code).copied()
+}
+
+// The first extension whose id nibble is `id`, from that byte on.
+fn find_extension(data: &[u8], id: u8) -> Option<&[u8]> {
+    let mut at = 0;
+    while let Some(q) = find_code(data, at, SEQ_EXT_CODE) {
+        at = q + 4;
+        if data.get(at).is_some_and(|b| b >> 4 == id) {
+            return Some(&data[at..]);
+        }
     }
-    Some(FRAME_RATES[frame_rate_code])
+    None
 }
 
 // Extract picture-coding-extension field/pulldown flags for `PictureInfo`.
 fn picture_coding_flags(au: &[u8]) -> (bool, bool, bool, bool) {
-    let mut search = 0;
-    while let Some(q) = find_code(au, search, SEQ_EXT_CODE) {
-        search = q + 4;
-        // The picture coding extension is the B5 whose ext-id nibble is 1000.
-        if au.get(q + 4).map(|b| b >> 4) != Some(0b1000) {
-            continue;
-        }
-        // Extension bytes e2..=e4 = au[q+6 ..= q+8].
-        let (Some(&e2), Some(&e3), Some(&e4)) = (au.get(q + 6), au.get(q + 7), au.get(q + 8))
-        else {
-            break;
-        };
-        // picture_structure (e2 bits 1-0): 11 = frame picture; 01/10 = field.
-        let frame_picture = e2 & 0x03 == 0b11;
-        // A field picture forces top_field_first to 0 (§6.3.10); its order is
-        // picture_structure (01 = top field), carried in `tff` instead.
-        let tff = if frame_picture {
-            (e3 >> 7) & 1 == 1
-        } else {
-            e2 & 0x03 == 0b01
-        };
-        let rff = (e3 >> 1) & 1 == 1;
-        let progressive_frame = (e4 >> 7) & 1 == 1;
-        return (tff, rff, progressive_frame, frame_picture);
-    }
-    (false, false, true, true)
+    // The picture coding extension is the B5 whose ext-id nibble is 1000.
+    let Some(&[_, _, e2, e3, e4, ..]) = find_extension(au, 0b1000) else {
+        return (false, false, true, true);
+    };
+    // picture_structure (e2 bits 1-0): 11 = frame picture; 01/10 = field.
+    let frame_picture = e2 & 0x03 == 0b11;
+    // A field picture forces top_field_first to 0 (§6.3.10); its order is
+    // picture_structure (01 = top field), carried in `tff` instead.
+    let tff = if frame_picture {
+        (e3 >> 7) & 1 == 1
+    } else {
+        e2 & 0x03 == 0b01
+    };
+    let rff = (e3 >> 1) & 1 == 1;
+    let progressive_frame = (e4 >> 7) & 1 == 1;
+    (tff, rff, progressive_frame, frame_picture)
 }
 
 /// Map MPEG-2 `picture_coding_type` (ISO/IEC 13818-2 §6.3.8) to the
@@ -720,15 +709,9 @@ fn coding_type_from_raw(raw: u8) -> CodingType {
 
 // Read `progressive_sequence` from the sequence extension; false when absent.
 fn parse_progressive_sequence(hdr: &[u8]) -> bool {
-    let mut search = 0;
-    while let Some(q) = find_code(hdr, search, SEQ_EXT_CODE) {
-        search = q + 4;
-        if hdr.get(q + 4).map(|b| b >> 4) != Some(0b0001) {
-            continue;
-        }
-        return hdr.get(q + 5).map(|&b| (b >> 3) & 1 == 1).unwrap_or(false);
-    }
-    false
+    find_extension(hdr, 0b0001)
+        .and_then(|ext| ext.get(1))
+        .is_some_and(|b| (b >> 3) & 1 == 1)
 }
 
 #[cfg(test)]
