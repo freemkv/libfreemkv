@@ -2198,3 +2198,35 @@ fn two_pictures_on_an_untrusted_contiguous_join_get_two_times() {
     .collect();
     assert!(out.windows(2).all(|w| w[0] < w[1]), "{out:?}");
 }
+
+// Marks in seconds of the clips of one shared-span run, placed against a plain scan.
+#[test]
+fn a_shared_span_run_resolves_like_a_scan() {
+    let touching = [(0, 10), (10, 20), (20, 30), (30, 40), (40, 50)];
+    let gaps = [(0, 10), (12, 20), (25, 30), (31, 40), (45, 50)];
+    let overlapping = [(0, 10), (5, 15), (12, 30), (20, 25), (28, 50)];
+    for run in [touching, gaps, overlapping] {
+        let list: Vec<Marks> = run
+            .iter()
+            .map(|&(a, b)| (a * 45_000, b * 45_000, Some((0, 1_000_000))))
+            .collect();
+        let clips = marked(&list);
+        let reference = SeamPlan::from_clips(&clips).expect("plan");
+        assert!(reference.spans_trusted);
+        for &(a, b) in &run {
+            let (a, b) = (i64::from(a) * S, i64::from(b) * S);
+            for mark in [a, (a + b) / 2, b] {
+                for raw in [mark - 1, mark, mark + 1] {
+                    let want = reference
+                        .clips
+                        .iter()
+                        .find(|c| raw >= c.in_ns && raw <= c.out_ns)
+                        .map(|c| raw + c.offset_ns);
+                    let mut plan = SeamPlan::from_clips(&clips).expect("plan");
+                    let got = plan.place(raw, 0, true, Some(1));
+                    assert_eq!(got, want, "{run:?} at {raw}");
+                }
+            }
+        }
+    }
+}

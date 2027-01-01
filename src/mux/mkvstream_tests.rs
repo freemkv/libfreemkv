@@ -1732,8 +1732,6 @@ fn read_then_eof_returns_none() {
 #[test]
 fn a_skip_past_eof_is_an_error_not_a_clean_end_of_stream() {
     let mut cluster = Vec::new();
-    ebml::write_id(&mut cluster, ebml::CLUSTER).unwrap();
-    ebml::write_unknown_size(&mut cluster).unwrap();
     // Frame 1 — read normally.
     let block = [0x81u8, 0x00, 0x00, 0x80, 0xAA];
     ebml::write_id(&mut cluster, ebml::SIMPLE_BLOCK).unwrap();
@@ -1749,6 +1747,13 @@ fn a_skip_past_eof_is_an_error_not_a_clean_end_of_stream() {
     ebml::write_id(&mut cluster, ebml::SIMPLE_BLOCK).unwrap();
     ebml::write_size(&mut cluster, block2.len() as u64).unwrap();
     cluster.extend_from_slice(&block2);
+
+    // The Cluster is sized: the bad VOID overruns it, so the file is not merely cut.
+    let body = cluster;
+    let mut cluster = Vec::new();
+    ebml::write_id(&mut cluster, ebml::CLUSTER).unwrap();
+    ebml::write_size(&mut cluster, body.len() as u64).unwrap();
+    cluster.extend_from_slice(&body);
 
     let bytes = mkv_with_track_and_cluster(1, 1, &cluster);
     let mut stream = MkvStream::open(Cursor::new(bytes)).unwrap();

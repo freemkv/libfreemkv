@@ -245,7 +245,8 @@ fn input_disc_url_opens_the_drive() {
     )
     .err()
     .expect("no such drive");
-    assert_ne!(err.kind(), std::io::ErrorKind::Unsupported, "got {err}");
+    let err = crate::error::Error::from(err);
+    assert_eq!(err.code(), crate::error::E_DEVICE_NOT_FOUND, "got {err}");
 }
 
 /// null:// is write-only per the table — input() must reject it with
