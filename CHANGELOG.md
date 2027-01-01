@@ -221,7 +221,7 @@
 - Extraction progress reaches 100% when the last file is shorter on the disc than it claims.
 - An HD DVD clip with a damaged start keeps its video track, and MPEG-2 video is no longer taken for VC-1.
 - HD DVD: a title with a second (picture-in-picture) video no longer has it mixed into the main picture. The larger video is listed under its own stream id and the other is named in a warning; demuxed file names carry that id.
-- HD DVD: if the main video moves to another stream id partway through a title, it is followed after 1 MiB.
+- HD DVD: if the main video moves to another stream id partway through a title, it is followed after 1 MiB and resumes at the next keyframe. Pictures that could not be decoded are left out and counted, and each move is counted as an error.
 - Overlong disc titles are cut to 255 characters.
 - Scanning a Blu-ray with many playlists over the same clip no longer re-reads that clip for each one.
 - Among otherwise equal titles, one with multichannel DTS-HD, Dolby Digital Plus or TrueHD is preferred over a stereo one.
@@ -321,6 +321,13 @@
 - MP4: replaced damaged timestamps are reported in the log.
 - Reading an MP4 whose sample-to-chunk table is cut short counts the damage and leaves out samples whose place is unknown.
 - Reading a QuickTime file (`nclc` colour) keeps its HDR and colour information.
+- M2TS output: after a few damaged video timestamps, the stream's clock and its program tables recover at once instead of staying wrong for several seconds.
+- Blu-ray VC-1: a picture that lost its end to damage is dropped and flagged instead of written as whole.
+- `network://`: Stop works while freemkv is looking up or connecting to the receiver, and ends as a Stop, not a connection error.
+- Output space is no longer reserved in advance when the title would leave less than 1 GiB free on the disk. On Linux a reservation that fails part-way is given back.
+- The limit on data held while waiting for codec headers counts the memory really used.
+- An output is no longer finished as a complete title when the program crashes while the title is being read.
+- DVD and MPG input: packets hidden behind a damaged header at the end of a title are logged and counted in the log.
 
 ## [1.8.15] — 2026-12-30
 
