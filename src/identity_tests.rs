@@ -553,3 +553,50 @@ fn from_drive_decodes_only_the_bytes_the_drive_sent() {
     assert_eq!(id.raw_inquiry.len(), 36);
     assert_eq!(id.vendor_specific, "");
 }
+
+#[test]
+fn nul_padding_is_trimmed_from_the_key_and_display() {
+    let mut inquiry = vec![b' '; 96];
+    inquiry[36..43].fill(0);
+    let id = DriveId::from_inquiry(&inquiry, "");
+    assert!(id.match_key().ends_with('|'), "{:?}", id.match_key());
+    assert!(!id.to_string().contains('\0'), "{:?}", id.to_string());
+}
+
+// Answers INQUIRY, fails feature 010Ch with a dead bus and records every CDB.
+struct DeadBusAtFirmware(Vec<Vec<u8>>);
+
+impl ScsiTransport for DeadBusAtFirmware {
+    fn execute(
+        &mut self,
+        cdb: &[u8],
+        _dir: DataDirection,
+        buf: &mut [u8],
+        _timeout_ms: u32,
+    ) -> Result<ScsiResult> {
+        self.0.push(cdb.to_vec());
+        if cdb[0] == 0x46 && cdb[3] == 0x0C {
+            return Err(crate::error::Error::ScsiError {
+                opcode: 0x46,
+                status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+                sense: None,
+            });
+        }
+        Ok(ScsiResult {
+            status: 0,
+            bytes_transferred: buf.len(),
+            sense: [0u8; 32],
+        })
+    }
+}
+
+#[test]
+fn a_transport_fault_on_the_first_probe_sends_no_second() {
+    let mut t = DeadBusAtFirmware(Vec::new());
+    DriveId::from_drive(&mut t).expect("the drive still identifies");
+    assert!(
+        !t.0.iter().any(|c| c[0] == 0x46 && c[3] == 0x08),
+        "{:02x?}",
+        t.0
+    );
+}

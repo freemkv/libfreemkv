@@ -333,3 +333,9 @@ fn feature_without_streams_yields_no_labels() {
     // ...but the id is still recoverable for the feature hint.
     assert_eq!(feature_hint(doc).and_then(|h| h.playlist_id), Some(800));
 }
+
+#[test]
+fn a_playlist_without_an_id_gives_no_hint() {
+    let doc = r#"<playlist name="feature" durs="7000"><audio id="01" lang="eng"/></playlist>"#;
+    assert_eq!(feature_hint(doc), None);
+}

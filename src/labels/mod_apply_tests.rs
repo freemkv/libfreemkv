@@ -1690,3 +1690,118 @@ fn the_vendor_slot_index_answers_as_a_scan_of_the_list() {
     let title = title_on_clip("00800.mpls", "00001", vec![subtitle(0x1200, "eng"); 2]);
     assert_eq!(find_anchor(&VendorSlots::of(&derived), &[title], sub), None);
 }
+
+/// `label` for the PIDs 0x1100.. of each clip, as the playlist floor names them.
+fn audio_floor(clips: &[&str], langs: &[&str]) -> Vec<StreamLabel> {
+    let mut out = Vec::new();
+    for clip in clips {
+        for (i, lang) in (0u16..).zip(langs) {
+            out.push(derived_audio(clip, 0x1100 + i, i + 1, lang, ""));
+        }
+    }
+    out
+}
+
+fn purposes(title: &DiscTitle) -> Vec<LabelPurpose> {
+    title
+        .streams
+        .iter()
+        .filter_map(|s| match s {
+            Stream::Audio(a) => Some(a.purpose),
+            _ => None,
+        })
+        .collect()
+}
+
+// eng, fra, eng: the third track's codec and channels tell two films apart.
+fn eng_fra_eng(third: Codec, channels: AudioChannels) -> Vec<Stream> {
+    vec![
+        audio(0x1100, Codec::TrueHd, AudioChannels::Surround51, "eng"),
+        audio(0x1101, Codec::Ac3, AudioChannels::Surround51, "fra"),
+        audio(0x1102, third, channels, "eng"),
+    ]
+}
+
+fn commentary_list() -> Vec<StreamLabel> {
+    vec![
+        audio_label(1, "eng", "", ""),
+        audio_label(2, "fra", "", ""),
+        StreamLabel {
+            purpose: LabelPurpose::Commentary,
+            ..audio_label(3, "eng", "", "")
+        },
+    ]
+}
+
+#[test]
+fn a_descriptive_service_audio_label_is_descriptive() {
+    let labels = vec![StreamLabel {
+        qualifier: LabelQualifier::DescriptiveService,
+        ..audio_label(1, "eng", "", "")
+    }];
+    let mut titles = vec![title_with(vec![audio(
+        0x1100,
+        Codec::Ac3,
+        AudioChannels::Stereo,
+        "eng",
+    )])];
+    apply_labels(&labels, &mut titles);
+    assert_eq!(purposes(&titles[0]), [LabelPurpose::Descriptive]);
+}
+
+#[test]
+fn a_feature_with_one_subtitle_keeps_its_vendor_sdh() {
+    let labels = vec![
+        sub_label(1, "eng", LabelQualifier::Sdh),
+        derived_sub("00001", 0x1200, 1, "eng"),
+    ];
+    let mut titles = vec![title_on_clip(
+        "00800.mpls",
+        "00001",
+        vec![subtitle(0x1200, "eng")],
+    )];
+    apply_labels(&labels, &mut titles);
+    assert_eq!(
+        sub_state(&titles[0]),
+        [(0x1200, false, LabelQualifier::Sdh)]
+    );
+}
+
+#[test]
+fn both_cuts_keep_the_commentary() {
+    let mut labels = commentary_list();
+    labels.extend(audio_floor(&["00001", "00002"], &["eng", "fra", "eng"]));
+    let cut = || eng_fra_eng(Codec::Ac3, AudioChannels::Stereo);
+    let mut titles = vec![
+        title_on_clip("00800.mpls", "00001", cut()),
+        title_on_clip("00801.mpls", "00002", cut()),
+    ];
+    apply_labels(&labels, &mut titles);
+    for t in &titles {
+        assert_eq!(purposes(t)[2], LabelPurpose::Commentary, "{}", t.playlist);
+    }
+}
+
+#[test]
+fn an_episode_under_a_play_all_gets_the_labels() {
+    let clips = ["00001", "00002", "00003", "00004"];
+    let mut labels = commentary_list();
+    labels.extend(audio_floor(&clips, &["eng", "fra", "eng"]));
+    let table = || eng_fra_eng(Codec::Ac3, AudioChannels::Stereo);
+    let mut titles = vec![
+        title_on_clips("00800.mpls", &clips, table()),
+        DiscTitle {
+            duration_secs: 1800.0,
+            ..title_on_clip("00804.mpls", "00004", table())
+        },
+    ];
+    apply_labels(&labels, &mut titles);
+    assert_eq!(purposes(&titles[1])[2], LabelPurpose::Commentary);
+}
+
+#[test]
+fn an_undetermined_language_is_not_a_contradiction() {
+    assert!(languages_compatible("eng", "und"));
+    assert!(languages_compatible("UND", "fra"));
+    assert!(!languages_agree("und", "und"));
+}

@@ -624,3 +624,52 @@ fn prefix_is_commentary_matches_bare_comm_segment() {
     assert!(prefix_is_commentary("audio_comm"));
     assert!(prefix_is_commentary("comm_track_1"));
 }
+
+// An in-memory disc holding `/BDMV/JAR/00000/<files>`.
+fn jar_disc(files: &[(&str, &[u8])]) -> (crate::udf::fixture::MemDisc, UdfFs) {
+    use crate::udf::fixture::{DirSpec, MemDisc, build_udf_skeleton, file_with, lay_dir};
+    let specs = (0u32..)
+        .zip(files)
+        .map(|(n, (name, body))| file_with(name, 100 + n, 2000 + n * 4, body.to_vec(), true))
+        .collect();
+    let dir = |name: &str, icb, data, files, subdirs| DirSpec {
+        name: name.to_string(),
+        icb_lba: icb,
+        dir_data_lba: data,
+        files,
+        subdirs,
+    };
+    let sub = dir("00000", 54, 55, specs, vec![]);
+    let jar = dir("JAR", 52, 53, vec![], vec![sub]);
+    let bdmv = dir("BDMV", 12, 13, vec![], vec![jar]);
+    let root = dir("", 10, 11, vec![], vec![bdmv]);
+    let mut disc = MemDisc::new();
+    build_udf_skeleton(&mut disc, 10);
+    lay_dir(&mut disc, &root);
+    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    (disc, udf)
+}
+
+#[test]
+fn a_latin1_menu_base_keeps_its_labels() {
+    let body: &[u8] =
+        b"audio_1.streamNumber=1\naudio_1.name=Fran\xE7ais\naudio_1.audioLanguage=fra\n";
+    let (mut disc, udf) = jar_disc(&[("menu_base.prop", body)]);
+    let got = parse(&mut disc, &udf).expect("labels");
+    assert_eq!(got.labels.len(), 1);
+    assert_eq!(got.labels[0].language, "fra");
+    assert_eq!(got.labels[0].name, "Fran\u{e7}ais");
+}
+
+#[test]
+fn a_subtitle_entry_reads_its_own_stream_and_language() {
+    let labels = parse_props(
+        "subtitle_3.subtitleStream=3\nsubtitle_3.subtitleLanguage=fra\n\
+         subtitle_3.audioStream=1\nsubtitle_3.audioLanguage=eng\nsubtitle_3.name=Forced\n",
+    );
+    assert_eq!(labels.len(), 1);
+    assert_eq!(labels[0].stream_type, StreamLabelType::Subtitle);
+    assert_eq!(labels[0].stream_number, 3);
+    assert_eq!(labels[0].language, "fra");
+    assert_eq!(labels[0].qualifier, LabelQualifier::Forced);
+}

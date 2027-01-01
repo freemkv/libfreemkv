@@ -36,8 +36,8 @@ fn disc_text_drops_control_characters() {
                    <di:description>Line\x1b[2Jone\ntwo</di:description></d>";
     let (t, d, _) = parse_bdmt_xml(xml).expect("parse");
     assert_eq!(t, "Movie]0;pwned");
-    assert_eq!(d.as_deref(), Some("Line[2Jonetwo"));
-    assert_eq!(display_text(" \x1bA\tB "), "AB");
+    assert_eq!(d.as_deref(), Some("Line[2Jone two"));
+    assert_eq!(display_text(" \x1bA\tB "), "A B");
 }
 
 #[test]
@@ -543,4 +543,27 @@ fn disc_set_allows_single_disc_release() {
 </di:discinfo></disclib>"#;
     let (_, _, set) = parse_bdmt_xml(xml).unwrap();
     assert_eq!(set, Some((1, 1)));
+}
+
+#[test]
+fn cap_text_releases_the_cut_capacity() {
+    let cut = cap_text("x".repeat(1 << 20));
+    assert!(cut.capacity() < 2 * MAX_BDMT_TEXT, "{}", cut.capacity());
+}
+
+#[test]
+fn a_run_of_ampersands_decodes_in_linear_time() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(decode_entities(&"&".repeat(1 << 20)));
+    });
+    let out = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("decoding a run of '&' did not finish");
+    assert_eq!(out, "&".repeat(1 << 20));
+}
+
+#[test]
+fn a_line_break_in_a_title_is_a_space() {
+    assert_eq!(display_text("The Long\nVoyage"), "The Long Voyage");
 }

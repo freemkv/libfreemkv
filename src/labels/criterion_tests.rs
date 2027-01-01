@@ -468,3 +468,53 @@ fn parse_stream_infos_language_lowercased() {
     let infos = parse_stream_infos(xml);
     assert_eq!(infos[0].language, "eng");
 }
+
+fn audio_info(id: &str, lang: &str, content: &str) -> String {
+    format!(
+        "<AudioStreamInfos><ID>{id}</ID><LangInfoID>{lang}</LangInfoID>\
+         <Content>{content}</Content></AudioStreamInfos>"
+    )
+}
+
+#[test]
+fn audio_and_subtitle_ids_do_not_share_numbers() {
+    let mut sp = audio_info("1", "ENG", "") + &audio_info("2", "ENG", "COMMENTARY");
+    for id in ["1", "2"] {
+        sp += &format!(
+            "<SubtitleStreamInfos><ID>{id}</ID><LangInfoID>ENG</LangInfoID></SubtitleStreamInfos>"
+        );
+    }
+    let mut pc = String::new();
+    for (tag, number, id) in [
+        ("AudioStreams", 1, 1),
+        ("AudioStreams", 2, 2),
+        ("SubtitlesStreams", 2, 1),
+        ("SubtitlesStreams", 1, 2),
+    ] {
+        pc += &format!(
+            "<{tag}><StreamID>{number}</StreamID><StreamInfo_ID>{id}</StreamInfo_ID></{tag}>"
+        );
+    }
+    let (mut disc, udf) = jar_disc(&[("streamproperties.xml", &sp), ("playbackconfig.xml", &pc)]);
+    let got = parse(&mut disc, &udf).expect("labels");
+    let audio: Vec<u16> = got
+        .labels
+        .iter()
+        .filter(|l| l.stream_type == StreamLabelType::Audio)
+        .map(|l| l.stream_number)
+        .collect();
+    assert_eq!(audio, [1, 2]);
+}
+
+// An empty copy is one `read_jar_file` cannot use: the map exists and was not read.
+#[test]
+fn an_unreadable_number_map_lowers_confidence() {
+    let sp = audio_info("a0", "ENG", "")
+        + &audio_info("a1", "ENG", "COMMENTARY")
+        + &audio_info("a2", "FRA", "");
+    let (mut disc, udf) = jar_disc(&[("streamproperties.xml", &sp), ("playbackconfig.xml", "")]);
+    let got = parse(&mut disc, &udf).expect("labels");
+    let languages: Vec<&str> = got.labels.iter().map(|l| l.language.as_str()).collect();
+    assert_eq!(languages, ["fra"]);
+    assert_eq!(got.confidence, crate::labels::Confidence::Medium);
+}

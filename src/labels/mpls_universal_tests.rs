@@ -416,7 +416,7 @@ fn audio_format_appends_channel_layout() {
     );
     assert_eq!(
         build_codec_hint(StreamLabelType::Audio, &surround_51),
-        "TrueHD 5.1"
+        "TrueHD"
     );
     assert_eq!(
         build_codec_hint(StreamLabelType::Audio, &surround_71),
@@ -434,14 +434,14 @@ fn audio_rate_only_shows_above_48k() {
     let r96 = audio_entry(2, 0x83, 6, 4, "eng");
     // 192 kHz (rate=5) → surfaced.
     let r192 = audio_entry(3, 0x83, 6, 5, "eng");
-    assert_eq!(build_codec_hint(StreamLabelType::Audio, &r48), "TrueHD 5.1");
+    assert_eq!(build_codec_hint(StreamLabelType::Audio, &r48), "TrueHD");
     assert_eq!(
         build_codec_hint(StreamLabelType::Audio, &r96),
-        "TrueHD 5.1 96kHz"
+        "TrueHD 96kHz"
     );
     assert_eq!(
         build_codec_hint(StreamLabelType::Audio, &r192),
-        "TrueHD 5.1 192kHz"
+        "TrueHD 192kHz"
     );
 }
 
@@ -576,7 +576,7 @@ fn build_codec_hint_192k_shown() {
     let e = audio_entry(1, 0x83, 6, 5, "eng");
     assert_eq!(
         build_codec_hint(StreamLabelType::Audio, &e),
-        "TrueHD 5.1 192kHz"
+        "TrueHD 192kHz"
     );
 }
 
@@ -754,4 +754,18 @@ fn the_recorded_stream_clips_are_capped_per_scan() {
     assert!(title_clips(&title("00002.mpls")).is_none(), "past the cap");
     let none_added = title_clips(&title("00003.mpls")).expect("costs nothing");
     assert_eq!(none_added.clip(7), "00001");
+}
+
+#[test]
+fn a_lossless_multichannel_hint_states_no_count() {
+    let e = audio_entry(1, 0x86, 6, 1, "eng");
+    assert_eq!(build_codec_hint(StreamLabelType::Audio, &e), "DTS-HD MA");
+}
+
+#[test]
+fn combo_rates_are_named() {
+    for (rate, want) in [(14, "TrueHD 96kHz"), (12, "TrueHD 192kHz")] {
+        let e = audio_entry(1, 0x83, 6, rate, "eng");
+        assert_eq!(build_codec_hint(StreamLabelType::Audio, &e), want);
+    }
 }

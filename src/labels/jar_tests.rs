@@ -718,3 +718,95 @@ fn a_kept_sweep_bounds_the_parsed_classes_it_holds() {
     assert_eq!(replayed, 5);
     assert_eq!(budget, PARSE_INFLATE_BUDGET - 10 * class.len() as u64);
 }
+
+// Serves an image from memory; sectors past its end read as zeros.
+struct Flat(Vec<u8>);
+
+impl SectorSource for Flat {
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        _recovery: bool,
+    ) -> crate::error::Result<usize> {
+        let len = usize::from(count) * 2048;
+        buf[..len].fill(0);
+        let at = (lba as usize * 2048).min(self.0.len());
+        let n = len.min(self.0.len() - at);
+        buf[..n].copy_from_slice(&self.0[at..at + n]);
+        Ok(len)
+    }
+}
+
+// The archive offset the in-place check finds for `file`, held in one extent.
+fn tail_offset(file: Vec<u8>) -> Option<u64> {
+    let size = file.len() as u64;
+    let mut src = Flat(file);
+    ExtentReader::new(&mut src, vec![(0, size)], size).zip_tail_offset()
+}
+
+#[test]
+fn a_tail_split_over_two_extents_opens() {
+    let payload = vec![0x5Au8; 4096];
+    let jar = build_stored_zip("a.bin", &payload, payload.len() as u32);
+    let size = jar.len() as u64;
+    let mut src = Flat(jar);
+    let extents = vec![(0, 2048), (1, size - 2048)];
+    let offset = ExtentReader::new(&mut src, extents, size).zip_tail_offset();
+    assert_eq!(offset, Some(0));
+}
+
+// An end-of-central-directory record.
+fn eocd(cd_size: u32, cd_offset: u32, comment: u16) -> Vec<u8> {
+    let mut out = EOCD_SIG.to_vec();
+    out.extend([0u8; 8]); // disk numbers and entry counts
+    out.extend(cd_size.to_le_bytes());
+    out.extend(cd_offset.to_le_bytes());
+    out.extend(comment.to_le_bytes());
+    out
+}
+
+#[test]
+fn an_oversized_central_directory_is_refused() {
+    let big = 17 * 1024 * 1024;
+    let mut file = vec![0u8; big];
+    file[..4].copy_from_slice(CDFH_SIG);
+    file.extend(eocd(big as u32, 0, 0));
+    assert_eq!(tail_offset(file), None, "a 17 MiB directory");
+
+    let mut file = CDFH_SIG.to_vec();
+    file.extend(b"PK\x06\x07");
+    file.extend([0u8; 16]);
+    file.extend(eocd(4, 0, 0));
+    assert_eq!(tail_offset(file), None, "a ZIP64 locator");
+
+    // A comment this long puts the locator's place before the tail that is read.
+    let mut file = vec![0u8; 100];
+    file[..4].copy_from_slice(CDFH_SIG);
+    file.extend(eocd(50, 0, u16::MAX));
+    file.resize(file.len() + usize::from(u16::MAX), 0);
+    assert_eq!(tail_offset(file), None, "a hidden ZIP64 locator");
+}
+
+#[test]
+fn an_entry_that_inflates_to_nothing_is_still_charged() {
+    // Empty stored deflate blocks: input that yields no output.
+    let mut payload = [0u8, 0, 0, 0xFF, 0xFF].repeat(2000);
+    payload.extend([1, 0, 0, 0xFF, 0xFF]);
+    let name = "menu.xml";
+    let mut zip = build_stored_zip(name, &payload, 0);
+    let central = 30 + name.len() + payload.len();
+    zip[8] = 8; // method: deflate
+    zip[14..18].fill(0); // CRC of the empty output
+    zip[central + 10] = 8;
+    zip[central + 16..central + 20].fill(0);
+    let mut jar = open(zip);
+    let mut budget = 1u64 << 20;
+    let _: Option<()> = try_each_resource(&mut jar, |_| true, 1024, &mut budget, |_, _| None);
+    assert!(
+        (1u64 << 20) - budget >= payload.len() as u64,
+        "charged {}",
+        (1u64 << 20) - budget
+    );
+}

@@ -459,3 +459,8 @@ fn text_truncated_close_tag_returns_none() {
 fn text_slash_in_body_is_not_a_close_tag() {
     assert_eq!(text("<x>a/x> </x>", "x"), Some("a/x>".into()));
 }
+
+#[test]
+fn attr_does_not_read_a_childs_attribute() {
+    assert_eq!(attr(r#"<a><b id="1"/></a>"#, "id"), None);
+}

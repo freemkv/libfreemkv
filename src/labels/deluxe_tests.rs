@@ -225,24 +225,31 @@ fn class_with_ldc_strings(class_name: &str, values: &[&str]) -> Vec<u8> {
 /// references to `enum_class.FIELD_i`, for `count_master_enum_getstatic`
 /// / `find_binding_classes` Jar-level fixtures.
 fn class_with_getstatic_refs(class_name: &str, enum_class: &str, n: usize) -> Vec<u8> {
+    let fields: Vec<String> = (0..n).map(|i| format!("F{i}")).collect();
+    let refs: Vec<(&str, &str)> = fields.iter().map(|f| (enum_class, f.as_str())).collect();
+    class_with_refs(class_name, &refs)
+}
+
+// A `.class` fixture whose `<clinit>` does one `getstatic` per `(class, field)`.
+fn class_with_refs(class_name: &str, refs: &[(&str, &str)]) -> Vec<u8> {
     let mut cp = vec![
         CpInfo::Empty,
         CpInfo::Utf8("<clinit>".into()),
         CpInfo::Utf8("()V".into()),
         CpInfo::Utf8("Code".into()),
-        CpInfo::Utf8(enum_class.to_string()),
+        CpInfo::Utf8("Lsome/Enum;".into()),
     ];
-    let enum_class_name_idx = 4u16;
-    cp.push(CpInfo::Class {
-        name_index: enum_class_name_idx,
-    });
-    let enum_class_idx = (cp.len() - 1) as u16;
-    cp.push(CpInfo::Utf8("Lsome/Enum;".into()));
-    let descriptor_idx = (cp.len() - 1) as u16;
+    let descriptor_idx = 4u16;
     let mut code = Vec::new();
-    for i in 0..n {
+    for (owner, field) in refs {
+        let owner_name_idx = cp.len() as u16;
+        cp.push(CpInfo::Utf8((*owner).to_string()));
+        let owner_idx = cp.len() as u16;
+        cp.push(CpInfo::Class {
+            name_index: owner_name_idx,
+        });
         let field_name_idx = cp.len() as u16;
-        cp.push(CpInfo::Utf8(format!("F{i}")));
+        cp.push(CpInfo::Utf8((*field).to_string()));
         let nat_idx = cp.len() as u16;
         cp.push(CpInfo::NameAndType {
             name_index: field_name_idx,
@@ -250,7 +257,7 @@ fn class_with_getstatic_refs(class_name: &str, enum_class: &str, n: usize) -> Ve
         });
         let fieldref_idx = cp.len() as u16;
         cp.push(CpInfo::Fieldref {
-            class_index: enum_class_idx,
+            class_index: owner_idx,
             name_and_type_index: nat_idx,
         });
         code.push(GETSTATIC);
@@ -922,12 +929,13 @@ fn candidate_pool_admits_a_generously_sized_real_jar() {
 #[test]
 fn candidate_pool_insert_accepts_landing_exactly_on_the_cap() {
     let mut pool = CandidatePool::default();
-    // cost = name.len() + payload.len() = 1 + (CAP - 2) = CAP - 1.
-    let first_payload = "a".repeat(MAX_CANDIDATE_TOTAL_BYTES - 2);
+    // cost = name + string handle + payload = CAP - 1 - slot.
+    let slot = size_of::<String>();
+    let first_payload = "a".repeat(MAX_CANDIDATE_TOTAL_BYTES - 2 - 2 * slot);
     assert!(pool.insert("a", vec![first_payload]));
-    assert_eq!(pool.bytes, MAX_CANDIDATE_TOTAL_BYTES - 1);
+    assert_eq!(pool.bytes, MAX_CANDIDATE_TOTAL_BYTES - 1 - slot);
 
-    // cost = 1 (name "b") + 0 (empty string) = 1. bytes becomes exactly
+    // cost = 1 (name "b") + one empty string's handle. bytes becomes exactly
     // MAX_CANDIDATE_TOTAL_BYTES — must be ACCEPTED, not rejected.
     let accepted = pool.insert("b", vec![String::new()]);
     assert!(
@@ -1727,6 +1735,14 @@ fn deluxe_disc(extra: &[u8]) -> (crate::udf::fixture::MemDisc, crate::udf::UdfFs
 
 // As `deluxe_disc`, over one binding class per `(extra bytecode, binding count)`.
 fn deluxe_disc_with(binds: &[(&[u8], usize)]) -> (crate::udf::fixture::MemDisc, crate::udf::UdfFs) {
+    deluxe_disc_plus(binds, &[])
+}
+
+// As `deluxe_disc_with`, plus the `extra` jar entries.
+fn deluxe_disc_plus(
+    binds: &[(&[u8], usize)],
+    extra: &[(&str, &[u8])],
+) -> (crate::udf::fixture::MemDisc, crate::udf::UdfFs) {
     use crate::udf::fixture::{DirSpec, MemDisc, build_udf_skeleton, file_with, lay_dir};
     let mut values = vec!["English", "French", "Spanish", "Dutch"];
     let rest: Vec<String> = (4..70).map(|i| format!("L{i}")).collect();
@@ -1791,6 +1807,7 @@ fn deluxe_disc_with(binds: &[(&[u8], usize)]) -> (crate::udf::fixture::MemDisc, 
             bind_class(extra, *count),
         ));
     }
+    entries.extend(extra.iter().map(|(n, b)| (n.to_string(), b.to_vec())));
     let entries: Vec<(&str, Vec<u8>)> = entries
         .iter()
         .map(|(n, b)| (n.as_str(), b.clone()))
@@ -2488,4 +2505,215 @@ fn unterminated_studio_quote_is_skipped_and_a_later_studio_resolves() {
         Some("uni"),
         "a bad studio candidate must be skipped, not abort the whole scan"
     );
+}
+
+// `code` run through a fresh decoder over `pool`.
+fn decode<'a>(
+    pool: &'a ConstantPool,
+    master: &'a MasterEnumTable,
+    max_stack: u16,
+    code: &[u8],
+) -> BindingDecoder<'a> {
+    let attr = super::super::class_reader::CodeAttribute {
+        max_stack,
+        max_locals: 0,
+        code,
+    };
+    let mut decoder = BindingDecoder::new(pool, master);
+    decoder.run(&attr);
+    decoder
+}
+
+#[test]
+fn a_constructor_keeps_at_most_255_arguments() {
+    let pool = ConstantPool::from_entries(vec![
+        CpInfo::Empty,
+        CpInfo::Utf8("X".into()),
+        CpInfo::Class { name_index: 1 },
+        CpInfo::Utf8("<init>".into()),
+        CpInfo::Utf8(format!("({})V", "I".repeat(300))),
+        CpInfo::NameAndType {
+            name_index: 3,
+            descriptor_index: 4,
+        },
+        CpInfo::Methodref {
+            class_index: 2,
+            name_and_type_index: 5,
+        },
+    ]);
+    let mut code = vec![NEW, 0, 2, DUP];
+    code.extend(std::iter::repeat_n(ICONST_0, 300));
+    code.extend([INVOKESPECIAL, 0, 6]);
+    let master = lang_enum_master();
+    let decoder = decode(&pool, &master, 400, &code);
+    assert_eq!(decoder.constructions.len(), 1);
+    assert_eq!(decoder.constructions[0].args.len(), 255);
+    assert_eq!(decoder.drift, 1);
+}
+
+#[test]
+fn find_binding_classes_keeps_a_small_audio_table() {
+    let master: HashSet<&str> = ["LanguageEnum"].into_iter().collect();
+    let coding = "org/bluray/ti/CodingType";
+    for subtitle_constant in [None, Some("PRESENTATION_GRAPHICS")] {
+        let mut subs = vec![("LanguageEnum", "a"); 40];
+        subs.extend(subtitle_constant.map(|f| (coding, f)));
+        let mut audio = vec![("LanguageEnum", "a"); 10];
+        audio.push((coding, "DOLBY_AC3_AUDIO"));
+        let mut archive = open_jar(build_zip(&[
+            ("Subs.class", class_with_refs("Subs", &subs)),
+            ("Audio.class", class_with_refs("Audio", &audio)),
+        ]));
+        let found = find_binding_classes(&mut archive, &master, &mut unbounded());
+        let names: Vec<&str> = found.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Subs.class", "Audio.class"],
+            "{subtitle_constant:?}"
+        );
+    }
+}
+
+// A class has one `<clinit>`: a crafted second one is not decoded.
+#[test]
+fn only_the_first_clinit_is_decoded() {
+    let fixture = class_with_simple_construction("Bind");
+    let mut class = ClassFile::parse(&fixture).expect("class");
+    let again = ClassFile::parse(&fixture).expect("class");
+    class.methods.extend(again.methods);
+    let decoded = decode_binding_class(&class, &lang_enum_master());
+    assert_eq!(decoded.constructions.len(), 1);
+}
+
+#[test]
+fn a_language_constant_that_does_not_resolve_is_drift() {
+    let pool = ConstantPool::from_entries(vec![
+        CpInfo::Empty,
+        CpInfo::Utf8("LanguageEnum".into()),
+        CpInfo::Class { name_index: 1 },
+        CpInfo::Utf8("a".into()),
+        CpInfo::Utf8("LLanguageEnum;".into()),
+        CpInfo::NameAndType {
+            name_index: 3,
+            descriptor_index: 4,
+        },
+        CpInfo::Fieldref {
+            class_index: 2,
+            name_and_type_index: 5,
+        },
+    ]);
+    let master = lang_enum_master();
+    let decoder = decode(&pool, &master, 4, &[GETSTATIC, 0, 6]);
+    assert_eq!(decoder.drift, 1);
+}
+
+#[test]
+fn over_long_names_are_not_copied_to_the_stack() {
+    let pool = ConstantPool::from_entries(vec![
+        CpInfo::Empty,
+        CpInfo::Utf8("a".repeat(65_535)),
+        CpInfo::Class { name_index: 1 },
+        CpInfo::Utf8("org/bluray/ti/CodingType".into()),
+        CpInfo::Class { name_index: 3 },
+        CpInfo::Utf8("b".repeat(65_535)),
+        CpInfo::Utf8("I".into()),
+        CpInfo::NameAndType {
+            name_index: 5,
+            descriptor_index: 6,
+        },
+        CpInfo::Fieldref {
+            class_index: 4,
+            name_and_type_index: 7,
+        },
+    ]);
+    let mut code = [NEW, 0, 2].repeat(32);
+    code.extend([GETSTATIC, 0, 8].repeat(32));
+    let master = lang_enum_master();
+    let decoder = decode(&pool, &master, 64, &code);
+    for value in &decoder.stack {
+        if let StackVal::NewObj(s) | StackVal::CodingType(s) = value {
+            assert!(s.len() <= 256, "{} bytes on the stack", s.len());
+        }
+    }
+}
+
+#[test]
+fn candidate_pool_charges_empty_strings() {
+    let mut pool = CandidatePool::default();
+    let accepted = (0..1024u32)
+        .filter(|i| pool.insert(&format!("c{i:04}"), vec![String::new(); 4096]))
+        .count();
+    assert!(accepted <= 200, "retained {accepted} classes");
+}
+
+#[test]
+fn an_unparseable_class_lowers_confidence() {
+    let bad: (&str, &[u8]) = ("com/bydeluxe/Bad.class", b"junk");
+    let (mut disc, udf) = deluxe_disc_plus(&[(&[], 4)], &[bad]);
+    let r = parse(&mut disc, &udf).expect("deluxe labels");
+    assert_eq!(r.labels.len(), 4);
+    assert_eq!(r.confidence, super::super::Confidence::Medium);
+}
+
+// A one-enum table of `values`, ordinals resolved by value.
+fn enum_of(class_name: &str, values: &[&str]) -> MasterEnum {
+    MasterEnum {
+        class_name: class_name.into(),
+        values: values.iter().map(|v| v.to_string()).collect(),
+        fields: Vec::new(),
+    }
+}
+
+fn stream_with(language: u16, purpose: Option<u16>) -> Construction {
+    let mut args = vec![StackVal::EnumRef {
+        kind: "Language",
+        ordinal: language,
+    }];
+    args.extend(purpose.map(|ordinal| StackVal::EnumRef {
+        kind: "Purpose",
+        ordinal,
+    }));
+    Construction {
+        binding_type: "Slot".into(),
+        args,
+    }
+}
+
+#[test]
+fn purpose_follows_the_discs_own_names() {
+    let names = [
+        "Normal",
+        "Commentary",
+        "PiP",
+        "Trivia",
+        "Score",
+        "Descriptive",
+    ];
+    let master = MasterEnumTable::from(&[
+        ("Language", enum_of("LanguageEnum", &["English"])),
+        ("Purpose", enum_of("PurposeEnum", &names)),
+    ]);
+    let streams = [stream_with(0, Some(4)), stream_with(0, Some(5))];
+    let got: Vec<LabelPurpose> = interpret_streams(&streams, &master)
+        .iter()
+        .map(|l| l.purpose)
+        .collect();
+    assert_eq!(got, [LabelPurpose::Score, LabelPurpose::Descriptive]);
+}
+
+#[test]
+fn a_huge_language_value_is_cut() {
+    let huge = "x".repeat(65_535);
+    let master = MasterEnumTable::from(&[("Language", enum_of("LanguageEnum", &[&huge]))]);
+    let labels = interpret_streams(&[stream_with(0, None)], &master);
+    assert!(labels[0].name.len() <= 256, "{}", labels[0].name.len());
+}
+
+#[test]
+fn an_unmapped_language_name_is_not_a_code() {
+    let master =
+        MasterEnumTable::from(&[("Language", enum_of("LanguageEnum", &["English", "Tamil"]))]);
+    let labels = interpret_streams(&[stream_with(1, None)], &master);
+    assert_eq!(labels[0].language, "");
+    assert_eq!(labels[0].name, "Tamil");
 }

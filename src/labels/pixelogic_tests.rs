@@ -855,3 +855,17 @@ fn parse_confidence_reflects_uncatalogued_components() {
     let unknown = parse_blob(b"FPL_Main\0Audio Stream 1\0eng_MLP_NEWFLAG_\0").expect("labels");
     assert_eq!(unknown.confidence, Confidence::Medium);
 }
+
+#[test]
+fn a_bare_language_token_takes_its_slot() {
+    let mut acc = UnknownParts::default();
+    let labels = assign_labels(
+        &strs(&["FPL_Main", "eng_MLP_", "eng_", "eng_ACOM_"]),
+        &mut acc,
+    );
+    let commentary = labels
+        .iter()
+        .find(|l| l.purpose == LabelPurpose::Commentary)
+        .expect("commentary");
+    assert_eq!(commentary.stream_number, 3);
+}

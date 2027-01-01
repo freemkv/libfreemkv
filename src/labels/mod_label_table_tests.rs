@@ -537,3 +537,52 @@ fn the_synonym_table_names_no_specific_language() {
         }
     }
 }
+
+// `/BDMV/JAR/00000/<files>`, plus a one-playlist `/BDMV/PLAYLIST` when asked.
+fn jar_dir_disc(files: &[(&str, &[u8])], playlist: bool) -> (MemDisc, UdfFs) {
+    let specs = (0u32..)
+        .zip(files)
+        .map(|(n, (name, body))| file_with(name, 100 + n, 2000 + n * 16, body.to_vec(), true))
+        .collect();
+    let jar = dir("JAR", 30, vec![], vec![dir("00000", 40, specs, vec![])]);
+    let mut subdirs = vec![jar];
+    if playlist {
+        let mpls = mpls_bytes(b"00001", 0x1100);
+        let file = file_with("00800.mpls", 120, 3000, mpls, true);
+        subdirs.push(dir("PLAYLIST", 50, vec![file], vec![]));
+    }
+    open(dir("", 10, vec![], vec![dir("BDMV", 20, vec![], subdirs)]))
+}
+
+#[test]
+fn a_losing_parsers_feature_hint_is_kept() {
+    let dcx: &[u8] = br#"<dcx><disc>
+            <playlist id="00800" name="feature" durs="7000"><audio id="01" lang="eng"/></playlist>
+        </disc></dcx>"#;
+    let files: [(&str, &[u8]); 2] = [
+        ("bluray_project.bin", b"FPL_Main\0eng_MLP_\0"),
+        ("dcx.xml", dcx),
+    ];
+    let (mut disc, udf) = jar_dir_disc(&files, true);
+    let (_, hint) = extract(&mut disc, &udf);
+    assert_eq!(hint.and_then(|h| h.playlist_id), Some(800));
+}
+
+#[test]
+fn label_text_from_any_parser_is_printable_and_bounded() {
+    for lang_id in [
+        "eng_\x1b[2J".to_string(),
+        format!("eng_{}", "x".repeat(5_000)),
+    ] {
+        let sp = format!(
+            "<AudioStreamInfos><ID>a0</ID><LangInfoID>{lang_id}</LangInfoID></AudioStreamInfos>"
+        );
+        let (mut disc, udf) = jar_dir_disc(&[("streamproperties.xml", sp.as_bytes())], false);
+        let (labels, _) = extract(&mut disc, &udf);
+        assert!(!labels.is_empty());
+        for l in &labels {
+            assert!(!l.variant.chars().any(char::is_control), "{:?}", l.variant);
+            assert!(l.variant.len() <= 256, "{} bytes", l.variant.len());
+        }
+    }
+}
