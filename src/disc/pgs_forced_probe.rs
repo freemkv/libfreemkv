@@ -225,6 +225,10 @@ impl CachedEvidence {
     }
 }
 
+// Extents times PGS tracks one scan may plan for. A full disc of authored playlists stays
+// below it; past it a title keeps its labels.
+const MAX_PROBE_PAIRS: usize = if cfg!(test) { 1 << 16 } else { 1 << 24 };
+
 // Memoises probe results across titles, keyed PER PHYSICAL EXTENT and per PGS track —
 // `(start_lba, sector_count, pid)`, so playlists sharing clips without sharing extent LISTS
 // still de-dupe. Derefs to those results; the extents that failed to read are kept beside them.
@@ -238,6 +242,9 @@ pub(crate) struct ForcedProbeCache {
     // Sectors read for titles that mostly sample those again.
     repeated: u32,
     warned: bool,
+    // Extents times tracks planned so far.
+    pairs: usize,
+    pairs_warned: bool,
 }
 
 // Sectors one scan may spend probing titles made mostly of sectors it has already sampled
@@ -479,6 +486,19 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
     if pg_pids.is_empty() {
         return;
     }
+    // Planning costs extents times tracks, both the disc's claim, before any read budget.
+    let pairs = title.extents.len().saturating_mul(pg_pids.len());
+    if cache.pairs.saturating_add(pairs) > MAX_PROBE_PAIRS {
+        if !std::mem::replace(&mut cache.pairs_warned, true) {
+            tracing::warn!(
+                target: "freemkv::scan",
+                title = title.playlist_id,
+                "too many clips and subtitle tracks to probe; such titles keep their labels"
+            );
+        }
+        return;
+    }
+    cache.pairs += pairs;
 
     // The vendor-label flag each track arrived with. Read-only here: it decides
     // whether there is anything for content evidence to CORRECT, and hence
