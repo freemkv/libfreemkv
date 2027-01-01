@@ -442,14 +442,17 @@ impl Mpeg2Parser {
             // A flag on the I itself is also how a clip join looks: not counted as loss.
             let before = self.gap;
             self.gap |= bp.frame.discontinuity;
+            // A second field shares its first field's fate, except the I field the gate resumes on.
+            let mut own = !bp.second_field;
             if bp.frame.keyframe {
                 // The second field of an I/I pair is the same resume point.
                 self.after_gap = before || (bp.second_field && self.after_gap);
                 if std::mem::take(&mut self.gap) {
                     self.refs = 0;
+                    own = true;
                 }
             }
-            if bp.second_field {
+            if !own {
                 keep.push(self.last_kept);
                 continue;
             }
