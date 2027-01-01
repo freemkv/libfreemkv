@@ -11,7 +11,7 @@
 use std::fs::File;
 use std::os::unix::io::AsRawFd;
 
-pub(crate) fn hint_sequential(file: &File, _len_bytes: u64) {
+pub(crate) fn hint_sequential(file: &File) {
     // Best-effort: return value ignored. A fadvise failure has no
     // user-observable consequence.
     // SAFETY: a valid borrowed fd; an advisory call.

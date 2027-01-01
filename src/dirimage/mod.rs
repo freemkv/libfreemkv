@@ -209,7 +209,7 @@ impl DirImage {
                 path: self.files[file].disc_path.clone(),
             });
         }
-        hint_sequential(&f, md.len());
+        hint_sequential(&f);
         if self.open.len() >= HANDLE_CACHE {
             self.open.pop();
         }

@@ -4,7 +4,7 @@
 
 use std::fs::File;
 
-pub(crate) fn hint_sequential(_file: &File, _len_bytes: u64) {}
+pub(crate) fn hint_sequential(_file: &File) {}
 
 pub(crate) fn drop_window(_file: &File, _start: u64, _len: u64) {}
 

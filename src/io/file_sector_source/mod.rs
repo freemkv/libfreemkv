@@ -119,7 +119,7 @@ impl FileSectorSource {
         // Best-effort sequential hint. Ignored on platforms without
         // an equivalent primitive (or where the API exists but the
         // FS doesn't honour it).
-        platform::hint_sequential(&file, len);
+        platform::hint_sequential(&file);
 
         Ok(Self {
             file,
