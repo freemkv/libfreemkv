@@ -64,8 +64,8 @@ thread_local! {
 /// reorder.rs's `MAX_GOP_BYTES`/`MAX_GOP_FRAMES`. Even a caller that never
 /// drains (a misbehaving or crafted-input codec) cannot grow this buffer
 /// without bound: a push past the cap drops the OLDEST bytes to make room,
-/// through `drain`, so attribution of the surviving bytes stays correct. Real callers cap their own access units far below this (DTS at 64
-/// KiB), so this only ever fires on pathological input. Bounding the bytes also
+/// through `drain`, so attribution of the surviving bytes stays correct. Real
+/// callers cap their own access units far below this (DTS at 64 KiB), so this only ever fires on pathological input. Bounding the bytes also
 /// bounds the mark count, since every mark is anchored to at least one byte.
 pub(super) const MAX_BUFFERED_BYTES: usize = 16 * 1024 * 1024;
 

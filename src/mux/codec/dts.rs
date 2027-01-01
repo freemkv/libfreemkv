@@ -706,13 +706,13 @@ impl CodecParser for DtsParser {
                 }
             };
 
-            // When the extension boundary is GARBAGE (`ext_clean == false`), emit
-            // the clean core ALONE (lossy) and drain past it to the next core; an
-            // unsizeable-but-recognized extension is kept in full (lossless).
             if !forced && !ext_clean && self.is_short_core(core_size, au_end) {
                 self.drop_false_core(au_end);
                 continue;
             }
+            // When the extension boundary is GARBAGE (`ext_clean == false`), emit
+            // the clean core ALONE (lossy) and drain past it to the next core; an
+            // unsizeable-but-recognized extension is kept in full (lossless).
             let ext_clean = ext_clean && !self.is_damaged_core_at(core_size, au_end);
             let emit_end = if ext_clean { au_end } else { core_size };
             self.emit_front(core_size, emit_end, au_end, &mut frames);
