@@ -81,6 +81,18 @@
 - MP4 input no longer cuts tracks made of very small samples, and crafted files cannot cause very slow opens or endless output. A read error is reported as one, not as an invalid file.
 - A failed finish of an MP4 or `demux://` output is no longer reported as success when retried.
 - WebVTT chapter files contain no control characters.
+- **One damaged video timestamp no longer shifts the rest of the title by minutes.**
+- **Clip joins:** pictures at a join without playlist timing no longer interleave with the previous clip's last pictures. On Blu-ray, pictures just before a contiguous join are kept, one damaged timestamp no longer silences a track, and a picture whose reference was trimmed is dropped. A clip shown again later in a playlist no longer disables exact placement; the second showing leaves a gap as long as the clip.
+- **An encrypted HD DVD title muxed without keys from an image or reader is refused (E7022)** instead of written as ciphertext.
+- **`stdio://`: a failed or stopped rip is reported by the receiver as cut short**, not as a complete title, and so is a sink dropped without `finish()`. The input keeps the title's name, duration and chapters and stops when asked. An empty input is an error, also for `json://` and `chapters://`, which wrote a file describing an empty title. The output writes in large blocks.
+- **`mpg://` and `mp4://` no longer empty an existing file when they refuse a title**, and log each track they cannot carry.
+- A 16-bit LPCM track that starts late is written correctly instead of as noise; one whose layout differs from its header is left out and reported.
+- A drive session's out-of-range title is E6005 (was E9011), and a title index other than the first on a container is logged.
+- `MuxOptions::default()` works for `Source::from_image` and `Source::from_reader`.
+- `json://` and `chapters://` exports no longer fail on a read error while checking TrueHD labels.
+- The last `BytesWritten` event equals the final byte count.
+- A disc with no name keeps the playlist name as its title, and `mp4://` with no path is reported as a missing path.
+- A long forward jump in video timestamps, and streams of an `mpg://` file that start too late to be found, are logged.
 
 ## [1.8.15] — 2026-12-30
 
