@@ -70,7 +70,12 @@ pub(crate) fn parse(d: &[u8]) -> Option<Index> {
     o = o.checked_add(OBJ_LEN)?;
     let num_titles = be_u16(d, o)? as usize;
     o = o.checked_add(2)?;
-    if num_titles == 0 || num_titles > MAX_TITLES {
+    if num_titles > MAX_TITLES {
+        return None;
+    }
+    // No titles is an index only with a First Play or Top Menu object (libbluray index_parse.c).
+    let none = PlaybackObj::Hdmv { id_ref: 0xFFFF };
+    if num_titles == 0 && first_play == none && top_menu == none {
         return None;
     }
     let span = num_titles.checked_mul(OBJ_LEN)?;
