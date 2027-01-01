@@ -24,4 +24,4 @@ live-mkv refused = E6000
 live-mkv out o.mkv = 514 bytes sha256:ece410917d4286207fd5fb24ce996c74
 live-mkv-raw refused = E6000
 live-mkv-skip outcome = completed=true opened=true bytes=17910 errors=7 lost=6144 streams=3 undelivered=[]
-live-mkv-skip out o.mkv = 19736 bytes sha256:d80d65dc974a467c218379b980eedf5c
+live-mkv-skip out o.mkv = 19736 bytes sha256:5b85565a05487438e64ffabf52926408
