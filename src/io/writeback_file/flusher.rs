@@ -183,15 +183,16 @@ impl Flusher {
                 st.error.get_or_insert(Latched::SyncTimeout);
                 continue;
             }
+            // A Stop already pending ends the wait without a slice.
+            if let Some(h) = abort {
+                h.check().map_err(io::Error::from)?;
+            }
             st = self
                 .shared
                 .cv
                 .wait_timeout(st, WAIT_SLICE)
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
-            if let Some(h) = abort {
-                h.check().map_err(io::Error::from)?;
-            }
             drop(st);
             let stopping = stop.is_some_and(Halt::is_cancelled);
             if sampler.tick(&*self.ops).is_some() && !stopping {

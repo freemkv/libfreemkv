@@ -176,14 +176,6 @@ pub(crate) fn codec_label(codec: Codec) -> &'static str {
 // The mux's flush counters and Stop.
 type Share = (crate::io::FlushProgress, crate::halt::Halt);
 
-// The storage stopped answering: any further call on it can hang for good.
-fn gave_up(e: &io::Error) -> bool {
-    matches!(
-        crate::error::error_code(e),
-        Some(crate::error::E_SYNC_TIMEOUT | crate::error::E_SYNC_WORKER_LOST)
-    )
-}
-
 // A sidecar text file, settled like the tracks. Its byte counters are its own.
 fn write_text(path: &Path, text: &str, share: Option<&Share>) -> io::Result<()> {
     if share.is_some_and(|(p, _)| p.gave_up()) {
@@ -1049,31 +1041,45 @@ struct TrackOut {
 }
 
 impl TrackOut {
-    // End the file: the codec writer's tail, then its times from `zero_ns`. `stopped`: the bytes
-    // go to the OS only, as `flush` waits for the drive and a Stop does not end that wait.
-    fn settle(&mut self, zero_ns: i64, stopped: bool) -> io::Result<()> {
+    // The storage stopped answering: any further call on it can hang for good.
+    fn gave_up(&self) -> bool {
+        self.w.get_ref().flush_progress().gave_up()
+    }
+
+    // End the file: the codec writer's tail, then its times from `zero_ns`, then its flush.
+    // After a Stop the bytes go to the OS and the flush is not waited for (`Halted`).
+    fn settle(&mut self, zero_ns: i64) -> io::Result<()> {
+        self.w.get_mut().finish_writes();
         self.writer.set_zero(zero_ns);
         // A failed tail or sidecar does not cost the track file its times.
         let tail = self.writer.finish(&mut self.w);
-        if tail.as_ref().is_err_and(gave_up) {
-            return tail;
+        if self.gave_up() {
+            return tail.and(Err(crate::error::Error::SyncTimeout.into()));
         }
-        let rest = self.settle_times(zero_ns, stopped);
-        if let (Err(_), Err(later)) = (&tail, &rest) {
+        let rest = self.settle_times(zero_ns);
+        if let (Err(_), Err(later)) = (&tail, &rest)
+            && !crate::error::is_halt(later)
+        {
             tracing::warn!(target: "mux", error = %later, "demux sink: a track file failed again while it was finished");
         }
         tail.and(rest)
     }
 
     // The file's times from `zero_ns`, and its flush.
-    fn settle_times(&mut self, zero_ns: i64, stopped: bool) -> io::Result<()> {
+    fn settle_times(&mut self, zero_ns: i64) -> io::Result<()> {
         // A seek writes the buffer out, so `rebase` reads the whole file.
         self.w.stream_position()?;
         self.writer.rebase(&self.path, &mut self.w, zero_ns)?;
-        if stopped {
-            self.w.stream_position().map(drop)
+        self.w.stream_position()?;
+        let w = self.w.get_mut();
+        if w.stopped() {
+            return Err(crate::error::Error::Halted.into());
+        }
+        // A committed close is not ended by a Stop; any other flush is.
+        if w.flush_progress().is_closing() {
+            w.flush()
         } else {
-            self.w.flush()
+            w.flush_stoppable()
         }
     }
 }
@@ -1262,6 +1268,12 @@ impl DemuxSink {
         })
     }
 
+    // The storage stopped answering: any further call on it can hang for good.
+    fn gave_up(&self) -> bool {
+        self.share.as_ref().is_some_and(|(p, _)| p.gave_up())
+            || self.tracks.iter().flatten().any(TrackOut::gave_up)
+    }
+
     /// Filename stem (without extension) for a track.
     fn stem_for(opts: &DemuxOptions, idx: usize, pid: u16, lang: &str, codec: Codec) -> String {
         match opts.naming {
@@ -1403,15 +1415,15 @@ impl DemuxSink {
         let mut failed: Option<io::Error> = None;
         let mut done = 0u64;
         for t in self.tracks.iter_mut().flatten() {
-            if let Err(e) = t.settle(zero, stopped.is_some()) {
+            if t.gave_up() {
+                break;
+            }
+            if let Err(e) = t.settle(zero) {
                 if crate::error::is_halt(&e) {
                     stopped.get_or_insert(e);
                     continue;
                 }
                 tracing::warn!(target: "mux", error = %e, "demux sink: a track file could not be finished");
-                if gave_up(&e) {
-                    return Err(failed.or(stopped).unwrap_or(e));
-                }
                 if stopped.is_none() {
                     failed.get_or_insert(e);
                 }
@@ -1427,6 +1439,11 @@ impl DemuxSink {
                 f.note_total(done);
                 f.durable_at_least(done);
             }
+        }
+        if self.gave_up() {
+            return Err(failed
+                .or(stopped)
+                .unwrap_or_else(|| crate::error::Error::SyncTimeout.into()));
         }
         let delays = self.apply_delays();
         let chapters = self.write_chapters();
@@ -1477,6 +1494,17 @@ impl DemuxSink {
             ogm = write("txt", chapters_ogm(&self.title.chapters));
         }
         xml.and(ogm)
+    }
+}
+
+impl Drop for DemuxSink {
+    // Closing may hang after a give-up or a Stop: all files close on one thread, in one wait.
+    fn drop(&mut self) {
+        let stop = self.share.as_ref().is_some_and(|(_, h)| h.is_cancelled());
+        if stop || self.gave_up() {
+            let tracks = std::mem::take(&mut self.tracks);
+            crate::io::bounded::close_aside(move || drop(tracks));
+        }
     }
 }
 
@@ -1544,6 +1572,8 @@ impl PesSink for DemuxSink {
             // a seam plan that dropped every *persisted* frame → zero-byte exit 0.
             self.frames_mapped = self.frames_mapped.saturating_add(1);
             t.first_pts_ns.get_or_insert(pts);
+            // A Stop ends the wait for room, not the write: every track is still settled.
+            t.w.get_mut().finish_writes();
             t.writer.write_frame(&mut t.w, frame, pts)?;
         }
         Ok(())

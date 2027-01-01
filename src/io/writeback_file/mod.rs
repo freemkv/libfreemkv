@@ -77,6 +77,8 @@ pub struct WritebackFile {
     ops: Arc<dyn FlushOps>,
     timing: FlushTiming,
     halt: Option<Halt>,
+    /// The owner is ending the file: see [`finish_writes`](Self::finish_writes).
+    finishing: bool,
     /// A size hint reserved extents past EOF, and not on a network folder; released at
     /// `sync_all` or drop.
     hinted: bool,
@@ -148,6 +150,7 @@ impl WritebackFile {
             ops,
             timing,
             halt: None,
+            finishing: false,
             hinted: false,
             sync_failed: false,
             release: platform::release,
@@ -161,6 +164,16 @@ impl WritebackFile {
     /// when done or when the storage stalls.
     pub fn set_halt(&mut self, halt: Halt) {
         self.halt = Some(halt);
+    }
+
+    /// The owner is ending the file: a Stop ends a write's wait for room, not the write.
+    pub(crate) fn finish_writes(&mut self) {
+        self.finishing = true;
+    }
+
+    /// A Stop is pending and the output's close is not committed.
+    pub(crate) fn stopped(&self) -> bool {
+        self.halt.as_ref().is_some_and(Halt::is_cancelled) && !self.flush.is_closing()
     }
 
     /// Share `flush`'s counters (§2.10 item 3): give it the pipeline consumer's
@@ -227,6 +240,9 @@ impl WritebackFile {
     // Before a write: a latched error, then the flusher's backpressure (halt-aware).
     fn before_write(&mut self) -> io::Result<()> {
         self.check_writeback()?;
+        if self.flush.refuses_writes() {
+            return Err(crate::error::Error::SyncTimeout.into());
+        }
         self.ensure_flusher();
         let abort = self.halt.as_ref().filter(|_| !self.flush.is_closing());
         let r = match &self.flusher {
@@ -234,7 +250,16 @@ impl WritebackFile {
             None => Ok(()),
         };
         self.note_gave_up(&r);
-        r
+        match r {
+            Err(e) if crate::error::is_halt(&e) => {
+                if self.finishing {
+                    return Ok(());
+                }
+                self.flush.note_write_stopped();
+                Err(e)
+            }
+            r => r,
+        }
     }
 
     // Remember, for every file of the output, a wait that the storage did not answer.
@@ -298,6 +323,7 @@ impl WritebackFile {
     fn trims_now(&self) -> bool {
         self.flusher.as_ref().is_none_or(Flusher::idle)
             && !self.sync_failed
+            && !self.flush.gave_up()
             && self.pipeline.trims_cheaply()
             && self.check_writeback().is_ok()
     }
@@ -508,10 +534,13 @@ impl Drop for WritebackFile {
     fn drop(&mut self) {
         // Finalize the tail (idempotent), else it stays in cache; no `sync_all`, which would
         // swallow its errors. Wait briefly if the storage may not answer.
-        if self.close_may_hang() {
-            self.pipeline.hurry();
+        // Storage that was given up is not asked for anything more.
+        if !self.flush.gave_up() {
+            if self.close_may_hang() {
+                self.pipeline.hurry();
+            }
+            self.pipeline.finalize();
         }
-        self.pipeline.finalize();
         // A wait of this file timed out, now or in a write: the close could hang the same way.
         if self.pipeline.degraded() {
             self.flush.note_slow();
@@ -524,6 +553,7 @@ impl Drop for WritebackFile {
             && self.hinted
             && !self.trims_now()
             && !self.sync_failed
+            && !self.flush.gave_up()
             && self.check_writeback().is_ok();
         // Muxers close via `flush` + drop, never `sync_all`: release the reservation here too.
         if let Err(e) = self.release_reservation() {
