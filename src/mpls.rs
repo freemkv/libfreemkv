@@ -163,6 +163,8 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
     let mut dropped = false;
     // Where each listed play item is in `play_items`; `None` for a dropped one.
     let mut kept: Vec<Option<u16>> = Vec::new();
+    // PIDs some play item lists as being in a sub-path clip.
+    let mut subclip = std::collections::BTreeSet::new();
 
     for item_idx in 0..num_play_items {
         // A truncated item ends the list; the items parsed so far are kept.
@@ -213,7 +215,8 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
         // stream-less STN table ending exactly at the item boundary is still read.
         if item.len() >= stn_offset + 16 && !stn_full {
             let dur = out_time.saturating_sub(in_time);
-            let mut parsed = parse_stn_table(item, stn_offset);
+            let (mut parsed, whole) = parse_stn_table(item, stn_offset, &mut subclip);
+            dropped |= !whole;
             stn_entries += parsed.len();
             let listed = parsed.len();
             parsed.retain(|e| e.pid <= MAX_STREAM_PID);
@@ -230,6 +233,17 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
             } else if !parsed.is_empty() {
                 item_stns.push((pi_index, dur, parsed));
             }
+        }
+
+        // 32 bytes hold no STN table; more must hold its whole header.
+        if item.len() > 32 && item.len() < stn_offset + 16 {
+            tracing::warn!(
+                target: "freemkv::mpls",
+                item_idx,
+                item_length,
+                "play item ends inside its stream table; its streams are dropped"
+            );
+            dropped = true;
         }
 
         kept.push(Some(play_items.len() as u16));
@@ -251,6 +265,14 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
         );
     }
     let (streams, stream_items, primary_play_item) = merge_play_item_stns(item_stns);
+    let listed = streams.iter().filter(|e| subclip.contains(&e.pid)).count();
+    if listed > 0 {
+        tracing::warn!(
+            target: "freemkv::mpls",
+            streams = listed,
+            "streams of a sub-path clip are listed, but that clip is not read: such a track may stay empty"
+        );
+    }
 
     if truncated {
         if play_items.is_empty() {
@@ -278,6 +300,12 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
         let mut mpos = 6;
         for _ in 0..num_marks {
             if mpos + 14 > ms.len() {
+                tracing::warn!(
+                    target: "freemkv::mpls",
+                    kept = marks.len(),
+                    declared = num_marks,
+                    "chapter mark table is cut short; the later marks are dropped"
+                );
                 break;
             }
             // PlayListMark entry: reserved(1) + mark_type(1) +
@@ -303,6 +331,12 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
             });
             mpos += 14;
         }
+    } else if mark_start > 0 {
+        tracing::warn!(
+            target: "freemkv::mpls",
+            mark_start,
+            "chapter mark table lies outside the playlist file; it has no chapters"
+        );
     }
 
     Ok(Playlist {
@@ -326,8 +360,12 @@ fn stn_entry_unreadable(kind: &str) {
     );
 }
 
-// Parse one PlayItem's STN table starting at `stn_offset`.
-fn parse_stn_table(item: &[u8], stn_offset: usize) -> Vec<StreamEntry> {
+// Parse one PlayItem's STN table starting at `stn_offset`; `false` when an entry cannot be read.
+fn parse_stn_table(
+    item: &[u8],
+    stn_offset: usize,
+    subclip: &mut std::collections::BTreeSet<u16>,
+) -> (Vec<StreamEntry>, bool) {
     let mut streams = Vec::new();
     // STN header: length(2) + reserved(2) + counts(8) + reserved(4) = 16 bytes
     let n_video = item[stn_offset + 4] as usize;
@@ -343,20 +381,22 @@ fn parse_stn_table(item: &[u8], stn_offset: usize) -> Vec<StreamEntry> {
 
     for _ in 0..n_video {
         if let Some((entry, next)) = parse_stream_entry(item, spos, STREAM_CATEGORY_VIDEO) {
+            note_subclip(item, spos, entry.pid, subclip);
             streams.push(entry);
             spos = next;
         } else {
             stn_entry_unreadable("primary video");
-            return streams;
+            return (streams, false);
         }
     }
     for _ in 0..n_audio {
         if let Some((entry, next)) = parse_stream_entry(item, spos, STREAM_CATEGORY_AUDIO) {
+            note_subclip(item, spos, entry.pid, subclip);
             streams.push(entry);
             spos = next;
         } else {
             stn_entry_unreadable("primary audio");
-            return streams;
+            return (streams, false);
         }
     }
     // PG/TextST then PiP PG in one loop, before IG, no ref block.
@@ -364,11 +404,12 @@ fn parse_stn_table(item: &[u8], stn_offset: usize) -> Vec<StreamEntry> {
         if let Some((mut entry, next)) = parse_stream_entry(item, spos, STREAM_CATEGORY_PG_SUBTITLE)
         {
             entry.secondary = i >= n_pg;
+            note_subclip(item, spos, entry.pid, subclip);
             streams.push(entry);
             spos = next;
         } else {
             stn_entry_unreadable("PG subtitle");
-            return streams;
+            return (streams, false);
         }
     }
     for _ in 0..n_ig {
@@ -376,13 +417,14 @@ fn parse_stn_table(item: &[u8], stn_offset: usize) -> Vec<StreamEntry> {
             spos = next;
         } else {
             stn_entry_unreadable("IG");
-            return streams;
+            return (streams, false);
         }
     }
     for _ in 0..n_sec_audio {
         if let Some((mut entry, next)) = parse_stream_entry(item, spos, STREAM_CATEGORY_AUDIO) {
             entry.stream_type = STREAM_CATEGORY_SECONDARY_AUDIO;
             entry.secondary = true;
+            note_subclip(item, spos, entry.pid, subclip);
             streams.push(entry);
             if next < item.len() {
                 let n_refs = item[next] as usize;
@@ -392,13 +434,14 @@ fn parse_stn_table(item: &[u8], stn_offset: usize) -> Vec<StreamEntry> {
             }
         } else {
             stn_entry_unreadable("secondary audio");
-            return streams;
+            return (streams, false);
         }
     }
     for _ in 0..n_sec_video {
         if let Some((mut entry, next)) = parse_stream_entry(item, spos, STREAM_CATEGORY_VIDEO) {
             entry.stream_type = STREAM_CATEGORY_SECONDARY_VIDEO;
             entry.secondary = true;
+            note_subclip(item, spos, entry.pid, subclip);
             streams.push(entry);
             if next < item.len() {
                 let n_arefs = item[next] as usize;
@@ -414,21 +457,29 @@ fn parse_stn_table(item: &[u8], stn_offset: usize) -> Vec<StreamEntry> {
             }
         } else {
             stn_entry_unreadable("secondary video");
-            return streams;
+            return (streams, false);
         }
     }
     for _ in 0..n_dv {
         if let Some((mut entry, next)) = parse_stream_entry(item, spos, STREAM_CATEGORY_VIDEO) {
             entry.stream_type = STREAM_CATEGORY_DV_EL;
             entry.secondary = true;
+            note_subclip(item, spos, entry.pid, subclip);
             streams.push(entry);
             spos = next;
         } else {
             stn_entry_unreadable("Dolby Vision enhancement layer");
-            return streams;
+            return (streams, false);
         }
     }
-    streams
+    (streams, true)
+}
+
+// Records the PID of an entry, starting at `pos`, whose stream is in a sub-path clip.
+fn note_subclip(item: &[u8], pos: usize, pid: u16, subclip: &mut std::collections::BTreeSet<u16>) {
+    if item[pos + 1] == STREAM_ENTRY_SUBPATH_SUBCLIP {
+        subclip.insert(pid);
+    }
 }
 
 fn is_usable_feature_entry(e: &StreamEntry) -> bool {
@@ -513,6 +564,7 @@ impl Playlist {
 
     /// Clip ID of the play item whose STN table supplied `streams[index]`: the clip that
     /// carries that PID. A PID names a stream only within one clip.
+    /// A stream of a sub-path clip (entry type 2) is reported under its play item's clip.
     pub fn stream_clip_id(&self, index: usize) -> Option<&str> {
         self.stream_items
             .get(index)
