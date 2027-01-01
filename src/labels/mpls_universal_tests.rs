@@ -53,6 +53,7 @@ fn playlist_on(clip_id: &str, streams: Vec<StreamEntry>) -> Playlist {
         streams,
         primary_play_item: 0,
         stream_items: Vec::new(),
+        primary_len: 0,
         marks: Vec::new(),
         playback_type: Some(1),
         truncated: false,

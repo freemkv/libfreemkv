@@ -1455,6 +1455,7 @@ fn duration_ticks_sums_and_saturates_inverted_items() {
         streams: vec![],
         primary_play_item: 0,
         stream_items: vec![],
+        primary_len: 0,
         marks: vec![],
         playback_type: Some(1),
         truncated: false,

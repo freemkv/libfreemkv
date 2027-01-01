@@ -32,6 +32,9 @@ pub(crate) struct Playlist {
     pub primary_play_item: usize,
     /// Index in `play_items` whose STN table supplied each entry of `streams`.
     pub stream_items: Vec<usize>,
+    /// Leading entries of `streams` that stand in the primary play item's own table; the rest
+    /// were added from other items.
+    pub primary_len: usize,
     /// Playlist marks (chapter points, etc.)
     pub marks: Vec<PlaylistMark>,
     /// AppInfoPlayList PlayList_playback_type (byte 45): 1 sequential, 2 random,
@@ -321,7 +324,7 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
             "stream entries that name no PID (unknown type, too short, or PID 0) are not used"
         );
     }
-    let (streams, stream_items, primary_play_item) = merge_play_item_stns(item_stns);
+    let (streams, stream_items, primary_play_item, primary_len) = merge_play_item_stns(item_stns);
     let listed = streams.iter().filter(|e| subclip.contains(&e.pid)).count();
     if listed > 0 {
         tracing::warn!(
@@ -402,6 +405,7 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
         streams,
         primary_play_item,
         stream_items,
+        primary_len,
         marks,
         playback_type,
         truncated: truncated || dropped,
@@ -532,13 +536,13 @@ fn is_usable_feature_entry(e: &StreamEntry) -> bool {
 
 // Primary STN comes from the longest PlayItem with usable streams, unioned by PID
 // with other PlayItems (never adding a second primary video or duplicate PIDs). Returns the
-// streams, the play item each came from, and the primary play item.
+// streams, the play item each came from, the primary play item and its own table's length.
 fn merge_play_item_stns(
     mut item_stns: Vec<(usize, u32, Vec<StreamEntry>)>,
-) -> (Vec<StreamEntry>, Vec<usize>, usize) {
+) -> (Vec<StreamEntry>, Vec<usize>, usize, usize) {
     use std::collections::hash_map::{Entry, HashMap};
     if item_stns.is_empty() {
-        return (Vec::new(), Vec::new(), 0);
+        return (Vec::new(), Vec::new(), 0, 0);
     }
     let best_idx = item_stns
         .iter()
@@ -551,6 +555,7 @@ fn merge_play_item_stns(
     let primary_play_item = item_stns[best_idx].0;
     let mut out = std::mem::take(&mut item_stns[best_idx].2);
     let mut items = vec![primary_play_item; out.len()];
+    let primary_len = out.len();
     // First position of each PID: the tables are disc-controlled, so no scan of `out` per entry.
     let mut at: HashMap<u16, usize> = HashMap::with_capacity(out.len());
     for (pos, e) in out.iter().enumerate() {
@@ -592,7 +597,7 @@ fn merge_play_item_stns(
             has_video |= is_video;
         }
     }
-    (out, items, primary_play_item)
+    (out, items, primary_play_item, primary_len)
 }
 
 impl Playlist {

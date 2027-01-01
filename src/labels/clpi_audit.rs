@@ -192,9 +192,11 @@ fn audit_within(reader: &mut dyn SectorSource, udf: &UdfFs, cap: usize) -> ClpiV
             if let Some(clip_id) = primary.filter(|_| primary_listed) {
                 covered.insert(clip_id.to_string());
             }
-            // The primary item's picture-in-picture subtitle gives way to a later item's stream.
+            // A stream another item put in the primary table's own place: that table's
+            // picture-in-picture subtitle gave way to it. One added after the table says nothing
+            // about the primary clip.
             if let Some(clip) = primary {
-                for (i, s) in pl.streams.iter().enumerate() {
+                for (i, s) in pl.streams.iter().enumerate().take(pl.primary_len) {
                     if s.pid != 0
                         && s.coding_type == crate::consts::coding_type::PG
                         && pl.stream_clip_id(i) != Some(clip)
