@@ -174,7 +174,7 @@ struct Damage {
     tail: Option<u32>,
 }
 
-// Sectors per CSS crack-scan read (the mpg:// batch).
+// Sectors per CSS crack-scan read.
 const CRACK_BATCH: u16 = 8192;
 
 // The blanked-unit count, shared with the stream that reports it as loss; logged once when

@@ -133,9 +133,18 @@ impl DroppedPs {
         }
     }
 
-    /// The per-id drop counts, once at end of stream.
-    pub(crate) fn report(&self) {
+    /// The per-id drop counts, once at end of stream; `warn` when the title's streams
+    /// were chosen from a head scan, so a dropped one is content left out.
+    pub(crate) fn report(&self, warn: bool) {
         for ((stream_id, sub_stream_id), n) in &self.seen {
+            if warn {
+                tracing::warn!(
+                    target: "mux",
+                    packets = n,
+                    "left out: PS stream_id={stream_id:#04x} sub_stream_id={sub_stream_id:?} is not a selected track of the title",
+                );
+                continue;
+            }
             tracing::debug!(
                 target: "mux",
                 "dropped PS stream_id={stream_id:#04x} sub_stream_id={sub_stream_id:?} packets={n}",

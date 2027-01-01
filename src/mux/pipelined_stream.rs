@@ -328,6 +328,23 @@ impl PipelinedPesStream {
                 self.dropped_ps.drop_packet(&ps, Some(pid));
                 continue;
             };
+            if self.skip_parse {
+                // Profiling escape hatch — bypass codec parser.
+                self.pending_frames.push_back(PesFrame {
+                    discard_padding_ns: 0,
+                    coding: None,
+                    source: None,
+                    track,
+                    pts: ps
+                        .pts
+                        .map(|p| super::codec::pts_to_ns(p as i64))
+                        .unwrap_or(0),
+                    keyframe: false,
+                    data: ps.data,
+                    duration_ns: None,
+                });
+                continue;
+            }
             // Carry the PS demuxer's byte-exact source stamp through to the codec parser
             // as the TS path does — provenance must survive the PsPacket → PesPacket seam
             // so the frame's `source` reaches the mux/index (FVI `src`), never rebuilt.
@@ -412,7 +429,7 @@ impl PipelinedPesStream {
                         tracing::info!(target: "mux", vobus = n, "left out VOBUs interleaved from another program");
                     }
                     super::ps::warn_undeclared_extensions(&self.mpeg_extension_packets);
-                    self.dropped_ps.report();
+                    self.dropped_ps.report(self.video_stream_id.is_some());
                     // Drain any AU a parser buffered past the last PES (DTS-HD tail, MPEG-2
                     // final GOP), routing through the SAME B1 gate — flush frames carry their
                     // own `discontinuity`, so a trailing dangling-ref frame must not bypass it.

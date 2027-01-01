@@ -59,8 +59,10 @@ pub struct MuxOptions {
     ///
     /// Applies to every [`Source`].
     pub selection: crate::StreamSelection,
-    /// 0-based index of the title to mux in the source's layout (a container source has
-    /// one title, 0). Out of range is [`Error::MuxTrackRange`].
+    /// 0-based index of the title to mux in the source's layout; [`Source::from_image`]
+    /// and [`Source::from_reader`] carry their own title and ignore it. Out of range on a
+    /// disc or image is [`Error::DiscTitleRange`]. A container or stream has one title,
+    /// which is opened whatever the index, with a warning.
     pub title_index: usize,
     /// Optional ISO 639 language code (`"deu"`, `"de"`, `"ger"`, etc.) to mark as the
     /// default output audio track (`FlagDefault=1` in MKV). `None`, or a language no track
@@ -270,9 +272,9 @@ fn title_of(
     disc: &crate::disc::Disc,
     idx: usize,
 ) -> std::io::Result<(DiscTitle, crate::disc::ContentFormat)> {
-    let title = disc.titles.get(idx).cloned().ok_or(Error::MuxTrackRange {
-        track: idx,
-        tracks: disc.titles.len(),
+    let title = disc.titles.get(idx).cloned().ok_or(Error::DiscTitleRange {
+        index: idx,
+        count: disc.titles.len(),
     })?;
     Ok((title, disc.content_format))
 }

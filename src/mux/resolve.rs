@@ -340,8 +340,9 @@ pub fn disc_root_of(file: &Path) -> Option<PathBuf> {
 /// Options for opening an input stream.
 #[derive(Clone, Default)]
 pub struct InputOptions {
-    /// 0-based title index to open; `None` selects title 0. An
-    /// out-of-range index yields [`crate::error::Error::DiscTitleRange`].
+    /// 0-based title index to open; `None` selects title 0. Out of range on a disc or image
+    /// is [`crate::error::Error::DiscTitleRange`]. A container or stream has one title,
+    /// which is opened whatever the index, with a warning.
     pub title_index: Option<usize>,
     /// Skip decryption — return raw encrypted bytes.
     pub raw: bool,
@@ -401,6 +402,10 @@ pub(crate) fn open_stream_url(
     opts: &InputOptions,
     ctx: &crate::ctx::Ctx,
 ) -> io::Result<Box<dyn crate::pes::PesSource>> {
+    // A container or stream holds one title: it is opened whatever the index says.
+    if let Some(index @ 1..) = opts.title_index {
+        tracing::warn!(target: "mux", index, "this input has one title; opening it instead of the one asked for");
+    }
     let source = open_container(url, opts, ctx)?;
     if matches!(parse_url(url), StreamUrl::Mpg { .. }) {
         // A program stream is demuxed here: its title was pruned before the demux.
@@ -455,6 +460,7 @@ fn open_container(
         // `mp4://` as a source: demux a progressive MP4 back into PES frames, so
         // `mp4://` flows to every sink (mkv://, audio://, json://, …).
         StreamUrl::Mp4 { ref path } => {
+            validate_file_path(path, "mp4")?;
             let name = path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -885,7 +891,6 @@ fn build_ps_pipeline(
     opts: &InputOptions,
     ctx: &crate::ctx::Ctx,
 ) -> io::Result<PipelinedPesStream> {
-    const PS_MUX_BATCH_SECTORS: u16 = 8192;
     const HEAD_SECTORS: u32 = 2048; // 4 MiB
     let open = |raw: bool| -> io::Result<_> {
         let file = crate::io::file_sector_source::FileSectorSource::open_padded(path)?;
@@ -906,19 +911,19 @@ fn build_ps_pipeline(
     let n = capacity.min(HEAD_SECTORS);
     // `--raw` still scans a descrambled head where a crack reaches one; the mux stays raw.
     let head = if opts.raw {
-        match read_head(&mut open(false)?, n, PS_MUX_BATCH_SECTORS) {
+        match read_head(&mut open(false)?, n, ISO_MUX_BATCH_SECTORS) {
             Err(e)
                 if matches!(
                     crate::error::error_code(&e),
                     Some(crate::error::E_CSS_KEY_MISSING | crate::error::E_NO_DISC_KEY)
                 ) =>
             {
-                read_head(&mut stage, n, PS_MUX_BATCH_SECTORS)?
+                read_head(&mut stage, n, ISO_MUX_BATCH_SECTORS)?
             }
             head => head?,
         }
     } else {
-        read_head(&mut stage, n, PS_MUX_BATCH_SECTORS)?
+        read_head(&mut stage, n, ISO_MUX_BATCH_SECTORS)?
     };
     let scan = super::mpg::scan::scan(&head)
         .ok_or_else(|| -> io::Error { crate::error::Error::NoStreams.into() })?;
@@ -943,7 +948,7 @@ fn build_ps_pipeline(
         extents: vec![extent],
         full_extents: vec![extent],
         policy: crate::sector::read_stage::ReadPolicy::Image {
-            batch: PS_MUX_BATCH_SECTORS,
+            batch: ISO_MUX_BATCH_SECTORS,
         },
         format: ContentFormat::MpegPs,
     };

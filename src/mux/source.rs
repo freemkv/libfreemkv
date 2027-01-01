@@ -54,7 +54,10 @@ impl ScannedTitle {
 
 // A disc's name: its meta title, else its volume id.
 fn disc_name(d: &Disc) -> String {
-    d.meta_title.clone().unwrap_or_else(|| d.volume_id.clone())
+    d.meta_title
+        .clone()
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| d.volume_id.clone())
 }
 
 /// An opened input: where PES frames come from, and the layout probed from it.
@@ -95,11 +98,13 @@ pub(crate) enum Origin<'a> {
 /// `probe`'s credentials and key sources for the handshake), an image or folder is scanned
 /// (`iso://`, `dir://`; a folder's AACS verdict is judged from its content). Container and
 /// stream inputs (`m2ts://`, `mkv://`, `mp4://`, `mpg://`, `network://`, `stdio://`) open
-/// when read. `ctx.halt` stops the bring-up and the scan.
+/// when read. `ctx.halt` stops the bring-up and the scan; when `probe.halt` is another
+/// token, that one stops the scan and `ctx.halt` is checked before and after it.
 pub fn open_source(url: &str, mut probe: ScanOptions, ctx: &Ctx) -> Result<Source<'static>> {
     if probe.halt.is_none() {
         probe.halt = Some(ctx.halt.clone());
     }
+    ctx.halt.check()?;
     let origin = match parse_url(url) {
         StreamUrl::Disc { device } => {
             let target = device.map_or(DeviceTarget::Autodetect, DeviceTarget::Path);
@@ -141,6 +146,7 @@ pub fn open_source(url: &str, mut probe: ScanOptions, ctx: &Ctx) -> Result<Sourc
             None => return Err(Error::StreamWriteOnly),
         },
     };
+    ctx.halt.check()?;
     Ok(Source { origin })
 }
 
@@ -274,9 +280,9 @@ impl<'a> Source<'a> {
             ),
             (_, None) => (String::new(), String::new()),
         };
-        // A pre-scanned title carries no index; it is reported as 0.
+        // A pre-scanned title or a container carries no index; it is reported as 0.
         let title = match &self.origin {
-            Origin::Prescanned { .. } | Origin::Live { .. } => 0,
+            Origin::Prescanned { .. } | Origin::Live { .. } | Origin::Stream { .. } => 0,
             _ => title,
         };
         SourceInfo {
@@ -292,13 +298,14 @@ impl<'a> Source<'a> {
     // an image's or folder's the meta title, else the playlist (a folder's volume id is its
     // directory name, and an image and its folder must name a title alike); a container's own.
     pub(crate) fn title_name(&self) -> Option<String> {
-        match &self.origin {
+        let name = match &self.origin {
             Origin::Prescanned { title, .. } | Origin::Live { title, .. } => {
                 title.disc_name.clone()
             }
             Origin::Image { disc, .. } => disc.meta_title.clone(),
             _ => self.layout().map(disc_name),
-        }
+        };
+        name.filter(|n| !n.trim().is_empty())
     }
 }
 
