@@ -60,7 +60,8 @@ pub struct DecryptingSectorSource<S: SectorSource> {
     detect: Option<Box<StageOptions>>,
     /// Loose BD-TS: a CPI-flagged unit that is clean TS is clear (its flag is stale).
     stale_cpi: bool,
-    /// A PS the crack left keyless: a scrambled pack read later is keyed, else refused (E7023).
+    /// A PS the crack left keyless: a scrambled pack is keyed, refused (E7023) when it is proven
+    /// ciphertext, else passed as it is. A loose file is refused without a key search.
     watch_css: bool,
     /// The title's extents, for a scan from a scrambled pack its clear sample did not reach.
     css_rest: Option<(Vec<crate::disc::Extent>, u16, crate::Halt)>,
@@ -291,7 +292,8 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
         self
     }
 
-    /// Watch a title whose crack sample was clear: a scrambled pack is keyed or refused.
+    /// Watch a title whose crack sample was clear: a scrambled pack is keyed, refused when it
+    /// is proven ciphertext, else passed as it is.
     pub(crate) fn watch_title_css(
         &mut self,
         extents: &[crate::disc::Extent],
@@ -743,8 +745,8 @@ fn read_head_at(inner: &mut impl SectorSource, lba: u32, cap: u32) -> Result<Vec
 
 impl<S: SectorSource> DecryptingSectorSource<S> {
     // The content-detected stage's per-read rules, before any key sees the bytes: a stale CPI
-    // flag on clear TS is cleared (KS-5: "00₂ if the data is not encrypted"), and a
-    // keyless PS keys or refuses a scrambled pack rather than pass ciphertext as clear.
+    // flag on clear TS is cleared (KS-5: "00₂ if the data is not encrypted"). In a keyless PS a
+    // scrambled pack is keyed, refused when proven ciphertext (a loose file: always), else passed.
     fn judge_detected(&mut self, lba: u32, buf: &mut [u8]) -> Result<()> {
         use crate::aacs::content::{ALIGNED_UNIT_LEN, aacs_unit_seed_encrypted};
         if self.stale_cpi {

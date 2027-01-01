@@ -83,7 +83,8 @@ pub struct DvdTitle {
     /// cannot be read. Only the first is read, so a title with more is missing the rest.
     pub pgcs: usize,
     /// The program each chapter starts at, one per entry of `chapter_times`. `None` without a part
-    /// table; empty when a chapter lies in another PGC or the parts name no programs in order.
+    /// table; empty when a chapter lies in another PGC, the parts name no programs in order,
+    /// their count differs from the title's chapter count, or the PGC is only a guess.
     pub ptt_programs: Option<Vec<u16>>,
     /// The PGC plays its cells in order and stops: sequential playback mode (PGC+0xA2),
     /// no next-PGC chain (PGC+0x9C), and commands that only pick its entry point or end
@@ -1461,6 +1462,7 @@ fn apply_parts(data: &[u8], pgc: usize, title: &mut DvdTitle, parts: &[(u16, u16
     // The program `chapter_times[0]` stands for.
     let mut first = 1;
     if start > 1
+        && parts.len() == usize::from(title.chapters)
         && let Some(cell) = program_first_cell(data, pgc, start)
         && (1..title.cells.len()).contains(&cell)
         && let Some(&skipped) = title.chapter_times.get(start - 1)
@@ -1476,7 +1478,11 @@ fn apply_parts(data: &[u8], pgc: usize, title: &mut DvdTitle, parts: &[(u16, u16
             reach.beyond.sort_unstable();
             reach.beyond.dedup();
         }
-        title.duration_secs = (title.duration_secs - skipped).max(0.0);
+        // A PGC time no longer than the cut part is wrong: the kept cells give it then.
+        title.duration_secs = match skipped < title.duration_secs {
+            true => title.duration_secs - skipped,
+            false => cells_secs(&title.cells),
+        };
         title.chapter_times.drain(..start - 1);
         for t in &mut title.chapter_times {
             *t = (*t - skipped).max(0.0);
@@ -1503,6 +1509,16 @@ fn apply_parts(data: &[u8], pgc: usize, title: &mut DvdTitle, parts: &[(u16, u16
         if here.len() == parts.len() {
             title.ptt_programs = Some(here.iter().map(|&p| p as u16).collect());
         }
+    }
+}
+
+// The cells' own time, an angle block counted once: its other angles' cells add nothing
+// (unless every cell is one, which `leading_secondary_cells` also keeps whole).
+fn cells_secs(cells: &[DvdCell]) -> f64 {
+    let primary = |c: &&DvdCell| !CellCategory::decode(c.category).is_secondary_block_piece();
+    match cells.iter().any(|c| primary(&c)) {
+        true => cells.iter().filter(primary).map(|c| c.duration_secs).sum(),
+        false => cells.iter().map(|c| c.duration_secs).sum(),
     }
 }
 
@@ -1567,14 +1583,9 @@ pub(crate) fn parse_pgc(data: &[u8], pgc_offset: usize, chapters: u16) -> Result
     }
 
     // Recalculate duration from cell times if PGC-level time is zero. Like the PGC time and
-    // the chapter marks, it counts an angle block once: its other angles' cells add nothing
-    // (unless every cell is one, which `leading_secondary_cells` also keeps whole).
+    // the chapter marks, it counts an angle block once.
     let duration_secs = if duration_secs == 0.0 && !cells.is_empty() {
-        let primary = |c: &&DvdCell| !CellCategory::decode(c.category).is_secondary_block_piece();
-        match cells.iter().any(|c| primary(&c)) {
-            true => cells.iter().filter(primary).map(|c| c.duration_secs).sum(),
-            false => cells.iter().map(|c| c.duration_secs).sum(),
-        }
+        cells_secs(&cells)
     } else {
         duration_secs
     };
