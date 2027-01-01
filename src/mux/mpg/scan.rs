@@ -11,7 +11,7 @@ use crate::disc::{
 use crate::mux::ps::{PsDemuxer, PsPacket};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Bytes of each stream's first packets kept for the probes.
+/// Bytes kept for the probes: each stream's first, for video from its first sequence header.
 const PROBE_BYTES: usize = 64 * 1024;
 
 type Key = (u8, Option<u8>);
@@ -318,7 +318,8 @@ pub(crate) fn scan(head: &[u8]) -> Option<Scan> {
     let packets: Vec<PsPacket> = d.feed(head).into_iter().chain(d.flush()).collect();
     for p in packets.iter().filter(|p| p.dvd_pid().is_some()) {
         let e = seen.entry((p.stream_id, p.sub_stream_id)).or_default();
-        if e.len() < PROBE_BYTES {
+        // Video is kept whole (the head bounds it): its sequence header may come late.
+        if e.len() < PROBE_BYTES || (0xE0..=0xEF).contains(&p.stream_id) {
             e.extend_from_slice(&p.data);
         }
     }
@@ -386,6 +387,9 @@ pub(crate) fn scan(head: &[u8]) -> Option<Scan> {
                     tracing::warn!(target: "mux", stream_id = key.0, "mpg: a second video stream; left out");
                     continue;
                 }
+                let at = es.windows(4).position(|w| w == [0, 0, 1, 0xB3]);
+                let at = at.unwrap_or(0);
+                let es = &es[at..(at + PROBE_BYTES).min(es.len())];
                 let Some((codec, res, rate, dar, colour)) = probe_video(es, ty) else {
                     tracing::warn!(target: "mux", stream_id = key.0, "mpg: video stream with no MPEG-1/2 sequence header in the head; left out");
                     continue;
