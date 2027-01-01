@@ -469,10 +469,13 @@ impl SeamPlan {
             let stepped_back = next_in < cur.out_ns
                 && pos.last_raw_ns.is_some_and(|last| raw_ns < last)
                 && if has_reorder {
-                    // saturating_abs, not abs: `abs()` panics on i64::MIN, which
-                    // saturating_sub can produce exactly, taking down the mux
-                    // thread on one bad frame instead of comparing false.
+                    // A dip of picture reorder is no join, unless this clip is at its end.
+                    // saturating_abs: `abs()` panics on i64::MIN.
                     (raw_ns.saturating_sub(next_in)).saturating_abs() <= CLIP_START_TOLERANCE_NS
+                        && pos.last_raw_ns.is_some_and(|last| {
+                            cur.out_ns.saturating_sub(last) <= CLIP_START_TOLERANCE_NS
+                                || last.saturating_sub(raw_ns) > MAX_REORDER_DIP_NS
+                        })
                 } else {
                     raw_ns >= next_in.saturating_sub(CLIP_START_TOLERANCE_NS)
                         && raw_ns <= self.clips[clip + 1].out_ns
