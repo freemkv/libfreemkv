@@ -6,7 +6,6 @@ fn video_mux() -> Mux<Vec<u8>> {
         payload: Payload::Plain,
         buffer: 0,
         sparse: false,
-        av: true,
     };
     let buf = BufferSpec {
         stream_id: 0xE0,
@@ -222,7 +221,6 @@ fn eof_with_untakeable_aus_is_an_error() {
         },
         buffer: 0,
         sparse: false,
-        av: true,
     };
     let buf = BufferSpec {
         stream_id: pack::PRIVATE_STREAM_1,
@@ -254,7 +252,6 @@ fn a_silent_audio_track_is_passed_at_the_interleave_cap() {
         payload: Payload::Plain,
         buffer: 0,
         sparse: false,
-        av: true,
     };
     let audio = StreamSpec {
         stream_id: 0xC0,
@@ -372,7 +369,6 @@ fn an_audio_frame_that_fits_goes_whole() {
         payload: Payload::Frames { sub_id: 0x80 },
         buffer: 0,
         sparse: false,
-        av: true,
     };
     let buf = BufferSpec {
         stream_id: 0xBD,
@@ -436,7 +432,6 @@ fn an_au_its_sub_headers_overfill_still_drains() {
         payload: Payload::Frames { sub_id: 0x80 },
         buffer: 0,
         sparse: false,
-        av: true,
     };
     let buf = BufferSpec {
         stream_id: pack::PRIVATE_STREAM_1,

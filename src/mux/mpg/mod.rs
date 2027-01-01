@@ -274,7 +274,6 @@ impl<W: Write + Send> MpgSink<W> {
                 }
             };
             route[i] = Some(outs.len());
-            let av = !sparse;
             outs.push(Out {
                 track: i,
                 spec: StreamSpec {
@@ -282,7 +281,6 @@ impl<W: Write + Send> MpgSink<W> {
                     payload,
                     buffer,
                     sparse,
-                    av,
                 },
                 kind,
             });

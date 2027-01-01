@@ -82,8 +82,6 @@ pub(crate) struct StreamSpec {
     pub buffer: usize,
     /// Subpictures: not held to the lookahead (design §2.4 step 1).
     pub sparse: bool,
-    /// Video or audio: its PTS spacing is §2.7.4's concern (MS-18).
-    pub av: bool,
 }
 
 /// One P-STD buffer `Bn` and its bound (MS-7, MS-13).
@@ -244,7 +242,7 @@ impl<W: Write> Mux<W> {
         let s = &mut self.streams[si];
         let dec27 = au.dts.unwrap_or(au.pts).saturating_mul(300);
         // MS-18 / MPG2-11: a gap over 0.7 s is the content's own (a still or slideshow); count it.
-        if s.spec.av
+        if !s.spec.sparse
             && let Some(prev) = s.last_pts
             && au.pts.abs_diff(prev) > MAX_PTS_GAP_TICKS
         {
