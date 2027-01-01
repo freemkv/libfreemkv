@@ -653,6 +653,17 @@ impl PsDemuxer {
         // frame's tail. Length-bounded PES short of its declared size is still discarded.
         let mut packets = Vec::new();
         self.extract_buffered(true, &mut packets);
+        // The mux (`feed_at`) reads to the title's end, so a packet still open there is lost
+        // content. A probe (`feed`) stops anywhere: nothing to report.
+        if self.has_base
+            && let Some(sc) = find_start_code(&self.buffer, 0)
+            && let Some(&id) = self.buffer.get(sc + 3)
+            && is_pes_stream_id(id)
+            && id != crate::consts::pes_stream_id::PADDING_STREAM
+        {
+            self.malformed += 1;
+            tracing::warn!(target: "mux", stream_id = id, bytes = self.buffer.len() - sc, "ps: the last PES packet is cut short; it is left out");
+        }
         self.buffer.clear();
         // The buffer the cursor indexes into is gone.
         self.pending_scan = None;
