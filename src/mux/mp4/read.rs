@@ -14,6 +14,7 @@ use crate::disc::{
     Resolution, SampleRate, Stream as DiscStream, VideoStream,
 };
 use crate::labels::LabelPurpose;
+use crate::mux::mkvstream::{color_space_from_primaries, hdr_from_transfer};
 use crate::pes::{PesFrame, PesSource};
 use std::io::{self, Read, Seek, SeekFrom};
 
@@ -186,7 +187,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
                     resolution,
                     frame_rate: FrameRate::Unknown,
                     hdr: hdr_from_cicp(cicp, dolby_vision),
-                    color_space: cicp.map_or(crate::disc::ColorSpace::Unknown, |c| {
+                    color_space: cicp.map_or(ColorSpace::Unknown, |c| {
                         color_space_from_primaries(c.primaries)
                     }),
                     display_aspect: display_aspect(
@@ -1297,22 +1298,10 @@ fn parse_colr(b: &[u8]) -> Option<MeasuredCicp> {
 }
 
 fn hdr_from_cicp(cicp: Option<MeasuredCicp>, dolby_vision: bool) -> HdrFormat {
-    match cicp.map(|c| c.transfer) {
-        _ if dolby_vision => HdrFormat::DolbyVision,
-        Some(16) => HdrFormat::Hdr10,
-        Some(18) => HdrFormat::Hlg,
-        _ => HdrFormat::Sdr,
+    if dolby_vision {
+        return HdrFormat::DolbyVision;
     }
-}
-
-fn color_space_from_primaries(primaries: u8) -> ColorSpace {
-    match primaries {
-        1 => ColorSpace::Bt709,
-        5 => ColorSpace::Bt470bg,
-        6 => ColorSpace::Smpte170m,
-        9 => ColorSpace::Bt2020,
-        _ => ColorSpace::Unknown,
-    }
+    cicp.map_or(HdrFormat::Sdr, |c| hdr_from_transfer(c.transfer))
 }
 
 /// Codec from the layer bits of the MPEG audio frame header at `offset`: Layer II is
@@ -1578,9 +1567,9 @@ fn sample_offsets(sizes: &[u32], chunk_offsets: &[u64], stsc: &[(u32, u32)]) -> 
             sidx += 1;
         }
     }
-    // Samples the stsc did not place have NO known location; fabricating one by
-    // packing after the last offset would read a frame from arbitrary file bytes.
-    // Report the shortfall instead and let the caller drop the track.
+    // Samples the stsc did not place have no known location: packing them after the last offset
+    // would read a frame from arbitrary file bytes. The list is then short; `from_reader` drops
+    // such a track by `runs_capacity` before it calls this.
     offsets
 }
 

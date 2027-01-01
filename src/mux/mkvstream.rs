@@ -2673,7 +2673,7 @@ fn dts_codec_from_name(name: &str) -> Codec {
 
 // H.273 transfer 16 = PQ (HDR10), 18 = HLG. Dolby Vision is told by its BlockAdditionMapping;
 // HDR10+ is not told apart.
-fn hdr_from_transfer(transfer: u8) -> HdrFormat {
+pub(super) fn hdr_from_transfer(transfer: u8) -> HdrFormat {
     match transfer {
         16 => HdrFormat::Hdr10,
         18 => HdrFormat::Hlg,
@@ -2681,7 +2681,7 @@ fn hdr_from_transfer(transfer: u8) -> HdrFormat {
     }
 }
 
-fn color_space_from_primaries(primaries: u8) -> ColorSpace {
+pub(super) fn color_space_from_primaries(primaries: u8) -> ColorSpace {
     match primaries {
         1 => ColorSpace::Bt709,
         5 => ColorSpace::Bt470bg,
