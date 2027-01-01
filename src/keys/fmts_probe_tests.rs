@@ -198,3 +198,14 @@ fn probe_index_phase_falls_through_unclean_segment_to_next() {
         "an unclean first segment must not end the probe as WrongKey"
     );
 }
+
+// A filled hole reads as zeros: nothing to decrypt, so no evidence about the key.
+#[test]
+fn probe_index_phase_over_blank_units_is_no_wrong_key() {
+    let segs = vec![a_segment(1)];
+    let key = [0x11u8; 16];
+    let got = super::probe_index_phase(&segs, 1, 8, 16, ContentFormat::BdTs, &key, |_, _| {
+        Some(vec![0u8; crate::aacs::content::ALIGNED_UNIT_LEN])
+    });
+    assert_eq!(got, super::IndexProbe::ReadFault);
+}
