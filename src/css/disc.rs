@@ -1,6 +1,6 @@
 //! DVD title-key selection for the shared sector decryption stage.
 
-use super::verify::{Verdict, raw_verdict, verify_key};
+use super::verify::{Verdict, raw_verdict_each, verify_key};
 use crate::decrypt::DecryptKeys;
 use crate::disc::Extent;
 use crate::error::{Error, Result};
@@ -31,12 +31,12 @@ pub(crate) struct DiscKeys {
 
 impl DiscKeys {
     /// One key group per VOB file set: a VTS's title VOBs (`VTS_xx_1..9`) share one, its menu VOB
-    /// (`VTS_xx_0`) and `VIDEO_TS.VOB` each have their own. Title groups come first, so a span two
-    /// files claim belongs to the title and title keys are known before the menus are keyed.
-    /// Each group takes, in order:
+    /// (`VTS_xx_0`) and `VIDEO_TS.VOB` each have their own. Title groups come first: a span two
+    /// files claim is the title's, and menus are keyed after titles. Each group takes, in order:
     /// 1. its obvious key (a menu's title-set key), when that key verifies on its packs;
     /// 2. its own cracked key;
     /// 3. any other key recovered on the disc, before or after it, that verifies, nearest VTS first.
+    ///
     /// Scrambled sectors none of these opens refuse the copy (`WholeDiscKeyMissing`).
     pub(crate) fn new(
         fs: &UdfFs,
@@ -261,7 +261,7 @@ impl DiscKeys {
                                 Some(key)
                             }
                             // Clear packs: as they are, and the file is still watched.
-                            None if stray_bits(run) => None,
+                            None if raw_verdict_each(run) == Verdict::Pass => None,
                             // Another pack of the file may still give its key: one after this
                             // one, else one shortly before it.
                             None => {
@@ -296,16 +296,6 @@ impl DiscKeys {
         }
         Ok(())
     }
-}
-
-// Whether every pack marked scrambled in `sectors` already reads as plain: stray bits. One that
-// cannot be judged, or none at all, is no proof, and ciphertext never passes for clear.
-fn stray_bits(sectors: &[u8]) -> bool {
-    let mut marked = sectors
-        .chunks(2048)
-        .filter(|s| super::scrambled_at(s).is_some())
-        .peekable();
-    marked.peek().is_some() && marked.all(|s| raw_verdict([s]) == Verdict::Pass)
 }
 
 // Sample batches spread across a group's spans when verifying a borrowed key.

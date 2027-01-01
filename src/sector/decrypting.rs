@@ -769,11 +769,15 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
                 .chunks(crate::consts::SECTOR_BYTES)
                 .position(|c| crate::css::scrambled_at(c).is_some())
         {
+            use crate::css::verify::Verdict;
+            let raw = crate::css::verify::raw_verdict_each(buf);
             let Some((extents, batch, halt)) = self.css_rest.clone() else {
+                // A loose file: clear packs with stray bits pass, anything else is refused.
+                if raw == Verdict::Pass {
+                    return Ok(());
+                }
                 return Err(crate::error::Error::CssKeyMissing);
             };
-            use crate::css::verify::Verdict;
-            let raw = crate::css::verify::raw_verdict(buf.chunks(crate::consts::SECTOR_BYTES));
             let mut key = crate::css::crack_buffer(buf).flatten();
             let rest = crate::css::extents_from(&extents, lba.saturating_add(i as u32));
             let left: u64 = rest.iter().map(|e| u64::from(e.sector_count)).sum();

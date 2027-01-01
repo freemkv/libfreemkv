@@ -56,6 +56,25 @@ pub(crate) fn raw_verdict<'a>(sectors: impl IntoIterator<Item = &'a [u8]>) -> Ve
     }
 }
 
+/// [`raw_verdict`] asked of each pack marked scrambled: `Pass` only when every one reads as
+/// plain, `Fail` when any is ciphertext.
+pub(crate) fn raw_verdict_each(sectors: &[u8]) -> Verdict {
+    let (mut marked, mut unjudged) = (false, false);
+    for s in sectors.chunks(2048).filter(|s| scrambled_at(s).is_some()) {
+        marked = true;
+        match raw_verdict([s]) {
+            Verdict::Fail => return Verdict::Fail,
+            Verdict::Inconclusive => unjudged = true,
+            Verdict::Pass => {}
+        }
+    }
+    if marked && !unjudged {
+        Verdict::Pass
+    } else {
+        Verdict::Inconclusive
+    }
+}
+
 /// Verify `key` on the scrambled packs among `sectors` (2048-byte chunks; clear ones are
 /// skipped). Stops at the first failing check.
 pub(crate) fn verify_key<'a>(

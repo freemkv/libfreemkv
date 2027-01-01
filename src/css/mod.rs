@@ -290,8 +290,8 @@ thread_local! {
     pub(crate) static CRACK_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-// The crack scan over `extents`, judging each sector with [`scrambled_at`]. `lost` is set when
-// more of the sectors it tried failed to read than were read.
+// The crack scan over `extents`, judging each sector with [`scrambled_at`]. `lost`, set when the
+// scan runs to its end: nothing was read, or more sectors failed to read than were read.
 fn crack_key_scan(
     reader: &mut dyn SectorSource,
     extents: &[Extent],
