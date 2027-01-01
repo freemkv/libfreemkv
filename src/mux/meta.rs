@@ -318,7 +318,7 @@ impl M2tsMeta {
                         color_space: cs,
                         display_aspect: display_aspect.map(|[w, h]| (w, h)),
                         secondary: *secondary,
-                        label: label.clone().into(),
+                        label: shown(label).into(),
                         measured_cicp: cicp.map(|[matrix, transfer, primaries, range]| {
                             crate::disc::MeasuredCicp {
                                 matrix,
@@ -345,13 +345,13 @@ impl M2tsMeta {
                     channels: channels
                         .parse()
                         .unwrap_or(crate::disc::AudioChannels::Unknown),
-                    language: language.into(),
+                    language: shown(language).into(),
                     sample_rate: sample_rate
                         .parse()
                         .unwrap_or(crate::disc::SampleRate::Unknown),
                     secondary: *secondary,
                     purpose: purpose_from_id(purpose),
-                    label: label.clone().into(),
+                    label: shown(label).into(),
                 }),
                 MetaStream::Subtitle {
                     pid,
@@ -363,7 +363,7 @@ impl M2tsMeta {
                 } => Stream::Subtitle(SubtitleStream {
                     pid: *pid,
                     codec: codec.parse().unwrap_or(crate::disc::Codec::Unknown(0)),
-                    language: language.into(),
+                    language: shown(language).into(),
                     forced: *forced,
                     qualifier: qualifier_from_id(qualifier),
                     codec_data: decode_codec_private(codec_private).map(Into::into),
@@ -373,7 +373,7 @@ impl M2tsMeta {
 
         DiscTitle {
             selection_evidence: Default::default(),
-            playlist: self.title.clone(),
+            playlist: shown(&self.title),
             playlist_id: 0,
             duration_secs: self.duration,
             size_bytes: 0,
@@ -384,7 +384,7 @@ impl M2tsMeta {
                 .iter()
                 .map(|c| crate::disc::Chapter {
                     time_secs: c.time_secs,
-                    name: c.name.clone(),
+                    name: shown(&c.name),
                 })
                 .collect(),
             extents: Vec::new(),
@@ -413,6 +413,19 @@ impl M2tsMeta {
             })
             .collect()
     }
+}
+
+// Header text reaches track names, logs and terminals: control characters are escaped.
+fn shown(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 // Wire ids for the label enums (purpose shares json://'s ids); the neutral value is
