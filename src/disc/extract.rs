@@ -240,7 +240,11 @@ impl Disc {
         if !result.halted && reader.decrypted_names() {
             result.names = host_names(&fs, sink.dest(), &mut result.files);
         }
+        if fs.listing_incomplete() {
+            tracing::warn!(target: "freemkv::extract", "a folder was listed without its files; they are missing from the copy");
+        }
         result.complete = !result.halted
+            && !fs.listing_incomplete()
             && result.bytes_unreadable == 0
             && result.files.iter().all(|f| f.complete);
         Ok(result)
