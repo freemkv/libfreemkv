@@ -56,29 +56,36 @@ pub(crate) fn prepare_decrypted_names<S: SectorSource>(
     if !require_udf && matches!(reader.capacity_sectors(), 1..=256) {
         return Ok(reader);
     }
-    let plan = match crate::udf::read_name_patches(&mut reader, DECRYPTED_NAME_RULES) {
+    // A sector that hangs the drive is damage here too: the copy goes on without the rename.
+    let mut reads = crate::disc::ScanReads::new(&mut reader);
+    let plan = crate::udf::read_name_patches(&mut reads, DECRYPTED_NAME_RULES);
+    let plan = match reads.verdict(plan) {
         Ok(Some(plan)) => plan,
         Ok(None) if !require_udf => return Ok(reader),
         // Renaming takes no backup structures: an image that mounts only by one keeps its names.
-        Ok(None) => match crate::udf::read_filesystem_sized(&mut reader, capacity) {
-            Err(e) if fatal(&e) || matches!(e, Error::UdfNotFilesystem) => return Err(e),
-            // As a damaged primary mount below: copy without the rename.
-            Err(e) => {
-                tracing::warn!(
-                    target: "freemkv::udf",
-                    code = e.code(),
-                    "decrypted-name rename skipped; the filesystem does not mount by its backup structures either"
-                );
-                return Ok(reader);
+        Ok(None) => {
+            let mut reads = crate::disc::ScanReads::new(&mut reader);
+            let mounted = crate::udf::read_filesystem_sized(&mut reads, capacity);
+            match reads.verdict(mounted) {
+                Err(e) if fatal(&e) || matches!(e, Error::UdfNotFilesystem) => return Err(e),
+                // As a damaged primary mount below: copy without the rename.
+                Err(e) => {
+                    tracing::warn!(
+                        target: "freemkv::udf",
+                        code = e.code(),
+                        "decrypted-name rename skipped; the filesystem does not mount by its backup structures either"
+                    );
+                    return Ok(reader);
+                }
+                Ok(_) => {
+                    tracing::warn!(
+                        target: "freemkv::udf",
+                        "decrypted-name rename skipped; the filesystem mounts only by its backup structures"
+                    );
+                    return Ok(reader);
+                }
             }
-            Ok(_) => {
-                tracing::warn!(
-                    target: "freemkv::udf",
-                    "decrypted-name rename skipped; the filesystem mounts only by its backup structures"
-                );
-                return Ok(reader);
-            }
-        },
+        }
         Err(e) if fatal(&e) => return Err(e),
         // Damaged or unexpected metadata: copy without the rename, as 1.8.4 did.
         Err(e) => {
