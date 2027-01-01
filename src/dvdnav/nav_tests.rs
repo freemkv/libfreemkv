@@ -541,7 +541,7 @@ fn a_command_that_leaves_the_pre_list_abstains() {
 
 #[test]
 fn a_goto_guarded_by_a_system_register_abstains() {
-    let pre = [h("0021008000000003"), h("3002000000010000")];
+    let pre = [h("0021008000000002"), h("3002000000010000")];
     let vmgi = build_vmgi(&pre, 1, &[(2, 1)]);
     assert_eq!(resolve_from_vmg(&vmgi), None);
 }

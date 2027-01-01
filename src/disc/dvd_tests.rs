@@ -3627,3 +3627,27 @@ fn scan_dvd_titles_keeps_program_marks_when_the_part_list_is_short() {
     let t = scan_vts(vts, 4);
     assert_eq!(t.chapters.len(), 4);
 }
+
+// The part list is short of the chapter count, so it places nothing: no head is cut on it.
+#[test]
+fn scan_dvd_titles_does_not_cut_on_a_short_part_list() {
+    let vts = with_ptt(
+        build_vts_cells(1000, 0x00, &FOUR_CELLS, &[1, 2, 3, 4]),
+        &[(1, 3), (1, 4)],
+    );
+    let t = scan_vts(vts, 4);
+    assert_eq!(t.extents.len(), 4);
+    assert!((t.duration_secs - 40.0).abs() < 0.01, "{}", t.duration_secs);
+    assert_eq!(t.chapters.len(), 4);
+}
+
+// A PGC time shorter than the part cut away cannot be reduced by it: the kept cells say.
+#[test]
+fn scan_dvd_titles_sums_the_kept_cells_when_the_pgc_time_is_short() {
+    let vts = with_ptt(
+        build_vts_cells(1000, 0x00, &FOUR_CELLS, &[1, 2, 3, 4]),
+        &[(1, 3), (1, 4)],
+    );
+    let t = scan_vts(with_pgc_secs(vts, 0x10), 2);
+    assert!((t.duration_secs - 20.0).abs() < 0.01, "{}", t.duration_secs);
+}
