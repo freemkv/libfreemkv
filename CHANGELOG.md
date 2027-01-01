@@ -181,6 +181,15 @@
 - DVD: titles lost from a damaged title table are reported in the log and taken from the BUP copy when it lists more.
 - Blu-ray: a disc that picks its main movie by the player's country is ranked like one that picks by region or language, and unreadable navigation files are named in the log.
 - Blu-ray: playlist stream entries that name no stream are reported in the log, and control characters are removed from clip names.
+- `dir://.`, `dir://..`, `demux://.` and the other folder outputs accept a folder named by dots.
+- `m2ts://` opens files whose freemkv header is larger than 1 MiB (very many chapters or streams).
+- `network://` refuses a second sender at once instead of leaving it waiting.
+- Program streams that end in the middle of a packet are reported.
+- DVD: a damaged navigation pack next to a cut no longer leaves the cut's time as a hole in the output.
+- Transport streams: the track list is found when it follows another table or is split across packets.
+- Transport streams: a Blu-ray picture-in-picture video is marked secondary. Writing an MKV header waits up to 5 seconds of the source for that video's decoder configuration.
+- M2TS output: memory stays bounded when a stream sends very many empty frames at the start.
+- M2TS output: its warnings now appear under the `mux` log target.
 
 ## [1.8.15] — 2026-12-30
 
