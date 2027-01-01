@@ -1696,6 +1696,10 @@ fn units_zeroed_by_damage_are_a_loss() {
     let (got, lost) = run(90_225, 90_300);
     assert_eq!(got.len(), 5);
     assert_eq!(lost, 0);
+    // More time than the zeros could hold: a pause, not lost units.
+    let (got, lost) = run(105_225, 105_300);
+    assert_eq!(got.len(), 5);
+    assert_eq!(lost, 0);
 }
 
 #[test]

@@ -900,3 +900,16 @@ fn a_damaged_first_dvd_packet_keeps_the_block_phase() {
     p.parse(&lost);
     assert_eq!(feed(p.as_mut()), feed(&mut LpcmParser::new_dvd()));
 }
+
+// A lone held packet is all there is to say what the layout is.
+#[test]
+fn a_lone_dvd_packet_of_another_layout_comes_out_at_the_end() {
+    let (_, mut p) = dvd_title_and_parser();
+    assert!(
+        p.parse(&make_pes(dvd(0x00, &[1, 2, 3, 4]), Some(0)))
+            .is_empty()
+    );
+    assert_eq!(all(&p.flush()), [1, 2, 3, 4]);
+    assert_eq!(p.lost_units(), 0);
+    assert_eq!(p.codec_private().as_deref(), Some(&b"DVLP\x10\x00"[..]));
+}

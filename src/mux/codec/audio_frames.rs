@@ -16,6 +16,8 @@
 //! Limit: a key change just after a flagged gap, with one frame before EOS or a gap, loses it.
 
 use super::dropgate::DropTally;
+#[cfg(test)]
+use super::mpegaudio::FREE_SEARCHED;
 use super::pesbuf::{PesBuf, PesFacts};
 use super::{Frame, PesPacket};
 use crate::mux::timeline::DISCONTINUITY_BACKSTEP_NS;
@@ -412,10 +414,13 @@ impl AudioFrames {
                     return (false, None);
                 };
                 *budget = left;
-                #[cfg(test)]
-                TWIN_BYTES.with(|c| c.set(c.get() + cost));
             }
-            if (self.sync.frame_len)(d) == Some(n - i) {
+            #[cfg(test)]
+            let before = FREE_SEARCHED.with(|c| c.get());
+            let len = (self.sync.frame_len)(d);
+            #[cfg(test)]
+            TWIN_BYTES.with(|c| c.set(c.get() + FREE_SEARCHED.with(|f| f.get()) - before));
+            if len == Some(n - i) {
                 return (true, Some(at + n));
             }
         }

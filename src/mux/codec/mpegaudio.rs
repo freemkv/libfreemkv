@@ -74,6 +74,12 @@ const MAX_FREE_L2_BYTES: usize = 1152 * 4;
 const MAX_FREE_L3_MPEG1_BYTES: usize = 4 + 2 + 32 + 2 * 2 * 4095 / 8 + 1 + 511;
 const MAX_FREE_L3_MPEG2_BYTES: usize = 4 + 2 + 17 + 2 * 4095 / 8 + 1 + 255;
 
+// Test-only count of the bytes searched to size free-format frames.
+#[cfg(test)]
+thread_local! {
+    pub(super) static FREE_SEARCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 // Does a header continuing this free-format stream (same version/layer/bitrate/rate,
 // padding and private bits ignored) start at `i`?
 fn free_format_next_at(data: &[u8], i: usize) -> bool {
@@ -104,7 +110,10 @@ fn free_format_bytes(
         // No header where predicted: relearn below (the old size stands until replaced).
     }
     let last = max.min(data.len().saturating_sub(3));
-    if let Some(d) = (pad + 5..=last).find(|&i| free_format_next_at(data, i)) {
+    let found = (pad + 5..=last).find(|&i| free_format_next_at(data, i));
+    #[cfg(test)]
+    FREE_SEARCHED.with(|c| c.set(c.get() + found.unwrap_or(last)));
+    if let Some(d) = found {
         *free_size = Some(d - pad);
         return Some(d);
     }

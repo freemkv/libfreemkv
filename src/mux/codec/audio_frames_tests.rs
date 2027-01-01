@@ -217,16 +217,17 @@ fn lost_slots_are_claimed_once() {
 fn twin_search_charges_free_format_headers() {
     use crate::mux::codec::CodecParser;
     let mut data = Vec::new();
-    for i in 0..20_000usize {
-        if i % 2 == 0 {
-            data.extend_from_slice(&[0xFF, 0xE5, 0xEA]);
+    // One free-format header in 43 units. The same kind comes back after 18 * 43 * 6 = 4644 bytes,
+    // past the longest frame, so each search runs its full length.
+    for i in 0..10_000usize {
+        data.extend_from_slice(&[0xFF, 0xE5, 0xEA]);
+        if i % 43 != 0 {
+            data.extend_from_slice(&[0; 3]);
             continue;
         }
-        let k = i / 2;
-        let version = [0u8, 2, 3][k % 3];
-        let layer = [1u8, 2][(k / 3) % 2];
-        let rate = [0u8, 1, 2][(k / 6) % 3];
-        data.extend_from_slice(&[0xFF, 0xE0 | version << 3 | layer << 1 | 1, rate << 2]);
+        let k = i / 43 % 18;
+        let (version, bare, rate) = ([0u8, 2, 3][k % 3], (k / 3 % 2) as u8, (k / 6) as u8);
+        data.extend_from_slice(&[0xFF, 0xE0 | version << 3 | 0b10 << 1 | bare, rate << 2]);
     }
     let len = data.len();
     let mut parser = crate::mux::codec::mpegaudio::MpegAudioParser::new();
