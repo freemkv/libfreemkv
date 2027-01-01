@@ -165,7 +165,7 @@ jobs:
 
   # clippy's output is target-dependent: cfg-gated code only gets linted on the target it
   # compiles for. This job lints x86_64 Linux, also when ci.yml's lint runs on an ARM runner.
-  # The macOS and Windows code is compiled (release-tests, windows-build) but not linted.
+  # ci.yml lints the macOS and Windows code.
   cross-lint:
     needs: resolve-msrv
     if: needs.resolve-msrv.outputs.bump != 'true'
