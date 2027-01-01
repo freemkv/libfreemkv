@@ -345,6 +345,16 @@
 - Linux: SCSI commands go to the head of the queue, as intended.
 - A drive that answers INQUIRY too briefly is reported as E9058, not as a bus failure.
 - A `dir://` source may hold names one byte longer (up to 254 ASCII characters).
+- A decrypted copy that kept its copy-protection flags no longer loses a whole unit to one unread sector, or its last few packets.
+- Clear content under a leftover encryption flag with a damaged packet is blanked and counted instead of being turned into noise.
+- A clear `.m2ts` file with missing or extra bytes plays on after the slip instead of going blank or asking for a key.
+- Forensic keys are asked for with intact samples first, so a damaged image is no longer refused while good samples exist.
+- HD DVD: key lookup reads far fewer sectors, sends an online service enough samples or none, and reports a badly damaged disc as a read error.
+- A folder that still holds an encrypted title is no longer taken as decrypted because one spot of that title is unreadable.
+- Damaged units are counted once when a read is repeated, and skip events name the sector that failed.
+- A key-source failure or unreadable file is now logged when the rest of the disc is in the clear.
+- The "no key" error names the disc even when its hash was not captured.
+- A crafted disc with very many titles and files no longer exhausts memory, and the debug capture of opening frames is limited to 32 MiB.
 
 ## [1.8.15] — 2026-12-30
 
