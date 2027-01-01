@@ -128,10 +128,9 @@ impl DiscSession {
     ///
     /// Resolves the device (`Autodetect` → [`find_drive`]), opens it (FATAL —
     /// the only hard failure here), then runs `wait_ready` → `init` →
-    /// `probe_disc`. Those three are ADVISORY exactly as every consumer treated
-    /// them: a failure is logged via `tracing` and discarded — the later
-    /// [`Self::scan`] is the authoritative gate. A `wait_ready` that ends on a
-    /// transport fault skips `init` and `probe_disc`, so a faulted drive is sent
+    /// `probe_disc`. Those three are ADVISORY: a failure is logged and discarded, and
+    /// the later [`Self::scan`] is the authoritative gate. A `wait_ready` that ends on
+    /// a transport fault skips `init` and `probe_disc`, so a faulted drive is sent
     /// nothing more here. No scan, no identify, no key resolution runs here.
     pub fn open(target: DeviceTarget, spec: KeySpec) -> Result<DiscSession> {
         let drive = match target {
@@ -551,13 +550,10 @@ const AACS_PROBE_UNITS: usize = 8;
 /// [`Disc`] together with a [`SectorSource`] over a synthesized image of an
 /// extracted disc FOLDER — the `dir://` counterpart to [`scan_iso`].
 ///
-/// The extra step over `scan_iso` is the encryption verdict: tree shape alone
-/// (an `AACS/` directory) can be wrong for an already-decrypted folder, so
-/// content is sampled and judged by `aacs_unit_needs_decrypt`:
-///
-/// * none sampled across the main title needs decryption → `encrypted` is forced false,
-///   reason logged.
-/// * any unit does → the folder keeps its AACS verdict and is keyed like an image.
+/// Tree shape alone (an `AACS/` directory) can be wrong for an already-decrypted folder,
+/// so content is sampled and judged by `aacs_unit_needs_decrypt`:
+/// * none sampled across the main title needs it → `encrypted` is forced false, logged.
+/// * any does → the folder keeps its AACS verdict and is keyed like an image.
 pub fn scan_dir(path: &Path, opts: ScanOptions) -> Result<(Disc, Box<dyn SectorSource>)> {
     crate::mux::source::probe_image(path, true, &opts)
 }
