@@ -3,9 +3,9 @@
 //! DVD subtitles are carried in PS private stream 1 with sub-stream IDs 0x20-0x3F.
 //! A single subpicture unit (SPU — one displayed bitmap) may span multiple PES
 //! packets: only the first PES carries a PTS; continuation packets have none.
-//! The SPU begins with a 2-byte big-endian `SPU_size` giving the unit's total
-//! byte length. We reassemble across PES boundaries into one Frame so large
-//! subtitles aren't split/garbled, inheriting the head PES's PTS.
+//! The SPU begins with a 2-byte big-endian `SPU_size` giving the unit's total byte length
+//! (HD DVD: zero, then a 4-byte size). We reassemble across PES boundaries into one Frame so
+//! large subtitles aren't split/garbled, inheriting the head PES's PTS.
 //!
 //! For MKV: codec ID "S_VOBSUB". All frames are keyframes.
 
@@ -15,6 +15,27 @@ use super::{CodecParser, Frame, PesPacket, pts_to_ns};
 /// well-formed unit is at most 0xFFFF bytes; cap accumulation here to bound
 /// memory if the field is corrupt or the stream never completes a unit.
 const MAX_SPU_BYTES: usize = 0xFFFF;
+
+/// Upper bound on an HD DVD unit, whose size field is 32 bits: above an uncompressed 8-bit
+/// 1920x1080 bitmap.
+const MAX_HD_SPU_BYTES: usize = 4 * 1024 * 1024;
+
+/// Total size a unit declares: 16 bits, or for HD DVD zero and then 32 bits. `None`: malformed.
+fn declared_size(d: &[u8]) -> Option<usize> {
+    match usize::from(u16::from_be_bytes([*d.first()?, *d.get(1)?])) {
+        0 => {
+            let hd = u32::from_be_bytes(d.get(2..6)?.try_into().ok()?) as usize;
+            (6..=MAX_HD_SPU_BYTES).contains(&hd).then_some(hd)
+        }
+        1 => None,
+        n => Some(n),
+    }
+}
+
+// What a unit of this declared size may buffer.
+fn cap(declared: usize) -> usize {
+    declared.max(MAX_SPU_BYTES)
+}
 
 pub struct DvdSubParser {
     /// Pre-formatted VobSub .idx palette header for codec_private.
@@ -96,9 +117,9 @@ impl CodecParser for DvdSubParser {
                     self.pending = None;
                 }
                 if self.pending.is_some() {
-                    // Continuation: append, bounded by MAX_SPU_BYTES.
-                    if let Some((_, _, buf)) = self.pending.as_mut() {
-                        let room = MAX_SPU_BYTES.saturating_sub(buf.len());
+                    // Continuation: append, bounded by the unit's cap.
+                    if let Some((_, size, buf)) = self.pending.as_mut() {
+                        let room = cap(*size).saturating_sub(buf.len());
                         let take = room.min(pes.data.len());
                         buf.extend_from_slice(&pes.data[..take]);
                     }
@@ -125,26 +146,9 @@ impl CodecParser for DvdSubParser {
         // Start of a new SPU. The first 2 bytes are the big-endian total size.
         // `pts` is always real here — the no-PTS arm above always returns.
         let pts_ns = pts_to_ns(pts);
-        let declared = if pes.data.len() >= 2 {
-            // SPU_size includes the 2-byte header, so a declared size < 2 is
-            // always malformed; treat it like the too-short path (lone frame)
-            // rather than emit an immediate oversized unit.
-            let d = ((pes.data[0] as usize) << 8) | pes.data[1] as usize;
-            if d < 2 {
-                out.push(Frame {
-                    discontinuity: false,
-                    coding: None,
-                    source: super::pesbuf::PesFacts::of(&pes).source,
-                    pts_ns,
-                    keyframe: true,
-                    data: std::mem::take(&mut pes.data),
-                    duration_ns: None,
-                });
-                return;
-            }
-            d
-        } else {
-            // Too short to carry SPU_size — pass through as a lone frame.
+        // The size includes its own field, so a malformed or missing one passes the packet
+        // through as a lone frame rather than emit an immediate oversized unit.
+        let Some(declared) = declared_size(&pes.data) else {
             out.push(Frame {
                 discontinuity: false,
                 coding: None,
@@ -159,9 +163,7 @@ impl CodecParser for DvdSubParser {
 
         let facts = super::pesbuf::PesFacts::of(&pes);
         let mut buf = pes.data;
-        if buf.len() > MAX_SPU_BYTES {
-            buf.truncate(MAX_SPU_BYTES);
-        }
+        buf.truncate(cap(declared));
         self.pending = Some((facts, declared, buf));
         if let Some(frame) = self.take_if_complete(false) {
             out.push(frame);
