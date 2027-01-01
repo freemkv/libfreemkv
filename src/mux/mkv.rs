@@ -858,9 +858,10 @@ fn uint_len(v: u64) -> usize {
     (8 - (v.leading_zeros() / 8) as usize).max(1)
 }
 
-// Bytes reserved for a late AAC CodecPrivate: ID (2) + size (1-2) + an ASC of
-// up to 12 bytes, all inside one Void so the Tracks size never changes.
-const CODEC_PRIVATE_RESERVE: usize = 16;
+// Bytes reserved for a late AAC CodecPrivate, all in one Void so the Tracks size never
+// changes: the most one Void covers. ID (2), size (1-2) and an ASC of up to 125 bytes; one
+// that carries a channel layout and its comment (ADTS channel_configuration 0) needs over 13.
+const CODEC_PRIVATE_RESERVE: usize = 128;
 
 /// Deferred Channels correction: the track header's `Channels` byte is written up-front from
 /// the (unreliable) declared count and rewritten from what the stored stream carries. MP2
@@ -1639,9 +1640,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
             }
 
             // Audio-specific
-            if track.track_type == ebml::TRACK_TYPE_AUDIO && track.sample_rate > 0.0 {
-                let aud_pos = ebml::start_master(&mut writer, ebml::AUDIO)?;
-                ebml::write_float(&mut writer, ebml::SAMPLING_FREQUENCY, track.sample_rate)?;
+            if track.track_type == ebml::TRACK_TYPE_AUDIO {
                 let source = match track.codec_id {
                     ebml::CODEC_AC3 => Some(ChannelSource::Ac3),
                     ebml::CODEC_MP2 => Some(ChannelSource::MpegLayerII(Default::default())),
@@ -1656,33 +1655,50 @@ impl<W: Write + Seek> MkvMuxer<W> {
                     (0, Some(ChannelSource::Dts | ChannelSource::TrueHd)) => 1,
                     (n, _) => n,
                 };
-                if channels > 0 {
-                    // Capture the offset of the 1-byte Channels value so an AC-3, MP2, DTS or
-                    // TrueHD track can correct it from its bitstream.
-                    ebml::write_id(&mut writer, ebml::CHANNELS)?;
-                    ebml::write_size(&mut writer, 1)?;
-                    let value_offset = writer.stream_position()?;
-                    writer.write_all(&[channels])?;
-                    if let Some(source) = source {
-                        channel_fixups.insert(
-                            i,
-                            ChannelFixup {
-                                value_offset,
-                                claimed: track.channels,
-                                written: channels,
-                                settled: false,
-                                tally: ChannelTally::default(),
-                                core_tally: ChannelTally::default(),
-                                source,
-                                name_layout,
-                            },
+                let known_rate = track.sample_rate > 0.0;
+                if known_rate || channels > 0 || track.bit_depth > 0 {
+                    let aud_pos = ebml::start_master(&mut writer, ebml::AUDIO)?;
+                    if known_rate {
+                        ebml::write_float(
+                            &mut writer,
+                            ebml::SAMPLING_FREQUENCY,
+                            track.sample_rate,
+                        )?;
+                    } else {
+                        tracing::warn!(
+                            target: "mux",
+                            track = i + 1,
+                            "audio track's sample rate is unknown; SamplingFrequency is not written"
                         );
                     }
+                    if channels > 0 {
+                        // Capture the offset of the 1-byte Channels value so an AC-3, MP2, DTS or
+                        // TrueHD track can correct it from its bitstream.
+                        ebml::write_id(&mut writer, ebml::CHANNELS)?;
+                        ebml::write_size(&mut writer, 1)?;
+                        let value_offset = writer.stream_position()?;
+                        writer.write_all(&[channels])?;
+                        if let Some(source) = source {
+                            channel_fixups.insert(
+                                i,
+                                ChannelFixup {
+                                    value_offset,
+                                    claimed: track.channels,
+                                    written: channels,
+                                    settled: false,
+                                    tally: ChannelTally::default(),
+                                    core_tally: ChannelTally::default(),
+                                    source,
+                                    name_layout,
+                                },
+                            );
+                        }
+                    }
+                    if track.bit_depth > 0 {
+                        ebml::write_uint(&mut writer, ebml::BIT_DEPTH, track.bit_depth as u64)?;
+                    }
+                    ebml::end_master(&mut writer, aud_pos)?;
                 }
-                if track.bit_depth > 0 {
-                    ebml::write_uint(&mut writer, ebml::BIT_DEPTH, track.bit_depth as u64)?;
-                }
-                ebml::end_master(&mut writer, aud_pos)?;
             }
 
             ebml::end_master(&mut writer, entry_pos)?;
@@ -1786,7 +1802,15 @@ impl<W: Write + Seek> MkvMuxer<W> {
         };
         let mut rest = match CODEC_PRIVATE_RESERVE.checked_sub(3 + cp.len()) {
             Some(r) => r,
-            None => return Ok(false),
+            None => {
+                tracing::warn!(
+                    target: "mux",
+                    track = track + 1,
+                    len = cp.len(),
+                    "late AAC CodecPrivate does not fit the space reserved for it; the track has no decoder configuration"
+                );
+                return Ok(false);
+            }
         };
         let mut el = Vec::with_capacity(CODEC_PRIVATE_RESERVE);
         ebml::write_id(&mut el, ebml::CODEC_PRIVATE)?;
