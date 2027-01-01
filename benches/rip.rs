@@ -84,7 +84,7 @@ fn rip(name: &str, image: &Path, title: &DiscTitle, dest: &str) {
 }
 
 fn title(format: ContentFormat, sectors: u64, video: (u16, Codec), audio: &[u16]) -> DiscTitle {
-    let dvd = format == ContentFormat::MpegPs;
+    let dvd = format == ContentFormat::DvdPs;
     let mut streams = vec![Stream::Video(VideoStream {
         pid: video.0,
         codec: video.1,
@@ -304,7 +304,7 @@ fn dvd(path: &Path, len: u64) -> DiscTitle {
         }
     }
     out.flush().expect("flush");
-    title(ContentFormat::MpegPs, packs, (0xE0, Codec::Mpeg2), &[0x80])
+    title(ContentFormat::DvdPs, packs, (0xE0, Codec::Mpeg2), &[0x80])
 }
 
 // A 2048-byte MPEG-2 pack: its header with an SCR a little before `pts`, then `pes`.
