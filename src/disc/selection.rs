@@ -93,7 +93,8 @@ pub struct TitleSelectionEvidence {
     pub episodes: EpisodeEvidence,
     /// PIDs of tracks stored in this title that its own DVD track table leaves out: another
     /// version of the same video lists them (say, the other language's). They come after
-    /// the title's own tracks and say nothing about which version this is.
+    /// the title's own tracks of the same kind (audio before any subtitle) and say nothing
+    /// about which version this is.
     pub unlisted: Vec<u16>,
     /// What a source container's own track table declares, by PID, for a remux to carry on.
     /// Empty for a disc.
