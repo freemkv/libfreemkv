@@ -319,13 +319,19 @@ impl<W: Write> Mux<W> {
             let near = s.near27;
             let first = s.far.first().map_or(dec, dec27);
             if dec.saturating_sub(near) < first.saturating_sub(near) / 2 {
-                // The clock came back: the held timestamps were damage.
+                // The clock came back: the held timestamps were damage. A steady track's
+                // units go evenly between the good ones around them.
+                let from = (s.last_pts.filter(|_| !s.spec.sparse)).map(|_| s.last_dec27.min(dec));
                 let held = std::mem::take(&mut s.far);
-                self.far_aus += held.len() as u64;
-                for mut h in held {
-                    let at = near
-                        .saturating_add(dec27(&h).saturating_sub(first))
-                        .min(dec);
+                let n = held.len() as u64;
+                self.far_aus += n;
+                for (i, mut h) in (1u64..).zip(held) {
+                    let at = match from {
+                        Some(f) => f + (dec - f) / (n + 1) * i,
+                        None => near
+                            .saturating_add(dec27(&h).saturating_sub(first))
+                            .min(dec),
+                    };
                     h.pts = at / 300;
                     h.dts = None;
                     self.enqueue(si, h);

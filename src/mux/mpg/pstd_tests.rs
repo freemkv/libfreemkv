@@ -617,6 +617,21 @@ fn one_far_audio_timestamp_does_not_move_the_clock() {
     }
 }
 
+// Video is ahead of audio in a DVD: a re-timed unit goes between its neighbours, not onto one.
+#[test]
+fn a_re_timed_unit_keeps_its_place_when_video_is_ahead() {
+    let mut m = two_stream_mux();
+    m.push(0, au(TEN_MIN, 100, 0));
+    m.push(0, au(TEN_MIN + 30_000, 100, 0));
+    for k in 0..4u64 {
+        let jump = if k == 2 { 3_600 * 90_000 } else { 0 };
+        m.push(1, au(TEN_MIN + k * 2_880 + jump, 100, 0));
+    }
+    let got: Vec<u64> = m.streams[1].queue.iter().map(|q| q.au.pts).collect();
+    let want = [0, 2_880, 5_760, 8_640].map(|t| TEN_MIN + t);
+    assert_eq!(got, want);
+}
+
 #[test]
 fn a_real_jump_seen_first_on_audio_is_still_rebased() {
     let mut m = two_stream_mux();

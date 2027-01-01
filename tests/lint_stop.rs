@@ -540,7 +540,12 @@ fn no_is_finished_spins_outside_halt() {
     for s in srcs.iter().filter(|s| not_halt(s)) {
         hits.extend(s.hits("is_finished").into_iter().map(|i| (s, i)));
     }
-    check("is_finished (use halt::join_within)", hits, &[]);
+    const ALLOW: &[Allow] = &[(
+        "src/io/pipeline.rs",
+        "consumer_gone",
+        "one look per Halt::wait slice, by a caller that must keep the handle",
+    )];
+    check("is_finished (use halt::join_within)", hits, ALLOW);
 }
 
 // The `#[allow]` / `#[expect]` sites present when ST-X2 landed, per (file, attribute):
