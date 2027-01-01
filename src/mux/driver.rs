@@ -295,10 +295,9 @@ fn title_of(
     Ok((title, disc.content_format))
 }
 
-// KU §3.1: "`keys` must be `Some` for AACS". A BD-TS read with no AACS set reads through a
-// keyless set: the first AACS-flagged unit is E7022, never muxed as content. A program
-// stream has no such set: `prepare_title` refuses scrambled HD DVD packs, a DVD cracks its
-// CSS key.
+// KU §3.1: "`keys` must be `Some` for AACS". A keyless BD-TS set makes the first AACS-flagged
+// unit E7022. A program stream has no such set: `prepare_title` refuses scrambled HD DVD
+// packs, and a DVD cracks its CSS key.
 fn keyless_ring(
     title: &DiscTitle,
     format: crate::disc::ContentFormat,
