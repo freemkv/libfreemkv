@@ -65,8 +65,9 @@ pub struct DecryptingSectorSource<S: SectorSource> {
     watch_css: bool,
     /// The title's extents, for a scan from a scrambled pack its clear sample did not reach.
     css_rest: Option<(Vec<crate::disc::Extent>, u16, crate::Halt)>,
-    /// The rest of the title was scanned for packs nothing could judge: done once.
-    css_scanned: bool,
+    /// The rest of the title is scanned for packs nothing could judge while fewer of its
+    /// sectors than this are left: 0 once a scan could read them.
+    css_scan_below: u64,
     /// Ends the crack scan `css_titles` may start.
     css_halt: Option<crate::Halt>,
     /// An MPEG-PS title read with no key: a read whose packs prove to be ciphertext is
@@ -263,7 +264,7 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
             stale_cpi: false,
             watch_css: false,
             css_rest: None,
-            css_scanned: false,
+            css_scan_below: u64::MAX,
             css_halt: None,
             watch_aacs: false,
             refused: false,
@@ -512,7 +513,7 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
             let (inner, halt) = (&mut self.inner, self.css_halt.as_ref());
             let mut scan = |rest: &[crate::disc::Extent]| {
                 let batch = crate::css::disc::CRACK_BATCH_SECTORS;
-                crate::css::crack_rest(&mut *inner, rest, batch, halt)
+                crate::css::crack_rest(&mut *inner, rest, batch, halt).map(|(key, _)| key)
             };
             css.decrypt_scanning(lba, &mut buf[..n], &mut self.keys, &mut scan)?;
             return Ok(n);
@@ -774,14 +775,26 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
             use crate::css::verify::Verdict;
             let raw = crate::css::verify::raw_verdict(buf.chunks(crate::consts::SECTOR_BYTES));
             let mut key = crate::css::crack_buffer(buf).flatten();
+            let rest = crate::css::extents_from(&extents, lba.saturating_add(i as u32));
+            let left: u64 = rest.iter().map(|e| u64::from(e.sector_count)).sum();
             if key.is_none()
-                && (raw == Verdict::Fail || (raw == Verdict::Inconclusive && !self.css_scanned))
+                && (raw == Verdict::Fail
+                    || (raw == Verdict::Inconclusive && left < self.css_scan_below))
             {
-                let rest = crate::css::extents_from(&extents, lba.saturating_add(i as u32));
-                key = crate::css::crack_rest(&mut self.inner, &rest, batch, Some(&halt))?;
-                self.css_scanned = true;
+                let (found, looked) =
+                    crate::css::crack_rest(&mut self.inner, &rest, batch, Some(&halt))?;
+                key = found;
+                // A scan that damage cut short is repeated only past the sectors it tried.
+                self.css_scan_below = match looked {
+                    true => 0,
+                    false => left.saturating_sub(u64::from(crate::css::MAX_TRIES)),
+                };
                 if key.is_none() && raw == Verdict::Inconclusive {
-                    tracing::warn!(target: "freemkv::css", lba, "css: a pack is marked scrambled, but no key opens it and nothing shows it is; passed as it is");
+                    if looked {
+                        tracing::warn!(target: "freemkv::css", lba, "css: a pack is marked scrambled, but no key opens it and nothing shows it is; passed as it is");
+                    } else {
+                        tracing::warn!(target: "freemkv::css", lba, "css: a pack is marked scrambled, but too little of the title after it can be read to look for its key; passed as it is");
+                    }
                 }
             }
             match key {

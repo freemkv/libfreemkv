@@ -31,7 +31,7 @@ use rayon::slice::ParallelSliceMut;
 const CSS_LOCKED_BAIL: u32 = 64;
 
 // Sector budget for one crack scan.
-const MAX_TRIES: u32 = 50_000;
+pub(crate) const MAX_TRIES: u32 = 50_000;
 
 // Test-only: how many times descramble_region called the expensive re-crack.
 // Pins a WORK bound (at most one per contiguous false-positive run).
@@ -135,7 +135,7 @@ pub fn crack_key_outcome(
     batch_sectors: u16,
     halt: Option<&crate::halt::Halt>,
 ) -> CrackOutcome {
-    crack_key_scan(reader, extents, batch_sectors, halt)
+    crack_key_scan(reader, extents, batch_sectors, halt, &mut false)
 }
 
 // `extents` from sector `lba` on: the one holding it, cut to start there, and those after it.
@@ -153,18 +153,20 @@ pub(crate) fn extents_from(extents: &[Extent], lba: u32) -> Vec<Extent> {
     rest
 }
 
-// The key of packs met past a clear sample, scanned for from there on. `None`: no key found.
+// The key of packs met past a clear sample, scanned for from there on, if found, and whether
+// enough of `extents` could be read to say.
 pub(crate) fn crack_rest(
     reader: &mut dyn SectorSource,
     extents: &[Extent],
     batch_sectors: u16,
     halt: Option<&crate::halt::Halt>,
-) -> crate::error::Result<Option<[u8; 5]>> {
-    match crack_key_scan(reader, extents, batch_sectors, halt) {
-        CrackOutcome::Cracked(state) => Ok(Some(state.title_key)),
+) -> crate::error::Result<(Option<[u8; 5]>, bool)> {
+    let mut lost = false;
+    match crack_key_scan(reader, extents, batch_sectors, halt, &mut lost) {
+        CrackOutcome::Cracked(state) => Ok((Some(state.title_key), true)),
         CrackOutcome::Halted => Err(crate::error::Error::Halted),
         CrackOutcome::Unreadable(e) if crate::whole_disc::fatal(&e) => Err(e),
-        _ => Ok(None),
+        _ => Ok((None, !lost)),
     }
 }
 
@@ -203,7 +205,7 @@ pub(crate) fn crack_title_key(
     batch_sectors: u16,
     halt: Option<&crate::halt::Halt>,
 ) -> std::io::Result<crate::decrypt::DecryptKeys> {
-    match crack_key_scan(reader, extents, batch_sectors, halt) {
+    match crack_key_scan(reader, extents, batch_sectors, halt, &mut false) {
         CrackOutcome::Cracked(state) => Ok(crate::decrypt::DecryptKeys::Css {
             title_key: state.title_key,
         }),
@@ -265,12 +267,14 @@ thread_local! {
     pub(crate) static CRACK_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-// The crack scan over `extents`, judging each sector with [`scrambled_at`].
+// The crack scan over `extents`, judging each sector with [`scrambled_at`]. `lost` is set when
+// more of the sectors it tried failed to read than were read.
 fn crack_key_scan(
     reader: &mut dyn SectorSource,
     extents: &[Extent],
     batch_sectors: u16,
     halt: Option<&crate::halt::Halt>,
+    lost: &mut bool,
 ) -> CrackOutcome {
     #[cfg(test)]
     CRACK_SCANS.with(|n| n.set(n.get() + 1));
@@ -400,9 +404,10 @@ fn crack_key_scan(
     // ENCRYPTED-but-uncracked if a scrambled sector was seen or reads were CSS-locked. Nothing
     // inspected, or more unreadable than inspected, is no verdict: fail closed with the read
     // error (else as uncracked).
+    *lost = tried > 0 && (inspected == 0 || failed > inspected);
     if saw_scrambled || saw_locked {
         CrackOutcome::ScrambledUncracked
-    } else if tried > 0 && (inspected == 0 || failed > inspected) {
+    } else if *lost {
         first_err.map_or(CrackOutcome::ScrambledUncracked, CrackOutcome::Unreadable)
     } else {
         CrackOutcome::Unencrypted
