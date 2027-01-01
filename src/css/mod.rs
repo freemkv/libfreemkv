@@ -180,6 +180,8 @@ pub(crate) struct Search {
     pub(crate) key: Option<[u8; 5]>,
     /// Enough could be read to say there is no key.
     pub(crate) looked: bool,
+    /// A sector it tried could not be read.
+    pub(crate) missed: bool,
     /// Sectors tried, up to and with the pack that gave the key.
     pub(crate) tried: u32,
     /// What the marked packs it met are.
@@ -195,6 +197,7 @@ pub(crate) fn crack_rest(
 ) -> crate::error::Result<Search> {
     let scan = crack_key_scan(reader, extents, batch_sectors, halt, MAX_TRIES);
     let (lost, tried, marks) = (scan.lost, scan.tried, scan.marks);
+    let missed = scan.missed;
     let (key, looked) = match scan.outcome {
         CrackOutcome::Cracked(state) => (Some(state.title_key), true),
         CrackOutcome::Halted => return Err(crate::error::Error::Halted),
@@ -206,6 +209,7 @@ pub(crate) fn crack_rest(
     Ok(Search {
         key,
         looked,
+        missed,
         tried,
         marks,
     })
@@ -319,6 +323,10 @@ pub(crate) struct Scan {
     pub(crate) outcome: CrackOutcome,
     /// Nothing was read, or more sectors failed to read than were read.
     pub(crate) lost: bool,
+    /// A sector it tried could not be read.
+    pub(crate) missed: bool,
+    /// A read was refused as CSS-locked.
+    pub(crate) locked: bool,
     /// Sectors tried; 0 for a scan a Stop or a dead source ended.
     pub(crate) tried: u32,
     /// The first marked packs that do not read as plain, to verify a key on.
@@ -333,6 +341,8 @@ impl Scan {
         Self {
             outcome,
             lost: false,
+            missed: false,
+            locked: false,
             tried: 0,
             packs: Vec::new(),
             marks: Default::default(),
@@ -501,6 +511,8 @@ pub(crate) fn crack_key_scan(
     Scan {
         outcome,
         lost,
+        missed: inspected < tried,
+        locked: saw_locked,
         tried,
         packs,
         marks,

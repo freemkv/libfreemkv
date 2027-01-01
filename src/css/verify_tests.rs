@@ -261,3 +261,20 @@ fn a_rare_plain_pack_does_not_clear_unjudged_ones() {
     assert!(scrambled(5_000));
     assert!(!scrambled(63));
 }
+
+#[test]
+fn a_borrowed_key_may_fail_on_a_few_packs_only() {
+    // `n` packs under `KEY`, the first `other` of them under another key.
+    let mixed = |n: usize, other: usize| {
+        let mut wire = checkable_sectors(&KEY, n, 1).0;
+        let foreign = checkable_sectors(&[0x13, 0x9D, 0x51, 0x6A, 0x2C], other, 2).0;
+        wire[..foreign.len()].copy_from_slice(&foreign);
+        wire
+    };
+    assert_eq!(verify_most(&KEY, &mixed(20, 1)), Verdict::Pass);
+    assert_eq!(verify_most(&KEY, &mixed(20, 8)), Verdict::Fail);
+    let wrong = [0x07, 0x5A, 0xC3, 0x10, 0x88];
+    assert_eq!(verify_most(&wrong, &mixed(20, 0)), Verdict::Fail);
+    let audio = checkable_sectors(&KEY, 2, 1).0;
+    assert_eq!(verify_most(&KEY, &audio[2048..]), Verdict::Inconclusive);
+}

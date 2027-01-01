@@ -9,6 +9,7 @@ pub(super) fn found(key: Option<[u8; 5]>) -> Result<Search> {
     Ok(Search {
         key,
         looked: true,
+        missed: false,
         tried: 0,
         marks: Default::default(),
     })
@@ -56,6 +57,8 @@ fn disc_keys(spans: &[&[(u32, u32)]]) -> DiscKeys {
                 suspect: false,
                 scan_below: u64::MAX,
                 cut_below: u64::MAX,
+                ahead: None,
+                tried: u64::MAX,
             })
             .collect(),
         hidden: None,
@@ -364,9 +367,9 @@ fn whole_disc_image_keys_every_vob_from_its_own_sectors() {
 }
 
 // A file whose crack saw only clear sectors keys a later scrambled pack from its own crib,
-// and refuses one no crib or verified key opens rather than pass it through scrambled.
+// and counts one no crib or verified key opens.
 #[test]
-fn clear_verdict_group_cracks_or_refuses_a_later_scrambled_pack() {
+fn clear_verdict_group_cracks_or_counts_a_later_scrambled_pack() {
     let mut css = disc_keys(&[&[(10, 2)]]);
     css.groups[0].keys = DecryptKeys::None;
     let (w1, p1) = sector(&B, false);
@@ -378,11 +381,11 @@ fn clear_verdict_group_cracks_or_refuses_a_later_scrambled_pack() {
     // Another file's key makes this a disc known to be encrypted.
     let mut css = disc_keys(&[&[(10, 1)], &[(20, 1)]]);
     css.groups[0].keys = DecryptKeys::None;
-    let (mut wire, _) = sector(&B, false);
-    assert!(matches!(
-        css.decrypt(10, &mut wire, &mut DecryptKeys::None),
-        Err(Error::WholeDiscKeyMissing)
-    ));
+    let (wire, _) = sector(&B, false);
+    let mut buf = wire.clone();
+    css.decrypt(10, &mut buf, &mut DecryptKeys::None).unwrap();
+    assert!(buf == wire);
+    assert_eq!(css.take_unopened(), 1);
 }
 
 // A whole-disc copy of `files` (name, wire, plain) read back through the decrypting reader:
@@ -633,6 +636,8 @@ fn group(vts: u8, key: Option<[u8; 5]>) -> Group {
         suspect: false,
         scan_below: u64::MAX,
         cut_below: u64::MAX,
+        ahead: None,
+        tried: u64::MAX,
     }
 }
 
@@ -728,21 +733,22 @@ fn whole_disc_crib_less_video_ts_and_title_set_take_a_verified_key() {
     .unwrap();
 }
 
-// The title set's key is the obvious one, yet it must verify: on menu packs it cannot be
-// checked against (and that no other key opens) the copy is refused, naming the file.
+// The title set's key is the obvious one, yet it must verify: menu packs it cannot be checked
+// against (and that no other key opens) are left scrambled, with a warning naming the file.
 #[test]
 fn whole_disc_menu_never_takes_an_unverified_title_set_key() {
     let (tw, tp) = title_vob(&A, 1);
-    let (w1, p1) = sector(&C, false);
-    let (w2, p2) = sector(&C, false);
+    let (w1, _) = sector(&C, false);
+    let (w2, _) = sector(&C, false);
+    let menu = [w1, w2].concat();
     let (r, ev) = crate::testlog::capture(|| {
         whole_disc_copy(&[
             ("VTS_01_1.VOB", tw, tp),
-            ("VTS_01_0.VOB", [w1, w2].concat(), [p1, p2].concat()),
+            ("VTS_01_0.VOB", menu.clone(), menu),
         ])
     });
-    assert!(matches!(r, Err(Error::WholeDiscKeyMissing)), "{r:?}");
-    // The refusal names the file.
+    r.unwrap();
+    // The warning names the file.
     assert!(
         ev.iter().any(|e| e.level == tracing::Level::WARN
             && e.target == "freemkv::css"
@@ -753,14 +759,16 @@ fn whole_disc_menu_never_takes_an_unverified_title_set_key() {
 
 // Read time: another group's key that cannot be checked on the packs in hand is no key.
 #[test]
-fn clear_verdict_group_refuses_an_unverified_key_at_read_time() {
+fn clear_verdict_group_never_takes_an_unverified_key_at_read_time() {
     let mut css = disc_keys(&[&[(10, 1)], &[(20, 2)]]);
     css.groups[1].keys = DecryptKeys::None;
     let (w1, _) = sector(&C, false);
     let (w2, _) = sector(&C, false);
-    let mut buf = [w1, w2].concat();
-    let r = css.decrypt(20, &mut buf, &mut DecryptKeys::None);
-    assert!(matches!(r, Err(Error::WholeDiscKeyMissing)), "{r:?}");
+    let wire = [w1, w2].concat();
+    let mut buf = wire.clone();
+    css.decrypt(20, &mut buf, &mut DecryptKeys::None).unwrap();
+    assert!(buf == wire);
+    assert_eq!(css.take_unopened(), 2);
     assert!(matches!(css.groups[1].keys, DecryptKeys::None));
 }
 
@@ -1136,13 +1144,15 @@ fn whole_disc_title_set_no_later_key_opens_is_refused() {
 }
 
 #[test]
-fn a_stray_pack_does_not_pass_the_ciphertext_beside_it() {
+fn a_stray_pack_does_not_hide_the_loss_beside_it() {
     let mut css = disc_keys(&[&[(10, 2)], &[(20, 1)]]);
     css.groups[0].keys = DecryptKeys::None;
     let (wire, _) = sector(&B, false);
-    let mut buf = [stray_packs()[..2048].to_vec(), wire].concat();
-    let r = css.decrypt(10, &mut buf, &mut DecryptKeys::None);
-    assert!(matches!(r, Err(Error::WholeDiscKeyMissing)), "{r:?}");
+    let wire = [stray_packs()[..2048].to_vec(), wire].concat();
+    let mut buf = wire.clone();
+    css.decrypt(10, &mut buf, &mut DecryptKeys::None).unwrap();
+    assert!(buf == wire);
+    assert_eq!(css.take_unopened(), 1);
 }
 
 #[test]
@@ -1199,11 +1209,13 @@ fn a_scanned_key_that_fails_on_the_packs_in_hand_is_not_used() {
     css.groups[0].keys = DecryptKeys::None;
     let (wire, _) = crate::css::checkable_sectors(&C, 8, 4);
     let mut buf = wire.clone();
-    let r = css.decrypt_scanning(10, &mut buf, &mut DecryptKeys::None, &mut |_| {
+    css.decrypt_scanning(10, &mut buf, &mut DecryptKeys::None, &mut |_| {
         found(Some(B))
-    });
-    assert!(matches!(r, Err(Error::WholeDiscKeyMissing)), "{r:?}");
+    })
+    .unwrap();
     assert!(buf == wire);
+    assert_eq!(css.take_unopened(), 8);
+    assert!(matches!(css.groups[0].keys, DecryptKeys::None));
 }
 
 // One pack nothing can judge, on a disc with no other sign of CSS: as the title path does.

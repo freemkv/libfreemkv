@@ -1,7 +1,9 @@
 //! DVD title-key selection for the shared sector decryption stage.
 
 use super::Search;
-use super::verify::{MIN_PASSES, Marks, Verdict, fits, passed, raw_verdict, verify_key};
+use super::verify::{
+    MIN_PASSES, Marks, Verdict, fits, opens_most, passed, raw_verdict, verify_key, verify_most,
+};
 use crate::decrypt::DecryptKeys;
 use crate::disc::Extent;
 use crate::error::{Error, Result};
@@ -25,14 +27,18 @@ struct Group {
     vts: u8,
     // The group whose key is the obvious one to test first: a menu's title set.
     relative: Option<usize>,
-    // Scrambling was seen in it, or its sample did not settle that: a marked pack no key opens
-    // is refused.
+    // Scrambling was seen in it, or its sample did not settle that: marked packs no key opens
+    // count as lost.
     suspect: bool,
     // A key scan from a pack is run only with no more of the group's sectors than this left.
     scan_below: u64,
-    // A scan damage cut short left scrambled packs unkeyed: the next one runs only with fewer
-    // of the group's sectors than this left.
+    // As scan_below, for packs taken as scrambled.
     cut_below: u64,
+    // A key a scan met that the packs then in hand did not take.
+    ahead: Option<[u8; 5]>,
+    // The last scan ahead read every sector it tried and met no key: it ended with this many of
+    // the group's sectors left.
+    tried: u64,
 }
 
 pub(crate) struct DiscKeys {
@@ -79,7 +85,7 @@ impl DiscKeys {
     /// 2. its own cracked key;
     /// 3. any other key recovered on the disc, before or after it, that verifies, nearest VTS first.
     ///
-    /// A file left without one is settled as read: refused (`WholeDiscKeyMissing`) or passed.
+    /// A file left without one is settled as read: keyed, counted, passed or `WholeDiscKeyMissing`.
     pub(crate) fn new(
         fs: &UdfFs,
         reader: &mut dyn SectorSource,
@@ -127,6 +133,8 @@ impl DiscKeys {
                 suspect: false,
                 scan_below: u64::MAX,
                 cut_below: u64::MAX,
+                ahead: None,
+                tried: u64::MAX,
             };
             for entry in files {
                 if !seen.insert(entry.meta_lba) {
@@ -319,6 +327,7 @@ impl DiscKeys {
             Ok(Search {
                 key: None,
                 looked: true,
+                missed: false,
                 tried: 0,
                 marks: Default::default(),
             })
@@ -361,7 +370,7 @@ impl DiscKeys {
 
     // Group `i` has no key, and `run`, its sectors read at `at`, may hold marked packs: keyed from
     // their own crib, else by a recovered key that verifies on them, else by a scan of the file.
-    // Without a key, scrambled ones are refused and stray bits left as they are.
+    // Else packs taken as scrambled are counted; only proven ciphertext with no key met is refused.
     fn key_from_run(
         &mut self,
         i: usize,
@@ -378,7 +387,7 @@ impl DiscKeys {
         let mut key = super::crack_buffer(run).flatten();
         if key.is_none() {
             key = first_opening(&self.groups, group, |k| {
-                verify_key(k, run.chunks(2048)) == Verdict::Pass
+                verify_most(k, run) == Verdict::Pass
             });
             if key.is_some() {
                 tracing::info!(
@@ -388,10 +397,13 @@ impl DiscKeys {
                 );
             } else if marks.verdict() == Verdict::Pass {
                 return Ok(());
+            } else {
+                key = group.ahead.filter(|k| opens_most(k, run));
             }
         }
         if key.is_none() {
-            let refused = marks.scrambled()
+            // Taken as scrambled: counted when no key opens them.
+            let sealed = marks.scrambled()
                 || group.suspect
                 || css_key(fallback).is_some()
                 || self.groups.iter().any(|g| css_key(&g.keys).is_some());
@@ -404,42 +416,57 @@ impl DiscKeys {
             let from = at.saturating_add(first as u32);
             let rest = super::extents_from(&group.spans, from);
             let left: u64 = rest.iter().map(|e| u64::from(e.sector_count)).sum();
-            if !refused && left > group.scan_below {
+            let limit = if sealed {
+                group.cut_below
+            } else {
+                group.scan_below
+            };
+            if left > limit {
+                if sealed {
+                    self.unopened += marks.sealed();
+                }
                 return Ok(());
             }
-            if refused && left >= group.cut_below {
-                self.unopened += marks.sealed();
-                return Ok(());
-            }
-            let usable = |k: &[u8; 5]| fits(k, run);
+            let below = left.saturating_sub(u64::from(super::MAX_TRIES));
+            let usable = |k: &[u8; 5]| opens_most(k, run);
             let got = scan(&rest)?;
-            let mut looked = got.looked;
-            key = got.key.filter(usable);
+            let (mut looked, mut proven) = (got.looked, got.marks.proven_cipher());
+            let tried = (got.key.is_none() && !got.missed).then_some(below);
+            let mut met = got.key;
+            key = met.filter(usable);
             if key.is_none() {
-                let before = super::extents_before(&group.spans, from, super::MAX_TRIES);
-                let got = scan(&before)?;
-                key = got.key.filter(usable);
+                // Sectors an earlier scan ahead read whole, with no key in them, are not read again.
+                let max = group.tried.checked_sub(left).map_or(super::MAX_TRIES, |n| {
+                    n.min(u64::from(super::MAX_TRIES)) as u32
+                });
+                let got = scan(&super::extents_before(&group.spans, from, max))?;
                 looked &= got.looked;
+                proven |= got.marks.proven_cipher();
+                key = got.key.filter(usable);
+                met = met.or(got.key);
             }
             if key.is_none() {
-                if refused && looked {
+                met = met.or(group.ahead);
+                if sealed && looked && proven && met.is_none() {
                     return Err(refuse(group));
                 }
-                let below = left.saturating_sub(u64::from(super::MAX_TRIES));
-                if refused {
-                    tracing::warn!(target: "freemkv::css", file = %group.name, lba = from, "css: scrambled packs yield no key, but too little around them can be read to say there is none; they stay scrambled");
+                if sealed {
+                    tracing::warn!(target: "freemkv::css", file = %group.name, lba = from, looked, "css: no key found opens these scrambled packs; they stay scrambled and are counted as lost");
                     self.unopened += marks.sealed();
-                    self.groups[i].cut_below = below;
-                    return Ok(());
+                } else {
+                    tracing::warn!(target: "freemkv::css", file = %group.name, lba = from, looked, "css: a pack is marked scrambled, but no key was found for it and nothing shows it is; passed as it is");
                 }
-                tracing::warn!(
-                    target: "freemkv::css",
-                    file = %group.name,
-                    lba = from,
-                    "css: a pack is marked scrambled, but no key opens it and nothing shows it is; passed as it is"
-                );
                 // The next scan waits until the copy is past the sectors this one tried.
-                self.groups[i].scan_below = below;
+                let group = &mut self.groups[i];
+                if sealed {
+                    group.cut_below = below;
+                } else {
+                    group.scan_below = below;
+                }
+                group.ahead = met;
+                if let Some(tried) = tried {
+                    group.tried = tried;
+                }
                 return Ok(());
             }
         }
@@ -689,12 +716,12 @@ fn first_opening(
 }
 
 // Whether `key` opens a group: judged on the sample spread over it, else on the packs its crack
-// scan met. A failed check on the sample rules the key out.
+// scan met. Failing more than a few packs of the sample rules the key out.
 fn opens(key: &[u8; 5], sample: &[u8], packs: &[u8]) -> bool {
-    match verify_key(key, sample.chunks(2048)) {
+    match verify_most(key, sample) {
         Verdict::Pass => true,
         Verdict::Fail => false,
-        Verdict::Inconclusive => verify_key(key, packs.chunks(2048)) == Verdict::Pass,
+        Verdict::Inconclusive => verify_most(key, packs) == Verdict::Pass,
     }
 }
 
@@ -706,7 +733,7 @@ enum Keyed {
         suspect: bool,
     },
     // None of the keys so far opens it; some of its packs. `proven`: its scan saw scrambling.
-    // `cut`: the scan stopped short, so no key for it is no refusal.
+    // `cut`: the scan stopped short or met only a few such packs, so no key for it is no refusal.
     Locked {
         packs: Vec<u8>,
         proven: bool,
@@ -780,6 +807,9 @@ fn key_group(
         super::CrackOutcome::Unencrypted => false,
         super::CrackOutcome::ScrambledUncracked => true,
     };
+    // Under MIN_PASSES packs in a whole scan are damage or stray bits, no reason to refuse a disc.
+    let few = scan.marks.scrambled() && scan.marks.sealed() < MIN_PASSES as u64 && !scan.locked;
+    let cut = cut || few;
     let sample = match sample {
         Some(s) => Some(s),
         None => match sample_scrambled(reader, &group.spans, halt) {

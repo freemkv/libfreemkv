@@ -141,11 +141,17 @@ pub(crate) fn fits(key: &[u8; 5], sectors: &[u8]) -> bool {
 /// Whether `key` opens the packs marked scrambled among `sectors`, but for damaged ones: no check
 /// speaks against it, or [`MIN_PASSES`] pass and it fails on fewer packs than it is shown on.
 pub(crate) fn opens_most(key: &[u8; 5], sectors: &[u8]) -> bool {
+    let sealed = sectors
+        .chunks(2048)
+        .filter(|s| raw_verdict([*s]) != Verdict::Pass);
+    let (passes, shown, failed) = tally(key, sealed);
+    failed == 0 || (passes >= MIN_PASSES && failed < shown)
+}
+
+// What `key` does to the marked packs: checks passed, packs it is shown on, packs it fails on.
+fn tally<'a>(key: &[u8; 5], sectors: impl IntoIterator<Item = &'a [u8]>) -> (usize, usize, usize) {
     let (mut passes, mut shown, mut failed) = (0, 0, 0);
-    for s in sectors.chunks(2048) {
-        if raw_verdict([s]) == Verdict::Pass {
-            continue;
-        }
+    for s in sectors {
         match passed(key, s) {
             Some((n, crib)) => {
                 let n = n + usize::from(crib);
@@ -155,7 +161,21 @@ pub(crate) fn opens_most(key: &[u8; 5], sectors: &[u8]) -> bool {
             None => failed += 1,
         }
     }
-    failed == 0 || (passes >= MIN_PASSES && failed < shown)
+    (passes, shown, failed)
+}
+
+/// Whether `key`, taken from another file, opens the packs marked scrambled among `sectors` but
+/// for a few damaged ones: [`MIN_PASSES`] checks pass and it fails on under a quarter as many
+/// packs as it is shown on. Packs that read as plain count: the key would garble them.
+pub(crate) fn verify_most(key: &[u8; 5], sectors: &[u8]) -> Verdict {
+    let (passes, shown, failed) = tally(key, sectors.chunks(2048));
+    if passes >= MIN_PASSES && failed * MIN_PASSES < shown {
+        Verdict::Pass
+    } else if failed > 0 {
+        Verdict::Fail
+    } else {
+        Verdict::Inconclusive
+    }
 }
 
 /// Verify `key` on the scrambled packs among `sectors` (2048-byte chunks; clear ones are
