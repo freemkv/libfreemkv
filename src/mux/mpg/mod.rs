@@ -59,6 +59,8 @@ pub(crate) struct MpgCounters {
     pub pstd: PstdCounters,
     /// A track first seen after the origin window with a lower timestamp: saturated to 0.
     pub origin_saturated: u64,
+    /// A sound unit far before all others: dropped, as its time is damaged.
+    pub origin_dropped: u64,
 }
 
 // One output stream's static facts.
@@ -112,6 +114,9 @@ pub struct MpgSink<W: Write + Send> {
     span: Option<(i64, i64)>,
     /// The highest time but one.
     second_hi: Option<i64>,
+    /// The lowest time but one.
+    second_lo: Option<i64>,
+    origin_dropped: u64,
     offset: Option<i64>,
     lpcm: Vec<LpcmState>,
     writer: Option<W>,
@@ -327,6 +332,8 @@ impl<W: Write + Send> MpgSink<W> {
             window_bytes: 0,
             span: None,
             second_hi: None,
+            second_lo: None,
+            origin_dropped: 0,
             offset: None,
             writer: Some(writer),
             mux: None,
@@ -345,6 +352,7 @@ impl<W: Write + Send> MpgSink<W> {
             dts: self.deriver.counters(),
             pstd: self.mux.as_ref().map(Mux::counters).unwrap_or_default(),
             origin_saturated: self.origin_saturated,
+            origin_dropped: self.origin_dropped,
         }
     }
 
@@ -485,6 +493,20 @@ impl<W: Write + Send> MpgSink<W> {
         Some(self.second_hi.filter(|s| hi - s > FAR_TICKS).unwrap_or(hi))
     }
 
+    // The one sound unit over FAR_TICKS before every other held.
+    fn lone_start(&self) -> Option<usize> {
+        let mut times: Vec<(i64, usize)> = (self.window.iter().enumerate())
+            .map(|(i, (_, a))| (a.dts.unwrap_or(a.pts).min(a.pts), i))
+            .collect();
+        times.sort_unstable();
+        let [(low, at), (next, _), ..] = times[..] else {
+            return None;
+        };
+        let track = self.outs[self.window[at].0].track;
+        let sound = matches!(self.title.streams.get(track), Some(DiscStream::Audio(_)));
+        (sound && next - low > FAR_TICKS).then_some(at)
+    }
+
     fn maybe_set_origin(&mut self, eof: bool) -> io::Result<()> {
         if self.offset.is_some() {
             return Ok(());
@@ -495,6 +517,22 @@ impl<W: Write + Send> MpgSink<W> {
         let over_cap = self.window_bytes > HOLD_CAP_BYTES;
         if !eof && !over_cap && (!spanned || self.deriver.pending()) {
             return Ok(());
+        }
+        let next = (self.span.zip(self.second_lo))
+            .and_then(|((lo, _), next)| (next - lo > FAR_TICKS).then_some(next));
+        if let Some(next) = next {
+            let rest = self.newest().map_or(0, |n| n - next);
+            if !eof && !over_cap && rest < WINDOW_TICKS {
+                return Ok(());
+            }
+            // Only a track that goes on with the others proves its first time wrong.
+            if let Some(at) = self.lone_start() {
+                let out = self.window[at].0;
+                if self.window.iter().filter(|(o, _)| *o == out).count() > 1 {
+                    self.window.remove(at);
+                    self.origin_dropped += 1;
+                }
+            }
         }
         // Design §2.3 (MPG3-8): the lowest first DTS/PTS over ALL tracks maps to 1.5 s.
         let Some(lowest) = self
@@ -756,9 +794,11 @@ impl<W: Write + Send> MpgSink<W> {
             return Ok(());
         }
         let rel = self.rel(pts_ns);
-        if let Some((_, hi)) = self.span {
+        if let Some((lo, hi)) = self.span {
             let below = hi.min(rel);
             self.second_hi = Some(self.second_hi.map_or(below, |s| s.max(below)));
+            let above = lo.max(rel);
+            self.second_lo = Some(self.second_lo.map_or(above, |s| s.min(above)));
         }
         self.span = Some(
             self.span
@@ -851,6 +891,7 @@ impl<W: Write + Send> MpgSink<W> {
                 forced_eof = c.pstd.forced_eof,
                 rebased_gaps = c.pstd.rebased_gaps,
                 origin_saturated = c.origin_saturated,
+                origin_dropped = c.origin_dropped,
                 far_aus = c.pstd.far_aus,
                 far_dropped = c.pstd.far_dropped,
                 "mpg: program stream needed corrections (counted, not refused)"
