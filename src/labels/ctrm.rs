@@ -149,6 +149,8 @@ fn parse_language_streams(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<
 // exercise this production code, not a hand-copied duplicate.
 fn parse_language_streams_text(text: &str) -> Vec<StreamLabel> {
     let mut labels = Vec::new();
+    // Rows of an audio or subtitle type not known here: the first such type, and how many.
+    let mut unknown: Option<(&str, usize)> = None;
 
     for line in text.lines() {
         if labels.len() >= MAX_CTRM_LABELS {
@@ -230,7 +232,13 @@ fn parse_language_streams_text(text: &str) -> Vec<StreamLabel> {
                 LabelPurpose::Ime,
                 LabelQualifier::Forced,
             ),
-            _ => continue,
+            _ => {
+                // Any other kind of row describes no stream a label could go to.
+                if type_str.starts_with("audio_") || type_str.starts_with("subtitle_") {
+                    unknown.get_or_insert((type_str, 0)).1 += 1;
+                }
+                continue;
+            }
         };
 
         // Classify variant code
@@ -264,6 +272,14 @@ fn parse_language_streams_text(text: &str) -> Vec<StreamLabel> {
             codec_hint,
             variant: variant_code,
         });
+    }
+
+    if let Some((first, rows)) = unknown {
+        tracing::warn!(
+            rows,
+            first = ?super::cut_label(first),
+            "ctrm: stream types this parser does not know; those streams get no label from this file"
+        );
     }
 
     labels
