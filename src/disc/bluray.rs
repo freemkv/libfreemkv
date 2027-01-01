@@ -27,6 +27,9 @@ type Resolved = (Option<Extents>, bool, Option<u16>);
 const MAX_CLIP_TRIES: u8 = 8;
 // Title files tried per folder: one per language.
 const MAX_META_FILES: usize = 32;
+// Most memory the clips, chapters, streams and extents of one scan's titles may take. The most a
+// disc can author (2000 playlists of 999 items) needs about 300 MB; a crafted one asks for 100x.
+const MAX_SCAN_BYTES: usize = if cfg!(test) { 4 << 20 } else { 512 << 20 };
 
 /// Per-scan clip memo: each `.clpi` packet count and each clip's stream extents, keyed by
 /// clip_id, plus the STREAM and STREAM/SSIF directories indexed once by name.
@@ -41,6 +44,8 @@ pub(super) struct ClipMemo<'a> {
     ssif: udf::FileIndex<'a>,
     // One shared id per clip: every title naming the clip points at the same string.
     ids: std::collections::HashSet<ClipId>,
+    // What is left of `MAX_SCAN_BYTES`.
+    room: usize,
 }
 
 impl<'a> ClipMemo<'a> {
@@ -53,6 +58,23 @@ impl<'a> ClipMemo<'a> {
             stream: udf::FileIndex::of(udf_fs.find_dir("/BDMV/STREAM")),
             ssif: udf::FileIndex::of(udf_fs.find_dir("/BDMV/STREAM/SSIF")),
             ids: std::collections::HashSet::new(),
+            room: MAX_SCAN_BYTES,
+        }
+    }
+
+    // Takes `n` records of type `T` out of the scan's allowance; false, taking none, when they
+    // do not fit.
+    fn charge<T>(&mut self, n: usize) -> bool {
+        let bytes = n.saturating_mul(std::mem::size_of::<T>());
+        match self.room.checked_sub(bytes) {
+            Some(left) => {
+                self.room = left;
+                true
+            }
+            None => {
+                tracing::warn!(target: "freemkv::disc", bytes, "title list too large; title dropped");
+                false
+            }
         }
     }
 
@@ -175,9 +197,7 @@ impl Disc {
         Ok(titles)
     }
 
-    // Parse one MPLS playlist into a DiscTitle. `Ok(None)` is the benign sub-30s miss or a
-    // lost playlist (unparseable, or a drop, which the memo variant reports as incomplete);
-    // `Err` (only Halted) ends the scan. This test entry point discards the completeness.
+    // `parse_playlist_memo` with a fresh memo, its completeness discarded.
     #[cfg(test)]
     pub(super) fn parse_playlist(
         reader: &mut dyn SectorSource,
@@ -189,9 +209,9 @@ impl Disc {
         Self::parse_playlist_memo(reader, udf_fs, filename, data, &mut memo, &mut true)
     }
 
-    // As `parse_playlist`, with a caller-owned per-clip memo: a failed clip read is tried
-    // `MAX_CLIP_TRIES` times a scan, then replayed. Clears `complete` when the playlist is
-    // unparseable, truncated or drops a clip; a sub-30s one is no loss.
+    // Parse one MPLS playlist into a DiscTitle. `Ok(None)`: under 30 s, or lost, which clears
+    // `complete` (as truncation and a dropped clip do). `Err`: a Stop, a gone source or a dead
+    // bus. A failed clip read is tried `MAX_CLIP_TRIES` times a scan, then replayed.
     pub(super) fn parse_playlist_memo(
         reader: &mut dyn SectorSource,
         udf_fs: &udf::UdfFs,
@@ -247,6 +267,16 @@ impl Disc {
 
         // Skip very short playlists
         if duration_secs < MIN_TITLE_SECS {
+            return Ok(None);
+        }
+
+        // A title holds one clip and one content segment per play item.
+        let items = parsed.play_items.len();
+        if !(memo.charge::<Clip>(items)
+            && memo.charge::<ContentSegment>(items)
+            && memo.charge::<Chapter>(parsed.marks.len())
+            && memo.charge::<Stream>(parsed.streams.len()))
+        {
             return Ok(None);
         }
 
@@ -343,6 +373,9 @@ impl Disc {
                                 let tries = known.map_or(0, |k| k.0) + 1;
                                 let r = memo.resolve_extents(reader, udf_fs, &play_item.clip_id)?;
                                 if let (Some(exts), None) = (&r.0, r.2) {
+                                    if !memo.charge::<Extent>(exts.len()) {
+                                        return Ok(None);
+                                    }
                                     let hit = (std::sync::Arc::clone(exts), r.1);
                                     memo.exts.insert(play_item.clip_id.clone(), hit);
                                 } else {
@@ -398,6 +431,9 @@ impl Disc {
                     (Some(_), None) => {}
                 }
                 if let Some(file_exts) = file_exts {
+                    if !memo.charge::<Extent>(file_exts.len()) {
+                        return Ok(None);
+                    }
                     let span_start = feed_pos;
                     push_extents(&file_exts, &mut extents, &mut feed_pos);
                     if feed_pos > span_start {

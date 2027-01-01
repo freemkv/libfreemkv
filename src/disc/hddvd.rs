@@ -212,8 +212,8 @@ fn sniff_audio_codec(es: &[u8]) -> Option<Codec> {
 }
 
 // Demuxes an `.evo` clip head into one Stream per elementary stream (video + DD+ audio), codec
-// sniffed from the ES bytes. Empty vec on unreadable/no stream; `Err` only on a cancelled
-// probe.
+// sniffed from the ES bytes. Empty vec when nothing is recognized; `Err` for a Stop, a gone
+// source or a dead bus.
 fn probe_evo_streams(
     reader: &mut dyn SectorSource,
     extents: &[Extent],
@@ -497,6 +497,9 @@ const MAX_XPL_CHAPTERS_PER_TITLE: usize = 1024;
 
 // Unreadable chunks an EVO probe steps over before it gives up: each can cost a drive timeout.
 const MAX_PROBE_FAULTS: u32 = 3;
+
+// Most extents held over all clips, and again over all titles, of one scan.
+const MAX_HDDVD_EXTENTS: usize = if cfg!(test) { 1 << 12 } else { 1 << 22 };
 
 // Memoized `probe_evo_streams`, keyed on the resolved extent list so repeat probes of the same
 // physical clip (via different names/titles) are one read.
@@ -841,6 +844,7 @@ fn compose_xpl_titles(
     // titles over the same clip (angles, a branch, a seamless-join variant), and
     // a crafted one can name a single `.evo` from all MAX_XPL_TITLES titles.
     let mut probes = EvoProbeCache::default();
+    let mut room = MAX_HDDVD_EXTENTS;
     for t in xpl_titles {
         // A clip with no truthful read plan poisons every title naming it:
         // composing around it emits a title short by that clip's bytes while
@@ -855,6 +859,20 @@ fn compose_xpl_titles(
                 "playlist title names a clip that is not on the disc; title dropped");
             continue;
         }
+        // Each distinct clip's extents are held once per title.
+        let named: std::collections::HashSet<&str> =
+            t.clips.iter().map(|c| c.evo.as_str()).collect();
+        let held: usize = named
+            .iter()
+            .filter_map(|n| clip_extents.get(*n))
+            .map(|(_, _, exts)| exts.len())
+            .sum();
+        let Some(left) = room.checked_sub(held) else {
+            tracing::warn!(target: "freemkv::disc", title = t.number,
+                "title list too large; title dropped");
+            continue;
+        };
+        room = left;
         let mut extents = Vec::new();
         let mut size_bytes = 0u64;
         let mut parts = Vec::new();
@@ -997,6 +1015,7 @@ impl Disc {
         // see `UdfFs::file_extents`). Composing around one silently shorts a
         // title's runtime, so any title naming one is dropped instead.
         let mut unusable: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut room = MAX_HDDVD_EXTENTS;
         for (name, size) in &clips {
             if halt.is_some_and(|h| h.is_cancelled()) {
                 return Err(crate::error::Error::Halted);
@@ -1036,7 +1055,7 @@ impl Disc {
             // `Ok` with NO usable extent (empty/filtered AD list) is unusable
             // too: else a zero-byte `FEATURE_2.EVO` beside a healthy part one
             // silently composed a whole-runtime title missing half the movie.
-            if extents.is_empty() || truncated {
+            if extents.is_empty() || truncated || extents.len() > room {
                 if unusable.insert(name.to_ascii_lowercase()) {
                     // Not the neighbouring 6017: an empty AD list is not an
                     // unrecorded extent, and flattening the two would account a
@@ -1049,6 +1068,7 @@ impl Disc {
                     );
                 }
             } else {
+                room -= extents.len();
                 clip_extents.insert(name.to_ascii_lowercase(), (name.clone(), *size, extents));
             }
         }
