@@ -2530,6 +2530,16 @@ impl<W: Write + Seek> MkvMuxer<W> {
             return Err(crate::error::Error::SinkWroteNothing.into());
         }
         if self.frame_count == 0 {
+            // Skippable, so an all-titles rip goes on; frames that arrived and were all
+            // dropped are still reported.
+            if self.dropped_pre_cluster > 0 {
+                tracing::warn!(
+                    target: "mux",
+                    dropped = self.dropped_pre_cluster,
+                    driver_track = self.primary_video_track.unwrap_or(0),
+                    "every frame of the title was dropped: no keyframe arrived on the cluster-driving track; the title has no output"
+                );
+            }
             return Err(crate::error::Error::MkvInvalid.into());
         }
         // Partial pre-cluster drops don't fail the mux (leading audio ahead of the
