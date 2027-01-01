@@ -6,7 +6,7 @@
 //! through [`super::resolve::output`] like the other write-only sinks; the
 //! ISO/disc scan that builds the title is all they need.
 
-use crate::disc::{Chapter, DiscTitle, TitleProfile};
+use crate::disc::{Chapter, ContentFormat, DiscTitle, TitleProfile};
 use crate::pes::{PesFrame, PesSink};
 use std::fs::File;
 use std::io::{self, Write};
@@ -31,7 +31,8 @@ fn vtt_time(secs: f64) -> String {
 /// One-line WebVTT cue text: `&`, `<`, `>` escaped (so no `-->`), line breaks collapsed.
 fn vtt_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
+    // A chapter name is disc text: other controls are written escaped.
+    for ch in super::demux_sink::escape_controls(s, &['\r', '\n', '\t']).chars() {
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -44,7 +45,7 @@ fn vtt_text(s: &str) -> String {
 }
 
 /// WebVTT chapter cues (`.vtt`). Each chapter spans until the next one starts
-/// (the last runs to its own start — length is unknown without the title tail).
+/// (the last runs for 1 s: its length is unknown without the title tail).
 fn chapters_vtt(chapters: &[Chapter]) -> String {
     let mut s = String::from("WEBVTT\n\n");
     for (i, c) in chapters.iter().enumerate() {
@@ -127,15 +128,18 @@ pub(crate) fn title_json(title: &DiscTitle) -> serde_json::Value {
     // it's the selected main feature). A `json://` sink sees ONE `DiscTitle` with no
     // disc view, so both are fixed `0`/`false`; authoritative values live on `DiscProfile::from_disc`.
     let profile = TitleProfile::from_title(title, 0, false);
-    // Serializing a plain-scalar struct is infallible; fall back to an empty
-    // object rather than panic if that ever changes (the create() path then
-    // surfaces the empty doc as a NoMetadata error).
+    // Serializing a plain-scalar struct is infallible; an empty object stands in rather than
+    // a panic.
     let mut doc = serde_json::to_value(&profile).unwrap_or_else(|_| json!({}));
     // Restore per-stream detail the flat `TitleProfile` VIEW omits (pid, colour
     // signalling, sample rate, raw purpose/qualifier, etc.). Rather than widen that
     // shared type, enrich straight from the source Title, in `from_title`'s kind order.
     enrich_streams(&mut doc, title);
-    doc["format"] = json!(format!("{:?}", title.content_format));
+    doc["format"] = json!(match title.content_format {
+        ContentFormat::BdTs => "BdTs",
+        ContentFormat::MpegPs => "MpegPs",
+        ContentFormat::DvdPs => "DvdPs",
+    });
     doc["playlist_id"] = json!(title.playlist_id);
     doc["clips"] = json!(
         title
