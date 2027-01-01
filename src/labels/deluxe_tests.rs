@@ -4010,3 +4010,46 @@ fn the_title_playlists_are_read_within_a_budget() {
         .count();
     assert!(read <= 512 * 512, "{read}");
 }
+
+// Only `invokespecial` builds an object: any other call of an `<init>` takes no stream slot.
+#[test]
+fn only_invokespecial_keeps_a_slot_for_an_oversized_constructor() {
+    for (opcode, want) in [(INVOKESPECIAL, 1), (INVOKEVIRTUAL, 0), (INVOKESTATIC, 0)] {
+        let pool = ConstantPool::from_entries(vec![
+            CpInfo::Empty,
+            CpInfo::Utf8("AudioSlot".into()),
+            CpInfo::Class { name_index: 1 },
+            CpInfo::Utf8("<init>".into()),
+            CpInfo::Utf8(format!("({})V", "I".repeat(MAX_DESCRIPTOR_BYTES))),
+            CpInfo::NameAndType {
+                name_index: 3,
+                descriptor_index: 4,
+            },
+            CpInfo::Methodref {
+                class_index: 2,
+                name_and_type_index: 5,
+            },
+        ]);
+        let master = lang_enum_master();
+        let attr = super::super::class_reader::CodeAttribute {
+            max_stack: 4,
+            max_locals: 0,
+            code: &[opcode, 0, 6],
+        };
+        let mut decoder = BindingDecoder::new(&pool, &master);
+        decoder.run(&attr);
+        assert_eq!(decoder.constructions.len(), want, "opcode {opcode:#x}");
+        assert_eq!(decoder.drift, 1, "opcode {opcode:#x}");
+    }
+}
+
+#[test]
+fn an_unreadable_class_of_a_rejected_jar_is_not_high_confidence() {
+    let bad = vec![("com/bydeluxe/Lang.class", b"junk".to_vec())];
+    let good = title_jar(title_class(&[MAIN], &[(800, 0)], false), false);
+    let playlists = [("00800.mpls", audio_playlist(b"00001", &ENG_FRA_SPA))];
+    let (mut disc, udf) = bd_disc_jars(&[&bad[..], &good[..]], &playlists);
+    let r = parse(&mut disc, &udf).expect("deluxe labels");
+    assert!(bound(&r, "fra").contains(&(2, Some(0x1101))));
+    assert_eq!(r.confidence, super::super::Confidence::Medium);
+}

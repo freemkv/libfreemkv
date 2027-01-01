@@ -1117,3 +1117,83 @@ fn a_jar_with_too_many_entries_is_not_opened() {
         assert_eq!(warned, !want, "{count}");
     }
 }
+
+// A jar in memory that counts the bytes read from it.
+struct Tallied(Cursor<Vec<u8>>, std::rc::Rc<std::cell::Cell<u64>>);
+
+impl Read for Tallied {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.read(out)?;
+        self.1.set(self.1.get() + n as u64);
+        Ok(n)
+    }
+}
+
+impl Seek for Tallied {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        self.0.seek(to)
+    }
+}
+
+// `headers` directory headers, then `records` end records: each starts one header later than the
+// one before it and states an entry more than there are.
+fn jar_of_failing_records(headers: u16, records: u32) -> Vec<u8> {
+    let mut jar = Vec::new();
+    for _ in 0..headers {
+        jar.extend(CDFH_SIG);
+        jar.resize(jar.len() + 42, 0);
+    }
+    for k in 0..records {
+        let mut record = eocd(46, k * 46, 0);
+        for at in [8, 10] {
+            record[at..at + 2].copy_from_slice(&(headers + 1).to_le_bytes());
+        }
+        jar.extend(record);
+    }
+    jar
+}
+
+// ZIP64 end records back to back, each stating all that follows it but one byte.
+fn jar_of_zip64_records(records: u64) -> Vec<u8> {
+    let locator = records * 56;
+    let mut jar = Vec::new();
+    for n in 0..records {
+        jar.extend(b"PK\x06\x06");
+        jar.extend((locator - n * 56 - 13).to_le_bytes());
+        jar.resize(jar.len() + 44, 0);
+    }
+    jar.extend(ZIP64_LOCATOR_SIG);
+    jar.extend([0u8; 12]); // disk 0; the search starts at 0
+    jar.extend(1u32.to_le_bytes());
+    let mut record = eocd(0, 0, 0);
+    record[10..12].fill(0xFF);
+    jar.extend(record);
+    jar
+}
+
+#[test]
+fn opening_a_crafted_jar_reads_a_bounded_amount() {
+    for jar in [
+        jar_of_failing_records(2500, 800),
+        jar_of_zip64_records(4096),
+    ] {
+        let most = 2 * jar.len() as u64 + (33 << 20);
+        let read = std::rc::Rc::new(std::cell::Cell::new(0));
+        assert!(open_zip(Tallied(Cursor::new(jar), read.clone())).is_none());
+        assert!(read.get() <= most, "read {} of {most}", read.get());
+    }
+}
+
+#[test]
+fn opening_a_crafted_jar_in_place_is_bounded_too() {
+    let (mut disc, udf) = disc_with_jar(jar_of_failing_records(2500, 800));
+    let (opened, events) = crate::testlog::capture(|| {
+        visit_jars_limited(&mut disc, &udf, 0, |_, jar| Some(jar.is_some()))
+    });
+    assert_eq!(opened, Some(false));
+    assert!(
+        events
+            .iter()
+            .any(|e| e.message().contains("costs too much"))
+    );
+}

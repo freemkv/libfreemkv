@@ -890,3 +890,21 @@ fn a_second_fpl_section_is_not_read() {
         .collect();
     assert_eq!(got, [("eng", 1)]);
 }
+
+#[test]
+fn the_unknown_parts_report_is_truncated_only_when_one_is_left_out() {
+    for (distinct, want) in [
+        (MAX_REPORTED_UNKNOWN, "false"),
+        (MAX_REPORTED_UNKNOWN + 1, "true"),
+    ] {
+        let mut acc = UnknownParts::default();
+        for i in 0..distinct {
+            acc.record(&format!("PART{i}"));
+        }
+        // One already listed leaves nothing out.
+        acc.record("PART3");
+        let ((), events) = crate::testlog::capture(|| acc.report());
+        let told = events.iter().find_map(|e| e.field("truncated"));
+        assert_eq!(told, Some(want), "{distinct}");
+    }
+}
