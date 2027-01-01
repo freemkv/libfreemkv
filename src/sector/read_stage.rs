@@ -375,6 +375,7 @@ impl ExtentWalk {
         // A transport failure (a crashed bridge, an unplugged drive) is not a bad sector: every
         // later read fails too. It keeps its own error.
         if e.is_scsi_transport_failure() {
+            tracing::warn!(target: "freemkv::io", lba, error = ?e, "the drive is gone; the read stops");
             return Err(match e {
                 // A bare OS error loses its code on the way out and reads as a failed write.
                 Error::IoError { .. } => Error::ScsiError {
