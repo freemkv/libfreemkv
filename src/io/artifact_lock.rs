@@ -145,8 +145,8 @@ impl ArtifactLock {
         Self::acquire_within(final_path, watch, halt, ARTIFACT_LOCK_WINDOW)
     }
 
-    // One attempt, for a caller that does not wait: `None` while somebody holds it. Without
-    // `acquire`'s proof that the path still names the locked file.
+    // One attempt, for a caller that does not wait: `None` while somebody holds it. A sidecar its
+    // last holder just deleted is opened again; where identities cannot be read the lock is accepted.
     pub(crate) fn try_acquire(final_path: &Path) -> Result<Option<ArtifactLock>> {
         Self::try_acquire_with(final_path, &os::try_lock_exclusive)
     }
@@ -158,19 +158,27 @@ impl ArtifactLock {
         let Some(claim) = Claim::take(&claim_key(&path)) else {
             return Ok(None);
         };
-        let file = os::open_rw(&path).map_err(failed)?;
-        if let Some(e) = os::foreign(&file, &|f| f.metadata()).map_err(failed)? {
-            return Err(failed(e));
-        }
-        match lock(&file) {
-            Ok(true) => Ok(Some(ArtifactLock { file, path, claim })),
-            Ok(false) => Ok(None),
-            // No locks on this volume, so nobody holds the file: do not leave it behind.
-            Err(e) => {
-                drop(file);
-                let _ = std::fs::remove_file(&path);
-                Err(failed(e))
+        let ids = |f: &File, p: &Path| (os::file_id(f), os::path_id(p));
+        let mut attempt = 1;
+        loop {
+            let made = absent(&path);
+            let file = os::open_rw(&path).map_err(failed)?;
+            if let Some(e) = os::foreign(&file, &|f| f.metadata()).map_err(failed)? {
+                return Err(failed(e));
             }
+            match lock(&file) {
+                Ok(true) => {}
+                Ok(false) => return Ok(None),
+                Err(e) => {
+                    remove_unlockable(made, file, &path);
+                    return Err(failed(e));
+                }
+            }
+            let replaced = matches!(same_file(&ids, &file, &path), Ok(Proof::Retry(_)));
+            if !replaced || attempt >= TRY_ATTEMPTS {
+                return Ok(Some(ArtifactLock { file, path, claim }));
+            }
+            attempt += 1;
         }
     }
 
@@ -240,6 +248,7 @@ impl ArtifactLock {
         };
         loop {
             halt.check()?;
+            let made = absent(&path);
             let file = match os::open_rw(&path) {
                 Ok(f) => f,
                 // Windows: a delete-pending sidecar refuses the open; the holder is leaving.
@@ -276,12 +285,23 @@ impl ArtifactLock {
             }
             // SS-8 flock(2): "Only one process may hold an exclusive lock for a given file at
             // a given time." SS-10 LockFileEx: LOCKFILE_EXCLUSIVE_LOCK, FAIL_IMMEDIATELY.
-            while !lock(&file).map_err(|source| Error::IoError { source })? {
-                wait.slice(
-                    halt,
-                    &io::Error::from(io::ErrorKind::WouldBlock),
-                    Cause::Holder,
-                )?;
+            let mut held = false;
+            loop {
+                match lock(&file) {
+                    Ok(true) => break,
+                    Ok(false) => {
+                        held = true;
+                        wait.slice(
+                            halt,
+                            &io::Error::from(io::ErrorKind::WouldBlock),
+                            Cause::Holder,
+                        )?;
+                    }
+                    Err(source) => {
+                        remove_unlockable(made && !held, file, &path);
+                        return Err(Error::IoError { source });
+                    }
+                }
             }
             // The token proof may release and retake the lock, and a peer outside it (1.8.3)
             // may replace the sidecar meanwhile: the inode match must hold after it too.
@@ -347,6 +367,23 @@ struct Hooks<'a> {
     ids: &'a Ids<'a>,
     lock: &'a Lock<'a>,
     names: &'a Names<'a>,
+}
+
+// Attempts `try_acquire` makes at a sidecar its holder keeps deleting under it.
+const TRY_ATTEMPTS: usize = 5;
+
+// Whether nothing is at `path`, so an open would make the file.
+fn absent(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
+// No locks on this volume: an empty sidecar this call made guards nothing.
+fn remove_unlockable(made: bool, file: File, path: &Path) {
+    let ours = made && file.metadata().is_ok_and(|m| m.len() == 0);
+    drop(file);
+    if ours {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 // Whether the locked file is the one the path names, by identity.
