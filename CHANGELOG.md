@@ -469,6 +469,15 @@
 - Program streams: packets hidden behind a damaged padding packet at the end are reported.
 - `SchemeInfo::by_name` accepts `disk`.
 - The muxing examples in the documentation now produce a playable file.
+- AACS: several short clips of one title are put together for a key request. Such a title was refused as having no key.
+- HD DVD: one damaged pack no longer drops a good title key on a short title.
+- DVD: when one search for a key finds none, later scrambled parts of the title are searched again. They were passed on still scrambled.
+- A loose Blu-ray stream with a few bytes missing or added keeps its data past that place, and its last sectors are no longer blanked.
+- UHD with forensic segments: a damaged AACS folder that may hide the segment table is named in the log.
+- The key trace no longer says "no entry" for a source that knows the disc but has no segment keys for it.
+- A live rip of a title whose listed length runs past the end of the disc now finishes. It went on for billions of sectors. The missing part is counted as lost.
+- Opening a disc without keys reads the file list with far fewer drive commands, and a clear title of many clips is no longer sampled in hundreds of places.
+- A crafted disc with very many titles and extents can no longer keep the key step busy for minutes or fill memory.
 
 ## [1.8.15] — 2026-12-30
 
