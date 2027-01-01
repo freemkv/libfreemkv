@@ -754,6 +754,7 @@ fn parse_xpl_titles(xpl: &[u8]) -> Vec<XplTitle> {
         // False once a clip element is cut by the cap, names no `.evo` or lacks a title time
         // (or ends at or before its begin).
         let mut complete = true;
+        let (mut nameless, mut capped) = (0usize, false);
         for c in tnode
             .descendants()
             .filter(|n| local(n, "PrimaryAudioVideoClip"))
@@ -763,10 +764,12 @@ fn parse_xpl_titles(xpl: &[u8]) -> Vec<XplTitle> {
             // means nested `<Title>`s multiply hits, so `break` bounds the walk.
             if clips.len() >= MAX_XPL_CLIPS_PER_TITLE {
                 complete = false;
+                capped = true;
                 break;
             }
             let Some(evo) = c.attribute("src").and_then(evo_from_src) else {
                 complete = false;
+                nameless += 1;
                 continue;
             };
             let begin = c
@@ -788,6 +791,10 @@ fn parse_xpl_titles(xpl: &[u8]) -> Vec<XplTitle> {
                 end_secs,
                 clip_begin_secs,
             });
+        }
+        if nameless > 0 || capped {
+            tracing::warn!(target: "freemkv::disc", title = number, nameless, capped,
+                "playlist title lists clips that are left out");
         }
         if clips.is_empty() {
             continue;
