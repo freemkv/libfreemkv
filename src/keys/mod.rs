@@ -230,6 +230,8 @@ pub(crate) struct Inner {
     pub(crate) hd_extents: Arc<[crate::sector::decrypting::HdExtent]>,
     // `resolve` found no stream file (no `/BDMV/STREAM` or `/HVDVD_TS`, or an empty one).
     pub(crate) no_stream_files: bool,
+    // A File Entry of a cut content folder, for a whole-disc set: no decrypted image.
+    pub(crate) hidden_streams: Option<u32>,
     pub(crate) arrival: Vec<ArrivalPiece>,
     pub(crate) lazy: Vec<(u32, u32)>,
     pub(crate) proven: Vec<usize>,
@@ -276,6 +278,7 @@ impl Inner {
             spans: Vec::new(),
             hd_extents: Arc::from(Vec::new()),
             no_stream_files: false,
+            hidden_streams: None,
             arrival: Vec::new(),
             lazy: Vec::new(),
             proven: Vec::new(),
@@ -692,7 +695,7 @@ impl KeyRing {
             return Ok(self);
         }
         halt.check()?;
-        let files = Self::content_file_list(reader, self.0.capacity, false)?;
+        let (files, _) = Self::content_file_list(reader, self.0.capacity, false)?;
         halt.check()?;
         if files.is_empty() {
             return Ok(self);
@@ -714,24 +717,28 @@ impl KeyRing {
 
     // The content files' extents. An unreadable list fails a whole-disc copy (`whole`) with the
     // read error, as `KeyEvidence` does: an unlisted file would leave as ciphertext. Else none.
+    // With them, for `whole`, the sector of a cut content folder.
     fn content_file_list(
         reader: &mut dyn SectorSource,
         capacity: u32,
         whole: bool,
-    ) -> Result<Vec<Vec<(u32, u32)>>> {
+    ) -> Result<(Vec<Vec<(u32, u32)>>, Option<u32>)> {
         // A set or disc that knows no capacity: the source's own then.
         let capacity = match capacity {
             0 => reader.capacity_sectors(),
             n => n,
         };
-        let files = crate::udf::read_filesystem_sized(reader, capacity)
-            .and_then(|fs| crate::whole_disc::content_files_in(&fs, reader));
+        let files = crate::udf::read_filesystem_sized(reader, capacity).and_then(|fs| {
+            let files = crate::whole_disc::content_files_in(&fs, reader)?;
+            let hidden = crate::whole_disc::hidden_streams(&fs).filter(|_| whole);
+            Ok((files, hidden))
+        });
         match files {
             Ok(f) => Ok(f),
             Err(e) if whole || evidence::fatal_read_of(reader, &e) => Err(e),
             Err(e) => {
                 tracing::warn!(target: "freemkv::keys", error_code = e.code(), "no file list: only the titles' extents are checked for ciphertext");
-                Ok(Vec::new())
+                Ok((Vec::new(), None))
             }
         }
     }
@@ -745,7 +752,7 @@ impl KeyRing {
         halt: Option<&Halt>,
         whole: bool,
     ) -> Result<Self> {
-        let files = Self::content_file_list(reader, disc.capacity_sectors, whole)?;
+        let (files, hidden) = Self::content_file_list(reader, disc.capacity_sectors, whole)?;
         let all: Vec<usize> = (0..disc.titles.len()).collect();
         let mut i = Inner::empty();
         i.aacs = true;
@@ -754,6 +761,7 @@ impl KeyRing {
         i.format = disc.format;
         i.capacity = disc.capacity_sectors;
         i.content_format = disc.content_format;
+        i.hidden_streams = hidden;
         for p in evidence::pieces(disc, &files, &all, true, halt)? {
             i.add_unproven(p);
         }
@@ -887,20 +895,46 @@ impl KeyRing {
     /// The whole-disc decrypting reader for a decrypted image or folder copy over the raw,
     /// random-access `inner`, on each stream file's own unit grid. A readable unit no held
     /// key opens is blanked and counted. E7013 if the set is not for `disc`, does not cover the
-    /// whole disc, or `inner` cannot seek; E7026 if forensic keys are Pending.
+    /// whole disc, or `inner` cannot seek; E7026 if forensic keys are Pending. When damage to
+    /// a content folder hides stream files, reads outside the listed files fail as a read error.
     pub fn whole_disc_reader<S: SectorSource>(
         &self,
         disc: &Disc,
         inner: S,
         halt: Option<&Halt>,
     ) -> Result<WholeDiscReader<S>> {
-        let reader = self.whole_disc_reader_keeping_names(disc, inner, halt)?;
-        crate::whole_disc::prepare_decrypted_names(reader, self.0.aacs, disc.capacity_sectors)
+        let mut reader = self.whole_disc_reader_raw_names(disc, inner, halt)?;
+        // The rename reads the filesystem, which lies outside the listed files.
+        let hidden = reader.hidden_streams.take();
+        let mut reader =
+            crate::whole_disc::prepare_decrypted_names(reader, self.0.aacs, disc.capacity_sectors)?;
+        reader.hidden_streams = hidden;
+        Ok(reader)
     }
 
     /// [`whole_disc_reader`](Self::whole_disc_reader) without the decrypted-name rename, for
     /// an ISO renamed once after its copy ([`plan_image_names`](crate::whole_disc::plan_image_names)).
+    /// A disc whose damaged content folder hides stream files is refused with a read error.
     pub fn whole_disc_reader_keeping_names<S: SectorSource>(
+        &self,
+        disc: &Disc,
+        inner: S,
+        halt: Option<&Halt>,
+    ) -> Result<WholeDiscReader<S>> {
+        let reader = self.whole_disc_reader_raw_names(disc, inner, halt)?;
+        if let Some(sector) = reader.hidden_streams {
+            tracing::warn!(target: "freemkv::keys", sector, "a damaged folder hides stream files; a decrypted image would leave them encrypted");
+            return Err(Error::DiscRead {
+                sector: sector.into(),
+                status: None,
+                sense: None,
+            });
+        }
+        Ok(reader)
+    }
+
+    // The decrypting reader under either name policy, carrying the set's `hidden_streams`.
+    fn whole_disc_reader_raw_names<S: SectorSource>(
         &self,
         disc: &Disc,
         mut inner: S,
@@ -918,7 +952,9 @@ impl KeyRing {
             }
             if aacs_unkeyed(disc) {
                 let keyless = Self::keyless_for_image(disc, &mut inner, halt, true)?;
-                return keyless.decrypting(inner, None, StopKind::Image, false);
+                let mut reader = keyless.decrypting(inner, None, StopKind::Image, false)?;
+                reader.hidden_streams = keyless.0.hidden_streams;
+                return Ok(reader);
             }
             // The DVD content map is every VOB's extents (menus too), set by `with_disc_css`:
             // the title-only `encrypted_content_ranges` would leave menu VOBs out.
@@ -939,7 +975,9 @@ impl KeyRing {
                 };
                 return Err(Error::UdfNotFound { path: path.into() });
             }
-            self.decrypting(inner, None, StopKind::Image, false)?
+            let mut reader = self.decrypting(inner, None, StopKind::Image, false)?;
+            reader.hidden_streams = self.0.hidden_streams;
+            reader
         })
     }
 }

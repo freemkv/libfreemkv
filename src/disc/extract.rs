@@ -134,6 +134,9 @@ impl Disc {
         ctx: &crate::ctx::Ctx,
     ) -> Result<ExtractResult> {
         sink.set_halt(&ctx.halt);
+        // A folder holds listed files only: an unlisted stream is missing, not ciphertext.
+        reader.hidden_streams = None;
+
         // ── Phase 1: read the FS structure + all file extents (raw) ──────
         let fs = udf::read_filesystem_sized(reader, self.capacity_sectors)?;
         let unmapped: Vec<u32> = reader

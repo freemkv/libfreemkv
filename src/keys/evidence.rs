@@ -132,6 +132,8 @@ pub struct KeyEvidence {
     pub(crate) pieces: Vec<Piece>,
     // No stream file was listed (no `/BDMV/STREAM` or `/HVDVD_TS`, or an empty one).
     pub(crate) no_stream_files: bool,
+    // A whole-disc scope only: a File Entry of a content folder that is cut short.
+    pub(crate) hidden_streams: Option<u32>,
     pub(crate) main: Option<MainTitle>,
     pub(crate) container: ContentFormat,
     pub(crate) fmts: Option<super::fmts::Layout>,
@@ -187,6 +189,7 @@ impl KeyEvidence {
             aacs: None,
             pieces: Vec::new(),
             no_stream_files: false,
+            hidden_streams: None,
             main: disc.main_title().map(|t| MainTitle {
                 extents: t.extents.clone(),
                 format: t.content_format,
@@ -266,6 +269,8 @@ impl KeyEvidence {
             None => Vec::new(),
         };
         self.no_stream_files = files.is_empty();
+        let whole_fs = fs.as_ref().filter(|_| whole);
+        self.hidden_streams = whole_fs.and_then(crate::whole_disc::hidden_streams);
         self.pieces = pieces(disc, &files, sel, whole, Some(halt))?;
         // An HD DVD has no forensic layout.
         if self.container.aacs_per_pack() {
