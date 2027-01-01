@@ -10,15 +10,11 @@ use crate::consts::SECTOR_BYTES;
 use crate::error::{Error, Result};
 use crate::keys::evidence::fatal_read_of;
 use crate::sector::SectorSource;
-use crate::udf::BufferedSectorReader;
+use crate::udf::{BufferedSectorReader, MAX_FAILED_REPEATS};
 
 // The usual UDF anchor (ECMA-167 3/8.4.2.1). Any answer, a medium error included, shows the
 // bus works.
 const KNOWN_GOOD_LBA: u32 = crate::udf::ANCHOR_LBA;
-
-// Reads that failed twice, after which none is repeated: with many hanging sectors every
-// repeat costs a whole timeout.
-const MAX_FAILED_REPEATS: u8 = 2;
 
 /// The reader of a scan or a key acquisition. A sector that hangs the drive fails as an
 /// unreadable one ([`Error::DiscRead`]). A Stop, a gone source or a dead bus ends the reading:
@@ -50,6 +46,8 @@ impl<'a> ScanReads<'a> {
     where
         S: SectorSource + ?Sized,
     {
+        // The cap is per step, as over any other reader.
+        inner.failed_repeats = 0;
         Self {
             repeats_singles: true,
             ..Self::new(inner)

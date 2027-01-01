@@ -2359,6 +2359,10 @@ pub(crate) fn parse_dstring(data: &[u8]) -> String {
     decode_cs0(&data[..len])
 }
 
+// Reads that failed twice at the bus, after which none is repeated: with many hanging sectors
+// every repeat costs a whole timeout.
+pub(crate) const MAX_FAILED_REPEATS: u8 = 2;
+
 // Buffered sector reader — coalesces single-sector reads into `batch`-sized SCSI commands,
 // since per-command latency dominates on USB drives.
 pub(crate) struct BufferedSectorReader<'a, S: SectorSource + ?Sized = dyn SectorSource> {
@@ -2373,6 +2377,8 @@ pub(crate) struct BufferedSectorReader<'a, S: SectorSource + ?Sized = dyn Sector
     prefetched: Vec<PrefetchRun>,
     /// The last batch that failed, as (start, sectors): inside it sectors are read one by one.
     failed: Option<(u32, u32)>,
+    // Repeats of a single sector that failed at the bus again, in this step.
+    pub(crate) failed_repeats: u8,
 }
 
 // 2048 bytes/sector → 128 Ki sectors ≈ 256 MiB of permanent prefetch cache.
@@ -2435,6 +2441,7 @@ impl<'a, S: SectorSource + ?Sized> BufferedSectorReader<'a, S> {
             batch,
             prefetched: Vec::new(),
             failed: None,
+            failed_repeats: 0,
         }
     }
 
@@ -2777,8 +2784,12 @@ impl<S: SectorSource + ?Sized> SectorSource for BufferedSectorReader<'_, S> {
                         crate::error::Error::Halted | crate::error::Error::SourceTerminated
                     ),
                 };
-                if block <= 1 && !settled {
+                let hung = hangs(self, &got);
+                if block <= 1 && !settled && !(hung && self.failed_repeats >= MAX_FAILED_REPEATS) {
                     got = self.inner.read_sectors(lba, 1, &mut self.cache, true);
+                    if hung && hangs(self, &got) {
+                        self.failed_repeats += 1;
+                    }
                 }
                 if got? < SECTOR_BYTES {
                     return Err(crate::error::Error::DiscRead {
@@ -2827,6 +2838,11 @@ impl<S: SectorSource + ?Sized> SectorSource for BufferedSectorReader<'_, S> {
     fn random_access(&self) -> bool {
         self.inner.random_access()
     }
+}
+
+// Whether a read failed at the bus: a sector that hangs the drive, or a drive that is gone.
+fn hangs(source: &dyn SectorSource, got: &Result<usize>) -> bool {
+    matches!(got, Err(e) if crate::keys::evidence::fatal_read_of(source, e))
 }
 
 /// Read one 2048-byte sector from `reader` (a drive, an image or a folder); a short read is a
