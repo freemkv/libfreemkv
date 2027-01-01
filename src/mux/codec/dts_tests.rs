@@ -177,7 +177,7 @@ fn garbage_extension_emits_core_only_but_valid_ext_is_kept() {
     let mut parser = DtsParser::new();
     let mut frames = parser.parse(&make_pes(buf, Some(90000)));
     frames.extend(parser.flush());
-    assert!(!frames.is_empty());
+    assert_eq!(frames.len(), 2, "the damaged AU's core and the next AU");
     for f in &frames {
         assert_eq!(f.data.len(), 512, "garbage-extension AU emits core only");
         assert_eq!(&f.data[0..4], &DTS_CORE_SYNC);
@@ -1270,6 +1270,11 @@ fn flush_rejects_sub_spec_core() {
     d[6] = 0x01; // fsize → 16 → size 17
     parser.acc.seed(&d);
     assert!(parser.flush().is_empty(), "sub-spec core rejected at flush");
+    assert_eq!(
+        parser.dropped_frames(),
+        0,
+        "a false sync is not an access unit"
+    );
 }
 
 #[test]

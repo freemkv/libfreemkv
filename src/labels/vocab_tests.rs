@@ -204,6 +204,8 @@ fn purpose_recognizes_ime() {
     assert_eq!(purpose("English ime"), LabelPurpose::Ime);
     // Word-boundary: "ime" inside "time" must not match.
     assert_eq!(purpose("Showtime audio"), LabelPurpose::Normal);
+    // A later whole word counts after an earlier one glued inside another.
+    assert_eq!(purpose("Showtime IME"), LabelPurpose::Ime);
 }
 
 #[test]

@@ -1747,3 +1747,25 @@ fn stn_entries_with_an_impossible_pid_are_dropped() {
     let pl = parse(&build_mpls_raw_items(&items)).expect("parse");
     assert_eq!(pl.streams.len(), 0x1FFE);
 }
+
+#[test]
+fn an_audio_only_primary_item_takes_one_video() {
+    let audio = item_with_counts(
+        b"00001",
+        90_000,
+        [0, 1, 0, 0, 0, 0, 0, 0],
+        &[build_stream_entry_audio(0x1100, 0x81, 6, 1, b"eng")],
+    );
+    let video = |pid| {
+        item_with_counts(
+            b"00002",
+            9_000,
+            [1, 0, 0, 0, 0, 0, 0, 0],
+            &[build_stream_entry_video(pid, 0x1B, 6, 1, None)],
+        )
+    };
+    let raw = build_mpls_raw_items(&[audio, video(0x1011), video(0x1012)]);
+    let pl = parse(&raw).expect("parse");
+    let pids: Vec<u16> = pl.streams.iter().map(|s| s.pid).collect();
+    assert_eq!(pids, [0x1100, 0x1011]);
+}

@@ -1652,6 +1652,7 @@ fn a_backwards_pts_after_a_run_keeps_the_clock() {
     let c = [frame48(&mut seed, 300), frame48(&mut seed, 300)].concat();
     f.extend(p.parse(&make_pes(c, Some(2 * SLOT48))));
     let got = pts(&f);
+    assert_eq!(got.len(), 3, "both frames after the run are emitted");
     assert!(
         got.windows(2).all(|w| w[0] < w[1]),
         "strictly increasing: {got:?}"
@@ -1675,10 +1676,10 @@ fn a_lock_is_not_held_without_bound() {
     assert_eq!(f[0].pts_ns, 2 * D48);
 }
 
-// An implied AU size below a tenth of the stream mean is not believed: a timestamp that
-// claims 42 seven-byte AUs in 307 bytes cannot push the next frame 27 slots on.
+// The run's own PES timestamp places the lock (I4); the clock skip it implies is counted,
+// capped by the bytes (I2).
 #[test]
-fn an_implausible_implied_au_size_is_floored() {
+fn a_mid_run_pts_places_the_lock_and_counts_the_run() {
     let mut seed = 199;
     let mut p = AdtsParser::new();
     p.parse(&make_pes(noisy_frame(&mut seed, 300), Some(0)));
@@ -1691,11 +1692,9 @@ fn an_implausible_implied_au_size_is_floored() {
     .concat();
     let mut f = p.parse(&make_pes(data, Some(90_000)));
     f.extend(p.flush());
-    assert!(
-        f[0].pts_ns <= 1_000_000_000 + 10 * AAC_FRAME_NS,
-        "{}",
-        f[0].pts_ns
-    );
+    assert_eq!(f.len(), 2);
+    assert_eq!(f[0].pts_ns, 1_000_000_000);
+    assert_eq!(p.dropped_frames(), 42);
 }
 
 // A lock whose header walk to the next PTS leaves the chain (a second corruption with tiny

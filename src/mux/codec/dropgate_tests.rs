@@ -113,3 +113,15 @@ fn collateral_drops_never_poison_the_track() {
     assert!(t.dropped_frames() >= TRACK_VERDICT_MIN_AUS, "drops counted");
     assert!(!t.is_poisoned(), "collateral drops must not poison");
 }
+
+#[test]
+fn exactly_half_bad_is_not_poisoned() {
+    let mut t = DropTally::new("test");
+    for _ in 0..TRACK_VERDICT_MIN_AUS / 2 {
+        t.record_kept();
+        t.record_drop(0, 1000, 512, "bad");
+    }
+    assert!(!t.is_poisoned());
+    t.record_drop(0, 1000, 512, "bad");
+    assert!(t.is_poisoned());
+}

@@ -536,12 +536,13 @@ fn handover_survives_a_large_au_instead_of_copying_every_later_one() {
     // AU's opener so the previous one closes.
     const SMALL: usize = 64 * 1024;
     let mut pending = au(0x11, 2 * 1024 * 1024);
+    let mut out = Vec::new();
     for i in 0..20u8 {
         let next = au(0x30 + i, SMALL);
         // Append the next AU's 4-byte opener to close `pending`, push, and
         // carry the rest of `next` forward.
         pending.extend_from_slice(&next[..4]);
-        a.push(&pending, Some(1), None, None, false);
+        out.extend(a.push(&pending, Some(1), None, None, false));
         pending = next[4..].to_vec();
     }
     let hits = a.copy_path_hits;
@@ -550,6 +551,15 @@ fn handover_survives_a_large_au_instead_of_copying_every_later_one() {
         "the copy fallback must re-arm the handover, not fire for every AU \
              after a large one: {hits} copies over 20 access units"
     );
+    assert!(hits >= 1, "the small AU after the large one is copied out");
+    for au in out.iter().filter(|au| au.data.len() < 128 * 1024) {
+        assert!(
+            au.data.capacity() <= 2 * au.data.len(),
+            "a small AU must not keep a large allocation: {} for {}",
+            au.data.capacity(),
+            au.data.len()
+        );
+    }
 }
 
 // AU-opener detection pinned to normative byte values (drift check). The offset must be the
@@ -787,4 +797,45 @@ fn a_start_code_must_be_contiguous_to_open_an_au() {
         find_start_code(&[7, 7, 7, 0, 0, 1, marker], 0, marker),
         Some(3)
     );
+}
+
+#[test]
+fn only_the_opposite_field_of_the_same_frame_is_merged() {
+    use crate::mux::decode_ts::test_es::{H264Sps, h264_slice};
+    let sps = H264Sps {
+        frame_mbs_only: false,
+        ..Default::default()
+    };
+    let unit = |nals: &[Vec<u8>], pts: Option<i64>| {
+        let mut data = vec![0x00, 0x00, 0x01, 0x09, 0xF0];
+        for nal in nals {
+            data.extend_from_slice(&[0x00, 0x00, 0x01]);
+            data.extend_from_slice(nal);
+        }
+        crate::mux::ts::PesPacket {
+            source: None,
+            pid: 0x1011,
+            pts,
+            dts: None,
+            data,
+            discontinuity: false,
+        }
+    };
+    let first = || {
+        let slice = h264_slice(&sps, true, 0, 0, Some(false));
+        unit(&[sps.nal(), slice], Some(90_000))
+    };
+    let second = |frame, bottom| unit(&[h264_slice(&sps, false, 0, frame, Some(bottom))], None);
+    for (frame, bottom) in [(1, true), (0, false)] {
+        let mut m = SecondFieldMerge::default();
+        assert!(m.push(first()).is_empty());
+        let out = m.push(second(frame, bottom));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].data, first().data, "frame {frame}, bottom {bottom}");
+    }
+    let mut m = SecondFieldMerge::default();
+    assert!(m.push(first()).is_empty());
+    assert!(m.push(second(0, true)).is_empty());
+    let merged = m.flush().expect("the pair is held");
+    assert_eq!(merged.data, [first().data, second(0, true).data].concat());
 }

@@ -1738,3 +1738,32 @@ fn junk_after_a_held_unit_closes_it() {
     let mut parser = Ac3Parser::new();
     assert_eq!(parser.parse(&ac3_pes(data, Some(90_000))).len(), 1);
 }
+
+#[test]
+fn a_pts_less_pes_continues_after_a_whole_one() {
+    let frame = make_ac3_frame(0, 2);
+    let (_, f) = parse_all(vec![
+        ac3_pes(frame.clone(), Some(90_000)),
+        ac3_pes(frame, None),
+    ]);
+    assert_eq!(f.len(), 2);
+    assert_eq!(f[1].pts_ns, 1_032_000_000);
+}
+
+// A/52 Table 5.18: each bit rate owns two codes; a 44.1 kHz frame pads the odd one.
+#[test]
+fn ac3_frame_sizes_match_the_bit_rate_table() {
+    let kbps: [usize; 19] = [
+        32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640,
+    ];
+    for (i, &rate) in kbps.iter().enumerate() {
+        for pad in 0..2 {
+            let code = (2 * i + pad) as u8;
+            let size = |fscod: u8| ac3_frame_size(&[0x0B, 0x77, 0, 0, fscod << 6 | code, 0x40]);
+            assert_eq!(size(0), rate * 2 * 2, "48 kHz, code {code}");
+            assert_eq!(size(2), rate * 3 * 2, "32 kHz, code {code}");
+            let words = rate * 1000 * 1536 / 44_100 / 16 + pad;
+            assert_eq!(size(1), words * 2, "44.1 kHz, code {code}");
+        }
+    }
+}
