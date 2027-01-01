@@ -316,11 +316,10 @@ pub fn recover_dk_position(mkb: &[u8], key: &[u8; 16]) -> Option<DeviceKey> {
     // probe reuses this instead of re-deriving it per slot.
     let pk_zero_descent = aesg3(key, 1);
 
-    // Slots are independent so the scan parallelises (~181k slots, ~26s serial on a
-    // UHD MKB). `find_map_any` returns the first match and cancels the rest; a valid
-    // MKB has exactly one matching subset-difference, so which thread finds it is moot.
+    // Slots are independent, so a UHD MKB's ~181k (~26 s serial) share the decrypt pool. A valid
+    // MKB has one matching subset-difference, so which thread finds it is moot.
     use rayon::prelude::*;
-    let found = (0..num_uvs.min(n_cv)).into_par_iter().find_map_any(|i| {
+    let slot = |i: usize| -> Option<(u32, u8)> {
         let u_mask_shift = uvs[5 * i];
         if u_mask_shift >= 32 {
             return None;
@@ -353,7 +352,12 @@ pub fn recover_dk_position(mkb: &[u8], key: &[u8; 16]) -> Option<DeviceKey> {
             }
         }
         None
-    });
+    };
+    let n = num_uvs.min(n_cv);
+    let found = match crate::decrypt::pool_for(n) {
+        Some(pool) => pool.install(|| (0..n).into_par_iter().find_map_any(slot)),
+        None => (0..n).find_map(slot),
+    };
     found.and_then(|(uv, mask)| resolve_dk_node(mkb, key, uv, mask))
 }
 
