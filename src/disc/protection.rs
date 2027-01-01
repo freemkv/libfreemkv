@@ -35,10 +35,10 @@ impl Disc {
             .filter(|v| *v != [0u8; 16])
     }
 
-    /// Whether this disc's keys come from a key lookup (KEYDB or key service):
-    /// true for a disc with AACS state.
+    /// Whether this disc's keys come from a key lookup (KEYDB or key service): true for a disc
+    /// with AACS state, except a DVD, whose content is CSS whatever AACS folder it carries.
     pub fn needs_key_lookup(&self) -> bool {
-        self.aacs.is_some()
+        self.aacs.is_some() && self.content_format != crate::disc::ContentFormat::DvdPs
     }
 
     /// Whether keys are recovered per title at read time (a DVD's CSS title keys)

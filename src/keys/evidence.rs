@@ -185,7 +185,7 @@ impl KeyEvidence {
     /// forensic layout. An unreadable filesystem fails a `WholeDisc` scope and an AACS 2.1
     /// disc, whose forensic layout it holds; another title scope falls back to its title
     /// extents. A Stop, or a drive that no longer answers, ends it in every scope. A clear
-    /// disc, or `KeyScope::None`, reads nothing.
+    /// disc, a DVD, or `KeyScope::None`, reads nothing.
     pub fn from_disc(
         disc: &Disc,
         reader: &mut dyn SectorSource,
@@ -208,7 +208,11 @@ impl KeyEvidence {
             fmts: None,
             hd_extents: Vec::new(),
         };
-        let (Some(inputs), false) = (disc.inputs(), ev.scope == KeyScope::None) else {
+        // A DVD is CSS whatever AACS folder it carries: no AACS source is asked.
+        let inputs = disc
+            .inputs()
+            .filter(|_| disc.content_format != ContentFormat::DvdPs);
+        let (Some(inputs), false) = (inputs, ev.scope == KeyScope::None) else {
             return Ok(ev);
         };
         let sel: Vec<usize> = match &ev.scope {

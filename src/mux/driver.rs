@@ -335,7 +335,10 @@ fn session_pes(
     let disc = session.disc().ok_or_else(not_ready)?;
     let (title, format) = title_of(disc, idx)?;
     let keyless = match set {
-        None if !opts.raw && disc.aacs.is_some() => {
+        None if !opts.raw
+            && disc.aacs.is_some()
+            && disc.content_format != crate::disc::ContentFormat::DvdPs =>
+        {
             if disc.content_format != crate::disc::ContentFormat::BdTs {
                 return Err(Error::NoDiscKey {
                     disc_hash: disc.aacs_disc_hash(),

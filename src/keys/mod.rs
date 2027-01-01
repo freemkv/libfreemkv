@@ -1090,12 +1090,12 @@ fn aacs_unkeyed(disc: &Disc) -> bool {
     disc.aacs.is_some() && disc.content_format != ContentFormat::DvdPs
 }
 
-/// The disc-wide gate with no AACS set: `Ok` for a clear disc or a cracked CSS disc, else
-/// the typed refusal. `raw` always passes. An AACS disc (`aacs` set) refuses with the
-/// scan's handshake or key-service failure when it recorded one, else `NoDiscKey`. An
-/// encrypted disc with neither AACS nor CSS state (`aacs` unset) refuses with the recorded
-/// key-service failure, else `AacsKeyFileUnreadable` (E7031) when any other error was
-/// recorded, else an empty-hash `NoDiscKey`; per-title-key discs (DVD CSS) pass.
+/// The disc-wide gate with no AACS set: `Ok` for a clear disc, a cracked CSS disc or any
+/// other DVD, else the typed refusal. `raw` always passes. An AACS disc (`aacs` set) refuses
+/// with the scan's handshake or key-service failure when it recorded one, else `NoDiscKey`.
+/// An encrypted disc with neither AACS nor CSS state (`aacs` unset) refuses with the
+/// recorded key-service failure, else `AacsKeyFileUnreadable` (E7031) when any other error
+/// was recorded, else an empty-hash `NoDiscKey`; per-title-key discs (DVD CSS) pass.
 pub(crate) fn disc_gate(disc: &Disc, raw: bool) -> Result<()> {
     if raw {
         return Ok(());
@@ -1104,6 +1104,10 @@ pub(crate) fn disc_gate(disc: &Disc, raw: bool) -> Result<()> {
     // per-title `CssKeyMissing`, which would log "empty stub" per title and exit 0.
     if disc.css_uncracked() {
         return Err(Error::CssNoDiscKey);
+    }
+    // A DVD's content is CSS, keyed per title, whatever AACS folder it carries.
+    if disc.content_format == ContentFormat::DvdPs {
+        return Ok(());
     }
     if !matches!(disc.decrypt_keys(), DecryptKeys::None) {
         return Ok(());

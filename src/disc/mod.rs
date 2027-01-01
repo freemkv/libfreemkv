@@ -3884,9 +3884,10 @@ impl Disc {
     }
 
     /// The disc's own decryption keys: CSS, or `None`. AACS keys come only from a
-    /// [`KeyRing`](crate::keys::KeyRing) (KU §2.2), so an AACS disc is `None`.
+    /// [`KeyRing`](crate::keys::KeyRing) (KU §2.2), so an AACS disc is `None`; a DVD is CSS,
+    /// whatever AACS folder it carries.
     pub(crate) fn decrypt_keys(&self) -> crate::decrypt::DecryptKeys {
-        if self.aacs.is_some() {
+        if self.aacs.is_some() && self.content_format != ContentFormat::DvdPs {
             crate::decrypt::DecryptKeys::None
         } else if let Some(ref css) = self.css {
             crate::decrypt::DecryptKeys::Css {

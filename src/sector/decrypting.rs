@@ -315,7 +315,10 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
         disc: &crate::Disc,
         halt: Option<&crate::Halt>,
     ) -> Result<Self> {
-        if disc.keys_per_title() || matches!(self.keys, DecryptKeys::Css { .. }) {
+        if disc.keys_per_title()
+            || disc.content_format == crate::disc::ContentFormat::DvdPs
+            || matches!(self.keys, DecryptKeys::Css { .. })
+        {
             let mut reads = crate::disc::ScanReads::new(&mut self.inner).with_halt(halt);
             let mounted = crate::udf::read_filesystem_sized(&mut reads, disc.capacity_sectors);
             let fs = match reads.verdict(mounted) {
