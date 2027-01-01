@@ -59,8 +59,8 @@ pub struct ExtractResult {
     pub complete: bool,
     /// True when the run stopped early on an interrupt / progress halt.
     pub halted: bool,
-    /// What the copy did with its root `AACS` folder (renamed `SCAA`, or kept); `None` for
-    /// a halted run or a disc without one.
+    /// What the copy did with its root `AACS` folder (renamed `SCAA`, or kept). `None` for a
+    /// halted run, a disc without one, or a reader that keeps the disc's own names (a raw copy).
     pub names: Option<crate::whole_disc::DecryptedNames>,
 }
 
