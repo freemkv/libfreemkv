@@ -343,6 +343,7 @@ struct WarnedOnce {
     blockless: bool,
     inflate: bool,
     unusable: bool,
+    unknown_additions: bool,
 }
 
 // True the first time only.
@@ -1595,7 +1596,26 @@ impl MkvStream {
                         rs.count_unusable(size);
                         continue;
                     }
-                    if block.is_some() && additions.0 > 0 {
+                    // Most outputs leave out a track of unknown codec, so what it loses is
+                    // logged, not counted.
+                    let stream = block
+                        .as_ref()
+                        .and_then(|b| rs.tracks.index_of(block_vint(b).0))
+                        .and_then(|i| self.disc_title.streams.get(i));
+                    let counted = stream.is_some_and(super::mkv::is_mappable);
+                    if additions.0 > 0
+                        && stream.is_some()
+                        && !counted
+                        && first_time(&mut rs.warned.unknown_additions)
+                    {
+                        tracing::warn!(
+                            target: "mux",
+                            bytes = additions.1,
+                            "mkv read-back: BlockAdditions of a track with an unknown codec are \
+                             not carried to any output; not counted as a loss"
+                        );
+                    }
+                    if counted && additions.0 > 0 {
                         // Carries the MVC dependent-view AU for 3D titles; `PesFrame` has no
                         // side-payload field, so a 3D re-mux becomes 2D. Never silent: counted.
                         if first_time(&mut rs.warned.additions) {
