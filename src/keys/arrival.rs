@@ -151,6 +151,14 @@ impl Arrival {
             {
                 continue;
             }
+            // No key is held and the unit is clear TS: its flag is stale (KS-5), not ciphertext.
+            if self.base == 0
+                && !self.pieces[span.3].2
+                && crate::sector::stage::clear_ts(&buf[range.clone()])
+            {
+                clear_copy_permission_indicator(&mut buf[range], self.format);
+                continue;
+            }
             let (id, candidate, _) = self.pieces[span.3];
             let slot = match self.cache.get(id) {
                 Some(Proof::Proven(s)) => {

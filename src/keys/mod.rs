@@ -151,8 +151,8 @@ pub enum ForensicState {
     None,
     /// The index keys and each index's phase are held.
     Resolved,
-    /// Every index-1 anchor read faulted: the forensic keys are asked for later, once, from
-    /// the recovered image (KU §5.4).
+    /// No index-1 anchor was read. When its reads faulted, the keys are asked for once more from
+    /// the recovered image (KU §5.4); a table with no addressable index-1 segment stays pending.
     Pending,
 }
 
@@ -375,7 +375,9 @@ impl KeyRing {
         r
     }
 
-    /// A set holding no keys: for a raw copy, or a disc with no AACS.
+    /// A set holding no keys: for a raw copy (`raw_whole_disc_reader`), or a disc with no AACS.
+    /// Over an AACS disc's known content a title stops with E7022 at the first encrypted unit, and
+    /// a whole-disc copy blanks and counts each one.
     pub fn none() -> KeyRing {
         KeyRing(Arc::new(Inner::empty()))
     }
@@ -466,7 +468,7 @@ impl KeyRing {
         &self.0.lazy
     }
 
-    /// Every index-1 forensic anchor read faulted (KU §5.4): a decrypting single-pass rip
+    /// No index-1 forensic anchor could be read (KU §5.4): a decrypting single-pass rip
     /// or disc→ISO copy must refuse (E7026); a raw capture asks once from its image later.
     pub fn forensic_pending(&self) -> bool {
         self.0.forensic == ForensicState::Pending
@@ -552,7 +554,7 @@ impl KeyRing {
             tracing::error!(
                 target: "freemkv::keys",
                 code = crate::error::E_FMTS_KEY_MISSING,
-                "forensic keys pending (every anchor unreadable): a decrypting single pass \
+                "forensic keys pending: a decrypting single pass \
                  cannot key the forensic segments; copy raw, then convert"
             );
             return Err(Error::FmtsKeyMissing);
@@ -616,7 +618,7 @@ impl KeyRing {
         Ok(
             crate::whole_disc::UnitAligned::new(dec, i.spans.clone()).with_unit_size(
                 if self.content_format() == crate::disc::ContentFormat::BdTs {
-                    3
+                    crate::whole_disc::UNIT
                 } else {
                     1
                 },
@@ -676,6 +678,46 @@ impl KeyRing {
         i.format = disc.format;
         i.capacity = disc.capacity_sectors;
         Some(Self(Arc::new(i)))
+    }
+
+    // `keyless_for_disc` over every content file: an image copy blanks and counts each flagged
+    // BD unit and passes clear ones. An HD DVD has no arrival proof: its pack decrypt refuses
+    // ciphertext outside the (empty) key map, E7013.
+    fn keyless_for_image(disc: &Disc, reader: &mut dyn SectorSource) -> Result<Self> {
+        let files = crate::udf::read_filesystem(reader)
+            .and_then(|fs| crate::whole_disc::content_files_in(&fs, reader));
+        let files = match files {
+            Ok(f) => f,
+            Err(e) if evidence::fatal_read_of(reader, &e) => return Err(e),
+            Err(e) => {
+                tracing::warn!(target: "freemkv::keys", error_code = e.code(), "no file list: only the titles' extents are checked for ciphertext");
+                Vec::new()
+            }
+        };
+        let all: Vec<usize> = (0..disc.titles.len()).collect();
+        let mut i = Inner::empty();
+        i.aacs = true;
+        i.scope = KeyScope::WholeDisc;
+        i.disc_hash = disc.media_id().disc_hash;
+        i.format = disc.format;
+        i.capacity = disc.capacity_sectors;
+        i.content_format = disc.content_format;
+        for p in evidence::pieces(disc, &files, &all, true) {
+            i.spans.extend(p.spans.iter().copied());
+            if disc.content_format == ContentFormat::BdTs {
+                i.arrival.push(ArrivalPiece {
+                    id: p.id(),
+                    spans: p.spans,
+                    candidate: None,
+                    clear: false,
+                });
+            }
+        }
+        i.spans.sort_unstable_by_key(|s| s.0);
+        if disc.content_format == ContentFormat::MpegPs {
+            i.hd_extents = Arc::from(crate::sector::decrypting::HdExtent::of_split_files(&files));
+        }
+        Ok(Self(Arc::new(i)))
     }
 
     // A set keying `ranges` (`[start, end)`) with `key` as proven pieces: the mux tests'
@@ -758,6 +800,11 @@ impl KeyRing {
             if !inner.random_access() {
                 return Err(Self::caller_bug("decrypting reader over a prefetcher"));
             }
+            if aacs_unkeyed(disc)
+                && let Some(keyless) = Self::keyless_for_disc(disc, idx)
+            {
+                return keyless.decrypting(inner, None, keyless.title_stop(), false);
+            }
             return crate::whole_disc::prepare_title(
                 inner,
                 &title.extents,
@@ -803,7 +850,7 @@ impl KeyRing {
     pub fn whole_disc_reader_keeping_names<S: SectorSource>(
         &self,
         disc: &Disc,
-        inner: S,
+        mut inner: S,
         halt: Option<&Halt>,
     ) -> Result<WholeDiscReader<S>> {
         if halt.is_some_and(|h| h.is_cancelled()) {
@@ -815,6 +862,10 @@ impl KeyRing {
         Ok(if !self.0.aacs {
             if !inner.random_access() {
                 return Err(Self::caller_bug("decrypting reader over a prefetcher"));
+            }
+            if aacs_unkeyed(disc) {
+                let keyless = Self::keyless_for_image(disc, &mut inner)?;
+                return keyless.decrypting(inner, None, StopKind::Image, false);
             }
             // The DVD content map is every VOB's extents (menus too), set by `with_disc_css`:
             // the title-only `encrypted_content_ranges` would leave menu VOBs out.
@@ -889,13 +940,30 @@ pub fn check_decryptable(
             if !set.covers(scope) {
                 return Err(KeyRing::caller_bug("scope outside the key set"));
             }
-            if set.forensic_pending() {
+            // As the readers' gate: only content in the forensic clip needs the pending keys.
+            let ranges: Option<Vec<(u32, u32)>> = match scope {
+                KeyScope::Titles(v) => Some(
+                    v.iter()
+                        .filter_map(|&t| disc.titles.get(t))
+                        .flat_map(|t| &t.extents)
+                        .map(|e| (e.start_lba, e.start_lba.saturating_add(e.sector_count)))
+                        .collect(),
+                ),
+                _ => None,
+            };
+            if set.forensic_pending() && set.touches_clip(ranges.as_deref()) {
                 return Err(Error::FmtsKeyMissing);
             }
             Ok(())
         }
         _ => disc_gate(disc, false),
     }
+}
+
+// Whether `disc` holds AACS content that a set with no AACS key would hand out as ciphertext.
+// Not a DVD: its content is CSS, whatever AACS folder it carries.
+fn aacs_unkeyed(disc: &Disc) -> bool {
+    disc.aacs.is_some() && disc.content_format != ContentFormat::DvdPs
 }
 
 /// The disc-wide gate with no AACS set: `Ok` for a clear disc or a cracked CSS disc, else

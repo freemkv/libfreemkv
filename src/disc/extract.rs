@@ -39,10 +39,10 @@ pub struct ExtractOptions<'a> {
     /// Overwrite into a non-empty destination directory. Without it a
     /// non-empty target is refused (mixing two discs' trees).
     pub force: bool,
-    /// The rip's up-front key set (KU §3.1), scope `WholeDisc`. For an AACS disc every file
-    /// is read through the set's reader: proven files by its map, the rest proven on
-    /// arrival, and a readable unit no held key opens stops the run (E7032). `None`
-    /// decrypts no AACS: the caller's `check_decryptable` gate refuses an AACS disc first.
+    /// The rip's up-front key set (KU §3.1), scope `WholeDisc`. For an AACS disc every file is
+    /// read through the set's reader: proven files by its map, the rest proven on arrival. A
+    /// readable unit no held key opens is zero-filled and counted unreadable, as is every
+    /// encrypted unit with `None`; `check_decryptable` refuses such a disc first.
     pub keys: Option<&'a crate::keys::KeyRing>,
 }
 
