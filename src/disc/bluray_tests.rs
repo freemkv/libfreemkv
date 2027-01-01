@@ -3334,7 +3334,7 @@ fn scan_faulty(src: &mut FaultyDisc<MemDisc>, udf: udf::UdfFs) -> Result<Disc> {
 // titles left without them.
 const BD_TITLE_SOURCES: [(u32, usize); 3] = [
     (PART_START + 40_000, 1),
-    (PART_START + 8_000, 0),
+    (PART_START + 8_000, 2),
     (PART_START + 100, 0),
 ];
 
@@ -3512,7 +3512,8 @@ fn a_failing_clip_file_is_read_at_most_eight_times() {
                     &mut true,
                 )
                 .expect("scan");
-                assert!(title.is_none());
+                // A lost `.clpi` leaves the title; a lost stream file does not.
+                assert_eq!(title.is_some(), lba == PART_START + 6000);
             }
         });
         let reads = src.reads.iter().filter(|&&at| at == lba).count();
