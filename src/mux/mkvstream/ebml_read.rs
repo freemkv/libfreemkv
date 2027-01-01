@@ -20,12 +20,16 @@ impl<R: Read> Read for Counted<R> {
     }
 }
 
-// Visit each child of a sized master body, rejecting unknown-size or overrunning children.
+// Visit each child of a master body, rejecting a body or a child of unknown size and a child
+// that overruns the body.
 pub(super) fn for_each_child<R: Read>(
     r: &mut R,
     size: u64,
     mut f: impl FnMut(&mut R, u32, u64) -> io::Result<()>,
 ) -> io::Result<()> {
+    if size == u64::MAX {
+        return Err(crate::error::Error::MkvSourceInvalid.into());
+    }
     let mut remaining = size;
     while remaining > 0 {
         let (cid, cs, hlen) = ebml::read_element_header(r)?;

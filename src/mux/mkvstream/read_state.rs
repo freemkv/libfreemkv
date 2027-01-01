@@ -1,6 +1,7 @@
 //! What the read side holds between blocks, and its loss accounting.
 
-use super::ebml_read::Counted;
+use super::block::{Undone, block_is_malformed, parse_block_counted};
+use super::ebml_read::{Counted, is_bad_lace};
 use super::probe::{MkvProbe, parse_freemkv_version};
 use super::track::{TrackTable, is_own_app};
 use super::{MAX_PENDING_BYTES, MAX_PENDING_FRAMES};
@@ -213,6 +214,45 @@ impl ReadState {
         let past = |end: Option<u64>| end.is_some_and(|end| el.end > end);
         let in_cluster = self.cluster_end.is_some_and(|end| el.start < end);
         past(self.segment_end) || (in_cluster && past(self.cluster_end))
+    }
+
+    // Whether the element being read, if it has a size, fits its parent.
+    pub(super) fn element_fits(&self) -> bool {
+        self.element.is_none_or(|el| !self.overruns_parent(&el))
+    }
+
+    // A block damaged inside a size that fits: dropped, and what follows is checked.
+    pub(super) fn drop_damaged(&mut self, bytes: u64) {
+        self.count_unusable(bytes);
+        self.damaged = true;
+        self.recheck = true;
+    }
+
+    // What a `bytes`-long block holds, or `None` for an unusable one, counted here.
+    pub(super) fn accept(
+        &mut self,
+        block: Vec<u8>,
+        bytes: u64,
+        duration_ns: Option<u64>,
+    ) -> io::Result<Option<Undone>> {
+        if self.tracks.is_lost(&block) || block_is_malformed(&block) {
+            self.count_unusable(bytes);
+            return Ok(None);
+        }
+        let parsed = parse_block_counted(
+            block,
+            self.cluster_ts_ticks.unwrap_or(0),
+            self.ts_scale_ns,
+            &self.tracks,
+            duration_ns,
+            &mut self.refused_left,
+            &mut self.warned.laced,
+        );
+        if parsed.as_ref().is_err_and(is_bad_lace) && self.element_fits() {
+            self.drop_damaged(bytes);
+            return Ok(None);
+        }
+        parsed.map(Some)
     }
 
     // The title ends with its Segment; whatever follows is left unread.
