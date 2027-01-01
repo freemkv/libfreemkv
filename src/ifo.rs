@@ -1244,6 +1244,9 @@ pub(crate) const PGC_CMD_TBL_PTR: usize = 0xE4;
 const PGC_PGM_MAP_PTR: usize = 0xE6;
 const PGC_CELL_PLAYBACK_PTR: usize = 0xE8;
 
+// One entry of the cell playback table.
+const CELL_PLAYBACK_LEN: usize = 24;
+
 // Whether the PGC plays its programs in order and links to no next PGC.
 fn unchained_in_order(data: &[u8], pgc_offset: usize) -> Result<bool> {
     Ok(byte_at(data, pgc_offset + PGC_PG_PLAYBACK_MODE)? == 0
@@ -1627,8 +1630,8 @@ pub(crate) fn parse_pgc(data: &[u8], pgc_offset: usize, chapters: u16) -> Result
             .checked_add(cell_playback_offset)
             .ok_or(Error::IfoParse)?;
         for i in 0..num_cells {
-            let co = cell_base + i * 24;
-            if co + 24 > data.len() {
+            let co = cell_base + i * CELL_PLAYBACK_LEN;
+            if co + CELL_PLAYBACK_LEN > data.len() {
                 break;
             }
             let category = byte_at(data, co)?;
@@ -1677,9 +1680,9 @@ pub(crate) fn parse_pgc(data: &[u8], pgc_offset: usize, chapters: u16) -> Result
             let mut rate: Option<DvdRate> = None;
             let cell_base = pgc_offset + cell_playback_offset;
             for i in 0..num_cells {
-                let co = cell_base + i * 24;
+                let co = cell_base + i * CELL_PLAYBACK_LEN;
                 // Same bound as the cell loop above: a cell that is not kept adds nothing.
-                if co + 24 > data.len() {
+                if co + CELL_PLAYBACK_LEN > data.len() {
                     cell_frames.push((0, 0.0));
                     continue;
                 }
@@ -1871,7 +1874,7 @@ fn command_flow_in_order(data: &[u8], pgc_offset: usize) -> Option<bool> {
     let cell_base =
         pgc_offset + usize::from(be_u16(data, pgc_offset + PGC_CELL_PLAYBACK_PTR).ok()?);
     for i in 0..num_cells {
-        let Some(&n) = data.get(cell_base + i * 24 + 3) else {
+        let Some(&n) = data.get(cell_base + i * CELL_PLAYBACK_LEN + 3) else {
             break;
         };
         if n != 0
