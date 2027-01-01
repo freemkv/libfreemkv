@@ -1140,10 +1140,9 @@ fn track_number_above_u16_is_rejected() {
     let bytes = mkv_with_track_and_cluster(65537, 1, &[]);
     let e = open_err(MkvStream::open(Cursor::new(bytes)));
     assert!(is_mkv_source_invalid(&e));
-    // 65535 fits u16 exactly; it's rejected by the PID guard, not the width
-    // guard (0x1100 + 65533 is outside the 13-bit TS PID space). Pinning WHICH
-    // boundary each guard owns keeps a widened width check from becoming load-bearing.
-    assert!(ts_pid_for_track(65535).is_err());
+    // 65535 fits u16 exactly and passes the width guard; it has no PID of its own
+    // (0x1100 + 65533 is outside the 13-bit TS PID space).
+    assert_eq!(ts_pid_for_track(65535).unwrap(), 0);
     assert_eq!(
         TrackTable {
             nums: vec![65535],

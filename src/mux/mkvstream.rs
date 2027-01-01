@@ -1899,6 +1899,8 @@ fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Result<MkvHea
         }
     }
 
+    assign_free_pids(&mut streams);
+
     // Clamp the (untrusted) scale to a positive i64 for the tick→ns multiply on
     // the read path; default to 1 ms if absent or absurd. Duration and the probe use the
     // same clamped scale as the frames; a non-finite or negative Duration is absent.
@@ -2034,9 +2036,11 @@ const MAX_TRACK_ENTRIES: usize = 512;
 // TrackEntry LanguageBCP47 (RFC 9559 5.1.4.1.21); when present, Language is ignored.
 const LANGUAGE_BCP47: u32 = 0x22_B59D;
 
-// Map an MKV track number to a synthetic BD-TS PID, rejecting overflow of the
-// 13-bit PID space. Track 1 -> video PID (0x1011); others -> 0x1100+(tnum-2),
-// computed in `u32` so the addition can never wrap.
+// A stream whose TrackNumber has no PID of its own; `assign_free_pids` gives it one.
+const UNASSIGNED_PID: u16 = 0;
+
+// Map an MKV track number to a synthetic BD-TS PID: track 1 -> video PID (0x1011); others ->
+// 0x1100+(tnum-2). A number past the 13-bit space gets `UNASSIGNED_PID`; 0 is rejected.
 fn ts_pid_for_track(tnum: u16) -> io::Result<u16> {
     // MKV track numbers are 1-based; 0 is invalid (and would underflow the
     // `tnum - 2` below).
@@ -2048,10 +2052,33 @@ fn ts_pid_for_track(tnum: u16) -> io::Result<u16> {
     } else {
         0x1100u32 + (tnum as u32 - 2)
     };
-    if pid > MAX_TS_PID {
-        return Err(crate::error::Error::MkvSourceInvalid.into());
+    Ok(if pid > MAX_TS_PID {
+        UNASSIGNED_PID
+    } else {
+        pid as u16
+    })
+}
+
+// Give every stream without a PID the lowest free one of the audio/subtitle range.
+fn assign_free_pids(streams: &mut [crate::disc::Stream]) {
+    use crate::disc::Stream;
+    fn pid(s: &mut Stream) -> &mut u16 {
+        match s {
+            Stream::Video(v) => &mut v.pid,
+            Stream::Audio(a) => &mut a.pid,
+            Stream::Subtitle(t) => &mut t.pid,
+        }
     }
-    Ok(pid as u16)
+    let mut used: Vec<u16> = streams.iter_mut().map(|s| *pid(s)).collect();
+    for s in streams {
+        let p = pid(s);
+        if *p == UNASSIGNED_PID
+            && let Some(free) = (0x1100..0x1FFFu16).find(|c| !used.contains(c))
+        {
+            *p = free;
+            used.push(free);
+        }
+    }
 }
 
 // One decoded TrackEntry. `stream` is `None` for a TrackType this crate does not carry, in
@@ -2206,9 +2233,27 @@ struct VideoMeta {
     crop: [u64; 4],
     // (matrix, transfer, primaries, range) as declared; `None` = no Colour element.
     colour: Option<[Option<u64>; 4]>,
+    interlaced: bool,
+    // Colour carries MasteringMetadata, MaxCLL or MaxFALL, which a remux does not carry on.
+    static_hdr: bool,
 }
 
 impl VideoMeta {
+    // The resolution bucket of the coded size and scan type. 1088 is 1080 lines in whole
+    // macroblocks.
+    fn resolution(&self) -> Resolution {
+        let res = match self.pixel_height {
+            1081..=1088 => Resolution::R1080p,
+            h => Resolution::from_height(h),
+        };
+        match res {
+            Resolution::R480p if self.interlaced => Resolution::R480i,
+            Resolution::R576p if self.interlaced => Resolution::R576i,
+            Resolution::R1080p if self.interlaced => Resolution::R1080i,
+            res => res,
+        }
+    }
+
     // Display shape as a reduced `(w, h)` when it differs from the writer's pixel grid for `res`.
     fn display_aspect(&self, res: Resolution) -> Option<(u32, u32)> {
         // RFC 9559: the Display size defaults to the pixel size minus the PixelCrop edges.
@@ -2265,20 +2310,29 @@ fn parse_video(r: &mut impl Read, size: u64) -> io::Result<VideoMeta> {
             PIXEL_CROP_TOP => v.crop[1] = read_uint_bounded(r, cs)?,
             PIXEL_CROP_LEFT => v.crop[2] = read_uint_bounded(r, cs)?,
             PIXEL_CROP_RIGHT => v.crop[3] = read_uint_bounded(r, cs)?,
+            ebml::FLAG_INTERLACED => {
+                v.interlaced = read_uint_bounded(r, cs)? == ebml::INTERLACED_INTERLACED;
+            }
             ebml::COLOUR => {
                 let mut c = [None; 4];
+                let mut static_hdr = false;
                 for_each_child(r, cs, |r, cid, ccs| {
                     let slot = match cid {
                         ebml::MATRIX_COEFFICIENTS => 0,
                         ebml::TRANSFER_CHARACTERISTICS => 1,
                         ebml::PRIMARIES => 2,
                         ebml::RANGE => 3,
+                        ebml::MASTERING_METADATA | ebml::MAX_CLL | ebml::MAX_FALL => {
+                            static_hdr = true;
+                            return skip_bytes(r, ccs);
+                        }
                         _ => return skip_bytes(r, ccs),
                     };
                     c[slot] = Some(read_uint_bounded(r, ccs)?);
                     Ok(())
                 })?;
                 v.colour = Some(c);
+                v.static_hdr |= static_hdr;
             }
             _ => skip_bytes(r, cs)?,
         }
@@ -2287,7 +2341,44 @@ fn parse_video(r: &mut impl Read, size: u64) -> io::Result<VideoMeta> {
     Ok(v)
 }
 
-// H.273 transfer 16 = PQ (HDR10), 18 = HLG; the container cannot tell HDR10+ or DV apart.
+// Whether a BlockAdditionMapping is a Dolby Vision record and, if so, whether the track holds
+// the base layer (bl_present_flag, the last bit of the record's fourth byte).
+fn dolby_vision_bl(mapping: &[u8]) -> Option<bool> {
+    let (mut kind, mut record) = (0u64, Vec::new());
+    let mut body = mapping;
+    for_each_child(&mut body, mapping.len() as u64, |r, id, cs| {
+        match id {
+            ebml::BLOCK_ADD_ID_TYPE => kind = read_uint_bounded(r, cs)?,
+            ebml::BLOCK_ADD_ID_EXTRA_DATA => {
+                record = ebml::read_binary_val(r, checked_size(cs, MAX_STRING_LEN)?)?;
+            }
+            _ => skip_bytes(r, cs)?,
+        }
+        Ok(())
+    })
+    .ok()?;
+    use super::mkv::{BLOCK_ADD_ID_TYPE_DVCC, BLOCK_ADD_ID_TYPE_DVVC};
+    if kind != BLOCK_ADD_ID_TYPE_DVCC && kind != BLOCK_ADD_ID_TYPE_DVVC {
+        return None;
+    }
+    record.get(3).map(|b| b & 1 == 1)
+}
+
+// `A_DTS` covers the whole DTS family. This crate names a DTS-HD track by its generated brand
+// ("DTS-HD Master Audio 5.1"), which tells the variants apart; any other name reads as DTS.
+fn dts_codec_from_name(name: &str) -> Codec {
+    [Codec::DtsHdMa, Codec::DtsHdHr]
+        .into_iter()
+        .find(|c| {
+            let brand = crate::labels::generate_audio_label(c, &AudioChannels::Unknown, false);
+            name.strip_prefix(&*brand)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+        })
+        .unwrap_or(Codec::Dts)
+}
+
+// H.273 transfer 16 = PQ (HDR10), 18 = HLG. Dolby Vision is told by its BlockAdditionMapping;
+// HDR10+ is not told apart.
 fn hdr_from_transfer(transfer: u8) -> HdrFormat {
     match transfer {
         16 => HdrFormat::Hdr10,
@@ -2482,6 +2573,7 @@ fn parse_track(r: &mut impl Read, size: u64) -> io::Result<ParsedTrack> {
     let mut bit_depth = 0u64;
     let mut codec_priv: Option<Vec<u8>> = None;
     let mut enc = Encodings::default();
+    let mut dv_bl: Option<bool> = None;
 
     let mut remaining = size;
     while remaining > 0 {
@@ -2526,6 +2618,11 @@ fn parse_track(r: &mut impl Read, size: u64) -> io::Result<ParsedTrack> {
             ebml::TRACK_NAME => name = read_string_bounded(r, cs)?,
             ebml::FLAG_FORCED => forced = read_uint_bounded(r, cs)? != 0,
             ebml::VIDEO => video = parse_video(r, cs)?,
+            // Optional metadata: a mapping that does not parse is ignored, not fatal.
+            ebml::BLOCK_ADDITION_MAPPING if cs <= MAX_STRING_LEN => {
+                let body = ebml::read_binary_val(r, checked_size(cs, MAX_STRING_LEN)?)?;
+                dv_bl = dv_bl.or(dolby_vision_bl(&body));
+            }
             CONTENT_ENCODINGS => enc = parse_content_encodings(r, cs)?,
             ebml::AUDIO => {
                 let mut arem = cs;
@@ -2628,7 +2725,7 @@ fn parse_track(r: &mut impl Read, size: u64) -> io::Result<ParsedTrack> {
     } else if cid == ebml::CODEC_TRUEHD {
         Codec::TrueHd
     } else if cid == ebml::CODEC_DTS {
-        Codec::Dts
+        dts_codec_from_name(&name)
     } else if cid == ebml::CODEC_AAC {
         Codec::Aac
     } else if cid == ebml::CODEC_MP2 {
@@ -2646,7 +2743,7 @@ fn parse_track(r: &mut impl Read, size: u64) -> io::Result<ParsedTrack> {
     } else {
         Codec::Unknown(0)
     };
-    let res = Resolution::from_height(video.pixel_height);
+    let res = video.resolution();
     let chs = AudioChannels::from_count(ch);
     // The standard rate within 0.1% of SamplingFrequency; any other rate is Unknown, never a
     // neighbouring bucket.
@@ -2656,8 +2753,8 @@ fn parse_track(r: &mut impl Read, size: u64) -> io::Result<ParsedTrack> {
         .map_or(SampleRate::Unknown, SampleRate::from_hz);
 
     // Map MKV track numbers to BD-TS PIDs, computed in u32 so `0x1100 + (tnum - 2)`
-    // can't wrap u16 (a 13-bit PID tops out at 0x1FFF); out of range is rejected. Only
-    // carried track types need one: a dropped type never fails the file.
+    // can't wrap u16 (a 13-bit PID tops out at 0x1FFF). Only carried track types need one:
+    // a dropped type never fails the file.
     let ts_pid = match ttype {
         1 | 2 | 17 => ts_pid_for_track(tnum)?,
         _ => 0,
@@ -2672,13 +2769,32 @@ fn parse_track(r: &mut impl Read, size: u64) -> io::Result<ParsedTrack> {
     let cicp = video.cicp();
     let stream = match ttype {
         1 => {
-            let is_secondary = name.contains("Dolby Vision EL") || name.contains("DV EL");
+            if video.pixel_height == 0 {
+                tracing::warn!(
+                    target: "mux",
+                    track_number = tnum,
+                    "the MKV video track declares no PixelHeight; it is read as 480 lines"
+                );
+            }
+            if video.static_hdr {
+                tracing::debug!(
+                    target: "mux",
+                    track_number = tnum,
+                    "mkv read-back: the container's HDR10 mastering and light-level values are not carried to the output; the copy in the video stream is kept"
+                );
+            }
+            let is_secondary =
+                name.contains("Dolby Vision EL") || name.contains("DV EL") || dv_bl == Some(false);
             Some(crate::disc::Stream::Video(VideoStream {
                 pid: ts_pid,
                 codec,
                 resolution: res,
                 frame_rate: default_dur.map_or(FrameRate::Unknown, frame_rate_from_ns),
-                hdr: cicp.map_or(HdrFormat::Sdr, |c| hdr_from_transfer(c.transfer)),
+                hdr: if dv_bl.is_some() {
+                    HdrFormat::DolbyVision
+                } else {
+                    cicp.map_or(HdrFormat::Sdr, |c| hdr_from_transfer(c.transfer))
+                },
                 color_space: cicp.map_or(ColorSpace::Bt709, |c| {
                     color_space_from_primaries(c.primaries)
                 }),
@@ -2706,7 +2822,11 @@ fn parse_track(r: &mut impl Read, size: u64) -> io::Result<ParsedTrack> {
             language: lang.as_str().into(),
             forced,
             qualifier: crate::disc::LabelQualifier::None,
-            codec_data: None,
+            // The VobSub `.idx` header, palette included: `mpg://` reads it from here.
+            codec_data: codec_priv
+                .as_deref()
+                .filter(|_| codec == Codec::DvdSub)
+                .map(Into::into),
         })),
         _ => None,
     };

@@ -71,7 +71,10 @@ const COLOUR_RANGE_LIMITED: u8 = 1;
 /// BlockAddIDType "dvcC" — the DOVIDecoderConfigurationRecord fourcc, big-endian
 /// ASCII 'd''v''c''C'. Matroska BlockAdditionMapping/BlockAddIDType for a Dolby
 /// Vision configuration record (RFC 9559 + Dolby Vision-in-Matroska spec).
-const BLOCK_ADD_ID_TYPE_DVCC: u64 = 0x6476_6343;
+pub(super) const BLOCK_ADD_ID_TYPE_DVCC: u64 = 0x6476_6343;
+
+/// ASCII "dvvC": the same record's type for Dolby Vision profiles above 7.
+pub(super) const BLOCK_ADD_ID_TYPE_DVVC: u64 = 0x6476_7643;
 
 // BlockAddIDType "mvcC" — MVCDecoderConfigurationRecord fourcc, big-endian ASCII 'm''v''c''C'.
 const BLOCK_ADD_ID_TYPE_MVCC: u64 = 0x6D76_6343;
