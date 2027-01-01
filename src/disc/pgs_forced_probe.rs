@@ -591,7 +591,7 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
         .flat_map(|(e, _)| {
             plan_windows(e.sector_count, share(e.sector_count))
                 .into_iter()
-                .filter_map(|w| Some((e.start_lba.checked_add(w.offset)?, w.len)))
+                .filter_map(move |w| Some((e.start_lba.checked_add(w.offset)?, w.len)))
         })
         .collect();
     cells.sort_unstable();
