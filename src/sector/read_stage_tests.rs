@@ -1831,3 +1831,99 @@ fn an_image_whose_disk_is_gone_ends_the_copy() {
     assert!(matches!(end, Err(Error::IoError { .. })), "{end:?}");
     assert!(walk.loss().bytes() <= 6 << 20);
 }
+
+// A drive that lost its CSS unlock: every read is refused 05/6F/03.
+struct LockedReader;
+
+impl SectorSource for LockedReader {
+    fn capacity_sectors(&self) -> u32 {
+        4
+    }
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        _count: u16,
+        _buf: &mut [u8],
+        _recovery: bool,
+    ) -> crate::error::Result<usize> {
+        Err(Error::DiscRead {
+            sector: u64::from(lba),
+            status: Some(2),
+            sense: Some(crate::scsi::ScsiSense {
+                sense_key: 0x05,
+                asc: 0x6F,
+                ascq: 0x03,
+            }),
+        })
+    }
+}
+
+#[test]
+fn a_locked_drive_is_named_once() {
+    let policy = ReadPolicy::Live {
+        batch: 1,
+        skip_errors: true,
+    };
+    let mut walk = walk_over(4, policy, 1, &Ctx::default());
+    let mut buf = Vec::new();
+    let ((), events) =
+        crate::testlog::capture(|| while walk.next(&mut LockedReader, &mut buf).unwrap() {});
+    let warns = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.target == "freemkv::css")
+        .count();
+    assert_eq!(warns, 1, "{events:?}");
+    assert_eq!(walk.loss().bytes(), 4 * 2048);
+}
+
+// A drive that reads everything, behind a decrypt stage that refuses the unit at 30..33.
+struct RefusedUnit {
+    log: Vec<(u32, u16)>,
+}
+
+impl SectorSource for RefusedUnit {
+    fn capacity_sectors(&self) -> u32 {
+        2040
+    }
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        _recovery: bool,
+    ) -> crate::error::Result<usize> {
+        self.log.push((lba, count));
+        if lba < 33 && lba + u32::from(count) > 30 {
+            return Err(Error::DecryptFailed);
+        }
+        let bytes = usize::from(count) * 2048;
+        buf[..bytes].fill(1);
+        Ok(bytes)
+    }
+}
+
+#[test]
+fn a_refused_unit_does_not_shrink_the_rest_of_the_rip() {
+    let resized = std::sync::Arc::new(std::sync::Mutex::new(0u32));
+    let tap = resized.clone();
+    let ctx = Ctx::default().with_events(std::sync::Arc::new(move |e: &Event<'_>| {
+        if matches!(e, Event::BatchSizeChanged { .. }) {
+            *tap.lock().unwrap() += 1;
+        }
+    }));
+    let policy = ReadPolicy::Live {
+        batch: 510,
+        skip_errors: true,
+    };
+    let mut walk = walk_over(2040, policy, 3, &ctx);
+    let mut reader = RefusedUnit { log: Vec::new() };
+    let mut buf = Vec::new();
+    while walk.next(&mut reader, &mut buf).unwrap() {}
+    assert_eq!(walk.loss().bytes(), 3 * 2048);
+    assert_eq!(*resized.lock().unwrap(), 0, "{:?}", reader.log);
+    assert!(
+        reader.log.iter().any(|&(l, n)| l >= 510 && n == 510),
+        "full batches again past the refused range: {:?}",
+        reader.log
+    );
+}

@@ -2238,3 +2238,153 @@ fn a_damaged_clear_sector_costs_no_hd_pack_after_it() {
     assert!(packs(&got, 9, 9) == packs(&plain, 9, 9));
     assert_eq!(dec.blanked_units(), 0);
 }
+
+// A video pack nothing can check, among packs proven to be ciphertext, is ciphertext too.
+#[test]
+fn unjudged_packs_beside_ciphertext_are_lost_too() {
+    let data = hd_av_clip(40, &[0], |i| i == 5).1;
+    let mut dec = keyless_hd_reader(data.clone());
+    let got = hd_read(&mut dec, 0, 40).unwrap();
+    assert!(packs(&got, 0, 1) == packs(&data, 0, 1));
+    assert!(
+        got[2048..].iter().all(|&b| b == 0),
+        "packs 1..40 are blanked"
+    );
+    assert_eq!(dec.blanked_bytes(), 39 * 2048);
+}
+
+// With nothing proven they pass as they are, and the log says so, once.
+#[test]
+fn unjudged_packs_alone_pass_and_are_reported_once() {
+    let data = hd_av_clip(20, &[0], |_| false).1;
+    let mut dec = keyless_hd_reader(data.clone());
+    let ((a, b), events) =
+        crate::testlog::capture(|| (hd_read(&mut dec, 0, 10), hd_read(&mut dec, 10, 10)));
+    assert!(a.unwrap() == packs(&data, 0, 10));
+    assert!(b.unwrap() == packs(&data, 10, 10));
+    assert_eq!(dec.blanked_bytes(), 0);
+    let warns = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.target == "freemkv::decrypt")
+        .count();
+    assert_eq!(warns, 1, "{events:?}");
+}
+
+#[test]
+fn a_plain_pack_with_stray_bits_in_a_hidden_vob_is_kept() {
+    use crate::udf::fixture::{DirSpec, MemDisc, PART_START, build_udf_skeleton, file, lay_dir};
+    let files = (1..=45)
+        .map(|n| {
+            file(
+                &format!("VTS_{n:02}_1.VOB"),
+                100 + n,
+                10_000 + n * 10,
+                2048,
+                false,
+            )
+        })
+        .collect();
+    let mut disc = MemDisc::new();
+    build_udf_skeleton(&mut disc, 10);
+    lay_dir(
+        &mut disc,
+        &DirSpec {
+            name: String::new(),
+            icb_lba: 10,
+            dir_data_lba: 20,
+            files,
+            subdirs: vec![],
+        },
+    );
+    // The list's second sector is lost: the VOBs it names get no group.
+    disc.put_bytes(PART_START + 21, &[0; 2048]);
+    let at = PART_START + 50_000;
+    let key = [0x42, 0x13, 0x37, 0xBE, 0xEF];
+    let (first, first_plain) = crate::css::checkable_sectors(&key, 8, 1);
+    let (mut second, mut want) = crate::css::checkable_sectors(&key, 2, 3);
+    let mut stray = crate::css::checkable_sectors(&key, 1, 1).1;
+    stray[0x14] |= 0x10;
+    second.extend_from_slice(&stray);
+    want.extend_from_slice(&stray);
+    disc.put_bytes(at, &first);
+    disc.put_bytes(at + 8, &second);
+    let d = crate::Disc {
+        volume_id: String::new(),
+        meta_title: None,
+        format: crate::DiscFormat::Dvd,
+        capacity_sectors: at + 20,
+        capacity_bytes: u64::from(at + 20) * 2048,
+        layers: 1,
+        titles: Vec::new(),
+        region: crate::disc::DiscRegion::Free,
+        aacs: None,
+        css: None,
+        encrypted: true,
+        aacs_error: None,
+        css_error: None,
+        layer_map: None,
+        content_format: crate::ContentFormat::MpegPs,
+    };
+    let keys = DecryptKeys::Css { title_key: key };
+    let mut reader = DecryptingSectorSource::new(disc, keys)
+        .with_disc_css(&d, None)
+        .unwrap();
+    let mut buf = vec![0u8; 8 * 2048];
+    reader.read_sectors(at, 8, &mut buf, false).unwrap();
+    assert!(buf == first_plain, "the key is proven on these");
+    let mut buf = vec![0u8; 3 * 2048];
+    reader.read_sectors(at + 8, 3, &mut buf, false).unwrap();
+    assert!(buf == want, "the plain pack is left as it is");
+    assert_eq!(reader.blanked_bytes(), 0);
+}
+
+// The head holds no NV_PCK: one further on still names the file an HD DVD's.
+#[test]
+fn a_loose_hd_dvd_file_is_known_by_a_late_navigation_pack() {
+    let stage = |data: Vec<u8>| {
+        let opts = StageOptions {
+            raw: false,
+            keys: None,
+            ctx: Default::default(),
+        };
+        let src = crate::test_util::MemSource::new(data);
+        DecryptingSectorSource::new(src, Keying::detect(opts))
+    };
+    let mut refused = stage(hd_av_clip(64, &[40], |_| true).1);
+    let mut buf = vec![0u8; 2048];
+    for _ in 0..2 {
+        let e = refused.read_sectors(0, 1, &mut buf, false).unwrap_err();
+        assert_eq!(e.code(), crate::error::E_NO_DISC_KEY);
+    }
+
+    // A clear head, then the NV_PCK and three packs nothing can check.
+    let (plain, enc) = hd_av_clip(44, &[40], |i| i < 40);
+    let mut data = packs(&plain, 0, 40).to_vec();
+    data.extend_from_slice(packs(&enc, 40, 4));
+    let mut late = stage(data);
+    late.read_sectors(40, 1, &mut buf, false).unwrap();
+    let mut buf = vec![0u8; 3 * 2048];
+    let e = late.read_sectors(41, 3, &mut buf, false).unwrap_err();
+    assert_eq!(e.code(), crate::error::E_NO_DISC_KEY);
+}
+
+#[test]
+fn a_look_back_does_not_read_a_failed_sector_again() {
+    let fault: HdFault = Box::new(|lba, n, _| covers(lba, n, 20).then(|| bad_sector(20)));
+    let mut dec = hd_reader(hd_clip(40, &[0]).1, fault);
+    hd_read(&mut dec, 0, 20).unwrap();
+    assert!(hd_read(&mut dec, 20, 1).is_err());
+    // The recovery read of the single sector, as the live walk ends on.
+    let mut buf = vec![0u8; 2048];
+    dec.set_unit_base(20);
+    assert!(dec.read_sectors(20, 1, &mut buf, true).is_err());
+    let got = hd_read(&mut dec, 21, 8).unwrap();
+    assert!(
+        got.iter().all(|&b| b == 0),
+        "no CPI is known across the bad sector"
+    );
+    assert_eq!(dec.blanked_bytes(), 8 * 2048);
+    let covering = dec.inner().reads.iter();
+    let covering = covering.filter(|&&(l, n)| covers(l, n, 20)).count();
+    assert_eq!(covering, 2, "{:?}", dec.inner().reads);
+}
