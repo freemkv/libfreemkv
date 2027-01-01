@@ -900,7 +900,7 @@ impl KeyRing {
             if !inner.random_access() {
                 return Err(Self::caller_bug("decrypting reader over a prefetcher"));
             }
-            if disc.needs_key_lookup() {
+            if title_needs_keyless(disc) {
                 // A BD file's unit grid runs across its extents (KS-1), which only the
                 // file list gives.
                 let keyless = if disc.content_format == ContentFormat::BdTs {
@@ -997,7 +997,7 @@ impl KeyRing {
             if !inner.random_access() {
                 return Err(Self::caller_bug("decrypting reader over a prefetcher"));
             }
-            if disc.needs_key_lookup() {
+            if disc.needs_key_lookup() || lost_aacs_state(disc) {
                 let keyless = Self::keyless_for_image(disc, &mut inner, halt, true)?;
                 let mut reader = keyless.decrypting(inner, None, StopKind::Image, false)?;
                 reader.hidden_streams = keyless.0.hidden_streams;
@@ -1027,6 +1027,22 @@ impl KeyRing {
             reader
         })
     }
+}
+
+// AACS content whose title-key file was not read: encrypted, with neither AACS nor CSS state.
+fn lost_aacs_state(disc: &Disc) -> bool {
+    disc.encrypted
+        && disc.aacs.is_none()
+        && disc.css.is_none()
+        && disc.css_error.is_none()
+        && disc.format != DiscFormat::Dvd
+        && disc.content_format != ContentFormat::DvdPs
+}
+
+// Whether a title of `disc` read with no key set goes through a keyless one. An HD DVD title
+// with no AACS state does not: `prepare_title` refuses its scrambled packs.
+pub(crate) fn title_needs_keyless(disc: &Disc) -> bool {
+    disc.needs_key_lookup() || (lost_aacs_state(disc) && disc.content_format == ContentFormat::BdTs)
 }
 
 /// Whether `disc` can be decrypted with `keys` (KU §3.5). CSS is read from `disc.css` /
