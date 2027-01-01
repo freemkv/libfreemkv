@@ -425,30 +425,6 @@ pub fn read_encrypted_units(
     encrypted_units_until(reader, &title.extents, format, n, &[], None, &flagged)
 }
 
-// Test helper: the flagged units of bare extents.
-#[cfg(test)]
-pub(crate) fn encrypted_units_in(
-    reader: &mut dyn crate::sector::SectorSource,
-    extents: &[crate::disc::Extent],
-    format: crate::disc::ContentFormat,
-    n: usize,
-) -> Vec<Vec<u8>> {
-    encrypted_units_outside(reader, extents, format, n, &[])
-}
-
-// Test helper: `encrypted_units_in` taking no unit that touches a `skip` range `[start, end)`.
-#[cfg(test)]
-pub(crate) fn encrypted_units_outside(
-    reader: &mut dyn crate::sector::SectorSource,
-    extents: &[crate::disc::Extent],
-    format: crate::disc::ContentFormat,
-    n: usize,
-    skip: &[(u32, u32)],
-) -> Vec<Vec<u8>> {
-    let flagged = |u: &[u8]| crate::aacs::content::aacs_unit_encrypted(u, format);
-    encrypted_units_until(reader, extents, format, n, skip, None, &flagged)
-}
-
 // Up to `n` units of `extents` that `wanted` accepts, none touching a `skip` range `[start, end)`
 // (FMTS segments: their units carry a forensic key). A Stop on `halt` ends it before the next
 // read, with what it has.

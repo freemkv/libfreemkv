@@ -38,8 +38,9 @@ pub trait SectorSource: Send {
 
     /// Read `count` sectors starting at `lba` into `buf`.
     /// `buf` must be at least `count * 2048` bytes.
-    /// `recovery`: true = full retry/reset loop (ripping), false = single
-    /// attempt (verify). File-backed sources ignore the flag.
+    /// `recovery`: true = the long per-command timeout for a marginal sector (on a live drive
+    /// 60 s, and on Linux the block-device fallback), false = the short one. Neither retries or
+    /// resets: a caller that wants retries repeats the read. File-backed sources ignore the flag.
     ///
     /// Returns the number of bytes written into `buf` on success.
     ///

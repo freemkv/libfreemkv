@@ -3894,8 +3894,15 @@ fn damaged_main_samples_still_reach_the_online_source_after_a_keydb_miss() {
         sector_count: sectors,
     };
     let min = crate::keysource::MIN_SAMPLE_UNITS;
-    let sampled =
-        crate::keysource::encrypted_units_in(&mut src, &[extent], ContentFormat::BdTs, min);
+    let sampled = crate::keysource::encrypted_units_until(
+        &mut src,
+        &[extent],
+        ContentFormat::BdTs,
+        min,
+        &[],
+        None,
+        &|u| crate::keys::evidence::holds_ciphertext(u, ContentFormat::BdTs),
+    );
     assert!(
         (1..min).contains(&sampled.len()),
         "the fixture must leave too few samples, got {}",
@@ -4303,7 +4310,15 @@ fn samples_keep_the_files_unit_grid_across_extents() {
         start_lba,
         sector_count,
     });
-    let got = crate::keysource::encrypted_units_in(&mut fx.source(), &cut, ContentFormat::BdTs, 8);
+    let got = crate::keysource::encrypted_units_until(
+        &mut fx.source(),
+        &cut,
+        ContentFormat::BdTs,
+        8,
+        &[],
+        None,
+        &|u| crate::keys::evidence::holds_ciphertext(u, ContentFormat::BdTs),
+    );
     assert_eq!(got.len(), 8);
     assert!(
         got.iter().all(|u| opens(u, &K1)),
