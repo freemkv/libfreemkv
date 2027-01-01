@@ -558,6 +558,10 @@ impl Drop for WritebackFile {
             && !self.sync_failed
             && !self.flush.gave_up()
             && self.check_writeback().is_ok();
+        // No release is safe here: a later run may already have this file open.
+        if self.hinted && !late && !self.trims_now() {
+            tracing::warn!(target: "mux", "WritebackFile size-hint reservation kept: the file may hold more disk space than its length");
+        }
         // Muxers close via `flush` + drop, never `sync_all`: release the reservation here too.
         if let Err(e) = self.release_reservation() {
             tracing::error!(target: "mux", error = %e, "WritebackFile closed with a wrong length");
