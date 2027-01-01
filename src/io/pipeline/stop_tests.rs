@@ -168,10 +168,11 @@ fn join_rearms_on_consumer_progress() {
         count: count.clone(),
     };
     let pipe = Pipeline::spawn(16, sink).unwrap();
+    // The consumer starts at the first send, so the clock does too.
+    let t = Instant::now();
     for _ in 0..16 {
         pipe.send(()).unwrap();
     }
-    let t = Instant::now();
     let r = pipe.finish_with_halt_timing(None, timing());
     assert!(
         matches!(r, Ok(16)),

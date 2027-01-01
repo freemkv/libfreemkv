@@ -492,3 +492,73 @@ fn a_failed_copy_removes_the_file_it_wrote_not_the_link() {
     assert!(std::fs::symlink_metadata(&link).is_ok(), "the link is gone");
     assert!(!real.exists(), "the truncated image was left behind");
 }
+
+// An output that stops answering may still hold every byte: the image stays.
+#[test]
+fn a_copy_whose_output_stops_answering_keeps_its_image() {
+    type SyncDir = fn(&Path) -> std::io::Result<()>;
+    let gave_up: [(SyncDir, Error); 2] = [
+        (|_| Err(Error::SyncTimeout.into()), Error::SyncTimeout),
+        (|_| Err(Error::SyncWorkerLost.into()), Error::SyncWorkerLost),
+    ];
+    for (sync_dir, want) in gave_up {
+        let td = tempfile::tempdir().unwrap();
+        let dest = td.path().join("slow.iso");
+        let mut src = PatternSource {
+            sectors: 4,
+            short_after: None,
+        };
+        let r = write_image_with(&mut src, &dest, 4, &Ctx::default(), sync_dir);
+        let e = r.expect_err("the directory fsync gave up");
+        assert_eq!(e.code(), want.code(), "{e:?}");
+        let len = std::fs::metadata(&dest).expect("the image is kept").len();
+        assert_eq!(len, 4 * SECTOR_BYTES as u64);
+    }
+}
+
+// Removes the destination, puts another file there, then fails the read.
+#[cfg(unix)]
+struct ReplacesDest(std::path::PathBuf);
+
+#[cfg(unix)]
+impl SectorSource for ReplacesDest {
+    fn read_sectors(&mut self, _: u32, _: u16, _: &mut [u8], _: bool) -> FmResult<usize> {
+        std::fs::remove_file(&self.0).unwrap();
+        std::fs::write(&self.0, b"another writer's file").unwrap();
+        Ok(0)
+    }
+}
+
+// Cleanup removes only the file this copy wrote, not whatever now has its name.
+#[cfg(unix)]
+#[test]
+fn a_failed_copy_leaves_a_file_put_in_its_place() {
+    let td = tempfile::tempdir().unwrap();
+    let dest = td.path().join("replaced.iso");
+    let mut src = ReplacesDest(dest.clone());
+    let r = write_image(&mut src, &dest, 4, &Ctx::default());
+    assert!(matches!(r, Err(Error::ShortImageRead { .. })), "{r:?}");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"another writer's file");
+}
+
+// A FIFO stands for any destination that is no regular file, such as a device node.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_failed_copy_never_removes_what_is_no_regular_file() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::FileTypeExt;
+    let td = tempfile::tempdir().unwrap();
+    let fifo = td.path().join("pipe.iso");
+    let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c` is a NUL-terminated path that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    // Opened for read and write, so the open waits for no peer.
+    let ours = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&fifo)
+        .unwrap();
+    remove_incomplete(&fifo, Some(ours));
+    let kept = std::fs::symlink_metadata(&fifo).is_ok_and(|m| m.file_type().is_fifo());
+    assert!(kept, "the FIFO was removed");
+}

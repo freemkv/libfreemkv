@@ -335,11 +335,30 @@ fn regular_file_is_waitable() {
 
 #[test]
 fn successful_wait_after_latches_nothing() {
-    let (_f, mut p) = local_pipeline(CHUNK_BYTES_MIN);
+    let (f, mut p) = local_pipeline(CHUNK_BYTES_MIN);
+    // Probed apart from `sys_wait_after`, so a wrong call there cannot skip the test.
+    // SAFETY: a plain syscall on an open fd; no user memory is touched.
+    let probe = unsafe {
+        libc::sync_file_range(
+            f.as_file().as_raw_fd(),
+            0,
+            CHUNK_BYTES_MIN as i64,
+            libc::SYNC_FILE_RANGE_WAIT_AFTER,
+        )
+    };
+    if probe != 0 {
+        let e = std::io::Error::last_os_error();
+        eprintln!("skipped: the temp filesystem refuses sync_file_range: {e}");
+        return;
+    }
+    let flush = crate::io::flush::FlushProgress::default();
+    flush.note_total(10 * CHUNK_BYTES_MIN);
+    p.set_flush_progress(flush.clone());
     p.note_progress(CHUNK_BYTES_MIN);
     p.note_progress(2 * CHUNK_BYTES_MIN);
     p.finalize();
     assert!(p.error().is_none());
+    assert_eq!(flush.bytes_durable(), 2 * CHUNK_BYTES_MIN);
 }
 
 // Regression for the fd-reuse fix: `new` clones the fd into `wait_file`,
@@ -382,6 +401,25 @@ fn worker_clone_has_distinct_fd_from_original() {
     );
     // The clone fd must be valid (non-negative on Unix).
     assert!(clone_fd >= 0, "clone fd must be non-negative");
+}
+
+static WORKER_FD: AtomicI32 = AtomicI32::new(-1);
+
+fn fd_recording_wait(fd: RawFd, _off: u64, _len: u64) -> i32 {
+    WORKER_FD.store(fd, Ordering::SeqCst);
+    0
+}
+
+// The worker may outlive the `WritebackFile`, so it must not use that file's fd number.
+#[test]
+fn the_wait_worker_gets_its_own_handle() {
+    let (f, mut p) = local_pipeline(CHUNK_BYTES_MIN);
+    p.wait_op = fd_recording_wait;
+    p.note_progress(CHUNK_BYTES_MIN);
+    p.note_progress(2 * CHUNK_BYTES_MIN);
+    let seen = WORKER_FD.load(Ordering::SeqCst);
+    assert!(seen >= 0, "no WAIT_AFTER ran");
+    assert_ne!(seen, f.as_file().as_raw_fd());
 }
 
 fn slow_wait(_fd: RawFd, _off: u64, _len: u64) -> i32 {

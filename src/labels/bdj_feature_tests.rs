@@ -335,6 +335,32 @@ fn tier1_reads_a_latin1_manifest() {
     assert_eq!(hint.playlist_id, Some(800));
 }
 
+// Fox picks the feature with the most streams (00800); the Paramount reading of the same
+// text would pick the longest one (00900).
+#[test]
+fn an_embedded_dcx_xml_names_the_feature() {
+    let xml = br#"<dcx><disc>
+            <playlist id="00800" name="feature" durs="7000">
+                <audio id="01" lang="eng"/><audio id="02" lang="fra"/>
+            </playlist>
+            <playlist id="00900" name="feature" durs="7100"><audio id="01" lang="eng"/></playlist>
+        </disc></dcx>"#;
+    let jar = build_jar(&[
+        ("com/studio/Menu.class", build_class(&["unrelated"])),
+        ("00000/dcx.xml", xml.to_vec()),
+    ]);
+    let (mut disc, udf) = build_disc(
+        vec![
+            ("00800.mpls", build_mpls(7000, 3)),
+            ("00900.mpls", build_mpls(7100, 3)),
+        ],
+        vec![("00000.jar", jar)],
+        vec![],
+    );
+    let hint = resolve(&mut disc, &udf, &[]).expect("Tier-1 hint");
+    assert_eq!(hint.playlist_id, Some(800));
+}
+
 // ── Tier 2 integration ──────────────────────────────────────────────────
 #[test]
 fn tier2_resolves_dominant_mpls_locator() {

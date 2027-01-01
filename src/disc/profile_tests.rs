@@ -291,6 +291,85 @@ fn serde_round_trip() {
     assert_eq!(profile, back, "profile round-trips through serde");
 }
 
+// The JSON field names of an object, sorted.
+fn field_names(v: &serde_json::Value) -> Vec<&str> {
+    let object = v.as_object().expect("a JSON object");
+    let mut names: Vec<&str> = object.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    names
+}
+
+// Consumers read these names, and profiles saved without the protection fields still load.
+#[test]
+fn the_profile_json_keeps_its_field_names() {
+    let mut disc = test_disc();
+    disc.encrypted = true;
+    disc.aacs_error = Some(crate::error::Error::AacsVidUnavailable);
+    disc.titles = vec![bdts_title()];
+    let mut json = serde_json::to_value(disc.profile()).expect("serialize");
+    assert_eq!(
+        field_names(&json),
+        [
+            "disc_id",
+            "disc_name",
+            "encrypted",
+            "format",
+            "key_error",
+            "main_title",
+            "titles",
+        ]
+    );
+    let title = &json["titles"][0];
+    assert_eq!(
+        field_names(title),
+        [
+            "audio",
+            "chapters",
+            "duration_secs",
+            "index",
+            "is_main",
+            "playlist",
+            "size_bytes",
+            "subtitles",
+            "video",
+        ]
+    );
+    assert_eq!(
+        field_names(&title["video"][0]),
+        [
+            "codec",
+            "default",
+            "frame_rate",
+            "hdr",
+            "resolution",
+            "secondary",
+        ]
+    );
+    assert_eq!(
+        field_names(&title["audio"][0]),
+        [
+            "channels",
+            "codec",
+            "commentary",
+            "default",
+            "descriptive",
+            "language",
+            "name",
+        ]
+    );
+    assert_eq!(
+        field_names(&title["subtitles"][0]),
+        ["codec", "default", "forced", "language", "name", "sdh"]
+    );
+
+    let object = json.as_object_mut().expect("a JSON object");
+    assert!(object.remove("encrypted").is_some());
+    assert!(object.remove("key_error").is_some());
+    let back: DiscProfile = serde_json::from_value(json).expect("an older profile loads");
+    assert!(!back.encrypted);
+    assert_eq!(back.key_error, None);
+}
+
 // As the MKV muxer: the default moves off a commentary or descriptive first track.
 #[test]
 fn the_default_audio_skips_a_descriptive_first_track() {

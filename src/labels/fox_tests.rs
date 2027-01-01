@@ -299,6 +299,8 @@ fn manifest_attribute_values_are_case_insensitive() {
         </disc></dcx>"#;
     let labels = labels_from_dcx(doc);
     assert_eq!(labels.len(), 3);
+    let languages: Vec<&str> = labels.iter().map(|l| l.language.as_str()).collect();
+    assert_eq!(languages, ["eng", "eng", "fra"]);
     assert_eq!(labels[0].purpose, LabelPurpose::Descriptive);
     assert_eq!(labels[1].qualifier, LabelQualifier::Sdh);
     assert_eq!(labels[2].qualifier, LabelQualifier::Forced);
