@@ -167,14 +167,32 @@ fn clear_whole_disc_names_preparation_skips_leaf_file_entries() {
             source.reads
         );
 
-        // The public reader still loads real file sizes and propagates FE failures.
+        // The public reader still loads real file sizes; a damaged File Entry costs its file only.
         let mut full = ProbeSource::new(fx.img.image.clone(), fx.disc.capacity_sectors);
         full.fail = Some((leaf, 1));
-        assert!(
-            matches!(crate::udf::read_filesystem(&mut full), Err(Error::DiscRead { sector, .. }) if sector == leaf as u64)
-        );
+        let damaged = crate::udf::read_filesystem(&mut full).expect("the rest of the tree");
+        let mut want = leaf_sizes(&fs);
+        assert!(want.values().all(|&size| size > 0));
+        want.insert(leaf, 0);
+        assert_eq!(leaf_sizes(&damaged), want);
         assert!(full.reads.contains(&leaf));
     }
+}
+
+// The listed size of every file, by the sector of its File Entry.
+fn leaf_sizes(fs: &crate::udf::UdfFs) -> std::collections::BTreeMap<u32, u64> {
+    let mut sizes = std::collections::BTreeMap::new();
+    let mut pending = vec![&fs.root];
+    while let Some(dir) = pending.pop() {
+        for entry in &dir.entries {
+            if entry.is_dir {
+                pending.push(entry);
+            } else {
+                sizes.insert(fs.metadata_start() + entry.meta_lba, entry.size);
+            }
+        }
+    }
+    sizes
 }
 
 // Fail a particular metadata read, including the second pass made by name preparation.
