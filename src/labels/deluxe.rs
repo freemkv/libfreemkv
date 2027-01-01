@@ -646,7 +646,8 @@ fn find_binding_classes_in(
     budget: &mut u64,
 ) -> Vec<(String, usize)> {
     const MIN_GETSTATIC: usize = 4;
-    let mut candidates: Vec<(String, usize)> = Vec::new();
+    // `(entry name, getstatic count, reads an audio CodingType)`.
+    let mut candidates: Vec<(String, usize, bool)> = Vec::new();
     classes.for_each(budget, |class_name, class| {
         // A master enum's own <clinit> reads every constant into $VALUES; it is not a binding.
         if class
@@ -657,19 +658,54 @@ fn find_binding_classes_in(
         }
         let count = count_master_enum_getstatic(class, master_enum_classes);
         if count >= MIN_GETSTATIC {
-            candidates.push((class_name.to_string(), count));
+            let audio = reads_audio_coding_type(class);
+            candidates.push((class_name.to_string(), count, audio));
         }
     });
-    candidates.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.1));
     // Top candidates only — anything significantly below the top one
     // is noise. We keep candidates whose count is at least 40% of the
     // top, capped at 4 total (audio + subtitle + future use).
-    if let Some(top_count) = candidates.first().map(|(_, c)| *c) {
-        let threshold = (top_count * 2) / 5; // 40%
-        candidates.retain(|(_, c)| *c >= threshold);
-        candidates.truncate(4);
+    let Some(top) = candidates.first().map(|c| c.1) else {
+        return Vec::new();
+    };
+    let keep = candidates
+        .iter()
+        .take(4)
+        .take_while(|c| c.1 >= (top * 2) / 5) // 40%
+        .count();
+    let dropped = candidates.split_off(keep);
+    // A disc with many subtitles and few audios: the audio table is small, not noise.
+    if !candidates.iter().any(|c| c.2) {
+        candidates.extend(dropped.into_iter().find(|c| c.2));
     }
     candidates
+        .into_iter()
+        .map(|(name, n, _)| (name, n))
+        .collect()
+}
+
+// Whether this class's `<clinit>` reads an AUDIO `CodingType`: an audio binding table does.
+fn reads_audio_coding_type(class: &ClassFile) -> bool {
+    let Some(code) = clinit(class) else {
+        return false;
+    };
+    for insn in code.instructions() {
+        if insn.opcode != GETSTATIC {
+            continue;
+        }
+        let member = insn
+            .cp_index()
+            .and_then(|i| class.constant_pool.member_ref(i));
+        if member.is_some_and(|m| {
+            m.class_name == BD_CODING_TYPE_CLASS
+                && m.name.len() <= MAX_NAME_BYTES
+                && matches!(coding_slot(m.name), Some(CodingSlot::Audio))
+        }) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Count `getstatic` instructions in this class's `<clinit>` whose
