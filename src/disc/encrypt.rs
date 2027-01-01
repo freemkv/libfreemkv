@@ -225,6 +225,7 @@ pub(super) fn capture(
         }
         (read, _) => read,
     };
+    let mut cert_unreadable = false;
     let cc_raw = match aacs::read_first(
         &aacs::role_paths(udf_fs, aacs::AacsRole::ContentCert),
         |p| udf_fs.read_file(reader, p),
@@ -239,6 +240,7 @@ pub(super) fn capture(
                 error_code = e.code(),
                 "content certificate unreadable; Unit_Key_RO stride from the MKB type or index.bdmv"
             );
+            cert_unreadable = true;
             None
         }
     };
@@ -248,6 +250,13 @@ pub(super) fn capture(
         Some(c) => c.bus_encryption,
         None => cc_raw.is_some() || (live && disc_is_uhd(udf_fs, reader)?),
     };
+    if live && cert_unreadable && !bus_encryption {
+        tracing::warn!(
+            target: "freemkv::scan",
+            phase = "aacs_capture",
+            "content certificate unreadable: taking the disc as not bus-encrypted; if it is, its streams will not decrypt"
+        );
+    }
     // The bounded MKB reader, not `read_file` (the ~128 MiB padded MKB would fail).
     let mkb = match Disc::read_mkb_content(reader, udf_fs) {
         Ok(m) => m,
@@ -289,6 +298,7 @@ pub(super) fn resolve_aacs(
 ) -> (Option<AacsState>, Option<Error>) {
     use crate::aacs;
     let mkb_version = aacs::mkb::mkb_version(&cap.mkb);
+    let cert_known = cap.cert_bee.is_some();
     let (state, error) = match cap.uk_ro {
         Err(e) => (None, Some(e)),
         Ok(uk_ro) => {
@@ -318,6 +328,7 @@ pub(super) fn resolve_aacs(
             target: "freemkv::scan",
             phase = "aacs_verdict",
             bus_encryption = cap.bus_encryption,
+            cert_known,
             bus_removed,
             bus_outcome = bus.label(),
             bus_error_code = bus_error,
@@ -332,6 +343,7 @@ pub(super) fn resolve_aacs(
             target: "freemkv::scan",
             phase = "aacs_verdict",
             bus_encryption = cap.bus_encryption,
+            cert_known,
             bus_removed,
             bus_outcome = bus.label(),
             bus_error_code = bus_error,
