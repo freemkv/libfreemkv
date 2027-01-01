@@ -390,6 +390,18 @@ impl AnnexBWriter {
 }
 
 impl EsWriter for AnnexBWriter {
+    // Later frames get the parameter sets; a decoder starts there.
+    fn set_codec_private(&mut self, cp: &[u8]) -> bool {
+        let params = annexb_param_sets(self.codec, cp);
+        if params.is_empty() || !self.params.is_empty() {
+            return false;
+        }
+        self.params = params;
+        self.length_size = nal_length_size(self.codec, Some(cp));
+        self.wrote_params = false;
+        true
+    }
+
     fn write_frame(&mut self, w: &mut dyn Write, f: &PesFrame, _pts: i64) -> io::Result<usize> {
         // Reframe via the canonical length-prefixed->Annex-B converter (see
         // `crate::mux::hevc`), which skips zero-length NALs and drops a truncated

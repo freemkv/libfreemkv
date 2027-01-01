@@ -323,8 +323,9 @@ pub trait PesSink: Send {
         Ok(())
     }
 
-    /// Supply a codec_private that resolved after the header was written (late
-    /// AAC config). `Ok(true)` when the sink recorded it; default `Ok(false)`.
+    /// Supply a codec_private that resolved after the header was written. `Ok(true)` when the
+    /// sink recorded it; `Ok(false)` (the default) leaves the track without one, and the mux
+    /// reports it.
     fn set_codec_private(&mut self, _track: usize, _data: &[u8]) -> std::io::Result<bool> {
         Ok(false)
     }

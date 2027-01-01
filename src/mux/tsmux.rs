@@ -778,6 +778,11 @@ impl<W: Write> TsMuxer<W> {
         Ok(())
     }
 
+    // Whether the parameter sets of `track` are still to be written.
+    pub(crate) fn params_pending(&self, track: usize) -> bool {
+        self.params_written.get(track) == Some(&false)
+    }
+
     // Whether output track `out` had frames and never reached a keyframe.
     pub(crate) fn never_armed(&self, out: usize) -> bool {
         self.unkeyed[out] && !self.arrival_armed[out]

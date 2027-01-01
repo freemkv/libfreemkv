@@ -290,6 +290,21 @@ impl crate::pes::PesSink for M2tsStream {
         self.finish_inner()
     }
 
+    // A video config that comes late still goes in ahead of the first keyframe.
+    fn set_codec_private(&mut self, track: usize, data: &[u8]) -> io::Result<bool> {
+        let video = matches!(
+            self.disc_title.streams.get(track),
+            Some(DiscStream::Video(_))
+        );
+        match self.route.get(track) {
+            Some(Some((out, Repack::Verbatim))) if video && self.muxer.params_pending(*out) => {
+                self.muxer.set_codec_private(*out, data.to_vec())?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     // The source title: its PIDs, not the BD-range PIDs the file and FMKV header carry.
     fn info(&self) -> &crate::disc::DiscTitle {
         &self.disc_title

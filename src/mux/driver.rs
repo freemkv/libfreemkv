@@ -96,12 +96,12 @@ pub struct MuxOutcome {
     /// Number of streams in the muxed title.
     pub streams: usize,
     /// `title.streams` indices the output planned to carry but could not, or wrote unplayable
-    /// (`PesSink::undelivered_streams`), and a late LPCM track whose layout did not match its
-    /// header. What the plan leaves out beforehand is in [`crate::fit_report`].
+    /// (`PesSink::undelivered_streams`), a late LPCM track whose layout did not match its header,
+    /// a track whose decoder configuration came too late or changed mid-track. What the plan
+    /// leaves out beforehand is in [`crate::fit_report`].
     ///
-    /// Non-empty means the file does NOT match the pre-mux plan even with `completed = true`. A
-    /// caller reporting a successful export must report these too — a lossy outcome is never
-    /// silent.
+    /// Non-empty means the file does NOT match the pre-mux plan even with `completed = true`, and
+    /// a caller reporting a successful export must report these too: a loss is never silent.
     pub undelivered_streams: Vec<usize>,
 }
 
@@ -658,32 +658,25 @@ fn drive_mux_with(
         .as_ref()
         .map_or(super::pes_output::FULL, PesOutput::caps);
     let mut buffered: Vec<PesFrame> = Vec::new();
-    let mut buffered_bytes: usize = 0;
 
     // ── Metadata sinks (`needs_frames = false`) — BEFORE the header pump/gate ──
     // They write their whole file at `output()` and take no frames, so the header gate
     // could false-fail them; the title's TrueHD labels are still completed first.
     if !caps.needs_frames {
         // The labels are a refinement here: an unreadable stream does not stop the export.
-        let done = complete_truehd(
-            &mut *stream,
-            &mut buffered,
-            &mut buffered_bytes,
-            &mut out_title.streams,
-            halt,
-        )
-        .or_else(|e| {
-            let typed = e.get_ref().and_then(|i| i.downcast_ref::<Error>());
-            if typed.is_some_and(crate::whole_disc::fatal) {
-                return Err(e);
-            }
-            tracing::warn!(
-                target: "mux",
-                error = %e,
-                "TrueHD labels could not be checked against the stream; the scanned ones stand"
-            );
-            Ok(true)
-        })?;
+        let done = complete_truehd(&mut *stream, &mut buffered, &mut out_title.streams, halt)
+            .or_else(|e| {
+                let typed = e.get_ref().and_then(|i| i.downcast_ref::<Error>());
+                if typed.is_some_and(crate::whole_disc::fatal) {
+                    return Err(e);
+                }
+                tracing::warn!(
+                    target: "mux",
+                    error = %e,
+                    "TrueHD labels could not be checked against the stream; the scanned ones stand"
+                );
+                Ok(true)
+            })?;
         if !done {
             return Ok(MuxOutcome::stopped_before_output(
                 stream.errors(),
@@ -728,6 +721,7 @@ fn drive_mux_with(
     // ── Header pump ── Buffer frames until every video, AAC and LPCM track's codec_private
     // has resolved (`headers_ready`, which bounds the audio waits); MKV can't write a track
     // header without it. The loop breaks on EOF/None too, so the gate below re-checks.
+    let mut buffered_bytes: usize = 0;
     while !stream.headers_ready() {
         if halt.is_cancelled() {
             return Ok(MuxOutcome::stopped_before_output(
@@ -794,13 +788,7 @@ fn drive_mux_with(
     // labels completed from the stream (BUG-6).
     let info = stream.info().clone();
     out_title.streams = info.streams.clone();
-    let done = complete_truehd(
-        &mut *stream,
-        &mut buffered,
-        &mut buffered_bytes,
-        &mut out_title.streams,
-        halt,
-    )?;
+    let done = complete_truehd(&mut *stream, &mut buffered, &mut out_title.streams, halt)?;
     if !done {
         return Ok(MuxOutcome::stopped_before_output(
             stream.errors(),
@@ -812,21 +800,43 @@ fn drive_mux_with(
         .map(|i| stream.codec_private(i))
         .collect();
     crate::mux::codec::lpcm::correct_title_layout(&mut out_title);
-    // AAC tracks whose ASC was unknown at header time: handed to the sink when
-    // it resolves (a seekable MKV backpatches it).
-    let mut late_aac: Vec<usize> = info
-        .streams
+    // The tracks this output carries; `null://` and `fvi://` keep no track at all.
+    let carried: Vec<usize> = match &dest {
+        Ok(PesOutput::Null | PesOutput::Fvi(_)) | Err(_) => Vec::new(),
+        Ok(d) => d.fit(&out_title).included,
+    };
+    // VC-1 elementary and transport streams hold their config in-band.
+    let in_band_vc1 = matches!(
+        &dest,
+        Ok(PesOutput::M2ts(_) | PesOutput::Demux(_) | PesOutput::Tracks { .. })
+    );
+    // Tracks whose config was unknown at header time: handed to the sink when it resolves (a
+    // seekable MKV backpatches AAC).
+    let waiting = carried
         .iter()
-        .enumerate()
-        .filter(|(track, s)| {
-            matches!(s, crate::disc::Stream::Audio(a) if matches!(a.codec, crate::disc::Codec::Aac))
+        .copied()
+        .filter(|&track| {
+            use crate::disc::{Codec, Stream};
+            let late_kind = match info.streams.get(track) {
+                Some(Stream::Audio(a)) => matches!(a.codec, Codec::Aac),
+                Some(Stream::Video(v)) if v.secondary && !v.is_mvc_dependent() => match v.codec {
+                    Codec::H264 | Codec::Hevc => true,
+                    Codec::Vc1 => !in_band_vc1,
+                    _ => false,
+                },
+                _ => false,
+            };
+            late_kind
                 && out_title
                     .codec_privates
-                    .get(*track)
+                    .get(track)
                     .is_none_or(Option::is_none)
         })
-        .map(|(track, _)| track)
         .collect();
+    let mut late = LateTracks {
+        waiting,
+        bare: Vec::new(),
+    };
     let late_configs: LateConfigs = Arc::default();
     // `demux://` and `audio://` write headerless PCM at the source depth, so they are left be.
     let raw_pcm = matches!(&dest, Ok(PesOutput::Demux(_) | PesOutput::Tracks { .. }));
@@ -940,6 +950,7 @@ fn drive_mux_with(
     };
     // Buffered header frames first, in order.
     for frame in buffered {
+        late.sent(frame.track);
         if pipe.send_with_halt(frame, halt, deadline).is_err() {
             interrupted = true;
             send_timed_out = !halt.is_cancelled() && !pipe.consumer_failed();
@@ -964,9 +975,10 @@ fn drive_mux_with(
                         continue;
                     }
                     // Queued before the frame is sent, so the sink applies it first.
-                    if !late_aac.is_empty() {
-                        collect_late_configs(&*stream, &mut late_aac, &late_configs);
+                    if !late.waiting.is_empty() {
+                        collect_late_configs(&*stream, &mut late.waiting, &late_configs);
                     }
+                    late.sent(frame.track);
                     if pipe.send_with_halt(frame, halt, deadline).is_err() {
                         interrupted = true;
                         send_timed_out = !halt.is_cancelled() && !pipe.consumer_failed();
@@ -1017,12 +1029,11 @@ fn drive_mux_with(
 
     progress.last_word();
 
-    if !late_aac.is_empty() {
-        collect_late_configs(&*stream, &mut late_aac, &late_configs);
-        if !late_aac.is_empty() {
-            tracing::debug!(target: "mux", tracks = ?late_aac, "AAC tracks never yielded an AudioSpecificConfig");
-        }
+    if !late.waiting.is_empty() {
+        collect_late_configs(&*stream, &mut late.waiting, &late_configs);
     }
+    // Frames went out, and their config never came.
+    late.bare.retain(|t| late.waiting.contains(t));
 
     // ── Finish ── Drop the producer, join the consumer; `close()` finalises
     // the container. On halt/wedge this returns an error variant, translated
@@ -1038,6 +1049,28 @@ fn drive_mux_with(
     // The consumer has written on since the pump's last report.
     progress.last_word();
     undelivered_streams.extend(late_lpcm.refused);
+    for &track in &late.bare {
+        tracing::warn!(target: "mux", track, "a track's decoder configuration never arrived; the track cannot be decoded");
+    }
+    undelivered_streams.extend(&late.bare);
+    undelivered_streams.extend(
+        late_configs
+            .lost
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter(),
+    );
+    for (track, frames) in stream.config_changes() {
+        tracing::warn!(
+            target: "mux",
+            track,
+            frames,
+            "in-band codec config changed mid-track; those frames do not match the track header (Blu-ray LPCM drops them, other tracks keep the first config)"
+        );
+        if carried.contains(&track) {
+            undelivered_streams.push(track);
+        }
+    }
     undelivered_streams.sort_unstable();
     undelivered_streams.dedup();
     if !undelivered_streams.is_empty() {
@@ -1046,15 +1079,6 @@ fn drive_mux_with(
             streams = ?undelivered_streams,
             "output sink could not deliver every planned stream; the file does not match \
              the pre-mux plan (surfaced as MuxOutcome::undelivered_streams)"
-        );
-    }
-
-    for (track, frames) in stream.config_changes() {
-        tracing::warn!(
-            target: "mux",
-            track,
-            frames,
-            "in-band codec config changed mid-track; those frames keep the first config"
         );
     }
 
@@ -1096,6 +1120,23 @@ fn drive_mux_with(
 struct LateQueue {
     queued: AtomicBool,
     configs: std::sync::Mutex<Vec<(usize, Vec<u8>)>>,
+    // Tracks whose late config the sink could not take.
+    lost: std::sync::Mutex<Vec<usize>>,
+}
+
+// Tracks whose config is still to come, and those of them with frames already sent.
+#[derive(Default)]
+struct LateTracks {
+    waiting: Vec<usize>,
+    bare: Vec<usize>,
+}
+
+impl LateTracks {
+    fn sent(&mut self, track: usize) {
+        if self.waiting.contains(&track) && !self.bare.contains(&track) {
+            self.bare.push(track);
+        }
+    }
 }
 
 type LateConfigs = Arc<LateQueue>;
@@ -1137,7 +1178,6 @@ pub(crate) fn buffered_cost(f: &PesFrame) -> usize {
 fn complete_truehd(
     stream: &mut dyn PesSource,
     buffered: &mut Vec<PesFrame>,
-    buffered_bytes: &mut usize,
     streams: &mut [crate::disc::Stream],
     halt: &Halt,
 ) -> std::io::Result<bool> {
@@ -1177,7 +1217,6 @@ fn complete_truehd(
         }
         match stream.read() {
             Ok(Some(f)) => {
-                *buffered_bytes = buffered_bytes.saturating_add(buffered_cost(&f));
                 probed = probed.saturating_add(f.data.len().max(std::mem::size_of::<PesFrame>()));
                 buffered.push(f);
             }
@@ -1266,8 +1305,12 @@ impl WriteSink {
                 .set_codec_private(track, &cp)
                 .map_err(Error::from)?
             {
-                // Most such sinks (m2ts/stdio/network) carry config in-band anyway.
-                tracing::debug!(target: "mux", track, "sink does not record a late codec_private");
+                tracing::warn!(target: "mux", track, "the output cannot take a decoder configuration that arrived late; the track cannot be decoded");
+                self.late_configs
+                    .lost
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(track);
             }
         }
         Ok(())

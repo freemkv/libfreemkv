@@ -222,8 +222,10 @@ pub struct LpcmParser {
     depth: Option<u8>,
     /// Channels and rate of the first packet: what the track declares.
     layout: Option<(usize, u32)>,
-    /// Packets in another format than the first.
+    /// Packets whose channels or rate are not the first's.
     changes: u64,
+    /// A format change has been logged.
+    format_warned: bool,
     /// A loss inside a sample block has been reported.
     phase_warned: bool,
     /// Packets left out: a reserved header code, or a Blu-ray layout change (never poisoning).
@@ -248,6 +250,7 @@ impl LpcmParser {
             depth: None,
             layout: None,
             changes: 0,
+            format_warned: false,
             phase_warned: false,
             tally: super::dropgate::DropTally::new("lpcm"),
         }
@@ -328,12 +331,12 @@ impl CodecParser for LpcmParser {
         }
         let layout = *self.layout.get_or_insert((channels, rate));
         let depth = usize::from(*self.depth.get_or_insert(ob as u8 * 8)) / 8;
-        if layout != (channels, rate) || depth != ob {
-            if self.changes == 0 {
-                tracing::warn!(target: "mux", pid = pes.pid, channels, rate, bits = ob * 8, "LPCM format changed mid-stream; the track keeps the first: another depth is converted; on Blu-ray another channel count or rate is dropped");
-            }
-            self.changes += 1;
+        let layout_changed = layout != (channels, rate);
+        if (layout_changed || depth != ob) && !std::mem::replace(&mut self.format_warned, true) {
+            tracing::warn!(target: "mux", pid = pes.pid, channels, rate, bits = ob * 8, "LPCM format changed mid-stream; the track keeps the first: another depth is converted; on Blu-ray another channel count or rate is dropped");
         }
+        // Another depth is converted to the track's own: nothing is lost.
+        self.changes += u64::from(layout_changed);
         if self.bd && layout != (channels, rate) {
             // Samples in another layout would play as noise.
             self.carry.clear();
