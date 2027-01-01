@@ -79,7 +79,7 @@ fn write_fvi_record(w: &mut dyn Write, r: &PictureRecord) -> io::Result<()> {
         "n": r.n,
         "src": src,
         "type": type_label(r.coding, r.keyframe),
-        "key": is_random_access(r.coding, r.keyframe),
+        "key": is_random_access(r.keyframe),
     });
 
     // pts is SHOULD — emit when present.

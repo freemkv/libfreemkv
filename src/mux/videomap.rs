@@ -71,21 +71,12 @@ impl Colour {
     /// the title path uses [`Colour::from_video`]. Unknown colorimetry maps to
     /// code point 2 ("unspecified"), the CICP convention.
     pub fn from_color_space(cs: ColorSpace) -> Self {
-        // (primaries, transfer, matrix) per ITU-T H.273.
-        let (p, t, m) = match cs {
-            ColorSpace::Bt709 => (1, 1, 1),
-            ColorSpace::Bt2020 => (9, 14, 9), // BT.2020 NCL
-            ColorSpace::Bt470bg => (5, 5, 5),
-            ColorSpace::Smpte170m => (6, 6, 6),
-            ColorSpace::Unknown => (2, 2, 2), // unspecified
-        };
+        let (matrix, transfer, primaries, range) = super::mkv::cicp_for_color_space(cs);
         Self {
-            primaries: p,
-            transfer: t,
-            matrix: m,
-            // Disc video is limited-range; full-range is not signalled at this
-            // layer, so report the disc norm.
-            full_range: false,
+            primaries,
+            transfer,
+            matrix,
+            full_range: range == 2,
         }
     }
 }
@@ -322,12 +313,8 @@ pub fn field_order_label(coding: Option<PictureInfo>) -> Option<&'static str> {
 /// For EVERY codec the frame's own `keyframe` flag IS the random-access signal: IDR/IRAP for
 /// HEVC/H.264, the I-picture flag for MPEG-2/VC-1 — authored by each codec's parser through the
 /// highway. `key` is the parser-flagged decode-restart point (an intra picture), not the
-/// stricter open-GOP clean-RAP precision.
-pub fn is_random_access(coding: Option<PictureInfo>, keyframe: bool) -> bool {
-    // `PictureInfo` carries no GOP-closure (`closed_gop`/`gop_start`), so we
-    // don't claim clean-RAP precision here; frame-flag alone is sufficient
-    // since `coding.keyframe()` always agrees with `frame.keyframe`.
-    let _ = coding;
+/// stricter open-GOP clean-RAP precision. (`PictureInfo` carries no GOP closure.)
+pub fn is_random_access(keyframe: bool) -> bool {
     keyframe
 }
 

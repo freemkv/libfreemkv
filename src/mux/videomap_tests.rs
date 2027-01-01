@@ -224,15 +224,8 @@ fn field_order_label_omitted_when_unmeasured() {
 #[test]
 fn is_random_access_codec_agnostic() {
     // For EVERY codec the frame keyframe flag IS the random-access signal.
-    assert!(is_random_access(Some(i_picture()), true));
-    // An I-picture whose frame flag is clear is NOT promoted — `key` follows
-    // the frame's keyframe flag, never fabricated GOP-closure.
-    assert!(!is_random_access(Some(i_picture()), false));
-    // P/B with the flag clear → never.
-    assert!(!is_random_access(Some(mpeg2_pic(CodingType::P)), false));
-    // No coding: the frame keyframe flag IS the RAP signal.
-    assert!(is_random_access(None, true));
-    assert!(!is_random_access(None, false));
+    assert!(is_random_access(true));
+    assert!(!is_random_access(false));
 }
 
 #[test]

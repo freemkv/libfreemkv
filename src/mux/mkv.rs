@@ -120,13 +120,9 @@ fn mvc_codec_private(avcc: &[u8], record: &[u8]) -> Vec<u8> {
     out
 }
 
-// Resolve a video stream's CICP colour code points (matrix, transfer, primaries, range) with a
-// single precedence shared by every sink so they never drift.
-pub(crate) fn cicp_for_video(v: &VideoStream) -> (u8, u8, u8, u8) {
-    if let Some(c) = v.measured_cicp {
-        return (c.matrix, c.transfer, c.primaries, c.range);
-    }
-    let (m, t, p, r) = match v.color_space {
+// CICP (matrix, transfer, primaries, range) of a colour space alone: SDR transfer, limited range.
+pub(crate) fn cicp_for_color_space(cs: ColorSpace) -> (u8, u8, u8, u8) {
+    match cs {
         // SDR BT.2020 (UHD MPLS dynamic_range 0); the HDR override below selects PQ/HLG.
         ColorSpace::Bt2020 => (
             CICP_MATRIX_BT2020NC,
@@ -163,7 +159,16 @@ pub(crate) fn cicp_for_video(v: &VideoStream) -> (u8, u8, u8, u8) {
             CICP_PRIMARIES_UNSPECIFIED,
             COLOUR_RANGE_LIMITED,
         ),
-    };
+    }
+}
+
+// Resolve a video stream's CICP colour code points (matrix, transfer, primaries, range) with a
+// single precedence shared by every sink so they never drift.
+pub(crate) fn cicp_for_video(v: &VideoStream) -> (u8, u8, u8, u8) {
+    if let Some(c) = v.measured_cicp {
+        return (c.matrix, c.transfer, c.primaries, c.range);
+    }
+    let (m, t, p, r) = cicp_for_color_space(v.color_space);
     // Override the transfer for HDR signalled by the HdrFormat (the coarse enum
     // can't express PQ/HLG). Only applies on the enum fallback; a measured CICP
     // already carries the real transfer and returned above.
@@ -571,6 +576,9 @@ struct CuePoint {
     track: usize,
     cluster_pos: u64, // relative to Segment start
 }
+
+// Bytes of one Seek entry the SeekHead reserves: a fixed-width SeekID and SeekPosition.
+const SEEK_ENTRY_LEN: usize = 21;
 
 /// SeekHead entry that needs its 8-byte SeekPosition back-patched after Cues are written.
 struct SeekPositionFixup {
@@ -2178,12 +2186,8 @@ impl<W: Write + Seek> MkvMuxer<W> {
 
         if needs_new_cluster {
             if !is_video_key {
-                // A cluster is open but this non-keyframe wants a fresh one only
-                // because !cluster_open is false here — so this branch is the
-                // "no cluster open and not a keyframe" case. Drop and count.
-                if !self.cluster_open {
-                    self.dropped_pre_cluster += 1;
-                }
+                // No cluster is open and this frame cannot open one: drop and count.
+                self.dropped_pre_cluster += 1;
                 return Ok(());
             }
             // The first keyframe sits `origin_lead_ticks` after the earliest sample: open
@@ -2766,21 +2770,15 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 // can't derive a runtime, so DON'T leave DURATION=0.0 (reads as corrupt).
                 // Void the whole 11-byte element instead; `pos` is payload start (+3), back up 3.
                 self.writer.seek(std::io::SeekFrom::Start(pos - 3))?;
-                ebml::write_id(&mut self.writer, ebml::VOID)?;
-                ebml::write_size(&mut self.writer, 9)?; // 11 - 1 (Void id) - 1 (size)
-                self.writer.write_all(&[0u8; 9])?;
+                self.writer.write_all(&ebml::void_element(11)?)?;
             }
         }
 
-        // Neutralise the unused CUES Seek entry: it's a fixed 21-byte Seek master, and
-        // a 1-byte Void ID + 1-byte size VINT covering the remaining 19 bytes occupies
-        // exactly 21 bytes too, overwriting it in place without shifting later elements.
+        // Neutralise the unused CUES Seek entry with a Void of its size: nothing shifts.
         if !have_cues && let Some(entry_pos) = self.cues_seek_entry_pos {
             self.writer.seek(std::io::SeekFrom::Start(entry_pos))?;
-            ebml::write_id(&mut self.writer, ebml::VOID)?;
-            // 19 = 21-byte entry minus the Void ID (1) and size (1) bytes.
-            ebml::write_size(&mut self.writer, 19)?;
-            self.writer.write_all(&[0u8; 19])?;
+            self.writer
+                .write_all(&ebml::void_element(SEEK_ENTRY_LEN)?)?;
         }
         self.writer.seek(std::io::SeekFrom::End(0))?;
         // The Segment ends here. RFC 9559 §5.1: an unknown size is for live output, and
@@ -2985,7 +2983,6 @@ struct BlockExtras {
     discard_padding_ns: i64,
 }
 
-// ============================================================ Helpers.
 #[cfg(test)]
 #[path = "mkv_tests.rs"]
 mod tests;
