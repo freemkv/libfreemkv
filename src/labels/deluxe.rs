@@ -1869,8 +1869,8 @@ fn same_label(a: &StreamLabel, b: &StreamLabel) -> bool {
 type Slots = Vec<(StreamLabelType, super::StreamId, String)>;
 
 // The labels the title wrappers give: each bound to the stream in its slot of its title's
-// playlist, plus unbound the list every title agrees on. Also whether every list fitted its
-// playlist, and for which types (audio, subtitle) a title had a list.
+// playlist, plus unbound the list every title agrees on. Also whether every list read against a
+// playlist fitted it and each type's had one that did, and which types a title had a list for.
 fn title_labels(
     streams: &[Construction],
     arrays: &[Vec<usize>],
@@ -1895,6 +1895,8 @@ fn title_labels(
     let mut bound: BTreeMap<(u8, String, u16), Option<StreamLabel>> = BTreeMap::new();
     // The last playlist asked for, its slots split by type.
     let mut last: Option<(u32, Option<[Slots; 2]>)> = None;
+    // The (playlist, array) pairs bound: a repeat changes nothing.
+    let mut done: HashSet<(u32, usize)> = HashSet::new();
     for title in sorted {
         if last.as_ref().is_none_or(|(id, _)| *id != title.playlist) {
             let split = slots_of(title.playlist).map(|slots| {
@@ -1907,6 +1909,9 @@ fn title_labels(
         }
         let own = last.as_ref().and_then(|(_, split)| split.as_ref());
         for &id in &title.arrays {
+            if !done.insert((title.playlist, id)) {
+                continue;
+            }
             let Some(table) = tables.get(&id).and_then(Option::as_ref) else {
                 continue;
             };
@@ -1985,6 +1990,8 @@ fn title_labels(
                     .all(|(a, b)| a.stream_number == b.stream_number && same_label(a, b))
         });
         if unanimous {
+            // Nothing of it was bound: no playlist of this disc has confirmed the list.
+            exact &= has_bound;
             out.extend(first.labels.iter().cloned());
         } else if !has_bound {
             tracing::warn!(
