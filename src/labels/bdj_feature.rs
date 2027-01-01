@@ -66,7 +66,8 @@ fn resolve_with_budget(
         if let Some(hint) = tier1_manifest_sweep(archive, &real, &mut budget) {
             return Some(Stop::Tier1(hint));
         }
-        if is_target && candidates.len() < MAX_CANDIDATES {
+        // After an unreadable jar or class Tier 2 abstains: nothing more is harvested for it.
+        if is_target && complete && candidates.len() < MAX_CANDIDATES {
             complete &= harvest_candidates(archive, &mut candidates, &mut budget);
         }
         (budget == 0).then_some(Stop::BudgetSpent)
@@ -306,7 +307,8 @@ fn autostart_jar_ids(reader: &mut dyn SectorSource, udf: &UdfFs) -> HashSet<Stri
 }
 
 // Harvest playlist-id candidates from one jar's `.class` constant pools, stopping at
-// MAX_CANDIDATES or when the inflation budget is spent. False when a class could not be read.
+// MAX_CANDIDATES, when the inflation budget is spent, or at a class that could not be read,
+// which returns false.
 fn harvest_candidates(
     archive: &mut jar::DiscJar<'_>,
     ids: &mut HashSet<u16>,
@@ -316,7 +318,7 @@ fn harvest_candidates(
     let _: Option<()> = jar::try_each_class_checked(archive, budget, |_class_name, class| {
         let Some(class) = class else {
             complete = false;
-            return None;
+            return Some(());
         };
         for (_, cp) in class.constant_pool.iter() {
             if let CpInfo::Utf8(s) = cp {
