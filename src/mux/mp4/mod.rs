@@ -763,7 +763,13 @@ fn repair_far_pictures(samples: &mut [Sample]) {
             let end = samples.len().min(i + 1 + FAR_PICTURES);
             let back = (i + 1..end)
                 .find(|&j| samples[j].pts_ns.saturating_sub(high).saturating_abs() <= BACK_NS);
-            if let Some(back) = back {
+            // After a real gap with B pictures across it the film goes on from the far time;
+            // after damage it goes on from where it left.
+            let goes_on = |back: usize| {
+                let last = samples.len().min(back + 1 + FAR_PICTURES) - 1;
+                samples[last].pts_ns > high.saturating_add(FAR_NS)
+            };
+            if let Some(back) = back.filter(|&b| !goes_on(b)) {
                 bad.extend((i..back).map(|j| (high, samples[j].pts_ns, j)));
                 i = back;
                 continue;
@@ -796,7 +802,8 @@ fn repair_far_pictures(samples: &mut [Sample]) {
         let mut slot = high.max(last).saturating_add(frame / 2);
         for n in k..k + SLOT_SEARCH {
             match good.get(n) {
-                Some(&p) if p.saturating_sub(before) < frame + frame / 2 => before = p,
+                // A pulldown step is 1.5 frames, a missing picture leaves at least 2.
+                Some(&p) if p.saturating_sub(before) < frame + frame * 3 / 4 => before = p,
                 _ => {
                     slot = before.saturating_add(frame);
                     break;
