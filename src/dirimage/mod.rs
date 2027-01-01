@@ -50,6 +50,8 @@ struct FileRef {
     /// Host mtime at plan time — see `layout::FileNode::mtime` for why size
     /// alone is not enough.
     mtime: Option<std::time::SystemTime>,
+    /// A failed read of it has been warned about.
+    warned: bool,
 }
 
 /// A synthesized UDF disc image over a host directory.
@@ -108,6 +110,7 @@ impl DirImage {
                 disc_path: node.disc_path.clone(),
                 size: node.size,
                 mtime: content_sensitive.then_some(node.mtime).flatten(),
+                warned: false,
             });
             let mut offset = 0u64;
             for e in &node.extents {
@@ -229,8 +232,9 @@ impl DirImage {
         let at = r.offset + within;
         let file = r.file;
         let h = self.handle(file)?;
-        h.seek(SeekFrom::Start(at)).map_err(Error::from)?;
-        let res = h.read_exact(&mut out[..want]);
+        let res = h
+            .seek(SeekFrom::Start(at))
+            .and_then(|_| h.read_exact(&mut out[..want]));
         if res.is_ok() {
             out[want..].fill(0);
             // Release the window just read, every time (unlike the ISO source's
@@ -254,7 +258,17 @@ impl DirImage {
                     path: self.files[file].disc_path.clone(),
                 })
             }
-            Err(e) => Err(Error::from(e)),
+            Err(e) => {
+                let f = &mut self.files[file];
+                let seen = std::mem::replace(&mut f.warned, true);
+                let path = f.disc_path.escape_debug();
+                if seen {
+                    tracing::debug!(target: "freemkv::dirimage", path = %path, error = %e, "folder file cannot be read");
+                } else {
+                    tracing::warn!(target: "freemkv::dirimage", path = %path, error = %e, "folder file cannot be read");
+                }
+                Err(Error::from(e))
+            }
         }
     }
 }
