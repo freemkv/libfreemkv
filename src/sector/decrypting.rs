@@ -52,7 +52,8 @@ pub struct DecryptingSectorSource<S: SectorSource> {
     /// The key set's on-arrival proof for pieces `resolve` could not prove up front
     /// (KU §2.4). `None` for every reader not built by a `KeyRing`.
     arrival: Option<Box<crate::keys::Arrival>>,
-    /// Damaged AACS units blanked so far (see [`blanked_units`](Self::blanked_units)).
+    /// What this reader lost so far: damaged AACS data it blanked, and CSS packs of a hidden VOB
+    /// it left scrambled (see [`blanked_units`](Self::blanked_units)).
     blanked: BlankTally,
     /// The run that also hears of each blanked unit (`UnitBlanked`, `Stats`).
     ctx: Option<crate::ctx::Ctx>,
