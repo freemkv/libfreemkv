@@ -1580,6 +1580,14 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 }
             }
 
+            if track.track_type == ebml::TRACK_TYPE_VIDEO && track.pixel_width == 0 {
+                tracing::warn!(
+                    target: "mux",
+                    track = i + 1,
+                    "video track's size is unknown; the Video element is not written"
+                );
+            }
+
             // Video-specific
             if track.track_type == ebml::TRACK_TYPE_VIDEO && track.pixel_width > 0 {
                 let vid_pos = ebml::start_master(&mut writer, ebml::VIDEO)?;
