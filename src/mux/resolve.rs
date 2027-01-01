@@ -15,9 +15,9 @@ use crate::sector::stage::Stage;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// I/O buffer size for file streams: it only collects small writes. A video frame larger than
-/// this goes to the file straight from its own memory, without a copy.
-pub(crate) const IO_BUF_SIZE: usize = 1024 * 1024;
+/// I/O buffer size for file streams. Large, because the system spends less on a few large writes
+/// than on many small ones.
+pub(crate) const IO_BUF_SIZE: usize = 4 * 1024 * 1024;
 
 /// File-backed ISO mux read size: 1 MiB, a whole number of 6144-byte AACS units.
 /// The pipeline holds several batches at once (prefetch pool, demux channel), so each

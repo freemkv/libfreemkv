@@ -12,6 +12,9 @@ on:
       rounds:
         description: Rounds of each version
         default: '3'
+      benches:
+        description: The benches to run, by name, separated by spaces
+        default: decrypt iso_read_path rip mux_ts_demux mux_mkv_write mux_audio_framers mux_video_parsers scan
   push:
     branches: ['bench/**']
 
@@ -31,7 +34,7 @@ jobs:
       BASE: ${{ inputs.base || 'v1.8.15' }}
       ROUNDS: ${{ inputs.rounds || '3' }}
       # sgio_read needs a drive.
-      BENCHES: decrypt iso_read_path rip mux_ts_demux mux_mkv_write mux_audio_framers mux_video_parsers scan
+      BENCHES: ${{ inputs.benches || 'decrypt iso_read_path rip mux_ts_demux mux_mkv_write mux_audio_framers mux_video_parsers scan' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
