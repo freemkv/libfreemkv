@@ -20,7 +20,7 @@ use crate::disc::DiscTitle;
 use crate::error::Error;
 use crate::pes::PesSink;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// An opened sink and the identity of the file it writes (`None` for a non-file sink, or
 /// when the handle's fstat failed).
@@ -332,7 +332,38 @@ fn writes_over_source(out: &Path, source: &SourceInfo) -> bool {
     };
     let canonical = out.canonicalize().ok();
     let same = |other: &Path| same_file(out, &meta, canonical.as_deref(), other);
-    same(src) || (src.is_dir() && in_disc_tree(src, same))
+    let over = |src: &Path| same(src) || (src.is_dir() && in_disc_tree(src, &same));
+    over(src) || read_names(src).iter().any(|p| over(p))
+}
+
+// The files `src` may also stand for: a byte that is not UTF-8 became U+FFFD in it, so such a
+// part is looked up among the names of its folder. Empty when no part holds one.
+fn read_names(src: &Path) -> Vec<PathBuf> {
+    if !src.to_string_lossy().contains('\u{FFFD}') {
+        return Vec::new();
+    }
+    let mut found = vec![PathBuf::new()];
+    for part in src.components() {
+        let name = part.as_os_str();
+        let Some(want) = name.to_str().filter(|s| s.contains('\u{FFFD}')) else {
+            found.iter_mut().for_each(|p| p.push(name));
+            continue;
+        };
+        found = (found.iter())
+            .map(|d| {
+                if d.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    d.as_path()
+                }
+            })
+            .filter_map(|d| std::fs::read_dir(d).ok())
+            .flat_map(|dir| dir.flatten())
+            .filter(|e| e.file_name().to_string_lossy() == want)
+            .map(|e| e.path())
+            .collect();
+    }
+    found
 }
 
 // One file under two names: a symlink, another letter case, a hard link. An id alone is not
