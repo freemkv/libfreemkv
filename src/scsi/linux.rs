@@ -214,6 +214,18 @@ fn serial_of(device: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// The node a transport's drive is on now, for the Drive above it.
+#[cfg(feature = "rip")]
+#[derive(Clone)]
+pub(crate) struct CurrentNode(Arc<Mutex<Whereabouts>>);
+
+#[cfg(feature = "rip")]
+impl CurrentNode {
+    pub(crate) fn path(&self) -> PathBuf {
+        whereabouts(&self.0).path.clone()
+    }
+}
+
 pub struct SgIoTransport {
     // Private: execute()/Drop close whatever these hold, so safe code outside
     // must never be able to plant a descriptor it does not own (I/O safety).
@@ -461,6 +473,11 @@ impl SgIoTransport {
             target.note_present(present.as_deref());
             whereabouts(&self.whereabouts).target = target;
         }
+    }
+
+    #[cfg(feature = "rip")]
+    pub(crate) fn current_node(&self) -> CurrentNode {
+        CurrentNode(self.whereabouts.clone())
     }
 
     /// Open a SCSI device for use.

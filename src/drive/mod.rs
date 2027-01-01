@@ -136,6 +136,12 @@ pub struct Drive {
     /// errors propagate as before).
     #[cfg(target_os = "linux")]
     block_dev_fd: Option<std::os::unix::io::RawFd>,
+    /// Linux only: `block_dev_fd` was for a node the drive has since left.
+    #[cfg(target_os = "linux")]
+    block_dev_stale: bool,
+    /// Linux only: where the transport says the drive is now.
+    #[cfg(target_os = "linux")]
+    block_node: Option<crate::scsi::linux::CurrentNode>,
     /// Test-only: every [`Drive::pause`] lasts `1 / time_scale` of the asked time.
     #[cfg(test)]
     time_scale: u32,
@@ -230,11 +236,22 @@ impl Drive {
     fn open_slot(device: &Path, slot: Slot) -> Result<Self> {
         let t0 = std::time::Instant::now();
         tracing::info!(target: "freemkv::drive", phase = "open", device = %device.display(), "begin");
+        #[cfg(target_os = "linux")]
+        let (transport, block_node) = {
+            let transport = crate::scsi::linux::SgIoTransport::open(device)?;
+            let node = transport.current_node();
+            (Box::new(transport) as Box<dyn ScsiTransport>, node)
+        };
+        #[cfg(not(target_os = "linux"))]
         let transport = match slot.token() {
             Some(halt) => crate::scsi::open_with(device, halt)?,
             None => crate::scsi::open(device)?,
         };
         let mut drive = Self::bare(transport, device.to_string_lossy().to_string(), slot);
+        #[cfg(target_os = "linux")]
+        {
+            drive.block_node = Some(block_node);
+        }
         drive.drive_id = DriveId::identify(&mut |cdb, dir, buf, t| drive.exec(cdb, dir, buf, t))?;
         tracing::info!(
             target: "freemkv::drive",
@@ -284,6 +301,10 @@ impl Drive {
             bus_gate: None,
             #[cfg(target_os = "linux")]
             block_dev_fd: None,
+            #[cfg(target_os = "linux")]
+            block_dev_stale: false,
+            #[cfg(target_os = "linux")]
+            block_node: None,
             #[cfg(test)]
             time_scale: 1,
         }
@@ -658,6 +679,10 @@ impl Drive {
                 // From here, before any command: the drive had left the bus and is open again.
                 told = true;
                 self.returned = true;
+                // The drive came back as a new device: the old handle reads nothing and pins its
+                // number.
+                #[cfg(target_os = "linux")]
+                self.drop_block_fd();
                 if self.counts_on_setup() && self.setup == Setup::InPlace {
                     self.setup = Setup::Doubtful;
                 }
@@ -701,6 +726,15 @@ impl Drive {
             );
         }
         r
+    }
+
+    // Close the block fd; `read_one` opens the drive's new node when it next needs one.
+    #[cfg(target_os = "linux")]
+    fn drop_block_fd(&mut self) {
+        if let Some(fd) = self.block_dev_fd.take() {
+            crate::scsi::linux::close_block_fd(fd);
+        }
+        self.block_dev_stale = true;
     }
 
     // §2.2 ledger: an ALLOW the drive accepted releases the tray (so Drop need not send
@@ -1547,6 +1581,12 @@ impl Drive {
                 // /dev/sr0 pread fallback: sr_mod auto-retries reads (~5x), which recovers ~50%
                 // of the bad sectors one SG_IO READ misses (BU40N, UHD disc, 2026-05-08). Not
                 // after the report of a reset, which `exec` made the answer.
+                #[cfg(target_os = "linux")]
+                if recovery && self.block_dev_stale {
+                    let node = self.block_node.as_ref();
+                    self.block_dev_fd = node.and_then(|n| open_block_device_for_sg(&n.path()));
+                    self.block_dev_stale = self.block_dev_fd.is_none();
+                }
                 #[cfg(target_os = "linux")]
                 if recovery
                     && !(self.counts_on_setup() && crate::scsi::reports_reset(&e))
