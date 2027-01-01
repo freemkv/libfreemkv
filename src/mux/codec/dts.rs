@@ -248,9 +248,7 @@ impl DtsParser {
             self.exss_only = true;
         } else {
             // Chain broken: drop the leading extension (or bogus sync) and rescan.
-            let first = exss_frame_size(buf)
-                .filter(|sz| (SYNCWORD_BYTES..=MAX_AU_BYTES).contains(sz))
-                .unwrap_or(SYNCWORD_BYTES);
+            let first = plausible_exss_size(buf).unwrap_or(SYNCWORD_BYTES);
             self.unframed += first;
             self.drain_front(first);
         }
@@ -337,12 +335,7 @@ impl DtsParser {
             duration_ns: Some(dur_ns as u64),
             ..Frame::default()
         });
-        self.drain_front(sz);
-        self.pending_pts = if self.acc.is_empty() {
-            PTS_UNSET
-        } else {
-            self.front_pts()
-        };
+        self.advance_to(sz);
         Step::Continue
     }
 
@@ -438,14 +431,11 @@ impl DtsParser {
         let buf = self.acc.as_slice();
         let mut at = exss_start(buf, core_size);
         for _ in 0..MAX_EXSS_PER_AU {
-            match buf
-                .get(at..)
-                .filter(|t| t.starts_with(&DTS_HD_EXT_SYNC))
-                .and_then(exss_frame_size)
-            {
-                Some(n) if (SYNCWORD_BYTES..=MAX_AU_BYTES).contains(&n) => at += n,
-                _ => break,
-            }
+            let ext = (buf.get(at..)).filter(|t| t.starts_with(&DTS_HD_EXT_SYNC));
+            let Some(n) = ext.and_then(plausible_exss_size) else {
+                break;
+            };
+            at += n;
         }
         (end > at
             && (at > core_size || self.core_only_bytes().is_some())
@@ -583,9 +573,7 @@ fn exss_inside(buf: &[u8], sz: usize) -> Option<usize> {
     let mut from = SYNCWORD_BYTES;
     while let Some(rel) = find_sync(buf.get(from..end)?, &DTS_HD_EXT_SYNC) {
         let q = from + rel;
-        let plausible =
-            exss_frame_size(&buf[q..]).filter(|n| (SYNCWORD_BYTES..=MAX_AU_BYTES).contains(n));
-        if let Some(n) = plausible {
+        if let Some(n) = plausible_exss_size(&buf[q..]) {
             match buf.get(q + n..).filter(|t| t.len() >= SYNCWORD_BYTES) {
                 Some(t) if whole(t) => return Some(q),
                 None if doubt => return Some(q),
@@ -965,8 +953,7 @@ impl DtsParser {
 /// the core alone.
 fn final_au_end(buf: &[u8], core_size: usize) -> usize {
     let mut pos = exss_start(buf, core_size);
-    let mut hops = 0;
-    loop {
+    for _ in 0..=MAX_EXSS_PER_AU {
         let tail = &buf[pos..];
         if tail.is_empty() {
             return buf.len();
@@ -980,24 +967,16 @@ fn final_au_end(buf: &[u8], core_size: usize) -> usize {
                 core_size
             };
         }
-        if buf[pos..].starts_with(&DTS_HD_EXT_SYNC) {
-            match exss_frame_size(&buf[pos..]) {
+        if tail.starts_with(&DTS_HD_EXT_SYNC) {
+            match exss_frame_size(tail) {
                 // A fully-buffered extension substream belongs to this AU.
-                Some(sz) if sz >= SYNCWORD_BYTES && buf.len() >= pos + sz => {
-                    pos += sz;
-                    hops += 1;
-                    // Crafted headers can chain far: keep the core alone, as in
-                    // `next_core_boundary`.
-                    if hops > MAX_EXSS_PER_AU {
-                        return core_size;
-                    }
-                }
+                Some(sz) if sz >= SYNCWORD_BYTES && tail.len() >= sz => pos += sz,
                 // Sized but truncated at EOS: a decoder would read past it; core only.
                 Some(sz) if sz >= SYNCWORD_BYTES => return core_size,
                 // Unsizeable: scan for the next core, as parse() does.
                 _ => return first_core_candidate(buf, pos).unwrap_or(buf.len()),
             }
-        } else if buf[pos..].starts_with(&DTS_CORE_SYNC) {
+        } else if tail.starts_with(&DTS_CORE_SYNC) {
             // The next core starts a new AU: this one ends here. Plausibility as in
             // next_core_boundary: a false sync stays with this AU.
             return first_core_candidate(buf, pos).unwrap_or(buf.len());
@@ -1006,6 +985,8 @@ fn final_au_end(buf: &[u8], core_size: usize) -> usize {
             return core_size;
         }
     }
+    // Crafted headers can chain far: keep the core alone, as in `next_core_boundary`.
+    core_size
 }
 
 // Where extensions after a core begin: an EXSS is 4-byte aligned after a core whose size is
@@ -1106,31 +1087,48 @@ fn exss_frame_size(buf: &[u8]) -> Option<usize> {
     if buf.len() < EXSS_HEADER_MIN_BYTES {
         return None;
     }
-    let mut r = BitReader::new(&buf[SYNCWORD_BYTES..]);
-    let _user = r.read_bits(EXSS_USER_DEFINED_BITS)?; // nUserDefinedBits
-    let _idx = r.read_bits(EXSS_INDEX_BITS)?; // nExtSSIndex
+    Some(exss_head(buf)?.size)
+}
+
+// `exss_frame_size` when an access unit can hold it; any other is a damaged or false header.
+fn plausible_exss_size(buf: &[u8]) -> Option<usize> {
+    exss_frame_size(buf).filter(|n| (SYNCWORD_BYTES..=MAX_AU_BYTES).contains(n))
+}
+
+/// An EXSS header up to `nuExtSSFsize`, and the reader behind it.
+struct ExssHead<'a> {
+    /// nExtSSIndex
+    index: u32,
+    /// Width of `nuExtSSFsize`, and of the asset sizes further on.
+    fsize_bits: u32,
+    /// Total bytes, the sync included.
+    size: usize,
+    rest: BitReader<'a>,
+}
+
+fn exss_head(buf: &[u8]) -> Option<ExssHead<'_>> {
+    let mut r = BitReader::new(buf.get(SYNCWORD_BYTES..)?);
+    r.skip_bits(EXSS_USER_DEFINED_BITS)?;
+    let index = r.read_bits(EXSS_INDEX_BITS)?;
     let large = r.read_bits(EXSS_HEADER_SIZE_TYPE_BITS)? == EXSS_HEADER_SIZE_TYPE_LONG;
-    let (hbits, fbits) = if large {
+    let (hdrsize_bits, fsize_bits) = if large {
         (EXSS_HDRSIZE_BITS_LONG, EXSS_FSIZE_BITS_LONG)
     } else {
         (EXSS_HDRSIZE_BITS_SHORT, EXSS_FSIZE_BITS_SHORT)
     };
-    let _hdr = r.read_bits(hbits)?; // nuExtSSHeaderSize (not needed for framing)
-    let fsize_minus_one = r.read_bits(fbits)?; // nuExtSSFsize = total bytes - 1
-    Some(fsize_minus_one as usize + 1)
+    r.skip_bits(hdrsize_bits)?; // nuExtSSHeaderSize (not needed for framing)
+    Some(ExssHead {
+        index,
+        fsize_bits,
+        size: r.read_bits(fsize_bits)? as usize + 1, // nuExtSSFsize = total bytes - 1
+        rest: r,
+    })
 }
 
 // `(samples, rate)` of one EXSS frame: `512 * (nuExSSFrameDurationCode + 1)` samples at the
 // `nuRefClockCode` rate (32/44.1/48 kHz). `None` without static fields.
 fn exss_timing(buf: &[u8]) -> Option<(u64, u64)> {
-    let mut r = BitReader::new(buf.get(SYNCWORD_BYTES..)?);
-    r.skip_bits(EXSS_USER_DEFINED_BITS + EXSS_INDEX_BITS)?;
-    let (hbits, fbits) = if r.read_bits(EXSS_HEADER_SIZE_TYPE_BITS)? == EXSS_HEADER_SIZE_TYPE_LONG {
-        (EXSS_HDRSIZE_BITS_LONG, EXSS_FSIZE_BITS_LONG)
-    } else {
-        (EXSS_HDRSIZE_BITS_SHORT, EXSS_FSIZE_BITS_SHORT)
-    };
-    r.skip_bits(hbits + fbits)?;
+    let mut r = exss_head(buf)?.rest;
     if r.read_bit()? == 0 {
         return None;
     }
@@ -1158,52 +1156,36 @@ fn next_core_boundary(buf: &[u8], core_size: usize, seen: &mut BoundaryScan) -> 
     }
     let mut pos = exss_start(buf, core_size);
     let ext = pos;
-    let mut hops = 0;
-    loop {
-        if buf.len() < pos + SYNCWORD_BYTES {
+    for _ in 0..=MAX_EXSS_PER_AU {
+        let tail = &buf[pos..];
+        if tail.len() < SYNCWORD_BYTES {
             return NextCore::NeedMore; // need a syncword to identify the next chunk
         }
-        if buf[pos..].starts_with(&DTS_HD_EXT_SYNC) {
-            #[cfg(test)]
-            HEADER_HOPS.with(|c| c.set(c.get() + 1));
-            match exss_frame_size(&buf[pos..]) {
-                Some(sz) if (SYNCWORD_BYTES..=MAX_AU_BYTES).contains(&sz) => {
-                    if buf.len() < pos + sz {
-                        return NextCore::NeedMore; // extension not fully buffered
-                    }
-                    pos += sz; // skip the whole extension substream precisely
-                    hops += 1;
-                    // Crafted headers can chain far: not walked again for every unit.
-                    if hops > MAX_EXSS_PER_AU {
-                        return scan_for_next_core(buf, ext, false, seen);
-                    }
-                }
-                // No access unit is that large: the header is damaged, and so is the region.
-                Some(sz) if sz > MAX_AU_BYTES => return scan_for_next_core(buf, ext, false, seen),
-                // A real extension sync we couldn't size (truncated/unsupported):
-                // heuristic fallback, but the region IS recognized, so keep it.
-                _ => return scan_for_next_core(buf, pos, true, seen),
-            }
-        } else if buf[pos..].starts_with(&DTS_CORE_SYNC) {
-            // The bytes right after the precisely-skipped extensions are the next
-            // core frame — the AU boundary.
-            if buf.len() - pos < CORE_HEADER_MIN_BYTES {
-                return NextCore::NeedMore;
-            }
-            let sz = dts_core_frame_size(&buf[pos..]);
-            if (MIN_CORE_FRAME_BYTES..=MAX_AU_BYTES).contains(&sz) {
-                return NextCore::Found {
-                    end: pos,
-                    ext_clean: true,
-                };
-            }
-            return scan_for_next_core(buf, pos, true, seen); // implausible core — recognized sync, keep
-        } else {
-            // GARBAGE where a declared extension ends: its size may be the damaged part, so
-            // look for the next core from the first extension on, and emit the clean core alone.
-            return scan_for_next_core(buf, ext, false, seen);
+        if tail.starts_with(&DTS_CORE_SYNC) {
+            // The bytes right after the precisely-skipped extensions are the next core frame, the
+            // AU boundary. An implausible core is still a recognized sync: keep the region.
+            return scan_for_next_core(buf, pos, true, seen);
+        }
+        if !tail.starts_with(&DTS_HD_EXT_SYNC) {
+            break;
+        }
+        #[cfg(test)]
+        HEADER_HOPS.with(|c| c.set(c.get() + 1));
+        match exss_frame_size(tail) {
+            // No access unit is that large: the header is damaged, and so is the region.
+            Some(sz) if sz > MAX_AU_BYTES => break,
+            // Skip the whole extension substream precisely, once it is buffered.
+            Some(sz) if sz > tail.len() => return NextCore::NeedMore,
+            Some(sz) if sz >= SYNCWORD_BYTES => pos += sz,
+            // A real extension sync we couldn't size (truncated/unsupported):
+            // heuristic fallback, but the region IS recognized, so keep it.
+            _ => return scan_for_next_core(buf, pos, true, seen),
         }
     }
+    // GARBAGE where a declared extension ends, or a damaged or crafted chain of headers (not
+    // walked again for every unit): an extension's size may be the damaged part, so look for the
+    // next core from the first extension on, and emit the clean core alone.
+    scan_for_next_core(buf, ext, false, seen)
 }
 
 // Fallback when the extensions cannot be skipped by size: scan for the next core syncword whose
@@ -1215,29 +1197,19 @@ fn scan_for_next_core(
     seen: &mut BoundaryScan,
 ) -> NextCore {
     // Resume behind what an earlier call searched, when that covers `from`.
-    let mut at = if (seen.from..=seen.to).contains(&from) {
+    let at = if (seen.from..=seen.to).contains(&from) {
         seen.to
     } else {
         seen.from = from;
         from
     };
-    let found = loop {
-        let Some(rel) = find_sync(&buf[at..], &DTS_CORE_SYNC) else {
-            at = at.max(buf.len().saturating_sub(SYNCWORD_BYTES - 1));
-            break NextCore::None;
-        };
-        at += rel;
-        if buf.len() - at < CORE_HEADER_MIN_BYTES {
-            break NextCore::NeedMore;
-        }
-        let sz = dts_core_frame_size(&buf[at..]);
-        if (MIN_CORE_FRAME_BYTES..=MAX_AU_BYTES).contains(&sz) {
-            break NextCore::Found { end: at, ext_clean };
-        }
-        at += SYNCWORD_BYTES;
-    };
-    seen.to = at;
-    found
+    let found = first_core_candidate(buf, at);
+    seen.to = found.unwrap_or_else(|| at.max(buf.len().saturating_sub(SYNCWORD_BYTES - 1)));
+    match found {
+        Some(end) if buf.len() - end < CORE_HEADER_MIN_BYTES => NextCore::NeedMore,
+        Some(end) => NextCore::Found { end, ext_clean },
+        None => NextCore::None,
+    }
 }
 
 // `fsize` (14 bits, header bits 46-59) is length-minus-one on the wire; returns `fsize + 1`,
@@ -1369,27 +1341,20 @@ fn core_header_drop_reason(au: &[u8]) -> Option<DropReason> {
     if DTS_CORE_SR_VALID[sr_code] == 0 {
         return Some(DropReason::SampleRate);
     }
-    let _br_code = r.read_bits(5)?;
-    // Reserved bit (ETSI TS 102 114): both reference decoders SKIP it rather
-    // than reject on it, so read past without gating — a frame setting it is
-    // still fully decodable.
-    let _reserved = r.read_bit()?;
-    // drc, ts, aux, hdcd (1 each) → ext_audio_type (3) → ext_present, aspf (1 each).
-    r.skip_bits(4)?;
-    r.skip_bits(3)?;
-    r.skip_bits(2)?;
+    // RATE (5), reserved (1), drc, ts, aux, hdcd (1 each), ext_audio_type (3), ext_present, aspf
+    // (1 each). Both reference decoders SKIP the reserved bit (ETSI TS 102 114) rather than
+    // reject on it: a frame setting it is still fully decodable.
+    r.skip_bits(5 + 1 + 4 + 3 + 2)?;
     let lfe_present = r.read_bits(2)?;
     if lfe_present == DTS_LFE_FLAG_INVALID {
         return Some(DropReason::LfeFlag);
     }
-    let _predictor_history = r.read_bit()?;
+    r.skip_bits(1)?; // predictor_history
     if crc_present {
         // Skip past the 16-bit header CRC here — it is not verified.
         r.skip_bits(16)?;
     }
-    let _filter_perfect = r.read_bit()?;
-    let _encoder_rev = r.read_bits(4)?;
-    let _copy_hist = r.read_bits(2)?;
+    r.skip_bits(1 + 4 + 2)?; // filter_perfect, encoder_rev, copy_hist
     let pcmr_code = r.read_bits(3)? as usize;
     if DTS_CORE_PCMR_BITS[pcmr_code] == 0 {
         return Some(DropReason::PcmRes);
@@ -1451,15 +1416,12 @@ fn core_channels(au: &[u8]) -> Option<u8> {
 // `nuTotalNumChs` of the first asset of an EXSS (`buf` begins with DTS_HD_EXT_SYNC), walking
 // the ExSS header and asset descriptor as ETSI TS 102 114 lays them out. `None` without static fields.
 fn exss_total_channels(buf: &[u8]) -> Option<u8> {
-    let mut r = BitReader::new(buf.get(SYNCWORD_BYTES..)?);
-    r.skip_bits(EXSS_USER_DEFINED_BITS)?;
-    let exss_index = r.read_bits(EXSS_INDEX_BITS)?;
-    let (hbits, fbits) = if r.read_bits(EXSS_HEADER_SIZE_TYPE_BITS)? == EXSS_HEADER_SIZE_TYPE_LONG {
-        (EXSS_HDRSIZE_BITS_LONG, EXSS_FSIZE_BITS_LONG)
-    } else {
-        (EXSS_HDRSIZE_BITS_SHORT, EXSS_FSIZE_BITS_SHORT)
-    };
-    r.skip_bits(hbits + fbits)?;
+    let ExssHead {
+        index,
+        fsize_bits,
+        rest: mut r,
+        ..
+    } = exss_head(buf)?;
     if r.read_bit()? == 0 {
         return None; // bStaticFieldsPresent
     }
@@ -1472,7 +1434,7 @@ fn exss_total_channels(buf: &[u8]) -> Option<u8> {
     // One 8-bit nuActiveAssetMask per EXSS set in each presentation's nuActiveExSSMask.
     let mut active_masks = 0;
     for _ in 0..presentations {
-        active_masks += r.read_bits(exss_index + 1)?.count_ones();
+        active_masks += r.read_bits(index + 1)?.count_ones();
     }
     r.skip_bits(active_masks * 8)?;
     if r.read_bit()? == 1 {
@@ -1482,7 +1444,7 @@ fn exss_total_channels(buf: &[u8]) -> Option<u8> {
         let configs = r.read_bits(2)? + 1;
         r.skip_bits(configs * mask_bits)?;
     }
-    r.skip_bits(assets * fbits)?; // nuAssetFsize
+    r.skip_bits(assets * fsize_bits)?; // nuAssetFsize
     r.skip_bits(9 + 3)?; // first descriptor: nuAssetDescriptFsize, nuAssetIndex
     if r.read_bit()? == 1 {
         r.skip_bits(4)?; // nuAssetTypeDescriptor
