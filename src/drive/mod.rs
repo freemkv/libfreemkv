@@ -1742,12 +1742,13 @@ impl Drive {
     }
 
     // One blocking read of the block device, by `pread`: its result and errno. None is issued
-    // after a Stop.
+    // after a Stop, and one that a Stop lands in ends as the Stop, whatever it read.
     #[cfg(target_os = "linux")]
     fn read_block(&mut self, pread: impl FnOnce() -> isize) -> Result<(isize, i32)> {
         self.check_token()?;
         let n = pread();
         let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        self.check_token()?;
         Ok((n, errno))
     }
 
@@ -1845,8 +1846,6 @@ impl Drive {
                         crate::scsi::linux::pread_uncached(fd, &mut buf[..len], offset)
                     })?;
                     if n == len as isize {
-                        // A Stop during the blocking read discards the data, as `exec` does.
-                        self.check_token()?;
                         tracing::info!(
                             target: "freemkv::drive",
                             lba,
