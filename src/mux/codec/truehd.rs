@@ -298,6 +298,22 @@ impl TrueHdParser {
                 break; // incomplete access unit, wait for more data
             }
 
+            // Joined mid-unit: before the first major sync nothing proves a length, so one with a
+            // major sync inside it is a fragment, not a unit.
+            if self.num_substreams.is_none() && !self.resync_pending && !self.tally.is_poisoned() {
+                match self.major_sync_inside(unit_bytes) {
+                    SyncInside::At(i) => {
+                        tracing::debug!(target: "mux", bytes = i, "truehd: skipped a partial access unit before the first major sync");
+                        self.resync_from = self.next_pts_ns;
+                        self.misframed = true;
+                        self.acc.drain(i);
+                        continue;
+                    }
+                    SyncInside::Wait if !eos => break,
+                    SyncInside::Wait | SyncInside::No => {}
+                }
+            }
+
             // Restart-point question: either stream type (0xBA TrueHD, 0xBB MLP)
             // is a decoder re-init point, so both count as major sync here.
             // Decoding format_info with the TrueHD layout is gated on 0xBA alone.
