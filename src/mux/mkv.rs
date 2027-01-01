@@ -769,6 +769,8 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// Highest block end (TimestampScale ticks) per track, without those proved damaged;
     /// the largest is the muxed runtime, for the DURATION placeholder.
     max_block_ticks: Vec<i64>,
+    /// Time of the last cue on a cluster-driving keyframe (ticks).
+    last_key_cue_ticks: Option<i64>,
     /// Timestamp (TimestampScale ticks) of the last video keyframe written on the
     /// video track. A non-keyframe frame written as a BlockGroup needs a
     /// `ReferenceBlock` so players don't mistake it for a keyframe, and it must
@@ -1795,6 +1797,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
             duration_secs,
             duration_patch_pos,
             max_block_ticks: vec![0; tracks.len()],
+            last_key_cue_ticks: None,
             last_video_keyframe_ticks: vec![None; tracks.len()],
             channel_fixups,
             pgs_forced_fixups,
@@ -2228,6 +2231,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         let needs_new_cluster = !self.cluster_open
             || (is_video_key && (pts_ticks - self.cluster_ts_ticks) >= CLUSTER_DURATION_TICKS);
 
+        let cues_before = self.cues.len();
         if needs_new_cluster {
             if !is_video_key {
                 // No cluster is open and this frame cannot open one: drop and count.
@@ -2262,6 +2266,23 @@ impl<W: Write + Seek> MkvMuxer<W> {
                         cluster_pos: self.cluster_pos - self.segment_start,
                     });
                 }
+            }
+        }
+
+        if is_video_key {
+            // A keyframe inside a cluster that a long GOP forced open is a seek point too.
+            let due = self
+                .last_key_cue_ticks
+                .is_none_or(|last| pts_ticks.saturating_sub(last) >= CLUSTER_DURATION_TICKS);
+            if self.cues.len() == cues_before && due {
+                self.cues.push(CuePoint {
+                    timestamp_ticks: pts_ticks,
+                    track: track_idx + 1,
+                    cluster_pos: self.cluster_pos - self.segment_start,
+                });
+            }
+            if self.cues.len() > cues_before {
+                self.last_key_cue_ticks = Some(pts_ticks);
             }
         }
 
