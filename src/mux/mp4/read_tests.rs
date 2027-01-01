@@ -368,6 +368,7 @@ fn write_then_read_round_trip() {
     assert_eq!(vids[0].1, 700, "first video sample size");
     assert_eq!(vids[1].1, 350, "second video sample size");
     assert!(vids[0].2, "first video frame is a keyframe");
+    assert!(!vids[1].2, "second video frame is not");
     assert_eq!(auds[0].1, ac3.len());
 
     // `mp4://` reads the same file through the decryption stage: a clear container
@@ -1065,13 +1066,28 @@ fn read_moov_largesize_overflow_is_rejected() {
 
 #[test]
 fn read_moov_undersized_box_does_not_hang() {
-    use std::io::Cursor;
-    // A box whose declared size is < 8 (here 3) must be rejected, not spin the
-    // loop in place forever (size.saturating_sub(8) == 0 → no forward progress).
-    let mut b = Vec::new();
-    b.extend_from_slice(&3u32.to_be_bytes());
+    // Gives up after 64 reads, so a walk that stops advancing fails instead of spinning.
+    struct Bounded(std::io::Cursor<Vec<u8>>, u32);
+    impl Read for Bounded {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            self.1 += 1;
+            if self.1 > 64 {
+                return Err(io::ErrorKind::Other.into());
+            }
+            self.0.read(out)
+        }
+    }
+    impl Seek for Bounded {
+        fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+            self.0.seek(from)
+        }
+    }
+    // A largesize of 0 is smaller than its own 16-byte header.
+    let mut b = 1u32.to_be_bytes().to_vec();
     b.extend_from_slice(b"free");
-    assert!(read_moov(&mut Cursor::new(b)).is_err());
+    b.extend_from_slice(&0u64.to_be_bytes());
+    let err = read_moov(&mut Bounded(std::io::Cursor::new(b), 0)).unwrap_err();
+    assert!(is_mp4_invalid(&err), "{err}");
 }
 
 // `box_size == header_len` (8) is the legal empty-box boundary: an empty `moov` must parse
@@ -2774,6 +2790,17 @@ fn video_entry_colr_nclx_and_dolby_vision_are_read() {
         .cicp
         .unwrap();
     assert_eq!(c.range, 2);
+
+    assert!(
+        !parse_stsd(&stsd_with(b"hvc1", &entry))
+            .unwrap()
+            .dolby_vision
+    );
+    for typ in [b"dvcC", b"dvvC"] {
+        let entry = visual_entry(3840, 2160, &mp4_box(typ, &[0; 24]));
+        let info = parse_stsd(&stsd_with(b"hvc1", &entry)).unwrap();
+        assert!(info.dolby_vision, "{typ:?}");
+    }
 }
 
 #[test]
@@ -3171,4 +3198,47 @@ fn picture_shape_is_read_from_pasp_tkhd_or_the_coded_size() {
     assert_eq!(shape(720, 480, &pasp, None), Some((16, 9)));
     assert_eq!(shape(720, 480, &[], Some((853, 480))), Some((853, 480)));
     assert_eq!(shape(1920, 1080, &[], None), None);
+}
+
+#[test]
+fn a_file_of_only_unknown_tracks_is_invalid() {
+    let err = match open_moov(&alac_trak()) {
+        Ok(_) => panic!("nothing here can be read"),
+        Err(e) => e,
+    };
+    assert!(is_mp4_invalid(&err), "{err}");
+}
+
+#[test]
+fn a_small_file_may_reuse_its_samples() {
+    let trak = table_trak(
+        b"soun",
+        &stsd_with(b"ac-3", &audio_entry(2, 0, &[])),
+        &[4096; 64],
+        &[8; 64],
+        &[(1, 1, 1)],
+        &[(64, 1536)],
+    );
+    let mut file = mp4_box(b"mdat", &[0; 4096]);
+    file.extend(mp4_box(b"moov", &trak));
+    let rd = Mp4Reader::from_reader(std::io::Cursor::new(file), "reuse".into()).unwrap();
+    assert_eq!(rd.samples.len(), 64);
+}
+
+#[test]
+fn size_tables_reject_every_length_below_their_header() {
+    for len in 0..12 {
+        let b = vec![0x08u8; len];
+        assert!(parse_stsz(&b, 16).is_empty(), "stsz, {len} bytes");
+        assert!(parse_stz2(&b, 16).is_empty(), "stz2, {len} bytes");
+    }
+}
+
+#[test]
+fn parse_ctts_caps_hostile_runlength() {
+    let mut ctts = vec![0u8; 4];
+    for v in [1u32, u32::MAX, 33] {
+        ctts.extend_from_slice(&v.to_be_bytes());
+    }
+    assert_eq!(parse_ctts(&ctts, 5), vec![33; 5]);
 }

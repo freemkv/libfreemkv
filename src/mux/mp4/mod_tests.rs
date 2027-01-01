@@ -844,10 +844,10 @@ fn video_timing_ctts_subtracts_index_times_sample_duration() {
     let timing = VideoTiming {
         timescale: 25,
         sample_dur: 2,
-        cts: vec![10, 5, 20],
+        cts: vec![0, 4, 2],
     };
-    // [10 - 0*2, 5 - 1*2, 20 - 2*2] = [10, 3, 16].
-    assert_eq!(timing.ctts(), vec![10, 3, 16]);
+    // [0 - 0*2, 4 - 1*2, 2 - 2*2] = [0, 2, -2].
+    assert_eq!(timing.ctts(), vec![0, 2, -2]);
 }
 
 // tkhd.duration = secs * MOVIE_TIMESCALE, a separate 90 kHz computation from mdhd's
@@ -1514,4 +1514,96 @@ fn an_extreme_pts_span_does_not_overflow() {
         })
         .collect();
     assert_eq!(VideoTiming::derive(&samples).cts.len(), 2);
+}
+
+// A forward outlier far past the 3 s limit must not swallow the durations after it.
+#[test]
+fn an_absurd_audio_pts_does_not_collapse_what_follows() {
+    let samples = at_ms(&[0, 32, 64, 3_600_096, 128, 160, 192]);
+    let durs = audio_sample_durations(&samples, 48_000);
+    assert_eq!(durs[4..], [1536, 1536, 1536]);
+}
+
+#[test]
+fn a_picture_with_no_other_shape_or_size_keeps_the_bucket() {
+    let plain = muxed_geometry(Resolution::R1080p, None, avcc_of(120, 68));
+    assert_eq!(plain, ((1920, 1080), (1920, 1080), None));
+    // An unreadable SPS: the coded size is unknown, so the aspect is not applied.
+    let unread = muxed_geometry(Resolution::R480p, Some((16, 9)), vec![1, 2, 3]);
+    assert_eq!(unread, ((720, 480), (720, 480), None));
+}
+
+#[test]
+fn a_lone_secondary_video_is_still_the_main_video() {
+    let DiscStream::Video(mut v) = hevc_video() else {
+        unreachable!("hevc_video builds a video stream")
+    };
+    v.secondary = true;
+    let t = title(vec![DiscStream::Video(v)], vec![Some(vec![1, 2, 3, 4])]);
+    assert_eq!(fit_report(&t).included, vec![0]);
+}
+
+// Two adjacent clips covering 100 s..300 s, in 45 kHz ticks.
+fn two_clip_title() -> DiscTitle {
+    let mut t = title(vec![hevc_video()], vec![Some(vec![1, 2, 3, 4])]);
+    t.clips = [(100u32, "00000"), (200, "00001")]
+        .into_iter()
+        .map(|(start, id)| crate::disc::Clip {
+            marks_on_pes_clock: true,
+            feed_span: None,
+            clip_id: id.into(),
+            in_time: start * 45_000,
+            out_time: (start + 100) * 45_000,
+            duration_secs: 100.0,
+            source_packets: 0,
+        })
+        .collect();
+    t
+}
+
+// Finish a mux of two frames before the first IN mark, then those at `inside`.
+fn finish_with_dropped_frames(inside: &[i64]) -> io::Error {
+    let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &two_clip_title()).unwrap();
+    for &pts in [0, 1_000_000_000].iter().chain(inside) {
+        let _ = s.write(&frame(0, pts, true, vec![1; 8]));
+    }
+    s.finish().expect_err("the seam plan dropped the title")
+}
+
+#[test]
+fn a_seam_plan_that_empties_the_mux_fails() {
+    assert_eq!(
+        crate::error::error_code(&finish_with_dropped_frames(&[])),
+        Some(crate::error::E_SINK_WROTE_NOTHING)
+    );
+}
+
+#[test]
+fn a_seam_plan_that_drops_most_of_the_mux_fails() {
+    assert_eq!(
+        crate::error::error_code(&finish_with_dropped_frames(&[150_000_000_000])),
+        Some(crate::error::E_SEAM_PLAN_DROPPED_MOST)
+    );
+}
+
+#[test]
+fn a_moov_larger_than_the_hole_goes_to_the_end() {
+    use crate::pes::PesSource as _;
+    let t = title(vec![hevc_video()], vec![Some(vec![1, 2, 3, 4])]);
+    let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
+    s.reserve = 16; // the `free` header on disk keeps its size
+    for i in 0..3 {
+        s.write(&frame(0, i * 40_000_000, i == 0, vec![i as u8; 8]))
+            .unwrap();
+    }
+    s.finish().unwrap();
+    let buf = s.writer.into_inner();
+    let types: Vec<[u8; 4]> = walk(&buf).iter().map(|b| b.0).collect();
+    assert_eq!(types, [*b"ftyp", *b"free", *b"mdat", *b"moov"]);
+    let mut rd = Mp4Reader::from_reader(std::io::Cursor::new(buf), "end".into()).unwrap();
+    let mut frames = 0;
+    while rd.read().unwrap().is_some() {
+        frames += 1;
+    }
+    assert_eq!(frames, 3);
 }

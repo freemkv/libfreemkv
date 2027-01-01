@@ -955,3 +955,16 @@ fn an_ac3_core_with_a_dependent_is_ec3() {
     assert_eq!(&fourcc, b"ec-3");
     assert_eq!(channels, 8);
 }
+
+#[test]
+#[allow(clippy::unusual_byte_groupings)]
+fn ac3_dsurmod_and_mono_mix_fields_are_handled() {
+    let parse = |byte6: u8| {
+        let c = parse_dolby(&[0x0B, 0x77, 0x00, 0x00, 0x00, 0x40, byte6, 0x00]).expect("parsed");
+        (c.acmod, c.lfeon, c.channels)
+    };
+    // acmod 2 carries dsurmod before lfeon.
+    assert_eq!(parse(0b010_10_0_00), (2, false, 2));
+    // acmod 1 has no cmixlev: lfeon follows it directly.
+    assert_eq!(parse(0b001_1_0000), (1, true, 2));
+}

@@ -419,3 +419,17 @@ fn a_vtt_chapter_name_carries_no_control_characters() {
     }]);
     assert!(!vtt.chars().any(|c| c.is_control() && c != '\n'), "{vtt:?}");
 }
+
+#[test]
+fn format_ids_are_stable() {
+    use crate::disc::ContentFormat;
+    for (format, id) in [
+        (ContentFormat::BdTs, "BdTs"),
+        (ContentFormat::MpegPs, "MpegPs"),
+        (ContentFormat::DvdPs, "DvdPs"),
+    ] {
+        let mut t = DiscTitle::empty();
+        t.content_format = format;
+        assert_eq!(title_json(&t)["format"], id);
+    }
+}
