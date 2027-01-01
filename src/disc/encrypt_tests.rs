@@ -704,7 +704,7 @@ fn no_host_cert() -> Option<Error> {
 /// The unlocker matrix must not credit the AACS route when its handshake failed.
 #[test]
 fn unlocker_matrix_aacs_requires_a_working_handshake() {
-    let drive = crate::drive::Drive::from_transport_for_test(Box::new(NullScsi));
+    let drive = crate::drive::Drive::from_transport(Box::new(NullScsi));
     let aacs_did_work = |d: &Disc| {
         d.unlocker_matrix(&drive)
             .into_iter()
@@ -743,7 +743,7 @@ fn bus_route_firmware_unlocker_named_by_what_ran() {
         ("freemkv", [true, false, false, false]),
         ("LD", [false, true, false, false]),
     ] {
-        let mut drive = crate::drive::Drive::from_transport_for_test(Box::new(NullScsi));
+        let mut drive = crate::drive::Drive::from_transport(Box::new(NullScsi));
         drive.set_unlocker_name_for_test(name);
         let (matrix, route) = matrix_and_route(&ok, &drive);
         assert_eq!(
@@ -757,7 +757,7 @@ fn bus_route_firmware_unlocker_named_by_what_ran() {
 
 #[test]
 fn bus_route_host_cert_on_a_stock_drive() {
-    let drive = crate::drive::Drive::from_transport_for_test(Box::new(NullScsi));
+    let drive = crate::drive::Drive::from_transport(Box::new(NullScsi));
     let ok = scan_cert_disc(0x10, true, Some(hs_with(false, Some([0x22; 16]))), None);
     let (matrix, route) = matrix_and_route(&ok, &drive);
     assert_eq!(matrix, [false, false, true, false]);
@@ -769,7 +769,7 @@ fn bus_route_host_cert_on_a_stock_drive() {
 fn bus_route_css_auth_for_a_dvd() {
     let mut dvd = scan_cert_disc(0x10, true, None, no_host_cert());
     dvd.format = DiscFormat::Dvd;
-    let mut drive = crate::drive::Drive::from_transport_for_test(Box::new(NullScsi));
+    let mut drive = crate::drive::Drive::from_transport(Box::new(NullScsi));
     drive.set_css_unlocked(true);
     let (matrix, route) = matrix_and_route(&dvd, &drive);
     assert_eq!(matrix, [false, false, false, true]);
@@ -784,7 +784,7 @@ fn bus_route_css_auth_for_a_dvd() {
 
 #[test]
 fn bus_route_none_when_nothing_did_work() {
-    let drive = crate::drive::Drive::from_transport_for_test(Box::new(NullScsi));
+    let drive = crate::drive::Drive::from_transport(Box::new(NullScsi));
     let failed = scan_cert_disc(0x10, true, None, no_host_cert());
     let (matrix, route) = matrix_and_route(&failed, &drive);
     assert_eq!(matrix, [false; 4]);
@@ -795,7 +795,7 @@ fn bus_route_none_when_nothing_did_work() {
 // crate's `claims`; `unlocked_by` only from what init recorded.
 #[test]
 fn claimed_by_is_the_identity_fact_and_unlocked_by_the_runtime_one() {
-    let mut drive = crate::drive::Drive::from_transport_for_test(Box::new(NullScsi));
+    let mut drive = crate::drive::Drive::from_transport(Box::new(NullScsi));
     assert_eq!(drive.claimed_by(), None);
     assert!(!drive.has_profile());
     assert_eq!(drive.platform_name(), "Unknown");
@@ -1039,9 +1039,8 @@ impl crate::scsi::ScsiTransport for CountingTransport {
 fn firmware_claimed_no_vid_skips_cert_handshake_and_issues_no_scsi() {
     use std::sync::atomic::Ordering::SeqCst;
     let scsi_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut drive = crate::drive::Drive::from_transport_for_test(Box::new(CountingTransport(
-        scsi_count.clone(),
-    )));
+    let mut drive =
+        crate::drive::Drive::from_transport(Box::new(CountingTransport(scsi_count.clone())));
     drive.set_unlocker_name_for_test("freemkv");
     let opts = ScanOptions::default();
     let r = Disc::do_handshake_cert(&mut drive, &opts, &[]);
@@ -1143,9 +1142,8 @@ fn each_cert_route_failure_has_its_error() {
 fn oem_vid_short_circuits_cert_handshake_with_drive_unlocked_and_no_rdk() {
     use std::sync::atomic::Ordering::SeqCst;
     let scsi_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut drive = crate::drive::Drive::from_transport_for_test(Box::new(CountingTransport(
-        scsi_count.clone(),
-    )));
+    let mut drive =
+        crate::drive::Drive::from_transport(Box::new(CountingTransport(scsi_count.clone())));
     let vid = [0x7Au8; 16];
     drive.set_oem_vid_for_test(vid);
     let opts = ScanOptions::default();
@@ -1181,9 +1179,8 @@ fn oem_vid_short_circuits_cert_handshake_with_drive_unlocked_and_no_rdk() {
 fn no_unlocker_and_no_cert_issues_no_scsi() {
     use std::sync::atomic::Ordering::SeqCst;
     let scsi_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut drive = crate::drive::Drive::from_transport_for_test(Box::new(CountingTransport(
-        scsi_count.clone(),
-    )));
+    let mut drive =
+        crate::drive::Drive::from_transport(Box::new(CountingTransport(scsi_count.clone())));
     let r = Disc::do_handshake_cert(&mut drive, &ScanOptions::default(), &[]);
     assert_eq!(scsi_count.load(SeqCst), 0);
     assert!(matches!(r, Err(CertRouteFailure::NoHostCert)));
@@ -1524,9 +1521,8 @@ impl crate::KeySource for AskedSource {
 fn a_firmware_unlocked_drive_asks_no_source() {
     for vid in [Some([0x7A; 16]), None] {
         let asked = Asked::default();
-        let mut drive = crate::drive::Drive::from_transport_for_test(Box::new(CountingTransport(
-            Default::default(),
-        )));
+        let mut drive =
+            crate::drive::Drive::from_transport(Box::new(CountingTransport(Default::default())));
         drive.set_unlocker_name_for_test("freemkv");
         if let Some(vid) = vid {
             drive.set_oem_vid_for_test(vid);
@@ -1623,7 +1619,7 @@ fn a_certificate_on_the_disc_s_revocation_list_is_passed_over() {
     mkb.extend([0; 40]);
     for (mkb, want) in [(&mkb[..], &other), (&[][..], &listed)] {
         let sent = std::sync::Arc::default();
-        let mut drive = crate::drive::Drive::from_transport_for_test(Box::new(RefusingDrive(
+        let mut drive = crate::drive::Drive::from_transport(Box::new(RefusingDrive(
             std::sync::Arc::clone(&sent),
         )));
         let opts = ScanOptions {

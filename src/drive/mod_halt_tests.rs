@@ -21,7 +21,7 @@ impl ScsiTransport for Idle {
 }
 
 fn idle() -> Drive {
-    Drive::from_transport_for_test(Box::new(Idle))
+    Drive::from_transport(Box::new(Idle))
 }
 
 // `Drive::pause` (was `sleep_until_halted`) is `Halt::wait` on the attached token.

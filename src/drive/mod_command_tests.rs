@@ -138,7 +138,7 @@ impl ScsiTransport for FixedTransport {
 }
 
 fn drive_with(payload: Vec<u8>) -> Drive {
-    Drive::from_transport_for_test(Box::new(FixedTransport { payload }))
+    Drive::from_transport(Box::new(FixedTransport { payload }))
 }
 
 // AACS bus-removal tests (the drive's single de-bus point): a clear "content"
@@ -569,7 +569,7 @@ fn recording(outcome: TransportOutcome) -> RecordingHarness {
         outcome,
     };
     RecordingHarness {
-        drive: Drive::from_transport_for_test(Box::new(t)),
+        drive: Drive::from_transport(Box::new(t)),
         cdb,
         timeouts: to,
     }
@@ -768,7 +768,7 @@ fn extract_scsi_context_maps_dead_bus_faults_to_transport_failure() {
 // failure after Drive::read flattens it into DiscRead.
 #[test]
 fn read_io_error_surfaces_as_transport_failure_not_a_bad_sector() {
-    let mut d = Drive::from_transport_for_test(Box::new(AlwaysErr {
+    let mut d = Drive::from_transport(Box::new(AlwaysErr {
         err: || Error::IoError {
             source: std::io::Error::from(std::io::ErrorKind::NotConnected),
         },
@@ -781,7 +781,7 @@ fn read_io_error_surfaces_as_transport_failure_not_a_bad_sector() {
     );
 
     // The same for a device that vanished mid-read.
-    let mut d = Drive::from_transport_for_test(Box::new(AlwaysErr {
+    let mut d = Drive::from_transport(Box::new(AlwaysErr {
         err: || Error::DeviceNotFound {
             path: "/dev/sg9".into(),
         },
@@ -913,7 +913,7 @@ fn chunking(max_bytes: usize, fail_on: Option<usize>) -> ChunkingHarness {
         seen: 0,
     };
     ChunkingHarness {
-        drive: Drive::from_transport_for_test(Box::new(t)),
+        drive: Drive::from_transport(Box::new(t)),
         reads,
     }
 }
@@ -1040,7 +1040,7 @@ impl ScsiTransport for PlacementTransport {
 fn read_chunks_write_into_correctly_offset_buffer_regions() {
     // max_transfer = 4 sectors (8192 bytes): a 10-sector read at LBA 0
     // splits into (lba=0,4), (lba=4,4), (lba=8,2).
-    let mut d = Drive::from_transport_for_test(Box::new(PlacementTransport));
+    let mut d = Drive::from_transport(Box::new(PlacementTransport));
     let mut buf = vec![0u8; 10 * 2048];
     d.read(0, 10, &mut buf, false).unwrap();
     assert!(
@@ -1174,14 +1174,12 @@ fn open_exclusive(
     if live.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return None; // DeviceLocked: another handle is still open
     }
-    Some(Drive::from_transport_for_test(Box::new(
-        ExclusiveTransport {
-            inner: FixedTransport {
-                payload: media_event_reply(media_status),
-            },
-            live: live.clone(),
+    Some(Drive::from_transport(Box::new(ExclusiveTransport {
+        inner: FixedTransport {
+            payload: media_event_reply(media_status),
         },
-    )))
+        live: live.clone(),
+    })))
 }
 
 #[test]
@@ -1281,7 +1279,7 @@ fn drive_status_tur_not_ready_sense_maps_not_ready() {
     // GET EVENT fails, fallback TUR fails with NOT READY sense →
     // DriveStatus::NotReady (drive spinning up). Doc: drive_status
     // fallback branch.
-    let mut d = Drive::from_transport_for_test(Box::new(AlwaysErr {
+    let mut d = Drive::from_transport(Box::new(AlwaysErr {
         err: || Error::ScsiError {
             opcode: 0,
             status: 0x02,
@@ -1299,7 +1297,7 @@ fn drive_status_tur_not_ready_sense_maps_not_ready() {
 fn drive_status_tur_unit_attention_maps_not_ready() {
     // UNIT ATTENTION (media changed) on the fallback TUR also maps to
     // NotReady per the is_unit_attention() arm.
-    let mut d = Drive::from_transport_for_test(Box::new(AlwaysErr {
+    let mut d = Drive::from_transport(Box::new(AlwaysErr {
         err: || Error::ScsiError {
             opcode: 0,
             status: 0x02,
@@ -1317,7 +1315,7 @@ fn drive_status_tur_unit_attention_maps_not_ready() {
 fn drive_status_tur_other_error_maps_unknown() {
     // A fallback TUR failure that is neither NOT READY nor UNIT
     // ATTENTION (e.g. transport failure, no sense) → Unknown.
-    let mut d = Drive::from_transport_for_test(Box::new(AlwaysErr {
+    let mut d = Drive::from_transport(Box::new(AlwaysErr {
         err: || Error::ScsiError {
             opcode: 0,
             status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
@@ -1419,7 +1417,7 @@ fn spin_cycle_issues_stop_then_start_without_ejecting() {
         cdbs: cdbs.clone(),
         ok: true,
     };
-    let mut d = Drive::from_transport_for_test(Box::new(t));
+    let mut d = Drive::from_transport(Box::new(t));
     d.spin_cycle()
         .expect("spin_cycle must succeed when both SCSI commands succeed");
     let seq = cdbs.lock().unwrap();
@@ -1461,7 +1459,7 @@ fn wait_ready_returns_err_when_drive_never_becomes_ready() {
             })
         }
     }
-    let mut d = Drive::from_transport_for_test(Box::new(NeverReady));
+    let mut d = Drive::from_transport(Box::new(NeverReady));
     // T6 scaled: 60 s → 300 ms, polls 500 ms → 10 ms.
     let r = d.wait_ready_with(WaitReadyTiming {
         poll: std::time::Duration::from_millis(10),
@@ -1505,7 +1503,7 @@ fn wait_ready_ceiling_bounds_a_cycling_drive() {
             })
         }
     }
-    let mut d = Drive::from_transport_for_test(Box::new(Cycling(0x0500)));
+    let mut d = Drive::from_transport(Box::new(Cycling(0x0500)));
     let t0 = std::time::Instant::now();
     let r = d.wait_ready_with(WaitReadyTiming {
         poll: std::time::Duration::from_millis(5),
@@ -1537,7 +1535,7 @@ fn wait_ready_breaks_out_on_a_dead_bus() {
             })
         }
     }
-    let mut d = Drive::from_transport_for_test(Box::new(DeadBus));
+    let mut d = Drive::from_transport(Box::new(DeadBus));
     let t0 = std::time::Instant::now();
     let r = d.wait_ready();
     assert!(
@@ -1578,7 +1576,7 @@ fn wait_ready_rides_out_a_transient_transport_failure() {
             }
         }
     }
-    let mut d = Drive::from_transport_for_test(Box::new(Hiccup(0)));
+    let mut d = Drive::from_transport(Box::new(Hiccup(0)));
     let r = d.wait_ready_with(FAST_SETTLE);
     assert!(
         r.is_ok(),
@@ -1622,7 +1620,7 @@ impl ScsiTransport for FlakyBus {
 // re-check after the settle is the last TUR it gets.
 #[test]
 fn wait_ready_does_not_poll_through_a_fault_storm() {
-    let mut d = Drive::from_transport_for_test(Box::new(FlakyBus {
+    let mut d = Drive::from_transport(Box::new(FlakyBus {
         fails: 4,
         delay: std::time::Duration::ZERO,
     }));
@@ -1693,7 +1691,7 @@ fn needs_start(asc: u8, ascq: u8, after_start: usize) -> (Drive, Arc<Mutex<Vec<V
         started: false,
         starts: starts.clone(),
     };
-    (Drive::from_transport_for_test(Box::new(t)), starts)
+    (Drive::from_transport(Box::new(t)), starts)
 }
 
 // 02/04/02 (initializing command required): nothing spins the unit up unless
@@ -1766,7 +1764,7 @@ impl ScsiTransport for ScriptedNotReady {
 fn scripted(script: &[(u8, u8)]) -> (Drive, Arc<std::sync::atomic::AtomicUsize>) {
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let t = ScriptedNotReady(script.iter().copied().collect(), calls.clone());
-    (Drive::from_transport_for_test(Box::new(t)), calls)
+    (Drive::from_transport(Box::new(t)), calls)
 }
 
 // An empty drive (3Ah on every TUR, never 04/01) will not become ready:
@@ -1821,7 +1819,7 @@ fn wait_ready_rides_out_one_slow_transport_failure() {
             })
         }
     }
-    let mut d = Drive::from_transport_for_test(Box::new(SlowHiccup(true)));
+    let mut d = Drive::from_transport(Box::new(SlowHiccup(true)));
     let r = d.wait_ready();
     assert!(r.is_ok(), "one timed-out TUR is a hiccup: {r:?}");
 }
@@ -1844,7 +1842,7 @@ fn wait_ready_fails_fast_on_an_unplugged_drive() {
             })
         }
     }
-    let mut d = Drive::from_transport_for_test(Box::new(Unplugged));
+    let mut d = Drive::from_transport(Box::new(Unplugged));
     let t0 = std::time::Instant::now();
     let r = d.wait_ready();
     assert!(matches!(r, Err(Error::DeviceNotFound { .. })), "{r:?}");
@@ -1878,7 +1876,7 @@ fn wait_ready_bounds_slow_transport_failures_by_elapsed_time() {
         }
     }
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut d = Drive::from_transport_for_test(Box::new(SlowDeadBus(calls.clone())));
+    let mut d = Drive::from_transport(Box::new(SlowDeadBus(calls.clone())));
     let r = d.wait_ready_with(FAST_SETTLE);
     assert!(
         matches!(&r, Err(e) if e.is_scsi_transport_failure()),
@@ -1910,7 +1908,7 @@ fn wait_ready_returns_halted_when_stopped_before_the_poll() {
             })
         }
     }
-    let mut d = Drive::from_transport_for_test(Box::new(NeverReady));
+    let mut d = Drive::from_transport(Box::new(NeverReady));
     d.halt();
     let t0 = std::time::Instant::now();
     let r = d.wait_ready();
@@ -1950,7 +1948,7 @@ fn wait_ready_returns_halted_when_stopped_during_the_poll() {
             })
         }
     }
-    let mut d = Drive::from_transport_for_test(Box::new(StopsOnThirdPoll {
+    let mut d = Drive::from_transport(Box::new(StopsOnThirdPoll {
         halt: Arc::new(AtomicBool::new(false)),
         seen: 0,
     }));
@@ -2188,7 +2186,7 @@ fn set_speed_sends_set_cd_speed_cdb_with_be_speed() {
 fn drop_always_leaves_the_tray_unlocked() {
     let seq = |ok: bool, f: &dyn Fn(&mut Drive)| {
         let cdbs = Arc::new(Mutex::new(Vec::new()));
-        let mut d = Drive::from_transport_for_test(Box::new(SequenceTransport {
+        let mut d = Drive::from_transport(Box::new(SequenceTransport {
             cdbs: cdbs.clone(),
             ok,
         }));
@@ -2313,7 +2311,7 @@ fn logging(payload: Vec<u8>) -> (Drive, Arc<Mutex<Vec<Vec<u8>>>>) {
         log: log.clone(),
         payload,
     };
-    (Drive::from_transport_for_test(Box::new(t)), log)
+    (Drive::from_transport(Box::new(t)), log)
 }
 
 #[test]
@@ -2398,7 +2396,7 @@ fn read_capacity_zero_last_lba_is_one_sector() {
 #[test]
 fn set_speed_sends_set_streaming_then_set_cd_speed() {
     let cdbs = Arc::new(Mutex::new(Vec::new()));
-    let mut d = Drive::from_transport_for_test(Box::new(SequenceTransport {
+    let mut d = Drive::from_transport(Box::new(SequenceTransport {
         cdbs: cdbs.clone(),
         ok: true,
     }));
@@ -2519,7 +2517,7 @@ type SharedDrive = std::sync::Arc<std::sync::Mutex<DriveState>>;
 
 // A session on `state`'s drive, initialized, with a firmware unlock in force if `unlocked`.
 fn session(state: &SharedDrive, unlocked: bool) -> Drive {
-    let mut d = Drive::from_transport_for_test(Box::new(ResettableDrive(state.clone())));
+    let mut d = Drive::from_transport(Box::new(ResettableDrive(state.clone())));
     d.init().expect("init");
     if unlocked {
         d.set_unlocker_name_for_test("TEST");
@@ -2637,7 +2635,7 @@ fn a_drive_that_left_and_lost_its_setup_is_not_read_on() {
 
     // A host-key session, on a drive init never ran on: nothing proves that it survived.
     let state = SharedDrive::default();
-    let mut d = Drive::from_transport_for_test(Box::new(ResettableDrive(state.clone())));
+    let mut d = Drive::from_transport(Box::new(ResettableDrive(state.clone())));
     d.set_bus_stage(BusStage::from_read_data_key(Some([7; 16])));
     assert_eq!(read_a_sector(&mut d).ok(), Some(2048));
     // Whichever command the return is reported to.
@@ -2657,7 +2655,7 @@ fn a_stock_drive_that_left_is_read_on() {
         let r = read_a_sector(&mut d);
         assert!(matches!(r, Ok(2048)), "{r:?}");
     }
-    let mut d = Drive::from_transport_for_test(Box::new(ResettableDrive(state.clone())));
+    let mut d = Drive::from_transport(Box::new(ResettableDrive(state.clone())));
     lose_power(&state);
     let r = read_a_sector(&mut d);
     assert!(matches!(r, Ok(2048)), "never initialized: {r:?}");
@@ -2800,7 +2798,7 @@ fn a_returned_drive_that_could_not_be_asked_is_asked_again() {
         let state = SharedDrive::default();
         let fault = SharedFault::default();
         let drive = FaultySense(ResettableDrive(state.clone()), fault.clone());
-        let mut d = Drive::from_transport_for_test(Box::new(drive));
+        let mut d = Drive::from_transport(Box::new(drive));
         d.init().expect("init");
         d.set_unlocker_name_for_test("TEST");
         assert_eq!(read_a_sector(&mut d).ok(), Some(2048));
@@ -2917,7 +2915,7 @@ fn drive_status_without_events_tells_an_empty_drive() {
         }
     }
     fn status(err: fn() -> Error) -> DriveStatus {
-        Drive::from_transport_for_test(Box::new(AlwaysErr { err })).drive_status()
+        Drive::from_transport(Box::new(AlwaysErr { err })).drive_status()
     }
     assert_eq!(status(|| not_present(0x01)), DriveStatus::NoDisc);
     assert_eq!(status(|| not_present(0x02)), DriveStatus::TrayOpen);
@@ -2958,13 +2956,13 @@ impl ScsiTransport for OneAttention {
 
 #[test]
 fn drive_status_without_events_sees_past_one_unit_attention() {
-    let mut d = Drive::from_transport_for_test(Box::new(OneAttention { asked: false }));
+    let mut d = Drive::from_transport(Box::new(OneAttention { asked: false }));
     assert_eq!(d.drive_status(), DriveStatus::DiscPresent);
 }
 
 #[test]
 fn a_unit_attention_does_not_hide_a_dvd() {
-    let mut d = Drive::from_transport_for_test(Box::new(OneAttention { asked: false }));
+    let mut d = Drive::from_transport(Box::new(OneAttention { asked: false }));
     assert!(d.disc_is_dvd().unwrap());
 }
 
@@ -3014,7 +3012,7 @@ impl ScsiTransport for FaultsTwice {
 #[test]
 fn a_disc_type_is_asked_twice_of_a_faulting_drive_and_then_given_up() {
     let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut d = Drive::from_transport_for_test(Box::new(FaultsTwice(asked.clone())));
+    let mut d = Drive::from_transport(Box::new(FaultsTwice(asked.clone())));
     d.scale_time_for_test(1_000);
     assert!(matches!(d.disc_is_dvd(), Ok(false)));
     assert_eq!(asked.load(Ordering::SeqCst), 2);
@@ -3206,7 +3204,7 @@ impl ScsiTransport for Shrinks {
 #[test]
 fn a_read_is_split_again_when_the_limit_drops_under_it() {
     for count in [16u16, 40] {
-        let mut d = Drive::from_transport_for_test(Box::new(Shrinks(16 * 2048)));
+        let mut d = Drive::from_transport(Box::new(Shrinks(16 * 2048)));
         let mut buf = vec![0u8; usize::from(count) * 2048];
         let r = d.read(0, count, &mut buf, false);
         assert!(matches!(r, Ok(n) if n == buf.len()), "{count}: {r:?}");
@@ -3352,7 +3350,7 @@ fn drive_status_without_events_reads_every_not_ready_sense() {
         }
     }
     fn status(err: fn() -> Error) -> DriveStatus {
-        Drive::from_transport_for_test(Box::new(AlwaysErr { err })).drive_status()
+        Drive::from_transport(Box::new(AlwaysErr { err })).drive_status()
     }
     assert_eq!(status(|| not_ready(0x04, 0x02)), DriveStatus::DiscPresent);
     assert_eq!(status(|| not_ready(0x04, 0x04)), DriveStatus::DiscPresent);
@@ -3365,7 +3363,7 @@ fn drive_status_without_events_reads_every_not_ready_sense() {
 // A command the system did not send failed no sector, so it must not read as a bad one.
 #[test]
 fn a_refused_read_is_not_a_bad_sector() {
-    let mut d = Drive::from_transport_for_test(Box::new(AlwaysErr {
+    let mut d = Drive::from_transport(Box::new(AlwaysErr {
         err: || Error::DeviceLocked {
             path: String::new(),
             kr: 5,
@@ -3380,7 +3378,7 @@ fn a_refused_read_is_not_a_bad_sector() {
 
 #[test]
 fn wait_ready_gives_a_locked_drive_up_early() {
-    let mut d = Drive::from_transport_for_test(Box::new(AlwaysErr {
+    let mut d = Drive::from_transport(Box::new(AlwaysErr {
         err: || Error::DeviceLocked {
             path: String::new(),
             kr: 5,
@@ -3442,7 +3440,7 @@ fn a_disc_change_told_to_any_command_fails_the_next_read() {
 #[test]
 fn a_disc_change_before_the_first_read_fails_no_read() {
     let state = SharedDrive::default();
-    let mut d = Drive::from_transport_for_test(Box::new(ResettableDrive(state.clone())));
+    let mut d = Drive::from_transport(Box::new(ResettableDrive(state.clone())));
     state.lock().unwrap().attentions = vec![0x28];
     d.drive_status();
     assert!(state.lock().unwrap().attentions.is_empty(), "reported");
@@ -3531,7 +3529,7 @@ impl ScsiTransport for ShrinksOnChange {
 fn a_changed_disc_is_told_when_the_limit_drops_too() {
     for count in [16u16, 40] {
         let drive = ShrinksOnChange(16 * 2048, false);
-        let mut d = Drive::from_transport_for_test(Box::new(drive));
+        let mut d = Drive::from_transport(Box::new(drive));
         let mut buf = vec![0u8; usize::from(count) * 2048];
         let r = d.read(0, count, &mut buf, false);
         let told = r.as_ref().err().and_then(Error::scsi_sense);
@@ -3661,7 +3659,7 @@ fn a_head_read_that_ends_the_reading_is_not_a_guess() {
         let mut wire = clear_bus_content(1);
         wire[0] &= !0xC0;
         let flag: SharedFlag = Arc::default();
-        let mut d = Drive::from_transport_for_test(Box::new(HeadFault {
+        let mut d = Drive::from_transport(Box::new(HeadFault {
             wire,
             fault,
             rest,
