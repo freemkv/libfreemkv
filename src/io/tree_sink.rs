@@ -186,8 +186,15 @@ impl TreeSink {
     pub(crate) fn begin(&self, rel: &Path, size: u64) -> Result<TreeFile> {
         let final_path = self.dest.join(rel);
         let partial = self.partial_for(&final_path)?;
+        // A new file, not the old one emptied: an earlier run may still be trimming that one
+        // (`release_late`). One that cannot be removed is emptied instead.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if may_hold_a_reservation(&partial) {
+            let _ = std::fs::remove_file(&partial);
+        }
         let mut writer = crate::io::WritebackFile::create_with_size_hint(&partial, size)
             .map_err(write_failed)?;
+        writer.release_late();
         if let Some(h) = &self.halt {
             writer.set_halt(h.clone());
         }
@@ -367,6 +374,22 @@ fn held_bytes(path: &Path) -> u64 {
     #[cfg(not(unix))]
     let on_disk: u64 = 0;
     meta.len().max(on_disk)
+}
+
+// Whether the leftover at `path` is on a drive. A network folder gets no reservation to trim, and
+// there a removed file that is still open can block its name.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn may_hold_a_reservation(path: &Path) -> bool {
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    #[cfg(target_os = "linux")]
+    return !crate::platform::fs_type::is_network_fd(std::os::fd::AsRawFd::as_raw_fd(&file));
+    #[cfg(target_os = "macos")]
+    return crate::io::flush::is_local(&file);
 }
 
 // A failed write to the tree: a typed error (a stalled flush) stays itself.
