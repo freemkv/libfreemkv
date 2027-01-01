@@ -567,8 +567,11 @@ pub(super) fn dolby_dts_sample_entry(
             let ec3 = c.bsid >= EAC3_MIN_BSID || c.num_dep_sub > 0;
             // ETSI TS 102 366 F.2: a sample holds six blocks. Shorter frames are not regrouped.
             // A legacy AC-3 core (bsid below 11) has no block-count bits to read.
+            let at = first_frame.windows(2).position(|w| w == [0x0B, 0x77]);
             if c.bsid >= EAC3_MIN_BSID
-                && eac3_rate_blocks(first_frame).is_some_and(|(_, blocks)| blocks < 6)
+                && at
+                    .and_then(|at| eac3_rate_blocks(&first_frame[at..]))
+                    .is_some_and(|(_, blocks)| blocks < 6)
             {
                 tracing::warn!(target: "mux", "MP4: E-AC-3 frames of fewer than six blocks are stored one per sample; some players may refuse the track");
             }
