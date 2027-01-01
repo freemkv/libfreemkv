@@ -324,7 +324,7 @@ impl SeamPlan {
             pos.covered_ns = pos.covered_ns.saturating_add(step);
         }
         // A far step, either way, restarts the count from there: one damaged time costs two steps.
-        if pos.high_ns.is_none() || step > 0 || step < -DISCONTINUITY_BACKSTEP_NS {
+        if pos.high_ns.is_none() || !(-DISCONTINUITY_BACKSTEP_NS..=0).contains(&step) {
             pos.high_ns = Some(out_ns);
         }
     }

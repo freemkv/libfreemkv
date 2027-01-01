@@ -332,7 +332,7 @@ fn writes_over_source(out: &Path, source: &SourceInfo) -> bool {
     };
     let canonical = out.canonicalize().ok();
     let same = |other: &Path| same_file(out, &meta, canonical.as_deref(), other);
-    let over = |src: &Path| same(src) || (src.is_dir() && in_disc_tree(src, &same));
+    let over = |src: &Path| same(src) || (src.is_dir() && in_disc_tree(src, same));
     over(src) || read_names(src).iter().any(|p| over(p))
 }
 
