@@ -2195,7 +2195,7 @@ fn drop_always_leaves_the_tray_unlocked() {
         drop(d);
         cdbs.lock().unwrap().clone()
     };
-    let is_allow = |c: &Vec<u8>| c[0] == SCSI_PREVENT_ALLOW_MEDIUM_REMOVAL && c[4] == 0x00;
+    let is_allow = |c: &Vec<u8>| c[0] == allow::PREVENT_ALLOW && c[4] == 0x00;
     let never_locked = seq(true, &|_| {});
     assert_eq!(never_locked.len(), 1, "never locked: {never_locked:02x?}");
     assert!(is_allow(&never_locked[0]), "{never_locked:02x?}");
@@ -2225,7 +2225,7 @@ fn lock_tray_sends_prevent_with_removal_bit_set() {
     } = recording(TransportOutcome::Ok(0));
     d.lock_tray();
     let c = cdb.lock().unwrap();
-    assert_eq!(c[0], SCSI_PREVENT_ALLOW_MEDIUM_REMOVAL);
+    assert_eq!(c[0], allow::PREVENT_ALLOW);
     assert_eq!(c[4], 0x01, "PREVENT bit set (locked)");
 }
 
@@ -2238,7 +2238,7 @@ fn unlock_tray_sends_prevent_with_removal_bit_clear() {
     } = recording(TransportOutcome::Ok(0));
     d.unlock_tray();
     let c = cdb.lock().unwrap();
-    assert_eq!(c[0], SCSI_PREVENT_ALLOW_MEDIUM_REMOVAL);
+    assert_eq!(c[0], allow::PREVENT_ALLOW);
     assert_eq!(c[4], 0x00, "PREVENT bit clear (unlocked)");
 }
 
@@ -2265,10 +2265,10 @@ fn set_speed_and_tray_control_swallow_rejection_and_transport_failure() {
             "last speed CDB after status {status:#x}"
         );
         d.lock_tray();
-        assert_eq!(cdb.lock().unwrap()[0], SCSI_PREVENT_ALLOW_MEDIUM_REMOVAL);
+        assert_eq!(cdb.lock().unwrap()[0], allow::PREVENT_ALLOW);
         assert_eq!(cdb.lock().unwrap()[4], 0x01, "PREVENT bit still set");
         let ((), events) = crate::testlog::capture(|| d.unlock_tray());
-        assert_eq!(cdb.lock().unwrap()[0], SCSI_PREVENT_ALLOW_MEDIUM_REMOVAL);
+        assert_eq!(cdb.lock().unwrap()[0], allow::PREVENT_ALLOW);
         assert_eq!(cdb.lock().unwrap()[4], 0x00, "ALLOW bit still clear");
         let warned = events
             .iter()
@@ -2320,7 +2320,7 @@ fn eject_unlocks_then_sends_start_stop_with_loej() {
     d.eject().unwrap();
     let log = log.lock().unwrap();
     let first = &log[0];
-    assert_eq!(first[0], SCSI_PREVENT_ALLOW_MEDIUM_REMOVAL, "unlock first");
+    assert_eq!(first[0], allow::PREVENT_ALLOW, "unlock first");
     assert_eq!(first[4], 0x00, "ALLOW");
     let last = log.last().unwrap();
     assert_eq!(last[0], SCSI_START_STOP_UNIT);
@@ -2502,7 +2502,7 @@ impl ScsiTransport for ResettableDrive {
             SCSI_MODE_SELECT => drive.reports_recovered = data[FLAGS] & ERP_FLAG_PER != 0,
             crate::scsi::SCSI_READ_10 => drive.reads += 1,
             crate::scsi::SCSI_SET_STREAMING => drive.fast = true,
-            SCSI_PREVENT_ALLOW_MEDIUM_REMOVAL => drive.locked = cdb[4] & 1 != 0,
+            allow::PREVENT_ALLOW => drive.locked = cdb[4] & 1 != 0,
             _ => {}
         }
         Ok(ScsiResult {
