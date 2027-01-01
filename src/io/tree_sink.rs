@@ -252,24 +252,21 @@ impl TreeFile {
     pub(crate) fn write(&mut self, data: &[u8]) -> Result<()> {
         self.writer.write_all(data).map_err(|e| {
             let e = write_failed(e);
-            match &e {
-                Error::Halted => {}
-                // Removing could hang too.
-                Error::SyncTimeout | Error::SyncWorkerLost => {
-                    tracing::warn!(target: "freemkv::io", error = %e, "the folder stopped answering; the unfinished file is kept");
-                }
-                _ => {
-                    let _ = std::fs::remove_file(&self.partial);
-                }
-            }
+            discard_partial(&self.partial, &e);
             e
         })
     }
 
     /// Publish the file: flush, set its exact declared length, sync, rename `.partial` →
-    /// final; the folder itself is flushed after its last file. A file left unfinished (a Stop)
-    /// stays `.partial`.
+    /// final; the folder itself is flushed after its last file. A failure removes the
+    /// `.partial`, as in [`write`](Self::write); a Stop keeps it.
     pub(crate) fn finish(self) -> Result<()> {
+        let partial = self.partial.clone();
+        self.publish().inspect_err(|e| discard_partial(&partial, e))
+    }
+
+    // The steps of `finish`.
+    fn publish(self) -> Result<()> {
         let TreeFile {
             mut writer,
             partial,
@@ -314,6 +311,24 @@ impl TreeFile {
             sync_dir(&left);
         }
         Ok(())
+    }
+}
+
+// The `.partial` of a failed file is of no use and holds its blocks: remove it, unless a Stop
+// or storage that stopped answering ended the write (removing could hang too).
+fn discard_partial(partial: &Path, e: &Error) {
+    match e {
+        Error::Halted => {}
+        Error::SyncTimeout | Error::SyncWorkerLost => {
+            tracing::warn!(target: "freemkv::io", error = %e, "the folder stopped answering; the unfinished file is kept");
+        }
+        _ => {
+            if let Err(kept) = std::fs::remove_file(partial)
+                && kept.kind() != io::ErrorKind::NotFound
+            {
+                tracing::warn!(target: "freemkv::io", path = %partial.display(), error = %kept, "the unfinished file was not removed");
+            }
+        }
     }
 }
 
