@@ -1183,9 +1183,10 @@ static IOReturn selftest_release_exclusive(void *self) { (void)self; return kIOR
 static IOReturn selftest_set_cdb(void *task, UInt8 *cdb, UInt8 size) {
     (void)task; (void)cdb; (void)size; return kIOReturnSuccess;
 }
+static volatile IOReturn g_selftest_sg_kr;
 static IOReturn selftest_set_sg(void *task, SCSITaskSGElement *sg, UInt8 entries,
                                 UInt64 count, UInt8 direction) {
-    (void)task; (void)sg; (void)entries; (void)count; (void)direction; return kIOReturnSuccess;
+    (void)task; (void)sg; (void)entries; (void)count; (void)direction; return g_selftest_sg_kr;
 }
 static IOReturn selftest_set_timeout(void *task, UInt32 ms) {
     (void)task; g_selftest_timeout_ms = ms; return kIOReturnSuccess;
@@ -1244,6 +1245,7 @@ __attribute__((visibility("hidden"))) int shim_selftest_install_fake_device(void
     g_handle.scsi = &g_selftest_device;
     g_handle.exclusive = 1;
     g_selftest_timeout_ms = 0;
+    g_selftest_sg_kr = kIOReturnSuccess;
     g_selftest_kr = kIOReturnSuccess;
     g_selftest_status = kSCSITaskStatus_GOOD;
     g_selftest_service_response = kSCSIServiceResponse_TASK_COMPLETE;
@@ -1258,6 +1260,7 @@ __attribute__((visibility("hidden"))) int shim_selftest_install_fake_device(void
 __attribute__((visibility("hidden"))) void shim_selftest_set_execute(int kr, unsigned char status,
                                                                      unsigned long long count,
                                                                      const unsigned char *sense) {
+    g_selftest_sg_kr = kIOReturnSuccess;
     g_selftest_kr = (IOReturn)kr;
     g_selftest_status = (SCSITaskStatus)status;
     g_selftest_service_response = kSCSIServiceResponse_TASK_COMPLETE;
@@ -1268,6 +1271,11 @@ __attribute__((visibility("hidden"))) void shim_selftest_set_execute(int kr, uns
 
 // Overrides the SCSIServiceResponse reported by the fake task (e.g.,
 // kSCSIServiceResponse_SERVICE_DELIVERY_OR_TARGET_FAILURE = 1).
+// Sets what the fake task's SetScatterGatherEntries returns, until the next set_execute.
+__attribute__((visibility("hidden"))) void shim_selftest_set_sg_result(int kr) {
+    g_selftest_sg_kr = (IOReturn)kr;
+}
+
 __attribute__((visibility("hidden"))) void shim_selftest_set_service_response(unsigned char sr) {
     g_selftest_service_response = (SCSIServiceResponse)sr;
 }

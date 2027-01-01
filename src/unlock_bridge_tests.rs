@@ -197,3 +197,14 @@ fn adapter_critical_and_pause() {
     assert_eq!(fake.count(|c| c[0] == 0x00), 1, "one TUR, inside the span");
     assert_eq!(fake.count(|c| c == allow), 1, "one ALLOW");
 }
+
+// The system refused the one command: the drive and its bus are fine, so the unlocker must not
+// take it for a dead bus.
+#[test]
+fn a_command_the_system_refuses_is_no_dead_bus() {
+    let refused = crate::error::Error::DevicePermission {
+        path: String::new(),
+    };
+    let e = to_fu_result(&[0x3B], Err(refused)).expect_err("refused");
+    assert_eq!(e.status, crate::scsi::SCSI_STATUS_CHECK_CONDITION);
+}

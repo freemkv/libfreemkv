@@ -60,13 +60,14 @@ fn sg_nodes_in_dev_are_listed_unfiltered_without_sysfs() {
 
 #[test]
 fn a_drive_without_its_sg_node_is_opened_by_its_sr_node() {
-    let class = tempfile::tempdir().unwrap();
+    let sys = tempfile::tempdir().unwrap();
     let dev = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(class.path().join("sg3/device/block/sr0")).unwrap();
-    assert_eq!(usable_node(class.path(), dev.path(), "sg3"), None);
+    let block = "class/scsi_generic/sg3/device/block/sr0";
+    std::fs::create_dir_all(sys.path().join(block)).unwrap();
+    assert_eq!(usable_node(sys.path(), dev.path(), "sg3"), None);
     std::fs::write(dev.path().join("sr0"), "").unwrap();
     let sr = dev.path().join("sr0").display().to_string();
-    assert_eq!(usable_node(class.path(), dev.path(), "sg3"), Some(sr));
+    assert_eq!(usable_node(sys.path(), dev.path(), "sg3"), Some(sr));
 }
 
 #[test]
@@ -98,4 +99,33 @@ fn a_drive_that_came_back_is_tried_by_its_sr_node_too() {
 fn a_bare_node_name_is_looked_up_under_dev() {
     let names = names_of("sr0");
     assert!(names.iter().any(|n| n == "/dev/sr0"), "{names:?}");
+}
+
+// A container may map the host's sr1 as its sr0: the name is drive A's, the node drive B's.
+#[test]
+fn a_node_mapped_under_another_drives_name_is_not_taken() {
+    let sys = tempfile::tempdir().unwrap();
+    let dev = tempfile::tempdir().unwrap();
+    let s = sys.path();
+    for dir in [
+        "a/block/sr0",
+        "b/block/sr1",
+        "class/scsi_generic/sg3",
+        "class/scsi_generic/sg5",
+        "dev/char/1:3",
+    ] {
+        std::fs::create_dir_all(s.join(dir)).unwrap();
+    }
+    for (link, drive) in [
+        ("class/scsi_generic/sg3/device", "a"),
+        ("class/scsi_generic/sg5/device", "b"),
+        ("dev/char/1:3/device", "b"),
+    ] {
+        std::os::unix::fs::symlink(s.join(drive), s.join(link)).unwrap();
+    }
+    // Char device 1:3, which the made-up sysfs gives to drive B.
+    std::os::unix::fs::symlink("/dev/null", dev.path().join("sr0")).unwrap();
+    assert_eq!(usable_node(s, dev.path(), "sg3"), None);
+    let sr = dev.path().join("sr0").display().to_string();
+    assert_eq!(usable_node(s, dev.path(), "sg5"), Some(sr));
 }

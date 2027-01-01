@@ -201,3 +201,25 @@ fn a_drive_letter_is_looked_up_in_every_form() {
         assert!(names.iter().any(|n| n == "E:"), "{path}: {names:?}");
     }
 }
+
+#[test]
+fn a_drive_locked_by_another_program_is_not_a_dead_bus() {
+    let locked = pass_through_error(5, 0, "D:");
+    assert!(
+        matches!(locked, Error::DeviceLocked { kr: 5, .. }),
+        "{locked:?}"
+    );
+    for code in [1167, 121] {
+        let e = pass_through_error(code, 0, "D:");
+        assert!(
+            matches!(
+                e,
+                Error::ScsiError {
+                    status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+                    ..
+                }
+            ),
+            "{code}: {e:?}"
+        );
+    }
+}

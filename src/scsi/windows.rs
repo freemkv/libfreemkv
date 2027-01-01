@@ -169,6 +169,15 @@ pub struct SptiTransport {
 // SptiTransport's fields are an isize HANDLE plus owned data: Send+Sync auto-derive;
 // `&mut self` on execute() enforces exclusive use, not absence of Sync.
 
+// The error of a failed pass-through.
+fn pass_through_error(_code: u32, opcode: u8, _path: &str) -> Error {
+    Error::ScsiError {
+        opcode,
+        status: super::SCSI_STATUS_TRANSPORT_FAILURE,
+        sense: None,
+    }
+}
+
 // Normalize a device path to \\.\X: format.
 fn normalize_device_path(path: &str) -> String {
     if path.starts_with("\\\\.\\") {
@@ -693,11 +702,8 @@ impl ScsiTransport for SptiTransport {
             // Driver-level failure. Bubble up; in-library handle recovery
             // was removed in 0.13.20 — the kernel mid-layer already escalated
             // by the time DeviceIoControl returned. Caller surfaces to UX.
-            return Err(Error::ScsiError {
-                opcode: cdb.first().copied().unwrap_or(0),
-                status: super::SCSI_STATUS_TRANSPORT_FAILURE,
-                sense: None,
-            });
+            let opcode = cdb.first().copied().unwrap_or(0);
+            return Err(pass_through_error(last_error, opcode, ""));
         }
 
         if sptwb.spt.ScsiStatus != 0 {
