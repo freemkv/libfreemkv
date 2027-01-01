@@ -408,21 +408,40 @@ const BUP_PAD_SECTORS: u32 = 32;
 // sectors at DVD's top rate.
 const NAV_SEARCH_SECTORS: usize = 1024;
 
-// Where in its set's title VOBs a part starts, by its first navigation pack: DSI_GI holds that
-// pack's own sector there (`nv_pck_lbn`). `None` when none is found.
-fn part_start(part: &FileNode) -> Option<u32> {
-    use std::io::Read;
-    let mut head = Vec::new();
-    let f = std::fs::File::open(&part.host).ok()?;
-    f.take((NAV_SEARCH_SECTORS * SECTOR) as u64)
-        .read_to_end(&mut head)
-        .ok()?;
-    let i = head
-        .as_chunks::<SECTOR>()
-        .0
-        .iter()
-        .position(|s| crate::disc::is_nav_pack(s))?;
-    crate::disc::nav_pack_lbn(&head[i * SECTOR..]).and_then(|n| n.checked_sub(i as u32))
+// The sector a part says it starts at, from its first readable navigation pack. `Err` only
+// when the file does not open or nothing of its head could be read.
+fn part_start(part: &FileNode) -> std::io::Result<Option<u32>> {
+    use std::io::{Read, Seek, SeekFrom};
+    const STEP: usize = 32;
+    let mut f = std::fs::File::open(&part.host)?;
+    let (mut any, mut failed) = (false, None);
+    for at in (0..NAV_SEARCH_SECTORS).step_by(STEP) {
+        let mut head = Vec::with_capacity(STEP * SECTOR);
+        let read = f
+            .seek(SeekFrom::Start((at * SECTOR) as u64))
+            .and_then(|_| (&f).take((STEP * SECTOR) as u64).read_to_end(&mut head));
+        any |= !head.is_empty();
+        let packs = head.as_chunks::<SECTOR>().0;
+        if let Some(i) = packs.iter().position(|s| crate::disc::is_nav_pack(s)) {
+            let lbn = crate::disc::nav_pack_lbn(&packs[i]);
+            return Ok(lbn.and_then(|n| n.checked_sub((at + i) as u32)));
+        }
+        match read {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => {
+                failed.get_or_insert(e);
+            }
+        }
+    }
+    match failed {
+        Some(e) if !any => Err(e),
+        Some(e) => {
+            let _ = io_at(&part.host)(e); // logs path and cause
+            Ok(None)
+        }
+        None => Ok(None),
+    }
 }
 
 // The head of the file the scanner will take a set's VOB offsets from: the IFO, or its BUP when
@@ -553,11 +572,26 @@ fn place_video_ts(vts: &mut DirNode, start: u32) -> Result<u32> {
             && vts.files[i].size > 0
             && let Some((_, end)) = set_end.filter(|&(g, _)| g == c.group)
             && let Some(&first) = title_req.get(&c.group)
-            && u64::from(cursor) + later[i] + u64::from(BUP_PAD_SECTORS) < u64::from(end)
+            && u64::from(cursor) + later[i] < u64::from(end)
         {
-            // The set is short: a part before this one may be cut. Its first pack says where it
-            // belongs.
-            match part_start(&vts.files[i]).and_then(|s| first.checked_add(s)) {
+            use std::io::ErrorKind::{NotFound, PermissionDenied};
+            // Up to BUP_PAD_SECTORS may be the authoring tool's padding: then only a pack that
+            // says otherwise moves the part.
+            let short = u64::from(cursor) + later[i] + u64::from(BUP_PAD_SECTORS) < u64::from(end);
+            // The set may be short: a part before this one may be cut. Its first pack says
+            // where it belongs.
+            let start = match part_start(&vts.files[i]) {
+                Ok(start) => start,
+                // Placement is never guessed; the caller may try again.
+                Err(e) if short && !matches!(e.kind(), NotFound | PermissionDenied) => {
+                    return Err(io_at(&vts.files[i].host)(e));
+                }
+                Err(e) => {
+                    let _ = io_at(&vts.files[i].host)(e); // logs path and cause
+                    None
+                }
+            };
+            match start.and_then(|s| first.checked_add(s)) {
                 Some(at) if at == cursor => {}
                 Some(at)
                     if at > cursor
@@ -572,11 +606,12 @@ fn place_video_ts(vts: &mut DirNode, start: u32) -> Result<u32> {
                     );
                     cursor = at;
                 }
-                _ => tracing::warn!(
+                _ if short => tracing::warn!(
                     target: "freemkv::dirimage",
                     path = %vts.files[i].disc_path.escape_debug(),
                     "VOB parts are missing sectors and this one does not say where it belongs; it may be read at the wrong place"
                 ),
+                _ => {}
             }
         }
         if let Some(c) = class
