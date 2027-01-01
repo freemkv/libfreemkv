@@ -219,6 +219,7 @@ fn probe_evo_streams(
     // sub_id -> ES sample, ordered so audio tracks surface in sub-id order.
     let mut audio: BTreeMap<u8, Vec<u8>> = BTreeMap::new();
 
+    let mut unlisted = std::collections::BTreeSet::new();
     let mut faults = 0u32;
     let mut remaining = EVO_PROBE_SECTORS;
     let mut buf = vec![0u8; 512 * crate::consts::SECTOR_BYTES];
@@ -238,6 +239,7 @@ fn probe_evo_streams(
                 Ok(_) => {
                     for pkt in demux.feed(chunk) {
                         collect_es(&pkt, &mut video, &mut video_pid, &mut audio);
+                        note_unlisted(&pkt, &mut unlisted);
                     }
                 }
                 // A Stop or a dead bus surfaces HERE. Swallowing it like other read errors
@@ -253,6 +255,7 @@ fn probe_evo_streams(
                     // The bytes on either side are not contiguous: end the open packet.
                     for pkt in std::mem::replace(&mut demux, PsDemuxer::new()).flush() {
                         collect_es(&pkt, &mut video, &mut video_pid, &mut audio);
+                        note_unlisted(&pkt, &mut unlisted);
                     }
                     faults += 1;
                     if faults >= MAX_PROBE_FAULTS {
@@ -267,6 +270,7 @@ fn probe_evo_streams(
     }
     for pkt in demux.flush() {
         collect_es(&pkt, &mut video, &mut video_pid, &mut audio);
+        note_unlisted(&pkt, &mut unlisted);
     }
 
     let mut streams = Vec::new();
@@ -291,6 +295,7 @@ fn probe_evo_streams(
     }
     for (sub, sample) in &audio {
         let Some(codec) = sniff_audio_codec(sample) else {
+            unlisted.insert((0xBD, *sub));
             continue;
         };
         let Some(pid) = dvd_audio_pid(*sub) else {
@@ -310,7 +315,36 @@ fn probe_evo_streams(
             label: Default::default(),
         }));
     }
+    if !unlisted.is_empty() {
+        let ids: Vec<String> = unlisted
+            .iter()
+            .map(|(id, sub)| format!("{id:02x}:{sub:02x}"))
+            .collect();
+        tracing::warn!(
+            target: "freemkv::disc",
+            lba = extents.first().map(|e| e.start_lba),
+            streams = %ids.join(" "),
+            "sub-streams not recognised: not listed, and missing from the output"
+        );
+    }
     Ok(streams)
+}
+
+// Records a sub-stream the probe lists no track for: a private_stream_1 audio id outside the DD+
+// ids, or an extended stream that is neither the main nor the sub video (0x55, 0x56).
+fn note_unlisted(
+    pkt: &crate::mux::ps::PsPacket,
+    unlisted: &mut std::collections::BTreeSet<(u8, u8)>,
+) {
+    let Some(sub) = pkt.sub_stream_id else { return };
+    let missed = match pkt.stream_id {
+        0xBD => (0x80..=0xCF).contains(&sub) && !(0xC0..=0xC7).contains(&sub),
+        0xFD => !matches!(sub, 0x55 | 0x56),
+        _ => false,
+    };
+    if missed {
+        unlisted.insert((pkt.stream_id, sub));
+    }
 }
 
 /// Accumulate a demuxed PES packet's elementary-stream bytes into the video /
