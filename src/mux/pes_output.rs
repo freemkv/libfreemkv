@@ -417,7 +417,7 @@ fn created_then(
 }
 
 // The identity of the regular file `path` names, read without following a symlink.
-fn regular_identity(path: &Path) -> Option<(u64, u64)> {
+pub(super) fn regular_identity(path: &Path) -> Option<(u64, u64)> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) => {

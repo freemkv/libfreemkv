@@ -173,6 +173,17 @@ pub(crate) fn codec_label(codec: Codec) -> &'static str {
     }
 }
 
+// The mux's flush counters and Stop.
+type Share = (crate::io::FlushProgress, crate::halt::Halt);
+
+// A sidecar text file, settled like the tracks. Its byte counters are its own.
+fn write_text(path: &Path, text: &str, share: Option<&Share>) -> io::Result<()> {
+    let share = share.map(|(p, h)| (p.for_file(), h.clone()));
+    let (mut f, _) = super::pes_output::TextFile::create(path, share)?;
+    f.write_all(text.as_bytes())?;
+    f.flush()
+}
+
 // ── Per-codec ES writers ─────────────────────────────────────────────────────
 
 // Per-codec elementary-stream writer: most codecs pass through; HEVC/H.264
@@ -210,6 +221,9 @@ trait EsWriter: Send {
     fn unframed(&self) -> bool {
         false
     }
+
+    /// The mux's flush counters and Stop, for a writer with a file of its own.
+    fn set_share(&mut self, _share: Share) {}
 }
 
 /// Verbatim pass-through, for codecs whose frames are already a standalone ES.
@@ -656,6 +670,36 @@ const DVD_MUX_RATE: u32 = 25_200;
 // DVD sub-picture substream id of the one track a `.sub` holds.
 const SPU_SUBSTREAM: u8 = 0x20;
 
+// The `.idx` settings a CodecPrivate may hold. Entry lines (`id`, `timestamp`) are ours alone.
+const IDX_SETTINGS: [&str; 11] = [
+    "size",
+    "org",
+    "scale",
+    "alpha",
+    "smooth",
+    "fadein/out",
+    "align",
+    "time offset",
+    "forced subs",
+    "palette",
+    "custom colors",
+];
+
+// The settings lines of a VobSub CodecPrivate; `None` when it holds none.
+fn idx_settings(text: &str) -> Option<String> {
+    let lines: Vec<String> = text
+        .split(['\n', '\r'])
+        .map(|l| l.trim_matches(|c: char| c.is_whitespace() || c == '\0'))
+        .filter(|l| {
+            l.split_once(':').is_some_and(|(k, _)| {
+                IDX_SETTINGS.contains(&k.trim().to_ascii_lowercase().as_str())
+            })
+        })
+        .map(|l| escape_controls(l, &[]))
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 /// VobSub writer: each SPU as 2048-byte program stream packs (private_stream_1, sub-stream
 /// 0x20) in the `.sub`, and `(pts, filepos)` of its first pack for the `.idx` written at
 /// finish.
@@ -669,15 +713,15 @@ struct VobSubWriter {
     pos: u64,
     // The export's time zero, taken off the `.idx` times.
     zero_ns: i64,
+    share: Option<Share>,
 }
 
 impl VobSubWriter {
     fn new(idx_path: PathBuf, codec_private: Option<&[u8]>, lang: &str) -> Self {
-        // codec_private for DvdSub is the pre-formatted VobSub `.idx` palette
-        // header (UTF-8). Carry it through verbatim if present.
+        // codec_private for DvdSub is the `.idx` header text; only its settings lines are carried.
         let palette_line = codec_private
             .and_then(|b| std::str::from_utf8(b).ok())
-            .map(|s| s.trim_end().to_string());
+            .and_then(idx_settings);
         // The `id:` line takes an ISO 639-1 code; a language without one is left empty.
         let t = crate::labels::iso639_b_to_t(lang).unwrap_or(lang);
         let lang2 = crate::labels::vocab::iso639_2_to_iso639_1(t)
@@ -695,11 +739,16 @@ impl VobSubWriter {
             entries: Vec::new(),
             pos: 0,
             zero_ns: 0,
+            share: None,
         }
     }
 }
 
 impl EsWriter for VobSubWriter {
+    fn set_share(&mut self, share: Share) {
+        self.share = Some(share);
+    }
+
     fn set_zero(&mut self, zero_ns: i64) {
         self.zero_ns = zero_ns;
     }
@@ -766,7 +815,7 @@ impl EsWriter for VobSubWriter {
                 filepos
             ));
         }
-        std::fs::write(&self.idx_path, idx)
+        write_text(&self.idx_path, &idx, self.share.as_ref())
     }
 
     // SCR and PTS of every pack, as the `.idx` times: an SPU before the zero is at 0. Front to
@@ -981,15 +1030,17 @@ impl TrackOut {
     // go to the OS only, as `flush` waits for the drive and a Stop does not end that wait.
     fn settle(&mut self, zero_ns: i64, stopped: bool) -> io::Result<()> {
         self.writer.set_zero(zero_ns);
-        self.writer.finish(&mut self.w)?;
+        // A failed tail or sidecar does not cost the track file its times.
+        let tail = self.writer.finish(&mut self.w);
         // A seek writes the buffer out, so `rebase` reads the whole file.
         self.w.stream_position()?;
         self.writer.rebase(&self.path, &mut self.w, zero_ns)?;
         if stopped {
-            self.w.stream_position().map(drop)
+            self.w.stream_position()?;
         } else {
-            self.w.flush()
+            self.w.flush()?;
         }
+        tail
     }
 }
 
@@ -1017,6 +1068,8 @@ pub struct DemuxSink {
     excluded: super::ps::UnstoredExtensions,
     /// The mux's flush counters, told each track's bytes at finish.
     flush: Option<crate::io::FlushProgress>,
+    /// What the sidecar files share with the mux.
+    share: Option<Share>,
 }
 
 impl DemuxSink {
@@ -1033,6 +1086,29 @@ impl DemuxSink {
         title: &DiscTitle,
         opts: &DemuxOptions,
         flush: Option<&super::resolve::OutputFlush>,
+    ) -> io::Result<Self> {
+        let mut made = Vec::new();
+        let sink = Self::open_tracks(dir, title, opts, flush, &mut made);
+        if sink.is_err() {
+            for (path, id) in made {
+                // Only a file this open created, and only while the name is still that file.
+                if super::pes_output::regular_identity(&path) == Some(id)
+                    && let Err(e) = std::fs::remove_file(&path)
+                {
+                    tracing::warn!(target: "mux", error = %e, "a failed export's new file could not be removed");
+                }
+            }
+        }
+        sink
+    }
+
+    // `open`, naming in `made` each track file it created.
+    fn open_tracks(
+        dir: &Path,
+        title: &DiscTitle,
+        opts: &DemuxOptions,
+        flush: Option<&super::resolve::OutputFlush>,
+        made: &mut Vec<(PathBuf, (u64, u64))>,
     ) -> io::Result<Self> {
         let mut opts = opts.clone();
         opts.base = crate::labels::truncate_str(&opts.base, BASE_MAX).to_string();
@@ -1086,7 +1162,20 @@ impl DemuxSink {
             let ext = extension_for(codec);
             let stem = Self::stem_for(opts, idx, pid, &lang, codec);
             let path = dir.join(format!("{stem}.{ext}"));
-            let mut file = WritebackFile::create(&path)?;
+            let new = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path);
+            let mut file = match new {
+                Ok(f) => {
+                    if let Ok(id) = crate::io::artifact_lock::file_identity_of(&f) {
+                        made.push((path.clone(), id));
+                    }
+                    WritebackFile::new(f)?
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => WritebackFile::create(&path)?,
+                Err(e) => return Err(e),
+            };
             if let Some(f) = flush {
                 // Own byte counters: the output's count one file. Progress and close are shared.
                 file.set_flush_progress(f.progress.for_file());
@@ -1100,7 +1189,10 @@ impl DemuxSink {
                 None
             };
             let codec_private = title.codec_privates.get(idx).and_then(|o| o.as_deref());
-            let writer = es_writer_for(codec, codec_private, sidecar, &lang);
+            let mut writer = es_writer_for(codec, codec_private, sidecar, &lang);
+            if let Some(f) = flush {
+                writer.set_share((f.progress.clone(), f.halt.clone()));
+            }
             tracks.push(Some(TrackOut {
                 path,
                 // Multi-GB video ES files get 1 MiB writes; audio and subtitles 64 KiB.
@@ -1132,6 +1224,7 @@ impl DemuxSink {
             frames_mapped: 0,
             excluded,
             flush: flush.map(|f| f.progress.clone()),
+            share: flush.map(|f| (f.progress.clone(), f.halt.clone())),
         })
     }
 
@@ -1171,6 +1264,8 @@ impl DemuxSink {
         };
 
         let mut sidecar_lines = String::new();
+        // One track that cannot be renamed does not cost the others their delay.
+        let mut failed: Option<io::Error> = None;
 
         for slot in self.tracks.iter_mut() {
             let Some(t) = slot.as_mut() else { continue };
@@ -1193,7 +1288,10 @@ impl DemuxSink {
                         .unwrap_or("audio");
                     let new_name = format!("{stem} {}.{ext}", delay_token(ms));
                     let new_path = self.dir.join(new_name);
-                    std::fs::rename(&t.path, &new_path)?;
+                    if let Err(e) = std::fs::rename(&t.path, &new_path) {
+                        failed.get_or_insert(e);
+                        continue;
+                    }
                     t.path = new_path;
                 }
                 DelayMode::Sidecar => {
@@ -1212,9 +1310,11 @@ impl DemuxSink {
             let p = self
                 .dir
                 .join(format!("{} delays.txt", sanitize(&self.opts.base)));
-            std::fs::write(p, sidecar_lines)?;
+            if let Err(e) = write_text(&p, &sidecar_lines, self.share.as_ref()) {
+                failed.get_or_insert(e);
+            }
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 
     fn finish_inner(&mut self) -> io::Result<()> {
@@ -1265,35 +1365,56 @@ impl DemuxSink {
         }
         // A Stop ends the wait for one slow file; the others are still settled and named.
         let mut stopped: Option<io::Error> = None;
+        // One file that fails does not leave the others unsettled; the first failure is returned.
+        let mut failed: Option<io::Error> = None;
+        let mut os_only = false;
         let mut done = 0u64;
         for t in self.tracks.iter_mut().flatten() {
-            match t.settle(zero, stopped.is_some()) {
-                Err(e) if stopped.is_some() || crate::error::is_halt(&e) => {
-                    // The Stop is what is returned: any other failure is only named here.
-                    if !crate::error::is_halt(&e) {
-                        tracing::warn!(
-                            target: "mux",
-                            error = %e,
-                            "demux sink: a track file could not be finished after the Stop"
-                        );
-                    }
+            if let Err(e) = t.settle(zero, os_only) {
+                let halted = crate::error::is_halt(&e);
+                // A storage that stopped answering is not waited for again.
+                os_only |= halted
+                    || matches!(
+                        crate::error::error_code(&e),
+                        Some(crate::error::E_SYNC_TIMEOUT | crate::error::E_SYNC_WORKER_LOST)
+                    );
+                if halted {
                     stopped.get_or_insert(e);
-                    continue;
+                } else {
+                    tracing::warn!(target: "mux", error = %e, "demux sink: a track file could not be finished");
+                    if stopped.is_none() {
+                        failed.get_or_insert(e);
+                    }
                 }
-                r => r?,
+                continue;
             }
             done += t.w.get_ref().flush_progress().bytes_total();
             // After a Stop nothing was waited for, so nothing is known durable.
-            if let Some(f) = self.flush.as_ref().filter(|_| stopped.is_none()) {
+            if let Some(f) = self.flush.as_ref().filter(|_| !os_only && failed.is_none()) {
                 f.note_total(done);
                 f.durable_at_least(done);
             }
         }
-        let named = self.apply_delays().and_then(|()| self.write_chapters());
+        let delays = self.apply_delays();
+        let chapters = self.write_chapters();
+        let named = delays.and(chapters);
+        if let Some(e) = failed {
+            if let Err(later) = named {
+                tracing::warn!(
+                    target: "mux",
+                    error = %later,
+                    "demux sink: delays or chapters could not be written either"
+                );
+            }
+            return Err(e);
+        }
         let Some(stop) = stopped else {
             return named;
         };
-        if let Err(e) = named {
+        // A halt here only ended the wait: the bytes are written.
+        if let Err(e) = named
+            && !crate::error::is_halt(&e)
+        {
             tracing::warn!(
                 target: "mux",
                 error = %e,
@@ -1309,19 +1430,20 @@ impl DemuxSink {
             return Ok(());
         }
         let base = sanitize(&self.opts.base);
+        let write = |ext: &str, text: String| {
+            let path = self.dir.join(format!("{base} chapters.{ext}"));
+            write_text(&path, &text, self.share.as_ref())
+        };
+        // Both formats are written before the first failure is returned.
+        let mut xml = Ok(());
         if matches!(self.opts.chapters_fmt, ChaptersFmt::Xml | ChaptersFmt::Both) {
-            std::fs::write(
-                self.dir.join(format!("{base} chapters.xml")),
-                chapters_xml(&self.title.chapters),
-            )?;
+            xml = write("xml", chapters_xml(&self.title.chapters));
         }
+        let mut ogm = Ok(());
         if matches!(self.opts.chapters_fmt, ChaptersFmt::Ogm | ChaptersFmt::Both) {
-            std::fs::write(
-                self.dir.join(format!("{base} chapters.txt")),
-                chapters_ogm(&self.title.chapters),
-            )?;
+            ogm = write("txt", chapters_ogm(&self.title.chapters));
         }
-        Ok(())
+        xml.and(ogm)
     }
 }
 
