@@ -156,20 +156,23 @@ impl Steps for System {
     }
 }
 
+#[cfg(unix)]
 fn publish_with(source: &Path, target: &Path, steps: &impl Steps) -> io::Result<()> {
-    let unsupported = match steps.native(source, target).map_err(normalize) {
-        Err(e) if e.kind() == io::ErrorKind::Unsupported => e,
-        other => return other,
-    };
-    #[cfg(unix)]
-    return fallback(source, target, steps, unsupported);
-    #[cfg(not(unix))]
-    Err(unsupported)
+    match steps.native(source, target).map_err(normalize) {
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => fallback(source, target, steps),
+        other => other,
+    }
+}
+
+// Without the Unix fallback an unsupported native rename is the caller's error.
+#[cfg(not(unix))]
+fn publish_with(source: &Path, target: &Path, steps: &impl Steps) -> io::Result<()> {
+    steps.native(source, target).map_err(normalize)
 }
 
 // Native no-replace rename is unsupported: try an atomic hard link, then the claim.
 #[cfg(unix)]
-fn fallback(source: &Path, target: &Path, steps: &impl Steps, _: io::Error) -> io::Result<()> {
+fn fallback(source: &Path, target: &Path, steps: &impl Steps) -> io::Result<()> {
     match steps.link(source, target) {
         Ok(()) => {
             // Published; an unlink failure leaves the documented duplicate.
@@ -351,6 +354,23 @@ fn native(source: &Path, target: &Path) -> io::Result<()> {
     }
 }
 
+// An absolute UTF-16 path as the Win32 file calls take it at any length: `\\?\C:\…` or
+// `\\?\UNC\server\share\…` once it nears MAX_PATH (248 also covers directories).
+#[cfg(any(windows, test))]
+fn verbatim(abs: Vec<u16>) -> Vec<u16> {
+    let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+    let is = |p: &str| abs.starts_with(&w(p));
+    if abs.len() < 248 || is(r"\\?\") || is(r"\\.\") {
+        abs
+    } else if is(r"\\") {
+        [w(r"\\?\UNC\"), abs[2..].to_vec()].concat()
+    } else if abs.get(1..3) == Some(&w(r":\")[..]) {
+        [w(r"\\?\"), abs].concat()
+    } else {
+        abs
+    }
+}
+
 #[cfg(windows)]
 fn native(source: &Path, target: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
@@ -362,6 +382,13 @@ fn native(source: &Path, target: &Path) -> io::Result<()> {
         let mut value: Vec<u16> = path.as_os_str().encode_wide().collect();
         if value.contains(&0) {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        let abs: Vec<u16> = std::path::absolute(path)?
+            .as_os_str()
+            .encode_wide()
+            .collect();
+        if abs.len() >= 248 {
+            value = verbatim(abs);
         }
         value.push(0);
         Ok(value)
@@ -417,6 +444,23 @@ mod tests {
         );
         assert_eq!(std::fs::read(src).unwrap(), b"new");
         assert_eq!(std::fs::read(dst).unwrap(), b"old");
+    }
+
+    #[test]
+    fn long_windows_paths_get_the_verbatim_prefix() {
+        let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        let long = "x".repeat(300);
+        for (path, want) in [
+            (r"C:\short".to_string(), r"C:\short".to_string()),
+            (format!(r"C:\{long}"), format!(r"\\?\C:\{long}")),
+            (
+                format!(r"\\server\share\{long}"),
+                format!(r"\\?\UNC\server\share\{long}"),
+            ),
+            (format!(r"\\?\C:\{long}"), format!(r"\\?\C:\{long}")),
+        ] {
+            assert_eq!(super::verbatim(w(&path)), w(&want), "{path}");
+        }
     }
 
     // `MoveFileExW` needs the verbatim prefix past MAX_PATH; std adds it for its own calls.
