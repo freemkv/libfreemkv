@@ -1446,7 +1446,7 @@ impl DemuxSink {
                 .unwrap_or_else(|| crate::error::Error::SyncTimeout.into()));
         }
         let delays = self.apply_delays();
-        let chapters = self.write_chapters();
+        let chapters = self.write_chapters(zero);
         let named = delays.and(chapters);
         if let Some(e) = failed {
             if let Err(later) = named {
@@ -1475,10 +1475,23 @@ impl DemuxSink {
     }
 
     /// Write the chapter file(s).
-    fn write_chapters(&self) -> io::Result<()> {
+    fn write_chapters(&self, zero_ns: i64) -> io::Result<()> {
         if !self.opts.export_chapters || self.title.chapters.is_empty() {
             return Ok(());
         }
+        // Under a seam plan `zero_ns` is a title time, as chapter times are. Without one it is on
+        // the source's own clock and says nothing about them.
+        let zero = if self.timeline.seams.is_some() {
+            zero_ns as f64 / 1e9
+        } else {
+            0.0
+        };
+        let chapters: Vec<Chapter> = (self.title.chapters.iter())
+            .map(|c| Chapter {
+                time_secs: (c.time_secs - zero).max(0.0),
+                ..c.clone()
+            })
+            .collect();
         let base = sanitize(&self.opts.base);
         let write = |ext: &str, text: String| {
             let path = self.dir.join(format!("{base} chapters.{ext}"));
@@ -1487,11 +1500,11 @@ impl DemuxSink {
         // Both formats are written before the first failure is returned.
         let mut xml = Ok(());
         if matches!(self.opts.chapters_fmt, ChaptersFmt::Xml | ChaptersFmt::Both) {
-            xml = write("xml", chapters_xml(&self.title.chapters));
+            xml = write("xml", chapters_xml(&chapters));
         }
         let mut ogm = Ok(());
         if matches!(self.opts.chapters_fmt, ChaptersFmt::Ogm | ChaptersFmt::Both) {
-            ogm = write("txt", chapters_ogm(&self.title.chapters));
+            ogm = write("txt", chapters_ogm(&chapters));
         }
         xml.and(ogm)
     }
