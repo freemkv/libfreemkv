@@ -2774,3 +2774,440 @@ fn field_names_past_the_pool_cap_are_refused() {
     assert!(!pool.insert_fields("a", vec!["xy".into()]));
     assert!(pool.fields.is_empty());
 }
+
+#[test]
+fn only_the_first_clinit_names_an_enum() {
+    let bytes = class_with_ldc_strings("E", &["a", "b"]);
+    let mut class = ClassFile::parse(&bytes).expect("class");
+    let again = ClassFile::parse(&bytes).expect("class");
+    class.methods.extend(again.methods);
+    assert_eq!(
+        clinit_ldc_strings(&class),
+        Some(vec!["a".to_string(), "b".to_string()])
+    );
+}
+
+#[test]
+fn find_binding_classes_keeps_a_small_subtitle_table() {
+    let master: HashSet<&str> = ["LanguageEnum", "PurposeEnum"].into_iter().collect();
+    let row = [("LanguageEnum", "a"), ("PurposeEnum", "a")];
+    let mut audio = Vec::new();
+    for _ in 0..10 {
+        audio.extend(row);
+        audio.push(("org/bluray/ti/CodingType", "DOLBY_AC3_AUDIO"));
+    }
+    let mut archive = open_jar(build_zip(&[
+        ("Audio.class", class_with_refs("Audio", &audio)),
+        ("Subs.class", class_with_refs("Subs", &row.repeat(3))),
+    ]));
+    let found = find_binding_classes(&mut archive, &master, &mut unbounded());
+    let names: Vec<&str> = found.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["Audio.class", "Subs.class"]);
+}
+
+// An `np` audio construction: a language, then whatever sits in the CodingType place.
+fn np(ordinal: u16, coding: StackVal) -> Construction {
+    Construction {
+        binding_type: "np".into(),
+        args: vec![
+            StackVal::EnumRef {
+                kind: "Language",
+                ordinal,
+            },
+            coding,
+        ],
+    }
+}
+
+fn types_and_numbers(constructions: &[Construction]) -> Vec<(StreamLabelType, u16)> {
+    interpret_streams(constructions, &lang_enum_master())
+        .iter()
+        .map(|l| (l.stream_type, l.stream_number))
+        .collect()
+}
+
+#[test]
+fn an_untyped_binding_follows_its_siblings() {
+    let ac3 = || StackVal::CodingType("DOLBY_AC3_AUDIO".into());
+    let audio = StreamLabelType::Audio;
+    assert_eq!(
+        types_and_numbers(&[np(0, ac3()), np(1, StackVal::Unknown), np(0, ac3())]),
+        [(audio, 1), (audio, 2), (audio, 3)]
+    );
+}
+
+// ── Title tables: one wrapper per playlist ─────────────────────────────
+
+// One `/BDMV/JAR/00000.jar` of `jar`, and `/BDMV/PLAYLIST` holding `playlists`.
+fn bd_disc(
+    jar: &[(&str, Vec<u8>)],
+    playlists: &[(&str, Vec<u8>)],
+) -> (crate::udf::fixture::MemDisc, crate::udf::UdfFs) {
+    use crate::udf::fixture::{DirSpec, MemDisc, build_udf_skeleton, file_with, lay_dir};
+    let dir = |name: &str, icb, files, subdirs| DirSpec {
+        name: name.to_string(),
+        icb_lba: icb,
+        dir_data_lba: icb + 1,
+        files,
+        subdirs,
+    };
+    let jar = file_with("00000.jar", 32, 4000, build_zip(jar), true);
+    let jar_dir = dir("JAR", 30, vec![jar], vec![]);
+    let lists = (0u32..)
+        .zip(playlists)
+        .map(|(n, (name, body))| file_with(name, 60 + n, 3000 + n * 4, body.clone(), true))
+        .collect();
+    let playlist_dir = dir("PLAYLIST", 40, lists, vec![]);
+    let bdmv = dir("BDMV", 20, vec![], vec![jar_dir, playlist_dir]);
+    let root = dir("", 10, vec![], vec![bdmv]);
+    let mut disc = MemDisc::new();
+    build_udf_skeleton(&mut disc, 10);
+    lay_dir(&mut disc, &root);
+    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    (disc, udf)
+}
+
+// A playlist over `clip` whose audio table is `(pid, language)` in STN order, all AC-3.
+fn audio_playlist(clip: &[u8; 5], streams: &[(u16, &str)]) -> Vec<u8> {
+    let audio: Vec<(u16, u8, &str)> = streams
+        .iter()
+        .map(|&(pid, lang)| (pid, crate::consts::coding_type::AC3, lang))
+        .collect();
+    super::super::clpi_orphan_tests::build_mpls_items(&[(clip, 7000, &audio)])
+}
+
+const ENG_FRA_SPA: [(u16, &str); 3] = [(0x1100, "eng"), (0x1101, "fra"), (0x1102, "spa")];
+
+// A constant pool under construction.
+struct Cp(Vec<CpInfo>);
+
+impl Cp {
+    // `<clinit>`, `()V` and `Code` at 1, 2 and 3.
+    fn new() -> Self {
+        let mut cp = Cp(vec![CpInfo::Empty]);
+        for s in ["<clinit>", "()V", "Code"] {
+            cp.utf8(s);
+        }
+        cp
+    }
+
+    fn add(&mut self, entry: CpInfo) -> u16 {
+        self.0.push(entry);
+        (self.0.len() - 1) as u16
+    }
+
+    fn utf8(&mut self, s: &str) -> u16 {
+        self.add(CpInfo::Utf8(s.into()))
+    }
+
+    fn class(&mut self, name: &str) -> u16 {
+        let name_index = self.utf8(name);
+        self.add(CpInfo::Class { name_index })
+    }
+
+    // A `Fieldref`, or with `method` a `Methodref`, of `class`: the operand bytes.
+    fn member(&mut self, method: bool, class: &str, name: &str, descriptor: &str) -> [u8; 2] {
+        let class_index = self.class(class);
+        let name_index = self.utf8(name);
+        let descriptor_index = self.utf8(descriptor);
+        let name_and_type_index = self.add(CpInfo::NameAndType {
+            name_index,
+            descriptor_index,
+        });
+        let entry = if method {
+            CpInfo::Methodref {
+                class_index,
+                name_and_type_index,
+            }
+        } else {
+            CpInfo::Fieldref {
+                class_index,
+                name_and_type_index,
+            }
+        };
+        self.add(entry).to_be_bytes()
+    }
+
+    // The class file of `name` whose `<clinit>` is `code`.
+    fn into_class(mut self, name: &str, mut code: Vec<u8>) -> Vec<u8> {
+        code.push(RETURN);
+        let this_class = self.class(name);
+        let clinit = MethodSpec {
+            name_index: 1,
+            descriptor_index: 2,
+            code_attr_name_index: 3,
+            max_stack: 16,
+            code,
+        };
+        encode_class(&self.0, this_class, &[clinit])
+    }
+
+    fn language(&mut self, field: &str) -> [u8; 2] {
+        self.member(false, "com/bydeluxe/Lang", field, "Lcom/bydeluxe/Lang;")
+    }
+}
+
+// One stream of a synthetic title table: its slot, language field and purpose field.
+type SynStream = (u8, &'static str, Option<&'static str>);
+
+// A binding class in the shape that shares arrays through statics: each of `tables` is built
+// and stored by `putstatic`, then `Title(playlist, English, table)` is built per title. With
+// `unread_enum` each stream also takes a constant of an enum that is no master enum.
+fn title_class(tables: &[&[SynStream]], titles: &[(u16, usize)], unread_enum: bool) -> Vec<u8> {
+    const AASTORE_OP: u8 = 0x53;
+    let mut cp = Cp::new();
+    let slot = cp.class("com/bydeluxe/Slot").to_be_bytes();
+    let wrapper = cp.class("com/bydeluxe/Title").to_be_bytes();
+    let mut code = Vec::new();
+    let mut fields = Vec::new();
+    for (t, table) in tables.iter().enumerate() {
+        code.extend([BIPUSH, table.len() as u8, ANEWARRAY]);
+        code.extend(slot);
+        for (i, &(stn, language, purpose)) in table.iter().enumerate() {
+            code.extend([DUP, BIPUSH, i as u8, NEW]);
+            code.extend(slot);
+            code.extend([DUP, BIPUSH, stn, GETSTATIC]);
+            code.extend(cp.language(language));
+            let mut descriptor = String::from("(ILcom/bydeluxe/Lang;");
+            if unread_enum {
+                let other = "Lcom/bydeluxe/Other;";
+                code.push(GETSTATIC);
+                code.extend(cp.member(false, "com/bydeluxe/Other", "X", other));
+                descriptor.push_str(other);
+            }
+            if let Some(field) = purpose {
+                let of = "Lcom/bydeluxe/Purpose;";
+                code.push(GETSTATIC);
+                code.extend(cp.member(false, "com/bydeluxe/Purpose", field, of));
+                descriptor.push_str(of);
+            }
+            let coding = "org/bluray/ti/CodingType";
+            let of = "Lorg/bluray/ti/CodingType;";
+            code.push(GETSTATIC);
+            code.extend(cp.member(false, coding, "DOLBY_AC3_AUDIO", of));
+            descriptor.push_str(of);
+            descriptor.push_str(")V");
+            code.push(INVOKESPECIAL);
+            code.extend(cp.member(true, "com/bydeluxe/Slot", "<init>", &descriptor));
+            code.push(AASTORE_OP);
+        }
+        let name = format!("t{t}");
+        let field = cp.member(false, "com/bydeluxe/Bind", &name, "[Lcom/bydeluxe/Slot;");
+        code.push(PUTSTATIC);
+        code.extend(field);
+        fields.push(field);
+    }
+    let descriptor = "(ILcom/bydeluxe/Lang;[Lcom/bydeluxe/Slot;)V";
+    let init = cp.member(true, "com/bydeluxe/Title", "<init>", descriptor);
+    for &(playlist, table) in titles {
+        code.push(NEW);
+        code.extend(wrapper);
+        code.extend([DUP, SIPUSH]);
+        code.extend(playlist.to_be_bytes());
+        code.push(GETSTATIC);
+        code.extend(cp.language("English"));
+        code.push(GETSTATIC);
+        code.extend(fields[table]);
+        code.push(INVOKESPECIAL);
+        code.extend(init);
+        code.push(POP);
+    }
+    cp.into_class("com/bydeluxe/Bind", code)
+}
+
+// The Language enum and `bind`, plus the Purpose enum when asked.
+fn title_jar(bind: Vec<u8>, purpose: bool) -> Vec<(&'static str, Vec<u8>)> {
+    let mut values = vec!["English", "French", "Spanish", "Dutch"];
+    let rest: Vec<String> = (4..70).map(|i| format!("L{i}")).collect();
+    values.extend(rest.iter().map(String::as_str));
+    let mut jar = vec![
+        (
+            "com/bydeluxe/Lang.class",
+            class_with_ldc_strings("com/bydeluxe/Lang", &values),
+        ),
+        ("com/bydeluxe/Bind.class", bind),
+    ];
+    if purpose {
+        let values = [
+            "Normal",
+            "Commentary",
+            "PiP",
+            "Trivia",
+            "Descriptive",
+            "Score",
+            "NoForced",
+            "NoForcedDescriptive",
+        ];
+        jar.push((
+            "com/bydeluxe/Purpose.class",
+            class_with_ldc_strings("com/bydeluxe/Purpose", &values),
+        ));
+    }
+    jar
+}
+
+const MENU: &[SynStream] = &[(1, "English", None)];
+const MAIN: &[SynStream] = &[
+    (1, "English", None),
+    (2, "French", None),
+    (3, "Spanish", None),
+];
+
+// The Universal fixture classes as a jar.
+fn universal_jar() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("pd.class", UNI_PD_CLASS.to_vec()),
+        ("lp.class", UNI_LP_CLASS.to_vec()),
+        ("tl.class", UNI_TL_CLASS.to_vec()),
+        ("com/bydeluxe/a.txt", Vec::new()),
+    ]
+}
+
+// A 7200 s title on `clip` with these `(pid, codec, language)` audio streams.
+fn bd_title(
+    playlist_id: u16,
+    clip: &str,
+    audio: &[(u16, crate::disc::Codec, &str)],
+) -> crate::disc::DiscTitle {
+    let mut title = crate::disc::DiscTitle::empty();
+    title.playlist = format!("{playlist_id:05}.mpls");
+    title.playlist_id = playlist_id;
+    title.duration_secs = 7200.0;
+    title.clips = vec![crate::disc::Clip {
+        marks_on_pes_clock: true,
+        feed_span: None,
+        clip_id: clip.into(),
+        in_time: 0,
+        out_time: 0,
+        duration_secs: 7200.0,
+        source_packets: 0,
+    }];
+    title.streams = audio
+        .iter()
+        .map(|&(pid, codec, language)| {
+            crate::disc::Stream::Audio(crate::disc::AudioStream {
+                pid,
+                codec,
+                channels: crate::disc::AudioChannels::Surround51,
+                language: language.into(),
+                sample_rate: crate::disc::SampleRate::S48,
+                secondary: false,
+                purpose: LabelPurpose::Normal,
+                label: Default::default(),
+            })
+        })
+        .collect();
+    title
+}
+
+fn audio_purposes(title: &crate::disc::DiscTitle) -> Vec<LabelPurpose> {
+    title
+        .streams
+        .iter()
+        .filter_map(|s| match s {
+            crate::disc::Stream::Audio(a) => Some(a.purpose),
+            _ => None,
+        })
+        .collect()
+}
+
+// `(stream_number, bound pid)` of every audio label of `language`.
+fn bound(r: &ParseResult, language: &str) -> Vec<(u16, Option<u16>)> {
+    r.labels
+        .iter()
+        .filter(|l| l.stream_type == StreamLabelType::Audio && l.language == language)
+        .map(|l| (l.stream_number, l.stream_id.as_ref().map(|i| i.pid)))
+        .collect()
+}
+
+#[test]
+fn each_title_keeps_its_own_slots() {
+    use crate::consts::coding_type as c;
+    use crate::disc::Codec;
+    let playlist = super::super::clpi_orphan_tests::build_mpls_items(&[(
+        b"00001",
+        7895,
+        &[
+            (0x1100, c::TRUEHD, "eng"),
+            (0x1101, c::AC3, "fra"),
+            (0x1102, c::AC3, "spa"),
+            (0x1103, c::AC3, "eng"),
+        ],
+    )]);
+    let (mut disc, udf) = bd_disc(&universal_jar(), &[("00801.mpls", playlist)]);
+    let r = parse(&mut disc, &udf).expect("deluxe labels");
+    let commentary: Vec<_> = r
+        .labels
+        .iter()
+        .filter(|l| {
+            l.stream_type == StreamLabelType::Audio && l.purpose == LabelPurpose::Commentary
+        })
+        .map(|l| (l.stream_number, l.stream_id.clone()))
+        .collect();
+    let id = super::super::StreamId {
+        clip_id: "00001".into(),
+        pid: 0x1103,
+    };
+    assert_eq!(commentary, [(4, Some(id))]);
+
+    let mut titles = vec![bd_title(
+        801,
+        "00001",
+        &[
+            (0x1100, Codec::TrueHd, "eng"),
+            (0x1101, Codec::Ac3, "fra"),
+            (0x1102, Codec::Ac3, "spa"),
+            (0x1103, Codec::Ac3, "eng"),
+        ],
+    )];
+    super::super::apply(&mut disc, &udf, &mut titles);
+    let n = LabelPurpose::Normal;
+    assert_eq!(
+        audio_purposes(&titles[0]),
+        [n, n, n, LabelPurpose::Commentary]
+    );
+}
+
+#[test]
+fn tables_shared_through_statics_bind_to_their_title() {
+    let bind = title_class(&[MENU, MAIN], &[(20, 0), (800, 1)], false);
+    let playlist = audio_playlist(b"00001", &ENG_FRA_SPA);
+    let (mut disc, udf) = bd_disc(&title_jar(bind, false), &[("00800.mpls", playlist)]);
+    let r = parse(&mut disc, &udf).expect("deluxe labels");
+    assert_eq!(bound(&r, "fra"), [(2, Some(0x1101))]);
+}
+
+#[test]
+fn several_titles_without_their_playlists_give_no_labels() {
+    let (mut disc, udf) = bd_disc(&universal_jar(), &[]);
+    let r = parse(&mut disc, &udf);
+    assert!(r.is_none(), "{:?}", r.map(|r| r.labels.len()));
+}
+
+#[test]
+fn conflicting_titles_leave_the_stream_unlabelled() {
+    let english: SynStream = (1, "English", Some("Normal"));
+    let a: &[SynStream] = &[english, (2, "French", Some("Commentary"))];
+    let b: &[SynStream] = &[english, (2, "French", Some("Normal"))];
+    let bind = title_class(&[a, b], &[(800, 0), (801, 1)], false);
+    let playlist = || audio_playlist(b"00001", &ENG_FRA_SPA[..2]);
+    let (mut disc, udf) = bd_disc(
+        &title_jar(bind, true),
+        &[("00800.mpls", playlist()), ("00801.mpls", playlist())],
+    );
+    let r = parse(&mut disc, &udf).expect("deluxe labels");
+    assert_eq!(bound(&r, "eng"), [(1, Some(0x1100))]);
+    assert_eq!(bound(&r, "fra"), []);
+}
+
+#[test]
+fn a_missing_purpose_enum_is_not_high_confidence() {
+    use super::super::Confidence;
+    for (unread_enum, want) in [(false, Confidence::High), (true, Confidence::Medium)] {
+        let bind = title_class(&[MAIN], &[(800, 0)], unread_enum);
+        let playlist = audio_playlist(b"00001", &ENG_FRA_SPA);
+        let (mut disc, udf) = bd_disc(&title_jar(bind, false), &[("00800.mpls", playlist)]);
+        let r = parse(&mut disc, &udf).expect("deluxe labels");
+        assert_eq!(r.confidence, want, "unread enum: {unread_enum}");
+    }
+}

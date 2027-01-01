@@ -708,3 +708,55 @@ fn extra_fields_do_not_change_a_row() {
     };
     assert_eq!(read(&long), read(row));
 }
+
+#[test]
+fn an_entry_without_its_own_slot_gives_no_label() {
+    let labels = parse_props(
+        "subtitle_3.audioStream=1\nsubtitle_3.name=English\n\
+         audio_2.subtitleStream=4\naudio_2.name=French\n",
+    );
+    assert!(labels.is_empty(), "{labels:?}");
+}
+
+#[test]
+fn a_button_name_adds_what_the_stream_list_cannot_say() {
+    let ls: &[u8] = b"1,subtitle_production,1,eng\n";
+    let mb: &[u8] =
+        b"subtitle_1.streamNumber=1\nsubtitle_1.name=English SDH\nsubtitle_1.subtitleLanguage=eng\n";
+    let (mut disc, udf) = jar_disc(&[("language_streams.txt", ls), ("menu_base.prop", mb)]);
+    let got = parse(&mut disc, &udf).expect("labels");
+    assert_eq!(got.labels.len(), 1);
+    assert_eq!(got.labels[0].qualifier, LabelQualifier::Sdh);
+}
+
+#[test]
+fn an_unreadable_manifest_lowers_confidence() {
+    let ls: &[u8] = b"1,audio_production,1,eng\n";
+    let mb: &[u8] = b"audio_1.streamNumber=1\naudio_1.name=English\n";
+    for files in [
+        [("language_streams.txt", &b""[..]), ("menu_base.prop", mb)],
+        [("language_streams.txt", ls), ("menu_base.prop", &b""[..])],
+    ] {
+        let (mut disc, udf) = jar_disc(&files);
+        let got = parse(&mut disc, &udf).expect("labels");
+        assert_eq!(got.labels.len(), 1);
+        assert_eq!(got.confidence, crate::labels::Confidence::Medium);
+    }
+}
+
+#[test]
+fn a_label_manifest_read_error_is_logged() {
+    use crate::udf::fixture::{FaultyDisc, PART_START, bad_sector};
+    let body: &[u8] = b"audio_1.streamNumber=1\n";
+    let (disc, udf) = jar_disc(&[("menu_base.prop", body)]);
+    // The data of `jar_disc`'s first file.
+    let mut disc = FaultyDisc::new(disc, &[PART_START + 2000], bad_sector, 0);
+    let (got, events) = crate::testlog::capture(|| parse(&mut disc, &udf));
+    assert!(got.is_none());
+    assert!(
+        events.iter().any(|e| e.level == tracing::Level::WARN
+            && e.field("error_code").is_some()
+            && e.fields.iter().any(|(_, v)| v.contains("menu_base.prop"))),
+        "{events:?}"
+    );
+}

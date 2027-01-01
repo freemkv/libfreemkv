@@ -526,3 +526,9 @@ fn an_unreadable_number_map_lowers_confidence() {
     assert_eq!(languages, ["fra"]);
     assert_eq!(got.confidence, crate::labels::Confidence::Medium);
 }
+
+#[test]
+fn stream_infos_are_capped_per_type() {
+    let sp = audio_info("a", "ENG", "").repeat(5000);
+    assert_eq!(parse_stream_infos(&sp).len(), 4096);
+}

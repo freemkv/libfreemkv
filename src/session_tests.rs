@@ -424,3 +424,116 @@ fn a_clear_title_split_by_the_folder_image_is_still_cleared() {
     apply_folder_encryption_verdict(&mut ClearTs, &mut disc).expect("verdict");
     assert!(!disc.encrypted);
 }
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Clear,
+    Encrypted,
+    Zero,
+    Unreadable,
+}
+
+// Ranges of `(start LBA, sectors, kind)`, each on the unit grid of its own start; zeros
+// elsewhere. The second field counts the reads.
+struct Layout(Vec<(u32, u32, Kind)>, u32);
+impl SectorSource for Layout {
+    fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], _: bool) -> Result<usize> {
+        self.1 += 1;
+        let len = usize::from(count) * 2048;
+        for (sector, chunk) in (lba..).zip(buf[..len].chunks_mut(2048)) {
+            let found = self
+                .0
+                .iter()
+                .find(|&&(start, n, _)| sector >= start && sector - start < n);
+            let Some(&(start, _, kind)) = found else {
+                chunk.fill(0);
+                continue;
+            };
+            let in_unit = ((sector - start) % 3) as usize * 2048;
+            match kind {
+                Kind::Zero => chunk.fill(0),
+                Kind::Unreadable => {
+                    return Err(Error::DiscRead {
+                        sector: sector.into(),
+                        status: Some(2),
+                        sense: None,
+                    });
+                }
+                Kind::Clear => {
+                    for (i, b) in chunk.iter_mut().enumerate() {
+                        *b = match (in_unit + i) % 192 {
+                            0..4 => 0,
+                            4 => 0x47,
+                            _ => 0xFF,
+                        };
+                    }
+                }
+                Kind::Encrypted => {
+                    chunk.fill(0xC0);
+                    if in_unit == 0 {
+                        chunk[4] = 0x47;
+                    }
+                }
+            }
+        }
+        Ok(len)
+    }
+}
+
+// A keyless AACS disc with one title per `(start LBA, sectors)`, the first the largest.
+fn disc_with_titles(titles: &[(u32, u32)]) -> Disc {
+    let mut disc = aacs_disc();
+    disc.titles = titles
+        .iter()
+        .zip((1..=titles.len() as u64).rev())
+        .map(|(&(start_lba, sector_count), size)| {
+            let mut title = crate::disc::DiscTitle::empty();
+            title.size_bytes = size;
+            title.extents = vec![crate::disc::Extent {
+                start_lba,
+                sector_count,
+            }];
+            title
+        })
+        .collect();
+    disc
+}
+
+// The verdict on `disc` over `ranges`: whether it still counts as encrypted.
+fn verdict(mut disc: Disc, ranges: Vec<(u32, u32, Kind)>) -> bool {
+    apply_folder_encryption_verdict(&mut Layout(ranges, 0), &mut disc).expect("verdict");
+    disc.encrypted
+}
+
+#[test]
+fn an_unreadable_body_is_not_a_clear_one() {
+    for body in [Kind::Unreadable, Kind::Zero] {
+        let disc = disc_with_titles(&[(1_000, 900)]);
+        assert!(verdict(
+            disc,
+            vec![(1_000, 24, Kind::Clear), (1_024, 876, body)]
+        ));
+    }
+}
+
+#[test]
+fn one_bad_head_unit_does_not_fail_the_scan() {
+    let disc = disc_with_titles(&[(1_000, 900)]);
+    assert!(!verdict(
+        disc,
+        vec![
+            (1_000, 3, Kind::Clear),
+            (1_003, 3, Kind::Unreadable),
+            (1_006, 894, Kind::Clear),
+        ]
+    ));
+}
+
+#[test]
+fn an_encrypted_second_title_keeps_the_verdict() {
+    let disc = disc_with_titles(&[(1_000, 900), (9_000, 300)]);
+    assert!(verdict(
+        disc,
+        vec![(1_000, 900, Kind::Clear), (9_000, 300, Kind::Encrypted)]
+    ));
+}

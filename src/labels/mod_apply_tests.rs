@@ -1896,9 +1896,58 @@ fn featurettes_do_not_take_the_features_single_label_from_one_another() {
         featurette("00903.mpls", "00004"),
     ];
     apply_labels(&labels, &mut titles);
-    let labelled = titles
-        .iter()
-        .filter(|t| sub_state(t)[0].2 == LabelQualifier::Sdh)
-        .count();
-    assert!(labelled <= 1, "{labelled} titles labelled");
+    let got: Vec<_> = titles.iter().map(|t| sub_state(t)[0].2).collect();
+    let none = LabelQualifier::None;
+    assert_eq!(got, [LabelQualifier::Sdh, none, none, none]);
+}
+
+#[test]
+fn no_title_takes_a_label_the_feature_contradicts() {
+    let clips = ["00001", "00002", "00003", "00004"];
+    let mut labels = vec![sub_label(1, "eng", LabelQualifier::Sdh)];
+    for clip in clips {
+        labels.push(derived_sub(clip, 0x1200, 1, "eng"));
+    }
+    let featurette = |playlist: &str, clip: &str| DiscTitle {
+        duration_secs: 600.0,
+        ..title_on_clip(
+            playlist,
+            clip,
+            vec![
+                subtitle(0x1200, "eng"),
+                subtitle(0x1201, "fra"),
+                subtitle(0x1202, "spa"),
+            ],
+        )
+    };
+    let mut titles = vec![
+        title_on_clip("00800.mpls", "00001", vec![subtitle(0x1200, "spa")]),
+        featurette("00901.mpls", "00002"),
+        featurette("00902.mpls", "00003"),
+        featurette("00903.mpls", "00004"),
+    ];
+    apply_labels(&labels, &mut titles);
+    let got: Vec<_> = titles.iter().map(|t| sub_state(t)[0].2).collect();
+    assert_eq!(got, [LabelQualifier::None; 4]);
+}
+
+#[test]
+fn a_variant_without_a_hint_keeps_the_codec() {
+    for (codec, want) in [
+        (Codec::Ac3, "(Canadian) Dolby Digital 5.1"),
+        // TrueHD channels are corrected later, and this text is not.
+        (Codec::TrueHd, "(Canadian) Dolby TrueHD"),
+    ] {
+        let mut titles = vec![title_with(vec![audio(
+            0x1100,
+            codec,
+            AudioChannels::Surround51,
+            "fra",
+        )])];
+        apply_labels(&[audio_label(1, "fra", "", "Canadian")], &mut titles);
+        let Stream::Audio(a) = &titles[0].streams[0] else {
+            panic!("expected audio stream");
+        };
+        assert_eq!(a.label, want);
+    }
 }
