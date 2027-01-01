@@ -298,6 +298,17 @@
 - A track labelled only "Canadian" or "Brazilian" shows its codec and channels too (TrueHD and LPCM show the codec only).
 - Disc titles with `&lt;`, `&gt;` or a line break written as XML references are read.
 - Label files that cannot be read are named in the log, and damaged or crafted menus can no longer cause endless reading or fill memory.
+- A single damaged audio or subtitle timestamp no longer shifts the rest of that track.
+- Damaged video timestamps that jump back, or 3 to 10 seconds ahead, no longer leave a permanent gap in the output when the audio kept time through them.
+- Recordings whose clock wraps around (every 26.5 hours) keep the right timing when the video has B-frames.
+- At a clip join, audio that runs slightly longer than its video stays in place.
+- At a clip join, the first pictures of a self-contained group are no longer dropped.
+- The last picture of a clip no longer shares a timestamp with the first picture of the next, and is kept for every clip end time.
+- Field-coded MPEG-2 video is written as whole frames, at the right frame rate.
+- MKV: a PAL track with lost pictures is no longer declared as 23.976 fps, and film in 59.94 or 60 fps streams is recognised.
+- MKV: every keyframe of video with long keyframe intervals can be seeked to.
+- MKV: one damaged timestamp no longer inflates the file's duration.
+- MKV: an audio track whose channel count is unknown is now reported in the log.
 
 ## [1.8.15] — 2026-12-30
 
