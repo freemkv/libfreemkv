@@ -653,11 +653,11 @@ impl<S: SectorSource> SectorSource for UnitAligned<S> {
                         fua,
                     );
                     let (got, lost) = match read {
-                        // Refused for its flag alone: no key is tried on part of a unit. A part
-                        // that starts inside a packet has no flag there: its sync bytes tell.
+                        // Refused for its flag alone: no key is tried on part of a unit. Its sync
+                        // bytes tell.
                         Err(Error::DecryptFailed) => {
                             let at = (from - a0) as usize * crate::consts::SECTOR_BYTES;
-                            (part.len(), a0 >= s || !clear_ts_from(&part, at))
+                            (part.len(), !clear_ts_from(&part, at))
                         }
                         Err(e) => return Err(e),
                         Ok(got) if a0 < s => {
