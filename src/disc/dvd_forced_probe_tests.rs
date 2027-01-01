@@ -344,9 +344,8 @@ fn long_spu(start: u8, filler: impl Fn(usize) -> u8) -> Vec<u8> {
     long
 }
 
-// The units sit in CSS ciphertext, past byte 0x80 of their sectors.
-#[test]
-fn a_scrambled_title_is_descrambled_for_the_probe() {
+// A crib pack and two packs of forced units, all CSS ciphertext past byte 0x80.
+fn scrambled_sectors() -> Vec<Vec<u8>> {
     let key = [0x42u8, 0x13, 0x37, 0xBE, 0xEF];
     // A pack whose repeating plaintext gives the crack its crib.
     let mut crib = vec![0u8; 2048];
@@ -365,8 +364,13 @@ fn a_scrambled_title_is_descrambled_for_the_probe() {
     let mut pack = sector(0x20, &long);
     crate::css::lfsr::scramble_sector(&key, &mut pack);
 
-    let sectors = vec![crib, pack.clone(), pack];
-    assert_eq!(probed(&sectors, &[0x20], None), vec![true]);
+    vec![crib, pack.clone(), pack]
+}
+
+// The units sit in CSS ciphertext, past byte 0x80 of their sectors.
+#[test]
+fn a_scrambled_title_is_descrambled_for_the_probe() {
+    assert_eq!(probed(&scrambled_sectors(), &[0x20], None), vec![true]);
 }
 
 #[test]
@@ -401,4 +405,77 @@ fn a_unit_cut_by_another_tracks_undecryptable_pack_counts_as_lost() {
         lost,
     ];
     assert_eq!(probed(&sectors, &[0x20], None), vec![false]);
+}
+
+// An image whose reads of at most 32 sectors, the key search's, fail below LBA `below`.
+struct SmallReadsFail {
+    image: Image,
+    below: u32,
+}
+impl SectorSource for SmallReadsFail {
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        recovery: bool,
+    ) -> crate::error::Result<usize> {
+        if count <= 32 && lba < self.below {
+            return Err(crate::error::Error::DiscRead {
+                sector: u64::from(lba),
+                status: None,
+                sense: None,
+            });
+        }
+        self.image.read_sectors(lba, count, buf, recovery)
+    }
+}
+
+// Whether a title of these extents comes out with its track forced.
+fn forced_over(
+    reader: &mut dyn SectorSource,
+    list: &[(u32, u32)],
+    cache: &mut DvdForcedProbeCache,
+) -> bool {
+    let mut title = DiscTitle {
+        content_format: crate::disc::ContentFormat::DvdPs,
+        streams: vec![vobsub(0x20)],
+        extents: list
+            .iter()
+            .map(|&(start_lba, sector_count)| Extent {
+                start_lba,
+                sector_count,
+            })
+            .collect(),
+        ..DiscTitle::empty()
+    };
+    probe_and_set_forced(reader, &mut title, cache, None);
+    matches!(&title.streams[0], Stream::Subtitle(s) if s.forced)
+}
+
+#[test]
+fn a_title_whose_key_search_could_not_read_is_probed_again() {
+    let mut sectors = scrambled_sectors();
+    sectors.resize(64, vec![0u8; 2048]);
+    let mut reader = SmallReadsFail {
+        image: Image(sectors.concat()),
+        below: u32::MAX,
+    };
+    let mut cache = DvdForcedProbeCache::default();
+    assert!(!forced_over(&mut reader, &[(0, 64)], &mut cache));
+    reader.below = 0;
+    assert!(forced_over(&mut reader, &[(0, 64)], &mut cache));
+}
+
+#[test]
+fn a_bad_sector_is_not_read_again_for_every_title() {
+    let mut reader = ForcedUnits {
+        fail_from: Some(0),
+        ..Default::default()
+    };
+    let mut cache = DvdForcedProbeCache::default();
+    for i in 0..10 {
+        forced_after(&mut reader, 2000 + i, &mut cache, None);
+    }
+    assert!(reader.reads <= 2, "{} reads", reader.reads);
 }

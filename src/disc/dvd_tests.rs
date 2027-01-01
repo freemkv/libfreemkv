@@ -3692,3 +3692,18 @@ fn first_play_reaches_a_title_only_the_bup_lists() {
     assert_eq!(titles.len(), 3);
     assert_eq!(nav_feature, Some(3));
 }
+
+#[test]
+fn a_unit_that_runs_into_the_next_is_cut_there() {
+    let mut disc = MemDisc::new();
+    nav_pack(&mut disc, 100, 9, 1);
+    nav_pack(&mut disc, 101, 9, 0xFFFF_FFFF);
+    let units = super::interleaved_units(&mut disc, 0, &icell(100, 159), None)
+        .unwrap()
+        .unwrap();
+    let spans: Vec<(u32, u32)> = units
+        .iter()
+        .map(|e| (e.start_lba, e.sector_count))
+        .collect();
+    assert_eq!(spans, vec![(100, 1), (101, 10)]);
+}

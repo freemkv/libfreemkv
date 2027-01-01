@@ -3800,3 +3800,63 @@ fn a_run_cut_short_flushes_the_folder_it_published_into() {
         assert!(FLUSHED.lock().unwrap().contains(&dir), "{name}");
     }
 }
+
+#[test]
+fn a_stop_during_the_mount_is_reported_as_a_stop() {
+    let mut disc = two_clip_disc();
+    disc.halted.insert(PART_START + 22);
+    let out = TmpDir::new("stop_in_mount");
+    let mut reader = crate::whole_disc::raw_whole_disc_reader(disc);
+    let mut sink = TreeSink::create(out.path(), false).unwrap();
+    let res = clear_disc()
+        .extract_into(&mut reader, &mut sink, &crate::ctx::Ctx::default())
+        .expect("a Stop is no error");
+    assert!(res.halted && res.files.is_empty());
+}
+
+#[test]
+fn a_file_entry_that_hangs_the_drive_loses_that_file_not_the_tree() {
+    let status = Some(crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE);
+    let mut disc = FailAt(two_clip_disc(), PART_START + 24, status, 0);
+    let out = TmpDir::new("hung_fe");
+    let ctx = crate::ctx::Ctx::default();
+    let res = clear_disc()
+        .extract_tree(&mut disc, out.path(), &ExtractOptions::default(), &ctx)
+        .expect("extract");
+    assert_eq!(
+        read_out(out.path(), "BDMV/STREAM/00002.m2ts"),
+        Some(vec![0x22; 3 * 2048])
+    );
+    assert!(read_out(out.path(), "BDMV/STREAM/00001.m2ts").is_none());
+    assert_eq!(res.bytes_unreadable, 3 * 2048);
+    assert!(!res.complete && !res.halted);
+}
+
+// Only the name planning needs the metadata mirror: a sector of it that hangs the drive
+// leaves the folder to be renamed on the host.
+#[test]
+fn a_hanging_mirror_sector_does_not_end_the_extract() {
+    use crate::udf::fixture::{FaultyDisc, timed_out};
+    let files = [crate::test_util::BdFile::new(
+        "BDMV/STREAM/00001.m2ts",
+        3,
+        Some(NAMES_KEY),
+    )];
+    let (img, layout) = crate::test_util::mirrored_aacs_image(&files, b"UK-RO");
+    let mut d = aacs_disc();
+    d.capacity_sectors = (img.image.len() / SECTOR_BYTES) as u32;
+    let (s, n) = img.files[0];
+    let set = crate::keys::KeyRing::keyed_for_test(&d, NAMES_KEY, &[(s, s + n)]);
+    let hung = layout.mirror_of(layout.root_dir);
+    let mut src = FaultyDisc::new(img.source(), &[hung], timed_out, d.capacity_sectors);
+    let opts = ExtractOptions {
+        keys: Some(&set),
+        force: false,
+    };
+    let out = TmpDir::new("hung-mirror");
+    let res = d
+        .extract_tree(&mut src, out.path(), &opts, &crate::ctx::Ctx::default())
+        .expect("extract");
+    assert!(res.complete);
+    assert_eq!(res.names, renamed());
+}
