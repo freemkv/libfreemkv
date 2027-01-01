@@ -54,16 +54,6 @@ const FRAME_RATES: [(u32, u32); 9] = [
     (60, 1),       // 8: 60
 ];
 
-/// Aspect ratio table (index from sequence header aspect_ratio_information).
-/// Code 1 is a 1:1 sample aspect ratio; codes 2-4 are display aspect ratios.
-const ASPECT_RATIOS: [(u8, u8); 5] = [
-    (0, 0),     // 0: forbidden
-    (1, 1),     // 1: square pixels (1:1 SAR)
-    (4, 3),     // 2: 4:3 display
-    (16, 9),    // 3: 16:9 display
-    (221, 100), // 4: 2.21:1 display
-];
-
 /// MPEG-2 Video elementary stream parser / access-unit reassembler.
 pub struct Mpeg2Parser {
     /// Raw bytes of the last seen sequence header (+ sequence extension if
@@ -189,25 +179,11 @@ impl Mpeg2Parser {
         }
     }
 
-    /// Extract resolution from a captured sequence header.
-    /// Returns (width, height) or None if the header is too short.
-    pub fn resolution(&self) -> Option<(u16, u16)> {
-        let hdr = self.seq_header.as_ref()?;
-        parse_resolution(hdr)
-    }
-
     /// Extract frame rate from a captured sequence header.
     /// Returns (numerator, denominator) or None.
     pub fn frame_rate(&self) -> Option<(u32, u32)> {
         let hdr = self.seq_header.as_ref()?;
         parse_frame_rate(hdr)
-    }
-
-    /// Extract aspect ratio from a captured sequence header.
-    /// Returns (width, height) for display aspect ratio, or None.
-    pub fn aspect_ratio(&self) -> Option<(u8, u8)> {
-        let hdr = self.seq_header.as_ref()?;
-        parse_aspect_ratio(hdr)
     }
 
     // Decode + buffer one reassembled AU into the current GOP.
@@ -559,20 +535,6 @@ fn find_code(data: &[u8], from: usize, want: u8) -> Option<usize> {
     None
 }
 
-/// Parse horizontal and vertical resolution from sequence header bytes.
-/// The sequence header must start with 00 00 01 B3.
-fn parse_resolution(hdr: &[u8]) -> Option<(u16, u16)> {
-    // Need at least start code (4) + 4 bytes of header data = 8 bytes.
-    if hdr.len() < 8 {
-        return None;
-    }
-    // Bytes 4-5: horizontal_size_value (12 bits) | vertical_size_value top 4 bits
-    // Bytes 5-6: vertical_size_value bottom 8 bits (12 bits total)
-    let h = ((hdr[4] as u16) << 4) | ((hdr[5] as u16) >> 4);
-    let v = (((hdr[5] & 0x0F) as u16) << 8) | hdr[6] as u16;
-    Some((h, v))
-}
-
 /// Parse frame rate code from sequence header.
 fn parse_frame_rate(hdr: &[u8]) -> Option<(u32, u32)> {
     if hdr.len() < 8 {
@@ -583,18 +545,6 @@ fn parse_frame_rate(hdr: &[u8]) -> Option<(u32, u32)> {
         return None;
     }
     Some(FRAME_RATES[frame_rate_code])
-}
-
-/// Parse aspect ratio information from sequence header.
-fn parse_aspect_ratio(hdr: &[u8]) -> Option<(u8, u8)> {
-    if hdr.len() < 8 {
-        return None;
-    }
-    let ar_code = ((hdr[7] >> 4) & 0x0F) as usize;
-    if ar_code == 0 || ar_code >= ASPECT_RATIOS.len() {
-        return None;
-    }
-    Some(ASPECT_RATIOS[ar_code])
 }
 
 // Extract picture-coding-extension field/pulldown flags for `PictureInfo`.

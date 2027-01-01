@@ -550,39 +550,15 @@ fn a_gap_resync_onto_an_open_gop_emits_no_leading_b_pictures() {
 // --- Sequence header parsing ---
 
 #[test]
-fn parse_sequence_header_resolution() {
-    assert_eq!(
-        parse_resolution(&make_seq_header(720, 480, 2, 4)),
-        Some((720, 480))
-    );
-}
-
-#[test]
-fn parse_sequence_header_1920x1080() {
-    assert_eq!(
-        parse_resolution(&make_seq_header(1920, 1080, 3, 4)),
-        Some((1920, 1080))
-    );
-}
-
-#[test]
 fn parse_sequence_header_frame_rate() {
     let hdr = make_seq_header(720, 480, 2, 4); // frame_rate_code 4 = 29.97
     assert_eq!(parse_frame_rate(&hdr), Some((30000, 1001)));
 }
 
 #[test]
-fn parse_sequence_header_aspect_ratio() {
-    let hdr = make_seq_header(720, 480, 3, 4); // aspect code 3 = 16:9
-    assert_eq!(parse_aspect_ratio(&hdr), Some((16, 9)));
-}
-
-#[test]
 fn parse_sequence_header_too_short() {
     let hdr = vec![0x00, 0x00, 0x01, SEQ_HEADER_CODE];
-    assert!(parse_resolution(&hdr).is_none());
     assert!(parse_frame_rate(&hdr).is_none());
-    assert!(parse_aspect_ratio(&hdr).is_none());
 }
 
 // --- I-frame detection ---
@@ -984,7 +960,7 @@ fn opening_au_keeps_disc_pts_and_opening_seq_header_no_zero_floor() {
         &[0x00, 0x00, 0x01, SEQ_HEADER_CODE],
         "codec_private is the opening sequence header"
     );
-    assert_eq!(p.resolution(), Some((720, 576)), "576i opening header");
+    assert_eq!(cp[4..7], [0x2D, 0x02, 0x40], "576i opening header");
     assert_eq!(p.frame_rate(), Some((25, 1)), "25 fps opening header");
 
     frames.extend(p.flush());
@@ -1089,7 +1065,7 @@ fn new_sequence_header_replaces_codec_private() {
     let _fa = parser.parse(&make_pes(a, Some(0)));
     // Header A is captured during parse (codec_private) even though its GOP
     // only emits once header B's picture closes it / on flush.
-    assert_eq!(parser.resolution(), Some((1920, 1080)));
+    assert_eq!(parser.codec_private().unwrap()[4..7], [0x78, 0x04, 0x38]);
 
     // AU B: a NEW 720x480 seq header + I picture. Its extension/header must
     // replace the stored one rather than keeping stale 1920x1080.
@@ -1098,8 +1074,8 @@ fn new_sequence_header_replaces_codec_private() {
     b.extend_from_slice(&[0xBB; 20]);
     let _ = parse_then_flush(&mut parser, &make_pes(b, Some(3600)));
     assert_eq!(
-        parser.resolution(),
-        Some((720, 480)),
+        parser.codec_private().unwrap()[4..7],
+        [0x2D, 0x01, 0xE0],
         "codec_private updated to header B"
     );
 }
@@ -1262,25 +1238,6 @@ fn field_pictures_occupy_one_field_via_parser() {
     assert_eq!(f[1].duration_ns, Some(field));
 }
 
-// --- parse_resolution: 12-bit field packing (ISO 13818-2 §6.2.2.1) ---
-
-#[test]
-fn resolution_packs_split_nibble_correctly() {
-    let hdr = make_seq_header(0xABC, 0xDEF, 1, 1);
-    assert_eq!(parse_resolution(&hdr), Some((0xABC, 0xDEF)));
-}
-
-#[test]
-fn resolution_max_12bit() {
-    let hdr = make_seq_header(4095, 4095, 1, 1);
-    assert_eq!(parse_resolution(&hdr), Some((4095, 4095)));
-}
-
-#[test]
-fn resolution_too_short_none() {
-    assert_eq!(parse_resolution(&[0x00, 0x00, 0x01, 0xB3, 0x07]), None);
-}
-
 // --- parse_frame_rate: full table + reserved codes ---
 
 #[test]
@@ -1312,31 +1269,6 @@ fn frame_rate_code_out_of_range_none() {
     assert_eq!(parse_frame_rate(&make_seq_header(720, 480, 1, 0x0F)), None);
 }
 
-// --- parse_aspect_ratio: table + reserved codes ---
-
-#[test]
-fn aspect_ratio_all_valid_codes() {
-    let expect = [(1u8, 1u8), (4, 3), (16, 9), (221, 100)];
-    for (i, &want) in expect.iter().enumerate() {
-        let code = (i + 1) as u8;
-        let hdr = make_seq_header(720, 480, code, 4);
-        assert_eq!(parse_aspect_ratio(&hdr), Some(want), "aspect code {code}");
-    }
-}
-
-#[test]
-fn aspect_ratio_code_zero_none() {
-    assert_eq!(parse_aspect_ratio(&make_seq_header(720, 480, 0, 4)), None);
-}
-
-#[test]
-fn aspect_ratio_code_out_of_range_none() {
-    assert_eq!(
-        parse_aspect_ratio(&make_seq_header(720, 480, 0x0F, 4)),
-        None
-    );
-}
-
 // --- picture_coding_type: byte position + bit field ---
 
 #[test]
@@ -1352,16 +1284,15 @@ fn picture_coding_type_bits_5_3() {
 }
 
 #[test]
-fn parser_resolution_method() {
+fn parser_frame_rate_method() {
     let mut parser = Mpeg2Parser::new();
     let mut data = make_seq_header(720, 576, 2, 3);
     data.extend_from_slice(&make_picture_header(PICTURE_TYPE_I));
     data.extend_from_slice(&[0xFF; 4]);
     let _ = parse_then_flush(&mut parser, &make_pes(data, Some(0)));
 
-    assert_eq!(parser.resolution(), Some((720, 576)));
+    assert_eq!(parser.codec_private().unwrap()[4..7], [0x2D, 0x02, 0x40]);
     assert_eq!(parser.frame_rate(), Some((25, 1))); // frame_rate_code 3 = 25fps
-    assert_eq!(parser.aspect_ratio(), Some((4, 3))); // aspect code 2 = 4:3
 }
 
 #[test]

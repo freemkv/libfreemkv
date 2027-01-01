@@ -25,8 +25,8 @@ const MAX_PGS_PENDING_BYTES: usize = 4 * 1024 * 1024;
 // subtitle track leaves ffmpeg "Timestamps are unset in a packet" (issue #52).
 pub(crate) const DEFAULT_PGS_DURATION_NS: u64 = 5_000_000_000;
 // Cap on a COMPUTED span (clear_pts - display_pts): a missing intermediate PCS can
-// inflate one set to minutes. Past this the value is untrusted and the fallback
-// dwell is used instead; set well above any real dwell so long cues aren't clipped.
+// inflate one set to minutes. A longer span is cut to this cap, not to the fallback
+// dwell, so a long cue stays up; set well above any real dwell.
 const MAX_PGS_DURATION_NS: u64 = 30_000_000_000;
 // Offset of number_of_composition_objects in a PCS: 3-byte segment header +
 // 10 bytes of PCS fields (video_w/h, frame_rate, comp_num, comp_state,
