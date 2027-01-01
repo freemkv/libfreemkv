@@ -32,9 +32,7 @@ pub enum UnitDisposition {
 /// Scans for an index key (`index_number` in `1..=32`) and returns its
 /// index. `None` when only default (index-0) keys are held — i.e. no
 /// index source answered, so forensic segments are not decodable. A disc has
-/// exactly one index, so the first non-zero key decides; if several distinct
-/// index keys were somehow supplied the lowest wins (deterministic), which is
-/// only a defensive tiebreak — the probe/derivation yields one.
+/// exactly one index; should keys of several be supplied, the lowest wins.
 pub fn resolve_disc_index(unit_keys: &[UnitKey]) -> Option<u8> {
     unit_keys
         .iter()

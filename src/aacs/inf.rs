@@ -376,11 +376,7 @@ pub fn parse_content_cert(data: &[u8]) -> Option<ContentCert> {
     }
 
     // An image holds a lost sector as zeros, and type 0x00 is a valid one: that is no certificate.
-    if data
-        .iter()
-        .take(crate::consts::SECTOR_BYTES)
-        .all(|&b| b == 0)
-    {
+    if super::starts_blank(data) {
         return None;
     }
 
