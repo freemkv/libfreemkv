@@ -2,7 +2,8 @@
 
 use super::Search;
 use super::verify::{
-    MIN_PASSES, Marks, Verdict, fits, opens_most, passed, raw_verdict, verify_key, verify_most,
+    MIN_PASSES, Marks, Verdict, blank_sealed, fits, opens_most, passed, raw_verdict, verify_key,
+    verify_most,
 };
 use crate::decrypt::DecryptKeys;
 use crate::disc::Extent;
@@ -45,7 +46,7 @@ pub(crate) struct DiscKeys {
     groups: Vec<Group>,
     // Set when the disc's file list is incomplete: sectors no file owns may be a hidden VOB's.
     hidden: Option<Hidden>,
-    // Marked packs left scrambled since the last [`DiscKeys::take_unopened`].
+    // Marked packs no key opened, blanked since the last [`DiscKeys::take_unopened`].
     unopened: u64,
 }
 
@@ -248,7 +249,7 @@ impl DiscKeys {
         }
     }
 
-    // Marked packs of hidden VOBs left scrambled since the last call.
+    // Marked packs no key opened, blanked since the last call.
     pub(crate) fn take_unopened(&mut self) -> u64 {
         std::mem::take(&mut self.unopened)
     }
@@ -363,9 +364,9 @@ impl DiscKeys {
                         self.key_from_run(i, at, run, fallback, scan)?;
                     }
                     if let DecryptKeys::Css { title_key } = &mut self.groups[i].keys {
-                        let sealed = super::descramble_checked(run, title_key, true)?;
+                        let sealed = super::descramble_checked(run, title_key)?;
                         if sealed > 0 {
-                            tracing::warn!(target: "freemkv::css", file = %self.groups[i].name, lba = at, packs = sealed, "css: the file's key does not open these packs; they stay scrambled and are counted as lost");
+                            tracing::warn!(target: "freemkv::css", file = %self.groups[i].name, lba = at, packs = sealed, "css: the file's key does not open these packs; they are blanked and counted as lost");
                             self.unopened += sealed;
                         }
                     }
@@ -381,14 +382,14 @@ impl DiscKeys {
         Ok(())
     }
 
-    // Group `i` has no key, and `run`, its sectors read at `at`, may hold marked packs: keyed from
-    // their own crib, else by a recovered key that verifies on them, else by a scan of the file.
-    // Else packs taken as scrambled are counted; only proven ciphertext with no key met is refused.
+    // Group `i` has no key, and `run`, read at `at`, may hold marked packs: keyed from their own
+    // crib, a recovered key that verifies on them, or a scan of the file. Else packs taken as
+    // scrambled are blanked and counted; only proven ciphertext with no key met is refused.
     fn key_from_run(
         &mut self,
         i: usize,
         at: u32,
-        run: &[u8],
+        run: &mut [u8],
         fallback: &DecryptKeys,
         scan: &mut KeyScan<'_>,
     ) -> Result<()> {
@@ -435,7 +436,7 @@ impl DiscKeys {
             };
             if left > limit {
                 if sealed {
-                    self.unopened += marks.sealed();
+                    self.unopened += blank_sealed(run, true);
                 }
                 return Ok(());
             }
@@ -469,8 +470,9 @@ impl DiscKeys {
                 let seen = proven || met.is_some();
                 let sealed = sealed || seen;
                 if sealed {
-                    tracing::warn!(target: "freemkv::css", file = %group.name, lba = from, looked, "css: no key found opens these scrambled packs; they stay scrambled and are counted as lost");
-                    self.unopened += marks.sealed();
+                    let packs = blank_sealed(run, true);
+                    tracing::warn!(target: "freemkv::css", file = %group.name, lba = from, packs, looked, "css: no key found opens these scrambled packs; they are blanked and counted as lost");
+                    self.unopened += packs;
                 } else {
                     tracing::warn!(target: "freemkv::css", file = %group.name, lba = from, looked, "css: a pack is marked scrambled, but no key was found for it and nothing shows it is; passed as it is");
                 }
@@ -496,8 +498,8 @@ impl DiscKeys {
     }
 
     // `run`, read at `at`, belongs to no listed file of a disc with an incomplete file list. Its
-    // marked packs take a key only when no check speaks against it; else they stay as they are,
-    // still marked scrambled, and counted.
+    // marked packs take a key only when no check speaks against it; else they are blanked and
+    // counted, or on a disc with no sign of CSS stay as they are.
     fn decrypt_hidden(
         &mut self,
         at: u32,
@@ -573,9 +575,9 @@ impl DiscKeys {
         let opened = match key {
             Some(title_key) => {
                 // A pack that was plain under stray bits is put back; one the key does not open
-                // stays as read and is counted.
+                // is blanked and counted.
                 let mut last = title_key;
-                let left = super::descramble_checked(run, &mut last, true)?;
+                let left = super::descramble_checked(run, &mut last)?;
                 let mut starts = vec![(0, title_key)];
                 // A key changed inside the run holds for certain only on its last pack.
                 if last != title_key {
@@ -592,16 +594,17 @@ impl DiscKeys {
             }
         };
         let Some((starts, left)) = opened else {
-            if scanned {
-                tracing::warn!(target: "freemkv::css", lba = at, missed, "css: packs of a VOB missing from the file list yield no key; they stay scrambled");
-            }
             // Stray bits on a disc with no sign of CSS are no loss.
-            if marks.scrambled()
+            let lost = marks.scrambled()
                 || hidden.proven
-                || held_keys(&self.groups, fallback).next().is_some()
-            {
-                self.unopened += marks.sealed();
+                || held_keys(&self.groups, fallback).next().is_some();
+            let packs = if lost { blank_sealed(run, true) } else { 0 };
+            if scanned && lost {
+                tracing::warn!(target: "freemkv::css", lba = at, packs, missed, "css: packs of a VOB missing from the file list yield no key; they are blanked and counted as lost");
+            } else if scanned {
+                tracing::warn!(target: "freemkv::css", lba = at, missed, "css: packs of a VOB missing from the file list yield no key, and nothing shows they are scrambled; passed as they are");
             }
+            self.unopened += packs;
             return Ok(());
         };
         // Packs a key opened are proof of CSS.
@@ -642,7 +645,7 @@ fn add_crib_keys(run: &[u8], keys: &mut Vec<[u8; 5]>) {
 
 // Opens the marked packs of `run` that one of `keys` is proven on, and those between such packs
 // or beside one with no pack in between that the key fails on. Where each key begins and the
-// packs left as they were; `None` when no key is proven on any.
+// packs no key opens, blanked; `None` when no key is proven on any.
 fn open_packs(run: &mut [u8], keys: &[[u8; 5]]) -> Result<Option<(Starts, u64)>> {
     // One check passes by chance in about 1 pack in 10,000. A key is proven where its crib shows,
     // or by MIN_PASSES checks in a stretch it never fails.
@@ -710,7 +713,10 @@ fn open_packs(run: &mut [u8], keys: &[[u8; 5]]) -> Result<Option<(Starts, u64)>>
                     starts.push((i, title_key));
                 }
             }
-            None => left += 1,
+            None => {
+                s.fill(0);
+                left += 1;
+            }
         }
     }
     Ok(Some((starts, left)))

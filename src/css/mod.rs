@@ -665,12 +665,11 @@ fn rekey(
 }
 
 /// [`descramble_region`], then judged: how many packs a check shows the key did not open. They
-/// are zero-filled, or with `keep` put back scrambled as they were. A pack that was plain under
-/// stray scramble bits is put back too, uncounted. One no check applies to stays descrambled.
+/// are zero-filled. A pack that was plain under stray scramble bits is put back, uncounted. One
+/// no check applies to stays descrambled.
 pub(crate) fn descramble_checked(
     buf: &mut [u8],
     title_key: &mut [u8; 5],
-    keep: bool,
 ) -> crate::error::Result<u64> {
     // The packs a check applies to as read: index, flags offset, whether plain already, bytes.
     let mut judged: Vec<(usize, usize, bool, [u8; 2048])> = Vec::new();
@@ -701,7 +700,7 @@ pub(crate) fn descramble_checked(
             if now != held && verify::placed(&again, *at) == Some(true) {
                 *pack = again;
             } else {
-                *pack = if keep { *raw } else { [0; 2048] };
+                *pack = [0; 2048];
                 sealed += 1;
             }
         }

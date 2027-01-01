@@ -51,7 +51,7 @@ pub struct DecryptingSectorSource<S: SectorSource> {
     /// The key set's on-arrival proof for pieces `resolve` could not prove up front
     /// (KU §2.4). `None` for every reader not built by a `KeyRing`.
     arrival: Option<Box<crate::keys::Arrival>>,
-    /// What this reader lost so far: encrypted data it blanked, and CSS packs it left scrambled
+    /// What this reader lost so far: encrypted data it blanked, and CSS packs nothing could judge
     /// (see [`blanked_units`](Self::blanked_units)).
     blanked: BlankTally,
     /// The run that also hears of each blanked unit (`UnitBlanked`, `Stats`).
@@ -207,7 +207,7 @@ impl Drop for BlankTally {
     fn drop(&mut self) {
         let n = self.0.units();
         if n > 0 {
-            tracing::warn!(target: "freemkv::decrypt", units = n, "{n} units of 6144 bytes lost: encrypted data blanked, or packs left scrambled");
+            tracing::warn!(target: "freemkv::decrypt", units = n, "{n} units of 6144 bytes lost: encrypted data blanked, or packs marked scrambled that nothing could check");
         }
     }
 }
@@ -461,9 +461,9 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
     }
 
     /// Encrypted data this reader lost so far, in 6144-byte AACS units, rounded up (a pack is a
-    /// third of one): AACS data and, in a DVD title read, CSS packs that no key opens, blanked
-    /// (zero-filled) or left as they are where nothing can judge them; and, in a whole-disc read,
-    /// CSS packs no key opens, left scrambled. The rip carries on past all of them.
+    /// third of one): AACS data and CSS packs that no key opens, blanked (zero-filled), or in a
+    /// DVD title read left as they are where nothing can judge them. The rip carries on past all
+    /// of them.
     pub fn blanked_units(&self) -> u64 {
         self.blanked.0.units()
     }
@@ -685,7 +685,7 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
         // extents) or clear pass-through. Mapless AACS here is a bug and fails loud.
         let sealed = match &mut self.keys {
             DecryptKeys::Css { title_key } => {
-                crate::css::descramble_checked(&mut buf[..n], title_key, false)?
+                crate::css::descramble_checked(&mut buf[..n], title_key)?
             }
             keys => {
                 decrypt_sectors(&mut buf[..n], keys, 0)?;
@@ -751,28 +751,6 @@ fn edges_live(buf: &[u8]) -> (bool, bool) {
         .filter(|_| buf.len().is_multiple_of(ul));
     let data = |u: Option<&[u8]>| u.is_some_and(|u| u.iter().any(|&x| x != 0));
     (data(units.clone().next()), data(last))
-}
-
-// Zero the packs of `buf` marked scrambled that fail a structure check, and with `proven` those
-// nothing judges too. Returns how many. A pack that reads as plain carries stray bits and stays.
-fn blank_sealed(buf: &mut [u8], proven: bool) -> u64 {
-    use crate::css::verify::{Verdict, raw_verdict};
-    let mut blanked = 0;
-    for pack in buf.as_chunks_mut::<{ crate::consts::SECTOR_BYTES }>().0 {
-        if crate::css::scrambled_at(pack).is_none() {
-            continue;
-        }
-        let blank = match raw_verdict([&pack[..]]) {
-            Verdict::Fail => true,
-            Verdict::Inconclusive => proven,
-            Verdict::Pass => false,
-        };
-        if blank {
-            pack.fill(0);
-            blanked += 1;
-        }
-    }
-    blanked
 }
 
 // The verdict's head: `HEAD_SECTORS` from the first written sector on the AACS unit grid, so
@@ -1029,7 +1007,7 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
                 }
                 None => {
                     let proven = marks.proven_cipher() || self.css_seen.proven_cipher();
-                    let blanked = blank_sealed(buf, proven);
+                    let blanked = crate::css::verify::blank_sealed(buf, proven);
                     // Among ciphertext, a pack nothing judges is no stray bit: it counts too.
                     let lost = if marks.mostly_cipher() || self.css_seen.mostly_cipher() {
                         marks.sealed()

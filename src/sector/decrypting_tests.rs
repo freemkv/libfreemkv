@@ -1756,7 +1756,7 @@ fn the_short_tail_of_a_slipped_file_is_not_blanked() {
 }
 
 #[test]
-fn packs_of_a_hidden_vob_left_scrambled_are_counted() {
+fn packs_of_a_hidden_vob_no_key_opens_are_blanked_and_counted() {
     use crate::udf::fixture::{DirSpec, MemDisc, PART_START, build_udf_skeleton, file, lay_dir};
     let files = (1..=45)
         .map(|n| {
@@ -1811,7 +1811,7 @@ fn packs_of_a_hidden_vob_left_scrambled_are_counted() {
         .unwrap();
     let mut buf = vec![0u8; 2048];
     reader.read_sectors(at, 1, &mut buf, false).unwrap();
-    assert!(buf == wire, "no key may garble it");
+    assert!(buf == [0; 2048], "no key may garble it");
     assert_eq!(reader.blanked_units(), 1);
     assert_eq!(reader.blanked_bytes(), 2048);
 }

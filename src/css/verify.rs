@@ -60,6 +60,28 @@ pub(crate) fn raw_verdict<'a>(sectors: impl IntoIterator<Item = &'a [u8]>) -> Ve
     }
 }
 
+/// Zero-fills the packs of `buf` marked scrambled that fail a structure check, and with `unjudged`
+/// those nothing judges too: as many as [`Marks::sealed`] counts. Returns how many. A pack that
+/// reads as plain carries stray bits and stays.
+pub(crate) fn blank_sealed(buf: &mut [u8], unjudged: bool) -> u64 {
+    let mut blanked = 0;
+    for pack in buf.as_chunks_mut::<2048>().0 {
+        if scrambled_at(pack).is_none() {
+            continue;
+        }
+        let blank = match raw_verdict([&pack[..]]) {
+            Verdict::Fail => true,
+            Verdict::Inconclusive => unjudged,
+            Verdict::Pass => false,
+        };
+        if blank {
+            pack.fill(0);
+            blanked += 1;
+        }
+    }
+    blanked
+}
+
 /// What the packs marked scrambled among some sectors are, as they stand.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Marks {
