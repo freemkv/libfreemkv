@@ -18,7 +18,7 @@ use super::SectorSource;
 
 // AACS aligned unit = 3 sectors; only its first sector's bus-clear bytes carry
 // the TP_extra_header copy-permission indicator.
-const UNIT_SECTORS: u64 = 3;
+const UNIT_SECTORS: u64 = crate::aacs::content::ALIGNED_UNIT_SECTORS as u64;
 const CPI_MASK: u8 = 0xC0;
 // Bound on remembered per-unit decisions (cleared when full). Only heads read outside a
 // buffer are remembered, which unit-aligned reads almost never need.
@@ -282,6 +282,8 @@ impl BusGate {
     ) {
         let n = buf.len() / SECTOR_BYTES;
         let cipher = crate::aacs::crypto::new_cipher_for(read_data_key);
+        // The unit whose head could not be read, guessed for this buffer.
+        let mut guess: Option<(u32, u64)> = None;
         for i in 0..n {
             let Some(lba) = base_lba.checked_add(i as u32) else {
                 break;
@@ -289,7 +291,9 @@ impl BusGate {
             let encrypted = match self.map.locate(lba) {
                 None => continue,
                 Some(None) => true,
-                Some(Some(loc)) => self.unit_encrypted(&loc, buf, base_lba, n, head_byte0),
+                Some(Some(loc)) => {
+                    self.unit_encrypted(&loc, buf, base_lba, n, head_byte0, &mut guess)
+                }
             };
             if encrypted {
                 let at = i * SECTOR_BYTES;
@@ -309,12 +313,16 @@ impl BusGate {
         base_lba: u32,
         n: usize,
         head_byte0: &mut dyn FnMut(u32) -> Option<u8>,
+        guess: &mut Option<(u32, u64)>,
     ) -> bool {
         let key = (loc.file, loc.unit);
         if let Some((f, u, e)) = self.last
             && (f, u) == key
         {
             return e;
+        }
+        if *guess == Some(key) {
+            return true;
         }
         let e = match self.cpi.get(&key).copied() {
             Some(e) => e,
@@ -328,13 +336,14 @@ impl BusGate {
                     (None, Some(h)) => head_byte0(h),
                     (None, None) => None,
                 };
-                // An unreadable head is a guess, not a measurement: it is not
-                // remembered, so a later read that has the head decides for real.
+                // An unreadable head is a guess, not a measurement: it holds for this buffer
+                // only, so a later read that has the head decides for real.
                 // An unmapped head can never be measured, so that guess is stable.
                 let e = byte0.is_none_or(|b| b & CPI_MASK != 0);
                 // A head in the buffer is free to measure again, so only `last` keeps it.
                 if in_buf.is_none() {
                     if byte0.is_none() && head.is_some() {
+                        *guess = Some(key);
                         return e;
                     }
                     if self.cpi.len() >= CPI_CACHE_MAX {
