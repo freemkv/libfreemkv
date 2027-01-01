@@ -830,3 +830,20 @@ fn a_set_cut_by_a_gap_is_reported() {
     let end = make_pes(vec![SEGMENT_END, 0, 0], Some(90_000));
     assert!(dropped_at_flush(vec![pcs, end]).is_empty());
 }
+
+#[test]
+fn an_over_cap_set_cut_by_a_gap_is_counted_once() {
+    let mut ods = vec![0x15, 0xFF, 0xFF];
+    ods.resize(3 + 0xFFFF, 0);
+    for behind in [pcs_bytes(1), vec![0x15, 0, 2, 0xAA, 0xBB]] {
+        let mut parser = PgsParser::new();
+        parser.parse(&make_pes(pcs_bytes(1), Some(90000)));
+        for _ in 0..64 {
+            parser.parse(&make_pes(ods.clone(), Some(90000)));
+        }
+        let mut gap = make_pes(behind, Some(180000));
+        gap.discontinuity = true;
+        parser.parse(&gap);
+        assert_eq!(parser.lost_units(), 1);
+    }
+}

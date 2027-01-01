@@ -635,6 +635,7 @@ fn a_false_sync_after_a_discontinuity_does_not_delay_the_next_frame() {
     let mut f = p.parse(&gap);
     f.extend(p.flush()); // the lock waits for the next PTS, or EOS
     assert_eq!(pts(&f), [10_000_000_000, 10_000_000_000 + AAC_FRAME_NS]);
+    assert_eq!(p.lost_units(), 0);
 }
 
 // After a gap the PES may start mid-frame: that fragment is not a due header, so no drop.

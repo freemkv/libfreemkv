@@ -205,6 +205,7 @@ fn discontinuity_resyncs_forward_to_next_major_sync() {
         2,
         "the two post-gap AUs before the major sync are dropped as collateral"
     );
+    assert_eq!(parser.lost_units(), 0);
 }
 
 #[test]

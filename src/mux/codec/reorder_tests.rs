@@ -348,3 +348,18 @@ fn a_run_of_untimed_opening_gops_is_placed_before_the_first_clock() {
     assert_eq!(pts[0], next - 6 * FALLBACK_FRAME_DUR_NS);
     assert!(pts.windows(2).all(|w| w[0] < w[1]), "{pts:?}");
 }
+
+#[test]
+fn untimed_opening_gops_are_not_held_past_the_cap() {
+    use CodingType::*;
+    let mut r = SparsePtsReorder::new();
+    let mut out = Vec::new();
+    for _ in 0..300 {
+        for (k, ct) in [I, P, P].into_iter().enumerate() {
+            out.extend(r.push(None, frame(ct, k == 0)));
+        }
+    }
+    assert!(!out.is_empty(), "the run is released at the cap");
+    out.extend(r.flush());
+    assert_eq!(out.len(), 900);
+}

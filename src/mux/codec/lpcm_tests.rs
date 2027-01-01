@@ -781,3 +781,12 @@ fn cutting_24_bits_to_16_is_reported_once() {
     // Control: empty low bytes, so nothing is lost.
     assert_eq!(reports(&[1, 2, 0, 4, 5, 0]), 0);
 }
+
+#[test]
+fn a_24_bit_packet_with_empty_low_bytes_loses_nothing() {
+    let mut p = LpcmParser::new();
+    p.parse(&make_pes(bd(3, 1, &[1, 2, 3, 4]), Some(0)));
+    let got = p.parse(&make_pes(bd(3, 3, &[1, 2, 0, 4, 5, 0]), None));
+    assert_eq!(all(&got), [1, 2, 4, 5]);
+    assert_eq!(p.config_changes(), 0);
+}
