@@ -654,32 +654,30 @@ pub fn any_jar_has_prefix(reader: &mut dyn SectorSource, udf: &UdfFs, prefix: &s
     if hit.is_some() {
         return true;
     }
-    // Too large for the whole-read fallback: said, unless the budget is why it did not open.
     for e in jar_dir
         .entries
         .iter()
-        .filter(|e| unopened.contains(&e.name))
+        .filter(|e| is_jar(e) && unopened.contains(&e.name))
     {
-        if e.size > IN_MEMORY_JAR_BYTES && !read_budget_spent() {
+        // One that was opened in place gets a whole read; a smaller one has had it.
+        let whole = (e.size > DETECT_IN_MEMORY_JAR_BYTES && e.size <= IN_MEMORY_JAR_BYTES)
+            .then(|| load_jar(reader, udf, e))
+            .flatten()
+            .and_then(|b| open_zip(Cursor::new(b)));
+        if let Some(z) = whole {
+            keep_frameworks(&e.name, &z);
+            if has_path_prefix(&z, prefix) {
+                return true;
+            }
+        } else if !read_budget_spent() {
             tracing::warn!(
                 jar = ?e.name,
                 size = e.size,
-                "jar: too large to read whole and cannot be opened in place; not searched"
+                "jar: cannot be opened; not searched for labels"
             );
         }
     }
-    jar_dir
-        .entries
-        .iter()
-        .filter(|e| e.size <= IN_MEMORY_JAR_BYTES && unopened.contains(&e.name))
-        .any(|e| {
-            load_jar(reader, udf, e)
-                .and_then(|b| open_zip(Cursor::new(b)))
-                .is_some_and(|z| {
-                    keep_frameworks(&e.name, &z);
-                    has_path_prefix(&z, prefix)
-                })
-        })
+    false
 }
 
 /// Iterate every `.class` entry, parse it with [`class_reader`](super::class_reader)
