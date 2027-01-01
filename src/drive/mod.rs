@@ -981,6 +981,17 @@ impl Drive {
                     None
                 }
             }
+            Err(Error::Halted) => return DriveStatus::Unknown,
+            // #75: nothing more to a bus that just faulted.
+            Err(e) if e.is_scsi_transport_failure() => {
+                tracing::warn!(
+                    target: "freemkv::drive",
+                    phase = "drive_status",
+                    error = %e,
+                    "transport fault on GET EVENT STATUS; the status is unknown"
+                );
+                return DriveStatus::Unknown;
+            }
             _ => None,
         };
 
@@ -999,21 +1010,35 @@ impl Drive {
                     _ => DriveStatus::Unknown,
                 }
             }
-            None => {
-                // Fallback: try TUR
-                let tur = [SCSI_TEST_UNIT_READY, 0x00, 0x00, 0x00, 0x00, 0x00];
-                let mut empty = [0u8; 0];
-                match self.exec(&tur, crate::scsi::DataDirection::None, &mut empty, 5_000) {
-                    Ok(_) => DriveStatus::DiscPresent,
-                    Err(ref e)
-                        if e.scsi_sense()
-                            .is_some_and(|s| s.is_not_ready() || s.is_unit_attention()) =>
-                    {
-                        DriveStatus::NotReady
-                    }
-                    _ => DriveStatus::Unknown,
-                }
+            None => self.status_by_test_unit_ready(),
+        }
+    }
+
+    // `drive_status` without a media event: the sense of TEST UNIT READY tells.
+    fn status_by_test_unit_ready(&mut self) -> DriveStatus {
+        let tur = [SCSI_TEST_UNIT_READY, 0x00, 0x00, 0x00, 0x00, 0x00];
+        // A drive can report a reset and a new disc before it answers.
+        let mut attentions = 0;
+        loop {
+            let e = match self.exec(&tur, crate::scsi::DataDirection::None, &mut [], 5_000) {
+                Ok(_) => return DriveStatus::DiscPresent,
+                Err(e) => e,
+            };
+            let Some(sense) = e.scsi_sense() else {
+                return DriveStatus::Unknown;
+            };
+            if sense.is_unit_attention() && attentions < 4 {
+                attentions += 1;
+                continue;
             }
+            // SS-3 "2 3A 00 MEDIUM NOT PRESENT", and 3A 02 with the tray open.
+            return match (sense.is_not_ready(), sense.asc, sense.ascq) {
+                (true, 0x3A, 0x02) => DriveStatus::TrayOpen,
+                (true, 0x3A, _) => DriveStatus::NoDisc,
+                (true, _, _) => DriveStatus::NotReady,
+                _ if sense.is_unit_attention() => DriveStatus::NotReady,
+                _ => DriveStatus::Unknown,
+            };
         }
     }
 
