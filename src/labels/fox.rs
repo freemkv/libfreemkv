@@ -56,8 +56,8 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
         return None;
     }
 
-    // High confidence: the manifest is fully structured and every field
-    // extracted here has its meaning fixed by real discs.
+    // High confidence: every field read here has its meaning fixed by real discs. A stream's `dial`
+    // (regional dialect) is not read, so two tracks of one language can look alike.
     let mut result = ParseResult::high(labels);
     // Surface the feature playlist's authoring id (e.g. "00800") so title
     // selection can prefer the disc's own feature over a size-inflated decoy —
