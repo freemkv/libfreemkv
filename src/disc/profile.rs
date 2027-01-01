@@ -34,10 +34,10 @@ pub struct DiscProfile {
     /// this and [`Self::key_error`] disambiguate them.
     #[serde(default)]
     pub encrypted: bool,
-    /// Numeric code of the key-resolution failure, or `None` when keys resolved
-    /// (or the disc is unencrypted): the `aacs_error` code if present, else the
-    /// `css_error` code. Numeric per the project's no-English error convention
-    /// (see [`crate::error::Error::code`]).
+    /// Numeric code of the key-resolution failure, or `None` when keys resolved (or the disc
+    /// is unencrypted): [`Disc::protection_failure`]'s, the CSS code before the AACS one.
+    /// Numeric per the project's no-English error convention (see
+    /// [`crate::error::Error::code`]).
     #[serde(default)]
     pub key_error: Option<u32>,
 }
@@ -268,13 +268,7 @@ impl DiscProfile {
             main_title,
             titles,
             encrypted: disc.encrypted,
-            // AACS takes precedence over CSS: a disc is one format or the other,
-            // and `from_disc` mirrors the same aacs-then-css order callers use.
-            key_error: disc
-                .aacs_error
-                .as_ref()
-                .or(disc.css_error.as_ref())
-                .map(|e| u32::from(e.code())),
+            key_error: disc.protection_failure().map(|e| u32::from(e.code())),
         }
     }
 
