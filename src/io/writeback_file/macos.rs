@@ -38,6 +38,18 @@ pub(super) fn preallocate(file: &File, size_bytes: u64) -> bool {
         fst.fst_bytesalloc,
         rc != -1
     );
-    // Not released at close here (as before): the trim is Linux KEEP_SIZE only.
-    false
+    rc != -1 && crate::io::flush::is_local(file)
+}
+
+// Free blocks reserved past EOF. APFS keeps them on a truncate to the same length, so step
+// the length by one and back. A file with no excess is left alone.
+pub(super) fn release(file: &File) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    const SLACK: u64 = 1024 * 1024;
+    let m = file.metadata()?;
+    if m.blocks() * 512 <= m.len() + SLACK {
+        return Ok(());
+    }
+    file.set_len(m.len() + 1)?;
+    file.set_len(m.len()).or_else(|_| file.set_len(m.len()))
 }

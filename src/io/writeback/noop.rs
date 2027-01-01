@@ -18,6 +18,12 @@ impl WritebackPipeline {
     pub(crate) fn note_progress(&mut self, _pos: u64) {}
     pub(crate) fn handle_seek(&mut self, _new_pos: u64) {}
     pub(crate) fn finalize(&mut self) {}
+    pub(crate) fn finalize_with(&mut self, _halt: Option<&crate::halt::Halt>) {}
+    pub(crate) fn settle_late(&self, _halt: Option<&crate::halt::Halt>) {}
+    pub(crate) fn hurry(&mut self) {}
+    pub(crate) fn trims_cheaply(&self) -> bool {
+        true
+    }
     pub(crate) fn set_flush_progress(&mut self, _flush: crate::io::flush::FlushProgress) {}
     // No bounded writeback here: the §2.10 flusher always runs.
     pub(crate) fn needs_flusher(&self) -> bool {

@@ -101,6 +101,12 @@ impl Flusher {
         self.lock().error.map(Latched::error)
     }
 
+    /// Whether every byte handed over is durable.
+    pub(super) fn idle(&self) -> bool {
+        let st = self.lock();
+        st.requested <= st.flushed
+    }
+
     /// `written` bytes accepted so far: hand the worker a chunk once `C` has accumulated.
     pub(super) fn note_written(&self, written: u64) {
         let mut st = self.lock();

@@ -10,8 +10,11 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::os::unix::io::{AsRawFd, RawFd};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
+
+use crate::halt::Halt;
 
 const ADAPTIVE_WINDOW: usize = 16;
 use super::CHUNK_BYTES_MIN;
@@ -26,6 +29,10 @@ const SIZE_LOG_INTERVAL: u64 = 32;
 /// Beyond this we declare the pipeline degraded and stop calling
 /// WAIT_AFTER for the rest of its life.
 const WAIT_AFTER_TIMEOUT: Duration = Duration::from_secs(30);
+// Grow only while a doubled chunk's wait stays far below WAIT_AFTER_TIMEOUT.
+const GROW_P95_MAX_MS: u64 = WAIT_AFTER_TIMEOUT.as_millis() as u64 / 16;
+// After a good fsync, how long to wait for a timed-out WAIT_AFTER to report its errno.
+const LATE_WAIT: Duration = Duration::from_secs(1);
 
 pub(crate) struct WritebackPipeline {
     /// Aliases the wrapping `WritebackFile::file`. Only valid for the
@@ -59,14 +66,19 @@ pub(crate) struct WritebackPipeline {
     /// close.
     is_nfs: bool,
     /// Set when WAIT_AFTER exceeds [`WAIT_AFTER_TIMEOUT`]; behaves like NFS from then on.
-    /// Owning-thread access only.
-    degraded: AtomicBool,
+    degraded: bool,
     /// False for fds `sync_file_range` rejects (pipes, char devices such as
     /// `/dev/null`): those skip kickoff, WAIT_AFTER and DONTNEED entirely.
     waitable: bool,
     /// First writeback errno a `WAIT_AFTER` reported. Sticky: that call may
     /// consume the file's error state, so a later `fsync` can return 0.
     wb_errno: Option<i32>,
+    /// Errno of a `WAIT_AFTER` that returned after its caller gave up: it consumed the
+    /// file's error state, so no later `fsync` reports it.
+    late: Arc<AtomicI32>,
+    /// Hull `(lo, hi)` and byte count of ranges not yet waited (a seek's tail, a halted
+    /// wait); `finalize` waits.
+    unwaited: Option<(u64, u64, u64)>,
     /// The `WAIT_AFTER` syscall; a seam so tests can inject a writeback error.
     wait_op: WaitOp,
     /// T11's bound on one `WAIT_AFTER` ([`WAIT_AFTER_TIMEOUT`]); a seam for tests.
@@ -96,6 +108,8 @@ enum WaitOutcome {
     Done(u64),
     Failed(i32),
     TimedOut,
+    // The caller's Stop ended the wait: not a timeout, nothing is known.
+    Halted,
     // No WAIT_AFTER ran (worker lost): nothing durable, nothing to time.
     Skipped,
 }
@@ -135,9 +149,11 @@ impl WritebackPipeline {
             wait_after_window: VecDeque::with_capacity(ADAPTIVE_WINDOW),
             chunk_count: 0,
             is_nfs,
-            degraded: AtomicBool::new(false),
+            degraded: false,
             waitable,
             wb_errno: None,
+            late: Arc::default(),
+            unwaited: None,
             wait_op: sys_wait_after,
             wait_timeout: WAIT_AFTER_TIMEOUT,
             flush: crate::io::flush::FlushProgress::default(),
@@ -156,7 +172,33 @@ impl WritebackPipeline {
 
     /// The latched writeback error, if any `WAIT_AFTER` failed.
     pub(crate) fn error(&self) -> Option<std::io::Error> {
-        self.wb_errno.map(std::io::Error::from_raw_os_error)
+        let late = self.late.load(Ordering::Acquire);
+        self.wb_errno
+            .or((late != 0).then_some(late))
+            .map(std::io::Error::from_raw_os_error)
+    }
+
+    // Wait briefly for a leaked WAIT_AFTER: once an fsync returned, it returns too.
+    pub(crate) fn settle_late(&self, halt: Option<&Halt>) {
+        let end = Instant::now() + LATE_WAIT;
+        while Arc::strong_count(&self.late) > 1
+            && Instant::now() < end
+            && !halt.is_some_and(Halt::is_cancelled)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // `strong_count` is a relaxed load: order the finished worker's errno store.
+        std::sync::atomic::fence(Ordering::Acquire);
+    }
+
+    /// Whether a truncate cannot block: no leaked wait, and writeback still bounded here.
+    pub(crate) fn trims_cheaply(&self) -> bool {
+        !self.needs_flusher() && Arc::strong_count(&self.late) == 1
+    }
+
+    // A stopped owner is closing: a stalled drive costs about a second, then degrades.
+    pub(crate) fn hurry(&mut self) {
+        self.wait_timeout = self.wait_timeout.min(Duration::from_secs(1));
     }
 
     #[cfg(test)]
@@ -189,9 +231,29 @@ impl WritebackPipeline {
         self.wb_errno.get_or_insert(errno);
     }
 
-    fn wait_after(&self, off: u64, len: u64) -> WaitOutcome {
+    fn wait_after(&self, off: u64, len: u64, halt: Option<&Halt>) -> WaitOutcome {
+        let (op, late) = (self.wait_op, self.late.clone());
+        let op = move |fd: RawFd, off: u64, len: u64| {
+            let errno = op(fd, off, len);
+            if errno != 0 && is_writeback_errno(errno) {
+                let _ = late.compare_exchange(0, errno, Ordering::Release, Ordering::Relaxed);
+            }
+            errno
+        };
         let worker = self.clone_for_worker();
-        wait_after_with_timeout(worker, self.fd, off, len, self.wait_op, self.wait_timeout)
+        wait_after_with_timeout(halt, worker, self.fd, off, len, op, self.wait_timeout)
+    }
+
+    // A WAIT_AFTER timed out: skip waits from here on (NFS-style), with the smallest chunk,
+    // since pages now stay resident until close.
+    fn degrade(&mut self, off: u64, len: u64) {
+        self.degraded = true;
+        self.chunk_bytes = CHUNK_BYTES_MIN;
+        tracing::error!(
+            target: "mux",
+            "WritebackPipeline WAIT_AFTER timed out after {}s on chunk off={off} len={len}, marking writeback degraded (later chunks skip WAIT_AFTER + DONTNEED, chunk_bytes lowered to floor)",
+            self.wait_timeout.as_secs(),
+        );
     }
 
     /// True if we should bypass the WAIT_AFTER + DONTNEED finalisation
@@ -199,7 +261,7 @@ impl WritebackPipeline {
     /// pipeline has flipped to degraded after a WAIT_AFTER timeout.
     #[inline]
     fn skip_wait(&self) -> bool {
-        !self.waitable || self.is_nfs || self.degraded.load(Ordering::Relaxed)
+        !self.waitable || self.is_nfs || self.degraded
     }
 
     // Fresh per-call `File` clone for the WAIT_AFTER worker so the worker
@@ -239,7 +301,7 @@ impl WritebackPipeline {
                 // Normal local-storage branch with belt-and-braces timeout: if
                 // WAIT_AFTER hangs > WAIT_AFTER_TIMEOUT, mark degraded, log loudly,
                 // and fall through to the skip path on subsequent calls.
-                match self.wait_after(prev_off, prev_len) {
+                match self.wait_after(prev_off, prev_len, None) {
                     WaitOutcome::Done(ms) => {
                         wait_ms = ms;
                         self.flush.add_durable(prev_len);
@@ -257,24 +319,9 @@ impl WritebackPipeline {
                         self.record_wait(wait_ms);
                     }
                     WaitOutcome::Failed(errno) => self.latch_error(errno, prev_off, prev_len),
-                    WaitOutcome::Skipped => {}
-                    WaitOutcome::TimedOut => {
-                        // Timeout branch: switch to NFS-style skip for the rest of the
-                        // pipeline's life. Do NOT call DONTNEED — if WAIT_AFTER hasn't
-                        // returned, the pages aren't safely flushed.
-                        self.degraded.store(true, Ordering::Relaxed);
-                        // Skipping DONTNEED leaves pages resident until close (same
-                        // exposure as NFS), so shrink chunk_bytes to the floor rather
-                        // than whatever adaptive sizing had grown it to (up to 256 MiB).
-                        self.chunk_bytes = CHUNK_BYTES_MIN;
-                        tracing::error!(
-                            target: "mux",
-                            "WritebackPipeline WAIT_AFTER timed out after {}s on chunk off={} len={}, marking writeback degraded (subsequent chunks will skip WAIT_AFTER + DONTNEED, chunk_bytes lowered to floor)",
-                            WAIT_AFTER_TIMEOUT.as_secs(),
-                            prev_off,
-                            prev_len
-                        );
-                    }
+                    WaitOutcome::Skipped | WaitOutcome::Halted => {}
+                    // No DONTNEED: the pages are not known to be flushed.
+                    WaitOutcome::TimedOut => self.degrade(prev_off, prev_len),
                 }
             }
         }
@@ -296,12 +343,13 @@ impl WritebackPipeline {
                 self.chunk_bytes,
                 self.chunk_count,
                 self.is_nfs,
-                self.degraded.load(Ordering::Relaxed),
+                self.degraded,
             );
         }
     }
 
     fn kickoff(&self, chunk_off: u64, chunk_len: u64) {
+        // SAFETY: a plain syscall on a valid fd; no user memory is touched.
         let kickoff_rc = unsafe {
             libc::sync_file_range(
                 self.fd,
@@ -340,7 +388,8 @@ impl WritebackPipeline {
         let p95_idx = (ADAPTIVE_WINDOW * 95).div_ceil(100).min(ADAPTIVE_WINDOW) - 1;
         let p95 = sorted[p95_idx];
         let old = self.chunk_bytes;
-        let new = if p95 > ADAPTIVE_GROW_MS && self.chunk_bytes < CHUNK_BYTES_MAX {
+        let grow = (ADAPTIVE_GROW_MS + 1..=GROW_P95_MAX_MS).contains(&p95);
+        let new = if grow && self.chunk_bytes < CHUNK_BYTES_MAX {
             (self.chunk_bytes * 2).min(CHUNK_BYTES_MAX)
         } else if p95 < ADAPTIVE_SHRINK_MS && self.chunk_bytes > CHUNK_BYTES_MIN {
             (self.chunk_bytes / 2).max(CHUNK_BYTES_MIN)
@@ -358,22 +407,35 @@ impl WritebackPipeline {
         }
     }
 
-    /// Caller is about to seek away from the current write region. Kicks off
-    /// the tail and resets tracking; never waits (the MKV muxer patches thousands of
-    /// places when it finishes), so the pending chunk is waited at the next boundary or
-    /// `finalize`, and an un-waited range keeps its error for the final fsync.
+    /// Caller is about to seek away from the current write region. Kicks off the tail and
+    /// resets tracking; never waits (the MKV muxer patches thousands of places when it
+    /// finishes). The pending chunk is waited at the next boundary, the tail in `finalize`.
     pub(crate) fn handle_seek(&mut self, new_pos: u64) {
-        let tail_len = self.pos.saturating_sub(self.last_flush_pos);
-        if tail_len > 0 && self.waitable {
-            self.kickoff(self.last_flush_pos, tail_len);
+        let (lo, hi) = (self.last_flush_pos, self.pos);
+        if hi > lo && self.waitable {
+            self.kickoff(lo, hi - lo);
+            self.keep_unwaited(lo, hi, hi - lo);
         }
         self.last_flush_pos = new_pos;
         self.pos = new_pos;
     }
 
+    // Leave `bytes` within `[lo, hi)` for a later `finalize` to wait on.
+    fn keep_unwaited(&mut self, lo: u64, hi: u64, bytes: u64) {
+        self.unwaited = Some(match self.unwaited {
+            Some((a, b, n)) => (a.min(lo), b.max(hi), n + bytes),
+            None => (lo, hi, bytes),
+        });
+    }
+
     /// Drain any in-flight chunk. Idempotent. Call before `sync_all()`
     /// or when discarding the pipeline.
     pub(crate) fn finalize(&mut self) {
+        self.finalize_with(None);
+    }
+
+    /// [`finalize`](Self::finalize) whose waits a cancelled `halt` ends.
+    pub(crate) fn finalize_with(&mut self, halt: Option<&Halt>) {
         // The partial tail below a chunk boundary is waited on too, so a small
         // file or the last partial chunk still reports its writeback error.
         let tail_off = self.last_flush_pos;
@@ -383,18 +445,23 @@ impl WritebackPipeline {
         }
         self.last_flush_pos = self.last_flush_pos.max(self.pos);
         let tail = (tail_len > 0).then_some((tail_off, tail_len));
-        for (off, len) in [self.pending.take(), tail].into_iter().flatten() {
-            self.finalize_range(off, len);
+        let sought = self.unwaited.take();
+        let ranges = [self.pending.take(), tail]
+            .into_iter()
+            .flatten()
+            .map(|(off, len)| (off, len, len));
+        for (off, len, bytes) in ranges.chain(sought.map(|(lo, hi, n)| (lo, hi - lo, n))) {
+            self.finalize_range(off, len, bytes, halt);
         }
     }
 
-    fn finalize_range(&mut self, prev_off: u64, prev_len: u64) {
+    fn finalize_range(&mut self, prev_off: u64, prev_len: u64, bytes: u64, halt: Option<&Halt>) {
         tracing::debug!(
             target: "mux",
             "WritebackPipeline finalize chunk off={prev_off} len={prev_len} skip_wait={} is_nfs={} degraded={}",
             self.skip_wait(),
             self.is_nfs,
-            self.degraded.load(Ordering::Relaxed),
+            self.degraded,
         );
         if self.skip_wait() {
             // NFS / degraded: skip WAIT_AFTER + DONTNEED. close()
@@ -402,9 +469,9 @@ impl WritebackPipeline {
             // paths.
             return;
         }
-        match self.wait_after(prev_off, prev_len) {
+        match self.wait_after(prev_off, prev_len, halt) {
             WaitOutcome::Done(_ms) => {
-                self.flush.add_durable(prev_len);
+                self.flush.add_durable(bytes);
                 // SAFETY: a valid fd; an advisory call.
                 unsafe {
                     libc::posix_fadvise(
@@ -417,14 +484,8 @@ impl WritebackPipeline {
             }
             WaitOutcome::Failed(errno) => self.latch_error(errno, prev_off, prev_len),
             WaitOutcome::Skipped => {}
-            WaitOutcome::TimedOut => {
-                self.degraded.store(true, Ordering::Relaxed);
-                tracing::error!(
-                    target: "mux",
-                    "WritebackPipeline finalize WAIT_AFTER timed out after {}s on chunk off={prev_off} len={prev_len}, marking writeback degraded",
-                    WAIT_AFTER_TIMEOUT.as_secs(),
-                );
-            }
+            WaitOutcome::Halted => self.keep_unwaited(prev_off, prev_off + prev_len, bytes),
+            WaitOutcome::TimedOut => self.degrade(prev_off, prev_len),
         }
     }
 }
@@ -467,17 +528,18 @@ fn detect_nfs(fd: RawFd) -> bool {
 // Runs `op` (`sync_file_range(WAIT_AFTER)`) on a worker thread, waiting up to
 // WAIT_AFTER_TIMEOUT. On timeout the worker is leaked.
 fn wait_after_with_timeout(
+    halt: Option<&Halt>,
     worker_file: Option<File>,
     fallback_fd: RawFd,
     off: u64,
     len: u64,
-    op: WaitOp,
+    op: impl FnOnce(RawFd, u64, u64) -> i32 + Send + 'static,
     timeout: Duration,
 ) -> WaitOutcome {
     let started = Instant::now();
     // The owned clone keeps the file description alive until the worker drops it;
     // without one (try_clone failed) the raw fd carries the fd-reuse risk on timeout.
-    let result = crate::io::bounded::bounded_syscall(None, timeout, move || {
+    let result = crate::io::bounded::bounded_syscall(halt, timeout, move || {
         let fd = worker_file
             .as_ref()
             .map(|f| f.as_raw_fd())
@@ -487,8 +549,8 @@ fn wait_after_with_timeout(
     match result {
         Ok(0) => WaitOutcome::Done(started.elapsed().as_millis() as u64),
         Ok(errno) => WaitOutcome::Failed(errno),
-        Err(crate::io::bounded::BoundedError::Timeout)
-        | Err(crate::io::bounded::BoundedError::Halted) => WaitOutcome::TimedOut,
+        Err(crate::io::bounded::BoundedError::Timeout) => WaitOutcome::TimedOut,
+        Err(crate::io::bounded::BoundedError::Halted) => WaitOutcome::Halted,
         // Worker spawn failed or panicked before sending: no syscall ran, so
         // nothing was consumed. Benign, not a degrade trigger.
         Err(crate::io::bounded::BoundedError::WorkerLost) => WaitOutcome::Skipped,

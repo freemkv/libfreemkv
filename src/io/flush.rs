@@ -345,6 +345,17 @@ fn rc(r: libc::c_int) -> io::Result<()> {
     }
 }
 
+// A signal interrupts a flush; retry it, as `File::sync_all` does.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn retry(mut call: impl FnMut() -> libc::c_int) -> io::Result<()> {
+    loop {
+        match rc(call()) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            r => return r,
+        }
+    }
+}
+
 // The stall window of the storage a file is on.
 fn stall_for(network: bool) -> Duration {
     if network {
@@ -359,6 +370,9 @@ pub(crate) fn os_ops(file: &File) -> Arc<dyn FlushOps> {
     Arc::new(platform::OsFlushOps::for_file(file))
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) use platform::is_local;
+
 #[cfg(target_os = "linux")]
 mod platform {
     use super::*;
@@ -367,6 +381,7 @@ mod platform {
     pub(super) struct OsFlushOps {
         // Local storage that takes `sync_file_range`: flush in windows.
         ranged: bool,
+        regular: bool,
         // On NFS: the file's path, to find its mount in /proc/self/mountstats.
         nfs_path: Option<String>,
         network: bool,
@@ -384,6 +399,7 @@ mod platform {
                 .map(|p| p.to_string_lossy().into_owned());
             Self {
                 ranged: regular && !nfs,
+                regular,
                 nfs_path,
                 network: is_network_fd(fd),
             }
@@ -395,7 +411,7 @@ mod platform {
         // with the file … to the synchronized I/O completion state".
         fn chunk(&self, file: &File) -> io::Result<()> {
             // SAFETY: a valid fd for the call's duration.
-            rc(unsafe { libc::fdatasync(file.as_raw_fd()) })
+            retry(|| unsafe { libc::fdatasync(file.as_raw_fd()) })
         }
 
         // SS-13 sync_file_range(2): WAIT_BEFORE|WRITE|WAIT_AFTER "is a write-for-data-integrity
@@ -426,7 +442,12 @@ mod platform {
         // SS-12 XSH fsync(): "shall not return until the system has completed that action".
         fn finish(&self, file: &File) -> io::Result<()> {
             // SAFETY: a valid fd for the call's duration.
-            rc(unsafe { libc::fsync(file.as_raw_fd()) })
+            match retry(|| unsafe { libc::fsync(file.as_raw_fd()) }) {
+                // fsync(2) EINVAL: "fd is bound to a special file … which does not support
+                // synchronization" (the null device): there is nothing to flush.
+                Err(e) if !self.regular && e.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+                r => r,
+            }
         }
 
         fn sample(&self) -> Option<u64> {
@@ -450,14 +471,24 @@ mod platform {
         network: bool,
     }
 
+    // Whether the mount holding `file` is local; `None` if it cannot be asked.
+    fn local(file: &File) -> Option<bool> {
+        // SAFETY: an all-zero `statfs` is a valid value for the call to fill in.
+        let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid fd and a live out-buffer.
+        let known = unsafe { libc::fstatfs(file.as_raw_fd(), &mut fs) } == 0;
+        known.then(|| fs.f_flags & libc::MNT_LOCAL as u32 != 0)
+    }
+
+    // Whether `file` is known to be on a local mount.
+    pub(crate) fn is_local(file: &File) -> bool {
+        local(file) == Some(true)
+    }
+
     impl OsFlushOps {
         pub(super) fn for_file(file: &File) -> Self {
-            // SAFETY: an all-zero `statfs` is a valid value for the call to fill in.
-            let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
-            // SAFETY: a valid fd and a live out-buffer.
-            let known = unsafe { libc::fstatfs(file.as_raw_fd(), &mut fs) } == 0;
             Self {
-                network: known && fs.f_flags & libc::MNT_LOCAL as u32 == 0,
+                network: local(file) == Some(false),
             }
         }
     }
@@ -467,7 +498,7 @@ mod platform {
         // since the last one (§2.10 macOS row).
         fn chunk(&self, file: &File) -> io::Result<()> {
             // SAFETY: a valid fd for the call's duration.
-            rc(unsafe { libc::fsync(file.as_raw_fd()) })
+            retry(|| unsafe { libc::fsync(file.as_raw_fd()) })
         }
 
         fn range(&self, _file: &File, _off: u64, _len: u64) -> Option<io::Result<()>> {
@@ -475,12 +506,15 @@ mod platform {
         }
 
         // SS-14 fcntl(2) F_FULLFSYNC: "Does the same thing as fsync(2) then asks the drive to
-        // flush all buffered data"; only some filesystems implement it, so ENOTSUP → fsync.
+        // flush all buffered data"; only some filesystems implement it, so ENOTSUP or ENODEV
+        // → fsync.
         fn finish(&self, file: &File) -> io::Result<()> {
             let fd = file.as_raw_fd();
             // SAFETY: a valid fd for the calls' duration.
-            match rc(unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) }) {
-                Err(e) if e.raw_os_error() == Some(libc::ENOTSUP) => rc(unsafe { libc::fsync(fd) }),
+            match retry(|| unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) }) {
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::ENODEV)) => {
+                    retry(|| unsafe { libc::fsync(fd) })
+                }
                 r => r,
             }
         }

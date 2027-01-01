@@ -30,3 +30,8 @@ pub(super) fn preallocate(file: &File, size_bytes: u64) -> bool {
     );
     rc == 0 && detect_fd(file.as_raw_fd()) == FsType::Local
 }
+
+// Free the blocks reserved past EOF: a truncate to the same length does it.
+pub(super) fn release(file: &File) -> std::io::Result<()> {
+    file.set_len(file.metadata()?.len())
+}

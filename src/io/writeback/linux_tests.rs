@@ -16,7 +16,7 @@ fn lost_wait_worker_is_skipped_not_done() {
     fn panicking(_: RawFd, _: u64, _: u64) -> i32 {
         panic!("intentional test panic");
     }
-    let out = wait_after_with_timeout(None, -1, 0, 1, panicking, Duration::from_secs(2));
+    let out = wait_after_with_timeout(None, None, -1, 0, 1, panicking, Duration::from_secs(2));
     assert!(matches!(out, WaitOutcome::Skipped));
 }
 
@@ -24,15 +24,15 @@ fn lost_wait_worker_is_skipped_not_done() {
 fn new_pipeline_starts_active() {
     let (_f, p) = local_pipeline(32 * 1024 * 1024);
     assert!(!p.is_nfs, "local tempfile must not classify as NFS");
-    assert!(!p.degraded.load(Ordering::Relaxed));
+    assert!(!p.degraded);
     assert!(!p.skip_wait(), "fresh local pipeline must not skip wait");
 }
 
 #[test]
 fn degraded_flag_short_circuits_wait() {
-    let (_f, p) = local_pipeline(32 * 1024 * 1024);
+    let (_f, mut p) = local_pipeline(32 * 1024 * 1024);
     assert!(!p.skip_wait());
-    p.degraded.store(true, Ordering::Relaxed);
+    p.degraded = true;
     assert!(
         p.skip_wait(),
         "degraded flag must force the wait+dontneed bypass"

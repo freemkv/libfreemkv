@@ -13,3 +13,8 @@ pub(super) fn preallocate(_file: &File, size_bytes: u64) -> bool {
     );
     false
 }
+
+// Nothing is reserved here, so there is nothing to release.
+pub(super) fn release(_file: &File) -> std::io::Result<()> {
+    Ok(())
+}

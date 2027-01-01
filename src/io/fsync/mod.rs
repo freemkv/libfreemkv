@@ -10,6 +10,8 @@
 use std::io;
 use std::path::Path;
 
+use crate::io::flush::FlushOps;
+
 #[cfg(not(windows))]
 mod posix;
 #[cfg(windows)]
@@ -46,7 +48,8 @@ pub fn file_durable(path: &Path) -> io::Result<()> {
         .read(true)
         .write(true)
         .open(path)?;
-    f.sync_all()
+    // Falls back where the volume has no full flush (macOS `F_FULLFSYNC`).
+    crate::io::flush::os_ops(&f).finish(&f)
 }
 
 #[cfg(test)]

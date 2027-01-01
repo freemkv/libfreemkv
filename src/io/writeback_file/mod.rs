@@ -51,6 +51,8 @@ fn writeback_chunk_bytes() -> u64 {
         .unwrap_or(WRITEBACK_CHUNK_BYTES_DEFAULT)
 }
 
+/// A `File` for large sequential writes: it starts writeback as it goes, so dirty pages stay
+/// bounded and [`sync_all`](Self::sync_all) is short. Implements `Write` and `Seek`.
 pub struct WritebackFile {
     file: File,
     pipeline: WritebackPipeline,
@@ -100,8 +102,9 @@ impl WritebackFile {
         let mut pipeline = WritebackPipeline::new(&file, pos, writeback_chunk_bytes());
         let flush = FlushProgress::default();
         pipeline.set_flush_progress(flush.clone());
-        flush.note_total(pos);
-        let flushable = file.metadata().is_ok_and(|m| m.is_file());
+        let meta = file.metadata();
+        flush.note_total(pos.max(meta.as_ref().map_or(0, |m| m.len())));
+        let flushable = meta.is_ok_and(|m| m.is_file());
         Ok(Self {
             file,
             pipeline,
@@ -128,7 +131,7 @@ impl WritebackFile {
     }
 
     /// Share `flush`'s counters (§2.10 item 3): give it the pipeline consumer's
-    /// [`Progress`](crate::halt::Liveness) so a flushing `close()` counts as progress.
+    /// [`Liveness`](crate::halt::Liveness) so a flushing `close()` counts as progress.
     /// Call before the first write.
     pub fn set_flush_progress(&mut self, flush: FlushProgress) {
         flush.note_total(self.flush.bytes_total());
@@ -231,21 +234,25 @@ impl WritebackFile {
         Ok(w)
     }
 
-    // Release the KEEP_SIZE reservation past EOF (a same-length truncate); `hinted` is set
-    // only on a detected local FS. Skipped once degraded or failed: the setattr could then be
-    // a halt-blind full flush. A failure only warns.
+    // Release the reservation past EOF; `hinted` is set only on a detected local FS. Skipped
+    // once degraded, failed or mid-flush: the setattr could then be a halt-blind wait. A
+    // failure only warns.
     fn release_reservation(&mut self) {
-        let clean = self.flusher.is_none() && self.check_writeback().is_ok();
-        if !std::mem::take(&mut self.hinted) || self.pipeline.needs_flusher() || !clean {
+        let quiet = self.flusher.as_ref().is_none_or(Flusher::idle);
+        let clean = quiet && self.pipeline.trims_cheaply() && self.check_writeback().is_ok();
+        if !std::mem::take(&mut self.hinted) || !clean {
             return;
         }
-        if let Err(e) = self
-            .file
-            .metadata()
-            .and_then(|m| self.file.set_len(m.len()))
-        {
+        if let Err(e) = platform::release(&self.file) {
             tracing::warn!(target: "mux", error = %e, "WritebackFile size-hint reservation kept");
         }
+    }
+
+    /// Set the file's length; call before [`sync_all`](Self::sync_all), which makes it durable.
+    pub(crate) fn set_len(&mut self, len: u64) -> io::Result<()> {
+        self.file.set_len(len)?;
+        self.flush.note_total(len);
+        Ok(())
     }
 
     /// Open an existing file at `path` for writing (no truncation) and
@@ -273,22 +280,14 @@ impl WritebackFile {
                 self.seek_bytes
             );
         }
-        self.pipeline.finalize();
-        let synced = self.drain(self.halt.clone().as_ref()).and_then(|()| {
-            let timing = DurableTiming {
-                stall: self.timing.stall,
-                sample_every: self.timing.sample_every,
-                ..DurableTiming::default()
-            };
-            let flush = &self.flush;
-            super::flush::durable_sync_file_with(
-                &self.file,
-                self.halt.as_ref(),
-                |done, _| flush.durable_at_least(done),
-                self.ops.clone(),
-                timing,
-            )
-        });
+        let halt = self.halt.clone();
+        self.pipeline.finalize_with(halt.as_ref());
+        let synced = self
+            .drain(halt.as_ref())
+            .and_then(|()| self.sync_durable(halt.as_ref()));
+        if synced.is_ok() {
+            self.pipeline.settle_late(halt.as_ref());
+        }
         // A latched writeback error outranks fsync's verdict: the failed
         // WAIT_AFTER consumed it, so fsync can return 0 over lost data.
         match self.pipeline.error() {
@@ -300,6 +299,23 @@ impl WritebackFile {
                 synced
             }
         }
+    }
+
+    // The whole-file durable flush, stall-bounded.
+    fn sync_durable(&self, halt: Option<&Halt>) -> io::Result<()> {
+        let timing = DurableTiming {
+            stall: self.timing.stall,
+            sample_every: self.timing.sample_every,
+            ..DurableTiming::default()
+        };
+        let flush = &self.flush;
+        super::flush::durable_sync_file_with(
+            &self.file,
+            halt,
+            |done, _| flush.durable_at_least(done),
+            self.ops.clone(),
+            timing,
+        )
     }
 
     // Everything written handed to the flusher and made durable, if one runs. After a Stop
@@ -343,7 +359,21 @@ impl Write for WritebackFile {
     fn flush(&mut self) -> io::Result<()> {
         self.file.flush()?;
         self.pipeline.finalize();
-        let drained = self.drain(None);
+        let unwatched = self.flusher.is_none() && self.flushable && self.written > 0;
+        // No flusher and no wait left (one just timed out): only a full flush gives a verdict.
+        let drained = match unwatched && self.pipeline.needs_flusher() {
+            // No thread for the flush: no verdict, as before; not a failed write.
+            true => self
+                .sync_durable(None)
+                .or_else(|e| match crate::error::error_code(&e) {
+                    Some(crate::error::E_SYNC_WORKER_LOST) => Ok(()),
+                    _ => Err(e),
+                }),
+            false => self.drain(None),
+        };
+        if drained.is_ok() {
+            self.pipeline.settle_late(None);
+        }
         self.check_writeback().and(drained)
     }
 }
@@ -381,6 +411,10 @@ impl Drop for WritebackFile {
         // Run the pipeline's tail finalize (WAIT_AFTER + DONTNEED); otherwise a drop
         // without `sync_all` leaves the trailing chunk in cache. No `self.file.sync_all()`
         // here — `Drop`-triggered fsync would swallow errors; `finalize` is idempotent.
+        // A Stop: wait briefly, so a stalled drive still degrades and skips the release.
+        if self.halt.as_ref().is_some_and(Halt::is_cancelled) {
+            self.pipeline.hurry();
+        }
         self.pipeline.finalize();
         if let Some(e) = self.pipeline.error() {
             tracing::error!(target: "mux", error = %e, "WritebackFile dropped with a writeback error");
