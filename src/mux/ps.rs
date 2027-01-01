@@ -702,7 +702,7 @@ impl PsDemuxer {
         self.pending_scan = None;
         let malformed = self.malformed.load(Ordering::Relaxed);
         if malformed > 0 {
-            tracing::warn!(target: "mux", packets = malformed, "ps: malformed PES packets were dropped");
+            tracing::warn!(target: "mux", packets = malformed, "ps: PES packets were lost or cut short by damage");
         }
         packets
     }
@@ -801,6 +801,9 @@ impl PsDemuxer {
                     if sc + 6 + len > buf.len() {
                         break;
                     }
+                    if holds_pack(&buf[sc + 6..sc + 6 + len]) {
+                        self.note_hidden(code, 6 + len);
+                    }
                     if self.psm.is_none() {
                         self.psm = Some(buf[sc..sc + 6 + len].to_vec());
                     }
@@ -815,6 +818,9 @@ impl PsDemuxer {
                     let total = 6 + header_len;
                     if sc + total > buf.len() {
                         break;
+                    }
+                    if packet_follows(&buf[sc + 6..sc + total], 0) {
+                        self.note_hidden(code, total);
                     }
                     pos = sc + total;
                 }
@@ -896,6 +902,8 @@ impl PsDemuxer {
                             tracing::warn!(target: "mux", stream_id = id, "ps: malformed PES packet dropped; counted until EOF");
                         }
                         self.malformed.fetch_add(1, Ordering::Relaxed);
+                    } else if buf.get(sc + 6..end).is_some_and(holds_pack) {
+                        self.note_hidden(id, end - sc);
                     }
                     pos = end;
                 }
@@ -907,6 +915,14 @@ impl PsDemuxer {
         }
 
         pos
+    }
+
+    // A header with a damaged length took the packets behind it with it: one loss.
+    fn note_hidden(&mut self, id: u8, bytes: usize) {
+        if !std::mem::replace(&mut self.malformed_warned, true) {
+            tracing::warn!(target: "mux", stream_id = id, bytes, "ps: a header with a damaged length hid the packets after it; counted until EOF");
+        }
+        self.malformed.fetch_add(1, Ordering::Relaxed);
     }
 
     // `pos` bytes of the logical buffer were consumed and `buffer` now holds the rest.
@@ -991,6 +1007,26 @@ fn packet_follows(buf: &[u8], from: usize) -> bool {
     let mut pos = from;
     while let Some(sc) = find_start_code(buf, pos) {
         if buf.get(sc + 3).is_some_and(|&id| is_lost_packet(id)) {
+            return true;
+        }
+        pos = sc + 3;
+    }
+    false
+}
+
+// Whether `body`, the inside of one packet, holds a pack header with a start code right behind
+// it: the packet's length was damaged and it swallowed what follows.
+fn holds_pack(body: &[u8]) -> bool {
+    let mut pos = 0;
+    while let Some(sc) = find_start_code(body, pos) {
+        let len = match (body.get(sc + 3), body.get(sc + 4)) {
+            (Some(&PACK_HEADER_ID), Some(m)) if m >> 6 == 0b01 => {
+                body.get(sc + 13).map(|b| 14 + usize::from(b & 0x07))
+            }
+            (Some(&PACK_HEADER_ID), Some(m)) if m >> 4 == 0b0010 => Some(12),
+            _ => None,
+        };
+        if len.is_some_and(|n| body[sc..].get(n..n + 3) == Some(&[0, 0, 1][..])) {
             return true;
         }
         pos = sc + 3;
