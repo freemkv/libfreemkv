@@ -16,13 +16,13 @@ resolve-title status = KeySetStatus { proven: 2, declared: Some(2), keyed: 2, cl
 title-read = 73728 bytes sha256:5097bdccd3a8ecd9c3cda375a2153ba6
 title-read blanked = 3
 iso-mkv outcome = completed=true opened=true bytes=34310 errors=8 lost=18432 streams=3 undelivered=[]
-iso-mkv out o.mkv = 39926 bytes sha256:22df03da109499285eee83810aae1a60
+iso-mkv out o.mkv = 36813 bytes sha256:3c2e4a4c96858bb67c77b015c0b2062a
 iso-m2ts outcome = completed=true opened=true bytes=34310 errors=8 lost=18432 streams=3 undelivered=[]
-iso-m2ts out o.m2ts = 52992 bytes sha256:eab70dc59a7d7bda01b3368baf5c8cc0
+iso-m2ts out o.m2ts = 49536 bytes sha256:37bf64d871279aa9abfa8d4a6f8d0485
 iso-null outcome = completed=true opened=true bytes=34310 errors=8 lost=18432 streams=3 undelivered=[]
 iso-mkv-raw refused = E6008
 iso-mkv-selection outcome = completed=true opened=true bytes=26118 errors=8 lost=18432 streams=2 undelivered=[]
-iso-mkv-selection out o.mkv = 30979 bytes sha256:0df081280931bff17308d54ccb3d6593
+iso-mkv-selection out o.mkv = 27866 bytes sha256:c03fdb30420b05b07b314f624ba77036
 live-mkv outcome = completed=true opened=true bytes=34310 errors=8 lost=18432 streams=3 undelivered=[]
-live-mkv out o.mkv = 39926 bytes sha256:22df03da109499285eee83810aae1a60
+live-mkv out o.mkv = 36813 bytes sha256:3c2e4a4c96858bb67c77b015c0b2062a
 live-mkv-raw refused = E6008

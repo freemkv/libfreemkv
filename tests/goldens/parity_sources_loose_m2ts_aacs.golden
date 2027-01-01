@@ -17,5 +17,5 @@ aacs-truncated frames = 133
 aacs-truncated frame-digest = 53612 bytes sha256:efce90984f5d5261013c0993a90240df
 aacs-truncated blanked = 1
 aacs-damaged-unit frames = 122
-aacs-damaged-unit frame-digest = 46278 bytes sha256:cda35d2f16131e47155e99bf0ab12863
+aacs-damaged-unit frame-digest = 46278 bytes sha256:0ddc5d84c135cbc355e35ca082a7cb67
 aacs-damaged-unit blanked = 9

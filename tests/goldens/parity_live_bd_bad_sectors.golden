@@ -1,4 +1,4 @@
 strict refused = E6000
-strict out o.mkv = 489 bytes sha256:8628b7bc94f1815e2948a4ce9f32c10f
+strict out o.mkv = 510 bytes sha256:27f49922855d7d43c7faa2d4df2f0711
 skip outcome = completed=true opened=true bytes=17910 errors=7 lost=6144 streams=3 undelivered=[]
-skip out o.mkv = 19705 bytes sha256:24dd65cea61f562c300842463f0573cb
+skip out o.mkv = 19726 bytes sha256:e589c1df1b94c4e47d8ce017181f1176

@@ -1,17 +1,17 @@
 mkv outcome = completed=true opened=true bytes=54504 errors=0 lost=0 streams=3 undelivered=[]
-mkv out o.mkv = 58232 bytes sha256:3ecaad4d434db40c84c64d45a852fd93
+mkv out o.mkv = 58253 bytes sha256:dab383527153ad3237fe4b0f94aa5f16
 mkv-src streams = v:Mpeg2:0x1011,a:Ac3:0x1100,a:Ac3:0x1101
 mkv-src frames = 144
 mkv-src frame-digest = 56952 bytes sha256:31b7c2bd3b6567b7ae3e221c83700597
 mkv-src errors = 0 lost=0
 mkv outcome = completed=true opened=true bytes=54504 errors=0 lost=0 streams=3 undelivered=[]
-mkv out o.mkv = 58240 bytes sha256:3bbee133204833c8d972adb1724f678c
+mkv out o.mkv = 58261 bytes sha256:410188dae531fd9dd8424ad7da51244f
 mpg-src streams = v:Mpeg2:0xe0,a:Ac3:0xbd80,a:Ac3:0xbd81
 mpg-src frames = 144
 mpg-src frame-digest = 56952 bytes sha256:f0fec739fcfd4189d7be047dde0e4fb5
 mpg-src errors = 0 lost=0
 mkv outcome = completed=true opened=true bytes=54504 errors=0 lost=0 streams=3 undelivered=[]
-mkv out o.mkv = 58232 bytes sha256:2e31fb422222f15a25f29252807c147b
+mkv out o.mkv = 58253 bytes sha256:6314fc0e51c4cc3fdabd43627608f57f
 m2ts-src streams = v:Mpeg2:0x1011,a:Ac3:0x1100,a:Ac3:0x1101
 m2ts-src frames = 144
 m2ts-src frame-digest = 56952 bytes sha256:885d82d30957a6d1bb04f301c4b3e1f4
