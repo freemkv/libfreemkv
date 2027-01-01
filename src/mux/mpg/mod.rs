@@ -32,11 +32,14 @@ use std::io::{self, Write};
 const ORIGIN_TICKS: i64 = 135_000;
 /// Design §2.3: "The sink queues ≥ 1 s of IR before its first pack".
 const WINDOW_TICKS: i64 = 90_000;
-/// The start-up hold cap (design §2.3 "1 s of IR timeline or 64 MiB").
+/// The start-up hold cap in time (design §2.3 "1 s of IR timeline or 64 MiB").
 const HOLD_CAP_TICKS: i64 = 90_000;
-/// 10 s: a time this far from every other is judged alone.
-const FAR_TICKS: i64 = 900_000;
+/// The same cap in bytes.
 const HOLD_CAP_BYTES: usize = 64 * 1024 * 1024;
+/// 10 s: times this far from every other are judged alone.
+const FAR_TICKS: i64 = 900_000;
+/// Most units one damaged PES time is taken to cover.
+const MAX_RUN: usize = 16;
 /// Arrival-domain bias: ticks are held as `tick − first tick + BIAS`, positive for any
 /// source that starts within ~13 h of its first frame, so the deriver never clamps.
 const BIAS: i64 = 1 << 32;
@@ -59,7 +62,7 @@ pub(crate) struct MpgCounters {
     pub pstd: PstdCounters,
     /// A track first seen after the origin window with a lower timestamp: saturated to 0.
     pub origin_saturated: u64,
-    /// A sound unit far before all others: dropped, as its time is damaged.
+    /// Sound units far before all others: dropped, as their time is damaged.
     pub origin_dropped: u64,
 }
 
@@ -111,11 +114,9 @@ pub struct MpgSink<W: Write + Send> {
     pending_video: VecDeque<(i64, usize, Vec<u8>)>,
     window: Vec<(usize, RelAu)>,
     window_bytes: usize,
-    span: Option<(i64, i64)>,
-    /// The highest time but one.
-    second_hi: Option<i64>,
-    /// The lowest time but one.
-    second_lo: Option<i64>,
+    /// The `MAX_RUN + 1` lowest and highest times so far, outermost first, with their output.
+    low: Vec<(i64, usize)>,
+    high: Vec<(i64, usize)>,
     origin_dropped: u64,
     offset: Option<i64>,
     lpcm: Vec<LpcmState>,
@@ -135,6 +136,24 @@ pub struct MpgSink<W: Write + Send> {
 // for MS-15/MS-19. 0 when the AU has none.
 fn picture_start(data: &[u8]) -> usize {
     data.windows(4).position(|w| w == [0, 0, 1, 0]).unwrap_or(0)
+}
+
+// Keep `at` among the outermost times `ends`.
+fn note_time(ends: &mut Vec<(i64, usize)>, at: (i64, usize), before: fn(i64, i64) -> bool) {
+    let i = (ends.iter().position(|e| before(at.0, e.0))).unwrap_or(ends.len());
+    ends.insert(i, at);
+    ends.truncate(MAX_RUN + 1);
+}
+
+// How many of the outermost times `ends` are one output's run under 1 s long and over FAR_TICKS
+// from all others: the units one damaged PES time stamps.
+fn outlier_run(ends: &[(i64, usize)]) -> Option<usize> {
+    let gap = |w: &[(i64, usize)]| (w[1].0 - w[0].0).abs() > FAR_TICKS;
+    let n = ends.windows(2).position(gap)? + 1;
+    let (first, out) = ends[0];
+    (ends[..n].iter())
+        .all(|e| e.1 == out && (e.0 - first).abs() < WINDOW_TICKS)
+        .then_some(n)
 }
 
 // `vbv_buffer_size` (with its sequence-extension high bits) in bytes: 13818-2 counts it in
@@ -330,9 +349,8 @@ impl<W: Write + Send> MpgSink<W> {
             pending_video: VecDeque::new(),
             window: Vec::new(),
             window_bytes: 0,
-            span: None,
-            second_hi: None,
-            second_lo: None,
+            low: Vec::new(),
+            high: Vec::new(),
             origin_dropped: 0,
             offset: None,
             writer: Some(writer),
@@ -487,52 +505,43 @@ impl<W: Write + Send> MpgSink<W> {
         Ok(())
     }
 
-    // The newest time held, without one frame far ahead of all others.
+    // The newest time held, without a run of one output's frames far ahead of all others.
     fn newest(&self) -> Option<i64> {
-        let (_, hi) = self.span?;
-        Some(self.second_hi.filter(|s| hi - s > FAR_TICKS).unwrap_or(hi))
+        let n = outlier_run(&self.high).unwrap_or(0);
+        self.high.get(n).map(|h| h.0)
     }
 
-    // The one sound unit over FAR_TICKS before every other held.
-    fn lone_start(&self) -> Option<usize> {
-        let mut times: Vec<(i64, usize)> = (self.window.iter().enumerate())
-            .map(|(i, (_, a))| (a.dts.unwrap_or(a.pts).min(a.pts), i))
-            .collect();
-        times.sort_unstable();
-        let [(low, at), (next, _), ..] = times[..] else {
-            return None;
-        };
-        let track = self.outs[self.window[at].0].track;
+    // Leave out the sound units of `out` up to the damaged time `last`. Only a track that goes on
+    // with the others proves its first times wrong.
+    fn drop_early_run(&mut self, out: usize, last: i64) {
+        let track = self.outs[out].track;
         let sound = matches!(self.title.streams.get(track), Some(DiscStream::Audio(_)));
-        (sound && next - low > FAR_TICKS).then_some(at)
+        if !sound || !self.window.iter().any(|(o, a)| *o == out && a.pts > last) {
+            return;
+        }
+        let held = self.window.len();
+        self.window.retain(|(o, a)| *o != out || a.pts > last);
+        self.origin_dropped += (held - self.window.len()) as u64;
     }
 
     fn maybe_set_origin(&mut self, eof: bool) -> io::Result<()> {
         if self.offset.is_some() {
             return Ok(());
         }
-        let spanned = (self.span.zip(self.newest()))
-            .is_some_and(|((lo, _), newest)| newest - lo >= WINDOW_TICKS);
+        let spanned = (self.low.first().zip(self.newest()))
+            .is_some_and(|(lo, newest)| newest - lo.0 >= WINDOW_TICKS);
         // Past the byte cap the origin is set from what is held, however short the span.
         let over_cap = self.window_bytes > HOLD_CAP_BYTES;
         if !eof && !over_cap && (!spanned || self.deriver.pending()) {
             return Ok(());
         }
-        let next = (self.span.zip(self.second_lo))
-            .and_then(|((lo, _), next)| (next - lo > FAR_TICKS).then_some(next));
-        if let Some(next) = next {
-            let rest = self.newest().map_or(0, |n| n - next);
+        if let Some(n) = outlier_run(&self.low) {
+            let ((last, out), (next, _)) = (self.low[n - 1], self.low[n]);
+            let rest = self.newest().map_or(0, |h| h - next);
             if !eof && !over_cap && rest < WINDOW_TICKS {
                 return Ok(());
             }
-            // Only a track that goes on with the others proves its first time wrong.
-            if let Some(at) = self.lone_start() {
-                let out = self.window[at].0;
-                if self.window.iter().filter(|(o, _)| *o == out).count() > 1 {
-                    self.window.remove(at);
-                    self.origin_dropped += 1;
-                }
-            }
+            self.drop_early_run(out, last);
         }
         // Design §2.3 (MPG3-8): the lowest first DTS/PTS over ALL tracks maps to 1.5 s.
         let Some(lowest) = self
@@ -794,16 +803,8 @@ impl<W: Write + Send> MpgSink<W> {
             return Ok(());
         }
         let rel = self.rel(pts_ns);
-        if let Some((lo, hi)) = self.span {
-            let below = hi.min(rel);
-            self.second_hi = Some(self.second_hi.map_or(below, |s| s.max(below)));
-            let above = lo.max(rel);
-            self.second_lo = Some(self.second_lo.map_or(above, |s| s.min(above)));
-        }
-        self.span = Some(
-            self.span
-                .map_or((rel, rel), |(lo, hi)| (lo.min(rel), hi.max(rel))),
-        );
+        note_time(&mut self.low, (rel, out), |a, b| a < b);
+        note_time(&mut self.high, (rel, out), |a, b| a > b);
         self.frames += 1;
         if is_video {
             self.armed = true;
