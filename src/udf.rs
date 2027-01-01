@@ -424,7 +424,7 @@ impl UdfFs {
             // would slide every later extent's bytes down by this hole's length.
             if !ext.recorded {
                 for _ in 0..sector_count {
-                    if data.len() >= limit {
+                    if data.len() >= want {
                         break 'extents;
                     }
                     data.extend_from_slice(&[0u8; SECTOR_BYTES]);
@@ -440,7 +440,7 @@ impl UdfFs {
                     sense: None,
                 })?;
             for i in 0..sector_count {
-                if data.len() >= limit {
+                if data.len() >= want {
                     break 'extents;
                 }
                 let abs = abs_start.checked_add(i).ok_or(Error::DiscRead {
