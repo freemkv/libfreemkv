@@ -318,7 +318,8 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
                 Err(crate::error::Error::UdfNotFilesystem) => return Ok(self),
                 Err(e) => return Err(e),
             };
-            let titles = crate::css::disc::DiscKeys::new(&fs, &mut self.inner, halt)?;
+            let mut titles = crate::css::disc::DiscKeys::new(&fs, &mut self.inner, halt)?;
+            titles.end_at(disc.capacity_sectors);
             let content = titles.content_ranges();
             if !content.is_empty() {
                 self.content_ranges = Some(Arc::from(content));
@@ -522,6 +523,10 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
                 crate::css::crack_rest(&mut *inner, rest, batch, halt).map(|(key, _)| key)
             };
             css.decrypt_scanning(lba, &mut buf[..n], &mut self.keys, &mut scan)?;
+            let sealed = css.take_unopened();
+            if sealed > 0 {
+                self.count_blanked(lba, sealed);
+            }
             return Ok(n);
         }
 
@@ -808,7 +813,8 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
                 .position(|c| crate::css::scrambled_at(c).is_some())
         {
             use crate::css::verify::Verdict;
-            let raw = crate::css::verify::raw_verdict_each(buf);
+            let marks = crate::css::verify::Marks::of(buf);
+            let raw = marks.verdict();
             let Some((extents, batch, halt)) = self.css_rest.clone() else {
                 // A loose file: clear packs with stray bits pass, anything else is refused.
                 if raw == Verdict::Pass {
@@ -816,7 +822,11 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
                 }
                 return Err(crate::error::Error::CssKeyMissing);
             };
-            let mut key = crate::css::crack_buffer(buf).flatten();
+            let mut key = if marks.proven_plain() {
+                None
+            } else {
+                crate::css::crack_buffer(buf).flatten()
+            };
             let rest = crate::css::extents_from(&extents, lba.saturating_add(i as u32));
             let left: u64 = rest.iter().map(|e| u64::from(e.sector_count)).sum();
             if key.is_none()
@@ -825,9 +835,10 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
             {
                 let (found, looked) =
                     crate::css::crack_rest(&mut self.inner, &rest, batch, Some(&halt))?;
-                key = found;
-                // A scan that damage cut short is repeated only past the sectors it tried.
-                self.css_scan_below = match looked {
+                key = found.filter(|k| crate::css::verify::fits(k, buf));
+                // A scan that damage cut short, or whose key does not fit here, is repeated only
+                // past the sectors it may have tried.
+                self.css_scan_below = match looked && found.is_none() {
                     true => 0,
                     false => left.saturating_sub(u64::from(crate::css::MAX_TRIES)),
                 };
