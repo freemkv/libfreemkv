@@ -157,10 +157,7 @@ fn sample_evo(
                     clear = true;
                     break;
                 }
-                SampleHeld::Blank => {
-                    blank = true;
-                    break;
-                }
+                SampleHeld::Blank => blank = true,
                 SampleHeld::Unread | SampleHeld::Unlocated => {}
             }
         }
@@ -191,14 +188,14 @@ fn unlisted_packs(
         if owned.len() >= MAX_HDDVD_EXTENTS {
             break;
         }
-        let extents = match udf_fs.extents_abs_at(reader, evo.meta_lba) {
+        // An EVO that cannot be located owns nothing: its packs are looked for too.
+        let extents = match udf_fs.entry_extents(reader, evo, &evo.name) {
             Ok(extents) => extents,
             Err(e) if fatal_read_of(reader, &e) => return Err(e),
             Err(_) => continue,
         };
         let room = MAX_HDDVD_EXTENTS - owned.len();
-        let recorded = extents.iter().filter(|e| e.recorded).take(room);
-        owned.extend(recorded.map(|e| (e.lba, e.len.div_ceil(2048))));
+        owned.extend(extents.into_iter().take(room));
     }
     let keyed: Vec<(u32, u32)> = crate::whole_disc::merge_ranges(owned)
         .into_iter()
