@@ -105,6 +105,12 @@ impl Marks {
         self.plain >= MIN_PASSES && self.verdict() == Verdict::Pass
     }
 
+    /// Proof of scrambling: at least [`MIN_PASSES`] packs fail a structure check and as good as
+    /// none reads as plain.
+    pub(crate) fn proven_cipher(&self) -> bool {
+        self.cipher >= MIN_PASSES && self.plain.saturating_mul(1000) <= self.cipher + self.unjudged
+    }
+
     /// Evidence of scrambling: a pack is ciphertext, or [`MIN_PASSES`] are marked that nothing
     /// judges. Ciphertext reads as plain about once in 10,000 packs, so a rare one clears nothing.
     pub(crate) fn scrambled(&self) -> bool {

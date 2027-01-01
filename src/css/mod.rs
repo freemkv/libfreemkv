@@ -182,6 +182,8 @@ pub(crate) struct Search {
     pub(crate) looked: bool,
     /// Sectors tried, up to and with the pack that gave the key.
     pub(crate) tried: u32,
+    /// What the marked packs it met are.
+    pub(crate) marks: verify::Marks,
 }
 
 // The key of packs met past a clear sample, scanned for from there on.
@@ -192,7 +194,7 @@ pub(crate) fn crack_rest(
     halt: Option<&crate::halt::Halt>,
 ) -> crate::error::Result<Search> {
     let scan = crack_key_scan(reader, extents, batch_sectors, halt, MAX_TRIES);
-    let (lost, tried) = (scan.lost, scan.tried);
+    let (lost, tried, marks) = (scan.lost, scan.tried, scan.marks);
     let (key, looked) = match scan.outcome {
         CrackOutcome::Cracked(state) => (Some(state.title_key), true),
         CrackOutcome::Halted => return Err(crate::error::Error::Halted),
@@ -201,7 +203,12 @@ pub(crate) fn crack_rest(
         }
         _ => (None, !lost),
     };
-    Ok(Search { key, looked, tried })
+    Ok(Search {
+        key,
+        looked,
+        tried,
+        marks,
+    })
 }
 
 // A DVD title's key when the caller supplied none: [`crack_title_key`] over its extents. A
@@ -316,6 +323,8 @@ pub(crate) struct Scan {
     pub(crate) tried: u32,
     /// The first marked packs that do not read as plain, to verify a key on.
     pub(crate) packs: Vec<u8>,
+    /// What the marked packs met are.
+    pub(crate) marks: verify::Marks,
 }
 
 impl Scan {
@@ -326,6 +335,7 @@ impl Scan {
             lost: false,
             tried: 0,
             packs: Vec::new(),
+            marks: Default::default(),
         }
     }
 }
@@ -432,6 +442,7 @@ pub(crate) fn crack_key_scan(
                                 });
                                 return Scan {
                                     tried,
+                                    marks,
                                     ..Scan::ended(found)
                                 };
                             }
@@ -492,6 +503,7 @@ pub(crate) fn crack_key_scan(
         lost,
         tried,
         packs,
+        marks,
     }
 }
 

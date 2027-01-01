@@ -28,7 +28,7 @@ struct Group {
     // Scrambling was seen in it, or its sample did not settle that: a marked pack no key opens
     // is refused.
     suspect: bool,
-    // A key scan from a pack is run only with fewer of the group's sectors than this left.
+    // A key scan from a pack is run only with no more of the group's sectors than this left.
     scan_below: u64,
     // A scan damage cut short left scrambled packs unkeyed: the next one runs only with fewer
     // of the group's sectors than this left.
@@ -320,6 +320,7 @@ impl DiscKeys {
                 key: None,
                 looked: true,
                 tried: 0,
+                marks: Default::default(),
             })
         })
     }
@@ -403,7 +404,7 @@ impl DiscKeys {
             let from = at.saturating_add(first as u32);
             let rest = super::extents_from(&group.spans, from);
             let left: u64 = rest.iter().map(|e| u64::from(e.sector_count)).sum();
-            if !refused && left >= group.scan_below {
+            if !refused && left > group.scan_below {
                 return Ok(());
             }
             if refused && left >= group.cut_below {

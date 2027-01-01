@@ -10,6 +10,7 @@ pub(super) fn found(key: Option<[u8; 5]>) -> Result<Search> {
         key,
         looked: true,
         tried: 0,
+        marks: Default::default(),
     })
 }
 

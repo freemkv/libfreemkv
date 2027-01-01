@@ -63,15 +63,19 @@ pub struct DecryptingSectorSource<S: SectorSource> {
     stale_cpi: bool,
     /// A loose file: the sector after the last read, when that read ended off the unit grid.
     slipped_to: Option<u32>,
-    /// A PS the crack left keyless: a scrambled pack is keyed, refused (E7023) when it is proven
-    /// ciphertext, else passed as it is. In a loose file no key is searched for: clear packs with
-    /// stray bits pass, anything else is refused.
+    /// A PS the crack left keyless: a scrambled pack is keyed; with no key it is blanked when it
+    /// proves ciphertext, refused (E7023) when the rest of the title does too, else passed. In a
+    /// loose file no key is searched for: clear packs with stray bits pass, else it is refused.
     watch_css: bool,
     /// The title's extents, for a scan from a scrambled pack its clear sample did not reach.
     css_rest: Option<(Vec<crate::disc::Extent>, u16, crate::Halt)>,
-    /// The rest of the title is scanned for packs nothing could judge while fewer of its
+    /// The rest of the title is scanned for packs nothing could judge while no more of its
     /// sectors than this are left: past those the last scan may have tried.
     css_scan_below: u64,
+    /// The same for packs that fail a check, after a scan that gave no key for them.
+    css_cut_below: u64,
+    /// What the marked packs of the last of those scans are.
+    css_seen: crate::css::verify::Marks,
     /// Ends the crack scan `css_titles` may start.
     css_halt: Option<crate::Halt>,
     /// An MPEG-PS title read with no key: a read whose packs prove to be ciphertext is
@@ -261,6 +265,8 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
             watch_css: false,
             css_rest: None,
             css_scan_below: u64::MAX,
+            css_cut_below: u64::MAX,
+            css_seen: Default::default(),
             css_halt: None,
             watch_aacs: false,
             refused: false,
@@ -293,8 +299,8 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
         self
     }
 
-    /// Watch a title whose crack sample was clear: a scrambled pack is keyed, refused when it
-    /// is proven ciphertext, else passed as it is.
+    /// Watch a title whose crack sample was clear: a scrambled pack is keyed, else blanked or
+    /// refused as it proves ciphertext, else passed as it is.
     pub(crate) fn watch_title_css(
         &mut self,
         extents: &[crate::disc::Extent],
@@ -690,6 +696,28 @@ fn edges_live(buf: &[u8]) -> (bool, bool) {
     (data(units.clone().next()), data(last))
 }
 
+// Zero the packs of `buf` marked scrambled that fail a structure check, and with `proven` those
+// nothing judges too. Returns how many. A pack that reads as plain carries stray bits and stays.
+fn blank_sealed(buf: &mut [u8], proven: bool) -> u64 {
+    use crate::css::verify::{Verdict, raw_verdict};
+    let mut blanked = 0;
+    for pack in buf.as_chunks_mut::<{ crate::consts::SECTOR_BYTES }>().0 {
+        if crate::css::scrambled_at(pack).is_none() {
+            continue;
+        }
+        let blank = match raw_verdict([&pack[..]]) {
+            Verdict::Fail => true,
+            Verdict::Inconclusive => proven,
+            Verdict::Pass => false,
+        };
+        if blank {
+            pack.fill(0);
+            blanked += 1;
+        }
+    }
+    blanked
+}
+
 // The verdict's head: `HEAD_SECTORS` from the first written sector on the AACS unit grid, so
 // a zero-filled bad-read start hides nothing. Blank sectors are skipped up to the crack budget.
 fn detect_head(inner: &mut impl SectorSource, cap: u32) -> Result<Vec<u8>> {
@@ -826,7 +854,7 @@ fn read_head_at(inner: &mut impl SectorSource, lba: u32, cap: u32) -> Result<Vec
 impl<S: SectorSource> DecryptingSectorSource<S> {
     // The content-detected stage's per-read rules, before any key sees the bytes: a stale CPI
     // flag on clear TS is cleared (KS-5: "00₂ if the data is not encrypted"). In a keyless PS a
-    // scrambled pack is keyed, refused when proven ciphertext (a loose file: unless proven clear).
+    // scrambled pack is keyed, else blanked or refused (a loose file: refused unless clear).
     fn judge_detected(&mut self, lba: u32, buf: &mut [u8]) -> Result<()> {
         use crate::aacs::content::{ALIGNED_UNIT_LEN, aacs_unit_seed_encrypted};
         if self.stale_cpi {
@@ -864,23 +892,23 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
             };
             let rest = crate::css::extents_from(&extents, lba.saturating_add(i as u32));
             let left: u64 = rest.iter().map(|e| u64::from(e.sector_count)).sum();
-            if key.is_none()
-                && (raw == Verdict::Fail
-                    || (raw == Verdict::Inconclusive && left < self.css_scan_below))
-            {
-                let crate::css::Search {
-                    key: found, looked, ..
-                } = crate::css::crack_rest(&mut self.inner, &rest, batch, Some(&halt))?;
-                key = found.filter(|k| crate::css::verify::fits(k, buf));
+            let wait = match raw {
+                Verdict::Fail => self.css_cut_below,
+                _ => self.css_scan_below,
+            };
+            let scan = key.is_none() && raw != Verdict::Pass && left <= wait;
+            let mut looked = false;
+            if scan {
+                let got = crate::css::crack_rest(&mut self.inner, &rest, batch, Some(&halt))?;
+                looked = got.looked;
+                key = got.key.filter(|k| crate::css::verify::fits(k, buf));
                 // The next scan waits until the read is past the sectors this one may have tried.
-                self.css_scan_below = left.saturating_sub(u64::from(crate::css::MAX_TRIES));
-                if key.is_none() && raw == Verdict::Inconclusive {
-                    if looked {
-                        tracing::warn!(target: "freemkv::css", lba, "css: a pack is marked scrambled, but no key opens it and nothing shows it is; passed as it is");
-                    } else {
-                        tracing::warn!(target: "freemkv::css", lba, "css: a pack is marked scrambled, but too little of the title after it can be read to look for its key; passed as it is");
-                    }
+                let below = left.saturating_sub(u64::from(crate::css::MAX_TRIES));
+                self.css_scan_below = below;
+                if raw == Verdict::Fail || !looked {
+                    self.css_cut_below = below;
                 }
+                self.css_seen = got.marks;
             }
             match key {
                 Some(title_key) => {
@@ -888,12 +916,21 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
                     self.css_rest = None;
                     self.keys = DecryptKeys::Css { title_key };
                 }
-                None if raw == Verdict::Fail => {
+                // The rest of the title is ciphertext and no key opens it.
+                None if raw == Verdict::Fail && looked && self.css_seen.proven_cipher() => {
                     self.refused = true;
                     return Err(crate::error::Error::CssKeyMissing);
                 }
-                // Stray bits on a clear pack: as it is, and keep watching.
-                None => {}
+                None => {
+                    let proven = marks.proven_cipher() || self.css_seen.proven_cipher();
+                    let blanked = blank_sealed(buf, proven);
+                    self.count_blanked(lba, blanked);
+                    if scan && blanked > 0 {
+                        tracing::warn!(target: "freemkv::css", lba, blanked, "css: no key opens these scrambled packs; they are blanked and counted as lost");
+                    } else if scan {
+                        tracing::warn!(target: "freemkv::css", lba, "css: a pack is marked scrambled, but no key opens it and nothing shows it is; passed as it is");
+                    }
+                }
             }
         }
         if self.watch_aacs {
