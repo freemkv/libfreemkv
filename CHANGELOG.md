@@ -816,6 +816,19 @@
 - FMTS: reused keys that do not cover the disc's segment table are no longer used; the key sources are asked again.
 - A clear unit with a stale encryption flag, split between two extents, is kept in an image copy.
 - Crafted discs can no longer use excessive time, memory or log space through jars, names or segment tables.
+- Separate track files: the DELAY in an audio file's name no longer counts a frame that was left out.
+- DTS: sound after a buffer overflow keeps its right time.
+- DTS: a crafted end of a stream can no longer keep the program busy.
+- H.264: after a damaged keyframe stored as two fields, pictures that need the lost one are no longer written.
+- HEVC: a damaged time on the keyframe after a lost one no longer costs the pictures up to the next keyframe.
+- MKV: a title without video whose opening is lost keeps its times in step with the chapters. The first subtitle of a subtitle-only file now stands at its time in the title, not at 0.
+- MP4: DTS tracks with an unusual speaker layout are declared correctly.
+- MP4: DTS 96/24 tracks are declared as 96 kHz.
+- MP4: DTS-HD tracks declare their real average bit rate, not that of the core.
+- MP4: a Dolby Digital Plus track marked on the disc as commentary or for the hearing impaired keeps that mark.
+- MP4: a text subtitle that is left out is no longer called a bitmap subtitle.
+- MPG: a sound or video track that the clip marks left empty is reported.
+- MKV and M2TS: a title with no track the format can hold no longer empties the file already there.
 
 ## [1.8.15] — 2026-12-30
 
