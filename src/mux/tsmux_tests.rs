@@ -1875,12 +1875,11 @@ fn a_delimiter_ahead_of_a_truncated_slice_writes_nothing_of_it() {
     // A source delimiter, then a slice whose length prefix runs past the access unit.
     let mut au = es::length_prefixed(&[vec![0x09, 0xF0]]);
     au.extend_from_slice(&[0, 0, 0, 9, 0x65, 0x88]);
-    let out = h264_es(&[(true, au.clone()), (false, au)]);
-    let delimiter = [0, 0, 0, 1, 0x09, 0xF0];
-    let avcc = es::avcc(&es::sps_with_reorder(0).nal());
-    let params = crate::mux::hevc::avcc_to_annex_b(&avcc).unwrap();
-    assert_eq!(out[0], [&delimiter[..], &params].concat());
-    assert_eq!(out[1], delimiter);
+    let idr = es::length_prefixed(&[vec![0x65, 0x88, 0x80]]);
+    let out = h264_es(&[(true, idr), (false, au.clone()), (true, au)]);
+    // A keyframe without its slice is left out whole.
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[1], [0, 0, 0, 1, 0x09, 0xF0]);
 }
 
 #[test]

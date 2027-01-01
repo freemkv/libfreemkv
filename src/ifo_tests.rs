@@ -3109,11 +3109,12 @@ fn a_whole_bup_beats_an_ifo_whose_cell_ends_before_it_starts() {
     assert_eq!(ts.titles[0].cells[1].last_sector, 19);
     assert!(!ts.titles[0].truncated);
 
-    // With no better copy the title is not a cut one: every cell is there.
+    // With no better copy the title is not a cut one: every cell is there. Where the damaged one
+    // ends is not known.
     let ts = parse(vec![("VTS_01_0.IFO", bad)]);
     assert_eq!(ts.titles[0].cells.len(), 3);
     assert!(!ts.titles[0].truncated);
-    assert!(ts.titles[0].reach.is_some());
+    assert!(ts.titles[0].reach.is_none());
 }
 
 #[test]
