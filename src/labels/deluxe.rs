@@ -909,8 +909,8 @@ thread_local! {
 }
 
 // What this class's `<clinit>` states it lists: its audio `CodingType` reads, whether it lists
-// subtitles (a subtitle `CodingType`, or a constructor taking a Language with no `CodingType` or
-// a null one), and whether it builds an object from any master enum.
+// subtitles (a subtitle `CodingType`, a constructor taking a Language and no `CodingType`, or a
+// Language constant beside a null one), and whether it builds an object from any master enum.
 fn lists(
     class: &ClassFile,
     master_enum_classes: &HashSet<&str>,
@@ -922,12 +922,13 @@ fn lists(
     };
     // By descriptor: whether it takes both a Language and a CodingType.
     let mut judged: HashMap<*const u8, bool> = HashMap::new();
-    // Since the last `new` or `<init>`: a null was pushed, a CodingType constant was read.
-    let (mut null, mut coded) = (false, false);
+    // Since the last `new` or `<init>`: a null was pushed, a CodingType constant was read, a
+    // Language constant was read.
+    let (mut null, mut coded, mut spoken) = (false, false, false);
     for insn in code.instructions() {
         match insn.opcode {
             NEW => {
-                (null, coded) = (false, false);
+                (null, coded, spoken) = (false, false, false);
                 continue;
             }
             ACONST_NULL => {
@@ -944,6 +945,7 @@ fn lists(
             continue;
         };
         if insn.opcode == GETSTATIC {
+            spoken |= member.class_name == language;
             if member.class_name == BD_CODING_TYPE_CLASS {
                 coded = true;
                 if member.name.len() <= MAX_NAME_BYTES {
@@ -955,8 +957,8 @@ fn lists(
                 }
             }
         } else if member.name == "<init>" {
-            let untyped = null && !coded;
-            (null, coded) = (false, false);
+            let untyped = null && !coded && spoken;
+            (null, coded, spoken) = (false, false, false);
             if subtitles || member.descriptor.len() > MAX_DESCRIPTOR_BYTES {
                 continue;
             }
@@ -979,7 +981,8 @@ fn lists(
                 subtitles |= takes_language && !coding;
                 takes_language && coding
             });
-            // `null` in the CodingType's place states a subtitle, as `interpret` reads it.
+            // A language with `null` in the CodingType's place is a subtitle, as `interpret`
+            // reads it.
             subtitles |= untyped && takes_both;
         }
     }
