@@ -212,6 +212,7 @@ impl DtsParser {
             return Step::NotExss;
         };
         if p > 0 {
+            self.unframed += p;
             self.drain_front(p);
         }
         let buf = self.acc.as_slice();
@@ -242,6 +243,7 @@ impl DtsParser {
             let first = exss_frame_size(buf)
                 .filter(|sz| (SYNCWORD_BYTES..=MAX_AU_BYTES).contains(sz))
                 .unwrap_or(SYNCWORD_BYTES);
+            self.unframed += first;
             self.drain_front(first);
         }
         Step::Continue
