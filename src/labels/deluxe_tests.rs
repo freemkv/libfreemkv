@@ -1,3 +1,4 @@
+use super::super::LabelQualifier;
 use super::*;
 
 // A budget no test fixture can exhaust.
@@ -1959,11 +1960,7 @@ fn deluxe_purpose_every_ordinal_maps_as_documented() {
         (7, Descriptive),
         (8, Normal),
     ] {
-        assert_eq!(
-            deluxe_purpose_to_label(ord),
-            (want, LabelQualifier::None),
-            "ordinal {ord}"
-        );
+        assert_eq!(deluxe_purpose_to_label(ord), want, "ordinal {ord}");
     }
 }
 
@@ -1973,16 +1970,16 @@ fn deluxe_purpose_every_ordinal_maps_as_documented() {
 fn deluxe_purpose_ordinal_maps_correctly() {
     // 8-value Purpose enum: Normal/Commentary/PiP/Trivia/
     // Descriptive/Score/NoForced/NoForcedDescriptive.
-    assert_eq!(deluxe_purpose_to_label(0).0, LabelPurpose::Normal);
-    assert_eq!(deluxe_purpose_to_label(1).0, LabelPurpose::Commentary);
-    assert_eq!(deluxe_purpose_to_label(4).0, LabelPurpose::Descriptive);
-    assert_eq!(deluxe_purpose_to_label(5).0, LabelPurpose::Score);
-    assert_eq!(deluxe_purpose_to_label(7).0, LabelPurpose::Descriptive);
+    assert_eq!(deluxe_purpose_to_label(0), LabelPurpose::Normal);
+    assert_eq!(deluxe_purpose_to_label(1), LabelPurpose::Commentary);
+    assert_eq!(deluxe_purpose_to_label(4), LabelPurpose::Descriptive);
+    assert_eq!(deluxe_purpose_to_label(5), LabelPurpose::Score);
+    assert_eq!(deluxe_purpose_to_label(7), LabelPurpose::Descriptive);
 }
 
 #[test]
 fn deluxe_purpose_out_of_range_falls_back_to_normal() {
-    assert_eq!(deluxe_purpose_to_label(99).0, LabelPurpose::Normal);
+    assert_eq!(deluxe_purpose_to_label(99), LabelPurpose::Normal);
 }
 
 #[test]

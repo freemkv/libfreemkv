@@ -21,7 +21,7 @@ use super::class_reader::{
     LLOAD_3, LOOKUPSWITCH, LXOR, MONITORENTER, MONITOREXIT, MULTIANEWARRAY, NEW, NEWARRAY, NOP,
     POP, POP2, PUTFIELD, PUTSTATIC, RETURN, SALOAD, SASTORE, SIPUSH, SWAP, TABLESWITCH, WIDE,
 };
-use super::{LabelPurpose, LabelQualifier, ParseResult, StreamLabel, StreamLabelType, jar, vocab};
+use super::{LabelPurpose, ParseResult, StreamLabel, StreamLabelType, jar, vocab};
 use crate::sector::SectorSource;
 use crate::udf::UdfFs;
 use std::collections::btree_map::Entry;
@@ -1665,7 +1665,7 @@ fn interpret<'c>(
         let kind = match slot {
             Some(CodingSlot::Audio) => StreamLabelType::Audio,
             Some(_) => StreamLabelType::Subtitle,
-            None if passes_null(c) => StreamLabelType::Subtitle,
+            None if unknown_coding.is_none() && passes_null(c) => StreamLabelType::Subtitle,
             None => slot_kind(c, None, slot_kinds).unwrap_or(StreamLabelType::Subtitle),
         };
         // An unrecognised CodingType of an audio list keeps its name as the codec hint.
@@ -1713,22 +1713,18 @@ fn interpret<'c>(
             None => (String::new(), String::new()),
         };
 
-        let (purpose, mut qualifier) = match purpose_ord {
+        let purpose = match purpose_ord {
             Some(o) => match master.value("Purpose", o) {
                 Some(n) if n.eq_ignore_ascii_case("NoForcedDescriptive") => {
-                    (LabelPurpose::Descriptive, LabelQualifier::None)
+                    LabelPurpose::Descriptive
                 }
-                Some(n) => (vocab::purpose(n), LabelQualifier::None),
+                Some(n) => vocab::purpose(n),
                 None => deluxe_purpose_to_label(o),
             },
-            None => (LabelPurpose::Normal, LabelQualifier::None),
+            None => LabelPurpose::Normal,
         };
-        // Some frameworks (Universal) encode SDH/RNIB as a distinct Language
-        // VALUE ("English SDH") rather than in the Purpose enum. When the
-        // purpose left the qualifier unset, recover it from the language name.
-        if qualifier == LabelQualifier::None {
-            qualifier = vocab::qualifier(&lang_value);
-        }
+        // No Purpose value states a qualifier: SDH and RNIB are Language values ("English SDH").
+        let qualifier = vocab::qualifier(&lang_value);
 
         let label = StreamLabel {
             stream_id: None,
@@ -2070,17 +2066,17 @@ fn coding_type_to_codec_hint(field: &str) -> &str {
 
 // Purpose by ordinal, for an enum whose names were not read: 0=Normal, 1=Commentary, 2=PiP,
 // 3=Trivia, 4=Descriptive, 5=Score, 6=NoForced, 7=NoForcedDescriptive.
-fn deluxe_purpose_to_label(ordinal: u16) -> (LabelPurpose, LabelQualifier) {
+fn deluxe_purpose_to_label(ordinal: u16) -> LabelPurpose {
     match ordinal {
-        0 => (LabelPurpose::Normal, LabelQualifier::None),
-        1 => (LabelPurpose::Commentary, LabelQualifier::None),
-        2 => (LabelPurpose::Normal, LabelQualifier::None), // PiP — picture in picture, treated as Normal
-        3 => (LabelPurpose::Normal, LabelQualifier::None), // Trivia — bonus, treated as Normal
-        4 => (LabelPurpose::Descriptive, LabelQualifier::None),
-        5 => (LabelPurpose::Score, LabelQualifier::None),
-        6 => (LabelPurpose::Normal, LabelQualifier::None), // NoForced — semantic unclear; treat as Normal
-        7 => (LabelPurpose::Descriptive, LabelQualifier::None), // NoForcedDescriptive
-        _ => (LabelPurpose::Normal, LabelQualifier::None),
+        0 => LabelPurpose::Normal,
+        1 => LabelPurpose::Commentary,
+        2 => LabelPurpose::Normal, // PiP — picture in picture, treated as Normal
+        3 => LabelPurpose::Normal, // Trivia — bonus, treated as Normal
+        4 => LabelPurpose::Descriptive,
+        5 => LabelPurpose::Score,
+        6 => LabelPurpose::Normal, // NoForced — semantic unclear; treat as Normal
+        7 => LabelPurpose::Descriptive, // NoForcedDescriptive
+        _ => LabelPurpose::Normal,
     }
 }
 
