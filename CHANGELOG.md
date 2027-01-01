@@ -478,6 +478,19 @@
 - A live rip of a title whose listed length runs past the end of the disc now finishes. It went on for billions of sectors. The missing part is counted as lost.
 - Opening a disc without keys reads the file list with far fewer drive commands, and a clear title of many clips is no longer sampled in hundreds of places.
 - A crafted disc with very many titles and extents can no longer keep the key step busy for minutes or fill memory.
+- MKV: when a Blu-ray title starts in the middle of a group of pictures, the sound before the first usable picture is kept and stays in sync, and chapters line up.
+- MKV: AC-3 and MP2 tracks from `.mpg` and VOB files are written with their real channel count instead of reading as mono.
+- MKV input: extra bytes after the end of a complete file (padding, an ID3 tag) no longer fail the read.
+- MKV input: a file cut inside an attachment or checksum element ends with the loss counted instead of an error.
+- MKV input: files that repeat the track list, or leave elements empty to mean their default, are read correctly.
+- MKV input: 8 kHz PCM tracks that leave out the sample rate are no longer dropped.
+- MP4 input: DTS-HD Master Audio and High Resolution tracks are recognised as such; `mpg://` leaves them out and says so, as it does from a disc.
+- MP4 input: HDR signalling is found when an ICC profile comes before it.
+- MP4 input: opening a crafted or damaged file uses far less memory.
+- MP4: pictures smaller than their standard size (1600x900, 1440x1080) are written with their own dimensions.
+- MP4: E-AC-3 audio labelled as AC-3 is written as E-AC-3.
+- MP4: DTS-ES 6.1 tracks state all their channels.
+- MP4: long titles with AAC or MPEG audio keep the index at the front of the file, so playback over a network starts at once.
 
 ## [1.8.15] — 2026-12-30
 
