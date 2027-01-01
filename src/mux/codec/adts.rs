@@ -114,15 +114,21 @@ pub(crate) fn adts_template(asc: &[u8]) -> Option<[u8; ADTS_HEADER_BYTES]> {
 }
 
 /// raw_data_block()s in an access unit lasting `duration_ns` at `template`'s rate: an
-/// ADTS source frame keeps all of its 1..=4 blocks. 1 unless the duration is within a
-/// sample of a whole number of 1024-sample blocks.
+/// ADTS source frame keeps all of its 1..=4 blocks. 1 unless the duration is a whole number
+/// of 1024-sample blocks, to a sample or, when cut down, to the 0.1 ms tick of our MKV files.
 pub(crate) fn raw_data_blocks(template: [u8; ADTS_HEADER_BYTES], duration_ns: Option<u64>) -> u8 {
     let rate = u64::from(ADTS_SAMPLE_RATE_VALID[usize::from((template[2] >> 2) & 15)]);
     let Some(scaled) = duration_ns.and_then(|d| d.checked_mul(rate)) else {
         return 1;
     };
     let n = scaled.saturating_add(512_000_000_000) / 1_024_000_000_000;
-    if (1..=4).contains(&n) && scaled.abs_diff(n * 1_024_000_000_000) <= 1_000_000_000 {
+    if !(1..=4).contains(&n) {
+        return 1;
+    }
+    // Matroska cuts a duration down to a 0.1 ms tick; it never rounds one up.
+    let whole = n * 1_024_000_000_000;
+    let short = (rate * 100_000).max(1_000_000_000);
+    if scaled <= whole + 1_000_000_000 && scaled + short >= whole {
         n as u8
     } else {
         1
