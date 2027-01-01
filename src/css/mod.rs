@@ -253,6 +253,7 @@ pub(crate) fn crack_title_key(
 ) -> std::io::Result<crate::decrypt::DecryptKeys> {
     let scan = crack_key_scan(reader, extents, batch_sectors, halt, MAX_TRIES);
     if scan.lost
+        && !scan.locked
         && scan.outcome.is_scrambled_uncracked()
         && let Some(e) = &scan.read_err
     {
