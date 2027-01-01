@@ -1834,7 +1834,7 @@ fn charge_dir_sectors(dir_sectors: &mut u32, n: u32, meta: &MetaMap) -> Result<(
 
 // Whether the list lost a sector: a rescue leaves it blank. Entries pack without gaps, so a blank
 // sector is padding only past the last entry (`end`), in a length rounded up to whole sectors.
-fn list_lost_a_sector(fids: &[u8], end: usize, at_zero: bool) -> bool {
+fn list_lost_a_sector(fids: &[u8], end: usize, at_zero: bool, proven: Option<usize>) -> bool {
     let blank = |b: &[u8]| b.iter().all(|&b| b == 0);
     if at_zero && fids.get(end..).is_some_and(|rest| !blank(rest)) {
         return true;
@@ -1843,7 +1843,12 @@ fn list_lost_a_sector(fids: &[u8], end: usize, at_zero: bool) -> bool {
         true => end.div_ceil(SECTOR_BYTES).max(1),
         false => usize::MAX,
     };
-    fids.chunks(SECTOR_BYTES).take(reached).any(blank)
+    // Zeros the last entry's CRC covers are its own bytes; a chunk reaching past it is not.
+    let own = |i: usize, c: &[u8]| {
+        let from = i * SECTOR_BYTES;
+        proven.is_some_and(|at| from >= at && from + c.len() <= end)
+    };
+    (fids.chunks(SECTOR_BYTES).take(reached).enumerate()).any(|(i, c)| blank(c) && !own(i, c))
 }
 
 #[cfg(test)]
@@ -2092,6 +2097,7 @@ fn walk_directory(
     let mut entries = Vec::new();
     let mut pos = 0;
     let mut at_zero = false;
+    let mut last: Option<(usize, usize)> = None;
 
     // The list ends at its information length. `<=`: a header ending exactly at `dir_end` is fully
     // present. A name spilling past `dir_end` is corruption and is handled below.
@@ -2230,11 +2236,20 @@ fn walk_directory(
         }
 
         // Advance to next FID (4-byte aligned)
+        last = Some((pos, 38 + l_iu + l_fi));
         let fid_len = (38 + l_iu + l_fi + 3) & !3;
         pos += fid_len;
     }
 
-    if list_lost_a_sector(&dir_data[..declared], pos, at_zero) {
+    // Where the last entry starts, when its CRC proves all of it was read.
+    let proven = last.and_then(|(at, len)| {
+        let entry = dir_data.get(at..at + len)?;
+        let crc_len = usize::from(u16::from_le_bytes([entry[10], entry[11]]));
+        (crc_len > 0 && 16 + crc_len >= len && rename::tag_intact(&dir_data[at..], crc_len))
+            .then_some(at)
+    });
+
+    if list_lost_a_sector(&dir_data[..declared], pos, at_zero, proven) {
         tracing::warn!(target: "freemkv::udf", icb_abs, pos, "directory list breaks off in a blank sector; files after it are missing from every copy");
         incomplete.push(meta_lba);
     }
