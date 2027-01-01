@@ -1,7 +1,7 @@
 //! Progressive MP4 (ISO-BMFF) demuxer — the read side of `mp4://`.
 //!
 //! The inverse of the writer in [`super`]: parse `moov`/`trak`/`stbl`, rebuild a
-//! [`DiscTitle`] and a per-sample index (offset/size/timing/sync from
+//! [`DiscTitle`] and each track's sample tables (offset/size/timing/sync from
 //! `stsc`+`stco`/`co64`+`stsz`, `stts`+`ctts`, `stss`), then stream each sample
 //! out as a [`PesFrame`] in decode order. Video NALs are length-prefixed in MP4,
 //! so `mp4://` → any sink needs no reframing.
@@ -16,6 +16,8 @@ use crate::disc::{
 use crate::labels::LabelPurpose;
 use crate::mux::mkvstream::{color_space_from_primaries, hdr_from_transfer};
 use crate::pes::{PesFrame, PesSource};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::io::{self, Read, Seek, SeekFrom};
 
 const NS: i128 = 1_000_000_000;
@@ -51,6 +53,166 @@ struct SampleRef {
     keyframe: bool,
 }
 
+// A kept track's sample sizes: one for all of them, or one each.
+enum Sizes {
+    One(u32),
+    Each(Vec<u32>),
+}
+
+impl Sizes {
+    // The bytes of samples `from..n`.
+    fn sum_from(&self, from: usize, n: usize) -> u64 {
+        match self {
+            Self::One(size) => u64::from(*size).saturating_mul(n.saturating_sub(from) as u64),
+            Self::Each(sizes) => (sizes.iter().skip(from))
+                .map(|&size| u64::from(size))
+                .fold(0, u64::saturating_add),
+        }
+    }
+}
+
+// A kept track's tables, no larger than the boxes they come from: its samples are worked
+// out one at a time.
+struct TrackTables {
+    track: usize,
+    n: usize,
+    sizes: Sizes,
+    // (where its chunks end in `chunks`, samples in each), from `used_chunks`.
+    runs: Vec<(usize, u32)>,
+    // The chunks the samples lie in, in order.
+    chunks: Vec<u64>,
+    // (samples, decode duration) and (samples, composition offset), in media ticks.
+    stts: Vec<(u32, u32)>,
+    ctts: Vec<(u32, i32)>,
+    // Sync sample numbers, from 1; `None` when every sample is one.
+    sync: Option<std::collections::HashSet<u32>>,
+    edit_ticks: i64,
+    timescale: u32,
+}
+
+// Where a walk over a track's samples stands.
+#[derive(Clone, Copy, Default)]
+struct At {
+    sample: usize,
+    run: usize,
+    chunk: usize,
+    in_chunk: u32,
+    offset: u64,
+    // (run, samples of it taken).
+    stts: (usize, u32),
+    ctts: (usize, u32),
+    decode_ticks: i64,
+}
+
+// The next value of a run-length table, or `None` past its end.
+fn run_value<T: Copy>(runs: &[(u32, T)], at: &mut (usize, u32)) -> Option<T> {
+    while let Some(&(count, value)) = runs.get(at.0) {
+        if at.1 < count {
+            at.1 += 1;
+            return Some(value);
+        }
+        *at = (at.0 + 1, 0);
+    }
+    None
+}
+
+impl TrackTables {
+    // The sample at `at`, which then moves on.
+    fn next(&self, at: &mut At) -> Option<SampleRef> {
+        if at.sample >= self.n {
+            return None;
+        }
+        // Samples the stsc did not place have no known location, so the walk ends with its
+        // chunks; `from_reader` drops such a track by `runs_capacity` before this.
+        if at.in_chunk == 0 {
+            while self.runs.get(at.run)?.0 <= at.chunk {
+                at.run += 1;
+            }
+            at.offset = *self.chunks.get(at.chunk)?;
+        }
+        let per = self.runs.get(at.run)?.1;
+        let size = match &self.sizes {
+            Sizes::One(size) => *size,
+            Sizes::Each(sizes) => *sizes.get(at.sample)?,
+        };
+        let offset = at.offset;
+        // `offset`/`size` are untrusted; saturate so a crafted co64 offset near u64::MAX
+        // can't overflow-panic (the read() EOF guard rejects it later).
+        at.offset = offset.saturating_add(u64::from(size));
+        at.in_chunk += 1;
+        if at.in_chunk >= per {
+            at.chunk += 1;
+            at.in_chunk = 0;
+        }
+
+        // ticks → ns, saturating: a crafted tiny timescale + huge stts deltas can
+        // push the i128 quotient past i64::MAX; wrapping it would silently corrupt
+        // the sort/timestamps, so clamp instead.
+        let to_ns = |ticks: i64| -> i64 {
+            (ticks as i128 * NS / self.timescale as i128).clamp(i64::MIN as i128, i64::MAX as i128)
+                as i64
+        };
+        let dur = run_value(&self.stts, &mut at.stts).unwrap_or(0);
+        let comp = run_value(&self.ctts, &mut at.ctts).unwrap_or(0);
+        let dts_ns = to_ns(at.decode_ticks.saturating_add(self.edit_ticks));
+        let pts_ticks = at
+            .decode_ticks
+            .saturating_add(comp as i64)
+            .saturating_add(self.edit_ticks);
+        at.decode_ticks = at.decode_ticks.saturating_add(dur as i64);
+        at.sample += 1;
+        let keyframe = match &self.sync {
+            Some(set) => set.contains(&(at.sample as u32)),
+            None => true, // no stss → every sample is a sync sample
+        };
+        Some(SampleRef {
+            track: self.track,
+            offset,
+            size,
+            pts_ns: to_ns(pts_ticks),
+            dts_ns,
+            keyframe,
+        })
+    }
+}
+
+// The global emission order over the tracks' walks.
+struct Plan {
+    // Per track: where it stands, and its next sample.
+    heads: Vec<(At, Option<SampleRef>)>,
+    // (dts_ns, track position) of each next sample. A track's decode times never fall, so this
+    // is a stable sort of all samples by decode time: monotonic, ties in track order.
+    queue: BinaryHeap<Reverse<(i64, usize)>>,
+}
+
+impl Plan {
+    fn new(tracks: &[TrackTables]) -> Self {
+        let mut queue = BinaryHeap::with_capacity(tracks.len());
+        let heads = (tracks.iter().enumerate())
+            .map(|(i, track)| {
+                let mut at = At::default();
+                let next = track.next(&mut at);
+                if let Some(s) = &next {
+                    queue.push(Reverse((s.dts_ns, i)));
+                }
+                (at, next)
+            })
+            .collect();
+        Self { heads, queue }
+    }
+
+    fn pop(&mut self, tracks: &[TrackTables]) -> Option<SampleRef> {
+        let Reverse((_, i)) = self.queue.pop()?;
+        let (at, next) = self.heads.get_mut(i)?;
+        let sample = next.take()?;
+        *next = tracks.get(i)?.next(at);
+        if let Some(s) = next {
+            self.queue.push(Reverse((s.dts_ns, i)));
+        }
+        Some(sample)
+    }
+}
+
 // Tracks and tables the reader could not take as written, surfaced through
 // `PesSource::errors` / `lost_bytes`.
 #[derive(Default)]
@@ -75,8 +237,8 @@ pub struct Mp4Reader<R: Read + Seek> {
     /// crafted `stsz` sample size that would over-allocate the per-sample buffer.
     file_len: u64,
     title: DiscTitle,
-    samples: Vec<SampleRef>,
-    cursor: usize,
+    tracks: Vec<TrackTables>,
+    plan: Plan,
     damage: Damage,
     // A fragmented file with no samples in `moov`: `read` errors rather than end cleanly.
     unread_fragments: bool,
@@ -99,11 +261,11 @@ impl<R: Read + Seek> Mp4Reader<R> {
             .filter(|&t| t != 0);
 
         let mut damage = Damage::default();
-        let mut samples: Vec<SampleRef> = Vec::new();
+        let mut tracks: Vec<TrackTables> = Vec::new();
         let mut codec_privates: Vec<Option<Vec<u8>>> = Vec::new();
         let mut track_idx = 0usize;
-        // Global caps across ALL tracks, since many small `trak` boxes could each stay under a
-        // per-track cap yet sum past it. A fixed-size `stsz` is also bounded by file bytes.
+        // Global caps on samples across ALL tracks, since many small `trak` boxes could each stay
+        // under a per-track cap yet sum past it. A fixed-size `stsz` is also bounded by file bytes.
         let mut table_left = MAX_SAMPLE_COUNT;
         let mut fixed_left = MAX_SAMPLE_COUNT
             .min((file_len / MIN_FILE_BYTES_PER_SAMPLE).min(usize::MAX as u64) as usize);
@@ -367,31 +529,40 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 }
                 _ => n,
             };
-            let mut sizes = table.parse(n);
-            // Charged once expanded, kept or not: a dropped track must not leave every later
+            let mut sizes = table.sizes(n);
+            // Charged once walked, kept or not: a dropped track must not leave every later
             // one the same work.
             table_left = table_left.saturating_sub(n);
             if table.fixed {
                 fixed_left = fixed_left.saturating_sub(n);
             }
-            let left_out = sizes
-                .iter()
-                .skip(kept)
-                .map(|&size| u64::from(size))
-                .fold(0u64, u64::saturating_add);
-            sizes.truncate(kept);
+            let left_out = sizes.sum_from(kept, n);
+            if let Sizes::Each(sizes) = &mut sizes {
+                sizes.truncate(kept);
+            }
             let n = kept;
-            let offsets = place_samples(&sizes, &runs, |i| chunks.at(i));
+            let (used, chunks) = used_chunks(&runs, n, |i| chunks.at(i));
+            let mut samples = TrackTables {
+                track: track_idx,
+                n,
+                sizes,
+                runs: used,
+                chunks,
+                stts: Vec::new(),
+                ctts: Vec::new(),
+                sync: None,
+                edit_ticks: 0,
+                timescale,
+            };
             // Samples past the end of the file are left out, so a truncated file still reads.
-            let in_file = sizes
-                .iter()
-                .zip(&offsets)
-                .filter(|&(&size, &off)| {
-                    off.checked_add(u64::from(size))
-                        .is_some_and(|end| end <= file_len)
-                })
-                .map(|(&size, _)| u64::from(size))
-                .fold(0u64, u64::saturating_add);
+            let mut at = At::default();
+            let mut in_file = 0u64;
+            while let Some(s) = samples.next(&mut at) {
+                let end = s.offset.checked_add(u64::from(s.size));
+                if end.is_some_and(|end| end <= file_len) {
+                    in_file = in_file.saturating_add(u64::from(s.size));
+                }
+            }
             if in_file > bytes_left {
                 tracing::warn!(
                     track = track_idx,
@@ -402,10 +573,11 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 continue;
             }
             // ISO 11172-3 layer field: `Mp3` from the esds OTI covers Layers I-III.
-            if let DiscStream::Audio(a) = &mut stream
+            let first = samples.next(&mut At::default());
+            if let (DiscStream::Audio(a), Some(first)) = (&mut stream, &first)
                 && a.codec == Codec::Mp3
             {
-                a.codec = mpeg_audio_layer(&mut file, file_len, offsets[0]).unwrap_or(a.codec);
+                a.codec = mpeg_audio_layer(&mut file, file_len, first.offset).unwrap_or(a.codec);
             }
             // `stsc` is not empty here, so its header is whole.
             if stsc_cut {
@@ -428,21 +600,23 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 );
                 damage.hit(0);
             }
-            let durations = stts.map(|b| parse_stts(b, n)).unwrap_or_default();
+            samples.stts = timing_runs(stts, n, |delta| delta);
             // The bytes of a kept track only.
             bytes_left -= in_file;
             if let DiscStream::Video(v) = &mut stream {
-                v.frame_rate = frame_rate_from_stts(timescale, &durations);
+                v.frame_rate = frame_rate_from_stts(timescale, &samples.stts);
             }
-            let track_secs =
-                durations.iter().map(|&d| d as u64).sum::<u64>() as f64 / timescale as f64;
+            let ticks = (samples.stts.iter()).map(|&(c, d)| u64::from(c) * u64::from(d));
+            let track_secs = ticks.sum::<u64>() as f64 / timescale as f64;
             title.duration_secs = title.duration_secs.max(track_secs);
             let ctts_box = find_box(stbl, b"ctts");
-            let ctts = ctts_box.map(|b| parse_ctts(b, n)).unwrap_or_default();
-            if ctts_box.is_some() && ctts.len() < n {
+            // Version 0 offsets are unsigned and version 1 signed; the bit-cast reads both.
+            samples.ctts = timing_runs(ctts_box, n, |offset| offset as i32);
+            let offsets = covered(&samples.ctts);
+            if ctts_box.is_some() && offsets < n as u64 {
                 tracing::warn!(
                     track = track_idx,
-                    offsets = ctts.len(),
+                    offsets,
                     samples = n,
                     "mp4: ctts does not cover every sample, assuming no offset for the rest"
                 );
@@ -471,13 +645,6 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 damage.hit(0);
             }
 
-            // ticks → ns, saturating: a crafted tiny timescale + huge stts deltas can
-            // push the i128 quotient past i64::MAX; wrapping it would silently corrupt
-            // the sort/timestamps, so clamp instead.
-            let to_ns = |ticks: i64| -> i64 {
-                (ticks as i128 * NS / timescale as i128).clamp(i64::MIN as i128, i64::MAX as i128)
-                    as i64
-            };
             // Edit list (ISO/IEC 14496-12 §8.6.5 `edts` / §8.6.6 `elst`): presentation
             // timeline != media timeline. Ignoring it starts every track at media time
             // 0, silently shifting tracks with an encoder-delay/A-V-offset edit.
@@ -488,30 +655,9 @@ impl<R: Read + Seek> Mp4Reader<R> {
                     elst_offset_ticks(&entries, movie_timescale, timescale, track_idx)
                 })
                 .unwrap_or(0);
-
-            let mut decode_ticks: i64 = 0;
-            for (i, &size) in sizes.iter().enumerate() {
-                let dur = durations.get(i).copied().unwrap_or(0);
-                let comp = ctts.get(i).copied().unwrap_or(0);
-                let dts_ns = to_ns(decode_ticks.saturating_add(edit_offset_ticks));
-                let pts_ticks = decode_ticks
-                    .saturating_add(comp as i64)
-                    .saturating_add(edit_offset_ticks);
-                let pts_ns = to_ns(pts_ticks);
-                decode_ticks = decode_ticks.saturating_add(dur as i64);
-                let keyframe = match &sync {
-                    Some(set) => set.contains(&(i as u32 + 1)),
-                    None => true, // no stss → every sample is a sync sample
-                };
-                samples.push(SampleRef {
-                    track: track_idx,
-                    offset: offsets.get(i).copied().unwrap_or(0),
-                    size,
-                    pts_ns,
-                    dts_ns,
-                    keyframe,
-                });
-            }
+            samples.sync = sync;
+            samples.edit_ticks = edit_offset_ticks;
+            tracks.push(samples);
 
             title.streams.push(stream);
             codec_privates.push(config);
@@ -520,7 +666,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
 
         let mut unread_fragments = false;
         if find_box(&moov, b"mvex").is_some() {
-            if samples.is_empty() {
+            if tracks.is_empty() {
                 tracing::warn!("mp4: fragmented file; samples in moof boxes are not read");
                 unread_fragments = true;
             } else {
@@ -535,16 +681,15 @@ impl<R: Read + Seek> Mp4Reader<R> {
         }
         title.codec_privates = codec_privates;
 
-        // Emit in global decode order so the consumer sees interleaved,
-        // monotonic-DTS frames (a stable sort keeps per-track order on ties).
-        samples.sort_by_key(|s| s.dts_ns);
+        // Emitted in global decode order so the consumer sees interleaved frames.
+        let plan = Plan::new(&tracks);
 
         Ok(Self {
             file,
             file_len,
             title,
-            samples,
-            cursor: 0,
+            tracks,
+            plan,
             damage,
             unread_fragments,
         })
@@ -594,14 +739,13 @@ fn declared_bytes(stbl: &[u8], file_len: u64) -> u64 {
 
 impl<R: Read + Seek + Send> PesSource for Mp4Reader<R> {
     fn read(&mut self) -> io::Result<Option<PesFrame>> {
-        let Some(s) = self.samples.get(self.cursor) else {
+        let Some(s) = self.plan.pop(&self.tracks) else {
             return if self.unread_fragments {
                 Err(crate::error::Error::Mp4Invalid.into())
             } else {
                 Ok(None)
             };
         };
-        self.cursor += 1;
         // `s.size`/`s.offset` come from the untrusted stsz/stco tables; reject a
         // sample that claims to extend past EOF before allocating its buffer, so a
         // crafted size can't force a multi-GB allocation the read would then fail.
@@ -1338,10 +1482,10 @@ fn mpeg_audio_layer<R: Read + Seek>(file: &mut R, file_len: u64, offset: u64) ->
 /// Nearest standard frame rate (the muxer's table) to the mean `stts` delta, else `Unknown`.
 // Mean over deltas within 1 tick of the median: a 1 kHz timescale rounds 41.708 ms frames
 // to a 41/42 ms pattern, while one long final sample must not skew the rate.
-fn frame_rate_from_stts(timescale: u32, durations: &[u32]) -> FrameRate {
+fn frame_rate_from_stts(timescale: u32, runs: &[(u32, u32)]) -> FrameRate {
     let mut hist: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
-    for &d in durations.iter().filter(|&&d| d > 0) {
-        *hist.entry(d as u64).or_default() += 1;
+    for &(count, d) in runs.iter().filter(|&&(count, d)| count > 0 && d > 0) {
+        *hist.entry(d.into()).or_default() += u64::from(count);
     }
     let total: u64 = hist.values().sum();
     if total == 0 {
@@ -1468,11 +1612,14 @@ impl<'a> SizeTable<'a> {
         }
     }
 
-    fn parse(&self, n: usize) -> Vec<u32> {
+    // The sizes of the first `n` samples; `n` is at most `declared` and `held`.
+    fn sizes(&self, n: usize) -> Sizes {
         if self.compact {
-            parse_stz2(self.body, n)
+            Sizes::Each(parse_stz2(self.body, n))
+        } else if self.fixed {
+            Sizes::One(be32(self.body, 4))
         } else {
-            parse_stsz(self.body, n)
+            Sizes::Each(parse_stsz(self.body, n))
         }
     }
 }
@@ -1562,32 +1709,26 @@ fn runs_capacity(runs: &[(usize, usize, usize, u32)]) -> u64 {
         .fold(0, u64::saturating_add)
 }
 
-/// Reconstruct per-sample file offsets from sizes + chunk offsets + the `stsc` runs.
-fn place_samples(
-    sizes: &[u32],
+// The chunks the first `n` samples lie in, in order, and per run where its chunks end.
+fn used_chunks(
     runs: &[(usize, usize, usize, u32)],
+    n: usize,
     chunk_at: impl Fn(usize) -> u64,
-) -> Vec<u64> {
-    let mut offsets = Vec::with_capacity(sizes.len());
-    let mut sizes = sizes.iter();
+) -> (Vec<(usize, u32)>, Vec<u64>) {
+    let mut used = Vec::new();
+    let mut chunks = Vec::new();
+    let mut left = n as u64;
     for &(_, start, end, per) in runs {
-        for chunk in start..end {
-            let mut off = chunk_at(chunk);
-            for _ in 0..per {
-                let Some(&size) = sizes.next() else {
-                    return offsets;
-                };
-                offsets.push(off);
-                // `off`/`size` are untrusted; saturate so a crafted co64 offset near
-                // u64::MAX can't overflow-panic (the read() EOF guard rejects it later).
-                off = off.saturating_add(u64::from(size));
-            }
+        if left == 0 {
+            break;
         }
+        let need = left.div_ceil(u64::from(per.max(1)));
+        let count = (end - start).min(need.min(usize::MAX as u64) as usize);
+        chunks.extend((start..start + count).map(&chunk_at));
+        used.push((chunks.len(), per));
+        left = left.saturating_sub((count as u64).saturating_mul(u64::from(per)));
     }
-    // Samples the stsc did not place have no known location: packing them after the last offset
-    // would read a frame from arbitrary file bytes. The list is then short; `from_reader` drops
-    // such a track by `runs_capacity` before it calls this.
-    offsets
+    (used, chunks)
 }
 
 // Samples the `stts` runs cover, without expanding them.
@@ -1641,59 +1782,27 @@ fn other_description_samples(
         .fold(0, u64::saturating_add)
 }
 
-/// stts → per-sample decode durations (expanded from run-length entries). `max`
-/// caps the expansion — the caller passes the track's real sample count, past which
-/// entries are never read (and an untrusted run-length must not grow the Vec).
-fn parse_stts(b: &[u8], max: usize) -> Vec<u32> {
-    // `< 8` vs `<= 8`: equivalent, see `table_entries`.
-    if b.len() < 8 {
-        return Vec::new();
-    }
-    let count = be32(b, 4) as usize;
+// `stts`/`ctts` as (samples, value) runs covering at most `n` samples, past which entries are
+// never read.
+fn timing_runs<T>(b: Option<&[u8]>, n: usize, value: impl Fn(u32) -> T) -> Vec<(u32, T)> {
     let mut out = Vec::new();
-    for i in 0..count {
-        let o = 8 + i * 8;
-        if o + 8 > b.len() {
+    let mut left = n as u64;
+    for e in table_entries(b.unwrap_or_default(), 8).chunks_exact(8) {
+        if left == 0 {
             break;
         }
-        let n = be32(b, o);
-        let delta = be32(b, o + 4);
-        for _ in 0..n {
-            if out.len() >= max {
-                return out;
-            }
-            out.push(delta);
+        let count = u64::from(be32(e, 0)).min(left);
+        if count > 0 {
+            out.push((count as u32, value(be32(e, 4))));
+            left -= count;
         }
     }
     out
 }
 
-/// ctts → per-sample composition offsets (version 0 unsigned / version 1 signed).
-/// `max` caps the expansion, as in [`parse_stts`].
-fn parse_ctts(b: &[u8], max: usize) -> Vec<i32> {
-    // `< 8` vs `<= 8`: equivalent, see `table_entries`.
-    if b.len() < 8 {
-        return Vec::new();
-    }
-    // version 0 = unsigned, version 1 = signed offsets; the u32→i32 bit-cast
-    // reads both correctly (real composition offsets fit in i32 either way).
-    let count = be32(b, 4) as usize;
-    let mut out = Vec::new();
-    for i in 0..count {
-        let o = 8 + i * 8;
-        if o + 8 > b.len() {
-            break;
-        }
-        let n = be32(b, o);
-        let offset = be32(b, o + 4) as i32;
-        for _ in 0..n {
-            if out.len() >= max {
-                return out;
-            }
-            out.push(offset);
-        }
-    }
-    out
+// Samples the runs cover.
+fn covered<T>(runs: &[(u32, T)]) -> u64 {
+    runs.iter().map(|&(count, _)| u64::from(count)).sum()
 }
 
 /// stss → set of 1-based sync sample numbers, at most `max` of them (numbers rise, so a

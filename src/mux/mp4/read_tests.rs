@@ -206,28 +206,7 @@ fn read_rejects_sample_offset_past_eof() {
 // `read_moov`'s. Exactly-the-cap must still be allowed.
 #[test]
 fn stream_read_allows_a_sample_of_exactly_max_alloc_bytes() {
-    use crate::disc::DiscTitle;
-
-    let mut rd = Mp4Reader {
-        file: FakeBigReader {
-            prefix: Vec::new(),
-            pos: 0,
-            len: MAX_ALLOC_BYTES + 4096,
-        },
-        file_len: MAX_ALLOC_BYTES + 4096,
-        title: DiscTitle::empty(),
-        samples: vec![SampleRef {
-            track: 0,
-            offset: 0,
-            size: MAX_ALLOC_BYTES as u32,
-            pts_ns: 0,
-            dts_ns: 0,
-            keyframe: true,
-        }],
-        cursor: 0,
-        damage: Damage::default(),
-        unread_fragments: false,
-    };
+    let mut rd = one_sample_reader(MAX_ALLOC_BYTES + 4096, MAX_ALLOC_BYTES as u32);
     let frame = rd
         .read()
         .expect("exactly MAX_ALLOC_BYTES must be allowed")
@@ -239,28 +218,7 @@ fn stream_read_allows_a_sample_of_exactly_max_alloc_bytes() {
 // exactly at the cap.
 #[test]
 fn stream_read_rejects_a_sample_one_byte_over_max_alloc_bytes() {
-    use crate::disc::DiscTitle;
-
-    let mut rd = Mp4Reader {
-        file: FakeBigReader {
-            prefix: Vec::new(),
-            pos: 0,
-            len: MAX_ALLOC_BYTES + 4096,
-        },
-        file_len: MAX_ALLOC_BYTES + 4096,
-        title: DiscTitle::empty(),
-        samples: vec![SampleRef {
-            track: 0,
-            offset: 0,
-            size: (MAX_ALLOC_BYTES + 1) as u32,
-            pts_ns: 0,
-            dts_ns: 0,
-            keyframe: true,
-        }],
-        cursor: 0,
-        damage: Damage::default(),
-        unread_fragments: false,
-    };
+    let mut rd = one_sample_reader(MAX_ALLOC_BYTES + 4096, (MAX_ALLOC_BYTES + 1) as u32);
     let err = rd.read().unwrap_err();
     assert_eq!(
         err.kind(),
@@ -1568,12 +1526,16 @@ fn edit_list_media_time_shifts_the_presentation_timeline() {
     let trak = trak_with_elst(&audio_trak(48_000), &elst_v0(&[(0, 1024)]));
     let moov = mp4_box(b"moov", &trak);
     let rd = Mp4Reader::from_reader(Cursor::new(moov), "elst".into()).unwrap();
-    assert_eq!(rd.samples.len(), 1);
+    assert_eq!(rd.all_samples().len(), 1);
     // media_time 1024 at 48 kHz trims 1024 ticks off the front, so the first
     // sample sits 1024 ticks BEFORE the presentation origin.
     let want = -(1024i128 * NS / 48_000) as i64;
-    assert_eq!(rd.samples[0].pts_ns, want, "media_time must shift the pts");
-    assert_eq!(rd.samples[0].dts_ns, want, "and the dts with it");
+    assert_eq!(
+        rd.all_samples()[0].pts_ns,
+        want,
+        "media_time must shift the pts"
+    );
+    assert_eq!(rd.all_samples()[0].dts_ns, want, "and the dts with it");
     assert_ne!(want, 0, "the shift is observable");
 }
 
@@ -1590,9 +1552,10 @@ fn empty_edit_delays_presentation_in_movie_timescale() {
     moov_payload.extend_from_slice(&trak);
     let moov = mp4_box(b"moov", &moov_payload);
     let rd = Mp4Reader::from_reader(Cursor::new(moov), "empty-edit".into()).unwrap();
-    assert_eq!(rd.samples.len(), 1);
+    assert_eq!(rd.all_samples().len(), 1);
     assert_eq!(
-        rd.samples[0].pts_ns, 40_000_000,
+        rd.all_samples()[0].pts_ns,
+        40_000_000,
         "a 40 ms empty edit delays the track by 40 ms"
     );
 }
@@ -1604,8 +1567,8 @@ fn no_edit_list_leaves_the_timeline_at_zero() {
     use std::io::Cursor;
     let moov = mp4_box(b"moov", &audio_trak(48_000));
     let rd = Mp4Reader::from_reader(Cursor::new(moov), "no-elst".into()).unwrap();
-    assert_eq!(rd.samples[0].pts_ns, 0);
-    assert_eq!(rd.samples[0].dts_ns, 0);
+    assert_eq!(rd.all_samples()[0].pts_ns, 0);
+    assert_eq!(rd.all_samples()[0].dts_ns, 0);
 }
 
 /// `elst` decoding: both versions, the entry count bounded by the box's own
@@ -1798,14 +1761,14 @@ fn stsz_sample_count_bounded_by_file_len() {
     // sample costs ~60 bytes of RAM, so one-sample-per-byte still let a 16 MiB
     // crafted file force a ~1 GiB allocation (64x amplification).
     assert!(
-        (rd.samples.len() as u64) <= file_len / MIN_FILE_BYTES_PER_SAMPLE,
+        (rd.all_samples().len() as u64) <= file_len / MIN_FILE_BYTES_PER_SAMPLE,
         "sample count {} must be bounded by file_len/{MIN_FILE_BYTES_PER_SAMPLE} \
              ({}), not by the count lie",
-        rd.samples.len(),
+        rd.all_samples().len(),
         file_len / MIN_FILE_BYTES_PER_SAMPLE
     );
     assert!(
-        rd.samples.len() < MAX_SAMPLE_COUNT,
+        rd.all_samples().len() < MAX_SAMPLE_COUNT,
         "a tiny file must not allocate the 16M MAX_SAMPLE_COUNT ceiling"
     );
 }
@@ -1826,12 +1789,12 @@ fn sample_index_ram_is_bounded_by_a_multiple_of_the_file() {
     let rd = Mp4Reader::from_reader(Cursor::new(file), "amp".into()).unwrap();
     // ~60 bytes of RAM per sample; assert the index cannot exceed ~4x the file.
     const RAM_PER_SAMPLE: u64 = 60;
-    let ram = rd.samples.len() as u64 * RAM_PER_SAMPLE;
+    let ram = rd.all_samples().len() as u64 * RAM_PER_SAMPLE;
     assert!(
         ram <= file_len * 4,
         "sample index RAM {ram} B from a {file_len} B file is more than 4x \
              amplification ({} samples)",
-        rd.samples.len()
+        rd.all_samples().len()
     );
 }
 
@@ -1931,7 +1894,7 @@ fn samples_from_two_tracks_are_interleaved_by_decode_time() {
     let mut body = audio_trak_missing(b"____");
     body.extend(audio_trak_missing(b"____"));
     let rd = Mp4Reader::from_reader(Cursor::new(mp4_box(b"moov", &body)), "two".into()).unwrap();
-    let order: Vec<usize> = rd.samples.iter().map(|s| s.track).collect();
+    let order: Vec<usize> = rd.all_samples().iter().map(|s| s.track).collect();
     assert_eq!(order, vec![0, 1, 0, 1, 0, 1]);
 }
 
@@ -1959,8 +1922,8 @@ fn stz2_sizes_populate_the_track_samples() {
     use std::io::Cursor;
     let moov = mp4_box(b"moov", &audio_trak_missing(b"stz2"));
     let rd = Mp4Reader::from_reader(Cursor::new(moov), "stz2".into()).unwrap();
-    assert_eq!(rd.samples.len(), 3);
-    assert_eq!(rd.samples[0].size, 10);
+    assert_eq!(rd.all_samples().len(), 3);
+    assert_eq!(rd.all_samples()[0].size, 10);
 }
 
 #[test]
@@ -2696,12 +2659,12 @@ fn sample_budget_is_shared_and_exhausted_across_tracks() {
 
     let rd = Mp4Reader::from_reader(Cursor::new(moov), "budget".into()).unwrap();
     assert_eq!(
-        rd.samples.len(),
+        rd.all_samples().len(),
         expected_initial_budget,
         "the first track alone must exhaust the whole initial budget"
     );
     assert_eq!(
-        rd.samples.iter().filter(|s| s.track == 1).count(),
+        rd.all_samples().iter().filter(|s| s.track == 1).count(),
         0,
         "the second track must be left with zero budget, not a grown or \
              partially-decremented one"
@@ -2719,7 +2682,11 @@ fn dropped_track_does_not_consume_the_shared_sample_budget() {
     traks.extend_from_slice(&audio_trak(48_000));
     let rd = Mp4Reader::from_reader(Cursor::new(mp4_box(b"moov", &traks)), "b".into()).unwrap();
     assert_eq!(rd.info().streams.len(), 1, "the stco-less track is dropped");
-    assert_eq!(rd.samples.len(), 1, "the valid track must keep its sample");
+    assert_eq!(
+        rd.all_samples().len(),
+        1,
+        "the valid track must keep its sample"
+    );
 }
 
 #[test]
@@ -3058,7 +3025,7 @@ fn a_table_of_small_samples_is_not_cut() {
     let mut file = mp4_box(b"mdat", &[0; 6000]);
     file.extend(mp4_box(b"moov", &trak));
     let rd = Mp4Reader::from_reader(std::io::Cursor::new(file), "small".into()).unwrap();
-    assert_eq!(rd.samples.len(), 1000);
+    assert_eq!(rd.all_samples().len(), 1000);
     assert_eq!(rd.errors(), 0);
 }
 
@@ -3083,7 +3050,7 @@ fn aliased_samples_are_bounded_by_the_file() {
     file.extend(mp4_box(b"moov", &[audio_trak(48_000), aliased].concat()));
     let rd = Mp4Reader::from_reader(std::io::Cursor::new(file), "alias".into()).unwrap();
     assert_eq!(rd.info().streams.len(), 1);
-    assert_eq!(rd.samples.len(), 1);
+    assert_eq!(rd.all_samples().len(), 1);
     assert_eq!(rd.errors(), 1);
 }
 
@@ -3102,7 +3069,7 @@ fn samples_under_a_second_description_are_counted() {
             &[(2, 1536)],
         );
         let rd = open_moov(&trak).unwrap();
-        assert_eq!(rd.samples.len(), 2);
+        assert_eq!(rd.all_samples().len(), 2);
         rd.errors()
     };
     assert_eq!(errors(6), 1);
@@ -3243,7 +3210,7 @@ fn a_small_file_may_reuse_its_samples() {
     let mut file = mp4_box(b"mdat", &[0; 4096]);
     file.extend(mp4_box(b"moov", &trak));
     let rd = Mp4Reader::from_reader(std::io::Cursor::new(file), "reuse".into()).unwrap();
-    assert_eq!(rd.samples.len(), 64);
+    assert_eq!(rd.all_samples().len(), 64);
 }
 
 #[test]
@@ -3271,7 +3238,7 @@ fn a_pcm_track_is_listed_without_indexing_its_frames() {
     pcm[at..at + 4].copy_from_slice(b"sowt");
     let rd = open_moov(&[audio_trak(48_000), pcm].concat()).unwrap();
     assert_eq!(rd.info().streams.len(), 2);
-    assert_eq!(rd.samples.len(), 1);
+    assert_eq!(rd.all_samples().len(), 1);
     assert_eq!(crate::pes::PesSource::errors(&rd), 0);
 }
 
@@ -3289,7 +3256,7 @@ fn a_compact_size_table_is_bounded_by_the_file_size() {
     let trak = with_stbl_box(trak, &mp4_box(b"stz2", &stz2));
     let file_len = mp4_box(b"moov", &trak).len();
     let rd = open_moov(&trak).unwrap();
-    assert_eq!(rd.samples.len(), file_len / 4);
+    assert_eq!(rd.all_samples().len(), file_len / 4);
     assert_eq!(crate::pes::PesSource::errors(&rd), 1);
 }
 
@@ -3357,7 +3324,7 @@ fn a_cut_stss_is_counted_and_keeps_a_sync_sample() {
         let trak = with_stbl_box(audio_trak_missing(b"____"), &mp4_box(b"stss", &stss));
         let rd = open_moov(&trak).unwrap();
         assert_eq!(rd.errors(), 1, "{stss:?}");
-        let keys: Vec<bool> = rd.samples.iter().map(|s| s.keyframe).collect();
+        let keys: Vec<bool> = rd.all_samples().iter().map(|s| s.keyframe).collect();
         assert_eq!(keys, want, "{stss:?}");
     }
 }
@@ -3393,7 +3360,7 @@ fn a_dropped_track_uses_up_the_sample_budget() {
     let len = file.len();
     let rd = Mp4Reader::from_reader(std::io::Cursor::new(file), "spent".into()).unwrap();
     assert_eq!(rd.info().streams.len(), 1);
-    assert_eq!(rd.samples.len(), len / 16 - 600);
+    assert_eq!(rd.all_samples().len(), len / 16 - 600);
 }
 
 #[test]
@@ -3483,7 +3450,7 @@ fn open_with_stsc_count(
 fn a_cut_stsc_is_counted() {
     let rd = open_with_stsc_count(&[10; 3], &[0, 20], 2);
     assert_eq!(rd.errors(), 1);
-    assert_eq!(rd.samples.len(), 3);
+    assert_eq!(rd.all_samples().len(), 3);
     assert_eq!(rd.lost_bytes(), 0);
     assert_eq!(open_with_stsc_count(&[10; 3], &[0, 20], 1).errors(), 0);
 }
@@ -3493,7 +3460,7 @@ fn a_cut_stsc_is_counted() {
 fn a_cut_stsc_leaves_out_samples_of_unknown_place() {
     let rd = open_with_stsc_count(&[10; 7], &[0, 20, 40, 50, 60], 2);
     assert_eq!(rd.errors(), 1);
-    assert_eq!(rd.samples.len(), 2);
+    assert_eq!(rd.all_samples().len(), 2);
     assert_eq!(rd.lost_bytes(), 50);
 }
 
@@ -3597,5 +3564,78 @@ fn parse_stsc(b: &[u8]) -> Vec<(u32, u32)> {
 
 fn sample_offsets(sizes: &[u32], chunks: &[u64], stsc: &[(u32, u32)]) -> Vec<u64> {
     let runs = stsc_runs(stsc.iter().copied(), chunks.len(), sizes.len());
-    place_samples(sizes, &runs, |i| chunks[i])
+    let (runs, chunks) = used_chunks(&runs, sizes.len(), |i| chunks[i]);
+    let track = TrackTables {
+        track: 0,
+        n: sizes.len(),
+        sizes: Sizes::Each(sizes.to_vec()),
+        runs,
+        chunks,
+        stts: Vec::new(),
+        ctts: Vec::new(),
+        sync: None,
+        edit_ticks: 0,
+        timescale: 1,
+    };
+    let mut at = At::default();
+    std::iter::from_fn(|| track.next(&mut at))
+        .map(|s| s.offset)
+        .collect()
+}
+
+fn parse_stts(b: &[u8], max: usize) -> Vec<u32> {
+    expand(&timing_runs(Some(b), max, |delta| delta))
+}
+
+fn parse_ctts(b: &[u8], max: usize) -> Vec<i32> {
+    expand(&timing_runs(Some(b), max, |offset| offset as i32))
+}
+
+fn expand<T: Copy>(runs: &[(u32, T)]) -> Vec<T> {
+    (runs.iter())
+        .flat_map(|&(count, value)| std::iter::repeat_n(value, count as usize))
+        .collect()
+}
+
+// One sample per duration, as the table-driven reader would see them.
+fn frame_rate_from_stts(timescale: u32, durations: &[u32]) -> FrameRate {
+    let runs: Vec<(u32, u32)> = durations.iter().map(|&d| (1, d)).collect();
+    super::frame_rate_from_stts(timescale, &runs)
+}
+
+impl<R: Read + Seek> Mp4Reader<R> {
+    // Every sample, in the order `read` emits them.
+    fn all_samples(&self) -> Vec<SampleRef> {
+        let mut plan = Plan::new(&self.tracks);
+        std::iter::from_fn(|| plan.pop(&self.tracks)).collect()
+    }
+}
+
+// A reader over `len` zero bytes with one sample of `size` bytes queued at offset 0.
+fn one_sample_reader(len: u64, size: u32) -> Mp4Reader<FakeBigReader> {
+    let tracks = vec![TrackTables {
+        track: 0,
+        n: 1,
+        sizes: Sizes::One(size),
+        runs: vec![(1, 1)],
+        chunks: vec![0],
+        stts: Vec::new(),
+        ctts: Vec::new(),
+        sync: None,
+        edit_ticks: 0,
+        timescale: 1,
+    }];
+    Mp4Reader {
+        file: FakeBigReader {
+            prefix: Vec::new(),
+            pos: 0,
+            len,
+        },
+        file_len: len,
+        title: DiscTitle::empty(),
+        plan: Plan::new(&tracks),
+        tracks,
+        damage: Damage::default(),
+        unread_fragments: false,
+    }
 }
