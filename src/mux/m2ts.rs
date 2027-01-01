@@ -88,7 +88,7 @@ enum Repack {
     Adts([u8; 7]),
 }
 
-fn stream_pid(s: &DiscStream) -> u16 {
+pub(super) fn stream_pid(s: &DiscStream) -> u16 {
     match s {
         DiscStream::Video(v) => v.pid,
         DiscStream::Audio(a) => a.pid,
