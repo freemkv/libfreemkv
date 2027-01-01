@@ -126,10 +126,13 @@ impl TrueHdParser {
         if is_major_sync {
             let ms = &au[4..];
             let Some(mshdr) = mlp_major_sync_header_size(ms) else {
-                // A major sync too short to hold its header can't be CRC-validated
-                // — NOT a safe resync/re-init point. Treat as unverifiable, not a
-                // clean major sync.
-                return AuCheck::Unverifiable;
+                // Too short to hold its own header: no resync point. Against a proven baseline its
+                // length is damaged; before one, nothing can be judged.
+                return if self.num_substreams.is_some() {
+                    AuCheck::Corrupt(DropReason::Length)
+                } else {
+                    AuCheck::Unverifiable
+                };
             };
             if !mlp_major_sync_crc_ok(ms, mshdr) {
                 // A failing checksum is only trustworthy once a validated baseline
@@ -612,8 +615,8 @@ enum AuCheck {
     ValidMajorSync { format_info: Option<u32> },
     /// A valid (parity-OK) non-major-sync access unit.
     Ok,
-    /// Cannot be judged: a major sync too short to check, or any unit before the first valid
-    /// major sync (a failed CRC included). Never dropped on its own, and no resync point.
+    /// Cannot be judged: any unit before the first valid major sync (one too short to check or
+    /// with a failed CRC included). Never dropped on its own, and no resync point.
     Unverifiable,
 }
 
