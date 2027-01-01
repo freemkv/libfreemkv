@@ -592,7 +592,11 @@ impl CodecParser for DtsParser {
                 if pes.discontinuity {
                     gap_carry
                 } else {
-                    self.continuation_base_ns()
+                    // The newest timestamp buffered, else the running base.
+                    self.acc
+                        .last_pts_at(self.acc.len())
+                        .filter(|_| self.pending_pts != PTS_UNSET)
+                        .unwrap_or_else(|| self.continuation_base_ns())
                 }
             });
 
