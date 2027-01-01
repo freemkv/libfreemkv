@@ -11,11 +11,10 @@
 
 use super::boxes::bx;
 use crate::disc::Codec;
+use crate::mux::codec::ac3::EAC3_REDUCED_RATES;
 
 /// AC-3 / E-AC-3 sample rates indexed by `fscod` (byte-4 bits 7-6).
 const FSCOD_RATES: [u32; 3] = [48_000, 44_100, 32_000];
-/// E-AC-3 reduced rates indexed by `fscod2` (byte-4 bits 5-4) when `fscod == 3`.
-const EAC3_REDUCED_RATES: [u32; 4] = [24_000, 22_050, 16_000, 48_000];
 pub(super) use crate::mux::codec::ac3::ACMOD_CHANNELS;
 // Lowest `bsid` that is Annex-E (E-AC-3); 8 is AC-3, 9/10 are Annex D.
 const EAC3_MIN_BSID: u8 = 11;

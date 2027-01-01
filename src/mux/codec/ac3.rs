@@ -18,7 +18,7 @@ const SAMPLE_RATES: [u32; 4] = [48_000, 44_100, 32_000, 48_000];
 
 /// E-AC-3 reduced sample rates indexed by fscod2 (byte-4 bits `[5:4]`), used when
 /// fscod==3. Index 3 is reserved; we fall back to 48 kHz for it.
-const EAC3_REDUCED_RATES: [u32; 4] = [24_000, 22_050, 16_000, 48_000];
+pub(crate) const EAC3_REDUCED_RATES: [u32; 4] = [24_000, 22_050, 16_000, 48_000];
 
 // Minimum byte length of a valid (E-)AC-3 frame: syncword (2) + BSI header
 // (~4). Rejects the frmsiz=0/1 sub-header junk `eac3_frame_size` could
@@ -208,6 +208,11 @@ impl Ac3Parser {
         None
     }
 
+    // Whether the stream's frames may differ in size by a word: not at 48 or 32 kHz (fscod 0, 2).
+    fn uneven_frames(&self) -> bool {
+        self.head.is_none_or(|h| matches!(h[0] >> 6, 1 | 3))
+    }
+
     // Clock for the unit that starts after `skipped` bytes no unit owns. Whole units' worth of
     // them were lost: they are counted and take their time. `own` is this PES's timestamp and
     // the skipped bytes inside it, when the unit is the first to start in the PES.
@@ -219,7 +224,8 @@ impl Ac3Parser {
         own: Option<(i64, usize)>,
         clock: i64,
     ) -> i64 {
-        let units = |n: usize| unit.map_or(0, |u| lost_units(n, u));
+        let uneven = self.uneven_frames();
+        let units = |n: usize| unit.map_or(0, |u| lost_units(n, u, uneven));
         let lost = units(skipped);
         let pts = match own {
             Some((p, inside)) => p + units(inside) * dur_ns,
@@ -578,10 +584,11 @@ impl Ac3Parser {
         // Bytes no unit owned, the cut frame included: whole units of them were lost. With no
         // good unit to measure by, more than any frame holds is at least one.
         let unowned = std::mem::take(&mut self.skipped) + acc.len() - out.keep_from;
+        let uneven = self.uneven_frames();
         let (lost, dur_ns, bytes) = match self.last_good {
             // Less than one unit is the frame the gap or the end cut.
             Some(g) if unowned < g.bytes => (0, g.dur_ns, g.bytes),
-            Some(g) => (lost_units(unowned, g.bytes), g.dur_ns, g.bytes),
+            Some(g) => (lost_units(unowned, g.bytes, uneven), g.dur_ns, g.bytes),
             None => (
                 i64::from(unowned > MAX_FRAME_BYTES && self.tally.is_untouched()),
                 0,
@@ -597,10 +604,15 @@ impl Ac3Parser {
     }
 }
 
-// Whole units of `unit` bytes in `n` lost ones. Slack: 44.1 kHz frames alternate between two
-// sizes one word apart, so at most two bytes a unit, and never more than 1/64.
-fn lost_units(n: usize, unit: usize) -> i64 {
-    ((n + (n / 64).min(2 * (n / unit + 1))) / unit) as i64
+// Whole units of `unit` bytes in `n` lost ones. `uneven`: 44.1 kHz frames alternate between two
+// sizes one word apart, so allow two bytes a unit, and never more than 1/64.
+fn lost_units(n: usize, unit: usize, uneven: bool) -> i64 {
+    let slack = if uneven {
+        (n / 64).min(2 * (n / unit + 1))
+    } else {
+        0
+    };
+    ((n + slack) / unit) as i64
 }
 
 // A PES timestamp, for the first access unit starting in that PES's bytes (`at..until`).
