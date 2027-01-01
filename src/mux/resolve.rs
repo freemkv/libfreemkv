@@ -153,106 +153,38 @@ impl StreamUrl {
 
 /// Parse a URL string into a typed StreamUrl.
 pub fn parse_url(url: &str) -> StreamUrl {
-    // `disk://` is an accepted alias for `disc://` (identical behavior):
-    // empty = auto-detect, path = device. Windows users commonly type
-    // `disk://i:` after the drive-letter convention; honor both spellings.
-    if let Some(rest) = url
-        .strip_prefix("disc://")
-        .or_else(|| url.strip_prefix("disk://"))
-    {
-        return if rest.is_empty() {
-            StreamUrl::Disc { device: None }
-        } else {
-            StreamUrl::Disc {
-                device: Some(PathBuf::from(rest)),
-            }
-        };
-    }
-    if let Some(rest) = url.strip_prefix("m2ts://") {
-        return StreamUrl::M2ts {
-            path: PathBuf::from(rest),
-        };
-    }
-    if let Some(rest) = url.strip_prefix("mkv://") {
-        return StreamUrl::Mkv {
-            path: PathBuf::from(rest),
-        };
-    }
-    if let Some(rest) = url.strip_prefix("mp4://") {
-        return StreamUrl::Mp4 {
-            path: PathBuf::from(rest),
-        };
-    }
-    if let Some(rest) = url.strip_prefix("mpg://") {
-        return StreamUrl::Mpg {
-            path: PathBuf::from(rest),
-        };
-    }
-    if let Some(rest) = url.strip_prefix("network://") {
-        return StreamUrl::Network {
+    let (scheme, rest) = url.split_once("://").unwrap_or_default();
+    let path = PathBuf::from(rest);
+    match scheme {
+        // `disk://` is an accepted alias for `disc://` (identical behavior):
+        // empty = auto-detect, path = device. Windows users commonly type
+        // `disk://i:` after the drive-letter convention; honor both spellings.
+        "disc" | "disk" => StreamUrl::Disc {
+            device: (!rest.is_empty()).then_some(path),
+        },
+        "m2ts" => StreamUrl::M2ts { path },
+        "mkv" => StreamUrl::Mkv { path },
+        "mp4" => StreamUrl::Mp4 { path },
+        "mpg" => StreamUrl::Mpg { path },
+        "network" => StreamUrl::Network {
             addr: rest.to_string(),
-        };
-    }
-    if let Some(rest) = url.strip_prefix("null://") {
-        // null:// / stdio:// are scheme-only; a trailing path is
-        // malformed and must fall through to Unknown rather than be
-        // silently discarded.
-        if rest.is_empty() {
-            return StreamUrl::Null;
-        }
-    }
-    if let Some(rest) = url.strip_prefix("stdio://")
-        && rest.is_empty()
-    {
-        return StreamUrl::Stdio;
-    }
-    if let Some(rest) = url.strip_prefix("iso://") {
-        return StreamUrl::Iso {
-            path: PathBuf::from(rest),
-        };
-    }
-    if let Some(rest) = url.strip_prefix("dir://") {
-        return StreamUrl::Dir {
-            path: PathBuf::from(rest),
-        };
-    }
-    if let Some(rest) = url.strip_prefix("demux://") {
-        return StreamUrl::Demux {
-            dir: PathBuf::from(rest),
-        };
-    }
-    if let Some(rest) = url.strip_prefix("video://") {
-        return StreamUrl::Video {
-            dir: PathBuf::from(rest),
-        };
-    }
-    if let Some(rest) = url.strip_prefix("audio://") {
-        return StreamUrl::Audio {
-            dir: PathBuf::from(rest),
-        };
-    }
-    if let Some(rest) = url.strip_prefix("sub://") {
-        return StreamUrl::Sub {
-            dir: PathBuf::from(rest),
-        };
-    }
-    if let Some(rest) = url.strip_prefix("chapters://") {
-        return StreamUrl::Chapters {
-            path: PathBuf::from(rest),
-        };
-    }
-    if let Some(rest) = url.strip_prefix("json://") {
-        return StreamUrl::Json {
-            path: PathBuf::from(rest),
-        };
-    }
-    if let Some(rest) = url.strip_prefix("fvi://") {
-        return StreamUrl::Fvi {
-            path: PathBuf::from(rest),
-        };
-    }
-    StreamUrl::Unknown {
-        raw: url.to_string(),
+        },
+        // null:// / stdio:// are scheme-only; a trailing path is malformed and must
+        // fall through to Unknown rather than be silently discarded.
+        "null" if rest.is_empty() => StreamUrl::Null,
+        "stdio" if rest.is_empty() => StreamUrl::Stdio,
+        "iso" => StreamUrl::Iso { path },
+        "dir" => StreamUrl::Dir { path },
+        "demux" => StreamUrl::Demux { dir: path },
+        "video" => StreamUrl::Video { dir: path },
+        "audio" => StreamUrl::Audio { dir: path },
+        "sub" => StreamUrl::Sub { dir: path },
+        "chapters" => StreamUrl::Chapters { path },
+        "json" => StreamUrl::Json { path },
+        "fvi" => StreamUrl::Fvi { path },
+        _ => StreamUrl::Unknown {
+            raw: url.to_string(),
+        },
     }
 }
 
