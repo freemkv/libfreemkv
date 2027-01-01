@@ -180,19 +180,23 @@ fn walk(dir: &Path, disc_path: &str, depth: u32, entries: &mut usize) -> Result<
         },
     };
 
-    let mut read: Vec<_> = std::fs::read_dir(dir)
-        .map_err(io_at(dir))?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(io_at(dir))?;
+    let mut read = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(io_at(dir))? {
+        let entry = entry.map_err(io_at(dir))?;
+        if is_excluded(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
+        if *entries + read.len() >= MAX_ENTRIES {
+            return Err(Error::DirImageTooLarge);
+        }
+        read.push(entry);
+    }
     // Deterministic order: the same folder must always produce the same image
     // (readdir order is filesystem- and even mount-dependent).
     read.sort_by_key(|e| e.file_name());
 
     for entry in read {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if is_excluded(&name) {
-            continue;
-        }
         // `file_type()` does NOT follow symlinks; `metadata()` does. A symlink to
         // a file is materialized as that file; a symlink to a directory is
         // skipped — following one can loop, and UDF has no link this maps onto.
