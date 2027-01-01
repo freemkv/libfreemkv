@@ -22,17 +22,7 @@ pub(crate) use allow::CleanupCtx;
 /// The SCSI status and sense behind `e`. Status 0 means the error carries no SCSI context; an
 /// I/O error or a missing device counts as a transport failure (`FFh`), never as a bad sector.
 pub fn extract_scsi_context(e: &Error) -> (u8, Option<crate::scsi::ScsiSense>) {
-    match e {
-        Error::ScsiError { status, sense, .. } => (*status, *sense),
-        Error::DiscRead { status, sense, .. } => (status.unwrap_or(0), *sense),
-        // A failed `ioctl(SG_IO)` or vanished device is a dead-bus fault, not a
-        // recoverable bad sector — map to SCSI_STATUS_TRANSPORT_FAILURE so sweep /
-        // patch / fill_extents abort the pass instead of zero-filling a wedged device.
-        Error::IoError { .. } | Error::DeviceNotFound { .. } => {
-            (crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE, None)
-        }
-        _ => (0, None),
-    }
+    (e.scsi_status().unwrap_or(0), e.scsi_sense().copied())
 }
 
 // The system refused the command; the drive never saw it.
