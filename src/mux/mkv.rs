@@ -2109,9 +2109,9 @@ impl<W: Write + Seek> MkvMuxer<W> {
             Some(b) => b,
             None => {
                 if !is_video_key {
-                    // No cluster can open yet (clusters start on a track-0
-                    // keyframe). Drop this frame as before, but count it so an
-                    // all-dropped run surfaces as an error at finish().
+                    // No cluster can open yet: that takes a keyframe on the cluster-driving track
+                    // (the primary video, or track 0 without video). Drop and count, so an
+                    // all-dropped run is an error at finish().
                     self.dropped_pre_cluster += 1;
                     return Ok(());
                 }

@@ -90,8 +90,8 @@ impl Colour {
     }
 }
 
-/// Scan type for the header `stream.scan` member. `"mbaff"` is reachable only for codecs that
-/// signal it; MPEG-2 / disc video resolves to `progressive` / `interlaced`.
+/// Scan type for the header `stream.scan` member: `progressive` or `interlaced`. MBAFF is not
+/// told apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scan {
     Progressive,

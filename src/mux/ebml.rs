@@ -385,10 +385,9 @@ pub fn read_uint_val(r: &mut impl Read, len: usize) -> io::Result<u64> {
     Ok(val)
 }
 
-/// Read a float value. EBML floats are exactly 0, 4, or 8 bytes; any other
-/// length is rejected as [`Error::MkvSourceInvalid`](crate::Error::MkvSourceInvalid) and exactly the float width is
-/// consumed (so a malformed element never under- or over-reads and desyncs the
-/// rest of the parent element).
+/// Read a float value. EBML floats are exactly 0, 4, or 8 bytes. Any other length is rejected
+/// as [`Error::MkvSourceInvalid`](crate::Error::MkvSourceInvalid) with NOTHING read, so the caller must stop: the
+/// payload is still ahead in the reader.
 pub fn read_float_val(r: &mut impl Read, len: usize) -> io::Result<f64> {
     match len {
         0 => Ok(0.0),
@@ -409,9 +408,9 @@ pub fn read_float_val(r: &mut impl Read, len: usize) -> io::Result<f64> {
 /// Read a UTF-8 string value of `len` bytes.
 pub fn read_string_val(r: &mut impl Read, len: usize) -> io::Result<String> {
     let mut buf = read_exact_bounded(r, len)?;
-    // Strip trailing nulls
-    while buf.last() == Some(&0) {
-        buf.pop();
+    // The value ends at the first Null Octet; what follows is padding (RFC 8794 §13).
+    if let Some(end) = buf.iter().position(|&b| b == 0) {
+        buf.truncate(end);
     }
     // Library rule: errors are numeric variants, never English strings.
     // A non-UTF-8 string element is malformed input → MkvSourceInvalid.
@@ -423,10 +422,13 @@ pub fn read_binary_val(r: &mut impl Read, len: usize) -> io::Result<Vec<u8>> {
     read_exact_bounded(r, len)
 }
 
+// Most bytes reserved on the word of an element's (untrusted) size; a longer body grows.
+const READ_RESERVE_MAX: usize = 1 << 20;
+
 // Reads exactly `len` bytes without trusting `len` to size the allocation up front (an
 // attacker-controlled EBML size could claim gigabytes).
 fn read_exact_bounded(r: &mut impl Read, len: usize) -> io::Result<Vec<u8>> {
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(len.min(READ_RESERVE_MAX));
     let got = r.take(len as u64).read_to_end(&mut buf)?;
     if got != len {
         // A truncated element is malformed input. Use the typed crate error
@@ -497,10 +499,9 @@ pub const CODEC_ID: u32 = 0x86;
 pub const CODEC_PRIVATE: u32 = 0x63A2;
 pub const TRACK_NAME: u32 = 0x536E;
 pub const DEFAULT_DURATION: u32 = 0x23_E383;
-/// DefaultDecodedFieldDuration — nanoseconds per FIELD (half a frame for
-/// interlaced content). Emitting it on an interlaced track tells a reader the
-/// field rate so it stops halving the frame rate (Windows shell shows 12.5 fps
-/// for a 25 fps 576i stream without it). RFC 9559 / Matroska v4.
+/// DefaultDecodedFieldDuration: nanoseconds per FIELD (RFC 9559). No production track sets it:
+/// with it, Windows Explorer reported half the frame rate or "Variable" for interlaced video.
+/// See `MkvTrack::field_duration_ns`.
 pub const DEFAULT_DECODED_FIELD_DURATION: u32 = 0x23_4E7A;
 
 // Video
