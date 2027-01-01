@@ -309,6 +309,10 @@
 - MKV: every keyframe of video with long keyframe intervals can be seeked to.
 - MKV: one damaged timestamp no longer inflates the file's duration.
 - MKV: an audio track whose channel count is unknown is now reported in the log.
+- Folder copies: a crafted over-long file name can no longer write a file next to the chosen folder, or overwrite one there.
+- Folder copies with many small files flush each folder once instead of once per file.
+- Folder copies: when two disc files map to one name, the log names both.
+- Demux to a network share that stops answering ends with the real error (E9056), however many tracks are written, instead of waiting ten minutes.
 
 ## [1.8.15] — 2026-12-30
 
