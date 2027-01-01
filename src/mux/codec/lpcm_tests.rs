@@ -722,12 +722,12 @@ fn a_later_channel_count_is_dropped_and_counted() {
 }
 
 #[test]
-fn a_dvd_layout_change_is_reported_not_dropped() {
+fn a_dvd_layout_change_is_dropped_and_counted() {
     let mut p = LpcmParser::new_dvd();
     p.parse(&make_pes(dvd(0x05, &[0; 12]), Some(0)));
     let got = p.parse(&make_pes(dvd(0x01, &[1, 2, 3, 4]), None));
-    assert_eq!(all(&got), [1, 2, 3, 4]);
-    assert_eq!(p.dropped_frames(), 0);
+    assert!(got.is_empty());
+    assert_eq!(p.dropped_frames(), 1);
     assert_eq!(p.config_changes(), 1);
 }
 
@@ -789,4 +789,75 @@ fn a_24_bit_packet_with_empty_low_bytes_loses_nothing() {
     let got = p.parse(&make_pes(bd(3, 3, &[1, 2, 0, 4, 5, 0]), None));
     assert_eq!(all(&got), [1, 2, 4, 5]);
     assert_eq!(p.config_changes(), 0);
+}
+
+#[test]
+fn a_gap_on_an_empty_packet_drops_the_carried_block() {
+    let src: Vec<u8> = (0..20).collect();
+    let want = all(&LpcmParser::new_dvd().parse(&make_pes(dvd(0x81, &src[..12]), None)));
+    let mut p = LpcmParser::new_dvd();
+    p.parse(&make_pes(dvd(0x81, &src), None));
+    let mut gap = make_pes(Vec::new(), None);
+    gap.discontinuity = true;
+    p.parse(&gap);
+    let got = p.parse(&make_pes(dvd(0x81, &src[..12]), None));
+    assert_eq!(all(&got), want);
+}
+
+#[test]
+fn one_damaged_dvd_header_keeps_the_block_phase() {
+    let src: Vec<u8> = (0..60).collect(); // five 24-bit stereo blocks
+    let want = all(&LpcmParser::new_dvd().parse(&make_pes(dvd(0x81, &src), None)));
+    let mut p = LpcmParser::new_dvd();
+    p.parse(&make_pes(dvd(0x81, &src[..20]), None));
+    p.parse(&make_pes(dvd(0x80, &src[20..40]), None));
+    let got = p.parse(&make_pes(dvd(0x81, &src[40..]), None));
+    assert_eq!(all(&got), want[36..60]);
+    assert_eq!(p.dropped_frames(), 1);
+}
+
+// A DVD title whose tables declare one stereo 48 kHz LPCM track, and that track's parser.
+fn dvd_title_and_parser() -> (crate::disc::DiscTitle, Box<dyn CodecParser>) {
+    use crate::disc::{AudioChannels, AudioStream, Codec, LabelPurpose, SampleRate, Stream};
+    let mut title = crate::disc::DiscTitle::empty();
+    title.streams.push(Stream::Audio(AudioStream {
+        pid: 0xBDA0,
+        codec: Codec::Lpcm,
+        channels: AudioChannels::Stereo,
+        language: "eng".into(),
+        sample_rate: SampleRate::S48,
+        secondary: false,
+        purpose: LabelPurpose::Normal,
+        label: Default::default(),
+    }));
+    let (mut parsers, ..) =
+        crate::mux::resolve::build_demux_state(&title, crate::disc::ContentFormat::DvdPs);
+    (title, parsers.remove(0).1)
+}
+
+#[test]
+fn a_wrong_ifo_layout_is_corrected_from_the_packets() {
+    use crate::disc::{AudioChannels, Stream};
+    let (mut title, mut p) = dvd_title_and_parser();
+    let mut out = p.parse(&make_pes(dvd(0x00, &[1, 2]), Some(0)));
+    out.extend(p.parse(&make_pes(dvd(0x00, &[3, 4]), None)));
+    title.codec_privates = vec![p.codec_private()];
+    correct_title_layout(&mut title);
+    let Stream::Audio(a) = &title.streams[0] else {
+        panic!("the track is audio");
+    };
+    assert_eq!(a.channels, AudioChannels::Mono);
+    assert_eq!(all(&out), [1, 2, 3, 4]);
+    assert_eq!(p.lost_units(), 0);
+}
+
+#[test]
+fn a_damaged_first_dvd_packet_does_not_set_the_layout() {
+    let (_, mut p) = dvd_title_and_parser();
+    let mut out = p.parse(&make_pes(dvd(0x00, &[9, 9, 9, 9]), Some(0)));
+    out.extend(p.parse(&make_pes(dvd(0x01, &[1, 2, 3, 4]), None)));
+    out.extend(p.parse(&make_pes(dvd(0x01, &[1, 2, 3, 4]), None)));
+    assert_eq!(p.lost_units(), 1);
+    assert_eq!(all(&out), [1, 2, 3, 4, 1, 2, 3, 4]);
+    assert_eq!(p.codec_private().as_deref(), Some(&b"DVLP\x10"[..]));
 }

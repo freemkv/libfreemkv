@@ -2669,3 +2669,61 @@ fn a_false_dts_express_size_near_the_end_keeps_the_frames_behind_it() {
         assert_eq!(parser.lost_units(), 1, "gap {gap}");
     }
 }
+
+#[test]
+fn a_damaged_core_on_an_extended_track_is_not_glued_to_the_unit_before() {
+    let unit = [make_dts_core(512), make_exss(64, None)].concat();
+    let mut bad = unit.clone();
+    declare(&mut bad, 17);
+    let run = |data: Vec<u8>| {
+        let mut parser = DtsParser::new();
+        let mut frames = parser.parse(&make_pes(data, Some(90_000)));
+        frames.extend(parser.flush());
+        (frames, parser.lost_units())
+    };
+    let (frames, lost) = run([&unit[..], &bad, &unit, &unit].concat());
+    let lens: Vec<usize> = frames.iter().map(|f| f.data.len()).collect();
+    assert_eq!(lens, [576, 576, 576]);
+    assert_eq!(lost, 1);
+    let slots: Vec<i64> = frames
+        .iter()
+        .map(|f| f.pts_ns - pts_to_ns(90_000))
+        .collect();
+    assert_eq!(slots, [0, 2 * DTS_CORE_DUR_NS, 3 * DTS_CORE_DUR_NS]);
+
+    let (frames, lost) = run([&unit[..], &bad].concat());
+    let lens: Vec<usize> = frames.iter().map(|f| f.data.len()).collect();
+    assert_eq!(lens, [576]);
+    assert_eq!(lost, 1);
+}
+
+#[test]
+fn a_long_damaged_run_on_a_core_only_track_is_counted() {
+    let core = make_dts_core(2012);
+    // `before` cores, 120 000 bytes of junk in packets of 2000 (the first one flagged as
+    // following a gap when `gap`), then two cores.
+    let run = |before: usize, gap: bool| {
+        let mut parser = DtsParser::new();
+        let mut frames = Vec::new();
+        if before > 0 {
+            frames.extend(parser.parse(&make_pes(core.repeat(before), Some(90_000))));
+        }
+        for i in 0..60 {
+            let mut pes = make_pes(vec![0x11; 2000], None);
+            pes.discontinuity = gap && i == 0;
+            frames.extend(parser.parse(&pes));
+        }
+        frames.extend(parser.parse(&make_pes(core.repeat(2), None)));
+        frames.extend(parser.flush());
+        (frames.len(), parser.lost_units())
+    };
+    let (frames, lost) = run(3, false);
+    assert_eq!(frames, 5);
+    assert!(lost >= 57, "{lost} lost");
+    assert_eq!(
+        run(0, false).1,
+        0,
+        "nothing measures it before the first core"
+    );
+    assert_eq!(run(3, true).1, 0, "behind a gap it is the fragment left");
+}

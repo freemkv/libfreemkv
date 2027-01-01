@@ -2586,3 +2586,23 @@ fn packets_before_the_first_header_are_reported() {
     // Control: a track of raw packets only.
     assert!(reports(vec![vec![0x21, 0x10, 0x05]; 3]).is_empty());
 }
+
+#[test]
+fn a_false_first_header_does_not_set_the_config() {
+    let mut seed = 1;
+    let frames = [
+        frame48(&mut seed, 200),
+        frame48(&mut seed, 200),
+        frame48(&mut seed, 200),
+    ]
+    .concat();
+    let mut head = adts_frame(93);
+    head.resize(300, 0x55);
+
+    let mut clean = AdtsParser::new();
+    clean.parse(&make_pes(frames.clone(), Some(90_000)));
+    let mut p = AdtsParser::new();
+    p.parse(&make_pes([head, frames].concat(), Some(90_000)));
+    assert!(clean.codec_private().is_some());
+    assert_eq!(p.codec_private(), clean.codec_private());
+}

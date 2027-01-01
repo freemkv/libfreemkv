@@ -34,6 +34,7 @@ const AC3_SAMPLES_PER_FRAME: u32 = 1536;
 #[cfg(test)]
 thread_local! {
     static INNER_CRC_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OUTER_CRC_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 // Most syncwords tried inside one failed frame: bounds the CRC work on crafted input.
@@ -359,6 +360,8 @@ impl Ac3Parser {
                 {
                     self.frames_scanned += 1;
                 }
+                #[cfg(test)]
+                OUTER_CRC_BYTES.with(|c| c.set(c.get() + frame_size));
                 reason = ac3_drop_reason(&self.tally, &data[start..end], bsid);
             }
             let inner = if matches!(reason, Some(DropReason::Crc | DropReason::Bsid))

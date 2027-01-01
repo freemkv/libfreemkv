@@ -374,8 +374,18 @@ impl AudioFrames {
         *budget = left;
         #[cfg(test)]
         TWIN_BYTES.with(|c| c.set(c.get() + span));
-        let inner =
-            (1..span).any(|i| data[i] == 0xff && (self.sync.frame_len)(&data[i..]) == Some(n - i));
+        let inner = (1..span).any(|i| {
+            let d = &data[i..];
+            if d[0] != 0xff {
+                return false;
+            }
+            // MPEG bitrate index 0 (free format) is sized by a search for the next header.
+            #[cfg(test)]
+            if !self.sync.unframed && d.get(2).is_some_and(|b| b >> 4 == 0) {
+                TWIN_BYTES.with(|c| c.set(c.get() + d.len().min(1152 * 4)));
+            }
+            (self.sync.frame_len)(d) == Some(n - i)
+        });
         (inner, inner.then_some(at + n))
     }
 

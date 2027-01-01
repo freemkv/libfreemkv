@@ -883,3 +883,36 @@ fn only_a_false_sync_behind_a_gap_is_no_loss() {
         assert_eq!(p.lost_units(), lost, "{gap}");
     }
 }
+
+// A gap flagged on an empty packet still ends the run: the fragment behind it is no loss.
+#[test]
+fn a_gap_on_an_empty_packet_does_not_count_a_false_loss() {
+    let mut p = MpegAudioParser::new();
+    let mut f = p.parse(&make_pes(mp3_frame(), Some(90_000)));
+    let mut gap = make_pes(Vec::new(), None);
+    gap.discontinuity = true;
+    f.extend(p.parse(&gap));
+    let tail = [vec![0xAA; 217], mp3_frame().repeat(3)].concat();
+    f.extend(p.parse(&make_pes(tail, None)));
+    f.extend(p.flush());
+    assert_eq!(f.len(), 4);
+    assert_eq!(p.lost_units(), 0);
+}
+
+#[test]
+fn a_false_first_header_is_not_a_frame() {
+    let mut mp2 = mpa(3, 2, 8, 1, 0, 0);
+    mp2.resize(hdr(&mp2).expect("a valid header").bytes, 0x55);
+    let heads: [&[u8]; 2] = [
+        &[0xFF, 0xFB, 0x90, 0x00],
+        &[0xFF, 0x12, 0xFF, 0xFB, 0x90, 0x00],
+    ];
+    for head in heads {
+        let data = [head.to_vec(), vec![0x55; 500], mp2.repeat(3)].concat();
+        let mut p = MpegAudioParser::new();
+        let mut f = p.parse(&make_pes(data, Some(90_000)));
+        f.extend(p.flush());
+        assert_eq!(f.len(), 3, "head {head:02x?}");
+        assert!(f.iter().all(|fr| fr.data == mp2), "head {head:02x?}");
+    }
+}
