@@ -146,7 +146,7 @@ impl Disc {
         // where the host would (APFS/NTFS), never on a case-sensitive volume.
         sink.probe_case();
         let mut room = MAX_PLANNED_EXTENTS;
-        plan_tree(
+        let planned_all = plan_tree(
             reader,
             &fs,
             &fs.root,
@@ -157,7 +157,20 @@ impl Disc {
             &mut planned,
             &mut dirs,
             &mut room,
-        )?;
+            &ctx.halt,
+        )
+        .and_then(|()| ctx.halt.check());
+        match planned_all {
+            Ok(()) => {}
+            // Stopped before anything was written.
+            Err(Error::Halted) => {
+                return Ok(ExtractResult {
+                    halted: true,
+                    ..Default::default()
+                });
+            }
+            Err(e) => return Err(e),
+        }
 
         // Free-space pre-check: refuse up front if the tree won't fit, before
         // writing a single file (best-effort; only enforced where the platform
@@ -254,8 +267,12 @@ fn plan_tree(
     files: &mut Vec<PlannedFile>,
     dirs: &mut Vec<PathBuf>,
     room: &mut usize,
+    halt: &crate::halt::Halt,
 ) -> Result<()> {
     for entry in &dir.entries {
+        if halt.is_cancelled() {
+            return Err(Error::Halted);
+        }
         if entry.name.is_empty() {
             // The "parent" FID (".") has an empty name — skip.
             continue;
@@ -275,6 +292,7 @@ fn plan_tree(
                 files,
                 dirs,
                 room,
+                halt,
             )?;
         } else if unmapped.contains(&entry.meta_lba) {
             files.push(PlannedFile {
@@ -723,6 +741,7 @@ fn extract_one_file<S: SectorSource>(
         *done_unreadable = done_unreadable.saturating_add(gap);
         *done_bytes = done_bytes.saturating_add(gap);
         ctx.stats.add_skip(gap);
+        report(ctx, *done_bytes, *done_unreadable, total_bytes);
     }
     file.finish()?;
     fr.complete = true;
