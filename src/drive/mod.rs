@@ -1116,17 +1116,24 @@ impl Drive {
             let Some(sense) = e.scsi_sense() else {
                 return DriveStatus::Unknown;
             };
-            if sense.is_unit_attention() && attentions < crate::scsi::MAX_ATTENTION_RETRIES {
-                attentions += 1;
-                continue;
+            if sense.is_unit_attention() {
+                if attentions < crate::scsi::MAX_ATTENTION_RETRIES {
+                    attentions += 1;
+                    continue;
+                }
+                return DriveStatus::NotReady;
             }
-            // SS-3 "2 3A 00 MEDIUM NOT PRESENT", and 3A 02 with the tray open.
-            return match (sense.is_not_ready(), sense.asc, sense.ascq) {
-                (true, 0x3A, 0x02) => DriveStatus::TrayOpen,
-                (true, 0x3A, _) => DriveStatus::NoDisc,
-                (true, _, _) => DriveStatus::NotReady,
-                _ if sense.is_unit_attention() => DriveStatus::NotReady,
-                _ => DriveStatus::Unknown,
+            if !sense.is_not_ready() {
+                return DriveStatus::Unknown;
+            }
+            // SS-3 "2 3A 02": MEDIUM NOT PRESENT - TRAY OPEN.
+            if (sense.asc, sense.ascq) == (0x3A, 0x02) {
+                return DriveStatus::TrayOpen;
+            }
+            return match crate::scsi::not_ready_presence(sense.asc, sense.ascq) {
+                crate::scsi::DiscPresence::Absent => DriveStatus::NoDisc,
+                crate::scsi::DiscPresence::Present => DriveStatus::DiscPresent,
+                crate::scsi::DiscPresence::Settling => DriveStatus::NotReady,
             };
         }
     }
