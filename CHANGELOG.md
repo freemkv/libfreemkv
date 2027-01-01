@@ -702,6 +702,18 @@
 - DVD whole-disc copy: scrambled packs ahead of proven ciphertext are counted as lost also when damage cut the key search short.
 - DVD: when packs of a VOB missing from the file list find no key, the log says whether the search missed unreadable sectors.
 - HD DVD: an oversized title key file can no longer be read through a second directory entry of the same name.
+- DVD PCM audio: when the disc's tables give the wrong channel count or sample rate, the track is now labelled from the audio itself instead of playing as noise.
+- DVD PCM audio: packets with another channel count or rate than the track are left out and counted, no longer written as noise.
+- DVD and program streams: a packet with a damaged length no longer puts other packets' bytes into the video or audio; the packets it hid are recovered where possible, and the damage is counted.
+- DTS-HD: a damaged core frame is no longer attached to the frame before it; it is left out and counted.
+- DTS: long damaged stretches are counted in full.
+- TrueHD: audio resumes at the next restart point after damage in more cases, frames overwritten with zeros are noticed, and a cut-off restart frame is no longer written.
+- MP2, MP3 and AAC: a title that starts in the middle of a frame no longer begins with a junk frame or the wrong audio settings.
+- Blu-ray: a last picture cut off by unreadable sectors at the end of a title is left out.
+- DVD subtitles and PCM: data from before and after a cut in the title is no longer joined when the cut falls on an empty packet. MPEG audio and AAC no longer count a false loss after such a gap.
+- PGS subtitles: an oversized subtitle is left out and counted wherever its data starts.
+- Crafted files can no longer use excessive memory or time through tiny keyframes, huge parameter sets, or floods of tiny AC-3 or MP2 frames.
+- The HEVC parser's warnings now appear under the same log target as the other parsers'.
 
 ## [1.8.15] — 2026-12-30
 
