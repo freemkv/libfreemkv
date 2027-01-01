@@ -84,7 +84,7 @@ pub struct Ac3Parser {
     /// began in an earlier packet takes THAT packet's source offset, not the
     /// one that happened to complete it.
     acc: PesBuf,
-    /// PTS (ns) to stamp on the frame that begins the carry-over `buf` — i.e.
+    /// PTS (ns) to stamp on the frame that begins the carry-over `acc` — i.e.
     /// the running per-frame PTS at the point the partial tail was retained.
     /// Used by `flush()` to time the final buffered frame at EOS.
     flush_pts_ns: i64,
@@ -93,6 +93,10 @@ pub struct Ac3Parser {
     /// the running PTS is advanced across it (see the emit loop) so the drop is a
     /// silence gap, never a shift of the following audio.
     tally: super::dropgate::DropTally,
+    /// Access units kept without the extension substreams they lost.
+    core_only: u64,
+    /// The part of `core_only` cut by a gap or the end.
+    core_only_edge: u64,
     /// Set once a syncframe that EXTENDS an access unit (a dependent substream, or
     /// `substreamid` != 0) has passed its check, attached to an open unit or not. Until then a
     /// trailing LEGACY AC-3 syncframe is emitted in-call; afterwards it is held across the
@@ -129,6 +133,8 @@ impl Ac3Parser {
             acc: PesBuf::with_capacity(4096),
             flush_pts_ns: 0,
             tally: super::dropgate::DropTally::new("ac3"),
+            core_only: 0,
+            core_only_edge: 0,
             saw_extension: false,
             held: None,
             head: None,
@@ -227,10 +233,17 @@ impl Ac3Parser {
     fn close(&mut self, acc: &PesBuf, au: &PendingAu, behind: bool, out: &mut Vec<Frame>) {
         // A unit cut short by lost bytes does not replace the measure.
         let short = behind && self.last_good.is_some_and(|g| au.exts < g.exts);
-        if short {
-            tracing::debug!(target: "mux", pts_ns = au.pts_ns, "ac3: an access unit lost its extension substreams");
+        if !short {
+            if au.drop_reason.is_none() {
+                self.last_good = Some(GoodUnit::of(au));
+            }
         } else if au.drop_reason.is_none() {
-            self.last_good = Some(GoodUnit::of(au));
+            if self.core_only == 0 {
+                tracing::warn!(target: "mux", pts_ns = au.pts_ns, "ac3: an access unit lost its extension substreams");
+            } else {
+                tracing::debug!(target: "mux", pts_ns = au.pts_ns, "ac3: an access unit lost its extension substreams");
+            }
+            self.core_only += 1;
         }
         close_access_unit(&mut self.tally, acc, au, out);
     }
@@ -520,7 +533,10 @@ impl Ac3Parser {
         let acc = std::mem::replace(&mut self.acc, PesBuf::with_capacity(4096));
         let held = self.held.take();
         let anchors = [self.anchor.take(), None];
+        let cut_before = self.core_only;
         let out = self.scan_access_units(&acc, self.flush_pts_ns, anchors, true, held);
+        // A unit short of substreams here was cut by the gap or the end.
+        self.core_only_edge += self.core_only - cut_before;
         self.flush_pts_ns = out.frame_pts_ns;
         // Bytes no unit owned, the cut frame included: whole units of them were lost. With no
         // good unit to measure by, more than any frame holds is at least one.
@@ -783,6 +799,9 @@ impl CodecParser for Ac3Parser {
 
     fn flush(&mut self) -> Vec<Frame> {
         let out = self.drain_tail();
+        if self.core_only > 0 {
+            tracing::warn!(target: "mux", "ac3: {} access unit(s) kept without their extension substreams: the data was damaged", self.core_only);
+        }
         // Aggregate drop report at end-of-stream (warn-level, always visible).
         self.tally.log_summary();
         out
@@ -793,7 +812,7 @@ impl CodecParser for Ac3Parser {
     }
 
     fn lost_units(&self) -> u64 {
-        self.tally.lost_units()
+        self.tally.lost_units() + self.core_only - self.core_only_edge
     }
 }
 
