@@ -1708,6 +1708,22 @@ fn read_directory(
     )
 }
 
+// The File Entry's information length (ECMA-167 4/14.9, 4/14.17).
+fn info_length(icb: &[u8; SECTOR_BYTES]) -> u64 {
+    u64::from_le_bytes([
+        icb[56], icb[57], icb[58], icb[59], icb[60], icb[61], icb[62], icb[63],
+    ])
+}
+
+// Bytes of a directory's `have` that are its list: what lies past the information length is
+// padding. 0 states none.
+fn fid_list_len(icb: &[u8; SECTOR_BYTES], have: usize) -> usize {
+    match usize::try_from(info_length(icb)).unwrap_or(usize::MAX) {
+        0 => have,
+        n => n.min(have),
+    }
+}
+
 // Recursive UDF directory-tree walk (up to MAX_DIR_DEPTH); `budget` caps FIDs visited
 // tree-wide, `dir_sectors` caps sectors read tree-wide, `visited` detects ICB-LBA cycles,
 // `incomplete` gets the File Entry block of each folder whose files are left out.
@@ -1906,21 +1922,19 @@ fn walk_directory(
     // Parse File Identifier Descriptors. `dir_data` holds exactly the declared
     // FID bytes (padding truncated above), so its length bounds the walk.
     let dir_end = dir_data.len();
-    // The File Entry's information length ends the list; what its extents hold past it is padding.
-    let info = u64::from_le_bytes([
-        icb[56], icb[57], icb[58], icb[59], icb[60], icb[61], icb[62], icb[63],
-    ]);
-    let declared = match usize::try_from(info).unwrap_or(usize::MAX) {
-        0 => dir_end,
-        n => n.min(dir_end),
-    };
+    let info = info_length(&icb);
+    let declared = fid_list_len(&icb, dir_end);
+    if info > dir_end as u64 {
+        tracing::warn!(target: "freemkv::udf", icb_abs, info, held = dir_end, "directory's extents hold less than its information length; its files may be missing");
+        incomplete.push(meta_lba);
+    }
     let mut entries = Vec::new();
     let mut pos = 0;
     let mut at_zero = false;
 
-    // `<=`, not `<`: a header ending exactly at the declared boundary (pos + 38 == dir_end) is
-    // fully present. A NAME spilling past `dir_end` is corruption and errors below.
-    while pos + 38 <= dir_end {
+    // The list ends at its information length. `<=`: a header ending exactly at `dir_end` is fully
+    // present. A name spilling past `dir_end` is corruption and is handled below.
+    while pos < declared && pos + 38 <= dir_end {
         let fid_tag = u16::from_le_bytes([dir_data[pos], dir_data[pos + 1]]);
         // Zero is trailing padding; anything else inside the declared length is corruption.
         if fid_tag == 0 {
@@ -1928,10 +1942,6 @@ fn walk_directory(
             break;
         }
         if fid_tag != 257 {
-            // Past the information length it is no entry.
-            if pos >= declared {
-                break;
-            }
             tracing::warn!(target: "freemkv::udf", fid_tag, icb_abs, "corrupt directory: bad FID tag");
             incomplete.push(meta_lba);
             // A subdirectory lists empty; the root keeps what parsed before the damage.
@@ -1965,9 +1975,6 @@ fn walk_directory(
             let name_start = pos + 38 + l_iu;
             let name_end = name_start + l_fi;
             if name_end > dir_end {
-                if pos >= declared {
-                    break;
-                }
                 tracing::warn!(target: "freemkv::udf", icb_abs, "corrupt directory: name overruns FID data");
                 incomplete.push(meta_lba);
                 if depth > 0 {

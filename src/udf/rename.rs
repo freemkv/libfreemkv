@@ -57,7 +57,9 @@ struct InlineOwner {
     descriptor_end: usize,
 }
 
-type DirectoryBytes = (Vec<u8>, Vec<Span>, u32, Option<InlineOwner>);
+// The directory's whole bytes, where they lie, its File Entry sector, that entry when it embeds
+// them, and how many of the bytes are the list.
+type DirectoryBytes = (Vec<u8>, Vec<Span>, u32, Option<InlineOwner>, usize);
 
 fn bad_sector(lba: u32) -> Error {
     Error::DiscRead {
@@ -158,12 +160,13 @@ impl UdfFs {
                     host: format!("{}/{}", rule.dir.trim_end_matches('/'), rule.to),
                 });
             }
-            let (data, spans, icb_lba, inline_owner) =
+            let (data, spans, icb_lba, inline_owner, list) =
                 self.directory_bytes(reader, dir.meta_lba)?;
             let first_patch = all.len();
             let mut pos = 0;
             let mut found = 0;
-            while pos + 38 <= data.len() {
+            // The mount's own rule for where the list ends.
+            while pos < list && pos + 38 <= data.len() {
                 let tag = u16::from_le_bytes([data[pos], data[pos + 1]]);
                 if tag == 0 {
                     break;
@@ -398,6 +401,7 @@ impl UdfFs {
             if end > SECTOR_BYTES {
                 return Err(bad_sector(icb_lba));
             }
+            let list = super::fid_list_len(&icb, ad_len);
             return Ok((
                 icb[ad_at..end].to_vec(),
                 vec![Span {
@@ -413,6 +417,7 @@ impl UdfFs {
                     sector: icb,
                     descriptor_end: end,
                 }),
+                list,
             ));
         }
 
@@ -437,10 +442,7 @@ impl UdfFs {
                     len,
                     lba,
                     offset: 0,
-                    meta_lba: extent
-                        .lba
-                        .checked_add(index as u32)
-                        .ok_or_else(|| bad_sector(icb_lba))?,
+                    meta_lba: rel,
                 });
                 data.extend_from_slice(&sector[..len]);
                 left -= len;
@@ -449,7 +451,8 @@ impl UdfFs {
                 }
             }
         }
-        Ok((data, spans, icb_lba, None))
+        let list = super::fid_list_len(&icb, data.len());
+        Ok((data, spans, icb_lba, None, list))
     }
 }
 
@@ -769,7 +772,7 @@ mod tests {
         let mut raw = DirImage::open(temp.path()).unwrap();
         let fs = super::super::read_filesystem(&mut raw).unwrap();
         let meta_lba = fs.find_dir(dir).unwrap().meta_lba;
-        let (mut data, _, owner_lba, _) = fs.directory_bytes(&mut raw, meta_lba).unwrap();
+        let (mut data, _, owner_lba, _, _) = fs.directory_bytes(&mut raw, meta_lba).unwrap();
         let mut image = vec![0; raw.capacity_sectors() as usize * SECTOR_BYTES];
         for (lba, sector) in image.chunks_mut(SECTOR_BYTES).enumerate() {
             raw.read_sectors(lba as u32, 1, sector, false).unwrap();
