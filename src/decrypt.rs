@@ -221,9 +221,9 @@ fn unit_is_our_phase(unit_lba: u32, range_start: u32, unit_sectors: u32, phase: 
 }
 
 /// Proactive AACS key-selection map: which held unit key decrypts each LBA of a title's
-/// encrypted content, decided ONCE before mux from the disc's CPS-unit (and, later, FMTS
-/// segment) structure — never by trial-decrypt-and-check per unit at mux time. Ends the mux
-/// "key-server storm" caused by that per-unit re-derivation.
+/// encrypted content, decided ONCE before mux from the disc's CPS-unit and FMTS segment
+/// structure (see [`Phase`]) — never by trial-decrypt-and-check per unit at mux time. Ends the
+/// mux "key-server storm" caused by that per-unit re-derivation.
 ///
 /// Ranges are `[start_lba, end_lba)` → index into the `Aacs { unit_keys }`
 /// pool, sorted and disjoint. An LBA in no range (incl. clear nav/filesystem

@@ -45,9 +45,9 @@ const TS_SYNC: u8 = 0x47;
 /// The AUTHORITATIVE AACS "is this aligned unit encrypted?" signal, per
 /// container: for `BdTs` the Copy Permission Indicator in the top 2 bits of
 /// byte 0 (`[BD]` §3.10.2, always clear in the unencrypted 16-byte seed —
-/// `(buf[0] & 0xC0) == 0` → clear); for `MpegPs` (HD-DVD `.evo`) whether any
-/// pack of the slice carries `PES_scrambling_control` `01` (`[HD]` §4.3.2: HD DVD
-/// encrypts per pack, so every pack is judged, not the first).
+/// `(buf[0] & 0xC0) == 0` → clear); for `MpegPs` (HD-DVD `.evo`) whether any pack of the slice
+/// has a `PES_scrambling_control` other than `00` (`[HD]` §4.3.2 writes `01`, and encrypts per
+/// pack, so every pack is judged, not the first).
 ///
 /// Readable WITHOUT a key. Only meaningful when `unit` is read at the correct
 /// clip-FILE-anchored boundary.
