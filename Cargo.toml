@@ -20,7 +20,7 @@ codegen-units = 1
 
 # ── Feature layout ───────────────────────────────────────────────────────────
 # `scsi`  — the SCSI passthrough transport layer ONLY (`src/scsi/` + `error`):
-#           ScsiTransport/execute, ScsiResult/ScsiSense/parse_sense, DriveInfo,
+#           ScsiTransport/execute, ScsiResult/ScsiSense, DriveInfo,
 #           list_drives, drive_has_disc, CDB builders, the per-OS backends and
 #           the raw-`cc` macOS shim (built by build.rs). Pulls only `tracing`
 #           (transport instrumentation) plus the always-on `libc` target dep —
