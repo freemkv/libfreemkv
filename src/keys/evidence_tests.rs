@@ -200,3 +200,29 @@ fn a_files_own_overlap_is_one_span() {
     assert_eq!(pieces.len(), 1);
     assert_eq!(pieces[0].spans, [(1000, 300, 1000)]);
 }
+
+// A crafted disc lists files and titles without end: the links between them stay bounded.
+#[test]
+fn many_titles_over_many_files_keep_a_bounded_piece_list() {
+    let titles: Vec<crate::disc::DiscTitle> = (0..3000u64)
+        .map(|t| crate::disc::DiscTitle {
+            size_bytes: t,
+            extents: vec![Extent {
+                start_lba: 0,
+                sector_count: 9000,
+            }],
+            ..crate::disc::DiscTitle::empty()
+        })
+        .collect();
+    let files: Vec<Vec<(u32, u32)>> = (0..3000).map(|i| vec![(i * 3, 3)]).collect();
+    let sel: Vec<usize> = (0..3000).collect();
+    let pieces = pieces_of(&titles, &files, &sel, true, None).unwrap();
+    assert_eq!(pieces.len(), 3000);
+    let links: usize = pieces.iter().map(|p| p.titles.len()).sum();
+    assert!(links <= (1 << 22) + 3000, "{links} links");
+    assert!(
+        pieces
+            .iter()
+            .all(|p| p.rank == 2999 && !p.titles.is_empty())
+    );
+}

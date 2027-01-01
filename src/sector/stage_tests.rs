@@ -381,3 +381,21 @@ fn into_rest_hands_over_exactly_what_the_head_left() {
     got.extend_from_slice(&padded[next as usize * SECTOR_BYTES..data.len()]);
     assert!(got == data);
 }
+
+// Clear TS moved off the packet grid by a byte slip, a unit of it looking flagged.
+#[test]
+fn a_slipped_clear_stream_is_not_refused() {
+    let mut file = vec![0x11u8; 40 * ALIGNED_UNIT_LEN];
+    for p in file.chunks_mut(BD_SOURCE_PACKET_BYTES) {
+        p[4] = 0x47;
+    }
+    let at = 12 * ALIGNED_UNIT_LEN + 50;
+    file.drain(at..at + 100);
+    file.resize(40 * ALIGNED_UNIT_LEN, 0);
+    file[20 * ALIGNED_UNIT_LEN] |= 0xC0;
+    file[20 * ALIGNED_UNIT_LEN + 4] = 0x47;
+    let mut stage = Stage::lazy(Cursor::new(file.clone()), false);
+    let mut out = Vec::new();
+    stage.read_to_end(&mut out).expect("clear TS is not E7022");
+    assert!(out == file, "the stream changed");
+}
