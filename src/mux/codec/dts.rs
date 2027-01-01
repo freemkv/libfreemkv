@@ -375,7 +375,8 @@ impl DtsParser {
         let bytes = left.len();
         let core_only = self.core_only_bytes();
         let lost = match core_only {
-            Some(n) => bytes / n,
+            // A damaged core may have lost bytes too: half of one is still a lost core.
+            Some(n) => (bytes / n).max(usize::from(bytes >= n.div_ceil(2))),
             None => first_exss_count(left).saturating_sub(1),
         };
         self.count_lost(lost, dur_ns, bytes);
