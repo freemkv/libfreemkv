@@ -2104,3 +2104,76 @@ fn a_clip_after_held_stills_does_not_land_on_them() {
     }
     assert_eq!(adj_video(&mut tc, 0), 5_441_000_000);
 }
+
+// The old clip's audio tail after a join is no proof that the join was damage.
+#[test]
+fn an_audio_tail_before_silent_stills_is_no_witness() {
+    let mut tc = TimelineContinuity::new();
+    for i in 0..500 {
+        adj_video(&mut tc, i * T);
+        adj_other(&mut tc, i * T);
+    }
+    adj_video(&mut tc, 0);
+    for i in 500..504 {
+        adj_other(&mut tc, i * T);
+    }
+    for k in 1..20 {
+        assert_eq!(adj_video(&mut tc, k * 5 * S), k * 5 * S + 19_961_000_000);
+    }
+}
+
+#[test]
+fn a_clip_after_a_silent_held_still_does_not_land_on_it() {
+    let mut tc = TimelineContinuity::new();
+    for i in 0..12 {
+        adj_video(&mut tc, i * T);
+    }
+    adj_video(&mut tc, 5 * S);
+    for i in 0..12 {
+        adj_other(&mut tc, i * T);
+    }
+    assert_eq!(adj_video(&mut tc, 0), 5_001_000_000);
+}
+
+#[test]
+fn a_clip_whose_clock_starts_later_is_not_a_return_from_a_long_step() {
+    let mut tc = TimelineContinuity::new();
+    for i in 0..12 {
+        adj_video(&mut tc, i * T);
+    }
+    adj_video(&mut tc, 12 * S);
+    assert_eq!(adj_video(&mut tc, 4 * S), 12_001_000_000);
+}
+
+#[test]
+fn an_early_subtitle_of_the_next_clip_stays_in_it() {
+    // After its clip's first picture, at the old clip's end time.
+    let mut tc = TimelineContinuity::new();
+    for i in 0..600 {
+        adj_video(&mut tc, i * T);
+    }
+    adj_video(&mut tc, 0);
+    assert_eq!(adj_other(&mut tc, 24 * S + S / 2), 48_461_000_000);
+
+    // Before its clip's first picture, after a subtitle far ahead.
+    let mut tc = TimelineContinuity::new();
+    for i in 0..750 {
+        adj_video(&mut tc, 600 * S + i * T);
+        match i {
+            20 => adj_other(&mut tc, 601 * S),
+            40 => adj_other(&mut tc, 625 * S),
+            _ => 0,
+        };
+    }
+    assert_eq!(adj_other(&mut tc, 602 * S), 629_961_000_000);
+}
+
+#[test]
+fn a_far_damaged_picture_after_a_short_real_step_is_taken_back() {
+    let mut tc = TimelineContinuity::new();
+    let mut raw: Vec<i64> = (0..100).map(|i| i * T).collect();
+    raw.extend([8 * S, 8 * S + T, 3000 * S]);
+    raw.extend((3..30).map(|i| 8 * S + i * T));
+    let out: Vec<i64> = raw.iter().map(|&p| adj_video(&mut tc, p)).collect();
+    assert_eq!(out, raw);
+}

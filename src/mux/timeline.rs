@@ -13,13 +13,15 @@ pub(crate) const DISCONTINUITY_BACKSTEP_NS: i64 = 3_000_000_000;
 /// the new clip lands strictly after the previous timeline high (1 ms).
 pub(crate) const DISCONTINUITY_GAP_NS: i64 = 1_000_000;
 
-// A video step over DISCONTINUITY_BACKSTEP_NS that comes back to where it began within
-// JUMP_PICTURES pictures was damage: at most JUMP_RETURN_NS early, or FORWARD_JUMP_NS late
-// (content is often lost beside it). A forward one counts after JUMP_MIN_RUN steady pictures.
+// A video step that comes back to where it began within JUMP_PICTURES pictures was damage. Over
+// FORWARD_JUMP_NS ahead (after JUMP_MIN_RUN steady pictures) a return within JUMP_RETURN_NS
+// proves it; any shorter or backward step needs a witness.
 const FORWARD_JUMP_NS: i64 = 10_000_000_000;
 const JUMP_RETURN_NS: i64 = 1_000_000_000;
 const JUMP_PICTURES: u32 = 32;
 const JUMP_MIN_RUN: u32 = 8;
+// The longest a picture lasts in moving video: how far a damaged run can carry the clock.
+const SLOWEST_PICTURE_NS: i64 = 100_000_000;
 // One turn of the 33-bit, 90 kHz PTS, in ns.
 const PTS_WRAP_NS: i64 = (1i64 << 33) * 100_000 / 9;
 
@@ -538,7 +540,9 @@ struct Away {
     seen: u32,
     /// It left by more than FORWARD_JUMP_NS ahead: its return needs no other track.
     far: bool,
-    /// A passive track kept to the old clock since.
+    /// The reorder depth at that time.
+    dip: i64,
+    /// A steady passive track kept to the old clock since.
     kept: bool,
 }
 
@@ -729,6 +733,8 @@ impl TimelineContinuity {
         let Some(high) = self.high_ns else {
             return raw.saturating_add(self.offset_ns);
         };
+        let step = prev.map(|p| raw.saturating_sub(p));
+        let steady = step.is_some_and(|s| s.saturating_abs() <= JUMP_RETURN_NS);
         // This track says whether the video's step was real.
         if let Some(mut a) = self.away {
             let near =
@@ -737,12 +743,11 @@ impl TimelineContinuity {
             let old = near(raw.saturating_add(a.offset), a.before);
             if new && !old && (a.offset != self.offset_ns || !a.far) {
                 self.away = None;
-            } else if old && !new {
+            } else if old && !new && steady {
                 a.kept = true;
                 self.away = Some(a);
             }
         }
-        let step = prev.map(|p| raw.saturating_sub(p));
         let mapped = raw.saturating_add(self.passive_offset(track, raw, step, high));
         if mapped <= high.saturating_add(DISCONTINUITY_BACKSTEP_NS) {
             return mapped;
@@ -753,10 +758,9 @@ impl TimelineContinuity {
         }
         // While the video's step back may still prove damaged, a track that did not step
         // with it stays on the offset of before.
-        let steady = step.is_some_and(|s| s.saturating_abs() <= JUMP_RETURN_NS);
         if let Some(a) = self.away
             && a.offset != self.offset_ns
-            && (steady || mapped > high.saturating_add(FORWARD_JUMP_NS))
+            && steady
         {
             let at = raw.saturating_add(a.offset);
             if at.saturating_sub(high).saturating_abs() <= DISCONTINUITY_BACKSTEP_NS {
@@ -780,6 +784,7 @@ impl TimelineContinuity {
         let back = if provisional.is_some() { rose } else { fell };
         if let Some(left) = self.left_raw[track]
             && raw >= left.saturating_sub(JUMP_RETURN_NS)
+            && mapped >= high.saturating_sub(DISCONTINUITY_BACKSTEP_NS)
             && back
         {
             self.provisional[track] = None;
@@ -819,16 +824,18 @@ impl TimelineContinuity {
             || (rebased && adj > high.saturating_add(DISCONTINUITY_BACKSTEP_NS));
         // The damaged pictures were written above the place they left.
         let above = at < high.saturating_sub(DISCONTINUITY_BACKSTEP_NS);
-        if !stepped
-            || at < a.before.saturating_sub(JUMP_RETURN_NS)
-            || at > a.before.saturating_add(FORWARD_JUMP_NS)
-            || (above && self.forward_only)
-        {
-            return None;
-        }
-        // Stills after an intro reach its end time too: only another track that kept to the
-        // old clock proves damage.
-        if (rebased || !a.far) && !a.kept {
+        let returned = if a.far && !rebased {
+            at.saturating_sub(a.before).saturating_abs() <= JUMP_RETURN_NS
+        } else {
+            // Stills after an intro reach its end time too, and its audio tail looks like a
+            // witness: the clock must be where the pictures since can have brought it.
+            let late = i64::from(a.seen + 2) * SLOWEST_PICTURE_NS;
+            a.kept
+                && !(rebased && above)
+                && at >= a.before.saturating_sub(a.dip)
+                && at <= a.before.saturating_add(a.dip).saturating_add(late)
+        };
+        if !stepped || !returned || (above && self.forward_only) {
             return None;
         }
         if rebased {
@@ -843,13 +850,7 @@ impl TimelineContinuity {
         } else {
             high.max(at)
         });
-        // Behind a gap, B-pictures from before it may still come.
-        let gap = at > a.before.saturating_add(DISCONTINUITY_BACKSTEP_NS);
-        self.away = (gap && a.seen < JUMP_PICTURES).then_some(Away {
-            opened: 0,
-            seen: a.seen + 1,
-            ..a
-        });
+        self.away = None;
         Some(at)
     }
 
@@ -860,6 +861,7 @@ impl TimelineContinuity {
             opened: 0,
             seen: 0,
             far,
+            dip: self.dip_ns,
             kept: false,
         }
     }
@@ -956,15 +958,17 @@ impl TimelineContinuity {
         let leaps = !self.forward_only
             && self.run >= JUMP_MIN_RUN
             && adj > high.saturating_add(DISCONTINUITY_BACKSTEP_NS);
+        let far = adj > high.saturating_add(FORWARD_JUMP_NS);
         self.away = match open {
-            Some(a) if !leaps || a.offset == self.offset_ns => Some(Away {
+            // A longer step is the surer sign of damage: it replaces an open shorter one.
+            Some(a) if !leaps || (a.offset == self.offset_ns && (a.far || !far)) => Some(Away {
                 seen: a.seen + 1,
                 ..a
             }),
-            _ if leaps => Some(self.leave(high, adj > high.saturating_add(FORWARD_JUMP_NS))),
+            _ if leaps => Some(self.leave(high, far)),
             _ => None,
         };
-        if !self.warned_gap && adj > high.saturating_add(FORWARD_JUMP_NS) {
+        if !self.warned_gap && far {
             self.warned_gap = true;
             tracing::warn!(
                 target: "mux",
