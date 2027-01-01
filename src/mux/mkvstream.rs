@@ -1004,10 +1004,10 @@ impl MkvStream {
             self.disc_title.duration_secs,
             &self.disc_title.chapters,
         )?;
-        // Seam correction from the playlist's marks where the title has them.
         if let Some(mvc) = self.mvc.as_mut() {
             mvc.mapped = Some(muxer.has_mvc_mapping(mvc.base_track_idx));
         }
+        // Seam correction from the playlist's marks where the title has them.
         muxer.set_clips(&self.disc_title.clips);
         muxer.set_origin_lead_ns(pending.origin_lead_ns, pending.dropped_pre_origin);
         if let Some(path) = &pending.opening_capture_path {
@@ -1702,8 +1702,8 @@ impl crate::pes::PesSource for MkvStream {
     }
 
     // Units dropped on read-back: `BlockAdditions` (e.g. a 3D MVC dependent view), Block-less
-    // BlockGroups, malformed blocks and blocks of undecodable tracks. Reported like a disc-read
-    // skip: `0` for the write side / sources with none.
+    // BlockGroups, malformed blocks, blocks of undeclared or undecodable tracks, frames that do
+    // not inflate, and a missing end of file. `0` for the write side / sources with none.
     fn errors(&self) -> u64 {
         match self.mode {
             Mode::Read(ref rs) => rs.additions_dropped,

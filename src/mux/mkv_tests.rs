@@ -6496,7 +6496,7 @@ fn dts_hd_au_without_a_total() -> Vec<u8> {
     au
 }
 
-// Such access units say nothing against a larger total read anywhere on the track, however
+// Such access units say nothing against a larger total read twice on the track, however
 // many there are and whether they come first or later. Without one they vote with the core's
 // count: a feature made of them does not lose to a stereo bumper.
 #[test]
@@ -6797,6 +6797,7 @@ fn a_whole_frame_rate_is_not_rewritten_to_its_ntsc_partner() {
         (33_333_333, 33_333_333, 33_333_333, 33_333_333),
         (16_666_666, 16_666_667, 16_666_667, 16_666_666),
         (33_333_333, 50_000_000, 33_333_333, 41_666_666),
+        (40_000_000, 33_366_667, 33_366_667, 33_366_666),
     ] {
         let mut pts = 0i64;
         let pictures: Vec<(i64, bool)> = (0..240u32)
@@ -6834,7 +6835,7 @@ fn a_flood_of_tiny_frames_does_not_grow_the_vfw_hold() {
     assert!(muxer.dts_hold.len() <= 65_536, "{}", muxer.dts_hold.len());
 }
 
-// Three DCSQs whose offsets point back and forth over 4 MiB of no-op commands.
+// Two DCSQs, the second pointing back to the first, before 4 MiB of no-op commands.
 #[test]
 fn vobsub_chain_walk_is_linear_in_the_unit_size() {
     let mut spu = vec![0u8; 4 << 20];

@@ -728,9 +728,8 @@ pub struct MkvMuxer<W: Write + Seek> {
     cues: Vec<CuePoint>,
     frame_count: u64,
     /// Frames handed to `write_frame` that were dropped because no cluster was open yet (opens
-    /// only on a keyframe from the primary video track). The ALL-dropped case is surfaced by
-    /// `finish()` via `frame_count == 0`, not this counter; a PARTIAL drop is normal and is
-    /// only logged, not an error — `finish()` is this field's only reader, so keep that log.
+    /// only on a keyframe from the primary video track). `finish()` fails on `frame_count == 0`
+    /// and logs this count; a PARTIAL drop is only logged.
     dropped_pre_cluster: u64,
     /// Dependent-view units (BlockAdditional) dropped because the track declares no mapping.
     additionals_dropped: u64,
@@ -846,19 +845,21 @@ struct FrameRateFixup {
 const FRAME_RATE_MIN_FRAMES: u64 = 120;
 
 // The standard frame period (ns) within 0.5% of `measured`, if any. A rate and its 1000/1001
-// partner are both that near: the one of the declared rate's family is taken, as pulldown
-// turns 30 into 24 and 29.97 into 23.976.
+// partner are both that near: the NTSC one is taken unless 24, 30 or 60 is declared, as
+// pulldown turns 30 into 24 and 29.97 into 23.976.
 fn standard_frame_period_ns(measured: f64, declared_ns: u64) -> Option<u64> {
     use crate::disc::FrameRate::*;
     let periods = [F23_976, F24, F25, F29_97, F30, F50, F59_94, F60].map(|r| {
         let (num, den) = r.as_fraction();
         (den == 1001, (1_000_000_000u64 * den as u64) / num as u64)
     });
-    let ntsc = periods.iter().any(|&(n, ns)| n && ns == declared_ns);
+    let whole = [F24, F30, F60]
+        .iter()
+        .any(|r| 1_000_000_000 / u64::from(r.as_fraction().0) == declared_ns);
     periods
         .into_iter()
         .filter(|&(_, ns)| (measured - ns as f64).abs() <= ns as f64 * 0.005)
-        .min_by_key(|&(n, _)| n != ntsc)
+        .min_by_key(|&(n, _)| n == whole)
         .map(|(_, ns)| ns)
 }
 
@@ -949,7 +950,7 @@ const CHANNEL_STRETCH: u32 = 16;
 #[derive(Default)]
 struct ChannelTally {
     first: Option<Layout>,
-    /// The largest count two frames in a row stated.
+    /// The largest count two successive frames that state a total stated.
     largest: u8,
     /// The stretch under way: its count and length in frames.
     run: Option<(u8, u32)>,
@@ -967,7 +968,8 @@ impl ChannelTally {
             _ => 1,
         };
         self.run = Some((channels, len));
-        // One frame alone may be damage: a count is believed once two in a row state it.
+        // One frame alone may be damage: a count is believed once two successive
+        // frames that state a total do.
         if len >= 2 {
             self.largest = self.largest.max(channels);
         }
@@ -991,9 +993,10 @@ impl ChannelTally {
 
     /// The main content's layout: its count, then the layout most frames of that count have.
     /// `core` holds the frames whose extension states no total, so only their core's count is
-    /// known: it counts like any other, unless a larger count was read twice in a row on the track, which
-    /// shows it to be a part. Known limit: a plain 5.1 DTS bumper is such a larger count, so
-    /// a stereo DTS-HD feature that states no total is declared as 5.1.
+    /// known: it counts like any other, unless two successive frames that state a total read a
+    /// larger count on the track, which shows it to be a part. Known limit: a plain 5.1 DTS
+    /// bumper is such a larger count, so a stereo DTS-HD feature that states no total is
+    /// declared as 5.1.
     fn main_content(&self, core: &ChannelTally) -> Option<Layout> {
         let mut frames = self.frames.clone();
         for &(layout, n) in core.frames.iter().filter(|f| f.0.0 >= self.largest) {
@@ -2493,7 +2496,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
     ///
     /// A cluster only opens on a keyframe from the PRIMARY VIDEO TRACK, not necessarily index 0
     /// (see `cluster_driver`). The caller must deliver a keyframe on that track
-    /// before/alongside other-track data, or every `write_frame` is silently dropped; `finish`
+    /// before/alongside other-track data, or every `write_frame` is dropped; `finish`
     /// then returns `Error::MkvInvalid` rather than emit a structurally valid but empty MKV.
     pub(crate) fn finish(mut self) -> io::Result<()> {
         // End of input resolves a VfW start-up window still open (a title of one
@@ -2557,7 +2560,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
             tracing::warn!(
                 target: "mux",
                 dropped = self.additionals_dropped,
-                "3D: the dependent view was dropped because its parameter sets were not found; the output is base-view (2D) only"
+                "3D: the dependent view was dropped because its parameter sets were not found or not usable; the output is base-view (2D) only"
             );
         }
         // Frames excluded by the playlist's clip marks are dropped on purpose (a join
