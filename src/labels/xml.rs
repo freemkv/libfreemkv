@@ -14,8 +14,8 @@
 /// Extract the value of attribute `name` from one XML element
 /// fragment (e.g. `<playlist name="Feature" id="00222" />`).
 ///
-/// Returns the raw attribute text (no entity decoding) or `None` if
-/// the attribute isn't present. Empty string for `name=""` is
+/// Only the first tag is read. Returns the raw attribute text (no entity decoding) or `None`
+/// if the attribute isn't present. Empty string for `name=""` is
 /// represented as `Some("")`.
 pub fn attr(element: &str, name: &str) -> Option<String> {
     let bytes = element.as_bytes();
@@ -35,6 +35,10 @@ pub fn attr(element: &str, name: &str) -> Option<String> {
             // Step past the closing quote (or to EOF).
             i += 1;
             continue;
+        }
+        // The opening tag ends here: what follows belongs to a child or to the text.
+        if bytes[i] == b'>' {
+            return None;
         }
         // Find the next position where `name=` could start. We need
         // a word boundary before the name (whitespace or `<` or `:`).
