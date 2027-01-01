@@ -22,7 +22,8 @@ pub struct TreeSink {
     // Whether the target volume folds case (APFS/NTFS): two names differing only by case
     // are one host file there.
     case_insensitive: bool,
-    // Host paths handed out so far (case-folded where the volume folds) → their disc path.
+    // Host paths handed out so far (case-folded where the volume folds) → their disc path,
+    // which the log names when two collide.
     seen: HashMap<String, String>,
     // Identities of the files this run published: a rename onto one of them is a collision.
     published: Arc<Mutex<HashSet<(u64, u64)>>>,
@@ -120,7 +121,8 @@ impl TreeSink {
         } else {
             key.to_string_lossy().into_owned()
         };
-        if self.seen.insert(folded, disc_path.to_string()).is_some() {
+        if let Some(first) = self.seen.insert(folded, disc_path.to_string()) {
+            tracing::warn!(target: "freemkv::io", %first, second = %disc_path, "two disc paths map to one host name");
             return Err(Error::DirNameCollision {
                 host: key.to_string_lossy().into_owned(),
             });
