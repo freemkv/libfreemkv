@@ -48,12 +48,7 @@ pub(crate) fn pack_header(scr27: u64, mux_rate: u32, stuffing: usize) -> Vec<u8>
 }
 
 /// One system-header bound: `stream_id`, `P-STD_buffer_bound_scale`, `..._size_bound`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Bound {
-    pub stream_id: u8,
-    pub scale_1024: bool,
-    pub size: u16,
-}
+pub(crate) use super::pstd::BufferSpec as Bound;
 
 /// `system_header()` (MS-5): every flag 0 (design §2.3, MPG2-9), `reserved_bits` all ones
 /// (MS-6), then each stream's bound exactly once (MS-7).

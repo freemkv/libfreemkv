@@ -18,7 +18,7 @@ mod tests;
 
 pub(crate) use fit::plan;
 use fit::{Carriage, PrivateKind};
-use pack::{Bound, PsmEntry, SubStreamInfo};
+use pack::{PsmEntry, SubStreamInfo};
 use pstd::{Au, BufferSpec, Mux, Payload, PstdCounters, StreamSpec};
 
 use crate::disc::{Codec, DiscTitle, Stream as DiscStream};
@@ -83,6 +83,7 @@ enum OutKind {
 }
 
 // An AU in the arrival domain (ticks + BIAS), before the origin.
+#[derive(Default)]
 struct RelAu {
     pts: i64,
     dts: Option<i64>,
@@ -235,34 +236,22 @@ impl<W: Write + Send> MpgSink<W> {
                 order.push_back(i);
                 continue;
             }
-            let (stream_id, payload, kind, sparse) = match c {
-                Carriage::Video { mpeg1 } => (
-                    pack::VIDEO_ID,
-                    Payload::Plain,
-                    OutKind::Video { mpeg1 },
-                    false,
-                ),
+            let (stream_id, payload, kind) = match c {
+                Carriage::Video { mpeg1 } => {
+                    (pack::VIDEO_ID, Payload::Plain, OutKind::Video { mpeg1 })
+                }
                 Carriage::MpegAudio { stream_id } => {
                     let has_ext = plan.carriage.iter().any(
                         |c| matches!(c, Some(Carriage::Mp2Extension { base, .. }) if *base == i),
                     );
-                    (
-                        stream_id,
-                        Payload::Plain,
-                        OutKind::MpegAudio { has_ext },
-                        false,
-                    )
+                    (stream_id, Payload::Plain, OutKind::MpegAudio { has_ext })
                 }
                 Carriage::Mp2Extension { stream_id, base } => {
                     let Some(base_out) = route[base] else {
                         continue;
                     };
-                    (
-                        stream_id,
-                        Payload::WholeAu,
-                        OutKind::Extension { base_out },
-                        false,
-                    )
+                    let kind = OutKind::Extension { base_out };
+                    (stream_id, Payload::WholeAu, kind)
                 }
                 Carriage::Private { sub_id, kind } => {
                     let payload = match kind {
@@ -274,40 +263,27 @@ impl<W: Write + Send> MpgSink<W> {
                         },
                         PrivateKind::Subpicture => Payload::SubId { sub_id },
                     };
-                    (
-                        pack::PRIVATE_STREAM_1,
-                        payload,
-                        OutKind::Private(kind),
-                        kind == PrivateKind::Subpicture,
-                    )
+                    (pack::PRIVATE_STREAM_1, payload, OutKind::Private(kind))
                 }
             };
-            let buffer = match kind {
-                OutKind::Private(_) => *private_buffer.get_or_insert_with(|| {
-                    buffers.push(BufferSpec {
-                        stream_id: pack::PRIVATE_STREAM_1,
-                        scale_1024: true,
-                        size: PRIVATE_BOUND,
-                    });
-                    buffers.len() - 1
-                }),
-                OutKind::Video { .. } => {
-                    buffers.push(BufferSpec {
-                        stream_id,
-                        scale_1024: true,
-                        size: MAX_BOUND,
-                    });
-                    buffers.len() - 1
-                }
-                _ => {
-                    buffers.push(BufferSpec {
-                        stream_id,
-                        scale_1024: false,
-                        size: AUDIO_BOUND,
-                    });
-                    buffers.len() - 1
-                }
+            let (scale_1024, size) = match kind {
+                OutKind::Private(_) => (true, PRIVATE_BOUND),
+                OutKind::Video { .. } => (true, MAX_BOUND),
+                _ => (false, AUDIO_BOUND),
             };
+            // All of private_stream_1 shares one buffer.
+            let private = matches!(kind, OutKind::Private(_));
+            let buffer = private_buffer.filter(|_| private).unwrap_or(buffers.len());
+            if buffer == buffers.len() {
+                buffers.push(BufferSpec {
+                    stream_id,
+                    scale_1024,
+                    size,
+                });
+            }
+            if private {
+                private_buffer = Some(buffer);
+            }
             route[i] = Some(outs.len());
             outs.push(Out {
                 track: i,
@@ -315,7 +291,7 @@ impl<W: Write + Send> MpgSink<W> {
                     stream_id,
                     payload,
                     buffer,
-                    sparse,
+                    sparse: kind == OutKind::Private(PrivateKind::Subpicture),
                 },
                 kind,
             });
@@ -426,7 +402,7 @@ impl<W: Write + Send> MpgSink<W> {
                 dts: d,
                 mark,
                 data,
-                lpcm_bits: 0,
+                ..RelAu::default()
             };
             self.accept(self.video_out, au)?;
         }
@@ -473,10 +449,9 @@ impl<W: Write + Send> MpgSink<W> {
         crate::mux::codec::lpcm::dvd_pack(&st.carry[..whole], channels, st.bits, &mut es);
         let au = RelAu {
             pts: st.carry_pts,
-            dts: None,
-            mark: 0,
             data: es,
             lpcm_bits: st.bits,
+            ..RelAu::default()
         };
         st.carry.drain(..whole);
         // The carried samples start after the AU just cut.
@@ -621,13 +596,16 @@ impl<W: Write + Send> MpgSink<W> {
         let mut audio_bound = 0u8;
         for (oi, o) in self.outs.iter().enumerate() {
             let s = &self.title.streams[o.track];
+            let entry = |stream_type, descriptors| PsmEntry {
+                stream_type,
+                stream_id: o.spec.stream_id,
+                descriptors,
+            };
             match o.kind {
-                OutKind::Video { mpeg1 } => entries.push(PsmEntry {
-                    // MS-22: 0x01 ISO/IEC 11172 Video, 0x02 H.262 | 13818-2 Video.
-                    stream_type: if mpeg1 { 0x01 } else { 0x02 },
-                    stream_id: o.spec.stream_id,
-                    descriptors: Vec::new(),
-                }),
+                // MS-22: 0x01 ISO/IEC 11172 Video, 0x02 H.262 | 13818-2 Video.
+                OutKind::Video { mpeg1 } => {
+                    entries.push(entry(if mpeg1 { 0x01 } else { 0x02 }, Vec::new()));
+                }
                 OutKind::MpegAudio { has_ext } => {
                     let has_ext = has_ext && ext_of(oi);
                     audio_bound += 1;
@@ -651,24 +629,15 @@ impl<W: Write + Send> MpgSink<W> {
                         ));
                     }
                     let stream_type = if has_ext || !mpeg1 { 0x04 } else { 0x03 };
-                    entries.push(PsmEntry {
-                        stream_type,
-                        stream_id: o.spec.stream_id,
-                        descriptors: d,
-                    });
+                    entries.push(entry(stream_type, d));
                 }
                 OutKind::Extension { .. } if unseen.contains(&oi) => {}
                 OutKind::Extension { .. } => {
                     audio_bound += 1;
                     let n = o.spec.stream_id & 0x07;
                     // MS-23: type 5 "ISO/IEC 13818-3 Extension bitstream", embedded = its base.
-                    let d = pack::hierarchy_descriptor(pack::HIERARCHY_EXTENSION, 2 * n + 1, 2 * n)
-                        .to_vec();
-                    entries.push(PsmEntry {
-                        stream_type: 0x04,
-                        stream_id: o.spec.stream_id,
-                        descriptors: d,
-                    });
+                    let d = pack::hierarchy_descriptor(pack::HIERARCHY_EXTENSION, 2 * n + 1, 2 * n);
+                    entries.push(entry(0x04, d.to_vec()));
                 }
                 OutKind::Private(kind) => {
                     private = true;
@@ -714,13 +683,9 @@ impl<W: Write + Send> MpgSink<W> {
                 descriptors: Vec::new(),
             });
         }
-        let bounds: Vec<Bound> = (self.buffers.iter().enumerate())
+        let bounds: Vec<BufferSpec> = (self.buffers.iter().enumerate())
             .filter(|(i, _)| !unseen_buffers.contains(i))
-            .map(|(_, b)| Bound {
-                stream_id: b.stream_id,
-                scale_1024: b.scale_1024,
-                size: b.size,
-            })
+            .map(|(_, b)| *b)
             .collect();
         let mut prefix = pack::system_header(audio_bound, 1, &bounds);
         let info = pack::fmkv_descriptors(&subs, palette.as_ref());
@@ -836,10 +801,8 @@ impl<W: Write + Send> MpgSink<W> {
         } else {
             let au = RelAu {
                 pts: rel,
-                dts: None,
-                mark: 0,
                 data: owned.unwrap_or_else(|| frame.data.clone()),
-                lpcm_bits: 0,
+                ..RelAu::default()
             };
             self.accept(out, au)?;
         }
