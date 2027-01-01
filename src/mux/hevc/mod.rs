@@ -204,6 +204,8 @@ impl KeyLoss {
                 _ => *t < 32,
             });
         if key {
+            // Parameter sets alone are no keyframe when its slices were cut off.
+            let whole = whole && (slice.is_some() || cut_tail(data, n) == 0);
             let idr = matches!(
                 (codec, slice),
                 (Codec::H264, Some(5)) | (Codec::Hevc, Some(19 | 20))

@@ -3337,6 +3337,21 @@ fn parse_video(r: &mut impl Read, size: u64) -> io::Result<VideoMeta> {
     Ok(v)
 }
 
+// The BlockAddIDType of a BlockAdditionMapping.
+fn mapping_kind(mapping: &[u8]) -> Option<u64> {
+    let mut kind = None;
+    let mut body = mapping;
+    for_each_child(&mut body, mapping.len() as u64, |r, id, cs| {
+        match id {
+            ebml::BLOCK_ADD_ID_TYPE => kind = Some(read_uint_bounded(r, cs)?),
+            _ => skip_bytes(r, cs)?,
+        }
+        Ok(())
+    })
+    .ok()?;
+    kind
+}
+
 // Whether a BlockAdditionMapping is a Dolby Vision record and, if so, whether the track holds
 // the base layer (bl_present_flag, the last bit of the record's fourth byte).
 fn dolby_vision_bl(mapping: &[u8]) -> Option<bool> {
@@ -3594,7 +3609,8 @@ fn is_own_app(app: &str) -> bool {
     app.trim() == "freemkv" || parse_freemkv_version(app).is_some()
 }
 
-// The avcC of a 3D track without the `mvcC` block behind it: the dependent view is not read.
+// The avcC of a 3D track without the `mvcC` block behind it: a dependent view in BlockAdditions
+// is not read.
 fn base_view_private(mut cp: Vec<u8>) -> Vec<u8> {
     let at = memchr::memmem::find_iter(&cp, b"mvcC").find_map(|m| {
         let at = m.checked_sub(4).filter(|&at| at >= 7)?;
@@ -3632,6 +3648,7 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
     let mut codec_priv: Option<Vec<u8>> = None;
     let mut enc = Encodings::default();
     let mut dv_bl: Option<bool> = None;
+    let mut mvc_mapped = false;
 
     let mut remaining = size;
     while remaining > 0 {
@@ -3694,6 +3711,7 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
             ebml::BLOCK_ADDITION_MAPPING if cs <= MAX_STRING_LEN => {
                 let body = ebml::read_binary_val(r, checked_size(cs, MAX_STRING_LEN)?)?;
                 dv_bl = dv_bl.or(dolby_vision_bl(&body));
+                mvc_mapped |= mapping_kind(&body) == Some(super::mkv::BLOCK_ADD_ID_TYPE_MVCC);
             }
             CONTENT_ENCODINGS => enc = parse_content_encodings(r, cs)?,
             ebml::AUDIO => {
@@ -3773,7 +3791,8 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
     // The PCM arms bind layout state, so the ladder is chained `if`s; the CodecIDs
     // stay the `ebml::CODEC_*` consts shared with the muxer. Keep each ID in one arm.
     let cid = codec_id.as_str();
-    let codec_priv = if cid == ebml::CODEC_H264 {
+    // Both views in one Block are handed on whole, and so is their record.
+    let codec_priv = if cid == ebml::CODEC_H264 && mvc_mapped {
         codec_priv.map(base_view_private)
     } else {
         codec_priv

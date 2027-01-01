@@ -129,7 +129,7 @@ pub struct TsMuxer<W: Write> {
     arrival_armed: Vec<bool>,
     /// Per-track: frames the guard dropped.
     unkeyed: Vec<u64>,
-    /// Pictures left out because the keyframe they follow was.
+    /// Pictures left out because the keyframe they follow was, and keyframes left without a slice.
     behind_cut: u64,
     /// Per-track: what a left-out keyframe takes along.
     key_loss: Vec<KeyLoss>,
@@ -890,6 +890,13 @@ impl<W: Write> TsMuxer<W> {
                 track,
                 frames,
                 "bd-ts: damaged video access units; what was not a whole NAL was left out"
+            );
+        }
+        if self.behind_cut > 0 {
+            tracing::warn!(
+                target: "mux",
+                frames = self.behind_cut,
+                "bd-ts: video frames lost with a damaged keyframe were left out"
             );
         }
         let c = self.dts_counters();

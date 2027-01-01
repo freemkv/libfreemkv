@@ -77,7 +77,7 @@ pub(super) const BLOCK_ADD_ID_TYPE_DVCC: u64 = 0x6476_6343;
 pub(super) const BLOCK_ADD_ID_TYPE_DVVC: u64 = 0x6476_7643;
 
 // BlockAddIDType "mvcC" — MVCDecoderConfigurationRecord fourcc, big-endian ASCII 'm''v''c''C'.
-const BLOCK_ADD_ID_TYPE_MVCC: u64 = 0x6D76_6343;
+pub(super) const BLOCK_ADD_ID_TYPE_MVCC: u64 = 0x6D76_6343;
 
 /// BlockAddIDValue for the MVC mapping — the value each per-frame `BlockAddID`
 /// references (RFC 9559 requires ≥ 2; 1 is the default plain BlockAdditional).

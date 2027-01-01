@@ -498,7 +498,6 @@ impl<R: Read + Seek> Mp4Reader<R> {
             // One size for every sample is uncompressed audio: listed, not read one PCM frame
             // at a time.
             if table.fixed && matches!(codec, Codec::Unknown(_)) {
-                track_idx += 1;
                 if table.declared > 0 {
                     tracing::warn!(
                         target: "mux",
@@ -516,6 +515,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
                         unread: true,
                     });
                 }
+                track_idx += 1;
                 title.streams.push(stream);
                 codec_privates.push(config);
                 continue;

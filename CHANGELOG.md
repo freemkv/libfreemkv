@@ -788,7 +788,7 @@
 - Blu-ray: a clip with no data, or with empty marks, no longer stops the title's other clips from being trimmed to their marks and placed exactly; such a title used to be written untrimmed.
 - Crafted DTS and AAC/MPEG audio can no longer cause very large memory use or very slow parsing.
 - Blu-ray: a picture with a damaged early timestamp no longer leaves broken pictures behind it until the next keyframe.
-- MKV: when the start of a Blu-ray title cannot be read, chapters stay in step with the picture and the gap is shown.
+- MKV: when more than the first 3 seconds of a Blu-ray title cannot be read, chapters stay in step with the picture and the gap is shown.
 - MKV: sound with a missing or damaged first timestamp no longer makes the file start hours early.
 - M2TS, demux and MP4: a video picture that is zero-filled or too damaged to hold any whole unit is left out and counted, together with the pictures that depend on a lost keyframe.
 - MP4: the damaged end of a video picture is no longer stored as if it were good.
