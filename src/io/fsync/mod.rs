@@ -10,8 +10,6 @@
 use std::io;
 use std::path::Path;
 
-use crate::io::flush::FlushOps;
-
 #[cfg(not(windows))]
 mod posix;
 #[cfg(windows)]

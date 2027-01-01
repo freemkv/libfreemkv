@@ -298,7 +298,7 @@ fn read_float_bounded(r: &mut impl Read, size: u64) -> io::Result<f64> {
 
 use crate::disc::*;
 use std::borrow::Cow;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek as _};
 
 struct ReadState {
     reader: Counted<Box<dyn Read + Send>>,
