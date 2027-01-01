@@ -1336,7 +1336,8 @@ struct BadStart {
 
 impl SectorSource for BadStart {
     fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], r: bool) -> Result<usize> {
-        if lba < self.bad.end && self.bad.start < lba + u32::from(count) {
+        let bad = self.bad.start.max(lba)..self.bad.end.min(lba + u32::from(count));
+        if !bad.is_empty() {
             return Err(disc_read(lba));
         }
         self.image.read_sectors(lba, count, buf, r)
