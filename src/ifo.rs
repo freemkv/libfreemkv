@@ -557,11 +557,20 @@ pub(crate) fn parse_vmg_with(
         return Err(Error::IfoParse);
     }
 
+    let mut table = parse_tt_srpt(vmg_data, tt_srpt_offset)?;
+    // A table with no title left is the caller's: it takes the whole BUP, navigation too.
+    if !table.complete
+        && !table.playback.is_empty()
+        && let Some(bup) = fuller_bup_table(reader, udf, table.playback.len())?
+    {
+        tracing::warn!(target: "freemkv::scan", "VIDEO_TS.IFO lost titles; using the title table of its BUP");
+        table = bup;
+    }
     let TtSrpt {
         titles: title_set_map,
         playback: title_playback,
         mut complete,
-    } = parse_tt_srpt(vmg_data, tt_srpt_offset)?;
+    } = table;
 
     // Parse each VTS IFO
     let mut title_sets = Vec::new();
@@ -629,6 +638,28 @@ pub(crate) struct TtSrpt {
     pub complete: bool,
 }
 
+// The title table of VIDEO_TS.BUP when it lists more than `listed` titles. `Err` for a Stop or a
+// dead bus: what the copy holds is then unknown.
+fn fuller_bup_table(
+    reader: &mut dyn SectorSource,
+    udf: &UdfFs,
+    listed: usize,
+) -> Result<Option<TtSrpt>> {
+    let data = match udf.read_file(reader, "/VIDEO_TS/VIDEO_TS.BUP") {
+        Ok(data) => data,
+        Err(e) if fatal_read_of(reader, &e) => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    if data.get(..12) != Some(&VMG_MAGIC[..]) {
+        return Ok(None);
+    }
+    let table = be_u32(&data, VMG_TT_SRPT_PTR)
+        .ok()
+        .and_then(|sector| (sector as usize).checked_mul(SECTOR_BYTES))
+        .and_then(|at| parse_tt_srpt(&data, at).ok());
+    Ok(table.filter(|t| t.playback.len() > listed))
+}
+
 // Parses the VMG TT_SRPT. Clamps the declared entry count to MAX_TT_SRPT_TITLES and drops
 // duplicate (vts_number, vts_title_num) pairs, OR-ing their playback type flags.
 pub(crate) fn parse_tt_srpt(vmg_data: &[u8], tt_srpt_offset: usize) -> Result<TtSrpt> {
@@ -649,11 +680,13 @@ pub(crate) fn parse_tt_srpt(vmg_data: &[u8], tt_srpt_offset: usize) -> Result<Tt
     let mut title_set_map: std::collections::BTreeMap<u8, Vec<(u16, u8)>> =
         std::collections::BTreeMap::new();
     let mut playback = std::collections::BTreeMap::new();
+    let mut dropped = 0usize;
 
     for i in 0..num_titles {
         let base = entries_start + i * 12;
         if base + 12 > vmg_data.len() {
             complete = false;
+            dropped += num_titles - i;
             break; // truncated — parse what we can
         }
 
@@ -664,6 +697,7 @@ pub(crate) fn parse_tt_srpt(vmg_data: &[u8], tt_srpt_offset: usize) -> Result<Tt
         // Both numbers are 1-based; a 0 title number would alias title 1's PGC.
         if vts_number == 0 || vts_title_num == 0 {
             complete = false;
+            dropped += 1;
             continue; // invalid
         }
         // A duplicate entry for the same VTS title adds only its warning flags.
@@ -677,6 +711,14 @@ pub(crate) fn parse_tt_srpt(vmg_data: &[u8], tt_srpt_offset: usize) -> Result<Tt
             .entry(vts_number)
             .or_default()
             .push((num_chapters, vts_title_num));
+    }
+    if dropped > 0 {
+        tracing::warn!(
+            target: "freemkv::scan",
+            dropped,
+            declared = num_titles,
+            "TT_SRPT entries that name no title, or lie past the IFO, are dropped"
+        );
     }
 
     Ok(TtSrpt {
