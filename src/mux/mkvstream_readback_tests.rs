@@ -651,6 +651,7 @@ fn a_dts_hd_track_is_told_apart_by_its_generated_name() {
         ("DTS-HD Master Audio 5.1", Codec::DtsHdMa),
         ("DTS-HD Master Audio", Codec::DtsHdMa),
         ("DTS-HD High Resolution 7.1", Codec::DtsHdHr),
+        ("DTS Express 2.0", Codec::DtsHdHr),
         ("DTS 5.1", Codec::Dts),
         ("", Codec::Dts),
         ("DTS-HD Master Audiophile", Codec::Dts),

@@ -1688,3 +1688,9 @@ mod feature_hint_pass_tests;
 #[cfg(test)]
 #[path = "mod_label_table_tests.rs"]
 mod label_table_tests;
+
+// ── Read budgets of the label passes ──────────────────────────────────────
+
+#[cfg(test)]
+#[path = "mod_read_budget_tests.rs"]
+mod read_budget_tests;

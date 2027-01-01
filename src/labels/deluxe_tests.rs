@@ -3852,3 +3852,161 @@ fn a_repeated_slot_without_a_label_does_not_drop_the_list() {
     let numbers: Vec<u16> = r.labels.iter().map(|l| l.stream_number).collect();
     assert_eq!(numbers, [1, 2, 3]);
 }
+
+#[test]
+fn an_off_entry_does_not_make_an_audio_class_list_subtitles() {
+    let mut cp = Cp::new();
+    let slot = cp.class("com/bydeluxe/Slot").to_be_bytes();
+    let descriptor = "(ILcom/bydeluxe/Lang;Lorg/bluray/ti/CodingType;)V";
+    let init = cp.member(true, "com/bydeluxe/Slot", "<init>", descriptor);
+    let of = "Lorg/bluray/ti/CodingType;";
+    let ac3 = cp.member(false, "org/bluray/ti/CodingType", "DOLBY_AC3_AUDIO", of);
+    let english = cp.language("English");
+    let mut code = vec![NEW];
+    code.extend(slot);
+    code.extend([DUP, BIPUSH, 0, ACONST_NULL, ACONST_NULL, INVOKESPECIAL]);
+    code.extend(init);
+    code.push(POP);
+    // 13 streams: the subtitle class's 4 enum reads are below 40% of that.
+    for n in 1u8..=13 {
+        code.push(NEW);
+        code.extend(slot);
+        code.extend([DUP, BIPUSH, n, GETSTATIC]);
+        code.extend(english);
+        code.push(GETSTATIC);
+        code.extend(ac3);
+        code.push(INVOKESPECIAL);
+        code.extend(init);
+        code.push(POP);
+    }
+    let mut jar = title_jar(cp.into_class("com/bydeluxe/Bind", code), false);
+    jar.push(("com/bydeluxe/Subs.class", subtitle_class()));
+    let (mut disc, udf) = bd_disc(&jar, &[]);
+    let r = parse(&mut disc, &udf).expect("deluxe labels");
+    assert_eq!(subtitle_numbers(&r), [1, 2, 3, 4]);
+}
+
+#[test]
+fn a_null_field_of_an_enum_takes_no_ordinal() {
+    let mut values: Vec<String> = ["English", "French", "Spanish", "Dutch"]
+        .map(String::from)
+        .to_vec();
+    values.extend((4..70).map(|i| format!("L{i}")));
+    let (name, of) = ("com/bydeluxe/Lang", "Lcom/bydeluxe/Lang;");
+    let mut cp = Cp::new();
+    let mut code = Vec::new();
+    code.push(ACONST_NULL);
+    code.push(PUTSTATIC);
+    code.extend(cp.member(false, name, "current", of));
+    for (i, value) in values.iter().enumerate() {
+        let string_index = cp.utf8(value);
+        let string = cp.add(CpInfo::String { string_index });
+        code.push(LDC_W);
+        code.extend(string.to_be_bytes());
+        code.push(PUTSTATIC);
+        code.extend(cp.member(false, name, &format!("f{i}"), of));
+    }
+    let class = cp.into_class(name, code);
+    let mut archive = open_jar(build_zip(&[("com/bydeluxe/Lang.class", class)]));
+    let found = identify_master_enums(&mut archive, &mut unbounded());
+    let table = MasterEnumTable::from(&found);
+    assert_eq!(table.resolve(name, "f1"), Some(("Language", 1)));
+    assert_eq!(table.resolve(name, "current"), None);
+}
+
+#[test]
+fn an_unreadable_jar_is_not_high_confidence() {
+    use crate::udf::fixture::{FaultyDisc, PART_START, bad_sector};
+    let jar = title_jar(title_class(&[MAIN], &[(800, 0)], false), false);
+    let playlists = [("00800.mpls", audio_playlist(b"00001", &ENG_FRA_SPA))];
+    let (disc, udf) = bd_disc_jars(&[&jar[..], &jar[..]], &playlists);
+    let mut disc = FaultyDisc::new(disc, &[PART_START + 4000], bad_sector, 0);
+    let r = parse(&mut disc, &udf).expect("deluxe labels");
+    assert_eq!(bound(&r, "fra"), [(2, Some(0x1101))]);
+    assert_eq!(r.confidence, super::super::Confidence::Medium);
+}
+
+#[test]
+fn a_title_list_that_cannot_be_bound_is_reported() {
+    let ac3 = || StackVal::CodingType("DOLBY_AC3_AUDIO".into());
+    let streams = [np(0, ac3()), np(0, ac3()), np(1, ac3())];
+    let arrays = [vec![0, usize::MAX], vec![1, 2]];
+    let title = |playlist, array| TitleTables {
+        playlist,
+        arrays: vec![array],
+    };
+    let slots = |id: u32| {
+        let slot = |pid, language: &str| {
+            let clip_id = "00001".into();
+            let id = super::super::StreamId { clip_id, pid };
+            (StreamLabelType::Audio, id, language.to_string())
+        };
+        (id == 801).then(|| vec![slot(0x1100, "eng"), slot(0x1101, "fra")])
+    };
+    let titles = [title(800, 0), title(801, 1)];
+    let ((labels, _, _), events) = crate::testlog::capture(|| {
+        title_labels(&streams, &arrays, &titles, &lang_enum_master(), slots)
+    });
+    assert!(labels.iter().any(|l| l.language == "fra"));
+    assert!(
+        events
+            .iter()
+            .any(|e| e.message().contains("not one stream list"))
+    );
+}
+
+#[test]
+fn a_jar_known_not_to_be_deluxe_is_not_read_again() {
+    use crate::udf::fixture::{FaultyDisc, PART_START, bad_sector};
+    let menu = [("assets/bg.png", vec![0x5A; 100 * 1024])];
+    let jar = title_jar(title_class(&[MAIN], &[(800, 0)], false), false);
+    let (disc, udf) = bd_disc_jars(&[&menu[..], &jar[..]], &[]);
+    let mut disc = FaultyDisc::new(disc, &[], bad_sector, 0);
+    jar::with_jar_cache(|| {
+        assert!(detect(&mut disc, &udf));
+        disc.reads.clear();
+        assert!(parse(&mut disc, &udf).is_some());
+    });
+    let menu = PART_START + 4000..PART_START + 4200;
+    assert!(!disc.reads.iter().any(|l| menu.contains(l)));
+}
+
+#[test]
+fn the_title_playlists_are_read_within_a_budget() {
+    use crate::udf::fixture::*;
+    let titles: Vec<(u16, usize)> = (800..812).map(|p| (p, 0)).collect();
+    let jar = build_zip(&title_jar(title_class(&[MAIN], &titles, false), false));
+    let dir = |name: &str, icb, files, subdirs| DirSpec {
+        name: name.to_string(),
+        icb_lba: icb,
+        dir_data_lba: icb + 1,
+        files,
+        subdirs,
+    };
+    let jars = dir(
+        "JAR",
+        30,
+        vec![file_with("00000.jar", 32, 4000, jar, true)],
+        vec![],
+    );
+    // Every playlist is one unreadable 64 MiB file.
+    let lists = titles
+        .iter()
+        .map(|(p, _)| file(&format!("{p:05}.mpls"), 60, 10_000, 64 << 20, true))
+        .collect();
+    let playlist_dir = dir("PLAYLIST", 40, lists, vec![]);
+    let bdmv = dir("BDMV", 20, vec![], vec![jars, playlist_dir]);
+    let mut disc = MemDisc::new();
+    build_udf_skeleton(&mut disc, 10);
+    lay_dir(&mut disc, &dir("", 10, vec![], vec![bdmv]));
+    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let mut disc = FaultyDisc::new(disc, &[], bad_sector, 0);
+    let r = parse(&mut disc, &udf).expect("deluxe labels");
+    assert!(!r.labels.is_empty());
+    let read = disc
+        .reads
+        .iter()
+        .filter(|&&l| l >= PART_START + 10_000)
+        .count();
+    assert!(read <= 512 * 512, "{read}");
+}

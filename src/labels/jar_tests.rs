@@ -1054,3 +1054,66 @@ fn a_jar_is_parsed_once_when_first_visited() {
         assert_eq!(ZIPS_PARSED.with(|n| n.get()), 1);
     });
 }
+
+#[test]
+fn a_jar_that_is_no_zip_is_reported() {
+    for size in [4096, 100 * 1024] {
+        let (mut disc, udf) = disc_with_jar(vec![0u8; size]);
+        let (hit, events) =
+            crate::testlog::capture(|| any_jar_has_prefix(&mut disc, &udf, "com/dbp/"));
+        assert!(!hit);
+        let told = |e: &crate::testlog::CapturedEvent| {
+            e.level == tracing::Level::WARN
+                && e.field("jar").is_some_and(|j| j.contains("00000.jar"))
+        };
+        assert!(events.iter().any(told), "{size}");
+    }
+}
+
+#[test]
+fn a_prefetched_jar_is_not_read_again_in_place() {
+    use crate::udf::fixture::{FaultyDisc, PART_START, bad_sector};
+    let jar = stored_zip_of(&[
+        ("assets/bg.png".to_string(), vec![0x5A; 200 * 1024]),
+        ("com/dbp/B.class".to_string(), MINIMAL_CLASS.to_vec()),
+    ]);
+    let sectors = jar.len().div_ceil(2048) as u32;
+    let (disc, udf) = disc_with_jar(jar);
+    let mut disc = FaultyDisc::new(disc, &[], bad_sector, 0);
+    let mut buffered = crate::udf::BufferedSectorReader::new(&mut disc, 32);
+    let start = PART_START + 4000;
+    buffered
+        .prefetch_ranges(&[(start, sectors)])
+        .expect("prefetch");
+    buffered.inner_mut().reads.clear();
+    assert!(any_jar_has_prefix(&mut buffered, &udf, "com/dbp/"));
+    let again = |l: &&u32| (start..start + sectors).contains(*l);
+    assert_eq!(buffered.inner_mut().reads.iter().filter(again).count(), 0);
+}
+
+#[test]
+fn a_small_jar_that_cannot_be_read_is_asked_for_once() {
+    use crate::udf::fixture::{FaultyDisc, PART_START, bad_sector};
+    let (disc, udf) = disc_with_jar(stored_zip_of(&[("a/b".to_string(), vec![0x5A; 16])]));
+    let bad = PART_START + 4000;
+    let mut disc = FaultyDisc::new(disc, &[bad], bad_sector, 0);
+    assert!(!any_jar_has_prefix(&mut disc, &udf, "com/dbp/"));
+    assert_eq!(disc.reads.iter().filter(|&&l| l == bad).count(), 1);
+}
+
+#[test]
+fn a_jar_with_too_many_entries_is_not_opened() {
+    for (count, want) in [(10_000, true), (65_536, false)] {
+        let mut entries: Vec<(String, Vec<u8>)> =
+            (1..count).map(|n| (format!("a/{n}"), Vec::new())).collect();
+        entries.push(("com/dbp/x.class".to_string(), Vec::new()));
+        let (mut disc, udf) = disc_with_jar(stored_zip_of(&entries));
+        let (hit, events) =
+            crate::testlog::capture(|| any_jar_has_prefix(&mut disc, &udf, "com/dbp/"));
+        assert_eq!(hit, want, "{count}");
+        let warned = events
+            .iter()
+            .any(|e| e.level == tracing::Level::WARN && e.message().contains("too many entries"));
+        assert_eq!(warned, !want, "{count}");
+    }
+}
