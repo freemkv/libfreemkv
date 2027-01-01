@@ -13,13 +13,15 @@ pub(crate) const DISCONTINUITY_BACKSTEP_NS: i64 = 3_000_000_000;
 /// the new clip lands strictly after the previous timeline high (1 ms).
 pub(crate) const DISCONTINUITY_GAP_NS: i64 = 1_000_000;
 
-// A forward video jump over FORWARD_JUMP_NS that returns within JUMP_RETURN_NS of where it
-// began, within JUMP_PICTURES pictures and after JUMP_MIN_RUN steady ones, was damage
-// (`mkv.rs` `ForwardJump` guards the same shape in the written file).
+// A video step over DISCONTINUITY_BACKSTEP_NS that comes back to where it began within
+// JUMP_PICTURES pictures was damage: at most JUMP_RETURN_NS early, or FORWARD_JUMP_NS late
+// (content is often lost beside it). A forward one counts after JUMP_MIN_RUN steady pictures.
 const FORWARD_JUMP_NS: i64 = 10_000_000_000;
 const JUMP_RETURN_NS: i64 = 1_000_000_000;
 const JUMP_PICTURES: u32 = 32;
 const JUMP_MIN_RUN: u32 = 8;
+// One turn of the 33-bit, 90 kHz PTS, in ns.
+const PTS_WRAP_NS: i64 = (1i64 << 33) * 100_000 / 9;
 
 // How close a frame's PTS must be to a clip's IN mark to be recognised as that clip's opening
 // frame, vs. the previous clip's overlapping tail.
@@ -510,6 +512,34 @@ impl SeamPlan {
     }
 }
 
+/// A video step that left the frontier and may prove damaged.
+#[derive(Debug, Clone, Copy)]
+struct Away {
+    /// The frontier it left, and the offset at that time.
+    before: i64,
+    offset: i64,
+    /// Epochs opened since, which a return takes back.
+    opened: usize,
+    /// Pictures since.
+    seen: u32,
+    /// It left by more than FORWARD_JUMP_NS ahead: its return needs no other track.
+    far: bool,
+    /// A passive track kept to the old clock since.
+    kept: bool,
+}
+
+// `mapped`, moved by one PTS wrap when that and only that puts it within `near` of `high`.
+fn unwrap_near(mapped: i64, high: i64, near: i64) -> i64 {
+    [
+        mapped,
+        mapped.saturating_add(PTS_WRAP_NS),
+        mapped.saturating_sub(PTS_WRAP_NS),
+    ]
+    .into_iter()
+    .find(|p| p.saturating_sub(high).saturating_abs() <= near)
+    .unwrap_or(mapped)
+}
+
 // Global timeline corrector: holds a SeamPlan when usable, else falls back to PTS-jump
 // inference. Only the VIDEO track drives epoch decisions.
 pub(crate) struct TimelineContinuity {
@@ -538,12 +568,14 @@ pub(crate) struct TimelineContinuity {
     /// that length is capped at MAX_EPOCHS, so past the cap it stops changing and
     /// a provisional captured then would compare equal forever and never retire —
     /// outliving its epoch and mis-offsetting later passive frames. A monotonic
-    /// counter always advances. (Same root as the disc.rs slice-identity finding.)
+    /// counter always advances.
     epoch_seq: u64,
     // Video pictures since the epoch opened.
     run: u32,
-    // An open forward jump: the frontier it left, and the pictures since.
-    jump: Option<(i64, u32)>,
+    // An open step off the frontier, in either direction.
+    away: Option<Away>,
+    // Per passive track: the raw PTS before its own clock jumped away.
+    left_raw: Vec<Option<i64>>,
     // Set when a jump proved damaged: the output timestamp the damaged ones were above.
     damaged_above: Option<i64>,
     // A forward gap was reported.
@@ -569,7 +601,8 @@ impl TimelineContinuity {
             seams: None,
             epoch_seq: 0,
             run: 0,
-            jump: None,
+            away: None,
+            left_raw: Vec::new(),
             damaged_above: None,
             warned_gap: false,
             dip_ns: 0,
@@ -588,19 +621,8 @@ impl TimelineContinuity {
             None
         };
         Self {
-            epoch_offsets: Vec::new(),
-            last_raw_ns: Vec::new(),
-            provisional: Vec::new(),
-            offset_ns: 0,
-            high_ns: None,
             seams,
-            epoch_seq: 0,
-            run: 0,
-            jump: None,
-            damaged_above: None,
-            warned_gap: false,
-            dip_ns: 0,
-            forward_only: false,
+            ..Self::new()
         }
     }
 
@@ -675,43 +697,157 @@ impl TimelineContinuity {
         Some(self.adjust(raw_pts_ns, drives_epoch, track))
     }
 
-    // The offset a passive frame should ride: normally the current epoch's, unless the frame
-    // arrived ahead of the video that opens its epoch.
-    fn passive_offset(&mut self, track: usize, raw_pts_ns: i64) -> i64 {
+    // Place a passive track's frame: it never advances the frontier and never opens an
+    // epoch, as these tracks each run on their own (sparse or lagging) timeline.
+    fn adjust_passive(&mut self, raw: i64, track: usize) -> i64 {
         if self.last_raw_ns.len() <= track {
             self.last_raw_ns.resize(track + 1, None);
             self.provisional.resize(track + 1, None);
+            self.left_raw.resize(track + 1, None);
         }
-        let prev_raw = self.last_raw_ns[track].replace(raw_pts_ns);
-        // Monotonic epoch identity, NOT epoch_offsets.len() (which is capped at
-        // MAX_EPOCHS and would stop distinguishing epochs past the cap).
-        let current_seq = self.epoch_seq;
-
-        // A provisional only survives until the video opens the epoch for real.
-        if let Some((taken_at, _)) = self.provisional[track]
-            && taken_at != current_seq
-        {
+        let prev = self.last_raw_ns[track].replace(raw);
+        // A provisional only survives until the video opens the epoch for real. Told by the
+        // epoch sequence, not `epoch_offsets.len()`, which stops at MAX_EPOCHS.
+        if self.provisional[track].is_some_and(|(seq, _)| seq != self.epoch_seq) {
             self.provisional[track] = None;
+            self.left_raw[track] = None;
         }
-        let effective = self.provisional[track].map_or(self.offset_ns, |(_, o)| o);
-
-        if let Some(high) = self.high_ns
-            && self.provisional[track].is_none()
-            && let Some(pr) = prev_raw
-            && raw_pts_ns < pr.saturating_sub(DISCONTINUITY_BACKSTEP_NS)
-        {
-            let mapped = raw_pts_ns.saturating_add(effective);
-            if mapped < high.saturating_sub(DISCONTINUITY_BACKSTEP_NS) {
-                let off = high
-                    .saturating_sub(mapped)
-                    .saturating_add(DISCONTINUITY_GAP_NS)
-                    .saturating_add(self.dip_ns);
-                let off = effective.saturating_add(off);
-                self.provisional[track] = Some((current_seq, off));
-                return off;
+        let Some(high) = self.high_ns else {
+            return raw.saturating_add(self.offset_ns);
+        };
+        // This track says whether the video's step was real.
+        if let Some(mut a) = self.away {
+            let near =
+                |p: i64, q: i64| p.saturating_sub(q).saturating_abs() <= DISCONTINUITY_BACKSTEP_NS;
+            let new = near(raw.saturating_add(self.offset_ns), high);
+            let old = near(raw.saturating_add(a.offset), a.before);
+            if new && !old && (a.offset != self.offset_ns || !a.far) {
+                self.away = None;
+            } else if old && !new {
+                a.kept = true;
+                self.away = Some(a);
             }
         }
-        effective
+        let step = prev.map(|p| raw.saturating_sub(p));
+        let mapped = raw.saturating_add(self.passive_offset(track, raw, step, high));
+        if mapped <= high.saturating_add(DISCONTINUITY_BACKSTEP_NS) {
+            return mapped;
+        }
+        // A lagging tail frame of an earlier epoch, which the new offset would fling ahead.
+        if let Some(placed) = self.straggler_offset(raw) {
+            return placed;
+        }
+        // While the video's step back may still prove damaged, a track that did not step
+        // with it stays on the offset of before.
+        let steady = step.is_some_and(|s| s.saturating_abs() <= JUMP_RETURN_NS);
+        if let Some(a) = self.away
+            && a.offset != self.offset_ns
+            && (steady || mapped > high.saturating_add(FORWARD_JUMP_NS))
+        {
+            let at = raw.saturating_add(a.offset);
+            if at.saturating_sub(high).saturating_abs() <= DISCONTINUITY_BACKSTEP_NS {
+                return at;
+            }
+        }
+        mapped
+    }
+
+    // The offset a passive frame rides: the current epoch's, unless its own clock jumped back
+    // ahead of the video that opens its epoch. A clock that returns was damaged.
+    fn passive_offset(&mut self, track: usize, raw: i64, step: Option<i64>, high: i64) -> i64 {
+        let mapped = raw.saturating_add(self.offset_ns);
+        let near = unwrap_near(mapped, high, FORWARD_JUMP_NS);
+        if near != mapped {
+            return near.saturating_sub(raw);
+        }
+        let fell = step.is_some_and(|s| s < -DISCONTINUITY_BACKSTEP_NS);
+        let rose = step.is_some_and(|s| s > DISCONTINUITY_BACKSTEP_NS);
+        let provisional = self.provisional[track].map(|(_, o)| o);
+        let back = if provisional.is_some() { rose } else { fell };
+        if let Some(left) = self.left_raw[track]
+            && raw >= left.saturating_sub(JUMP_RETURN_NS)
+            && back
+        {
+            self.provisional[track] = None;
+            self.left_raw[track] = None;
+            return self.offset_ns;
+        }
+        if let Some(offset) = provisional {
+            return offset;
+        }
+        let prev = step.map(|s| raw.saturating_sub(s));
+        let ahead = mapped.saturating_sub(high);
+        if ahead.saturating_abs() <= DISCONTINUITY_BACKSTEP_NS {
+            self.left_raw[track] = None;
+        } else if rose && ahead > 0 {
+            self.left_raw[track] = self.left_raw[track].or(prev);
+        } else if fell && ahead < 0 {
+            self.left_raw[track] = self.left_raw[track].or(prev);
+            let offset = self
+                .offset_ns
+                .saturating_sub(ahead)
+                .saturating_add(DISCONTINUITY_GAP_NS)
+                .saturating_add(self.dip_ns);
+            self.provisional[track] = Some((self.epoch_seq, offset));
+            return offset;
+        }
+        self.offset_ns
+    }
+
+    // Whether the clock is back where an open step left it. Restores the offset and frontier
+    // of then and returns the picture's place.
+    fn came_back(&mut self, raw: i64, high: i64) -> Option<i64> {
+        let a = self.away?;
+        let adj = raw.saturating_add(self.offset_ns);
+        let at = raw.saturating_add(a.offset);
+        let rebased = a.offset != self.offset_ns;
+        let stepped = adj < high.saturating_sub(DISCONTINUITY_BACKSTEP_NS)
+            || (rebased && adj > high.saturating_add(DISCONTINUITY_BACKSTEP_NS));
+        // The damaged pictures were written above the place they left.
+        let above = at < high.saturating_sub(DISCONTINUITY_BACKSTEP_NS);
+        if !stepped
+            || at < a.before.saturating_sub(JUMP_RETURN_NS)
+            || at > a.before.saturating_add(FORWARD_JUMP_NS)
+            || (above && self.forward_only)
+        {
+            return None;
+        }
+        // Stills after an intro reach its end time too: only another track that kept to the
+        // old clock proves damage.
+        if (rebased || !a.far) && !a.kept {
+            return None;
+        }
+        if rebased {
+            self.offset_ns = a.offset;
+            self.epoch_offsets
+                .truncate(self.epoch_offsets.len().saturating_sub(a.opened));
+            self.epoch_seq = self.epoch_seq.saturating_add(1);
+        }
+        self.high_ns = Some(if above {
+            self.damaged_above = Some(a.before);
+            a.before.max(at)
+        } else {
+            high.max(at)
+        });
+        // Behind a gap, B-pictures from before it may still come.
+        let gap = at > a.before.saturating_add(DISCONTINUITY_BACKSTEP_NS);
+        self.away = (gap && a.seen < JUMP_PICTURES).then_some(Away {
+            opened: 0,
+            seen: a.seen + 1,
+            ..a
+        });
+        Some(at)
+    }
+
+    fn leave(&self, before: i64, far: bool) -> Away {
+        Away {
+            before,
+            offset: self.offset_ns,
+            opened: 0,
+            seen: 0,
+            far,
+            kept: false,
+        }
     }
 
     // Retire the current epoch and open a new one continuing just after the frontier, recording
@@ -760,18 +896,7 @@ impl TimelineContinuity {
         // frontier and never open an epoch — these tracks each run on their own
         // (sparse/laggy/independent) timeline and would false-trigger the ratchet.
         if !drives_epoch {
-            let effective = self.passive_offset(track, raw_pts_ns);
-            let mapped = raw_pts_ns.saturating_add(effective);
-            // Tail-straggler remap: a lagging old-epoch frame under the new offset would
-            // fling past the frontier, breaking monotonicity; recognised by current mapping
-            // past frontier + prev mapping in a bounded seam tail (bound avoids wrongly demoting a normal sparse-leading frame). All ops saturate: `high`/`raw_pts_ns` can be adversarial/negative.
-            if let Some(high) = self.high_ns
-                && mapped > high.saturating_add(DISCONTINUITY_BACKSTEP_NS)
-                && let Some(placed) = self.straggler_offset(raw_pts_ns)
-            {
-                return placed;
-            }
-            return mapped;
+            return self.adjust_passive(raw_pts_ns, track);
         }
 
         let Some(high) = self.high_ns else {
@@ -780,36 +905,50 @@ impl TimelineContinuity {
             self.run = 1;
             return adj;
         };
-        let adj = raw_pts_ns.saturating_add(self.offset_ns);
+        if let Some(at) = self.came_back(raw_pts_ns, high) {
+            return at;
+        }
+        let unwrapped = raw_pts_ns.saturating_add(self.offset_ns);
+        let adj = unwrap_near(unwrapped, high, JUMP_RETURN_NS);
+        if adj > unwrapped {
+            // The clock wrapped. A later picture from before the wrap is placed without this.
+            self.offset_ns = self.offset_ns.saturating_add(PTS_WRAP_NS);
+            self.away = None;
+        }
+        let open = self.away.filter(|a| a.seen < JUMP_PICTURES);
         if adj < high.saturating_sub(DISCONTINUITY_BACKSTEP_NS) {
-            if let Some((before, _)) = self.jump.take()
-                && adj.saturating_sub(before).saturating_abs() <= JUMP_RETURN_NS
-            {
-                // Back where the jump began: the timestamps above it were damaged.
-                self.high_ns = Some(before.max(adj));
-                self.damaged_above = Some(before);
-                return adj;
-            }
-            // Clip-boundary reset: continue past the frontier, saving the previous
-            // offset so a lagging tail frame can be remapped (see above). Both `high`
-            // and `adj` are untrusted, so `open_epoch` saturates rather than panic.
+            // A clip-boundary reset, or damage: continue past the frontier, and remember
+            // where the clock left. More damage does not move that place.
+            let away = match open {
+                Some(a) => Away {
+                    seen: a.seen + 1,
+                    opened: a.opened + 1,
+                    ..a
+                },
+                None => Away {
+                    opened: 1,
+                    ..self.leave(high, false)
+                },
+            };
+            // Both `high` and `adj` are untrusted, so `open_epoch` saturates.
             self.open_epoch(high, adj);
+            self.away = Some(away);
             self.run = 1;
             let adj2 = raw_pts_ns.saturating_add(self.offset_ns);
             self.high_ns = Some(high.max(adj2));
             return adj2;
         }
         // Normal progression / sub-threshold B-frame reorder: keep true PTS.
-        self.jump = match self.jump {
-            Some((before, n)) if n < JUMP_PICTURES => Some((before, n + 1)),
-            Some(_) => None,
-            None if !self.forward_only
-                && self.run >= JUMP_MIN_RUN
-                && adj > high.saturating_add(FORWARD_JUMP_NS) =>
-            {
-                Some((high, 0))
-            }
-            None => None,
+        let leaps = !self.forward_only
+            && self.run >= JUMP_MIN_RUN
+            && adj > high.saturating_add(DISCONTINUITY_BACKSTEP_NS);
+        self.away = match open {
+            Some(a) if !leaps || a.offset == self.offset_ns => Some(Away {
+                seen: a.seen + 1,
+                ..a
+            }),
+            _ if leaps => Some(self.leave(high, adj > high.saturating_add(FORWARD_JUMP_NS))),
+            _ => None,
         };
         if !self.warned_gap && adj > high.saturating_add(FORWARD_JUMP_NS) {
             self.warned_gap = true;
