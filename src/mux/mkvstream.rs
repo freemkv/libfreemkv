@@ -2178,6 +2178,7 @@ fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Result<MkvHea
                 if size == u64::MAX {
                     return Err(crate::error::Error::MkvSourceInvalid.into());
                 }
+                let earlier = probe_tracks.len();
                 let mut remaining = size;
                 while remaining > 0 {
                     let (cid, cs, hlen) = ebml::read_element_header(r)?;
@@ -2193,6 +2194,10 @@ fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Result<MkvHea
                     remaining -= consumed;
                     if cid == ebml::TRACK_ENTRY {
                         let t = parse_track(r, cs, &mut inflate_left)?;
+                        // Tracks may recur; its first copy is the one used (RFC 8794 11.1.17).
+                        if probe_tracks[..earlier].iter().any(|p| p.number == t.number) {
+                            continue;
+                        }
                         // TrackNumber is unique (RFC 9559 5.1.4.1.1); the count bounds allocation.
                         if probe_tracks.len() >= MAX_TRACK_ENTRIES
                             || probe_tracks.iter().any(|p| p.number == t.number)
