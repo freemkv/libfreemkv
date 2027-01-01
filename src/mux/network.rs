@@ -279,6 +279,8 @@ impl NetworkStream {
             let (stream, _peer) = listener.accept()?;
             stream.set_nodelay(true)?;
             arm_keepalive(&stream);
+            // One sender per receiver: refuse the next instead of queueing it.
+            drop(listener);
             return Self::read_from(stream, None, raw);
         };
         listener.set_nonblocking(true)?;
@@ -300,6 +302,7 @@ impl NetworkStream {
         stream.set_nonblocking(false)?;
         stream.set_nodelay(true)?;
         arm_keepalive(&stream);
+        drop(listener);
         Self::read_from(stream, halt, raw)
     }
 
