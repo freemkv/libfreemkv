@@ -2111,7 +2111,7 @@ fn read_meta_title_extracts_english_di_name() {
     );
 }
 
-/// Entities in <di:name> are decoded by read_meta_title itself.
+/// Entities in <di:name> are decoded.
 #[test]
 fn read_meta_title_decodes_xml_entities() {
     let mut disc = MemDisc::new();
@@ -4093,19 +4093,27 @@ fn a_contents_entry_is_not_the_disc_title() {
 // Other metadata files may name a chapter or a scene with a plain `name`.
 #[test]
 fn a_plain_name_outside_the_title_files_is_not_the_disc_title() {
-    let mut disc = MemDisc::new();
-    let udf = meta_fs_bytes(
-        &mut disc,
-        &[
-            (
-                "bdmt_eng.xml",
-                b"<d><di:name>Blu-ray</di:name></d>".to_vec(),
-            ),
-            (
-                "tnmt_eng_00001.xml",
-                b"<d><name>Chapter 1</name></d>".to_vec(),
-            ),
-        ],
+    let title = |other: &[u8]| {
+        let mut disc = MemDisc::new();
+        let udf = meta_fs_bytes(
+            &mut disc,
+            &[
+                (
+                    "bdmt_eng.xml",
+                    b"<d><di:name>Blu-ray</di:name></d>".to_vec(),
+                ),
+                ("tnmt_eng_00001.xml", other.to_vec()),
+            ],
+        );
+        Disc::read_meta_title(&mut disc, &udf)
+    };
+    assert_eq!(title(b"<d><name>Chapter 1</name></d>"), None);
+    assert_eq!(
+        title(b"<d><name>Chapter 1</name><di:name>The Film</di:name></d>").as_deref(),
+        Some("The Film")
     );
-    assert_eq!(Disc::read_meta_title(&mut disc, &udf), None);
+    assert_eq!(
+        title(b"<d><di:name>Blu-ray</di:name><di:title>Scene 1</di:title></d>"),
+        None
+    );
 }

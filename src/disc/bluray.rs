@@ -770,14 +770,19 @@ impl Disc {
                         }
                     };
                     let xml = xml_text(&data);
-                    // Other metadata may name a chapter or a scene: there only a literal
-                    // `di:name` counts.
-                    if !crate::labels::is_bdmt_filename(&entry.name) && !xml.contains("<di:name>") {
-                        continue;
-                    }
+                    // Other metadata may name a chapter or a scene: there only a literal `di:name`
+                    // counts.
+                    let stated = if crate::labels::is_bdmt_filename(&entry.name) {
+                        Some(&*xml)
+                    } else {
+                        xml.find("<di:name>").and_then(|at| {
+                            let len = xml[at..].find("</di:name>")? + "</di:name>".len();
+                            Some(&xml[at..at + len])
+                        })
+                    };
                     // Control characters are dropped there: this text reaches terminals and
                     // file names.
-                    if let Some(title) = crate::labels::title_element(&xml) {
+                    if let Some(title) = stated.and_then(crate::labels::title_element) {
                         return Some(title.chars().take(MAX_TITLE_CHARS).collect());
                     }
                 }

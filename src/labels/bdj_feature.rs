@@ -110,7 +110,11 @@ fn tier1_manifest_sweep(
             // A manifest by its name may state the feature: Tier 2 must not answer in its
             // place. Any other `.properties` or `.version` says nothing of one.
             let names_feature = manifest_kind(name) != Some(Manifest::Properties);
-            tracing::warn!(entry = ?name, names_feature, "bdj menu-walk: an embedded manifest cannot be read");
+            if names_feature && *complete {
+                tracing::warn!(entry = ?name, "bdj menu-walk: an embedded manifest cannot be read; the feature is not guessed");
+            } else {
+                tracing::debug!(entry = ?name, names_feature, "bdj menu-walk: an embedded manifest cannot be read");
+            }
             *complete &= !names_feature;
             return None;
         };
