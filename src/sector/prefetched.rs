@@ -21,10 +21,8 @@ use std::time::Duration;
 
 const PREFETCH_CHANNEL_DEPTH: usize = 2;
 
-/// Smallest sector source the producer will issue per read. AACS
-/// alignment requires multiples of 3 sectors so a unit doesn't span
-/// two reads.
-const SECTOR_ALIGNMENT: u16 = 3;
+/// Sectors in one AACS aligned unit: reads are whole units, except an extent's shorter tail.
+const SECTOR_ALIGNMENT: u16 = crate::aacs::content::ALIGNED_UNIT_SECTORS as u16;
 
 /// Item flowing through the prefetch forward channel.
 pub type Batch = std::result::Result<Vec<u8>, std::io::Error>;
@@ -386,10 +384,13 @@ impl PrefetchedSectorSource {
         ))
     }
 
-    /// Peel off the receivers for zero-copy pipeline mode: the caller pulls buffers from `rx`
-    /// and pushes drained ones back through `recycle_tx`. Returns `(forward_rx, recycle_tx,
-    /// shell)`; the shell holds the producer's `JoinHandle` (drop it to join) plus
-    /// `total_sectors`.
+    /// Peel off the channels for zero-copy pipeline mode: the caller pulls buffers from the
+    /// receiver and pushes drained ones back through the sender. The shell holds the producer
+    /// thread: dropping it joins that thread.
+    ///
+    /// Drop both channel ends BEFORE the shell, or the join waits forever on a producer blocked
+    /// on them. `let (rx, recycle, shell) = …` drops `shell` first at the end of a scope: end it
+    /// with `drop((rx, recycle)); drop(shell);`.
     pub fn into_channels(mut self) -> (Receiver<Batch>, Sender<Vec<u8>>, PrefetchShell) {
         // Same dead-channel swap `Drop for PrefetchedSectorSource` uses below: leaves `self`
         // holding only harmless placeholders, so no `unsafe`/`ManuallyDrop`/`ptr::read`, and
@@ -406,9 +407,8 @@ impl PrefetchedSectorSource {
     }
 }
 
-/// Returned from [`PrefetchedSectorSource::into_channels`]. Owns the
-/// producer thread join handle so dropping the shell joins the
-/// producer, even though the channels have been peeled off.
+/// Returned from [`PrefetchedSectorSource::into_channels`]: owns the producer thread, which
+/// its drop joins. Drop both channel ends first.
 pub struct PrefetchShell {
     producer: Option<Producer>,
 }
@@ -470,9 +470,8 @@ impl SectorSource for PrefetchedSectorSource {
         buf: &mut [u8],
         _recovery: bool,
     ) -> Result<usize> {
-        // The producer already decided the next batch. lba/count are
-        // advisory; fill_extents advances its own bookkeeping using the
-        // returned byte count, not the requested count.
+        // The producer already decided the next batch: lba and count are advisory, and the caller
+        // advances by the returned byte count.
         match self.rx.recv() {
             Ok(Ok(filled)) => {
                 // Precondition: buf must hold the whole batch, else we'd
@@ -508,8 +507,8 @@ impl SectorSource for PrefetchedSectorSource {
             // Channel closed. A stop first (L096, LP17): a halted producer returns
             // silently, and `Ok(0)` would read as a short, complete source.
             Err(_) if self.halt.is_cancelled() => Err(crate::error::Error::Halted),
-            // Clean EOF only if the producer never signalled a failure — else `Ok(0)`
-            // lets fill_extents zero-fill a dead source's rest as "complete".
+            // Clean EOF only if the producer never signalled a failure: else a dead source would
+            // read as a complete one.
             Err(_) if self.producer_failed => Err(crate::error::Error::SourceTerminated),
             Err(_) => Ok(0),
         }

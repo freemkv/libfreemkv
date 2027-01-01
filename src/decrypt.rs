@@ -374,7 +374,7 @@ impl AacsKeyMap {
     /// belong to a different device group's variant and are omitted entirely. `extents` are the
     /// title's clip extents; `unit_sectors` is the AACS aligned-unit size (3 sectors). A map
     /// with no forensic range returns `extents` unchanged, and a kept unit is always one
-    /// `decrypt_sectors_mapped` would open.
+    /// the mapped decrypt would open.
     pub fn read_plan(
         &self,
         extents: &[crate::disc::Extent],
@@ -420,15 +420,10 @@ impl AacsKeyMap {
                 }
                 // A unit in NO range is pass-through content (base/default) — read
                 // it. Only an alternate-phase forensic unit is dropped from the plan.
-                let keep = match self.entry_for(lba) {
-                    // A `Verify` range reads both halves: which one is ours is unknown.
-                    None | Some((_, Phase::All | Phase::Verify, _)) => true,
-                    Some((_, phase, range_start)) => {
-                        let unit_ix = (lba - range_start) / us;
-                        let is_odd = unit_ix % 2 == 1;
-                        is_odd == matches!(phase, Phase::Odd)
-                    }
-                };
+                // A `Verify` range reads both halves: which one is ours is unknown.
+                let keep = self.entry_for(lba).is_none_or(|(_, phase, range_start)| {
+                    unit_is_our_phase(lba, range_start, us, phase)
+                });
                 if keep {
                     push(lba, us);
                 }
@@ -452,7 +447,7 @@ pub(crate) fn decrypt_sectors_mapped(
     decrypt_sectors_mapped_in_content(buf, keys, base_lba, map, None).map(|_| ())
 }
 
-/// `decrypt_sectors_mapped` restricted to the disc's encrypted-content extents.
+/// Decrypt AACS units through `map`, restricted to the disc's encrypted-content extents.
 /// `content` is the sorted/merged `(start_lba, sector_count)` content map: an
 /// aligned unit whose absolute LBA falls in NO content range is clear
 /// (UDF filesystem / BDMV nav) and is passed through untouched — never decrypted,
@@ -998,7 +993,7 @@ pub(crate) fn blank_damaged_units(
 ///
 /// For CSS: descrambles per 2048-byte sector, self-cracking the title key from the data. For
 /// `None`: a no-op. For AACS: **always** returns `Err(DecryptFailed)` — AACS decrypts
-/// exclusively through the resolved key map (`decrypt_sectors_mapped`); reaching this arm with
+/// exclusively through the resolved key map (the mapped decrypt); reaching this arm with
 /// AACS keys means a reader was built without installing its map (a bug). `unit_key_idx` is a
 /// legacy parameter, ignored.
 pub fn decrypt_sectors(
@@ -1010,14 +1005,9 @@ pub fn decrypt_sectors(
     decrypt_span(buf, keys, 0, None, None)
 }
 
-/// Legacy alias of [`decrypt_sectors`]. Under the keymap-only model AACS decrypts
-/// EXCLUSIVELY through the resolved key map (`decrypt_sectors_mapped`), so there is
-/// no per-unit content-extent gate on THIS map-less path: the AACS arm fails loud
-/// and the CSS / `None` arm self-gates on its per-sector scramble flag. `base_lba`
-/// and `content_ranges` are therefore inert here — retained only so the wrapper
-/// signature stays stable for the `DecryptingSectorSource` dispatch. The mapped
-/// AACS path honours content extents via
-/// `decrypt_sectors_mapped_in_content`. Prefer [`decrypt_sectors`] in new code.
+/// [`decrypt_sectors`] under its old signature. `unit_key_idx`, `base_lba` and `content_ranges`
+/// have no effect: AACS keys always fail here, and CSS goes by each sector's scramble flag,
+/// inside the ranges or not. Prefer [`decrypt_sectors`].
 pub fn decrypt_sectors_in_content(
     buf: &mut [u8],
     keys: &mut DecryptKeys,

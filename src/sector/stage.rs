@@ -41,7 +41,8 @@ pub(crate) enum Kind {
 }
 
 /// The stream kind `head` (the stream's first bytes) shows. A PS opens with a pack, as every
-/// DVD-Video VOB does; BD-TS needs the seed sync of every head unit plus clean TS or a CPI flag.
+/// DVD-Video VOB does; BD-TS needs half the non-blank head units (both, when there are two) to
+/// show the seed sync with clean TS or a CPI flag.
 pub(crate) fn classify(head: &[u8]) -> Kind {
     // freemkv's own m2ts/network/stdio output: clear, and its header is off the unit grid.
     if head.starts_with(b"FMKV") {
