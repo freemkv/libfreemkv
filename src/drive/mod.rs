@@ -703,6 +703,26 @@ impl Drive {
         }
     }
 
+    // Send a command again past the unit attentions that answer it in place of its result.
+    fn past_attentions(
+        &mut self,
+        mut send: impl FnMut(&mut Self) -> Result<crate::scsi::ScsiResult>,
+    ) -> Result<crate::scsi::ScsiResult> {
+        let mut attentions = 0;
+        loop {
+            match send(self) {
+                Err(e)
+                    if e.scsi_sense().is_some_and(|s| s.is_unit_attention())
+                        && attentions < crate::scsi::MAX_ATTENTION_RETRIES =>
+                {
+                    self.keep_change_once_read(&e);
+                    attentions += 1;
+                }
+                r => return r,
+            }
+        }
+    }
+
     // The answer of a command whose error is not passed on.
     fn answered(&mut self, r: Result<crate::scsi::ScsiResult>) -> Option<crate::scsi::ScsiResult> {
         r.inspect_err(|e| self.keep_change_once_read(e)).ok()
@@ -2009,13 +2029,10 @@ impl Drive {
             0x00,
         ];
         let mut buf = [0u8; 0];
-        let r = self.exec_cleanup(
-            &allow,
-            crate::scsi::DataDirection::None,
-            &mut buf,
-            5_000,
-            CleanupCtx::Plain,
-        );
+        let r = self.past_attentions(|d| {
+            let dir = crate::scsi::DataDirection::None;
+            d.exec_cleanup(&allow, dir, &mut buf, 5_000, CleanupCtx::Plain)
+        });
         // Best-effort (the tray-unlock is advisory), but a failure is worth a warn!
         // rather than a silent `let _`: a stuck PREVENT lock is a real symptom the
         // operator otherwise never sees until the tray won't open.
@@ -2039,12 +2056,10 @@ impl Drive {
         // SS-6 MMC-6 Table 633: LoEj 1, Start 0 = "Eject the disc if permitted".
         let eject_cdb = allow::EJECT_CDB;
         let mut buf = [0u8; 0];
-        self.exec(
-            &eject_cdb,
-            crate::scsi::DataDirection::None,
-            &mut buf,
-            30_000,
-        )?;
+        self.past_attentions(|d| {
+            let dir = crate::scsi::DataDirection::None;
+            d.exec(&eject_cdb, dir, &mut buf, 30_000)
+        })?;
         Ok(())
     }
 
@@ -2056,8 +2071,10 @@ impl Drive {
         // SS-6 MMC-6 Table 633: LoEj 1, Start 0 = "Eject the disc if permitted".
         let eject_cdb = allow::EJECT_CDB;
         let mut buf = [0u8; 0];
-        let dir = crate::scsi::DataDirection::None;
-        self.exec_cleanup(&eject_cdb, dir, &mut buf, 30_000, CleanupCtx::FinishEject)?;
+        self.past_attentions(|d| {
+            let dir = crate::scsi::DataDirection::None;
+            d.exec_cleanup(&eject_cdb, dir, &mut buf, 30_000, CleanupCtx::FinishEject)
+        })?;
         Ok(())
     }
 
