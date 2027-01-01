@@ -485,6 +485,9 @@ impl<W: Write + Seek> Mp4Sink<W> {
         if self.tracks.is_empty() {
             return Err(crate::error::Error::MuxEmpty.into());
         }
+        if let Some(t) = self.tracks.iter_mut().find(|t| t.media == Media::Video) {
+            repair_far_pictures(&mut t.samples);
+        }
         // Patch the mdat 64-bit largesize: header (16) + payload.
         let mdat_total = 16 + self.mdat_payload;
         self.writer.seek(SeekFrom::Start(self.mdat_start + 8))?;
@@ -731,6 +734,77 @@ fn build_audio_trak_full(t: &Track, delay_ns: i64) -> (Vec<u8>, f64) {
         bx(b"trak", &body),
         secs + delay_ns.max(0) as f64 / NS as f64,
     )
+}
+
+// ── damaged picture times ────────────────────────────────────────────────────
+
+// A picture over FAR_NS ahead of all before it, when one of the next FAR_PICTURES is back
+// within BACK_NS of where it left, had a damaged time (`timeline.rs` has the same rule, but
+// a seam plan does not apply it).
+const FAR_NS: i64 = 10 * NS;
+const BACK_NS: i64 = NS;
+const FAR_PICTURES: usize = 32;
+// Good pictures searched for the slot a damaged one left.
+const SLOT_SEARCH: usize = 128;
+
+// Give each picture with a damaged far-ahead time the display slot the good ones left free,
+// searched from BACK_NS before the jump: a B picture belongs before the frontier.
+fn repair_far_pictures(samples: &mut [Sample]) {
+    let Some(mut high) = samples.first().map(|s| s.pts_ns) else {
+        return;
+    };
+    // (the frontier it left, its damaged time, sample index)
+    let mut bad: Vec<(i64, i64, usize)> = Vec::new();
+    let mut i = 1;
+    while i < samples.len() {
+        let p = samples[i].pts_ns;
+        if p > high.saturating_add(FAR_NS) {
+            let end = samples.len().min(i + 1 + FAR_PICTURES);
+            let back = (i + 1..end)
+                .find(|&j| samples[j].pts_ns.saturating_sub(high).saturating_abs() <= BACK_NS);
+            if let Some(back) = back {
+                bad.extend((i..back).map(|j| (high, samples[j].pts_ns, j)));
+                i = back;
+                continue;
+            }
+        }
+        high = high.max(p);
+        i += 1;
+    }
+    if bad.is_empty() {
+        return;
+    }
+    let skip: std::collections::HashSet<usize> = bad.iter().map(|b| b.2).collect();
+    let mut good: Vec<i64> = (samples.iter().enumerate())
+        .filter(|(i, _)| !skip.contains(i))
+        .map(|(_, s)| s.pts_ns)
+        .collect();
+    good.sort_unstable();
+    for &(high, _, i) in &bad {
+        samples[i].pts_ns = high;
+    }
+    let (timescale, dur) = detect_rate(samples);
+    let frame = (i64::from(dur) * NS / i64::from(timescale)).max(1);
+    bad.sort_unstable();
+    let mut last = i64::MIN;
+    for (high, _, i) in bad {
+        let from = high.saturating_sub(BACK_NS).max(last);
+        let k = good.partition_point(|&p| p <= from);
+        // `good` is never empty: the first sample is never bad.
+        let mut before = good[k.saturating_sub(1)].max(last);
+        let mut slot = high.max(last).saturating_add(frame / 2);
+        for n in k..k + SLOT_SEARCH {
+            match good.get(n) {
+                Some(&p) if p.saturating_sub(before) < frame + frame / 2 => before = p,
+                _ => {
+                    slot = before.saturating_add(frame);
+                    break;
+                }
+            }
+        }
+        samples[i].pts_ns = slot;
+        last = slot;
+    }
 }
 
 // ── timing ───────────────────────────────────────────────────────────────────
