@@ -580,6 +580,12 @@ struct CuePoint {
     cluster_pos: u64, // relative to Segment start
 }
 
+// Most size and duration patches held for `finish()`. A full list is written out at once;
+// a film has at most some tens of thousands.
+const MAX_HELD_PATCHES: usize = 1 << 16;
+// Most cues held: 145 hours at the closest spacing of 2 s. Past it every second one is dropped.
+const MAX_CUES: usize = 1 << 18;
+
 // Bytes of one Seek entry the SeekHead reserves: a fixed-width SeekID and SeekPosition.
 const SEEK_ENTRY_LEN: usize = 21;
 
@@ -677,8 +683,9 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// `Tally`) so it never asks the writer: on a `BufWriter<File>` that is a flush and
     /// an lseek. Patches seek back here.
     pos: u64,
-    /// `(size field offset, body size)` of every closed Cluster, written by `finish()`.
-    /// Until then a Cluster carries the EBML unknown size, so a cut-short file still parses.
+    /// `(size field offset, body size)` of every closed Cluster, written by `finish()` or
+    /// when the list is full. Until then a Cluster carries the EBML unknown size, so a
+    /// cut-short file still parses.
     cluster_sizes: Vec<(u64, u64)>,
     cluster_ts_ticks: i64,
     /// Reusable scratch buffer for ONE BlockGroup's head and trailer, not its payloads: the
@@ -726,6 +733,8 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// Cross-clip timeline-continuity corrector (clip-boundary PTS rebasing).
     continuity: TimelineContinuity,
     cues: Vec<CuePoint>,
+    /// Cues were dropped to bound memory; said once.
+    cues_thinned: bool,
     frame_count: u64,
     /// Frames handed to `write_frame` that were dropped because no cluster was open yet (opens
     /// only on a keyframe from the primary video track). `finish()` fails on `frame_count == 0`
@@ -739,8 +748,9 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// BlockDuration value, and that block's timestamp in ticks.
     subtitle_open_end: TrackMap<(u64, i64)>,
     /// `(offset of the 3-byte value, duration in ticks)` of every open-ended block the next
-    /// one on its track ended before the cap, written by `finish()`. Until then the block
-    /// carries the cap: a seek back here would flush the write buffer for every subtitle.
+    /// one on its track ended before the cap, written by `finish()` or when the
+    /// list is full. Until then the block carries the cap: a seek back here would flush the
+    /// write buffer for every subtitle.
     subtitle_ends: Vec<(u64, u64)>,
     seek_fixups: Vec<SeekPositionFixup>,
     /// Absolute file offset of the CUES SeekHead entry (a fixed 21-byte Seek
@@ -1822,6 +1832,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
             track_has_mvc_mapping,
             continuity: TimelineContinuity::new(),
             cues: Vec::new(),
+            cues_thinned: false,
             frame_count: 0,
             dropped_pre_cluster: 0,
             additionals_dropped: 0,
@@ -2283,7 +2294,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         let needs_new_cluster = !self.cluster_open
             || (is_video_key && (pts_ticks - self.cluster_ts_ticks) >= CLUSTER_DURATION_TICKS);
 
-        let cues_before = self.cues.len();
+        let mut cued = false;
         if needs_new_cluster {
             if !is_video_key {
                 // No cluster is open and this frame cannot open one: drop and count.
@@ -2299,11 +2310,8 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 pts_ticks
             };
             self.start_cluster(open_ts)?;
-            self.cues.push(CuePoint {
-                timestamp_ticks: pts_ticks,
-                track: track_idx + 1,
-                cluster_pos: self.cluster_pos - self.segment_start,
-            });
+            self.push_cue(track_idx, pts_ticks);
+            cued = true;
         } else {
             let rel = pts_ticks - self.cluster_ts_ticks;
             if !(MIN_BLOCK_REL..=MAX_BLOCK_REL).contains(&rel) {
@@ -2312,11 +2320,8 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 // cluster, with a Cue entry if this is a keyframe.
                 self.start_cluster(pts_ticks)?;
                 if keyframe {
-                    self.cues.push(CuePoint {
-                        timestamp_ticks: pts_ticks,
-                        track: track_idx + 1,
-                        cluster_pos: self.cluster_pos - self.segment_start,
-                    });
+                    self.push_cue(track_idx, pts_ticks);
+                    cued = true;
                 }
             }
         }
@@ -2326,14 +2331,11 @@ impl<W: Write + Seek> MkvMuxer<W> {
             let due = self
                 .last_key_cue_ticks
                 .is_none_or(|last| pts_ticks.saturating_sub(last) >= CLUSTER_DURATION_TICKS);
-            if self.cues.len() == cues_before && due {
-                self.cues.push(CuePoint {
-                    timestamp_ticks: pts_ticks,
-                    track: track_idx + 1,
-                    cluster_pos: self.cluster_pos - self.segment_start,
-                });
+            if !cued && due {
+                self.push_cue(track_idx, pts_ticks);
+                cued = true;
             }
-            if self.cues.len() > cues_before {
+            if cued {
                 self.last_key_cue_ticks = Some(pts_ticks);
             }
         }
@@ -2374,6 +2376,9 @@ impl<W: Write + Seek> MkvMuxer<W> {
             // The block already carries the cap.
             if ticks < open_end_ticks {
                 self.subtitle_ends.push((pos, ticks));
+                if self.subtitle_ends.len() >= MAX_HELD_PATCHES {
+                    self.patch_subtitle_ends()?;
+                }
             }
         }
         let duration_ticks = match duration_ticks {
@@ -2963,6 +2968,29 @@ impl<W: Write + Seek> MkvMuxer<W> {
         Ok(())
     }
 
+    // A seek point for `track_idx` at `ticks`, in the open cluster.
+    fn push_cue(&mut self, track_idx: usize, ticks: i64) {
+        if self.cues.len() >= MAX_CUES {
+            if !std::mem::replace(&mut self.cues_thinned, true) {
+                tracing::warn!(
+                    target: "mux",
+                    cues = self.cues.len(),
+                    "too many seek points; every second one is dropped"
+                );
+            }
+            let mut keep = false;
+            self.cues.retain(|_| {
+                keep = !keep;
+                keep
+            });
+        }
+        self.cues.push(CuePoint {
+            timestamp_ticks: ticks,
+            track: track_idx + 1,
+            cluster_pos: self.cluster_pos - self.segment_start,
+        });
+    }
+
     fn start_cluster(&mut self, ts_ticks: i64) -> io::Result<()> {
         // Close previous cluster if open
         if self.cluster_open {
@@ -2987,6 +3015,9 @@ impl<W: Write + Seek> MkvMuxer<W> {
             }
             self.cluster_sizes.push((self.cluster_size_pos, size));
             self.cluster_open = false;
+            if self.cluster_sizes.len() >= MAX_HELD_PATCHES {
+                self.patch_cluster_sizes()?;
+            }
         }
         Ok(())
     }
