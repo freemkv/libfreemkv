@@ -172,6 +172,8 @@ pub struct Vc1Parser {
     needs: std::collections::VecDeque<Need>,
     /// A gap was seen and no frame has carried its flag yet.
     gap: bool,
+    /// Headers that came in a PES of their own, held for the picture they open.
+    held_headers: Option<HeldHeaders>,
     /// PTS (ns) of the last frame: a PES without a timestamp repeats it.
     last_pts_ns: Option<i64>,
     /// Whether an anchor followed the last entry-point picture: a B before one is leading.
@@ -197,6 +199,7 @@ impl Vc1Parser {
             decodable: Decodable::new(true),
             needs: std::collections::VecDeque::new(),
             gap: false,
+            held_headers: None,
             last_pts_ns: None,
             anchor_since_entry: false,
         }
@@ -249,6 +252,18 @@ impl Vc1Parser {
     }
 }
 
+// What a PES of headers only leaves for the next picture.
+#[derive(Default)]
+struct HeldHeaders {
+    /// Redefined bodies to emit in-band.
+    seq: Option<Vec<u8>>,
+    ep: Option<Vec<u8>>,
+    /// BROKEN_LINK and CLOSED_ENTRY.
+    entry_flags: Option<(bool, bool)>,
+    pts: Option<i64>,
+    dts: Option<i64>,
+}
+
 // Handle a seq_header or entry_point start-code unit (Annex B raw bytes). Strips the first-seen
 // (codecPrivate-seeding) and redundant copies; emits only a genuine change vs the active body.
 fn handle_header(
@@ -291,8 +306,8 @@ impl CodecParser for Vc1Parser {
         // A frame carries its PRESENTATION timestamp whatever the output: a muxer that writes
         // decode timestamps (MKV's V_MS/VFW/FOURCC, M2TS, mpg) derives them from it.
         // Fall back to DTS only if PTS is absent.
-        let explicit_pts = pes.pts.or(pes.dts).map(pts_to_ns);
-        let dts = pes.pts.and(pes.dts).map(pts_to_ns);
+        let mut explicit_pts = pes.pts.or(pes.dts).map(pts_to_ns);
+        let mut dts = pes.pts.and(pes.dts).map(pts_to_ns);
         let mut has_seq_header = false;
         let mut has_entry_point = false;
         // BROKEN_LINK and CLOSED_ENTRY: the entry-point header's first two bits (§6.2.1).
@@ -363,10 +378,37 @@ impl CodecParser for Vc1Parser {
             i = pos + 4;
         }
 
+        let mut opens = has_seq_header || has_entry_point;
+        if frame_start.is_none() && opens {
+            // Headers alone are no frame: they belong to the next picture.
+            let h = self.held_headers.get_or_insert_default();
+            h.seq = redefined_seq.or(h.seq.take());
+            h.ep = redefined_ep.or(h.ep.take());
+            h.entry_flags = entry_flags.or(h.entry_flags);
+            if explicit_pts.is_some() {
+                (h.pts, h.dts) = (explicit_pts, dts);
+            }
+            return;
+        }
+        if frame_start.is_some()
+            && let Some(h) = self.held_headers.take()
+        {
+            redefined_seq = redefined_seq.or(h.seq);
+            redefined_ep = redefined_ep.or(h.ep);
+            // After lost data this may not be the picture the headers open.
+            if !pes.discontinuity {
+                opens = true;
+                entry_flags = entry_flags.or(h.entry_flags);
+                if explicit_pts.is_none() {
+                    (explicit_pts, dts) = (h.pts, h.dts);
+                }
+            }
+        }
+
         // Keyframe = a random-access point: an entry-point header opens one (SMPTE 421M
         // §6.2), and a sequence header is always followed by one. The prefix below makes
         // the keyframe self-contained (active sequence header, then entry point).
-        let keyframe = has_seq_header || has_entry_point;
+        let keyframe = opens;
 
         // Build the in-band prefix in canonical SMPTE 421M order — seq_header
         // (0x0F) then entry_point (0x0E) — using each header's redefined body if
@@ -439,9 +481,6 @@ impl CodecParser for Vc1Parser {
                 prefix.extend_from_slice(&pes.data[start..]);
                 prefix
             }
-            // No frame start code: a PES of only headers (already captured into codecPrivate
-            // above) is no frame, as in H.264 and HEVC.
-            None if keyframe => return,
             // A picture payload with no leading 0x0D passes through.
             None => std::mem::take(&mut pes.data),
         };
