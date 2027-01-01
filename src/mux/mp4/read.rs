@@ -1157,7 +1157,10 @@ fn parse_esds(b: &[u8]) -> Option<(u8, Option<Vec<u8>>)> {
 fn ac3_channels(b: &[u8]) -> Option<u16> {
     // fscod(2) bsid(5) bsmod(3) acmod(3) lfeon(1) bit_rate_code(5) reserved(2)
     let b1 = *b.get(1)?;
-    Some(ac3_acmod_channels((b1 >> 3) & 7) + ((b1 >> 2) & 1) as u16)
+    Some(
+        u16::from(super::audio::ACMOD_CHANNELS[usize::from((b1 >> 3) & 7)])
+            + ((b1 >> 2) & 1) as u16,
+    )
 }
 
 /// dec3 → channel count of the first independent substream plus any dependent
@@ -1166,17 +1169,14 @@ fn ec3_channels(b: &[u8]) -> Option<u16> {
     // data_rate(13) num_ind_sub(3), then fscod(2) bsid(5) res(1) asvc(1) bsmod(3)
     // acmod(3) lfeon(1) res(3) num_dep_sub(4) chan_loc-or-res(9 | 1).
     let b3 = *b.get(3)?;
-    let mut n = ac3_acmod_channels((b3 >> 1) & 7) + (b3 & 1) as u16;
+    let mut n =
+        u16::from(super::audio::ACMOD_CHANNELS[usize::from((b3 >> 1) & 7)]) + (b3 & 1) as u16;
     let b4 = *b.get(4)?;
     if (b4 >> 1) & 0x0F != 0 {
         let loc = ((b4 as u16 & 1) << 8) | *b.get(5)? as u16;
         n += super::audio::chan_loc_channels(loc);
     }
     Some(n)
-}
-
-fn ac3_acmod_channels(acmod: u8) -> u16 {
-    [2, 1, 2, 3, 3, 4, 4, 5][(acmod & 7) as usize]
 }
 
 /// colr → CICP triple when the colour type is `nclx`.

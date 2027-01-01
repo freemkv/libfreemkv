@@ -17,7 +17,7 @@ const FSCOD_RATES: [u32; 3] = [48_000, 44_100, 32_000];
 /// E-AC-3 reduced rates indexed by `fscod2` (byte-4 bits 5-4) when `fscod == 3`.
 const EAC3_REDUCED_RATES: [u32; 4] = [24_000, 22_050, 16_000, 48_000];
 /// Base channel count per `acmod` (A/52 Table 5.8), before the LFE.
-const ACMOD_CHANNELS: [u8; 8] = [2, 1, 2, 3, 3, 4, 4, 5];
+pub(super) const ACMOD_CHANNELS: [u8; 8] = [2, 1, 2, 3, 3, 4, 4, 5];
 // Lowest `bsid` that is Annex-E (E-AC-3); 8 is AC-3, 9/10 are Annex D.
 const EAC3_MIN_BSID: u8 = 11;
 /// Width of the `dec3` `data_rate` field in bits (ETSI TS 102 366 Annex F.6.1).
@@ -217,7 +217,7 @@ fn dependent_chan_loc(f: &[u8]) -> u16 {
     }
     let m = r.read(16);
     // chanmap flags 5..=12 are chan_loc bits 0..=7; LFE2 (flag 14) is bit 8.
-    let loc = (0..8u32).fold(0, |a, j| a | (((m >> (10 - j)) & 1) << j));
+    let loc = (0..8u32).fold(0u32, |a, j| a | (((m >> (10 - j)) & 1) << j));
     (loc | ((m & 2) << 7)) as u16
 }
 
