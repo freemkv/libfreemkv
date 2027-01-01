@@ -146,7 +146,7 @@ fn plausible_false_core_sync_inside_real_exss_does_not_split_au() {
 
     assert!(
         matches!(
-            next_core_boundary(&buf, core.len()),
+            next_core_boundary(&buf, core.len(), &mut BoundaryScan::default()),
             NextCore::Found { end, .. } if end == core.len() + exss.len()
         ),
         "AU must end at the REAL next core (after the full EXSS), not the false sync inside it"
@@ -168,7 +168,7 @@ fn garbage_extension_emits_core_only_but_valid_ext_is_kept() {
     buf.extend_from_slice(&next);
     assert!(
         matches!(
-            next_core_boundary(&buf, core.len()),
+            next_core_boundary(&buf, core.len(), &mut BoundaryScan::default()),
             NextCore::Found { end, ext_clean: false } if end == core.len() + garbage.len()
         ),
         "garbage boundary must be flagged unclean"
@@ -190,7 +190,7 @@ fn garbage_extension_emits_core_only_but_valid_ext_is_kept() {
     buf2.extend_from_slice(&make_dts_core(512));
     assert!(
         matches!(
-            next_core_boundary(&buf2, 512),
+            next_core_boundary(&buf2, 512, &mut BoundaryScan::default()),
             NextCore::Found {
                 ext_clean: true,
                 ..
@@ -230,7 +230,10 @@ fn implausible_trailing_core_sync_is_kept_at_eos() {
     let mut fake = make_dts_core(17); // fsize decodes below MIN_CORE_FRAME_BYTES
     fake.resize(40, 0x11);
     buf.extend_from_slice(&fake);
-    assert!(matches!(next_core_boundary(&buf, 512), NextCore::None));
+    assert!(matches!(
+        next_core_boundary(&buf, 512, &mut BoundaryScan::default()),
+        NextCore::None
+    ));
     assert_eq!(final_au_end(&buf, 512), buf.len());
 }
 
@@ -256,7 +259,7 @@ fn garbage_after_core_is_dropped_at_eos() {
     let mut buf = make_dts_core(512);
     buf.extend(std::iter::repeat_n(0xAB, 300));
     assert!(matches!(
-        next_core_boundary(&buf, 512),
+        next_core_boundary(&buf, 512, &mut BoundaryScan::default()),
         NextCore::None
             | NextCore::Found {
                 ext_clean: false,
@@ -314,7 +317,7 @@ fn exss_after_unaligned_core_is_kept() {
     let mut buf = au.clone();
     buf.extend_from_slice(&make_dts_core(512));
     assert!(matches!(
-        next_core_boundary(&buf, 2013),
+        next_core_boundary(&buf, 2013, &mut BoundaryScan::default()),
         NextCore::Found {
             end: 2080,
             ext_clean: true
@@ -874,7 +877,10 @@ fn needmore_past_cap_force_flushes_to_bound_buffer() {
         "extension must not be fully buffered (sustained NeedMore)"
     );
     assert!(
-        matches!(next_core_boundary(&data, core.len()), NextCore::NeedMore),
+        matches!(
+            next_core_boundary(&data, core.len(), &mut BoundaryScan::default()),
+            NextCore::NeedMore
+        ),
         "the framing decision at this buffer size is NeedMore past the cap"
     );
 
@@ -992,7 +998,7 @@ fn next_core_boundary_exact_syncword_length_is_not_need_more() {
     let core = make_dts_core(MIN_CORE_FRAME_BYTES);
     let mut buf = core.clone();
     buf.extend_from_slice(&DTS_HD_EXT_SYNC); // exactly 4 bytes, nothing more
-    let result = next_core_boundary(&buf, core.len());
+    let result = next_core_boundary(&buf, core.len(), &mut BoundaryScan::default());
     assert!(
         matches!(result, NextCore::None),
         "expected None (recognized-but-unsizeable extension sync with \
