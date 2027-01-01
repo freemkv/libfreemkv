@@ -293,7 +293,7 @@ impl PesAssembler {
     /// Flush remaining data as a PES packet.
     fn flush(&mut self) -> Option<PesPacket> {
         self.head.clear();
-        if self.declared_len > 0 && self.cut_short(self.hole, false, true) {
+        if self.cut_short(self.hole, self.hole > 0, self.ended) {
             tracing::warn!(target: "mux", pid = self.pid, have = self.buffer.len(), declared = self.declared_len, "bd-ts: the last PES lost its tail; it is left out");
             self.drop_partial();
             return None;
