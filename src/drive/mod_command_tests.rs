@@ -3557,3 +3557,24 @@ fn an_eject_gets_past_pending_unit_attentions() {
         assert!(state.lock().unwrap().attentions.is_empty());
     }
 }
+
+// A pending UNIT ATTENTION is no answer about what the drive supports.
+#[test]
+fn an_informational_query_asks_again_past_an_attention() {
+    let pending = || {
+        let state = SharedDrive::default();
+        let d = session(&state, false);
+        state.lock().unwrap().attentions = vec![0x28];
+        (state, d)
+    };
+    let (_state, mut d) = pending();
+    assert!(d.report_key_rpc_state().is_some());
+    let (_state, mut d) = pending();
+    assert!(d.mode_sense_page(0x01).is_some());
+    let (_state, mut d) = pending();
+    assert!(d.read_buffer(1, 0, 16).is_some());
+    let (state, mut d) = pending();
+    state.lock().unwrap().reports_recovered = false;
+    assert!(d.enable_recovered_error_reporting());
+    assert!(state.lock().unwrap().reports_recovered);
+}

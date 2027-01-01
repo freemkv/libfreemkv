@@ -1021,3 +1021,23 @@ fn samples_start_on_each_clips_own_unit_grid() {
         assert_eq!(unit[0], 0xC0, "a unit cut off its clip's grid");
     }
 }
+
+// The segment list is sorted and disjoint: each unit is placed in it by bisection.
+#[test]
+fn segments_are_bisected_per_sampled_unit() {
+    let mut src = LoggedSource::new();
+    let extents = [bd_extent(1000, 90)];
+    let skip: Vec<(u32, u32)> = (0..1024u32)
+        .map(|i| (100_000 + i * 10, 100_005 + i * 10))
+        .collect();
+    let none = |_: &[u8]| false;
+    crate::keys::STEPS.with(|n| n.set(0));
+    let format = crate::disc::ContentFormat::BdTs;
+    encrypted_units_until(&mut src, &[&extents], format, 8, &skip, None, &none);
+    let steps = crate::keys::STEPS.with(|n| n.get());
+    let units: u64 = src.reads.iter().map(|r| u64::from(r.1) / 3).sum();
+    assert!(
+        steps > 0 && steps <= units * 11,
+        "{steps} steps, {units} units"
+    );
+}

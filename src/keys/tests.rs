@@ -1914,6 +1914,38 @@ fn a_blank_segment_table_is_a_hidden_one() {
     assert_a_hidden_table_blanks_forensic_units(&fx, &mut src);
 }
 
+// With the table unread, the first window of samples lies in forensic units that a forensic key
+// opens: that key must not pass as the disc's unit key.
+#[test]
+fn forensic_samples_under_a_hidden_table_do_not_become_the_unit_key() {
+    let mut fx = fmts_fixture_keyed(None, 1);
+    for u in (0..6).chain(20..36) {
+        fx.reencrypt(1, u, &K2);
+    }
+    let mut src = fx.source();
+    let table = fx.file(2).0;
+    src.kill(table, table + 1);
+    let calls = Calls::default();
+    let set = resolve_with(
+        &fx,
+        &mut src,
+        KeyScope::Titles(vec![2]),
+        &[Spec::online(&[F1, K2], &calls)],
+        AcquireOptions::default(),
+        &FakeClock::default(),
+    )
+    .unwrap();
+    let mut r = set.title_reader(&fx.disc, 2, fx.source()).unwrap();
+    let got = read(&mut r, &fx, 1, 0, 60).unwrap();
+    let mut want = fx.plain(fx.file(1).0, 60);
+    want[6 * ALIGNED_UNIT_LEN..16 * ALIGNED_UNIT_LEN].fill(0);
+    assert!(
+        got == want,
+        "the forensic units come out blank, the rest plain"
+    );
+    assert_eq!(r.blanked_units(), 10);
+}
+
 // The FMTS disc with a two-sector segment table: index 1 over units 0..16 in the first
 // sector, the index-2 segment over units 20..36 in the second, records past the clip between.
 fn two_sector_table_disc() -> Fx {

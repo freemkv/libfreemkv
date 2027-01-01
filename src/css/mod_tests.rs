@@ -1596,3 +1596,22 @@ fn a_key_change_at_the_end_of_a_buffer_is_picked_up() {
         "packs after the key change are garbled"
     );
 }
+
+#[test]
+fn a_scan_that_finds_a_key_still_says_what_it_missed() {
+    let mut src = MockSource::new(0);
+    src.locked = std::iter::once(0..1).collect();
+    let sector = crackable_sector(
+        &[0x11, 0x22, 0x33, 0x44, 0x55],
+        &[0x00, 0xFF, 0x80, 0x7F, 0x01],
+        5,
+    );
+    src.crackable = Some((1, sector));
+    let extents = [Extent {
+        start_lba: 0,
+        sector_count: 4,
+    }];
+    let got = crack_rest(&mut src, &extents, 1, None).unwrap();
+    assert!(got.key.is_some());
+    assert!(got.missed, "the locked sector was never inspected");
+}

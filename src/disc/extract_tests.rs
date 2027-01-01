@@ -4036,3 +4036,163 @@ fn a_gone_image_disk_ends_an_extract_of_small_files() {
     );
     assert!(matches!(got, Err(Error::IoError { .. })), "{got:?}");
 }
+
+// A source that answers the given reads of one sector, counted from 1, with zeros.
+struct BlankReads {
+    disc: MemDisc,
+    lba: u32,
+    blank: &'static [u32],
+    seen: u32,
+}
+
+impl SectorSource for BlankReads {
+    fn read_sectors(&mut self, lba: u32, n: u16, buf: &mut [u8], r: bool) -> Result<usize> {
+        if lba == self.lba {
+            self.seen += 1;
+            if self.blank.contains(&self.seen) {
+                let len = usize::from(n) * SECTOR_BYTES;
+                buf[..len].fill(0);
+                return Ok(len);
+            }
+        }
+        self.disc.read_sectors(lba, n, buf, r)
+    }
+}
+
+// `two_clip_disc` where the given reads of the first clip's File Entry come back blank.
+fn extract_with_blank_entry_reads(blank: &'static [u32]) -> (TmpDir, ExtractResult) {
+    let mut disc = BlankReads {
+        disc: two_clip_disc(),
+        lba: PART_START + 24,
+        blank,
+        seen: 0,
+    };
+    let out = TmpDir::new("blank_entry");
+    let res = clear_disc()
+        .extract_tree(
+            &mut disc,
+            out.path(),
+            &ExtractOptions::default(),
+            &crate::ctx::Ctx::default(),
+        )
+        .expect("extract");
+    (out, res)
+}
+
+// The listing finds the File Entry damaged and lists size 0; a later read of it succeeds.
+#[test]
+fn a_file_listed_with_a_damaged_entry_is_never_copied_empty() {
+    let (out, res) = extract_with_blank_entry_reads(&[1]);
+    assert_eq!(
+        read_out(out.path(), "BDMV/STREAM/00001.m2ts"),
+        Some(vec![0x11; 3 * 2048])
+    );
+    assert!(res.complete);
+}
+
+// A stream file the strict locate refuses but the copy's own locate accepts, on a disc whose
+// AACS state was not read: its ciphertext must not be written as good.
+#[test]
+fn a_stream_file_the_key_scan_could_not_place_is_lost_not_copied_encrypted() {
+    let clear: Vec<u8> = [2u8, 3]
+        .iter()
+        .flat_map(|&tag| {
+            let mut unit = clear_aacs_unit(tag);
+            unit[0] = 0;
+            unit
+        })
+        .collect();
+    let sealed = encrypt_aacs_unit(&[7; 16], 1);
+    let root = DirSpec {
+        name: String::new(),
+        icb_lba: 10,
+        dir_data_lba: 11,
+        files: Vec::new(),
+        subdirs: vec![DirSpec {
+            name: "BDMV".to_string(),
+            icb_lba: 20,
+            dir_data_lba: 21,
+            files: Vec::new(),
+            subdirs: vec![DirSpec {
+                name: "STREAM".to_string(),
+                icb_lba: 22,
+                dir_data_lba: 23,
+                files: vec![
+                    file("00001.m2ts", 24, 5003, sealed, true),
+                    file("00002.m2ts", 25, 6000, clear.clone(), true),
+                ],
+                subdirs: vec![],
+            }],
+        }],
+    };
+    let mut disc = build_disc(root);
+    disc.put(PART_START + 24, build_hole_then_data_icb(3, 5000, 5003));
+    let mut d = clear_disc();
+    d.encrypted = true;
+    let ctx = crate::ctx::Ctx::default();
+    let out = TmpDir::new("unplaced");
+    let res = d
+        .extract_tree(&mut disc, out.path(), &ExtractOptions::default(), &ctx)
+        .expect("extract");
+    assert!(read_out(out.path(), "BDMV/STREAM/00001.m2ts").is_none());
+    assert!(read_out(out.path(), "BDMV/STREAM/00001.m2ts.partial").is_none());
+    assert_eq!(read_out(out.path(), "BDMV/STREAM/00002.m2ts"), Some(clear));
+    assert_eq!(res.bytes_unreadable, 6 * 2048);
+    assert_eq!(ctx.stats.snapshot().bytes_lost, 6 * 2048);
+    assert!(!res.complete);
+}
+
+// The run's loss counters stop at the file's end, as the file result does.
+#[test]
+fn loss_past_a_files_end_is_in_no_total() {
+    let root = DirSpec {
+        name: String::new(),
+        icb_lba: 10,
+        dir_data_lba: 11,
+        files: Vec::new(),
+        subdirs: vec![DirSpec {
+            name: "BDMV".to_string(),
+            icb_lba: 20,
+            dir_data_lba: 21,
+            files: Vec::new(),
+            subdirs: vec![DirSpec {
+                name: "STREAM".to_string(),
+                icb_lba: 22,
+                dir_data_lba: 23,
+                files: vec![file("00001.m2ts", 24, 5000, vec![1; 5000], true)],
+                subdirs: vec![],
+            }],
+        }],
+    };
+    let mut disc = build_disc(root);
+    for i in 0..3u32 {
+        disc.bad.insert(PART_START + 5000 + i);
+    }
+    let ctx = crate::ctx::Ctx::default();
+    let out = TmpDir::new("loss_totals");
+    let res = clear_disc()
+        .extract_tree(&mut disc, out.path(), &ExtractOptions::default(), &ctx)
+        .expect("extract");
+    assert_eq!(res.bytes_lost(), 5000);
+    assert_eq!(ctx.stats.snapshot().bytes_lost, 5000);
+}
+
+// A damaged File Entry states no size: the file is still one loss, of no known bytes.
+#[test]
+fn a_lost_file_of_unknown_size_is_still_one_loss() {
+    let mut disc = two_clip_disc();
+    disc.put(PART_START + 24, [0; 2048]);
+    let ctx = crate::ctx::Ctx::default();
+    let out = TmpDir::new("unknown_size");
+    let res = clear_disc()
+        .extract_tree(&mut disc, out.path(), &ExtractOptions::default(), &ctx)
+        .expect("extract");
+    let loss = ctx.stats.snapshot();
+    assert_eq!(loss.read_skips, 1);
+    assert_eq!(loss.bytes_lost, 0);
+    assert!(!res.complete);
+    assert_eq!(
+        read_out(out.path(), "BDMV/STREAM/00002.m2ts"),
+        Some(vec![0x22; 3 * 2048])
+    );
+}
