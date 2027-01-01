@@ -31,6 +31,8 @@ pub struct DvdInfo {
     /// Every title TT_SRPT declares was read: none lost to a cut table, an unusable
     /// title set or an unparseable PGC.
     pub complete: bool,
+    /// VIDEO_TS.BUP's bytes when its title table replaced the IFO's.
+    pub(crate) bup_vmg: Option<Vec<u8>>,
 }
 
 /// TT_SRPT title playback type bit 6, libdvdread ifo_types.h `playback_type_t`
@@ -559,12 +561,14 @@ pub(crate) fn parse_vmg_with(
 
     let mut table = parse_tt_srpt(vmg_data, tt_srpt_offset)?;
     // A table with no title left is the caller's: it takes the whole BUP, navigation too.
+    let mut bup = None;
     if !table.complete
         && !table.playback.is_empty()
-        && let Some(bup) = fuller_bup_table(reader, udf, table.playback.len())?
+        && let Some((whole, data, at)) = fuller_bup_table(reader, udf, table.playback.len())?
     {
-        tracing::warn!(target: "freemkv::scan", "VIDEO_TS.IFO lost titles; using the title table of its BUP");
-        table = bup;
+        tracing::warn!(target: "freemkv::scan", "VIDEO_TS.IFO's title table is damaged; using its BUP's");
+        table = whole;
+        bup = Some((data, at));
     }
     let TtSrpt {
         titles: title_set_map,
@@ -611,13 +615,21 @@ pub(crate) fn parse_vmg_with(
             "some title sets were omitted from the scan"
         );
     }
-    let chapter_names = parse_txtdt_chapter_names(vmg_data, tt_srpt_offset);
+    // Names are mapped through the title table in use; the IFO's text data is the second choice.
+    let mut chapter_names = bup
+        .as_ref()
+        .map(|(data, at)| parse_txtdt_chapter_names(data, *at))
+        .unwrap_or_default();
+    if chapter_names.is_empty() {
+        chapter_names = parse_txtdt_chapter_names(vmg_data, tt_srpt_offset);
+    }
     Ok(DvdInfo {
         title_sets,
         chapter_names,
         region_mask: vmg_data[VMG_REGION_MASK_OFFSET],
         title_playback,
         complete,
+        bup_vmg: bup.map(|(data, _)| data),
     })
 }
 
@@ -638,13 +650,14 @@ pub(crate) struct TtSrpt {
     pub complete: bool,
 }
 
-// The title table of VIDEO_TS.BUP when it lists more than `listed` titles. `Err` for a Stop or a
-// dead bus: what the copy holds is then unknown.
+// The title table of VIDEO_TS.BUP, with the file and the table's place in it, when it lists more
+// than `listed` titles, or as many and is whole. `Err` for a Stop or a dead bus: what the copy
+// holds is then unknown.
 fn fuller_bup_table(
     reader: &mut dyn SectorSource,
     udf: &UdfFs,
     listed: usize,
-) -> Result<Option<TtSrpt>> {
+) -> Result<Option<(TtSrpt, Vec<u8>, usize)>> {
     let data = match udf.read_file(reader, "/VIDEO_TS/VIDEO_TS.BUP") {
         Ok(data) => data,
         Err(e) if fatal_read_of(reader, &e) => return Err(e),
@@ -653,11 +666,16 @@ fn fuller_bup_table(
     if data.get(..12) != Some(&VMG_MAGIC[..]) {
         return Ok(None);
     }
-    let table = be_u32(&data, VMG_TT_SRPT_PTR)
+    let Some(at) = be_u32(&data, VMG_TT_SRPT_PTR)
         .ok()
         .and_then(|sector| (sector as usize).checked_mul(SECTOR_BYTES))
-        .and_then(|at| parse_tt_srpt(&data, at).ok());
-    Ok(table.filter(|t| t.playback.len() > listed))
+    else {
+        return Ok(None);
+    };
+    Ok(parse_tt_srpt(&data, at)
+        .ok()
+        .filter(|t| t.playback.len() > listed || (t.complete && t.playback.len() == listed))
+        .map(|t| (t, data, at)))
 }
 
 // Parses the VMG TT_SRPT. Clamps the declared entry count to MAX_TT_SRPT_TITLES and drops

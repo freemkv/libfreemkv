@@ -2236,6 +2236,7 @@ fn multi_pgc_titles_warn_once_per_disc() {
         region_mask: 0,
         title_playback: Default::default(),
         complete: true,
+        bup_vmg: None,
     };
     let vmg = b"multi_pgc_titles_warn_once_per_disc".to_vec();
     let ((), ev) = crate::testlog::capture(|| {
@@ -2259,6 +2260,7 @@ fn multi_pgc_titles_warn_once_per_disc() {
         region_mask: 0,
         title_playback: Default::default(),
         complete: true,
+        bup_vmg: None,
     };
     let ((), ev) = crate::testlog::capture(|| warn_multi_pgc_titles(b"no split", &clear));
     assert!(ev.is_empty(), "{ev:?}");
