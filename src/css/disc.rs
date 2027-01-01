@@ -174,7 +174,7 @@ impl DiscKeys {
             let group = &groups[i];
             let sample = match sample_scrambled(reader, &group.spans, halt) {
                 Ok(s) => s,
-                Err(e) if !cut || crate::whole_disc::fatal(&e) => return Err(e),
+                Err(e) if !cut || fatal_read_of(reader, &e) => return Err(e),
                 Err(_) => Vec::new(),
             };
             let Some(title_key) = first_opening(&groups, group, |k| opens(k, &sample, &packs))
@@ -550,7 +550,7 @@ fn key_group(
             }
             Ok(s) => sample = Some(s),
             Err(Error::Halted) => return Err(Error::Halted),
-            Err(e) if crate::whole_disc::fatal(&e) => return Err(e),
+            Err(e) if fatal_read_of(reader, &e) => return Err(e),
             // An unreadable sample proves no key: the crack below decides.
             Err(_) => {}
         }
@@ -563,7 +563,7 @@ fn key_group(
     let proven = match scan.outcome {
         super::CrackOutcome::Cracked(state) => return Ok(Keyed::Key(state.title_key)),
         super::CrackOutcome::Halted => return Err(Error::Halted),
-        super::CrackOutcome::Unreadable(e) if crate::whole_disc::fatal(&e) => return Err(e),
+        super::CrackOutcome::Unreadable(e) if fatal_read_of(reader, &e) => return Err(e),
         // Too little read to prove a key: damage stays a counted hole, and
         // `decrypt_scanning` still keys or refuses any scrambled pack it reads.
         super::CrackOutcome::Unreadable(e) => {
@@ -587,7 +587,7 @@ fn key_group(
         Some(s) => s,
         None => match sample_scrambled(reader, &group.spans, halt) {
             Ok(s) => s,
-            Err(e) if !cut || crate::whole_disc::fatal(&e) => return Err(e),
+            Err(e) if !cut || fatal_read_of(reader, &e) => return Err(e),
             Err(_) => Vec::new(),
         },
     };
@@ -702,7 +702,7 @@ fn sample_scrambled(
                 }
             }
             Err(Error::Halted) => return Err(Error::Halted),
-            Err(e) if e.is_scsi_transport_failure() || e.is_source_terminated() => return Err(e),
+            Err(e) if fatal_read_of(reader, &e) => return Err(e),
             Err(e) if e.scsi_sense().is_some_and(|s| s.is_css_locked()) => {}
             Err(e) => {
                 first_err.get_or_insert(e);

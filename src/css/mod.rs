@@ -196,7 +196,9 @@ pub(crate) fn crack_rest(
     let (key, looked) = match scan.outcome {
         CrackOutcome::Cracked(state) => (Some(state.title_key), true),
         CrackOutcome::Halted => return Err(crate::error::Error::Halted),
-        CrackOutcome::Unreadable(e) if crate::whole_disc::fatal(&e) => return Err(e),
+        CrackOutcome::Unreadable(e) if crate::keys::evidence::fatal_read_of(reader, &e) => {
+            return Err(e);
+        }
         _ => (None, !lost),
     };
     Ok(Search { key, looked, tried })
@@ -445,7 +447,7 @@ pub(crate) fn crack_key_scan(
                 Err(crate::error::Error::Halted) => return Scan::ended(CrackOutcome::Halted),
                 // Dead bus / terminated source: stop scanning immediately instead of
                 // grinding through thousands of sectors on an unplugged drive.
-                Err(e) if e.is_scsi_transport_failure() || e.is_source_terminated() => {
+                Err(e) if crate::keys::evidence::fatal_read_of(reader, &e) => {
                     return Scan::ended(CrackOutcome::Unreadable(e));
                 }
                 // A failed batch still counts toward the budget so a damaged
