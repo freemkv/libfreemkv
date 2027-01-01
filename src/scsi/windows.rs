@@ -653,9 +653,9 @@ impl ScsiTransport for SptiTransport {
         } else {
             0
         };
-        // Preserve driver output even on CHECK CONDITION. The returned length
+        // Per command, so at trace level. Kept even on CHECK CONDITION. The returned length
         // may be unchanged from the request; it does not prove wire acceptance.
-        tracing::debug!(
+        tracing::trace!(
             target: "freemkv::scsi",
             ioctl = "SCSI_PASS_THROUGH_DIRECT",
             ioctl_ok = ok != 0,
