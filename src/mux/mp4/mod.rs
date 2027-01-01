@@ -144,11 +144,11 @@ struct Track {
     samples: Vec<Sample>,
 }
 
-/// Compute the fit plan without opening a file. Video: the first primary
-/// HEVC/H.264 track. Audio: every track `audio::audio_fits` carries — the Dolby
-/// family (AC-3 / E-AC-3), DTS (core / DTS-HD HRA / DTS-HD MA), AAC and MPEG audio. Everything
-/// else is skipped with a reason, except a DVD MPEG-2 multichannel extension track, which
-/// only [`Mp4Sink::final_report`] lists, and only once its packets arrived.
+/// Compute the fit plan without opening a file. Video: the first HEVC/H.264 track, a secondary
+/// one only when the title has no primary video. Audio: every track `audio::audio_fits` carries
+/// (Dolby AC-3 / E-AC-3, DTS core / DTS-HD HRA / DTS-HD MA, AAC and MPEG audio).
+/// Everything else is skipped with a reason, except a DVD MPEG-2 multichannel extension track,
+/// which only [`Mp4Sink::final_report`] lists, and only once its packets arrived.
 pub fn fit_report(title: &DiscTitle) -> FitReport {
     let mut included = Vec::new();
     let mut skipped = Vec::new();
@@ -831,12 +831,25 @@ fn audio_sample_durations(samples: &[Sample], timescale: u32) -> Vec<u32> {
     let ticks = |ns: i64| (ns as i128 * timescale as i128 / NS as i128) as i64;
     let mut durs = Vec::with_capacity(samples.len());
     // Where the next sample starts in the written track.
-    let mut placed = samples.iter().map(|s| ticks(s.pts_ns)).min().unwrap_or(0);
+    let start = samples.iter().map(|s| ticks(s.pts_ns)).min().unwrap_or(0);
+    let first = samples.first().map_or(0, |s| ticks(s.pts_ns));
+    let mut placed = start;
     // Past the timeline's own 3 s discontinuity limit the overshoot is not paid back.
     let slack = i64::from(timescale).saturating_mul(3);
     for w in samples.windows(2) {
         let next = ticks(w[1].pts_ns);
         if placed.saturating_sub(next) > slack {
+            // A lone timestamp far before the first must not delay the track: plain deltas.
+            if start < first {
+                durs = samples
+                    .windows(2)
+                    .map(|w| {
+                        let step = ticks(w[1].pts_ns).saturating_sub(ticks(w[0].pts_ns));
+                        step.clamp(0, i64::from(u32::MAX)) as u32
+                    })
+                    .collect();
+                break;
+            }
             placed = next;
         }
         let d = next.saturating_sub(placed).clamp(0, i64::from(u32::MAX));
