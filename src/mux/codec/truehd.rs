@@ -44,6 +44,10 @@ const AU_DURATION_NS_441: i64 = 907_029;
 // this does not fire today; it bounds memory if that loop changes.
 const MAX_TRUEHD_BUF: usize = 256 * 1024;
 
+// Frames one call may return. Real units average far more than the 256 bytes this allows for
+// in a full buffer.
+const MAX_UNITS_PER_CALL: usize = 65_536;
+
 pub struct TrueHdParser {
     /// Bytes assembled across PES packets, each attributable to the packet
     /// that carried it, so an access unit takes the timestamp AND the source
@@ -240,12 +244,31 @@ impl TrueHdParser {
         }
     }
 
+    // `bytes` were discarded, and the cut falls inside a unit: run forward to the next major sync.
+    fn cut_run(&mut self, bytes: usize, reason: &str) {
+        self.tally
+            .record_collateral_drop(self.next_pts_ns, 0, bytes, reason);
+        if self.num_substreams.is_some() {
+            self.resync_pending = true;
+            self.gap_run = false;
+            self.misframed = true;
+            self.resync_from = self.next_pts_ns;
+        }
+    }
+
     // Emit or drop every unit at the buffer front. `eos`: no more data is coming for it.
     fn take_units(&mut self, eos: bool) -> Vec<Frame> {
         let mut frames = Vec::new();
 
         loop {
             if self.acc.len() < 4 {
+                break;
+            }
+            if frames.len() >= MAX_UNITS_PER_CALL {
+                let bytes = self.acc.len();
+                tracing::warn!(target: "mux", bytes, "truehd: too many access units in one packet; the rest of it is discarded");
+                self.acc.clear();
+                self.cut_run(bytes, "unit-limit");
                 break;
             }
 
@@ -316,6 +339,12 @@ impl TrueHdParser {
                 {
                     self.zero_run_drains += 1;
                 }
+                continue;
+            }
+            // One word cannot hold the unit's own 4-byte header: noise before the first major
+            // sync. With a baseline it is corruption, which `au_check` finds.
+            if unit_words == 1 && self.num_substreams.is_none() {
+                self.acc.drain(2);
                 continue;
             }
             // unit_words is masked to 12 bits, so unit_bytes <= 4095 * 2 = 8190;
@@ -711,15 +740,7 @@ impl CodecParser for TrueHdParser {
         let evicted = self.acc.push(pes);
         if evicted > 0 {
             tracing::warn!(target: "mux", bytes = evicted, "truehd: the buffer limit was reached; the oldest bytes were discarded");
-            self.tally
-                .record_collateral_drop(self.next_pts_ns, 0, evicted, "buffer-limit");
-            // The cut falls inside a unit: run forward to the next major sync.
-            if self.num_substreams.is_some() {
-                self.resync_pending = true;
-                self.gap_run = false;
-                self.misframed = true;
-                self.resync_from = self.next_pts_ns;
-            }
+            self.cut_run(evicted, "buffer-limit");
         }
 
         frames.extend(self.take_units(false));
