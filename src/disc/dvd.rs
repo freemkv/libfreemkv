@@ -138,13 +138,16 @@ impl Disc {
         // Read VIDEO_TS.IFO once and reuse for both the VMG parse and the nav
         // resolver below; otherwise the VTS reads in parse_vmg evict the single
         // sector-cache window, forcing a duplicate physical read of the same file.
-        let (vmg_bytes, dvd_info) = match load_vmg(reader, udf_fs, "/VIDEO_TS/VIDEO_TS.IFO") {
+        let mut from_bup = false;
+        let (mut vmg_bytes, mut dvd_info) = match load_vmg(reader, udf_fs, "/VIDEO_TS/VIDEO_TS.IFO")
+        {
             Ok(v) => v,
             // Not this copy's fault, and no empty disc.
             Err(e) if fatal_read_of(reader, &e) => return Err(e),
             Err(ifo_err) => match load_vmg(reader, udf_fs, "/VIDEO_TS/VIDEO_TS.BUP") {
                 Ok(v) => {
                     tracing::warn!(target: "freemkv::scan", code = ifo_err.code(), "dvd: VIDEO_TS.IFO bad; using BUP");
+                    from_bup = true;
                     v
                 }
                 Err(e) if fatal_read_of(reader, &e) => return Err(e),
@@ -158,6 +161,20 @@ impl Disc {
                 }
             },
         };
+
+        // An IFO that reads well but lists no title may still have a whole copy.
+        if !from_bup && dvd_info.title_playback.is_empty() {
+            match load_vmg(reader, udf_fs, "/VIDEO_TS/VIDEO_TS.BUP") {
+                Ok(v) if !v.1.title_playback.is_empty() => {
+                    tracing::warn!(target: "freemkv::scan", "dvd: VIDEO_TS.IFO lists no title; using BUP");
+                    (vmg_bytes, dvd_info) = v;
+                }
+                Err(e) if fatal_read_of(reader, &e) => return Err(e),
+                _ => {
+                    tracing::warn!(target: "freemkv::scan", "dvd: neither VIDEO_TS.IFO nor its BUP lists a title")
+                }
+            }
+        }
 
         // Follow the disc's First-Play navigation like a player would, to find the
         // nav-chosen feature title (issue #40). Read-only; any failure/non-convergence

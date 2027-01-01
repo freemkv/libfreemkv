@@ -848,8 +848,9 @@ pub(crate) fn with_txtdt(mut vmg: Vec<u8>, txtdt: &[u8]) -> Vec<u8> {
 // ── VTS parser ──────────────────────────────────────────────────────────────
 
 /// Parse VTS_XX_0.IFO for one title set, falling back to its VTS_XX_0.BUP copy when the
-/// IFO fails or keeps fewer titles than `titles_info` declares. `Err` for a
-/// Stop or a dead bus under either: what the copy holds is then unknown.
+/// IFO fails, keeps fewer titles than `titles_info` declares, or has titles its part table
+/// does not place. `Err` for a Stop or a dead bus under either: what the copy holds is then
+/// unknown.
 ///
 /// `titles_info` is a list of (chapter_count, vts_title_number) from TT_SRPT.
 fn parse_vts(
@@ -861,25 +862,34 @@ fn parse_vts(
     let path = format!("/VIDEO_TS/VTS_{vts_number:02}_0.IFO");
     let mut partial = None;
     let mut err = None;
+    // Titles kept, then titles whose PGC the part table proved.
+    let rank = |ts: &DvdTitleSet| {
+        (
+            ts.titles.len(),
+            ts.titles.iter().filter(|t| t.mapped).count(),
+        )
+    };
+    let want = (titles_info.len(), titles_info.len());
     match parse_vts_file(reader, udf, &path, &path, vts_number, titles_info) {
-        Ok(ts) if ts.titles.len() >= titles_info.len() => return Ok(ts),
+        Ok(ts) if rank(&ts) >= want => return Ok(ts),
         Ok(ts) => partial = Some(ts),
         Err(e) if fatal_read_of(reader, &e) => return Err(e),
         Err(e) => err = Some(e),
     }
     let bup = format!("/VIDEO_TS/VTS_{vts_number:02}_0.BUP");
     match parse_vts_file(reader, udf, &bup, &path, vts_number, titles_info) {
-        Ok(ts)
-            if partial
-                .as_ref()
-                .is_none_or(|p| ts.titles.len() > p.titles.len()) =>
-        {
+        Ok(ts) if partial.as_ref().is_none_or(|p| rank(&ts) > rank(p)) => {
             tracing::warn!(target: "freemkv::scan", vts = vts_number, "VTS IFO bad; using BUP");
             Ok(ts)
         }
         Err(e) if fatal_read_of(reader, &e) => Err(e),
         _ => match (partial, err) {
-            (Some(ts), _) => Ok(ts),
+            (Some(ts), _) => {
+                if rank(&ts).1 < ts.titles.len() {
+                    tracing::warn!(target: "freemkv::scan", vts = vts_number, "no copy of the part table is usable; titles are matched to PGCs by position");
+                }
+                Ok(ts)
+            }
             (None, Some(e)) => Err(e),
             (None, None) => Err(Error::IfoParse),
         },
@@ -923,8 +933,15 @@ fn parse_vts_file(
     // are relative to (offset 0xC0/`vtsm_vobs` is the *menu* VOBS, not the movie).
     // It's relative to this IFO file, so rebase by the IFO's on-disc LBA (UDF FS).
     let vtstt_vobs = be_u32(&vts_data, VTSTT_VOBS_OFFSET)?;
-    let ifo_lba = udf.file_start_lba(reader, path)?;
-    let vob_start_sector = ifo_lba.saturating_add(vtstt_vobs);
+    let vob_start_sector = match udf.file_start_lba(reader, path) {
+        Ok(ifo_lba) => ifo_lba.saturating_add(vtstt_vobs),
+        Err(e) if src == ifo_path || fatal_read_of(reader, &e) => return Err(e),
+        // The IFO's place on the disc is lost with it: the title VOBS starts at its first VOB.
+        Err(e) => {
+            tracing::warn!(target: "freemkv::scan", vts = vts_number, code = e.code(), "VTS IFO not located; using its first VOB's place");
+            udf.file_start_lba(reader, &format!("/VIDEO_TS/VTS_{vts_number:02}_1.VOB"))?
+        }
+    };
 
     // Video attributes at offset 0x200 (2 bytes)
     let video = parse_video_attr(&vts_data)?;
