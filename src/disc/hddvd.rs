@@ -732,9 +732,8 @@ fn arf_resource(bytes: &[u8]) -> Option<&[u8]> {
 }
 
 // Parses the Advanced-Content playlist into its titles, matching elements by
-// LOCAL name (default `HDDVDVideo/Playlist` namespace). Empty for a
-// non-XML/non-playlist blob or one over the caps of `xpl_depth_within_limit` (falls back to
-// clip-name).
+// LOCAL name (default `HDDVDVideo/Playlist` namespace). Empty for a non-playlist or
+// non-XML blob or one over the caps of `xpl_depth_within_limit` (falls back to clip-name).
 fn parse_xpl_titles(xpl: &[u8]) -> Vec<XplTitle> {
     let Some(xpl) = arf_resource(xpl) else {
         tracing::warn!(target: "freemkv::disc", "playlist is an encrypted AACS ARF: not parsed");
