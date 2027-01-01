@@ -2375,6 +2375,16 @@ fn field_nos(pes: &[PesPacket]) -> Vec<i64> {
         .collect()
 }
 
+// An I field after a P field that cannot decode is still where the stream can start.
+#[test]
+fn an_i_field_after_a_dropped_p_field_is_kept() {
+    let pes = [
+        field_pes(true, 0x61, 5, 0, false, 0),
+        field_pes(false, 0x61, 7, 0, true, 1),
+    ];
+    assert_eq!(field_nos(&pes), [1]);
+}
+
 #[test]
 fn a_field_coded_open_gop_drops_both_fields_of_each_leading_b() {
     for second_type in [5, 7] {
