@@ -1,5 +1,5 @@
-//! B1 drop-to-IRAP gate — keep a muxed elementary stream decode-clean across a
-//! mid-stream gap (e.g. an undecryptable unit the mux concealed as NULL TS).
+//! B1 drop-to-IRAP gate: keep a muxed elementary stream decode-clean across a mid-stream gap
+//! (lost packets, a continuity break, a blanked damaged unit).
 //!
 //! After a packet-loss gap, inter-coded video frames referencing the lost
 //! frame would fault a decoder, so this gate drops forward past a gap on a

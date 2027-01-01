@@ -63,9 +63,8 @@ fn hvcc_parse(hvcc: &[u8]) -> (Option<Vec<u8>>, bool) {
     (if out.is_empty() { None } else { Some(out) }, truncated)
 }
 
-// Convert length-prefixed NALs ([u32-BE len][NAL] repeated) to Annex B; already-Annex-B input
-// passes through unchanged. Truncation policy (shared across muxers): drop truncated trailing
-// NAL.
+// Test-only form of `append_length_prefixed_as_annex_b_sized`: allocates, and passes input that
+// starts with a start code through. Production has no such probe.
 #[cfg(test)]
 pub(crate) fn length_prefixed_to_annex_b(data: &[u8]) -> Vec<u8> {
     // Probe for a leading Annex B start code before attempting to parse
@@ -97,16 +96,15 @@ pub(crate) fn nal_length_size(codec: crate::disc::Codec, record: Option<&[u8]>) 
     }
 }
 
-// Annex B form of length-prefixed `data`, appended to `out` (no per-frame allocation). Input
-// where not even one length prefix parses is appended unchanged. Annex B with 4-byte start
-// codes parses as 1-byte NALs, so callers must pass length-prefixed data.
+// Test-only: `append_length_prefixed_as_annex_b_sized` with 4-byte prefixes.
 #[cfg(test)]
 pub(crate) fn append_length_prefixed_as_annex_b(out: &mut Vec<u8>, data: &[u8]) {
     append_length_prefixed_as_annex_b_sized(out, data, DEFAULT_NAL_LENGTH_SIZE);
 }
 
-// Like append_length_prefixed_as_annex_b but for `length_size`-octet NAL prefixes (from
-// nal_length_size); `length_size` outside 1..=4 clamps to DEFAULT_NAL_LENGTH_SIZE.
+// Annex B form of length-prefixed `data`. A truncated last NAL is dropped; input where no prefix
+// parses is appended unchanged. `data` must not be Annex B: `00 00 00 01` reads as a 1-byte NAL.
+// A `length_size` outside 1..=4 reads as DEFAULT_NAL_LENGTH_SIZE.
 pub(crate) fn append_length_prefixed_as_annex_b_sized(
     out: &mut Vec<u8>,
     data: &[u8],

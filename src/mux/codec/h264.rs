@@ -579,9 +579,7 @@ impl CodecParser for H264Parser {
 // Parse (chroma_format_idc, bit_depth_luma_minus8, bit_depth_chroma_minus8) from a High-Profile
 // SPS NAL (ITU-T H.264 §7.3.2.1.1). Returns None if the SPS is too short/malformed.
 fn parse_sps_high_profile_ext(sps: &[u8]) -> Option<(u8, u8, u8)> {
-    // Strip emulation-prevention bytes (00 00 03 xx -> 00 00 xx), skipping the
-    // NAL header. Shares `unescape_ebsp` with the slice-header prefix reader —
-    // see its doc comment for why a second, re-derived copy used to disagree.
+    // Strip emulation-prevention bytes (00 00 03 xx -> 00 00 xx), skipping the NAL header.
     let raw = &sps[1..]; // skip NAL header byte
     let rbsp: Vec<u8> = unescape_ebsp(raw, raw.len());
 
