@@ -289,16 +289,14 @@ fn plan_tree(
                 unmapped: true,
             });
         } else {
-            let located = fs
-                .inline_data_at(reader, entry.meta_lba)
-                .and_then(|inline| {
-                    let extents = if inline.is_some() {
-                        Vec::new()
-                    } else {
-                        fs.extents_abs_at(reader, entry.meta_lba)?
-                    };
-                    Ok((inline, extents))
-                });
+            // One read of the File Entry; only an embedded file needs the second.
+            let located = match fs.extents_abs_at(reader, entry.meta_lba) {
+                Ok(extents) => Ok((None, extents)),
+                Err(Error::UdfEmbeddedData) => fs
+                    .inline_data_at(reader, entry.meta_lba)
+                    .map(|inline| (inline, Vec::new())),
+                Err(e) => Err(e),
+            };
             match located {
                 Ok((inline, extents)) => files.push(PlannedFile {
                     host_rel: child_rel,
