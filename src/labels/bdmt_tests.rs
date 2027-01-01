@@ -524,3 +524,23 @@ fn a_run_of_ampersands_decodes_in_linear_time() {
 fn a_line_break_in_a_title_is_a_space() {
     assert_eq!(display_text("The Long\nVoyage"), "The Long Voyage");
 }
+
+#[test]
+fn decoded_text_is_not_markup() {
+    let title = |s: &str| parse_bdmt_xml(&format!("<d><di:name>{s}</di:name></d>")).map(|f| f.0);
+    assert_eq!(title("&lt;harmony/&gt;").as_deref(), Some("<harmony/>"));
+    assert_eq!(title("Aurora&#10;Drift").as_deref(), Some("Aurora Drift"));
+    assert_eq!(title("A&#27;[2J").as_deref(), Some("A[2J"));
+}
+
+#[test]
+fn a_title_file_that_is_not_utf8_is_logged() {
+    let (mut disc, udf) = disc_with_dl(&[("bdmt_eng.xml", b"\xff\xfe<\0".to_vec())], true);
+    let (got, events) = crate::testlog::capture(|| parse(&mut disc, &udf));
+    assert!(got.is_none());
+    assert!(
+        events.iter().any(|e| e.level == tracing::Level::WARN
+            && e.fields.iter().any(|(_, v)| v.contains("bdmt_eng.xml"))),
+        "{events:?}"
+    );
+}

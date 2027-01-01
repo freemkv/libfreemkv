@@ -431,3 +431,18 @@ fn a_failed_rescan_drops_the_old_disc() {
         assert!(s.disc().is_none());
     }
 }
+
+#[test]
+fn a_successful_scan_keeps_the_key_sources() {
+    use crate::disc::scan_order_tests::scannable_drive;
+    let (t, _fake) = FakeTransport::new();
+    let mut s = keyed_session(t, None);
+    for scan in [
+        DiscSession::scan as fn(&mut DiscSession, ScanOptions) -> Result<&Disc>,
+        DiscSession::scan_with,
+    ] {
+        s.drive = Some(scannable_drive());
+        assert!(scan(&mut s, ScanOptions::default()).is_ok());
+        assert_eq!(s.spec.key_sources.len(), 1);
+    }
+}

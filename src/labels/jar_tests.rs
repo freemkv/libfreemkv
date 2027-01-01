@@ -907,3 +907,93 @@ fn a_jar_past_the_cache_cap_is_read_each_time() {
         assert_eq!(visit(&mut disc), first);
     });
 }
+
+// A disc holding `jar` as `/BDMV/JAR/00000.jar`.
+fn disc_with_jar(jar: Vec<u8>) -> (crate::udf::fixture::MemDisc, UdfFs) {
+    use crate::udf::fixture::{DirSpec, MemDisc, build_udf_skeleton, file_with, lay_dir};
+    let dir = |name: &str, icb, files, subdirs| DirSpec {
+        name: name.to_string(),
+        icb_lba: icb,
+        dir_data_lba: icb + 1,
+        files,
+        subdirs,
+    };
+    let jar_dir = dir(
+        "JAR",
+        30,
+        vec![file_with("00000.jar", 32, 4000, jar, true)],
+        vec![],
+    );
+    let root = dir("", 10, vec![], vec![dir("BDMV", 20, vec![], vec![jar_dir])]);
+    let mut disc = MemDisc::new();
+    build_udf_skeleton(&mut disc, 10);
+    lay_dir(&mut disc, &root);
+    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    (disc, udf)
+}
+
+// A stored zip of `entries`.
+fn stored_zip_of(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let opts =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, body) in entries {
+        w.start_file(name.as_str(), opts).expect("start_file");
+        w.write_all(body).expect("write");
+    }
+    w.finish().expect("finish").into_inner()
+}
+
+#[test]
+fn a_cached_jar_charges_its_directory() {
+    let entries: Vec<(String, Vec<u8>)> =
+        (0..1000).map(|i| (format!("a/{i}"), Vec::new())).collect();
+    let jar = stored_zip_of(&entries);
+    let len = jar.len();
+    let (mut disc, udf) = disc_with_jar(jar);
+    with_jar_cache(|| {
+        let seen: Option<()> = for_each_jar(&mut disc, &udf, |_, _| Some(()));
+        assert!(seen.is_some());
+        let charged = JAR_CACHE.with(|c| c.borrow().as_ref().expect("cache").bytes);
+        assert!(charged >= len + 256_000, "charged {charged} for {len}");
+    });
+}
+
+#[test]
+fn detectors_share_one_read_of_a_large_jar() {
+    let jar = stored_zip_of(&[
+        ("assets/bg.png".to_string(), vec![0x5A; 100 * 1024]),
+        ("com/dbp/B.class".to_string(), MINIMAL_CLASS.to_vec()),
+    ]);
+    let (mut disc, udf) = disc_with_jar(jar);
+    with_jar_cache(|| {
+        assert!(super::super::dbp::detect(&mut disc, &udf));
+        let mut counting = Counting(&mut disc, 0);
+        assert!(!super::super::deluxe::detect(&mut counting, &udf));
+        assert!(!super::super::fox::detect(&mut counting, &udf));
+        assert_eq!(counting.1, 0);
+    });
+}
+
+#[test]
+fn jar_reads_are_bounded_per_scan() {
+    let body = vec![0x5A; (32 << 20) - (64 << 10)];
+    let (mut disc, udf) = disc_with_jar(stored_zip_of(&[("assets/bg.png".to_string(), body)]));
+    let budget: u64 = 64 << 20;
+    with_jar_cache(|| {
+        JAR_CACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            let cache = c.as_mut().expect("cache");
+            // Nothing is kept, so every use reads the jar again.
+            cache.bytes = MAX_CACHED_JAR_BYTES;
+            cache.reads_left = budget;
+        });
+        let mut counting = Counting(&mut disc, 0);
+        for _ in 0..4 {
+            let _: Option<()> = for_each_jar(&mut counting, &udf, |_, _| None);
+        }
+        assert!(counting.1 > 0);
+        assert!(counting.1 <= budget / 2048, "read {} sectors", counting.1);
+    });
+}

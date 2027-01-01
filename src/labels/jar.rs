@@ -59,6 +59,10 @@ const MAX_CACHED_JAR_BYTES: usize = 128 * 1024 * 1024;
 struct JarCache {
     jars: std::collections::HashMap<String, LoadedJar>,
     bytes: usize,
+    // Jar bytes this scan may still read from disc.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    reads_left: u64,
 }
 
 thread_local! {

@@ -703,6 +703,13 @@ fn a_clock_or_negative_form_is_not_a_duration() {
     let stated = crate::labels::stated_duration_secs;
     assert_eq!(stated(r#"<p d="1:57:48"/>"#, &["d"]), None);
     assert_eq!(stated(r#"<p d="-1"/>"#, &["d"]), None);
+    for odd in ["1.5h", "1.30.00", "1.30:00"] {
+        assert_eq!(stated(&format!(r#"<p d="{odd}"/>"#), &["d"]), None, "{odd}");
+    }
+    for seconds in ["45.500", "45.5 s"] {
+        let element = format!(r#"<p d="{seconds}"/>"#);
+        assert_eq!(stated(&element, &["d"]), Some(45), "{seconds}");
+    }
 }
 
 #[test]
