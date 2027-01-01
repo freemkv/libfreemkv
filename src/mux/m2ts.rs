@@ -374,32 +374,19 @@ impl M2tsStream {
         }
         let route = self.route.get(frame.track).copied();
         let mut pts = frame.pts;
-        let dependent = matches!(
-            self.disc_title.streams.get(frame.track),
-            Some(DiscStream::Video(v)) if v.is_mvc_dependent()
-        );
         if let Some(Some(_)) = route {
             // Onto the continuous timeline first; `None` is material outside the clip marks.
-            let is_video = matches!(
-                self.disc_title.streams.get(frame.track),
-                Some(DiscStream::Video(_))
-            );
-            let is_sound = matches!(
-                self.disc_title.streams.get(frame.track),
-                Some(DiscStream::Audio(_))
-            );
+            let stream = self.disc_title.streams.get(frame.track);
+            let video = match stream {
+                Some(DiscStream::Video(v)) => {
+                    let anchor = || v.is_mvc_dependent() && super::resync::mvc_anchor(data);
+                    Some(frame.keyframe || anchor())
+                }
+                _ => None,
+            };
+            let is_sound = matches!(stream, Some(DiscStream::Audio(_)));
             let drives = self.timeline.drives(frame.track, self.ref_video, is_sound);
-            let Some(mapped) = self.timeline.map_picture(
-                frame.pts,
-                drives,
-                frame.track,
-                is_video,
-                frame.source.map(|s| s.byte),
-                is_video.then_some(crate::mux::timeline::SeamPic {
-                    keyframe: frame.keyframe || (dependent && super::resync::mvc_anchor(data)),
-                    coding: frame.coding,
-                }),
-            ) else {
+            let Some(mapped) = self.timeline.map_frame(frame, drives, video) else {
                 return Ok(());
             };
             pts = mapped;

@@ -975,31 +975,19 @@ type EditListEntry = (u64, i64, i16);
 // own bytes and by `MAX_ELST_ENTRIES`. Version 1 entries are 20 bytes
 // (u64+i64+i16+i16); version 0 uses 32-bit duration/time (12 bytes).
 fn parse_elst(b: &[u8]) -> Vec<EditListEntry> {
-    // `<`↔`<=` here is equivalent, not a coverage gap: at `b.len() == 8` falling
-    // through computes `available = (b.len() - 8) / entry_size = 0`, floors `n`
-    // to 0, and returns `Vec::new()` either way (confirmed via mutation testing).
-    if b.len() < 8 {
-        return Vec::new();
-    }
-    let version = b[0];
-    let entry_size = if version == 1 { 20 } else { 12 };
-    let declared = be32(b, 4) as usize;
-    let available = (b.len() - 8) / entry_size;
-    let n = declared.min(available).min(MAX_ELST_ENTRIES);
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let o = 8 + i * entry_size;
-        let (seg, media_time, rate_off) = if version == 1 {
-            let seg = be64(b, o);
-            let mt = be64(b, o + 8) as i64;
-            (seg, mt, 16)
-        } else {
-            (be32(b, o) as u64, be32(b, o + 4) as i32 as i64, 8)
-        };
-        let rate = be16(b, o + rate_off) as i16;
-        out.push((seg, media_time, rate));
-    }
-    out
+    let wide = b.first() == Some(&1);
+    let entry_size = if wide { 20 } else { 12 };
+    (table_entries(b, entry_size).chunks_exact(entry_size))
+        .take(MAX_ELST_ENTRIES)
+        .map(|e| {
+            if wide {
+                (be64(e, 0), be64(e, 8) as i64, be16(e, 16) as i16)
+            } else {
+                let media_time = be32(e, 4) as i32;
+                (be32(e, 0).into(), media_time.into(), be16(e, 8) as i16)
+            }
+        })
+        .collect()
 }
 
 // Presentation-time offset an edit list imposes on a track's samples, in MEDIA timescale ticks:
@@ -1581,22 +1569,13 @@ fn frame_rate_from_stts(timescale: u32, runs: &[(u32, u32)]) -> FrameRate {
 
 /// stsz → the sizes of a table that lists each sample's.
 fn parse_stsz(b: &[u8], max: usize) -> Vec<u32> {
-    if b.len() < 12 {
-        return Vec::new();
-    }
-    // `count` is untrusted; clamp to the caller's remaining sample budget so neither
+    // The count is untrusted; clamp to the caller's remaining sample budget so neither
     // a single 0xFFFFFFFF nor many crafted tracks can over-allocate (see from_reader).
-    let count = (be32(b, 8) as usize).min(max);
-    // Each entry is 4 bytes; `count` also can't exceed what the box actually holds.
-    let mut out = Vec::with_capacity(count.min((b.len() - 12) / 4));
-    for i in 0..count {
-        let o = 12 + i * 4;
-        if o + 4 > b.len() {
-            break;
-        }
-        out.push(be32(b, o));
-    }
-    out
+    // Past the version word and the common size this is a counted table.
+    let entries = table_entries(b.get(4..).unwrap_or_default(), 4);
+    (entries.as_chunks::<4>().0.iter().take(max))
+        .map(|e| be32(e, 0))
+        .collect()
 }
 
 /// stz2 (compact sample sizes, field size 4 / 8 / 16 bits) → per-sample sizes.
@@ -1791,14 +1770,7 @@ fn used_chunks(
 
 // Samples the `stts` runs cover, without expanding them.
 fn stts_samples(b: &[u8]) -> u64 {
-    if b.len() < 8 {
-        return 0;
-    }
-    b[8..]
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .take(be32(b, 4) as usize)
+    (table_entries(b, 8).as_chunks::<8>().0.iter())
         .map(|e| u64::from(be32(e, 0)))
         .fold(0, u64::saturating_add)
 }
@@ -1859,24 +1831,11 @@ fn covered<T>(runs: &[(u32, T)]) -> u64 {
 /// stss → set of 1-based sync sample numbers, at most `max` of them (numbers rise, so a
 /// track has no more than its samples).
 fn parse_stss(b: &[u8], max: usize) -> std::collections::HashSet<u32> {
-    let mut set = std::collections::HashSet::new();
-    // `< 8` vs `<= 8`: equivalent, see `table_entries`.
-    if b.len() < 8 {
-        return set;
-    }
-    let count = (be32(b, 4) as usize).min(max);
-    for i in 0..count {
-        let o = 8 + i * 4;
-        if o + 4 > b.len() {
-            break;
-        }
-        let v = be32(b, o);
-        // Samples are numbered from 1.
-        if (1..=max).contains(&(v as usize)) {
-            set.insert(v);
-        }
-    }
-    set
+    // Samples are numbered from 1.
+    (table_entries(b, 4).as_chunks::<4>().0.iter().take(max))
+        .map(|e| be32(e, 0))
+        .filter(|&v| (1..=max).contains(&(v as usize)))
+        .collect()
 }
 
 #[cfg(test)]

@@ -824,7 +824,9 @@ fn zero_cues_voids_seekhead_entry_no_dangling_pointer() {
         .write_frame(0, 0, true, &[0x01, 0x02, 0x03], None, None)
         .unwrap();
     // Force the zero-cue branch: drop every cue before finalizing.
-    let cues_entry_pos = muxer.cues_seek_entry_pos.expect("CUES seek entry recorded");
+    let recorded = muxer.seek_fixups.iter().find(|(id, _)| *id == ebml::CUES);
+    // The entry is 21 bytes, and its value the last 8.
+    let cues_entry_pos = recorded.expect("CUES seek entry recorded").1 + 8 - 21;
     muxer.cues.clear();
     muxer.finish().unwrap();
 
@@ -5593,7 +5595,7 @@ fn chapters_fixup_without_offset_is_an_error() {
     )
     .unwrap();
     m.write_frame(0, 0, true, &[0x65, 1], None, None).unwrap();
-    m.chapters_offset = None;
+    m.element_offsets.retain(|&(id, _)| id != ebml::CHAPTERS);
     let e = m.finish().unwrap_err();
     assert_eq!(
         crate::error::error_code(&e),

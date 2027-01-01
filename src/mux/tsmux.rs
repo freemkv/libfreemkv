@@ -10,6 +10,7 @@ use super::hevc::{
     KeyLoss, append_length_prefixed_as_annex_b_sized, avcc_to_annex_b, carries_param_sets,
     cut_tail, has_nal, hvcc_to_annex_b, nal_length_size, prefixed_nals,
 };
+use super::mpg::pack::{push_times, ts_bytes};
 use super::ps::EXTENDED_STREAM_ID;
 use crate::disc::Codec;
 use std::borrow::Cow;
@@ -83,26 +84,86 @@ struct Held {
     data: Vec<u8>,
 }
 
+/// What the muxer keeps for one track.
+struct Track {
+    pid: u16,
+    /// Continuity counter of the PID (0-15).
+    continuity: u8,
+    /// Holds the video parameter sets.
+    codec_private: Option<Vec<u8>>,
+    /// Have we written the parameter sets?
+    params_written: bool,
+    // Annex B form of codec_private, read at the track's first keyframe.
+    param_sets: Vec<u8>,
+    // The track's frames carry parameter sets themselves: none are repeated for it.
+    in_band: bool,
+    /// Video codec: decides how the ES is framed AND how its `codec_private`
+    /// parameter-set record is parsed. HEVC/H.264 need Annex-B conversion (hvcC/avcC parameter
+    /// sets); MPEG-2/VC-1 are already start-code ES and must NOT be converted. Defaults to
+    /// [`Codec::Hevc`]; ignored for non-video tracks.
+    codec: Codec,
+    // Damaged video access units, and whether any frame was written.
+    cut: u64,
+    wrote: bool,
+    /// A video frame has arrived past the pre-keyframe drop guard, which runs
+    /// before the start-up hold (design §2.3 tick-domain rule 1).
+    arrival_armed: bool,
+    /// Frames the guard dropped.
+    unkeyed: u64,
+    /// What a left-out keyframe takes along.
+    key_loss: KeyLoss,
+    /// Video: the online DTS deriver, built at its first frame.
+    dts: Option<DtsDeriver>,
+    /// `Some(base)` for an MVC dependent view, whose deriver follows the base
+    /// view's R and frame period.
+    mvc_base: Option<usize>,
+}
+
+impl Track {
+    fn new(pid: u16) -> Self {
+        Self {
+            pid,
+            continuity: 0,
+            codec_private: None,
+            params_written: false,
+            param_sets: Vec::new(),
+            in_band: false,
+            codec: Codec::Hevc,
+            cut: 0,
+            wrote: false,
+            arrival_armed: false,
+            unkeyed: 0,
+            key_loss: KeyLoss::default(),
+            dts: None,
+            mvc_base: None,
+        }
+    }
+
+    /// True when this track's video ES arrives length-prefixed and must be
+    /// converted to Annex B. HEVC and H.264 are the only NAL codecs carried.
+    fn is_nal_video(&self) -> bool {
+        is_video_pid(self.pid) && matches!(self.codec, Codec::Hevc | Codec::H264)
+    }
+
+    // Prefix width comes from the source's avcC/hvcC, not an assumed 4.
+    fn nal_length_size(&self) -> usize {
+        nal_length_size(self.codec, self.codec_private.as_deref())
+    }
+
+    fn deriver(&mut self) -> &mut DtsDeriver {
+        let cp = self.codec_private.as_deref();
+        (self.dts).get_or_insert_with(|| DtsDeriver::for_codec(self.codec, cp))
+    }
+}
+
 /// BD-TS muxer: PES frames in, 192-byte BD-TS packets out.
 ///
 /// Constructed over an output writer and a slice of per-track PIDs. The `track` index passed to
 /// [`TsMuxer::write_frame`] and [`TsMuxer::set_codec_private`] is the position in that PID
-/// slice; all per-track state vectors are sized to `pids.len()`.
+/// slice.
 pub struct TsMuxer<W: Write> {
     writer: W,
-    pids: Vec<u16>,
-    continuity: Vec<u8>,                  // per-PID continuity counter (0-15)
-    codec_privates: Vec<Option<Vec<u8>>>, // per-track codec_private (for video parameter sets)
-    params_written: Vec<bool>,            // per-track: have we written parameter sets?
-    // Annex B form of codec_private, read at the track's first keyframe.
-    param_sets: Vec<Vec<u8>>,
-    // The track's frames carry parameter sets themselves: none are repeated for it.
-    in_band: Vec<bool>,
-    /// Per-track video codec: decides how the ES is framed AND how its `codec_private`
-    /// parameter-set record is parsed. HEVC/H.264 need Annex-B conversion (hvcC/avcC parameter
-    /// sets); MPEG-2/VC-1 are already start-code ES and must NOT be converted. Defaults to
-    /// [`Codec::Hevc`]; ignored for non-video tracks.
-    video_codec: Vec<Codec>,
+    tracks: Vec<Track>,
     /// Global PTS origin in integer 90 kHz ticks, seeded by the FIRST frame of any
     /// kind (video or audio) so a single fixed origin rebases every frame and the
     /// audio/video offset is preserved. It lies `ORIGIN_HEADROOM_TICKS` (1 s, 90 000 ticks)
@@ -112,9 +173,6 @@ pub struct TsMuxer<W: Write> {
     /// dependent view, which no player shows alone. Zero makes `finish()` return
     /// [`Error::MuxEmpty`](crate::error::Error::MuxEmpty), as `MkvMuxer.frame_count` does.
     frame_count: u64,
-    // Per track: damaged video access units, and whether any frame was written.
-    cut: Vec<u64>,
-    wrote: Vec<bool>,
     /// Reusable Annex-B conversion buffer for NAL video, kept across frames so
     /// the conversion does not allocate (and free) a whole-frame buffer per
     /// coded picture — the same reason `MkvMuxer` keeps its `block_group_buf`.
@@ -124,20 +182,8 @@ pub struct TsMuxer<W: Write> {
     /// the borrow of the converted bytes does not conflict with the `&mut self`
     /// the writer needs.
     annex_b: Vec<u8>,
-    /// Per-track: a video frame has arrived past the pre-keyframe drop guard, which runs
-    /// before the start-up hold (design §2.3 tick-domain rule 1).
-    arrival_armed: Vec<bool>,
-    /// Per-track: frames the guard dropped.
-    unkeyed: Vec<u64>,
     /// Pictures left out because the keyframe they follow was, and keyframes left without a slice.
     behind_cut: u64,
-    /// Per-track: what a left-out keyframe takes along.
-    key_loss: Vec<KeyLoss>,
-    /// Per video track: the online DTS deriver, built at its first frame.
-    dts: Vec<Option<DtsDeriver>>,
-    /// Per track: `Some(base)` for an MVC dependent view, whose deriver follows the base
-    /// view's R and frame period.
-    mvc_base: Vec<Option<usize>>,
     /// Frames of every track held, in arrival order, while a start-up window is open.
     hold: VecDeque<Held>,
     hold_bytes: usize,
@@ -167,27 +213,13 @@ pub struct TsMuxer<W: Write> {
 
 impl<W: Write> TsMuxer<W> {
     pub fn new(writer: W, pids: &[u16]) -> Self {
-        let n = pids.len();
         Self {
             writer,
-            pids: pids.to_vec(),
-            continuity: vec![0u8; n],
-            codec_privates: vec![None; n],
-            params_written: vec![false; n],
-            param_sets: vec![Vec::new(); n],
-            in_band: vec![false; n],
-            video_codec: vec![Codec::Hevc; n],
+            tracks: pids.iter().copied().map(Track::new).collect(),
             origin_ticks: None,
             frame_count: 0,
-            cut: vec![0; n],
-            wrote: vec![false; n],
             annex_b: Vec::new(),
-            arrival_armed: vec![false; n],
-            unkeyed: vec![0; n],
             behind_cut: 0,
-            key_loss: vec![KeyLoss::default(); n],
-            dts: (0..n).map(|_| None).collect(),
-            mvc_base: vec![None; n],
             hold: VecDeque::new(),
             hold_bytes: 0,
             hold_span: None,
@@ -204,13 +236,20 @@ impl<W: Write> TsMuxer<W> {
         }
     }
 
+    // The state of `track`, or `MuxTrackRange`.
+    fn track_mut(&mut self, track: usize) -> io::Result<&mut Track> {
+        let tracks = self.tracks.len();
+        (self.tracks.get_mut(track))
+            .ok_or_else(|| crate::error::Error::MuxTrackRange { track, tracks }.into())
+    }
+
     /// Declare each track's PMT stream_type: the output then carries a PAT and an HDMV
     /// PMT (PID [`PMT_PID`]) before the first PES and every 100 ms of PTS after it.
     pub(crate) fn set_program(&mut self, stream_types: Vec<u8>) -> io::Result<()> {
-        if stream_types.len() != self.pids.len() {
+        if stream_types.len() != self.tracks.len() {
             return Err(crate::error::Error::MuxTrackRange {
                 track: stream_types.len(),
-                tracks: self.pids.len(),
+                tracks: self.tracks.len(),
             }
             .into());
         }
@@ -222,8 +261,9 @@ impl<W: Write> TsMuxer<W> {
     // (13818-1 Table 2-22), else private_stream_1 as BD-ROM uses.
     fn stream_id(&self, track: usize) -> u8 {
         use crate::consts::pes_stream_id;
-        if is_video_pid(self.pids[track]) {
-            if self.video_codec[track] == Codec::Vc1 {
+        let t = &self.tracks[track];
+        if is_video_pid(t.pid) {
+            if t.codec == Codec::Vc1 {
                 return EXTENDED_STREAM_ID;
             }
             return pes_stream_id::VIDEO;
@@ -258,9 +298,9 @@ impl<W: Write> TsMuxer<W> {
         pmt.extend_from_slice(&(0xE000 | PCR_PID).to_be_bytes());
         pmt.extend_from_slice(&(0xF000 | HDMV_REGISTRATION.len() as u16).to_be_bytes());
         pmt.extend_from_slice(&HDMV_REGISTRATION);
-        for (&t, &pid) in types.iter().zip(&self.pids).take(MAX_PMT_ENTRIES) {
-            pmt.push(t);
-            pmt.extend_from_slice(&(0xE000 | pid).to_be_bytes());
+        for (&kind, t) in types.iter().zip(&self.tracks).take(MAX_PMT_ENTRIES) {
+            pmt.push(kind);
+            pmt.extend_from_slice(&(0xE000 | t.pid).to_be_bytes());
             pmt.extend_from_slice(&[0xF0, 0x00]);
         }
         let pmt = psi_section(0x02, &pmt);
@@ -360,15 +400,8 @@ impl<W: Write> TsMuxer<W> {
     /// whichever view arrives first (SSIF reads deliver the dependent first). Returns
     /// [`Error::MuxTrackRange`](crate::error::Error::MuxTrackRange) for a bad index.
     pub(crate) fn set_mvc_base(&mut self, track: usize, base: usize) -> io::Result<()> {
-        let tracks = self.pids.len();
-        if track >= tracks || base >= tracks {
-            return Err(crate::error::Error::MuxTrackRange {
-                track: track.max(base),
-                tracks,
-            }
-            .into());
-        }
-        self.mvc_base[track] = Some(base);
+        self.track_mut(track.max(base))?;
+        self.tracks[track].mvc_base = Some(base);
         Ok(())
     }
 
@@ -379,40 +412,21 @@ impl<W: Write> TsMuxer<W> {
     /// Returns [`Error::MuxTrackRange`](crate::error::Error::MuxTrackRange)
     /// for an out-of-range index.
     pub fn set_codec_private(&mut self, track: usize, data: Vec<u8>) -> io::Result<()> {
-        if track >= self.codec_privates.len() {
-            return Err(crate::error::Error::MuxTrackRange {
-                track,
-                tracks: self.codec_privates.len(),
-            }
-            .into());
-        }
-        self.codec_privates[track] = Some(data);
-        self.param_sets[track].clear();
+        let t = self.track_mut(track)?;
+        t.codec_private = Some(data);
+        t.param_sets.clear();
         Ok(())
     }
 
     /// Declare a video track's codec. This selects both the ES framing (NAL
     /// length-prefixed vs. plain start-code) and the `codec_private`
     /// parameter-set parser (avcC for H.264, hvcC for HEVC) — see
-    /// [`Self::video_codec`]. Ignored (harmlessly) for a non-video track.
+    /// [`Track::codec`]. Ignored (harmlessly) for a non-video track.
     /// Returns [`Error::MuxTrackRange`](crate::error::Error::MuxTrackRange) for
     /// an out-of-range index.
     pub fn set_video_codec(&mut self, track: usize, codec: Codec) -> io::Result<()> {
-        if track >= self.video_codec.len() {
-            return Err(crate::error::Error::MuxTrackRange {
-                track,
-                tracks: self.video_codec.len(),
-            }
-            .into());
-        }
-        self.video_codec[track] = codec;
+        self.track_mut(track)?.codec = codec;
         Ok(())
-    }
-
-    /// True when this track's video ES arrives length-prefixed and must be
-    /// converted to Annex B. HEVC and H.264 are the only NAL codecs carried.
-    fn is_nal_video(&self, track: usize) -> bool {
-        matches!(self.video_codec[track], Codec::Hevc | Codec::H264)
     }
 
     /// Write a PES frame as BD-TS packets. HEVC and H.264 come as length-prefixed NALUs and
@@ -450,33 +464,27 @@ impl<W: Write> TsMuxer<W> {
         keyframe: bool,
         data: Cow<'_, [u8]>,
     ) -> io::Result<()> {
-        if track >= self.pids.len() {
-            return Err(crate::error::Error::MuxTrackRange {
-                track,
-                tracks: self.pids.len(),
-            }
-            .into());
-        }
-        let is_video = is_video_pid(self.pids[track]);
+        self.track_mut(track)?;
+        let t = &mut self.tracks[track];
+        let is_video = is_video_pid(t.pid);
 
         // A unit with bytes but no whole NAL is left out; a keyframe takes what predicts from it
         // along. Decided here, ahead of the deriver and the hold.
-        if is_video && self.is_nal_video(track) && !data.is_empty() {
-            let codec = self.video_codec[track];
-            let n = nal_length_size(codec, self.codec_privates[track].as_deref());
+        if t.is_nal_video() && !data.is_empty() {
+            let n = t.nal_length_size();
             let whole = has_nal(&data, n);
             // A dependent view has no keyframe of its own: only its own unit is judged.
-            let admitted = if self.mvc_base[track].is_some() {
+            let admitted = if t.mvc_base.is_some() {
                 whole
             } else {
-                self.key_loss[track].admit(codec, &data, n, keyframe, pts_ns)
+                t.key_loss.admit(t.codec, &data, n, keyframe, pts_ns)
             };
             if !admitted {
                 if whole {
                     self.behind_cut += 1;
-                    self.unkeyed[track] += u64::from(!self.arrival_armed[track]);
+                    t.unkeyed += u64::from(!t.arrival_armed);
                 } else {
-                    self.cut[track] += 1;
+                    t.cut += 1;
                 }
                 return Ok(());
             }
@@ -485,12 +493,12 @@ impl<W: Write> TsMuxer<W> {
         // Arrival rules (design §2.3 rule 1) run before the hold, so a replay decides alike.
         // Non-key video before any keyframe is dropped (no parameter sets). A dependent
         // view never has a keyframe; its base view's anchors it.
-        if is_video && !keyframe && !self.arrival_armed[track] && self.mvc_base[track].is_none() {
-            self.unkeyed[track] += 1;
+        if is_video && !keyframe && !t.arrival_armed && t.mvc_base.is_none() {
+            t.unkeyed += 1;
             return Ok(());
         }
         if is_video {
-            self.arrival_armed[track] = true;
+            t.arrival_armed = true;
         }
 
         // One integer-tick origin for every track (J16), seeded by the FIRST frame of any
@@ -513,9 +521,7 @@ impl<W: Write> TsMuxer<W> {
         }
         self.hold_push(track, pts_90k, keyframe, data.into_owned());
         if self.dts_pending() && self.hold_over_cap() {
-            for d in self.dts.iter_mut().flatten() {
-                d.release_cap();
-            }
+            self.derivers().for_each(DtsDeriver::release_cap);
         }
         if self.dts_pending() {
             return Ok(());
@@ -529,7 +535,7 @@ impl<W: Write> TsMuxer<W> {
             return;
         };
         let limit = ns_to_ticks(limit_ns).saturating_sub(origin).max(0);
-        for d in self.dts.iter_mut().flatten() {
+        for d in self.derivers() {
             d.forget_above(limit);
         }
         let limit = limit as u64;
@@ -545,27 +551,25 @@ impl<W: Write> TsMuxer<W> {
         }
     }
 
-    fn deriver(&mut self, track: usize) -> &mut DtsDeriver {
-        let codec = self.video_codec[track];
-        let cp = self.codec_privates[track].as_deref();
-        self.dts[track].get_or_insert_with(|| DtsDeriver::for_codec(codec, cp))
+    fn derivers(&mut self) -> impl Iterator<Item = &mut DtsDeriver> {
+        self.tracks.iter_mut().filter_map(|t| t.dts.as_mut())
     }
 
     // Push to `track`'s deriver. An MVC dependent's NAL units carry no SPS, so its deriver
     // adopts the base view's parameters (from the base's codec_private if it has no frame yet).
     fn push_dts(&mut self, track: usize, pts: i64, data: &[u8]) {
-        let Some(base) = self.mvc_base[track] else {
-            self.deriver(track).push(pts, data);
+        let Some(base) = self.tracks[track].mvc_base else {
+            self.tracks[track].deriver().push(pts, data);
             return;
         };
-        let params = self.deriver(base).params();
-        let dep = self.dts[track].get_or_insert_with(DtsDeriver::follower);
+        let params = self.tracks[base].deriver().params();
+        let dep = (self.tracks[track].dts).get_or_insert_with(DtsDeriver::follower);
         dep.adopt(params);
         dep.push(pts, data);
     }
 
     fn dts_pending(&self) -> bool {
-        self.dts.iter().flatten().any(DtsDeriver::pending)
+        (self.tracks.iter().filter_map(|t| t.dts.as_ref())).any(DtsDeriver::pending)
     }
 
     fn hold_push(&mut self, track: usize, pts_90k: u64, keyframe: bool, data: Vec<u8>) {
@@ -599,7 +603,7 @@ impl<W: Write> TsMuxer<W> {
 
     // The DTS to write for `track`'s next frame: its deriver's decision.
     fn next_dts(&mut self, track: usize) -> Option<u64> {
-        let d = self.dts[track].as_mut()?.pop();
+        let d = self.tracks[track].dts.as_mut()?.pop();
         debug_assert!(
             d.is_some(),
             "a frame is emitted only once its DTS is resolved"
@@ -609,18 +613,14 @@ impl<W: Write> TsMuxer<W> {
 
     // Write one arrived, accepted frame (after the drop guard and origin seed).
     fn emit(&mut self, track: usize, pts_90k: u64, keyframe: bool, data: &[u8]) -> io::Result<()> {
-        let pid = self.pids[track];
-        let is_video = is_video_pid(pid);
+        let is_video = is_video_pid(self.tracks[track].pid);
         let dts_90k = if is_video { self.next_dts(track) } else { None };
-        let convert = is_video && self.is_nal_video(track);
-        // Prefix width comes from the source's avcC/hvcC, not an assumed 4.
-        let length_size = nal_length_size(
-            self.video_codec[track],
-            self.codec_privates[track].as_deref(),
-        );
+        let t = &mut self.tracks[track];
+        let convert = t.is_nal_video();
+        let length_size = t.nal_length_size();
         // A damaged access unit keeps its whole NALs; one with none is left out.
         if convert && cut_tail(data, length_size) > 0 {
-            self.cut[track] += 1;
+            t.cut += 1;
             if !has_nal(data, length_size) {
                 return Ok(());
             }
@@ -632,10 +632,10 @@ impl<W: Write> TsMuxer<W> {
         // parameter sets go before the first keyframe, and before each later one of a track
         // whose frames carry none. Others pass through.
         let mut annex_b = std::mem::take(&mut self.annex_b);
+        let t = &mut self.tracks[track];
         if convert {
-            if !self.in_band[track] {
-                self.in_band[track] =
-                    carries_param_sets(self.video_codec[track], data, length_size);
+            if !t.in_band {
+                t.in_band = carries_param_sets(t.codec, data, length_size);
             }
             annex_b.clear();
             // Size once for the whole frame; the slack covers any prepended
@@ -647,19 +647,19 @@ impl<W: Write> TsMuxer<W> {
             #[cfg(not(test))]
             let omit = false;
             // An MVC dependent view opens with NAL type 24, not a delimiter.
-            let delimiter = if omit || self.mvc_base[track].is_some() {
+            let delimiter = if omit || t.mvc_base.is_some() {
                 None
             } else {
-                aud(self.video_codec[track], data, length_size)
+                aud(t.codec, data, length_size)
             };
             if let Some(d) = &delimiter {
                 annex_b.extend_from_slice(d);
             }
-            if keyframe && !self.params_written[track] {
-                if let Some(ref cp) = self.codec_privates[track] {
+            if keyframe && !t.params_written {
+                if let Some(cp) = &t.codec_private {
                     // avcC/hvcC are different box layouts; parsing one with the other's
                     // parser yields no params. Dispatch matches `demux_sink::annexb_param_sets`.
-                    let params = match self.video_codec[track] {
+                    let params = match t.codec {
                         Codec::H264 => avcc_to_annex_b(cp),
                         _ => hvcc_to_annex_b(cp),
                     };
@@ -670,31 +670,28 @@ impl<W: Write> TsMuxer<W> {
                         tracing::warn!(
                             target: "mux",
                             track,
-                            codec = ?self.video_codec[track],
+                            codec = ?t.codec,
                             codec_private_len = cp.len(),
                             "bd-ts: codec_private did not parse as an avcC/hvcC \
                              record; no parameter sets emitted and the video will \
                              not decode"
                         );
                     }
-                    self.param_sets[track] = params.unwrap_or_default();
-                    annex_b.extend_from_slice(&self.param_sets[track]);
+                    t.param_sets = params.unwrap_or_default();
+                    annex_b.extend_from_slice(&t.param_sets);
                 }
-                self.params_written[track] = true;
-            } else if keyframe && !self.in_band[track] {
-                annex_b.extend_from_slice(&self.param_sets[track]);
+                t.params_written = true;
+            } else if keyframe && !t.in_band {
+                annex_b.extend_from_slice(&t.param_sets);
             }
             // Write straight into the destination (avoids ~124 GB of memcpy at UHD frame
             // rates).
             match &delimiter {
-                Some(d) => {
-                    let codec = self.video_codec[track];
-                    append_access_unit(&mut annex_b, codec, data, length_size, d);
-                }
+                Some(d) => append_access_unit(&mut annex_b, t.codec, data, length_size, d),
                 None => append_length_prefixed_as_annex_b_sized(&mut annex_b, data, length_size),
             }
         } else if is_video {
-            self.params_written[track] = true;
+            t.params_written = true;
         }
         // Borrowed from a LOCAL (the taken-out buffer), never from `self`, so the
         // `&mut self` writes below are free of it.
@@ -704,37 +701,21 @@ impl<W: Write> TsMuxer<W> {
         // split into multiple PES packets; only the first carries the PTS (§2.4.3.7) —
         // repeating it made a demuxer read one display set as two same-timestamp blocks.
         let res = if is_video || es_data.len() <= MAX_BD_PES_PAYLOAD {
-            let times = PesTimes::Pts {
-                pts: pts_90k,
-                dts: dts_90k,
-            };
-            self.write_pes_chain(track, times, is_video, keyframe, es_data)
+            self.write_pes_chain(track, Some(pts_90k), dts_90k, keyframe, es_data)
         } else {
-            let mut first_pes = true;
-            let mut res = Ok(());
-            for chunk in es_data.chunks(MAX_BD_PES_PAYLOAD) {
-                let times = if first_pes {
-                    PesTimes::Pts {
-                        pts: pts_90k,
-                        dts: None,
-                    }
-                } else {
-                    PesTimes::None
-                };
-                res = self.write_pes_chain(track, times, is_video, keyframe && first_pes, chunk);
-                if res.is_err() {
-                    break;
-                }
-                first_pes = false;
-            }
-            res
+            let mut pes = es_data.chunks(MAX_BD_PES_PAYLOAD).enumerate();
+            pes.try_for_each(|(i, chunk)| {
+                let pts = (i == 0).then_some(pts_90k);
+                self.write_pes_chain(track, pts, None, keyframe && i == 0, chunk)
+            })
         };
         self.annex_b = annex_b;
         res?;
-        self.wrote[track] = true;
+        let t = &mut self.tracks[track];
+        t.wrote = true;
         // Counts frames that reached the writer: `finish()` fails a zero-frame mux instead
         // of leaving a header-only "success". A dependent view alone does not count.
-        if self.mvc_base[track].is_none() {
+        if t.mvc_base.is_none() {
             self.frame_count += 1;
         }
         Ok(())
@@ -746,13 +727,13 @@ impl<W: Write> TsMuxer<W> {
     fn write_pes_chain(
         &mut self,
         track: usize,
-        times: PesTimes,
-        is_video: bool,
+        pts: Option<u64>,
+        dts: Option<u64>,
         keyframe: bool,
         es_data: &[u8],
     ) -> io::Result<()> {
-        let pid = self.pids[track];
-        let pes_header = build_pes_header(self.stream_id(track), times, es_data.len());
+        let pid = self.tracks[track].pid;
+        let pes_header = build_pes_header(self.stream_id(track), pts, dts, es_data.len());
 
         // Logical PES packet = header bytes followed by es_data. It is
         // indexed (and written) in place, without materializing the
@@ -767,7 +748,7 @@ impl<W: Write> TsMuxer<W> {
             // Invariant: TP_extra(4) + TS_header(4) + AF(af_bytes) + payload(payload_len) = 192,
             // i.e. af_bytes + payload_len = TS_PAYLOAD_BYTES (184).
             // RAI on first packet of a keyframe video PES requires AF with flags=0x40.
-            let want_rai = first && keyframe && is_video;
+            let want_rai = first && keyframe && is_video_pid(pid);
 
             // Pick payload_len and af_bytes per case.
             let (af_bytes, payload_len): (usize, usize) = if want_rai {
@@ -785,8 +766,9 @@ impl<W: Write> TsMuxer<W> {
             let tp_extra = self.arrival()?;
 
             // TS header (4 bytes)
-            let cc = self.continuity[track];
-            self.continuity[track] = (cc + 1) & 0x0F;
+            let t = &mut self.tracks[track];
+            let cc = t.continuity;
+            t.continuity = (cc + 1) & 0x0F;
 
             let mut ts_header = [0u8; 4];
             ts_header[0] = SYNC_BYTE;
@@ -841,28 +823,28 @@ impl<W: Write> TsMuxer<W> {
 
     // Whether the parameter sets of `track` are still to be written.
     pub(crate) fn params_pending(&self, track: usize) -> bool {
-        self.params_written.get(track) == Some(&false)
+        self.tracks.get(track).is_some_and(|t| !t.params_written)
     }
 
     // Damaged video access units over all tracks.
     pub(crate) fn cut_frames(&self) -> u64 {
-        self.cut.iter().sum::<u64>() + self.behind_cut
+        self.tracks.iter().map(|t| t.cut).sum::<u64>() + self.behind_cut
     }
 
     // Whether output track `out` lost units to damage and had none written.
     pub(crate) fn all_cut(&self, out: usize) -> bool {
-        self.cut[out] > 0 && !self.wrote[out]
+        self.tracks[out].cut > 0 && !self.tracks[out].wrote
     }
 
     // Whether output track `out` had frames and never reached a keyframe.
     pub(crate) fn never_armed(&self, out: usize) -> bool {
-        self.unkeyed[out] > 0 && !self.arrival_armed[out]
+        self.tracks[out].unkeyed > 0 && !self.tracks[out].arrival_armed
     }
 
     /// DTS anomalies counted so far, summed over the video tracks (design §2.3).
     pub(crate) fn dts_counters(&self) -> DtsCounters {
         let mut c = DtsCounters::default();
-        for d in self.dts.iter().flatten() {
+        for d in self.tracks.iter().filter_map(|t| t.dts.as_ref()) {
             c += d.counters();
         }
         c
@@ -880,15 +862,13 @@ impl<W: Write> TsMuxer<W> {
     pub fn finish(&mut self) -> io::Result<()> {
         // EOF (design §2.3): resolve open start-up windows over the units that arrived and
         // drain the hold BEFORE the MuxEmpty check, so a short input is written, not failed.
-        for d in self.dts.iter_mut().flatten() {
-            d.finish();
-        }
+        self.derivers().for_each(DtsDeriver::finish);
         self.drain_hold()?;
-        for (track, &frames) in self.cut.iter().enumerate().filter(|&(_, &n)| n > 0) {
+        for (track, t) in (self.tracks.iter().enumerate()).filter(|(_, t)| t.cut > 0) {
             tracing::warn!(
                 target: "mux",
                 track,
-                frames,
+                frames = t.cut,
                 "bd-ts: damaged video access units; what was not a whole NAL was left out"
             );
         }
@@ -918,12 +898,12 @@ impl<W: Write> TsMuxer<W> {
             self.late_frames = 0;
         }
         // A track that never armed has its own warning below.
-        for (track, &dropped) in self.unkeyed.iter().enumerate().filter(|&(_, &n)| n > 0) {
-            if self.arrival_armed[track] {
+        for (track, t) in self.tracks.iter().enumerate() {
+            if t.unkeyed > 0 && t.arrival_armed {
                 tracing::warn!(
                     target: "mux",
                     track,
-                    dropped,
+                    dropped = t.unkeyed,
                     "bd-ts: video frames before the first keyframe were left out"
                 );
             }
@@ -931,11 +911,11 @@ impl<W: Write> TsMuxer<W> {
         if self.frame_count == 0 {
             return Err(crate::error::Error::MuxEmpty.into());
         }
-        for (t, armed) in self.arrival_armed.iter().enumerate() {
-            if is_video_pid(self.pids[t]) && !armed {
+        for (track, t) in self.tracks.iter().enumerate() {
+            if is_video_pid(t.pid) && !t.arrival_armed {
                 tracing::warn!(
                     target: "mux",
-                    track = t,
+                    track,
                     "bd-ts: video track never saw a keyframe; no video written"
                 );
             }
@@ -1017,26 +997,6 @@ fn append_access_unit(out: &mut Vec<u8>, codec: Codec, data: &[u8], n: usize, au
     }
 }
 
-/// Timestamps of one PES header.
-#[derive(Clone, Copy)]
-enum PesTimes {
-    /// A continuation PES (rest of an oversized private_stream_1 access unit): only the
-    /// first PES of an access unit may carry a PTS.
-    None,
-    /// PTS, plus a DTS only where it differs from the PTS (h222:6425-6429).
-    Pts { pts: u64, dts: Option<u64> },
-}
-
-// A 33-bit timestamp with its 4-bit prefix and marker bits (h222 Table 2-17).
-fn push_timestamp(header: &mut Vec<u8>, prefix: u8, ts: u64) {
-    let ts = ts & 0x1_FFFF_FFFF;
-    header.push((prefix << 4) | 0x01 | (((ts >> 29) & 0x0E) as u8));
-    header.push(((ts >> 22) & 0xFF) as u8);
-    header.push(0x01 | (((ts >> 14) & 0xFE) as u8));
-    header.push(((ts >> 7) & 0xFF) as u8);
-    header.push(0x01 | (((ts << 1) & 0xFE) as u8));
-}
-
 // A long-form PSI section: table_id, section_length, `body` (from the 16-bit id on), CRC_32.
 fn psi_section(table_id: u8, body: &[u8]) -> Vec<u8> {
     let len = (body.len() + 4) as u16;
@@ -1047,65 +1007,29 @@ fn psi_section(table_id: u8, body: &[u8]) -> Vec<u8> {
     s
 }
 
-// Build a PES packet header for a BD stream.
-fn build_pes_header(stream_id: u8, times: PesTimes, data_len: usize) -> Vec<u8> {
+// Build a PES packet header for a BD stream. `pts` is `None` in a continuation PES (rest of an
+// oversized private_stream_1 access unit: only its first PES may carry one); `dts` is set only
+// where it differs from the PTS (h222:6425-6429).
+fn build_pes_header(stream_id: u8, pts: Option<u64>, dts: Option<u64>, data_len: usize) -> Vec<u8> {
     use crate::consts::pes_stream_id;
     let ext = stream_id == EXTENDED_STREAM_ID;
-    // PES_header_data_length: 5 PTS bytes, plus 5 DTS bytes when present, plus the
-    // 3-byte PES extension naming an extended stream id.
-    let header_data_len: usize = match times {
-        PesTimes::None => 0,
-        PesTimes::Pts { dts: None, .. } => 5,
-        PesTimes::Pts { dts: Some(_), .. } => 10,
-    } + if ext { 3 } else { 0 };
-
-    // 3 optional-header bytes + the timestamps + data.
-    let pes_data_len = data_len + 3 + header_data_len;
-    let mut header = Vec::with_capacity(22);
-
-    // Start code: 00 00 01 stream_id
-    header.push(0x00);
-    header.push(0x00);
-    header.push(0x01);
-    header.push(stream_id);
-
+    // 3 optional-header bytes + the timestamps + the 3-byte PES extension naming an extended
+    // stream id + data.
+    let pes_data_len = data_len + 3 + ts_bytes(pts, dts) + if ext { 3 } else { 0 };
     // Unbounded length (0) is spec-legal only for video; `emit` splits
     // oversized 0xBD units so a private stream always fits a bounded u16 here.
-    if stream_id == pes_stream_id::VIDEO || ext || pes_data_len > u16::MAX as usize {
-        header.push(0x00);
-        header.push(0x00);
-    } else {
-        let len = pes_data_len as u16;
-        header.push((len >> 8) as u8);
-        header.push(len as u8);
-    }
+    let unbounded = stream_id == pes_stream_id::VIDEO || ext;
+    let length = u16::try_from(if unbounded { 0 } else { pes_data_len }).unwrap_or(0);
 
-    // Flags: 10xx xxxx — MPEG-2
-    header.push(0x80); // marker bits
-    let PesTimes::Pts { pts, dts } = times else {
-        // Continuation packet: PTS_DTS_flags = 00, no optional fields.
-        header.push(0x00);
-        header.push(0);
-        return header;
-    };
-    // "When the PTS_DTS_flags field is set to '11', both the PTS fields and DTS fields
-    // shall be present" (h222:3237-3238); '10' = PTS only.
-    let extension = u8::from(ext); // PES_extension_flag
-    header.push(if dts.is_some() { 0xC0 } else { 0x80 } | extension);
-    header.push(header_data_len as u8);
-    match dts {
-        // '0011' + PTS, then '0001' + DTS (h222 Table 2-17).
-        Some(dts) => {
-            push_timestamp(&mut header, 0b0011, pts);
-            push_timestamp(&mut header, 0b0001, dts);
-        }
-        None => push_timestamp(&mut header, 0b0010, pts),
-    }
+    let mut header = Vec::with_capacity(22);
+    header.extend_from_slice(&[0x00, 0x00, 0x01, stream_id]);
+    header.extend_from_slice(&length.to_be_bytes());
+    header.push(0x80); // flags 10xx xxxx: MPEG-2 marker bits
+    push_times(&mut header, pts, dts, ext);
     if ext {
         // PES_extension_flag_2, then a 1-byte field holding stream_id_extension.
         header.extend_from_slice(&[0x0F, 0x81, VC1_STREAM_ID_EXTENSION]);
     }
-
     header
 }
 

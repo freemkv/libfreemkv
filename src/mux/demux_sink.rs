@@ -114,64 +114,36 @@ pub enum TrackKind {
     Subtitle,
 }
 
-// ── Codec → on-disk extension ────────────────────────────────────────────────
+// ── Codec names ─────────────────────────────────────────────────────────────
 
-/// File extension (without the dot) for a codec's standalone elementary stream.
-/// Chosen to match the conventional elementary-stream extensions downstream
-/// muxers and codec tools expect.
-fn extension_for(codec: Codec) -> &'static str {
+/// File extension (without the dot) of a codec's standalone elementary stream, and its short
+/// label for friendly filenames. The extensions are the conventional ones downstream muxers
+/// and codec tools expect.
+fn codec_names(codec: Codec) -> (&'static str, &'static str) {
     match codec {
-        Codec::Hevc => "hevc",
-        Codec::H264 => "h264",
-        Codec::Vc1 => "vc1",
-        Codec::Mpeg2 => "m2v",
-        Codec::Mpeg1 => "mpv",
-        Codec::Av1 => "obu",
-        Codec::TrueHd => "thd",
-        Codec::DtsHdMa | Codec::DtsHdHr => "dtshd",
-        Codec::Dts => "dts",
-        Codec::Ac3 => "ac3",
-        Codec::Ac3Plus => "eac3",
-        Codec::Lpcm => "pcm",
-        Codec::Aac => "aac",
-        Codec::Mp2 => "mp2",
-        Codec::Mp3 => "mp3",
-        Codec::Flac => "flac",
-        Codec::Opus => "opus",
-        Codec::Pgs => "sup",
-        Codec::DvdSub => "sub",
-        Codec::Srt => "srt",
-        Codec::Ssa => "ssa",
-        Codec::Unknown(_) => "bin",
-    }
-}
-
-/// Short codec label for friendly filenames.
-pub(crate) fn codec_label(codec: Codec) -> &'static str {
-    match codec {
-        Codec::Hevc => "HEVC",
-        Codec::H264 => "AVC",
-        Codec::Vc1 => "VC1",
-        Codec::Mpeg2 => "MPEG2",
-        Codec::Mpeg1 => "MPEG1",
-        Codec::Av1 => "AV1",
-        Codec::TrueHd => "TrueHD",
-        Codec::DtsHdMa => "DTS-HD-MA",
-        Codec::DtsHdHr => "DTS-HD-HR",
-        Codec::Dts => "DTS",
-        Codec::Ac3 => "AC3",
-        Codec::Ac3Plus => "EAC3",
-        Codec::Lpcm => "LPCM",
-        Codec::Aac => "AAC",
-        Codec::Mp2 => "MP2",
-        Codec::Mp3 => "MP3",
-        Codec::Flac => "FLAC",
-        Codec::Opus => "Opus",
-        Codec::Pgs => "PGS",
-        Codec::DvdSub => "VobSub",
-        Codec::Srt => "SRT",
-        Codec::Ssa => "SSA",
-        Codec::Unknown(_) => "Unknown",
+        Codec::Hevc => ("hevc", "HEVC"),
+        Codec::H264 => ("h264", "AVC"),
+        Codec::Vc1 => ("vc1", "VC1"),
+        Codec::Mpeg2 => ("m2v", "MPEG2"),
+        Codec::Mpeg1 => ("mpv", "MPEG1"),
+        Codec::Av1 => ("obu", "AV1"),
+        Codec::TrueHd => ("thd", "TrueHD"),
+        Codec::DtsHdMa => ("dtshd", "DTS-HD-MA"),
+        Codec::DtsHdHr => ("dtshd", "DTS-HD-HR"),
+        Codec::Dts => ("dts", "DTS"),
+        Codec::Ac3 => ("ac3", "AC3"),
+        Codec::Ac3Plus => ("eac3", "EAC3"),
+        Codec::Lpcm => ("pcm", "LPCM"),
+        Codec::Aac => ("aac", "AAC"),
+        Codec::Mp2 => ("mp2", "MP2"),
+        Codec::Mp3 => ("mp3", "MP3"),
+        Codec::Flac => ("flac", "FLAC"),
+        Codec::Opus => ("opus", "Opus"),
+        Codec::Pgs => ("sup", "PGS"),
+        Codec::DvdSub => ("sub", "VobSub"),
+        Codec::Srt => ("srt", "SRT"),
+        Codec::Ssa => ("ssa", "SSA"),
+        Codec::Unknown(_) => ("bin", "Unknown"),
     }
 }
 
@@ -648,14 +620,9 @@ impl PgsSupWriter {
             0x00, // palette_id
             PCS_NO_OBJECTS,
         ];
-        let mut out = Vec::with_capacity(PGS_SEG_HEADER_LEN * 2 + pcs_payload.len());
-        out.push(SEG_PCS);
-        out.extend_from_slice(&(pcs_payload.len() as u16).to_be_bytes());
-        out.extend_from_slice(&pcs_payload);
+        let pcs_len = (pcs_payload.len() as u16).to_be_bytes();
         // END segment: type SEG_END, zero-length payload.
-        out.push(SEG_END);
-        out.extend_from_slice(&0u16.to_be_bytes());
-        out
+        [&[SEG_PCS][..], &pcs_len, &pcs_payload, &[SEG_END, 0, 0]].concat()
     }
 
     /// Read the (width, height) the display set's first PCS advertises, if the
@@ -892,13 +859,9 @@ impl EsWriter for VobSubWriter {
         }
         idx.push_str("langidx: 0\n\n");
         // The conventional `id: <lang2>, index: 0` line downstream muxers read
-        // to assign the subtitle track's language. Omit the language token when
-        // unknown but still emit the index so the entry list is well-formed.
-        if self.lang2.is_empty() {
-            idx.push_str("id: , index: 0\n");
-        } else {
-            idx.push_str(&format!("id: {}, index: 0\n", self.lang2));
-        }
+        // to assign the subtitle track's language. The token is empty when
+        // unknown, but still emit the index so the entry list is well-formed.
+        idx.push_str(&format!("id: {}, index: 0\n", self.lang2));
         for (pts_ns, filepos) in &self.entries {
             idx.push_str(&format!(
                 "timestamp: {}, filepos: {:09x}\n",
@@ -947,14 +910,15 @@ impl EsWriter for VobSubWriter {
     }
 }
 
+// Hours, minutes, seconds and the rest of a time counted in `per_sec` units a second.
+pub(super) fn clock_parts(time: u64, per_sec: u64) -> (u64, u64, u64, u64) {
+    let s = time / per_sec;
+    (s / 3600, (s / 60) % 60, s % 60, time % per_sec)
+}
+
 /// VobSub `.idx` timestamp: `HH:MM:SS:mmm` (note colon before ms, per spec).
 fn fmt_idx_timestamp(pts_ns: i64) -> String {
-    let total_ms = (pts_ns.max(0) / 1_000_000) as u64;
-    let ms = total_ms % 1000;
-    let total_s = total_ms / 1000;
-    let s = total_s % 60;
-    let m = (total_s / 60) % 60;
-    let h = total_s / 3600;
+    let (h, m, s, ms) = clock_parts((pts_ns.max(0) / 1_000_000) as u64, 1000);
     format!("{h:02}:{m:02}:{s:02}:{ms:03}")
 }
 
@@ -965,31 +929,27 @@ fn es_writer_for(
     idx_path: Option<PathBuf>,
     lang: &str,
 ) -> Box<dyn EsWriter> {
+    let raw = |missing| -> Box<dyn EsWriter> {
+        Box::new(RawWriter {
+            missing,
+            warned: false,
+        })
+    };
     match (codec, idx_path) {
         (Codec::Hevc | Codec::H264, _) => Box::new(AnnexBWriter::new(codec, codec_private)),
         (Codec::Pgs, _) => Box::new(PgsSupWriter::default()),
         (Codec::DvdSub, Some(idx)) => Box::new(VobSubWriter::new(idx, codec_private, lang)),
         (Codec::Aac, _) => Box::new(AdtsWriter::new(codec_private)),
-        (Codec::Opus, _) => Box::new(RawWriter {
-            missing: "Ogg container",
-            warned: false,
-        }),
-        (Codec::Av1, _) => Box::new(RawWriter {
-            missing: "AV1 temporal delimiters",
-            warned: false,
-        }),
-        (Codec::Vc1, _) if super::mkvstream::vfw_is_wmv3(codec_private) => Box::new(RawWriter {
-            missing: "VC-1 start codes and a sequence header",
-            warned: false,
-        }),
+        (Codec::Opus, _) => raw("Ogg container"),
+        (Codec::Av1, _) => raw("AV1 temporal delimiters"),
+        (Codec::Vc1, _) if super::mkvstream::vfw_is_wmv3(codec_private) => {
+            raw("VC-1 start codes and a sequence header")
+        }
         (Codec::Flac, _) => match codec_private.filter(|c| c.starts_with(b"fLaC")) {
             Some(header) => Box::new(PrefixedWriter {
                 prefix: header.to_vec(),
             }),
-            None => Box::new(RawWriter {
-                missing: "fLaC header",
-                warned: false,
-            }),
+            None => raw("fLaC header"),
         },
         _ => Box::new(PassthroughWriter),
     }
@@ -1014,12 +974,17 @@ fn delay_token(ms: i64) -> String {
 /// Format a chapter time (seconds) as `HH:MM:SS.nnnnnnnnn` for chapter XML.
 fn fmt_chapter_time_ns(time_secs: f64) -> String {
     let total_ns = (time_secs.max(0.0) * 1e9).round() as u64;
-    let ns = total_ns % 1_000_000_000;
-    let total_s = total_ns / 1_000_000_000;
-    let s = total_s % 60;
-    let m = (total_s / 60) % 60;
-    let h = total_s / 3600;
+    let (h, m, s, ns) = clock_parts(total_ns, 1_000_000_000);
     format!("{h:02}:{m:02}:{s:02}.{ns:09}")
+}
+
+/// The name of chapter `i` (from 0) as `escape` writes it, or its number when it has none.
+pub(super) fn chapter_name(i: usize, c: &Chapter, escape: impl Fn(&str) -> String) -> String {
+    if c.name.is_empty() {
+        (i + 1).to_string()
+    } else {
+        escape(&c.name)
+    }
 }
 
 /// Serialize chapters as Matroska chapter XML.
@@ -1035,14 +1000,9 @@ pub(crate) fn chapters_xml(chapters: &[Chapter]) -> String {
             fmt_chapter_time_ns(c.time_secs)
         ));
         s.push_str("      <ChapterDisplay>\n");
-        let name = if c.name.is_empty() {
-            (i + 1).to_string()
-        } else {
-            c.name.clone()
-        };
         s.push_str(&format!(
             "        <ChapterString>{}</ChapterString>\n",
-            xml_escape(&name)
+            chapter_name(i, c, xml_escape)
         ));
         s.push_str("        <ChapterLanguage>und</ChapterLanguage>\n");
         s.push_str("      </ChapterDisplay>\n");
@@ -1057,11 +1017,7 @@ pub(crate) fn chapters_ogm(chapters: &[Chapter]) -> String {
     let mut s = String::new();
     for (i, c) in chapters.iter().enumerate() {
         let n = i + 1;
-        let name = if c.name.is_empty() {
-            n.to_string()
-        } else {
-            escape_controls(&c.name, &[])
-        };
+        let name = chapter_name(i, c, |s| escape_controls(s, &[]));
         s.push_str(&format!(
             "CHAPTER{n:02}={}\n",
             super::meta_sink::vtt_time(c.time_secs)
@@ -1236,19 +1192,14 @@ impl DemuxSink {
         opts.base = crate::labels::truncate_str(&opts.base, BASE_MAX).to_string();
         let opts = &opts;
         std::fs::create_dir_all(dir)?;
-        let mut tracks: Vec<Option<TrackOut>> = Vec::with_capacity(title.streams.len());
+        let mut tracks: Vec<Option<TrackOut>> = title.streams.iter().map(|_| None).collect();
         let mut ref_video_track = None;
         let mut video_tracks: std::collections::HashSet<usize> = std::collections::HashSet::new();
         let excluded = super::ps::UnstoredExtensions::new(title, "elementary-stream file");
 
         for (idx, stream) in title.streams.iter().enumerate() {
-            let selected = opts
-                .selection
-                .as_ref()
-                .map(|sel| sel.contains(&idx))
-                .unwrap_or(true);
-            if !selected {
-                tracks.push(None);
+            let selection = opts.selection.as_ref();
+            if selection.is_some_and(|sel| !sel.contains(&idx)) {
                 continue;
             }
 
@@ -1261,28 +1212,21 @@ impl DemuxSink {
             };
             // Before the kind filter: the video track drives multi-clip PTS-continuity
             // rebasing and the audio DELAY tag even on `audio://`/`sub://` outputs.
-            if kind == TrackKind::Video && ref_video_track.is_none() {
-                ref_video_track = Some(idx);
-            }
-            // Also before the kind filter: the seam-crossing rule differs for a
-            // B-frame-reorder track; reading kind from the filtered slot would
-            // misclassify a video track on an `audio://`/`sub://` export.
             if kind == TrackKind::Video {
+                ref_video_track.get_or_insert(idx);
+                // Also before it: the seam-crossing rule differs for a B-frame-reorder track;
+                // reading kind from the filtered slot would misclassify a video track on an
+                // `audio://`/`sub://` export.
                 video_tracks.insert(idx);
             }
-            // Kind filter: `audio://` / `sub://` keep only their class.
-            if opts.kind_filter.is_some_and(|k| k != kind) {
-                tracks.push(None);
-                continue;
-            }
-            // A 13818-3 extension stream is not a decodable ES on its own: left out, reported.
-            if excluded.contains(idx) {
-                tracks.push(None);
+            // Kind filter: `audio://` / `sub://` keep only their class. A 13818-3 extension
+            // stream is not a decodable ES on its own: left out, reported.
+            if opts.kind_filter.is_some_and(|k| k != kind) || excluded.contains(idx) {
                 continue;
             }
 
-            let ext = extension_for(codec);
-            let stem = Self::stem_for(opts, idx, pid, &lang, codec);
+            let (ext, label) = codec_names(codec);
+            let stem = Self::stem_for(opts, idx, pid, &lang, label);
             let path = dir.join(format!("{stem}.{ext}"));
             let new = std::fs::OpenOptions::new()
                 .write(true)
@@ -1305,31 +1249,24 @@ impl DemuxSink {
             }
 
             // VobSub carries a sidecar `.idx`.
-            let sidecar = if codec == Codec::DvdSub {
-                Some(dir.join(format!("{stem}.idx")))
-            } else {
-                None
-            };
+            let sidecar = (codec == Codec::DvdSub).then(|| dir.join(format!("{stem}.idx")));
             let codec_private = title.codec_privates.get(idx).and_then(|o| o.as_deref());
             let mut writer = es_writer_for(codec, codec_private, sidecar, &lang);
             if let Some(f) = flush {
                 writer.set_share((f.progress.clone(), f.halt.clone()));
             }
-            tracks.push(Some(TrackOut {
+            // Multi-GB video ES files get 1 MiB writes; audio and subtitles 64 KiB.
+            let buffer = match kind {
+                TrackKind::Video => 1 << 20,
+                _ => 64 << 10,
+            };
+            tracks[idx] = Some(TrackOut {
                 path,
-                // Multi-GB video ES files get 1 MiB writes; audio and subtitles 64 KiB.
-                w: BufWriter::with_capacity(
-                    if kind == TrackKind::Video {
-                        1 << 20
-                    } else {
-                        64 << 10
-                    },
-                    file,
-                ),
+                w: BufWriter::with_capacity(buffer, file),
                 kind,
                 writer,
                 first_pts_ns: None,
-            }));
+            });
         }
 
         Ok(Self {
@@ -1356,7 +1293,7 @@ impl DemuxSink {
     }
 
     /// Filename stem (without extension) for a track.
-    fn stem_for(opts: &DemuxOptions, idx: usize, pid: u16, lang: &str, codec: Codec) -> String {
+    fn stem_for(opts: &DemuxOptions, idx: usize, pid: u16, lang: &str, label: &str) -> String {
         match opts.naming {
             Naming::Track => format!("track{idx:02}"),
             Naming::Pid => format!("{} {:04x}", sanitize(&opts.base), pid),
@@ -1368,7 +1305,7 @@ impl DemuxSink {
                 if !lang.is_empty() {
                     parts.push(lang);
                 }
-                parts.push(codec_label(codec).to_string());
+                parts.push(label.to_string());
                 parts.join(" ")
             }
         }
@@ -1596,27 +1533,21 @@ impl Drop for DemuxSink {
 
 impl PesSink for DemuxSink {
     fn undelivered_streams(&self) -> Vec<usize> {
+        // A sound or video track the clip marks emptied; an empty subtitle file is a normal result.
+        let emptied = |i: usize, t: &TrackOut| {
+            self.ended.is_some()
+                && t.kind != TrackKind::Subtitle
+                && t.first_pts_ns.is_none()
+                && self.timeline.dropped_for(&[i]) > 0
+        };
         let mut out = self.excluded.seen();
         out.extend(
-            self.tracks
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| t.as_ref().is_some_and(|t| t.writer.unframed()))
+            (self.tracks.iter().enumerate())
+                .filter(|&(i, t)| {
+                    (t.as_ref()).is_some_and(|t| t.writer.unframed() || emptied(i, t))
+                })
                 .map(|(i, _)| i),
         );
-        // A sound or video track the clip marks emptied; an empty subtitle file is a normal result.
-        if self.ended.is_some() {
-            let emptied = |i: usize, t: &TrackOut| {
-                t.kind != TrackKind::Subtitle
-                    && t.first_pts_ns.is_none()
-                    && self.timeline.dropped_for(&[i]) > 0
-            };
-            out.extend(
-                (self.tracks.iter().enumerate())
-                    .filter(|&(i, t)| t.as_ref().is_some_and(|t| emptied(i, t)))
-                    .map(|(i, _)| i),
-            );
-        }
         out.sort_unstable();
         out.dedup();
         out
@@ -1646,17 +1577,9 @@ impl PesSink for DemuxSink {
         let dependent = matches!(self.title.streams.get(frame.track), Some(DiscStream::Video(v)) if v.is_mvc_dependent());
         // See `MkvMuxer::write_frame`: `None` is material outside the
         // playlist's clip marks and is dropped rather than emitted.
-        let Some(pts) = self.timeline.map_picture(
-            frame.pts,
-            drives,
-            frame.track,
-            is_video,
-            frame.source.map(|s| s.byte),
-            is_video.then_some(crate::mux::timeline::SeamPic {
-                keyframe: frame.keyframe || (dependent && super::resync::mvc_anchor(&frame.data)),
-                coding: frame.coding,
-            }),
-        ) else {
+        let entry = frame.keyframe || (dependent && super::resync::mvc_anchor(&frame.data));
+        let video = is_video.then_some(entry);
+        let Some(pts) = self.timeline.map_frame(frame, drives, video) else {
             return Ok(());
         };
         // A picture left out is not a delay reference.

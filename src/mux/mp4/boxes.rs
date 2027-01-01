@@ -25,3 +25,20 @@ pub(super) fn fullbox(box_type: &[u8; 4], version: u8, flags: u32, body: &[u8]) 
     full.extend_from_slice(body);
     bx(box_type, &full)
 }
+
+/// The body of a counted table: `entry_count`, then the rows.
+pub(super) fn counted<const N: usize>(rows: impl Iterator<Item = [u8; N]>) -> Vec<u8> {
+    let mut body = vec![0; 4];
+    let mut count = 0u32;
+    for row in rows {
+        body.extend_from_slice(&row);
+        count += 1;
+    }
+    body[..4].copy_from_slice(&count.to_be_bytes());
+    body
+}
+
+/// The body of a table of boxes (`stsd`, `dref`) with the single entry `entry`.
+pub(super) fn one_entry(entry: &[u8]) -> Vec<u8> {
+    [&1u32.to_be_bytes()[..], entry].concat()
+}
