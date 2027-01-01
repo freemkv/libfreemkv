@@ -2757,7 +2757,13 @@ fn no_track0_keyframe_yields_error_not_empty_file() {
     muxer
         .write_frame(1, 20_000_000, true, &[0xCC; 8], None, None)
         .unwrap();
-    let err = muxer.finish().unwrap_err();
+    let (result, events) = crate::testlog::capture(|| muxer.finish());
+    let err = result.unwrap_err();
+    let warned = events.iter().filter(|e| {
+        e.level == tracing::Level::WARN
+            && e.message().contains("every frame of the title was dropped")
+    });
+    assert_eq!(warned.count(), 1, "the dropped frames are reported");
     // Exactly MkvInvalid: the code that marks an empty title as a skippable stub.
     assert_eq!(
         crate::error::error_code(&err),
@@ -3587,11 +3593,11 @@ fn audio_track_emits_sampling_frequency_and_channels() {
     assert!(find_id(&data, ebml::CHANNELS).is_some(), "Channels present");
 }
 
-// A late AAC CodecPrivate fills the 16-byte reserve exactly, whatever its length: the
+// A late AAC CodecPrivate fills the reserve exactly, whatever its length: the
 // TrackEntry still parses and the bytes after it are untouched.
 #[test]
 fn late_aac_codec_private_fills_the_reserve_exactly() {
-    for len in [2usize, 11, 12, 13] {
+    for len in [2usize, 13, 14, 40, 123, 124, 125] {
         let mut aac = make_audio_track();
         aac.codec_id = ebml::CODEC_AAC;
         let mut muxer = MkvMuxer::new(Cursor::new(Vec::new()), &[aac], None, 0.0, &[]).unwrap();
@@ -3617,7 +3623,7 @@ fn late_aac_codec_private_fills_the_reserve_exactly() {
     aac.codec_id = ebml::CODEC_AAC;
     let mut muxer = MkvMuxer::new(Cursor::new(Vec::new()), &[aac], None, 0.0, &[]).unwrap();
     assert!(
-        !muxer.set_codec_private(0, &[0u8; 14]).unwrap(),
+        !muxer.set_codec_private(0, &[0u8; 126]).unwrap(),
         "does not fit"
     );
 }
@@ -5547,14 +5553,12 @@ fn dolby_vision_enhancement_layer_track_dvcc_bytes() {
     assert_eq!(MkvTrack::video(&v).dv_config, Some(want));
 }
 
-// A primary DV track carries its own base layer: rpu=1 el=1 bl=1, compatibility id 0.
+// The profile of a primary DV track is not carried on the stream, so none is claimed.
 #[test]
-fn dolby_vision_primary_track_dvcc_bytes() {
+fn a_primary_dolby_vision_track_claims_no_profile() {
     let mut v = uhd_video(HdrFormat::DolbyVision, ColorSpace::Bt2020);
     v.frame_rate = crate::disc::FrameRate::F23_976;
-    let mut want = vec![0u8; 24];
-    want[..5].copy_from_slice(&[0x01, 0x00, 0x0E, 0x37, 0x00]);
-    assert_eq!(MkvTrack::video(&v).dv_config, Some(want));
+    assert_eq!(MkvTrack::video(&v).dv_config, None);
 }
 
 // dvcC level follows the 2160p frame rate; unknown rate keeps the 2160p24 level.
@@ -5572,6 +5576,7 @@ fn dv_level_follows_the_frame_rate() {
     ] {
         let mut v = uhd_video(HdrFormat::DolbyVision, ColorSpace::Bt2020);
         v.frame_rate = fr;
+        v.secondary = true;
         let c = MkvTrack::video(&v).dv_config.unwrap();
         assert_eq!(((c[2] & 1) << 5) | (c[3] >> 3), want, "{fr:?}");
     }
@@ -6639,4 +6644,212 @@ fn finish_writes_the_segment_size() {
         (1 << 56) | (data.len() - body) as u64,
         "the Segment runs to the end of the file"
     );
+}
+
+#[test]
+fn an_audio_track_of_unknown_rate_keeps_its_channels_and_depth() {
+    let mut audio = make_audio_track();
+    audio.codec_id = ebml::CODEC_PCM_BE;
+    audio.sample_rate = 0.0;
+    audio.channels = 2;
+    audio.bit_depth = 16;
+    let muxer = MkvMuxer::new(Cursor::new(Vec::new()), &[audio], None, 0.0, &[]).unwrap();
+    let data = muxer.writer.into_inner();
+    let (start, size) = first_track_entry(&data);
+    let (_, off, sz) = master_children(&data, start, size)
+        .into_iter()
+        .find(|(id, _, _)| *id == ebml::AUDIO)
+        .expect("Audio element present");
+    let audio = (off, sz as usize);
+    assert_eq!(child_uint(&data, audio, ebml::CHANNELS), Some(2));
+    assert_eq!(child_uint(&data, audio, ebml::BIT_DEPTH), Some(16));
+    assert!(
+        !master_children(&data, audio.0, audio.1)
+            .iter()
+            .any(|(id, _, _)| *id == ebml::SAMPLING_FREQUENCY)
+    );
+}
+
+#[test]
+fn one_audio_timestamp_far_ahead_does_not_pin_the_frames_after_it() {
+    let frames: Vec<(usize, i64, bool, Vec<u8>)> = [
+        (0usize, 0i64, true),
+        (1, 0, false),
+        (1, 32_000_000, false),
+        (1, 600_000_000_000, false),
+        (1, 64_000_000, false),
+        (1, 96_000_000, false),
+    ]
+    .into_iter()
+    .map(|(t, pts, kf)| (t, pts, kf, vec![0x0B, 0x77]))
+    .collect();
+    let (data, _) = mux_to_bytes(&[make_video_track(), make_audio_track()], &[], &frames);
+    let abs: Vec<i64> = all_block_timestamps(&data)
+        .iter()
+        .map(|&(_, _, abs)| abs)
+        .collect();
+    assert_eq!(abs, [0, 0, 320, 6_000_000, 640, 960]);
+}
+
+#[test]
+fn one_stray_larger_total_does_not_outvote_the_core_counts() {
+    use super::super::codec::dts::tests::dts_au;
+    let core_only = dts_hd_au_without_a_total();
+    let full = dts_au(9, 1, false, Some(8));
+    let frames: Vec<&[u8]> = std::iter::repeat_n(core_only.as_slice(), 60)
+        .chain([full.as_slice()])
+        .chain(std::iter::repeat_n(core_only.as_slice(), 60))
+        .collect();
+    assert_eq!(channels_after(ebml::CODEC_DTS, 6, &frames), Some(6));
+}
+
+#[test]
+fn finish_does_not_seek_per_cue() {
+    let mut sink = SeekCounting {
+        cur: Cursor::new(Vec::new()),
+        seeks: 0,
+    };
+    let mut muxer = MkvMuxer::new(&mut sink, &[make_video_track()], None, 0.0, &[]).unwrap();
+    for i in 0..200i64 {
+        muxer
+            .write_frame(0, i * 3_000_000_000, true, &[0x65, 1], None, None)
+            .unwrap();
+    }
+    muxer.finish().unwrap();
+    assert!(sink.seeks < 600, "{} seeks", sink.seeks);
+}
+
+// A title whose first coded picture has the other field order than the rest.
+#[test]
+fn a_field_order_written_from_the_first_picture_follows_the_majority() {
+    use crate::mux::codec::FieldOrder;
+    for (header, scans, want) in [
+        (
+            ebml::FIELD_ORDER_BFF,
+            [
+                FieldOrder::Bff,
+                FieldOrder::Tff,
+                FieldOrder::Tff,
+                FieldOrder::Tff,
+            ],
+            ebml::FIELD_ORDER_TFF,
+        ),
+        (
+            ebml::FIELD_ORDER_TFF,
+            [
+                FieldOrder::Tff,
+                FieldOrder::Bff,
+                FieldOrder::Bff,
+                FieldOrder::Bff,
+            ],
+            ebml::FIELD_ORDER_BFF,
+        ),
+    ] {
+        let shared = Arc::new(Mutex::new(Cursor::new(Vec::new())));
+        let mut track = make_video_track();
+        track.codec_id = ebml::CODEC_MPEG2;
+        track.interlaced = true;
+        track.field_order = header;
+        let mut muxer =
+            MkvMuxer::new(SharedWriter(shared.clone()), &[track], None, 0.0, &[]).unwrap();
+        for (i, scan) in scans.into_iter().enumerate() {
+            let pts = i as i64 * 40_000_000;
+            muxer
+                .write_frame_at(
+                    0,
+                    pts,
+                    i == 0,
+                    &[1, 2, i as u8],
+                    None,
+                    None,
+                    None,
+                    Some(scan),
+                )
+                .unwrap();
+        }
+        muxer.finish().unwrap();
+        let data = shared.lock().unwrap().clone().into_inner();
+        let at = data
+            .windows(2)
+            .position(|w| w == [ebml::FIELD_ORDER as u8, 0x81])
+            .expect("FieldOrder element present");
+        assert_eq!(u64::from(data[at + 2]), u64::from(want));
+    }
+}
+
+// The DefaultDuration written for an MPEG-2 track declaring `declared` ns, after `pictures`.
+fn mpeg2_default_duration_after(declared: u64, pictures: &[(i64, bool)]) -> u64 {
+    let shared = Arc::new(Mutex::new(Cursor::new(Vec::new())));
+    let mut track = make_video_track();
+    track.codec_id = ebml::CODEC_MPEG2;
+    track.codec_private = None;
+    track.default_duration_ns = declared;
+    let mut muxer = MkvMuxer::new(SharedWriter(shared.clone()), &[track], None, 0.0, &[]).unwrap();
+    for &(pts, keyframe) in pictures {
+        muxer
+            .write_frame(0, pts, keyframe, &[0x01, 0x02], None, None)
+            .unwrap();
+    }
+    muxer.finish().unwrap();
+    let data = shared.lock().unwrap().clone().into_inner();
+    let body = track_entry_child_body(&data, ebml::DEFAULT_DURATION).unwrap();
+    body.iter().fold(0u64, |a, &b| (a << 8) | u64::from(b))
+}
+
+#[test]
+fn a_whole_frame_rate_is_not_rewritten_to_its_ntsc_partner() {
+    for (declared, even, odd, want) in [
+        (41_666_666u64, 41_666_667i64, 41_666_667i64, 41_666_666u64),
+        (33_333_333, 33_333_333, 33_333_333, 33_333_333),
+        (16_666_666, 16_666_667, 16_666_667, 16_666_666),
+        (33_333_333, 50_000_000, 33_333_333, 41_666_666),
+    ] {
+        let mut pts = 0i64;
+        let pictures: Vec<(i64, bool)> = (0..240u32)
+            .map(|i| {
+                let at = pts;
+                pts += if i % 2 == 0 { even } else { odd };
+                (at, i % 12 == 0)
+            })
+            .collect();
+        let got = mpeg2_default_duration_after(declared, &pictures);
+        assert_eq!(got, want, "declared {declared}, steps {even}/{odd}");
+    }
+}
+
+#[test]
+fn an_extreme_first_pts_does_not_overflow_the_measured_rate() {
+    let mut pictures = vec![(i64::MIN, true)];
+    pictures.extend((1..120i64).map(|i| (i * 33_366_667, false)));
+    assert_eq!(
+        mpeg2_default_duration_after(33_366_666, &pictures),
+        33_366_666
+    );
+}
+
+#[test]
+fn a_flood_of_tiny_frames_does_not_grow_the_vfw_hold() {
+    let tracks = [vc1_track(), make_audio_track()];
+    let mut muxer = MkvMuxer::new(Cursor::new(Vec::new()), &tracks, None, 0.0, &[]).unwrap();
+    muxer
+        .write_frame(0, 0, true, &vc1_pic(VC1_I), None, None)
+        .unwrap();
+    for _ in 0..70_000 {
+        muxer.write_frame(1, 0, false, &[0], None, None).unwrap();
+    }
+    assert!(muxer.dts_hold.len() <= 65_536, "{}", muxer.dts_hold.len());
+}
+
+// Three DCSQs whose offsets point back and forth over 4 MiB of no-op commands.
+#[test]
+fn vobsub_chain_walk_is_linear_in_the_unit_size() {
+    let mut spu = vec![0u8; 4 << 20];
+    spu[3] = 4;
+    spu[7] = 8;
+    spu[11] = 4;
+    *spu.last_mut().unwrap() = 0xFF;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(vobsub_display_ns(&spu)));
+    let got = rx.recv_timeout(std::time::Duration::from_secs(5));
+    assert_eq!(got, Ok(None));
 }
