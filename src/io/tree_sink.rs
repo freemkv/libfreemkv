@@ -195,15 +195,20 @@ impl TreeSink {
         Ok(rel)
     }
 
+    // `rel` as `seen` holds it: folded where the volume folds case.
+    fn seen_key(&self, rel: &Path) -> String {
+        let name = rel.to_string_lossy();
+        match self.case_insensitive {
+            true => name.to_lowercase(),
+            false => name.into_owned(),
+        }
+    }
+
     // Collision: two distinct disc paths → one host FILE. Case-insensitive folds
     // `Movie`/`movie`; case-sensitive collides only on EXACT match (else names coexist).
     // `.partial` shares the final-name namespace, so `X`/`X.partial` collide.
     fn register(&mut self, key: &Path, disc_path: &str) -> Result<()> {
-        let folded = if self.case_insensitive {
-            key.to_string_lossy().to_lowercase()
-        } else {
-            key.to_string_lossy().into_owned()
-        };
+        let folded = self.seen_key(key);
         if let Some(first) = self.seen.insert(folded, disc_path.to_string()) {
             tracing::warn!(target: "freemkv::io", %first, second = %disc_path, "two disc paths map to one host name");
             return Err(Error::DirNameCollision {
@@ -293,12 +298,10 @@ impl TreeSink {
         let spare = spare_partial(final_path);
         // A disc may hold a file of that very name: never empty it.
         let rel = spare.strip_prefix(&self.dest).unwrap_or(&spare);
-        let mut key = rel.to_string_lossy().into_owned();
-        if self.case_insensitive {
-            key = key.to_lowercase();
-        }
-        if self.seen.contains_key(&key) {
-            return Err(Error::DirNameCollision { host: key });
+        if self.seen.contains_key(&self.seen_key(rel)) {
+            return Err(Error::DirNameCollision {
+                host: rel.to_string_lossy().into_owned(),
+            });
         }
         std::fs::File::create(&spare).map_err(write_failed)?;
         // Some volumes give every file one id: one the new file shares says nothing.
