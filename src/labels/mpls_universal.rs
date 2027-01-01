@@ -308,16 +308,27 @@ fn add_stream_labels(
 // disc::bluray's stream list.
 fn label_type_for(entry: &crate::mpls::StreamEntry) -> Option<StreamLabelType> {
     use crate::consts::coding_type as c;
+    use crate::mpls as m;
     if entry.coding_type == 0 || entry.pid == 0 {
         return None;
     }
     match entry.stream_type {
-        2 | 5 if entry.coding_type == c::IG => None,
-        2 | 5 if entry.coding_type == c::PG => Some(StreamLabelType::Subtitle),
-        2 | 5 => Some(StreamLabelType::Audio),
+        m::STREAM_CATEGORY_AUDIO | m::STREAM_CATEGORY_SECONDARY_AUDIO
+            if entry.coding_type == c::IG =>
+        {
+            None
+        }
+        m::STREAM_CATEGORY_AUDIO | m::STREAM_CATEGORY_SECONDARY_AUDIO
+            if entry.coding_type == c::PG =>
+        {
+            Some(StreamLabelType::Subtitle)
+        }
+        m::STREAM_CATEGORY_AUDIO | m::STREAM_CATEGORY_SECONDARY_AUDIO => {
+            Some(StreamLabelType::Audio)
+        }
         // PiP PG is the secondary-video overlay, not a stream of the title.
-        3 if entry.secondary => None,
-        3 => Some(StreamLabelType::Subtitle),
+        m::STREAM_CATEGORY_PG_SUBTITLE if entry.secondary => None,
+        m::STREAM_CATEGORY_PG_SUBTITLE => Some(StreamLabelType::Subtitle),
         _ => None,
     }
 }

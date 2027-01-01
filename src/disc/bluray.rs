@@ -483,7 +483,9 @@ impl Disc {
                 }
                 let codec = Codec::from_coding_type(s.coding_type);
                 match s.stream_type {
-                    1 | 6 | 7 => Some(Stream::Video(VideoStream {
+                    mpls::STREAM_CATEGORY_VIDEO
+                    | mpls::STREAM_CATEGORY_SECONDARY_VIDEO
+                    | mpls::STREAM_CATEGORY_DV_EL => Some(Stream::Video(VideoStream {
                         pid: s.pid,
                         codec,
                         resolution: Resolution::from_video_format(s.video_format),
@@ -513,7 +515,7 @@ impl Disc {
                         // measured VUI CICP over this MPLS nibble guess once surfaced.
                         measured_cicp: None,
                     })),
-                    2 | 5 => {
+                    mpls::STREAM_CATEGORY_AUDIO | mpls::STREAM_CATEGORY_SECONDARY_AUDIO => {
                         // Guard: misaligned PG (0x90) is a subtitle; misaligned IG (0x91) is skipped.
                         if s.coding_type == crate::consts::coding_type::IG {
                             None
@@ -533,15 +535,15 @@ impl Disc {
                                 channels: playlist_channels(s.audio_format, codec),
                                 language: s.language.as_str().into(),
                                 sample_rate: SampleRate::from_audio_rate(s.audio_rate),
-                                secondary: s.stream_type == 5,
+                                secondary: s.stream_type == mpls::STREAM_CATEGORY_SECONDARY_AUDIO,
                                 purpose: crate::disc::LabelPurpose::Normal,
                                 label: Default::default(),
                             }))
                         }
                     }
                     // PiP PG belongs to the secondary-video overlay, not the feature.
-                    3 if s.secondary => None,
-                    3 => Some(Stream::Subtitle(SubtitleStream {
+                    mpls::STREAM_CATEGORY_PG_SUBTITLE if s.secondary => None,
+                    mpls::STREAM_CATEGORY_PG_SUBTITLE => Some(Stream::Subtitle(SubtitleStream {
                         pid: s.pid,
                         codec,
                         language: s.language.as_str().into(),
