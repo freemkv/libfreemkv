@@ -3541,6 +3541,21 @@ fn is_own_app(app: &str) -> bool {
     app.trim() == "freemkv" || parse_freemkv_version(app).is_some()
 }
 
+// The avcC of a 3D track without the `mvcC` block behind it: the dependent view is not read.
+fn base_view_private(mut cp: Vec<u8>) -> Vec<u8> {
+    let at = memchr::memmem::find_iter(&cp, b"mvcC").find_map(|m| {
+        let at = m.checked_sub(4).filter(|&at| at >= 7)?;
+        let size = cp[at..m]
+            .iter()
+            .fold(0usize, |n, &b| (n << 8) | usize::from(b));
+        (size == cp.len() - m).then_some(at)
+    });
+    if let Some(at) = at {
+        cp.truncate(at);
+    }
+    cp
+}
+
 // Decode one TrackEntry body. `inflate_left` is what the file's tracks may still inflate.
 fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Result<ParsedTrack> {
     let (mut ttype, mut tnum) = (0u64, 0u16);
@@ -3705,6 +3720,11 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
     // The PCM arms bind layout state, so the ladder is chained `if`s; the CodecIDs
     // stay the `ebml::CODEC_*` consts shared with the muxer. Keep each ID in one arm.
     let cid = codec_id.as_str();
+    let codec_priv = if cid == ebml::CODEC_H264 {
+        codec_priv.map(base_view_private)
+    } else {
+        codec_priv
+    };
     let (mut pcm, mut infer) = (None, None);
     let is_pcm = cid == ebml::CODEC_PCM_BE || cid == ebml::CODEC_PCM_LE;
     // An absent rate is 8000 Hz. Only PCM depends on it: other codecs state theirs in the
