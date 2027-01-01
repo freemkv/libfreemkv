@@ -127,8 +127,10 @@ pub struct TsMuxer<W: Write> {
     /// Per-track: a video frame has arrived past the pre-keyframe drop guard, which runs
     /// before the start-up hold (design §2.3 tick-domain rule 1).
     arrival_armed: Vec<bool>,
-    /// Per-track: the guard dropped at least one frame.
-    unkeyed: Vec<bool>,
+    /// Per-track: frames the guard dropped.
+    unkeyed: Vec<u64>,
+    /// Pictures left out because the keyframe they follow was.
+    behind_cut: u64,
     /// Per video track: the online DTS deriver, built at its first frame.
     dts: Vec<Option<DtsDeriver>>,
     /// Per track: `Some(base)` for an MVC dependent view, whose deriver follows the base
@@ -179,7 +181,8 @@ impl<W: Write> TsMuxer<W> {
             wrote: vec![false; n],
             annex_b: Vec::new(),
             arrival_armed: vec![false; n],
-            unkeyed: vec![false; n],
+            unkeyed: vec![0; n],
+            behind_cut: 0,
             dts: (0..n).map(|_| None).collect(),
             mvc_base: vec![None; n],
             hold: VecDeque::new(),
@@ -453,11 +456,30 @@ impl<W: Write> TsMuxer<W> {
         }
         let is_video = is_video_pid(self.pids[track]);
 
+        // A keyframe with no whole NAL is left out, so it arms nothing: what follows waits
+        // for the next one. Decided here, ahead of the deriver and the hold.
+        if is_video
+            && keyframe
+            && !self.arrival_armed[track]
+            && self.mvc_base[track].is_none()
+            && self.is_nal_video(track)
+        {
+            let n = nal_length_size(
+                self.video_codec[track],
+                self.codec_privates[track].as_deref(),
+            );
+            if cut_tail(&data, n) > 0 && !has_nal(&data, n) {
+                self.cut[track] += 1;
+                return Ok(());
+            }
+        }
+
         // Arrival rules (design §2.3 rule 1) run before the hold, so a replay decides alike.
         // Non-key video before any keyframe is dropped (no parameter sets). A dependent
         // view never has a keyframe; its base view's anchors it.
         if is_video && !keyframe && !self.arrival_armed[track] && self.mvc_base[track].is_none() {
-            self.unkeyed[track] = true;
+            self.unkeyed[track] += 1;
+            self.behind_cut += u64::from(self.cut[track] > 0);
             return Ok(());
         }
         if is_video {
@@ -817,7 +839,7 @@ impl<W: Write> TsMuxer<W> {
 
     // Damaged video access units over all tracks.
     pub(crate) fn cut_frames(&self) -> u64 {
-        self.cut.iter().sum()
+        self.cut.iter().sum::<u64>() + self.behind_cut
     }
 
     // Whether output track `out` lost units to damage and had none written.
@@ -827,7 +849,7 @@ impl<W: Write> TsMuxer<W> {
 
     // Whether output track `out` had frames and never reached a keyframe.
     pub(crate) fn never_armed(&self, out: usize) -> bool {
-        self.unkeyed[out] && !self.arrival_armed[out]
+        self.unkeyed[out] > 0 && !self.arrival_armed[out]
     }
 
     /// DTS anomalies counted so far, summed over the video tracks (design §2.3).
