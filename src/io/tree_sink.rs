@@ -148,17 +148,30 @@ impl TreeSink {
         Ok(())
     }
 
-    /// Refuse up front when `files` (host path, bytes) will not fit (best-effort: only where
-    /// the platform reports free space).
+    /// Refuse up front when `files` (host path, bytes), written in this order, will not fit
+    /// (best-effort: only where the platform reports free space). What a forced run gives back
+    /// counts: a leftover `.partial` before its file is written, an old file once replaced.
     pub(crate) fn reserve(&self, files: &[(&Path, u64)]) -> Result<()> {
         let required = files.iter().fold(0u64, |sum, f| sum.saturating_add(f.1));
-        match (self.free_space)(&self.dest) {
-            Some(available) if available < required => Err(Error::DirInsufficientSpace {
-                required,
-                available,
-            }),
-            _ => Ok(()),
+        let Some(available) = (self.free_space)(&self.dest) else {
+            return Ok(());
+        };
+        if required <= available {
+            return Ok(());
         }
+        let mut free = available;
+        for &(rel, size) in files {
+            let path = self.dest.join(rel);
+            free = free.saturating_add(held_bytes(&with_partial_suffix(&path)));
+            if free < size {
+                return Err(Error::DirInsufficientSpace {
+                    required,
+                    available,
+                });
+            }
+            free = (free - size).saturating_add(held_bytes(&path));
+        }
+        Ok(())
     }
 
     /// Create the host directories `dirs` (relative), parents first.
@@ -302,6 +315,22 @@ impl TreeFile {
         }
         Ok(())
     }
+}
+
+// What removing the regular file at `path` gives back. A `.partial` can hold more blocks than
+// its length says (a reservation), a network folder may not count blocks at all.
+fn held_bytes(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if !meta.is_file() {
+        return 0;
+    }
+    #[cfg(unix)]
+    let on_disk: u64 = std::os::unix::fs::MetadataExt::blocks(&meta).saturating_mul(512);
+    #[cfg(not(unix))]
+    let on_disk: u64 = 0;
+    meta.len().max(on_disk)
 }
 
 // A failed write to the tree: a typed error (a stalled flush) stays itself.
