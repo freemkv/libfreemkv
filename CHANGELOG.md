@@ -829,6 +829,20 @@
 - MP4: a text subtitle that is left out is no longer called a bitmap subtitle.
 - MPG: a sound or video track that the clip marks left empty is reported.
 - MKV and M2TS: a title with no track the format can hold no longer empties the file already there.
+- AACS discs read over a host certificate: a Stop, a lost drive or a drive reset during a resumed read is reported, no longer hidden behind possibly garbled sectors.
+- DVD images: when most of the sample cannot be read, the whole image is no longer refused for a missing key; each title is tried on its own.
+- DVD: the log says when a title without a key is damaged rather than empty.
+- DVD copies with a damaged file list: scrambled packs that no key opens are counted as lost in more cases.
+- HD DVD: a damaged key file, MKB or certificate is read from the disc's `_BAK` folder.
+- HD DVD: the log says when a key file is lost and another playlist's is used in its place.
+- HD DVD: a damaged encrypted disc is no longer taken for a decrypted one when the feature's first windows are unreadable or its file has a hole.
+- Blu-ray: a unit key file that lost the part with its keys is reported as damaged (E7031). Keys proven on the content still open the disc.
+- Blu-ray: the main feature is no longer guessed from menu code when the disc's own manifest may be lost, or a damaged playlist may be longer than the one that would be picked.
+- Blu-ray: a menu manifest that names the feature but lists no languages is now used to pick the main title.
+- Criterion discs: track labels are no longer given with high confidence when a damaged folder may hide their number map.
+- The log says when a menu class that may hold the track labels could not be read.
+- A crafted menu jar read in place can no longer use hundreds of MB of memory.
+- A drive that dies at the start of a scan ends it at once, not after a timeout for every file.
 
 ## [1.8.15] — 2026-12-30
 
