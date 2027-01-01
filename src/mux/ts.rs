@@ -800,7 +800,7 @@ fn parse_pes_header(data: &[u8]) -> (Option<i64>, Option<i64>, usize) {
 
 /// Parse a 5-byte PTS/DTS timestamp (33 bits in 90kHz).
 /// Validates marker bits per MPEG-2 spec. Returns None on invalid encoding.
-fn parse_timestamp(data: &[u8]) -> Option<i64> {
+pub(super) fn parse_timestamp(data: &[u8]) -> Option<i64> {
     if data.len() < 5 {
         return None;
     }

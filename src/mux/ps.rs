@@ -189,7 +189,7 @@ impl VobuNav {
         let ends = extents
             .iter()
             .map(|e| {
-                end += e.sector_count as u64 * 2048;
+                end += e.sector_count as u64 * crate::consts::SECTOR_BYTES_U64;
                 end
             })
             .collect();
@@ -991,19 +991,7 @@ fn finish_packet(
 // 2-17.
 fn parse_pts(buf: &[u8]) -> Option<u64> {
     debug_assert!(buf.len() >= 5);
-    // Validate the three marker bits (bit 0 of bytes 0, 2, 4) per MPEG-2
-    // Systems Table 2-17. A timestamp with a cleared marker is malformed —
-    // matching ts.rs::parse_timestamp, reject it rather than decode garbage.
-    if (buf[0] & 0x01) == 0 || (buf[2] & 0x01) == 0 || (buf[4] & 0x01) == 0 {
-        return None;
-    }
-    let b0 = buf[0] as u64;
-    let b1 = buf[1] as u64;
-    let b2 = buf[2] as u64;
-    let b3 = buf[3] as u64;
-    let b4 = buf[4] as u64;
-
-    Some(((b0 >> 1) & 0x07) << 30 | b1 << 22 | (b2 >> 1) << 15 | b3 << 7 | b4 >> 1)
+    super::ts::parse_timestamp(buf).map(|t| t as u64)
 }
 
 #[cfg(test)]
