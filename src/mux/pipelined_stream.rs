@@ -404,9 +404,9 @@ impl PipelinedPesStream {
             // do not predict from the ones before it.
             let join = (0xE0..=0xEF).contains(&ps.stream_id)
                 && self.vobu_nav.as_mut().is_some_and(|n| n.take_join());
-            // Reassemble PS fragments into AU-complete PES (passthrough for self-framing
-            // MPEG-2/audio) so the parser sees the same shape a TS delivers; AU-start PTS/
-            // source survive, no assembler → passthrough. The only PS gap flag is a DVD join.
+            // Reassemble PS fragments into AU-complete PES (MPEG-2/audio pass through) so the parser
+            // sees what a TS delivers; AU-start PTS/source survive, no assembler → passthrough.
+            // A PS gap flag is a DVD join or the assembler's size cap.
             let pkts: Vec<PesPacket> = match self.au_asm.get_mut(track) {
                 Some(asm) => asm
                     .push_owned(ps.data, pts_i64, dts_i64, src, join)

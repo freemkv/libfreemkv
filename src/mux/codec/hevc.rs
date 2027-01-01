@@ -709,8 +709,7 @@ impl CodecParser for HevcParser {
             source: pes.source,
             pts_ns,
             keyframe,
-            // One access unit per PES (BD-TS aligns AUs to PES), so the gap
-            // signal maps straight onto this frame.
+            // This PES's gap flag, or that of an earlier one that gave no frame.
             discontinuity: std::mem::take(&mut self.gap),
             data: frame_data,
             duration_ns: None,
