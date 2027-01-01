@@ -36,7 +36,7 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
     let labels = labels_from_feature(feature);
 
     if labels.is_empty() {
-        return None;
+        return super::hint_alone(udf, element_hint(feature));
     }
 
     // High confidence: this format is fully structured and we extract

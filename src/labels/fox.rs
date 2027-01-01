@@ -53,7 +53,7 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
     let feature = select_feature_playlist(&text)?;
     let labels = labels_from_feature(feature);
     if labels.is_empty() {
-        return None;
+        return super::hint_alone(udf, element_hint(feature));
     }
 
     // High confidence: every field read here has its meaning fixed by real discs. A stream's `dial`

@@ -1225,7 +1225,12 @@ fn extract(
         let Some(result) = run_parser(*parse, reader, udf) else {
             continue;
         };
-        if result.labels.is_empty() {
+        if result.labels.is_empty()
+            && result
+                .feature_playlist
+                .as_ref()
+                .is_none_or(|h| h.is_empty())
+        {
             continue;
         }
         candidates.push((name, result));
@@ -1250,7 +1255,7 @@ fn extract(
             } else {
                 tracing::info!(?detected, "label parsers detected but produced no labels");
             }
-            return (Vec::new(), None);
+            return (Vec::new(), best_hint(&candidates));
         }
     };
 
@@ -1264,15 +1269,34 @@ fn extract(
     }
 
     // The feature hint is separate evidence: a parser that lost on labels may still name it.
-    let hint = feature_playlist.filter(|h| !h.is_empty()).or_else(|| {
-        candidates
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, r))| r.feature_playlist.as_ref().is_some_and(|h| !h.is_empty()))
-            .max_by_key(|(i, (_, r))| (r.confidence, std::cmp::Reverse(*i)))
-            .and_then(|(_, (_, r))| r.feature_playlist.clone())
-    });
+    let hint = feature_playlist
+        .filter(|h| !h.is_empty())
+        .or_else(|| best_hint(&candidates));
     (labels, hint)
+}
+
+// The hint of the most confident candidate that has one, the first on a tie.
+fn best_hint(candidates: &[(&'static str, ParseResult)]) -> Option<FeaturePlaylistHint> {
+    candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, r))| r.feature_playlist.as_ref().is_some_and(|h| !h.is_empty()))
+        .max_by_key(|(i, (_, r))| (r.confidence, std::cmp::Reverse(*i)))
+        .and_then(|(_, (_, r))| r.feature_playlist.clone())
+}
+
+// A result that only names the feature. `None` when its playlist is not on the disc: the hint
+// would keep the menu walk from finding the right one.
+fn hint_alone(udf: &UdfFs, hint: Option<FeaturePlaylistHint>) -> Option<ParseResult> {
+    let hint = hint?;
+    let file = hint.filename.as_deref()?;
+    udf.find_dir("/BDMV/PLAYLIST")?
+        .entries
+        .iter()
+        .find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(file))?;
+    let mut result = ParseResult::high(Vec::new());
+    result.feature_playlist = Some(hint);
+    Some(result)
 }
 
 /// Whether a chosen parser's labels get the MPLS floor merged in: every
