@@ -274,27 +274,9 @@ impl DiscSession {
     /// Full structure scan. Forwards the session's [`KeySpec`] credentials /
     /// key-sources into `opts` (without clobbering anything the caller already
     /// set), runs [`Disc::scan`], stores the result, and returns a borrow. A failed
-    /// scan leaves the session's key sources in place for a retry.
+    /// scan leaves the session's key sources in place for a retry, and no [`Disc`].
     pub fn scan(&mut self, opts: ScanOptions) -> Result<&Disc> {
-        let took = opts.key_sources.is_empty() && !self.spec.key_sources.is_empty();
-        let mut opts = forward_key_material(&mut self.spec, opts);
-        // `stage_drive_as_reader` is PUBLIC and moves the drive out, so this slot can
-        // legitimately be empty here. "No shipped consumer calls it in that order" is
-        // not "cannot happen" — the public surface permits it, so it must be an error.
-        let scanned = match self.drive.as_mut() {
-            Some(drive) => Disc::scan(drive, &opts),
-            None => Err(Error::DeviceNotReady {
-                path: self.device.clone(),
-            }),
-        };
-        let disc = match scanned {
-            Ok(d) => d,
-            Err(e) => {
-                restore_key_sources(&mut self.spec, &mut opts, took);
-                return Err(e);
-            }
-        };
-        Ok(&*self.disc.insert(disc))
+        self.scan_checked(opts, None)
     }
 
     /// [`Self::scan`] under the session's op token (stop design §2.2, §6 ST-L3): the
@@ -302,28 +284,38 @@ impl DiscSession {
     /// wins), and a Stop after the scan's last CDB still ends it `Halted`, storing no
     /// [`Disc`].
     pub fn scan_with(&mut self, opts: ScanOptions) -> Result<&Disc> {
+        // `Disc::scan` applies the alias rule and checks the drive's token last (LS6).
+        let last = self.halt.clone();
+        self.scan_checked(opts, last)
+    }
+
+    // `scan`, then a last check of `last`: a Stop after the final CDB stores no `Disc`.
+    fn scan_checked(&mut self, opts: ScanOptions, last: Option<Halt>) -> Result<&Disc> {
         let took = opts.key_sources.is_empty() && !self.spec.key_sources.is_empty();
         let mut opts = forward_key_material(&mut self.spec, opts);
-        // `Disc::scan` applies the alias rule and checks the drive's token last (LS6).
-        let scanned = match self.drive.as_mut() {
-            Some(drive) => Disc::scan(drive, &opts),
+        let staged = self.staged;
+        // `stage_drive_as_reader` and `into_drive` are public: no usable drive is an error.
+        let scanned = match self.drive.as_mut().filter(|_| !staged) {
+            Some(drive) => {
+                // Whatever is in the drive now, it is not proven to be the disc scanned before.
+                self.disc = None;
+                Disc::scan(drive, &opts)
+            }
             None => Err(Error::DeviceNotReady {
                 path: self.device.clone(),
             }),
         };
-        // The session's own final check: a Stop on the op token stores no `Disc`.
-        let scanned = scanned.and_then(|d| match &self.halt {
+        let scanned = scanned.and_then(|d| match &last {
             Some(h) => h.check().map(|()| d),
             None => Ok(d),
         });
-        let disc = match scanned {
-            Ok(d) => d,
+        match scanned {
+            Ok(d) => Ok(&*self.disc.insert(d)),
             Err(e) => {
                 restore_key_sources(&mut self.spec, &mut opts, took);
-                return Err(e);
+                Err(e)
             }
-        };
-        Ok(&*self.disc.insert(disc))
+        }
     }
 
     /// End the session on the handle it holds (stop design §2.5), never re-opening the

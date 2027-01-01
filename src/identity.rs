@@ -131,16 +131,10 @@ impl DriveId {
             String::new()
         };
 
-        Ok(DriveId {
-            vendor_id: ascii_field(&inquiry, 8, 16),
-            product_id: ascii_field(&inquiry, 16, 32),
-            product_revision: ascii_field(&inquiry, 32, 36),
-            vendor_specific: ascii_field(&inquiry, 36, 43),
-            firmware_date,
-            serial_number,
-            raw_inquiry: inquiry,
-            raw_gc_010c,
-        })
+        let mut id = DriveId::from_inquiry(&inquiry, &firmware_date);
+        id.serial_number = serial_number;
+        id.raw_gc_010c = raw_gc_010c;
+        Ok(id)
     }
 
     /// Build identity from raw INQUIRY bytes and firmware date string.
