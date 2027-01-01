@@ -1132,12 +1132,20 @@ pub(crate) fn read_filesystem_inner(reader: &mut dyn SectorSource) -> Result<Udf
     mount(reader, false, 0)
 }
 
+/// The usual sector of the Anchor Volume Descriptor Pointer (ECMA-167 3/8.4.2.1).
+pub(crate) const ANCHOR_LBA: u32 = 256;
+
+/// Whether `sector` starts with the anchor's descriptor tag (2).
+pub(crate) fn has_anchor_tag(sector: &[u8]) -> bool {
+    sector.starts_with(&[2, 0])
+}
+
 // The Anchor Volume Descriptor Pointer and its sector. ECMA-167 3/8.4.2.1 records it at two or
 // more of 256, N-256 and N (N the last sector): the others are tried when 256 has none.
 fn read_anchor(reader: &mut dyn SectorSource, capacity: u32) -> Result<(u32, [u8; SECTOR_BYTES])> {
     let mut avdp = [0u8; SECTOR_BYTES];
-    let first = match read_sector(reader, 256, &mut avdp) {
-        Ok(()) if avdp[..2] == [2, 0] => return Ok((256, avdp)),
+    let first = match read_sector(reader, ANCHOR_LBA, &mut avdp) {
+        Ok(()) if has_anchor_tag(&avdp) => return Ok((ANCHOR_LBA, avdp)),
         // Read fine, no anchor: not a UDF disc unless a backup says otherwise.
         Ok(()) => Error::UdfNotFilesystem,
         Err(e) if crate::whole_disc::fatal(&e) => return Err(e),
@@ -1146,7 +1154,7 @@ fn read_anchor(reader: &mut dyn SectorSource, capacity: u32) -> Result<(u32, [u8
     let last = capacity.saturating_sub(1);
     for lba in [last.saturating_sub(256), last] {
         // A backup names its own sector; file data at the end of a non-UDF image does not.
-        if lba <= 256 {
+        if lba <= ANCHOR_LBA {
             continue;
         }
         match read_sector(reader, lba, &mut avdp) {
@@ -1154,7 +1162,7 @@ fn read_anchor(reader: &mut dyn SectorSource, capacity: u32) -> Result<(u32, [u8
             Err(e) if crate::whole_disc::fatal(&e) => return Err(e),
             Err(_) => continue,
         }
-        if avdp[..2] == [2, 0] && avdp[12..16] == lba.to_le_bytes() {
+        if has_anchor_tag(&avdp) && avdp[12..16] == lba.to_le_bytes() {
             tracing::warn!(target: "freemkv::udf", lba, code = first.code(), "anchor at sector 256 unusable; using a backup anchor");
             return Ok((lba, avdp));
         }
