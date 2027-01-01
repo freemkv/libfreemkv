@@ -9,7 +9,7 @@
 //! Composition: `Drive` → `DecryptingSectorSource` → caller sees
 //! plaintext; `DecryptKeys::None` discs pass through unconditionally.
 
-use crate::decrypt::{DecryptKeys, HdLead, HdTrust, decrypt_sectors, decrypt_sectors_in_content};
+use crate::decrypt::{DecryptKeys, HdLead, HdTrust, decrypt_sectors};
 use crate::error::{E_CSS_KEY_MISSING, Result};
 use std::sync::Arc;
 
@@ -52,6 +52,8 @@ pub struct DecryptingSectorSource<S: SectorSource> {
     arrival: Option<Box<crate::keys::Arrival>>,
     /// Damaged AACS units blanked so far (see [`blanked_units`](Self::blanked_units)).
     blanked: BlankTally,
+    // LBA of the last read's final unit if damage blanked it: the next read may widen onto it.
+    blank_tail: Option<u32>,
     /// The run that also hears of each blanked unit (`UnitBlanked`, `Stats`).
     ctx: Option<crate::ctx::Ctx>,
     /// Content-detected stage: `Some` until the first read reaches the verdict.
@@ -157,6 +159,14 @@ pub(crate) struct StageOptions {
     pub(crate) ctx: crate::ctx::Ctx,
 }
 
+// What `blank_damage` zeroed in one read: the units to count, and the LBA of the read's
+// final unit if that was one of them.
+#[derive(Default)]
+struct Damage {
+    units: usize,
+    tail: Option<u32>,
+}
+
 // Sectors per CSS crack-scan read (the mpg:// batch).
 const CRACK_BATCH: u16 = 8192;
 
@@ -227,7 +237,7 @@ impl Keying {
 impl<S: SectorSource> DecryptingSectorSource<S> {
     /// Wrap `inner` as the decryption stage `keying` describes. AACS decrypts only through a
     /// key ring's map; an AACS source built from bare [`DecryptKeys`] fails loud on its
-    /// first encrypted unit.
+    /// first read of content, clear units included.
     pub fn new(inner: S, keying: impl Into<Keying>) -> Self {
         let mut s = Self {
             inner,
@@ -237,6 +247,7 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
             key_map: None,
             arrival: None,
             blanked: BlankTally(Arc::default()),
+            blank_tail: None,
             ctx: None,
             detect: None,
             stale_cpi: false,
@@ -405,22 +416,6 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
     pub fn into_inner(self) -> S {
         self.inner
     }
-
-    // Decrypt `buf` of a source with no key map: CSS or clear. `content` gates nothing here
-    // (see `decrypt_sectors_in_content`): CSS goes by its per-sector scramble flag.
-    fn decrypt_buf(
-        buf: &mut [u8],
-        keys: &mut DecryptKeys,
-        lba: u32,
-        content: Option<&[(u32, u32)]>,
-    ) -> Result<usize> {
-        // The `unit_key_idx` arg on `decrypt_sectors[_in_content]` is a legacy
-        // inert param (AACS is map-only; CSS/None ignore it) — pass 0.
-        match content {
-            Some(ranges) => decrypt_sectors_in_content(buf, keys, 0, lba, ranges),
-            None => decrypt_sectors(buf, keys, 0),
-        }
-    }
 }
 
 impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
@@ -493,14 +488,14 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
 
         // Read damage before any key sees the units: a damaged unit is blanked and counted,
         // never a key verdict (E7013 here, E7022 on arrival). "We rip bad discs."
-        self.blank_damage(lba, &mut buf[..n], content_ref);
+        let damage = self.blank_damage(lba, &mut buf[..n], content_ref);
+        let mut proven = 0;
 
         // KU §2.4: units of a piece left unproven are proven now, from the held keys only.
         if let (Some(arrival), DecryptKeys::Aacs { unit_keys, .. }) =
             (self.arrival.as_deref(), &self.keys)
         {
-            let blanked = arrival.process(&mut self.inner, lba, &mut buf[..n], unit_keys)?;
-            self.count_blanked(lba, blanked);
+            proven = arrival.process(&mut self.inner, lba, &mut buf[..n], unit_keys)?;
         }
 
         // Proactive map path (storm-free mux): keys were resolved per unit up front,
@@ -539,6 +534,7 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
             let sectors = (n / crate::consts::SECTOR_BYTES) as u32;
             let known = looked || run.last.is_some();
             self.hd_lead = known.then(|| (lba.saturating_add(sectors), run.last));
+            self.settle_blanked(lba, &damage, proven);
             self.count_blanked(lba, run.blanked);
             return Ok(n);
         }
@@ -554,6 +550,7 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
                     tally: self.tally(),
                 });
             if deferred {
+                self.settle_blanked(lba, &damage, proven);
                 return Ok(n);
             }
             let blanked = crate::decrypt::decrypt_sectors_mapped_in_content(
@@ -563,13 +560,15 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
                 &map,
                 content_ref,
             )?;
+            self.settle_blanked(lba, &damage, proven);
             self.count_blanked(lba, blanked);
             return Ok(n);
         }
 
         // No map installed: CSS self-descramble (by each sector's flag, not the content
         // extents) or clear pass-through. Mapless AACS here is a bug and fails loud.
-        Self::decrypt_buf(&mut buf[..n], &mut self.keys, lba, content_ref)?;
+        decrypt_sectors(&mut buf[..n], &mut self.keys, 0)?;
+        self.settle_blanked(lba, &damage, proven);
         Ok(n)
     }
 
@@ -742,11 +741,11 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
         Ok(())
     }
 
-    // Blank and count the damaged AACS units of a read at `lba` (see
-    // `decrypt::blank_damaged_units`): judged are content units the map keys or arrival covers.
-    fn blank_damage(&mut self, lba: u32, buf: &mut [u8], content: Option<&[(u32, u32)]>) {
+    // Blank the damaged AACS units of a read at `lba` (see `decrypt::blank_damaged_units`):
+    // judged are content units the map keys or arrival covers. Counted by `settle_blanked`.
+    fn blank_damage(&self, lba: u32, buf: &mut [u8], content: Option<&[(u32, u32)]>) -> Damage {
         let DecryptKeys::Aacs { format, .. } = self.keys else {
-            return;
+            return Damage::default();
         };
         let (map, arrival) = (self.key_map.as_deref(), self.arrival.as_deref());
         let covered = |at: u32| {
@@ -757,8 +756,33 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
         let cap = self.inner.capacity_sectors();
         let end = lba as u64 + buf.len().div_ceil(crate::consts::SECTOR_BYTES) as u64;
         let at_end = cap != 0 && end >= cap as u64;
+        let ul = crate::aacs::content::ALIGNED_UNIT_LEN;
+        // Whether the first and the last whole unit hold data.
+        let live = |b: &[u8]| {
+            let units = b.chunks_exact(ul);
+            let last = units.clone().last().filter(|_| b.len() % ul == 0);
+            let data = |u: Option<&[u8]>| u.is_some_and(|u| u.iter().any(|&x| x != 0));
+            (data(units.clone().next()), data(last))
+        };
+        let before = live(&buf[..]);
         let n = crate::decrypt::blank_damaged_units(buf, lba, format, &covered, at_end);
-        self.count_blanked(lba, n);
+        let after = live(&buf[..]);
+        let (first, last) = (before.0 && !after.0, before.1 && !after.1);
+        // The read before ended with this very unit and counted it.
+        let seen = usize::from(first && self.blank_tail == Some(lba));
+        let unit = crate::aacs::content::ALIGNED_UNIT_SECTORS;
+        let sectors = (buf.len() / crate::consts::SECTOR_BYTES) as u32;
+        Damage {
+            units: n - seen,
+            tail: last.then(|| lba.saturating_add(sectors - unit)),
+        }
+    }
+
+    // The read succeeded: count what it blanked before the keyed decrypt, and `proven`.
+    fn settle_blanked(&mut self, lba: u32, damage: &Damage, proven: usize) {
+        self.blank_tail = damage.tail;
+        self.count_blanked(lba, damage.units);
+        self.count_blanked(lba, proven);
     }
 
     /// What the last NV_PCK before a read at `lba`, in file order, says: carried from the read it
