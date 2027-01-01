@@ -118,6 +118,18 @@
 - Mapfiles for `/dev/null` runs are separate for each disc and never use a reserved Windows name.
 - Crafted images can no longer exhaust memory or stall a scan through shared File Entries or descriptor chains. A sector read that returns less than asked is a read error, not zeros.
 - Errors about folder files name the real file, and folder names are escaped in the log.
+- **HD DVD: interlaced VC-1 video plays in the right order.** Its B-pictures were timestamped in decode order, which made motion judder. Pictures of the BI type are placed correctly too.
+- HD DVD: H.264 video that uses reference B-pictures is timestamped in display order.
+- HD DVD: a loss or clock jump near the start of a title no longer sets the wrong frame spacing for the whole title.
+- DVD: at a jump between two parts of a title, the pictures that need the skipped part are left out instead of shown broken.
+- MPEG-2: a frame rate change, a timestamp wrap, a very large group of pictures or a stream without GOP headers no longer drops or misplaces good pictures.
+- Pictures that follow a damaged spot inside an MPEG-2 picture are dropped up to the next keyframe and counted, not written as good.
+- Pictures lost because damage took the picture they depend on are logged.
+- After a clip with a high frame rate, a slower clip no longer loses pictures at each keyframe.
+- H.264, HEVC and VC-1: a frame without a timestamp no longer jumps to time 0 and shifts the rest of the title. A damaged first header is replaced by the first good one.
+- A stream with a huge header can no longer make the output thousands of times larger than the input.
+- PGS subtitles: a set cut off by a gap is never written, and a set over the size limit is logged and no longer closed over the missing part.
+- Video index (`fvi://`): each picture of a program stream or MPEG-2 file names the right source position.
 
 ## [1.8.15] — 2026-12-30
 
