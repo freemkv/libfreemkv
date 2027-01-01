@@ -2106,3 +2106,78 @@ fn video_frames_ahead_of_the_keyframe_are_logged() {
         .collect();
     assert_eq!(dropped, [Some("1")]);
 }
+
+// The video PES written and the units counted for H.264 frames `(keyframe, data)`.
+fn h264_frames(frames: &[(bool, &Vec<u8>)]) -> (Vec<Vec<u8>>, u64) {
+    let sps = es::sps_with_reorder(0);
+    let mut sink = Vec::new();
+    let cut = {
+        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
+        mux.set_video_codec(0, Codec::H264).unwrap();
+        mux.set_codec_private(0, es::avcc(&sps.nal())).unwrap();
+        for (i, &(key, data)) in frames.iter().enumerate() {
+            mux.write_frame(0, i as i64 * 40_000_000, key, data)
+                .unwrap();
+        }
+        mux.finish().unwrap();
+        mux.cut_frames()
+    };
+    (pes_payloads(&parse_bd_ts(&sink), VIDEO_PID), cut)
+}
+
+#[test]
+fn pictures_behind_a_later_lost_keyframe_are_left_out() {
+    let p = es::length_prefixed(&[vec![0x41, 0x9A, 0x11]]);
+    let idr = es::length_prefixed(&[vec![0x65, 0x88, 0x80]]);
+    for bad in [vec![0; 64], vec![0, 0, 0, 9, 0x65, 0x88]] {
+        let (out, cut) = h264_frames(&[
+            (true, &idr),
+            (false, &p),
+            (true, &bad),
+            (false, &p),
+            (false, &p),
+            (true, &idr),
+            (false, &p),
+        ]);
+        assert_eq!((out.len(), cut), (4, 3), "{bad:?}");
+    }
+}
+
+#[test]
+fn a_zero_filled_first_keyframe_does_not_arm_the_track() {
+    let p = es::length_prefixed(&[vec![0x41, 0x9A, 0x11]]);
+    let idr = es::length_prefixed(&[vec![0x65, 0x88, 0x80]]);
+    let (out, cut) = h264_frames(&[(true, &vec![0; 64]), (false, &p), (true, &idr), (false, &p)]);
+    assert_eq!((out.len(), cut), (2, 2));
+    assert!(out[0].windows(5).any(|w| w == [0, 0, 0, 1, 0x67]));
+}
+
+// A keyframe that is no IDR takes no leading picture that predicts from a lost GOP.
+#[test]
+fn leading_pictures_behind_a_lost_keyframe_are_left_out() {
+    let p = es::length_prefixed(&[vec![0x41, 0x9A, 0x11]]);
+    let idr = es::length_prefixed(&[vec![0x65, 0x88, 0x80]]);
+    let zeros = vec![0; 64];
+    let run = |key: &[u8]| {
+        let sps = es::sps_with_reorder(0);
+        let mut sink = Vec::new();
+        let cut = {
+            let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
+            mux.set_video_codec(0, Codec::H264).unwrap();
+            mux.set_codec_private(0, es::avcc(&sps.nal())).unwrap();
+            for (ms, key, data) in [
+                (0, true, &zeros[..]),
+                (1000, true, key),
+                (960, false, &p[..]),
+                (1040, false, &p[..]),
+            ] {
+                mux.write_frame(0, ms * 1_000_000, key, data).unwrap();
+            }
+            mux.finish().unwrap();
+            mux.cut_frames()
+        };
+        (pes_payloads(&parse_bd_ts(&sink), VIDEO_PID).len(), cut)
+    };
+    assert_eq!(run(&p), (2, 2));
+    assert_eq!(run(&idr), (3, 1));
+}

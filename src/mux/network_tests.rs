@@ -318,11 +318,21 @@ fn finish_incomplete_resets_the_connection_at_once() {
         Mode::Write { writer, .. } => socket2::SockRef::from(writer.get_ref()).linger().unwrap(),
         Mode::Read { .. } => unreachable!(),
     };
-    assert_eq!(linger(&writer), None);
+    let armed = Some(std::time::Duration::ZERO);
+    assert_eq!(linger(&writer), armed);
     writer.finish_incomplete().unwrap();
-    assert_eq!(linger(&writer), Some(std::time::Duration::ZERO));
+    assert_eq!(linger(&writer), armed);
     drop(writer);
     let _ = handle.join().unwrap();
+
+    // The clean end takes the reset back. The peer stays open, so the option can be read.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut writer = NetworkStream::connect_unvetted(&listener.local_addr().unwrap().to_string())
+        .unwrap()
+        .meta(&sample_title());
+    let (_peer, _) = listener.accept().unwrap();
+    writer.finish().unwrap();
+    assert_eq!(linger(&writer), None);
 }
 
 // A timing set for a stream the title does not have is an error, not an out-of-range
@@ -1093,4 +1103,81 @@ fn a_stop_ends_a_blocked_name_lookup() {
     assert!(took < std::time::Duration::from_secs(3), "{took:?}");
     drop(release);
     canceller.join().unwrap();
+}
+
+// A sender that is killed runs no drop of ours: the socket's close must still be a reset.
+#[test]
+fn a_sender_that_dies_mid_title_is_an_error_at_the_receiver() {
+    use crate::pes::PesSink as _;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (read_tx, read_one) = std::sync::mpsc::channel();
+    let receiver = std::thread::spawn(move || {
+        let mut ns = NetworkStream::accept_from(listener).unwrap();
+        let first = crate::pes::PesSource::read(&mut ns);
+        assert!(matches!(first, Ok(Some(_))), "got {first:?}");
+        read_tx.send(()).unwrap();
+        crate::pes::PesSource::read(&mut ns)
+    });
+    let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
+        .unwrap()
+        .meta(&sample_title());
+    writer
+        .write(&crate::pes::PesFrame {
+            data: vec![0x47; 300 * 1024],
+            ..one_frame()
+        })
+        .unwrap();
+    if let Mode::Write { writer: w, .. } = &mut writer.mode {
+        w.flush().unwrap();
+    }
+    read_one
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the first frame arrived");
+    // Close the socket as a killed process would: swap another one in, so no drop arms it.
+    let spare = TcpListener::bind("127.0.0.1:0").unwrap();
+    let other = Mode::Write {
+        writer: BufWriter::new(TcpStream::connect(spare.local_addr().unwrap()).unwrap()),
+        header_written: true,
+        timings: Vec::new(),
+        padded: false,
+        ended: true,
+    };
+    drop(std::mem::replace(&mut writer.mode, other));
+    let end = receiver.join().unwrap();
+    assert!(end.is_err(), "got {end:?}");
+}
+
+// A finished sender delivers what the kernel still holds.
+#[test]
+fn a_finished_sender_delivers_a_large_tail() {
+    use crate::pes::PesSink as _;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let receiver = std::thread::spawn(move || {
+        let mut ns = NetworkStream::accept_from(listener).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let mut n = 0;
+        loop {
+            match crate::pes::PesSource::read(&mut ns) {
+                Ok(Some(_)) => n += 1,
+                end => return (n, end),
+            }
+        }
+    });
+    let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
+        .unwrap()
+        .meta(&sample_title());
+    let frame = crate::pes::PesFrame {
+        data: vec![0x47; 300 * 1024],
+        ..one_frame()
+    };
+    for _ in 0..64 {
+        writer.write(&frame).unwrap();
+    }
+    writer.finish().unwrap();
+    drop(writer);
+    let (n, end) = receiver.join().unwrap();
+    assert!(matches!(end, Ok(None)), "got {end:?}");
+    assert_eq!(n, 64);
 }

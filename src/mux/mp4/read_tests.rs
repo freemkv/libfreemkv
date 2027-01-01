@@ -1,6 +1,13 @@
 use super::*;
 use crate::pes::PesSink as _;
 
+// A `len`-byte unit holding one whole length-prefixed NAL of `fill` bytes.
+fn nal(len: usize, fill: u8) -> Vec<u8> {
+    let mut unit = ((len - 4) as u32).to_be_bytes().to_vec();
+    unit.resize(len, fill);
+    unit
+}
+
 // `Read + Seek` backed by a small crafted prefix + endless zeros, reporting `len` bytes on
 // `seek(End)` — exercises MAX_ALLOC_BYTES-scale reads without a real multi-GiB source
 // allocation.
@@ -181,7 +188,7 @@ fn a_sample_past_the_end_is_left_out_and_counted() {
             track: 0,
             pts: 0,
             keyframe: true,
-            data: vec![0x11u8; 700],
+            data: nal(700, 0x11),
             duration_ns: None,
             source: None,
             coding: None,
@@ -272,8 +279,8 @@ fn write_then_read_round_trip() {
         0xFF,
     ];
     let d = 41_708_333i64;
-    let vid0 = vec![0x11u8; 700];
-    let vid1 = vec![0x22u8; 350];
+    let vid0 = nal(700, 0x11);
+    let vid1 = nal(350, 0x22);
     // Same-length audio samples with distinct bytes, so a wrong co64 offset shows.
     let mut ac3b = ac3.clone();
     ac3b[8] = 0x5A;
@@ -460,7 +467,7 @@ fn b_frame_presentation_order_survives_the_mp4_round_trip() {
                 track: 0,
                 pts,
                 keyframe: i == 0,
-                data: vec![fill; 64 + i * 8],
+                data: nal(64 + i * 8, fill),
                 duration_ns: None,
                 source: None,
                 coding: None,
@@ -473,7 +480,7 @@ fn b_frame_presentation_order_survives_the_mp4_round_trip() {
     let mut rd = Mp4Reader::from_reader(Cursor::new(buf), "reorder".into()).unwrap();
     let mut got = Vec::new();
     while let Some(f) = rd.read().unwrap() {
-        got.push((f.pts, f.data[0]));
+        got.push((f.pts, f.data[4]));
     }
     assert_eq!(got.len(), 4);
 
@@ -540,7 +547,7 @@ fn declared_track_duration_equals_frame_count_times_frame_duration() {
                 track: 0,
                 pts: i as i64 * FRAME_NS,
                 keyframe: i == 0,
-                data: vec![0x55u8; 128],
+                data: nal(128, 0x55),
                 duration_ns: None,
                 source: None,
                 coding: None,
@@ -649,7 +656,7 @@ fn moov_tree_carries_the_mandatory_track_header_and_media_boxes() {
                 track: 0,
                 pts: i * 40_000_000,
                 keyframe: i == 0,
-                data: vec![0x55u8; 128],
+                data: nal(128, 0x55),
                 duration_ns: None,
                 source: None,
                 coding: None,
@@ -1371,7 +1378,7 @@ fn a_96k_dts_hd_track_round_trips_its_rate() {
                 track: 0,
                 pts: i * 41_708_333,
                 keyframe: i == 0,
-                data: vec![0x11; 64],
+                data: nal(64, 0x11),
                 duration_ns: None,
                 source: None,
                 coding: None,
@@ -3928,4 +3935,40 @@ fn an_impossible_size_counts_its_whole_chunk_at_open() {
     assert_eq!((rd.errors(), rd.lost_bytes()), (1, MAX_ALLOC_BYTES + 11));
     assert_eq!(rd.read().unwrap().unwrap().data.len(), 10);
     assert!(rd.read().unwrap().is_none());
+}
+
+// A PCM track is listed and never read: the mux says it was not delivered.
+#[test]
+fn an_unread_pcm_track_is_reported_as_undelivered() {
+    let mut pcm = audio_trak_missing(b"____");
+    let at = pcm.windows(4).position(|w| w == b"ac-3").unwrap();
+    pcm[at..at + 4].copy_from_slice(b"sowt");
+    let moov = mp4_box(b"moov", &[audio_trak(48_000), pcm].concat());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pcm.mp4");
+    std::fs::write(&path, &moov).unwrap();
+    let done = crate::mux::mux_url(
+        &format!("mp4://{}", path.display()),
+        None,
+        &format!("demux://{}", dir.path().join("out").display()),
+        &crate::mux::MuxOptions::default(),
+        &crate::ctx::Ctx::default(),
+    )
+    .unwrap();
+    assert!(done.completed);
+    assert_eq!(done.errors, 0);
+    assert_eq!(done.undelivered_streams, vec![1]);
+}
+
+#[test]
+fn a_damaged_box_ahead_of_colr_is_counted() {
+    let colr = mp4_box(b"colr", b"nclx\x00\x09\x00\x10\x00\x09\x00");
+    let errors = |damaged: &[u8]| {
+        let children = [&mp4_box(b"hvcC", &[1; 23])[..], damaged, &colr].concat();
+        let stsd = stsd_with(b"hvc1", &visual_entry(3840, 2160, &children));
+        let trak = table_trak(b"vide", &stsd, &[10], &[0], &[(1, 1, 1)], &[(1, 1000)]);
+        crate::pes::PesSource::errors(&open_moov(&trak).unwrap())
+    };
+    assert_eq!(errors(b"\x7F\xFF\xFF\xFFbtrt"), 1);
+    assert_eq!(errors(b""), 0);
 }

@@ -5672,3 +5672,74 @@ fn a_sound_track_emptied_by_the_marks_is_named() {
     assert_eq!(undelivered(true), [2]);
     assert!(undelivered(false).is_empty(), "never sent is no loss");
 }
+
+// One sound frame stamped an hour early does not become the file's time 0.
+#[test]
+fn a_stray_early_sound_frame_does_not_move_the_file() {
+    const HOUR: i64 = 3_600_000_000_000;
+    let run = |next_byte: u64| {
+        let out = SharedOut::new();
+        let mut s = MkvStream::create(Box::new(out.clone()), &three_track_title(), None).unwrap();
+        for (track, pts, byte, data) in [
+            (1, 0, 0, vec![0xA0; 8]),
+            (1, 32_000_000, 2_000, vec![0xA1; 8]),
+            (1, HOUR, next_byte, vec![0xA2; 8]),
+            (0, HOUR, next_byte + 2_000, vec![0x11; 16]),
+        ] {
+            let mut f = av_frame(track, pts, true, data);
+            f.source = Some(crate::pes::SourcePos::at_byte(byte));
+            s.write(&f).unwrap();
+        }
+        s.finish().unwrap();
+        drain(&mut MkvStream::open(Cursor::new(out.bytes())).unwrap())
+    };
+    let back = run(4_000);
+    assert_eq!(pts_of(&back, 0), vec![0]);
+    assert_eq!(pts_of(&back, 1), vec![0]);
+    // A real gap holds the other data of the file: the sound ahead of it stays.
+    assert_eq!(pts_of(&run(100_000_000), 0), vec![HOUR]);
+}
+
+// The dependent view is not read, so its record is not handed on either.
+#[test]
+fn a_3d_track_read_back_has_a_plain_avcc() {
+    let avcc = vec![
+        1, 0x64, 0x00, 0x29, 0xFF, 0xE1, 0, 2, 0x67, 0x64, 1, 0, 1, 0x68,
+    ];
+    let read = |private: &[u8]| {
+        let mut extra = Vec::new();
+        ebml::write_binary(&mut extra, ebml::CODEC_PRIVATE, private).unwrap();
+        let bytes = mkv_with_track_extra(ebml::TRACK_TYPE_VIDEO, ebml::CODEC_H264, &extra);
+        MkvStream::open(Cursor::new(bytes))
+            .unwrap()
+            .codec_private(0)
+    };
+    let mut mvc = avcc.clone();
+    mvc.extend_from_slice(&[0, 0, 0, 11]);
+    mvc.extend_from_slice(b"mvcC");
+    mvc.extend_from_slice(&[1; 7]);
+    assert_eq!(read(&mvc), Some(avcc.clone()));
+    assert_eq!(read(&avcc), Some(avcc));
+}
+
+// Stripped headers are put back on every laced frame; empty frames must not multiply the file.
+#[test]
+fn stripped_headers_cannot_multiply_a_file() {
+    let parse = |prefix: usize, block: Vec<u8>, refused_left: &mut usize| {
+        let mut tracks = TrackTable::contiguous(1);
+        tracks.decode[0] = vec![Decode::Prefix(vec![0; prefix])];
+        let (kept, lost) =
+            parse_block_counted(block, 0, 1_000_000, &tracks, None, refused_left, &mut false)
+                .unwrap();
+        (kept.len(), lost.len())
+    };
+    // Xiph lacing: 256 empty frames.
+    let mut block = vec![0x81, 0, 0, 0x82, 255];
+    block.extend_from_slice(&[0; 255]);
+    let mut refused_left = 1 << 20;
+    assert_eq!(parse(65_536, block, &mut refused_left), (16, 240));
+    assert_eq!(refused_left, 0);
+    let mut plain = vec![0x81, 0, 0, 0x80];
+    plain.extend_from_slice(&[0; 200]);
+    assert_eq!(parse(4, plain, &mut refused_left), (1, 0));
+}

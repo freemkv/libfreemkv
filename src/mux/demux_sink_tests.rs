@@ -2818,3 +2818,136 @@ fn a_cut_video_unit_is_counted_by_the_export() {
     assert_eq!(export(&[whole, part]), (1, vec![]));
     assert_eq!(export(&[&[0, 0, 0, 9, 0x65]]), (1, vec![0]));
 }
+
+// An H.264 title, its `avcC` naming an SPS `67 42` and a PPS `68`.
+fn h264_record_title() -> DiscTitle {
+    let rec = vec![
+        1, 0x42, 0x00, 0x1F, 0xFF, 0xE1, 0, 2, 0x67, 0x42, 1, 0, 1, 0x68,
+    ];
+    title_with(vec![video_stream(Codec::H264)], vec![Some(rec)])
+}
+
+// The units counted and the `.h264` file of an export of `(milliseconds, keyframe, data)`.
+fn export_h264(frames: &[(i64, bool, &[u8])]) -> (u64, Vec<u8>) {
+    let flush = crate::io::FlushProgress::new(crate::halt::Liveness::new());
+    let halt = crate::halt::Halt::new();
+    let dir = tempfile::tempdir().unwrap();
+    let mut sink = shared_sink(dir.path(), &h264_record_title(), &flush, &halt);
+    for &(ms, keyframe, data) in frames {
+        sink.write(&PesFrame {
+            pts: ms * 1_000_000,
+            keyframe,
+            ..plain_frame(data.to_vec())
+        })
+        .unwrap();
+    }
+    sink.finish().unwrap();
+    (flush.lost(), bytes_of(dir.path(), "h264"))
+}
+
+// The parameter sets of `h264_record_title`, then `nals`, as Annex B.
+fn annex_b(nals: &[[u8; 2]]) -> Vec<u8> {
+    let mut out = vec![0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68];
+    for nal in nals {
+        out.extend_from_slice(&[0, 0, 0, 1, nal[0], nal[1]]);
+    }
+    out
+}
+
+#[test]
+fn pictures_behind_a_lost_keyframe_are_left_out_of_the_export() {
+    let idr: &[u8] = &[0, 0, 0, 2, 0x65, 0x88];
+    let p: &[u8] = &[0, 0, 0, 2, 0x41, 0x9A];
+    for bad in [&[0u8; 64][..], &[0, 0, 0, 9, 0x65, 0x88][..]] {
+        let (lost, file) = export_h264(&[
+            (0, true, idr),
+            (40, false, p),
+            (80, true, bad),
+            (120, false, p),
+            (160, false, p),
+            (200, true, idr),
+            (240, false, p),
+        ]);
+        assert_eq!(lost, 3, "{bad:?}");
+        let idr_p = [[0x65, 0x88], [0x41, 0x9A]];
+        assert_eq!(file, annex_b(&[idr_p, idr_p].concat()), "{bad:?}");
+    }
+}
+
+#[test]
+fn leading_pictures_behind_a_lost_keyframe_are_left_out_of_the_export() {
+    let p: &[u8] = &[0, 0, 0, 2, 0x41, 0x9A];
+    let run = |key: u8| {
+        let key = [0, 0, 0, 2, key, 0x88];
+        export_h264(&[
+            (0, true, &[0; 64]),
+            (1000, true, &key),
+            (960, false, p),
+            (1040, false, p),
+        ])
+    };
+    let trail = [0x41, 0x9A];
+    assert_eq!(run(0x41), (2, annex_b(&[[0x41, 0x88], trail])));
+    assert_eq!(run(0x65), (1, annex_b(&[[0x65, 0x88], trail, trail])));
+}
+
+#[test]
+fn a_lost_first_keyframe_is_not_the_delay_reference() {
+    let dir = tempdir();
+    let title = title_with(
+        vec![video_stream(Codec::H264), audio_stream(Codec::Ac3, "eng")],
+        vec![None, None],
+    );
+    let opts = DemuxOptions {
+        export_chapters: false,
+        delay_mode: DelayMode::Filename,
+        ..Default::default()
+    };
+    let mut sink = DemuxSink::create(&dir, &title, &opts).unwrap();
+    sink.write(&plain_frame(vec![0; 64])).unwrap();
+    sink.write(&PesFrame {
+        pts: 1_000_000_000,
+        ..h264_unit([0x65, 0x88])
+    })
+    .unwrap();
+    for f in sound_at([1]) {
+        sink.write(&f).unwrap();
+    }
+    sink.finish().unwrap();
+    let names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(names.iter().any(|n| n.contains("DELAY 0ms")), "{names:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// A video track the marks emptied is a track the export did not deliver.
+#[test]
+fn video_wholly_outside_right_marks_is_undelivered() {
+    let dir = tempdir();
+    let title = half_shown_title(audio_stream(Codec::Ac3, "eng"));
+    let opts = DemuxOptions {
+        export_chapters: false,
+        ..Default::default()
+    };
+    let mut sink = DemuxSink::create(&dir, &title, &opts).unwrap();
+    for i in 0..=90i64 {
+        let video = PesFrame {
+            pts: i * 1_000_000_000,
+            ..h264_unit([0x65, 0x88])
+        };
+        sink.write(&video).unwrap();
+    }
+    for i in 0..200i64 {
+        let sound = PesFrame {
+            track: 1,
+            pts: 100_000_000_000 + i * 150_000_000,
+            ..plain_frame(vec![0x0B, 0x77])
+        };
+        sink.write(&sound).unwrap();
+    }
+    sink.finish().unwrap();
+    assert_eq!(sink.undelivered_streams(), vec![0]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -992,3 +992,15 @@ fn packets_ahead_of_a_layout_are_bounded() {
     }
     assert!(p.early.len() <= 17);
 }
+
+// Packets whose layouts never agree are held up to the bound, not past it.
+#[test]
+fn packets_that_never_agree_are_bounded() {
+    let mut p = parser_declared_mono();
+    for _ in 0..1000 {
+        for header in [0x05, 0xC1, 0x04, 0xC1] {
+            p.parse(&make_pes(dvd(header, &[0; 12]), None));
+        }
+    }
+    assert!(p.early.len() <= 17, "{} packets held", p.early.len());
+}

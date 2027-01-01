@@ -2343,3 +2343,23 @@ fn a_trim_at_a_mark_is_never_damage() {
         assert_eq!(cursors.iter().map(|c| c.damaged).sum::<u64>(), 0, "{n}");
     }
 }
+
+// A damaged time far below the IN names no side of the keyframe: the next picture does.
+#[test]
+fn a_damaged_time_below_the_in_mark_ends_the_gop() {
+    let marks = (27_000_000, 54_000_000, Some((0, 500_000))); // 600 s to 1200 s
+    let mut tc = TimelineContinuity::with_clips(&marked(&[marks]));
+    let kept: Vec<bool> = [700_000i64, 5_000, 700_200, 700_300, 701_000]
+        .into_iter()
+        .enumerate()
+        .map(|(i, ms)| {
+            let byte = Some(i as u64 * 100);
+            let key = i == 0 || i == 4;
+            tc.map_picture(ms * (S / 1000), true, 0, true, byte, Some(pic(key)))
+                .is_some()
+        })
+        .collect();
+    assert_eq!(kept, [true, false, false, false, true]);
+    let cursors = &tc.seams.as_ref().expect("plan").cursors;
+    assert_eq!(cursors.iter().map(|c| c.damaged).sum::<u64>(), 3);
+}

@@ -2741,3 +2741,13 @@ fn one_packet_cannot_make_unbounded_frames() {
     assert_eq!(run(70_000), (65_536, 4_464, 0));
     assert_eq!(run(200_000), (65_536, 65_536, 1));
 }
+
+// What the buffer limit evicts is lost, in units of the track's core size.
+#[test]
+fn bytes_over_the_buffer_limit_are_counted() {
+    let core = make_dts_core(1024);
+    let mut parser = DtsParser::new();
+    parser.parse(&make_pes(core.repeat(4), Some(0)));
+    parser.parse(&make_pes(core.repeat(17 * 1024), Some(90_000)));
+    assert!(parser.lost_units() >= 1024, "{}", parser.lost_units());
+}

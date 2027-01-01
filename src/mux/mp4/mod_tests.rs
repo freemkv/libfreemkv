@@ -164,6 +164,13 @@ fn frame(track: usize, pts_ns: i64, key: bool, data: Vec<u8>) -> PesFrame {
     }
 }
 
+// A `len`-byte unit holding one whole length-prefixed NAL of `fill` bytes.
+fn nal(len: usize, fill: u8) -> Vec<u8> {
+    let mut unit = ((len - 4) as u32).to_be_bytes().to_vec();
+    unit.resize(len, fill);
+    unit
+}
+
 // A minimal AC-3 5.1 frame the audio parser accepts. Underscores mark
 // BITFIELD boundaries in the header (e.g. 5-bit then 3-bit fields), not
 // thousands-grouping; regrouping them uniformly would destroy that meaning.
@@ -248,11 +255,11 @@ fn mp2_extension_is_reported_only_once_its_packets_arrive() {
     );
     assert!(fit_report(&t).skipped.is_empty(), "declared only: no note");
     let mut quiet = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
-    quiet.write(&frame(0, 0, true, vec![0xAB; 800])).unwrap();
+    quiet.write(&frame(0, 0, true, nal(800, 0xAB))).unwrap();
     quiet.finish().unwrap();
     assert!(quiet.undelivered_streams().is_empty());
     let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
-    s.write(&frame(0, 0, true, vec![0xAB; 800])).unwrap();
+    s.write(&frame(0, 0, true, nal(800, 0xAB))).unwrap();
     s.write(&frame(1, 0, true, vec![0x7F, 0xF0, 0x00])).unwrap();
     s.write(&frame(1, 0, true, vec![0x7F, 0xF0, 0x00])).unwrap();
     s.finish().unwrap();
@@ -272,7 +279,7 @@ fn a_clip_join_pts_reset_continues_the_timeline() {
     for _clip in 0..2 {
         for i in 0..150i64 {
             let key = i % 25 == 0;
-            s.write(&frame(0, i * 40_000_000, key, vec![0xAB; 64]))
+            s.write(&frame(0, i * 40_000_000, key, nal(64, 0xAB)))
                 .unwrap();
         }
     }
@@ -294,7 +301,7 @@ fn audio_track_with_no_parseable_sample_entry_is_dropped_not_emitted_empty() {
         vec![Some(vec![1, 2, 3, 4]), None],
     );
     let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
-    s.write(&frame(0, 0, true, vec![0xAB; 800])).unwrap();
+    s.write(&frame(0, 0, true, nal(800, 0xAB))).unwrap();
     // Not an AC-3 syncframe: dolby_dts_sample_entry cannot parse it, ever.
     let junk = vec![0x5Au8; 64];
     s.write(&frame(1, 0, true, junk.clone())).unwrap();
@@ -346,7 +353,7 @@ fn dropped_audio_track_is_reported_not_just_logged() {
     assert_eq!(plan.included, vec![0, 1], "the plan promises both streams");
 
     let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
-    s.write(&frame(0, 0, true, vec![0xAB; 800])).unwrap();
+    s.write(&frame(0, 0, true, nal(800, 0xAB))).unwrap();
     // Not an AC-3 syncframe — `dolby_dts_sample_entry` can never parse it.
     s.write(&frame(1, 0, true, vec![0x5Au8; 64])).unwrap();
     assert!(
@@ -388,7 +395,7 @@ fn mvhd_next_track_id_exceeds_every_retained_track_id() {
         vec![Some(vec![1, 2, 3, 4]), None, None],
     );
     let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
-    s.write(&frame(0, 0, true, vec![0xAB; 800])).unwrap();
+    s.write(&frame(0, 0, true, nal(800, 0xAB))).unwrap();
     // Nothing for stream 1; stream 2 gets real AC-3.
     s.write(&frame(2, 0, true, ac3_frame())).unwrap();
     s.write(&frame(2, 32_000_000, true, ac3_frame())).unwrap();
@@ -433,9 +440,9 @@ fn av_mux_has_two_traks_and_tiles() {
     let d = 41_708_333;
     let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
     // Two video frames (track 0) + two AC-3 frames (track 1).
-    s.write(&frame(0, 0, true, vec![0xAB; 800])).unwrap();
+    s.write(&frame(0, 0, true, nal(800, 0xAB))).unwrap();
     s.write(&frame(1, 0, true, ac3_frame())).unwrap();
-    s.write(&frame(0, d, false, vec![0xCD; 400])).unwrap();
+    s.write(&frame(0, d, false, nal(400, 0xCD))).unwrap();
     s.write(&frame(1, 32_000_000, true, ac3_frame())).unwrap();
     s.finish().unwrap();
     let buf = s.writer.into_inner();
@@ -637,7 +644,7 @@ fn muxed_video_timing(delta_ns: i64) -> (u32, u32) {
     let t = title(vec![hevc_video()], vec![Some(vec![1, 2, 3, 4])]);
     let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
     for i in 0..10i64 {
-        s.write(&frame(0, i * delta_ns, i == 0, vec![0xAB; 16]))
+        s.write(&frame(0, i * delta_ns, i == 0, nal(16, 0xAB)))
             .unwrap();
     }
     s.finish().unwrap();
@@ -1027,7 +1034,7 @@ fn mp3_track_gets_an_entry_and_its_rate_from_the_first_frame() {
     }
     let t = title(vec![hevc_video(), mp3], vec![Some(vec![1, 2, 3, 4]), None]);
     let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
-    s.write(&frame(0, 0, true, vec![0xAB; 800])).unwrap();
+    s.write(&frame(0, 0, true, nal(800, 0xAB))).unwrap();
     // MPEG-2 Layer III header, 22.05 kHz, mono.
     let mp3_frame = vec![0xFF, 0xF3, 0x90, 0xC4, 0, 0, 0, 0];
     s.write(&frame(1, 0, true, mp3_frame.clone())).unwrap();
@@ -1069,9 +1076,9 @@ fn start_delays_saturate_on_extreme_timestamps() {
 fn video_before_its_first_keyframe_is_not_stored() {
     let t = title(vec![hevc_video()], vec![Some(vec![1, 2, 3, 4])]);
     let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
-    s.write(&frame(0, 0, false, vec![1; 8])).unwrap();
-    s.write(&frame(0, 40_000_000, true, vec![2; 8])).unwrap();
-    s.write(&frame(0, 80_000_000, false, vec![3; 8])).unwrap();
+    s.write(&frame(0, 0, false, nal(8, 1))).unwrap();
+    s.write(&frame(0, 40_000_000, true, nal(8, 2))).unwrap();
+    s.write(&frame(0, 80_000_000, false, nal(8, 3))).unwrap();
     assert_eq!(s.tracks[0].samples.len(), 2);
     assert_eq!(s.tracks[0].samples[0].pts_ns, 40_000_000);
 }
@@ -1297,9 +1304,11 @@ fn faststart_fits_zero_or_at_least_eight_bytes_only() {
 fn write_after_finish_is_rejected() {
     let t = title(vec![hevc_video()], vec![Some(vec![1, 2, 3])]);
     let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
-    s.write(&frame(0, 0, true, vec![1, 2, 3])).unwrap();
+    s.write(&frame(0, 0, true, nal(8, 1))).unwrap();
     s.finish().unwrap();
-    let err = s.write(&frame(0, 40_000_000, false, vec![4])).unwrap_err();
+    let err = s
+        .write(&frame(0, 40_000_000, false, nal(8, 4)))
+        .unwrap_err();
     assert!(
         err.to_string()
             .starts_with(&format!("E{}", crate::error::E_STREAM_CLOSED)),
@@ -1405,7 +1414,7 @@ fn muxed_geometry(
     v.display_aspect = aspect;
     let t = title(vec![DiscStream::Video(v)], vec![Some(codec_private)]);
     let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
-    s.write(&frame(0, 0, true, vec![1; 16])).unwrap();
+    s.write(&frame(0, 0, true, nal(16, 1))).unwrap();
     s.finish().unwrap();
     let buf = s.writer.into_inner();
     let trak = box_at(&buf, &[b"moov", b"trak"]).expect("trak");
@@ -1510,7 +1519,7 @@ fn a_failed_finish_is_not_ok_on_retry() {
     };
     let t = title(vec![hevc_video()], vec![Some(vec![1, 2, 3])]);
     let mut s = Mp4Sink::create(writer, &t).unwrap();
-    s.write(&frame(0, 0, true, vec![1, 2, 3])).unwrap();
+    s.write(&frame(0, 0, true, nal(8, 1))).unwrap();
     fail.store(true, Ordering::Relaxed);
     assert!(s.finish().is_err());
     assert!(s.finish().is_err(), "a retry must not report success");
@@ -1578,7 +1587,7 @@ fn two_clip_title() -> DiscTitle {
 fn finish_with_dropped_frames(inside: &[i64]) -> io::Error {
     let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &two_clip_title()).unwrap();
     for &pts in [0, 1_000_000_000].iter().chain(inside) {
-        let _ = s.write(&frame(0, pts, true, vec![1; 8]));
+        let _ = s.write(&frame(0, pts, true, nal(8, 1)));
     }
     s.finish().expect_err("the seam plan dropped the title")
 }
@@ -1606,7 +1615,7 @@ fn a_moov_larger_than_the_hole_goes_to_the_end() {
     let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
     s.reserve = 16; // the `free` header on disk keeps its size
     for i in 0..3 {
-        s.write(&frame(0, i * 40_000_000, i == 0, vec![i as u8; 8]))
+        s.write(&frame(0, i * 40_000_000, i == 0, nal(8, i as u8)))
             .unwrap();
     }
     s.finish().unwrap();
@@ -1688,7 +1697,7 @@ fn a_damaged_picture_time_takes_its_free_slot() {
         let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
         for n in DECODE_ORDER {
             let hour = if n == damaged { 3_600_000_000_000 } else { 0 };
-            s.write(&frame(0, n * PICTURE_NS + hour, n == 0, vec![0xAB; 8]))
+            s.write(&frame(0, n * PICTURE_NS + hour, n == 0, nal(8, 0xAB)))
                 .unwrap();
         }
         s.finish().unwrap();
@@ -1748,7 +1757,7 @@ fn a_damaged_picture_time_inside_the_clip_marks_takes_its_free_slot() {
             0,
             100_000_000_000 + n * PICTURE_NS + off,
             n == 0,
-            vec![0xAB; 8],
+            nal(8, 0xAB),
         );
         f.source = Some(crate::pes::SourcePos::at_byte(byte as u64));
         s.write(&f).unwrap();
@@ -1773,7 +1782,7 @@ fn audio_with_one_bad_time(start_ns: i64, bad_ns: i64) -> Mp4Sink<std::io::Curso
         source_packets: 0,
     }];
     let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
-    let mut key = frame(0, 100_000_000_000, true, vec![0xAB; 8]);
+    let mut key = frame(0, 100_000_000_000, true, nal(8, 0xAB));
     key.source = Some(crate::pes::SourcePos::at_byte(0));
     s.write(&key).unwrap();
     for n in 0..400u32 {
@@ -1822,7 +1831,7 @@ fn replaced_timestamps_are_reported() {
     for n in DECODE_ORDER {
         let hour = if n == 15 { 3_600_000_000_000 } else { 0 };
         video
-            .write(&frame(0, n * PICTURE_NS + hour, n == 0, vec![0xAB; 8]))
+            .write(&frame(0, n * PICTURE_NS + hour, n == 0, nal(8, 0xAB)))
             .unwrap();
     }
     let audio = audio_with_one_bad_time(100_000_000_000, 105_000_000_000);
@@ -1904,7 +1913,7 @@ fn a_half_shown_clip_finishes() {
     t.clips[0].out_time = 130 * 45_000;
     let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
     for i in 0..=200 {
-        s.write(&frame(0, i * 1_000_000_000, true, vec![1; 8]))
+        s.write(&frame(0, i * 1_000_000_000, true, nal(8, 1)))
             .unwrap();
     }
     s.finish().expect("finishes");
@@ -1929,7 +1938,7 @@ fn audio_tracks_share_an_alternate_group() {
         vec![Some(vec![1, 2, 3, 4]), None, None],
     );
     let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
-    s.write(&frame(0, 0, true, vec![1; 8])).unwrap();
+    s.write(&frame(0, 0, true, nal(8, 1))).unwrap();
     s.write(&frame(1, 0, true, ac3_frame())).unwrap();
     s.write(&frame(2, 0, true, ac3_frame())).unwrap();
     let groups: Vec<[u8; 2]> = (s.tracks.iter())
@@ -1965,7 +1974,7 @@ fn video_ahead_of_the_first_keyframe_is_said() {
         let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
         for (i, &key) in keys.iter().enumerate() {
             let pts = i as i64 * 40_000_000;
-            s.write(&frame(0, pts, key, vec![1; 8])).unwrap();
+            s.write(&frame(0, pts, key, nal(8, 1))).unwrap();
         }
         let (result, events) = crate::testlog::capture(|| s.finish());
         result.expect("finishes");
@@ -1978,4 +1987,61 @@ fn video_ahead_of_the_first_keyframe_is_said() {
     };
     assert_eq!(run(&[false, false, true]), [Some("2".to_string())]);
     assert!(run(&[true]).is_empty());
+}
+
+// The sample sizes and the units counted of an HEVC mux of `(milliseconds, keyframe, data)`.
+fn stored_video(frames: Vec<(i64, bool, Vec<u8>)>) -> (Vec<u32>, u64) {
+    let t = title(vec![hevc_video()], vec![Some(vec![1, 2, 3, 4])]);
+    let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
+    let flush = crate::io::FlushProgress::default();
+    s.set_flush(flush.clone());
+    for (ms, key, data) in frames {
+        s.write(&frame(0, ms * 1_000_000, key, data)).unwrap();
+    }
+    s.finish().unwrap();
+    let sizes = s.tracks[0].samples.iter().map(|x| x.size).collect();
+    (sizes, flush.lost())
+}
+
+#[test]
+fn a_damaged_video_unit_is_not_stored_as_good() {
+    let mut cut = nal(16, 5);
+    cut.extend_from_slice(&[0, 0, 0, 9, 0x41]);
+    let units = [
+        (true, nal(64, 1)),
+        (false, vec![0xFF; 32]),
+        (false, nal(48, 2)),
+        (true, vec![0; 64]),
+        (false, nal(40, 3)),
+        (false, nal(40, 3)),
+        (true, nal(56, 4)),
+        (false, cut),
+    ];
+    let frames = units
+        .into_iter()
+        .enumerate()
+        .map(|(i, (key, data))| (i as i64 * 40, key, data))
+        .collect();
+    assert_eq!(stored_video(frames), (vec![64, 48, 56, 16], 5));
+}
+
+// A keyframe that is no IDR takes no leading picture that predicts from a lost GOP.
+#[test]
+fn leading_pictures_behind_a_lost_keyframe_are_not_stored() {
+    // One HEVC NAL of type `t`, `len` bytes with its length prefix.
+    let unit = |t: u8, len: usize| {
+        let mut u = nal(len, 1);
+        u[4] = t << 1;
+        u
+    };
+    let run = |key: u8| {
+        stored_video(vec![
+            (0, true, vec![0; 64]),
+            (1000, true, unit(key, 24)),
+            (960, false, unit(9, 32)),
+            (1040, false, unit(1, 40)),
+        ])
+    };
+    assert_eq!(run(21), (vec![24, 40], 2));
+    assert_eq!(run(19), (vec![24, 32, 40], 1));
 }

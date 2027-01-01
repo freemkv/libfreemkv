@@ -364,3 +364,12 @@ fn an_m2ts_cut_inside_a_packet_is_counted() {
     assert_eq!(errors, 1);
     assert_eq!(data(&frames)[..], whole[..whole.len() - 1]);
 }
+
+// A loose clip that ends inside its last PES has lost that unit's end.
+#[test]
+fn a_loose_m2ts_cut_inside_its_last_pes_is_counted() {
+    let mut clip = clear_clip();
+    let at = clip.len() - PKT + 12;
+    clip[at..at + 2].copy_from_slice(&1000u16.to_be_bytes());
+    assert_eq!(read("m2ts", &clip, &Default::default()).unwrap().1, 1);
+}

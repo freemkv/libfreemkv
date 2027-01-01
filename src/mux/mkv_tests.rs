@@ -7484,3 +7484,25 @@ fn a_dependent_sound_unit_in_a_block_group_is_no_entry_point() {
     assert_eq!(references(2), [None, Some(0)], "sound");
     assert_eq!(references(3), [None], "subtitle");
 }
+
+// The opening of the title is missing: time 0 stays the clip's IN, as the chapters have it.
+#[test]
+fn a_lost_opening_keeps_the_clip_in_as_time_zero() {
+    let times = |keys_ms: [i64; 2]| -> Vec<i64> {
+        let shared = Arc::new(Mutex::new(Cursor::new(Vec::new())));
+        let writer = SharedWriter(shared.clone());
+        let tracks = [make_video_track()];
+        let mut muxer = MkvMuxer::new(writer, &tracks, None, 0.0, &[]).unwrap();
+        muxer.set_clips(&[seam_clip("1", (100, 400), None)]);
+        for ms in keys_ms {
+            muxer
+                .write_frame(0, ms * 1_000_000, true, &[0x01; 16], None, None)
+                .unwrap();
+        }
+        muxer.finish().unwrap();
+        let data = shared.lock().unwrap().clone().into_inner();
+        all_block_timestamps(&data).iter().map(|b| b.2).collect()
+    };
+    assert_eq!(times([120_000, 121_000]), [200_000, 210_000]);
+    assert_eq!(times([100_020, 101_020]), [0, 10_000]);
+}
