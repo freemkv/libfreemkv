@@ -460,7 +460,7 @@ pub(crate) fn decrypt_sectors_mapped(
 /// verified, or counted as loss. `None` means "the caller only reads encrypted
 /// content", so every unit is treated as content (the legacy behaviour). This is
 /// how [`crate::sector::DecryptingSectorSource::with_content_ranges`] honours its contract.
-/// Returns how many damaged FMTS units (a lone failed verify) it blanked.
+/// Returns how many damaged 6144-byte units it blanked (HD DVD packs rounded up).
 pub(crate) fn decrypt_sectors_mapped_in_content(
     buf: &mut [u8],
     keys: &DecryptKeys,
@@ -521,7 +521,10 @@ fn apply_aacs_map(
         _ => return Ok(0),
     };
     if format == crate::disc::ContentFormat::MpegPs {
-        return decrypt_hddvd_packs(buf, keys, base_lba, map, content, None).map(|r| r.blanked);
+        return decrypt_hddvd_packs(buf, keys, base_lba, map, content, None).map(|r| {
+            r.blanked
+                .div_ceil(aacs::content::ALIGNED_UNIT_SECTORS as usize)
+        });
     }
 
     let unit_len = aacs::content::ALIGNED_UNIT_LEN;
@@ -701,7 +704,7 @@ fn apply_aacs_map(
             target: "freemkv::decrypt",
             lba = base_lba,
             units = failed,
-            "damaged AACS unit (fails its FMTS verify): blanked, the rip carries on"
+            "forensic unit does not verify under its mapped key (damage, or a wrong key for this segment): blanked and counted, the rip carries on"
         );
     }
     let stale = stale.into_inner();
