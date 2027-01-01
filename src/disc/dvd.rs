@@ -23,6 +23,14 @@ fn load_vmg(
 const DSI_DATA: usize = 0x407;
 const DSI_ILVU_EA: usize = DSI_DATA + 32 + 2;
 const DSI_NEXT_ILVU_SA: usize = DSI_DATA + 32 + 6;
+
+/// Whether `sector` is a navigation pack: a pack header, and the DSI packet at 0x400.
+pub(crate) fn is_nav_pack(sector: &[u8]) -> bool {
+    sector.len() > DSI_DATA
+        && sector[..4] == [0, 0, 1, 0xBA]
+        && sector[0x400..0x404] == [0, 0, 1, 0xBF]
+        && sector[0x406] == 0x01
+}
 // SML_PBI's "no next unit": 0xFFFFFFFF by the book, and discs also write 0x7FFFFFFF.
 const NO_NEXT_ILVU: u32 = 0x7FFF_FFFF;
 
@@ -70,10 +78,7 @@ fn walk_units(
             Err(e) if fatal_read_of(reader, &e) => return Err(e),
             Ok(_) | Err(_) => return Ok(None),
         }
-        let is_nav = buf[..4] == [0, 0, 1, 0xBA]
-            && buf[0x400..0x404] == [0, 0, 1, 0xBF]
-            && buf[0x406] == 0x01;
-        if !is_nav {
+        if !is_nav_pack(&buf) {
             return Ok(None);
         }
         let word = |o: usize| u32::from_be_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);

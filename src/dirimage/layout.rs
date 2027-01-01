@@ -401,6 +401,28 @@ fn read_head(path: &Path, disc_path: &str, n: usize) -> Result<Vec<u8>> {
 // Longest VOB part (the 1 GiB file limit), in sectors.
 const MAX_VOB_SECTORS: u64 = 524_288;
 
+// Padding an authoring tool leaves before the BUP: up to two ECC blocks.
+const BUP_PAD_SECTORS: u32 = 32;
+
+// Sectors searched for a part's first navigation pack. A VOBU lasts at most 1.2 s: under 740
+// sectors at DVD's top rate.
+const NAV_SEARCH_SECTORS: usize = 1024;
+
+// Where in its set's title VOBs a part starts, by its first navigation pack: DSI_GI holds that
+// pack's own sector there (`nv_pck_lbn`). `None` when none is found.
+fn part_start(part: &FileNode) -> Option<u32> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    let f = std::fs::File::open(&part.host).ok()?;
+    f.take((NAV_SEARCH_SECTORS * SECTOR) as u64)
+        .read_to_end(&mut head)
+        .ok()?;
+    let i = head
+        .chunks_exact(SECTOR)
+        .position(crate::disc::is_nav_pack)?;
+    be_u32(&head[i * SECTOR..], 0x40B)?.checked_sub(i as u32)
+}
+
 // The head of the file the scanner will take a set's VOB offsets from: the IFO, or its BUP when
 // the IFO is not one. `None` when neither is, as the scanner rejects the set too; a short IFO with
 // no usable BUP is an error.
@@ -524,6 +546,36 @@ fn place_video_ts(vts: &mut DirNode, start: u32) -> Result<u32> {
                 path = %vts.files[i].disc_path.escape_debug(),
                 "VOB parts are not consecutive; the title set reads as blank from there on"
             );
+        } else if let Some(c) = class
+            && c.role == Role::Continuation
+            && vts.files[i].size > 0
+            && let Some((_, end)) = set_end.filter(|&(g, _)| g == c.group)
+            && let Some(&first) = title_req.get(&c.group)
+            && u64::from(cursor) + later[i] + u64::from(BUP_PAD_SECTORS) < u64::from(end)
+        {
+            // The set is short: a part before this one may be cut. Its first pack says where it
+            // belongs.
+            match part_start(&vts.files[i]).and_then(|s| first.checked_add(s)) {
+                Some(at) if at == cursor => {}
+                Some(at)
+                    if at > cursor
+                        && u64::from(at) + later[i] <= u64::from(end)
+                        && u64::from(at - cursor) <= MAX_VOB_SECTORS =>
+                {
+                    tracing::warn!(
+                        target: "freemkv::dirimage",
+                        path = %vts.files[i].disc_path.escape_debug(),
+                        missing_sectors = at - cursor,
+                        "the VOB part before this one is cut short; its missing end reads as blank"
+                    );
+                    cursor = at;
+                }
+                _ => tracing::warn!(
+                    target: "freemkv::dirimage",
+                    path = %vts.files[i].disc_path.escape_debug(),
+                    "VOB parts are missing sectors and this one does not say where it belongs; it may be read at the wrong place"
+                ),
+            }
         }
         if let Some(c) = class
             && matches!(c.role, Role::TitleVob | Role::Continuation)
@@ -601,8 +653,7 @@ fn past_set_end(cursor: u32, set_end: Option<(u32, u32)>) -> u32 {
     if u64::from(end - cursor) > 9 * MAX_VOB_SECTORS || end > MAX_IMAGE_SECTORS / 2 {
         return cursor;
     }
-    // Up to two ECC blocks are the padding an authoring tool leaves before the BUP.
-    if end - cursor > 32 {
+    if end - cursor > BUP_PAD_SECTORS {
         tracing::warn!(
             target: "freemkv::dirimage",
             vts = group - 1,

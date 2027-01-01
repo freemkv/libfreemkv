@@ -10,6 +10,7 @@
 
 mod bluray;
 mod dvd;
+pub(crate) use dvd::is_nav_pack;
 pub(crate) mod dvd_audio_probe;
 pub(crate) mod dvd_forced_probe;
 mod encrypt;
