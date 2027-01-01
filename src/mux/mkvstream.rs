@@ -2197,6 +2197,12 @@ fn is_truncation(e: &io::Error) -> bool {
 // Read a Chapters body of `size` bytes into memory; over the cap it is skipped (empty).
 fn read_chapters_buf(r: &mut impl Read, size: u64) -> io::Result<Vec<u8>> {
     if size > MAX_CHAPTERS_BYTES {
+        tracing::warn!(
+            target: "mux",
+            size,
+            cap = MAX_CHAPTERS_BYTES,
+            "the MKV Chapters element is too large to read; the title has no chapters"
+        );
         skip_bytes(r, size)?;
         return Ok(Vec::new());
     }
@@ -2213,6 +2219,7 @@ fn read_chapters_buf(r: &mut impl Read, size: u64) -> io::Result<Vec<u8>> {
 /// body, skipping hidden and disabled atoms.
 fn parse_chapters(body: &[u8]) -> io::Result<Vec<Chapter>> {
     let mut editions: Vec<(bool, Vec<Chapter>)> = Vec::new();
+    let mut over = 0u64;
     for_each_child(&mut &body[..], body.len() as u64, |r, cid, cs| {
         if cid != ebml::EDITION_ENTRY {
             return skip_bytes(r, cs);
@@ -2257,11 +2264,23 @@ fn parse_chapters(body: &[u8]) -> io::Result<Vec<Chapter>> {
                 }
                 Ok(())
             }
+            ebml::CHAPTER_ATOM => {
+                over += 1;
+                skip_bytes(r, cs)
+            }
             _ => skip_bytes(r, cs),
         })?;
         editions.push((is_default, out));
         Ok(())
     })?;
+    if over > 0 {
+        tracing::warn!(
+            target: "mux",
+            over,
+            cap = MAX_CHAPTERS,
+            "MKV chapters past the limit are left out"
+        );
+    }
     let pick = editions.iter().position(|e| e.0).unwrap_or(0);
     Ok(editions
         .into_iter()
