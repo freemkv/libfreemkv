@@ -289,7 +289,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
         let swallowed =
             (traks.iter()).any(|t| find_box(t, b"trak").is_some() || hides(t, &[b"trak"]));
         if swallowed || hides(&moov, &[b"trak", b"mdia"]) {
-            tracing::warn!("mp4: a damaged box in moov hides the tracks after it");
+            tracing::warn!(target: "mux", "mp4: a damaged box in moov hides the tracks after it");
             damage.hit(0);
         }
         for trak in traks {
@@ -298,7 +298,11 @@ impl<R: Read + Seek> Mp4Reader<R> {
             // invariant instead so the per-track PID stays within u16 without dead flow.
             debug_assert!(track_idx < MAX_TRACKS, "trak scan exceeded MAX_TRACKS");
             let Some(mdia) = find_box(trak, b"mdia") else {
-                tracing::warn!(track = track_idx, "mp4: trak has no mdia, dropping track");
+                tracing::warn!(
+                    target: "mux",
+                    track = track_idx,
+                    "mp4: trak has no mdia, dropping track"
+                );
                 damage.hit(0);
                 continue;
             };
@@ -309,17 +313,29 @@ impl<R: Read + Seek> Mp4Reader<R> {
             let language = find_box(mdia, b"mdhd").and_then(mdhd_language);
             let handler = find_box(mdia, b"hdlr").and_then(hdlr_type);
             let Some(minf) = find_box(mdia, b"minf") else {
-                tracing::warn!(track = track_idx, "mp4: mdia has no minf, dropping track");
+                tracing::warn!(
+                    target: "mux",
+                    track = track_idx,
+                    "mp4: mdia has no minf, dropping track"
+                );
                 damage.hit(0);
                 continue;
             };
             let Some(stbl) = find_box(minf, b"stbl") else {
-                tracing::warn!(track = track_idx, "mp4: minf has no stbl, dropping track");
+                tracing::warn!(
+                    target: "mux",
+                    track = track_idx,
+                    "mp4: minf has no stbl, dropping track"
+                );
                 damage.hit(0);
                 continue;
             };
             let Some(stsd) = find_box(stbl, b"stsd") else {
-                tracing::warn!(track = track_idx, "mp4: stbl has no stsd, dropping track");
+                tracing::warn!(
+                    target: "mux",
+                    track = track_idx,
+                    "mp4: stbl has no stsd, dropping track"
+                );
                 damage.hit(declared_bytes(stbl, file_len));
                 continue;
             };
@@ -339,6 +355,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
             } = parse_stsd(stsd).unwrap_or_else(|| {
                 if matches!(handler, Some(h) if &h == b"vide" || &h == b"soun") {
                     tracing::warn!(
+                        target: "mux",
                         track = track_idx,
                         "mp4: sample entry not recognised; track kept as an unknown codec"
                     );
@@ -389,11 +406,16 @@ impl<R: Read + Seek> Mp4Reader<R> {
                     label: Default::default(),
                 }),
                 Some(h) if matches!(&h, b"sbtl" | b"subt" | b"text" | b"clcp" | b"subp") => {
-                    tracing::warn!(track = track_idx, "mp4: text or subtitle track is not read");
+                    tracing::warn!(
+                        target: "mux",
+                        track = track_idx,
+                        "mp4: text or subtitle track is not read"
+                    );
                     continue;
                 }
                 Some(_) => {
                     tracing::debug!(
+                        target: "mux",
                         track = track_idx,
                         "mp4: non-audio/video handler, skipping track"
                     );
@@ -401,6 +423,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 }
                 None => {
                     tracing::warn!(
+                        target: "mux",
                         track = track_idx,
                         "mp4: mdia has no readable hdlr, dropping track"
                     );
@@ -411,6 +434,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
 
             if stated_timescale.is_none() {
                 tracing::warn!(
+                    target: "mux",
                     track = track_idx,
                     "mp4: track states no media timescale, assuming 90 kHz"
                 );
@@ -433,6 +457,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 let timed = find_box(stbl, b"stts").map_or(0, stts_samples);
                 if timed > 0 || !unread_tail(stbl).is_empty() {
                     tracing::warn!(
+                        target: "mux",
                         track = track_idx,
                         "mp4: no readable sample size table; track has no samples"
                     );
@@ -451,6 +476,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
             let n = table.declared.min(table.held).min(budget);
             if n < table.declared {
                 tracing::warn!(
+                    target: "mux",
                     track = track_idx,
                     declared = table.declared,
                     kept = n,
@@ -470,6 +496,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 .filter(|c| c.len() > 0);
             let Some(chunks) = chunks else {
                 tracing::warn!(
+                    target: "mux",
                     track = track_idx,
                     samples = n,
                     "mp4: stbl has samples but no stco/co64 chunk-offset table, dropping track"
@@ -483,6 +510,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
             let held = stsc_box.map_or(0, |b| table_entries(b, 12).len() / 12);
             if held == 0 {
                 tracing::warn!(
+                    target: "mux",
                     track = track_idx,
                     samples = n,
                     "mp4: stbl has samples but no stsc sample-to-chunk map, dropping track"
@@ -500,6 +528,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 // The unplaced tail has no real offset, so carrying the track would read
                 // frames from arbitrary file bytes.
                 tracing::warn!(
+                    target: "mux",
                     track = track_idx,
                     placed,
                     samples = n,
@@ -515,6 +544,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 // §8.6.1); absent or short gives unmapped tail samples dur=0,
                 // collapsing them onto one instant, so refuse both cases.
                 tracing::warn!(
+                    target: "mux",
                     track = track_idx,
                     durations = timed,
                     samples = n,
@@ -574,6 +604,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
             }
             if in_file > bytes_left {
                 tracing::warn!(
+                    target: "mux",
                     track = track_idx,
                     bytes = in_file,
                     "mp4: samples overlap beyond the file size limit, dropping track"
@@ -583,6 +614,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
             }
             if cut > 0 {
                 tracing::warn!(
+                    target: "mux",
                     track = track_idx,
                     samples = cut,
                     bytes = cut_bytes,
@@ -605,6 +637,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
                     Ok(codec) => a.codec = codec.unwrap_or(a.codec),
                     Err(e) => {
                         tracing::warn!(
+                            target: "mux",
                             track = track_idx,
                             codec = ?a.codec,
                             error = %e,
@@ -618,6 +651,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
             // `stsc` is not empty here, so its header is whole.
             if stsc_cut {
                 tracing::warn!(
+                    target: "mux",
                     track = track_idx,
                     held,
                     kept = n,
@@ -629,6 +663,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
             if other != 0 {
                 // Entries differing only in `btrt` or `colr` count too.
                 tracing::warn!(
+                    target: "mux",
                     track = track_idx,
                     samples = other,
                     "mp4: samples use another sample description; the first one's \
@@ -651,6 +686,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
             let offsets = covered(&samples.ctts);
             if ctts_box.is_some() && offsets < n as u64 {
                 tracing::warn!(
+                    target: "mux",
                     track = track_idx,
                     offsets,
                     samples = n,
@@ -664,6 +700,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 let held = b.len().saturating_sub(8) / 4;
                 if b.len() < 8 || held < (be32(b, 4) as usize).min(n) {
                     tracing::warn!(
+                        target: "mux",
                         track = track_idx,
                         "mp4: stss is cut short; sync samples are missing"
                     );
@@ -674,6 +711,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 // waits for a keyframe stores nothing. An empty table is legal, not damage.
                 if set.is_empty() && n > 0 {
                     tracing::warn!(
+                        target: "mux",
                         track = track_idx,
                         "mp4: stss names no sync sample; the first sample is taken as one"
                     );
@@ -685,6 +723,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
             }
             if hides(stbl, &[b"stss", b"ctts"]) {
                 tracing::warn!(
+                    target: "mux",
                     track = track_idx,
                     "mp4: a damaged box hides sync or composition times"
                 );
@@ -728,10 +767,16 @@ impl<R: Read + Seek> Mp4Reader<R> {
         let mut unread_fragments = false;
         if find_box(&moov, b"mvex").is_some() {
             if tracks.is_empty() {
-                tracing::warn!("mp4: fragmented file; samples in moof boxes are not read");
+                tracing::warn!(
+                    target: "mux",
+                    "mp4: fragmented file; samples in moof boxes are not read"
+                );
                 unread_fragments = true;
             } else {
-                tracing::warn!("mp4: mvex present; any samples in moof boxes are not read");
+                tracing::warn!(
+                    target: "mux",
+                    "mp4: mvex present; any samples in moof boxes are not read"
+                );
                 damage.hit(0);
             }
         }
@@ -1080,6 +1125,7 @@ fn elst_offset_ticks(
     // survive mutation testing) only changes whether the warning fires — same shape below.
     if media_edits > 1 || odd_rate {
         tracing::warn!(
+            target: "mux",
             track = track_idx,
             media_edits,
             odd_rate,
@@ -1103,6 +1149,7 @@ fn elst_offset_ticks(
             // whether the warning below fires, never the return value.
             if empty_movie_ticks > 0 {
                 tracing::warn!(
+                    target: "mux",
                     track = track_idx,
                     "mp4: edit list has an empty edit but the movie timescale is \
                      absent or zero, so its delay cannot be converted to media \

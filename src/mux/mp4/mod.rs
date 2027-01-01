@@ -479,6 +479,7 @@ impl<W: Write + Seek> Mp4Sink<W> {
             let kept = !t.samples.is_empty();
             if !kept {
                 tracing::warn!(
+                    target: "mux",
                     stream = t.stream_idx,
                     codec = ?t.codec,
                     "mp4: track received no samples, dropping it (see final_report)"
@@ -494,6 +495,7 @@ impl<W: Write + Seek> Mp4Sink<W> {
             let describable = t.media != Media::Audio || t.audio_entry.is_some();
             if !describable {
                 tracing::warn!(
+                    target: "mux",
                     stream = t.stream_idx,
                     codec = ?t.codec,
                     samples = t.samples.len(),
