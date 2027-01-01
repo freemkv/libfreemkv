@@ -14,7 +14,7 @@ use crate::mux::codec::CodecParser;
 use crate::mux::codec::pgs::{DEMOTE_MIN_DISPLAY_SETS, ForcedTracker, PgsParser};
 use crate::mux::ts::TsDemuxer;
 use crate::sector::SectorSource;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::consts::SECTOR_BYTES;
@@ -306,7 +306,7 @@ fn plan_probe(
 ) -> Option<ProbeWork> {
     let mut todo: ProbeWork = Vec::new();
     let mut fresh: Vec<u16> = Vec::new();
-    let mut reread: std::collections::HashSet<u16> = Default::default();
+    let mut reread: HashSet<u16> = HashSet::new();
     for ext in extents {
         if halt.is_some_and(|h| h.is_cancelled()) {
             return None;
@@ -411,11 +411,15 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
     cache: &mut ForcedProbeCache,
     halt: Option<&crate::halt::Halt>,
 ) {
+    // Each PID once, in order: a repeat would merge its cached display sets twice.
+    let mut listed = HashSet::new();
     let pg_pids: Vec<u16> = title
         .streams
         .iter()
         .filter_map(|s| match s {
-            Stream::Subtitle(sub) if sub.codec == Codec::Pgs => Some(sub.pid),
+            Stream::Subtitle(sub) if sub.codec == Codec::Pgs => {
+                listed.insert(sub.pid).then_some(sub.pid)
+            }
             _ => None,
         })
         .collect();
