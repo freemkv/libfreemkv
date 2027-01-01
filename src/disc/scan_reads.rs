@@ -14,7 +14,7 @@ use crate::udf::BufferedSectorReader;
 
 // The usual UDF anchor (ECMA-167 3/8.4.2.1). Any answer, a medium error included, shows the
 // bus works.
-const KNOWN_GOOD_LBA: u32 = 256;
+const KNOWN_GOOD_LBA: u32 = crate::udf::ANCHOR_LBA;
 
 // Reads that failed twice, after which none is repeated: with many hanging sectors every
 // repeat costs a whole timeout.
