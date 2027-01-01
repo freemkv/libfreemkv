@@ -100,6 +100,8 @@ pub(super) struct AudioFrames {
     gap_pts: Option<i64>,
     // Bytes and runs placed by estimate since the clock was last pinned by a timestamp.
     unpinned: (usize, i64),
+    // A lock waits at the buffer front for the next timestamp (see place_lock).
+    hold: bool,
     // Buffer offset where two candidate AUs ended together (see coterminal).
     veto_end: Option<usize>,
     resync: Option<Resync>,
@@ -125,6 +127,7 @@ impl AudioFrames {
             unlocked: false,
             gap_pts: None,
             unpinned: (0, 0),
+            hold: false,
             veto_end: None,
             resync: None,
             jump_warned: false,
@@ -210,6 +213,10 @@ impl AudioFrames {
             return Vec::new();
         }
         self.buf.push_with(data, facts);
+        // Nothing the waiting lock needs has come: do not search the held bytes again.
+        if self.hold && facts.presentation_ns().is_none() && self.buf.len() <= MAX_HOLD {
+            return Vec::new();
+        }
         self.frame_buffered(min_header, false, header)
     }
 
@@ -225,13 +232,7 @@ impl AudioFrames {
     // before it (its PES's first): take it, early by the AUs lost between, never late (I5).
     fn anchor_after_gap(&mut self, consumed: usize) -> PesFacts {
         if self.anchor.is_none()
-            && let Some(p) = self
-                .buf
-                .marks_snapshot()
-                .into_iter()
-                .rev()
-                .find_map(|(at, f)| (at <= consumed).then(|| f.presentation_ns()).flatten())
-                .or(self.gap_pts)
+            && let Some(p) = self.buf.last_pts_at(consumed).or(self.gap_pts)
         {
             self.anchor = Some(p);
             self.next_pts = p;
@@ -261,6 +262,7 @@ impl AudioFrames {
         eos: bool,
         mut header: impl FnMut(&[u8]) -> Option<Header>,
     ) -> Vec<Frame> {
+        self.hold = false;
         let mut frames = Vec::new();
         let mut consumed = 0;
         // Bytes that may be searched for twin candidates, so crafted input stays linear.
@@ -285,6 +287,7 @@ impl AudioFrames {
             let mut placed = None;
             if chained && self.resync.is_some() && (self.sync.frame_len)(data).is_some() {
                 let Some(p) = self.place_lock(consumed, eos) else {
+                    self.hold = true;
                     break;
                 };
                 placed = Some(p);
@@ -561,11 +564,10 @@ impl AudioFrames {
             .facts_at(consumed)
             .presentation_ns()
             .filter(|&p| self.anchor != Some(p) && r.mid != Some(p));
-        let next = self.buf.marks_snapshot().into_iter().find_map(|(at, f)| {
-            (at > consumed)
-                .then(|| f.presentation_ns().map(|q| (q, at - consumed)))
-                .flatten()
-        });
+        let next = self
+            .buf
+            .next_pts_after(consumed)
+            .map(|(at, q)| (q, at - consumed));
         let d = self.last_frame.map_or(d_lock, |l| l.1 as i64).max(1);
         // With a clock to place it by, the lock waits for the next PTS. 13818-1 §2.7.4 (from
         // memory, not quoted) puts one at least every 0.7 s: inside MAX_HOLD below ~750 kbit/s;
@@ -752,6 +754,7 @@ impl AudioFrames {
 
     fn clear_buf(&mut self) {
         self.buf.clear();
+        self.hold = false;
         self.veto_end = None;
     }
 

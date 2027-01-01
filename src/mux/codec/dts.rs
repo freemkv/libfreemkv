@@ -381,7 +381,7 @@ impl DtsParser {
         };
         self.count_lost(lost, dur_ns, bytes);
         // A later PES's timestamp names the first unit starting in it, which may be a lost one.
-        let mark = self.acc.marks_snapshot().into_iter().rfind(|m| m.0 <= next);
+        let mark = self.acc.mark_at(next);
         if let (Some(n), Some((at, facts))) = (core_only, mark)
             && let Some(p) = facts
                 .presentation_ns()

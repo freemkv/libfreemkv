@@ -169,3 +169,21 @@ fn the_read_cursor_matches_a_draining_vec_byte_for_byte() {
     b.drain(b.len());
     assert!(b.is_empty() && b.as_slice().is_empty());
 }
+
+// The two timestamp lookups skip packets that carried none, and forget what was drained.
+#[test]
+fn timestamps_are_found_on_both_sides_of_an_offset() {
+    let mut b = PesBuf::with_capacity(16);
+    b.push(&pes(&[1, 2], Some(90_000), Some(10)));
+    b.push(&pes(&[3, 4], None, Some(20)));
+    b.push(&pes(&[5, 6], Some(270_000), Some(30)));
+    let (first, third) = (pts_to_ns(90_000), pts_to_ns(270_000));
+    assert_eq!(b.last_pts_at(3), Some(first));
+    assert_eq!(b.next_pts_after(1), Some((4, third)));
+    assert_eq!(b.next_pts_after(4), None);
+    b.drain(3);
+    assert_eq!(b.last_pts_at(0), None);
+    assert_eq!(b.next_pts_after(0), Some((1, third)));
+    let (at, facts) = b.mark_at(0).expect("the second packet covers the front");
+    assert_eq!((at, facts.source.map(|s| s.byte)), (0, Some(20)));
+}

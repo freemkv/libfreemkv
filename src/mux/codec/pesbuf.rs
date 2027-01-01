@@ -60,28 +60,11 @@ thread_local! {
     pub(crate) static MARK_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-// The facts of the packet covering `off` within a PesBuf::marks_snapshot.
-// Same at-or-before rule as PesBuf::facts_at, for a scanner holding a
-// snapshot rather than the buffer.
-pub(crate) fn facts_for(marks: &[(usize, PesFacts)], off: usize) -> PesFacts {
-    let mut found = PesFacts::default();
-    for &(at, facts) in marks {
-        #[cfg(test)]
-        MARK_WORK.with(|c| c.set(c.get() + 1));
-        if at > off {
-            break;
-        }
-        found = facts;
-    }
-    found
-}
-
 /// Internal hard cap on buffered bytes — defense-in-depth, mirroring
 /// reorder.rs's `MAX_GOP_BYTES`/`MAX_GOP_FRAMES`. Even a caller that never
 /// drains (a misbehaving or crafted-input codec) cannot grow this buffer
 /// without bound: a push past the cap drops the OLDEST bytes to make room,
-/// rebasing marks through `drain` so attribution of the surviving bytes stays
-/// correct. Real callers cap their own access units far below this (DTS at 64
+/// through `drain`, so attribution of the surviving bytes stays correct. Real callers cap their own access units far below this (DTS at 64
 /// KiB), so this only ever fires on pathological input. Bounding the bytes also
 /// bounds the mark count, since every mark is anchored to at least one byte.
 const MAX_BUFFERED_BYTES: usize = 16 * 1024 * 1024;
@@ -93,9 +76,13 @@ pub(crate) struct PesBuf {
     /// Read cursor: `buf[..head]` is consumed. `drain` advances it instead of moving the
     /// rest of the buffer per access unit; the dead prefix is compacted away in bulk.
     head: usize,
-    /// `(offset of this PES's first byte from the front, its facts)`, ascending.
-    /// Offsets are relative to the current front and are rebased on `drain`.
-    marks: std::collections::VecDeque<(usize, PesFacts)>,
+    /// Bytes drained so far: the absolute offset of the front.
+    base: u64,
+    /// `(absolute offset of this PES's first byte, its facts)`, ascending. The first covers
+    /// the front of the buffer.
+    marks: std::collections::VecDeque<(u64, PesFacts)>,
+    /// The marks that carry a timestamp: `(absolute offset, ns)`.
+    timed: std::collections::VecDeque<(u64, i64)>,
 }
 
 /// Consumed bytes `PesBuf` lets build up before one compacting move, once they are also
@@ -107,7 +94,9 @@ impl PesBuf {
         Self {
             buf: Vec::with_capacity(n),
             head: 0,
+            base: 0,
             marks: std::collections::VecDeque::new(),
+            timed: std::collections::VecDeque::new(),
         }
     }
 
@@ -118,7 +107,7 @@ impl PesBuf {
         if pes.data.is_empty() {
             return;
         }
-        self.marks.push_back((self.len(), PesFacts::of(pes)));
+        self.add_mark(PesFacts::of(pes));
         self.buf.extend_from_slice(&pes.data);
         self.enforce_cap();
     }
@@ -130,14 +119,14 @@ impl PesBuf {
         if data.is_empty() {
             return;
         }
-        self.marks.push_back((self.len(), facts));
+        self.add_mark(facts);
         self.buf.extend_from_slice(data);
         self.enforce_cap();
     }
 
     /// Enforce [`MAX_BUFFERED_BYTES`] by dropping the oldest bytes when a push
-    /// overflows it. `drain` rebases the marks, so the surviving bytes keep
-    /// correct attribution and the mark count stays bounded with the bytes.
+    /// overflows it. `drain` forgets the marks left behind, so the surviving bytes
+    /// keep correct attribution and the mark count stays bounded with the bytes.
     fn enforce_cap(&mut self) {
         if self.len() > MAX_BUFFERED_BYTES {
             let overflow = self.len() - MAX_BUFFERED_BYTES;
@@ -145,20 +134,47 @@ impl PesBuf {
         }
     }
 
+    fn add_mark(&mut self, facts: PesFacts) {
+        let at = self.base + self.len() as u64;
+        self.marks.push_back((at, facts));
+        if let Some(ns) = facts.presentation_ns() {
+            self.timed.push_back((at, ns));
+        }
+    }
+
+    // Offset from the front (0 if it began before it) and facts of the PES covering `off`.
+    pub(crate) fn mark_at(&self, off: usize) -> Option<(usize, PesFacts)> {
+        #[cfg(test)]
+        MARK_WORK.with(|c| c.set(c.get() + 1));
+        let abs = self.base + off as u64;
+        let i = self.marks.partition_point(|m| m.0 <= abs).checked_sub(1)?;
+        let (at, facts) = self.marks[i];
+        Some((at.saturating_sub(self.base) as usize, facts))
+    }
+
+    // The last timestamp of a PES beginning at or before `off`.
+    pub(crate) fn last_pts_at(&self, off: usize) -> Option<i64> {
+        #[cfg(test)]
+        MARK_WORK.with(|c| c.set(c.get() + 1));
+        let abs = self.base + off as u64;
+        let i = self.timed.partition_point(|m| m.0 <= abs).checked_sub(1)?;
+        Some(self.timed[i].1)
+    }
+
+    // The first timestamp of a PES beginning after `off`, and where that PES begins.
+    pub(crate) fn next_pts_after(&self, off: usize) -> Option<(usize, i64)> {
+        #[cfg(test)]
+        MARK_WORK.with(|c| c.set(c.get() + 1));
+        let abs = self.base + off as u64;
+        let &(at, ns) = self.timed.get(self.timed.partition_point(|m| m.0 <= abs))?;
+        Some(((at - self.base) as usize, ns))
+    }
+
     // The facts of the PES that carried the byte at `off`: the last mark at or
     // before it. Defaults when the buffer holds bytes that predate any mark
     // (a parser that seeded it directly).
     pub(crate) fn facts_at(&self, off: usize) -> PesFacts {
-        let mut found = PesFacts::default();
-        for &(at, facts) in &self.marks {
-            #[cfg(test)]
-            MARK_WORK.with(|c| c.set(c.get() + 1));
-            if at > off {
-                break;
-            }
-            found = facts;
-        }
-        found
+        self.mark_at(off).map(|m| m.1).unwrap_or_default()
     }
 
     /// The facts of the PES that carried the byte at the FRONT of the buffer —
@@ -180,8 +196,8 @@ impl PesBuf {
         self.len() == 0
     }
 
-    // Consume `n` bytes from the front, rebasing marks onto the new front. The mark covering
-    // the new byte at offset 0 is retained even though its packet started earlier.
+    // Consume `n` bytes from the front. The mark covering the new byte at offset 0 is
+    // retained even though its packet started earlier.
     pub(crate) fn drain(&mut self, n: usize) {
         let n = n.min(self.len());
         if n == 0 {
@@ -195,15 +211,16 @@ impl PesBuf {
             self.buf.drain(..self.head);
             self.head = 0;
         }
-        let covering = self.facts_at(n);
-        #[cfg(test)]
-        MARK_WORK.with(|c| c.set(c.get() + self.marks.len()));
-        self.marks.retain(|&(at, _)| at > n);
-        for m in &mut self.marks {
-            m.0 -= n;
+        self.base += n as u64;
+        // Keep the mark covering the new front, though its packet started earlier.
+        while self.marks.get(1).is_some_and(|m| m.0 <= self.base) {
+            #[cfg(test)]
+            MARK_WORK.with(|c| c.set(c.get() + 1));
+            self.marks.pop_front();
         }
-        if self.marks.front().map(|&(at, _)| at) != Some(0) {
-            self.marks.push_front((0, covering));
+        let first = self.marks.front().map_or(self.base, |m| m.0);
+        while self.timed.front().is_some_and(|m| m.0 < first) {
+            self.timed.pop_front();
         }
     }
 
@@ -214,7 +231,9 @@ impl PesBuf {
     pub(crate) fn seed(&mut self, data: &[u8]) {
         self.buf.clear();
         self.head = 0;
+        self.base = 0;
         self.marks.clear();
+        self.timed.clear();
         self.buf.extend_from_slice(data);
     }
 
@@ -234,22 +253,15 @@ impl PesBuf {
     /// for exercising mark bookkeeping directly.
     #[cfg(test)]
     pub(crate) fn mark_here(&mut self, facts: PesFacts) {
-        self.marks.push_back((self.len(), facts));
-    }
-
-    // The marks, for a scanner resolving facts at several offsets while the
-    // buffer's bytes are borrowed elsewhere. Use with facts_for, which applies
-    // the same at-or-before rule as PesBuf::facts_at.
-    pub(crate) fn marks_snapshot(&self) -> Vec<(usize, PesFacts)> {
-        #[cfg(test)]
-        MARK_WORK.with(|c| c.set(c.get() + self.marks.len()));
-        self.marks.iter().copied().collect()
+        self.add_mark(facts);
     }
 
     pub(crate) fn clear(&mut self) {
         self.buf.clear();
         self.head = 0;
+        self.base = 0;
         self.marks.clear();
+        self.timed.clear();
     }
 }
 
