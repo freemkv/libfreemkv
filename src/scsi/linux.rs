@@ -358,6 +358,12 @@ impl Reopener {
             }
             let fd = SgIoTransport::open_fd(&path);
             if fd < 0 {
+                tracing::warn!(
+                    target: "freemkv::scsi",
+                    device = %path.display(),
+                    errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
+                    "the drive was found again but could not be opened"
+                );
                 continue;
             }
             if !is_it(device_of(fd)) {
@@ -452,7 +458,7 @@ impl SgIoTransport {
                 target: "freemkv::scsi",
                 device = %path,
                 waited_ms = t0.elapsed().as_millis() as u64,
-                "no device handle after a transport fault; the drive was not found again"
+                "no device handle after a transport fault; the drive was not found again or could not be opened"
             );
             return Err(Error::DeviceNotFound { path });
         };
@@ -674,8 +680,6 @@ impl SgIoTransport {
         c_path
     }
 
-    /// Resolve /dev/sr* -> /dev/sg* via sysfs. If already sg, returns as-is.
-    /// Falls back to the original path if resolution fails.
     /// The sg node to open for `device`: links and /dev/sr* are resolved. The sr node itself where
     /// its sg node is not there, and `device` as given if it is neither.
     fn resolve_to_sg(device: &Path) -> std::path::PathBuf {
