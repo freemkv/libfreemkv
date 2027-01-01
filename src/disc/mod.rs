@@ -2534,6 +2534,7 @@ impl Disc {
 
     fn scan_live(session: &mut Drive, opts: &ScanOptions) -> Result<Self> {
         let dvd = session.disc_is_dvd()?;
+        session.set_css_unlocked(false);
         // Max read speed; removes riplock on DVD.
         match session.raise_speed()? {
             Some(kbs) => {
@@ -2641,7 +2642,7 @@ impl Disc {
             crate::unlock_bridge::run_bus(s, &drive_id, freemkv_unlock::DiscKind::Css)
         })?;
         match res {
-            Ok(Some(_)) => {}
+            Ok(Some(_)) => session.set_css_unlocked(true),
             Ok(None) => tracing::warn!(
                 target: "freemkv::scan",
                 "CSS bus-auth unlock declined; scrambled sectors may be unavailable"
@@ -3937,9 +3938,9 @@ impl Disc {
                         .as_ref()
                         .is_none_or(|e| encrypt::handshake_class_error(e).is_none())
             }
-            // CSS bus-auth runs for EVERY DVD during scan and isn't tracked
-            // separately: this reports the MEDIUM engaged, not a per-rip success.
-            BusRoute::CssAuth => self.format == DiscFormat::Dvd,
+            // The scan's CSS bus-auth, as the drive answered it. A DVD without it may still rip:
+            // an unscrambled disc needs none.
+            BusRoute::CssAuth => self.format == DiscFormat::Dvd && drive.css_unlocked(),
         }
     }
 

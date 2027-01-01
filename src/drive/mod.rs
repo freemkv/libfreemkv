@@ -95,6 +95,8 @@ pub struct Drive {
     /// `None` means no unlocker matched and the drive runs in stock mode
     /// (host-cert AACS handshake carries discs).
     unlocked_by: Option<&'static str>,
+    // Whether the last scan's CSS bus-auth succeeded.
+    css_unlocked: bool,
     /// The OEM Volume ID the matching unlocker returned from `unlock()` at
     /// `init()`, stashed for the AACS handshake phase (which reads it via
     /// [`Drive::oem_vid`] instead of a separate VID read). `None` when no
@@ -295,6 +297,7 @@ impl Drive {
         Drive {
             scsi,
             unlocked_by: None,
+            css_unlocked: false,
             oem_vid: None,
             tray_released: false,
             drive_id: DriveId {
@@ -407,6 +410,7 @@ impl Drive {
     // The unlock and the session are void: whatever comes next is set up from nothing.
     fn forget_setup(&mut self) {
         self.unlocked_by = None;
+        self.css_unlocked = false;
         self.oem_vid = None;
         self.bus_stage = crate::sector::bus_removal::BusStage::Passthrough;
         self.bus_gate = None;
@@ -934,6 +938,15 @@ impl Drive {
         self.unlocked_by
     }
 
+    // Whether the last scan's CSS bus-auth succeeded on this drive.
+    pub(crate) fn css_unlocked(&self) -> bool {
+        self.css_unlocked
+    }
+
+    pub(crate) fn set_css_unlocked(&mut self, done: bool) {
+        self.css_unlocked = done;
+    }
+
     /// Whether an unlocker claims this drive by identity:
     /// [`claimed_by`](Self::claimed_by)`.is_some()`.
     pub fn has_profile(&self) -> bool {
@@ -1361,6 +1374,7 @@ impl Drive {
             }
             Err(freemkv_unlock::UnlockError::Transport) => {
                 self.unlocked_by = None;
+                self.css_unlocked = false;
                 // The faulting command and its real error were logged by the unlock adapter.
                 tracing::warn!(
                     target: "freemkv::drive",
@@ -1435,6 +1449,7 @@ impl Drive {
                 return r;
             }
             self.unlocked_by = None;
+            self.css_unlocked = false;
             self.oem_vid = None;
             unlocked_now = false;
         }
@@ -1443,6 +1458,7 @@ impl Drive {
             // session, is gone.
             if !unlocked_now {
                 self.unlocked_by = None;
+                self.css_unlocked = false;
                 self.oem_vid = None;
             }
             self.bus_stage = crate::sector::bus_removal::BusStage::Passthrough;
@@ -1464,6 +1480,7 @@ impl Drive {
     // unlocker claims by identity then runs in stock mode, and the log says so.
     fn note_not_unlocked(&mut self, error: Option<&freemkv_unlock::UnlockError>) {
         self.unlocked_by = None;
+        self.css_unlocked = false;
         if let Some(unlocker) = self.claimed_by() {
             tracing::warn!(
                 target: "freemkv::drive",

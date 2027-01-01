@@ -770,6 +770,7 @@ fn bus_route_css_auth_for_a_dvd() {
     let mut dvd = scan_cert_disc(0x10, true, None, no_host_cert());
     dvd.format = DiscFormat::Dvd;
     let mut drive = crate::drive::Drive::from_transport_for_test(Box::new(NullScsi));
+    drive.set_css_unlocked(true);
     let (matrix, route) = matrix_and_route(&dvd, &drive);
     assert_eq!(matrix, [false, false, false, true]);
     assert_eq!(route, Some(BusRoute::CssAuth));
