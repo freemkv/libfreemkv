@@ -1810,11 +1810,28 @@ fn an_unreadable_file_entry_loses_that_file_not_the_tree() {
     assert!(!res.complete && !res.halted);
 }
 
+// A bus that dies at the second read of one sector: from then on every read fails.
+struct DiesAt(MemDisc, u32, u32);
+impl SectorSource for DiesAt {
+    fn read_sectors(&mut self, lba: u32, n: u16, buf: &mut [u8], r: bool) -> Result<usize> {
+        if lba == self.1 {
+            self.2 += 1;
+        }
+        if self.2 > 1 {
+            return Err(Error::DiscRead {
+                sector: lba as u64,
+                status: Some(crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE),
+                sense: None,
+            });
+        }
+        self.0.read_sectors(lba, n, buf, r)
+    }
+}
+
 // A dead bus while locating a file is not a damaged entry: the run fails.
 #[test]
 fn a_transport_failure_locating_a_file_entry_fails_the_run() {
-    let status = Some(crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE);
-    let mut disc = FailAt(two_clip_disc(), PART_START + 24, status, 0);
+    let mut disc = DiesAt(two_clip_disc(), PART_START + 24, 0);
     let out = TmpDir::new("dead_bus_fe");
     let r = clear_disc().extract_tree(
         &mut disc,

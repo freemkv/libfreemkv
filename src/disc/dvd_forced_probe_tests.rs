@@ -479,3 +479,18 @@ fn a_bad_sector_is_not_read_again_for_every_title() {
     }
     assert!(reader.reads <= 2, "{} reads", reader.reads);
 }
+
+#[test]
+fn a_title_whose_own_cells_give_the_key_is_still_probed() {
+    let mut sectors = scrambled_sectors();
+    sectors.resize(64, vec![0u8; 2048]);
+    sectors.extend(scrambled_sectors());
+    let mut reader = SmallReadsFail {
+        image: Image(sectors.concat()),
+        below: 64,
+    };
+    let mut cache = DvdForcedProbeCache::default();
+    forced_over(&mut reader, &[(0, 64)], &mut cache);
+    forced_over(&mut reader, &[(0, 63)], &mut cache);
+    assert!(forced_over(&mut reader, &[(64, 3), (0, 64)], &mut cache));
+}
