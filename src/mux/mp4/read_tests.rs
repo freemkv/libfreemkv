@@ -3695,3 +3695,12 @@ fn a_subpicture_track_is_reported() {
         .count();
     assert_eq!(warns, 1);
 }
+
+#[test]
+fn a_run_counts_once_for_each_of_its_samples() {
+    let runs = [(1000, 1001), (1, 2002), (1, 3003)];
+    assert_eq!(
+        super::frame_rate_from_stts(24_000, &runs),
+        FrameRate::F23_976
+    );
+}

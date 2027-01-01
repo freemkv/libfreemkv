@@ -7172,3 +7172,28 @@ fn audio_between_the_in_mark_and_the_first_keyframe_keeps_its_time() {
     let times: Vec<i64> = all_block_timestamps(&data).iter().map(|b| b.2).collect();
     assert_eq!(times, [5000, 0, 2000, 4000, 6000]);
 }
+
+#[test]
+fn a_title_without_a_keyframe_is_skipped_and_reported() {
+    let tracks = [make_video_track()];
+    let shared = Arc::new(Mutex::new(Cursor::new(Vec::new())));
+    let writer = SharedWriter(shared.clone());
+    let mut muxer = MkvMuxer::new(writer, &tracks, None, 0.0, &[]).unwrap();
+    for i in 0..150 {
+        muxer
+            .write_frame(0, i * 41_666_667, false, &[0xBB; 8], None, None)
+            .unwrap();
+    }
+    let (result, events) = crate::testlog::capture(|| muxer.finish());
+    let err = result.unwrap_err();
+    assert_eq!(
+        crate::error::error_code(&err),
+        Some(crate::error::E_MKV_INVALID)
+    );
+    assert!(crate::error::is_skippable_title_stub(&err));
+    let warned = events.iter().filter(|e| {
+        e.level == tracing::Level::WARN
+            && e.message().contains("every frame of the title was dropped")
+    });
+    assert_eq!(warned.count(), 1);
+}
