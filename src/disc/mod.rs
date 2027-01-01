@@ -28,6 +28,7 @@ mod scan_reads;
 pub(crate) use scan_reads::ScanReads;
 mod selection;
 mod selection_partition;
+pub(crate) use selection::DeclaredTrack;
 pub use selection::{ContentSegment, EpisodeEvidence, TitleSelectionEvidence};
 #[cfg(test)]
 pub(crate) mod scan_order_tests;

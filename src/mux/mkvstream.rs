@@ -779,9 +779,10 @@ impl MkvStream {
     }
 
     /// Like [`Self::create`], with `FlagDefault=1` on the first primary audio track in
-    /// `default_audio_language`. When absent or unmatched, the disc's first primary track
-    /// has it, unless that is a commentary, descriptive or other track beside the main
-    /// programme: then the first normal primary track, if the title has one.
+    /// `default_audio_language`. When absent or unmatched, the first audio track the source
+    /// container flags as default has it; for a disc, the first primary track, unless that
+    /// is a commentary, descriptive or other track beside the main programme: then the
+    /// first normal primary track, if the title has one.
     pub(crate) fn create_with_default_audio(
         writer: Box<dyn WriteSeek + Send>,
         title: &DiscTitle,
@@ -816,6 +817,14 @@ impl MkvStream {
         let mut stream_to_track: Vec<Option<usize>> = Vec::with_capacity(title.streams.len());
         let excluded = super::ps::UnstoredExtensions::new(title, "Matroska");
         let mut unmapped = false;
+        let declared = |s: &Stream| {
+            let pid = pid_of(s);
+            title
+                .selection_evidence
+                .declared
+                .iter()
+                .find(|d| d.pid == pid)
+        };
         for (idx, s) in title.streams.iter().enumerate() {
             if Some(idx) == skip_stream_idx {
                 stream_to_track.push(None);
@@ -832,6 +841,9 @@ impl MkvStream {
                 stream_to_track.push(None);
                 continue;
             };
+            if let Some(d) = declared(s) {
+                apply_declared(&mut track, s, d);
+            }
             // Only first video and first audio are default
             if track.is_default {
                 match track.track_type {
@@ -873,6 +885,18 @@ impl MkvStream {
                 // The code asked for wins; else its general language, or a member of it.
                 first(&|lang| lang == pref)
                     .or_else(|| first(&|lang| crate::labels::same_language(lang, &pref)))
+            })
+            // Else the first audio track the source container itself flags as default.
+            .or_else(|| {
+                title
+                    .streams
+                    .iter()
+                    .zip(&stream_to_track)
+                    .find_map(|(s, t)| {
+                        let flagged =
+                            matches!(s, Stream::Audio(_)) && declared(s).is_some_and(|d| d.default);
+                        t.filter(|_| flagged)
+                    })
             });
         if chosen_audio.is_none()
             && let Some(cur) = tracks
@@ -1373,6 +1397,8 @@ fn apply_coding_to_track(
             );
             track.interlaced = false;
         }
+        // Not measured, but declared by the source container: that stands.
+        None if track.field_order != ebml::FIELD_ORDER_UNDETERMINED => {}
         None if video_picture_seen => {
             tracing::warn!(
                 target: "mux",
@@ -1394,6 +1420,25 @@ fn apply_coding_to_track(
             );
             track.field_order = ebml::FIELD_ORDER_UNDETERMINED;
         }
+    }
+}
+
+// Carry on what the source container declares of a video track: the coded size its resolution
+// bucket only approximates, and its field order.
+fn apply_declared(track: &mut MkvTrack, s: &Stream, d: &DeclaredTrack) {
+    let Stream::Video(v) = s else { return };
+    if let (Some((w, h)), Some(bucket)) = (d.pixels, v.resolution.pixels()) {
+        // No display aspect means the bucket's own shape (see `VideoMeta::display_aspect`).
+        let (an, ad) = v
+            .display_aspect
+            .filter(|&(n, d)| n > 0 && d > 0)
+            .unwrap_or(bucket);
+        let dw = (u64::from(h) * u64::from(an) + u64::from(ad) / 2) / u64::from(ad);
+        (track.pixel_width, track.pixel_height) = (w, h);
+        (track.display_width, track.display_height) = (u32::try_from(dw).unwrap_or(w).max(1), h);
+    }
+    if let Some(order) = d.field_order {
+        track.field_order = order;
     }
 }
 
@@ -1857,6 +1902,7 @@ fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Result<MkvHea
     let mut codec_privates: Vec<(u16, Vec<u8>)> = Vec::new();
     let mut codec_private_bytes = 0usize;
     let mut tracks = TrackTable::default();
+    let mut declared: Vec<DeclaredTrack> = Vec::new();
     let r = &mut Counted { inner: r, pos: 0 };
 
     let (id, size, _) = ebml::read_element_header(r)?;
@@ -1968,6 +2014,7 @@ fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Result<MkvHea
                             // to, in the SAME order, so block routing never has to
                             // guess that TrackNumbers are 1..=N.
                             streams.push(s);
+                            declared.push(t.declared);
                             tracks.push(
                                 t.number,
                                 t.default_duration_ns,
@@ -2033,6 +2080,9 @@ fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Result<MkvHea
         );
     }
     assign_free_pids(&mut streams);
+    for (d, s) in declared.iter_mut().zip(&streams) {
+        d.pid = pid_of(s);
+    }
 
     // Clamp the (untrusted) scale to a positive i64 for the tick→ns multiply on
     // the read path; default to 1 ms if absent or absurd. Duration and the probe use the
@@ -2055,7 +2105,10 @@ fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Result<MkvHea
         last_cue_secs: None,
     };
     let disc_title = DiscTitle {
-        selection_evidence: Default::default(),
+        selection_evidence: TitleSelectionEvidence {
+            declared,
+            ..Default::default()
+        },
         playlist: title,
         duration_secs: duration_secs.unwrap_or(0.0),
         streams,
@@ -2194,6 +2247,15 @@ fn ts_pid_for_track(tnum: u16) -> io::Result<u16> {
     })
 }
 
+fn pid_of(s: &crate::disc::Stream) -> u16 {
+    use crate::disc::Stream;
+    match s {
+        Stream::Video(v) => v.pid,
+        Stream::Audio(a) => a.pid,
+        Stream::Subtitle(t) => t.pid,
+    }
+}
+
 // Give every stream without a PID the lowest free one of the audio/subtitle range.
 fn assign_free_pids(streams: &mut [crate::disc::Stream]) {
     use crate::disc::Stream;
@@ -2227,6 +2289,8 @@ struct ParsedTrack {
     pcm: Option<PcmIn>,
     pcm_infer: Option<PcmInfer>,
     probe: MkvProbeTrack,
+    // What a remux carries on beside the stream itself.
+    declared: DeclaredTrack,
     // ContentEncodings to undo on each frame.
     decode: Vec<Decode>,
     // Encrypted / unsupported compression: carried as no stream, its blocks counted.
@@ -2369,6 +2433,8 @@ struct VideoMeta {
     // (matrix, transfer, primaries, range) as declared; `None` = no Colour element.
     colour: Option<[Option<u64>; 4]>,
     interlaced: bool,
+    // FieldOrder as stored, when it names one.
+    field_order: Option<u8>,
     // Colour carries MasteringMetadata, MaxCLL or MaxFALL, which a remux does not carry on.
     static_hdr: bool,
 }
@@ -2387,6 +2453,13 @@ impl VideoMeta {
             Resolution::R1080p if self.interlaced => Resolution::R1080i,
             res => res,
         }
+    }
+
+    // The coded size, when `res` cannot stand for it; a side past 16 bits is damage.
+    fn off_bucket_size(&self, res: Resolution) -> Option<(u32, u32)> {
+        let (w, h) = (self.pixel_width, self.pixel_height);
+        let sane = (1..=0xFFFF).contains(&w) && (1..=0xFFFF).contains(&h);
+        (sane && res.pixels() != Some((w, h))).then_some((w, h))
     }
 
     // Display shape as a reduced `(w, h)` when it differs from the writer's pixel grid for `res`.
@@ -2453,6 +2526,13 @@ fn parse_video(r: &mut impl Read, size: u64) -> io::Result<VideoMeta> {
             PIXEL_CROP_RIGHT => v.crop[3] = read_uint_bounded(r, cs)?,
             ebml::FLAG_INTERLACED => {
                 v.interlaced = read_uint_bounded(r, cs)? == ebml::INTERLACED_INTERLACED;
+            }
+            // 1/9 top field first, 6/14 bottom field first (RFC 9559 FieldOrder); the other
+            // values name no order.
+            ebml::FIELD_ORDER => {
+                v.field_order = u8::try_from(read_uint_bounded(r, cs)?)
+                    .ok()
+                    .filter(|o| matches!(o, 1 | 6 | 9 | 14));
             }
             ebml::COLOUR => {
                 let mut c = [None; 4];
@@ -2712,6 +2792,7 @@ fn parse_track(r: &mut impl Read, size: u64) -> io::Result<ParsedTrack> {
     // RFC 9559 5.1.4.1.28.3: Channels defaults to 1.
     let (mut sr, mut ch, mut forced) = (0.0f64, 1u8, false);
     let mut bit_depth = 0u64;
+    let mut flag_default = true; // RFC 9559: FlagDefault defaults to 1.
     let mut codec_priv: Option<Vec<u8>> = None;
     let mut enc = Encodings::default();
     let mut dv_bl: Option<bool> = None;
@@ -2758,6 +2839,7 @@ fn parse_track(r: &mut impl Read, size: u64) -> io::Result<ParsedTrack> {
             LANGUAGE_BCP47 => bcp47 = Some(read_string_bounded(r, cs)?),
             ebml::TRACK_NAME => name = read_string_bounded(r, cs)?,
             ebml::FLAG_FORCED => forced = read_uint_bounded(r, cs)? != 0,
+            ebml::FLAG_DEFAULT => flag_default = read_uint_bounded(r, cs)? != 0,
             ebml::VIDEO => video = parse_video(r, cs)?,
             // Optional metadata: a mapping that does not parse is ignored, not fatal.
             ebml::BLOCK_ADDITION_MAPPING if cs <= MAX_STRING_LEN => {
@@ -2885,6 +2967,14 @@ fn parse_track(r: &mut impl Read, size: u64) -> io::Result<ParsedTrack> {
         Codec::Unknown(0)
     };
     let res = video.resolution();
+    let pixels = if ttype == 1 {
+        video.off_bucket_size(res)
+    } else {
+        None
+    };
+    let field_order = video
+        .field_order
+        .filter(|_| ttype == 1 && res.is_interlaced());
     let chs = AudioChannels::from_count(ch);
     // The standard rate within 0.1% of SamplingFrequency; any other rate is Unknown, never a
     // neighbouring bucket.
@@ -2939,8 +3029,8 @@ fn parse_track(r: &mut impl Read, size: u64) -> io::Result<ParsedTrack> {
                 color_space: cicp.map_or(ColorSpace::Bt709, |c| {
                     color_space_from_primaries(c.primaries)
                 }),
-                // The writer sizes pixels from the resolution bucket, so any other
-                // shape (scope, anamorphic) travels as the display aspect.
+                // The shape travels as a ratio; the coded size, where the bucket is not it, as
+                // `DeclaredTrack::pixels`.
                 display_aspect: video.display_aspect(res),
                 secondary: is_secondary,
                 label: name.into(),
@@ -2981,6 +3071,12 @@ fn parse_track(r: &mut impl Read, size: u64) -> io::Result<ParsedTrack> {
         pcm,
         pcm_infer: infer,
         probe,
+        declared: DeclaredTrack {
+            pid: ts_pid,
+            default: flag_default,
+            pixels,
+            field_order,
+        },
         decode: enc.frames,
         undecodable: enc.undecodable,
     })

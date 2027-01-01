@@ -70,7 +70,8 @@ impl ContentSegment {
     }
 }
 
-/// Authored content segments and episode-roster membership, attached to stable title identity.
+/// Authored content segments and episode-roster membership, attached to stable title identity,
+/// and, for a container source, what its track table declares.
 /// It may gain fields: outside this crate, start from `Default` and set them.
 ///
 /// ```
@@ -94,6 +95,21 @@ pub struct TitleSelectionEvidence {
     /// version of the same video lists them (say, the other language's). They come after
     /// the title's own tracks and say nothing about which version this is.
     pub unlisted: Vec<u16>,
+    /// What a source container's own track table declares, by PID, for a remux to carry on.
+    /// Empty for a disc.
+    pub(crate) declared: Vec<DeclaredTrack>,
+}
+
+/// Facts of one container track that no public stream field holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeclaredTrack {
+    pub(crate) pid: u16,
+    /// Whether the track is flagged as a default one.
+    pub(crate) default: bool,
+    /// Coded size, when it is not the one the stream's `Resolution` stands for.
+    pub(crate) pixels: Option<(u32, u32)>,
+    /// Matroska FieldOrder of an interlaced video track.
+    pub(crate) field_order: Option<u8>,
 }
 
 #[cfg(test)]
