@@ -629,8 +629,8 @@ fn find_binding_classes_in(
     budget: &mut u64,
 ) -> Vec<(String, usize)> {
     const MIN_GETSTATIC: usize = 4;
-    // `(entry name, getstatic count, reads an audio CodingType)`.
-    let mut candidates: Vec<(String, usize, bool)> = Vec::new();
+    // `(entry name, getstatic count, audio CodingTypes, lists subtitles)`.
+    let mut candidates: Vec<(String, usize, usize, bool)> = Vec::new();
     classes.for_each(budget, |class_name, class| {
         // A master enum's own <clinit> reads every constant into $VALUES; it is not a binding.
         if class
@@ -641,8 +641,8 @@ fn find_binding_classes_in(
         }
         let count = count_master_enum_getstatic(class, master_enum_classes);
         if count >= MIN_GETSTATIC {
-            let audio = reads_audio_coding_type(class);
-            candidates.push((class_name.to_string(), count, audio));
+            let (audio, subtitles) = lists(class, master_enum_classes);
+            candidates.push((class_name.to_string(), count, audio, subtitles));
         }
     });
     candidates.sort_by_key(|c| std::cmp::Reverse(c.1));
@@ -657,38 +657,68 @@ fn find_binding_classes_in(
         .take(4)
         .take_while(|c| c.1 >= (top * 2) / 5) // 40%
         .count();
-    let dropped = candidates.split_off(keep);
+    let mut dropped = candidates.split_off(keep);
     // A disc with many subtitles and few audios: the audio table is small, not noise.
-    if !candidates.iter().any(|c| c.2) {
-        candidates.extend(dropped.into_iter().find(|c| c.2));
+    if !candidates.iter().any(|c| c.2 > 0)
+        && let Some(i) = dropped.iter().position(|c| c.2 > 0)
+    {
+        candidates.push(dropped.remove(i));
+    }
+    // And the mirror: many audios and few subtitles.
+    if candidates.iter().any(|c| c.2 > 0)
+        && !candidates.iter().any(|c| c.3)
+        && let Some(i) = dropped.iter().position(|c| c.2 == 0)
+    {
+        candidates.push(dropped.remove(i));
+    }
+    for (class, count, ..) in &dropped {
+        tracing::debug!(class = ?class, count, "deluxe: class below the binding cut, not read");
     }
     candidates
         .into_iter()
-        .map(|(name, n, _)| (name, n))
+        .map(|(name, n, ..)| (name, n))
         .collect()
 }
 
-// Whether this class's `<clinit>` reads an AUDIO `CodingType`: an audio binding table does.
-fn reads_audio_coding_type(class: &ClassFile) -> bool {
+// What this class's `<clinit>` states it lists: how many audio `CodingType`s it reads, and
+// whether it lists subtitles (a subtitle `CodingType`, or a constructor taking a master enum
+// and no `CodingType`).
+fn lists(class: &ClassFile, master_enum_classes: &HashSet<&str>) -> (usize, bool) {
+    let (mut audio, mut subtitles) = (0, false);
     let Some(code) = clinit(class) else {
-        return false;
+        return (audio, subtitles);
     };
     for insn in code.instructions() {
-        if insn.opcode != GETSTATIC {
+        if insn.opcode != GETSTATIC && insn.opcode != INVOKESPECIAL {
             continue;
         }
-        let member = insn
+        let Some(member) = insn
             .cp_index()
-            .and_then(|i| class.constant_pool.member_ref(i));
-        if member.is_some_and(|m| {
-            m.class_name == BD_CODING_TYPE_CLASS
-                && m.name.len() <= MAX_NAME_BYTES
-                && matches!(coding_slot(m.name), Some(CodingSlot::Audio))
-        }) {
-            return true;
+            .and_then(|i| class.constant_pool.member_ref(i))
+        else {
+            continue;
+        };
+        if insn.opcode == GETSTATIC {
+            if member.class_name == BD_CODING_TYPE_CLASS && member.name.len() <= MAX_NAME_BYTES {
+                match coding_slot(member.name) {
+                    Some(CodingSlot::Audio) => audio += 1,
+                    Some(CodingSlot::Subtitle) => subtitles = true,
+                    _ => {}
+                }
+            }
+        } else if member.name == "<init>"
+            && member.descriptor.len() <= MAX_DESCRIPTOR_BYTES
+            && !member.descriptor.contains('[')
+            && !member.descriptor.contains(BD_CODING_TYPE_CLASS)
+        {
+            // Each `L<class>;` parameter of the descriptor.
+            subtitles |= member.descriptor.split(';').any(|part| {
+                part.split_once('L')
+                    .is_some_and(|(_, class)| master_enum_classes.contains(class))
+            });
         }
     }
-    false
+    (audio, subtitles)
 }
 
 /// Count `getstatic` instructions in this class's `<clinit>` whose
