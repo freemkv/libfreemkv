@@ -1375,7 +1375,7 @@ fn a_held_access_unit_is_not_rescanned_from_its_first_frame_every_packet() {
 fn a_discontinuity_ends_the_held_access_unit() {
     let mut parser = Ac3Parser::new();
 
-    // Open an access unit and extend it, so a HeldAu exists describing
+    // Open an access unit and extend it, so a held unit exists describing
     // offsets into a large buffer.
     assert!(
         parser
@@ -1393,7 +1393,7 @@ fn a_discontinuity_ends_the_held_access_unit() {
     }
 
     // The gap. Its post-gap payload is deliberately far SHORTER than the
-    // held unit's bytes, so a stale HeldAu indexes past its end.
+    // held unit's bytes, so a stale held unit indexes past its end.
     let mut gap = make_eac3_pes(eac3_substream_frame(0, 0));
     gap.discontinuity = true;
     let pre = parser.parse(&gap);
@@ -1406,7 +1406,7 @@ fn a_discontinuity_ends_the_held_access_unit() {
 }
 
 // An access unit that keeps gaining substreams past MAX_AC3_BUF is dropped WITH its held
-// state, so the next PES starts clean instead of resuming a stale HeldAu.
+// state, so the next PES starts clean instead of resuming a stale held unit.
 #[test]
 fn an_oversized_held_access_unit_is_dropped_with_its_held_state() {
     const PER_PES: usize = 128;
@@ -1425,7 +1425,7 @@ fn an_oversized_held_access_unit_is_dropped_with_its_held_state() {
     assert_eq!(parser.acc.len(), 0, "the oversized carry-over is dropped");
     assert_eq!(parser.dropped_frames(), 1);
 
-    // A stale HeldAu (end ~1 MiB) would index past this 256-byte buffer.
+    // A stale held unit (end ~1 MiB) would index past this 256-byte buffer.
     assert!(
         parser
             .parse(&make_eac3_pes(eac3_substream_frame(0, 0)))

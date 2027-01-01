@@ -113,7 +113,7 @@ pub struct Ac3Parser {
     /// The access unit held open across the last PES boundary, ALREADY scanned. The
     /// carry-over begins at its first byte, so the next call resumes after it instead of
     /// sizing and CRC-checking it again.
-    held: Option<HeldAu>,
+    held: Option<PendingAu>,
     /// `head_key` of the last good frame that began an access unit.
     head: Option<[u8; 2]>,
     /// The last good access unit: what lost bytes are measured in.
@@ -285,21 +285,21 @@ impl Ac3Parser {
     }
 
     // Scan `acc` for (E-)AC-3 syncframes and group them into access units, closing each only
-    // at the next `substreamid`-0 independent substream.
+    // at the next `substreamid`-0 independent substream. `own` is the timestamp of the PES just
+    // added. Returns the frames and where the carry-over starts; the rest of the state is in `self`.
     fn scan_access_units(
         &mut self,
         acc: &PesBuf,
-        base_pts_ns: i64,
-        mut anchors: [Option<PtsAnchor>; 2],
+        own: Option<PtsAnchor>,
         at_eos: bool,
-        held: Option<HeldAu>,
-    ) -> ScanOut {
+    ) -> (Vec<Frame>, usize) {
         let data = acc.as_slice();
         let mut frames = Vec::new();
         let mut pos = 0usize;
         // Running PTS for the next access unit to emit in this call.
-        let mut frame_pts_ns = base_pts_ns;
-        let mut pending: Option<PendingAu> = None;
+        let mut frame_pts_ns = self.flush_pts_ns;
+        let mut anchors = [self.anchor.take(), own];
+        let mut pending = self.held.take();
         // How far this call has proved there is no further syncframe to process.
         let mut scanned_to = 0usize;
         // End of the last access unit in `data`, and the bytes skipped since it before `data`.
@@ -313,23 +313,13 @@ impl Ac3Parser {
 
         // Resume a held access unit instead of re-deriving it: it starts at 0 of this buffer,
         // and every frame in it was sized and CRC-gated on the call that built it.
-        if let Some(h) = held {
+        if let Some(au) = &mut pending {
             // The one verdict that can have changed since: the track may be poisoned now.
-            let drop_reason = h.drop_reason.or(self
-                .tally
-                .is_poisoned()
-                .then_some(DropReason::TrackPoisoned));
-            pending = Some(PendingAu {
-                start: 0,
-                end: h.end,
-                pts_ns: base_pts_ns,
-                duration_ns: h.duration_ns,
-                drop_reason,
-                bsid: h.bsid,
-                exts: h.exts,
-            });
-            frame_pts_ns = base_pts_ns + h.duration_ns as i64;
-            (pos, scanned_to, unit_end, skipped) = (h.end, h.end, h.end, 0);
+            if self.tally.is_poisoned() {
+                au.drop_reason.get_or_insert(DropReason::TrackPoisoned);
+            }
+            frame_pts_ns += au.duration_ns as i64;
+            (pos, scanned_to, unit_end, skipped) = (au.end, au.end, au.end, 0);
         }
         // The frame the scan stopped on is cut, and claims to extend the open unit.
         let mut ext_ahead = false;
@@ -540,19 +530,13 @@ impl Ac3Parser {
         // extending substreams, and only while one can still attach: a substream must follow
         // it directly, so any byte examined past its end settles it.
         let mut hold_from = None;
-        let mut held_out = None;
-        if let Some(au) = pending {
+        if let Some(mut au) = pending {
             let growable = au.bsid >= 11 || self.saw_extension || ext_ahead;
             if !at_eos && growable && scanned_to <= au.end {
                 frame_pts_ns = au.pts_ns;
                 hold_from = Some(au.start);
-                held_out = Some(HeldAu {
-                    end: au.end - au.start,
-                    duration_ns: au.duration_ns,
-                    drop_reason: au.drop_reason,
-                    bsid: au.bsid,
-                    exts: au.exts,
-                });
+                (au.start, au.end) = (0, au.end - au.start);
+                self.held = Some(au);
             } else {
                 self.close(acc, &au, at_eos || data.len() > au.end, &mut frames);
             }
@@ -577,7 +561,7 @@ impl Ac3Parser {
         };
 
         // A timestamp no unit took yet goes on with the bytes kept from its PES.
-        let anchor = anchors
+        self.anchor = anchors
             .into_iter()
             .flatten()
             .find(|a| pos.max(keep_from) < a.until.min(data.len()))
@@ -594,29 +578,24 @@ impl Ac3Parser {
             None => (skipped + keep_from - unit_end).min(MAX_AC3_BUF),
         };
 
-        ScanOut {
-            frames,
-            keep_from,
-            frame_pts_ns,
-            held: held_out,
-            anchor,
-        }
+        // Carried bytes are timed at the PTS reached (a HELD unit at its own), and the cadence is
+        // kept when nothing is carried, for a following PES with no PTS.
+        self.flush_pts_ns = frame_pts_ns;
+        (frames, keep_from)
     }
 
     // Emit what the carry-over holds complete (at EOS, or before a gap) and discard the rest: a
     // partial frame there is never spliced onto later bytes.
     fn drain_tail(&mut self) -> Vec<Frame> {
         let acc = std::mem::replace(&mut self.acc, PesBuf::with_capacity(4096));
-        let held = self.held.take();
-        let anchors = [self.anchor.take(), None];
         let cut_before = self.core_only;
-        let out = self.scan_access_units(&acc, self.flush_pts_ns, anchors, true, held);
+        let (frames, keep_from) = self.scan_access_units(&acc, None, true);
+        self.anchor = None;
         // A unit short of substreams here was cut by the gap or the end.
         self.core_only_edge += self.core_only - cut_before;
-        self.flush_pts_ns = out.frame_pts_ns;
         // Bytes no unit owned, the cut frame included: whole units of them were lost. With no
         // good unit to measure by, more than any frame holds is at least one.
-        let unowned = std::mem::take(&mut self.skipped) + acc.len() - out.keep_from;
+        let unowned = std::mem::take(&mut self.skipped) + acc.len() - keep_from;
         let uneven = self.uneven_frames();
         let (lost, dur_ns, bytes) = match self.last_good {
             // Less than one unit is the frame the gap or the end cut.
@@ -633,7 +612,7 @@ impl Ac3Parser {
                 .record_collateral_drop(self.flush_pts_ns, dur_ns, bytes, "header");
             self.flush_pts_ns += dur_ns;
         }
-        out.frames
+        frames
     }
 }
 
@@ -674,33 +653,6 @@ impl GoodUnit {
             exts: au.exts,
         }
     }
-}
-
-// What one `scan_access_units` pass produced: emitted frames, the carry-over
-// offset + PTS for the next call, and the HeldAu state to resume from (if any).
-struct ScanOut {
-    frames: Vec<Frame>,
-    keep_from: usize,
-    frame_pts_ns: i64,
-    held: Option<HeldAu>,
-    anchor: Option<PtsAnchor>,
-}
-
-/// A trailing access unit held across the PES boundary, already scanned.
-/// Offsets are relative to the carry-over, which begins at the access unit's
-/// first byte — so the access unit occupies `0..end`.
-#[derive(Clone, Copy)]
-struct HeldAu {
-    /// End of the access unit's bytes.
-    end: usize,
-    /// Duration contributed by the access unit's `substreamid`-0 substream.
-    duration_ns: u64,
-    /// Decodability verdict reached for it so far.
-    drop_reason: Option<DropReason>,
-    /// bsid of the substream that opened it.
-    bsid: u8,
-    /// Substreams that extended it so far.
-    exts: usize,
 }
 
 // An access unit (frame set) under construction: `data[start..end]` is the
@@ -844,17 +796,11 @@ impl CodecParser for Ac3Parser {
             skipped: evicted,
             pts_ns: pts_to_ns(p),
         });
-        let anchors = [self.anchor.take(), own];
 
         // Out of `self` while the scanner borrows it; put back below. No early return between.
         let mut acc = std::mem::replace(&mut self.acc, PesBuf::with_capacity(0));
-        let held = self.held.take();
-        let out = self.scan_access_units(&acc, self.flush_pts_ns, anchors, false, held);
-        // Carried bytes are timed at the PTS the scanner reached (a HELD unit at its own), and
-        // the cadence is kept when nothing is carried, for a following PES with no PTS.
-        self.flush_pts_ns = out.frame_pts_ns;
-        self.anchor = out.anchor;
-        let tail = acc.len() - out.keep_from;
+        let (scanned, keep_from) = self.scan_access_units(&acc, own, false);
+        let tail = acc.len() - keep_from;
         if tail > MAX_AC3_BUF {
             // No frame could be parsed out of a buffer this large: this is not valid AC-3
             // here. Drop it and resync on the next PES rather than grow without bound.
@@ -863,7 +809,7 @@ impl CodecParser for Ac3Parser {
                 "ac3: carry-over buffer exceeded {} bytes without a frame; dropping and resyncing",
                 MAX_AC3_BUF
             );
-            if let Some(h) = &out.held {
+            if let Some(h) = self.held.take() {
                 self.tally.record_collateral_drop(
                     self.flush_pts_ns,
                     h.duration_ns as i64,
@@ -879,11 +825,10 @@ impl CodecParser for Ac3Parser {
         } else if tail == 0 {
             acc.clear();
         } else {
-            acc.drain(out.keep_from);
-            self.held = out.held;
+            acc.drain(keep_from);
         }
         self.acc = acc;
-        frames.extend(out.frames);
+        frames.extend(scanned);
         frames
     }
 
