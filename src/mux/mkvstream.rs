@@ -484,8 +484,7 @@ fn vfw_pts_for(
 ) -> Option<super::vfw_pts::VfwPts> {
     let apps = [probe.muxing_app.as_deref(), probe.writing_app.as_deref()];
     let pts_stamped = apps.into_iter().flatten().any(|app| {
-        app.trim() == "freemkv"
-            || parse_freemkv_version(app).is_some_and(|v| v <= LAST_PTS_STAMPED_VFW)
+        is_own_app(app) && parse_freemkv_version(app).is_none_or(|v| v <= LAST_PTS_STAMPED_VFW)
     });
     if pts_stamped {
         return None;
@@ -1626,6 +1625,13 @@ fn apply_coding_to_track(
     }
 }
 
+// A picture of `w`x`h` shown in the shape `an:ad`.
+fn set_picture(track: &mut MkvTrack, (w, h): (u32, u32), (an, ad): (u32, u32)) {
+    let dw = (u64::from(h) * u64::from(an) + u64::from(ad) / 2) / u64::from(ad);
+    (track.pixel_width, track.pixel_height) = (w, h);
+    (track.display_width, track.display_height) = (u32::try_from(dw).unwrap_or(w).max(1), h);
+}
+
 // The size and shape the codec data gives, where the source container declares no coded size.
 fn apply_coded_size(
     track: &mut MkvTrack,
@@ -1643,12 +1649,10 @@ fn apply_coded_size(
     {
         return;
     }
-    let Some(((w, h), (an, ad))) = super::decode_ts::settled_picture(v, codec_private) else {
+    let Some((size, shape)) = super::decode_ts::settled_picture(v, codec_private) else {
         return;
     };
-    let dw = (u64::from(h) * u64::from(an) + u64::from(ad) / 2) / u64::from(ad);
-    (track.pixel_width, track.pixel_height) = (w, h);
-    (track.display_width, track.display_height) = (u32::try_from(dw).unwrap_or(w).max(1), h);
+    set_picture(track, size, shape);
 }
 
 // Carry on what the source container declares and the stream's own fields cannot hold: a
@@ -1674,9 +1678,7 @@ fn apply_declared(track: &mut MkvTrack, s: &Stream, d: &DeclaredTrack) {
             .display_aspect
             .filter(|&(n, d)| n > 0 && d > 0)
             .unwrap_or(bucket);
-        let dw = (u64::from(h) * u64::from(an) + u64::from(ad) / 2) / u64::from(ad);
-        (track.pixel_width, track.pixel_height) = (w, h);
-        (track.display_width, track.display_height) = (u32::try_from(dw).unwrap_or(w).max(1), h);
+        set_picture(track, (w, h), (an, ad));
     }
     if let Some(order) = d.field_order {
         track.field_order = order;
