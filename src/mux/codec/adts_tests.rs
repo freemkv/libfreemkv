@@ -2334,3 +2334,149 @@ fn a_clock_restart_is_followed() {
         assert_eq!(pts(&f), [pts_to_ns(then), pts_to_ns(then) + D48]);
     }
 }
+
+// Writes the 13-bit frame_length, leaving the other bits.
+fn declare(f: &mut [u8], n: usize) {
+    f[3] = (f[3] & 0xFC) | (n >> 11) as u8;
+    f[4] = (n >> 3) as u8;
+    f[5] = (f[5] & 0x1F) | (((n & 7) << 5) as u8);
+}
+
+// `good` 400-byte frames with one declaring 2448 bytes after the third.
+fn false_length_stream(good: usize) -> (Vec<Vec<u8>>, Vec<u8>) {
+    let mut seed = 307;
+    let mut frames: Vec<Vec<u8>> = (0..good).map(|_| frame48(&mut seed, 393)).collect();
+    let mut bad = frame48(&mut seed, 393);
+    declare(&mut bad, 2448);
+    let data = [&frames[..3].concat()[..], &bad, &frames[3..].concat()].concat();
+    frames.iter_mut().for_each(|f| {
+        f.drain(..7);
+    });
+    (frames, data)
+}
+
+#[test]
+fn a_false_length_at_the_end_keeps_the_frames_behind_it() {
+    for gap in [false, true] {
+        let (payloads, data) = false_length_stream(7);
+        let mut p = AdtsParser::new();
+        let mut f = p.parse(&make_pes(data, Some(0)));
+        if gap {
+            let mut seed = 311;
+            let mut pes = make_pes(frame48(&mut seed, 393), Some(900_000));
+            pes.discontinuity = true;
+            f.extend(p.parse(&pes));
+        }
+        f.extend(p.flush());
+        assert!(f.len() >= 7, "gap: {gap}, {} frames", f.len());
+        for ((frame, slot), payload) in f.iter().zip([0, 1, 2, 4, 5, 6, 7]).zip(&payloads) {
+            assert_eq!(frame.pts_ns, slot * D48, "gap: {gap}");
+            assert_eq!(&frame.data, payload, "gap: {gap}");
+        }
+        assert_eq!(p.dropped_frames(), 1);
+        assert_eq!(p.verified_dropped(), 1);
+    }
+}
+
+#[test]
+fn a_false_length_mid_stream_keeps_the_frames_behind_it() {
+    let (payloads, data) = false_length_stream(12);
+    let mut p = AdtsParser::new();
+    let mut f = p.parse(&make_pes(data, Some(0)));
+    f.extend(p.flush());
+    assert_eq!(
+        f.iter().map(|f| f.data.clone()).collect::<Vec<_>>(),
+        payloads
+    );
+    let slots: Vec<i64> = [0, 1, 2].into_iter().chain(4..=12).collect();
+    assert_eq!(pts(&f), slots.iter().map(|k| k * D48).collect::<Vec<_>>());
+    assert_eq!(p.dropped_frames(), 1);
+}
+
+// A timestamp that ends a run inside the junk leaves the next frame still to be confirmed.
+#[test]
+fn a_run_closed_by_an_earlier_timestamp_still_needs_a_chain() {
+    let mut seed = 313;
+    let g0 = frame48(&mut seed, 300);
+    let bad = bad48(&mut seed, 300);
+    let mut junk = noise(&mut seed, 30);
+    junk.extend_from_slice(&frame48(&mut seed, 200)[..7]);
+    junk.extend(noise(&mut seed, 100));
+    let g1 = frame48(&mut seed, 300);
+    let g2 = frame48(&mut seed, 300);
+    let mut p = AdtsParser::new();
+    let mut f = p.parse(&make_pes(g0.clone(), Some(5 * SLOT48)));
+    f.extend(p.parse(&make_pes(bad, None)));
+    let data = [&junk[..], &g1, &g2].concat();
+    f.extend(p.parse(&make_pes(data, Some(2 * SLOT48))));
+    f.extend(p.flush());
+    let got: Vec<Vec<u8>> = f.into_iter().map(|f| f.data).collect();
+    assert_eq!(got, [g0[7..].to_vec(), g1[7..].to_vec(), g2[7..].to_vec()]);
+}
+
+#[test]
+fn raw_data_blocks_survives_an_mkv_tick() {
+    for (asc, rate) in [([0x11, 0x90], 48_000u64), ([0x12, 0x10], 44_100)] {
+        let t = adts_template(&asc).unwrap();
+        for n in 1u8..=4 {
+            let ns = u64::from(n) * 1024 * 1_000_000_000 / rate / 100_000 * 100_000;
+            assert_eq!(raw_data_blocks(t, Some(ns)), n, "{n} blocks at {rate} Hz");
+        }
+    }
+    let t = adts_template(&[0x11, 0x90]).unwrap();
+    for samples in [2038u64, 2058] {
+        let ns = samples * 1_000_000_000 / 48_000;
+        assert_eq!(raw_data_blocks(t, Some(ns)), 1, "{samples} samples");
+    }
+}
+
+#[test]
+fn a_config_change_is_counted_once_per_frame() {
+    let stereo = adts_frame(20);
+    let mut surround = adts_frame(20);
+    surround[2] = (surround[2] & !1) | 1; // channel_configuration = 6 (5.1)
+    surround[3] = (surround[3] & 0x3F) | (2 << 6);
+    let mut p = AdtsParser::new();
+    p.parse(&make_pes(stereo, Some(0)));
+    for _ in 0..3 {
+        p.parse(&make_pes(surround[..15].to_vec(), None));
+        p.parse(&make_pes(surround[15..].to_vec(), None));
+    }
+    assert_eq!(p.config_changes(), 3);
+}
+
+// The messages of the `mux` warnings raised while `p` takes `frame` `times` times and ends.
+fn warnings(frame: &[u8], times: i64) -> Vec<String> {
+    let (_, events) = crate::testlog::capture(|| {
+        let mut p = AdtsParser::new();
+        for i in 0..times {
+            p.parse(&make_pes(frame.to_vec(), Some(i * 9000)));
+        }
+        p.flush();
+    });
+    events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.target == "mux")
+        .map(|e| e.message().to_string())
+        .collect()
+}
+
+#[test]
+fn an_unsupported_crc_layout_is_reported() {
+    let mut f = adts_frame(400);
+    f[1] = 0xF0; // protection_absent = 0
+    f[6] |= 1; // two raw_data_blocks
+    let w = warnings(&f, 3);
+    assert_eq!(w.iter().filter(|m| m.contains("CRC")).count(), 1, "{w:?}");
+}
+
+#[test]
+fn a_missing_channel_layout_is_reported() {
+    let named = |block: &[u8]| {
+        warnings(&config0_frame(block), 1)
+            .iter()
+            .any(|m| m.contains("channel layout"))
+    };
+    assert!(named(&[0x20; 16]), "the first element is no PCE");
+    assert!(!named(&pce_51_block()));
+}

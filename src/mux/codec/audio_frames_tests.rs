@@ -70,3 +70,27 @@ fn a_veto_does_not_outlive_its_buffer() {
     });
     assert_eq!(frames.len(), 2);
 }
+
+// Work bound: a buffer dense in long false headers must not be searched once per header.
+#[test]
+fn twin_search_work_is_bounded() {
+    use crate::mux::codec::CodecParser;
+    let data = [0xFF, 0xF1, 0x50, 0x80, 0xFF, 0xFF, 0xFC].repeat(9000);
+    let len = data.len();
+    let mut parser = crate::mux::codec::adts::AdtsParser::new();
+    TWIN_BYTES.with(|c| c.set(0));
+    parser.parse(&PesPacket {
+        source: None,
+        pid: 0x1100,
+        pts: Some(0),
+        dts: None,
+        data,
+        discontinuity: false,
+    });
+    let searched = TWIN_BYTES.with(|c| c.get());
+    assert!(searched > 0, "the fixture must reach the twin search");
+    assert!(
+        searched <= 4 * len + 64 * 1024,
+        "{searched} bytes searched for {len} fed"
+    );
+}

@@ -1423,6 +1423,7 @@ fn an_oversized_held_access_unit_is_dropped_with_its_held_state() {
         data = eac3_substream_frame(1, 0).repeat(PER_PES);
     }
     assert_eq!(parser.acc.len(), 0, "the oversized carry-over is dropped");
+    assert_eq!(parser.dropped_frames(), 1);
 
     // A stale HeldAu (end ~1 MiB) would index past this 256-byte buffer.
     assert!(
@@ -1743,4 +1744,129 @@ fn inner_candidate_crc_work_is_bounded() {
         checked <= 4 * len + 64 * 1024,
         "{checked} bytes checked for {len} fed"
     );
+}
+
+const FRAME_NS: i64 = 32_000_000;
+
+fn slot_pts(slots: &[i64]) -> Vec<i64> {
+    slots
+        .iter()
+        .map(|k| pts_to_ns(90_000) + k * FRAME_NS)
+        .collect()
+}
+
+// A size that runs past the data must not take the good frames behind it.
+#[test]
+fn a_damaged_size_near_the_end_keeps_the_frames_behind_it() {
+    let good = make_ac3_frame(0, 20);
+    let mut bad = good.clone();
+    bad[4] = 36; // declares 2560 bytes
+    let data = [&good[..], &good, &bad, &good, &good].concat();
+    for gap in [false, true] {
+        let mut parser = Ac3Parser::new();
+        let mut f = parser.parse(&ac3_pes(data.clone(), Some(90_000)));
+        f.extend(if gap {
+            parser.parse(&PesPacket {
+                discontinuity: true,
+                ..ac3_pes(Vec::new(), None)
+            })
+        } else {
+            parser.flush()
+        });
+        let pts: Vec<i64> = f.iter().map(|f| f.pts_ns).collect();
+        assert_eq!(pts, slot_pts(&[0, 1, 3, 4]), "gap: {gap}");
+        assert_eq!(parser.dropped_frames(), 1);
+        assert_eq!(parser.dropped_duration_ns(), FRAME_NS as u64);
+    }
+}
+
+// A legacy frame whose bsid flips to E-AC-3 reads as a dependent of 2562 bytes.
+fn flipped_bsid_frame() -> Vec<u8> {
+    let mut bad = make_ac3_frame(0, 20);
+    bad[2] = 0x45;
+    bad[3] = 0;
+    finalize_ac3_crc(&mut bad);
+    bad[5] ^= 0x20;
+    bad
+}
+
+#[test]
+fn a_flipped_bsid_does_not_take_the_unit_before_it() {
+    let good = make_ac3_frame(0, 20);
+    let bad = flipped_bsid_frame();
+    let data = [&good[..], &good, &bad, &good, &good, &good, &good].concat();
+    let (parser, f) = parse_all(vec![ac3_pes(data, Some(90_000))]);
+    let pts: Vec<i64> = f.iter().map(|f| f.pts_ns).collect();
+    assert_eq!(pts, slot_pts(&[0, 1, 3, 4, 5, 6]));
+    assert_eq!(parser.dropped_frames(), 1);
+    assert_eq!(parser.dropped_duration_ns(), FRAME_NS as u64);
+    assert!(!parser.saw_extension);
+}
+
+#[test]
+fn a_damaged_core_in_an_extended_track_costs_only_its_own_unit() {
+    let dep = make_eac3_frame(1, 0, 96);
+    let unit = [make_ac3_frame(0, 20), dep.clone()].concat();
+    let bad = [flipped_bsid_frame(), dep].concat();
+    let data = [&unit[..], &unit, &bad, &unit, &unit].concat();
+    let (parser, f) = parse_all(vec![ac3_pes(data, Some(90_000))]);
+    let lens: Vec<usize> = f.iter().map(|f| f.data.len()).collect();
+    assert_eq!(lens, [864; 4]);
+    let pts: Vec<i64> = f.iter().map(|f| f.pts_ns).collect();
+    assert_eq!(pts, slot_pts(&[0, 1, 3, 4]));
+    assert_eq!(parser.dropped_frames(), 1);
+}
+
+#[test]
+fn a_unit_whose_first_bytes_end_a_pes_takes_that_pes_pts() {
+    let frame = make_ac3_frame(0, 20);
+    for head in [3, 1] {
+        let mut second = vec![0x55u8; 500];
+        second.extend_from_slice(&frame[..head]);
+        let (_, f) = parse_all(vec![
+            ac3_pes(frame.clone(), Some(90_000)),
+            PesPacket {
+                discontinuity: true,
+                ..ac3_pes(second, Some(180_000))
+            },
+            ac3_pes(frame[head..].to_vec(), None),
+        ]);
+        let pts: Vec<i64> = f.iter().map(|f| f.pts_ns).collect();
+        assert_eq!(
+            pts,
+            [pts_to_ns(90_000), pts_to_ns(180_000)],
+            "{head} head bytes"
+        );
+    }
+}
+
+#[test]
+fn a_damaged_run_at_the_end_is_counted() {
+    let good = make_ac3_frame(0, 20);
+    let mut bad = good.clone();
+    bad[..2].copy_from_slice(&[0, 0]);
+    let mut data = good.repeat(3);
+    data.extend(bad.repeat(10));
+    for gap in [false, true] {
+        let mut parser = Ac3Parser::new();
+        let f = parser.parse(&ac3_pes(data.clone(), Some(90_000)));
+        assert_eq!(f.len(), 3);
+        if gap {
+            parser.parse(&PesPacket {
+                discontinuity: true,
+                ..ac3_pes(Vec::new(), None)
+            });
+        } else {
+            parser.flush();
+        }
+        assert_eq!(parser.dropped_frames(), 10, "gap: {gap}");
+        assert_eq!(parser.dropped_duration_ns(), 10 * FRAME_NS as u64);
+    }
+}
+
+#[test]
+fn a_track_with_no_valid_frame_is_reported() {
+    let (parser, f) = parse_all(vec![ac3_pes(vec![0x55; 20_000], Some(90_000))]);
+    assert!(f.is_empty());
+    assert_eq!(parser.dropped_frames(), 1);
 }

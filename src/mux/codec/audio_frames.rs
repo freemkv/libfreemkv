@@ -25,6 +25,12 @@ const MAX_HOLD: usize = 64 * 1024;
 // Most bytes buffered across packets before the stream is judged corrupt and the packet dropped.
 const MAX_BUFFERED: usize = 1024 * 1024;
 
+// Test-only count of the bytes searched for twin candidates, pinning that work bound.
+#[cfg(test)]
+thread_local! {
+    static TWIN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) struct Header {
     pub bytes: usize,
     pub skip: usize,
@@ -340,6 +346,8 @@ impl AudioFrames {
             return (true, None);
         }
         let span = data.len().min(n);
+        #[cfg(test)]
+        TWIN_BYTES.with(|c| c.set(c.get() + span));
         let inner =
             (1..span).any(|i| data[i] == 0xff && (self.sync.frame_len)(&data[i..]) == Some(n - i));
         (inner, inner.then_some(at + n))
