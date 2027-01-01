@@ -147,7 +147,7 @@ pub struct Drive {
 enum Setup {
     /// It is, or there is none.
     InPlace,
-    /// The drive left the bus and came back; not checked yet.
+    /// The drive left the bus and came back, or reported a power-on; not checked yet.
     Doubtful,
     /// Nothing shows that it survived. `init` ends this.
     Lost,
@@ -529,7 +529,8 @@ impl Drive {
         }
         let mut r = self.dispatch(cdb, dir, buf, timeout_ms, token.as_ref());
         if read {
-            // The drive was away, and this was not sent: go on only if it is still set up.
+            // The drive was away and this was not sent, or this was answered with the report of a
+            // power-on: go on only if it is still set up.
             if self.setup == Setup::Doubtful {
                 self.ensure_set_up()?;
                 r = self.dispatch(cdb, dir, buf, timeout_ms, token.as_ref());
@@ -682,12 +683,20 @@ impl Drive {
         if r.as_ref().is_err_and(Error::is_scsi_transport_failure) {
             self.transport_faults += 1;
         }
+        if dispatched
+            && r.as_ref().is_err_and(crate::scsi::reports_power_on)
+            && self.counts_on_setup()
+            && self.setup == Setup::InPlace
+        {
+            self.setup = Setup::Doubtful;
+        }
         if dispatched && r.as_ref().is_err_and(crate::scsi::reports_reset) && !self.reset_logged {
             self.reset_logged = true;
             tracing::warn!(
                 target: "freemkv::drive",
                 phase = "drive_reset",
                 opcode = cdb.first().copied().unwrap_or(0),
+                setup_at_risk = self.counts_on_setup(),
                 "the drive reports that it was reset; going on (further reports are not logged)"
             );
         }
@@ -1033,8 +1042,9 @@ impl Drive {
     /// disc-independent, and the AACS/CSS handshakes run later, gated on disc kind.
     /// A transport fault aborts init; other errors fall through to stock mode.
     ///
-    /// An unlocked drive, or one with an AACS session, that leaves the bus and comes back may
-    /// have lost that. If it cannot be shown to have kept it, its reads fail with
+    /// An unlocked drive, or one with an AACS session, that leaves the bus and comes back, or
+    /// reports a power-on, may have lost that. If it cannot be shown to have kept it, its reads
+    /// fail with
     /// [`Error::DeviceNotFound`] until this has run again. The disc must then be scanned again.
     pub fn init(&mut self) -> Result<()> {
         let was_lost = self.setup != Setup::InPlace;

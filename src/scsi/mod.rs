@@ -372,6 +372,14 @@ pub(crate) fn reports_reset(e: &Error) -> bool {
         .is_some_and(|s| s.is_unit_attention() && s.asc == ASC_RESET_OCCURRED)
 }
 
+/// 06/29/01, POWER ON OCCURRED: the drive lost its power, and with it an unlock or a session.
+/// 29/00 and the others also follow a reset, which an unlock in drive RAM outlives.
+#[cfg(feature = "rip")]
+pub(crate) fn reports_power_on(e: &Error) -> bool {
+    e.scsi_sense()
+        .is_some_and(|s| s.is_unit_attention() && s.asc == ASC_RESET_OCCURRED && s.ascq == 0x01)
+}
+
 /// What [`ScsiTransport::prepare`] says, once, after a drive that had left the bus was opened
 /// again: 06/29/00. The drive's own report went to the system, which was there first.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
