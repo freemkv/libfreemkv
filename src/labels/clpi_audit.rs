@@ -8,14 +8,15 @@
 //! A playlist's streams are its primary PlayItem's STN table plus the PIDs only other
 //! PlayItems list, each compared with the clip that carries it. Only a primary clip whose
 //! STN kept a stream is audited in full; any other clip gets rows for the PIDs it added and
-//! no others (CLPI-only means a real orphan PID, not "never compared").
+//! no others (CLPI-only means a real orphan PID, not "never compared"). A clip whose CLPI
+//! cannot be read gets no rows.
 //!
 //! [`audit`] returns [`ClpiVsMplsAudit`]; diagnostic only, not used by
 //! label selection.
 
 use crate::sector::SectorSource;
 use crate::udf::UdfFs;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// One row in the audit: a stream PID that's known to one source or
 /// both, with the fields each source reported.
@@ -110,33 +111,48 @@ impl ClpiVsMplsAudit {
     }
 }
 
-/// Walk `/BDMV/CLIPINF/*.clpi` and `/BDMV/PLAYLIST/*.mpls`, build a
-/// `(clip, PID)`-keyed table of (CLPI fields, MPLS fields), return the
-/// merged view. Missing files (read errors, parse failures) are
-/// silently skipped — this is diagnostic, not correctness-critical.
-pub fn audit(reader: &mut dyn SectorSource, udf: &UdfFs) -> ClpiVsMplsAudit {
-    // CLPI: the clip id is the file stem.
-    let mut clpi_by_key: BTreeMap<(String, u16), (u8, String)> = BTreeMap::new();
-    for_each_dir_file(reader, udf, "/BDMV/CLIPINF", ".clpi", |name, data| {
-        let Ok(clip) = crate::clpi::parse(&data) else {
-            return;
-        };
-        let clip_id = name[..name.len() - ".clpi".len()].to_string();
-        for s in clip.streams {
-            // PID 0 means "no PID in stream entry" — skip rather than collide.
-            if s.pid != 0 {
-                clpi_by_key
-                    .entry((clip_id.clone(), s.pid))
-                    .or_insert((s.coding_type, s.language));
-            }
-        }
-    });
+// Cap on the entries one side keeps: far above any real disc, it bounds a crafted one.
+const MAX_AUDIT_ENTRIES: usize = 262_144;
 
-    // MPLS: each stream under the clip whose STN table lists it.
-    let mut mpls_by_key: BTreeMap<(String, u16), (u8, String)> = BTreeMap::new();
-    let mut mpls_clips: Vec<String> = Vec::new();
-    for_each_dir_file(reader, udf, "/BDMV/PLAYLIST", ".mpls", |_, data| {
-        let Ok(pl) = crate::mpls::parse(&data) else {
+// One side of the audit: the first (coding type, language) seen per (clip, PID).
+#[derive(Default)]
+struct Side {
+    by_key: BTreeMap<(String, u16), (u8, String)>,
+    // The cap was hit: a key missing here may have been dropped.
+    cut: bool,
+}
+
+impl Side {
+    fn add(&mut self, clip: &str, pid: u16, coding_type: u8, language: &str) {
+        let key = (clip.to_string(), pid);
+        if self.by_key.contains_key(&key) {
+            return;
+        }
+        if self.by_key.len() >= MAX_AUDIT_ENTRIES {
+            if !self.cut {
+                tracing::warn!(
+                    cap = MAX_AUDIT_ENTRIES,
+                    "clpi audit: too many streams, the rest are not compared"
+                );
+            }
+            self.cut = true;
+            return;
+        }
+        self.by_key.insert(key, (coding_type, language.to_string()));
+    }
+}
+
+/// Walk `/BDMV/CLIPINF/*.clpi` and `/BDMV/PLAYLIST/*.mpls`, build a `(clip, PID)`-keyed table
+/// of (CLPI fields, MPLS fields), return the merged view. A file that cannot be read or parsed
+/// is logged; a clip whose own `.clpi` is damaged gets no rows, because nothing was compared.
+/// A clip with no `.clpi` at all still shows as MPLS-only.
+pub fn audit(reader: &mut dyn SectorSource, udf: &UdfFs) -> ClpiVsMplsAudit {
+    // MPLS first: each stream under the clip whose STN table lists it.
+    let mut mpls = Side::default();
+    let mut covered: BTreeSet<String> = BTreeSet::new();
+    for_each_dir_file(reader, udf, "/BDMV/PLAYLIST", ".mpls", |name, data| {
+        let Some(pl) = data.and_then(|d| crate::mpls::parse(&d).ok()) else {
+            tracing::warn!(file = ?name, "clpi audit: playlist cannot be read, not compared");
             return;
         };
         let primary = pl.primary_clip_id();
@@ -146,28 +162,54 @@ pub fn audit(reader: &mut dyn SectorSource, udf: &UdfFs) -> ClpiVsMplsAudit {
                 continue;
             };
             primary_listed |= Some(clip_id) == primary;
-            mpls_by_key
-                .entry((clip_id.to_string(), s.pid))
-                .or_insert_with(|| (s.coding_type, s.language.clone()));
+            mpls.add(clip_id, s.pid, s.coding_type, &s.language);
         }
         // A primary clip is covered only if its STN kept a stream to compare.
         if let Some(clip_id) = primary.filter(|_| primary_listed) {
-            mpls_clips.push(clip_id.to_string());
+            covered.insert(clip_id.to_string());
+        }
+    });
+
+    // CLPI: the clip id is the file stem. Only clips a playlist names are kept.
+    let mut named: BTreeSet<&str> = covered.iter().map(String::as_str).collect();
+    named.extend(mpls.by_key.keys().map(|k| k.0.as_str()));
+    let mut clpi = Side::default();
+    let mut unread: BTreeSet<String> = BTreeSet::new();
+    for_each_dir_file(reader, udf, "/BDMV/CLIPINF", ".clpi", |name, data| {
+        let clip_id = &name[..name.len() - ".clpi".len()];
+        if !named.contains(clip_id) {
+            return;
+        }
+        let Some(clip) = data.and_then(|d| crate::clpi::parse(&d).ok()) else {
+            tracing::warn!(file = ?name, "clpi audit: clip info cannot be read, its clip is not compared");
+            unread.insert(clip_id.to_string());
+            return;
+        };
+        for s in clip.streams {
+            // PID 0 means "no PID in stream entry". `mpls::parse` drops interactive
+            // graphics, so there is nothing to compare them with.
+            if s.pid != 0 && s.coding_type != crate::consts::coding_type::IG {
+                clpi.add(clip_id, s.pid, s.coding_type, &s.language);
+            }
         }
     });
 
     // Merge views over auditable clips (those a primary STN describes).
-    let covered: std::collections::BTreeSet<&str> = mpls_clips.iter().map(String::as_str).collect();
-    let mut keys: std::collections::BTreeSet<&(String, u16)> = clpi_by_key
+    let mut keys: BTreeSet<&(String, u16)> = clpi
+        .by_key
         .keys()
-        .filter(|k| covered.contains(k.0.as_str()))
+        .filter(|k| covered.contains(&k.0))
         .collect();
-    keys.extend(mpls_by_key.keys());
+    keys.extend(mpls.by_key.keys());
     let rows = keys
         .into_iter()
+        .filter(|k| !unread.contains(&k.0))
+        // A side that was cut cannot show that the other side's key is missing from it.
+        .filter(|k| !mpls.cut || mpls.by_key.contains_key(*k))
+        .filter(|k| !clpi.cut || clpi.by_key.contains_key(*k))
         .map(|key| {
-            let clpi = clpi_by_key.get(key);
-            let mpls = mpls_by_key.get(key);
+            let clpi = clpi.by_key.get(key);
+            let mpls = mpls.by_key.get(key);
             ClpiVsMplsRow {
                 clip: key.0.clone(),
                 pid: key.1,
@@ -182,14 +224,14 @@ pub fn audit(reader: &mut dyn SectorSource, udf: &UdfFs) -> ClpiVsMplsAudit {
     ClpiVsMplsAudit { rows }
 }
 
-// Calls `f(file name, bytes)` for every readable `*<ext>` file directly under `dir`, reading
-// and dropping one file at a time so a hostile directory can't pin N large files at once.
+// Calls `f(file name, bytes)` for every `*<ext>` file directly under `dir`, `None` when it
+// cannot be read. One file is held at a time.
 fn for_each_dir_file(
     reader: &mut dyn SectorSource,
     udf: &UdfFs,
     dir: &str,
     ext: &str,
-    mut f: impl FnMut(&str, Vec<u8>),
+    mut f: impl FnMut(&str, Option<Vec<u8>>),
 ) {
     let Some(d) = udf.find_dir(dir) else {
         return;
@@ -201,9 +243,7 @@ fn for_each_dir_file(
         .map(|e| e.name.clone())
         .collect();
     for name in names {
-        if let Ok(data) = udf.read_file(reader, &format!("{dir}/{name}")) {
-            f(&name, data);
-        }
+        f(&name, udf.read_file(reader, &format!("{dir}/{name}")).ok());
     }
 }
 
