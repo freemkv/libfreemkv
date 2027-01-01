@@ -2784,14 +2784,14 @@ impl<W: Write + Seek> MkvMuxer<W> {
         }
     }
 
-    /// Finish the MKV file: write Cues element.
+    /// Finish the MKV file: write Cues element. Returns the tracks that hold no block.
     ///
     /// A cluster opens on a keyframe of the primary video track. Without video the first one
     /// opens on the earliest held keyframe of any track, and later ones on those of the sound
     /// driver. With video, the caller must deliver its keyframe before or alongside other-track
     /// data, or every frame is dropped and `finish` returns `Error::MkvInvalid` rather than emit
     /// an empty MKV.
-    pub(crate) fn finish(mut self) -> io::Result<()> {
+    pub(crate) fn finish(mut self) -> io::Result<Vec<usize>> {
         // End of input resolves a VfW start-up window still open (a title of one
         // picture); its held frames go out before anything is finalized.
         for d in self.vfw_dts.iter_mut().flatten() {
@@ -3110,7 +3110,9 @@ impl<W: Write + Seek> MkvMuxer<W> {
         ebml::end_master(&mut self.writer, self.segment_start - 8)?;
 
         self.writer.flush()?;
-        Ok(())
+        Ok((0..self.track_bytes.len())
+            .filter(|&t| self.track_bytes[t] == 0)
+            .collect())
     }
 
     // Write a Tags master with a per-track BPS SimpleTag (bytes*8/duration),

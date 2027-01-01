@@ -764,6 +764,10 @@ pub struct MkvStream {
     /// DVD MPEG-2 multichannel extension tracks Matroska cannot store (no registered codec or
     /// BlockAddIDType carries 13818-3 `ext_frame`s); reported once their packets arrive.
     excluded: super::ps::UnstoredExtensions,
+    /// Per muxer track: a frame for it arrived to be written.
+    arrived: Vec<bool>,
+    /// `title.streams` indices of the tracks whose every frame was left out.
+    emptied: Vec<usize>,
 }
 
 // Base frames held awaiting their PTS-matching dependent AU before the oldest flushes
@@ -1196,6 +1200,8 @@ impl MkvStream {
             mvc,
             remap,
             excluded,
+            arrived: vec![false; title.streams.len()],
+            emptied: Vec::new(),
             mode: Mode::Write(WriteMode::Pending(Box::new(PendingMux {
                 timings: vec![crate::pes::TrackTiming::default(); tracks.len()],
                 writer,
@@ -1309,6 +1315,35 @@ impl MkvStream {
         Ok(())
     }
 
+    // Name the sound and video tracks of `empty` (muxer tracks without a block) whose frames
+    // came and were all left out. One that never had a frame is only a declaration.
+    fn note_emptied(&mut self, empty: &[usize]) {
+        let map = (self.mvc.as_ref().map(|m| &m.stream_to_track)).or(self.remap.as_ref());
+        for (i, s) in self.disc_title.streams.iter().enumerate() {
+            let track = match map {
+                Some(m) => m.get(i).copied().flatten(),
+                None => Some(i),
+            };
+            let Some(track) = track.filter(|t| empty.contains(t)) else {
+                continue;
+            };
+            if matches!(s, Stream::Subtitle(_)) {
+                continue;
+            }
+            if self.arrived.get(track) == Some(&true) {
+                tracing::warn!(
+                    target: "mux",
+                    stream = i,
+                    "mkv: every frame of this track was left out (outside the clip marks, or \
+                     before the first keyframe); the track is empty"
+                );
+                self.emptied.push(i);
+            } else {
+                tracing::info!(target: "mux", stream = i, "mkv: no frame came for this track; it is empty");
+            }
+        }
+    }
+
     // `PesSink::write` / `write_owned`: an owned frame is moved through the MVC merge and
     // the pre-activation buffer; a borrowed one is cloned only where it must be kept.
     fn write_frame(&mut self, frame: Cow<'_, crate::pes::PesFrame>) -> io::Result<()> {
@@ -1363,6 +1398,9 @@ impl MkvStream {
         frame: Cow<'_, crate::pes::PesFrame>,
         additional: Option<Cow<'_, [u8]>>,
     ) -> io::Result<()> {
+        if let Some(arrived) = self.arrived.get_mut(track) {
+            *arrived = true;
+        }
         match &mut self.mode {
             Mode::Read(_) => return Err(crate::error::Error::StreamReadOnly.into()),
             Mode::Write(WriteMode::Active(m)) => {
@@ -1455,6 +1493,8 @@ impl MkvStream {
             mvc: None,
             remap: None,
             excluded: Default::default(),
+            arrived: Vec::new(),
+            emptied: Vec::new(),
             mode: Mode::Read(Box::new(ReadState {
                 reader: Counted {
                     inner: Box::new(reader) as Box<dyn Read + Send>,
@@ -2316,13 +2356,16 @@ impl crate::pes::PesSink for MkvStream {
             self.activate(None, false)?;
         }
         match std::mem::replace(&mut self.mode, Mode::Write(WriteMode::Building)) {
-            Mode::Write(WriteMode::Active(m)) => {
-                if let Err(e) = m.finish() {
-                    self.mode = Mode::Write(WriteMode::Failed);
-                    return Err(e);
+            Mode::Write(WriteMode::Active(m)) => match m.finish() {
+                Ok(empty) => {
+                    self.note_emptied(&empty);
+                    Ok(())
                 }
-                Ok(())
-            }
+                Err(e) => {
+                    self.mode = Mode::Write(WriteMode::Failed);
+                    Err(e)
+                }
+            },
             Mode::Write(WriteMode::Failed) => {
                 self.mode = Mode::Write(WriteMode::Failed);
                 Err(muxer_unusable())
@@ -2348,6 +2391,9 @@ impl crate::pes::PesSink for MkvStream {
         {
             out.push(m.dep_stream_idx);
         }
+        out.extend(&self.emptied);
+        out.sort_unstable();
+        out.dedup();
         out
     }
 

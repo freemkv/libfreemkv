@@ -7225,7 +7225,7 @@ fn seam_mux(
         m.write_frame_at(0, pts, true, &[1; 16], None, None, src, None)
             .unwrap();
     }
-    m.finish()
+    m.finish().map(|_| ())
 }
 
 // The feed holds whole clip files, so marks on a small part of one drop more than they keep.

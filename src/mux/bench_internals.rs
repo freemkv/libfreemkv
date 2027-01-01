@@ -177,6 +177,6 @@ impl<W: Write + Seek> MkvWriter<W> {
 
     /// Close the last cluster and write Cues, Tags and the back-patches.
     pub fn finish(self) -> io::Result<()> {
-        self.0.finish()
+        self.0.finish().map(|_| ())
     }
 }
