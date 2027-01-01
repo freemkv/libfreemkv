@@ -555,3 +555,28 @@ fn resume_without_a_caller_does_nothing() {
     let index = idx(PlaybackObj::Hdmv { id_ref: 0 }, vec![]);
     assert_eq!(resolve(&index, &mobjs, &|_| true), Some(900));
 }
+
+#[test]
+fn a_played_logo_sets_the_playlist_register() {
+    let d = build(&[&[play_pl(1), cmp_psr_eq(6, 1), play_pl(800), play_pl(801)]]);
+    let mobjs = mobj::parse(&d).unwrap();
+    let index = idx(PlaybackObj::Hdmv { id_ref: 0 }, vec![]);
+    assert_eq!(resolve(&index, &mobjs, &|id| id >= 800), Some(800));
+}
+
+#[test]
+fn a_language_in_the_first_operand_counts() {
+    // CMP 'fra' == PSR16, the immediate first.
+    let eq = cmd(
+        (2 << 5) | (1 << 3),
+        0x80,
+        0x02,
+        0,
+        0x66_7261,
+        0x8000_0000 | 16,
+    );
+    let d = build(&[&[eq, play_pl(800), play_pl(801)]]);
+    let mobjs = mobj::parse(&d).unwrap();
+    let index = idx(PlaybackObj::Hdmv { id_ref: 0 }, vec![]);
+    assert_eq!(resolve(&index, &mobjs, &|_| true), None);
+}

@@ -2200,8 +2200,8 @@ fn drive_halt_mid_read_halts_run_instead_of_finalizing_a_hole() {
     assert!(read_out(out.path(), "a.m2ts.partial").is_some());
 }
 
-// A dead bus is not a hole: the file must stay `.partial` and the error surface,
-// not be zero-filled and finalized as complete.
+// A dead bus is not a hole: the error surfaces and nothing is zero-filled or finalised. The
+// `.partial` goes, as for a failed write.
 #[test]
 fn a_transport_failure_stops_the_file_instead_of_zero_filling() {
     struct DeadBus;
@@ -2246,8 +2246,9 @@ fn a_transport_failure_stops_the_file_instead_of_zero_filling() {
     assert!(r.is_err_and(|e| e.is_scsi_transport_failure()));
     assert!(
         read_out(out.path(), "a.m2ts").is_none(),
-        "must stay .partial"
+        "must not be finalised"
     );
+    assert!(read_out(out.path(), "a.m2ts.partial").is_none());
 }
 
 // A crafted extent near the top of the LBA space must not overflow: a batch

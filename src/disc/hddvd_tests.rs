@@ -3578,3 +3578,71 @@ fn equals_signs_in_a_value_are_no_attributes() {
     assert!(xpl_within_limits(&format!("<r a=\"{value}\"/>")));
     assert!(xpl_within_limits(SYNTH_XPL));
 }
+
+#[test]
+fn an_unsupported_subpicture_is_reported() {
+    let mut evo = synthetic_evo();
+    let end = evo.split_off(evo.len() - 4);
+    evo.extend_from_slice(&pes(0xBD, &[0x20, 1, 0, 0, 0x7F, 0xFE, 0x80, 0x01]));
+    evo.extend_from_slice(&end);
+    let mut disc = MemDisc::new();
+    disc.put_bytes(100_000, &evo);
+    let ext = [Extent {
+        start_lba: 100_000,
+        sector_count: 1,
+    }];
+    let (_, events) =
+        crate::testlog::capture(|| probe_evo_streams(&mut disc, &ext, None).expect("probe"));
+    assert!(
+        events.iter().any(|e| e.level == tracing::Level::WARN
+            && e.field("streams").is_some_and(|s| s.contains("bd:20"))),
+        "{events:?}"
+    );
+}
+
+// `count` video packs from absolute sector `lba`.
+fn put_video_packs(disc: &mut MemDisc, lba: u32, count: u32, scrambled: bool) {
+    for i in 0..count {
+        let mut pack = crate::aacs::hddvd::tests::video_pack(i as u8);
+        if scrambled {
+            pack[20] |= 0x10;
+        }
+        disc.put_bytes(lba + i, &pack);
+    }
+}
+
+// The verdict on a 300-sector feature with `count` packs at its head and zeros behind.
+fn head_only_verdict(count: u32, scrambled: bool) -> Option<bool> {
+    let mut disc = MemDisc::new();
+    let udf = make_hddvd_fs(&mut disc, &[("FEATURE_1.EVO", 300, 5000)]);
+    put_video_packs(&mut disc, PART_START + 5000, count, scrambled);
+    hddvd_content_scrambled(&mut disc, &udf).expect("verdict")
+}
+
+#[test]
+fn blank_windows_do_not_call_an_hd_dvd_clear() {
+    assert_eq!(head_only_verdict(100, true), Some(true));
+    assert_eq!(head_only_verdict(10, true), Some(true));
+}
+
+#[test]
+fn an_hd_dvd_of_blank_windows_gives_no_verdict() {
+    assert_eq!(head_only_verdict(0, false), None);
+}
+
+#[test]
+fn the_other_evos_are_tried_when_the_largest_are_blank() {
+    let mut disc = MemDisc::new();
+    let udf = make_hddvd_fs(
+        &mut disc,
+        &[
+            ("FEATURE_1.EVO", 300, 5000),
+            ("FEATURE_2.EVO", 200, 8000),
+            ("FEATURE_3.EVO", 150, 10000),
+            ("TRAILER.EVO", 60, 12000),
+        ],
+    );
+    put_video_packs(&mut disc, PART_START + 12000, 10, true);
+    let got = hddvd_content_scrambled(&mut disc, &udf).expect("verdict");
+    assert_eq!(got, Some(true));
+}

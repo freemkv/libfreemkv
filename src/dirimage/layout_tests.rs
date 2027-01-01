@@ -440,3 +440,42 @@ fn names_read_but_not_yet_planned_count_against_the_cap() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(matches!(got, Err(Error::DirImageTooLarge)), "{got:?}");
 }
+
+// A short set's continuation part is placed by its own pack: a failed read of it is not a guess.
+#[test]
+fn a_part_that_fails_to_read_is_reported() {
+    let tmp = tempfile::tempdir().unwrap();
+    // A title set of 201 sectors, its title VOBs one sector past the IFO.
+    let mut head = vec![0u8; 2048];
+    head[..12].copy_from_slice(b"DVDVIDEO-VTS");
+    head[0x0C..0x10].copy_from_slice(&201u32.to_be_bytes());
+    head[0xC4..0xC8].copy_from_slice(&1u32.to_be_bytes());
+    let ifo = tmp.path().join("VTS_01_0.IFO");
+    std::fs::write(&ifo, head).unwrap();
+    let node = |name: &str, host: PathBuf, sectors: u64| FileNode {
+        name: name.into(),
+        disc_path: format!("/VIDEO_TS/{name}"),
+        host,
+        size: sectors * 2048,
+        mtime: None,
+        icb_lba: 0,
+        unique_id: 0,
+        extents: Vec::new(),
+    };
+    let mut dir = DirNode {
+        name: "VIDEO_TS".into(),
+        icb_lba: 0,
+        parent_icb_lba: 0,
+        data_lba: 0,
+        data_bytes: 0,
+        unique_id: 0,
+        dirs: Vec::new(),
+        files: vec![
+            node("VTS_01_0.IFO", ifo, 1),
+            node("VTS_01_1.VOB", tmp.path().join("VTS_01_1.VOB"), 3),
+            node("VTS_01_2.VOB", tmp.path().to_path_buf(), 100),
+        ],
+    };
+    let got = place_video_ts(&mut dir, 0);
+    assert!(matches!(got, Err(Error::IoError { .. })), "{got:?}");
+}
