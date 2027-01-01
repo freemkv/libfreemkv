@@ -90,7 +90,7 @@ impl HeaderGate {
                 // A Blu-ray picture-in-picture video is undecodable without its config, but may
                 // start late: a bounded wait.
                 Stream::Video(v) if v.secondary => {
-                    (0x1B00..=0x1B1F).contains(&v.pid) && !self.expired
+                    super::ts::PIP_VIDEO_PIDS.contains(&v.pid) && !self.expired
                 }
                 Stream::Video(_) => true,
                 // Secondary (commentary) AAC is not exempt: without its ASC it is

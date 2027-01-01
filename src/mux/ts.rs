@@ -16,6 +16,8 @@ const SYNC_BYTE: u8 = 0x47;
 // packet with adaptation-field discontinuity_indicator is treated as a
 // concealed-gap signal; only externally-authored markers reach this now.
 const NULL_PID: u16 = 0x1FFF;
+/// BD-ROM secondary (picture-in-picture) video PIDs.
+pub(crate) const PIP_VIDEO_PIDS: std::ops::RangeInclusive<u16> = 0x1B00..=0x1B1F;
 // A continuity_counter repeats every 16 packets (4 bits).
 const CC_CYCLE: usize = 16;
 
@@ -1236,16 +1238,15 @@ pub fn scan_streams(data: &[u8]) -> Option<Vec<crate::disc::Stream>> {
                 }
             }
         }
-        // BD-ROM numbers secondary (picture-in-picture) video 0x1B00-0x1B1F. Alone it is the
-        // only picture, so it stays primary.
-        let pip = 0x1B00..=0x1B1F;
-        let has_primary = streams
-            .iter()
-            .any(|s| matches!(s, Stream::Video(v) if !v.secondary && !pip.contains(&v.pid)));
+        // Picture-in-picture video is secondary. Alone it is the only picture, so it stays
+        // primary.
+        let has_primary = streams.iter().any(
+            |s| matches!(s, Stream::Video(v) if !v.secondary && !PIP_VIDEO_PIDS.contains(&v.pid)),
+        );
         if has_primary {
             for s in &mut streams {
                 if let Stream::Video(v) = s
-                    && pip.contains(&v.pid)
+                    && PIP_VIDEO_PIDS.contains(&v.pid)
                 {
                     v.secondary = true;
                 }
