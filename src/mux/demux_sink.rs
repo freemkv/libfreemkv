@@ -270,16 +270,20 @@ impl EsWriter for AdtsWriter {
     }
 }
 
-/// Opus writer: packets verbatim, which no decoder can split without a container.
-#[derive(Default)]
+/// Packets verbatim, which no decoder can split without the framing `missing` names.
 struct RawWriter {
+    missing: &'static str,
     warned: bool,
 }
 
 impl EsWriter for RawWriter {
     fn write_frame(&mut self, w: &mut dyn Write, f: &PesFrame, _pts: i64) -> io::Result<usize> {
         if !self.warned {
-            tracing::warn!(target: "mux", "demux: Opus packets written without an Ogg container");
+            tracing::warn!(
+                target: "mux",
+                missing = self.missing,
+                "demux: track written without framing its decoders need"
+            );
             self.warned = true;
         }
         w.write_all(&f.data)?;
@@ -308,6 +312,7 @@ impl EsWriter for PrefixedWriter {
 /// HEVC/H.264 writer: reframes length-prefixed NALs (the hvcC/avcC form the
 /// parsers emit) into Annex-B, prepending the parameter sets once.
 struct AnnexBWriter {
+    codec: Codec,
     /// Annex-B-framed VPS/SPS/PPS (or SPS/PPS), parsed from the hvcC/avcC.
     params: Vec<u8>,
     wrote_params: bool,
@@ -326,35 +331,59 @@ impl AnnexBWriter {
             .map(|rec| annexb_param_sets(codec, rec))
             .unwrap_or_default();
         Self {
+            codec,
             params,
             wrote_params: false,
             length_size: nal_length_size(codec, codec_private),
             scratch: Vec::new(),
         }
     }
+
+    // Bytes of the access unit delimiter `data` starts with, its length prefix included; 0
+    // without one. NAL type 9 in H.264, 35 in HEVC.
+    fn leading_aud(&self, data: &[u8]) -> usize {
+        let n = self.length_size;
+        let (Some(prefix), Some(&b)) = (data.get(..n), data.get(n)) else {
+            return 0;
+        };
+        let aud = match self.codec {
+            Codec::Hevc => (b >> 1) & 0x3F == 35,
+            _ => b & 0x1F == 9,
+        };
+        let len = prefix
+            .iter()
+            .fold(0usize, |a, &b| (a << 8) | usize::from(b));
+        match n.checked_add(len) {
+            Some(end) if aud && len > 0 && end <= data.len() => end,
+            _ => 0,
+        }
+    }
 }
 
 impl EsWriter for AnnexBWriter {
     fn write_frame(&mut self, w: &mut dyn Write, f: &PesFrame, _pts: i64) -> io::Result<usize> {
-        let mut n = 0;
-        if !self.wrote_params {
-            // Prepend the parameter sets at the very start of the stream so a
-            // raw decoder (which has no hvcC/avcC) sees them in-band.
-            if !self.params.is_empty() {
-                w.write_all(&self.params)?;
-                n += self.params.len();
-            }
-            self.wrote_params = true;
-        }
         // Reframe via the canonical length-prefixed->Annex-B converter (see
         // `crate::mux::hevc`), which skips zero-length NALs and drops a truncated
         // trailing NAL without panicking. Reuse `self.scratch` to avoid per-frame allocation.
         self.scratch.clear();
-        self.scratch.reserve(f.data.len() + (f.data.len() / 32) + 4);
+        self.scratch
+            .reserve(self.params.len() + f.data.len() + (f.data.len() / 32) + 4);
         let mut scratch = std::mem::take(&mut self.scratch);
         append_length_prefixed_as_annex_b_sized(&mut scratch, &f.data, self.length_size);
+        if !self.wrote_params {
+            // A raw decoder has no hvcC/avcC: the parameter sets go in-band, once, after a
+            // leading access unit delimiter, which must come first in its unit.
+            let aud = self.leading_aud(&f.data);
+            let at = if aud == 0 {
+                0
+            } else {
+                aud - self.length_size + 4
+            };
+            scratch.splice(at..at, self.params.iter().copied());
+            self.wrote_params = true;
+        }
         w.write_all(&scratch)?;
-        n += scratch.len();
+        let n = scratch.len();
         self.scratch = scratch;
         Ok(n)
     }
@@ -699,7 +728,14 @@ fn es_writer_for(
         (Codec::Pgs, _) => Box::new(PgsSupWriter::default()),
         (Codec::DvdSub, Some(idx)) => Box::new(VobSubWriter::new(idx, codec_private, lang)),
         (Codec::Aac, _) => Box::new(AdtsWriter::new(codec_private)),
-        (Codec::Opus, _) => Box::new(RawWriter::default()),
+        (Codec::Opus, _) => Box::new(RawWriter {
+            missing: "Ogg container",
+            warned: false,
+        }),
+        (Codec::Av1, _) => Box::new(RawWriter {
+            missing: "AV1 temporal delimiters",
+            warned: false,
+        }),
         (Codec::Flac, _) => match codec_private.filter(|c| c.starts_with(b"fLaC")) {
             Some(header) => Box::new(PrefixedWriter {
                 prefix: header.to_vec(),
