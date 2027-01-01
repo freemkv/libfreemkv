@@ -1535,3 +1535,64 @@ fn a_lace_without_durations_is_warned_about_once() {
     assert_eq!(frames.len(), 4);
     assert_eq!(events_with(&events, "laced Block").len(), 1, "{events:?}");
 }
+
+// RFC 9559 12: an ISO 639-2 code may carry a country, which matches no language whole.
+#[test]
+fn a_country_after_the_language_code_is_left_off() {
+    assert_eq!(audio_language(&string(ebml::LANGUAGE, "fre-ca")), "fre");
+    assert_eq!(audio_language(&string(ebml::LANGUAGE, "eng")), "eng");
+}
+
+// A cut met while `open` reads ahead for a DTS variant or a PCM depth: the frames ahead
+// of it are good, so the read reports it after them.
+#[test]
+fn a_fault_met_while_probing_ends_the_read_not_the_open() {
+    for probed in [ebml::CODEC_DTS, ebml::CODEC_PCM_LE] {
+        let sound: &[u8] = &[0x83, 0, 0, 0x80, 0xAB];
+        let video = [vec![0x81, 0, 0, 0x80], vec![7; 64]].concat();
+        let mut bytes = mkv(
+            &[
+                entry(1, 1, ebml::CODEC_H264, &[]),
+                entry(2, 2, probed, &[]),
+                entry(3, 2, ebml::CODEC_AC3, &[]),
+            ],
+            &cluster_of(&[sound, video.as_slice()]),
+        );
+        bytes.truncate(bytes.len() - 32);
+        let mut s = MkvStream::open(Cursor::new(bytes))
+            .unwrap_or_else(|e| panic!("{probed}: open failed: {e}"));
+        let first = s.read().unwrap().expect("the frame ahead of the cut");
+        assert_eq!(first.data, [0xAB], "{probed}");
+        let e = s.read().unwrap_err();
+        assert_eq!(
+            crate::error::error_code(&e),
+            Some(crate::error::E_MKV_SOURCE_INVALID),
+            "{probed}"
+        );
+    }
+}
+
+// Frames read and dropped one by one, so a large total is never held at once.
+fn count_frames(s: &mut MkvStream) -> usize {
+    std::iter::from_fn(|| s.read().expect("no read error")).count()
+}
+
+// A stripped header that is itself zlib data inflates to a full block from no payload at
+// all: what no block bytes paid for is bounded per file.
+#[test]
+fn a_stripped_header_that_inflates_is_bounded() {
+    let prefix = zlib(&vec![0u8; 1 << 20]);
+    let list = [encoding(0, 0, &[]), encoding(1, 3, &prefix)].concat();
+    let enc = el(CONTENT_ENCODINGS, &list);
+    let block: &[u8] = &[0x81, 0, 0, 0x80];
+    let bytes = mkv(
+        &[entry(1, 17, ebml::CODEC_VOBSUB, &enc)],
+        &cluster_of(&[block; 200]),
+    );
+    let mut s = open(bytes);
+    INFLATED_BYTES.with(|c| c.set(0));
+    count_frames(&mut s);
+    let inflated = INFLATED_BYTES.with(|c| c.get());
+    assert!(inflated <= 130 << 20, "{inflated}");
+    assert!(s.errors() > 0);
+}

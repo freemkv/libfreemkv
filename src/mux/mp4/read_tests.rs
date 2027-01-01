@@ -209,18 +209,11 @@ fn stream_read_allows_a_sample_of_exactly_max_alloc_bytes() {
     assert_eq!(frame.data.len() as u64, MAX_ALLOC_BYTES);
 }
 
-// The same cap's other edge: one byte OVER it must still be rejected, not just values
-// exactly at the cap.
+// The same cap's other edge: one byte over it is left out, and never allocated.
 #[test]
-fn stream_read_rejects_a_sample_one_byte_over_max_alloc_bytes() {
+fn a_sample_over_the_buffer_cap_is_left_out() {
     let mut rd = one_sample_reader(MAX_ALLOC_BYTES + 4096, (MAX_ALLOC_BYTES + 1) as u32);
-    let err = rd.read().unwrap_err();
-    assert_eq!(
-        err.kind(),
-        std::io::ErrorKind::InvalidData,
-        "one byte over MAX_ALLOC_BYTES must still be rejected, not just \
-             the exact cap value"
-    );
+    assert!(rd.read().unwrap().is_none());
 }
 
 #[test]
@@ -3769,4 +3762,107 @@ fn an_oversized_codec_configuration_is_left_out() {
     let kept: Vec<bool> = (0..3).map(|i| rd.codec_private(i).is_some()).collect();
     assert_eq!(kept, [true, true, false]);
     assert_eq!(rd.errors(), 1);
+}
+
+#[test]
+fn an_impossible_sample_size_costs_its_chunk_only() {
+    let mut rd = one_sample_reader(MAX_ALLOC_BYTES + 8192, 0);
+    rd.tracks[0].n = 3;
+    rd.tracks[0].sizes = Sizes::Each(vec![(MAX_ALLOC_BYTES + 1) as u32, 10, 10]);
+    rd.tracks[0].runs = vec![(1, 2), (2, 1)];
+    rd.tracks[0].chunks = vec![0, 4096];
+    rd.plan = Plan::new(&rd.tracks);
+    rd.file.prefix = [vec![0; 4096], vec![7; 10]].concat();
+    let frame = rd.read().unwrap().expect("the next chunk's sample");
+    assert_eq!(frame.data, [7; 10]);
+    assert!(rd.read().unwrap().is_none());
+}
+
+#[test]
+fn an_mp4a_dts_entry_takes_its_variant_from_the_first_sample() {
+    let open = |au: &[u8]| {
+        let trak = table_trak(
+            b"soun",
+            &stsd_with(b"mp4a", &mp4a_entry(6, 0xA9, &[])),
+            &[au.len() as u32],
+            &[8],
+            &[(1, 1, 1)],
+            &[(1, 512)],
+        );
+        let mut file = mp4_box(b"mdat", au);
+        file.extend(mp4_box(b"moov", &trak));
+        let rd = Mp4Reader::from_reader(std::io::Cursor::new(file), "dts".into()).unwrap();
+        let DiscStream::Audio(a) = &rd.info().streams[0] else {
+            panic!("expected audio")
+        };
+        (a.codec, rd.errors())
+    };
+    let lossless = [0x64, 0x58, 0x20, 0x25, 0x41, 0xA2, 0x95, 0x47];
+    assert_eq!(open(&lossless), (Codec::DtsHdMa, 0));
+    assert_eq!(open(&[0; 16]), (Codec::Dts, 0));
+}
+
+#[test]
+fn a_video_track_without_its_configuration_is_counted() {
+    let rd = open_moov(&video_trak(90_000)).unwrap();
+    assert_eq!((rd.errors(), rd.info().streams.len()), (1, 1));
+    let entry = visual_entry(1920, 1080, &mp4_box(b"avcC", &[0; 7]));
+    let trak = table_trak(
+        b"vide",
+        &stsd_with(b"avc1", &entry),
+        &[10],
+        &[0],
+        &[(1, 1, 1)],
+        &[(1, 1000)],
+    );
+    assert_eq!(open_moov(&trak).unwrap().errors(), 0);
+}
+
+#[test]
+fn a_cut_edit_list_is_counted() {
+    let open = |elst: &[u8]| {
+        let trak = trak_with_elst(&audio_trak(48_000), elst);
+        let moov = [mvhd_box(1000), trak].concat();
+        let rd = open_moov(&moov).unwrap();
+        (rd.errors(), rd.all_samples()[0].pts_ns)
+    };
+    let shifted = -(1024i128 * NS / 48_000) as i64;
+    let mut cut = elst_v0(&[(0, 1024)]);
+    cut[4..8].copy_from_slice(&2u32.to_be_bytes());
+    assert_eq!(open(&cut), (1, shifted));
+    assert_eq!(open(&[0; 4]), (1, 0));
+    assert_eq!(open(&elst_v0(&[(0, 1024)])), (0, shifted));
+    assert_eq!(open(&elst_v0(&[])), (0, 0));
+}
+
+#[test]
+fn an_oversized_audio_configuration_is_left_out() {
+    // Descriptor lengths in their four-byte form.
+    let len = |n: usize| [21, 14, 7, 0].map(|s| ((n >> s) & 0x7F) as u8 | (u8::from(s != 0) << 7));
+    let open = |n: usize| {
+        let mut esds = vec![0u8, 0, 0, 0, 0x03];
+        esds.extend(len(n + 3 + 5 + 13 + 5));
+        esds.extend([0, 1, 0, 0x04]);
+        esds.extend(len(13 + 5 + n));
+        esds.extend([0x40, 0x15]);
+        esds.extend([0; 11]);
+        esds.push(0x05);
+        esds.extend(len(n));
+        esds.extend([0x11, 0x90]);
+        esds.resize(esds.len() + n - 2, 0);
+        let entry = audio_entry(2, 0, &mp4_box(b"esds", &esds));
+        let trak = table_trak(
+            b"soun",
+            &stsd_with(b"mp4a", &entry),
+            &[10],
+            &[0],
+            &[(1, 1, 1)],
+            &[(1, 1024)],
+        );
+        let rd = open_moov(&trak).unwrap();
+        let kept = rd.codec_private(0).is_some();
+        (rd.info().streams.len(), kept, rd.errors())
+    };
+    assert_eq!(open(MAX_CONFIG + 1), (1, false, 1));
+    assert_eq!(open(64), (1, true, 0));
 }

@@ -141,7 +141,7 @@ fn rai_clear_on_non_keyframe_pes() {
 }
 
 #[test]
-fn codec_private_prepended_only_on_first_keyframe() {
+fn codec_private_is_prepended_to_each_keyframe_without_sets() {
     // Build a minimal hvcC with one recognizable NAL.
     let marker: &[u8] = &[0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE];
     let mut hvcc = vec![0u8; 22];
@@ -161,7 +161,7 @@ fn codec_private_prepended_only_on_first_keyframe() {
         // IDR: should carry codec_private NALs prepended.
         let idr = fake_hevc_nal(19, 50);
         mux.write_frame(0, 41_000_000, true, &idr).unwrap();
-        // A later IDR: the parameter sets are not prepended again.
+        // A later IDR without sets of its own gets them again.
         mux.write_frame(0, 82_000_000, true, &idr).unwrap();
         mux.finish().unwrap();
     }
@@ -188,11 +188,7 @@ fn codec_private_prepended_only_on_first_keyframe() {
         "codec_private must precede IDR in TS payload"
     );
     let markers = video_bytes.windows(marker.len()).filter(|w| *w == marker);
-    assert_eq!(
-        markers.count(),
-        1,
-        "codec_private only before the first IDR"
-    );
+    assert_eq!(markers.count(), 2, "codec_private before each IDR");
 }
 
 #[test]
@@ -1961,4 +1957,26 @@ fn a_clock_moved_by_damaged_timestamps_comes_back() {
     );
     let pats = later.iter().filter(|p| p.pid == 0).count();
     assert!(pats >= 8, "{pats} PATs after the return");
+}
+
+// A damaged access unit with no whole NAL writes nothing, not its raw bytes.
+#[test]
+fn a_video_unit_with_no_whole_nal_is_left_out() {
+    let mut sink: Vec<u8> = Vec::new();
+    {
+        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
+        mux.write_frame(0, 0, true, &fake_hevc_nal(19, 50)).unwrap();
+        mux.write_frame(0, 41_000_000, false, &[0xFF; 32]).unwrap();
+        mux.write_frame(0, 82_000_000, false, &fake_hevc_nal(1, 50))
+            .unwrap();
+        mux.finish().unwrap();
+    }
+    let packets = parse_bd_ts(&sink);
+    let video = packets.iter().filter(|p| p.pid == VIDEO_PID);
+    assert_eq!(video.clone().filter(|p| p.pusi).count(), 2);
+    let bytes: Vec<u8> = video.flat_map(|p| p.payload.clone()).collect();
+    assert!(
+        !bytes.windows(8).any(|w| w == [0xFF; 8]),
+        "raw bytes written"
+    );
 }

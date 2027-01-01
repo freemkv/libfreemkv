@@ -1344,3 +1344,55 @@ fn a_half_shown_clip_finishes() {
     }
     stream.finish().expect("finishes");
 }
+
+#[test]
+fn sound_alone_goes_on_past_a_clock_reset() {
+    let mut title = make_title();
+    title.streams = vec![ac3_audio(0x1100)];
+    title.codec_privates = vec![None];
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let mut stream = M2tsStream::create(SharedSink(shared.clone()), &title).unwrap();
+    for secs in [9600i64, 9601, 1, 2] {
+        let f = frame(0, secs * 1_000_000_000, true, vec![0x0B, 0x77, 1, 2]);
+        stream.write(&f).unwrap();
+    }
+    stream.finish().unwrap();
+    drop(stream);
+    let (_, ts) = ts_after_header(&shared.lock().unwrap());
+    let pts: Vec<u64> = pes_times(&ts, 0x1100).iter().map(|t| t.0).collect();
+    assert_eq!(pts.len(), 4);
+    assert!(pts.windows(2).all(|w| w[1] > w[0]), "{pts:?}");
+}
+
+// Units too long for ADTS are said once for the track, and a track that lost them all is
+// named.
+#[test]
+fn aac_too_long_for_adts_is_counted_once() {
+    for (sizes, undelivered) in [
+        (&[3usize, 9000, 9000][..], vec![]),
+        (&[9000, 9000], vec![1usize]),
+    ] {
+        let mut title = make_title();
+        title.streams.push(audio(0x1100, Codec::Aac));
+        title.codec_privates.push(Some(vec![0x11, 0x90]));
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let mut stream = M2tsStream::create(SharedSink(shared), &title).unwrap();
+        let ((), events) = crate::testlog::capture(|| {
+            stream
+                .write(&frame(0, 0, true, fake_idr_pes_data()))
+                .unwrap();
+            for (i, &n) in sizes.iter().enumerate() {
+                let f = frame(1, i as i64 * 21_333_333, true, vec![0x21; n]);
+                stream.write(&f).unwrap();
+            }
+            stream.finish().unwrap();
+        });
+        let warns = events
+            .iter()
+            .filter(|e| e.level == tracing::Level::WARN)
+            .filter(|e| e.message().contains("too long for ADTS"))
+            .count();
+        assert_eq!(warns, 1, "{sizes:?}");
+        assert_eq!(stream.undelivered_streams(), undelivered, "{sizes:?}");
+    }
+}

@@ -1941,3 +1941,41 @@ fn audio_tracks_share_an_alternate_group() {
         .collect();
     assert_eq!(groups, [[0, 0], [0, 1], [0, 1]]);
 }
+
+// One rule for a picture of 1088 lines, whatever the container.
+#[test]
+fn square_1088_lines_are_kept_by_every_writer() {
+    let settled = |aspect| {
+        let DiscStream::Video(mut v) = hevc_video() else {
+            unreachable!("hevc_video builds a video stream")
+        };
+        v.codec = Codec::H264;
+        v.resolution = Resolution::R1080p;
+        v.display_aspect = Some(aspect);
+        crate::mux::decode_ts::settled_picture(&v, &avcc_of(120, 68))
+    };
+    assert_eq!(settled((30, 17)), Some(((1920, 1088), (30, 17))));
+    assert_eq!(settled((16, 9)), Some(((1920, 1080), (16, 9))));
+}
+
+#[test]
+fn video_ahead_of_the_first_keyframe_is_said() {
+    let run = |keys: &[bool]| {
+        let t = title(vec![hevc_video()], vec![Some(vec![1, 2, 3, 4])]);
+        let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
+        for (i, &key) in keys.iter().enumerate() {
+            let pts = i as i64 * 40_000_000;
+            s.write(&frame(0, pts, key, vec![1; 8])).unwrap();
+        }
+        let (result, events) = crate::testlog::capture(|| s.finish());
+        result.expect("finishes");
+        events
+            .iter()
+            .filter(|e| e.level == tracing::Level::WARN)
+            .filter(|e| e.message().contains("before the first keyframe"))
+            .map(|e| e.field("dropped").map(str::to_string))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(run(&[false, false, true]), [Some("2".to_string())]);
+    assert!(run(&[true]).is_empty());
+}

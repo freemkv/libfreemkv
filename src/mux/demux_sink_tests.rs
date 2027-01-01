@@ -2605,3 +2605,179 @@ fn a_half_shown_clip_finishes() {
     PesSink::finish(&mut sink).expect("finishes");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// One clip, 100..130 s, with a video track and `other`.
+fn half_shown_title(other: DiscStream) -> DiscTitle {
+    let mut title = title_with(vec![video_stream(Codec::H264), other], vec![None, None]);
+    title.clips = vec![crate::disc::Clip {
+        marks_on_pes_clock: true,
+        feed_span: None,
+        clip_id: "00000".into(),
+        in_time: 100 * 45_000,
+        out_time: 130 * 45_000,
+        duration_secs: 30.0,
+        source_packets: 0,
+    }];
+    title
+}
+
+// Export `kind` of `half_shown_title(other)`: video every second of 0..=200, then `frames`.
+fn export_half_shown(
+    other: DiscStream,
+    kind: TrackKind,
+    frames: &[PesFrame],
+) -> (io::Result<()>, Vec<usize>, usize) {
+    let dir = tempdir();
+    let opts = DemuxOptions {
+        kind_filter: Some(kind),
+        export_chapters: false,
+        ..Default::default()
+    };
+    let mut sink = DemuxSink::create(&dir, &half_shown_title(other), &opts).unwrap();
+    let (result, events) = crate::testlog::capture(|| {
+        for i in 0..=200i64 {
+            let video = PesFrame {
+                pts: i * 1_000_000_000,
+                ..plain_frame(vec![0x00, 0x00, 0x00, 0x01, 0x09, 0x10])
+            };
+            sink.write(&video).unwrap();
+        }
+        for f in frames {
+            sink.write(f).unwrap();
+        }
+        sink.finish()
+    });
+    let warns = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN)
+        .filter(|e| e.message().contains("outside the playlist's clip marks"))
+        .count();
+    let undelivered = sink.undelivered_streams();
+    let _ = std::fs::remove_dir_all(&dir);
+    (result, undelivered, warns)
+}
+
+fn subtitle_sets(secs: &[i64]) -> Vec<PesFrame> {
+    secs.iter()
+        .map(|&s| PesFrame {
+            track: 1,
+            ..sup_frame(s * 1_000_000_000, None, true)
+        })
+        .collect()
+}
+
+fn sound_at(secs: impl IntoIterator<Item = i64>) -> Vec<PesFrame> {
+    secs.into_iter()
+        .map(|s| PesFrame {
+            track: 1,
+            pts: s * 1_000_000_000,
+            ..plain_frame(vec![0x0B, 0x77])
+        })
+        .collect()
+}
+
+#[test]
+fn a_silent_track_inside_right_marks_is_an_empty_file() {
+    let (result, _, warns) = export_half_shown(
+        subtitle_stream(Codec::Pgs, "eng"),
+        TrackKind::Subtitle,
+        &subtitle_sets(&[10, 20]),
+    );
+    result.expect("right marks do not fail an export");
+    assert_eq!(warns, 1);
+}
+
+#[test]
+fn mostly_lost_sound_of_a_filtered_export_is_said() {
+    let (result, _, warns) = export_half_shown(
+        audio_stream(Codec::Ac3, "eng"),
+        TrackKind::Audio,
+        &sound_at((0..=90).chain([101])),
+    );
+    result.expect("right marks do not fail an export");
+    assert_eq!(warns, 1);
+}
+
+#[test]
+fn sound_wholly_outside_right_marks_is_undelivered() {
+    let (result, undelivered, _) = export_half_shown(
+        audio_stream(Codec::Ac3, "eng"),
+        TrackKind::Audio,
+        &sound_at(0..=90),
+    );
+    result.expect("right marks do not fail an export");
+    assert_eq!(undelivered, vec![1]);
+}
+
+// A length-prefixed H.264 frame of one NAL.
+fn h264_unit(nal: [u8; 2]) -> PesFrame {
+    plain_frame(vec![0, 0, 0, 2, nal[0], nal[1]])
+}
+
+#[test]
+fn a_video_unit_with_no_whole_nal_is_left_out() {
+    let frames = [
+        h264_unit([0x65, 0x88]),
+        plain_frame(vec![0xFF; 32]),
+        h264_unit([0x41, 0x9A]),
+    ];
+    let dir = demux_dir(vec![video_stream(Codec::H264)], None, &frames);
+    assert_eq!(
+        bytes_of(&dir, "h264"),
+        [0, 0, 0, 1, 0x65, 0x88, 0, 0, 0, 1, 0x41, 0x9A]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// The names of the tracks `demux://` could not use, for one H.264 track of `frame`.
+fn undelivered_h264(frame: PesFrame) -> Vec<usize> {
+    let dir = tempdir();
+    let title = title_with(vec![video_stream(Codec::H264)], vec![None]);
+    let mut sink = DemuxSink::create(&dir, &title, &DemuxOptions::default()).unwrap();
+    sink.write(&frame).unwrap();
+    sink.finish().unwrap();
+    let out = sink.undelivered_streams();
+    let _ = std::fs::remove_dir_all(&dir);
+    out
+}
+
+#[test]
+fn a_video_track_with_no_whole_unit_is_named() {
+    assert_eq!(undelivered_h264(plain_frame(vec![0xFF; 32])), vec![0]);
+}
+
+#[test]
+fn h264_without_parameter_sets_is_reported() {
+    assert_eq!(undelivered_h264(h264_unit([0x65, 0x88])), vec![0]);
+    let with_sps = plain_frame(vec![0, 0, 0, 2, 0x67, 0x42, 0, 0, 0, 2, 0x65, 0x88]);
+    assert!(undelivered_h264(with_sps).is_empty());
+}
+
+#[test]
+fn flac_without_its_header_is_reported() {
+    let (bytes, undelivered) = demux_one_audio(Codec::Flac, None, |s| {
+        s.write(&plain_frame(vec![1, 2])).unwrap();
+    });
+    assert_eq!(bytes, vec![1, 2]);
+    assert_eq!(undelivered, vec![0]);
+}
+
+// One byte that is not UTF-8 costs its line, not the whole header.
+#[test]
+fn a_damaged_vobsub_header_keeps_its_good_lines() {
+    let dir = tempdir();
+    let idx = dir.join("s.idx");
+    let private = b"size: 720x576\npalette: 000000, ffffff\norg: 0\xFF, 0\n# caf\xE9\n";
+    let ((), events) = crate::testlog::capture(|| {
+        let mut w = VobSubWriter::new(idx.clone(), Some(private), "eng");
+        w.finish(&mut Vec::new()).unwrap();
+    });
+    let text = std::fs::read_to_string(&idx).unwrap();
+    let starting = |p: &str| text.lines().filter(|l| l.starts_with(p)).count();
+    assert_eq!(starting("size: 720x576"), 1, "{text:?}");
+    assert_eq!(starting("palette: 000000, ffffff"), 1, "{text:?}");
+    assert_eq!(starting("org:"), 0, "{text:?}");
+    let warns = events.iter().filter(|e| e.level == tracing::Level::WARN);
+    assert_eq!(warns.count(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
