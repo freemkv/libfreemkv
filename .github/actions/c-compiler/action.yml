@@ -1,14 +1,26 @@
 name: C compiler
 description: Install a C compiler on a Linux runner that has none. Build scripts need one to link.
+inputs:
+  cross:
+    description: A GNU triplet whose C compiler is needed too, e.g. x86_64-linux-gnu on an ARM runner.
+    default: ''
 runs:
   using: composite
   steps:
     - if: runner.os == 'Linux'
       shell: bash
+      env:
+        CROSS: ${{ inputs.cross }}
       run: |
         set -euo pipefail
-        if command -v cc >/dev/null; then exit 0; fi
+        packages=()
+        command -v cc >/dev/null || packages+=(build-essential)
+        # A triplet's own compiler is `<triplet>-gcc`, also on a runner of that kind.
+        if [ -n "$CROSS" ] && ! command -v "$CROSS-gcc" >/dev/null; then
+          packages+=("g++-${CROSS//_/-}")
+        fi
+        if [ ${#packages[@]} -eq 0 ]; then exit 0; fi
         sudo=$(command -v sudo || true)
         $sudo apt-get -o Acquire::Retries=2 update
         $sudo env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 \
-          install --no-install-recommends -y build-essential
+          install --no-install-recommends -y "${packages[@]}"

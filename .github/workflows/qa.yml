@@ -181,6 +181,8 @@ jobs:
           patch: freemkv-unlock
           self: libfreemkv
       - uses: ./libfreemkv/.github/actions/c-compiler
+        with:
+          cross: x86_64-linux-gnu
       # clippy runs on stable (matches ci.yml's lint job); build/test stay on
       # the MSRV pin. See ci.yml for why the lint toolchain need not be the MSRV.
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
@@ -202,8 +204,8 @@ jobs:
   windows-build:
     needs: resolve-msrv
     if: needs.resolve-msrv.outputs.bump != 'true'
-    # Our Macs cross-compile it when CI_NATIVE lists windows-build.
-    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_NATIVE), ',windows-build,') && '["self-hosted","native","macOS","ARM64"]' || '"windows-latest"') }}
+    # On Windows itself: the Mac runners have no cargo-xwin.
+    runs-on: windows-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -219,14 +221,9 @@ jobs:
           TMPDIR: ${{ runner.temp }}
         with:
           toolchain: ${{ needs.resolve-msrv.outputs.v }}
-      # Our Macs have cargo-xwin and Microsoft's SDK.
-      - if: runner.os == 'macOS'
-        run: |
-          rustup target add x86_64-pc-windows-msvc --toolchain ${{ needs.resolve-msrv.outputs.v }}
-          { echo XWIN=xwin; echo "WIN_FLAGS=--target x86_64-pc-windows-msvc"; } >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           workspaces: libfreemkv
-      - run: cargo ${XWIN:-} build --release --tests ${WIN_FLAGS:-}
+      - run: cargo build --release --tests
         shell: bash
         working-directory: libfreemkv
