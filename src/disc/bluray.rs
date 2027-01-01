@@ -219,6 +219,13 @@ impl Disc {
         {
             *complete = false;
         }
+        // A clip without a byte span leaves the title short: no roster over it is proven.
+        if title
+            .as_ref()
+            .is_some_and(|t| t.clips.iter().any(|c| c.feed_span.is_none()))
+        {
+            *complete = false;
+        }
         // The labels pass binds by the clip carrying each stream, and reuses these STN tables
         // instead of reading the playlist again.
         if title.is_some() {
@@ -390,14 +397,19 @@ impl Disc {
                     }
                     (Some(_), None) => {}
                 }
-                // KNOWN GAP, deliberately left open: an empty-but-Ok `file_extents`
-                // leaves the clip with no extents while size/timing still count it —
-                // not closed since it's unclear that's always a defect (see hddvd.rs).
                 if let Some(file_exts) = file_exts {
                     let span_start = feed_pos;
                     push_extents(&file_exts, &mut extents, &mut feed_pos);
                     if feed_pos > span_start {
                         spans.insert(play_item.clip_id.as_str(), (span_start, feed_pos));
+                    } else {
+                        // The title stays: its other clips are a truthful read plan.
+                        tracing::warn!(
+                            target: "freemkv::disc",
+                            playlist = ?filename,
+                            clip = ?play_item.clip_id,
+                            "E{}", crate::error::E_UDF_NO_USABLE_EXTENT
+                        );
                     }
                     // A damaged CLPI reports no packet count: size the clip by its extents.
                     total_size += if pkt_count == 0 || from_ssif {
