@@ -341,16 +341,25 @@ fn plan_tree(
                 unmapped: true,
             });
         } else {
+            // A File Entry damaged when it was listed has size 0 too: ask again before the file
+            // is taken for an empty one.
+            let size = match entry.size {
+                0 => fs.file_size_at(reader, entry.meta_lba),
+                n => Ok(n),
+            };
             // One read of the File Entry; only an embedded file needs the second.
-            let mut located = match fs.extents_abs_at(reader, entry.meta_lba) {
-                Ok(extents) => Ok((None, extents)),
-                Err(Error::UdfEmbeddedData) => fs
-                    .inline_data_at(reader, entry.meta_lba)
-                    .map(|inline| (inline, Vec::new())),
+            let mut located = match size {
+                Ok(size) => match fs.extents_abs_at(reader, entry.meta_lba) {
+                    Ok(extents) => Ok((size, None, extents)),
+                    Err(Error::UdfEmbeddedData) => fs
+                        .inline_data_at(reader, entry.meta_lba)
+                        .map(|inline| (size, inline, Vec::new())),
+                    Err(e) => Err(e),
+                },
                 Err(e) => Err(e),
             };
             let mut lost = false;
-            if let Ok((_, extents)) = &located {
+            if let Ok((size, _, extents)) = &located {
                 match room.checked_sub(extents.len()) {
                     Some(left) => *room = left,
                     None => {
@@ -360,15 +369,15 @@ fn plan_tree(
                             extents = extents.len(),
                             "too many extents to plan; file lost whole"
                         );
-                        located = Ok((None, Vec::new()));
+                        located = Ok((*size, None, Vec::new()));
                         lost = true;
                     }
                 }
             }
             match located {
-                Ok((inline, extents)) => files.push(PlannedFile {
+                Ok((size, inline, extents)) => files.push(PlannedFile {
                     host_rel: child_rel,
-                    size: entry.size,
+                    size,
                     inline,
                     extents,
                     unmapped: lost,
