@@ -8,6 +8,7 @@ use crate::disc::{
     AudioChannels, AudioStream, Codec, ColorSpace, FrameRate, HdrFormat, LabelPurpose,
     LabelQualifier, Resolution, SampleRate, Stream, SubtitleStream, VideoStream,
 };
+use crate::mux::codec::mpegaudio::mpa_frame_len;
 use crate::mux::ps::{PsDemuxer, PsPacket};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -200,12 +201,33 @@ fn mc_channels(es: &[u8], at: usize) -> Option<AudioChannels> {
     t.finish().map(AudioChannels::from_count)
 }
 
+// The first MPEG audio header, and whether the next frame confirms it; an unconfirmed one
+// is used only when no header in `es` is confirmed.
+fn mpa_sync(es: &[u8]) -> Option<(usize, bool)> {
+    let mut first = None;
+    for i in 0..es.len().saturating_sub(3) {
+        let h = &es[i..];
+        if h[0] != 0xFF || h[1] & 0xE0 != 0xE0 {
+            continue;
+        }
+        let Some(n) = mpa_frame_len(h) else { continue };
+        let same =
+            |d: &[u8]| d[0] == 0xFF && (d[1] ^ h[1]) & 0xFE == 0 && (d[2] ^ h[2]) & 0x0C == 0;
+        if h.get(n..n.saturating_add(3)).is_some_and(same) {
+            return Some((i, true));
+        }
+        first.get_or_insert(i);
+    }
+    first.map(|i| (i, false))
+}
+
 // 11172-3 / 13818-3 frame header: codec, channels, sample rate.
 fn probe_mpeg_audio(es: &[u8]) -> (Codec, AudioChannels, SampleRate) {
-    let Some(at) = es
-        .windows(2)
-        .position(|w| w[0] == 0xFF && w[1] & 0xE0 == 0xE0)
-    else {
+    let sync = mpa_sync(es).map(|(i, _)| i).or_else(|| {
+        es.windows(2)
+            .position(|w| w[0] == 0xFF && w[1] & 0xE0 == 0xE0)
+    });
+    let Some(at) = sync else {
         return (Codec::Mp2, AudioChannels::Unknown, SampleRate::Unknown);
     };
     let h = &es[at..(at + 4).min(es.len())];
@@ -411,8 +433,8 @@ pub(crate) fn scan(head: &[u8]) -> Option<Scan> {
             }
             (id @ 0xD0..=0xD7, None) => {
                 // With a map, the hierarchy descriptor decides (type 5, MS-23) and names the
-                // base by hierarchy_embedded_layer_index; without one, the first sync word:
-                // 13818-3 ext_syncword 0x7FF is an extension (base 0xC0|n), 0xFFF audio.
+                // base by hierarchy_embedded_layer_index; without one, a confirmed audio frame
+                // is audio, else a 13818-3 ext_syncword 0x7FF is an extension (base 0xC0|n).
                 let base = match &map {
                     Some(m) => hierarchy(desc)
                         .filter(|h| h.0 == pack::HIERARCHY_EXTENSION)
@@ -422,11 +444,9 @@ pub(crate) fn scan(head: &[u8]) -> Option<Scan> {
                                 .find(|(_, _, d)| hierarchy(d).is_some_and(|h| h.1 == embedded))
                                 .map(|e| e.1)
                         }),
-                    None => es
-                        .windows(2)
-                        .find(|w| (w[0] == 0x7F || w[0] == 0xFF) && w[1] & 0xF0 == 0xF0)
-                        .filter(|w| w[0] == 0x7F)
-                        .map(|_| Some(0xC0 | (id & 7))),
+                    None => (!matches!(mpa_sync(es), Some((_, true)))
+                        && es.windows(2).any(|w| w[0] == 0x7F && w[1] & 0xF0 == 0xF0))
+                    .then(|| Some(0xC0 | (id & 7))),
                 };
                 if let Some(base) = base {
                     // Paired in a second pass, when every base is known.

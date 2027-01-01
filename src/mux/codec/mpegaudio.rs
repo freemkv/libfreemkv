@@ -183,7 +183,7 @@ fn mpa_stream_key(d: &[u8]) -> u32 {
 }
 
 // Size of a valid frame at the slice head, with no parser state touched.
-pub(super) fn mpa_frame_len(d: &[u8]) -> Option<usize> {
+pub(crate) fn mpa_frame_len(d: &[u8]) -> Option<usize> {
     frame_header(d, &mut None, false).map(|h| h.bytes)
 }
 
