@@ -177,6 +177,8 @@ pub(crate) struct Stage<R> {
     // The watched block being assembled, and bytes to skip to the next block boundary.
     carry: Vec<u8>,
     skip: usize,
+    // An NV_PCK with a CPI went by: scrambled packs are an HD DVD's.
+    hd: bool,
 }
 
 impl<R: Read> Stage<R> {
@@ -192,6 +194,7 @@ impl<R: Read> Stage<R> {
             served: 0,
             carry: Vec::new(),
             skip: 0,
+            hd: false,
         }
     }
 
@@ -231,7 +234,15 @@ impl<R: Read> Stage<R> {
                     Some(Kind::BdTs) => needs_key(&self.carry).then(|| Error::NoDiscKey {
                         disc_hash: String::new(),
                     }),
-                    _ => scrambled_at(&self.carry).map(|_| Error::CssKeyMissing),
+                    _ => {
+                        self.hd |= crate::aacs::hddvd::has_cpi(&self.carry);
+                        scrambled_at(&self.carry).map(|_| match self.hd {
+                            true => Error::NoDiscKey {
+                                disc_hash: String::new(),
+                            },
+                            false => Error::CssKeyMissing,
+                        })
+                    }
                 };
                 self.carry.clear();
                 if let Some(e) = refuse {

@@ -59,6 +59,12 @@ pub(crate) enum PackKind {
     Clear,
 }
 
+/// Whether `pack` is an NV_PCK with a CPI, which only an HD DVD has: scrambled packs beside it
+/// are AACS, not CSS.
+pub(crate) fn has_cpi(pack: &[u8]) -> bool {
+    matches!(classify(pack), PackKind::Nav(Some(_)))
+}
+
 // Offset of the first packet after an MPEG-2 pack header (with its stuffing), or `None`.
 fn first_packet(pack: &[u8]) -> Option<usize> {
     if pack.len() < 14 || pack[..4] != PACK_START || pack[4] & 0xC0 != 0x40 {

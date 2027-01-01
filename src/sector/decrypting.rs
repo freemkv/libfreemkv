@@ -81,8 +81,11 @@ pub struct DecryptingSectorSource<S: SectorSource> {
     /// An MPEG-PS title read with no key: a read whose packs prove to be ciphertext is
     /// refused (E7022).
     watch_aacs: bool,
-    /// The crack's verdict was scrambled-but-uncrackable: every read refuses (E7023).
+    /// The crack's verdict was scrambled-but-uncrackable: every read refuses (E7023, or E7022
+    /// for an HD DVD's file).
     refused: bool,
+    /// A loose file whose head shows an HD DVD's NV_PCK: a scrambled pack needs an AACS key.
+    loose_hd: bool,
     /// HD DVD: the EVOs recorded in several places, so that a look-back stays in its file.
     hd_extents: Arc<[HdExtent]>,
     /// HD DVD: the sector after the last read and what its last NV_PCK says there, so a read
@@ -271,6 +274,7 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
             css_halt: None,
             watch_aacs: false,
             refused: false,
+            loose_hd: false,
             hd_extents: Arc::from(Vec::new()),
             hd_lead: None,
             hd_tmp: Vec::new(),
@@ -359,6 +363,9 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
         let head = reads.verdict(head)?;
         match classify_sectors(&head) {
             Kind::Ps { mpeg2 } if !opts.raw => {
+                self.loose_hd = head
+                    .chunks(crate::consts::SECTOR_BYTES)
+                    .any(crate::aacs::hddvd::has_cpi);
                 // B2: an 11172-1 stream cannot be CSS; it is never cracked.
                 if mpeg2 {
                     let whole = [crate::disc::Extent {
@@ -374,7 +381,7 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
                         Err(e) if crate::error::error_code(&e) == Some(E_CSS_KEY_MISSING) => {
                             self.detect = None;
                             self.refused = true;
-                            return Err(crate::error::Error::CssKeyMissing);
+                            return Err(self.no_key());
                         }
                         Err(e) => return Err(e.into()),
                     };
@@ -500,7 +507,7 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
         fua: bool,
     ) -> Result<usize> {
         if self.refused {
-            return Err(crate::error::Error::CssKeyMissing);
+            return Err(self.no_key());
         }
         if self.detect.is_some() {
             self.resolve_detect()?;
@@ -914,7 +921,7 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
                 if raw == Verdict::Pass {
                     return Ok(());
                 }
-                return Err(crate::error::Error::CssKeyMissing);
+                return Err(self.no_key());
             };
             let mut key = if marks.proven_plain() {
                 None
@@ -998,6 +1005,16 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
             }
         }
         Ok(())
+    }
+
+    // The refusal of a loose file's scrambled packs: E7022 in an HD DVD's, else E7023.
+    fn no_key(&self) -> crate::error::Error {
+        match self.loose_hd {
+            true => crate::error::Error::NoDiscKey {
+                disc_hash: String::new(),
+            },
+            false => crate::error::Error::CssKeyMissing,
+        }
     }
 
     // Refuse a read whose HD DVD packs are ciphertext.
