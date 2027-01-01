@@ -1305,7 +1305,7 @@ pub(super) fn disc_presence(path: &Path) -> Result<super::PresenceProbe> {
     let r = super::tur_disc_presence(|| {
         SgIoTransport::raw_command(fd, &cdb, crate::scsi::TUR_TIMEOUT_MS)
     });
-    close_block_fd(fd);
+    close_bounded(vec![fd]);
     r
 }
 
