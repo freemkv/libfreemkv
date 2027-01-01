@@ -19,7 +19,7 @@ use super::{M2tsStream, MkvStream};
 use crate::disc::DiscTitle;
 use crate::error::Error;
 use crate::pes::PesSink;
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 
 /// An opened sink and the identity of the file it writes (`None` for a non-file sink, or

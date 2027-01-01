@@ -1,4 +1,5 @@
 use super::*;
+use std::io::Write as _;
 
 /// Round-4 (engine): a sink that created its file and then failed to open removes that
 /// file, so no empty or truncated output is left at the final name before OutputOpened.
