@@ -1486,3 +1486,52 @@ fn a_bad_lace_past_its_cluster_is_an_error() {
         Some(crate::error::E_MKV_LACING_INVALID)
     );
 }
+
+#[test]
+fn dts_hd_without_our_name_is_recognised() {
+    use crate::mux::codec::dts::tests::dts_au;
+    let core_and_exss = dts_au(9, 1, false, Some(8));
+    let lossless = [core_and_exss.clone(), vec![0x41, 0xA2, 0x95, 0x47]].concat();
+    for (au, want) in [
+        (lossless, Codec::DtsHdMa),
+        (core_and_exss, Codec::DtsHdHr),
+        (dts_au(9, 1, false, None), Codec::Dts),
+    ] {
+        let blocks: Vec<Vec<u8>> = (0..3u8)
+            .map(|ts| [vec![0x81, 0, ts, 0x80], au.clone()].concat())
+            .collect();
+        let blocks: Vec<&[u8]> = blocks.iter().map(Vec::as_slice).collect();
+        let bytes = mkv(&[entry(1, 2, ebml::CODEC_DTS, &[])], &cluster_of(&blocks));
+        let mut s = open(bytes);
+        match &s.info().streams[0] {
+            Stream::Audio(a) => assert_eq!(a.codec, want),
+            other => panic!("expected audio, got {other:?}"),
+        }
+        let frames = drain_all(&mut s);
+        let times: Vec<i64> = frames.iter().map(|f| f.pts).collect();
+        assert_eq!(times, [0, 1_000_000, 2_000_000], "{want:?}");
+        assert!(frames.iter().all(|f| f.data == au), "{want:?}");
+    }
+}
+
+#[test]
+fn an_unreadable_language_tag_is_not_english() {
+    let bad = el(LANGUAGE_BCP47, &[0xFF, 0xFE]);
+    assert_eq!(audio_language(&bad), "und");
+    let german = string(ebml::LANGUAGE, "ger");
+    let both = [german.clone(), bad].concat();
+    assert_eq!(audio_language(&both), audio_language(&german));
+}
+
+#[test]
+fn a_lace_without_durations_is_warned_about_once() {
+    let first = xiph_laced(&[1; 8], &[2; 8]);
+    let second = xiph_laced(&[3; 8], &[4; 8]);
+    let bytes = mkv(
+        &[entry(1, 2, ebml::CODEC_AC3, &[])],
+        &cluster_of(&[&first, &second]),
+    );
+    let (frames, events) = crate::testlog::capture(|| drain_all(&mut open(bytes)));
+    assert_eq!(frames.len(), 4);
+    assert_eq!(events_with(&events, "laced Block").len(), 1, "{events:?}");
+}

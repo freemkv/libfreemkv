@@ -2230,3 +2230,24 @@ fn a_shared_span_run_resolves_like_a_scan() {
         }
     }
 }
+
+// Overlapping clips: a B-picture dipping near the next IN while the clip plays is no join.
+#[test]
+fn a_reorder_dip_near_the_next_in_is_not_a_join() {
+    let clips = marked(&[
+        (600 * 45_000, 700 * 45_000, None),
+        (650 * 45_000, 750 * 45_000, None),
+    ]);
+    let mut plan = SeamPlan::from_clips(&clips).expect("plan");
+    let ms = |m: i64| m * 1_000_000;
+    let mut at = |m: i64| plan.place(ms(m), 0, true, None);
+    at(649_870);
+    at(649_790);
+    assert_eq!(at(650_100), Some(ms(50_100)));
+    at(700_000);
+    assert_eq!(
+        at(650_000),
+        Some(ms(100_000)),
+        "the real join still crosses"
+    );
+}

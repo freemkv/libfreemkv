@@ -1320,3 +1320,27 @@ fn wmv3_video_is_left_out_and_reported() {
         assert_eq!(pids.len(), carried, "{fourcc:?}");
     }
 }
+
+// Marks on under half of the clip's file: more is dropped than kept, and the mux is whole.
+#[test]
+fn a_half_shown_clip_finishes() {
+    let mut title = make_title();
+    title.clips = vec![crate::disc::Clip {
+        marks_on_pes_clock: true,
+        feed_span: None,
+        clip_id: "00001".into(),
+        in_time: 45_000,
+        out_time: 450_000,
+        duration_secs: 9.0,
+        source_packets: 0,
+    }];
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let mut stream = M2tsStream::create(SharedSink(shared), &title).unwrap();
+    for s in 0..=30 {
+        let pts = s * 1_000_000_000;
+        stream
+            .write(&frame(0, pts, true, fake_idr_pes_data()))
+            .unwrap();
+    }
+    stream.finish().expect("finishes");
+}

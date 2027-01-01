@@ -2573,3 +2573,35 @@ fn wmv3_without_start_codes_is_reported() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+// Marks on under half of the clip's file: more is dropped than kept, and the export is whole.
+#[test]
+fn a_half_shown_clip_finishes() {
+    let dir = tempdir();
+    let mut title = title_with(vec![video_stream(Codec::H264)], vec![None]);
+    title.clips = vec![crate::disc::Clip {
+        marks_on_pes_clock: true,
+        feed_span: None,
+        clip_id: "00000".into(),
+        in_time: 100 * 45_000,
+        out_time: 130 * 45_000,
+        duration_secs: 30.0,
+        source_packets: 0,
+    }];
+    let mut sink = DemuxSink::create(&dir, &title, &DemuxOptions::default()).unwrap();
+    for i in 0..=200i64 {
+        let f = PesFrame {
+            discard_padding_ns: 0,
+            coding: None,
+            source: None,
+            track: 0,
+            pts: i * 1_000_000_000,
+            keyframe: true,
+            data: vec![0x00, 0x00, 0x00, 0x01, 0x09, 0x10],
+            duration_ns: None,
+        };
+        PesSink::write(&mut sink, &f).unwrap();
+    }
+    PesSink::finish(&mut sink).expect("finishes");
+    let _ = std::fs::remove_dir_all(&dir);
+}

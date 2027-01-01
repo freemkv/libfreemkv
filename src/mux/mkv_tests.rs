@@ -4738,6 +4738,8 @@ fn mvc_frame_emits_blockgroup_additional_and_reference() {
         2,
         "one keyframe + one non-keyframe MVC BlockGroup"
     );
+    // RFC 9559 5.1.3.5.3: a track with a DefaultDuration has one on every BlockGroup.
+    assert!(groups.iter().all(|g| g.duration == 417));
     assert_eq!(
         groups[0].reference, None,
         "the MVC keyframe must carry NO ReferenceBlock — that absence IS the keyframe signal"
@@ -7196,4 +7198,167 @@ fn a_title_without_a_keyframe_is_skipped_and_reported() {
             && e.message().contains("every frame of the title was dropped")
     });
     assert_eq!(warned.count(), 1);
+}
+
+fn seam_clip(id: &str, secs: (u32, u32), feed_span: Option<(u64, u64)>) -> crate::disc::Clip {
+    crate::disc::Clip {
+        marks_on_pes_clock: true,
+        feed_span,
+        clip_id: id.into(),
+        in_time: secs.0 * 45_000,
+        out_time: secs.1 * 45_000,
+        duration_secs: f64::from(secs.1 - secs.0),
+        source_packets: 0,
+    }
+}
+
+// A one-track mux under `clips` of keyframes `(PTS in seconds, source byte)`.
+fn seam_mux(
+    track: MkvTrack,
+    clips: &[crate::disc::Clip],
+    frames: impl IntoIterator<Item = (i64, Option<u64>)>,
+) -> io::Result<()> {
+    let mut m = MkvMuxer::new(Cursor::new(Vec::new()), &[track], None, 0.0, &[]).unwrap();
+    m.set_clips(clips);
+    for (secs, src) in frames {
+        let pts = secs * 1_000_000_000;
+        m.write_frame_at(0, pts, true, &[1; 16], None, None, src, None)
+            .unwrap();
+    }
+    m.finish()
+}
+
+// The feed holds whole clip files, so marks on a small part of one drop more than they keep.
+#[test]
+fn a_clip_shown_for_under_half_of_its_file_is_written() {
+    let one = [seam_clip("1", (100, 130), None)];
+    let file = |base: u64| (0..100i64).map(move |s| (s, Some(base + 10 * s as u64)));
+    seam_mux(make_video_track(), &one, (0..=200).map(|s| (s, None))).expect("one clip");
+
+    let spans = [Some((0, 1000)), Some((1000, 2000))];
+    let two = [
+        seam_clip("1", (30, 60), spans[0]),
+        seam_clip("2", (30, 60), spans[1]),
+    ];
+    seam_mux(make_video_track(), &two, file(0).chain(file(1000))).expect("two clips");
+
+    let again = [
+        seam_clip("1", (30, 60), spans[0]),
+        seam_clip("2", (30, 60), spans[1]),
+        seam_clip("1", (30, 60), spans[0]),
+    ];
+    seam_mux(make_video_track(), &again, file(0).chain(file(1000))).expect("a repeated clip");
+
+    let gap = (0..=200).filter(|s| !(111..=119).contains(s));
+    seam_mux(make_video_track(), &one, gap.map(|s| (s, None))).expect("a gap inside the marks");
+
+    seam_mux(make_audio_track(), &one, (0..=200).map(|s| (s, None))).expect("audio alone");
+}
+
+// A one-clip plan drops a picture whose time is damaged as if the marks excluded it.
+#[test]
+fn a_damaged_far_timestamp_is_not_reported_as_a_trim() {
+    let clips = [seam_clip("1", (0, 100), Some((0, 1_000_000)))];
+    let mut m = MkvMuxer::new(
+        Cursor::new(Vec::new()),
+        &[make_video_track()],
+        None,
+        0.0,
+        &[],
+    )
+    .unwrap();
+    m.set_clips(&clips);
+    for i in 0..250i64 {
+        let far = if i == 126 { 3_600_000_000_000 } else { 0 };
+        let pts = i * 40_000_000 + far;
+        let src = Some(i as u64 * 100);
+        m.write_frame_at(0, pts, i % 12 == 0, &[1; 16], None, None, src, None)
+            .unwrap();
+    }
+    let (made, events) = crate::testlog::capture(|| m.finish());
+    made.expect("finishes");
+    let said = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.message().contains("damaged timestamp"))
+        .count();
+    assert_eq!(said, 1, "{events:?}");
+}
+
+// An E-AC-3 track's Channels is what its access units carry, dependent substreams included.
+#[test]
+fn eac3_channels_come_from_the_bitstream() {
+    let f = |b: &[u8]| {
+        let mut v = b.to_vec();
+        v.resize(128, 0);
+        v
+    };
+    let surround = f(&[0x0B, 0x77, 0x00, 0x3F, 0x3F, 0x80]);
+    assert_eq!(channels_written(ebml::CODEC_EAC3, 0, &surround), Some(6));
+    let stereo = f(&[0x0B, 0x77, 0x00, 0x3F, 0x34, 0x80]);
+    assert_eq!(channels_written(ebml::CODEC_EAC3, 6, &stereo), Some(2));
+    let dependent = f(&[0x0B, 0x77, 0x40, 0x3F, 0x34, 0x80, 0x10, 0x20]);
+    let seven_one = [surround, dependent].concat();
+    assert_eq!(channels_written(ebml::CODEC_EAC3, 6, &seven_one), Some(8));
+}
+
+// A mux of `(track, PTS in seconds)` keyframes, and its bytes.
+fn sound_mux(tracks: &[MkvTrack], frames: &[(usize, i64)]) -> io::Result<Vec<u8>> {
+    let shared = Arc::new(Mutex::new(Cursor::new(Vec::new())));
+    let writer = SharedWriter(shared.clone());
+    let mut m = MkvMuxer::new(writer, tracks, None, 0.0, &[]).unwrap();
+    for &(track, secs) in frames {
+        m.write_frame(track, secs * 1_000_000_000, true, &[1; 8], None, None)
+            .unwrap();
+    }
+    m.finish()?;
+    Ok(shared.lock().unwrap().clone().into_inner())
+}
+
+// Without video no track may hold back the sound by starting late or staying silent.
+#[test]
+fn sound_is_kept_when_another_track_starts_late() {
+    let of_track = |data: &[u8], n: u64| {
+        all_simple_block_tracks(data)
+            .into_iter()
+            .filter(|&t| t == n)
+            .count()
+    };
+    let cue_late: Vec<(usize, i64)> = (0..=12)
+        .flat_map(|s| {
+            let cue = (s == 10).then_some((0, s));
+            std::iter::once((1, s)).chain(cue)
+        })
+        .collect();
+    let data = sound_mux(&[make_subtitle_track(), make_audio_track()], &cue_late).unwrap();
+    assert_eq!(of_track(&data, 2), 13, "a subtitle ahead of the sound");
+
+    let audio = [make_audio_track(), make_audio_track()];
+    let silent_first: Vec<(usize, i64)> = (0..5).map(|s| (1, s)).collect();
+    let data = sound_mux(&audio, &silent_first).expect("the first track is silent");
+    assert_eq!(of_track(&data, 2), 5);
+
+    let late_first: Vec<(usize, i64)> = (0..10)
+        .flat_map(|s| std::iter::once((1, s)).chain((s >= 5).then_some((0, s))))
+        .collect();
+    let data = sound_mux(&audio, &late_first).unwrap();
+    assert_eq!((of_track(&data, 1), of_track(&data, 2)), (5, 10));
+    let first = all_block_timestamps(&data).first().map(|b| b.2);
+    assert_eq!(first, Some(0));
+}
+
+#[test]
+fn an_unknown_video_size_is_said() {
+    for (width, want) in [(0u32, 1usize), (1920, 0)] {
+        let mut track = make_video_track();
+        track.pixel_width = width;
+        let (made, events) = crate::testlog::capture(|| {
+            MkvMuxer::new(Cursor::new(Vec::new()), &[track], None, 0.0, &[]).map(|_| ())
+        });
+        made.unwrap();
+        let said = events
+            .iter()
+            .filter(|e| e.level == tracing::Level::WARN && e.message().contains("size is unknown"))
+            .count();
+        assert_eq!(said, want, "{width}: {events:?}");
+    }
 }

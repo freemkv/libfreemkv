@@ -1895,3 +1895,24 @@ fn whole_macroblock_lines_are_not_picture_lines() {
     let uhd = muxed_geometry(Resolution::R2160p, Some((16, 9)), avcc_of(240, 136));
     assert_eq!(uhd, ((3840, 2160), (3840, 2160), None));
 }
+
+// Marks on under half of the clip's file: more is dropped than kept, and the mux is whole.
+#[test]
+fn a_half_shown_clip_finishes() {
+    let mut t = two_clip_title();
+    t.clips.truncate(1);
+    t.clips[0].out_time = 130 * 45_000;
+    let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
+    for i in 0..=200 {
+        s.write(&frame(0, i * 1_000_000_000, true, vec![1; 8]))
+            .unwrap();
+    }
+    s.finish().expect("finishes");
+}
+
+// A 1920x1088 picture stated as 30:17 has square pixels on every coded line.
+#[test]
+fn a_picture_of_1088_lines_keeps_them() {
+    let whole = muxed_geometry(Resolution::R1080p, Some((30, 17)), avcc_of(120, 68));
+    assert_eq!(whole, ((1920, 1088), (1920, 1088), None));
+}

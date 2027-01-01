@@ -5535,3 +5535,20 @@ fn seconds_of_sound_before_the_first_picture_are_kept() {
     }
     assert_eq!(sound, 5000);
 }
+
+// A PCM track first heard after thousands of small blocks of another still resolves.
+#[test]
+fn a_pcm_track_after_thousands_of_small_blocks_resolves_its_depth() {
+    let mut bytes = video_then_pcm_header();
+    for i in 0..9000u64 {
+        bytes.extend(simple_block(1, i, &[0u8]));
+    }
+    let b16 = [0x12u8, 0x34].repeat(96 * 2);
+    for i in 0..30u64 {
+        bytes.extend(simple_block(2, 9000 + i * 2, &b16));
+    }
+    let mut s = MkvStream::open(Cursor::new(bytes)).unwrap();
+    assert_eq!(stream_codec(&s.info().streams[1]), Codec::Lpcm);
+    let pcm = drain(&mut s).into_iter().filter(|f| f.track == 1).count();
+    assert_eq!(pcm, 30);
+}
