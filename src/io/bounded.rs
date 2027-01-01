@@ -25,8 +25,8 @@ pub(crate) enum BoundedError {
     /// Same leak semantics as `Halted`.
     Timeout,
     /// The worker panicked or the OS refused its thread: nothing is known to have completed.
-    /// A WAIT_AFTER then counts nothing; a durable flush fails with `SyncWorkerLost`. A refused
-    /// spawn leaks no thread.
+    /// After a WAIT_AFTER the pipeline stops its bounded waits for that file and a flush gives
+    /// the verdict; a durable flush fails with `SyncWorkerLost`. A refused spawn leaks no thread.
     WorkerLost,
 }
 

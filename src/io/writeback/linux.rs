@@ -4,8 +4,9 @@
 //! `chunk_bytes`, kicks async writeback on the just-completed chunk and
 //! finalises the previous one via `WAIT_AFTER` + `posix_fadvise(DONTNEED)`.
 //! Chunk size adapts to storage speed from a rolling p95 of `WAIT_AFTER`
-//! latency, bounded to [4 MiB, 256 MiB]. NFS mounts, and any local storage
-//! that times out inside `WAIT_AFTER` (30s), skip the wait+dontneed step.
+//! latency, bounded to [4 MiB, 256 MiB]. NFS mounts skip the wait+dontneed step. So does
+//! local storage for the rest of a file once a `WAIT_AFTER` timed out (30 s), was refused
+//! or never ran: the file's flusher, or a full flush, takes over.
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -575,8 +576,8 @@ fn wait_after_with_timeout(
         Ok(errno) => WaitOutcome::Failed(errno),
         Err(crate::io::bounded::BoundedError::Timeout) => WaitOutcome::TimedOut,
         Err(crate::io::bounded::BoundedError::Halted) => WaitOutcome::Halted,
-        // Worker spawn failed or panicked before sending: no syscall ran, so
-        // nothing was consumed. Benign, not a degrade trigger.
+        // Worker spawn failed or panicked before sending: no syscall ran, so nothing was
+        // consumed. The pipeline waits no more for this file (`refused`).
         Err(crate::io::bounded::BoundedError::WorkerLost) => WaitOutcome::Skipped,
     }
 }

@@ -68,8 +68,9 @@ pub struct WritebackFile {
     flush: FlushProgress,
     /// Bytes accepted so far (any position): what the flusher must make durable.
     written: u64,
-    /// The in-write flusher (§2.10): started at the first write where the OS page cache
-    /// has no bounded writeback of its own (Linux NFS/degraded, macOS, Windows).
+    /// The in-write flusher (§2.10): started at the first write where the OS page cache has no
+    /// bounded writeback of its own (Linux on NFS or after a wait timed out or was refused,
+    /// macOS, Windows).
     flusher: Option<Flusher>,
     /// Whether a flusher applies at all (a regular file); tests force it.
     flushable: bool,
