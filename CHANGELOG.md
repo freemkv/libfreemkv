@@ -15,6 +15,20 @@
 - MP2: a recording that starts in the middle of a frame no longer begins with a block no player can decode.
 - PCM: when the bit depth changes inside a title the sound is converted instead of turning to noise. A change of channels or sample rate is left out and reported. Dropped packets are counted in the log.
 - DVD PCM: a packet with a damaged header no longer turns the rest of the title to noise.
+- **MKV: 24, 30 and 60 fps MPEG-2 video is no longer declared as 23.976, 29.97 or 59.94.**
+- **MKV: one damaged audio or subtitle timestamp far ahead no longer shifts everything after it.**
+- MKV: an audio track with an unknown sample rate keeps its channel count and bit depth, and one damaged DTS-HD frame can no longer set the track's channel count.
+- MKV: the field order follows the whole title, not its first picture.
+- MKV: a crafted timestamp can no longer overflow the frame-rate check, and a crafted DVD subtitle can no longer hang a remux.
+- MKV: a late AAC configuration of up to 125 bytes is stored; a longer one is reported.
+- MKV: finishing a file on a network share is faster, as the index is written in one piece.
+- MKV: a Dolby Vision MP4 is no longer declared as dual-layer profile 7; the log says the profile is unknown.
+- MKV: a title whose frames were all dropped because no video keyframe was found is named in the log.
+- 3D: a right-eye view that could not be written is reported.
+- **Reading an MKV keeps interlaced video interlaced, the Dolby Vision enhancement layer, the DVD subtitle palette, and DTS-HD on tracks freemkv named.** `mpg://` now leaves out a DTS-HD track read from an MKV, as it does from a disc.
+- Reading an MKV no longer calls 1088 lines 2160p, and a video without a size is reported.
+- Reading an MKV that was cut short, or that has blocks of an undeclared track, counts the loss.
+- An MKV with very large track numbers (up to 65535) opens, and reading its last cue needs far fewer disk reads.
 
 ## [1.8.15] — 2026-12-30
 
