@@ -3615,11 +3615,7 @@ impl Disc {
     pub(crate) fn declared_cps_units(&self) -> Option<usize> {
         use crate::aacs::mkb::AacsVersion;
         let aacs = self.aacs.as_ref()?;
-        let version = if aacs.version >= 2 {
-            AacsVersion::V20
-        } else {
-            AacsVersion::V10
-        };
+        let version = AacsVersion::from_major(aacs.version);
         // KS-14 [BD] §3.9.3: "Num_of_CPS_Unit field (16 bits) indicates the number of CPS
         // Units on the disc" — the declared count, never the number of keys held. K-8: an
         // HD DVD VTKF counts too, through `parse_title_keys` (KS-27, evidence).
@@ -3711,7 +3707,9 @@ impl Disc {
 
     /// [`Self::inputs`] with `samples` filled: up to `n` encrypted units read via
     /// `reader` from the main feature, so a key source's answer can be validated
-    /// against real ciphertext. `None` for a disc with no AACS inputs.
+    /// against real ciphertext. `None` for a disc with no AACS inputs. A Stop or a lost drive
+    /// leaves `samples` short or empty with no error (see
+    /// [`read_encrypted_units`](crate::keysource::read_encrypted_units)).
     pub fn inputs_with_samples(
         &self,
         reader: &mut dyn SectorSource,

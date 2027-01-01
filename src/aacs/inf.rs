@@ -18,7 +18,9 @@ pub struct UnitKeyFile {
     pub version: AacsVersion,
     /// Encrypted unit keys (CPS unit number, encrypted key)
     pub encrypted_keys: Vec<(u32, [u8; 16])>,
-    /// Title → CPS unit index mapping (title_idx → unit_key_idx)
+    /// 0-based index into `encrypted_keys` per title: entry 0 is First Playback, entry 1 Top
+    /// Menu, entry `i + 2` the file's `i`-th title (from 0). Empty for an HD DVD title-key
+    /// file, which has no such table, and when the file ends before it.
     pub title_cps_unit: Vec<u16>,
 }
 

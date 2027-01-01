@@ -74,8 +74,8 @@ impl<'a> MkbTables<'a> {
     }
 }
 
-// Core terminal-PK table scan: each PK tried directly against every (uv, cvalue) pair, no tree
-// descent. Factored out so reproduction harnesses can drive it with explicit tables.
+// Core terminal-PK table scan: each PK tried directly against every (uv, cvalue) pair, no
+// tree descent.
 pub(crate) fn try_pk_against_tables(
     processing_keys: &[[u8; 16]],
     uvs: &[u8],
@@ -150,26 +150,7 @@ pub(crate) fn validate_processing_key(
     uv: &[u8],
     mk_dv: &[u8; 16],
 ) -> Option<[u8; 16]> {
-    if cvalue.len() < 16 || uv.len() < 4 {
-        return None;
-    }
-
-    // Step 1: mk = AES-128D(pk, cvalue)
-    let mut cv = [0u8; 16];
-    cv.copy_from_slice(&cvalue[..16]);
-    let mut mk = aes_ecb_decrypt(pk, &cv);
-
-    // Step 2: XOR uv into the last 4 bytes of mk (mk[12..16]).
-    for a in 0..4 {
-        mk[12 + a] ^= uv[a];
-    }
-
-    // Step 3 + 4: dec_vd = AES-128D(mk, mk_dv); verify magic.
-    let dec_vd = aes_ecb_decrypt(&mk, mk_dv);
-    if dec_vd[..8] == VERIFY_MAGIC {
-        return Some(mk);
-    }
-    None
+    validate_processing_key_with_cipher(&new_cipher_for(pk), cvalue, uv, mk_dv)
 }
 
 /// Compute v_mask from a UV value. `[C]` §3.2.3. Shared with [`super::variant`].
@@ -389,34 +370,17 @@ pub(crate) fn resolve_dk_node(
     uv: u32,
     u_mask_shift: u8,
 ) -> Option<DeviceKey> {
-    // `u_mask_shift` is disc/keydb-controlled: cap at the 32 real u32 bit positions
-    // so `1u32 << b` can't overflow. Tables are located once, not per candidate node.
-    let tables = MkbTables::parse(mkb);
-    for b in 0..u_mask_shift.min(32) {
-        let dk = DeviceKey {
+    // `u_mask_shift` is disc/keydb-controlled: cap at the 32 real u32 bit positions so
+    // `1u32 << b` can't overflow.
+    let t = MkbTables::parse(mkb)?;
+    (0..u_mask_shift.min(32))
+        .map(|b| DeviceKey {
             key: *key,
             node: ((uv ^ (1u32 << b)) & 0xFFFF) as u16,
             uv,
             u_mask_shift,
-        };
-        if tables
-            .as_ref()
-            .is_some_and(|t| dk_walk(t, std::slice::from_ref(&dk)).is_some())
-        {
-            return Some(dk);
-        }
-    }
-    // Parsed tables but no node gates: the position is unwalkable, so don't bank it.
-    if tables.is_some() {
-        return None;
-    }
-    // No parseable tables: fall back to the node itself.
-    Some(DeviceKey {
-        key: *key,
-        node: (uv & 0xFFFF) as u16,
-        uv,
-        u_mask_shift,
-    })
+        })
+        .find(|dk| dk_walk(&t, std::slice::from_ref(dk)).is_some())
 }
 
 /// Public, side-effect-free accessors over the MKB record helpers, exposed so

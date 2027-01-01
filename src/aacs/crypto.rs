@@ -16,7 +16,7 @@ pub(crate) const AACS_IV: [u8; 16] = [
     0x0B, 0xA0, 0xF8, 0xDD, 0xFE, 0xA6, 0x1F, 0xB3, 0xD8, 0xDF, 0x9F, 0x56, 0x6A, 0x05, 0x0F, 0x78,
 ];
 
-// Per-thread count of AES-128 key schedules built through `new_cipher`.
+// Per-thread count of key schedules built through `new_cipher_for` and `new_decrypt_cipher`.
 // Test-only: lets tests assert the CBC decrypt hot path builds one schedule
 // per loop-invariant key. Thread-local, not atomic, since `cargo test` runs concurrently.
 #[cfg(test)]
@@ -24,18 +24,10 @@ thread_local! {
     pub(crate) static KEY_EXPANSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Build an AES-128 key schedule for a caller that will drive
-/// [`cbc_decrypt_blocks`] over several regions under one key. Also used by the
-/// `aacs::derive` cvalue-candidate ECB scan (L104), which shares one schedule
-/// per Processing Key across every candidate instead of building one per call.
+/// Build an AES-128 key schedule to share over several blocks or regions under one key.
+/// `KEY_EXPANSIONS` counts this and [`new_decrypt_cipher`] under test; the one-block ECB
+/// helpers build their own schedule, uncounted.
 pub(crate) fn new_cipher_for(key: &[u8; 16]) -> Aes128 {
-    new_cipher(key)
-}
-
-/// Build an AES-128 key schedule. The single construction site for the CBC
-/// helpers, so `KEY_EXPANSIONS` can count them under test; the single-block ECB
-/// helpers build their own and are not counted.
-fn new_cipher(key: &[u8; 16]) -> Aes128 {
     #[cfg(test)]
     KEY_EXPANSIONS.with(|c| c.set(c.get() + 1));
     Aes128::new(&(*key).into())
@@ -103,7 +95,7 @@ pub(crate) fn aes_cbc_encrypt(key: &[u8; 16], data: &mut [u8]) {
         data.len().is_multiple_of(16),
         "aes_cbc_encrypt requires a block-aligned slice"
     );
-    let cipher = new_cipher(key);
+    let cipher = new_cipher_for(key);
     let num_blocks = data.len() / 16;
     let mut prev = AACS_IV;
     // Forward order: each block is XORed with the PRECEDING ciphertext block.
@@ -126,7 +118,7 @@ pub(crate) fn aes_cbc_decrypt(key: &[u8; 16], data: &mut [u8]) {
         data.len().is_multiple_of(16),
         "aes_cbc_decrypt requires a block-aligned slice"
     );
-    cbc_decrypt_blocks(&new_cipher(key), data);
+    cbc_decrypt_blocks(&new_cipher_for(key), data);
 }
 
 // AES-128-CBC decrypt in place under AACS_IV with an already-expanded key schedule. Split out

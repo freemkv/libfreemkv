@@ -110,10 +110,9 @@ impl std::fmt::Debug for ProcessingKeyMatch {
 }
 
 fn records_find_mk_dv(records: &[MkbRecord]) -> Option<[u8; 16]> {
-    let r = records.iter().find(|r| {
-        (r.rec_type == REC_VERIFY_MEDIA_KEY_V1 || r.rec_type == REC_VERIFY_MEDIA_KEY_V2)
-            && r.body.len() >= 16
-    })?;
+    let r = records
+        .iter()
+        .find(|r| is_mk_dv_record(r.rec_type, r.body.len()))?;
     let mut out = [0u8; 16];
     out.copy_from_slice(&r.body[..16]);
     Some(out)
@@ -141,6 +140,7 @@ pub fn walk_processing_key(
         .take_while(|c| c.len() == 5 && (c[0] & 0xC0) == 0)
         .count();
 
+    let variant_present = is_variant_mkb(records);
     for dk in device_keys {
         let device_number = dk.node as u32;
 
@@ -197,7 +197,6 @@ pub fn walk_processing_key(
                     // it won't — `km_candidate` is really Kmp, so the magic
                     // check is moot; the chain enforces semantics downstream.
                     let classical_ok = dec_vd[..8] == VERIFY_MAGIC;
-                    let variant_present = is_variant_mkb(records);
                     if !(classical_ok || variant_present) {
                         continue;
                     }
@@ -414,15 +413,13 @@ fn km_from_slot_inputs(
     Ok(km)
 }
 
-/// Derive the AACS 2.1 variant **Media Key** from a Processing Key.
-///
-/// The one deterministic `Kp → Km` derivation for a variant MKB: tries `pk` (which arrives
-/// without its slot) against every slot and returns the Km for the slot whose full chain passes
-/// the Verify-Media-Key record, so an unverified key is never returned. VID-free. Errors:
-/// `NotVariantMkb`, `MkbIncomplete` (also a slot's short tables), `VariantsTableUnavailable`,
-/// and, when no slot verified, `ProcessingKeyUnavailable`, `SoftCorrectionRequired` or
-/// `OnlineChallengeRequired`. The last two read bits of a Kmp nothing has verified: on a real
-/// MKB of many slots they are also what a key that covers no slot gets.
+/// Derive the AACS 2.1 variant **Media Key** from a Processing Key, VID-free: tries `pk`
+/// against every slot and returns the Km that passes the Verify-Media-Key record.
+/// The per-licensee KEY_CORRECTION_DATA is not modelled (all zero): on an MKB that needs
+/// another, even a correct `pk` fails as below. Errors: `NotVariantMkb`, `MkbIncomplete`,
+/// `VariantsTableUnavailable` (a slot's tables are short) and, when no slot verified,
+/// `ProcessingKeyUnavailable`, `SoftCorrectionRequired` or `OnlineChallengeRequired`. The
+/// last two read bits of an unverified Kmp, so a key that covers no slot gets them too.
 pub fn derive_media_key_variant(
     mkb_records: &[MkbRecord],
     pk: &[u8; 16],
@@ -446,7 +443,11 @@ pub fn derive_media_key_variant(
     let kvn_block = aes_g(pk, &nonce);
     let kvn = u16::from_be_bytes([kvn_block[14], kvn_block[15]]);
     let m = VariantMkb {
-        records: mkb_records,
+        // Only the VARIANTS record: `variants_for_uv` looks it up again for every slot.
+        records: mkb_records
+            .iter()
+            .find(|r| r.rec_type == REC_VARIANT_DATA_AND_NONCE)
+            .map_or(&[][..], std::slice::from_ref),
         vkd_table,
         cvalues,
         mk_dv,

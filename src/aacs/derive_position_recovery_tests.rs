@@ -682,7 +682,7 @@ fn try_pk_against_tables_matches_the_pre_hoist_oracle() {
 }
 
 /// L104 "red first" observable: `KEY_EXPANSIONS` (crypto.rs, test-only) counts AES-128
-/// key schedules built through `new_cipher`/`new_cipher_for`. Before this fix the count
+/// key schedules built through `new_cipher_for`. Before this fix the count
 /// would read 0 here — `validate_processing_key`'s internal `Aes128::new` was never
 /// routed through the counted constructor — so this exact assertion (`== pks tried`,
 /// not 0 and not `pks × candidates`) only holds once the loop shares one schedule per
