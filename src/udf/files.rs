@@ -89,9 +89,7 @@ impl UdfFs {
             if inline.len() < want {
                 return Err(Error::unread(self.meta_to_abs(entry.meta_lba)?));
             }
-            if inline.len() > want {
-                inline.truncate(want);
-            }
+            inline.truncate(want);
             return Ok(inline);
         }
 
@@ -116,42 +114,31 @@ impl UdfFs {
         let mut data = Vec::with_capacity(cap_hint);
         'extents: for ext in extents {
             let (data_lba, data_len) = (ext.lba, ext.len);
-            if max_bytes.is_none() {
-                // Anti-DoS guard for the unbounded path: a crafted ICB could chain
-                // extents whose running total (or a single extent) exceeds the cap.
-                // Skipped when bounded — `limit` already caps the read.
-                if data.len() as u64 + data_len as u64 > MAX_FILE_BYTES
-                    || data_len as u64 > MAX_FILE_BYTES
-                {
-                    return Err(Error::unread(self.partition_start));
-                }
+            // Anti-DoS guard for the unbounded path: a crafted ICB could chain
+            // extents whose running total exceeds the cap.
+            // Skipped when bounded — `limit` already caps the read.
+            if max_bytes.is_none() && data.len() as u64 + data_len as u64 > MAX_FILE_BYTES {
+                return Err(Error::unread(self.partition_start));
             }
-            let sector_count = (data_len as u64).div_ceil(SECTOR_BYTES_U64) as u32;
             // ECMA-167 4/14.14.1.1 type 1: allocated-not-recorded. Its bytes are defined
             // as zeros, so emit zeros WITHOUT reading media. Skipping the extent instead
             // would slide every later extent's bytes down by this hole's length.
-            if !ext.recorded {
-                for _ in 0..sector_count {
-                    if data.len() >= want {
-                        break 'extents;
-                    }
-                    data.extend_from_slice(&[0u8; SECTOR_BYTES]);
-                }
-                continue;
-            }
-            let abs_start = self
-                .partition_start
-                .checked_add(data_lba)
-                .ok_or(Error::unread(self.partition_start))?;
-            for i in 0..sector_count {
+            let first = self.partition_start.checked_add(data_lba);
+            let abs_start = match ext.recorded {
+                true => Some(first.ok_or(Error::unread(self.partition_start))?),
+                false => None,
+            };
+            for i in 0..(data_len as u64).div_ceil(SECTOR_BYTES_U64) as u32 {
                 if data.len() >= want {
                     break 'extents;
                 }
-                let abs = abs_start.checked_add(i).ok_or(Error::unread(abs_start))?;
                 // Read straight into the file buffer: no per-sector staging copy.
                 let at = data.len();
                 data.resize(at + SECTOR_BYTES, 0);
-                read_sector(reader, abs, &mut data[at..])?;
+                if let Some(start) = abs_start {
+                    let abs = start.checked_add(i).ok_or(Error::unread(start))?;
+                    read_sector(reader, abs, &mut data[at..])?;
+                }
             }
         }
 
@@ -160,9 +147,7 @@ impl UdfFs {
         if data.len() < want {
             return Err(Error::unread(self.partition_start));
         }
-        if data.len() > want {
-            data.truncate(want);
-        }
+        data.truncate(want);
         Ok(data)
     }
 
