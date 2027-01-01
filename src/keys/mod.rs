@@ -895,7 +895,7 @@ impl KeyRing {
         halt: Option<&Halt>,
     ) -> Result<WholeDiscReader<S>> {
         let reader = self.whole_disc_reader_keeping_names(disc, inner, halt)?;
-        crate::whole_disc::prepare_decrypted_names(reader, self.0.aacs)
+        crate::whole_disc::prepare_decrypted_names(reader, self.0.aacs, disc.capacity_sectors)
     }
 
     /// [`whole_disc_reader`](Self::whole_disc_reader) without the decrypted-name rename, for

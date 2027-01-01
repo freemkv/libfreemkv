@@ -246,7 +246,7 @@ impl KeyEvidence {
         // An unreadable filesystem fails a whole-disc copy (it would otherwise ship ciphertext)
         // and an FMTS disc (its segments would be keyed as base content); another title rip
         // keys its title extents instead.
-        let fs = match buffered_filesystem(&mut buffered) {
+        let fs = match buffered_filesystem(&mut buffered, disc.capacity_sectors) {
             Ok(fs) => Some(fs),
             Err(e) if whole || forensic || fatal_read_of(&buffered, &e) => return Err(e),
             Err(e) => {
@@ -286,8 +286,9 @@ const FS_BATCH_SECTORS: u16 = crate::disc::DEFAULT_BATCH_SECTORS_OPTICAL;
 // The UDF tree, then the metadata partition (every directory and File Entry) prefetched.
 fn buffered_filesystem<S: SectorSource + ?Sized>(
     reader: &mut crate::udf::BufferedSectorReader<'_, S>,
+    capacity: u32,
 ) -> Result<crate::udf::UdfFs> {
-    let fs = crate::udf::read_filesystem(reader)?;
+    let fs = crate::udf::read_filesystem_sized(reader, capacity)?;
     reader.prefetch(fs.metadata_start(), fs.metadata_sectors())?;
     Ok(fs)
 }

@@ -2649,7 +2649,7 @@ impl Disc {
         titles: &[usize],
     ) -> Result<Vec<(u32, u32)>> {
         let mut buffered = udf::BufferedSectorReader::new(reader, DEFAULT_BATCH_SECTORS_OPTICAL);
-        let udf_fs = udf::read_filesystem(&mut buffered)?;
+        let udf_fs = udf::read_filesystem_sized(&mut buffered, self.capacity_sectors)?;
         buffered.prefetch(udf_fs.metadata_start(), udf_fs.metadata_sectors())?;
         let mut ranges = udf_fs.non_stream_ranges(&mut buffered)?;
         for &i in titles {
@@ -2798,7 +2798,7 @@ impl Disc {
         capacity: u32,
         opts: &ScanOptions,
     ) -> Result<Self> {
-        let udf_fs = udf::read_filesystem(reader)?;
+        let udf_fs = udf::read_filesystem_sized(reader, capacity)?;
         let mut disc = Self::scan_fs(reader, capacity, opts, udf_fs)?;
 
         // CSS for a raw (still-scrambled) DVD image: recover the title key via
