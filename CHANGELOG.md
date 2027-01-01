@@ -743,6 +743,23 @@
 - A loose encrypted HD DVD file is reported as needing an AACS key (E7022), not a CSS key (E7023), also when its first navigation pack comes late.
 - Extract: the run's loss totals agree, and a lost file of unknown size counts as a loss.
 - Live rips: one spot no key opens no longer slows the next hundreds of megabytes, and damaged HD DVD spots are re-read less.
+- Sound with a codec delay is no longer late in MP4, M2TS, MPG and demuxed files.
+- MKV tracks whose language carries a country, such as `fre-ca`, are recognised.
+- DTS-HD in an MP4 `mp4a` track is listed as DTS-HD.
+- M2TS files made from MKV or MP4 can be played from any keyframe.
+- Titles with sound only keep their timing when the clock restarts at a clip join.
+- An MKV damaged near its start opens, and gives the frames before the damage.
+- 1920x1088 video with square pixels keeps its full height in MKV, as in MP4.
+- An MP4 with one impossible sample size is ripped without that sample instead of failing.
+- MP4 tracks without a codec configuration or with a cut edit list are reported as damaged.
+- Damaged H.264 and HEVC access units are left out of M2TS and demuxed files and counted, not written raw.
+- AAC frames too long for M2TS or ADTS are counted and reported once.
+- Demuxed H.264/HEVC without parameter sets and FLAC without its header are reported as not usable.
+- A damaged byte in a VobSub header no longer loses the size and palette.
+- Exporting a subtitle or audio track with nothing inside the playlist's marks gives an empty file, not an error; a mostly lost one is reported.
+- Video frames before the first keyframe that an MP4 leaves out are reported.
+- A crafted MKV can no longer make the reader inflate data without limit.
+- An oversized audio configuration in an MP4 is left out.
 
 ## [1.8.15] — 2026-12-30
 

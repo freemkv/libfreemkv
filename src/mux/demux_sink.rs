@@ -361,8 +361,8 @@ struct AnnexBWriter {
     wrote_params: bool,
     /// Octets per NAL length prefix, from the configuration record's
     /// `lengthSizeMinusOne` (ISO/IEC 14496-15). NOT assumed to be 4: a legal
-    /// avcC/hvcC may declare 1 or 2, and reading those as u32-BE parses no NALs
-    /// at all, so the raw prefixed bytes would be emitted as if already Annex B.
+    /// avcC/hvcC may declare 1 or 2, and reading those as u32-BE finds no NAL
+    /// at all, so every access unit would be left out.
     length_size: usize,
     /// Reused length-prefixed -> Annex-B buffer, cleared per frame (avoids a per-frame alloc).
     scratch: Vec<u8>,
@@ -526,6 +526,8 @@ struct PgsSupWriter {
     // Bytes of truncated trailing segments not written (a partial segment would
     // desync the `.sup` framing); reported at finish.
     truncated_bytes: u64,
+    // Frames that ended in one.
+    cut_sets: u64,
 }
 
 // ── PGS / HDMV segment framing constants ─────────────────────────────────────
@@ -675,6 +677,10 @@ impl EsWriter for PgsSupWriter {
         rebase_sup(path, out, zero_ns)
     }
 
+    fn lost(&self) -> u64 {
+        self.cut_sets
+    }
+
     fn write_frame(&mut self, w: &mut dyn Write, f: &PesFrame, pts_ns: i64) -> io::Result<usize> {
         let (lo, hi) = sup_stamp(pts_ns);
         let is_pcs = f.data.first() == Some(&SEG_PCS) && f.data.len() > PCS_OBJECT_COUNT_OFFSET;
@@ -695,6 +701,7 @@ impl EsWriter for PgsSupWriter {
         let (n, truncated) = Self::emit_segments(&f.data, lo, hi, w)?;
         written += n;
         self.truncated_bytes += truncated as u64;
+        self.cut_sets += u64::from(truncated > 0);
         // A set with a duration (an MKV that only carries those, or a set whose END was lost)
         // ends there. One without, as the parser emits every complete set, stays up to the
         // next set. Never synthesize a clear OF a clear (nor of a WDS/END segment).

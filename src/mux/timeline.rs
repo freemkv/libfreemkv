@@ -1194,9 +1194,10 @@ impl TimelineContinuity {
             return adj2;
         }
         // Normal progression / sub-threshold B-frame reorder: keep true PTS.
-        let leaps = !self.forward_only
-            && self.run >= JUMP_MIN_RUN
-            && adj > high.saturating_add(DISCONTINUITY_BACKSTEP_NS);
+        // Sound has no reorder: its first frames already show where a step began.
+        let steady = self.run >= JUMP_MIN_RUN || self.sound.is_some();
+        let leaps =
+            !self.forward_only && steady && adj > high.saturating_add(DISCONTINUITY_BACKSTEP_NS);
         let far = adj > high.saturating_add(FORWARD_JUMP_NS);
         self.away = match open {
             // A longer step is the surer sign of damage: it replaces an open shorter one.

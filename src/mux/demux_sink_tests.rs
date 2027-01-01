@@ -761,6 +761,7 @@ fn pgs_sup_truncated_segment_is_not_partially_written() {
         .write_frame(&mut Vec::new(), &frame, frame.pts)
         .unwrap();
     assert_eq!(writer.truncated_bytes, 4);
+    assert_eq!(writer.lost(), 1);
 }
 
 #[test]

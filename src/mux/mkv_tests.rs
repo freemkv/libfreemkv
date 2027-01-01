@@ -7429,6 +7429,12 @@ fn sound_alone_goes_on_past_a_clock_reset() {
 }
 
 #[test]
+fn a_damaged_sound_time_near_the_start_does_not_shift_the_rest() {
+    let at = sound_block_ticks(&[0, 32, 5_000_000, 96, 128]);
+    assert_eq!(at[at.len() - 2..], [960, 1280], "{at:?}");
+}
+
+#[test]
 fn one_damaged_sound_time_does_not_shift_the_rest() {
     let mut times: Vec<i64> = (0..=20).map(|s| s * 1000).collect();
     times.extend([3_000, 20_500, 21_500]);

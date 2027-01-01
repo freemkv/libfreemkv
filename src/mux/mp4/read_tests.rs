@@ -3617,9 +3617,8 @@ fn one_sample_reader(len: u64, size: u32) -> Mp4Reader<FakeBigReader> {
 
 #[test]
 fn a_size_off_its_bucket_is_declared() {
-    let declared = |width: u16, height: u16| {
-        let mut pasp = 44u32.to_be_bytes().to_vec();
-        pasp.extend_from_slice(&45u32.to_be_bytes());
+    let shaped = |width: u16, height: u16, par: [u32; 2]| {
+        let pasp = par.map(u32::to_be_bytes).concat();
         let trak = table_trak(
             b"vide",
             &stsd_with(
@@ -3638,11 +3637,15 @@ fn a_size_off_its_bucket_is_declared() {
             .first()
             .and_then(|d| d.pixels)
     };
+    let declared = |width, height| shaped(width, height, [44, 45]);
     assert_eq!(declared(1280, 704), Some((1280, 704)));
     assert_eq!(declared(1920, 1080), None);
     assert_eq!(declared(2560, 1088), Some((2560, 1088)));
     assert_eq!(declared(3840, 2176), None);
     assert_eq!(declared(1920, 1088), None);
+    // Square pixels over all coded lines: none of them is padding.
+    assert_eq!(shaped(1440, 1088, [1, 1]), Some((1440, 1088)));
+    assert_eq!(shaped(1440, 1088, [4, 3]), Some((1440, 1080)));
 }
 
 #[test]
