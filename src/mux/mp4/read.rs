@@ -166,12 +166,17 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 StsdInfo::unknown()
             });
 
+            let resolution = match codec {
+                Codec::Unknown(_) => Resolution::Unknown,
+                _ => Resolution::from_height(height as u32),
+            };
+
             // Build the stream model for this track.
             let mut stream = match handler {
                 Some(h) if &h == b"vide" => DiscStream::Video(VideoStream {
                     pid: 0x1011 + track_idx as u16,
                     codec,
-                    resolution: Resolution::from_height(height as u32),
+                    resolution,
                     frame_rate: FrameRate::Unknown,
                     hdr: hdr_from_cicp(cicp, dolby_vision),
                     color_space: cicp.map_or(crate::disc::ColorSpace::Unknown, |c| {
@@ -181,7 +186,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
                         (width, height),
                         pasp,
                         find_box(trak, b"tkhd").and_then(tkhd_size),
-                        Resolution::from_height(height as u32),
+                        resolution,
                     ),
                     // An unreadable video track is never the primary one.
                     secondary: matches!(codec, Codec::Unknown(_)),
@@ -227,8 +232,18 @@ impl<R: Read + Seek> Mp4Reader<R> {
             // Per-sample tables. Nothing is expanded until every table is known to cover the
             // track; `stts`/`ctts` need at most one entry per sample.
             let table = SizeTable::of(stbl);
+            // One size for every sample is uncompressed audio: listed, not read one PCM frame
+            // at a time.
+            if table.fixed && matches!(codec, Codec::Unknown(_)) {
+                track_idx += 1;
+                title.streams.push(stream);
+                codec_privates.push(config);
+                continue;
+            }
             let budget = if table.fixed {
                 fixed_left.min(table_left)
+            } else if table.compact {
+                table_left.min((file_len / 4).min(usize::MAX as u64) as usize)
             } else {
                 table_left
             };
