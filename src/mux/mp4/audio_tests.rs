@@ -169,6 +169,8 @@ fn dec3_data_rate_saturates_at_the_13_bit_field_maximum() {
         data_rate_kbps: 9000,
         sample_rate: 48_000,
         channels: 6,
+        num_dep_sub: 0,
+        chan_loc: 0,
     };
     let rate = dec3_data_rate(&dec3_box(&c));
     assert_eq!(
@@ -590,6 +592,8 @@ fn dac3_truncates_an_oversized_field_instead_of_bleeding_into_its_neighbour() {
         data_rate_kbps: 0,
         sample_rate: 44_100,
         channels: 5,
+        num_dep_sub: 0,
+        chan_loc: 0,
     };
     // bsmod 8 is one past the 3-bit field, bit_rate_code 32 one past the
     // 5-bit field; both must be written as 0, changing no other field.

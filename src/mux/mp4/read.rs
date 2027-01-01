@@ -1170,9 +1170,7 @@ fn ec3_channels(b: &[u8]) -> Option<u16> {
     let b4 = *b.get(4)?;
     if (b4 >> 1) & 0x0F != 0 {
         let loc = ((b4 as u16 & 1) << 8) | *b.get(5)? as u16;
-        // MSB-first: Lc/Rc, Lrs/Rrs, Cs, Ts, Lsd/Rsd, Lw/Rw, Lvh/Rvh, Cvh, LFE2.
-        const PAIRS: u16 = 0b1_1001_1100;
-        n += (loc & PAIRS).count_ones() as u16 * 2 + (loc & !PAIRS & 0x1FF).count_ones() as u16;
+        n += super::audio::chan_loc_channels(loc);
     }
     Some(n)
 }

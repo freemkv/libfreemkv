@@ -66,6 +66,9 @@ pub(super) struct DolbyConfig {
     pub data_rate_kbps: u16,
     pub sample_rate: u32,
     pub channels: u16,
+    /// E-AC-3 dependent substreams in the access unit, and their `chan_loc` bits.
+    pub num_dep_sub: u8,
+    pub chan_loc: u16,
 }
 
 impl DolbyConfig {
@@ -128,6 +131,8 @@ fn parse_ac3(f: &[u8]) -> Option<DolbyConfig> {
         data_rate_kbps: 0,
         sample_rate: *FSCOD_RATES.get(fscod as usize)?,
         channels: DolbyConfig::channel_count(acmod, lfeon),
+        num_dep_sub: 0,
+        chan_loc: 0,
     })
 }
 
@@ -139,21 +144,11 @@ fn parse_eac3(f: &[u8]) -> Option<DolbyConfig> {
     }
     let frmsiz = (((f[2] & 0x07) as u32) << 8) | f[3] as u32; // words minus one
     let fscod = (f[4] >> 6) & 0x03;
-    let numblkscod = (f[4] >> 4) & 0x03;
     let acmod = (f[4] >> 1) & 0x07;
     let lfeon = (f[4] & 0x01) == 1;
     let bsid = (f[5] >> 3) & 0x1F;
 
-    let (sample_rate, blocks) = if fscod == 0x03 {
-        let fscod2 = (f[4] >> 4) & 0x03; // shares bits with numblkscod when fscod==3
-        if fscod2 == 0x03 {
-            return None; // reserved
-        }
-        (EAC3_REDUCED_RATES[fscod2 as usize], 6u32)
-    } else {
-        let blocks = [1u32, 2, 3, 6][numblkscod as usize];
-        (FSCOD_RATES[fscod as usize], blocks)
-    };
+    let (sample_rate, blocks) = eac3_rate_blocks(f)?;
     // Nominal data rate (kbps): frame is (frmsiz+1) 16-bit words per (blocks·256)
     // samples at sample_rate. rate = bytes·8·sr / samples / 1000.
     let frame_bytes = (frmsiz as u64 + 1) * 2;
@@ -172,7 +167,97 @@ fn parse_eac3(f: &[u8]) -> Option<DolbyConfig> {
         data_rate_kbps,
         sample_rate,
         channels: DolbyConfig::channel_count(acmod, lfeon),
+        num_dep_sub: 0,
+        chan_loc: 0,
     })
+}
+
+// (sample rate, audio blocks) of an E-AC-3 syncframe of at least 5 bytes.
+fn eac3_rate_blocks(f: &[u8]) -> Option<(u32, u32)> {
+    let fscod = (f[4] >> 6) & 0x03;
+    // `fscod2` shares these bits with `numblkscod` when fscod == 3.
+    let code = usize::from((f[4] >> 4) & 0x03);
+    if fscod == 0x03 {
+        // fscod2 3 is reserved; a reduced-rate frame always has 6 blocks.
+        (code != 0x03).then(|| (EAC3_REDUCED_RATES[code], 6))
+    } else {
+        Some((FSCOD_RATES[usize::from(fscod)], [1, 2, 3, 6][code]))
+    }
+}
+
+// Length of the (E-)AC-3 syncframe at the start of `f`, 0 when there is none.
+fn syncframe_bytes(f: &[u8]) -> usize {
+    if f.len() < 6 || f[0] != 0x0B || f[1] != 0x77 {
+        return 0;
+    }
+    if (f[5] >> 3) & 0x1F >= EAC3_MIN_BSID {
+        ((usize::from(f[2] & 0x07) << 8 | usize::from(f[3])) + 1) * 2
+    } else {
+        crate::mux::codec::ac3::ac3_frame_size(f)
+    }
+}
+
+// `chan_loc` of a dependent substream: its `chanmap`, after bsid, dialnorm and compr
+// (A/52 E.1.2.2). 0 without one: no location beyond the base.
+fn dependent_chan_loc(f: &[u8]) -> u16 {
+    let mut r = BitReader::new(f);
+    r.bit = 45;
+    r.skip(5); // dialnorm
+    if r.read(1) == 1 {
+        r.skip(8); // compr
+    }
+    if (f[4] >> 1) & 0x07 == 0 {
+        r.skip(5); // dialnorm2
+        if r.read(1) == 1 {
+            r.skip(8); // compr2
+        }
+    }
+    if r.read(1) == 0 {
+        return 0;
+    }
+    let m = r.read(16);
+    // chanmap flags 5..=12 are chan_loc bits 0..=7; LFE2 (flag 14) is bit 8.
+    let loc = (0..8u32).fold(0, |a, j| a | (((m >> (10 - j)) & 1) << j));
+    (loc | ((m & 2) << 7)) as u16
+}
+
+/// Channels a `dec3` `chan_loc` adds: each pair bit 2, each single and LFE2 1.
+pub(super) fn chan_loc_channels(loc: u16) -> u16 {
+    // LSB first: Lc/Rc, Lrs/Rrs, Cs, Ts, Lsd/Rsd, Lw/Rw, Lvh/Rvh, Cvh, LFE2.
+    const PAIRS: u16 = 0b0_0111_0011;
+    (loc & PAIRS).count_ones() as u16 * 2 + (loc & !PAIRS & 0x1FF).count_ones() as u16
+}
+
+// Describe a whole access unit: the first syncframe plus the dependent substreams after it.
+fn parse_frame_set(frame: &[u8]) -> Option<DolbyConfig> {
+    let mut c = parse_dolby(frame)?;
+    let start = frame.windows(2).position(|w| w == [0x0B, 0x77])?;
+    let first = &frame[start..];
+    let mut total = syncframe_bytes(first);
+    if total == 0 {
+        return Some(c);
+    }
+    // Stops at the next independent substream: a following frame set or second programme.
+    while let Some(f) = first.get(total..) {
+        let size = syncframe_bytes(f);
+        if size == 0 || (f[5] >> 3) & 0x1F < EAC3_MIN_BSID || f[2] >> 6 != 1 {
+            break;
+        }
+        c.num_dep_sub = (c.num_dep_sub + 1).min(15);
+        c.chan_loc |= dependent_chan_loc(f);
+        total += size;
+    }
+    if c.num_dep_sub > 0 {
+        c.channels += chan_loc_channels(c.chan_loc);
+        let samples = if c.bsid < EAC3_MIN_BSID {
+            1536
+        } else {
+            u64::from(eac3_rate_blocks(first)?.1) * 256
+        };
+        let kbps = total as u64 * 8 * u64::from(c.sample_rate) / samples / 1000;
+        c.data_rate_kbps = kbps.min(u64::from(DEC3_MAX_DATA_RATE_KBPS)) as u16;
+    }
+    Some(c)
 }
 
 /// The `dac3` config box (ETSI TS 102 366 Annex F.4): 24 bits —
@@ -192,9 +277,9 @@ pub(super) fn dac3_box(c: &DolbyConfig) -> Vec<u8> {
     bx(b"dac3", &[b[1], b[2], b[3]])
 }
 
-/// The `dec3` config box (ETSI TS 102 366 Annex G.3): single independent
-/// substream, no dependents. data_rate(13) num_ind_sub(3) fscod(2) bsid(5)
-/// reserved(1) asvc(1) bsmod(3) acmod(3) lfeon(1) reserved(3) num_dep_sub(4) reserved(1).
+/// The `dec3` config box (ETSI TS 102 366 Annex F.6): one independent substream and its
+/// dependents. data_rate(13) num_ind_sub(3) fscod(2) bsid(5) reserved(1) asvc(1) bsmod(3)
+/// acmod(3) lfeon(1) reserved(3) num_dep_sub(4), then chan_loc(9) or reserved(1).
 // data_rate must be non-zero; only parse_eac3 computes one.
 pub(super) fn dec3_box(c: &DolbyConfig) -> Vec<u8> {
     let mut v: u64 = 0;
@@ -215,11 +300,16 @@ pub(super) fn dec3_box(c: &DolbyConfig) -> Vec<u8> {
     push(c.acmod as u64, 3);
     push(c.lfeon as u64, 1);
     push(0, 3); // reserved
-    push(0, 4); // num_dep_sub = 0
-    push(0, 1); // reserved (chan_loc absent when num_dep_sub == 0)
-    // 40 bits → the low 5 bytes of the big-endian u64.
+    push(c.num_dep_sub as u64, 4);
+    if c.num_dep_sub == 0 {
+        push(0, 1); // reserved
+    } else {
+        push(c.chan_loc as u64, 9);
+    }
+    // 40 or 48 bits → the low 5 or 6 bytes of the big-endian u64.
     let b = v.to_be_bytes();
-    bx(b"dec3", &[b[3], b[4], b[5], b[6], b[7]])
+    let from = if c.num_dep_sub == 0 { 3 } else { 2 };
+    bx(b"dec3", &b[from..])
 }
 
 /// Build an audio sample entry (`ac-3` / `ec-3` / `dtsc` / `dtsh` / `mp4a`) with the
@@ -453,11 +543,13 @@ pub(super) fn dolby_sample_entry(
             ))
         }
         Codec::Ac3Plus => {
-            let c = parse_dolby(first_frame)?;
+            let c = parse_frame_set(first_frame)?;
             // Describe the syncframe actually found, not the codec the playlist claimed:
             // a legacy AC-3 bsid (≤10) has no data rate, so an EC3SpecificBox from it
             // would wrongly declare data_rate=0 (ETSI TS 102 366 F.6.1) — emit ac-3/dac3 instead.
-            let (fourcc, config): (&[u8; 4], Vec<u8>) = if c.bsid >= EAC3_MIN_BSID {
+            // An AC-3 core with a dependent substream is E-AC-3 as a whole.
+            let ec3 = c.bsid >= EAC3_MIN_BSID || c.num_dep_sub > 0;
+            let (fourcc, config): (&[u8; 4], Vec<u8>) = if ec3 {
                 (b"ec-3", dec3_box(&c))
             } else {
                 (b"ac-3", dac3_box(&c))
