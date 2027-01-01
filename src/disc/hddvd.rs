@@ -1,10 +1,10 @@
 //! HD-DVD title scanning — `HVDVD_TS/` Enhanced-VOB (`.evo`) enumeration, a **tree-level peer**
 //! of DVD/Blu-ray with its own scanner (this file), a peer to [`Disc::scan_bluray_titles`].
-//! Title composition is authoritative, from the `ADV_OBJ/VPLST000.XPL` Advanced-Content
-//! playlist (parsed with `roxmltree` into one [`DiscTitle`] per `<Title>`, clips named by their
-//! `.MAP` sidecar and read as the `.EVO` of the same stem, no `.MAP` file being read, container
-//! [`ContentFormat::MpegPs`]); falls back to the `HVA*.VTI` clip-name heuristic when no
-//! playlist parses.
+//! Title composition is authoritative, from the highest-numbered `ADV_OBJ/VPLST<n>.XPL`, the
+//! Advanced-Content playlist (parsed with `roxmltree` into one [`DiscTitle`] per `<Title>`,
+//! clips named by their `.MAP` sidecar and read as the `.EVO` of the same stem, no `.MAP` file
+//! being read, container [`ContentFormat::MpegPs`]); falls back to the `HVA*.VTI` clip-name
+//! heuristic when no playlist parses.
 
 use super::*;
 use crate::consts::pes_stream_id::PRIVATE_STREAM_1;
@@ -498,7 +498,7 @@ fn resample(video: &mut VideoSample) {
 }
 
 // ─── Advanced-Content playlist (XPL) ───
-// `ADV_OBJ/VPLST000.XPL` is the real player playlist: `<Title>`s naming clips
+// `ADV_OBJ/VPLST<n>.XPL` (see `playlist_name`) is the real player playlist: `<Title>`s naming clips
 // in order with in/out points, duration, name, chapters — parsed as real XML.
 
 /// One clip reference inside an XPL `<Title>`: the resolved `.evo` name (lower
@@ -567,7 +567,7 @@ fn evo_from_src(src: &str) -> Option<String> {
     Some(format!("{}.evo", stem.to_ascii_lowercase()))
 }
 
-// Max XPL element nesting depth. A real VPLST000.XPL is ~6 deep; 32 gives a
+// Max XPL element nesting depth. A real playlist is ~6 deep; 32 gives a
 // 5x margin for extra wrapper layers while staying trivially stack-safe.
 const MAX_XPL_DEPTH: usize = 32;
 // Most attributes on one XPL element, and namespace declarations in the whole file: the parser
@@ -639,7 +639,7 @@ impl EvoProbeCache {
 // Rejects XML the recursive-descent parser cannot take safely: nesting past MAX_XPL_DEPTH can
 // overflow the stack, which no Err or catch_unwind contains, and its attribute and namespace
 // checks take quadratic time.
-fn xpl_depth_within_limit(text: &str) -> bool {
+fn xpl_within_limits(text: &str) -> bool {
     let b = text.as_bytes();
     let mut i = 0usize;
     let mut depth = 0usize;
@@ -733,14 +733,14 @@ fn arf_resource(bytes: &[u8]) -> Option<&[u8]> {
 
 // Parses the Advanced-Content playlist into its titles, matching elements by
 // LOCAL name (default `HDDVDVideo/Playlist` namespace). Empty for a non-playlist or
-// non-XML blob or one over the caps of `xpl_depth_within_limit` (falls back to clip-name).
+// non-XML blob or one over the caps of `xpl_within_limits` (falls back to clip-name).
 fn parse_xpl_titles(xpl: &[u8]) -> Vec<XplTitle> {
     let Some(xpl) = arf_resource(xpl) else {
         tracing::warn!(target: "freemkv::disc", "playlist is an encrypted AACS ARF: not parsed");
         return Vec::new();
     };
     let text = xml_text(xpl);
-    if !xpl_depth_within_limit(&text) {
+    if !xpl_within_limits(&text) {
         tracing::warn!(target: "freemkv::disc", "playlist exceeds the nesting, attribute or namespace cap: not parsed");
         return Vec::new();
     }

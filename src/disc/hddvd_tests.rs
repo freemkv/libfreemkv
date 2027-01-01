@@ -1184,10 +1184,10 @@ fn parse_xpl_titles_accepts_real_world_nesting_depth() {
 #[test]
 fn xpl_depth_ignores_open_tags_inside_comments_and_pis() {
     let fake = "<a>".repeat(MAX_XPL_DEPTH + 10);
-    assert!(xpl_depth_within_limit(&format!("<r><!-- {fake} --></r>")));
-    assert!(xpl_depth_within_limit(&format!("<r><?pi {fake} ?></r>")));
+    assert!(xpl_within_limits(&format!("<r><!-- {fake} --></r>")));
+    assert!(xpl_within_limits(&format!("<r><?pi {fake} ?></r>")));
     // Control: the same tags as real elements are over the limit.
-    assert!(!xpl_depth_within_limit(&format!("<r>{fake}</r>")));
+    assert!(!xpl_within_limits(&format!("<r>{fake}</r>")));
 }
 
 // Builds a UDF with HVDVD_TS/ .evo clips plus an ADV_OBJ/VPLST000.XPL
@@ -2959,7 +2959,7 @@ fn xpl_depth_counts_elements_behind_a_comment_that_opens_with_gt() {
         "<a>".repeat(MAX_XPL_DEPTH),
         "</a>".repeat(MAX_XPL_DEPTH)
     );
-    assert!(!xpl_depth_within_limit(&block.repeat(2)));
+    assert!(!xpl_within_limits(&block.repeat(2)));
 }
 
 #[test]
@@ -3245,7 +3245,7 @@ fn a_playlist_title_carries_its_probed_streams() {
 
 #[test]
 fn xpl_depth_reads_quoted_attribute_values() {
-    assert!(!xpl_depth_within_limit(
+    assert!(!xpl_within_limits(
         &"<n a=\"/>\">".repeat(MAX_XPL_DEPTH + 10)
     ));
 }
@@ -3561,20 +3561,20 @@ fn a_short_read_of_a_clip_head_skips_nothing() {
 #[test]
 fn a_playlist_with_too_many_namespaces_is_refused() {
     let one_tag: String = (0..300).map(|i| format!(" xmlns:n{i}=\"b\"")).collect();
-    assert!(!xpl_depth_within_limit(&format!("<r{one_tag}/>")));
+    assert!(!xpl_within_limits(&format!("<r{one_tag}/>")));
     let siblings = "<a xmlns:n=\"b\"/>".repeat(300);
-    assert!(!xpl_depth_within_limit(&format!("<r>{siblings}</r>")));
+    assert!(!xpl_within_limits(&format!("<r>{siblings}</r>")));
 }
 
 #[test]
 fn a_playlist_with_too_many_attributes_is_refused() {
     let attrs: String = (0..300).map(|i| format!(" a{i}=\"\"")).collect();
-    assert!(!xpl_depth_within_limit(&format!("<r{attrs}/>")));
+    assert!(!xpl_within_limits(&format!("<r{attrs}/>")));
 }
 
 #[test]
 fn equals_signs_in_a_value_are_no_attributes() {
     let value = "=".repeat(300);
-    assert!(xpl_depth_within_limit(&format!("<r a=\"{value}\"/>")));
-    assert!(xpl_depth_within_limit(SYNTH_XPL));
+    assert!(xpl_within_limits(&format!("<r a=\"{value}\"/>")));
+    assert!(xpl_within_limits(SYNTH_XPL));
 }
