@@ -3025,3 +3025,60 @@ fn hevc_ps_reorder_is_installed_and_flush_drains_its_real_frames() {
         "without reorder the sparse-PTS frames collide on 0 (got {collisions})"
     );
 }
+
+#[test]
+fn an_oversized_parameter_set_is_not_repeated_at_every_keyframe() {
+    let au1 = [
+        nal_bytes(32, &[0xAA; 12]),
+        nal_bytes(33, &[0x11; 100 * 1024]),
+        nal_bytes(34, &[0xA1, 0xA2, 0xA3]),
+        nal_bytes(19, &[0x80]),
+    ]
+    .concat();
+    let mut p = HevcParser::new();
+    let f1 = p.parse(&make_pes(au1, Some(0)));
+    let f2 = p.parse(&make_pes(nal_bytes(19, &[0x80]), Some(3750)));
+    assert!(f1[0].data.len() > 100 * 1024);
+    assert!(f2[0].data.len() < 1024, "got {}", f2[0].data.len());
+}
+
+#[test]
+fn a_truncated_first_sps_is_replaced_by_a_good_one() {
+    let sps = make_sps_with_chroma(1, 2, 2);
+    let au = |sps: &[u8]| {
+        let mut d = nal_bytes(32, &[0xAA, 0xBB]);
+        d.extend_from_slice(&[0, 0, 1]);
+        d.extend_from_slice(sps);
+        d.extend(nal_bytes(34, &[0xDD, 0xEE]));
+        d.extend(nal_bytes(19, &[0x80]));
+        d
+    };
+    let mut p = HevcParser::new();
+    p.parse(&make_pes(au(&sps[..6]), Some(0)));
+    p.parse(&make_pes(au(&sps), Some(3750)));
+    assert_eq!(p.codec_private().expect("hvcC")[17], 0xFA);
+}
+
+#[test]
+fn a_gap_on_a_pes_without_a_frame_marks_the_next_frame() {
+    let mut aud = make_pes(nal_bytes(35, &[0x50]), None);
+    aud.discontinuity = true;
+    let pes = [
+        make_pes(nal_bytes(19, &[0x80]), Some(0)),
+        aud,
+        make_pes(nal_bytes(1, &[0xD0]), Some(3750)),
+    ];
+    let mut p = HevcParser::new();
+    let f: Vec<Frame> = pes.iter().flat_map(|x| p.parse(x)).collect();
+    assert_eq!(f.len(), 2);
+    assert!(f[1].discontinuity);
+}
+
+#[test]
+fn a_frame_without_a_timestamp_repeats_the_last_one() {
+    let mut p = HevcParser::new();
+    let idr = make_pes(nal_bytes(19, &[0x80]), Some(40 * 60 * 90_000));
+    let first = p.parse(&idr);
+    let next = p.parse(&make_pes(nal_bytes(1, &[0xD0]), None));
+    assert_eq!(next[0].pts_ns, first[0].pts_ns);
+}

@@ -766,3 +766,38 @@ fn is_complete_scan_steps_stay_linear_in_appends() {
         2 * n
     );
 }
+
+#[test]
+fn an_over_cap_set_is_not_completed_over_its_hole() {
+    let mut parser = PgsParser::new();
+    assert!(
+        parser
+            .parse(&make_pes(pcs_bytes(1), Some(90000)))
+            .is_empty()
+    );
+    let mut ods = vec![0x15, 0xFF, 0xFF];
+    ods.resize(3 + 0xFFFF, 0);
+    for _ in 0..64 {
+        assert!(parser.parse(&make_pes(ods.clone(), Some(90000))).is_empty());
+    }
+    for segment in [vec![0x17, 0, 0], vec![SEGMENT_END, 0, 0]] {
+        assert!(parser.parse(&make_pes(segment, Some(90000))).is_empty());
+    }
+    let f = parser.parse(&make_pes(pcs_bytes(0), Some(180000)));
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].data.len(), 14 + 63 * 65538);
+}
+
+#[test]
+fn a_gap_drops_the_held_set_whatever_the_next_pcs() {
+    let truncated = pcs_bytes(1)[..PCS_NUM_OBJECTS_OFFSET].to_vec();
+    for (data, pts) in [(pcs_bytes(1), None), (truncated, Some(180000))] {
+        let mut parser = PgsParser::new();
+        let mut out = parser.parse(&make_pes(pcs_bytes(1), Some(90000)));
+        let mut next = make_pes(data, pts);
+        next.discontinuity = true;
+        out.extend(parser.parse(&next));
+        out.extend(parser.flush());
+        assert!(out.is_empty(), "the cut set must not be written");
+    }
+}

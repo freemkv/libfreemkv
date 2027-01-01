@@ -1212,6 +1212,8 @@ fn gop_byte_cap_flushes_during_parse() {
     }
     data.extend_from_slice(&make_picture_header(PICTURE_TYPE_I));
     data.extend_from_slice(&[0xAA; 4]);
+    data.extend_from_slice(&make_picture_header(PICTURE_TYPE_I));
+    data.extend_from_slice(&[0xAA; 4]);
     let out = parser.parse(&make_pes(data, Some(0)));
     assert_eq!(out.len(), 2, "byte cap flushed the two huge pictures");
 }
@@ -1357,4 +1359,86 @@ fn parser_resolution_method() {
     assert_eq!(parser.resolution(), Some((720, 576)));
     assert_eq!(parser.frame_rate(), Some((25, 1))); // frame_rate_code 3 = 25fps
     assert_eq!(parser.aspect_ratio(), Some((4, 3))); // aspect code 2 = 4:3
+}
+
+#[test]
+fn a_rate_change_does_not_retime_or_cut_the_gop_before_it() {
+    let mut faster = make_seq_header(720, 576, 3, 2);
+    faster.extend_from_slice(&gop_flags(false, false));
+    let mut pes = gop_ibbp(seq_gop(true, false), Some(90_000));
+    pes.extend(gop_ibbp(gop_flags(false, false), Some(90_000 + 6 * 3600)));
+    pes.extend(gop_ibbp(faster, Some(133_500)));
+    let f = run(pes);
+    assert_eq!(f.len(), 18);
+    assert_eq!(pts_ms(&f)[6..12], [1240, 1160, 1200, 1360, 1280, 1320]);
+}
+
+#[test]
+fn temporal_reference_wraps_without_gop_headers() {
+    let mut pes = vec![pic_pes(
+        make_seq_header(720, 576, 3, 3),
+        1,
+        1021,
+        Some(90_000),
+    )];
+    pes.extend([1022, 1023, 0, 1].map(|tr| pic_pes(Vec::new(), 2, tr, None)));
+    assert_eq!(pts_ms(&run(pes)), [1000, 1040, 1080, 1120, 1160]);
+}
+
+#[test]
+fn a_byte_cap_split_keeps_every_picture_in_its_slot() {
+    const MIB: usize = 1024 * 1024;
+    let pictures = [
+        (1, 0, 4 * MIB),
+        (2, 3, 5 * MIB),
+        (3, 1, 12),
+        (3, 2, 12),
+        (2, 6, 12),
+        (3, 4, 12),
+        (3, 5, 12),
+    ];
+    let pes = pictures.into_iter().enumerate().map(|(i, (ct, tr, len))| {
+        let mut au = if i == 0 {
+            seq_gop(true, false)
+        } else {
+            Vec::new()
+        };
+        au.extend_from_slice(&make_picture_header_tr(ct, tr));
+        au.extend(std::iter::repeat_n(0xA5, len));
+        make_pes(au, Some(90_000 + i64::from(tr) * 3600))
+    });
+    assert_eq!(
+        pts_ms(&run(pes)),
+        [1000, 1120, 1040, 1080, 1240, 1160, 1200]
+    );
+}
+
+#[test]
+fn a_pts_wrap_is_not_a_join() {
+    let t = (1i64 << 33) - 5 * 3600;
+    let mut pes = gop_ibbp(seq_gop(true, false), Some(t));
+    pes.extend(gop_ibbp(gop_flags(false, false), Some(3600)));
+    assert_eq!(run(pes).len(), 12);
+}
+
+#[test]
+fn without_a_frame_rate_an_unstamped_picture_repeats_the_last_time() {
+    let pes = [
+        pic_pes(make_seq_header(720, 576, 3, 0), 1, 0, Some(90_000)),
+        pic_pes(Vec::new(), 2, 1, None),
+    ];
+    assert_eq!(pts_ms(&run(pes)), [1000, 1000]);
+}
+
+#[test]
+fn a_gap_on_a_pes_without_a_frame_marks_the_next_frame() {
+    let mut empty = make_pes(Vec::new(), None);
+    empty.discontinuity = true;
+    let f = run([
+        pic_pes(seq_gop(true, false), 1, 0, Some(0)),
+        empty,
+        pic_pes(Vec::new(), 2, 1, None),
+    ]);
+    assert_eq!(f.len(), 2);
+    assert!(f[1].discontinuity);
 }

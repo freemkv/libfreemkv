@@ -1354,3 +1354,98 @@ fn dvd_highway_preserves_video_keyframe_and_duration() {
         "video routed to track 0 (cluster/cue open requires track 0)"
     );
 }
+
+// Two cells of MPEG-2, each opening with an open GOP: cell 1 at sector 0 (`I P`), cell 2 fed
+// from sector 4 (`I B B P`) on the clock `start`, read from the disc as `extents`.
+fn dvd_join_types(
+    extents: [(u32, u32); 2],
+    start: u32,
+) -> Vec<crate::mux::codec::coding::CodingType> {
+    use crate::mux::codec::mpeg2::Mpeg2Parser;
+    let mut title = DiscTitle::empty();
+    title.content_format = crate::disc::ContentFormat::DvdPs;
+    title.extents = extents
+        .map(|(start_lba, sector_count)| crate::disc::Extent {
+            start_lba,
+            sector_count,
+        })
+        .to_vec();
+    title.streams.push(crate::disc::Stream::Video(VideoStream {
+        pid: crate::mux::ps::DVD_VIDEO_PID,
+        codec: Codec::Mpeg2,
+        resolution: Resolution::R480i,
+        frame_rate: FrameRate::F29_97,
+        hdr: HdrFormat::Sdr,
+        color_space: ColorSpace::Bt709,
+        display_aspect: None,
+        secondary: false,
+        label: Default::default(),
+        measured_cicp: None,
+    }));
+    let parsers: Vec<(u16, Box<dyn CodecParser>)> =
+        vec![(crate::mux::ps::DVD_VIDEO_PID, Box::new(Mpeg2Parser::new()))];
+    let (mut stream, tx) = make_stream(
+        title,
+        parsers,
+        vec![(crate::mux::ps::DVD_VIDEO_PID, 0usize)],
+    );
+    let packet = |sector: u64, stream_id, data: Vec<u8>, pts| PsPacket {
+        source: Some(crate::pes::SourcePos::at_byte(sector * 2048)),
+        stream_id,
+        sub_stream_id: None,
+        pts,
+        dts: None,
+        data,
+    };
+    let open_gop = |pics: &[(u8, u16)]| {
+        let mut es = [m2_seq_header(), m2_gop()].concat();
+        for &(ct, tr) in pics {
+            es.extend(m2_pic(ct, tr));
+        }
+        es
+    };
+    let cells = [
+        (0u64, 1u16, 0u32, 6006u32, 0u64, open_gop(&[(1, 0), (2, 1)])),
+        (
+            4,
+            2,
+            start,
+            start + 12_012,
+            u64::from(start) + 2 * 3003,
+            open_gop(&[(1, 2), (3, 0), (3, 1), (2, 3)]),
+        ),
+    ];
+    let mut batch = Vec::new();
+    for (sector, vob, from, to, pts, es) in cells {
+        let mut pci = vec![0u8; 21];
+        pci[13..17].copy_from_slice(&from.to_be_bytes());
+        pci[17..21].copy_from_slice(&to.to_be_bytes());
+        let mut dsi = vec![0u8; 29];
+        dsi[0] = 0x01;
+        dsi[25..27].copy_from_slice(&vob.to_be_bytes());
+        dsi[28] = 1;
+        batch.push(packet(sector, 0xBF, pci, None));
+        batch.push(packet(sector, 0xBF, dsi, None));
+        batch.push(packet(sector + 1, 0xE0, es, Some(pts)));
+    }
+    tx.send(DemuxBatch::Ps(batch)).unwrap();
+    tx.send(DemuxBatch::Eof).unwrap();
+    let mut out = Vec::new();
+    while let Some(f) = stream.read().unwrap() {
+        out.push(f.coding.expect("MPEG-2 coding info").coding_type());
+    }
+    out
+}
+
+#[test]
+fn a_dvd_clock_join_drops_the_leading_b_pictures_of_an_open_gop() {
+    use crate::mux::codec::coding::CodingType::{B, I, P};
+    // Sectors skipped and the clock jumps: cell 2's leading Bs lost their reference.
+    assert_eq!(dvd_join_types([(0, 4), (100, 4)], 900_000), [I, P, I, P]);
+    // The clock jumps between adjacent extents, or not at all: nothing is lost.
+    assert_eq!(
+        dvd_join_types([(0, 4), (4, 4)], 900_000),
+        [I, P, I, B, B, P]
+    );
+    assert_eq!(dvd_join_types([(0, 4), (100, 4)], 6006), [I, P, I, B, B, P]);
+}

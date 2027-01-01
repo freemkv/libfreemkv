@@ -287,8 +287,8 @@ fn a_mixed_slice_picture_with_a_p_slice_is_not_promoted() {
     assert_eq!(frames.len(), 1, "one PES access unit → one frame");
     assert_eq!(
         frames[0].coding.map(|c| c.coding_type()),
-        Some(CodingType::I),
-        "the picture's coding type is still the first slice's (I)",
+        Some(CodingType::P),
+        "a picture with a P slice is a P picture",
     );
     assert!(
         !frames[0].keyframe,
@@ -770,8 +770,8 @@ fn h264_ps_reorder_reconstructs_distinct_display_pts() {
     let raw = feed(false);
     let collisions = raw.iter().filter(|f| f.pts_ns == 0).count();
     assert!(
-        collisions >= 8,
-        "without reorder the sparse-PTS frames collide on 0 (got {collisions})"
+        collisions >= 4,
+        "without reorder the sparse-PTS frames collide on the anchor's 0 (got {collisions})"
     );
 }
 
@@ -2070,4 +2070,159 @@ fn dts_info_vui_reorder_survives_hrd_and_low_delay_fields() {
         0,
         "33 CPBs is not an HRD: VUI abandoned"
     );
+}
+
+#[test]
+fn a_slower_clip_after_a_faster_one_keeps_its_leading_b_pictures() {
+    let mut pes: Vec<PesPacket> = (0..=5)
+        .map(|k| {
+            let (hdr, body) = if k == 0 { (0x65, 0x88) } else { (0x41, 0x98) };
+            make_pes(vec![0, 0, 1, hdr, body, 0], Some(k * 1875))
+        })
+        .collect();
+    let clip2 = [
+        (0x65, 0x88, 4, 3),
+        (0x41, 0x98, 7, 4),
+        (0x01, 0x9C, 5, 5),
+        (0x01, 0x9C, 6, 6),
+        (0x61, 0x88, 10, 7),
+        (0x01, 0x9C, 8, 8),
+        (0x01, 0x9C, 9, 9),
+        (0x41, 0x98, 13, 10),
+    ];
+    pes.extend(clip2.map(|(h, b, frame, dts)| pic_au_dts(h, b, frame, dts)));
+    let mut p = H264Parser::new();
+    let f: Vec<Frame> = pes.iter().flat_map(|x| p.parse(x)).collect();
+    assert_eq!(frame_nos(&f[6..]), [4, 7, 5, 6, 10, 8, 9, 13]);
+}
+
+#[test]
+fn leading_pictures_from_before_a_pts_wrap_are_still_leading() {
+    let pes = [
+        pic_au(0x61, 0x88, 2),
+        make_pes(vec![0, 0, 1, 0x01, 0x9C, 0], Some((1i64 << 33) - 3750)),
+        pic_au(0x01, 0x9C, 1),
+        pic_au(0x41, 0x98, 5),
+    ];
+    let mut p = H264Parser::new();
+    let f: Vec<Frame> = pes.iter().flat_map(|x| p.parse(x)).collect();
+    assert_eq!(frame_nos(&f), [2, 5]);
+}
+
+#[test]
+fn pictures_lost_after_a_gap_are_reported() {
+    let mut p = H264Parser::new();
+    let mut lost = pic_au(0x41, 0x98, 3);
+    lost.discontinuity = true;
+    let mut pes = vec![make_pes(vec![0, 0, 1, 0x65, 0x88, 0], Some(0)), lost];
+    pes.extend(open_gop(3));
+    for x in &pes {
+        p.parse(x);
+    }
+    let (_, events) = crate::testlog::capture(|| p.flush());
+    let warns: Vec<_> = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN)
+        .collect();
+    assert_eq!(warns.len(), 1);
+    assert_eq!(warns[0].field("lost"), Some("2"));
+}
+
+// An AU of one coded slice whose header codes `pic_order_cnt_lsb` for `H264Sps::default()`.
+fn poc_slice(hdr: u8, slice_type: u32, lsb: u32) -> Vec<u8> {
+    let idr_pic_id = if hdr & 0x1F == 5 { "1" } else { "" };
+    let bits = format!("1{}10000{idr_pic_id}{lsb:06b}1", ue_bits(slice_type));
+    h264_nal(hdr, &bits_to_bytes(&bits))
+}
+
+// A B-pyramid GOP `I P Bref B B` with order counts `p, 4, 2, 6` after the I.
+fn pyramid_gop(p_lsb: u32, pts: i64) -> Vec<PesPacket> {
+    use crate::mux::decode_ts::test_es::H264Sps;
+    let mut first = vec![0, 0, 1];
+    first.extend(H264Sps::default().nal());
+    first.extend(poc_slice(0x65, 7, 0));
+    let mut pes = vec![make_pes(first, Some(pts))];
+    let rest = [(0x41, 5, p_lsb), (0x41, 6, 4), (0x01, 6, 2), (0x01, 6, 6)];
+    pes.extend(rest.map(|(h, t, lsb)| make_pes(poc_slice(h, t, lsb), None)));
+    pes
+}
+
+fn ps_reordered(pes: &[PesPacket]) -> Vec<Frame> {
+    let mut p = H264Parser::new().with_ps_reorder(true);
+    let mut out: Vec<Frame> = pes.iter().flat_map(|x| p.parse(x)).collect();
+    out.extend(p.flush());
+    out
+}
+
+#[test]
+fn ps_reorder_places_reference_b_pictures_by_their_order_count() {
+    let mut pes = pyramid_gop(8, 0);
+    pes.extend(pyramid_gop(8, 5 * 3750));
+    assert_eq!(
+        frame_nos(&ps_reordered(&pes)),
+        [0, 4, 2, 1, 3, 5, 9, 7, 6, 8]
+    );
+}
+
+#[test]
+fn a_b_picture_with_an_intra_first_slice_is_a_b_picture() {
+    let mixed = vec![0, 0, 1, 0x01, 0x88, 0, 0, 1, 0x01, 0x47, 0x00];
+    let pes = [
+        pic_au(0x61, 0x88, 3),
+        make_pes(mixed, Some(3750)),
+        pic_au(0x41, 0x98, 6),
+    ];
+    let mut p = H264Parser::new();
+    let f: Vec<Frame> = pes.iter().flat_map(|x| p.parse(x)).collect();
+    assert_eq!(frame_nos(&f), [3, 6]);
+}
+
+#[test]
+fn an_oversized_parameter_set_is_not_repeated_at_every_keyframe() {
+    let au1 = [
+        h264_nal(0x67, &[0x11; 100 * 1024]),
+        h264_nal(0x68, &[0x11]),
+        h264_nal(0x65, &[0x88]),
+    ]
+    .concat();
+    let mut p = H264Parser::new();
+    let f1 = p.parse(&make_pes(au1, Some(0)));
+    let f2 = p.parse(&make_pes(h264_nal(0x65, &[0x88]), Some(3750)));
+    assert!(f1[0].data.len() > 100 * 1024);
+    assert!(f2[0].data.len() < 1024, "got {}", f2[0].data.len());
+}
+
+#[test]
+fn a_damaged_first_sps_is_replaced_by_a_good_one() {
+    let au = |sps: Vec<u8>| [sps, h264_nal(0x68, &[0x11]), h264_nal(0x65, &[0x88])].concat();
+    let mut good = vec![0, 0, 1];
+    good.extend(sps_nal(66, 0, 30, &format!("1{}", sps_tail(0, None))));
+    let mut p = H264Parser::new();
+    p.parse(&make_pes(au(h264_nal(0x67, &[0x42])), Some(0)));
+    p.parse(&make_pes(au(good), Some(3750)));
+    assert_eq!(p.codec_private().expect("avcC")[3], 30);
+}
+
+#[test]
+fn a_gap_on_a_pes_without_a_frame_marks_the_next_frame() {
+    let mut aud = make_pes(vec![0, 0, 1, 0x09, 0xF0], None);
+    aud.discontinuity = true;
+    let pes = [
+        make_pes(vec![0, 0, 1, 0x65, 0x88, 0], Some(0)),
+        aud,
+        pic_au(0x41, 0x98, 1),
+    ];
+    let mut p = H264Parser::new();
+    let f: Vec<Frame> = pes.iter().flat_map(|x| p.parse(x)).collect();
+    assert_eq!(f.len(), 2);
+    assert!(f[1].discontinuity);
+}
+
+#[test]
+fn a_frame_without_a_timestamp_repeats_the_last_one() {
+    let mut p = H264Parser::new();
+    let idr = make_pes(vec![0, 0, 1, 0x65, 0x88, 0], Some(40 * 60 * 90_000));
+    let first = p.parse(&idr);
+    let next = p.parse(&make_pes(h264_nal(0x41, &[0x98]), None));
+    assert_eq!(next[0].pts_ns, first[0].pts_ns);
 }

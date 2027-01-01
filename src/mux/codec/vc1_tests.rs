@@ -60,18 +60,15 @@ fn vc1_populates_measured_coding_type_and_source() {
 }
 
 #[test]
-fn vc1_interlaced_declines_coding_type_never_guesses() {
-    // Interlaced sequence (INTERLACE bit 41 = 1): FCM/FPTYPE precede PTYPE
-    // and are NOT decoded here, so the coding type is honestly omitted
-    // rather than read at the wrong bit offset.
+fn interlaced_pictures_carry_their_coding_type_and_no_field_order() {
+    use super::super::coding::CodingType;
     let seq_int = vec![0x00, 0x00, 0x01, SC_SEQUENCE_HEADER, 0xC0, 0, 0, 0, 0, 0x40];
     let frame = vec![0x00, 0x00, 0x01, SC_FRAME, 0xC0];
     let mut p = Vc1Parser::new();
     let f = p.parse(&make_pes([seq_int, frame].concat(), Some(0)));
-    assert!(
-        f[0].coding.is_none(),
-        "interlaced VC-1 → coding omitted, never a guessed type"
-    );
+    let info = f[0].coding.expect("interlaced VC-1 carries PictureInfo");
+    assert_eq!(info.coding_type(), CodingType::I);
+    assert!(info.field_order().is_none());
 }
 
 // `with_ps_reorder(true)` (HD-DVD EVO) must INSTALL the reorderer, and `flush()` must drain
@@ -1088,4 +1085,135 @@ fn au_is_reference_does_not_guess_without_a_picture_or_a_sequence_header() {
         au_is_reference(&[0x00, 0x00, 0x01, 0x0C, 0x80], &mut seq),
         None
     );
+}
+
+// One PS-reordered GOP of `pictures` after a sequence and entry-point header, PTS on the first.
+fn reorder_gop(seq: [u8; 10], pictures: [u8; 4], pts: i64) -> Vec<PesPacket> {
+    let ep = [0x00, 0x00, 0x01, SC_ENTRY_POINT, 0x40, 0x00];
+    pictures
+        .into_iter()
+        .enumerate()
+        .map(|(i, ptype)| {
+            let pic = [0x00, 0x00, 0x01, SC_FRAME, ptype];
+            if i == 0 {
+                make_pes([&seq[..], &ep[..], &pic[..]].concat(), Some(pts))
+            } else {
+                make_pes(pic.to_vec(), None)
+            }
+        })
+        .collect()
+}
+
+fn ps_reordered(pes: &[PesPacket]) -> Vec<Frame> {
+    let mut p = Vc1Parser::new().with_ps_reorder(true);
+    let mut out: Vec<Frame> = pes.iter().flat_map(|x| p.parse(x)).collect();
+    out.extend(p.flush());
+    out
+}
+
+#[test]
+fn ps_reorder_orders_interlaced_b_pictures() {
+    let seq = [0x00, 0x00, 0x01, SC_SEQUENCE_HEADER, 0xC0, 0, 0, 0, 0, 0x40];
+    // Field-interlace pairs I/I, P/P, B/B, B/B.
+    let pictures = [0b1100_0000, 0b1101_1000, 0b1110_0000, 0b1110_0000];
+    let mut pes = reorder_gop(seq, pictures, 0);
+    pes.extend(reorder_gop(seq, pictures, 4 * 3750));
+    let f = ps_reordered(&pes);
+    assert_eq!(f.len(), 8);
+    for (g, gop) in f.chunks(4).enumerate() {
+        for (x, slot) in gop.iter().zip([0, 3, 1, 2]) {
+            let want = (g as i64 * 4 + slot) * 1_000_000_000 / 24;
+            assert!((x.pts_ns - want).abs() < 1000, "{} for {want}", x.pts_ns);
+        }
+    }
+}
+
+#[test]
+fn ps_reorder_places_a_bi_picture_like_a_b() {
+    use super::super::coding::CodingType;
+    let seq = [0x00, 0x00, 0x01, SC_SEQUENCE_HEADER, 0xC0, 0, 0, 0, 0, 0];
+    // I P BI B.
+    let f = ps_reordered(&reorder_gop(seq, [0xC0, 0x00, 0xE0, 0x80], 0));
+    let d = f[0].duration_ns.expect("the reorderer sets a duration") as i64;
+    let slots: Vec<i64> = f.iter().map(|x| x.pts_ns / d).collect();
+    assert_eq!(slots, [0, 3, 1, 2]);
+    assert_eq!(f[2].coding.map(|c| c.coding_type()), Some(CodingType::B));
+}
+
+#[test]
+fn a_frame_without_a_prefix_moves_the_payload() {
+    let mut p = Vc1Parser::new();
+    p.parse(&make_pes(entry_gop(false, true).remove(0), Some(0)));
+    let mut data = vec![0x00, 0x00, 0x01, SC_FRAME, 0x00];
+    data.resize(data.len() + 4096, 0x55);
+    let ptr = data.as_ptr();
+    let mut out = Vec::new();
+    p.parse_into(make_pes(data, Some(3750)), &mut out);
+    assert_eq!(out[0].data.as_ptr(), ptr);
+}
+
+#[test]
+fn an_oversized_parameter_set_is_not_repeated_at_every_keyframe() {
+    let ep_frame = [
+        0x00,
+        0x00,
+        0x01,
+        SC_ENTRY_POINT,
+        0x40,
+        0x00,
+        0x00,
+        0x00,
+        0x01,
+        SC_FRAME,
+        0xC0,
+    ];
+    let mut au1 = vec![0x00, 0x00, 0x01, SC_SEQUENCE_HEADER, 0xC0];
+    au1.resize(au1.len() + 100 * 1024, 0xAA);
+    au1.extend_from_slice(&ep_frame);
+    let mut p = Vc1Parser::new();
+    let f1 = p.parse(&make_pes(au1, Some(0)));
+    let f2 = p.parse(&make_pes(ep_frame.to_vec(), Some(3750)));
+    assert!(f1[0].data.len() > 100 * 1024);
+    assert!(f2[0].data.len() < 1024, "got {}", f2[0].data.len());
+}
+
+#[test]
+fn a_damaged_first_sequence_header_is_replaced_by_a_good_one() {
+    let au = |mut sh: Vec<u8>| {
+        sh.extend_from_slice(&[0x00, 0x00, 0x01, SC_ENTRY_POINT, 0x40, 0x00]);
+        sh.extend_from_slice(&[0x00, 0x00, 0x01, SC_FRAME, 0xC0]);
+        sh
+    };
+    let damaged = vec![0x00, 0x00, 0x01, SC_SEQUENCE_HEADER, 0xC0, 0x00];
+    let mut p = Vc1Parser::new();
+    p.parse(&make_pes(au(damaged), Some(0)));
+    p.parse(&make_pes(au(make_ap_seq_header(1440, 1080)), Some(3750)));
+    let cp = p.codec_private().expect("BITMAPINFOHEADER");
+    assert_eq!(cp[4..8], 1440u32.to_le_bytes());
+}
+
+#[test]
+fn a_gap_on_a_pes_without_a_frame_marks_the_next_frame() {
+    let mut header = make_pes(vec![0x00, 0x00, 0x01, SC_ENTRY_POINT, 0x40, 0x00], None);
+    header.discontinuity = true;
+    let pes = [
+        make_pes(entry_gop(false, true).remove(0), Some(0)),
+        header,
+        make_pes(vec![0x00, 0x00, 0x01, SC_FRAME, 0x00], Some(3750)),
+    ];
+    let mut p = Vc1Parser::new();
+    let f: Vec<Frame> = pes.iter().flat_map(|x| p.parse(x)).collect();
+    assert_eq!(f.len(), 2);
+    assert!(f[1].discontinuity);
+}
+
+#[test]
+fn a_frame_without_a_timestamp_repeats_the_last_one() {
+    let mut p = Vc1Parser::new();
+    let first = p.parse(&make_pes(
+        entry_gop(false, true).remove(0),
+        Some(40 * 60 * 90_000),
+    ));
+    let next = p.parse(&make_pes(vec![0x00, 0x00, 0x01, SC_FRAME, 0x00], None));
+    assert_eq!(next[0].pts_ns, first[0].pts_ns);
 }

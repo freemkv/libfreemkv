@@ -788,3 +788,102 @@ fn a_start_code_must_be_contiguous_to_open_an_au() {
         Some(3)
     );
 }
+
+#[test]
+fn many_tiny_aus_in_one_fragment_are_not_quadratic() {
+    let mut a = AuAssembler::mpeg2();
+    let stream = [0x00, 0x00, 0x01, MP2_PICTURE].repeat(16 * 1024);
+    let out = a.push(&stream, None, None, None, false);
+    assert_eq!(out.len(), 16 * 1024 - 1);
+    assert!(a.moved <= 4 * 65536, "moved {} bytes", a.moved);
+}
+
+#[test]
+fn each_au_takes_the_source_of_the_fragment_it_starts_in() {
+    let mut a = AuAssembler::mpeg2();
+    let w = bdu(MP2_PICTURE, 0x10, 20);
+    let x = bdu(MP2_PICTURE, 0x11, 8);
+    let y = bdu(MP2_PICTURE, 0x12, 20);
+    let middle = [&w[10..], &x[..], &y[..6]].concat();
+    let src = |b| Some(SourcePos::at_byte(b));
+    let mut out = a.push(&w[..10], None, None, src(0), false);
+    out.extend(a.push(&middle, None, None, src(1000), false));
+    out.extend(a.push(&y[6..], None, None, src(2000), false));
+    out.extend(a.flush());
+    let got: Vec<Option<u64>> = out.iter().map(|au| au.source.map(|s| s.byte)).collect();
+    assert_eq!(got, [Some(0), Some(1000), Some(1000)]);
+}
+
+// Gap flags of the AUs around a fragment flagged as following a gap.
+fn gap_flags(flagged: Vec<u8>) -> Vec<bool> {
+    let mut a = AuAssembler::mpeg2();
+    let mut out = a.push(&bdu(MP2_PICTURE, 0x10, 20), None, None, None, false);
+    out.extend(a.push(&flagged, None, None, None, true));
+    out.extend(a.push(&bdu(MP2_PICTURE, 0x22, 10), None, None, None, false));
+    out.extend(a.flush());
+    out.iter().map(|au| au.discontinuity).collect()
+}
+
+#[test]
+fn a_gap_inside_an_au_also_marks_the_next_au() {
+    let flagged = [vec![0x20; 6], bdu(MP2_PICTURE, 0x21, 10)].concat();
+    assert_eq!(gap_flags(flagged), [true, true, false]);
+}
+
+#[test]
+fn a_stuffing_zero_before_the_post_gap_au_does_not_mark_the_au_before() {
+    let flagged = [vec![0x00], bdu(MP2_PICTURE, 0x21, 10)].concat();
+    assert_eq!(gap_flags(flagged), [false, true, false]);
+}
+
+#[test]
+fn an_over_cap_flush_marks_the_next_au_discontinuous() {
+    let (out, events) = crate::testlog::capture(|| {
+        let mut a = AuAssembler::for_codec(Codec::H264);
+        let mut out = a.push(&au(0x44, MAX_AU_BUFFER + 16), None, None, None, false);
+        out.extend(a.push(&[0xAB; 64], None, None, None, false));
+        out.extend(a.push(&au(0x22, 64), None, None, None, false));
+        out.extend(a.flush());
+        out
+    });
+    let next = out
+        .iter()
+        .find(|x| x.data.contains(&0x22))
+        .expect("the AU after the over-cap one emits");
+    assert!(next.discontinuity);
+    let warns = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.target == "mux")
+        .count();
+    assert_eq!(warns, 1);
+}
+
+#[test]
+fn a_merged_second_field_keeps_its_gap_flag() {
+    use crate::mux::decode_ts::test_es::{H264Sps, h264_slice};
+    let sps = H264Sps {
+        frame_mbs_only: false,
+        ..H264Sps::default()
+    };
+    let pes = |nals: Vec<Vec<u8>>, pts, discontinuity| {
+        let mut data = Vec::new();
+        for n in nals {
+            data.extend_from_slice(&[0, 0, 1]);
+            data.extend(n);
+        }
+        crate::mux::ts::PesPacket {
+            source: None,
+            pid: 0x1011,
+            pts,
+            dts: None,
+            data,
+            discontinuity,
+        }
+    };
+    let mut m = SecondFieldMerge::default();
+    let first = vec![sps.nal(), h264_slice(&sps, true, 0, 0, Some(false))];
+    m.push(pes(first, Some(9000), false));
+    let second = vec![h264_slice(&sps, true, 0, 0, Some(true))];
+    assert!(m.push(pes(second, None, true)).is_empty());
+    assert!(m.flush().expect("the merged pair").discontinuity);
+}
