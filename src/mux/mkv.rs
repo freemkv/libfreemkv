@@ -2293,6 +2293,11 @@ impl<W: Write + Seek> MkvMuxer<W> {
         self.primary_video_track.unwrap_or(self.sound_driver)
     }
 
+    // The opening of the title is missing: time 0 stays the clip's IN.
+    fn lost_opening(&self, first: i64) -> bool {
+        first > LOST_OPENING_TICKS && self.continuity.seams.is_some()
+    }
+
     // Without video: open on the earliest held keyframe; the rest follows in arrival order.
     fn open_from_held(&mut self) -> io::Result<()> {
         let first = (self.pre_key.iter().enumerate())
@@ -2306,7 +2311,8 @@ impl<W: Write + Seek> MkvMuxer<W> {
         self.pre_key.retain(|o| o.pts_ns >= h.pts_ns);
         self.dropped_pre_cluster += (before - self.pre_key.len()) as u64;
         // Set first, so the nested call does not hold the opener again.
-        self.base_pts_ticks = Some(h.pts_ns / TIMESTAMP_SCALE_NS - self.origin_lead_ticks);
+        let first = h.pts_ns / TIMESTAMP_SCALE_NS - self.origin_lead_ticks;
+        self.base_pts_ticks = Some(if self.lost_opening(first) { 0 } else { first });
         let driver = std::mem::replace(&mut self.sound_driver, h.track_idx);
         let written = self.write_block(BlockRef {
             track_idx: h.track_idx,
@@ -2417,7 +2423,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                     return Ok(());
                 }
                 let first = raw_ticks - self.origin_lead_ticks;
-                let lost_opening = first > LOST_OPENING_TICKS && self.continuity.seams.is_some();
+                let lost_opening = self.lost_opening(first);
                 // A VC-1 DTS may lie below 0.
                 let base = if cut || lost_opening {
                     first.min(0)
