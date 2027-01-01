@@ -8,6 +8,9 @@
 //! `streamproperties.xml` order, skipping any number already claimed by
 //! the map so synthesized and mapped numbers never collide. See
 //! [`assign_stream_numbers`].
+//!
+//! A file that is there but cannot be read or maps nothing is a lost map: only labels the
+//! language check can verify are kept, at Medium.
 
 use super::{LabelPurpose, LabelQualifier, ParseResult, StreamLabel, StreamLabelType, xml};
 use crate::sector::SectorSource;
@@ -40,14 +43,17 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
 
     // Stream number mapping from playbackconfig.xml
     let mut stream_map = NumberMap::default();
-    let mut mapped = true;
-    if let Some(pc_data) = super::read_jar_file(reader, udf, "playbackconfig.xml") {
-        parse_playback_config(&String::from_utf8_lossy(&pc_data), &mut stream_map);
-    } else if super::jar_file_exists(udf, "playbackconfig.xml") {
+    let mapped = match super::read_jar_file(reader, udf, "playbackconfig.xml") {
+        Some(pc_data) => {
+            parse_playback_config(&String::from_utf8_lossy(&pc_data), &mut stream_map);
+            stream_map.iter().any(|m| !m.is_empty())
+        }
+        None => !super::jar_file_exists(udf, "playbackconfig.xml"),
+    };
+    if !mapped {
         tracing::warn!(
-            "criterion: playbackconfig.xml cannot be read; streams numbered in file order"
+            "criterion: playbackconfig.xml cannot be read or maps no stream; streams numbered in file order"
         );
-        mapped = false;
     }
 
     let stream_nums = assign_stream_numbers(&stream_infos, &stream_map)?;
@@ -70,14 +76,22 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
         });
     }
 
-    // Numbers are guesses now: the language check can catch a swap only between languages.
+    // Numbers are guesses now: the language check can catch a swap only between languages, and
+    // only when every stream of the type states one.
     if !mapped {
-        let key = |l: &StreamLabel| (l.stream_type, l.language.to_ascii_lowercase());
+        let key = |l: &StreamLabel| {
+            let code = super::stated(&l.language);
+            let code = super::iso639_b_to_t(code).unwrap_or(code);
+            let code = super::general_language(code).unwrap_or(code);
+            (l.stream_type, code.to_ascii_lowercase())
+        };
         let mut seen: HashMap<(StreamLabelType, String), usize> = HashMap::new();
         for l in &labels {
             *seen.entry(key(l)).or_default() += 1;
         }
-        labels.retain(|l| seen.get(&key(l)) == Some(&1));
+        labels.retain(|l| {
+            !seen.contains_key(&(l.stream_type, String::new())) && seen.get(&key(l)) == Some(&1)
+        });
     }
 
     if labels.is_empty() {
@@ -92,7 +106,8 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
 }
 
 // Assign a 1-based stream number per StreamInfo. Map-assigned numbers win; unmapped streams get
-// the next free per-type number, skipping map claims so the two domains never collide.
+// the next free per-type number, skipping map claims so the two domains never collide. None if the
+// u16 space runs out, which the cap in `parse_stream_infos` keeps out of reach.
 fn assign_stream_numbers(infos: &[StreamInfo], stream_map: &NumberMap) -> Option<Vec<u16>> {
     /// One past the last assignable stream number, as a `u32` so the
     /// counters can step off the end of the `u16` domain without wrapping.
@@ -117,8 +132,7 @@ fn assign_stream_numbers(infos: &[StreamInfo], stream_map: &NumberMap) -> Option
 
     let mut audio_idx: u32 = 1;
     let mut sub_idx: u32 = 1;
-    // Numbers already EMITTED per type (HashSet: O(1) skip across the full
-    // 65535-stream space). A duplicate map claim yields NO_STN_SLOT (dropped).
+    // Numbers already EMITTED per type. A duplicate map claim yields NO_STN_SLOT (dropped).
     let mut used_audio: HashSet<u16> = HashSet::new();
     let mut used_sub: HashSet<u16> = HashSet::new();
     let mut out = Vec::with_capacity(infos.len());
@@ -142,18 +156,14 @@ fn assign_stream_numbers(infos: &[StreamInfo], stream_map: &NumberMap) -> Option
                 continue;
             }
             None => {
-                // Advance past any number already claimed via the map OR already
-                // emitted (dedup). The counter strictly increases and NUMBER_SPACE_END
-                // is fixed, so this terminates in at most 65535 steps for any input.
+                // Advance past any number already claimed via the map or already emitted.
                 while *idx < NUMBER_SPACE_END
                     && (taken.contains(&(*idx as u16)) || used.contains(&(*idx as u16)))
                 {
                     *idx += 1;
                 }
                 if *idx >= NUMBER_SPACE_END {
-                    // Numbering space exhausted. Emitting anything here would
-                    // either wrap to 0 (unmatchable) or duplicate a number
-                    // already bound to a different stream, so the parse fails.
+                    // Backstop: a number past the space would wrap to 0 or repeat another stream's.
                     tracing::warn!(
                         streams = infos.len(),
                         "criterion: 1-based u16 stream-number space exhausted; \
