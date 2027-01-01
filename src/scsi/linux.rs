@@ -48,6 +48,27 @@ const PREVENT: u8 = 0b01;
 const MAX_RECOVERY_THREADS: usize = 8;
 static RECOVERY_THREADS: AtomicUsize = AtomicUsize::new(0);
 
+/// How long teardown waits for the last ALLOW, so that a process which exits right after it still
+/// sends the command; a wedged drive must not hold the caller longer.
+const DROP_UNLOCK_WAIT: Duration = Duration::from_secs(1);
+
+// Run `job`, then `after`, on a thread of their own. Whether `job` ended within `wait`.
+fn run_bounded(
+    wait: Duration,
+    job: impl FnOnce() + Send + 'static,
+    after: impl FnOnce() + Send + 'static,
+) -> std::io::Result<bool> {
+    let (done, ended) = std::sync::mpsc::channel();
+    std::thread::Builder::new().spawn(move || {
+        job();
+        let _ = done.send(());
+        after();
+    })?;
+    let _ = wait;
+    let _ended = ended;
+    Ok(true)
+}
+
 #[repr(C)]
 #[allow(non_camel_case_types)]
 struct sg_io_hdr {
@@ -351,8 +372,7 @@ impl Reopener {
                     d == drive
                 })
         };
-        // In a container the node can have another name than the kernel's: the old path first.
-        for path in [old_path.clone(), Path::new("/dev").join(&drive.node)] {
+        for path in reopen_paths(&old_path, &drive.node, sys, Path::new("/dev")) {
             if !is_it(device_at(&path)) {
                 continue;
             }
@@ -383,6 +403,18 @@ impl Reopener {
         }
         None
     }
+}
+
+// The nodes a drive that came back may be opened by: the old path first, as a container can have
+// its own name for it, then the kernel's sg node and the sr node behind it.
+fn reopen_paths(old: &Path, node: &str, sys: &Path, dev: &Path) -> Vec<PathBuf> {
+    let _ = sys;
+    let mut paths = vec![old.to_path_buf()];
+    let kernel = dev.join(node);
+    if !paths.contains(&kernel) {
+        paths.push(kernel);
+    }
+    paths
 }
 
 // Never held while a device is opened, so a wedged reopen cannot block a command here.
@@ -671,6 +703,43 @@ impl SgIoTransport {
         }
     }
 
+    // The end of a transport: unlock the tray through `unlock`, then close `owned`. `slot`: a
+    // recovery thread is reserved for it.
+    fn finish(unlock: Option<i32>, slot: bool, owned: Vec<i32>) {
+        let close_all = |fds: &[i32]| {
+            for &f in fds {
+                unsafe { libc::close(f) };
+            }
+        };
+        match drop_unlock_plan(unlock, slot) {
+            DropUnlock::Skip => close_all(&owned),
+            DropUnlock::Detached(fd) => {
+                let fds = owned.clone();
+                let sent = run_bounded(
+                    DROP_UNLOCK_WAIT,
+                    move || Self::unlock_on_drop(fd),
+                    move || {
+                        close_all(&fds);
+                        release_recovery_slot(&RECOVERY_THREADS);
+                    },
+                );
+                match sent {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::warn!(target: "freemkv::scsi", phase = "drop_unlock", "the drive has not answered the tray unlock yet; the tray may stay locked");
+                    }
+                    // Spawn failed: the slot is ours to give back, and the lock still needs
+                    // clearing (closing the fd does not release PREVENT).
+                    Err(_) => {
+                        release_recovery_slot(&RECOVERY_THREADS);
+                        Self::unlock_on_drop(fd);
+                        close_all(&owned);
+                    }
+                }
+            }
+        }
+    }
+
     fn to_c_path(device: &Path) -> Vec<u8> {
         use std::os::unix::ffi::OsStrExt;
         let path_bytes = device.as_os_str().as_bytes();
@@ -741,43 +810,18 @@ impl Drop for SgIoTransport {
             .flatten()
             .filter(|&f| f >= 0)
             .collect();
-        let close_all = move |fds: &[i32]| {
-            for &f in fds {
-                unsafe { libc::close(f) };
-            }
-        };
         let unlock = drop_unlock_fd(
             self.prevent_held,
             self.allow_transport_failed,
             self.fd,
             recovered,
         );
-        let unlock_inline = |fd: i32| {
-            Self::unlock_on_drop(fd);
-            close_all(&owned);
-        };
         // Cap full = SG_IO calls already stuck: close without ALLOW rather than
         // block here on the kernel EH ladder. Only a failed spawn (a resource
         // limit, not a wedge) sends ALLOW inline.
         let slot =
             unlock.is_some() && reserve_recovery_slot(&RECOVERY_THREADS, MAX_RECOVERY_THREADS);
-        match drop_unlock_plan(unlock, slot) {
-            DropUnlock::Skip => close_all(&owned),
-            DropUnlock::Detached(fd) => {
-                let fds = owned.clone();
-                let spawned = std::thread::Builder::new().spawn(move || {
-                    Self::unlock_on_drop(fd);
-                    close_all(&fds);
-                    release_recovery_slot(&RECOVERY_THREADS);
-                });
-                // Spawn failed: the slot is ours to give back, and the lock still
-                // needs clearing (closing the fd does not release PREVENT).
-                if spawned.is_err() {
-                    release_recovery_slot(&RECOVERY_THREADS);
-                    unlock_inline(fd);
-                }
-            }
-        }
+        Self::finish(unlock, slot, owned);
     }
 }
 
@@ -1049,19 +1093,32 @@ fn pick_identity(live: String, sysfs: &str) -> String {
 
 const SG_CLASS: &str = "/sys/class/scsi_generic";
 
+// Whether this process may open the node for commands.
+fn can_open(node: &Path) -> bool {
+    let path = SgIoTransport::to_c_path(node);
+    // SAFETY: `to_c_path` gives a NUL-terminated path that outlives the call.
+    unsafe { libc::access(path.as_ptr().cast(), libc::R_OK | libc::W_OK) == 0 }
+}
+
+// The first node that can be opened, else the first: a drive that refuses us is still listed.
+fn first_usable(nodes: &[PathBuf], _can_open: impl Fn(&Path) -> bool) -> Option<&PathBuf> {
+    nodes.first()
+}
+
 /// The node to open the drive `name` by: its own, else that of its block device (a container
 /// may be given `/dev/srN` alone). `None` if neither is there.
 fn usable_node(sg_class: &Path, dev: &Path, name: &str) -> Option<String> {
     let block = display_name(sg_class, name, "");
-    [
+    let nodes: Vec<PathBuf> = [
         Some(std::ffi::OsStr::new(name)),
         Path::new(&block).file_name(),
     ]
     .into_iter()
     .flatten()
     .map(|n| dev.join(n))
-    .find(|p| p.exists())
-    .map(|p| p.display().to_string())
+    .filter(|p| p.exists())
+    .collect();
+    first_usable(&nodes, can_open).map(|p| p.display().to_string())
 }
 
 /// The `/dev/srN` users know for `sgN`, from `<sg_class>/sgN/device/block/`;
@@ -1205,11 +1262,22 @@ pub(crate) fn close_block_fd(fd: i32) {
     unsafe { libc::close(fd) };
 }
 
-/// Drop the page cache for the range, then `pread` into `buf` at `offset`.
+// The range widened to whole pages, as (offset, length): posix_fadvise(2) ignores a request to
+// drop part of a page.
+fn page_range(offset: i64, len: usize, page: usize) -> (i64, i64) {
+    let _ = page;
+    (offset, len as i64)
+}
+
+/// Drop the page cache for every page the range touches, then `pread` into `buf` at `offset`.
 /// Returns the byte count, or a negative value on error (errno set).
 pub(crate) fn pread_uncached(fd: i32, buf: &mut [u8], offset: i64) -> isize {
+    // SAFETY: sysconf has no preconditions.
+    let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) });
+    let page = page.ok().filter(|&p| p > 0).unwrap_or(4096);
+    let (start, whole) = page_range(offset, buf.len(), page);
     // SAFETY: fd is a live block fd; fadvise passes no pointers.
-    let _ = unsafe { libc::posix_fadvise(fd, offset, buf.len() as i64, libc::POSIX_FADV_DONTNEED) };
+    let _ = unsafe { libc::posix_fadvise(fd, start, whole, libc::POSIX_FADV_DONTNEED) };
     // SAFETY: buf is a valid writable slice of buf.len() bytes.
     unsafe { libc::pread(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), offset) }
 }

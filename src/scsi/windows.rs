@@ -5,7 +5,7 @@
 //!
 //! Requires administrator privileges for raw SCSI access.
 
-use super::{DataDirection, ScsiResult, ScsiTransport};
+use super::{DataDirection, ScsiResult, ScsiTransport, WINDOWS_MIN_TRANSFER_BYTES, transfer_limit};
 use crate::error::{Error, Result};
 use std::path::Path;
 
@@ -26,11 +26,6 @@ const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const STORAGE_ADAPTER_PROPERTY: u32 = 1;
 /// STORAGE_QUERY_TYPE::PropertyStandardQuery.
 const PROPERTY_STANDARD_QUERY: u32 = 0;
-
-/// Conservative fallback when the adapter MaximumTransferLength query
-/// fails — 64 KiB is universally safe for SPTD on any Windows storage
-/// stack. Also the floor for a reported length; the adapter's page limit may go below it.
-const WINDOWS_MIN_TRANSFER_BYTES: usize = 64 * 1024;
 
 const SCSI_IOCTL_DATA_OUT: u8 = 0;
 const SCSI_IOCTL_DATA_IN: u8 = 1;
@@ -207,17 +202,6 @@ fn map_open_error(err: &std::io::Error, path: &str) -> Error {
         _ => Error::IoError {
             source: std::io::Error::from_raw_os_error(code),
         },
-    }
-}
-
-// The largest transfer the adapter takes: its length limit, and what its page limit holds with
-// one page spared for a buffer that starts inside a page. 0 = not reported.
-fn transfer_limit(max_length: u32, max_pages: u32) -> usize {
-    const PAGE: usize = 4096;
-    let by_length = (max_length as usize).max(WINDOWS_MIN_TRANSFER_BYTES);
-    match max_pages {
-        0 => by_length,
-        n => by_length.min((n as usize - 1).max(1).saturating_mul(PAGE)),
     }
 }
 
@@ -637,17 +621,10 @@ impl ScsiTransport for SptiTransport {
                 self.bounce.resize(want, 0);
             }
             let base = self.bounce.as_mut_ptr() as usize;
-            let aligned = crate::scsi::align_up(base, mask);
-            let aligned_ptr = aligned as *mut u8;
-            // For writes (ToDevice) prime the aligned region with the
-            // caller's payload before the IOCTL. (FromDevice copies back
-            // after.)
-            if direction == DataDirection::ToDevice {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(data.as_ptr(), aligned_ptr, transfer_len);
-                }
-            }
-            aligned_ptr
+            let start = super::align_up(base, mask) - base;
+            let region = &mut self.bounce[start..start + transfer_len];
+            super::prime_bounce(region, data, direction);
+            region.as_mut_ptr()
         } else {
             data.as_mut_ptr()
         };

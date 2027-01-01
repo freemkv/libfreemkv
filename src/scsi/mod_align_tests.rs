@@ -1,4 +1,23 @@
-use super::align_up;
+use super::{DataDirection, align_up, prime_bounce, transfer_limit};
+
+#[test]
+fn a_reused_bounce_region_holds_nothing_of_the_last_command() {
+    let mut region = [0xAA; 8];
+    prime_bounce(&mut region, &[0; 8], DataDirection::FromDevice);
+    assert_eq!(region, [0; 8]);
+    let mut region = [0xAA; 8];
+    let payload = [1, 2, 3, 4, 5, 6, 7, 8];
+    prime_bounce(&mut region, &payload, DataDirection::ToDevice);
+    assert_eq!(region, payload);
+}
+
+#[test]
+fn a_reported_transfer_limit_is_never_raised() {
+    assert_eq!(transfer_limit(32768, 0), 32768);
+    assert_eq!(transfer_limit(32768, 17), 32768);
+    assert_eq!(transfer_limit(0, 0), 65536);
+    assert_eq!(transfer_limit(1 << 20, 32), 31 * 4096);
+}
 
 #[test]
 fn mask_zero_is_identity() {

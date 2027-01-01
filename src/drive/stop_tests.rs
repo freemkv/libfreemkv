@@ -1295,3 +1295,196 @@ fn drive_status_leaves_a_faulted_bus_alone() {
     assert_eq!(d.drive_status(), DriveStatus::Unknown);
     assert_eq!(*log.lock().unwrap(), [SCSI_GET_EVENT_STATUS]);
 }
+
+#[test]
+fn the_block_fallback_uses_the_node_that_was_opened() {
+    let src = include_str!("mod.rs");
+    assert!(!src.contains("open_block_device_for_sg(device)"));
+}
+
+/// #75: a speed command that fails at the transport is the last one sent.
+#[test]
+fn nothing_follows_a_speed_command_that_hit_a_transport_fault() {
+    let log: Arc<Mutex<Vec<u8>>> = Arc::default();
+    let l2 = log.clone();
+    let t = Script::new(move |c, d| {
+        l2.lock().unwrap().push(c[0]);
+        d.fill(0);
+        if c[0] == crate::scsi::SCSI_SET_STREAMING {
+            return Err(fault());
+        }
+        good(d)
+    });
+    let mut d = Drive::from_transport(Box::new(t));
+    d.scale_time_for_test(1_000);
+    let r = d.raise_speed();
+    assert!(matches!(r, Ok(None)), "{r:?}");
+    let last = log.lock().unwrap().last().copied();
+    assert_eq!(last, Some(crate::scsi::SCSI_SET_STREAMING));
+}
+
+fn is_unlock_read(c: &[u8]) -> bool {
+    c[0] == 0x3C && matches!(c[2], 0x44 | 0x77) && c[3] == 0 && c[8] == 64
+}
+
+// 06/29/01, POWER ON OCCURRED.
+fn power_on(opcode: u8) -> Error {
+    Error::ScsiError {
+        opcode,
+        status: 2,
+        sense: Some(ScsiSense {
+            sense_key: crate::scsi::SENSE_KEY_UNIT_ATTENTION,
+            asc: 0x29,
+            ascq: 0x01,
+        }),
+    }
+}
+
+/// `Drive::init` on a catalogued LD (MT1959) drive. SET STREAMING is sent only by `init`, never
+/// by the unlocker: from the first one on `tune` sees every CDB and may answer it with an error.
+/// After such an error a drive that does not keep its firmware gives no markers and no VID.
+fn ld_tuning(
+    mut tune: impl FnMut(&[u8], &mut [u8]) -> Option<Error> + Send + 'static,
+    keeps_firmware: bool,
+) -> (Result<()>, Drive, Vec<Vec<u8>>) {
+    let fu_id = freemkv_unlock::DriveId {
+        vendor_id: "HL-DT-ST".into(),
+        product_revision: "1.01".into(),
+        vendor_specific: "NM00100".into(),
+        firmware_date: "211711202000".into(),
+        ..Default::default()
+    };
+    let sig = freemkv_unlock::ld::profile(&fu_id)
+        .expect("a bundled LD profile")
+        .profile
+        .signature;
+    let log: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+    let l2 = log.clone();
+    let (mut tuning, mut failed) = (false, false);
+    let t = Script::new(move |c, d| {
+        l2.lock().unwrap().push(c.to_vec());
+        // What MODE SELECT sends is left for `tune` to read.
+        if c[0] != SCSI_MODE_SELECT {
+            d.fill(0);
+        }
+        let answers = keeps_firmware || !failed;
+        if is_unlock_read(c) {
+            d[0..4].copy_from_slice(&sig);
+            if answers {
+                d[12..16].copy_from_slice(&[0x4D, 0x4D, 0x6B, 0x76]);
+                d[16..20].copy_from_slice(&[0x4C, 0x62, 0x44, 0x72]);
+            }
+        } else if c == [0x3C, 0x01, 0x44, 0x10, 0xE1, 0xED, 0x00, 0x00, 0x24, 0x00] && answers {
+            d[..3].copy_from_slice(&[0x00, 0x22, 0x00]);
+            d[4..20].fill(0x5A);
+        }
+        tuning |= c[0] == crate::scsi::SCSI_SET_STREAMING;
+        if tuning && let Some(e) = tune(c, d) {
+            failed = true;
+            return Err(e);
+        }
+        good(d)
+    });
+    let mut d = Drive::from_transport(Box::new(t));
+    d.drive_id.vendor_id = fu_id.vendor_id.clone();
+    d.drive_id.product_revision = fu_id.product_revision.clone();
+    d.drive_id.vendor_specific = fu_id.vendor_specific.clone();
+    d.drive_id.firmware_date = fu_id.firmware_date.clone();
+    d.scale_time_for_test(1_000);
+    let r = d.init();
+    let log = log.lock().unwrap().clone();
+    (r, d, log)
+}
+
+// A power-on reported for the first SET STREAMING alone.
+fn one_power_on() -> impl FnMut(&[u8], &mut [u8]) -> Option<Error> + Send + 'static {
+    let mut lost = false;
+    move |c, _| {
+        if c[0] != crate::scsi::SCSI_SET_STREAMING || lost {
+            return None;
+        }
+        lost = true;
+        Some(power_on(c[0]))
+    }
+}
+
+fn speed_requests(log: &[Vec<u8>]) -> usize {
+    log.iter()
+        .filter(|c| c[0] == crate::scsi::SCSI_SET_STREAMING)
+        .count()
+}
+
+#[test]
+fn a_power_loss_after_the_unlock_repeats_it_once() {
+    let (r, d, log) = ld_tuning(one_power_on(), true);
+    r.expect("init");
+    let at = (log.iter())
+        .position(|c| c[0] == crate::scsi::SCSI_SET_STREAMING)
+        .expect("SET STREAMING sent");
+    assert!(
+        log[at + 1..].iter().any(|c| is_unlock_read(c)),
+        "{log:02x?}"
+    );
+    assert_eq!(speed_requests(&log), 2);
+    assert_eq!(d.unlocked_by(), Some("LD"));
+}
+
+#[test]
+fn an_unlock_lost_to_a_power_loss_is_not_reported() {
+    let (r, d, _) = ld_tuning(one_power_on(), false);
+    r.expect("init");
+    assert_eq!(d.unlocked_by(), None);
+    assert_eq!(d.oem_vid(), None);
+}
+
+#[test]
+fn a_drive_that_keeps_losing_power_is_unlocked_twice_at_most() {
+    let tune =
+        |c: &[u8], _: &mut [u8]| (c[0] == crate::scsi::SCSI_SET_STREAMING).then(|| power_on(c[0]));
+    let (r, d, log) = ld_tuning(tune, true);
+    r.expect("init");
+    assert_eq!(speed_requests(&log), 2);
+    assert_eq!(d.unlocked_by(), None);
+}
+
+#[test]
+fn no_second_unlock_after_a_fault() {
+    let mut lost = one_power_on();
+    let mut faulted = false;
+    let tune = move |c: &[u8], d: &mut [u8]| {
+        if c[0] == crate::scsi::SCSI_SET_CD_SPEED && !faulted {
+            faulted = true;
+            return Some(fault());
+        }
+        lost(c, d)
+    };
+    let (r, d, log) = ld_tuning(tune, true);
+    r.expect("init");
+    let last = log.last().expect("commands sent");
+    assert_eq!(last[0], crate::scsi::SCSI_SET_CD_SPEED, "{last:02x?}");
+    assert_eq!(d.unlocked_by(), None);
+}
+
+/// A drive that reports a power-on after a speed command and keeps PER lost nothing.
+#[test]
+fn a_power_on_report_without_a_power_loss_keeps_the_unlock() {
+    let mut per = 0u8;
+    let tune = move |c: &[u8], d: &mut [u8]| {
+        match c[0] {
+            crate::scsi::SCSI_SET_STREAMING => return Some(power_on(c[0])),
+            SCSI_MODE_SELECT => per = d.get(10).map_or(0, |flags| flags & ERP_FLAG_PER),
+            SCSI_MODE_SENSE if c[2] & 0x3F == MODE_PAGE_ERROR_RECOVERY => {
+                d[1] = 18;
+                d[8] = MODE_PAGE_ERROR_RECOVERY;
+                d[9] = 0x0A;
+                d[10] = if c[2] & 0xC0 == 0x80 { 0 } else { per };
+            }
+            _ => {}
+        }
+        None
+    };
+    let (r, d, log) = ld_tuning(tune, true);
+    r.expect("init");
+    assert_eq!(speed_requests(&log), 2);
+    assert_eq!(d.unlocked_by(), Some("LD"));
+}

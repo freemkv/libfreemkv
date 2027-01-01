@@ -71,3 +71,17 @@ fn a_missing_sg_node_leaves_the_sr_node() {
     let resolved = SgIoTransport::resolve_to_sg_in(&sr, sys.path(), dev.path());
     assert_eq!(resolved, sr);
 }
+
+// A container may give the drive's sr node the name another drive has.
+#[test]
+fn a_renamed_sr_node_leads_to_its_own_sg_node() {
+    let (sys, dev) = drive_tree();
+    let sr = dev.path().join("sr0");
+    std::fs::remove_file(&sr).unwrap();
+    std::os::unix::fs::symlink("/dev/null", &sr).unwrap();
+    let own = "dev/char/1:3/device/scsi_generic/sg4";
+    std::fs::create_dir_all(sys.path().join(own)).unwrap();
+    std::fs::write(dev.path().join("sg4"), "").unwrap();
+    let resolved = SgIoTransport::resolve_to_sg_in(&sr, sys.path(), dev.path());
+    assert_eq!(resolved, dev.path().join("sg4"));
+}

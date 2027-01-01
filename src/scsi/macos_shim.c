@@ -1242,7 +1242,9 @@ __attribute__((visibility("hidden"))) int shim_selftest_unmounts(void) { return 
 
 // Runs the exclusive-access step on a drive another process holds; the attempts it made, or
 // SHIM_CANCELLED.
-__attribute__((visibility("hidden"))) int shim_selftest_obtain_busy(int quick, const volatile uint8_t *cancel) {
+__attribute__((visibility("hidden"))) int shim_selftest_obtain_busy(int quick, unsigned int budget_ms,
+        const volatile uint8_t *cancel) {
+    (void)budget_ms;
     kern_return_t kr = kIOReturnSuccess;
     g_selftest_obtain_attempts = 0;
     int rc = obtain_exclusive(&g_selftest_device, quick, cancel, &kr);
@@ -1262,4 +1264,25 @@ __attribute__((visibility("hidden"))) int shim_selftest_media_of_root(int held) 
     __atomic_store_n(&g_held_id, saved, __ATOMIC_RELEASE);
     IOObjectRelease(root);
     return rc;
+}
+
+// Whether a mount of `bsd_name` would be refused while another drive, whose disc had that name,
+// is held; -1 without DiskArbitration.
+__attribute__((visibility("hidden"))) int shim_selftest_mount_refused(const char *bsd_name) {
+    DASessionRef session = DASessionCreate(kCFAllocatorDefault);
+    DADiskRef disk = session ? DADiskCreateFromBSDName(kCFAllocatorDefault, session, bsd_name) : NULL;
+    int refused = -1;
+    if (disk) {
+        uint64_t saved = __atomic_load_n(&g_held_id, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&g_held_id, 1, __ATOMIC_RELEASE);
+        strlcpy(g_da_bsd, bsd_name, sizeof(g_da_bsd));
+        DADissenterRef d = da_mount_approval(disk, NULL);
+        refused = d != NULL;
+        if (d) CFRelease(d);
+        g_da_bsd[0] = 0;
+        __atomic_store_n(&g_held_id, saved, __ATOMIC_RELEASE);
+        CFRelease(disk);
+    }
+    if (session) CFRelease(session);
+    return refused;
 }

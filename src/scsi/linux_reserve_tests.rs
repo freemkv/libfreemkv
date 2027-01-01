@@ -32,3 +32,11 @@ fn open_succeeds_where_the_reserve_is_refused() {
     assert!(fd >= 0, "a reopen also survives a refused reserve");
     unsafe { libc::close(fd) };
 }
+
+#[test]
+fn the_dropped_range_covers_whole_pages() {
+    assert_eq!(page_range(2048, 2048, 4096), (0, 4096));
+    assert_eq!(page_range(6144, 6144, 4096), (4096, 8192));
+    assert_eq!(page_range(8192, 4096, 4096), (8192, 4096));
+    assert_eq!(page_range(2048, 2048, 65536), (0, 65536));
+}
