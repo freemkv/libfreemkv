@@ -186,9 +186,13 @@ impl Disc {
         }
 
         // Follow the disc's First-Play navigation like a player would, to find the
-        // nav-chosen feature title (issue #40). Read-only; any failure/non-convergence
-        // yields `None`, so this only re-ranks, never removes, a title.
-        let nav_target = crate::dvdnav::resolve_main_title(reader, udf_fs, Some(&vmg_bytes));
+        // nav-chosen feature title (issue #40); a failure yields `None`, so it only re-ranks.
+        // A title the BUP's table restored is missing from the IFO's.
+        let nav_target = dvd_info
+            .bup_vmg
+            .as_deref()
+            .and_then(|bup| crate::dvdnav::resolve_main_title(reader, udf_fs, Some(bup)))
+            .or_else(|| crate::dvdnav::resolve_main_title(reader, udf_fs, Some(&vmg_bytes)));
         let mut nav_feature: Option<u16> = None;
 
         let mut titles = Vec::new();
