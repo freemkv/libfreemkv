@@ -1436,3 +1436,31 @@ fn frames_that_inflate_for_nothing_share_the_budget() {
     assert!(inflated <= 192 << 20, "{inflated}");
     assert_eq!(s.errors(), 8);
 }
+
+#[test]
+fn a_zlib_stream_cut_before_its_end_is_refused() {
+    let z = zlib(&[7u8; 5000]);
+    for n in 1..=6 {
+        assert!(inflate_capped(&z[..z.len() - n], 1 << 20).is_err(), "{n}");
+    }
+    assert!(inflate_capped(&z, 1 << 20).is_ok());
+}
+
+// A group whose size is short ends inside its Block: what follows there is payload.
+#[test]
+fn a_damaged_group_with_a_wrong_size_is_an_error() {
+    let block = [0x81, 0, 0, 0, 0x42, 0x42, 0x84, 0, 0, 0, 0];
+    let mut group = el(ebml::BLOCK_GROUP, &el(ebml::BLOCK, &block));
+    assert_eq!(group[1], 0x8D);
+    group[1] = 0x86;
+    let mut cluster = cluster_of(&[&[0x81, 0, 0, 0x80, 0x11]]);
+    cluster.extend(group);
+    cluster.extend(el(ebml::SIMPLE_BLOCK, &[0x81, 0, 0, 0x80, 0x22]));
+    let mut s = open(mkv(&[entry(1, 2, ebml::CODEC_AC3, &[])], &cluster));
+    assert_eq!(s.read().unwrap().expect("a frame").data, [0x11]);
+    let e = s.read().unwrap_err();
+    assert_eq!(
+        crate::error::error_code(&e),
+        Some(crate::error::E_MKV_SOURCE_INVALID)
+    );
+}
