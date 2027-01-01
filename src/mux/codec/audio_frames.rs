@@ -98,6 +98,8 @@ pub(super) struct AudioFrames {
     header_due: bool,
     // After a gap no frame is locked yet, so the first one must chain like a resync lock.
     unlocked: bool,
+    // Packets stored with no frame header, before the first header.
+    raw_packets: u64,
     // With no clock since a gap, the latest PES timestamp among bytes skipped so far.
     gap_pts: Option<i64>,
     // Bytes of the runs placed by estimate since the clock was last pinned by a timestamp, and
@@ -128,6 +130,7 @@ impl AudioFrames {
             last_head: [0; 4],
             header_due: false,
             unlocked: false,
+            raw_packets: 0,
             gap_pts: None,
             unpinned: (0, 0),
             hold: false,
@@ -194,6 +197,7 @@ impl AudioFrames {
         // they are skipped and the first frame must chain.
         self.unlocked |= headless && !self.sync.unframed;
         if headless && self.sync.unframed {
+            self.raw_packets += 1;
             self.tally.record_kept();
             let pts_ns = facts.presentation_ns().unwrap_or(self.next_pts);
             self.next_pts = pts_ns;
@@ -205,6 +209,9 @@ impl AudioFrames {
                 discontinuity: facts.discontinuity,
                 ..Frame::default()
             }];
+        }
+        if !self.framed && self.raw_packets > 0 {
+            tracing::warn!(target: "mux", packets = self.raw_packets, "audio packets before the first frame header were stored as they came; they may not decode");
         }
         self.framed = true;
         // Audio PES packets are small. Refuse pathological accumulation before
