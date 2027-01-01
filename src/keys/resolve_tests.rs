@@ -98,5 +98,5 @@ fn a_clip_listed_out_of_order_is_in_scope() {
         hd_extents: Vec::new(),
         segments_hidden: false,
     };
-    assert!(scope_layout(&ev).0.is_some());
+    assert!(scope_layout(&ev).is_some());
 }

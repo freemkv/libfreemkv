@@ -174,6 +174,14 @@ impl KeyEvidence {
         &self.scope
     }
 
+    // The disc's forensic segments, in scope or not.
+    pub(crate) fn segment_ranges(&self) -> Vec<(u32, u32)> {
+        let layout = self.fmts.as_ref();
+        layout
+            .map(super::fmts::Layout::segment_ranges)
+            .unwrap_or_default()
+    }
+
     /// The medium's identity.
     pub fn media(&self) -> &MediaId {
         &self.media
@@ -348,6 +356,12 @@ pub(super) fn buffered_filesystem<S: SectorSource + ?Sized>(
 // `v`, `[start, end)` ranges, sorted; overlapping and touching ones joined.
 pub(crate) fn sorted_ranges(v: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
     joined_ranges(v, true)
+}
+
+// The sectors of `extents`, as [`sorted_ranges`] gives them.
+pub(crate) fn extent_ranges(extents: &[Extent]) -> Vec<(u32, u32)> {
+    let range = |e: &Extent| (e.start_lba, e.start_lba.saturating_add(e.sector_count));
+    sorted_ranges(extents.iter().map(range).collect())
 }
 
 // As [`sorted_ranges`]; ranges that only touch are joined when `touching`.

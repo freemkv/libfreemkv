@@ -2,13 +2,14 @@
 
 use super::Search;
 use super::verify::{
-    MIN_PASSES, Marks, Verdict, fits, opens_most, passed, raw_verdict, verify_key, verify_most,
+    MIN_PASSES, Marks, Verdict, blank_sealed, fits, opens_most, passed, raw_verdict, verify_key,
+    verify_most,
 };
 use crate::decrypt::DecryptKeys;
 use crate::disc::Extent;
 use crate::error::{Error, Result};
 use crate::halt::Halt;
-use crate::keys::evidence::fatal_read_of;
+use crate::keys::evidence::{fatal_read_of, survivable};
 use crate::sector::SectorSource;
 use crate::udf::{DirEntry, MAX_WALK_RANGES, UdfFs};
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,7 +46,7 @@ pub(crate) struct DiscKeys {
     groups: Vec<Group>,
     // Set when the disc's file list is incomplete: sectors no file owns may be a hidden VOB's.
     hidden: Option<Hidden>,
-    // Marked packs left scrambled since the last [`DiscKeys::take_unopened`].
+    // Marked packs no key opened, blanked since the last [`DiscKeys::take_unopened`].
     unopened: u64,
 }
 
@@ -172,7 +173,7 @@ impl DiscKeys {
                 // Holes count too: a crafted disc can list nothing else.
                 listed += extents.len();
                 if listed > MAX_WALK_RANGES {
-                    return Err(budget_error(fs));
+                    return Err(Error::unread(fs.metadata_start()));
                 }
                 group
                     .spans
@@ -210,11 +211,8 @@ impl DiscKeys {
             let sample = match sample {
                 Some(s) => s,
                 None => match sample_scrambled(reader, &group.spans, halt) {
-                    Ok(s) => s,
-                    Err(e) if fatal_read_of(reader, &e) || (!cut && packs.is_empty()) => {
-                        return Err(e);
-                    }
-                    Err(_) => Vec::new(),
+                    Err(e) if !cut && packs.is_empty() => return Err(e),
+                    read => survivable(read, reader)?.unwrap_or_default(),
                 },
             };
             let Some(title_key) = first_opening(&groups, group, |k| opens(k, &sample, &packs))
@@ -251,7 +249,7 @@ impl DiscKeys {
         }
     }
 
-    // Marked packs of hidden VOBs left scrambled since the last call.
+    // Marked packs no key opened, blanked since the last call.
     pub(crate) fn take_unopened(&mut self) -> u64 {
         std::mem::take(&mut self.unopened)
     }
@@ -366,9 +364,9 @@ impl DiscKeys {
                         self.key_from_run(i, at, run, fallback, scan)?;
                     }
                     if let DecryptKeys::Css { title_key } = &mut self.groups[i].keys {
-                        let sealed = super::descramble_checked(run, title_key, true)?;
+                        let sealed = super::descramble_checked(run, title_key)?;
                         if sealed > 0 {
-                            tracing::warn!(target: "freemkv::css", file = %self.groups[i].name, lba = at, packs = sealed, "css: the file's key does not open these packs; they stay scrambled and are counted as lost");
+                            tracing::warn!(target: "freemkv::css", file = %self.groups[i].name, lba = at, packs = sealed, "css: the file's key does not open these packs; they are blanked and counted as lost");
                             self.unopened += sealed;
                         }
                     }
@@ -384,14 +382,14 @@ impl DiscKeys {
         Ok(())
     }
 
-    // Group `i` has no key, and `run`, its sectors read at `at`, may hold marked packs: keyed from
-    // their own crib, else by a recovered key that verifies on them, else by a scan of the file.
-    // Else packs taken as scrambled are counted; only proven ciphertext with no key met is refused.
+    // Group `i` has no key, and `run`, read at `at`, may hold marked packs: keyed from their own
+    // crib, a recovered key that verifies on them, or a scan of the file. Else packs taken as
+    // scrambled are blanked and counted; only proven ciphertext with no key met is refused.
     fn key_from_run(
         &mut self,
         i: usize,
         at: u32,
-        run: &[u8],
+        run: &mut [u8],
         fallback: &DecryptKeys,
         scan: &mut KeyScan<'_>,
     ) -> Result<()> {
@@ -421,8 +419,7 @@ impl DiscKeys {
             // Taken as scrambled: counted when no key opens them.
             let sealed = marks.scrambled()
                 || group.suspect
-                || css_key(fallback).is_some()
-                || self.groups.iter().any(|g| css_key(&g.keys).is_some());
+                || held_keys(&self.groups, fallback).next().is_some();
             // Another pack of the file may still give its key: one after the first marked one
             // here, else one shortly before it.
             let first = run
@@ -439,7 +436,7 @@ impl DiscKeys {
             };
             if left > limit {
                 if sealed {
-                    self.unopened += marks.sealed();
+                    self.unopened += blank_sealed(run, true);
                 }
                 return Ok(());
             }
@@ -473,8 +470,9 @@ impl DiscKeys {
                 let seen = proven || met.is_some();
                 let sealed = sealed || seen;
                 if sealed {
-                    tracing::warn!(target: "freemkv::css", file = %group.name, lba = from, looked, "css: no key found opens these scrambled packs; they stay scrambled and are counted as lost");
-                    self.unopened += marks.sealed();
+                    let packs = blank_sealed(run, true);
+                    tracing::warn!(target: "freemkv::css", file = %group.name, lba = from, packs, looked, "css: no key found opens these scrambled packs; they are blanked and counted as lost");
+                    self.unopened += packs;
                 } else {
                     tracing::warn!(target: "freemkv::css", file = %group.name, lba = from, looked, "css: a pack is marked scrambled, but no key was found for it and nothing shows it is; passed as it is");
                 }
@@ -500,8 +498,8 @@ impl DiscKeys {
     }
 
     // `run`, read at `at`, belongs to no listed file of a disc with an incomplete file list. Its
-    // marked packs take a key only when no check speaks against it; else they stay as they are,
-    // still marked scrambled, and counted.
+    // marked packs take a key only when no check speaks against it; else they are blanked and
+    // counted, or on a disc with no sign of CSS stay as they are.
     fn decrypt_hidden(
         &mut self,
         at: u32,
@@ -542,10 +540,7 @@ impl DiscKeys {
         let cribbed = found.is_some();
         let mut key = carried.or(found.filter(|k| fits(k, run)));
         if key.is_none() && found.is_none() {
-            key = css_key(fallback)
-                .into_iter()
-                .chain(self.groups.iter().filter_map(|g| css_key(&g.keys)))
-                .find(verifies);
+            key = held_keys(&self.groups, fallback).find(verifies);
         }
         let (mut scanned, mut missed) = (false, false);
         if key.is_none() && found.is_none() && from < end {
@@ -580,9 +575,9 @@ impl DiscKeys {
         let opened = match key {
             Some(title_key) => {
                 // A pack that was plain under stray bits is put back; one the key does not open
-                // stays as read and is counted.
+                // is blanked and counted.
                 let mut last = title_key;
-                let left = super::descramble_checked(run, &mut last, true)?;
+                let left = super::descramble_checked(run, &mut last)?;
                 let mut starts = vec![(0, title_key)];
                 // A key changed inside the run holds for certain only on its last pack.
                 if last != title_key {
@@ -599,17 +594,17 @@ impl DiscKeys {
             }
         };
         let Some((starts, left)) = opened else {
-            if scanned {
-                tracing::warn!(target: "freemkv::css", lba = at, missed, "css: packs of a VOB missing from the file list yield no key; they stay scrambled");
-            }
             // Stray bits on a disc with no sign of CSS are no loss.
-            if marks.scrambled()
+            let lost = marks.scrambled()
                 || hidden.proven
-                || css_key(fallback).is_some()
-                || self.groups.iter().any(|g| css_key(&g.keys).is_some())
-            {
-                self.unopened += marks.sealed();
+                || held_keys(&self.groups, fallback).next().is_some();
+            let packs = if lost { blank_sealed(run, true) } else { 0 };
+            if scanned && lost {
+                tracing::warn!(target: "freemkv::css", lba = at, packs, missed, "css: packs of a VOB missing from the file list yield no key; they are blanked and counted as lost");
+            } else if scanned {
+                tracing::warn!(target: "freemkv::css", lba = at, missed, "css: packs of a VOB missing from the file list yield no key, and nothing shows they are scrambled; passed as they are");
             }
+            self.unopened += packs;
             return Ok(());
         };
         // Packs a key opened are proof of CSS.
@@ -650,7 +645,7 @@ fn add_crib_keys(run: &[u8], keys: &mut Vec<[u8; 5]>) {
 
 // Opens the marked packs of `run` that one of `keys` is proven on, and those between such packs
 // or beside one with no pack in between that the key fails on. Where each key begins and the
-// packs left as they were; `None` when no key is proven on any.
+// packs no key opens, blanked; `None` when no key is proven on any.
 fn open_packs(run: &mut [u8], keys: &[[u8; 5]]) -> Result<Option<(Starts, u64)>> {
     // One check passes by chance in about 1 pack in 10,000. A key is proven where its crib shows,
     // or by MIN_PASSES checks in a stretch it never fails.
@@ -718,7 +713,10 @@ fn open_packs(run: &mut [u8], keys: &[[u8; 5]]) -> Result<Option<(Starts, u64)>>
                     starts.push((i, title_key));
                 }
             }
-            None => left += 1,
+            None => {
+                s.fill(0);
+                left += 1;
+            }
         }
     }
     Ok(Some((starts, left)))
@@ -788,21 +786,18 @@ fn key_group(
     let obvious = group.relative.and_then(|r| css_key(&groups[r].keys));
     let mut sample = None;
     if let Some(key) = obvious {
-        match sample_scrambled(reader, &group.spans, halt) {
-            Ok(s) if verify_key(&key, s.chunks(2048)) == Verdict::Pass => {
-                tracing::info!(
-                    target: "freemkv::css",
-                    file = %group.name,
-                    from = %groups[group.relative.unwrap_or_default()].name,
-                    "css: keyed with its title set's key, verified on its own sectors"
-                );
-                return Ok(Keyed::Key(key));
-            }
-            Ok(s) => sample = Some(s),
-            Err(Error::Halted) => return Err(Error::Halted),
-            Err(e) if fatal_read_of(reader, &e) => return Err(e),
-            // An unreadable sample proves no key: the crack below decides.
-            Err(_) => {}
+        // An unreadable sample proves no key: the crack below decides.
+        let read = sample_scrambled(reader, &group.spans, halt);
+        sample = survivable(read, reader)?;
+        let verifies = |s: &Vec<u8>| verify_key(&key, s.chunks(2048)) == Verdict::Pass;
+        if sample.as_ref().is_some_and(verifies) {
+            tracing::info!(
+                target: "freemkv::css",
+                file = %group.name,
+                from = %groups[group.relative.unwrap_or_default()].name,
+                "css: keyed with its title set's key, verified on its own sectors"
+            );
+            return Ok(Keyed::Key(key));
         }
     }
     // Not divided by `FRUITLESS_COST`: a group given less than `MAX_TRIES` counts as cut short. So
@@ -845,12 +840,10 @@ fn key_group(
     let sample = match sample {
         Some(s) => Some(s),
         None => match sample_scrambled(reader, &group.spans, halt) {
-            Ok(s) => Some(s),
-            Err(e) if fatal_read_of(reader, &e) => return Err(e),
             // Nothing to judge another file's key on.
             Err(e) if !cut && scan.packs.is_empty() => return Err(e),
-            // The packs the crack scan kept judge it.
-            Err(_) => None,
+            // When it cannot be read, the packs the crack scan kept judge it.
+            read => survivable(read, reader)?,
         },
     };
     let judged = sample.as_deref().unwrap_or_default();
@@ -878,6 +871,12 @@ fn css_key(keys: &DecryptKeys) -> Option<[u8; 5]> {
         DecryptKeys::Css { title_key } => Some(*title_key),
         _ => None,
     }
+}
+
+// Every key the disc has given so far: `fallback`, then each group's.
+fn held_keys(groups: &[Group], fallback: &DecryptKeys) -> impl Iterator<Item = [u8; 5]> {
+    let own = groups.iter().filter_map(|g| css_key(&g.keys));
+    css_key(fallback).into_iter().chain(own)
 }
 
 // Keys to test on `group`'s packs: its relative's, then every other group's nearest VTS
@@ -976,15 +975,6 @@ fn sample_scrambled(
     match first_err {
         Some(e) if !read => Err(e),
         _ => Ok(out),
-    }
-}
-
-// The UDF walk limit's refusal, as a metadata read failure.
-fn budget_error(fs: &UdfFs) -> Error {
-    Error::DiscRead {
-        sector: u64::from(fs.metadata_start()),
-        status: None,
-        sense: None,
     }
 }
 

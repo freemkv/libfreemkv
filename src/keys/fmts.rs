@@ -1,7 +1,7 @@
 //! FMTS (AACS 2.1) forensic keys up front (KU §5). No public spec: the `IndividualSegment.tbl`
 //! / `.fmts` model and the index-1 anchor contract are evidence (KS-25, KS-26).
 
-use super::evidence::holds_ciphertext;
+use super::evidence::{holds_ciphertext, sorted_ranges};
 use crate::aacs::content::ALIGNED_UNIT_LEN;
 use crate::aacs::segment::{Segment, clip_byte_to_lba, parse_individual_segments};
 use crate::consts::SECTOR_BYTES_U64;
@@ -33,6 +33,13 @@ pub(crate) struct Layout {
     pub(crate) unresolved: bool,
     /// A blank sector hides some of the table's records.
     pub(crate) holed: bool,
+}
+
+impl Layout {
+    // The segments' sectors, sorted and merged: no unit there is a unit-key sample.
+    pub(crate) fn segment_ranges(&self) -> Vec<(u32, u32)> {
+        sorted_ranges(self.ranges.iter().map(|&(s, e, _)| (s, e)).collect())
+    }
 }
 
 // Bytes per source packet (the SPN unit).

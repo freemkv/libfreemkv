@@ -83,21 +83,14 @@ pub(crate) fn try_pk_against_tables(
     cvalues: &[u8],
     mk_dv: &[u8; 16],
 ) -> Option<[u8; 16]> {
-    let num_uvs = sd_slots(uvs);
-
+    let uvs = &uvs.as_chunks::<5>().0[..sd_slots(uvs)];
     for pk in processing_keys {
         // `pk` is loop-invariant across every (uv, cvalue) candidate below (up to ~46k on a
         // UHD MKB): build its AES-128 schedule once and reuse it via
         // `validate_processing_key_with_cipher`, byte-identical to `validate_processing_key`.
         let cipher = new_cipher_for(pk);
-        for i in 0..num_uvs {
-            if (i + 1) * 16 > cvalues.len() {
-                continue;
-            }
-            let record_start = i * 5;
-            let uv = &uvs[record_start + 1..record_start + 5];
-            let cv = &cvalues[i * 16..(i + 1) * 16];
-            if let Some(mk) = validate_processing_key_with_cipher(&cipher, cv, uv, mk_dv) {
+        for (entry, cv) in uvs.iter().zip(cvalues.as_chunks::<16>().0) {
+            if let Some(mk) = validate_processing_key_with_cipher(&cipher, cv, &entry[1..], mk_dv) {
                 return Some(mk);
             }
         }
@@ -114,26 +107,17 @@ fn validate_processing_key_with_cipher(
     uv: &[u8],
     mk_dv: &[u8; 16],
 ) -> Option<[u8; 16]> {
-    if cvalue.len() < 16 || uv.len() < 4 {
-        return None;
-    }
+    let (cvalue, uv) = (cvalue.first_chunk::<16>()?, uv.first_chunk::<4>()?);
+    // mk = AES-128D(pk, cvalue) XOR uv, then dec_vd = AES-128D(mk, mk_dv): verify magic.
+    let mk = decrypt_xor_uv(cipher, cvalue, u32::from_be_bytes(*uv));
+    (aes_ecb_decrypt(&mk, mk_dv)[..8] == VERIFY_MAGIC).then_some(mk)
+}
 
-    // Step 1: mk = AES-128D(pk, cvalue), via the shared schedule.
-    let mut cv = [0u8; 16];
-    cv.copy_from_slice(&cvalue[..16]);
-    let mut mk = aes_ecb_decrypt_with_cipher(cipher, &cv);
-
-    // Step 2: XOR uv into the last 4 bytes of mk (mk[12..16]).
-    for a in 0..4 {
-        mk[12 + a] ^= uv[a];
-    }
-
-    // Step 3 + 4: dec_vd = AES-128D(mk, mk_dv); verify magic.
-    let dec_vd = aes_ecb_decrypt(&mk, mk_dv);
-    if dec_vd[..8] == VERIFY_MAGIC {
-        return Some(mk);
-    }
-    None
+/// `AES-128D(key, block)` with `uv` XORed into its last 4 bytes, `[C]` §3.2.4. Shared with
+/// [`super::variant`].
+pub(super) fn decrypt_xor_uv(key: &aes::Aes128, block: &[u8; 16], uv: u32) -> [u8; 16] {
+    let out = aes_ecb_decrypt_with_cipher(key, block);
+    (u128::from_be_bytes(out) ^ u128::from(uv)).to_be_bytes()
 }
 
 // Validate a processing key against a cvalue/UV pair; returns the Media Key
@@ -149,11 +133,60 @@ pub(crate) fn validate_processing_key(
 }
 
 /// Slots of an Explicit Subset-Difference record body: 5-byte entries up to the first one with a
-/// revoked marker (`0xC0`), which ends the table. Shared with [`super::variant`].
-pub(super) fn sd_slots(uvs: &[u8]) -> usize {
-    uvs.chunks(5)
-        .take_while(|c| c.len() == 5 && (c[0] & 0xC0) == 0)
-        .count()
+/// revoked marker (`0xC0`), which ends the table.
+fn sd_slots(uvs: &[u8]) -> usize {
+    sd_entries(uvs).count()
+}
+
+fn sd_entries(uvs: &[u8]) -> impl Iterator<Item = &[u8; 5]> {
+    let entries = uvs.as_chunks::<5>().0.iter();
+    entries.take_while(|c| (c[0] & 0xC0) == 0)
+}
+
+/// A slot of that table a device key can apply to. Shared with [`super::variant`].
+#[derive(Clone, Copy)]
+pub(super) struct Slot {
+    pub(super) index: usize,
+    u_mask_shift: u8,
+    pub(super) uv: u32,
+}
+
+impl Slot {
+    // The shift is a disc-controlled byte: 32..=63 pass the revoked test but would panic or wrap
+    // on `<<`, so such a slot is skipped, as one with no uv is.
+    fn parse(index: usize, entry: &[u8; 5]) -> Option<Self> {
+        let [u_mask_shift, uv @ ..] = *entry;
+        let uv = u32::from_be_bytes(uv);
+        (u_mask_shift < 32 && uv != 0).then_some(Slot {
+            index,
+            u_mask_shift,
+            uv,
+        })
+    }
+
+    /// The Processing Key `dk` gives at this slot; `None` when the subset-difference does not
+    /// apply to the device, or `dk` is not the key for it.
+    pub(super) fn processing_key(self, dk: &DeviceKey) -> Option<[u8; 16]> {
+        // The two u-masks must agree, and so the shifts: `dk`'s, which nothing checked, is then
+        // below 32 too. u-mask = count of low-order 0 bits ([C] §3.2.5.1.5); v-mask [C] §3.2.3.
+        if dk.u_mask_shift != self.u_mask_shift {
+            return None;
+        }
+        let (uv, device) = (self.uv, device_number(dk));
+        let u_mask = 0xFFFF_FFFFu32 << self.u_mask_shift;
+        let v_mask = calc_v_mask(uv);
+        // Subset-difference applies iff (d&mu)==(uv&mu) && (d&mv)!=(uv&mv). [C] §3.2.4.
+        let applies = (device & u_mask) == (uv & u_mask) && (device & v_mask) != (uv & v_mask);
+        let dev_key_v_mask = calc_v_mask(dk.uv);
+        (applies && (uv & dev_key_v_mask) == (dk.uv & dev_key_v_mask))
+            .then(|| calc_pk_from_dk(&dk.key, uv, v_mask, dev_key_v_mask))
+    }
+}
+
+/// The usable slots of a subset-difference body, in table order.
+pub(super) fn slots(uvs: &[u8]) -> impl Iterator<Item = Slot> {
+    let entries = sd_entries(uvs).enumerate();
+    entries.filter_map(|(i, entry)| Slot::parse(i, entry))
 }
 
 /// Compute v_mask from a UV value. `[C]` §3.2.3. Shared with [`super::variant`].
@@ -245,66 +278,15 @@ pub(super) fn device_number(dk: &DeviceKey) -> u32 {
 
 // The subset-difference DK walk over already-located tables.
 fn dk_walk(t: &MkbTables<'_>, device_keys: &[DeviceKey]) -> Option<([u8; 16], [u8; 16])> {
-    let (mk_dv, uvs, cvalues) = (&t.mk_dv, t.uvs, t.cvalues);
-
-    // Count UV entries
-    let num_uvs = sd_slots(uvs);
-
-    for dk in device_keys {
-        let device_number = device_number(dk);
-
-        // Find applying subset-difference for this device
-        for uvs_idx in 0..num_uvs {
-            let p_uv = &uvs[1 + 5 * uvs_idx..];
-            let u_mask_shift = uvs[5 * uvs_idx]; // byte before the UV value
-
-            // `sd_slots` stops at a revoked marker, so its bits are clear here.
-            // But shifts 32..=63 panic/wrap on `<<` and
-            // the byte is disc-controlled, so skip an out-of-range slot rather than shift.
-            if u_mask_shift >= 32 {
-                continue;
-            }
-
-            let uv = u32::from_be_bytes([p_uv[0], p_uv[1], p_uv[2], p_uv[3]]);
-            if uv == 0 {
-                continue;
-            }
-
-            // u-mask = shift count of low-order 0 bits ([C] §3.2.5.1.5); v-mask [C] §3.2.3.
-            let u_mask: u32 = 0xFFFF_FFFF << u_mask_shift;
-            let v_mask = calc_v_mask(uv);
-
-            // Subset-difference applies iff (d&mu)==(uv&mu) && (d&mv)!=(uv&mv). [C] §3.2.4.
-            if ((device_number & u_mask) == (uv & u_mask))
-                && ((device_number & v_mask) != (uv & v_mask))
-            {
-                // Found matching subset-difference — find the right device key.
-                // dk.u_mask_shift is a u8 from keydb with no range check;
-                // guard the shift the same way as the MKB byte above.
-                if dk.u_mask_shift >= 32 {
-                    continue;
-                }
-                let dev_key_v_mask = calc_v_mask(dk.uv);
-                let dev_key_u_mask: u32 = 0xFFFF_FFFF << dk.u_mask_shift;
-
-                if u_mask == dev_key_u_mask && (uv & dev_key_v_mask) == (dk.uv & dev_key_v_mask) {
-                    // Derive processing key via tree traversal
-                    let pk = calc_pk_from_dk(&dk.key, uv, v_mask, dev_key_v_mask);
-
-                    // Validate and derive media key
-                    if uvs_idx < cvalues.len() / 16 {
-                        let cv = &cvalues[uvs_idx * 16..(uvs_idx + 1) * 16];
-                        if let Some(mk) =
-                            validate_processing_key(&pk, cv, &uvs[1 + uvs_idx * 5..], mk_dv)
-                        {
-                            return Some((mk, pk));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
+    let cvalues = t.cvalues.as_chunks::<16>().0;
+    device_keys.iter().find_map(|dk| {
+        slots(t.uvs).find_map(|slot| {
+            let pk = slot.processing_key(dk)?;
+            let cv = cvalues.get(slot.index)?;
+            let mk = validate_processing_key(&pk, cv, &slot.uv.to_be_bytes(), &t.mk_dv)?;
+            Some((mk, pk))
+        })
+    })
 }
 
 /// Recover the subset-difference position (`node`, `uv`, `u_mask_shift`) of an
@@ -317,9 +299,9 @@ fn dk_walk(t: &MkbTables<'_>, device_keys: &[DeviceKey]) -> Option<([u8; 16], [u
 /// `None` if the key does not apply to this MKB, or no 16-bit `node` passes its gate.
 pub fn recover_dk_position(mkb: &[u8], key: &[u8; 16]) -> Option<DeviceKey> {
     let t = MkbTables::parse(mkb)?;
-    let (mk_dv, uvs, cvalues) = (t.mk_dv, t.uvs, t.cvalues);
-    let num_uvs = sd_slots(uvs);
-    let n_cv = cvalues.len() / 16;
+    let mk_dv = t.mk_dv;
+    let uvs = &t.uvs.as_chunks::<5>().0[..sd_slots(t.uvs)];
+    let cvalues = t.cvalues.as_chunks::<16>().0;
 
     // Hoisted once: the zero-descent Processing Key (device sits exactly at a record)
     // is `AES-G3(key, 1)`, independent of the record, so every slot's zero-descent
@@ -327,18 +309,11 @@ pub fn recover_dk_position(mkb: &[u8], key: &[u8; 16]) -> Option<DeviceKey> {
     let pk_zero_descent = aesg3(key, 1);
 
     let slot = |i: usize| -> Option<(u32, u8)> {
-        let u_mask_shift = uvs[5 * i];
-        if u_mask_shift >= 32 {
-            return None;
-        }
-        let p_uv = &uvs[1 + 5 * i..];
-        let uv_r = u32::from_be_bytes([p_uv[0], p_uv[1], p_uv[2], p_uv[3]]);
-        if uv_r == 0 {
-            return None;
-        }
+        let s = Slot::parse(i, &uvs[i])?;
+        let (uv_r, u_mask_shift) = (s.uv, s.u_mask_shift);
         let v_mask = calc_v_mask(uv_r);
-        let cv = &cvalues[i * 16..(i + 1) * 16];
-        let uv_bytes = &uvs[1 + i * 5..];
+        let cv = &cvalues[i];
+        let uv_bytes = &uvs[i][1..];
 
         // Zero descent (device sits at this slot's node): cheapest, most common.
         if validate_processing_key(&pk_zero_descent, cv, uv_bytes, &mk_dv).is_some() {
@@ -363,7 +338,7 @@ pub fn recover_dk_position(mkb: &[u8], key: &[u8; 16]) -> Option<DeviceKey> {
     // Slots are independent, so a UHD MKB's ~181k (~26 s serial) are shared out. A valid MKB
     // has one matching subset-difference, so which thread finds it is moot.
     const TASK: usize = 128;
-    let n = num_uvs.min(n_cv);
+    let n = uvs.len().min(cvalues.len());
     let next = AtomicUsize::new(0);
     let search = || {
         loop {
@@ -471,11 +446,7 @@ pub mod probe {
 /// (`Kvu = AES-G(Km, IDv)`; AES-G uses AES-128D):
 /// VUK = AES-128-ECB-DECRYPT(media_key, volume_id) XOR volume_id
 pub fn derive_vuk(media_key: &[u8; 16], volume_id: &[u8; 16]) -> [u8; 16] {
-    let mut vuk = aes_ecb_decrypt(media_key, volume_id);
-    for i in 0..16 {
-        vuk[i] ^= volume_id[i];
-    }
-    vuk
+    aes_g(media_key, volume_id)
 }
 
 /// Decrypt an encrypted unit key using the VUK (AES-128-ECB). `[PR]` §3.5
@@ -558,17 +529,13 @@ pub fn resolve_candidate(
     vid: Option<Vid>,
     version: AacsVersion,
 ) -> Option<ResolvedChain> {
-    // Boil a VUK → all unit keys, each paired with its declared CPS-unit number, through
-    // the shared `derive_unit_keys` (the one place a VUK unwraps the unit keys).
-    let boil = |vuk: Vuk| -> Option<Vec<(u32, [u8; 16])>> {
-        // BD/UHD Unit_Key_RO.inf or HD DVD VTKF000.AACS — dispatched by magic.
-        let ukf = parse_title_keys(unit_key_ro, version)?;
-        if ukf.encrypted_keys.is_empty() {
-            return None;
-        }
-        Some(derive_unit_keys(&ukf, &vuk.0))
+    let mut chain = ResolvedChain {
+        unit_keys: Vec::new(),
+        vuk: None,
+        mk: None,
+        pk: None,
+        dk: None,
     };
-
     match candidate {
         KeyCandidate::Uk(uk) => {
             // `uk.idx` is positional; surface the declared CPS-unit number like the other arms,
@@ -576,54 +543,33 @@ pub fn resolve_candidate(
             let declared = parse_title_keys(unit_key_ro, version)
                 .and_then(|f| f.encrypted_keys.get(uk.idx as usize).map(|k| k.0))
                 .unwrap_or(uk.idx);
-            Some(ResolvedChain {
-                unit_keys: vec![(declared, uk.key)],
-                vuk: None,
-                mk: None,
-                pk: None,
-                dk: None,
-            })
+            chain.unit_keys.push((declared, uk.key));
+            return Some(chain);
         }
-        KeyCandidate::Vuk(v) => Some(ResolvedChain {
-            unit_keys: boil(*v)?,
-            vuk: Some(*v),
-            mk: None,
-            pk: None,
-            dk: None,
-        }),
-        KeyCandidate::Mk(mk) => {
-            let vuk = Vuk(derive_vuk(&mk.0, &vid?.0));
-            Some(ResolvedChain {
-                unit_keys: boil(vuk)?,
-                vuk: Some(vuk),
-                mk: Some(*mk),
-                pk: None,
-                dk: None,
-            })
-        }
+        KeyCandidate::Vuk(vuk) => chain.vuk = Some(*vuk),
+        KeyCandidate::Mk(mk) => chain.mk = Some(*mk),
         KeyCandidate::Pk(pk) => {
-            let km = derive_media_key_from_pk(mkb, std::slice::from_ref(&pk.0))?;
-            let vuk = Vuk(derive_vuk(&km, &vid?.0));
-            Some(ResolvedChain {
-                unit_keys: boil(vuk)?,
-                vuk: Some(vuk),
-                mk: Some(MediaKey(km)),
-                pk: Some(*pk),
-                dk: None,
-            })
+            let mk = derive_media_key_from_pk(mkb, std::slice::from_ref(&pk.0))?;
+            chain.mk = Some(MediaKey(mk));
+            chain.pk = Some(*pk);
         }
         KeyCandidate::Dk(dk) => {
-            let (km, pk) = derive_media_key_and_pk_from_dk(mkb, std::slice::from_ref(dk))?;
-            let vuk = Vuk(derive_vuk(&km, &vid?.0));
-            Some(ResolvedChain {
-                unit_keys: boil(vuk)?,
-                vuk: Some(vuk),
-                mk: Some(MediaKey(km)),
-                pk: Some(ProcessingKey(pk)),
-                dk: Some(dk.clone()),
-            })
+            let (mk, pk) = derive_media_key_and_pk_from_dk(mkb, std::slice::from_ref(dk))?;
+            chain.mk = Some(MediaKey(mk));
+            chain.pk = Some(ProcessingKey(pk));
+            chain.dk = Some(dk.clone());
         }
     }
+    if let Some(mk) = chain.mk {
+        chain.vuk = Some(Vuk(derive_vuk(&mk.0, &vid?.0)));
+    }
+    // BD/UHD Unit_Key_RO.inf or HD DVD VTKF000.AACS — dispatched by magic.
+    let ukf = parse_title_keys(unit_key_ro, version)?;
+    if ukf.encrypted_keys.is_empty() {
+        return None;
+    }
+    chain.unit_keys = derive_unit_keys(&ukf, &chain.vuk?.0);
+    Some(chain)
 }
 
 #[cfg(test)]

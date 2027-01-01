@@ -314,7 +314,7 @@ fn hidden_vobs() -> DiscKeys {
 }
 
 #[test]
-fn packs_of_a_vob_the_list_hides_are_keyed_or_left() {
+fn packs_of_a_vob_the_list_hides_are_keyed_or_blanked() {
     use super::tests::{B, C, sector};
     let at = PART_START + 50_000;
 
@@ -325,14 +325,13 @@ fn packs_of_a_vob_the_list_hides_are_keyed_or_left() {
     assert!(buf == plain, "a pack that cracks is descrambled");
 
     let mut css = hidden_vobs();
-    let (wire, _) = sector(&C, false);
-    let mut buf = wire.clone();
+    let (mut buf, _) = sector(&C, false);
     let mut other = DecryptKeys::Css {
         title_key: super::tests::A,
     };
     let (r, events) = crate::testlog::capture(|| css.decrypt(at, &mut buf, &mut other));
     r.unwrap();
-    assert!(buf == wire, "no key may garble it");
+    assert!(buf == [0; 2048], "no key may garble it");
     assert_eq!(css.take_unopened(), 1);
     let warns = events
         .iter()
@@ -423,7 +422,7 @@ fn packs_of_a_hidden_vob_before_proven_ciphertext_are_counted() {
             })
         })
         .unwrap();
-        assert!(buf == wire);
+        assert!(buf == [0; 2048]);
         assert_eq!(css.take_unopened(), 1, "{at}");
     }
     assert_eq!(scans, 1);
@@ -438,11 +437,10 @@ fn a_hidden_key_does_not_open_an_earlier_gap() {
     let (mut first, _) = sector(&B, true);
     css.decrypt(PART_START + 50_000, &mut first, &mut other)
         .unwrap();
-    let (wire, _) = sector(&C, false);
-    let mut buf = wire.clone();
+    let (mut buf, _) = sector(&C, false);
     css.decrypt(PART_START + 10_012, &mut buf, &mut other)
         .unwrap();
-    assert!(buf == wire, "a key of another gap may not garble it");
+    assert!(buf == [0; 2048], "a key of another gap may not garble it");
     assert_eq!(css.take_unopened(), 1);
 }
 
@@ -482,14 +480,18 @@ fn a_key_a_scan_finds_further_on_is_kept() {
     let mut css = hidden_vobs();
     let mut scans = 0;
     let mut read = |lba: u32, key: [u8; 5], seed: u32| {
-        let (wire, plain) = crate::css::checkable_sectors(&key, 8, seed);
-        let mut buf = wire.clone();
+        let (mut buf, plain) = crate::css::checkable_sectors(&key, 8, seed);
         css.decrypt_scanning(lba, &mut buf, &mut DecryptKeys::None, &mut |_| {
             scans += 1;
             if scans == 1 { met(B, 150) } else { met(C, 8) }
         })
         .unwrap();
-        (buf == wire, buf == plain, css.take_unopened(), scans)
+        (
+            buf == [0; 8 * 2048],
+            buf == plain,
+            css.take_unopened(),
+            scans,
+        )
     };
     assert_eq!(read(at, A, 1), (true, false, 8, 1));
     assert_eq!(read(at + 100, B, 2), (false, true, 0, 1));
@@ -554,23 +556,25 @@ fn a_run_over_two_hidden_vobs_opens_each_with_its_own_key() {
         sector(&B, true),
         checkable(B, 4, 3),
     ];
-    let wire: Vec<u8> = parts.iter().flat_map(|p| p.0.clone()).collect();
+    let mut buf: Vec<u8> = parts.iter().flat_map(|p| p.0.clone()).collect();
     let plain: Vec<u8> = parts.iter().flat_map(|p| p.1.clone()).collect();
-    let mut buf = wire.clone();
     css.decrypt(at + 1, &mut buf, none).unwrap();
     // Pack 7 is at the border: nothing says which key it is under.
     let border = 7 * 2048..8 * 2048;
     assert!(buf[..border.start] == plain[..border.start]);
-    assert!(buf[border.clone()] == wire[border.clone()]);
+    assert!(buf[border.clone()] == [0; 2048]);
     assert!(buf[border.end..] == plain[border.end..]);
     assert_eq!(css.take_unopened(), 1);
 
     let (a, b) = (checkable(A, 4, 1), sector(&B, true));
-    let mut buf = [a.0.clone(), b.0].concat();
+    let mut buf = [a.0, b.0].concat();
     let mut css = hidden_vobs();
     css.decrypt(at, &mut buf, none).unwrap();
-    assert!(buf[..a.0.len()] == a.0, "no proof of a key for these");
-    assert!(buf[a.0.len()..] == b.1);
+    assert!(
+        buf[..4 * 2048] == [0; 4 * 2048],
+        "no proof of a key for these"
+    );
+    assert!(buf[4 * 2048..] == b.1);
     assert_eq!(css.take_unopened(), 4);
 }
 
@@ -636,10 +640,9 @@ fn a_key_passing_one_check_opens_nothing() {
     let mut one = sector(&B, false).1;
     one[0x200..0x204].copy_from_slice(&[0, 0, 1, 1]);
     crate::css::lfsr::scramble_sector(&B, &mut one);
-    let wire = [checkable(A, 4, 1).0, one, checkable(A, 4, 2).0].concat();
-    let mut buf = wire.clone();
+    let mut buf = [checkable(A, 4, 1).0, one, checkable(A, 4, 2).0].concat();
     css.decrypt(at + 1, &mut buf, none).unwrap();
-    assert!(buf == wire);
+    assert!(buf == [0; 9 * 2048]);
     assert_eq!(css.take_unopened(), 9);
 }
 
@@ -665,10 +668,10 @@ fn a_run_with_a_crib_of_each_hidden_vob_opens_both() {
     // before it.
     let bad = checkable(C, 2, 9).0[2048..].to_vec();
     let (a, b, last) = (sector(&A, true), sector(&B, true), sector(&B, false));
-    let mut buf = [bad.clone(), a.0, b.0, last.0].concat();
+    let mut buf = [bad, a.0, b.0, last.0].concat();
     let mut css = hidden_vobs();
     css.decrypt(at, &mut buf, none).unwrap();
-    assert!(buf == [bad, a.1, b.1, last.1].concat());
+    assert!(buf == [vec![0; 2048], a.1, b.1, last.1].concat());
     assert_eq!(css.take_unopened(), 1);
 }
 
@@ -683,12 +686,12 @@ fn a_key_is_not_carried_past_a_pack_it_fails() {
     // An audio pack: one check, which A fails and which alone does not prove B.
     let audio = checkable(B, 2, 3).0[2048..].to_vec();
     let rest = [audio, sector(&B, false).0].concat();
-    let mut buf = [a.0, rest.clone()].concat();
+    let mut buf = [a.0, rest].concat();
     css.decrypt_scanning(at + 1, &mut buf, &mut DecryptKeys::None, &mut |_| {
         met(B, 5_000)
     })
     .unwrap();
-    assert!(buf == [a.1, rest].concat());
+    assert!(buf == [a.1, vec![0; 2 * 2048]].concat());
     assert_eq!(css.take_unopened(), 2);
 }
 
@@ -776,8 +779,7 @@ fn a_cribbed_key_proves_css_for_hidden_packs() {
     css.decrypt(PART_START + 50_000, &mut first, &mut DecryptKeys::None)
         .unwrap();
     assert!(first == plain);
-    let (wire, _) = sector(&C, false);
-    let mut buf = wire.clone();
+    let (mut buf, _) = sector(&C, false);
     css.decrypt_scanning(
         PART_START + 10_012,
         &mut buf,
@@ -785,6 +787,6 @@ fn a_cribbed_key_proves_css_for_hidden_packs() {
         &mut |_| found(None),
     )
     .unwrap();
-    assert!(buf == wire, "no key may garble it");
+    assert!(buf == [0; 2048], "no key may garble it");
     assert_eq!(css.take_unopened(), 1);
 }
