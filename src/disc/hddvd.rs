@@ -9,7 +9,7 @@
 use super::*;
 use crate::consts::pes_stream_id::PRIVATE_STREAM_1;
 use crate::keys::evidence::fatal_read_of;
-use crate::mux::ps::{PsDemuxer, dvd_audio_pid, hddvd_extended_pid};
+use crate::mux::ps::{EXTENDED_STREAM_ID, PsDemuxer, dvd_audio_pid, hddvd_extended_pid};
 use crate::sector::SectorSource;
 use crate::udf;
 use std::collections::BTreeMap;
@@ -397,8 +397,7 @@ fn probe_evo_streams(
 // The private_stream_1 sub-ids of HD DVD's DD+ tracks.
 const DD_PLUS_SUB_IDS: std::ops::RangeInclusive<u8> = 0xC0..=0xC7;
 
-// The extended stream id, and its VC-1 main and sub video extensions.
-const EXTENDED_STREAM_ID: u8 = 0xFD;
+// The VC-1 main and sub video extensions of the extended stream id.
 const VC1_STREAM_ID_EXT: u8 = 0x55;
 const VC1_SUB_VIDEO_EXT: u8 = 0x56;
 
