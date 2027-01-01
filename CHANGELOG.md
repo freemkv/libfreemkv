@@ -773,6 +773,20 @@
 - Crafted images with many titles no longer slow down the forced-subtitle check.
 - A whole-disc copy no longer stops for good at an encrypted block that a file's layout splits in two places; the block is blanked, counted and reported.
 - An HD DVD whose key folder or main film's file record cannot be read is no longer taken for an unencrypted disc.
+- Pictures dropped because their timestamp is damaged, and the pictures that depend on them, are now counted as lost, for every file output and also in titles of several clips. Normal trims at clip marks are not.
+- mkv:// input: blocks of a later Cluster whose time is missing are left out and counted instead of getting the previous Cluster's time; a block ahead of its Cluster's time gets the right one.
+- mkv:// input: a skipped element of unknown ID is now logged.
+- mkv:// input with VC-1 video: frames read before a read error are now delivered before the error.
+- mkv:// output: a sound or video track whose every frame was left out is named and listed in `undelivered_streams`.
+- mkv:// output: a TrueHD unit that cannot be decoded alone is no longer marked as an entry point when a remux stores it with a duration.
+- m2ts:// output: a damaged first keyframe no longer lets the undecodable pictures behind it into the file; they are counted.
+- m2ts:// input: a loose file cut on a packet boundary inside a packet of stated length is reported as cut, and the half picture is left out.
+- mpg:// and m2ts:// output: the number of video frames left out before the first keyframe is logged.
+- mpg:// input: damaged packs in the first 4 MiB are no longer counted twice.
+- mp4:// input: 3.0 and 3.1 sound is no longer named 2.1 and 4.0.
+- DVD LPCM: a damaged first packet no longer turns the whole track into noise.
+- Blu-ray: a clip with no data, or with empty marks, no longer stops the title's other clips from being trimmed to their marks and placed exactly; such a title used to be written untrimmed.
+- Crafted DTS and AAC/MPEG audio can no longer cause very large memory use or very slow parsing.
 
 ## [1.8.15] — 2026-12-30
 
