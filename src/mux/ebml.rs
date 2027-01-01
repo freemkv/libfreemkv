@@ -61,7 +61,8 @@ pub fn write_size(w: &mut impl Write, size: u64) -> io::Result<()> {
 }
 
 /// Write an EBML "unknown size" marker (all 1s in VINT, 8 bytes).
-/// Used for the Segment element when total size isn't known upfront.
+/// Used for the Segment and for each Cluster until its size is known; both are then patched
+/// in place with an 8-byte size, so the width must stay 8.
 pub fn write_unknown_size(w: &mut impl Write) -> io::Result<()> {
     w.write_all(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])
 }
