@@ -345,6 +345,7 @@ fn aacs_disc() -> Disc {
     d.aacs = Some(crate::disc::AacsState {
         version: 1,
         bus_encryption: false,
+        bus_encryption_flag: Some(false),
         mkb_version: None,
         disc_hash: String::new(),
         volume_id: [0u8; 16],

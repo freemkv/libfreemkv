@@ -327,6 +327,7 @@ pub(super) fn resolve_aacs(
             let state = AacsState {
                 version: cap.version,
                 bus_encryption: cap.bus_encryption,
+                bus_encryption_flag: cap.cert_bee,
                 mkb_version,
                 disc_hash: aacs::inf::disc_hash_hex(&dh),
                 volume_id: bus.handshake().map(|h| h.volume_id).unwrap_or([0u8; 16]),

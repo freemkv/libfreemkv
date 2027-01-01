@@ -410,6 +410,7 @@
 - DVD whole-disc copy of a clear disc starts sooner: the search for keys reads about 100 MB in all, not per title set.
 - DVD: a very fragmented VOB set is no longer refused at half the intended limit, and a crafted disc can no longer keep the key search busy for hours.
 - AACS: the scan log says whether the disc asks for bus encryption, whatever opens the drive.
+- AACS: the scan result has the disc's own bus encryption flag (`AacsState::bus_encryption_flag`), or none when its certificate cannot be read.
 
 ## [1.8.15] — 2026-12-30
 
