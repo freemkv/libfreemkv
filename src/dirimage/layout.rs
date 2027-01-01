@@ -410,7 +410,7 @@ const NAV_SEARCH_SECTORS: usize = 1024;
 
 // The sector a part says it starts at, from its first readable navigation pack. `Err` only
 // when the file does not open or nothing of its head could be read.
-fn part_start(part: &FileNode) -> std::io::Result<Option<u32>> {
+fn recorded_start(part: &FileNode) -> std::io::Result<Option<u32>> {
     use std::io::{Read, Seek, SeekFrom};
     const STEP: usize = 32;
     let mut f = std::fs::File::open(&part.host)?;
@@ -580,7 +580,7 @@ fn place_video_ts(vts: &mut DirNode, start: u32) -> Result<u32> {
             let short = u64::from(cursor) + later[i] + u64::from(BUP_PAD_SECTORS) < u64::from(end);
             // The set may be short: a part before this one may be cut. Its first pack says
             // where it belongs.
-            let start = match part_start(&vts.files[i]) {
+            let start = match recorded_start(&vts.files[i]) {
                 Ok(start) => start,
                 // Placement is never guessed; the caller may try again.
                 Err(e) if short && !matches!(e.kind(), NotFound | PermissionDenied) => {
