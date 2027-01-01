@@ -699,9 +699,10 @@ fn extract_one_file<S: SectorSource>(
             let sectors = (byte_len as u64).div_ceil(SECTOR_BYTES_U64);
             let hole_bytes = (sectors * SECTOR_BYTES_U64).min(pf.size.saturating_sub(written));
             let mut left = hole_bytes;
-            // Full-size zeros: the walk leaves `buf` at its last read's length.
+            // Zeros up to a batch: the walk leaves `buf` at its last read's length.
+            let batch = u64::from(READ_BATCH_SECTORS) * SECTOR_BYTES_U64;
             buf.clear();
-            buf.resize(READ_BATCH_SECTORS as usize * SECTOR_BYTES, 0);
+            buf.resize(hole_bytes.min(batch) as usize, 0);
             #[cfg(test)]
             tests::HOLE_ZEROED.with(|n| n.set(n.get() + buf.len() as u64));
             while left > 0 {
