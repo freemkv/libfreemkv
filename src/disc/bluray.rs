@@ -499,8 +499,9 @@ impl Disc {
                             "E{}", crate::error::E_UDF_NO_USABLE_EXTENT
                         );
                     }
-                    // A damaged CLPI reports no packet count: size the clip by its extents.
-                    total_size += if pkt_count == 0 || from_ssif {
+                    // A damaged CLPI reports no packet count, and an empty stream file delivers
+                    // none of them: size the clip by its extents.
+                    total_size += if pkt_count == 0 || from_ssif || feed_pos == span_start {
                         feed_pos - span_start
                     } else {
                         clpi_bytes
