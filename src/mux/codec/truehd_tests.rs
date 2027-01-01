@@ -1453,3 +1453,20 @@ fn a_flagged_join_adopts_a_small_step_back() {
     let frames = parser.parse(&join);
     assert_eq!(frames[0].pts_ns, pts_to_ns(900_000));
 }
+
+#[test]
+fn a_poisoned_track_drops_every_later_unit() {
+    let mut parser = TrueHdParser::new();
+    for _ in 0..201 {
+        parser.tally.record_drop(0, 0, 0, "test");
+    }
+    assert!(parser.tally.is_poisoned());
+    let mut data = valid_major_sync();
+    for _ in 0..3 {
+        data.extend(valid_normal_au());
+    }
+    let mut frames = parser.parse(&make_pes(data, Some(90000)));
+    frames.extend(parser.flush());
+    assert!(frames.is_empty());
+    assert_eq!(parser.dropped_frames(), 205);
+}

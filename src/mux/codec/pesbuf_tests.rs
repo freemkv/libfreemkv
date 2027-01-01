@@ -72,6 +72,7 @@ fn an_empty_packet_does_not_claim_the_next_units_bytes() {
     b.push(&pes(&[], Some(180_000), Some(2_000)));
     assert_eq!(b.front().source.unwrap().byte, 1_000);
     assert_eq!(b.len(), 2, "an empty packet adds no bytes");
+    assert_eq!(b.mark_count(), 1);
 }
 
 /// Draining everything and refilling must not resurrect a stale mark.

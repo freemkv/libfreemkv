@@ -246,17 +246,26 @@ fn scan_sei_stops_copying_once_both_hdr10_messages_are_captured() {
 
     let mut parser = HevcParser::new();
     // First AU captures both messages.
+    RBSP_COPIES.with(|c| c.set(0));
+    SEI_WALKS.with(|c| c.set(0));
     parser.parse(&make_pes(au(), Some(0)));
+    assert_eq!(RBSP_COPIES.with(|c| c.get()), 2, "one copy per message");
     assert!(
         parser.sei_mastering.is_some() && parser.sei_content_light.is_some(),
         "first AU must capture both HDR10 messages"
     );
     // Now measure the next 50 AUs, whose SEI scan is a guaranteed no-op.
     RBSP_COPIES.with(|c| c.set(0));
+    SEI_WALKS.with(|c| c.set(0));
     for i in 0..50 {
         parser.parse(&make_pes(au(), Some(3750 * (i + 1))));
     }
     let copies = RBSP_COPIES.with(|c| c.get());
+    assert_eq!(
+        SEI_WALKS.with(|c| c.get()),
+        0,
+        "no walk once both are captured"
+    );
     assert_eq!(
         copies, 0,
         "SEI RBSP must not be copied once both HDR10 messages are captured; \
@@ -284,10 +293,12 @@ fn scan_sei_does_not_copy_when_one_hdr10_message_is_absent() {
     parser.parse(&make_pes(au.clone(), Some(0)));
     assert!(parser.sei_mastering.is_some() && parser.sei_content_light.is_none());
     RBSP_COPIES.with(|c| c.set(0));
+    SEI_WALKS.with(|c| c.set(0));
     for i in 0..50 {
         parser.parse(&make_pes(au.clone(), Some(3750 * (i + 1))));
     }
     assert_eq!(RBSP_COPIES.with(|c| c.get()), 0);
+    assert_eq!(SEI_WALKS.with(|c| c.get()), 50);
 }
 
 /// Mastering-display SEI without a content-light SEI (Deadpool, Sicario, Lucy, ... UHD
@@ -829,7 +840,7 @@ fn keyframe_param_reassert_does_not_reallocate_the_frame() {
         v.extend_from_slice(body);
         v
     }
-    let sps_body = [0x01u8; 24];
+    let sps_body = [0x01u8; 400];
     let pps_body = [0xA1u8, 0xA2, 0xA3];
     let mut parser = HevcParser::new();
     // AU1 seeds the active VPS/SPS/PPS.
@@ -850,8 +861,9 @@ fn keyframe_param_reassert_does_not_reallocate_the_frame() {
         let au = nal(19, &vec![0x11u8; 300_000]);
         let f = parser.parse(&make_pes(au, Some(3600 * (i + 1))));
         // The re-assert really happened (otherwise the count is vacuously 0).
-        assert!(
-            f[0].data.len() > 300_000,
+        assert_eq!(
+            f[0].data.len(),
+            (4 + 2 + 300_000) + (4 + 2 + 12) + (4 + 2 + 400) + (4 + 2 + 3),
             "keyframe {i} must carry the re-asserted parameter sets"
         );
     }
@@ -1199,10 +1211,11 @@ fn cra_at_marked_boundary_rewritten_to_bla() {
 #[test]
 fn cra_after_a_seamless_join_is_left_a_cra() {
     let mut parser = HevcParser::new();
-    let mut join = make_pes(vec![0, 0, 1, 0x02, 0x01, 0x80], Some(0));
+    parser.parse(&make_pes(nal_bytes(19, &[0x80]), Some(0)));
+    parser.parse(&make_pes(nal_bytes(1, &[0xD0]), Some(3750)));
+    let mut join = make_pes(cra_au(&[0x10]), Some(4 * 3750));
     join.discontinuity = true;
-    parser.parse(&join);
-    let f = parser.parse(&make_pes(cra_au(&[0x10]), Some(3000)));
+    let f = parser.parse(&join);
     assert_eq!(
         nal_type_of(&nals_of(&f[0].data)[0]),
         NAL_CRA_NUT,
@@ -1492,15 +1505,23 @@ fn no_boundary_marker_is_byte_identical() {
         d.extend_from_slice(&cra_au(&[0x11, 0x22]));
         d
     };
-    // Reference parser: the rewrite field exists but is never marked, so its
-    // output is exactly pre-feature behaviour — compared against a second
-    // never-marked run and the invariant that CRA is emitted as-is (type 21).
+    // The rewrite field exists but is never marked: every NAL comes out unchanged, behind
+    // its 4-byte length.
     let mut a = HevcParser::new();
-    let mut b = HevcParser::new();
     let fa = a.parse(&make_pes(build(), Some(0)));
-    let fb = b.parse(&make_pes(build(), Some(0)));
     assert_eq!(fa.len(), 1);
-    assert_eq!(fa[0].data, fb[0].data, "never-marked output must be stable");
+    let mut want = Vec::new();
+    for (t, body) in [
+        (32, &[0xAA][..]),
+        (33, &[0xBB, 0xCC, 0xDD]),
+        (34, &[0xEE]),
+        (21, &[0x11, 0x22]),
+    ] {
+        want.extend_from_slice(&(2 + body.len() as u32).to_be_bytes());
+        want.extend_from_slice(&hevc_nal_header(t));
+        want.extend_from_slice(body);
+    }
+    assert_eq!(fa[0].data, want);
     // And the CRA was NOT converted (type 21 still present, no BLA).
     let types: Vec<u8> = nals_of(&fa[0].data)
         .iter()
@@ -2011,6 +2032,10 @@ fn make_sps_with_chroma(chroma_idc: u32, bd_luma_m8: u32, bd_chroma_m8: u32) -> 
 fn sps_chroma_rejects_out_of_range_values() {
     assert!(parse_sps_chroma(&make_sps_with_chroma(259, 0, 0)).is_none());
     assert!(parse_sps_chroma(&make_sps_with_chroma(1, 259, 0)).is_none());
+    for (chroma, luma, depth) in [(4, 0, 0), (1, 9, 0), (1, 0, 9)] {
+        let sps = make_sps_with_chroma(chroma, luma, depth);
+        assert!(parse_sps_chroma(&sps).is_none(), "{chroma} {luma} {depth}");
+    }
 }
 
 fn codec_private_from_sps(sps_nal: &[u8]) -> Vec<u8> {
@@ -2241,20 +2266,6 @@ fn guard_never_fires_on_arbitrary_annex_b_input() {
         0,
         "the guard fired on real input"
     );
-}
-
-#[test]
-fn hvcc_handles_emulation_prevention_in_sps() {
-    // Insert emulation-prevention bytes (00 00 03) after the parsed fields
-    // in a 10-bit 4:2:0 SPS RBSP tail and confirm the chroma/bit-depth
-    // parse still lands right — the strip must not corrupt earlier bits.
-    let mut sps = make_sps_with_chroma(1, 2, 2);
-    // Append a benign 00 00 03 sequence to the RBSP.
-    sps.extend_from_slice(&[0x00, 0x00, 0x03, 0x00]);
-    let cp = codec_private_from_sps(&sps);
-    assert_eq!(cp[16], 0xFC | 1);
-    assert_eq!(cp[17], 0xF8 | 2);
-    assert_eq!(cp[18], 0xF8 | 2);
 }
 
 // PTL and the SPS fields are read off the emulation-prevention-STRIPPED RBSP; a real
@@ -3081,4 +3092,22 @@ fn a_frame_without_a_timestamp_repeats_the_last_one() {
     let first = p.parse(&idr);
     let next = p.parse(&make_pes(nal_bytes(1, &[0xD0]), None));
     assert_eq!(next[0].pts_ns, first[0].pts_ns);
+}
+
+#[test]
+fn rasl_after_a_native_bla_are_dropped() {
+    let pes = [
+        (cra_au(&[1]), 0),
+        (nal_bytes(1, &[0xD0]), 1),
+        (nal_bytes(1, &[0xD0]), 2),
+        (nal_bytes(16, &[0x80]), 5),
+        (nal_bytes(9, &[0xE0]), 3),
+    ];
+    let mut p = HevcParser::new();
+    let types: Vec<u8> = pes
+        .into_iter()
+        .flat_map(|(data, n)| p.parse(&make_pes(data, Some(n * 3750))))
+        .map(|f| nal_type_of(&nals_of(&f.data)[0]))
+        .collect();
+    assert_eq!(types, [21, 1, 1, 16]);
 }

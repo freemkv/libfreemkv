@@ -264,3 +264,34 @@ fn one_gop_with_two_timestamps_is_spaced_by_them() {
     out.extend(r.flush());
     assert!(out.iter().all(|f| f.duration_ns == Some(dur as u64)));
 }
+
+#[test]
+fn a_loss_inside_a_gop_does_not_stretch_it() {
+    let dur = 41_708_333i64;
+    let f = run_anchored(&[(24, 0), (16, 24 * dur), (24, 48 * dur), (24, 72 * dur)]);
+    for (i, x) in f[24..40].iter().enumerate() {
+        let want = (24 + i as i64) * dur;
+        assert!((x.pts_ns - want).abs() < 1000, "picture {i}: {}", x.pts_ns);
+    }
+}
+
+#[test]
+fn the_byte_counter_restarts_with_each_gop() {
+    use CodingType::*;
+    let mut r = SparsePtsReorder::new();
+    for (ct, key, len) in [(I, true, 100), (P, false, 100), (I, true, 10)] {
+        let mut f = frame(ct, key);
+        f.data = vec![0; len];
+        r.push(None, f);
+    }
+    assert_eq!(r.cur_bytes, 10);
+}
+
+#[test]
+fn anchors_that_do_not_advance_do_not_set_the_duration() {
+    for second in [0, 400_000_000] {
+        let f = run_anchored(&[(3, 400_000_000), (3, second)]);
+        let fallback = Some(FALLBACK_FRAME_DUR_NS as u64);
+        assert!(f.iter().all(|x| x.duration_ns == fallback), "{second}");
+    }
+}

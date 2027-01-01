@@ -299,6 +299,8 @@ impl HevcParser {
         };
         // Unescape on the fly: only a payload being captured is copied, so a stream
         // lacking one HDR10 message costs no per-AU RBSP copy.
+        #[cfg(test)]
+        SEI_WALKS.with(|c| c.set(c.get() + 1));
         let mut rbsp = RbspBytes::new(raw);
         // payloadType/payloadSize use ff-extension coding. A clean end of the RBSP ends
         // the walk; a trailing 0x80 is a bogus type whose size read fails.
@@ -319,6 +321,8 @@ impl HevcParser {
                 continue;
             }
             let payload: Vec<u8> = rbsp.by_ref().take(payload_size).collect();
+            #[cfg(test)]
+            RBSP_COPIES.with(|c| c.set(c.get() + 1));
             if payload.len() < payload_size {
                 break;
             }
@@ -874,6 +878,7 @@ pub(crate) fn parse_sps_dts(sps: &[u8]) -> Option<(u32, Option<i64>)> {
 #[cfg(test)]
 thread_local! {
     static RBSP_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SEI_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Strip HEVC/H.264 emulation-prevention bytes (00 00 03 → 00 00) from a NAL

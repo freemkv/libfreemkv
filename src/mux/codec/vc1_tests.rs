@@ -1217,3 +1217,18 @@ fn a_frame_without_a_timestamp_repeats_the_last_one() {
     let next = p.parse(&make_pes(vec![0x00, 0x00, 0x01, SC_FRAME, 0x00], None));
     assert_eq!(next[0].pts_ns, first[0].pts_ns);
 }
+
+#[test]
+fn ps_reorder_still_drops_undecodable_leading_pictures() {
+    use super::super::coding::CodingType;
+    let pes: Vec<PesPacket> = entry_gop(false, false)
+        .into_iter()
+        .enumerate()
+        .map(|(i, au)| make_pes(au, (i == 0).then_some(0)))
+        .collect();
+    let types: Vec<CodingType> = ps_reordered(&pes)
+        .iter()
+        .filter_map(|f| f.coding.map(|c| c.coding_type()))
+        .collect();
+    assert_eq!(types, [CodingType::I, CodingType::P]);
+}

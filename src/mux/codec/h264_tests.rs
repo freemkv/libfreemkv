@@ -815,6 +815,22 @@ fn h264_emits_switch_back_to_codecprivate_pps() {
             .any(|x| x == &a),
         "switch back to avcC PPS-A must be emitted in-band"
     );
+    // AU4 IDR: B again. AU5, a P picture, back to A: the change alone must emit it.
+    p.parse(&make_pes(
+        [h264_nal(0x68, &b), h264_nal(0x65, &[4])].concat(),
+        Some(3),
+    ));
+    let f5 = p.parse(&make_pes(
+        [h264_nal(0x68, &a), h264_nal(0x41, &[0x98])].concat(),
+        Some(4),
+    ));
+    assert!(!f5[0].keyframe);
+    assert!(
+        h264_pps_bodies(&h264_nals_in(&f5[0].data))
+            .iter()
+            .any(|x| x == &a),
+        "a switch back at a non-keyframe must be emitted in-band"
+    );
 }
 
 /// Regression: a bare IDR keyframe (source omits the PPS) after a mid-title
@@ -2227,4 +2243,84 @@ fn a_frame_without_a_timestamp_repeats_the_last_one() {
     let first = p.parse(&idr);
     let next = p.parse(&make_pes(h264_nal(0x41, &[0x98]), None));
     assert_eq!(next[0].pts_ns, first[0].pts_ns);
+}
+
+#[test]
+fn dts_info_reads_the_vui_behind_a_cropping_window() {
+    let v = vui_bits(Some((1001, 60_000)), None, None, Some(2));
+    let bits = format!(
+        "1{}{}{}0{}{}101{}{}{}{}1{v}",
+        ue_bits(0),
+        ue_bits(2),
+        ue_bits(1),
+        ue_bits(119),
+        ue_bits(67),
+        ue_bits(0),
+        ue_bits(0),
+        ue_bits(0),
+        ue_bits(4)
+    );
+    let info = info_of(66, 40, &bits).expect("SPS parses");
+    assert_eq!(info.reorder, 2);
+    assert_eq!(info.frame_period_ticks, Some(3003));
+}
+
+#[test]
+fn short_gops_at_a_high_frame_rate_keep_their_leading_b_pictures() {
+    let pictures = [
+        (0x61, 0x88, 3, 0),
+        (0x01, 0x9C, 1, 1),
+        (0x01, 0x9C, 2, 2),
+        (0x61, 0x88, 6, 3),
+        (0x01, 0x9C, 4, 4),
+        (0x01, 0x9C, 5, 5),
+        (0x61, 0x88, 9, 6),
+        (0x01, 0x9C, 7, 7),
+        (0x01, 0x9C, 8, 8),
+    ];
+    let mut p = H264Parser::new();
+    let got: Vec<i64> = pictures
+        .into_iter()
+        .flat_map(|(hdr, body, pts, dts)| {
+            let mut pes = make_pes(vec![0, 0, 1, hdr, body, 0], Some(pts * 1800));
+            pes.dts = (dts != pts).then_some(dts * 1800);
+            p.parse(&pes)
+        })
+        .map(|f| f.pts_ns / 20_000_000)
+        .collect();
+    assert_eq!(got, [3, 6, 4, 5, 9, 7, 8]);
+}
+
+#[test]
+fn ps_reorder_ignores_order_counts_that_do_not_advance() {
+    // The P's count is damaged to -4: keep the order the picture types give.
+    assert_eq!(
+        frame_nos(&ps_reordered(&pyramid_gop(60, 0))),
+        [0, 4, 1, 2, 3]
+    );
+}
+
+#[test]
+fn pictures_left_out_at_a_stream_start_are_not_a_warning() {
+    let mut p = H264Parser::new();
+    for x in &open_gop(0) {
+        p.parse(x);
+    }
+    let (_, events) = crate::testlog::capture(|| p.flush());
+    assert!(events.iter().all(|e| e.level != tracing::Level::WARN));
+}
+
+#[test]
+fn a_flag_on_the_resumed_keyframe_alone_is_not_reported_as_loss() {
+    let mut p = H264Parser::new();
+    let mut pes = vec![make_pes(vec![0, 0, 1, 0x65, 0x88, 0], Some(0))];
+    pes.extend(open_gop(0).into_iter().skip(3));
+    let mut next = open_gop(6);
+    next[0].discontinuity = true;
+    pes.extend(next);
+    for x in &pes {
+        p.parse(x);
+    }
+    let (_, events) = crate::testlog::capture(|| p.flush());
+    assert!(events.iter().all(|e| e.level != tracing::Level::WARN));
 }

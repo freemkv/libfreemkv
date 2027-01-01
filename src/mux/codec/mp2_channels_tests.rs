@@ -1553,3 +1553,55 @@ fn random_bytes_never_panic() {
         }
     }
 }
+
+// §2.5.2.15 dyn_cross tables and dyn_second_stereo, every row at Tc 0 and dyn_cross_LR 0:
+// -1 is transmitted, n is copied from transmission channel Tn.
+#[test]
+fn dyn_cross_copy_sources_follow_the_tables() {
+    let sources = |centre: u8, surround: u8, mode: u8, second: bool, channels: usize| {
+        let st = Composite {
+            dyn_cross_on: true,
+            dyn_cross_lr: false,
+            tc: [0; 12],
+            dyn_mode: [mode; 12],
+            second_stereo: [second; 12],
+        };
+        let m = McHeader {
+            ext_bit_stream_present: false,
+            centre,
+            surround,
+            lfe: false,
+        };
+        (0..channels)
+            .map(
+                |mch| match allocation_source(&m, &config(&m), &st, mch, 0).unwrap() {
+                    Source::Read => -1,
+                    Source::Zero => -2,
+                    Source::Copy(t) => t as i32,
+                },
+            )
+            .collect::<Vec<i32>>()
+    };
+    let three_two = [
+        [-1, -1, 1],
+        [-1, 0, -1],
+        [0, -1, -1],
+        [-1, 0, 1],
+        [0, -1, 1],
+        [0, 0, -1],
+        [0, 0, 1],
+        [-1, -1, 3],
+        [-1, 2, -1],
+        [-1, -1, 2],
+        [-1, 2, 1],
+        [-1, 0, 2],
+        [0, -1, 3],
+        [-1, 2, 2],
+    ];
+    for (mode, want) in (1..).zip(three_two) {
+        assert_eq!(sources(0b01, 0b10, mode, false, 3), want, "3/2 mode {mode}");
+    }
+    assert_eq!(sources(0b01, 0b11, 0, true, 3), [-1, -1, 3]);
+    assert_eq!(sources(0b01, 0b11, 1, true, 3), [0, -1, 3]);
+    assert_eq!(sources(0b00, 0b11, 0, true, 2), [-1, 2]);
+}
