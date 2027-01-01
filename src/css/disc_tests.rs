@@ -1115,3 +1115,18 @@ fn a_stray_pack_does_not_pass_the_ciphertext_beside_it() {
     let r = css.decrypt(10, &mut buf, &mut DecryptKeys::None);
     assert!(matches!(r, Err(Error::WholeDiscKeyMissing)), "{r:?}");
 }
+
+#[test]
+fn a_stray_pack_does_not_hide_a_titles_ciphertext() {
+    let (bare, plain) = sector(&B, false);
+    let (crib, _) = sector(&B, true);
+    let mut reader = late_title([stray_packs()[..2048].to_vec(), bare, crib].concat());
+    let mut buf = vec![0; 2 * 2048];
+    reader
+        .read_sectors(PAST_SAMPLE, 2, &mut buf, false)
+        .unwrap();
+    assert!(
+        buf[2048..] == plain,
+        "the scrambled pack must be descrambled"
+    );
+}

@@ -1518,3 +1518,41 @@ fn a_damaged_unit_two_adjacent_reads_share_is_counted_once() {
     read_units(&mut dec, 1, 2).unwrap();
     assert_eq!(dec.blanked_units(), 1);
 }
+
+// A loose file, read through the content-detected stage: one sector at `lba`.
+fn read_loose(file: Vec<u8>, lba: u32) -> (Result<usize>, Vec<u8>) {
+    let opts = StageOptions {
+        raw: false,
+        keys: None,
+        ctx: Default::default(),
+    };
+    let src = crate::test_util::MemSource::new(file);
+    let mut stage = DecryptingSectorSource::new(src, Keying::detect(opts));
+    let mut buf = vec![0u8; 2048];
+    let got = stage.read_sectors(lba, 1, &mut buf, false);
+    (got, buf)
+}
+
+#[test]
+fn a_loose_files_stray_scramble_bits_are_left_alone() {
+    let (_, mut stray) = crate::css::checkable_sectors(&[0x42; 5], 1, 1);
+    stray[0x14] |= 0x10;
+    let (got, buf) = read_loose(stray.clone(), 0);
+    got.unwrap();
+    assert!(buf == stray, "a clear pack must pass untouched");
+}
+
+// Behind a head that is no program stream nothing is cracked: the read itself judges the pack.
+#[test]
+fn a_loose_files_unjudged_scrambled_pack_is_refused() {
+    let mut pack: Vec<u8> = (0..2048u32)
+        .map(|i| (i as u8).wrapping_mul(7) ^ 0x3C)
+        .collect();
+    pack[0x14] = 0x10;
+    crate::css::dvd_pack_header(&mut pack, 0xE0);
+    crate::css::lfsr::scramble_sector(&[0x11, 0x22, 0x33, 0x44, 0x55], &mut pack);
+    let head = vec![0x30; 32 * 2048];
+    let (got, _) = read_loose([head, pack].concat(), 32);
+    let e = got.unwrap_err();
+    assert_eq!(e.code(), crate::error::E_CSS_KEY_MISSING);
+}
