@@ -129,26 +129,36 @@ fn map_shim_open_error(rc: i32, path: String, kr: u32) -> Error {
         // QueryInterface MMCDeviceInterface /
         // GetSCSITaskDeviceInterface failed.
         -4..=-2 => Error::IoKitPluginFailed { path, kr },
-        // -5: ObtainExclusiveAccess failed (held by another
-        // process).
-        -5 => Error::DeviceLocked { path, kr },
+        // -5: ObtainExclusiveAccess failed.
+        -5 => match kr {
+            // kIOReturnNoDevice, kIOReturnOffline, kIOReturnNotAttached, MACH_SEND_INVALID_DEST:
+            // the drive went away meanwhile.
+            0xE000_02C0 | 0xE000_02D7 | 0xE000_02D9 | 0x1000_0003 => Error::DeviceNotFound { path },
+            // kIOReturnNotPrivileged.
+            0xE000_02C1 => Error::DevicePermission { path },
+            // Held by another process.
+            _ => Error::DeviceLocked { path, kr },
+        },
         // -1 and anything else: device not present.
         _ => Error::DeviceNotFound { path },
     }
 }
 
-// Opens the held drive again as `node`.
+// Opens the held drive again as `node`. The mark comes first, as in `open`: the shim hides the
+// medium while it works. A failed open leaves the mark as it was.
 fn reopen_marked(node: &str, open: impl FnOnce() -> i32) -> i32 {
+    let before = {
+        let mut mark = hold();
+        let before = mark.clone();
+        mark.retake(node);
+        before
+    };
     let rc = open();
     match rc {
-        0 => hold().retake(node),
-        SHIM_CANCELLED => {
-            // As in `open`: hidden from now on, not since the fault.
-            let mut mark = hold();
-            mark.retake(node);
-            mark.release(Instant::now());
-        }
-        _ => {}
+        0 => {}
+        // Hidden from now on, not since the fault.
+        SHIM_CANCELLED => hold().release(Instant::now()),
+        _ => *hold() = before,
     }
     rc
 }
