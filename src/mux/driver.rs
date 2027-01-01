@@ -1266,11 +1266,15 @@ struct WriteSink {
 impl WriteSink {
     fn end(mut self, complete: bool) -> Result<SinkClose, Error> {
         self.apply_late_configs()?;
-        match complete {
+        let ended = match complete {
             true => self.output.finish(),
             false => self.output.finish_incomplete(),
+        };
+        // A Stop only ends the wait on a cut-short output's flush: its bytes are written.
+        match ended.map_err(Error::from) {
+            Err(Error::Halted) if !complete => {}
+            r => r?,
         }
-        .map_err(Error::from)?;
         // Sample AFTER finish(): the mp4 sink decides its drops there.
         Ok(SinkClose {
             bytes: self.output.bytes_written(),
@@ -1283,10 +1287,7 @@ impl WriteSink {
     fn end_cut_short(self, cause: &str) -> Result<SinkClose, Error> {
         let bytes = self.bytes.clone();
         self.end(false).or_else(|e| {
-            // A Stop only ends the wait on a text output's flush; its bytes are written.
-            if !matches!(e, Error::Halted) {
-                tracing::warn!(target: "mux", error = %e, "the output was cut short by {cause}, and ending it failed too");
-            }
+            tracing::warn!(target: "mux", error = %e, "the output was cut short by {cause}, and ending it failed too");
             Ok(SinkClose {
                 bytes: bytes.load(Ordering::Relaxed),
                 undelivered: Vec::new(),

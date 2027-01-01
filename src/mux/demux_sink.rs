@@ -176,8 +176,19 @@ pub(crate) fn codec_label(codec: Codec) -> &'static str {
 // The mux's flush counters and Stop.
 type Share = (crate::io::FlushProgress, crate::halt::Halt);
 
+// The storage stopped answering: any further call on it can hang for good.
+fn gave_up(e: &io::Error) -> bool {
+    matches!(
+        crate::error::error_code(e),
+        Some(crate::error::E_SYNC_TIMEOUT | crate::error::E_SYNC_WORKER_LOST)
+    )
+}
+
 // A sidecar text file, settled like the tracks. Its byte counters are its own.
 fn write_text(path: &Path, text: &str, share: Option<&Share>) -> io::Result<()> {
+    if share.is_some_and(|(p, _)| p.gave_up()) {
+        return Err(crate::error::Error::SyncTimeout.into());
+    }
     let share = share.map(|(p, h)| (p.for_file(), h.clone()));
     let (mut f, _) = super::pes_output::TextFile::create(path, share)?;
     f.write_all(text.as_bytes())?;
@@ -1044,15 +1055,26 @@ impl TrackOut {
         self.writer.set_zero(zero_ns);
         // A failed tail or sidecar does not cost the track file its times.
         let tail = self.writer.finish(&mut self.w);
+        if tail.as_ref().is_err_and(gave_up) {
+            return tail;
+        }
+        let rest = self.settle_times(zero_ns, stopped);
+        if let (Err(_), Err(later)) = (&tail, &rest) {
+            tracing::warn!(target: "mux", error = %later, "demux sink: a track file failed again while it was finished");
+        }
+        tail.and(rest)
+    }
+
+    // The file's times from `zero_ns`, and its flush.
+    fn settle_times(&mut self, zero_ns: i64, stopped: bool) -> io::Result<()> {
         // A seek writes the buffer out, so `rebase` reads the whole file.
         self.w.stream_position()?;
         self.writer.rebase(&self.path, &mut self.w, zero_ns)?;
         if stopped {
-            self.w.stream_position()?;
+            self.w.stream_position().map(drop)
         } else {
-            self.w.flush()?;
+            self.w.flush()
         }
-        tail
     }
 }
 
@@ -1379,30 +1401,29 @@ impl DemuxSink {
         let mut stopped: Option<io::Error> = None;
         // One file that fails does not leave the others unsettled; the first failure is returned.
         let mut failed: Option<io::Error> = None;
-        let mut os_only = false;
         let mut done = 0u64;
         for t in self.tracks.iter_mut().flatten() {
-            if let Err(e) = t.settle(zero, os_only) {
-                let halted = crate::error::is_halt(&e);
-                // A storage that stopped answering is not waited for again.
-                os_only |= halted
-                    || matches!(
-                        crate::error::error_code(&e),
-                        Some(crate::error::E_SYNC_TIMEOUT | crate::error::E_SYNC_WORKER_LOST)
-                    );
-                if halted {
+            if let Err(e) = t.settle(zero, stopped.is_some()) {
+                if crate::error::is_halt(&e) {
                     stopped.get_or_insert(e);
-                } else {
-                    tracing::warn!(target: "mux", error = %e, "demux sink: a track file could not be finished");
-                    if stopped.is_none() {
-                        failed.get_or_insert(e);
-                    }
+                    continue;
+                }
+                tracing::warn!(target: "mux", error = %e, "demux sink: a track file could not be finished");
+                if gave_up(&e) {
+                    return Err(failed.or(stopped).unwrap_or(e));
+                }
+                if stopped.is_none() {
+                    failed.get_or_insert(e);
                 }
                 continue;
             }
             done += t.w.get_ref().flush_progress().bytes_total();
             // After a Stop nothing was waited for, so nothing is known durable.
-            if let Some(f) = self.flush.as_ref().filter(|_| !os_only && failed.is_none()) {
+            if let Some(f) = self
+                .flush
+                .as_ref()
+                .filter(|_| stopped.is_none() && failed.is_none())
+            {
                 f.note_total(done);
                 f.durable_at_least(done);
             }

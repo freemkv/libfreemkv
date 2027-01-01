@@ -2252,3 +2252,45 @@ fn a_codec_private_cannot_add_idx_entries() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// A storage that stopped answering is not touched again: a create or a rename can hang there.
+#[test]
+fn a_storage_given_up_on_is_left_alone() {
+    let mut title = title_with(vec![video_stream(Codec::Mpeg2)], vec![None]);
+    title.chapters = one_chapter();
+    let flush = crate::io::FlushProgress::new(crate::halt::Liveness::new());
+    let halt = crate::halt::Halt::new();
+    let shared = crate::mux::resolve::OutputFlush {
+        progress: &flush,
+        halt: &halt,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let opts = DemuxOptions::default();
+    let mut sink = DemuxSink::open(dir.path(), &title, &opts, Some(&shared)).unwrap();
+    let t = sink.tracks[0].as_mut().unwrap();
+    let progress = t.w.get_ref().flush_progress().clone();
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&t.path)
+        .unwrap();
+    let timing = crate::io::FlushTiming {
+        stall: std::time::Duration::from_millis(200),
+        chunk_min: 1024,
+        chunk_max: 1024,
+        ..Default::default()
+    };
+    let ops = std::sync::Arc::new(SlowChunkOps(std::time::Duration::from_secs(30)));
+    let mut w = WritebackFile::with_flush_ops(file, ops, timing).unwrap();
+    w.set_flush_progress(progress);
+    t.w = BufWriter::with_capacity(4096, w);
+    sink.write(&plain_frame(vec![7; 100])).unwrap();
+    let e = sink.finish().expect_err("stalled");
+    assert_eq!(
+        crate::error::error_code(&e),
+        Some(crate::error::E_SYNC_TIMEOUT),
+        "{e}"
+    );
+    let xml = |p: PathBuf| p.extension().is_some_and(|x| x == "xml");
+    let mut files = std::fs::read_dir(dir.path()).unwrap();
+    assert!(!files.any(|f| xml(f.unwrap().path())));
+}
