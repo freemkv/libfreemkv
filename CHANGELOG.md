@@ -616,6 +616,19 @@
 - Key status no longer counts keyed files as unproven on AACS 2.1 discs whose segment table is unreadable.
 - macOS: a drive held by this process keeps answering to its disk name after it was reopened.
 - A folder-copy name collision reports the file name as it is spelled.
+- An MKV with no colour information is no longer labelled BT.709 when remuxed; the colour is left unspecified.
+- WMV3 video from an MKV is left out of M2TS output and reported, and reported when demuxed, instead of being passed off as playable.
+- Debug logging no longer doubles the reported loss on a DVD with unreadable scrambled packs.
+- A warning is logged when an MKV header has to be written before any video arrived.
+- An MKV cut off before its first frame is reported as a damaged file instead of being skipped as an empty title.
+- One damaged block group in an MKV costs only that group, counted as lost; the rest of the file is read. If the damage leaves no sure place to go on from, the file is still refused.
+- One MKV block with a bad lacing header costs only that block, counted as lost; the rest of the file is read. If the damage leaves no sure place to go on from, the file is still refused.
+- An MKV whose title, track or chapter names are not UTF-8 opens; those names are left out.
+- Control characters in MKV titles, track names and chapter names are escaped, so a tab or line break in one shows as visible text.
+- flate2 1.1.10 or later is required, so a compressed frame that is cut short is always refused and counted.
+- DTS Express tracks keep their type, and DTS-HD tracks with a regional label ("(US) DTS-HD Master Audio 5.1") theirs, when an MKV is read back.
+- Writing an FMKV header with many large codec configurations is faster.
+- A crafted MKV can no longer make the reader inflate unlimited data that yields almost nothing.
 
 ## [1.8.15] — 2026-12-30
 
