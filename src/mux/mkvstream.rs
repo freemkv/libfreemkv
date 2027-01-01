@@ -1392,13 +1392,12 @@ impl MkvStream {
                 .collect();
             let depth = match pcm_depth_fit(&mine, *info, rs.ts_scale_ns) {
                 PcmFit::One(w) => Some(w * 8),
-                PcmFit::Neither => None,
-                PcmFit::Both | PcmFit::Unmeasured
+                PcmFit::Both | PcmFit::Unmeasured | PcmFit::Neither
                     if end == ProbeEnd::Reading && mine.len() < PCM_PROBE_FRAMES =>
                 {
                     continue;
                 }
-                PcmFit::Unmeasured => None,
+                PcmFit::Unmeasured | PcmFit::Neither => None,
                 PcmFit::Both => {
                     tracing::warn!(
                         target: "mux",
@@ -2534,9 +2533,9 @@ fn pcm_depth_fit(frames: &[&crate::pes::PesFrame], info: PcmInfer, tick_ns: i64)
             .all(|f| (f.data.len() as u64).is_multiple_of(ch * w))
     });
     let err = tick_ns.max(1).saturating_mul(2);
-    let span = pcm_span(frames);
+    let per_ns = info.rate * ch as f64 / 1e9;
+    let span = pcm_span(frames, per_ns * 2.0, err);
     if let Some((bytes, span_ns)) = span {
-        let per_ns = info.rate * ch as f64 / 1e9;
         for (fit, w) in fits.iter_mut().zip([2.0f64, 3.0]) {
             let lo = span_ns.saturating_sub(err).max(0) as f64 * per_ns * w * 0.99;
             let hi = span_ns.saturating_add(err) as f64 * per_ns * w * 1.01;
@@ -2552,23 +2551,37 @@ fn pcm_depth_fit(frames: &[&crate::pes::PesFrame], info: PcmInfer, tick_ns: i64)
     }
 }
 
-// `(bytes, ns)` of the longest run of frames whose end time is known: a later
-// frame's timestamp, or the last frame's timestamp plus its duration.
-fn pcm_span(frames: &[&crate::pes::PesFrame]) -> Option<(u64, i64)> {
-    let first = frames.first()?.pts;
-    let mut best = None;
-    let mut bytes = 0u64;
-    for (i, f) in frames.iter().enumerate() {
-        if i > 0 && f.pts > frames[i - 1].pts {
-            best = Some((bytes, f.pts.saturating_sub(first)));
+// `(bytes, ns)` of the longest run without a gap whose end time is known: a later frame's
+// timestamp, or the last frame's plus its duration. A step longer than the frames before it
+// last at 16 bits (`slowest` bytes per ns, `err` ns of rounding) is a gap.
+fn pcm_span(frames: &[&crate::pes::PesFrame], slowest: f64, err: i64) -> Option<(u64, i64)> {
+    let mut start = frames.first()?.pts;
+    let mut prev = start;
+    // Bytes of the run, and of its frames since the last timestamp step.
+    let (mut bytes, mut step) = (0u64, 0u64);
+    let mut best: Option<(u64, i64)> = None;
+    let longer = |best: Option<(u64, i64)>, ns: i64| ns > best.map_or(0, |(_, b)| b);
+    for f in frames {
+        if f.pts != prev {
+            let delta = f.pts.saturating_sub(prev);
+            if delta < 0 || delta as f64 > step as f64 / slowest * 1.01 + err as f64 {
+                (start, bytes) = (f.pts, 0);
+            } else if longer(best, f.pts.saturating_sub(start)) {
+                best = Some((bytes, f.pts.saturating_sub(start)));
+            }
+            (prev, step) = (f.pts, 0);
         }
-        bytes = bytes.saturating_add(f.data.len() as u64);
+        let len = f.data.len() as u64;
+        (bytes, step) = (bytes.saturating_add(len), step.saturating_add(len));
     }
     let last = frames.last()?;
     if let Some(d) = last.duration_ns.and_then(|d| i64::try_from(d).ok()) {
-        best = Some((bytes, last.pts.saturating_add(d).saturating_sub(first)));
+        let ns = last.pts.saturating_add(d).saturating_sub(start);
+        if longer(best, ns) {
+            best = Some((bytes, ns));
+        }
     }
-    best.filter(|&(_, ns)| ns > 0)
+    best
 }
 
 // Source layout of a PCM track whose samples are rewritten to the 24-bit
