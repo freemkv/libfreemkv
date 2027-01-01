@@ -121,7 +121,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           workspaces: libfreemkv
-      - run: cargo test --release --tests
+      - run: cargo test --release --tests --no-fail-fast
         working-directory: libfreemkv
       - run: cargo test --release --doc
         working-directory: libfreemkv
