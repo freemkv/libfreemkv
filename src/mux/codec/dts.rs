@@ -12,6 +12,16 @@ const DTS_CORE_SYNC: [u8; 4] = [0x7F, 0xFE, 0x80, 0x01];
 // DTS-HD extension syncword.
 const DTS_HD_EXT_SYNC: [u8; 4] = [0x64, 0x58, 0x20, 0x25];
 
+// What the wait for the next core has settled about the unit at the front of `acc`.
+#[derive(Clone, Copy, Default)]
+struct BoundaryScan {
+    /// `from..to` was searched and no core starts in it.
+    from: usize,
+    to: usize,
+    /// No core starts inside the front core.
+    inside_clear: bool,
+}
+
 /// DTS / DTS-HD elementary-stream parser. Buffers DTS across PES boundaries so
 /// a core frame plus all of its trailing DTS-HD extension substreams are
 /// emitted together as one access unit, delimited by the next valid core sync.
@@ -57,6 +67,8 @@ pub struct DtsParser {
     core_only: u64,
     /// Bytes at the front of `acc` already searched and holding no core candidate.
     no_core_below: usize,
+    /// What earlier calls searched while waiting for the next core.
+    boundary: BoundaryScan,
     /// Size of the last kept core that another unit followed directly.
     core_bytes: Option<usize>,
     /// An extension substream has been seen: the track is not core-only.
@@ -82,6 +94,7 @@ impl DtsParser {
             exss_timing: None,
             core_only: 0,
             no_core_below: 0,
+            boundary: BoundaryScan::default(),
             core_bytes: None,
             has_exss: false,
         }
@@ -286,6 +299,9 @@ impl DtsParser {
         DRAIN_CALLS.with(|c| c.set(c.get() + 1));
         self.acc.drain(n);
         self.no_core_below = self.no_core_below.saturating_sub(n);
+        if n > 0 {
+            self.boundary = BoundaryScan::default();
+        }
     }
 
     // First core candidate in `acc`, searching only bytes no earlier call ruled out.
@@ -299,6 +315,7 @@ impl DtsParser {
     fn clear_acc(&mut self) {
         self.acc.clear();
         self.no_core_below = 0;
+        self.boundary = BoundaryScan::default();
     }
 
     fn note_core_only(&mut self, pts_ns: i64) {
@@ -557,6 +574,7 @@ impl CodecParser for DtsParser {
         // `PesBuf` dropped its oldest bytes: the offset no longer fits.
         if self.acc.len() != before + pes.data.len() {
             self.no_core_below = 0;
+            self.boundary = BoundaryScan::default();
         }
 
         loop {
@@ -606,16 +624,23 @@ impl CodecParser for DtsParser {
             if self.acc.len() < core_size {
                 break; // core frame not fully buffered yet — wait
             }
-            if let Some(q) = self.core_inside(core_size, false) {
-                self.drop_false_core(q);
-                continue;
+            if !self.boundary.inside_clear {
+                if let Some(q) = self.core_inside(core_size, false) {
+                    self.drop_false_core(q);
+                    continue;
+                }
+                // Final once the bytes that decide it are here.
+                self.boundary.inside_clear = self.acc.len()
+                    >= (core_size + CORE_HEADER_MIN_BYTES - 1)
+                        .max(core_size.next_multiple_of(4) + SYNCWORD_BYTES);
             }
 
             // The AU ends at the next *valid* core sync; extension bytes can contain
             // false syncword matches, so `next_core_boundary` validates decoded size.
             // `forced` marks a safety-valve flush whose PTS must NOT become the base.
             let mut forced = false;
-            let (au_end, ext_clean) = match next_core_boundary(self.acc.as_slice(), core_size) {
+            let boundary = next_core_boundary(self.acc.as_slice(), core_size, &mut self.boundary);
+            let (au_end, ext_clean) = match boundary {
                 NextCore::Found { end, ext_clean } => (end, ext_clean),
                 NextCore::NeedMore if self.acc.len() <= MAX_AU_BYTES => break,
                 NextCore::NeedMore => {
@@ -910,7 +935,7 @@ thread_local! {
 // Offset where the current AU ends (start of the next core frame): trailing extensions are
 // skipped PRECISELY by declared size, so a false core sync in XLL payload can't be mistaken for
 // the boundary.
-fn next_core_boundary(buf: &[u8], core_size: usize) -> NextCore {
+fn next_core_boundary(buf: &[u8], core_size: usize, seen: &mut BoundaryScan) -> NextCore {
     // Up to 3 alignment bytes may precede the EXSS; decide only once they are buffered.
     if buf.len() < core_size.next_multiple_of(4) + SYNCWORD_BYTES {
         return NextCore::NeedMore;
@@ -934,14 +959,14 @@ fn next_core_boundary(buf: &[u8], core_size: usize) -> NextCore {
                     hops += 1;
                     // Crafted headers can chain far: not walked again for every unit.
                     if hops > MAX_EXSS_PER_AU {
-                        return scan_for_next_core(buf, ext, false);
+                        return scan_for_next_core(buf, ext, false, seen);
                     }
                 }
                 // No access unit is that large: the header is damaged, and so is the region.
-                Some(sz) if sz > MAX_AU_BYTES => return scan_for_next_core(buf, ext, false),
+                Some(sz) if sz > MAX_AU_BYTES => return scan_for_next_core(buf, ext, false, seen),
                 // A real extension sync we couldn't size (truncated/unsupported):
                 // heuristic fallback, but the region IS recognized, so keep it.
-                _ => return scan_for_next_core(buf, pos, true),
+                _ => return scan_for_next_core(buf, pos, true, seen),
             }
         } else if buf[pos..].starts_with(&DTS_CORE_SYNC) {
             // The bytes right after the precisely-skipped extensions are the next
@@ -956,34 +981,47 @@ fn next_core_boundary(buf: &[u8], core_size: usize) -> NextCore {
                     ext_clean: true,
                 };
             }
-            return scan_for_next_core(buf, pos, true); // implausible core — recognized sync, keep
+            return scan_for_next_core(buf, pos, true, seen); // implausible core — recognized sync, keep
         } else {
             // GARBAGE where a declared extension ends: its size may be the damaged part, so
             // look for the next core from the first extension on, and emit the clean core alone.
-            return scan_for_next_core(buf, ext, false);
+            return scan_for_next_core(buf, ext, false, seen);
         }
     }
 }
 
 // Heuristic fallback (pre-fix behaviour): scan for the next core syncword whose decoded size is
 // plausible, used only when precise extension skipping can't proceed.
-fn scan_for_next_core(buf: &[u8], from: usize, ext_clean: bool) -> NextCore {
-    let mut from = from;
-    while let Some(rel) = find_sync(&buf[from..], &DTS_CORE_SYNC) {
-        let pos = from + rel;
-        if buf.len() - pos < CORE_HEADER_MIN_BYTES {
-            return NextCore::NeedMore;
+fn scan_for_next_core(
+    buf: &[u8],
+    from: usize,
+    ext_clean: bool,
+    seen: &mut BoundaryScan,
+) -> NextCore {
+    // Resume behind what an earlier call searched, when that covers `from`.
+    let mut at = if (seen.from..=seen.to).contains(&from) {
+        seen.to
+    } else {
+        seen.from = from;
+        from
+    };
+    let found = loop {
+        let Some(rel) = find_sync(&buf[at..], &DTS_CORE_SYNC) else {
+            at = at.max(buf.len().saturating_sub(SYNCWORD_BYTES - 1));
+            break NextCore::None;
+        };
+        at += rel;
+        if buf.len() - at < CORE_HEADER_MIN_BYTES {
+            break NextCore::NeedMore;
         }
-        let sz = dts_core_frame_size(&buf[pos..]);
+        let sz = dts_core_frame_size(&buf[at..]);
         if (MIN_CORE_FRAME_BYTES..=MAX_AU_BYTES).contains(&sz) {
-            return NextCore::Found {
-                end: pos,
-                ext_clean,
-            };
+            break NextCore::Found { end: at, ext_clean };
         }
-        from = pos + SYNCWORD_BYTES;
-    }
-    NextCore::None
+        at += SYNCWORD_BYTES;
+    };
+    seen.to = at;
+    found
 }
 
 // `fsize` (14 bits, header bits 46-59) is length-minus-one on the wire; returns `fsize + 1`,
