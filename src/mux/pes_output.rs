@@ -223,7 +223,9 @@ impl<'u> PesOutput<'u> {
                 // `NetworkStream::connect` refuses only unspecified/multicast/
                 // broadcast targets; LAN and loopback hosts are allowed.
                 validate_network_addr(addr)?;
-                Ok((Box::new(NetworkStream::connect(addr)?.meta(title)), None))
+                let halt = flush.map(|f| f.halt);
+                let stream = NetworkStream::connect_with_halt(addr, halt)?.meta(title);
+                Ok((Box::new(stream), None))
             }
             PesOutput::Stdio => Ok((Box::new(StdioStream::output(title)), None)),
             PesOutput::Null => Ok((Box::new(NullStream::new(title)), None)),

@@ -840,8 +840,16 @@ fn drive_mux_with(
         progress: &flush,
         halt,
     };
-    let (mut output_stream, file) =
-        open_output(dest, &out_title, source, out_flush, default_audio_language)?;
+    let opened = open_output(dest, &out_title, source, out_flush, default_audio_language);
+    let (mut output_stream, file) = match opened {
+        Err(e) if crate::error::is_halt(&e) && halt.is_cancelled() => {
+            return Ok(MuxOutcome::stopped_before_output(
+                stream.errors(),
+                stream.lost_bytes(),
+            ));
+        }
+        r => r?,
+    };
     for track in 0..num_streams {
         output_stream.set_track_timing(track, stream.track_timing(track))?;
     }

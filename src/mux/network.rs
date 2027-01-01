@@ -8,7 +8,7 @@
 
 use super::meta;
 use crate::disc::DiscTitle;
-use crate::halt::{Halt, WAIT_SLICE};
+use crate::halt::{Halt, Joined, WAIT_SLICE, join_within};
 use crate::sector::stage::Stage;
 use rustix::event::{PollFd, PollFlags, Timespec};
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -156,21 +156,42 @@ fn allowed_addrs(
     Ok(allowed)
 }
 
-// Bounds a connect to one address (the OS SYN timeout is 75 s or more, and Stop
-// cannot interrupt a blocking connect).
+// Bounds a connect to one address: the OS SYN timeout is 75 s or more, and a blocking
+// connect cannot be interrupted, so it is also how long a stopped one outlives its Stop.
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 // Connect to the first reachable address (a dual-stack host with a dead v6 route
 // still reaches v4), as `TcpStream::connect(&str)` does.
-fn connect_first(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
+fn connect_first(addrs: &[SocketAddr], halt: Option<&Halt>) -> io::Result<TcpStream> {
     let mut last = io::Error::from(io::ErrorKind::AddrNotAvailable);
     for a in addrs {
+        if let Some(h) = halt {
+            h.check()?;
+        }
         match TcpStream::connect_timeout(a, CONNECT_TIMEOUT) {
             Ok(stream) => return Ok(stream),
             Err(e) => last = e,
         }
     }
     Err(last)
+}
+
+// Run blocking `work` on its own thread and wait for it or a Stop. A stopped one is left to
+// end by itself; what it returns is dropped.
+fn stoppable<T: Send + 'static>(
+    halt: &Halt,
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    halt.check()?;
+    let worker = std::thread::Builder::new()
+        .name("freemkv-connect".into())
+        .spawn(work)?;
+    match join_within(worker, std::time::Duration::MAX, Some(halt)) {
+        Joined::Done(Ok(Err(_))) if halt.is_cancelled() => Err(crate::error::Error::Halted.into()),
+        Joined::Done(Ok(r)) => r,
+        Joined::Done(Err(panic)) => std::panic::resume_unwind(panic),
+        Joined::Halted(_) | Joined::Pending(_) => Err(crate::error::Error::Halted.into()),
+    }
 }
 
 enum Mode {
@@ -206,10 +227,29 @@ impl NetworkStream {
     fn connect_vetted(addr: &str, vet: bool) -> io::Result<Self> {
         let stream = if vet {
             let vetted = allowed_addrs(addr, addr.to_socket_addrs()?)?;
-            connect_first(&vetted)?
+            connect_first(&vetted, None)?
         } else {
             TcpStream::connect(addr)?
         };
+        Self::over(stream)
+    }
+
+    /// [`connect`](Self::connect) that a Stop interrupts, the name lookup included; it then
+    /// fails with [`Error::Halted`](crate::error::Error::Halted).
+    pub(crate) fn connect_with_halt(addr: &str, halt: Option<&Halt>) -> io::Result<Self> {
+        let Some(halt) = halt else {
+            return Self::connect(addr);
+        };
+        let (name, stop) = (addr.to_string(), halt.clone());
+        let stream = stoppable(halt, move || {
+            let vetted = allowed_addrs(&name, name.to_socket_addrs()?)?;
+            connect_first(&vetted, Some(&stop))
+        })?;
+        Self::over(stream)
+    }
+
+    // The write side of a connected `stream`.
+    fn over(stream: TcpStream) -> io::Result<Self> {
         // Sender is latency-sensitive; set nodelay here too (listen side already does)
         // so the final sub-MSS flush after finish() isn't held by Nagle — the 256 KB
         // BufWriter coalesces bulk writes, so this only affects the tail.

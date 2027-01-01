@@ -107,9 +107,9 @@ fn connect_first_falls_through_a_dead_address() {
         .local_addr()
         .unwrap();
     let live = TcpListener::bind("127.0.0.1:0").unwrap();
-    let stream = connect_first(&[dead, live.local_addr().unwrap()]).expect("reaches live");
+    let stream = connect_first(&[dead, live.local_addr().unwrap()], None).expect("reaches live");
     assert_eq!(stream.peer_addr().unwrap(), live.local_addr().unwrap());
-    assert!(connect_first(&[dead]).is_err());
+    assert!(connect_first(&[dead], None).is_err());
 }
 
 fn sample_title() -> DiscTitle {
@@ -1022,4 +1022,32 @@ fn a_second_sender_is_refused_while_the_first_is_read() {
         receiver.join().unwrap();
         assert!(refused, "the second sender was queued");
     }
+}
+
+// A connect that never returns is abandoned at a Stop.
+#[test]
+fn a_stop_ends_a_blocked_connect() {
+    use std::sync::mpsc;
+    let halt = Halt::new();
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel();
+    let stop = halt.clone();
+    std::thread::spawn(move || {
+        let r = stoppable(&stop, move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+            Ok(())
+        });
+        let _ = done_tx.send(r);
+    });
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the work started");
+    halt.cancel();
+    let r = done_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the Stop ended the wait");
+    assert!(crate::error::is_halt(&r.expect_err("stopped")));
+    drop(release_tx);
 }
