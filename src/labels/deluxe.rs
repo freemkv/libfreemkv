@@ -32,7 +32,7 @@ pub fn detect(reader: &mut dyn SectorSource, udf: &UdfFs) -> bool {
     // Real signal is `com/bydeluxe/` in a jar's central directory: a cheap
     // scan, no bytecode walk, so this parser claims only Deluxe discs.
     // `parse()` repeats the check.
-    jar::any_jar_has_prefix(reader, udf, "com/bydeluxe/")
+    jar::any_jar_has_prefix(reader, udf, jar::DELUXE_PREFIX)
 }
 
 pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> {
@@ -61,7 +61,7 @@ fn parse_with_budget(
         let found = jar::for_each_jar_with(
             reader,
             udf,
-            "com/bydeluxe/",
+            jar::DELUXE_PREFIX,
             &skip,
             |entry_name, archive| {
                 tried.insert(entry_name.to_string());
@@ -69,7 +69,7 @@ fn parse_with_budget(
                     unread = true;
                     return None;
                 };
-                if !jar::has_path_prefix(archive, "com/bydeluxe/") {
+                if !jar::has_path_prefix(archive, jar::DELUXE_PREFIX) {
                     return None;
                 }
 

@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 /// only dbp discs instead of firing on every BD-J disc. `parse()` repeats the
 /// check as belt-and-suspenders.
 pub fn detect(reader: &mut dyn SectorSource, udf: &UdfFs) -> bool {
-    jar::any_jar_has_prefix(reader, udf, "com/dbp/")
+    jar::any_jar_has_prefix(reader, udf, jar::DBP_PREFIX)
 }
 
 /// Scan every top-level `/BDMV/JAR/*.jar` for the dbp framework and
@@ -38,11 +38,11 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
     jar::for_each_jar_with(
         reader,
         udf,
-        "com/dbp/",
+        jar::DBP_PREFIX,
         &|_| false,
         |_entry_name, archive| {
             let archive = archive?;
-            if !jar::has_path_prefix(archive, "com/dbp/") {
+            if !jar::has_path_prefix(archive, jar::DBP_PREFIX) {
                 return None;
             }
             let labels = scan_jar(archive, &mut budget);

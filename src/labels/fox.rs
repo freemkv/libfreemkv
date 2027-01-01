@@ -43,7 +43,7 @@ pub fn detect(reader: &mut dyn SectorSource, udf: &UdfFs) -> bool {
     if super::jar_file_exists(udf, "dcx.xml") {
         return true;
     }
-    super::jar::any_jar_has_prefix(reader, udf, "com/foxbd/")
+    super::jar::any_jar_has_prefix(reader, udf, super::jar::FOX_PREFIX)
 }
 
 pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> {
