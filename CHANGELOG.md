@@ -355,6 +355,15 @@
 - A key-source failure or unreadable file is now logged when the rest of the disc is in the clear.
 - The "no key" error names the disc even when its hash was not captured.
 - A crafted disc with very many titles and files no longer exhausts memory, and the debug capture of opening frames is limited to 32 MiB.
+- **Reading an MKV that was cut short now works wherever the cut falls after the first frame**, not only between two blocks: everything before the cut is written and the missing part is counted.
+- An MKV whose header is cut short is reported as an invalid file, not as a storage error.
+- Stop takes effect at once while an MKV or MP4 is read, also through long stretches that are not written.
+- MKV to MKV: audio with an unusual sample rate (such as 32 or 24 kHz) or more than 8 channels keeps both values. Players took it for 8 kHz or mono.
+- MKV: a keyframe with a damaged timestamp no longer leaves a wrong seek point or costs later ones theirs, and damage on a second video track no longer lengthens the title.
+- MKV: two pictures at the join of two clips no longer share one timestamp.
+- MKV: a DTS or TrueHD track whose channel count is never found is named in the log.
+- MKV input: a PCM track without a bit depth that starts with a gap is no longer lost, and a file with padding before its main section opens.
+- Crafted MKV files can no longer exhaust memory through seek points, or keep the program busy unpacking track headers.
 
 ## [1.8.15] — 2026-12-30
 
