@@ -1654,18 +1654,6 @@ impl Drive {
         self.data_in(&cdb, vec![0u8; length as usize])
     }
 
-    /// Whether an unlocker unlocked this drive at `init()`.
-    #[deprecated(note = "use unlocked_by().is_some()")]
-    pub fn is_ready(&self) -> bool {
-        self.unlocked_by.is_some()
-    }
-
-    /// Whether an unlocker claims this drive by identity.
-    #[deprecated(note = "use claimed_by().is_some()")]
-    pub fn has_unlocker(&self) -> bool {
-        self.claimed_by().is_some()
-    }
-
     /// Whether an unlocker claims this drive by identity.
     #[deprecated(note = "use claimed_by().is_some()")]
     pub fn is_unlocked(&self) -> bool {
