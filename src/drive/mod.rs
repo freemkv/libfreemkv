@@ -957,8 +957,8 @@ impl Drive {
     /// indicator), or after 10 min whatever the progress. A Stop ends it between polls.
     /// It fails early with the drive's own `ScsiError` for an unusable disc (02/30) and for an
     /// empty drive: 10 answers 02/3A in a row (about 5 s) with no 04/01 seen.
-    /// A transport fault gets 5 s of silence and one re-check, never further polling: a second
-    /// one in a row is a dead bus and fails at once (a just-faulted USB bridge is left alone).
+    /// A command that does not get through (a transport fault, or the system refuses it) gets
+    /// 5 s of silence and one re-check, never further polling: a second in a row fails at once.
     pub fn wait_ready(&mut self) -> Result<()> {
         self.wait_ready_with(WaitReadyTiming::PRODUCTION)
     }
@@ -1003,9 +1003,9 @@ impl Drive {
                     return Ok(());
                 }
                 Err(Error::Halted) => return Err(Error::Halted),
-                // T5: a transport failure may be a hiccup, but polling a faulted bridge
-                // wedges it (#75): silence for the dead-bus budget, then one re-check; a
-                // second fault in a row is a dead bus. Any drive answer clears it.
+                // T5: a transport fault or a refusal may be a hiccup, but polling a faulted
+                // bridge wedges it (#75): silence for the dead-bus budget, then one re-check; a
+                // second one in a row ends the wait. Any drive answer clears it.
                 Err(e) if e.is_scsi_transport_failure() || is_refused(&e) => {
                     empty_run = 0;
                     if faulted {
@@ -1013,7 +1013,7 @@ impl Drive {
                         return Err(e);
                     }
                     faulted = true;
-                    tracing::warn!(target: "freemkv::drive", phase = "wait_ready", error = %e, settle_ms = timing.dead_bus.as_millis() as u64, "transport fault: settling with no commands, then one re-check");
+                    tracing::warn!(target: "freemkv::drive", phase = "wait_ready", error = %e, settle_ms = timing.dead_bus.as_millis() as u64, "the command did not get through: settling with no commands, then one re-check");
                     self.pause(timing.dead_bus)?;
                     continue;
                 }
