@@ -486,3 +486,31 @@ fn the_content_certificate_falls_back_to_its_duplicate() {
         ]
     );
 }
+
+// An image holds a lost sector as zeros: such a primary is passed over for the duplicate.
+#[test]
+fn read_first_passes_a_blank_primary_over_for_the_duplicate() {
+    use crate::error::Error;
+    let candidates = ["/AACS/Unit_Key_RO.inf", "/AACS/DUPLICATE/Unit_Key_RO.inf"];
+    let read = |duplicate: fn() -> crate::error::Result<Vec<u8>>| {
+        super::read_first(&candidates, |p| {
+            if p.contains("DUPLICATE") {
+                duplicate()
+            } else {
+                Ok(vec![0; 4096])
+            }
+        })
+        .unwrap()
+    };
+    assert_eq!(read(|| Ok(vec![0xAA])), [0xAA]);
+    assert_eq!(read(|| Ok(vec![0; 4096])), [0; 4096]);
+    assert_eq!(
+        read(|| Err(Error::DiscRead {
+            sector: 1,
+            status: None,
+            sense: None,
+        })),
+        [0; 4096]
+    );
+    assert_eq!(read(|| Err(Error::DecryptFailed)), [0; 4096]);
+}

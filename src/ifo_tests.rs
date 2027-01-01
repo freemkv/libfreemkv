@@ -3023,3 +3023,55 @@ fn a_title_table_with_nothing_left_is_left_to_the_caller() {
     let info = parse_vmg_with(&mut disc, &udf, Some(&vmg)).expect("vmg");
     assert!(info.title_playback.is_empty());
 }
+
+#[test]
+fn names_of_a_title_restored_from_the_bup_are_kept() {
+    let txt = build_txtdt_mg(
+        TXTDT_CHARSET_ISO646,
+        &[
+            (TX_TITLE, b"a"),
+            (TX_CHAPTER, b"one"),
+            (TX_TITLE, b"b"),
+            (TX_CHAPTER, b"two"),
+        ],
+    );
+    let vmg = with_txtdt(vmg_at_sector(1, &[(1, 1, 1), (1, 0, 2)]), &txt);
+    let bup = with_txtdt(vmg_at_sector(1, &[(1, 1, 1), (1, 1, 2)]), &txt);
+    let (mut disc, udf) = video_ts_disc(vec![
+        ("VTS_01_0.IFO", bup_fixture().1),
+        ("VIDEO_TS.BUP", bup),
+    ]);
+    let info = parse_vmg_with(&mut disc, &udf, Some(&vmg)).expect("vmg");
+    assert_eq!(
+        info.chapter_names.get(&(1, 2)),
+        Some(&names(&[Some("two")]))
+    );
+}
+
+#[test]
+fn a_whole_bup_table_settles_a_damaged_count() {
+    let (mut disc, udf) = disc_with_a_bup_table();
+    let mut vmg = vmg_at_sector(1, &[(1, 1, 1), (1, 1, 2)]);
+    vmg[2048..2050].copy_from_slice(&0x0105u16.to_be_bytes());
+    let info = parse_vmg_with(&mut disc, &udf, Some(&vmg)).expect("vmg");
+    assert!(info.complete);
+    assert_eq!(info.title_sets[0].titles.len(), 2);
+}
+
+#[test]
+fn a_title_without_cells_defers_to_the_bup() {
+    let cells = [0u32, 10, 20].map(|at| (0x00, bcd_secs(10), at, at + 9));
+    let good = build_vts_ifo(
+        0,
+        0,
+        &[build_pgc(bcd_secs(30), &cells, &[1], None)],
+        Some(&[1]),
+    );
+    let entry = 2 * 2048 + 12;
+    let pgc = 2 * 2048 + u32::from_be_bytes(good[entry..entry + 4].try_into().unwrap()) as usize;
+    let mut empty = good.clone();
+    empty[pgc + 3] = 0; // number of cells
+    let (mut disc, udf) = video_ts_disc(vec![("VTS_01_0.IFO", empty), ("VTS_01_0.BUP", good)]);
+    let ts = parse_vts(&mut disc, &udf, 1, &[(1, 1)]).expect("vts");
+    assert_eq!(ts.titles[0].cells.len(), 3);
+}

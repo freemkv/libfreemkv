@@ -600,7 +600,10 @@ fn tier2_ignores_non_autostart_apps() {
             ("00801.mpls", build_mpls(9000, 6)),
         ],
         vec![("00000.jar", auto_jar), ("00009.jar", decoy_jar)],
-        vec![("00000.bdjo", bdjo_with_apps(&[(1, "00000"), (2, "00009")]))],
+        vec![(
+            "00000.bdjo",
+            bdjo_with_apps(&[(1, "00000", ""), (2, "00009", "")]),
+        )],
     );
     let hint = resolve(&mut disc, &udf, &[]).expect("Tier-2 hint");
     assert_eq!(hint.playlist_id, Some(800));
@@ -811,11 +814,11 @@ fn exhausted_inflate_budget_abstains() {
 
 // Build a minimal single-app BDJO whose AUTOSTART app has the given base_dir.
 fn bdjo_with_autostart(base_dir: &str) -> Vec<u8> {
-    bdjo_with_apps(&[(1, base_dir)])
+    bdjo_with_apps(&[(1, base_dir, "")])
 }
 
-// Build a BDJO with one app per `(control_code, base_dir)`; control code 1 is AUTOSTART.
-fn bdjo_with_apps(apps: &[(u8, &str)]) -> Vec<u8> {
+// Build a BDJO with one app per `(control_code, base_dir, classpath)`; code 1 is AUTOSTART.
+fn bdjo_with_apps(apps: &[(u8, &str, &str)]) -> Vec<u8> {
     fn app_string(buf: &mut Vec<u8>, s: &str) {
         buf.push(s.len() as u8);
         buf.extend_from_slice(s.as_bytes());
@@ -838,7 +841,7 @@ fn bdjo_with_apps(apps: &[(u8, &str)]) -> Vec<u8> {
     b.extend_from_slice(&[0u8; 4]); // AMT length
     b.push(apps.len() as u8); // num_app
     b.push(0); // padding
-    for &(control_code, base_dir) in apps {
+    for &(control_code, base_dir, classpath) in apps {
         // App record
         b.push(control_code);
         b.push(0); // type(4)+reserved(4)
@@ -853,7 +856,7 @@ fn bdjo_with_apps(apps: &[(u8, &str)]) -> Vec<u8> {
         app_string(&mut b, ""); // icon_locator
         b.extend_from_slice(&[0u8; 2]); // icon_flags
         app_string(&mut b, base_dir); // base_dir
-        app_string(&mut b, ""); // classpath_extension
+        app_string(&mut b, classpath); // classpath_extension
         app_string(&mut b, "com.studio.MainXlet"); // initial_class
         b.push(0); // params data_length = 0
         b.push(0); // word-align pad
@@ -907,4 +910,18 @@ fn tier2_skips_a_readable_entry_that_is_no_class() {
     );
     let hint = resolve(&mut disc, &udf, &[]).expect("Tier-2 hint");
     assert_eq!(hint.playlist_id, Some(801));
+}
+
+#[test]
+fn tier2_reads_a_jar_named_by_the_classpath() {
+    let other = build_jar(&[("com/studio/Util.class", build_class(&["unrelated"]))]);
+    let named = build_jar(&[("com/studio/MainXlet.class", build_class(&["00800.mpls"]))]);
+    let bdjo = bdjo_with_apps(&[(1, "00001", "/00002")]);
+    let (mut disc, udf) = build_disc(
+        vec![("00800.mpls", build_mpls(7000, 6))],
+        vec![("00001.jar", other), ("00002.jar", named)],
+        vec![("00000.bdjo", bdjo)],
+    );
+    let hint = resolve(&mut disc, &udf, &[]).expect("Tier-2 hint");
+    assert_eq!(hint.playlist_id, Some(800));
 }

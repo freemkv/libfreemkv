@@ -1,8 +1,8 @@
 use super::*;
 use crate::css::{RECRACK_ATTEMPTS, dvd_pack_header, keyless, lfsr};
 
-const A: [u8; 5] = [0x42, 0x13, 0x37, 0xBE, 0xEF];
-const B: [u8; 5] = [0x07, 0x5A, 0xC3, 0x10, 0x88];
+pub(super) const A: [u8; 5] = [0x42, 0x13, 0x37, 0xBE, 0xEF];
+pub(super) const B: [u8; 5] = [0x07, 0x5A, 0xC3, 0x10, 0x88];
 
 fn keys(key: [u8; 5]) -> DecryptKeys {
     DecryptKeys::Css { title_key: key }
@@ -10,7 +10,7 @@ fn keys(key: [u8; 5]) -> DecryptKeys {
 
 // Keep the oracle before encryption. The second header has no periodic tail,
 // so only the persistent recovered key can open it.
-fn sector(key: &[u8; 5], crib: bool) -> (Vec<u8>, Vec<u8>) {
+pub(super) fn sector(key: &[u8; 5], crib: bool) -> (Vec<u8>, Vec<u8>) {
     let mut plain = vec![0; 2048];
     dvd_pack_header(&mut plain, 0xE0);
     plain[0x54..0x59].copy_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55]);
@@ -267,7 +267,7 @@ fn owner_runs_match_first_match_ownership() {
     }
 }
 
-const C: [u8; 5] = [0x13, 0x9D, 0x51, 0x6A, 0x2C];
+pub(super) const C: [u8; 5] = [0x13, 0x9D, 0x51, 0x6A, 0x2C];
 
 // A whole-disc copy keys each VOB file from its own sectors: VIDEO_TS.VOB, a menu VOB and
 // the title VOBs each under a different key, every one led by a crib-less pack only its own
@@ -1129,4 +1129,105 @@ fn a_stray_pack_does_not_hide_a_titles_ciphertext() {
         buf[2048..] == plain,
         "the scrambled pack must be descrambled"
     );
+}
+
+#[test]
+fn a_few_unjudged_packs_are_no_scramble_evidence() {
+    let outcome = |image: Vec<u8>| {
+        let n = (image.len() / 2048) as u32;
+        let mut src = SampleSource::new(0, never);
+        src.image = image;
+        crate::css::crack_key_outcome(&mut src, &spans(&[(0, n)]), CRACK_BATCH_SECTORS, None)
+    };
+    let (pack, _) = sector(&B, false);
+    assert_eq!(
+        crate::css::verify::raw_verdict([pack.as_slice()]),
+        Verdict::Inconclusive
+    );
+    let clear = vec![0u8; 8 * 2048];
+    let got = outcome([clear.clone(), pack.clone(), clear].concat());
+    assert!(
+        matches!(got, crate::css::CrackOutcome::Unencrypted),
+        "{got:?}"
+    );
+    let got = outcome(pack.repeat(4));
+    assert!(got.is_scrambled_uncracked(), "{got:?}");
+}
+
+// The menu's scrambled packs sit between the sampled batches; only its crack scan meets them.
+#[test]
+fn a_menus_packs_off_the_sample_still_take_the_title_sets_key() {
+    let mut menu = vec![0; 1024 * 2048];
+    menu[64 * 2048..72 * 2048].copy_from_slice(&crate::css::checkable_sectors(&A, 8, 2).0);
+    let css =
+        disc_keys_of(&[("VTS_01_1.VOB", title_vob(&A, 1).0), ("VTS_01_0.VOB", menu)]).unwrap();
+    assert_eq!(css_key(&css.groups[1].keys), Some(A));
+}
+
+#[test]
+fn a_scanned_key_that_fails_on_the_packs_in_hand_is_not_used() {
+    let mut css = disc_keys(&[&[(10, 8)]]);
+    css.groups[0].keys = DecryptKeys::None;
+    let (wire, _) = crate::css::checkable_sectors(&C, 8, 4);
+    let mut buf = wire.clone();
+    let r = css.decrypt_scanning(10, &mut buf, &mut DecryptKeys::None, &mut |_| Ok(Some(B)));
+    assert!(matches!(r, Err(Error::WholeDiscKeyMissing)), "{r:?}");
+    assert!(buf == wire);
+}
+
+// One pack nothing can judge, on a disc with no other sign of CSS: as the title path does.
+#[test]
+fn a_lone_unjudged_pack_on_a_clear_disc_is_passed_as_it_is() {
+    let mut css = disc_keys(&[&[(10, 1)]]);
+    css.groups[0].keys = DecryptKeys::None;
+    let (wire, _) = sector(&B, false);
+    let mut buf = wire.clone();
+    let mut scans = 0;
+    let (r, events) = crate::testlog::capture(|| -> Result<()> {
+        let mut scan = |_: &[Extent]| {
+            scans += 1;
+            Ok(None)
+        };
+        css.decrypt_scanning(10, &mut buf, &mut DecryptKeys::None, &mut scan)?;
+        css.decrypt_scanning(10, &mut buf, &mut DecryptKeys::None, &mut scan)
+    });
+    r.unwrap();
+    assert!(buf == wire);
+    assert_eq!(scans, 2, "the second read scans no more");
+    let warns = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.target == "freemkv::css")
+        .count();
+    assert_eq!(warns, 1, "{events:?}");
+}
+
+#[test]
+fn packs_that_read_as_plain_cost_no_key_search() {
+    let mut clear = stray_packs();
+    for pack in clear.chunks_mut(2048) {
+        for (i, b) in pack.iter_mut().enumerate().take(0x80).skip(0x59) {
+            *b = (i % 4) as u8;
+        }
+    }
+    for pack in clear.chunks(2048) {
+        assert!(keyless::attack_crib(pack).is_some());
+        assert_eq!(crate::css::verify::raw_verdict([pack]), Verdict::Pass);
+    }
+    let mut css = disc_keys(&[&[(10, 4)]]);
+    css.groups[0].keys = DecryptKeys::None;
+    let mut buf = clear.clone();
+    crate::css::CRIB_SEARCHES.with(|n| n.set(0));
+    css.decrypt(10, &mut buf, &mut DecryptKeys::None).unwrap();
+    assert!(buf == clear);
+    assert_eq!(crate::css::CRIB_SEARCHES.with(|n| n.get()), 0);
+}
+
+// The key found further on does not open the packs in hand.
+#[test]
+fn a_late_title_key_that_fails_on_the_packs_in_hand_is_refused() {
+    let (bare, _) = crate::css::checkable_sectors(&B, 4, 1);
+    let mut reader = late_title([bare, sector(&A, true).0].concat());
+    let mut buf = vec![0; 4 * 2048];
+    let r = reader.read_sectors(PAST_SAMPLE, 4, &mut buf, false);
+    assert!(matches!(r, Err(Error::CssKeyMissing)), "{r:?}");
 }

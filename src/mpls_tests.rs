@@ -1884,3 +1884,13 @@ fn clip_names_hold_no_control_characters() {
     let pl = parse(&data).expect("parse");
     assert_eq!(pl.play_items[0].clip_id, "[2J1");
 }
+
+#[test]
+fn damaged_play_items_are_reported_once() {
+    let mut items = vec![vec![0u8; 4]; 50];
+    items.extend(vec![vec![0u8; 40]; 50]);
+    items.push(play_item_20(b"00001", 1, 0, 90_000));
+    let data = build_mpls_raw_items(&items);
+    let (_, events) = crate::testlog::capture(|| parse(&data).expect("parse"));
+    assert_eq!(mpls_warns(&events).len(), 2, "{events:?}");
+}

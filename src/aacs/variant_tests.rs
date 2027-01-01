@@ -1534,3 +1534,13 @@ fn walk_processing_key_authenticates_a_classical_match_through_the_verify_magic(
         .body[0] ^= 0x01;
     assert!(walk_processing_key(&bad, std::slice::from_ref(&dk)).is_none());
 }
+
+#[test]
+fn derive_media_key_variant_builds_one_key_schedule_per_call() {
+    use crate::aacs::crypto::KEY_EXPANSIONS;
+    let w = plant_walk_variant_mkb();
+    let kp = aesg3(&w.dk.key, 1);
+    KEY_EXPANSIONS.with(|c| c.set(0));
+    assert_eq!(derive_media_key_variant(&w.records, &kp), Ok(w.km));
+    assert_eq!(KEY_EXPANSIONS.with(|c| c.get()), 1);
+}
