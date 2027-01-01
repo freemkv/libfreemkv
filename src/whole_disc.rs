@@ -488,6 +488,8 @@ impl<S: SectorSource> SectorSource for UnitAligned<S> {
         recovery: bool,
         fua: bool,
     ) -> Result<usize> {
+        // Units blanked by a read that fails later are not counted: it is repeated.
+        let hold = crate::sector::deferred::hold();
         let got = (|| -> Result<usize> {
             let end = lba as u64 + count as u64;
             let mut cur = lba as u64;
@@ -629,6 +631,7 @@ impl<S: SectorSource> SectorSource for UnitAligned<S> {
                 }
             }
         }
+        hold.commit();
         Ok(got)
     }
 

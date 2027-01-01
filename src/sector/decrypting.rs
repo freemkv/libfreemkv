@@ -53,8 +53,6 @@ pub struct DecryptingSectorSource<S: SectorSource> {
     arrival: Option<Box<crate::keys::Arrival>>,
     /// Damaged AACS units blanked so far (see [`blanked_units`](Self::blanked_units)).
     blanked: BlankTally,
-    // LBA of the last read's final unit if that read blanked it: the next read may widen onto it.
-    blank_tail: Option<u32>,
     /// The run that also hears of each blanked unit (`UnitBlanked`, `Stats`).
     ctx: Option<crate::ctx::Ctx>,
     /// Content-detected stage: `Some` until the first read reaches the verdict.
@@ -252,7 +250,6 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
             key_map: None,
             arrival: None,
             blanked: BlankTally(Blanked::default()),
-            blank_tail: None,
             ctx: None,
             detect: None,
             stale_cpi: false,
@@ -582,7 +579,7 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
             let known = looked || run.last.is_some();
             self.hd_lead = known.then(|| (lba.saturating_add(sectors), run.last));
             // HD DVD reads are not widened: no unit is shared with the next one.
-            self.blank_tail = None;
+            self.blanked.0.swap_tail(None);
             self.count_blanked(lba, (damage + proven) as u64 * UNIT_SECTORS);
             self.count_blanked(lba, run.blanked as u64);
             return Ok(n);
@@ -905,10 +902,14 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
     fn settle_blanked(&mut self, lba: u32, before: (bool, bool), buf: &[u8], units: usize) {
         let after = edges_live(buf);
         let (first, last) = (before.0 && !after.0, before.1 && !after.1);
-        let seen = usize::from(first && self.blank_tail == Some(lba));
         let sectors = (buf.len() / crate::consts::SECTOR_BYTES) as u32;
         let unit = crate::aacs::content::ALIGNED_UNIT_SECTORS;
-        self.blank_tail = last.then(|| lba.saturating_add(sectors - unit));
+        // The next read may widen onto the unit that ends this one.
+        let prev = self
+            .blanked
+            .0
+            .swap_tail(last.then(|| lba.saturating_add(sectors - unit)));
+        let seen = usize::from(first && prev == Some(lba));
         self.count_blanked(lba, units.saturating_sub(seen) as u64 * UNIT_SECTORS);
     }
 
