@@ -86,8 +86,14 @@ fn a_header_with_more_streams_than_track_ids_is_refused() {
     let audio = title.streams[1].clone();
     for n in [256usize, 257] {
         title.streams.resize(n, audio.clone());
+        // By hand: the writer leaves out what the reader refuses.
+        let json = serde_json::to_vec(&meta::M2tsMeta::from_title(&title)).unwrap();
         let mut wire = Vec::new();
-        meta::write_header(&mut wire, &meta::M2tsMeta::from_title(&title)).unwrap();
+        meta::write_header(&mut wire, &meta::M2tsMeta::from_title(&sample_title())).unwrap();
+        wire.truncate(8);
+        wire.extend_from_slice(&(json.len() as u32).to_be_bytes());
+        wire.extend_from_slice(&json);
+        wire.resize(wire.len().next_multiple_of(192), 0);
         let res = meta::read_header(&mut wire.as_slice());
         match n {
             256 => assert_eq!(res.unwrap().unwrap().streams.len(), 256),
