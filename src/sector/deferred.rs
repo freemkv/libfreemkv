@@ -14,34 +14,57 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Where a reader's blanked units are counted: its own tally and, if observed, the run.
+/// Sectors in one 6144-byte unit, the unit blanked data is reported in.
+pub(crate) const UNIT_SECTORS: u64 = crate::aacs::content::ALIGNED_UNIT_SECTORS as u64;
+
+/// Sectors a decrypting reader blanked. An AACS unit is three; an HD DVD pack is one.
+#[derive(Clone, Default)]
+pub(crate) struct Blanked(Arc<AtomicU64>);
+
+impl Blanked {
+    fn add(&self, sectors: u64) {
+        self.0.fetch_add(sectors, Ordering::Relaxed);
+    }
+
+    /// The loss in 6144-byte units, rounded up.
+    pub(crate) fn units(&self) -> u64 {
+        self.0.load(Ordering::Relaxed).div_ceil(UNIT_SECTORS)
+    }
+
+    /// The loss in bytes.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.0.load(Ordering::Relaxed) * crate::consts::SECTOR_BYTES as u64
+    }
+}
+
+/// Where a reader's blanked sectors are counted: its own tally and, if observed, the run.
 #[derive(Clone)]
 pub(crate) struct Tally {
-    pub(crate) blanked: Arc<AtomicU64>,
+    pub(crate) blanked: Blanked,
     pub(crate) ctx: Option<crate::ctx::Ctx>,
 }
 
 impl Tally {
-    /// Count `n` blanked units of a read at `lba`.
-    pub(crate) fn add(&self, lba: u32, n: usize) {
-        count_blanked(&self.blanked, self.ctx.as_ref(), lba, n);
+    /// Count `sectors` blanked in a read at `lba`.
+    pub(crate) fn add(&self, lba: u32, sectors: u64) {
+        count_blanked(&self.blanked, self.ctx.as_ref(), lba, sectors);
     }
 }
 
-/// Count `n` blanked units of a read at `lba` into `blanked` and, when set, the run's stats
+/// Count `sectors` blanked in a read at `lba` into `blanked` and, when set, the run's stats
 /// and events (`UnitBlanked`).
 pub(crate) fn count_blanked(
-    blanked: &AtomicU64,
+    blanked: &Blanked,
     ctx: Option<&crate::ctx::Ctx>,
     lba: u32,
-    n: usize,
+    sectors: u64,
 ) {
-    blanked.fetch_add(n as u64, Ordering::Relaxed);
-    if let (Some(ctx), 1..) = (ctx, n) {
-        ctx.stats.add_blanked(n as u64);
+    blanked.add(sectors);
+    if let (Some(ctx), 1..) = (ctx, sectors) {
+        ctx.stats.add_blanked(sectors);
         ctx.emit(crate::event::Event::UnitBlanked {
             lba: u64::from(lba),
-            units: n as u64,
+            units: sectors.div_ceil(UNIT_SECTORS),
         });
     }
 }
@@ -74,7 +97,7 @@ impl Job {
             &self.map,
             self.content.as_deref(),
         )?;
-        self.tally.add(self.lba, n);
+        self.tally.add(self.lba, n as u64 * UNIT_SECTORS);
         Ok(())
     }
 }

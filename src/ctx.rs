@@ -71,7 +71,7 @@ impl std::fmt::Debug for Ctx {
 pub struct Stats {
     read_skips: AtomicU64,
     bytes_lost: AtomicU64,
-    units_blanked: AtomicU64,
+    sectors_blanked: AtomicU64,
     resync_dropped: AtomicU64,
 }
 
@@ -81,7 +81,10 @@ impl Stats {
         LossReport {
             read_skips: self.read_skips.load(Ordering::Relaxed),
             bytes_lost: self.bytes_lost.load(Ordering::Relaxed),
-            units_blanked: self.units_blanked.load(Ordering::Relaxed),
+            units_blanked: self
+                .sectors_blanked
+                .load(Ordering::Relaxed)
+                .div_ceil(crate::sector::deferred::UNIT_SECTORS),
             resync_dropped: self.resync_dropped.load(Ordering::Relaxed),
         }
     }
@@ -93,8 +96,8 @@ impl Stats {
         self.bytes_lost.fetch_add(bytes, Ordering::Relaxed);
     }
 
-    pub(crate) fn add_blanked(&self, units: u64) {
-        self.units_blanked.fetch_add(units, Ordering::Relaxed);
+    pub(crate) fn add_blanked(&self, sectors: u64) {
+        self.sectors_blanked.fetch_add(sectors, Ordering::Relaxed);
     }
 
     pub(crate) fn add_resync_dropped(&self, frames: u64) {
@@ -110,7 +113,8 @@ pub struct LossReport {
     pub read_skips: u64,
     /// Bytes those losses cost (blanked AACS units are not included).
     pub bytes_lost: u64,
-    /// Damaged AACS units blanked (each one whole 6144-byte unit of zeros).
+    /// Damaged encrypted data blanked, in 6144-byte AACS units of zeros. HD DVD blanks
+    /// single 2048-byte packs: three make one unit, and the total is rounded up.
     pub units_blanked: u64,
     /// Video frames dropped after a gap until the next keyframe.
     pub resync_dropped: u64,

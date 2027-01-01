@@ -15,6 +15,8 @@ pub enum Event<'a> {
     /// A read error at `lba` was zero-filled and skipped (skip-errors policy).
     SectorSkipped { lba: u64 },
     /// `units` damaged AACS units in the read starting at `lba` were blanked and counted.
+    /// HD DVD packs count three to a unit, rounded up per read, so the sum may exceed
+    /// `LossReport::units_blanked`.
     UnitBlanked { lba: u64, units: u64 },
     /// The adaptive live read batch changed to `new_size` sectors.
     BatchSizeChanged {

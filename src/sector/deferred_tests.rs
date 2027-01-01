@@ -48,7 +48,7 @@ fn job(lba: u32, mapped: (u32, u32), tally: &Tally) -> Job {
 
 fn tally() -> Tally {
     Tally {
-        blanked: Arc::default(),
+        blanked: Blanked::default(),
         ctx: None,
     }
 }
@@ -135,7 +135,7 @@ fn run_decrypts_exactly_as_the_read_would_have() {
     assert_ne!(pool, cleared(&plain), "nothing decrypted before the stage");
     run(&mut pool, jobs).expect("run");
     assert_eq!(pool, cleared(&plain));
-    assert_eq!(t.blanked.load(Ordering::Relaxed), 0);
+    assert_eq!(t.blanked.units(), 0);
 }
 
 // An encrypted unit no map range keys fails the batch, as the in-place decrypt does.
@@ -202,12 +202,12 @@ fn blanked_units_count_into_the_tally_and_the_run() {
             }
         }));
     let t = Tally {
-        blanked: Arc::default(),
+        blanked: Blanked::default(),
         ctx: Some(ctx.clone()),
     };
     t.add(30, 0);
-    t.add(30, 2);
-    assert_eq!(t.blanked.load(Ordering::Relaxed), 2);
+    t.add(30, 6);
+    assert_eq!(t.blanked.units(), 2);
     assert_eq!(ctx.stats.snapshot().units_blanked, 2);
     assert_eq!(
         *seen.lock().unwrap(),
@@ -299,7 +299,7 @@ fn a_job_counts_the_unit_it_blanks() {
             .iter()
             .all(|&b| b == 0)
     );
-    assert_eq!(t.blanked.load(Ordering::Relaxed), 1);
+    assert_eq!(t.blanked.units(), 1);
 }
 
 #[test]

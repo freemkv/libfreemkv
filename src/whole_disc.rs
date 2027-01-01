@@ -406,6 +406,10 @@ impl<S: SectorSource> UnitAligned<crate::sector::DecryptingSectorSource<S>> {
     pub fn blanked_units(&self) -> u64 {
         self.inner.blanked_units()
     }
+
+    pub(crate) fn blanked_bytes(&self) -> u64 {
+        self.inner.blanked_bytes()
+    }
     #[cfg(test)]
     pub(crate) fn inner(&self) -> &S {
         self.inner.inner()
@@ -413,7 +417,7 @@ impl<S: SectorSource> UnitAligned<crate::sector::DecryptingSectorSource<S>> {
     pub(crate) fn observe(&mut self, ctx: &crate::ctx::Ctx) {
         self.inner.observe(ctx);
     }
-    pub(crate) fn blanked_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+    pub(crate) fn blanked_counter(&self) -> crate::sector::deferred::Blanked {
         self.inner.blanked_counter()
     }
 }

@@ -78,7 +78,7 @@ pub struct PipelinedPesStream {
     /// The op's stop token; a never-cancelled stand-in when there is none.
     halt: crate::halt::Halt,
     /// Damaged AACS units the decrypting reader blanked (reported as loss).
-    blanked: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    blanked: crate::sector::deferred::Blanked,
     /// The one video `stream_id` routed, other video ids left out: `mpg://`'s, or an HD DVD
     /// title's own until the video moves to another.
     video_stream_id: Option<u8>,
@@ -220,7 +220,7 @@ impl PipelinedPesStream {
             field_merge,
             header_gate: super::header_gate::HeaderGate::default(),
             halt: crate::halt::Halt::new(),
-            blanked: std::sync::Arc::default(),
+            blanked: crate::sector::deferred::Blanked::default(),
             read_loss: None,
             video_stream_id: own_video_id,
             own_video_id,
@@ -245,10 +245,7 @@ impl PipelinedPesStream {
     }
 
     // The decrypting reader's blanked-unit counter, reported as `errors` / `lost_bytes`.
-    pub(crate) fn with_blanked(
-        mut self,
-        blanked: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    ) -> Self {
+    pub(crate) fn with_blanked(mut self, blanked: crate::sector::deferred::Blanked) -> Self {
         self.blanked = blanked;
         self
     }
@@ -614,18 +611,13 @@ impl PesSource for PipelinedPesStream {
         // program stream's video it could not carry.
         let dropped: u64 = self.resync.iter().map(|g| g.dropped_total()).sum();
         let skips = self.read_loss.as_ref().map_or(0, |l| l.skips());
-        skips
-            + self.blanked.load(std::sync::atomic::Ordering::Relaxed)
-            + dropped
-            + u64::from(self.video_left_out)
+        skips + self.blanked.units() + dropped + u64::from(self.video_left_out)
     }
 
     fn lost_bytes(&self) -> u64 {
-        // Zero-filled read errors, plus each blanked unit: one whole aligned unit of zeros
-        // (KS-2: 6144 bytes).
-        let blanked = self.blanked.load(std::sync::atomic::Ordering::Relaxed);
+        // Zero-filled read errors, plus what the decrypting reader blanked.
         let skipped = self.read_loss.as_ref().map_or(0, |l| l.bytes());
-        skipped + blanked * crate::aacs::content::ALIGNED_UNIT_LEN as u64
+        skipped + self.blanked.bytes()
     }
 
     fn config_changes(&self) -> Vec<(usize, u64)> {

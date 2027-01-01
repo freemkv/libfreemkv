@@ -1174,7 +1174,11 @@ fn a_known_hd_cpi_is_carried_without_a_look_back() {
     hd_read(&mut dec, 0, 4).unwrap();
     hd_read(&mut dec, 4, 4).unwrap();
     assert_eq!(dec.inner().reads, [(0, 4), (4, 4)]);
-    assert_eq!(dec.blanked_units(), 7, "encrypted packs without a CPI");
+    assert_eq!(
+        dec.blanked_bytes(),
+        7 * 2048,
+        "encrypted packs without a CPI"
+    );
 }
 
 // The blanked tally is in 6144-byte units: seven 2048-byte packs are three, not seven.
@@ -1223,7 +1227,7 @@ fn a_bad_sector_does_not_hide_a_nearer_nv_pck() {
     let mut dec = hd_reader(enc, at(99));
     let got = hd_read(&mut dec, 100, 3).expect("damage never fails the read");
     assert!(got.iter().all(|&b| b == 0));
-    assert_eq!(dec.blanked_units(), 3);
+    assert_eq!(dec.blanked_bytes(), 3 * 2048);
     assert!(dec.inner().reads.len() <= 3, "{:?}", dec.inner().reads);
 }
 
@@ -1247,7 +1251,7 @@ fn an_hd_look_back_that_found_nothing_is_not_repeated() {
         [(103, 3), (106, 3), (109, 6)],
         "nothing but the reads asked for"
     );
-    assert_eq!(dec.blanked_units(), 9);
+    assert_eq!(dec.blanked_bytes(), 9 * 2048);
     hd_read(&mut dec, 103, 3).unwrap();
     assert!(dec.inner().reads.len() > before + 4, "it looked back again");
 }
@@ -1297,7 +1301,7 @@ fn an_hd_cpi_from_before_a_hole_is_checked_in_a_later_read() {
         let got = hd_read(dec, 12, 6).unwrap();
         assert!(packs(&got, 0, 3).iter().all(|&b| b == 0), "{how}");
         assert!(packs(&got, 3, 3) == packs(&plain, 15, 3), "{how}");
-        assert_eq!(dec.blanked_units(), 3, "{how}");
+        assert_eq!(dec.blanked_bytes(), 3 * 2048, "{how}");
     }
 
     // A hole that held no NV_PCK costs only itself.
@@ -1319,7 +1323,7 @@ fn hd_video_after_a_hole_goes_with_the_packs_that_can_be_checked() {
     assert!(packs(&got, 0, 8) == packs(&plain, 0, 8), "before the hole");
     assert!(packs(&got, 8, 12).iter().all(|&b| b == 0), "after it");
     assert!(packs(&got, 20, 10) == packs(&plain, 20, 10), "next NV_PCK");
-    assert_eq!(dec.blanked_units(), 8);
+    assert_eq!(dec.blanked_bytes(), 8 * 2048);
     assert_eq!(dec.inner().reads, [(0, 30)], "the read holds the stretch");
 }
 
@@ -1337,13 +1341,13 @@ fn an_hd_stretch_longer_than_a_read_has_one_verdict() {
         let got = hd_read(&mut dec, at, 6).unwrap();
         assert!(got == packs(&want, at as usize, 6), "read at {at}");
     }
-    assert_eq!(dec.blanked_units(), 8);
+    assert_eq!(dec.blanked_bytes(), 8 * 2048);
 
     for at in 12..18 {
         let mut dec = hd_reader(enc.clone(), no_fault());
         let got = hd_read(&mut dec, at, 2).unwrap();
         assert!(got == packs(&want, at as usize, 2), "starting at {at}");
-        assert_eq!(dec.blanked_units(), 2, "starting at {at}");
+        assert_eq!(dec.blanked_bytes(), 2 * 2048, "starting at {at}");
     }
 }
 
@@ -1370,7 +1374,7 @@ fn an_hd_stretch_is_judged_across_the_extents_of_its_file() {
             "read at {at}"
         );
     }
-    assert_eq!(dec.blanked_units(), 14);
+    assert_eq!(dec.blanked_bytes(), 14 * 2048);
 }
 
 // One pack that does not open is damage, and so are several beside one that does: the CPI holds.
@@ -1386,7 +1390,7 @@ fn damaged_packs_do_not_condemn_the_hd_video_beside_them() {
         }
         let mut dec = hd_reader(enc, no_fault());
         assert!(hd_read(&mut dec, 0, 20).unwrap() == want, "{bad:?}");
-        assert_eq!(dec.blanked_units(), bad.len() as u64);
+        assert_eq!(dec.blanked_bytes(), bad.len() as u64 * 2048);
     }
 }
 
@@ -1453,7 +1457,7 @@ fn an_hd_look_back_stays_in_its_file() {
     ] {
         let got = hd_read(&mut dec, 22, 1).unwrap();
         assert!(got.iter().all(|&b| b == 0), "no NV_PCK of its own file");
-        assert_eq!(dec.blanked_units(), 1);
+        assert_eq!(dec.blanked_bytes(), 2048);
     }
 }
 

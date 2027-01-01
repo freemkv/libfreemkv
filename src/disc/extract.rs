@@ -692,7 +692,7 @@ fn extract_one_file<S: SectorSource>(
         let loss = walk.loss();
         let mut accounted_loss = 0;
         loop {
-            let blanked_before = dec.blanked_units();
+            let blanked_before = dec.blanked_bytes();
             match walk.next(dec, &mut buf) {
                 Ok(false) => break,
                 Ok(true) => {}
@@ -711,10 +711,8 @@ fn extract_one_file<S: SectorSource>(
                 // holes and keep going (no abort).
                 let lost = lost.min(usable as u64);
                 file.write(&buf[..usable])?;
-                // Damaged AACS units the reader blanked are unreadable, not good bytes.
-                let unit = crate::aacs::content::ALIGNED_UNIT_LEN as u64;
-                let blanked = (dec.blanked_units() - blanked_before) * unit;
-                let blanked = blanked.min(usable as u64 - lost);
+                // Encrypted data the reader blanked is unreadable, not good bytes.
+                let blanked = (dec.blanked_bytes() - blanked_before).min(usable as u64 - lost);
                 let bad = lost + blanked;
                 fr.bytes_good = fr.bytes_good.saturating_add(usable as u64 - bad);
                 fr.bytes_unreadable = fr.bytes_unreadable.saturating_add(bad);

@@ -8,7 +8,7 @@ fn a_clone_shares_halt_and_stats() {
     let stage = ctx.clone();
     ctx.halt.cancel();
     stage.stats.add_skip(2048);
-    stage.stats.add_blanked(2);
+    stage.stats.add_blanked(6);
     stage.stats.add_resync_dropped(3);
     assert!(stage.halt.is_cancelled());
     assert_eq!(

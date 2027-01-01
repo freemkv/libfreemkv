@@ -14,6 +14,7 @@ use crate::error::{E_CSS_KEY_MISSING, Result};
 use std::sync::Arc;
 
 use super::SectorSource;
+use super::deferred::{Blanked, UNIT_SECTORS};
 
 /// Decorator: read from `inner`, then run the configured
 /// AACS / CSS decrypt over the bytes that landed in `buf`.
@@ -183,11 +184,11 @@ const CRACK_BATCH: u16 = 8192;
 
 // The blanked-unit count, shared with the stream that reports it as loss; logged once when
 // the reader is dropped, so a damaged rip never reads as clean.
-struct BlankTally(Arc<std::sync::atomic::AtomicU64>);
+struct BlankTally(Blanked);
 
 impl Drop for BlankTally {
     fn drop(&mut self) {
-        let n = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        let n = self.0.units();
         if n > 0 {
             tracing::warn!(target: "freemkv::decrypt", units = n, "{n} damaged AACS units blanked");
         }
@@ -257,7 +258,7 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
             content_ranges: None,
             key_map: None,
             arrival: None,
-            blanked: BlankTally(Arc::default()),
+            blanked: BlankTally(Blanked::default()),
             blank_tail: None,
             ctx: None,
             detect: None,
@@ -417,14 +418,20 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
         self.unit_base = None;
     }
 
-    /// Damaged AACS units this reader blanked (zero-filled) so far: flagged units no key can
-    /// open, read damage the rip carries on past.
+    /// Damaged encrypted data this reader blanked (zero-filled) so far, in 6144-byte AACS
+    /// units, rounded up (an HD DVD pack is a third of one): data no key can open, read
+    /// damage the rip carries on past.
     pub fn blanked_units(&self) -> u64 {
-        self.blanked.0.load(std::sync::atomic::Ordering::Relaxed)
+        self.blanked.0.units()
     }
 
-    /// The shared blanked-unit counter, for a stream that reports it after this reader moves.
-    pub(crate) fn blanked_counter(&self) -> Arc<std::sync::atomic::AtomicU64> {
+    /// [`blanked_units`](Self::blanked_units) in bytes, not rounded.
+    pub(crate) fn blanked_bytes(&self) -> u64 {
+        self.blanked.0.bytes()
+    }
+
+    /// The shared blanked counter, for a stream that reports it after this reader moves.
+    pub(crate) fn blanked_counter(&self) -> Blanked {
         self.blanked.0.clone()
     }
 
@@ -568,7 +575,7 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
             let known = looked || run.last.is_some();
             self.hd_lead = known.then(|| (lba.saturating_add(sectors), run.last));
             self.settle_blanked(lba, &damage, proven);
-            self.count_blanked(lba, run.blanked);
+            self.count_blanked(lba, run.blanked as u64);
             return Ok(n);
         }
         if let Some(map) = self.key_map.clone() {
@@ -594,7 +601,7 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
                 content_ref,
             )?;
             self.settle_blanked(lba, &damage, proven);
-            self.count_blanked(lba, blanked);
+            self.count_blanked(lba, blanked as u64 * UNIT_SECTORS);
             return Ok(n);
         }
 
@@ -884,8 +891,8 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
     // The read succeeded: count what it blanked before the keyed decrypt, and `proven`.
     fn settle_blanked(&mut self, lba: u32, damage: &Damage, proven: usize) {
         self.blank_tail = damage.tail;
-        self.count_blanked(lba, damage.units);
-        self.count_blanked(lba, proven);
+        self.count_blanked(lba, damage.units as u64 * UNIT_SECTORS);
+        self.count_blanked(lba, proven as u64 * UNIT_SECTORS);
     }
 
     /// What the last NV_PCK before a read at `lba`, in file order, says: carried from the read it
@@ -974,8 +981,8 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
         Ok((None, true))
     }
 
-    fn count_blanked(&self, lba: u32, n: usize) {
-        super::deferred::count_blanked(&self.blanked.0, self.ctx.as_ref(), lba, n);
+    fn count_blanked(&self, lba: u32, sectors: u64) {
+        super::deferred::count_blanked(&self.blanked.0, self.ctx.as_ref(), lba, sectors);
     }
 
     // Where a deferred unit decrypt counts what it blanks: this reader's tally and run.
