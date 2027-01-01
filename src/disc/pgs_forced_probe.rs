@@ -8,14 +8,13 @@
 //! over each extent as sample windows ([`plan_windows`]). [`StopReason`] narrows what a
 //! truncated read may assert.
 
-use super::dvd_forced_probe::shared_sectors;
 use crate::disc::{Codec, DiscTitle, Stream};
 use crate::error::Error;
 use crate::mux::codec::CodecParser;
 use crate::mux::codec::pgs::{DEMOTE_MIN_DISPLAY_SETS, ForcedTracker, PgsParser};
 use crate::mux::ts::TsDemuxer;
 use crate::sector::SectorSource;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 // Ranges the sampled-sector bookkeeping walked, for the tests.
@@ -243,8 +242,8 @@ pub(crate) struct ForcedProbeCache {
     evidence: HashMap<(u32, u32, u16), CachedEvidence>,
     // Extents a read failed in, as (start, sectors).
     failed: HashMap<(u32, u32), FailedExtent>,
-    // Sectors sampled so far, as sorted and merged (start, sectors).
-    seen: Vec<(u32, u32)>,
+    // Sectors sampled so far: start -> sectors, never touching. A title costs its own cells only.
+    seen: BTreeMap<u32, u32>,
     // Sectors read for titles that mostly sample those again.
     repeated: u32,
     warned: bool,
@@ -260,6 +259,45 @@ const REPEAT_BUDGET_SECTORS: u32 = if cfg!(test) {
 } else {
     64 * PROBE_BUDGET_SECTORS
 };
+
+// Sectors of `cells` (sorted and merged) that `seen` holds.
+fn seen_sectors(seen: &BTreeMap<u32, u32>, cells: &[(u32, u32)]) -> u64 {
+    let end = |at: u32, n: u32| u64::from(at) + u64::from(n);
+    let mut shared = 0;
+    for &(at, n) in cells {
+        let first = seen.range(..=at).next_back().map_or(at, |(&s, _)| s);
+        for (&s, &m) in seen.range(first..) {
+            #[cfg(test)]
+            SEEN_STEPS.with(|c| c.set(c.get() + 1));
+            if u64::from(s) >= end(at, n) {
+                break;
+            }
+            shared += end(s, m)
+                .min(end(at, n))
+                .saturating_sub(u64::from(s.max(at)));
+        }
+    }
+    shared
+}
+
+// Adds `cells` to `seen`, joined with what they touch.
+fn note_seen(seen: &mut BTreeMap<u32, u32>, cells: &[(u32, u32)]) {
+    for &(at, n) in cells {
+        let (mut from, mut to) = (at, at.saturating_add(n));
+        while let Some((s, e)) = seen
+            .range(..=to)
+            .next_back()
+            .map(|(&s, &m)| (s, s.saturating_add(m)))
+            .filter(|&(_, e)| e >= from)
+        {
+            #[cfg(test)]
+            SEEN_STEPS.with(|c| c.set(c.get() + 1));
+            seen.remove(&s);
+            (from, to) = (from.min(s), to.max(e));
+        }
+        seen.insert(from, to - from);
+    }
+}
 
 impl ForcedProbeCache {
     pub(crate) fn new() -> Self {
@@ -630,9 +668,7 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
     cells.sort_unstable();
     let cells = crate::udf::merge_ranges(&cells);
     let total: u64 = cells.iter().map(|c| u64::from(c.1)).sum();
-    let repeat = shared_sectors(&cells, &cache.seen) * 2 > total;
-    #[cfg(test)]
-    SEEN_STEPS.with(|c| c.set(c.get() + cells.len() + cache.seen.len()));
+    let repeat = seen_sectors(&cache.seen, &cells) * 2 > total;
     if repeat && cache.repeated >= REPEAT_BUDGET_SECTORS {
         if !std::mem::replace(&mut cache.warned, true) {
             tracing::warn!(
@@ -883,9 +919,7 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
     if repeat {
         cache.repeated = cache.repeated.saturating_add(sectors_read);
     }
-    cache.seen.extend_from_slice(&cells);
-    cache.seen.sort_unstable();
-    cache.seen = crate::udf::merge_ranges(&cache.seen);
+    note_seen(&mut cache.seen, &cells);
 
     let conclusive = stop.absence_is_conclusive();
     let verdicts = verdicts(&evidence, conclusive);

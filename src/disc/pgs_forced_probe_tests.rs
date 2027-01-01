@@ -2631,3 +2631,12 @@ fn a_title_costs_its_own_cells_not_the_whole_list() {
     let steps = SEEN_STEPS.with(std::cell::Cell::get);
     assert!(steps <= 100, "{steps}");
 }
+
+#[test]
+fn sampled_sectors_are_counted_as_merged_ranges() {
+    let mut seen = std::collections::BTreeMap::new();
+    note_seen(&mut seen, &[(0, 10), (20, 10)]);
+    note_seen(&mut seen, &[(10, 10)]);
+    assert!(seen.iter().eq([(&0, &30)]), "{seen:?}");
+    assert_eq!(seen_sectors(&seen, &[(5, 10), (28, 10)]), 12);
+}
