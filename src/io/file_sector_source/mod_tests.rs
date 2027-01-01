@@ -242,29 +242,22 @@ fn read_sectors_advances_the_drop_window() {
     );
 }
 
-// Additional coverage. count==0 must short-circuit to Ok(0) before any
-// seek/read, even at an out-of-range LBA — Ok(0) alone doesn't prove it,
-// so we assert the file cursor is unmoved instead.
+// Reads are positioned, so only the drop window shows that none was made.
 #[test]
 fn zero_count_returns_zero_no_io() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("zc.iso");
     make_iso(&path, 4);
     let mut src = FileSectorSource::open(&path).unwrap();
-    let before = src.file.stream_position().expect("cursor readable");
-    assert_eq!(before, 0, "a freshly opened file starts at offset 0");
     // LBA far past EOF — must not matter because count==0 returns early.
     let mut buf = [0u8; 1];
     let n = src.read_sectors(1_000_000, 0, &mut buf, false).unwrap();
     assert_eq!(n, 0);
     assert_eq!(
-        src.file.stream_position().expect("cursor readable"),
-        before,
-        "count == 0 must return before the seek — an unmoved cursor is the \
-             only observable proof that no I/O was issued"
+        src.drop_window,
+        (0, 0),
+        "count == 0 must return before any read"
     );
-    // And the drop-window accounting must not have advanced either.
-    assert_eq!(src.drop_window, (0, 0));
 }
 
 // Reading past EOF must ERROR, never a partial/short count — the "never

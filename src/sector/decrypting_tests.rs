@@ -245,9 +245,16 @@ fn css_unscrambled_sector_passes_through() {
     for (i, b) in template.iter_mut().enumerate() {
         *b = (i as u8).wrapping_mul(13).wrapping_add(7);
     }
-    // Byte 0x14: clear the scramble-control bits (bits 4-5) so the
-    // descrambler treats the sector as already in the clear.
-    template[0x14] = 0x00;
+    // The PES scramble bits are clear, so the descrambler leaves this DVD pack alone.
+    template[0..4].copy_from_slice(&[0, 0, 1, 0xBA]);
+    template[4] = 0x44;
+    template[0x0D] = 0xF8;
+    template[0x0E..0x12].copy_from_slice(&[0, 0, 1, 0xE0]);
+    template[0x14] = 0x80;
+    assert!(crate::css::scrambled_at(&template).is_none());
+    let mut flagged = template;
+    flagged[0x14] = 0xB0;
+    assert_eq!(crate::css::scrambled_at(&flagged), Some(0x14));
     let expected = template;
 
     let mut wrapped = DecryptingSectorSource::new(

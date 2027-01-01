@@ -364,3 +364,20 @@ fn sector_bytes_clip_at_the_real_length() {
         .unwrap();
     assert_eq!(out, data);
 }
+
+// The head read and the rest after it are the file, with nothing skipped or repeated.
+#[test]
+fn into_rest_hands_over_exactly_what_the_head_left() {
+    let data = noise(1200 * SECTOR_BYTES - 500);
+    let mut padded = data.clone();
+    padded.resize(1200 * SECTOR_BYTES, 0);
+    let src = crate::test_util::MemSource::new(padded.clone());
+    let mut reader = SectorBytes::new(src, data.len() as u64);
+    let mut got = vec![0u8; 1024 * 1024];
+    std::io::Read::read_exact(&mut reader, &mut got).unwrap();
+    let (_src, rest, next) = reader.into_rest();
+    assert_eq!(next, 1020);
+    got.extend(rest);
+    got.extend_from_slice(&padded[next as usize * SECTOR_BYTES..data.len()]);
+    assert!(got == data);
+}

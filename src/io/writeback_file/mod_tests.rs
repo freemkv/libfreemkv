@@ -183,12 +183,14 @@ fn new_tracks_initial_position() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("pos-init.bin");
     std::fs::write(&p, b"0123456789").unwrap();
-    let mut w = WritebackFile::open(&p).unwrap();
-    let start = w.stream_position().unwrap();
-    assert_eq!(start, 0, "freshly opened file should start at offset 0");
+    let mut file = OpenOptions::new().write(true).open(&p).unwrap();
+    file.seek(SeekFrom::Start(4)).unwrap();
+    let mut w = WritebackFile::new(file).unwrap();
+    assert_eq!(w.pos, 4);
     w.write_all(b"XY").unwrap();
-    let after = w.stream_position().unwrap();
-    assert_eq!(after, 2, "pos must advance by written length");
+    assert_eq!(w.pos, 6, "pos must advance by written length");
+    drop(w);
+    assert_eq!(read_back(&p), b"0123XY6789");
 }
 
 // Seek past EOF then write must create a sparse hole reading back as

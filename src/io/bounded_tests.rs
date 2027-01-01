@@ -133,8 +133,7 @@ fn bounded_syscall_halt_leaks_worker_without_blocking() {
         while !rel.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(5));
         }
-        drop(held);
-        1u8
+        held
     });
     let returned = Instant::now();
     let cancelled_at = canceller.join().unwrap();

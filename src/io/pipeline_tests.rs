@@ -920,7 +920,7 @@ fn send_with_halt_fails_fast_once_apply_has_failed() {
     pipe.send_with_halt(0u64, &halt, deadline)
         .expect("the first send lands");
     let until = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < until && applied.load(Ordering::SeqCst) == 0 {
+    while Instant::now() < until && !pipe.consumer_failed() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(applied.load(Ordering::SeqCst), 1, "apply ran and failed");

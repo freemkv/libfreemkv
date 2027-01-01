@@ -65,6 +65,11 @@ fn writeback_file_create_with_size_hint_preallocates() {
 
     let mut wf = WritebackFile::create_with_size_hint(&path, hint).expect("create_with_size_hint");
     wf.write_all(&[0xAB; 4096]).expect("write header");
+    // F_PREALLOCATE reserves the hint's extents (st_blocks is in 512-byte units); the
+    // call is best-effort in production, so only this check observes it. `sync_all` frees
+    // what went unused.
+    let reserved = std::fs::metadata(&path).expect("stat");
+    let allocated = std::os::unix::fs::MetadataExt::blocks(&reserved) * 512;
     wf.sync_all().expect("sync_all");
     drop(wf);
 
@@ -76,9 +81,6 @@ fn writeback_file_create_with_size_hint_preallocates() {
         4096,
         "reported length should equal bytes written"
     );
-    // F_PREALLOCATE reserves the hint's extents (st_blocks is in 512-byte units); the
-    // call is best-effort in production, so only this check observes it.
-    let allocated = std::os::unix::fs::MetadataExt::blocks(&meta) * 512;
     assert!(
         allocated >= hint,
         "hint not preallocated: {allocated} bytes"

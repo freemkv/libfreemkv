@@ -33,9 +33,6 @@ impl LiveRead {
         _raw: bool,
         ctx: &Ctx,
     ) -> io::Result<Self> {
-        if batch == 0 {
-            return Err(Error::MuxBatchSectorsZero.into());
-        }
         let unit_align = match keys {
             crate::decrypt::DecryptKeys::Aacs { .. } => 3,
             _ => 1,
@@ -251,7 +248,7 @@ fn zero_batch_is_rejected_not_an_endless_zero_read() {
     let iso = dir.path().join("t.iso");
     std::fs::write(&iso, vec![0u8; 4 * 2048]).unwrap();
     let src = crate::io::file_sector_source::FileSectorSource::open(&iso).unwrap();
-    let res = LiveRead::new(
+    let mut s = LiveRead::new(
         Box::new(src),
         synthetic_title(4),
         crate::decrypt::DecryptKeys::None,
@@ -259,8 +256,11 @@ fn zero_batch_is_rejected_not_an_endless_zero_read() {
         ContentFormat::BdTs,
         false,
         &crate::ctx::Ctx::default(),
-    );
-    let err = res.err().expect("batch_sectors 0 must be rejected");
+    )
+    .unwrap();
+    let err = s
+        .fill_extents()
+        .expect_err("batch_sectors 0 must be rejected");
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     assert_eq!(crate::error::error_code(&err), Some(9085));
 }
@@ -870,6 +870,13 @@ fn aacs_reads_stay_unit_aligned_and_skip_whole_units() {
         unit_keys: vec![(0, [0u8; 16])],
         format: crate::disc::ContentFormat::BdTs,
     };
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rec = seen.clone();
+    let ctx = Ctx::default().with_events(std::sync::Arc::new(move |e: &Event<'_>| {
+        if let Event::SectorSkipped { lba } = *e {
+            rec.lock().unwrap().push(lba);
+        }
+    }));
     let stream = LiveRead::new(
         Box::new(reader),
         title,
@@ -877,7 +884,7 @@ fn aacs_reads_stay_unit_aligned_and_skip_whole_units() {
         8,
         ContentFormat::BdTs,
         false,
-        &crate::ctx::Ctx::default(),
+        &ctx,
     )
     .unwrap();
     // AACS decrypts only through a key map; without one every read is a decrypt refusal.
@@ -885,11 +892,6 @@ fn aacs_reads_stay_unit_aligned_and_skip_whole_units() {
     let mut stream = stream;
     stream.reader = crate::keys::test_keyed_source(stream.reader, map);
     stream.skip_errors = true;
-    assert_eq!(
-        stream.unit_align, ALIGN as u16,
-        "AACS keys must set unit_align=3"
-    );
-
     // Drive fill_extents to EOF (no PES demux needed — we observe the
     // raw read pattern directly).
     let ext_start = 0u32;
@@ -903,6 +905,9 @@ fn aacs_reads_stay_unit_aligned_and_skip_whole_units() {
         guard += 1;
         assert!(guard < 1000, "fill_extents did not reach EOF");
     }
+
+    assert_eq!(*seen.lock().unwrap(), vec![12]);
+    assert_eq!(stream.errors, 1);
 
     let reads = log.lock().unwrap();
     assert!(!reads.is_empty(), "expected at least one read");
@@ -979,8 +984,6 @@ fn unencrypted_single_sector_skip_works() {
     )
     .unwrap();
     stream.skip_errors = true;
-    assert_eq!(stream.unit_align, 1, "None keys must leave unit_align=1");
-
     let mut guard = 0;
     loop {
         match stream.fill_extents() {
@@ -1330,4 +1333,30 @@ fn a_unit_lost_at_the_smallest_size_ends_the_clean_streak() {
         assert!(walk.next(&mut reader, &mut buf).unwrap());
     }
     assert_eq!(walk.adaptive.streak_sectors, 0);
+}
+
+// An extent tail shorter than one unit is read as is, not widened past the extent.
+#[test]
+fn an_aacs_tail_below_one_unit_is_read_as_is() {
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reader = RecordingReader {
+        capacity: 100,
+        bad_sector: u32::MAX,
+        log: log.clone(),
+    };
+    let keys = crate::decrypt::DecryptKeys::Aacs {
+        unit_keys: vec![(0, [0u8; 16])],
+        format: ContentFormat::BdTs,
+    };
+    let map = crate::keys::test_key_map(vec![(0, 8, 0, crate::decrypt::Phase::All)]);
+    let dec = crate::sector::DecryptingSectorSource::new(reader, keys);
+    let mut reader = crate::keys::test_keyed_source(dec, map);
+    let policy = ReadPolicy::Live {
+        batch: 8,
+        skip_errors: false,
+    };
+    let mut walk = walk_over(8, policy, 3, &Ctx::default());
+    let mut buf = Vec::new();
+    while walk.next(&mut reader, &mut buf).unwrap() {}
+    assert_eq!(*log.lock().unwrap(), vec![(0, 6), (6, 2)]);
 }

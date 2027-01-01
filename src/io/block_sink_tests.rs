@@ -66,3 +66,20 @@ fn a_whole_batch_is_written_through() {
     sink.write_at(0, &batch).unwrap();
     assert_eq!(std::fs::metadata(&path).unwrap().len(), batch.len() as u64);
 }
+
+// Each write lands at its sector, whether or not it follows the one before.
+#[test]
+fn sequential_and_seeking_writes_keep_the_position() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.iso");
+    let mut sink = open_block_sink(&format!("iso://{}", path.display())).unwrap();
+    for (lba, byte) in [(0u64, 1u8), (2, 3), (3, 4), (1, 2)] {
+        sink.write_at(lba, &[byte; 2048]).unwrap();
+    }
+    assert_eq!(sink.finish(Finish::Complete).unwrap(), 4 * 2048);
+    let got = std::fs::read(&path).unwrap();
+    assert_eq!(got.len(), 4 * 2048);
+    for (sector, byte) in got.chunks(2048).zip(1u8..) {
+        assert!(sector.iter().all(|&b| b == byte), "sector {byte}");
+    }
+}

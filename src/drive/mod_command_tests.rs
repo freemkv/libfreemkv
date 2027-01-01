@@ -2794,3 +2794,24 @@ fn a_returned_drive_that_could_not_be_asked_is_asked_again() {
         assert!(matches!(r, Ok(2048)), "stop {stop}: {r:?}");
     }
 }
+
+// The unit head outside the read is fetched on the fast path, whatever the read asked for.
+#[test]
+fn the_unit_head_is_fetched_with_the_short_timeout() {
+    use crate::sector::SectorSource;
+    let RecordingHarness {
+        drive: mut d,
+        cdb,
+        timeouts: to,
+    } = recording(TransportOutcome::Ok(2048));
+    d.set_bus_stage(crate::sector::bus_removal::BusStage::AacsHostKey(
+        [0x5A; 16],
+    ));
+    d.set_bus_content_ranges(std::sync::Arc::from(
+        vec![(299u32, 3u32)].into_boxed_slice(),
+    ));
+    let mut buf = vec![0u8; 2048];
+    d.read_sectors(300, 1, &mut buf, true).unwrap();
+    assert_eq!(&cdb.lock().unwrap()[2..6], &299u32.to_be_bytes());
+    assert_eq!(*to.lock().unwrap(), crate::scsi::READ_TIMEOUT_MS);
+}

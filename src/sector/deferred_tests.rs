@@ -142,12 +142,23 @@ fn run_decrypts_exactly_as_the_read_would_have() {
 #[test]
 fn run_fails_on_the_first_job_that_fails() {
     let plain = plain_units(2);
-    let mut pool = encrypted(&plain);
+    let image = encrypted(&plain);
+    let mut pool = image.clone();
     let armed = arm(&mut pool, plain.len());
     let t = tally();
-    assert!(try_defer(&pool, || job(0, (300, 303), &t)));
+    assert!(try_defer(&pool[..ALIGNED_UNIT_LEN], || job(
+        0,
+        (300, 303),
+        &t
+    )));
+    assert!(try_defer(&pool[ALIGNED_UNIT_LEN..], || job(3, (0, 6), &t)));
     let jobs = armed.finish(&pool).expect("finish");
     assert!(matches!(run(&mut pool, jobs), Err(Error::DecryptFailed)));
+    assert_eq!(
+        pool[ALIGNED_UNIT_LEN..],
+        image[ALIGNED_UNIT_LEN..],
+        "ran on"
+    );
 }
 
 // `settle` runs the jobs inside the slice it is given now and leaves the others queued.
@@ -264,4 +275,57 @@ fn an_armed_keyed_read_defers_and_runs_to_the_same_bytes() {
     assert_eq!(jobs.len(), 1);
     run(&mut pool, jobs).unwrap();
     assert_eq!(pool, cleared(&plain));
+}
+
+// The stage's job counts what it blanks: the read itself counted nothing of it.
+#[test]
+fn a_job_counts_the_unit_it_blanks() {
+    let plain = plain_units(4);
+    let mut pool = encrypted(&plain);
+    let unit = &mut pool[2 * ALIGNED_UNIT_LEN..3 * ALIGNED_UNIT_LEN];
+    crate::test_util::damage_unit_seed(unit);
+    unit[4] = 0x47;
+    let armed = arm(&mut pool, plain.len());
+    let t = tally();
+    let map = AacsKeyMap::from_ranges_phased(vec![(0, 12, 0, crate::decrypt::Phase::Even)]);
+    assert!(try_defer(&pool, || Job {
+        map: Arc::new(map),
+        ..job(0, (0, 12), &t)
+    }));
+    let jobs = armed.finish(&pool).expect("finish");
+    run(&mut pool, jobs).expect("damage is blanked, not an error");
+    assert!(
+        pool[2 * ALIGNED_UNIT_LEN..3 * ALIGNED_UNIT_LEN]
+            .iter()
+            .all(|&b| b == 0)
+    );
+    assert_eq!(t.blanked.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn a_deferred_read_keeps_the_readers_content_ranges() {
+    use crate::sector::{DecryptingSectorSource, Keying, SectorSource};
+    let plain = plain_units(2);
+    let image = encrypted(&plain);
+    let keys = DecryptKeys::Aacs {
+        unit_keys: vec![(0, KEY)],
+        format: crate::disc::ContentFormat::BdTs,
+    };
+    let map = Arc::new(AacsKeyMap::key_zero_over(&[(0, 6)]));
+    let mut r = DecryptingSectorSource::new(
+        crate::test_util::MemSource::new(image.clone()),
+        Keying::ring(keys, map, None),
+    )
+    .with_content_ranges(Arc::from(vec![(0u32, 3u32)]));
+    r.set_unit_base(0);
+    let mut pool = vec![0u8; plain.len()];
+    let armed = arm(&mut pool, plain.len());
+    r.read_sectors(0, 6, &mut pool, false).unwrap();
+    let jobs = armed.finish(&pool).unwrap();
+    run(&mut pool, jobs).unwrap();
+    assert_eq!(
+        pool[..ALIGNED_UNIT_LEN],
+        cleared(&plain)[..ALIGNED_UNIT_LEN]
+    );
+    assert_eq!(pool[ALIGNED_UNIT_LEN..], image[ALIGNED_UNIT_LEN..]);
 }

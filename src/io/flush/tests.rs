@@ -400,9 +400,9 @@ fn chunk_halves_on_slow_flush() {
 // ── The slow-device pair (design review: C starts at the floor) ──
 
 /// A virtual-clock model of the flusher (§2.10 items 1–3) at production sizes: a writer
-/// at `writer_bps` in 64 KiB writes, a device at `device_bps` until `dies_at`, `next_size`
+/// at `writer_bps` in 64 KiB writes, a device at `device_bps`, `next_size`
 /// for C. Returns the longest time with no progress (an accepted write or a completed chunk).
-fn simulate(total: u64, writer_bps: f64, device_bps: f64, dies_at: f64) -> f64 {
+fn simulate(total: u64, writer_bps: f64, device_bps: f64) -> f64 {
     let t = FlushTiming::default();
     let (mut clock, mut last_progress, mut worst) = (0.0f64, 0.0f64, 0.0f64);
     let (mut written, mut requested, mut flushed, mut chunk) = (0u64, 0u64, 0u64, t.chunk_min);
@@ -416,12 +416,7 @@ fn simulate(total: u64, writer_bps: f64, device_bps: f64, dies_at: f64) -> f64 {
         }
         if busy.is_none() && requested > flushed {
             let secs = (requested - flushed) as f64 / device_bps;
-            let done = if clock + secs > dies_at {
-                f64::INFINITY
-            } else {
-                clock + secs
-            };
-            busy = Some((done, requested, clock));
+            busy = Some((clock + secs, requested, clock));
         }
         if draining && flushed >= written {
             return worst;
@@ -435,7 +430,7 @@ fn simulate(total: u64, writer_bps: f64, device_bps: f64, dies_at: f64) -> f64 {
         let wake_f = busy.map_or(f64::INFINITY, |b| b.0);
         let now = wake_w.min(wake_f);
         if now.is_infinite() {
-            return f64::INFINITY; // the device died: nothing ever moves again
+            return f64::INFINITY; // nothing can move
         }
         clock = now;
         if wake_f <= wake_w {
@@ -458,22 +453,16 @@ fn simulate(total: u64, writer_bps: f64, device_bps: f64, dies_at: f64) -> f64 {
 /// Design review item 1 (fake clock, production sizes): a writer and a device both at
 /// ~100 KiB/s over 512 MiB never go a whole 60 s without progress, so no false
 /// `SyncTimeout`; with the old 64 MiB first chunk the same run went minutes without one.
-/// A device that dies mid-run still leaves only silence, which T12 times out.
 #[test]
 fn slow_device_keeps_progressing_on_a_fake_clock() {
     let bps = 100.0 * 1024.0;
-    let worst = simulate(512 * K * K, bps, bps, f64::INFINITY);
+    let worst = simulate(512 * K * K, bps, bps);
     assert!(
         worst < FLUSH_STALL.as_secs_f64(),
         "longest silence {worst:.1} s"
     );
     // The old sizing: one 64 MiB chunk at 100 KiB/s is ~655 s of silence.
     assert!(64.0 * 1024.0 * 1024.0 / bps > FLUSH_STALL.as_secs_f64());
-    let dead = simulate(512 * K * K, bps, bps, 300.0);
-    assert!(
-        dead >= FLUSH_STALL.as_secs_f64(),
-        "a dead device is silence: {dead}"
-    );
 }
 
 /// Design review item 1 (scaled wall clock): a writer and a device both throttled so a

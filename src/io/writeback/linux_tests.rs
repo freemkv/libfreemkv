@@ -394,14 +394,14 @@ fn slow_wait(_fd: RawFd, _off: u64, _len: u64) -> i32 {
 /// the stop design §3.1 T11, do not change without a design change.
 #[test]
 fn wait_after_timeout_degrades_never_fails() {
-    let (_f, mut p) = local_pipeline(CHUNK_BYTES_MIN);
+    let (_f, mut p) = local_pipeline(2 * CHUNK_BYTES_MIN);
     p.wait_op = slow_wait;
     p.wait_timeout = Duration::from_millis(30);
-    p.note_progress(CHUNK_BYTES_MIN);
     p.note_progress(2 * CHUNK_BYTES_MIN);
+    p.note_progress(4 * CHUNK_BYTES_MIN);
     assert!(p.skip_wait(), "a timed-out WAIT_AFTER degrades");
     assert_eq!(p.chunk_bytes, CHUNK_BYTES_MIN);
-    p.note_progress(3 * CHUNK_BYTES_MIN);
+    p.note_progress(5 * CHUNK_BYTES_MIN);
     p.finalize();
     assert!(p.error().is_none(), "a timeout is never an error");
 }

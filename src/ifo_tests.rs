@@ -1802,11 +1802,9 @@ fn tt_srpt_groups_titles_by_their_title_set() {
     assert_eq!(map[&2], vec![(20, 1)], "VTS 2 keeps its one");
 }
 
-// Pointer at 0xC4 is a SECTOR offset from VIDEO_TS.IFO start, not a byte
-// offset. Reading as bytes lands 1/2048th of the way in — a zero-filled
-// region on most discs — reporting no titles rather than failing loudly.
+// `parse_vmg_with` turns the sector pointer at 0xC4 into this offset; its own test covers that.
 #[test]
-fn tt_srpt_pointer_is_a_sector_offset_not_a_byte_offset() {
+fn parse_tt_srpt_reads_at_the_byte_offset_it_is_given() {
     for sector in [1u32, 2, 5] {
         let vmg = vmg_with_tt_srpt(sector, &[(3, 1, 1)]);
         let at_sector = parse_tt_srpt(&vmg, sector as usize * crate::consts::SECTOR_BYTES)
@@ -2408,6 +2406,7 @@ fn title_reach_of_a_looping_chain_is_unknown() {
     let chain = build_pgcit(&[reach_pgc(0, 2), reach_pgc(100, 0)]);
     let reach = title_reach(&chain, 0, 2, 0, Some(PART_1)).expect("acyclic");
     assert_eq!(reach.sectors, 20);
+    assert!((reach.secs - 20.0).abs() < 1e-6);
     assert_eq!(reach.beyond, [(100, 109)]);
     for pgcs in [
         vec![reach_pgc(0, 2), reach_pgc(100, 1)],
@@ -2810,4 +2809,17 @@ fn parse_vts_returns_the_bus_error_when_the_bup_could_hold_more_titles() {
         assert!(matches!(&r, Err(e) if e.code() == fault().code()), "{r:?}");
     }
     assert_eq!(parse(bad_sector).ok(), Some(1));
+}
+
+// An angle block's other pieces are the same play time, not more sectors to reach.
+#[test]
+fn title_reach_counts_one_angle_of_a_block() {
+    let cells: Vec<(u8, [u8; 4], u32, u32)> = [0x00u8, 0x50, 0x90, 0xD0, 0x00]
+        .iter()
+        .zip(0u32..)
+        .map(|(&category, i)| (category, bcd_secs(10), i * 10, i * 10 + 9))
+        .collect();
+    let data = build_pgcit(&[build_pgc(bcd_secs(50), &cells, &[1], None)]);
+    let reach = title_reach(&data, 0, 1, 0, Some(PART_1)).expect("one PGC");
+    assert_eq!(reach.sectors, 30);
 }

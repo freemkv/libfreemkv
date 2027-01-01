@@ -1672,3 +1672,27 @@ fn live_reads_never_defer_their_decrypt() {
         assert_eq!(stage_runs(), before, "no deferred decrypt");
     });
 }
+
+#[test]
+fn a_byte_view_serves_its_prefix_first() {
+    let extents = vec![Extent {
+        start_lba: 4,
+        sector_count: 4,
+    }];
+    let policy = crate::sector::read_stage::ReadPolicy::Image { batch: 2 };
+    let view = ByteView {
+        prefix: vec![0xAA; 700],
+        len: 3 * 2048 + 100,
+    };
+    let source = PatternSource { capacity: 16 };
+    let (mut pf, _loss) =
+        PrefetchedSectorSource::file_bytes(source, extents, policy, &Ctx::default(), view)
+            .expect("spawn");
+    let (got, last) = drain_direct(&mut pf, 2, 16);
+    assert!(matches!(last, Ok(0)), "{last:?}");
+    let mut want = vec![0xAA; 700];
+    for (tag, len) in [(4u8, 2048), (5, 2048), (6, 2048), (7, 100)] {
+        want.extend(std::iter::repeat_n(tag, len));
+    }
+    assert!(got == want, "{} bytes", got.len());
+}
