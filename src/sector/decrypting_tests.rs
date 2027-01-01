@@ -1574,3 +1574,51 @@ fn a_loose_files_unjudged_scrambled_pack_is_refused() {
     let e = got.unwrap_err();
     assert_eq!(e.code(), crate::error::E_CSS_KEY_MISSING);
 }
+
+// 40 units of clear TS with 100 bytes cut out of unit 12, zero-padded back to whole sectors.
+fn slipped_file() -> Vec<u8> {
+    use crate::aacs::content::ALIGNED_UNIT_LEN;
+    let mut file = vec![0x11u8; 40 * ALIGNED_UNIT_LEN];
+    for p in file.chunks_mut(crate::consts::BD_SOURCE_PACKET_BYTES) {
+        p[4] = 0x47;
+    }
+    let at = 12 * ALIGNED_UNIT_LEN + 50;
+    file.drain(at..at + 100);
+    file.resize(40 * ALIGNED_UNIT_LEN, 0);
+    file
+}
+
+// A whole loose file in one read: the result, the bytes and the blanked count.
+fn read_whole_loose(file: &[u8]) -> (Result<usize>, Vec<u8>, u64) {
+    let opts = StageOptions {
+        raw: false,
+        keys: None,
+        ctx: Default::default(),
+    };
+    let src = crate::test_util::MemSource::new(file.to_vec());
+    let mut stage = DecryptingSectorSource::new(src, Keying::detect(opts));
+    let mut buf = vec![0u8; file.len()];
+    let got = stage.read_sectors(0, (file.len() / 2048) as u16, &mut buf, false);
+    (got, buf, stage.blanked_units())
+}
+
+#[test]
+fn a_slipped_loose_clear_file_passes_as_read() {
+    let file = slipped_file();
+    let (got, buf, blanked) = read_whole_loose(&file);
+    got.unwrap();
+    assert!(buf == file, "the file changed");
+    assert_eq!(blanked, 0);
+}
+
+// A unit off the grid may show a set CPI flag by chance: it still needs no key.
+#[test]
+fn a_slipped_unit_that_looks_flagged_is_no_missing_key() {
+    let mut file = slipped_file();
+    let at = 20 * crate::aacs::content::ALIGNED_UNIT_LEN;
+    file[at] |= 0xC0;
+    file[at + 4] = 0x47;
+    let (got, buf, _) = read_whole_loose(&file);
+    got.expect("clear TS needs no key");
+    assert!(buf == file, "the file changed");
+}

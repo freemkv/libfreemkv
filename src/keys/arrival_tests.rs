@@ -35,3 +35,15 @@ fn a_proof_covers_exactly_the_lbas_in_its_pieces() {
     assert!(!a.covers(99));
     assert!(!a.covers(200));
 }
+
+// A reader that began before another one proved the piece must not undo the proof.
+#[test]
+fn a_proof_never_goes_back_to_provisional() {
+    let c = ProofCache::default();
+    c.set(7, Proof::Proven(1));
+    c.set(7, Proof::Provisional(0, 9));
+    assert_eq!(c.get(7), Some(Proof::Proven(1)));
+    c.set(8, Proof::Provisional(0, 9));
+    c.set(8, Proof::Proven(0));
+    assert_eq!(c.get(8), Some(Proof::Proven(0)));
+}

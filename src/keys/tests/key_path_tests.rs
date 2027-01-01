@@ -1367,3 +1367,201 @@ fn a_unit_split_between_two_reads_is_counted_once_when_no_key_opens_it() {
     }
     assert_eq!(w.blanked_units(), 3);
 }
+
+// ── Too little to ask with ──────────────────────────────────────────────────
+
+/// HD DVD: a sample-dependent source is not asked with fewer units than it accepts, and what
+/// is refused for want of readable ones is a read error, not a missing key.
+#[test]
+fn hddvd_too_damaged_to_ask_with_is_a_read_error() {
+    let fx = hddvd_fx(&[(1, K1, 60)], &[&[0]]);
+    let mut src = fx.source();
+    let (start, end) = (fx.unit(0, 4), fx.unit(0, 20));
+    src.kill(start, end);
+    let calls = Calls::default();
+    let specs = [Spec::keydb(&[], &calls), hddvd_online(&[], &calls)];
+    let r = resolve_from(&fx, &mut src, titles(&[0]), &specs);
+    assert!(calls.of("online").is_empty(), "too few units to ask with");
+    match r {
+        Err(Error::DiscRead { sector, .. }) => {
+            assert!((u64::from(start)..u64::from(end)).contains(&sector));
+        }
+        other => panic!("expected E6000, got {other:?}"),
+    }
+}
+
+/// HD DVD probes only until one request's samples are held.
+#[test]
+fn hddvd_probing_stops_once_it_can_ask() {
+    let fx = hddvd_fx(&[(1, K1, 270), (2, K2, 270)], &[&[0], &[1]]);
+    let mut src = CountingSource::new(fx.source());
+    let log = src.log();
+    let calls = Calls::default();
+    let specs = [Spec::keydb(&[K1, K2], &calls)];
+    resolve_from(&fx, &mut src, KeyScope::WholeDisc, &specs).unwrap();
+    let inside = |&&(lba, len): &&(u32, u16)| {
+        len == 3
+            && (0..2).any(|f| {
+                let (b, n) = fx.file(f);
+                lba >= b && lba < b + n
+            })
+    };
+    let probes = log.reads().iter().filter(inside).count();
+    assert!(probes <= 12, "{probes} probe reads");
+}
+
+// ── A hole or a short tail under a stale flag ───────────────────────────────
+
+#[test]
+fn a_hole_in_a_stale_flagged_clear_unit_keeps_its_good_sectors() {
+    let mut fx = fixture(&[stream(1, 10, None)], 1, &[&[0]]);
+    flag_stale(&mut fx, 0);
+    let calls = Calls::default();
+    let set = resolve(&fx, KeyScope::WholeDisc, &[Spec::keydb(&[], &calls)]).unwrap();
+    let at = (fx.unit(0, 4) as usize + 1) * 2048;
+    fx.img.image[at..at + 2048].fill(0);
+    let mut want = fx.plain(fx.unit(0, 4), 1);
+    want[2048..4096].fill(0);
+    let mut w = set.whole_disc_reader(&fx.disc, fx.source(), None).unwrap();
+    assert_eq!(read(&mut w, &fx, 0, 4, 1).unwrap(), want);
+    assert_eq!(w.blanked_units(), 0);
+}
+
+// Unit 9 of file 0 ends after six packets, zero-padded, under a stale flag.
+fn short_tail(fx: &mut Fx) {
+    let at = fx.unit(0, 9) as usize * 2048;
+    fx.img.image[at + 6 * 192..at + ALIGNED_UNIT_LEN].fill(0);
+    fx.img.image[at] |= 0xC0;
+}
+
+#[test]
+fn a_short_stale_flagged_tail_is_clear() {
+    let mut fx = fixture(&[stream(1, 10, None)], 1, &[&[0]]);
+    short_tail(&mut fx);
+    let calls = Calls::default();
+    let set = resolve(&fx, titles(&[0]), &[Spec::keydb(&[], &calls)]).expect("clear TS");
+    assert_eq!(set.status().clear, 1);
+
+    let mut fx = fixture(&[stream(1, 10, None)], 1, &[&[0]]);
+    let set = resolve(&fx, KeyScope::WholeDisc, &[Spec::keydb(&[], &calls)]).unwrap();
+    short_tail(&mut fx);
+    let mut want = fx.plain(fx.unit(0, 9), 1);
+    want[6 * 192..].fill(0);
+    let mut w = set.whole_disc_reader(&fx.disc, fx.source(), None).unwrap();
+    assert_eq!(read(&mut w, &fx, 0, 9, 1).unwrap(), want);
+    assert_eq!(w.blanked_units(), 0);
+}
+
+// ── Thin anchor batches ─────────────────────────────────────────────────────
+
+// `n` index-1 segments of 16 units each, back to back from LBA 0.
+fn anchor_layout(n: u32) -> crate::keys::fmts::Layout {
+    const PACKETS: u32 = 16 * 32;
+    let segments = (0..n)
+        .map(|i| crate::aacs::segment::Segment {
+            index: 1,
+            start_spn: i * PACKETS,
+            end_spn: (i + 1) * PACKETS - 1,
+        })
+        .collect();
+    crate::keys::fmts::Layout {
+        segments,
+        clip: vec![Extent {
+            start_lba: 0,
+            sector_count: n * 48,
+        }],
+        ranges: Vec::new(),
+        unresolved: false,
+    }
+}
+
+// Three segments' worth of zeros but for the flagged `units`, each filled with its byte.
+fn anchor_image(units: &[(usize, u8)]) -> MemSource {
+    let mut image = vec![0u8; 3 * 48 * 2048];
+    for &(u, fill) in units {
+        let unit = &mut image[u * ALIGNED_UNIT_LEN..(u + 1) * ALIGNED_UNIT_LEN];
+        unit.fill(fill);
+        unit[4] = 0x47;
+    }
+    MemSource::new(image)
+}
+
+/// A batch that is mostly a filled hole is asked with only after the whole ones, so it uses up
+/// no request a whole one needs.
+#[test]
+fn a_thin_anchor_batch_does_not_use_up_the_requests() {
+    use crate::keys::fmts::{Anchor, anchor};
+    let mut units: Vec<(usize, u8)> = [0, 1, 16, 17].map(|u| (u, 0xC0)).to_vec();
+    units.extend((32..48).map(|u| (u, 0xC0)));
+    let r = anchor(
+        &mut anchor_image(&units),
+        &anchor_layout(3),
+        None,
+        &mut |b| Ok(b.iter().all(|u| u[0] & 0xC0 != 0).then(|| vec![F1])),
+    );
+    assert!(matches!(r, Ok(Anchor::Keys(ref k)) if *k == [F1]));
+
+    // With no whole batch the thin ones are still asked with.
+    let r = anchor(
+        &mut anchor_image(&units),
+        &anchor_layout(2),
+        None,
+        &mut |_| Ok(Some(vec![F1])),
+    );
+    assert!(matches!(r, Ok(Anchor::Keys(ref k)) if *k == [F1]));
+}
+
+// ── Refusals and what they say ──────────────────────────────────────────────
+
+// File 0 under K1 and file 1 under K2, one title each, file 1 unreadable.
+fn dead_second_file() -> (Fx, Faulty) {
+    let files = [stream(1, 20, Some(K1)), stream(2, 10, Some(K2))];
+    let fx = fixture(&files, 2, &[&[0], &[1]]);
+    let src = fx.source();
+    let (d, n) = fx.file(1);
+    src.kill(d, d + n);
+    (fx, src)
+}
+
+/// Keys that open none of the files that could be read do not refuse the copy, as the unread
+/// one may open, but the loss is reported as an error.
+#[test]
+fn wrong_keys_beside_an_unread_clip_are_reported() {
+    let (fx, mut src) = dead_second_file();
+    let calls = Calls::default();
+    let specs = [Spec::keydb(&[WRONG], &calls)];
+    let (r, events) =
+        crate::testlog::capture(|| resolve_from(&fx, &mut src, KeyScope::WholeDisc, &specs));
+    r.expect("the unread file may still open");
+    let said = events.iter().filter(|e| {
+        e.target == "freemkv::keys"
+            && e.level == tracing::Level::ERROR
+            && e.field("code") == Some("7032")
+    });
+    assert_eq!(said.count(), 1);
+}
+
+#[test]
+fn a_clear_disc_with_an_unread_file_says_so() {
+    let files = [stream(1, 10, None), stream(2, 10, Some(K2))];
+    let fx = fixture(&files, 2, &[&[0], &[1]]);
+    let mut src = fx.source();
+    let (d, n) = fx.file(1);
+    src.kill(d, d + n);
+    let calls = Calls::default();
+    let mut keydb = Spec::keydb(&[], &calls);
+    keydb.fails = Some(|| Error::KeydbLoad { path: "k".into() });
+    let (r, events) =
+        crate::testlog::capture(|| resolve_from(&fx, &mut src, KeyScope::WholeDisc, &[keydb]));
+    r.expect("what could be read is clear");
+    let code = Error::KeydbLoad { path: "k".into() }.code().to_string();
+    let said = events.iter().any(|e| {
+        e.target == "freemkv::keys"
+            && e.level == tracing::Level::WARN
+            && e.field("code") == Some(code.as_str())
+            && e.field("lba")
+                .and_then(|l| l.parse::<u32>().ok())
+                .is_some_and(|l| (d..d + n).contains(&l))
+    });
+    assert!(said, "{events:?}");
+}
