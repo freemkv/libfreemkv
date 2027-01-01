@@ -46,35 +46,6 @@ fn vc1_adv_seq_bits(sh: &[u8], n: usize) -> Option<u64> {
     None
 }
 
-// Decode the advanced-profile **progressive** picture PTYPE VLC (SMPTE 421M §7.1.1.4). Only
-// valid when the sequence is progressive — interlaced uses an FCM/FPTYPE code instead.
-fn vc1_progressive_ptype(br: &mut BitReader) -> Option<CodingType> {
-    if br.read_bit()? == 0 {
-        return Some(CodingType::P); // 0
-    }
-    if br.read_bit()? == 0 {
-        return Some(CodingType::B); // 10
-    }
-    if br.read_bit()? == 0 {
-        return Some(CodingType::I); // 110
-    }
-    // 1110 = BI (intra) → I; 1111 = Skipped (predicted) → P.
-    Some(if br.read_bit()? == 0 {
-        CodingType::I
-    } else {
-        CodingType::P
-    })
-}
-
-// Measure the coding type of an advanced-profile frame from its picture header. Decodes PTYPE
-// only for a PROGRESSIVE sequence; declines (`None`) for interlaced/simple-main/unknown.
-fn vc1_frame_coding_type(frame_rbsp: &[u8], seq_header: Option<&[u8]>) -> Option<CodingType> {
-    if parse_vc1_interlace(seq_header?)? {
-        return None; // interlaced: FCM/FPTYPE not decoded here
-    }
-    vc1_progressive_ptype(&mut BitReader::new(frame_rbsp))
-}
-
 /// What an advanced-profile picture predicts from, for decodability: the PTYPE VLC, or for an
 /// interlaced sequence FCM then PTYPE or a field pair's FPTYPE (SMPTE 421M §7.1.1.4; FCM and
 /// FPTYPE as ffmpeg `vc1.c` reads them).
@@ -88,6 +59,17 @@ enum Vc1Pic {
     Bi,
     /// BI (intra, never a reference), or a BI/BI field pair.
     IntraB,
+}
+
+impl Vc1Pic {
+    // The type that orders the picture for display: a BI is shown where it is decoded, like a B.
+    fn coding_type(self) -> CodingType {
+        match self {
+            Vc1Pic::Intra => CodingType::I,
+            Vc1Pic::Predicted => CodingType::P,
+            Vc1Pic::Bi | Vc1Pic::IntraB => CodingType::B,
+        }
+    }
 }
 
 fn vc1_picture(frame_rbsp: &[u8], seq_header: Option<&[u8]>) -> Option<Vc1Pic> {
@@ -282,8 +264,13 @@ fn handle_header(
 
 impl CodecParser for Vc1Parser {
     fn parse(&mut self, pes: &PesPacket) -> Vec<Frame> {
+        super::parse_cloned(self, pes)
+    }
+
+    // A frame with no header prefix keeps the PES payload rather than copying it.
+    fn parse_into(&mut self, mut pes: PesPacket, out: &mut Vec<Frame>) {
         if pes.data.is_empty() {
-            return Vec::new();
+            return;
         }
 
         // A frame carries its PRESENTATION timestamp whatever the output: a muxer that writes
@@ -389,36 +376,6 @@ impl CodecParser for Vc1Parser {
             }
         }
 
-        // Assemble frame data: any in-band header changes + picture data from
-        // the first SC_FRAME onwards.
-        let frame_data = match frame_start {
-            Some(start) => {
-                if prefix.is_empty() {
-                    data[start..].to_vec()
-                } else {
-                    let mut out = prefix;
-                    out.extend_from_slice(&data[start..]);
-                    out
-                }
-            }
-            None => {
-                // No frame start code: if this PES carried only parameter sets
-                // (already captured into codecPrivate above), drop it rather than
-                // pass through as a bogus keyframe (mirrors H.264/HEVC).
-                if has_seq_header || has_entry_point {
-                    return Vec::new();
-                }
-                data.to_vec() // genuine picture payload with no leading 0x0D — pass through
-            }
-        };
-
-        // Measure the coding type from the picture header (advanced-profile
-        // progressive PTYPE; interlaced/simple-main declined → None). The frame
-        // RBSP begins just past the 4-byte frame start code (00 00 01 0D).
-        let coding_type = frame_start.and_then(|fs| {
-            vc1_frame_coding_type(data.get(fs + 4..)?, self.cur_seq_header.as_deref())
-        });
-
         // An entry-point picture opens a segment; a B before the segment's next anchor is
         // leading (with CLOSED_ENTRY 0 it may predict from the anchor before the entry point).
         let picture = frame_start
@@ -443,10 +400,28 @@ impl CodecParser for Vc1Parser {
             Some(Vc1Pic::IntraB) => Need::Nothing,
         };
 
+        // Assemble frame data: any in-band header changes + picture data from
+        // the first SC_FRAME onwards.
+        let frame_data = match frame_start {
+            Some(start) if prefix.is_empty() => {
+                let mut d = std::mem::take(&mut pes.data);
+                d.drain(..start);
+                d
+            }
+            Some(start) => {
+                prefix.extend_from_slice(&pes.data[start..]);
+                prefix
+            }
+            // No frame start code: a PES of only headers (already captured into codecPrivate
+            // above) is no frame, as in H.264 and HEVC.
+            None if keyframe => return,
+            // A picture payload with no leading 0x0D passes through.
+            None => std::mem::take(&mut pes.data),
+        };
+
         let frame = Frame {
-            // Coding-type only: VC-1 field order is not decoded here, so
-            // field_order() stays None — honestly absent, never guessed.
-            coding: coding_type.map(PictureInfo::coding_type_only),
+            // Coding type only: VC-1 field order is not decoded, so field_order() stays None.
+            coding: picture.map(|p| PictureInfo::coding_type_only(p.coding_type())),
             source: pes.source,
             pts_ns: ts_ns,
             keyframe,
@@ -456,7 +431,7 @@ impl CodecParser for Vc1Parser {
             data: frame_data,
             duration_ns: None,
         };
-        self.finish(explicit_pts, dts, frame, need)
+        out.extend(self.finish(explicit_pts, dts, frame, need));
     }
 
     fn flush(&mut self) -> Vec<Frame> {
