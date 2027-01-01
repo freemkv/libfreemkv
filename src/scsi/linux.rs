@@ -646,9 +646,15 @@ impl SgIoTransport {
         job.run(faulted);
     }
 
-    // The error of a failed ioctl(SG_IO).
-    fn ioctl_error(err: std::io::Error, _device: &Path) -> Error {
-        Error::IoError { source: err }
+    // The error of a failed ioctl(SG_IO). EPERM: the kernel does not let this user send this
+    // command to a block node. Every other errno stops the pass, as a lost drive does.
+    fn ioctl_error(err: std::io::Error, device: &Path) -> Error {
+        match err.raw_os_error() {
+            Some(libc::EPERM) => Error::DevicePermission {
+                path: device.display().to_string(),
+            },
+            _ => Error::IoError { source: err },
+        }
     }
 
     // Map errno from a failed open(): EACCES -> DevicePermission, ENOENT/ENXIO/

@@ -83,6 +83,16 @@ fn to_fu_result(
                 crate::error::Error::ScsiError { .. } | crate::error::Error::DiscRead { .. } => {
                     crate::drive::extract_scsi_context(&e)
                 }
+                // The system refused this one command; the drive and its bus are fine.
+                crate::error::Error::DevicePermission { .. } => {
+                    tracing::warn!(
+                        target: "freemkv::unlock",
+                        opcode = cdb.first().copied().unwrap_or(0),
+                        error = %e,
+                        "the system does not permit this unlocker command"
+                    );
+                    (crate::scsi::SCSI_STATUS_CHECK_CONDITION, None)
+                }
                 _ => (crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE, None),
             };
             if status == crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE && sense.is_none() {

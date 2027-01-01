@@ -150,6 +150,8 @@ unsafe extern "system" {
 
 pub struct SptiTransport {
     handle: isize,
+    /// The path it was opened by, for errors.
+    path: String,
     /// Largest transfer in bytes, from the adapter's length and page limits, queried once at
     /// open (see `transfer_limit`). A single READ larger than this fails `DeviceIoControl`
     /// outright, so [`crate::Drive::read`] chunks to it.
@@ -169,12 +171,19 @@ pub struct SptiTransport {
 // SptiTransport's fields are an isize HANDLE plus owned data: Send+Sync auto-derive;
 // `&mut self` on execute() enforces exclusive use, not absence of Sync.
 
-// The error of a failed pass-through.
-fn pass_through_error(_code: u32, opcode: u8, _path: &str) -> Error {
-    Error::ScsiError {
-        opcode,
-        status: super::SCSI_STATUS_TRANSPORT_FAILURE,
-        sense: None,
+// The error of a failed pass-through. The handle is open for reading and writing, so
+// ERROR_ACCESS_DENIED (5) is another program's lock on the drive.
+fn pass_through_error(code: u32, opcode: u8, path: &str) -> Error {
+    match code {
+        5 => Error::DeviceLocked {
+            path: path.to_string(),
+            kr: code,
+        },
+        _ => Error::ScsiError {
+            opcode,
+            status: super::SCSI_STATUS_TRANSPORT_FAILURE,
+            sense: None,
+        },
     }
 }
 
@@ -254,6 +263,7 @@ impl SptiTransport {
 
         Ok(SptiTransport {
             handle,
+            path: win_path,
             max_transfer,
             alignment_mask: super::sanitize_alignment_mask(alignment_mask),
             bounce: Vec::new(),
@@ -703,7 +713,7 @@ impl ScsiTransport for SptiTransport {
             // was removed in 0.13.20 — the kernel mid-layer already escalated
             // by the time DeviceIoControl returned. Caller surfaces to UX.
             let opcode = cdb.first().copied().unwrap_or(0);
-            return Err(pass_through_error(last_error, opcode, ""));
+            return Err(pass_through_error(last_error, opcode, &self.path));
         }
 
         if sptwb.spt.ScsiStatus != 0 {
