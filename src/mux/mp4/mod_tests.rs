@@ -548,6 +548,7 @@ fn colr_of(v: &VideoStream) -> Option<(u16, u16, u16, bool)> {
         1920,
         1080,
         video_colr(&DiscStream::Video(v.clone())),
+        None,
     );
     let i = stsd.windows(4).position(|w| w == b"colr")?;
     let p = &stsd[i + 4..];
@@ -870,6 +871,7 @@ fn tkhd_duration_is_seconds_times_movie_timescale_for_both_media_types() {
         codec_private: vec![0xAA, 0xBB],
         width: 1920,
         height: 1080,
+        aspect: None,
         colr: None,
         language: [0x55, 0xC4],
         audio_entry: None,
@@ -902,6 +904,7 @@ fn tkhd_duration_is_seconds_times_movie_timescale_for_both_media_types() {
         codec_private: Vec::new(),
         width: 0,
         height: 0,
+        aspect: None,
         colr: None,
         language: [0x55, 0xC4],
         audio_entry: Some(vec![0x0B, 0x77]),
@@ -946,6 +949,7 @@ fn a_later_starting_track_keeps_its_offset_through_an_empty_edit() {
         codec_private: vec![1],
         width: 16,
         height: 16,
+        aspect: None,
         colr: None,
         language: [0x55, 0xC4],
         audio_entry: Some(vec![0x0B, 0x77]),
@@ -1006,6 +1010,7 @@ fn edit_list_covers_the_last_frame_when_frames_were_lost() {
         codec_private: vec![1],
         width: 16,
         height: 16,
+        aspect: None,
         colr: None,
         language: [0x55, 0xC4],
         audio_entry: None,
@@ -1052,6 +1057,7 @@ fn start_delays_saturate_on_extreme_timestamps() {
         codec_private: Vec::new(),
         width: 0,
         height: 0,
+        aspect: None,
         colr: None,
         language: [0x55, 0xC4],
         audio_entry: None,

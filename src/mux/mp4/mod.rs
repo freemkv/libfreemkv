@@ -132,8 +132,11 @@ struct Track {
     /// Video: `hvcC`/`avcC`. Audio: AAC's ASC; other entries come from the first
     /// frame's bitstream (cached in `audio_entry`).
     codec_private: Vec<u8>,
+    /// Video: the coded size when `aspect` is set, else the resolution bucket's.
     width: u32,
     height: u32,
+    /// Display shape, set only with a known coded size.
+    aspect: Option<(u32, u32)>,
     colr: Option<(u16, u16, u16, bool)>,
     language: [u8; 2],
     /// Audio sample entry (`ac-3`/`ec-3` + config), built from the first frame.
@@ -152,10 +155,15 @@ pub fn fit_report(title: &DiscTitle) -> FitReport {
     let mut included = Vec::new();
     let mut skipped = Vec::new();
     let mut have_video = false;
+    // A picture-in-picture stream is never the main video when a primary one exists.
+    let has_primary = title
+        .streams
+        .iter()
+        .any(|s| matches!(s, DiscStream::Video(v) if !v.secondary && !v.is_mvc_dependent()));
     for (i, s) in title.streams.iter().enumerate() {
         match s {
             DiscStream::Video(v) => {
-                if v.is_mvc_dependent() {
+                if v.is_mvc_dependent() || (v.secondary && has_primary) {
                     skipped.push((i, SkipReason::SecondaryVideo));
                 } else if !have_video && matches!(v.codec, Codec::Hevc | Codec::H264) {
                     included.push(i);
@@ -273,6 +281,17 @@ impl<W: Write + Seek> Mp4Sink<W> {
                         .resolution
                         .pixels()
                         .ok_or(crate::error::Error::Mp4UnknownResolution)?;
+                    // The coded size replaces the bucket only when the shape needs it and it
+                    // can be read: an aspect applied to a guessed size would stretch.
+                    let sized = v.display_aspect.and_then(|a| {
+                        crate::mux::decode_ts::coded_picture_size(v.codec, &cp)
+                            .filter(|&(w, h)| w <= 0xFFFF && h <= 0xFFFF)
+                            .map(|s| (s, a))
+                    });
+                    let ((w, h), aspect) = match sized {
+                        Some((size, a)) => (size, Some(a)),
+                        None => ((w, h), None),
+                    };
                     tracks.push(Track {
                         media: Media::Video,
                         track_id,
@@ -281,6 +300,7 @@ impl<W: Write + Seek> Mp4Sink<W> {
                         codec_private: cp,
                         width: w,
                         height: h,
+                        aspect,
                         colr: video_colr(&title.streams[i]),
                         language: [0x55, 0xC4],
                         audio_entry: None,
@@ -303,6 +323,7 @@ impl<W: Write + Seek> Mp4Sink<W> {
                             .unwrap_or_default(),
                         width: 0,
                         height: 0,
+                        aspect: None,
                         colr: None,
                         language: pack_language(&a.language),
                         audio_entry: None,
@@ -621,13 +642,39 @@ fn build_trak_at(t: &Track, delay_ns: i64) -> (Vec<u8>, f64) {
     }
 }
 
+/// tkhd display size and `pasp` for a coded `w` x `h` shown at `aspect`.
+fn display_geometry(w: u32, h: u32, aspect: Option<(u32, u32)>) -> (u32, u32, Option<(u32, u32)>) {
+    let plain = (w, h, None);
+    let Some((an, ad)) = aspect else {
+        return plain;
+    };
+    if w == 0 || h == 0 || an == 0 || ad == 0 {
+        return plain;
+    }
+    let (an, ad) = (u64::from(an), u64::from(ad));
+    let width = (u64::from(h) * an + ad / 2) / ad;
+    if width == 0 || width > 0xFFFF {
+        return plain;
+    }
+    let (hs, vs) = (an * u64::from(h), ad * u64::from(w));
+    let g = gcd(hs, vs);
+    let (hs, vs) = (hs / g, vs / g);
+    let pasp = if hs == vs {
+        None
+    } else {
+        u32::try_from(hs).ok().zip(u32::try_from(vs).ok())
+    };
+    (width as u32, h, pasp)
+}
+
 fn build_video_trak_full(t: &Track, delay_ns: i64) -> (Vec<u8>, f64) {
     let timing = VideoTiming::derive(&t.samples);
     let media_dur = timing.total_duration();
     // Presentation, not decode, extent: lost frames leave CTS beyond `media_dur`.
     let secs = timing.presentation_end() as f64 / timing.timescale as f64;
 
-    let stsd = build_visual_stsd(t.codec, &t.codec_private, t.width, t.height, t.colr);
+    let (display_width, display_height, pasp) = display_geometry(t.width, t.height, t.aspect);
+    let stsd = build_visual_stsd(t.codec, &t.codec_private, t.width, t.height, t.colr, pasp);
     let stbl = build_video_stbl(stsd, &t.samples, &timing);
     let minf = build_minf(video_vmhd(), stbl);
     let mdia = build_mdia(
@@ -640,7 +687,7 @@ fn build_video_trak_full(t: &Track, delay_ns: i64) -> (Vec<u8>, f64) {
     );
     // tkhd.duration is in the MOVIE timescale, not `timing.timescale`.
     let tkhd_dur = ((secs + delay_ns.max(0) as f64 / NS as f64) * MOVIE_TIMESCALE as f64) as u64;
-    let tkhd = build_tkhd(t.track_id, t.width, t.height, tkhd_dur, false);
+    let tkhd = build_tkhd(t.track_id, display_width, display_height, tkhd_dur, false);
     let mut body = tkhd;
     body.extend_from_slice(&build_edts(delay_ns, secs));
     body.extend_from_slice(&mdia);
@@ -1115,13 +1162,14 @@ fn build_ctts(offsets: &[i32]) -> Vec<u8> {
 }
 
 /// Visual `stsd` with one `hvc1`/`avc1` sample entry carrying the config record
-/// (`hvcC`/`avcC`) and, when present, a `colr` box.
+/// (`hvcC`/`avcC`) and, when present, `colr` and `pasp` boxes.
 fn build_visual_stsd(
     codec: Codec,
     codec_private: &[u8],
     width: u32,
     height: u32,
     colr: Option<(u16, u16, u16, bool)>,
+    pasp: Option<(u32, u32)>,
 ) -> Vec<u8> {
     let (fourcc, cfg_type): (&[u8; 4], &[u8; 4]) = match codec {
         Codec::Hevc => (b"hvc1", b"hvcC"),
@@ -1152,6 +1200,11 @@ fn build_visual_stsd(
         c.extend_from_slice(&m.to_be_bytes());
         c.push(if full { 0x80 } else { 0x00 });
         entry.extend_from_slice(&bx(b"colr", &c));
+    }
+    // ISO/IEC 14496-12 12.1.4: hSpacing then vSpacing.
+    if let Some((h, v)) = pasp {
+        let body = [h.to_be_bytes(), v.to_be_bytes()].concat();
+        entry.extend_from_slice(&bx(b"pasp", &body));
     }
     let entry = bx(fourcc, &entry);
 
