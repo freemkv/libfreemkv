@@ -372,10 +372,15 @@ impl Disc {
                             known => {
                                 let tries = known.map_or(0, |k| k.0) + 1;
                                 let r = memo.resolve_extents(reader, udf_fs, &play_item.clip_id)?;
+                                // Either memo keeps the list: pay for it once.
+                                let clean = r.2.is_none();
+                                if let Some(exts) = &r.0
+                                    && (clean || tries == 1)
+                                    && !memo.charge::<Extent>(exts.len())
+                                {
+                                    return Ok(None);
+                                }
                                 if let (Some(exts), None) = (&r.0, r.2) {
-                                    if !memo.charge::<Extent>(exts.len()) {
-                                        return Ok(None);
-                                    }
                                     let hit = (std::sync::Arc::clone(exts), r.1);
                                     memo.exts.insert(play_item.clip_id.clone(), hit);
                                 } else {
