@@ -54,6 +54,13 @@
 - An unreadable content certificate is named in the log as a possible cause of failed decryption.
 - Extract: lost files and missing ends count in the run's totals, and Stop works while a gap is being filled.
 - Disc profile: the default audio track matches the one the MKV gets, and the key error matches the disc's own.
+- **A whole-disc copy or folder made from an AACS disc without keys no longer holds ciphertext presented as decrypted data.** Encrypted Blu-ray units are blanked and counted, an HD DVD copy stops with E7013, and a title stops with E7022.
+- **Key lookups for a main movie stored in several pieces on the disc no longer send unusable samples**, which made the lookup fail although the key was known.
+- **A damaged unit read after its file's key was proven is blanked and counted** instead of being written as noise. A title no longer stops with E7022 when the units just before a damaged one are damaged too but the ones after it are good.
+- AACS 2.1: while forensic keys are pending, titles outside the forensic clip can be converted from an image, as they already could from the drive. A disc in the clear whose segment table points past its clip no longer asks for forensic keys.
+- Stop takes effect at the next read while key samples and forensic segments are read, and when host certificates are collected with no key source.
+- Loose encrypted files, and files whose key is proven while reading, decrypt on all cores.
+- `walk_mkb` returns at most 65,536 records, so a crafted MKB cannot exhaust memory. `ts_packet_total` counts a trailing partial packet, so it is never below `ts_sync_count`.
 
 ## [1.8.15] — 2026-12-30
 
