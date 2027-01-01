@@ -116,8 +116,6 @@ impl H264Parser {
     pub(crate) fn with_ps_reorder(mut self, enabled: bool) -> Self {
         if enabled {
             self.reorder = Some(super::reorder::SparsePtsReorder::new());
-            // Reconstructed PTS are approximate: only a step past the leading window is a join.
-            self.decodable = Decodable::new(false);
         }
         self
     }
@@ -609,9 +607,9 @@ fn parse_sps_high_profile_ext(sps: &[u8]) -> Option<(u8, u8, u8)> {
     // bit_depth_chroma_minus8
     let bit_depth_chroma_minus8 = reader.read_ue()?;
 
-    // Clamp to the 2- and 3-bit avcC extension fields. Valid H.264 values are
-    // 0..=6 so no real content is truncated; out-of-spec values are clamped
-    // rather than rejected so a corrupt-but-decodable SPS still yields an avcC.
+    // Keep the low 2 and 3 bits, the widths of the avcC fields. Valid values (0..=6) fit; an
+    // out-of-range one wraps rather than being rejected, so a corrupt-but-decodable SPS still
+    // yields an avcC.
     Some((
         (chroma_format_idc & 0x03) as u8,
         (bit_depth_luma_minus8 & 0x07) as u8,

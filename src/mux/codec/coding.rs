@@ -145,10 +145,9 @@ impl PictureInfo {
         }
     }
 
-    /// Attach measured HDR10 static metadata (HEVC SEI) to this picture,
-    /// consuming and returning `self` for builder-style use. Only ever called
-    /// with `Some(..)` once the mastering-display SEI has been seen, so an SDR
-    /// track never carries fabricated colour-volume data.
+    /// Attach measured HDR10 static metadata (HEVC SEI) to this picture, for builder-style
+    /// use. `None` until the mastering-display SEI has been seen, so an SDR track never
+    /// carries fabricated colour-volume data.
     pub fn with_hdr10(mut self, hdr10: Option<Hdr10Metadata>) -> Self {
         self.hdr10 = hdr10;
         self

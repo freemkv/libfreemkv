@@ -446,7 +446,7 @@ impl CodecParser for PgsParser {
     fn flush(&mut self) -> Vec<Frame> {
         let dropped = std::mem::take(&mut self.dropped);
         if dropped > 0 {
-            tracing::warn!(target: "mux", dropped, "PGS: subtitle display sets left out: cut by lost data, or without a timestamp");
+            tracing::warn!(target: "mux", dropped, "PGS: subtitle display sets left out: cut by lost data, cut short, or without a timestamp");
         }
         // A set whose END never came is only emitted when the next PCS arrives; at
         // EOS there is no follower, so without this it would be silently dropped.
