@@ -89,7 +89,8 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
     let data = super::read_jar_file(reader, udf, "bluray_project.bin")?;
     // The token grammar is `{lang3}_{codec?}_{purpose?}_{region?}_` so the
     // shortest meaningful run is 4 chars (lang + underscore). The extractor caps run count (untrusted blob).
-    let strings = text::extract_ascii_strings(&data, 4);
+    let start = feature_start(&data)?;
+    let strings = text::extract_ascii_strings(&data[start..], 4);
 
     // Collects uncatalogued token components; if any, confidence downgrades to Medium
     // and they're reported once (see `UnknownParts`). Sequential parse, so a plain
@@ -117,6 +118,17 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
         evidence: EvidenceKind::Authored,
         feature_playlist: None,
     })
+}
+
+// Where the feature section starts: the first printable run that begins with `FPL_`, else with
+// `SEG_MainFeature` (see `assign_labels`). The string cap then counts from there.
+fn feature_start(data: &[u8]) -> Option<usize> {
+    [&b"FPL_"[..], &b"SEG_MainFeature"[..]]
+        .into_iter()
+        .find_map(|tag| {
+            memchr::memmem::find_iter(data, tag)
+                .find(|&at| at == 0 || !(0x20..=0x7E).contains(&data[at - 1]))
+        })
 }
 
 // Walk the feature section's token strings, emitting a `StreamLabel` per

@@ -16,12 +16,16 @@ const MAX_STRINGS: usize = 65_536;
 /// Non-printable bytes (including `\t`, `\n`, NUL) terminate the
 /// current run. Output strings are guaranteed valid UTF-8 (they're
 /// pure 7-bit ASCII). Strings shorter than `min_len` are dropped; at most
-/// `MAX_STRINGS` are returned.
+/// `MAX_STRINGS` are returned, and a cut is logged.
 pub fn extract_ascii_strings(data: &[u8], min_len: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
     for &b in data {
         if out.len() >= MAX_STRINGS {
+            tracing::debug!(
+                cap = MAX_STRINGS,
+                "label text: too many strings; the rest of the data is not searched"
+            );
             return out;
         }
         if (0x20..=0x7E).contains(&b) {
