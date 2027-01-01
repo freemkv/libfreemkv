@@ -1565,3 +1565,49 @@ fn a_clear_disc_with_an_unread_file_says_so() {
     });
     assert!(said, "{events:?}");
 }
+/// Every thin batch a phase has room for is asked with, not only the best one.
+#[test]
+fn a_second_thin_anchor_batch_is_asked_with_too() {
+    use crate::keys::fmts::{Anchor, anchor};
+    let r = anchor(
+        &mut anchor_image(&[(0, 0xC0), (1, 0xC0), (16, 0xC1), (17, 0xC1)]),
+        &anchor_layout(2),
+        None,
+        &mut |b| Ok(b.iter().any(|u| u[0] == 0xC1).then(|| vec![F1])),
+    );
+    assert!(matches!(r, Ok(Anchor::Keys(ref k)) if *k == [F1]));
+}
+
+#[test]
+fn a_key_for_the_unread_file_alone_keeps_the_copy() {
+    let (fx, mut src) = dead_second_file();
+    let calls = Calls::default();
+    let specs = [Spec::keydb(&[K2], &calls)];
+    let set = resolve_from(&fx, &mut src, KeyScope::WholeDisc, &specs).expect("K2 opens file 1");
+    src.heal();
+    let mut w = set.whole_disc_reader(&fx.disc, src, None).unwrap();
+    assert_eq!(
+        read(&mut w, &fx, 1, 0, 10).unwrap(),
+        fx.plain(fx.unit(1, 0), 10)
+    );
+}
+
+// ── A wrong segment key, read unit by unit ──────────────────────────────────
+
+/// A live read narrows to single units, where a key that does not verify cannot be told from
+/// damage: each unit is blanked and counted, and the title still reads to its end.
+#[test]
+fn a_wrong_segment_key_is_blanked_and_counted_unit_by_unit() {
+    let mut fx = fmts_fixture();
+    let calls = Calls::default();
+    let specs = [Spec::keydb(&[K1, K2], &calls), fmts_online(&calls)];
+    let set = resolve(&fx, KeyScope::WholeDisc, &specs).unwrap();
+    for u in (0..16).step_by(2) {
+        fx.reencrypt(1, u, &WRONG);
+    }
+    let mut r = set.title_reader(&fx.disc, 1, fx.source()).unwrap();
+    for u in 0..16 {
+        read(&mut r, &fx, 1, u, 1).unwrap_or_else(|e| panic!("unit {u}: {e}"));
+    }
+    assert_eq!(r.blanked_units(), 8);
+}

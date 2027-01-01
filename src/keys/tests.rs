@@ -4350,11 +4350,11 @@ fn key_evidence_mounts_by_a_backup_anchor() {
 }
 
 // 80 stream files, so the STREAM list spans several sectors, with its second one blank.
-fn cut_stream_folder() -> Fx {
+fn cut_stream_folder(declared: usize) -> Fx {
     let files: Vec<BdFile> = std::iter::once(stream(1, 10, Some(K1)))
         .chain((2..=80).map(|n| stream(n, 1, Some(K1))))
         .collect();
-    let mut fx = fixture(&files, 1, &[&[0]]);
+    let mut fx = fixture(&files, declared, &[&[0]]);
     let mut src = fx.source();
     let fs = crate::udf::read_filesystem(&mut src).unwrap();
     let dir = fs.find_dir("/BDMV/STREAM").unwrap();
@@ -4380,22 +4380,25 @@ fn assert_no_image(set: &KeyRing, fx: &Fx) {
 }
 
 // KS-1: a file the cut list hides would leave a decrypted image as ciphertext.
+// One declared unit, several, and none each resolve on their own path.
 #[test]
 fn a_blank_stream_folder_sector_refuses_a_keyed_whole_disc_image() {
-    let fx = cut_stream_folder();
-    let calls = Calls::default();
-    let set = resolve(&fx, KeyScope::WholeDisc, &[Spec::keydb(&[K1], &calls)]).unwrap();
-    assert_no_image(&set, &fx);
+    for declared in [1, 2, 0] {
+        let fx = cut_stream_folder(declared);
+        let calls = Calls::default();
+        let set = resolve(&fx, KeyScope::WholeDisc, &[Spec::keydb(&[K1], &calls)]).unwrap();
+        assert_no_image(&set, &fx);
+    }
 }
 
 #[test]
 fn a_blank_stream_folder_sector_refuses_a_keyless_whole_disc_image() {
-    assert_no_image(&KeyRing::none(), &cut_stream_folder());
+    assert_no_image(&KeyRing::none(), &cut_stream_folder(1));
 }
 
 #[test]
 fn a_title_rip_of_a_cut_stream_folder_is_not_refused() {
-    let fx = cut_stream_folder();
+    let fx = cut_stream_folder(1);
     let calls = Calls::default();
     let specs = [Spec::keydb(&[K1], &calls)];
     let set = resolve(&fx, KeyScope::Titles(vec![0]), &specs).unwrap();
@@ -4408,7 +4411,7 @@ fn a_title_rip_of_a_cut_stream_folder_is_not_refused() {
 
 #[test]
 fn a_clear_disc_with_a_cut_stream_folder_is_still_imaged() {
-    let mut fx = cut_stream_folder();
+    let mut fx = cut_stream_folder(1);
     fx.disc.aacs = None;
     fx.disc.encrypted = false;
     let mut r = KeyRing::none()
@@ -4419,7 +4422,7 @@ fn a_clear_disc_with_a_cut_stream_folder_is_still_imaged() {
 
 #[test]
 fn a_keyed_folder_copy_of_a_cut_stream_folder_is_incomplete_not_refused() {
-    let fx = cut_stream_folder();
+    let fx = cut_stream_folder(1);
     let calls = Calls::default();
     let set = resolve(&fx, KeyScope::WholeDisc, &[Spec::keydb(&[K1], &calls)]).unwrap();
     let dest = tempfile::tempdir().unwrap();
