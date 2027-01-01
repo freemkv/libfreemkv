@@ -671,11 +671,8 @@ impl KeyRing {
             1
         };
         let cut = (image && unit != 1).then(|| dec.tally());
-        Ok(crate::whole_disc::UnitAligned::new(dec, i.spans.clone())
-            .with_unit_size(unit)
-            .with_judged_heads(unit != 1)
-            .with_clear_straddles(i.pool.is_empty())
-            .with_cut_units(cut))
+        let reader = crate::whole_disc::UnitAligned::new(dec, i.spans.clone());
+        Ok(reader.for_key_set(unit, i.pool.is_empty(), cut))
     }
 
     // A set holding no key over `title` (KU §3.1: "`keys` must be `Some` for AACS"): every
