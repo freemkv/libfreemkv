@@ -127,8 +127,14 @@ impl Ac3Parser {
 
     // A frame that fails its check with no syncword at its end was cut or mis-sized, so a good
     // one may start inside it: its offset. A candidate must pass its CRC, or, when it runs past
-    // the buffer, look like the stream's own frames.
-    fn resync_inside(&self, data: &[u8], start: usize, frame_size: usize) -> Option<usize> {
+    // the buffer, look like the stream's own frames. `budget` is the CRC work left to the call.
+    fn resync_inside(
+        &self,
+        data: &[u8],
+        start: usize,
+        frame_size: usize,
+        budget: &mut usize,
+    ) -> Option<usize> {
         let end = start + frame_size;
         if data[end..].starts_with(&[0x0B, 0x77]) {
             return None;
@@ -147,6 +153,7 @@ impl Ac3Parser {
             let good = (MIN_FRAME_BYTES..=MAX_FRAME_BYTES).contains(&size)
                 && match cand.get(..size) {
                     Some(f) => {
+                        *budget = budget.checked_sub(f.len())?;
                         #[cfg(test)]
                         INNER_CRC_BYTES.with(|c| c.set(c.get() + f.len()));
                         bsid <= 16 && frame_crc_ok(f)
@@ -226,6 +233,8 @@ impl Ac3Parser {
         // End of the last access unit in `data`, and the bytes skipped since it before `data`.
         let mut unit_end = 0usize;
         let mut skipped = self.skipped;
+        // Bytes that may be CRC-checked for inner candidates, so crafted input stays linear.
+        let mut crc_budget = 4 * data.len() + 64 * 1024;
 
         // Resume a held access unit instead of re-deriving it: it starts at 0 of this buffer,
         // and every frame in it was sized and CRC-gated on the call that built it.
@@ -304,7 +313,9 @@ impl Ac3Parser {
             // without its parent and vice versa — so it's dropped as one silence gap.
             let reason = ac3_drop_reason(&self.tally, frame, bsid);
             let frame_end = match reason {
-                Some("crc" | "bsid") => self.resync_inside(data, start, frame_size),
+                Some("crc" | "bsid") => {
+                    self.resync_inside(data, start, frame_size, &mut crc_budget)
+                }
                 _ => None,
             }
             .unwrap_or(start + frame_size);
