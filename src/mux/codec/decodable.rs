@@ -8,7 +8,9 @@
 //! discontinuity flag carries to the next emitted frame. Dropped pictures keep their display
 //! slots, so every kept frame keeps its PTS.
 
-use super::Frame;
+use super::reorder::{PicOrder, SparsePtsReorder};
+use super::{Frame, pts_or_last};
+use std::collections::VecDeque;
 
 /// What a picture needs from the pictures before it in decode order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,8 +98,8 @@ pub(crate) struct Decodable {
     after_gap: bool,
     /// Whether the last picture (or first field) was kept.
     last_kept: bool,
-    /// Pictures kept and left out, reported by the parser at end of stream.
-    pub(super) drops: DropCount,
+    /// Pictures kept and left out, reported at end of stream.
+    drops: DropCount,
     /// A dropped picture's discontinuity flag, carried to the next emitted frame.
     carry_discontinuity: bool,
     /// Highest PTS seen (unwrapped ns): the display frontier a random-access picture continues.
@@ -309,6 +311,114 @@ impl Decodable {
 
     fn leading_need(&self) -> u8 {
         if self.rap_closed { 1 } else { 2 }
+    }
+}
+
+/// The way out of a one-picture-per-PES parser: display-order PTS where the source has too few,
+/// then only the frames that decode from what this output holds.
+pub(crate) struct PictureOut {
+    /// Display-order PTS reconstruction, enabled only on the program-stream
+    /// (HD-DVD EVO) path where the source stamps a PTS once per GOP. `None` on
+    /// the BD/UHD transport path, which carries a per-frame PTS.
+    reorder: Option<SparsePtsReorder>,
+    decodable: Decodable,
+    /// What each frame held by `reorder` needs, in decode order.
+    needs: VecDeque<Need>,
+    /// PTS (ns) of the last frame: a PES without a timestamp repeats it.
+    last_pts_ns: Option<i64>,
+}
+
+impl PictureOut {
+    /// Without reordering; `strict` as in [`Decodable`].
+    pub(crate) fn new(strict: bool) -> Self {
+        Self {
+            reorder: None,
+            decodable: Decodable::new(strict),
+            needs: VecDeque::new(),
+            last_pts_ns: None,
+        }
+    }
+
+    /// For a source whose PTS are reconstructed in display order.
+    pub(crate) fn reordering() -> Self {
+        Self {
+            reorder: Some(SparsePtsReorder::new()),
+            // Reconstructed PTS are approximate: only a step past the leading window is a join.
+            ..Self::new(false)
+        }
+    }
+
+    pub(crate) fn reorders(&self) -> bool {
+        self.reorder.is_some()
+    }
+
+    /// See [`Decodable::joined`].
+    pub(crate) fn joined(&self, pts: Option<i64>, dts: Option<i64>) -> bool {
+        self.decodable.joined(pts, dts)
+    }
+
+    /// The PTS a frame goes in with. Reordering assigns its own times; without it a missing one
+    /// must not read as 0.
+    pub(crate) fn frame_pts(&mut self, explicit: Option<i64>) -> i64 {
+        if self.reorders() {
+            explicit.unwrap_or(0)
+        } else {
+            pts_or_last(explicit, &mut self.last_pts_ns)
+        }
+    }
+
+    /// Route a finished frame through the PTS reorderer when enabled, then keep it
+    /// only if it decodes from what this output holds.
+    pub(crate) fn finish(
+        &mut self,
+        explicit: Option<i64>,
+        dts: Option<i64>,
+        order: Option<PicOrder>,
+        frame: Frame,
+        need: Need,
+    ) -> Vec<Frame> {
+        match self.reorder.as_mut() {
+            Some(r) => {
+                self.needs.push_back(need);
+                let out = r.push_ordered(explicit, order, frame);
+                self.decide(out)
+            }
+            None => self
+                .decodable
+                .admit(frame, need, explicit, dts)
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    // Decide frames the reorderer released (decode order, display PTS assigned).
+    fn decide(&mut self, frames: Vec<Frame>) -> Vec<Frame> {
+        frames
+            .into_iter()
+            .filter_map(|f| {
+                let need = self.needs.pop_front().unwrap_or(Need::Nothing);
+                let pts = Some(f.pts_ns);
+                self.decodable.admit(f, need, pts, None)
+            })
+            .collect()
+    }
+
+    /// Drain the frames still held at end of stream and report the pictures left out.
+    pub(crate) fn flush(&mut self, codec: &'static str) -> Vec<Frame> {
+        let out = match self.reorder.as_mut() {
+            Some(r) => {
+                let out = r.flush();
+                self.decide(out)
+            }
+            None => Vec::new(),
+        };
+        self.decodable.drops.report(codec);
+        out
+    }
+
+    /// Pictures a gap cost.
+    pub(crate) fn lost(&self) -> u64 {
+        self.decodable.drops.lost()
     }
 }
 

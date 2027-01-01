@@ -7,11 +7,11 @@
 #[cfg(test)]
 use super::PARAM_REASSERT_REALLOCS;
 use super::coding::{CodingType, PictureInfo};
-use super::decodable::{Decodable, Need};
+use super::decodable::{Need, PictureOut};
 use super::startcode::{BitReader, find_start_code, skip_start_code};
 use super::{
     CodecParser, Frame, PARAM_REASSERT_HEADROOM, ParamSet, PesPacket, ReassertCredit,
-    lead_with_param_sets, pts_or_last, pts_to_ns, push_length_prefixed,
+    lead_with_param_sets, pts_to_ns, push_length_prefixed,
 };
 
 // HEVC NAL unit types
@@ -126,25 +126,17 @@ pub struct HevcParser {
     pending_clip_boundary: bool,
     /// An oversized parameter set was reported.
     oversized_warned: bool,
-    /// Which pictures decode from the pictures this output holds; also detects a join (the
-    /// PTS timeline moves at an IRAP).
-    decodable: Decodable,
-    /// What each frame held by `reorder` needs, in decode order.
-    needs: std::collections::VecDeque<Need>,
+    /// PTS reordering, and which pictures decode from the pictures this output holds; also
+    /// detects a join (the PTS timeline moves at an IRAP).
+    pictures: PictureOut,
     /// A gap was seen and no frame has carried its flag yet.
     gap: bool,
-    /// PTS (ns) of the last frame: a PES without a timestamp repeats it.
-    last_pts_ns: Option<i64>,
     reassert: ReassertCredit,
     // HDR10 static metadata from prefix/suffix SEI: mastering display (137) and
     // content light level (144), captured independently and sticky (first wins).
     // `hdr10()` needs the mastering SEI; content light is optional (some UHD discs omit it).
     sei_mastering: Option<MasteringDisplay>,
     sei_content_light: Option<ContentLightLevel>,
-    /// Display-order PTS reconstruction, enabled only on the program-stream
-    /// path where the source stamps a PTS once per GOP. `None` on the BD/UHD
-    /// transport path (the common HEVC case), which carries a per-frame PTS.
-    reorder: Option<super::reorder::SparsePtsReorder>,
 }
 
 /// Mastering Display Colour Volume payload (Rec. ITU-T H.265 D.2.28),
@@ -194,14 +186,11 @@ impl HevcParser {
             pps_num_extra: [None; HEVC_MAX_PPS_COUNT],
             pending_clip_boundary: false,
             oversized_warned: false,
-            decodable: Decodable::new(true),
-            needs: std::collections::VecDeque::new(),
+            pictures: PictureOut::new(true),
             gap: false,
-            last_pts_ns: None,
             reassert: ReassertCredit::new(),
             sei_mastering: None,
             sei_content_light: None,
-            reorder: None,
         }
     }
 
@@ -209,46 +198,9 @@ impl HevcParser {
     /// No-op (leaves timestamps as parsed) for a transport-stream source.
     pub(crate) fn with_ps_reorder(mut self, enabled: bool) -> Self {
         if enabled {
-            self.reorder = Some(super::reorder::SparsePtsReorder::new());
-            // Reconstructed PTS are approximate: only a step past the leading window is a join.
-            self.decodable = Decodable::new(false);
+            self.pictures = PictureOut::reordering();
         }
         self
-    }
-
-    /// Route a finished frame through the PTS reorderer when enabled, then keep it
-    /// only if it decodes from what this output holds.
-    fn finish(
-        &mut self,
-        explicit: Option<i64>,
-        dts: Option<i64>,
-        frame: Frame,
-        need: Need,
-    ) -> Vec<Frame> {
-        match self.reorder.as_mut() {
-            Some(r) => {
-                self.needs.push_back(need);
-                let out = r.push(explicit, frame);
-                self.decide(out)
-            }
-            None => self
-                .decodable
-                .admit(frame, need, explicit, dts)
-                .into_iter()
-                .collect(),
-        }
-    }
-
-    // Decide frames the reorderer released (decode order, display PTS assigned).
-    fn decide(&mut self, frames: Vec<Frame>) -> Vec<Frame> {
-        frames
-            .into_iter()
-            .filter_map(|f| {
-                let need = self.needs.pop_front().unwrap_or(Need::Nothing);
-                let pts = Some(f.pts_ns);
-                self.decodable.admit(f, need, pts, None)
-            })
-            .collect()
     }
 
     // Mastering-display SEI as Hdr10Metadata, with content light when that SEI was seen too.
@@ -388,7 +340,7 @@ impl CodecParser for HevcParser {
 
         // A join (mpls connection_condition isn't plumbed through the mux pipeline): an
         // IRAP whose PTS does not continue the timeline. Its RASL reference another clip.
-        let joined = self.decodable.joined(explicit_pts, dts);
+        let joined = self.pictures.joined(explicit_pts, dts);
 
         let data = &pes.data;
         let mut keyframe = false;
@@ -598,12 +550,7 @@ impl CodecParser for HevcParser {
         // the mastering SEI is seen (at the first IRAP), riding the deferred-muxer path (reads it
         // from the first coded picture before the track header). `None` for SDR tracks.
         let hdr10 = self.hdr10();
-        // Reordering assigns its own times; without it a missing one must not read as 0.
-        let pts_ns = if self.reorder.is_some() {
-            explicit_pts.unwrap_or(0)
-        } else {
-            pts_or_last(explicit_pts, &mut self.last_pts_ns)
-        };
+        let pts_ns = self.pictures.frame_pts(explicit_pts);
         let closed = matches!(need, Need::Rap { closed: true, .. });
         let frame = Frame {
             // Coding-type only: HEVC field order (pic_struct, from a pic_timing
@@ -620,19 +567,11 @@ impl CodecParser for HevcParser {
             data: frame_data,
             duration_ns: None,
         };
-        self.finish(explicit_pts, dts, frame, need)
+        self.pictures.finish(explicit_pts, dts, None, frame, need)
     }
 
     fn flush(&mut self) -> Vec<Frame> {
-        let out = match self.reorder.as_mut() {
-            Some(r) => {
-                let out = r.flush();
-                self.decide(out)
-            }
-            None => Vec::new(),
-        };
-        self.decodable.drops.report("hevc");
-        out
+        self.pictures.flush("hevc")
     }
 
     fn codec_private(&self) -> Option<Vec<u8>> {
@@ -742,7 +681,7 @@ impl CodecParser for HevcParser {
     }
 
     fn lost_units(&self) -> u64 {
-        self.decodable.drops.lost()
+        self.pictures.lost()
     }
 }
 

@@ -8,12 +8,12 @@
 #[cfg(test)]
 use super::PARAM_REASSERT_REALLOCS;
 use super::coding::{CodingType, PictureInfo};
-use super::decodable::{Decodable, Need};
+use super::decodable::{Need, PictureOut};
 use super::reorder::PicOrder;
 use super::startcode::{BitReader, find_start_code, skip_start_code};
 use super::{
     CodecParser, Frame, PARAM_REASSERT_HEADROOM, ParamSet, PesPacket, ReassertCredit,
-    lead_with_param_sets, pts_or_last, pts_to_ns, push_length_prefixed,
+    lead_with_param_sets, pts_to_ns, push_length_prefixed,
 };
 
 /// H.264 NAL unit types we care about.
@@ -42,10 +42,6 @@ fn h264_slice_coding_type(slice_type: u32) -> Option<CodingType> {
 pub struct H264Parser {
     sps: ParamSet,
     pps: ParamSet,
-    /// Display-order PTS reconstruction, enabled only on the program-stream
-    /// (HD-DVD EVO) path where the source stamps a PTS once per GOP. `None` on
-    /// the BD/UHD transport path, which carries a per-frame PTS.
-    reorder: Option<super::reorder::SparsePtsReorder>,
     /// MVC dependent-view (Blu-ray 3D right-eye) passthrough mode. When set, the
     /// parser does NOT strip SPS/PPS (nor re-assert at keyframes): every NAL —
     /// subset SPS (type 15), prefix (14), coded-slice-extension (20), PPS (8) —
@@ -55,12 +51,10 @@ pub struct H264Parser {
     mvc_passthrough: bool,
     /// An oversized parameter set was reported.
     oversized_warned: bool,
-    /// Which pictures decode from the pictures this output holds (not the MVC dependent
-    /// view, whose access units follow their base picture's fate).
-    decodable: Decodable,
-    /// What each frame held by `reorder` needs, in decode order.
-    needs: std::collections::VecDeque<Need>,
-    /// Slice-header layout of the active SPS, for field pairing and `reorder`.
+    /// PTS reordering, and which pictures decode from the pictures this output holds (not the
+    /// MVC dependent view, whose access units follow their base picture's fate).
+    pictures: PictureOut,
+    /// Slice-header layout of the active SPS, for field pairing and display reordering.
     order_sps: Option<SpsDtsInfo>,
     /// `(frame_num, bottom_field_flag, is a reference)` of a field picture still waiting for
     /// its second field.
@@ -69,8 +63,6 @@ pub struct H264Parser {
     last_keyframe: bool,
     /// A gap was seen and no frame has carried its flag yet.
     gap: bool,
-    /// PTS (ns) of the last frame: a PES without a timestamp repeats it.
-    last_pts_ns: Option<i64>,
     reassert: ReassertCredit,
 }
 
@@ -86,16 +78,13 @@ impl H264Parser {
         Self {
             sps: ParamSet::default(),
             pps: ParamSet::default(),
-            reorder: None,
             mvc_passthrough: false,
             oversized_warned: false,
-            decodable: Decodable::new(false),
-            needs: std::collections::VecDeque::new(),
+            pictures: PictureOut::new(false),
             order_sps: None,
             unpaired_field: None,
             last_keyframe: false,
             gap: false,
-            last_pts_ns: None,
             reassert: ReassertCredit::new(),
         }
     }
@@ -104,7 +93,7 @@ impl H264Parser {
     /// No-op (leaves timestamps as parsed) for a transport-stream source.
     pub(crate) fn with_ps_reorder(mut self, enabled: bool) -> Self {
         if enabled {
-            self.reorder = Some(super::reorder::SparsePtsReorder::new());
+            self.pictures = PictureOut::reordering();
         }
         self
     }
@@ -114,42 +103,6 @@ impl H264Parser {
     pub(crate) fn with_mvc_passthrough(mut self, enabled: bool) -> Self {
         self.mvc_passthrough = enabled;
         self
-    }
-
-    /// Route a finished frame through the PTS reorderer when enabled, then keep it
-    /// only if it decodes from what this output holds.
-    fn finish(
-        &mut self,
-        explicit: Option<i64>,
-        dts: Option<i64>,
-        order: Option<PicOrder>,
-        frame: Frame,
-        need: Need,
-    ) -> Vec<Frame> {
-        match self.reorder.as_mut() {
-            Some(r) => {
-                self.needs.push_back(need);
-                let out = r.push_ordered(explicit, order, frame);
-                self.decide(out)
-            }
-            None => self
-                .decodable
-                .admit(frame, need, explicit, dts)
-                .into_iter()
-                .collect(),
-        }
-    }
-
-    // Decide frames the reorderer released (decode order, display PTS assigned).
-    fn decide(&mut self, frames: Vec<Frame>) -> Vec<Frame> {
-        frames
-            .into_iter()
-            .filter_map(|f| {
-                let need = self.needs.pop_front().unwrap_or(Need::Nothing);
-                let pts = Some(f.pts_ns);
-                self.decodable.admit(f, need, pts, None)
-            })
-            .collect()
     }
 }
 
@@ -307,7 +260,7 @@ impl CodecParser for H264Parser {
                             _ => all_vcl_intra = false,
                         }
                     }
-                    if is_slice && !saw_vcl && self.reorder.is_some() {
+                    if is_slice && !saw_vcl && self.pictures.reorders() {
                         let sps = self.order_sps.as_ref();
                         order = sps.and_then(|s| parse_slice_order(nal, s));
                     }
@@ -384,12 +337,7 @@ impl CodecParser for H264Parser {
             &mut self.reassert,
         );
 
-        // Reordering assigns its own times; without it a missing one must not read as 0.
-        let pts_ns = if self.reorder.is_some() {
-            explicit_pts.unwrap_or(0)
-        } else {
-            pts_or_last(explicit_pts, &mut self.last_pts_ns)
-        };
+        let pts_ns = self.pictures.frame_pts(explicit_pts);
         let frame = Frame {
             // Coding-type only: H.264 field order is not decoded here, so
             // `field_order()` stays `None` — honestly absent, never guessed.
@@ -402,19 +350,11 @@ impl CodecParser for H264Parser {
             data: frame_data,
             duration_ns: None,
         };
-        self.finish(explicit_pts, dts, order, frame, need)
+        self.pictures.finish(explicit_pts, dts, order, frame, need)
     }
 
     fn flush(&mut self) -> Vec<Frame> {
-        let out = match self.reorder.as_mut() {
-            Some(r) => {
-                let out = r.flush();
-                self.decide(out)
-            }
-            None => Vec::new(),
-        };
-        self.decodable.drops.report("h264");
-        out
+        self.pictures.flush("h264")
     }
 
     fn codec_private(&self) -> Option<Vec<u8>> {
@@ -474,7 +414,7 @@ impl CodecParser for H264Parser {
     }
 
     fn lost_units(&self) -> u64 {
-        self.decodable.drops.lost()
+        self.pictures.lost()
     }
 }
 

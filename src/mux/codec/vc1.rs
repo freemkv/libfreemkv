@@ -8,11 +8,11 @@
 //! headers only (see `parse_into`).
 
 use super::coding::{CodingType, PictureInfo};
-use super::decodable::{Decodable, Need};
+use super::decodable::{Need, PictureOut};
 use super::startcode::{BitReader, find_start_code};
 use super::{
-    CodecParser, Frame, MAX_REASSERT_BYTES, PesPacket, ReassertCredit, kept_set, pts_or_last,
-    pts_to_ns, warn_oversized_param_set,
+    CodecParser, Frame, MAX_REASSERT_BYTES, PesPacket, ReassertCredit, kept_set, pts_to_ns,
+    warn_oversized_param_set,
 };
 
 const SC_SEQUENCE_HEADER: u8 = 0x0F;
@@ -163,20 +163,12 @@ pub struct Vc1Parser {
     cur_entry_point: Option<Vec<u8>>,
     width: u32,
     height: u32,
-    /// Display-order PTS reconstruction, enabled only on the program-stream
-    /// (HD-DVD EVO) path where the source stamps a PTS once per GOP. `None` on
-    /// the BD/UHD transport path, which carries a per-frame PTS.
-    reorder: Option<super::reorder::SparsePtsReorder>,
-    /// Which pictures decode from the pictures this output holds.
-    decodable: Decodable,
-    /// What each frame held by `reorder` needs, in decode order.
-    needs: std::collections::VecDeque<Need>,
+    /// PTS reordering, and which pictures decode from the pictures this output holds.
+    pictures: PictureOut,
     /// A gap was seen and no frame has carried its flag yet.
     gap: bool,
     /// Headers that came in a PES of their own, held for the picture they open.
     held_headers: Option<HeldHeaders>,
-    /// PTS (ns) of the last frame: a PES without a timestamp repeats it.
-    last_pts_ns: Option<i64>,
     reassert: ReassertCredit,
     /// Whether an anchor followed the last entry-point picture: a B before one is leading.
     anchor_since_entry: bool,
@@ -199,12 +191,9 @@ impl Vc1Parser {
             cur_entry_point: None,
             width: 1920,
             height: 1080,
-            reorder: None,
-            decodable: Decodable::new(true),
-            needs: std::collections::VecDeque::new(),
+            pictures: PictureOut::new(true),
             gap: false,
             held_headers: None,
-            last_pts_ns: None,
             reassert: ReassertCredit::new(),
             anchor_since_entry: false,
             oversized_warned: false,
@@ -215,46 +204,9 @@ impl Vc1Parser {
     /// No-op (leaves timestamps as parsed) for a transport-stream source.
     pub(crate) fn with_ps_reorder(mut self, enabled: bool) -> Self {
         if enabled {
-            self.reorder = Some(super::reorder::SparsePtsReorder::new());
-            // Reconstructed PTS are approximate: only a step past the leading window is a join.
-            self.decodable = Decodable::new(false);
+            self.pictures = PictureOut::reordering();
         }
         self
-    }
-
-    /// Route a finished frame through the PTS reorderer when enabled, then keep it
-    /// only if it decodes from what this output holds.
-    fn finish(
-        &mut self,
-        explicit: Option<i64>,
-        dts: Option<i64>,
-        frame: Frame,
-        need: Need,
-    ) -> Vec<Frame> {
-        match self.reorder.as_mut() {
-            Some(r) => {
-                self.needs.push_back(need);
-                let out = r.push(explicit, frame);
-                self.decide(out)
-            }
-            None => self
-                .decodable
-                .admit(frame, need, explicit, dts)
-                .into_iter()
-                .collect(),
-        }
-    }
-
-    // Decide frames the reorderer released (decode order, display PTS assigned).
-    fn decide(&mut self, frames: Vec<Frame>) -> Vec<Frame> {
-        frames
-            .into_iter()
-            .filter_map(|f| {
-                let need = self.needs.pop_front().unwrap_or(Need::Nothing);
-                let pts = Some(f.pts_ns);
-                self.decodable.admit(f, need, pts, None)
-            })
-            .collect()
     }
 }
 
@@ -483,12 +435,7 @@ impl CodecParser for Vc1Parser {
             None => std::mem::take(&mut pes.data),
         };
 
-        // Reordering assigns its own times; without it a missing one must not read as 0.
-        let ts_ns = if self.reorder.is_some() {
-            explicit_pts.unwrap_or(0)
-        } else {
-            pts_or_last(explicit_pts, &mut self.last_pts_ns)
-        };
+        let ts_ns = self.pictures.frame_pts(explicit_pts);
         let closed = matches!(need, Need::Rap { closed: true, .. });
         let frame = Frame {
             // Coding type only: VC-1 field order is not decoded, so field_order() stays None.
@@ -502,19 +449,11 @@ impl CodecParser for Vc1Parser {
             data: frame_data,
             duration_ns: None,
         };
-        out.extend(self.finish(explicit_pts, dts, frame, need));
+        out.extend(self.pictures.finish(explicit_pts, dts, None, frame, need));
     }
 
     fn flush(&mut self) -> Vec<Frame> {
-        let out = match self.reorder.as_mut() {
-            Some(r) => {
-                let out = r.flush();
-                self.decide(out)
-            }
-            None => Vec::new(),
-        };
-        self.decodable.drops.report("vc1");
-        out
+        self.pictures.flush("vc1")
     }
 
     fn codec_private(&self) -> Option<Vec<u8>> {
@@ -549,7 +488,7 @@ impl CodecParser for Vc1Parser {
     }
 
     fn lost_units(&self) -> u64 {
-        self.decodable.drops.lost()
+        self.pictures.lost()
     }
 }
 

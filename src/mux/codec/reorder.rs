@@ -97,13 +97,15 @@ impl SparsePtsReorder {
         }
     }
 
-    /// Feed one parsed frame with its explicit PES PTS (or `None`). Returns any
-    /// frames whose display PTS is now finalized (emitted in decode order).
+    // Test-only: `push_ordered` without an order count.
+    #[cfg(test)]
     pub(crate) fn push(&mut self, explicit: Option<i64>, frame: Frame) -> Vec<Frame> {
         self.push_ordered(explicit, None, frame)
     }
 
-    /// [`push`](Self::push) for a picture whose bitstream codes its order count.
+    /// Feed one parsed frame with its explicit PES PTS (or `None`) and, where the bitstream
+    /// codes one, its order count. Returns any frames whose display PTS is now finalized
+    /// (emitted in decode order).
     pub(crate) fn push_ordered(
         &mut self,
         explicit: Option<i64>,
