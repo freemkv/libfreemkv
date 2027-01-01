@@ -403,13 +403,20 @@ fn read_first_ends_at_once_on_a_stop_or_a_dead_source() {
 
 // An HD DVD with the Title Key Files `vtkf` and the playlists `vplst`, in directory order.
 fn hddvd_unit_key_paths(vtkf: &[&str], vplst: &[&str]) -> Vec<String> {
+    let sized: Vec<_> = vtkf.iter().map(|&n| (n, 2048)).collect();
+    hddvd_unit_key_paths_sized(&sized, vplst)
+}
+
+// As `hddvd_unit_key_paths`, each Title Key File of the size given.
+fn hddvd_unit_key_paths_sized(vtkf: &[(&str, u64)], vplst: &[&str]) -> Vec<String> {
     use crate::udf::fixture::*;
-    let files = |names: &[&str], icb: u32, data: u32| -> Vec<_> {
+    let files = |names: &[(&str, u64)], icb: u32, data: u32| -> Vec<_> {
         (0u32..)
             .zip(names)
-            .map(|(i, n)| file(n, icb + i, data + i * 10, 2048, true))
+            .map(|(i, &(n, size))| file(n, icb + i, data + i * 10, size, true))
             .collect()
     };
+    let vplst: Vec<_> = vplst.iter().map(|&n| (n, 2048)).collect();
     let dir = |name: &str, lba: u32, files| DirSpec {
         name: name.to_string(),
         icb_lba: lba,
@@ -427,7 +434,7 @@ fn hddvd_unit_key_paths(vtkf: &[&str], vplst: &[&str]) -> Vec<String> {
         files: Vec::new(),
         subdirs: vec![
             dir("AACS", 20, aacs),
-            dir("ADV_OBJ", 30, files(vplst, 120, 6000)),
+            dir("ADV_OBJ", 30, files(&vplst, 120, 6000)),
         ],
     };
     build_udf_skeleton(&mut disc, 10);
@@ -549,4 +556,14 @@ fn read_first_ends_at_once_on_a_dead_bus_read() {
     });
     assert!(got.is_err());
     assert_eq!(tried, 1);
+}
+
+// A Title Key File is a fixed 2480 bytes: one far past that is none, and is not read.
+#[test]
+fn an_oversized_title_key_file_is_no_candidate() {
+    let files = [("VTKF000.AACS", 64 << 20), ("VTKF001.AACS", 2480)];
+    assert_eq!(
+        hddvd_unit_key_paths_sized(&files, &[]),
+        ["/AACS/VTKF001.AACS"]
+    );
 }

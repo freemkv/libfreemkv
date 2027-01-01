@@ -1726,3 +1726,41 @@ fn the_disc_end_probe_counts_no_blanked_unit_again() {
     assert!(ended, "still walking after 1000 fills");
     assert_eq!(blanked.units(), 1);
 }
+
+// `RefusedSpan` whose every read holding sector `at` blanks one unit.
+struct BlankingAt {
+    inner: RefusedSpan,
+    at: u32,
+    blanked: crate::sector::deferred::Blanked,
+}
+
+impl SectorSource for BlankingAt {
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        recovery: bool,
+    ) -> crate::error::Result<usize> {
+        let n = self.inner.read_sectors(lba, count, buf, recovery)?;
+        if lba <= self.at && self.at < lba + u32::from(count) {
+            crate::sector::deferred::count_blanked(&self.blanked, None, lba, 3);
+        }
+        Ok(n)
+    }
+}
+
+#[test]
+fn a_probe_past_a_gap_counts_no_blanked_unit() {
+    let blanked = crate::sector::deferred::Blanked::default();
+    let src = BlankingAt {
+        inner: RefusedSpan {
+            bad: vec![(100, 400)],
+        },
+        at: 419,
+        blanked: blanked.clone(),
+    };
+    let mut s = skipping_live(Box::new(src), &[(0, 1000)]);
+    drain(&mut s, 2000, 0);
+    assert_eq!(blanked.units(), 1);
+}
