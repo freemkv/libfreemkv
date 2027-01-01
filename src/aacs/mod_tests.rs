@@ -619,3 +619,27 @@ fn read_first_prefers_a_whole_copy_to_one_with_a_lost_sector() {
     let also_holed = [[2u8; 2048], [0; 2048], [2; 2048]].concat();
     assert!(read(Ok(also_holed)) == holed);
 }
+
+// A lost sector in one certificate does not bring in the other one.
+#[test]
+fn a_lost_sector_does_not_bring_in_another_file() {
+    let candidates = ["/AACS/Content000.cer", "/AACS/Content001.cer"];
+    let holed = [[1u8; 2048], [0; 2048], [1; 2048]].concat();
+    let got = super::read_first(&candidates, |p| {
+        assert!(p.ends_with("000.cer"), "{p}");
+        Ok(holed.clone())
+    });
+    assert!(got.expect("the first") == holed);
+}
+
+#[test]
+fn zero_padding_at_the_end_is_no_lost_sector() {
+    let file = [[1u8; 2048], [0; 2048], [0; 2048]].concat();
+    let mut reads = 0;
+    let got = super::read_first(&["primary", "duplicate"], |_| {
+        reads += 1;
+        Ok(file.clone())
+    });
+    assert!(got.expect("the first") == file);
+    assert_eq!(reads, 1);
+}

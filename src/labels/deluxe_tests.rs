@@ -4295,3 +4295,37 @@ fn a_title_whose_list_cannot_be_read_did_not_agree() {
     let (labels, _, _) = title_labels(&streams, &arrays, &titles, &lang_enum_master(), |_| None);
     assert!(labels.is_empty(), "{labels:?}");
 }
+
+// A title with no list of a type says nothing against the lists of the others.
+#[test]
+fn a_title_without_a_list_of_a_type_does_not_speak_against_it() {
+    let ac3 = || StackVal::CodingType("DOLBY_AC3_AUDIO".into());
+    let helper = Construction {
+        binding_type: "F".into(),
+        args: vec![],
+    };
+    let streams = [np(0, ac3()), np(1, ac3()), helper];
+    let arrays = [vec![0, 1], vec![2]];
+    let title = |playlist, array| TitleTables {
+        playlist,
+        arrays: vec![array],
+    };
+    let titles = [title(800, 0), title(801, 1)];
+    let (labels, _, _) = title_labels(&streams, &arrays, &titles, &lang_enum_master(), |_| None);
+    assert_eq!(labels.len(), 2, "{labels:?}");
+}
+
+// Ahead of the first stream a subtitle list may hold its "off" entry, which takes no slot.
+#[test]
+fn a_subtitle_list_may_open_with_an_empty_element() {
+    let streams = [np(0, StackVal::Null), np(1, StackVal::Null)];
+    let arrays = [vec![usize::MAX, 0, 1]];
+    let titles = [TitleTables {
+        playlist: 800,
+        arrays: vec![0],
+    }];
+    let (labels, _, covered) =
+        title_labels(&streams, &arrays, &titles, &lang_enum_master(), |_| None);
+    assert!(!covered[1], "list order still numbers it");
+    assert!(labels.is_empty(), "{labels:?}");
+}
