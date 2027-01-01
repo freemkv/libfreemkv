@@ -354,6 +354,27 @@ const DTS_SFREQ: [u32; 16] = [
 // gate's DTS_AMODE_COUNT in dts.rs.
 const DTS_AMODE_CH: [u8; 16] = [1, 2, 2, 2, 2, 3, 3, 4, 4, 5, 6, 6, 6, 7, 8, 8];
 
+// Extension substream sync word, and the XLL (lossless) one inside it (FFmpeg
+// DCA_SYNCWORD_XLL).
+const DTS_EXSS_SYNC: [u8; 4] = [0x64, 0x58, 0x20, 0x25];
+const DTS_XLL_SYNC: [u8; 4] = [0x41, 0xA2, 0x95, 0x47];
+
+/// Which DTS-HD variant an access unit is: lossless with an XLL component, else high
+/// resolution when an extension follows a core. `None` when neither shows.
+pub(super) fn dts_hd_codec(au: &[u8]) -> Option<Codec> {
+    let core = parse_dts(au);
+    let body = match &core {
+        Some(c) => au.get(c.core_size as usize..)?,
+        None => au,
+    };
+    let at = body.windows(4).position(|w| w == DTS_EXSS_SYNC)?;
+    if body[at..].windows(4).any(|w| w == DTS_XLL_SYNC) {
+        Some(Codec::DtsHdMa)
+    } else {
+        core.map(|_| Codec::DtsHdHr)
+    }
+}
+
 /// Decoded DTS core parameters needed for the `ddts` box.
 struct DtsConfig {
     sample_rate: u32,
@@ -398,14 +419,14 @@ fn parse_dts(frame: &[u8]) -> Option<DtsConfig> {
     let base_ch = *DTS_AMODE_CH.get(amode)?;
     let channels = base_ch as u16 + lfe as u16;
     let channel_layout = dts_channel_layout(amode, lfe);
-    // DTS-HD extension substream sync (0x64582025) after the core frame. Search only
-    // at/after the core end (core_size = fsize+1): scanning the whole frame would
-    // false-positive inside the compressed core payload, mislabeling dtsc as dtsh.
-    let ext_sync = [0x64, 0x58, 0x20, 0x25];
-    // The EXSS begins at byte core_size (= fsize + 1); start the window search
-    // exactly there so no 4-byte window inside the compressed core is ever tested.
+    // DTS-HD extension substream sync after the core frame. It begins at byte core_size
+    // (= fsize + 1): searching inside the compressed core would false-positive, mislabeling
+    // dtsc as dtsh.
     let ext_sync_start = (fsize as usize + 1).min(f.len());
-    let has_extension = f.windows(4).skip(ext_sync_start).any(|w| w == ext_sync);
+    let has_extension = f
+        .windows(4)
+        .skip(ext_sync_start)
+        .any(|w| w == DTS_EXSS_SYNC);
 
     Some(DtsConfig {
         sample_rate,

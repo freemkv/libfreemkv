@@ -579,6 +579,14 @@ impl<R: Read + Seek> Mp4Reader<R> {
             {
                 a.codec = mpeg_audio_layer(&mut file, file_len, first.offset).unwrap_or(a.codec);
             }
+            // A `dtsh`/`dtsl` entry does not say which DTS-HD: the first sample does.
+            if let (DiscStream::Audio(a), Some(first)) = (&mut stream, &first)
+                && a.codec == Codec::Dts
+                && dts_hd == Some(true)
+            {
+                a.codec = dts_hd_variant(&mut file, file_len, first.offset, first.size)
+                    .unwrap_or(a.codec);
+            }
             // `stsc` is not empty here, so its header is whole.
             if stsc_cut {
                 tracing::warn!(
@@ -1477,6 +1485,23 @@ fn mpeg_audio_layer<R: Read + Seek>(file: &mut R, file_len: u64, offset: u64) ->
         1 => Some(Codec::Mp3),
         _ => None,
     }
+}
+
+// The DTS-HD variant of the sample at `offset`, from its first 64 KiB.
+fn dts_hd_variant<R: Read + Seek>(
+    file: &mut R,
+    file_len: u64,
+    offset: u64,
+    size: u32,
+) -> Option<Codec> {
+    let len = size.min(64 << 10);
+    if offset.checked_add(u64::from(len))? > file_len {
+        return None;
+    }
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut au = vec![0u8; len as usize];
+    file.read_exact(&mut au).ok()?;
+    super::audio::dts_hd_codec(&au)
 }
 
 /// Nearest standard frame rate (the muxer's table) to the mean `stts` delta, else `Unknown`.
