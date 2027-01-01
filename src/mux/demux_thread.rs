@@ -8,7 +8,6 @@
 //! that receiver is gone: drop the receiver FIRST (an owner declares it before
 //! the handle), or a worker blocked on a full channel deadlocks the join.
 
-use crate::halt::Halt;
 use crossbeam_channel::{Receiver, Sender, bounded};
 use std::thread::JoinHandle;
 
@@ -32,10 +31,6 @@ pub enum DemuxBatch {
     /// drops `tx` without sending this, so the consumer sees `RecvError`
     /// and reports the panic rather than silently truncating output.
     Eof,
-}
-
-fn halted(halt: Option<&Halt>) -> bool {
-    halt.is_some_and(Halt::is_cancelled)
 }
 
 /// Spawned demux thread. Drop joins.
@@ -66,7 +61,7 @@ impl DemuxThread {
         ps: Option<super::ps::PsDemuxer>,
     ) -> crate::error::Result<(Self, Receiver<DemuxBatch>)> {
         let (tx, rx) = bounded::<DemuxBatch>(DEMUX_CHANNEL_DEPTH);
-        let halt = Some(ctx.halt.clone());
+        let halt = ctx.halt.clone();
         let prof = ctx.diag.profile;
         let mut ts = ts;
         let mut ps = ps;
@@ -90,7 +85,7 @@ impl DemuxThread {
                     hb.tick(fed_bytes, 0);
                     // A Stop is `Halted`, never a clean EOF (LP11): a truncated
                     // title must not finalise as a complete container.
-                    if halted(halt.as_ref()) {
+                    if halt.is_cancelled() {
                         let _ = tx.send(DemuxBatch::Err(crate::error::Error::Halted.into()));
                         return;
                     }
@@ -177,7 +172,7 @@ impl DemuxThread {
                     }
                 }
                 // A Stop cut the input: its tail is not the title's end.
-                if halted(halt.as_ref()) {
+                if halt.is_cancelled() {
                     let _ = tx.send(DemuxBatch::Err(crate::error::Error::Halted.into()));
                     return;
                 }
@@ -196,7 +191,7 @@ impl DemuxThread {
                 // Clean EOF sentinel. A panic during `feed`/`flush` skips this and
                 // drops `tx`, which the consumer reads as an error, not clean EOF. A
                 // halted prefetcher closes its channel too: that close is a Stop.
-                let last = if halted(halt.as_ref()) {
+                let last = if halt.is_cancelled() {
                     DemuxBatch::Err(crate::error::Error::Halted.into())
                 } else {
                     DemuxBatch::Eof
