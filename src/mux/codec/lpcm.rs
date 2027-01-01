@@ -226,6 +226,8 @@ pub struct LpcmParser {
     declared: Option<(usize, u32)>,
     /// The first packet, held while its layout contradicts the tables.
     held: Option<PesPacket>,
+    /// Something was lost or left out between `held` and now.
+    held_cut: bool,
     /// Header byte 1 of a DVD track whose own layout is not the declared one.
     dvd_layout: Option<u8>,
     /// The last packet was dropped for its layout.
@@ -261,6 +263,7 @@ impl LpcmParser {
             layout: None,
             declared: None,
             held: None,
+            held_cut: false,
             dvd_layout: None,
             off_layout: false,
             changes: 0,
@@ -353,6 +356,7 @@ impl CodecParser for LpcmParser {
             DVD_LPCM_HEADER_SIZE
         };
         if pes.data.len() <= hdr {
+            self.held_cut |= pes.discontinuity;
             if pes.discontinuity {
                 self.carry.clear();
             }
@@ -371,6 +375,7 @@ impl CodecParser for LpcmParser {
             let pts = pes.pts.or(pes.dts).map_or(0, pts_to_ns);
             self.tally
                 .record_collateral_drop(pts, 0, pes.data.len(), "reserved-header");
+            self.held_cut = true;
             self.skip_payload(pes);
             return Vec::new();
         };
@@ -396,10 +401,16 @@ impl CodecParser for LpcmParser {
                 None => {}
             }
             self.held = Some(pes.clone());
+            self.held_cut = false;
             return Vec::new();
         }
         if let Some(first) = self.held.take() {
             self.drop_held(&first);
+            // Its payload still holds the track's blocks: later packets stay on the block boundary.
+            if !std::mem::take(&mut self.held_cut) {
+                self.format = Some(format);
+                self.skip_payload(&first);
+            }
         }
         // A BD track declares the first packet's format; a DVD track's come from the disc's
         // tables, checked against its packets.
