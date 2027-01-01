@@ -2436,8 +2436,11 @@ fn a_stalled_read_counts_its_display_sets_once() {
         d.extend_from_slice(&[0x80, 0, 0]);
         d
     };
-    let mut head = bd_pes_packet(0x1200, 0, &set(1));
+    // Other packets around the two sets, so the demuxer finds the grid again inside the sector.
+    let mut head = filler_packets(1);
+    head.extend_from_slice(&bd_pes_packet(0x1200, 0, &set(1)));
     head.extend_from_slice(&bd_pes_packet(0x1200, 1, &set(0)));
+    head.extend_from_slice(&filler_packets(7));
     let mut reader = FirstReadShort { head, calls: 0 };
     let mut title = over_one_extent(0x1200, 1_200_000);
     probe_and_set_forced(&mut reader, &mut title, &mut ForcedProbeCache::new(), None);

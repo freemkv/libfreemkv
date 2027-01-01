@@ -3151,3 +3151,28 @@ fn a_bup_with_a_readable_part_list_beats_an_ifo_without() {
     let ts = parse_vts(&mut disc, &udf, 1, &[(2, 1)]).expect("vts");
     assert_eq!(ts.titles[0].pgcs, 2);
 }
+
+#[test]
+fn a_smaller_bup_table_does_not_drop_titles_the_disc_has() {
+    let (mut disc, udf) = video_ts_disc(vec![
+        ("VTS_01_0.IFO", bup_fixture().1),
+        ("VIDEO_TS.BUP", vmg_at_sector(1, &[(1, 1, 1)])),
+    ]);
+    let vmg = vmg_at_sector(1, &[(1, 1, 1), (1, 1, 2), (1, 0, 3)]);
+    let info = parse_vmg_with(&mut disc, &udf, Some(&vmg)).expect("vmg");
+    assert_eq!(info.title_sets[0].titles.len(), 2);
+}
+
+#[test]
+fn a_part_list_does_not_outweigh_missing_cells() {
+    let (bad, good) = two_part_title();
+    let entry = 2 * 2048 + 12;
+    let pgc = 2 * 2048 + u32::from_be_bytes(good[entry..entry + 4].try_into().unwrap()) as usize;
+    // No cell record fits between the moved table and the end of the file.
+    let mut cut = good.clone();
+    let table = (good.len() - pgc - 10) as u16;
+    cut[pgc + 0xE8..pgc + 0xEA].copy_from_slice(&table.to_be_bytes());
+    let (mut disc, udf) = video_ts_disc(vec![("VTS_01_0.IFO", bad), ("VTS_01_0.BUP", cut)]);
+    let ts = parse_vts(&mut disc, &udf, 1, &[(2, 1)]).expect("vts");
+    assert_eq!(ts.titles[0].cells.len(), 1);
+}

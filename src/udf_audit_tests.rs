@@ -1420,3 +1420,11 @@ fn extents_shorter_than_the_file_are_reported() {
         "{events:?}"
     );
 }
+
+#[test]
+fn a_hanging_entry_of_a_live_drive_leaves_the_ranges_ok() {
+    let fs = fs_of(0, 1, vec![file("F", 5)]);
+    let mut r = FaultyDisc::new(GenReader::new(1), &[5], timed_out, 0);
+    let got = fs.metadata_sector_ranges(&mut r);
+    assert!(got.is_ok(), "{got:?}");
+}
