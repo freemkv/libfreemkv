@@ -45,6 +45,8 @@ const ORIGIN_HEADROOM_TICKS: i64 = 90_000;
 // arrival order and count `dts_hold_overflow`.
 const HOLD_CAP_TICKS: u64 = 90_000;
 const HOLD_CAP_BYTES: usize = 64 * 1024 * 1024;
+// A held frame costs more than its payload, and empty ones can share one timestamp.
+const HOLD_CAP_FRAMES: usize = 65_536;
 
 /// PID of the program_map_section (BD-ROM convention); no stream may use it.
 pub(crate) const PMT_PID: u16 = 0x0100;
@@ -523,7 +525,9 @@ impl<W: Write> TsMuxer<W> {
 
     fn hold_over_cap(&self) -> bool {
         let span = self.hold_span.map_or(0, |(lo, hi)| hi - lo);
-        span > HOLD_CAP_TICKS || self.hold_bytes > HOLD_CAP_BYTES
+        span > HOLD_CAP_TICKS
+            || self.hold_bytes > HOLD_CAP_BYTES
+            || self.hold.len() > HOLD_CAP_FRAMES
     }
 
     // Replay the hold through the unchanged write path, in arrival order.

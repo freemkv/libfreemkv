@@ -1777,6 +1777,7 @@ fn pes_order(packets: &[TsPacket]) -> Vec<u8> {
 fn start_up_hold_and_pmt_limits_have_their_documented_values() {
     assert_eq!(HOLD_CAP_BYTES, 64 * 1024 * 1024);
     assert_eq!(HOLD_CAP_TICKS, 90_000);
+    assert_eq!(HOLD_CAP_FRAMES, 65_536);
     assert_eq!(ORIGIN_HEADROOM_TICKS, 90_000);
     assert_eq!(
         MAX_PMT_ENTRIES, 200,
