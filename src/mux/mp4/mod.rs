@@ -808,7 +808,11 @@ fn repair_far_pictures(samples: &mut [Sample]) -> usize {
         samples[i].pts_ns = high;
     }
     let (timescale, dur) = detect_rate(samples);
-    let frame = (i64::from(dur) * NS / i64::from(timescale)).max(1);
+    let median = (i64::from(dur) * NS / i64::from(timescale)).max(1);
+    // With 2- and 3-field pictures in turn the median is the 3-field step.
+    let frame = short_step(&good)
+        .filter(|s| (median / 2..median / 4 * 3).contains(s))
+        .unwrap_or(median);
     let repaired = bad.len();
     bad.sort_unstable();
     let mut last = i64::MIN;
@@ -820,7 +824,7 @@ fn repair_far_pictures(samples: &mut [Sample]) -> usize {
         let mut slot = high.max(last).saturating_add(frame / 2);
         for n in k..k + SLOT_SEARCH {
             match good.get(n) {
-                // A pulldown step is 1.5 frames, a missing picture leaves at least 2.
+                // A pulldown step is 1.5 short steps, a missing picture leaves at least 2.
                 Some(&p) if p.saturating_sub(before) < frame + frame * 3 / 4 => before = p,
                 _ => {
                     slot = before.saturating_add(frame);
@@ -832,6 +836,18 @@ fn repair_far_pictures(samples: &mut [Sample]) -> usize {
         last = slot;
     }
     repaired
+}
+
+// The short step of `pts` (in display order): the lower quartile, so with 2- and 3-field
+// pictures in turn it is the 2-field one.
+fn short_step(pts: &[i64]) -> Option<i64> {
+    let mut steps: Vec<i64> = pts
+        .windows(2)
+        .map(|w| w[1].saturating_sub(w[0]))
+        .filter(|&d| d > 0)
+        .collect();
+    steps.sort_unstable();
+    steps.get(steps.len() / 4).copied()
 }
 
 // ── timing ───────────────────────────────────────────────────────────────────

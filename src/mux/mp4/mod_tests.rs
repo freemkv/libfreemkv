@@ -1837,3 +1837,10 @@ fn replaced_timestamps_are_reported() {
         assert_eq!(reports[0].field("stream"), Some(stream));
     }
 }
+
+#[test]
+fn picture_times_far_apart_do_not_overflow_the_repair() {
+    let far = -9_000_000_000_000_000_000;
+    let mut samples = [far, 0, 20_000_000_000, 0].map(sample_at);
+    repair_far_pictures(&mut samples);
+}
