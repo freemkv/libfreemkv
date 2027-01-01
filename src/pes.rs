@@ -265,9 +265,9 @@ pub trait PesSource: Send {
         true
     }
 
-    /// `(track, frames)` for tracks whose in-band codec config changed after
-    /// the track header was fixed (e.g. AAC stereo↔5.1); those frames keep the
-    /// first config. Empty when none.
+    /// `(track, frames)` for tracks whose in-band codec config changed after the track header
+    /// was fixed (e.g. AAC stereo↔5.1). Those frames keep the first config, except Blu-ray
+    /// LPCM, whose changed frames are dropped. Empty when none.
     fn config_changes(&self) -> Vec<(usize, u64)> {
         Vec::new()
     }

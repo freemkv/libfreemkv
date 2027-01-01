@@ -70,8 +70,9 @@ struct PesAssembler {
     /// HEVC/H264 that reads as a spurious start code / corrupt slice
     /// payload. Tracks how many header bytes remain across packets.
     header_remaining: usize,
-    /// Payload bytes since the PUSI while the PES header (fixed part or PTS/DTS) is still
-    /// incomplete: h222 lets it span packets. Empty otherwise.
+    /// Payload bytes since the PUSI while the PES header is still incomplete: h222 lets it span
+    /// packets. Complete means the fixed part and any PTS/DTS; for the extended stream_id with
+    /// its extension flag, the whole header (`is_vc1_head` reads it). Empty otherwise.
     head: Vec<u8>,
     /// Pass a PES on as soon as it has the length it declares, not when the next one starts
     /// ([`TsDemuxer::complete_by_length`]).
@@ -248,9 +249,9 @@ impl PesAssembler {
             }
     }
 
-    // Take PUSI payload bytes into the PES header; once it and its PTS/DTS are complete, set
-    // the timestamps and pass the rest on as ES. A payload that is not a PES start opens no
-    // PES (its continuations would form a headless frame) and flags the loss.
+    // Take PUSI payload bytes into the PES header; once `pes_header_complete` has what it needs,
+    // set the timestamps and pass the rest on as ES. A payload that is not a PES start opens no
+    // PES and flags the loss.
     fn take_head(&mut self, bytes: &[u8]) {
         self.head.extend_from_slice(bytes);
         let Some((pts, dts, header_len)) = pes_header_complete(&self.head) else {
