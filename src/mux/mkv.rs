@@ -766,9 +766,9 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// HD-DVD, whose `.MAP` timemaps are not parsed). `None` when a real duration
     /// was written up-front. Back-patched at `finish()` from the muxed timeline.
     duration_patch_pos: Option<u64>,
-    /// Highest block timestamp (TimestampScale ticks) written across all tracks —
-    /// the muxed runtime, used to back-patch the DURATION placeholder.
-    max_block_ticks: i64,
+    /// Highest block end (TimestampScale ticks) per track, without those proved damaged;
+    /// the largest is the muxed runtime, for the DURATION placeholder.
+    max_block_ticks: Vec<i64>,
     /// Timestamp (TimestampScale ticks) of the last video keyframe written on the
     /// video track. A non-keyframe frame written as a BlockGroup needs a
     /// `ReferenceBlock` so players don't mistake it for a keyframe, and it must
@@ -1794,7 +1794,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
             track_uids,
             duration_secs,
             duration_patch_pos,
-            max_block_ticks: 0,
+            max_block_ticks: vec![0; tracks.len()],
             last_video_keyframe_ticks: vec![None; tracks.len()],
             channel_fixups,
             pgs_forced_fixups,
@@ -2020,6 +2020,18 @@ impl<W: Write + Seek> MkvMuxer<W> {
         ) else {
             return Ok(());
         };
+        // The timeline took a jump of the primary video back: what was written above it does
+        // not count for the runtime, nor as the last block a VfW track must rise from.
+        let damaged = self.continuity.take_damaged_above();
+        if let (Some(limit), Some(base)) = (damaged, self.base_pts_ticks) {
+            let limit = (limit / TIMESTAMP_SCALE_NS).saturating_sub(base).max(0);
+            if let Some(end) = self.max_block_ticks.get_mut(track_idx) {
+                *end = (*end).min(limit);
+            }
+            if let Some(last) = self.last_pts_ticks.get_mut(&track_idx) {
+                *last = (*last).min(limit);
+            }
+        }
         // Tally this KEPT picture's measured scan type for the whole-stream
         // FlagInterlaced majority (dropped-by-mark frames must not count). A
         // picture with no scan signal (`None`) counts toward neither.
@@ -2050,7 +2062,8 @@ impl<W: Write + Seek> MkvMuxer<W> {
         if let Some(d) = self.vfw_dts.get_mut(track_idx).and_then(Option::as_mut) {
             let ticks = |ns| super::codec::ns_to_ticks(ns) + VFW_DTS_BIAS_90K;
             let jumps = self.jumps.get_mut(track_idx);
-            if let Some(limit) = jumps.and_then(|(pts, _)| pts.push(pts_ns, NS_PER_SEC)) {
+            let jumped = jumps.and_then(|(pts, _)| pts.push(pts_ns, NS_PER_SEC));
+            if let Some(limit) = damaged.or(jumped) {
                 d.forget_above(ticks(limit));
             }
             d.push(ticks(pts_ns), data);
@@ -2145,6 +2158,11 @@ impl<W: Write + Seek> MkvMuxer<W> {
         }
     }
 
+    // The muxed runtime: the latest block end of any track.
+    fn runtime_ticks(&self) -> i64 {
+        self.max_block_ticks.iter().copied().max().unwrap_or(0)
+    }
+
     // Write one kept frame's block. On a VfW track the block carries the frame's DTS.
     fn write_block(&mut self, block: BlockRef<'_>) -> io::Result<()> {
         let BlockRef {
@@ -2198,6 +2216,9 @@ impl<W: Write + Seek> MkvMuxer<W> {
         if !reordered && let Some((_, blocks)) = self.jumps.get_mut(track_idx) {
             let second = NS_PER_SEC / TIMESTAMP_SCALE_NS;
             let good = blocks.push(pts_ticks, second);
+            if let (Some(limit), Some(end)) = (good, self.max_block_ticks.get_mut(track_idx)) {
+                *end = (*end).min(limit.max(0));
+            }
             // Without a clear return the block still never waits for one far ahead.
             let near = |p: &i64| p.saturating_sub(pts_ticks) <= VFW_JUMP_SECS * second;
             prev = good.or(prev.filter(near));
@@ -2251,7 +2272,9 @@ impl<W: Write + Seek> MkvMuxer<W> {
         // so a back-patched Segment Duration (for a missing source duration) covers
         // the final frame's full presentation instead of understating the runtime.
         let block_end_ticks = pts_ticks + duration_ns.map_or(0, |d| ns_to_ticks(d) as i64);
-        self.max_block_ticks = self.max_block_ticks.max(block_end_ticks);
+        if let Some(end) = self.max_block_ticks.get_mut(track_idx) {
+            *end = (*end).max(block_end_ticks);
+        }
 
         let relative_ts = (pts_ticks - self.cluster_ts_ticks) as i16;
         let duration_ticks = duration_ns.map(ns_to_ticks);
@@ -2599,9 +2622,9 @@ impl<W: Write + Seek> MkvMuxer<W> {
         // The source declared no duration up-front (DURATION was reserved as a
         // placeholder). Derive the real runtime from the muxed timeline so the
         // Segment declares it — and so the BPS tags below can be computed.
-        if self.duration_patch_pos.is_some() && self.max_block_ticks > 0 {
+        if self.duration_patch_pos.is_some() && self.runtime_ticks() > 0 {
             self.duration_secs =
-                self.max_block_ticks as f64 * TIMESTAMP_SCALE_NS as f64 / 1_000_000_000.0;
+                self.runtime_ticks() as f64 * TIMESTAMP_SCALE_NS as f64 / 1_000_000_000.0;
         }
         // Close final cluster
         self.end_cluster()?;
@@ -2804,10 +2827,10 @@ impl<W: Write + Seek> MkvMuxer<W> {
         // the real runtime from the muxed timeline. The CUES-void and seek-to-end
         // below re-seek absolutely, so no position restore is needed here.
         if let Some(pos) = self.duration_patch_pos {
-            if self.max_block_ticks > 0 {
+            if self.runtime_ticks() > 0 {
                 self.writer.seek(std::io::SeekFrom::Start(pos))?;
                 self.writer
-                    .write_all(&(self.max_block_ticks as f64).to_be_bytes())?;
+                    .write_all(&(self.runtime_ticks() as f64).to_be_bytes())?;
             } else {
                 // Timeline never advanced past tick 0 (degenerate single-frame recovery):
                 // can't derive a runtime, so DON'T leave DURATION=0.0 (reads as corrupt).
