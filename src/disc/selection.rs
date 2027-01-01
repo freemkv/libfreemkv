@@ -102,7 +102,7 @@ pub struct TitleSelectionEvidence {
 }
 
 /// Facts of one container track that no public stream field holds.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct DeclaredTrack {
     pub(crate) pid: u16,
     /// Whether the track is flagged as a default one.
