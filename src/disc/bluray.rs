@@ -339,9 +339,9 @@ impl Disc {
         // reading the SSIF for both eyes and adding the dependent-view below.
         let mut is_3d = false;
         let mut clips = Vec::with_capacity(parsed.play_items.len());
-        // BD playlists legally reference the same .m2ts clip_id from multiple
-        // PlayItems; extents/packet count must be counted ONCE per unique clip
-        // (mux reads in order) or a duplicate mux's the A/V twice, inflating size.
+        // BD playlists legally reference the same .m2ts clip_id from multiple PlayItems;
+        // extents and packet count are counted ONCE per unique clip (mux reads in order), or
+        // a duplicate muxes the A/V twice, inflating size.
         let mut seen_clips: std::collections::HashSet<&str> = std::collections::HashSet::new();
         // Byte offset of the next extent within the TITLE'S FEED (the concatenation
         // of `extents` in read order). Each clip's span is recorded so a frame's
