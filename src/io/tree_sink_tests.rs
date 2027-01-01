@@ -143,3 +143,18 @@ fn a_name_too_long_for_the_volume_is_shortened() {
         assert!(names[0].ends_with(".m2ts"), "{names:?}");
     }
 }
+
+// A volume that gives every file one id: the published set already holds this file's own.
+#[cfg(unix)]
+#[test]
+fn a_target_sharing_the_partials_identity_is_not_a_collision() {
+    let dir = tempfile::tempdir().unwrap();
+    let sink = TreeSink::create(dir.path(), false).unwrap();
+    let mut f = sink.begin(Path::new("a.bin"), 3).unwrap();
+    f.write(b"abc").unwrap();
+    std::fs::hard_link(&f.partial, dir.path().join("a.bin")).unwrap();
+    let own = crate::io::artifact_lock::file_identity(&f.partial).unwrap();
+    sink.published.lock().unwrap().insert(own);
+    let r = f.finish();
+    assert!(r.is_ok(), "{r:?}");
+}

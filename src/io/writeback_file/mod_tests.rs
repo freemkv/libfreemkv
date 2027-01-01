@@ -562,3 +562,38 @@ fn size_hint_reservation_is_released_on_mux_close_on_macos() {
     let blocks = std::fs::metadata(&p).unwrap().blocks();
     assert!(blocks < 4096, "reservation kept: {blocks} 512-byte blocks");
 }
+
+// A failed final flush means a stalled drive: the drop must not trim the reservation there.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_drop_after_a_failed_sync_keeps_the_reservation() {
+    use std::os::unix::fs::MetadataExt;
+    struct FailFinish;
+    impl FlushOps for FailFinish {
+        fn chunk(&self, _: &File) -> io::Result<()> {
+            Ok(())
+        }
+        fn range(&self, _: &File, _: u64, _: u64) -> Option<io::Result<()>> {
+            None
+        }
+        fn finish(&self, _: &File) -> io::Result<()> {
+            Err(io::Error::from_raw_os_error(5))
+        }
+        fn sample(&self) -> Option<u64> {
+            None
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("hint-fail.bin");
+    let mut w = WritebackFile::create_with_size_hint(&p, 64 * 1024 * 1024).unwrap();
+    assert!(w.hinted, "precondition: a reservation was made");
+    w.ops = Arc::new(FailFinish);
+    w.write_all(b"partial").unwrap();
+    assert!(w.sync_all().is_err(), "the final flush failed");
+    drop(w);
+    let blocks = std::fs::metadata(&p).unwrap().blocks();
+    assert!(
+        blocks >= 64 * 1024 * 1024 / 512,
+        "reservation released: {blocks} 512-byte blocks"
+    );
+}

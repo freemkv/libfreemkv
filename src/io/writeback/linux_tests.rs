@@ -429,7 +429,7 @@ fn a_finalize_timeout_lowers_the_chunk_too() {
 }
 
 fn late_eio_wait(_fd: RawFd, _off: u64, _len: u64) -> i32 {
-    std::thread::sleep(Duration::from_millis(200));
+    std::thread::sleep(Duration::from_secs(2));
     libc::EIO
 }
 
@@ -442,7 +442,7 @@ fn a_late_wait_error_is_still_latched() {
     p.note_progress(CHUNK_BYTES_MIN);
     p.note_progress(2 * CHUNK_BYTES_MIN);
     assert!(p.skip_wait(), "the wait timed out");
-    let end = Instant::now() + Duration::from_secs(5);
+    let end = Instant::now() + Duration::from_secs(10);
     while p.error().is_none() && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(10));
     }

@@ -1360,3 +1360,18 @@ fn an_aacs_tail_below_one_unit_is_read_as_is() {
     while walk.next(&mut reader, &mut buf).unwrap() {}
     assert_eq!(*log.lock().unwrap(), vec![(0, 6), (6, 2)]);
 }
+
+// A read of one unit or less names a decrypt refusal like a larger one does.
+#[test]
+fn a_refused_read_of_one_unit_is_warned_too() {
+    let mut reader = RefusingReader { log: Vec::new() };
+    let mut walk = walk_over(3, ReadPolicy::Recover { batch: 3 }, 3, &Ctx::default());
+    let mut buf = Vec::new();
+    let (r, events) = crate::testlog::capture(|| walk.next(&mut reader, &mut buf));
+    assert!(r.unwrap());
+    let warned = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.target == "freemkv::decrypt")
+        .count();
+    assert_eq!(warned, 1, "{events:?}");
+}
