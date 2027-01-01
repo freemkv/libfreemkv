@@ -120,10 +120,6 @@ pub struct HevcParser {
     /// slice's coding type uses the PPS it REFERENCES, not the last-active one. Fixed size:
     /// ids are 0..=63 (H.265 §7.4.3.3); an out-of-range id is ignored.
     pps_num_extra: [Option<u32>; HEVC_MAX_PPS_COUNT],
-    // Splice-aware CRA→BLA rewrite for a non-seamless BD clip boundary (the next IRAP, if a
-    // CRA_NUT, -> BLA_W_LP so NoRaslOutput discards dangling RASL). Armed by the public
-    // `mark_clip_boundary` hook (no in-tree caller); a CRA at a detected join is rewritten too.
-    pending_clip_boundary: bool,
     /// An oversized parameter set was reported.
     oversized_warned: bool,
     /// PTS reordering, and which pictures decode from the pictures this output holds; also
@@ -184,7 +180,6 @@ impl HevcParser {
             sps: ParamSet::default(),
             pps: ParamSet::default(),
             pps_num_extra: [None; HEVC_MAX_PPS_COUNT],
-            pending_clip_boundary: false,
             oversized_warned: false,
             pictures: PictureOut::new(true),
             gap: false,
@@ -266,17 +261,6 @@ impl HevcParser {
                 self.sei_content_light = parse_content_light_level(&payload);
             }
         }
-    }
-
-    /// Mark that the NEXT IRAP this parser sees begins a NON-SEAMLESS BD clip
-    /// join (MPLS `connection_condition` 0x01 on a PlayItem after the first). If that IRAP
-    /// is a CRA_NUT (21) it is rewritten to BLA_W_LP (16), so a linear decoder sets
-    /// NoRaslOutput and drops its RASL pictures. Any other IRAP only clears the mark.
-    ///
-    /// MUST NOT be called for connection_condition 0x05/0x06 (seamless), for the first
-    /// PlayItem, or within a single-clip title.
-    pub fn mark_clip_boundary(&mut self) {
-        self.pending_clip_boundary = true;
     }
 }
 
@@ -442,14 +426,10 @@ impl CodecParser for HevcParser {
                         t if (NAL_BLA_W_LP..=NAL_RSV_IRAP_VCL23).contains(&t) => {
                             keyframe = true;
                             vcl_type = Some(t);
-                            // Splice-aware CRA→BLA: a CRA at a join or a marked boundary
-                            // becomes BLA_W_LP so NoRaslOutput drops RASL. Any IRAP clears
-                            // the mark; only CRA is rewritten.
-                            if (self.pending_clip_boundary || joined) && t == NAL_CRA_NUT {
+                            // Splice-aware CRA→BLA: a CRA at a join becomes BLA_W_LP so
+                            // NoRaslOutput drops its RASL. Only a CRA is rewritten.
+                            if joined && t == NAL_CRA_NUT {
                                 bla_au = true;
-                            }
-                            self.pending_clip_boundary = false;
-                            if bla_au && t == NAL_CRA_NUT {
                                 // Rewrite EVERY CRA slice of this picture (7.4.2.4.4:
                                 // one type per picture). NAL type is bits 1-6 of
                                 // byte 0: byte = (byte & 0x81) | (type << 1).

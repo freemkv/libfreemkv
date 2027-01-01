@@ -106,18 +106,25 @@ fn forced_sub_cell(cell: &str) -> ForcedSub {
 // unit-testable without a `SectorSource`/`UdfFs`.
 fn labels_from_feature(feature: &str) -> Vec<StreamLabel> {
     let mut labels = Vec::new();
-
-    // Parse audio streams
-    if let Some(aud) = xml::attr(feature, "aud") {
-        // aud_com1_idx: trimmed CSV positions, symmetric with sub_com1_idx.
+    for (stream_type, list, commentary) in [
+        (StreamLabelType::Audio, "aud", "aud_com1_idx"),
+        (StreamLabelType::Subtitle, "sub", "sub_com1_idx"),
+    ] {
+        let Some(cells) = xml::attr(feature, list) else {
+            continue;
+        };
         // HashSet not Vec: parsed from an attacker-controlled attribute and
         // only membership-tested; a Vec would make large inputs quadratic.
-        let com_indices = com_indices(xml::attr(feature, "aud_com1_idx"));
+        let com_indices = com_indices(xml::attr(feature, commentary));
+        let forced = match stream_type {
+            StreamLabelType::Audio => Vec::new(),
+            StreamLabelType::Subtitle => forced_subs(xml::attr(feature, "forced_sub")),
+        };
 
-        // The CSV *is* the STN list, so `stream_number` is each cell's 1-based
-        // position, not a counter over labeled cells (empty cells still occupy
-        // their slot). `u16::try_from`: stop rather than wrap onto `u16::MAX`.
-        for (i, lang) in aud.split(',').enumerate() {
+        // The CSV *is* the STN list, so `stream_number` is each cell's 1-based position, which
+        // the index attributes name too; an empty cell still occupies its slot, or a marker
+        // would land on the wrong track. `u16::try_from`: stop rather than wrap onto `u16::MAX`.
+        for (i, lang) in cells.split(',').enumerate() {
             let Ok(stream_number) = u16::try_from(i + 1) else {
                 break;
             };
@@ -130,68 +137,22 @@ fn labels_from_feature(feature: &str) -> Vec<StreamLabel> {
             } else {
                 LabelPurpose::Normal
             };
-            labels.push(StreamLabel {
-                stream_id: None,
-                stream_number,
-                stream_type: StreamLabelType::Audio,
-                language: lang.to_string(),
-                name: String::new(),
-                purpose,
-                qualifier: LabelQualifier::None,
-                codec_hint: String::new(),
-                variant: String::new(),
-            });
-        }
-    }
-
-    // Parse subtitle streams
-    if let Some(sub) = xml::attr(feature, "sub") {
-        let forced = forced_subs(xml::attr(feature, "forced_sub"));
-
-        // HashSet for the same reason as the audio side above: unbounded
-        // parsed input, membership-only use, linear scan once per stream.
-        let com_indices = com_indices(xml::attr(feature, "sub_com1_idx"));
-
-        // As with audio: the cell position IS the STN slot, indexed by
-        // `forced_sub`/`sub_com1_idx`, so an empty cell must not renumber
-        // the rest — else a forced marker lands on the wrong subtitle track.
-        for (i, lang) in sub.split(',').enumerate() {
-            let Ok(stream_number) = u16::try_from(i + 1) else {
-                break;
-            };
-            let lang = lang.trim();
-            if lang.is_empty() {
-                continue;
-            }
-
-            let purpose = if com_indices.contains(&i) {
-                LabelPurpose::Commentary
-            } else {
-                LabelPurpose::Normal
-            };
-
             // Only a DEDICATED forced-narrative slot earns the forced flag.
             // A cell marking a full track as merely containing forced segments
             // is dropped, not weakened into a forced label (see [`ForcedSub`]).
-            let qualifier = match forced.get(i).copied().unwrap_or(ForcedSub::None) {
-                ForcedSub::ForcedNarrative => LabelQualifier::Forced,
-                ForcedSub::ContainsForcedSegments | ForcedSub::None => LabelQualifier::None,
+            let qualifier = match forced.get(i) {
+                Some(ForcedSub::ForcedNarrative) => LabelQualifier::Forced,
+                Some(ForcedSub::ContainsForcedSegments | ForcedSub::None) | None => {
+                    LabelQualifier::None
+                }
             };
-
             labels.push(StreamLabel {
-                stream_id: None,
-                stream_number,
-                stream_type: StreamLabelType::Subtitle,
-                language: lang.to_string(),
-                name: String::new(),
                 purpose,
                 qualifier,
-                codec_hint: String::new(),
-                variant: String::new(),
+                ..StreamLabel::slot(stream_type, stream_number, lang)
             });
         }
     }
-
     labels
 }
 
@@ -272,12 +233,7 @@ impl Candidate<'_> {
 /// `_Start_Angle` decoy).
 fn find_feature_playlist(text: &str) -> Option<&str> {
     let (mut exact, mut feature_like, mut all) = (None, None, None);
-    let mut from = 0;
-
-    while let Some((start, end)) = xml::find_element(text, "playlist", from) {
-        let element = &text[start..end];
-        from = end;
-
+    for element in xml::elements(text, "playlist") {
         // Count only non-empty audio slots so a malformed `aud=",,,,,"` can't
         // outscore a legitimate feature.
         let aud = xml::attr(element, "aud")

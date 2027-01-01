@@ -1,9 +1,9 @@
 //! Read side: walk the Clusters into frames, in PTS order.
 
-use super::block::{Group, block_is_malformed, block_vint, parse_block_counted, read_block_group};
+use super::block::{Group, block_vint, read_block_group};
 use super::ebml_read::{
-    MAX_BLOCK_SIZE, checked_size, cut_short, is_bad_data, is_bad_lace, is_truncation,
-    read_uint_bounded, skip_bytes,
+    MAX_BLOCK_SIZE, checked_size, cut_short, is_bad_data, is_truncation, read_uint_bounded,
+    skip_bytes,
 };
 use super::read_state::{Element, SILENT_TRACKS, first_time, is_segment_or_cluster_child};
 use super::{MkvStream, Mode};
@@ -74,13 +74,12 @@ impl MkvStream {
             Mode::Write(_) => return Err(crate::error::Error::StreamWriteOnly.into()),
         };
 
-        // Frames still owed from the last LACED Block come out before any new
-        // element is read, so a lace is never truncated by the next Block.
-        if let Some(frame) = rs.pending.pop_front() {
-            return Ok(Some(frame));
-        }
-
         loop {
+            // Frames still owed from the last LACED Block come out before any new
+            // element is read, so a lace is never truncated by the next Block.
+            if let Some(frame) = rs.pending.pop_front() {
+                return Ok(Some(frame));
+            }
             if rs.past_segment {
                 return Ok(None);
             }
@@ -145,8 +144,8 @@ impl MkvStream {
 
             // After a damaged block the reader may stand inside its payload: only an element
             // that belongs here and fits its parent proves it does not.
-            let fits = (id == ebml::CLUSTER || is_segment_or_cluster_child(id))
-                && rs.element.is_none_or(|el| !rs.overruns_parent(&el));
+            let fits =
+                (id == ebml::CLUSTER || is_segment_or_cluster_child(id)) && rs.element_fits();
             if rs.recheck && !fits {
                 return Err(crate::error::Error::MkvSourceInvalid.into());
             }
@@ -158,7 +157,6 @@ impl MkvStream {
                     rs.cluster_ts_ticks = None;
                     rs.cluster_end = (size != u64::MAX).then(|| rs.reader.pos.saturating_add(size));
                     rs.declared_end = rs.declared_end.max(rs.cluster_end);
-                    continue;
                 }
                 ebml::CLUSTER_TIMESTAMP => {
                     let raw = read_uint_bounded(&mut rs.reader, size)?;
@@ -178,50 +176,17 @@ impl MkvStream {
                             f
                         }));
                     }
-                    if let Some(frame) = rs.pending.pop_front() {
-                        return Ok(Some(frame));
-                    }
-                    continue;
                 }
                 ebml::SIMPLE_BLOCK => {
                     let block =
                         ebml::read_binary_val(&mut rs.reader, checked_size(size, MAX_BLOCK_SIZE)?)?;
-                    if rs.tracks.is_lost(&block) || block_is_malformed(&block) {
-                        rs.count_unusable(size);
-                        continue;
+                    if let Some((frames, lost)) = rs.accept(block, size, None)? {
+                        rs.count_undecoded(&lost);
+                        rs.deliver(size, frames);
                     }
-                    let parsed = parse_block_counted(
-                        block,
-                        rs.cluster_ts_ticks.unwrap_or(0),
-                        rs.ts_scale_ns,
-                        &rs.tracks,
-                        None,
-                        &mut rs.refused_left,
-                        &mut rs.warned.laced,
-                    );
-                    if parsed.as_ref().is_err_and(is_bad_lace)
-                        && rs.element.is_none_or(|el| !rs.overruns_parent(&el))
-                    {
-                        rs.count_unusable(size);
-                        rs.damaged = true;
-                        rs.recheck = true;
-                        continue;
-                    }
-                    let (frames, lost) = parsed?;
-                    rs.count_undecoded(&lost);
-                    rs.deliver(size, frames);
-                    if let Some(frame) = rs.pending.pop_front() {
-                        return Ok(Some(frame));
-                    }
-                    continue;
                 }
                 ebml::BLOCK_GROUP => {
-                    // MkvMuxer emits a BlockGroup (BLOCK + BLOCK_DURATION) for every
-                    // frame with a duration (AC3 audio, PGS subtitles); descend and
-                    // read both children so a round-trip doesn't silently drop them.
-                    if size == u64::MAX {
-                        return Err(crate::error::Error::MkvSourceInvalid.into());
-                    }
+                    // MkvMuxer emits one for a frame with a duration (AC3 audio, PGS subtitles).
                     // Read through a limit, so a bad child can never reach past the group.
                     let mut body = (&mut rs.reader).take(size);
                     let read = read_block_group(&mut body, size);
@@ -232,12 +197,10 @@ impl MkvStream {
                             if size <= MAX_BLOCK_SIZE
                                 && is_bad_data(&e)
                                 && !rs.reader.ended
-                                && rs.element.is_none_or(|el| !rs.overruns_parent(&el)) =>
+                                && rs.element_fits() =>
                         {
                             skip_bytes(&mut rs.reader, left)?;
-                            rs.count_unusable(size);
-                            rs.damaged = true;
-                            rs.recheck = true;
+                            rs.drop_damaged(size);
                             continue;
                         }
                         Err(e) => return Err(e),
@@ -262,10 +225,6 @@ impl MkvStream {
                         rs.count_lost(size);
                         continue;
                     };
-                    if rs.tracks.is_lost(&block) || block_is_malformed(&block) {
-                        rs.count_unusable(size);
-                        continue;
-                    }
                     // Most outputs leave out a track of unknown codec, so what it loses is
                     // logged, not counted.
                     let stream = rs
@@ -278,24 +237,9 @@ impl MkvStream {
                     // in foreign MKVs), same scaling PTS uses.
                     let dur_ns =
                         duration_ticks.map(|ticks| ticks.saturating_mul(rs.ts_scale_ns as u64));
-                    let parsed = parse_block_counted(
-                        block,
-                        rs.cluster_ts_ticks.unwrap_or(0),
-                        rs.ts_scale_ns,
-                        &rs.tracks,
-                        dur_ns,
-                        &mut rs.refused_left,
-                        &mut rs.warned.laced,
-                    );
-                    if parsed.as_ref().is_err_and(is_bad_lace)
-                        && rs.element.is_none_or(|el| !rs.overruns_parent(&el))
-                    {
-                        rs.count_unusable(size);
-                        rs.damaged = true;
-                        rs.recheck = true;
+                    let Some((frames, lost)) = rs.accept(block, size, dur_ns)? else {
                         continue;
-                    }
-                    let (frames, lost) = parsed?;
+                    };
                     if additions.0 > 0
                         && stream.is_some()
                         && !counted
@@ -339,10 +283,6 @@ impl MkvStream {
                         f
                     });
                     rs.deliver(size, frames.collect());
-                    if let Some(frame) = rs.pending.pop_front() {
-                        return Ok(Some(frame));
-                    }
-                    continue;
                 }
                 _ => {
                     // An unknown-size element here would drain the whole stream

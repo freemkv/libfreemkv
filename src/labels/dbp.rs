@@ -141,40 +141,30 @@ fn collect_textfield(
     if label.is_empty() {
         return;
     }
-    if let Some(rest) = kind_n.strip_prefix("Audio") {
-        // Stream numbers are 1-based; 0 (NO_STN_SLOT) can never bind.
-        if let Ok(n) = rest.parse::<u16>()
-            && n > 0
-        {
-            retain_label(audios, n, label);
-        }
-    } else if let Some(rest) = kind_n.strip_prefix("Subtitle")
-        && let Ok(n) = rest.parse::<u16>()
+    let (map, number) = if let Some(number) = kind_n.strip_prefix("Audio") {
+        (audios, number)
+    } else if let Some(number) = kind_n.strip_prefix("Subtitle") {
+        (subs, number)
+    } else {
+        return;
+    };
+    // Stream numbers are 1-based; 0 (NO_STN_SLOT) can never bind. Subtitle0 is
+    // conventionally the "None / Off" disable button, not an actual subtitle stream.
+    if let Ok(n) = number.parse::<u16>()
+        && n > 0
     {
-        // Subtitle0 is conventionally the "None / Off" disable
-        // button, not an actual subtitle stream.
-        if n > 0 {
-            retain_label(subs, n, label);
-        }
+        retain_label(map, n, label);
     }
 }
 
 fn make_label(num: u16, label: String, stream_type: StreamLabelType) -> StreamLabel {
     let lang_info = vocab::lang(&label);
-    let language = lang_info.map(|l| l.code).unwrap_or("").to_string();
-    let variant = lang_info.map(|l| l.variant).unwrap_or("").to_string();
-    let qualifier = vocab::qualifier(&label);
-    let purpose = vocab::purpose(&label);
     StreamLabel {
-        stream_id: None,
-        stream_number: num,
-        stream_type,
-        language,
+        variant: lang_info.map_or("", |l| l.variant).to_string(),
+        qualifier: vocab::qualifier(&label),
+        purpose: vocab::purpose(&label),
         name: label,
-        purpose,
-        qualifier,
-        codec_hint: String::new(),
-        variant,
+        ..StreamLabel::slot(stream_type, num, lang_info.map_or("", |l| l.code))
     }
 }
 

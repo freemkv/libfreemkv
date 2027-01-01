@@ -173,11 +173,7 @@ impl SectorSource for FileSectorSource {
         // `SectorSource` impl, and `out[..bytes]` below would panic in release
         // where the assert is compiled away. `Drive::read_fua` carries this guard.
         if out.len() < bytes {
-            return Err(Error::DiscRead {
-                sector: lba as u64,
-                status: None,
-                sense: None,
-            });
+            return Err(Error::unread(lba));
         }
         if count == 0 {
             return Ok(0);

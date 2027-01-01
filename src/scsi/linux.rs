@@ -691,7 +691,7 @@ impl SgIoTransport {
     }
 
     /// Send a no-data SCSI command on a bare fd, for callers with no transport
-    /// to route through `execute()`: `Drop`'s tray unlock and `disc_presence`.
+    /// to route through `execute()`: `Drop`'s tray unlock and `presence_probe`.
     /// The CDB goes through the shared [`super::checked_cdb_len`] guard.
     fn raw_command(fd: i32, cdb: &[u8], timeout_ms: u32) -> Result<()> {
         let cmd_len = super::checked_cdb_len(cdb, K_MAX_CDB_SIZE)?;
@@ -712,11 +712,7 @@ impl SgIoTransport {
         if hdr.host_status != 0 || driver_status_real != 0 {
             // No SCSI status was delivered: same synthesised sentinel and same
             // `sense: None` that `execute()` reports for a transport wedge.
-            return Err(Error::ScsiError {
-                opcode: cdb[0],
-                status: super::SCSI_STATUS_TRANSPORT_FAILURE,
-                sense: None,
-            });
+            return Err(Error::transport(cdb[0]));
         }
         if hdr.status != 0 {
             return Err(Error::ScsiError {
@@ -920,11 +916,7 @@ impl ScsiTransport for SgIoTransport {
         self.prepare_fd(timeout_ms, None)?;
 
         if data.len() > u32::MAX as usize {
-            return Err(Error::ScsiError {
-                opcode: cdb[0],
-                status: super::SCSI_STATUS_TRANSPORT_FAILURE,
-                sense: None,
-            });
+            return Err(Error::transport(cdb[0]));
         }
 
         let dxfer_direction = match direction {
@@ -997,11 +989,7 @@ impl ScsiTransport for SgIoTransport {
             }
             self.schedule_reopen();
 
-            return Err(Error::ScsiError {
-                opcode: cdb[0],
-                status: super::SCSI_STATUS_TRANSPORT_FAILURE,
-                sense: None,
-            });
+            return Err(Error::transport(cdb[0]));
         }
 
         // SCSI-level failure: non-zero status (typically CHECK CONDITION).
@@ -1055,11 +1043,16 @@ impl ScsiTransport for SgIoTransport {
 
 // Discovery + presence (Linux): `list_drives` walks sysfs type-5 nodes with an
 // INQUIRY each; without sysfs it keeps every sg node `keep_unfiltered_node` keeps.
-// `disc_presence` sends TEST UNIT READY; a wedge (0xFF, no sense) bubbles up.
+// `presence_probe` sends TEST UNIT READY; a wedge (0xFF, no sense) bubbles up.
 
 /// SCSI peripheral type 5 = "CD-ROM device" (covers DVD, BD-ROM, BD-RE, etc.).
 /// Stored in `/sys/class/scsi_generic/sgN/device/type` as ASCII decimal.
 const SCSI_TYPE_OPTICAL: &str = "5";
+
+// An SG_IO open does not wait, so there is nothing for the token to end.
+pub(super) fn open(device: &Path, _: &crate::halt::Halt) -> Result<Box<dyn ScsiTransport>> {
+    Ok(Box::new(SgIoTransport::open(device)?))
+}
 
 /// The optical drives of this system, with their identity. Without sysfs every `/dev/sgN` is
 /// probed and left out if it is no optical drive, is not there, or may not be opened by this
@@ -1287,7 +1280,7 @@ fn reserve_sg_buffer(fd: i32) -> bool {
 }
 
 /// Send TEST UNIT READY directly — no transport, no reset, no side effects.
-pub(super) fn disc_presence(path: &Path) -> Result<super::PresenceProbe> {
+pub(super) fn presence_probe(path: &Path) -> Result<super::PresenceProbe> {
     let device = SgIoTransport::resolve_to_sg(path);
     let fd = SgIoTransport::open_fd(&device);
     if fd < 0 {

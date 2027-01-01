@@ -12,6 +12,9 @@ on:
       rounds:
         description: Rounds of each version
         default: '3'
+      benches:
+        description: The benches to run, by name, separated by spaces
+        default: decrypt iso_read_path rip mux_ts_demux mux_mkv_write mux_audio_framers mux_video_parsers scan
   push:
     branches: ['bench/**']
 
@@ -31,7 +34,7 @@ jobs:
       BASE: ${{ inputs.base || 'v1.8.15' }}
       ROUNDS: ${{ inputs.rounds || '3' }}
       # sgio_read needs a drive.
-      BENCHES: decrypt iso_read_path rip mux_ts_demux mux_mkv_write mux_audio_framers mux_video_parsers scan
+      BENCHES: ${{ inputs.benches || 'decrypt iso_read_path rip mux_ts_demux mux_mkv_write mux_audio_framers mux_video_parsers scan' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -67,7 +70,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: ${{ steps.msrv.outputs.v }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: |
             libfreemkv
@@ -114,7 +117,7 @@ jobs:
               tee "../results/profile-$only.txt"
           done
       - if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: benchmarks-${{ github.run_id }}-${{ github.run_attempt }}
           path: results

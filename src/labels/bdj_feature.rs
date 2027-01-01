@@ -323,15 +323,8 @@ const MAX_AUTOSTART_JARS: usize = if cfg!(test) { 64 } else { 4096 };
 // jars) — Tier 2 then scans all.
 fn autostart_jar_ids(reader: &mut dyn SectorSource, udf: &UdfFs) -> HashSet<String> {
     let mut out = HashSet::new();
-    let Some(dir) = udf.find_dir("/BDMV/BDJO") else {
-        return out;
-    };
     let mut budget = super::ReadBudget::new();
-    for entry in dir
-        .entries
-        .iter()
-        .filter(|e| !e.is_dir && e.name.to_ascii_lowercase().ends_with(".bdjo"))
-    {
+    for entry in super::dir_files(udf, "/BDMV/BDJO", ".bdjo") {
         let Some(apps) = budget
             .read(reader, udf, entry)
             .and_then(Result::ok)
@@ -380,8 +373,7 @@ fn harvest_candidates(
 
 // The jar id of a `/BDMV/JAR/*.jar` entry name ("00000.jar" -> "00000").
 fn jar_stem(entry_name: &str) -> &str {
-    let lower = entry_name.to_ascii_lowercase();
-    if lower.ends_with(".jar") {
+    if super::has_extension(entry_name, ".jar") {
         &entry_name[..entry_name.len() - 4]
     } else {
         entry_name
@@ -436,23 +428,11 @@ fn scan_locator_ids(s: &str, out: &mut HashSet<u16>) {
 
 // The playlist ids present as `/BDMV/PLAYLIST/NNNNN.mpls`.
 fn real_playlist_ids(udf: &UdfFs) -> HashSet<u16> {
-    let mut out = HashSet::new();
-    let Some(dir) = udf.find_dir("/BDMV/PLAYLIST") else {
-        return out;
-    };
-    for e in &dir.entries {
-        if e.is_dir || !e.name.to_ascii_lowercase().ends_with(".mpls") {
-            continue;
-        }
-        let stem = &e.name[..e.name.len() - ".mpls".len()];
-        if stem.len() == 5
-            && stem.bytes().all(|b| b.is_ascii_digit())
-            && let Ok(id) = stem.parse::<u16>()
-        {
-            out.insert(id);
-        }
-    }
-    out
+    super::dir_files(udf, "/BDMV/PLAYLIST", ".mpls")
+        .map(|e| &e.name[..e.name.len() - ".mpls".len()])
+        .filter(|stem| stem.len() == 5 && stem.bytes().all(|b| b.is_ascii_digit()))
+        .filter_map(|stem| stem.parse().ok())
+        .collect()
 }
 
 // (duration_secs, primary-audio-stream count, cut short) for one playlist id, or None if it

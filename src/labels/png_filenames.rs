@@ -7,7 +7,7 @@
 //!
 //! Language-only hint; runs at [`Confidence::Low`](super::Confidence::Low).
 
-use super::{LabelPurpose, LabelQualifier, ParseResult, StreamLabel, StreamLabelType, vocab};
+use super::{ParseResult, StreamLabel, StreamLabelType, vocab};
 use crate::sector::SectorSource;
 use crate::udf::UdfFs;
 
@@ -43,16 +43,8 @@ fn labels_from_filenames(names: &[String]) -> Vec<StreamLabel> {
     }
     seen.into_iter()
         .enumerate()
-        .map(|(i, code)| StreamLabel {
-            stream_id: None,
-            stream_number: (i as u16).saturating_add(1),
-            stream_type: StreamLabelType::Audio,
-            language: code.to_string(),
-            name: String::new(),
-            purpose: LabelPurpose::Normal,
-            qualifier: LabelQualifier::None,
-            codec_hint: String::new(),
-            variant: String::new(),
+        .map(|(i, code)| {
+            StreamLabel::slot(StreamLabelType::Audio, (i as u16).saturating_add(1), code)
         })
         .collect()
 }

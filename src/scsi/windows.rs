@@ -222,11 +222,27 @@ fn pass_through_error(code: u32, opcode: u8, path: &str) -> Error {
             path: path.to_string(),
             kr: code,
         },
-        _ => Error::ScsiError {
-            opcode,
-            status: super::SCSI_STATUS_TRANSPORT_FAILURE,
-            sense: None,
-        },
+        _ => Error::transport(opcode),
+    }
+}
+
+// Open the device `path` with these access rights, shared with every other user of it.
+fn open_handle(path: &str, access: u32, attributes: u32) -> std::io::Result<isize> {
+    let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            attributes,
+            std::ptr::null(),
+        )
+    };
+    match handle {
+        INVALID_HANDLE_VALUE => Err(std::io::Error::last_os_error()),
+        handle => Ok(handle),
     }
 }
 
@@ -238,26 +254,11 @@ impl SptiTransport {
 
         // Normalize device path to \\.\X: format
         let win_path = normalize_device_path(dev_str);
-        let wide: Vec<u16> = win_path.encode_utf16().chain(std::iter::once(0)).collect();
-
-        let handle = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                std::ptr::null(),
-            )
-        };
-
-        if handle == INVALID_HANDLE_VALUE {
-            // Map last-os-error → Error variant; don't embed English hints
-            // in the path field (the CLI handles localization).
-            let err = std::io::Error::last_os_error();
-            return Err(map_open_error(&err, dev_str));
-        }
+        // Map last-os-error → Error variant; don't embed English hints
+        // in the path field (the CLI handles localization).
+        let access = GENERIC_READ | GENERIC_WRITE;
+        let handle = open_handle(&win_path, access, FILE_ATTRIBUTE_NORMAL)
+            .map_err(|err| map_open_error(&err, dev_str))?;
 
         let (max_transfer, alignment_mask) = query_adapter_descriptor(handle);
 
@@ -270,6 +271,11 @@ impl SptiTransport {
             last_progress: None,
         })
     }
+}
+
+// An SPTI open does not wait, so there is nothing for the token to end.
+pub(super) fn open(device: &Path, _: &crate::halt::Halt) -> Result<Box<dyn ScsiTransport>> {
+    Ok(Box::new(SptiTransport::open(device)?))
 }
 
 /// Enumerate optical drives on Windows without guessing device numbers: every
@@ -440,22 +446,8 @@ fn optical_drive_letters() -> Vec<char> {
 
 /// The `CdRomN` number behind a device path, when Windows reports one.
 fn device_number(path: &str) -> Option<u32> {
-    let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
     // Zero access rights: querying the device number needs no read/write access.
-    let handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            0,
-            std::ptr::null(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return None;
-    }
+    let handle = open_handle(path, 0, 0).ok()?;
     let mut number: StorageDeviceNumber = unsafe { std::mem::zeroed() };
     let mut returned = 0u32;
     let ok = unsafe {
@@ -476,7 +468,7 @@ fn device_number(path: &str) -> Option<u32> {
 
 /// TEST UNIT READY probe on Windows. No in-library recovery: the answer is
 /// classified by [`super::tur_disc_presence`].
-pub(super) fn disc_presence(path: &Path) -> Result<super::PresenceProbe> {
+pub(super) fn presence_probe(path: &Path) -> Result<super::PresenceProbe> {
     let mut transport = SptiTransport::open(path)?;
     let cdb = [crate::scsi::SCSI_TEST_UNIT_READY, 0, 0, 0, 0, 0];
     super::tur_disc_presence(|| {
@@ -526,39 +518,30 @@ fn query_adapter_descriptor(handle: isize) -> (usize, u32) {
             std::ptr::null_mut(),
         )
     };
-    // MaximumTransferLength sits at offset 8; need at least that many bytes
-    // written for the field to be valid.
-    let max_valid = ok != 0
-        && bytes_returned as usize
-            >= std::mem::offset_of!(StorageAdapterDescriptor, MaximumTransferLength)
-                + std::mem::size_of::<u32>();
-    let max_length = if max_valid {
-        desc.MaximumTransferLength
-    } else {
-        0
+    // The driver may fill less than the whole descriptor: a field it did not write in full is
+    // not reported (0: no limit told, no alignment requirement).
+    let filled = |end: usize| ok != 0 && bytes_returned as usize >= end;
+    let field = |offset: usize, value: u32| match filled(offset + std::mem::size_of::<u32>()) {
+        true => value,
+        false => 0,
     };
-    let pages_valid = ok != 0
-        && bytes_returned as usize
-            >= std::mem::offset_of!(StorageAdapterDescriptor, MaximumPhysicalPages)
-                + std::mem::size_of::<u32>();
-    let pages = if pages_valid {
-        desc.MaximumPhysicalPages
-    } else {
-        0
-    };
+    let max_length = field(
+        std::mem::offset_of!(StorageAdapterDescriptor, MaximumTransferLength),
+        desc.MaximumTransferLength,
+    );
+    let pages = field(
+        std::mem::offset_of!(StorageAdapterDescriptor, MaximumPhysicalPages),
+        desc.MaximumPhysicalPages,
+    );
     let max_transfer = transfer_limit(max_length, pages);
-
-    // AlignmentMask sits at offset 16; only trust it if the reply is long
-    // enough. Otherwise assume 0 (no alignment requirement).
-    let align_valid = ok != 0
-        && bytes_returned as usize
-            >= std::mem::offset_of!(StorageAdapterDescriptor, AlignmentMask)
-                + std::mem::size_of::<u32>();
-    let alignment_mask = if align_valid { desc.AlignmentMask } else { 0 };
+    let alignment_mask = field(
+        std::mem::offset_of!(StorageAdapterDescriptor, AlignmentMask),
+        desc.AlignmentMask,
+    );
 
     let bus_end =
         std::mem::offset_of!(StorageAdapterDescriptor, BusType) + std::mem::size_of::<u8>();
-    let bus_valid = ok != 0 && bytes_returned as usize >= bus_end && desc.Size as usize >= bus_end;
+    let bus_valid = filled(bus_end) && desc.Size as usize >= bus_end;
     tracing::debug!(
         target: "freemkv::scsi",
         descriptor_bytes = bytes_returned,
@@ -615,11 +598,7 @@ impl ScsiTransport for SptiTransport {
         // u32 below, producing a short transfer reported as success with the
         // wrong byte count.
         if data.len() > u32::MAX as usize {
-            return Err(Error::ScsiError {
-                opcode: cdb.first().copied().unwrap_or(0),
-                status: super::SCSI_STATUS_TRANSPORT_FAILURE,
-                sense: None,
-            });
+            return Err(Error::transport(cdb.first().copied().unwrap_or(0)));
         }
         let transfer_len = if direction == DataDirection::None {
             0usize

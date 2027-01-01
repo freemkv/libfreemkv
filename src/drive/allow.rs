@@ -7,6 +7,10 @@
 pub(crate) const PREVENT_ALLOW: u8 = crate::scsi::SCSI_PREVENT_ALLOW;
 /// START STOP UNIT.
 pub(crate) const START_STOP_UNIT: u8 = crate::scsi::SCSI_START_STOP_UNIT;
+/// PREVENT ALLOW MEDIUM REMOVAL with Prevent=1: lock the tray (MMC-6 Table 329).
+pub(crate) const PREVENT_CDB: [u8; 6] = [PREVENT_ALLOW, 0, 0, 0, 0x01, 0];
+/// PREVENT ALLOW MEDIUM REMOVAL with Prevent=0: unlock the tray (MMC-6 Table 329).
+pub(crate) const ALLOW_CDB: [u8; 6] = [PREVENT_ALLOW, 0, 0, 0, 0, 0];
 /// START STOP UNIT with LoEj=1, Start=0: eject the disc if permitted (MMC-6 Table 633).
 pub(crate) const EJECT_CDB: [u8; 6] = [START_STOP_UNIT, 0, 0, 0, 0x02, 0];
 /// REPORT KEY.

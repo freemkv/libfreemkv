@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::error::{Error, Result};
-use crate::keys::evidence::fatal_read_of;
+use crate::keys::evidence::{fatal_read_of, survivable};
 use crate::sector::SectorSource;
 use crate::udf;
 use freemkv_unlock::{CertRouteFailure, SupplyStopped};
@@ -137,10 +137,9 @@ pub(super) fn index_is_uhd(
     udf_fs: &udf::UdfFs,
     reader: &mut dyn SectorSource,
 ) -> Result<Option<bool>> {
-    let index = match udf_fs.read_file_prefix(reader, "/BDMV/index.bdmv", 8) {
-        Ok(index) => index,
-        Err(e) if fatal_read_of(reader, &e) => return Err(e),
-        Err(_) => return Ok(None),
+    let index = udf_fs.read_file_prefix(reader, "/BDMV/index.bdmv", 8);
+    let Some(index) = survivable(index, reader)? else {
+        return Ok(None);
     };
     let version = index.get(..8).and_then(|v| v.strip_prefix(b"INDX"));
     Ok(version.map(|v| v == b"0300"))
@@ -154,12 +153,9 @@ fn disc_is_uhd(udf_fs: &udf::UdfFs, reader: &mut dyn SectorSource) -> Result<boo
         return Ok(true);
     }
     let paths = crate::aacs::role_paths(udf_fs, crate::aacs::AacsRole::Mkb);
-    let mkb = match crate::aacs::read_first(&paths, |p| udf_fs.read_file_prefix(reader, p, 64)) {
-        Ok(mkb) => mkb,
-        Err(e) if fatal_read_of(reader, &e) => return Err(e),
-        Err(_) => return Ok(false),
-    };
-    Ok(mkb_type(&mkb)
+    let mkb = crate::aacs::read_first(&paths, |p| udf_fs.read_file_prefix(reader, p, 64));
+    Ok(survivable(mkb, reader)?
+        .and_then(|mkb| mkb_type(&mkb))
         .map(|t| t.generation())
         .is_some_and(|g| matches!(g, AacsVersion::V20 | AacsVersion::V21)))
 }

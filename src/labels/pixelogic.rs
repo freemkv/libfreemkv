@@ -5,10 +5,7 @@
 //!
 //! Token format: `{lang}_{codec?}_{purpose?}_{region?}_`
 
-use super::{
-    Confidence, EvidenceKind, LabelPurpose, LabelQualifier, ParseResult, StreamLabel,
-    StreamLabelType, text, vocab,
-};
+use super::{LabelPurpose, LabelQualifier, ParseResult, StreamLabel, StreamLabelType, text, vocab};
 use crate::sector::SectorSource;
 use crate::udf::UdfFs;
 
@@ -107,16 +104,10 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
     if labels.is_empty() {
         return None;
     }
-    let confidence = if unknown.is_empty() {
-        Confidence::High
+    Some(if unknown.is_empty() {
+        ParseResult::high(labels)
     } else {
-        Confidence::Medium
-    };
-    Some(ParseResult {
-        labels,
-        confidence,
-        evidence: EvidenceKind::Authored,
-        feature_playlist: None,
+        ParseResult::medium(labels)
     })
 }
 
@@ -146,8 +137,8 @@ fn assign_labels(strings: &[String], unknown: &mut UnknownParts) -> Vec<StreamLa
 
     let mut labels = Vec::new();
     let mut in_feature = false;
-    let mut audio_num: u16 = 0;
-    let mut sub_num: u16 = 0;
+    // STN slots taken per type (audio, subtitle).
+    let mut taken = [0u16; 2];
     // Which stream list the section is currently enumerating. Sections run
     // video → audio → PG, so audio is the correct start, and it only matters
     // for slots whose own type is unknowable (see the loop body).
@@ -168,8 +159,7 @@ fn assign_labels(strings: &[String], unknown: &mut UnknownParts) -> Vec<StreamLa
                 break;
             }
             in_feature = true;
-            audio_num = 0;
-            sub_num = 0;
+            taken = [0; 2];
             domain = StreamLabelType::Audio;
             video_slots.clear();
             continue;
@@ -197,7 +187,7 @@ fn assign_labels(strings: &[String], unknown: &mut UnknownParts) -> Vec<StreamLa
 
         // Stop accumulating once both counters reach the sane cap — a
         // crafted blob can't drive them to u16 overflow.
-        if audio_num >= MAX_STREAMS_PER_TYPE && sub_num >= MAX_STREAMS_PER_TYPE {
+        if taken.iter().all(|&n| n >= MAX_STREAMS_PER_TYPE) {
             break;
         }
 
@@ -206,65 +196,32 @@ fn assign_labels(strings: &[String], unknown: &mut UnknownParts) -> Vec<StreamLa
         // renumber onto wrong streams. Unclassifiable slots follow `domain` (video→audio→PG).
         if let Some(kind) = placeholder_kind(s) {
             domain = kind;
-            match kind {
-                StreamLabelType::Audio => {
-                    if audio_num < MAX_STREAMS_PER_TYPE {
-                        audio_num += 1;
-                    }
-                }
-                StreamLabelType::Subtitle => {
-                    if sub_num < MAX_STREAMS_PER_TYPE {
-                        sub_num += 1;
-                    }
-                }
-            }
-            continue;
-        }
-
-        if let Some(label) = parse_token(s, unknown) {
+            take_slot(&mut taken, kind);
+        } else if let Some(label) = parse_token(s, unknown) {
             domain = label.stream_type;
-            match label.stream_type {
-                StreamLabelType::Audio => {
-                    if audio_num >= MAX_STREAMS_PER_TYPE {
-                        continue;
-                    }
-                    audio_num += 1;
-                    labels.push(StreamLabel {
-                        stream_id: None,
-                        stream_number: audio_num,
-                        ..label
-                    });
-                }
-                StreamLabelType::Subtitle => {
-                    if sub_num >= MAX_STREAMS_PER_TYPE {
-                        continue;
-                    }
-                    sub_num += 1;
-                    labels.push(StreamLabel {
-                        stream_id: None,
-                        stream_number: sub_num,
-                        ..label
-                    });
-                }
+            if let Some(stream_number) = take_slot(&mut taken, domain) {
+                labels.push(StreamLabel {
+                    stream_number,
+                    ..label
+                });
             }
         } else if stream_token(s).is_some() {
             // Token-shaped but unclassifiable: no label, but the slot is real.
-            match domain {
-                StreamLabelType::Audio => {
-                    if audio_num < MAX_STREAMS_PER_TYPE {
-                        audio_num += 1;
-                    }
-                }
-                StreamLabelType::Subtitle => {
-                    if sub_num < MAX_STREAMS_PER_TYPE {
-                        sub_num += 1;
-                    }
-                }
-            }
+            take_slot(&mut taken, domain);
         }
     }
 
     labels
+}
+
+// The next slot of `kind`'s stream list, or `None` once it holds MAX_STREAMS_PER_TYPE.
+fn take_slot(taken: &mut [u16; 2], kind: StreamLabelType) -> Option<u16> {
+    let n = &mut taken[usize::from(super::type_tag(kind))];
+    if *n >= MAX_STREAMS_PER_TYPE {
+        return None;
+    }
+    *n += 1;
+    Some(*n)
 }
 
 // The bare `Audio Stream N` / `PG Stream N` slot placeholders, and which list they belong to.
@@ -364,16 +321,13 @@ fn parse_token(s: &str, unknown: &mut UnknownParts) -> Option<StreamLabel> {
         StreamLabelType::Audio
     };
 
+    // The caller gives it its slot.
     Some(StreamLabel {
-        stream_id: None,
-        stream_number: 0,
-        stream_type,
-        language: lang.to_string(),
-        name: String::new(),
         purpose,
         qualifier,
         codec_hint: codec,
         variant,
+        ..StreamLabel::slot(stream_type, super::NO_STN_SLOT, lang)
     })
 }
 

@@ -1096,28 +1096,21 @@ impl<W: Write + Seek> MkvMuxer<W> {
             }
             d.push(ticks(pts_ns), data);
         }
-        if self.dts_hold.is_empty() && !self.vfw_dts_pending() {
-            return self.write_block(BlockRef {
-                track_idx,
-                pts_ns,
-                keyframe,
-                data,
-                duration_ns,
-                block_additional,
-                discard_padding_ns,
-            });
-        }
-        // A start-up window is open: hold every track's frames in arrival order until
-        // it resolves, so the replay keeps the interleave the source had.
-        self.hold_block(HeldBlock {
+        let block = BlockRef {
             track_idx,
             pts_ns,
             keyframe,
-            data: data.to_vec(),
+            data,
             duration_ns,
-            block_additional: block_additional.map(<[u8]>::to_vec),
+            block_additional,
             discard_padding_ns,
-        });
+        };
+        if self.dts_hold.is_empty() && !self.vfw_dts_pending() {
+            return self.write_block(block);
+        }
+        // A start-up window is open: hold every track's frames in arrival order until
+        // it resolves, so the replay keeps the interleave the source had.
+        self.hold_block(block.held());
         if self.dts_hold_over_cap() {
             for d in self.vfw_dts.iter_mut().flatten() {
                 d.release_cap();

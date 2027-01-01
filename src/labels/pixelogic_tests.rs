@@ -1,4 +1,5 @@
 use super::*;
+use crate::labels::Confidence;
 
 #[test]
 fn parse_token_basic_audio() {

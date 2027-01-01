@@ -283,11 +283,14 @@ fn is_placeholder_title(title: &str) -> bool {
 /// The title a bdmt document states as its `name`, else its `title` element, in any namespace
 /// prefix. `None` for markup, an empty element or a placeholder.
 pub(crate) fn title_element(xml_text: &str) -> Option<String> {
-    ["name", "title"].into_iter().find_map(|tag| {
-        xml::text(xml_text, tag)
-            .and_then(|s| field_text(&s))
-            .filter(|s| !is_placeholder_title(s))
-    })
+    ["name", "title"]
+        .into_iter()
+        .find_map(|tag| title_text(xml_text, tag))
+}
+
+// The text of the first `<tag>` element, unless it is no title.
+fn title_text(xml_text: &str, tag: &str) -> Option<String> {
+    field_text(&xml::text(xml_text, tag)?).filter(|s| !is_placeholder_title(s))
 }
 
 /// Try title-bearing element variants in priority order. The `xml`
@@ -297,21 +300,12 @@ fn extract_title(xml_text: &str) -> Option<String> {
     // Priority: <di:name> (Paramount-style), then <di:title>, then nested
     // tableOfContents/titleName. xml::text trims, so an empty string here
     // means a genuinely empty element.
-    if let Some(title) = title_element(xml_text) {
-        return Some(title);
-    }
-    // tableOfContents/titleName: search inside the toc block so we
-    // don't accidentally pick a stray <titleName> from elsewhere.
-    if let Some((s, e)) = xml::find_element(xml_text, "tableOfContents", 0) {
-        let block = &xml_text[s..e];
-        if let Some(t) = xml::text(block, "titleName")
-            .and_then(|s| field_text(&s))
-            .filter(|s| !is_placeholder_title(s))
-        {
-            return Some(t);
-        }
-    }
-    None
+    title_element(xml_text).or_else(|| {
+        // tableOfContents/titleName: search inside the toc block so we
+        // don't accidentally pick a stray <titleName> from elsewhere.
+        let block = xml::elements(xml_text, "tableOfContents").next()?;
+        title_text(block, "titleName")
+    })
 }
 
 /// Extract `(setNumber, numSets)` if both are present and parse as

@@ -1223,218 +1223,145 @@ impl Error {
 /// Display: "E{code}" with structured data. No English words.
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "E{}", self.code())?;
         match self {
-            Error::DeviceNotFound { path } => write!(f, "E{}: {}", self.code(), path),
-            Error::DevicePermission { path } => write!(f, "E{}: {}", self.code(), path),
-            Error::DeviceNotReady { path } => write!(f, "E{}: {}", self.code(), path),
-            Error::DeviceResetFailed { path } => write!(f, "E{}: {}", self.code(), path),
-            Error::ScsiInterfaceUnavailable { path } => write!(f, "E{}: {}", self.code(), path),
-            Error::DeviceLocked { path, kr } => {
-                write!(f, "E{}: {} 0x{:08x}", self.code(), path, kr)
+            Error::DeviceNotFound { path: text }
+            | Error::DevicePermission { path: text }
+            | Error::DeviceNotReady { path: text }
+            | Error::DeviceResetFailed { path: text }
+            | Error::ScsiInterfaceUnavailable { path: text }
+            | Error::UnsupportedPlatform { target: text }
+            | Error::PlatformNotImplemented { platform: text }
+            | Error::KeydbConnect { host: text }
+            | Error::KeydbWrite { path: text }
+            | Error::KeydbLoad { path: text }
+            | Error::KeydbUnsupportedScheme { scheme: text }
+            | Error::AacsNoHostCert { path: text }
+            | Error::StreamUrlInvalid { url: text }
+            | Error::StreamUrlMissingPath { scheme: text }
+            | Error::StreamUrlMissingPort { addr: text }
+            | Error::NetworkAddrBlocked { addr: text }
+            | Error::IsoTooLarge { path: text }
+            | Error::RemuxTargetExists { path: text } => write!(f, ": {text}"),
+            // Stable, language-neutral identifiers (e.g. "verify", "artifact_lock"), not
+            // translatable prose.
+            Error::MapfileInvalid { kind: key }
+            | Error::TimedOut { op: key }
+            | Error::WorkerLost { op: key }
+            | Error::SelectionReviewRequired { reason: key } => write!(f, ": {key}"),
+            // Disc- or backup-folder-derived names and raw user input: escape control characters.
+            Error::UdfNotFound { path: raw }
+            | Error::UdfUnrecordedExtent { path: raw }
+            | Error::BusStreamUnmapped { files: raw }
+            | Error::ImageScoped { path: raw }
+            | Error::DirImagePlacement { path: raw }
+            | Error::DirImageFileChanged { path: raw }
+            | Error::DirNameTooLong { path: raw }
+            | Error::DirImageFanout { path: raw }
+            | Error::DirNameCollision { host: raw }
+            | Error::StreamLanguageUnknown { tag: raw } => write!(f, ": {}", raw.escape_debug()),
+            // What there is against what there should be (or could be).
+            Error::ImageTruncated { have: a, want: b }
+            | Error::StagedCopySizeMismatch { have: a, want: b }
+            | Error::SeamPlanDroppedMost {
+                dropped: a,
+                written: b,
             }
-            Error::IoKitPluginFailed { path, kr } => {
-                write!(f, "E{}: {} 0x{:08x}", self.code(), path, kr)
+            | Error::DirInsufficientSpace {
+                required: a,
+                available: b,
+            } => write!(f, ": {a}/{b}"),
+            Error::DiscTitleRange { index: a, count: b }
+            | Error::MuxTrackRange {
+                track: a,
+                tracks: b,
             }
-            Error::UnsupportedPlatform { target } => {
-                write!(f, "E{}: {}", self.code(), target)
-            }
-            Error::PlatformNotImplemented { platform } => {
-                write!(f, "E{}: {}", self.code(), platform)
-            }
-            Error::MapfileInvalid { kind } => {
-                write!(f, "E{}: {}", self.code(), kind)
+            | Error::InvalidCdbLength { len: a, max: b } => write!(f, ": {a}/{b}"),
+            Error::PesFrameTooLarge { size: n }
+            | Error::PesTrackTooLarge { track: n }
+            | Error::MuxIncomplete { title: n } => write!(f, ": {n}"),
+            Error::MuxHeaderBufferExceeded { bytes } => write!(f, ": {bytes}"),
+            Error::KeydbHttp { status } => write!(f, ": {status}"),
+            Error::SelectionPidUnknown { pid } => write!(f, ": 0x{pid:04x}"),
+            // Without an errno or a hash the bare code: no dangling "colon space".
+            Error::DirWriteFailed { errno: Some(e) } => write!(f, ": {e}"),
+            Error::NoDiscKey { disc_hash } if !disc_hash.is_empty() => write!(f, ": {disc_hash}"),
+            Error::DeviceLocked { path, kr } | Error::IoKitPluginFailed { path, kr } => {
+                write!(f, ": {path} 0x{kr:08x}")
             }
             Error::UnsupportedDrive {
                 vendor_id,
                 product_id,
                 product_revision,
-            } => write!(
-                f,
-                "E{}: {} {} {}",
-                self.code(),
-                vendor_id.trim(),
-                product_id.trim(),
-                product_revision.trim()
-            ),
-            Error::SignatureMismatch { expected, got } => write!(
-                f,
-                "E{}: {:02x}{:02x}{:02x}{:02x}!={:02x}{:02x}{:02x}{:02x}",
-                self.code(),
-                expected[0],
-                expected[1],
-                expected[2],
-                expected[3],
-                got[0],
-                got[1],
-                got[2],
-                got[3]
-            ),
+            } => {
+                let (vendor, product) = (vendor_id.trim(), product_id.trim());
+                write!(f, ": {vendor} {product} {}", product_revision.trim())
+            }
+            Error::SignatureMismatch { expected, got } => {
+                let (expected, got) = (u32::from_be_bytes(*expected), u32::from_be_bytes(*got));
+                write!(f, ": {expected:08x}!={got:08x}")
+            }
             Error::ScsiError {
                 opcode,
                 status,
                 sense,
-            } => match sense {
-                Some(s) => write!(
-                    f,
-                    "E{}: 0x{:02x}/0x{:02x}/0x{:02x}/0x{:02x}/0x{:02x}",
-                    self.code(),
-                    opcode,
-                    status,
-                    s.sense_key,
-                    s.asc,
-                    s.ascq,
-                ),
-                None => write!(f, "E{}: 0x{:02x}/0x{:02x}", self.code(), opcode, status,),
-            },
-            // Language-neutral: std::io::Error's Display is English
-            // ("permission denied"); emit the raw OS errno when present,
-            // else the ErrorKind debug name (an identifier, not prose).
-            Error::IoError { source } => match source.raw_os_error() {
-                Some(errno) => write!(f, "E{}: {}", self.code(), errno),
-                None => write!(f, "E{}: {:?}", self.code(), source.kind()),
-            },
+            } => {
+                write!(f, ": 0x{opcode:02x}/0x{status:02x}")?;
+                fmt_sense(f, "/", sense)
+            }
             Error::DiscRead {
                 sector,
                 status,
                 sense,
-            } => match (status, sense) {
-                (Some(st), Some(s)) => write!(
-                    f,
-                    "E{}: {} 0x{:02x}/0x{:02x}/0x{:02x}/0x{:02x}",
-                    self.code(),
-                    sector,
-                    st,
-                    s.sense_key,
-                    s.asc,
-                    s.ascq,
-                ),
-                (Some(st), None) => write!(f, "E{}: {} 0x{:02x}", self.code(), sector, st,),
-                (None, Some(s)) => write!(
-                    f,
-                    "E{}: {} 0x{:02x}/0x{:02x}/0x{:02x}",
-                    self.code(),
-                    sector,
-                    s.sense_key,
-                    s.asc,
-                    s.ascq,
-                ),
-                (None, None) => write!(f, "E{}: {}", self.code(), sector),
-            },
-            Error::Halted => write!(f, "E{}", self.code()),
-            // Disc- or backup-folder-derived names: escape control characters.
-            Error::UdfNotFound { path } | Error::UdfUnrecordedExtent { path } => {
-                write!(f, "E{}: {}", self.code(), path.escape_debug())
-            }
-            Error::SeamPlanDroppedMost { dropped, written } => {
-                write!(f, "E{}: {dropped}/{written}", self.code())
-            }
-            Error::ShortImageRead { lba, expected, got } => {
-                write!(f, "E{}: {lba} {expected} {got}", self.code())
-            }
-            Error::DirImagePlacement { path }
-            | Error::DirImageFileChanged { path }
-            | Error::DirNameTooLong { path }
-            | Error::DirImageFanout { path } => {
-                write!(f, "E{}: {}", self.code(), path.escape_debug())
-            }
-            Error::DiscTitleRange { index, count } => {
-                write!(f, "E{}: {}/{}", self.code(), index, count)
-            }
-            Error::DirInsufficientSpace {
-                required,
-                available,
-            } => write!(f, "E{}: {}/{}", self.code(), required, available),
-            // `host` is a raw disc name: escape control characters.
-            Error::DirNameCollision { host } => {
-                write!(f, "E{}: {}", self.code(), host.escape_debug())
-            }
-            // errno is Option: emit it after the code when present, else the
-            // bare code (mirrors NoDiscKey's empty-field handling — no dangling
-            // "colon space" suffix).
-            Error::DirWriteFailed { errno: Some(e) } => write!(f, "E{}: {}", self.code(), e),
-            Error::DirWriteFailed { errno: None } => write!(f, "E{}", self.code()),
-            Error::KeydbConnect { host } => write!(f, "E{}: {}", self.code(), host),
-            Error::KeydbHttp { status } => write!(f, "E{}: {}", self.code(), status),
-            Error::KeydbWrite { path } => write!(f, "E{}: {}", self.code(), path),
-            Error::KeydbLoad { path } => write!(f, "E{}: {}", self.code(), path),
-            Error::AacsNoHostCert { path } => write!(f, "E{}: {}", self.code(), path),
-            Error::KeydbUnsupportedScheme { scheme } => {
-                write!(f, "E{}: {}", self.code(), scheme)
-            }
-            Error::StreamUrlInvalid { url } => write!(f, "E{}: {}", self.code(), url),
-            Error::StreamUrlMissingPath { scheme } => write!(f, "E{}: {}", self.code(), scheme),
-            Error::StreamUrlMissingPort { addr } => write!(f, "E{}: {}", self.code(), addr),
-            Error::NetworkAddrBlocked { addr } => write!(f, "E{}: {}", self.code(), addr),
-            Error::PesFrameTooLarge { size } => write!(f, "E{}: {}", self.code(), size),
-            Error::PesTrackTooLarge { track } => write!(f, "E{}: {}", self.code(), track),
-            Error::IsoTooLarge { path } => write!(f, "E{}: {}", self.code(), path),
-            Error::NoDiscKey { disc_hash } => {
-                if disc_hash.is_empty() {
-                    write!(f, "E{}", self.code())
-                } else {
-                    write!(f, "E{}: {}", self.code(), disc_hash)
+            } => {
+                write!(f, ": {sector}")?;
+                if let Some(status) = status {
+                    write!(f, " 0x{status:02x}")?;
                 }
+                fmt_sense(f, if status.is_some() { "/" } else { " " }, sense)
             }
-            Error::MuxTrackRange { track, tracks } => {
-                write!(f, "E{}: {}/{}", self.code(), track, tracks)
-            }
-            Error::InvalidCdbLength { len, max } => {
-                write!(f, "E{}: {}/{}", self.code(), len, max)
-            }
-            Error::SelectionPidUnknown { pid } => {
-                write!(f, "E{}: 0x{:04x}", self.code(), pid)
-            }
-            Error::MuxHeaderBufferExceeded { bytes } => {
-                write!(f, "E{}: {}", self.code(), bytes)
-            }
-            // have/want are byte lengths (an identifier-free, language-neutral
-            // pair) — surface them so a truncated-resume report carries the
-            // actual mismatch, not just the bare code.
-            Error::ImageTruncated { have, want } => {
-                write!(f, "E{}: {have}/{want}", self.code())
-            }
-            Error::ImageEndsBeforeRead { lba, have, want } => {
-                write!(f, "E{}: {lba} {have}/{want}", self.code())
-            }
-            // `op` is a stable, language-neutral identifier (e.g. "verify",
-            // "artifact_lock"), not translatable prose.
-            Error::TimedOut { op } | Error::WorkerLost { op } => {
-                write!(f, "E{}: {op}", self.code())
-            }
-            Error::SelectionReviewRequired { reason } => write!(f, "E{}: {reason}", self.code()),
-            Error::BusStreamUnmapped { files } => {
-                write!(f, "E{}: {}", self.code(), files.escape_debug())
-            }
-            Error::ImageScoped { path } => write!(f, "E{}: {}", self.code(), path.escape_debug()),
-            Error::RemuxVerifyFailed { kind, path } => match kind {
-                RemuxVerifyKind::RuntimeMismatch {
+            // Language-neutral: std::io::Error's Display is English
+            // ("permission denied"); emit the raw OS errno when present,
+            // else the ErrorKind debug name (an identifier, not prose).
+            Error::IoError { source } => match source.raw_os_error() {
+                Some(errno) => write!(f, ": {errno}"),
+                None => write!(f, ": {:?}", source.kind()),
+            },
+            Error::ShortImageRead { lba, expected, got } => write!(f, ": {lba} {expected} {got}"),
+            Error::ImageEndsBeforeRead { lba, have, want } => write!(f, ": {lba} {have}/{want}"),
+            Error::RemuxVerifyFailed { kind, path } => {
+                write!(f, ": {}", kind.key())?;
+                if let RemuxVerifyKind::RuntimeMismatch {
                     have_secs,
                     want_secs,
-                } => write!(
-                    f,
-                    "E{}: {} {have_secs:.1}/{want_secs:.1} {path}",
-                    self.code(),
-                    kind.key()
-                ),
-                _ => write!(f, "E{}: {} {path}", self.code(), kind.key()),
-            },
-            Error::MuxIncomplete { title } => write!(f, "E{}: {title}", self.code()),
-            Error::StagedCopySizeMismatch { have, want } => {
-                write!(f, "E{}: {have}/{want}", self.code())
+                } = kind
+                {
+                    write!(f, " {have_secs:.1}/{want_secs:.1}")?;
+                }
+                write!(f, " {path}")
             }
             Error::StreamIndexOutOfRange {
                 class,
                 requested,
                 count,
-            } => write!(f, "E{}: {class} {requested} ({count})", self.code()),
-            // `tag` is raw user input: escape control characters.
-            Error::StreamLanguageUnknown { tag } => {
-                write!(f, "E{}: {}", self.code(), tag.escape_debug())
-            }
-            Error::RemuxTargetExists { path } => write!(f, "E{}: {path}", self.code()),
-            _ => write!(f, "E{}", self.code()),
+            } => write!(f, ": {class} {requested} ({count})"),
+            _ => Ok(()),
         }
     }
+}
+
+// The drive's answer after `sep`: sense key, ASC and ASCQ. Nothing without one.
+fn fmt_sense(
+    f: &mut std::fmt::Formatter<'_>,
+    sep: &str,
+    sense: &Option<crate::scsi::ScsiSense>,
+) -> std::fmt::Result {
+    let Some(s) = sense else { return Ok(()) };
+    write!(
+        f,
+        "{sep}0x{:02x}/0x{:02x}/0x{:02x}",
+        s.sense_key, s.asc, s.ascq
+    )
 }
 
 impl std::error::Error for Error {
@@ -1703,13 +1630,31 @@ impl Error {
         })
     }
 
+    /// A [`Error::DiscRead`] with no status and no sense: `sector` was not read, and no drive
+    /// answer says why (a short read, a damaged structure, a limit reached).
+    pub fn unread(sector: impl Into<u64>) -> Self {
+        Error::DiscRead {
+            sector: sector.into(),
+            status: None,
+            sense: None,
+        }
+    }
+
+    // A command the drive gave no SCSI status for: a timeout, a wedged bridge, a dead bus.
+    pub(crate) fn transport(opcode: u8) -> Self {
+        Error::ScsiError {
+            opcode,
+            status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+            sense: None,
+        }
+    }
+
     /// The sense the drive returned, from an [`Error::ScsiError`] or an [`Error::DiscRead`]. `None`
     /// for every other variant, and where no sense was delivered (a transport failure, a short
     /// read).
     pub fn scsi_sense(&self) -> Option<&crate::scsi::ScsiSense> {
         match self {
-            Error::ScsiError { sense: Some(s), .. } => Some(s),
-            Error::DiscRead { sense: Some(s), .. } => Some(s),
+            Error::ScsiError { sense, .. } | Error::DiscRead { sense, .. } => sense.as_ref(),
             _ => None,
         }
     }
@@ -1720,25 +1665,21 @@ impl Error {
     /// `IoError` from a file counts too, so for a source that is no drive this is no proof of a
     /// wedged bridge.
     pub fn is_scsi_transport_failure(&self) -> bool {
-        matches!(
-            self,
-            Error::ScsiError {
-                status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
-                ..
+        self.scsi_status() == Some(crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE)
+    }
+
+    // The SCSI status behind this error, if it has one. A failed ioctl (IoError, e.g. ENODEV or
+    // EIO) or a vanished device is a dead-bus fault, not a bad sector: the sentinel makes a pass
+    // abort on it instead of zero-filling a wedged device.
+    pub(crate) fn scsi_status(&self) -> Option<u8> {
+        match self {
+            Error::ScsiError { status, .. } => Some(*status),
+            Error::DiscRead { status, .. } => *status,
+            Error::IoError { .. } | Error::DeviceNotFound { .. } => {
+                Some(crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE)
             }
-        ) || matches!(
-            self,
-            Error::DiscRead {
-                status: Some(crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE),
-                ..
-            }
-        ) || matches!(
-            // A failed ioctl (IoError, e.g. ENODEV/EIO) or vanished device
-            // (DeviceNotFound) is a dead-bus fault too, not a bad sector — treat
-            // as transport failure so the pass aborts instead of zero-filling.
-            self,
-            Error::IoError { .. } | Error::DeviceNotFound { .. }
-        )
+            _ => None,
+        }
     }
 
     /// True if the read SOURCE itself is gone, as opposed to one range of
@@ -1760,14 +1701,15 @@ impl Error {
     /// 0x04, 0x05) with empty sense data. The caller should cool down
     /// (10 s pause) and retry rather than hammering the bridge.
     pub fn is_bridge_degradation(&self) -> bool {
-        let status = match self {
-            Error::ScsiError { status, .. } => *status,
-            Error::DiscRead { status, .. } => status.unwrap_or(0),
-            _ => return false,
+        use crate::scsi::{
+            SCSI_STATUS_CHECK_CONDITION, SCSI_STATUS_GOOD, SCSI_STATUS_TRANSPORT_FAILURE,
         };
-        status != crate::scsi::SCSI_STATUS_GOOD
-            && status != crate::scsi::SCSI_STATUS_CHECK_CONDITION
-            && status != crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE
+        !matches!(
+            self.scsi_status(),
+            None | Some(
+                SCSI_STATUS_GOOD | SCSI_STATUS_CHECK_CONDITION | SCSI_STATUS_TRANSPORT_FAILURE
+            )
+        )
     }
 
     /// True if the underlying SCSI failure is a *marginal read* — the drive
@@ -1779,8 +1721,7 @@ impl Error {
     /// REQUEST, BLANK CHECK, `IoError`, and non-SCSI variants.
     pub fn is_marginal_read(&self) -> bool {
         self.scsi_sense()
-            .map(crate::scsi::ScsiSense::is_marginal)
-            .unwrap_or(false)
+            .is_some_and(crate::scsi::ScsiSense::is_marginal)
     }
 }
 

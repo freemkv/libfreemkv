@@ -367,11 +367,7 @@ fn compact_ranges(ranges: &mut Vec<(u32, u32)>, meta_start: u32) -> Result<()> {
     ranges.sort_by_key(|r| r.0);
     *ranges = merge_ranges(ranges);
     if ranges.len() > MAX_WALK_RANGES / 2 {
-        return Err(Error::DiscRead {
-            sector: meta_start as u64,
-            status: None,
-            sense: None,
-        });
+        return Err(Error::unread(meta_start));
     }
     Ok(())
 }

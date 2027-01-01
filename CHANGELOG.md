@@ -846,6 +846,10 @@
 - A crafted menu jar read in place can no longer use hundreds of MB of memory.
 - A drive that dies at the start of a scan ends it at once, not after a timeout for every file.
 
+### Removed
+
+- Functions nothing calls: `scsi::get_config_010c` (`DriveId::from_drive` keeps the reply in `raw_gc_010c`), `PassProgress::{good_pct, bad_pct, pending_pct}` (divide the byte counters by `bytes_total_disc`), `Heartbeat::tick_cpu`, `Disc::capacity_gb` (use `capacity_bytes`), `VideoStream::label_str` and `AudioStream::label_str` (use `label`), `aacs::host_certs::collect_host_certs` (use `collect_host_certs_with_halt`), and the deprecated `Drive::is_ready` (use `unlocked_by().is_some()`) and `Drive::has_unlocker` (use `claimed_by().is_some()`).
+
 ## [1.8.15] — 2026-12-30
 
 ### Added

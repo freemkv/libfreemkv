@@ -240,7 +240,7 @@ impl crate::scsi::ScsiTransport for NoopTransport {
 }
 
 fn session_with_drive() -> DiscSession {
-    DiscSession::from_drive_for_test(Drive::from_transport(Box::new(NoopTransport)))
+    DiscSession::from_drive(Drive::from_transport(Box::new(NoopTransport)))
 }
 
 /// `stage_drive_as_reader` stages the drive: `into_reader` hands it out, and the

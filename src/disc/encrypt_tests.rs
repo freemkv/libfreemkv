@@ -1004,7 +1004,11 @@ impl crate::KeySource for CertSource {
 #[test]
 fn collect_host_certs_empty_when_no_credentials_no_sources() {
     let opts = ScanOptions::default();
-    assert!(crate::aacs::host_certs::collect_host_certs(&opts, None).is_empty());
+    assert!(
+        crate::aacs::host_certs::collect_host_certs_with_halt(&opts, None, None)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 /// A transport that counts every SCSI command issued (via a shared counter
@@ -1064,7 +1068,7 @@ fn collect_host_certs_from_credentials_only() {
         }),
         ..Default::default()
     };
-    let certs = crate::aacs::host_certs::collect_host_certs(&opts, None);
+    let certs = crate::aacs::host_certs::collect_host_certs_with_halt(&opts, None, None).unwrap();
     assert_eq!(certs.len(), 1);
     assert_eq!(certs[0].private_key, [1u8; 20]);
 }
@@ -1075,7 +1079,7 @@ fn collect_host_certs_from_key_source_only() {
         key_sources: vec![Box::new(CertSource(vec![fake_cert(2)]))],
         ..Default::default()
     };
-    let certs = crate::aacs::host_certs::collect_host_certs(&opts, None);
+    let certs = crate::aacs::host_certs::collect_host_certs_with_halt(&opts, None, None).unwrap();
     assert_eq!(certs.len(), 1);
     assert_eq!(certs[0].private_key, [2u8; 20]);
 }
@@ -1095,10 +1099,12 @@ fn collect_host_certs_unions_credentials_and_sources() {
         ],
         ..Default::default()
     };
-    let mut tags: Vec<u8> = crate::aacs::host_certs::collect_host_certs(&opts, None)
-        .iter()
-        .map(|c| c.private_key[0])
-        .collect();
+    let mut tags: Vec<u8> =
+        crate::aacs::host_certs::collect_host_certs_with_halt(&opts, None, None)
+            .unwrap()
+            .iter()
+            .map(|c| c.private_key[0])
+            .collect();
     tags.sort_unstable();
     assert_eq!(tags, vec![1, 2, 3]);
 }
