@@ -61,6 +61,9 @@ pub(crate) struct WritebackPipeline {
     is_nfs: bool,
     /// Set when WAIT_AFTER exceeds [`WAIT_AFTER_TIMEOUT`]; behaves like NFS from then on.
     degraded: bool,
+    /// Set when a WAIT_AFTER was refused or never ran: it says nothing about the data, so the
+    /// flusher or a full flush must.
+    refused: bool,
     /// False for fds `sync_file_range` rejects (pipes, char devices such as
     /// `/dev/null`): those skip kickoff, WAIT_AFTER and DONTNEED entirely.
     waitable: bool,
@@ -144,6 +147,7 @@ impl WritebackPipeline {
             chunk_count: 0,
             is_nfs,
             degraded: false,
+            refused: false,
             waitable,
             wb_errno: None,
             late: Arc::default(),
@@ -164,8 +168,8 @@ impl WritebackPipeline {
         self.flush = flush;
     }
 
-    /// NFS or degraded (`skip_wait`) on a waitable fd: nothing bounds the dirty pages, so
-    /// the §2.10 flusher runs.
+    /// NFS, degraded or refused (`skip_wait`) on a waitable fd: nothing bounds the dirty pages,
+    /// so the §2.10 flusher runs.
     pub(crate) fn needs_flusher(&self) -> bool {
         self.waitable && self.skip_wait()
     }
@@ -197,10 +201,12 @@ impl WritebackPipeline {
 
     /// Whether a truncate cannot block: no leaked wait, and writeback still bounded here.
     pub(crate) fn trims_cheaply(&self) -> bool {
-        !self.needs_flusher() && Arc::strong_count(&self.late) == 1
+        let bounded = !self.waitable || !(self.is_nfs || self.degraded);
+        bounded && Arc::strong_count(&self.late) == 1
     }
 
-    // A stopped owner is closing: a stalled drive costs about a second, then degrades.
+    // The owner is closing after a Stop, or after storage of this output was slow or gave no
+    // answer: a stalled drive costs about a second, then degrades.
     pub(crate) fn hurry(&mut self) {
         self.wait_timeout = self.wait_timeout.min(Duration::from_secs(1));
     }
@@ -223,8 +229,9 @@ impl WritebackPipeline {
             tracing::warn!(
                 target: "mux",
                 errno,
-                "WritebackPipeline WAIT_AFTER rejected on chunk off={off} len={len}"
+                "WritebackPipeline WAIT_AFTER rejected on chunk off={off} len={len}; later chunks are flushed whole"
             );
+            self.refused = true;
             return;
         }
         tracing::error!(
@@ -266,10 +273,10 @@ impl WritebackPipeline {
 
     /// True if we should bypass the WAIT_AFTER + DONTNEED finalisation
     /// step. NFS always bypasses; local storage bypasses once the
-    /// pipeline has flipped to degraded after a WAIT_AFTER timeout.
+    /// pipeline has flipped to degraded after a WAIT_AFTER timeout, or had one refused.
     #[inline]
     fn skip_wait(&self) -> bool {
-        !self.waitable || self.is_nfs || self.degraded
+        !self.waitable || self.is_nfs || self.degraded || self.refused
     }
 
     // Fresh per-call `File` clone for the WAIT_AFTER worker so the worker
@@ -328,7 +335,7 @@ impl WritebackPipeline {
                         self.record_wait(wait_ms);
                     }
                     WaitOutcome::Failed(errno) => self.latch_error(errno, prev_off, prev_len),
-                    WaitOutcome::Skipped => {}
+                    WaitOutcome::Skipped => self.refused = true,
                     WaitOutcome::Halted => {
                         self.keep_unwaited(prev_off, prev_off + prev_len, prev_len)
                     }
@@ -500,7 +507,7 @@ impl WritebackPipeline {
                 }
             }
             WaitOutcome::Failed(errno) => self.latch_error(errno, prev_off, prev_len),
-            WaitOutcome::Skipped => {}
+            WaitOutcome::Skipped => self.refused = true,
             WaitOutcome::Halted => self.keep_unwaited(prev_off, prev_off + prev_len, bytes),
             WaitOutcome::TimedOut => self.degrade(prev_off, prev_len),
         }
