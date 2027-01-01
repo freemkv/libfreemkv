@@ -118,6 +118,8 @@ pub struct PictureInfo {
     /// but rides the per-picture carrier so it flows the same deferred-muxer
     /// path the measured field order does. Never fabricated.
     hdr10: Option<Hdr10Metadata>,
+    /// A keyframe whose leading pictures do not predict from before it.
+    closed_gop: bool,
 }
 
 impl PictureInfo {
@@ -128,6 +130,7 @@ impl PictureInfo {
             coding_type,
             detail: CodingDetail::Mpeg2(m),
             hdr10: None,
+            closed_gop: false,
         }
     }
 
@@ -138,6 +141,7 @@ impl PictureInfo {
             coding_type,
             detail: CodingDetail::CodingTypeOnly,
             hdr10: None,
+            closed_gop: false,
         }
     }
 
@@ -148,6 +152,17 @@ impl PictureInfo {
     pub fn with_hdr10(mut self, hdr10: Option<Hdr10Metadata>) -> Self {
         self.hdr10 = hdr10;
         self
+    }
+
+    /// Mark a keyframe that opens a closed GOP.
+    pub(crate) fn with_closed_gop(mut self, closed: bool) -> Self {
+        self.closed_gop = closed;
+        self
+    }
+
+    /// Whether this keyframe's leading pictures decode without anything before it.
+    pub(crate) fn closed_gop(&self) -> bool {
+        self.closed_gop
     }
 
     /// Measured HDR10 static metadata for this picture's stream, or `None` when

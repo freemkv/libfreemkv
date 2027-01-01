@@ -491,9 +491,11 @@ impl CodecParser for Vc1Parser {
         } else {
             pts_or_last(explicit_pts, &mut self.last_pts_ns)
         };
+        let closed = matches!(need, Need::Rap { closed: true, .. });
         let frame = Frame {
             // Coding type only: VC-1 field order is not decoded, so field_order() stays None.
-            coding: picture.map(|p| PictureInfo::coding_type_only(p.coding_type())),
+            coding: picture
+                .map(|p| PictureInfo::coding_type_only(p.coding_type()).with_closed_gop(closed)),
             source: pes.source,
             pts_ns: ts_ns,
             keyframe,

@@ -709,13 +709,14 @@ impl CodecParser for HevcParser {
         } else {
             pts_or_last(explicit_pts, &mut self.last_pts_ns)
         };
+        let closed = matches!(need, Need::Rap { closed: true, .. });
         let frame = Frame {
             // Coding-type only: HEVC field order (pic_struct, from a pic_timing
             // SEI) is not decoded here, so field_order() stays None — honestly
             // absent, never guessed. HDR10 metadata is attached when measured.
             coding: coding_type
                 .map(PictureInfo::coding_type_only)
-                .map(|p| p.with_hdr10(hdr10)),
+                .map(|p| p.with_hdr10(hdr10).with_closed_gop(closed)),
             source: pes.source,
             pts_ns,
             keyframe,

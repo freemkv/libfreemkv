@@ -99,6 +99,7 @@ struct TrimRefs {
     /// A picture later ones may reference was not kept: drop up to the next keyframe.
     broken: bool,
     /// The keyframe that ended a broken run (PTS): its leading pictures predict from before it.
+    /// Not set for a closed GOP.
     resumed_at: Option<i64>,
     /// The last keyframe's PTS: a picture displayed before it is leading, and no trailing
     /// picture predicts from a leading one.
@@ -111,7 +112,8 @@ impl TrimRefs {
     // Decide a picture (decode order) the marks `placed`; true keeps it.
     fn admit(&mut self, raw_ns: i64, placed: bool, pic: SeamPic) -> bool {
         if pic.keyframe {
-            self.resumed_at = self.broken.then_some(raw_ns);
+            let closed = pic.coding.is_some_and(|c| c.closed_gop());
+            self.resumed_at = (self.broken && !closed).then_some(raw_ns);
             self.broken = false;
             self.key_ns = Some(raw_ns);
             self.lead_broken = false;

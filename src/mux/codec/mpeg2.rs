@@ -274,7 +274,8 @@ impl Mpeg2Parser {
                 progressive_sequence: self.progressive_sequence,
                 frame_picture,
             },
-        );
+        )
+        .with_closed_gop(gop.is_some_and(|g| g.closed));
         let keyframe = info.keyframe();
 
         // Safety cap on frames and bytes. The next anchor is the clean cut: every picture held
