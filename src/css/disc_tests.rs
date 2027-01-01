@@ -1593,27 +1593,38 @@ fn a_lone_damaged_pack_in_a_clear_file_does_not_refuse_the_disc() {
     whole_disc_copy(&[("VTS_01_1.VOB", vob.clone(), vob)]).unwrap();
 }
 
+// Sectors a scan could not read are read again by the scan back from a later pack.
 #[test]
 fn a_cut_short_scan_is_repeated_right_past_it() {
     let mut css = disc_keys(&[&[(0, 200_000)]]);
     css.groups[0].keys = DecryptKeys::None;
     let wire = crate::css::checkable_sectors(&C, 1, 1).0;
-    let calls = std::cell::Cell::new(0);
-    let mut scan = |_: &[Extent]| {
-        calls.set(calls.get() + 1);
-        found(None).map(|s| Search { looked: false, ..s })
+    let mut calls = Vec::new();
+    let mut scan = |rest: &[Extent]| {
+        calls.push(
+            rest.iter()
+                .map(|e| (e.start_lba, e.sector_count))
+                .collect::<Vec<_>>(),
+        );
+        found(None).map(|s| Search {
+            looked: false,
+            missed: true,
+            ..s
+        })
     };
-    css.decrypt_scanning(60_000, &mut wire.clone(), &mut DecryptKeys::None, &mut scan)
-        .unwrap();
-    let first = calls.get();
-    css.decrypt_scanning(
-        110_000,
-        &mut wire.clone(),
-        &mut DecryptKeys::None,
-        &mut scan,
-    )
-    .unwrap();
-    assert!(calls.get() > first, "the sector was not tried yet");
+    for at in [60_000, 110_000] {
+        css.decrypt_scanning(at, &mut wire.clone(), &mut DecryptKeys::None, &mut scan)
+            .unwrap();
+    }
+    assert_eq!(
+        calls,
+        vec![
+            vec![(60_000, 140_000)],
+            vec![(10_000, 50_000)],
+            vec![(110_000, 90_000)],
+            vec![(60_000, 50_000)],
+        ]
+    );
 }
 
 // A later scan reads back only over sectors the last one did not read.

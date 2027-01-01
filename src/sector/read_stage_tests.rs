@@ -1800,3 +1800,34 @@ fn a_bad_range_in_an_image_is_a_counted_hole() {
     assert!(buf[..39 * SECTOR_BYTES].iter().all(|&b| b == 1));
     assert!(buf[39 * SECTOR_BYTES..].iter().all(|&b| b == 0));
 }
+
+#[test]
+fn a_drives_io_error_still_ends_the_copy() {
+    let mut reader = BadRange {
+        capacity: 0,
+        bad: 40..41,
+    };
+    let mut walk = walk_over(60, ReadPolicy::Recover { batch: 60 }, 3, &Ctx::default());
+    let got = walk.next(&mut reader, &mut Vec::new());
+    assert!(matches!(got, Err(Error::IoError { .. })), "{got:?}");
+    assert_eq!(walk.loss().bytes(), 0);
+}
+
+#[test]
+fn an_image_whose_disk_is_gone_ends_the_copy() {
+    let mut reader = BadRange {
+        capacity: 100_000,
+        bad: 0..100_000,
+    };
+    let policy = ReadPolicy::Recover { batch: 1536 };
+    let mut walk = walk_over(100_000, policy, 3, &Ctx::default());
+    let mut buf = Vec::new();
+    let end = loop {
+        match walk.next(&mut reader, &mut buf) {
+            Ok(true) => {}
+            end => break end,
+        }
+    };
+    assert!(matches!(end, Err(Error::IoError { .. })), "{end:?}");
+    assert!(walk.loss().bytes() <= 6 << 20);
+}

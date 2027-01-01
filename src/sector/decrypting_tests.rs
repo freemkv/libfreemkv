@@ -2210,3 +2210,14 @@ fn lone_bad_packs_of_a_clear_hd_title_are_blanked_not_refused() {
     }
     assert_eq!(dec.blanked_bytes(), 4 * 2048);
 }
+
+// A damaged sector that is a clear pack may have been no NV_PCK: nothing is lost for it.
+#[test]
+fn a_damaged_clear_sector_costs_no_hd_pack_after_it() {
+    let (plain, mut enc) = hd_clip(18, &[0]);
+    enc[8 * 2048..9 * 2048].fill(0xA5);
+    let mut dec = hd_reader(enc, no_fault());
+    let got = hd_read(&mut dec, 0, 18).unwrap();
+    assert!(packs(&got, 9, 9) == packs(&plain, 9, 9));
+    assert_eq!(dec.blanked_units(), 0);
+}

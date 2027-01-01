@@ -3988,3 +3988,51 @@ fn a_small_hole_clears_no_more_than_it_writes() {
     .unwrap();
     assert!(HOLE_ZEROED.with(std::cell::Cell::get) - before <= 204_800);
 }
+
+// An image on a disk that went away: each file alone is small, but the copy must still end in
+// the disk's error and not finish every file as zeros.
+#[test]
+fn a_gone_image_disk_ends_an_extract_of_small_files() {
+    struct GoneDisk(MemDisc);
+    impl SectorSource for GoneDisk {
+        fn capacity_sectors(&self) -> u32 {
+            100_000
+        }
+        fn read_sectors(
+            &mut self,
+            lba: u32,
+            count: u16,
+            buf: &mut [u8],
+            recovery: bool,
+        ) -> Result<usize> {
+            if lba + u32::from(count) > PART_START + 1000 {
+                return Err(Error::IoError {
+                    source: std::io::Error::from_raw_os_error(5),
+                });
+            }
+            self.0.read_sectors(lba, count, buf, recovery)
+        }
+    }
+    let files = (0..4u32)
+        .map(|i| {
+            let contents = vec![1u8; 1000 * SECTOR_BYTES];
+            file(&format!("f{i}"), 30 + i, 1000 + i * 1000, contents, false)
+        })
+        .collect();
+    let root = DirSpec {
+        name: String::new(),
+        icb_lba: 10,
+        dir_data_lba: 11,
+        files,
+        subdirs: vec![],
+    };
+    let mut disc = GoneDisk(build_disc(root));
+    let out = TmpDir::new("gone_disk");
+    let got = clear_disc().extract_tree(
+        &mut disc,
+        out.path(),
+        &ExtractOptions::default(),
+        &crate::ctx::Ctx::default(),
+    );
+    assert!(matches!(got, Err(Error::IoError { .. })), "{got:?}");
+}
