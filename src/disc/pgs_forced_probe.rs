@@ -649,12 +649,12 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
                     served - served % crate::aacs::content::ALIGNED_UNIT_SECTORS
                 };
                 if got == 0 {
-                    // Less than one aligned unit came back: feed the real bytes (never
-                    // lose an observation), then retry the same lba, bounded by
-                    // [`STALL_RETRY_LIMIT`] since boolean evidence is monotone to repeats.
-                    observe(demux.feed(&buf[..n.min(want)]), &mut parsers, &mut trackers);
+                    // Less than one aligned unit came back: retry the same lba, at most
+                    // [`STALL_RETRY_LIMIT`] times. The bytes are fed once, on the last try:
+                    // display sets are counted, so a repeat would count twice.
                     stalled += 1;
                     if stalled > STALL_RETRY_LIMIT {
+                        observe(demux.feed(&buf[..n.min(want)]), &mut parsers, &mut trackers);
                         tracing::debug!(
                             target: "freemkv::scan",
                             lba,
