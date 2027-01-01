@@ -43,6 +43,7 @@ fn disc_keys(spans: &[&[(u32, u32)]]) -> DiscKeys {
                 name: String::new(),
                 vts: 0,
                 relative: None,
+                suspect: false,
             })
             .collect(),
     }
@@ -608,11 +609,12 @@ fn group(vts: u8, key: Option<[u8; 5]>) -> Group {
         name: String::new(),
         vts,
         relative: None,
+        suspect: false,
     }
 }
 
 // Candidates: the relative's key, then nearest VTS first (ties to the lower VTS), each key
-// once, none already tested and none from a group without a key.
+// once and none from a group without a key.
 #[test]
 fn candidates_try_the_relative_then_the_nearest_vts_once_each() {
     const D: [u8; 5] = [0xD0; 5];
@@ -626,10 +628,9 @@ fn candidates_try_the_relative_then_the_nearest_vts_once_each() {
         group(4, None),
     ];
     let mut me = group(4, None);
-    assert_eq!(candidates(&groups, &me, &[]), [B, D, A, E]);
-    assert_eq!(candidates(&groups, &me, &[B, E]), [D, A]);
+    assert_eq!(candidates(&groups, &me), [B, D, A, E]);
     me.relative = Some(0);
-    assert_eq!(candidates(&groups, &me, &[]), [A, B, D, E]);
+    assert_eq!(candidates(&groups, &me), [A, B, D, E]);
 }
 
 // DiscKeys::new over a folder of `files` (name, wire).
@@ -759,7 +760,8 @@ fn a_dead_bus_while_keying_a_group_is_the_bus_error() {
     let mut src = SampleSource::new(2000, |_| Some(bus_fault()));
     let mut lone = group(1, None);
     lone.spans = set.clone();
-    let r = key_group(&[], &lone, &mut src, None);
+    let mut left = crate::css::MAX_TRIES;
+    let r = key_group(&[], &lone, &mut src, None, &mut left);
     assert!(is_bus(r.err()));
     assert_eq!(src.reads.len(), 1, "{:?}", src.reads);
 
@@ -769,7 +771,7 @@ fn a_dead_bus_while_keying_a_group_is_the_bus_error() {
     menu.relative = Some(0);
     menu.spans = set.clone();
     let mut src = SampleSource::new(2000, |_| Some(bus_fault()));
-    let r = key_group(&titles, &menu, &mut src, None);
+    let r = key_group(&titles, &menu, &mut src, None, &mut left);
     assert!(is_bus(r.err()));
     assert_eq!(src.reads.len(), 1, "{:?}", src.reads);
 
@@ -926,9 +928,10 @@ fn a_failed_sample_does_not_rule_out_the_title_sets_key() {
     let mut menu = group(1, None);
     menu.relative = Some(0);
     menu.spans = spans(&[(0, 8)]);
-    let got = key_group(&groups, &menu, &mut src, None);
+    let mut left = crate::css::MAX_TRIES;
+    let got = key_group(&groups, &menu, &mut src, None, &mut left);
     assert!(
-        matches!(got, Ok(DecryptKeys::Css { title_key }) if title_key == A),
+        matches!(got, Ok(Keyed::Key(k)) if k == A),
         "the title set's key verifies on the menu's packs"
     );
 }
