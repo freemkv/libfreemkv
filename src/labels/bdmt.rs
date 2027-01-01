@@ -183,12 +183,13 @@ fn field_text(raw: &str) -> Option<String> {
         .strip_prefix("<![CDATA[")
         .and_then(|r| r.strip_suffix("]]>"))
     {
-        Some(inner) if !inner.contains("]]>") => display_text(inner),
+        Some(inner) if !inner.contains("]]>") && !looks_like_xml(inner) => display_text(inner),
         Some(_) => return None,
         None if looks_like_xml(raw) => return None,
         None => display_text(&decode_entities(raw)),
     };
-    if out.is_empty() || looks_like_xml(&out) {
+    // The text is character data once decoded: only raw markup is refused.
+    if out.is_empty() {
         return None;
     }
     Some(out)
@@ -214,7 +215,7 @@ fn decode_entities(s: &str) -> String {
                         Some(h) => u32::from_str_radix(h, 16).ok()?,
                         None => n.parse().ok()?,
                     };
-                    char::from_u32(cp).filter(|c| !c.is_control())?
+                    char::from_u32(cp)?
                 }
             };
             Some((c, e + 1))
