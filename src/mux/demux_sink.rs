@@ -1668,10 +1668,13 @@ impl PesSink for DemuxSink {
             // in an `audio://` export) maps but writes no file; counting it masks
             // a seam plan that dropped every *persisted* frame → zero-byte exit 0.
             self.frames_mapped = self.frames_mapped.saturating_add(1);
-            t.first_pts_ns.get_or_insert(pts);
             // A Stop ends the wait for room, not the write: every track is still settled.
             t.w.get_mut().finish_writes();
             written = t.writer.write_frame(&mut t.w, frame, pts)? > 0 || frame.data.is_empty();
+            // An audio unit left out does not start the file.
+            if written || t.kind != TrackKind::Audio {
+                t.first_pts_ns.get_or_insert(pts);
+            }
         }
         if drives && written {
             // Delay reference: kept here, not in `TrackOut`, so the `audio://` kind filter
