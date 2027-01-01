@@ -562,6 +562,7 @@ fn sniff_audio_codec_recognizes_eac3_syncword() {
         None,
         "0x0B alone (no 0x77 partner) is not the E-AC-3 syncword"
     );
+    assert_eq!(sniff_audio_codec(&[0x77, 0x00, 0x77, 0x01]), None);
 }
 
 // ── EVO head probe → streams ──────────────────────────────────────────
@@ -784,6 +785,13 @@ fn collect_es_routes_only_vc1_0xfd_to_video() {
     );
     assert!(
         video.is_empty(),
+    // The VC-1 sub video (ext 0x56) is not the main video either.
+    collect_es(
+        &ps_pkt(0xFD, Some(0x56), vec![0xCC; 32]),
+        &mut video,
+        &mut video_pid,
+        &mut audio,
+    );
         "0xFD audio sub-stream not routed to video"
     );
     assert_eq!(video_pid, None, "0xFD audio did not stamp the video PID");
@@ -1165,9 +1173,10 @@ fn parse_xpl_titles_accepts_real_world_nesting_depth() {
     // Comments and processing instructions carry `<` and `/>` that a naive
     // scanner would miscount as element nesting.
     let decl = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>";
+    let fake = "<a>".repeat(MAX_XPL_DEPTH + 10);
     let tricky = SYNTH_XPL.replacen(
         decl,
-        &format!("{decl}\n<!-- <a><a><a><a><a> -->\n<?authoring <b><b><b> ?>"),
+        &format!("{decl}\n<!-- {fake} -->\n<?authoring {fake} ?>"),
         1,
     );
     assert_eq!(parse_xpl_titles(tricky.as_bytes()).len(), 2);
@@ -1277,6 +1286,8 @@ fn scan_hddvd_composes_titles_from_xpl_playlist() {
     );
     assert_eq!(mm.chapters.len(), 2);
     assert_eq!(mm.chapters[0].name, "1", "bare ordinal chapter name");
+    assert_eq!(mm.chapters[0].time_secs, 0.0);
+    assert!((mm.chapters[1].time_secs - 220.5 * 1.001).abs() < 1e-6);
     // Both feature halves are in ONE title's extents.
     assert!(!mm.extents.is_empty());
 }
@@ -1338,7 +1349,7 @@ fn parse_vti_clip_order_caps_hits_at_exact_boundary_same_residue() {
 #[test]
 fn parse_vti_clip_order_handles_unterminated_name_run_at_buffer_end() {
     let mut v = HDDVD_VTI_MAGIC.to_vec();
-    v.extend_from_slice(b"TRAILING_JUNK_NO_TERMINATOR"); // all ascii-graphic, no NUL, ends at EOF
+    v.extend_from_slice(b"\0TRAILER.EVO"); // a name with no NUL after it, ending at EOF
     let out = parse_vti_clip_order(&v);
     assert!(
         out.is_empty(),
@@ -2414,13 +2425,14 @@ fn scan_hddvd_titles_excludes_a_clip_with_zero_sectors() {
 // loop (a `left >= 0` tautology would spin forever: nothing would advance).
 #[test]
 fn probe_evo_streams_skips_a_zero_sector_extent_without_reading() {
-    let mut disc = MemDisc::new();
     let extent = Extent {
         start_lba: 500_000,
         sector_count: 0,
     };
-    let streams = probe_evo_streams(&mut disc, std::slice::from_ref(&extent), None).expect("probe");
+    let mut src = ProbeCounter::new(MemDisc::new(), vec![500_000]);
+    let streams = probe_evo_streams(&mut src, std::slice::from_ref(&extent), None).expect("probe");
     assert!(streams.is_empty(), "a zero-sector extent yields no streams");
+    assert_eq!(src.hits[0], 0, "nothing to read");
 }
 
 /// The read cursor must advance FORWARD by each chunk's sector count, not
@@ -3182,4 +3194,134 @@ fn a_clear_verdict_without_the_largest_evo_is_logged() {
     assert_eq!(verdict(&[]), (Some(false), false));
     let windows = [PART_START + 5000 + 100, PART_START + 5000 + 200];
     assert_eq!(verdict(&windows), (Some(false), true));
+}
+
+// A two-part feature authored second part first: FEATURE_1 at 5000, FEATURE_2 at 8000.
+const REVERSED: [&str; 2] = ["FEATURE_2.EVO", "FEATURE_1.EVO"];
+const PARTS: [(&str, u32, u32); 2] = [("FEATURE_1.EVO", 200, 5000), ("FEATURE_2.EVO", 200, 8000)];
+
+#[test]
+fn the_feature_follows_the_authored_order() {
+    let mut disc = MemDisc::new();
+    let udf = make_hddvd_fs_vti(&mut disc, &REVERSED, &PARTS);
+    let titles = Disc::scan_hddvd_titles(&mut disc, &udf, None).expect("scan");
+    let feature = titles.iter().find(|t| t.playlist == "FEATURE");
+    let feature = feature.expect("composed feature");
+    assert_eq!(feature.extents[0].start_lba, PART_START + 8000);
+}
+
+#[test]
+fn every_title_has_its_own_playlist_id() {
+    let mut disc = MemDisc::new();
+    let mut evos = PARTS.to_vec();
+    evos.extend([("TRAILER.EVO", 100, 11000), ("DELOGO.EVO", 100, 12000)]);
+    let udf = make_hddvd_fs_vti(&mut disc, &REVERSED, &evos);
+    let titles = Disc::scan_hddvd_titles(&mut disc, &udf, None).expect("scan");
+    assert_eq!(titles.len(), 3);
+    let ids: std::collections::HashSet<_> = titles.iter().map(|t| t.playlist_id).collect();
+    assert_eq!(ids.len(), titles.len());
+}
+
+#[test]
+fn composed_extents_follow_playback_order() {
+    let xpl_titles = vec![XplTitle {
+        number: 1,
+        name: "T".to_string(),
+        duration_secs: 6.0,
+        clips: vec![xpl_clip("b.evo", 0.0, None), xpl_clip("a.evo", 3.0, None)],
+        chapters: vec![],
+        complete: true,
+    }];
+    let mut disc = MemDisc::new();
+    let set = std::collections::HashSet::new();
+    let titles = compose_xpl_titles(&mut disc, &xpl_titles, &two_clip_extents(), &set, None)
+        .expect("compose");
+    let starts: Vec<u32> = titles[0].extents.iter().map(|e| e.start_lba).collect();
+    assert_eq!(starts, [2, 1]);
+}
+
+#[test]
+fn a_playlist_title_carries_its_probed_streams() {
+    let xpl = r#"<Playlist><TitleSet><Title titleNumber="1">
+        <PrimaryAudioVideoClip src="A.EVO"/></Title></TitleSet></Playlist>"#;
+    let mut disc = MemDisc::new();
+    let udf = make_hddvd_fs_xpl(&mut disc, &[("A.EVO", 4, 5000)], xpl.as_bytes());
+    disc.put_bytes(PART_START + 5000, &synthetic_evo());
+    let titles = Disc::scan_hddvd_titles(&mut disc, &udf, None).expect("scan");
+    let video: Vec<Codec> = titles[0].video_streams().map(|v| v.codec).collect();
+    let audio: Vec<u16> = titles[0].audio_streams().map(|a| a.pid).collect();
+    assert_eq!(video, [Codec::H264]);
+    assert_eq!(audio, [0xBDC0, 0xBDC1]);
+}
+
+#[test]
+fn xpl_depth_reads_quoted_attribute_values() {
+    assert!(!xpl_depth_within_limit(
+        &"<n a=\"/>\">".repeat(MAX_XPL_DEPTH + 10)
+    ));
+}
+
+#[test]
+fn an_arf_claiming_more_data_than_it_has_is_cut() {
+    let mut v = arf(0x12, b"<x/>");
+    v[7..11].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert_eq!(arf_resource(&v).unwrap().len(), v.len() - ARF_HEADER_LEN);
+}
+
+#[test]
+fn a_stray_name_before_the_table_does_not_win() {
+    let mut vti = synthetic_vti(&["A.EVO", "B.EVO"]);
+    vti[0x100..0x10A].copy_from_slice(b"STRAY.EVO\0");
+    assert_eq!(parse_vti_clip_order(&vti), ["A.EVO", "B.EVO"]);
+}
+
+// The clip cap drops surplus clips, not the VTI listed after them.
+#[test]
+fn a_vti_listed_after_surplus_clips_is_still_read() {
+    let clip = |name: &str, i: u32| file(name, 100_000 + i, 1_000_000 + i * 8, 2048, true);
+    let mut files = vec![clip("FEATURE_1.EVO", 0), clip("FEATURE_2.EVO", 1)];
+    files.extend((0..MAX_HDDVD_CLIPS).map(|i| clip(&format!("C{i:05}.EVO"), 2)));
+    files.push(file_with(
+        "HVA00001.VTI",
+        90,
+        4000,
+        synthetic_vti(&["FEATURE_1.EVO", "FEATURE_2.EVO"]),
+        true,
+    ));
+    let mut disc = MemDisc::new();
+    lay_hddvd_clips(&mut disc, files);
+    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let titles = Disc::scan_hddvd_titles(&mut disc, &udf, None).expect("scan");
+    assert!(titles.iter().any(|t| t.playlist == "FEATURE"));
+}
+
+#[test]
+fn streams_before_a_failing_chunk_are_kept() {
+    let mut disc = MemDisc::new();
+    disc.put_bytes(100_000, &synthetic_evo());
+    let bad = [100_512, 101_024, 101_536];
+    let mut src = FaultyDisc::new(disc, &bad, bad_sector, 0);
+    let ext = [Extent {
+        start_lba: 100_000,
+        sector_count: 2048,
+    }];
+    let streams = probe_evo_streams(&mut src, &ext, None).expect("probe");
+    assert!(
+        streams
+            .iter()
+            .any(|s| matches!(s, Stream::Video(v) if v.codec == Codec::H264)),
+        "{streams:?}"
+    );
+}
+
+#[test]
+fn collect_es_takes_only_dd_plus_sub_streams() {
+    let (mut video, mut video_pid, mut audio) = (Vec::new(), None, BTreeMap::new());
+    collect_es(
+        &ps_pkt(0xBD, Some(0x80), vec![0x0B, 0x77]),
+        &mut video,
+        &mut video_pid,
+        &mut audio,
+    );
+    assert!(audio.is_empty());
 }

@@ -238,3 +238,128 @@ fn decoy_titles_do_not_each_cost_a_full_probe() {
     let lists: Vec<_> = (0..5).map(|i| vec![(0, 2048), (10_000 + i, 1)]).collect();
     assert_eq!(probe_titles(&lists), (3 * 2049, 1));
 }
+
+// Forced units at the first `units` sectors, zeros elsewhere; may fail or be stopped.
+#[derive(Default)]
+struct ForcedUnits {
+    units: u32,
+    fail_from: Option<u32>,
+    halt: Option<crate::halt::Halt>,
+    reads: u32,
+}
+impl SectorSource for ForcedUnits {
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        _recovery: bool,
+    ) -> crate::error::Result<usize> {
+        self.reads += 1;
+        if let Some(h) = &self.halt {
+            h.cancel();
+        }
+        if self.fail_from.is_some_and(|from| lba >= from) {
+            return Err(crate::error::Error::DiscRead {
+                sector: u64::from(lba),
+                status: None,
+                sense: None,
+            });
+        }
+        let n = usize::from(count) * SECTOR_BYTES;
+        for (at, out) in (lba..).zip(buf[..n].chunks_mut(SECTOR_BYTES)) {
+            if at < self.units {
+                out.copy_from_slice(&sector(0x20, &spu(FSTA_DSP)));
+            } else {
+                out.fill(0);
+            }
+        }
+        Ok(n)
+    }
+}
+
+// Whether a title of one `sectors`-long extent comes out with its track forced.
+fn forced_after(
+    reader: &mut ForcedUnits,
+    sectors: u32,
+    cache: &mut DvdForcedProbeCache,
+    halt: Option<&crate::halt::Halt>,
+) -> bool {
+    let mut title = DiscTitle {
+        content_format: crate::disc::ContentFormat::DvdPs,
+        streams: vec![vobsub(0x20)],
+        extents: vec![Extent {
+            start_lba: 0,
+            sector_count: sectors,
+        }],
+        ..DiscTitle::empty()
+    };
+    probe_and_set_forced(reader, &mut title, cache, halt);
+    matches!(&title.streams[0], Stream::Subtitle(s) if s.forced)
+}
+
+#[test]
+fn one_forced_unit_in_a_sample_is_not_enough() {
+    for (units, forced) in [(1, false), (2, true)] {
+        let mut reader = ForcedUnits {
+            units,
+            ..Default::default()
+        };
+        let mut cache = DvdForcedProbeCache::default();
+        let got = forced_after(&mut reader, 200_000, &mut cache, None);
+        assert_eq!(got, forced, "{units} units");
+    }
+}
+
+#[test]
+fn a_cut_probe_asserts_nothing_and_is_read_again() {
+    for stopped in [false, true] {
+        let halt = stopped.then(crate::halt::Halt::new);
+        let mut reader = ForcedUnits {
+            units: 3,
+            fail_from: (!stopped).then_some(1023),
+            halt: halt.clone(),
+            reads: 0,
+        };
+        let mut cache = DvdForcedProbeCache::default();
+        assert!(!forced_after(&mut reader, 2000, &mut cache, halt.as_ref()));
+        let mut healthy = ForcedUnits {
+            units: 3,
+            ..Default::default()
+        };
+        assert!(forced_after(&mut healthy, 2000, &mut cache, None));
+        assert!(healthy.reads > 0);
+    }
+}
+
+// The units sit in CSS ciphertext, past byte 0x80 of their sectors.
+#[test]
+fn a_scrambled_title_is_descrambled_for_the_probe() {
+    let key = [0x42u8, 0x13, 0x37, 0xBE, 0xEF];
+    // A pack whose repeating plaintext gives the crack its crib.
+    let mut crib = vec![0u8; 2048];
+    crib[0x00..0x04].copy_from_slice(&crate::css::PACK_START);
+    crib[4] = 0x44;
+    crib[0x14] = 0x10;
+    crate::css::dvd_pack_header(&mut crib, 0xE0);
+    for (i, b) in crib.iter_mut().enumerate().skip(0x59) {
+        *b = (0xA0u8 + (i % 8) as u8) ^ 0x5A;
+    }
+    crib[0x54..0x59].copy_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55]);
+    crate::css::lfsr::scramble_sector(&key, &mut crib);
+
+    // The forced unit with filler ahead of its command sequences, every offset moved on.
+    let mut long = spu(FSTA_DSP);
+    let last = usize::from(u16::from_be_bytes([long[10], long[11]]));
+    long.splice(8..8, [0x11u8; 200]);
+    for at in [0, 2, 210, last + 202] {
+        let moved = u16::from_be_bytes([long[at], long[at + 1]]) + 200;
+        long[at..at + 2].copy_from_slice(&moved.to_be_bytes());
+    }
+    assert_eq!(spu_start(&long), Some(SpuStart::Forced));
+    let mut pack = sector(0x20, &long);
+    crate::css::lfsr::scramble_sector(&key, &mut pack);
+
+    let sectors = vec![crib, pack.clone(), pack];
+    assert_eq!(probed(&sectors, &[0x20], None), vec![true]);
+}

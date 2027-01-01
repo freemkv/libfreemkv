@@ -312,21 +312,11 @@ fn forced_display_sets_apply_forced_verdict() {
 }
 
 #[test]
-fn nonforced_display_sets_clear_a_not_yet_forced_track() {
-    // A non-forced display set observed on the wire settles the track as
-    // not-forced; this pins the verdict itself (must not come back FORCED off
-    // one non-forced set) without engaging the demotion guard.
-    let pid = 0x1200u16;
-    let mut reader = TsReader {
-        data: ts_stream(pid, &pcs_display(false)),
-        pos: 0,
-    };
-    let mut title = pgs_title(pid, false);
+fn nonforced_display_sets_clear_a_vendor_forced_track() {
+    let mut reader = SyntheticClipReader::new(a_and_b());
+    let mut title = a_and_b_title(150);
     probe_and_set_forced(&mut reader, &mut title, &mut ForcedProbeCache::new(), None);
-    let Stream::Subtitle(s) = &title.streams[0] else {
-        panic!()
-    };
-    assert!(!s.forced, "a non-forced display set observed → not forced");
+    assert!(!forced_flag(&title, 0x1200));
 }
 
 /// What a [`PartialTsReader`] does once its BD-TS payload is exhausted.
@@ -508,10 +498,19 @@ fn cancelled_probe_is_neither_asserted_nor_cached() {
 fn no_pgs_streams_is_noop() {
     // A title with no PGS subtitle streams is a no-op (the reader is never
     // touched — a DVD/VobSub or audio-only title).
-    let mut reader = ZeroReader { served: 0, cap: 0 };
+    let mut reader = EndlessReader { served: 0 };
     let mut title = pgs_title(0x1200, false);
     // Swap the PGS sub for an audio stream so there are no PGS PIDs.
-    title.streams.clear();
+    title.streams = vec![Stream::Audio(crate::disc::AudioStream {
+        pid: 0x1200,
+        codec: Codec::TrueHd,
+        channels: crate::disc::AudioChannels::Stereo,
+        language: "eng".into(),
+        sample_rate: crate::disc::SampleRate::S48,
+        secondary: false,
+        purpose: crate::disc::LabelPurpose::Normal,
+        label: Default::default(),
+    })];
     probe_and_set_forced(&mut reader, &mut title, &mut ForcedProbeCache::new(), None);
     assert_eq!(reader.served, 0, "no PGS PIDs → no reads");
 }
@@ -1571,18 +1570,19 @@ fn re_reading_one_extent_merges_its_memo_instead_of_doubling_it() {
         start_lba: 0,
         sector_count: 1,
     };
-    // Two display sets: the second PUSI is what completes the first PES.
+    // One display set; the track never settles, so the second entry is read too.
     let mut reader = SyntheticClipReader::new(vec![TrackShape {
         pid,
         first_sector: 0,
         period_sectors: 3,
-        count: 2,
-        forced: false,
+        count: 1,
+        forced: true,
     }]);
     let mut title = pgs_title(pid, false);
     title.extents = vec![ext, ext];
     let mut cache = ForcedProbeCache::new();
     probe_and_set_forced(&mut reader, &mut title, &mut cache, None);
+    assert_eq!(reader.reads.len(), 2);
     let entry = cache
         .get(&(ext.start_lba, ext.sector_count, pid))
         .copied()
@@ -1897,4 +1897,150 @@ fn a_title_of_many_extents_is_sampled_to_its_end() {
     probe_and_set_forced(&mut reader, &mut title, &mut ForcedProbeCache::new(), None);
     assert!(reader.reads.iter().any(|&(lba, _)| lba >= 200 * 3000));
     assert!(!forced_flag(&title, pid));
+}
+
+// Track A (0x1200): 40 display sets, none forced. Track B (0x1201): 40 forced ones.
+fn a_and_b() -> Vec<TrackShape> {
+    [(0x1200, false), (0x1201, true)]
+        .into_iter()
+        .map(|(pid, forced)| TrackShape {
+            pid,
+            first_sector: 0,
+            period_sectors: 3,
+            count: 40,
+            forced,
+        })
+        .collect()
+}
+
+// A title of one extent over both, whose vendor labels have them the wrong way round.
+fn a_and_b_title(sector_count: u32) -> DiscTitle {
+    let mut title = pgs_title(0x1200, true);
+    title.streams.push(subtitle_stream(0x1201, false));
+    title.codec_privates.push(None);
+    title.extents = vec![Extent {
+        start_lba: 0,
+        sector_count,
+    }];
+    title
+}
+
+// Serves `inner` below LBA `from`; there it fails, or with `halt` cancels it on the first read.
+struct CutShort {
+    inner: SyntheticClipReader,
+    from: u32,
+    halt: Option<crate::halt::Halt>,
+}
+
+impl SectorSource for CutShort {
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        recovery: bool,
+    ) -> crate::error::Result<usize> {
+        if let Some(h) = &self.halt {
+            h.cancel();
+        } else if lba >= self.from {
+            return Err(crate::error::Error::DiscRead {
+                sector: u64::from(lba),
+                status: None,
+                sense: None,
+            });
+        }
+        self.inner.read_sectors(lba, count, buf, recovery)
+    }
+    fn capacity_sectors(&self) -> u32 {
+        u32::MAX
+    }
+}
+
+#[test]
+fn a_thinner_memo_never_weakens_a_richer_one() {
+    let entry = |covered, sampled| CachedEvidence {
+        evidence: TrackEvidence {
+            sampled,
+            ..Default::default()
+        },
+        covered,
+    };
+    let mut cache = ForcedProbeCache::new();
+    let key = (0, 1, 0x1200);
+    memoise(&mut cache, key, entry(100, false), 3);
+    memoise(&mut cache, key, entry(50, true), 3);
+    assert_eq!(cache[&key].covered, 100);
+    assert!(!cache[&key].evidence.sampled);
+}
+
+#[test]
+fn a_read_error_clears_the_disproven_track_and_asserts_nothing_else() {
+    let mut reader = CutShort {
+        inner: SyntheticClipReader::new(a_and_b()),
+        from: 1023,
+        halt: None,
+    };
+    let mut title = a_and_b_title(4000);
+    let mut cache = ForcedProbeCache::new();
+    probe_and_set_forced(&mut reader, &mut title, &mut cache, None);
+    assert!(!forced_flag(&title, 0x1200));
+    assert!(!forced_flag(&title, 0x1201));
+    assert!(cache.is_empty());
+}
+
+#[test]
+fn a_run_cut_inside_an_extent_is_not_memoised() {
+    for halt in [None, Some(crate::halt::Halt::new())] {
+        let mut reader = CutShort {
+            inner: SyntheticClipReader::new(a_and_b().split_off(1)),
+            from: 1023,
+            halt: halt.clone(),
+        };
+        let mut title = pgs_title(0x1201, false);
+        title.extents = vec![Extent {
+            start_lba: 0,
+            sector_count: 4000,
+        }];
+        let mut cache = ForcedProbeCache::new();
+        probe_and_set_forced(&mut reader, &mut title, &mut cache, halt.as_ref());
+        assert!(!forced_flag(&title, 0x1201));
+        assert!(cache.is_empty());
+    }
+}
+
+// A source that comes back empty every other call is slow, not finished.
+#[test]
+fn occasional_empty_reads_do_not_end_the_probe() {
+    struct EveryOtherEmpty {
+        inner: SyntheticClipReader,
+        calls: u32,
+    }
+    impl SectorSource for EveryOtherEmpty {
+        fn read_sectors(
+            &mut self,
+            lba: u32,
+            count: u16,
+            buf: &mut [u8],
+            recovery: bool,
+        ) -> crate::error::Result<usize> {
+            self.calls += 1;
+            if !self.calls.is_multiple_of(2) {
+                return Ok(0);
+            }
+            self.inner.read_sectors(lba, count, buf, recovery)
+        }
+    }
+    let mut reader = EveryOtherEmpty {
+        inner: SyntheticClipReader::new(a_and_b().split_off(1)),
+        calls: 0,
+    };
+    let mut title = pgs_title(0x1201, false);
+    title.extents = vec![Extent {
+        start_lba: 0,
+        sector_count: 6 * 1023,
+    }];
+    let mut cache = ForcedProbeCache::new();
+    probe_and_set_forced(&mut reader, &mut title, &mut cache, None);
+    assert!(forced_flag(&title, 0x1201));
+    assert!(cache.contains_key(&(0, 6 * 1023, 0x1201)));
 }

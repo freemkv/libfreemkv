@@ -529,7 +529,9 @@ fn vid_only_bus_encrypted_live_drive_with_rdk_ok() {
         read_data_key_err: None,
         drive_unlocked: false,
     };
-    let st = vid_only(&udf, &mut disc, &BusOutcome::Handshake(hs)).expect("bus key present → ok");
+    let bus = BusOutcome::Handshake(hs);
+    no_verdict_error(&udf, &mut disc, &bus);
+    let st = vid_only(&udf, &mut disc, &bus).expect("bus key present → ok");
     assert!(st.bus_encryption);
 }
 
@@ -560,7 +562,9 @@ fn drive_unlock_without_read_data_key_removes_bus_encryption() {
         read_data_key_err: None,
         drive_unlocked: true,
     };
-    let st = vid_only(&udf, &mut disc, &BusOutcome::Handshake(hs))
+    let bus = BusOutcome::Handshake(hs);
+    no_verdict_error(&udf, &mut disc, &bus);
+    let st = vid_only(&udf, &mut disc, &bus)
         .expect("a drive-unlocked disc removes bus encryption even without a read_data_key");
     assert!(st.bus_encryption);
 }
@@ -629,6 +633,7 @@ fn vid_only_missing_cert_refuses_only_on_a_known_uhd_disc() {
 #[test]
 fn vid_only_bus_encrypted_iso_no_handshake_ok() {
     let (mut disc, udf) = disc_with_cert(0x10, true);
+    no_verdict_error(&udf, &mut disc, &BusOutcome::FileOrIso);
     let st = vid_only(&udf, &mut disc, &BusOutcome::FileOrIso).expect("ISO bus disc → ok");
     assert!(st.bus_encryption);
 }
@@ -887,7 +892,9 @@ fn vid_only_aacs10_live_drive_without_rdk_ok() {
         read_data_key_err: None,
         drive_unlocked: false,
     };
-    let st = vid_only(&udf, &mut disc, &BusOutcome::Handshake(hs)).expect("AACS 1.0 → ok");
+    let bus = BusOutcome::Handshake(hs);
+    no_verdict_error(&udf, &mut disc, &bus);
+    let st = vid_only(&udf, &mut disc, &bus).expect("AACS 1.0 → ok");
     assert!(!st.bus_encryption);
 }
 
@@ -1466,4 +1473,11 @@ fn an_unreadable_cert_is_said_in_the_verdict() {
                 && e.field("cert_known") == Some("false")),
         "{events:?}"
     );
+}
+
+// The policy records nothing against this capture under `bus`.
+fn no_verdict_error(udf: &udf::UdfFs, reader: &mut dyn SectorSource, bus: &BusOutcome) {
+    let cap = capture(reader, udf, from_for(bus)).expect("capture");
+    let (_, error) = resolve_aacs(cap, bus);
+    assert!(error.is_none(), "{error:?}");
 }

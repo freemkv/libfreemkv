@@ -3515,3 +3515,30 @@ fn an_interleaved_chain_is_read_once_per_scan() {
     let reads = reader.reads.iter().filter(|&&lba| lba == base + 100);
     assert_eq!(reads.count(), 1);
 }
+
+#[test]
+fn a_scan_reads_an_interleaved_cells_own_units() {
+    let (mut disc, udf, base) = interleaved_alternates();
+    let (titles, _, _) = Disc::scan_dvd_titles(&mut disc, &udf, None).expect("scan");
+    let got: Vec<(u32, u32)> = titles[0]
+        .extents
+        .iter()
+        .map(|e| (e.start_lba, e.sector_count))
+        .collect();
+    assert_eq!(got, [(base + 100, 5), (base + 110, 5), (base + 120, 5)]);
+}
+
+#[test]
+fn a_dead_bus_in_a_unit_chain_ends_the_scan() {
+    use crate::udf::fixture::{BUS_FAULTS, FaultyDisc};
+    for fault in BUS_FAULTS {
+        let (disc, udf, base) = interleaved_alternates();
+        let mut reader = FaultyDisc::new(disc, &[base + 110], fault, 0);
+        let r = Disc::scan_dvd_titles(&mut reader, &udf, None);
+        assert!(
+            matches!(&r, Err(e) if e.code() == fault().code()),
+            "{}",
+            fault().code()
+        );
+    }
+}

@@ -1248,6 +1248,16 @@ fn css_two_vts_groups_do_not_cross_contaminate_keys() {
     let (plain_1, scrambled_1) = scrambled_vob(key_1, 0x01);
     let (plain_2, scrambled_2) = scrambled_vob(key_2, 0x02);
 
+    // A crib-less pack in front opens only under its own file's key.
+    let front = |key: &[u8; 5], seed: u32, scrambled: Vec<u8>, plain: &[u8]| {
+        let (wire, clear) = crate::css::checkable_sectors(key, 1, seed);
+        let mut out = plain.to_vec();
+        out[0x14] = 0x80;
+        ([wire, scrambled].concat(), [clear, out].concat())
+    };
+    let (file_1, expect_1) = front(&key_1, 1, scrambled_1, &plain_1);
+    let (file_2, expect_2) = front(&key_2, 2, scrambled_2, &plain_2);
+
     let root = DirSpec {
         name: String::new(),
         icb_lba: 10,
@@ -1258,8 +1268,8 @@ fn css_two_vts_groups_do_not_cross_contaminate_keys() {
             icb_lba: 20,
             dir_data_lba: 21,
             files: vec![
-                file("VTS_01_1.VOB", 30, 5000, scrambled_1.clone(), false),
-                file("VTS_02_1.VOB", 32, 6000, scrambled_2.clone(), false),
+                file("VTS_01_1.VOB", 30, 5000, file_1, false),
+                file("VTS_02_1.VOB", 32, 6000, file_2, false),
             ],
             subdirs: vec![],
         }],
@@ -1285,10 +1295,6 @@ fn css_two_vts_groups_do_not_cross_contaminate_keys() {
 
     let got_1 = read_out(out.path(), "VIDEO_TS/VTS_01_1.VOB").expect("vts01 vob");
     let got_2 = read_out(out.path(), "VIDEO_TS/VTS_02_1.VOB").expect("vts02 vob");
-    let mut expect_1 = plain_1.clone();
-    expect_1[0x14] = 0x80;
-    let mut expect_2 = plain_2.clone();
-    expect_2[0x14] = 0x80;
     assert_eq!(
         got_1, expect_1,
         "VTS_01 must descramble under its OWN cracked key, not VTS_02's"
@@ -1467,16 +1473,17 @@ fn borrowed_sector_source_forwards_every_call() {
         last_speed: None,
         last_unit_base: None,
     };
-    {
-        let b: &mut dyn SectorSource = &mut inner;
-        assert_eq!(b.capacity_sectors(), 42, "capacity_sectors must forward");
-        b.set_speed(7200);
-        b.set_unit_base(1234);
+    // Through a generic, so the calls land on the impl for the borrowed trait object.
+    fn drive<S: SectorSource>(mut s: S) {
+        assert_eq!(s.capacity_sectors(), 42, "capacity_sectors must forward");
+        s.set_speed(7200);
+        s.set_unit_base(1234);
         assert!(
-            !b.random_access(),
+            !s.random_access(),
             "random_access must forward, not default"
         );
     }
+    drive(&mut inner as &mut dyn SectorSource);
     assert_eq!(inner.last_speed, Some(7200), "set_speed must forward");
     assert_eq!(
         inner.last_unit_base,
@@ -3344,4 +3351,101 @@ fn a_tree_of_shared_fragmented_files_is_planned_within_a_bound() {
     assert_eq!(res.files.len(), 6);
     assert_eq!(res.files.iter().filter(|f| f.complete).count(), 5);
     assert!(!res.complete);
+}
+
+// The buffer still holds the last read when a hole follows it.
+#[test]
+fn a_hole_after_data_is_zeros_not_the_last_read() {
+    const HOLE: u32 = 5000;
+    const DATA: u32 = 5004;
+    let mut icb = build_two_extent_icb(1, DATA, HOLE);
+    icb[224..228].copy_from_slice(&(0x4000_0000u32 | 2048).to_le_bytes());
+
+    let mut disc = MemDisc::new();
+    build_udf_skeleton(&mut disc, 10);
+    let mut root_fids = Vec::new();
+    push_fid(&mut root_fids, "", 10, true, true);
+    push_fid(&mut root_fids, "INDEX.BDMV", 42, false, false);
+    disc.put(PART_START + 42, icb);
+    disc.put_bytes(PART_START + DATA, &[0x5A; 2048]);
+    disc.put_bytes(PART_START + HOLE, &[0xEE; 2048]);
+    disc.put(PART_START + 10, build_dir_icb(11, root_fids.len() as u32));
+    disc.put_bytes(PART_START + 11, &root_fids);
+
+    let out = TmpDir::new("hole_after_data");
+    clear_disc()
+        .extract_tree(
+            &mut disc,
+            out.path(),
+            &ExtractOptions::default(),
+            &crate::ctx::Ctx::default(),
+        )
+        .expect("extract");
+    let mut expect = vec![0x5A; 2048];
+    expect.resize(4096, 0);
+    assert_eq!(read_out(out.path(), "INDEX.BDMV"), Some(expect));
+}
+
+// `names_extract_with` over a disc whose AACS folder has a subfolder, forced.
+fn names_extract_with_subfolder(out: &Path) -> ExtractResult {
+    use crate::test_util::BdFile;
+    let files = [
+        BdFile::new("BDMV/STREAM/00001.m2ts", 3, Some(NAMES_KEY)),
+        BdFile::new("AACS/SUB/x.dat", 1, None),
+    ];
+    let (img, layout) = crate::test_util::mirrored_aacs_image(&files, b"UK-RO");
+    let mut d = aacs_disc();
+    d.capacity_sectors = (img.image.len() / SECTOR_BYTES) as u32;
+    let (s, n) = img.files[0];
+    let set = crate::keys::KeyRing::keyed_for_test(&d, NAMES_KEY, &[(s, s + n)]);
+    let mut src = Deny {
+        inner: img.source(),
+        deny: layout.mirror_of(layout.root_dir),
+        also: None,
+    };
+    let opts = ExtractOptions {
+        keys: Some(&set),
+        force: true,
+    };
+    d.extract_tree(&mut src, out, &opts, &crate::ctx::Ctx::default())
+        .unwrap()
+}
+
+#[test]
+fn a_subfolder_holding_another_file_keeps_the_stale_folder() {
+    let out = TmpDir::new("names-sub-foreign");
+    names_extract_with_subfolder(out.path());
+    let stale = out.path().join("SCAA/SUB/x.dat");
+    std::fs::write(&stale, b"someone else's").unwrap();
+    let res = names_extract_with_subfolder(out.path());
+    assert_eq!(std::fs::read(&stale).unwrap(), b"someone else's");
+    assert_eq!(res.names, kept(crate::whole_disc::NamesKept::Collision));
+}
+
+#[test]
+fn an_earlier_copy_with_a_subfolder_is_replaced() {
+    let out = TmpDir::new("names-sub-same");
+    names_extract_with_subfolder(out.path());
+    let res = names_extract_with_subfolder(out.path());
+    assert!(!out.path().join("AACS").exists());
+    assert_eq!(res.names, renamed());
+}
+
+#[test]
+fn a_raw_copy_never_renames() {
+    let files = [crate::test_util::BdFile::new(
+        "BDMV/STREAM/00001.m2ts",
+        3,
+        Some(NAMES_KEY),
+    )];
+    let (img, _) = crate::test_util::mirrored_aacs_image(&files, b"UK-RO");
+    let out = TmpDir::new("names-raw");
+    let mut reader = crate::whole_disc::raw_whole_disc_reader(img.source());
+    let mut sink = TreeSink::create(out.path(), false).unwrap();
+    let res = aacs_disc()
+        .extract_into(&mut reader, &mut sink, &crate::ctx::Ctx::default())
+        .unwrap();
+    assert!(res.names.is_none());
+    assert!(out.path().join("AACS/Unit_Key_RO.inf").exists());
+    assert!(!out.path().join("SCAA").exists());
 }

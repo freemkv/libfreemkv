@@ -166,3 +166,27 @@ fn the_report_of_a_reset_is_not_the_answer_to_a_repeat() {
         assert_eq!(src.reads, [BAD; 3]);
     }
 }
+
+// The drive hangs on a sector, and the read that would judge it finds the reading over.
+#[test]
+fn a_stop_during_the_known_good_probe_ends_the_reading() {
+    struct GoneAtTheProbe(fn() -> Error);
+    impl SectorSource for GoneAtTheProbe {
+        fn read_sectors(&mut self, lba: u32, _: u16, _: &mut [u8], _: bool) -> Result<usize> {
+            Err(if lba == KNOWN_GOOD_LBA {
+                (self.0)()
+            } else {
+                timed_out()
+            })
+        }
+    }
+    let stops: [fn() -> Error; 2] = [|| Error::Halted, || Error::SourceTerminated];
+    for stop in stops {
+        let mut src = GoneAtTheProbe(stop);
+        let mut reads = ScanReads::new(&mut src);
+        let r = read(&mut reads, BAD, 1);
+        assert!(matches!(&r, Err(e) if e.code() == stop().code()), "{r:?}");
+        let r = reads.verdict(Ok(()));
+        assert!(matches!(&r, Err(e) if e.code() == stop().code()), "{r:?}");
+    }
+}

@@ -304,3 +304,10 @@ fn the_default_audio_skips_a_descriptive_first_track() {
     t.streams = vec![audio("eng", false, LabelPurpose::Commentary, "")];
     assert!(TitleProfile::from_title(&t, 0, true).audio[0].default);
 }
+
+#[test]
+fn an_fmts_disc_profiles_as_uhd_fmts() {
+    let mut disc = test_disc();
+    disc.format = DiscFormat::Fmts;
+    assert_eq!(disc.profile().format, "uhd_fmts");
+}
