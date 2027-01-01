@@ -510,8 +510,9 @@ impl FlushForwarder<'_> {
     }
 }
 
-// `BytesWritten` for the frame pump: at most one per `FLUSH_PROGRESS_EVERY`, the first
-// at once, and a last one for a suppressed increase when the pump ends.
+// `BytesWritten` for the frame pump: at most one per `FLUSH_PROGRESS_EVERY`, the first at
+// once, and a last one when the pump ends and again when the consumer is done, if the
+// count moved.
 struct WriteProgress<'a> {
     ctx: &'a Ctx,
     bytes: &'a AtomicU64,
@@ -650,14 +651,18 @@ fn drive_mux_with(
             &mut out_title.streams,
             halt,
         )
-        .unwrap_or_else(|e| {
+        .or_else(|e| {
+            let typed = e.get_ref().and_then(|i| i.downcast_ref::<Error>());
+            if typed.is_some_and(crate::whole_disc::fatal) {
+                return Err(e);
+            }
             tracing::warn!(
                 target: "mux",
                 error = %e,
                 "TrueHD labels could not be checked against the stream; the scanned ones stand"
             );
-            true
-        });
+            Ok(true)
+        })?;
         if !done {
             return Ok(MuxOutcome::stopped_before_output(
                 stream.errors(),
