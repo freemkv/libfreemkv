@@ -9,7 +9,9 @@
 use super::coding::{CodingType, PictureInfo};
 use super::decodable::{Decodable, Need};
 use super::startcode::{BitReader, find_start_code};
-use super::{CodecParser, Frame, PesPacket, pts_to_ns};
+use super::{
+    CodecParser, Frame, MAX_REASSERT_BYTES, PesPacket, pts_to_ns, warn_oversized_param_set,
+};
 
 const SC_SEQUENCE_HEADER: u8 = 0x0F;
 const SC_ENTRY_POINT: u8 = 0x0E;
@@ -255,8 +257,13 @@ fn handle_header(
     if changed {
         *cur = Some(unit.to_vec());
     }
-    // Strip the seeding occurrence and any unit that doesn't change the active header.
-    if is_first || !changed {
+    let oversized = unit.len() > MAX_REASSERT_BYTES;
+    if changed && oversized {
+        warn_oversized_param_set("vc1", unit.len());
+    }
+    // Strip the seeding occurrence and any unit that doesn't change the active header. An
+    // oversized first unit is not re-asserted later, so it goes out once here.
+    if !changed || (is_first && !oversized) {
         return None;
     }
     Some(unit.to_vec())
@@ -303,15 +310,26 @@ impl CodecParser for Vc1Parser {
                 SC_SEQUENCE_HEADER => {
                     let end = find_start_code(data, pos + 4).unwrap_or(data.len());
                     let sh = &data[pos..end];
-                    // Try to parse resolution from advanced profile sequence header
-                    if self.seq_header.is_none()
-                        && let Some((w, h)) = parse_vc1_resolution(sh) {
-                            self.width = w;
-                            self.height = h;
-                        }
-                    if let Some(v) = handle_header(&mut self.seq_header, &mut self.cur_seq_header, sh)
+                    // Try to parse resolution from advanced profile sequence header. A first
+                    // header without one gives way to the first that has it.
+                    let res = parse_vc1_resolution(sh);
+                    let first_bad = self
+                        .seq_header
+                        .as_deref()
+                        .is_some_and(|f| parse_vc1_resolution(f).is_none());
+                    if (self.seq_header.is_none() || first_bad)
+                        && let Some((w, h)) = res
+                    {
+                        self.width = w;
+                        self.height = h;
+                    }
+                    if let Some(v) =
+                        handle_header(&mut self.seq_header, &mut self.cur_seq_header, sh)
                     {
                         redefined_seq = Some(v);
+                    }
+                    if first_bad && res.is_some() {
+                        self.seq_header = Some(sh.to_vec());
                     }
                     has_seq_header = true;
                 }
@@ -352,7 +370,8 @@ impl CodecParser for Vc1Parser {
             match redefined_seq {
                 Some(body) => prefix.extend_from_slice(&body),
                 None => {
-                    if let Some(active) = self.cur_seq_header.as_deref() {
+                    let active = self.cur_seq_header.as_deref();
+                    if let Some(active) = active.filter(|s| s.len() <= MAX_REASSERT_BYTES) {
                         prefix.extend_from_slice(active);
                     }
                 }
@@ -361,7 +380,8 @@ impl CodecParser for Vc1Parser {
             match redefined_ep {
                 Some(body) => prefix.extend_from_slice(&body),
                 None => {
-                    if let Some(active) = self.cur_entry_point.as_deref() {
+                    let active = self.cur_entry_point.as_deref();
+                    if let Some(active) = active.filter(|s| s.len() <= MAX_REASSERT_BYTES) {
                         prefix.extend_from_slice(active);
                     }
                 }

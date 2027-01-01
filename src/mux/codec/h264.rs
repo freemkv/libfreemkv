@@ -8,7 +8,9 @@
 use super::coding::{CodingType, PictureInfo};
 use super::decodable::{Decodable, Need};
 use super::startcode::{BitReader, find_start_code, skip_start_code};
-use super::{CodecParser, Frame, PesPacket, pts_to_ns};
+use super::{
+    CodecParser, Frame, MAX_REASSERT_BYTES, PesPacket, pts_to_ns, warn_oversized_param_set,
+};
 
 /// H.264 NAL unit types we care about.
 const NAL_SLICE_NON_IDR: u8 = 1;
@@ -187,6 +189,15 @@ fn push_length_prefixed(out: &mut Vec<u8>, nal: &[u8]) {
     out.extend_from_slice(nal);
 }
 
+// Whether a parameter set can seed the avcC.
+fn sps_usable(n: &[u8]) -> bool {
+    (4..=0xFFFF).contains(&n.len()) && parse_sps_dts_info(n).is_some()
+}
+
+fn pps_usable(n: &[u8]) -> bool {
+    (2..=0xFFFF).contains(&n.len())
+}
+
 // Handle an SPS/PPS NAL: strip/emit decision is against the ACTIVE set `cur`, not codecPrivate
 // `first`, so a switch back to the first-seen body is still told to the decoder. Returns true
 // when emitted in-band.
@@ -195,16 +206,26 @@ fn handle_param_set(
     cur: &mut Option<Vec<u8>>,
     nal: &[u8],
     frame_data: &mut Vec<u8>,
+    usable: fn(&[u8]) -> bool,
 ) -> bool {
     let is_first = first.is_none();
-    if is_first {
-        first.replace(nal.to_vec()); // seeds codecPrivate; stripped here
-    }
     let changed = cur.as_deref() != Some(nal);
+    // A first set that cannot be used gives way to the first one that can.
+    let replace = changed && first.as_deref().is_some_and(|f| !usable(f)) && usable(nal);
+    if is_first || replace {
+        *first = Some(nal.to_vec()); // seeds codecPrivate
+    }
     if changed {
         *cur = Some(nal.to_vec());
     }
-    if is_first || !changed {
+    let oversized = nal.len() > MAX_REASSERT_BYTES;
+    if changed && oversized {
+        warn_oversized_param_set("h264", nal.len());
+    }
+    // Strip the seeding occurrence (the decoder gets it from codecPrivate) and any NAL that
+    // does not change the active set. An oversized first set is not re-asserted later, so it
+    // goes out once here.
+    if !changed || (is_first && !oversized) {
         return false;
     }
     push_length_prefixed(frame_data, nal);
@@ -218,7 +239,7 @@ fn reassert_active(prefix: &mut Vec<u8>, cur: &Option<Vec<u8>>, emitted: bool) {
     if emitted {
         return;
     }
-    let Some(active) = cur.as_deref() else {
+    let Some(active) = cur.as_deref().filter(|s| s.len() <= MAX_REASSERT_BYTES) else {
         return;
     };
     push_length_prefixed(prefix, active);
@@ -241,7 +262,7 @@ impl CodecParser for H264Parser {
         // Annex B (start-code prefixed) NALUs to length-prefixed NALUs (MKV with
         // AVCDecoderConfigurationRecord expects a 4-byte length prefix per NAL).
         let mut keyframe = false;
-        // Picture coding type, MEASURED from the first coded slice's header.
+        // Picture coding type, MEASURED from the first picture's slice headers.
         let mut coding_type: Option<CodingType> = None;
         // Open-GOP promotion needs every slice of the FIRST picture intra. A later slice with
         // first_mb_in_slice == 0 starts the next picture (the P second field of a 1080i
@@ -271,10 +292,22 @@ impl CodecParser for H264Parser {
                 // in-band on any change. In MVC passthrough these fall through to
                 // the default arm so subset SPS/PPS stay in-band (self-contained AU).
                 NAL_SPS if !mvc => {
-                    handle_param_set(&mut self.sps, &mut self.cur_sps, nal, &mut inband_sps);
+                    handle_param_set(
+                        &mut self.sps,
+                        &mut self.cur_sps,
+                        nal,
+                        &mut inband_sps,
+                        sps_usable,
+                    );
                 }
                 NAL_PPS if !mvc => {
-                    handle_param_set(&mut self.pps, &mut self.cur_pps, nal, &mut inband_pps);
+                    handle_param_set(
+                        &mut self.pps,
+                        &mut self.cur_pps,
+                        nal,
+                        &mut inband_pps,
+                        pps_usable,
+                    );
                 }
                 // Access unit delimiters: drop. Matroska H.264 frame data omits
                 // AUDs (the container delimits access units), so keeping them
@@ -285,12 +318,12 @@ impl CodecParser for H264Parser {
                         keyframe = true;
                     }
                     // Slice header (§7.3.3: first_mb_in_slice, slice_type, both ue(v)), read
-                    // after unescaping EBSP (§7.3.1). The first slice sets `coding_type`; each
-                    // slice of the first picture feeds `all_vcl_intra`.
+                    // after unescaping EBSP (§7.3.1). Each slice of the first picture feeds
+                    // `coding_type` and `all_vcl_intra`.
                     let is_slice = nal_type == NAL_SLICE_NON_IDR || nal_type == NAL_SLICE_IDR;
-                    // Once the first picture is over (or already non-intra with its coding
-                    // type known), no later slice can change the outcome: skip the parse.
-                    let settled = first_pic_done || (coding_type.is_some() && !all_vcl_intra);
+                    // Once the first picture is over, or known to be a B, no later slice changes
+                    // the outcome.
+                    let settled = first_pic_done || coding_type == Some(CodingType::B);
                     if is_slice && !settled {
                         let header = unescape_ebsp_prefix(&nal[1..]);
                         let mut br = BitReader::new(&header);
@@ -298,9 +331,16 @@ impl CodecParser for H264Parser {
                             (Some(0), _) if saw_vcl => first_pic_done = true,
                             (Some(_first_mb), Some(slice_type)) => {
                                 let ct = h264_slice_coding_type(slice_type);
-                                if coding_type.is_none() {
-                                    coding_type = ct;
-                                }
+                                // The picture is a B if any slice is, else a P if any slice is.
+                                coding_type = match (coding_type, ct) {
+                                    (Some(CodingType::B), _) | (_, Some(CodingType::B)) => {
+                                        Some(CodingType::B)
+                                    }
+                                    (Some(CodingType::P), _) | (_, Some(CodingType::P)) => {
+                                        Some(CodingType::P)
+                                    }
+                                    (a, b) => a.or(b),
+                                };
                                 if ct != Some(CodingType::I) {
                                     all_vcl_intra = false;
                                 }
@@ -342,7 +382,7 @@ impl CodecParser for H264Parser {
         // revert it. A type this AU redefined goes in-band instead, in its place.
         {
             let reassert = keyframe && !mvc;
-            let mut prefix = Vec::with_capacity(PARAM_REASSERT_HEADROOM);
+            let mut prefix = Vec::new();
             for (inband, cur) in [(&inband_sps, &self.cur_sps), (&inband_pps, &self.cur_pps)] {
                 if !inband.is_empty() {
                     prefix.extend_from_slice(inband);
@@ -432,10 +472,7 @@ impl CodecParser for H264Parser {
         // profiles get 4 trailing extension bytes (chroma_format_idc, luma/chroma
         // bit depths). Do NOT append for Baseline/Main/Extended: strict parsers reject them.
         let profile_idc = sps[1];
-        const HIGH_PROFILES: [u8; 14] = [
-            100, 110, 122, 144, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135,
-        ];
-        if HIGH_PROFILES.contains(&profile_idc)
+        if SPS_CHROMA_PROFILES.contains(&u32::from(profile_idc))
             && let Some((chroma_fmt, depth_luma, depth_chroma)) = parse_sps_high_profile_ext(sps)
         {
             // byte 0: 111111xx — reserved(6) + chroma_format_idc(2)

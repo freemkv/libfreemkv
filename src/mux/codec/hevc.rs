@@ -7,7 +7,9 @@
 use super::coding::{CodingType, PictureInfo};
 use super::decodable::{Decodable, Need};
 use super::startcode::{BitReader, find_start_code, skip_start_code};
-use super::{CodecParser, Frame, PesPacket, pts_to_ns};
+use super::{
+    CodecParser, Frame, MAX_REASSERT_BYTES, PesPacket, pts_to_ns, warn_oversized_param_set,
+};
 
 // HEVC NAL unit types
 const NAL_VPS: u8 = 32;
@@ -333,6 +335,15 @@ impl HevcParser {
     }
 }
 
+// Whether a parameter set can seed the hvcC.
+fn sps_usable(n: &[u8]) -> bool {
+    n.len() <= 0xFFFF && parse_sps_chroma(n).is_some()
+}
+
+fn set_usable(n: &[u8]) -> bool {
+    (3..=0xFFFF).contains(&n.len())
+}
+
 // Handles a VPS/SPS/PPS NAL: strip it (decoder already has it) or emit it in-band, tracking the
 // active body. Decision MUST be against `cur`, not the codecPrivate copy `first`
 fn handle_param_set(
@@ -340,18 +351,26 @@ fn handle_param_set(
     cur: &mut Option<Vec<u8>>,
     nal: &[u8],
     frame_data: &mut Vec<u8>,
+    usable: fn(&[u8]) -> bool,
 ) -> bool {
     let is_first = first.is_none();
-    if is_first {
-        first.replace(nal.to_vec()); // seeds codecPrivate; stripped here
-    }
     let changed = cur.as_deref() != Some(nal);
+    // A first set that cannot be used gives way to the first one that can.
+    let replace = changed && first.as_deref().is_some_and(|f| !usable(f)) && usable(nal);
+    if is_first || replace {
+        *first = Some(nal.to_vec()); // seeds codecPrivate
+    }
     if changed {
         *cur = Some(nal.to_vec());
     }
-    // Strip the seeding occurrence (decoder gets it from hvcC) and any NAL that
-    // doesn't change the active set. Emit only a genuine change.
-    if is_first || !changed {
+    let oversized = nal.len() > MAX_REASSERT_BYTES;
+    if changed && oversized {
+        warn_oversized_param_set("hevc", nal.len());
+    }
+    // Strip the seeding occurrence (the decoder gets it from codecPrivate) and any NAL that
+    // does not change the active set. An oversized first set is not re-asserted later, so it
+    // goes out once here.
+    if !changed || (is_first && !oversized) {
         return false;
     }
     // A NAL longer than u32::MAX can't be length-prefixed in the 4-byte field;
@@ -371,7 +390,7 @@ fn reassert_active(prefix: &mut Vec<u8>, cur: &Option<Vec<u8>>, emitted: bool) {
     if emitted {
         return;
     }
-    let Some(active) = cur.as_deref() else {
+    let Some(active) = cur.as_deref().filter(|s| s.len() <= MAX_REASSERT_BYTES) else {
         return;
     };
     push_length_prefixed(prefix, active);
@@ -501,6 +520,7 @@ impl CodecParser for HevcParser {
                                 &mut self.cur_vps,
                                 &data[nal_start..end],
                                 &mut inband_vps,
+                                set_usable,
                             );
                         }
                         NAL_SPS => {
@@ -509,6 +529,7 @@ impl CodecParser for HevcParser {
                                 &mut self.cur_sps,
                                 &data[nal_start..end],
                                 &mut inband_sps,
+                                sps_usable,
                             );
                         }
                         NAL_PPS => {
@@ -527,6 +548,7 @@ impl CodecParser for HevcParser {
                                 &mut self.cur_pps,
                                 &data[nal_start..end],
                                 &mut inband_pps,
+                                set_usable,
                             );
                         }
                         // Drop Access Unit Delimiters: Matroska HEVC frame data
@@ -585,7 +607,7 @@ impl CodecParser for HevcParser {
         // set was redefined mid-title and the source stopped repeating it, the
         // reversion desyncs CABAC. Re-assert at every keyframe; a redefined type goes instead.
         {
-            let mut prefix = Vec::with_capacity(PARAM_REASSERT_HEADROOM);
+            let mut prefix = Vec::new();
             for (inband, cur) in [
                 (&inband_vps, &self.cur_vps),
                 (&inband_sps, &self.cur_sps),

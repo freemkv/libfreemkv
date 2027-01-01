@@ -92,6 +92,15 @@ pub struct Frame {
     pub source: Option<crate::pes::SourcePos>,
 }
 
+/// Largest parameter set repeated in front of every keyframe. Real ones are under 1 KiB;
+/// repeating a multi-MiB one would multiply a hostile stream thousands of times.
+pub(crate) const MAX_REASSERT_BYTES: usize = 4 * 1024;
+
+/// Warn that a parameter set is too large to repeat at keyframes.
+pub(crate) fn warn_oversized_param_set(codec: &'static str, bytes: usize) {
+    tracing::warn!(target: "mux", codec, bytes, "oversized parameter set: written once, not repeated at keyframes");
+}
+
 /// Convert 90kHz PTS to nanoseconds (round to nearest).
 pub fn pts_to_ns(pts: i64) -> i64 {
     // pts * 1_000_000_000 / 90_000 = pts * 100_000 / 9
