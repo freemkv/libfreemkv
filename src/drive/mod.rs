@@ -1954,9 +1954,17 @@ impl Drive {
     pub fn set_speed(&mut self, speed_kbs: u16) {
         // SET STREAMING first: DVD and BD drives honour it where they ignore SET CD SPEED.
         let (cdb, mut desc) = crate::scsi::build_set_streaming(speed_kbs);
-        if let Err(e) =
-            self.scsi_execute(&cdb, crate::scsi::DataDirection::ToDevice, &mut desc, 5_000)
-        {
+        let dir = crate::scsi::DataDirection::ToDevice;
+        let mut sent = self.scsi_execute(&cdb, dir, &mut desc, 5_000);
+        // A changed disc answered in place of the command: send it again. Not after a power-on
+        // report: `init` starts over on that one.
+        if sent.as_ref().is_err_and(crate::scsi::reports_medium_change) {
+            if let Err(e) = &sent {
+                self.keep_change(e);
+            }
+            sent = self.scsi_execute(&cdb, dir, &mut desc, 5_000);
+        }
+        if let Err(e) = sent {
             if matches!(e, Error::Halted) {
                 return;
             }
