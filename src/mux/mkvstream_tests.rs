@@ -97,11 +97,11 @@ fn mvc_merge_pairs_base_and_dependent_by_pts() {
     );
     assert!(m.captured_params.is_some(), "mvcC params captured");
 
-    // Audio passes straight through (remapped, no additional).
-    let e = m.ingest(mvc_frame(1, 100, true, vec![0xAA]));
-    assert_eq!(e.len(), 1);
-    assert_eq!(e[0].0.track, 1);
-    assert!(e[0].1.is_none());
+    assert_eq!(
+        m.passthrough_track(1),
+        Some(Some(1)),
+        "audio bypasses the merge"
+    );
 
     // Dependent-before-base (reordered) also pairs.
     let dep2 = lp(&[&DEP_SLICE]);

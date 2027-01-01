@@ -76,7 +76,8 @@ pub fn probe_mkv(mut r: impl Read) -> io::Result<MkvProbe> {
 /// [`probe_mkv`] plus `last_cue_secs`: follows the SeekHead to the Cues element
 /// (seeking over clusters, never reading one). `last_cue_secs` stays `None`
 /// when the file has no Cues.
-pub fn probe_mkv_with_cues(mut r: impl Read + io::Seek) -> io::Result<MkvProbe> {
+pub fn probe_mkv_with_cues(r: impl Read + io::Seek) -> io::Result<MkvProbe> {
+    let mut r = io::BufReader::new(r);
     r.seek(io::SeekFrom::Start(0))?;
     let mut probe = parse_mkv_header(&mut r, false)?.probe;
     r.seek(io::SeekFrom::Start(0))?;
@@ -137,13 +138,12 @@ fn last_cue_ticks(r: &mut (impl Read + io::Seek)) -> io::Result<Option<u64>> {
                 cues_pos = seekhead_target(r, size, ebml::CUES)?;
             }
             ebml::CLUSTER => break,
-            _ => {
-                r.seek(io::SeekFrom::Current(i64::try_from(size).map_err(
-                    |_| io::Error::from(crate::error::Error::MkvSourceInvalid),
-                )?))?;
-            }
+            _ => {}
         }
         pos = pos.saturating_add(hlen as u64).saturating_add(size);
+        if i64::try_from(pos).is_err() {
+            return Err(crate::error::Error::MkvSourceInvalid.into());
+        }
         r.seek(io::SeekFrom::Start(pos))?;
     }
     let Some(rel) = cues_pos else {
@@ -554,15 +554,12 @@ impl MvcMerge {
                     self.orphan_deps += 1;
                 }
             }
-        } else if frame.track == self.base_stream_idx {
+        } else {
+            // The base view: `write_frame` sends every other track through `passthrough_track`.
             let additional = self.dep_by_pts.remove(&frame.pts);
             frame.track = self.base_track_idx;
             self.pending_base
                 .push_back(PendingBase { frame, additional });
-        } else if let Some(Some(t)) = self.stream_to_track.get(frame.track) {
-            // Audio / subtitle / other video: remap the track index and forward.
-            frame.track = *t;
-            out.push((frame, None));
         }
         self.drain_ready(&mut out);
         out
