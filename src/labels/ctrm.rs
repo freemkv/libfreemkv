@@ -80,11 +80,11 @@ fn merge(ls: Vec<StreamLabel>, mb: Vec<StreamLabel>) -> Vec<StreamLabel> {
         let Some(m) = mb_first.get(&(label.stream_type, label.stream_number)) else {
             continue;
         };
-        if label.name.is_empty() {
-            label.name = m.name.clone();
-        }
         if !super::languages_compatible(&label.language, &m.language) {
             continue;
+        }
+        if label.name.is_empty() {
+            label.name = m.name.clone();
         }
         // language_streams.txt states forced and commentary itself; it has no SDH and no score.
         if m.qualifier == LabelQualifier::Sdh && label.qualifier == LabelQualifier::None {
@@ -269,6 +269,41 @@ fn parse_menu_base(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<Vec<Str
     Some(labels)
 }
 
+// `text` with its `\uXXXX` escapes decoded, as in a Java `.properties` value. Anything that is
+// not a whole escape, or follows another backslash, is kept as written.
+fn decode_unicode_escapes(text: &str) -> String {
+    let unit = |s: &str| {
+        let hex = s.strip_prefix("\\u")?.get(..4)?;
+        let digits = hex.bytes().all(|b| b.is_ascii_hexdigit());
+        digits.then(|| u16::from_str_radix(hex, 16).ok()).flatten()
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("\\u") {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let decoded = unit(rest)
+            .filter(|_| !out.ends_with('\\'))
+            .and_then(|first| {
+                // A character past U+FFFF is written as two escapes.
+                let units = std::iter::once(first).chain(unit(&rest[6..]));
+                char::decode_utf16(units).next()?.ok()
+            });
+        match decoded {
+            Some(c) => {
+                out.push(c);
+                rest = &rest[6 * c.len_utf16()..];
+            }
+            None => {
+                out.push_str("\\u");
+                rest = &rest[2..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 // Parses menu_base.prop body into labels. Split from parse_menu_base
 // (I/O + text decode only) so tests exercise real parsing logic.
 // Returns labels sorted by (type, number).
@@ -279,7 +314,7 @@ fn parse_menu_base_text(text: &str) -> Vec<StreamLabel> {
 
     for line in text.lines() {
         let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() || line.starts_with(['#', '!']) {
             continue;
         }
         let eq_pos = match line.find('=') {
@@ -347,7 +382,7 @@ fn parse_menu_base_text(text: &str) -> Vec<StreamLabel> {
             _ => continue,
         };
 
-        let name = props.get("name").cloned().unwrap_or_default();
+        let name = decode_unicode_escapes(props.get("name").map_or("", String::as_str));
 
         // Ask vocab first (word-boundary matched, avoiding the "Commenter"
         // false positive of the old `name.contains("comment")`), then fall
@@ -378,7 +413,7 @@ fn parse_menu_base_text(text: &str) -> Vec<StreamLabel> {
             stream_number: stream_num,
             stream_type,
             language,
-            name,
+            name: super::label_text(&name),
             purpose,
             qualifier,
             codec_hint: String::new(),
