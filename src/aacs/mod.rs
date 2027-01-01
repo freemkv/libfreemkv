@@ -53,8 +53,8 @@ pub enum AacsRole {
 }
 
 // The HD DVD AACS directory in a parsed UDF tree, if present: any root directory holding
-// MKBROM.AACS, whatever its name (`ANY!`, `AAC!`, plain `AACS` on "300"). A `*_BAK` mirror
-// is used only when no primary copy exists.
+// MKBROM.AACS, whatever its name (`ANY!`, `AAC!`, plain `AACS` on "300"). A `*_BAK` mirror is the
+// directory only when no primary exists; `role_paths` lists its copies after the primary's.
 pub(crate) fn find_hddvd_aacs_dir(udf: &crate::udf::UdfFs) -> Option<&crate::udf::DirEntry> {
     let mut dirs = udf.root.entries.iter().filter(|e| {
         e.is_dir
@@ -70,9 +70,9 @@ pub(crate) fn find_hddvd_aacs_dir(udf: &crate::udf::UdfFs) -> Option<&crate::udf
     dirs.find(|e| !is_bak(e)).or(Some(first))
 }
 
-// Ordered candidate paths for an AACS key role: the fixed BD/UHD `/AACS/…` paths, then the HD DVD
-// files (`find_hddvd_aacs_dir`). UnitKey takes each VTKF*.AACS of at most `MAX_TITLE_KEY_FILE`
-// bytes, once per name: the one of the playlist in use, then the rest by name.
+// An AACS key role's candidate paths, in order: the fixed BD/UHD `/AACS/…`, then the HD DVD files,
+// each before its `*_BAK` copy. UnitKey takes each VTKF*.AACS up to `MAX_TITLE_KEY_FILE` bytes,
+// once per name: the file of the playlist in use, then the rest by name.
 pub(crate) fn role_paths(udf: &crate::udf::UdfFs, role: AacsRole) -> Vec<String> {
     let mut v: Vec<String> = match role {
         AacsRole::UnitKey => vec![
@@ -94,9 +94,22 @@ pub(crate) fn role_paths(udf: &crate::udf::UdfFs, role: AacsRole) -> Vec<String>
 
     if let Some(dir) = find_hddvd_aacs_dir(udf) {
         let d = &dir.name;
+        // Its `*_BAK` mirror: each copy is tried after the file it copies.
+        let bak = format!("{d}_BAK");
+        let mirror = udf
+            .root
+            .entries
+            .iter()
+            .find(|e| e.is_dir && e.name.eq_ignore_ascii_case(&bak));
         match role {
-            AacsRole::Mkb => v.push(format!("/{d}/MKBROM.AACS")),
-            AacsRole::ContentCert => v.push(format!("/{d}/CONTENT_CERT.AACS")),
+            AacsRole::Mkb => {
+                v.push(format!("/{d}/MKBROM.AACS"));
+                v.extend(mirror.map(|m| format!("/{}/MKBROM.AACS", m.name)));
+            }
+            AacsRole::ContentCert => {
+                v.push(format!("/{d}/CONTENT_CERT.AACS"));
+                v.extend(mirror.map(|m| format!("/{}/CONTENT_CERT.AACS", m.name)));
+            }
             AacsRole::UnitKey => {
                 // Glob VTKF*.AACS (Freedom ships VTKF090 + VTKF100). Callers use the first that
                 // reads, so the order decides the title keys and the disc hash. A path opens the
@@ -126,7 +139,20 @@ pub(crate) fn role_paths(udf: &crate::udf::UdfFs, role: AacsRole) -> Vec<String>
                 if let Some(number) = playlist {
                     names.sort_by_key(|n| name_number(n, "VTKF", ".AACS") != Some(number));
                 }
-                v.extend(names.into_iter().map(|n| format!("/{d}/{n}")));
+                // As a path opens it: the first file of a name, in any case.
+                let mut copies = std::collections::HashMap::new();
+                for e in mirror.iter().flat_map(|m| &m.entries).filter(|e| !e.is_dir) {
+                    copies.entry(e.name.to_ascii_uppercase()).or_insert(e.size);
+                }
+                for n in names {
+                    v.push(format!("/{d}/{n}"));
+                    let copy = copies.get(&n.to_ascii_uppercase());
+                    if let Some(m) =
+                        mirror.filter(|_| copy.is_some_and(|&s| s <= MAX_TITLE_KEY_FILE))
+                    {
+                        v.push(format!("/{}/{n}", m.name));
+                    }
+                }
             }
         }
     }
