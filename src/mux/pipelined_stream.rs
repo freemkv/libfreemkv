@@ -95,8 +95,8 @@ pub struct PipelinedPesStream {
     video_pid: u16,
     // The tracks came from a scan of the head, so one appearing later is left out.
     head_scanned: bool,
-    /// Packets of a video `stream_id` other than `video_stream_id`, dropped.
-    other_video_packets: u64,
+    /// A second video stream was reported as left out.
+    other_video_warned: bool,
     /// `mpg://` input with no video it can carry, and whether video packets then arrived.
     no_video: bool,
     video_left_out: bool,
@@ -232,7 +232,7 @@ impl PipelinedPesStream {
             video_moves: 0,
             video_pid,
             head_scanned: false,
-            other_video_packets: 0,
+            other_video_warned: false,
             no_video: false,
             video_left_out: false,
         }
@@ -386,10 +386,10 @@ impl PipelinedPesStream {
             self.other_video_run = [0; 16];
             return true;
         }
-        if self.other_video_packets == 0 {
+        if !self.other_video_warned {
+            self.other_video_warned = true;
             tracing::warn!(target: "mux", stream_id, "ps: a second video stream is left out");
         }
-        self.other_video_packets += 1;
         false
     }
 
