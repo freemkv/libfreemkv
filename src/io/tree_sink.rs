@@ -345,13 +345,17 @@ fn bound_component(name: &str, unit: fn(char) -> usize) -> String {
     format!("{}{ext}", stem.trim_end_matches([' ', '.']))
 }
 
-// Cut `name` if the volume refuses it. Two names cut to one spelling are caught by the
+// Cut `name` if the volume refuses it: by the host's own unit, then by bytes for a volume
+// that counts those (an NFS or SMB folder). Two names cut to one spelling are caught by the
 // collision check.
 fn fit_component(name: String, unit: fn(char) -> usize, refused: impl Fn(&str) -> bool) -> String {
     if name.len() <= MAX_COMPONENT || !refused(&name) {
         return name;
     }
-    let cut = bound_component(&name, unit);
+    let mut cut = bound_component(&name, unit);
+    if refused(&cut) {
+        cut = bound_component(&name, char::len_utf8);
+    }
     if cut != name {
         tracing::warn!(target: "freemkv::io", from = %name, to = %cut, "disc file name too long for the folder; shortened");
     }
