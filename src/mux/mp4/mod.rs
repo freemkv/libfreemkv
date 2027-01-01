@@ -301,11 +301,18 @@ impl<W: Write + Seek> Mp4Sink<W> {
                     // is known: a stated aspect, or the bucket's own shape (the same ratio, or
                     // squeezed in width only).
                     let coded = crate::mux::decode_ts::coded_picture_size(v.codec, &cp)
-                        .map(|(w, h)| (w, crate::mux::decode_ts::picture_lines(w, h)))
                         .filter(|&(w, h)| (1..=0xFFFF).contains(&w) && (1..=0xFFFF).contains(&h));
+                    let lines = |(w, h)| (w, crate::mux::decode_ts::picture_lines(w, h));
                     let ((w, h), aspect) = match (coded, v.display_aspect) {
-                        (Some(size), Some(a)) => (size, Some(a)),
-                        (Some((cw, ch)), None) => {
+                        // Square pixels over every coded line: none of them is padding.
+                        (Some((cw, ch)), Some(a))
+                            if u64::from(a.0) * u64::from(ch) == u64::from(a.1) * u64::from(cw) =>
+                        {
+                            ((cw, ch), Some(a))
+                        }
+                        (Some(size), Some(a)) => (lines(size), Some(a)),
+                        (Some(size), None) => {
+                            let (cw, ch) = lines(size);
                             // 1088 is 1080 lines in whole macroblocks.
                             let ch = if ch == 1088 && h == 1080 { h } else { ch };
                             let same_shape =
