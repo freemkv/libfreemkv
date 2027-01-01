@@ -1138,6 +1138,10 @@ impl Drive {
                 continue;
             }
             tracing::warn!(target: "freemkv::drive", phase = "current_profile", error = %e, "the drive does not tell the disc type; going on as for a disc that is no DVD");
+            // #75: silence again before the commands that follow.
+            if e.is_scsi_transport_failure() {
+                self.pause(WAIT_READY_DEAD_BUS_BUDGET)?;
+            }
             return Ok(None);
         }
     }
@@ -1829,8 +1833,17 @@ impl Drive {
     /// Raise the read speed to the drive's maximum and return the speed it then reports. A bus
     /// that faults on the way gets its silence (#75) and is asked nothing more: `None`.
     pub(crate) fn raise_speed(&mut self) -> Result<Option<u32>> {
+        let faults_before = self.transport_faults;
         self.set_speed(Self::SPEED_MAX_KBPS);
-        Ok(self.read_speed_kbs())
+        let mut kbs = None;
+        if self.transport_faults == faults_before {
+            kbs = self.read_speed_kbs();
+        }
+        if self.transport_faults != faults_before {
+            tracing::warn!(target: "freemkv::drive", phase = "raise_speed", "transport fault while setting the speed: settling with no commands");
+            self.pause(WAIT_READY_DEAD_BUS_BUDGET)?;
+        }
+        Ok(kbs)
     }
 
     /// Lock the tray so the disc cannot be ejected during a rip. After a Stop it
