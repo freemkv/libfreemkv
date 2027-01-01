@@ -10,8 +10,8 @@
 //! `traf`/`trun`) is out of scope for now.
 
 use crate::disc::{
-    AudioChannels, AudioStream, Codec, ColorSpace, DiscTitle, FrameRate, HdrFormat, MeasuredCicp,
-    Resolution, SampleRate, Stream as DiscStream, VideoStream,
+    AudioChannels, AudioStream, Codec, ColorSpace, DeclaredTrack, DiscTitle, FrameRate, HdrFormat,
+    MeasuredCicp, Resolution, SampleRate, Stream as DiscStream, VideoStream,
 };
 use crate::labels::LabelPurpose;
 use crate::mux::mkvstream::{color_space_from_primaries, hdr_from_transfer};
@@ -667,6 +667,21 @@ impl<R: Read + Seek> Mp4Reader<R> {
             samples.edit_ticks = edit_offset_ticks;
             tracks.push(samples);
 
+            // A coded size the resolution does not stand for is carried to a remux.
+            if let DiscStream::Video(v) = &stream {
+                let lines = if height == 1088 { 1080 } else { height };
+                let coded = (u32::from(width), u32::from(lines));
+                if width != 0 && height != 0 && v.resolution.pixels() != Some(coded) {
+                    title.selection_evidence.declared.push(DeclaredTrack {
+                        pid: v.pid,
+                        default: false,
+                        pixels: Some(coded),
+                        field_order: None,
+                        sample_rate_hz: None,
+                        channels: None,
+                    });
+                }
+            }
             title.streams.push(stream);
             codec_privates.push(config);
             track_idx += 1;

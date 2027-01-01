@@ -574,7 +574,7 @@ impl CodecParser for Vc1Parser {
 
 // Parse width and height from a VC-1 advanced profile sequence header (00 00 01 0F...). Coded
 // dimensions are 12-bit fields.
-fn parse_vc1_resolution(sh: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn parse_vc1_resolution(sh: &[u8]) -> Option<(u32, u32)> {
     // Advanced profile layout (SMPTE 421M, from sh[4]): 16 bits of PROFILE..POSTPROCFLAG, then
     // MAX_CODED_WIDTH(12)+HEIGHT(12) = 40 bits = 5 bytes. Simple/Main carry no resolution.
     let bits = vc1_adv_seq_bits(sh, 5)?;

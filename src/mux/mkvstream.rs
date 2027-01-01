@@ -986,6 +986,11 @@ impl MkvStream {
             if let Some(cp) = title.codec_privates.get(idx).and_then(|c| c.as_ref()) {
                 track.codec_private = Some(cp.clone());
             }
+            if let Stream::Video(v) = s
+                && let Some(cp) = title.codec_privates.get(idx).and_then(|c| c.as_deref())
+            {
+                apply_coded_size(&mut track, title, s, v, cp);
+            }
             if matches!(s, crate::disc::Stream::Audio(a) if a.codec == Codec::Lpcm) {
                 let cp = title.codec_privates.get(idx).and_then(|c| c.as_deref());
                 track.bit_depth = super::codec::lpcm::output_depth(cp);
@@ -1563,6 +1568,31 @@ fn apply_coding_to_track(
     }
 }
 
+// The size and shape the codec data gives, where the source container declares no coded size.
+fn apply_coded_size(
+    track: &mut MkvTrack,
+    title: &DiscTitle,
+    s: &Stream,
+    v: &VideoStream,
+    codec_private: &[u8],
+) {
+    let pid = super::m2ts::stream_pid(s);
+    let declared = &title.selection_evidence.declared;
+    if declared
+        .iter()
+        .find(|d| d.pid == pid)
+        .is_some_and(|d| d.pixels.is_some())
+    {
+        return;
+    }
+    let Some(((w, h), (an, ad))) = super::decode_ts::settled_picture(v, codec_private) else {
+        return;
+    };
+    let dw = (u64::from(h) * u64::from(an) + u64::from(ad) / 2) / u64::from(ad);
+    (track.pixel_width, track.pixel_height) = (w, h);
+    (track.display_width, track.display_height) = (u32::try_from(dw).unwrap_or(w).max(1), h);
+}
+
 // Carry on what the source container declares and the stream's own fields cannot hold: a
 // video track's coded size and field order, an audio track's unusual rate and channel count.
 fn apply_declared(track: &mut MkvTrack, s: &Stream, d: &DeclaredTrack) {
@@ -2098,6 +2128,8 @@ impl crate::pes::PesSink for MkvStream {
     }
 
     fn set_codec_private(&mut self, track: usize, data: &[u8]) -> io::Result<bool> {
+        // The caller's stream index; `track` becomes the muxer's below.
+        let stream = track;
         let map = self
             .mvc
             .as_ref()
@@ -2114,6 +2146,9 @@ impl crate::pes::PesSink for MkvStream {
             Mode::Write(WriteMode::Pending(p)) => match p.tracks.get_mut(track) {
                 Some(t) if t.codec_private.is_none() => {
                     t.codec_private = Some(data.to_vec());
+                    if let Some(s @ Stream::Video(v)) = self.disc_title.streams.get(stream) {
+                        apply_coded_size(t, &self.disc_title, s, v, data);
+                    }
                     Ok(true)
                 }
                 _ => Ok(false),

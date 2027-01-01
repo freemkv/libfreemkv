@@ -194,7 +194,11 @@ impl MapHeader {
                 let nominal = v.resolution.pixels().unwrap_or((0, 0));
                 let (width, height) = (title.codec_privates.get(i))
                     .and_then(|c| c.as_deref())
-                    .and_then(|cp| crate::mux::decode_ts::coded_picture_size(v.codec, cp))
+                    .and_then(|cp| {
+                        use crate::mux::decode_ts::{coded_picture_size, settled_picture};
+                        coded_picture_size(v.codec, cp)
+                            .or_else(|| settled_picture(v, cp).map(|(size, _)| size))
+                    })
                     .unwrap_or(nominal);
                 StreamInfo {
                     codec: fvi_codec_id(v.codec),

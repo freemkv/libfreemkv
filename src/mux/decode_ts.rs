@@ -12,10 +12,11 @@
 //! holds its output meanwhile), and one order guard keeps written DTS strictly increasing.
 //! Every anomaly is counted in [`DtsCounters`].
 
-use crate::disc::Codec;
+use crate::disc::{Codec, VideoStream};
 use crate::mux::codec::h264::{self, SpsDtsInfo};
 use crate::mux::codec::hevc;
 use crate::mux::codec::startcode::{find_start_code, skip_start_code};
+use crate::mux::codec::vc1;
 use std::collections::VecDeque;
 
 /// Largest reorder depth honoured: H.264 MaxDpbFrames is at most 16. A larger parsed
@@ -519,6 +520,41 @@ pub(crate) fn coded_picture_size(codec: Codec, record: &[u8]) -> Option<(u32, u3
         }
         _ => None,
     }
+}
+
+/// The coded size and display shape of a video track where both are known: a stated aspect,
+/// or a coded size that keeps the nominal shape. `None`: the writer keeps its own rule.
+pub(crate) fn settled_picture(v: &VideoStream, private: &[u8]) -> Option<((u32, u32), (u32, u32))> {
+    let nominal = v.resolution.pixels()?;
+    let (w, h) = match v.codec {
+        Codec::Mpeg2 => mpeg2_hd_size(private)?,
+        Codec::Vc1 => vc1::parse_vc1_resolution(vc1::seq_header_in(private)?)?,
+        codec => coded_picture_size(codec, private)?,
+    };
+    // 1088 is 1080 lines in whole macroblocks.
+    let size = (w, if h == 1088 { 1080 } else { h });
+    if !(1..=0xFFFF).contains(&size.0) || !(1..=0xFFFF).contains(&size.1) {
+        return None;
+    }
+    if let Some(stated) = v.display_aspect.filter(|&(n, d)| n > 0 && d > 0) {
+        return Some((size, stated));
+    }
+    let same_shape =
+        u64::from(size.0) * u64::from(nominal.1) == u64::from(nominal.0) * u64::from(size.1);
+    (same_shape || (size == (1440, 1080) && nominal == (1920, 1080))).then_some((size, nominal))
+}
+
+// Size from an MPEG-2 sequence header, for HD only: SD keeps the writer's own rule, and so does
+// a size extension (ISO/IEC 13818-2 6.2.2.3), which no disc uses.
+fn mpeg2_hd_size(private: &[u8]) -> Option<(u32, u32)> {
+    let at = private.windows(4).position(|w| w == [0, 0, 1, 0xB3])?;
+    let b = private.get(at + 4..at + 7)?;
+    let w = u32::from(b[0]) << 4 | u32::from(b[1] >> 4);
+    let h = u32::from(b[1] & 0x0F) << 8 | u32::from(b[2]);
+    let extended = private.windows(7).any(|x| {
+        x[..4] == [0, 0, 1, 0xB5] && x[4] >> 4 == 1 && (x[5] & 0x01 != 0 || x[6] & 0xE0 != 0)
+    });
+    (!extended && (w > 720 || h > 576)).then_some((w, h))
 }
 
 /// One pushed IR frame awaiting `pop`.
