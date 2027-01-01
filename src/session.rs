@@ -546,9 +546,8 @@ pub fn scan_iso(path: &Path, opts: ScanOptions) -> Result<(Disc, Box<dyn SectorS
     crate::mux::source::probe_image(path, false, &opts)
 }
 
-// Sampled 6144-byte aligned units when judging whether a folder with `AACS/`
-// actually holds encrypted content — enough to survive a clear leader clip,
-// few enough to stay a handful of reads.
+// 6144-byte aligned units sampled at the title's head, where unit alignment is certain. A clear
+// head is not the verdict: [`probe_title_body`] then samples the rest.
 const AACS_PROBE_UNITS: usize = 8;
 
 /// [`Disc`] together with a [`SectorSource`] over a synthesized image of an
@@ -558,15 +557,16 @@ const AACS_PROBE_UNITS: usize = 8;
 /// (an `AACS/` directory) can be wrong for an already-decrypted folder, so
 /// content is sampled and judged by `aacs_unit_needs_decrypt`:
 ///
-/// * none need decryption → `encrypted` is forced false, reason logged.
+/// * none sampled across the main title needs decryption → `encrypted` is forced false,
+///   reason logged.
 /// * any unit does → the folder keeps its AACS verdict and is keyed like an image.
 pub fn scan_dir(path: &Path, opts: ScanOptions) -> Result<(Disc, Box<dyn SectorSource>)> {
     crate::mux::source::probe_image(path, true, &opts)
 }
 
 // Re-judge a FOLDER's encryption verdict from its CONTENT (tree shape alone can be wrong for an
-// already-decrypted folder that kept `AACS/`). Shared by scan_dir and the dir:// path in
-// mux::resolve.
+// already-decrypted folder that kept `AACS/`). Shared by scan_dir and the dir:// path: both
+// probe through `mux::source::probe_image`.
 pub(crate) fn apply_folder_encryption_verdict(
     reader: &mut dyn SectorSource,
     disc: &mut Disc,
@@ -596,9 +596,8 @@ pub(crate) fn apply_folder_encryption_verdict(
     Ok(())
 }
 
-// `true` when any sampled content unit still needs decryption. Anchored at
-// the largest title's first extent, because AACS unit alignment is measured
-// from the clip FILE's start, not an absolute `lba % 3`.
+// `true` when any sampled content unit still needs decryption: the head of the largest title's
+// first extent, then points across the whole title.
 fn probe_folder_encryption(reader: &mut dyn SectorSource, disc: &Disc) -> Result<bool> {
     use crate::aacs::content::{aacs_unit_needs_decrypt, is_unit_aligned};
     use crate::consts::SECTOR_BYTES;
@@ -636,7 +635,79 @@ fn probe_folder_encryption(reader: &mut dyn SectorSource, disc: &Disc) -> Result
     // Nothing was sampled (title shorter than one aligned unit) — no evidence either
     // way. "Not encrypted" is the dangerous default: it would clear an `AACS`-directory
     // verdict and rip ciphertext as video at exit 0. Keep the structural verdict instead.
-    Ok(sampled == 0)
+    if sampled == 0 {
+        return Ok(true);
+    }
+    // A clear head proves only the head: a clear leader clip can precede encrypted ones.
+    let extents = disc
+        .main_title()
+        .map(|t| t.extents.as_slice())
+        .unwrap_or_default();
+    probe_title_body(reader, extents, disc.content_format)
+}
+
+// Whether any sampled stretch of the title is still encrypted. Extents that touch are one run:
+// the folder image splits a file at a length that is not a multiple of a unit. A stretch counts
+// only when most of its units say so, so one read off the unit grid proves nothing.
+fn probe_title_body(
+    reader: &mut dyn SectorSource,
+    extents: &[crate::disc::Extent],
+    format: crate::disc::ContentFormat,
+) -> Result<bool> {
+    use crate::aacs::content::{
+        ALIGNED_UNIT_LEN, ALIGNED_UNIT_SECTORS, aacs_unit_needs_decrypt, aacs_unit_on_grid,
+    };
+    const CHUNK_UNITS: u32 = 15;
+    const PROBES: u32 = 4;
+    const MAX_RUNS: usize = 32; // the longest ones; bounds a crafted playlist
+
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for e in extents {
+        match runs.last_mut() {
+            Some((start, n)) if start.checked_add(*n) == Some(e.start_lba) => {
+                *n = n.saturating_add(e.sector_count);
+            }
+            _ => runs.push((e.start_lba, e.sector_count)),
+        }
+    }
+    runs.sort_by_key(|&(start, n)| (std::cmp::Reverse(n), start));
+    runs.dedup();
+    runs.truncate(MAX_RUNS);
+
+    for (start, sectors) in runs {
+        let units = sectors / ALIGNED_UNIT_SECTORS;
+        let mut next = 0u32;
+        for p in 1..=PROBES {
+            let at = (u64::from(units) * u64::from(p) / u64::from(PROBES + 1)) as u32;
+            let at = at.max(next);
+            if at >= units {
+                break;
+            }
+            let n = CHUNK_UNITS.min(units - at);
+            next = at + n;
+            let Some(lba) = start.checked_add(at * ALIGNED_UNIT_SECTORS) else {
+                break;
+            };
+            let mut buf = vec![0u8; n as usize * ALIGNED_UNIT_LEN];
+            let count = (n * ALIGNED_UNIT_SECTORS) as u16;
+            if let Err(e) = reader.read_sectors(lba, count, &mut buf, false) {
+                if crate::keys::evidence::fatal_read_of(reader, &e) {
+                    return Err(e);
+                }
+                tracing::warn!(target: "freemkv::scan", phase = "folder_verdict", lba, error = %e,
+                    "folder content cannot be read here; not sampled");
+                continue;
+            }
+            let encrypted = buf
+                .chunks_exact(ALIGNED_UNIT_LEN)
+                .filter(|u| aacs_unit_on_grid(u, format) && aacs_unit_needs_decrypt(u, format))
+                .count();
+            if encrypted * 2 > n as usize {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
