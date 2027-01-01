@@ -1477,9 +1477,9 @@ fn mkv_late_codec_private_follows_the_mvc_track_remap() {
     assert_eq!(back.codec_private(1), Some(vec![0x12, 0x10]));
 }
 
-// Non-seekable/other sinks keep the old behaviour: no late patch, no error.
+// `null://` carries nothing, so a config that comes late is nothing to report.
 #[test]
-fn late_aac_config_is_harmless_on_a_sink_without_backpatch() {
+fn null_reports_nothing_for_a_late_config() {
     let halt = Halt::new();
     let out = drive_mux(
         Box::new(LateAacStream::new()),
@@ -1490,6 +1490,7 @@ fn late_aac_config_is_harmless_on_a_sink_without_backpatch() {
     )
     .expect("mux succeeds");
     assert!(out.completed);
+    assert!(out.undelivered_streams.is_empty());
 }
 
 /// A sink that accepts every frame but reports one stream it could not put in

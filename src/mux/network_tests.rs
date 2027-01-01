@@ -120,6 +120,9 @@ fn a_stopped_connect_tries_no_address() {
     halt.cancel();
     let err = connect_first(&[live.local_addr().unwrap()], Some(&halt)).expect_err("stopped");
     assert!(crate::error::is_halt(&err), "{err}");
+    live.set_nonblocking(true).unwrap();
+    let e = live.accept().expect_err("nothing was dialled");
+    assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock);
 }
 
 fn sample_title() -> DiscTitle {

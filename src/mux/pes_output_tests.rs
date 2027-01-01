@@ -409,3 +409,73 @@ fn an_output_never_overwrites_its_input() {
         }
     }
 }
+
+// Only the input and the disc it is read from are protected.
+#[test]
+fn an_output_may_replace_a_file_that_is_not_its_input() {
+    let disc = tempfile::tempdir().unwrap();
+    let from = |path: String| SourceInfo {
+        path,
+        ..Default::default()
+    };
+    let input = disc.path().join("a.bin");
+    std::fs::write(&input, b"source bytes").unwrap();
+    let other = disc.path().join("other.json");
+    std::fs::write(&other, b"earlier").unwrap();
+    let movie = disc.path().join("movie.json");
+    std::fs::write(&movie, b"earlier").unwrap();
+    for (out, source) in [
+        (&other, from(format!("m2ts://{}", input.display()))),
+        (&movie, from(format!("dir://{}", disc.path().display()))),
+    ] {
+        PesOutput::Json(out)
+            .open(&DiscTitle::empty(), Some(&source), None)
+            .unwrap();
+        assert_ne!(std::fs::read(out).unwrap(), b"earlier");
+    }
+    #[cfg(unix)]
+    {
+        let null = Path::new("/dev/null");
+        PesOutput::Json(null)
+            .open(&DiscTitle::empty(), Some(&from("/dev/null".into())), None)
+            .unwrap();
+    }
+}
+
+// A device or a pipe has no position and no flush: a text output writes to it as it is.
+#[cfg(unix)]
+#[test]
+fn a_text_output_to_a_device_still_opens() {
+    let mut title = DiscTitle::empty();
+    title.streams = vec![mpeg2_video()];
+    title.chapters = vec![crate::disc::Chapter {
+        time_secs: 0.0,
+        name: "1".into(),
+    }];
+    let flush = crate::io::FlushProgress::new(crate::halt::Liveness::new());
+    let halt = crate::halt::Halt::new();
+    let shared = OutputFlush {
+        progress: &flush,
+        halt: &halt,
+    };
+    let null = Path::new("/dev/null");
+    for scheme in ["fvi", "chapters", "json"] {
+        let (mut sink, _) = file_output(scheme, null)
+            .open(&title, None, Some(&shared))
+            .unwrap();
+        sink.finish().unwrap();
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("chapters.txt");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+    assert!(made.unwrap().success());
+    let from = fifo.clone();
+    let reader = std::thread::spawn(move || std::fs::read(from).unwrap());
+    let (mut sink, _) = PesOutput::Chapters(&fifo)
+        .open(&title, None, Some(&shared))
+        .unwrap();
+    sink.finish().unwrap();
+    drop(sink);
+    assert!(!reader.join().unwrap().is_empty());
+}
