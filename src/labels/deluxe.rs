@@ -54,7 +54,7 @@ fn parse_with_budget(
     let mut tried: HashSet<String> = HashSet::new();
     // A jar, or a class in one, could not be read: it may have held the list the labels should
     // come from.
-    let mut unread = false;
+    let mut unread = super::clpi_audit::list_cut(udf, "/BDMV/JAR");
     let mut reads = super::ReadBudget::new();
     for round in 0..MAX_RATED_JARS {
         let done = tried.clone();
@@ -610,6 +610,14 @@ impl Classes<'_, '_> {
     }
 }
 
+// Counts a dropped class and keeps the first name, short: it is the disc's own.
+fn note_drop(seen: &mut (usize, String), name: &str) {
+    if seen.0 == 0 {
+        seen.1 = super::label_text(name).chars().take(64).collect();
+    }
+    seen.0 += 1;
+}
+
 /// Phase A. Walk every `.class`, identify the master enums by `<clinit>` ldc-sequence
 /// fingerprint. Returns a vector of `(label, MasterEnum)`: at most one match per
 /// fingerprint label.
@@ -621,6 +629,7 @@ fn identify_master_enums_in(
     // by the JVM INTERNAL name (`this_class`), not the zip entry name — binding classes
     // reference enum constants as `getstatic <internal>.f`.
     let mut pool = CandidatePool::default();
+    let (mut dropped, mut no_fields) = ((0usize, String::new()), (0usize, String::new()));
     classes.for_each(budget, |zip_name, class| {
         let Some(ldcs) = clinit_ldc_strings(class) else {
             return;
@@ -631,22 +640,31 @@ fn identify_master_enums_in(
         let key = class.this_class_name().unwrap_or(zip_name);
         if pool.insert(key, ldcs) {
             if !pool.insert_fields(key, clinit_enum_fields(class)) {
-                tracing::warn!(
-                    class = ?key,
-                    bytes = pool.bytes,
-                    "deluxe: candidate pool cap hit, enum field names dropped; \
-                     getstatic references to this enum may not resolve"
-                );
+                note_drop(&mut no_fields, key);
             }
         } else {
-            tracing::warn!(
-                class = ?key,
-                classes = pool.by_class.len(),
-                bytes = pool.bytes,
-                "deluxe: candidate pool aggregate cap hit, dropping class"
-            );
+            note_drop(&mut dropped, key);
         }
     });
+    let (count, first) = no_fields;
+    if count > 0 {
+        tracing::warn!(
+            classes = count,
+            first = %first,
+            bytes = pool.bytes,
+            "deluxe: candidate pool cap hit, enum field names dropped; \
+             getstatic references to this enum may not resolve"
+        );
+    }
+    let (count, first) = dropped;
+    if count > 0 {
+        tracing::warn!(
+            classes = count,
+            first = %first,
+            bytes = pool.bytes,
+            "deluxe: candidate pool aggregate cap hit, dropping class"
+        );
+    }
     let candidates = pool.by_class;
     let mut fields_by_class = pool.fields;
 
@@ -2263,6 +2281,7 @@ fn title_labels(
             exact &= has_bound;
             out.extend(first.labels.iter().cloned());
         } else if !has_bound {
+            exact = false;
             tracing::warn!(
                 "deluxe: several titles and none names a playlist of this disc; no labels for this type"
             );
