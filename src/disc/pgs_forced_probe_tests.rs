@@ -2183,3 +2183,46 @@ fn a_track_the_failed_tries_did_not_look_at_is_still_read() {
     probe_and_set_forced(&mut reader, &mut other, &mut cache, None);
     assert!(reader.calls > before);
 }
+
+#[test]
+fn a_thin_entry_does_not_keep_a_wrong_forced_label() {
+    let tracks = [(0x1200, 0, false), (0x1201, 3, true)]
+        .into_iter()
+        .map(|(pid, first_sector, forced)| TrackShape {
+            pid,
+            first_sector,
+            period_sectors: 300,
+            count: 40,
+            forced,
+        })
+        .collect();
+    let mut reader = SyntheticClipReader::new(tracks);
+    let mut cache = ForcedProbeCache::new();
+    let mut first = pgs_title(0x1200, false);
+    first.extents = vec![Extent {
+        start_lba: 0,
+        sector_count: 12_000,
+    }];
+    probe_and_set_forced(&mut reader, &mut first, &mut cache, None);
+    assert!(cache[&(0, 12_000, 0x1200)].evidence.displays < 8);
+
+    let mut second = a_and_b_title(12_000);
+    probe_and_set_forced(&mut reader, &mut second, &mut cache, None);
+    assert!(!forced_flag(&second, 0x1200));
+}
+
+#[test]
+fn a_later_failed_try_keeps_what_an_earlier_one_saw() {
+    let mut reader = CutShort {
+        inner: SyntheticClipReader::new(a_and_b()),
+        from: 1023,
+        halt: None,
+    };
+    let mut cache = ForcedProbeCache::new();
+    let mut titles = [0; 3].map(|_| a_and_b_title(4000));
+    probe_and_set_forced(&mut reader, &mut titles[0], &mut cache, None);
+    reader.from = 0;
+    probe_and_set_forced(&mut reader, &mut titles[1], &mut cache, None);
+    probe_and_set_forced(&mut reader, &mut titles[2], &mut cache, None);
+    assert!(!forced_flag(&titles[2], 0x1200));
+}

@@ -3767,3 +3767,96 @@ fn a_utf16_disc_title_is_read() {
         Some("The Film")
     );
 }
+
+#[test]
+fn a_stop_ends_an_image_scan_at_the_next_read() {
+    // Serves `inner`, and asks for a Stop when sector `at` is read.
+    struct StopsAt {
+        inner: MemDisc,
+        at: u32,
+        halt: crate::halt::Halt,
+        reads: Vec<u32>,
+    }
+    impl SectorSource for StopsAt {
+        fn read_sectors(
+            &mut self,
+            lba: u32,
+            count: u16,
+            buf: &mut [u8],
+            recovery: bool,
+        ) -> crate::error::Result<usize> {
+            self.reads.push(lba);
+            if lba == self.at {
+                self.halt.cancel();
+            }
+            self.inner.read_sectors(lba, count, buf, recovery)
+        }
+    }
+    let mut disc = MemDisc::new();
+    // "Blu-ray" is a placeholder, so the second file is tried.
+    let udf = meta_fs(
+        &mut disc,
+        &[("bdmt_eng.xml", "Blu-ray"), ("bdmt_deu.xml", "Der Film")],
+    );
+    let halt = crate::halt::Halt::new();
+    let mut src = StopsAt {
+        inner: disc,
+        at: PART_START + 50000,
+        halt: halt.clone(),
+        reads: Vec::new(),
+    };
+    let opts = ScanOptions {
+        halt: Some(halt),
+        ..Default::default()
+    };
+    let got = Disc::scan_fs(&mut src, 500_000, &opts, udf);
+    assert!(matches!(got, Err(crate::error::Error::Halted)));
+    assert!(!src.reads.contains(&(PART_START + 50010)));
+}
+
+#[test]
+fn the_disc_title_search_is_bounded_over_all_folders() {
+    let folders: Vec<DirSpec> = (0..4u32)
+        .map(|i| DirSpec {
+            name: format!("D{i}"),
+            icb_lba: 200 + 40 * i,
+            dir_data_lba: 201 + 40 * i,
+            files: (0..32u32)
+                .map(|k| {
+                    file_with(
+                        &format!("{k}.xml"),
+                        202 + 40 * i + k,
+                        50000 + 32 * i + k,
+                        b"<x/>".to_vec(),
+                        false,
+                    )
+                })
+                .collect(),
+            subdirs: vec![],
+        })
+        .collect();
+    let dir = |name: &str, icb_lba: u32, subdirs: Vec<DirSpec>| DirSpec {
+        name: name.to_string(),
+        icb_lba,
+        dir_data_lba: icb_lba + 1,
+        files: Vec::new(),
+        subdirs,
+    };
+    let meta = dir("META", 28, folders);
+    let bdmv = dir("BDMV", 20, vec![meta]);
+    let root = dir("", 10, vec![bdmv]);
+    let mut disc = MemDisc::new();
+    build_udf_skeleton(&mut disc, 10);
+    lay_dir(&mut disc, &root);
+    let udf = udf::read_filesystem(&mut disc).expect("fs");
+
+    let mut src = FaultyDisc::new(disc, &[], bad_sector, 0);
+    assert_eq!(Disc::read_meta_title(&mut src, &udf), None);
+    let data: std::collections::HashSet<u32> = src
+        .reads
+        .iter()
+        .copied()
+        .filter(|&lba| lba >= PART_START + 50000)
+        .collect();
+    assert!(data.len() <= 96, "{} title files read", data.len());
+}

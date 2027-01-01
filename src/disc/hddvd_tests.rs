@@ -3477,3 +3477,97 @@ fn a_clip_name_listed_twice_is_one_title() {
     let titles = Disc::scan_hddvd_titles(&mut disc, &udf, None).expect("scan");
     assert_eq!(titles.len(), 1);
 }
+
+#[test]
+fn a_featurette_is_not_part_of_the_feature() {
+    assert!(!is_feature_clip("FEATURETTE.EVO"));
+    assert!(!is_feature_clip("featurette_1.evo"));
+}
+
+#[test]
+fn a_featurette_keeps_its_own_title() {
+    let mut disc = MemDisc::new();
+    let udf = make_hddvd_fs_vti(
+        &mut disc,
+        &["FEATURE_1.EVO", "FEATURE_2.EVO", "FEATURETTE.EVO"],
+        &[
+            ("FEATURE_1.EVO", 100, 5000),
+            ("FEATURE_2.EVO", 100, 6000),
+            ("FEATURETTE.EVO", 100, 7000),
+        ],
+    );
+    let titles = Disc::scan_hddvd_titles(&mut disc, &udf, None).expect("scan");
+    let feature = titles.iter().find(|t| t.playlist == "FEATURE");
+    assert_eq!(feature.expect("composed feature").extents.len(), 2);
+    assert!(
+        titles
+            .iter()
+            .any(|t| t.extents.len() == 1 && t.extents[0].start_lba == PART_START + 7000)
+    );
+}
+
+#[test]
+fn a_vti_without_a_clip_table_is_logged() {
+    let mut disc = MemDisc::new();
+    lay_hddvd_clips(
+        &mut disc,
+        vec![
+            file("A.EVO", 100, 5_000, 2048, true),
+            file_with("HVA00001.VTI", 90, 4000, vec![0; 2048], true),
+        ],
+    );
+    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let (_, events) =
+        crate::testlog::capture(|| Disc::scan_hddvd_titles(&mut disc, &udf, None).expect("scan"));
+    assert!(
+        events
+            .iter()
+            .any(|e| e.field("vti") == Some("\"HVA00001.VTI\"")
+                && e.message().contains("no clip table")),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_short_read_of_a_clip_head_skips_nothing() {
+    struct AtMostThree(MemDisc);
+    impl SectorSource for AtMostThree {
+        fn read_sectors(
+            &mut self,
+            lba: u32,
+            count: u16,
+            buf: &mut [u8],
+            recovery: bool,
+        ) -> crate::error::Result<usize> {
+            self.0.read_sectors(lba, count.min(3), buf, recovery)
+        }
+    }
+    let mut disc = MemDisc::new();
+    disc.put_bytes(0, &vec![0x55; 4 * 2048]);
+    disc.put_bytes(4, &synthetic_evo());
+    let ext = [Extent {
+        start_lba: 0,
+        sector_count: 8,
+    }];
+    let streams = probe_evo_streams(&mut AtMostThree(disc), &ext, None).expect("probe");
+    assert!(
+        streams
+            .iter()
+            .any(|s| matches!(s, Stream::Video(v) if v.codec == Codec::H264)),
+        "{streams:?}"
+    );
+}
+
+#[test]
+fn a_playlist_with_too_many_namespaces_is_refused() {
+    let one_tag: String = (0..300).map(|i| format!(" xmlns:n{i}=\"b\"")).collect();
+    assert!(!xpl_depth_within_limit(&format!("<r{one_tag}/>")));
+    let siblings = "<a xmlns:n=\"b\"/>".repeat(300);
+    assert!(!xpl_depth_within_limit(&format!("<r>{siblings}</r>")));
+}
+
+#[test]
+fn a_playlist_with_too_many_attributes_is_refused() {
+    let attrs: String = (0..300).map(|i| format!(" a{i}=\"\"")).collect();
+    assert!(!xpl_depth_within_limit(&format!("<r{attrs}/>")));
+}

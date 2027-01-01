@@ -144,3 +144,9 @@ fn bd_di_length_signature_and_count_boundaries() {
     bad_sig[5] = b'X';
     assert_eq!(parse_bd_di(&bad_sig), None);
 }
+
+#[test]
+fn an_unknown_capacity_keeps_the_break() {
+    let m = parse_dvd_pfi(&pfi(0x31, 0x30000, 0, 0x30000 + 2_084_960 - 1), 0).unwrap();
+    assert_eq!(m.layer_break, Some(2_084_960));
+}
