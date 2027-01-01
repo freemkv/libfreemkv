@@ -329,7 +329,7 @@ pub(crate) fn sorted_ranges(mut v: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
 
 // The pieces of `sel`: each content file the scope touches (on its own unit grid, KS-1),
 // minus sectors an earlier file claimed (an SSIF re-lists m2ts sectors), then title extents
-// no file covers (anchored at the extent start). A Stop is checked per file.
+// no file covers (on the grid their title's extents give). A Stop is checked per file.
 pub(crate) fn pieces(
     disc: &Disc,
     files: &[Vec<(u32, u32)>],
@@ -352,16 +352,37 @@ pub(crate) fn pieces_of(
     whole: bool,
     halt: Option<&crate::halt::Halt>,
 ) -> Result<Vec<Piece>> {
-    let title_ranges: Vec<(usize, u32, u32)> = sel
-        .iter()
-        .flat_map(|&t| {
-            titles[t]
-                .extents
-                .iter()
-                .filter(|e| e.sector_count > 0)
-                .map(move |e| (t, e.start_lba, e.start_lba.saturating_add(e.sector_count)))
-        })
-        .collect();
+    // A clip's units run on across its extents (KS-1): each range keeps the grid of its clip's
+    // sectors so far. One that goes on inside a unit is joined.
+    let mut title_ranges: Vec<(usize, u32, u32)> = Vec::new();
+    let mut anchors: Vec<u64> = Vec::new();
+    for &t in sel {
+        // Each clip starts a grid of its own (KS-1).
+        let mut starts: Vec<u64> = titles[t]
+            .clips
+            .iter()
+            .filter_map(|c| c.feed_span)
+            .map(|s| s.0 / SECTOR_BYTES as u64)
+            .collect();
+        starts.sort_unstable();
+        let (mut off, mut fed) = (0u64, 0u64);
+        for e in titles[t].extents.iter().filter(|e| e.sector_count > 0) {
+            if starts.binary_search(&fed).is_ok() {
+                off = 0;
+            }
+            fed += u64::from(e.sector_count);
+            let (start, end) = (e.start_lba, e.start_lba.saturating_add(e.sector_count));
+            let into = off % UNIT;
+            off += u64::from(e.sector_count);
+            match title_ranges.last_mut() {
+                Some(last) if into != 0 && last.2 == start => last.2 = end,
+                _ => {
+                    title_ranges.push((t, start, end));
+                    anchors.push(u64::from(start).saturating_sub(into));
+                }
+            }
+        }
+    }
     let index = TitleRangeIndex::new(&title_ranges);
     let touches = |ranges: &[(u32, u32)]| -> Vec<usize> { index.touching(ranges) };
     let mut claimed = Claimed::default();
@@ -418,7 +439,7 @@ pub(crate) fn pieces_of(
             push(spans, &mut out);
         }
     }
-    for &(_, s, e) in &title_ranges {
+    for (&(_, s, e), &anchor) in title_ranges.iter().zip(&anchors) {
         if let Some(h) = halt {
             h.check()?;
         }
@@ -426,7 +447,7 @@ pub(crate) fn pieces_of(
         if left.is_empty() {
             continue;
         }
-        let spans = left.iter().map(|&(a, b)| (a, b - a, s as u64)).collect();
+        let spans = left.iter().map(|&(a, b)| (a, b - a, anchor)).collect();
         for (a, b) in left {
             claimed.add(a, b);
         }

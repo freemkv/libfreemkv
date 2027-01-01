@@ -709,9 +709,9 @@ impl KeyRing {
         Some(Self(Arc::new(i)))
     }
 
-    // This keyless set of one title, anchored on the grid of each file `title` plays (KS-1),
-    // which its extents do not give. Unchanged when the file list is unreadable for damage; a
-    // Stop or a lost drive is an `Err`.
+    // This keyless set of one title, anchored on the grid of each file `title` plays (KS-1).
+    // With no file list, for damage, its extents give the grid; a Stop or a lost drive is an
+    // `Err`.
     pub(crate) fn on_file_grid(
         self,
         title: &crate::disc::DiscTitle,
@@ -724,9 +724,6 @@ impl KeyRing {
         halt.check()?;
         let (files, _) = Self::content_file_list(reader, self.0.capacity, false)?;
         halt.check()?;
-        if files.is_empty() {
-            return Ok(self);
-        }
         let mut i = Inner::empty();
         i.aacs = true;
         i.scope = KeyScope::WholeDisc;
