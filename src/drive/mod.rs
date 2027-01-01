@@ -669,6 +669,7 @@ impl Drive {
     // Whether the PER setting `init` read as on is on now: the drive kept its power, and with it
     // the unlock and the session. `Err`: a Stop, or the bus failed under the question.
     fn kept_its_settings(&mut self) -> Result<bool> {
+        self.check_token()?;
         if !self.per_at_init {
             return Ok(false);
         }
