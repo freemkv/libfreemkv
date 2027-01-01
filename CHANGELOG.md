@@ -278,6 +278,17 @@
 - Windows: a short reply can no longer contain data of an earlier command, and an adapter limit below 64 KiB is respected.
 - Windows: the per-command log line moved from debug to trace.
 - Errors E9059 and E9069 now print their data after a colon, like all others.
+- A folder copy is no longer reported as complete when a blank sector in a directory hides or cuts file names, and zero padding in a directory is no longer reported as damage.
+- A disc whose main UDF anchor is unreadable, which already scanned, can now also be copied, staged and keyed. A decrypted image that has only a backup anchor keeps its original names.
+- `dir://` DVD folders: when the last VOB part of a title set is missing or cut, that part reads as blank, not as another title's video. Such a title now counts at its full size, so it can rank first and read blank.
+- `dir://` DVD folders: an empty or cut IFO is replaced by its BUP, and a BUP that fails to read is reported.
+- A drive that stops answering during a scan ends the read-ahead after three failed commands.
+- A read error on the UDF metadata mirror is reported as a read error, not as "not a UDF disc".
+- A damaged root folder on an AACS image is reported as damage, not as a disc without an AACS folder.
+- A superseded UDF volume descriptor no longer replaces the newer one.
+- A crafted disc can no longer fill the scan's read-ahead with unrelated data, or keep a copy busy re-reading one descriptor chain.
+- 32-bit builds: sizes of 4 GiB and more and crafted UDF offsets are handled correctly.
+- ISO images made from a folder now have directory checksums that follow the UDF standard. By Linux's `udf_verify_fi`, current kernels refused the folders of earlier ones (not confirmed by mounting).
 
 ## [1.8.15] — 2026-12-30
 
