@@ -929,9 +929,10 @@ fn resolve_per_unit(
         settle(run, sampler, p, &mut room, false)?;
     }
     // Sample-independent sources (a local keydb) give their whole answer once.
-    if ps
-        .iter()
-        .any(|p| matches!(p.verdict, Verdict::Ask | Verdict::Lazy(_)))
+    if run.sources.iter().any(|s| !s.answer_depends_on_samples())
+        && ps
+            .iter()
+            .any(|p| matches!(p.verdict, Verdict::Ask | Verdict::Lazy(_)))
     {
         let main = sampler.main_samples(ev.main.as_ref(), MIN_SAMPLE_UNITS, &segments, run.halt)?;
         for i in 0..run.sources.len() {
