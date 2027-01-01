@@ -439,7 +439,7 @@ pub fn derive_media_key_variant(
     let slots = variant_uv_slots(mkb_records).ok_or(MediaKeyVariantError::MkbIncomplete)?;
     // Kvn = AES-G(Kp, Nonce) & 0xFFFF depends only on `pk` and the MKB's Nonce — neither
     // varies per slot — so compute it ONCE here rather than once per slot in
-    // `variant_km_for_slot` (L103: was tens of ms/disc across ~46k slots).
+    // `variant_km_for_slot` (tens of ms per disc across ~46k slots).
     let kvn_block = aes_g(pk, &nonce);
     let kvn = u16::from_be_bytes([kvn_block[14], kvn_block[15]]);
     let m = VariantMkb {
