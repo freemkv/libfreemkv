@@ -26,7 +26,7 @@ enum MpaVerdict {
 // Header-only check (ISO/IEC 11172-3 / 13818-3); ACCEPTS free-format
 // (bitrate_index == 0), NOT the stricter reject a full decoder applies.
 fn mpa_verdict(data: &[u8]) -> MpaVerdict {
-    if data.len() < 4 {
+    if data.len() < MPA_HEADER_BYTES {
         return MpaVerdict::NoSync;
     }
     let h = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
