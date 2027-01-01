@@ -1916,3 +1916,28 @@ fn a_picture_of_1088_lines_keeps_them() {
     let whole = muxed_geometry(Resolution::R1080p, Some((30, 17)), avcc_of(120, 68));
     assert_eq!(whole, ((1920, 1088), (1920, 1088), None));
 }
+
+// ISO/IEC 14496-12 8.3.2: the audio tracks share one alternate_group, video is in none.
+#[test]
+fn audio_tracks_share_an_alternate_group() {
+    let t = title(
+        vec![
+            hevc_video(),
+            audio(Codec::Ac3, "eng"),
+            audio(Codec::Ac3, "fra"),
+        ],
+        vec![Some(vec![1, 2, 3, 4]), None, None],
+    );
+    let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
+    s.write(&frame(0, 0, true, vec![1; 8])).unwrap();
+    s.write(&frame(1, 0, true, ac3_frame())).unwrap();
+    s.write(&frame(2, 0, true, ac3_frame())).unwrap();
+    let groups: Vec<[u8; 2]> = (s.tracks.iter())
+        .map(|track| {
+            let (trak, _) = build_trak_at(track, 0);
+            let tkhd = box_at(&trak[8..], &[b"tkhd"]).expect("tkhd");
+            [tkhd[46], tkhd[47]]
+        })
+        .collect();
+    assert_eq!(groups, [[0, 0], [0, 1], [0, 1]]);
+}

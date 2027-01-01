@@ -7362,3 +7362,45 @@ fn an_unknown_video_size_is_said() {
         assert_eq!(said, want, "{width}: {events:?}");
     }
 }
+
+// Marks on another clock than the frames keep one end, or a few strays, of what they select.
+#[test]
+fn marks_on_another_clock_are_still_refused() {
+    let refused = |clips: &[crate::disc::Clip], times: Vec<i64>| {
+        let frames = times.into_iter().map(|s| (s, None));
+        let e = seam_mux(make_video_track(), clips, frames).expect_err("refused");
+        assert_eq!(
+            crate::error::error_code(&e),
+            Some(crate::error::E_SEAM_PLAN_DROPPED_MOST)
+        );
+    };
+    let one = [seam_clip("1", (100, 130), None)];
+    refused(&one, (0..=115).collect());
+    refused(&one, (0..=90).chain([101, 129]).collect());
+    // Several clips that marks alone place: a frame may sit in the wrong one.
+    let two = [
+        seam_clip("1", (0, 1000), None),
+        seam_clip("2", (1000, 2000), None),
+    ];
+    refused(&two, (0..3000).chain(0..3000).collect());
+}
+
+// Without video, subtitles are written although a sound track that never speaks is there.
+#[test]
+fn subtitles_beside_a_silent_sound_track_are_written() {
+    let tracks = [make_subtitle_track(), make_audio_track()];
+    let data = sound_mux(&tracks, &[(0, 0), (0, 5)]).expect("finishes");
+    assert_eq!(all_block_groups(&data).len(), 2);
+
+    let data = sound_mux(&tracks, &[(0, 0), (0, 5), (1, 10)]).expect("finishes");
+    let cues: Vec<i64> = all_block_groups(&data)
+        .iter()
+        .map(|g| i64::from(g.rel_ts))
+        .collect();
+    assert_eq!(cues.len(), 2);
+    let sound: Vec<i64> = all_block_timestamps(&data).iter().map(|b| b.2).collect();
+    assert_eq!(sound, [100_000]);
+    let clusters: Vec<i64> = find_clusters(&data).iter().map(|c| c.2 as i64).collect();
+    let starts: Vec<i64> = clusters.iter().zip(&cues).map(|(c, r)| c + r).collect();
+    assert_eq!(starts, [0, 50_000]);
+}
