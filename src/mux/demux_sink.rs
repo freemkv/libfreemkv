@@ -1646,17 +1646,9 @@ impl PesSink for DemuxSink {
         let dependent = matches!(self.title.streams.get(frame.track), Some(DiscStream::Video(v)) if v.is_mvc_dependent());
         // See `MkvMuxer::write_frame`: `None` is material outside the
         // playlist's clip marks and is dropped rather than emitted.
-        let Some(pts) = self.timeline.map_picture(
-            frame.pts,
-            drives,
-            frame.track,
-            is_video,
-            frame.source.map(|s| s.byte),
-            is_video.then_some(crate::mux::timeline::SeamPic {
-                keyframe: frame.keyframe || (dependent && super::resync::mvc_anchor(&frame.data)),
-                coding: frame.coding,
-            }),
-        ) else {
+        let entry = frame.keyframe || (dependent && super::resync::mvc_anchor(&frame.data));
+        let video = is_video.then_some(entry);
+        let Some(pts) = self.timeline.map_frame(frame, drives, video) else {
             return Ok(());
         };
         // A picture left out is not a delay reference.

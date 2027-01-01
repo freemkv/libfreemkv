@@ -791,17 +791,8 @@ impl<W: Write + Send> MpgSink<W> {
         }
         let is_video = out == self.video_out;
         // Onto the continuous timeline first; `None` is material outside the clip marks.
-        let Some(pts_ns) = self.timeline.map_picture(
-            frame.pts,
-            is_video,
-            frame.track,
-            is_video,
-            frame.source.map(|s| s.byte),
-            is_video.then_some(crate::mux::timeline::SeamPic {
-                keyframe: frame.keyframe,
-                coding: frame.coding,
-            }),
-        ) else {
+        let video = is_video.then_some(frame.keyframe);
+        let Some(pts_ns) = self.timeline.map_frame(frame, is_video, video) else {
             return Ok(());
         };
         // Drop video before the first keyframe: nothing decodes without it (tsmux's guard).
