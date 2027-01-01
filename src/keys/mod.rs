@@ -41,6 +41,9 @@ use crate::whole_disc::{UnitSpan, WholeDiscReader};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+// Each content file's extents, and the sector of a cut content folder.
+type ContentFiles = (Vec<Vec<(u32, u32)>>, Option<u32>);
+
 // A test's own phased map; map construction stays in `keys` (KU §2.2).
 #[cfg(test)]
 pub(crate) fn test_key_map(
@@ -722,7 +725,7 @@ impl KeyRing {
         reader: &mut dyn SectorSource,
         capacity: u32,
         whole: bool,
-    ) -> Result<(Vec<Vec<(u32, u32)>>, Option<u32>)> {
+    ) -> Result<ContentFiles> {
         // A set or disc that knows no capacity: the source's own then.
         let capacity = match capacity {
             0 => reader.capacity_sectors(),

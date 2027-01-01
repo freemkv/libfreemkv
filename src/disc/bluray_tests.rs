@@ -3104,9 +3104,9 @@ fn an_anchor_label_does_not_reach_another_clips_stream_on_the_same_pid() {
     assert_eq!(
         anchor,
         [
-            (0x1100, "(Main)".to_string()),
-            (0x1101, "(Dub)".to_string()),
-            (0x1103, "(Commentary)".to_string()),
+            (0x1100, "(Main) Dolby TrueHD".to_string()),
+            (0x1101, "(Dub) Dolby Digital 5.1".to_string()),
+            (0x1103, "(Commentary) Dolby Digital 5.1".to_string()),
         ]
     );
     let other = audio_labels(&titles[1]);
@@ -3139,7 +3139,7 @@ fn a_label_binds_by_the_clip_that_supplied_the_streams_not_the_longest_clip() {
     let titles = titles_labelled(&[("00800.mpls", &items)], &labels);
     assert_eq!(
         audio_labels(&titles[0]),
-        [(0x1100, "(Supplier)".to_string())]
+        [(0x1100, "(Supplier) Dolby Digital 5.1".to_string())]
     );
 }
 
@@ -3163,7 +3163,7 @@ fn a_label_binds_by_the_feature_clip_behind_a_short_intro() {
     let titles = titles_labelled(&[("00800.mpls", &items)], &labels);
     assert_eq!(
         audio_labels(&titles[0]),
-        [(0x1100, "(Feature)".to_string())]
+        [(0x1100, "(Feature) Dolby TrueHD".to_string())]
     );
 }
 

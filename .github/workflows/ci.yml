@@ -237,6 +237,13 @@ jobs:
           printf '%s  %s\n' \
             '7d67a8ce80b491302b5d28be13cb3611949103b3d8a3bc05216c3a3f6e31b832' \
             "$helper_path" | sha256sum --check --status
+          # Some self-hosted runners are root containers without sudo, which the helper calls.
+          if ! command -v sudo >/dev/null; then
+            mkdir -p "$RUNNER_TEMP/sudo-shim"
+            printf '#!/bin/sh\nexec "$@"\n' > "$RUNNER_TEMP/sudo-shim/sudo"
+            chmod +x "$RUNNER_TEMP/sudo-shim/sudo"
+            PATH="$RUNNER_TEMP/sudo-shim:$PATH"
+          fi
           bash "$helper_path" libgtk-4-dev libadwaita-1-dev build-essential
       # Dependents track the highest supported Rust — build on stable so this job
       # satisfies the highest dependent floor (the library's own lower MSRV, which
