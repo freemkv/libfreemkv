@@ -42,12 +42,9 @@ fn read_anchor(reader: &mut dyn SectorSource, capacity: u32) -> Result<(u32, [u8
         if lba <= ANCHOR_LBA {
             continue;
         }
-        match read_sector(reader, lba, &mut avdp) {
-            Ok(()) => {}
-            Err(e) if crate::keys::evidence::fatal_read_of(reader, &e) => return Err(e),
-            Err(_) => continue,
-        }
-        if has_anchor_tag(&avdp) && avdp[12..16] == lba.to_le_bytes() {
+        let read = read_sector(reader, lba, &mut avdp);
+        let read = crate::keys::evidence::survivable(read, reader)?.is_some();
+        if read && has_anchor_tag(&avdp) && avdp[12..16] == lba.to_le_bytes() {
             tracing::warn!(target: "freemkv::udf", lba, code = first.code(), "anchor at sector 256 unusable; using a backup anchor");
             return Ok((lba, avdp));
         }

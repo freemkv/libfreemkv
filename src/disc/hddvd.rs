@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::consts::pes_stream_id::PRIVATE_STREAM_1;
-use crate::keys::evidence::fatal_read_of;
+use crate::keys::evidence::{fatal_read_of, survivable};
 use crate::mux::ps::{EXTENDED_STREAM_ID, PsDemuxer, dvd_audio_pid, hddvd_extended_pid};
 use crate::sector::SectorSource;
 use crate::udf;
@@ -87,10 +87,9 @@ fn sample_window(
     };
     let n = (u64::from(left) - off).min(u64::from(SCRAMBLE_SAMPLE_SECTORS)) as u32;
     let mut buf = vec![0u8; n as usize * crate::consts::SECTOR_BYTES];
-    let got = match reader.read_sectors(lba + off as u32, n as u16, &mut buf, false) {
-        Ok(got) => got,
-        Err(e) if fatal_read_of(reader, &e) => return Err(e),
-        Err(_) => return Ok(SampleHeld::Unread),
+    let read = reader.read_sectors(lba + off as u32, n as u16, &mut buf, false);
+    let Some(got) = survivable(read, reader)? else {
+        return Ok(SampleHeld::Unread);
     };
     let served = &buf[..got.min(buf.len())];
     let pack_scrambled = |p: &[u8; crate::consts::SECTOR_BYTES]| {
@@ -115,10 +114,8 @@ fn sample_evo(
     sampled: bool,
     largest: bool,
 ) -> Result<SampleHeld> {
-    let exts = match udf_fs.entry_extents(reader, evo, &evo.name) {
-        Ok(exts) => exts,
-        Err(e) if fatal_read_of(reader, &e) => return Err(e),
-        Err(_) => return Ok(SampleHeld::Unlocated),
+    let Some(exts) = survivable(udf_fs.entry_extents(reader, evo, &evo.name), reader)? else {
+        return Ok(SampleHeld::Unlocated);
     };
     let total: u64 = exts.iter().map(|e| u64::from(e.1)).sum();
     if total == 0 {
@@ -189,10 +186,9 @@ fn unlisted_packs(
             break;
         }
         // An EVO that cannot be located owns nothing: its packs are looked for too.
-        let extents = match udf_fs.entry_extents(reader, evo, &evo.name) {
-            Ok(extents) => extents,
-            Err(e) if fatal_read_of(reader, &e) => return Err(e),
-            Err(_) => continue,
+        let extents = udf_fs.entry_extents(reader, evo, &evo.name);
+        let Some(extents) = survivable(extents, reader)? else {
+            continue;
         };
         let room = MAX_HDDVD_EXTENTS - owned.len();
         owned.extend(extents.into_iter().take(room));
@@ -268,11 +264,10 @@ pub(crate) fn hddvd_content_scrambled(
     // do not show that the disc is clear. One whose size reads now is sampled as any other.
     let mut late = Vec::new();
     for &evo in evos.iter().filter(|e| e.size == 0) {
-        match udf_fs.file_size_at(reader, evo.meta_lba) {
-            Ok(0) => {}
-            Ok(size) => late.push((size, evo)),
-            Err(e) if fatal_read_of(reader, &e) => return Err(e),
-            Err(_) => {
+        match survivable(udf_fs.file_size_at(reader, evo.meta_lba), reader)? {
+            Some(0) => {}
+            Some(size) => late.push((size, evo)),
+            None => {
                 tracing::warn!(
                     target: "freemkv::disc",
                     file = ?evo.name,

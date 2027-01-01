@@ -177,11 +177,7 @@ impl fu::scsi::ScsiTransport for ScsiAdapter<'_> {
 // step abort with it; the AACS step keeps it as its handshake failure, for a key source may
 // still open the disc.
 pub(crate) fn unlock_transport_error() -> crate::error::Error {
-    crate::error::Error::ScsiError {
-        opcode: 0,
-        status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
-        sense: None,
-    }
+    crate::error::Error::transport(0)
 }
 
 /// Map libfreemkv's host certs (keysource-collected) to the unlock contract's.

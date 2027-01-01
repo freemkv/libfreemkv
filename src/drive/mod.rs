@@ -1850,11 +1850,7 @@ impl Drive {
             // No sector failed, so this must not pass for a bad one, which readers may blank.
             Err(e) if is_refused(&e) => {
                 tracing::warn!(target: "freemkv::drive", lba, count, error = %e, "the system refused the READ");
-                Err(Error::ScsiError {
-                    opcode: crate::scsi::SCSI_READ_10,
-                    status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
-                    sense: None,
-                })
+                Err(Error::transport(crate::scsi::SCSI_READ_10))
             }
             Err(e) => {
                 let (status, sense) = extract_scsi_context(&e);

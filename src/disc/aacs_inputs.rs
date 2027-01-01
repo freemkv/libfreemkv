@@ -44,10 +44,7 @@ impl Disc {
             &crate::aacs::role_paths(udf_fs, crate::aacs::AacsRole::ContentCert),
             |p| udf_fs.read_file(reader, p),
         );
-        let cert = match cert {
-            Err(e) if crate::keys::evidence::fatal_read_of(reader, &e) => return Err(e),
-            cert => cert.ok(),
-        };
+        let cert = crate::keys::evidence::survivable(cert, reader)?;
         let cert_major = cert
             .as_deref()
             .and_then(crate::aacs::inf::parse_content_cert)

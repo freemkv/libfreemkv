@@ -72,10 +72,9 @@ pub(super) fn aacs_hidden_content(
     let mut files: Vec<&udf::DirEntry> = dir.entries.iter().filter(content).collect();
     files.sort_by_key(|e| std::cmp::Reverse(e.size));
     for file in files.into_iter().take(HIDDEN_AACS_FILES) {
-        let extents = match udf_fs.extents_abs_at(reader, file.meta_lba) {
-            Ok(extents) => extents,
-            Err(e) if crate::keys::evidence::fatal_read_of(reader, &e) => return Err(e),
-            Err(_) => continue,
+        let extents = udf_fs.extents_abs_at(reader, file.meta_lba);
+        let Some(extents) = crate::keys::evidence::survivable(extents, reader)? else {
+            continue;
         };
         // The longest recorded run, cut to the file's 3-sector unit grid for a BD.
         let (mut off, mut run) = (0u64, (0u32, 0u32));

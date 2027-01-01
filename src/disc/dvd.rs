@@ -3,7 +3,7 @@
 use super::selection_partition::Reach;
 use super::*;
 use crate::ifo;
-use crate::keys::evidence::fatal_read_of;
+use crate::keys::evidence::{fatal_read_of, survivable};
 use crate::sector::SectorSource;
 use crate::udf;
 
@@ -79,13 +79,10 @@ fn walk_units(
         let Some(lba) = vob_start.checked_add(at) else {
             return Ok(None);
         };
-        match reader.read_sectors(lba, 1, &mut buf, false) {
-            Ok(n) if n >= buf.len() => {}
-            // Not a damaged chain: the cell's whole range would add another program's units.
-            Err(e) if fatal_read_of(reader, &e) => return Err(e),
-            Ok(_) | Err(_) => return Ok(None),
-        }
-        if !is_nav_pack(&buf) {
+        let read = reader.read_sectors(lba, 1, &mut buf, false);
+        // A fatal read is no damaged chain: the cell's whole range would add another
+        // program's units.
+        if survivable(read, reader)?.is_none_or(|n| n < buf.len()) || !is_nav_pack(&buf) {
             return Ok(None);
         }
         let word = |o: usize| u32::from_be_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);

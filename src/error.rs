@@ -1713,6 +1713,15 @@ impl Error {
         }
     }
 
+    // A command the drive gave no SCSI status for: a timeout, a wedged bridge, a dead bus.
+    pub(crate) fn transport(opcode: u8) -> Self {
+        Error::ScsiError {
+            opcode,
+            status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+            sense: None,
+        }
+    }
+
     /// The sense the drive returned, from an [`Error::ScsiError`] or an [`Error::DiscRead`]. `None`
     /// for every other variant, and where no sense was delivered (a transport failure, a short
     /// read).
