@@ -439,11 +439,7 @@ impl<S: SectorSource + ?Sized> SectorSource for BufferedSectorReader<'_, S> {
                     }
                 }
                 if got? < SECTOR_BYTES {
-                    return Err(crate::error::Error::DiscRead {
-                        sector: u64::from(lba),
-                        status: None,
-                        sense: None,
-                    });
+                    return Err(crate::error::Error::unread(lba));
                 }
                 have = 1;
             }

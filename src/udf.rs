@@ -315,11 +315,7 @@ pub(crate) fn read_filesystem_buffered<S: SectorSource + ?Sized>(
 /// `DiscRead`.
 fn read_sector(reader: &mut dyn SectorSource, lba: u32, buf: &mut [u8]) -> Result<()> {
     if reader.read_sectors(lba, 1, buf, true)? < SECTOR_BYTES {
-        return Err(Error::DiscRead {
-            sector: lba as u64,
-            status: None,
-            sense: None,
-        });
+        return Err(Error::unread(lba));
     }
     Ok(())
 }

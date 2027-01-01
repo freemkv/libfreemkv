@@ -1703,6 +1703,16 @@ impl Error {
         })
     }
 
+    /// A [`Error::DiscRead`] with no status and no sense: `sector` was not read, and no drive
+    /// answer says why (a short read, a damaged structure, a limit reached).
+    pub fn unread(sector: impl Into<u64>) -> Self {
+        Error::DiscRead {
+            sector: sector.into(),
+            status: None,
+            sense: None,
+        }
+    }
+
     /// The sense the drive returned, from an [`Error::ScsiError`] or an [`Error::DiscRead`]. `None`
     /// for every other variant, and where no sense was delivered (a transport failure, a short
     /// read).

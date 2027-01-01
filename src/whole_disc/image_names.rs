@@ -76,11 +76,7 @@ impl<S: SectorSource> Masked<S> {
             .iter()
             .find(|&&(s, n)| (s as u64) < end && s as u64 + n as u64 > lba as u64)
         {
-            return Err(Error::DiscRead {
-                sector: s.max(lba) as u64,
-                status: None,
-                sense: None,
-            });
+            return Err(Error::unread(s.max(lba)));
         }
         Ok(())
     }
@@ -156,11 +152,7 @@ pub fn plan_image_names(path: &Path, unreadable: &[(u32, u32)]) -> Result<Option
             None => {
                 let mut bytes = Box::new([0u8; SECTOR_BYTES]);
                 if src.read_sectors(patch.lba, 1, &mut bytes[..], true)? != SECTOR_BYTES {
-                    return Err(Error::DiscRead {
-                        sector: patch.lba as u64,
-                        status: None,
-                        sense: None,
-                    });
+                    return Err(Error::unread(patch.lba));
                 }
                 sectors.push((patch.lba, bytes));
                 sectors.len() - 1

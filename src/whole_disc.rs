@@ -287,11 +287,7 @@ pub(crate) fn content_files_noting(
         }
         total += extents.len();
         if total > crate::udf::MAX_STREAM_EXTENTS {
-            return Err(Error::DiscRead {
-                sector: u64::from(fs.metadata_start()),
-                status: None,
-                sense: None,
-            });
+            return Err(Error::unread(fs.metadata_start()));
         }
         if !extents.is_empty() {
             files.push(extents);
@@ -606,11 +602,7 @@ impl<S: SectorSource> SectorSource for UnitAligned<S> {
                 let Some((s, n, anchor)) = span_at(&self.spans, cur) else {
                     // Outside every content span: a plain read up to the next span.
                     if let Some(sector) = self.hidden_streams {
-                        return Err(Error::DiscRead {
-                            sector: sector.into(),
-                            status: None,
-                            sense: None,
-                        });
+                        return Err(Error::unread(sector));
                     }
                     let i = self.spans.partition_point(|&(s, _, _)| s as u64 <= cur);
                     let next = self

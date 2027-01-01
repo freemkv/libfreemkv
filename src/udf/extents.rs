@@ -26,19 +26,11 @@ impl MetaMap {
     pub(super) fn to_abs_bounded(&self, mut rel: u32) -> Result<u32> {
         for &(start, sectors) in &self.0 {
             if rel < sectors {
-                return start.checked_add(rel).ok_or(Error::DiscRead {
-                    sector: start as u64,
-                    status: None,
-                    sense: None,
-                });
+                return start.checked_add(rel).ok_or(Error::unread(start));
             }
             rel -= sectors;
         }
-        Err(Error::DiscRead {
-            sector: self.start() as u64,
-            status: None,
-            sense: None,
-        })
+        Err(Error::unread(self.start()))
     }
 
     pub(super) fn to_abs(&self, rel: u32) -> Result<u32> {
@@ -46,19 +38,11 @@ impl MetaMap {
         let last = self.0.len().saturating_sub(1);
         for (i, &(start, n)) in self.0.iter().enumerate() {
             if rel < n || i == last {
-                return start.checked_add(rel).ok_or(Error::DiscRead {
-                    sector: start as u64,
-                    status: None,
-                    sense: None,
-                });
+                return start.checked_add(rel).ok_or(Error::unread(start));
             }
             rel -= n;
         }
-        Err(Error::DiscRead {
-            sector: 0,
-            status: None,
-            sense: None,
-        })
+        Err(Error::unread(0u64))
     }
 }
 
@@ -109,14 +93,8 @@ impl UdfFs {
             .iter()
             .find(|e| e.recorded)
             .copied()
-            .ok_or(Error::DiscRead {
-                // Diagnostic sector only; meta_to_abs can overflow on a crafted
-                // meta_lba, in which case 0 is a harmless placeholder for the
-                // error-context field.
-                sector: self.meta_to_abs(meta_lba).unwrap_or(0) as u64,
-                status: None,
-                sense: None,
-            })
+            // Diagnostic sector only: 0 where a crafted `meta_lba` overflows.
+            .ok_or(Error::unread(self.meta_to_abs(meta_lba).unwrap_or(0)))
     }
 
     // If this ICB embeds its data inline (ICB Tag flags low 3 bits == 3), return those bytes;
@@ -140,11 +118,7 @@ impl UdfFs {
             return Ok(None);
         }
         // For an embedded file the allocation-descriptor field holds the data itself.
-        let (at, len) = ad_field(&icb, tag).ok_or(Error::DiscRead {
-            sector: icb_abs as u64,
-            status: None,
-            sense: None,
-        })?;
+        let (at, len) = ad_field(&icb, tag).ok_or(Error::unread(icb_abs))?;
         Ok(Some(icb[at..at + len].to_vec()))
     }
 
@@ -174,11 +148,7 @@ impl UdfFs {
         let tag = u16::from_le_bytes([icb[0], icb[1]]);
 
         // Extended File Entry (UDF 2.50, used by BD-ROM) or standard File Entry.
-        let bad_entry = || Error::DiscRead {
-            sector: icb_abs as u64,
-            status: None,
-            sense: None,
-        };
+        let bad_entry = || Error::unread(icb_abs);
         if !matches!(tag, 261 | 266) {
             return Err(bad_entry());
         }
@@ -325,11 +295,7 @@ impl UdfFs {
         read_sector(reader, abs, &mut icb)?;
         match u16::from_le_bytes([icb[0], icb[1]]) {
             261 | 266 => Ok(info_length(&icb)),
-            _ => Err(Error::DiscRead {
-                sector: u64::from(abs),
-                status: None,
-                sense: None,
-            }),
+            _ => Err(Error::unread(abs)),
         }
     }
 
@@ -356,11 +322,7 @@ impl UdfFs {
             let abs = self
                 .partition_start
                 .checked_add(ext.lba)
-                .ok_or(Error::DiscRead {
-                    sector: self.partition_start as u64,
-                    status: None,
-                    sense: None,
-                })?;
+                .ok_or(Error::unread(self.partition_start))?;
             out.push(AbsExtent {
                 lba: abs,
                 len: ext.len,

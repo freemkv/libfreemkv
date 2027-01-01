@@ -1754,21 +1754,13 @@ impl Drive {
         // `count * 2048`, and without this an undersized buffer PANICKED out of the
         // public `read`/`read_fua` instead of returning `Err(DiscRead)` like the single-chunk path.
         if buf.len() < count as usize * 2048 {
-            return Err(Error::DiscRead {
-                sector: lba as u64,
-                status: None,
-                sense: None,
-            });
+            return Err(Error::unread(lba));
         }
         // The whole range must be addressable: READ(10) carries a 32-bit LBA, so a
         // request crossing `u32::MAX` has no valid CDB. `lba + done` was unchecked —
         // a debug panic, or in release a wrap to a low LBA read and returned as requested.
         if lba.checked_add(count.saturating_sub(1)).is_none() {
-            return Err(Error::DiscRead {
-                sector: lba as u64,
-                status: None,
-                sense: None,
-            });
+            return Err(Error::unread(lba));
         }
         let mut done: u32 = 0;
         let mut total: usize = 0;
@@ -1852,11 +1844,7 @@ impl Drive {
                     code = crate::error::E_DISC_READ,
                     "READ(10) returned GOOD status with a residual underrun; refusing the short transfer"
                 );
-                Err(Error::DiscRead {
-                    sector: lba as u64,
-                    status: None,
-                    sense: None,
-                })
+                Err(Error::unread(lba))
             }
             Err(Error::Halted) => Err(Error::Halted),
             // No sector failed, so this must not pass for a bad one, which readers may blank.

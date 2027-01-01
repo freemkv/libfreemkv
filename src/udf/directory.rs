@@ -30,11 +30,7 @@ pub(super) const MAX_AD_BLOCKS: usize = 256;
 pub(super) fn charge_dir_sectors(dir_sectors: &mut u32, n: u32, meta: &MetaMap) -> Result<()> {
     *dir_sectors = dir_sectors.saturating_add(n);
     if *dir_sectors > MAX_TOTAL_DIR_SECTORS {
-        return Err(Error::DiscRead {
-            sector: meta.start() as u64,
-            status: None,
-            sense: None,
-        });
+        return Err(Error::unread(meta.start()));
     }
     Ok(())
 }
@@ -149,11 +145,7 @@ pub(super) fn walk_directory(
     // What was read is no folder's File Entry. Below the root that costs the folder alone (logged
     // as a broken chain), and not what a drive that gives no answer costs (`damage_cost`).
     let broken = || match depth {
-        0 => Error::DiscRead {
-            sector: icb_abs as u64,
-            status: None,
-            sense: None,
-        },
+        0 => Error::unread(icb_abs),
         _ => Error::UdfAdChainTooLong,
     };
 
@@ -268,21 +260,13 @@ pub(super) fn walk_directory(
                 let add = sector_count as usize * SECTOR_BYTES;
                 sectors_read = sectors_read.saturating_add(sector_count);
                 if sectors_read > MAX_DIR_BYTES / SECTOR_BYTES as u32 {
-                    return Err(Error::DiscRead {
-                        sector: meta.start() as u64,
-                        status: None,
-                        sense: None,
-                    });
+                    return Err(Error::unread(meta.start()));
                 }
                 charge_dir_sectors(dir_sectors, sector_count, meta)?;
                 let base = dir_data.len();
                 dir_data.resize(base + add, 0);
                 for s in 0..sector_count {
-                    let rel = data_lba.checked_add(s).ok_or(Error::DiscRead {
-                        sector: meta.start() as u64,
-                        status: None,
-                        sense: None,
-                    })?;
+                    let rel = data_lba.checked_add(s).ok_or(Error::unread(meta.start()))?;
                     let abs = meta.to_abs(rel)?;
                     let o = base + s as usize * SECTOR_BYTES;
                     read_sector(reader, abs, &mut dir_data[o..o + SECTOR_BYTES])?;
@@ -387,11 +371,7 @@ pub(super) fn walk_directory(
                 // enumerate an astronomically large tree.
                 *budget = budget.saturating_add(1);
                 if *budget > MAX_TOTAL_DIR_ENTRIES {
-                    return Err(Error::DiscRead {
-                        sector: meta.start() as u64,
-                        status: None,
-                        sense: None,
-                    });
+                    return Err(Error::unread(meta.start()));
                 }
 
                 // Leaf FEs are read only for sizes, which only `read_name_patches` omits. A damaged

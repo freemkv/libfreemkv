@@ -231,13 +231,7 @@ pub(super) fn open_volume(
     let mut meta_file_entry: Option<u32> = None;
     let mut meta_mirror = None;
     let metadata_start = if num_partition_maps >= 2 {
-        let lvd_sec = lvd_sector.ok_or_else(|| {
-            sweep_err.take().unwrap_or(Error::DiscRead {
-                sector: 0,
-                status: None,
-                sense: None,
-            })
-        })?;
+        let lvd_sec = lvd_sector.ok_or_else(|| sweep_err.take().unwrap_or(Error::unread(0u64)))?;
 
         // Read LVD to check partition map type
         let mut lvd = [0u8; SECTOR_BYTES];
@@ -466,11 +460,7 @@ pub(super) fn decode_metadata_file_extents(
     fe_lba: u32,
     bounded: bool,
 ) -> Result<(Vec<(u32, u32)>, u32)> {
-    let bad = Error::DiscRead {
-        sector: fe_lba as u64,
-        status: None,
-        sense: None,
-    };
+    let bad = Error::unread(fe_lba);
     let ea_at = if bounded {
         match u16::from_le_bytes([fe[0], fe[1]]) {
             261 => 168,
@@ -540,11 +530,9 @@ pub(super) fn decode_metadata_file_extents(
             fe[lba_off + 2],
             fe[lba_off + 3],
         ]);
-        let abs = partition_start.checked_add(pos).ok_or(Error::DiscRead {
-            sector: partition_start as u64,
-            status: None,
-            sense: None,
-        })?;
+        let abs = partition_start
+            .checked_add(pos)
+            .ok_or(Error::unread(partition_start))?;
         if i == 0 {
             first_bytes = len;
         }
