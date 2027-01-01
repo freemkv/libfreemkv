@@ -146,6 +146,14 @@ fn is_excluded(name: &str) -> bool {
     name.starts_with('.') || name.ends_with(".partial")
 }
 
+// Logs the host path an I/O error is about: `IoError` carries none.
+fn io_at(path: &Path) -> impl Fn(std::io::Error) -> Error + '_ {
+    move |e| {
+        tracing::warn!(target: "freemkv::dirimage", path = ?path, error = %e, "cannot read from the source folder");
+        Error::from(e)
+    }
+}
+
 fn walk(dir: &Path, disc_path: &str, depth: u32, entries: &mut usize) -> Result<DirNode> {
     if depth > MAX_DEPTH {
         return Err(Error::DirImageTooLarge);
@@ -162,9 +170,9 @@ fn walk(dir: &Path, disc_path: &str, depth: u32, entries: &mut usize) -> Result<
     };
 
     let mut read: Vec<_> = std::fs::read_dir(dir)
-        .map_err(Error::from)?
+        .map_err(io_at(dir))?
         .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(Error::from)?;
+        .map_err(io_at(dir))?;
     // Deterministic order: the same folder must always produce the same image
     // (readdir order is filesystem- and even mount-dependent).
     read.sort_by_key(|e| e.file_name());
@@ -177,7 +185,7 @@ fn walk(dir: &Path, disc_path: &str, depth: u32, entries: &mut usize) -> Result<
         // `file_type()` does NOT follow symlinks; `metadata()` does. A symlink to
         // a file is materialized as that file; a symlink to a directory is
         // skipped — following one can loop, and UDF has no link this maps onto.
-        let ft = entry.file_type().map_err(Error::from)?;
+        let ft = entry.file_type().map_err(io_at(&entry.path()))?;
         let child_path = format!("{}/{}", disc_path.trim_end_matches('/'), name);
         // A FID records the encoded name length in one byte; a longer name would wrap it and
         // desynchronise the directory. 255 ASCII bytes (legal on ext4, APFS and NTFS) are one too
@@ -228,7 +236,7 @@ fn walk(dir: &Path, disc_path: &str, depth: u32, entries: &mut usize) -> Result<
                     );
                     continue;
                 }
-                Err(e) => return Err(Error::from(e)),
+                Err(e) => return Err(io_at(&entry.path())(e)),
             };
             if !meta.is_file() {
                 // Not a plain file after following the link: commonly a SYMLINK TO A
@@ -358,13 +366,13 @@ fn read_head(path: &Path, disc_path: &str, n: usize) -> Result<Vec<u8>> {
     // `read_exact`, not `read`: a single `read` may legally return fewer bytes on
     // a network/FUSE mount (a NAS-hosted backup is normal here). A short buffer
     // records NO constraint, so the rip reads the wrong sectors at exit 0.
-    let mut f = std::fs::File::open(path).map_err(Error::from)?;
+    let mut f = std::fs::File::open(path).map_err(io_at(path))?;
     f.read_exact(&mut buf).map_err(|e| match e.kind() {
         // A short IFO cannot resolve placement; other errors stay retryable IoError.
         std::io::ErrorKind::UnexpectedEof => Error::DirImagePlacement {
             path: disc_path.to_string(),
         },
-        _ => Error::from(e),
+        _ => io_at(path)(e),
     })?;
     Ok(buf)
 }

@@ -82,7 +82,8 @@ impl std::fmt::Debug for DirImage {
 impl DirImage {
     /// Plan and encode an image over `root`.
     ///
-    /// Layout errors are decided here, at plan time, and name the file responsible. A file is
+    /// Layout errors are decided here, at plan time, and name the file responsible; for an I/O
+    /// error the log names it. A file is
     /// opened only when it is read: one that cannot be opened fails that read, and the log
     /// names it.
     pub fn open(root: &Path) -> Result<Self> {
