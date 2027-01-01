@@ -444,21 +444,6 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
         self
     }
 
-    /// Replace the configured keys without unwrapping the decorator. Nothing in this crate
-    /// does. Only the keys change: a key ring's map and on-arrival proof stay installed. For
-    /// new construction prefer [`new`].
-    ///
-    /// [`new`]: Self::new
-    pub fn set_keys(&mut self, keys: DecryptKeys) {
-        self.keys = keys;
-    }
-
-    /// Drop the unit base: AACS content reads fail loud until
-    /// [`set_unit_base`](SectorSource::set_unit_base) anchors the next one.
-    pub fn clear_unit_base(&mut self) {
-        self.unit_base = None;
-    }
-
     /// Encrypted data this reader lost so far, in 6144-byte AACS units, rounded up (a pack is a
     /// third of one): AACS data and, in a DVD title read, CSS packs that no key opens, blanked
     /// (zero-filled) or left as they are where nothing can judge them; and, in a whole-disc read,
