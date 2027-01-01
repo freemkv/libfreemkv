@@ -8,8 +8,9 @@
 //! A playlist's streams are its primary PlayItem's STN table plus the PIDs only other
 //! PlayItems list, each compared with the clip that carries it. Only a primary clip whose
 //! STN kept a stream is audited in full; any other clip gets rows for the PIDs it added and
-//! no others (CLPI-only means a real orphan PID, not "never compared"). A clip whose CLPI
-//! cannot be read gets no rows.
+//! no others (CLPI-only means a real orphan PID, not "never compared"). A PID that
+//! a later PlayItem's own STN table may list gets no CLPI-only row. A clip whose CLPI cannot be
+//! read gets no rows.
 //!
 //! [`audit`] returns [`ClpiVsMplsAudit`]; diagnostic only, not used by
 //! label selection.
@@ -153,13 +154,16 @@ pub fn audit(reader: &mut dyn SectorSource, udf: &UdfFs) -> ClpiVsMplsAudit {
     let mut covered: BTreeSet<String> = BTreeSet::new();
     // A playlist was not read whole.
     let mut lost = false;
-    let every = |_: &str| true;
+    // Streams a play item may list although the merged table does not show it: a repeated PID
+    // is kept for one clip only, and a second primary video is not kept at all.
+    let mut repeated: BTreeSet<(String, u16)> = BTreeSet::new();
+    let mut later: BTreeSet<String> = BTreeSet::new();
     for_each_dir_file(
         reader,
         udf,
         "/BDMV/PLAYLIST",
         ".mpls",
-        every,
+        |_| true,
         |name, data| {
             let Some(pl) = data.and_then(|d| crate::mpls::parse(&d).ok()) else {
                 tracing::warn!(file = ?name, "clpi audit: playlist cannot be read, not compared");
@@ -179,6 +183,29 @@ pub fn audit(reader: &mut dyn SectorSource, udf: &UdfFs) -> ClpiVsMplsAudit {
             // A primary clip is covered only if its STN kept a stream to compare.
             if let Some(clip_id) = primary.filter(|_| primary_listed) {
                 covered.insert(clip_id.to_string());
+            }
+            let clips: BTreeSet<&str> = pl
+                .play_items
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != pl.primary_play_item)
+                .map(|(_, item)| item.clip_id.as_str())
+                .collect();
+            for clip in clips {
+                for s in pl.streams.iter().filter(|s| s.pid != 0) {
+                    if repeated.len() >= MAX_AUDIT_ENTRIES {
+                        if !mpls.cut {
+                            tracing::warn!(
+                                "clpi audit: too many play items, orphans are not reported"
+                            );
+                        }
+                        // As for a full table: a key missing from it proves nothing.
+                        mpls.cut = true;
+                        return;
+                    }
+                    repeated.insert((clip.to_string(), s.pid));
+                }
+                later.insert(clip.to_string());
             }
         },
     );
@@ -212,6 +239,19 @@ pub fn audit(reader: &mut dyn SectorSource, udf: &UdfFs) -> ClpiVsMplsAudit {
         },
     );
 
+    let may_be_listed = |k: &(String, u16)| {
+        use crate::consts::coding_type as c;
+        let video = |coding: u8| {
+            matches!(
+                coding,
+                c::MPEG2_VIDEO | c::H264 | c::H264_MVC | c::HEVC | c::VC1
+            )
+        };
+        repeated.contains(k)
+            || (later.contains(&k.0)
+                && clpi.by_key.get(k).is_some_and(|(coding, _)| video(*coding)))
+    };
+
     // Merge views over auditable clips (those a primary STN describes).
     let mut keys: BTreeSet<&(String, u16)> = clpi
         .by_key
@@ -225,6 +265,7 @@ pub fn audit(reader: &mut dyn SectorSource, udf: &UdfFs) -> ClpiVsMplsAudit {
         // A side that was cut, or a playlist that was not read whole, cannot show that the
         // other side's key is missing from it.
         .filter(|k| !(mpls.cut || lost) || mpls.by_key.contains_key(*k))
+        .filter(|k| mpls.by_key.contains_key(*k) || !may_be_listed(k))
         .filter(|k| !clpi.cut || clpi.by_key.contains_key(*k))
         .map(|key| {
             let clpi = clpi.by_key.get(key);
