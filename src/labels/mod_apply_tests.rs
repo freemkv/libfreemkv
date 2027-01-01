@@ -333,9 +333,8 @@ fn dtsx_hint_consistent_with_dts_hd_carriers() {
     assert!(codec_hint_consistent("DTS:X", &Codec::DtsHdMa));
     assert!(codec_hint_consistent("DTS-X 7.1", &Codec::DtsHdHr));
     assert!(codec_hint_consistent("dtsx", &Codec::DtsHdMa));
-    // It still names the DTS family, so plain-DTS streams remain
-    // consistent (family match) — never discarded.
-    assert!(codec_hint_consistent("DTS:X", &Codec::Dts));
+    // A plain DTS stream carries no DTS:X: the hint is a mis-bind, as Atmos is on AC-3.
+    assert!(!codec_hint_consistent("DTS:X", &Codec::Dts));
     // But a DTS:X hint on a non-DTS stream is a genuine mismatch.
     assert!(!codec_hint_consistent("DTS:X", &Codec::TrueHd));
     assert!(!codec_hint_consistent("DTS:X", &Codec::Ac3Plus));
@@ -2007,4 +2006,31 @@ fn a_variant_beside_a_codec_hint_states_no_provisional_layout() {
         };
         assert_eq!(a.label, want, "{hint}");
     }
+}
+
+#[test]
+fn a_secondary_dts_express_track_keeps_its_name() {
+    for (secondary, want) in [(true, "DTS Express"), (false, "DTS-HD High Resolution 2.0")] {
+        let mut stream = audio(0x1A00, Codec::DtsHdHr, AudioChannels::Stereo, "eng");
+        if let Stream::Audio(a) = &mut stream {
+            a.secondary = secondary;
+        }
+        let mut titles = vec![title_with(vec![stream])];
+        apply_labels(&[audio_label(1, "eng", "DTS Express", "")], &mut titles);
+        let Stream::Audio(a) = &titles[0].streams[0] else {
+            panic!("expected audio stream");
+        };
+        assert_eq!(a.label, want, "secondary: {secondary}");
+    }
+}
+
+#[test]
+fn a_dtsx_hint_does_not_name_a_plain_dts_track() {
+    let stream = audio(0x1100, Codec::Dts, AudioChannels::Surround51, "eng");
+    let mut titles = vec![title_with(vec![stream])];
+    apply_labels(&[audio_label(1, "eng", "dtsx", "")], &mut titles);
+    let Stream::Audio(a) = &titles[0].streams[0] else {
+        panic!("expected audio stream");
+    };
+    assert_eq!(a.label, "DTS 5.1");
 }

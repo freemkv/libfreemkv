@@ -828,6 +828,12 @@ thread_local! {
     static DESCRIPTORS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+// How many labels `title_labels` has bound on this thread.
+#[cfg(test)]
+thread_local! {
+    static LABELS_BOUND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 // What this class's `<clinit>` states it lists: its audio `CodingType` reads, whether it lists
 // subtitles (a subtitle `CodingType`, or a constructor taking a Language and no `CodingType`),
 // and whether it builds an object from any master enum.
@@ -1887,6 +1893,8 @@ fn title_labels(
                 continue;
             }
             for label in &table.labels {
+                #[cfg(test)]
+                LABELS_BOUND.with(|n| n.set(n.get() + 1));
                 let Some((_, stream, _)) = slot(label) else {
                     continue;
                 };

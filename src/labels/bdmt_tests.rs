@@ -535,7 +535,8 @@ fn decoded_text_is_not_markup() {
 
 #[test]
 fn a_title_file_that_is_not_utf8_is_logged() {
-    let (mut disc, udf) = disc_with_dl(&[("bdmt_eng.xml", b"\xff\xfe<\0".to_vec())], true);
+    let bad = b"<d><di:name>\xe9</di:name></d>".to_vec();
+    let (mut disc, udf) = disc_with_dl(&[("bdmt_eng.xml", bad)], true);
     let (got, events) = crate::testlog::capture(|| parse(&mut disc, &udf));
     assert!(got.is_none());
     assert!(
@@ -543,4 +544,24 @@ fn a_title_file_that_is_not_utf8_is_logged() {
             && e.fields.iter().any(|(_, v)| v.contains("bdmt_eng.xml"))),
         "{events:?}"
     );
+}
+
+#[test]
+fn a_utf16_title_file_is_read() {
+    let xml = "<d><di:name>Aurora</di:name><di:setNumber>1</di:setNumber>\
+               <di:numSets>2</di:numSets></d>";
+    for (bom, little) in [([0xFF, 0xFE], true), ([0xFE, 0xFF], false)] {
+        let mut bytes = bom.to_vec();
+        bytes.extend(xml.encode_utf16().flat_map(|u| {
+            if little {
+                u.to_le_bytes()
+            } else {
+                u.to_be_bytes()
+            }
+        }));
+        let (mut disc, udf) = disc_with_dl(&[("bdmt_eng.xml", bytes)], true);
+        let got = parse(&mut disc, &udf).expect("titles");
+        assert_eq!(got.titles["eng"], "Aurora");
+        assert_eq!(got.disc_number, Some((1, 2)));
+    }
 }

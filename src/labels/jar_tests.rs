@@ -1057,3 +1057,15 @@ fn in_place_jar_reads_are_bounded_per_scan() {
         );
     });
 }
+
+#[test]
+fn a_jar_is_parsed_once_when_first_visited() {
+    let jar = stored_zip_of(&[("a/b".to_string(), vec![0x5A; 16])]);
+    let (mut disc, udf) = disc_with_jar(jar);
+    with_jar_cache(|| {
+        ZIPS_PARSED.with(|n| n.set(0));
+        let seen: Option<()> = for_each_jar(&mut disc, &udf, |_, _| Some(()));
+        assert!(seen.is_some());
+        assert_eq!(ZIPS_PARSED.with(|n| n.get()), 1);
+    });
+}

@@ -139,6 +139,18 @@ fn charge_read(n: u64) -> bool {
     })
 }
 
+// How many archives `open_zip` has parsed on this thread.
+#[cfg(test)]
+thread_local! {
+    static ZIPS_PARSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn open_zip<R: Read + Seek>(source: R) -> Option<ZipArchive<R>> {
+    #[cfg(test)]
+    ZIPS_PARSED.with(|n| n.set(n.get() + 1));
+    ZipArchive::new(source).ok()
+}
+
 // The whole jar of `entry` in `/BDMV/JAR`: from the active cache, else read (and cached).
 fn load_jar(
     reader: &mut dyn SectorSource,
@@ -167,7 +179,7 @@ fn load_jar(
             return None;
         }
     };
-    let jar = ZipArchive::new(Cursor::new(bytes.clone())).ok();
+    let jar = open_zip(Cursor::new(bytes.clone()));
     let loaded = LoadedJar { bytes, jar };
     JAR_CACHE.with(|c| {
         if let Some(cache) = c.borrow_mut().as_mut() {
@@ -309,7 +321,7 @@ where
                 };
                 ZipArchive::with_config(known, s).ok()
             }
-            None => ZipArchive::new(s).ok(),
+            None => open_zip(s),
         });
         if let Some(r) = f(&entry.name, archive.as_mut()) {
             return Some(r);

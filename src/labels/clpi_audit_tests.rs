@@ -738,3 +738,91 @@ fn a_video_a_later_play_item_may_list_is_no_orphan() {
     let a = audit(&mut disc, &udf);
     assert_eq!(a.class_counts(), (0, 0, 2, 0), "{:?}", a.rows);
 }
+
+#[test]
+fn too_many_later_clips_hide_orphans() {
+    use super::super::clpi_orphan_tests::build_clpi;
+    use crate::consts::coding_type as c;
+    let (mut disc, udf) = audit_disc(
+        &[(
+            "00001.clpi",
+            build_clpi(&[(0x1100, c::TRUEHD, "eng"), (0x1200, c::PG, "eng")]),
+        )],
+        &[
+            (
+                "00800.mpls",
+                build_mpls_stn(&[b"00001"], Some((0x1100, c::TRUEHD, b"eng"))),
+            ),
+            (
+                "00801.mpls",
+                build_mpls_stn(&[b"00002", b"00003", b"00004", b"00005"], None),
+            ),
+        ],
+    );
+    let a = audit_within(&mut disc, &udf, 2);
+    assert_eq!(a.class_counts(), (0, 0, 1, 0), "{:?}", a.rows);
+}
+
+// `(clip, seconds, PG PIDs, picture-in-picture PG PIDs)` of one PlayItem.
+type PgItem<'a> = (&'a [u8; 5], u32, &'a [u16], &'a [u16]);
+
+// An MPLS whose PlayItems each list the TrueHD stream 0x1100 and their own PG streams.
+fn build_mpls_pg(items: &[PgItem<'_>]) -> Vec<u8> {
+    use crate::consts::coding_type as c;
+    let mut pl = vec![0u8; 6];
+    pl.extend_from_slice(&(items.len() as u16).to_be_bytes());
+    pl.extend_from_slice(&[0u8; 2]);
+    for (clip, secs, pg, pip) in items {
+        let mut item = clip.to_vec();
+        item.extend_from_slice(b"M2TS");
+        item.extend_from_slice(&[0u8; 3]);
+        item.extend_from_slice(&0u32.to_be_bytes());
+        item.extend_from_slice(&(secs * 45_000).to_be_bytes());
+        item.extend_from_slice(&[0u8; 12]); // UO mask, misc, still
+        let mut stn = [0u8; 16];
+        stn[5] = 1;
+        stn[6] = pg.len() as u8;
+        stn[10] = pip.len() as u8;
+        item.extend_from_slice(&stn);
+        item.extend_from_slice(&[3, 0x01, 0x11, 0x00, 5, c::TRUEHD, 0x61]);
+        item.extend_from_slice(b"eng");
+        for pid in pg.iter().chain(pip.iter()) {
+            item.extend_from_slice(&[3, 0x01]);
+            item.extend_from_slice(&pid.to_be_bytes());
+            item.extend_from_slice(&[5, c::PG, b'e', b'n', b'g', 0]);
+        }
+        pl.extend_from_slice(&(item.len() as u16).to_be_bytes());
+        pl.extend_from_slice(&item);
+    }
+    let pl_len = (pl.len() - 4) as u32;
+    pl[0..4].copy_from_slice(&pl_len.to_be_bytes());
+    let mut buf = b"MPLS0200".to_vec();
+    buf.extend_from_slice(&40u32.to_be_bytes());
+    buf.extend_from_slice(&[0u8; 28]);
+    buf.extend_from_slice(&pl);
+    buf
+}
+
+// The audit of two clips that both carry the audio stream and the subtitle 0x1205.
+fn audit_pg(items: &[PgItem<'_>]) -> ClpiVsMplsAudit {
+    use super::super::clpi_orphan_tests::build_clpi;
+    use crate::consts::coding_type as c;
+    let clpi = || build_clpi(&[(0x1100, c::TRUEHD, "eng"), (0x1205, c::PG, "eng")]);
+    let (mut disc, udf) = audit_disc(
+        &[("00001.clpi", clpi()), ("00002.clpi", clpi())],
+        &[("00800.mpls", build_mpls_pg(items))],
+    );
+    audit(&mut disc, &udf)
+}
+
+#[test]
+fn a_subtitle_only_a_later_item_lists_leaves_an_orphan() {
+    let a = audit_pg(&[(b"00001", 7000, &[], &[]), (b"00002", 20, &[0x1205], &[])]);
+    let row = a.rows.iter().find(|r| r.clip == "00001" && r.pid == 0x1205);
+    assert_eq!(
+        row.map(|r| r.class()),
+        Some(ClpiVsMplsClass::ClpiOnly),
+        "{:?}",
+        a.rows
+    );
+}

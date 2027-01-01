@@ -151,6 +151,11 @@ impl Side {
 /// A clip with no `.clpi` at all still shows as MPLS-only. When a playlist cannot be read whole,
 /// no CLPI-only row is reported: it may name the stream.
 pub fn audit(reader: &mut dyn SectorSource, udf: &UdfFs) -> ClpiVsMplsAudit {
+    audit_within(reader, udf, MAX_AUDIT_ENTRIES)
+}
+
+// `audit`, keeping at most `cap` repeated streams and `cap` later clips.
+fn audit_within(reader: &mut dyn SectorSource, udf: &UdfFs, cap: usize) -> ClpiVsMplsAudit {
     // MPLS first: each stream under the clip whose STN table lists it.
     let mut mpls = Side::default();
     let mut covered: BTreeSet<String> = BTreeSet::new();
@@ -193,7 +198,7 @@ pub fn audit(reader: &mut dyn SectorSource, udf: &UdfFs) -> ClpiVsMplsAudit {
                     if s.pid != 0
                         && s.coding_type == crate::consts::coding_type::PG
                         && pl.stream_clip_id(i) != Some(clip)
-                        && repeated.len() < MAX_AUDIT_ENTRIES
+                        && repeated.len() < cap
                     {
                         repeated.insert((clip.to_string(), s.pid));
                     }
@@ -209,7 +214,7 @@ pub fn audit(reader: &mut dyn SectorSource, udf: &UdfFs) -> ClpiVsMplsAudit {
             for clip in clips {
                 for s in pl.streams.iter().filter(|s| s.pid != 0) {
                     walked += 1;
-                    if repeated.len() >= MAX_AUDIT_ENTRIES || walked > MAX_AUDIT_PAIRS {
+                    if repeated.len() >= cap || walked > MAX_AUDIT_PAIRS {
                         if !mpls.cut {
                             tracing::warn!(
                                 "clpi audit: too many play items, orphans are not reported"

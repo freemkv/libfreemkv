@@ -546,3 +546,54 @@ fn stream_infos_are_capped_per_type() {
     let sp = audio_info("a", "ENG", "").repeat(5000);
     assert_eq!(parse_stream_infos(&sp).len(), 4096);
 }
+
+// Audio `a0` and `a1` in English (`a1` a commentary) and `a2` in French.
+fn two_english_one_french() -> String {
+    audio_info("a0", "ENG", "")
+        + &audio_info("a1", "ENG", "COMMENTARY")
+        + &audio_info("a2", "FRA", "")
+}
+
+const ENG_SUBTITLE: &str =
+    "<SubtitleStreamInfos><ID>s0</ID><LangInfoID>ENG</LangInfoID></SubtitleStreamInfos>";
+const MAPPED_SUBTITLE: &str =
+    "<SubtitlesStreams><StreamID>1</StreamID><StreamInfo_ID>s0</StreamInfo_ID></SubtitlesStreams>";
+
+// The audio and subtitle languages kept, and the confidence.
+fn languages_of(sp: &str, pc: &str) -> (Vec<String>, Vec<String>, crate::labels::Confidence) {
+    let (mut disc, udf) = jar_disc(&[("streamproperties.xml", sp), ("playbackconfig.xml", pc)]);
+    let got = parse(&mut disc, &udf).expect("labels");
+    let of = |kind: StreamLabelType| -> Vec<String> {
+        got.labels
+            .iter()
+            .filter(|l| l.stream_type == kind)
+            .map(|l| l.language.clone())
+            .collect()
+    };
+    (
+        of(StreamLabelType::Audio),
+        of(StreamLabelType::Subtitle),
+        got.confidence,
+    )
+}
+
+#[test]
+fn a_number_map_of_other_ids_is_a_lost_map() {
+    let pc = "<AudioStreams><StreamID>1</StreamID><StreamInfo_ID>x0</StreamInfo_ID></AudioStreams>\
+              <AudioStreams><StreamID>2</StreamID><StreamInfo_ID>x1</StreamInfo_ID></AudioStreams>";
+    let (audio, _, confidence) = languages_of(&two_english_one_french(), pc);
+    assert_eq!(audio, ["fra"]);
+    assert_eq!(confidence, crate::labels::Confidence::Medium);
+}
+
+#[test]
+fn each_type_has_its_own_lost_map() {
+    let sp = two_english_one_french() + ENG_SUBTITLE;
+    let pc = "<AudioStreams><StreamID>x</StreamID><StreamInfo_ID>a0</StreamInfo_ID></AudioStreams>"
+        .to_string()
+        + MAPPED_SUBTITLE;
+    let (audio, subtitles, confidence) = languages_of(&sp, &pc);
+    assert_eq!(audio, ["fra"]);
+    assert_eq!(subtitles, ["eng"]);
+    assert_eq!(confidence, crate::labels::Confidence::Medium);
+}

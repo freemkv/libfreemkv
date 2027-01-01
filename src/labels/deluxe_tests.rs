@@ -2968,7 +2968,8 @@ type SynStream = (u8, &'static str, Option<&'static str>);
 
 // A binding class in the shape that shares arrays through statics: each of `tables` is built
 // and stored by `putstatic`, then `Title(playlist, English, table)` is built per title. With
-// `unread_enum` each stream also takes a constant of an enum that is no master enum.
+// `unread_enum` each stream also takes a constant of an enum that is no master enum. An empty
+// language pushes `null`.
 fn title_class(tables: &[&[SynStream]], titles: &[(u16, usize)], unread_enum: bool) -> Vec<u8> {
     const AASTORE_OP: u8 = 0x53;
     let mut cp = Cp::new();
@@ -2982,8 +2983,13 @@ fn title_class(tables: &[&[SynStream]], titles: &[(u16, usize)], unread_enum: bo
         for (i, &(stn, language, purpose)) in table.iter().enumerate() {
             code.extend([DUP, BIPUSH, i as u8, NEW]);
             code.extend(slot);
-            code.extend([DUP, BIPUSH, stn, GETSTATIC]);
-            code.extend(cp.language(language));
+            code.extend([DUP, BIPUSH, stn]);
+            if language.is_empty() {
+                code.push(ACONST_NULL);
+            } else {
+                code.push(GETSTATIC);
+                code.extend(cp.language(language));
+            }
             let mut descriptor = String::from("(ILcom/bydeluxe/Lang;");
             if unread_enum {
                 let other = "Lcom/bydeluxe/Other;";
@@ -3520,9 +3526,8 @@ fn the_studio_search_reads_a_bounded_number_of_small_files() {
     assert!(!disc.reads.contains(&(PART_START + 5000)));
 }
 
-// Four `new Sub(slot, language, null)` bindings: the constructor names `CodingType`, so it
-// does not show that the class lists subtitles.
-fn null_coding_subtitle_class() -> Vec<u8> {
+// Four `new Sub(slot, language, coding)` bindings; `coding` pushes the CodingType.
+fn null_coding_subtitle_class(coding: &[u8]) -> Vec<u8> {
     let mut cp = Cp::new();
     let sub = cp.class("com/bydeluxe/Sub").to_be_bytes();
     let descriptor = "(ILcom/bydeluxe/Lang;Lorg/bluray/ti/CodingType;)V";
@@ -3533,7 +3538,8 @@ fn null_coding_subtitle_class() -> Vec<u8> {
         code.extend(sub);
         code.extend([DUP, BIPUSH, slot, GETSTATIC]);
         code.extend(cp.language(language));
-        code.extend([ACONST_NULL, INVOKESPECIAL]);
+        code.extend_from_slice(coding);
+        code.push(INVOKESPECIAL);
         code.extend(init);
         code.push(POP);
     }
@@ -3544,7 +3550,237 @@ fn null_coding_subtitle_class() -> Vec<u8> {
 // enum objects of its own.
 #[test]
 fn no_subtitle_class_is_guessed_beside_an_object_builder() {
-    let (mut disc, udf) = bd_disc(&screen_jar(null_coding_subtitle_class()), &[]);
+    let (mut disc, udf) = bd_disc(&screen_jar(null_coding_subtitle_class(&[ALOAD, 0])), &[]);
     let r = parse(&mut disc, &udf).expect("deluxe labels");
     assert_eq!(subtitle_numbers(&r), Vec::<u16>::new());
+}
+
+#[test]
+fn a_list_without_a_title_keeps_its_stated_slots() {
+    let table: &[SynStream] = &[
+        (1, "English", Some("Normal")),
+        (2, "French", Some("Normal")),
+        (4, "English", Some("Commentary")),
+    ];
+    let bind = title_class(&[table], &[], false);
+    let (mut disc, udf) = bd_disc(&title_jar(bind, true), &[]);
+    let r = parse(&mut disc, &udf).expect("deluxe labels");
+    let commentary: Vec<u16> = r
+        .labels
+        .iter()
+        .filter(|l| l.purpose == LabelPurpose::Commentary)
+        .map(|l| l.stream_number)
+        .collect();
+    assert_eq!(commentary, [4]);
+}
+
+#[test]
+fn a_title_list_in_menu_order_keeps_its_stated_slots() {
+    let table: &[SynStream] = &[
+        (1, "English", Some("Normal")),
+        (3, "English", Some("Commentary")),
+        (2, "English", Some("Descriptive")),
+    ];
+    let bind = title_class(&[table], &[(800, 0)], false);
+    let streams = [(0x1100, "eng"), (0x1101, "eng"), (0x1102, "eng")];
+    let playlist = audio_playlist(b"00001", &streams);
+    let (mut disc, udf) = bd_disc(&title_jar(bind, true), &[("00800.mpls", playlist)]);
+    let r = parse(&mut disc, &udf).expect("deluxe labels");
+    let bound: Vec<(LabelPurpose, u16, u16)> = r
+        .labels
+        .iter()
+        .filter_map(|l| {
+            let id = l.stream_id.as_ref()?;
+            Some((l.purpose, l.stream_number, id.pid))
+        })
+        .collect();
+    for want in [
+        (LabelPurpose::Commentary, 3, 0x1102),
+        (LabelPurpose::Descriptive, 2, 0x1101),
+    ] {
+        assert!(bound.contains(&want), "{bound:?}");
+    }
+}
+
+#[test]
+fn several_lists_with_gaps_give_no_labels() {
+    let normal = Some("Normal");
+    let second: &[SynStream] = &[(1, "English", normal), (2, "French", normal)];
+    let authored_gap: &[SynStream] = &[
+        (1, "English", normal),
+        (2, "French", normal),
+        (4, "English", normal),
+    ];
+    let unresolved: &[SynStream] = &[
+        (1, "English", normal),
+        (2, "", normal),
+        (3, "French", normal),
+    ];
+    for first in [authored_gap, unresolved] {
+        let bind = title_class(&[first, second], &[], false);
+        let (mut disc, udf) = bd_disc(&title_jar(bind, true), &[]);
+        let r = parse(&mut disc, &udf);
+        assert!(r.is_none(), "{:?}", r.map(|r| r.labels.len()));
+    }
+}
+
+#[test]
+fn an_unresolved_null_coding_binding_keeps_its_subtitle_slot() {
+    let ac3 = StackVal::CodingType("DOLBY_AC3_AUDIO".into());
+    let unresolved = Construction {
+        binding_type: "np".into(),
+        args: vec![StackVal::Unknown, StackVal::Null],
+    };
+    let got = types_and_numbers(&[
+        np(0, ac3),
+        np(0, StackVal::Null),
+        unresolved,
+        np(2, StackVal::Null),
+    ]);
+    assert_eq!(
+        got,
+        [
+            (StreamLabelType::Audio, 1),
+            (StreamLabelType::Subtitle, 1),
+            (StreamLabelType::Subtitle, 3)
+        ]
+    );
+}
+
+// One class building both lists: 12 audio streams, then 3 subtitles with a `null` CodingType.
+fn mixed_list_class() -> Vec<u8> {
+    let mut cp = Cp::new();
+    let slot = cp.class("com/bydeluxe/Slot").to_be_bytes();
+    let descriptor = "(ILcom/bydeluxe/Lang;Lorg/bluray/ti/CodingType;)V";
+    let init = cp.member(true, "com/bydeluxe/Slot", "<init>", descriptor);
+    let of = "Lorg/bluray/ti/CodingType;";
+    let ac3 = cp.member(false, "org/bluray/ti/CodingType", "DOLBY_AC3_AUDIO", of);
+    let mut code = Vec::new();
+    let audio = (1u8..=12).map(|n| (n, "English", true));
+    let subtitles = (1u8..).zip(["English", "French", "Spanish"]);
+    for (n, language, is_audio) in audio.chain(subtitles.map(|(n, l)| (n, l, false))) {
+        code.push(NEW);
+        code.extend(slot);
+        code.extend([DUP, BIPUSH, n, GETSTATIC]);
+        code.extend(cp.language(language));
+        if is_audio {
+            code.push(GETSTATIC);
+            code.extend(ac3);
+        } else {
+            code.push(ACONST_NULL);
+        }
+        code.push(INVOKESPECIAL);
+        code.extend(init);
+        code.push(POP);
+    }
+    cp.into_class("com/bydeluxe/Bind", code)
+}
+
+#[test]
+fn a_kept_class_that_lists_subtitles_with_a_null_coding_needs_no_other() {
+    let mut jar = title_jar(mixed_list_class(), false);
+    jar.push(("com/bydeluxe/Subs.class", subtitle_class()));
+    let (mut disc, udf) = bd_disc(&jar, &[]);
+    let r = parse(&mut disc, &udf).expect("deluxe labels");
+    assert_eq!(subtitle_numbers(&r), [1, 2, 3]);
+}
+
+#[test]
+fn a_class_listing_subtitles_with_a_null_coding_is_read() {
+    let jar = screen_jar(null_coding_subtitle_class(&[ACONST_NULL]));
+    let (mut disc, udf) = bd_disc(&jar, &[]);
+    let r = parse(&mut disc, &udf).expect("deluxe labels");
+    assert_eq!(subtitle_numbers(&r), [1, 2, 3, 4]);
+}
+
+#[test]
+fn an_alias_of_an_enum_constant_is_that_constant() {
+    let mut values: Vec<String> = ["English", "French", "Spanish", "Dutch"]
+        .map(String::from)
+        .to_vec();
+    values.extend((4..70).map(|i| format!("L{i}")));
+    let (name, of) = ("com/bydeluxe/Lang", "Lcom/bydeluxe/Lang;");
+    let mut cp = Cp::new();
+    let mut code = Vec::new();
+    for (i, value) in values.iter().enumerate() {
+        let string_index = cp.utf8(value);
+        let string = cp.add(CpInfo::String { string_index });
+        code.push(LDC_W);
+        code.extend(string.to_be_bytes());
+        code.push(PUTSTATIC);
+        code.extend(cp.member(false, name, &format!("f{i}"), of));
+        if i == 0 {
+            // `DEFAULT = f0`, then `ALSO = DEFAULT`.
+            for (from, to) in [("f0", "DEFAULT"), ("DEFAULT", "ALSO")] {
+                code.push(GETSTATIC);
+                code.extend(cp.member(false, name, from, of));
+                code.push(PUTSTATIC);
+                code.extend(cp.member(false, name, to, of));
+            }
+        }
+    }
+    let class = cp.into_class(name, code);
+    let mut archive = open_jar(build_zip(&[("com/bydeluxe/Lang.class", class)]));
+    let found = identify_master_enums(&mut archive, &mut unbounded());
+    let table = MasterEnumTable::from(&found);
+    for (field, ordinal) in [("DEFAULT", 0), ("ALSO", 0), ("f1", 1)] {
+        assert_eq!(
+            table.resolve(name, field),
+            Some(("Language", ordinal)),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn labels_of_a_later_jar_are_not_dropped_silently() {
+    let first = title_jar(
+        title_class(&[MENU, MAIN], &[(20, 0), (21, 1)], false),
+        false,
+    );
+    let second = title_jar(title_class(&[MAIN], &[(900, 0)], false), false);
+    let playlists = [("00800.mpls", audio_playlist(b"00001", &ENG_FRA_SPA))];
+    let (mut disc, udf) = bd_disc_jars(&[&first[..], &second[..]], &playlists);
+    let (got, events) = crate::testlog::capture(|| parse(&mut disc, &udf));
+    assert!(got.is_none());
+    assert!(
+        events.iter().any(|e| e.level == tracing::Level::WARN
+            && e.field("jar").is_some_and(|j| j.contains("00001.jar"))),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_list_no_playlist_confirms_is_not_high_confidence() {
+    use super::super::Confidence;
+    let none: [(&str, Vec<u8>); 0] = [];
+    let unreadable = [("00800.mpls", b"junk".to_vec())];
+    for playlists in [&none[..], &unreadable[..]] {
+        let bind = title_class(&[MAIN], &[(800, 0)], false);
+        let (mut disc, udf) = bd_disc(&title_jar(bind, false), playlists);
+        let r = parse(&mut disc, &udf).expect("deluxe labels");
+        assert_eq!(r.labels.len(), 3);
+        assert_eq!(r.confidence, Confidence::Medium, "{}", playlists.len());
+    }
+}
+
+#[test]
+fn a_repeated_title_is_bound_once() {
+    let bind = title_class(&[MAIN], &[(800, 0); 50], false);
+    let playlist = audio_playlist(b"00001", &ENG_FRA_SPA);
+    let (mut disc, udf) = bd_disc(&title_jar(bind, false), &[("00800.mpls", playlist)]);
+    LABELS_BOUND.with(|n| n.set(0));
+    parse(&mut disc, &udf).expect("deluxe labels");
+    assert_eq!(LABELS_BOUND.with(|n| n.get()), 3);
+}
+
+#[test]
+fn a_huge_purpose_value_is_cut() {
+    let huge = "x ".repeat(200) + "commentary";
+    let master = MasterEnumTable::from(&[
+        ("Language", enum_of("LanguageEnum", &["English"])),
+        ("Purpose", enum_of("PurposeEnum", &[&huge])),
+    ]);
+    let labels = interpret_streams(&[stream_with(0, Some(0))], &master);
+    assert_eq!(labels[0].purpose, LabelPurpose::Normal);
 }

@@ -844,3 +844,21 @@ fn a_button_name_states_a_descriptive_or_score_track() {
         assert_eq!(got.labels[0].purpose, want, "{kind} {name}");
     }
 }
+
+#[test]
+fn merge_takes_the_entry_in_the_streams_own_language() {
+    let ls = "1,subtitle_production,2,eng\n";
+    let mb = "subtitle_a.streamNumber=2\nsubtitle_a.subtitleLanguage=fra\n\
+              subtitle_a.name=Francais\n\
+              subtitle_aa.streamNumber=2\nsubtitle_aa.name=Other\n\
+              subtitle_b.streamNumber=2\nsubtitle_b.subtitleLanguage=eng\n\
+              subtitle_b.name=English SDH\n";
+    let (mut disc, udf) = jar_disc(&[
+        ("language_streams.txt", ls.as_bytes()),
+        ("menu_base.prop", mb.as_bytes()),
+    ]);
+    let got = parse(&mut disc, &udf).expect("labels");
+    assert_eq!(got.labels.len(), 1);
+    assert_eq!(got.labels[0].name, "English SDH");
+    assert_eq!(got.labels[0].qualifier, LabelQualifier::Sdh);
+}
