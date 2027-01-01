@@ -2706,3 +2706,92 @@ fn an_lpcm_depth_rise_keeps_every_sample() {
     assert!(out[..input.len()] == input[..], "samples changed");
     assert!(out[input.len()..].iter().all(|&b| b == 0));
 }
+
+// A writer whose `left`-th `write` call fails; the calls before and after it succeed.
+struct FailOnce {
+    out: Vec<u8>,
+    left: usize,
+}
+
+impl std::io::Write for FailOnce {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let fail = self.left == 1;
+        self.left = self.left.saturating_sub(1);
+        if fail {
+            return Err(std::io::Error::other("full"));
+        }
+        self.out.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+// The pack of a failed write is gone, so the file cannot be finished as a good one.
+#[test]
+fn finish_after_a_failed_write_is_an_error() {
+    let fx = fixture(&Opts::default());
+    let writer = FailOnce {
+        out: Vec::new(),
+        left: 3,
+    };
+    let mut sink = MpgSink::create(writer, &fx.title).unwrap();
+    let failed = fx.frames.iter().any(|f| sink.write(f).is_err());
+    assert!(failed, "the third pack write fails");
+    assert!(sink.finish().is_err());
+}
+
+#[test]
+fn video_that_never_reached_a_keyframe_is_undelivered() {
+    let fx = fixture(&Opts::default());
+    let mut sink = MpgSink::create(Vec::new(), &fx.title).unwrap();
+    for f in &fx.frames {
+        let mut f = f.clone();
+        f.keyframe &= f.track != 0;
+        sink.write(&f).unwrap();
+    }
+    sink.finish().unwrap();
+    assert_eq!(sink.undelivered_streams(), vec![0]);
+
+    // Control: video dropped ahead of the first keyframe is not a lost track.
+    let mut sink = MpgSink::create(Vec::new(), &fx.title).unwrap();
+    let early = fx
+        .frames
+        .iter()
+        .find(|f| f.track == 0 && !f.keyframe)
+        .unwrap();
+    sink.write(early).unwrap();
+    for f in &fx.frames {
+        sink.write(f).unwrap();
+    }
+    sink.finish().unwrap();
+    assert!(sink.undelivered_streams().is_empty());
+}
+
+#[test]
+fn a_mapped_aac_stream_is_left_out_with_a_warning() {
+    use crate::mux::codec::mp2_channels::tests::{STEREO_256, write};
+    let entry = |stream_type, stream_id| pack::PsmEntry {
+        stream_type,
+        stream_id,
+        descriptors: Vec::new(),
+    };
+    let map = pack::psm(&[], &[entry(0x02, 0xE0), entry(0x0F, 0xC0)]).unwrap();
+    let adts = vec![0xFF, 0xF1, 0x4C, 0x80, 0x01, 0x1F, 0xFC, 0, 0, 0];
+    let ps = scan_pack(&[(0xE0, scan_video()), (0xC0, adts)], Some(&map));
+    let (s, events) = crate::testlog::capture(|| scan::scan_streams(&ps).unwrap());
+    assert!(
+        !s.iter().any(|s| matches!(s, DiscStream::Audio(_))),
+        "{s:?}"
+    );
+    let warns = events.iter().filter(|e| e.level == tracing::Level::WARN);
+    assert_eq!(warns.count(), 1, "{events:?}");
+
+    // Control: real MPEG audio frames show the map type is wrong.
+    let mpa = write(STEREO_256).0.repeat(4);
+    let ps = scan_pack(&[(0xE0, scan_video()), (0xC0, mpa)], Some(&map));
+    let s = scan::scan_streams(&ps).unwrap();
+    assert!(s.iter().any(|s| matches!(s, DiscStream::Audio(_))), "{s:?}");
+}

@@ -162,6 +162,7 @@ const PARAM_REASSERT_HEADROOM: usize = 1024;
 #[cfg(test)]
 thread_local! {
     static PARAM_REASSERT_REALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SPS_PARSED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 // Copy the leading bytes of an EBSP with emulation-prevention bytes removed.
@@ -698,6 +699,8 @@ const MAX_DPB_FRAMES: u32 = 16;
 /// 0 for `pic_order_cnt_type = 2`; else MaxDpbFrames inferred from the level
 /// (E.2.1 \[I\]). `None` when the SPS is cut short before the VUI flag.
 pub(crate) fn parse_sps_dts_info(sps_nal: &[u8]) -> Option<SpsDtsInfo> {
+    #[cfg(test)]
+    SPS_PARSED_BYTES.with(|c| c.set(c.get() + sps_nal.len()));
     let raw = sps_nal.get(1..)?;
     let rbsp = unescape_ebsp(raw, raw.len());
     let mut r = SpsReader::new(&rbsp);

@@ -130,3 +130,25 @@ fn a_false_sync_ahead_of_real_frames_is_ignored() {
     }
     assert_eq!(probe_mpeg_audio(&es).0, Codec::Mp2);
 }
+
+// 11172-2 puts no extension after its headers; map type 2 covers it as well as 13818-2.
+#[test]
+fn map_type_2_without_a_sequence_extension_is_mpeg1() {
+    let head = [
+        0, 0, 1, 0xB3, 0x16, 0x01, 0x20, 0x33, 0, 0, 0, 0, // sequence header
+        0, 0, 1, 0xB8, 0, 0, 0, 0, // group of pictures
+        0, 0, 1, 0x00, 0, 0, 0, 0, // picture
+    ];
+    let slice = [0, 0, 1, 0x01, 0x22, 0x22];
+    let es = [&head[..], &slice[..]].concat();
+    let probed = probe_video(&es, Some(0x02)).unwrap();
+    assert_eq!((probed.0, probed.3), (Codec::Mpeg1, None));
+
+    let codec = |es: &[u8]| probe_video(es, Some(0x02)).unwrap().0;
+    // One lost sequence extension: the picture's extension still names 13818-2.
+    let damaged = [&head[..], &[0, 0, 1, 0xB5, 0x8F, 0xFF][..], &slice[..]].concat();
+    assert_eq!(codec(&damaged), Codec::Mpeg2);
+    assert_eq!(codec(&video(720, 576, 3, false)), Codec::Mpeg2);
+    // A head cut before any slice does not tell.
+    assert_eq!(codec(&es[..12]), Codec::Mpeg2);
+}

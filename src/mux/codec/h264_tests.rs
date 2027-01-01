@@ -2324,3 +2324,110 @@ fn a_flag_on_the_resumed_keyframe_alone_is_not_reported_as_loss() {
     let (_, events) = crate::testlog::capture(|| p.flush());
     assert!(events.iter().all(|e| e.level != tracing::Level::WARN));
 }
+
+// One field picture for `H264Sps { frame_mbs_only: false, .. }`; `pts` in 25 Hz fields.
+fn field_pes(
+    sps: bool,
+    hdr: u8,
+    slice_type: u32,
+    frame_num: u32,
+    bottom: bool,
+    pts: i64,
+) -> PesPacket {
+    use crate::mux::decode_ts::test_es::H264Sps;
+    let mut d = Vec::new();
+    if sps {
+        d.extend([0, 0, 1]);
+        let field_sps = H264Sps {
+            frame_mbs_only: false,
+            ..H264Sps::default()
+        };
+        d.extend(field_sps.nal());
+    }
+    let bits = format!(
+        "1{}1{frame_num:04b}1{}1",
+        ue_bits(slice_type),
+        u8::from(bottom)
+    );
+    d.extend(h264_nal(hdr, &bits_to_bytes(&bits)));
+    make_pes(d, Some(pts * 1_800))
+}
+
+// An open GOP of field pictures: the I/second field, two leading B pairs, then a P pair.
+fn field_open_gop(second_type: u32) -> Vec<PesPacket> {
+    vec![
+        field_pes(true, 0x61, 7, 0, false, 4),
+        field_pes(false, 0x61, second_type, 0, true, 5),
+        field_pes(false, 0x01, 6, 1, false, 0),
+        field_pes(false, 0x01, 6, 1, true, 1),
+        field_pes(false, 0x01, 6, 1, false, 2),
+        field_pes(false, 0x01, 6, 1, true, 3),
+        field_pes(false, 0x41, 5, 1, false, 8),
+        field_pes(false, 0x41, 5, 1, true, 9),
+    ]
+}
+
+fn field_nos(pes: &[PesPacket]) -> Vec<i64> {
+    let mut p = H264Parser::new();
+    pes.iter()
+        .flat_map(|x| p.parse(x))
+        .map(|f| f.pts_ns / 20_000_000)
+        .collect()
+}
+
+#[test]
+fn a_field_coded_open_gop_drops_both_fields_of_each_leading_b() {
+    for second_type in [5, 7] {
+        assert_eq!(
+            field_nos(&field_open_gop(second_type)),
+            [4, 5, 8, 9],
+            "second field of slice type {second_type}"
+        );
+    }
+}
+
+// A lost B field leaves its other field waiting; the next I field is not its pair.
+#[test]
+fn a_lost_b_field_does_not_pair_with_the_next_i_field() {
+    let mut pes = vec![
+        field_pes(true, 0x61, 7, 0, false, 0),
+        field_pes(false, 0x61, 5, 0, true, 1),
+        field_pes(false, 0x41, 5, 1, false, 6),
+        field_pes(false, 0x41, 5, 1, true, 7),
+        field_pes(false, 0x01, 6, 2, true, 3),
+        field_pes(false, 0x61, 7, 2, false, 10),
+        field_pes(false, 0x61, 5, 2, true, 11),
+        field_pes(false, 0x01, 6, 3, false, 8),
+        field_pes(false, 0x01, 6, 3, true, 9),
+    ];
+    pes[4].discontinuity = true;
+    assert_eq!(field_nos(&pes), [0, 1, 6, 7, 3, 10, 11]);
+}
+
+#[test]
+fn a_level_too_low_for_the_picture_infers_the_largest_dpb() {
+    use crate::mux::decode_ts::test_es::H264Sps;
+    // 120x68 = 8160 macroblocks against level 3.0's MaxDpbMbs of 8100.
+    let sps = H264Sps {
+        level_idc: 30,
+        ..H264Sps::default()
+    };
+    assert_eq!(parse_sps_dts_info(&sps.nal()).unwrap().reorder, 16);
+    assert_eq!(max_dpb_frames(100, false, 30, 8100, 1), 1);
+}
+
+// A broken first SPS is parsed once, not again at every changed one.
+#[test]
+fn an_unusable_first_sps_is_parsed_once() {
+    let mut big = vec![0; 60_000];
+    big.push(0x55);
+    let mut au = h264_nal(0x67, &big);
+    for i in 0..100 {
+        au.extend(h264_nal(0x67, &[0x42, 0x00, 0x55 + (i % 2)]));
+    }
+    let len = au.len();
+    SPS_PARSED_BYTES.with(|c| c.set(0));
+    H264Parser::new().parse(&make_pes(au, Some(0)));
+    let parsed = SPS_PARSED_BYTES.with(|c| c.get());
+    assert!(parsed <= 3 * len, "{parsed} bytes parsed of {len}");
+}

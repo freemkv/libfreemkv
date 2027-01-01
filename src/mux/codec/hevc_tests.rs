@@ -3111,3 +3111,18 @@ fn rasl_after_a_native_bla_are_dropped() {
         .collect();
     assert_eq!(types, [21, 1, 1, 16]);
 }
+
+// A broken first SPS is parsed once, not again at every changed one.
+#[test]
+fn an_unusable_first_sps_is_parsed_once() {
+    let mut big = vec![0; 60_000];
+    big.push(0x55);
+    let mut au = nal_bytes(33, &big);
+    for i in 0..100 {
+        au.extend(nal_bytes(33, &[0x00, 0x55 + (i % 2)]));
+    }
+    RBSP_COPIES.with(|c| c.set(0));
+    HevcParser::new().parse(&make_pes(au, Some(0)));
+    let copies = RBSP_COPIES.with(|c| c.get());
+    assert!(copies < 150, "{copies} RBSP copies");
+}

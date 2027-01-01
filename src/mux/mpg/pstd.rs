@@ -179,6 +179,8 @@ pub(crate) struct Mux<W: Write> {
     pushed_bytes: u64,
     /// EOF with nothing schedulable: the lead and whole-frame waits are lifted (B1).
     forcing: bool,
+    #[cfg(test)]
+    visits: std::cell::Cell<u64>,
 }
 
 // What one PES will carry.
@@ -226,6 +228,8 @@ impl<W: Write> Mux<W> {
             shift27: 0,
             pushed_bytes: 0,
             forcing: false,
+            #[cfg(test)]
+            visits: Default::default(),
         }
     }
 
@@ -291,9 +295,16 @@ impl<W: Write> Mux<W> {
         ok
     }
 
+    // Test-only count of records walked; a no-op in a release build.
+    fn visit(&self, _n: usize) {
+        #[cfg(test)]
+        self.visits.set(self.visits.get() + _n as u64);
+    }
+
     // Bytes that may still enter buffer `b` at `t`, after removing every complete AU whose
     // decoding time has come (MS-16).
     fn room(&self, b: usize, t: u64) -> u64 {
+        self.visit(self.entries.len());
         // MS-16: "0 ≤ Fn(t) ≤ BSn"; an AU leaves Bn at its decoding time.
         let fill: u64 = self
             .entries
@@ -305,6 +316,7 @@ impl<W: Write> Mux<W> {
     }
 
     fn remove_decoded(&mut self, t: u64) {
+        self.visit(self.entries.len());
         self.entries.retain(|e| !(e.complete && e.dec27 <= t));
     }
 
@@ -361,6 +373,7 @@ impl<W: Write> Mux<W> {
         }
         // An AU its per-PES sub-headers push past the buffer: nothing in it can complete, so
         // nothing will ever leave. It takes the late path too.
+        self.visit(self.entries.len());
         let mut held = self
             .entries
             .iter()
@@ -507,6 +520,7 @@ impl<W: Write> Mux<W> {
         let mut left = plan.len;
         let mut hdr_bytes = hdr_len as u64;
         while left > 0 {
+            self.visit(self.entries.len());
             let s = &mut self.streams[si];
             let Some(q) = s.queue.front_mut() else { break };
             let take = left.min(q.au.data.len() - q.sent);
@@ -552,6 +566,7 @@ impl<W: Write> Mux<W> {
     // Design §2.4 step 5: the lowest rate, rounded up to 50 B/s units, that delivers every
     // queued AU by its decoding time; `RATE_BOUND` when one is already due.
     fn rate(&self, t: u64) -> u32 {
+        self.visit(self.streams.iter().map(|s| s.queue.len()).sum());
         let mut due: Vec<(u64, u64)> = self
             .streams
             .iter()
@@ -659,6 +674,7 @@ impl<W: Write> Mux<W> {
     fn wake_time(&self, si: usize, t: u64) -> Option<u64> {
         let s = &self.streams[si];
         let head = s.queue.front()?;
+        self.visit(self.entries.len());
         let removal = self
             .entries
             .iter()
