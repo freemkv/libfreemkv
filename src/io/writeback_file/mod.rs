@@ -155,8 +155,9 @@ impl WritebackFile {
     }
 
     /// The token a write blocked on flush backpressure, or [`sync_all`](Self::sync_all),
-    /// observes: a cancel returns [`E_HALTED`](crate::error::E_HALTED) at once. `flush`
-    /// (a container's `close()`) is not interrupted: a committed close completes.
+    /// observes: a cancel returns [`E_HALTED`](crate::error::E_HALTED) at once. A container's
+    /// committed close is not interrupted, neither its `flush` nor its last writes: it ends
+    /// when done or when the storage stalls.
     pub fn set_halt(&mut self, halt: Halt) {
         self.halt = Some(halt);
     }
@@ -217,8 +218,9 @@ impl WritebackFile {
     fn before_write(&mut self) -> io::Result<()> {
         self.check_writeback()?;
         self.ensure_flusher();
+        let abort = self.halt.as_ref().filter(|_| !self.flush.is_closing());
         let r = match &self.flusher {
-            Some(f) => f.wait_room(self.written, self.halt.as_ref()),
+            Some(f) => f.wait_room(self.written, abort, self.halt.as_ref()),
             None => Ok(()),
         };
         self.note_gave_up(&r);

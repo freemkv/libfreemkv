@@ -37,7 +37,7 @@ fn wait_room_requests_unrequested_bytes() {
         0,
     )
     .unwrap();
-    f.wait_room(10_000, None).unwrap();
+    f.wait_room(10_000, None, None).unwrap();
     assert!(f.error().is_none());
 }
 
@@ -69,7 +69,7 @@ fn wait_room_requests_bytes_unrequested_while_blocked() {
     f.lock().requested = 10_000;
     let writer = {
         let f = f.clone();
-        std::thread::spawn(move || f.wait_room(10_000, None))
+        std::thread::spawn(move || f.wait_room(10_000, None, None))
     };
     std::thread::sleep(Duration::from_millis(50));
     f.lock().requested = 0;

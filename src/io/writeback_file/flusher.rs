@@ -116,9 +116,15 @@ impl Flusher {
         }
     }
 
-    /// Backpressure before a write: wait while more than `2 × C` is unflushed.
-    pub(super) fn wait_room(&self, written: u64, halt: Option<&Halt>) -> io::Result<()> {
-        self.wait(halt, halt, |st| {
+    /// Backpressure before a write: wait while more than `2 × C` is unflushed. `abort` and
+    /// `stop` as in [`drain`](Self::drain).
+    pub(super) fn wait_room(
+        &self,
+        written: u64,
+        abort: Option<&Halt>,
+        stop: Option<&Halt>,
+    ) -> io::Result<()> {
+        self.wait(abort, stop, |st| {
             if written.saturating_sub(st.flushed) <= 2 * st.chunk {
                 return true;
             }

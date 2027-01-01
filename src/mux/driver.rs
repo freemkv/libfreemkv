@@ -1258,7 +1258,11 @@ impl Sink<PesFrame> for WriteSink {
     fn close(self) -> Result<SinkClose, Error> {
         match self.read_failed.load(Ordering::Relaxed) {
             true => self.end_cut_short("a read failure"),
-            false => self.end(true),
+            // Committed: its last writes and index go through even if a Stop lands now.
+            false => {
+                self.flush.begin_close();
+                self.end(true)
+            }
         }
     }
 
