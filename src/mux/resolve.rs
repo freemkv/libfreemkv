@@ -1039,7 +1039,12 @@ fn build_m2ts_pipeline(
     // absence of the FMKV magic (`Ok(None)`) falls through; a corrupt header
     // propagates rather than being misreported as PMT-derived.
     let mut cursor = io::Cursor::new(&head);
-    let (title, head_consumed) = match meta::read_header(&mut cursor)? {
+    // The whole head is in memory: an end inside the header is a cut-off file.
+    let header = meta::read_header(&mut cursor).map_err(|e| match e.kind() {
+        io::ErrorKind::UnexpectedEof => crate::error::Error::NoMetadata.into(),
+        _ => e,
+    })?;
+    let (title, head_consumed) = match header {
         Some(m) => {
             let t = m.to_title();
             // Guard the FMKV branch the same way the ISO and PMT paths

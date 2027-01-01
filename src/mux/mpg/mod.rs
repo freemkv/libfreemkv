@@ -616,8 +616,15 @@ impl<W: Write + Send> MpgSink<W> {
                     let (lang, forced) = match s {
                         DiscStream::Audio(a) => (lang3(&a.language), false),
                         DiscStream::Subtitle(t) => {
+                            let own = t.codec_data.as_deref().and_then(idx_palette);
                             if palette.is_none() {
-                                palette = t.codec_data.as_deref().and_then(idx_palette);
+                                palette = own;
+                            } else if own.is_some() && own != palette {
+                                tracing::warn!(
+                                    target: "mux",
+                                    track = o.track,
+                                    "mpg: the file carries one palette; this subtitle track will show the first one's colours"
+                                );
                             }
                             (lang3(&t.language), t.forced)
                         }

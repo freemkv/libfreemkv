@@ -156,8 +156,10 @@ const ALL: [&SchemeInfo; 17] = [
 ];
 
 impl SchemeInfo {
-    /// The info of the known scheme `name` (no `://`); `None` for an unknown one.
+    /// The info of the known scheme `name` (no `://`), `disk` included as `parse_url` takes it;
+    /// `None` for an unknown one.
     pub fn by_name(name: &str) -> Option<&'static SchemeInfo> {
+        let name = if name == "disk" { "disc" } else { name };
         ALL.into_iter().find(|i| i.name == name)
     }
 

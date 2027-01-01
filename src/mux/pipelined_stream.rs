@@ -84,6 +84,8 @@ pub struct PipelinedPesStream {
     video_stream_id: Option<u8>,
     /// HD DVD: the title's own video `stream_id`. `None` keeps `video_stream_id` fixed.
     own_video_id: Option<u8>,
+    // Fed by a program stream.
+    from_ps: bool,
     // Video bytes on each other `stream_id` (0xE0-0xEF) since the routed one last sent any.
     other_video_run: [usize; 16],
     /// The video moved to another `stream_id` and its parser has not been told.
@@ -227,6 +229,7 @@ impl PipelinedPesStream {
             read_loss: None,
             video_stream_id: own_video_id,
             own_video_id,
+            from_ps: false,
             other_video_run: [0; 16],
             video_moved: false,
             video_moves: 0,
@@ -394,6 +397,7 @@ impl PipelinedPesStream {
     }
 
     fn consume_ps(&mut self, packets: Vec<super::ps::PsPacket>) {
+        self.from_ps = true;
         for mut ps in packets {
             if let Some(nav) = self.vobu_nav.as_mut()
                 && !nav.admit(&mut ps)
@@ -545,6 +549,9 @@ impl PipelinedPesStream {
                     }
                     super::ps::warn_undeclared_extensions(&self.mpeg_extension_packets);
                     self.dropped_ps.report(self.head_scanned);
+                    // As the live packets: of the program streams only an HD DVD's video is gated.
+                    let gated = !self.from_ps || self.own_video_id.is_some();
+
                     // Drain any AU a parser buffered past the last PES (DTS-HD tail, MPEG-2
                     // final GOP), routing through the SAME B1 gate — flush frames carry their
                     // own `discontinuity`, so a trailing dangling-ref frame must not bypass it.
@@ -575,7 +582,7 @@ impl PipelinedPesStream {
                         }
                         parser.flush_into(&mut frames);
                         for frame in frames {
-                            let gate = resync.get_mut(track);
+                            let gate = if gated { resync.get_mut(track) } else { None };
                             let video = is_video.get(track).copied().unwrap_or(false);
                             let anchor = is_mvc.get(track).copied().unwrap_or(false)
                                 && super::resync::mvc_anchor(&frame.data);

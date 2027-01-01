@@ -396,8 +396,8 @@ impl<W: Write> Mux<W> {
         if head.sent <= head.au.mark {
             let dist = head.au.mark - head.sent;
             let ts = if head.au.dts.is_some() { 10 } else { 5 };
-            // A PES that carries a PTS starts at its AU's first byte, as a DVD encoder
-            // writes it: PS readers give a PES's PTS to the AU holding its first byte.
+            // An AU starts at most `LEAD27` ahead of its decode time, unless the end of the title
+            // forces it out.
             let lead_ok = self.forcing || head.dec27.saturating_sub(t) <= LEAD27;
             let fresh = pack::PACK_BYTES - pack::PACK_HEADER_BYTES - (9 + pstd + ts + hdr);
             if lead_ok && dist >= fresh {

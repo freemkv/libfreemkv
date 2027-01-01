@@ -469,12 +469,37 @@ pub(super) fn header_len(json_len: usize) -> usize {
         .saturating_mul(BD_SOURCE_PACKET_BYTES)
 }
 
+fn codec_private_mut(s: &mut MetaStream) -> &mut Option<String> {
+    match s {
+        MetaStream::Video { codec_private, .. }
+        | MetaStream::Audio { codec_private, .. }
+        | MetaStream::Subtitle { codec_private, .. } => codec_private,
+    }
+}
+
 /// Write the metadata header to a writer. Padded to 192-byte boundary.
 pub fn write_header(w: &mut impl Write, meta: &M2tsMeta) -> io::Result<()> {
     // Serializing our own struct effectively cannot fail, but map the
     // error to a numeric crate variant rather than embedding serde's
     // English string into an io::Error (no-English rule).
-    let json = serde_json::to_vec(meta).map_err(|_| crate::error::Error::NoMetadata)?;
+    let text = |m: &M2tsMeta| serde_json::to_vec(m).map_err(|_| crate::error::Error::NoMetadata);
+    let mut json = text(meta)?;
+    if json.len() > MAX_JSON_SIZE {
+        // The reader refuses a larger header: give up init data, the largest first.
+        let mut cut = meta.clone();
+        while json.len() > MAX_JSON_SIZE {
+            let largest = (cut.streams.iter_mut().enumerate())
+                .filter_map(|(i, s)| codec_private_mut(s).as_ref().map(|c| (c.len(), i)))
+                .max();
+            let Some((bytes, track)) = largest else {
+                tracing::warn!(target: "mux", bytes = json.len(), "the FMKV header is larger than its reader accepts");
+                break;
+            };
+            *codec_private_mut(&mut cut.streams[track]) = None;
+            tracing::warn!(target: "mux", track, bytes, "a track's init data does not fit the FMKV header; left out");
+            json = text(&cut)?;
+        }
+    }
 
     // Guard the length field against truncation: `as u32` would silently wrap a
     // >=4 GiB JSON into a wrong, smaller length. Near-impossible for real

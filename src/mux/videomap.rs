@@ -136,7 +136,7 @@ pub struct SourceInfo {
 pub struct StreamInfo {
     /// Registered codec id (Appendix B), e.g. `"mpeg2video"`, `"hevc"`.
     pub codec: &'static str,
-    /// Coded luma dimensions in pixels.
+    /// Luma dimensions after cropping, in pixels.
     pub width: u32,
     pub height: u32,
     /// Display aspect ratio as `(num, den)`.
@@ -183,20 +183,25 @@ impl MapHeader {
     /// record stream will be empty) — a malformed / audio-only title does not
     /// panic.
     pub fn from_title(title: &DiscTitle, source: SourceInfo) -> Self {
-        let video: Option<&VideoStream> = title.streams.iter().find_map(|s| match s {
-            DiscStream::Video(v) => Some(v),
+        let video = title.streams.iter().enumerate().find_map(|(i, s)| match s {
+            DiscStream::Video(v) => Some((i, v)),
             _ => None,
         });
 
         let stream = match video {
-            Some(v) => {
+            Some((i, v)) => {
                 // Informational map; absent dimensions report as 0.
-                let (width, height) = v.resolution.pixels().unwrap_or((0, 0));
+                let nominal = v.resolution.pixels().unwrap_or((0, 0));
+                let (width, height) = (title.codec_privates.get(i))
+                    .and_then(|c| c.as_deref())
+                    .and_then(|cp| crate::mux::decode_ts::coded_picture_size(v.codec, cp))
+                    .unwrap_or(nominal);
                 StreamInfo {
                     codec: fvi_codec_id(v.codec),
                     width,
                     height,
-                    dar: display_aspect_ratio(v, width, height),
+                    // From the nominal size: 1440x1080 is anamorphic 16:9.
+                    dar: display_aspect_ratio(v, nominal.0, nominal.1),
                     frame_rate: v.frame_rate.as_fraction(),
                     scan: if v.resolution.is_interlaced() {
                         Scan::Interlaced
@@ -227,7 +232,7 @@ impl MapHeader {
 
 /// Display aspect ratio as `(num, den)`. Anamorphic titles carry an explicit
 /// `display_aspect`; without one, SD is never square-pixel so its aspect is
-/// unknown `(0, 1)`, and HD uses the coded pixel dimensions.
+/// unknown `(0, 1)`, and HD uses its nominal pixel dimensions.
 fn display_aspect_ratio(v: &VideoStream, w: u32, h: u32) -> (u32, u32) {
     let sd = matches!(
         v.resolution,
