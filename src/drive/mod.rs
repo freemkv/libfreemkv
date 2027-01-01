@@ -2000,32 +2000,49 @@ impl SectorSource for Drive {
 /// opened if none report a disc. Only one drive is held open at a time. For
 /// just listing drives without opening, use `scsi::list_drives()` instead.
 pub fn find_drive() -> Option<Drive> {
-    let candidates = crate::scsi::list_drives().into_iter().map(|info| info.path);
-    select_drive_with_media(candidates, |path| {
-        match Drive::open(std::path::Path::new(path)) {
-            Ok(drive) if drive.drive_id.is_optical() => Some(drive),
-            Ok(drive) => {
-                tracing::debug!(
-                    target: "freemkv::drive",
-                    path,
-                    "skipping non-optical SCSI device during drive selection"
-                );
-                // No tray to release: Drop must not send ALLOW to a disk or tape.
-                let mut drive = drive;
-                drive.tray_released = true;
-                drop(drive);
-                None
-            }
-            Err(error) => {
-                tracing::warn!(
-                    target: "freemkv::drive",
-                    path,
-                    error = %error,
-                    "drive open failed during autodetection"
-                );
-                None
-            }
+    autodetect(None).ok()
+}
+
+/// [`find_drive`] under an op token, saying why no drive opened: `Halted` after a Stop, else
+/// the first drive's open error, else `DeviceNotFound` with an empty path.
+pub(crate) fn autodetect(halt: Option<&Halt>) -> Result<Drive> {
+    let paths = crate::scsi::list_drives().into_iter().map(|info| info.path);
+    autodetect_from(paths, halt, |path| match halt {
+        Some(h) => Drive::open_with(std::path::Path::new(path), h),
+        None => Drive::open(std::path::Path::new(path)),
+    })
+}
+
+// `autodetect` over given paths and a given open, for tests.
+fn autodetect_from(
+    paths: impl IntoIterator<Item = String>,
+    _halt: Option<&Halt>,
+    open: impl Fn(&str) -> Result<Drive>,
+) -> Result<Drive> {
+    let found = select_drive_with_media(paths, |path| match open(path) {
+        Ok(drive) if drive.drive_id.is_optical() => Some(drive),
+        Ok(mut drive) => {
+            tracing::debug!(
+                target: "freemkv::drive",
+                path,
+                "skipping non-optical SCSI device during drive selection"
+            );
+            // No tray to release: Drop must not send ALLOW to a disk or tape.
+            drive.tray_released = true;
+            None
         }
+        Err(error) => {
+            tracing::warn!(
+                target: "freemkv::drive",
+                path,
+                error = %error,
+                "drive open failed during autodetection"
+            );
+            None
+        }
+    });
+    found.ok_or(Error::DeviceNotFound {
+        path: String::new(),
     })
 }
 

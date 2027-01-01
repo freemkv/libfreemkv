@@ -3014,3 +3014,25 @@ fn a_disc_type_is_asked_twice_of_a_faulting_drive_and_then_given_up() {
     assert_eq!(asked.load(Ordering::SeqCst), 2);
     assert!(d.read(0, 1, &mut [0u8; 2048], false).is_ok());
 }
+
+#[test]
+fn autodetect_reports_why_the_only_drive_did_not_open() {
+    let paths = ["/dev/sg0".to_string()];
+    let r = autodetect_from(paths, None, |p| {
+        Err(Error::DevicePermission { path: p.into() })
+    });
+    let e = r.err();
+    assert!(matches!(e, Some(Error::DevicePermission { .. })), "{e:?}");
+}
+
+#[test]
+fn autodetect_under_a_cancelled_token_is_halted() {
+    let halt = Halt::new();
+    halt.cancel();
+    let paths = ["/dev/sg0".to_string()];
+    let r = autodetect_from(paths, Some(&halt), |_| {
+        panic!("no drive is opened after a Stop")
+    });
+    let e = r.err();
+    assert!(matches!(e, Some(Error::Halted)), "{e:?}");
+}
