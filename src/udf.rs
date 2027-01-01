@@ -208,7 +208,8 @@ pub struct DirEntry {
     /// Block within the metadata partition. Not `metadata_start() + meta_lba` when the
     /// Metadata File is fragmented: later extents live elsewhere on disc.
     pub meta_lba: u32,
-    /// File size in bytes (from ICB info_length)
+    /// File: its size in bytes (ICB information length). Folder whose entries were read: the length
+    /// of its entry list; one listed without its entries carries its information length.
     pub size: u64,
     /// Child entries (if directory)
     pub entries: Vec<DirEntry>,
@@ -283,8 +284,8 @@ impl UdfFs {
         Some(current)
     }
 
-    /// Get the absolute starting LBA of a file's first data extent on disc.
-    /// Used by the rip pipeline to locate m2ts content sectors.
+    /// Absolute LBA of a file's first recorded extent: a later one when the first is unrecorded.
+    /// Locates a DVD's IFO and VOB files.
     pub fn file_start_lba(&self, reader: &mut dyn SectorSource, path: &str) -> Result<u32> {
         let entry = self.entry_at(path)?;
         let data_lba = self.read_icb_extent(reader, entry.meta_lba)?.lba;
@@ -1112,11 +1113,8 @@ pub(crate) fn read_name_patches(
     fs.name_plan(reader, rules).map(Some)
 }
 
-pub(crate) fn read_filesystem_inner(
-    reader: &mut dyn SectorSource,
-    read_leaf_sizes: bool,
-) -> Result<UdfFs> {
-    mount(reader, read_leaf_sizes, 0)
+pub(crate) fn read_filesystem_inner(reader: &mut dyn SectorSource, scan: bool) -> Result<UdfFs> {
+    mount(reader, scan, 0)
 }
 
 // The Anchor Volume Descriptor Pointer and its sector. ECMA-167 3/8.4.2.1 records it at two or
@@ -1149,9 +1147,9 @@ fn read_anchor(reader: &mut dyn SectorSource, capacity: u32) -> Result<(u32, [u8
     Err(first)
 }
 
-// Mounts the volume. `read_leaf_sizes` is a scan; only a scan takes the recorded backups.
-// A backup anchor needs the source's size, so `capacity` 0 tries none.
-fn mount(reader: &mut dyn SectorSource, read_leaf_sizes: bool, capacity: u32) -> Result<UdfFs> {
+// Mounts the volume. A `scan` reads leaf file sizes and takes the recorded backups; a mount for
+// renaming does neither. A backup anchor needs the source's size, so `capacity` 0 tries none.
+fn mount(reader: &mut dyn SectorSource, scan: bool, capacity: u32) -> Result<UdfFs> {
     // Step 1: Anchor Volume Descriptor Pointer
     let (anchor, avdp) = read_anchor(reader, capacity)?;
     let mut mount_ranges = vec![(anchor, 1)];
@@ -1170,7 +1168,7 @@ fn mount(reader: &mut dyn SectorSource, read_leaf_sizes: bool, capacity: u32) ->
         }
     };
     let recorded = extent(16);
-    let reserve = extent(24).filter(|_| read_leaf_sizes);
+    let reserve = extent(24).filter(|_| scan);
     let fallback = (VDS_FALLBACK_START, VDS_MAX_SECTORS);
     let mut candidates = Vec::with_capacity(3);
     candidates.extend(recorded);
@@ -1340,7 +1338,7 @@ fn mount(reader: &mut dyn SectorSource, read_leaf_sizes: bool, capacity: u32) ->
                 }
                 // UDF 2.50 2.2.10: the Metadata Mirror File describes the same partition.
                 let mirror = meta_mirror
-                    .filter(|m| read_leaf_sizes && !matches!(m.location, 0 | u32::MAX))
+                    .filter(|m| scan && !matches!(m.location, 0 | u32::MAX))
                     .and_then(|m| partition_start.checked_add(m.location));
                 if fe.is_none()
                     && let Some(lba) = mirror
@@ -1450,7 +1448,7 @@ fn mount(reader: &mut dyn SectorSource, read_leaf_sizes: bool, capacity: u32) ->
         0,
         &mut 0usize,
         &mut visited,
-        read_leaf_sizes,
+        scan,
         &mut incomplete,
     )?;
 
@@ -2206,14 +2204,6 @@ pub(crate) fn parse_dstring(data: &[u8]) -> String {
         return String::new();
     }
     decode_cs0(&data[..len])
-}
-
-/// Test-only view of [`parse_dstring`], so the `dirimage` encoder can assert
-/// that the d-strings it writes are the ones this parser reads back rather
-/// than re-implementing the decode in its own tests.
-#[cfg(test)]
-pub(crate) fn parse_dstring_for_test(data: &[u8]) -> String {
-    parse_dstring(data)
 }
 
 // Buffered sector reader — coalesces single-sector reads into `batch`-sized SCSI commands,

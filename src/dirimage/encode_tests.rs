@@ -50,7 +50,7 @@ fn dstring_round_trips_through_the_production_parser() {
     let mut field = [0u8; 32];
     put_dstring(&mut field, "FREEMKV");
     assert_eq!(field[31], 8, "compid byte + 7 characters");
-    assert_eq!(crate::udf::parse_dstring_for_test(&field), "FREEMKV");
+    assert_eq!(crate::udf::parse_dstring(&field), "FREEMKV");
 }
 
 /// UDF 2.2.2.1: interchange level 2 for a single-volume set, maximum 3.

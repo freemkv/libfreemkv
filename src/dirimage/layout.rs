@@ -69,7 +69,8 @@ pub(super) struct Extent {
 #[derive(Debug)]
 pub(super) struct FileNode {
     pub(super) name: String,
-    /// Disc path (`/BDMV/STREAM/00000.m2ts`) — used only for error reporting.
+    /// Disc path (`/BDMV/STREAM/00000.m2ts`): names the file in errors, and its extension decides
+    /// whether `DirImage::open` checks the mtime again (IFO, BUP).
     pub(super) disc_path: String,
     pub(super) host: PathBuf,
     pub(super) size: u64,
@@ -804,8 +805,8 @@ pub(super) fn plan(root: &Path) -> Result<Layout> {
     })
 }
 
-/// Total bytes of file data the plan covers — the honest "how big is this
-/// folder" number, used for progress and for the capacity the scan sees.
+/// Total bytes of file data the plan covers: the folder's size, behind `DirImage::data_bytes`.
+/// The capacity the scan sees is `Layout::total_sectors`.
 pub(super) fn total_data_bytes(dir: &DirNode) -> u64 {
     let mut n: u64 = dir.files.iter().map(|f| f.size).sum();
     for sub in &dir.dirs {
