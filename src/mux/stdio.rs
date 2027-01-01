@@ -120,13 +120,8 @@ pub struct StdioStream {
     reader: Option<Box<dyn Read + Send + Sync>>,
     writer: Option<io::BufWriter<Box<dyn Write + Send + Sync>>>,
     header_written: bool,
+    /// Read side: the FMKV header was parsed.
     header_read: bool,
-    /// True once an FMKV header was actually parsed on the read side
-    /// (set only inside the `Some(meta)` arm). Distinct from
-    /// `header_read`, which is true after the first read attempt even
-    /// when no header was present — `headers_ready()` must gate on the
-    /// metadata actually being available, not merely on having looked.
-    meta_parsed: bool,
     /// Write side: per-track decoder timing, sent in the header. Read side: the
     /// header's timing.
     timings: Vec<crate::pes::TrackTiming>,
@@ -184,7 +179,6 @@ impl StdioStream {
             writer: None,
             header_written: false,
             header_read: false,
-            meta_parsed: false,
             timings: Vec::new(),
             padded: false,
             ended: false,
@@ -204,7 +198,6 @@ impl StdioStream {
             writer: Some(io::BufWriter::with_capacity(WRITE_BUF, writer)),
             header_written: false,
             header_read: false,
-            meta_parsed: false,
             timings: Vec::new(),
             padded: false,
             ended: false,
@@ -246,7 +239,6 @@ impl StdioStream {
                 .map(|i| m.timing(i))
                 .collect();
             self.padded = m.frame_padding;
-            self.meta_parsed = true;
         }
         // Set only on success: a failed header leaves the next read() failing, not parsing
         // mid-header bytes as frames.
@@ -295,10 +287,9 @@ impl crate::pes::PesSource for StdioStream {
     }
 
     fn headers_ready(&self) -> bool {
-        // Write side: title supplied up front, always ready. Read side: ready only once an
-        // FMKV header was parsed — gating on `header_read` alone would claim readiness for a
-        // headerless stream (codec_private() all None), starving the MKV writer of init data.
-        self.writer.is_some() || self.meta_parsed
+        // Write side: the title is supplied up front. Read side: a missing header is an error that
+        // leaves `header_read` unset, so a headerless stream never claims readiness.
+        self.writer.is_some() || self.header_read
     }
 }
 
