@@ -1,7 +1,7 @@
 use super::*;
 use crate::udf::fixture::{
-    DirSpec, FaultyDisc, FileSpec, MemDisc, PART_START, bad_sector, build_udf_skeleton, file_with,
-    lay_dir,
+    DirSpec, FaultyDisc, FileSpec, MemDisc, PART_START, bad_sector, build_udf_skeleton, file,
+    file_with, lay_dir,
 };
 
 const DATA: u32 = 10_000;
@@ -107,4 +107,17 @@ fn the_disc_titles_read_a_bounded_amount() {
         "{}",
         data_sectors(&disc)
     );
+}
+
+#[test]
+fn a_file_of_absurd_size_does_not_end_the_pass() {
+    let audio = [(0x1100, crate::consts::coding_type::AC3, "eng")];
+    let good = clpi_orphan_tests::build_mpls_items(&[(b"00001", 7000, &audio)]);
+    let files = vec![
+        file("00000.mpls", 40, DATA, 1 << 40, true),
+        file_with("00001.mpls", 41, 9000, good, true),
+    ];
+    let (mut disc, udf) = disc_of("PLAYLIST", files);
+    let r = mpls_universal::parse(&mut disc, &udf).expect("labels");
+    assert_eq!(r.labels.len(), 1);
 }
