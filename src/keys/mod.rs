@@ -738,7 +738,8 @@ impl KeyRing {
             return Ok(self);
         }
         halt.check()?;
-        let (files, _) = Self::content_file_list(reader, Some(halt), self.0.capacity, false)?;
+        let (files, _) =
+            Self::content_file_list(reader, Some(halt), self.0.capacity, false, false)?;
         halt.check()?;
         let mut i = Inner::empty();
         i.aacs = true;
@@ -757,12 +758,14 @@ impl KeyRing {
 
     // The content files' extents. An unreadable list fails a whole-disc copy (`whole`) with the
     // read error, as `KeyEvidence` does: an unlisted file would leave as ciphertext. Else none.
-    // With them, for `whole`, the sector of a cut content folder.
+    // With them, for `whole`, the sector of a cut content folder, or with `skip_unread` that of a
+    // file that cannot be located, left out of the list.
     fn content_file_list(
         reader: &mut dyn SectorSource,
         halt: Option<&Halt>,
         capacity: u32,
         whole: bool,
+        skip_unread: bool,
     ) -> Result<ContentFiles> {
         // A set or disc that knows no capacity: the source's own then.
         let capacity = match capacity {
@@ -774,8 +777,11 @@ impl KeyRing {
         let mut buffered =
             crate::udf::BufferedSectorReader::new(&mut reads, evidence::FS_BATCH_SECTORS);
         let files = evidence::buffered_filesystem(&mut buffered, capacity).and_then(|fs| {
-            let files = crate::whole_disc::content_files_in(&fs, &mut buffered)?;
+            let mut unread = None;
+            let noted = skip_unread.then_some(&mut unread);
+            let files = crate::whole_disc::content_files_noting(&fs, &mut buffered, noted)?;
             let hidden = crate::whole_disc::hidden_streams(&fs).filter(|_| whole);
+            let hidden = hidden.or(unread);
             Ok((files, hidden))
         });
         let files = reads.verdict(files);
@@ -798,7 +804,10 @@ impl KeyRing {
         halt: Option<&Halt>,
         whole: bool,
     ) -> Result<Self> {
-        let (files, hidden) = Self::content_file_list(reader, halt, disc.capacity_sectors, whole)?;
+        // With no AACS state one lost File Entry costs that file, not the whole copy.
+        let skip = whole && lost_aacs_state(disc);
+        let (files, hidden) =
+            Self::content_file_list(reader, halt, disc.capacity_sectors, whole, skip)?;
         let all: Vec<usize> = (0..disc.titles.len()).collect();
         let mut i = Inner::empty();
         i.aacs = true;

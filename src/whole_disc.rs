@@ -191,6 +191,16 @@ pub(crate) fn content_files_in(
     fs: &crate::udf::UdfFs,
     reader: &mut dyn SectorSource,
 ) -> Result<Vec<Vec<(u32, u32)>>> {
+    content_files_noting(fs, reader, None)
+}
+
+// [`content_files_in`]; with `unread`, a file whose extents cannot be read is left out and the
+// sector at fault noted there.
+pub(crate) fn content_files_noting(
+    fs: &crate::udf::UdfFs,
+    reader: &mut dyn SectorSource,
+    mut unread: Option<&mut Option<u32>>,
+) -> Result<Vec<Vec<(u32, u32)>>> {
     let (top, evo_only) = if fs.find_dir("/BDMV/STREAM").is_some() {
         ("/BDMV/STREAM", false)
     } else if fs.find_dir("/HVDVD_TS").is_some() {
@@ -257,7 +267,19 @@ pub(crate) fn content_files_in(
                 tracing::debug!(target: "freemkv::keys", file = %path.escape_debug(), "embedded content file skipped");
                 continue;
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                let Some(unread) = unread.as_deref_mut() else {
+                    return Err(e);
+                };
+                let sector = match &e {
+                    Error::DiscRead { sector, .. } => u32::try_from(*sector).ok(),
+                    _ => None,
+                };
+                let sector = sector.unwrap_or_else(|| fs.metadata_start());
+                tracing::warn!(target: "freemkv::keys", file = %path.escape_debug(), sector, error_code = e.code(), "a content file cannot be located");
+                unread.get_or_insert(sector);
+                continue;
+            }
         };
         let mut extents: Vec<(u32, u32)> = Vec::new();
         for (lba, n) in spans {
