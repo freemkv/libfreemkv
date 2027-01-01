@@ -370,6 +370,14 @@ impl Drive {
         self.unlocked_by.is_some() || self.has_session()
     }
 
+    // Whether an error is about the drive or its disc, not about a sector that failed.
+    #[cfg(target_os = "linux")]
+    fn report_stands(&self, e: &Error) -> bool {
+        (self.counts_on_setup() && crate::scsi::reports_reset(e))
+            || crate::scsi::reports_medium_change(e)
+            || is_loading(e)
+    }
+
     fn has_session(&self) -> bool {
         matches!(
             self.bus_stage,
@@ -1761,9 +1769,7 @@ impl Drive {
                 // of a reset or a changed disc, nor while the drive is not ready: that stands.
                 #[cfg(target_os = "linux")]
                 if recovery
-                    && !(self.counts_on_setup() && crate::scsi::reports_reset(&e))
-                    && !crate::scsi::reports_medium_change(&e)
-                    && !is_loading(&e)
+                    && !self.report_stands(&e)
                     && buf.len() >= count as usize * 2048
                     && let Some(fd) = self.block_fd()?
                 {
