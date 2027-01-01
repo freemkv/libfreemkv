@@ -26,10 +26,11 @@ on:
     branches: [qa]
   workflow_dispatch:
 
-# Rapid dev pushes supersede their own in-progress runs instead of stacking. A lone version bump
-# skips the jobs below, so it has a group of its own and cancels no run that tests code.
+# Rapid pushes supersede their own in-progress runs instead of stacking. A push titled as a lone
+# version bump may test nothing, so it has a group of its own: it cancels no run, and no later
+# push cancels it if it does carry code.
 concurrency:
-  group: "${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version') && '-bump' || '' }}"
+  group: "${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version') && format('-{0}', github.sha) || '' }}"
   cancel-in-progress: true
 
 # Runner: CI_NATIVE is tried before CI_LINUX_ARM; CI_MAC_ARM picks macOS legs (comma-separated, no
@@ -39,16 +40,28 @@ jobs:
   # the MSRV read `needs.resolve-msrv.outputs.v` from Cargo.toml's rust-version;
   # clippy (cross-lint) runs on stable instead.
   resolve-msrv:
-    if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_NATIVE), ',resolve-msrv,') && '["self-hosted","native"]' || (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',resolve-msrv,') && '["self-hosted","linux-arm"]' || '"ubuntu-latest"') }}
     timeout-minutes: 5
     outputs:
       v: ${{ steps.msrv.outputs.v }}
+      bump: ${{ steps.bump.outputs.only }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2 # the bump check reads the parent commit
       - id: msrv
         shell: bash
         run: echo "v=$(grep -m1 '^rust-version' Cargo.toml | sed -E 's/.*\"([^\"]+)\".*/\1/')" >> "$GITHUB_OUTPUT"
+      # The title alone proves nothing: the commit must also change only version text.
+      - id: bump
+        if: "${{ github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version') }}"
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if bash .github/scripts/version-bump-only.sh; then
+            echo "only=true" >> "$GITHUB_OUTPUT"
+          fi
 
   # ── Name the candidate ────────────────────────────────────────────────
   #
@@ -101,6 +114,7 @@ jobs:
   # a test that never guarded the binary anyone actually ships.
   release-tests:
     needs: resolve-msrv
+    if: needs.resolve-msrv.outputs.bump != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -131,7 +145,8 @@ jobs:
   # Independent decoder/remux verification uses generated media and belongs
   # on qa, alongside the release suite. Also runnable manually on a branch.
   ffmpeg-validation:
-    if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
+    needs: resolve-msrv
+    if: needs.resolve-msrv.outputs.bump != 'true'
     uses: ./.github/workflows/ffmpeg-validation.yml
     permissions:
       contents: read
@@ -140,7 +155,8 @@ jobs:
   # the target it compiles for. Linting solely on the dev machine's host
   # target is how a lint that CI rejects reaches a push.
   cross-lint:
-    if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
+    needs: resolve-msrv
+    if: needs.resolve-msrv.outputs.bump != 'true'
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',cross-lint-linux,') && '["self-hosted","linux-arm","dispatch:ram=4G","dispatch:cpu=4"]' || '"ubuntu-latest"') }}
     timeout-minutes: 30
     steps:
@@ -166,12 +182,12 @@ jobs:
       - run: cargo clippy --all-targets --target x86_64-unknown-linux-gnu -- -D warnings
         working-directory: libfreemkv
 
-  # Windows compiles the tests but does not run them, matching the policy
-  # ci.yml already set. The value here is codegen: the #[cfg(windows)] halves
-  # of the SCSI transport and platform layers compile on no other runner, so
-  # without this they are first built at release time.
+  # Windows compiles the tests but does not run them, and only here: ci.yml has no Windows job.
+  # The value is codegen: the #[cfg(windows)] halves of the SCSI transport and platform layers
+  # compile on no other runner.
   windows-build:
     needs: resolve-msrv
+    if: needs.resolve-msrv.outputs.bump != 'true'
     # Our Macs cross-compile it when CI_NATIVE lists windows-build.
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_NATIVE), ',windows-build,') && '["self-hosted","native","macOS","ARM64"]' || '"windows-latest"') }}
     timeout-minutes: 45
