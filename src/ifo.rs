@@ -82,8 +82,8 @@ pub struct DvdTitle {
     /// Distinct PGCs this title's part-of-title entries point at; 0 when its part list
     /// cannot be read. Only the first is read, so a title with more is missing the rest.
     pub pgcs: usize,
-    /// The program (PGN) each chapter (part of title) starts at, from VTS_PTT_SRPT. `None`
-    /// when the table does not hold the title; empty when a chapter lies in another PGC.
+    /// The program each chapter starts at, one per entry of `chapter_times`. `None` without a part
+    /// table; empty when a chapter lies in another PGC or the parts name no programs in order.
     pub ptt_programs: Option<Vec<u16>>,
     /// The PGC plays its cells in order and stops: sequential playback mode (PGC+0xA2),
     /// no next-PGC chain (PGC+0x9C), and commands that only pick its entry point or end
@@ -107,7 +107,8 @@ pub struct DvdReach {
     /// Sectors read, an angle block counted once.
     pub sectors: u64,
     /// VOB-relative `(first, last)` sectors of every cell in a PGC other than the title's
-    /// own, whose cells alone `cells` holds: sorted, each range once.
+    /// own, whose cells alone `cells` holds, and of its own cells before the title's start:
+    /// sorted, each range once.
     pub beyond: Vec<(u32, u32)>,
 }
 
@@ -1348,17 +1349,6 @@ pub(crate) fn parse_pgcit(
         let reach = mapped.and_then(|own| {
             title_reach(data, pgcit_offset, num_pgcs.into(), own, parts.as_deref())
         });
-        // The program each chapter starts at, when every chapter lies in this PGC.
-        let ptt_programs = parts.map(|parts| {
-            match parts
-                .iter()
-                .all(|&(pgcn, _)| usize::from(pgcn) == pgc_index + 1)
-            {
-                true => parts.into_iter().map(|(_, pgn)| pgn).collect(),
-                false => Vec::new(),
-            }
-        });
-
         let entry_offset = entries_start + pgc_index * 8;
         if entry_offset + 8 > data.len() {
             skipped += 1;
@@ -1384,9 +1374,16 @@ pub(crate) fn parse_pgcit(
                 // dropped sibling PGC (position in `titles` is not vts_title_num).
                 title.vts_title_num = vts_title_num;
                 title.pgcs = pgcs;
-                title.ptt_programs = ptt_programs;
                 title.mapped = mapped.is_some();
                 title.reach = reach;
+                match parts {
+                    Some(parts) if mapped.is_some() => {
+                        apply_parts(data, pgc_abs, &mut title, &parts, pgc_index + 1);
+                    }
+                    // The parts name no PGC of the table: this one is a guess, names would be too.
+                    Some(_) => title.ptt_programs = Some(Vec::new()),
+                    None => {}
+                }
                 titles.push(title);
             }
             Err(e) => {
@@ -1417,6 +1414,77 @@ pub(crate) fn parse_pgcit(
     }
 
     Ok(titles)
+}
+
+// Cuts `title` to where its first part starts and marks its chapters where its parts start.
+// `own` is the PGCN of the PGC it was read from. What the tables cannot place stays whole.
+fn apply_parts(data: &[u8], pgc: usize, title: &mut DvdTitle, parts: &[(u16, u16)], own: usize) {
+    title.ptt_programs = Some(Vec::new());
+    let here: Vec<usize> = parts
+        .iter()
+        .filter(|p| usize::from(p.0) == own)
+        .map(|p| usize::from(p.1))
+        .collect();
+    // Program numbers that are 0, repeat or fall place nothing: the title stays whole.
+    let Some(&start) = here.first().filter(|&&p| p > 0) else {
+        return;
+    };
+    if !here.windows(2).all(|w| w[0] < w[1]) {
+        return;
+    }
+    // The program `chapter_times[0]` stands for.
+    let mut first = 1;
+    if start > 1
+        && let Some(cell) = program_first_cell(data, pgc, start)
+        && (1..title.cells.len()).contains(&cell)
+        && let Some(&skipped) = title.chapter_times.get(start - 1)
+    {
+        // `cells` no longer holds them, so the reach must.
+        let cut: Vec<(u32, u32)> = title
+            .cells
+            .drain(..cell)
+            .map(|c| (c.first_sector, c.last_sector))
+            .collect();
+        if let Some(reach) = title.reach.as_mut() {
+            reach.beyond.extend(cut);
+            reach.beyond.sort_unstable();
+            reach.beyond.dedup();
+        }
+        title.duration_secs = (title.duration_secs - skipped).max(0.0);
+        title.chapter_times.drain(..start - 1);
+        for t in &mut title.chapter_times {
+            *t = (*t - skipped).max(0.0);
+        }
+        first = start;
+        tracing::info!(
+            target: "freemkv::scan",
+            pgcn = own,
+            program = start,
+            cells = cell,
+            seconds = skipped,
+            "title starts inside its PGC; the part before it is left out"
+        );
+    }
+    let marks: Option<Vec<f64>> = here
+        .iter()
+        .map(|p| title.chapter_times.get(p.checked_sub(first)?).copied())
+        .collect();
+    // A part list short of the chapter count is damaged: the program marks stay.
+    if let Some(marks) = marks
+        && parts.len() == usize::from(title.chapters)
+    {
+        title.chapter_times = marks;
+        if here.len() == parts.len() {
+            title.ptt_programs = Some(here.iter().map(|&p| p as u16).collect());
+        }
+    }
+}
+
+// The 0-based cell program `pgn` (1-based) starts at, from the PGC's program map.
+fn program_first_cell(data: &[u8], pgc: usize, pgn: usize) -> Option<usize> {
+    let map = usize::from(be_u16(data, pgc.checked_add(0xE6)?).ok()?);
+    let at = pgc.checked_add(map)?.checked_add(pgn.checked_sub(1)?)?;
+    usize::from(byte_at(data, at).ok()?).checked_sub(1)
 }
 
 /// Parse a single PGC (Program Chain) to extract duration and cells.

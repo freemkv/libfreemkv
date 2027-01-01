@@ -115,29 +115,13 @@ fn cell_range(vob_start: u32, first: u32, last: u32) -> (u64, u64) {
     (start, start + u64::from(e.sector_count))
 }
 
-// Chapter (part of title) names moved onto the `programs` program marks: each part names the
-// program it starts at. `None` when that is not one name per program at most (a part in
-// another PGC, two parts on one program, a part past the marks).
-fn program_names(
-    names: &[Option<String>],
-    title: &ifo::DvdTitle,
-    programs: usize,
-) -> Option<Vec<Option<String>>> {
-    let Some(parts) = title.ptt_programs.as_deref() else {
-        // No part table: parts are taken as programs 1, 2, ...
-        return Some(names.to_vec());
-    };
-    if parts.len() != names.len() {
-        return None;
+// Chapter (part of title) names for the title's chapter marks, one each. `None` when the marks
+// are not its parts (one lies in another PGC, or they name no programs in order).
+fn program_names(names: &[Option<String>], title: &ifo::DvdTitle) -> Option<Vec<Option<String>>> {
+    match title.ptt_programs.as_deref() {
+        Some(parts) if parts.len() != names.len() => None,
+        _ => Some(names.to_vec()),
     }
-    let mut out: Vec<Option<Option<String>>> = vec![None; programs];
-    for (&pgn, name) in parts.iter().zip(names) {
-        let slot = out.get_mut(usize::from(pgn).checked_sub(1)?)?;
-        if slot.replace(name.clone()).is_some() {
-            return None;
-        }
-    }
-    Some(out.into_iter().map(Option::flatten).collect())
 }
 
 impl Disc {
@@ -408,12 +392,12 @@ impl Disc {
                     .collect();
                 let in_head = shifted.iter().filter(|&&t| t <= 0.0).count();
                 let skipped = in_head.saturating_sub(1);
-                // Disc text names each chapter (part of title); a mark is a program, indexed
-                // from before the head was dropped.
+                // Disc text names each chapter; names are indexed from before the head was
+                // dropped.
                 let names = dvd_info
                     .chapter_names
                     .get(&(ts.vts_number, dvd_title.vts_title_num))
-                    .and_then(|n| program_names(n, dvd_title, shifted.len()));
+                    .and_then(|n| program_names(n, dvd_title));
                 let chapters: Vec<Chapter> = shifted
                     .into_iter()
                     .skip(skipped)
