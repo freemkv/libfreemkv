@@ -556,15 +556,22 @@ pub fn write_header(w: &mut impl Write, meta: &M2tsMeta) -> io::Result<()> {
             json = text(m)?;
             continue;
         }
-        let largest = (m.streams.iter_mut().enumerate())
-            .filter_map(|(i, s)| codec_private_mut(s).as_ref().map(|c| (c.len(), i)))
-            .max();
-        let Some((bytes, track)) = largest else {
-            tracing::warn!(target: "mux", bytes = json.len(), "the FMKV header is larger than its reader accepts");
+        // All that must go goes before the next serialization. Each private takes its bytes and
+        // `,"codec_private":""` with it.
+        let (full, mut len) = (json.len(), json.len());
+        while len > MAX_JSON_SIZE {
+            let largest = (m.streams.iter_mut().enumerate())
+                .filter_map(|(i, s)| codec_private_mut(s).as_ref().map(|c| (c.len(), i)))
+                .max();
+            let Some((bytes, track)) = largest else { break };
+            *codec_private_mut(&mut m.streams[track]) = None;
+            tracing::warn!(target: "mux", track, bytes, "a track's init data does not fit the FMKV header; left out");
+            len = len.saturating_sub(bytes + r#","codec_private":"""#.len());
+        }
+        if len == full {
+            tracing::warn!(target: "mux", bytes = full, "the FMKV header is larger than its reader accepts");
             break;
-        };
-        *codec_private_mut(&mut m.streams[track]) = None;
-        tracing::warn!(target: "mux", track, bytes, "a track's init data does not fit the FMKV header; left out");
+        }
         json = text(m)?;
     }
 
