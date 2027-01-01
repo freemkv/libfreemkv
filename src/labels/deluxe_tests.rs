@@ -2972,10 +2972,9 @@ impl Cp {
 // One stream of a synthetic title table: its slot, language field and purpose field.
 type SynStream = (u8, &'static str, Option<&'static str>);
 
-// A binding class in the shape that shares arrays through statics: each of `tables` is built
-// and stored by `putstatic`, then `Title(playlist, English, table)` is built per title. With
-// `unread_enum` each stream also takes a constant of an enum that is no master enum. An empty
-// language pushes `null`.
+// A binding class that shares arrays through statics: each of `tables` is stored by `putstatic`,
+// then `Title(playlist, English, table)` is built per title. `unread_enum`: each stream also
+// takes a constant of an enum that is no master enum. An empty language pushes `null`.
 fn title_class(tables: &[&[SynStream]], titles: &[(u16, usize)], unread_enum: bool) -> Vec<u8> {
     const AASTORE_OP: u8 = 0x53;
     let mut cp = Cp::new();
@@ -3836,4 +3835,20 @@ fn an_off_entry_does_not_move_the_stated_slots() {
     let (mut disc, udf) = bd_disc(&title_jar(bind, true), &[]);
     let r = parse(&mut disc, &udf);
     assert!(r.is_none(), "{:?}", r.map(|r| r.labels.len()));
+}
+
+#[test]
+fn a_repeated_slot_without_a_label_does_not_drop_the_list() {
+    let normal = Some("Normal");
+    let table: &[SynStream] = &[
+        (1, "English", normal),
+        (2, "French", normal),
+        (3, "English", Some("Commentary")),
+        (1, "", normal),
+    ];
+    let bind = title_class(&[table], &[], false);
+    let (mut disc, udf) = bd_disc(&title_jar(bind, true), &[]);
+    let r = parse(&mut disc, &udf).expect("deluxe labels");
+    let numbers: Vec<u16> = r.labels.iter().map(|l| l.stream_number).collect();
+    assert_eq!(numbers, [1, 2, 3]);
 }

@@ -324,7 +324,7 @@ fn better<'a>(
         Key::Duration => (c.dur, c.aud as u64),
         Key::Audio => (Some(c.aud as u64), c.dur.unwrap_or(0)),
     };
-    let eligible = !c.is_sub_minute() && !(require_audio && c.aud == 0);
+    let eligible = !(c.is_sub_minute() || (require_audio && c.aud == 0));
     if eligible && best.as_ref().is_none_or(|b| rank(&c) > rank(b)) {
         Some(c)
     } else {

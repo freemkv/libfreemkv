@@ -2083,7 +2083,11 @@ fn title_labels(
 // are left out: their numbering names no stream.
 fn running_labels(running: Interpreted, covered: [bool; 2]) -> Vec<StreamLabel> {
     let Interpreted { labels, stated } = running;
-    let slots = [0, 1].map(|t: usize| states_slots(&stated[t]));
+    // Labelled streams only, as in `table_of`: one without a label may repeat a labelled slot.
+    let slots = [StreamLabelType::Audio, StreamLabelType::Subtitle].map(|kind| {
+        let of_kind = labels.iter().filter(|(l, _)| l.stream_type == kind);
+        states_slots(&of_kind.map(|&(_, n)| n).collect::<Vec<_>>())
+    });
     let mixed = [0, 1].map(|t: usize| !covered[t] && !slots[t] && several_lists(&stated[t]));
     if mixed[0] || mixed[1] {
         tracing::warn!(
