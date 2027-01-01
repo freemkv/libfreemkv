@@ -236,6 +236,8 @@ fn fvi_output_without_provenance_emits_no_path() {
 /// fails as the drive open does), never refusing the scheme.
 #[test]
 fn input_disc_url_opens_the_drive() {
+    #[cfg(target_os = "macos")]
+    let _shim = crate::scsi::shim_test_lock();
     let err = super::input(
         "disc:///nonexistent/freemkv-test-drive",
         &super::InputOptions::default(),

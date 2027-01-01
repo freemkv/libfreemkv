@@ -452,6 +452,14 @@ pub fn open(device: &Path) -> Result<Box<dyn ScsiTransport>> {
     open_with(device, &crate::halt::Halt::new())
 }
 
+// Held by a test that opens a real drive, so it cannot race the shim selftests.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn shim_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    macos::SHIM_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 // `open` whose waits observe `halt`: the macOS shim's open waits are sliced and cancellable
 // (stop design §2.9 M2); SG_IO and SPTI opens do not wait.
 pub(crate) fn open_with(device: &Path, halt: &crate::halt::Halt) -> Result<Box<dyn ScsiTransport>> {

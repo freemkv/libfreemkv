@@ -703,3 +703,29 @@ fn ss_23_release_acquire_quote_backs_the_token() {
     assert!(t.contains("Acquire (or stronger) load of this value"));
     assert!(t.contains("all subsequent loads will see data written before the store"));
 }
+
+/// Progress restarts an idle-only timer's clock, not only its window.
+#[test]
+fn progress_rearms_an_idle_only_timer() {
+    let window = Duration::from_secs(1);
+    let p = Liveness::new();
+    let mut t = StallTimer::idle_only(window, &p);
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(matches!(t.poll(&p), Stall::StalledFor(_)));
+    p.bump();
+    assert_eq!(t.poll(&p), Stall::Progressing);
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(matches!(t.poll(&p), Stall::StalledFor(d) if d < window));
+}
+
+/// A busy span that started before a poll and ended before the next is not idle time.
+#[test]
+fn idle_only_ignores_a_busy_span_that_ends_between_polls() {
+    let p = Liveness::new();
+    let mut idle = StallTimer::idle_only(WINDOW, &p);
+    let g = p.busy();
+    let _ = idle.poll(&p);
+    std::thread::sleep(WINDOW * 2);
+    drop(g);
+    assert!(matches!(idle.poll(&p), Stall::StalledFor(d) if d < WINDOW));
+}

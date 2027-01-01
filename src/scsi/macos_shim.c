@@ -648,6 +648,8 @@ int32_t shim_last_open_kr(void) { return g_last_open_kr; }
 
 // Unmounts begun by shim_open; the selftests check that a quick open begins none.
 static volatile int g_unmounts;
+// Selftest only: the unmount step runs a command that does not end by itself.
+static volatile int g_selftest_wedge_unmount;
 
 // Take exclusive access: up to 10 attempts SHIM_SETTLE_MS apart while the unmount is not yet
 // released, or a single one when `quick`. SHIM_CANCELLED on cancel; else 0, with the last
@@ -739,9 +741,12 @@ static int shim_open(const char *selector, const volatile uint8_t *cancel, int q
         char *const argv[] = {
             "diskutil", "unmountDisk", "force", bsd_name, NULL
         };
+        char *const wedged[] = { "sleep", "30", NULL };
+        int wedge = g_selftest_wedge_unmount;
         // On cancel run_and_reap has killed and reaped diskutil (§2.9 M2); a cancel that
         // lands as the unmount ends still stops the open before the drive is claimed.
-        if (run_and_reap("/usr/sbin/diskutil", argv, SHIM_DISKUTIL_BUDGET_MS, cancel, NULL)
+        if (run_and_reap(wedge ? "/bin/sleep" : "/usr/sbin/diskutil", wedge ? wedged : argv,
+                         SHIM_DISKUTIL_BUDGET_MS, cancel, NULL)
                 == SHIM_CANCELLED
             || shim_cancelled(cancel)) {
             IOObjectRelease(svc);
@@ -1208,6 +1213,9 @@ __attribute__((visibility("hidden"))) void shim_selftest_set_service_response(un
 // Makes shim_open_exclusive treat any BSD selector as an optical drive (its
 // plugin creation then fails), so a cancel in the unmount/settle wait is testable.
 __attribute__((visibility("hidden"))) void shim_selftest_fake_optical(int on) { g_selftest_fake_optical = on; }
+
+__attribute__((visibility("hidden"))) void shim_selftest_wedge_unmount(int on) { g_selftest_wedge_unmount = on; }
+
 
 __attribute__((visibility("hidden"))) unsigned int shim_selftest_last_timeout_ms(void) { return g_selftest_timeout_ms; }
 

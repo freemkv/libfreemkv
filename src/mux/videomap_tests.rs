@@ -198,6 +198,18 @@ fn field_order_label_omitted_when_unmeasured() {
         },
     );
     assert_eq!(field_order_label(Some(prog)), Some("progressive"));
+    // MPEG-2 interlaced bff frame → "bff".
+    let bff = PictureInfo::mpeg2(
+        CodingType::I,
+        Mpeg2Coding {
+            top_field_first: false,
+            repeat_first_field: false,
+            progressive_frame: false,
+            progressive_sequence: false,
+            frame_picture: true,
+        },
+    );
+    assert_eq!(field_order_label(Some(bff)), Some("bff"));
     // Coding-type-only codec did not measure field order → None (omitted).
     assert_eq!(
         field_order_label(Some(PictureInfo::coding_type_only(CodingType::I))),

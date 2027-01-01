@@ -277,15 +277,14 @@ fn new_variants_have_distinct_codes() {
 
 #[test]
 fn display_emits_no_english_words() {
-    // Every variant's Display must be `E{code}: {data}` — no English.
-    // Sample a few of the new variants and a few existing ones to
-    // catch accidental string-stuffing in future edits.
-    let cases: &[(Error, u16)] = &[
+    // Every Display is `E{code}` or `E{code}: {data}`, the data being exactly these arguments.
+    let cases: &[(Error, u16, &str)] = &[
         (
             Error::ScsiInterfaceUnavailable {
                 path: "/dev/sg4".into(),
             },
             E_SCSI_INTERFACE_UNAVAILABLE,
+            "/dev/sg4",
         ),
         (
             Error::DeviceLocked {
@@ -293,26 +292,34 @@ fn display_emits_no_english_words() {
                 kr: 0xE00002C5,
             },
             E_DEVICE_LOCKED,
+            "/dev/sg4 0xe00002c5",
         ),
         (
             Error::UnsupportedPlatform {
                 target: "freebsd".into(),
             },
             E_UNSUPPORTED_PLATFORM,
+            "freebsd",
         ),
         (
             Error::PlatformNotImplemented {
                 platform: "renesas".into(),
             },
             E_PLATFORM_NOT_IMPLEMENTED,
+            "renesas",
         ),
-        (Error::MapfileInvalid { kind: "hex" }, E_MAPFILE_INVALID),
+        (
+            Error::MapfileInvalid { kind: "hex" },
+            E_MAPFILE_INVALID,
+            "hex",
+        ),
         (
             Error::ImageTruncated {
                 have: 0,
                 want: 1024,
             },
             E_IMAGE_TRUNCATED,
+            "0/1024",
         ),
         (
             Error::ImageEndsBeforeRead {
@@ -321,61 +328,65 @@ fn display_emits_no_english_words() {
                 want: 1024,
             },
             E_IMAGE_ENDS_BEFORE_READ,
+            "7 0/1024",
         ),
-        (Error::ExtentNotUnitAligned, E_EXTENT_NOT_UNIT_ALIGNED),
+        (Error::ExtentNotUnitAligned, E_EXTENT_NOT_UNIT_ALIGNED, ""),
         // Both CSS no-key verdicts: numeric-only Display, no English.
-        (Error::CssKeyMissing, E_CSS_KEY_MISSING),
-        (Error::CssNoDiscKey, E_CSS_NO_DISC_KEY),
+        (Error::CssKeyMissing, E_CSS_KEY_MISSING, ""),
+        (Error::CssNoDiscKey, E_CSS_NO_DISC_KEY, ""),
         // Key-SOURCE failures: bare numeric Display. They must carry NO
         // detail — the service URL and its resolved address are
         // operator-confidential and must never reach a pasted bug report.
-        (Error::KeyServiceUnavailable, E_KEY_SERVICE_UNAVAILABLE),
-        (Error::KeyServiceUnauthorized, E_KEY_SERVICE_UNAUTHORIZED),
-        (Error::KeyServiceRateLimited, E_KEY_SERVICE_RATE_LIMITED),
-        (Error::KeyServiceUrlInvalid, E_KEY_SERVICE_URL_INVALID),
-        (Error::KeyServiceTokenInvalid, E_KEY_SERVICE_TOKEN_INVALID),
-        (Error::KeyServiceHostNotFound, E_KEY_SERVICE_HOST_NOT_FOUND),
-        (Error::KeyServiceTls, E_KEY_SERVICE_TLS),
-        (Error::KeyServiceTimeout, E_KEY_SERVICE_TIMEOUT),
-        (Error::KeyServiceServerError, E_KEY_SERVICE_SERVER_ERROR),
-        (Error::KeyServiceBadReply, E_KEY_SERVICE_BAD_REPLY),
-        (Error::AacsKeyFileUnreadable, E_AACS_KEY_FILE_UNREADABLE),
-        (Error::AacsNoUsableHostCert, E_AACS_NO_USABLE_HOST_CERT),
-        (Error::WholeDiscKeyMissing, E_WHOLE_DISC_KEY_MISSING),
-        (Error::AacsVidNeedsDisc, E_AACS_VID_NEEDS_DISC),
-        (Error::TimedOut { op: "verify" }, E_TIMED_OUT),
-        (Error::MpgNoVideoTrack, E_MPG_NO_VIDEO_TRACK),
-        (Error::MpgUnpacketized, E_MPG_UNPACKETIZED),
+        (Error::KeyServiceUnavailable, E_KEY_SERVICE_UNAVAILABLE, ""),
+        (
+            Error::KeyServiceUnauthorized,
+            E_KEY_SERVICE_UNAUTHORIZED,
+            "",
+        ),
+        (Error::KeyServiceRateLimited, E_KEY_SERVICE_RATE_LIMITED, ""),
+        (Error::KeyServiceUrlInvalid, E_KEY_SERVICE_URL_INVALID, ""),
+        (
+            Error::KeyServiceTokenInvalid,
+            E_KEY_SERVICE_TOKEN_INVALID,
+            "",
+        ),
+        (
+            Error::KeyServiceHostNotFound,
+            E_KEY_SERVICE_HOST_NOT_FOUND,
+            "",
+        ),
+        (Error::KeyServiceTls, E_KEY_SERVICE_TLS, ""),
+        (Error::KeyServiceTimeout, E_KEY_SERVICE_TIMEOUT, ""),
+        (Error::KeyServiceServerError, E_KEY_SERVICE_SERVER_ERROR, ""),
+        (Error::KeyServiceBadReply, E_KEY_SERVICE_BAD_REPLY, ""),
+        (Error::AacsKeyFileUnreadable, E_AACS_KEY_FILE_UNREADABLE, ""),
+        (Error::AacsNoUsableHostCert, E_AACS_NO_USABLE_HOST_CERT, ""),
+        (Error::WholeDiscKeyMissing, E_WHOLE_DISC_KEY_MISSING, ""),
+        (Error::AacsVidNeedsDisc, E_AACS_VID_NEEDS_DISC, ""),
+        (Error::TimedOut { op: "verify" }, E_TIMED_OUT, "verify"),
+        (Error::MpgNoVideoTrack, E_MPG_NO_VIDEO_TRACK, ""),
+        (Error::MpgUnpacketized, E_MPG_UNPACKETIZED, ""),
         (
             Error::BusStreamUnmapped {
                 files: "/BDMV/STREAM/00002.m2ts".into(),
             },
             E_BUS_STREAM_UNMAPPED,
+            "/BDMV/STREAM/00002.m2ts",
         ),
         (
             Error::ImageScoped {
                 path: "/rips/DISC.iso".into(),
             },
             E_IMAGE_SCOPED,
+            "/rips/DISC.iso",
         ),
     ];
-    for (e, want_code) in cases {
-        let s = e.to_string();
-        assert!(
-            s.starts_with(&format!("E{}", want_code)),
-            "{:?} display does not lead with code: {}",
-            e,
-            s
-        );
-        // Crude English filter — `Display` should never emit ASCII words longer
-        // than 8 chars (identifiers like `/dev/sg4`, `renesas` pass;
-        // "exclusive access denied" would not).
-        for word in s.split(|c: char| !c.is_ascii_alphabetic()) {
-            assert!(
-                word.len() <= 8,
-                "Display contains suspicious English-looking word `{word}` in `{s}`"
-            );
-        }
+    for (e, code, args) in cases {
+        let want = match *args {
+            "" => format!("E{code}"),
+            args => format!("E{code}: {args}"),
+        };
+        assert_eq!(e.to_string(), want, "{e:?}");
     }
 }
 

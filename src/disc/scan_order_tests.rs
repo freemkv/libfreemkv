@@ -1578,3 +1578,14 @@ fn a_scan_does_not_use_the_last_disc_s_bus_key() {
     let disc = Disc::scan(&mut rig.drive, &with_hc()).expect("scan");
     assert_eq!(disc.titles.len(), titles);
 }
+
+// A drive or bridge that hangs on GET CONFIGURATION and reads fine is still scanned.
+#[test]
+fn a_disc_type_the_drive_never_tells_does_not_end_the_scan() {
+    let mut rig = Rig::new(bd_disc(None), |t| {
+        t.fault_on = Some(|c| c[0] == 0x46 && c[1] == 0x00);
+    });
+    rig.drive.scale_time_for_test(1_000);
+    let disc = Disc::scan(&mut rig.drive, &with_hc()).expect("scan");
+    assert!(!disc.titles.is_empty());
+}

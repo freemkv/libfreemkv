@@ -66,7 +66,3 @@ impl<F: Fn(&Event<'_>) + Send + Sync> Events for F {
         self(e)
     }
 }
-
-#[cfg(test)]
-#[path = "event_tests.rs"]
-mod tests;

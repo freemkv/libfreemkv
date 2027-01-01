@@ -8,16 +8,14 @@ use crate::error::Error;
 use crate::halt::{Halt, WAIT_SLICE};
 use crate::scsi::{DataDirection, ScsiTransport};
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
-// Serializes the tests that read or take the process-global OPEN bit and shim handle.
-static SHIM_GLOBALS: Mutex<()> = Mutex::new(());
-
 fn shim_globals() -> std::sync::MutexGuard<'static, ()> {
-    SHIM_GLOBALS.lock().unwrap_or_else(|e| e.into_inner())
+    super::SHIM_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 #[test]
@@ -258,6 +256,7 @@ unsafe extern "C" {
     fn shim_selftest_set_execute(kr: i32, status: u8, count: u64, sense: *const u8);
     fn shim_selftest_set_service_response(sr: u8);
     fn shim_selftest_fake_optical(on: i32);
+    fn shim_selftest_wedge_unmount(on: i32);
     fn shim_selftest_unmounts() -> i32;
     fn shim_selftest_obtain_busy(quick: i32, cancel: *const u8) -> i32;
     fn shim_selftest_media_of_root(held: i32) -> i32;
@@ -511,20 +510,26 @@ fn open_of_a_non_optical_selector_is_refused_before_any_unmount() {
 fn shim_selftest_cancel_mid_open_is_halted() {
     let _globals = shim_globals();
     let _fake = FakeOptical::on();
+    let _wedge = WedgedUnmount::on();
     let halt = Halt::new();
-    halt.cancel();
-    let t0 = Instant::now();
+    let canceller = halt.clone();
+    let canceller = thread::spawn(move || {
+        thread::sleep(SPAWN_CANCEL_AFTER);
+        canceller.cancel();
+        Instant::now()
+    });
+    let unmounts = unsafe { shim_selftest_unmounts() };
     let r = MacScsiTransport::open(Path::new("/dev/freemkv-no-such-device"), &halt);
+    let done = Instant::now();
+    let cancelled_at = canceller.join().expect("canceller");
     assert!(
         matches!(r, Err(Error::Halted)),
         "expected Halted, got {:?}",
         r.err()
     );
-    assert!(
-        t0.elapsed() <= WAKE_BOUND,
-        "cancelled open took {:?}",
-        t0.elapsed()
-    );
+    let wake = done.saturating_duration_since(cancelled_at);
+    assert!(wake <= WAKE_BOUND, "cancelled open took {wake:?}");
+    assert_eq!(unsafe { shim_selftest_unmounts() }, unmounts + 1);
     assert!(
         !OPEN.load(Ordering::Acquire),
         "a cancelled open left OPEN held"
@@ -560,6 +565,22 @@ fn shim_selftest_open_has_no_post_unmount_settle() {
 
 // The shim resolves any selector to a stand-in optical service while held; off on drop
 // (panic included).
+// The open's unmount step is a command that does not end by itself.
+struct WedgedUnmount;
+
+impl WedgedUnmount {
+    fn on() -> Self {
+        unsafe { shim_selftest_wedge_unmount(1) };
+        WedgedUnmount
+    }
+}
+
+impl Drop for WedgedUnmount {
+    fn drop(&mut self) {
+        unsafe { shim_selftest_wedge_unmount(0) };
+    }
+}
+
 struct FakeOptical;
 
 impl FakeOptical {

@@ -41,6 +41,10 @@ fn lay_sysfs(sys: &Path, drives: &[Fake<'_>]) {
         if let Some(serial) = d.serial {
             std::fs::write(usb.join("serial"), format!("{serial}\n")).unwrap();
         }
+        // The hub above it, as a root hub does, has both a vendor and a serial number.
+        let hub = usb.parent().unwrap();
+        std::fs::write(hub.join("idVendor"), "1d6b\n").unwrap();
+        std::fs::write(hub.join("serial"), "0000:00:14.0\n").unwrap();
         symlink(&device, node.join("device")).unwrap();
         let number = format!("{major}:{}", node_number(d.node));
         for (dir, name) in [

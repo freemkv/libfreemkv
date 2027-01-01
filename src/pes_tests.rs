@@ -531,8 +531,8 @@ fn large_multi_chunk_frame_assembles_correctly() {
 }
 
 /// A header claiming a large frame with the data truncated must surface as
-/// UnexpectedEof (not silently succeed) — and, crucially, the incremental
-/// reader must not pre-allocate the full declared length before failing.
+/// UnexpectedEof (not silently succeed), and the reader must not ask for the
+/// whole declared length in one read.
 #[test]
 fn truncated_large_frame_body_errors() {
     // Header advertises a 4 MiB frame, but only 10 payload bytes follow.

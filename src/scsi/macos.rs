@@ -39,6 +39,10 @@ const K_MAX_CDB_SIZE: usize = 16;
 // time — a second open() would race the shared handle with the first drop().
 static OPEN: AtomicBool = AtomicBool::new(false);
 
+// Serializes the tests that read or take the process-global OPEN bit and shim handle.
+#[cfg(test)]
+pub(super) static SHIM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct ShimDriveInfo {

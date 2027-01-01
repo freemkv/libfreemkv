@@ -2423,6 +2423,8 @@ struct DriveState {
     reports_recovered: bool,
     /// The PER bit of its default page (PC = 10b), which a power cycle brings back.
     default_per: bool,
+    /// It refuses to show that page.
+    no_default_page: bool,
     /// UNIT ATTENTIONs still to be answered, by additional sense code.
     attentions: Vec<u8>,
     /// The additional sense code qualifier of those.
@@ -2481,6 +2483,13 @@ impl ScsiTransport for ResettableDrive {
                 data[8] = MODE_PAGE_ERROR_RECOVERY;
                 data[9] = 0x0A;
                 let default_page = cdb[2] & 0xC0 == 0x80;
+                if default_page && drive.no_default_page {
+                    return Err(Error::ScsiError {
+                        opcode: cdb[0],
+                        status: 0x02,
+                        sense: None,
+                    });
+                }
                 let per = if default_page {
                     drive.default_per
                 } else {
@@ -2520,10 +2529,11 @@ fn read_a_sector(d: &mut Drive) -> Result<usize> {
 // The drive was away and lost its power: every setting is back at its default.
 fn lose_power(state: &SharedDrive) {
     let mut drive = state.lock().unwrap();
-    let default_per = drive.default_per;
+    let (default_per, no_default_page) = (drive.default_per, drive.no_default_page);
     *drive = DriveState {
         returned: true,
         default_per,
+        no_default_page,
         reports_recovered: default_per,
         ..DriveState::default()
     };
@@ -2950,4 +2960,18 @@ fn drive_status_without_events_sees_past_one_unit_attention() {
 fn a_unit_attention_does_not_hide_a_dvd() {
     let mut d = Drive::from_transport_for_test(Box::new(OneAttention { asked: false }));
     assert!(d.disc_is_dvd());
+}
+
+// No answer about the default page is no proof against the one read at init.
+#[test]
+fn a_drive_that_answers_no_default_page_keeps_its_proof() {
+    let state = SharedDrive::default();
+    {
+        let mut drive = state.lock().unwrap();
+        (drive.no_default_page, drive.reports_recovered) = (true, true);
+    }
+    let mut d = session(&state, true);
+    state.lock().unwrap().returned = true;
+    let r = read_a_sector(&mut d);
+    assert!(matches!(r, Ok(2048)), "{r:?}");
 }

@@ -542,3 +542,14 @@ fn from_drive_gc_failure_yields_empty_firmware_date() {
         "raw_gc_010c must be empty when GC fails"
     );
 }
+
+// Bytes past what the drive sent are not its identity.
+#[test]
+fn from_drive_decodes_only_the_bytes_the_drive_sent() {
+    let mut t = script(None);
+    t.inq[36..43].copy_from_slice(b"NM00100");
+    t.inq_count = 36;
+    let id = DriveId::from_drive(&mut t).expect("from_drive");
+    assert_eq!(id.raw_inquiry.len(), 36);
+    assert_eq!(id.vendor_specific, "");
+}
