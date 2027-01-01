@@ -123,6 +123,12 @@ fn parse_with_budget(
 
         let labels = interpret_streams(&streams, &master_table);
         if labels.is_empty() {
+            tracing::warn!(
+                jar = ?entry_name,
+                streams = streams.len(),
+                drift,
+                "deluxe: no binding resolved a language; no labels from this jar"
+            );
             return None;
         }
         tracing::info!(
@@ -235,10 +241,9 @@ pub(crate) struct MasterEnum {
     /// target that stores each enum constant). These are the obfuscated
     /// names (`a`, `b`, `c`, …) that the binding class references via
     /// `getstatic`, so Phase D resolves a `getstatic <enum>.<field>` by
-    /// looking the field name up here. Empty (falls back to value-keyed
-    /// resolution) only for synthetically-built test enums; real enums
-    /// captured from bytecode always populate it. See
-    /// [`clinit_enum_field_names`] and [`MasterEnumTable::from`].
+    /// looking the field name up here. Empty when the class stores no constant
+    /// in a field of its own type, or when the pool cap dropped the names. The
+    /// resolver then keys on `values`, and a reference that misses counts as drift.
     pub fields: Vec<String>,
 }
 
@@ -314,6 +319,23 @@ const MAX_CANDIDATE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 // overhead the byte budget alone doesn't count.
 const MAX_CANDIDATE_CLASSES: usize = 65536;
 
+// Longest class or field name the decoder handles, and longest method descriptor. Real ones
+// are tens of bytes; the format allows 64 KiB, which every instruction could repeat.
+const MAX_NAME_BYTES: usize = 256;
+const MAX_DESCRIPTOR_BYTES: usize = 4096;
+
+// JVMS §4.3.3: a method takes at most 255 arguments.
+const MAX_CTOR_ARGS: usize = 255;
+
+// The class initialiser. A class has one (JVMS §4.6); a crafted second one is not read.
+fn clinit(class: &ClassFile) -> Option<CodeAttribute<'_>> {
+    let m = class
+        .methods
+        .iter()
+        .find(|m| class.member_name(m) == Some("<clinit>"))?;
+    m.code(&class.constant_pool)
+}
+
 /// The Phase A candidate pool: every class's retained `<clinit>` ldc strings,
 /// bounded in aggregate by [`MAX_CANDIDATE_TOTAL_BYTES`] and
 /// [`MAX_CANDIDATE_CLASSES`].
@@ -329,7 +351,7 @@ struct CandidatePool {
     by_class: BTreeMap<String, Vec<String>>,
     /// `putstatic` field names of fingerprint-matching classes (Phase D's ordinals).
     fields: HashMap<String, Vec<String>>,
-    /// Retained bytes: class names plus every retained string.
+    /// Retained bytes: class names plus every retained string and its handle.
     bytes: usize,
 }
 
@@ -339,6 +361,7 @@ impl CandidatePool {
     fn insert(&mut self, class_name: &str, ldcs: Vec<String>) -> bool {
         let cost = class_name
             .len()
+            .saturating_add(ldcs.len() * size_of::<String>())
             .saturating_add(ldcs.iter().map(String::len).sum::<usize>());
         if self.by_class.len() >= MAX_CANDIDATE_CLASSES
             || self.bytes.saturating_add(cost) > MAX_CANDIDATE_TOTAL_BYTES
@@ -353,7 +376,8 @@ impl CandidatePool {
     /// Retain `fields` for an already-inserted class, within the byte budget.
     /// Returns false when they were rejected (pool full).
     fn insert_fields(&mut self, class_name: &str, fields: Vec<String>) -> bool {
-        let cost = fields.iter().map(String::len).sum::<usize>();
+        let cost =
+            fields.len() * size_of::<String>() + fields.iter().map(String::len).sum::<usize>();
         if self.bytes.saturating_add(cost) > MAX_CANDIDATE_TOTAL_BYTES {
             return false;
         }
@@ -497,36 +521,37 @@ fn clinit_enum_field_names(class: &super::class_reader::ClassFile) -> Vec<String
     let Some(self_name) = class.this_class_name() else {
         return out;
     };
+    if self_name.len() > MAX_NAME_BYTES {
+        return out;
+    }
     let self_descriptor = format!("L{self_name};");
-    for m in &class.methods {
-        if class.member_name(m) != Some("<clinit>") {
+    let Some(code) = clinit(class) else {
+        return out;
+    };
+    for insn in code.instructions() {
+        if insn.opcode != PUTSTATIC {
             continue;
         }
-        let Some(code) = m.code(&class.constant_pool) else {
+        let Some(idx) = insn.cp_index() else { continue };
+        let Some(member) = class.constant_pool.member_ref(idx) else {
             continue;
         };
-        for insn in code.instructions() {
-            if insn.opcode != PUTSTATIC {
-                continue;
+        if member.class_name.len() > MAX_NAME_BYTES {
+            continue;
+        }
+        // Only the enum's own singleton fields (`Lself;` typed, owned by
+        // this class) — skip auxiliary statics (`$VALUES` arrays, counters).
+        if member.class_name == self_name && member.descriptor == self_descriptor {
+            // Cap retained bytes too, not just the count — a CONSTANT_Utf8 name
+            // is an attacker-controlled u2 length (JVMS 4.4.7), like the sibling
+            // `clinit_ldc_strings` guards with MAX_CLINIT_LDC_BYTES.
+            if out.len() >= MAX_CLINIT_LDC_STRINGS
+                || out_bytes.saturating_add(member.name.len()) > MAX_CLINIT_LDC_BYTES
+            {
+                break;
             }
-            let Some(idx) = insn.cp_index() else { continue };
-            let Some(member) = class.constant_pool.member_ref(idx) else {
-                continue;
-            };
-            // Only the enum's own singleton fields (`Lself;` typed, owned by
-            // this class) — skip auxiliary statics (`$VALUES` arrays, counters).
-            if member.class_name == self_name && member.descriptor == self_descriptor {
-                // Cap retained bytes too, not just the count — a CONSTANT_Utf8 name
-                // is an attacker-controlled u2 length (JVMS 4.4.7), like the sibling
-                // `clinit_ldc_strings` guards with MAX_CLINIT_LDC_BYTES.
-                if out.len() >= MAX_CLINIT_LDC_STRINGS
-                    || out_bytes.saturating_add(member.name.len()) > MAX_CLINIT_LDC_BYTES
-                {
-                    break;
-                }
-                out_bytes += member.name.len();
-                out.push(member.name.to_string());
-            }
+            out_bytes += member.name.len();
+            out.push(member.name.to_string());
         }
     }
     out
@@ -652,26 +677,23 @@ fn find_binding_classes_in(
 /// the binding class.
 fn count_master_enum_getstatic(class: &ClassFile, master_enum_classes: &HashSet<&str>) -> usize {
     let mut count = 0usize;
-    for m in &class.methods {
-        if class.member_name(m) != Some("<clinit>") {
+    let Some(code) = clinit(class) else {
+        return count;
+    };
+    for insn in code.instructions() {
+        if insn.opcode != GETSTATIC {
             continue;
         }
-        let Some(code) = m.code(&class.constant_pool) else {
+        let Some(idx) = insn.cp_index() else {
             continue;
         };
-        for insn in code.instructions() {
-            if insn.opcode != GETSTATIC {
-                continue;
-            }
-            let Some(idx) = insn.cp_index() else {
-                continue;
-            };
-            let Some(member) = class.constant_pool.member_ref(idx) else {
-                continue;
-            };
-            if master_enum_classes.contains(member.class_name) {
-                count += 1;
-            }
+        let Some(member) = class.constant_pool.member_ref(idx) else {
+            continue;
+        };
+        if member.class_name.len() <= MAX_NAME_BYTES
+            && master_enum_classes.contains(member.class_name)
+        {
+            count += 1;
         }
     }
     count
@@ -777,31 +799,17 @@ fn decode_binding_in(
         .unwrap_or_default()
 }
 
-/// Walk every method named `<clinit>` (typically only one) on this
-/// class with the symbolic stack machine.
+/// Walk the class's `<clinit>` with the symbolic stack machine.
 pub(crate) fn decode_binding_class(class: &ClassFile, master: &MasterEnumTable) -> Decoded {
-    let mut all = Decoded::default();
-    for m in &class.methods {
-        if class.member_name(m) != Some("<clinit>") {
-            continue;
-        }
-        let Some(code) = m.code(&class.constant_pool) else {
-            continue;
-        };
-        let mut ctx = BindingDecoder::new(&class.constant_pool, master);
-        ctx.run(&code);
-        all.drift = all.drift.saturating_add(ctx.drift);
-        // Bound the union too: JVMS §4.6 makes (name, descriptor) unique per
-        // class so a real class has one `<clinit>`, but this reader does not
-        // enforce that and a crafted class can repeat it.
-        let room = MAX_CONSTRUCTIONS.saturating_sub(all.constructions.len());
-        if room == 0 {
-            break;
-        }
-        ctx.constructions.truncate(room);
-        all.constructions.extend(ctx.constructions);
+    let Some(code) = clinit(class) else {
+        return Decoded::default();
+    };
+    let mut ctx = BindingDecoder::new(&class.constant_pool, master);
+    ctx.run(&code);
+    Decoded {
+        constructions: ctx.constructions,
+        drift: ctx.drift,
     }
-    all
 }
 
 /// Tracks the symbolic stack as the walker advances through `<clinit>`.
@@ -861,7 +869,11 @@ impl<'a> BindingDecoder<'a> {
     fn placeholder(&mut self, class: &str, is_container: bool) {
         if !is_container && self.constructions.len() < MAX_CONSTRUCTIONS {
             self.constructions.push(Construction {
-                binding_type: class.to_string(),
+                binding_type: if class.len() <= MAX_NAME_BYTES {
+                    class.to_string()
+                } else {
+                    String::new()
+                },
                 args: Vec::new(),
             });
         }
@@ -991,8 +1003,10 @@ impl<'a> BindingDecoder<'a> {
                 let class_name = insn
                     .cp_index()
                     .and_then(|i| self.pool.class_name(i))
+                    .filter(|n| n.len() <= MAX_NAME_BYTES)
                     .unwrap_or("");
-                // Rc: `dup` copies the handle, not a name of up to 64 KiB.
+                // Rc: `dup` copies the handle. An over-long name is kept as "": no binding
+                // has one.
                 self.push(StackVal::NewObj(class_name.into()));
             }
             // Word-level stack ops (a long/double is one two-word value).
@@ -1035,11 +1049,18 @@ impl<'a> BindingDecoder<'a> {
                     self.push(StackVal::Unknown);
                     return;
                 };
-                let val = if m.class_name == BD_CODING_TYPE_CLASS {
+                let val = if m.class_name == BD_CODING_TYPE_CLASS && m.name.len() <= MAX_NAME_BYTES
+                {
                     StackVal::CodingType(m.name.into())
+                } else if m.class_name == BD_CODING_TYPE_CLASS {
+                    self.lost_sync(insn);
+                    StackVal::Unknown
                 } else if let Some((kind, ordinal)) = self.master.resolve(m.class_name, m.name) {
                     StackVal::EnumRef { kind, ordinal }
                 } else {
+                    if m.descriptor.starts_with('L') && self.master.names_streams(m.class_name) {
+                        self.lost_sync(insn);
+                    }
                     StackVal::of_type(m.descriptor)
                 };
                 self.push(val);
@@ -1062,6 +1083,16 @@ impl<'a> BindingDecoder<'a> {
                     self.lost_sync(insn);
                     return;
                 };
+                if member.descriptor.len() > MAX_DESCRIPTOR_BYTES {
+                    self.lost_sync(insn);
+                    self.stack.clear();
+                    if member.name == "<init>" {
+                        self.placeholder(member.class_name, false);
+                    } else {
+                        self.push(StackVal::Unknown);
+                    }
+                    return;
+                }
                 let arg_count = parse_method_arg_count(member.descriptor);
                 let is_init = member.name == "<init>";
                 // A per-stream binding ctor takes only scalars/enum refs, never an
@@ -1077,7 +1108,12 @@ impl<'a> BindingDecoder<'a> {
                     }
                     return;
                 }
-                let args: Vec<StackVal> = self.stack.split_off(self.stack.len() - arg_count);
+                let mut args: Vec<StackVal> = self.stack.split_off(self.stack.len() - arg_count);
+                if args.len() > MAX_CTOR_ARGS {
+                    args.truncate(MAX_CTOR_ARGS);
+                    args.shrink_to_fit();
+                    self.lost_sync(insn);
+                }
                 // Underneath the args: the object the constructor
                 // operates on. For our pattern it's NewObj(X).
                 match self.stack.pop() {
@@ -1107,6 +1143,16 @@ impl<'a> BindingDecoder<'a> {
                     self.lost_sync(insn);
                     return;
                 };
+                if member.descriptor.len() > MAX_DESCRIPTOR_BYTES {
+                    self.lost_sync(insn);
+                    self.stack.clear();
+                    if member.name == "<init>" {
+                        self.placeholder(member.class_name, false);
+                    } else {
+                        self.push(StackVal::Unknown);
+                    }
+                    return;
+                }
                 let receiver = usize::from(insn.opcode != INVOKESTATIC);
                 self.pop_values(insn, parse_method_arg_count(member.descriptor) + receiver);
                 self.push_return(member.descriptor);
@@ -1123,7 +1169,8 @@ impl<'a> BindingDecoder<'a> {
                     self.lost_sync(insn);
                 }
             }
-            // Unconditional control transfer: nothing flows into the next instruction.
+            // Unconditional transfer. The walk is linear, so a value the target would merge is
+            // lost here and its use shows up as drift.
             GOTO | GOTO_W | IRETURN..=RETURN | ATHROW => self.stack.clear(),
             NOP => {}
             // Unmodelled (jsr/ret, invokedynamic, reserved): stack effect unknown, so the
@@ -1212,6 +1259,15 @@ impl MasterEnumTable {
         MasterEnumTable { by_class, by_kind }
     }
 
+    // Whether `class` is a master enum that names a stream's language or purpose.
+    fn names_streams(&self, class: &str) -> bool {
+        class.len() <= MAX_NAME_BYTES
+            && self
+                .by_class
+                .get(class)
+                .is_some_and(|(kind, _)| matches!(*kind, "Language" | "Purpose"))
+    }
+
     fn class_name_set(&self) -> HashSet<&str> {
         self.by_class.keys().map(String::as_str).collect()
     }
@@ -1224,6 +1280,9 @@ impl MasterEnumTable {
         class_name: &str,
         field_name: &str,
     ) -> Option<(&'static str, u16)> {
+        if class_name.len() > MAX_NAME_BYTES || field_name.len() > MAX_NAME_BYTES {
+            return None;
+        }
         let (kind, fields) = self.by_class.get(class_name)?;
         let ordinal = fields.get(field_name).copied()?;
         Some((*kind, ordinal))

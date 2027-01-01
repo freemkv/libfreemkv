@@ -774,7 +774,7 @@ fn clinit_ldc_string_count_is_capped() {
     // A `.class` gated only by path prefix deflates up to the 64 MiB
     // MAX_CLASS_BYTES ceiling (~33M 2-byte `ldc` instructions, each retained
     // as an owned String), so allocation scales with decompressed size.
-    const N: usize = 200_000;
+    const N: usize = 32_000;
     let mut code = Vec::with_capacity(N * 2);
     for _ in 0..N {
         code.push(LDC);

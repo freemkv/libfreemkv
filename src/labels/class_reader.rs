@@ -384,6 +384,10 @@ fn parse_code_attribute(info: &[u8]) -> Result<CodeAttribute<'_>> {
     let max_stack = r.u16("max_stack")?;
     let max_locals = r.u16("max_locals")?;
     let code_length = r.u32("code_length")? as usize;
+    // JVMS §4.7.3: code_length must be less than 65536.
+    if code_length > 65_535 {
+        return Err(Error::BadCodeAttribute);
+    }
     let code = r.slice(code_length, "code bytes")?;
     Ok(CodeAttribute {
         max_stack,
