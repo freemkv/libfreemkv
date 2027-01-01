@@ -55,7 +55,7 @@ pub use profile::{AudioTrack, DiscProfile, SubtitleTrack, TitleProfile, VideoTra
 pub struct Disc {
     /// UDF Volume Identifier from Primary Volume Descriptor (always present)
     pub volume_id: String,
-    /// Disc title from META/DL/bdmt_eng.xml (None if disc has no metadata)
+    /// Disc title from the XML files under `BDMV/META`; `None` when none states one
     pub meta_title: Option<String>,
     /// Disc format (UHD, FMTS, Blu-ray, HD DVD, DVD, or Unknown)
     pub format: DiscFormat,

@@ -734,9 +734,9 @@ impl Disc {
         }))
     }
 
-    /// Read disc title from META/DL/bdmt_eng.xml (Blu-ray Disc Meta Table).
-    /// Prefers English, falls back to first available language.
-    /// Returns None if META directory is empty or XML has no usable title.
+    /// The disc title from the XML files of every folder under `BDMV/META`: a `bdmt_*.xml`
+    /// (Blu-ray Disc Meta Table) title, or a literal `<di:name>` in any other. In a folder
+    /// English goes first, then the listed order. `None` when no file states a usable title.
     pub(super) fn read_meta_title(
         reader: &mut dyn SectorSource,
         udf_fs: &udf::UdfFs,
