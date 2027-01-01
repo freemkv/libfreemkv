@@ -11,8 +11,9 @@ use crate::udf;
 // `.fmts`, 3D uses `.ssif`. HD-DVD's `.evo` is a different tree and does NOT belong here.
 const CLIP_STREAM_EXTS: [&str; 3] = ["m2ts", "fmts", "ssif"];
 
-// MPLS/CLPI timestamps tick at 45 kHz; playlists shorter than this are menus/stubs.
+// MPLS and CLPI timestamps tick at 45 kHz.
 pub(crate) const MPLS_TICKS_PER_SEC: f64 = 45000.0;
+// Playlists shorter than this are menus or stubs.
 const MIN_TITLE_SECS: f64 = 30.0;
 // How far a play-all piece's out-point may sit from the standalone episode's and still be
 // it: one second, about a GOP, where authoring trims an episode at a play-all join.

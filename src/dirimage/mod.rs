@@ -98,9 +98,9 @@ impl DirImage {
         let mut files = Vec::with_capacity(nodes.len());
         let mut ranges = Vec::new();
         for (idx, node) in nodes.iter().enumerate() {
-            // Carry plan-time mtime ONLY for files whose CONTENT the plan read (DVD IFOs
-            // and their backups): others depend only on SIZE, where mtime false-positives on
-            // exFAT/FAT32 + DST.
+            // Plan-time mtime is kept only for IFOs and their backups. The plan also reads the
+            // first navigation packs of some later VOB parts, but those are checked by size alone,
+            // as all other files are: mtime false-positives on exFAT/FAT32 + DST.
             let content_sensitive =
                 node.disc_path.rsplit('.').next().is_some_and(|e| {
                     e.eq_ignore_ascii_case("IFO") || e.eq_ignore_ascii_case("BUP")
