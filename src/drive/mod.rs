@@ -109,6 +109,10 @@ pub struct Drive {
     per_at_init: bool,
     /// The drive left the bus and came back since `init` or the last AACS handshake began.
     returned: bool,
+    /// Returns from off the bus and reported power-ons.
+    power_events: u32,
+    /// `power_events` when `init` or the last AACS handshake began.
+    session_events: u32,
     /// A reset the drive reported was logged.
     reset_logged: bool,
     /// Commands that failed at the transport through [`Drive::dispatch`]; `init`
@@ -151,6 +155,7 @@ pub struct Drive {
 pub(crate) type BusWiring = (
     crate::sector::bus_removal::BusStage,
     Option<crate::sector::bus_removal::BusGate>,
+    u32, // `power_events` when they were taken off
 );
 
 /// Whether the unlock or AACS session a Drive counts on is still in force in the drive. It ends
@@ -301,6 +306,8 @@ impl Drive {
             setup: Setup::InPlace,
             per_at_init: false,
             returned: false,
+            power_events: 0,
+            session_events: 0,
             reset_logged: false,
             transport_faults: 0,
             bus_stage: crate::sector::bus_removal::BusStage::Passthrough,
@@ -329,7 +336,8 @@ impl Drive {
     pub fn set_bus_stage(&mut self, stage: crate::sector::bus_removal::BusStage) {
         self.bus_stage = stage;
         // The drive was away after the handshake this key is from.
-        if self.returned && self.setup == Setup::InPlace && self.has_session() {
+        let events_since = self.power_events != self.session_events;
+        if events_since && self.setup == Setup::InPlace && self.has_session() {
             self.setup = Setup::Doubtful;
         }
     }
@@ -339,18 +347,23 @@ impl Drive {
     pub(crate) fn take_bus_stage(&mut self) -> BusWiring {
         let passthrough = crate::sector::bus_removal::BusStage::Passthrough;
         let stage = std::mem::replace(&mut self.bus_stage, passthrough);
-        (stage, self.bus_gate.take())
+        (stage, self.bus_gate.take(), self.power_events)
     }
 
     /// Put back what [`take_bus_stage`](Self::take_bus_stage) took.
-    pub(crate) fn restore_bus_stage(&mut self, (stage, gate): BusWiring) {
+    pub(crate) fn restore_bus_stage(&mut self, (stage, gate, events): BusWiring) {
         self.set_bus_stage(stage);
         self.bus_gate = gate;
+        // The drive was away, or lost power, while they were off.
+        if self.power_events != events && self.has_session() && self.setup == Setup::InPlace {
+            self.setup = Setup::Doubtful;
+        }
     }
 
     /// An AACS handshake begins: what happened to the drive before does not touch its session.
     pub(crate) fn begin_session(&mut self) {
         self.returned = false;
+        self.session_events = self.power_events;
     }
 
     // Whether reads count on an unlock or a session: only then can a sector come back
@@ -596,7 +609,7 @@ impl Drive {
                 target: "freemkv::drive",
                 phase = "drive_returned",
                 kept,
-                "the drive left the bus and is back; without its settings it must be set up again"
+                "the drive left the bus or lost power; without its settings it must be set up again"
             );
             self.setup = if kept { Setup::InPlace } else { Setup::Lost };
         }
@@ -699,6 +712,7 @@ impl Drive {
                 // From here, before any command: the drive had left the bus and is open again.
                 told = true;
                 self.returned = true;
+                self.power_events += 1;
                 // The drive came back as a new device: the old handle reads nothing and pins its
                 // number.
                 #[cfg(target_os = "linux")]
@@ -728,12 +742,11 @@ impl Drive {
         if r.as_ref().is_err_and(Error::is_scsi_transport_failure) {
             self.transport_faults += 1;
         }
-        if dispatched
-            && r.as_ref().is_err_and(crate::scsi::reports_power_on)
-            && self.counts_on_setup()
-            && self.setup == Setup::InPlace
-        {
-            self.setup = Setup::Doubtful;
+        if dispatched && r.as_ref().is_err_and(crate::scsi::reports_power_on) {
+            self.power_events += 1;
+            if self.counts_on_setup() && self.setup == Setup::InPlace {
+                self.setup = Setup::Doubtful;
+            }
         }
         if dispatched && r.as_ref().is_err_and(crate::scsi::reports_reset) && !self.reset_logged {
             self.reset_logged = true;
@@ -1137,17 +1150,14 @@ impl Drive {
         )
     }
 
-    /// Initialize drive — drive-prep unlock + init.
-    /// Optional. Adds features: removes riplock, enables UHD reads, speed control.
+    /// Initialize drive: drive-prep unlock and init. Optional; removes riplock, enables UHD
+    /// reads and speed control. Runs for every disc, DVD included: drive features are
+    /// disc-independent, and the AACS/CSS handshakes run later, gated on disc kind. A transport
+    /// fault aborts init; other errors fall through to stock mode.
     ///
-    /// Drive-prep runs for every disc, DVD included: drive features are
-    /// disc-independent, and the AACS/CSS handshakes run later, gated on disc kind.
-    /// A transport fault aborts init; other errors fall through to stock mode.
-    ///
-    /// An unlocked drive, or one with an AACS session, that leaves the bus and comes back, or
-    /// reports a power-on, may have lost that. If it cannot be shown to have kept it, its reads
-    /// fail with
-    /// [`Error::DeviceNotFound`] until this has run again. The disc must then be scanned again.
+    /// An unlock or AACS session can be lost when the drive leaves the bus or reports a power-on.
+    /// Unless shown to be kept, reads then fail with [`Error::DeviceNotFound`] until this has
+    /// run again. The disc must then be scanned again.
     pub fn init(&mut self) -> Result<()> {
         let was_lost = self.setup != Setup::InPlace;
         if was_lost {
@@ -1163,6 +1173,7 @@ impl Drive {
     fn init_drive(&mut self) -> Result<()> {
         self.per_at_init = false;
         self.returned = false;
+        self.session_events = self.power_events;
         // The disc may be another one: only this run's Volume ID counts.
         self.oem_vid = None;
         let t0 = std::time::Instant::now();
@@ -1530,12 +1541,15 @@ impl Drive {
             "Drive::read enter"
         );
 
-        // Cap each CDB to the transport's max data-in transfer: a single READ past the
-        // adapter limit fails outright on some backends (e.g. Windows SPTI, where a
-        // 16 MiB read exceeds MaximumTransferLength and we'd mis-read it as transport failure).
-        let max_sectors = (self.scsi.max_transfer_bytes() / 2048).max(1) as u32;
-        if count as u32 <= max_sectors {
-            return self.read_one(lba, count, buf, timeout_ms, recovery, fua);
+        // Cap each CDB to the transport's max data-in transfer: a single READ past the adapter
+        // limit fails outright on some backends (Windows SPTI would report a transport failure).
+        // A drive can come back during a command with a smaller limit: then split anew.
+        let max_sectors = self.max_sectors();
+        if u32::from(count) <= max_sectors {
+            match self.read_one(lba, count, buf, timeout_ms, recovery, fua) {
+                Err(Error::IoError { .. }) if self.max_sectors() < u32::from(count) => {}
+                r => return r,
+            }
         }
 
         // Large read: split into `max_sectors`-sized chunks, each a self-contained
@@ -1564,16 +1578,26 @@ impl Drive {
         let mut done: u32 = 0;
         let mut total: usize = 0;
         while done < count {
-            let chunk = (count - done).min(max_sectors);
+            let chunk = (count - done).min(self.max_sectors());
             let cur_lba = lba + done;
             let byte_off = done as usize * 2048;
             let byte_len = chunk as usize * 2048;
             let slice = &mut buf[byte_off..byte_off + byte_len];
-            let n = self.read_one(cur_lba, chunk as u16, slice, timeout_ms, recovery, fua)?;
-            total += n;
-            done += chunk;
+            match self.read_one(cur_lba, chunk as u16, slice, timeout_ms, recovery, fua) {
+                Ok(n) => {
+                    total += n;
+                    done += chunk;
+                }
+                Err(Error::IoError { .. }) if self.max_sectors() < chunk => {}
+                Err(e) => return Err(e),
+            }
         }
         Ok(total)
+    }
+
+    // The most sectors the transport takes in one command now.
+    fn max_sectors(&self) -> u32 {
+        (self.scsi.max_transfer_bytes() / 2048).max(1) as u32
     }
 
     // Single READ(10) for up to `count` sectors at `lba`, timeout already

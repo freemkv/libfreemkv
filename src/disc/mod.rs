@@ -2260,6 +2260,14 @@ impl Disc {
     /// No AACS handshake, no playlist parsing, no CLPI, no labels.
     /// Typically completes in 2-3 seconds on USB drives.
     pub fn identify(session: &mut Drive) -> Result<DiscId> {
+        // The wired key may be another disc's; a rip of the scanned disc may still follow.
+        let wired = session.take_bus_stage();
+        let id = Self::identify_live(session);
+        session.restore_bus_stage(wired);
+        id
+    }
+
+    fn identify_live(session: &mut Drive) -> Result<DiscId> {
         let (capacity, mut buffered, udf_fs) = Self::read_udf(session)?;
 
         let mut reads = ScanReads::buffered(&mut buffered);
