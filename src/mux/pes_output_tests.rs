@@ -154,3 +154,95 @@ fn a_track_the_container_cannot_carry_is_logged() {
         .collect();
     assert_eq!(left, ["1", "2"], "{ev:?}");
 }
+
+fn mpeg2_video() -> crate::disc::Stream {
+    use crate::disc::{ColorSpace, FrameRate, HdrFormat, Resolution};
+    crate::disc::Stream::Video(crate::disc::VideoStream {
+        pid: 0x1011,
+        codec: crate::disc::Codec::Mpeg2,
+        resolution: Resolution::R480i,
+        frame_rate: FrameRate::F29_97,
+        hdr: HdrFormat::Sdr,
+        color_space: ColorSpace::Bt709,
+        display_aspect: None,
+        secondary: false,
+        label: Default::default(),
+        measured_cicp: None,
+    })
+}
+
+fn keyframe(track: usize, data: Vec<u8>) -> crate::pes::PesFrame {
+    crate::pes::PesFrame {
+        discard_padding_ns: 0,
+        track,
+        pts: 0,
+        keyframe: true,
+        data,
+        duration_ns: None,
+        source: None,
+        coding: None,
+    }
+}
+
+#[test]
+fn demux_tracks_report_their_flush_as_progress() {
+    let mut title = DiscTitle::empty();
+    title.streams = vec![mpeg2_video()];
+    let flush = crate::io::FlushProgress::new(crate::halt::Liveness::new());
+    let halt = crate::halt::Halt::new();
+    let dir = tempfile::tempdir().unwrap();
+    let shared = OutputFlush {
+        progress: &flush,
+        halt: &halt,
+    };
+    let (mut sink, _) = PesOutput::Demux(dir.path())
+        .open(&title, None, Some(&shared))
+        .unwrap();
+    sink.write(&keyframe(0, vec![0; 4096])).unwrap();
+    sink.finish().unwrap();
+    assert!(flush.progress().get() > 0);
+    assert_eq!(flush.bytes_durable(), 4096);
+    assert_eq!(flush.bytes_total(), 4096);
+}
+
+// The title is container text with no bound of its own; file names have one (255 bytes).
+#[test]
+fn a_long_title_still_demuxes() {
+    use crate::disc::{
+        AudioChannels, AudioStream, Chapter, Codec, LabelPurpose, SampleRate, Stream,
+    };
+    for playlist in ["x".repeat(300), "é".repeat(200)] {
+        let mut title = DiscTitle::empty();
+        title.playlist = playlist;
+        title.streams = vec![
+            mpeg2_video(),
+            Stream::Audio(AudioStream {
+                pid: 0x1100,
+                codec: Codec::Ac3,
+                channels: AudioChannels::Stereo,
+                language: "eng".into(),
+                sample_rate: SampleRate::S48,
+                secondary: false,
+                purpose: LabelPurpose::Normal,
+                label: Default::default(),
+            }),
+        ];
+        title.chapters = vec![Chapter {
+            time_secs: 0.0,
+            name: "1".into(),
+        }];
+        let dir = tempfile::tempdir().unwrap();
+        let (mut sink, _) = PesOutput::Demux(dir.path())
+            .open(&title, None, None)
+            .unwrap();
+        sink.write(&keyframe(0, vec![0, 0, 1, 0xB3])).unwrap();
+        sink.write(&keyframe(1, vec![0x0B, 0x77])).unwrap();
+        sink.finish().unwrap();
+        let lengths: Vec<usize> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().len())
+            .collect();
+        assert_eq!(lengths.len(), 3, "{lengths:?}");
+        assert!(lengths.iter().all(|&n| n <= 255), "{lengths:?}");
+    }
+}

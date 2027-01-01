@@ -1620,3 +1620,98 @@ fn one_far_backward_audio_pts_does_not_delay_the_track() {
     let durs = audio_sample_durations(&samples, 48_000);
     assert_eq!(durs, vec![1536, 1536, 0, 390_144, 1536, 1536]);
 }
+
+#[test]
+fn a_damaged_audio_time_far_ahead_adds_no_time() {
+    for times in [
+        [0, 32, 64, 3_600_096, 128, 160, 192],
+        [0, 32, 64, 3_600_096, 3_600_128, 160, 192],
+    ] {
+        let durs = audio_sample_durations(&at_ms(&times), 48_000);
+        assert_eq!(durs, [1536; 7], "{times:?}");
+    }
+}
+
+#[test]
+fn audio_times_round_to_the_nearest_tick() {
+    let samples: Vec<Sample> = [0, 10_666_667, 21_333_333, 32_000_000, 42_666_667]
+        .into_iter()
+        .map(|pts_ns| Sample {
+            offset: 0,
+            size: 1,
+            pts_ns,
+            keyframe: true,
+        })
+        .collect();
+    assert_eq!(audio_sample_durations(&samples, 48_000), [512; 5]);
+}
+
+#[test]
+fn pack_language_writes_the_terminology_code() {
+    assert_eq!(pack_language("fre"), pack_language("fra"));
+    assert_eq!(pack_language("ger"), pack_language("deu"));
+    assert_ne!(pack_language("fra"), [0x55, 0xC4]);
+}
+
+// 24 fps, and display numbers in decode order.
+const PICTURE_NS: i64 = 41_666_667;
+const DECODE_ORDER: [i64; 22] = [
+    0, 3, 1, 2, 6, 4, 5, 9, 7, 8, 12, 10, 11, 15, 13, 14, 18, 16, 17, 21, 19, 20,
+];
+
+// Every stored picture sits in its own slot, and the track ends after the last one.
+fn assert_pictures_in_place(samples: &[Sample], what: &str) {
+    let got: Vec<i64> = samples.iter().map(|s| s.pts_ns).collect();
+    assert_eq!(got.len(), DECODE_ORDER.len(), "{what}");
+    for (pts, n) in got.iter().zip(DECODE_ORDER) {
+        assert!((pts - n * PICTURE_NS).abs() < 1_000_000, "{what}: {got:?}");
+    }
+    let timing = VideoTiming::derive(samples);
+    assert_eq!(timing.timescale, 24, "{what}");
+    assert_eq!(timing.presentation_end(), 22, "{what}");
+}
+
+#[test]
+fn a_damaged_picture_time_takes_its_free_slot() {
+    // A reference picture and a B picture, each read an hour ahead.
+    for damaged in [15, 10] {
+        let t = title(vec![hevc_video()], vec![Some(vec![1, 2, 3, 4])]);
+        let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
+        for n in DECODE_ORDER {
+            let hour = if n == damaged { 3_600_000_000_000 } else { 0 };
+            s.write(&frame(0, n * PICTURE_NS + hour, n == 0, vec![0xAB; 8]))
+                .unwrap();
+        }
+        s.finish().unwrap();
+        assert_pictures_in_place(&s.tracks[0].samples, &format!("picture {damaged}"));
+    }
+}
+
+// A Blu-ray title places by its clip marks, so a damaged time inside them arrives as is.
+#[test]
+fn a_damaged_picture_time_inside_the_clip_marks_takes_its_free_slot() {
+    let mut t = title(vec![hevc_video()], vec![Some(vec![1, 2, 3, 4])]);
+    t.clips = vec![crate::disc::Clip {
+        marks_on_pes_clock: true,
+        feed_span: Some((0, 1 << 20)),
+        clip_id: "00000".into(),
+        in_time: 100 * 45_000,
+        out_time: 300 * 45_000,
+        duration_secs: 200.0,
+        source_packets: 0,
+    }];
+    let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
+    for (byte, n) in DECODE_ORDER.into_iter().enumerate() {
+        let off = if n == 10 { 50_000_000_000 } else { 0 };
+        let mut f = frame(
+            0,
+            100_000_000_000 + n * PICTURE_NS + off,
+            n == 0,
+            vec![0xAB; 8],
+        );
+        f.source = Some(crate::pes::SourcePos::at_byte(byte as u64));
+        s.write(&f).unwrap();
+    }
+    s.finish().unwrap();
+    assert_pictures_in_place(&s.tracks[0].samples, "inside the marks");
+}

@@ -433,3 +433,15 @@ fn format_ids_are_stable() {
         assert_eq!(title_json(&t)["format"], id);
     }
 }
+
+// The cue is written in milliseconds, so the end must follow the start there too.
+#[test]
+fn a_vtt_cue_shorter_than_a_millisecond_gets_the_minimum() {
+    assert_eq!(
+        cue_times(&[(10.0001, "1"), (10.0004, "2")]),
+        [
+            "00:00:10.000 --> 00:00:11.000",
+            "00:00:10.000 --> 00:00:11.000"
+        ]
+    );
+}

@@ -1776,3 +1776,149 @@ fn vobsub_sub_is_a_program_stream() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// Demux `frames` into a fresh directory, no chapters, and return the directory.
+fn demux_dir(streams: Vec<DiscStream>, kind: Option<TrackKind>, frames: &[PesFrame]) -> PathBuf {
+    let dir = tempdir();
+    let privates = vec![None; streams.len()];
+    let title = title_with(streams, privates);
+    let opts = DemuxOptions {
+        kind_filter: kind,
+        export_chapters: false,
+        ..Default::default()
+    };
+    let mut sink = DemuxSink::create(&dir, &title, &opts).unwrap();
+    for f in frames {
+        sink.write(f).unwrap();
+    }
+    sink.finish().unwrap();
+    dir
+}
+
+// The bytes of the one file in `dir` with extension `ext`.
+fn bytes_of(dir: &Path, ext: &str) -> Vec<u8> {
+    let path = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == ext))
+        .expect("a file with the extension");
+    std::fs::read(path).unwrap()
+}
+
+// A subtitle set on track 1, then the reference video's two pictures at 600 s (the later
+// one first, as a leading picture decodes after it), then a second set.
+fn subtitles_around_video(set: impl Fn(i64) -> PesFrame) -> Vec<PesFrame> {
+    let s = 1_000_000_000;
+    let video = |pts| PesFrame {
+        pts,
+        ..plain_frame(vec![0, 0, 1, 0xB3])
+    };
+    let sub = |pts| PesFrame {
+        track: 1,
+        ..set(pts)
+    };
+    vec![
+        sub(599 * s),
+        video(600 * s + 66_666_667),
+        video(600 * s),
+        sub(610 * s),
+    ]
+}
+
+#[test]
+fn subtitle_times_count_from_the_first_picture() {
+    for kind in [None, Some(TrackKind::Subtitle)] {
+        let streams = vec![
+            video_stream(Codec::Mpeg2),
+            subtitle_stream(Codec::Pgs, "eng"),
+        ];
+        let frames = subtitles_around_video(|pts| sup_frame(pts, None, true));
+        let dir = demux_dir(streams, kind, &frames);
+        let bytes = bytes_of(&dir, "sup");
+        assert_eq!(
+            sup_compositions(&bytes),
+            [(0, 1), (900_000, 1), (1_350_000, 0)],
+            "{kind:?}"
+        );
+        assert_eq!(bytes[2..6], bytes[6..10], "PTS and DTS agree");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn idx_times_count_from_the_first_picture() {
+    let streams = vec![
+        video_stream(Codec::Mpeg2),
+        subtitle_stream(Codec::DvdSub, "eng"),
+    ];
+    let frames = subtitles_around_video(|pts| PesFrame {
+        pts,
+        ..plain_frame(vec![0x11; 10])
+    });
+    let dir = demux_dir(streams, None, &frames);
+    let idx = String::from_utf8(bytes_of(&dir, "idx")).unwrap();
+    for line in [
+        "timestamp: 00:00:00:000, filepos: 000000000",
+        "timestamp: 00:00:10:000, filepos: 000000800",
+    ] {
+        assert!(idx.contains(line), "{idx}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// A raw decoder needs the access unit delimiter first, before the in-band parameter sets.
+#[test]
+fn parameter_sets_follow_a_leading_access_unit_delimiter() {
+    let write = |codec, record: &[u8], data: Vec<u8>| {
+        let mut w = AnnexBWriter::new(codec, Some(record));
+        let mut out = Vec::new();
+        w.write_frame(&mut out, &plain_frame(data), 0).unwrap();
+        out
+    };
+    let avcc = [
+        1, 0x42, 0x00, 0x1F, 0xFF, 0xE1, 0, 2, 0x67, 0x42, 1, 0, 1, 0x68,
+    ];
+    let out = write(
+        Codec::H264,
+        &avcc,
+        vec![0, 0, 0, 2, 0x09, 0xF0, 0, 0, 0, 2, 0x65, 0x88],
+    );
+    assert_eq!(
+        out,
+        [
+            0, 0, 0, 1, 0x09, 0xF0, 0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0, 0, 0, 1, 0x65,
+            0x88
+        ]
+    );
+    let mut hvcc = vec![0u8; 23];
+    hvcc[21] = 3;
+    hvcc[22] = 1;
+    hvcc.extend_from_slice(&[0xA0, 0, 1, 0, 2, 0x40, 0x01]);
+    let out = write(
+        Codec::Hevc,
+        &hvcc,
+        vec![0, 0, 0, 3, 0x46, 0x01, 0x50, 0, 0, 0, 2, 0x26, 0x01],
+    );
+    assert_eq!(
+        out,
+        [
+            0, 0, 0, 1, 0x46, 0x01, 0x50, 0, 0, 0, 1, 0x40, 0x01, 0, 0, 0, 1, 0x26, 0x01
+        ]
+    );
+}
+
+#[test]
+fn av1_without_temporal_delimiters_is_reported() {
+    let dir = tempdir();
+    let title = title_with(vec![video_stream(Codec::Av1)], vec![None]);
+    let opts = DemuxOptions {
+        export_chapters: false,
+        ..Default::default()
+    };
+    let mut sink = DemuxSink::create(&dir, &title, &opts).unwrap();
+    sink.write(&plain_frame(vec![1, 2, 3])).unwrap();
+    sink.finish().unwrap();
+    assert_eq!(bytes_of(&dir, "obu"), [1, 2, 3]);
+    assert_eq!(sink.undelivered_streams(), [0]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
