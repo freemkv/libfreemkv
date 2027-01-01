@@ -26,7 +26,7 @@ pub(crate) use buffered::{BufferedSectorReader, MAX_FAILED_REPEATS};
 use directory::fid_list_len;
 pub(crate) use directory::{MAX_DIR_DEPTH, MAX_TOTAL_DIR_ENTRIES, MAX_TOTAL_DIR_SECTORS};
 #[cfg(test)]
-use directory::{info_length, read_directory, walk_directory};
+use directory::{read_directory, walk_directory};
 pub(crate) use extents::AbsExtent;
 #[cfg(test)]
 use extents::IcbExtent;
