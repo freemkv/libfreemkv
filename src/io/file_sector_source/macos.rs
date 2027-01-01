@@ -9,7 +9,7 @@ const RDADVISE_MAX_BYTES: i64 = 64 * 1024 * 1024;
 const PREFETCH_CHUNK_BYTES: u64 = 1024 * 1024;
 
 // Defer advice until reads establish a stream; opening metadata must not fetch 64 MiB.
-pub(crate) fn hint_sequential(_file: &File, _len_bytes: u64) {}
+pub(crate) fn hint_sequential(_file: &File) {}
 
 #[derive(Default)]
 pub(super) struct PrefetchWindow {
