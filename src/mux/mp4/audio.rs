@@ -553,16 +553,7 @@ pub(super) fn dolby_dts_sample_entry(
     stream_hz: u32,
 ) -> Option<Vec<u8>> {
     match codec {
-        Codec::Ac3 => {
-            let c = parse_dolby(first_frame)?;
-            Some(audio_sample_entry(
-                b"ac-3",
-                c.channels,
-                c.sample_rate,
-                &dac3_box(&c),
-            ))
-        }
-        Codec::Ac3Plus => {
+        Codec::Ac3 | Codec::Ac3Plus => {
             let c = parse_frame_set(first_frame)?;
             // Describe what was found, not the playlist's codec: a legacy bsid has no data
             // rate, so it is `ac-3` (ETSI TS 102 366 F.6.1), unless a dependent substream
