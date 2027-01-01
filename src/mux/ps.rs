@@ -867,7 +867,7 @@ impl PsDemuxer {
                         }
                     } else {
                         let e = sc + 6 + pes_packet_len;
-                        if e > buf.len() {
+                        if e > buf.len() && !flushing {
                             break; // wait for more data
                         }
                         e
@@ -876,6 +876,9 @@ impl PsDemuxer {
                     let Some(next) = own_end(buf, sc, end, self.mpeg1, flushing) else {
                         break; // wait for more data
                     };
+                    if next > buf.len() {
+                        break; // nothing behind it to give back: `flush` reports it as cut short
+                    }
                     let parsed = if self.mpeg1 {
                         parse_mpeg1_packet(&buf[sc..next])
                     } else {
@@ -902,7 +905,7 @@ impl PsDemuxer {
                 }
                 _ => {
                     // Unknown start code — skip past it.
-                    pos = sc + 4;
+                    pos = sc + 3;
                 }
             }
         }
@@ -978,7 +981,7 @@ fn find_ps_boundary(data: &[u8], from: usize) -> (Option<usize>, usize) {
         {
             return (Some(sc), sc);
         }
-        pos = sc + 4;
+        pos = sc + 3;
     }
     (None, data.len().saturating_sub(2).max(from))
 }
@@ -1079,9 +1082,9 @@ fn packets_run_over(buf: &[u8], at: usize, end: usize) -> Option<bool> {
     Some(content)
 }
 
-// Where the packet at `sc` really ends: before the packs its damaged length took in, else
-// `end`. A pack header is proof in video only; elsewhere packets must run from it over the
-// end. `None`: more bytes are needed.
+// Where the packet at `sc` really ends: before the packs its damaged length took in, else `end`
+// (past `buf` only when flushing). A pack header is proof in video only; elsewhere packets must
+// run from it over the end. `None`: more bytes are needed.
 fn own_end(buf: &[u8], sc: usize, end: usize, mpeg1: bool, flushing: bool) -> Option<usize> {
     let id = buf[sc + 3];
     if !is_lost_packet(id) {
@@ -1094,7 +1097,8 @@ fn own_end(buf: &[u8], sc: usize, end: usize, mpeg1: bool, flushing: bool) -> Op
         9 + buf.get(sc + 8).map_or(0, |&n| usize::from(n))
     };
     let from = sc + head;
-    let Some(body) = buf.get(from..end) else {
+    let stop = end.min(buf.len());
+    let Some(body) = buf.get(from..stop) else {
         return Some(end);
     };
     if (0xE0..=0xEF).contains(&id) {
@@ -1102,7 +1106,7 @@ fn own_end(buf: &[u8], sc: usize, end: usize, mpeg1: bool, flushing: bool) -> Op
         return Some(hit.map_or(end, |i| from + i));
     }
     for (i, _) in packs(body).take(MAX_SWALLOW_CHECKS) {
-        match packets_run_over(buf, from + i, end) {
+        match packets_run_over(buf, from + i, stop) {
             Some(true) => {}
             None if !flushing => return None,
             _ => continue,
@@ -1112,6 +1116,7 @@ fn own_end(buf: &[u8], sc: usize, end: usize, mpeg1: bool, flushing: bool) -> Op
             match buf.get(end..end + 3) {
                 Some(next) if next != [0, 0, 1] => {}
                 None if !flushing => return None,
+                None if end > buf.len() => {}
                 _ => continue,
             }
         }
