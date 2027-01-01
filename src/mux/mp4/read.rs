@@ -31,6 +31,10 @@ const MAX_SAMPLE_COUNT: usize = 1 << 24;
 // sample budget). Applies to a fixed-size stsz, which states a count without holding a table.
 const MIN_FILE_BYTES_PER_SAMPLE: u64 = 16;
 
+// The same for a compact `stz2`, which holds at least 4 bits per sample: looser, as the table
+// itself is in the file.
+const MIN_FILE_BYTES_PER_COMPACT_SAMPLE: u64 = 4;
+
 // Ceiling on a single allocation sized from an untrusted MP4 field, since a sparse file can
 // inflate `file_len` cheaply.
 pub(super) const MAX_ALLOC_BYTES: u64 = 256 << 20; // 256 MiB
@@ -270,7 +274,9 @@ impl<R: Read + Seek> Mp4Reader<R> {
             let budget = if table.fixed {
                 fixed_left.min(table_left)
             } else if table.compact {
-                table_left.min((file_len / 4).min(usize::MAX as u64) as usize)
+                table_left.min(
+                    (file_len / MIN_FILE_BYTES_PER_COMPACT_SAMPLE).min(usize::MAX as u64) as usize,
+                )
             } else {
                 table_left
             };
