@@ -4954,3 +4954,17 @@ fn a_stop_during_the_contiguous_prefetch_is_halted() {
     let mut br = BufferedSectorReader::new(&mut inner, 3);
     assert!(matches!(br.prefetch(100, 8), Err(Error::Halted)));
 }
+
+#[test]
+fn a_stop_at_the_metadata_mirror_ends_the_mount() {
+    use fixture::{FaultyDisc, PART_START, bad_sector};
+    let (mut disc, _) = build_meta_vol(&conformant_meta_vol());
+    let mut lvd = [0u8; 2048];
+    disc.read_sectors(34, 1, &mut lvd, false).expect("lvd");
+    lvd[446 + 44..446 + 48].copy_from_slice(&500u32.to_le_bytes());
+    disc.put_bytes(34, &lvd);
+    let stopped = FaultyDisc::new(disc, &[PART_START + 500], || Error::Halted, 0);
+    let mut src = FaultyDisc::new(stopped, &[PART_START + 9], bad_sector, 0);
+    let got = read_filesystem(&mut src).map(|_| ());
+    assert!(matches!(got, Err(Error::Halted)), "{got:?}");
+}

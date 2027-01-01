@@ -1861,3 +1861,12 @@ fn a_damaged_ifo_places_vobs_by_its_backup() {
         .unwrap();
     assert_eq!(vob, ifo + 64);
 }
+
+#[test]
+fn a_wild_title_offset_does_not_refuse_a_folder_missing_its_first_vob_part() {
+    let s = Scratch::new("dvdwild");
+    s.file("VIDEO_TS/VIDEO_TS.IFO", &vec![0u8; SECTOR]);
+    s.file("VIDEO_TS/VTS_01_0.IFO", &vts_ifo(SECTOR, 0, u32::MAX));
+    s.file("VIDEO_TS/VTS_01_2.VOB", &pattern(2, SECTOR));
+    DirImage::open(s.path()).expect("open");
+}

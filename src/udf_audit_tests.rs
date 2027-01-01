@@ -823,3 +823,27 @@ fn content_files_in_keeps_what_a_damaged_directory_still_lists() {
     let files = crate::whole_disc::content_files_in(&fs, &mut disc).expect("content files");
     assert!(!files.is_empty() && files.len() < 80, "{}", files.len());
 }
+
+#[test]
+fn non_stream_ranges_keep_data_a_stream_file_shares_with_another_file() {
+    let mut r = GenReader::new(0);
+    let mut icb = efe(8);
+    put_ad(&mut icb, 0, 2048, 900);
+    r.over.insert(3, icb);
+    let dir = |name: &str, meta_lba, entries| DirEntry {
+        name: name.into(),
+        is_dir: true,
+        meta_lba,
+        size: 0,
+        entries,
+    };
+    let stream = dir("STREAM", 2, vec![file("00000.m2ts", 3)]);
+    let fs = fs_of(
+        0,
+        8,
+        vec![dir("BDMV", 1, vec![stream]), file("copy.bin", 3)],
+    );
+    let ranges = fs.non_stream_ranges(&mut r).expect("ranges");
+    let covered = ranges.iter().any(|&(s, n)| (s..s + n).contains(&900));
+    assert!(covered, "{ranges:?}");
+}

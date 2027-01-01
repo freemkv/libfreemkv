@@ -6736,3 +6736,40 @@ fn mkv_staging_ranges_reads_in_batches() {
         .expect("ranges");
     assert!(src.calls < 60, "{} read commands", src.calls);
 }
+
+#[test]
+fn the_file_read_ahead_takes_a_short_read_for_a_failed_one() {
+    // Batches come back one sector long, and sector 20 not at all.
+    struct Short;
+    impl SectorSource for Short {
+        fn read_sectors(&mut self, lba: u32, n: u16, buf: &mut [u8], _: bool) -> Result<usize> {
+            if lba == 20 {
+                return Ok(0);
+            }
+            if n == 1 {
+                buf[..2048].fill(lba as u8);
+            }
+            Ok(2048)
+        }
+    }
+    let mut short = Short;
+    let mut ahead = FileReadAhead {
+        inner: &mut short,
+        extents: vec![(10, 3)],
+        cache: Vec::new(),
+        cache_lba: 0,
+        cached: 0,
+        batching: true,
+        last: None,
+    };
+    let mut buf = [0u8; 2048];
+    ahead
+        .read_sectors(10, 1, &mut buf, false)
+        .expect("retried alone");
+    assert_eq!(buf[0], 10);
+    let got = ahead.read_sectors(20, 1, &mut buf, false);
+    assert!(
+        matches!(got, Err(Error::DiscRead { sector: 20, .. })),
+        "{got:?}"
+    );
+}
