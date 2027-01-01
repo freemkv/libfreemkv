@@ -785,6 +785,7 @@ fn resolve_one_unit(
     );
     let mut inner = aacs_inner(run);
     inner.no_stream_files = ev.no_stream_files;
+    inner.hidden_streams = ev.hidden_streams;
     let forensic = match layout {
         None => None,
         Some(l) => Some(resolve_forensic(sampler, l, seed, run, ev.container)?),
@@ -902,6 +903,7 @@ fn resolve_per_unit(
                 tracing::info!(target: "freemkv::keys", pieces = ps.len(), "content and forensic segments in the clear: no key source asked");
                 let mut inner = aacs_inner(run);
                 inner.no_stream_files = ev.no_stream_files;
+                inner.hidden_streams = ev.hidden_streams;
                 build(&mut inner, ps, None, None, run, Vec::new());
                 return Ok(Some(inner));
             }
@@ -1059,6 +1061,7 @@ fn resolve_per_unit(
     );
     let mut inner = aacs_inner(run);
     inner.no_stream_files = ev.no_stream_files;
+    inner.hidden_streams = ev.hidden_streams;
     let forensic = match layout {
         None => None,
         Some(l) => Some(resolve_forensic(sampler, l, seed, run, ev.container)?),
@@ -1181,6 +1184,7 @@ fn decide(
             .collect();
         let mut inner = aacs_inner(run);
         inner.no_stream_files = ev.no_stream_files;
+        inner.hidden_streams = ev.hidden_streams;
         build(&mut inner, ps, None, None, run, Vec::new());
         return Ok(inner);
     }
@@ -1269,6 +1273,7 @@ fn resolve_hddvd(
     }
     let mut inner = aacs_inner(run);
     inner.no_stream_files = ev.no_stream_files;
+    inner.hidden_streams = ev.hidden_streams;
     inner.best_effort = proven.is_empty();
     inner.pool = keys.held.iter().map(|k| k.key).collect();
     inner.key_nums = keys.held.iter().map(|k| k.num).collect();
@@ -1756,6 +1761,7 @@ fn resolve_bd(
     refuse_keyless(ev, run, &mut ps, layout.is_some(), disc_hash)?;
     let mut inner = aacs_inner(run);
     inner.no_stream_files = ev.no_stream_files;
+    inner.hidden_streams = ev.hidden_streams;
     // Step 6 (continued): forensic keys, reused from the seed or anchored once.
     let forensic = match layout {
         None => None,

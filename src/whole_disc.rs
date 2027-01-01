@@ -139,6 +139,28 @@ pub fn raw_whole_disc_reader<S: SectorSource>(reader: S) -> WholeDiscReader<S> {
     )
 }
 
+// The File Entry sector of a folder of AACS content that is cut short, so stream files may be
+// missing from the list. SSIF may be: it re-lists the sectors of the m2ts files.
+pub(crate) fn hidden_streams(fs: &crate::udf::UdfFs) -> Option<u32> {
+    let Some(top) = fs
+        .find_dir("/BDMV/STREAM")
+        .or_else(|| fs.find_dir("/HVDVD_TS"))
+    else {
+        // The content folder itself may be what the damage hides.
+        let bdmv = fs.find_dir("/BDMV").and_then(|d| fs.cut_short(d));
+        return bdmv.or_else(|| fs.cut_short(&fs.root));
+    };
+    let mut stack = vec![top];
+    while let Some(dir) = stack.pop() {
+        if let Some(sector) = fs.cut_short(dir) {
+            return Some(sector);
+        }
+        let subs = dir.entries.iter().filter(|e| e.is_dir);
+        stack.extend(subs.filter(|e| !e.name.eq_ignore_ascii_case("SSIF")));
+    }
+    None
+}
+
 // Every AACS content file's extents in `fs`, contiguous ones joined: `/BDMV/STREAM` (m2ts before
 // SSIF, which re-lists them) else HD DVD `/HVDVD_TS/*.EVO`. An unmappable file fails loud (it
 // would ship as ciphertext); a shared File Entry counts once, an embedded file is skipped.
@@ -312,6 +334,8 @@ pub struct UnitAligned<S> {
     clear_straddles: bool,
     // The reader decrypts AACS: a cut-off unit's head must not pass as ciphertext.
     judge_heads: bool,
+    // A File Entry of a cut content folder: sectors outside `spans` may be unlisted ciphertext.
+    pub(crate) hidden_streams: Option<u32>,
 }
 
 // Whether `read`, from a unit head, ends in part of a unit that is flagged and not clear TS.
@@ -342,6 +366,7 @@ impl<S: SectorSource> UnitAligned<S> {
             unit: UNIT,
             clear_straddles: false,
             judge_heads: false,
+            hidden_streams: None,
             policy: crate::sector::read_stage::ReadPolicy::Recover {
                 batch: crate::sector::read_stage::READ_BATCH_SECTORS as u16,
             },
@@ -470,6 +495,13 @@ impl<S: SectorSource> SectorSource for UnitAligned<S> {
                 let off = (cur - lba as u64) as usize * crate::consts::SECTOR_BYTES;
                 let Some((s, n, anchor)) = span_at(&self.spans, cur) else {
                     // Outside every content span: a plain read up to the next span.
+                    if let Some(sector) = self.hidden_streams {
+                        return Err(Error::DiscRead {
+                            sector: sector.into(),
+                            status: None,
+                            sense: None,
+                        });
+                    }
                     let i = self.spans.partition_point(|&(s, _, _)| s as u64 <= cur);
                     let next = self
                         .spans
