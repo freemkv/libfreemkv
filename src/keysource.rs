@@ -424,15 +424,17 @@ pub fn read_encrypted_units(
 ) -> Vec<Vec<u8>> {
     let format = title.content_format;
     let flagged = |u: &[u8]| crate::aacs::content::aacs_unit_encrypted(u, format);
-    encrypted_units_until(reader, &title.extents, format, n, &[], None, &flagged)
+    let starts = crate::keys::evidence::clip_starts(&title.clips);
+    let clips = crate::keys::evidence::by_clip(&title.extents, &starts);
+    encrypted_units_until(reader, &clips, format, n, &[], None, &flagged)
 }
 
-// Up to `n` units of `extents` that `wanted` accepts, none touching a `skip` range `[start, end)`
-// (FMTS segments: their units carry a forensic key). A Stop on `halt` ends it before the next
-// read, with what it has.
+// Up to `n` units of `clips` (each clip's extents) that `wanted` accepts, none touching a `skip`
+// range `[start, end)` (FMTS segments: their units carry a forensic key). A Stop on `halt` ends
+// it before the next read, with what it has.
 pub(crate) fn encrypted_units_until(
     reader: &mut dyn crate::sector::SectorSource,
-    extents: &[crate::disc::Extent],
+    clips: &[&[crate::disc::Extent]],
     format: crate::disc::ContentFormat,
     n: usize,
     skip: &[(u32, u32)],
@@ -453,80 +455,82 @@ pub(crate) fn encrypted_units_until(
     if n == 0 {
         return out;
     }
-    let mut offset = 0u64;
     let mut barren = 0u32;
-    for ext in extents {
-        // BD units are whole and run on across a file's extents (KS-1, KS-2): start at the first
-        // one that begins in this extent. Files are whole units too, so clips keep the grid.
-        let lead = match format {
-            crate::disc::ContentFormat::BdTs => {
-                offset.next_multiple_of(ALIGNED_UNIT_SECTORS as u64) - offset
-            }
-            _ => 0,
-        } as u32;
-        offset += ext.sector_count as u64;
-        let start_lba = ext.start_lba.saturating_add(lead);
-        let total_units = ext.sector_count.saturating_sub(lead) / ALIGNED_UNIT_SECTORS;
-        if total_units == 0 {
-            continue;
-        }
-        let probes = if out.is_empty() && barren >= THIN_AFTER {
-            1
-        } else {
-            PROBES_PER_EXTENT
-        };
-        // First unit not yet covered by an earlier probe: on a small extent the
-        // probe windows overlap, and a re-read unit would be a duplicate sample.
-        let mut next_unit = 0u32;
-        for p in 1..=probes {
-            // Probe at p/(P+1) of the extent: spreads P points across it while
-            // skipping the clear nav at the very head.
-            let probe = ((total_units as u64 * p as u64) / (u64::from(probes) + 1)) as u32;
-            let unit = probe.max(next_unit);
-            if unit >= total_units {
+    for extents in clips {
+        let mut offset = 0u64;
+        for ext in *extents {
+            // A clip's BD units run on across its extents (KS-1, KS-2): start at the first one that
+            // begins in this extent.
+            let lead = match format {
+                crate::disc::ContentFormat::BdTs => {
+                    offset.next_multiple_of(ALIGNED_UNIT_SECTORS as u64) - offset
+                }
+                _ => 0,
+            } as u32;
+            offset += ext.sector_count as u64;
+            let start_lba = ext.start_lba.saturating_add(lead);
+            let total_units = ext.sector_count.saturating_sub(lead) / ALIGNED_UNIT_SECTORS;
+            if total_units == 0 {
                 continue;
             }
-            let units_this = CHUNK_UNITS.min(total_units - unit);
-            next_unit = unit + units_this;
-            // Saturate: start_lba comes from attacker-controlled UDF/MPLS extents;
-            // near u32::MAX it would otherwise panic (debug) or wrap (release).
-            // An over-capacity LBA fails as a read error, handled below.
-            let lba = start_lba.saturating_add(unit.saturating_mul(ALIGNED_UNIT_SECTORS));
-            let count = (units_this * ALIGNED_UNIT_SECTORS) as u16;
-            if halt.is_some_and(|h| h.is_cancelled()) {
-                return out;
-            }
-            let mut buf = vec![0u8; count as usize * 2048];
-            // `false` = no recovery retries; reader is the raw drive/file (no
-            // decrypt decorator). A read error skips only THAT probe — it must not
-            // abandon the rest of the extent (the old `break` blinded the sampler).
-            match reader.read_sectors(lba, count, &mut buf, false) {
-                Ok(_) => {}
-                // A Stop, a dead bus or a gone source is not a bad probe: every remaining one
-                // would only re-hit the drive.
-                Err(e) if crate::keys::evidence::fatal_read_of(reader, &e) => return out,
-                Err(_) => continue,
-            }
-            for i in 0..units_this as usize {
-                let o = i * ALIGNED_UNIT_LEN;
-                if o + ALIGNED_UNIT_LEN > buf.len() {
-                    break;
-                }
-                let u = &buf[o..o + ALIGNED_UNIT_LEN];
-                let at = lba as u64 + (i as u64) * ALIGNED_UNIT_SECTORS as u64;
-                let end = at + ALIGNED_UNIT_SECTORS as u64;
-                if skip.iter().any(|&(s, e)| (s as u64) < end && at < e as u64) {
+            let probes = if out.is_empty() && barren >= THIN_AFTER {
+                1
+            } else {
+                PROBES_PER_EXTENT
+            };
+            // First unit not yet covered by an earlier probe: on a small extent the
+            // probe windows overlap, and a re-read unit would be a duplicate sample.
+            let mut next_unit = 0u32;
+            for p in 1..=probes {
+                // Probe at p/(P+1) of the extent: spreads P points across it while
+                // skipping the clear nav at the very head.
+                let probe = ((total_units as u64 * p as u64) / (u64::from(probes) + 1)) as u32;
+                let unit = probe.max(next_unit);
+                if unit >= total_units {
                     continue;
                 }
-                if wanted(u) {
-                    out.push(u.to_vec());
-                    if out.len() >= n {
-                        return out;
+                let units_this = CHUNK_UNITS.min(total_units - unit);
+                next_unit = unit + units_this;
+                // Saturate: start_lba comes from attacker-controlled UDF/MPLS extents;
+                // near u32::MAX it would otherwise panic (debug) or wrap (release).
+                // An over-capacity LBA fails as a read error, handled below.
+                let lba = start_lba.saturating_add(unit.saturating_mul(ALIGNED_UNIT_SECTORS));
+                let count = (units_this * ALIGNED_UNIT_SECTORS) as u16;
+                if halt.is_some_and(|h| h.is_cancelled()) {
+                    return out;
+                }
+                let mut buf = vec![0u8; count as usize * 2048];
+                // `false` = no recovery retries; reader is the raw drive/file (no
+                // decrypt decorator). A read error skips only THAT probe — it must not
+                // abandon the rest of the extent (the old `break` blinded the sampler).
+                match reader.read_sectors(lba, count, &mut buf, false) {
+                    Ok(_) => {}
+                    // A Stop, a dead bus or a gone source is not a bad probe: every remaining one
+                    // would only re-hit the drive.
+                    Err(e) if crate::keys::evidence::fatal_read_of(reader, &e) => return out,
+                    Err(_) => continue,
+                }
+                for i in 0..units_this as usize {
+                    let o = i * ALIGNED_UNIT_LEN;
+                    if o + ALIGNED_UNIT_LEN > buf.len() {
+                        break;
+                    }
+                    let u = &buf[o..o + ALIGNED_UNIT_LEN];
+                    let at = lba as u64 + (i as u64) * ALIGNED_UNIT_SECTORS as u64;
+                    let end = at + ALIGNED_UNIT_SECTORS as u64;
+                    if skip.iter().any(|&(s, e)| (s as u64) < end && at < e as u64) {
+                        continue;
+                    }
+                    if wanted(u) {
+                        out.push(u.to_vec());
+                        if out.len() >= n {
+                            return out;
+                        }
                     }
                 }
-            }
-            if out.is_empty() {
-                barren += 1;
+                if out.is_empty() {
+                    barren += 1;
+                }
             }
         }
     }
