@@ -651,6 +651,7 @@ impl KeyRing {
         stop: StopKind,
         allow_pending: bool,
     ) -> Result<WholeDiscReader<S>> {
+        let image = matches!(stop, StopKind::Image);
         let i = &self.0;
         self.gate(inner.random_access(), extents, allow_pending)?;
         let keying =
@@ -672,10 +673,12 @@ impl KeyRing {
         } else {
             1
         };
+        let cut = (image && unit != 1).then(|| dec.tally());
         Ok(crate::whole_disc::UnitAligned::new(dec, i.spans.clone())
             .with_unit_size(unit)
             .with_judged_heads(unit != 1)
-            .with_clear_straddles(i.pool.is_empty()))
+            .with_clear_straddles(i.pool.is_empty())
+            .with_cut_units(cut))
     }
 
     // A set holding no key over `title` (KU §3.1: "`keys` must be `Some` for AACS"): every

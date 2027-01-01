@@ -1267,7 +1267,7 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
     }
 
     // Where a deferred unit decrypt counts what it blanks: this reader's tally and run.
-    fn tally(&self) -> super::deferred::Tally {
+    pub(crate) fn tally(&self) -> super::deferred::Tally {
         super::deferred::Tally {
             blanked: self.blanked.0.clone(),
             ctx: self.ctx.clone(),

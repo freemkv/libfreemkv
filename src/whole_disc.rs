@@ -392,6 +392,7 @@ pub(crate) fn merge_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
 /// need not share. A unit whose head lies outside its span fails loud, unless no key is held
 /// and its sectors there are clear TS. A key set's reader also fails the head of a unit its
 /// span cuts off when that head is flagged and not clear TS: it is ciphertext.
+/// An image copy fails neither: it blanks and counts a cut-off part that is ciphertext.
 pub struct UnitAligned<S> {
     inner: S,
     spans: Vec<UnitSpan>,
@@ -406,6 +407,9 @@ pub struct UnitAligned<S> {
     clear_straddles: bool,
     // The reader decrypts AACS: a cut-off unit's head must not pass as ciphertext.
     judge_heads: bool,
+    // Set for an image copy: the part of a unit that an extent cuts off is blanked and counted
+    // here when it is ciphertext, for no key can open it.
+    cut_units: Option<crate::sector::deferred::Tally>,
     // The sector of a cut content folder, or of a stream file that cannot be located: sectors
     // outside `spans` may be unlisted ciphertext.
     pub(crate) hidden_streams: Option<u32>,
@@ -441,6 +445,7 @@ impl<S: SectorSource> UnitAligned<S> {
             unit: UNIT,
             clear_straddles: false,
             judge_heads: false,
+            cut_units: None,
             hidden_streams: None,
             host_lost: 0,
             policy: crate::sector::read_stage::ReadPolicy::Recover {
@@ -473,6 +478,11 @@ impl<S: SectorSource> UnitAligned<S> {
 
     pub(crate) fn with_judged_heads(mut self, judge_heads: bool) -> Self {
         self.judge_heads = judge_heads;
+        self
+    }
+
+    pub(crate) fn with_cut_units(mut self, tally: Option<crate::sector::deferred::Tally>) -> Self {
+        self.cut_units = tally;
         self
     }
 
@@ -547,6 +557,9 @@ impl<S: SectorSource> UnitAligned<crate::sector::DecryptingSectorSource<S>> {
     }
     pub(crate) fn observe(&mut self, ctx: &crate::ctx::Ctx) {
         self.inner.observe(ctx);
+        if let Some(t) = self.cut_units.as_mut() {
+            t.ctx = Some(ctx.clone());
+        }
     }
     pub(crate) fn blanked_counter(&self) -> crate::sector::deferred::Blanked {
         self.inner.blanked_counter()
@@ -621,6 +634,57 @@ impl<S: SectorSource> SectorSource for UnitAligned<S> {
                 };
                 let (s, e) = (s as u64, s as u64 + n as u64);
                 let a0 = anchor + (cur - anchor) / self.unit * self.unit;
+                if let Some(tally) = self
+                    .cut_units
+                    .as_ref()
+                    .filter(|_| a0 < s || a0 + self.unit > e)
+                {
+                    // The unit's part in this span, read whole so that every read judges it alike.
+                    let (from, stop) = (a0.max(s), e.min(a0 + self.unit));
+                    let mut part = vec![0u8; (stop - from) as usize * crate::consts::SECTOR_BYTES];
+                    self.inner.set_unit_base(from as u32);
+                    let read = self.inner.read_sectors_fua(
+                        from as u32,
+                        (stop - from) as u16,
+                        &mut part,
+                        recovery,
+                        fua,
+                    );
+                    let (got, lost) = match read {
+                        // Refused for its flag alone: no key is tried on part of a unit.
+                        Err(Error::DecryptFailed) => (part.len(), true),
+                        Err(e) => return Err(e),
+                        Ok(got) if a0 < s => {
+                            let at = (from - a0) as usize * crate::consts::SECTOR_BYTES;
+                            (got, !clear_ts_from(&part[..got], at))
+                        }
+                        Ok(got) => (
+                            got,
+                            got == part.len() && ends_in_ciphertext(&part, self.unit),
+                        ),
+                    };
+                    let next = end.min(stop);
+                    let skip = (cur - from) as usize * crate::consts::SECTOR_BYTES;
+                    let want = (next - cur) as usize * crate::consts::SECTOR_BYTES;
+                    let have = got.saturating_sub(skip).min(want);
+                    if lost {
+                        part.fill(0);
+                        tally.add(cur as u32, (have / crate::consts::SECTOR_BYTES) as u64);
+                        tracing::warn!(target: "freemkv::decrypt", lba = cur, sectors = next - cur, "a unit split between two extents cannot be decrypted; it is zero-filled");
+                    }
+                    buf[off..off + have].copy_from_slice(&part[skip..skip + have]);
+                    if have < want {
+                        return Ok(off + have);
+                    }
+                    cur = next;
+                    continue;
+                }
+                // With `cut_units` the part below stops at the last whole unit; the cut one is
+                // read above.
+                let e = match self.cut_units {
+                    Some(_) => a0 + (e - a0) / self.unit * self.unit,
+                    None => e,
+                };
                 if a0 < s {
                     // The unit straddles a non-contiguous extent boundary: undecryptable here.
                     if !self.clear_straddles {
