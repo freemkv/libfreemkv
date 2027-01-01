@@ -1023,8 +1023,14 @@ fn parse_stsd(b: &[u8]) -> Option<StsdInfo> {
             _ if body.len() >= 28 => (be16(body, 16), be16(body, 24) as u32, 28),
             _ => (2, 0, body.len()),
         };
+        // QuickTime puts the decoder settings, `esds` included, inside a `wave` box.
+        let kids = &body[children..];
         let esds = (codec == Codec::Aac)
-            .then(|| find_box(&body[children..], b"esds").and_then(parse_esds))
+            .then(|| {
+                find_box(kids, b"esds")
+                    .or_else(|| find_box(kids, b"wave").and_then(|w| find_box(w, b"esds")))
+                    .and_then(parse_esds)
+            })
             .flatten();
         // objectTypeIndication per the MP4RA registry; 0x00/0xFF state nothing, so mp4a's
         // usual AAC.
