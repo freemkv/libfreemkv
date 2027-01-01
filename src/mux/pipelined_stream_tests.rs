@@ -1916,3 +1916,78 @@ fn a_subtitle_cut_by_a_gap_is_an_error() {
     let (stream, _) = run_one_track(parser, packets);
     assert_eq!(stream.errors(), 1);
 }
+
+#[test]
+fn a_title_ending_inside_a_truehd_unit_is_not_an_error() {
+    use crate::pes::PesSource as _;
+    let mut unit = vec![0x11u8; 16];
+    unit[..4].copy_from_slice(&[0x00, 0x08, 0x00, 0x00]);
+    let data = [&unit[..], &unit[..8]].concat();
+    let parser = Box::new(crate::mux::codec::truehd::TrueHdParser::new());
+    let (stream, out) = run_one_track(parser, vec![ts_pes(0x1100, data)]);
+    assert_eq!(out.len(), 1);
+    assert_eq!(stream.errors(), 0);
+}
+
+#[test]
+fn an_audio_frame_cut_where_a_dvd_title_skips_a_cell_is_not_an_error() {
+    use crate::pes::PesSource as _;
+    let packet = |sector: u64, stream_id, sub_stream_id, data: Vec<u8>, pts| PsPacket {
+        source: Some(crate::pes::SourcePos::at_byte(sector * 2048)),
+        stream_id,
+        sub_stream_id,
+        pts,
+        dts: None,
+        data,
+    };
+    let pid = packet(0, 0xBD, Some(0x80), Vec::new(), None)
+        .dvd_pid()
+        .expect("AC-3 substream PID");
+    let mut title = DiscTitle::empty();
+    title.content_format = crate::disc::ContentFormat::DvdPs;
+    title.extents = [(0, 4), (100, 4)]
+        .map(|(start_lba, sector_count)| crate::disc::Extent {
+            start_lba,
+            sector_count,
+        })
+        .to_vec();
+    title.streams.push(crate::disc::Stream::Audio(AudioStream {
+        pid,
+        codec: Codec::Ac3,
+        channels: AudioChannels::Stereo,
+        language: "eng".into(),
+        sample_rate: SampleRate::S48,
+        secondary: false,
+        purpose: LabelPurpose::Normal,
+        label: Default::default(),
+    }));
+    let parsers: Vec<(u16, Box<dyn CodecParser>)> =
+        vec![(pid, Box::new(crate::mux::codec::ac3::Ac3Parser::new()))];
+    let (mut stream, tx) = make_stream(title, parsers, vec![(pid, 0)]);
+    let frame = ac3_128();
+    // Cell 1 ends half way into a frame; cell 2 starts with the last third of another.
+    let first = [&frame[..], &frame[..64]].concat();
+    let second = [&frame[86..], &frame, &frame].concat();
+    let cells = [
+        (0u64, 1u16, 0u32, 6006u32, 0u64, first),
+        (4, 2, 900_000, 912_012, 906_006, second),
+    ];
+    let mut batch = Vec::new();
+    for (sector, vob, from, to, pts, es) in cells {
+        let mut pci = vec![0u8; 21];
+        pci[13..17].copy_from_slice(&from.to_be_bytes());
+        pci[17..21].copy_from_slice(&to.to_be_bytes());
+        let mut dsi = vec![0u8; 29];
+        dsi[0] = 0x01;
+        dsi[25..27].copy_from_slice(&vob.to_be_bytes());
+        dsi[28] = 1;
+        batch.push(packet(sector, 0xBF, None, pci, None));
+        batch.push(packet(sector, 0xBF, None, dsi, None));
+        batch.push(packet(sector + 1, 0xBD, Some(0x80), es, Some(pts)));
+    }
+    tx.send(DemuxBatch::Ps(batch)).unwrap();
+    let out = drain_stream(&mut stream, &tx);
+    assert_eq!(out.len(), 3);
+    assert!(out.iter().all(|f| f.data == frame));
+    assert_eq!(stream.errors(), 0);
+}

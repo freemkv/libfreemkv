@@ -1579,3 +1579,12 @@ fn a_first_gop_without_a_timestamp_takes_the_next_gops_clock() {
     assert_eq!(f.len(), 12);
     assert_eq!(pts_ms(&f)[..6], [1080, 1000, 1040, 1200, 1120, 1160]);
 }
+
+#[test]
+fn a_lost_anchor_inside_a_gop_is_not_a_new_gop() {
+    let mut pes = gop15(seq_gop(true, false), 0, 0);
+    pes.remove(6); // P8
+    let (f, events) = crate::testlog::capture(|| run(pes));
+    assert_eq!(f.len(), 14);
+    assert!(events.iter().all(|e| e.level != tracing::Level::WARN));
+}
