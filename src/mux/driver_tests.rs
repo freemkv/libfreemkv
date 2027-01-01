@@ -1408,13 +1408,14 @@ fn mkv_late_codec_private_fills_every_reserve_shape() {
     // Before activation the config lands in the pending track header.
     assert!(mkv.set_codec_private(5, &[0x11, 0x90]).expect("pending"));
     mkv.write(&frame(0)).expect("video activates the muxer");
-    let cps: [Vec<u8>; 3] = [vec![0x12, 0x10], (0..12).collect(), (0..13).collect()];
+    // The reserve is 128 bytes, 3 of them the element header.
+    let cps: [Vec<u8>; 3] = [vec![0x12, 0x10], (0..124).collect(), (0..125).collect()];
     for (i, cp) in cps.iter().enumerate() {
         assert!(mkv.set_codec_private(i + 1, cp).expect("patch"));
         assert!(!mkv.set_codec_private(i + 1, cp).expect("second patch"));
     }
     // Track 4 still holds its reserve, so this reaches the size guard.
-    assert!(!mkv.set_codec_private(4, &[0; 14]).expect("too big"));
+    assert!(!mkv.set_codec_private(4, &[0; 126]).expect("too big"));
     mkv.write(&frame(1)).expect("audio frame");
     mkv.finish().expect("finish");
     let back = crate::mux::mkvstream::MkvStream::open(std::fs::File::open(&path).unwrap())
@@ -3345,7 +3346,8 @@ fn the_truehd_probe_bounds_empty_frames() {
             seen.store(counter.load(Ordering::SeqCst), Ordering::SeqCst);
         }
     }));
-    drive_mux(Box::new(s), "null://", &ctx, None, None).unwrap();
+    // Nothing but empty frames is an empty mux.
+    drive_mux(Box::new(s), "null://", &ctx, None, None).expect_err("nothing to write");
     let n = at_open.load(Ordering::SeqCst);
     assert!(
         n < 200_000,

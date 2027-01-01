@@ -210,8 +210,9 @@ fn resync_prefers_the_next_grid_slot_over_an_off_grid_pair() {
     data.extend(b);
     let mut out = demux.feed(&data);
     out.extend(demux.flush());
-    assert_eq!(out.len(), 2, "{out:?}");
-    assert!(out[1].data.starts_with(&[0xBB; 30]));
+    // The first PES lost the damaged packet, its tail, and is dropped.
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert!(out[0].data.starts_with(&[0xBB; 30]));
 }
 
 // Zero-filled gaps (unreadable sectors) keep the packet grid: a lone packet after one

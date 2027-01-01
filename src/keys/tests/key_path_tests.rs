@@ -648,8 +648,11 @@ fn an_unreadable_filesystem_is_only_fatal_to_a_title_rip_of_an_fmts_disc() {
         let mut fx = two_units();
         fx.disc.format = format;
         let mut src = fx.source();
-        // The Anchor Volume Descriptor Pointer.
-        src.kill(256, 257);
+        // The Anchor Volume Descriptor Pointer and its backups.
+        let last = SectorSource::capacity_sectors(&src) - 1;
+        for anchor in [256, last - 256, last] {
+            src.kill(anchor, anchor + 1);
+        }
         let ctx = crate::ctx::Ctx::default();
         let r = KeyEvidence::from_disc(&fx.disc, &mut src, titles(&[0]), &ctx);
         assert_eq!(r.is_err(), refused, "{format:?}: {:?}", r.err());

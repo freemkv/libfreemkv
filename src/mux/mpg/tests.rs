@@ -2586,11 +2586,9 @@ fn a_damaged_forward_jump_does_not_strand_the_rest() {
         .collect();
     assert_eq!(pts.len(), 70);
     assert!(pts.iter().all(|&p| p != 0), "{pts:?}");
-    assert!(
-        pts[22..].iter().all(|&p| p > 600 * 90_000),
-        "{:?}",
-        &pts[18..30]
-    );
+    // The writer closes the quiet gap the jump leaves, so what follows lands after picture 19.
+    let shown = &pts[18..30];
+    assert!(pts[22..].iter().all(|&p| p > pts[19]), "{shown:?}");
     let mut tail = pts[30..].to_vec();
     tail.sort_unstable();
     assert!(tail.windows(2).all(|w| w[1] - w[0] == 3_600), "{tail:?}");

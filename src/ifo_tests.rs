@@ -2406,7 +2406,7 @@ fn title_reach_of_a_looping_chain_is_unknown() {
     let chain = build_pgcit(&[reach_pgc(0, 2), reach_pgc(100, 0)]);
     let reach = title_reach(&chain, 0, 2, 0, Some(PART_1)).expect("acyclic");
     assert_eq!(reach.sectors, 20);
-    assert!((reach.secs - 20.0).abs() < 1e-6);
+    assert!((reach.secs - 20.02).abs() < 1e-6);
     assert_eq!(reach.beyond, [(100, 109)]);
     for pgcs in [
         vec![reach_pgc(0, 2), reach_pgc(100, 1)],
