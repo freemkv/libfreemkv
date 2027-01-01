@@ -26,7 +26,7 @@ use windows as platform;
 /// Windows (see module docs).
 pub fn dir(path: &Path) {
     if let Err(e) = dir_checked(path) {
-        tracing::warn!(path = %path.display(), error = %e, "failed to fsync directory");
+        tracing::warn!(target: "freemkv::io", path = %path.display(), error = %e, "failed to fsync directory");
     }
 }
 
