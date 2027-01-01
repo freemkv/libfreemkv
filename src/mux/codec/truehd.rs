@@ -79,6 +79,8 @@ pub struct TrueHdParser {
     resync_from: i64,
     /// The current drop-forward began at a gap, not at a corrupt unit.
     gap_run: bool,
+    /// Bytes of zero headers drained since the last unit.
+    zero_run: usize,
     /// Test-only: how many `PesBuf::drain` calls the zero-length-AU-header path
     /// made. Pins a WORK bound (one drain per contiguous zero-word run, not one
     /// per 4-byte word), which no frame-level assertion can observe.
@@ -104,6 +106,7 @@ impl TrueHdParser {
             misframed: false,
             resync_from: 0,
             gap_run: false,
+            zero_run: 0,
             #[cfg(test)]
             zero_run_drains: 0,
         }
@@ -354,6 +357,9 @@ impl TrueHdParser {
                         SyncInside::Wait | SyncInside::No => {}
                     }
                 }
+                if self.num_substreams.is_some() && !self.resync_pending {
+                    self.zero_run += skip;
+                }
                 self.acc.drain(skip);
                 #[cfg(test)]
                 {
@@ -547,6 +553,7 @@ impl TrueHdParser {
                 }
             }
             self.acc.drain(step);
+            self.zero_run = 0;
             self.next_pts_ns += self.au_duration_ns;
         }
 
@@ -602,6 +609,7 @@ enum DropReason {
     UnitLimit,
     BufferLimit,
     Truncated,
+    Zeros,
 }
 
 impl DropReason {
@@ -617,6 +625,7 @@ impl DropReason {
             DropReason::UnitLimit => "unit-limit",
             DropReason::BufferLimit => "buffer-limit",
             DropReason::Truncated => "truncated",
+            DropReason::Zeros => "zeros",
         }
     }
 }
@@ -728,6 +737,7 @@ impl CodecParser for TrueHdParser {
             frames = self.take_units(true);
             self.acc.clear();
             self.misframed = false;
+            self.zero_run = 0;
             // Unlike AC-3/DTS, MLP/TrueHD carries state across AUs, so resuming
             // stale state after a gap desyncs a decoder. Arm drop-forward to the
             // next CRC-valid major sync, only once a baseline exists (see au_check).
@@ -750,6 +760,7 @@ impl CodecParser for TrueHdParser {
             // muxer's rounding jitter). Small backward jitter clamps to stay
             // monotonic; a large backward step (clip boundary) is adopted raw.
             let new = pts_to_ns(pts);
+            let before = self.next_pts_ns;
             if pes.discontinuity || new < self.next_pts_ns - DISCONTINUITY_BACKSTEP_NS {
                 // A flagged gap or join, or a clip-boundary reset: take the raw PTS, restart
                 // the cadence.
@@ -757,6 +768,16 @@ impl CodecParser for TrueHdParser {
             } else {
                 // Within-clip jitter (or forward progression): stay monotonic.
                 self.next_pts_ns = self.next_pts_ns.max(new);
+            }
+            // Time passed over zeroed bytes that could hold the missing units: they were units.
+            let zeros = std::mem::take(&mut self.zero_run);
+            let missed = self.next_pts_ns - before;
+            if zeros > 0
+                && !self.tally.is_poisoned()
+                && missed >= self.au_duration_ns / 2
+                && missed / self.au_duration_ns <= (zeros / 4) as i64
+            {
+                self.cut_run(zeros, DropReason::Zeros);
             }
         }
 
