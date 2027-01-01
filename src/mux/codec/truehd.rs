@@ -132,7 +132,8 @@ impl TrueHdParser {
                 // (num_substreams from a prior clean major sync) exists — before
                 // that, arming drop-forward risks silently dropping the whole track.
                 if self.num_substreams.is_some() {
-                    return AuCheck::Corrupt("major-sync-crc"); // real corruption vs a proven baseline
+                    // Real corruption against a proven baseline.
+                    return AuCheck::Corrupt(DropReason::MajorSyncCrc);
                 }
                 return AuCheck::Unverifiable; // no baseline yet — keep, don't nuke the track
             }
@@ -152,10 +153,10 @@ impl TrueHdParser {
         };
         let Some(shs) = mlp_substr_header_size(au, header_size, nss) else {
             // Baseline proven by a CRC-validated major sync: an overrunning directory is corruption.
-            return AuCheck::Corrupt("directory-overrun");
+            return AuCheck::Corrupt(DropReason::DirectoryOverrun);
         };
         if !mlp_parity_ok(au, header_size, shs) {
-            return AuCheck::Corrupt("parity");
+            return AuCheck::Corrupt(DropReason::Parity);
         }
         if is_major_sync {
             AuCheck::ValidMajorSync { format_info }
@@ -223,11 +224,19 @@ impl TrueHdParser {
     // own.
     fn record_resync_drop(&mut self, pts_ns: i64, bytes: usize) {
         if self.gap_run {
-            self.tally
-                .record_edge_drop(pts_ns, self.au_duration_ns, bytes, "resync");
+            self.tally.record_edge_drop(
+                pts_ns,
+                self.au_duration_ns,
+                bytes,
+                DropReason::Resync.as_str(),
+            );
         } else {
-            self.tally
-                .record_collateral_drop(pts_ns, self.au_duration_ns, bytes, "resync");
+            self.tally.record_collateral_drop(
+                pts_ns,
+                self.au_duration_ns,
+                bytes,
+                DropReason::Resync.as_str(),
+            );
         }
     }
 
@@ -333,8 +342,12 @@ impl TrueHdParser {
                     && !self.tally.is_poisoned()
                     && let SyncInside::At(i) = self.major_sync_inside(unit_bytes)
                 {
-                    self.tally
-                        .record_drop(self.next_pts_ns, self.au_duration_ns, i, "length");
+                    self.tally.record_drop(
+                        self.next_pts_ns,
+                        self.au_duration_ns,
+                        i,
+                        DropReason::Length.as_str(),
+                    );
                     self.next_pts_ns += self.au_duration_ns;
                     self.resync_from = self.next_pts_ns;
                     self.resync_pending = true;
@@ -383,12 +396,12 @@ impl TrueHdParser {
             // covering the CURRENT front, not the next unit's.
             let au_src = self.acc.front().source;
             let mut emit_keyframe: Option<bool> = None; // Some(is_keyframe) => emit
-            let mut drop_reason: Option<(&'static str, bool)> = None; // (reason, verified)
+            let mut drop_reason: Option<DropReason> = None;
 
             if self.tally.is_poisoned() {
                 // Whole track already judged dead — collateral drop (does not
                 // re-feed the poison verdict).
-                drop_reason = Some(("track-poisoned", false));
+                drop_reason = Some(DropReason::TrackPoisoned);
             } else {
                 match self.au_check(&au, is_major_sync) {
                     AuCheck::ValidMajorSync { format_info } => {
@@ -414,7 +427,7 @@ impl TrueHdParser {
                     AuCheck::Corrupt(r) => {
                         if self.resync_pending {
                             // Part of the current drop-forward run — collateral.
-                            drop_reason = Some(("resync", false));
+                            drop_reason = Some(DropReason::Resync);
                         } else {
                             // The length itself may be the damage. A major sync whose header is
                             // not all here decides: look again with more data.
@@ -424,7 +437,7 @@ impl TrueHdParser {
                             }
                             // The trigger: one verified corruption that starts the
                             // drop-forward. Only this counts toward poison.
-                            drop_reason = Some((r, true));
+                            drop_reason = Some(r);
                             self.resync_pending = true;
                             self.gap_run = false;
                             self.resync_from = pts + self.au_duration_ns;
@@ -439,7 +452,7 @@ impl TrueHdParser {
                             // Decode state is invalid until the next validated
                             // major sync, so even a parity-OK AU is undecodable
                             // here — collateral drop.
-                            drop_reason = Some(("resync", false));
+                            drop_reason = Some(DropReason::Resync);
                         } else {
                             emit_keyframe = Some(false);
                         }
@@ -448,7 +461,7 @@ impl TrueHdParser {
                         if self.resync_pending {
                             // Not a validated major sync — do NOT clear the resync
                             // on it; keep dropping forward.
-                            drop_reason = Some(("resync", false));
+                            drop_reason = Some(DropReason::Resync);
                         } else {
                             // Head of stream / too-short AU: keep (never drop what
                             // we cannot verify).
@@ -469,15 +482,15 @@ impl TrueHdParser {
                     data: au,
                     duration_ns: None,
                 });
-            } else if let Some((reason, verified)) = drop_reason {
-                if verified {
-                    self.tally
-                        .record_drop(pts, self.au_duration_ns, au.len(), reason);
-                } else if reason == "resync" {
-                    self.record_resync_drop(pts, au.len());
-                } else {
-                    self.tally
-                        .record_collateral_drop(pts, self.au_duration_ns, au.len(), reason);
+            } else if let Some(reason) = drop_reason {
+                let (dur, bytes, label) = (self.au_duration_ns, au.len(), reason.as_str());
+                match reason {
+                    DropReason::Resync => self.record_resync_drop(pts, bytes),
+                    DropReason::TrackPoisoned => {
+                        self.tally.record_collateral_drop(pts, dur, bytes, label)
+                    }
+                    // Verified against the unit itself: it counts toward poison.
+                    _ => self.tally.record_drop(pts, dur, bytes, label),
                 }
             }
             self.acc.drain(step);
@@ -524,11 +537,36 @@ fn ac3_boundary_corroborated(buf: &[u8], frame_bytes: usize) -> bool {
     next_words != 0
 }
 
+/// Why an access unit is dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropReason {
+    MajorSyncCrc,
+    DirectoryOverrun,
+    Parity,
+    Length,
+    Resync,
+    TrackPoisoned,
+}
+
+impl DropReason {
+    /// The label in the drop log.
+    fn as_str(self) -> &'static str {
+        match self {
+            DropReason::MajorSyncCrc => "major-sync-crc",
+            DropReason::DirectoryOverrun => "directory-overrun",
+            DropReason::Parity => "parity",
+            DropReason::Length => "length",
+            DropReason::Resync => "resync",
+            DropReason::TrackPoisoned => "track-poisoned",
+        }
+    }
+}
+
 /// Decodability verdict for one TrueHD/MLP access unit.
 enum AuCheck {
     /// Verified undecodable: a major-sync CRC that fails once a valid one was seen, a substream
     /// directory that overruns the unit, or a failed parity. Carries the drop reason.
-    Corrupt(&'static str),
+    Corrupt(DropReason),
     /// A CRC-validated major sync — a safe re-init / resync point. `format_info`
     /// (AU bytes 8..12, present when the AU is long enough) is trustworthy here,
     /// so the caller refines the PTS cadence ONLY from this validated path.

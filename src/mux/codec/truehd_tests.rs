@@ -1615,3 +1615,13 @@ fn one_packet_cannot_make_unbounded_frames() {
     assert_eq!(frames.len(), 65_536);
     assert_eq!(parser.lost_units(), 1);
 }
+
+#[test]
+fn drop_reason_labels_are_the_logged_names() {
+    assert_eq!(DropReason::MajorSyncCrc.as_str(), "major-sync-crc");
+    assert_eq!(DropReason::DirectoryOverrun.as_str(), "directory-overrun");
+    assert_eq!(DropReason::Parity.as_str(), "parity");
+    assert_eq!(DropReason::Length.as_str(), "length");
+    assert_eq!(DropReason::Resync.as_str(), "resync");
+    assert_eq!(DropReason::TrackPoisoned.as_str(), "track-poisoned");
+}
