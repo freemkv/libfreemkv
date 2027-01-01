@@ -542,6 +542,7 @@ impl DiscKeys {
         };
         let cribbed = found.is_some();
         let mut key = carried.or(found.filter(|k| fits(k, run)));
+        hidden.proven |= cribbed && key.is_some();
         if key.is_none() && found.is_none() {
             key = css_key(fallback)
                 .into_iter()
@@ -839,7 +840,8 @@ fn key_group(
         super::CrackOutcome::Unencrypted => false,
         super::CrackOutcome::ScrambledUncracked => true,
     };
-    let cut = cut || few;
+    // A scan that lost most of its sectors proves no key missing. One refused as CSS-locked does.
+    let cut = cut || few || (scan.lost && !scan.locked);
     let sample = match sample {
         Some(s) => Some(s),
         None => match sample_scrambled(reader, &group.spans, halt) {
