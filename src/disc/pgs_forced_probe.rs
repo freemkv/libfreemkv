@@ -357,9 +357,9 @@ fn plan_probe(
         let cover = |pid: u16| known(pid).map_or(0, |hit| hit.covered);
         let labels = pg_pids.iter().copied().filter(|&p| labelled(p));
         let level = labels.map(cover).max().unwrap_or(0).min(wanted);
-        // A label is judged by the track's share of the busiest one: every track must be
-        // counted over as much of the extent as the labelled ones.
-        if fresh.iter().any(|&p| labelled(p)) || pg_pids.iter().any(|&p| cover(p) < level) {
+        // A label is judged by the track's share of the busiest one: once one track is read
+        // again, all are, so that every count is over the same part of the extent.
+        if (any_label && !fresh.is_empty()) || pg_pids.iter().any(|&p| cover(p) < level) {
             fresh.clear();
             fresh.extend_from_slice(pg_pids);
         }
