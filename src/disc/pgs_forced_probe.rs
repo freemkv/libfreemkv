@@ -2,10 +2,11 @@
 //!
 //! Gives `freemkv info` the muxer's own verdict up front, by reading the title's PGS streams
 //! through the shared [`crate::mux::codec::pgs::ForcedTracker`] classifier. A track is forced
-//! iff EVERY display set carries `forced_on_flag`; the read budget ([`PROBE_BUDGET_SECTORS`])
-//! is SPREAD over each extent as sample windows ([`plan_windows`]), and content may CLEAR
-//! (never set) a vendor flag behind [`crate::mux::codec::pgs::demotable`]. [`StopReason`]
-//! narrows what a truncated read may assert.
+//! iff EVERY display set seen carries `forced_on_flag` (over a sample, at least
+//! [`PROMOTE_MIN_DISPLAY_SETS`] of them); a vendor flag is cleared only behind
+//! [`crate::mux::codec::pgs::demotable`]. The read budget ([`PROBE_BUDGET_SECTORS`]) is SPREAD
+//! over each extent as sample windows ([`plan_windows`]). [`StopReason`] narrows what a
+//! truncated read may assert.
 
 use crate::disc::{Codec, DiscTitle, Stream};
 use crate::mux::codec::CodecParser;
@@ -676,11 +677,13 @@ fn apply_verdicts(title: &mut DiscTitle, verdicts: &HashMap<u16, bool>) {
             && let Some(&forced) = verdicts.get(&sub.pid)
         {
             sub.forced = forced;
-            // A demoted track must not go on describing itself as forced: flag and
-            // qualifier render one fact for different consumers, so leaving `Forced`
-            // behind contradicts the header. The probe outranks the vendor's claim.
-            if !forced && sub.qualifier == crate::disc::LabelQualifier::Forced {
-                sub.qualifier = crate::disc::LabelQualifier::None;
+            // Flag and qualifier render one fact for different consumers: they move together. A
+            // qualifier that says something else (SDH) stays.
+            use crate::disc::LabelQualifier::{Forced, None as Plain};
+            match (forced, sub.qualifier) {
+                (true, Plain) => sub.qualifier = Forced,
+                (false, Forced) => sub.qualifier = Plain,
+                _ => {}
             }
         }
     }
