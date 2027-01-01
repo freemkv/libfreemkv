@@ -254,7 +254,8 @@ pub(crate) fn durable_sync_file_with(
     if halt.is_some_and(Halt::is_cancelled) {
         return Err(wait_failure(BoundedError::Halted, "final flush"));
     }
-    let len = file.metadata()?.len();
+    // A device may not state a length (Windows' null device): only the final flush runs then.
+    let len = file.metadata().map_or(0, |m| m.len());
     // An owned clone per worker call: a leaked worker keeps a valid fd, never a reused number.
     let file = Arc::new(file.try_clone()?);
     let progress = Liveness::new();
@@ -612,14 +613,20 @@ mod platform {
 mod platform {
     use super::*;
 
+    // What a device without a flush answers (the null device): ERROR_INVALID_FUNCTION and
+    // ERROR_NOT_SUPPORTED. Windows codes, so none on other systems.
+    const NO_FLUSH: &[i32] = if cfg!(windows) { &[1, 50] } else { &[] };
+
     pub(super) struct OsFlushOps {
         network: bool,
+        regular: bool,
     }
 
     impl OsFlushOps {
         pub(super) fn for_file(file: &File) -> Self {
             Self {
                 network: on_network(file),
+                regular: file.metadata().is_ok_and(|m| m.is_file()),
             }
         }
     }
@@ -670,7 +677,16 @@ mod platform {
         }
 
         fn finish(&self, file: &File) -> io::Result<()> {
-            file.sync_all()
+            match file.sync_all() {
+                Err(e)
+                    if !self.regular
+                        && e.raw_os_error()
+                            .is_some_and(|code| NO_FLUSH.contains(&code)) =>
+                {
+                    Ok(())
+                }
+                r => r,
+            }
         }
 
         fn sample(&self) -> Option<u64> {
