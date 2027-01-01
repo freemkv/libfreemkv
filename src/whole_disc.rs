@@ -525,7 +525,7 @@ impl<S: SectorSource> SectorSource for UnitAligned<S> {
                         recovery,
                         fua,
                     )?;
-                    if self.judge_heads && ends_in_ciphertext(&dst[..got], self.unit) {
+                    if self.judge_heads && got == len && ends_in_ciphertext(dst, self.unit) {
                         return Err(Error::DecryptFailed);
                     }
                     got.min(want)
@@ -544,9 +544,9 @@ impl<S: SectorSource> SectorSource for UnitAligned<S> {
                         .map_or(0, |&g| g.saturating_sub(skip).min(want));
                     buf[off..off + have].copy_from_slice(&self.scratch[skip..skip + have]);
                     let cut = self.judge_heads
-                        && got
-                            .as_ref()
-                            .is_ok_and(|&g| ends_in_ciphertext(&self.scratch[..g], self.unit));
+                        && got.as_ref().is_ok_and(|&g| {
+                            g == len && ends_in_ciphertext(&self.scratch[..g], self.unit)
+                        });
                     // Kept for the next widened batch; a one-off wider read's is not.
                     if self.scratch.capacity() > SCRATCH_KEEP_BYTES {
                         self.scratch = Vec::new();
