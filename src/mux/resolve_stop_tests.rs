@@ -17,7 +17,11 @@ where
     };
     let mut disc = crate::disc::Disc::scan_image(&mut reader, cap, &scan)?;
     if folder {
-        crate::session::apply_folder_encryption_verdict(&mut reader, &mut disc)?;
+        crate::session::apply_folder_encryption_verdict(
+            &mut reader,
+            &mut disc,
+            scan.halt.as_ref(),
+        )?;
     }
     image_input_scanned(reader, disc, opts, ctx)
 }

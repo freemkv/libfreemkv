@@ -798,7 +798,7 @@ fn an_encrypted_verdict_without_aacs_state_is_rejudged_from_content() {
             crate::session::scan_dir(s.path(), crate::disc::ScanOptions::default()).unwrap();
         disc.encrypted = true;
         disc.aacs = None;
-        crate::session::apply_folder_encryption_verdict(&mut reader, &mut disc).unwrap();
+        crate::session::apply_folder_encryption_verdict(&mut reader, &mut disc, None).unwrap();
         assert_eq!(disc.encrypted, want);
     }
 }

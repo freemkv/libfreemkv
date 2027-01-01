@@ -183,7 +183,7 @@ fn folder_verdict_keeps_aacs_when_the_first_extent_has_no_complete_unit() {
         });
         let mut reader = RejectReads { calls: 0 };
 
-        apply_folder_encryption_verdict(&mut reader, &mut disc)
+        apply_folder_encryption_verdict(&mut reader, &mut disc, None)
             .expect("a short extent must not require a content read");
 
         assert_eq!(reader.calls, 0, "extent length {sector_count}");
@@ -364,7 +364,7 @@ fn disc_with_extents(extents: &[(u32, u32)]) -> Disc {
 #[test]
 fn folder_verdict_sees_encryption_behind_a_clear_leader() {
     let mut disc = disc_with_extents(&[(3_000, 60), (9_000, 900)]);
-    apply_folder_encryption_verdict(&mut ClearLeader, &mut disc).expect("verdict");
+    apply_folder_encryption_verdict(&mut ClearLeader, &mut disc, None).expect("verdict");
     assert!(disc.encrypted);
 }
 
@@ -380,7 +380,7 @@ impl SectorSource for ShortBody {
 #[test]
 fn folder_verdict_judges_only_the_units_a_short_read_delivered() {
     let mut disc = disc_with_extents(&[(3_000, 60), (9_000, 900)]);
-    apply_folder_encryption_verdict(&mut ShortBody, &mut disc).expect("verdict");
+    apply_folder_encryption_verdict(&mut ShortBody, &mut disc, None).expect("verdict");
     assert!(disc.encrypted);
 }
 
@@ -395,7 +395,7 @@ impl SectorSource for Nothing {
 #[test]
 fn folder_verdict_stands_when_no_unit_was_read() {
     let mut disc = disc_with_extents(&[(3_000, 60), (9_000, 900)]);
-    apply_folder_encryption_verdict(&mut Nothing, &mut disc).expect("verdict");
+    apply_folder_encryption_verdict(&mut Nothing, &mut disc, None).expect("verdict");
     assert!(disc.encrypted);
 }
 
@@ -421,7 +421,7 @@ impl SectorSource for ClearTs {
 #[test]
 fn a_clear_title_split_by_the_folder_image_is_still_cleared() {
     let mut disc = disc_with_extents(&[(1_000, 524_287), (525_287, 600_000)]);
-    apply_folder_encryption_verdict(&mut ClearTs, &mut disc).expect("verdict");
+    apply_folder_encryption_verdict(&mut ClearTs, &mut disc, None).expect("verdict");
     assert!(!disc.encrypted);
 }
 
@@ -501,7 +501,7 @@ fn disc_with_titles(titles: &[(u32, u32)]) -> Disc {
 
 // The verdict on `disc` over `ranges`: whether it still counts as encrypted.
 fn verdict(mut disc: Disc, ranges: Vec<(u32, u32, Kind)>) -> bool {
-    apply_folder_encryption_verdict(&mut Layout(ranges, 0), &mut disc).expect("verdict");
+    apply_folder_encryption_verdict(&mut Layout(ranges, 0), &mut disc, None).expect("verdict");
     disc.encrypted
 }
 
@@ -552,7 +552,7 @@ fn hundreds_of_titles_cost_a_bounded_number_of_reads() {
     let titles: Vec<(u32, u32)> = (0..600).map(|i| (3_000 + i * 300, 300)).collect();
     let mut disc = disc_with_titles(&titles);
     let mut reader = Layout(vec![(3_000, 600 * 300, Kind::Clear)], 0);
-    apply_folder_encryption_verdict(&mut reader, &mut disc).expect("verdict");
+    apply_folder_encryption_verdict(&mut reader, &mut disc, None).expect("verdict");
     assert!(!disc.encrypted);
     assert!(reader.1 <= 8 + 4 + 600, "{} reads", reader.1);
 }
@@ -565,6 +565,17 @@ fn a_split_title_is_sampled_on_its_unit_grid() {
         (1_000, 524_286, Kind::Clear),
         (525_286, 600_001, Kind::Encrypted),
     ];
-    apply_folder_encryption_verdict(&mut Layout(ranges, 0), &mut disc).expect("verdict");
+    apply_folder_encryption_verdict(&mut Layout(ranges, 0), &mut disc, None).expect("verdict");
     assert!(disc.encrypted);
+}
+
+#[test]
+fn a_stop_ends_the_folder_probe() {
+    let halt = crate::halt::Halt::new();
+    halt.cancel();
+    let mut disc = disc_with_titles(&[(1_000, 900)]);
+    let mut reader = Layout(vec![(1_000, 900, Kind::Clear)], 0);
+    let got = apply_folder_encryption_verdict(&mut reader, &mut disc, Some(&halt));
+    assert!(matches!(got, Err(Error::Halted)), "{got:?}");
+    assert_eq!(reader.1, 0);
 }

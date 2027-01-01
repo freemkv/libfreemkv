@@ -166,7 +166,11 @@ pub(crate) fn probe_image(
     let cap = reader.capacity_sectors();
     let mut disc = Disc::scan_image(&mut reader, cap, probe)?;
     if folder || (disc.encrypted && disc.aacs.is_none()) {
-        crate::session::apply_folder_encryption_verdict(&mut reader, &mut disc)?;
+        crate::session::apply_folder_encryption_verdict(
+            &mut reader,
+            &mut disc,
+            probe.halt.as_ref(),
+        )?;
     }
     Ok((disc, reader))
 }
