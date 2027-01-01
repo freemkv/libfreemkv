@@ -48,7 +48,7 @@ const MAX_BOUND: u16 = 8191;
 /// `0xBD`: the largest bound, scale 1 (J11).
 const PRIVATE_BOUND: u16 = MAX_BOUND;
 /// Video buffer when no `vbv_buffer_size` parses: the same 13-bit maximum.
-const VIDEO_BOUND_MAX: u64 = 8191 * 1024;
+const VIDEO_BOUND_MAX: u64 = MAX_BOUND as u64 * 1024;
 
 /// Anomalies an `mpg://` mux resolved and counted (design §2.3-§2.4).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
