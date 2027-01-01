@@ -1887,7 +1887,7 @@ fn command_flow_in_order(data: &[u8], pgc_offset: usize) -> Option<bool> {
 }
 
 // Whether some path through the pre commands ends them without an entry link, or links to
-// program or cell 1. A conditional (compare op, byte1 bits 6-4) link may not be taken; an
+// part, program or cell 1. A conditional (compare op, byte1 bits 6-4) link may not be taken; an
 // unconditional one is. Special commands: Goto line (byte 7; 0 continues), Break, SetTmpPML.
 fn may_start_at_first_cell(pre: &[[u8; 8]]) -> bool {
     let mut seen = vec![false; pre.len()];
@@ -1911,7 +1911,15 @@ fn may_start_at_first_cell(pre: &[[u8; 8]]) -> bool {
             }
             (_, link) => match command_flow(raw) {
                 Flow::EntersPgc | Flow::EntersPart => {
-                    if matches!((link, raw[7]), (6, 1 | 0x81) | (7, 1)) {
+                    // A link to part, program or cell 1; part 1 is taken to be program 1, as the
+                    // part table is not at hand. Byte 6 holds a part's top bits.
+                    let first = match link {
+                        5 => raw[6] & 0x03 == 0 && raw[7] == 1,
+                        6 => raw[7] & 0x7F == 1,
+                        7 => raw[7] == 1,
+                        _ => false,
+                    };
+                    if first {
                         return true;
                     }
                     if conditional {
