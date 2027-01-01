@@ -32,8 +32,9 @@ pub struct DiscProfile {
     pub main_title: usize,
     /// Every title, in the scan's main-feature order.
     pub titles: Vec<TitleProfile>,
-    /// Whether the source disc is encrypted (AACS or CSS). A clear disc and one that could
-    /// not be sampled both read `false`; [`Self::key_error`] tells them apart.
+    /// Whether the scan found protected content, as [`Disc::encrypted`]: AACS on any source, CSS
+    /// on an image. A CSS DVD scanned in a drive reads `false` with no [`Self::key_error`], like
+    /// a clear disc; an image that could not be sampled reads `false` with one.
     #[serde(default)]
     pub encrypted: bool,
     /// Numeric code of the protection failure the scan recorded
