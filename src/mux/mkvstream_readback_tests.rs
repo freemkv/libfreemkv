@@ -1156,3 +1156,23 @@ fn a_cut_inside_any_legal_child_is_counted() {
         assert_eq!(s.errors(), 1, "{id:#x}");
     }
 }
+
+#[test]
+fn the_first_default_edition_wins() {
+    let edition = |flag: u64, name: &str| {
+        let display = el(ebml::CHAPTER_DISPLAY, &string(ebml::CHAP_STRING, name));
+        let atom = el(ebml::CHAPTER_ATOM, &display);
+        let flag = uint(ebml::EDITION_FLAG_DEFAULT, flag);
+        el(ebml::EDITION_ENTRY, &[flag, atom].concat())
+    };
+    let body = [
+        edition(0, "first"),
+        edition(1, "second"),
+        edition(1, "third"),
+        edition(0, "fourth"),
+    ]
+    .concat();
+    let chapters = parse_chapters(&body).unwrap();
+    assert_eq!(chapters.len(), 1);
+    assert_eq!(chapters[0].name, "second");
+}
