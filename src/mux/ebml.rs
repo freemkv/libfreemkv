@@ -501,10 +501,6 @@ pub const CODEC_ID: u32 = 0x86;
 pub const CODEC_PRIVATE: u32 = 0x63A2;
 pub const TRACK_NAME: u32 = 0x536E;
 pub const DEFAULT_DURATION: u32 = 0x23_E383;
-/// DefaultDecodedFieldDuration: nanoseconds per FIELD (RFC 9559). No production track sets it:
-/// with it, Windows Explorer reported half the frame rate or "Variable" for interlaced video.
-/// See `MkvTrack::field_duration_ns`.
-pub const DEFAULT_DECODED_FIELD_DURATION: u32 = 0x23_4E7A;
 
 // Video
 pub const VIDEO: u32 = 0xE0;

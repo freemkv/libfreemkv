@@ -337,12 +337,11 @@ pub(crate) fn dump_mkv_track(track_number: u64, track: &crate::mux::mkv::MkvTrac
     tracing::debug!(
         target: DIAG,
         "tag=mkv.track num={track_number} type={} codec={} flag_interlaced={interlaced} \
-    field_order={field_order} default_duration_ns={} field_duration_ns={} \
+    field_order={field_order} default_duration_ns={} \
     pixel={}x{} display={}x{} cp_len={} cp_hex={cp}",
         track.track_type,
         track.codec_id,
         track.default_duration_ns,
-        track.field_duration_ns,
         track.pixel_width,
         track.pixel_height,
         track.display_width,

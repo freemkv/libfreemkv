@@ -208,9 +208,6 @@ pub struct MkvTrack {
     // meaningful when interlaced; `FIELD_ORDER_UNDETERMINED` omits it.
     pub interlaced: bool,
     pub field_order: u8,
-    /// DefaultDecodedFieldDuration (ns per field) for interlaced video — half
-    /// the frame `default_duration_ns`. 0 = omit (progressive / unknown).
-    pub field_duration_ns: u64,
     // Audio-specific
     pub sample_rate: f64,
     pub channels: u8,
@@ -478,10 +475,8 @@ impl MkvTrack {
             // defaults to UNDETERMINED here; `MkvStream` sets the MEASURED value from
             // the first coded picture. Still UNDETERMINED at mux time = logged, never faked.
             field_order: ebml::FIELD_ORDER_UNDETERMINED,
-            // DefaultDecodedFieldDuration DELIBERATELY NOT emitted (0 suppresses it):
-            // setting it made Windows Explorer report half fps / "Variable" instead of
-            // "Constant" (a known-good rip omits it); the ES already signals interlace.
-            field_duration_ns: 0,
+            // DefaultDecodedFieldDuration is not written: with it, Windows Explorer reported half the
+            // frame rate, or "Variable". The elementary stream already signals interlace.
             sample_rate: 0.0,
             channels: 0,
             bit_depth: 0,
@@ -527,7 +522,6 @@ impl MkvTrack {
             colour_range: 0,
             interlaced: false,
             field_order: ebml::FIELD_ORDER_UNDETERMINED,
-            field_duration_ns: 0,
             sample_rate: sr,
             channels: ch,
             // Matroska requires BitDepth for `A_PCM/INT/*`. 24 unless the parser's
@@ -562,7 +556,6 @@ impl MkvTrack {
             colour_range: 0,
             interlaced: false,
             field_order: ebml::FIELD_ORDER_UNDETERMINED,
-            field_duration_ns: 0,
             sample_rate: 0.0,
             channels: 0,
             bit_depth: 0,
@@ -1580,20 +1573,6 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 } else {
                     ebml::write_uint(&mut writer, ebml::DEFAULT_DURATION, ns)?;
                 }
-            }
-
-            // DefaultDecodedFieldDuration: production video always passes 0 here
-            // (emitting it made Windows Explorer report half fps / VFR, see
-            // `MkvTrack::try_video`); the guard still emits a valid element for other callers.
-            if track.track_type == ebml::TRACK_TYPE_VIDEO
-                && track.interlaced
-                && track.field_duration_ns > 0
-            {
-                ebml::write_uint(
-                    &mut writer,
-                    ebml::DEFAULT_DECODED_FIELD_DURATION,
-                    track.field_duration_ns,
-                )?;
             }
 
             // Video-specific

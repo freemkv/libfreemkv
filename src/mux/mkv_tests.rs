@@ -365,6 +365,9 @@ fn find_id(data: &[u8], id: u32) -> Option<usize> {
     data.windows(needle.len()).position(|w| w == needle)
 }
 
+// Not written by the muxer: the tests assert its absence.
+const DEFAULT_DECODED_FIELD_DURATION: u32 = 0x23_4E7A;
+
 fn make_video_track() -> MkvTrack {
     MkvTrack {
         track_type: ebml::TRACK_TYPE_VIDEO,
@@ -385,7 +388,6 @@ fn make_video_track() -> MkvTrack {
         colour_range: 0,
         interlaced: false,
         field_order: ebml::FIELD_ORDER_UNDETERMINED,
-        field_duration_ns: 0,
         sample_rate: 0.0,
         channels: 0,
         bit_depth: 0,
@@ -415,7 +417,6 @@ fn make_audio_track() -> MkvTrack {
         colour_range: 0,
         interlaced: false,
         field_order: ebml::FIELD_ORDER_UNDETERMINED,
-        field_duration_ns: 0,
         sample_rate: 48000.0,
         channels: 6,
         bit_depth: 0,
@@ -3242,7 +3243,6 @@ fn make_subtitle_track() -> MkvTrack {
         colour_range: 0,
         interlaced: false,
         field_order: ebml::FIELD_ORDER_UNDETERMINED,
-        field_duration_ns: 0,
         sample_rate: 0.0,
         channels: 0,
         bit_depth: 0,
@@ -3893,10 +3893,6 @@ fn interlaced_576i_omits_default_decoded_field_duration_keeps_full_frame_duratio
     };
     let t = MkvTrack::video(&v);
     assert_eq!(t.default_duration_ns, 40_000_000, "frame duration is 40 ms");
-    assert_eq!(
-        t.field_duration_ns, 0,
-        "field duration must be 0 so the element is suppressed"
-    );
     let muxer = MkvMuxer::new(Cursor::new(Vec::new()), &[t], None, 0.0, &[]).unwrap();
     let data = muxer.writer.into_inner();
     // DefaultDuration (frame) present and = 40 ms → drives the 25 fps report.
@@ -3905,7 +3901,7 @@ fn interlaced_576i_omits_default_decoded_field_duration_keeps_full_frame_duratio
     assert_eq!(frame_ns, 40_000_000, "DefaultDuration is the full frame");
     // DefaultDecodedFieldDuration must be ABSENT — this is the fix.
     assert!(
-        find_id(&data, ebml::DEFAULT_DECODED_FIELD_DURATION).is_none(),
+        find_id(&data, DEFAULT_DECODED_FIELD_DURATION).is_none(),
         "DefaultDecodedFieldDuration must NOT be written (Windows halves the rate when it is)"
     );
     // Interlace signalling is RETAINED so deinterlacers still engage and
@@ -3932,50 +3928,31 @@ fn progressive_video_omits_field_duration() {
     let muxer = MkvMuxer::new(Cursor::new(Vec::new()), &[t], None, 0.0, &[]).unwrap();
     let data = muxer.writer.into_inner();
     assert!(
-        find_id(&data, ebml::DEFAULT_DECODED_FIELD_DURATION).is_none(),
+        find_id(&data, DEFAULT_DECODED_FIELD_DURATION).is_none(),
         "no field duration for progressive content"
     );
 }
 
 #[test]
-fn field_duration_when_set_is_direct_trackentry_child_not_in_video() {
-    // GUARDS nesting for the retained (now non-default) writer path: if a caller
-    // sets field_duration_ns > 0, DefaultDecodedFieldDuration must be a DIRECT
-    // child of TrackEntry, NOT nested in Video, per the Matroska schema.
+fn default_duration_is_a_track_child_and_flag_interlaced_a_video_child() {
+    // The Matroska schema puts DefaultDuration in TrackEntry and FlagInterlaced in Video.
     let mut t = make_video_track();
     t.interlaced = true;
     t.field_order = ebml::FIELD_ORDER_TFF;
-    t.field_duration_ns = 20_000_000;
     let muxer = MkvMuxer::new(Cursor::new(Vec::new()), &[t], None, 0.0, &[]).unwrap();
     let data = muxer.writer.into_inner();
 
     let (te_start, te_size) = first_track_entry(&data);
     let te_children = master_children(&data, te_start, te_size);
 
-    // Direct child of TrackEntry — present.
-    assert!(
-        te_children
-            .iter()
-            .any(|(id, _, _)| *id == ebml::DEFAULT_DECODED_FIELD_DURATION),
-        "DefaultDecodedFieldDuration must be a DIRECT child of TrackEntry"
-    );
-
-    // Locate the Video master (a direct child of TrackEntry) and confirm the
-    // field-duration element is NOT inside it.
+    // Locate the Video master (a direct child of TrackEntry).
     let (_, vid_start, vid_size) = te_children
         .iter()
         .copied()
         .find(|(id, _, _)| *id == ebml::VIDEO)
         .expect("Video master present");
     let vid_children = master_children(&data, vid_start, vid_size as usize);
-    assert!(
-        !vid_children
-            .iter()
-            .any(|(id, _, _)| *id == ebml::DEFAULT_DECODED_FIELD_DURATION),
-        "DefaultDecodedFieldDuration must NOT be nested inside the Video master"
-    );
-    // And, for completeness, DefaultDuration is also a TrackEntry child (not
-    // in Video) — pins the pair together so a future edit can't move either.
+    // DefaultDuration is a TrackEntry child, not in Video.
     assert!(
         te_children
             .iter()
@@ -4158,10 +4135,6 @@ fn ntsc_480i_duration_metadata_and_field_order_undetermined_at_build() {
     assert_eq!(
         t.default_duration_ns, 33_366_666,
         "480i frame duration is ~33.37 ms (29.97 fps, not halved)"
-    );
-    assert_eq!(
-        t.field_duration_ns, 0,
-        "field duration is suppressed (DefaultDecodedFieldDuration omitted — Windows-fps fix)"
     );
     let muxer = MkvMuxer::new(Cursor::new(Vec::new()), &[t], None, 0.0, &[]).unwrap();
     let data = muxer.writer.into_inner();
