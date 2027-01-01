@@ -282,6 +282,11 @@ impl AudioFrames {
             }
             let data = &self.buf.as_slice()[consumed..];
             let chained = chained && !twin;
+            if chained && self.false_length(data, min_header, eos) {
+                self.skip_byte(consumed, sync);
+                consumed += 1;
+                continue;
+            }
             let mut placed = None;
             if chained && self.resync.is_some() && (self.sync.frame_len)(data).is_some() {
                 let Some(p) = self.place_lock(consumed, eos) else {
@@ -369,6 +374,11 @@ impl AudioFrames {
         if self.resync.is_none() && !self.unlocked {
             return Some(true);
         }
+        self.locks(data, min_header, eos)
+    }
+
+    // The chain rule of a lock. `None` waits for more bytes. Pure: no parser state is touched.
+    fn locks(&self, data: &[u8], min_header: usize, eos: bool) -> Option<bool> {
         let Some(n) = (self.sync.frame_len)(data) else {
             return Some(false);
         };
@@ -405,6 +415,45 @@ impl AudioFrames {
             _ if eos => Some(false),
             _ => None,
         }
+    }
+
+    // Outside a run: the header's length is false if a frame of the stream that would lock
+    // starts inside it. Looked for only in doubt: no sync where the frame ends, or, with no
+    // more data coming, an end past the data.
+    fn false_length(&self, data: &[u8], min_header: usize, eos: bool) -> bool {
+        if self.resync.is_some() || self.unlocked {
+            return false;
+        }
+        let Some(n) = (self.sync.frame_len)(data) else {
+            return false;
+        };
+        let mask = self.sync.mask;
+        let in_doubt = match data.get(n..) {
+            Some(next) => next.len() >= 2 && !(next[0] == 0xff && next[1] & mask == mask),
+            None => eos,
+        };
+        if !in_doubt {
+            return false;
+        }
+        let head: &[u8] = if self.last_frame.is_some() {
+            &self.last_head
+        } else {
+            data
+        };
+        let key = (self.sync.fixed)(head);
+        let ours = |i: usize| {
+            data.get(i..)
+                .filter(|d| d.len() >= 4 && d[0] == 0xff && (self.sync.fixed)(d) == key)
+                .and_then(self.sync.frame_len)
+        };
+        (1..n.min(data.len())).any(|i| {
+            ours(i).is_some_and(|m| {
+                ours(i + m).is_some()
+                    || (eos
+                        && data.len() < i + m + min_header
+                        && self.locks(&data[i..], min_header, true) == Some(true))
+            })
+        })
     }
 
     fn matches_last(&self, data: &[u8]) -> bool {
