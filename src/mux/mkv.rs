@@ -1222,7 +1222,7 @@ impl ForwardJump {
         self.max = Some(max.max(ts));
         if let Some((before, seen)) = self.jump {
             if ts.saturating_sub(before).saturating_abs()
-                <= super::timeline::JUMP_RETURN_NS / NS_PER_SEC * second
+                <= second * super::timeline::JUMP_RETURN_NS / NS_PER_SEC
             {
                 self.jump = None;
                 self.max = Some(before.max(ts));

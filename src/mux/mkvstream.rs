@@ -1646,7 +1646,10 @@ impl MkvStream {
                 Ok(h) => h,
                 // Bytes after the Segment that are no element: the title is complete.
                 Err(e) if past_end && is_truncation(&e) => {
-                    rs.end_at_segment();
+                    // A clean end of input has read nothing.
+                    if rs.reader.pos != header_start {
+                        rs.end_at_segment();
+                    }
                     return Ok(None);
                 }
                 // Only a genuine premature/clean EOF ends the stream; any other error
@@ -1659,12 +1662,25 @@ impl MkvStream {
                 Err(e) => return Err(e),
             };
             if past_end {
-                if id != ebml::CLUSTER && !is_segment_or_cluster_child(id) {
-                    rs.end_at_segment();
-                    return Ok(None);
+                if id == ebml::CLUSTER || is_segment_or_cluster_child(id) {
+                    // More of the title: the Segment's size was too small.
+                    rs.segment_end = None;
+                } else {
+                    // More of the title may follow an element this reader does not know.
+                    let skipped = if size == u64::MAX {
+                        Err(crate::error::Error::MkvSourceInvalid.into())
+                    } else {
+                        skip_bytes(&mut rs.reader, size)
+                    };
+                    match skipped {
+                        Ok(()) => continue,
+                        Err(e) if is_truncation(&e) => {
+                            rs.end_at_segment();
+                            return Ok(None);
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
-                // More of the title: the Segment's size was too small.
-                rs.segment_end = None;
             }
 
             let body = rs.reader.pos;

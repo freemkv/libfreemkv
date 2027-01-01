@@ -4620,7 +4620,7 @@ fn dts_channels_unreadable_frame_keeps_the_declared_or_default_count() {
     // AC-3 states its count too: acmod 2 is stereo.
     let ac3 = [0x0B, 0x77, 0x00, 0x00, 0x00, 8 << 3, 0x40, 0x00];
     assert_eq!(channels_written(ebml::CODEC_AC3, 0, &ac3), Some(2));
-    assert_eq!(channels_written(ebml::CODEC_AC3, 0, &[0u8; 16]), Some(1));
+    assert_eq!(channels_written(ebml::CODEC_AC3, 0, &[0u8; 4]), Some(1));
 }
 
 #[test]

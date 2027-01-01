@@ -1117,12 +1117,15 @@ fn bytes_after_a_sized_segment_are_not_read() {
         }
     }
 
-    // A Cluster past the end: the Segment's size was too small, and it is still the title.
-    let (mut whole, _) = sized_segment(true);
+    // A Cluster past the end: the Segment's size was too small, and it is still the title, also
+    // behind an element this reader does not know.
     let block = el(ebml::SIMPLE_BLOCK, &[0x81, 0, 0, 0x80, 9]);
     let body = [uint(ebml::CLUSTER_TIMESTAMP, 0), block].concat();
-    whole.extend(el(ebml::CLUSTER, &body));
-    assert_eq!(drain_all(&mut open(whole)).len(), 3);
+    for between in [vec![], el(0x4242, &[0; 4])] {
+        let (whole, _) = sized_segment(true);
+        let bytes = [whole, between, el(ebml::CLUSTER, &body)].concat();
+        assert_eq!(drain_all(&mut open(bytes)).len(), 3);
+    }
 
     // An earlier Cluster declaring more than the file holds is still a cut.
     let second = el(ebml::CLUSTER, &body);
