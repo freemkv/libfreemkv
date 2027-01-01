@@ -205,6 +205,9 @@ pub(super) fn parse_block(
     .map(|(f, _)| f)
 }
 
+// A block's frames, and the sizes of those that could not be undone.
+pub(super) type Undone = (Vec<crate::pes::PesFrame>, Vec<u64>);
+
 // `parse_block_raw` plus the encoded sizes of frames whose ContentEncoding could not be undone
 // (corrupt zlib, past the size cap): those frames are dropped, never passed on raw.
 pub(super) fn parse_block_counted(
@@ -215,7 +218,7 @@ pub(super) fn parse_block_counted(
     duration_ns: Option<u64>,
     refused_left: &mut usize,
     warned: &mut bool,
-) -> io::Result<(Vec<crate::pes::PesFrame>, Vec<u64>)> {
+) -> io::Result<Undone> {
     let frames = parse_block_raw(
         block,
         cluster_ts_ticks,
@@ -230,7 +233,8 @@ pub(super) fn parse_block_counted(
     // 256 frames each inflating to the cap cannot hold 256x the cap at once.
     let mut budget = MAX_BLOCK_SIZE as usize;
     for mut f in frames {
-        if let Some(steps) = tracks.decode.get(f.track).filter(|s| !s.is_empty()) {
+        let row = tracks.rows.get(f.track);
+        if let Some(steps) = row.map(|t| &t.decode).filter(|s| !s.is_empty()) {
             let len = f.data.len() as u64;
             let paid = (len as usize).saturating_mul(MAX_DEFLATE_RATIO);
             let put_back: usize = (steps.iter())
@@ -266,7 +270,7 @@ pub(super) fn parse_block_counted(
                 }
             }
         }
-        if let Some(Some(layout)) = tracks.pcm.get(f.track) {
+        if let Some(layout) = row.and_then(|t| t.pcm) {
             f.data = layout.to_be24(&f.data);
         }
         kept.push(f);
@@ -353,10 +357,9 @@ fn parse_block_raw(
     // track's DefaultDuration when declared, else BlockDuration divided across the lace.
     let count = laced.len().max(1) as u64;
     let per_frame_ns = tracks
-        .default_durations
+        .rows
         .get(track_idx)
-        .copied()
-        .flatten()
+        .and_then(|t| t.default_duration_ns)
         .or_else(|| duration_ns.map(|d| d / count));
     if per_frame_ns.is_none() && laced.len() > 1 && first_time(warned) {
         tracing::warn!(
