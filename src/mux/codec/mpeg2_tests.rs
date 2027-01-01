@@ -1588,3 +1588,52 @@ fn a_lost_anchor_inside_a_gop_is_not_a_new_gop() {
     assert_eq!(f.len(), 14);
     assert!(events.iter().all(|e| e.level != tracing::Level::WARN));
 }
+
+#[test]
+fn an_oversized_user_data_unit_is_left_out_of_codec_private() {
+    let mut head = make_seq_header(1920, 1080, 3, 4);
+    head.extend_from_slice(&[0x00, 0x00, 0x01, SEQ_EXT_CODE, 0x14, 0x8A, 0x00, 0x01]);
+    let mut au = head.clone();
+    au.extend_from_slice(&[0x00, 0x00, 0x01, 0xB2]);
+    au.resize(au.len() + 100 * 1024, 0x55);
+    au.extend_from_slice(&make_picture_header(PICTURE_TYPE_I));
+    au.extend_from_slice(&[0xFF; 8]);
+
+    let mut parser = Mpeg2Parser::new();
+    let frames = parse_then_flush(&mut parser, &make_pes(au.clone(), Some(0)));
+    assert_eq!(parser.codec_private(), Some(head));
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].data.len(), au.len());
+}
+
+#[test]
+fn codec_private_ends_before_a_slice() {
+    let head = make_seq_header(1920, 1080, 3, 4);
+    let mut au = head.clone();
+    au.extend_from_slice(&[0x00, 0x00, 0x01, 0x01]);
+    au.extend_from_slice(&[0xAA; 32]);
+    au.extend_from_slice(&make_picture_header(PICTURE_TYPE_I));
+    au.extend_from_slice(&[0xFF; 8]);
+
+    let mut parser = Mpeg2Parser::new();
+    parse_then_flush(&mut parser, &make_pes(au, Some(0)));
+    assert_eq!(parser.codec_private(), Some(head));
+}
+
+#[test]
+fn untimed_pictures_are_reported_once() {
+    let pes: Vec<PesPacket> = (0..6)
+        .map(|i| {
+            let rate = if i % 2 == 0 { 3 } else { 4 };
+            pic_pes(make_seq_header(720, 576, 3, rate), 1, 0, None)
+        })
+        .collect();
+    let (frames, events) = crate::testlog::capture(|| run(pes));
+    assert_eq!(frames.len(), 6);
+    let warns = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN)
+        .filter(|e| e.message().contains("placed from time 0"))
+        .count();
+    assert_eq!(warns, 1);
+}

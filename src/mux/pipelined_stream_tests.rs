@@ -1991,3 +1991,80 @@ fn an_audio_frame_cut_where_a_dvd_title_skips_a_cell_is_not_an_error() {
     assert!(out.iter().all(|f| f.data == frame));
     assert_eq!(stream.errors(), 0);
 }
+
+#[test]
+fn a_subtitle_cut_where_a_dvd_title_skips_a_cell_is_not_an_error() {
+    use crate::pes::PesSource as _;
+    let packet = |sector: u64, stream_id, sub_stream_id, data: Vec<u8>, pts| PsPacket {
+        source: Some(crate::pes::SourcePos::at_byte(sector * 2048)),
+        stream_id,
+        sub_stream_id,
+        pts,
+        dts: None,
+        data,
+    };
+    let pid = packet(0, 0xBD, Some(0x20), Vec::new(), None)
+        .dvd_pid()
+        .expect("subpicture substream PID");
+    let mut title = DiscTitle::empty();
+    title.content_format = crate::disc::ContentFormat::DvdPs;
+    title.extents = [(0, 4), (100, 4)]
+        .map(|(start_lba, sector_count)| crate::disc::Extent {
+            start_lba,
+            sector_count,
+        })
+        .to_vec();
+    title
+        .streams
+        .push(crate::disc::Stream::Subtitle(crate::disc::SubtitleStream {
+            pid,
+            codec: Codec::DvdSub,
+            language: "eng".into(),
+            forced: false,
+            qualifier: crate::labels::LabelQualifier::None,
+            codec_data: None,
+        }));
+    let parsers: Vec<(u16, Box<dyn CodecParser>)> = vec![(
+        pid,
+        Box::new(crate::mux::codec::dvdsub::DvdSubParser::new(None)),
+    )];
+    let (mut stream, tx) = make_stream(title, parsers, vec![(pid, 0)]);
+    let unit = vec![0u8, 8, 0, 4, 1, 2, 3, 4];
+    // Cell 1 ends inside a unit; cell 2 starts with the rest of another, then a whole one.
+    let cells = [
+        (
+            0u64,
+            1u16,
+            0u32,
+            6006u32,
+            vec![(vec![0, 12, 0, 6, 0xAA], Some(0))],
+        ),
+        (
+            4,
+            2,
+            900_000,
+            912_012,
+            vec![(vec![0xBB; 7], None), (unit.clone(), Some(906_006))],
+        ),
+    ];
+    let mut batch = Vec::new();
+    for (sector, vob, from, to, packets) in cells {
+        let mut pci = vec![0u8; 21];
+        pci[13..17].copy_from_slice(&from.to_be_bytes());
+        pci[17..21].copy_from_slice(&to.to_be_bytes());
+        let mut dsi = vec![0u8; 29];
+        dsi[0] = 0x01;
+        dsi[25..27].copy_from_slice(&vob.to_be_bytes());
+        dsi[28] = 1;
+        batch.push(packet(sector, 0xBF, None, pci, None));
+        batch.push(packet(sector, 0xBF, None, dsi, None));
+        for (data, pts) in packets {
+            batch.push(packet(sector + 1, 0xBD, Some(0x20), data, pts));
+        }
+    }
+    tx.send(DemuxBatch::Ps(batch)).unwrap();
+    let out = drain_stream(&mut stream, &tx);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].data, unit);
+    assert_eq!(stream.errors(), 0);
+}

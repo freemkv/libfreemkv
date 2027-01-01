@@ -187,3 +187,21 @@ fn timestamps_are_found_on_both_sides_of_an_offset() {
     let (at, facts) = b.mark_at(0).expect("the second packet covers the front");
     assert_eq!((at, facts.source.map(|s| s.byte)), (0, Some(20)));
 }
+
+#[test]
+fn one_oversized_packet_does_not_pin_its_memory() {
+    let data: Vec<u8> = (0..20usize << 20).map(|i| i as u8).collect();
+    let big = pes(&data, Some(90_000), Some(5));
+    let mut b = PesBuf::with_capacity(64);
+    assert_eq!(b.push(&big), 4 << 20);
+    assert!(b.as_slice() == &data[4 << 20..], "the newest bytes survive");
+    assert!(b.buf.capacity() <= MAX_BUFFERED_BYTES);
+    assert_eq!(b.front(), PesFacts::of(&big));
+    b.drain(b.len());
+    assert!(b.buf.capacity() <= 1 << 20, "{}", b.buf.capacity());
+
+    let mut b = PesBuf::with_capacity(64);
+    b.push(&big);
+    b.clear();
+    assert!(b.buf.capacity() <= 1 << 20, "{}", b.buf.capacity());
+}
