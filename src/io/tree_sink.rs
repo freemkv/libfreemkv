@@ -488,10 +488,11 @@ pub(crate) fn is_windows_reserved(base: &str) -> bool {
     })
 }
 
-// Free bytes from a volume's block counts.
+// Free bytes from a volume's block counts. A volume of no blocks does not state its size (some
+// FUSE mounts): unknown, not full.
 #[cfg(unix)]
-fn free_bytes(_blocks: u64, available: u64, block_size: u64) -> Option<u64> {
-    Some(available.saturating_mul(block_size))
+fn free_bytes(blocks: u64, available: u64, block_size: u64) -> Option<u64> {
+    (blocks != 0).then(|| available.saturating_mul(block_size))
 }
 
 /// Available free bytes on the filesystem holding `dir`, or `None` when the
