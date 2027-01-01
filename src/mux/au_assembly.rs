@@ -424,19 +424,26 @@ impl AuAssembler {
             let mut discontinuity = std::mem::take(&mut self.pending_gap);
             // A gap where the AU starts precedes it. A gap inside it cuts it (zeros there
             // are only the next start code's stuffing), and the next AU follows the gap.
+            let mut inside = None;
             while let Some(o) = self.disc_marks.front().copied().filter(|&o| o < end_abs) {
                 self.disc_marks.pop_front();
                 if o <= self.base {
                     discontinuity = true;
-                    continue;
+                } else {
+                    inside.get_or_insert(o);
                 }
+            }
+            // The bytes behind the first gap hold those behind every later one.
+            if let Some(o) = inside {
                 self.pending_gap = true;
-                let from = self.head + (o - self.base) as usize;
-                #[cfg(test)]
-                {
-                    self.gap_scanned += end - from;
+                if !discontinuity {
+                    let from = self.head + (o - self.base) as usize;
+                    #[cfg(test)]
+                    {
+                        self.gap_scanned += end - from;
+                    }
+                    discontinuity = self.buf[from..end].iter().any(|&b| b != 0);
                 }
-                discontinuity |= self.buf[from..end].iter().any(|&b| b != 0);
             }
             if cut {
                 self.pending_gap = true;
