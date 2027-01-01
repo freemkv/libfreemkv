@@ -499,10 +499,10 @@ impl CodecParser for DtsParser {
                 NextCore::NeedMore if self.acc.len() <= MAX_AU_BYTES => break,
                 NextCore::NeedMore => {
                     // Past the AU cap the declared size is not believed: end at the next core in
-                    // the buffer, or without one flush, so crafted input can't grow `acc`.
-                    match scan_for_next_core(self.acc.as_slice(), core_size, false) {
-                        NextCore::Found { end, ext_clean } => (end, ext_clean),
-                        _ => {
+                    // the buffer, even a cut one, or else flush, so crafted input can't grow `acc`.
+                    match first_core_candidate(self.acc.as_slice(), core_size) {
+                        Some(q) => (q, false),
+                        None => {
                             forced = true;
                             (self.acc.len(), false)
                         }
@@ -580,7 +580,8 @@ impl DtsParser {
     }
 }
 
-/// Offset where the FINAL access unit ends at end-of-stream, mirroring `next_core_boundary`.
+/// Offset where the FINAL access unit ends at end of stream, a gap or a forced flush,
+/// mirroring `next_core_boundary`.
 /// Complete extension substreams are kept; a plausible or truncated trailing core begins a
 /// NEW AU that never closed, so the AU ends there; garbage or a truncated extension leaves
 /// the core alone.
@@ -610,9 +611,8 @@ fn final_au_end(buf: &[u8], core_size: usize) -> usize {
                 _ => return first_core_candidate(buf, pos).unwrap_or(buf.len()),
             }
         } else if buf[pos..].starts_with(&DTS_CORE_SYNC) {
-            // A trailing core (truncated — a complete one would have closed the AU during
-            // parse) is a new AU that never completed: drop it. Plausibility as in
-            // `next_core_boundary`: a false sync stays with this AU.
+            // The next core starts a new AU: this one ends here. Plausibility as in
+            // next_core_boundary: a false sync stays with this AU.
             return first_core_candidate(buf, pos).unwrap_or(buf.len());
         } else {
             // Garbage at the extension boundary: parse() emits the core alone.
