@@ -4348,3 +4348,47 @@ fn key_evidence_mounts_by_a_backup_anchor() {
     let got = KeyEvidence::from_disc(&fx.disc, &mut reader, KeyScope::WholeDisc, &ctx);
     assert!(got.is_ok(), "{:?}", got.err());
 }
+
+// 80 stream files, so the STREAM list spans several sectors, with its second one blank.
+fn cut_stream_folder() -> Fx {
+    let files: Vec<BdFile> = std::iter::once(stream(1, 10, Some(K1)))
+        .chain((2..=80).map(|n| stream(n, 1, Some(K1))))
+        .collect();
+    let mut fx = fixture(&files, 1, &[&[0]]);
+    let mut src = fx.source();
+    let fs = crate::udf::read_filesystem(&mut src).unwrap();
+    let dir = fs.find_dir("/BDMV/STREAM").unwrap();
+    let first = fs.extents_abs_at(&mut src, dir.meta_lba).unwrap()[0].lba;
+    let at = (fs.metadata_start() + first - fs.partition_start() + 1) as usize * 2048;
+    fx.img.image[at..at + 2048].fill(0);
+    let fs = crate::udf::read_filesystem(&mut fx.source()).unwrap();
+    assert!(fs.cut_short(fs.find_dir("/BDMV/STREAM").unwrap()).is_some());
+    fx
+}
+
+// Both decrypted-image readers of `set` refuse `fx` with a read error.
+fn assert_no_image(set: &KeyRing, fx: &Fx) {
+    let got = set
+        .whole_disc_reader_keeping_names(&fx.disc, fx.source(), None)
+        .err();
+    assert!(matches!(got, Some(Error::DiscRead { .. })), "{got:?}");
+    let mut r = set
+        .whole_disc_reader(&fx.disc, fx.source(), None)
+        .expect("a folder copy reads through this");
+    let got = r.read_sectors(0, 1, &mut [0u8; 2048], false);
+    assert!(matches!(got, Err(Error::DiscRead { .. })), "{got:?}");
+}
+
+// KS-1: a file the cut list hides would leave a decrypted image as ciphertext.
+#[test]
+fn a_blank_stream_folder_sector_refuses_a_keyed_whole_disc_image() {
+    let fx = cut_stream_folder();
+    let calls = Calls::default();
+    let set = resolve(&fx, KeyScope::WholeDisc, &[Spec::keydb(&[K1], &calls)]).unwrap();
+    assert_no_image(&set, &fx);
+}
+
+#[test]
+fn a_blank_stream_folder_sector_refuses_a_keyless_whole_disc_image() {
+    assert_no_image(&KeyRing::none(), &cut_stream_folder());
+}
