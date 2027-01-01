@@ -51,31 +51,7 @@ impl StreamSelection {
             return Ok(());
         }
         let keep = self.keeps_by_index(title)?;
-        let mut i = 0;
-        title.streams.retain(|_| {
-            let k = keep[i];
-            i += 1;
-            k
-        });
-        // Prune `codec_privates` by the SAME index decision, whatever its length. Old
-        // bug: guarding on `len == streams.len()` let a trailing extra entry skip the
-        // prune, so streams after a dropped one got the PREVIOUS codec_private (wrong SPS).
-        let extra = title.codec_privates.len().saturating_sub(keep.len());
-        if extra > 0 {
-            tracing::debug!(
-                target: "mux",
-                codec_privates = title.codec_privates.len(),
-                streams = keep.len(),
-                "stream selection: dropping {extra} codec_private entry/entries that describe \
-                 no declared stream"
-            );
-        }
-        let mut j = 0;
-        title.codec_privates.retain(|_| {
-            let k = keep.get(j).copied().unwrap_or(false);
-            j += 1;
-            k
-        });
+        prune(title, &keep);
         Ok(())
     }
 
@@ -122,7 +98,7 @@ impl StreamSelection {
                 && a.is_mp2_extension()
                 && listed.contains(&a.pid)
             {
-                let base = 0x00C0 | (a.pid & 0x07);
+                let base = mp2_base_pid(a.pid);
                 if !audio.contains(&base) {
                     tracing::info!(
                         target: "mux",
@@ -147,12 +123,46 @@ impl StreamSelection {
             // 13818-3 2nd ed. §2.5.2.13: the extension "contains a remainder of the
             // multichannel and multilingual audio information", so it follows its base 0xC0|n.
             Stream::Audio(a) if a.is_mp2_extension() => {
-                filter_keeps(&self.audio, 0x00C0 | (a.pid & 0x07))
+                filter_keeps(&self.audio, mp2_base_pid(a.pid))
             }
             Stream::Audio(a) => filter_keeps(&self.audio, a.pid),
             Stream::Subtitle(s) => filter_keeps(&self.subtitle, s.pid),
         }
     }
+}
+
+// Drop the streams of `title` that `keep` (by index) leaves out, and their `codec_privates`.
+pub(crate) fn prune(title: &mut DiscTitle, keep: &[bool]) {
+    let mut i = 0;
+    title.streams.retain(|_| {
+        let k = keep[i];
+        i += 1;
+        k
+    });
+    // Prune `codec_privates` by the SAME index decision, whatever its length. Old
+    // bug: guarding on `len == streams.len()` let a trailing extra entry skip the
+    // prune, so streams after a dropped one got the PREVIOUS codec_private (wrong SPS).
+    let extra = title.codec_privates.len().saturating_sub(keep.len());
+    if extra > 0 {
+        tracing::debug!(
+            target: "mux",
+            codec_privates = title.codec_privates.len(),
+            streams = keep.len(),
+            "stream selection: dropping {extra} codec_private entry/entries that describe \
+             no declared stream"
+        );
+    }
+    let mut j = 0;
+    title.codec_privates.retain(|_| {
+        let k = keep.get(j).copied().unwrap_or(false);
+        j += 1;
+        k
+    });
+}
+
+/// The base track `0xC0|n` of a DVD MPEG-2 multichannel extension track's PID `0xD0|n`.
+pub(crate) fn mp2_base_pid(extension: u16) -> u16 {
+    0x00C0 | (extension & 0x07)
 }
 
 fn filter_keeps(filter: &PidFilter, pid: u16) -> bool {

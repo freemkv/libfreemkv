@@ -26,7 +26,7 @@ impl SelectedSource {
         }
         let keep = selection.keeps_by_index(inner.info())?;
         let mut info = inner.info().clone();
-        selection.apply(&mut info)?;
+        crate::mux::select::prune(&mut info, &keep);
         let kept: Vec<usize> = (0..keep.len()).filter(|&i| keep[i]).collect();
         let mut map = vec![None; keep.len()];
         for (k, &i) in kept.iter().enumerate() {

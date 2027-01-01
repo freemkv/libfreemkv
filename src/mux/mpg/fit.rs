@@ -171,7 +171,7 @@ pub(crate) fn plan(title: &DiscTitle) -> Plan {
         if !matches!(w, Ok(Want::Extension)) {
             continue;
         }
-        let base_pid = 0x00C0 | (pid(&title.streams[i]) & 0x07);
+        let base_pid = crate::mux::select::mp2_base_pid(pid(&title.streams[i]));
         let base = title.streams.iter().position(
             |s| matches!(s, Stream::Audio(a) if !a.is_mp2_extension() && a.pid == base_pid),
         );

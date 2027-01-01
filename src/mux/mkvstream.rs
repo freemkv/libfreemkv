@@ -5,6 +5,9 @@
 
 use super::mkv::{MkvMuxer, MkvTrack};
 use super::{WriteSeek, ebml};
+use crate::disc::*;
+use std::borrow::Cow;
+use std::io::{self, Read, Seek as _};
 
 // Parsed Info + Tracks. `ts_scale_ns` feeds the frame read path; `tracks` maps Matroska
 // TrackNumbers onto `DiscTitle::streams` indices; `probe` is the public header view.
@@ -296,10 +299,6 @@ fn read_float_bounded(r: &mut impl Read, size: u64) -> io::Result<f64> {
     ebml::read_float_val(r, checked_size(size, MAX_FLOAT_LEN)?)
 }
 
-use crate::disc::*;
-use std::borrow::Cow;
-use std::io::{self, Read, Seek as _};
-
 struct ReadState {
     reader: Counted<Box<dyn Read + Send>>,
     /// Furthest end a sized Segment or Cluster declares, in bytes from the start; `None` when
@@ -326,9 +325,9 @@ struct ReadState {
     /// Units dropped on read-back: `BlockAdditions` (a 3D rip's dependent view, which `PesFrame`
     /// cannot carry), BlockGroups without a Block, malformed or unusable blocks, frames that do not
     /// inflate, and a missing end of file. Reported by `errors()`.
-    additions_dropped: u64,
-    /// Bytes of the units in `additions_dropped`. Reported by `lost_bytes()`.
-    additions_dropped_bytes: u64,
+    lost_units: u64,
+    /// Bytes of the units in `lost_units`. Reported by `lost_bytes()`.
+    lost_unit_bytes: u64,
     /// Read-back losses already logged.
     warned: WarnedOnce,
     /// PTS rebuild for VC-1 VfW-compatibility tracks, whose block timestamps are
@@ -426,8 +425,8 @@ impl ReadState {
 
     // Count one lost unit in errors()/lost_bytes().
     fn count_lost(&mut self, bytes: u64) {
-        self.additions_dropped = self.additions_dropped.saturating_add(1);
-        self.additions_dropped_bytes = self.additions_dropped_bytes.saturating_add(bytes);
+        self.lost_units = self.lost_units.saturating_add(1);
+        self.lost_unit_bytes = self.lost_unit_bytes.saturating_add(bytes);
     }
 
     // Count frames whose ContentEncoding could not be undone (see `parse_block_counted`).
@@ -1014,20 +1013,7 @@ impl MkvStream {
             muxer.set_opening_capture(crate::diag::OpeningCapture::new(path, pending.tracks.len()));
         }
         for (f, additional) in pending.buffered.drain(..) {
-            // Provenance must survive the replay: these pre-muxer frames still carry
-            // the byte offset they were read from — dropping it here would fall back
-            // to the timestamp heuristic this change set exists to stop relying on.
-            let replayed = muxer.write_frame_at_with_padding(
-                f.track,
-                f.pts,
-                f.keyframe,
-                &f.data,
-                f.duration_ns,
-                additional.as_deref(),
-                f.source.map(|s| s.byte),
-                f.coding,
-                f.discard_padding_ns,
-            );
+            let replayed = emit_to_muxer(&mut muxer, f.track, &f, additional.as_deref());
             // A track-range reject writes nothing and is not fatal (see
             // `fail_on_write_error`): drop that buffered frame, keep the file.
             match replayed {
@@ -1193,8 +1179,8 @@ impl MkvStream {
                 codec_privates,
                 tracks,
                 pending: std::collections::VecDeque::new(),
-                additions_dropped: 0,
-                additions_dropped_bytes: 0,
+                lost_units: 0,
+                lost_unit_bytes: 0,
                 warned: WarnedOnce::default(),
                 vfw_pts,
             })),
@@ -1577,9 +1563,8 @@ impl MkvStream {
                                  Counted in lost_bytes/errors."
                             );
                         }
-                        rs.additions_dropped = rs.additions_dropped.saturating_add(additions.0);
-                        rs.additions_dropped_bytes =
-                            rs.additions_dropped_bytes.saturating_add(additions.1);
+                        rs.lost_units = rs.lost_units.saturating_add(additions.0);
+                        rs.lost_unit_bytes = rs.lost_unit_bytes.saturating_add(additions.1);
                     }
                     if let Some(block) = block {
                         // BLOCK_DURATION is TimestampScale ticks, not ms — scale by
@@ -1706,7 +1691,7 @@ impl crate::pes::PesSource for MkvStream {
     // not inflate, and a missing end of file. `0` for the write side / sources with none.
     fn errors(&self) -> u64 {
         match self.mode {
-            Mode::Read(ref rs) => rs.additions_dropped,
+            Mode::Read(ref rs) => rs.lost_units,
             _ => 0,
         }
     }
@@ -1715,7 +1700,7 @@ impl crate::pes::PesSource for MkvStream {
     // skipped subtree (payload + EBML framing), an upper bound on the payload.
     fn lost_bytes(&self) -> u64 {
         match self.mode {
-            Mode::Read(ref rs) => rs.additions_dropped_bytes,
+            Mode::Read(ref rs) => rs.lost_unit_bytes,
             _ => 0,
         }
     }
@@ -3198,8 +3183,7 @@ pub(crate) fn split_lacing(lacing: u8, body: &[u8]) -> Option<Vec<&[u8]>> {
     Some(out)
 }
 
-// Parse a (Simple)Block payload into zero or more PesFrames: zero means SKIPPED (too
-// short/track 0/undeclared TrackNumber), >1 means LACED, `Err` means a malformed lacing header.
+// `parse_block_counted` on a borrowed block, without the loss list.
 #[cfg(test)]
 fn parse_block(
     block: &[u8],
@@ -3212,7 +3196,7 @@ fn parse_block(
     parse_block_counted(block, cluster_ts_ticks, ts_scale_ns, tracks, duration_ns).map(|(f, _)| f)
 }
 
-// `parse_block` plus the encoded sizes of frames whose ContentEncoding could not be undone
+// `parse_block_raw` plus the encoded sizes of frames whose ContentEncoding could not be undone
 // (corrupt zlib, past the size cap): those frames are dropped, never passed on raw.
 fn parse_block_counted(
     block: Vec<u8>,
@@ -3249,6 +3233,8 @@ fn parse_block_counted(
     Ok((kept, lost))
 }
 
+// Parse a (Simple)Block payload into zero or more PesFrames: zero means SKIPPED (too
+// short/track 0/undeclared TrackNumber), >1 means LACED, `Err` means a malformed lacing header.
 fn parse_block_raw(
     block: Vec<u8>,
     cluster_ts_ticks: i64,
