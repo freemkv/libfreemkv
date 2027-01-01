@@ -986,6 +986,7 @@ fn resolve_per_unit(
             .take(MIN_SAMPLE_UNITS)
             .cloned()
             .collect();
+        let mut borrowed = false;
         // KS-10: only its titles' pieces can lend it units, and a piece in no title has none.
         if !ps[lead].piece.titles.is_empty() {
             // Thin pieces lend last: a request that needs none of them is unchanged.
@@ -1009,6 +1010,7 @@ fn resolve_per_unit(
                 }
                 ps[j].read_until(want, sampler, ev.container, run.halt, &mut room)?;
                 samples.extend(ps[j].enc.iter().take(want).cloned());
+                borrowed |= thin[j];
             }
         }
         if samples.len() < MIN_SAMPLE_UNITS {
@@ -1035,6 +1037,9 @@ fn resolve_per_unit(
             for p in &mut ps {
                 settle(run, sampler, p, &mut room, false)?;
             }
+        } else if borrowed {
+            // Too few units without the thin pieces': proven on arrival, as a thin piece is.
+            thin[lead] = true;
         } else {
             // One title is one CPS unit (KS-10): no key for this piece is none for its others.
             for (j, p) in ps.iter().enumerate() {
@@ -1773,15 +1778,16 @@ fn resolve_bd(
             ps[i].verdict = v;
             continue;
         }
-        let samples = borrow_samples(run, &ps, i, &|j| thin[j] && !covered[j]);
-        if samples.len() < MIN_SAMPLE_UNITS {
+        let (samples, borrowed) = borrow_samples(run, &ps, i, &|j| thin[j] && !covered[j]);
+        let live = run.live();
+        let barred = covered[i] || budget == 0 || live.is_empty();
+        if samples.len() < MIN_SAMPLE_UNITS || (borrowed && barred) {
             thin[i] = true;
             // Step 9.2: too little ciphertext to ask with: Lazy, proven on arrival.
             ps[i].verdict = Verdict::Lazy(run.best(&ps[i].enc).map(|b| b.0));
             continue;
         }
-        let live = run.live();
-        if covered[i] || budget == 0 || live.is_empty() {
+        if barred {
             ps[i].verdict = Verdict::Missing;
             continue;
         }
@@ -1798,7 +1804,7 @@ fn resolve_bd(
         }
         if keys {
             budget -= 1;
-        } else {
+        } else if !borrowed {
             for (j, p) in ps.iter().enumerate() {
                 covered[j] |= p.piece.shares_title(&ps[i].piece);
             }
@@ -1806,6 +1812,8 @@ fn resolve_bd(
         // Proven on this piece's own units: ≥ 2 → Keyed; an unopened unit → Missing. A piece
         // with a single own `Enc` unit that the answer opens stays Lazy (J21).
         ps[i].verdict = match run.judge(&ps[i]) {
+            // Asked with thin pieces' units only: proven on arrival, as they are.
+            Verdict::Ask if borrowed => Verdict::Lazy(run.best(&ps[i].enc).map(|b| b.0)),
             Verdict::Ask => Verdict::Missing,
             v => v,
         };
@@ -1823,13 +1831,13 @@ fn resolve_bd(
 }
 
 // Step 9.2: this piece's unopened `Enc` units first, topped up from other unopened pieces
-// of the same playlist, never across playlists (SG23).
+// of the same playlist, never across playlists (SG23). `true`: thin pieces had to lend.
 fn borrow_samples(
     run: &Run,
     ps: &[Probed],
     i: usize,
     thin: &dyn Fn(usize) -> bool,
-) -> Vec<Vec<u8>> {
+) -> (Vec<Vec<u8>>, bool) {
     // KS-10 [BD] §3.9.2: "All AV stream files that are referred to by one Title are included
     // in the same CPS Unit" — so only pieces sharing a title may lend units.
     let unopened = |p: &Probed| -> Vec<Vec<u8>> {
@@ -1850,6 +1858,7 @@ fn borrow_samples(
         out.extend(unopened(q));
     }
     // Too few to ask with: units of pieces that were too short to ask for themselves.
+    let borrowed = out.len() < MIN_SAMPLE_UNITS;
     for (j, q) in ps.iter().enumerate() {
         if out.len() >= MIN_SAMPLE_UNITS {
             break;
@@ -1859,7 +1868,7 @@ fn borrow_samples(
         }
     }
     out.truncate(SAMPLE_CAP);
-    out
+    (out, borrowed)
 }
 
 // Step 10: the `n_decl == 1` rule.

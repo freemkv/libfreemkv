@@ -4537,6 +4537,32 @@ fn a_thin_piece_still_lends_its_units() {
     }
 }
 
+// A request that had to borrow thin pieces' units and brought no key refuses nothing: those
+// pieces are proven on arrival, as they were.
+#[test]
+fn a_borrowed_request_without_a_key_does_not_refuse_the_other_titles() {
+    for declared in [2, 0] {
+        let fx = fixture(
+            &[
+                stream(1, 90, Some(K1)),
+                stream(2, 3, Some(K2)),
+                stream(3, 3, Some(K2)),
+                stream(4, 3, Some(K2)),
+            ],
+            declared,
+            &[&[0], &[1, 2], &[2, 3]],
+        );
+        let calls = Calls::default();
+        let set = resolve(
+            &fx,
+            KeyScope::Titles(vec![0, 1, 2]),
+            &[Spec::online(&[K1], &calls)],
+        )
+        .unwrap_or_else(|e| panic!("{declared} declared: refused: {e}"));
+        assert!(set.status().keyed >= 1, "{declared} declared");
+    }
+}
+
 // An HD DVD feature of 4098 packs with an NV_PCK every 100 and at each of `navs`: `audio`
 // packs can be checked against a key, the video packs cannot.
 fn hd_windowed_packs(navs: &[(usize, u16)], audio: impl Fn(usize) -> bool) -> Vec<u8> {

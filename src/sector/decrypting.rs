@@ -647,14 +647,26 @@ type Ranges = Arc<[(u32, u32)]>;
 fn units_on_grid(lba: u32, buf: &[u8], after_slip: bool) -> (Option<Ranges>, bool) {
     use super::stage::{clear_ts, slipped_ts};
     use crate::aacs::content::{ALIGNED_UNIT_LEN, ALIGNED_UNIT_SECTORS};
+    // The last packet holds data but no sync where the grid has one.
+    let ends_off = |u: &[u8]| {
+        u.len() == ALIGNED_UNIT_LEN && {
+            let last = &u[ALIGNED_UNIT_LEN - BD_SOURCE_PACKET_BYTES..];
+            last[4] != 0x47 && last.iter().any(|&b| b != 0)
+        }
+    };
     let (mut off, mut any, mut on_grid) = (after_slip, false, Vec::new());
     for (i, u) in buf.chunks(ALIGNED_UNIT_LEN).enumerate() {
-        off = !clear_ts(u) && (slipped_ts(u) || (off && u.len() < ALIGNED_UNIT_LEN));
-        any |= off;
-        if !off {
+        let clear = clear_ts(u);
+        // An encrypted unit's head keeps its sync: such a tail is on the grid.
+        let tail = off && u.len() < ALIGNED_UNIT_LEN && u.get(4) != Some(&0x47);
+        let here = !clear && (slipped_ts(u) || tail);
+        any |= here;
+        if !here {
             let at = lba.saturating_add(i as u32 * ALIGNED_UNIT_SECTORS);
             on_grid.push((at, ALIGNED_UNIT_SECTORS));
         }
+        // A slip past a unit's middle leaves it clear, and what follows it off the grid.
+        off = here || (clear && ends_off(u));
     }
     (any.then(|| on_grid.into()), off)
 }

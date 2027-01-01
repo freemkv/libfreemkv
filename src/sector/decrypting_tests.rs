@@ -1720,34 +1720,39 @@ fn a_slip_inside_a_stale_flagged_unit_keeps_its_payload() {
 #[test]
 fn the_short_tail_of_a_slipped_file_is_not_blanked() {
     use crate::aacs::content::ALIGNED_UNIT_LEN;
-    let mut file = vec![0xFFu8; 40 * ALIGNED_UNIT_LEN];
-    for p in file.chunks_mut(crate::consts::BD_SOURCE_PACKET_BYTES) {
-        p[0] = 0x11;
-        p[4] = 0x47;
+    // In the middle of the file, and past the middle of its last whole unit.
+    for at in [
+        12 * ALIGNED_UNIT_LEN + 50,
+        39 * ALIGNED_UNIT_LEN + 20 * 192 + 50,
+    ] {
+        let mut file = vec![0xFFu8; 40 * ALIGNED_UNIT_LEN];
+        for p in file.chunks_mut(crate::consts::BD_SOURCE_PACKET_BYTES) {
+            p[0] = 0x11;
+            p[4] = 0x47;
+        }
+        file.splice(at..at, [0xFF; 100]);
+        file.resize(121 * 2048, 0);
+
+        let (got, buf, blanked) = read_whole_loose(&file);
+        got.unwrap();
+        assert!(buf == file, "read whole: the file changed");
+        assert_eq!(blanked, 0);
+
+        // The tail in a read of its own, after one that ended off the grid.
+        let opts = StageOptions {
+            raw: false,
+            keys: None,
+            ctx: Default::default(),
+        };
+        let src = crate::test_util::MemSource::new(file.clone());
+        let mut stage = DecryptingSectorSource::new(src, Keying::detect(opts));
+        let mut buf = vec![0u8; file.len()];
+        let (head, tail) = buf.split_at_mut(120 * 2048);
+        stage.read_sectors(0, 120, head, false).unwrap();
+        stage.read_sectors(120, 1, tail, false).unwrap();
+        assert!(buf == file, "read apart: the file changed");
+        assert_eq!(stage.blanked_units(), 0);
     }
-    let at = 12 * ALIGNED_UNIT_LEN + 50;
-    file.splice(at..at, [0xFF; 100]);
-    file.resize(121 * 2048, 0);
-
-    let (got, buf, blanked) = read_whole_loose(&file);
-    got.unwrap();
-    assert!(buf == file, "read whole: the file changed");
-    assert_eq!(blanked, 0);
-
-    // The tail in a read of its own, after one that ended off the grid.
-    let opts = StageOptions {
-        raw: false,
-        keys: None,
-        ctx: Default::default(),
-    };
-    let src = crate::test_util::MemSource::new(file.clone());
-    let mut stage = DecryptingSectorSource::new(src, Keying::detect(opts));
-    let mut buf = vec![0u8; file.len()];
-    let (head, tail) = buf.split_at_mut(120 * 2048);
-    stage.read_sectors(0, 120, head, false).unwrap();
-    stage.read_sectors(120, 1, tail, false).unwrap();
-    assert!(buf == file, "read apart: the file changed");
-    assert_eq!(stage.blanked_units(), 0);
 }
 
 #[test]
