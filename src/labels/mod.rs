@@ -1474,14 +1474,7 @@ fn analyze_cached(reader: &mut dyn SectorSource, udf: &UdfFs) -> LabelAnalysis {
 // Scan /BDMV/PLAYLIST/*.mpls for a chapter-count + duration row per playlist, sorted by
 // filename. Unparseable/markless entries silently dropped.
 fn collect_chapter_summary(reader: &mut dyn SectorSource, udf: &UdfFs) -> Vec<ChapterSummary> {
-    let Some(playlist_dir) = udf.find_dir("/BDMV/PLAYLIST") else {
-        return Vec::new();
-    };
-    let mut files: Vec<&crate::udf::DirEntry> = playlist_dir
-        .entries
-        .iter()
-        .filter(|e| !e.is_dir && e.name.to_ascii_lowercase().ends_with(".mpls"))
-        .collect();
+    let mut files: Vec<_> = dir_files(udf, "/BDMV/PLAYLIST", ".mpls").collect();
     files.sort_by(|a, b| a.name.cmp(&b.name));
 
     let mut out: Vec<ChapterSummary> = Vec::new();
@@ -1629,6 +1622,29 @@ impl ReadBudget {
         let limit = whole.then_some(size as usize);
         Some(udf.read_entry_limited(reader, entry, limit))
     }
+}
+
+// Whether `name` ends with `ext` (lower case), in any case: discs use both. Compared on a
+// lowercased copy, never by slicing: UDF names are lossily decoded, so the cut may fall inside
+// a multi-byte replacement char.
+fn has_extension(name: &str, ext: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(ext)
+}
+
+fn is_file(e: &crate::udf::DirEntry, ext: &str) -> bool {
+    !e.is_dir && has_extension(&e.name, ext)
+}
+
+/// The `*<ext>` files directly under `dir`, in directory order; none when there is no such folder.
+pub(crate) fn dir_files<'a>(
+    udf: &'a UdfFs,
+    dir: &str,
+    ext: &'a str,
+) -> impl Iterator<Item = &'a crate::udf::DirEntry> + use<'a> {
+    udf.find_dir(dir)
+        .into_iter()
+        .flat_map(|d| &d.entries)
+        .filter(move |e| is_file(e, ext))
 }
 
 /// Check if a file exists in any BDMV/JAR subdirectory.

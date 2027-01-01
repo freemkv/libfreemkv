@@ -21,12 +21,9 @@ const MAX_MPLS_LABELS: usize = 4096;
 /// True iff `/BDMV/PLAYLIST/` exists and contains at least one
 /// `.mpls` file. Cheap directory walk only — no sector reads.
 pub fn detect(_reader: &mut dyn SectorSource, udf: &UdfFs) -> bool {
-    let Some(dir) = udf.find_dir("/BDMV/PLAYLIST") else {
-        return false;
-    };
-    dir.entries
-        .iter()
-        .any(|e| !e.is_dir && has_mpls_extension(&e.name))
+    super::dir_files(udf, "/BDMV/PLAYLIST", ".mpls")
+        .next()
+        .is_some()
 }
 
 /// Walk every `*.mpls` in `/BDMV/PLAYLIST/`, parse it, and convert
@@ -37,18 +34,12 @@ pub fn detect(_reader: &mut dyn SectorSource, udf: &UdfFs) -> bool {
 /// parsed successfully, or every parsed stream was a type we skip
 /// like IG / DV EL).
 pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> {
-    let playlist_dir = udf.find_dir("/BDMV/PLAYLIST")?;
-
     // Labels are built per playlist and each Playlist dropped, so a crafted
     // directory of huge playlists never holds more than one in memory.
     let mut labels: Vec<StreamLabel> = Vec::new();
     let mut seen: HashSet<super::StreamId> = HashSet::new();
     let mut budget = super::ReadBudget::new();
-    for entry in playlist_dir
-        .entries
-        .iter()
-        .filter(|e| !e.is_dir && has_mpls_extension(&e.name))
-    {
+    for entry in super::dir_files(udf, "/BDMV/PLAYLIST", ".mpls") {
         if labels.len() >= MAX_MPLS_LABELS {
             break;
         }
@@ -392,13 +383,6 @@ fn label_type_for(entry: &crate::mpls::StreamEntry) -> Option<StreamLabelType> {
         m::STREAM_CATEGORY_PG_SUBTITLE => Some(StreamLabelType::Subtitle),
         _ => None,
     }
-}
-
-fn has_mpls_extension(name: &str) -> bool {
-    // Case-insensitive ".mpls" suffix (discs use both cases). Compared on a lowercased
-    // copy, never by slicing: UDF names are lossily decoded, so byte n-5 may fall
-    // inside a multi-byte replacement char.
-    name.to_ascii_lowercase().ends_with(".mpls")
 }
 
 // Lowercase and trim the raw 3-char ISO 639-2 code.

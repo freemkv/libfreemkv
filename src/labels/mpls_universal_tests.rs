@@ -344,6 +344,7 @@ fn same_pid_in_two_clips_is_two_streams() {
 
 #[test]
 fn has_mpls_extension_handles_short_and_non_ascii_names() {
+    let has_mpls_extension = |name| crate::labels::has_extension(name, ".mpls");
     // Short names: no panic, just false.
     assert!(!has_mpls_extension(""));
     assert!(!has_mpls_extension("a"));
