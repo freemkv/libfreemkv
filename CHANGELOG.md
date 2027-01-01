@@ -585,6 +585,14 @@
 - Stop works during the filesystem and key reads at the start of a rip from an image or folder, and one sector that hangs the drive in those reads no longer ends the rip.
 - A device key recovered from one disc works on every disc it opens.
 - Lost units at the end of a disc are counted once.
+- `mpg://`: several damaged audio timestamps in a row, or one on the first audio frame, no longer shift or zero the times of the rest of the film.
+- `mpg://`: a subtitle with a damaged timestamp no longer delays the next one; it is left out and counted in the log.
+- `mpg://`: a crafted file can no longer make the muxer hold gigabytes of frames with far timestamps.
+- MP4 input: a file that was cut short is read up to the cut, and the missing samples are counted, instead of failing.
+- MP4 input: a read error while the audio format is identified is reported.
+- `demux://`: chapter times of a Blu-ray title match the exported video when its first picture is not at the start of the title.
+- MP4 output: audio tracks are marked as alternatives of one another.
+- MP4 output: 1080- and 2160-line video stored as 1088 or 2176 lines is declared with its real height also when the source states a display shape.
 
 ## [1.8.15] — 2026-12-30
 
