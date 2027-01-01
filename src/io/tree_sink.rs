@@ -404,10 +404,13 @@ impl TreeFile {
         // The volume compares names its own way: ask it, by identity, before replacing.
         let mut done = published.lock().unwrap_or_else(|e| e.into_inner());
         let target = identity(&final_path).ok();
-        if target != own && target.is_some_and(|id| done.contains(&id)) {
-            return Err(Error::DirNameCollision {
-                host: final_path.to_string_lossy().into_owned(),
-            });
+        if let Some(id) = target.filter(|id| Some(*id) != own && done.contains(id)) {
+            if !empties_share_id(&final_path, id, identity) {
+                return Err(Error::DirNameCollision {
+                    host: final_path.to_string_lossy().into_owned(),
+                });
+            }
+            tracing::warn!(target: "freemkv::io", path = %final_path.display(), "an empty file at the final name is replaced: this volume gives all empty files one id");
         }
         std::fs::rename(&partial, &final_path).map_err(write_failed)?;
         if let Ok(id) = identity(&final_path) {
@@ -449,8 +452,29 @@ fn discard_partial(partial: &Path, e: &Error) {
     }
 }
 
-// The spare for a file whose `.partial` name is taken: the same in every run, so a later run
-// replaces what a stopped one left. Hashed: the name itself may already be as long as allowed.
+// Whether `id`, of the file at `path`, says nothing: that file is empty and the volume gives a
+// new empty file the same id (FAT on macOS). The probe has a name of its own, never a `.partial`.
+fn empties_share_id(
+    path: &Path,
+    id: (u64, u64),
+    identity: fn(&Path) -> io::Result<(u64, u64)>,
+) -> bool {
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == 0) {
+        return false;
+    }
+    let probe = path.with_file_name(format!(".fmkv_id_probe_{}", unique_probe_token()));
+    let mut new = std::fs::OpenOptions::new();
+    if new.write(true).create_new(true).open(&probe).is_err() {
+        return false;
+    }
+    let shared = identity(&probe).is_ok_and(|p| p == id);
+    let _ = std::fs::remove_file(&probe);
+    shared
+}
+
+// The spare for a file whose `.partial` name is taken: the same in every run of one build, so a
+// later run replaces what a stopped one left (a build by another toolchain may pick another name).
+// Hashed: the name itself may already be as long as allowed.
 fn spare_partial(final_path: &Path) -> PathBuf {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hash = DefaultHasher::new();
