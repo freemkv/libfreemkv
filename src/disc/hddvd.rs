@@ -1080,8 +1080,7 @@ impl Disc {
         let Some(ts_dir) = udf_fs.find_dir("/HVDVD_TS") else {
             return Ok(Vec::new());
         };
-        // Snapshot clips (name, size) and the VTI navigation file. The `ts_dir`
-        // borrow must end before the `udf_fs` reads below re-borrow it.
+        // Snapshot the clips (name, size) and the VTI navigation file's name.
         let mut clips: Vec<(String, u64)> = Vec::new();
         let mut vti_name: Option<String> = None;
         let mut listed = std::collections::HashSet::new();
