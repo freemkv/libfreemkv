@@ -110,8 +110,10 @@ impl Arrival {
     }
 
     // The stop of an unopenable unit in a title rip (E7022).
-    fn stop(&self, lba: u32, why: &'static str) -> Error {
-        let err = self.stop.error();
+    fn stop(disc_hash: &str, lba: u32, why: &'static str) -> Error {
+        let err = Error::NoDiscKey {
+            disc_hash: disc_hash.to_string(),
+        };
         tracing::error!(
             target: "freemkv::keys",
             lba,
@@ -270,9 +272,9 @@ impl Arrival {
     ) -> Result<()> {
         // Blanked whatever its partners show: a file no held key opens must not cost an image
         // copy a side read for each of its units.
-        if matches!(self.stop, StopKind::Image) {
+        let StopKind::Title { disc_hash } = &self.stop else {
             return Ok(());
-        }
+        };
         let at = lba.saturating_add(u as u32 * UNIT as u32);
         let Some(span) = self.span_at(at) else {
             return Ok(());
@@ -281,11 +283,11 @@ impl Arrival {
         let unit = &buf[u * ALIGNED_UNIT_LEN..(u + 1) * ALIGNED_UNIT_LEN];
         let opens = |p: &[u8], s: usize| self.opens(p, &unit_keys[s].1);
         if self.held(candidate).any(|s| opens(unit, s)) {
-            return Err(self.stop(at, "another held key opens the unit"));
+            return Err(Self::stop(disc_hash, at, "another held key opens the unit"));
         }
         // No key held for a piece not resolved clear (a mux given no set): nothing to prove.
         if self.base == 0 && !self.pieces[span.3].2 {
-            return Err(self.stop(at, "no key held"));
+            return Err(Self::stop(disc_hash, at, "no key held"));
         }
         // A clear piece has no partners and no key to be wrong: a flagged unit is damage.
         if self.pieces[span.3].2 {
@@ -302,13 +304,19 @@ impl Arrival {
             return Ok(());
         }
         if partners {
-            return Err(self.stop(at, "no held key opens the unit or a partner"));
+            return Err(Self::stop(
+                disc_hash,
+                at,
+                "no held key opens the unit or a partner",
+            ));
         }
         let mut strikes = self.strikes.lock().unwrap_or_else(|e| e.into_inner());
         match strikes.get_mut(span.3) {
-            Some(Some(prev)) if *prev != at => {
-                Err(self.stop(at, "a second partnerless unit no held key opens"))
-            }
+            Some(Some(prev)) if *prev != at => Err(Self::stop(
+                disc_hash,
+                at,
+                "a second partnerless unit no held key opens",
+            )),
             Some(slot) => {
                 *slot = Some(at);
                 Ok(())

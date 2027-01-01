@@ -10,10 +10,10 @@
 //! immutable, in-memory set: keys and the disc's Volume ID live in it for this rip only,
 //! behind a redacting `Debug`, with no byte or VID accessor and no `Serialize`.
 //!
-//! A piece that could not be proven up front is *Lazy*: its readers prove a held key on
-//! it the first time it is read (the on-arrival proof), looking at
-//! neighbouring units both ways, then falling back to a provisional one-unit proof. A
-//! readable unit is never withheld; one that no held key opens is a loud stop.
+//! A piece that could not be proven up front is *Lazy*: its readers prove a held key on it the
+//! first time it is read (see `arrival`). A unit no held key opens is damage, blanked and
+//! counted, in an image or folder copy and where a held key opens a unit beside it; otherwise
+//! a title stops, E7022.
 
 mod arrival;
 pub(crate) mod evidence;
@@ -189,23 +189,12 @@ pub enum DecryptStatus {
     ForensicPending,
 }
 
-// Which loud stop the on-arrival proof raises: a title rip (E7022) or an image or folder
-// (E7032), KU §6.
+// What a unit no held key opens does: stop a title rip (E7022), or be blanked and counted in an
+// image or folder copy.
 #[derive(Clone, Debug)]
 pub(crate) enum StopKind {
     Title { disc_hash: String },
     Image,
-}
-
-impl StopKind {
-    pub(crate) fn error(&self) -> Error {
-        match self {
-            StopKind::Title { disc_hash } => Error::NoDiscKey {
-                disc_hash: disc_hash.clone(),
-            },
-            StopKind::Image => Error::WholeDiscKeyMissing,
-        }
-    }
 }
 
 // A piece the readers prove on arrival: its id (first sector), its unit grid, and the key
@@ -835,9 +824,11 @@ impl KeyRing {
     }
 
     /// The decrypting reader for title `idx` of `disc` over the raw, random-access `inner`:
-    /// keyed pieces through the set's map, the rest proven on arrival (a readable unit no
-    /// held key opens stops with E7022). E7013 if the set is not for `disc`, does not cover
-    /// the title, or `inner` cannot seek; E7026 if the title needs Pending forensic keys.
+    /// keyed pieces through the set's map, the rest proven on arrival. A unit no held key opens
+    /// is blanked and counted as damage when a held key opens a unit beside it, or it is the
+    /// first with none readable; else the title stops, E7022. An HD DVD pack no key covers
+    /// fails with E7013. E7013 too if the set is not for `disc`, does not cover the title, or
+    /// `inner` cannot seek; E7026 if the title needs Pending forensic keys.
     pub fn title_reader<S: SectorSource>(
         &self,
         disc: &Disc,

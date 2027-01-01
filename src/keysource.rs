@@ -174,7 +174,7 @@ pub trait ResolveCtx {
 ///
 /// Pre-parses the encrypted title keys at construction (so `enc_title_keys` can
 /// hand back a borrowed slice) at the version-appropriate `Unit_Key_RO.inf`
-/// stride — `version_u8` is the disc's AACS major (1 → 48-byte V10 stride, else
+/// stride: [`DiscInputs::version`] is the disc's AACS major (1 → 48-byte V10 stride, else
 /// 64-byte V20/V21 stride), matching the library resolver's dispatch.
 pub struct DiscInputsCtx<'a> {
     inner: &'a DiscInputs,

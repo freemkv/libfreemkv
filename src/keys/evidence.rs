@@ -501,8 +501,9 @@ impl TitleRangeIndex {
     }
 }
 
-/// The one way key acquisition reads ciphertext (design KA6): whole aligned units from the
-/// raw (never decrypted) source the evidence describes. Random access is required.
+/// The one source key acquisition reads ciphertext from (design KA6): the raw (never decrypted)
+/// source the evidence describes. Stream files are probed one aligned unit at a time; the main
+/// title's samples and the HD DVD proof windows are longer runs. Random access is required.
 pub struct Sampler<'a> {
     reader: &'a mut dyn SectorSource,
     stats: ReadStats,
