@@ -2843,7 +2843,9 @@ impl Disc {
         capacity: u32,
         opts: &ScanOptions,
     ) -> Result<Self> {
-        let udf_fs = udf::read_filesystem_sized(reader, capacity)?;
+        let mut reads = ScanReads::new(reader).with_halt(opts.halt.as_ref());
+        let mounted = udf::read_filesystem_sized(&mut reads, capacity);
+        let udf_fs = reads.verdict(mounted)?;
         let mut disc = Self::scan_fs(reader, capacity, opts, udf_fs)?;
 
         // CSS for a raw (still-scrambled) DVD image: recover the title key via
