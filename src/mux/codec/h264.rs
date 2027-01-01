@@ -48,6 +48,9 @@ pub struct H264Parser {
     // doesn't carry it, or a decoder reverts to the stale avcC copy.
     cur_sps: Option<Vec<u8>>,
     cur_pps: Option<Vec<u8>>,
+    /// Whether the first-seen set can seed codecPrivate.
+    sps_ok: bool,
+    pps_ok: bool,
     /// Display-order PTS reconstruction, enabled only on the program-stream
     /// (HD-DVD EVO) path where the source stamps a PTS once per GOP. `None` on
     /// the BD/UHD transport path, which carries a per-frame PTS.
@@ -86,6 +89,8 @@ impl H264Parser {
             pps: None,
             cur_sps: None,
             cur_pps: None,
+            sps_ok: false,
+            pps_ok: false,
             reorder: None,
             mvc_passthrough: false,
             decodable: Decodable::new(false),
@@ -212,21 +217,24 @@ fn pps_usable(n: &[u8]) -> bool {
 }
 
 // Handle an SPS/PPS NAL: strip/emit decision is against the ACTIVE set `cur`, not codecPrivate
-// `first`, so a switch back to the first-seen body is still told to the decoder. Returns true
-// when emitted in-band.
+// `first`, so a switch back to the first-seen body is still told to the decoder.
 fn handle_param_set(
     first: &mut Option<Vec<u8>>,
     cur: &mut Option<Vec<u8>>,
+    first_ok: &mut bool,
     nal: &[u8],
     frame_data: &mut Vec<u8>,
     usable: fn(&[u8]) -> bool,
-) -> bool {
+) {
     let is_first = first.is_none();
     let changed = cur.as_deref() != Some(nal);
     // A first set that cannot be used gives way to the first one that can.
-    let replace = changed && first.as_deref().is_some_and(|f| !usable(f)) && usable(nal);
-    if is_first || replace {
-        *first = Some(nal.to_vec()); // seeds codecPrivate
+    if is_first || (changed && !*first_ok) {
+        let ok = usable(nal);
+        if is_first || ok {
+            *first = Some(nal.to_vec()); // seeds codecPrivate
+            *first_ok = ok;
+        }
     }
     if changed {
         *cur = Some(nal.to_vec());
@@ -239,19 +247,15 @@ fn handle_param_set(
     // does not change the active set. An oversized first set is not re-asserted later, so it
     // goes out once here.
     if !changed || (is_first && !oversized) {
-        return false;
+        return;
     }
     push_length_prefixed(frame_data, nal);
-    true
 }
 
 // Append the active parameter set `cur` to `prefix` (length-prefixed) so every keyframe is
 // self-contained. Unconditional (not only on change) so a decoder that silently dropped a param
 // set is self-healing.
-fn reassert_active(prefix: &mut Vec<u8>, cur: &Option<Vec<u8>>, emitted: bool) {
-    if emitted {
-        return;
-    }
+fn reassert_active(prefix: &mut Vec<u8>, cur: &Option<Vec<u8>>) {
     let Some(active) = cur.as_deref().filter(|s| s.len() <= MAX_REASSERT_BYTES) else {
         return;
     };
@@ -313,6 +317,7 @@ impl CodecParser for H264Parser {
                     handle_param_set(
                         &mut self.sps,
                         &mut self.cur_sps,
+                        &mut self.sps_ok,
                         nal,
                         &mut inband_sps,
                         sps_usable,
@@ -322,6 +327,7 @@ impl CodecParser for H264Parser {
                     handle_param_set(
                         &mut self.pps,
                         &mut self.cur_pps,
+                        &mut self.pps_ok,
                         nal,
                         &mut inband_pps,
                         pps_usable,
@@ -409,7 +415,7 @@ impl CodecParser for H264Parser {
                 if !inband.is_empty() {
                     prefix.extend_from_slice(inband);
                 } else if reassert {
-                    reassert_active(&mut prefix, cur, false);
+                    reassert_active(&mut prefix, cur);
                 }
             }
             if !prefix.is_empty() {

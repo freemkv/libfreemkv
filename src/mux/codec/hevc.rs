@@ -123,6 +123,10 @@ pub struct HevcParser {
     cur_vps: Option<Vec<u8>>,
     cur_sps: Option<Vec<u8>>,
     cur_pps: Option<Vec<u8>>,
+    /// Whether the first-seen set can seed codecPrivate.
+    vps_ok: bool,
+    sps_ok: bool,
+    pps_ok: bool,
     /// `num_extra_slice_header_bits` of each PPS, indexed by `pps_pic_parameter_set_id`, so a
     /// slice's coding type uses the PPS it REFERENCES, not the last-active one. Fixed size:
     /// ids are 0..=63 (H.265 §7.4.3.3); an out-of-range id is ignored.
@@ -211,6 +215,9 @@ impl HevcParser {
             cur_vps: None,
             cur_sps: None,
             cur_pps: None,
+            vps_ok: false,
+            sps_ok: false,
+            pps_ok: false,
             pps_num_extra: [None; HEVC_MAX_PPS_COUNT],
             pending_clip_boundary: false,
             decodable: Decodable::new(true),
@@ -360,16 +367,20 @@ fn set_usable(n: &[u8]) -> bool {
 fn handle_param_set(
     first: &mut Option<Vec<u8>>,
     cur: &mut Option<Vec<u8>>,
+    first_ok: &mut bool,
     nal: &[u8],
     frame_data: &mut Vec<u8>,
     usable: fn(&[u8]) -> bool,
-) -> bool {
+) {
     let is_first = first.is_none();
     let changed = cur.as_deref() != Some(nal);
     // A first set that cannot be used gives way to the first one that can.
-    let replace = changed && first.as_deref().is_some_and(|f| !usable(f)) && usable(nal);
-    if is_first || replace {
-        *first = Some(nal.to_vec()); // seeds codecPrivate
+    if is_first || (changed && !*first_ok) {
+        let ok = usable(nal);
+        if is_first || ok {
+            *first = Some(nal.to_vec()); // seeds codecPrivate
+            *first_ok = ok;
+        }
     }
     if changed {
         *cur = Some(nal.to_vec());
@@ -382,25 +393,21 @@ fn handle_param_set(
     // does not change the active set. An oversized first set is not re-asserted later, so it
     // goes out once here.
     if !changed || (is_first && !oversized) {
-        return false;
+        return;
     }
     // A NAL longer than u32::MAX can't be length-prefixed in the 4-byte field;
     // skip it rather than mis-frame the output. Unreachable in practice (no
     // real access unit is >4 GiB).
     let Ok(len) = u32::try_from(nal.len()) else {
-        return false;
+        return;
     };
     frame_data.extend_from_slice(&len.to_be_bytes());
     frame_data.extend_from_slice(nal);
-    true
 }
 
 // Appends the active parameter set `cur` to `prefix` so every keyframe is self-contained.
 // Unconditional (not just on divergence from codecPrivate) so a streaming decoder self-heals.
-fn reassert_active(prefix: &mut Vec<u8>, cur: &Option<Vec<u8>>, emitted: bool) {
-    if emitted {
-        return;
-    }
+fn reassert_active(prefix: &mut Vec<u8>, cur: &Option<Vec<u8>>) {
     let Some(active) = cur.as_deref().filter(|s| s.len() <= MAX_REASSERT_BYTES) else {
         return;
     };
@@ -529,6 +536,7 @@ impl CodecParser for HevcParser {
                             handle_param_set(
                                 &mut self.vps,
                                 &mut self.cur_vps,
+                                &mut self.vps_ok,
                                 &data[nal_start..end],
                                 &mut inband_vps,
                                 set_usable,
@@ -538,6 +546,7 @@ impl CodecParser for HevcParser {
                             handle_param_set(
                                 &mut self.sps,
                                 &mut self.cur_sps,
+                                &mut self.sps_ok,
                                 &data[nal_start..end],
                                 &mut inband_sps,
                                 sps_usable,
@@ -557,6 +566,7 @@ impl CodecParser for HevcParser {
                             handle_param_set(
                                 &mut self.pps,
                                 &mut self.cur_pps,
+                                &mut self.pps_ok,
                                 &data[nal_start..end],
                                 &mut inband_pps,
                                 set_usable,
@@ -627,7 +637,7 @@ impl CodecParser for HevcParser {
                 if !inband.is_empty() {
                     prefix.extend_from_slice(inband);
                 } else if keyframe {
-                    reassert_active(&mut prefix, cur, false);
+                    reassert_active(&mut prefix, cur);
                 }
             }
             if !prefix.is_empty() {
