@@ -601,7 +601,7 @@ pub(crate) fn acquire(
         requests = inner.requests,
         keyed = inner.keyed,
         clear = inner.clear,
-        lazy = inner.arrival.len().saturating_sub(inner.clear),
+        lazy = inner.lazy_pieces(),
         forensic = ?inner.forensic,
         declared = ?n_decl,
         "keys: resolved up front"
