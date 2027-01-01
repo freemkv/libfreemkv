@@ -3,10 +3,11 @@
 //! The DVD counterpart of [`super::pgs_forced_probe`]: a subpicture unit (SPU) whose display
 //! control sequence opens with FSTA_DSP (0x00, "Forced Start Display") is shown even with
 //! subtitles off. A track is forced iff EVERY sampled displayed SPU is forced and at least one
-//! was seen. The sample is bounded by the same budget and windows as the PGS probe. A scrambled
-//! title also costs a key search of up to [`crate::css::MAX_TRIES`] sectors, counted only
-//! against the repeated-cells budget. The probe only ever SETS `forced`: the IFO code
-//! extension 9 is an equal signal it never clears.
+//! was seen, or [`PROMOTE_MIN_DISPLAY_SETS`] of them when only a sample of the title was read.
+//! The sample is bounded by the same budget and windows as the PGS probe. A scrambled title
+//! also costs a key search of up to [`crate::css::MAX_TRIES`] sectors, counted only against
+//! the repeated-cells budget. The probe only ever SETS `forced`: the IFO code extension 9 is an
+//! equal signal it never clears.
 
 use super::pgs_forced_probe::{
     MAX_EXTENT_FAILURES, PROBE_BUDGET_SECTORS, PROMOTE_MIN_DISPLAY_SETS, StopReason, plan_windows,
@@ -149,7 +150,7 @@ impl SpuEvidence {
 #[derive(Default)]
 pub(crate) struct DvdForcedProbeCache {
     known: HashMap<Vec<(u32, u32)>, TitleEvidence>,
-    // Sectors of the titles probed so far, as sorted, merged ranges.
+    // Sectors planned for the titles probed so far, as sorted, merged ranges.
     seen: Vec<(u32, u32)>,
     // Sectors read for titles made mostly of those, and whether running out was logged.
     repeated: u32,
@@ -320,18 +321,22 @@ pub(crate) fn probe_and_set_forced(
     // A run that failed too often and lies whole in this title's plan would fail it again.
     let title_sectors: u64 = key.iter().map(|c| u64::from(c.1)).sum();
     let title_sectors = u32::try_from(title_sectors).unwrap_or(u32::MAX);
+    // What this title will sample, not its whole extents: a thin sample of a play-all does not
+    // make an episode's own a repeat.
+    let mut cells: Vec<(u32, u32)> = plan_windows(title_sectors, PROBE_BUDGET_SECTORS)
+        .iter()
+        .flat_map(|w| title_runs(&title.extents, w.offset, w.len))
+        .map(|(_, lba, n)| (lba, n))
+        .collect();
     let hopeless = cache.bad.iter().any(|b| b.tries >= MAX_EXTENT_FAILURES)
-        && plan_windows(title_sectors, PROBE_BUDGET_SECTORS)
-            .iter()
-            .flat_map(|w| title_runs(&title.extents, w.offset, w.len))
-            .any(|(_, lba, n)| {
-                let end = u64::from(lba) + u64::from(n);
-                cache.bad.iter().any(|b| {
-                    b.tries >= MAX_EXTENT_FAILURES
-                        && lba <= b.start
-                        && u64::from(b.start) + u64::from(b.sectors) <= end
-                })
-            });
+        && cells.iter().any(|&(lba, n)| {
+            let end = u64::from(lba) + u64::from(n);
+            cache.bad.iter().any(|b| {
+                b.tries >= MAX_EXTENT_FAILURES
+                    && lba <= b.start
+                    && u64::from(b.start) + u64::from(b.sectors) <= end
+            })
+        });
     if hopeless {
         tracing::debug!(
             target: "freemkv::scan",
@@ -341,7 +346,6 @@ pub(crate) fn probe_and_set_forced(
         return;
     }
 
-    let mut cells = key.clone();
     cells.sort();
     let cells = crate::udf::merge_ranges(&cells);
     let total: u64 = cells.iter().map(|c| u64::from(c.1)).sum();
