@@ -11,13 +11,21 @@ use crate::consts::SECTOR_BYTES;
 use crate::disc::{Codec, DiscTitle, Extent, LabelQualifier, Stream};
 use crate::mux::ps::PsDemuxer;
 use crate::sector::SectorSource;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 // Sectors per read (~2 MiB), the PGS probe's chunk.
 const CHUNK_SECTORS: u16 = 1023;
 
 // Sectors per read of the CSS crack, the image scan's batch.
 const CRACK_BATCH_SECTORS: u16 = 32;
+
+// Sectors one scan may spend probing titles made mostly of cells it has already probed (4 GiB):
+// decoy titles would cost a full budget each. Past it a title keeps the flag its IFO gives.
+const REPEAT_BUDGET_SECTORS: u32 = if cfg!(test) {
+    4096
+} else {
+    16 * PROBE_BUDGET_SECTORS
+};
 
 // An SPU's 16-bit size field bounds it; a unit growing past this is corrupt.
 const MAX_SPU_BYTES: usize = 0xFFFF;
@@ -141,7 +149,14 @@ enum StopReason {
 /// Conclusive evidence of probed titles keyed by their extent list (with whether it was a
 /// sample), so a title reading the same cells as one already probed is not read again.
 #[derive(Default)]
-pub(crate) struct DvdForcedProbeCache(HashMap<Vec<(u32, u32)>, TitleEvidence>);
+pub(crate) struct DvdForcedProbeCache {
+    known: HashMap<Vec<(u32, u32)>, TitleEvidence>,
+    // Extents of the titles probed so far.
+    seen: HashSet<(u32, u32)>,
+    // Sectors read for titles made mostly of those, and whether running out was logged.
+    repeated: u32,
+    warned: bool,
+}
 
 // One probed title's per-track evidence, and whether it rests on a sample.
 type TitleEvidence = (HashMap<u16, SpuEvidence>, bool);
@@ -208,16 +223,37 @@ pub(crate) fn probe_and_set_forced(
         .iter()
         .map(|e| (e.start_lba, e.sector_count))
         .collect();
-    if let Some((known, sampled)) = cache.0.get(&key)
+    if let Some((known, sampled)) = cache.known.get(&key)
         && pids.iter().all(|p| known.contains_key(p))
     {
         let forced = verdicts(known, *sampled);
         apply_forced(title, &forced, true);
         return;
     }
+    let sectors = |seen_only: bool| -> u64 {
+        key.iter()
+            .filter(|e| !seen_only || cache.seen.contains(*e))
+            .map(|e| u64::from(e.1))
+            .sum()
+    };
+    let repeat = sectors(true) * 2 > sectors(false);
+    if repeat && cache.repeated >= REPEAT_BUDGET_SECTORS {
+        if !std::mem::replace(&mut cache.warned, true) {
+            tracing::warn!(
+                target: "freemkv::scan",
+                title = title.playlist_id,
+                "forced-subtitle probe budget spent on repeated cells; such titles keep their IFO flags"
+            );
+        }
+        return;
+    }
 
     let (evidence, stop, sampled, sectors_read) =
         read_evidence(reader, &title.extents, &pids, halt);
+    if repeat {
+        cache.repeated = cache.repeated.saturating_add(sectors_read);
+    }
+    cache.seen.extend(key.iter().copied());
     let conclusive = matches!(stop, StopReason::Exhausted | StopReason::Budget);
     let forced = apply_forced(title, &verdicts(&evidence, sampled), conclusive);
     tracing::debug!(
@@ -230,7 +266,7 @@ pub(crate) fn probe_and_set_forced(
         "dvd forced-subtitle probe"
     );
     if conclusive {
-        cache.0.insert(key, (evidence, sampled));
+        cache.known.insert(key, (evidence, sampled));
     } else {
         tracing::debug!(
             target: "freemkv::scan",
