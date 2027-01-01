@@ -41,7 +41,7 @@ pub(crate) struct Playlist {
     /// 3 shuffle. `None` when the header has no AppInfoPlayList before the PlayList.
     pub playback_type: Option<u8>,
     /// A PlayItem or an STN table was dropped or the list was cut short: `play_items` or
-    /// `streams` is not the whole playlist.
+    /// `streams` is not the whole playlist, or a play item ends before it starts.
     pub truncated: bool,
 }
 
@@ -184,6 +184,7 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
     let (mut short, mut cut, mut unreadable) =
         (Defects::default(), Defects::default(), Defects::default());
     let mut unreadable_kind = "";
+    let mut inverted = Defects::default();
     // Where each listed play item is in `play_items`; `None` for a dropped one.
     let mut kept: Vec<Option<u16>> = Vec::new();
     // PIDs some play item lists as being in a sub-path clip.
@@ -221,6 +222,10 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
         let connection_condition = item[10] & 0x0F;
         let in_time = u32::from_be_bytes([item[12], item[13], item[14], item[15]]);
         let out_time = u32::from_be_bytes([item[16], item[17], item[18], item[19]]);
+        if out_time < in_time {
+            inverted.note(item_idx);
+            dropped = true;
+        }
 
         // STN table offset: base 32, shifted past the multi-angle angle block when
         // present (issue #45 — see the module `//!` header for the layout and why a
@@ -308,6 +313,14 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
             first = unreadable.first,
             kind = unreadable_kind,
             "unreadable STN stream entry; it and the later entries of its play item are dropped"
+        );
+    }
+    if inverted.count > 0 {
+        tracing::warn!(
+            target: "freemkv::mpls",
+            items = inverted.count,
+            first = inverted.first,
+            "play items end before they start; they count as no time"
         );
     }
     if impossible_pids > 0 {
