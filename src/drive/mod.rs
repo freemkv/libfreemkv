@@ -1047,6 +1047,8 @@ impl Drive {
     fn init_drive(&mut self) -> Result<()> {
         self.per_at_init = false;
         self.returned = false;
+        // The disc may be another one: only this run's Volume ID counts.
+        self.oem_vid = None;
         let t0 = std::time::Instant::now();
         tracing::info!(target: "freemkv::drive", phase = "init", "begin");
         // Drive-prep runs for EVERY disc, DVD INCLUDED — drive features are
@@ -1054,7 +1056,13 @@ impl Drive {
         // transport fault aborts init (v1.1.0 invariant); other errors fall through.
         let drive_id = self.drive_id.clone();
         let faults_before = self.transport_faults;
-        let (matched, unlock_res) = crate::unlock_bridge::run_features(self, &drive_id);
+        let (mut matched, mut unlock_res) = crate::unlock_bridge::run_features(self, &drive_id);
+        // The drive left the bus and came back under the unlock, and no Volume ID shows that the
+        // unlock outlived it (LD goes on after a fault on its last SET CD SPEED): once more.
+        if self.returned && matches!(&unlock_res, Ok(Some(u)) if u.vid.is_none()) {
+            self.returned = false;
+            (matched, unlock_res) = crate::unlock_bridge::run_features(self, &drive_id);
+        }
         let unlock_faults = self.transport_faults - faults_before;
         // §2.3 reclassification: a Stop is `Halted` before any other result mapping, so
         // the refused CDBs it caused never read as a dead bus.
@@ -1073,7 +1081,10 @@ impl Drive {
             }
             // No firmware unlocker claimed the drive — a stock/cert-only drive;
             // the AACS cert route runs later at the handshake phase.
-            Ok(None) => Ok(()),
+            Ok(None) => {
+                self.warn_not_unlocked(None);
+                Ok(())
+            }
             Err(freemkv_unlock::UnlockError::Transport) => {
                 // The faulting command and its real error were logged by the unlock adapter.
                 tracing::warn!(
@@ -1084,7 +1095,10 @@ impl Drive {
                 );
                 Err(crate::unlock_bridge::unlock_transport_error())
             }
-            Err(_) => Ok(()),
+            Err(e) => {
+                self.warn_not_unlocked(Some(&e));
+                Ok(())
+            }
         };
         // Max read speed and recovered-error reporting for any disc, best-effort. #75: not
         // after a transport fault during the unlock, even one the unlocker rode out: these
@@ -1111,6 +1125,8 @@ impl Drive {
                 self.per_at_init = self.reads_per_on() == Some(true);
             }
         }
+        // A Stop that landed during one of the best-effort commands still ends this as `Halted`.
+        let r = r.and_then(|()| self.check_token());
         if r.is_ok() && self.setup != Setup::InPlace {
             // It was away meanwhile. An unlock this run made is new; an older one, or an AACS
             // session, is gone.
@@ -1131,6 +1147,19 @@ impl Drive {
             "end"
         );
         r
+    }
+
+    // A drive an unlocker claims by identity, and did not unlock, runs in stock mode.
+    fn warn_not_unlocked(&self, error: Option<&freemkv_unlock::UnlockError>) {
+        if let Some(unlocker) = self.claimed_by() {
+            tracing::warn!(
+                target: "freemkv::drive",
+                phase = "init_not_unlocked",
+                unlocker,
+                error = ?error,
+                "the drive was not unlocked; it runs in stock mode"
+            );
+        }
     }
 
     /// No-op retained for API stability. Disc-speed calibration is now
@@ -1576,6 +1605,9 @@ impl Drive {
         if let Err(e) =
             self.scsi_execute(&cdb, crate::scsi::DataDirection::ToDevice, &mut desc, 5_000)
         {
+            if matches!(e, Error::Halted) {
+                return;
+            }
             tracing::warn!(target: "freemkv::drive", error = %e, "SET STREAMING not accepted");
             // #75: nothing more to a bus that just faulted.
             if e.is_scsi_transport_failure() {
@@ -1586,6 +1618,9 @@ impl Drive {
         let mut dummy = [0u8; 0];
         if let Err(e) = self.scsi_execute(&cdb, crate::scsi::DataDirection::None, &mut dummy, 5_000)
         {
+            if matches!(e, Error::Halted) {
+                return;
+            }
             tracing::warn!(target: "freemkv::drive", error = %e, "SET CD SPEED failed");
         }
     }
