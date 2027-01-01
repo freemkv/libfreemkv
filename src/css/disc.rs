@@ -542,7 +542,6 @@ impl DiscKeys {
         };
         let cribbed = found.is_some();
         let mut key = carried.or(found.filter(|k| fits(k, run)));
-        hidden.proven |= cribbed && key.is_some();
         if key.is_none() && found.is_none() {
             key = css_key(fallback)
                 .into_iter()
@@ -614,6 +613,8 @@ impl DiscKeys {
             }
             return Ok(());
         };
+        // Packs a key opened are proof of CSS.
+        hidden.proven = true;
         for (i, k) in starts {
             let lba = from + i as u64;
             if hidden.opened.len() < MAX_PLACES
