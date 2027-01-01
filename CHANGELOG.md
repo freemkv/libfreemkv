@@ -734,6 +734,15 @@
 - An oversized menu manifest no longer leads to a guessed main feature.
 - Crafted discs can no longer make the menu-label scan run for minutes or hold large amounts of memory.
 - Log messages about DVD backup files and label parsers now say what was really checked.
+- Folder copies of an AACS disc whose title-key file is unreadable: a stream file that could not be located at first is now counted as lost, not copied still encrypted and reported as good.
+- HD DVD titles read without keys: packs that cannot be checked are counted as lost beside encrypted ones, and blanked where the disc says they are encrypted; where nothing can be proven the log says so.
+- DVD: in a video file missing from a damaged file list, unencrypted packs with a stray encryption mark are no longer garbled.
+- UHD (AACS 2.1): a damaged segment table can no longer make a forensic key pass as the disc's unit key, which blanked the whole film.
+- DVD: when the drive locks the disc again during a rip, the log says so instead of showing only read damage.
+- Drive queries no longer report a feature as unsupported because the drive first announced a disc change or reset.
+- A loose encrypted HD DVD file is reported as needing an AACS key (E7022), not a CSS key (E7023), also when its first navigation pack comes late.
+- Extract: the run's loss totals agree, and a lost file of unknown size counts as a loss.
+- Live rips: one spot no key opens no longer slows the next hundreds of megabytes, and damaged HD DVD spots are re-read less.
 
 ## [1.8.15] — 2026-12-30
 

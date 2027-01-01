@@ -207,7 +207,7 @@ impl Drop for BlankTally {
     fn drop(&mut self) {
         let n = self.0.units();
         if n > 0 {
-            tracing::warn!(target: "freemkv::decrypt", units = n, "{n} units of 6144 bytes lost: encrypted data blanked, or CSS packs left scrambled");
+            tracing::warn!(target: "freemkv::decrypt", units = n, "{n} units of 6144 bytes lost: encrypted data blanked, or packs left scrambled");
         }
     }
 }
@@ -1098,7 +1098,7 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
             self.aacs_nav = Some((lba.saturating_add(sectors), keyed));
             // Among ciphertext a marked pack nothing judges is lost too; where a mark was stale
             // it may be plain.
-            let among = self.aacs_run > 0 && !self.aacs_stray;
+            let among = (self.aacs_run > 0 || !cipher.is_empty()) && !self.aacs_stray;
             let (lost, passed) = match among {
                 true => (unjudged.len(), 0),
                 false => (0, unjudged.len()),

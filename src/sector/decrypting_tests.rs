@@ -2253,6 +2253,19 @@ fn unjudged_packs_beside_ciphertext_are_lost_too() {
     assert_eq!(dec.blanked_bytes(), 39 * 2048);
 }
 
+// Clear packs in the same read say nothing of the marked ones.
+#[test]
+fn unjudged_packs_beside_ciphertext_are_lost_after_clear_ones_too() {
+    let (plain, enc) = hd_av_clip(20, &[10], |i| i < 12);
+    let mut data = packs(&plain, 0, 10).to_vec();
+    data.extend_from_slice(packs(&enc, 10, 10));
+    let mut dec = keyless_hd_reader(data.clone());
+    let got = hd_read(&mut dec, 0, 20).unwrap();
+    assert!(packs(&got, 0, 11) == packs(&data, 0, 11));
+    assert!(packs(&got, 11, 9).iter().all(|&b| b == 0));
+    assert_eq!(dec.blanked_bytes(), 9 * 2048);
+}
+
 // With nothing proven they pass as they are, and the log says so, once.
 #[test]
 fn unjudged_packs_alone_pass_and_are_reported_once() {

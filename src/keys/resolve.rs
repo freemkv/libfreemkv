@@ -776,7 +776,17 @@ fn resolve_one_unit(
             continue;
         }
         run.check_halt()?;
-        if let Asked::Keys(k, _) = run.ask(i, &samples, false)? {
+        let mut answer = run.ask(i, &samples, false)?;
+        // A service may want one key to open all it is sent, which samples of several windows can
+        // rule out: ask again with one window's.
+        if matches!(answer, Asked::Empty)
+            && run.sources[i].answer_depends_on_samples()
+            && samples.len() > MIN_SAMPLE_UNITS
+        {
+            run.check_halt()?;
+            answer = run.ask(i, &samples[..MIN_SAMPLE_UNITS], false)?;
+        }
+        if let Asked::Keys(k, _) = answer {
             let who = run.sources[i].label();
             run.add_keys(&k, who);
             slot = opener(run);

@@ -566,7 +566,7 @@ impl ExtentWalk {
                     if !self.css_locked_warned && e.scsi_sense().is_some_and(|s| s.is_css_locked())
                     {
                         self.css_locked_warned = true;
-                        tracing::warn!(target: "freemkv::css", lba, "the drive refuses to read scrambled sectors (05/6F/03), as after a reset; they are counted as lost, not disc damage: open the disc again");
+                        tracing::warn!(target: "freemkv::css", lba, "the drive refuses to read scrambled sectors (05/6F/03), as after a reset; this is not disc damage: open the disc again");
                     }
                     let past = lba_out_of_range(&e);
                     if !past {

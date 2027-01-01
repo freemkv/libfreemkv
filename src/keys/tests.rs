@@ -276,6 +276,8 @@ enum Answer {
     All,
     /// Only the held keys that open one of the samples (an online service).
     Matching,
+    /// Only the held keys that open every sample.
+    OpensAll,
 }
 
 #[derive(Clone)]
@@ -378,6 +380,11 @@ impl Fake {
             Answer::Matching => held
                 .iter()
                 .filter(|k| samples.iter().any(|s| opens(s, k)))
+                .copied()
+                .collect(),
+            Answer::OpensAll => held
+                .iter()
+                .filter(|k| samples.iter().all(|s| opens(s, k)))
                 .copied()
                 .collect(),
         })
@@ -1944,6 +1951,40 @@ fn forensic_samples_under_a_hidden_table_do_not_become_the_unit_key() {
         "the forensic units come out blank, the rest plain"
     );
     assert_eq!(r.blanked_units(), 10);
+}
+
+// A service that wants one key to open all it is sent still keys the disc: with the table unread
+// the samples of several windows can hold forensic units, so one window's are sent next.
+#[test]
+fn a_service_wanting_one_key_for_all_samples_is_asked_with_one_window() {
+    let mut fx = fmts_fixture_keyed(None, 1);
+    for u in 0..16 {
+        fx.reencrypt(1, u, &K2);
+    }
+    let mut src = fx.source();
+    let table = fx.file(2).0;
+    src.kill(table, table + 1);
+    let calls = Calls::default();
+    let online = Spec {
+        answer: Answer::OpensAll,
+        ..Spec::online(&[K2], &calls)
+    };
+    let set = resolve_with(
+        &fx,
+        &mut src,
+        KeyScope::Titles(vec![2]),
+        &[online],
+        AcquireOptions::default(),
+        &FakeClock::default(),
+    )
+    .unwrap();
+    let asked: Vec<usize> = calls.of("online").iter().map(|c| c.samples).collect();
+    assert_eq!(asked[..2], [32, crate::keysource::MIN_SAMPLE_UNITS]);
+    let mut r = set.title_reader(&fx.disc, 2, fx.source()).unwrap();
+    let got = read(&mut r, &fx, 1, 0, 60).unwrap();
+    let mut want = fx.plain(fx.file(1).0, 60);
+    want[20 * ALIGNED_UNIT_LEN..36 * ALIGNED_UNIT_LEN].fill(0);
+    assert!(got == want, "only the forensic units come out blank");
 }
 
 // The FMTS disc with a two-sector segment table: index 1 over units 0..16 in the first
