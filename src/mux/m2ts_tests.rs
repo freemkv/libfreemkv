@@ -1418,3 +1418,59 @@ fn aac_units_left_out_are_handed_to_the_run_once() {
     let _ = stream.finish();
     assert_eq!(flush.lost(), 2);
 }
+
+// A Blu-ray title of clips with marks 0 to 100 s, each owning `1_000_000 / n` bytes.
+fn title_of_clips(n: u64) -> DiscTitle {
+    let mut title = make_title();
+    let len = 1_000_000 / n;
+    title.clips = (0..n)
+        .map(|i| crate::disc::Clip {
+            clip_id: format!("{i}").into(),
+            in_time: 0,
+            out_time: 4_500_000,
+            duration_secs: 100.0,
+            source_packets: 0,
+            feed_span: Some((i * len, (i + 1) * len)),
+            marks_on_pes_clock: true,
+        })
+        .collect();
+    title
+}
+
+// 250 pictures of the clip at `start`, 40 ms apart with a keyframe every 12th. With
+// `damaged`, picture 126 is an hour ahead.
+fn write_clip(stream: &mut M2tsStream, start: u64, damaged: bool) {
+    for i in 0..250u64 {
+        let hour = i64::from(damaged && i == 126) * 3_600_000_000_000;
+        let pts = i as i64 * 40_000_000 + hour;
+        let mut f = frame(0, pts, i % 12 == 0, fake_idr_pes_data());
+        f.source = Some(crate::pes::SourcePos::at_byte(start + i * 100));
+        stream.write(&f).unwrap();
+    }
+}
+
+fn lost_by(n: u64) -> u64 {
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let mut stream = M2tsStream::create(SharedSink(shared), &title_of_clips(n)).unwrap();
+    let flush = crate::io::FlushProgress::default();
+    stream.set_flush(flush.clone());
+    for clip in 0..n {
+        write_clip(&mut stream, clip * (1_000_000 / n), clip == n - 1);
+    }
+    stream.finish().unwrap();
+    let lost = flush.lost();
+    let _ = stream.finish();
+    assert_eq!(flush.lost(), lost, "counted once");
+    lost
+}
+
+// Pictures 126 to 131 fall with the damaged time: it and what predicts from it.
+#[test]
+fn pictures_lost_to_a_damaged_time_are_counted_once() {
+    assert_eq!(lost_by(1), 6);
+}
+
+#[test]
+fn pictures_lost_to_a_damaged_time_are_counted_in_a_title_of_two_clips() {
+    assert_eq!(lost_by(2), 6);
+}

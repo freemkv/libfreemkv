@@ -242,3 +242,55 @@ fn twin_search_charges_free_format_headers() {
         "{searched} bytes searched for {len} fed"
     );
 }
+
+// Work bound: a crafted run of long lengths that end on no sync is searched within a budget.
+#[test]
+fn false_length_search_work_is_bounded() {
+    let mut data = Vec::new();
+    // Two 6-byte frames and one header stating 8000 bytes, in 440 stream keys in turn.
+    for g in 0..11_200u32 {
+        let k = ((g % 440) as u16).to_be_bytes();
+        for len in [6u16, 6, 8000] {
+            let len = len.to_be_bytes();
+            data.extend_from_slice(&[0xFF, 0xF1, k[0], k[1], len[0], len[1]]);
+        }
+    }
+    let len = data.len();
+    let mut af = AudioFrames::new(
+        "test",
+        SyncSpec {
+            mask: 0xf0,
+            frame_len: |d| {
+                (d.len() >= 6 && d[..2] == [0xFF, 0xF1])
+                    .then(|| usize::from(u16::from_be_bytes([d[4], d[5]])))
+            },
+            fixed: |d| u32::from(u16::from_be_bytes([d[2], d[3]])),
+            frame_ns: |_| Some(1000),
+            min_frame: 6,
+            unframed: true,
+        },
+    );
+    let pes = PesPacket {
+        source: None,
+        pid: 0x1100,
+        pts: Some(0),
+        dts: None,
+        data,
+        discontinuity: false,
+    };
+    LENGTH_BYTES.with(|c| c.set(0));
+    af.parse(&pes, 6, |d| {
+        (d.len() >= 6).then(|| Header {
+            bytes: usize::from(u16::from_be_bytes([d[4], d[5]])),
+            skip: 0,
+            samples: 1,
+            rate: 1_000_000,
+        })
+    });
+    let searched = LENGTH_BYTES.with(|c| c.get());
+    assert!(searched > 0, "the fixture must reach the length search");
+    assert!(
+        searched <= 4 * len + 64 * 1024,
+        "{searched} bytes searched for {len} fed"
+    );
+}

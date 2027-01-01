@@ -5552,3 +5552,122 @@ fn a_pcm_track_after_thousands_of_small_blocks_resolves_its_depth() {
     let pcm = drain(&mut s).into_iter().filter(|f| f.track == 1).count();
     assert_eq!(pcm, 30);
 }
+
+// VC-1 VfW frames wait for the next anchor: a read fault must not take them along.
+#[test]
+fn frames_read_ahead_of_a_fault_come_out_first() {
+    fn element(id: u32, body: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
+        ebml::write_id(&mut v, id).unwrap();
+        ebml::write_size(&mut v, body.len() as u64).unwrap();
+        v.extend_from_slice(body);
+        v
+    }
+    let track = |num: u8, kind: u8, codec: &str, private: Option<&[u8]>| {
+        let mut body = Vec::new();
+        ebml::write_uint(&mut body, ebml::TRACK_NUMBER, u64::from(num)).unwrap();
+        ebml::write_uint(&mut body, ebml::TRACK_TYPE, u64::from(kind)).unwrap();
+        ebml::write_string(&mut body, ebml::CODEC_ID, codec).unwrap();
+        if let Some(p) = private {
+            ebml::write_binary(&mut body, ebml::CODEC_PRIVATE, p).unwrap();
+        }
+        element(ebml::TRACK_ENTRY, &body)
+    };
+    let block = |num: u8, ms: u8, data: &[u8]| {
+        let mut body = vec![0x80 | num, 0x00, ms, 0x80];
+        body.extend_from_slice(data);
+        element(ebml::SIMPLE_BLOCK, &body)
+    };
+    let mut bih = vec![0u8; 40];
+    bih[16..20].copy_from_slice(b"WVC1");
+
+    let mut out = element(ebml::EBML, &[]);
+    ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
+    ebml::write_unknown_size(&mut out).unwrap();
+    out.extend(element(ebml::INFO, &[]));
+    let tracks = [
+        track(1, 1, ebml::CODEC_VC1, Some(&bih)),
+        track(2, 2, ebml::CODEC_AC3, None),
+    ]
+    .concat();
+    out.extend(element(ebml::TRACKS, &tracks));
+    ebml::write_id(&mut out, ebml::CLUSTER).unwrap();
+    ebml::write_unknown_size(&mut out).unwrap();
+    ebml::write_uint(&mut out, ebml::CLUSTER_TIMESTAMP, 0).unwrap();
+    let i_picture = [0, 0, 1, 0x0F, 0xC0, 0, 0, 0, 0, 0, 0, 0, 1, 0x0D, 0xC0];
+    out.extend(block(1, 0, &i_picture));
+    out.extend(block(2, 0, &[0xA1]));
+    out.extend(block(1, 40, &[0, 0, 1, 0x0D, 0x00]));
+    out.extend(block(2, 40, &[0xA2]));
+
+    let mut stream = MkvStream::open(FailAfter { data: out, pos: 0 }).expect("opens");
+    let mut tracks_read = Vec::new();
+    let fault = loop {
+        match stream.read() {
+            Ok(Some(f)) => tracks_read.push(f.track),
+            Ok(None) => panic!("the fault must not end the stream"),
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(tracks_read, [0, 1, 0, 1]);
+    assert_eq!(fault.kind(), io::ErrorKind::Other);
+}
+
+// A sound track whose every packet fell outside the clip marks is left empty: name it.
+#[test]
+fn a_sound_track_emptied_by_the_marks_is_named() {
+    use crate::disc::{AudioChannels, AudioStream, Codec, LabelPurpose, SampleRate, Stream};
+    let sound = |pid| {
+        Stream::Audio(AudioStream {
+            pid,
+            codec: Codec::Ac3,
+            channels: AudioChannels::Stereo,
+            language: "eng".into(),
+            sample_rate: SampleRate::S48,
+            secondary: false,
+            purpose: LabelPurpose::Normal,
+            label: Default::default(),
+        })
+    };
+    let mut title = h264_title();
+    title.streams.push(sound(0x1100));
+    title.streams.push(sound(0x1101));
+    title
+        .streams
+        .push(Stream::Subtitle(crate::disc::SubtitleStream {
+            pid: 0x1200,
+            codec: Codec::Pgs,
+            language: "eng".into(),
+            forced: false,
+            qualifier: crate::disc::LabelQualifier::None,
+            codec_data: None,
+        }));
+    title.codec_privates.extend([None, None, None]);
+    title.clips = vec![crate::disc::Clip {
+        marks_on_pes_clock: true,
+        clip_id: Default::default(),
+        in_time: 4_500_000,
+        out_time: 9_000_000,
+        duration_secs: 100.0,
+        source_packets: 0,
+        feed_span: None,
+    }];
+    let undelivered = |second_sound: bool| {
+        let mut s = MkvStream::create(Box::new(SharedOut::new()), &title, None).unwrap();
+        const SEC: i64 = 1_000_000_000;
+        for t in 100..=110 {
+            s.write(&av_frame(0, t * SEC, true, vec![0xB0; 8])).unwrap();
+            s.write(&av_frame(1, t * SEC, true, vec![0xA0; 8])).unwrap();
+        }
+        if second_sound {
+            s.write(&av_frame(2, 10 * SEC, true, vec![0xA1; 8]))
+                .unwrap();
+        }
+        s.write(&av_frame(3, 10 * SEC, true, vec![0x80, 0, 0]))
+            .unwrap();
+        s.finish().unwrap();
+        s.undelivered_streams()
+    };
+    assert_eq!(undelivered(true), [2]);
+    assert!(undelivered(false).is_empty(), "never sent is no loss");
+}

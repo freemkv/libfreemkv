@@ -504,3 +504,34 @@ fn parity_sources_loose_mpg_css() {
     );
     g.check();
 }
+
+// The head `mpg://` probes is read again by the mux: what it blanks is counted once.
+#[test]
+fn a_pack_blanked_in_the_head_is_counted_once() {
+    let _serial = crate::sector::prefetched::holder_test_lock();
+    let (_, mut vob) = css_vob();
+    // One sealed pack under another key, with no crib to break it by.
+    let sealed = crate::css::checkable_sectors(&[0x07, 0x5A, 0xC3, 0x10, 0x88], 1, 1).0;
+    let at = 10 * 2048;
+    vob.splice(at..at, sealed);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.mpg");
+    std::fs::write(&path, &vob).unwrap();
+    let url = format!("mpg://{}", path.display());
+    let read = |raw: bool| {
+        let opts = InputOptions {
+            raw,
+            ..Default::default()
+        };
+        let ctx = crate::ctx::Ctx::default();
+        let mut s = input(&url, &opts, &ctx).unwrap();
+        while s.read().unwrap().is_some() {}
+        (
+            s.lost_bytes(),
+            s.errors(),
+            ctx.stats.snapshot().units_blanked,
+        )
+    };
+    assert_eq!(read(false), (2048, 1, 1));
+    assert_eq!(read(true).2, 0, "a raw read blanks nothing of its own");
+}

@@ -920,3 +920,65 @@ fn a_lone_dvd_packet_of_another_layout_comes_out_at_the_end() {
     assert_eq!(p.lost_units(), 0);
     assert_eq!(p.codec_private().as_deref(), Some(&b"DVLP\x10\x00"[..]));
 }
+
+// A DVD parser whose tables say mono, so a stereo header (0x81) contradicts them.
+fn parser_declared_mono() -> LpcmParser {
+    let (mut title, _) = dvd_title_and_parser();
+    let crate::disc::Stream::Audio(a) = &mut title.streams[0] else {
+        panic!("the track is audio");
+    };
+    a.channels = crate::disc::AudioChannels::Mono;
+    LpcmParser::for_dvd_track(a)
+}
+
+// Feed 24-bit stereo packets and gather what comes out.
+fn feed(p: &mut LpcmParser, packets: &[(u8, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &(header, pcm) in packets {
+        out.extend(all(&p.parse(&make_pes(dvd(header, pcm), None))));
+    }
+    out
+}
+
+// Packets ahead of the first trusted layout still hold the track's sample blocks.
+#[test]
+fn a_reserved_first_header_keeps_the_block_phase() {
+    let src: Vec<u8> = (0..60).collect(); // five 24-bit stereo blocks
+    let want = all(&LpcmParser::new_dvd().parse(&make_pes(dvd(0x81, &src), None)));
+    let (a, b, c) = (&src[..20], &src[20..40], &src[40..]);
+    let mut p = LpcmParser::new_dvd();
+    let got = feed(&mut p, &[(0xC1, a), (0x81, b), (0x81, c)]);
+    assert_eq!(got, want[12..60]);
+    assert_eq!(p.lost_units(), 1);
+
+    let mut p = LpcmParser::new_dvd();
+    let got = feed(&mut p, &[(0xC1, a), (0xC1, b), (0x81, c)]);
+    assert_eq!(got, want[36..60]);
+    assert_eq!(p.lost_units(), 2);
+}
+
+#[test]
+fn a_reserved_packet_between_two_that_agree_keeps_the_block_phase() {
+    let src: Vec<u8> = (0..60).collect();
+    let want = all(&LpcmParser::new_dvd().parse(&make_pes(dvd(0x81, &src), None)));
+    let mut p = parser_declared_mono();
+    let got = feed(
+        &mut p,
+        &[(0x81, &src[..20]), (0xC1, &src[20..40]), (0x81, &src[40..])],
+    );
+    assert_eq!(got, [&want[..12], &want[36..60]].concat());
+    assert_eq!(p.lost_units(), 1);
+}
+
+#[test]
+fn a_gap_between_two_that_agree_drops_the_tail() {
+    let src: Vec<u8> = (0..60).collect();
+    let want = all(&LpcmParser::new_dvd().parse(&make_pes(dvd(0x81, &src), None)));
+    let mut p = parser_declared_mono();
+    let mut got = feed(&mut p, &[(0x81, &src[..20])]);
+    let mut gap = make_pes(Vec::new(), None);
+    gap.discontinuity = true;
+    got.extend(all(&p.parse(&gap)));
+    got.extend(feed(&mut p, &[(0x81, &src[..12])]));
+    assert_eq!(got, [&want[..12], &want[..12]].concat());
+}

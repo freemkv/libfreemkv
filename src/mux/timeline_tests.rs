@@ -2251,3 +2251,57 @@ fn a_reorder_dip_near_the_next_in_is_not_a_join() {
         "the real join still crosses"
     );
 }
+
+// A stream file with no data owns no bytes; it must not untrust the clips that have theirs.
+#[test]
+fn a_clip_without_bytes_leaves_the_others_placed() {
+    let marks = (450_000, 27_450_000); // 10 s to 610 s
+    let clips = marked(&[
+        (marks.0, marks.1, Some((0, 1000))),
+        (marks.0, marks.1, None),
+        (marks.0, marks.1, Some((1000, 2000))),
+    ]);
+    let mut plan = SeamPlan::from_clips(&clips).expect("plan");
+    assert!(plan.spans_trusted);
+    assert_eq!(plan.place(20 * S, 0, true, Some(1500)), Some(1210 * S));
+}
+
+#[test]
+fn an_empty_clip_takes_no_time() {
+    let clips = marked(&[
+        (450_000, 27_450_000, Some((0, 1000))),
+        (450_000, 450_000, Some((1000, 2000))),
+        (450_000, 27_450_000, Some((2000, 3000))),
+    ]);
+    let mut plan = SeamPlan::from_clips(&clips).expect("plan");
+    assert_eq!(plan.place(10 * S, 0, true, Some(1500)), None);
+    assert_eq!(plan.place(20 * S, 0, true, Some(2500)), Some(610 * S));
+}
+
+#[test]
+fn an_empty_clip_inside_a_shared_span_is_stepped_over() {
+    let span = Some((0, 1000));
+    let clips = marked(&[
+        (0, 450_000, span),
+        (450_000, 450_000, span),
+        (450_000, 900_000, span),
+    ]);
+    let mut plan = SeamPlan::from_clips(&clips).expect("plan");
+    assert_eq!(plan.place(15 * S, 0, true, Some(500)), Some(15 * S));
+}
+
+#[test]
+fn marks_that_place_nothing_give_no_plan() {
+    let none = |list: &[Marks]| SeamPlan::from_clips(&marked(list)).is_none();
+    let inverted = (900_000, 450_000, Some((0, 1000)));
+    assert!(none(&[inverted]), "inverted");
+    let empty = |span| (450_000, 450_000, span);
+    assert!(
+        none(&[empty(Some((0, 1000))), empty(Some((1000, 2000)))]),
+        "all clips empty"
+    );
+    assert!(
+        none(&[(0, 450_000, None), empty(None)]),
+        "an empty clip without spans"
+    );
+}

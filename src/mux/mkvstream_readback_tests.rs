@@ -1611,3 +1611,111 @@ fn highly_compressed_frames_are_all_kept() {
     assert_eq!(count_frames(&mut s), 40);
     assert_eq!(s.errors(), 0);
 }
+
+// A sized Cluster of `children`.
+fn sized_cluster_of(children: &[Vec<u8>]) -> Vec<u8> {
+    el(ebml::CLUSTER, &children.concat())
+}
+
+fn at_time(ticks: u64) -> Vec<u8> {
+    uint(ebml::CLUSTER_TIMESTAMP, ticks)
+}
+
+// A 5-byte AC-3 block `rel` ticks into its Cluster.
+fn block_at(rel: u8) -> Vec<u8> {
+    el(ebml::SIMPLE_BLOCK, &[0x81, 0x00, rel, 0x80, 0xAB])
+}
+
+fn group_at(rel: u8) -> Vec<u8> {
+    let block = el(ebml::BLOCK, &[0x81, 0x00, rel, 0x00, 0xAB]);
+    el(ebml::BLOCK_GROUP, &block)
+}
+
+fn ac3_clusters(clusters: &[Vec<u8>]) -> MkvStream {
+    open(mkv(
+        &[entry(1, 2, ebml::CODEC_AC3, &[])],
+        &clusters.concat(),
+    ))
+}
+
+fn pts_ms(frames: &[crate::pes::PesFrame]) -> Vec<i64> {
+    frames.iter().map(|f| f.pts / 1_000_000).collect()
+}
+
+// A Cluster whose Timestamp ID is damaged has no known time: its blocks are counted, not
+// given the time of the Cluster before.
+#[test]
+fn blocks_of_a_cluster_without_a_time_are_counted_not_restamped() {
+    let mut s = ac3_clusters(&[
+        sized_cluster_of(&[at_time(1000), block_at(0)]),
+        sized_cluster_of(&[el(0xE6, &[0x07, 0xD0]), block_at(0), block_at(10)]),
+        sized_cluster_of(&[at_time(3000), block_at(0)]),
+    ]);
+    assert_eq!(pts_ms(&drain_all(&mut s)), [1000, 3000]);
+    assert_eq!((s.errors(), s.lost_bytes()), (2, 10));
+}
+
+// RFC 9559 5.1.3.1: the Timestamp SHOULD come first, so a block ahead of it is legal.
+#[test]
+fn a_block_ahead_of_its_clusters_time_waits_for_it() {
+    let late = sized_cluster_of(&[block_at(5), at_time(2000), block_at(10)]);
+    let mut s = ac3_clusters(&[
+        sized_cluster_of(&[at_time(1000), block_at(0)]),
+        late.clone(),
+    ]);
+    assert_eq!(pts_ms(&drain_all(&mut s)), [1000, 2005, 2010]);
+    assert_eq!(s.errors(), 0);
+    // In the first Cluster there is no earlier time to mistake for its own: it counts from 0.
+    let mut s = ac3_clusters(&[late]);
+    assert_eq!(pts_ms(&drain_all(&mut s)), [5, 2010]);
+    assert_eq!(s.errors(), 0);
+}
+
+#[test]
+fn a_block_group_ahead_of_its_clusters_time_waits_for_it() {
+    let mut s = ac3_clusters(&[
+        sized_cluster_of(&[at_time(1000), group_at(0)]),
+        sized_cluster_of(&[group_at(5), at_time(2000), group_at(10)]),
+    ]);
+    assert_eq!(pts_ms(&drain_all(&mut s)), [1000, 2005, 2010]);
+    assert_eq!(s.errors(), 0);
+}
+
+#[test]
+fn a_last_cluster_without_a_time_is_counted_once() {
+    let mut s = ac3_clusters(&[
+        sized_cluster_of(&[at_time(1000), block_at(0)]),
+        sized_cluster_of(&[block_at(10)]),
+    ]);
+    assert_eq!(pts_ms(&drain_all(&mut s)), [1000]);
+    assert_eq!((s.errors(), s.lost_bytes()), (1, 5));
+    assert!(s.read().unwrap().is_none());
+    assert_eq!(s.errors(), 1);
+}
+
+// An element of unknown ID may be a block with a damaged ID: skipping it is said.
+#[test]
+fn an_element_of_unknown_id_leaves_a_trace() {
+    let block: &[u8] = &[0x81, 0, 0, 0x80, 1];
+    let read = |between: &[Vec<u8>]| {
+        let mut cluster = cluster_of(&[block]);
+        cluster.extend(between.concat());
+        cluster.extend(el(ebml::SIMPLE_BLOCK, block));
+        let mut s = open(mkv(&[entry(1, 2, ebml::CODEC_AC3, &[])], &cluster));
+        let (frames, events) = crate::testlog::capture(|| drain_all(&mut s));
+        assert_eq!((frames.len(), s.errors()), (2, 0));
+        events_with(&events, "unknown ID")
+            .iter()
+            .filter(|e| e.level == tracing::Level::WARN)
+            .count()
+    };
+    let unknown = el(0xA2, &[0; 4]);
+    assert_eq!(read(&[unknown.clone(), unknown]), 1);
+    let expected = [
+        el(ebml::VOID, &[0; 4]),
+        el(ebml::CRC_32, &[0; 4]),
+        el(ebml::PREV_SIZE, &[1]),
+        el(ebml::POSITION, &[1]),
+    ];
+    assert_eq!(read(&expected), 0);
+}

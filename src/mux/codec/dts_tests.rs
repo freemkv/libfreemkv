@@ -2727,3 +2727,17 @@ fn a_long_damaged_run_on_a_core_only_track_is_counted() {
     );
     assert_eq!(run(3, true).1, 0, "behind a gap it is the fragment left");
 }
+
+// One PES of tiny access units cannot make one call return an unbounded number of frames.
+#[test]
+fn one_packet_cannot_make_unbounded_frames() {
+    let run = |units: usize| {
+        let mut parser = DtsParser::new();
+        let data = make_exss(16, None).repeat(units);
+        let parsed = parser.parse(&make_pes(data, Some(0))).len();
+        let flushed = parser.flush().len();
+        (parsed, flushed, parser.lost_units())
+    };
+    assert_eq!(run(70_000), (65_536, 4_464, 0));
+    assert_eq!(run(200_000), (65_536, 65_536, 1));
+}

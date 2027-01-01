@@ -29,12 +29,13 @@ const MAX_BUFFERED: usize = 1024 * 1024;
 // Longest search for the header behind a free-format MPEG one (the Layer II ceiling).
 const MAX_FREE_SEARCH: usize = 1152 * 4;
 
-// Test-only counts of the bytes searched for twin candidates and walked to place locks,
-// pinning those work bounds.
+// Test-only counts of the bytes searched for twin candidates, walked to place locks and
+// searched inside doubtful lengths, pinning those work bounds.
 #[cfg(test)]
 thread_local! {
     static TWIN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LENGTH_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) struct Header {
@@ -503,6 +504,8 @@ impl AudioFrames {
             data
         };
         let key = (self.sync.fixed)(head);
+        #[cfg(test)]
+        LENGTH_BYTES.with(|c| c.set(c.get() + n.min(data.len())));
         let ours = |i: usize| {
             data.get(i..)
                 .filter(|d| d.len() >= 4 && d[0] == 0xff && (self.sync.fixed)(d) == key)
