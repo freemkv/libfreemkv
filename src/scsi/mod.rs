@@ -95,7 +95,7 @@ pub const SCSI_STATUS_GOOD: u8 = 0x00;
 pub const SCSI_STATUS_CHECK_CONDITION: u8 = 0x02;
 /// libfreemkv-synthesised sentinel: the transport never delivered a
 /// SCSI status byte (kernel timeout, USB bridge wedge, IOKit service
-/// failure). Distinct from any drive-returned value. Carriers
+/// failure). Distinct from any drive-returned value. Carried by
 /// [`Error::ScsiError`] with `sense = None`.
 pub const SCSI_STATUS_TRANSPORT_FAILURE: u8 = 0xFF;
 

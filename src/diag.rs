@@ -48,8 +48,8 @@ pub fn fps_str(f: FrameRate) -> &'static str {
     }
 }
 
-/// PAL/NTSC field-rate family inferred from the frame rate (DVD has no
-/// explicit field, so this is the colour/standard the muxer stamps).
+/// PAL/NTSC family inferred from the frame rate alone. A DVD also states its
+/// standard in the IFO, which `dump_dvd_attrs` prints.
 pub fn tv_system_str(f: FrameRate) -> &'static str {
     match f {
         FrameRate::F25 | FrameRate::F50 => "PAL",

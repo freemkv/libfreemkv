@@ -312,11 +312,13 @@ pub const E_MP4_MISSING_CODEC_PRIVATE: u16 = 9050;
 pub const E_MP4_UNKNOWN_RESOLUTION: u16 = 9055;
 /// The bounded durable flush did not complete within its deadline. The data is
 /// NOT known to be on stable storage; the kernel will still flush on close, but
-/// that is a probability, not a barrier.
+/// that is a probability, not a barrier. A later sync of the same file that
+/// returns `Ok` does not make up for it: the one given up may have taken the
+/// kernel's only report of an error.
 pub const E_SYNC_TIMEOUT: u16 = 9056;
 /// The bounded durable flush's worker thread was lost before it reported. Same
-/// durability consequence as [`E_SYNC_TIMEOUT`], different cause — a caller
-/// retrying a timeout should not retry this.
+/// durability consequence as [`E_SYNC_TIMEOUT`], different cause; a later sync
+/// proves no more here than there.
 pub const E_SYNC_WORKER_LOST: u16 = 9057;
 /// READ CAPACITY returned fewer than 4 bytes.
 pub const E_DISC_CAPACITY_MALFORMED: u16 = 9047;
@@ -802,10 +804,12 @@ pub enum Error {
     PesFrameTooLarge {
         size: usize,
     },
+    /// Reserved: nothing returns it. A stream with a wrong FMKV header is
+    /// [`Error::NoMetadata`].
     PesInvalidMagic,
-    /// PES frame track index exceeds the 1-byte on-wire field (> 255).
-    /// Carries the offending index. Distinct from [`Error::PesInvalidMagic`],
-    /// which signals corrupt input on the read side.
+    /// PES frame track index exceeds the 1-byte on-wire field (> 255). Carries the
+    /// offending index. A write-side limit: a bad frame length read back is
+    /// [`Error::PesFrameTooLarge`].
     PesTrackTooLarge {
         track: usize,
     },
