@@ -369,23 +369,20 @@ use crate::consts::SECTOR_BYTES;
 
 /// Read a big-endian u16 from `data` at `offset`, with bounds check.
 fn be_u16(data: &[u8], offset: usize) -> Result<u16> {
-    if offset + 2 > data.len() {
-        return Err(Error::IfoParse);
-    }
-    Ok(u16::from_be_bytes([data[offset], data[offset + 1]]))
+    let b = offset
+        .checked_add(2)
+        .and_then(|end| data.get(offset..end))
+        .ok_or(Error::IfoParse)?;
+    Ok(u16::from_be_bytes([b[0], b[1]]))
 }
 
 /// Read a big-endian u32 from `data` at `offset`, with bounds check.
 fn be_u32(data: &[u8], offset: usize) -> Result<u32> {
-    if offset + 4 > data.len() {
-        return Err(Error::IfoParse);
-    }
-    Ok(u32::from_be_bytes([
-        data[offset],
-        data[offset + 1],
-        data[offset + 2],
-        data[offset + 3],
-    ]))
+    let b = offset
+        .checked_add(4)
+        .and_then(|end| data.get(offset..end))
+        .ok_or(Error::IfoParse)?;
+    Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
 }
 
 /// Read a single byte with bounds check.
@@ -405,10 +402,10 @@ fn code_extension_at(data: &[u8], offset: usize) -> u8 {
 
 /// Get a sub-slice with bounds check.
 fn sub_slice(data: &[u8], offset: usize, len: usize) -> Result<&[u8]> {
-    if offset.saturating_add(len) > data.len() {
-        return Err(Error::IfoParse);
-    }
-    Ok(&data[offset..offset + len])
+    offset
+        .checked_add(len)
+        .and_then(|end| data.get(offset..end))
+        .ok_or(Error::IfoParse)
 }
 
 // ── BCD time parsing ────────────────────────────────────────────────────────
@@ -1299,7 +1296,10 @@ pub(crate) fn parse_pgcit(
     ptt_offset: usize,
     titles_info: &[(u16, u8)],
 ) -> Result<Vec<DvdTitle>> {
-    if pgcit_offset + 8 > data.len() {
+    if pgcit_offset
+        .checked_add(8)
+        .is_none_or(|end| end > data.len())
+    {
         return Err(Error::IfoParse);
     }
 
@@ -1411,7 +1411,10 @@ pub(crate) fn parse_pgcit(
 /// Parse a single PGC (Program Chain) to extract duration and cells.
 pub(crate) fn parse_pgc(data: &[u8], pgc_offset: usize, chapters: u16) -> Result<DvdTitle> {
     // PGC needs at least 0xE8 bytes for the cell playback info offset
-    if pgc_offset + 0xEA > data.len() {
+    if pgc_offset
+        .checked_add(0xEA)
+        .is_none_or(|end| end > data.len())
+    {
         return Err(Error::IfoParse);
     }
 

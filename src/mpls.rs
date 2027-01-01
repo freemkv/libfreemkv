@@ -135,7 +135,10 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
     let playlist_start = u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
     let mark_start = u32::from_be_bytes([data[12], data[13], data[14], data[15]]) as usize;
 
-    if playlist_start + 10 > data.len() {
+    if playlist_start
+        .checked_add(10)
+        .is_none_or(|end| end > data.len())
+    {
         return Err(Error::MplsParse);
     }
 
@@ -261,7 +264,11 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
     let mut marks = Vec::new();
     // The first real read is num_marks at ms[4..6], so the section needs
     // at least 6 bytes (length(4) + num_marks(2)).
-    if mark_start > 0 && mark_start + 6 <= data.len() {
+    if mark_start > 0
+        && mark_start
+            .checked_add(6)
+            .is_some_and(|end| end <= data.len())
+    {
         let ms = &data[mark_start..];
         let num_marks = u16::from_be_bytes([ms[4], ms[5]]) as usize;
         let mut mpos = 6;

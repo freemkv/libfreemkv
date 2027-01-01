@@ -68,7 +68,10 @@ pub fn parse(data: &[u8]) -> Result<ClipInfo> {
 
     // Parse ProgramInfo (per-stream language + codec), best-effort: malformed
     // program_info doesn't fail the parse, just yields an empty streams list.
-    let streams = if prog_info_start > 0 && prog_info_start + 6 < data.len() {
+    let in_range = prog_info_start
+        .checked_add(6)
+        .is_some_and(|end| end < data.len());
+    let streams = if prog_info_start > 0 && in_range {
         parse_program_info(&data[prog_info_start..])
     } else {
         Vec::new()
