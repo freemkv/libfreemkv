@@ -2149,9 +2149,7 @@ fn title_labels(
                 Some(Listed::Unbound { types, empty }) => {
                     unbound += 1;
                     if *empty {
-                        for t in 0..2 {
-                            unplaced[t] |= types[t];
-                        }
+                        unplaced = [0, 1].map(|t: usize| unplaced[t] || types[t]);
                         exact = false;
                     }
                     continue;
