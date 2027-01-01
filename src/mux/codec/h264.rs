@@ -7,6 +7,7 @@
 
 use super::coding::{CodingType, PictureInfo};
 use super::decodable::{Decodable, Need};
+use super::reorder::PicOrder;
 use super::startcode::{BitReader, find_start_code, skip_start_code};
 use super::{
     CodecParser, Frame, MAX_REASSERT_BYTES, PesPacket, pts_or_last, pts_to_ns,
@@ -63,6 +64,8 @@ pub struct H264Parser {
     decodable: Decodable,
     /// What each frame held by `reorder` needs, in decode order.
     needs: std::collections::VecDeque<Need>,
+    /// Slice-header layout of the active SPS, read only for `reorder`.
+    order_sps: Option<SpsDtsInfo>,
     /// A gap was seen and no frame has carried its flag yet.
     gap: bool,
     /// PTS (ns) of the last frame: a PES without a timestamp repeats it.
@@ -87,6 +90,7 @@ impl H264Parser {
             mvc_passthrough: false,
             decodable: Decodable::new(false),
             needs: std::collections::VecDeque::new(),
+            order_sps: None,
             gap: false,
             last_pts_ns: None,
         }
@@ -116,13 +120,14 @@ impl H264Parser {
         &mut self,
         explicit: Option<i64>,
         dts: Option<i64>,
+        order: Option<PicOrder>,
         frame: Frame,
         need: Need,
     ) -> Vec<Frame> {
         match self.reorder.as_mut() {
             Some(r) => {
                 self.needs.push_back(need);
-                let out = r.push(explicit, frame);
+                let out = r.push_ordered(explicit, order, frame);
                 self.decide(out)
             }
             None => self
@@ -277,6 +282,8 @@ impl CodecParser for H264Parser {
         let mut all_vcl_intra = true;
         let mut saw_vcl = false;
         let mut first_pic_done = false;
+        // The first slice's order count, for display reordering.
+        let mut order = None;
         // In-band redefinitions, held aside so they lead the AU in SPS, PPS order:
         // a PPS is parsed against the SPS before it, so a re-asserted PPS must
         // never precede a redefined SPS.
@@ -299,6 +306,9 @@ impl CodecParser for H264Parser {
                 // in-band on any change. In MVC passthrough these fall through to
                 // the default arm so subset SPS/PPS stay in-band (self-contained AU).
                 NAL_SPS if !mvc => {
+                    if self.reorder.is_some() {
+                        self.order_sps = parse_sps_dts_info(nal).or(self.order_sps);
+                    }
                     handle_param_set(
                         &mut self.sps,
                         &mut self.cur_sps,
@@ -355,6 +365,10 @@ impl CodecParser for H264Parser {
                             // An unparseable slice header cannot be proven intra.
                             _ => all_vcl_intra = false,
                         }
+                    }
+                    if is_slice && !saw_vcl && self.reorder.is_some() {
+                        let sps = self.order_sps.as_ref();
+                        order = sps.and_then(|s| parse_slice_order(nal, s));
                     }
                     saw_vcl |= is_slice;
                     push_length_prefixed(&mut frame_data, nal);
@@ -430,7 +444,7 @@ impl CodecParser for H264Parser {
             data: frame_data,
             duration_ns: None,
         };
-        self.finish(explicit_pts, dts, frame, need)
+        self.finish(explicit_pts, dts, order, frame, need)
     }
 
     fn flush(&mut self) -> Vec<Frame> {
@@ -632,11 +646,39 @@ pub(crate) struct SpsDtsInfo {
     pub frame_mbs_only: bool,
     /// `separate_colour_plane_flag`: when 1, slice headers carry `colour_plane_id`.
     pub separate_colour_plane: bool,
+    /// Width of `pic_order_cnt_lsb` in a slice header; `None` unless POC type 0.
+    pub poc_lsb_bits: Option<u32>,
     /// The nominal frame period, two VUI clock ticks (`2·num_units_in_tick ÷
     /// time_scale`), in 90 kHz ticks when `timing_info_present_flag` is set.
     pub frame_period_ticks: Option<i64>,
     /// Cropped picture size in luma samples; `None` when the crop leaves nothing.
     pub size: Option<(u32, u32)>,
+}
+
+// `pic_order_cnt_lsb` of a coded slice NAL (H.264 §7.3.3); `None` unless POC type 0.
+fn parse_slice_order(nal: &[u8], sps: &SpsDtsInfo) -> Option<PicOrder> {
+    let bits = sps.poc_lsb_bits?;
+    let header = *nal.first()?;
+    let hdr = unescape_ebsp(&nal[1..], 32);
+    let mut r = SpsReader::new(&hdr);
+    for _ in 0..3 {
+        r.read_ue()?; // first_mb_in_slice, slice_type, pic_parameter_set_id
+    }
+    if sps.separate_colour_plane {
+        r.read_bits(2)?; // colour_plane_id
+    }
+    r.read_bits(sps.log2_max_frame_num as u8)?; // frame_num
+    if !sps.frame_mbs_only && r.read_bit()? == 1 {
+        r.read_bit()?; // bottom_field_flag
+    }
+    if header & 0x1F == NAL_SLICE_IDR {
+        r.read_ue()?; // idr_pic_id
+    }
+    Some(PicOrder {
+        lsb: r.read_bits(bits as u8)?,
+        bits,
+        reference: header & 0x60 != 0,
+    })
 }
 
 // Profiles whose SPS carries chroma_format_idc, bit depths and scaling lists (H.264 §7.3.2.1.1).
@@ -692,9 +734,11 @@ pub(crate) fn parse_sps_dts_info(sps_nal: &[u8]) -> Option<SpsDtsInfo> {
         return None; // log2_max_frame_num_minus4 is 0..=12
     }
     let pic_order_cnt_type = r.read_ue()?;
+    let mut poc_lsb_bits = None;
     match pic_order_cnt_type {
         0 => {
-            r.read_ue()?; // log2_max_pic_order_cnt_lsb_minus4
+            // log2_max_pic_order_cnt_lsb_minus4 + 4, 4..=16
+            poc_lsb_bits = Some(r.read_ue()?.saturating_add(4)).filter(|&n| n <= 16);
         }
         1 => {
             r.read_bit()?; // delta_pic_order_always_zero_flag
@@ -756,6 +800,7 @@ pub(crate) fn parse_sps_dts_info(sps_nal: &[u8]) -> Option<SpsDtsInfo> {
         log2_max_frame_num,
         frame_mbs_only,
         separate_colour_plane,
+        poc_lsb_bits,
         frame_period_ticks: vui.frame_period_ticks,
         size: cropped_size(
             (width_mbs, frame_height_mbs),

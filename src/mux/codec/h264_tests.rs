@@ -2000,6 +2000,7 @@ fn dts_info_scaling_matrix_list_sizes_and_count() {
         log2_max_frame_num: 4,
         frame_mbs_only: true,
         separate_colour_plane: false,
+        poc_lsb_bits: None,
         frame_period_ticks: None,
         size: Some((16, 16)),
     };

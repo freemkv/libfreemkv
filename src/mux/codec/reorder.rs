@@ -26,6 +26,16 @@ const MAX_GOP_BYTES: usize = 64 * 1024 * 1024;
 // A frame lasts 8..=125 ms (120 to 8 fps); anything else is a clock jump or a lost stretch.
 const FRAME_DUR_NS: std::ops::RangeInclusive<i64> = 8_000_000..=125_000_000;
 
+/// A picture's coded order count (H.264 `pic_order_cnt_lsb`, POC type 0).
+#[derive(Clone, Copy)]
+pub(crate) struct PicOrder {
+    pub lsb: u32,
+    /// Width of `lsb` in bits (4..=16).
+    pub bits: u32,
+    /// Whether the picture is a reference (`nal_ref_idc` != 0).
+    pub reference: bool,
+}
+
 /// One buffered coded picture awaiting its GOP's completion.
 struct Pending {
     /// Explicit PES PTS (ns) for this AU, or `None` when the source omitted it.
@@ -33,6 +43,7 @@ struct Pending {
     /// Coded picture type; `P` (anchor) when the parser could not determine it,
     /// so an unknown frame is never mis-placed as a bi-predicted B.
     ctype: CodingType,
+    order: Option<PicOrder>,
     frame: Frame,
 }
 
@@ -84,7 +95,17 @@ impl SparsePtsReorder {
 
     /// Feed one parsed frame with its explicit PES PTS (or `None`). Returns any
     /// frames whose display PTS is now finalized (emitted in decode order).
-    pub(crate) fn push(&mut self, explicit: Option<i64>, mut frame: Frame) -> Vec<Frame> {
+    pub(crate) fn push(&mut self, explicit: Option<i64>, frame: Frame) -> Vec<Frame> {
+        self.push_ordered(explicit, None, frame)
+    }
+
+    /// [`push`](Self::push) for a picture whose bitstream codes its order count.
+    pub(crate) fn push_ordered(
+        &mut self,
+        explicit: Option<i64>,
+        order: Option<PicOrder>,
+        mut frame: Frame,
+    ) -> Vec<Frame> {
         let ctype = frame
             .coding
             .map(|c| c.coding_type())
@@ -105,6 +126,7 @@ impl SparsePtsReorder {
         self.cur.push(Pending {
             explicit,
             ctype,
+            order,
             frame,
         });
         out
@@ -127,7 +149,8 @@ impl SparsePtsReorder {
         }
         let pend = std::mem::take(&mut self.cur);
         self.cur_bytes = 0;
-        let dispidx = display_indices(pend.iter().map(|p| p.ctype));
+        let dispidx =
+            order_indices(&pend).unwrap_or_else(|| display_indices(pend.iter().map(|p| p.ctype)));
         let count = pend.len() as i64;
         let anchor = pend
             .iter()
@@ -227,8 +250,47 @@ impl SparsePtsReorder {
     }
 }
 
-// Display index (0-based, decode order in -> decode order out) via the classic
-// single-anchor-delay reorder.
+// Display index of each picture by its order count (H.264 §8.2.1.1). `None` when a picture
+// has none or two agree: the caller then uses the picture types.
+fn order_indices(pend: &[Pending]) -> Option<Vec<i64>> {
+    let mut prev: Option<i64> = None;
+    // I and P pictures display in decode order; when the counts say otherwise (damage, a
+    // mid-GOP reset) the picture types are the safer guide.
+    let mut anchor: Option<i64> = None;
+    let mut poc = Vec::with_capacity(pend.len());
+    for p in pend {
+        let o = p.order?;
+        let max = 1i64 << o.bits;
+        let lsb = i64::from(o.lsb);
+        let v = prev.map_or(lsb, |r| {
+            let d = (lsb - r).rem_euclid(max);
+            r + if d > max / 2 { d - max } else { d }
+        });
+        if o.reference || prev.is_none() {
+            prev = Some(v);
+        }
+        if p.ctype != CodingType::B {
+            if anchor.is_some_and(|a| v <= a) {
+                return None;
+            }
+            anchor = Some(v);
+        }
+        poc.push(v);
+    }
+    let mut order: Vec<usize> = (0..poc.len()).collect();
+    order.sort_by_key(|&i| poc[i]);
+    if order.windows(2).any(|w| poc[w[0]] == poc[w[1]]) {
+        return None;
+    }
+    let mut disp = vec![0i64; poc.len()];
+    for (slot, &i) in order.iter().enumerate() {
+        disp[i] = slot as i64;
+    }
+    Some(disp)
+}
+
+// Display index (decode order in and out) via the classic single-anchor-delay reorder: exact
+// for MPEG-2 and VC-1, whose Bs are never references. HEVC program streams use it too.
 fn display_indices(types: impl Iterator<Item = CodingType>) -> Vec<i64> {
     let types: Vec<CodingType> = types.collect();
     let mut disp = vec![0i64; types.len()];
