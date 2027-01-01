@@ -425,3 +425,18 @@ fn more_directory_sectors_than_the_reader_takes_are_refused() {
     assert!(matches!(got, Err(Error::DirImageTooLarge)), "{got:?}");
     assert!(check_footprint(&dir_node("", vec![wide()])).is_ok());
 }
+
+// The cap holds over all levels: names read but not yet planned are counted.
+#[test]
+fn names_read_but_not_yet_planned_count_against_the_cap() {
+    let dir = std::env::temp_dir().join(format!("fmkv-pending-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("a")).unwrap();
+    std::fs::write(dir.join("b"), b"x").unwrap();
+    std::fs::write(dir.join("c"), b"x").unwrap();
+    std::fs::write(dir.join("a").join("x".repeat(255)), b"x").unwrap();
+    let mut entries = MAX_ENTRIES - 3;
+    let got = walk(&dir, "/", 0, &mut entries).map(|_| ());
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(matches!(got, Err(Error::DirImageTooLarge)), "{got:?}");
+}

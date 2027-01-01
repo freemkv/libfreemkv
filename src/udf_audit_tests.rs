@@ -1194,3 +1194,64 @@ fn a_folders_size_is_its_information_length() {
     let fs = read_filesystem(&mut disc).expect("fs");
     assert_eq!(fs.root.size, 40);
 }
+
+#[test]
+fn an_image_with_a_bad_anchor_is_copied_without_the_rename() {
+    use fixture::{FaultyDisc, failed_read_call};
+    let disc = FaultyDisc::new(empty_root_disc(), &[256], failed_read_call, 5_000);
+    let reader = crate::whole_disc::raw_whole_disc_reader(disc);
+    let (got, events) =
+        crate::testlog::capture(|| crate::whole_disc::prepare_decrypted_names(reader, true, 5_000));
+    let err = got.err();
+    assert!(err.is_none(), "{err:?}");
+    assert!(
+        events.iter().any(|e| e.level == tracing::Level::WARN),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn an_unreadable_stream_entry_of_an_image_is_no_obstacle() {
+    use fixture::{FaultyDisc, failed_read_call};
+    let fs = stream_fs(vec![file("00001.m2ts", 100)]);
+    let mut src = FaultyDisc::new(GenReader::new(1), &[100], failed_read_call, 5_000);
+    fs.non_stream_ranges(&mut src).expect("ranges");
+}
+
+#[test]
+fn a_far_metadata_partition_does_not_load_the_start_of_the_disc() {
+    let mut fs = fs_of(1_000_000, 100, Vec::new());
+    fs.mount_ranges = vec![(256, 1), (32, 32)];
+    let ranges = fs
+        .metadata_sector_ranges(&mut MemDisc::new())
+        .expect("ranges");
+    let total: u64 = ranges.iter().map(|r| u64::from(r.1)).sum();
+    assert!(total <= 200, "{ranges:?}");
+    assert!(ranges.contains(&(1_000_000, 100)), "{ranges:?}");
+}
+
+#[test]
+fn a_fault_past_a_file_s_length_does_not_cost_the_file() {
+    use fixture::{FaultyDisc, bad_sector};
+    let mut r = GenReader::new(0);
+    let mut icb = efe(8);
+    put_ad(&mut icb, 0, 8192, 900);
+    r.over.insert(5, icb);
+    let mut f = file("F", 5);
+    f.size = 3000;
+    let fs = fs_of(0, 1, vec![f]);
+    let mut src = FaultyDisc::new(r, &[903], bad_sector, 0);
+    let got = fs.read_file(&mut src, "/F").expect("the data is whole");
+    assert_eq!(got.len(), 3000);
+}
+
+#[test]
+fn a_backup_anchor_mounts_an_image_whose_sector_256_fails() {
+    use fixture::{FaultyDisc, failed_read_call};
+    for at in [4_999, 4_743] {
+        let mut disc = empty_root_disc();
+        disc.put_bytes(at, &anchor(at, None, None));
+        let mut src = FaultyDisc::new(disc, &[256], failed_read_call, 5_000);
+        read_filesystem(&mut src).unwrap_or_else(|e| panic!("anchor at {at}: {e:?}"));
+    }
+}

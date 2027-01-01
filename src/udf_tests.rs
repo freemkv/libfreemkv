@@ -5075,3 +5075,36 @@ fn an_empty_answer_for_a_single_sector_is_asked_once_more() {
         .expect("second answer");
     assert_eq!(src.0, 2);
 }
+
+// Counts how often each sector is read.
+struct PerSector {
+    disc: fixture::MemDisc,
+    reads: std::collections::HashMap<u32, u32>,
+}
+
+impl SectorSource for PerSector {
+    fn read_sectors(&mut self, lba: u32, n: u16, buf: &mut [u8], r: bool) -> Result<usize> {
+        for at in lba..lba + u32::from(n) {
+            *self.reads.entry(at).or_default() += 1;
+        }
+        self.disc.read_sectors(lba, n, buf, r)
+    }
+}
+
+#[test]
+fn the_metadata_partition_is_read_once() {
+    let (disc, meta_start) = build_meta_vol(&conformant_meta_vol());
+    let mut src = PerSector {
+        disc,
+        reads: Default::default(),
+    };
+    // Only the reads matter: the volume holds no stream folder.
+    let _ = crate::disc::Disc::stream_content_ranges(&mut src);
+    let partition = meta_start..meta_start + 8192;
+    let mut seen = 0;
+    for (at, n) in src.reads.iter().filter(|(at, _)| partition.contains(*at)) {
+        seen += 1;
+        assert_eq!(*n, 1, "sector {at}");
+    }
+    assert!(seen > 0);
+}

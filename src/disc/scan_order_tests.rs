@@ -1811,3 +1811,51 @@ fn the_key_files_of_a_sound_disc_cost_no_read_capacity() {
     Disc::read_aacs_inputs_from_drive(&mut rig.drive).expect("key files");
     assert_eq!(rig.count(|c| c[0] == crate::scsi::SCSI_READ_CAPACITY), 0);
 }
+
+// Records every read, and cancels the Stop while serving sector 256.
+struct StopAtAnchor {
+    mem: MemDisc,
+    halt: crate::halt::Halt,
+    reads: Vec<(u32, u16)>,
+}
+
+impl SectorSource for StopAtAnchor {
+    fn capacity_sectors(&self) -> u32 {
+        9_999
+    }
+    fn read_sectors(&mut self, lba: u32, n: u16, buf: &mut [u8], r: bool) -> Result<usize> {
+        self.reads.push((lba, n));
+        if (lba..lba + u32::from(n)).contains(&256) {
+            self.halt.cancel();
+        }
+        self.mem.read_sectors(lba, n, buf, r)
+    }
+}
+
+#[test]
+fn a_stop_during_an_image_mount_ends_the_scan() {
+    let mut src = StopAtAnchor {
+        mem: bd_disc(None),
+        halt: crate::halt::Halt::new(),
+        reads: Vec::new(),
+    };
+    let opts = with_halt(&src.halt);
+    let got = Disc::scan_image(&mut src, 9_999, &opts);
+    assert!(matches!(got, Err(Error::Halted)), "{:?}", got.map(|_| ()));
+    let at = src
+        .reads
+        .iter()
+        .position(|&(lba, n)| (lba..lba + u32::from(n)).contains(&256))
+        .expect("the anchor is read");
+    assert_eq!(src.reads.len(), at + 1, "{:?}", src.reads);
+}
+
+#[test]
+fn a_refused_css_login_is_not_a_bus_route() {
+    let mut rig = Rig::new(dvd_disc(), |t| {
+        t.profile = 0x0010;
+        t.refuse_on = Some(is_css_agid_alloc);
+    });
+    let d = Disc::scan(&mut rig.drive, &ScanOptions::default()).expect("scan");
+    assert!(d.bus_route(&rig.drive).is_none());
+}
