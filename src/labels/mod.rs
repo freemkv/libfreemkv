@@ -1611,7 +1611,17 @@ pub(crate) fn read_jar_file(
     );
     jar_file_paths(udf, filename)
         .into_iter()
-        .find_map(|path| udf.read_file(reader, &path).ok().filter(|d| !d.is_empty()))
+        .find_map(|path| match udf.read_file(reader, &path) {
+            Ok(data) if !data.is_empty() => Some(data),
+            Ok(_) => {
+                tracing::warn!(file = ?path, "label manifest is empty");
+                None
+            }
+            Err(e) => {
+                tracing::warn!(file = ?path, error_code = e.code(), "label manifest cannot be read");
+                None
+            }
+        })
 }
 
 /// A manifest's text. One that is not UTF-8 is read as ISO-8859-1, the encoding of Java
