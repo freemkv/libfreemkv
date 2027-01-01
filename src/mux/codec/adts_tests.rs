@@ -197,18 +197,25 @@ fn channel_config_0_asc_follows_the_pce_through_truncation_upgrade_and_change() 
     let block = pce_51_block();
     // A PCE cut off by the frame end leaves the 2-byte ASC.
     let cut = config0_frame(&block[..4]);
-    adts_header(&cut, &mut config, &mut changes, 0).unwrap();
+    adts_header(&cut, &mut config, &mut changes, &mut false, 0).unwrap();
     assert_eq!(config.as_deref().map(<[u8]>::len), Some(2));
     // The first frame that carries the whole PCE upgrades it; not a change.
     let full = config0_frame(&block);
-    adts_header(&full, &mut config, &mut changes, 0).unwrap();
+    adts_header(&full, &mut config, &mut changes, &mut false, 0).unwrap();
     let asc = config.clone().unwrap();
     assert_eq!(&asc[2..], adts_pce(&block).unwrap());
     assert_eq!(changes, 0);
     // A different layout is counted and the first config is kept.
     let mut other = block;
     other[1] ^= 0x10;
-    adts_header(&config0_frame(&other), &mut config, &mut changes, 0).unwrap();
+    adts_header(
+        &config0_frame(&other),
+        &mut config,
+        &mut changes,
+        &mut false,
+        0,
+    )
+    .unwrap();
     assert_eq!(changes, 1);
     assert_eq!(config, Some(asc));
 }
@@ -1052,7 +1059,7 @@ impl Adts {
         adts_verdict(&self.bytes())
     }
     fn header(&self) -> Option<Header> {
-        adts_header(&self.bytes(), &mut None, &mut 0, 0)
+        adts_header(&self.bytes(), &mut None, &mut 0, &mut false, 0)
     }
 }
 
@@ -1155,7 +1162,7 @@ fn asc_packs_rate_index_and_all_channel_configurations() {
                 ..LC_44K_STEREO
             };
             let mut config = None;
-            adts_header(&a.bytes(), &mut config, &mut 0, 0).unwrap();
+            adts_header(&a.bytes(), &mut config, &mut 0, &mut false, 0).unwrap();
             let want = [2 << 3 | sfi >> 1, (sfi & 1) << 7 | channels << 3];
             assert_eq!(config.unwrap(), want, "sfi {sfi} channels {channels}");
         }

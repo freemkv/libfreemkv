@@ -158,6 +158,7 @@ pub struct AdtsParser {
     frames: AudioFrames,
     config: Option<Vec<u8>>,
     config_changes: u64,
+    unsupported_warned: bool,
     pid: u16,
 }
 
@@ -184,6 +185,7 @@ impl AdtsParser {
             ),
             config: None,
             config_changes: 0,
+            unsupported_warned: false,
             pid: 0,
         }
     }
@@ -206,6 +208,7 @@ fn adts_header(
     data: &[u8],
     config: &mut Option<Vec<u8>>,
     changes: &mut u64,
+    warned: &mut bool,
     pid: u16,
 ) -> Option<Header> {
     if !matches!(adts_verdict(data), AdtsVerdict::Valid) {
@@ -219,6 +222,9 @@ fn adts_header(
     // A Matroska AAC block is one raw_data_block: with CRC, multi-block frames keep per-block
     // CRC words in the payload, so refuse them.
     if blocks > 0 && skip == 9 {
+        if config.is_none() && !std::mem::replace(warned, true) {
+            tracing::warn!(target: "mux", pid, "AAC frames with a CRC and several raw data blocks are not supported; they are dropped");
+        }
         return None;
     }
     let bytes = adts_frame_len(data)?;
@@ -238,9 +244,11 @@ fn adts_header(
     let full = |pce: &Option<Vec<u8>>| [&base[..], pce.as_deref().unwrap_or(&[])].concat();
     match config {
         None => *config = Some(full(&pce)),
+        // Counted once, when the frame is whole.
         Some(first)
-            if first[..2] != base
-                || (first.len() > 2 && pce.as_ref().is_some_and(|p| first[2..] != p[..])) =>
+            if data.len() >= bytes
+                && (first[..2] != base
+                    || (first.len() > 2 && pce.as_ref().is_some_and(|p| first[2..] != p[..]))) =>
         {
             if *changes == 0 {
                 tracing::warn!(target: "mux", pid, "AAC config changed mid-stream; keeping the first");
@@ -321,16 +329,17 @@ fn adts_pce(block: &[u8]) -> Option<Vec<u8>> {
 impl CodecParser for AdtsParser {
     fn parse(&mut self, pes: &PesPacket) -> Vec<Frame> {
         let (config, changes) = (&mut self.config, &mut self.config_changes);
+        let warned = &mut self.unsupported_warned;
         let pid = pes.pid;
         let mut out = Vec::new();
         if pes.discontinuity {
             // A frame still awaiting its successor is emitted before the gap clears it.
-            out = self
-                .frames
-                .drain_before_gap(ADTS_HEADER_BYTES, |d| adts_header(d, config, changes, pid));
+            out = self.frames.drain_before_gap(ADTS_HEADER_BYTES, |d| {
+                adts_header(d, config, changes, warned, pid)
+            });
         }
         out.extend(self.frames.parse(pes, ADTS_HEADER_BYTES, |d| {
-            adts_header(d, config, changes, pid)
+            adts_header(d, config, changes, warned, pid)
         }));
         self.pid = pid;
         out
@@ -338,8 +347,16 @@ impl CodecParser for AdtsParser {
 
     fn flush(&mut self) -> Vec<Frame> {
         let (config, changes, pid) = (&mut self.config, &mut self.config_changes, self.pid);
-        self.frames
-            .flush_with(ADTS_HEADER_BYTES, |d| adts_header(d, config, changes, pid))
+        let warned = &mut self.unsupported_warned;
+        let out = self.frames.flush_with(ADTS_HEADER_BYTES, |d| {
+            adts_header(d, config, changes, warned, pid)
+        });
+        if let Some([_, b]) = self.config.as_deref()
+            && (b >> 3) & 15 == 0
+        {
+            tracing::warn!(target: "mux", pid = self.pid, "AAC channel layout (program_config_element) was not found; the track does not say its channels");
+        }
+        out
     }
     fn codec_private(&self) -> Option<Vec<u8>> {
         self.config.clone()
