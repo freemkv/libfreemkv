@@ -38,6 +38,8 @@ pub struct FlushProgress {
     durable: Arc<AtomicU64>,
     total: Arc<AtomicU64>,
     closing: Arc<AtomicBool>,
+    // A wait on this output's storage was given up: closing any of its files may hang.
+    gave_up: Arc<AtomicBool>,
 }
 
 impl FlushProgress {
@@ -49,11 +51,13 @@ impl FlushProgress {
         }
     }
 
-    // Counters for one more file of the same output: its own bytes, shared progress and close.
+    // Counters for one more file of the same output: its own bytes; shared progress, close
+    // and verdict on the storage.
     pub(crate) fn for_file(&self) -> Self {
         Self {
             progress: self.progress.clone(),
             closing: self.closing.clone(),
+            gave_up: self.gave_up.clone(),
             ..Self::default()
         }
     }
@@ -95,6 +99,15 @@ impl FlushProgress {
 
     pub(crate) fn is_closing(&self) -> bool {
         self.closing.load(Ordering::Relaxed)
+    }
+
+    // A wait on the storage was given up (a stall, a lost worker).
+    pub(crate) fn note_gave_up(&self) {
+        self.gave_up.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn gave_up(&self) -> bool {
+        self.gave_up.load(Ordering::Relaxed)
     }
 
     // The file now reaches `len` bytes.

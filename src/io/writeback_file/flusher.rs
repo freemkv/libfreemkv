@@ -178,6 +178,11 @@ impl Flusher {
             if done(&mut st) {
                 return Ok(());
             }
+            // Another file of this output waited this storage out: do not wait again.
+            if st.flush.gave_up() {
+                st.error.get_or_insert(Latched::SyncTimeout);
+                continue;
+            }
             st = self
                 .shared
                 .cv

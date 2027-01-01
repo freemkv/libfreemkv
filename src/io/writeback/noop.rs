@@ -32,6 +32,10 @@ impl WritebackPipeline {
     pub(crate) fn needs_flusher(&self) -> bool {
         true
     }
+    // No wait here that could time out.
+    pub(crate) fn degraded(&self) -> bool {
+        false
+    }
     pub(crate) fn error(&self) -> Option<std::io::Error> {
         self.wb_errno.map(std::io::Error::from_raw_os_error)
     }

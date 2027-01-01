@@ -175,6 +175,11 @@ impl WritebackPipeline {
         self.waitable && self.skip_wait()
     }
 
+    /// Whether a `WAIT_AFTER` of this pipeline timed out.
+    pub(crate) fn degraded(&self) -> bool {
+        self.degraded
+    }
+
     /// The latched writeback error, if any `WAIT_AFTER` failed.
     pub(crate) fn error(&self) -> Option<std::io::Error> {
         let late = self.late.load(Ordering::Acquire);

@@ -82,8 +82,6 @@ pub struct WritebackFile {
     hinted: bool,
     // A final flush failed: the drive may be stalled, so the reservation stays.
     sync_failed: bool,
-    /// A wait on the storage was given up: closing may hang too.
-    gave_up: bool,
     // Releases the reservation (a seam: a release can fail halfway).
     release: fn(&File) -> io::Result<()>,
 }
@@ -150,7 +148,6 @@ impl WritebackFile {
             halt: None,
             hinted: false,
             sync_failed: false,
-            gave_up: false,
             release: platform::release,
         })
     }
@@ -168,6 +165,9 @@ impl WritebackFile {
     /// Call before the first write.
     pub fn set_flush_progress(&mut self, flush: FlushProgress) {
         flush.note_total(self.flush.bytes_total());
+        if self.flush.gave_up() {
+            flush.note_gave_up();
+        }
         self.pipeline.set_flush_progress(flush.clone());
         if let Some(f) = &self.flusher {
             f.set_flush_progress(flush.clone());
@@ -228,11 +228,13 @@ impl WritebackFile {
         r
     }
 
-    // Remember a wait that was given up (a stall, a lost worker, a Stop).
-    fn note_gave_up(&mut self, r: &io::Result<()>) {
-        use crate::error::{E_HALTED, E_SYNC_TIMEOUT, E_SYNC_WORKER_LOST, error_code};
+    // Remember, for every file of the output, a wait that the storage did not answer.
+    fn note_gave_up(&self, r: &io::Result<()>) {
+        use crate::error::{E_SYNC_TIMEOUT, E_SYNC_WORKER_LOST, error_code};
         let code = r.as_ref().err().and_then(error_code);
-        self.gave_up |= matches!(code, Some(E_SYNC_TIMEOUT | E_SYNC_WORKER_LOST | E_HALTED));
+        if matches!(code, Some(E_SYNC_TIMEOUT | E_SYNC_WORKER_LOST)) {
+            self.flush.note_gave_up();
+        }
     }
 
     // After `n` bytes were accepted: progress ("writing"), and a chunk for the flusher.
@@ -421,6 +423,12 @@ impl WritebackFile {
         }
     }
 
+    // Whether closing may hang: NFS writes dirty data back in close(2), and a Stop or a
+    // stall on any file of this output says the storage may not answer.
+    fn close_may_hang(&self) -> bool {
+        self.flush.gave_up() || self.halt.as_ref().is_some_and(Halt::is_cancelled)
+    }
+
     fn check_writeback(&self) -> io::Result<()> {
         if let Some(e) = self.pipeline.error() {
             return Err(e);
@@ -486,11 +494,15 @@ impl Seek for WritebackFile {
 impl Drop for WritebackFile {
     fn drop(&mut self) {
         // Finalize the tail (idempotent), else it stays in cache; no `sync_all`, which would
-        // swallow its errors. On a Stop wait briefly: a stalled drive still degrades.
-        if self.halt.as_ref().is_some_and(Halt::is_cancelled) {
+        // swallow its errors. Wait briefly if the storage may not answer.
+        if self.close_may_hang() {
             self.pipeline.hurry();
         }
         self.pipeline.finalize();
+        // A wait of this file timed out, now or in a write: the close could hang the same way.
+        if self.pipeline.degraded() {
+            self.flush.note_gave_up();
+        }
         if let Some(e) = self.pipeline.error() {
             tracing::error!(target: "mux", error = %e, "WritebackFile dropped with a writeback error");
         }
@@ -504,8 +516,7 @@ impl Drop for WritebackFile {
             .collect();
         let ops = self.ops.clone();
         let close = move || files.into_iter().for_each(|f| ops.close(f));
-        // NFS writes dirty data back in close(2): after a Stop or a stall that can hang.
-        match self.gave_up || self.halt.as_ref().is_some_and(Halt::is_cancelled) {
+        match self.close_may_hang() {
             true => crate::io::bounded::close_aside(close),
             false => close(),
         }
