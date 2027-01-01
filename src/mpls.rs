@@ -161,6 +161,8 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
     let mut pos = 10;
     let mut truncated = false;
     let mut dropped = false;
+    // Where each listed play item is in `play_items`; `None` for a dropped one.
+    let mut kept: Vec<Option<u16>> = Vec::new();
 
     for item_idx in 0..num_play_items {
         // A truncated item ends the list; the items parsed so far are kept.
@@ -183,6 +185,7 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
                 "play item too short to read; it is dropped from the playlist"
             );
             dropped = true;
+            kept.push(None);
             pos += 2 + item_length;
             continue;
         }
@@ -229,6 +232,7 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
             }
         }
 
+        kept.push(Some(play_items.len() as u16));
         play_items.push(PlayItem {
             clip_id,
             in_time,
@@ -281,6 +285,15 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
             // entry_ES_PID(2) + duration(4). mark_type is at +1, not +0.
             let mark_type = ms[mpos + 1];
             let play_item_ref = u16::from_be_bytes([ms[mpos + 2], ms[mpos + 3]]);
+            let play_item_ref = match kept.get(usize::from(play_item_ref)) {
+                Some(&Some(i)) => i,
+                // The mark's play item was dropped, and the mark with it.
+                Some(None) => {
+                    mpos += 14;
+                    continue;
+                }
+                None => play_item_ref,
+            };
             let timestamp =
                 u32::from_be_bytes([ms[mpos + 4], ms[mpos + 5], ms[mpos + 6], ms[mpos + 7]]);
             marks.push(PlaylistMark {
