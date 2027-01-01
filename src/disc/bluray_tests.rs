@@ -4085,3 +4085,45 @@ fn a_disc_title_is_read_in_every_form_the_labels_read() {
         );
     }
 }
+
+// A name in the table of contents is a menu entry's, not the disc's.
+#[test]
+fn a_contents_entry_is_not_the_disc_title() {
+    let english = "<d><di:name>Blu-ray</di:name><di:tableOfContents>\
+                   <di:titleName>Play</di:titleName></di:tableOfContents></d>";
+    let mut disc = MemDisc::new();
+    let udf = meta_fs_bytes(
+        &mut disc,
+        &[
+            ("bdmt_eng.xml", english.as_bytes().to_vec()),
+            (
+                "bdmt_deu.xml",
+                b"<d><di:name>Der Film</di:name></d>".to_vec(),
+            ),
+        ],
+    );
+    assert_eq!(
+        Disc::read_meta_title(&mut disc, &udf).as_deref(),
+        Some("Der Film")
+    );
+}
+
+// Other metadata files may name a chapter or a scene with a plain `name`.
+#[test]
+fn a_plain_name_outside_the_title_files_is_not_the_disc_title() {
+    let mut disc = MemDisc::new();
+    let udf = meta_fs_bytes(
+        &mut disc,
+        &[
+            (
+                "bdmt_eng.xml",
+                b"<d><di:name>Blu-ray</di:name></d>".to_vec(),
+            ),
+            (
+                "tnmt_eng_00001.xml",
+                b"<d><name>Chapter 1</name></d>".to_vec(),
+            ),
+        ],
+    );
+    assert_eq!(Disc::read_meta_title(&mut disc, &udf), None);
+}

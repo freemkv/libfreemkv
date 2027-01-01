@@ -925,3 +925,9 @@ fn a_feature_list_behind_many_strings_is_read() {
         assert_eq!(labels, [("eng", 2, LabelPurpose::Commentary)]);
     }
 }
+
+// A marker starts a section only at the start of a string.
+#[test]
+fn a_marker_inside_a_longer_string_starts_no_section() {
+    assert!(parse_blob(b"XFPL_Main\0eng_MLP_\0").is_none());
+}

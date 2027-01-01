@@ -4084,3 +4084,19 @@ fn an_array_is_read_in_index_order() {
     assert!(bound(&r, "eng").contains(&(1, Some(0x1100))));
     assert!(bound(&r, "fra").contains(&(2, Some(0x1101))));
 }
+
+// An element never stored before the first one leaves the stored streams in their order.
+#[test]
+fn an_array_stored_from_index_one_keeps_its_order() {
+    let table: &[SynStream] = &[
+        (0, "English", None),
+        (0, "French", None),
+        (0, "Spanish", None),
+    ];
+    let class = title_class(&[table], &[(800, 0)], false);
+    let bind = with_store_indexes(class, &[1, 2, 3]);
+    let playlist = audio_playlist(b"00001", &ENG_FRA_SPA);
+    let (mut disc, udf) = bd_disc(&title_jar(bind, false), &[("00800.mpls", playlist)]);
+    let r = parse(&mut disc, &udf).expect("deluxe labels");
+    assert!(bound(&r, "fra").contains(&(2, Some(0x1101))));
+}

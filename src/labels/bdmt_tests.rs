@@ -54,6 +54,7 @@ fn entities_and_cdata_are_decoded() {
     let (t, d, _) = parse_bdmt_xml(xml).expect("parse");
     assert_eq!(t, "Tom & Jerry 's A");
     assert_eq!(d.as_deref(), Some("a < b & c"));
+    assert_eq!(decode_entities("&#65; &bogus; &"), "A &bogus; &");
 }
 
 #[test]
