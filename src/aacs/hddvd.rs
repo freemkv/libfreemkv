@@ -12,7 +12,8 @@ use super::crypto::{
     aes_ecb_decrypt_with_cipher, cbc_decrypt_blocks, new_cipher_for, new_decrypt_cipher,
 };
 use crate::consts::SECTOR_BYTES;
-use crate::css::PACK_START;
+use crate::consts::pes_stream_id::{PRIVATE_STREAM_1, PRIVATE_STREAM_2, SYSTEM_HEADER};
+use crate::css::{PACK_START, has_pes_header};
 
 /// One HD DVD pack: a 2048-byte sector.
 pub(crate) const PACK_LEN: usize = SECTOR_BYTES;
@@ -20,10 +21,6 @@ pub(crate) const PACK_LEN: usize = SECTOR_BYTES;
 pub(crate) const CLEAR_LEN: usize = 128;
 // `[HD]` Table 4-7: Title Key Data (Dtk) is bytes 84..=87 of the pack.
 const DTK_OFF: usize = 84;
-const SYSTEM_HEADER: u8 = 0xBB;
-const PRIVATE_STREAM_1: u8 = 0xBD;
-const PADDING: u8 = 0xBE;
-const PRIVATE_STREAM_2: u8 = 0xBF;
 // private_stream_2 sub_stream_ids: the GCI packet of an NV_PCK, and an HL_PCK.
 const GCI_SUB_STREAM_ID: u8 = 0x04;
 const HLI_SUB_STREAM_ID: u8 = 0x08;
@@ -70,11 +67,6 @@ fn first_packet(pack: &[u8]) -> Option<usize> {
     Some(14 + usize::from(pack[13] & 0x07))
 }
 
-// Does stream id `sid` carry the optional PES header (with PES_scrambling_control)?
-fn has_pes_flags(sid: u8) -> bool {
-    sid >= PRIVATE_STREAM_1 && !matches!(sid, PADDING | PRIVATE_STREAM_2)
-}
-
 /// Classify one pack. A slice shorter than a pack is judged on the bytes it holds.
 pub(crate) fn classify(pack: &[u8]) -> PackKind {
     let Some(o) = first_packet(pack) else {
@@ -86,7 +78,7 @@ pub(crate) fn classify(pack: &[u8]) -> PackKind {
     match pack[o + 3] {
         SYSTEM_HEADER => PackKind::Nav(nav_cpi(pack, o)),
         PRIVATE_STREAM_2 if pack[o + 6] == HLI_SUB_STREAM_ID => PackKind::Highlight,
-        sid if has_pes_flags(sid) && pack[o + 6] & 0xC0 == 0x80 => {
+        sid if has_pes_header(sid) && pack[o + 6] & 0xC0 == 0x80 => {
             match pack[o + 6] & SCRAMBLE_MASK {
                 0 => PackKind::Clear,
                 _ => PackKind::Scrambled,
@@ -157,7 +149,7 @@ pub(crate) fn decrypt_pack_with(pack: &mut [u8], title_key: &aes::Aes128, cpi: &
 fn clear_scrambling(pack: &mut [u8]) {
     if let Some(o) = first_packet(pack)
         && pack.len() >= o + 7
-        && has_pes_flags(pack[o + 3])
+        && has_pes_header(pack[o + 3])
         && pack[o + 6] & 0xC0 == 0x80
     {
         pack[o + 6] &= !SCRAMBLE_MASK;
@@ -169,7 +161,7 @@ fn clear_scrambling(pack: &mut [u8]) {
 #[cfg(test)]
 pub(crate) fn encrypt_pack(pack: &mut [u8], title_key: &[u8; 16], cpi: &Cpi) {
     if let Some(o) = first_packet(pack)
-        && has_pes_flags(pack[o + 3])
+        && has_pes_header(pack[o + 3])
     {
         pack[o + 6] = (pack[o + 6] & !SCRAMBLE_MASK) | 0x10;
     }

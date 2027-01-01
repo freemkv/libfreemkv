@@ -1,5 +1,6 @@
 use super::*;
 use crate::aacs::crypto::{aes_cbc_decrypt, aes_g};
+use crate::consts::pes_stream_id::PADDING_STREAM as PADDING;
 
 // A pack header with no stuffing, SCR and mux rate zero.
 fn pack_header() -> Vec<u8> {
