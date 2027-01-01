@@ -1095,6 +1095,15 @@ fn refuse_keyless(
     disc_hash: &str,
 ) -> Result<()> {
     if !forensic && reads_clear(ps, ev.container) {
+        let unread = ps.iter().find(|p| p.enc.is_empty() && p.faults > 0);
+        if unread.is_some() || run.first_failure.is_some() {
+            tracing::warn!(
+                target: "freemkv::keys",
+                lba = unread.and_then(|p| p.bad).unwrap_or(0),
+                code = run.first_failure.as_ref().map_or(0, Error::code),
+                "what could be read is in the clear, but a file did not read or a key source failed: encrypted units found later have no key"
+            );
+        }
         for p in ps.iter_mut().filter(|p| p.verdict == Verdict::Missing) {
             p.verdict = Verdict::Lazy(None);
         }
@@ -1109,6 +1118,18 @@ fn refuse_keyless(
             _ => false,
         });
     if whole && usable && run.first_failure.is_none() {
+        let missing = ps.iter().find(|p| p.verdict == Verdict::Missing);
+        let opened = ps
+            .iter()
+            .any(|p| matches!(p.verdict, Verdict::Keyed(_) | Verdict::Lazy(Some(_))));
+        if let Some(p) = missing.filter(|_| !opened) {
+            tracing::error!(
+                target: "freemkv::keys",
+                lba = p.id(),
+                code = Error::WholeDiscKeyMissing.code(),
+                "the held keys open none of the stream files that could be read: those are blanked and counted; only an unread file may still open"
+            );
+        }
         for p in ps.iter_mut().filter(|p| p.verdict == Verdict::Missing) {
             tracing::warn!(target: "freemkv::keys", lba = p.id(), "no held key opens this stream file: it will be blanked in the image");
             p.verdict = Verdict::Lazy(None);
