@@ -34,7 +34,7 @@ const MOVIE_TIMESCALE: u32 = 90_000;
 const BYTES_PER_SAMPLE: u64 = 16;
 /// Safety buffer added on top of the rounded estimate.
 const RESERVE_BUFFER: u64 = 4 << 20; // 4 MiB
-/// Floor for the reserve (covers short/unknown-duration titles).
+/// Floor for the estimate, before `RESERVE_BUFFER` is added (short/unknown-duration titles).
 const RESERVE_FLOOR: u64 = 8 << 20; // 8 MiB
 /// Rounding granularity for the reserve.
 const RESERVE_GRAIN: u64 = 4 << 20; // 4 MiB
@@ -61,7 +61,7 @@ fn faststart_fits(gap: u64) -> bool {
 }
 
 /// Estimate the faststart hole: `round_up_4MB(bytes_per_sample × est_samples)`
-/// plus a 4 MiB buffer, floored at 8 MiB. `est_samples` comes from the title
+/// floored at 8 MiB, plus a 4 MiB buffer (so at least 12 MiB). `est_samples` comes from the title
 /// duration × each included track's frame rate.
 fn estimate_reserve(title: &DiscTitle, included: &[usize]) -> u64 {
     let dur = title.duration_secs.max(1.0);
@@ -715,7 +715,7 @@ fn build_audio_trak_full(t: &Track, delay_ns: i64) -> (Vec<u8>, f64) {
     let secs = media_dur as f64 / ts as f64;
 
     // finish() drops any audio track without an entry, so this is Some for every
-    // track that reaches here; default only guards a future caller of build_trak.
+    // track that reaches here; default only guards a future caller of build_trak_at.
     let entry = t.audio_entry.clone().unwrap_or_default();
     let stbl = build_audio_stbl(entry, &t.samples, &durs);
     let minf = build_minf(audio_smhd(), stbl);

@@ -523,10 +523,9 @@ fn dts_entry_rate(max_rate: u32) -> u32 {
     }
 }
 
-/// The complete MP4 AudioSampleEntry (Dolby and DTS) for an audio frame, or `None`
-/// if the codec has no MP4 mapping here. Together with [`audio_fits`] this is the fit oracle for
-/// audio: only what returns `Some` is muxable.
-/// `stream_hz` is the title's rate for the track (0 if unknown).
+/// The MP4 AudioSampleEntry for a Dolby or DTS frame, or `None` when the codec is neither or
+/// the frame does not parse. AAC and MPEG audio use [`mpeg_sample_entry`]; [`audio_fits`] says
+/// which codecs are muxable. `stream_hz` is the title's rate for the track (0 if unknown).
 pub(super) fn dolby_sample_entry(
     codec: Codec,
     first_frame: &[u8],

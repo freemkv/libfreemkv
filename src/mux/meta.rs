@@ -21,7 +21,8 @@ fn color_space_from_hdr(hdr: HdrFormat) -> ColorSpace {
     }
 }
 
-/// Magic bytes: "FMKV" + 1 reserved byte + version (=1) + 2 reserved bytes.
+/// Magic bytes: "FMKV" + 1 reserved byte + version + 2 reserved bytes. The version is 1;
+/// `write_header` sets 2 when `frame_padding` is set (see [`SUPPORTED_VERSION`]).
 const MAGIC: [u8; 8] = [b'F', b'M', b'K', b'V', 0x00, 0x01, 0x00, 0x00];
 
 /// Highest header format version this build understands. A header tagged with
