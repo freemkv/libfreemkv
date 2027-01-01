@@ -427,7 +427,7 @@ fn annexb_param_sets(codec: Codec, record: &[u8]) -> Vec<u8> {
 }
 
 // PGS `.sup` writer: rebuilds the HDMV segment framing the parser stripped, prefixing each
-// segment with a 13-byte `PG` header (PTS/DTS).
+// segment with a 10-byte `PG` header (PTS/DTS).
 #[derive(Default)]
 struct PgsSupWriter {
     // Delay a duration-derived clear until the next frame, so an original
@@ -445,8 +445,8 @@ struct PgsSupWriter {
 // HDMV Presentation Graphics Stream, per BD-ROM Part 3 graphics-stream spec
 // (and public US 2009/0185789 A1, which documents the segment layout).
 
-/// `.sup` per-segment magic: ASCII "PG" (0x50 0x47) starting each segment's
-/// 13-byte header (magic | PTS u32 BE | DTS u32 BE) in a PGStream `.sup` file.
+/// `.sup` per-segment magic: ASCII "PG" (0x50 0x47), the start of each segment's 10-byte
+/// header (magic | PTS u32 BE | DTS u32 BE) in a PGStream `.sup` file.
 const SUP_MAGIC: [u8; 2] = [0x50, 0x47];
 /// Size in bytes of the `.sup` per-segment header (magic 2 + PTS 4 + DTS 4).
 const SUP_HEADER_LEN: usize = SUP_MAGIC.len() + 4 + 4;
@@ -910,19 +910,15 @@ pub(crate) fn chapters_ogm(chapters: &[Chapter]) -> String {
     let mut s = String::new();
     for (i, c) in chapters.iter().enumerate() {
         let n = i + 1;
-        // OGM uses HH:MM:SS.mmm (millisecond precision).
-        let total_ms = (c.time_secs.max(0.0) * 1000.0).round() as u64;
-        let ms = total_ms % 1000;
-        let total_s = total_ms / 1000;
-        let sec = total_s % 60;
-        let m = (total_s / 60) % 60;
-        let h = total_s / 3600;
         let name = if c.name.is_empty() {
             n.to_string()
         } else {
             escape_controls(&c.name, &[])
         };
-        s.push_str(&format!("CHAPTER{n:02}={h:02}:{m:02}:{sec:02}.{ms:03}\n"));
+        s.push_str(&format!(
+            "CHAPTER{n:02}={}\n",
+            super::meta_sink::vtt_time(c.time_secs)
+        ));
         s.push_str(&format!("CHAPTER{n:02}NAME={name}\n"));
     }
     s
@@ -963,19 +959,10 @@ fn sanitize(s: &str) -> String {
         .collect()
 }
 
-// Most bytes of the title, and of a language tag, in a file name. With the track number,
-// codec, DELAY tag and extension a name stays under the 255 bytes file systems allow.
+// Most bytes of the title in a file name. With the track number, language (at most
+// `Lang::CAPACITY` bytes), codec, DELAY tag and extension a name stays under the 255 bytes
+// file systems allow.
 const BASE_MAX: usize = 170;
-const LANG_MAX: usize = 35;
-
-// `s` cut to at most `max` bytes, between characters.
-fn clip(s: &str, max: usize) -> &str {
-    let mut end = s.len().min(max);
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
 
 // ── The sink ─────────────────────────────────────────────────────────────────
 
@@ -1048,7 +1035,7 @@ impl DemuxSink {
         flush: Option<&super::resolve::OutputFlush>,
     ) -> io::Result<Self> {
         let mut opts = opts.clone();
-        opts.base = clip(&opts.base, BASE_MAX).to_string();
+        opts.base = crate::labels::clip(&opts.base, BASE_MAX).to_string();
         let opts = &opts;
         std::fs::create_dir_all(dir)?;
         let mut tracks: Vec<Option<TrackOut>> = Vec::with_capacity(title.streams.len());
@@ -1157,7 +1144,7 @@ impl DemuxSink {
                 let mut parts = vec![sanitize(&opts.base), format!("t{idx:02}")];
                 // The language is disc bytes too, and got none of the
                 // treatment `opts.base` two lines up already had.
-                let lang = sanitize(clip(lang, LANG_MAX));
+                let lang = sanitize(lang);
                 if !lang.is_empty() {
                     parts.push(lang);
                 }

@@ -14,8 +14,8 @@ use std::path::Path;
 
 // ── chapters:// ──────────────────────────────────────────────────────────────
 
-/// `HH:MM:SS.mmm` for a WebVTT cue timestamp.
-fn vtt_time(secs: f64) -> String {
+/// `HH:MM:SS.mmm`: a WebVTT cue timestamp, and an OGM chapter time.
+pub(super) fn vtt_time(secs: f64) -> String {
     let total_ms = (secs.max(0.0) * 1000.0).round() as u64;
     let ms = total_ms % 1000;
     let total_s = total_ms / 1000;

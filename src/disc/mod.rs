@@ -363,12 +363,10 @@ impl Lang {
 
 impl From<&str> for Lang {
     fn from(s: &str) -> Self {
-        let mut len = s.len().min(Self::CAPACITY);
-        while !s.is_char_boundary(len) {
-            len -= 1;
-        }
+        let s = crate::labels::clip(s, Self::CAPACITY);
+        let len = s.len();
         let mut bytes = [0u8; Self::CAPACITY];
-        bytes[..len].copy_from_slice(&s.as_bytes()[..len]);
+        bytes[..len].copy_from_slice(s.as_bytes());
         Lang {
             len: len as u8,
             bytes,

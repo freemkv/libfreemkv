@@ -22,10 +22,7 @@ const MAX_BDMT_TEXT: usize = 1024;
 // Truncate to at most `MAX_BDMT_TEXT` bytes on a char boundary.
 fn cap_text(mut s: String) -> String {
     if s.len() > MAX_BDMT_TEXT {
-        let mut end = MAX_BDMT_TEXT;
-        while !s.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = super::clip(&s, MAX_BDMT_TEXT).len();
         s.truncate(end);
         s.shrink_to_fit();
     }
