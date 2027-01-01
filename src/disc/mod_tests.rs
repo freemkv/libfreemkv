@@ -6598,9 +6598,13 @@ fn stream_file_extents_caps_its_total_extents() {
         mem.put_bytes(PART_START + 5_000 + block, &s);
     }
     let scan = Disc::stream_file_extents(&mut mem, &udf, no_pause()).expect("scan");
-    assert!(!scan.unmapped.is_empty());
+    assert_eq!((scan.files.len(), scan.unmapped.len()), (4, 1));
     let kept: usize = scan.files.iter().map(Vec::len).sum();
-    assert!(kept <= 262_144, "{kept} extents kept");
+    assert_eq!(kept, 4 * 255 * 252);
+    assert!(
+        kept <= crate::udf::MAX_STREAM_EXTENTS,
+        "{kept} extents kept"
+    );
 }
 
 #[test]
