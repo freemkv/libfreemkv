@@ -226,12 +226,6 @@ impl ArtifactLock {
         window: Duration,
         hooks: &Hooks<'_>,
     ) -> Result<ArtifactLock> {
-        let Hooks {
-            stat,
-            ids,
-            lock,
-            names,
-        } = *hooks;
         let path = lock_path(final_path);
         let mut wait = LockWait::new(final_path, watch, window);
         let key = claim_key(&path);
@@ -239,87 +233,16 @@ impl ArtifactLock {
             halt.check()?;
             match Claim::take(&key) {
                 Some(claim) => break claim,
-                None => wait.slice(
-                    halt,
-                    &io::Error::from(io::ErrorKind::WouldBlock),
-                    Cause::Holder,
-                )?,
+                None => wait.slice(halt, &in_use(), Cause::Holder)?,
             }
         };
         loop {
             halt.check()?;
-            let made = absent(&path);
-            let file = match os::open_rw(&path) {
-                Ok(f) => f,
-                // Windows: a delete-pending sidecar refuses the open; the holder is leaving.
-                // Unix: a symlink or socket there is foreign, waited out like a holder.
-                Err(e) if os::open_retryable(&e, &path) => {
-                    wait.slice(halt, &e, Cause::Holder)?;
-                    continue;
-                }
-                Err(e) => return Err(Error::IoError { source: e }),
-            };
-            match os::foreign(&file, stat) {
-                Ok(None) => {}
-                Ok(Some(e)) => {
-                    drop(file);
-                    wait.slice(halt, &e, Cause::Holder)?;
-                    continue;
-                }
-                // As in `same_file`: gone or stale retries, any other fstat error fails.
-                Err(e) if os::id_retryable(&e) => {
-                    drop(file);
-                    wait.slice(halt, &e, Cause::Vanished)?;
-                    continue;
-                }
-                Err(e) => return Err(Error::IoError { source: e }),
-            }
-            if claim.held_under_another_case() {
-                drop(file);
-                wait.slice(
-                    halt,
-                    &io::Error::from(io::ErrorKind::WouldBlock),
-                    Cause::Holder,
-                )?;
-                continue;
-            }
-            // SS-8 flock(2): "Only one process may hold an exclusive lock for a given file at
-            // a given time." SS-10 LockFileEx: LOCKFILE_EXCLUSIVE_LOCK, FAIL_IMMEDIATELY.
-            let mut held = false;
-            loop {
-                match lock(&file) {
-                    Ok(true) => break,
-                    Ok(false) => {
-                        held = true;
-                        wait.slice(
-                            halt,
-                            &io::Error::from(io::ErrorKind::WouldBlock),
-                            Cause::Holder,
-                        )?;
-                    }
-                    Err(source) => {
-                        remove_unlockable(made && !held, file, &path);
-                        return Err(Error::IoError { source });
-                    }
-                }
-            }
-            // The token proof may release and retake the lock, and a peer outside it (1.8.3)
-            // may replace the sidecar meanwhile: the inode match must hold after it too.
-            let mut proof = same_file(ids, &file, &path)?;
-            if let Proof::Ours = proof {
-                proof = names(&file, &path, lock).map_err(|source| Error::IoError { source })?;
-                if let Proof::Ours = proof {
-                    proof = same_file(ids, &file, &path)?;
-                }
-            }
-            let (retry, cause) = match proof {
-                Proof::Ours => return Ok(ArtifactLock { file, path, claim }),
-                Proof::Retry(e) => (e, Cause::Proof),
-                #[cfg(unix)]
-                Proof::Fault(e) => (e, Cause::Fault),
-            };
             // A retry is a wait like any other: halt-aware, and under T10 (never a spin).
-            drop(file);
+            let (retry, cause) = match lock_sidecar(&path, &claim, hooks, &mut wait, halt)? {
+                Ok(file) => return Ok(ArtifactLock { file, path, claim }),
+                Err(retry) => retry,
+            };
             if cause == Cause::Fault && wait.persists(&retry) {
                 return Err(Error::IoError { source: retry });
             }
@@ -398,6 +321,78 @@ fn same_file(ids: &Ids<'_>, file: &File, path: &Path) -> Result<Proof> {
         (Err(e), _) | (_, Err(e)) if os::id_retryable(&e) => Proof::Retry(e),
         (Err(e), _) | (_, Err(e)) => return Err(Error::IoError { source: e }),
     })
+}
+
+// One attempt at the sidecar: the locked and proven file, or what to wait out before the next
+// attempt (the file is closed by then). While another holder has the lock it waits in here.
+fn lock_sidecar(
+    path: &Path,
+    claim: &Claim,
+    hooks: &Hooks<'_>,
+    wait: &mut LockWait,
+    halt: &Halt,
+) -> Result<std::result::Result<File, (io::Error, Cause)>> {
+    let Hooks {
+        stat,
+        ids,
+        lock,
+        names,
+    } = *hooks;
+    let failed = |source| Error::IoError { source };
+    let made = absent(path);
+    let file = match os::open_rw(path) {
+        Ok(f) => f,
+        // Windows: a delete-pending sidecar refuses the open; the holder is leaving.
+        // Unix: a symlink or socket there is foreign, waited out like a holder.
+        Err(e) if os::open_retryable(&e, path) => return Ok(Err((e, Cause::Holder))),
+        Err(e) => return Err(failed(e)),
+    };
+    match os::foreign(&file, stat) {
+        Ok(None) => {}
+        Ok(Some(e)) => return Ok(Err((e, Cause::Holder))),
+        // As in `same_file`: gone or stale retries, any other fstat error fails.
+        Err(e) if os::id_retryable(&e) => return Ok(Err((e, Cause::Vanished))),
+        Err(e) => return Err(failed(e)),
+    }
+    if claim.held_under_another_case() {
+        return Ok(Err((in_use(), Cause::Holder)));
+    }
+    // SS-8 flock(2): "Only one process may hold an exclusive lock for a given file at
+    // a given time." SS-10 LockFileEx: LOCKFILE_EXCLUSIVE_LOCK, FAIL_IMMEDIATELY.
+    let mut held = false;
+    loop {
+        match lock(&file) {
+            Ok(true) => break,
+            Ok(false) => {
+                held = true;
+                wait.slice(halt, &in_use(), Cause::Holder)?;
+            }
+            Err(e) => {
+                remove_unlockable(made && !held, file, path);
+                return Err(failed(e));
+            }
+        }
+    }
+    // The token proof may release and retake the lock, and a peer outside it (1.8.3)
+    // may replace the sidecar meanwhile: the inode match must hold after it too.
+    let mut proof = same_file(ids, &file, path)?;
+    if let Proof::Ours = proof {
+        proof = names(&file, path, lock).map_err(failed)?;
+    }
+    if let Proof::Ours = proof {
+        proof = same_file(ids, &file, path)?;
+    }
+    Ok(match proof {
+        Proof::Ours => Ok(file),
+        Proof::Retry(e) => Err((e, Cause::Proof)),
+        #[cfg(unix)]
+        Proof::Fault(e) => Err((e, Cause::Fault)),
+    })
+}
+
+// The OS answer while somebody else holds the lock.
+fn in_use() -> io::Error {
+    io::ErrorKind::WouldBlock.into()
 }
 
 // What a wait slice waits out: another holder, a sidecar gone before it was locked, or a
@@ -479,26 +474,23 @@ impl LockWait {
             self.progress.bump();
         }
         if self.timer.poll(&self.progress) == Stall::Expired {
-            match cause {
-                Cause::Holder => tracing::warn!(
-                    target: "freemkv::io",
-                    phase = "artifact_lock",
-                    last_os_error = %last,
+            let what = match cause {
+                Cause::Holder => {
                     "another process holds the artifact lock and its output has not changed"
-                ),
-                Cause::Vanished => tracing::warn!(
-                    target: "freemkv::io",
-                    phase = "artifact_lock",
-                    last_os_error = %last,
+                }
+                Cause::Vanished => {
                     "the artifact lock's sidecar kept vanishing before it could be locked"
-                ),
-                Cause::Proof | Cause::Fault => tracing::warn!(
-                    target: "freemkv::io",
-                    phase = "artifact_lock",
-                    last_os_error = %last,
+                }
+                Cause::Proof | Cause::Fault => {
                     "the artifact lock was taken but never proved to be the sidecar its path names"
-                ),
-            }
+                }
+            };
+            tracing::warn!(
+                target: "freemkv::io",
+                phase = "artifact_lock",
+                last_os_error = %last,
+                "{what}"
+            );
             return Err(Error::TimedOut {
                 op: "artifact_lock",
             });
@@ -555,16 +547,12 @@ mod os {
         options.open(p)
     }
 
-    pub(super) fn open_retryable(_e: &io::Error, _p: &Path) -> bool {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return _e.raw_os_error() == Some(libc::ELOOP) || not_regular_refusal(_e, _p);
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        false
+    pub(super) fn open_retryable(e: &io::Error, p: &Path) -> bool {
+        e.raw_os_error() == Some(libc::ELOOP) || not_regular_refusal(e, p)
     }
 
     // A socket refuses an open (Linux ENXIO, macOS EOPNOTSUPP), a directory EISDIR; so may a regular file on
     // FUSE or a network filesystem, which stays an error. Gone before the lstat: a retry.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn not_regular_refusal(e: &io::Error, p: &Path) -> bool {
         matches!(
             e.raw_os_error(),
@@ -649,7 +637,6 @@ mod os {
     // A filesystem without ftruncate (FUSE: EINVAL, EOPNOTSUPP, ENOSYS) cannot hold the
     // token; marked `Unsupported` so the proof falls back as for a full volume.
     pub(super) fn truncate_error(e: io::Error) -> io::Error {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         // ENOTSUP and EOPNOTSUPP are one value on Linux, two on macOS.
         if e.raw_os_error().is_some_and(|c| {
             [libc::EINVAL, libc::EOPNOTSUPP, libc::ENOTSUP, libc::ENOSYS].contains(&c)
@@ -715,20 +702,15 @@ mod os {
     // No room for the token (full volume, quota, size limit) or no ftruncate: the caller
     // has already matched dev/ino, as in 1.8.3. Name-derived-inode filesystems rely on that.
     fn token_unavailable(e: &io::Error) -> bool {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if matches!(
+        matches!(
             e.raw_os_error(),
             Some(libc::ENOSPC | libc::EDQUOT | libc::EFBIG)
-        ) {
-            return true;
-        }
-        e.kind() == io::ErrorKind::Unsupported && e.raw_os_error().is_none()
+        ) || (e.kind() == io::ErrorKind::Unsupported && e.raw_os_error().is_none())
     }
 
     // A stale handle to a replaced or unreachable file fails IO this way: unproven, retry.
     fn identity_uncertain(e: &io::Error) -> bool {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if matches!(
+        matches!(
             e.raw_os_error(),
             Some(
                 libc::EBADF
@@ -738,22 +720,15 @@ mod os {
                     | libc::ETIMEDOUT
                     | libc::EIO
             )
-        ) {
-            return true;
-        }
-        id_retryable(e)
+        ) || id_retryable(e)
     }
 
     // SMB/CIFS mandatory byte-range locks refuse a read while any fd holds the lock.
     fn read_conflict(e: &io::Error) -> bool {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if matches!(
+        matches!(
             e.raw_os_error(),
             Some(libc::EACCES | libc::EAGAIN | libc::EBUSY | libc::EPERM)
-        ) {
-            return true;
-        }
-        e.kind() == io::ErrorKind::PermissionDenied
+        ) || e.kind() == io::ErrorKind::PermissionDenied
     }
 
     pub(super) fn names_with(
@@ -831,11 +806,7 @@ mod os {
 
     // Gone (ENOENT), or deleted by another NFS client (ESTALE): retry.
     pub(super) fn id_retryable(e: &io::Error) -> bool {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if e.raw_os_error() == Some(libc::ESTALE) {
-            return true;
-        }
-        e.kind() == io::ErrorKind::NotFound
+        e.raw_os_error() == Some(libc::ESTALE) || e.kind() == io::ErrorKind::NotFound
     }
 }
 

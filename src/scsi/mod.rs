@@ -18,6 +18,43 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
+// The backend of this system: `open`, `names_of`, `list_drives` and `presence_probe`.
+#[cfg(target_os = "linux")]
+use self::linux as backend;
+#[cfg(target_os = "macos")]
+use self::macos as backend;
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+use self::no_backend as backend;
+#[cfg(target_os = "windows")]
+use self::windows as backend;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+mod no_backend {
+    use super::{DriveInfo, Error, Path, PresenceProbe, Result, ScsiTransport};
+
+    fn unsupported<T>() -> Result<T> {
+        Err(Error::UnsupportedPlatform {
+            target: std::env::consts::OS.to_string(),
+        })
+    }
+
+    pub(super) fn open(_: &Path, _: &crate::halt::Halt) -> Result<Box<dyn ScsiTransport>> {
+        unsupported()
+    }
+
+    pub(super) fn names_of(path: &str) -> Vec<String> {
+        vec![path.to_string()]
+    }
+
+    pub(super) fn list_drives() -> Vec<DriveInfo> {
+        Vec::new()
+    }
+
+    pub(super) fn presence_probe(_: &Path) -> Result<PresenceProbe> {
+        unsupported()
+    }
+}
+
 // The Linux recovery-thread fd hand-off. Compiled on every platform though
 // only `linux.rs` uses it, so its tests run everywhere — the same reasoning as
 // `checked_cdb_len`. Rationale and memory ordering: the module's own docs.
@@ -308,28 +345,18 @@ pub(crate) fn parse_sense(sense: &[u8], sb_len_wr: u8) -> ScsiSense {
     if n < 3 {
         return ScsiSense::NONE;
     }
-    let response_code = sense[0] & 0x7F;
-    let descriptor = response_code == 0x72 || response_code == 0x73;
-    if descriptor {
-        // Descriptor format: key/asc/ascq are at fixed offsets 1/2/3.
-        // n >= 3 is guaranteed by the early return above, so byte 2 is
-        // always in bounds; only ascq (byte 3) needs a length check.
-        let asc = sense[2];
-        let ascq = if n >= 4 { sense[3] } else { 0 };
-        ScsiSense {
-            sense_key: sense[1] & 0x0F,
-            asc,
-            ascq,
-        }
-    } else {
+    // A byte the drive did not send reads as 0.
+    let at = |i: usize| sense[..n].get(i).copied().unwrap_or(0);
+    let (sense_key, asc, ascq) = match at(0) & 0x7F {
+        // Descriptor format: key/asc/ascq at bytes 1/2/3.
+        0x72 | 0x73 => (at(1), at(2), at(3)),
         // Fixed format: key at byte 2, ASC/ASCQ at bytes 12/13.
-        let asc = if n >= 13 { sense[12] } else { 0 };
-        let ascq = if n >= 14 { sense[13] } else { 0 };
-        ScsiSense {
-            sense_key: sense[2] & 0x0F,
-            asc,
-            ascq,
-        }
+        _ => (at(2), at(12), at(13)),
+    };
+    ScsiSense {
+        sense_key: sense_key & 0x0F,
+        asc,
+        ascq,
     }
 }
 
@@ -500,30 +527,7 @@ pub(crate) fn shim_test_lock() -> std::sync::MutexGuard<'static, ()> {
 // `open` whose waits observe `halt`: the macOS shim's open waits are sliced and cancellable
 // (stop design §2.9 M2); SG_IO and SPTI opens do not wait.
 pub(crate) fn open_with(device: &Path, halt: &crate::halt::Halt) -> Result<Box<dyn ScsiTransport>> {
-    #[cfg(not(target_os = "macos"))]
-    let _ = halt;
-
-    #[cfg(target_os = "linux")]
-    {
-        Ok(Box::new(linux::SgIoTransport::open(device)?))
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        Ok(Box::new(macos::MacScsiTransport::open(device, halt)?))
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        Ok(Box::new(windows::SptiTransport::open(device)?))
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
-        Err(Error::UnsupportedPlatform {
-            target: std::env::consts::OS.to_string(),
-        })
-    }
+    backend::open(device, halt)
 }
 
 /// One optical drive on the system. Returned by [`list_drives`]. The
@@ -565,7 +569,7 @@ impl DriveInfo {
 /// enumerated drive matches. This re-runs [`list_drives`] (identity and OS-name lookups,
 /// no disc I/O and no exclusive access).
 pub fn drive_info(path: &str) -> Option<DriveInfo> {
-    drive_named(list_drives(), &names_of(path))
+    drive_named(list_drives(), &backend::names_of(path))
 }
 
 // The listed drive that has one of `names`, the first name first.
@@ -579,29 +583,6 @@ fn drive_named(drives: Vec<DriveInfo>, names: &[String]) -> Option<DriveInfo> {
     drives.into_iter().nth(at)
 }
 
-// Every name `list_drives` may have for the drive that `path` opens.
-fn names_of(path: &str) -> Vec<String> {
-    #[cfg(target_os = "linux")]
-    {
-        linux::names_of(path)
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        macos::names_of(path)
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        windows::names_of(path)
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
-        vec![path.to_string()]
-    }
-}
-
 /// Enumerate optical drives present on the system.
 ///
 /// **What it does**: per-platform sysfs / IOKit / setupapi walk for SCSI
@@ -612,25 +593,7 @@ fn names_of(path: &str) -> Vec<String> {
 /// open a `Drive` for ripping (use [`crate::Drive::open`]) — those are
 /// heavier operations invoked once a drive is selected.
 pub fn list_drives() -> Vec<DriveInfo> {
-    #[cfg(target_os = "linux")]
-    {
-        linux::list_drives()
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        macos::list_drives()
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        windows::list_drives()
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
-        Vec::new()
-    }
+    backend::list_drives()
 }
 
 /// Whether the drive at `path` holds a disc ([`DiscPresence`]).
@@ -662,31 +625,7 @@ pub struct PresenceProbe {
 /// a fault must start the disc again). If the drive fails after it reported one, the
 /// presence is `Settling` and the next probe gives the error.
 pub fn disc_presence_probe(path: &Path) -> Result<PresenceProbe> {
-    #[cfg(target_os = "linux")]
-    {
-        linux::disc_presence(path)
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        macos::disc_presence(path).map(|presence| PresenceProbe {
-            presence,
-            medium_changed: false,
-        })
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        windows::disc_presence(path)
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
-        let _ = path;
-        Err(Error::UnsupportedPlatform {
-            target: std::env::consts::OS.to_string(),
-        })
-    }
+    backend::presence_probe(path)
 }
 
 /// True if the drive at `path` holds a disc: [`disc_presence`] with `Settling`

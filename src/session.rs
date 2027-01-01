@@ -123,6 +123,24 @@ fn restore_key_sources(spec: &mut KeySpec, opts: &mut ScanOptions, took: bool) {
     }
 }
 
+// The session no longer holds the drive (or the disc) a call needs.
+fn not_held(device: &str) -> Error {
+    let path = device.to_string();
+    Error::DeviceNotReady { path }
+}
+
+// The sector source of a session: the reader put in place of the drive, else the drive.
+fn source_of<'a>(
+    reader: &'a mut Option<Box<dyn SectorSource>>,
+    drive: &'a mut Option<Drive>,
+) -> Option<&'a mut dyn SectorSource> {
+    match (reader, drive) {
+        (Some(r), _) => Some(r.as_mut()),
+        (None, Some(d)) => Some(d),
+        (None, None) => None,
+    }
+}
+
 impl DiscSession {
     /// Open a drive and bring the SCSI transport up.
     ///
@@ -217,16 +235,10 @@ impl DiscSession {
             h.check()?;
         }
 
-        let device = drive.device_path().to_string();
         Ok(DiscSession {
-            drive: Some(drive),
-            staged: false,
-            device,
             spec,
-            disc: None,
-            reader: None,
             halt,
-            progress: None,
+            ..Self::from_drive(drive)
         })
     }
 
@@ -252,9 +264,7 @@ impl DiscSession {
         // panic from public API, so return typed `DeviceNotReady`.
         let staged = self.staged;
         let drive = self.drive.as_mut().filter(|_| !staged);
-        let drive = drive.ok_or_else(|| Error::DeviceNotReady {
-            path: self.device.clone(),
-        })?;
+        let drive = drive.ok_or_else(|| not_held(&self.device))?;
         Disc::identify(drive)
     }
 
@@ -289,9 +299,7 @@ impl DiscSession {
                 self.disc = None;
                 Disc::scan(drive, &opts)
             }
-            None => Err(Error::DeviceNotReady {
-                path: self.device.clone(),
-            }),
+            None => Err(not_held(&self.device)),
         };
         let scanned = scanned.and_then(|d| match &last {
             Some(h) => h.check().map(|()| d),
@@ -314,9 +322,7 @@ impl DiscSession {
         let Some(mut drive) = self.drive.take() else {
             return match how {
                 Finish::Release => Ok(()),
-                Finish::Unlock | Finish::Eject => Err(Error::DeviceNotReady {
-                    path: self.device.clone(),
-                }),
+                Finish::Unlock | Finish::Eject => Err(not_held(&self.device)),
             };
         };
         match how {
@@ -362,19 +368,10 @@ impl DiscSession {
             None => ctx.clone(),
         };
         let Some(disc) = self.disc.as_ref() else {
-            return Err(Error::DeviceNotReady {
-                path: self.device.clone(),
-            });
+            return Err(not_held(&self.device));
         };
-        let reader: &mut dyn SectorSource = match (self.reader.as_mut(), self.drive.as_mut()) {
-            (Some(r), _) => r.as_mut(),
-            (None, Some(d)) => d,
-            (None, None) => {
-                return Err(Error::DeviceNotReady {
-                    path: self.device.clone(),
-                });
-            }
-        };
+        let reader =
+            source_of(&mut self.reader, &mut self.drive).ok_or_else(|| not_held(&self.device))?;
         let mut opts = opts;
         opts.liveness = opts.liveness.or(progress.as_ref());
         crate::keys::KeyRing::acquire_for_disc(disc, reader, scope, sources, opts, &ctx)
@@ -423,7 +420,7 @@ impl DiscSession {
     pub fn into_drive(self) -> Result<Drive> {
         match self.drive {
             Some(drive) if !self.staged => Ok(drive),
-            _ => Err(Error::DeviceNotReady { path: self.device }),
+            _ => Err(not_held(&self.device)),
         }
     }
 
@@ -441,11 +438,7 @@ impl DiscSession {
     /// Borrow the session's sector source (the staged reader, else the drive) for a
     /// read that must leave the handle in the session, so it can still [`Self::finish`].
     pub fn source_mut(&mut self) -> Option<&mut dyn SectorSource> {
-        match (self.reader.as_mut(), self.drive.as_mut()) {
-            (Some(r), _) => Some(r.as_mut()),
-            (None, Some(d)) => Some(d),
-            (None, None) => None,
-        }
+        source_of(&mut self.reader, &mut self.drive)
     }
 
     /// Consume the session, returning the sector source staged for a later mux.
@@ -495,24 +488,6 @@ impl DiscSession {
             spec: KeySpec::default(),
             disc,
             reader,
-            halt: None,
-            progress: None,
-        }
-    }
-
-    // Test-only: build a session that OWNS a (mock-backed) `Drive` so the
-    // stage/into_reader/into_drive lifecycle can be exercised (unreachable via
-    // `from_parts_for_test`, which holds no drive).
-    #[cfg(test)]
-    pub(crate) fn from_drive_for_test(drive: Drive) -> DiscSession {
-        let device = drive.device_path().to_string();
-        DiscSession {
-            drive: Some(drive),
-            staged: false,
-            device,
-            spec: KeySpec::default(),
-            disc: None,
-            reader: None,
             halt: None,
             progress: None,
         }
