@@ -1996,11 +1996,11 @@ fn resolve_forensic(
         .iter()
         .any(|&(_, _, idx)| idx == 0 || idx as usize > keys.len())
     {
-        return Err(Error::FmtsKeyMissing);
+        return Err(run.first_failure.take().unwrap_or(Error::FmtsKeyMissing));
     }
     match super::fmts::phases(sampler.source(), layout, &keys, format, Some(halt))? {
         Some(p) => Ok(Forensic::Resolved(keys, p)),
-        None => Err(Error::FmtsKeyMissing),
+        None => Err(run.first_failure.take().unwrap_or(Error::FmtsKeyMissing)),
     }
 }
 
