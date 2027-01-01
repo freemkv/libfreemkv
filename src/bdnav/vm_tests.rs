@@ -591,3 +591,30 @@ fn resume_restores_the_playlist_register() {
     let index = idx(PlaybackObj::Hdmv { id_ref: 0 }, vec![]);
     assert_eq!(resolve(&index, &mobjs, &|id| id >= 800), Some(801));
 }
+
+// A call saves the caller's title in PSR36, where the called object may read it.
+#[test]
+fn a_called_object_sees_its_callers_title() {
+    let d = build(&[
+        &[jump_title(1)],
+        &[call_object(2)],
+        &[cmp_psr_eq(36, 1), play_pl(800), play_pl(801)],
+    ]);
+    let mobjs = mobj::parse(&d).unwrap();
+    let index = idx(
+        PlaybackObj::Hdmv { id_ref: 0 },
+        vec![PlaybackObj::Hdmv { id_ref: 1 }],
+    );
+    assert_eq!(resolve(&index, &mobjs, &|_| true), Some(800));
+}
+
+#[test]
+fn a_called_object_sees_its_callers_playlist() {
+    let d = build(&[
+        &[play_pl(1), call_object(1)],
+        &[cmp_psr_eq(38, 1), play_pl(800), play_pl(801)],
+    ]);
+    let mobjs = mobj::parse(&d).unwrap();
+    let index = idx(PlaybackObj::Hdmv { id_ref: 0 }, vec![]);
+    assert_eq!(resolve(&index, &mobjs, &|id| id >= 800), Some(800));
+}

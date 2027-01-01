@@ -541,3 +541,11 @@ fn a_search_that_found_no_key_is_not_run_again() {
     forced_over(&mut reader, &[(0, 50_000), (60_000, 8)], &mut cache);
     assert_eq!(crate::css::CRACK_SCANS.with(|n| n.get()) - before, 1);
 }
+
+// A thin sample of a play-all reads none of the episodes under it.
+#[test]
+fn episodes_a_play_all_only_sampled_are_probed() {
+    let mut lists = vec![vec![(0, 4_000_000)]];
+    lists.extend((0..5).map(|i| vec![(100_000 + i * 10_000, 2048)]));
+    assert_eq!(probe_titles(&lists), (8 * 16_383 + 5 * 2048, 0));
+}

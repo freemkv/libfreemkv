@@ -2541,3 +2541,36 @@ fn a_wrong_label_is_cleared_in_every_title_over_an_unevenly_read_clip() {
         assert!(!forced_flag(&longer, LABELLED), "run {run}");
     }
 }
+
+#[test]
+fn a_label_is_counted_again_with_the_track_that_is_read_again() {
+    let mut other = track(0x1201, 3, 2184, 458);
+    other.forced = true;
+    let mut reader = SyntheticClipReader::new(vec![track(LABELLED, 0, 2184, 458), other]);
+    let mut cache = ForcedProbeCache::new();
+    let mut first = labelled_title(LABELLED, &[0x1201], 6);
+    probe_and_set_forced(&mut reader, &mut first, &mut cache, None);
+    let mut second = labelled_title(LABELLED, &[0x1201], 1);
+    probe_and_set_forced(&mut reader, &mut second, &mut cache, None);
+    assert!(!forced_flag(&second, LABELLED));
+}
+
+#[test]
+fn titles_of_too_many_clips_and_tracks_keep_their_labels() {
+    let others: Vec<u16> = (0x1201..0x1300).collect();
+    let mut reader = EndlessReader { served: 0 };
+    let mut cache = ForcedProbeCache::new();
+    let mut titles = [
+        labelled_title(LABELLED, &others, 300),
+        labelled_title(LABELLED, &others, 300),
+    ];
+    let (_, events) = crate::testlog::capture(|| {
+        for title in &mut titles {
+            probe_and_set_forced(&mut reader, title, &mut cache, None);
+        }
+    });
+    assert_eq!(reader.served, 0);
+    assert!(titles.iter().all(|t| forced_flag(t, LABELLED)));
+    let warns = events.iter().filter(|e| e.level == tracing::Level::WARN);
+    assert_eq!(warns.count(), 1, "{events:?}");
+}

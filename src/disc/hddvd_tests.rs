@@ -3654,3 +3654,29 @@ fn clear_packs_at_the_head_still_read_as_clear() {
     assert_eq!(head_only_verdict(100, false), Some(false));
     assert_eq!(head_only_verdict(10, false), Some(false));
 }
+
+#[test]
+fn blank_evos_are_tried_only_up_to_the_clip_cap() {
+    const DATA: u32 = 1_000_000;
+    let specs: Vec<_> = (0..MAX_HDDVD_CLIPS as u32 + 300)
+        .map(|i| {
+            file(
+                &format!("C{i:05}.EVO"),
+                100_000 + i,
+                DATA + i * 8,
+                2048,
+                true,
+            )
+        })
+        .collect();
+    let mut disc = MemDisc::new();
+    lay_hddvd_clips(&mut disc, specs);
+    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let mut src = FaultyDisc::new(disc, &[], bad_sector, 0);
+    assert_eq!(hddvd_content_scrambled(&mut src, &udf).unwrap(), None);
+    let mut data: Vec<u32> = src.reads.clone();
+    data.retain(|&lba| lba >= PART_START + DATA);
+    data.sort_unstable();
+    data.dedup();
+    assert!(data.len() <= MAX_HDDVD_CLIPS, "{}", data.len());
+}

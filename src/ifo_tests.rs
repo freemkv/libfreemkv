@@ -3084,3 +3084,70 @@ fn a_repeated_subpicture_entry_keeps_its_fallback_id() {
         [Some(0x20), Some(0x25), Some(0x25), Some(0x21)]
     );
 }
+
+#[test]
+fn a_whole_bup_beats_an_ifo_whose_cell_ends_before_it_starts() {
+    let cells = [0u32, 10, 20].map(|at| (0x00, bcd_secs(10), at, at + 9));
+    let good = build_vts_ifo(
+        0,
+        0,
+        &[build_pgc(bcd_secs(30), &cells, &[1], None)],
+        Some(&[1]),
+    );
+    let entry = 2 * 2048 + 12;
+    let pgc = 2 * 2048 + u32::from_be_bytes(good[entry..entry + 4].try_into().unwrap()) as usize;
+    let mut bad = good.clone();
+    // The second cell's last sector, past one program byte and one cell record.
+    let last = pgc + 0xEA + 1 + 24 + 20;
+    bad[last..last + 4].copy_from_slice(&5u32.to_be_bytes());
+
+    let parse = |files: Vec<(&str, Vec<u8>)>| {
+        let (mut disc, udf) = video_ts_disc(files);
+        parse_vts(&mut disc, &udf, 1, &[(1, 1)]).expect("vts")
+    };
+    let ts = parse(vec![("VTS_01_0.IFO", bad.clone()), ("VTS_01_0.BUP", good)]);
+    assert_eq!(ts.titles[0].cells[1].last_sector, 19);
+    assert!(!ts.titles[0].truncated);
+
+    // With no better copy the title is not a cut one: every cell is there.
+    let ts = parse(vec![("VTS_01_0.IFO", bad)]);
+    assert_eq!(ts.titles[0].cells.len(), 3);
+    assert!(!ts.titles[0].truncated);
+    assert!(ts.titles[0].reach.is_some());
+}
+
+#[test]
+fn a_whole_bup_table_beats_a_garbage_one() {
+    let (mut disc, udf) = disc_with_a_bup_table();
+    // Made-up title sets, none of them on the disc.
+    let entries: Vec<(u16, u8, u8)> = (0..90).map(|i| (1, 100 + i, 1)).collect();
+    let mut vmg = vmg_at_sector(1, &entries);
+    vmg[2048..2050].copy_from_slice(&0x4142u16.to_be_bytes());
+    let info = parse_vmg_with(&mut disc, &udf, Some(&vmg)).expect("vmg");
+    assert_eq!(info.title_sets.len(), 1);
+    assert_eq!(info.title_sets[0].titles.len(), 2);
+    assert!(info.complete);
+}
+
+// A one-title IFO of two PGCs whose part list spans both, and the same with the part table's
+// last byte damaged, so that only the first entry reads.
+fn two_part_title() -> (Vec<u8>, Vec<u8>) {
+    let two = [
+        build_pgc(bcd_secs(11), &[(0x00, bcd_secs(11), 0, 9)], &[], None),
+        build_pgc(bcd_secs(22), &[(0x00, bcd_secs(22), 50, 59)], &[], None),
+    ];
+    let mut good = build_vts_ifo(0, 0, &two, Some(&[1]));
+    let table = ptt_table(&[&[(1, 1), (2, 1)]]);
+    good[3 * 2048..3 * 2048 + table.len()].copy_from_slice(&table);
+    let mut bad = good.clone();
+    bad[3 * 2048 + 4..3 * 2048 + 8].copy_from_slice(&0x00ff_ffffu32.to_be_bytes());
+    (bad, good)
+}
+
+#[test]
+fn a_bup_with_a_readable_part_list_beats_an_ifo_without() {
+    let (bad, good) = two_part_title();
+    let (mut disc, udf) = video_ts_disc(vec![("VTS_01_0.IFO", bad), ("VTS_01_0.BUP", good)]);
+    let ts = parse_vts(&mut disc, &udf, 1, &[(2, 1)]).expect("vts");
+    assert_eq!(ts.titles[0].pgcs, 2);
+}
