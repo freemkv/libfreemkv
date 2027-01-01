@@ -30,14 +30,13 @@ pub(crate) struct DiscKeys {
 }
 
 impl DiscKeys {
-    /// One key group per VOB file set: a VTS's title VOBs (`VTS_xx_1..9`) share one, its menu
-    /// VOB (`VTS_xx_0`) and `VIDEO_TS.VOB` each have their own (CSS keys each file
-    /// separately). Title groups come first, so a span two files claim belongs to the title,
-    /// and title keys are known before the menus are keyed. Each group takes, in order:
+    /// One key group per VOB file set: a VTS's title VOBs (`VTS_xx_1..9`) share one, its menu VOB
+    /// (`VTS_xx_0`) and `VIDEO_TS.VOB` each have their own. Title groups come first, so a span two
+    /// files claim belongs to the title and title keys are known before the menus are keyed.
+    /// Each group takes, in order:
     /// 1. its obvious key (a menu's title-set key), when that key verifies on its packs;
     /// 2. its own cracked key;
-    /// 3. any other recovered key that verifies, nearest VTS first.
-    ///
+    /// 3. any other key recovered on the disc, before or after it, that verifies, nearest VTS first.
     /// Scrambled sectors none of these opens refuse the copy (`WholeDiscKeyMissing`).
     pub(crate) fn new(
         fs: &UdfFs,
@@ -56,6 +55,7 @@ impl DiscKeys {
         let mut files = BTreeMap::new();
         collect(&fs.root, &mut files);
         let mut groups: Vec<Group> = Vec::new();
+        let mut pending = Vec::new();
         let mut titles = BTreeMap::new();
         let mut total_spans = 0;
         // ICBs already owned: an alias (any name, any group) adds no second owner.
@@ -109,12 +109,35 @@ impl DiscKeys {
                 continue;
             }
             if !crack.is_empty() {
-                group.keys = key_group(&groups, &group, reader, &crack, halt)?;
+                group.keys = match key_group(&groups, &group, reader, &crack, halt) {
+                    Err(Error::WholeDiscKeyMissing) => {
+                        pending.push(groups.len());
+                        DecryptKeys::None
+                    }
+                    keys => keys?,
+                };
             }
             if kind == 0 {
                 titles.insert(set, groups.len());
             }
             groups.push(group);
+        }
+        // Every key of the disc is known now, the later groups' too.
+        for i in pending {
+            let group = &groups[i];
+            let sample = sample_scrambled(reader, &group.spans, halt)?;
+            let Some(title_key) = candidates(&groups, group, &[])
+                .into_iter()
+                .find(|k| verify_key(k, sample.chunks(2048)) == Verdict::Pass)
+            else {
+                return Err(refuse(group));
+            };
+            tracing::info!(
+                target: "freemkv::css",
+                file = %group.name,
+                "css: no key cracked; keyed with a later file's key, verified on its own sectors"
+            );
+            groups[i].keys = DecryptKeys::Css { title_key };
         }
         Ok(Self { groups })
     }
@@ -268,7 +291,8 @@ impl DiscKeys {
 const SAMPLE_BATCHES: u32 = 8;
 
 // A group's key: its obvious key if it verifies, its own crack, else another recovered key
-// that verifies (see `DiscKeys::new`).
+// that verifies (see `DiscKeys::new`). `WholeDiscKeyMissing`: none of the keys so far; `new`
+// tries the later ones.
 fn key_group(
     groups: &[Group],
     group: &Group,
@@ -336,7 +360,7 @@ fn key_group(
                     return Ok(DecryptKeys::Css { title_key: key });
                 }
             }
-            Err(refuse(group))
+            Err(Error::WholeDiscKeyMissing)
         }
     }
 }
