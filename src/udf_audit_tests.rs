@@ -1690,3 +1690,27 @@ fn a_file_left_out_of_the_ranges_is_said() {
         .count();
     assert_eq!(warns, 1, "{events:?}");
 }
+
+// A drive that is not ready, or was reset, is no damage to one folder: the mount ends.
+#[test]
+fn a_drive_that_is_not_ready_ends_the_walk() {
+    fn sense(sense_key: u8, asc: u8) -> Error {
+        Error::DiscRead {
+            sector: 0,
+            status: Some(2),
+            sense: Some(crate::scsi::ScsiSense {
+                sense_key,
+                asc,
+                ascq: 0,
+            }),
+        }
+    }
+    let mount = |fault: fn() -> Error| {
+        let mut src = FaultyDisc::new(damaged_stream_disc(3), &[PART_START + 30], fault, 0);
+        read_filesystem(&mut src)
+    };
+    assert!(mount(|| sense(2, 0x3A)).is_err());
+    assert!(mount(|| sense(6, 0x28)).is_err());
+    // A medium error costs the folder alone.
+    assert!(mount(|| sense(3, 0x11)).is_ok());
+}

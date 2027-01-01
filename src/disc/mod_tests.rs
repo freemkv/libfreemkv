@@ -7256,3 +7256,39 @@ fn a_cut_root_list_does_not_pass_ciphertext_as_clear() {
     assert!(r.blanked_units() > 0);
     assert!(got.iter().all(|&b| b == 0));
 }
+
+#[test]
+fn a_cut_root_list_over_clear_content_stays_clear() {
+    use crate::keys::{KeyScope, check_decryptable};
+    let disc = scan_cut_root(&cut_root_image(None));
+    assert!(!disc.encrypted);
+    assert!(check_decryptable(&disc, false, None, &KeyScope::WholeDisc).is_ok());
+}
+
+// Only a damaged root list costs reads of the content.
+#[test]
+fn an_undamaged_clear_disc_is_not_sampled() {
+    use crate::test_util::{BdFile, encrypted_bd_image, unit_key_ro};
+    use crate::udf::fixture::{FaultyDisc, bad_sector};
+    let uk_ro = unit_key_ro(crate::aacs::mkb::AacsVersion::V10, &[[0xEE; 16]], &[1]);
+    let files = [BdFile::new("BDMV/STREAM/00001.m2ts", 180, None)];
+    let mut img = encrypted_bd_image(&files, &uk_ro);
+    // The AACS folder under another name: the root list is whole and lists no key folder.
+    let at = img
+        .image
+        .windows(5)
+        .position(|w| w == b"\x08AACS")
+        .expect("the AACS entry");
+    img.image[at + 1] = b'Z';
+    let udf_fs = udf::read_filesystem(&mut img.source()).expect("fs");
+    assert!(udf_fs.find_dir("/AACS").is_none());
+    let mut src = FaultyDisc::new(img.source(), &[], bad_sector, 0);
+    let (_, _, encrypted) = Disc::identify_files(&mut src, &udf_fs).expect("identify");
+    assert!(!encrypted);
+    let (start, sectors) = img.files[0];
+    assert!(
+        !src.reads
+            .iter()
+            .any(|lba| (start..start + sectors).contains(lba))
+    );
+}
