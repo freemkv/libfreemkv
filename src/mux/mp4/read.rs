@@ -491,7 +491,9 @@ fn declared_bytes(stbl: &[u8], file_len: u64) -> u64 {
             let count = be32(b, 8);
             match be32(b, 4) {
                 0 => b[12..]
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .take(count as usize)
                     .map(|c| u64::from(be32(c, 0)))
                     .sum::<u64>(),
@@ -1500,7 +1502,9 @@ fn stts_samples(b: &[u8]) -> u64 {
         return 0;
     }
     b[8..]
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
+        .iter()
         .take(be32(b, 4) as usize)
         .map(|e| u64::from(be32(e, 0)))
         .fold(0, u64::saturating_add)

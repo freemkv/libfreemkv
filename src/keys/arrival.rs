@@ -141,7 +141,7 @@ impl Arrival {
         // Units of a piece already proven need no partner and are no unit's evidence: decrypted
         // together at the end.
         let mut jobs: Vec<Option<usize>> = vec![None; n_units];
-        for u in 0..n_units {
+        for (u, job) in jobs.iter_mut().enumerate() {
             let at = lba.saturating_add(u as u32 * UNIT as u32);
             let Some(span) = self.span_at(at) else {
                 continue;
@@ -163,7 +163,7 @@ impl Arrival {
             let (id, candidate, _) = self.pieces[span.3];
             let slot = match self.cache.get(id) {
                 Some(Proof::Proven(s)) => {
-                    jobs[u] = Some(s);
+                    *job = Some(s);
                     continue;
                 }
                 Some(Proof::Provisional(s, from)) => {

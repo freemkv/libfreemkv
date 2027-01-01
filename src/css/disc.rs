@@ -9,6 +9,9 @@ use crate::sector::SectorSource;
 use crate::udf::{DirEntry, MAX_WALK_RANGES, UdfFs};
 use std::collections::{BTreeMap, BTreeSet};
 
+// Looks for the title key of a file, from the extents it is given.
+type KeyScan<'a> = dyn FnMut(&[Extent]) -> Result<Option<[u8; 5]>> + 'a;
+
 pub(crate) const CRACK_BATCH_SECTORS: u16 = 64;
 
 struct Group {
@@ -203,7 +206,7 @@ impl DiscKeys {
         lba: u32,
         buf: &mut [u8],
         fallback: &mut DecryptKeys,
-        scan: &mut dyn FnMut(&[Extent]) -> Result<Option<[u8; 5]>>,
+        scan: &mut KeyScan<'_>,
     ) -> Result<()> {
         // Clear sectors belong to the same run: the CSS seam self-gates and
         // keeps its bounded retry cadence until the owner changes.

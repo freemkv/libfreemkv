@@ -262,7 +262,7 @@ fn probe_evo_streams(
                         "evo probe read failed; stepping over it, tracks may be missing"
                     );
                     // The bytes on either side are not contiguous: end the open packet.
-                    for pkt in std::mem::replace(&mut demux, PsDemuxer::new()).flush() {
+                    for pkt in std::mem::take(&mut demux).flush() {
                         collect_es(&pkt, &mut video, &mut video_pid, &mut audio);
                         note_unlisted(&pkt, &mut unlisted);
                     }

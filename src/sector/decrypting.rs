@@ -843,7 +843,10 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
         // Whether the first and the last whole unit hold data.
         let live = |b: &[u8]| {
             let units = b.chunks_exact(ul);
-            let last = units.clone().next_back().filter(|_| b.len() % ul == 0);
+            let last = units
+                .clone()
+                .next_back()
+                .filter(|_| b.len().is_multiple_of(ul));
             let data = |u: Option<&[u8]>| u.is_some_and(|u| u.iter().any(|&x| x != 0));
             (data(units.clone().next()), data(last))
         };

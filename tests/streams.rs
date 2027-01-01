@@ -324,7 +324,11 @@ fn m2ts_stream_write_read() {
         .unwrap()
         .expect("metadata header");
     let ts = &bytes[cursor.position() as usize..];
-    assert!(!ts.is_empty() && ts.len() % 192 == 0, "{} bytes", ts.len());
+    assert!(
+        !ts.is_empty() && ts.len().is_multiple_of(192),
+        "{} bytes",
+        ts.len()
+    );
     assert!(ts.chunks(192).all(|p| p[4] == 0x47));
     for i in 0..5u8 {
         assert!(

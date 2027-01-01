@@ -6818,8 +6818,8 @@ fn a_whole_frame_rate_is_not_rewritten_to_its_ntsc_partner() {
         let pictures: Vec<(i64, bool)> = (0..240u32)
             .map(|i| {
                 let at = pts;
-                pts += if i % 2 == 0 { even } else { odd };
-                (at, i % 12 == 0)
+                pts += if i.is_multiple_of(2) { even } else { odd };
+                (at, i.is_multiple_of(12))
             })
             .collect();
         let got = mpeg2_default_duration_after(declared, &pictures);

@@ -2684,9 +2684,13 @@ fn an_lpcm_depth_rise_keeps_every_sample() {
             // Stereo groups: four 16-bit words, then their low bits.
             1 => {
                 for g in pes.es.as_chunks::<10>().0 {
-                    for k in 0..4 {
+                    for k in 0..4usize {
                         let b = g[8 + k / 2];
-                        let low = if k % 2 == 0 { b & 0xF0 } else { b << 4 };
+                        let low = if k.is_multiple_of(2) {
+                            b & 0xF0
+                        } else {
+                            b << 4
+                        };
                         out.extend_from_slice(&[g[2 * k], g[2 * k + 1], low]);
                     }
                 }

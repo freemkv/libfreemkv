@@ -559,6 +559,7 @@ pub(crate) fn whole_unit_batch(remaining: u32) -> u32 {
 // Reads a batch (one retry); if it fails, re-reads it one AACS unit at a time, once each. A
 // media-bad unit zero-fills, unread, up to the first unit at/after its ECC block's end; past
 // MAX_FAILED_UNIT_READS the rest is zero-filled; an undecryptable unit loses only itself. Returns zero-filled bytes; Err = as `read_batch`.
+#[cfg(test)]
 pub(crate) fn read_batch_narrowed<S: SectorSource + ?Sized>(
     dec: &mut S,
     lba: u32,
@@ -568,7 +569,7 @@ pub(crate) fn read_batch_narrowed<S: SectorSource + ?Sized>(
     read_batch_noting(dec, lba, count, buf, &mut false)
 }
 
-// [`read_batch_narrowed`], setting `undecryptable` when the whole batch was refused by the
+// `read_batch_narrowed`, setting `undecryptable` when the whole batch was refused by the
 // decrypt rather than the drive.
 fn read_batch_noting<S: SectorSource + ?Sized>(
     dec: &mut S,
