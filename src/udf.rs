@@ -2629,14 +2629,9 @@ impl<S: SectorSource + ?Sized> BufferedSectorReader<'_, S> {
 
     /// The prefetched bytes of `count` sectors from `lba`, when one run holds them all.
     fn prefetched_span(&self, lba: u32, count: u16) -> Option<&[u8]> {
-        let idx = self.prefetched.partition_point(|r| r.start <= lba);
-        let run = self.prefetched.get(idx.checked_sub(1)?)?;
-        let at = lba - run.start;
-        if at >= run.sectors() {
-            return None;
-        }
-        let off = at as usize * SECTOR_BYTES;
-        run.data.get(off..off + usize::from(count) * SECTOR_BYTES)
+        let end = lba.saturating_add(u32::from(count));
+        let data = self.run_from(self.prefetched.len(), lba, end);
+        (data.len() == usize::from(count) * SECTOR_BYTES).then_some(data)
     }
 
     /// Whether sector `lba` is served from the permanent prefetch cache.
