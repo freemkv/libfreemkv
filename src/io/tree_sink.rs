@@ -182,10 +182,12 @@ impl TreeFile {
         writer.set_len(size).map_err(write_failed)?;
         writer.sync_all().map_err(write_failed)?;
         drop(writer);
+        // Some volumes give every file one id: an id the `.partial` shares says nothing.
+        let own = file_identity(&partial).ok();
         // The volume compares names its own way: ask it, by identity, before replacing.
         let mut done = published.lock().unwrap_or_else(|e| e.into_inner());
         let target = file_identity(&final_path).ok();
-        if target.is_some_and(|id| done.contains(&id)) {
+        if target != own && target.is_some_and(|id| done.contains(&id)) {
             return Err(Error::DirNameCollision {
                 host: final_path.to_string_lossy().into_owned(),
             });
