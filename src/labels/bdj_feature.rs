@@ -252,6 +252,8 @@ fn tier2_score(
         known.iter().map(|s| (s.id, (s.secs, s.audio))).collect();
     let mut hits: Vec<u16> = candidates.intersection(real).copied().collect();
     hits.sort_unstable();
+    let files = crate::udf::FileIndex::of(udf.find_dir("/BDMV/PLAYLIST"));
+    let mut budget = super::ReadBudget::new();
     let mut reads = 0usize;
     let mut scored: Vec<(u16, u64, usize)> = Vec::with_capacity(hits.len());
     for id in hits {
@@ -262,7 +264,7 @@ fn tier2_score(
             // The scan may have dropped it for a read failure: confirm by re-reading.
             None => {
                 reads += 1;
-                mpls_stats(reader, udf, id)?
+                mpls_stats(reader, udf, &files, &mut budget, id)?
             }
         };
         scored.push((id, secs, aud));
@@ -430,9 +432,15 @@ fn real_playlist_ids(udf: &UdfFs) -> HashSet<u16> {
 
 // (duration_secs, primary-audio-stream count) for one playlist id, or None if it
 // cannot be read/parsed.
-fn mpls_stats(reader: &mut dyn SectorSource, udf: &UdfFs, id: u16) -> Option<(u64, usize)> {
-    let path = format!("/BDMV/PLAYLIST/{id:05}.mpls");
-    let data = udf.read_file(reader, &path).ok()?;
+fn mpls_stats(
+    reader: &mut dyn SectorSource,
+    udf: &UdfFs,
+    files: &crate::udf::FileIndex<'_>,
+    budget: &mut super::ReadBudget,
+    id: u16,
+) -> Option<(u64, usize)> {
+    let entry = files.get(&format!("{id:05}.mpls"))?;
+    let data = budget.read(reader, udf, entry)?.ok()?;
     let pl = crate::mpls::parse(&data).ok()?;
     let audio = pl
         .streams
