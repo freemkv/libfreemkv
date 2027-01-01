@@ -10,8 +10,9 @@
 
 use super::codec::startcode::find_start_code;
 use crate::bytes::{be16_at, be32_at};
-use std::sync::Arc;
+use memchr::memmem::Finder;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 
 /// Pack header start code suffix.
 const PACK_HEADER_ID: u8 = 0xBA;
@@ -776,35 +777,22 @@ impl PsDemuxer {
                         _ => break, // wait for more data
                     }
                 }
-                PROGRAM_STREAM_MAP_ID => {
-                    // The map is length-prefixed (MS-8); kept once, never parsed as packets.
-                    if sc + 6 > buf.len() {
+                PROGRAM_STREAM_MAP_ID | SYSTEM_HEADER_ID => {
+                    // Both are length-prefixed (MS-8): 00 00 01 [id] [length:2] ...
+                    let Some(&[hi, lo]) = buf.get(sc + 4..sc + 6) else {
                         break;
-                    }
-                    let len = ((buf[sc + 4] as usize) << 8) | buf[sc + 5] as usize;
-                    if sc + 6 + len > buf.len() {
+                    };
+                    let total = 6 + usize::from(u16::from_be_bytes([hi, lo]));
+                    let Some(body) = buf.get(sc + 6..sc + total) else {
                         break;
-                    }
-                    if holds_pack(&buf[sc + 6..sc + 6 + len]) {
-                        self.note_hidden(code, 6 + len);
-                    }
-                    if self.psm.is_none() {
-                        self.psm = Some(buf[sc..sc + 6 + len].to_vec());
-                    }
-                    pos = sc + 6 + len;
-                }
-                SYSTEM_HEADER_ID => {
-                    // System header: 00 00 01 BB [length:2] ...
-                    if sc + 6 > buf.len() {
-                        break;
-                    }
-                    let header_len = ((buf[sc + 4] as usize) << 8) | buf[sc + 5] as usize;
-                    let total = 6 + header_len;
-                    if sc + total > buf.len() {
-                        break;
-                    }
-                    if packet_follows(&buf[sc + 6..sc + total], 0) {
+                    };
+                    let is_map = code == PROGRAM_STREAM_MAP_ID;
+                    if (is_map && holds_pack(body)) || (!is_map && packet_follows(body, 0)) {
                         self.note_hidden(code, total);
+                    }
+                    // The map is kept once, never parsed as packets.
+                    if is_map && self.psm.is_none() {
+                        self.psm = Some(buf[sc..sc + total].to_vec());
                     }
                     pos = sc + total;
                 }
@@ -960,25 +948,28 @@ const CARRY_STEP: usize = 64 * 1024;
 /// straddle a feed boundary by at most its first two bytes.
 const START_CODE_PREFIX_KEEP: usize = 2;
 
+// Each start code at or after `from`, and the byte that names it (`None`: past the end).
+fn start_codes(buf: &[u8], from: usize) -> impl Iterator<Item = (usize, Option<u8>)> {
+    let mut pos = from;
+    std::iter::from_fn(move || {
+        let sc = find_start_code(buf, pos)?;
+        pos = sc + 3;
+        Some((sc, buf.get(pos).copied()))
+    })
+}
+
 // Next PS-layer unit boundary at/after `from` — NOT the next raw `00 00 01`, which the video ES
 // payload is full of. Returns `(boundary, searched_to)`.
 fn find_ps_boundary(data: &[u8], from: usize) -> (Option<usize>, usize) {
-    let mut pos = from;
-    while let Some(sc) = find_start_code(data, pos) {
-        if sc + 3 >= data.len() {
+    for (sc, id) in start_codes(data, from) {
+        match id {
             // A start code whose ID byte has not arrived yet: undecided, so
             // the next scan must look at it again.
-            return (None, sc);
+            None => return (None, sc),
+            Some(PACK_HEADER_ID | SYSTEM_HEADER_ID | PROGRAM_END_ID) => return (Some(sc), sc),
+            Some(id) if is_pes_stream_id(id) => return (Some(sc), sc),
+            Some(_) => {}
         }
-        let id = data[sc + 3];
-        if id == PACK_HEADER_ID
-            || id == SYSTEM_HEADER_ID
-            || id == PROGRAM_END_ID
-            || is_pes_stream_id(id)
-        {
-            return (Some(sc), sc);
-        }
-        pos = sc + 3;
     }
     (None, data.len().saturating_sub(2).max(from))
 }
@@ -997,14 +988,7 @@ fn is_lost_packet(id: u8) -> bool {
 
 // Whether a packet with content starts at or after `from`.
 fn packet_follows(buf: &[u8], from: usize) -> bool {
-    let mut pos = from;
-    while let Some(sc) = find_start_code(buf, pos) {
-        if buf.get(sc + 3).is_some_and(|&id| is_lost_packet(id)) {
-            return true;
-        }
-        pos = sc + 3;
-    }
-    false
+    start_codes(buf, from).any(|(_, id)| id.is_some_and(is_lost_packet))
 }
 
 // Length of the pack header at the start of `head`: 14 bytes and stuffing ('01', H.222.0) or 12
@@ -1022,19 +1006,15 @@ fn pack_len(head: &[u8]) -> Option<usize> {
 
 // Each pack header inside `body`: its offset, and what follows it (empty when it is cut).
 fn packs(body: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
-    let mut pos = 0;
-    std::iter::from_fn(move || {
-        loop {
-            let sc = find_start_code(body, pos)?;
-            pos = sc + 3;
-            if body.get(sc + 3) != Some(&PACK_HEADER_ID) || body.len() < sc + 5 {
-                continue;
-            }
-            match pack_len(&body[sc..]) {
-                Some(0) => {}
-                Some(n) => return Some((sc, body.get(sc + n..).unwrap_or(&[]))),
-                None => return Some((sc, &[])),
-            }
+    // Nearly every packet is searched and holds none: one search, for all four bytes.
+    static PACK: LazyLock<Finder<'static>> =
+        LazyLock::new(|| Finder::new(&[0, 0, 1, PACK_HEADER_ID]));
+    PACK.find_iter(body).filter_map(move |sc| {
+        // `None`: nothing behind the code, or no pack header's marker.
+        match (body.len() > sc + 4).then(|| pack_len(&body[sc..]))? {
+            Some(0) => None,
+            Some(n) => Some((sc, body.get(sc + n..).unwrap_or(&[]))),
+            None => Some((sc, &[][..])),
         }
     })
 }
@@ -1124,17 +1104,11 @@ fn own_end(buf: &[u8], sc: usize, end: usize, mpeg1: bool, flushing: bool) -> Op
 
 // Where a padding packet that ends exactly at the end of `body` begins.
 fn padding_before(body: &[u8]) -> Option<usize> {
-    let mut pos = 0;
-    while let Some(sc) = find_start_code(body, pos) {
-        if let Some(&[id, hi, lo]) = body.get(sc + 3..sc + 6)
-            && id == crate::consts::pes_stream_id::PADDING_STREAM
-            && sc + 6 + usize::from(u16::from_be_bytes([hi, lo])) == body.len()
-        {
-            return Some(sc);
-        }
-        pos = sc + 3;
-    }
-    None
+    start_codes(body, 0).map(|(sc, _)| sc).find(|&sc| {
+        matches!(body.get(sc + 3..sc + 6), Some(&[id, hi, lo])
+            if id == crate::consts::pes_stream_id::PADDING_STREAM
+                && sc + 6 + usize::from(u16::from_be_bytes([hi, lo])) == body.len())
+    })
 }
 
 // For an extended-stream-id (0xFD) PES, walk the optional PES-header fields to
