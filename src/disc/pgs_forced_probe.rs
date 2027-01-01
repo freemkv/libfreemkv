@@ -9,6 +9,7 @@
 //! truncated read may assert.
 
 use crate::disc::{Codec, DiscTitle, Stream};
+use crate::error::Error;
 use crate::mux::codec::CodecParser;
 use crate::mux::codec::pgs::{ForcedTracker, PgsParser};
 use crate::mux::ts::TsDemuxer;
@@ -57,9 +58,9 @@ const _: () = assert!(
     "a sample window must be a whole number of AACS aligned units"
 );
 
-// One sampled run of sectors inside an extent: `offset` from the extent's
-// `start_lba`, `len` sectors long. Both are whole AACS aligned units, so
-// every read inside stays on the unit grid the decrypting source demands.
+// One sampled run inside an extent: `offset` from its `start_lba`, `len` sectors long. Both are
+// whole AACS aligned units, except that a window over the whole extent is as long as the extent.
+// Every read starts on the unit grid the decrypting source demands.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct SampleWindow {
     pub(super) offset: u32,
@@ -187,8 +188,49 @@ impl CachedEvidence {
 
 // Memoises probe results across titles, keyed PER PHYSICAL EXTENT and per PGS track —
 // `(start_lba, sector_count, pid)`, so playlists sharing clips without sharing extent LISTS
-// still de-dupe.
-pub(crate) type ForcedProbeCache = HashMap<(u32, u32, u16), CachedEvidence>;
+// still de-dupe. Derefs to those results; the extents that failed to read are kept beside them.
+#[derive(Default)]
+pub(crate) struct ForcedProbeCache {
+    evidence: HashMap<(u32, u32, u16), CachedEvidence>,
+    // Extents a read failed in, as (start, sectors).
+    failed: HashMap<(u32, u32), FailedExtent>,
+}
+
+impl ForcedProbeCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl std::ops::Deref for ForcedProbeCache {
+    type Target = HashMap<(u32, u32, u16), CachedEvidence>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.evidence
+    }
+}
+
+impl std::ops::DerefMut for ForcedProbeCache {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.evidence
+    }
+}
+
+#[derive(Default)]
+struct FailedExtent {
+    tries: u8,
+    // Runs a read failed in: (offset in the extent, sectors).
+    bad: Vec<(u32, u32)>,
+    // What the tries saw, per track.
+    seen: Vec<(u16, TrackEvidence)>,
+}
+
+// Tries of an extent whose reads fail: one more than the first, as a fault can pass.
+const MAX_EXTENT_FAILURES: u8 = 2;
+// Most failed extents remembered; past it one is read again.
+const MAX_FAILED_EXTENTS: usize = 1024;
+// Most bad runs remembered per extent.
+const MAX_BAD_RUNS: usize = 16;
 
 // Most entries the cache holds, about 40 MB: a disc needs its clips' extents times their PGS
 // tracks, a crafted one could ask for half a billion. Past it an extent is read again.
@@ -465,6 +507,28 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
             continue;
         }
         let plan = plan_windows(ext.sector_count, share(ext.sector_count));
+        // Failed too often, on tracks it looked at and in sectors this plan would read again:
+        // take what the tries saw, and stop as they did.
+        let extent = (ext.start_lba, ext.sector_count);
+        if let Some(f) = cache.failed.get(&extent)
+            && f.tries >= MAX_EXTENT_FAILURES
+            && fresh_pids
+                .iter()
+                .all(|p| f.seen.iter().any(|(s, _)| s == p))
+            && plan.iter().any(|w| {
+                f.bad.iter().any(|&(at, n)| {
+                    at < w.offset.saturating_add(w.len) && w.offset < at.saturating_add(n)
+                })
+            })
+        {
+            for (pid, ev) in f.seen.iter().filter(|(p, _)| fresh_pids.contains(p)) {
+                if let Some(slot) = evidence.get_mut(pid) {
+                    slot.merge(*ev);
+                }
+            }
+            stop = StopReason::ReadFailed;
+            break 'outer;
+        }
         // Read end to end (the only shape that can claim completeness).
         let complete_plan =
             matches!(plan.as_slice(), [w] if w.offset == 0 && w.len == ext.sector_count);
@@ -477,6 +541,8 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
         reader.set_unit_base(ext.start_lba);
         // `None` = the extent's whole plan ran. `Some(reason)` = it stopped early.
         let mut cut_short: Option<StopReason> = None;
+        // The run of the read that failed, if one did.
+        let mut failed_at: Option<(u32, u32)> = None;
         for window in &plan {
             // Demux/parse state is per-window: a window is a discontiguous run of
             // the clip, so carrying a demuxer across the gap would splice unrelated
@@ -515,7 +581,11 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
                     Ok(n) => n,
                     // Best-effort — stop reading, but the data past here was never
                     // seen, so the observation is a truncated prefix.
-                    Err(_) => {
+                    Err(e) => {
+                        // A Stop or a gone source says nothing about these sectors.
+                        if !matches!(e, Error::Halted | Error::SourceTerminated) {
+                            failed_at = Some((lba - ext.start_lba, u32::from(count)));
+                        }
                         cut_short = Some(StopReason::ReadFailed);
                         break;
                     }
@@ -546,6 +616,7 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
                             served,
                             "forced-subtitle probe stalled below one aligned unit; stopping"
                         );
+                        failed_at = Some((lba - ext.start_lba, u32::from(count)));
                         cut_short = Some(StopReason::ReadFailed);
                         break;
                     }
@@ -614,6 +685,22 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
             // evidence for a track the cache answered here.
             if reason == StopReason::Exhausted {
                 continue;
+            }
+            if let Some(run) = failed_at
+                && (cache.failed.len() < MAX_FAILED_EXTENTS || cache.failed.contains_key(&extent))
+            {
+                let failed = cache.failed.entry(extent).or_default();
+                failed.tries = failed.tries.saturating_add(1);
+                if !failed.bad.contains(&run) && failed.bad.len() < MAX_BAD_RUNS {
+                    failed.bad.push(run);
+                }
+                for (&pid, t) in trackers.iter() {
+                    let ev = tracker_evidence(t, true);
+                    match failed.seen.iter_mut().find(|(p, _)| *p == pid) {
+                        Some(known) => known.1 = ev,
+                        None => failed.seen.push((pid, ev)),
+                    }
+                }
             }
             stop = reason;
             break 'outer;
