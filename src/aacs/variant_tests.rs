@@ -410,7 +410,7 @@ fn chain_reports_mkb_incomplete_when_nonce_missing() {
 #[test]
 fn walk_processing_key_skips_shift_32_to_63_without_panic() {
     let (mut recs, dk, _, _) = synthetic_variant_setup(0x00);
-    assert!(walk_processing_key(&recs, &[dk.clone()]).is_some());
+    assert!(walk_processing_key(&recs, std::slice::from_ref(&dk)).is_some());
     // 0x23 = 32 + 3: a wrapping shift would take it for the slot's real shift, 3.
     recs.iter_mut().find(|r| r.rec_type == 0x04).unwrap().body[0] = 0x23;
     assert!(
@@ -424,7 +424,7 @@ fn walk_processing_key_rejects_a_device_key_shift_of_32_or_more() {
     // dk.u_mask_shift = 3 + 32 would wrap to the slot's shift 3 under wrapping_shl and
     // match; a keydb byte out of u32-shift range must match nothing.
     let (recs, mut dk, _, _) = synthetic_variant_setup(0x00);
-    assert!(walk_processing_key(&recs, &[dk.clone()]).is_some());
+    assert!(walk_processing_key(&recs, std::slice::from_ref(&dk)).is_some());
     dk.u_mask_shift = 3 + 32;
     assert!(walk_processing_key(&recs, &[dk]).is_none());
 }

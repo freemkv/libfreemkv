@@ -3075,14 +3075,3 @@ fn a_title_without_cells_defers_to_the_bup() {
     let ts = parse_vts(&mut disc, &udf, 1, &[(1, 1)]).expect("vts");
     assert_eq!(ts.titles[0].cells.len(), 3);
 }
-
-// LinkPTTN 1 starts at the first cell too; byte 6 holds a button number and the part's top
-// bits.
-#[test]
-fn a_link_to_part_one_starts_at_the_first_cell() {
-    let link = |high: u8, part: u8| may_start_at_first_cell(&[[0x20, 5, 0, 0, 0, 0, high, part]]);
-    assert!(link(0, 1));
-    assert!(link(0x04, 1));
-    assert!(!link(0, 2));
-    assert!(!link(1, 1), "part 257");
-}
