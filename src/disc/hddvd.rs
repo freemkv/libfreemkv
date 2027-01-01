@@ -122,8 +122,9 @@ pub(crate) fn hddvd_content_scrambled(
     let mut blank = false;
     for (rank, (name, _)) in evos.into_iter().enumerate() {
         let sampled = rank < SCRAMBLE_SAMPLE_EVOS;
-        // Past the largest, EVOs are tried by their head, and only while all held blanks.
-        if !sampled && (read_any || !blank) {
+        // Past the largest, EVOs are tried by their head, only while all held blanks, and no more
+        // of them than a scan resolves.
+        if !sampled && (read_any || !blank || rank >= MAX_HDDVD_CLIPS) {
             break;
         }
         let exts = match udf_fs.file_extents(reader, &format!("/HVDVD_TS/{name}")) {
