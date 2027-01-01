@@ -35,8 +35,6 @@ const INTERLEAVE_CAP27: u64 = 10 * HZ27;
 const INTERLEAVE_CAP_BYTES: usize = 256 * 1024 * 1024;
 /// Held AUs that prove a jump real.
 const FAR_RUN: usize = 64;
-/// Held bytes that end the wait.
-const FAR_BYTES: usize = 16 * 1024 * 1024;
 /// ES bytes assumed per pack when sizing the rate (2048 less pack and PES headers).
 const EST_PAYLOAD: u64 = 1_990;
 /// 27 MHz ticks per byte at one `program_mux_rate` unit (50 B/s).
@@ -144,10 +142,9 @@ struct Stream {
     lagging_counted: bool,
     /// The partly sent head AU, as its buffer holds it.
     open: Option<Open>,
-    /// AUs whose timestamp is far past every stream, held until the next ones tell why.
+    /// AUs whose timestamp is far past every stream, held until one in reach follows or the
+    /// wait ends.
     far: Vec<Au>,
-    /// The furthest decoding time of any stream when the first of `far` came.
-    near27: u64,
 }
 
 struct Open {
@@ -192,6 +189,10 @@ pub(crate) struct PstdCounters {
     pub forced_eof: u64,
     /// Quiet timestamp gaps closed by shifting later timestamps back, not padding.
     pub rebased_gaps: u64,
+    /// AUs whose far timestamp a later one of their stream disproved; re-timed.
+    pub far_aus: u64,
+    /// The same for subtitles and for a track's first units, which have no known place: left out.
+    pub far_dropped: u64,
 }
 
 /// The pack writer.
@@ -212,10 +213,9 @@ pub(crate) struct Mux<W: Write> {
     t: Option<u64>,
     last_scr: Option<u64>,
     next_id: u64,
+    /// Bytes queued or held, each AU at its `queue_cost`.
     queued_bytes: usize,
     counters: PstdCounters,
-    /// AUs whose far timestamp the next one of their stream disproved; re-timed.
-    far_aus: u64,
     /// Total 27 MHz shift removed from timestamps by re-basing; applied to later AUs.
     shift27: u64,
     pushed_bytes: u64,
@@ -258,7 +258,6 @@ impl<W: Write> Mux<W> {
                     lagging_counted: false,
                     open: None,
                     far: Vec::new(),
-                    near27: 0,
                 })
                 .collect(),
             held: buffers.iter().map(|_| Held::default()).collect(),
@@ -272,7 +271,6 @@ impl<W: Write> Mux<W> {
             next_id: 0,
             queued_bytes: 0,
             counters: PstdCounters::default(),
-            far_aus: 0,
             shift27: 0,
             pushed_bytes: 0,
             forcing: false,
@@ -283,10 +281,6 @@ impl<W: Write> Mux<W> {
 
     pub(crate) fn counters(&self) -> PstdCounters {
         self.counters
-    }
-
-    pub(crate) fn far_aus(&self) -> u64 {
-        self.far_aus
     }
 
     #[cfg(test)]
@@ -300,86 +294,69 @@ impl<W: Write> Mux<W> {
         au.pts = au.pts.saturating_sub(sh90);
         au.dts = au.dts.map(|d| d.saturating_sub(sh90));
         self.pushed_bytes += au.data.len() as u64;
-        let dec = dec27(&au);
-        let started = self.streams.iter().any(|s| s.last_pts.is_some());
-        let lead = self.streams.iter().map(|s| s.last_dec27).max().unwrap_or(0);
-        let s = &mut self.streams[si];
-        // One damaged audio or subtitle timestamp must not move the clock. Video needs no
-        // hold: the timeline's own step check covers it.
-        if s.spec.stream_id == pack::VIDEO_ID || !started {
-            self.enqueue(si, au);
-        } else if s.far.is_empty() {
-            if dec > lead.saturating_add(INTERLEAVE_CAP27) {
-                s.near27 = lead;
-                s.far.push(au);
-                return;
-            }
+        // Video is not held: the timeline's own step check covers it.
+        if self.streams[si].spec.stream_id == pack::VIDEO_ID {
             self.enqueue(si, au);
         } else {
-            let near = s.near27;
-            let first = s.far.first().map_or(dec, dec27);
-            if dec.saturating_sub(near) < first.saturating_sub(near) / 2 {
-                // The clock came back: the held timestamps were damage. A steady track's
-                // units go evenly between the good ones around them.
-                let from = (s.last_pts.filter(|_| !s.spec.sparse)).map(|_| s.last_dec27.min(dec));
-                let held = std::mem::take(&mut s.far);
-                let n = held.len() as u64;
-                self.far_aus += n;
-                for (i, mut h) in (1u64..).zip(held) {
-                    let at = match from {
-                        Some(f) => f + (dec - f) / (n + 1) * i,
-                        None => near
-                            .saturating_add(dec27(&h).saturating_sub(first))
-                            .min(dec),
-                    };
-                    h.pts = at / 300;
-                    h.dts = None;
-                    self.enqueue(si, h);
-                }
-                self.enqueue(si, au);
-            } else {
-                s.far.push(au);
-                let bytes: usize = s.far.iter().map(|a| a.data.len()).sum();
-                if dec.saturating_sub(first) < LOOKAHEAD27
-                    && s.far.len() < FAR_RUN
-                    && bytes <= FAR_BYTES
-                {
-                    return;
-                }
-                self.release(si);
-            }
+            self.queued_bytes += queue_cost(&au);
+            self.streams[si].far.push(au);
         }
-        self.release_far(false);
+        self.settle_far(false);
     }
 
-    // Queue a held stream's AUs with the times they came with.
-    fn release(&mut self, si: usize) {
-        for au in std::mem::take(&mut self.streams[si].far) {
-            self.enqueue(si, au);
-        }
-    }
-
-    // Release each held stream another one has caught up with, or every one with `all`.
-    fn release_far(&mut self, all: bool) {
-        loop {
-            let mut released = false;
-            for si in 0..self.streams.len() {
-                let Some(first) = self.streams[si].far.first().map(dec27) else {
+    // Queue each held AU at most INTERLEAVE_CAP27 past the furthest stream. A track's real times
+    // only rise, so one still further ahead of such an AU is damaged. `all`, FAR_RUN or the byte
+    // cap ends the wait: the last held time of the stream then counts as reached.
+    fn settle_far(&mut self, all: bool) {
+        let mut si = 0;
+        while si < self.streams.len() {
+            let Some(last) = self.streams[si].far.last().map(dec27) else {
+                si += 1;
+                continue;
+            };
+            let ended = all
+                || self.streams[si].far.len() >= FAR_RUN
+                || self.queued_bytes > INTERLEAVE_CAP_BYTES;
+            let lead = self.streams.iter().map(|s| s.last_dec27).max().unwrap_or(0);
+            let reached = if ended { lead.max(last) } else { lead };
+            let limit = reached.saturating_add(INTERLEAVE_CAP27);
+            let far = &mut self.streams[si].far;
+            let Some(at) = far.iter().rposition(|a| dec27(a) <= limit) else {
+                si += 1;
+                continue;
+            };
+            let settled: Vec<Au> = far.drain(..=at).collect();
+            let mut damaged = Vec::new();
+            for au in settled {
+                self.queued_bytes -= queue_cost(&au);
+                let dec = dec27(&au);
+                if dec > limit {
+                    damaged.push(au);
                     continue;
-                };
-                let others = (self.streams.iter().enumerate())
-                    .filter(|(i, _)| *i != si)
-                    .map(|(_, s)| s.last_dec27)
-                    .max()
-                    .unwrap_or(0);
-                if all || first <= others.saturating_add(INTERLEAVE_CAP27) {
-                    self.release(si);
-                    released = true;
                 }
+                self.place_damaged(si, std::mem::take(&mut damaged), dec);
+                self.enqueue(si, au);
             }
-            if !released {
-                return;
-            }
+            // The furthest stream may have moved: look at every stream again.
+            si = 0;
+        }
+    }
+
+    // AUs with damaged times ahead of a good one at `dec`. A steady track's go evenly between the
+    // good ones around them. A subtitle, or a unit with none before it, has no known place.
+    fn place_damaged(&mut self, si: usize, damaged: Vec<Au>, dec: u64) {
+        let n = damaged.len() as u64;
+        let s = &self.streams[si];
+        if s.spec.sparse || s.last_pts.is_none() {
+            self.counters.far_dropped += n;
+            return;
+        }
+        let from = s.last_dec27.min(dec);
+        self.counters.far_aus += n;
+        for (i, mut au) in (1u64..).zip(damaged) {
+            au.pts = (from + (dec - from) / (n + 1) * i) / 300;
+            au.dts = None;
+            self.enqueue(si, au);
         }
     }
 
@@ -797,7 +774,7 @@ impl<W: Write> Mux<W> {
     /// Write every pack the lookahead allows; at `eof`, everything.
     pub(crate) fn pump(&mut self, eof: bool) -> io::Result<()> {
         if eof {
-            self.release_far(true);
+            self.settle_far(true);
         }
         loop {
             let pending = self.streams.iter().any(|s| !s.queue.is_empty());
@@ -906,7 +883,6 @@ impl<W: Write> Mux<W> {
         for s in &mut self.streams {
             s.last_dec27 = s.last_dec27.saturating_sub(d27);
             s.last_pts = s.last_pts.map(|p| p.saturating_sub(d90));
-            s.near27 = s.near27.saturating_sub(d27);
             for au in &mut s.far {
                 au.pts = au.pts.saturating_sub(d90);
                 au.dts = au.dts.map(|d| d.saturating_sub(d90));

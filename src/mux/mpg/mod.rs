@@ -57,8 +57,6 @@ pub(crate) struct MpgCounters {
     pub pstd: PstdCounters,
     /// A track first seen after the origin window with a lower timestamp: saturated to 0.
     pub origin_saturated: u64,
-    /// AUs whose far timestamp the next one of their stream disproved; re-timed.
-    pub far_aus: u64,
 }
 
 // One output stream's static facts.
@@ -342,7 +340,6 @@ impl<W: Write + Send> MpgSink<W> {
             dts: self.deriver.counters(),
             pstd: self.mux.as_ref().map(Mux::counters).unwrap_or_default(),
             origin_saturated: self.origin_saturated,
-            far_aus: self.mux.as_ref().map_or(0, Mux::far_aus),
         }
     }
 
@@ -854,7 +851,8 @@ impl<W: Write + Send> MpgSink<W> {
                 forced_eof = c.pstd.forced_eof,
                 rebased_gaps = c.pstd.rebased_gaps,
                 origin_saturated = c.origin_saturated,
-                far_aus = c.far_aus,
+                far_aus = c.pstd.far_aus,
+                far_dropped = c.pstd.far_dropped,
                 "mpg: program stream needed corrections (counted, not refused)"
             );
         }
