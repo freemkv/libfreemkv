@@ -240,6 +240,13 @@ pub(crate) fn crack_title_key(
     }
 }
 
+/// Whether stream id `sid` has the optional PES header with its flags byte. MS-31: "if (stream_id
+/// != program_stream_map && stream_id != padding_stream && stream_id != private_stream_2 &&
+/// stream_id != ECM && stream_id != EMM && …". 0xBB, the system header, is no PES packet.
+pub(crate) fn has_pes_header(sid: u8) -> bool {
+    matches!(sid, 0xBD..=0xFE) && !matches!(sid, 0xBE | 0xBF | 0xF0 | 0xF1 | 0xF2 | 0xF8)
+}
+
 /// Where a 13818-1 pack's first PES header flags byte sits, `Some` only when that PES is
 /// scrambled: the ONE CSS pack test, disc and file alike. Leading packets with no PES header (a
 /// system header, a map, padding) are walked by their length; only the first PES is judged.
@@ -254,17 +261,12 @@ pub(crate) fn scrambled_at(sector: &[u8]) -> Option<usize> {
             return None;
         }
         match h[3] {
-            // MS-31: "if (stream_id != program_stream_map && stream_id != padding_stream &&
-            // stream_id != private_stream_2 && stream_id != ECM && stream_id != EMM && …"
-            // (0xBB, the system header, is no PES packet at all).
-            0xBB | 0xBC | 0xBE | 0xBF | 0xF0 | 0xF1 | 0xF2 | 0xF8 | 0xFF => {
-                p += 6 + usize::from(u16::from_be_bytes([h[4], h[5]]));
-            }
-            0xBD..=0xFE => {
+            sid if has_pes_header(sid) => {
                 let at = p + 6;
                 // CSS leaves bytes before 0x80 clear; a header past them cannot be read.
                 return (at < 0x80 && h[6] >> 6 == 0b10 && (h[6] >> 4) & 0x03 != 0).then_some(at);
             }
+            0xBB..=0xFF => p += 6 + usize::from(u16::from_be_bytes([h[4], h[5]])),
             _ => return None,
         }
     }
