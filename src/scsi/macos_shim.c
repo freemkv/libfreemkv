@@ -930,23 +930,38 @@ int shim_execute(const unsigned char *cdb, unsigned char cdb_len,
     memset(&cdb_buf, 0, sizeof(cdb_buf));
     memcpy(&cdb_buf, cdb, cdb_len);
 
-    (*task)->SetCommandDescriptorBlock(task, cdb_buf, cdb_len);
+    // The task keeps a pointer to this until it has run.
+    SCSITaskSGElement sg;
+    memset(&sg, 0, sizeof(sg));
+
+    IOReturn set = (*task)->SetCommandDescriptorBlock(task, cdb_buf, cdb_len);
+    if (set != kIOReturnSuccess) {
+        diagnostic_result("SetCommandDescriptorBlock", set);
+        (*task)->Release(task);
+        return (int)set;
+    }
 
     if (buf_len > 0 && buf) {
-        SCSITaskSGElement sg;
         sg.address = (UInt64)(uintptr_t)buf;
         sg.length = buf_len;
-        (*task)->SetScatterGatherEntries(task, &sg, 1, buf_len,
+        set = (*task)->SetScatterGatherEntries(task, &sg, 1, buf_len,
             data_in ? kSCSIDataTransfer_FromTargetToInitiator
                     : kSCSIDataTransfer_FromInitiatorToTarget);
+        if (set != kIOReturnSuccess) {
+            diagnostic_result("SetScatterGatherEntries", set);
+            (*task)->Release(task);
+            return (int)set;
+        }
     } else {
-        (*task)->SetScatterGatherEntries(task, NULL, 0, 0,
+        set = (*task)->SetScatterGatherEntries(task, NULL, 0, 0,
             kSCSIDataTransfer_NoDataTransfer);
+        if (set != kIOReturnSuccess) diagnostic_result("SetScatterGatherEntries", set);
     }
 
     // §2.9 M1: the caller's timeout_ms, not a fixed 30 s. SCSITaskLib.h SetTimeoutDuration:
     // "The timeout duration is counted in milliseconds."
-    (*task)->SetTimeoutDuration(task, timeout_ms);
+    set = (*task)->SetTimeoutDuration(task, timeout_ms);
+    if (set != kIOReturnSuccess) diagnostic_result("SetTimeoutDuration", set);
 
     SCSI_Sense_Data sense;
     memset(&sense, 0, sizeof(sense));
