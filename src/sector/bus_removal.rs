@@ -133,13 +133,19 @@ impl BusMap {
             }
         }
         let mut spans = disjoint(raw);
+        let mut ranges = unknown.to_vec();
+        ranges.sort_unstable();
         let mut gaps = Vec::new();
-        for &(lba, count) in unknown {
-            let (mut at, end) = (lba as u64, (lba as u64 + count as u64).min(1 << 32));
-            for s in &spans {
+        // Ranges and spans both ascend, so each range takes up where the ones before it ended.
+        let mut at = 0u64;
+        for (lba, count) in ranges {
+            at = at.max(lba as u64);
+            let end = (lba as u64 + count as u64).min(1 << 32);
+            let from = spans.partition_point(|s| s.lba as u64 + s.count as u64 <= at);
+            for s in &spans[from..] {
                 let (s0, s1) = (s.lba as u64, s.lba as u64 + s.count as u64);
-                if s1 <= at || s0 >= end {
-                    continue;
+                if s0 >= end {
+                    break;
                 }
                 if s0 > at {
                     gaps.push(unknown_span(at, s0));
@@ -148,6 +154,7 @@ impl BusMap {
             }
             if at < end {
                 gaps.push(unknown_span(at, end));
+                at = end;
             }
         }
         spans.extend(gaps);
