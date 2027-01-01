@@ -147,10 +147,7 @@ fn last_cue_ticks(r: &mut (impl Read + io::Seek)) -> io::Result<Option<u64>> {
         return Err(crate::error::Error::MkvSourceInvalid.into());
     }
     skip_bytes(r, size)?;
-    let (id, seg_size, _) = ebml::read_element_header(r)?;
-    if id != ebml::SEGMENT {
-        return Err(crate::error::Error::MkvSourceInvalid.into());
-    }
+    let seg_size = segment_size(r)?;
     let seg_start = r.stream_position()?;
     let seg_end = seg_start.saturating_add(seg_size);
     let mut cues_pos: Option<u64> = None;
@@ -266,6 +263,17 @@ fn cut_short(e: io::Error) -> io::Error {
     match e.kind() {
         io::ErrorKind::UnexpectedEof => crate::error::Error::MkvSourceInvalid.into(),
         _ => e,
+    }
+}
+
+// Reads on to the Segment header and returns its size. Void elements may come before it.
+fn segment_size(r: &mut impl Read) -> io::Result<u64> {
+    loop {
+        match ebml::read_element_header(r)? {
+            (ebml::SEGMENT, size, _) => return Ok(size),
+            (ebml::VOID, size, _) if size != u64::MAX => skip_bytes(r, size)?,
+            _ => return Err(crate::error::Error::MkvSourceInvalid.into()),
+        }
     }
 }
 
@@ -2070,10 +2078,7 @@ fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Result<MkvHea
     }
     skip_bytes(r, size)?;
 
-    let (id, seg_size, _) = ebml::read_element_header(r)?;
-    if id != ebml::SEGMENT {
-        return Err(crate::error::Error::MkvSourceInvalid.into());
-    }
+    let seg_size = segment_size(r)?;
     let segment_end = (seg_size != u64::MAX).then(|| r.pos.saturating_add(seg_size));
     let mut declared_end = segment_end;
     let mut cluster_end = None;
