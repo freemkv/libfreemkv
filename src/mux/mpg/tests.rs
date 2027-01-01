@@ -2894,3 +2894,70 @@ fn a_malformed_pes_packet_is_an_error_of_the_source() {
     out[at + 8] = 0xFF;
     assert!(errors(&out) > 0);
 }
+
+// Marks on a third of the clip's file: more is dropped than kept, and the mux is whole.
+#[test]
+fn a_half_shown_clip_finishes() {
+    let mut fx = fixture(&Opts {
+        secs: 12,
+        lpcm: false,
+        spu_tracks: 0,
+        ..Opts::default()
+    });
+    fx.title.clips = vec![crate::disc::Clip {
+        marks_on_pes_clock: true,
+        feed_span: None,
+        clip_id: "00001".into(),
+        in_time: 202_500,
+        out_time: 382_500,
+        duration_secs: 4.0,
+        source_packets: 0,
+    }];
+    let mut sink = MpgSink::create(Vec::new(), &fx.title).expect("create");
+    for f in &fx.frames {
+        sink.write(f).expect("write");
+    }
+    sink.finish().expect("finishes");
+}
+
+// A single frame with a damaged far time says nothing about how much the window holds.
+#[test]
+fn one_far_timestamp_does_not_close_the_origin_window() {
+    let fx = fixture(&Opts {
+        lpcm: false,
+        spu_tracks: 0,
+        ..Opts::default()
+    });
+    let mut sink = MpgSink::create(Vec::new(), &fx.title).expect("create");
+    let mut far = fx.frames.iter().find(|f| f.track == 1).unwrap().clone();
+    far.pts += 3_600_000 * MS;
+    sink.write(&far).expect("write");
+    let video = fx.frames.iter().find(|f| f.track == 0).unwrap();
+    sink.write(video).expect("write");
+    assert!(sink.offset.is_none());
+}
+
+// One sound frame with a damaged early time must not push the whole title back.
+#[test]
+fn a_lone_early_timestamp_is_not_the_start() {
+    let mut fx = fixture(&Opts {
+        lpcm: false,
+        spu_tracks: 0,
+        ..Opts::default()
+    });
+    for f in &mut fx.frames {
+        f.pts += 199_500 * MS;
+    }
+    let mut early = fx.frames.iter().find(|f| f.track == 1).unwrap().clone();
+    early.pts = 100_000 * MS;
+    fx.frames.insert(0, early);
+    let r = run(&fx);
+    let first_video = r
+        .parsed
+        .pes
+        .iter()
+        .find(|x| x.key.0 == 0xE0)
+        .and_then(|x| x.pts)
+        .expect("video");
+    assert!(first_video <= ORIGIN_TICKS as u64 + 90_000, "{first_video}");
+}

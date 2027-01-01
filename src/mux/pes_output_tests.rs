@@ -531,3 +531,17 @@ fn a_stop_ends_the_flush_of_a_text_output() {
         .flush()
         .expect("a committed close");
 }
+
+// A name that is not UTF-8 still names the input. Linux only: macOS volumes refuse such names.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_input_with_a_non_utf8_name_is_not_overwritten() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join(std::ffi::OsStr::from_bytes(b"a\xFF.bin"));
+    std::fs::write(&input, b"source bytes").unwrap();
+    let hard = dir.path().join("hard");
+    std::fs::hard_link(&input, &hard).unwrap();
+    let url = format!("m2ts://{}", input.display());
+    assert_refused("json", &hard, &url, &input);
+}

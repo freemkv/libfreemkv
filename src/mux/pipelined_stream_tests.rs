@@ -2104,3 +2104,28 @@ fn video_the_assembler_gives_up_is_an_error() {
     assert_eq!(errors(vec![0xAB; 64]), 1, "no access unit start");
     assert_eq!(errors([&aud[..], &[0xAB; 64]].concat()), 0);
 }
+
+// A clip the playlist shows again is read once, so each later showing is a gap in the output.
+#[test]
+fn a_clip_shown_again_counts_as_a_loss() {
+    let errors = |list: &[(&str, u32, u32)]| {
+        let mut title = DiscTitle::empty();
+        title.clips = list
+            .iter()
+            .map(|&(id, from, to)| crate::disc::Clip {
+                marks_on_pes_clock: true,
+                feed_span: None,
+                clip_id: id.into(),
+                in_time: from * 45_000,
+                out_time: to * 45_000,
+                duration_secs: f64::from(to - from),
+                source_packets: 0,
+            })
+            .collect();
+        make_stream(title, vec![], vec![]).0.errors()
+    };
+    let (a, s, b, c) = (("1", 0, 10), ("2", 0, 10), ("3", 0, 10), ("4", 0, 10));
+    assert_eq!(errors(&[a, s, b, s, c]), 1);
+    assert_eq!(errors(&[a, a]), 1);
+    assert_eq!(errors(&[a, ("1", 10, 20)]), 0, "one file split at a mark");
+}

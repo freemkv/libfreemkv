@@ -3746,3 +3746,27 @@ fn an_unreadable_first_sample_is_reported() {
     }
     assert_eq!(rd.errors(), 1);
 }
+
+// The MKV reader's CodecPrivate caps apply: 16 MiB a track, 32 MiB in all.
+#[test]
+fn an_oversized_codec_configuration_is_left_out() {
+    use crate::pes::PesSource as _;
+    let entry = |n: usize| visual_entry(1920, 1080, &mp4_box(b"avcC", &vec![0u8; n]));
+    let stsd = |n: usize| stsd_with(b"avc1", &entry(n));
+    let over = parse_stsd(&stsd((16 << 20) + 1)).unwrap();
+    assert!(over.config.is_none());
+    assert!(parse_stsd(&stsd(64)).unwrap().config.is_some());
+
+    let trak = table_trak(
+        b"vide",
+        &stsd(12 << 20),
+        &[10],
+        &[0],
+        &[(1, 1, 1)],
+        &[(1, 1000)],
+    );
+    let rd = open_moov(&trak.repeat(3)).unwrap();
+    let kept: Vec<bool> = (0..3).map(|i| rd.codec_private(i).is_some()).collect();
+    assert_eq!(kept, [true, true, false]);
+    assert_eq!(rd.errors(), 1);
+}
