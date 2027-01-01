@@ -843,6 +843,35 @@ struct FrameRateFixup {
     frames: u64,
     min_pts_ns: i64,
     max_pts_ns: i64,
+    /// Frames that carried a duration, and the sum of those durations.
+    timed: u64,
+    shown_ns: u64,
+    /// Half frames kept: 1 for a field picture on its own, else 2.
+    halves: u64,
+}
+
+impl FrameRateFixup {
+    // The frame period to declare instead of the one written, if the kept frames show one.
+    // Their own durations are not stretched by lost pictures; the PTS span is, and serves
+    // only when some frame had none.
+    fn correction(&self) -> Option<u64> {
+        if self.frames < FRAME_RATE_MIN_FRAMES {
+            return None;
+        }
+        let measured = if self.timed == self.frames {
+            2.0 * self.shown_ns as f64 / self.halves as f64
+        } else {
+            self.max_pts_ns.saturating_sub(self.min_pts_ns) as f64 / (self.frames - 1) as f64
+        };
+        let ns = standard_frame_period_ns(measured, self.initial_ns)?;
+        // Only pulldown makes frames longer than declared: 30 to 24, 60 to 30 and 60 to 24.
+        let ratio = ns as f64 / self.initial_ns as f64;
+        let possible = ratio < 1.005
+            || [1.25_f64, 2.0, 2.5]
+                .iter()
+                .any(|r| (ratio / r - 1.0).abs() <= 0.005);
+        (possible && ns != self.initial_ns && uint_len(ns) <= self.value_len).then_some(ns)
+    }
 }
 
 // Fewest kept frames whose PTS span is taken as a measured frame period.
@@ -1507,25 +1536,32 @@ impl<W: Write + Seek> MkvMuxer<W> {
 
             // DefaultDuration — frame duration in nanoseconds
             if track.default_duration_ns > 0 {
-                ebml::write_uint(
-                    &mut writer,
-                    ebml::DEFAULT_DURATION,
-                    track.default_duration_ns,
-                )?;
+                let ns = track.default_duration_ns;
                 if track.track_type == ebml::TRACK_TYPE_VIDEO && track.codec_id == ebml::CODEC_MPEG2
                 {
-                    let value_len = uint_len(track.default_duration_ns);
+                    // Wide enough for any rate `finish` may find; an EBML uint may have
+                    // leading zeros.
+                    let value_len = uint_len(ns).max(4);
+                    ebml::write_id(&mut writer, ebml::DEFAULT_DURATION)?;
+                    ebml::write_size(&mut writer, value_len as u64)?;
+                    let value_offset = writer.stream_position()?;
+                    writer.write_all(&ns.to_be_bytes()[8 - value_len..])?;
                     frame_rate_fixups.insert(
                         i,
                         FrameRateFixup {
-                            value_offset: writer.stream_position()? - value_len as u64,
+                            value_offset,
                             value_len,
-                            initial_ns: track.default_duration_ns,
+                            initial_ns: ns,
                             frames: 0,
                             min_pts_ns: i64::MAX,
                             max_pts_ns: i64::MIN,
+                            timed: 0,
+                            shown_ns: 0,
+                            halves: 0,
                         },
                     );
+                } else {
+                    ebml::write_uint(&mut writer, ebml::DEFAULT_DURATION, ns)?;
                 }
             }
 
@@ -2058,6 +2094,15 @@ impl<W: Write + Seek> MkvMuxer<W> {
             f.frames += 1;
             f.min_pts_ns = f.min_pts_ns.min(pts_ns);
             f.max_pts_ns = f.max_pts_ns.max(pts_ns);
+            f.halves += if coding.is_some_and(|c| c.nb_fields() == 1) {
+                1
+            } else {
+                2
+            };
+            if let Some(d) = duration_ns {
+                f.timed += 1;
+                f.shown_ns = f.shown_ns.saturating_add(d);
+            }
         }
 
         // A VfW-compatibility track is stamped with DTS: its deriver takes every kept
@@ -2703,13 +2748,9 @@ impl<W: Write + Seek> MkvMuxer<W> {
         let rate_patches: Vec<(u64, Vec<u8>)> = self
             .frame_rate_fixups
             .values()
-            .filter(|f| f.frames >= FRAME_RATE_MIN_FRAMES)
             .filter_map(|f| {
-                let measured =
-                    f.max_pts_ns.saturating_sub(f.min_pts_ns) as f64 / (f.frames - 1) as f64;
-                let ns = standard_frame_period_ns(measured, f.initial_ns)?;
-                (ns != f.initial_ns && uint_len(ns) == f.value_len)
-                    .then(|| (f.value_offset, ns.to_be_bytes()[8 - f.value_len..].to_vec()))
+                f.correction()
+                    .map(|ns| (f.value_offset, ns.to_be_bytes()[8 - f.value_len..].to_vec()))
             })
             .collect();
         self.patch_bytes(&rate_patches)?;
