@@ -720,8 +720,8 @@ fn idx_settings(text: &str) -> Option<String> {
 /// finish.
 struct VobSubWriter {
     idx_path: PathBuf,
-    /// Pre-formatted `.idx` palette header line bytes, if available.
-    palette_line: Option<String>,
+    /// The `.idx` settings lines of the CodecPrivate (size, org, palette and others), if any.
+    settings: Option<String>,
     /// Two-letter language id for the `.idx` `id:` line (empty = omit).
     lang2: String,
     entries: Vec<(i64, u64)>,
@@ -734,7 +734,7 @@ struct VobSubWriter {
 impl VobSubWriter {
     fn new(idx_path: PathBuf, codec_private: Option<&[u8]>, lang: &str) -> Self {
         // codec_private for DvdSub is the `.idx` header text; only its settings lines are carried.
-        let palette_line = codec_private
+        let settings = codec_private
             .and_then(|b| std::str::from_utf8(b).ok())
             .and_then(idx_settings);
         // The `id:` line takes an ISO 639-1 code; a language without one is left empty.
@@ -749,7 +749,7 @@ impl VobSubWriter {
             .to_ascii_lowercase();
         Self {
             idx_path,
-            palette_line,
+            settings,
             lang2,
             entries: Vec::new(),
             pos: 0,
@@ -810,7 +810,7 @@ impl EsWriter for VobSubWriter {
     fn finish(&mut self, _w: &mut dyn Write) -> io::Result<()> {
         let mut idx = String::new();
         idx.push_str("# VobSub index file, v7\n");
-        if let Some(p) = &self.palette_line {
+        if let Some(p) = &self.settings {
             idx.push_str(p);
             idx.push('\n');
         }
