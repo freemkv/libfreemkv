@@ -981,7 +981,9 @@ fn resolve_per_unit(
             .collect();
         // KS-10: only its titles' pieces can lend it units, and a piece in no title has none.
         if !ps[lead].piece.titles.is_empty() {
-            for &j in &order {
+            // Thin pieces lend last: a request that needs none of them is unchanged.
+            let (late, first): (Vec<usize>, Vec<usize>) = order.iter().partition(|&&j| thin[j]);
+            for j in first.into_iter().chain(late) {
                 let want = MIN_SAMPLE_UNITS - samples.len();
                 if want == 0 {
                     break;
@@ -1002,12 +1004,12 @@ fn resolve_per_unit(
                 samples.extend(ps[j].enc.iter().take(want).cloned());
             }
         }
-        done[lead] = true;
         if samples.len() < MIN_SAMPLE_UNITS {
             // Too little ciphertext to ask with (KU step 9.2): proven on arrival instead.
             thin[lead] = true;
             continue;
         }
+        done[lead] = true;
         let mut keys = false;
         for i in live {
             run.check_halt()?;
@@ -1750,6 +1752,8 @@ fn resolve_bd(
     let mut budget = n_decl.filter(|&n| n > 0).unwrap_or(ps.len());
     // Pieces of a title whose other piece got no key from any source (KS-10).
     let mut covered = vec![false; ps.len()];
+    // Pieces that had too few units to ask with.
+    let mut thin = vec![false; ps.len()];
     for &i in &order {
         run.check_halt()?;
         let v = run.judge(&ps[i]);
@@ -1757,8 +1761,9 @@ fn resolve_bd(
             ps[i].verdict = v;
             continue;
         }
-        let samples = borrow_samples(run, &ps, i);
+        let samples = borrow_samples(run, &ps, i, &|j| thin[j] && !covered[j]);
         if samples.len() < MIN_SAMPLE_UNITS {
+            thin[i] = true;
             // Step 9.2: too little ciphertext to ask with: Lazy, proven on arrival.
             ps[i].verdict = Verdict::Lazy(run.best(&ps[i].enc).map(|b| b.0));
             continue;
@@ -1807,7 +1812,12 @@ fn resolve_bd(
 
 // Step 9.2: this piece's unopened `Enc` units first, topped up from other unopened pieces
 // of the same playlist, never across playlists (SG23).
-fn borrow_samples(run: &Run, ps: &[Probed], i: usize) -> Vec<Vec<u8>> {
+fn borrow_samples(
+    run: &Run,
+    ps: &[Probed],
+    i: usize,
+    thin: &dyn Fn(usize) -> bool,
+) -> Vec<Vec<u8>> {
     // KS-10 [BD] §3.9.2: "All AV stream files that are referred to by one Title are included
     // in the same CPS Unit" — so only pieces sharing a title may lend units.
     let unopened = |p: &Probed| -> Vec<Vec<u8>> {
@@ -1826,6 +1836,15 @@ fn borrow_samples(run: &Run, ps: &[Probed], i: usize) -> Vec<Vec<u8>> {
             continue;
         }
         out.extend(unopened(q));
+    }
+    // Too few to ask with: units of pieces that were too short to ask for themselves.
+    for (j, q) in ps.iter().enumerate() {
+        if out.len() >= MIN_SAMPLE_UNITS {
+            break;
+        }
+        if j != i && thin(j) && q.piece.shares_title(&ps[i].piece) {
+            out.extend(unopened(q));
+        }
     }
     out.truncate(SAMPLE_CAP);
     out
