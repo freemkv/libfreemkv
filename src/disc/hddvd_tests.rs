@@ -3172,6 +3172,8 @@ fn a_clear_verdict_without_the_largest_evo_is_logged() {
             &mut disc,
             &[("FEATURE_1.EVO", 300, 5000), ("TRAILER.EVO", 60, 12000)],
         );
+        put_video_packs(&mut disc, PART_START + 5000, 300, false);
+        put_video_packs(&mut disc, PART_START + 12000, 60, false);
         let mut src = FaultyDisc::new(disc, at, bad_sector, 0);
         let (clear, events) =
             crate::testlog::capture(|| hddvd_content_scrambled(&mut src, &udf).expect("verdict"));
