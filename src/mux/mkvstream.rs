@@ -97,13 +97,18 @@ pub fn probe_mkv(mut r: impl Read) -> io::Result<MkvProbe> {
 
 /// [`probe_mkv`] plus `last_cue_secs`: follows the SeekHead to the Cues element
 /// (seeking over clusters, never reading one). `last_cue_secs` stays `None`
-/// when the file has no Cues.
+/// when the file announces no Cues. A file that announces Cues it does not hold
+/// (unfinished, or cut short) is `MkvSourceInvalid`; [`probe_mkv`] still reads its header.
 pub fn probe_mkv_with_cues(r: impl Read + io::Seek) -> io::Result<MkvProbe> {
     let mut r = io::BufReader::new(r);
     r.seek(io::SeekFrom::Start(0))?;
     let mut probe = parse_mkv_header(&mut r, false)?.probe;
     r.seek(io::SeekFrom::Start(0))?;
-    let last_cue_ticks = last_cue_ticks(&mut r)?;
+    let last_cue_ticks = last_cue_ticks(&mut r).map_err(|e| match e.kind() {
+        // Cut short: a fault of the file, not of the storage.
+        io::ErrorKind::UnexpectedEof => crate::error::Error::MkvSourceInvalid.into(),
+        _ => e,
+    })?;
     probe.last_cue_secs =
         last_cue_ticks.map(|t| t as f64 * probe.timestamp_scale as f64 / 1_000_000_000.0);
     Ok(probe)
@@ -129,6 +134,9 @@ pub fn parse_freemkv_version(app: &str) -> Option<(u32, u32, u32)> {
     Some((major, minor, patch[..digits].parse().ok()?))
 }
 
+// Most top-level elements walked before the first Cluster; each costs a seek.
+const MAX_PROBE_ELEMENTS: usize = 1024;
+
 // Walk the Segment's top-level elements (seeking, never reading a cluster) to the
 // Cues — directly or via a SeekHead entry — and return the largest CueTime.
 fn last_cue_ticks(r: &mut (impl Read + io::Seek)) -> io::Result<Option<u64>> {
@@ -145,7 +153,9 @@ fn last_cue_ticks(r: &mut (impl Read + io::Seek)) -> io::Result<Option<u64>> {
     let seg_end = seg_start.saturating_add(seg_size);
     let mut cues_pos: Option<u64> = None;
     let mut pos = seg_start;
-    while pos < seg_end {
+    let mut walked = 0;
+    while pos < seg_end && walked < MAX_PROBE_ELEMENTS {
+        walked += 1;
         let (id, size, hlen) = match ebml::read_element_header(r) {
             Ok(h) => h,
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
@@ -171,7 +181,11 @@ fn last_cue_ticks(r: &mut (impl Read + io::Seek)) -> io::Result<Option<u64>> {
     let Some(rel) = cues_pos else {
         return Ok(None);
     };
-    r.seek(io::SeekFrom::Start(seg_start.saturating_add(rel)))?;
+    let at = seg_start.saturating_add(rel);
+    if i64::try_from(at).is_err() {
+        return Err(crate::error::Error::MkvSourceInvalid.into());
+    }
+    r.seek(io::SeekFrom::Start(at))?;
     let (id, size, _) = ebml::read_element_header(r)?;
     if id != ebml::CUES || size == u64::MAX {
         return Err(crate::error::Error::MkvSourceInvalid.into());
