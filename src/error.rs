@@ -126,6 +126,8 @@ pub const E_KEY_SERVICE_RATE_LIMITED: u16 = 7030;
 /// A live AACS disc's `Unit_Key_RO.inf` (both copies) is missing or unreadable. The scan goes
 /// on and records this in `Disc::aacs_error`; every key is then refused. NOT
 /// [`E_AACS_NO_KEYS`]: no key lookup was reached, and the fix is the disc, not a key database.
+/// Also recorded when the file is blank in every copy; keys proven on the content still open
+/// that disc, and a refusal stays `NoDiscKey`.
 pub const E_AACS_KEY_FILE_UNREADABLE: u16 = 7031;
 /// A decrypted whole-disc image (disc/image -> ISO) cannot be made: a stream
 /// file no title plays is encrypted with a key none of the held keys opens.
@@ -709,6 +711,8 @@ pub enum Error {
     AacsBusKeyUnavailable,
     /// A live AACS disc's `Unit_Key_RO.inf` is missing or unreadable (both copies).
     /// Recorded in `Disc::aacs_error` (the scan goes on); every key is refused.
+    /// Also recorded when the file is blank in every copy; keys proven on the content still
+    /// open that disc, and a refusal stays `NoDiscKey`.
     AacsKeyFileUnreadable,
     /// A decrypted whole-disc image would keep encrypted pieces: a stream file
     /// no title plays is encrypted and no held key opens it. See
