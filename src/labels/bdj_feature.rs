@@ -66,7 +66,8 @@ fn resolve_with_budget(
         if let Some(hint) = tier1_manifest_sweep(archive, &real, &mut budget, &mut complete) {
             return Some(Stop::Tier1(hint));
         }
-        // After an unreadable jar or class Tier 2 abstains: nothing more is harvested for it.
+        // After an unreadable jar, class or manifest Tier 2 abstains: nothing more is harvested
+        // for it.
         if is_target && complete && candidates.len() < MAX_CANDIDATES {
             complete &= harvest_candidates(archive, &mut candidates, &mut budget);
         }
