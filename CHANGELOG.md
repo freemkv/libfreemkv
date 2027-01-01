@@ -5,6 +5,16 @@
 ### Fixed
 
 - **Linux: a read no longer exceeds what the drive's adapter takes in one command (libfreemkv#43).** The limit is read from the device's queue, by device number, and again when a drive comes back on another node. Many USB adapters take 120 KiB, and a 1 MiB read failed with EINVAL.
+- **Dolby Digital Plus 7.1: the extension is kept when the disc stores it in a separate packet from its 5.1 core.** It was dropped for the whole track.
+- **TrueHD comes back at the next restart point after a damaged spot**, not possibly seconds later, and at the right time. After a clip that starts at an earlier time it is no longer up to 3 seconds late.
+- DTS and Dolby Digital Plus: the last frame before a clip change or a damaged spot is no longer lost.
+- DTS-HD: one damaged extension header no longer swallows the good frames after it, and a frame reduced to its lossy core is reported in the log.
+- DTS and Dolby Digital: a crafted or damaged stream can no longer keep the program busy for minutes.
+- Dolby Digital: a cut frame no longer takes the next good one with it. A frame with a damaged header leaves a silence of its length and is counted.
+- AAC and MP2: sound stays with the picture when the source clock restarts.
+- MP2: a recording that starts in the middle of a frame no longer begins with a block no player can decode.
+- PCM: when the bit depth changes inside a title the sound is converted instead of turning to noise. A change of channels or sample rate is left out and reported. Dropped packets are counted in the log.
+- DVD PCM: a packet with a damaged header no longer turns the rest of the title to noise.
 
 ## [1.8.15] — 2026-12-30
 
