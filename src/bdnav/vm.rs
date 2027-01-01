@@ -17,8 +17,8 @@ const MAX_STEPS: usize = 1_000_000;
 /// Cap on object/title switches — a dispatcher runs in one object; this only
 /// bounds pathological jump chains.
 const MAX_SWITCHES: usize = 1024;
-// Language codes from the disc's own commands that the pick is re-run under.
-const MAX_LANGUAGES: usize = 32;
+// Language codes, and country codes, from the disc's own commands that the pick is re-run under.
+const MAX_CODES: usize = 32;
 
 // BD player power-on register defaults (indices 0..=61); unlisted = 0.
 // Load-bearing: PSR4/5 = 0xffff ("no title/chapter selected"), PSR6/7/8 = 0:
@@ -138,7 +138,8 @@ pub(crate) fn resolve(
         _ => return None,
     };
     let pick = run(&mut Vm::new(mobjs, index), start, is_feature)?;
-    // A pick that hangs on a player setting (region, parental level, language) is no answer.
+    // A pick that hangs on a player setting (region, country, parental level, language) is no
+    // answer.
     let differs = |regs: &[(usize, u32)]| {
         let mut vm = Vm::new(mobjs, index);
         for &(r, v) in regs {
@@ -146,17 +147,22 @@ pub(crate) fn resolve(
         }
         run(&mut vm, start, is_feature).is_some_and(|id| id != pick)
     };
-    let mut langs: Vec<u32> = Vec::new();
-    for c in mobjs.iter().flat_map(|o| &o.cmds) {
-        if langs.len() < MAX_LANGUAGES && c.imm_op2 && is_language(c.src) && !langs.contains(&c.src)
-        {
-            langs.push(c.src);
+    let (mut langs, mut countries): (Vec<u32>, Vec<u32>) = Default::default();
+    for c in mobjs.iter().flat_map(|o| &o.cmds).filter(|c| c.imm_op2) {
+        for (codes, fits) in [
+            (&mut langs, is_language(c.src)),
+            (&mut countries, is_country(c.src)),
+        ] {
+            if fits && codes.len() < MAX_CODES && !codes.contains(&c.src) {
+                codes.push(c.src);
+            }
         }
     }
     // PSR20 region A and C (libbluray: A = 1, B = 2, C = 4), PSR13 parental level 0.
     let settings = [(20, 1), (20, 4), (13, 0)];
     if settings.iter().any(|&s| differs(&[s]))
         || langs.iter().any(|&l| differs(&[(16, l), (17, l), (18, l)]))
+        || countries.iter().any(|&c| differs(&[(19, c)]))
     {
         tracing::debug!(target: "freemkv::scan", pick, "bdnav: the main title depends on a player setting");
         return None;
@@ -167,6 +173,12 @@ pub(crate) fn resolve(
 // Three lower-case letters, as the language PSRs hold an ISO 639-2 code.
 fn is_language(v: u32) -> bool {
     v <= 0xff_ffff && v.to_be_bytes()[1..].iter().all(u8::is_ascii_lowercase)
+}
+
+// Two upper-case letters, as PSR19 holds an ISO 3166-1 code (libbluray
+// BLURAY_PLAYER_SETTING_COUNTRY_CODE).
+fn is_country(v: u32) -> bool {
+    v <= 0xffff && v.to_be_bytes()[2..].iter().all(u8::is_ascii_uppercase)
 }
 
 fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Option<u16> {

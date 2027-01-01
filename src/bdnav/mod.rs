@@ -11,6 +11,7 @@ pub(crate) mod index;
 pub(crate) mod mobj;
 pub(crate) mod vm;
 
+use crate::error::Error;
 use crate::sector::SectorSource;
 use crate::udf::UdfFs;
 
@@ -32,8 +33,10 @@ pub(crate) fn resolve_feature(
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         resolve_inner(reader, udf, &is_feature_candidate)
     }))
-    .ok()
-    .flatten()
+    .unwrap_or_else(|_| {
+        tracing::warn!(target: "freemkv::scan", "bdnav: the navigation resolver panicked; the main title is ranked without it");
+        None
+    })
 }
 
 fn resolve_inner(
@@ -41,9 +44,33 @@ fn resolve_inner(
     udf: &UdfFs,
     is_feature_candidate: &dyn Fn(u16) -> bool,
 ) -> Option<u16> {
-    let index = index::parse(&udf.read_file(reader, "/BDMV/index.bdmv").ok()?)?;
-    let mobjs = mobj::parse(&udf.read_file(reader, "/BDMV/MovieObject.bdmv").ok()?)?;
+    let index = nav_file(reader, udf, "/BDMV/index.bdmv", index::parse)?;
+    let mobjs = nav_file(reader, udf, "/BDMV/MovieObject.bdmv", mobj::parse)?;
     vm::resolve(&index, &mobjs, is_feature_candidate)
+}
+
+// Reads and parses one navigation file. `None` is logged, except for a file that is not there
+// (a bare tree) and a Stop.
+fn nav_file<T>(
+    reader: &mut dyn SectorSource,
+    udf: &UdfFs,
+    path: &str,
+    parse: impl Fn(&[u8]) -> Option<T>,
+) -> Option<T> {
+    match udf.read_file(reader, path) {
+        Ok(data) => {
+            let parsed = parse(&data);
+            if parsed.is_none() {
+                tracing::warn!(target: "freemkv::scan", path, "bdnav: navigation file does not parse; the main title is ranked without it");
+            }
+            parsed
+        }
+        Err(Error::UdfNotFound { .. } | Error::Halted) => None,
+        Err(e) => {
+            tracing::warn!(target: "freemkv::scan", path, code = e.code(), "bdnav: navigation file unreadable; the main title is ranked without it");
+            None
+        }
+    }
 }
 
 #[cfg(test)]
