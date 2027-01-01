@@ -104,6 +104,30 @@ const _: () = assert!(std::mem::size_of::<sg_io_hdr>() == 64);
 /// Where the kernel describes its devices.
 const SYSFS: &str = "/sys";
 
+// The SG_IO header of one command; `data` is direction, length and buffer. Every pointer must
+// stay valid until the ioctl returns.
+fn sg_header(
+    cdb: &[u8],
+    cmd_len: u8,
+    data: (i32, u32, *mut u8),
+    sense: &mut [u8; 32],
+    timeout_ms: u32,
+) -> sg_io_hdr {
+    // SAFETY: all-zero is a valid sg_io_hdr (integers and raw pointers).
+    let mut hdr: sg_io_hdr = unsafe { std::mem::zeroed() };
+    hdr.interface_id = b'S' as i32;
+    hdr.dxfer_direction = data.0;
+    hdr.cmd_len = cmd_len;
+    hdr.mx_sb_len = sense.len() as u8;
+    hdr.dxfer_len = data.1;
+    hdr.dxferp = data.2;
+    hdr.cmdp = cdb.as_ptr();
+    hdr.sbp = sense.as_mut_ptr();
+    hdr.timeout = timeout_ms;
+    hdr.flags = SG_FLAG_Q_AT_HEAD;
+    hdr
+}
+
 // An ioctl(SG_IO) errno that says the handle's device is gone or was reset: a USB drive that
 // resets often fails the ioctl itself instead of reporting a host_status.
 fn device_is_gone(errno: i32) -> bool {
@@ -664,17 +688,8 @@ impl SgIoTransport {
     fn raw_command(fd: i32, cdb: &[u8], timeout_ms: u32) -> Result<()> {
         let cmd_len = super::checked_cdb_len(cdb, K_MAX_CDB_SIZE)?;
         let mut sense = [0u8; 32];
-        let mut hdr: sg_io_hdr = unsafe { std::mem::zeroed() };
-        hdr.interface_id = b'S' as i32;
-        hdr.dxfer_direction = SG_DXFER_NONE;
-        hdr.cmd_len = cmd_len;
-        hdr.mx_sb_len = sense.len() as u8;
-        hdr.dxfer_len = 0;
-        hdr.dxferp = std::ptr::null_mut();
-        hdr.cmdp = cdb.as_ptr();
-        hdr.sbp = sense.as_mut_ptr();
-        hdr.timeout = timeout_ms;
-        hdr.flags = SG_FLAG_Q_AT_HEAD;
+        let data = (SG_DXFER_NONE, 0, std::ptr::null_mut());
+        let mut hdr = sg_header(cdb, cmd_len, data, &mut sense, timeout_ms);
 
         let ret = unsafe { libc::ioctl(fd, SG_IO as _, &mut hdr as *mut sg_io_hdr) };
         if ret < 0 {
@@ -921,17 +936,13 @@ impl ScsiTransport for SgIoTransport {
             (data.len() as u32, data.as_mut_ptr())
         };
         let mut sense = [0u8; 32];
-        let mut hdr: sg_io_hdr = unsafe { std::mem::zeroed() };
-        hdr.interface_id = b'S' as i32;
-        hdr.dxfer_direction = dxfer_direction;
-        hdr.cmd_len = cmd_len;
-        hdr.mx_sb_len = sense.len() as u8;
-        hdr.dxfer_len = dxfer_len;
-        hdr.dxferp = dxferp;
-        hdr.cmdp = cdb.as_ptr();
-        hdr.sbp = sense.as_mut_ptr();
-        hdr.timeout = super::effective_timeout_ms(timeout_ms);
-        hdr.flags = SG_FLAG_Q_AT_HEAD;
+        let mut hdr = sg_header(
+            cdb,
+            cmd_len,
+            (dxfer_direction, dxfer_len, dxferp),
+            &mut sense,
+            super::effective_timeout_ms(timeout_ms),
+        );
 
         // The single blocking syscall: returns on response, kernel timeout,
         // or after the kernel's own error-recovery escalation. <100ms on a

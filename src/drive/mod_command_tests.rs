@@ -3273,6 +3273,11 @@ fn a_disc_change_before_a_scan_fails_no_read() {
     d.raise_speed().expect("raise_speed");
     assert!(state.lock().unwrap().attentions.is_empty(), "reported");
     assert_eq!(read_a_sector(&mut d).ok(), Some(2048));
+    // GET PERFORMANCE is the one told of the new disc.
+    state.lock().unwrap().attentions = vec![0x28, 0x29, 0x29];
+    d.raise_speed().expect("raise_speed");
+    assert!(state.lock().unwrap().attentions.is_empty(), "reported");
+    assert_eq!(read_a_sector(&mut d).ok(), Some(2048));
 }
 
 // A disc changed while an unlocked drive was away: the questions that check its settings can be
@@ -3401,6 +3406,17 @@ fn a_disc_change_told_to_any_command_fails_the_next_read() {
     state.lock().unwrap().attentions = vec![0x28, 0x29];
     d.drive_status();
     assert_the_next_read_tells_the_change(&mut d, &state);
+}
+
+// Before anything was read, no disc was changed under the caller.
+#[test]
+fn a_disc_change_before_the_first_read_fails_no_read() {
+    let state = SharedDrive::default();
+    let mut d = Drive::from_transport_for_test(Box::new(ResettableDrive(state.clone())));
+    state.lock().unwrap().attentions = vec![0x28];
+    d.drive_status();
+    assert!(state.lock().unwrap().attentions.is_empty(), "reported");
+    assert_eq!(read_a_sector(&mut d).ok(), Some(2048));
 }
 
 // A scan takes the bus stage off and reads the disc that is there; what was told before comes
