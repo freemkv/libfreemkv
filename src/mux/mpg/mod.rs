@@ -179,7 +179,8 @@ fn vbv_bytes(es: &[u8]) -> Option<u64> {
 
 // The 16 RGB entries of a VobSub `.idx` `palette:` line (the DvdSub codec_data).
 fn idx_palette(codec_data: &[u8]) -> Option<[[u8; 3]; 16]> {
-    let text = std::str::from_utf8(codec_data).ok()?;
+    // Only the palette line has to be text; a stray byte elsewhere must not lose it.
+    let text = String::from_utf8_lossy(codec_data);
     let line = text
         .lines()
         .find_map(|l| l.trim().strip_prefix("palette:"))?;
