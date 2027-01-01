@@ -211,7 +211,9 @@ impl DiscKeys {
                 Some(s) => s,
                 None => match sample_scrambled(reader, &group.spans, halt) {
                     Ok(s) => s,
-                    Err(e) if !cut || fatal_read_of(reader, &e) => return Err(e),
+                    Err(e) if fatal_read_of(reader, &e) || (!cut && packs.is_empty()) => {
+                        return Err(e);
+                    }
                     Err(_) => Vec::new(),
                 },
             };
@@ -842,7 +844,10 @@ fn key_group(
         Some(s) => Some(s),
         None => match sample_scrambled(reader, &group.spans, halt) {
             Ok(s) => Some(s),
-            Err(e) if !cut || fatal_read_of(reader, &e) => return Err(e),
+            Err(e) if fatal_read_of(reader, &e) => return Err(e),
+            // Nothing to judge another file's key on.
+            Err(e) if !cut && scan.packs.is_empty() => return Err(e),
+            // The packs the crack scan kept judge it.
             Err(_) => None,
         },
     };
