@@ -72,7 +72,7 @@ impl DemuxThread {
         let mut ts = ts;
         let mut ps = ps;
 
-        // SAFETY: on `spawn` failure the dropped `move` closure drops `prefetch_rx`/
+        // On `spawn` failure the dropped `move` closure drops `prefetch_rx`/
         // `recycle_tx`, so the producer disconnects and exits before `producer_shell`
         // (uncaptured, joins on Drop) is dropped on the Err path — non-blocking.
         let spawn_result = std::thread::Builder::new()

@@ -466,9 +466,6 @@ impl SeamPlan {
 pub(crate) struct TimelineContinuity {
     /// Offset (ns) added to raw PTS for the CURRENT epoch.
     pub(crate) offset_ns: i64,
-    // Offset (ns) of the immediately previous epoch, used to remap a non-video tail straggler
-    // at a boundary.
-    pub(crate) prev_offset_ns: i64,
     /// Highest adjusted VIDEO PTS (ns) accepted onto the timeline so far — the
     /// running frontier. `None` until the first video frame. Only video advances
     /// it; non-video tracks never touch it.
@@ -478,7 +475,7 @@ pub(crate) struct TimelineContinuity {
     /// seams from PTS jumps, which is all any non-BD source has ever had.
     pub(crate) seams: Option<SeamPlan>,
     // Every epoch already left behind, oldest first, as (offset, frontier when it closed) — a
-    // single prev_offset_ns can't name a straggler's epoch.
+    // single previous offset can't name a straggler's epoch.
     epoch_offsets: Vec<(i64, i64)>,
     // Last raw PTS seen per track, for spotting a track's own discontinuity (distinct from the
     // shared frontier).
@@ -507,7 +504,6 @@ impl TimelineContinuity {
             last_raw_ns: Vec::new(),
             provisional: Vec::new(),
             offset_ns: 0,
-            prev_offset_ns: 0,
             high_ns: None,
             seams: None,
             epoch_seq: 0,
@@ -529,7 +525,6 @@ impl TimelineContinuity {
             last_raw_ns: Vec::new(),
             provisional: Vec::new(),
             offset_ns: 0,
-            prev_offset_ns: 0,
             high_ns: None,
             seams,
             epoch_seq: 0,
@@ -648,7 +643,6 @@ impl TimelineContinuity {
     // Retire the current epoch and open a new one continuing just after the frontier, recording
     // where this epoch closed for straggler lookups.
     fn open_epoch(&mut self, high: i64, mapped_now: i64) {
-        self.prev_offset_ns = self.offset_ns;
         if self.epoch_offsets.len() == MAX_EPOCHS {
             self.epoch_offsets.remove(0);
         }

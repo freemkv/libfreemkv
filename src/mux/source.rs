@@ -167,7 +167,8 @@ pub(crate) fn probe_image(
 
 impl<'a> Source<'a> {
     /// A live drive the caller opened and scanned; the session stays the caller's, so it
-    /// still locks, ejects and finishes the tray. Its drive is staged as the reader here.
+    /// still locks, ejects and finishes the tray. Its drive is staged as the reader when the
+    /// mux starts.
     pub fn from_session(session: &'a mut DiscSession) -> Source<'a> {
         Source {
             origin: Origin::Session(session),
@@ -194,8 +195,9 @@ impl<'a> Source<'a> {
         }
     }
 
-    /// The probed layout: the scanned disc for `disc://`, `iso://`, `dir://` and the
-    /// `from_*` forms; `None` for a container or stream input.
+    /// The probed layout: the scanned disc for `disc://`, `iso://`, `dir://` and
+    /// [`Self::from_session`]; `None` for a container or stream input, [`Self::from_image`]
+    /// and [`Self::from_reader`].
     pub fn layout(&self) -> Option<&Disc> {
         match &self.origin {
             Origin::Session(s) => s.disc(),

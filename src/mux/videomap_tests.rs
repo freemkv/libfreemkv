@@ -51,20 +51,6 @@ fn src(medium: Medium, path: &str, title: usize) -> SourceInfo {
     }
 }
 
-fn vframe(coding: Option<PictureInfo>, pts: i64, source: Option<SourcePos>) -> PesFrame {
-    let keyframe = coding.map(|c| c.keyframe()).unwrap_or(false);
-    PesFrame {
-        discard_padding_ns: 0,
-        track: 0,
-        pts,
-        keyframe,
-        data: vec![0u8; 4],
-        duration_ns: None,
-        source,
-        coding,
-    }
-}
-
 use crate::mux::codec::coding::Mpeg2Coding;
 
 /// An interlaced (tff) MPEG-2 frame picture of the given coding type.
@@ -281,30 +267,4 @@ fn header_audio_only_title_is_neutral_not_panic() {
     let h = MapHeader::from_title(&t, SourceInfo::default());
     assert_eq!(h.stream.codec, "unknown");
     assert_eq!((h.stream.width, h.stream.height), (0, 0));
-}
-
-#[test]
-fn append_frame_numbers_records_in_order() {
-    let t = video_title(
-        Codec::Mpeg2,
-        Resolution::R1080p,
-        FrameRate::F23_976,
-        ColorSpace::Bt709,
-    );
-    let mut map = VideoMap::new(&t, SourceInfo::default());
-    map.append_frame(&vframe(
-        Some(i_picture()),
-        0,
-        Some(SourcePos::at_byte(2048)),
-    ));
-    map.append_frame(&vframe(
-        Some(mpeg2_pic(CodingType::B)),
-        42,
-        Some(SourcePos::at_byte(4096)),
-    ));
-    assert_eq!(map.records().len(), 2);
-    assert_eq!(map.records()[0].n, 0);
-    assert_eq!(map.records()[1].n, 1);
-    assert_eq!(map.records()[0].source.unwrap().sector, 1);
-    assert_eq!(map.records()[1].pts_ns, Some(42));
 }

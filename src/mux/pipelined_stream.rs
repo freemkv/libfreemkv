@@ -18,8 +18,8 @@ use crate::pes::{PesFrame, PesSource};
 use crossbeam_channel::Receiver;
 use std::io;
 
-/// Stream impl that consumes pre-demuxed `PesPacket` batches from a
-/// `DemuxThread` and runs codec parse on the caller's thread.
+/// [`PesSource`] over pre-demuxed `PesPacket` batches from a `DemuxThread`, running codec
+/// parse on the caller's thread.
 pub struct PipelinedPesStream {
     title: DiscTitle,
     parsers: Vec<(u16, Box<dyn CodecParser>)>,
@@ -529,7 +529,7 @@ impl PesSource for PipelinedPesStream {
     }
 
     fn headers_ready(&self) -> bool {
-        // Match DiscStream semantics: video tracks need codec_private before the
+        // Video, AAC and LPCM tracks need codec_private before the
         // consumer can write the container header. `Diag::skip_parse` forces ready
         // (no parser populates codec_private in that mode).
         if self.skip_parse {

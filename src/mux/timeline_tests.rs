@@ -1603,7 +1603,7 @@ fn a_straggler_is_judged_against_its_own_epochs_end_not_the_frontier() {
     );
 }
 
-/// Why the epoch HISTORY is needed and one `prev_offset_ns` is not enough:
+/// Why the epoch HISTORY is needed and one previous offset is not enough:
 /// with three epochs, a straggler from the FIRST cannot be named by the
 /// immediately-previous offset at all.
 #[test]
@@ -1626,7 +1626,7 @@ fn a_straggler_from_an_epoch_before_last_is_still_placed() {
     assert_eq!(
         adj_other(&mut tc, raw),
         raw,
-        "the straggler belongs to epoch 0, which `prev_offset_ns` no longer names"
+        "the straggler belongs to epoch 0, which one previous offset could not name"
     );
 }
 

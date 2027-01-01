@@ -258,10 +258,9 @@ pub trait PesSource: Send {
         None
     }
 
-    /// True when `codec_private` is available for every primary video track
-    /// and every AAC track (the latter bounded by a short wait and EOF) —
-    /// callers buffer input frames until this flips, since some output
-    /// formats (MKV) can't write frames without codec init data.
+    /// True when `codec_private` is available for every primary video track and every AAC
+    /// and LPCM track (the audio bounded by a short wait and EOF); callers buffer input
+    /// frames until then, since some formats (MKV) cannot write a track header without it.
     fn headers_ready(&self) -> bool {
         true
     }
@@ -329,12 +328,12 @@ pub trait PesSink: Send {
         Ok(false)
     }
 
-    /// `info().streams` indices this sink PLANNED to carry (and accepted frames for) but
-    /// could not put in the finished container, or wrote unplayable, valid after
-    /// [`finish`](Self::finish). Empty for every sink that writes all it accepted, except
-    /// `mp4://` (audio with no parseable sample entry, known at finish), `m2ts://` (LPCM BD
-    /// LPCM can't carry, known from creation) and `demux://` (AAC or Opus it cannot frame,
-    /// though on disk).
+    /// `info().streams` indices this sink planned to carry but could not put in the finished
+    /// container, or wrote unplayable, valid after [`finish`](Self::finish): `mp4://` audio
+    /// with no usable description, `m2ts://` LPCM or AAC that BD-TS cannot carry, `demux://`
+    /// AAC or Opus it cannot frame, and an MPEG-2 multichannel extension track whose packets
+    /// arrived (every sink with no mapping for it). Tracks the plan already left out are in
+    /// [`crate::fit_report`], not here.
     fn undelivered_streams(&self) -> Vec<usize> {
         Vec::new()
     }
@@ -347,7 +346,7 @@ pub trait PesSink: Send {
 ///
 /// ```text
 /// let mut output = CountingStream::new(libfreemkv::output(dest, &title, None)?);
-/// while let Ok(Some(frame)) = input.read() {
+/// while let Some(frame) = input.read()? {
 ///     output.write(&frame)?;
 ///     let pct = output.bytes_written() as f64 / total as f64;
 /// }

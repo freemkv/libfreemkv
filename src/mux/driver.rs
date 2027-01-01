@@ -84,16 +84,15 @@ pub struct MuxOutcome {
     /// Total PES frame-payload bytes written to the sink (matches the CLI's
     /// `CountingStream::bytes_written`).
     pub bytes_written: u64,
-    /// Cumulative read-error skip *events* (`Stream::errors`).
+    /// Cumulative read-error skip *events* (`PesSource::errors`).
     pub errors: u64,
-    /// Cumulative bytes zero-filled past read errors (`Stream::lost_bytes`).
+    /// Cumulative bytes zero-filled past read errors (`PesSource::lost_bytes`).
     pub lost_bytes: u64,
     /// Number of streams in the muxed title.
     pub streams: usize,
-    /// `title.streams` indices the output sink accepted frames for but could not
-    /// put in the finished container, or wrote unplayable (`Stream::undelivered_streams`):
-    /// `mp4://` audio with no parseable sample entry, `m2ts://` LPCM that BD LPCM can't
-    /// carry, and `demux://` AAC or Opus it cannot frame.
+    /// `title.streams` indices the output planned to carry but could not, or wrote unplayable
+    /// (`PesSink::undelivered_streams`), and a late LPCM track whose layout did not match its
+    /// header. What the plan leaves out beforehand is in [`crate::fit_report`].
     ///
     /// Non-empty means the file does NOT match the pre-mux plan even with `completed = true`. A
     /// caller reporting a successful export must report these too — a lossy outcome is never

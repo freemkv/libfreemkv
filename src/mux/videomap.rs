@@ -1,17 +1,11 @@
-//! `VideoMap` — freemkv's reusable, pure-data per-picture video index ("the
-//! FVI object").
-//!
-//! A [`VideoMap`] is a header (per-title video facts + provenance root) plus an
-//! ordered list of per-picture records: coding truth
-//! ([`PictureInfo`]) plus source provenance ([`SourcePos`]).
-//!
-//! `VideoMap` is PURE DATA — it knows no output format; the `fvi://` sink does the
-//! serialization to the on-disk FVI format.
+//! Pure-data model of freemkv's per-picture video index: the header (per-title video facts
+//! and provenance) and one record per coded picture ([`PictureInfo`] plus [`SourcePos`]).
+//! It knows no output format: `fvi_sink` serializes it.
 
 use crate::disc::{ColorSpace, DiscTitle, Resolution, Stream as DiscStream, VideoStream};
 use crate::mux::codec::PictureInfo;
 use crate::mux::codec::coding::{CodingType, FieldOrder};
-use crate::pes::{PesFrame, SourcePos};
+use crate::pes::SourcePos;
 
 // ── Format constants  ───────────────────────────────.
 
@@ -247,7 +241,7 @@ fn display_aspect_ratio(v: &VideoStream, w: u32, h: u32) -> (u32, u32) {
     }
 }
 
-/// One per-picture index record, distilled from a video [`PesFrame`].
+/// One per-picture index record, distilled from a video [`PesFrame`](crate::pes::PesFrame).
 ///
 /// `coding` is the codec-agnostic per-picture truth ([`PictureInfo`], set by
 /// EVERY video parser that decodes coding — MPEG-2 fully, H.264/HEVC/VC-1 as
@@ -316,54 +310,6 @@ pub fn field_order_label(coding: Option<PictureInfo>) -> Option<&'static str> {
 /// stricter open-GOP clean-RAP precision. (`PictureInfo` carries no GOP closure.)
 pub fn is_random_access(keyframe: bool) -> bool {
     keyframe
-}
-
-/// The reusable video index: a header plus an ordered list of per-picture
-/// records. PURE DATA — serialization lives in the sink that consumes it.
-#[derive(Clone, Debug)]
-pub struct VideoMap {
-    header: MapHeader,
-    records: Vec<PictureRecord>,
-}
-
-impl VideoMap {
-    /// Create an empty map with the header assembled from `title`'s primary
-    /// video stream + the supplied provenance.
-    pub fn new(title: &DiscTitle, source: SourceInfo) -> Self {
-        Self {
-            header: MapHeader::from_title(title, source),
-            records: Vec::new(),
-        }
-    }
-
-    /// The header row.
-    pub fn header(&self) -> &MapHeader {
-        &self.header
-    }
-
-    /// The per-picture records, in coded/arrival order.
-    pub fn records(&self) -> &[PictureRecord] {
-        &self.records
-    }
-
-    /// Append one video frame as the next picture record, pulling the coding
-    /// truth from `frame.coding` and the provenance from `frame.source`. The
-    /// record index `n` is the current record count (coded order). Returns the
-    /// record just appended.
-    pub fn append_frame(&mut self, frame: &PesFrame) -> &PictureRecord {
-        let rec = PictureRecord {
-            n: self.records.len() as u64,
-            coding: frame.coding,
-            keyframe: frame.keyframe,
-            // pts is carried as ns; the highway always sets a presentation time
-            // (0 at start), so emit it. A future source genuinely lacking a PTS
-            // would set None and the writer omits the member.
-            pts_ns: Some(frame.pts),
-            source: frame.source,
-        };
-        self.records.push(rec);
-        self.records.last().expect("just pushed")
-    }
 }
 
 #[cfg(test)]

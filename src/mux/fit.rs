@@ -51,7 +51,8 @@ pub struct FitReport {
 
 /// The pre-mux fit plan of `title` for `dest`. Every stream is either included or
 /// skipped with a reason, except a declared-only MPEG-2 extension track, which is
-/// in neither: whether it is lost is known only once its packets arrive (J23).
+/// in neither: whether it is lost is known only once its packets arrive (J23). `video://`,
+/// `audio://` and `sub://` export one class: streams of the others are in neither list.
 /// `mkv://` skips only codecs Matroska has no CodecID for; the FMKV wire skips nothing.
 pub fn fit_report(dest: &StreamUrl, title: &DiscTitle) -> FitReport {
     match super::pes_output::PesOutput::of(dest) {

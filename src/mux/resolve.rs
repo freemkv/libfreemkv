@@ -61,8 +61,8 @@ pub enum StreamUrl {
     Null,
     /// Per-track elementary-stream output directory (`demux://`). A write-only
     /// sink that fans each track of a title out to its own ES file (plus
-    /// chapters + delay metadata). Like `dir://` it targets a directory; the
-    /// CLI constructs the `DemuxSink` with full options before the mux loop.
+    /// chapters + delay metadata). Like `dir://` it targets a directory;
+    /// [`output`] opens it with the default options.
     Demux { dir: PathBuf },
     /// Video-only per-track output directory (`video://`) — a `demux://`
     /// restricted to video tracks (native elementary streams: `.hevc`, `.h264`,

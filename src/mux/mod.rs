@@ -3,10 +3,11 @@
 //! scheme opens through [`open_source`] / [`input`], every output through [`output`].
 //!
 //! ```text
-//! let mut input = input("iso://Disc.iso", &opts)?;
+//! let ctx = Ctx::default();
+//! let mut input = input("iso://Disc.iso", &InputOptions::default(), &ctx)?;
 //! let title = input.info().clone();
 //! let mut output = output("mkv://Movie.mkv", &title, None)?;
-//! while let Ok(Some(frame)) = input.read() {
+//! while let Some(frame) = input.read()? {
 //!     output.write(&frame)?;
 //! }
 //! output.finish()?;
@@ -39,7 +40,7 @@ pub(crate) mod demux_thread;
 // Pre-0.13 these were `pub`, leaking EBML/TS/network/stdio internals.
 pub(crate) mod ebml;
 /// `fvi://` sink — freemkv's native per-picture video index. A write-only PES sink that emits
-/// one JSON-Lines record per coded picture; reuses the pure-data [`videomap`] model.
+/// one JSON-Lines record per coded picture; records are [`videomap`] types.
 pub(crate) mod fvi_sink;
 pub(crate) mod header_gate;
 pub(crate) mod m2ts;
@@ -71,7 +72,6 @@ pub(crate) mod tsmux;
 pub(crate) mod vfw_pts;
 // Per-picture video index (FVI model) consumed by fvi_sink; pure data,
 // serialization-independent.
-#[allow(dead_code)]
 pub(crate) mod videomap;
 
 /// Bench-only wrappers over the crate-private mux stages. Not API.

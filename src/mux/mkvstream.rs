@@ -1488,7 +1488,7 @@ impl MkvStream {
                     }
                     let mut remaining = size;
                     let mut block: Option<Vec<u8>> = None;
-                    let mut duration_ms: Option<u64> = None;
+                    let mut duration_ticks: Option<u64> = None;
                     // Keyframe-ness of a BlockGroup is carried ONLY by ReferenceBlock's
                     // presence — SimpleBlock's 0x80 bit is reserved (always 0) here,
                     // so reading it broke every MPEG-2 frame (always this path).
@@ -1528,7 +1528,7 @@ impl MkvStream {
                                 }
                             }
                             ebml::BLOCK_DURATION => {
-                                duration_ms = Some(read_uint_bounded(&mut rs.reader, cs)?);
+                                duration_ticks = Some(read_uint_bounded(&mut rs.reader, cs)?);
                             }
                             ebml::REFERENCE_BLOCK => {
                                 // Presence alone is the signal — this Block
@@ -1586,7 +1586,7 @@ impl MkvStream {
                         // ts_scale_ns (1_000_000 for our own 1ms scale, non-default
                         // in foreign MKVs), same scaling PTS uses.
                         let dur_ns =
-                            duration_ms.map(|ticks| ticks.saturating_mul(rs.ts_scale_ns as u64));
+                            duration_ticks.map(|ticks| ticks.saturating_mul(rs.ts_scale_ns as u64));
                         let (frames, lost) = parse_block_counted(
                             block,
                             rs.cluster_ts_ticks,
