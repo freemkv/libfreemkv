@@ -1420,6 +1420,31 @@ fn a_source_that_cannot_give_host_certs_costs_only_its_own() {
     assert_eq!(tags, [1, 2]);
 }
 
+// The disc's own flag is logged while its files are read, before any unlock or login counts.
+#[test]
+fn the_disc_s_bus_encryption_flag_is_logged() {
+    let logged = |mut disc: MemDisc, udf: udf::UdfFs, from| {
+        let (cap, events) = crate::testlog::capture(|| capture(&mut disc, &udf, from));
+        cap.expect("capture");
+        events
+            .iter()
+            .filter(|e| e.field("phase") == Some("disc_bus_encryption"))
+            .map(|e| e.field("flag").unwrap_or("").to_string())
+            .collect::<Vec<_>>()
+    };
+    for from in [CaptureFrom::Live, CaptureFrom::Image] {
+        for (bee, want) in [(true, "set"), (false, "not set")] {
+            let (disc, udf) = disc_with_cert(0x00, bee);
+            assert_eq!(logged(disc, udf, from), [want]);
+        }
+        let mut disc = MemDisc::new();
+        let udf = build_aacs_fs(&mut disc, &[]);
+        let flags = logged(disc, udf, from);
+        assert_eq!(flags.len(), 1);
+        assert!(flags[0].starts_with("unknown"), "{flags:?}");
+    }
+}
+
 // A certificate that cannot be read leaves the bus-encryption flag a guess: the log says so.
 #[test]
 fn an_unreadable_cert_is_said_in_the_verdict() {

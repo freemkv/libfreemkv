@@ -409,6 +409,7 @@
 - DVD whole-disc copy: sectors of a VOB that a damaged folder hides are decrypted when a key fits, else left scrambled and reported. They were decrypted with a wrong key or passed without a word.
 - DVD whole-disc copy of a clear disc starts sooner: the search for keys reads about 100 MB in all, not per title set.
 - DVD: a very fragmented VOB set is no longer refused at half the intended limit, and a crafted disc can no longer keep the key search busy for hours.
+- AACS: the scan log says whether the disc asks for bus encryption, whatever opens the drive.
 
 ## [1.8.15] — 2026-12-30
 

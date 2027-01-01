@@ -287,6 +287,18 @@ pub(super) fn capture(
             "content certificate unreadable: taking the disc as not bus-encrypted; if it is, its streams will not decrypt"
         );
     }
+    // Before the handshake, so the log has it whatever opens the drive, or if nothing does.
+    let flag = match &cc {
+        Some(c) if c.bus_encryption => "set",
+        Some(_) => "not set",
+        None => "unknown (no readable content certificate)",
+    };
+    tracing::info!(
+        target: "freemkv::scan",
+        phase = "disc_bus_encryption",
+        flag,
+        "the disc's bus encryption flag: {flag}"
+    );
     let mkb = mkb_or_empty(reader, udf_fs)?;
     let cert_major = cc.as_ref().map(|c| c.version.major());
     let version = stride_version(udf_fs, reader, cert_major, &mkb)?;
