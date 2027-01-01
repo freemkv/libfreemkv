@@ -212,6 +212,23 @@
 - HD DVD: encrypted content with no key always fails with E7013 and is never blanked as damage. On an HD DVD read as clear, one stray scrambled pack now stops the read with E7013.
 - A keyless whole-disc copy fails with the read error when the file list cannot be read, instead of copying encrypted files as they are.
 - Damaged units right after the first decrypted unit of a file are blanked and counted instead of stopping the rip.
+- Reading a disc's AACS key files from a drive no longer uses the bus key of the disc scanned before it.
+- `SampleRate::hz()` now returns the extension's rate (96 or 192 kHz) for the 48/96 and 48/192 combos, so those DTS-HD tracks are declared, and reported in JSON `sample_rate`, at the rate they play at.
+- A DVD subtitle track is no longer marked forced when some of its packs could not be descrambled.
+- The DVD forced-subtitle check stays within its time limit on discs whose decoy titles are cut slightly differently.
+- A crafted DVD can no longer overflow a title's size.
+- Stopping a folder extraction while it is being planned takes effect at once and creates no folders.
+- Extraction progress reaches 100% when the last file is shorter on the disc than it claims.
+- An HD DVD clip with a damaged start keeps its video track, and MPEG-2 video is no longer taken for VC-1.
+- HD DVD: a title with a second (picture-in-picture) video no longer has it mixed into the main picture. The larger video is listed under its own stream id and the other is named in a warning; demuxed file names carry that id.
+- HD DVD: if the main video moves to another stream id partway through a title, it is followed after 1 MiB.
+- Overlong disc titles are cut to 255 characters.
+- Scanning a Blu-ray with many playlists over the same clip no longer re-reads that clip for each one.
+- Among otherwise equal titles, one with multichannel DTS-HD, Dolby Digital Plus or TrueHD is preferred over a stereo one.
+- One passing drive timeout on an uncached read no longer marks a sector as damaged during a scan.
+- A scan stopped at its very end leaves the drive's bus decryption as it was.
+- Listing a disc's stream file ranges needs far fewer drive commands.
+- HD DVD playlists and Blu-ray disc titles stored as UTF-16 are read.
 
 ## [1.8.15] — 2026-12-30
 
