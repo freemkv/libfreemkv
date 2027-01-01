@@ -645,6 +645,8 @@ impl ExtentWalk {
         self.ctx.halt.check()?;
         let (base, lba, n) = self.last_good.unwrap_or((VRS_LBA, VRS_LBA, 1));
         reader.set_unit_base(base);
+        // A probe delivers nothing: what it blanks was counted when the walk read it.
+        let _probe = super::deferred::hold();
         // Past the drive's cache, which may still hold what it read last.
         let dst = &mut unit[..usize::from(n) * SECTOR_BYTES];
         match reader.read_sectors_fua(lba, n, dst, false, true) {
