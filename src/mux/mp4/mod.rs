@@ -139,7 +139,8 @@ struct Track {
     language: [u8; 2],
     /// Audio sample entry (`ac-3`/`ec-3` + config), built from the first frame.
     audio_entry: Option<Vec<u8>>,
-    /// Audio media timescale (Hz), captured with `audio_entry`.
+    /// Audio media timescale (Hz): the title's rate, or the sample entry's when that is
+    /// unknown (0).
     audio_timescale: u32,
     samples: Vec<Sample>,
 }
@@ -540,7 +541,7 @@ impl<W: Write + Seek + Send> PesSink for Mp4Sink<W> {
         // here used to lose audio silently — finish() now reports that case loudly.
         if self.tracks[slot].media == Media::Audio
             && self.tracks[slot].audio_entry.is_none()
-            && let Some(entry) = audio::dolby_sample_entry(
+            && let Some(entry) = audio::dolby_dts_sample_entry(
                 self.tracks[slot].codec,
                 &frame.data,
                 self.tracks[slot].audio_timescale,

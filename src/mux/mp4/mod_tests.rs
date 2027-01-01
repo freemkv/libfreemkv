@@ -295,7 +295,7 @@ fn audio_track_with_no_parseable_sample_entry_is_dropped_not_emitted_empty() {
     );
     let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
     s.write(&frame(0, 0, true, vec![0xAB; 800])).unwrap();
-    // Not an AC-3 syncframe: dolby_sample_entry cannot parse it, ever.
+    // Not an AC-3 syncframe: dolby_dts_sample_entry cannot parse it, ever.
     let junk = vec![0x5Au8; 64];
     s.write(&frame(1, 0, true, junk.clone())).unwrap();
     s.write(&frame(1, 32_000_000, true, junk.clone())).unwrap();
@@ -347,7 +347,7 @@ fn dropped_audio_track_is_reported_not_just_logged() {
 
     let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
     s.write(&frame(0, 0, true, vec![0xAB; 800])).unwrap();
-    // Not an AC-3 syncframe — `dolby_sample_entry` can never parse it.
+    // Not an AC-3 syncframe — `dolby_dts_sample_entry` can never parse it.
     s.write(&frame(1, 0, true, vec![0x5Au8; 64])).unwrap();
     assert!(
         s.undelivered_streams().is_empty(),

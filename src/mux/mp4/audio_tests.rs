@@ -120,7 +120,7 @@ fn ac3plus_with_a_legacy_syncframe_is_declared_ac3_not_a_zero_rate_ec3() {
     // A Codec::Ac3Plus track whose first syncframe is legacy AC-3 (bsid 8 < 11)
     // has no nominal data rate; an `ec-3` entry built from it would declare
     // 0 kbps, violating ETSI TS 102 366 F.6.1 — emit ac-3/dac3 (Annex F.4) instead.
-    let e = dolby_sample_entry(Codec::Ac3Plus, &ac3_frame_5_1(), 0).expect("entry built");
+    let e = dolby_dts_sample_entry(Codec::Ac3Plus, &ac3_frame_5_1(), 0).expect("entry built");
     assert_eq!(
         &e[4..8],
         b"ac-3",
@@ -141,7 +141,7 @@ fn ec3_entry_declares_a_nonzero_data_rate_decoded_from_the_box() {
     // A real Annex-E syncframe still gets `ec-3` + `dec3`, and the data_rate
     // read back out of the emitted box is the frame's nominal rate, not 0.
     // 128 B / 1536 samples @ 48 kHz = 32 kbit/s.
-    let e = dolby_sample_entry(Codec::Ac3Plus, &eac3_frame_5_1(), 0).expect("entry built");
+    let e = dolby_dts_sample_entry(Codec::Ac3Plus, &eac3_frame_5_1(), 0).expect("entry built");
     assert_eq!(&e[4..8], b"ec-3");
     let i = e
         .windows(4)
@@ -277,7 +277,7 @@ fn dts_core_5_1_and_ddts() {
         48_000
     );
     // Sample entry uses dtsc (no extension in this synthetic frame).
-    let e = dolby_sample_entry(Codec::DtsHdMa, &f, 0).unwrap();
+    let e = dolby_dts_sample_entry(Codec::DtsHdMa, &f, 0).unwrap();
     assert_eq!(&e[4..8], b"dtsc");
 }
 
@@ -287,7 +287,7 @@ fn a_96k_dts_stream_writes_its_max_rate_in_ddts_and_the_family_base_in_the_entry
     let f = vec![
         0x7F, 0xFE, 0x80, 0x01, 0x00, 0x3C, 0x05, 0xF2, 0x77, 0x00, 0x02, 0x00,
     ];
-    let e = dolby_sample_entry(Codec::DtsHdMa, &f, 96_000).unwrap();
+    let e = dolby_dts_sample_entry(Codec::DtsHdMa, &f, 96_000).unwrap();
     assert_eq!(&e[32..34], &48_000u16.to_be_bytes(), "entry samplerate");
     let ddts = e.windows(4).position(|w| w == b"ddts").unwrap();
     assert_eq!(&e[ddts + 4..ddts + 8], &96_000u32.to_be_bytes());
@@ -297,7 +297,7 @@ fn a_96k_dts_stream_writes_its_max_rate_in_ddts_and_the_family_base_in_the_entry
     assert_eq!(ddts_tail(&ddts_box(&c, 96_000))[0] >> 6, 1);
     assert_eq!(ddts_tail(&ddts_box(&c, 48_000))[0] >> 6, 0);
     // A title rate that is not a multiple of the core rate is ignored.
-    let e = dolby_sample_entry(Codec::DtsHdMa, &f, 44_100).unwrap();
+    let e = dolby_dts_sample_entry(Codec::DtsHdMa, &f, 44_100).unwrap();
     let ddts = e.windows(4).position(|w| w == b"ddts").unwrap();
     assert_eq!(&e[ddts + 4..ddts + 8], &48_000u32.to_be_bytes());
 }
@@ -339,7 +339,7 @@ fn dts_ext_sync_inside_core_is_not_a_false_positive() {
     ];
     let c = parse_dts(&f).expect("parses");
     assert!(!c.has_extension, "ext-sync inside core is not an extension");
-    let e = dolby_sample_entry(Codec::DtsHdMa, &f, 0).unwrap();
+    let e = dolby_dts_sample_entry(Codec::DtsHdMa, &f, 0).unwrap();
     assert_eq!(&e[4..8], b"dtsc");
 }
 
@@ -353,7 +353,7 @@ fn dts_ext_sync_at_core_end_is_detected() {
     let c = parse_dts(&f).expect("parses");
     assert_eq!(c.core_size, 9);
     assert!(c.has_extension, "EXSS sync at core end is a real extension");
-    let e = dolby_sample_entry(Codec::DtsHdMa, &f, 0).unwrap();
+    let e = dolby_dts_sample_entry(Codec::DtsHdMa, &f, 0).unwrap();
     assert_eq!(&e[4..8], b"dtsh");
 }
 
@@ -808,7 +808,7 @@ fn dts_ext_sync_in_the_last_core_byte_is_not_an_extension() {
         !c.has_extension,
         "the pattern ends at the core's last byte, inside it"
     );
-    let e = dolby_sample_entry(Codec::Dts, &f, 0).expect("entry built");
+    let e = dolby_dts_sample_entry(Codec::Dts, &f, 0).expect("entry built");
     assert_eq!(&e[4..8], b"dtsc");
 }
 
@@ -922,7 +922,7 @@ fn dependent_frame_lrs_rrs() -> Vec<u8> {
 
 // (fourcc, channelcount, dec3 payload) of the entry built for one access unit.
 fn ddplus_entry(au: &[u8]) -> ([u8; 4], u16, Option<Vec<u8>>) {
-    let e = dolby_sample_entry(Codec::Ac3Plus, au, 0).expect("entry built");
+    let e = dolby_dts_sample_entry(Codec::Ac3Plus, au, 0).expect("entry built");
     let dec3 = e.windows(4).position(|w| w == b"dec3").map(|i| {
         let size = u32::from_be_bytes([e[i - 4], e[i - 3], e[i - 2], e[i - 1]]) as usize;
         e[i + 4..i - 4 + size].to_vec()

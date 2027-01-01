@@ -40,7 +40,8 @@ use crate::consts::BD_SOURCE_PACKET_BYTES;
 /// Metadata embedded in an m2ts file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct M2tsMeta {
-    /// Format version.
+    /// JSON layout version, always 1. Whether frames carry the DiscardPadding extension is the
+    /// header's version byte, read into [`frame_padding`](Self::frame_padding).
     pub v: u8,
     /// Title name (e.g. filename stem or disc title).
     #[serde(default)]

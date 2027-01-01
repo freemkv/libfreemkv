@@ -16,8 +16,7 @@ use crate::disc::Codec;
 const FSCOD_RATES: [u32; 3] = [48_000, 44_100, 32_000];
 /// E-AC-3 reduced rates indexed by `fscod2` (byte-4 bits 5-4) when `fscod == 3`.
 const EAC3_REDUCED_RATES: [u32; 4] = [24_000, 22_050, 16_000, 48_000];
-/// Base channel count per `acmod` (A/52 Table 5.8), before the LFE.
-pub(super) const ACMOD_CHANNELS: [u8; 8] = [2, 1, 2, 3, 3, 4, 4, 5];
+pub(super) use crate::mux::codec::ac3::ACMOD_CHANNELS;
 // Lowest `bsid` that is Annex-E (E-AC-3); 8 is AC-3, 9/10 are Annex D.
 const EAC3_MIN_BSID: u8 = 11;
 /// Width of the `dec3` `data_rate` field in bits (ETSI TS 102 366 Annex F.6.1).
@@ -191,7 +190,7 @@ fn syncframe_bytes(f: &[u8]) -> usize {
         return 0;
     }
     if (f[5] >> 3) & 0x1F >= EAC3_MIN_BSID {
-        (((usize::from(f[2] & 0x07) << 8) | usize::from(f[3])) + 1) * 2
+        crate::mux::codec::ac3::eac3_frame_size(f)
     } else {
         crate::mux::codec::ac3::ac3_frame_size(f)
     }
@@ -280,7 +279,8 @@ pub(super) fn dac3_box(c: &DolbyConfig) -> Vec<u8> {
 /// The `dec3` config box (ETSI TS 102 366 Annex F.6): one independent substream and its
 /// dependents. data_rate(13) num_ind_sub(3) fscod(2) bsid(5) reserved(1) asvc(1) bsmod(3)
 /// acmod(3) lfeon(1) reserved(3) num_dep_sub(4), then chan_loc(9) or reserved(1).
-// data_rate must be non-zero; only parse_eac3 computes one.
+// data_rate must be non-zero: parse_eac3 computes it, and parse_frame_set for an access unit
+// with dependent substreams.
 pub(super) fn dec3_box(c: &DolbyConfig) -> Vec<u8> {
     let mut v: u64 = 0;
     let mut push = |val: u64, bits: u32| v = (v << bits) | (val & ((1u64 << bits) - 1));
@@ -526,7 +526,7 @@ fn dts_entry_rate(max_rate: u32) -> u32 {
 /// The MP4 AudioSampleEntry for a Dolby or DTS frame, or `None` when the codec is neither or
 /// the frame does not parse. AAC and MPEG audio use [`mpeg_sample_entry`]; [`audio_fits`] says
 /// which codecs are muxable. `stream_hz` is the title's rate for the track (0 if unknown).
-pub(super) fn dolby_sample_entry(
+pub(super) fn dolby_dts_sample_entry(
     codec: Codec,
     first_frame: &[u8],
     stream_hz: u32,

@@ -130,9 +130,16 @@ pub(crate) fn title_json(title: &DiscTitle) -> serde_json::Value {
     // it's the selected main feature). A `json://` sink sees ONE `DiscTitle` with no
     // disc view, so both are fixed `0`/`false`; authoritative values live on `DiscProfile::from_disc`.
     let profile = TitleProfile::from_title(title, 0, false);
-    // Serializing a plain-scalar struct is infallible; an empty object stands in rather than
-    // a panic.
-    let mut doc = serde_json::to_value(&profile).unwrap_or_else(|_| json!({}));
+    // Serializing a plain-scalar struct does not fail. If it ever does, the document lacks the
+    // profile's fields, and that is logged.
+    let mut doc = serde_json::to_value(&profile).unwrap_or_else(|e| {
+        tracing::warn!(
+            target: "mux",
+            error = %e,
+            "json: the title profile did not serialize; its fields are missing"
+        );
+        json!({})
+    });
     // Restore per-stream detail the flat `TitleProfile` VIEW omits (pid, colour
     // signalling, sample rate, raw purpose/qualifier, etc.). Rather than widen that
     // shared type, enrich straight from the source Title, in `from_title`'s kind order.
@@ -280,7 +287,7 @@ pub struct JsonSink {
 impl JsonSink {
     /// Writes the title's metadata to `f`, its destination.
     pub fn create(mut f: File, title: &DiscTitle) -> io::Result<Self> {
-        // Infallible in practice, but propagate rather than silently write "{}".
+        // A document that cannot be encoded is an error, not an empty file.
         // `NoMetadata` (E9008), not `MkvInvalid` — the latter's skippable-stub
         // ruling would wrongly swallow a real encode failure as an empty nav stub.
         let doc = serde_json::to_string_pretty(&title_json(title))

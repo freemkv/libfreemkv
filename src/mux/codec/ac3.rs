@@ -689,7 +689,7 @@ fn frame_duration_ns(data: &[u8], bsid: u8) -> u64 {
 
 // Base channel count per AC-3 `acmod` (A/52 Table 5.8), BEFORE the LFE; add 1 when `lfeon` is
 // set.
-const ACMOD_CHANNELS: [u8; 8] = [2, 1, 2, 3, 3, 4, 4, 5];
+pub(crate) const ACMOD_CHANNELS: [u8; 8] = [2, 1, 2, 3, 3, 4, 4, 5];
 
 // Decode the channel count of an (E-)AC-3 frame from its bitstream `acmod` + `lfeon` (A/52
 // §5.3.2 BSI) — the AUTHORITATIVE count over the unreliable DVD IFO nibble.
@@ -751,7 +751,7 @@ fn get_bsid(data: &[u8]) -> u8 {
 }
 
 /// Calculate E-AC-3 frame size in bytes from the frmsiz field.
-fn eac3_frame_size(data: &[u8]) -> usize {
+pub(crate) fn eac3_frame_size(data: &[u8]) -> usize {
     if data.len() < 4 {
         return 0;
     }
