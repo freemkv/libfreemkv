@@ -558,7 +558,9 @@ impl Drop for WritebackFile {
             && !self.sync_failed
             && !self.flush.gave_up()
             && self.check_writeback().is_ok();
-        // No release is safe here: a later run may already have this file open.
+        // `release_reservation` skips it by the same `trims_now`: the flush is busy, slow or given
+        // up, or a sync or write failed. Without `late` nobody releases it after this: a later run
+        // may already have the file open.
         if self.hinted && !late && !self.trims_now() {
             tracing::warn!(target: "mux", "WritebackFile size-hint reservation kept: the file may hold more disk space than its length");
         }

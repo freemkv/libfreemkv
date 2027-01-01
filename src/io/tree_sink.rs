@@ -598,10 +598,10 @@ pub(crate) fn probe_case_insensitive(
     insensitive
 }
 
-/// A process-unique, lowercase-hex token for the case-probe name. No
-/// `rand` dependency: a monotonic counter (distinguishes concurrent same-process
-/// probes) mixed with the pid and a nanosecond clock (distinguishes processes /
-/// runs). Hex digits are case-foldable, which the probe relies on.
+/// A process-unique, lowercase-hex token for the names of the probe files (case probe, same-folder
+/// probe). No `rand` dependency: a monotonic counter (distinguishes concurrent same-process
+/// probes) mixed with the pid and a nanosecond clock (distinguishes processes / runs). Hex digits
+/// are case-foldable, which the case probe relies on.
 pub(crate) fn unique_probe_token() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);

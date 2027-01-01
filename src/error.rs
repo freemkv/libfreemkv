@@ -378,6 +378,7 @@ pub enum Error {
     DeviceNotReady {
         path: String,
     },
+    /// Reserved: nothing in this crate returns it. The code stays so the number is not reused.
     DeviceResetFailed {
         path: String,
     },
@@ -589,26 +590,36 @@ pub enum Error {
 
     // AACS (7xxx)
     AacsNoKeys,
+    /// Reserved: nothing in this crate returns it. The code stays so the number is not reused.
     AacsCertShort,
+    /// Reserved: nothing in this crate returns it. The code stays so the number is not reused.
     AacsAgidAlloc,
+    /// Reserved: nothing in this crate returns it. The code stays so the number is not reused.
     AacsCertRejected,
+    /// Reserved: nothing in this crate returns it. The code stays so the number is not reused.
     AacsCertRead,
     /// The drive's own AACS certificate failed the check of its signature or type. No host
     /// certificate can log in to such a drive.
     AacsCertVerify,
     AacsKeyRead,
+    /// Reserved: nothing in this crate returns it. The code stays so the number is not reused.
     AacsKeyRejected,
+    /// Reserved: nothing in this crate returns it. The code stays so the number is not reused.
     AacsKeyVerify,
+    /// Reserved: nothing in this crate returns it. The code stays so the number is not reused.
     AacsVidRead,
+    /// Reserved: nothing in this crate returns it. The code stays so the number is not reused.
     AacsVidMac,
+    /// Reserved: nothing in this crate returns it. The code stays so the number is not reused.
     AacsDataKey,
     DecryptFailed,
+    /// Reserved: nothing in this crate returns it. The code stays so the number is not reused.
     CssAuthFailed,
     /// The drive refused the host certificate of every key source that had a valid one,
     /// mostly because its revocation list names them.
     AacsHostCertRejected,
-    /// Drive cannot be put into raw-read mode and standard AACS cert
-    /// auth failed. No path to decryption remains.
+    /// Reserved: nothing in this crate returns it. It stood for a drive that has no raw-read mode and
+    /// refuses the AACS login; the code stays so the number is not reused.
     AacsRawReadUnsupported,
     /// Volume ID could not be retrieved from the drive (neither via cert
     /// auth nor via the alternate VID read path). Downstream of step 1
@@ -1459,8 +1470,8 @@ impl From<Error> for std::io::Error {
         let code = e.code();
         // Map our error categories to io::ErrorKind
         let kind = match code {
-            // Device access-denied semantics map to PermissionDenied;
-            // the rest of the 1xxx block is "device absent" -> NotFound.
+            // A device that refuses access is PermissionDenied. The rest of the 1xxx block is a drive
+            // that cannot be used: absent, not ready, or without a SCSI interface -> NotFound.
             E_DEVICE_PERMISSION | E_DEVICE_LOCKED => std::io::ErrorKind::PermissionDenied,
             1000..=1999 => std::io::ErrorKind::NotFound,
             2000..=2999 => std::io::ErrorKind::Unsupported,
