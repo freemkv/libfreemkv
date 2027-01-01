@@ -22,6 +22,8 @@ pub struct DvdSubParser {
     /// In-progress SPU reassembly: (facts of the PES that STARTED it, declared SPU_size, bytes).
     /// An SPU spans PES packets, so its timestamp and source offset are the opening packet's.
     pending: Option<(super::pesbuf::PesFacts, usize, Vec<u8>)>,
+    /// Units whose length was not the one they declare.
+    mismatched: u64,
 }
 
 impl DvdSubParser {
@@ -29,6 +31,7 @@ impl DvdSubParser {
         Self {
             codec_data,
             pending: None,
+            mismatched: 0,
         }
     }
 
@@ -46,13 +49,15 @@ impl DvdSubParser {
         // borrow through `?` rather than a prod `unwrap()` on a fact the
         // compiler can't see across the two lines.
         let (facts, size, data) = self.pending.take()?;
-        if data.len() < size {
-            tracing::warn!(
-                target: "mux",
-                have = data.len(),
-                declared = size,
-                "dvdsub: emitting a truncated subpicture unit"
-            );
+        // One pad byte is allowed. A longer unit was completed with another one's bytes.
+        if data.len() < size || data.len() > size + 1 {
+            let have = data.len();
+            if self.mismatched == 0 {
+                tracing::warn!(target: "mux", have, declared = size, "dvdsub: a subpicture unit does not have its declared size; it is emitted as it is");
+            } else {
+                tracing::debug!(target: "mux", have, declared = size, "dvdsub: a subpicture unit does not have its declared size; it is emitted as it is");
+            }
+            self.mismatched += 1;
         }
         // Guaranteed Some: `pending` is only ever created from a PES with
         // `pts.is_some()` (L054 dropped the no-PTS orphan path), so this
@@ -166,7 +171,11 @@ impl CodecParser for DvdSubParser {
     fn flush(&mut self) -> Vec<Frame> {
         // At EOF, emit whatever SPU bytes remain even if the declared size was
         // never reached (truncated final subtitle is better than dropping it).
-        self.take_if_complete(true).into_iter().collect()
+        let last = self.take_if_complete(true);
+        if self.mismatched > 1 {
+            tracing::warn!(target: "mux", units = self.mismatched, "dvdsub: subpicture units did not have their declared size");
+        }
+        last.into_iter().collect()
     }
 
     fn codec_private(&self) -> Option<Vec<u8>> {
