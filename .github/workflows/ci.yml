@@ -18,6 +18,12 @@ concurrency:
   group: "${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version') && format('-{0}', github.sha) || '' }}"
   cancel-in-progress: true
 
+# For a runner without rustup, whose own mirror may be http, whose user may not own HOME and whose
+# /tmp may not run programs (hence TMPDIR where the toolchain is installed).
+env:
+  RUSTUP_UPDATE_ROOT: https://static.rust-lang.org/rustup
+  RUSTUP_INIT_SKIP_SUDO_CHECK: "yes"
+
 # Runner: a job listed in CI_NATIVE, else in CI_LINUX_ARM (comma-separated, no spaces), runs on our
 # own machines. Entries are the names runs-on tests, not always job ids. Unlisted and forks: GitHub.
 jobs:
@@ -96,10 +102,14 @@ jobs:
           self: libfreemkv
       - uses: ./libfreemkv/.github/actions/c-compiler
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        env:
+          TMPDIR: ${{ runner.temp }}
         with:
           toolchain: stable
           components: clippy
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        env:
+          TMPDIR: ${{ runner.temp }}
         with:
           toolchain: ${{ needs.resolve-msrv.outputs.v }}
           components: rustfmt
@@ -129,6 +139,8 @@ jobs:
           self: libfreemkv
       - uses: ./libfreemkv/.github/actions/c-compiler
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        env:
+          TMPDIR: ${{ runner.temp }}
         with:
           toolchain: ${{ needs.resolve-msrv.outputs.v }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
@@ -176,6 +188,8 @@ jobs:
           self: libfreemkv
       - uses: ./libfreemkv/.github/actions/c-compiler
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        env:
+          TMPDIR: ${{ runner.temp }}
         with:
           toolchain: ${{ needs.resolve-msrv.outputs.v }}
           components: clippy
@@ -197,9 +211,6 @@ jobs:
     if: needs.resolve-msrv.outputs.bump != 'true'
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_NATIVE), ',deny,') && '["self-hosted","native"]' || (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',deny,') && '["self-hosted","linux-arm"]' || '"ubuntu-latest"') }}
     timeout-minutes: 15
-    env:
-      # A runner's own mirror may be http, which the rustup installer refuses.
-      RUSTUP_UPDATE_ROOT: https://static.rust-lang.org/rustup
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -210,6 +221,8 @@ jobs:
           patch: freemkv-unlock
           self: libfreemkv
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        env:
+          TMPDIR: ${{ runner.temp }}
         with:
           toolchain: stable
       - uses: taiki-e/install-action@4ce04ff71051d1d43b3c1166c70c1e8a958d8dc9 # v2
@@ -276,6 +289,8 @@ jobs:
       # satisfies the highest dependent floor (the library's own lower MSRV, which
       # the `test` job verifies, cannot compile them).
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        env:
+          TMPDIR: ${{ runner.temp }}
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
@@ -314,6 +329,8 @@ jobs:
           self: libfreemkv
       - uses: ./libfreemkv/.github/actions/c-compiler
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        env:
+          TMPDIR: ${{ runner.temp }}
         with:
           toolchain: ${{ needs.resolve-msrv.outputs.v }}
           components: llvm-tools-preview
