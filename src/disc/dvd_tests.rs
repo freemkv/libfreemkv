@@ -2030,8 +2030,8 @@ const FOUR_CELLS: [(u32, u32, u8, u8); 4] = [
     (300, 399, 0x00, 0x10),
 ];
 
-// Chapter names follow the part-of-title table: two named chapters starting at programs
-// 1 and 3 name those marks, and the marks between keep their ordinals.
+// Chapters are the parts of title: two of them starting at programs 1 and 3 give two
+// marks, each with its name.
 #[test]
 fn scan_dvd_titles_names_the_program_each_chapter_starts_at() {
     let vts = with_ptt(
@@ -2039,19 +2039,22 @@ fn scan_dvd_titles_names_the_program_each_chapter_starts_at() {
         &[(1, 1), (1, 3)],
     );
     let t = scan_vts_named(vts, 2, &[b"Opening", b"Finale"]);
-    assert_eq!(names(&t), ["Opening", "2", "Finale", "4"]);
+    assert_eq!(names(&t), ["Opening", "Finale"]);
 }
 
 // A chapter in another PGC, or two on one program, cannot be placed: no names.
 #[test]
 fn scan_dvd_titles_drops_names_it_cannot_place() {
-    for parts in [[(1, 1), (2, 1)], [(1, 2), (1, 2)]] {
+    for (parts, want) in [
+        ([(1, 1), (2, 1)], &["1"][..]),
+        ([(1, 2), (1, 2)], &["1", "2", "3", "4"][..]),
+    ] {
         let vts = with_ptt(
             build_vts_cells(1000, 0x00, &FOUR_CELLS, &[1, 2, 3, 4]),
             &parts,
         );
         let t = scan_vts_named(vts, 2, &[b"Opening", b"Finale"]);
-        assert_eq!(names(&t), ["1", "2", "3", "4"], "{parts:?}");
+        assert_eq!(names(&t), want, "{parts:?}");
     }
 }
 
@@ -3472,4 +3475,55 @@ fn only_titles_sharing_over_half_their_sectors_are_versions() {
             "{shared} of 200 shared"
         );
     }
+}
+
+#[test]
+fn scan_dvd_titles_starts_at_the_first_parts_program() {
+    let vts = with_ptt(
+        build_vts_cells(1000, 0x00, &FOUR_CELLS, &[1, 2, 3, 4]),
+        &[(1, 3), (1, 4)],
+    );
+    let t = scan_vts(vts, 2);
+    assert_eq!(t.extents.len(), 2);
+    assert_eq!(t.extents[0].start_lba, 9000 + 1000 + 200);
+    assert!((t.duration_secs - 20.0).abs() < 0.01, "{}", t.duration_secs);
+    let marks: Vec<f64> = t.chapters.iter().map(|c| c.time_secs).collect();
+    assert_eq!(marks, [0.0, 10.0]);
+}
+
+#[test]
+fn scan_dvd_titles_marks_a_chapter_per_part() {
+    let vts = with_ptt(
+        build_vts_cells(1000, 0x00, &FOUR_CELLS, &[1, 2, 3, 4]),
+        &[(1, 1), (1, 3)],
+    );
+    let t = scan_vts(vts, 2);
+    let marks: Vec<f64> = t.chapters.iter().map(|c| c.time_secs).collect();
+    assert_eq!(marks, [0.0, 20.0]);
+}
+
+#[test]
+fn an_ifo_that_lists_no_titles_uses_its_bup() {
+    let mut disc = MemDisc::new();
+    let file = |name: &str, icb_lba, data_lba, contents| FileSpec {
+        name: name.into(),
+        icb_lba,
+        data_lba,
+        contents,
+    };
+    let udf = build_video_ts_fs(
+        &mut disc,
+        &[
+            file("VIDEO_TS.IFO", 60, 5000, build_vmg(&[])),
+            file("VIDEO_TS.BUP", 61, 5500, build_vmg(&[(1, 1, 1)])),
+            file(
+                "VTS_01_0.IFO",
+                62,
+                6000,
+                build_vts(0, 0x00, &[], &[], &[(0, 9)], false),
+            ),
+        ],
+    );
+    let (titles, _, _) = Disc::scan_dvd_titles(&mut disc, &udf, None).expect("scan");
+    assert_eq!(titles.len(), 1);
 }

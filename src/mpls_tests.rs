@@ -898,6 +898,7 @@ fn truncated_stream_entry_stops_without_panic() {
     // Only the first parsed; second aborted the loop.
     assert_eq!(pl.streams.len(), 1);
     assert_eq!(pl.streams[0].pid, 0x1011);
+    assert!(pl.truncated);
 }
 
 // PID must be bounded by the entry's declared se_end, not item.len(): a
@@ -1486,6 +1487,7 @@ fn stream_attributes_past_item_end_are_dropped() {
     let data = build_mpls_raw_items(&[item_with_stn(1, &[se])]);
     let pl = parse(&data).expect("parse");
     assert!(pl.streams.is_empty());
+    assert!(pl.truncated);
 }
 
 #[test]
@@ -1746,4 +1748,86 @@ fn stn_entries_with_an_impossible_pid_are_dropped() {
         .collect();
     let pl = parse(&build_mpls_raw_items(&items)).expect("parse");
     assert_eq!(pl.streams.len(), 0x1FFE);
+}
+
+fn mpls_warns(events: &[crate::testlog::CapturedEvent]) -> Vec<&crate::testlog::CapturedEvent> {
+    events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.target == "freemkv::mpls")
+        .collect()
+}
+
+#[test]
+fn marks_follow_their_play_item_when_an_earlier_one_is_dropped() {
+    let mut data = build_mpls_raw_items(&[
+        vec![0u8; 10],
+        play_item_20(b"00002", 1, 0, 9000),
+        play_item_20(b"00003", 1, 0, 9000),
+    ]);
+    let mark_start = data.len() as u32;
+    data[12..16].copy_from_slice(&mark_start.to_be_bytes());
+    data.extend_from_slice(&30u32.to_be_bytes());
+    data.extend_from_slice(&2u16.to_be_bytes());
+    for item in [1u16, 2] {
+        data.extend_from_slice(&[0, 1]);
+        data.extend_from_slice(&item.to_be_bytes());
+        data.extend_from_slice(&[0u8; 10]);
+    }
+    let pl = parse(&data).expect("parse");
+    let refs: Vec<u16> = pl.marks.iter().map(|m| m.play_item_ref).collect();
+    assert_eq!(refs, [0, 1]);
+}
+
+#[test]
+fn an_item_that_ends_inside_its_stream_table_marks_the_playlist_truncated() {
+    let mut item = play_item_20(b"00001", 1, 0, 9000);
+    item.resize(40, 0);
+    let pl = parse(&build_mpls_raw_items(&[item])).expect("parse");
+    assert!(pl.truncated);
+}
+
+#[test]
+fn a_short_mark_table_is_reported() {
+    let mark = |timestamp| TestMark {
+        mark_type: 1,
+        play_item_ref: 0,
+        timestamp,
+    };
+    let mut data = build_mpls_with_marks(
+        &[(b"00001", 1, 0, 9000000)],
+        (0, 0, 0, 0, 0, 0, 0, 0),
+        &[],
+        &[mark(100), mark(200)],
+    );
+    let at = u32::from_be_bytes([data[12], data[13], data[14], data[15]]) as usize;
+    data[at + 4..at + 6].copy_from_slice(&30u16.to_be_bytes());
+    let (pl, events) = crate::testlog::capture(|| parse(&data).expect("parse"));
+    assert_eq!(pl.marks.len(), 2);
+    assert!(!pl.truncated);
+    assert_eq!(mpls_warns(&events).len(), 1, "{events:?}");
+}
+
+// A primary-audio entry of stream_entry type 2 (sub-path sub-clip), PID 0x1100.
+fn sub_path_audio_entry() -> Vec<u8> {
+    let mut se = vec![5, STREAM_ENTRY_SUBPATH_SUBCLIP, 0xAA, 0xBB, 0x11, 0x00];
+    se.extend_from_slice(&[5, 0x83, (6 << 4) | 1, b'e', b'n', b'g']);
+    se
+}
+
+#[test]
+fn a_sub_path_clip_stream_is_reported_once() {
+    let item = || {
+        item_with_counts(
+            b"00001",
+            9000,
+            [0, 1, 0, 0, 0, 0, 0, 0],
+            &[sub_path_audio_entry()],
+        )
+    };
+    let data = build_mpls_raw_items(&[item(), item()]);
+    let (pl, events) = crate::testlog::capture(|| parse(&data).expect("parse"));
+    assert_eq!(pl.streams.len(), 1);
+    let warns = mpls_warns(&events);
+    assert_eq!(warns.len(), 1, "{events:?}");
+    assert_eq!(warns[0].field("streams"), Some("1"));
 }

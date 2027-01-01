@@ -2811,3 +2811,130 @@ fn parse_vts_returns_the_bus_error_when_the_bup_could_hold_more_titles() {
     }
     assert_eq!(parse(bad_sector).ok(), Some(1));
 }
+
+// ── Part-of-title table bounds ───────────────────────────────────────
+
+// A VTS_PTT_SRPT with each title's (pgcn, pgn) list, the lists packed in title order.
+fn ptt_table(titles: &[&[(u16, u16)]]) -> Vec<u8> {
+    let head = 8 + titles.len() * 4;
+    let mut d = vec![0u8; head];
+    d[0..2].copy_from_slice(&(titles.len() as u16).to_be_bytes());
+    for (i, parts) in titles.iter().enumerate() {
+        let at = d.len() as u32;
+        d[8 + i * 4..12 + i * 4].copy_from_slice(&at.to_be_bytes());
+        for (pgcn, pgn) in parts.iter() {
+            d.extend_from_slice(&pgcn.to_be_bytes());
+            d.extend_from_slice(&pgn.to_be_bytes());
+        }
+    }
+    let last = (d.len() - 1) as u32;
+    d[4..8].copy_from_slice(&last.to_be_bytes());
+    d
+}
+
+// Byte 0 of `data` is unused: a table offset of 0 means absent.
+fn behind_8_bytes(table: &[u8]) -> Vec<u8> {
+    let mut data = vec![0u8; 8];
+    data.extend_from_slice(table);
+    data
+}
+
+#[test]
+fn parts_end_at_the_tables_last_byte() {
+    let parts: Vec<(u16, u16)> = (1..=10).map(|n| (1, n)).collect();
+    let mut table = ptt_table(&[parts.as_slice(), &[]]);
+    // Title 2's offset lies past the table's last byte, and other bytes follow it.
+    let past = (table.len() + 0x100) as u32;
+    table[12..16].copy_from_slice(&past.to_be_bytes());
+    let mut data = behind_8_bytes(&table);
+    data.resize(0x200, 0x11);
+    assert_eq!(ptt_srpt_parts(&data, 8, 1), Some(parts));
+}
+
+#[test]
+fn a_part_list_past_the_ptt_limit_is_unreadable() {
+    let parts = vec![(1u16, 1u16); 2000];
+    let data = behind_8_bytes(&ptt_table(&[parts.as_slice()]));
+    assert_eq!(ptt_srpt_parts(&data, 8, 1), None);
+}
+
+#[test]
+fn a_title_whose_offset_is_the_next_ones_has_no_parts() {
+    let table = ptt_table(&[&[], &[(1, 1), (1, 2)]]);
+    assert_eq!(table[8..12], table[12..16], "equal offsets");
+    let data = behind_8_bytes(&table);
+    assert_eq!(ptt_srpt_parts(&data, 8, 1), None);
+    assert_eq!(ptt_srpt_pgc_index(&data, 8, 1), None);
+    assert_eq!(ptt_srpt_parts(&data, 8, 2), Some(vec![(1, 1), (1, 2)]));
+    assert_eq!(ptt_srpt_pgc_index(&data, 8, 2), Some(0));
+}
+
+// A title that starts inside its PGC: the cells cut from it are still within its reach.
+#[test]
+fn cells_before_the_first_part_stay_within_reach() {
+    let cells: Vec<(u8, [u8; 4], u32, u32)> = (0..4u32)
+        .map(|i| (0x00, bcd_secs(10), i * 100, i * 100 + 99))
+        .collect();
+    let pgc = build_pgc(bcd_secs(40), &cells, &[1, 2, 3, 4], None);
+    let mut data = build_pgcit(&[pgc]);
+    let ptt_at = data.len();
+    data.extend_from_slice(&ptt_table(&[&[(1, 3), (1, 4)]]));
+    let titles = parse_pgcit(&data, 0, ptt_at, &[(2, 1)]).unwrap();
+    assert_eq!(titles[0].cells[0].first_sector, 200);
+    let reach = titles[0].reach.as_ref().expect("a bounded reach");
+    assert_eq!(reach.beyond, vec![(0, 99), (100, 199)]);
+}
+
+// ── Backup copies ────────────────────────────────────────────────────
+
+#[test]
+fn a_lost_ifo_anchors_the_bup_at_the_first_vob() {
+    let (_, good) = bup_fixture();
+    let (mut disc, udf) = video_ts_disc(vec![
+        ("VTS_01_0.BUP", good),
+        ("VTS_01_1.VOB", vec![0u8; 2048]),
+    ]);
+    let ts = parse_vts(&mut disc, &udf, 1, &[(1, 1), (1, 2)]).expect("BUP used");
+    let lba = udf
+        .file_start_lba(&mut disc, "/VIDEO_TS/VTS_01_1.VOB")
+        .unwrap();
+    assert_eq!(ts.vob_start_sector, lba);
+}
+
+#[test]
+fn a_bup_with_a_part_table_beats_an_ifo_without() {
+    let two = vec![
+        build_pgc(bcd_secs(11), &[(0x00, bcd_secs(11), 0, 9)], &[], None),
+        build_pgc(bcd_secs(22), &[(0x00, bcd_secs(22), 50, 59)], &[], None),
+    ];
+    let good = build_vts_ifo(0, 0, &two, Some(&[2, 1]));
+    let mut wiped = good.clone();
+    wiped[3 * 2048..4 * 2048].fill(0);
+    let (mut disc, udf) = video_ts_disc(vec![("VTS_01_0.IFO", wiped), ("VTS_01_0.BUP", good)]);
+    let ts = parse_vts(&mut disc, &udf, 1, &[(1, 1), (1, 2)]).expect("vts");
+    assert_eq!(ts.titles[0].duration_secs, 22.022);
+}
+
+// ── Video attributes ─────────────────────────────────────────────────
+
+#[test]
+fn video_attr_reads_the_mpeg_version() {
+    let codec = |b0: u8| {
+        let mut data = vec![0u8; 0x204];
+        data[0x200] = b0;
+        parse_video_attr(&data).unwrap().codec
+    };
+    assert_eq!(codec(0x0C), Codec::Mpeg1);
+    assert_eq!(codec(0x4C), Codec::Mpeg2);
+    assert_eq!(codec(0x00), Codec::Mpeg2, "two zero bytes are unspecified");
+}
+
+#[test]
+fn a_reduced_picture_size_is_reported() {
+    let mut data = vec![0u8; 0x204];
+    data[0x200] = 0x4C;
+    data[0x201] = 0x04;
+    let (_, events) = crate::testlog::capture(|| parse_video_attr(&data).unwrap());
+    let warns = events.iter().filter(|e| e.level == tracing::Level::WARN);
+    assert_eq!(warns.count(), 1, "{events:?}");
+}

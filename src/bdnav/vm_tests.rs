@@ -470,3 +470,49 @@ fn power_on_psr_defaults_are_visible_to_compares() {
         assert_eq!(got, Some(1), "PSR{psr} != {want:#x}");
     }
 }
+
+// `cmp PSR{psr} == want`, immediate: the next command is skipped when false.
+fn cmp_psr_eq(psr: u32, want: u32) -> [u8; 12] {
+    cmd((2 << 5) | (1 << 3), 0x40, 0x02, 0, 0x8000_0000 | psr, want)
+}
+
+#[test]
+fn a_pick_that_depends_on_the_region_abstains() {
+    let d = build(&[&[cmp_psr_eq(20, 1), play_pl(800), play_pl(801)]]);
+    let mobjs = mobj::parse(&d).unwrap();
+    let index = idx(PlaybackObj::Hdmv { id_ref: 0 }, vec![]);
+    assert_eq!(resolve(&index, &mobjs, &|id| id == 800 || id == 801), None);
+}
+
+#[test]
+fn a_pick_that_depends_on_the_language_abstains() {
+    let d = build(&[&[cmp_psr_eq(16, 0x65_6e67), play_pl(800), play_pl(801)]]);
+    let mobjs = mobj::parse(&d).unwrap();
+    let index = idx(PlaybackObj::Hdmv { id_ref: 0 }, vec![]);
+    assert_eq!(resolve(&index, &mobjs, &|id| id == 800 || id == 801), None);
+}
+
+#[test]
+fn a_title_jump_sets_the_title_number_register() {
+    let d = build(&[
+        &[jump_title(1)],
+        &[cmp_psr_eq(4, 1), play_pl(800), play_pl(802)],
+    ]);
+    let mobjs = mobj::parse(&d).unwrap();
+    let title = PlaybackObj::Hdmv { id_ref: 1 };
+    let index = idx(PlaybackObj::Hdmv { id_ref: 0 }, vec![title, title]);
+    assert_eq!(resolve(&index, &mobjs, &|_| true), Some(800));
+}
+
+// BRANCH / JUMP / RESUME, no operands.
+fn resume() -> [u8; 12] {
+    cmd(1, 0x04, 0, 0, 0, 0)
+}
+
+#[test]
+fn resume_returns_to_the_command_after_the_call() {
+    let d = build(&[&[call_object(1), play_pl(800)], &[resume(), play_pl(900)]]);
+    let mobjs = mobj::parse(&d).unwrap();
+    let index = idx(PlaybackObj::Hdmv { id_ref: 0 }, vec![]);
+    assert_eq!(resolve(&index, &mobjs, &|_| true), Some(800));
+}
