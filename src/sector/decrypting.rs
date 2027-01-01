@@ -60,6 +60,8 @@ pub struct DecryptingSectorSource<S: SectorSource> {
     detect: Option<Box<StageOptions>>,
     /// Loose BD-TS: a CPI-flagged unit that is clean TS is clear (its flag is stale).
     stale_cpi: bool,
+    /// A loose file: the sector after the last read, when that read ended off the unit grid.
+    slipped_to: Option<u32>,
     /// A PS the crack left keyless: a scrambled pack is keyed, refused (E7023) when it is proven
     /// ciphertext, else passed as it is. In a loose file no key is searched for: clear packs with
     /// stray bits pass, anything else is refused.
@@ -254,6 +256,7 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
             ctx: None,
             detect: None,
             stale_cpi: false,
+            slipped_to: None,
             watch_css: false,
             css_rest: None,
             css_scan_below: u64::MAX,
@@ -511,7 +514,10 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
         self.judge_detected(lba, &mut buf[..n])?;
         // A loose file has no content ranges of its own, so none are overridden.
         let on_grid = if self.stale_cpi {
-            units_on_grid(lba, &buf[..n])
+            let (ranges, off) = units_on_grid(lba, &buf[..n], self.slipped_to == Some(lba));
+            let sectors = (n / crate::consts::SECTOR_BYTES) as u32;
+            self.slipped_to = off.then(|| lba.saturating_add(sectors));
+            ranges
         } else {
             None
         };
@@ -632,21 +638,22 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
     }
 }
 
-// The units of a loose file's read at `lba` that are on the grid, as content ranges, when a byte
-// slip put others off it: those are clear TS and pass as read. `None`: none is off it.
-fn units_on_grid(lba: u32, buf: &[u8]) -> Option<Arc<[(u32, u32)]>> {
+// A loose file: the units on the grid, as content ranges, when a byte slip put others off it
+// (clear TS, passed as read), else `None`; and whether the read ends off it. A partial unit goes
+// by the one before it, `after_slip` at the start.
+fn units_on_grid(lba: u32, buf: &[u8], after_slip: bool) -> (Option<Arc<[(u32, u32)]>>, bool) {
     use super::stage::{clear_ts, slipped_ts};
     use crate::aacs::content::{ALIGNED_UNIT_LEN, ALIGNED_UNIT_SECTORS};
-    let slipped = |u: &[u8]| !clear_ts(u) && slipped_ts(u);
-    if !buf.chunks(ALIGNED_UNIT_LEN).any(slipped) {
-        return None;
+    let (mut off, mut any, mut on_grid) = (after_slip, false, Vec::new());
+    for (i, u) in buf.chunks(ALIGNED_UNIT_LEN).enumerate() {
+        off = !clear_ts(u) && (slipped_ts(u) || (off && u.len() < ALIGNED_UNIT_LEN));
+        any |= off;
+        if !off {
+            let at = lba.saturating_add(i as u32 * ALIGNED_UNIT_SECTORS);
+            on_grid.push((at, ALIGNED_UNIT_SECTORS));
+        }
     }
-    let units = buf.chunks(ALIGNED_UNIT_LEN).enumerate();
-    let units = units.filter(|(_, u)| !slipped(u)).map(|(i, _)| {
-        let at = lba.saturating_add(i as u32 * ALIGNED_UNIT_SECTORS);
-        (at, ALIGNED_UNIT_SECTORS)
-    });
-    Some(units.collect())
+    (any.then(|| on_grid.into()), off)
 }
 
 // Whether the first and the last whole unit of `buf` hold data.
