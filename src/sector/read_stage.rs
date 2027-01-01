@@ -587,10 +587,9 @@ fn note_hole(holes: &mut Vec<(u32, u64)>, lba: u32, bytes: u64) {
     }
 }
 
-// Reads a batch; returns the zero-filled bytes. Up to one unit: `READ_RETRIES` retries. Larger:
-// one retry, then unit by unit, once each; a media-bad unit also skips the rest of its ECC
-// block. Sets `undecryptable` when the decrypt, not the drive, refused the whole batch, and
-// where the zero-filled bytes are (`holes`).
+// Reads a batch; returns the zero-filled bytes and notes where (`holes`). Up to one unit:
+// `READ_RETRIES` retries. Larger: one retry, then unit by unit; a media-bad unit also skips the
+// rest of its ECC block. Sets `undecryptable` when the decrypt, not the drive, refused the batch.
 fn read_batch_noting<S: SectorSource + ?Sized>(
     dec: &mut S,
     lba: u32,
