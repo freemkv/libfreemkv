@@ -56,6 +56,8 @@ pub struct PipelinedPesStream {
     /// reported once at EOF (see `ps::warn_undeclared_extensions`).
     mpeg_extension_packets: [u64; 8],
     dropped_ps: super::ps::DroppedPs,
+    /// Showings of a clip that is read only once.
+    lost_showings: u64,
     /// Per-track (by stream index) B1 drop-to-keyframe gate. After a TS gap on a
     /// video track, drop inter-coded frames until the next IRAP so the muxed
     /// stream stays decode-clean across an upstream concealed loss (P3/B1).
@@ -208,6 +210,7 @@ impl PipelinedPesStream {
             .filter(|_| title.content_format == crate::disc::ContentFormat::MpegPs)
             .map(|pid| pid as u8);
         let video_pid = own_video.unwrap_or(super::ps::DVD_VIDEO_PID);
+        let lost_showings = super::timeline::lost_showings(&title.clips);
         Self {
             title,
             parsers,
@@ -224,6 +227,7 @@ impl PipelinedPesStream {
             cut_skips,
             mpeg_extension_packets: [0; 8],
             dropped_ps: Default::default(),
+            lost_showings,
             resync,
             is_video,
             is_mvc,
@@ -657,7 +661,8 @@ impl PesSource for PipelinedPesStream {
 
     fn errors(&self) -> u64 {
         // Read errors, blanked units, B1 gate drops, what the parsers and the access-unit assembler
-        // lost, a program stream's lost packets and uncarried video, and HD DVD video moves.
+        // lost, a program stream's lost packets and uncarried video, HD DVD video moves, and
+        // playlist showings of a clip that is read only once.
         let dropped: u64 = self.resync.iter().map(|g| g.dropped_total()).sum();
         let parsed: u64 = self.parsers.iter().map(|(_, p)| p.lost_units()).sum();
         let assembled: u64 = self.au_asm.iter().map(|a| a.lost_units()).sum();
@@ -665,7 +670,14 @@ impl PesSource for PipelinedPesStream {
         let left_out = u64::from(self.video_left_out) + self.video_moves;
         let packets =
             (self.demux_loss.as_ref()).map_or(0, |l| l.load(std::sync::atomic::Ordering::Relaxed));
-        skips + self.blanked.units() + dropped + parsed + assembled + left_out + packets
+        skips
+            + self.blanked.units()
+            + dropped
+            + parsed
+            + assembled
+            + left_out
+            + packets
+            + self.lost_showings
     }
 
     fn lost_bytes(&self) -> u64 {

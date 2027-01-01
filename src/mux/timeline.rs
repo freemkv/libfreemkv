@@ -38,6 +38,23 @@ pub(crate) fn mpls_ticks_to_ns(ticks: u32) -> i64 {
     crate::mux::codec::pts_to_ns(i64::from(ticks) * 2)
 }
 
+/// Showings of a clip that repeat content an earlier one took: the feed holds each clip once,
+/// so they are gaps in the output.
+pub(crate) fn lost_showings(clips: &[crate::disc::Clip]) -> u64 {
+    let mut marks: Vec<(&str, u32, u32)> = (clips.iter().filter(|c| c.marks_on_pes_clock))
+        .map(|c| (&*c.clip_id, c.in_time, c.out_time))
+        .collect();
+    marks.sort_unstable();
+    let mut lost = 0u64;
+    let mut done: Option<(&str, u32)> = None;
+    for (id, from, to) in marks {
+        let end = done.filter(|d| d.0 == id).map(|d| d.1);
+        lost += u64::from(end.is_some_and(|e| from < e));
+        done = Some((id, end.map_or(to, |e| e.max(to))));
+    }
+    lost
+}
+
 /// One clip's placement on the output timeline, derived from its PlayItem marks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SeamClip {
@@ -156,7 +173,6 @@ impl SeamPlan {
         let mut expect: u64 = 0;
         let mut prev_span: Option<(u64, u64)> = None;
         let mut by_byte: Vec<usize> = Vec::with_capacity(clips.len());
-        let mut repeats = 0usize;
         for (i, c) in clips.iter().enumerate() {
             match c.feed_span {
                 Some(sp) if Some(sp) == prev_span => {}
@@ -179,7 +195,6 @@ impl SeamPlan {
                         spans_trusted = false;
                         break;
                     }
-                    repeats += 1;
                     // What follows is not a run of the span shown before the repeat.
                     prev_span = None;
                 }
@@ -195,7 +210,9 @@ impl SeamPlan {
                 target: "freemkv::mux",
                 "clip feed spans do not tile the title's feed; placing by marks instead"
             );
-        } else if repeats > 0 {
+        }
+        let repeats = lost_showings(clips);
+        if repeats > 0 {
             tracing::warn!(
                 target: "freemkv::mux",
                 repeats,
