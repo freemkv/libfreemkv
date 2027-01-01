@@ -5,6 +5,7 @@ use super::directory::walk_directory;
 use super::extents::MetaMap;
 use super::names::parse_dstring;
 use super::{DirEntry, UdfFs, VDS_FALLBACK_START, VDS_MAX_SECTORS, VDS_MIN_SECTORS, read_sector};
+use crate::bytes::{le32, le64};
 use crate::consts::{SECTOR_BYTES, SECTOR_BYTES_U64};
 use crate::error::{Error, Result};
 use crate::sector::SectorSource;
@@ -102,8 +103,8 @@ pub(super) fn open_volume(
     // customary sector 32, then the anchor's reserve. A recorded extent counts only if its shape
     // is valid (>= 16 sectors, non-zero, non-wrapping).
     let extent = |at: usize| {
-        let len = u32::from_le_bytes([avdp[at], avdp[at + 1], avdp[at + 2], avdp[at + 3]]);
-        let lba = u32::from_le_bytes([avdp[at + 4], avdp[at + 5], avdp[at + 6], avdp[at + 7]]);
+        let len = le32(&avdp, at);
+        let lba = le32(&avdp, at + 4);
         match len.div_ceil(SECTOR_BYTES as u32) {
             n if n >= VDS_MIN_SECTORS && lba > 0 && lba.checked_add(n).is_some() => {
                 Some((lba, n.min(VDS_MAX_SECTORS)))
@@ -152,11 +153,11 @@ pub(super) fn open_volume(
             }
 
             let desc_tag = u16::from_le_bytes([desc[0], desc[1]]);
-            let seq = u32::from_le_bytes([desc[16], desc[17], desc[18], desc[19]]);
+            let seq = le32(&desc, 16);
             // Partition Descriptor: another partition's supersedes nothing.
             if desc_tag == 5 {
                 let number = u16::from_le_bytes([desc[22], desc[23]]);
-                let start = u32::from_le_bytes([desc[188], desc[189], desc[190], desc[191]]);
+                let start = le32(&desc, 188);
                 parts.retain(|p| p.0 != number || p.1 > seq);
                 if !parts.iter().any(|p| p.0 == number) {
                     parts.push((number, seq, start));
@@ -181,14 +182,10 @@ pub(super) fn open_volume(
                 }
                 // Logical Volume Descriptor — contains FSD location and partition maps
                 6 => {
-                    num_partition_maps =
-                        u32::from_le_bytes([desc[268], desc[269], desc[270], desc[271]]);
+                    num_partition_maps = le32(&desc, 268);
                     lvd_sector = Some(i);
                     // Logical Volume Contents Use: FSD long_ad (length @248, block @252).
-                    fsd_block = Some(u32::from_le_bytes([
-                        desc[252], desc[253], desc[254], desc[255],
-                    ]))
-                    .filter(|&b| b != 0);
+                    fsd_block = Some(le32(&desc, 252)).filter(|&b| b != 0);
                     lvd_partition = (desc[440] == 1 && desc[441] == 6)
                         .then(|| u16::from_le_bytes([desc[444], desc[445]]));
                 }
@@ -251,12 +248,7 @@ pub(super) fn open_volume(
                 // even if adding the physical partition start would overflow.
                 if metadata_partition_map(&lvd, pm2_map) {
                     meta_mirror = Some(MetadataMirror {
-                        location: u32::from_le_bytes([
-                            lvd[pm2_map + 44],
-                            lvd[pm2_map + 45],
-                            lvd[pm2_map + 46],
-                            lvd[pm2_map + 47],
-                        ]),
+                        location: le32(&lvd, pm2_map + 44),
                         duplicated: lvd[pm2_map + 58] & 1 != 0,
                     });
                 }
@@ -380,7 +372,7 @@ pub(super) fn open_volume(
 
     // Root Directory ICB: long_ad at FSD offset 400
     // long_ad = extent_length(4) + extent_location: lba(4) + part_ref(2) + impl_use(6)
-    let root_lba = u32::from_le_bytes([fsd[404], fsd[405], fsd[406], fsd[407]]);
+    let root_lba = le32(&fsd, 404);
 
     let root = DirEntry {
         name: String::new(),
@@ -432,7 +424,7 @@ fn locate_metadata_by_fsd(
             .enumerate()
         {
             let tag = u16::from_le_bytes([s[0], s[1]]);
-            let location = u32::from_le_bytes([s[12], s[13], s[14], s[15]]);
+            let location = le32(s, 12);
             if tag == 256 && location == fsd_block {
                 return Ok((lba + i as u32).checked_sub(fsd_block));
             }
@@ -472,10 +464,8 @@ pub(super) fn decode_metadata_file_extents(
     } else {
         208
     };
-    let l_ea =
-        u32::from_le_bytes([fe[ea_at], fe[ea_at + 1], fe[ea_at + 2], fe[ea_at + 3]]) as usize;
-    let l_ad =
-        u32::from_le_bytes([fe[ea_at + 4], fe[ea_at + 5], fe[ea_at + 6], fe[ea_at + 7]]) as usize;
+    let l_ea = le32(fe, ea_at) as usize;
+    let l_ad = le32(fe, ea_at + 4) as usize;
     let ad_type = fe[34] & 0x07;
     let ad_size = match ad_type {
         0 => 8,
@@ -503,14 +493,12 @@ pub(super) fn decode_metadata_file_extents(
         // At least the first AD, as before L_AD was honoured.
         (l_ad / ad_size).clamp(1, (fe.len() - ad_off) / ad_size)
     };
-    let mut remaining = u64::from_le_bytes([
-        fe[56], fe[57], fe[58], fe[59], fe[60], fe[61], fe[62], fe[63],
-    ]) / SECTOR_BYTES as u64;
+    let mut remaining = le64(fe, 56) / SECTOR_BYTES as u64;
     let mut extents = Vec::new();
     let mut first_bytes = 0;
     for i in 0..n {
         let o = ad_off + i * ad_size;
-        let raw = u32::from_le_bytes([fe[o], fe[o + 1], fe[o + 2], fe[o + 3]]);
+        let raw = le32(fe, o);
         let len = raw & 0x3FFF_FFFF;
         // Metadata lives only in recorded (type 0) ADs: a bad first AD is fatal,
         // a later one ends the map.
@@ -524,12 +512,7 @@ pub(super) fn decode_metadata_file_extents(
             break;
         }
         let lba_off = if ad_size == 20 { o + 12 } else { o + 4 };
-        let pos = u32::from_le_bytes([
-            fe[lba_off],
-            fe[lba_off + 1],
-            fe[lba_off + 2],
-            fe[lba_off + 3],
-        ]);
+        let pos = le32(fe, lba_off);
         let abs = partition_start
             .checked_add(pos)
             .ok_or(Error::unread(partition_start))?;
@@ -569,12 +552,7 @@ pub(super) fn metadata_file_location(lvd: &[u8; SECTOR_BYTES], map: usize) -> Op
     if &lvd[map + 5..map + 28] != b"*UDF Metadata Partition" {
         return None;
     }
-    Some(u32::from_le_bytes([
-        lvd[map + 40],
-        lvd[map + 41],
-        lvd[map + 42],
-        lvd[map + 43],
-    ]))
+    Some(le32(lvd, map + 40))
 }
 
 pub(super) fn metadata_partition_map(lvd: &[u8; SECTOR_BYTES], map: usize) -> bool {

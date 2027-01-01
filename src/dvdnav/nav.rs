@@ -10,6 +10,7 @@
 //! `None`; [`resolve_from_vmg`] never panics on any input.
 
 use super::vmcmd::{self, Compare, Instr};
+use crate::bytes::{be16_at, be32_at};
 use crate::consts::SECTOR_BYTES;
 use crate::ifo::{
     MAX_TT_SRPT_TITLES, PGC_CMD_TBL_PTR, TT_SRPT_ENTRY_LEN, TT_SRPT_HEADER_LEN, TT_SRPT_VTS_TTN,
@@ -65,23 +66,6 @@ pub struct ResolvedTitle {
     pub vtsn: u8,
     /// 1-based title-within-set number (TT_SRPT `VTS_TTN`).
     pub vts_ttn: u8,
-}
-
-// ── Bounds-guarded big-endian reads (return None past the end) ────────────────
-
-#[inline]
-fn u16_at(b: &[u8], o: usize) -> Option<u16> {
-    Some(u16::from_be_bytes([*b.get(o)?, *b.get(o.checked_add(1)?)?]))
-}
-
-#[inline]
-fn u32_at(b: &[u8], o: usize) -> Option<u32> {
-    Some(u32::from_be_bytes([
-        *b.get(o)?,
-        *b.get(o.checked_add(1)?)?,
-        *b.get(o.checked_add(2)?)?,
-        *b.get(o.checked_add(3)?)?,
-    ]))
 }
 
 // Register operand index >= 0x80 (128) names a system parameter (SPRM),
@@ -214,17 +198,17 @@ impl Vm {
 /// when there is no First-Play PGC, no command table, or the table is out of
 /// bounds — all of which mean "nothing to execute" → fall back.
 fn fp_pre_commands(vmg: &[u8]) -> Option<Vec<[u8; 8]>> {
-    let pgc = u32_at(vmg, VMGI_FP_PGC_PTR)? as usize;
+    let pgc = be32_at(vmg, VMGI_FP_PGC_PTR)? as usize;
     if pgc == 0 {
         return None; // no First-Play PGC on this disc
     }
-    let cmd_ptr = u16_at(vmg, pgc.checked_add(PGC_CMD_TBL_PTR)?)? as usize;
+    let cmd_ptr = be16_at(vmg, pgc.checked_add(PGC_CMD_TBL_PTR)?)? as usize;
     if cmd_ptr == 0 {
         return None; // First-Play PGC carries no command table
     }
     let tbl = pgc.checked_add(cmd_ptr)?;
     // Command table header: nr_of_pre (u16) at +0, then pre-commands at +8.
-    let nr_pre = (u16_at(vmg, tbl)? as usize).min(MAX_CMDS);
+    let nr_pre = (be16_at(vmg, tbl)? as usize).min(MAX_CMDS);
     let base = tbl.checked_add(8)?;
     let mut cmds = Vec::with_capacity(nr_pre);
     for i in 0..nr_pre {
@@ -244,9 +228,9 @@ fn fp_pre_commands(vmg: &[u8]) -> Option<Vec<[u8; 8]>> {
 /// title-set coordinates that identify the corresponding scanned title.
 /// Not `ifo::parse_tt_srpt`, which drops entries: a `JumpTT` names one by its place in the table.
 fn tt_srpt_titles(vmg: &[u8]) -> Option<Vec<(u8, u8)>> {
-    let sector = u32_at(vmg, VMG_TT_SRPT_PTR)? as usize;
+    let sector = be32_at(vmg, VMG_TT_SRPT_PTR)? as usize;
     let base = sector.checked_mul(SECTOR_BYTES)?;
-    let n = (u16_at(vmg, base)? as usize).min(MAX_TT_SRPT_TITLES);
+    let n = (be16_at(vmg, base)? as usize).min(MAX_TT_SRPT_TITLES);
     let entries = base.checked_add(TT_SRPT_HEADER_LEN)?;
     let mut out = Vec::with_capacity(n);
     for i in 0..n {

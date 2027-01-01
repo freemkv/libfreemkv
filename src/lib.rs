@@ -66,6 +66,8 @@ pub mod aacs;
 #[cfg(feature = "rip")]
 pub(crate) mod bdnav;
 #[cfg(feature = "rip")]
+pub(crate) mod bytes;
+#[cfg(feature = "rip")]
 pub(crate) mod clpi;
 #[cfg(feature = "rip")]
 pub mod consts;

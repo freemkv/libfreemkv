@@ -9,6 +9,7 @@
 //!    [`place_video_ts`] for the DVD placement constraint.
 
 use super::encode::{ANCHOR_LBA, MIN_PART_START, SECTOR};
+use crate::bytes::be32_at;
 use crate::error::{Error, Result};
 use std::path::{Path, PathBuf};
 
@@ -376,12 +377,6 @@ fn place_file(f: &mut FileNode, lba: u32) -> Result<u32> {
     Ok(cur)
 }
 
-/// Big-endian u32 at `off`, as every DVD-Video structure field is stored.
-fn be_u32(buf: &[u8], off: usize) -> Option<u32> {
-    let b = buf.get(off..off + 4)?;
-    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-}
-
 // Read the first `n` bytes of an IFO so its placement offsets can be resolved. Errors propagate
 // — an empty buffer would record NO placement constraint and the rip would read the wrong
 // sectors.
@@ -658,7 +653,7 @@ fn place_video_ts(vts: &mut DirNode, start: u32) -> Result<u32> {
                 });
             }
             if let Some(head) = head {
-                let menu = be_u32(&head, 0xC0).unwrap_or(0);
+                let menu = be32_at(&head, 0xC0).unwrap_or(0);
                 if menu != 0 {
                     menu_req.insert(c.group, lba.saturating_add(menu));
                 }
@@ -666,14 +661,14 @@ fn place_video_ts(vts: &mut DirNode, start: u32) -> Result<u32> {
                 // offset is TT_SRPT (a sector offset INSIDE the IFO, not a file
                 // pointer). `ifo.rs::parse_vmg` reads the same field; must not drift.
                 if c.group > 0 {
-                    let title = be_u32(&head, 0xC4).unwrap_or(0);
+                    let title = be32_at(&head, 0xC4).unwrap_or(0);
                     if title != 0 {
                         title_req.insert(c.group, lba.saturating_add(title));
                         // VTSI_MAT: the set's last sector at 0x0C, the IFO's at 0x1C. The
                         // BUP is as long as the IFO and ends the set.
-                        let ends = be_u32(&head, 0x0C).unwrap_or(0);
+                        let ends = be32_at(&head, 0x0C).unwrap_or(0);
                         set_end = ends
-                            .checked_sub(be_u32(&head, 0x1C).unwrap_or(0))
+                            .checked_sub(be32_at(&head, 0x1C).unwrap_or(0))
                             .filter(|&n| ends != 0 && n > title)
                             .and_then(|n| lba.checked_add(n))
                             .map(|end| (c.group, end));

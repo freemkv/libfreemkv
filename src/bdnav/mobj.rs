@@ -7,7 +7,7 @@
 //! byte 50. Each object is `flags`(1) + reserved(1) + `num_cmds`(u16) followed
 //! by `num_cmds` 12-byte navigation commands.
 
-use super::be_u16;
+use crate::bytes::be16_at;
 
 // One decoded 12-byte navigation command.
 #[derive(Debug, Clone, Copy)]
@@ -61,7 +61,7 @@ pub(crate) fn parse(d: &[u8]) -> Option<Vec<MovieObject>> {
     if d.get(0..4)? != b"MOBJ" {
         return None;
     }
-    let num = be_u16(d, 48)? as usize;
+    let num = be16_at(d, 48)? as usize;
     if num > MAX_OBJECTS {
         return None;
     }
@@ -69,7 +69,7 @@ pub(crate) fn parse(d: &[u8]) -> Option<Vec<MovieObject>> {
     let mut objs = Vec::with_capacity(num);
     for _ in 0..num {
         // Object header: flags(1) + reserved(1) + num_cmds(u16).
-        let num_cmds = be_u16(d, off + 2)? as usize;
+        let num_cmds = be16_at(d, off + 2)? as usize;
         off = off.checked_add(4)?;
         let span = num_cmds.checked_mul(CMD_LEN)?;
         let end = off.checked_add(span)?;

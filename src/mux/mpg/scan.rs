@@ -35,10 +35,7 @@ pub(crate) fn parse_map(m: &[u8]) -> Option<Map> {
     if m.len() < 16 || m[..4] != [0, 0, 1, pack::PSM_ID] || pack::crc32(m) != 0 {
         return None;
     }
-    let u16_at = |i: usize| {
-        m.get(i..i + 2)
-            .map(|b| usize::from(u16::from_be_bytes([b[0], b[1]])))
-    };
+    let u16_at = |i| crate::bytes::be16_at(m, i).map(usize::from);
     let info_len = u16_at(8)?;
     let info = m.get(10..10 + info_len)?;
     let mut map = Map::default();

@@ -8,6 +8,8 @@
 //! No external deps beyond `std`. No `unsafe`. No panics on malformed input — every parse fault
 //! is a typed [`Error`].
 
+use crate::bytes::be32;
+
 const CLASS_MAGIC: u32 = 0xCAFEBABE;
 
 // ---------------------------------------------------------------------------
@@ -690,16 +692,8 @@ fn instruction_size(code: &[u8], pc: usize) -> Option<usize> {
                 return None;
             }
             let default_offset_pos = padded_start;
-            let low = i32::from_be_bytes(
-                code[default_offset_pos + 4..default_offset_pos + 8]
-                    .try_into()
-                    .ok()?,
-            );
-            let high = i32::from_be_bytes(
-                code[default_offset_pos + 8..default_offset_pos + 12]
-                    .try_into()
-                    .ok()?,
-            );
+            let low = be32(code, default_offset_pos + 4) as i32;
+            let high = be32(code, default_offset_pos + 8) as i32;
             if high < low {
                 return None;
             }
@@ -716,8 +710,7 @@ fn instruction_size(code: &[u8], pc: usize) -> Option<usize> {
             if padded_start + 8 > code.len() {
                 return None;
             }
-            let npairs =
-                i32::from_be_bytes(code[padded_start + 4..padded_start + 8].try_into().ok()?);
+            let npairs = be32(code, padded_start + 4) as i32;
             if npairs < 0 {
                 return None;
             }
@@ -1036,27 +1029,19 @@ impl<'a> Reader<'a> {
         Ok(b)
     }
 
+    fn take<const N: usize>(&mut self, needed: &'static str) -> Result<[u8; N]> {
+        let rest = self.data.get(self.pos..).and_then(|d| d.first_chunk());
+        let b = *rest.ok_or(Error::UnexpectedEof { needed })?;
+        self.pos += N;
+        Ok(b)
+    }
+
     fn u16(&mut self, needed: &'static str) -> Result<u16> {
-        if self.pos + 2 > self.data.len() {
-            return Err(Error::UnexpectedEof { needed });
-        }
-        let v = u16::from_be_bytes([self.data[self.pos], self.data[self.pos + 1]]);
-        self.pos += 2;
-        Ok(v)
+        self.take(needed).map(u16::from_be_bytes)
     }
 
     fn u32(&mut self, needed: &'static str) -> Result<u32> {
-        if self.pos + 4 > self.data.len() {
-            return Err(Error::UnexpectedEof { needed });
-        }
-        let v = u32::from_be_bytes([
-            self.data[self.pos],
-            self.data[self.pos + 1],
-            self.data[self.pos + 2],
-            self.data[self.pos + 3],
-        ]);
-        self.pos += 4;
-        Ok(v)
+        self.take(needed).map(u32::from_be_bytes)
     }
 
     fn i32(&mut self, needed: &'static str) -> Result<i32> {
@@ -1064,21 +1049,7 @@ impl<'a> Reader<'a> {
     }
 
     fn u64(&mut self, needed: &'static str) -> Result<u64> {
-        if self.pos + 8 > self.data.len() {
-            return Err(Error::UnexpectedEof { needed });
-        }
-        let v = u64::from_be_bytes([
-            self.data[self.pos],
-            self.data[self.pos + 1],
-            self.data[self.pos + 2],
-            self.data[self.pos + 3],
-            self.data[self.pos + 4],
-            self.data[self.pos + 5],
-            self.data[self.pos + 6],
-            self.data[self.pos + 7],
-        ]);
-        self.pos += 8;
-        Ok(v)
+        self.take(needed).map(u64::from_be_bytes)
     }
 
     fn i64(&mut self, needed: &'static str) -> Result<i64> {

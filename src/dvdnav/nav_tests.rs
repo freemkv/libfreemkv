@@ -502,7 +502,7 @@ fn truncated_and_short_inputs_never_panic() {
 }
 
 // A TT_SRPT pointer far past the image abstains. On 64-bit this trips the
-// u16_at bounds check; the checked_mul guard only matters on 32-bit.
+// be16_at bounds check; the checked_mul guard only matters on 32-bit.
 #[test]
 fn overflowing_tt_srpt_sector_abstains() {
     let mut vmgi = build_vmgi(&[h("3002000000010000")], 1, &[(2, 1)]);

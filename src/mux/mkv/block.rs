@@ -23,9 +23,7 @@ pub(super) const SPU_DELAY_NS: u64 = 1024 * 1_000_000_000 / 90_000;
 // Display time of a VobSub SPU: the delay of its first STP_DSP (0x02) command,
 // walking the SP_DCSQ chain. `None` when the SPU has no stop or is malformed.
 pub(super) fn vobsub_display_ns(spu: &[u8]) -> Option<u64> {
-    let be16 = |at: usize| -> Option<usize> {
-        Some(u16::from_be_bytes([*spu.get(at)?, *spu.get(at + 1)?]) as usize)
-    };
+    let be16 = |at| crate::bytes::be16_at(spu, at).map(usize::from);
     let mut dcsq = be16(2)?;
     // The chain only runs forward, and a DCSQ's commands end where the next one starts: each
     // byte is looked at once, whatever the offsets say.
