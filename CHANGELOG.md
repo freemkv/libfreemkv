@@ -649,6 +649,15 @@
 - DVD folders: a VOB part cut by 32 sectors or fewer no longer shifts the next part, and a part of which nothing can be read is an error instead of a guess.
 - Blu-ray main title: menu programs that check which playlist just played, or compare the language the other way round, are followed correctly.
 - Folder copies: a file whose source fails midway no longer leaves its `.partial` behind.
+- A Blu-ray or UHD whose key file cannot be read no longer yields encrypted video as if it were good: a title stops with the missing-key error, and a copy blanks and counts what it cannot open.
+- A UHD disc with a damaged forensic segment table is no longer refused as a whole; the parts that cannot be opened are blanked and counted.
+- Damaged forensic samples are no longer mistaken for a wrong key.
+- When the key service is down, a rip that needs forensic keys now says so instead of reporting a missing key.
+- The read speed is set even when the drive first reports a disc change.
+- On older macOS FAT drives, extracting over a folder with empty files no longer fails with a name collision.
+- Saving to NFS no longer times out early when a mount point has unusual characters in its name.
+- A decrypted folder whose main title could only be partly checked now logs a warning.
+- A stopped rip that leaves extra disk space reserved now logs a warning.
 
 ## [1.8.15] — 2026-12-30
 
