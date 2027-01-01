@@ -1695,7 +1695,9 @@ impl<'a> ChunkOffsets<'a> {
 // `stsc` → (first_chunk, samples_per_chunk) entries (1-based first_chunk), read in place.
 fn stsc_entries(b: &[u8]) -> impl Iterator<Item = (u32, u32)> + '_ {
     table_entries(b, 12)
-        .chunks_exact(12)
+        .as_chunks::<12>()
+        .0
+        .iter()
         .map(|e| (be32(e, 0), be32(e, 4)))
 }
 
@@ -1815,7 +1817,7 @@ fn other_description_samples(
 fn timing_runs<T>(b: Option<&[u8]>, n: usize, value: impl Fn(u32) -> T) -> Vec<(u32, T)> {
     let mut out = Vec::new();
     let mut left = n as u64;
-    for e in table_entries(b.unwrap_or_default(), 8).chunks_exact(8) {
+    for e in table_entries(b.unwrap_or_default(), 8).as_chunks::<8>().0 {
         if left == 0 {
             break;
         }
