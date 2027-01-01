@@ -7,8 +7,8 @@
 use super::codec::ns_to_ticks;
 use super::decode_ts::{DtsCounters, DtsDeriver};
 use super::hevc::{
-    append_length_prefixed_as_annex_b_sized, avcc_to_annex_b, cut_tail, has_nal, hvcc_to_annex_b,
-    nal_length_size, prefixed_nals,
+    append_length_prefixed_as_annex_b_sized, avcc_to_annex_b, carries_param_sets, cut_tail,
+    has_nal, hvcc_to_annex_b, nal_length_size, prefixed_nals,
 };
 use super::ps::EXTENDED_STREAM_ID;
 use crate::disc::Codec;
@@ -94,6 +94,10 @@ pub struct TsMuxer<W: Write> {
     continuity: Vec<u8>,                  // per-PID continuity counter (0-15)
     codec_privates: Vec<Option<Vec<u8>>>, // per-track codec_private (for video parameter sets)
     params_written: Vec<bool>,            // per-track: have we written parameter sets?
+    // Annex B form of codec_private, read at the track's first keyframe.
+    param_sets: Vec<Vec<u8>>,
+    // The track's frames carry parameter sets themselves: none are repeated for it.
+    in_band: Vec<bool>,
     /// Per-track video codec: decides how the ES is framed AND how its `codec_private`
     /// parameter-set record is parsed. HEVC/H.264 need Annex-B conversion (hvcC/avcC parameter
     /// sets); MPEG-2/VC-1 are already start-code ES and must NOT be converted. Defaults to
@@ -166,6 +170,8 @@ impl<W: Write> TsMuxer<W> {
             continuity: vec![0u8; n],
             codec_privates: vec![None; n],
             params_written: vec![false; n],
+            param_sets: vec![Vec::new(); n],
+            in_band: vec![false; n],
             video_codec: vec![Codec::Hevc; n],
             origin_ticks: None,
             frame_count: 0,
@@ -360,8 +366,8 @@ impl<W: Write> TsMuxer<W> {
         Ok(())
     }
 
-    /// Set codec_private data for a track. Used to prepend VPS/SPS/PPS
-    /// as Annex B NALs before the first keyframe in the transport stream.
+    /// Set codec_private data for a track: its VPS/SPS/PPS go out as Annex B NALs before the
+    /// first keyframe, and before every later one while the track's own frames carry none.
     ///
     /// `track` is the index into the PID slice passed to [`TsMuxer::new`].
     /// Returns [`Error::MuxTrackRange`](crate::error::Error::MuxTrackRange)
@@ -375,6 +381,7 @@ impl<W: Write> TsMuxer<W> {
             .into());
         }
         self.codec_privates[track] = Some(data);
+        self.param_sets[track].clear();
         Ok(())
     }
 
@@ -402,9 +409,8 @@ impl<W: Write> TsMuxer<W> {
         matches!(self.video_codec[track], Codec::Hevc | Codec::H264)
     }
 
-    /// Write a PES frame as BD-TS packets.
-    /// Video frame data is expected as length-prefixed NALUs (MKV/PES format)
-    /// and is converted to Annex B for transport stream.
+    /// Write a PES frame as BD-TS packets. HEVC and H.264 come as length-prefixed NALUs and
+    /// are converted to Annex B; MPEG-2 and VC-1 are start-code streams and pass through.
     ///
     /// `track` is the index into the PID slice passed to [`TsMuxer::new`].
     /// Returns [`Error::MuxTrackRange`](crate::error::Error::MuxTrackRange)
@@ -593,11 +599,15 @@ impl<W: Write> TsMuxer<W> {
         self.clock_frame(dts_90k.unwrap_or(pts_90k));
         self.write_psi_if_due(pts_90k)?;
 
-        // NAL video (HEVC/H.264): convert length-prefixed NALUs to Annex B and prepend
-        // codec_private params on the first keyframe only (`params_written` latches even if
-        // data is empty, so no later keyframe re-prepends them). Others pass through.
+        // NAL video (HEVC/H.264): convert length-prefixed NALUs to Annex B. The codec_private
+        // parameter sets go before the first keyframe, and before each later one of a track
+        // whose frames carry none. Others pass through.
         let mut annex_b = std::mem::take(&mut self.annex_b);
         if convert {
+            if !self.in_band[track] {
+                self.in_band[track] =
+                    carries_param_sets(self.video_codec[track], data, length_size);
+            }
             annex_b.clear();
             // Size once for the whole frame; the slack covers any prepended
             // parameter sets. `reserve` is a no-op once the buffer has settled at
@@ -624,12 +634,11 @@ impl<W: Write> TsMuxer<W> {
                         Codec::H264 => avcc_to_annex_b(cp),
                         _ => hvcc_to_annex_b(cp),
                     };
-                    match params {
-                        Some(params) => annex_b.extend_from_slice(&params),
-                        // A codec_private that exists but won't parse leaves the stream
-                        // undecodable; still arm the flag (retrying can't succeed) but warn
-                        // instead of silently reporting success on parameter-set-free video.
-                        None => tracing::warn!(
+                    // A codec_private that exists but won't parse leaves the stream
+                    // undecodable; still arm the flag (retrying can't succeed) but warn
+                    // instead of silently reporting success on parameter-set-free video.
+                    if params.is_none() {
+                        tracing::warn!(
                             target: "mux",
                             track,
                             codec = ?self.video_codec[track],
@@ -637,10 +646,14 @@ impl<W: Write> TsMuxer<W> {
                             "bd-ts: codec_private did not parse as an avcC/hvcC \
                              record; no parameter sets emitted and the video will \
                              not decode"
-                        ),
+                        );
                     }
+                    self.param_sets[track] = params.unwrap_or_default();
+                    annex_b.extend_from_slice(&self.param_sets[track]);
                 }
                 self.params_written[track] = true;
+            } else if keyframe && !self.in_band[track] {
+                annex_b.extend_from_slice(&self.param_sets[track]);
             }
             // Write straight into the destination (avoids ~124 GB of memcpy at UHD frame
             // rates).
