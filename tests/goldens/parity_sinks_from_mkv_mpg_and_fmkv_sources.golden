@@ -5,7 +5,7 @@ mkv-src frames = 144
 mkv-src frame-digest = 56952 bytes sha256:31b7c2bd3b6567b7ae3e221c83700597
 mkv-src errors = 0 lost=0
 mkv outcome = completed=true opened=true bytes=54504 errors=0 lost=0 streams=3 undelivered=[]
-mkv out o.mkv = 58267 bytes sha256:410188dae531fd9dd8424ad7da51244f
+mkv out o.mkv = 58267 bytes sha256:9115db5ccc08256531370e7df4a6c295
 mpg-src streams = v:Mpeg2:0xe0,a:Ac3:0xbd80,a:Ac3:0xbd81
 mpg-src frames = 144
 mpg-src frame-digest = 56952 bytes sha256:f0fec739fcfd4189d7be047dde0e4fb5
