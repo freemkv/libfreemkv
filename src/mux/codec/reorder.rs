@@ -79,6 +79,8 @@ pub(crate) struct SparsePtsReorder {
     /// Display time (ns) at which the next emitted GOP should begin, when its own
     /// anchor is absent. Advanced by each emitted GOP.
     next_start_ns: i64,
+    /// A GOP has been emitted.
+    placed: bool,
 }
 
 impl SparsePtsReorder {
@@ -90,6 +92,7 @@ impl SparsePtsReorder {
             dur_ns: 0,
             longer: None,
             next_start_ns: 0,
+            placed: false,
         }
     }
 
@@ -180,6 +183,18 @@ impl SparsePtsReorder {
                         self.adopt_duration(span / slots);
                     }
                 }
+                // Nothing placed yet and no timestamp here: count back from the next GOP's.
+                if !self.placed
+                    && held.anchor.is_none()
+                    && let Some((p, d)) = gop.anchor
+                {
+                    let dur = if self.dur_ns > 0 {
+                        self.dur_ns
+                    } else {
+                        FALLBACK_FRAME_DUR_NS
+                    };
+                    self.next_start_ns = p - (d + held.count) * dur;
+                }
                 out = self.emit_gop(held);
                 self.held = Some(gop);
             }
@@ -247,6 +262,7 @@ impl SparsePtsReorder {
         }
         // Next GOP with no anchor continues after this one's last display slot.
         self.next_start_ns = origin + count * dur;
+        self.placed = true;
         out
     }
 }
