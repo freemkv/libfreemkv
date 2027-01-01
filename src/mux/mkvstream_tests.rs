@@ -327,7 +327,11 @@ fn a_3d_title_writes_the_mvc_mapping_and_block_additions() {
     let bytes = out.bytes();
     let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
     assert!(has(&[0x41, 0xE4]), "BlockAdditionMapping declared");
-    assert!(has(&SUBSET_SPS), "mvcC carries the dependent subset SPS");
+    let header = tracks_region(&bytes);
+    assert!(
+        header.windows(SUBSET_SPS.len()).any(|w| w == SUBSET_SPS),
+        "mvcC carries the dependent subset SPS"
+    );
     let mut r = MkvStream::open(Cursor::new(bytes)).unwrap();
     let base: Vec<_> = drain(&mut r).into_iter().filter(|f| f.track == 0).collect();
     assert_eq!(base.len(), 2, "both base frames written once");
@@ -731,8 +735,8 @@ fn read_uint_bounded_accepts_valid_width() {
 
 #[test]
 fn read_string_bounded_rejects_huge_string() {
-    // Claimed string length far above the cap must not allocate.
-    let mut data = Cursor::new(vec![0u8; 16]);
+    // The bytes are all there, so only the cap rejects the length.
+    let mut data = Cursor::new(vec![b'a'; MAX_STRING_LEN as usize + 1]);
     let e = read_string_bounded(&mut data, MAX_STRING_LEN + 1).unwrap_err();
     assert!(is_mkv_source_invalid(&e));
 }
@@ -760,18 +764,33 @@ fn minimal_mkv_with_cluster(cluster_body: &[u8]) -> Vec<u8> {
 
 #[test]
 fn simple_block_oversized_size_is_rejected() {
-    // Cluster with a SIMPLE_BLOCK claiming a 2 GiB payload: must be rejected
-    // (MkvSourceInvalid), not trigger a multi-GB allocation.
+    // The whole over-cap body is there to read, so only the size cap rejects it.
     let mut cluster = Vec::new();
     ebml::write_id(&mut cluster, ebml::CLUSTER).unwrap();
     ebml::write_unknown_size(&mut cluster).unwrap();
     ebml::write_id(&mut cluster, ebml::SIMPLE_BLOCK).unwrap();
-    ebml::write_size(&mut cluster, 2 * 1024 * 1024 * 1024).unwrap();
-    // No payload follows — but we must fail on the size check, before
-    // any read of the body.
-    let bytes = minimal_mkv_with_cluster(&cluster);
+    ebml::write_size(&mut cluster, MAX_BLOCK_SIZE + 1).unwrap();
+    assert_over_cap_block_is_rejected(&cluster);
+}
 
-    let mut stream = MkvStream::open(Cursor::new(bytes)).unwrap();
+#[test]
+fn block_group_oversized_block_is_rejected() {
+    let mut child = Vec::new();
+    ebml::write_id(&mut child, ebml::BLOCK).unwrap();
+    ebml::write_size(&mut child, MAX_BLOCK_SIZE + 1).unwrap();
+    let mut cluster = Vec::new();
+    ebml::write_id(&mut cluster, ebml::CLUSTER).unwrap();
+    ebml::write_unknown_size(&mut cluster).unwrap();
+    ebml::write_id(&mut cluster, ebml::BLOCK_GROUP).unwrap();
+    ebml::write_size(&mut cluster, child.len() as u64 + MAX_BLOCK_SIZE + 1).unwrap();
+    cluster.extend(child);
+    assert_over_cap_block_is_rejected(&cluster);
+}
+
+fn assert_over_cap_block_is_rejected(cluster: &[u8]) {
+    let head = Cursor::new(minimal_mkv_with_cluster(cluster));
+    let body = io::Read::take(io::repeat(0), MAX_BLOCK_SIZE + 1);
+    let mut stream = MkvStream::open(io::Read::chain(head, body)).unwrap();
     let e = stream.read().unwrap_err();
     assert!(is_mkv_source_invalid(&e));
 }
@@ -867,10 +886,9 @@ fn oversized_codec_private_is_rejected() {
     let mut entry = Vec::new();
     ebml::write_uint(&mut entry, ebml::TRACK_NUMBER, 1).unwrap();
     ebml::write_uint(&mut entry, ebml::TRACK_TYPE, 1).unwrap();
-    // CODEC_PRIVATE header claiming a huge size (no body needed — the
-    // size check fires first).
-    ebml::write_id(&mut entry, ebml::CODEC_PRIVATE).unwrap();
-    ebml::write_size(&mut entry, MAX_CODEC_PRIVATE + 1).unwrap();
+    // A whole over-cap body, so TrackEntry and Tracks are sized right.
+    let body = vec![0; MAX_CODEC_PRIVATE as usize + 1];
+    ebml::write_binary(&mut entry, ebml::CODEC_PRIVATE, &body).unwrap();
     let mut track_entry = Vec::new();
     ebml::write_id(&mut track_entry, ebml::TRACK_ENTRY).unwrap();
     ebml::write_size(&mut track_entry, entry.len() as u64).unwrap();
@@ -1186,8 +1204,8 @@ fn oversized_title_string_is_rejected() {
     // INFO/TITLE declaring a string above MAX_STRING_LEN must be
     // rejected during header parse, not allocated.
     let mut info = Vec::new();
-    ebml::write_id(&mut info, ebml::TITLE).unwrap();
-    ebml::write_size(&mut info, MAX_STRING_LEN + 1).unwrap();
+    let title = vec![b'a'; MAX_STRING_LEN as usize + 1];
+    ebml::write_binary(&mut info, ebml::TITLE, &title).unwrap();
 
     let mut out = Vec::new();
     ebml::write_id(&mut out, ebml::EBML).unwrap();
@@ -1197,6 +1215,7 @@ fn oversized_title_string_is_rejected() {
     ebml::write_id(&mut out, ebml::INFO).unwrap();
     ebml::write_size(&mut out, info.len() as u64).unwrap();
     out.extend_from_slice(&info);
+    out.extend(one_video_tracks());
 
     let e = match MkvStream::open(Cursor::new(out)) {
         Ok(_) => panic!("expected MkvSourceInvalid, got Ok"),
@@ -1602,6 +1621,9 @@ fn info_child_size_exceeding_remaining_is_rejected() {
     // Parent INFO sized to ONLY the child header — its child then overruns it.
     ebml::write_size(&mut out, info.len() as u64).unwrap();
     out.extend_from_slice(&info);
+    // The bytes the child claims, then a valid Tracks: only the overrun check rejects this.
+    out.extend_from_slice(&[b'a'; 1000]);
+    out.extend(one_video_tracks());
 
     let e = open_err(MkvStream::open(Cursor::new(out)));
     assert!(
@@ -4007,16 +4029,20 @@ fn a_failed_header_write_fails_every_later_write_and_finish() {
     assert!(s.finish().is_err(), "a truncated MKV must not finish Ok");
 }
 
-// A buffered frame for a track the muxer lacks is rejected on its own at activation;
-// it must not fail the video frame that triggered the replay or truncate the file.
+// A buffered frame for a track the muxer does not have is dropped at activation; the
+// frames around it are still written.
 #[test]
 fn an_out_of_range_buffered_frame_does_not_fail_activation() {
     let out = SharedOut::new();
-    let mut s = MkvStream::create(Box::new(out.clone()), &h264_title(), None).unwrap();
-    s.write(&av_frame(5, 0, true, vec![9])).unwrap();
-    s.write(&av_frame(0, 0, true, vec![1, 2, 3])).unwrap();
-    s.write(&av_frame(0, 1_000_000, false, vec![4])).unwrap();
+    let mut s = MkvStream::create(Box::new(out.clone()), &three_track_title(), None).unwrap();
+    for (track, pts) in [(1, 0), (5, 0), (1, 32_000_000), (0, 0), (0, 40_000_000)] {
+        s.write(&av_frame(track, pts, pts == 0, vec![0x65; 4]))
+            .unwrap();
+    }
     s.finish().unwrap();
+    let back = drain(&mut MkvStream::open(Cursor::new(out.bytes())).unwrap());
+    let count = |t| back.iter().filter(|f| f.track == t).count();
+    assert_eq!((count(0), count(1)), (2, 2));
 }
 
 // A saturated IDR pts against a far-negative buffered pts must not overflow the lead.
@@ -4966,4 +4992,13 @@ fn a_3d_title_whose_dependent_view_is_dropped_says_so() {
 
     let (undelivered, _) = run(full, 0);
     assert!(undelivered.is_empty());
+}
+
+// A Tracks element holding one H.264 video track.
+fn one_video_tracks() -> Vec<u8> {
+    let mut entry = Vec::new();
+    ebml::write_uint(&mut entry, ebml::TRACK_NUMBER, 1).unwrap();
+    ebml::write_uint(&mut entry, ebml::TRACK_TYPE, 1).unwrap();
+    ebml::write_string(&mut entry, ebml::CODEC_ID, ebml::CODEC_H264).unwrap();
+    master(ebml::TRACKS, &master(ebml::TRACK_ENTRY, &entry))
 }

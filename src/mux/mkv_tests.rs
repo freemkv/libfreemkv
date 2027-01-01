@@ -496,7 +496,7 @@ fn every_audio_codec_gets_its_own_registered_codec_id() {
     // A CodecID names the payload: falling through to A_AC3 for an unmatched codec
     // writes a track declaring AC-3 but carrying something else, which players refuse
     // or decode as noise. Every producible codec must map to its own registered ID.
-    for (codec, want) in [
+    let table = [
         (Codec::Ac3, "A_AC3"),
         (Codec::Ac3Plus, "A_EAC3"),
         (Codec::TrueHd, "A_TRUEHD"),
@@ -509,7 +509,8 @@ fn every_audio_codec_gets_its_own_registered_codec_id() {
         (Codec::Mp3, "A_MPEG/L3"),
         (Codec::Flac, "A_FLAC"),
         (Codec::Opus, "A_OPUS"),
-    ] {
+    ];
+    for (codec, want) in table {
         let got = MkvTrack::audio(&audio_stream(codec)).codec_id;
         assert_eq!(
             got, want,
@@ -517,29 +518,9 @@ fn every_audio_codec_gets_its_own_registered_codec_id() {
                  mislabels the payload"
         );
     }
-    // Every Codec of audio kind must be covered above: a new audio codec
-    // added to the enum must not silently inherit some other codec's ID.
-    let covered = [
-        Codec::Ac3,
-        Codec::Ac3Plus,
-        Codec::TrueHd,
-        Codec::Dts,
-        Codec::DtsHdHr,
-        Codec::DtsHdMa,
-        Codec::Lpcm,
-        Codec::Aac,
-        Codec::Mp2,
-        Codec::Mp3,
-        Codec::Flac,
-        Codec::Opus,
-    ];
-    for codec in covered {
-        assert_eq!(
-            codec.kind(),
-            crate::disc::CodecKind::Audio,
-            "{codec:?} is listed as audio here but kind() disagrees"
-        );
-    }
+    // Apart from the three DTS rows, no two codecs share an ID.
+    let ids: std::collections::HashSet<&str> = table.iter().map(|&(_, id)| id).collect();
+    assert_eq!(ids.len(), table.len() - 2);
 }
 
 #[test]
@@ -823,9 +804,12 @@ fn mkv_finish_writes_cues_element() {
 
     let data = shared.lock().unwrap().clone().into_inner();
     assert!(
-        find_id(&data, ebml::CUES).is_some(),
-        "Cues element (0x1C53BB6B) not found after finish()"
+        segment_children(&data)
+            .iter()
+            .any(|(id, _, _)| *id == ebml::CUES),
+        "Cues element not found after finish()"
     );
+    assert_eq!(parse_cues(&data).len(), 1);
 }
 
 // When no Cues element is written, the SeekHead must NOT retain a CUES entry that
@@ -964,16 +948,37 @@ fn block_ts_exempts_video_from_monotonic_nudge() {
 // the exemption must follow track TYPE.
 #[test]
 fn second_video_track_pts_not_clobbered() {
-    use std::io::Cursor;
     // Main video at index 0, a Dolby-Vision-EL-style second video at index 1.
-    let tracks = vec![make_video_track(), make_video_track()];
-    let buf = Cursor::new(Vec::new());
-    let mux = MkvMuxer::new(buf, &tracks, None, 0.0, &[]).unwrap();
-    // Both tracks must be flagged video so neither is nudged.
-    assert_eq!(mux.track_is_video, vec![true, true]);
-    // A B-frame dip on the EL (track 1) must pass through unchanged — keyed
-    // on track type, not index.
-    assert_eq!(block_ts(mux.track_is_video[1], Some(1040), 1000), 1000);
+    let tracks = [make_video_track(), make_video_track()];
+    let frames: Vec<(usize, i64, bool, Vec<u8>)> = [
+        (0usize, 0i64, true),
+        (1, 0, true),
+        (1, 80_000_000, false),
+        (1, 40_000_000, false),
+    ]
+    .into_iter()
+    .map(|(t, pts, kf)| (t, pts, kf, vec![0x65, 1]))
+    .collect();
+    let (data, _) = mux_to_bytes(&tracks, &[], &frames);
+    let abs: Vec<i64> = all_block_timestamps(&data)
+        .iter()
+        .map(|&(_, _, abs)| abs)
+        .collect();
+    assert_eq!(abs, [0, 0, 800, 400]);
+}
+
+#[test]
+fn duplicate_audio_timestamps_are_written_rising() {
+    let frames: Vec<(usize, i64, bool, Vec<u8>)> = [0usize, 1, 1, 1]
+        .into_iter()
+        .map(|t| (t, 0, t == 0, vec![0x0B, 0x77]))
+        .collect();
+    let (data, _) = mux_to_bytes(&[make_video_track(), make_audio_track()], &[], &frames);
+    let abs: Vec<i64> = all_block_timestamps(&data)
+        .iter()
+        .map(|&(_, _, abs)| abs)
+        .collect();
+    assert_eq!(abs, [0, 0, 1, 2]);
 }
 
 // End-to-end regression: a large clip-boundary reset with an interleaved straggler audio
@@ -1117,25 +1122,15 @@ fn dv_enhancement_layer_straggler_does_not_open_a_spurious_epoch() {
 
 #[test]
 fn mkv_multiple_tracks() {
-    let buf = Cursor::new(Vec::new());
     let tracks = [make_video_track(), make_audio_track()];
-    let mut muxer = MkvMuxer::new(buf, &tracks, Some("Multi"), 120.0, &[]).unwrap();
-    // Write frames to both tracks
-    muxer
-        .write_frame(0, 0, true, &[0x00, 0x00, 0x01], None, None)
-        .unwrap();
-    muxer
-        .write_frame(1, 0, false, &[0x0B, 0x77, 0x00], None, None)
-        .unwrap();
-    muxer
-        .write_frame(0, 40_000_000, false, &[0x00, 0x00, 0x01], None, None)
-        .unwrap();
-    muxer
-        .write_frame(1, 32_000_000, false, &[0x0B, 0x77, 0x01], None, None)
-        .unwrap();
-    // Should not panic
-    let data = muxer.writer.into_inner();
-    assert!(data.len() > 100, "output too small for multi-track MKV");
+    let frames = [
+        (0usize, 0i64, true, vec![0x00, 0x00, 0x01]),
+        (1, 0, false, vec![0x0B, 0x77, 0x00]),
+        (0, 40_000_000, false, vec![0x00, 0x00, 0x01]),
+        (1, 32_000_000, false, vec![0x0B, 0x77, 0x01]),
+    ];
+    let (data, _) = mux_to_bytes(&tracks, &[], &frames);
+    assert_eq!(all_simple_block_tracks(&data), [1, 2, 1, 2]);
 }
 
 #[test]
@@ -1200,7 +1195,7 @@ fn mkv_keyframe_flag() {
 
 #[test]
 fn mkv_writes_chapters_element() {
-    let buf = Cursor::new(Vec::new());
+    let shared = Arc::new(Mutex::new(Cursor::new(Vec::new())));
     let tracks = [make_video_track()];
     let chapters = vec![
         Chapter {
@@ -1216,24 +1211,23 @@ fn mkv_writes_chapters_element() {
             name: "Chapter 3".into(),
         },
     ];
-    let muxer = MkvMuxer::new(buf, &tracks, Some("Chapter Test"), 900.0, &chapters).unwrap();
-    let data = muxer.writer.into_inner();
+    let writer = SharedWriter(shared.clone());
+    let mut muxer = MkvMuxer::new(writer, &tracks, Some("Chapter Test"), 900.0, &chapters).unwrap();
+    muxer.write_frame(0, 0, true, &[1], None, None).unwrap();
+    muxer.finish().unwrap();
+    let data = shared.lock().unwrap().clone().into_inner();
 
-    // Chapters element ID: 0x1043A770
-    assert!(
-        find_id(&data, ebml::CHAPTERS).is_some(),
-        "Chapters element (0x1043A770) not found in output"
-    );
-    // EditionEntry element ID: 0x45B9
-    assert!(
-        find_id(&data, ebml::EDITION_ENTRY).is_some(),
-        "EditionEntry element not found"
-    );
-    // ChapterAtom element ID: 0xB6
-    assert!(
-        find_id(&data, ebml::CHAPTER_ATOM).is_some(),
-        "ChapterAtom element not found"
-    );
+    let (_, off, size) = segment_children(&data)
+        .into_iter()
+        .find(|(id, _, _)| *id == ebml::CHAPTERS)
+        .expect("Chapters element");
+    let editions = master_children(&data, off, size as usize);
+    assert_eq!(editions.len(), 1);
+    let (id, off, size) = editions[0];
+    assert_eq!(id, ebml::EDITION_ENTRY);
+    let atoms = master_children(&data, off, size as usize);
+    let atoms = atoms.iter().filter(|(id, _, _)| *id == ebml::CHAPTER_ATOM);
+    assert_eq!(atoms.count(), 3);
 }
 
 #[test]
@@ -2909,13 +2903,12 @@ fn backjumped_audio_handled_by_i16_split_no_wrap() {
 
 #[test]
 fn negative_pts_audio_after_keyframe_does_not_wrap() {
-    // Video keyframe at 5s anchors base=5000ms; audio at raw 4s gives
-    // raw_ms - base = -1000ms, which must floor to 0 rather than wrapping the
-    // `as u64` cluster/cue write or overflowing the i16 relative cast.
+    // Video keyframe at 10s anchors the base; audio at 5s is before it and must floor to
+    // 0 rather than wrap the `as u64` write or the i16 relative cast.
     let tracks = [make_video_track(), make_audio_track()];
     let frames_in_order = [
-        (0usize, 5_000_000_000i64, true, vec![0xBB; 16]), // video kf at 5s
-        (1usize, 4_000_000_000i64, true, vec![0xAA; 8]),  // audio at 4s (< base)
+        (0usize, 10_000_000_000i64, true, vec![0xBB; 16]), // video kf at 10s
+        (1usize, 5_000_000_000i64, true, vec![0xAA; 8]),   // audio at 5s (< base)
     ];
     // Do NOT sort — preserve the out-of-order arrival.
     let shared = Arc::new(Mutex::new(Cursor::new(Vec::new())));
@@ -2926,12 +2919,11 @@ fn negative_pts_audio_after_keyframe_does_not_wrap() {
     }
     muxer.finish().unwrap();
     let data = shared.lock().unwrap().clone().into_inner();
-    let clusters = find_clusters(&data);
-    assert!(!clusters.is_empty());
-    for (_, _, ts) in &clusters {
-        // A wrapped negative would be a huge near-u64::MAX value.
-        assert!(*ts < 1_000_000_000, "cluster timestamp wrapped: {}", ts);
-    }
+    let abs: Vec<i64> = all_block_timestamps(&data)
+        .iter()
+        .map(|&(_, _, abs)| abs)
+        .collect();
+    assert_eq!(abs, [0, 0]);
 }
 
 #[test]
@@ -4801,7 +4793,9 @@ fn additional_dropped_when_track_has_no_mvc_mapping() {
     muxer
         .write_frame(0, 0, true, &[0x65, 0x01], None, Some(&[0xDE, 0xAD]))
         .unwrap();
+    assert_eq!(muxer.frame_count, 1);
     let data = muxer.writer.into_inner();
+    assert!(data.windows(2).any(|w| w == [0x65, 0x01]), "frame written");
     assert!(
         find_id(&data, ebml::BLOCK_ADDITIONS).is_none(),
         "no BlockAdditions without a declared mvcC mapping"
