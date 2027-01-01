@@ -14,9 +14,10 @@ pub enum Event<'a> {
     BytesRead { bytes: u64, total: u64 },
     /// A read error at `lba` was zero-filled and skipped (skip-errors policy).
     SectorSkipped { lba: u64 },
-    /// `units` damaged AACS units in the read starting at `lba` were blanked and counted.
-    /// HD DVD packs count three to a unit, rounded up per read, so the sum may exceed
-    /// `LossReport::units_blanked`.
+    /// `units` of 6144 bytes in the read starting at `lba` were counted as lost: damaged AACS
+    /// data, blanked, or CSS packs of a VOB missing from a damaged file list, left scrambled.
+    /// Single packs (HD DVD, CSS) count three to a unit, rounded up per read, so the sum may
+    /// exceed `LossReport::units_blanked`.
     UnitBlanked { lba: u64, units: u64 },
     /// The adaptive live read batch changed to `new_size` sectors.
     BatchSizeChanged {

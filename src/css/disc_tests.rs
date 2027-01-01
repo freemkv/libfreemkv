@@ -1284,3 +1284,45 @@ fn a_stray_pack_does_not_hide_a_files_ciphertext() {
         .unwrap();
     assert!(buf[2048..] == plain);
 }
+
+// Reads in `bad` fail; the rest is `image`.
+struct BadStart {
+    image: crate::DirImage,
+    bad: std::ops::Range<u32>,
+}
+
+impl SectorSource for BadStart {
+    fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], r: bool) -> Result<usize> {
+        if lba < self.bad.end && self.bad.start < lba + u32::from(count) {
+            return Err(disc_read(lba));
+        }
+        self.image.read_sectors(lba, count, buf, r)
+    }
+}
+
+// Past the disc's scan budget, a set whose first sectors are lost still takes a later set's key.
+#[test]
+fn a_set_past_the_budget_with_a_damaged_start_takes_a_later_sets_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let video = dir.path().join("VIDEO_TS");
+    std::fs::create_dir(&video).unwrap();
+    let clear = std::fs::File::create(video.join("VTS_01_1.VOB")).unwrap();
+    clear.set_len(u64::from(PAST_SAMPLE) * 2048).unwrap();
+    drop(clear);
+    let mut late = vec![0; 2048 * 2048];
+    late[1133 * 2048..1141 * 2048].copy_from_slice(&crate::css::checkable_sectors(&A, 8, 2).0);
+    std::fs::write(video.join("VTS_02_1.VOB"), late).unwrap();
+    std::fs::write(video.join("VTS_03_1.VOB"), title_vob(&A, 1).0).unwrap();
+    let mut image = crate::DirImage::open(dir.path()).unwrap();
+    let fs = crate::udf::read_filesystem(&mut image).unwrap();
+    let lba = fs
+        .file_extents(&mut image, "/VIDEO_TS/VTS_02_1.VOB")
+        .unwrap()[0]
+        .0;
+    let mut src = BadStart {
+        image,
+        bad: lba..lba + 1024,
+    };
+    let css = DiscKeys::new(&fs, &mut src, None).unwrap();
+    assert_eq!(css_key(&css.groups[1].keys), Some(A));
+}
