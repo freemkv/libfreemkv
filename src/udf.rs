@@ -474,8 +474,8 @@ impl UdfFs {
     /// the UDF structures, the metadata partition, and every file up to 50 MB with its File Entry.
     /// Files in a `STREAM` folder (any case) are left out; of a larger file only the File Entry
     /// is listed. Without a metadata partition, the list and File Entry of every folder and the
-    /// File Entry of every file are added, `STREAM` included. `Err` for a Stop or a drive that no
-    /// longer answers.
+    /// File Entry of every file are added, `STREAM` included. `Err` for a Stop, a drive that no
+    /// longer answers, or a list too long for a real disc.
     pub fn metadata_sector_ranges(&self, reader: &mut dyn SectorSource) -> Result<Vec<(u32, u32)>> {
         // A drive that is gone is not a list with fewer ranges.
         let mut reads = crate::disc::ScanReads::new(reader);
