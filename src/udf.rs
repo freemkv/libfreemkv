@@ -1047,12 +1047,15 @@ fn span_extents(abs: &[AbsExtent]) -> Result<Vec<(u32, u32)>> {
 /// 4. FSD → root directory ICB
 /// 5. Root directory → file tree
 pub fn read_filesystem(reader: &mut dyn SectorSource) -> Result<UdfFs> {
-    let capacity = reader.capacity_sectors();
-    read_filesystem_sized(reader, capacity)
+    read_filesystem_sized(reader, 0)
 }
 
-/// [`read_filesystem`] of a source whose size the caller knows (a live drive states 0).
+/// [`read_filesystem`], with the size to use when the source states none (a live drive).
 pub(crate) fn read_filesystem_sized(reader: &mut dyn SectorSource, capacity: u32) -> Result<UdfFs> {
+    let capacity = match reader.capacity_sectors() {
+        0 => capacity,
+        stated => stated,
+    };
     mount(reader, true, capacity)
 }
 

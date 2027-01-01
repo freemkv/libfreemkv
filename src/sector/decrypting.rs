@@ -313,7 +313,8 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
         halt: Option<&crate::Halt>,
     ) -> Result<Self> {
         if disc.keys_per_title() || matches!(self.keys, DecryptKeys::Css { .. }) {
-            let fs = match crate::udf::read_filesystem(&mut self.inner) {
+            let fs = match crate::udf::read_filesystem_sized(&mut self.inner, disc.capacity_sectors)
+            {
                 Ok(fs) => fs,
                 // A sector stream without a filesystem still uses its existing CSS key.
                 Err(crate::error::Error::UdfNotFilesystem) => return Ok(self),

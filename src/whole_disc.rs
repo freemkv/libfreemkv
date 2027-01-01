@@ -48,6 +48,7 @@ pub(crate) fn fatal(e: &Error) -> bool {
 pub(crate) fn prepare_decrypted_names<S: SectorSource>(
     mut reader: PreparedReader<S>,
     require_udf: bool,
+    capacity: u32,
 ) -> Result<PreparedReader<S>> {
     reader.decrypted_names = true;
     // Clear/CSS readers also accept generic sector sources. Only a known positive
@@ -58,7 +59,17 @@ pub(crate) fn prepare_decrypted_names<S: SectorSource>(
     let plan = match crate::udf::read_name_patches(&mut reader, DECRYPTED_NAME_RULES) {
         Ok(Some(plan)) => plan,
         Ok(None) if !require_udf => return Ok(reader),
-        Ok(None) => return Err(Error::UdfNotFilesystem),
+        // Renaming takes no backup structures: an image that mounts only by one keeps its names.
+        Ok(None) => match crate::udf::read_filesystem_sized(&mut reader, capacity) {
+            Err(e) if fatal(&e) || matches!(e, Error::UdfNotFilesystem) => return Err(e),
+            _ => {
+                tracing::warn!(
+                    target: "freemkv::udf",
+                    "decrypted-name rename skipped; the filesystem mounts only by its backup structures"
+                );
+                return Ok(reader);
+            }
+        },
         Err(e) if fatal(&e) => return Err(e),
         // Damaged or unexpected metadata: copy without the rename, as 1.8.4 did.
         Err(e) => {

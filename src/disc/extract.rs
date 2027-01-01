@@ -135,7 +135,7 @@ impl Disc {
     ) -> Result<ExtractResult> {
         sink.set_halt(&ctx.halt);
         // ── Phase 1: read the FS structure + all file extents (raw) ──────
-        let fs = udf::read_filesystem(reader)?;
+        let fs = udf::read_filesystem_sized(reader, self.capacity_sectors)?;
         let unmapped: Vec<u32> = reader
             .unmapped_stream_files()
             .iter()

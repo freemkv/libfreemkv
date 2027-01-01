@@ -447,6 +447,7 @@ fn prepare(disc: Disc) -> (Result<crate::whole_disc::PreparedReader<Disc>>, bool
         crate::whole_disc::prepare_decrypted_names(
             crate::whole_disc::raw_whole_disc_reader(disc),
             true,
+            0,
         )
     });
     let warned = events
