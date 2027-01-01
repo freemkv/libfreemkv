@@ -1345,21 +1345,35 @@ fn a_stop_while_reading_a_jar_is_not_tried_in_place() {
 #[test]
 fn a_jar_beside_a_bad_sector_costs_a_few_failed_reads() {
     use crate::udf::fixture::{FaultyDisc, PART_START, bad_sector};
+    thread_local! {
+        static FAILED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    fn counted() -> crate::error::Error {
+        FAILED.with(|n| n.set(n.get() + 1));
+        bad_sector()
+    }
     let mut entries: Vec<(String, Vec<u8>)> = (0..200)
         .map(|n| (format!("com/dbp/C{n}.class"), MINIMAL_CLASS.to_vec()))
         .collect();
     entries.push(("assets/bg.png".to_string(), vec![7; 200 * 1024]));
-    let (disc, udf) = disc_with_jar(stored_zip_of(&entries));
-    let start = PART_START + 4000;
-    let bad = start + 20;
-    let mut disc = FaultyDisc::new(disc, &[bad], bad_sector, 0);
-    let _: Option<()> = visit_jars(&mut disc, &udf, |_, jar| {
-        for_each_class_budgeted(jar?, &mut unbounded(), |_, _| {});
-        None
-    });
-    let asked = disc.reads.iter().filter(|&&l| (start..=bad).contains(&l));
-    let asked = asked.count();
-    assert!(asked <= 5, "{asked}");
+    let jar = stored_zip_of(&entries);
+    let read_around = |sector: u32| {
+        let (disc, udf) = disc_with_jar(jar.clone());
+        let mut disc = FaultyDisc::new(disc, &[PART_START + 4000 + sector], counted, 0);
+        let mut classes = 0;
+        let _: Option<()> = visit_jars(&mut disc, &udf, |_, jar| {
+            for_each_class_budgeted(jar?, &mut unbounded(), |_, _| classes += 1);
+            None
+        });
+        // The whole read, then the jar's own cap.
+        let failed = FAILED.with(|n| n.replace(0));
+        assert!(failed <= 5, "{failed}");
+        classes
+    };
+    assert_eq!(read_around(20), 200);
+    // Under the classes: those on the sector are lost, no more.
+    let classes = read_around(3);
+    assert!((100..200).contains(&classes), "{classes}");
 }
 
 #[test]
