@@ -107,6 +107,7 @@ impl DiscKeys {
         let mut kept = 0;
         let mut titles = BTreeMap::new();
         let mut listed = 0usize;
+        let mut aed_sectors = 0u32;
         let mut unlisted = fs.listing_incomplete();
         // The crack scans of all groups share this: `MAX_TRIES` sectors that find no key, or
         // `FRUITLESS_COST` times as many that do.
@@ -143,7 +144,8 @@ impl DiscKeys {
                 if halt.is_some_and(|h| h.is_cancelled()) {
                     return Err(Error::Halted);
                 }
-                let extents = match fs.extents_abs_at(reader, entry.meta_lba) {
+                let mut aeds = Vec::new();
+                let extents = match fs.extents_abs_noting(reader, entry.meta_lba, &mut aeds) {
                     Ok(extents) => extents,
                     Err(e) if fatal_read_of(reader, &e) => return Err(e),
                     // Its bytes sit in the File Entry itself: no sector to key.
@@ -161,6 +163,8 @@ impl DiscKeys {
                         Vec::new()
                     }
                 };
+                // A failed walk is charged too; many File Entries can share one long chain.
+                fs.charge_aeds(&mut aed_sectors, aeds.len())?;
                 // Holes count too: a crafted disc can list nothing else.
                 listed += extents.len();
                 if listed > MAX_WALK_RANGES {
