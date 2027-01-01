@@ -105,13 +105,15 @@ pub(crate) fn prepare_title<S: SectorSource>(
     if raw {
         keys = crate::decrypt::DecryptKeys::None;
     }
-    // A DVD title with no key had a clear sample, which proves nothing past it.
-    let watch = !raw
-        && format == crate::disc::ContentFormat::DvdPs
-        && matches!(keys, crate::decrypt::DecryptKeys::None);
+    // A DVD title with no key had a clear sample, which proves nothing past it; any other
+    // program stream still keyless here must be clear, as nothing else would say it is not.
+    let keyless = !raw && matches!(keys, crate::decrypt::DecryptKeys::None);
     let mut stage = DecryptingSectorSource::new(reader, keys);
-    if watch {
+    if keyless && format == crate::disc::ContentFormat::DvdPs {
         stage.watch_title_css(extents, policy.batch(), &ctx.halt);
+    }
+    if keyless && format == crate::disc::ContentFormat::MpegPs {
+        stage.refuse_aacs_packs();
     }
     Ok(UnitAligned::new(stage, Vec::new()).with_policy(policy))
 }

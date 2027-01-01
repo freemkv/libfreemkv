@@ -69,6 +69,9 @@ pub struct DecryptingSectorSource<S: SectorSource> {
     css_scanned: bool,
     /// Ends the crack scan `css_titles` may start.
     css_halt: Option<crate::Halt>,
+    /// An MPEG-PS title read with no key: a read whose packs prove to be ciphertext is
+    /// refused (E7022).
+    watch_aacs: bool,
     /// The crack's verdict was scrambled-but-uncrackable: every read refuses (E7023).
     refused: bool,
     /// HD DVD: the EVOs recorded in several places, so that a look-back stays in its file.
@@ -262,6 +265,7 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
             css_rest: None,
             css_scanned: false,
             css_halt: None,
+            watch_aacs: false,
             refused: false,
             hd_extents: Arc::from(Vec::new()),
             hd_lead: None,
@@ -794,7 +798,30 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
                 None => {}
             }
         }
+        if self.watch_aacs {
+            use crate::aacs::hddvd::{PackKind, classify, payload_check};
+            let (mut tested, mut cipher) = (0usize, 0usize);
+            for p in buf.chunks(crate::consts::SECTOR_BYTES) {
+                let Some(clear) = payload_check(p) else {
+                    continue;
+                };
+                tested += 1;
+                cipher += usize::from(!clear && matches!(classify(p), PackKind::Scrambled));
+            }
+            // A flag alone may be stale and one bad pack may be damage; most of a read is
+            // neither.
+            if cipher >= 2 && cipher * 2 > tested {
+                return Err(crate::error::Error::NoDiscKey {
+                    disc_hash: String::new(),
+                });
+            }
+        }
         Ok(())
+    }
+
+    // Refuse a read whose HD DVD packs are ciphertext.
+    pub(crate) fn refuse_aacs_packs(&mut self) {
+        self.watch_aacs = true;
     }
 
     // Blank the damaged AACS units of a read at `lba` (see `decrypt::blank_damaged_units`):
