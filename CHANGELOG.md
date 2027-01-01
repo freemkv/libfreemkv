@@ -570,6 +570,14 @@
 - Blu-ray: a subtitle over the size limit is left out and counted as lost.
 - MPEG-2: a crafted or damaged sequence header can no longer bloat the track header or flood the log.
 - One oversized audio packet no longer keeps its memory until the end of the title.
+- A secondary DTS Express track is named "DTS Express" on every Blu-ray, not "DTS-HD High Resolution".
+- Deluxe menus: an "off" audio entry no longer makes the subtitle labels (SDH, forced) disappear.
+- Deluxe menus: an empty field in a language or purpose table no longer shifts every label after it by one.
+- Deluxe labels are no longer rated fully reliable when a menu jar could not be read, and the log says so.
+- A menu jar that cannot be opened and a disc title file that is too large are now named in the log.
+- A crafted Blu-ray can no longer make the label scan read the same large file thousands of times, or use hundreds of MB for one menu class or jar.
+- Scanning a Blu-ray reads its menu jars from the drive less often.
+- The main feature is found from a menu manifest in more cases when another menu jar is damaged.
 
 ## [1.8.15] — 2026-12-30
 
