@@ -4392,3 +4392,49 @@ fn a_blank_stream_folder_sector_refuses_a_keyed_whole_disc_image() {
 fn a_blank_stream_folder_sector_refuses_a_keyless_whole_disc_image() {
     assert_no_image(&KeyRing::none(), &cut_stream_folder());
 }
+
+#[test]
+fn a_title_rip_of_a_cut_stream_folder_is_not_refused() {
+    let fx = cut_stream_folder();
+    let calls = Calls::default();
+    let specs = [Spec::keydb(&[K1], &calls)];
+    let set = resolve(&fx, KeyScope::Titles(vec![0]), &specs).unwrap();
+    let mut r = set.title_reader(&fx.disc, 0, fx.source()).unwrap();
+    assert_eq!(
+        read(&mut r, &fx, 0, 0, 10).unwrap(),
+        fx.plain(fx.unit(0, 0), 10)
+    );
+}
+
+#[test]
+fn a_clear_disc_with_a_cut_stream_folder_is_still_imaged() {
+    let mut fx = cut_stream_folder();
+    fx.disc.aacs = None;
+    fx.disc.encrypted = false;
+    let mut r = KeyRing::none()
+        .whole_disc_reader(&fx.disc, fx.source(), None)
+        .unwrap();
+    r.read_sectors(0, 1, &mut [0u8; 2048], false).unwrap();
+}
+
+#[test]
+fn a_keyed_folder_copy_of_a_cut_stream_folder_is_incomplete_not_refused() {
+    let fx = cut_stream_folder();
+    let calls = Calls::default();
+    let set = resolve(&fx, KeyScope::WholeDisc, &[Spec::keydb(&[K1], &calls)]).unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let opts = crate::disc::ExtractOptions {
+        keys: Some(&set),
+        ..Default::default()
+    };
+    let res = fx
+        .disc
+        .extract_tree(
+            &mut fx.source(),
+            dest.path(),
+            &opts,
+            &crate::ctx::Ctx::default(),
+        )
+        .expect("a folder copy finishes");
+    assert!(!res.complete);
+}
