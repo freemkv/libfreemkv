@@ -21,8 +21,7 @@ enum MpaVerdict {
 }
 
 // Header-only check (ISO/IEC 11172-3 / 13818-3); ACCEPTS free-format
-// (bitrate_index == 0), NOT the stricter reject a full decoder applies. A
-// dropped frame's header is corrupt, so no duration is computed.
+// (bitrate_index == 0), NOT the stricter reject a full decoder applies.
 fn mpa_verdict(data: &[u8]) -> MpaVerdict {
     if data.len() < 4 {
         return MpaVerdict::NoSync;

@@ -192,12 +192,7 @@ fn repack(data: Vec<u8>, from: usize, to: usize) -> Vec<u8> {
             .iter()
             .flat_map(|s| [s[0], s[1]])
             .collect(),
-        (2, 3) => data
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .flat_map(|s| [s[0], s[1], 0])
-            .collect(),
+        (2, 3) => widen_16(&data),
         _ => data,
     }
 }
@@ -231,7 +226,7 @@ pub struct LpcmParser {
     changes: u64,
     /// A loss inside a sample block has been reported.
     phase_warned: bool,
-    /// Packets refused for a reserved header code (counted, never poisoning).
+    /// Packets left out: a reserved header code, or a Blu-ray layout change (never poisoning).
     tally: super::dropgate::DropTally,
 }
 
@@ -258,7 +253,7 @@ impl LpcmParser {
         }
     }
 
-    /// Packets dropped for a reserved or unsupported LPCM header.
+    /// Packets dropped for a reserved or unsupported LPCM header, or a Blu-ray layout change.
     pub fn dropped_frames(&self) -> u64 {
         self.tally.dropped_frames()
     }

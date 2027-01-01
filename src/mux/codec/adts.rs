@@ -50,8 +50,7 @@ fn adts_verdict(data: &[u8]) -> AdtsVerdict {
     }
     // [§8.1.1.2] frame_length: "Length of the frame including headers and error_check in
     // bytes", so at least 7, or 9 with the CRC ("protection_absent" '0').
-    let frame_length =
-        ((u32::from(data[3]) & 0x03) << 11) | (u32::from(data[4]) << 3) | (u32::from(data[5]) >> 5);
+    let frame_length = declared_len(data);
     let header_bytes = if data[1] & 0x01 == 0 { 9 } else { 7 };
     if frame_length < header_bytes {
         return AdtsVerdict::Invalid;
@@ -59,11 +58,14 @@ fn adts_verdict(data: &[u8]) -> AdtsVerdict {
     AdtsVerdict::Valid
 }
 
+// [13818-7 §8.1.1.2] frame_length, 13 bits, of a header of at least 7 bytes.
+fn declared_len(d: &[u8]) -> usize {
+    (usize::from(d[3] & 3) << 11) | (usize::from(d[4]) << 3) | usize::from(d[5] >> 5)
+}
+
 // Frame length of a valid ADTS header, with no parser state touched.
 pub(super) fn adts_frame_len(data: &[u8]) -> Option<usize> {
-    matches!(adts_verdict(data), AdtsVerdict::Valid).then(|| {
-        (usize::from(data[3] & 3) << 11) | (usize::from(data[4]) << 3) | usize::from(data[5] >> 5)
-    })
+    matches!(adts_verdict(data), AdtsVerdict::Valid).then(|| declared_len(data))
 }
 
 // [13818-7 §8.1.1.1] adts_fixed_header(): "does not change from frame to frame." Keyed on its
