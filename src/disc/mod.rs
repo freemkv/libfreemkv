@@ -3461,10 +3461,22 @@ impl Disc {
                 ) {
                     lossless = 1;
                 }
-                max_ch = max_ch.max(a.channels.count());
+                max_ch = max_ch.max(Self::ranked_channels(a));
             }
         }
         (lossless, max_ch, count)
+    }
+
+    // Channels a track ranks with. A playlist's "multichannel" (or combo) entry is reported as
+    // Unknown for these codecs: at least 5.1.
+    fn ranked_channels(a: &AudioStream) -> u8 {
+        match (a.channels, a.codec) {
+            (
+                AudioChannels::Unknown,
+                Codec::DtsHdMa | Codec::DtsHdHr | Codec::Ac3Plus | Codec::TrueHd,
+            ) => 6,
+            _ => a.channels.count(),
+        }
     }
 
     // The disc format, from tree (HD-DVD/DVD are tree-level peers) and AACS
