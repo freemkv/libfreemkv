@@ -423,10 +423,20 @@ fn slot_number(n: usize) -> u16 {
 // the feature. Inert when no duration is stated. Shared by fox and paramount.
 pub(crate) const MIN_FEATURE_SECS: u64 = 60;
 
+// The language a code states: `und` (ISO 639-2 "undetermined") states none.
+fn stated(code: &str) -> &str {
+    let code = code.trim();
+    if code.eq_ignore_ascii_case("und") {
+        ""
+    } else {
+        code
+    }
+}
+
 // Two ISO 639-2 codes that do NOT contradict: equal (case/padding
 // insensitive), or either side is empty ("unknown", never a contradiction).
 fn languages_compatible(a: &str, b: &str) -> bool {
-    let (a, b) = (a.trim(), b.trim());
+    let (a, b) = (stated(a), stated(b));
     a.is_empty() || b.is_empty() || same_language(a, b)
 }
 
@@ -512,7 +522,7 @@ pub(crate) fn same_language(a: &str, b: &str) -> bool {
 /// Stricter form of [`languages_compatible`]: both sides actually state a
 /// language and they are the same. "Unknown" is not agreement.
 fn languages_agree(a: &str, b: &str) -> bool {
-    let (a, b) = (a.trim(), b.trim());
+    let (a, b) = (stated(a), stated(b));
     !a.is_empty() && same_language(a, b)
 }
 

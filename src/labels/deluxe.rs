@@ -1437,7 +1437,7 @@ fn interpret_streams(constructions: &[Construction], master: &MasterEnumTable) -
         let lang_value = super::label_text(master.value("Language", lang_ord).unwrap_or(""));
         let (language, variant) = match vocab::lang(&lang_value) {
             Some(li) => (li.code.to_string(), li.variant.to_string()),
-            None if !lang_value.is_empty() => (lang_value.clone(), String::new()),
+            // An unmapped name is not a code: the label keeps it as its name only.
             None => (String::new(), String::new()),
         };
 
