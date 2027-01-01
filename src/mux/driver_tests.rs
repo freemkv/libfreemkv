@@ -3359,7 +3359,15 @@ fn the_truehd_probe_bounds_empty_frames() {
 fn clear_bd_file(cut: bool) -> (Vec<u8>, DiscTitle) {
     use crate::test_util::{BdFile, encrypted_bd_image, unit_key_ro};
     let uk_ro = unit_key_ro(crate::aacs::mkb::AacsVersion::V10, &[[0xEE; 16]], &[1]);
-    let file = BdFile::new("BDMV/STREAM/00001.m2ts", 0, None).with_clip(clear_audio_image(8));
+    let mut clip = clear_audio_image(8);
+    // Counted packets; bytes 64 and 128 are where a unit head one or two sectors off its
+    // grid would fall, so a wrong grid reads them as the encrypted flag.
+    for (i, p) in clip.chunks_mut(192).enumerate() {
+        p[7] = 0x10 | (i as u8 & 0x0F);
+        p[64] = 0xC0;
+        p[128] = 0xC0;
+    }
+    let file = BdFile::new("BDMV/STREAM/00001.m2ts", 0, None).with_clip(clip);
     let img = encrypted_bd_image(&[file], &uk_ro);
     let (s, n) = img.files[0];
     let mut title = clear_title(8);

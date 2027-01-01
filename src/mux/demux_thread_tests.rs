@@ -137,7 +137,8 @@ fn flush_tail_emitted_before_eof() {
 #[test]
 fn halt_cancellation_sends_halted_not_eof() {
     let batches = |close_first: bool| {
-        let (pf_tx, pf_rx) = bounded::<std::io::Result<Vec<u8>>>(4);
+        let depth = if close_first { 0 } else { 4 };
+        let (pf_tx, pf_rx) = bounded::<std::io::Result<Vec<u8>>>(depth);
         let (rc_tx, _rc_rx) = bounded::<Vec<u8>>(4);
         let halt = Halt::new();
         // Without the close the worker only sees the cancel at its loop-top check, and
@@ -160,7 +161,13 @@ fn halt_cancellation_sends_halted_not_eof() {
             pf_tx.send(Ok(vec![0u8; 192])).unwrap();
             rx.recv_timeout(Duration::from_secs(5))
                 .expect("first batch");
-            std::thread::sleep(Duration::from_millis(50));
+            // A rendezvous channel is ready to send only while the worker waits in recv().
+            {
+                let mut sel = crossbeam_channel::Select::new();
+                sel.send(&pf_tx);
+                sel.ready_timeout(Duration::from_secs(5))
+                    .expect("the worker waits for input");
+            }
             halt.cancel();
             drop(pf_tx);
             let b = collect_batches(&rx, Duration::from_secs(5));

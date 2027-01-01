@@ -1838,3 +1838,25 @@ fn a_lost_nav_pack_does_not_keep_a_cut_cells_time() {
     assert_eq!(nav.joins, 1);
     assert!(nav.take_join());
 }
+
+// A pack lost at a cell change between interleaved units cut nothing: its time is kept.
+#[test]
+fn a_lost_nav_pack_at_an_interleaved_cell_change_leaves_its_gap() {
+    let mut nav = VobuNav::new(&[
+        crate::disc::Extent {
+            start_lba: 0,
+            sector_count: 6,
+        },
+        crate::disc::Extent {
+            start_lba: 20,
+            sector_count: 3,
+        },
+    ]);
+    let mut packets = Vec::new();
+    packets.extend(nav_pack_ilvu(0, (1, 1), (0, 900), 2, (0, 0, 0)));
+    packets.push(video(SECTOR, 100));
+    packets.extend(nav_pack_ilvu(6, (1, 2), (1_800, 2_700), 2, (0, 0, 0)));
+    packets.push(video(7 * SECTOR, 1_850));
+    assert_eq!(kept(&mut nav, packets), vec![100, 1_850]);
+    assert_eq!(nav.joins, 0);
+}

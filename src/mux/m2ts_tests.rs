@@ -1174,7 +1174,7 @@ fn a_trimmed_dependent_view_resumes_at_its_next_anchor() {
     ];
     for i in 0..4u32 {
         let pts = 1_500_000_000 + i64::from(i) * 40_000_000;
-        let anchor = if i == 0 { 0x04 } else { 0x00 };
+        let anchor = if i == 2 { 0x04 } else { 0x00 };
         frames.push(frame(0, pts, i == 0, base_au(i == 0, i)));
         frames.push(frame(1, pts, false, dep_au(0x40, anchor)));
     }
@@ -1185,7 +1185,7 @@ fn a_trimmed_dependent_view_resumes_at_its_next_anchor() {
     let buf = mux_frames(&title, &frames, false);
     let (_, ts) = ts_after_header(&buf);
     assert_eq!(pes_times(&ts, VIDEO_PID).len(), 4);
-    assert_eq!(pes_times(&ts, VIDEO_PID + 1).len(), 4);
+    assert_eq!(pes_times(&ts, VIDEO_PID + 1).len(), 2);
 }
 
 #[test]

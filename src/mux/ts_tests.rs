@@ -2619,3 +2619,39 @@ fn secondary_flags(data: &[u8]) -> Vec<bool> {
         })
         .collect()
 }
+
+// A PAT or PMT packet on `pid` rewritten to continuity_counter 0.
+fn cc_zero(mut pkt: Vec<u8>) -> Vec<u8> {
+    pkt[7] &= 0xF0;
+    pkt
+}
+
+// A muxer that never advances the counter: the damaged first copy runs past its packet.
+#[test]
+fn a_damaged_pat_does_not_hide_later_copies_with_the_same_counter() {
+    let mut body = [0xFFu8; 184];
+    body[..4].copy_from_slice(&[0x00, 0x40, 0x3F, 0xFF]);
+    let mut data = cc_zero(bdts_packet(body, 0, true));
+    data.extend(cc_zero(pat_packet(0x0100)));
+    data.extend(cc_zero(pat_packet(0x0100)));
+    data.extend(cc_zero(pmt_packet(0x0100, &[(0x1B, 0x1011)])));
+    assert_one_video_on_1011(&data);
+}
+
+// Zeros after a section parse as 3-byte PAT sections, which must not shut out the real one.
+#[test]
+fn zero_stuffing_is_not_taken_for_a_pat() {
+    let mut body = [0u8; 184];
+    body[1..9].copy_from_slice(&FOREIGN_SECTION);
+    let mut data = bdts_packet(body, 0, true);
+    data.extend(pat_packet(0x0100));
+    data.extend(pmt_packet(0x0100, &[(0x1B, 0x1011)]));
+    assert_one_video_on_1011(&data);
+}
+
+#[test]
+fn a_lone_video_on_a_picture_in_picture_pid_stays_primary() {
+    let mut data = pat_packet(0x0100);
+    data.extend(pmt_packet(0x0100, &[(0x1B, 0x1B00)]));
+    assert_eq!(secondary_flags(&data), vec![false]);
+}
