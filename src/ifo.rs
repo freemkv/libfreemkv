@@ -1150,47 +1150,48 @@ fn unchained_in_order(data: &[u8], pgc_offset: usize) -> Result<bool> {
         && be_u16(data, pgc_offset + PGC_NEXT_PGCN)? == 0)
 }
 
-// 0-based PGC index of title `ttn`'s first part-of-title, from VTS_PTT_SRPT at `ptt_offset`
-// (count, reserved, last byte, u32 offsets to (pgcn, pgn) entries); None if absent/unusable.
-fn ptt_srpt_pgc_index(data: &[u8], ptt_offset: usize, ttn: u8) -> Option<usize> {
+// PTTN is a 10-bit number in every command that takes one.
+const MAX_PTTS: usize = 1023;
+
+// The byte range, relative to `ptt_offset`, of title `ttn`'s part entries: from its offset to
+// the next higher offset of any title (a later title at the same one leaves it none), else to
+// the table's last byte. `None` when it holds none.
+fn ptt_srpt_span(data: &[u8], ptt_offset: usize, ttn: u8) -> Option<(usize, usize)> {
     if ptt_offset == 0 || ttn == 0 {
         return None;
     }
-    let count = be_u16(data, ptt_offset).ok()? as usize;
-    let last_byte = be_u32(data, ptt_offset + 4).ok()? as usize;
-    if ttn as usize > count {
+    let count = usize::from(be_u16(data, ptt_offset).ok()?);
+    let table_end = (be_u32(data, ptt_offset.checked_add(4)?).ok()? as usize).checked_add(1)?;
+    if usize::from(ttn) > count {
         return None;
     }
-    let rel = be_u32(data, ptt_offset + 8 + (ttn as usize - 1) * 4).ok()? as usize;
-    if rel.checked_add(4)? > last_byte.checked_add(1)? {
-        return None; // title has no PTT entry inside the table
-    }
-    let pgcn = be_u16(data, ptt_offset.checked_add(rel)?).ok()? as usize;
-    pgcn.checked_sub(1)
+    let at = |t: usize| {
+        let entry = ptt_offset.checked_add(8 + (t - 1) * 4)?;
+        be_u32(data, entry).ok().map(|r| r as usize)
+    };
+    let start = at(usize::from(ttn))?;
+    let end = (1..=count)
+        .map_while(|t| at(t).map(|o| (t, o)))
+        .filter(|&(t, o)| o > start || (o == start && t > usize::from(ttn)))
+        .fold(table_end, |end, (_, o)| end.min(o));
+    (start.checked_add(4)? <= end).then_some((start, end))
+}
+
+// 0-based PGC index of title `ttn`'s first part-of-title, from VTS_PTT_SRPT at `ptt_offset`
+// (count, reserved, last byte, u32 offsets to (pgcn, pgn) entries); None if absent/unusable.
+fn ptt_srpt_pgc_index(data: &[u8], ptt_offset: usize, ttn: u8) -> Option<usize> {
+    let (start, _) = ptt_srpt_span(data, ptt_offset, ttn)?;
+    let pgcn = be_u16(data, ptt_offset.checked_add(start)?).ok()?;
+    usize::from(pgcn).checked_sub(1)
 }
 
 // Title `ttn`'s part-of-title entries, (PGCN, PGN) each, in chapter order; `None` when the
 // table is absent or does not hold the title.
 fn ptt_srpt_parts(data: &[u8], ptt_offset: usize, ttn: u8) -> Option<Vec<(u16, u16)>> {
-    if ptt_offset == 0 || ttn == 0 {
+    let (start, end) = ptt_srpt_span(data, ptt_offset, ttn)?;
+    if (end - start) / 4 > MAX_PTTS {
         return None;
     }
-    let count = be_u16(data, ptt_offset).ok()? as usize;
-    let last_byte = be_u32(data, ptt_offset + 4).ok()? as usize;
-    if ttn as usize > count {
-        return None;
-    }
-    let at = |t: usize| {
-        be_u32(data, ptt_offset + 8 + (t - 1) * 4)
-            .ok()
-            .map(|r| r as usize)
-    };
-    let start = at(ttn as usize)?;
-    let end = if (ttn as usize) < count {
-        at(ttn as usize + 1)?
-    } else {
-        last_byte.checked_add(1)?
-    };
     let mut parts = Vec::new();
     let mut rel = start;
     while rel.checked_add(4)? <= end {
@@ -1522,6 +1523,13 @@ pub(crate) fn parse_pgc(data: &[u8], pgc_offset: usize, chapters: u16) -> Result
                     None => cell_frames.push((0, bcd_to_secs(t))),
                 }
             }
+            // Frames and seconds before each cell, summed once for every program to share.
+            let mut before = Vec::with_capacity(cell_frames.len() + 1);
+            before.push((0u64, 0.0f64));
+            for &(f, s) in &cell_frames {
+                let (frames, extra) = before[before.len() - 1];
+                before.push((frames + f, extra + s));
+            }
             // Program map: each byte is the first cell number (1-based) for that program
             for p in 0..nr_of_programs {
                 if pgm_base + p >= data.len() {
@@ -1532,8 +1540,7 @@ pub(crate) fn parse_pgc(data: &[u8], pgc_offset: usize, chapters: u16) -> Result
                 // Clamp to cell_frames.len(): a crafted/corrupt IFO can set first_cell
                 // beyond the actual cell count, which would panic the slice index.
                 let end = first_cell.saturating_sub(1).min(cell_frames.len());
-                let frames: u64 = cell_frames[..end].iter().map(|&(f, _)| f).sum();
-                let extra: f64 = cell_frames[..end].iter().map(|&(_, s)| s).sum();
+                let (frames, extra) = before[end];
                 let time = rate.map_or(0.0, |r| r.frames_to_secs(frames)) + extra;
                 times.push(time);
             }
