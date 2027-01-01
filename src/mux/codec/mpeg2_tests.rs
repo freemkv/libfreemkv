@@ -1177,10 +1177,13 @@ fn oversized_au_without_boundary_is_force_flushed() {
     let mut data = make_picture_header(PICTURE_TYPE_I);
     // > MAX_AU_BUFFER of slice bytes with no following picture/seq/GOP.
     data.extend(std::iter::repeat_n(0xAA, MAX_AU_BUFFER + 1024));
-    // The AU assembler force-completes the ~8 MiB AU (no boundary), and the
-    // GOP byte cap (MAX_PENDING_BYTES) then force-flushes that oversized GOP
-    // during parse rather than buffering it unbounded.
+    // The assembler force-completes the ~8 MiB AU; it then waits in the GOP buffer.
     let mut frames = parser.parse(&make_pes(data, Some(0)));
+    assert_eq!(
+        parser.gop_buf.len() + frames.len(),
+        1,
+        "the assembler gave the picture up during parse"
+    );
     frames.extend(parser.flush());
     assert_eq!(frames.len(), 1, "over-cap AU force-flushed, not dropped");
     assert!(frames[0].keyframe);
