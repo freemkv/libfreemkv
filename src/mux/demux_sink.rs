@@ -1032,9 +1032,8 @@ impl DemuxSink {
             let path = dir.join(format!("{stem}.{ext}"));
             let mut file = WritebackFile::create(&path)?;
             if let Some(f) = flush {
-                // Own byte counters: the output's count one file. The progress is shared.
-                let progress = f.progress.progress().clone();
-                file.set_flush_progress(crate::io::FlushProgress::new(progress));
+                // Own byte counters: the output's count one file. Progress and close are shared.
+                file.set_flush_progress(f.progress.for_file());
                 file.set_halt(f.halt.clone());
             }
 

@@ -49,6 +49,15 @@ impl FlushProgress {
         }
     }
 
+    // Counters for one more file of the same output: its own bytes, shared progress and close.
+    pub(crate) fn for_file(&self) -> Self {
+        Self {
+            progress: self.progress.clone(),
+            closing: self.closing.clone(),
+            ..Self::default()
+        }
+    }
+
     /// The forward-progress counter.
     pub fn progress(&self) -> &Liveness {
         &self.progress
