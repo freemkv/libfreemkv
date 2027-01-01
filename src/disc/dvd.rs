@@ -26,14 +26,19 @@ const DSI_NEXT_ILVU_SA: usize = DSI_DATA + 32 + 6;
 // SML_PBI's "no next unit": 0xFFFFFFFF by the book, and discs also write 0x7FFFFFFF.
 const NO_NEXT_ILVU: u32 = 0x7FFF_FFFF;
 
+// Most interleaved units one scan reads, and again adds to its titles.
+const MAX_SCAN_UNITS: usize = 1 << 22;
+
 // An interleaved cell's own units, following each unit's nav pack, clipped to the cell (at most
 // one read per cell sector, `halt` polled before each). `Ok(None)` when a pack does not read
 // whole or parse, which leaves the caller the cell's range; `Err` for a Stop or a dead bus.
-fn interleaved_units(
+// `room`: units the scan may still read.
+fn walk_units(
     reader: &mut dyn SectorSource,
     vob_start: u32,
     cell: &ifo::DvdCell,
     halt: Option<&crate::halt::Halt>,
+    room: &mut usize,
 ) -> Result<Option<Vec<Extent>>> {
     let mut buf = vec![0u8; crate::consts::SECTOR_BYTES];
     let mut at = cell.first_sector;
@@ -42,6 +47,10 @@ fn interleaved_units(
         if halt.is_some_and(|h| h.is_cancelled()) {
             return Err(Error::Halted);
         }
+        if *room == 0 {
+            return Ok(None);
+        }
+        *room -= 1;
         let Some(lba) = vob_start.checked_add(at) else {
             return Ok(None);
         };
@@ -76,6 +85,17 @@ fn interleaved_units(
         at = next;
     }
     Ok((!units.is_empty()).then_some(units))
+}
+
+#[cfg(test)]
+fn interleaved_units(
+    reader: &mut dyn SectorSource,
+    vob_start: u32,
+    cell: &ifo::DvdCell,
+    halt: Option<&crate::halt::Halt>,
+) -> Result<Option<Vec<Extent>>> {
+    let mut room = usize::MAX;
+    walk_units(reader, vob_start, cell, halt, &mut room)
 }
 
 // A cell's VOB-relative sectors `first..=last` as read from the VOB at `vob_start`,
@@ -166,6 +186,11 @@ impl Disc {
         // Cleared when a title's cells are cut short: the cut title could prove a smaller
         // roster than the disc authored.
         let mut complete = dvd_info.complete;
+        // Titles share cells: each chain is walked once, and the units are bounded.
+        let mut room = MAX_SCAN_UNITS;
+        let mut held = MAX_SCAN_UNITS;
+        let mut chains: std::collections::HashMap<(u32, u32, u32), Option<std::rc::Rc<[Extent]>>> =
+            Default::default();
 
         for ts in &dvd_info.title_sets {
             // Diagnostic dump (--log-level 3): IFO video/audio attrs for this
@@ -271,8 +296,22 @@ impl Disc {
                         extents.push(whole);
                         continue;
                     }
-                    match interleaved_units(reader, ts.vob_start_sector, cell, halt)? {
-                        Some(units) => extents.extend(units),
+                    let key = (ts.vob_start_sector, cell.first_sector, cell.last_sector);
+                    let chain = match chains.get(&key) {
+                        Some(known) => known.clone(),
+                        None => {
+                            let units: Option<std::rc::Rc<[Extent]>> =
+                                walk_units(reader, key.0, cell, halt, &mut room)?
+                                    .map(std::rc::Rc::from);
+                            chains.insert(key, units.clone());
+                            units
+                        }
+                    };
+                    match chain.filter(|u| u.len() <= held) {
+                        Some(units) => {
+                            held -= units.len();
+                            extents.extend_from_slice(&units);
+                        }
                         None => {
                             tracing::warn!(
                                 target: "freemkv::scan",
