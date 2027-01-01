@@ -63,6 +63,8 @@ pub struct DtsParser {
     exss_only: bool,
     /// Last `(samples, rate)` read from EXSS static fields, for frames that omit them.
     exss_timing: Option<(u64, u64)>,
+    /// Duration of the last kept core: what a damaged one is timed by.
+    good_dur_ns: Option<i64>,
     /// Access units kept as their lossy core because the extension data was damaged.
     core_only: u64,
     /// Bytes at the front of `acc` already searched and holding no core candidate.
@@ -92,6 +94,7 @@ impl DtsParser {
             core_seen: false,
             exss_only: false,
             exss_timing: None,
+            good_dur_ns: None,
             core_only: 0,
             no_core_below: 0,
             boundary: BoundaryScan::default(),
@@ -128,6 +131,7 @@ impl DtsParser {
         match verdict {
             Ok(()) => {
                 self.tally.record_kept();
+                self.good_dur_ns = Some(dur_ns);
                 out.push(Frame {
                     discontinuity: false,
                     coding: None,
@@ -144,6 +148,16 @@ impl DtsParser {
                 self.tally
                     .record_drop(au_pts, dur_ns, au.len(), reason.as_str());
             }
+        }
+    }
+
+    // Duration of the core at the front of `core`. A header that fails its check is not
+    // believed: the last kept core's duration stands in.
+    fn core_dur_ns(&self, core: &[u8]) -> i64 {
+        let own = dts_core_duration_ns(core) as i64;
+        match core_header_drop_reason(core) {
+            Some(_) => self.good_dur_ns.unwrap_or(own),
+            None => own,
         }
     }
 
@@ -333,7 +347,7 @@ impl DtsParser {
         let lost_ext = emit_end == core_size
             && (has_exss || self.core_only_bytes().is_none())
             && is_lost_extension(behind);
-        let dur_ns = dts_core_duration_ns(&au) as i64;
+        let dur_ns = self.core_dur_ns(&au);
         // Advance the clock BEFORE the decodability gate: a dropped AU is a gap, not a shift.
         let pts = self.stamp_pts(self.front_pts(), dur_ns);
         // Read BEFORE draining: afterwards the front is the NEXT unit's packet.
@@ -414,7 +428,9 @@ impl DtsParser {
 
     // The front core's declared size is false: it is one lost unit, and `next` starts another.
     fn drop_false_core(&mut self, next: usize) {
-        let dur_ns = dts_core_duration_ns(self.acc.as_slice()) as i64;
+        let dur_ns = self
+            .good_dur_ns
+            .unwrap_or_else(|| dts_core_duration_ns(self.acc.as_slice()) as i64);
         let pts = self.stamp_pts(self.front_pts(), dur_ns);
         let own = self.core_only_bytes().map_or(next, |n| n.min(next));
         self.tally
@@ -737,7 +753,7 @@ impl DtsParser {
         let left = self.acc.as_slice();
         if left.starts_with(&DTS_CORE_SYNC) {
             let bytes = left.len();
-            let dur_ns = dts_core_duration_ns(left) as i64;
+            let dur_ns = self.core_dur_ns(left);
             let lost = self
                 .core_only_bytes()
                 .map_or_else(|| first_exss_count(left), |n| bytes / n);
