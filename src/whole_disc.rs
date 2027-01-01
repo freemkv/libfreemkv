@@ -191,7 +191,10 @@ pub(crate) fn content_files_in(
     } else {
         return Ok(Vec::new());
     };
-    let mut found: Vec<(String, &crate::udf::DirEntry)> = Vec::new();
+    // One per File Entry, the first in reading order: (in SSIF, path, position in the walk, entry).
+    let mut found: std::collections::HashMap<u32, (bool, String, usize, &crate::udf::DirEntry)> =
+        std::collections::HashMap::new();
+    let mut walked = 0usize;
     let mut stack: Vec<_> = fs
         .find_dir(top)
         .map(|d| (top.to_string(), d))
@@ -203,20 +206,34 @@ pub(crate) fn content_files_in(
             if e.is_dir {
                 stack.push((path, e));
             } else if !evo_only || e.name.to_ascii_uppercase().ends_with(".EVO") {
-                found.push((path, e));
+                // Entries can share one File Entry: its sectors are one file.
+                let key = (
+                    path.to_ascii_uppercase().contains("/SSIF/"),
+                    path,
+                    walked,
+                    e,
+                );
+                walked += 1;
+                match found.entry(e.meta_lba) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(key);
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut slot) => {
+                        let known = slot.get();
+                        if (key.0, &key.1) < (known.0, &known.1) {
+                            slot.insert(key);
+                        }
+                    }
+                }
             }
         }
     }
-    found.sort_by_cached_key(|(p, _)| (p.to_ascii_uppercase().contains("/SSIF/"), p.clone()));
+    let mut found: Vec<_> = found.into_values().collect();
+    found.sort_unstable_by(|a, b| (a.0, &a.1, a.2).cmp(&(b.0, &b.1, b.2)));
     let mut files = Vec::new();
-    let mut seen = std::collections::HashSet::new();
     let mut total = 0usize;
     let mut aed_sectors = 0u32;
-    for (path, entry) in found {
-        // Entries can share one File Entry: its sectors are one file.
-        if !seen.insert(entry.meta_lba) {
-            continue;
-        }
+    for (_, path, _, entry) in found {
         let mut aeds = Vec::new();
         let read = fs.entry_extents_noting(reader, entry, &path, &mut aeds);
         if let Err(e) = &read
