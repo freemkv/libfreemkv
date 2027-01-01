@@ -1736,6 +1736,16 @@ impl Drive {
         (self.scsi.max_transfer_bytes() / 2048).max(1) as u32
     }
 
+    // One blocking read of the block device, by `pread`: its result and errno. None is issued
+    // after a Stop.
+    #[cfg(target_os = "linux")]
+    fn read_block(&mut self, pread: impl FnOnce() -> isize) -> Result<(isize, i32)> {
+        self.check_token()?;
+        let n = pread();
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        Ok((n, errno))
+    }
+
     // Single READ(10) for up to `count` sectors at `lba`, timeout already
     // resolved by the caller. A failed or short read is `Err(DiscRead)` with
     // `sector = lba`; a transport failure is returned as it is.
@@ -1826,10 +1836,9 @@ impl Drive {
                 {
                     let len = count as usize * 2048;
                     let offset = lba as i64 * 2048;
-                    // A Stop that landed since exec's check issues no blocking read.
-                    self.check_token()?;
-                    let n = crate::scsi::linux::pread_uncached(fd, &mut buf[..len], offset);
-                    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    let (n, errno) = self.read_block(|| {
+                        crate::scsi::linux::pread_uncached(fd, &mut buf[..len], offset)
+                    })?;
                     if n == len as isize {
                         // A Stop during the blocking read discards the data, as `exec` does.
                         self.check_token()?;

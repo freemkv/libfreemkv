@@ -269,10 +269,12 @@ unsafe extern "C" {
     fn shim_selftest_obtain_busy(quick: i32, budget_ms: u32, cancel: *const u8) -> i32;
     fn shim_selftest_media_of_root(held: i32) -> i32;
     fn shim_selftest_mount_refused(bsd_name: *const u8) -> i32;
+    fn shim_selftest_hold_name(bsd_name: *const u8);
 }
 
 #[test]
 fn a_disk_that_is_no_optical_drive_has_no_presence() {
+    let _globals = shim_globals();
     let r = disc_presence(Path::new("/dev/disk0"));
     assert!(matches!(r, Err(Error::DeviceNotFound { .. })), "{r:?}");
 }
@@ -1113,4 +1115,67 @@ fn a_task_without_its_buffer_is_not_sent() {
         matches!(&r, Err(e) if e.is_scsi_transport_failure()),
         "{r:?}"
     );
+}
+
+// A held drive's `diskN` goes to the next disk attached, here the system disk.
+#[test]
+fn a_held_drive_s_old_disk_name_is_still_its_own() {
+    let _globals = FakeDeviceGuard(shim_globals());
+    assert!(
+        !OPEN.swap(true, Ordering::Acquire),
+        "OPEN held outside SHIM_GLOBALS"
+    );
+    assert_eq!(unsafe { shim_selftest_install_fake_device() }, 0);
+    // Its drop closes the fake handle, which clears the name.
+    let _transport = MacScsiTransport {
+        last_progress: None,
+        reopen_target: None,
+        handle_dead: false,
+        reopen_exhausted: false,
+        came_back: false,
+        last_reopen_error: None,
+    };
+    unsafe { shim_selftest_hold_name(c"disk0".as_ptr().cast()) };
+    let r = disc_presence(Path::new("/dev/disk0"));
+    assert!(matches!(r, Ok(DiscPresence::Settling)), "{r:?}");
+}
+
+#[test]
+fn a_failed_reopen_keeps_what_was_seen_of_another_drive() {
+    let _globals = shim_globals();
+    let now = Instant::now();
+    *hold() = HoldMark::new();
+    hold().take(vec!["ioreg:8".into()], true, now);
+    hold().release(now);
+    hold().take(vec!["ioreg:7".into()], false, now);
+    reopen_marked("ioreg:7", || {
+        hold().answer("ioreg:8", DiscPresence::Present, now);
+        -5
+    });
+    let got = hold().answer("ioreg:8", DiscPresence::Absent, now);
+    assert_eq!(got, DiscPresence::Absent);
+    *hold() = HoldMark::new();
+}
+
+#[test]
+fn a_held_drive_is_found_by_its_registry_name_first() {
+    let _globals = shim_globals();
+    let now = Instant::now();
+    *hold() = HoldMark::new();
+    hold().take(vec!["ioreg:42".into(), "disk98".into()], true, now);
+    let drive = |path: &str, display_name: &str| crate::scsi::DriveInfo {
+        path: path.into(),
+        display_name: display_name.into(),
+        vendor: String::new(),
+        model: String::new(),
+        firmware: String::new(),
+    };
+    let found = || {
+        let drives = vec![drive("ioreg:50", "disk98"), drive("ioreg:42", "ioreg:42")];
+        crate::scsi::drive_named(drives, &super::names_of("/dev/disk98")).map(|d| d.path)
+    };
+    assert_eq!(found().as_deref(), Some("ioreg:42"));
+    hold().release(now);
+    assert_eq!(found().as_deref(), Some("ioreg:50"));
+    *hold() = HoldMark::new();
 }

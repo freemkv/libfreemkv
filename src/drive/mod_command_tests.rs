@@ -3433,3 +3433,95 @@ fn a_scan_reads_past_a_change_told_before_it() {
     d.restore_bus_stage(wired);
     assert_the_next_read_tells_the_change(&mut d, &state);
 }
+
+// A drive whose READ is answered with the report of a power-on as a Stop lands.
+struct PowerOnAtAStop(Halt);
+
+impl ScsiTransport for PowerOnAtAStop {
+    fn execute(
+        &mut self,
+        cdb: &[u8],
+        _direction: DataDirection,
+        data: &mut [u8],
+        _timeout_ms: u32,
+    ) -> Result<ScsiResult> {
+        if cdb[0] == crate::scsi::SCSI_READ_10 {
+            self.0.cancel();
+            let mut report = attention(cdb[0], 0x29);
+            if let Error::ScsiError { sense: Some(s), .. } = &mut report {
+                s.ascq = 0x01;
+            }
+            return Err(report);
+        }
+        Ok(ScsiResult {
+            status: 0,
+            bytes_transferred: data.len(),
+            sense: [0u8; 32],
+        })
+    }
+}
+
+#[test]
+fn a_stop_with_the_report_of_a_power_on_is_a_stop() {
+    let halt = Halt::new();
+    let mut d = Drive::from_transport_with(Box::new(PowerOnAtAStop(halt.clone())), &halt);
+    d.set_unlocker_name_for_test("TEST");
+    let r = read_a_sector(&mut d);
+    assert!(matches!(r, Err(Error::Halted)), "{r:?}");
+}
+
+// `Shrinks`, whose first READ is answered with a changed disc as the limit drops.
+struct ShrinksOnChange(usize, bool);
+
+impl ScsiTransport for ShrinksOnChange {
+    fn max_transfer_bytes(&self) -> usize {
+        self.0
+    }
+
+    fn execute(
+        &mut self,
+        cdb: &[u8],
+        _direction: DataDirection,
+        data: &mut [u8],
+        _timeout_ms: u32,
+    ) -> Result<ScsiResult> {
+        if cdb[0] == crate::scsi::SCSI_READ_10 && !std::mem::replace(&mut self.1, true) {
+            self.0 = 8 * 2048;
+            return Err(attention(cdb[0], 0x28));
+        }
+        data.fill(0);
+        Ok(ScsiResult {
+            status: 0,
+            bytes_transferred: data.len(),
+            sense: [0u8; 32],
+        })
+    }
+}
+
+#[test]
+fn a_changed_disc_is_told_when_the_limit_drops_too() {
+    for count in [16u16, 40] {
+        let drive = ShrinksOnChange(16 * 2048, false);
+        let mut d = Drive::from_transport_for_test(Box::new(drive));
+        let mut buf = vec![0u8; usize::from(count) * 2048];
+        let r = d.read(0, count, &mut buf, false);
+        let told = r.as_ref().err().and_then(Error::scsi_sense);
+        assert!(
+            matches!(r, Err(Error::DiscRead { .. }))
+                && told.is_some_and(|s| (s.sense_key, s.asc) == (6, 0x28)),
+            "{count}: {r:?}"
+        );
+    }
+}
+
+// Each pending unit attention answers one command in place of its result.
+#[test]
+fn an_eject_gets_past_pending_unit_attentions() {
+    let state = SharedDrive::default();
+    let mut d = session(&state, false);
+    for finish in [false, true] {
+        state.lock().unwrap().attentions = vec![0x28, 0x29];
+        let r = if finish { d.finish_eject() } else { d.eject() };
+        assert!(r.is_ok(), "finish {finish}: {r:?}");
+    }
+}

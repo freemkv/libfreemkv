@@ -1678,3 +1678,17 @@ fn the_block_fallback_reads_the_node_the_transport_is_on() {
     assert!(matches!(r, Ok(2048)), "{r:?}");
     assert!(buf.iter().all(|&b| b == 0xA5));
 }
+
+/// A Stop that lands in a block-device read which then fails ends it as the Stop.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stop_during_a_failed_block_read_is_a_stop() {
+    let h = Halt::new();
+    let t = Script::new(|_, d| good(d));
+    let mut d = Drive::from_transport_with(Box::new(t), &h);
+    let r = d.read_block(|| {
+        h.cancel();
+        -1
+    });
+    assert!(matches!(r, Err(Error::Halted)), "{r:?}");
+}

@@ -1270,6 +1270,13 @@ __attribute__((visibility("hidden"))) int shim_selftest_install_fake_device(void
     return 0;
 }
 
+// The held drive's `diskN` name; shim_close clears it.
+__attribute__((visibility("hidden"))) void shim_selftest_hold_name(const char *bsd_name) {
+    pthread_mutex_lock(&g_handle_lock);
+    strlcpy(g_da_bsd, bsd_name, sizeof(g_da_bsd));
+    pthread_mutex_unlock(&g_handle_lock);
+}
+
 // Sets what the fake device's next tasks report: IOReturn, SCSI status, bytes moved, and
 // (32 bytes, or NULL for none) the sense data. Resets serviceResponse to TASK_COMPLETE.
 __attribute__((visibility("hidden"))) void shim_selftest_set_execute(int kr, unsigned char status,
