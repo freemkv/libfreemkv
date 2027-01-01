@@ -148,7 +148,16 @@ impl TreeSink {
     /// Start the file at host path `rel` (declared `size` bytes): written as `.partial`.
     pub(crate) fn begin(&self, rel: &Path, size: u64) -> Result<TreeFile> {
         let final_path = self.dest.join(rel);
-        let partial = with_partial_suffix(&final_path);
+        let mut partial = with_partial_suffix(&final_path);
+        // The volume may read this name as a file already published (Unicode spelling):
+        // never truncate that one, write under a name no disc file has.
+        let taken = file_identity(&partial).is_ok_and(|id| {
+            let done = self.published.lock().unwrap_or_else(|e| e.into_inner());
+            done.contains(&id)
+        });
+        if taken {
+            partial = final_path.with_file_name(format!(".fmkv_{}.partial", unique_probe_token()));
+        }
         let mut writer = crate::io::WritebackFile::create_with_size_hint(&partial, size)
             .map_err(write_failed)?;
         if let Some(h) = &self.halt {
@@ -302,8 +311,8 @@ pub(crate) fn probe_case_insensitive(
     insensitive
 }
 
-/// A process-unique, lowercase-hex token for the case-probe filename. No `rand`
-/// dependency: a monotonic counter (distinguishes concurrent same-process
+/// A process-unique, lowercase-hex token for the case-probe and spare `.partial` names. No
+/// `rand` dependency: a monotonic counter (distinguishes concurrent same-process
 /// probes) mixed with the pid and a nanosecond clock (distinguishes processes /
 /// runs). Hex digits are case-foldable, which the probe relies on.
 pub(crate) fn unique_probe_token() -> String {
