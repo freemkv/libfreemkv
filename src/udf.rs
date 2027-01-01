@@ -351,7 +351,7 @@ impl UdfFs {
         self.read_entry_limited(reader, entry, max_bytes)
     }
 
-    fn read_entry_limited(
+    pub(crate) fn read_entry_limited(
         &self,
         reader: &mut dyn SectorSource,
         entry: &DirEntry,

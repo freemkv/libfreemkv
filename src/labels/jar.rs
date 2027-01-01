@@ -11,6 +11,7 @@ use super::class_reader::ClassFile;
 use crate::sector::SectorSource;
 use crate::udf::UdfFs;
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::sync::Arc;
 use zip::ZipArchive;
@@ -162,7 +163,7 @@ fn load_jar(
     }
     // No more than the stated size is read or held: that is what both budgets are charged.
     let size = usize::try_from(entry.size).unwrap_or(usize::MAX);
-    let bytes = match udf.read_file_prefix(reader, &path, size) {
+    let bytes = match udf.read_entry_limited(reader, entry, Some(size)) {
         Ok(bytes) => SharedBytes::from(bytes),
         Err(e) => {
             tracing::warn!(jar = ?entry.name, error_code = e.code(), "jar: cannot be read");
@@ -254,7 +255,7 @@ where
     visit_jars_skipping(reader, udf, in_memory_max, &|_| false, f)
 }
 
-// `visit_jars_limited` over the jars `skip` refuses; a skipped jar is neither read nor offered.
+// `visit_jars_limited` without the jars `skip` names: those are neither read nor offered.
 fn visit_jars_skipping<R, F>(
     reader: &mut dyn SectorSource,
     udf: &UdfFs,
@@ -618,26 +619,26 @@ pub fn any_jar_has_prefix(reader: &mut dyn SectorSource, udf: &UdfFs, prefix: &s
         return false;
     };
     let which = FRAMEWORKS.iter().position(|&f| f == prefix);
-    let mut cached = Vec::new();
+    let mut cached: HashSet<&str> = HashSet::new();
     for e in jar_dir.entries.iter().filter(|e| is_jar(e)) {
         let known = which.zip(kept_frameworks(&e.name)).map(|(i, held)| held[i]);
         if let Some(holds) = known {
             if holds {
                 return true;
             }
-            cached.push(e.name.as_str());
+            cached.insert(e.name.as_str());
         }
     }
-    let mut unopened: Vec<String> = Vec::new();
+    let mut unopened: HashSet<String> = HashSet::new();
     let hit = visit_jars_skipping(
         reader,
         udf,
         DETECT_IN_MEMORY_JAR_BYTES,
-        &|name| cached.contains(&name),
+        &|name| cached.contains(name),
         |name, jar| match jar {
             Some(j) => has_path_prefix(j, prefix).then_some(()),
             None => {
-                unopened.push(name.to_string());
+                unopened.insert(name.to_string());
                 None
             }
         },
