@@ -514,7 +514,7 @@ pub(super) const LVID_START: u32 = 64;
 /// Sectors reserved for the integrity sequence (LVID + TD).
 pub(super) const LVID_SECTORS: u32 = 2;
 /// The mandatory anchor block (ECMA-167 3/10.2).
-pub(super) const ANCHOR_LBA: u32 = 256;
+pub(super) use crate::udf::ANCHOR_LBA;
 /// First block a partition may start at. Everything above is volume space.
 pub(super) const MIN_PART_START: u32 = 320;
 
