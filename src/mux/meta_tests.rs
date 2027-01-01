@@ -521,7 +521,8 @@ fn timing_round_trips_and_selects_the_header_version() {
         codec_delay_ns: 1,
         seek_preroll_ns: 2,
     };
-    for (timings, version) in [(vec![], 1u8), (vec![timing], 2)] {
+    let defaults = vec![crate::pes::TrackTiming::default(); 2];
+    for (timings, version) in [(vec![], 1u8), (vec![timing], 2), (defaults, 1)] {
         let mut buf = Vec::new();
         write_header(&mut buf, &M2tsMeta::from_title(&t).with_timings(&timings)).unwrap();
         assert_eq!(buf[VERSION_BYTE], version);
@@ -606,6 +607,14 @@ fn read_header_caps_untrusted_timings() {
             seek_preroll_ns: 1,
         })
         .collect();
+    let mut buf = Vec::new();
+    write_header(&mut buf, &meta).unwrap();
+    let back = read_header(&mut io::Cursor::new(&buf)).unwrap().unwrap();
+    assert!(back.timings.len() <= 256);
+
+    for entry in &mut meta.timings {
+        entry.track = 0;
+    }
     let mut buf = Vec::new();
     write_header(&mut buf, &meta).unwrap();
     let back = read_header(&mut io::Cursor::new(&buf)).unwrap().unwrap();

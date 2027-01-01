@@ -250,6 +250,15 @@ fn material_outside_its_own_clips_marks_is_dropped_and_counted() {
     assert_eq!(plan.dropped_total(), 1, "and it must be counted");
 }
 
+// A distrusted plan places a frame with a byte offset as a fresh plan places it without one.
+fn places_by_marks(plan: &mut SeamPlan, clips: &[crate::disc::Clip]) {
+    let mut fresh = SeamPlan::from_clips(clips).expect("plan");
+    assert_eq!(
+        plan.place(7_900_000_000_000, 0, true, Some(6_500_000)),
+        fresh.place(7_900_000_000_000, 0, true, None)
+    );
+}
+
 /// If the spans do not tile the feed, an offset means nothing — so the plan
 /// must IGNORE provenance rather than trust a broken map, and fall back to
 /// the mark heuristics (the 1.6.0 behaviour).
@@ -257,19 +266,21 @@ fn material_outside_its_own_clips_marks_is_dropped_and_counted() {
 fn a_broken_span_map_is_not_trusted() {
     let mut clips = clips_with_spans();
     clips[3].feed_span = None; // a hole
-    let plan = SeamPlan::from_clips(&clips).expect("plan");
+    let mut plan = SeamPlan::from_clips(&clips).expect("plan");
     assert!(
         !plan.spans_trusted,
         "a gap in the spans must disable provenance, not select a wrong clip"
     );
+    places_by_marks(&mut plan, &clips);
 
     let mut gapped = clips_with_spans();
     gapped[4].feed_span = Some((99_000_000, 99_100_000)); // discontiguous
-    let plan = SeamPlan::from_clips(&gapped).expect("plan");
+    let mut plan = SeamPlan::from_clips(&gapped).expect("plan");
     assert!(
         !plan.spans_trusted,
         "a discontiguous span must not be trusted"
     );
+    places_by_marks(&mut plan, &gapped);
 
     let good = SeamPlan::from_clips(&clips_with_spans()).expect("plan");
     assert!(
@@ -1321,8 +1332,8 @@ fn dv_enhancement_layer_does_not_drive_epochs() {
         // Base layer (track 0) drives the epoch.
         let bl = adj_video(&mut tc, sec * S);
         // EL (track 1) is a passive rider re-emitting the base layer's PTS but
-        // arriving late; simulate by feeding the previous second's time (a backward swing).
-        let el_raw = if sec > 0 { (sec - 1) * S } else { 0 };
+        // 4 s late, past the discontinuity threshold.
+        let el_raw = (sec - 4).max(0) * S;
         let el = adj_other(&mut tc, el_raw);
         assert_eq!(el, el_raw, "EL rides current offset, true PTS preserved");
         max_out = max_out.max(bl).max(el);
@@ -1802,4 +1813,36 @@ fn a_repeat_with_other_marks_is_not_trusted() {
     assert!(SeamPlan::from_clips(&marked(&[a, b, a, other])).is_none());
     let plan = SeamPlan::from_clips(&marked(&[a, b, a, b])).expect("equal marks");
     assert!(plan.spans_trusted);
+}
+
+// Unknown coding may be a reference, so trimming it breaks the chain up to a keyframe.
+#[test]
+fn a_trimmed_picture_of_unknown_coding_may_be_referenced() {
+    const F: i64 = 41_708_333;
+    let clips = vec![crate::disc::Clip {
+        marks_on_pes_clock: true,
+        feed_span: Some((0, 1_000_000)),
+        clip_id: "00001".into(),
+        in_time: 45_000,
+        out_time: 450_000,
+        duration_secs: 9.0,
+        source_packets: 0,
+    }];
+    let mut plan = SeamPlan::from_clips(&clips).expect("one clip");
+    let unknown = SeamPic {
+        keyframe: false,
+        coding: None,
+    };
+    assert!(
+        plan.place_picture(S - F, 0, true, Some(0), unknown)
+            .is_none()
+    );
+    assert!(
+        plan.place_picture(S + 2 * F, 0, true, Some(100), pic(false))
+            .is_none()
+    );
+    assert!(
+        plan.place_picture(S + 3 * F, 0, true, Some(200), pic(true))
+            .is_some()
+    );
 }

@@ -1485,3 +1485,16 @@ fn video_a_program_stream_cannot_carry_is_an_error_count() {
     while stream.read().unwrap().is_some() {}
     assert_eq!(stream.errors(), 1);
 }
+
+// A Stop that lands after the `Eof` was received is still a Stop.
+#[test]
+fn an_eof_batch_after_a_stop_is_halted() {
+    let (stream, _tx) = make_stream(DiscTitle::empty(), vec![], vec![]);
+    let halt = crate::halt::Halt::new();
+    let mut stream = stream.with_ctx(&crate::ctx::Ctx::new(halt.clone()));
+    halt.cancel();
+    let e = stream
+        .on_batch(Ok(DemuxBatch::Eof))
+        .expect_err("an Eof after a Stop is not clean");
+    assert!(crate::error::is_halt(&e), "{e}");
+}

@@ -1811,10 +1811,8 @@ fn scan_streams_oversized_prog_info_len_does_not_panic() {
     data.extend(bdts_packet(body, pmt_pid, true));
     data.extend(pat_packet(pmt_pid)); // corroboration packet
 
-    // Must not panic.  The oversized prog_info_len causes the ES entry to
-    // be skipped after clamping, so the result is None or an empty stream
-    // list (both are acceptable; the critical invariant is no panic/OOB).
-    let _ = scan_streams(&data);
+    // The oversized prog_info_len is clamped past every ES entry: no streams.
+    assert!(scan_streams(&data).is_none());
 }
 
 // PES reassembly buffer cap (DoS hardening): must be a SHARE of the aggregate ceiling, not
@@ -1859,6 +1857,10 @@ fn per_pid_pes_cap_is_a_share_of_an_aggregate_ceiling() {
         high_water > expected_share / 2,
         "sanity: the flood must actually have filled the share, got {high_water}"
     );
+
+    demux.feed(&es_packet_exact(pid, true, &pes_start(b"CCCC")));
+    let out = demux.flush();
+    assert!(out[0].discontinuity, "the overflow is reported");
 }
 
 // The buffer's allocation, not just its length, stays within the PID's share: doubling
@@ -1933,6 +1935,7 @@ fn pes_buffer_cap_resets_on_overflow_and_recovers_on_next_pusi() {
         vec![0x11, 0x22, 0x33, 0x44],
         "recovered PES carries only the post-reset ES bytes"
     );
+    assert!(out[0].discontinuity, "the overflow is reported");
 }
 
 // ── PAT / PMT section-walk boundaries (ISO/IEC 13818-1 §2.4.4.3, §2.4.4.8) ──
@@ -2497,4 +2500,66 @@ fn an_unchecked_psi_section_is_reported() {
         .filter_map(|e| e.field("table_id"))
         .collect();
     assert_eq!(tables, vec!["0", "2"]);
+}
+
+// A PES whose header never completed is lost: the one after it is flagged.
+#[test]
+fn a_pes_whose_header_never_completed_flags_the_next() {
+    let pid = 0x1011;
+    let mut demux = TsDemuxer::new(&[pid]);
+    let mut out = demux.feed(&es_packet_exact(pid, true, &[0x00, 0x00, 0x01, 0xE0]));
+    out.extend(demux.feed(&es_packet_exact(pid, true, &pes_start(b"CCCC"))));
+    out.extend(demux.flush());
+    assert_eq!(out.len(), 1);
+    assert!(out[0].discontinuity);
+}
+
+// Stuffing with no optional field ends a PES, so a picture that finished just before a
+// hole is whole.
+#[test]
+fn a_stuffed_picture_ahead_of_a_hole_is_kept() {
+    let pid = 0x1011;
+    let mut demux = TsDemuxer::new(&[pid]);
+    let mut data = es_packet_exact(pid, true, &pes_start(b"AAAA"));
+    data.extend(vec![0u8; 32 * BD_SOURCE_PACKET_BYTES]);
+    data.extend(es_packet_exact(pid, true, &pes_start(b"CCCC")));
+    // Make the second packet's counter the next one after the first.
+    let second = data.len() - BD_SOURCE_PACKET_BYTES;
+    data[second + 7] = (data[second + 7] & 0xF0) | ((data[7] + 1) & 0x0F);
+    let mut out = demux.feed(&data);
+    out.extend(demux.flush());
+    assert_eq!(out.len(), 2, "both pictures come out");
+    assert_eq!(out[0].data, b"AAAA");
+}
+
+// A short audio PES can hold whole frames: it is passed on and the next one flagged.
+#[test]
+fn a_short_audio_pes_before_a_gap_is_still_emitted() {
+    let pid = 0x1100;
+    let mut demux = TsDemuxer::new(&[pid]);
+    let mut start = vec![0x00, 0x00, 0x01, 0xBD, 0x03, 0xE8, 0x80, 0x00, 0x00];
+    start.extend_from_slice(b"AAAA");
+    let mut out = demux.feed(&ts_payload_packet(pid, true, 0, &start));
+    out.extend(demux.feed(&ts_payload_packet(pid, true, 5, &pes_start(b"CCCC"))));
+    out.extend(demux.flush());
+    assert_eq!(out.len(), 2);
+    assert!(!out[0].discontinuity && out[1].discontinuity);
+}
+
+#[test]
+fn a_bounded_pes_intact_across_a_hole_is_kept() {
+    let pid = 0x1011;
+    let mut demux = TsDemuxer::new(&[pid]);
+    // 175 ES bytes here and 184 in the continuation, both declared.
+    let len = (3 + 175 + 184u16).to_be_bytes();
+    let mut start = vec![0x00, 0x00, 0x01, 0xE0, len[0], len[1], 0x80, 0x00, 0x00];
+    start.extend_from_slice(&[b'A'; 175]);
+    let mut data = ts_payload_packet(pid, true, 0, &start);
+    data.extend(vec![0u8; 32 * BD_SOURCE_PACKET_BYTES]);
+    data.extend(ts_payload_packet(pid, false, 1, &[b'B'; 184]));
+    let mut out = demux.feed(&data);
+    out.extend(demux.flush());
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].data.len(), 175 + 184);
+    assert!(!out[0].discontinuity);
 }

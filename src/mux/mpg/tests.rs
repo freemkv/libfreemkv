@@ -1796,10 +1796,8 @@ fn a_clear_file_opening_with_a_map_opens() {
 fn stuffed_scrambled_packs_are_never_muxed_as_ciphertext() {
     let (mut file, es) = clear_ps(false, 2);
     assert!(scramble_video_packs(&mut file) > 10);
-    match read_video(&file, "stuffed-css") {
-        Ok(video) => assert_eq!(first_diff(&video, &es), None, "descrambled"),
-        Err(code) => assert_eq!(code, Some(crate::error::E_CSS_KEY_MISSING)),
-    }
+    let video = read_video(&file, "stuffed-css").expect("the key is cracked from a stuffed pack");
+    assert_eq!(first_diff(&video, &es), None, "descrambled");
 }
 
 // Review: a VOB whose first 33 sectors are zero-filled (a bad-read start) is cracked from its
@@ -2649,4 +2647,58 @@ fn a_false_sync_does_not_hide_an_extension() {
         "{:?}",
         s[2]
     );
+}
+
+// The samples carried across a depth rise are kept. 479-frame IR frames against 2-frame
+// units leave one carried at every other frame.
+#[test]
+fn an_lpcm_depth_rise_keeps_every_sample() {
+    let mut fx = fixture(&Opts {
+        spu_tracks: 0,
+        ..Opts::default()
+    });
+    let half = fx.frames.len() / 2;
+    let mut input = Vec::new();
+    for (i, f) in fx.frames.iter_mut().enumerate() {
+        if f.track != 5 {
+            continue;
+        }
+        f.data.truncate(479 * 6);
+        let low = if i < half { 0x80 } else { 0x81 };
+        for s in f.data.as_chunks_mut::<3>().0 {
+            s[2] = low;
+        }
+        input.extend_from_slice(&f.data);
+    }
+    let r = run(&fx);
+    let mut out = Vec::new();
+    for pes in r.parsed.pes.iter().filter(|p| p.key == (0xBD, Some(0xA0))) {
+        match pes.sub_hdr[5] >> 6 {
+            0 => {
+                for s in pes.es.as_chunks::<2>().0 {
+                    out.extend_from_slice(&[s[0], s[1], 0]);
+                }
+            }
+            // Stereo groups: four 16-bit words, then their low bits.
+            1 => {
+                for g in pes.es.as_chunks::<10>().0 {
+                    for k in 0..4 {
+                        let b = g[8 + k / 2];
+                        let low = if k % 2 == 0 { b & 0xF0 } else { b << 4 };
+                        out.extend_from_slice(&[g[2 * k], g[2 * k + 1], low]);
+                    }
+                }
+            }
+            _ => {
+                for g in pes.es.as_chunks::<12>().0 {
+                    for k in 0..4 {
+                        out.extend_from_slice(&[g[2 * k], g[2 * k + 1], g[8 + k]]);
+                    }
+                }
+            }
+        }
+    }
+    assert!(out.len() >= input.len() && out.len() < input.len() + 12);
+    assert!(out[..input.len()] == input[..], "samples changed");
+    assert!(out[input.len()..].iter().all(|&b| b == 0));
 }

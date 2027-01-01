@@ -585,11 +585,15 @@ fn a_halt_interrupts_a_pending_accept() {
     let halt = crate::halt::Halt::new();
     let h = halt.clone();
     let (tx, rx) = std::sync::mpsc::channel();
+    let (entering_tx, entering) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        let _ = entering_tx.send(());
         let r = NetworkStream::accept_from_with_halt(listener, Some(h)).map(|_| ());
         let _ = tx.send(r);
     });
-    // No sender ever connects: the accept observes the cancel wherever it lands.
+    // No sender ever connects. The cancel lands well inside the accept's wait.
+    entering.recv().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(200));
     halt.cancel();
     let r = rx
         .recv_timeout(std::time::Duration::from_secs(5))

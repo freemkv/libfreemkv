@@ -84,6 +84,8 @@ fn lpcm_rate_and_channels_come_from_the_header() {
     assert_eq!(probe(0x11), (AudioChannels::Stereo, SampleRate::S96));
     assert_eq!(probe(0x21), (AudioChannels::Stereo, SampleRate::S44_1));
     assert_eq!(probe(0x31), (AudioChannels::Stereo, SampleRate::Unknown));
+    assert_eq!(probe(0x05), (AudioChannels::Surround51, SampleRate::S48));
+    assert_eq!(probe(0x00), (AudioChannels::Mono, SampleRate::S48));
 }
 
 // A crafted map whose declared lengths overrun the packet is refused, never indexed.

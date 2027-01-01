@@ -1236,3 +1236,61 @@ fn vc1_is_written_on_the_extended_stream_id() {
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data, es);
 }
+
+#[test]
+fn seam_drops_that_empty_or_gut_the_file_fail() {
+    let mut title = make_title();
+    title.clips = vec![crate::disc::Clip {
+        marks_on_pes_clock: true,
+        feed_span: None,
+        clip_id: "00001".into(),
+        in_time: 45_000,
+        out_time: 450_000,
+        duration_secs: 9.0,
+        source_packets: 0,
+    }];
+    let finish = |pts: &[i64]| {
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let mut stream = M2tsStream::create(SharedSink(shared), &title).unwrap();
+        for &p in pts {
+            stream
+                .write(&frame(0, p, true, fake_idr_pes_data()))
+                .unwrap();
+        }
+        stream.finish().expect_err("a gutted title").to_string()
+    };
+    const S: i64 = 1_000_000_000;
+    assert_eq!(
+        finish(&[20 * S, 21 * S]),
+        crate::error::Error::SinkWroteNothing.to_string()
+    );
+    assert_eq!(
+        finish(&[2 * S, 20 * S, 21 * S, 22 * S]),
+        crate::error::Error::SeamPlanDroppedMost {
+            dropped: 3,
+            written: 1
+        }
+        .to_string()
+    );
+}
+
+// The LPCM and ADTS repacks read the payload they were handed, owned or borrowed.
+#[test]
+fn write_owned_matches_write_for_repacked_audio() {
+    use crate::disc::{AudioChannels, SampleRate};
+    let pcm: Vec<u8> = (0..1440).map(|i| i as u8).collect();
+    let mut aac = make_title();
+    aac.streams.push(audio(0x1100, Codec::Aac));
+    aac.codec_privates.push(Some(vec![0x11, 0x90]));
+    let cases = [
+        (lpcm_title(AudioChannels::Stereo, SampleRate::S48), pcm),
+        (aac, vec![0x21, 0x10, 0x04, 0x60, 0x8C]),
+    ];
+    for (title, data) in cases {
+        let frames = [frame(1, 0, true, data)];
+        let borrowed = mux_frames(&title, &frames, false);
+        assert!(mux_frames(&title, &frames, true) == borrowed);
+        let (_, ts) = ts_after_header(&borrowed);
+        assert!(!pes_times(&ts, 0x1100).is_empty());
+    }
+}

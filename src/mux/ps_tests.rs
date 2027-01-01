@@ -1740,3 +1740,53 @@ fn malformed_pes_packets_are_counted() {
     assert_eq!(first, 1);
     assert!(events.iter().any(|e| e.field("packets") == Some("2")));
 }
+
+// The map is skipped by its length: a start code inside it is not a packet.
+#[test]
+fn packets_inside_the_program_stream_map_are_not_parsed() {
+    let psm = [
+        0, 0, 1, 0xBC, 0, 11, 0, 0, 1, 0xC0, 0, 5, 0x80, 0, 0, 0x33, 0x44,
+    ];
+    let real = [0, 0, 1, 0xC0, 0, 5, 0x80, 0, 0, 0x11, 0x22];
+    let mut d = PsDemuxer::new();
+    let out = d.feed(&[&psm[..], &real].concat());
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].data, vec![0x11, 0x22]);
+    assert_eq!(d.psm(), Some(&psm[..]));
+}
+
+// A system header is waited for in full, never stepped into.
+#[test]
+fn a_split_system_header_is_not_parsed_as_packets() {
+    let mut header = vec![
+        0, 0, 1, 0xBB, 0, 32, 0, 0, 1, 0xC0, 0, 5, 0x80, 0, 0, 0x33, 0x44,
+    ];
+    header.resize(6 + 32, 0xAA);
+    let mut d = PsDemuxer::new();
+    assert!(d.feed(&header[..6 + 16]).is_empty());
+    let mut rest = header[6 + 16..].to_vec();
+    rest.extend_from_slice(&[0, 0, 1, 0xC0, 0, 5, 0x80, 0, 0, 0x11, 0x22]);
+    let out = d.feed(&rest);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].data, vec![0x11, 0x22]);
+}
+
+// A navigation pack missing from a contiguous run of one program's units: the interleave
+// flags alone do not make the next unit another program's.
+#[test]
+fn a_lost_first_nav_keeps_contiguous_units() {
+    let cell = (1, 1);
+    let mut nav = one_extent(9);
+    let mut packets = vec![video(SECTOR, 100)];
+    packets.extend(nav_pack_ilvu(3, cell, (900, 1_800), 0, (UNIT_START, 2, 3)));
+    packets.push(video(4 * SECTOR, 1_000));
+    packets.extend(nav_pack_ilvu(
+        6,
+        cell,
+        (1_800, 2_700),
+        0,
+        (UNIT_START, 2, 3),
+    ));
+    packets.push(video(7 * SECTOR, 1_900));
+    assert_eq!(kept(&mut nav, packets), vec![100, 1_000, 1_900]);
+}

@@ -208,6 +208,11 @@ impl PipelinedPesStream {
             Ok(_) => Err(()),
             Err(halted) => return Err(halted.into()),
         };
+        self.on_batch(batch)
+    }
+
+    // Act on one received batch; `Err(())` is a disconnected channel.
+    fn on_batch(&mut self, batch: Result<DemuxBatch, ()>) -> io::Result<bool> {
         match batch {
             Ok(DemuxBatch::Ts(packets)) => {
                 self.consume_ts(packets);
