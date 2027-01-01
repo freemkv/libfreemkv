@@ -2,6 +2,10 @@
 
 ## [1.8.16] — UNRELEASED
 
+### Added
+
+- **FreeBSD: optical drives work through CAM (freemkv#144).** Drives are listed, opened by `/dev/cdN` or `/dev/passN`, and found again after they left the bus, and the library builds and passes its tests on FreeBSD 15. New, and not yet tried on a real drive. A normal user needs a devfs rule for `/dev/pass*`; `/dev/xpt0` is not used.
+
 ### Fixed
 
 - **Much less CPU to decrypt.** DVD packs are descrambled eight bytes at a time, and every disc is decrypted on one thread, as sharing the work between cores cost more than it saved. The decrypt thread setting now only speeds up the search for a device key.

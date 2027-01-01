@@ -20,21 +20,20 @@ pub(super) fn fsync_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
-// Only Linux and macOS errnos are listed; other POSIX targets tolerate nothing.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 const OPEN_TOLERATED: &[i32] = &[libc::EACCES, libc::EISDIR];
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 // ENOTSUP goes beyond PostgreSQL's list on purpose: some FUSE/network mounts return it.
 const SYNC_TOLERATED: &[i32] = &[libc::EBADF, libc::EINVAL, libc::ENOTSUP];
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(unix))]
 const OPEN_TOLERATED: &[i32] = &[];
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(unix))]
 const SYNC_TOLERATED: &[i32] = &[];
 
 fn has_errno(e: &io::Error, errnos: &[i32]) -> bool {
     e.raw_os_error().is_some_and(|n| errnos.contains(&n))
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(test, unix))]
 #[path = "posix_tests.rs"]
 mod tests;

@@ -117,7 +117,7 @@ Blu-rays and UHD (AACS) require Unit Keys passed in via `ScanOptions`/`KeySpec`.
 
 ```text
 Drive                  - open, identify, init, single-shot read
-  ├── ScsiTransport    - SG_IO (Linux), IOKit (macOS), SPTI (Windows)
+  ├── ScsiTransport    - SG_IO (Linux), IOKit (macOS), SPTI (Windows), CAM (FreeBSD)
   └── unlock_bridge    - private seam to the freemkv-unlock crate
                          (firmware / AACS cert / CSS bus-auth unlockers)
 
@@ -171,6 +171,7 @@ All errors are structured with numeric codes. No user-facing English text; appli
 | Linux | Supported | SG_IO ioctl |
 | macOS | Supported | IOKit SCSITask |
 | Windows | Supported | SPTI |
+| FreeBSD | New, not yet tried on a real drive | CAM pass-through (`pass(4)`) |
 
 ## Contributing
 
