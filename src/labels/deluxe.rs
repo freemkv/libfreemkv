@@ -234,7 +234,27 @@ fn rate(
         );
         return Some(ParseResult::medium(labels));
     }
-    if !exact {
+    // With no Purpose enum, a stream's constant from some other enum may well have stated one.
+    let unread_purpose = !found.master.by_kind.contains_key("Purpose")
+        && found.streams.iter().any(|c| {
+            let language = |a| {
+                matches!(
+                    a,
+                    &StackVal::EnumRef {
+                        kind: "Language",
+                        ..
+                    }
+                )
+            };
+            c.args.iter().any(language) && c.args.iter().any(|a| matches!(a, StackVal::Unknown))
+        });
+    if unread_purpose {
+        tracing::warn!(
+            jar = ?found.jar,
+            "deluxe: no purpose enum found; commentary and descriptive tracks are not marked"
+        );
+    }
+    if !exact || unread_purpose {
         return Some(ParseResult::medium(labels));
     }
     Some(ParseResult::high(labels))
