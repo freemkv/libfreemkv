@@ -21,8 +21,8 @@ const MAX_SWITCHES: usize = 1024;
 const MAX_CODES: usize = 32;
 
 // BD player power-on register defaults (indices 0..=61); unlisted = 0.
-// Load-bearing: PSR4/5 = 0xffff ("no title/chapter selected"), PSR6/7/8 = 0:
-// these steer dispatcher compares. PSR4 then follows each title jump, PSR6 each playlist.
+// Load-bearing: PSR4/5 = 0xffff (no title/chapter), PSR6/7/8 = 0: these steer dispatcher
+// compares. PSR4 then follows each title jump, PSR6 each playlist, and PSR36-44 each call.
 fn psr_init() -> [u32; 128] {
     let mut p = [0u32; 128];
     let vals: &[(usize, u32)] = &[
@@ -95,12 +95,28 @@ impl<'a> Vm<'a> {
         }
     }
     fn wr(&mut self, val: u32, x: u32) {
-        // Per the HDMV nav spec, a store to a PSR-tagged register is refused;
-        // only GPR writes take effect. PSRs change only at power-on, PSR4 on a title jump and
-        // PSR6 on a played playlist; never from a nav SET/SWAP operand.
+        // Per the HDMV nav spec, a store to a PSR-tagged register is refused; only GPR writes take
+        // effect. PSRs change at power-on, PSR4 on a title jump, PSR6 on a played playlist, and
+        // with PSR36-44 on a call, RESUME or title jump.
         if val & PSR_FLAG == 0 {
             self.gpr[(val & 0xfff) as usize] = x;
         }
+    }
+    // A call saves PSR4-8 in PSR36-40 and PSR10-12 in PSR42-44 (libbluray register.c
+    // bd_psr_save_state), where the called object may read them.
+    fn save_psrs(&mut self) {
+        self.psr.copy_within(4..9, 36);
+        self.psr.copy_within(10..13, 42);
+    }
+    fn restore_psrs(&mut self) {
+        self.psr.copy_within(36..41, 4);
+        self.psr.copy_within(42..45, 10);
+        self.reset_saved_psrs();
+    }
+    fn reset_saved_psrs(&mut self) {
+        let init = psr_init();
+        self.psr[36..41].copy_from_slice(&init[36..41]);
+        self.psr[42..45].copy_from_slice(&init[42..45]);
     }
     fn fetch(&self, imm: bool, raw: u32) -> u32 {
         if imm { raw } else { self.rd(raw) }
@@ -190,9 +206,8 @@ fn is_country(v: u32) -> bool {
 
 fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Option<u16> {
     let mut pc = 0usize;
-    // The caller a RESUME returns to: object, command, title number, playlist. One level, as
-    // in a player.
-    let mut suspended: Option<(usize, usize, u32, u32)> = None;
+    // The caller a RESUME returns to: object and command. One level, as in a player.
+    let mut suspended: Option<(usize, usize)> = None;
     let mut steps = 0usize;
     let mut switches = 0usize;
     loop {
@@ -238,7 +253,8 @@ fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Opti
                             return None;
                         }
                         if c.branch_opt == 0x02 {
-                            suspended = Some((obj_id, pc + 1, vm.psr[4], vm.psr[6]));
+                            vm.save_psrs();
+                            suspended = Some((obj_id, pc + 1));
                         }
                         obj_id = dst as usize;
                         pc = 0;
@@ -254,12 +270,13 @@ fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Opti
                             Some(PlaybackObj::Hdmv { id_ref })
                                 if (id_ref as usize) < vm.mobjs.len() =>
                             {
-                                suspended = (c.branch_opt == 0x03).then_some((
-                                    obj_id,
-                                    pc + 1,
-                                    vm.psr[4],
-                                    vm.psr[6],
-                                ));
+                                if c.branch_opt == 0x03 {
+                                    vm.save_psrs();
+                                    suspended = Some((obj_id, pc + 1));
+                                } else {
+                                    vm.reset_saved_psrs();
+                                    suspended = None;
+                                }
                                 vm.psr[4] = dst;
                                 obj_id = id_ref as usize;
                                 pc = 0;
@@ -271,15 +288,14 @@ fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Opti
                     }
                     // RESUME; with no caller it does nothing.
                     0x04 => {
-                        if let Some((obj, at, title, playlist)) = suspended.take() {
+                        if let Some((obj, at)) = suspended.take() {
                             switches += 1;
                             if switches > MAX_SWITCHES {
                                 return None;
                             }
                             obj_id = obj;
                             pc = at;
-                            vm.psr[4] = title;
-                            vm.psr[6] = playlist;
+                            vm.restore_psrs();
                             continue;
                         }
                     }
