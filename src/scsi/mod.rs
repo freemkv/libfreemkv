@@ -624,9 +624,9 @@ pub fn list_drives() -> Vec<DriveInfo> {
 /// Issues TEST UNIT READY, re-issued after a UNIT ATTENTION (up to 4 times), and classifies the
 /// sense (MMC-6 Table F.3). macOS asks IOKit: `Present`, `Absent`, or `Settling` while this
 /// process holds the drive and for some seconds after it let go of one with a disc.
-///
-/// **No internal recovery**, no retry or reset: a wedged target is `Err(Error::ScsiError)` with
-/// status `SCSI_STATUS_TRANSPORT_FAILURE`. Other non-NOT-READY sense is also `Err`.
+/// No retry or reset: a wedged drive is `Err(Error::ScsiError)` with status
+/// `SCSI_STATUS_TRANSPORT_FAILURE`; other non-NOT-READY sense is `Err` too, but `Settling` after
+/// a medium change reported in the same call: the next call then gives the error.
 pub fn disc_presence(path: &Path) -> Result<DiscPresence> {
     disc_presence_probe(path).map(|p| p.presence)
 }
@@ -677,7 +677,8 @@ pub fn disc_presence_probe(path: &Path) -> Result<PresenceProbe> {
 
 /// True if the drive at `path` holds a disc: [`disc_presence`] with `Settling`
 /// counted as a disc ([`DiscPresence::has_disc`]). Suitable for a poll-loop tick
-/// (~50 ms / drive on a healthy bus).
+/// (~50 ms / drive on a healthy bus). A drive that fails right after it reported a medium change
+/// counts as holding one until the next call; [`disc_presence_probe`] shows the change.
 pub fn drive_has_disc(path: &Path) -> Result<bool> {
     disc_presence(path).map(DiscPresence::has_disc)
 }

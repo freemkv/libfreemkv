@@ -1042,7 +1042,8 @@ impl ScsiTransport for SgIoTransport {
 const SCSI_TYPE_OPTICAL: &str = "5";
 
 /// The optical drives of this system, with their identity. Without sysfs every `/dev/sgN` is
-/// probed and kept unless it is certainly no optical drive.
+/// probed and left out if it is no optical drive, is not there, or may not be opened by this
+/// process.
 pub(super) fn list_drives() -> Vec<super::DriveInfo> {
     let mut out = Vec::new();
     let (names, type_filtered) = enumerate_sg_names(Path::new("/sys/class"), Path::new("/dev"));

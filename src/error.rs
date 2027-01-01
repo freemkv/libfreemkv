@@ -320,7 +320,7 @@ pub const E_SYNC_TIMEOUT: u16 = 9056;
 /// durability consequence as [`E_SYNC_TIMEOUT`], different cause — a caller
 /// retrying a timeout should not retry this.
 pub const E_SYNC_WORKER_LOST: u16 = 9057;
-/// READ CAPACITY returned a short or overflowing transfer.
+/// READ CAPACITY returned fewer than 4 bytes.
 pub const E_DISC_CAPACITY_MALFORMED: u16 = 9047;
 pub const E_DRIVE_INQUIRY_SHORT: u16 = 9058;
 pub const E_SHORT_IMAGE_READ: u16 = 9059;
@@ -384,8 +384,8 @@ pub enum Error {
     ScsiInterfaceUnavailable {
         path: String,
     },
-    /// Device is held by another process / kernel state. `kr` is the
-    /// platform return code (macOS IOReturn, Linux errno-equivalent).
+    /// Another process holds the drive, or this one already does. `kr` is the macOS IOReturn (0 if
+    /// it is this process) or the Win32 error code. Linux never returns it.
     DeviceLocked {
         path: String,
         kr: u32,
@@ -813,9 +813,8 @@ pub enum Error {
         path: String,
     },
     NoMetadata,
-    /// A non-empty `HEVCDecoderConfigurationRecord` (hvcC) was supplied to
-    /// a muxer but failed to parse into any VPS/SPS/PPS NAL — emitting the
-    /// stream without parameter sets would yield an undecodable result.
+    /// Reserved: nothing returns it. A muxer given an hvcC without VPS, SPS and PPS logs a warning
+    /// and goes on.
     HevcParamParse,
     /// A muxer `write_frame` / `set_codec_private` was given a track index
     /// beyond the configured PID/track count.
@@ -877,9 +876,8 @@ pub enum Error {
     /// not untrusted input — surfaced instead of writing a corrupt
     /// transport stream.
     M2tsPacketMalformed,
-    /// READ CAPACITY transferred fewer than 4 bytes, or the decoded
-    /// last-LBA + 1 overflowed `u32`. Either case means the capacity
-    /// response is unusable; no English commentary.
+    /// READ CAPACITY transferred fewer than 4 bytes, so there is no capacity to read. A last LBA of
+    /// FFFFFFFFh is [`Error::DiscCapacityOverflow`].
     DiscCapacityMalformed,
     /// INQUIRY returned GOOD status but transferred fewer bytes than the
     /// standard 36-byte header, so the identity fields would decode from a
@@ -1480,7 +1478,7 @@ impl From<Error> for std::io::Error {
             8000..=8999 => std::io::ErrorKind::Other,
             9000..=9001 => std::io::ErrorKind::Unsupported,
             9002..=9008 => std::io::ErrorKind::InvalidInput,
-            // 9010 HevcParamParse: malformed hvcC payload.
+            // 9010 HevcParamParse: reserved.
             E_HEVC_PARAM_PARSE => std::io::ErrorKind::InvalidData,
             // 9011 MuxTrackRange: caller passed a bad track index.
             E_MUX_TRACK_RANGE => std::io::ErrorKind::InvalidInput,
@@ -1514,9 +1512,9 @@ impl From<Error> for std::io::Error {
             // 9054 MkvUnencodable: the writer was asked for an element size EBML
             // cannot represent; the data it was given cannot be encoded.
             E_MKV_UNENCODABLE => std::io::ErrorKind::InvalidData,
-            // mp4:// demux errors: a malformed/truncated source file
-            // (E_MP4_INVALID), or a source whose tracks the mux can't use — no
-            // video track / missing codec-private config. All are invalid data.
+            // A malformed or truncated mp4:// source, or one whose tracks the mux cannot use, and a
+            // title the mpg:// sink cannot write in full (no video track, access units left over):
+            // invalid data.
             E_MP4_NO_VIDEO_TRACK
             | E_MPG_NO_VIDEO_TRACK
             | E_MPG_UNPACKETIZED
@@ -1530,8 +1528,7 @@ impl From<Error> for std::io::Error {
             // 9030 ExtentNotUnitAligned: a malformed/non-AACS-aligned
             // extent was handed to the prefetch producer.
             E_EXTENT_NOT_UNIT_ALIGNED => std::io::ErrorKind::InvalidInput,
-            // 9047 DiscCapacityMalformed: the drive returned an unusable
-            // READ CAPACITY response (short transfer / overflow).
+            // 9047 DiscCapacityMalformed: READ CAPACITY returned fewer than 4 bytes.
             E_DISC_CAPACITY_MALFORMED => std::io::ErrorKind::InvalidData,
             // dir:// usage / footgun gates (9019, 9024–9026, 9028): the caller
             // gave an invalid flag/source/name combination — InvalidInput.
@@ -1699,11 +1696,9 @@ impl Error {
         })
     }
 
-    /// Borrow the drive-returned SPC-4 sense triple if this error is a
-    /// [`Error::ScsiError`] carrying sense data. `None` for any other
-    /// variant **and** for `ScsiError`s that represent a transport-layer
-    /// failure (where the device never delivered a SCSI status reply, so
-    /// no sense data exists).
+    /// The sense the drive returned, from an [`Error::ScsiError`] or an [`Error::DiscRead`]. `None`
+    /// for every other variant, and where no sense was delivered (a transport failure, a short
+    /// read).
     pub fn scsi_sense(&self) -> Option<&crate::scsi::ScsiSense> {
         match self {
             Error::ScsiError { sense: Some(s), .. } => Some(s),

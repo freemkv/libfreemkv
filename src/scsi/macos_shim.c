@@ -570,10 +570,9 @@ static void da_claim_done(DADiskRef disk, DADissenterRef dissenter, void *ctx) {
     da_claim_result_release(r);
 }
 
-// Best-effort: claim the disk and register the mount-approval dissenter, waiting up to
-// `wait_ms` for the claim (0: ask for it and go on; da_release settles it either way).
-// Returns 1 if claimed. The caller proceeds either way — ObtainExclusiveAccess
-// remains the hard gate; the claim is what keeps DA from remounting after it.
+// Best-effort: claim the disk and refuse its mounts, waiting up to `wait_ms` (0: ask and go on).
+// Returns 1 if claimed, 0 if not (go on: ObtainExclusiveAccess is the gate), SHIM_CANCELLED
+// after a Stop (the caller closes and returns it).
 static int da_hold(const char *bsd_name, uint32_t wait_ms, const volatile uint8_t *cancel) {
     // Hold the lock only for the g_da_bsd / g_handle field mutations below; it
     // is dropped before the bounded claim wait so legit claim waits aren't

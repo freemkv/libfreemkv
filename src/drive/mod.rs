@@ -42,9 +42,10 @@ pub enum DriveStatus {
     TrayOpen,
     /// Tray closed, no disc
     NoDisc,
-    /// Tray closed, disc present and ready
+    /// Tray closed, disc present. It may still be spinning up: [`Drive::wait_ready`] tells when it
+    /// can be read.
     DiscPresent,
-    /// Drive is loading or spinning up
+    /// Not ready, for a reason that does not tell whether there is a disc.
     NotReady,
     /// Could not determine status
     Unknown,
@@ -872,13 +873,13 @@ impl Drive {
         self.oem_vid
     }
 
-    /// Wait for the drive to become ready: TEST UNIT READY every 500 ms until it
-    /// answers GOOD. Fails with `DeviceNotReady` after 60 s without progress
-    /// (§2.11): an answer not yet seen in this wait, or a rising progress indicator;
-    /// or after an absolute 10 min ceiling, however much progress it shows.
-    /// A Stop interrupts between polls. A transport fault is answered with 5 s of
-    /// silence and one re-check, never further polling: a second fault in a row is a
-    /// dead bus and fails at once (a just-faulted USB bridge must be left alone).
+    /// Wait for the drive to become ready: TEST UNIT READY every 500 ms until it answers GOOD.
+    /// `DeviceNotReady` after 60 s without progress (§2.11: a new answer or a rising progress
+    /// indicator), or after 10 min whatever the progress. A Stop ends it between polls.
+    /// It fails early with the drive's own `ScsiError` for an unusable disc (02/30) and for an
+    /// empty drive: 10 answers 02/3A in a row (about 5 s) with no 04/01 seen.
+    /// A transport fault gets 5 s of silence and one re-check, never further polling: a second
+    /// one in a row is a dead bus and fails at once (a just-faulted USB bridge is left alone).
     pub fn wait_ready(&mut self) -> Result<()> {
         self.wait_ready_with(WaitReadyTiming::PRODUCTION)
     }
