@@ -14,6 +14,10 @@ use crate::sector::SectorSource;
 use crate::udf::UdfFs;
 use std::collections::{HashMap, HashSet};
 
+// Info id -> stream number, one map per stream type (indexed by `type_tag`): the two lists
+// number their ids separately.
+type NumberMap = [HashMap<String, u16>; 2];
+
 /// Cheap signature check: a Criterion disc ships `streamproperties.xml`
 /// inside a `/BDMV/JAR/*` archive.
 pub fn detect(_reader: &mut dyn SectorSource, udf: &UdfFs) -> bool {
@@ -27,19 +31,23 @@ pub fn detect(_reader: &mut dyn SectorSource, udf: &UdfFs) -> bool {
 /// [`assign_stream_numbers`]).
 pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> {
     let sp_data = super::read_jar_file(reader, udf, "streamproperties.xml")?;
-    let sp_text = std::str::from_utf8(&sp_data).ok()?;
+    let sp_text = String::from_utf8_lossy(&sp_data);
 
-    let stream_infos = parse_stream_infos(sp_text);
+    let stream_infos = parse_stream_infos(&sp_text);
     if stream_infos.is_empty() {
         return None;
     }
 
     // Stream number mapping from playbackconfig.xml
-    let mut stream_map: HashMap<String, u16> = HashMap::new();
-    if let Some(pc_data) = super::read_jar_file(reader, udf, "playbackconfig.xml")
-        && let Ok(pc_text) = std::str::from_utf8(&pc_data)
-    {
-        parse_playback_config(pc_text, &mut stream_map);
+    let mut stream_map = NumberMap::default();
+    let mut mapped = true;
+    if let Some(pc_data) = super::read_jar_file(reader, udf, "playbackconfig.xml") {
+        parse_playback_config(&String::from_utf8_lossy(&pc_data), &mut stream_map);
+    } else if super::jar_file_exists(udf, "playbackconfig.xml") {
+        tracing::warn!(
+            "criterion: playbackconfig.xml cannot be read; streams numbered in file order"
+        );
+        mapped = false;
     }
 
     let stream_nums = assign_stream_numbers(&stream_infos, &stream_map)?;
@@ -62,19 +70,30 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
         });
     }
 
+    // Numbers are guesses now: the language check can catch a swap only between languages.
+    if !mapped {
+        let key = |l: &StreamLabel| (l.stream_type, l.language.to_ascii_lowercase());
+        let mut seen: HashMap<(StreamLabelType, String), usize> = HashMap::new();
+        for l in &labels {
+            *seen.entry(key(l)).or_default() += 1;
+        }
+        labels.retain(|l| seen.get(&key(l)) == Some(&1));
+    }
+
     if labels.is_empty() {
         return None;
     }
-    // High confidence: streamproperties.xml is fully structured.
-    Some(ParseResult::high(labels))
+    // High: streamproperties.xml is fully structured. Medium: its number map was lost.
+    Some(if mapped {
+        ParseResult::high(labels)
+    } else {
+        ParseResult::medium(labels)
+    })
 }
 
 // Assign a 1-based stream number per StreamInfo. Map-assigned numbers win; unmapped streams get
 // the next free per-type number, skipping map claims so the two domains never collide.
-fn assign_stream_numbers(
-    infos: &[StreamInfo],
-    stream_map: &HashMap<String, u16>,
-) -> Option<Vec<u16>> {
+fn assign_stream_numbers(infos: &[StreamInfo], stream_map: &NumberMap) -> Option<Vec<u16>> {
     /// One past the last assignable stream number, as a `u32` so the
     /// counters can step off the end of the `u16` domain without wrapping.
     const NUMBER_SPACE_END: u32 = u16::MAX as u32 + 1;
@@ -85,7 +104,7 @@ fn assign_stream_numbers(
     let mut taken_audio: HashSet<u16> = HashSet::new();
     let mut taken_sub: HashSet<u16> = HashSet::new();
     for info in infos {
-        if let Some(&n) = stream_map.get(&info.id) {
+        if let Some(&n) = stream_map[usize::from(super::type_tag(info.stream_type))].get(&info.id) {
             if n == 0 {
                 continue;
             }
@@ -111,7 +130,10 @@ fn assign_stream_numbers(
         // A map value of 0 is unmatchable (apply_labels is 1-based); treat it as
         // unmapped. A mapped number already claimed by an earlier stream of the
         // same type is contradictory and is dropped (NO_STN_SLOT).
-        let mapped = stream_map.get(&info.id).copied().filter(|&n| n != 0);
+        let mapped = stream_map[usize::from(super::type_tag(info.stream_type))]
+            .get(&info.id)
+            .copied()
+            .filter(|&n| n != 0);
         let n = match mapped {
             Some(n) if !used.contains(&n) => n,
             // Contradictory map (a second stream claims a used number): drop it.
@@ -207,8 +229,11 @@ fn parse_stream_infos(text: &str) -> Vec<StreamInfo> {
     infos
 }
 
-fn parse_playback_config(text: &str, map: &mut HashMap<String, u16>) {
-    for tag_name in ["AudioStreams", "SubtitlesStreams"] {
+fn parse_playback_config(text: &str, map: &mut NumberMap) {
+    for (tag_name, map) in ["AudioStreams", "SubtitlesStreams"]
+        .into_iter()
+        .zip(map.iter_mut())
+    {
         let mut from = 0;
         while let Some((start, end)) = xml::find_element(text, tag_name, from) {
             let block = &text[start..end];

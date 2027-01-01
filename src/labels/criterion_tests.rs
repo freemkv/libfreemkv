@@ -18,8 +18,8 @@ fn fallback_numbers_dense_when_map_empty() {
         info("a1", StreamLabelType::Audio),
         info("s0", StreamLabelType::Subtitle),
     ];
-    let nums =
-        assign_stream_numbers(&infos, &HashMap::new()).expect("numbering space not exhausted");
+    let nums = assign_stream_numbers(&infos, &NumberMap::default())
+        .expect("numbering space not exhausted");
     // Per-type 1-based: audio 1,2 ; subtitle 1.
     assert_eq!(nums, vec![1, 2, 1]);
 }
@@ -61,8 +61,8 @@ fn unusable_stream_element_still_occupies_its_position() {
         "#;
     let infos = parse_stream_infos(sp);
     assert_eq!(infos.len(), 5, "every element yields a StreamInfo");
-    let nums =
-        assign_stream_numbers(&infos, &HashMap::new()).expect("numbering space not exhausted");
+    let nums = assign_stream_numbers(&infos, &NumberMap::default())
+        .expect("numbering space not exhausted");
     assert_eq!(
         nums,
         vec![1, 2, 3, 1, 2],
@@ -83,7 +83,8 @@ fn fallback_does_not_collide_with_partial_map() {
         info("a1", StreamLabelType::Audio), // mapped → 1
         info("a2", StreamLabelType::Audio), // unmapped → fallback
     ];
-    let nums = assign_stream_numbers(&infos, &map).expect("numbering space not exhausted");
+    let nums =
+        assign_stream_numbers(&infos, &[map.clone(), map]).expect("numbering space not exhausted");
     // a0 skips the taken 1 → 2; a1 keeps 1; a2 → 3. All distinct.
     assert_eq!(nums, vec![2, 1, 3]);
     let mut sorted = nums.clone();
@@ -106,7 +107,8 @@ fn duplicate_mapped_numbers_drop_the_second_stream() {
         info("a1", StreamLabelType::Audio),
         info("a2", StreamLabelType::Audio), // unmapped → fallback
     ];
-    let nums = assign_stream_numbers(&infos, &map).expect("numbering space not exhausted");
+    let nums =
+        assign_stream_numbers(&infos, &[map.clone(), map]).expect("numbering space not exhausted");
     assert_eq!(nums, vec![1, super::super::NO_STN_SLOT, 2]);
 }
 
@@ -120,7 +122,7 @@ fn map_fully_drives_numbers_when_complete() {
         info("a1", StreamLabelType::Audio),
     ];
     assert_eq!(
-        assign_stream_numbers(&infos, &map).expect("numbering space not exhausted"),
+        assign_stream_numbers(&infos, &[map.clone(), map]).expect("numbering space not exhausted"),
         vec![5, 9]
     );
 }
@@ -205,8 +207,8 @@ fn audio_and_subtitle_counters_are_independent() {
         info("a1", StreamLabelType::Audio),
         info("s1", StreamLabelType::Subtitle),
     ];
-    let nums =
-        assign_stream_numbers(&infos, &HashMap::new()).expect("numbering space not exhausted");
+    let nums = assign_stream_numbers(&infos, &NumberMap::default())
+        .expect("numbering space not exhausted");
     // Audio: 1, 2; Subtitle: 1, 2 — each counter resets at 1 per type.
     assert_eq!(nums[0], 1); // audio 1
     assert_eq!(nums[1], 1); // subtitle 1
@@ -222,7 +224,8 @@ fn map_zero_stream_num_is_synthesized_not_emitted() {
     let mut map = HashMap::new();
     map.insert("a0".to_string(), 0u16); // 0 must not be treated as a claim
     let infos = vec![info("a0", StreamLabelType::Audio)];
-    let nums = assign_stream_numbers(&infos, &map).expect("numbering space not exhausted");
+    let nums =
+        assign_stream_numbers(&infos, &[map.clone(), map]).expect("numbering space not exhausted");
     // 0 is treated as unmapped → the fallback counter assigns 1.
     assert_eq!(nums[0], 1);
 }
@@ -238,7 +241,8 @@ fn map_zero_does_not_collide_with_a_real_stream_one() {
         info("real", StreamLabelType::Audio),
         info("bad", StreamLabelType::Audio),
     ];
-    let nums = assign_stream_numbers(&infos, &map).expect("numbering space not exhausted");
+    let nums =
+        assign_stream_numbers(&infos, &[map.clone(), map]).expect("numbering space not exhausted");
     assert_eq!(nums[0], 1); // the genuinely-mapped stream keeps 1
     assert_eq!(nums[1], 2); // the 0-stream is synthesized to the next free slot
 }
@@ -248,17 +252,16 @@ fn map_zero_does_not_collide_with_a_real_stream_one() {
 /// Mutation: share the `taken` set across types → subtitle-claimed #2 blocks audio #2.
 #[test]
 fn taken_sets_are_per_type_not_global() {
-    // Audio: a0 unmapped. Subtitle: s0 mapped to 2.
+    // Subtitle s0 is mapped to 1; the unmapped audio stream still gets audio number 1.
     let mut map = HashMap::new();
-    map.insert("s0".to_string(), 2u16);
+    map.insert("s0".to_string(), 1u16);
     let infos = vec![
         info("a0", StreamLabelType::Audio),    // fallback
-        info("s0", StreamLabelType::Subtitle), // mapped → 2
+        info("s0", StreamLabelType::Subtitle), // mapped → 1
     ];
-    let nums = assign_stream_numbers(&infos, &map).expect("numbering space not exhausted");
-    // Audio fallback for a0 → 1 (subtitle's taken-2 doesn't block it).
-    assert_eq!(nums[0], 1);
-    assert_eq!(nums[1], 2);
+    let nums = assign_stream_numbers(&infos, &[HashMap::new(), map])
+        .expect("numbering space not exhausted");
+    assert_eq!(nums, [1, 1]);
 }
 
 // Crafted input drives the fallback counter to the top of the u16 space; must TERMINATE
@@ -275,7 +278,7 @@ fn exhausted_numbering_terminates_instead_of_looping() {
         for i in 0..=(u16::MAX as u32) {
             infos.push(info(&format!("u{i}"), StreamLabelType::Audio));
         }
-        let _ = tx.send(assign_stream_numbers(&infos, &map));
+        let _ = tx.send(assign_stream_numbers(&infos, &[map.clone(), map]));
     });
     match rx.recv_timeout(std::time::Duration::from_secs(20)) {
         Ok(result) => {
@@ -300,7 +303,8 @@ fn full_u16_numbering_space_is_usable_and_unique() {
     let infos: Vec<StreamInfo> = (0..65_535u32)
         .map(|i| info(&format!("a{i}"), StreamLabelType::Audio))
         .collect();
-    let nums = assign_stream_numbers(&infos, &HashMap::new()).expect("space is not exhausted");
+    let nums =
+        assign_stream_numbers(&infos, &NumberMap::default()).expect("space is not exhausted");
     assert_eq!(nums.len(), 65_535);
     assert_eq!(nums[0], 1);
     assert_eq!(nums[65_534], 65_535);
@@ -340,7 +344,8 @@ fn fallback_skips_a_dense_block_of_claimed_numbers() {
         qualifier: LabelQualifier::None,
     });
     // This must not panic.
-    let nums = assign_stream_numbers(&infos, &map).expect("numbering space not exhausted");
+    let nums =
+        assign_stream_numbers(&infos, &[map.clone(), map]).expect("numbering space not exhausted");
     assert_eq!(nums.len(), 501);
     // The unmapped entry skips every claimed number: exactly the next free one.
     assert_eq!(nums[500], 501);
@@ -431,10 +436,13 @@ fn parse_playback_config_zero_stream_id_skipped() {
             <StreamInfo_ID>good_id</StreamInfo_ID>
           </AudioStreams>
         </root>"#;
-    let mut map = HashMap::new();
+    let mut map = NumberMap::default();
     parse_playback_config(xml, &mut map);
-    assert!(!map.contains_key("bad_id"), "zero StreamID must be skipped");
-    assert_eq!(map.get("good_id").copied(), Some(2));
+    assert!(
+        !map[0].contains_key("bad_id"),
+        "zero StreamID must be skipped"
+    );
+    assert_eq!(map[0].get("good_id").copied(), Some(2));
 }
 
 /// Spec: SubtitlesStreams entries are parsed by parse_playback_config.
@@ -447,9 +455,9 @@ fn parse_playback_config_subtitle_streams_parsed() {
             <StreamInfo_ID>sub1</StreamInfo_ID>
           </SubtitlesStreams>
         </root>"#;
-    let mut map = HashMap::new();
+    let mut map = NumberMap::default();
     parse_playback_config(xml, &mut map);
-    assert_eq!(map.get("sub1").copied(), Some(3));
+    assert_eq!(map[1].get("sub1").copied(), Some(3));
 }
 
 /// Spec: `LangInfoID` values are lowercased so they match
