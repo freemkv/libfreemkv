@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- **AACS: a later key source is asked for a host certificate only when the earlier ones did not open the drive.** All sources were read before the first login, also when the first certificate worked. A drive that its firmware already opened asks none.
+- **AACS: each key source gives one host certificate, checked before the drive sees it.** One with a bad length, type, AACS signature or private key is never sent, and one on the disc's own revocation list is used only when there is no other. One source's revoked certificates no longer use up all three attempts.
+- **AACS: a failed login now says why.** Certificates that are all invalid are E7033, a drive whose own certificate is bad is E7005, a login that gives no Volume ID is E7017, and a drive that gives no login session is E7025. All of these were reported as a rejected host certificate (E7015).
 - **Linux: a read no longer exceeds what the drive's adapter takes in one command (libfreemkv#43).** The limit is read from the device's queue, by device number, and again when a drive comes back on another node. Many USB adapters take 120 KiB, and a 1 MiB read failed with EINVAL.
 - **Dolby Digital Plus 7.1: the extension is kept when the disc stores it in a separate packet from its 5.1 core.** It was dropped for the whole track.
 - **TrueHD comes back at the next restart point after a damaged spot**, not possibly seconds later, and at the right time. After a clip that starts at an earlier time it is no longer up to 3 seconds late.

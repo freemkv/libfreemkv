@@ -121,6 +121,8 @@ libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
+# Synthetic host certificates and an unlocker that trusts their made-up authority.
+freemkv-unlock = { version = "1.8", features = ["test-util"] }
 # The crate's own `test_util` for its integration tests (`tests/crypto_tests.rs` decrypts
 # through `test_util::decrypt_unit`; the unit decrypt is crate-private, KU §2.2).
 libfreemkv = { path = ".", features = ["test-util", "bench-internals"] }

@@ -1042,7 +1042,7 @@ fn firmware_claimed_no_vid_skips_cert_handshake_and_issues_no_scsi() {
     )));
     drive.set_unlocker_name_for_test("freemkv");
     let opts = ScanOptions::default();
-    let r = Disc::do_handshake_cert(&mut drive, &opts);
+    let r = Disc::do_handshake_cert(&mut drive, &opts, &[]);
     // Read the count BEFORE `drive` drops (Drop::cleanup issues a tray-unlock).
     assert_eq!(
         scsi_count.load(SeqCst),
@@ -1102,54 +1102,27 @@ fn collect_host_certs_unions_credentials_and_sources() {
     assert_eq!(tags, vec![1, 2, 3]);
 }
 
-// Cert-route outcome mapping: a dead bus is split out (logged at warn), every
-// other failure maps to a recorded Error and a trace step. No English in either.
+// One error per reason of the cert route.
 #[test]
-fn unlock_errors_split_transport_from_recorded_failures() {
-    use freemkv_unlock::UnlockError as U;
-    assert_eq!(CertFail::from(U::Transport), CertFail::Transport);
-    let recorded = |u: U| match CertFail::from(u) {
-        CertFail::Other(f) => f,
-        CertFail::Transport => panic!("only Transport is a dead bus"),
-        CertFail::Stopped => panic!("an unlock error is not a Stop"),
-    };
-    // All-broken cert list (never reached the drive) is its own error —
-    // distinct from truly having no cert to offer at all.
-    assert!(matches!(
-        unlock_error_to_error(recorded(U::NoUsableHostCert)),
-        Error::AacsNoUsableHostCert
-    ));
-    match unlock_error_to_error(CertUnlockFailure::NoHostCert) {
-        Error::AacsNoHostCert { path } => assert_eq!(path, "<no host cert>"),
-        other => panic!("expected AacsNoHostCert, got {other:?}"),
+fn each_cert_route_failure_has_its_error() {
+    use crate::error as code;
+    use CertRouteFailure as F;
+    for (failure, want) in [
+        (F::NoHostCert, code::E_AACS_NO_HOST_CERT),
+        (F::NoUsableHostCert, code::E_AACS_NO_USABLE_HOST_CERT),
+        (F::HostCertRejected, code::E_AACS_HOST_CERT_REJECTED),
+        (F::DriveCertInvalid, code::E_AACS_CERT_VERIFY),
+        (F::DriveFault, code::E_AACS_BUS_KEY_UNAVAILABLE),
+        (F::Transport, code::E_AACS_BUS_KEY_UNAVAILABLE),
+        (F::VidUnavailable, code::E_AACS_VID_UNAVAILABLE),
+        (F::Stopped, code::E_HALTED),
+    ] {
+        let error = cert_route_error(failure);
+        assert_eq!(error.code(), want, "{failure:?}");
+        // The scan's verdict keeps each of them, but for a Stop, which ends the scan.
+        let kept = handshake_class_error(&error).map(|e| e.code());
+        assert_eq!(kept, (failure != F::Stopped).then_some(want), "{failure:?}");
     }
-    assert!(matches!(
-        unlock_error_to_error(recorded(U::VidUnavailable)),
-        Error::AacsVidUnavailable
-    ));
-    for u in [U::HandshakeRejected, U::NotApplicable] {
-        assert!(matches!(
-            unlock_error_to_error(recorded(u)),
-            Error::AacsHostCertRejected
-        ));
-    }
-}
-
-#[test]
-fn cert_unlock_outcome_maps_to_structured_trace_step() {
-    use crate::aacs::trace::UnlockOutcome;
-    assert_eq!(
-        cert_unlock_outcome(CertUnlockFailure::NoHostCert),
-        UnlockOutcome::NoUsableHostCert { mkb: None }
-    );
-    assert_eq!(
-        cert_unlock_outcome(CertUnlockFailure::VidUnavailable),
-        UnlockOutcome::VidUnavailable
-    );
-    assert_eq!(
-        cert_unlock_outcome(CertUnlockFailure::Rejected),
-        UnlockOutcome::HandshakeRejected
-    );
 }
 
 // ---------------------------------------------------------------
@@ -1174,7 +1147,7 @@ fn oem_vid_short_circuits_cert_handshake_with_drive_unlocked_and_no_rdk() {
     let vid = [0x7Au8; 16];
     drive.set_oem_vid_for_test(vid);
     let opts = ScanOptions::default();
-    let r = Disc::do_handshake_cert(&mut drive, &opts);
+    let r = Disc::do_handshake_cert(&mut drive, &opts, &[]);
     // Read the count BEFORE `drive` drops (Drop::cleanup issues a tray-unlock).
     assert_eq!(
         scsi_count.load(SeqCst),
@@ -1209,12 +1182,9 @@ fn no_unlocker_and_no_cert_issues_no_scsi() {
     let mut drive = crate::drive::Drive::from_transport_for_test(Box::new(CountingTransport(
         scsi_count.clone(),
     )));
-    let r = Disc::do_handshake_cert(&mut drive, &ScanOptions::default());
+    let r = Disc::do_handshake_cert(&mut drive, &ScanOptions::default(), &[]);
     assert_eq!(scsi_count.load(SeqCst), 0);
-    assert!(matches!(
-        r,
-        Err(CertFail::Other(CertUnlockFailure::NoHostCert))
-    ));
+    assert!(matches!(r, Err(CertRouteFailure::NoHostCert)));
 }
 
 // ---------------------------------------------------------------
@@ -1370,9 +1340,9 @@ fn a_stop_during_the_host_cert_read_is_not_a_missing_certificate() {
         key_sources: vec![Box::new(StoppedCertSource(halt.clone()))],
         ..Default::default()
     };
-    let r = Disc::do_handshake_cert(&mut drive, &opts);
+    let r = Disc::do_handshake_cert(&mut drive, &opts, &[]);
     assert!(
-        !matches!(r, Err(CertFail::Other(CertUnlockFailure::NoHostCert))),
+        matches!(r, Err(CertRouteFailure::Stopped)),
         "a Stop must not read as no host certificate"
     );
 }
@@ -1396,7 +1366,7 @@ impl crate::KeySource for HaltedCertSource {
     }
 }
 
-// A Stop wins over certificates already gathered: no handshake is started with them.
+// The credentials hold no valid certificate, so the source is asked and its Stop ends the route.
 #[test]
 fn a_source_reporting_a_stop_ends_the_cert_route_as_stopped() {
     let mut drive = crate::drive::Drive::from_transport_with(
@@ -1410,8 +1380,8 @@ fn a_source_reporting_a_stop_ends_the_cert_route_as_stopped() {
         key_sources: vec![Box::new(HaltedCertSource)],
         ..Default::default()
     };
-    let r = Disc::do_handshake_cert(&mut drive, &opts);
-    assert!(matches!(r, Err(CertFail::Stopped)));
+    let r = Disc::do_handshake_cert(&mut drive, &opts, &[]);
+    assert!(matches!(r, Err(CertRouteFailure::Stopped)));
 }
 
 /// A key source that fails to give its certificates costs only its own: those from the
@@ -1480,4 +1450,160 @@ fn no_verdict_error(udf: &udf::UdfFs, reader: &mut dyn SectorSource, bus: &BusOu
     let cap = capture(reader, udf, from_for(bus)).expect("capture");
     let (_, error) = resolve_aacs(cap, bus);
     assert!(error.is_none(), "{error:?}");
+}
+
+// ---------------------------------------------------------------
+// Tests: which key sources the cert route asks
+// ---------------------------------------------------------------
+
+/// A valid synthetic certificate for host `id`.
+fn valid_cert(id: [u8; 6]) -> aacs::types::HostCert {
+    let c = freemkv_unlock::test_util::host_cert(id, true);
+    aacs::types::HostCert {
+        private_key: c.private_key,
+        certificate: c.certificate.clone(),
+        private_key_v2: None,
+        certificate_v2: None,
+    }
+}
+
+type Asked = std::sync::Arc<std::sync::atomic::AtomicUsize>;
+
+/// A key source that counts how often it is asked; `None` is a source that fails.
+struct AskedSource(Asked, Option<Vec<aacs::types::HostCert>>);
+impl crate::KeySource for AskedSource {
+    fn get_unit_keys(
+        &self,
+        _ctx: &dyn crate::keysource::ResolveCtx,
+    ) -> Result<Vec<crate::aacs::types::UnitKey>> {
+        Ok(Vec::new())
+    }
+    fn host_certs_with_halt(
+        &self,
+        _mkb: Option<u32>,
+        _halt: Option<&crate::halt::Halt>,
+    ) -> Result<Vec<aacs::types::HostCert>> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.1.clone().ok_or(Error::KeyServiceUnavailable)
+    }
+    fn label(&self) -> &'static str {
+        "asked-source"
+    }
+}
+
+/// A drive that a firmware unlocker opened or claimed costs no key source anything.
+#[test]
+fn a_firmware_unlocked_drive_asks_no_source() {
+    for vid in [Some([0x7A; 16]), None] {
+        let asked = Asked::default();
+        let mut drive = crate::drive::Drive::from_transport_for_test(Box::new(CountingTransport(
+            Default::default(),
+        )));
+        drive.set_unlocker_name_for_test("freemkv");
+        if let Some(vid) = vid {
+            drive.set_oem_vid_for_test(vid);
+        }
+        let opts = ScanOptions {
+            key_sources: vec![Box::new(AskedSource(asked.clone(), Some(vec![])))],
+            ..Default::default()
+        };
+        assert!(Disc::do_handshake_cert(&mut drive, &opts, &[]).is_ok());
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+}
+
+/// The supply hands out the credentials, then one source per call, and nothing ahead of it.
+/// A source that fails is logged by its label and counts as empty.
+#[test]
+fn the_supply_asks_one_source_per_call() {
+    use freemkv_unlock::HostCertSupply as _;
+    use std::sync::atomic::Ordering::SeqCst;
+    let (broken, good) = (Asked::default(), Asked::default());
+    let opts = ScanOptions {
+        credentials: Some(crate::DriveCredentials {
+            host_certs: vec![fake_cert(1)],
+        }),
+        key_sources: vec![
+            Box::new(AskedSource(broken.clone(), None)),
+            Box::new(AskedSource(good.clone(), Some(vec![fake_cert(2)]))),
+        ],
+        ..Default::default()
+    };
+    let mut supply = ScanCertSupply::new(&opts, &[], None);
+    let mut next = || {
+        let certs = supply.next_source().expect("no Stop");
+        certs.map(|c| c.iter().map(|c| c.private_key[0]).collect::<Vec<u8>>())
+    };
+    assert_eq!(next(), Some(vec![1]));
+    assert_eq!((broken.load(SeqCst), good.load(SeqCst)), (0, 0));
+    let (empty, events) = crate::testlog::capture(&mut next);
+    assert_eq!(empty, Some(vec![]));
+    assert!(
+        events.iter().any(|e| e.level == tracing::Level::WARN
+            && e.field("phase") == Some("host_cert_source_failed")
+            && e.field("source") == Some("asked-source")),
+        "{events:?}"
+    );
+    assert_eq!((broken.load(SeqCst), good.load(SeqCst)), (1, 0));
+    assert_eq!(next(), Some(vec![2]));
+    assert_eq!(next(), None);
+    assert_eq!((broken.load(SeqCst), good.load(SeqCst)), (1, 1));
+}
+
+/// A drive that refuses every host certificate and keeps those it was sent.
+struct RefusingDrive(std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
+impl crate::scsi::ScsiTransport for RefusingDrive {
+    fn execute(
+        &mut self,
+        cdb: &[u8],
+        _direction: crate::scsi::DataDirection,
+        data: &mut [u8],
+        _timeout_ms: u32,
+    ) -> crate::Result<crate::scsi::ScsiResult> {
+        if cdb[0] == 0xA3 && cdb[10] & 0x3F == 0x01 {
+            self.0.lock().unwrap().push(data[24..116].to_vec());
+            return Err(Error::ScsiError {
+                opcode: cdb[0],
+                status: 2,
+                sense: Some(crate::scsi::ScsiSense {
+                    sense_key: 5,
+                    asc: 0x6F,
+                    ascq: 0,
+                }),
+            });
+        }
+        data.fill(0);
+        Ok(crate::scsi::ScsiResult {
+            status: 0,
+            bytes_transferred: data.len(),
+            sense: [0u8; 32],
+        })
+    }
+}
+
+/// The disc's own MKB decides which certificate is passed over: the listed one is not sent
+/// while another source has one that is not.
+#[test]
+fn a_certificate_on_the_disc_s_revocation_list_is_passed_over() {
+    let (listed, other) = (
+        valid_cert([0, 0, 0, 0, 0, 5]),
+        valid_cert([0, 0, 0, 0, 0, 9]),
+    );
+    // Record 0x21: total, one block of one entry (range 0, host 5), signature.
+    let mut mkb = vec![0x21, 0, 0, 60, 0, 0, 0, 1, 0, 0, 0, 1];
+    mkb.extend([0, 0, 0, 0, 0, 0, 0, 5]);
+    mkb.extend([0; 40]);
+    for (mkb, want) in [(&mkb[..], &other), (&[][..], &listed)] {
+        let sent = std::sync::Arc::default();
+        let mut drive = crate::drive::Drive::from_transport_for_test(Box::new(RefusingDrive(
+            std::sync::Arc::clone(&sent),
+        )));
+        let opts = ScanOptions {
+            key_sources: vec![Box::new(CertSource(vec![listed.clone(), other.clone()]))],
+            ..Default::default()
+        };
+        let r = Disc::do_handshake_cert(&mut drive, &opts, mkb);
+        assert!(matches!(r, Err(CertRouteFailure::HostCertRejected)));
+        assert_eq!(*sent.lock().unwrap(), [want.certificate.clone()]);
+    }
 }

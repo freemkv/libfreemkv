@@ -31,6 +31,8 @@ pub(crate) const REC_VKD_TABLE: u8 = 0x2f;
 pub(crate) const REC_VERIFY_MEDIA_KEY_V1: u8 = 0x81;
 /// Verify-Media-Key — AACS 2.x.
 pub(crate) const REC_VERIFY_MEDIA_KEY_V2: u8 = 0x86;
+/// Host Revocation List — the hosts a drive must refuse.
+pub(crate) const REC_HOST_REVOCATION_LIST: u8 = 0x21;
 
 /// A single MKB record produced by [`walk_mkb`].
 #[derive(Debug, Clone)]
@@ -244,6 +246,36 @@ pub(crate) fn find_record_slice(mkb: &[u8], rec_type_wanted: u8) -> Option<&[u8]
     mkb_records(mkb)
         .find(|&(_, rt, len)| rt == rec_type_wanted && len > 4)
         .map(|(o, _, len)| &mkb[o + 4..o + len])
+}
+
+/// Whether the MKB's Host Revocation List (record 0x21) names `host_id`. `[C]` §3.2.5.1.3:
+/// a total count, then signature blocks of a count, that many 8-byte entries (range, first
+/// id) and a 40-byte signature. No list, or one that does not hold what its counts claim,
+/// names nobody. The signature is not checked: the answer only orders certificates.
+pub(crate) fn host_is_revoked(mkb: &[u8], host_id: &[u8; 6]) -> bool {
+    const ENTRY: usize = 8;
+    const SIGNATURE: usize = 40;
+    let number = |id: &[u8]| id.iter().fold(0u64, |n, b| (n << 8) | u64::from(*b));
+    let host = number(host_id);
+    let Some(body) = find_record_slice(mkb, REC_HOST_REVOCATION_LIST) else {
+        return false;
+    };
+    let mut blocks = body.get(4..).unwrap_or_default();
+    while let Some((count, rest)) = blocks.split_first_chunk::<4>() {
+        let len = (u32::from_be_bytes(*count) as usize).checked_mul(ENTRY);
+        let Some((entries, rest)) = len.and_then(|len| rest.split_at_checked(len)) else {
+            return false;
+        };
+        let listed = entries.chunks_exact(ENTRY).any(|entry| {
+            let (range, first) = (number(&entry[..2]), number(&entry[2..]));
+            (first..=first + range).contains(&host)
+        });
+        if listed {
+            return true;
+        }
+        blocks = rest.get(SIGNATURE..).unwrap_or_default();
+    }
+    false
 }
 
 /// Real content length of an MKB: the byte offset where the record stream

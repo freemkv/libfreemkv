@@ -330,3 +330,67 @@ fn walk_mkb_bounds_the_records_of_a_crafted_mkb() {
     let mkb = [0x01, 0x00, 0x00, 0x04].repeat(70_000);
     assert_eq!(walk_mkb(&mkb).len(), 65_536);
 }
+
+// A Host Revocation List record: `blocks` of (range, first host id) entries.
+fn revocation_list(blocks: &[&[(u16, [u8; 6])]]) -> Vec<u8> {
+    let total: usize = blocks.iter().map(|b| b.len()).sum();
+    let mut body = (total as u32).to_be_bytes().to_vec();
+    for block in blocks {
+        body.extend((block.len() as u32).to_be_bytes());
+        for (range, id) in *block {
+            body.extend(range.to_be_bytes());
+            body.extend(id);
+        }
+        body.extend([0xFF; 40]);
+    }
+    rec(REC_HOST_REVOCATION_LIST, &body)
+}
+
+fn host(n: u64) -> [u8; 6] {
+    let b = n.to_be_bytes();
+    [b[2], b[3], b[4], b[5], b[6], b[7]]
+}
+
+#[test]
+fn the_host_revocation_list_names_a_range_with_both_its_ends() {
+    const FIRST: u64 = 0x0000_FFFF_FFF0;
+    let mut mkb = type_and_version(MKB_20_CATEGORY_C, 77);
+    mkb.extend(revocation_list(&[
+        &[(0, host(5)), (0x20, host(FIRST))],
+        &[(0xFFFF, host(0xFFFF_FFFF_FFFF))],
+    ]));
+    let listed = |n| host_is_revoked(&mkb, &host(n));
+    assert!(listed(5) && !listed(4) && !listed(6), "a range of one");
+    assert!(listed(FIRST) && listed(FIRST + 0x20), "both ends");
+    assert!(!listed(FIRST - 1) && !listed(FIRST + 0x21), "one beyond");
+    assert!(
+        listed(0xFFFF_FFFF_FFFF) && !listed(0),
+        "the second block, and a range past the last id does not wrap"
+    );
+}
+
+/// A list that is missing or does not hold what its counts claim names nobody, and never
+/// reads outside the record. A whole block before the damage still counts.
+#[test]
+fn a_damaged_host_revocation_list_names_nobody_past_the_damage() {
+    let none = type_and_version(MKB_20_CATEGORY_C, 77);
+    assert!(!host_is_revoked(&none, &host(5)), "no list");
+    assert!(!host_is_revoked(&[], &host(5)), "no MKB");
+
+    let whole = revocation_list(&[&[(0, host(5))], &[(0, host(9))]]);
+    let body = &whole[4..];
+    for len in 0..body.len() {
+        let mkb = rec(REC_HOST_REVOCATION_LIST, &body[..len]);
+        // 4 (total) + 4 (count) + 8 (entry), then 40 (signature) + 4 + 8.
+        assert_eq!(host_is_revoked(&mkb, &host(5)), len >= 16, "{len}");
+        assert_eq!(host_is_revoked(&mkb, &host(9)), len >= 68, "{len}");
+    }
+
+    let mut huge = body.to_vec();
+    huge[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
+    let mkb = rec(REC_HOST_REVOCATION_LIST, &huge);
+    assert!(
+        !host_is_revoked(&mkb, &host(5)),
+        "a count beyond the record"
+    );
+}

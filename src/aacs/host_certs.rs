@@ -1,7 +1,6 @@
-//! Host-certificate collection — the one libfreemkv-side concern left from the
-//! old in-tree AACS handshake. The cert mutual-auth itself now lives in the
-//! `freemkv-unlock` AACS unlocker; libfreemkv only gathers the certs (a
-//! keysource concern) and hands them across the seam.
+//! Host-certificate collection: every certificate a scan's options hold, as one list. The
+//! scan itself does not use it: it asks one source at a time (`disc::encrypt`), and the
+//! login lives in the `freemkv-unlock` AACS unlocker.
 
 use crate::error::{Error, Result};
 use crate::halt::Halt;
@@ -17,7 +16,7 @@ pub fn collect_host_certs(
 
 /// Union the host certificates a scan can offer the drive: the explicit
 /// `DriveCredentials`, then each key source's `host_certs_with_halt(mkb, halt)`. Host certs
-/// are keysource-served, never compiled in. The scan passes `None` for `mkb`: the
+/// are keysource-served, never compiled in. Pass `None` for `mkb`: the
 /// argument is reserved and will be removed at the next breaking window.
 /// [`Error::Halted`] once `halt` is cancelled, however many certificates were gathered.
 pub fn collect_host_certs_with_halt(

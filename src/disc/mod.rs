@@ -2188,20 +2188,14 @@ pub struct ScanOptions {
     /// Host credentials for the live-drive AACS handshake. `None` for ISO
     /// scans, or a live drive where cert auth should be skipped.
     ///
-    /// Host certs may ALSO be supplied through [`Self::key_sources`]: the
-    /// handshake unifies certs from both, so the app can pass its already-built
-    /// keysource layer rather than (or in addition to) pre-extracting certs into
-    /// `DriveCredentials`. Either route is keysource-served — certs are never
-    /// compiled into the library.
+    /// They count as one source of host certificates, asked before [`Self::key_sources`].
+    /// Certificates are never compiled into the library.
     pub credentials: Option<DriveCredentials>,
-    /// The application's key-source layer. The handshake collects host certs
-    /// across these (via [`crate::KeySource::host_certs_with_halt`]) for the OEM/AACS
-    /// cert-auth route, unioned with [`Self::credentials`]. Empty by default —
-    /// an ISO scan supplies none, and a live-drive caller that pre-extracted
-    /// certs into `credentials` may leave it empty too. The library still
-    /// resolves NO keys from these at scan time; they are consulted only for
-    /// their host certs here (key *resolution* stays out-of-band via
-    /// `KeyRing::acquire`).
+    /// The application's key sources, asked in order for a host certificate (via
+    /// [`crate::KeySource::host_certs_with_halt`]). Each is asked only when the drive needs a
+    /// certificate and the sources before it did not open it, and each gives one: the best of
+    /// its valid ones. Empty by default. The scan resolves no keys from them; that stays with
+    /// `KeyRing::acquire`.
     pub key_sources: Vec<Box<dyn crate::KeySource>>,
     /// Optional cooperative-cancellation token. When set, long scan-time
     /// loops (notably an image's CSS known-plaintext crack, up to 50_000 sectors) poll it
@@ -2532,7 +2526,7 @@ impl Disc {
             let cap = reads.verdict(cap)?;
             let bus = if !dvd {
                 tracing::info!(target: "freemkv::scan", "phase: AACS handshake");
-                encrypt::aacs_bus_step(buffered.inner_mut(), opts)?
+                encrypt::aacs_bus_step(buffered.inner_mut(), opts, &cap.mkb)?
             } else if buffered.inner_mut().unlocked_by().is_some() {
                 encrypt::BusOutcome::FirmwareUnlocked
             } else {
@@ -2594,7 +2588,7 @@ impl Disc {
         tracing::info!(target: "freemkv::scan", "phase: CSS — bus-auth unlock (pre-scan)");
         let drive_id = session.drive_id.clone();
         let (_, res) = encrypt::bus_step_guard(session, |s| {
-            crate::unlock_bridge::run_bus(s, &drive_id, freemkv_unlock::DiscKind::Css, &[])
+            crate::unlock_bridge::run_bus(s, &drive_id, freemkv_unlock::DiscKind::Css)
         })?;
         match res {
             Ok(Some(_)) => {}

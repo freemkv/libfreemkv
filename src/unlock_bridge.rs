@@ -239,15 +239,31 @@ fn firmware_unlockers() -> Vec<Box<dyn fu::Unlocker>> {
     ]
 }
 
-// The DISC-keyed unlockers in dispatch order, each with the bus route it
-// provides. `host_certs` are injected into the AACS unlocker here (the one
-// place certs enter); pass an empty Vec when only names/routes are wanted.
-fn disc_unlockers(host_certs: Vec<fu::HostCert>) -> Vec<(Box<dyn fu::Unlocker>, BusRoute)> {
+// The AACS host-certificate unlocker. A unit test's trusts the synthetic authority instead of
+// the real one, whose private key no test can have.
+#[cfg(not(test))]
+fn aacs_unlocker() -> fu::AacsUnlocker {
+    fu::AacsUnlocker::new(Vec::new())
+}
+#[cfg(test)]
+fn aacs_unlocker() -> fu::AacsUnlocker {
+    fu::test_util::unlocker()
+}
+
+/// The AACS cert route: the host-certificate login with certificates from `supply`, which is
+/// asked only while the drive is closed. The caller has established that the disc is AACS.
+pub(crate) fn run_cert_route(
+    drive: &mut crate::drive::Drive,
+    supply: &mut dyn fu::HostCertSupply,
+) -> std::result::Result<fu::Unlocked, fu::CertRouteFailure> {
+    aacs_unlocker().unlock_from(&mut ScsiAdapter::new(drive), supply)
+}
+
+// The DISC-keyed unlockers in dispatch order, each with the bus route it provides. The AACS
+// one holds no certificates here: [`run_cert_route`] gives it a supply to ask.
+fn disc_unlockers() -> Vec<(Box<dyn fu::Unlocker>, BusRoute)> {
     vec![
-        (
-            Box::new(fu::AacsUnlocker::new(host_certs)),
-            BusRoute::HostCert,
-        ),
+        (Box::new(aacs_unlocker()), BusRoute::HostCert),
         (Box::new(fu::DvdUnlocker::new()), BusRoute::CssAuth),
     ]
 }
@@ -256,7 +272,7 @@ fn disc_unlockers(host_certs: Vec<fu::HostCert>) -> Vec<(Box<dyn fu::Unlocker>, 
 /// i.e. one whose success means bus encryption is already removed at the drive.
 /// Derived from the real unlocker set, never a hardcoded name list.
 ///
-/// Test-only: the disc-keyed cert route (`run_bus`) can only match the disc
+/// Test-only: the disc-keyed route (`run_bus`) can only match the disc
 /// unlockers (AACS/DVD), so no production path classifies a `matched` name here —
 /// the AACS cert handshake credits bus removal via its `read_data_key`, and a
 /// genuine firmware drive-unlock is surfaced by the OEM-VID short-circuit. Retained
@@ -266,17 +282,15 @@ pub(crate) fn is_drive_unlocker(name: &str) -> bool {
     firmware_unlockers().iter().any(|u| u.name() == name)
 }
 
-/// Content: remove BUS ENCRYPTION for the mounted disc via the DISC-keyed
-/// unlockers — the AACS cert route (`host_certs` injected into it at
-/// construction, the one place certs enter) and the CSS/DVD route. `kind`
-/// selects which self-applies; the other declines.
+/// Content: remove BUS ENCRYPTION for the mounted disc via the DISC-keyed unlockers. `kind`
+/// selects which self-applies; the other declines. The scan uses it for CSS only: an AACS
+/// disc goes through [`run_cert_route`], which can ask for certificates.
 pub(crate) fn run_bus(
     drive: &mut crate::drive::Drive,
     drive_id: &crate::identity::DriveId,
     kind: fu::DiscKind,
-    host_certs: &[fu::HostCert],
 ) -> Dispatch {
-    let unlockers = disc_unlockers(host_certs.to_vec());
+    let unlockers = disc_unlockers();
     run(
         unlockers.into_iter().map(|(u, _)| u).collect(),
         drive,
@@ -291,7 +305,7 @@ pub(crate) fn unlocker_routes() -> Vec<(&'static str, BusRoute)> {
     let firmware = firmware_unlockers()
         .into_iter()
         .map(|u| (u.name(), BusRoute::Firmware(u.name())));
-    let disc = disc_unlockers(Vec::new())
+    let disc = disc_unlockers()
         .into_iter()
         .map(|(u, route)| (u.name(), route));
     firmware.chain(disc).collect()
