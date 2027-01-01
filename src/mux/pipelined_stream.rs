@@ -50,7 +50,7 @@ pub struct PipelinedPesStream {
     dropped_nav_packets: u64,
     /// DVD: keeps each cell's own VOBUs and joins the VOBs' clocks into one timeline.
     vobu_nav: Option<super::ps::VobuNav>,
-    /// Per track, the `VobuNav::skip_joins` its audio has been told of.
+    /// Per track, the `VobuNav::skip_joins` its audio or subtitles have been told of.
     audio_skips: Vec<u64>,
     /// Packets of MPEG-2 audio extension streams (`0xD0|n`) with no declared extension track,
     /// reported once at EOF (see `ps::warn_undeclared_extensions`).
@@ -485,11 +485,12 @@ impl PipelinedPesStream {
             let is_video = (0xE0..=0xEF).contains(&ps.stream_id);
             let moved = is_video && std::mem::take(&mut self.video_moved);
             let join = moved || (is_video && self.vobu_nav.as_mut().is_some_and(|n| n.take_join()));
-            // An audio frame cut where the title leaves cells out is not spliced onto the next.
+            // An audio frame or subtitle cut where the title leaves cells out is not spliced onto
+            // the next.
             let skips = self.vobu_nav.as_ref().map_or(0, |n| n.skip_joins);
             let cut = matches!(
                 self.title.streams.get(track),
-                Some(crate::disc::Stream::Audio(_))
+                Some(crate::disc::Stream::Audio(_) | crate::disc::Stream::Subtitle(_))
             ) && self
                 .audio_skips
                 .get_mut(track)
