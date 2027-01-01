@@ -580,3 +580,14 @@ fn a_language_in_the_first_operand_counts() {
     let index = idx(PlaybackObj::Hdmv { id_ref: 0 }, vec![]);
     assert_eq!(resolve(&index, &mobjs, &|_| true), None);
 }
+
+#[test]
+fn resume_restores_the_playlist_register() {
+    let d = build(&[
+        &[call_object(1), cmp_psr_eq(6, 1), play_pl(800), play_pl(801)],
+        &[play_pl(1), resume()],
+    ]);
+    let mobjs = mobj::parse(&d).unwrap();
+    let index = idx(PlaybackObj::Hdmv { id_ref: 0 }, vec![]);
+    assert_eq!(resolve(&index, &mobjs, &|id| id >= 800), Some(801));
+}

@@ -2490,3 +2490,25 @@ fn decoy_titles_over_one_clip_share_a_budget() {
     }
     assert!(reader.served <= 400_000, "{}", reader.served);
 }
+
+// A title that samples each clip thinly does not make the clips' own titles repeats.
+#[test]
+fn a_play_all_title_does_not_spend_the_repeat_budget() {
+    let mut set = track(0x1200, 0, 3000, 1334);
+    set.forced = true;
+    let mut reader = SyntheticClipReader::new(vec![set]);
+    let clip = |i: u32| Extent {
+        start_lba: i * 1_000_000,
+        sector_count: 1_000_000,
+    };
+    let mut cache = ForcedProbeCache::new();
+    let mut play_all = pgs_title(0x1200, false);
+    play_all.extents = (0..4).map(clip).collect();
+    probe_and_set_forced(&mut reader, &mut play_all, &mut cache, None);
+    for i in 0..4 {
+        let mut episode = pgs_title(0x1200, false);
+        episode.extents = vec![clip(i)];
+        probe_and_set_forced(&mut reader, &mut episode, &mut cache, None);
+        assert!(forced_flag(&episode, 0x1200), "clip {i}");
+    }
+}
