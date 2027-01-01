@@ -857,7 +857,10 @@ fn iso_pipeline_tail(
             c.feed_span = None;
         }
     }
+    // A probe delivers nothing: what it blanks is counted when the mux reads it.
+    let probe = crate::sector::deferred::hold();
     crate::disc::dvd_audio_probe::probe_and_remap(&mut decrypting, &mut title);
+    drop(probe);
     decrypting = decrypting.with_policy(policy);
     decrypting.observe(ctx);
     let blanked = decrypting.blanked_counter();
