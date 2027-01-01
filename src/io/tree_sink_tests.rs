@@ -536,3 +536,28 @@ fn a_taken_spare_name_is_reported_as_it_is_spelled() {
         "{err:?}"
     );
 }
+
+// macOS's FAT driver gives every empty file one id.
+#[test]
+fn an_old_empty_file_is_not_taken_for_a_published_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let sink = TreeSink::create(dir.path(), true)
+        .unwrap()
+        .with_identity(|p| match std::fs::metadata(p)?.len() {
+            0 => Ok((1, 999_999_999)),
+            _ => file_identity(p),
+        });
+    std::fs::write(dir.path().join("b.bin"), b"").unwrap();
+    sink.begin(Path::new("a.bin"), 0).unwrap().finish().unwrap();
+    let mut b = sink.begin(Path::new("b.bin"), 3).unwrap();
+    b.write(b"two").unwrap();
+    let r = b.finish();
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(std::fs::read(dir.path().join("b.bin")).unwrap(), b"two");
+    let mut names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["a.bin", "b.bin"]);
+}

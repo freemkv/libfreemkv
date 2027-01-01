@@ -1296,3 +1296,28 @@ fn the_os_flush_repeats_a_lost_error() {
         Some(libc::EIO)
     );
 }
+
+#[test]
+fn a_mount_point_that_is_not_utf8_hides_no_other_mount() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mountstats");
+    let mut text = b"device nas:/x mounted on /mnt/caf\xE9 with fstype nfs statvers=1.1\n".to_vec();
+    text.extend_from_slice(MOUNTSTATS.as_bytes());
+    std::fs::write(&path, &text).unwrap();
+    let got = mountstats_text(&path).and_then(|t| parse_mountstats(&t, "/mnt/nas/movie.mkv"));
+    assert_eq!(got, Some(613));
+}
+
+#[test]
+fn escaped_mount_points_match_their_path() {
+    for (mnt, path) in [
+        ("/mnt/a\\134b", "/mnt/a\\b/f"),
+        ("/mnt/a\\011b", "/mnt/a\tb/f"),
+        ("/mnt/a\\134040b", "/mnt/a\\040b/f"),
+    ] {
+        let text = format!(
+            "device nas:/x mounted on {mnt} with fstype nfs statvers=1.1\n\tbytes:\t0 0 0 0 0 40 0 0\n"
+        );
+        assert_eq!(parse_mountstats(&text, path), Some(40), "{mnt}");
+    }
+}

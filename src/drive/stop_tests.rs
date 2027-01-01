@@ -1699,11 +1699,16 @@ fn a_drive_that_never_gets_ready_is_logged_with_its_answer() {
     let mut d = Drive::from_transport_for_test(Box::new(t));
     let (r, events) = crate::testlog::capture(|| d.wait_ready_with(timing(MS(50), MS(100))));
     assert!(matches!(r, Err(Error::DeviceNotReady { .. })), "{r:?}");
-    assert!(
-        events
-            .iter()
-            .any(|e| e.level == tracing::Level::WARN
-                && e.field("last_sense") == Some("Some((2, 4, 3))")),
-        "{events:?}"
-    );
+    let gave_up = events
+        .iter()
+        .find(|e| {
+            e.level == tracing::Level::WARN && e.field("last_sense") == Some("Some((2, 4, 3))")
+        })
+        .unwrap_or_else(|| panic!("{events:?}"));
+    assert_eq!(gave_up.field("distinct_answers"), Some("1"), "{events:?}");
+    let attempts: u64 = gave_up
+        .field("attempts")
+        .and_then(|a| a.parse().ok())
+        .unwrap_or(0);
+    assert!(attempts > 1, "{events:?}");
 }

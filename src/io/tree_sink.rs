@@ -281,6 +281,7 @@ impl TreeSink {
             unsynced: self.unsynced.clone(),
             sync_dir: self.sync_dir,
             halt: self.halt.clone(),
+            identity: self.identity,
         })
     }
 
@@ -346,6 +347,8 @@ pub(crate) struct TreeFile {
     unsynced: Arc<Mutex<Option<PathBuf>>>,
     sync_dir: fn(&Path),
     halt: Option<Halt>,
+    // The sink's `identity`.
+    identity: fn(&Path) -> io::Result<(u64, u64)>,
 }
 
 impl TreeFile {
@@ -388,6 +391,7 @@ impl TreeFile {
             unsynced,
             sync_dir,
             halt,
+            identity,
         } = self;
         // Exact declared length (an over-read last sector, an under-covered tail). Flush
         // first: on NFS a size change writes back dirty data with no stall bound.
@@ -396,17 +400,17 @@ impl TreeFile {
         writer.sync_all().map_err(write_failed)?;
         drop(writer);
         // Some volumes give every file one id: an id the `.partial` shares says nothing.
-        let own = file_identity(&partial).ok();
+        let own = identity(&partial).ok();
         // The volume compares names its own way: ask it, by identity, before replacing.
         let mut done = published.lock().unwrap_or_else(|e| e.into_inner());
-        let target = file_identity(&final_path).ok();
+        let target = identity(&final_path).ok();
         if target != own && target.is_some_and(|id| done.contains(&id)) {
             return Err(Error::DirNameCollision {
                 host: final_path.to_string_lossy().into_owned(),
             });
         }
         std::fs::rename(&partial, &final_path).map_err(write_failed)?;
-        if let Ok(id) = file_identity(&final_path) {
+        if let Ok(id) = identity(&final_path) {
             done.insert(id);
         }
         drop(done);

@@ -573,7 +573,7 @@ mod platform {
 
         fn sample(&self) -> Option<u64> {
             let path = self.nfs_path.as_deref()?;
-            let text = std::fs::read_to_string("/proc/self/mountstats").ok()?;
+            let text = super::mountstats_text(std::path::Path::new("/proc/self/mountstats"))?;
             parse_mountstats(&text, path)
         }
 
@@ -735,6 +735,12 @@ mod platform {
             stall_for(self.network)
         }
     }
+}
+
+// The text `parse_mountstats` reads.
+#[cfg(any(target_os = "linux", test))]
+fn mountstats_text(path: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(path).ok()
 }
 
 // The NFS client's write counter for the NFS mount holding `path` (longest mount point

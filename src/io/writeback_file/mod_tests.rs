@@ -981,3 +981,32 @@ fn a_failed_flush_keeps_the_reservation() {
     drop(w);
     assert!(!RELEASED.load(Ordering::SeqCst), "reservation released");
 }
+
+// A Stop with the flusher busy and no `release_late`: the reservation stays, and is said.
+#[test]
+fn a_kept_reservation_is_reported() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static RELEASED: AtomicBool = AtomicBool::new(false);
+    let answers = Arc::new(AtomicBool::new(false));
+    let file = tempfile::tempfile().unwrap();
+    let ops = Arc::new(StuckOps(answers.clone()));
+    let mut w = WritebackFile::with_flush_ops(file, ops, short_stall()).unwrap();
+    w.hinted = true;
+    w.release = |_| {
+        RELEASED.store(true, Ordering::SeqCst);
+        Ok(())
+    };
+    let halt = Halt::new();
+    w.set_halt(halt.clone());
+    // One chunk, which the stuck flusher holds.
+    w.write_all(&[1u8; 1024]).unwrap();
+    halt.cancel();
+    let ((), events) = crate::testlog::capture(|| drop(w));
+    answers.store(true, Ordering::SeqCst);
+    let warns = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.message().contains("reservation kept"))
+        .count();
+    assert_eq!(warns, 1, "{events:?}");
+    assert!(!RELEASED.load(Ordering::SeqCst));
+}

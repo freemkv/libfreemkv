@@ -639,3 +639,40 @@ fn a_title_of_whole_unit_clips_is_sampled_as_one_run() {
         ]
     ));
 }
+
+// The `field` of the "could not be judged" warning the folder verdict on `disc` logs, with the
+// verdict itself "not encrypted".
+fn unjudged_part(mut disc: Disc, ranges: Vec<(u32, u32, Kind)>, field: &str) -> Option<String> {
+    let (r, events) = crate::testlog::capture(|| {
+        apply_folder_encryption_verdict(&mut Layout(ranges, 0), &mut disc, None)
+    });
+    r.expect("verdict");
+    assert!(!disc.encrypted);
+    let warn = events.iter().find(|e| {
+        e.level == tracing::Level::WARN
+            && e.message()
+                .starts_with("part of the main title could not be judged")
+    })?;
+    warn.field(field).map(str::to_string)
+}
+
+#[test]
+fn an_unjudged_part_of_the_main_title_is_reported() {
+    let disc = disc_with_extents(&[(1_000, 900), (9_000, 900)]);
+    let ranges = vec![(1_000, 900, Kind::Clear), (9_000, 900, Kind::Unreadable)];
+    assert_eq!(
+        unjudged_part(disc, ranges, "unjudged").as_deref(),
+        Some("1")
+    );
+}
+
+#[test]
+fn main_title_runs_past_the_sampling_limit_are_reported() {
+    let extents: Vec<(u32, u32)> = (0..40).map(|i| (3_000 + i * 100, 30)).collect();
+    let ranges = extents.iter().map(|&(s, n)| (s, n, Kind::Clear)).collect();
+    let disc = disc_with_extents(&extents);
+    assert_eq!(
+        unjudged_part(disc, ranges, "unsampled").as_deref(),
+        Some("8")
+    );
+}

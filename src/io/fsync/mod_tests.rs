@@ -34,3 +34,16 @@ fn dir_checked_reports_failure() {
     #[cfg(not(windows))]
     assert!(dir_checked(&td.path().join("does-not-exist")).is_err());
 }
+
+#[cfg(not(windows))]
+#[test]
+fn a_failed_folder_flush_logs_with_the_io_target() {
+    let td = tempfile::tempdir().unwrap();
+    let ((), events) = crate::testlog::capture(|| dir(&td.path().join("absent")));
+    let targets: Vec<&str> = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN)
+        .map(|e| e.target.as_str())
+        .collect();
+    assert_eq!(targets, ["freemkv::io"], "{events:?}");
+}
