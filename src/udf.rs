@@ -719,7 +719,7 @@ impl UdfFs {
     /// Convert a metadata-partition-relative LBA to an absolute sector number.
     /// `meta_lba` is disc-controlled, so the sum is checked to avoid a
     /// wrap-to-wrong-sector on a crafted ICB.
-    fn meta_to_abs(&self, meta_lba: u32) -> Result<u32> {
+    pub(crate) fn meta_to_abs(&self, meta_lba: u32) -> Result<u32> {
         self.meta.to_abs(meta_lba)
     }
 
@@ -2324,6 +2324,11 @@ impl<'a, S: SectorSource + ?Sized> BufferedSectorReader<'a, S> {
 }
 
 impl<S: SectorSource + ?Sized> BufferedSectorReader<'_, S> {
+    // From here a miss reads only the sector asked for.
+    pub(crate) fn no_read_ahead(&mut self) {
+        self.batch = 1;
+    }
+
     // Sectors to ask for at `lba`: a batch, short of the last one that failed; one inside it.
     fn window_sectors(&self, lba: u32) -> u16 {
         let Some((at, n)) = self.failed else {

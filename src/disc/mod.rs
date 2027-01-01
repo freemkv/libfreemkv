@@ -3000,7 +3000,8 @@ impl Disc {
         const MAX_FILES: usize = 8192;
         const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
-        let udf_fs = udf::read_filesystem(reader)?;
+        let mut buffered = udf::BufferedSectorReader::new(reader, DEFAULT_BATCH_SECTORS_OPTICAL);
+        let udf_fs = udf::read_filesystem(&mut buffered)?;
 
         // `(rel, declared size, ICB)` of the plain-named files in `dir` matching `pred`, sorted.
         // Of case variants keep the first in directory order: the one a read resolves to,
@@ -3045,7 +3046,18 @@ impl Disc {
         let mut total: u64 = 0;
         let mut omitted: usize = 0;
         let wanted_count = wanted.len();
-        let mut reads = ScanReads::new(reader);
+        // The File Entries in a few commands. Past them only a file's own sectors are read: what
+        // follows a small file may be scrambled.
+        let mut entries: Vec<(u32, u32)> = wanted
+            .iter()
+            .take(MAX_FILES)
+            .filter_map(|(_, _, icb)| Some((udf_fs.meta_to_abs(*icb).ok()?, 1)))
+            .collect();
+        entries.sort_unstable();
+        entries.dedup();
+        buffered.prefetch_ranges(&entries)?;
+        buffered.no_read_ahead();
+        let mut reads = ScanReads::buffered(&mut buffered);
         let mut failed = 0usize;
         let mut failed_bytes = 0u64;
         for (i, (rel, size, icb)) in wanted.into_iter().enumerate() {
