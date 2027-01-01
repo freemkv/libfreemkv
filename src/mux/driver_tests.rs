@@ -3488,3 +3488,77 @@ fn keyless_mux_file_list_read_obeys_a_stop_and_survives_damage() {
         assert!(crate::error::is_halt(&err), "{arm}: {err}");
     }
 }
+
+// A source that panics once `FakeStream` has returned this many frames.
+struct PanicsAt(FakeStream, usize);
+
+impl crate::pes::PesSource for PanicsAt {
+    fn read(&mut self) -> std::io::Result<Option<PesFrame>> {
+        if self.0.reads >= self.1 {
+            panic!("source");
+        }
+        self.0.read()
+    }
+
+    fn info(&self) -> &DiscTitle {
+        &self.0.info
+    }
+
+    fn codec_private(&self, track: usize) -> Option<Vec<u8>> {
+        self.0.codec_private(track)
+    }
+
+    fn headers_ready(&self) -> bool {
+        self.0.headers_ready()
+    }
+}
+
+// An unwind past the pump leaves a title that was not read to its end.
+#[test]
+fn a_panic_in_the_source_ends_the_output_incomplete() {
+    let stream = FakeStream::new(1).with_frames(10);
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let spy = EndSpy {
+        info: stream.info.clone(),
+        writes: 0,
+        fail_at: None,
+        log: log.clone(),
+    };
+    TEST_SINK.with(|s| *s.borrow_mut() = Some(Box::new(spy)));
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drive_mux(
+            Box::new(PanicsAt(stream, 4)),
+            "null://",
+            &crate::ctx::Ctx::new(Halt::new()),
+            None,
+            None,
+        )
+    }));
+    assert!(res.is_err(), "the source panicked");
+    // The consumer closes on its own thread.
+    for _ in 0..500 {
+        if !log.lock().unwrap().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(*log.lock().unwrap(), ["finish_incomplete"]);
+}
+
+// A frame holds its buffer's capacity, whatever the payload fills of it.
+#[test]
+fn a_buffered_frame_costs_the_memory_it_holds() {
+    let mut data = Vec::with_capacity(1 << 20);
+    data.extend_from_slice(&[0; 10]);
+    let frame = PesFrame {
+        discard_padding_ns: 0,
+        track: 0,
+        pts: 0,
+        keyframe: true,
+        data,
+        duration_ns: None,
+        source: None,
+        coding: None,
+    };
+    assert!(buffered_cost(&frame) >= 1 << 20);
+}

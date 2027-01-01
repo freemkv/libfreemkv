@@ -227,3 +227,22 @@ fn a_picture_in_picture_config_is_waited_for_until_expiry() {
     assert!(g.ready(&t, |i| (i == 0).then(|| vec![1])));
     assert!(!g.ready(&t, |i| (i == 1).then(|| vec![1])));
 }
+
+// The byte backstop counts what the frames hold, used or not.
+#[test]
+fn the_gate_counts_the_memory_frames_hold() {
+    let mut g = HeaderGate::default();
+    for _ in 0..4 {
+        g.observe(&PesFrame {
+            discard_padding_ns: 0,
+            track: 0,
+            pts: 0,
+            keyframe: true,
+            data: Vec::with_capacity(CONFIG_WAIT_BYTES / 4),
+            duration_ns: None,
+            source: None,
+            coding: None,
+        });
+    }
+    assert!(g.expired);
+}

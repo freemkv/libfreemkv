@@ -256,3 +256,48 @@ fn a_long_title_still_demuxes() {
         assert!(lengths.iter().all(|&n| n <= 255), "{lengths:?}");
     }
 }
+
+// A Stop before the connect is a Stop, whether or not anything listens.
+#[test]
+fn a_stopped_network_open_ends_as_a_stop() {
+    use std::net::TcpListener;
+    let halt = crate::halt::Halt::new();
+    halt.cancel();
+    let progress = crate::io::FlushProgress::default();
+    let flush = OutputFlush {
+        progress: &progress,
+        halt: &halt,
+    };
+    let live = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    for addr in [live.local_addr().unwrap(), dead] {
+        let addr = addr.to_string();
+        let r = PesOutput::Network(&addr).open(&DiscTitle::empty(), None, Some(&flush));
+        let err = r.err().expect("stopped");
+        assert!(crate::error::is_halt(&err), "{err}");
+    }
+}
+
+// A title larger than any disk is written without a reservation.
+#[cfg(unix)]
+#[test]
+fn an_output_larger_than_the_disk_is_not_reserved() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.m2ts");
+    let title = DiscTitle {
+        size_bytes: u64::MAX,
+        ..DiscTitle::empty()
+    };
+    let (opened, events) =
+        crate::testlog::capture(|| PesOutput::M2ts(&path).open(&title, None, None).map(drop));
+    opened.expect("opens");
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.message().contains("size_hint=18446744073709551615")),
+        "{events:?}"
+    );
+}

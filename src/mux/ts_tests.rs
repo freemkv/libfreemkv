@@ -2450,6 +2450,23 @@ fn a_pes_short_of_its_length_before_a_gap_is_dropped() {
     assert!(out[0].discontinuity);
 }
 
+// A VC-1 picture travels on the extended stream_id with its length stated.
+#[test]
+fn a_vc1_picture_short_of_its_length_before_a_gap_is_dropped() {
+    let pid = 0x1011;
+    let mut demux = TsDemuxer::new(&[pid]);
+    let mut start = vec![
+        0x00, 0x00, 0x01, 0xFD, 0x03, 0xE8, 0x80, 0x01, 0x03, 0x0F, 0x81, 0x55,
+    ];
+    start.extend_from_slice(b"AAAA");
+    let mut out = demux.feed(&ts_payload_packet(pid, true, 0, &start));
+    out.extend(demux.feed(&ts_payload_packet(pid, true, 5, &pes_start(b"CCCC"))));
+    out.extend(demux.flush());
+    assert_eq!(out.len(), 1, "the truncated picture is not emitted");
+    assert_eq!(&out[0].data[..4], b"CCCC");
+    assert!(out[0].discontinuity);
+}
+
 #[test]
 fn an_mvc_dependent_view_is_scanned_as_one() {
     let mut data = pat_packet(0x0100);
