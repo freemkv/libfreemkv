@@ -371,7 +371,7 @@ impl std::fmt::Debug for InputOptions {
 /// Open a PES input stream (produces PES frames) for the run `ctx`: [`open_source`] then the
 /// PES stream of `opts.title_index`. Every input scheme opens here, `disc://` included (the
 /// drive is brought up and scanned with default [`crate::disc::ScanOptions`]). Its halt
-/// reaches the scan, crack, reads and demux and the network receive (`stdio://`, `mkv://`,
+/// reaches the scan, crack, reads and demux and the network and stdin receives (`mkv://`,
 /// `mp4://` read inline); image and PS reads report `BytesRead`; stats count loss.
 ///
 /// [`open_source`]: super::source::open_source
@@ -448,10 +448,8 @@ fn open_container(
         }
         StreamUrl::Stdio => {
             let mut stdio = StdioStream::input_staged(opts.raw, ctx.halt.clone())?;
-            // A selection is resolved against the title at open: read the header first.
-            if !opts.selection.is_all() {
-                stdio.prime()?;
-            }
+            // The title is read by its consumer before the first frame.
+            stdio.prime()?;
             Ok(Box::new(stdio))
         }
         // `mp4://` as a source: demux a progressive MP4 back into PES frames, so

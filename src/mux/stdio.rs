@@ -5,8 +5,83 @@
 
 use super::meta;
 use crate::disc::DiscTitle;
-use crate::halt::Halt;
+use crate::halt::{Halt, Recv};
 use std::io::{self, Read, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+// Bytes the stdin thread reads at a time.
+const STDIN_CHUNK: usize = 256 * 1024;
+
+// stdin read on its own thread, so a Stop ends a read that would block for good. Polling the
+// descriptor would not do: std's `Stdin` buffers, and Windows cannot poll a pipe.
+struct HaltStdin {
+    rx: crossbeam_channel::Receiver<io::Result<Vec<u8>>>,
+    halt: Halt,
+    // Set once a read returned because of the Stop.
+    stopped: Arc<AtomicBool>,
+    cur: Vec<u8>,
+    at: usize,
+}
+
+impl HaltStdin {
+    // The thread is never joined: after a Stop it stays blocked until bytes, EOF or exit.
+    fn spawn(mut input: impl Read + Send + 'static, halt: Halt) -> io::Result<Self> {
+        let (tx, rx) = crossbeam_channel::bounded(2);
+        std::thread::Builder::new()
+            .name("freemkv-stdin".into())
+            .spawn(move || {
+                let mut buf = vec![0u8; STDIN_CHUNK];
+                loop {
+                    let chunk = match input.read(&mut buf) {
+                        Ok(0) => return,
+                        Ok(n) => Ok(buf[..n].to_vec()),
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => Err(e),
+                    };
+                    let failed = chunk.is_err();
+                    if tx.send(chunk).is_err() || failed {
+                        return;
+                    }
+                }
+            })?;
+        Ok(Self {
+            rx,
+            halt,
+            stopped: Arc::default(),
+            cur: Vec::new(),
+            at: 0,
+        })
+    }
+}
+
+impl Read for HaltStdin {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.at == self.cur.len() {
+            match self.halt.recv_timeout(&self.rx, Duration::MAX) {
+                Ok(Recv::Item(Ok(chunk))) => {
+                    self.cur = chunk;
+                    self.at = 0;
+                }
+                Ok(Recv::Item(Err(e))) => return Err(e),
+                Ok(Recv::Disconnected | Recv::TimedOut) => return Ok(0),
+                // Not `Interrupted`, which `read_exact` retries for ever: `halted_or` remaps.
+                Err(_) => {
+                    self.stopped.store(true, Ordering::Relaxed);
+                    return Err(io::ErrorKind::ConnectionAborted.into());
+                }
+            }
+        }
+        let n = out.len().min(self.cur.len() - self.at);
+        out[..n].copy_from_slice(&self.cur[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
 
 #[cfg(test)]
 thread_local! {
@@ -37,6 +112,8 @@ pub struct StdioStream {
     padded: bool,
     /// The write side's output was ended, complete or cut short.
     ended: bool,
+    /// Read side of a run: set when a Stop ended a read.
+    stopped: Option<Arc<AtomicBool>>,
 }
 
 impl StdioStream {
@@ -61,11 +138,21 @@ impl StdioStream {
     pub(crate) fn over(
         input: impl Read + Send + Sync + 'static,
         raw: bool,
-        _halt: Halt,
+        halt: Halt,
     ) -> io::Result<Self> {
-        Ok(Self::from_reader(Box::new(
-            crate::sector::stage::Stage::lazy(input, raw),
-        )))
+        let input = HaltStdin::spawn(input, halt)?;
+        let stopped = input.stopped.clone();
+        let mut stream = Self::from_reader(Box::new(crate::sector::stage::Stage::lazy(input, raw)));
+        stream.stopped = Some(stopped);
+        Ok(stream)
+    }
+
+    // The error of a read a Stop ended is `Halted`.
+    fn halted_or(&self, e: io::Error) -> io::Error {
+        match &self.stopped {
+            Some(s) if s.load(Ordering::Relaxed) => crate::error::Error::Halted.into(),
+            _ => e,
+        }
     }
 
     fn from_reader(reader: Box<dyn Read + Send + Sync>) -> Self {
@@ -79,6 +166,7 @@ impl StdioStream {
             timings: Vec::new(),
             padded: false,
             ended: false,
+            stopped: None,
         }
     }
 
@@ -98,6 +186,7 @@ impl StdioStream {
             timings: Vec::new(),
             padded: false,
             ended: false,
+            stopped: None,
         }
     }
 
@@ -117,6 +206,11 @@ impl StdioStream {
 
     /// Read the FMKV metadata header from stdin on first read.
     fn ensure_header_read(&mut self) -> io::Result<()> {
+        let read = self.read_header_once();
+        read.map_err(|e| self.halted_or(e))
+    }
+
+    fn read_header_once(&mut self) -> io::Result<()> {
         if self.header_read {
             return Ok(());
         }
@@ -145,8 +239,7 @@ impl StdioStream {
         &self.disc_title
     }
 
-    // Read the FMKV header now, so `info()` is the stream's title before the first frame
-    // (a stream selection is resolved against it at open).
+    // Read the FMKV header now, so `info()` is the stream's title before the first frame.
     pub(crate) fn prime(&mut self) -> io::Result<()> {
         self.ensure_header_read()
     }
@@ -155,10 +248,11 @@ impl StdioStream {
 impl crate::pes::PesSource for StdioStream {
     fn read(&mut self) -> io::Result<Option<crate::pes::PesFrame>> {
         self.ensure_header_read()?;
-        match &mut self.reader {
+        let frame = match &mut self.reader {
             Some(r) => crate::pes::PesFrame::deserialize_ext(r, self.padded),
             None => Err(crate::error::Error::StreamWriteOnly.into()),
-        }
+        };
+        frame.map_err(|e| self.halted_or(e))
     }
 
     fn info(&self) -> &DiscTitle {
