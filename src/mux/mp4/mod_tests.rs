@@ -1878,3 +1878,20 @@ fn estimate_reserve_holds_the_tables_of_a_long_aac_title() {
     t.duration_secs = 10_800.0;
     assert_eq!(estimate_reserve(&t, &[0, 1, 2]), 33_554_432);
 }
+
+#[test]
+fn audio_tracks_are_alternates_of_one_another() {
+    let group = |audio| {
+        let b = build_tkhd(1, 0, 0, 0, audio);
+        u16::from_be_bytes([b[54], b[55]])
+    };
+    assert_eq!((group(false), group(true)), (0, 1));
+}
+
+#[test]
+fn whole_macroblock_lines_are_not_picture_lines() {
+    let hd = muxed_geometry(Resolution::R1080p, Some((16, 9)), avcc_of(120, 68));
+    assert_eq!(hd, ((1920, 1080), (1920, 1080), None));
+    let uhd = muxed_geometry(Resolution::R2160p, Some((16, 9)), avcc_of(240, 136));
+    assert_eq!(uhd, ((3840, 2160), (3840, 2160), None));
+}

@@ -3693,3 +3693,61 @@ fn a_run_counts_once_for_each_of_its_samples() {
         FrameRate::F23_976
     );
 }
+
+#[test]
+fn a_file_cut_in_its_samples_reads_up_to_the_cut() {
+    let stsd = stsd_with(b"ac-3", &audio_entry(2, 0, &[]));
+    let moov = |at: u32| {
+        let trak =
+            |at: u32| table_trak(b"soun", &stsd, &[10, 10], &[at], &[(1, 2, 1)], &[(2, 1536)]);
+        mp4_box(b"moov", &[trak(at), trak(at + 20)].concat())
+    };
+    let at = moov(0).len() as u32 + 8;
+    let mut file = moov(at);
+    file.extend(mp4_box(b"mdat", &[7; 40]));
+    file.truncate(at as usize + 35);
+    let mut rd = Mp4Reader::from_reader(std::io::Cursor::new(file), "cut".into()).unwrap();
+    assert_eq!((rd.errors(), rd.lost_bytes()), (1, 10));
+    let mut frames = 0;
+    while let Some(f) = rd.read().unwrap() {
+        assert_eq!(f.data, [7; 10]);
+        frames += 1;
+    }
+    assert_eq!(frames, 3);
+}
+
+#[test]
+fn an_unreadable_first_sample_is_reported() {
+    // Every read that starts at offset 8, the first sample, fails.
+    struct BadSample(std::io::Cursor<Vec<u8>>);
+    impl Read for BadSample {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if self.0.position() == 8 {
+                return Err(io::ErrorKind::Other.into());
+            }
+            self.0.read(out)
+        }
+    }
+    impl Seek for BadSample {
+        fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+            self.0.seek(from)
+        }
+    }
+    let trak = table_trak(
+        b"soun",
+        &stsd_with(b"dtsh", &audio_entry(6, 0, &[])),
+        &[96],
+        &[8],
+        &[(1, 1, 1)],
+        &[(1, 512)],
+    );
+    let mut file = mp4_box(b"mdat", &[0; 96]);
+    file.extend(mp4_box(b"moov", &trak));
+    let file = BadSample(std::io::Cursor::new(file));
+    let rd = Mp4Reader::from_reader(file, "bad".into()).unwrap();
+    match &rd.info().streams[0] {
+        DiscStream::Audio(a) => assert_eq!(a.codec, Codec::Dts),
+        other => panic!("expected audio, got {other:?}"),
+    }
+    assert_eq!(rd.errors(), 1);
+}

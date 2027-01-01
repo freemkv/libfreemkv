@@ -645,3 +645,98 @@ fn a_real_jump_seen_first_on_audio_is_still_rebased() {
     m.finish().unwrap();
     assert_eq!(m.counters().rebased_gaps, 1);
 }
+
+#[test]
+fn two_far_audio_timestamps_do_not_move_the_clock() {
+    for (first, second) in [(36_000, 10_800), (10_800, 36_000)] {
+        let mut m = two_stream_mux();
+        for k in 0..200u64 {
+            let pts = TEN_MIN + k * 3_600;
+            let jump = match k {
+                50 => first,
+                51 => second,
+                _ => 0,
+            };
+            m.push(0, au(pts, 100, 0));
+            m.push(1, au(pts + jump * 90_000, 100, 0));
+            m.pump(false).unwrap();
+        }
+        m.finish().unwrap();
+        let c = m.counters();
+        assert_eq!(
+            (c.rebased_gaps, c.interleave_cap, c.pts_gaps),
+            (0, 0, 0),
+            "{first} then {second}"
+        );
+    }
+}
+
+#[test]
+fn a_far_first_audio_timestamp_does_not_move_the_clock() {
+    let mut m = two_stream_mux();
+    for k in 0..200u64 {
+        let pts = 135_000 + k * 3_600;
+        let jump = if k == 0 { 3_600 * 90_000 } else { 0 };
+        m.push(1, au(pts + jump, 100, 0));
+        m.push(0, au(pts, 100, 0));
+        m.pump(false).unwrap();
+    }
+    m.finish().unwrap();
+    let c = m.counters();
+    assert_eq!((c.rebased_gaps, c.interleave_cap), (0, 0));
+}
+
+// Video and one subtitle track.
+fn subtitle_mux() -> Mux<Vec<u8>> {
+    let video = StreamSpec {
+        stream_id: 0xE0,
+        payload: Payload::Plain,
+        buffer: 0,
+        sparse: false,
+    };
+    let subtitle = StreamSpec {
+        stream_id: pack::PRIVATE_STREAM_1,
+        payload: Payload::SubId { sub_id: 0x20 },
+        buffer: 1,
+        sparse: true,
+    };
+    let bufs = vec![
+        BufferSpec {
+            stream_id: 0xE0,
+            scale_1024: true,
+            size: 232,
+        },
+        BufferSpec {
+            stream_id: pack::PRIVATE_STREAM_1,
+            scale_1024: true,
+            size: 8_191,
+        },
+    ];
+    Mux::new(Vec::new(), vec![video, subtitle], bufs, Vec::new(), 25_200)
+}
+
+#[test]
+fn a_damaged_subtitle_time_does_not_hold_up_the_next_one() {
+    for (damage, next) in [(93u64, 150u64), (3_600, 140)] {
+        let mut m = subtitle_mux();
+        m.push(0, au(100 * 90_000, 100, 0));
+        m.push(1, au((100 + damage) * 90_000, 100, 0));
+        for sec in 101..next {
+            m.push(0, au(sec * 90_000, 100, 0));
+        }
+        m.push(1, au(next * 90_000, 100, 0));
+        let got: Vec<u64> = m.streams[1].queue.iter().map(|q| q.au.pts).collect();
+        assert_eq!(got, [next * 90_000], "damaged by {damage} s");
+    }
+}
+
+#[test]
+fn held_units_count_toward_the_byte_cap() {
+    let mut m = subtitle_mux();
+    m.push(0, au(9_000, 100, 0));
+    m.push(1, au(9_000 + 3_600 * 90_000, 1_000, 0));
+    assert!(m.queued_bytes >= 1_000, "{}", m.queued_bytes);
+    m.queued_bytes = INTERLEAVE_CAP_BYTES;
+    m.push(1, au(9_000 + 2 * 3_600 * 90_000, 100, 0));
+    assert!(m.streams[1].far.is_empty());
+}

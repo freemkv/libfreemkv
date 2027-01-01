@@ -2485,3 +2485,54 @@ fn a_stop_during_a_write_is_not_an_error() {
     sink.write(&frame).expect("a stop is not a failed write");
     assert_the_tail_is_kept(sink, dir.path());
 }
+
+// Demux one picture at each of `pts_ns` and return the XML and OGM chapter files.
+fn exported_chapters(title: &DiscTitle, pts_ns: &[i64]) -> (String, String) {
+    let dir = tempdir();
+    let opts = DemuxOptions {
+        base: "ChapTime".into(),
+        export_chapters: true,
+        chapters_fmt: ChaptersFmt::Both,
+        ..Default::default()
+    };
+    let mut sink = DemuxSink::create(&dir, title, &opts).unwrap();
+    for &pts in pts_ns {
+        let f = PesFrame {
+            pts,
+            ..plain_frame(vec![0, 0, 1, 0xB3])
+        };
+        PesSink::write(&mut sink, &f).unwrap();
+    }
+    PesSink::finish(&mut sink).unwrap();
+    let read = |ext: &str| std::fs::read_to_string(dir.join(format!("ChapTime chapters.{ext}")));
+    let files = (read("xml").unwrap(), read("txt").unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+    files
+}
+
+fn chapter(time_secs: f64, name: &str) -> crate::disc::Chapter {
+    crate::disc::Chapter {
+        time_secs,
+        name: name.into(),
+    }
+}
+
+#[test]
+fn chapters_count_from_the_first_written_picture() {
+    let mut title = title_with(vec![video_stream(Codec::Mpeg2)], vec![None]);
+    title.clips = vec![crate::disc::Clip {
+        marks_on_pes_clock: true,
+        feed_span: None,
+        clip_id: "00000".into(),
+        in_time: 100 * 45_000,
+        out_time: 200 * 45_000,
+        duration_secs: 100.0,
+        source_packets: 0,
+    }];
+    title.chapters = vec![chapter(0.0, "Opening"), chapter(10.0, "Second")];
+    let (xml, ogm) = exported_chapters(&title, &[100_800_000_000, 100_840_000_000]);
+    for file in [xml, ogm] {
+        assert!(file.contains("00:00:09.200"), "{file}");
+        assert!(file.contains("00:00:00.000"), "{file}");
+    }
+}
