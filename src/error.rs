@@ -329,8 +329,9 @@ pub const E_EMPTY_IMAGE: u16 = 9060;
 /// "artifact_lock", "verify"). "An expired `StallTimer` produces
 /// `Error::TimedOut { op }`" (stop-design-v5 §2.1).
 pub const E_TIMED_OUT: u16 = 9073;
-/// `mpg://` output but the title has no video track a program stream can carry
-/// (MPEG-1/2, H.264, HEVC or VC-1). The `mpg://` twin of [`E_MP4_NO_VIDEO_TRACK`].
+/// `mpg://` output but the title has no video track the sink can write: MPEG-1 or MPEG-2 only;
+/// H.264, HEVC and VC-1 are not supported there yet. The `mpg://` twin of
+/// [`E_MP4_NO_VIDEO_TRACK`].
 pub const E_MPG_NO_VIDEO_TRACK: u16 = 9074;
 /// `mpg://` reached end of input with access units no pack could take.
 pub const E_MPG_UNPACKETIZED: u16 = 9075;
@@ -853,12 +854,9 @@ pub enum Error {
     /// disc-reported bytes and synthetic [`crate::sector::SectorSource`]
     /// fixtures.
     DiscCapacityOverflow,
-    /// An extent fed to the prefetch producer has a `sector_count`
-    /// whose trailing 1-2 sectors cannot form a complete AACS aligned
-    /// unit (3 sectors / 6144 bytes). Emitting that tail as a
-    /// standalone batch would hand the decrypt step a sub-unit chunk
-    /// it silently leaves encrypted. The producer surfaces this rather
-    /// than emit still-encrypted bytes.
+    /// A read returned a byte count that is no whole number of 2048-byte sectors. The fault is
+    /// the reader's, not the extent list's: an extent's tail of 1-2 sectors is read as it is, and
+    /// the decrypt stage judges it.
     ExtentNotUnitAligned,
     /// A [`crate::sector::SectorSource`] that feeds its reads from a
     /// producer thread has terminated for good — the thread exited after
@@ -970,8 +968,8 @@ pub enum Error {
     TimedOut {
         op: &'static str,
     },
-    /// `mpg://` target title has no video track a program stream can carry. See
-    /// [`E_MPG_NO_VIDEO_TRACK`].
+    /// `mpg://` target title has no MPEG-1 or MPEG-2 video track, the only ones that sink
+    /// writes. See [`E_MPG_NO_VIDEO_TRACK`].
     MpgNoVideoTrack,
     /// `mpg://` end of input left access units unwritten. See [`E_MPG_UNPACKETIZED`].
     MpgUnpacketized,
@@ -1519,8 +1517,7 @@ impl From<Error> for std::io::Error {
             // not. TimedOut keeps the std kind a caller might already branch on
             // while the E-code carries the distinction.
             E_SYNC_TIMEOUT | E_SYNC_WORKER_LOST => std::io::ErrorKind::TimedOut,
-            // 9030 ExtentNotUnitAligned: a malformed/non-AACS-aligned
-            // extent was handed to the prefetch producer.
+            // 9030 ExtentNotUnitAligned: a read came back with part of a sector.
             E_EXTENT_NOT_UNIT_ALIGNED => std::io::ErrorKind::InvalidInput,
             // 9047 DiscCapacityMalformed: READ CAPACITY returned fewer than 4 bytes.
             E_DISC_CAPACITY_MALFORMED => std::io::ErrorKind::InvalidData,
