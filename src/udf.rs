@@ -1276,12 +1276,15 @@ fn mount(reader: &mut dyn SectorSource, scan: bool, capacity: u32) -> Result<Udf
         // The partition the Logical Volume Descriptor's map names (ECMA-167 3/10.7.2), else the
         // last one.
         let named = parts.iter().find(|p| Some(p.0) == lvd_partition);
-        if let Some(&(_, _, start)) = named.or(parts.last()) {
+        // Without a Logical Volume Descriptor the first partition found is a last resort.
+        if let Some(&(_, _, start)) = named.or(parts.last())
+            && (partition_start == 0 || lvd_sector.is_some())
+        {
             partition_start = start;
         }
-        // A fault before the LVD leaves the next candidate to try; the fault is only
+        // A sequence that lost a descriptor leaves the next candidate to try; a fault is only
         // surfaced below where the disc would otherwise read as not UDF.
-        if partition_start != 0 && (lvd_sector.is_some() || sweep_err.is_none()) {
+        if partition_start != 0 && lvd_sector.is_some() {
             let candidate = Some((vds_start, vds_sectors));
             if candidate == reserve && candidate != recorded {
                 tracing::warn!(target: "freemkv::udf", lba = vds_start, "main volume descriptor sequence unusable; using the reserve");
