@@ -135,15 +135,18 @@ fn parse_with_budget(
                 let mut arrays: Vec<Vec<usize>> = Vec::new();
                 let mut titles: Vec<TitleTables> = Vec::new();
                 let mut drift = 0usize;
+                let mut cut = false;
                 for (name, _) in &binding_classes {
                     // Cross-class union is bounded by the same cap as each walk.
                     let room = MAX_CONSTRUCTIONS.saturating_sub(streams.len());
                     if room == 0 {
+                        cut = true;
                         break;
                     }
                     let mut decoded =
                         decode_binding_in(&mut classes, name, &master_table, &mut budget);
                     drift = drift.saturating_add(decoded.drift);
+                    cut |= decoded.cut || decoded.constructions.len() > room;
                     // Each walk numbers its own constructions and arrays: move both past the union.
                     let (built, made) = (streams.len(), arrays.len());
                     arrays.extend(decoded.arrays.into_iter().map(|a| {
@@ -153,6 +156,7 @@ fn parse_with_budget(
                     }));
                     for mut title in decoded.titles {
                         if titles.len() >= MAX_TITLES {
+                            cut = true;
                             break;
                         }
                         for id in &mut title.arrays {
@@ -190,6 +194,7 @@ fn parse_with_budget(
                     running,
                     drift,
                     lost: sweep.unusable(),
+                    cut,
                 })
             },
         )?;
@@ -237,6 +242,8 @@ struct Found {
     running: Interpreted,
     drift: usize,
     lost: usize,
+    /// Whether a cap dropped some of the list.
+    cut: bool,
 }
 
 // Binds the title lists to their playlists and rates the result.
@@ -284,11 +291,12 @@ fn rate(
         );
         return Some(ParseResult::low(labels));
     }
-    if found.lost > 0 {
+    if found.lost > 0 || found.cut {
         tracing::warn!(
             jar = ?found.jar,
             lost = found.lost,
-            "deluxe: unreadable classes, labels may be incomplete"
+            cut = found.cut,
+            "deluxe: unreadable classes or more bindings than are kept; labels may be incomplete"
         );
         return Some(ParseResult::medium(labels));
     }
@@ -1118,6 +1126,8 @@ pub(crate) struct Decoded {
     pub titles: Vec<TitleTables>,
     /// Events where the symbolic stack lost sync with the real one.
     pub drift: usize,
+    /// Whether a cap dropped a stream or a title.
+    pub cut: bool,
 }
 
 /// Phase D entry point: fetch the named binding class from `archive` and run the
@@ -1168,6 +1178,7 @@ pub(crate) fn decode_binding_class(class: &ClassFile, master: &MasterEnumTable) 
             .collect(),
         titles: ctx.titles,
         drift: ctx.drift,
+        cut: ctx.cut,
     }
 }
 
@@ -1188,6 +1199,8 @@ struct BindingDecoder<'a> {
     titles: Vec<TitleTables>,
     /// Count of events where the symbolic stack lost sync (see [`Decoded::drift`]).
     drift: usize,
+    /// See [`Decoded::cut`].
+    cut: bool,
 }
 
 impl<'a> BindingDecoder<'a> {
@@ -1202,6 +1215,7 @@ impl<'a> BindingDecoder<'a> {
             statics: HashMap::new(),
             titles: Vec::new(),
             drift: 0,
+            cut: false,
         }
     }
 
@@ -1234,23 +1248,25 @@ impl<'a> BindingDecoder<'a> {
     // A `<init>` of `class` whose operands were lost: record an argless construction so the
     // binding still takes its STN slot (numbering stays aligned); it resolves no label.
     fn placeholder(&mut self, class: &str, is_container: bool) {
-        if !is_container && self.constructions.len() < MAX_CONSTRUCTIONS {
-            self.constructions.push(Construction {
-                binding_type: if class.len() <= MAX_NAME_BYTES {
-                    class.to_string()
-                } else {
-                    String::new()
-                },
-                args: Vec::new(),
-            });
+        if is_container {
+            return;
         }
+        if self.constructions.len() >= MAX_CONSTRUCTIONS {
+            self.cut = true;
+            return;
+        }
+        self.constructions.push(Construction {
+            binding_type: if class.len() <= MAX_NAME_BYTES {
+                class.to_string()
+            } else {
+                String::new()
+            },
+            args: Vec::new(),
+        });
     }
 
     // A title wrapper was built: keep the playlist it names (its first int) and its arrays.
     fn title(&mut self, args: &[StackVal]) {
-        if self.titles.len() >= MAX_TITLES {
-            return;
-        }
         let playlist = args
             .iter()
             .find_map(|a| match a {
@@ -1259,18 +1275,25 @@ impl<'a> BindingDecoder<'a> {
             })
             .and_then(|n| u32::try_from(n).ok())
             .filter(|&n| n <= 99_999);
-        let arrays: Vec<usize> = args
+        let mut arrays: Vec<usize> = args
             .iter()
             .filter_map(|a| match a {
                 StackVal::Array(array) => Some(*array),
                 _ => None,
             })
-            .take(MAX_TITLE_ARRAYS)
             .collect();
+        if arrays.len() > MAX_TITLE_ARRAYS {
+            self.cut = true;
+            arrays.truncate(MAX_TITLE_ARRAYS);
+        }
         if let Some(playlist) = playlist
             && !arrays.is_empty()
         {
-            self.titles.push(TitleTables { playlist, arrays });
+            if self.titles.len() < MAX_TITLES {
+                self.titles.push(TitleTables { playlist, arrays });
+            } else {
+                self.cut = true;
+            }
         }
     }
 
@@ -1571,6 +1594,8 @@ impl<'a> BindingDecoder<'a> {
                             {
                                 *top = StackVal::Built(index);
                             }
+                        } else {
+                            self.cut = true;
                         }
                     }
                     // `<clinit>` has no `this`: an `<init>` receiver that is not the
@@ -2101,6 +2126,8 @@ fn title_labels(
                             let mut label = label.clone();
                             label.stream_id = Some(stream.clone());
                             e.insert(Some(label));
+                        } else {
+                            exact = false;
                         }
                     }
                     Entry::Occupied(mut e) => {
