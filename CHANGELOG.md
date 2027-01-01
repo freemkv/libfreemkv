@@ -542,6 +542,22 @@
 - A failed flush no longer triggers a truncate on the failing drive.
 - Linux: flush progress is read from the topmost of stacked NFS mounts.
 - Windows: `nul` is recognised as the null device in any case.
+- A Stop during the first reads of a disc image takes effect at once.
+- DVD: the drive's CSS unlock is reported only when the drive granted it.
+- DVD: a damaged subtitle command no longer marks a subtitle track as forced.
+- DVD: an image with no usable CSS key is searched once, not again for every title, so its scan is much faster.
+- DVD and HD DVD: a scan no longer reads every extra file on the disc.
+- DVD folders: when a VOB part is cut short, the parts after it are still read at the right place.
+- Blu-ray: a correct "forced" subtitle label is no longer removed when a clip appears in several playlists, and a wrong one is removed more reliably.
+- Blu-ray: an empty 3D file no longer hides the normal video file of the same clip.
+- Blu-ray: a crafted disc with thousands of huge playlists can no longer keep a scan busy for hours.
+- Progress: the largest gap and the damage list follow the movie, not damage in menus and extras.
+- Images on a failing disk: a read error at the volume's first anchor no longer stops the scan when a backup anchor is readable.
+- Small disc files are read even when a sector behind their end is damaged.
+- Live scans read a Blu-ray's file tables once, not twice, and no longer load the start of a disc whose tables lie elsewhere.
+- A blank AACS key block no longer costs up to 124 MiB of extra reads and 64 MiB of memory.
+- Folders: an image opened as `.` is named after its folder, a file that cannot be opened is warned about once, and the entry limit holds over all folder levels.
+- Library: a codec's display name, such as `AC-3`, parses back to the codec.
 
 ## [1.8.15] — 2026-12-30
 
