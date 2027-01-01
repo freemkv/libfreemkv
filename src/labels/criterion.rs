@@ -231,9 +231,7 @@ fn parse_stream_infos(text: &str) -> Vec<StreamInfo> {
         ("AudioStreamInfos", StreamLabelType::Audio),
         ("SubtitleStreamInfos", StreamLabelType::Subtitle),
     ] {
-        let mut from = 0;
-        let mut kept = 0usize;
-        while let Some((start, end)) = xml::find_element(text, tag_name, from) {
+        for (kept, block) in xml::elements(text, tag_name).enumerate() {
             if kept >= MAX_INFOS_PER_TYPE {
                 tracing::warn!(
                     tag = tag_name,
@@ -241,8 +239,6 @@ fn parse_stream_infos(text: &str) -> Vec<StreamInfo> {
                 );
                 break;
             }
-            kept += 1;
-            let block = &text[start..end];
             let id = xml::text(block, "ID").unwrap_or_default();
             let lang_id = xml::text(block, "LangInfoID").unwrap_or_default();
             let content = xml::text(block, "Content").unwrap_or_default();
@@ -275,7 +271,6 @@ fn parse_stream_infos(text: &str) -> Vec<StreamInfo> {
                 purpose,
                 qualifier,
             });
-            from = end;
         }
     }
     infos
@@ -286,9 +281,7 @@ fn parse_playback_config(text: &str, map: &mut NumberMap) {
         .into_iter()
         .zip(map.iter_mut())
     {
-        let mut from = 0;
-        while let Some((start, end)) = xml::find_element(text, tag_name, from) {
-            let block = &text[start..end];
+        for block in xml::elements(text, tag_name) {
             if let (Some(stream_id_str), Some(info_id)) = (
                 xml::text(block, "StreamID"),
                 xml::text(block, "StreamInfo_ID"),
@@ -302,7 +295,6 @@ fn parse_playback_config(text: &str, map: &mut NumberMap) {
                     map.insert(info_id, stream_num);
                 }
             }
-            from = end;
         }
     }
 }

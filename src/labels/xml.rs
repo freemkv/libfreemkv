@@ -18,77 +18,46 @@
 /// if the attribute isn't present. Empty string for `name=""` is
 /// represented as `Some("")`.
 pub fn attr(element: &str, name: &str) -> Option<String> {
-    let bytes = element.as_bytes();
-    let name_bytes = name.as_bytes();
+    let (bytes, name) = (element.as_bytes(), name.as_bytes());
     let mut i = 0;
-    while i + name_bytes.len() < bytes.len() {
-        // Skip over a quoted attribute value entirely so a name token
-        // embedded inside another attribute's value (e.g.
-        // `y="name='inner'"`) is never matched as a real attribute.
-        if bytes[i] == b'"' || bytes[i] == b'\'' {
-            let q = bytes[i];
-            i += 1;
-            while i < bytes.len() && bytes[i] != q {
-                i += 1;
+    while i + name.len() < bytes.len() {
+        match bytes[i] {
+            // A quoted value is opaque: a name inside it (`y="name='inner'"`) is no attribute.
+            b'"' | b'\'' => {
+                i = past_quoted(bytes, i);
+                continue;
             }
-            // Step past the closing quote (or to EOF).
+            // The opening tag ends here: what follows belongs to a child or to the text.
+            b'>' => return None,
+            _ => {}
+        }
+        // The whole name only: `lang` is neither in `lang_id` nor in `q-lang`.
+        let end = i + name.len();
+        if (i > 0 && is_name_char(bytes[i - 1]))
+            || !bytes[i..end].eq_ignore_ascii_case(name)
+            || is_name_char(bytes[end])
+        {
             i += 1;
             continue;
         }
-        // The opening tag ends here: what follows belongs to a child or to the text.
-        if bytes[i] == b'>' {
-            return None;
-        }
-        // Find the next position where `name=` could start. We need
-        // a word boundary before the name (whitespace or `<` or `:`).
-        if i > 0 && is_name_char(bytes[i - 1]) {
-            i += 1;
+        let equals = skip_ws(bytes, end);
+        if bytes.get(equals) != Some(&b'=') {
+            i = equals;
             continue;
         }
-        if !bytes[i..i + name_bytes.len()].eq_ignore_ascii_case(name_bytes) {
-            i += 1;
-            continue;
-        }
-        let after_name = i + name_bytes.len();
-        // The character immediately after the name must not be a
-        // name-continuation (otherwise we matched a prefix like
-        // `lang_id` when looking for `lang`).
-        if after_name < bytes.len() && is_name_char(bytes[after_name]) {
-            i = after_name;
-            continue;
-        }
-        // Walk past whitespace, then `=`, then more whitespace, then
-        // the opening quote.
-        let mut j = after_name;
-        while j < bytes.len() && is_ws(bytes[j]) {
-            j += 1;
-        }
-        if j >= bytes.len() || bytes[j] != b'=' {
-            i = j.max(i + 1);
-            continue;
-        }
-        j += 1; // past '='
-        while j < bytes.len() && is_ws(bytes[j]) {
-            j += 1;
-        }
-        if j >= bytes.len() {
-            return None;
-        }
-        let quote = bytes[j];
+        let open = skip_ws(bytes, equals + 1);
+        let quote = *bytes.get(open)?;
         if quote != b'"' && quote != b'\'' {
             // Unquoted attribute values aren't part of well-formed
             // XML (HTML5 allows them, XML doesn't). Skip.
-            i = j;
+            i = open;
             continue;
         }
-        let value_start = j + 1;
-        let close = bytes[value_start..].iter().position(|&b| b == quote)?;
-        let value = &element[value_start..value_start + close];
-        return Some(value.to_string());
+        let value = &element[open + 1..];
+        return Some(value[..value.find(char::from(quote))?].to_string());
     }
     None
 }
-
 /// Extract the trimmed text content of the first occurrence of
 /// `<tag>...</tag>` in `xml`. Returns `None` if the tag isn't found
 /// or its opening tag is malformed.
@@ -108,42 +77,37 @@ pub fn text(xml: &str, tag: &str) -> Option<String> {
     Some(xml[body_start..close_start].trim().to_string())
 }
 
+/// Every `<tag>` element of `xml` in order, each whole (see [`find_element`]).
+pub fn elements<'a>(xml: &'a str, tag: &'a str) -> impl Iterator<Item = &'a str> {
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let (start, end) = find_element(xml, tag, from)?;
+        from = end;
+        Some(&xml[start..end])
+    })
+}
+
 /// Locate the next `<tag>` opening AND its closing `</tag>` in `xml`,
 /// starting at byte offset `from`. Returns `(element_start, element_end)`
 /// — `element_start` is the `<` of the opening tag, `element_end` is one
-/// past the `>` of the closing tag. Useful for iterating over repeated
-/// elements like `<playlist>` blocks in `paramount`.
+/// past the `>` of the closing tag.
 ///
 /// For self-closing elements, `element_end` points just past `/>` — there
 /// is no separate body range.
 pub fn find_element(xml: &str, tag: &str, from: usize) -> Option<(usize, usize)> {
     let bytes = xml.as_bytes();
-    let mut i = from;
-    while i < bytes.len() {
-        if bytes[i] != b'<' {
-            i += 1;
-            continue;
-        }
-        // Try matching tag name at i+1 (after `<`).
-        let after_lt = i + 1;
-        if !matches_tag_name_at(bytes, after_lt, tag) {
-            i += 1;
-            continue;
-        }
-        // Found an open tag at offset i.
-        let (j, self_closing) = open_tag_end(bytes, after_lt)?;
-        if self_closing {
-            return Some((i, j));
-        }
-        // Find matching close. Doesn't handle nested same-name; OK
-        // for our authoring-tool subset.
-        let close_start = find_close_tag(xml, tag, j)?;
-        let close_end = find_byte(bytes, b'>', close_start)? + 1;
-        return Some((i, close_end));
+    let start = (from..bytes.len())
+        .find(|&i| bytes[i] == b'<' && matches_tag_name_at(bytes, i + 1, tag))?;
+    let (body, self_closing) = open_tag_end(bytes, start + 1)?;
+    if self_closing {
+        return Some((start, body));
     }
-    None
+    // Find matching close. Doesn't handle nested same-name; OK
+    // for our authoring-tool subset.
+    let close = find_close_tag(xml, tag, body)?;
+    let len = bytes[close..].iter().position(|&b| b == b'>')? + 1;
+    Some((start, close + len))
 }
-
 // ── Internal helpers ───────────────────────────────────────────────────────
 
 // True if `bytes[start..]` opens a tag named `tag` (optional `ns:` prefix,
@@ -151,87 +115,58 @@ pub fn find_element(xml: &str, tag: &str, from: usize) -> Option<(usize, usize)>
 fn matches_tag_name_at(bytes: &[u8], start: usize, tag: &str) -> bool {
     // Compare case-insensitively without allocating a lowercased copy
     // of `tag` on every call (hot path: once per `<`/`</`).
-    let tag_bytes = tag.as_bytes();
+    let (rest, tag) = (&bytes[start..], tag.as_bytes());
     // Skip optional `prefix:` (one or more name chars + `:`).
-    let mut name_start = start;
-    let mut scan = start;
-    while scan < bytes.len() && is_name_char(bytes[scan]) {
-        scan += 1;
-    }
-    if scan < bytes.len() && bytes[scan] == b':' {
-        name_start = scan + 1;
-    }
-    if name_start + tag_bytes.len() > bytes.len() {
-        return false;
-    }
-    if !bytes[name_start..name_start + tag_bytes.len()].eq_ignore_ascii_case(tag_bytes) {
-        return false;
-    }
-    // Boundary: char after the tag name must be `>`, `/`, whitespace.
-    let after = name_start + tag_bytes.len();
-    if after >= bytes.len() {
-        return false;
-    }
-    matches!(bytes[after], b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r')
+    let name = match rest.iter().position(|&b| !is_name_char(b)) {
+        Some(colon) if rest[colon] == b':' => &rest[colon + 1..],
+        _ => rest,
+    };
+    name.len() > tag.len()
+        && name[..tag.len()].eq_ignore_ascii_case(tag)
+        && matches!(name[tag.len()], b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r')
 }
-
 /// Find the offset of the next `</tag>` (or `</ns:tag>`) in `xml`
 /// starting at `from`. Case-insensitive; returns the offset of the
 /// `<`. None if not found.
 fn find_close_tag(xml: &str, tag: &str, from: usize) -> Option<usize> {
     let bytes = xml.as_bytes();
-    let mut i = from;
-    while i + 2 < bytes.len() {
-        if bytes[i] == b'<' && bytes[i + 1] == b'/' {
-            // Check tag name (with optional namespace).
-            if matches_tag_name_at(bytes, i + 2, tag) {
-                return Some(i);
-            }
-        }
-        i += 1;
-    }
-    None
+    (from..bytes.len())
+        .find(|&i| bytes[i..].starts_with(b"</") && matches_tag_name_at(bytes, i + 2, tag))
 }
 
 // The end of the open tag whose `<` is just before `from`: one past its `>`, and whether it
 // closes itself. Quoted attribute values are opaque. None when it never ends.
 fn open_tag_end(bytes: &[u8], from: usize) -> Option<(usize, bool)> {
-    let mut j = from;
-    while j < bytes.len() {
-        match bytes[j] {
-            b'>' => return Some((j + 1, false)),
-            b'/' if j + 1 < bytes.len() && bytes[j + 1] == b'>' => return Some((j + 2, true)),
-            b'"' | b'\'' => {
-                let q = bytes[j];
-                j += 1;
-                while j < bytes.len() && bytes[j] != q {
-                    j += 1;
-                }
-                if j < bytes.len() {
-                    j += 1;
-                }
-            }
-            _ => j += 1,
+    let mut i = from;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'>' => return Some((i + 1, false)),
+            b'/' if bytes.get(i + 1) == Some(&b'>') => return Some((i + 2, true)),
+            b'"' | b'\'' => i = past_quoted(bytes, i),
+            _ => i += 1,
         }
     }
     None
 }
 
-fn find_byte(bytes: &[u8], target: u8, from: usize) -> Option<usize> {
-    bytes[from..]
-        .iter()
-        .position(|&b| b == target)
-        .map(|p| p + from)
+// One past the quoted value whose opening quote is at `open`; the end of `bytes` when it is
+// never closed.
+fn past_quoted(bytes: &[u8], open: usize) -> usize {
+    let value = &bytes[open + 1..];
+    let close = value.iter().position(|&b| b == bytes[open]);
+    close.map_or(bytes.len(), |len| open + len + 2)
 }
 
+// The first byte at or after `from` that is not white space, else the end of `bytes`.
+fn skip_ws(bytes: &[u8], from: usize) -> usize {
+    let is_ws = |b: &u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r');
+    let text = bytes[from..].iter().position(|b| !is_ws(b));
+    text.map_or(bytes.len(), |len| from + len)
+}
 /// True if `c` can be part of an XML name token (rough). We accept
 /// alphanumerics, `_`, `-`, `.`.
 fn is_name_char(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_' || c == b'-' || c == b'.'
-}
-
-fn is_ws(c: u8) -> bool {
-    matches!(c, b' ' | b'\t' | b'\n' | b'\r')
 }
 
 #[cfg(test)]
