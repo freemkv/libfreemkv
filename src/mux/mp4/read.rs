@@ -571,8 +571,10 @@ fn header_err(e: io::Error) -> io::Error {
 fn read_moov<R: Read + Seek>(file: &mut R) -> io::Result<Vec<u8>> {
     let file_end = file.seek(SeekFrom::End(0))?;
     file.seek(SeekFrom::Start(0))?;
-    loop {
-        let pos = file.stream_position()?;
+    // Top-level boxes read while looking for `moov`; a real file has a handful.
+    const MAX_TOP_BOXES: usize = 1 << 16;
+    let mut pos = 0u64;
+    for _ in 0..MAX_TOP_BOXES {
         let mut hdr = [0u8; 8];
         file.read_exact(&mut hdr).map_err(header_err)?;
         let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
@@ -605,8 +607,10 @@ fn read_moov<R: Read + Seek>(file: &mut R) -> io::Result<Vec<u8>> {
             file.read_exact(&mut buf)?;
             return Ok(buf);
         }
-        file.seek(SeekFrom::Start(pos + box_size))?;
+        pos += box_size;
+        file.seek(SeekFrom::Start(pos))?;
     }
+    Err(crate::error::Error::Mp4Invalid.into())
 }
 
 /// The first child box of `payload` with the given type — returns its payload
