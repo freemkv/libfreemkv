@@ -149,13 +149,17 @@ loom = "0.7"
 name = "sgio_read"
 harness = false
 
-# Decrypt micro-bench and the end-to-end ISO read; both use the `test-util` fixtures.
+# Decrypt micro-bench, the end-to-end ISO read and a whole rip; they use the `test-util` fixtures.
 [[bench]]
 name = "decrypt"
 harness = false
 
 [[bench]]
 name = "iso_read_path"
+harness = false
+
+[[bench]]
+name = "rip"
 harness = false
 
 [[bench]]

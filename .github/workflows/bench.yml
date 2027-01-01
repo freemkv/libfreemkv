@@ -31,7 +31,7 @@ jobs:
       BASE: ${{ inputs.base || 'v1.8.15' }}
       ROUNDS: ${{ inputs.rounds || '3' }}
       # sgio_read needs a drive.
-      BENCHES: decrypt iso_read_path mux_ts_demux mux_mkv_write mux_audio_framers mux_video_parsers scan
+      BENCHES: decrypt iso_read_path rip mux_ts_demux mux_mkv_write mux_audio_framers mux_video_parsers scan
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -56,9 +56,10 @@ jobs:
           # Both sides run the same benches, or their numbers could not be compared.
           cp -R libfreemkv/benches/. base/benches/
           cp libfreemkv/src/mux/bench_internals.rs base/src/mux/
-          if ! grep -q '"mux_video_parsers"' base/Cargo.toml; then
-            printf '\n[[bench]]\nname = "mux_video_parsers"\nharness = false\n' >> base/Cargo.toml
-          fi
+          for b in $BENCHES; do
+            grep -q "^name = \"$b\"" base/Cargo.toml ||
+              printf '\n[[bench]]\nname = "%s"\nharness = false\n' "$b" >> base/Cargo.toml
+          done
       - name: Read the crate's MSRV
         id: msrv
         working-directory: libfreemkv
