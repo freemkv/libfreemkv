@@ -373,6 +373,20 @@
 - AC-3: a very large packet can no longer replace audio waiting to be written.
 - Damaged or crafted DTS, AC-3, AAC, MPEG audio and video streams made of very small packets no longer take excessive time to read.
 - Repeated oversized video parameter sets are warned about once per track.
+- A folder with a damaged extent list no longer stops an MKV rip from being staged.
+- Fetching a disc's key files from a drive now works when only a backup UDF anchor is readable, as a scan already did.
+- Key files are returned when the disc's MKB is missing or unreadable, with an empty MKB.
+- A damaged clip is no longer read again for every playlist during the forced-subtitle check.
+- Reading near a bad sector no longer repeats the failing command for every sector before it.
+- Reading a disc's structure files takes about a third of the commands it did.
+- Discs with more than one UDF partition use the one the volume names.
+- Directory entries past a directory's stated length are no longer listed, and a directory shorter than its stated length is reported as incomplete.
+- The decrypted-name rename accepts padding after a directory's list, and says so when neither the main nor the backup structures mount.
+- The layer count is read from the drive for a DVD-Video tree on a Blu-ray medium.
+- A DVD subtitle track is no longer called forced when part of its evidence was lost to an undecryptable sector.
+- HD DVD: a clip listed twice gives one title, and clips left out of a playlist title or past the clip limit are logged.
+- A folder that cannot be read as a disc names the failing path in the log.
+- Crafted discs with shared descriptor chains, or very many unreadable stream files, no longer cost unbounded reads, memory or log lines.
 
 ## [1.8.15] — 2026-12-30
 
