@@ -177,6 +177,11 @@ pub(crate) struct VobuNav {
     shift: i64,
     pub(crate) dropped_vobus: u64,
     pub(crate) joins: u64,
+    // Sector where the next navigation pack must be, whether one was missed since the last
+    // kept VOBU, and that VOBU's VOB.
+    due: Option<u64>,
+    lost: bool,
+    vob: Option<u16>,
 }
 
 // A jump smaller than this (1 ms) is rounding, not a new clock.
@@ -196,6 +201,7 @@ impl VobuNav {
         VobuNav {
             ends,
             keep: true,
+            due: Some(0),
             ..Default::default()
         }
     }
@@ -206,7 +212,12 @@ impl VobuNav {
         let Some(at) = ps.source.map(|s| s.byte) else {
             return true;
         };
-        while self.ends.get(self.extent).is_some_and(|&end| at >= end) {
+        while let Some(&end) = self.ends.get(self.extent)
+            && at >= end
+        {
+            let end = end / crate::consts::SECTOR_BYTES_U64;
+            self.lost |= self.due.is_some_and(|due| due != end);
+            self.due = Some(end);
             self.extent += 1;
             self.cell = None;
             self.keep = true;
@@ -214,7 +225,7 @@ impl VobuNav {
         if ps.is_nav() {
             match ps.data.first() {
                 Some(0x00) => self.pci = pci_times(&ps.data),
-                Some(0x01) => self.on_dsi(&ps.data),
+                Some(0x01) => self.on_dsi(&ps.data, at / crate::consts::SECTOR_BYTES_U64),
                 _ => {}
             }
             return self.keep;
@@ -227,10 +238,12 @@ impl VobuNav {
         self.keep
     }
 
-    fn on_dsi(&mut self, dsi: &[u8]) {
-        let Some(id) = dsi_cell(dsi) else {
+    fn on_dsi(&mut self, dsi: &[u8], sector: u64) {
+        let Some(Dsi { id, vobu_ea }) = parse_dsi(dsi) else {
             return;
         };
+        self.lost |= self.due.is_some_and(|due| due != sector);
+        self.due = (vobu_ea != 0).then(|| sector + u64::from(vobu_ea) + 1);
         let cell = *self.cell.get_or_insert(id);
         self.keep = id == cell;
         if !self.keep {
@@ -243,10 +256,16 @@ impl VobuNav {
         if let Some(prev) = self.end
             && (start + self.shift - prev).abs() > JOIN_SLACK_TICKS
         {
-            self.shift = prev - start;
-            self.joins += 1;
+            // Time missing with a lost pack, on the same VOB clock, is a gap to keep.
+            let gap = self.lost && self.vob == Some(id.0) && start + self.shift > prev;
+            if !gap {
+                self.shift = prev - start;
+                self.joins += 1;
+            }
         }
         self.end = Some(end + self.shift);
+        self.lost = false;
+        self.vob = Some(id.0);
     }
 }
 
@@ -259,14 +278,24 @@ fn pci_times(payload: &[u8]) -> Option<(i64, i64)> {
     (end > start).then_some((start, end))
 }
 
-// The (VOB id, cell id) a DSI packet's general information names.
-fn dsi_cell(payload: &[u8]) -> Option<(u16, u8)> {
+// What a DSI packet's general information says of its VOBU.
+struct Dsi {
+    /// (VOB id, cell id).
+    id: (u16, u8),
+    /// Last sector of the VOBU, relative to its pack; 0 when not given.
+    vobu_ea: u32,
+}
+
+fn parse_dsi(payload: &[u8]) -> Option<Dsi> {
     // Substream 0x01, then DSI_GI: SCR, LBN, VOBU end and three reference ends (4 bytes each),
     // VOB id (2), a reserved byte and the cell id.
     if payload.first() != Some(&0x01) || payload.len() < 29 {
         return None;
     }
-    Some((u16::from_be_bytes([payload[25], payload[26]]), payload[28]))
+    Some(Dsi {
+        id: (u16::from_be_bytes([payload[25], payload[26]]), payload[28]),
+        vobu_ea: u32::from_be_bytes(payload.get(9..13)?.try_into().ok()?),
+    })
 }
 
 /// Reports, once at end of stream, MPEG-2 audio extension packets (`0xD0|n`, index `n`) that
