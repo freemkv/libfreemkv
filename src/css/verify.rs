@@ -113,11 +113,6 @@ impl Marks {
     }
 }
 
-/// [`raw_verdict`] asked of each pack marked scrambled: see [`Marks::verdict`].
-pub(crate) fn raw_verdict_each(sectors: &[u8]) -> Verdict {
-    Marks::of(sectors).verdict()
-}
-
 /// Whether `key` may open the packs marked scrambled among `sectors`: no check speaks against it.
 /// Packs that already read as plain carry stray bits; no key opens those.
 pub(crate) fn fits(key: &[u8; 5], sectors: &[u8]) -> bool {
