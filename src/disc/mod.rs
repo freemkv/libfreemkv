@@ -33,6 +33,7 @@ pub use selection::{ContentSegment, EpisodeEvidence, TitleSelectionEvidence};
 #[cfg(test)]
 pub(crate) mod scan_order_tests;
 
+use crate::consts::{SECTOR_BYTES, SECTOR_BYTES_U64};
 use crate::drive::Drive;
 use crate::error::{Error, Result};
 use crate::sector::SectorSource;
@@ -1161,7 +1162,7 @@ pub(crate) fn correct_truehd_channels(reader: &mut dyn SectorSource, title: &mut
     if n == 0 {
         return;
     }
-    let mut buf = vec![0u8; n as usize * 2048];
+    let mut buf = vec![0u8; n as usize * SECTOR_BYTES];
     // Anchor the AACS unit-alignment gate to the title's start before probing;
     // otherwise DecryptingSectorSource's absolute `start_lba % 3` gate trips
     // DecryptFailed and TrueHD channels never get corrected. No-op for CSS/unencrypted.
@@ -1258,8 +1259,8 @@ pub fn bytes_bad_in_title(title: &DiscTitle, bad_ranges: &[(u64, u64)]) -> u64 {
     // metadata) as bad bytes, over-counting lost_ms for non-contiguous titles.
     let mut total: u64 = 0;
     for ext in &title.extents {
-        let es = (ext.start_lba as u64) * 2048;
-        let ee = ((ext.start_lba as u64) + (ext.sector_count as u64)) * 2048;
+        let es = (ext.start_lba as u64) * SECTOR_BYTES_U64;
+        let ee = ((ext.start_lba as u64) + (ext.sector_count as u64)) * SECTOR_BYTES_U64;
         for (pos, size) in bad_ranges {
             let r_start = *pos;
             let r_end = pos.saturating_add(*size);
@@ -1290,7 +1291,6 @@ fn xml_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
 // `None` if outside every extent — maps a disc LBA into the title's virtual
 // contiguous stream. (Moved from autorip — clients must not re-derive it.)
 fn byte_offset_in_title(lba: u32, title: &DiscTitle) -> Option<u64> {
-    use crate::consts::SECTOR_BYTES_U64;
     let mut cumulative = 0u64;
     for ext in &title.extents {
         // Saturating like other extent-end computations (ECMA-167 LBAs are
@@ -1357,7 +1357,7 @@ fn range_chapter(lba: u32, title: &DiscTitle) -> (Option<u32>, Option<f64>) {
 /// overflow. `bps` (title bytes/sec) is derived from the title so callers
 /// don't thread it. Single place range→chapter/time annotation happens.
 pub fn locate_ranges(raw: &[(u64, u64)], title: &DiscTitle) -> crate::progress::LocatedProgress {
-    use crate::consts::{MILLIS_PER_SEC, SECTOR_BYTES_U64};
+    use crate::consts::MILLIS_PER_SEC;
     use crate::progress::{LocatedProgress, LocatedRange};
     const MAX_LOCATED: usize = 50;
     let bps = if title.duration_secs > 0.0 {
@@ -2397,7 +2397,7 @@ impl Disc {
 
     /// Disc capacity in GB
     pub fn capacity_gb(&self) -> f64 {
-        self.capacity_sectors as f64 * 2048.0 / (1024.0 * 1024.0 * 1024.0)
+        self.capacity_sectors as f64 * SECTOR_BYTES as f64 / (1024.0 * 1024.0 * 1024.0)
     }
 
     /// Read UDF filesystem and set up buffered reader with metadata prefetched.
@@ -2767,7 +2767,7 @@ impl Disc {
                                 exts.iter()
                                     .filter(|x| x.len > 0)
                                     .map(|x| {
-                                        let n = (x.len as u64).div_ceil(2048) as u32;
+                                        let n = (x.len as u64).div_ceil(SECTOR_BYTES_U64) as u32;
                                         (x.recorded.then_some(x.lba), n)
                                     })
                                     .collect(),
@@ -3141,7 +3141,7 @@ impl Disc {
     // holds the anchor or the drive is gone (the mount reports that). Asked once: a drive that
     // does not tell is mounted without.
     fn anchor_capacity(drive: &mut Drive) -> Result<u32> {
-        let mut sector = [0u8; crate::consts::SECTOR_BYTES];
+        let mut sector = [0u8; SECTOR_BYTES];
         match drive.read_sectors(256, 1, &mut sector, true) {
             Err(Error::Halted) => return Err(Error::Halted),
             Err(e) if crate::whole_disc::fatal(&e) => return Ok(0),
@@ -3234,7 +3234,7 @@ impl Disc {
         // Title ordering: titles[0] should be the canonical main feature. Naive
         // "longest duration first" misranks branching UHDs (see `canonical_title_order`);
         // sort so `-t 1` / autorip / `.first()` converge on the real movie.
-        let capacity_bytes = capacity as u64 * 2048;
+        let capacity_bytes = capacity as u64 * SECTOR_BYTES_U64;
         titles.sort_by_cached_key(|t| Self::canonical_key(t, capacity_bytes));
 
         // 4. Metadata + labels
@@ -3327,7 +3327,7 @@ impl Disc {
             meta_title,
             format,
             capacity_sectors: capacity,
-            capacity_bytes: capacity as u64 * 2048,
+            capacity_bytes,
             layers,
             titles,
             region,
@@ -3700,7 +3700,7 @@ struct FileReadAhead<'a> {
     cached: u32,
     // After a failed batch, read the rest of the file sector by sector.
     batching: bool,
-    last: Option<(u32, Box<[u8; 2048]>)>,
+    last: Option<(u32, Box<[u8; SECTOR_BYTES]>)>,
     // Continuation blocks its File Entry's chain has.
     aeds: u32,
 }
@@ -3727,7 +3727,7 @@ impl<'a> FileReadAhead<'a> {
             Ok(v) => v
                 .into_iter()
                 .filter(|e| e.recorded)
-                .map(|e| (e.lba, (e.len as u64).div_ceil(2048) as u32))
+                .map(|e| (e.lba, (e.len as u64).div_ceil(SECTOR_BYTES_U64) as u32))
                 .collect(),
             Err(Error::Halted) => return Err(Error::Halted),
             Err(_) => Vec::new(),
@@ -3739,20 +3739,20 @@ impl<'a> FileReadAhead<'a> {
         if let Some((at, data)) = &self.last
             && *at == lba
         {
-            buf[..2048].copy_from_slice(&data[..]);
-            return Ok(2048);
+            buf[..SECTOR_BYTES].copy_from_slice(&data[..]);
+            return Ok(SECTOR_BYTES);
         }
-        if self.inner.read_sectors(lba, 1, buf, recovery)? < 2048 {
+        if self.inner.read_sectors(lba, 1, buf, recovery)? < SECTOR_BYTES {
             return Err(Error::DiscRead {
                 sector: u64::from(lba),
                 status: None,
                 sense: None,
             });
         }
-        let mut data = Box::new([0u8; 2048]);
-        data.copy_from_slice(&buf[..2048]);
+        let mut data = Box::new([0u8; SECTOR_BYTES]);
+        data.copy_from_slice(&buf[..SECTOR_BYTES]);
         self.last = Some((lba, data));
-        Ok(2048)
+        Ok(SECTOR_BYTES)
     }
 }
 
@@ -3774,13 +3774,13 @@ impl SectorSource for FileReadAhead<'_> {
         buf: &mut [u8],
         recovery: bool,
     ) -> Result<usize> {
-        if count != 1 || buf.len() < 2048 {
+        if count != 1 || buf.len() < SECTOR_BYTES {
             return self.inner.read_sectors(lba, count, buf, recovery);
         }
         if lba >= self.cache_lba && lba - self.cache_lba < self.cached {
-            let off = (lba - self.cache_lba) as usize * 2048;
-            buf[..2048].copy_from_slice(&self.cache[off..off + 2048]);
-            return Ok(2048);
+            let off = (lba - self.cache_lba) as usize * SECTOR_BYTES;
+            buf[..SECTOR_BYTES].copy_from_slice(&self.cache[off..off + SECTOR_BYTES]);
+            return Ok(SECTOR_BYTES);
         }
         let left = self
             .extents
@@ -3796,16 +3796,16 @@ impl SectorSource for FileReadAhead<'_> {
         if want <= 1 {
             return self.read_one(lba, buf, recovery);
         }
-        self.cache.resize(want as usize * 2048, 0);
+        self.cache.resize(want as usize * SECTOR_BYTES, 0);
         match self
             .inner
             .read_sectors(lba, want as u16, &mut self.cache, recovery)
         {
-            Ok(n) if n >= want as usize * 2048 => {
+            Ok(n) if n >= want as usize * SECTOR_BYTES => {
                 self.cache_lba = lba;
                 self.cached = want;
-                buf[..2048].copy_from_slice(&self.cache[..2048]);
-                Ok(2048)
+                buf[..SECTOR_BYTES].copy_from_slice(&self.cache[..SECTOR_BYTES]);
+                Ok(SECTOR_BYTES)
             }
             Err(Error::Halted) => Err(Error::Halted),
             // A bad sector later in the batch, or a short one, must not fail this one.
