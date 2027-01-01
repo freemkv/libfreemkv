@@ -639,11 +639,6 @@ const ALLOW_BASELINE: &[(&str, &str, usize)] = &[
         1,
     ),
     ("src/scsi/windows.rs", r#"allow(non_snake_case)"#, 3),
-    (
-        "src/udf/directory.rs",
-        r#"allow(clippy::too_many_arguments)"#,
-        1,
-    ),
 ];
 
 /// §5.8 "`#[allow]` only in `halt.rs` and tests." `#[expect]` and `cfg_attr(.., allow)`
