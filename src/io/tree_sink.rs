@@ -5,9 +5,12 @@
 //! original directories and metadata are preserved. [`open_tree_sink`] opens one from a URL.
 
 use crate::error::{Error, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use crate::io::artifact_lock::file_identity;
 
 /// Attempts to delete the case-probe marker before giving up.
 const PROBE_REMOVE_ATTEMPTS: u32 = 3;
@@ -20,20 +23,18 @@ pub struct TreeSink {
     case_insensitive: bool,
     // Host paths handed out so far (case-folded where the volume folds) → their disc path.
     seen: HashMap<String, String>,
+    // Identities of the files this run published: a rename onto one of them is a collision.
+    published: Arc<Mutex<HashSet<(u64, u64)>>>,
 }
 
 impl TreeSink {
     /// Create (or reuse) the folder at `dest`. A non-empty folder is refused
     /// ([`Error::DirNotEmpty`]) unless `force`: two discs' trees must not mix.
     pub fn create(dest: &Path, force: bool) -> Result<TreeSink> {
-        std::fs::create_dir_all(dest).map_err(|e| Error::DirWriteFailed {
-            errno: e.raw_os_error(),
-        })?;
+        std::fs::create_dir_all(dest).map_err(write_failed)?;
         if !force {
             // An unlistable folder is not known to be empty: refuse rather than mix trees.
-            let non_empty = dir_is_non_empty(dest).map_err(|e| Error::DirWriteFailed {
-                errno: e.raw_os_error(),
-            })?;
+            let non_empty = dir_is_non_empty(dest).map_err(write_failed)?;
             if non_empty {
                 return Err(Error::DirNotEmpty);
             }
@@ -42,6 +43,7 @@ impl TreeSink {
             dest: dest.to_path_buf(),
             case_insensitive: false,
             seen: HashMap::new(),
+            published: Arc::default(),
         })
     }
 
@@ -71,7 +73,21 @@ impl TreeSink {
         disc_path: &str,
         is_dir: bool,
     ) -> Result<PathBuf> {
-        let rel = parent.join(sanitize_component(name));
+        let mut name = sanitize_component(name);
+        // Ask the volume before cutting: some take more than 255 bytes. A file is probed
+        // as its `.partial`, under `dest`, since the subfolders may not exist yet.
+        if name.len() > MAX_COMPONENT {
+            let probe = match is_dir {
+                true => name.clone(),
+                false => format!("{name}.partial"),
+            };
+            let refused = std::fs::symlink_metadata(self.dest.join(probe))
+                .is_err_and(|e| e.kind() == io::ErrorKind::InvalidFilename);
+            if refused {
+                name = bound_component(name);
+            }
+        }
+        let rel = parent.join(name);
         self.register(&rel, disc_path)?;
         if !is_dir {
             self.register(&with_partial_suffix(&rel), disc_path)?;
@@ -111,9 +127,7 @@ impl TreeSink {
     /// Create the host directories `dirs` (relative), parents first.
     pub(crate) fn make_dirs(&self, dirs: &[PathBuf]) -> Result<()> {
         for d in dirs {
-            std::fs::create_dir_all(self.dest.join(d)).map_err(|e| Error::DirWriteFailed {
-                errno: e.raw_os_error(),
-            })?;
+            std::fs::create_dir_all(self.dest.join(d)).map_err(write_failed)?;
         }
         Ok(())
     }
@@ -122,17 +136,14 @@ impl TreeSink {
     pub(crate) fn begin(&self, rel: &Path, size: u64) -> Result<TreeFile> {
         let final_path = self.dest.join(rel);
         let partial = with_partial_suffix(&final_path);
-        let writer =
-            crate::io::WritebackFile::create_with_size_hint(&partial, size).map_err(|e| {
-                Error::DirWriteFailed {
-                    errno: e.raw_os_error(),
-                }
-            })?;
+        let writer = crate::io::WritebackFile::create_with_size_hint(&partial, size)
+            .map_err(write_failed)?;
         Ok(TreeFile {
             writer,
             partial,
             final_path,
             size,
+            published: self.published.clone(),
         })
     }
 }
@@ -143,6 +154,7 @@ pub(crate) struct TreeFile {
     partial: PathBuf,
     final_path: PathBuf,
     size: u64,
+    published: Arc<Mutex<HashSet<(u64, u64)>>>,
 }
 
 impl TreeFile {
@@ -150,13 +162,11 @@ impl TreeFile {
     pub(crate) fn write(&mut self, data: &[u8]) -> Result<()> {
         self.writer.write_all(data).map_err(|e| {
             let _ = std::fs::remove_file(&self.partial);
-            Error::DirWriteFailed {
-                errno: e.raw_os_error(),
-            }
+            write_failed(e)
         })
     }
 
-    /// Publish the file: flush, sync, set its exact declared length, rename `.partial` →
+    /// Publish the file: flush, set its exact declared length, sync, rename `.partial` →
     /// final, sync the directory entry. A file left unfinished (a Stop) stays `.partial`.
     pub(crate) fn finish(self) -> Result<()> {
         let TreeFile {
@@ -164,39 +174,44 @@ impl TreeFile {
             partial,
             final_path,
             size,
+            published,
         } = self;
-        writer.sync_all().map_err(|e| Error::DirWriteFailed {
-            errno: e.raw_os_error(),
-        })?;
+        // Exact declared length (an over-read last sector, an under-covered tail). Flush
+        // first: on NFS a size change writes back dirty data with no stall bound.
+        writer.flush().map_err(write_failed)?;
+        writer.set_len(size).map_err(write_failed)?;
+        writer.sync_all().map_err(write_failed)?;
         drop(writer);
-        // Set the exact declared length (covers both an over-read final sector and
-        // an under-covered sparse tail).
-        let f = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&partial)
-            .map_err(|e| Error::DirWriteFailed {
-                errno: e.raw_os_error(),
-            })?;
-        f.set_len(size).map_err(|e| Error::DirWriteFailed {
-            errno: e.raw_os_error(),
-        })?;
-        // `set_len` is a separate kernel op on this second handle; without an fsync
-        // here, a crash between `set_len` and the rename can leave the file at its
-        // pre-truncation length. Sync the new metadata (length) before publishing.
-        f.sync_all().map_err(|e| Error::DirWriteFailed {
-            errno: e.raw_os_error(),
-        })?;
-        drop(f);
-        std::fs::rename(&partial, &final_path).map_err(|e| Error::DirWriteFailed {
-            errno: e.raw_os_error(),
-        })?;
-        // Durably commit the new dirent: on POSIX filesystems a crash right after a
-        // rename can lose the directory entry even though the rename returned. Best
-        // effort (swallowed on failure); no-op on Windows. Matches `write_atomic`.
+        // The volume compares names its own way: ask it, by identity, before replacing.
+        let mut done = published.lock().unwrap_or_else(|e| e.into_inner());
+        let target = file_identity(&final_path).ok();
+        if target.is_some_and(|id| done.contains(&id)) {
+            return Err(Error::DirNameCollision {
+                host: final_path.to_string_lossy().into_owned(),
+            });
+        }
+        std::fs::rename(&partial, &final_path).map_err(write_failed)?;
+        if let Ok(id) = file_identity(&final_path) {
+            done.insert(id);
+        }
+        drop(done);
+        // Durably commit the new dirent: on POSIX filesystems a crash right after a rename
+        // can lose the directory entry even though the rename returned. Best effort (a
+        // failure is logged); no-op on Windows.
         if let Some(dir) = final_path.parent() {
             crate::io::fsync::dir(dir);
         }
         Ok(())
+    }
+}
+
+// A failed write to the tree: a typed error (a stalled flush) stays itself.
+fn write_failed(e: io::Error) -> Error {
+    match Error::from(e) {
+        Error::IoError { source } => Error::DirWriteFailed {
+            errno: source.raw_os_error(),
+        },
+        typed => typed,
     }
 }
 
@@ -276,6 +291,41 @@ pub(crate) fn with_partial_suffix(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".partial");
     path.with_file_name(name)
+}
+
+// Longest host name component (Linux NAME_MAX: 255 bytes; APFS and NTFS: 255 UTF-16
+// units), less the `.partial` suffix.
+const MAX_COMPONENT: usize = 255 - ".partial".len();
+
+fn host_len(c: char) -> usize {
+    if cfg!(any(windows, target_os = "macos")) {
+        c.len_utf16()
+    } else {
+        c.len_utf8()
+    }
+}
+
+// Cut a name the volume would refuse, keeping a short extension. Two names cut to one
+// spelling are caught by the collision check.
+fn bound_component(name: String) -> String {
+    let len = |s: &str| s.chars().map(host_len).sum::<usize>();
+    if len(&name) <= MAX_COMPONENT {
+        return name;
+    }
+    let ext = name.rfind('.').map_or("", |i| &name[i..]);
+    let ext = if len(ext) <= 16 { ext } else { "" };
+    let mut room = MAX_COMPONENT - len(ext);
+    let mut stem = String::new();
+    for c in name[..name.len() - ext.len()].chars() {
+        if host_len(c) > room {
+            break;
+        }
+        room -= host_len(c);
+        stem.push(c);
+    }
+    let cut = format!("{}{ext}", stem.trim_end_matches([' ', '.']));
+    tracing::warn!(target: "freemkv::io", from = %name, to = %cut, "disc file name too long for the folder; shortened");
+    cut
 }
 
 // Sanitizes ONE disc-path component: host-illegal chars and control bytes become `_`, trailing
