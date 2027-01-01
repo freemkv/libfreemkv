@@ -42,7 +42,8 @@ pub struct ExtractOptions<'a> {
     /// The rip's up-front key set (KU §3.1), scope `WholeDisc`. For an AACS disc every file is
     /// read through the set's reader: proven files by its map, the rest proven on arrival. A
     /// readable unit no held key opens is zero-filled and counted unreadable, as is every
-    /// encrypted unit with `None`; `check_decryptable` refuses such a disc first.
+    /// encrypted BD unit with `None` (an HD DVD read then fails with E7013);
+    /// `check_decryptable` refuses such a disc first.
     pub keys: Option<&'a crate::keys::KeyRing>,
 }
 

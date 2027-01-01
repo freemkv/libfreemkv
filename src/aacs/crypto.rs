@@ -89,7 +89,7 @@ pub(crate) fn aes_ecb_decrypt_with_cipher(cipher: &Aes128, data: &[u8; 16]) -> [
 }
 
 // AES-128-CBC encrypt in place under AACS_IV. Forward direction / exact inverse of
-// aes_cbc_decrypt (`[C]` §2.1.2, AES-128CBCE).
+// cbc_decrypt_blocks (`[C]` §2.1.2, AES-128CBCE).
 pub(crate) fn aes_cbc_encrypt(key: &[u8; 16], data: &mut [u8]) {
     debug_assert!(
         data.len().is_multiple_of(16),
@@ -113,6 +113,7 @@ pub(crate) fn aes_cbc_encrypt(key: &[u8; 16], data: &mut [u8]) {
 }
 
 // AES-128-CBC decrypt in-place under AACS_IV (`[C]` §2.1.2, AES-128CBCD).
+#[cfg(test)]
 pub(crate) fn aes_cbc_decrypt(key: &[u8; 16], data: &mut [u8]) {
     debug_assert!(
         data.len().is_multiple_of(16),
@@ -121,8 +122,8 @@ pub(crate) fn aes_cbc_decrypt(key: &[u8; 16], data: &mut [u8]) {
     cbc_decrypt_blocks(&new_cipher_for(key), data);
 }
 
-// AES-128-CBC decrypt in place under AACS_IV with an already-expanded key schedule. Split out
-// of aes_cbc_decrypt for callers that share one key across several regions.
+// AES-128-CBC decrypt in place under AACS_IV (`[C]` §2.1.2, AES-128CBCD), with an
+// already-expanded key schedule that callers share across several regions.
 pub(crate) fn cbc_decrypt_blocks<C: BlockCipherDecrypt<BlockSize = U16>>(
     cipher: &C,
     data: &mut [u8],

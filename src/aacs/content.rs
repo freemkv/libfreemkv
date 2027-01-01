@@ -8,7 +8,7 @@ use aes::cipher::{Array, KeyInit};
 
 use super::crypto::{aes_cbc_encrypt, aes_ecb_encrypt};
 // Only this module's test fixtures build CBC ciphertext by hand now — the
-// production paths get the IV from `aes_cbc_encrypt` / `aes_cbc_decrypt`.
+// production paths get the IV from `aes_cbc_encrypt` / `cbc_decrypt_blocks`.
 #[cfg(test)]
 use super::crypto::{AACS_IV, aes_cbc_decrypt};
 
@@ -382,7 +382,7 @@ pub fn encrypt_unit(unit: &mut [u8], unit_key: &[u8; 16]) -> bool {
         k[i] = derived[i] ^ header[i];
     }
     // CBC-encrypt bytes 16.. under the fixed AACS IV — the exact forward of the
-    // `aes_cbc_decrypt` call in `decrypt_unit`, and one key expansion for the whole
+    // `cbc_decrypt_blocks` call in `decrypt_unit`, and one key expansion for the whole
     // unit rather than one per 16-byte block.
     aes_cbc_encrypt(&k, &mut unit[16..ALIGNED_UNIT_LEN]);
     true
@@ -393,9 +393,7 @@ pub fn encrypt_unit(unit: &mut [u8], unit_key: &[u8; 16]) -> bool {
 /// Test-only unit-granular form; production de-busses via [`decrypt_bus_in_content`].
 #[cfg(test)]
 pub(crate) fn decrypt_bus(unit: &mut [u8], read_data_key: &[u8; 16]) {
-    // Expand the key schedule ONCE for the whole unit: `read_data_key` is
-    // loop-invariant, but per-sector `aes_cbc_decrypt` rebuilt it 3x per unit
-    // (~29M redundant expansions over a 90GB read) on the decrypt hot path.
+    // One key expansion for the whole unit: `read_data_key` is loop-invariant.
     let cipher = crate::aacs::crypto::new_cipher_for(read_data_key);
     for sector_start in (0..ALIGNED_UNIT_LEN).step_by(SECTOR_BYTES) {
         if sector_start + SECTOR_BYTES > unit.len() {

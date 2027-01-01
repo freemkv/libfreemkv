@@ -123,8 +123,9 @@ impl Arrival {
     }
 
     /// Prove and decrypt the lazy-piece units of `buf`, read at `lba` on the unit grid.
-    /// Keyed pieces are left to the key map; clear and segment units are untouched. Returns
-    /// how many damaged units it blanked (see [`unopened`](Self::unopened)).
+    /// Keyed pieces are left to the key map; segment units are untouched, and so are clear
+    /// units, but for a stale CPI flag, which is cleared when no key is held. Returns how
+    /// many damaged units it blanked (see [`unopened`](Self::unopened)).
     pub(crate) fn process(
         &self,
         inner: &mut dyn SectorSource,

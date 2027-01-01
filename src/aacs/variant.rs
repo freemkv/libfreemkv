@@ -502,8 +502,7 @@ pub fn media_key_variant_from_kp(
     let kvn = u16::from_be_bytes([kvn_block[14], kvn_block[15]]);
     let km = km_from_slot_inputs(kp, c_block, uv, Some(variants_uv), kvn, vkd_table, &mk_dv)?;
 
-    // Kvu = AES-G(Km, VID).
-    let kvu = aes_g(&km, vid);
+    let kvu = super::derive::derive_vuk(&km, vid);
     Ok((km, kvu))
 }
 
