@@ -713,7 +713,8 @@ fn xml_text_decode(raw: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp..];
-        let decoded = rest.find(';').filter(|&semi| semi <= 10).and_then(|semi| {
+        let head = &rest.as_bytes()[..rest.len().min(11)];
+        let decoded = head.iter().position(|&b| b == b';').and_then(|semi| {
             let ent = &rest[1..semi];
             let ch = match ent {
                 "amp" => Some('&'),
