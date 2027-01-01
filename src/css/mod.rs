@@ -135,7 +135,7 @@ pub fn crack_key_outcome(
     batch_sectors: u16,
     halt: Option<&crate::halt::Halt>,
 ) -> CrackOutcome {
-    crack_key_scan(reader, extents, batch_sectors, halt, &mut false)
+    crack_key_scan(reader, extents, batch_sectors, halt).outcome
 }
 
 // `extents` from sector `lba` on: the one holding it, cut to start there, and those after it.
@@ -183,8 +183,9 @@ pub(crate) fn crack_rest(
     batch_sectors: u16,
     halt: Option<&crate::halt::Halt>,
 ) -> crate::error::Result<(Option<[u8; 5]>, bool)> {
-    let mut lost = false;
-    match crack_key_scan(reader, extents, batch_sectors, halt, &mut lost) {
+    let scan = crack_key_scan(reader, extents, batch_sectors, halt);
+    let lost = scan.lost;
+    match scan.outcome {
         CrackOutcome::Cracked(state) => Ok((Some(state.title_key), true)),
         CrackOutcome::Halted => Err(crate::error::Error::Halted),
         CrackOutcome::Unreadable(e) if crate::whole_disc::fatal(&e) => Err(e),
@@ -228,7 +229,7 @@ pub(crate) fn crack_title_key(
     batch_sectors: u16,
     halt: Option<&crate::halt::Halt>,
 ) -> std::io::Result<crate::decrypt::DecryptKeys> {
-    match crack_key_scan(reader, extents, batch_sectors, halt, &mut false) {
+    match crack_key_scan(reader, extents, batch_sectors, halt).outcome {
         CrackOutcome::Cracked(state) => Ok(crate::decrypt::DecryptKeys::Css {
             title_key: state.title_key,
         }),
@@ -294,15 +295,30 @@ thread_local! {
     pub(crate) static CRIB_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-// The crack scan over `extents`, judging each sector with [`scrambled_at`]. `lost`, set when the
-// scan runs to its end: nothing was read, or more sectors failed to read than were read.
-fn crack_key_scan(
+/// What one crack scan saw.
+pub(crate) struct Scan {
+    pub(crate) outcome: CrackOutcome,
+    /// Nothing was read, or more sectors failed to read than were read.
+    pub(crate) lost: bool,
+}
+
+impl Scan {
+    // A scan that ended before its budget or its extents did.
+    fn ended(outcome: CrackOutcome) -> Self {
+        Self {
+            outcome,
+            lost: false,
+        }
+    }
+}
+
+// The crack scan over `extents`, judging each sector with [`scrambled_at`].
+pub(crate) fn crack_key_scan(
     reader: &mut dyn SectorSource,
     extents: &[Extent],
     batch_sectors: u16,
     halt: Option<&crate::halt::Halt>,
-    lost: &mut bool,
-) -> CrackOutcome {
+) -> Scan {
     #[cfg(test)]
     CRACK_SCANS.with(|n| n.set(n.get() + 1));
     // Batch the reads: a live drive at 1 sector/read is glacial. `batch_sectors`
@@ -339,7 +355,7 @@ fn crack_key_scan(
             // Cooperative cancellation — poll once per batch, the same cadence
             // sweep/patch use, so a Stop / watchdog can interrupt the scan.
             if halt.is_some_and(|h| h.is_cancelled()) {
-                return CrackOutcome::Halted;
+                return Scan::ended(CrackOutcome::Halted);
             }
             // Saturating: `start_lba` comes from a crafted IFO/UDF extent.
             let lba = ext.start_lba.saturating_add(i);
@@ -387,10 +403,10 @@ fn crack_key_scan(
                         // or an unencrypted title falsely reports E7023.
                         if let Some(at) = scrambled_at(sect) {
                             if let Some(key) = crack_pack_at(sect, at) {
-                                return CrackOutcome::Cracked(CssState {
+                                return Scan::ended(CrackOutcome::Cracked(CssState {
                                     title_key: key,
                                     crack_span,
-                                });
+                                }));
                             }
                             // Stray bits: a pack that already reads as plain is no evidence.
                             saw_scrambled = saw_scrambled
@@ -402,11 +418,11 @@ fn crack_key_scan(
                     }
                 }
                 // A drive-level Stop ends the scan now — it is not a failed batch.
-                Err(crate::error::Error::Halted) => return CrackOutcome::Halted,
+                Err(crate::error::Error::Halted) => return Scan::ended(CrackOutcome::Halted),
                 // Dead bus / terminated source: stop scanning immediately instead of
                 // grinding through thousands of sectors on an unplugged drive.
                 Err(e) if e.is_scsi_transport_failure() || e.is_source_terminated() => {
-                    return CrackOutcome::Unreadable(e);
+                    return Scan::ended(CrackOutcome::Unreadable(e));
                 }
                 // A failed batch still counts toward the budget so a damaged
                 // region can't loop forever. A CSS-locked failure proves
@@ -433,14 +449,15 @@ fn crack_key_scan(
     // ENCRYPTED-but-uncracked if a scrambled sector was seen or reads were CSS-locked. Nothing
     // inspected, or more unreadable than inspected, is no verdict: fail closed with the read
     // error (else as uncracked).
-    *lost = tried > 0 && (inspected == 0 || failed > inspected);
-    if saw_scrambled || saw_locked {
+    let lost = tried > 0 && (inspected == 0 || failed > inspected);
+    let outcome = if saw_scrambled || saw_locked {
         CrackOutcome::ScrambledUncracked
-    } else if *lost {
+    } else if lost {
         first_err.map_or(CrackOutcome::ScrambledUncracked, CrackOutcome::Unreadable)
     } else {
         CrackOutcome::Unencrypted
-    }
+    };
+    Scan { outcome, lost }
 }
 
 // The title key of one scrambled pack whose flags sit at `at`, when its crib cracks it.
