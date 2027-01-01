@@ -28,6 +28,12 @@ const MAX_FRAME_BYTES: usize = 8192;
 /// AC-3 (legacy) always carries 6 audio blocks × 256 samples = 1536 samples.
 const AC3_SAMPLES_PER_FRAME: u32 = 1536;
 
+// Test-only count of the bytes CRC-checked for inner candidates, pinning that work bound.
+#[cfg(test)]
+thread_local! {
+    static INNER_CRC_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 // Most syncwords tried inside one failed frame: bounds the CRC work on crafted input.
 const MAX_INNER_SYNCS: usize = 8;
 
@@ -140,7 +146,11 @@ impl Ac3Parser {
             let size = syncframe_size(cand, bsid);
             let good = (MIN_FRAME_BYTES..=MAX_FRAME_BYTES).contains(&size)
                 && match cand.get(..size) {
-                    Some(f) => bsid <= 16 && frame_crc_ok(f),
+                    Some(f) => {
+                        #[cfg(test)]
+                        INNER_CRC_BYTES.with(|c| c.set(c.get() + f.len()));
+                        bsid <= 16 && frame_crc_ok(f)
+                    }
                     None => head_key(cand) == key,
                 };
             if good {

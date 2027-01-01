@@ -2291,3 +2291,43 @@ fn resync_without_a_core_is_linear() {
         assert!(scanned <= 4 * len, "{scanned} bytes searched for {len} fed");
     }
 }
+
+// Work bound: units whose extensions all lead into one long chain of headers must not each
+// walk that chain to its end.
+#[test]
+fn a_chain_of_extension_headers_is_not_walked_once_per_unit() {
+    const CELLS: usize = 100;
+    let mut data = Vec::new();
+    for i in 0..CELLS {
+        data.extend_from_slice(&make_dts_core(96));
+        // Declared to end where the chain of headers begins.
+        let sz = (CELLS - i) * 108 - 96;
+        data.extend_from_slice(&make_exss(sz, None)[..12]);
+    }
+    data.extend_from_slice(&make_exss(12, None).repeat(1000));
+    data.extend_from_slice(&[0xAB; 4]);
+    let len = data.len();
+    let mut parser = DtsParser::new();
+    HEADER_HOPS.with(|c| c.set(0));
+    let frames = parser.parse(&make_pes(data, Some(90_000)));
+    let hops = HEADER_HOPS.with(|c| c.get());
+    assert_eq!(frames.len(), CELLS - 1);
+    assert!(frames.iter().all(|f| f.data.len() == 96));
+    assert!(hops <= len, "{hops} headers walked for {len} bytes fed");
+}
+
+// A forced end past the cap must not take the first bytes of the next core with it.
+#[test]
+fn a_core_split_behind_an_oversized_extension_survives() {
+    let core = make_dts_core(512);
+    let mut first = core.clone();
+    first.extend_from_slice(&make_exss(65536, None)[..65_020]);
+    first.extend_from_slice(&core[..5]);
+    let mut parser = DtsParser::new();
+    let mut frames = parser.parse(&make_pes(first, Some(90_000)));
+    frames.extend(parser.parse(&make_pes(core[5..].to_vec(), Some(93_000))));
+    frames.extend(parser.flush());
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].data, core);
+    assert_eq!(frames[1].data, core);
+}

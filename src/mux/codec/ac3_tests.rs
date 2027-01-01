@@ -1712,3 +1712,35 @@ fn ac3_frame_sizes_match_the_bit_rate_table() {
         }
     }
 }
+
+// The tail of a frame lost at a gap is a fragment, not a frame: the next one keeps its PES
+// timestamp and nothing more is counted.
+#[test]
+fn a_long_fragment_after_a_gap_is_not_counted_as_a_frame() {
+    let frame = make_ac3_frame(0, 30); // 1792 bytes
+    let mut parser = Ac3Parser::new();
+    assert_eq!(parser.parse(&ac3_pes(frame.clone(), Some(90_000))).len(), 1);
+    let mut gap = ac3_pes([&frame[22..], &frame[..]].concat(), Some(95_760));
+    gap.discontinuity = true;
+    let f = parser.parse(&gap);
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].pts_ns, pts_to_ns(95_760));
+    assert_eq!(parser.dropped_frames(), 0);
+}
+
+// Work bound: a buffer dense in large false headers must not be CRC-checked many times over.
+#[test]
+fn inner_candidate_crc_work_is_bounded() {
+    // An E-AC-3 header declaring 4090 bytes, every 8 bytes.
+    let data = [0x0B, 0x77, 0x07, 0xFC, 0x3F, 0x80, 0, 0].repeat(32 * 1024);
+    let len = data.len();
+    let mut parser = Ac3Parser::new();
+    INNER_CRC_BYTES.with(|c| c.set(0));
+    parser.parse(&ac3_pes(data, Some(90_000)));
+    let checked = INNER_CRC_BYTES.with(|c| c.get());
+    assert!(checked > 0, "the fixture must reach the inner search");
+    assert!(
+        checked <= 4 * len + 64 * 1024,
+        "{checked} bytes checked for {len} fed"
+    );
+}

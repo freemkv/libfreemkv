@@ -752,6 +752,12 @@ fn exss_timing(buf: &[u8]) -> Option<(u64, u64)> {
     Some((512 * (r.read_bits(3)? as u64 + 1), rate))
 }
 
+// Test-only count of the EXSS headers `next_core_boundary` walked, pinning its work bound.
+#[cfg(test)]
+thread_local! {
+    static HEADER_HOPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 // Offset where the current AU ends (start of the next core frame): trailing extensions are
 // skipped PRECISELY by declared size, so a false core sync in XLL payload can't be mistaken for
 // the boundary.
@@ -767,6 +773,8 @@ fn next_core_boundary(buf: &[u8], core_size: usize) -> NextCore {
             return NextCore::NeedMore; // need a syncword to identify the next chunk
         }
         if buf[pos..].starts_with(&DTS_HD_EXT_SYNC) {
+            #[cfg(test)]
+            HEADER_HOPS.with(|c| c.set(c.get() + 1));
             match exss_frame_size(&buf[pos..]) {
                 Some(sz) if (SYNCWORD_BYTES..=MAX_AU_BYTES).contains(&sz) => {
                     if buf.len() < pos + sz {
