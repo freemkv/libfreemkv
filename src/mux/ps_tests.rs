@@ -1542,9 +1542,10 @@ fn pack_forms_switch_per_pack_and_a_bad_marker_resyncs() {
 // length so its bytes are never mistaken for packets.
 #[test]
 fn the_program_stream_map_is_kept_and_skipped() {
-    let mut psm = vec![0, 0, 1, 0xBC, 0, 10, 0xE0, 0xFF, 0, 0, 0, 0, 0, 0, 1, 0xC0];
-    let crc = [0u8; 0];
-    psm.extend_from_slice(&crc);
+    // The map's body holds a complete packet, which stepping into the map would return.
+    let psm = vec![
+        0, 0, 1, 0xBC, 0, 16, 0xE0, 0xFF, 0, 0, 0, 0, 0, 0, 1, 0xC0, 0, 4, 0x80, 0, 0, 0x55,
+    ];
     let mut s = vec![0, 0, 1, 0xBA, 0x44, 0, 4, 0, 4, 1, 0, 0, 3, 0xF8];
     s.extend_from_slice(&psm);
     let mut d = PsDemuxer::new();
