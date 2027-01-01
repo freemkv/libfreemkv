@@ -1,0 +1,14 @@
+name: C compiler
+description: Install a C compiler on a Linux runner that has none. Build scripts need one to link.
+runs:
+  using: composite
+  steps:
+    - if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        if command -v cc >/dev/null; then exit 0; fi
+        sudo=$(command -v sudo || true)
+        $sudo apt-get -o Acquire::Retries=2 update
+        $sudo env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 \
+          install --no-install-recommends -y build-essential
