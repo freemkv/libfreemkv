@@ -65,6 +65,14 @@ pub struct ExtractResult {
 }
 
 impl ExtractResult {
+    // A run stopped before anything was written.
+    fn stopped() -> Self {
+        ExtractResult {
+            halted: true,
+            ..Default::default()
+        }
+    }
+
     /// Total bytes lost. A non-zero value means the extraction is holed; the CLI
     /// exits non-zero so a script can re-run through the `iso://` multipass path. A file lost
     /// whole whose size is unknown adds none: `complete` is false then.
@@ -116,12 +124,7 @@ impl Disc {
         let keys = opts.keys.unwrap_or(&empty);
         let mut prepared = match keys.whole_disc_reader(self, reader, Some(&ctx.halt)) {
             Ok(reader) => reader,
-            Err(Error::Halted) => {
-                return Ok(ExtractResult {
-                    halted: true,
-                    ..Default::default()
-                });
-            }
+            Err(Error::Halted) => return Ok(ExtractResult::stopped()),
             Err(e) => return Err(e),
         };
         self.extract_into(&mut prepared, &mut sink, ctx)
@@ -145,13 +148,7 @@ impl Disc {
         let mounted = udf::read_filesystem_sized(&mut reads, self.capacity_sectors);
         let fs = match reads.verdict(mounted) {
             Ok(fs) => fs,
-            // Stopped before anything was written.
-            Err(Error::Halted) => {
-                return Ok(ExtractResult {
-                    halted: true,
-                    ..Default::default()
-                });
-            }
+            Err(Error::Halted) => return Ok(ExtractResult::stopped()),
             Err(e) => return Err(e),
         };
         let unmapped: Vec<u32> = reader
@@ -182,13 +179,7 @@ impl Disc {
         let planned_all = reads.verdict(planned_all).and_then(|()| ctx.halt.check());
         match planned_all {
             Ok(()) => {}
-            // Stopped before anything was written.
-            Err(Error::Halted) => {
-                return Ok(ExtractResult {
-                    halted: true,
-                    ..Default::default()
-                });
-            }
+            Err(Error::Halted) => return Ok(ExtractResult::stopped()),
             Err(e) => return Err(e),
         }
 
@@ -233,32 +224,30 @@ impl Disc {
                 result.halted = true;
                 break;
             }
-            // Lost whole: an unreadable File Entry, too many extents, or a bus-encrypted stream
-            // the bus map lacks (§3.7 Note: "PC Host shall decrypt bus-encrypted Clip AV stream
-            // file"), which would be written still encrypted.
-            if pf.unmapped {
-                let (fr, halted) =
-                    unmapped_file(pf, total_bytes, &mut done_bytes, &mut done_unreadable, ctx);
-                result.bytes_unreadable =
-                    result.bytes_unreadable.saturating_add(fr.bytes_unreadable);
-                result.files.push(fr);
-                if halted {
-                    result.halted = true;
-                    break;
-                }
-                continue;
-            }
             // Bad sectors and units that do not decrypt arrive as zeros and are only counted. An
             // error ends the run and abandons the file.
-            let extracted = extract_one_file(
-                reader,
-                sink,
-                pf,
-                total_bytes,
-                &mut done_bytes,
-                &mut done_unreadable,
-                ctx,
-            );
+            let extracted = if pf.unmapped {
+                // Lost whole: an unreadable File Entry, too many extents, or a bus-encrypted
+                // stream the bus map lacks (§3.7 Note: "PC Host shall decrypt bus-encrypted Clip
+                // AV stream file"), which would be written still encrypted.
+                let mut tally = Tally {
+                    ctx,
+                    total: total_bytes,
+                    done: &mut done_bytes,
+                    unreadable: &mut done_unreadable,
+                };
+                Ok(unmapped_file(pf, &mut tally))
+            } else {
+                extract_one_file(
+                    reader,
+                    sink,
+                    pf,
+                    total_bytes,
+                    &mut done_bytes,
+                    &mut done_unreadable,
+                    ctx,
+                )
+            };
             let (fr, halted) = match extracted {
                 Ok(r) => r,
                 Err(e) => {
@@ -344,78 +333,79 @@ fn plan_tree(
                 room,
                 halt,
             )?;
-        } else if unmapped.contains(&entry.meta_lba) {
-            files.push(PlannedFile {
-                host_rel: child_rel,
-                size: entry.size,
-                inline: None,
-                extents: Vec::new(),
-                unmapped: true,
-            });
-        } else {
-            // A File Entry damaged when it was listed has size 0 too: ask again before the file
-            // is taken for an empty one.
-            let size = match entry.size {
-                0 => fs.file_size_at(reader, entry.meta_lba),
-                n => Ok(n),
-            };
-            // One read of the File Entry; only an embedded file needs the second.
-            let mut located = match size {
-                Ok(size) => match fs.extents_abs_at(reader, entry.meta_lba) {
-                    Ok(extents) => Ok((size, None, extents)),
-                    Err(Error::UdfEmbeddedData) => fs
-                        .inline_data_at(reader, entry.meta_lba)
-                        .map(|inline| (size, inline, Vec::new())),
-                    Err(e) => Err(e),
-                },
-                Err(e) => Err(e),
-            };
-            let mut lost = false;
-            if let Ok((size, _, extents)) = &located {
-                match room.checked_sub(extents.len()) {
-                    Some(left) => *room = left,
-                    None => {
-                        tracing::warn!(
-                            target: "freemkv::extract",
-                            file = %child_rel.display(),
-                            extents = extents.len(),
-                            "too many extents to plan; file lost whole"
-                        );
-                        located = Ok((*size, None, Vec::new()));
-                        lost = true;
+            continue;
+        }
+        let lost = PlannedFile {
+            host_rel: child_rel,
+            size: entry.size,
+            inline: None,
+            extents: Vec::new(),
+            unmapped: true,
+        };
+        if unmapped.contains(&entry.meta_lba) {
+            files.push(lost);
+            continue;
+        }
+        files.push(match locate(reader, fs, entry) {
+            Ok((size, inline, extents)) => match room.checked_sub(extents.len()) {
+                Some(left) => {
+                    *room = left;
+                    PlannedFile {
+                        size,
+                        inline,
+                        extents,
+                        unmapped: false,
+                        ..lost
                     }
                 }
-            }
-            match located {
-                Ok((size, inline, extents)) => files.push(PlannedFile {
-                    host_rel: child_rel,
-                    size,
-                    inline,
-                    extents,
-                    unmapped: lost,
-                }),
-                // A Stop, a dead bus or a gone source ends the run; it is not a damaged entry.
-                Err(e) if crate::whole_disc::fatal(&e) => return Err(e),
-                // A damaged File Entry loses that one file, not the tree around it.
-                Err(e) => {
+                None => {
                     tracing::warn!(
                         target: "freemkv::extract",
-                        file = %child_rel.display(),
-                        code = e.code(),
-                        "file entry unreadable; file lost whole"
+                        file = %lost.host_rel.display(),
+                        extents = extents.len(),
+                        "too many extents to plan; file lost whole"
                     );
-                    files.push(PlannedFile {
-                        host_rel: child_rel,
-                        size: entry.size,
-                        inline: None,
-                        extents: Vec::new(),
-                        unmapped: true,
-                    });
+                    PlannedFile { size, ..lost }
                 }
+            },
+            // A Stop, a dead bus or a gone source ends the run; it is not a damaged entry.
+            Err(e) if crate::whole_disc::fatal(&e) => return Err(e),
+            // A damaged File Entry loses that one file, not the tree around it.
+            Err(e) => {
+                tracing::warn!(
+                    target: "freemkv::extract",
+                    file = %lost.host_rel.display(),
+                    code = e.code(),
+                    "file entry unreadable; file lost whole"
+                );
+                lost
             }
-        }
+        });
     }
     Ok(())
+}
+
+// A file's size, its data when the File Entry embeds it, and else its extents.
+fn locate(
+    reader: &mut dyn SectorSource,
+    fs: &UdfFs,
+    entry: &DirEntry,
+) -> Result<(u64, Option<Vec<u8>>, Vec<udf::AbsExtent>)> {
+    // A File Entry damaged when it was listed has size 0 too: ask again before the file
+    // is taken for an empty one.
+    let size = match entry.size {
+        0 => fs.file_size_at(reader, entry.meta_lba)?,
+        n => n,
+    };
+    // One read of the File Entry; only an embedded file needs the second.
+    match fs.extents_abs_at(reader, entry.meta_lba) {
+        Ok(extents) => Ok((size, None, extents)),
+        Err(Error::UdfEmbeddedData) => {
+            let inline = fs.inline_data_at(reader, entry.meta_lba)?;
+            Ok((size, inline, Vec::new()))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 // Whether `rel` is a file of AACS content: in `BDMV/STREAM`, or an EVO in `HVDVD_TS`.
@@ -552,15 +542,14 @@ fn counterpart<'a>(
         .entries
         .iter()
         .find(|e| e.name.eq_ignore_ascii_case(name))?;
-    let host = std::fs::read_dir(fresh)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .find(|e| {
-            e.file_name()
-                .to_str()
-                .is_some_and(|n| n.eq_ignore_ascii_case(&entry.name))
-        })?;
-    Some((entry, host.path()))
+    Some((entry, host_entry(fresh, &entry.name)?.path()))
+}
+
+// What folder `dir` holds under `name`, in any case.
+fn host_entry(dir: &Path, name: &str) -> Option<std::fs::DirEntry> {
+    let named = |n: OsString| n.to_str().is_some_and(|n| n.eq_ignore_ascii_case(name));
+    let mut entries = std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok());
+    entries.find(|e| named(e.file_name()))
 }
 
 fn same_bytes(a: &Path, b: &Path) -> bool {
@@ -622,16 +611,8 @@ fn drop_1_8_6_bak(fresh: &Path, disc: &DirEntry) {
     if lists("Unit_Key_RO.bak") || !lists("Unit_Key_RO.inf") {
         return;
     }
-    let Some(bak) = std::fs::read_dir(fresh).ok().and_then(|d| {
-        d.filter_map(|e| e.ok()).find(|e| {
-            e.file_name()
-                .to_str()
-                .is_some_and(|n| n.eq_ignore_ascii_case("Unit_Key_RO.bak"))
-        })
-    }) else {
-        return;
-    };
-    if let Some((_, inf)) = counterpart(disc, fresh, "Unit_Key_RO.inf")
+    if let Some(bak) = host_entry(fresh, "Unit_Key_RO.bak")
+        && let Some((_, inf)) = counterpart(disc, fresh, "Unit_Key_RO.inf")
         && bak.file_type().is_ok_and(|t| t.is_file())
         && same_bytes(&bak.path(), &inf)
         && let Err(e) = std::fs::remove_file(bak.path())
@@ -654,30 +635,18 @@ fn rehome(files: &mut [FileResult], from: &OsString, to: &str) {
 }
 
 // Accounts a file planned as lost whole (`PlannedFile::unmapped`): nothing is written for it.
-fn unmapped_file(
-    pf: &PlannedFile,
-    total_bytes: u64,
-    done_bytes: &mut u64,
-    done_unreadable: &mut u64,
-    ctx: &crate::ctx::Ctx,
-) -> (FileResult, bool) {
+fn unmapped_file(pf: &PlannedFile, tally: &mut Tally) -> (FileResult, bool) {
     tracing::warn!(
         target: "freemkv::extract",
         file = %pf.host_rel.display(),
         "file lost whole; not extracted"
     );
-    *done_bytes = done_bytes.saturating_add(pf.size);
-    *done_unreadable = done_unreadable.saturating_add(pf.size);
     // A file of unknown size (its File Entry is damaged) is a loss of no known bytes.
-    ctx.stats.add_skip(pf.size);
-    report(ctx, *done_bytes, *done_unreadable, total_bytes);
-    let fr = FileResult {
-        path: pf.host_rel.clone(),
-        bytes_good: 0,
-        bytes_unreadable: pf.size,
-        complete: false,
-    };
-    (fr, ctx.halt.is_cancelled())
+    tally.ctx.stats.add_skip(pf.size);
+    let mut fr = FileResult::begun(pf);
+    tally.count(&mut fr, 0, pf.size);
+    tally.report();
+    (fr, tally.ctx.halt.is_cancelled())
 }
 
 // Extracts one file via `<host>.partial` (bad sectors -> zero holes), then renames.
@@ -694,11 +663,12 @@ fn extract_one_file<S: SectorSource>(
 ) -> Result<(FileResult, bool)> {
     let mut file = sink.begin(&pf.host_rel, pf.size)?;
 
-    let mut fr = FileResult {
-        path: pf.host_rel.clone(),
-        bytes_good: 0,
-        bytes_unreadable: 0,
-        complete: false,
+    let mut fr = FileResult::begun(pf);
+    let mut tally = Tally {
+        ctx,
+        total: total_bytes,
+        done: done_bytes,
+        unreadable: done_unreadable,
     };
 
     // Inline (ICB-embedded) file: data already in hand, never read through the
@@ -708,11 +678,9 @@ fn extract_one_file<S: SectorSource>(
         if stopped(file.write(&bytes[..n]))? {
             return Ok((fr, true));
         }
-        fr.bytes_good = n as u64;
         // Data shorter than the declared size: the padded tail is lost, not good.
         let gap = pf.size - n as u64;
-        fr.bytes_unreadable = gap;
-        *done_unreadable = done_unreadable.saturating_add(gap);
+        tally.count(&mut fr, n as u64, gap);
         if gap > 0 {
             ctx.stats.add_skip(gap);
         }
@@ -720,8 +688,7 @@ fn extract_one_file<S: SectorSource>(
             return Ok((fr, true));
         }
         fr.complete = true;
-        *done_bytes = done_bytes.saturating_add(pf.size);
-        report(ctx, *done_bytes, *done_unreadable, total_bytes);
+        tally.report();
         return Ok((fr, ctx.halt.is_cancelled()));
     }
 
@@ -755,10 +722,9 @@ fn extract_one_file<S: SectorSource>(
                     return Ok((fr, true));
                 }
                 written = written.saturating_add(n as u64);
-                fr.bytes_good = fr.bytes_good.saturating_add(n as u64);
-                *done_bytes = done_bytes.saturating_add(n as u64);
                 left -= n as u64;
-                report(ctx, *done_bytes, *done_unreadable, total_bytes);
+                tally.count(&mut fr, n as u64, 0);
+                tally.report();
                 if ctx.halt.is_cancelled() {
                     return Ok((fr, true));
                 }
@@ -805,12 +771,9 @@ fn extract_one_file<S: SectorSource>(
             // Encrypted data the reader blanked is unreadable, not good bytes.
             let blanked = (dec.blanked_bytes() - blanked_before).min(usable as u64 - lost);
             let bad = lost + blanked;
-            fr.bytes_good = fr.bytes_good.saturating_add(usable as u64 - bad);
-            fr.bytes_unreadable = fr.bytes_unreadable.saturating_add(bad);
-            *done_unreadable = done_unreadable.saturating_add(bad);
             written = written.saturating_add(usable as u64);
-            *done_bytes = done_bytes.saturating_add(usable as u64);
-            report(ctx, *done_bytes, *done_unreadable, total_bytes);
+            tally.count(&mut fr, usable as u64 - bad, bad);
+            tally.report();
             if ctx.halt.is_cancelled() {
                 // Leave the `.partial`; do NOT rename — this file stays incomplete.
                 return Ok((fr, true));
@@ -825,11 +788,9 @@ fn extract_one_file<S: SectorSource>(
     // so the file is not reported clean.
     if written < pf.size {
         let gap = pf.size - written;
-        fr.bytes_unreadable = fr.bytes_unreadable.saturating_add(gap);
-        *done_unreadable = done_unreadable.saturating_add(gap);
-        *done_bytes = done_bytes.saturating_add(gap);
         ctx.stats.add_skip(gap);
-        report(ctx, *done_bytes, *done_unreadable, total_bytes);
+        tally.count(&mut fr, 0, gap);
+        tally.report();
     }
     if stopped(file.finish())? {
         return Ok((fr, true));
@@ -847,27 +808,56 @@ fn stopped(r: Result<()>) -> Result<bool> {
     }
 }
 
-/// Emit the run's progress as an [`Event::Pass`](crate::Event::Pass).
-fn report(ctx: &crate::ctx::Ctx, done: u64, unreadable: u64, total: u64) {
-    let pp = crate::progress::PassProgress {
-        kind: crate::progress::PassKind::Extract,
-        work_done: done,
-        work_total: total,
-        // `done` counts good AND unreadable bytes together; split them so a
-        // live-progress-only consumer sees a holed extraction as holed,
-        // not a clean climb to 100% (this used to pin unreadable at 0).
-        bytes_good_total: done.saturating_sub(unreadable),
-        bytes_unreadable_total: unreadable,
-        bytes_pending_total: 0,
-        bytes_retryable_total: 0,
-        bytes_total_disc: total,
-        disc_duration_secs: None,
-        bytes_bad_in_main_title: 0,
-        main_title_duration_secs: None,
-        main_title_size_bytes: None,
-        located: Default::default(),
-    };
-    ctx.emit(crate::event::Event::Pass(&pp));
+impl FileResult {
+    // The outcome of `pf` before any of it is written.
+    fn begun(pf: &PlannedFile) -> Self {
+        FileResult {
+            path: pf.host_rel.clone(),
+            bytes_good: 0,
+            bytes_unreadable: 0,
+            complete: false,
+        }
+    }
+}
+
+// What the run has done of its `total` bytes, good and lost ones together, and lost.
+struct Tally<'a> {
+    ctx: &'a crate::ctx::Ctx,
+    total: u64,
+    done: &'a mut u64,
+    unreadable: &'a mut u64,
+}
+
+impl Tally<'_> {
+    fn count(&mut self, fr: &mut FileResult, good: u64, bad: u64) {
+        fr.bytes_good = fr.bytes_good.saturating_add(good);
+        fr.bytes_unreadable = fr.bytes_unreadable.saturating_add(bad);
+        *self.unreadable = self.unreadable.saturating_add(bad);
+        *self.done = self.done.saturating_add(good.saturating_add(bad));
+    }
+
+    /// Emit the run's progress as an [`Event::Pass`](crate::Event::Pass).
+    fn report(&self) {
+        let pp = crate::progress::PassProgress {
+            kind: crate::progress::PassKind::Extract,
+            work_done: *self.done,
+            work_total: self.total,
+            // `done` counts good AND unreadable bytes together; split them so a
+            // live-progress-only consumer sees a holed extraction as holed,
+            // not a clean climb to 100% (this used to pin unreadable at 0).
+            bytes_good_total: self.done.saturating_sub(*self.unreadable),
+            bytes_unreadable_total: *self.unreadable,
+            bytes_pending_total: 0,
+            bytes_retryable_total: 0,
+            bytes_total_disc: self.total,
+            disc_duration_secs: None,
+            bytes_bad_in_main_title: 0,
+            main_title_duration_secs: None,
+            main_title_size_bytes: None,
+            located: Default::default(),
+        };
+        self.ctx.emit(crate::event::Event::Pass(&pp));
+    }
 }
 
 #[cfg(test)]
