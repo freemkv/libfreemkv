@@ -16,6 +16,8 @@ const BD_LPCM_HEADER_SIZE: usize = 4;
 const DVD_LPCM_HEADER_SIZE: usize = 3;
 /// A DVD PTS names an audio frame up to 1/600 s into the packet; a larger step is lost audio.
 const PTS_SLACK_NS: i64 = 2_000_000;
+// Most packets kept ahead of the first trusted layout.
+const MAX_EARLY: usize = 16;
 
 /// BD channel_assignment -> (channels, destination index of each source channel).
 fn bd_layout(assign: u8) -> Option<(usize, &'static [usize])> {
@@ -224,9 +226,11 @@ pub struct LpcmParser {
     layout: Option<(usize, u32)>,
     /// Channels and rate the disc's tables give a DVD track; 0 is unknown.
     declared: Option<(usize, u32)>,
-    /// The first packet, held while its layout contradicts the tables.
-    held: Option<PesPacket>,
-    /// Something was lost or left out next to `held`: its tail is not used.
+    /// DVD packets ahead of the first trusted layout, in order: their tails place the blocks.
+    early: Vec<PesPacket>,
+    /// The one in `early` whose own layout contradicts the tables.
+    held: Option<usize>,
+    /// Two packets in a row disagreed: where the blocks stand is not known.
     held_cut: bool,
     /// Header byte 1 of a DVD track whose own layout is not the declared one.
     dvd_layout: Option<u8>,
@@ -262,6 +266,7 @@ impl LpcmParser {
             depth: None,
             layout: None,
             declared: None,
+            early: Vec::new(),
             held: None,
             held_cut: false,
             dvd_layout: None,
@@ -294,6 +299,45 @@ impl LpcmParser {
         let mut p = Self::new_dvd();
         p.declared = Some((usize::from(a.channels.count()), a.sample_rate.hz() as u32));
         p
+    }
+
+    // Keep a packet until the layout is known. Past the bound the newest makes room, and the
+    // block phase is taken as lost there.
+    fn keep_early(&mut self, pes: &PesPacket) {
+        if self.bd || self.format.is_some() {
+            return;
+        }
+        let mut pes = pes.clone();
+        if self.early.len() >= MAX_EARLY && self.held != Some(self.early.len() - 1) {
+            self.early.pop();
+            pes.discontinuity = true;
+        }
+        self.early.push(pes);
+    }
+
+    // The stream's own layout stands: play the held packet, with the others only placing blocks.
+    fn replay_held(&mut self, held: usize) -> Vec<Frame> {
+        let early = std::mem::take(&mut self.early);
+        self.held = None;
+        let from = if std::mem::take(&mut self.held_cut) {
+            held
+        } else {
+            0
+        };
+        let Some(first) = early.get(held) else {
+            return Vec::new();
+        };
+        self.latch_own_layout(first);
+        self.format = Format::dvd(&first.data);
+        let mut out = Vec::new();
+        for (i, pes) in early.iter().enumerate().skip(from) {
+            if i == held {
+                out.extend(self.parse(pes));
+            } else {
+                self.skip_payload(pes);
+            }
+        }
+        out
     }
 
     // The stream's own layout stands, not the tables'.
@@ -341,7 +385,7 @@ impl LpcmParser {
             self.anchor_ns = self.anchor_ns.saturating_sub(lead);
         }
         self.carry
-            .extend_from_slice(&pes.data[DVD_LPCM_HEADER_SIZE..]);
+            .extend_from_slice(pes.data.get(DVD_LPCM_HEADER_SIZE..).unwrap_or_default());
         let whole = self.carry.len() - self.carry.len() % unit;
         self.carry.drain(..whole);
         self.samples_since_anchor += (whole / unit * unit_frames) as u64;
@@ -356,9 +400,11 @@ impl CodecParser for LpcmParser {
             DVD_LPCM_HEADER_SIZE
         };
         if pes.data.len() <= hdr {
-            self.held_cut |= pes.discontinuity;
             if pes.discontinuity {
                 self.carry.clear();
+                if !self.early.is_empty() {
+                    self.keep_early(pes);
+                }
             }
             return Vec::new();
         }
@@ -375,7 +421,7 @@ impl CodecParser for LpcmParser {
             let pts = pes.pts.or(pes.dts).map_or(0, pts_to_ns);
             self.tally
                 .record_collateral_drop(pts, 0, pes.data.len(), "reserved-header");
-            self.held_cut = true;
+            self.keep_early(pes);
             self.skip_payload(pes);
             return Vec::new();
         };
@@ -387,33 +433,30 @@ impl CodecParser for LpcmParser {
             && ((c != 0 && c != channels) || (r != 0 && r != rate))
         {
             // Damage or wrong tables: a second packet with the same layout decides.
-            let mut cut = false;
-            match self.held.take() {
-                Some(first)
-                    if Format::dvd(&first.data).map(Format::channels_rate)
-                        == Some((channels, rate)) =>
-                {
-                    self.latch_own_layout(&first);
-                    let mut out = self.parse(&first);
+            if let Some(h) = self.held.take()
+                && let Some(first) = self.early.get(h).cloned()
+            {
+                if Format::dvd(&first.data).map(Format::channels_rate) == Some((channels, rate)) {
+                    let mut out = self.replay_held(h);
                     out.extend(self.parse(pes));
                     return out;
                 }
-                Some(first) => {
-                    self.drop_held(&first);
-                    cut = true;
-                }
-                None => {}
+                self.drop_held(&first);
+                self.held_cut = true;
             }
-            self.held = Some(pes.clone());
-            self.held_cut = cut;
+            self.keep_early(pes);
+            self.held = self.early.len().checked_sub(1);
             return Vec::new();
         }
-        if let Some(first) = self.held.take() {
-            self.drop_held(&first);
-            // Its payload still holds the track's blocks: later packets stay on the block boundary.
+        if !self.early.is_empty() {
+            let early = std::mem::take(&mut self.early);
+            if let Some(first) = self.held.take().and_then(|h| early.get(h)) {
+                self.drop_held(first);
+            }
+            // Their payload still holds the track's blocks: later packets stay on the boundary.
             if !std::mem::take(&mut self.held_cut) {
                 self.format = Some(format);
-                self.skip_payload(&first);
+                early.iter().for_each(|p| self.skip_payload(p));
             }
         }
         // A BD track declares the first packet's format; a DVD track's come from the disc's
@@ -513,12 +556,12 @@ impl CodecParser for LpcmParser {
 
     fn flush(&mut self) -> Vec<Frame> {
         // A lone packet has only its own word for its layout.
-        let out = match self.held.take() {
-            Some(first) => {
-                self.latch_own_layout(&first);
-                self.parse(&first)
+        let out = match self.held {
+            Some(h) => self.replay_held(h),
+            None => {
+                self.early.clear();
+                Vec::new()
             }
-            None => Vec::new(),
         };
         self.tally.log_summary();
         out

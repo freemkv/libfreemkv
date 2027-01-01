@@ -982,3 +982,13 @@ fn a_gap_between_two_that_agree_drops_the_tail() {
     got.extend(feed(&mut p, &[(0x81, &src[..12])]));
     assert_eq!(got, [&want[..12], &want[..12]].concat());
 }
+
+// What is kept while no layout is trusted does not grow with the input.
+#[test]
+fn packets_ahead_of_a_layout_are_bounded() {
+    let mut p = LpcmParser::new_dvd();
+    for _ in 0..1_000 {
+        assert!(p.parse(&make_pes(dvd(0xC1, &[0; 12]), None)).is_empty());
+    }
+    assert!(p.early.len() <= 17);
+}
