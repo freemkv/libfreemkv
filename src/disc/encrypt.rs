@@ -260,16 +260,16 @@ pub(super) fn capture(
         );
     }
     // Before the handshake, so the log has it whatever opens the drive, or if nothing does.
-    let flag = match &cc {
-        Some(c) if c.bus_encryption => "set",
-        Some(_) => "not set",
-        None => "unknown (no readable content certificate)",
+    let required = match &cc {
+        Some(c) if c.bus_encryption => "Yes",
+        Some(_) => "No",
+        None => "Unknown (no readable content certificate)",
     };
     tracing::info!(
         target: "freemkv::scan",
         phase = "disc_bus_encryption",
-        flag,
-        "the disc's bus encryption flag: {flag}"
+        required,
+        "Bus Encryption Required: {required}"
     );
     // The bounded MKB reader, not `read_file` (the ~128 MiB padded MKB would fail).
     let mkb = match Disc::read_mkb_content(reader, udf_fs) {
