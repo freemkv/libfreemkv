@@ -103,6 +103,21 @@
 - Streams of empty or tiny frames can no longer use unbounded memory.
 - Malformed program-stream packets, and stream tables with bad checksums, are logged.
 - MKV: players that use the file's index find the per-track bitrate tags.
+- **A disc or image with an unreadable anchor, volume descriptor or metadata entry is mounted through the backup copy the disc records.**
+- **A decrypted whole-disc copy fails when a damaged directory hides stream files**, instead of writing them still encrypted. A damaged directory is named in the log, and a folder copy that had to leave one out is no longer reported complete.
+- **A `VIDEO_TS` folder with a missing VOB part no longer rips another file's content in its place**; that part reads as blank and the log says so. A folder with a damaged IFO is laid out by its BUP copy.
+- **1080-line video coded as 1088 lines is no longer reported as 4K.**
+- A drive that disappears during a scan or `info --share` is reported as a drive error, not as damaged files or a partial result. A Stop late in an image scan ends the scan.
+- A DVD image whose content cannot be read to check for CSS carries the read error in its scan result.
+- Two stream files whose names differ only by case are both decrypted in a whole-disc copy, and a small embedded file in the stream folder no longer blocks one.
+- An optical drive opened through a link such as `/dev/cdrom` on Linux gets the optical read size, not 16 MiB reads.
+- DVD and HD DVD scans no longer bulk-read small VOB and EVO files, and no scan reads the UDF metadata twice. Staging an image for an MKV rip takes far fewer drive commands, and the image keeps every structure it needs to be read again.
+- An AVCHD disc on dual-layer DVD media reports its layers.
+- Damage that starts just before a title and runs into it is shown at its place in the title.
+- Files with unused space allocated after their end can be ripped.
+- Mapfiles for `/dev/null` runs are separate for each disc and never use a reserved Windows name.
+- Crafted images can no longer exhaust memory or stall a scan through shared File Entries or descriptor chains. A sector read that returns less than asked is a read error, not zeros.
+- Errors about folder files name the real file, and folder names are escaped in the log.
 
 ## [1.8.15] — 2026-12-30
 
