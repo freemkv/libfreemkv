@@ -363,14 +363,8 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
     // nothing usable for them. A track already answered by the cache is not
     // demuxed again from that extent, so its evidence is counted exactly once.
     let wanted = |sector_count: u32| planned_coverage(sector_count, share(sector_count));
-    let Some(todo) = plan_probe(
-        &title.extents,
-        &pg_pids,
-        &wanted,
-        cache,
-        &mut evidence,
-        halt,
-    ) else {
+    let Some(todo) = plan_probe(&title.extents, &pg_pids, wanted, cache, &mut evidence, halt)
+    else {
         // Stopped part way: as after a cut-short read, only "not forced" may be said.
         apply_verdicts(title, &verdicts(&evidence, false));
         return;

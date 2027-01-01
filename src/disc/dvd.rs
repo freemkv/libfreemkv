@@ -28,11 +28,12 @@ const NO_NEXT_ILVU: u32 = 0x7FFF_FFFF;
 
 // Most interleaved units one scan reads, and again adds to its titles.
 const MAX_SCAN_UNITS: usize = 1 << 22;
+// A cell's walked units, shared by the titles that name it; `None` for a chain that did not read.
+type UnitChain = Option<std::rc::Rc<[Extent]>>;
 
-// An interleaved cell's own units, following each unit's nav pack, clipped to the cell (at most
-// one read per cell sector, `halt` polled before each). `Ok(None)` when a pack does not read
-// whole or parse, which leaves the caller the cell's range; `Err` for a Stop or a dead bus.
-// `room`: units the scan may still read.
+// An interleaved cell's own units, each unit's nav pack naming the next, clipped to the cell.
+// `room`: units the scan may still read. `Ok(None)` when it is spent or a pack does not read
+// whole or parse: the caller takes the cell's range. `Err` for a Stop or a dead bus.
 fn walk_units(
     reader: &mut dyn SectorSource,
     vob_start: u32,
@@ -189,8 +190,7 @@ impl Disc {
         // Titles share cells: each chain is walked once, and the units are bounded.
         let mut room = MAX_SCAN_UNITS;
         let mut held = MAX_SCAN_UNITS;
-        let mut chains: std::collections::HashMap<(u32, u32, u32), Option<std::rc::Rc<[Extent]>>> =
-            Default::default();
+        let mut chains: std::collections::HashMap<(u32, u32, u32), UnitChain> = Default::default();
 
         for ts in &dvd_info.title_sets {
             // Diagnostic dump (--log-level 3): IFO video/audio attrs for this
@@ -300,7 +300,7 @@ impl Disc {
                     let chain = match chains.get(&key) {
                         Some(known) => known.clone(),
                         None => {
-                            let units: Option<std::rc::Rc<[Extent]>> =
+                            let units: UnitChain =
                                 walk_units(reader, key.0, cell, halt, &mut room)?
                                     .map(std::rc::Rc::from);
                             chains.insert(key, units.clone());
