@@ -90,12 +90,31 @@ pub fn ac3_frame(frmsizecod: u8) -> Vec<u8> {
     frame
 }
 
-/// A TrueHD access unit of `size` bytes (even, >= 8) with no major sync.
+/// A TrueHD access unit of `size` bytes (even, >= 8) with no major sync. Its header parity
+/// holds for the two substreams that [`truehd_sync_unit`] declares.
 pub fn truehd_unit(size: usize) -> Vec<u8> {
-    let words = size / 2;
+    truehd_header(vec![0u8; size], 4)
+}
+
+/// A TrueHD access unit of `size` bytes (even, >= 36) that opens with a valid 48 kHz major
+/// sync of two substreams.
+pub fn truehd_sync_unit(size: usize) -> Vec<u8> {
     let mut au = vec![0u8; size];
+    au[4..8].copy_from_slice(&0xF872_6FBAu32.to_be_bytes());
+    au[4 + 16] = 2 << 4;
+    let crc = super::codec::crc::crc16_mlp(&au[4..28]).swap_bytes();
+    au[30..32].copy_from_slice(&crc.to_le_bytes());
+    truehd_header(au, 32)
+}
+
+// Fill in the length and the check nibble; `dir` is where the (empty) directory starts.
+fn truehd_header(mut au: Vec<u8>, dir: usize) -> Vec<u8> {
+    let words = au.len() / 2;
     au[0] = ((words >> 8) & 0x0F) as u8;
     au[1] = (words & 0xFF) as u8;
+    let xor = |d: &[u8]| d.iter().fold(0u8, |a, &b| a ^ b);
+    let p = xor(&au[..4]) ^ xor(&au[dir..dir + 4]);
+    au[0] |= ((((p >> 4) ^ p) & 0x0F) ^ 0x0F) << 4;
     au
 }
 
