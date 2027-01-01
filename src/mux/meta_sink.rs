@@ -48,6 +48,8 @@ fn vtt_text(s: &str) -> String {
 /// (the last runs for 1 s: its length is unknown without the title tail).
 fn chapters_vtt(chapters: &[Chapter]) -> String {
     let mut s = String::from("WEBVTT\n\n");
+    // As `vtt_time` writes them.
+    let ms = |secs: f64| (secs * 1000.0).round();
     for (i, c) in chapters.iter().enumerate() {
         let start = c.time_secs.max(0.0);
         // Each cue runs until the next chapter. WebVTT drops a cue whose end is not
@@ -56,7 +58,7 @@ fn chapters_vtt(chapters: &[Chapter]) -> String {
         let end = chapters
             .get(i + 1)
             .map(|n| n.time_secs.max(0.0))
-            .filter(|&e| e > start)
+            .filter(|&e| ms(e) > ms(start))
             .unwrap_or(start + 1.0);
         // No localized prose in the library (see Chapter::name): emit the bare
         // name, or a plain ordinal when unnamed — the app prepends any "Chapter "
