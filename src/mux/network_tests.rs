@@ -1064,3 +1064,27 @@ fn a_stop_ends_a_blocked_connect() {
     assert!(crate::error::is_halt(&r.expect_err("stopped")));
     drop(release_tx);
 }
+
+// A name lookup that hangs is inside the wait a Stop ends.
+#[test]
+fn a_stop_ends_a_blocked_name_lookup() {
+    let halt = Halt::new();
+    let stop = halt.clone();
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        stop.cancel();
+    });
+    let lookup = move |_: &str| -> std::io::Result<Vec<SocketAddr>> {
+        let _ = blocked.recv_timeout(std::time::Duration::from_secs(5));
+        Err(std::io::ErrorKind::NotFound.into())
+    };
+    let started = std::time::Instant::now();
+    let connected = NetworkStream::connect_resolved("host:9", &halt, lookup);
+    let took = started.elapsed();
+    let e = connected.err().expect("stopped");
+    assert!(crate::error::is_halt(&e), "{e}");
+    assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+    drop(release);
+    canceller.join().unwrap();
+}

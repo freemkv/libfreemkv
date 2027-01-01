@@ -240,9 +240,22 @@ impl NetworkStream {
         let Some(halt) = halt else {
             return Self::connect(addr);
         };
+        let lookup = |name: &str| {
+            name.to_socket_addrs()
+                .map(Iterator::collect::<Vec<SocketAddr>>)
+        };
+        Self::connect_resolved(addr, halt, lookup)
+    }
+
+    // `connect_with_halt` with the name lookup given (tests block it).
+    fn connect_resolved(
+        addr: &str,
+        halt: &Halt,
+        lookup: impl FnOnce(&str) -> io::Result<Vec<SocketAddr>> + Send + 'static,
+    ) -> io::Result<Self> {
         let (name, stop) = (addr.to_string(), halt.clone());
         let stream = stoppable(halt, move || {
-            let vetted = allowed_addrs(&name, name.to_socket_addrs()?)?;
+            let vetted = allowed_addrs(&name, lookup(&name)?.into_iter())?;
             connect_first(&vetted, Some(&stop))
         })?;
         Self::over(stream)
