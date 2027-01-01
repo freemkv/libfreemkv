@@ -1429,11 +1429,11 @@ fn the_disc_s_bus_encryption_flag_is_logged() {
         events
             .iter()
             .filter(|e| e.field("phase") == Some("disc_bus_encryption"))
-            .map(|e| e.field("flag").unwrap_or("").to_string())
+            .map(|e| e.field("required").unwrap_or("").to_string())
             .collect::<Vec<_>>()
     };
     for from in [CaptureFrom::Live, CaptureFrom::Image] {
-        for (bee, want) in [(true, "set"), (false, "not set")] {
+        for (bee, want) in [(true, "Yes"), (false, "No")] {
             let (disc, udf) = disc_with_cert(0x00, bee);
             assert_eq!(logged(disc, udf, from), [want]);
         }
@@ -1441,7 +1441,7 @@ fn the_disc_s_bus_encryption_flag_is_logged() {
         let udf = build_aacs_fs(&mut disc, &[]);
         let flags = logged(disc, udf, from);
         assert_eq!(flags.len(), 1);
-        assert!(flags[0].starts_with("unknown"), "{flags:?}");
+        assert!(flags[0].starts_with("Unknown"), "{flags:?}");
     }
 }
 
