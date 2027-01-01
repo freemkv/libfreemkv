@@ -1628,6 +1628,9 @@ fn drop_reason_labels_are_the_logged_names() {
     assert_eq!(DropReason::Length.as_str(), "length");
     assert_eq!(DropReason::Resync.as_str(), "resync");
     assert_eq!(DropReason::TrackPoisoned.as_str(), "track-poisoned");
+    assert_eq!(DropReason::UnitLimit.as_str(), "unit-limit");
+    assert_eq!(DropReason::BufferLimit.as_str(), "buffer-limit");
+    assert_eq!(DropReason::Truncated.as_str(), "truncated");
 }
 
 // An MLP major sync has no extension flag: byte 25 belongs to the words its checksum covers.

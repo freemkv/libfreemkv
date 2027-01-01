@@ -245,9 +245,9 @@ impl TrueHdParser {
     }
 
     // `bytes` were discarded, and the cut falls inside a unit: run forward to the next major sync.
-    fn cut_run(&mut self, bytes: usize, reason: &str) {
+    fn cut_run(&mut self, bytes: usize, reason: DropReason) {
         self.tally
-            .record_collateral_drop(self.next_pts_ns, 0, bytes, reason);
+            .record_collateral_drop(self.next_pts_ns, 0, bytes, reason.as_str());
         if self.num_substreams.is_some() {
             self.resync_pending = true;
             self.gap_run = false;
@@ -268,7 +268,7 @@ impl TrueHdParser {
                 let bytes = self.acc.len();
                 tracing::warn!(target: "mux", bytes, "truehd: too many access units in one packet; the rest of it is discarded");
                 self.acc.clear();
-                self.cut_run(bytes, "unit-limit");
+                self.cut_run(bytes, DropReason::UnitLimit);
                 break;
             }
 
@@ -579,6 +579,9 @@ enum DropReason {
     Length,
     Resync,
     TrackPoisoned,
+    UnitLimit,
+    BufferLimit,
+    Truncated,
 }
 
 impl DropReason {
@@ -591,6 +594,9 @@ impl DropReason {
             DropReason::Length => "length",
             DropReason::Resync => "resync",
             DropReason::TrackPoisoned => "track-poisoned",
+            DropReason::UnitLimit => "unit-limit",
+            DropReason::BufferLimit => "buffer-limit",
+            DropReason::Truncated => "truncated",
         }
     }
 }
@@ -623,13 +629,14 @@ enum Ac3Size {
 
 // --- MLP/TrueHD access-unit integrity (per the MLP/TrueHD bitstream spec) ---
 
-// Major-sync header size: base 28 + `2 + extensions*2` when the extension flag is set.
+// Major-sync header size: base 28, plus `2 + extensions*2` when a TrueHD sync sets the
+// extension flag. An MLP sync has no such flag.
 fn mlp_major_sync_header_size(ms: &[u8]) -> Option<usize> {
     if ms.len() < 28 {
         return None;
     }
     let mut size = 28;
-    if ms[25] & 1 != 0 {
+    if ms.starts_with(&MAJOR_SYNC) && ms[25] & 1 != 0 {
         size += 2 + ((ms[26] >> 4) as usize) * 2;
     }
     if ms.len() < size {
@@ -740,7 +747,7 @@ impl CodecParser for TrueHdParser {
         let evicted = self.acc.push(pes);
         if evicted > 0 {
             tracing::warn!(target: "mux", bytes = evicted, "truehd: the buffer limit was reached; the oldest bytes were discarded");
-            self.cut_run(evicted, "buffer-limit");
+            self.cut_run(evicted, DropReason::BufferLimit);
         }
 
         frames.extend(self.take_units(false));
@@ -755,7 +762,7 @@ impl CodecParser for TrueHdParser {
                 self.next_pts_ns,
                 self.au_duration_ns,
                 self.acc.len(),
-                "truncated",
+                DropReason::Truncated.as_str(),
             );
         }
         self.acc.clear();
@@ -778,40 +785,38 @@ impl CodecParser for TrueHdParser {
 const THD_8CH: [u8; 13] = [2, 1, 1, 2, 2, 2, 2, 1, 1, 2, 2, 1, 1];
 const THD_6CH: [u8; 5] = [2, 1, 1, 2, 2];
 
+// The channel mask of the richest presentation, and whether it is the 8-channel one (13 bits)
+// or the 6-channel one (5 bits).
+fn presentation(format_info: u32) -> Option<(u32, bool)> {
+    match (format_info & 0x1FFF, (format_info >> 15) & 0x1F) {
+        (0, 0) => None,
+        (0, ch6) => Some((ch6, false)),
+        (ch8, _) => Some((ch8, true)),
+    }
+}
+
 /// Decode the true channel count from a TrueHD major-sync `format_info` word
 /// (the 32 bits immediately after the 0xF8726FBA sync). Returns the richest
 /// presentation's channel count — the 8-channel (e.g. 7.1) presentation when
 /// present, else the 6-channel (5.1) one. This is the real layout that the MPLS
 /// `audio_format` base field (often 5.1 even on a 7.1/Atmos track) understates.
 pub fn truehd_channels(format_info: u32) -> Option<u8> {
-    let ch8 = (format_info & 0x1FFF) as u16; // 8ch_presentation_channel_assignment (13 bits)
-    let ch6 = ((format_info >> 15) & 0x1F) as u16; // 6ch_presentation_channel_assignment (5 bits)
-    let count = |mask: u16, tbl: &[u8]| -> u8 {
-        tbl.iter()
-            .enumerate()
-            .filter(|(i, _)| mask & (1 << i) != 0)
-            .map(|(_, &c)| c)
-            .sum()
-    };
-    if ch8 != 0 {
-        Some(count(ch8, &THD_8CH))
-    } else if ch6 != 0 {
-        Some(count(ch6, &THD_6CH))
-    } else {
-        None
-    }
+    let (mask, eight) = presentation(format_info)?;
+    let table: &[u8] = if eight { &THD_8CH } else { &THD_6CH };
+    let counted = table
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| mask & (1 << i) != 0);
+    Some(counted.map(|(_, &c)| c).sum())
 }
 
 /// LFE channels (bit 2 LFE, 8ch bit 12 LFE2) within the presentation
 /// `truehd_channels` counts, so the caller can split `N.M`.
 pub fn truehd_lfe(format_info: u32) -> u8 {
-    let ch8 = format_info & 0x1FFF;
-    let ch6 = (format_info >> 15) & 0x1F;
-    if ch8 != 0 {
-        u8::from(ch8 & (1 << 2) != 0) + u8::from(ch8 & (1 << 12) != 0)
-    } else {
-        u8::from(ch6 & (1 << 2) != 0)
-    }
+    let Some((mask, eight)) = presentation(format_info) else {
+        return 0;
+    };
+    u8::from(mask & (1 << 2) != 0) + u8::from(eight && mask & (1 << 12) != 0)
 }
 
 /// Real sample rate (Hz) from a TrueHD major-sync `format_info` word.
