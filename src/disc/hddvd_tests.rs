@@ -665,7 +665,7 @@ fn scan_hddvd_titles_refuses_a_clip_with_an_unrecorded_extent() {
 }
 
 // End-to-end: an .evo head with H.264 video + two DD+ audio PES yields a
-// title with video on the canonical PID and both DD+ tracks on
+// title with video on its own stream_id and both DD+ tracks on
 // 0xBDC0/0xBDC1 — the non-empty streams the mux path needs.
 #[test]
 fn scan_hddvd_titles_probes_streams_from_evo_head() {
@@ -686,9 +686,8 @@ fn scan_hddvd_titles_probes_streams_from_evo_head() {
     assert_eq!(video.len(), 1, "one video track probed");
     assert_eq!(video[0].codec, Codec::H264, "SPS sniffed as H.264");
     assert_eq!(
-        video[0].pid,
-        crate::mux::ps::DVD_VIDEO_PID,
-        "video routes to canonical PID"
+        video[0].pid, 0xE2,
+        "video is listed under its own stream_id"
     );
 
     let audio: Vec<_> = t
@@ -3324,4 +3323,108 @@ fn collect_es_takes_only_dd_plus_sub_streams() {
         &mut audio,
     );
     assert!(audio.is_empty());
+}
+
+#[test]
+fn sniff_video_codec_tells_mpeg2_slices_from_a_vc1_header() {
+    let codes = |c: &[u8]| {
+        c.iter()
+            .flat_map(|&c| [0, 0, 1, c, 0x55])
+            .collect::<Vec<u8>>()
+    };
+    let rows: Vec<u8> = (0x0E..=0x44).collect();
+    assert_eq!(sniff_video_codec(&codes(&rows)), Some(Codec::Mpeg2));
+    assert_eq!(sniff_video_codec(&codes(&[0x0E, 0x0F])), None);
+    assert_eq!(
+        sniff_video_codec(&codes(&[0x0F, 0x0E, 0x0D])),
+        Some(Codec::Vc1)
+    );
+}
+
+#[test]
+fn a_video_header_after_an_unreadable_head_is_found() {
+    let mut evo = synthetic_evo()[..14].to_vec();
+    for _ in 0..3 {
+        evo.extend_from_slice(&pes(0xE2, &[0x5A; 60_000]));
+    }
+    evo.extend_from_slice(&synthetic_evo());
+    let mut disc = MemDisc::new();
+    disc.put_bytes(100_000 + 512, &evo);
+    let mut src = FaultyDisc::new(disc, &[100_000], bad_sector, 0);
+    let ext = [Extent {
+        start_lba: 100_000,
+        sector_count: 1024,
+    }];
+    let streams = probe_evo_streams(&mut src, &ext, None).expect("probe");
+    assert!(
+        streams
+            .iter()
+            .any(|s| matches!(s, Stream::Video(v) if v.codec == Codec::H264)),
+        "{streams:?}"
+    );
+}
+
+#[test]
+fn the_video_with_the_most_data_is_the_main_one() {
+    // An H.264 SPS, then `n` bytes of body.
+    let h264 = |n: usize| {
+        let mut es = vec![0, 0, 1, 0x67, 0x42, 0x00, 0x1E, 0xAB, 0xCD];
+        es.resize(es.len() + n, 0x5A);
+        es
+    };
+    // Packets in order, the main video's PID, the id warned as left out.
+    let cases = [
+        (vec![(0xE1, h264(10)), (0xE0, h264(5_000))], 0xE0, "e1:00"),
+        (vec![(0xE0, h264(10)), (0xE2, h264(5_000))], 0xE2, "e0:00"),
+        (vec![(0xE1, h264(100)), (0xE0, h264(100))], 0xE0, "e1:00"),
+        (
+            vec![(0xE3, vec![0x5A; 5_000]), (0xE0, h264(10))],
+            0xE0,
+            "e3:00",
+        ),
+    ];
+    for (packets, pid, left_out) in cases {
+        let mut evo = synthetic_evo()[..14].to_vec();
+        for (id, es) in &packets {
+            evo.extend_from_slice(&pes(*id, es));
+        }
+        evo.extend_from_slice(&[0x00, 0x00, 0x01, 0xB9]);
+        let mut disc = MemDisc::new();
+        disc.put_bytes(100_000, &evo);
+        let ext = [Extent {
+            start_lba: 100_000,
+            sector_count: evo.len().div_ceil(2048) as u32,
+        }];
+        let (streams, events) =
+            crate::testlog::capture(|| probe_evo_streams(&mut disc, &ext, None).expect("probe"));
+        let videos: Vec<_> = streams
+            .iter()
+            .filter_map(|s| match s {
+                Stream::Video(v) => Some((v.pid, v.codec)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(videos, [(pid, Codec::H264)], "{left_out}");
+        assert!(
+            events.iter().any(|e| e.level == tracing::Level::WARN
+                && e.field("streams").is_some_and(|s| s.contains(left_out))),
+            "{left_out}: {events:?}"
+        );
+    }
+}
+
+#[test]
+fn a_utf16_playlist_reads_as_its_utf8_twin() {
+    let orders: [([u8; 2], fn(u16) -> [u8; 2]); 2] = [
+        ([0xFF, 0xFE], u16::to_le_bytes),
+        ([0xFE, 0xFF], u16::to_be_bytes),
+    ];
+    for (bom, unit) in orders {
+        let mut xpl = bom.to_vec();
+        xpl.extend(SYNTH_XPL.encode_utf16().flat_map(unit));
+        let titles = parse_xpl_titles(&xpl);
+        assert_eq!(titles.len(), 2, "{bom:?}");
+        assert_eq!(titles[0].name, "Main Movie");
+        assert_eq!(titles[0].number, 2);
+    }
 }

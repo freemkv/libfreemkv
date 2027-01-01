@@ -2044,3 +2044,25 @@ fn occasional_empty_reads_do_not_end_the_probe() {
     assert!(forced_flag(&title, 0x1201));
     assert!(cache.contains_key(&(0, 6 * 1023, 0x1201)));
 }
+
+#[test]
+fn a_smaller_playlist_over_a_probed_clip_does_not_read_it_again() {
+    let clip = Extent {
+        start_lba: 0,
+        sector_count: 1_200_000,
+    };
+    let extra = Extent {
+        start_lba: 2_000_000,
+        sector_count: 100_000,
+    };
+    let mut reader = EndlessReader { served: 0 };
+    let mut cache = ForcedProbeCache::new();
+    let mut both = pgs_title(0x1200, true);
+    both.extents = vec![clip, extra];
+    probe_and_set_forced(&mut reader, &mut both, &mut cache, None);
+    let served = reader.served;
+    let mut alone = pgs_title(0x1200, true);
+    alone.extents = vec![clip];
+    probe_and_set_forced(&mut reader, &mut alone, &mut cache, None);
+    assert_eq!(reader.served, served);
+}

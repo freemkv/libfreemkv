@@ -3575,12 +3575,28 @@ fn a_title_full_of_ampersands_decodes_in_linear_time() {
 
 // `/BDMV/META/DL` holding `files`, the n-th one's data at LBA `50000 + 10n`.
 fn meta_fs(disc: &mut MemDisc, files: &[(&str, &str)]) -> udf::UdfFs {
+    let files: Vec<(&str, Vec<u8>)> = files
+        .iter()
+        .map(|&(name, di_name)| {
+            let xml = format!("<x><di:name>{di_name}</di:name></x>");
+            (name, xml.into_bytes())
+        })
+        .collect();
+    meta_fs_bytes(disc, &files)
+}
+
+fn meta_fs_bytes(disc: &mut MemDisc, files: &[(&str, Vec<u8>)]) -> udf::UdfFs {
     let files: Vec<FileSpec> = files
         .iter()
         .enumerate()
-        .map(|(i, (name, di_name))| {
-            let xml = format!("<x><di:name>{di_name}</di:name></x>").into_bytes();
-            file_with(name, 104 + i as u32, 50000 + i as u32 * 10, xml, false)
+        .map(|(i, (name, xml))| {
+            file_with(
+                name,
+                104 + i as u32,
+                50000 + i as u32 * 10,
+                xml.clone(),
+                false,
+            )
         })
         .collect();
     let dir = |name: &str, icb_lba: u32, files: Vec<FileSpec>, subdirs: Vec<DirSpec>| DirSpec {
@@ -3696,4 +3712,58 @@ fn a_remembered_fallback_resolution_is_charged_once() {
     };
     let (first, second) = (cost(), cost());
     assert_eq!(first - second, std::mem::size_of::<Extent>());
+}
+
+#[test]
+fn a_dts_hd_combo_rate_is_declared_at_the_extension_s_rate() {
+    let mut disc = MemDisc::new();
+    let udf = make_bdmv_fs(&mut disc, &[("00001", 100, 400, 5000)]);
+    let mpls = build_mpls(
+        &[PiSpec {
+            clip_id: *b"00001",
+            in_time: 0,
+            out_time: 60 * 45000,
+        }],
+        (1, 2, 0, 0, 0, 0, 0, 0),
+        &[
+            se_raw(0x1011, &[0x1B, 0x63]),
+            se_raw(0x1100, &[0x86, 0x6E, b'e', b'n', b'g']), // 48/96 kHz
+            se_raw(0x1101, &[0x86, 0x6C, b'e', b'n', b'g']), // 48/192 kHz
+        ],
+        &[],
+    );
+    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+        .expect("scan")
+        .expect("title");
+    let rates: Vec<_> = t.audio_streams().map(|a| a.sample_rate).collect();
+    assert_eq!(rates, [SampleRate::S48_96, SampleRate::S48_192]);
+    assert_eq!(
+        rates.iter().map(SampleRate::hz).collect::<Vec<_>>(),
+        [96_000.0, 192_000.0]
+    );
+}
+
+#[test]
+fn a_disc_title_is_cut_to_a_bounded_length() {
+    let mut disc = MemDisc::new();
+    let name = "A".repeat(10_000);
+    let udf = meta_fs(&mut disc, &[("bdmt_eng.xml", name.as_str())]);
+    let title = Disc::read_meta_title(&mut disc, &udf).expect("title");
+    assert_eq!(title.chars().count(), 255);
+}
+
+#[test]
+fn a_utf16_disc_title_is_read() {
+    let mut disc = MemDisc::new();
+    let mut xml = vec![0xFF, 0xFE];
+    xml.extend(
+        "<x><di:name>The Film</di:name></x>"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes),
+    );
+    let udf = meta_fs_bytes(&mut disc, &[("bdmt_eng.xml", xml)]);
+    assert_eq!(
+        Disc::read_meta_title(&mut disc, &udf).as_deref(),
+        Some("The Film")
+    );
 }

@@ -1593,3 +1593,106 @@ fn a_dvd_clock_join_drops_the_leading_b_pictures_of_an_open_gop() {
     );
     assert_eq!(dvd_join_types([(0, 4), (100, 4)], 6006), [I, P, I, B, B, P]);
 }
+
+// An HD DVD title whose video PID is `pid`, fed `packets`: the video payloads that come out.
+// MPEG-2, which needs no access-unit assembly, so each packet is one frame.
+fn hd_dvd_feed(
+    pid: u16,
+    packets: Vec<PsPacket>,
+) -> (Vec<Vec<u8>>, Vec<crate::testlog::CapturedEvent>) {
+    let mut title = DiscTitle::empty();
+    title.content_format = crate::disc::ContentFormat::MpegPs;
+    title.streams.push(crate::disc::Stream::Video(VideoStream {
+        pid,
+        codec: Codec::Mpeg2,
+        resolution: Resolution::R1080p,
+        frame_rate: FrameRate::F23_976,
+        hdr: HdrFormat::Sdr,
+        color_space: ColorSpace::Bt709,
+        display_aspect: None,
+        secondary: false,
+        label: Default::default(),
+        measured_cicp: None,
+    }));
+    let parsers: Vec<(u16, Box<dyn CodecParser>)> = vec![(
+        pid,
+        Box::new(CountingParser {
+            per_pes: 1,
+            flush_n: 0,
+            cp: None,
+        }),
+    )];
+    let (mut stream, tx) = make_stream(title, parsers, vec![(pid, 0usize)]);
+    tx.send(DemuxBatch::Ps(packets)).unwrap();
+    tx.send(DemuxBatch::Eof).unwrap();
+    crate::testlog::capture(|| {
+        let mut out = Vec::new();
+        while let Some(f) = stream.read().unwrap() {
+            out.push(f.data);
+        }
+        out
+    })
+}
+
+fn warns_saying(events: &[crate::testlog::CapturedEvent], text: &str) -> usize {
+    events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.message().contains(text))
+        .count()
+}
+
+#[test]
+fn an_hd_dvd_sub_video_is_left_out() {
+    let (out, events) = hd_dvd_feed(
+        0xE0,
+        vec![
+            ext_packet(0xE1, vec![1]),
+            ext_packet(0xE0, vec![2]),
+            ext_packet(0xE1, vec![3]),
+            ext_packet(0xE0, vec![4]),
+        ],
+    );
+    assert_eq!(out, [vec![2], vec![4]]);
+    assert_eq!(
+        warns_saying(&events, "second video stream"),
+        1,
+        "{events:?}"
+    );
+}
+
+#[test]
+fn an_hd_dvd_main_video_is_routed_by_its_own_stream_id() {
+    let packets = vec![ext_packet(0xE3, vec![1]), ext_packet(0xE2, vec![2])];
+    let (out, _) = hd_dvd_feed(0xE2, packets);
+    assert_eq!(out, [vec![2]]);
+}
+
+#[test]
+fn an_hd_dvd_vc1_title_leaves_plain_video_out() {
+    let mut vc1 = ext_packet(0xFD, vec![2]);
+    vc1.sub_stream_id = Some(0x55);
+    let (out, _) = hd_dvd_feed(0xFD55, vec![ext_packet(0xE1, vec![1]), vc1]);
+    assert_eq!(out, [vec![2]]);
+}
+
+#[test]
+fn an_hd_dvd_video_that_changes_stream_id_is_followed() {
+    // Sixteen of these reach exactly 1 MiB: the seventeenth is followed.
+    let mut packets = vec![ext_packet(0xE0, vec![1])];
+    packets.extend((100..118).map(|i| ext_packet(0xE2, vec![i; 65_536])));
+    let (out, events) = hd_dvd_feed(0xE0, packets);
+    assert_eq!(out.iter().map(|d| d[0]).collect::<Vec<_>>(), [1, 116, 117]);
+    assert_eq!(warns_saying(&events, "moved"), 1, "{events:?}");
+}
+
+#[test]
+fn an_hd_dvd_video_returns_to_its_own_stream_id_at_once() {
+    let mut packets = vec![ext_packet(0xE0, vec![1])];
+    packets.extend((100..117).map(|i| ext_packet(0xE1, vec![i; 65_536])));
+    packets.push(ext_packet(0xE0, vec![2]));
+    packets.push(ext_packet(0xE1, vec![200; 65_536]));
+    packets.push(ext_packet(0xE0, vec![3]));
+    let (out, events) = hd_dvd_feed(0xE0, packets);
+    assert_eq!(out.iter().map(|d| d[0]).collect::<Vec<_>>(), [1, 116, 2, 3]);
+    assert_eq!(warns_saying(&events, "back on"), 1, "{events:?}");
+}

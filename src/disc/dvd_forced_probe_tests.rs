@@ -332,6 +332,18 @@ fn a_cut_probe_asserts_nothing_and_is_read_again() {
     }
 }
 
+// A unit with filler ahead of its command sequences, every offset moved on.
+fn long_spu(start: u8, filler: impl Fn(usize) -> u8) -> Vec<u8> {
+    let mut long = spu(start);
+    let last = usize::from(u16::from_be_bytes([long[10], long[11]]));
+    long.splice(8..8, (0..200).map(filler));
+    for at in [0, 2, 210, last + 202] {
+        let moved = u16::from_be_bytes([long[at], long[at + 1]]) + 200;
+        long[at..at + 2].copy_from_slice(&moved.to_be_bytes());
+    }
+    long
+}
+
 // The units sit in CSS ciphertext, past byte 0x80 of their sectors.
 #[test]
 fn a_scrambled_title_is_descrambled_for_the_probe() {
@@ -348,14 +360,7 @@ fn a_scrambled_title_is_descrambled_for_the_probe() {
     crib[0x54..0x59].copy_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55]);
     crate::css::lfsr::scramble_sector(&key, &mut crib);
 
-    // The forced unit with filler ahead of its command sequences, every offset moved on.
-    let mut long = spu(FSTA_DSP);
-    let last = usize::from(u16::from_be_bytes([long[10], long[11]]));
-    long.splice(8..8, [0x11u8; 200]);
-    for at in [0, 2, 210, last + 202] {
-        let moved = u16::from_be_bytes([long[at], long[at + 1]]) + 200;
-        long[at..at + 2].copy_from_slice(&moved.to_be_bytes());
-    }
+    let long = long_spu(FSTA_DSP, |_| 0x11);
     assert_eq!(spu_start(&long), Some(SpuStart::Forced));
     let mut pack = sector(0x20, &long);
     crate::css::lfsr::scramble_sector(&key, &mut pack);
@@ -368,4 +373,19 @@ fn a_scrambled_title_is_descrambled_for_the_probe() {
 fn titles_on_their_own_cells_are_all_probed() {
     let lists: Vec<_> = (0..5).map(|i| vec![(i * 2048, 2048)]).collect();
     assert_eq!(probe_titles(&lists), (5 * 2048, 0));
+}
+
+#[test]
+fn a_track_with_an_undecryptable_pack_is_not_called_forced() {
+    // No periodic run ahead of 0x80, so no crib; only the scramble bits are set.
+    let mut lost = sector(0x20, &long_spu(STA_DSP, |i| ((i * 37 + 11) % 251) as u8));
+    lost[0x14] |= 0x30;
+    let sectors = [sector(0x20, &spu(FSTA_DSP)), lost];
+    assert_eq!(probed(&sectors, &[0x20], None), vec![false]);
+}
+
+#[test]
+fn titles_recut_by_a_sector_share_the_repeat_budget() {
+    let lists: Vec<_> = (0..5).map(|i| vec![(i, 2048)]).collect();
+    assert_eq!(probe_titles(&lists), (3 * 2048, 1));
 }

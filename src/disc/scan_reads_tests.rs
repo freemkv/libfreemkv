@@ -190,3 +190,13 @@ fn a_stop_during_the_known_good_probe_ends_the_reading() {
         assert!(matches!(&r, Err(e) if e.code() == stop().code()), "{r:?}");
     }
 }
+
+#[test]
+fn a_read_past_the_buffer_is_repeated_too() {
+    let mut src = faulty(&[BAD], timed_out, 0, AfterFault::Clears);
+    let mut buffered = BufferedSectorReader::new(&mut src, 16);
+    let mut buf = [0u8; SECTOR_BYTES];
+    let r = ScanReads::buffered(&mut buffered).read_sectors_fua(BAD, 1, &mut buf, true, true);
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(src.reads, [BAD, BAD]);
+}

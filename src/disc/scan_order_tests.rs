@@ -1069,6 +1069,9 @@ fn scan_with_final_check() {
         .with_inner(Box::new(ake(bd_disc(None), 0x0040)))
         .cancel_on(nth(last, |_| true), &h);
     let mut drive = Drive::from_transport(Box::new(t));
+    drive.set_bus_stage(crate::sector::bus_removal::BusStage::from_read_data_key(
+        Some([7; 16]),
+    ));
     let r = Disc::scan(&mut drive, &with_halt(&h));
     assert!(
         matches!(r, Err(Error::Halted)),
@@ -1076,6 +1079,10 @@ fn scan_with_final_check() {
         r.map(|d| d.titles.len())
     );
     assert_eq!(fake.log().len(), last);
+    assert!(matches!(
+        drive.take_bus_stage().0,
+        crate::sector::bus_removal::BusStage::AacsHostKey(_)
+    ));
 }
 
 // A key source that records whether the drive's Liveness was busy while it ran.
@@ -1624,4 +1631,21 @@ fn identify_does_not_use_the_last_disc_s_bus_key() {
     let id = Disc::identify(&mut rig.drive).expect("identify");
     assert_eq!(id.volume_id, want.volume_id);
     assert_eq!(id.capacity_sectors, want.capacity_sectors);
+}
+
+#[test]
+fn the_key_files_are_not_read_through_the_last_disc_s_bus_key() {
+    use crate::sector::bus_removal::{BusMap, BusStage};
+    let mut fresh = Rig::new(bd_disc(Some(false)), |_| {});
+    let want = Disc::read_aacs_inputs_from_drive(&mut fresh.drive).expect("key files");
+    let mut rig = Rig::new(bd_disc(Some(false)), |_| {});
+    rig.drive
+        .set_bus_stage(BusStage::from_read_data_key(Some([7; 16])));
+    rig.drive
+        .set_bus_map(Arc::new(BusMap::new(vec![], &[(0, u32::MAX)])));
+    let got = Disc::read_aacs_inputs_from_drive(&mut rig.drive).expect("key files");
+    assert_eq!(got, want);
+    let wired = rig.drive.take_bus_stage();
+    assert!(matches!(wired.0, BusStage::AacsHostKey(_)));
+    assert!(wired.1.is_some());
 }
