@@ -522,6 +522,15 @@ pub(crate) fn coded_picture_size(codec: Codec, record: &[u8]) -> Option<(u32, u3
     }
 }
 
+/// The lines of a picture stored in whole macroblocks: 1088 for 1080, 2176 for 2160.
+pub(crate) fn picture_lines(w: u32, h: u32) -> u32 {
+    match (w, h) {
+        (1440 | 1920, 1088) => 1080,
+        (3840, 2176) => 2160,
+        _ => h,
+    }
+}
+
 /// The coded size and display shape of a video track where both are known: a stated aspect,
 /// or a coded size that keeps the nominal shape. `None`: the writer keeps its own rule.
 pub(crate) fn settled_picture(v: &VideoStream, private: &[u8]) -> Option<((u32, u32), (u32, u32))> {
@@ -531,8 +540,7 @@ pub(crate) fn settled_picture(v: &VideoStream, private: &[u8]) -> Option<((u32, 
         Codec::Vc1 => vc1::parse_vc1_resolution(vc1::seq_header_in(private)?)?,
         codec => coded_picture_size(codec, private)?,
     };
-    // 1088 is 1080 lines in whole macroblocks.
-    let size = (w, if h == 1088 { 1080 } else { h });
+    let size = (w, picture_lines(w, h));
     if !(1..=0xFFFF).contains(&size.0) || !(1..=0xFFFF).contains(&size.1) {
         return None;
     }

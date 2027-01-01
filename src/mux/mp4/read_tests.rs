@@ -3652,6 +3652,8 @@ fn a_size_off_its_bucket_is_declared() {
     };
     assert_eq!(declared(1280, 704), Some((1280, 704)));
     assert_eq!(declared(1920, 1080), None);
+    assert_eq!(declared(2560, 1088), Some((2560, 1088)));
+    assert_eq!(declared(3840, 2176), None);
     assert_eq!(declared(1920, 1088), None);
 }
 
