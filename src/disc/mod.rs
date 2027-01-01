@@ -3160,7 +3160,7 @@ impl Disc {
         opts: &ScanOptions,
         udf_fs: udf::UdfFs,
     ) -> Result<Self> {
-        let mut reads = ScanReads::new(reader);
+        let mut reads = ScanReads::new(reader).with_halt(opts.halt.as_ref());
         let aacs = if aacs_dir_present(&udf_fs) {
             match encrypt::capture(&mut reads, &udf_fs, encrypt::CaptureFrom::Image) {
                 Ok(cap) => Some((cap, encrypt::BusOutcome::FileOrIso)),
