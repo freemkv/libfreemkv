@@ -204,7 +204,8 @@ pub struct PgsParser {
     /// byte 0 on every PES — that rescan is O(n^2) in the number of appends
     /// (L026). Reset whenever `pending` is assigned a fresh set.
     scan_offset: usize,
-    /// A gap was seen: discard segments until the next PCS starts a display set.
+    /// Discard segments until the next timed PCS starts a display set: after a gap, a PCS cut
+    /// short or without a timestamp, and a set over the size cap.
     skip_to_pcs: bool,
     /// Display sets left out so far; reported at the end of the stream.
     dropped: u64,

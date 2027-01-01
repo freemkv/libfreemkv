@@ -338,9 +338,9 @@ impl CodecParser for LpcmParser {
         if (layout_changed || depth != ob) && !std::mem::replace(&mut self.format_warned, true) {
             tracing::warn!(target: "mux", pid = pes.pid, channels, rate, bits = ob * 8, "LPCM format changed mid-stream; the track keeps the first: another depth is converted; on Blu-ray another channel count or rate is dropped");
         }
-        // Widening loses nothing. Cutting 24 bits to 16 loses the low byte: reported once below.
+        // Channel count or rate only: another depth is converted, not counted.
         self.changes += u64::from(layout_changed);
-        if self.bd && layout != (channels, rate) {
+        if self.bd && layout_changed {
             // Samples in another layout would play as noise.
             self.carry.clear();
             let frames = (pes.data.len() - hdr) / unit * unit_frames;
@@ -393,7 +393,8 @@ impl CodecParser for LpcmParser {
             self.carry.clear();
         }
         self.samples_since_anchor = (data.len() / (channels * ob)) as u64;
-        // The track cannot carry the low byte. All zero there, it was 16-bit audio to begin with.
+        // Widening loses nothing. Cutting 24 bits to 16 loses the low byte, unless it is all
+        // zero (16-bit audio to begin with): reported once.
         if ob > depth && !self.cut_warned && data.as_chunks::<3>().0.iter().any(|s| s[2] != 0) {
             self.cut_warned = true;
             tracing::warn!(target: "mux", pid = pes.pid, "LPCM: 24-bit audio on a track that began as 16-bit loses its low byte");
