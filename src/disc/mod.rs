@@ -11,7 +11,7 @@
 mod bluray;
 pub(crate) use bluray::MPLS_TICKS_PER_SEC;
 mod dvd;
-pub(crate) use dvd::is_nav_pack;
+pub(crate) use dvd::{is_nav_pack, nav_pack_lbn};
 pub(crate) mod dvd_audio_probe;
 pub(crate) mod dvd_forced_probe;
 mod encrypt;

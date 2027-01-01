@@ -422,7 +422,7 @@ fn part_start(part: &FileNode) -> Option<u32> {
         .0
         .iter()
         .position(|s| crate::disc::is_nav_pack(s))?;
-    be_u32(&head[i * SECTOR..], 0x40B)?.checked_sub(i as u32)
+    crate::disc::nav_pack_lbn(&head[i * SECTOR..]).and_then(|n| n.checked_sub(i as u32))
 }
 
 // The head of the file the scanner will take a set's VOB offsets from: the IFO, or its BUP when
