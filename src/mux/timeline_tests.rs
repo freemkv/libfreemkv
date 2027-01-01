@@ -1659,3 +1659,121 @@ fn extreme_video_pts_does_not_overflow_the_epoch_bump() {
     assert_eq!(out, -1);
     assert_eq!(tc.high_ns, Some(i64::MAX));
 }
+
+// Clips `(in, out, feed span)`, marks in 45 kHz ticks.
+fn marked(list: &[(u32, u32, Option<(u64, u64)>)]) -> Vec<crate::disc::Clip> {
+    list.iter()
+        .enumerate()
+        .map(|(i, &(in_time, out_time, feed_span))| crate::disc::Clip {
+            marks_on_pes_clock: true,
+            feed_span,
+            clip_id: format!("{i}").into(),
+            in_time,
+            out_time,
+            duration_secs: 0.0,
+            source_packets: 0,
+        })
+        .collect()
+}
+
+// A forward step over 10 s is kept as a gap, and said once.
+#[test]
+fn a_long_forward_jump_is_reported() {
+    let mut tc = TimelineContinuity::new();
+    let raw = [0, S, 2000 * S, 2001 * S];
+    let (out, ev) = crate::testlog::capture(|| {
+        raw.iter()
+            .map(|&p| adj_video(&mut tc, p))
+            .collect::<Vec<i64>>()
+    });
+    assert_eq!(out, raw);
+    let warns = ev
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.message().contains("jump forward"))
+        .count();
+    assert_eq!(warns, 1, "{ev:?}");
+}
+
+#[test]
+fn one_damaged_timestamp_does_not_shift_the_rest() {
+    let mut tc = TimelineContinuity::new();
+    let step = 42_000_000;
+    let mut raw: Vec<i64> = (0..20).map(|i| i * step).collect();
+    raw.push(600 * S);
+    raw.extend((20..40).map(|i| i * step));
+    let out: Vec<i64> = raw.iter().map(|&p| adj_video(&mut tc, p)).collect();
+    assert_eq!(out, raw);
+    assert_eq!(tc.offset_ns, 0);
+}
+
+#[test]
+fn leading_b_pictures_of_a_new_epoch_land_after_the_last_one() {
+    let t = 40_000_000;
+    let mut tc = TimelineContinuity::new();
+    let first: Vec<i64> = [0, 3 * t, t, 2 * t]
+        .iter()
+        .map(|&p| adj_video(&mut tc, 100 * S + p))
+        .collect();
+    let end = first.iter().copied().max().unwrap();
+    for p in [2 * t, 0, t, 5 * t] {
+        let out = adj_video(&mut tc, p);
+        assert!(out > end, "raw {p} landed at {out}, not after {end}");
+    }
+}
+
+// Contiguous marks: a B-picture just before the next IN belongs to the clip still playing.
+#[test]
+fn a_b_picture_before_a_contiguous_join_is_kept() {
+    let clips = marked(&[(0, 4_500_000, None), (4_500_000, 9_000_000, None)]);
+    let mut plan = SeamPlan::from_clips(&clips).expect("plan");
+    let ms = |m: i64| m * 1_000_000;
+    let out: Vec<i64> = [99_960, 99_880, 99_920, 100_040]
+        .iter()
+        .map(|&p| {
+            plan.place(ms(p), 0, true, None)
+                .unwrap_or_else(|| panic!("{p} ms dropped"))
+        })
+        .collect();
+    assert!(
+        out[1] < out[2] && out[2] < out[0] && out[0] < out[3],
+        "{out:?}"
+    );
+}
+
+#[test]
+fn one_wild_timestamp_does_not_strand_a_track() {
+    let list: Vec<(u32, u32, Option<(u64, u64)>)> = (0..10u32)
+        .map(|i| (i * 4_500_000, (i + 1) * 4_500_000, None))
+        .collect();
+    let mut plan = SeamPlan::from_clips(&marked(&list)).expect("plan");
+    assert_eq!(plan.place(50 * S, 1, false, None), Some(50 * S));
+    assert_eq!(plan.place(5000 * S, 1, false, None), None);
+    let next = 50 * S + 30_000_000;
+    assert_eq!(plan.place(next, 1, false, None), Some(next));
+}
+
+// A, S, B, S, C: S is read once, at its first showing.
+#[test]
+fn a_clip_repeated_later_keeps_the_plan() {
+    const M: u64 = 1_000_000;
+    let shared = (45_000, 135_000, Some((M, 2 * M)));
+    let clips = marked(&[
+        (45_000, 495_000, Some((0, M))),
+        shared,
+        (45_000, 495_000, Some((2 * M, 3 * M))),
+        shared,
+        (45_000, 495_000, Some((3 * M, 4 * M))),
+    ]);
+    let mut plan = SeamPlan::from_clips(&clips).expect("the repeat keeps the plan");
+    assert!(plan.spans_trusted);
+    assert_eq!(plan.place(S, 0, true, Some(2 * M + M / 2)), Some(12 * S));
+    assert_eq!(plan.place(S, 0, true, Some(3 * M + M / 2)), Some(24 * S));
+}
+
+// A leading B predicting from a leading reference that was trimmed goes with it.
+#[test]
+fn a_leading_picture_whose_leading_reference_was_trimmed_goes_too() {
+    use CodingType::*;
+    let (kept, _) = place_run(&[(S + 3 * F, true, I), (S - F, false, P), (S + F, false, B)]);
+    assert_eq!(kept, [true, false, false]);
+}

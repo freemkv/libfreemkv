@@ -53,3 +53,22 @@ fn an_image_and_its_folder_name_a_title_alike() {
     let scanned = ScannedTitle::of(&disc("GREENLAND", Some("Greenland")), 0).unwrap();
     assert_eq!(scanned.disc_name.as_deref(), Some("Greenland"));
 }
+
+// An empty volume id is no name: the title keeps its playlist name.
+#[test]
+fn a_nameless_disc_keeps_the_playlist_name() {
+    let mut session = crate::session::DiscSession::from_parts_for_test(Some(disc("", None)), None);
+    assert_eq!(Source::from_session(&mut session).title_name(), None);
+}
+
+#[test]
+fn a_stop_of_the_run_wins_over_the_probes_own_token() {
+    let halt = crate::halt::Halt::new();
+    halt.cancel();
+    let probe = ScanOptions {
+        halt: Some(crate::halt::Halt::new()),
+        ..Default::default()
+    };
+    let opened = open_source("mkv:///x.mkv", probe, &Ctx::new(halt));
+    assert!(matches!(opened, Err(Error::Halted)));
+}

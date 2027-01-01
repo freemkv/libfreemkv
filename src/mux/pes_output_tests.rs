@@ -86,3 +86,71 @@ fn a_failed_open_keeps_a_file_renamed_in_before_the_identity_is_read() {
     assert!(r.is_err());
     assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
 }
+
+// A title `mpg://` or `mp4://` refuses costs nothing: the file already there is untouched.
+#[test]
+fn a_refused_title_leaves_the_existing_file_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["t.mpg", "t.mp4"] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, b"earlier").unwrap();
+        let out = match name {
+            "t.mpg" => PesOutput::Mpg(&path),
+            _ => PesOutput::Mp4(&path),
+        };
+        assert!(out.open(&DiscTitle::empty(), None, None).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"earlier", "{name}");
+    }
+}
+
+#[test]
+fn a_track_the_container_cannot_carry_is_logged() {
+    use crate::disc::{
+        AudioChannels, AudioStream, Codec, ColorSpace, FrameRate, HdrFormat, LabelPurpose,
+        Resolution, SampleRate, Stream, SubtitleStream, VideoStream,
+    };
+    let mut title = DiscTitle::empty();
+    title.streams = vec![
+        Stream::Video(VideoStream {
+            pid: 0x1011,
+            codec: Codec::Mpeg2,
+            resolution: Resolution::R480i,
+            frame_rate: FrameRate::F29_97,
+            hdr: HdrFormat::Sdr,
+            color_space: ColorSpace::Bt709,
+            display_aspect: None,
+            secondary: false,
+            label: Default::default(),
+            measured_cicp: None,
+        }),
+        Stream::Audio(AudioStream {
+            pid: 0x1100,
+            codec: Codec::TrueHd,
+            channels: AudioChannels::Surround51,
+            language: "eng".into(),
+            sample_rate: SampleRate::S48,
+            secondary: false,
+            purpose: LabelPurpose::Normal,
+            label: Default::default(),
+        }),
+        Stream::Subtitle(SubtitleStream {
+            pid: 0x1200,
+            codec: Codec::Pgs,
+            language: "eng".into(),
+            forced: false,
+            qualifier: crate::disc::LabelQualifier::None,
+            codec_data: None,
+        }),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.mpg");
+    let (opened, ev) =
+        crate::testlog::capture(|| PesOutput::Mpg(&path).open(&title, None, None).map(drop));
+    opened.unwrap();
+    let left: Vec<_> = ev
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.message().contains("left out"))
+        .filter_map(|e| e.field("stream"))
+        .collect();
+    assert_eq!(left, ["1", "2"], "{ev:?}");
+}

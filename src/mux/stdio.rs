@@ -5,7 +5,15 @@
 
 use super::meta;
 use crate::disc::DiscTitle;
+use crate::halt::Halt;
 use std::io::{self, Read, Write};
+
+#[cfg(test)]
+thread_local! {
+    // The bytes the next `input_staged` reads instead of stdin.
+    static TEST_STDIN: std::cell::RefCell<Option<Box<dyn Read + Send + Sync>>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 /// Stdio stream — reads PES from stdin, writes PES to stdout.
 /// FMKV metadata header is written/read automatically.
@@ -32,14 +40,29 @@ pub struct StdioStream {
 impl StdioStream {
     /// Create a stdio stream for reading (stdin).
     pub fn input() -> Self {
-        Self::input_staged(false)
-    }
-
-    // `input` whose decryption stage passes ciphertext when `raw`.
-    pub(crate) fn input_staged(raw: bool) -> Self {
         Self::from_reader(Box::new(crate::sector::stage::Stage::lazy(
             io::stdin(),
-            raw,
+            false,
+        )))
+    }
+
+    // The `stdio://` input of a run: ciphertext passes when `raw`.
+    pub(crate) fn input_staged(raw: bool, halt: Halt) -> io::Result<Self> {
+        #[cfg(test)]
+        if let Some(input) = TEST_STDIN.with(|s| s.borrow_mut().take()) {
+            return Self::over(input, raw, halt);
+        }
+        Self::over(io::stdin(), raw, halt)
+    }
+
+    // The input over `input`, standing in for stdin.
+    pub(crate) fn over(
+        input: impl Read + Send + Sync + 'static,
+        raw: bool,
+        _halt: Halt,
+    ) -> io::Result<Self> {
+        Ok(Self::from_reader(Box::new(
+            crate::sector::stage::Stage::lazy(input, raw),
         )))
     }
 

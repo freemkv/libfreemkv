@@ -713,6 +713,35 @@ fn ps_routing_uses_dvd_pid_and_drops_unmappable() {
     assert!(stream.read().unwrap().is_none(), "unmappable PS dropped");
 }
 
+// `Diag::skip_parse` bypasses the program-stream parsers too.
+#[test]
+fn skip_parse_bypasses_the_ps_parsers() {
+    let parsers: Vec<(u16, Box<dyn CodecParser>)> = vec![(
+        0xBD80,
+        Box::new(CountingParser {
+            per_pes: 2,
+            flush_n: 0,
+            cp: None,
+        }),
+    )];
+    let (mut stream, tx) = make_stream(DiscTitle::empty(), parsers, vec![(0xBD80, 1)]);
+    stream.skip_parse = true;
+    let packet = PsPacket {
+        source: None,
+        stream_id: 0xBD,
+        sub_stream_id: Some(0x80),
+        pts: Some(90_000),
+        dts: None,
+        data: vec![0x12, 0x34],
+    };
+    tx.send(DemuxBatch::Ps(vec![packet])).unwrap();
+    tx.send(DemuxBatch::Eof).unwrap();
+
+    let f = stream.read().unwrap().expect("one frame per packet");
+    assert_eq!((f.track, f.data), (1, vec![0x12, 0x34]));
+    assert!(stream.read().unwrap().is_none(), "no parser ran");
+}
+
 // Frames the B1 gates dropped count as errors (as on the live DiscStream), but
 // are not lost read bytes: lost_bytes stays the blanked-unit total.
 #[test]
@@ -760,6 +789,36 @@ fn dropped_ps_packets_warn_once_per_stream() {
         .filter(|e| e.message().contains("packets=40"))
         .count();
     assert_eq!(tally, 3, "each stream's drop count is reported at EOF");
+}
+
+// An `mpg://` title's tracks come from its head: one appearing later is reported at EOF.
+#[test]
+fn an_mpg_reports_undeclared_streams_at_eof() {
+    let (stream, tx) = make_stream(DiscTitle::empty(), Vec::new(), Vec::new());
+    let mut stream = stream.with_video_stream_id(Some(0xE0));
+    let pkt = |stream_id, sub_stream_id| PsPacket {
+        source: None,
+        stream_id,
+        sub_stream_id,
+        pts: None,
+        dts: None,
+        data: vec![0x0B, 0x77],
+    };
+    let mut batch = Vec::new();
+    for _ in 0..40 {
+        batch.push(pkt(0xBD, Some(0x81)));
+        batch.push(pkt(0xBD, Some(0x82)));
+        batch.push(pkt(0xC8, None));
+    }
+    tx.send(DemuxBatch::Ps(batch)).unwrap();
+    tx.send(DemuxBatch::Eof).unwrap();
+    let (_, ev) = crate::testlog::capture(|| while stream.read().unwrap().is_some() {});
+    let tally = ev
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.message().contains("left out"))
+        .filter(|e| e.field("packets") == Some("40"))
+        .count();
+    assert_eq!(tally, 3, "{ev:?}");
 }
 
 // Design §2.3 "Reader side (L3)" (MPG2-7): one AUD per field splits a PAFF field pair
