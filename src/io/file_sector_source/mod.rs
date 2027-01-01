@@ -62,12 +62,10 @@ fn resolve_read_drop_chunk(mib: Option<u64>) -> u64 {
         .unwrap_or(READ_DROP_CHUNK_BYTES_DEFAULT)
 }
 
-/// SectorSource backed by a file (ISO image). Every `read_sectors`
-/// call is one positioned read (`pread`) against the underlying file
-/// — kernel readahead handles prefetch, and every
-/// `READ_DROP_CHUNK_BYTES_DEFAULT` bytes of consumed data the
-/// platform's `DONTNEED` hook drops the consumed window from the
-/// page cache to bound memory pressure.
+/// SectorSource backed by a file (ISO image). Every `read_sectors` call is one positioned
+/// read (`pread`) against the underlying file: kernel readahead handles prefetch. After each
+/// 32 MiB of consumed data (or `FREEMKV_READ_DROP_CHUNK_MIB`) the platform's `DONTNEED` hook
+/// drops the consumed window from the page cache to bound memory pressure.
 pub struct FileSectorSource {
     file: File,
     /// Total file size in sectors. Constant after construction;

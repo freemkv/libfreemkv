@@ -203,11 +203,11 @@ pub const DEFAULT_PIPELINE_DEPTH: usize = 4;
 /// running while a slow flush (`sync_file_range`, NFS drain) blocks the consumer.
 pub const WRITE_PIPELINE_DEPTH: usize = 16;
 
-/// Channel depth for write-through pipelines. Each `send` fully
-/// drains before the next can enqueue. Use this when the producer
-/// must observe consumer side-effects (e.g. mapfile state) before
-/// emitting the next item. Used by `freemkv_engine::recovery::patch` — the
-/// recovery strategy moved to that crate in 1.6.0, so there is no `patch` here.
+/// Channel depth for write-through pipelines: the producer is never more than two items
+/// ahead. When `send` returns, every item before the last two sent has been applied; the
+/// last but one may still be in [`Sink::apply`] and the last is queued. A producer that
+/// needs an item's side effects (e.g. mapfile state) must wait for them itself. Used by
+/// `freemkv_engine::recovery::patch`.
 pub const WRITE_THROUGH_DEPTH: usize = 1;
 
 /// Outcome of [`Sink::apply`]: either keep feeding items

@@ -35,20 +35,14 @@ const GROW_P95_MAX_MS: u64 = WAIT_AFTER_TIMEOUT.as_millis() as u64 / 16;
 const LATE_WAIT: Duration = Duration::from_secs(1);
 
 pub(crate) struct WritebackPipeline {
-    /// Aliases the wrapping `WritebackFile::file`. Only valid for the
-    /// lifetime of that struct — moving the `File` independently
-    /// would silently UAF this fd. The pipeline is a private field of
-    /// `WritebackFile` and never exposed outside that wrapper, which
-    /// is what keeps the alias sound.
+    /// Aliases the wrapping `WritebackFile::file`, unchecked: valid only while that file is
+    /// open. The pipeline is a private field of `WritebackFile`, whose drop closes the file
+    /// only after its last call here (`take_handle`).
     fd: RawFd,
-    /// An owned clone of the file descriptor, held so that any
-    /// leaked WAIT_AFTER worker thread retains a valid reference to
-    /// the underlying file description for the duration of its
-    /// syscall — even if the original `WritebackFile` is closed first
-    /// and the OS reuses its fd number. `None` only when `try_clone`
-    /// failed at construction (rare); the pipeline falls back to the
-    /// pre-clone `fd` integer in that case, which carries the original
-    /// fd-reuse risk but is no worse than the previous behaviour.
+    /// An owned clone of the file, so a leaked WAIT_AFTER worker keeps a valid file
+    /// description even if the `WritebackFile` is closed first and the OS reuses its fd
+    /// number. `None` if `try_clone` failed at construction (rare: workers then use the raw
+    /// `fd`, with that reuse risk), and after `take_handle`: no wait may follow that.
     wait_file: Option<File>,
     chunk_bytes: u64,
     last_flush_pos: u64,
@@ -160,7 +154,8 @@ impl WritebackPipeline {
         }
     }
 
-    /// The pipeline's own handle, for an owner that closes its files elsewhere.
+    /// The pipeline's own handle, for an owner that closes its files elsewhere. The last call
+    /// on a pipeline: its `fd` may be closed from here on.
     pub(crate) fn take_handle(&mut self) -> Option<File> {
         self.wait_file.take()
     }

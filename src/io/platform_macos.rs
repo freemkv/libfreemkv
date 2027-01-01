@@ -11,14 +11,12 @@ pub(crate) const F_PREALLOCATE: libc::c_int = 42;
 /// Anchor preallocation at the current physical EOF.
 pub(crate) const F_PEOFPOSMODE: libc::c_int = 3;
 
-/// Prefer a contiguous allocation. Call sites OR this together with
-/// `F_ALLOCATEALL` on the first attempt; on failure they fall back to
-/// `F_ALLOCATEALL` alone.
+/// Allocate contiguous space. Call sites OR this together with `F_ALLOCATEALL` on the first
+/// attempt; on failure they retry with `F_ALLOCATEALL` alone, which allows fragments.
 pub(crate) const F_ALLOCATECONTIG: libc::c_uint = 0x0000_0002;
 
-/// Allow non-contiguous allocation. Stronger guarantee than just
-/// asking for `F_ALLOCATECONTIG` because the kernel will piece
-/// together fragments rather than failing.
+/// Allocate all the requested space or none. It says nothing about contiguity: only
+/// `F_ALLOCATECONTIG` asks for that.
 pub(crate) const F_ALLOCATEALL: libc::c_uint = 0x0000_0004;
 
 /// `fstore_t` from `sys/fcntl.h`. `repr(C)` because we hand it to
