@@ -268,13 +268,15 @@ impl AudioFrames {
     ) -> Vec<Frame> {
         let mut frames = Vec::new();
         let mut consumed = 0;
+        // Bytes that may be searched for twin candidates, so crafted input stays linear.
+        let mut twin_budget = 4 * self.buf.len() + 64 * 1024;
         while self.buf.len() - consumed >= min_header {
             let data = &self.buf.as_slice()[consumed..];
             let sync = data[0] == 0xff && data[1] & self.sync.mask == self.sync.mask;
             let Some(chained) = self.chains(data, min_header, eos) else {
                 break;
             };
-            let (twin, veto) = self.coterminal(data, consumed);
+            let (twin, veto) = self.coterminal(data, consumed, &mut twin_budget);
             if veto.is_some() {
                 self.veto_end = veto;
             }
@@ -335,7 +337,7 @@ impl AudioFrames {
     // Two AUs cannot end at one byte. While resyncing, a candidate with another header inside it
     // ending where it ends is ambiguous (either may be a false header in corrupt payload), so
     // both are refused: one good frame lost rather than a junk AU emitted.
-    fn coterminal(&self, data: &[u8], at: usize) -> (bool, Option<usize>) {
+    fn coterminal(&self, data: &[u8], at: usize, budget: &mut usize) -> (bool, Option<usize>) {
         if self.resync.is_none() && !self.unlocked {
             return (false, None);
         }
@@ -346,6 +348,11 @@ impl AudioFrames {
             return (true, None);
         }
         let span = data.len().min(n);
+        // Out of budget: not searched, so a chained frame stands.
+        let Some(left) = budget.checked_sub(span) else {
+            return (false, None);
+        };
+        *budget = left;
         #[cfg(test)]
         TWIN_BYTES.with(|c| c.set(c.get() + span));
         let inner =
