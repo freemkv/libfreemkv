@@ -1,9 +1,9 @@
 //! MP4 audio sample entries and codec-config boxes for the `mp4://` muxer.
 //!
 //! Covers codecs that map cleanly into MP4: **AC-3** (`ac-3` + `dac3`),
-//! **E-AC-3 / Dolby Digital Plus** (`ec-3` + `dec3`, incl. Atmos-in-DD+ JOC),
-//! **DTS / DTS-HD** (`dtsc`/`dtsh` + `ddts`, core described, whole access
-//! units passed through so an HD decoder finds the extension), and AAC / MPEG-1/2
+//! **E-AC-3 / Dolby Digital Plus** (`ec-3` + `dec3`; Atmos JOC data passes through but
+//! `dec3` does not declare it), **DTS / DTS-HD** (`dtsc`/`dtsh` + `ddts`, core described,
+//! whole access units passed through so an HD decoder finds the extension), and AAC / MPEG-1/2
 //! audio (`mp4a` + `esds`). Config boxes
 //! are derived from the first audio frame's bitstream (ISO/IEC 14496-12
 //! amendments; ETSI TS 102 366 / 102 114). Codecs with no clean MP4 mapping
