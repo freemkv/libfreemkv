@@ -1337,6 +1337,10 @@ fn select_index(results: &[(&'static str, ParseResult)]) -> Option<usize> {
 /// parsers, and any parsers that produced empty results).
 #[doc(hidden)]
 pub fn analyze(reader: &mut dyn SectorSource, udf: &UdfFs) -> LabelAnalysis {
+    jar::with_jar_cache(|| analyze_cached(reader, udf))
+}
+
+fn analyze_cached(reader: &mut dyn SectorSource, udf: &UdfFs) -> LabelAnalysis {
     let inventory = jar_inventory(udf);
     let mut parsers_detected: Vec<&'static str> = Vec::new();
     let mut all_results: Vec<(&'static str, ParseResult)> = Vec::new();

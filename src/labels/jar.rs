@@ -55,14 +55,35 @@ struct LoadedJar {
 // Cap on the bytes the per-scan jar cache holds; a jar past it is read per use, as before.
 const MAX_CACHED_JAR_BYTES: usize = 128 * 1024 * 1024;
 
-#[derive(Default)]
+// What one central-directory entry of a cached archive is charged against that cap.
+const JAR_ENTRY_BYTES: usize = 512;
+
+// Cap on the jar bytes one scan reads from disc: real discs hold far less.
+const MAX_JAR_READ_BYTES: u64 = 1 << 30;
+
+// The package prefixes the framework detectors look for.
+const FRAMEWORKS: [&str; 3] = ["com/dbp/", "com/bydeluxe/", "com/foxbd/"];
+
 struct JarCache {
     jars: std::collections::HashMap<String, LoadedJar>,
     bytes: usize,
-    // Jar bytes this scan may still read from disc.
-    #[cfg(test)]
-    #[allow(dead_code)]
+    // Jar bytes this scan may still read from disc, and whether that has run out.
     reads_left: u64,
+    spent: bool,
+    // Per jar already opened: which of `FRAMEWORKS` it holds.
+    frameworks: std::collections::HashMap<String, [bool; 3]>,
+}
+
+impl Default for JarCache {
+    fn default() -> Self {
+        JarCache {
+            jars: Default::default(),
+            bytes: 0,
+            reads_left: MAX_JAR_READ_BYTES,
+            spent: false,
+            frameworks: Default::default(),
+        }
+    }
 }
 
 thread_local! {
@@ -94,9 +115,32 @@ pub(crate) fn with_jar_cache<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-// The whole jar at `/BDMV/JAR/<name>`: from the active cache, else read (and cached).
-fn load_jar(reader: &mut dyn SectorSource, udf: &UdfFs, name: &str) -> Option<LoadedJar> {
-    let path = format!("/BDMV/JAR/{name}");
+// Charge `n` bytes of disc reads to the scan's budget; false once it is spent.
+fn charge_read(n: u64) -> bool {
+    JAR_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        let Some(cache) = c.as_mut() else { return true };
+        if let Some(left) = cache.reads_left.checked_sub(n) {
+            cache.reads_left = left;
+            return true;
+        }
+        if !cache.spent {
+            cache.spent = true;
+            tracing::warn!(
+                "jar: read budget spent; the remaining jars are not searched for labels"
+            );
+        }
+        false
+    })
+}
+
+// The whole jar of `entry` in `/BDMV/JAR`: from the active cache, else read (and cached).
+fn load_jar(
+    reader: &mut dyn SectorSource,
+    udf: &UdfFs,
+    entry: &crate::udf::DirEntry,
+) -> Option<LoadedJar> {
+    let path = format!("/BDMV/JAR/{}", entry.name);
     let hit = JAR_CACHE.with(|c| {
         c.borrow()
             .as_ref()
@@ -105,12 +149,18 @@ fn load_jar(reader: &mut dyn SectorSource, udf: &UdfFs, name: &str) -> Option<Lo
     if hit.is_some() {
         return hit;
     }
+    // One sector more than the file: its ICB is read too.
+    if !charge_read(entry.size.saturating_add(2048)) {
+        return None;
+    }
     let bytes = SharedBytes::from(udf.read_file(reader, &path).ok()?);
     let jar = ZipArchive::new(Cursor::new(bytes.clone())).ok();
     let loaded = LoadedJar { bytes, jar };
     JAR_CACHE.with(|c| {
         if let Some(cache) = c.borrow_mut().as_mut() {
-            let len = loaded.bytes.0.len();
+            let entries = loaded.jar.as_ref().map_or(0, |j| j.len());
+            let len =
+                (loaded.bytes.0.len()).saturating_add(entries.saturating_mul(JAR_ENTRY_BYTES));
             if cache.bytes.saturating_add(len) <= MAX_CACHED_JAR_BYTES {
                 cache.bytes += len;
                 cache.jars.insert(path, loaded.clone());
@@ -202,7 +252,7 @@ where
         .filter(|e| is_jar(e) && !skip(&e.name))
     {
         let src: Option<(Box<dyn ReadSeek + '_>, Option<u64>)> = if entry.size <= in_memory_max {
-            load_jar(reader, udf, &entry.name)
+            load_jar(reader, udf, entry)
                 .map(|l| (Box::new(Cursor::new(l.bytes)) as Box<dyn ReadSeek>, None))
         } else {
             udf.extents_abs_at(reader, entry.meta_lba)
@@ -450,6 +500,9 @@ impl<'a> ExtentReader<'a> {
             .ok()
             .and_then(|f| lba.checked_add(f))
             .ok_or(std::io::ErrorKind::InvalidData)?;
+        if !charge_read(u64::from(count) * 2048) {
+            return Err(std::io::ErrorKind::Other.into());
+        }
         let mut buf = vec![0u8; count as usize * 2048];
         if self.reader.read_sectors(start, count, &mut buf, true)? < buf.len() {
             return Err(std::io::ErrorKind::UnexpectedEof.into());
@@ -515,19 +568,36 @@ pub fn has_path_prefix<Z: Read + Seek>(archive: &ZipArchive<Z>, prefix: &str) ->
 // are opened in place so only the tail and central directory are read.
 const DETECT_IN_MEMORY_JAR_BYTES: u64 = CHUNK_SECTORS * 2048;
 
+// Which of `FRAMEWORKS` the jar `name` holds, when this scan has opened it.
+fn kept_frameworks(name: &str) -> Option<[bool; 3]> {
+    JAR_CACHE.with(|c| c.borrow().as_ref()?.frameworks.get(name).copied())
+}
+
+fn keep_frameworks<Z: Read + Seek>(name: &str, archive: &ZipArchive<Z>) {
+    JAR_CACHE.with(|c| {
+        if let Some(cache) = c.borrow_mut().as_mut() {
+            let held = FRAMEWORKS.map(|p| has_path_prefix(archive, p));
+            cache.frameworks.insert(name.to_string(), held);
+        }
+    });
+}
+
 /// True if any top-level `/BDMV/JAR/*.jar` has a central-directory entry starting
 /// with `prefix`: a framework detector that never reads entry data.
 pub fn any_jar_has_prefix(reader: &mut dyn SectorSource, udf: &UdfFs, prefix: &str) -> bool {
     // A jar the in-place open cannot handle (unrecorded extent, ZIP64, odd tail) still
     // detects through a whole-file read.
-    // A jar another detector or parser already loaded is checked from the cache, unread.
+    // A jar another detector or parser already opened is answered from the cache, unread.
     let Some(jar_dir) = udf.find_dir("/BDMV/JAR") else {
         return false;
     };
+    let which = FRAMEWORKS.iter().position(|&f| f == prefix);
     let mut cached = Vec::new();
     for e in jar_dir.entries.iter().filter(|e| is_jar(e)) {
-        if let Some(j) = cached_jar(&e.name) {
-            if has_path_prefix(&j, prefix) {
+        let kept = which.zip(kept_frameworks(&e.name)).map(|(i, held)| held[i]);
+        let known = kept.or_else(|| cached_jar(&e.name).map(|j| has_path_prefix(&j, prefix)));
+        if let Some(holds) = known {
+            if holds {
                 return true;
             }
             cached.push(e.name.as_str());
@@ -540,7 +610,10 @@ pub fn any_jar_has_prefix(reader: &mut dyn SectorSource, udf: &UdfFs, prefix: &s
         DETECT_IN_MEMORY_JAR_BYTES,
         &|name| cached.contains(&name),
         |name, jar| match jar {
-            Some(j) => has_path_prefix(j, prefix).then_some(()),
+            Some(j) => {
+                keep_frameworks(name, j);
+                has_path_prefix(j, prefix).then_some(())
+            }
             None => {
                 unopened.push(name.to_string());
                 None
@@ -555,9 +628,12 @@ pub fn any_jar_has_prefix(reader: &mut dyn SectorSource, udf: &UdfFs, prefix: &s
         .iter()
         .filter(|e| e.size <= IN_MEMORY_JAR_BYTES && unopened.contains(&e.name))
         .any(|e| {
-            load_jar(reader, udf, &e.name)
+            load_jar(reader, udf, e)
                 .and_then(|l| l.jar)
-                .is_some_and(|z| has_path_prefix(&z, prefix))
+                .is_some_and(|z| {
+                    keep_frameworks(&e.name, &z);
+                    has_path_prefix(&z, prefix)
+                })
         })
 }
 
