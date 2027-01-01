@@ -118,8 +118,10 @@ pub struct Drive {
     session_events: u32,
     /// A reset the drive reported was logged.
     reset_logged: bool,
-    /// A changed disc, reported to a command that returns no error. The next READ gives it.
+    /// A changed disc, reported to a command that does not pass it on. The next READ gives it.
     untold_change: Option<crate::scsi::ScsiSense>,
+    /// Sectors were read since `init`: a disc changed from now on is not the one they are from.
+    disc_read: bool,
     /// Commands that failed at the transport through [`Drive::dispatch`]; `init`
     /// compares it across the unlock to leave a just-faulted drive alone (#75).
     transport_faults: u64,
@@ -158,7 +160,8 @@ pub struct Drive {
 pub(crate) type BusWiring = (
     crate::sector::bus_removal::BusStage,
     Option<crate::sector::bus_removal::BusGate>,
-    u32, // `power_events` when they were taken off
+    u32,                            // `power_events` when they were taken off
+    Option<crate::scsi::ScsiSense>, // a changed disc not told yet
 );
 
 /// Whether the unlock or AACS session a Drive counts on is still in force in the drive. It ends
@@ -307,6 +310,7 @@ impl Drive {
             session_events: 0,
             reset_logged: false,
             untold_change: None,
+            disc_read: false,
             transport_faults: 0,
             bus_stage: crate::sector::bus_removal::BusStage::Passthrough,
             bus_gate: None,
@@ -345,17 +349,19 @@ impl Drive {
     pub(crate) fn take_bus_stage(&mut self) -> BusWiring {
         let passthrough = crate::sector::bus_removal::BusStage::Passthrough;
         let stage = std::mem::replace(&mut self.bus_stage, passthrough);
-        (stage, self.bus_gate.take(), self.power_events)
+        let untold = self.untold_change.take();
+        (stage, self.bus_gate.take(), self.power_events, untold)
     }
 
     /// Put back what [`take_bus_stage`](Self::take_bus_stage) took.
-    pub(crate) fn restore_bus_stage(&mut self, (stage, gate, events): BusWiring) {
+    pub(crate) fn restore_bus_stage(&mut self, (stage, gate, events, untold): BusWiring) {
         self.set_bus_stage(stage);
         self.bus_gate = gate;
         // The drive was away, or lost power, while they were off.
         if self.power_events != events && self.has_session() && self.setup == Setup::InPlace {
             self.setup = Setup::Doubtful;
         }
+        self.untold_change = self.untold_change.or(untold);
     }
 
     /// An AACS handshake begins: what happened to the drive before does not touch its session.
@@ -423,7 +429,11 @@ impl Drive {
             let mut s = [0u8; 2048];
             match self.read_fua(h, 1, &mut s, false, false) {
                 Ok(n) if n >= 2048 => Some(s[0]),
-                _ => None,
+                Ok(_) => None,
+                Err(e) => {
+                    self.keep_change(&e);
+                    None
+                }
             }
         });
         self.bus_gate = gate;
@@ -609,6 +619,7 @@ impl Drive {
                 r = self.dispatch(cdb, dir, buf, timeout_ms, token.as_ref());
             }
             self.check_token()?;
+            self.disc_read |= r.is_ok();
         }
         r
     }
@@ -660,6 +671,19 @@ impl Drive {
         if crate::scsi::reports_medium_change(e) {
             self.untold_change = e.scsi_sense().copied();
         }
+    }
+
+    // `keep_change` for commands that also run before anything was read: then no disc was changed
+    // under the caller.
+    fn keep_change_once_read(&mut self, e: &Error) {
+        if self.disc_read {
+            self.keep_change(e);
+        }
+    }
+
+    // The answer of a command whose error is not passed on.
+    fn answered(&mut self, r: Result<crate::scsi::ScsiResult>) -> Option<crate::scsi::ScsiResult> {
+        r.inspect_err(|e| self.keep_change_once_read(e)).ok()
     }
 
     // The PER bit as the drive has it now; `None` without a readable error-recovery page.
@@ -947,6 +971,7 @@ impl Drive {
                     continue;
                 }
                 Err(e) => {
+                    self.keep_change_once_read(&e);
                     faulted = false;
                     let sense = e.scsi_sense().map(|s| (s.sense_key, s.asc, s.ascq));
                     // §2.11: a new answer in this wait is progress; the same one, or two
@@ -1081,7 +1106,11 @@ impl Drive {
                 );
                 return DriveStatus::Unknown;
             }
-            _ => None,
+            Err(e) => {
+                self.keep_change_once_read(&e);
+                None
+            }
+            Ok(_) => None,
         };
 
         match media_status {
@@ -1113,6 +1142,7 @@ impl Drive {
                 Ok(_) => return DriveStatus::DiscPresent,
                 Err(e) => e,
             };
+            self.keep_change_once_read(&e);
             let Some(sense) = e.scsi_sense() else {
                 return DriveStatus::Unknown;
             };
@@ -1229,6 +1259,7 @@ impl Drive {
         }
         // A scan follows, and reads the disc that is there now.
         self.untold_change = None;
+        self.disc_read = false;
         r
     }
 
@@ -1434,14 +1465,9 @@ impl Drive {
             0x00,
         ];
         let mut buf = vec![0u8; 256];
-        let r = self
-            .exec(
-                &cdb,
-                crate::scsi::DataDirection::FromDevice,
-                &mut buf,
-                5_000,
-            )
-            .ok()?;
+        let dir = crate::scsi::DataDirection::FromDevice;
+        let r = self.exec(&cdb, dir, &mut buf, 5_000);
+        let r = self.answered(r)?;
         crate::scsi::gc_feature_descriptor(&buf, r.bytes_transferred, feature_code)
             .map(<[u8]>::to_vec)
     }
@@ -1463,14 +1489,9 @@ impl Drive {
             0x00,
         ];
         let mut buf = vec![0u8; 8];
-        let r = self
-            .exec(
-                &cdb,
-                crate::scsi::DataDirection::FromDevice,
-                &mut buf,
-                5_000,
-            )
-            .ok()?;
+        let dir = crate::scsi::DataDirection::FromDevice;
+        let r = self.exec(&cdb, dir, &mut buf, 5_000);
+        let r = self.answered(r)?;
         let end = r.bytes_transferred.min(buf.len());
         if end > 0 {
             Some(buf[..end].to_vec())
@@ -1494,14 +1515,9 @@ impl Drive {
             0x00,
         ];
         let mut buf = vec![0u8; 252];
-        let r = self
-            .exec(
-                &cdb,
-                crate::scsi::DataDirection::FromDevice,
-                &mut buf,
-                5_000,
-            )
-            .ok()?;
+        let dir = crate::scsi::DataDirection::FromDevice;
+        let r = self.exec(&cdb, dir, &mut buf, 5_000);
+        let r = self.answered(r)?;
         let end = r.bytes_transferred.min(buf.len());
         if end > 0 {
             Some(buf[..end].to_vec())
@@ -1555,6 +1571,7 @@ impl Drive {
                 Some(was_on)
             }
             Err(e) => {
+                self.keep_change_once_read(&e);
                 tracing::debug!(target: "freemkv::drive", error = %e, "MODE SELECT error-recovery page rejected; leaving drive defaults");
                 None
             }
@@ -1565,14 +1582,9 @@ impl Drive {
     pub fn read_buffer(&mut self, mode: u8, buffer_id: u8, length: u16) -> Option<Vec<u8>> {
         let cdb = crate::scsi::build_read_buffer(mode, buffer_id, 0, length as u32);
         let mut buf = vec![0u8; length as usize];
-        let r = self
-            .exec(
-                &cdb,
-                crate::scsi::DataDirection::FromDevice,
-                &mut buf,
-                5_000,
-            )
-            .ok()?;
+        let dir = crate::scsi::DataDirection::FromDevice;
+        let r = self.exec(&cdb, dir, &mut buf, 5_000);
+        let r = self.answered(r)?;
         let end = r.bytes_transferred.min(buf.len());
         if end > 0 {
             Some(buf[..end].to_vec())
@@ -1885,13 +1897,9 @@ impl Drive {
     pub fn read_speed_kbs(&mut self) -> Option<u32> {
         let cdb = crate::scsi::build_get_performance();
         let mut buf = [0u8; 24];
-        self.scsi_execute(
-            &cdb,
-            crate::scsi::DataDirection::FromDevice,
-            &mut buf,
-            5_000,
-        )
-        .ok()?;
+        let dir = crate::scsi::DataDirection::FromDevice;
+        let r = self.scsi_execute(&cdb, dir, &mut buf, 5_000);
+        self.answered(r)?;
         crate::scsi::parse_get_performance(&buf)
     }
 
@@ -1900,8 +1908,6 @@ impl Drive {
     pub(crate) fn raise_speed(&mut self) -> Result<Option<u32>> {
         let faults_before = self.transport_faults;
         self.set_speed(Self::SPEED_MAX_KBPS);
-        // A scan follows, and reads the disc that is there now.
-        self.untold_change = None;
         let mut kbs = None;
         if self.transport_faults == faults_before {
             kbs = self.read_speed_kbs();
@@ -1910,6 +1916,8 @@ impl Drive {
             tracing::warn!(target: "freemkv::drive", phase = "raise_speed", "transport fault while setting the speed: settling with no commands");
             self.pause(WAIT_READY_DEAD_BUS_BUDGET)?;
         }
+        // A scan follows, and reads the disc that is there now.
+        self.untold_change = None;
         Ok(kbs)
     }
 
@@ -1966,12 +1974,15 @@ impl Drive {
         // operator otherwise never sees until the tray won't open.
         match r {
             Ok(_) | Err(Error::Halted) => {}
-            Err(e) => tracing::warn!(
-                target: "freemkv::drive",
-                phase = "unlock_tray",
-                error_code = e.code(),
-                "Failed to clear the medium-removal PREVENT lock; the tray may stay locked until the drive is power-cycled."
-            ),
+            Err(e) => {
+                self.keep_change_once_read(&e);
+                tracing::warn!(
+                    target: "freemkv::drive",
+                    phase = "unlock_tray",
+                    error_code = e.code(),
+                    "Failed to clear the medium-removal PREVENT lock; the tray may stay locked until the drive is power-cycled."
+                )
+            }
         }
     }
 
@@ -2012,6 +2023,7 @@ impl Drive {
         match self.exec(&start, crate::scsi::DataDirection::None, &mut buf, 30_000) {
             Err(e) if matches!(e, Error::Halted) || e.is_scsi_transport_failure() => Err(e),
             Err(e) => {
+                self.keep_change_once_read(&e);
                 tracing::warn!(target: "freemkv::drive", phase = "wait_ready", error_code = e.code(), "START UNIT rejected");
                 Ok(())
             }

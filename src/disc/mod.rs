@@ -2353,8 +2353,12 @@ impl Disc {
     /// Typically completes in 2-3 seconds on USB drives.
     pub fn identify(session: &mut Drive) -> Result<DiscId> {
         // The wired key may be another disc's; a rip of the scanned disc may still follow.
-        let wired = session.take_bus_stage();
+        let mut wired = session.take_bus_stage();
         let id = Self::identify_live(session);
+        if id.is_ok() {
+            // The caller now knows which disc is in.
+            wired.3 = None;
+        }
         session.restore_bus_stage(wired);
         id
     }
