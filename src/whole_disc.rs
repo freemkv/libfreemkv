@@ -50,6 +50,7 @@ pub(crate) fn prepare_decrypted_names<S: SectorSource>(
     mut reader: PreparedReader<S>,
     require_udf: bool,
     capacity: u32,
+    halt: Option<&crate::halt::Halt>,
 ) -> Result<PreparedReader<S>> {
     reader.decrypted_names = true;
     // Clear/CSS readers also accept generic sector sources. Only a known positive
@@ -58,7 +59,7 @@ pub(crate) fn prepare_decrypted_names<S: SectorSource>(
         return Ok(reader);
     }
     // A sector that hangs the drive is damage here too: the copy goes on without the rename.
-    let mut reads = crate::disc::ScanReads::new(&mut reader);
+    let mut reads = crate::disc::ScanReads::new(&mut reader).with_halt(halt);
     let plan = crate::udf::read_name_patches(&mut reads, DECRYPTED_NAME_RULES);
     let plan = reads.verdict(plan);
     // An image's failed read is one bad range; a drive's is a dead bus.
@@ -67,7 +68,7 @@ pub(crate) fn prepare_decrypted_names<S: SectorSource>(
         Ok(None) if !require_udf => return Ok(reader),
         // Renaming takes no backup structures: an image that mounts only by one keeps its names.
         Ok(None) => {
-            let mut reads = crate::disc::ScanReads::new(&mut reader);
+            let mut reads = crate::disc::ScanReads::new(&mut reader).with_halt(halt);
             let mounted = crate::udf::read_filesystem_sized(&mut reads, capacity);
             let mounted = reads.verdict(mounted);
             match mounted {

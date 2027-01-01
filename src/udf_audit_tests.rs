@@ -1123,8 +1123,9 @@ fn a_backup_mount_that_fails_is_reported_as_failed() {
     disc.put_bytes(4_999, &anchor(4_999, None, None));
     let src = FaultyDisc::new(disc, &[PART_START + 10], bad_sector, 5_000);
     let reader = crate::whole_disc::raw_whole_disc_reader(src);
-    let (got, events) =
-        crate::testlog::capture(|| crate::whole_disc::prepare_decrypted_names(reader, true, 5_000));
+    let (got, events) = crate::testlog::capture(|| {
+        crate::whole_disc::prepare_decrypted_names(reader, true, 5_000, None)
+    });
     assert!(got.is_ok());
     assert!(
         events

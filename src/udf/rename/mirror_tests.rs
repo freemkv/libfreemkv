@@ -448,6 +448,7 @@ fn prepare<S: SectorSource>(disc: S) -> (Result<crate::whole_disc::PreparedReade
             crate::whole_disc::raw_whole_disc_reader(disc),
             true,
             0,
+            None,
         )
     });
     let warned = events

@@ -722,7 +722,7 @@ impl KeyRing {
             return Ok(self);
         }
         halt.check()?;
-        let (files, _) = Self::content_file_list(reader, self.0.capacity, false)?;
+        let (files, _) = Self::content_file_list(reader, Some(halt), self.0.capacity, false)?;
         halt.check()?;
         let mut i = Inner::empty();
         i.aacs = true;
@@ -744,6 +744,7 @@ impl KeyRing {
     // With them, for `whole`, the sector of a cut content folder.
     fn content_file_list(
         reader: &mut dyn SectorSource,
+        halt: Option<&Halt>,
         capacity: u32,
         whole: bool,
     ) -> Result<ContentFiles> {
@@ -752,16 +753,19 @@ impl KeyRing {
             0 => reader.capacity_sectors(),
             n => n,
         };
+        // A sector that only hangs the drive is damage here, as it is to the scan.
+        let mut reads = crate::disc::ScanReads::new(&mut *reader).with_halt(halt);
         let mut buffered =
-            crate::udf::BufferedSectorReader::new(reader, evidence::FS_BATCH_SECTORS);
+            crate::udf::BufferedSectorReader::new(&mut reads, evidence::FS_BATCH_SECTORS);
         let files = evidence::buffered_filesystem(&mut buffered, capacity).and_then(|fs| {
             let files = crate::whole_disc::content_files_in(&fs, &mut buffered)?;
             let hidden = crate::whole_disc::hidden_streams(&fs).filter(|_| whole);
             Ok((files, hidden))
         });
+        let files = reads.verdict(files);
         match files {
             Ok(f) => Ok(f),
-            Err(e) if whole || evidence::fatal_read_of(&buffered, &e) => Err(e),
+            Err(e) if whole || evidence::fatal_read_of(&*reader, &e) => Err(e),
             Err(e) => {
                 tracing::warn!(target: "freemkv::keys", error_code = e.code(), "no file list: only the titles' extents are checked for ciphertext");
                 Ok((Vec::new(), None))
@@ -778,7 +782,7 @@ impl KeyRing {
         halt: Option<&Halt>,
         whole: bool,
     ) -> Result<Self> {
-        let (files, hidden) = Self::content_file_list(reader, disc.capacity_sectors, whole)?;
+        let (files, hidden) = Self::content_file_list(reader, halt, disc.capacity_sectors, whole)?;
         let all: Vec<usize> = (0..disc.titles.len()).collect();
         let mut i = Inner::empty();
         i.aacs = true;
@@ -929,8 +933,12 @@ impl KeyRing {
         let mut reader = self.whole_disc_reader_raw_names(disc, inner, halt)?;
         // The rename reads the filesystem, which lies outside the listed files.
         let hidden = reader.hidden_streams.take();
-        let mut reader =
-            crate::whole_disc::prepare_decrypted_names(reader, self.0.aacs, disc.capacity_sectors)?;
+        let mut reader = crate::whole_disc::prepare_decrypted_names(
+            reader,
+            self.0.aacs,
+            disc.capacity_sectors,
+            halt,
+        )?;
         reader.hidden_streams = hidden;
         Ok(reader)
     }

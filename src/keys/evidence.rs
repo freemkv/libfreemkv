@@ -236,7 +236,7 @@ impl KeyEvidence {
             volume_label: inputs.volume_label,
         });
         // A sector of the filesystem that only hangs the drive is damage, as it is to the scan.
-        let mut reads = ScanReads::new(reader);
+        let mut reads = ScanReads::new(reader).with_halt(Some(&ctx.halt));
         let read = ev.read_files(disc, &sel, forensic, &mut reads, &ctx.halt);
         reads.verdict(read)?;
         Ok(ev)

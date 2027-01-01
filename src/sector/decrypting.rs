@@ -316,8 +316,9 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
         halt: Option<&crate::Halt>,
     ) -> Result<Self> {
         if disc.keys_per_title() || matches!(self.keys, DecryptKeys::Css { .. }) {
-            let fs = match crate::udf::read_filesystem_sized(&mut self.inner, disc.capacity_sectors)
-            {
+            let mut reads = crate::disc::ScanReads::new(&mut self.inner).with_halt(halt);
+            let mounted = crate::udf::read_filesystem_sized(&mut reads, disc.capacity_sectors);
+            let fs = match reads.verdict(mounted) {
                 Ok(fs) => fs,
                 // A sector stream without a filesystem still uses its existing CSS key.
                 Err(crate::error::Error::UdfNotFilesystem) => return Ok(self),
@@ -342,7 +343,10 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
             return Ok(());
         };
         let cap = self.inner.capacity_sectors();
-        let head = detect_head(&mut self.inner, cap)?;
+        let mut reads =
+            crate::disc::ScanReads::new(&mut self.inner).with_halt(Some(&opts.ctx.halt));
+        let head = detect_head(&mut reads, cap);
+        let head = reads.verdict(head)?;
         match classify_sectors(&head) {
             Kind::Ps { mpeg2 } if !opts.raw => {
                 // B2: an 11172-1 stream cannot be CSS; it is never cracked.

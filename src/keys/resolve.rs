@@ -561,7 +561,7 @@ pub(crate) fn acquire(
     }
     // The drive's end is the result whatever a step made of the failed read, and a sector that
     // only hangs it is damage.
-    let mut reads = ScanReads::new(sampler.source());
+    let mut reads = ScanReads::new(sampler.source()).with_halt(Some(halt));
     let result = decide(
         ev,
         &mut Sampler::new(&mut reads),
