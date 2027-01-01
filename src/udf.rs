@@ -756,10 +756,9 @@ impl UdfFs {
         let mut aeds = Vec::new();
         let read = self.read_icb_extents_noting(reader, child.meta_lba, &mut aeds);
         // A Stop or a gone source is no damage to one file.
-        let read = match read {
-            Err(e @ (Error::Halted | Error::SourceTerminated)) => return Err(e),
-            read => read,
-        };
+        if let Err(e @ (Error::Halted | Error::SourceTerminated)) = read {
+            return Err(e);
+        }
         charge_dir_sectors(&mut walk.aed_sectors, aeds.len() as u32, &self.meta)?;
         walk.ranges.extend(aeds.iter().map(|&a| (a, 1)));
         match read {
