@@ -5372,3 +5372,165 @@ fn pcm_without_a_rate_is_read_at_8000_hz() {
     let s = MkvStream::open(Cursor::new(file(ebml::CODEC_AC3))).unwrap();
     assert_eq!(s.info().selection_evidence.declared[0].sample_rate_hz, None);
 }
+
+// Pixel width and height, then display width and height, of the first track.
+fn written_size(s: &MkvStream) -> (u32, u32, u32, u32) {
+    let t = &pending_tracks(s)[0];
+    (
+        t.pixel_width,
+        t.pixel_height,
+        t.display_width,
+        t.display_height,
+    )
+}
+
+fn video_title_with(
+    codec: Codec,
+    resolution: crate::disc::Resolution,
+    aspect: Option<(u32, u32)>,
+    private: Vec<u8>,
+) -> crate::disc::DiscTitle {
+    let mut t = h264_title();
+    if let crate::disc::Stream::Video(v) = &mut t.streams[0] {
+        v.codec = codec;
+        v.resolution = resolution;
+        v.display_aspect = aspect;
+    }
+    t.codec_privates = vec![Some(private)];
+    t
+}
+
+fn avcc_of_mbs(width_mbs: u32, height_map_units: u32) -> Vec<u8> {
+    use crate::mux::decode_ts::test_es::{H264Sps, avcc};
+    let sps = H264Sps {
+        width_mbs,
+        height_map_units,
+        ..Default::default()
+    };
+    avcc(&sps.nal())
+}
+
+// A known size and shape are written; where the shape is not known the nominal size stays.
+#[test]
+fn a_track_states_the_size_its_codec_data_gives() {
+    use crate::disc::Resolution::{R576i, R1080i, R1080p, R2160p};
+    let sps = crate::mux::decode_ts::test_es::hevc_sps(0, &[(1, 0, 0)]);
+    let mut hvcc = vec![0u8; 22];
+    hvcc.extend_from_slice(&[1, 0x21, 0, 1]);
+    hvcc.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+    hvcc.extend_from_slice(&sps);
+    let mpeg2_1440 = vec![
+        0, 0, 1, 0xB3, 0x5A, 0x04, 0x38, 0x31, 0xFF, 0xFF, 0xE0, 0x18,
+    ];
+    let mpeg2_sd = vec![
+        0, 0, 1, 0xB3, 0x2D, 0x02, 0x40, 0x23, 0xFF, 0xFF, 0xE0, 0x18,
+    ];
+    let vc1_1440 = vec![0, 0, 1, 0x0F, 0xC1, 0x11, 0x2C, 0xF2, 0x1B];
+    let cases = [
+        (
+            Codec::H264,
+            R1080p,
+            Some((12, 5)),
+            avcc_of_mbs(120, 50),
+            (1920, 800, 1920, 800),
+        ),
+        (
+            Codec::H264,
+            R1080p,
+            None,
+            avcc_of_mbs(90, 68),
+            (1440, 1080, 1920, 1080),
+        ),
+        (Codec::Hevc, R2160p, None, hvcc, (1920, 1080, 1920, 1080)),
+        (
+            Codec::Mpeg2,
+            R1080i,
+            None,
+            mpeg2_1440,
+            (1440, 1080, 1920, 1080),
+        ),
+        (Codec::Vc1, R1080p, None, vc1_1440, (1440, 1080, 1920, 1080)),
+        (
+            Codec::H264,
+            R1080p,
+            None,
+            avcc_of_mbs(120, 50),
+            (1920, 1080, 1920, 1080),
+        ),
+        (
+            Codec::H264,
+            R1080p,
+            None,
+            avcc_of_mbs(120, 68),
+            (1920, 1080, 1920, 1080),
+        ),
+        (
+            Codec::H264,
+            R1080p,
+            None,
+            avcc_of_mbs(60, 68),
+            (1920, 1080, 1920, 1080),
+        ),
+        (
+            Codec::Mpeg2,
+            R576i,
+            Some((16, 9)),
+            mpeg2_sd.clone(),
+            (720, 576, 1024, 576),
+        ),
+        (
+            Codec::Mpeg2,
+            R1080i,
+            None,
+            mpeg2_sd,
+            (1920, 1080, 1920, 1080),
+        ),
+    ];
+    for (i, (codec, resolution, aspect, private, want)) in cases.into_iter().enumerate() {
+        let title = video_title_with(codec, resolution, aspect, private);
+        let s = MkvStream::create(Box::new(SharedOut::new()), &title, None).unwrap();
+        assert_eq!(written_size(&s), want, "row {i}");
+    }
+}
+
+#[test]
+fn a_late_codec_private_sets_the_size() {
+    let mut title = h264_title();
+    title.codec_privates = vec![None];
+    let mut s = MkvStream::create(Box::new(SharedOut::new()), &title, None).unwrap();
+    assert!(s.set_codec_private(0, &avcc_of_mbs(90, 68)).unwrap());
+    assert_eq!(written_size(&s), (1440, 1080, 1920, 1080));
+}
+
+#[test]
+fn seconds_of_sound_before_the_first_picture_are_kept() {
+    let out = SharedOut::new();
+    let mut title = h264_title();
+    title
+        .streams
+        .push(crate::disc::Stream::Audio(crate::disc::AudioStream {
+            pid: 0x1100,
+            codec: crate::disc::Codec::Ac3,
+            channels: crate::disc::AudioChannels::Stereo,
+            language: "eng".into(),
+            sample_rate: crate::disc::SampleRate::S48,
+            secondary: false,
+            purpose: crate::disc::LabelPurpose::Normal,
+            label: Default::default(),
+        }));
+    title.codec_privates.push(None);
+    let mut s = MkvStream::create(Box::new(out.clone()), &title, None).unwrap();
+    for i in 0..5000i64 {
+        s.write(&av_frame(1, i * 1_000_000, true, vec![0xA0; 8]))
+            .unwrap();
+    }
+    s.write(&av_frame(0, 5_000_000_000, true, vec![0xB0; 8]))
+        .unwrap();
+    s.finish().unwrap();
+    let mut r = MkvStream::open(Cursor::new(out.bytes())).unwrap();
+    let mut sound = 0;
+    while let Some(f) = r.read().unwrap() {
+        sound += usize::from(f.track == 1);
+    }
+    assert_eq!(sound, 5000);
+}

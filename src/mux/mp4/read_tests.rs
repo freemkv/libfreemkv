@@ -3639,3 +3639,59 @@ fn one_sample_reader(len: u64, size: u32) -> Mp4Reader<FakeBigReader> {
         unread_fragments: false,
     }
 }
+
+#[test]
+fn a_size_off_its_bucket_is_declared() {
+    let declared = |width: u16, height: u16| {
+        let mut pasp = 44u32.to_be_bytes().to_vec();
+        pasp.extend_from_slice(&45u32.to_be_bytes());
+        let trak = table_trak(
+            b"vide",
+            &stsd_with(
+                b"avc1",
+                &visual_entry(width, height, &mp4_box(b"pasp", &pasp)),
+            ),
+            &[10],
+            &[0],
+            &[(1, 1, 1)],
+            &[(1, 2002)],
+        );
+        let rd = open_moov(&trak).unwrap();
+        rd.info()
+            .selection_evidence
+            .declared
+            .first()
+            .and_then(|d| d.pixels)
+    };
+    assert_eq!(declared(1280, 704), Some((1280, 704)));
+    assert_eq!(declared(1920, 1080), None);
+    assert_eq!(declared(1920, 1088), None);
+}
+
+#[test]
+fn an_empty_stss_keeps_a_sync_sample() {
+    let one_entry = |number: u32| [[0u8; 4], 1u32.to_be_bytes(), number.to_be_bytes()].concat();
+    for (stss, errors) in [(vec![0u8; 8], 0), (one_entry(9), 1), (one_entry(0), 1)] {
+        let trak = with_stbl_box(audio_trak_missing(b"____"), &mp4_box(b"stss", &stss));
+        let rd = open_moov(&trak).unwrap();
+        assert_eq!(rd.errors(), errors, "{stss:?}");
+        let keys: Vec<bool> = rd.all_samples().iter().map(|s| s.keyframe).collect();
+        assert_eq!(keys, [true, false, false], "{stss:?}");
+    }
+}
+
+#[test]
+fn a_subpicture_track_is_reported() {
+    let mut subp = audio_trak(48_000);
+    let at = subp.windows(4).position(|w| w == b"soun").unwrap();
+    subp[at..at + 4].copy_from_slice(b"subp");
+    let moov = [audio_trak(48_000), subp].concat();
+    let (rd, events) = crate::testlog::capture(|| open_moov(&moov).unwrap());
+    assert_eq!(rd.info().streams.len(), 1);
+    assert_eq!(rd.errors(), 0);
+    let warns = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.message().contains("is not read"))
+        .count();
+    assert_eq!(warns, 1);
+}

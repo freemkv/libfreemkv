@@ -181,31 +181,40 @@ fn stream_fields_round_trip_through_the_header() {
     assert_eq!(got, want);
 }
 
+fn subtitle_title(n: usize) -> DiscTitle {
+    let mut t = DiscTitle::empty();
+    for pid in 0..n {
+        t.streams
+            .push(Stream::Subtitle(crate::disc::SubtitleStream {
+                pid: pid as u16,
+                codec: Codec::Pgs,
+                language: Default::default(),
+                forced: false,
+                qualifier: crate::disc::LabelQualifier::None,
+                codec_data: None,
+            }));
+    }
+    t
+}
+
 // The wire track is a u8: a header declaring more than 256 streams is refused.
 #[test]
 fn a_header_with_more_than_256_streams_is_refused() {
-    let title_of = |n: usize| {
-        let mut t = DiscTitle::empty();
-        for pid in 0..n {
-            t.streams
-                .push(Stream::Subtitle(crate::disc::SubtitleStream {
-                    pid: pid as u16,
-                    codec: Codec::Pgs,
-                    language: Default::default(),
-                    forced: false,
-                    qualifier: crate::disc::LabelQualifier::None,
-                    codec_data: None,
-                }));
-        }
-        t
-    };
-    let read = |n| {
-        let mut buf = Vec::new();
-        write_header(&mut buf, &M2tsMeta::from_title(&title_of(n))).unwrap();
-        read_header(&mut io::Cursor::new(buf))
-    };
-    assert!(read(256).unwrap().is_some());
-    assert!(read(257).is_err());
+    let json = serde_json::to_vec(&M2tsMeta::from_title(&subtitle_title(257))).unwrap();
+    let mut buf = MAGIC.to_vec();
+    buf.extend_from_slice(&(json.len() as u32).to_be_bytes());
+    buf.extend_from_slice(&json);
+    assert!(read_header(&mut io::Cursor::new(buf)).is_err());
+}
+
+#[test]
+fn only_the_first_256_streams_are_written() {
+    let mut buf = Vec::new();
+    write_header(&mut buf, &M2tsMeta::from_title(&subtitle_title(300))).unwrap();
+    let back = read_header(&mut io::Cursor::new(buf))
+        .expect("reads back")
+        .expect("a header");
+    assert_eq!(back.streams.len(), 256);
 }
 
 #[test]
@@ -750,4 +759,65 @@ fn an_oversized_codec_private_still_reads_back() {
         .expect("reads back")
         .expect("a header");
     assert_eq!(back.codec_privates()[0], None);
+}
+
+// Text too large for the header is left out before any init data is.
+#[test]
+fn oversized_text_still_reads_back() {
+    let small_private = vec![Some(vec![0xA5; 100])];
+    let mut chapters = video_title(HdrFormat::Sdr, ColorSpace::Bt709);
+    chapters.codec_privates = small_private.clone();
+    chapters.chapters = (0..2)
+        .map(|i| crate::disc::Chapter {
+            time_secs: f64::from(i),
+            name: "c".repeat(6 << 20),
+        })
+        .collect();
+    let mut label = video_title(HdrFormat::Sdr, ColorSpace::Bt709);
+    label.codec_privates = small_private.clone();
+    if let Stream::Video(v) = &mut label.streams[0] {
+        v.label = "l".repeat(11 << 20).into();
+    }
+    for title in [chapters, label] {
+        let mut bytes = Vec::new();
+        write_header(&mut bytes, &M2tsMeta::from_title(&title)).unwrap();
+        let back = read_header(&mut bytes.as_slice())
+            .expect("reads back")
+            .expect("a header");
+        assert_eq!(back.codec_privates(), small_private);
+        let back = back.to_title();
+        assert!(back.chapters.is_empty());
+        match &back.streams[..] {
+            [Stream::Video(v)] => assert_eq!(v.label, ""),
+            other => panic!("expected one video stream, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn control_characters_in_a_header_are_escaped() {
+    let hostile = "\u{1b}]0;x\u{7}";
+    let mut t = video_title(HdrFormat::Sdr, ColorSpace::Bt709);
+    t.playlist = hostile.into();
+    t.chapters = vec![
+        crate::disc::Chapter {
+            time_secs: 0.0,
+            name: hostile.into(),
+        },
+        crate::disc::Chapter {
+            time_secs: 1.0,
+            name: "Français".into(),
+        },
+    ];
+    if let Stream::Video(v) = &mut t.streams[0] {
+        v.label = hostile.into();
+    }
+    let back = M2tsMeta::from_title(&t).to_title();
+    let Stream::Video(v) = &back.streams[0] else {
+        panic!("expected video stream")
+    };
+    for text in [&back.playlist, &back.chapters[0].name, &v.label.to_string()] {
+        assert!(!text.chars().any(char::is_control), "{text:?}");
+    }
+    assert_eq!(back.chapters[1].name, "Français");
 }

@@ -304,3 +304,20 @@ fn the_header_states_the_coded_size() {
     assert_eq!((header.stream.width, header.stream.height), (w, h));
     assert_eq!(header.stream.dar, (1920, 1080));
 }
+
+// A squeezed 1440x1080 MPEG-2 picture is stated at its own size, shown 16:9.
+#[test]
+fn the_header_shape_fits_the_coded_size() {
+    let mut t = video_title(
+        Codec::Mpeg2,
+        Resolution::R1080i,
+        FrameRate::F29_97,
+        ColorSpace::Bt709,
+    );
+    t.codec_privates = vec![Some(vec![
+        0, 0, 1, 0xB3, 0x5A, 0x04, 0x38, 0x31, 0xFF, 0xFF, 0xE0, 0x18,
+    ])];
+    let header = MapHeader::from_title(&t, SourceInfo::default());
+    assert_eq!((header.stream.width, header.stream.height), (1440, 1080));
+    assert_eq!(header.stream.dar, (1920, 1080));
+}
