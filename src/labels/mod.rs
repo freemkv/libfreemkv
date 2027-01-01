@@ -1570,8 +1570,6 @@ fn jar_inventory_from(entries: &[crate::udf::DirEntry]) -> Vec<String> {
 // Cap on the bytes one label pass reads of a folder's files: a real disc's playlists, clip
 // infos, BD-J objects or title files are a few hundred KB, 64 MiB at the very most.
 const MAX_PASS_READ_BYTES: u64 = 512 * 1024 * 1024;
-// The largest file `UdfFs::read_entry` reads whole; it refuses a larger one unread.
-const MAX_WHOLE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// What one label pass may still read of a folder's files, `None` once that has run out: the
 /// names of a crafted folder can all lead to one large file.
@@ -1590,8 +1588,9 @@ impl ReadBudget {
         entry: &crate::udf::DirEntry,
     ) -> Option<crate::error::Result<Vec<u8>>> {
         let left = self.0?;
-        // A refused file costs its File Entry only, so a damaged size does not end the pass.
-        let whole = entry.size <= MAX_WHOLE_FILE_BYTES;
+        // A file over the cap is refused unread: it costs its File Entry only, so a damaged size
+        // does not end the pass.
+        let whole = entry.size <= crate::udf::MAX_FILE_BYTES;
         let size = if whole { entry.size } else { 0 };
         self.0 = left.checked_sub(size + 2048);
         if self.0.is_none() {
@@ -1609,30 +1608,23 @@ impl ReadBudget {
 
 /// Check if a file exists in any BDMV/JAR subdirectory.
 pub(crate) fn jar_file_exists(udf: &UdfFs, filename: &str) -> bool {
-    find_jar_file(udf, filename).is_some()
+    jar_files(udf, filename).next().is_some()
 }
 
-/// Every BDMV/JAR subdirectory path holding `filename`, in directory order.
-fn jar_file_paths(udf: &UdfFs, filename: &str) -> Vec<String> {
-    let Some(jar_dir) = udf.find_dir("/BDMV/JAR") else {
-        return Vec::new();
-    };
-    jar_dir
-        .entries
-        .iter()
+// Every BDMV/JAR subdirectory holding a file `filename`, with that file, in directory order.
+fn jar_files<'a>(
+    udf: &'a UdfFs,
+    filename: &'a str,
+) -> impl Iterator<Item = (&'a crate::udf::DirEntry, &'a crate::udf::DirEntry)> {
+    udf.find_dir("/BDMV/JAR")
+        .into_iter()
+        .flat_map(|jar_dir| &jar_dir.entries)
         .filter(|e| e.is_dir)
-        .filter(|e| {
-            e.entries
-                .iter()
-                .any(|c| !c.is_dir && c.name.eq_ignore_ascii_case(filename))
+        .filter_map(move |dir| {
+            let named =
+                |c: &&crate::udf::DirEntry| !c.is_dir && c.name.eq_ignore_ascii_case(filename);
+            Some((dir, dir.entries.iter().find(named)?))
         })
-        .map(|e| format!("/BDMV/JAR/{}/{}", e.name, filename))
-        .collect()
-}
-
-/// Find a file in any BDMV/JAR subdirectory, return its path.
-pub(crate) fn find_jar_file(udf: &UdfFs, filename: &str) -> Option<String> {
-    jar_file_paths(udf, filename).into_iter().next()
 }
 
 /// The files the labels read from a BDMV/JAR subdirectory (`read_jar_file`, Deluxe's
@@ -1650,7 +1642,7 @@ pub(crate) const JAR_DIR_FILES: &[&str] = &[
 ];
 
 /// Read a file from any BDMV/JAR subdirectory by filename; the first copy
-/// that reads successfully and is non-empty wins.
+/// that reads successfully and is non-empty wins. The copies share one [`ReadBudget`].
 pub(crate) fn read_jar_file(
     reader: &mut dyn SectorSource,
     udf: &UdfFs,
@@ -1662,19 +1654,20 @@ pub(crate) fn read_jar_file(
             .any(|f| f.eq_ignore_ascii_case(filename)),
         "{filename} is read by a label: list it in JAR_DIR_FILES so the scan prefetches it"
     );
-    jar_file_paths(udf, filename)
-        .into_iter()
-        .find_map(|path| match udf.read_file(reader, &path) {
-            Ok(data) if !data.is_empty() => Some(data),
-            Ok(_) => {
-                tracing::warn!(file = ?path, "label manifest is empty");
-                None
-            }
+    let mut budget = ReadBudget::new();
+    for (dir, file) in jar_files(udf, filename) {
+        // Once the budget has run out (logged there), the remaining copies are not read.
+        let read = budget.read(reader, udf, file)?;
+        let path = format!("/BDMV/JAR/{}/{}", dir.name, filename);
+        match read {
+            Ok(data) if !data.is_empty() => return Some(data),
+            Ok(_) => tracing::warn!(file = ?path, "label manifest is empty"),
             Err(e) => {
                 tracing::warn!(file = ?path, error_code = e.code(), "label manifest cannot be read");
-                None
             }
-        })
+        }
+    }
+    None
 }
 
 /// A manifest's text. One that is not UTF-8 is read as ISO-8859-1, the encoding of Java
