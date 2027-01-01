@@ -62,6 +62,7 @@ pub(crate) const SCSI_READ_CD_MSF: u8 = 0xB9;
 pub const SCSI_READ_DISC_STRUCTURE: u8 = 0xAD;
 #[cfg(any(feature = "rip", target_os = "macos"))]
 pub(crate) const SCSI_START_STOP_UNIT: u8 = 0x1B;
+pub(crate) const SCSI_PREVENT_ALLOW: u8 = 0x1E;
 
 /// AACS key class for REPORT KEY / SEND KEY commands.
 pub const AACS_KEY_CLASS: u8 = 0x02;
@@ -909,9 +910,8 @@ pub(crate) fn is_optical_peripheral(inquiry: &[u8]) -> bool {
 /// bit 1 Persistent, bit 0 Prevent; SPC-4 §6.13), `None` for other commands.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn prevent_allow_request(cdb: &[u8]) -> Option<u8> {
-    const PREVENT_ALLOW_MEDIUM_REMOVAL: u8 = 0x1E;
     match cdb {
-        [PREVENT_ALLOW_MEDIUM_REMOVAL, _, _, _, b4, ..] => Some(b4 & 0b11),
+        [SCSI_PREVENT_ALLOW, _, _, _, b4, ..] => Some(b4 & 0b11),
         _ => None,
     }
 }
