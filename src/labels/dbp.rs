@@ -37,7 +37,7 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
     let mut budget = jar::PARSE_INFLATE_BUDGET;
     // A jar, or a class in one, could not be read: it may have held labels.
     let mut lost = false;
-    jar::for_each_jar_with(
+    let found = jar::for_each_jar_with(
         reader,
         udf,
         jar::DBP_PREFIX,
@@ -62,7 +62,11 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
             // pattern + vocab routes language/purpose/qualifier.
             Some(ParseResult::high(labels))
         },
-    )
+    );
+    if found.is_none() && (lost || budget == 0) {
+        tracing::warn!("dbp: not every jar and class was read, and no label was found");
+    }
+    found
 }
 
 fn scan_jar<Z: std::io::Read + std::io::Seek>(
