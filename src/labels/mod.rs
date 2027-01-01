@@ -27,7 +27,7 @@ pub(crate) mod text;
 pub mod vocab;
 pub(crate) mod xml;
 
-use crate::disc::{DiscTitle, Stream};
+use crate::disc::{AudioChannels, Codec, DiscTitle, Stream};
 use crate::sector::SectorSource;
 use crate::udf::UdfFs;
 
@@ -642,40 +642,98 @@ fn anchor_score(
     Some(confirmed)
 }
 
-// Apply a pre-extracted set of labels to titles' streams: 4 tiers, most certain first — anchor
-// title, anchor-proved PID, StreamId, then language-checked ordinal fallback.
+// A title's audio and subtitle table as its playlist states it, slot by slot.
+fn table(t: &DiscTitle) -> impl Iterator<Item = (&str, Option<(Codec, AudioChannels)>)> {
+    t.streams.iter().filter_map(|s| match s {
+        Stream::Audio(a) => Some((a.language.as_str(), Some((a.codec, a.channels)))),
+        Stream::Subtitle(s) => Some((s.language.as_str(), None)),
+        _ => None,
+    })
+}
+
+// The titles the label list describes, for one stream type: the anchor (else the longest title
+// with such a stream, if it agrees), then each title with the very same stream table that runs
+// half as long or shares a clip: another cut, an episode. Languages alone do not prove that.
+fn tables_of(
+    vendor: &VendorSlots<'_>,
+    titles: &[DiscTitle],
+    stream_type: StreamLabelType,
+) -> Vec<usize> {
+    let mut longest: Option<usize> = None;
+    for (i, t) in titles.iter().enumerate() {
+        if slots_of(t, stream_type).next().is_some()
+            && longest.is_none_or(|l| t.duration_secs > titles[l].duration_secs)
+        {
+            longest = Some(i);
+        }
+    }
+    let Some(longest) = longest.filter(|_| !vendor.by_slot.is_empty()) else {
+        return Vec::new();
+    };
+    let base = match find_anchor(vendor, titles, stream_type) {
+        // An anchor this short is an extra: it says nothing about other titles.
+        Some(a) if titles[a].duration_secs < titles[longest].duration_secs / 2.0 => return vec![a],
+        Some(a) => a,
+        None => {
+            let t = &titles[longest];
+            let extent = vendor.extent[type_tag(stream_type) as usize];
+            let agrees = slots_of(t, stream_type).count() >= extent
+                && anchor_score(vendor, t, stream_type).is_some_and(|s| s.any > 0);
+            if !agrees {
+                return Vec::new();
+            }
+            longest
+        }
+    };
+    let half = titles[base].duration_secs / 2.0;
+    let clips: std::collections::HashSet<&str> = titles[base]
+        .clips
+        .iter()
+        .map(|c| c.clip_id.as_str())
+        .collect();
+    let more = titles.iter().enumerate().filter(|(i, t)| {
+        *i != base
+            && (t.duration_secs >= half
+                || t.clips.iter().any(|c| clips.contains(c.clip_id.as_str())))
+            && table(t).eq(table(&titles[base]))
+    });
+    std::iter::once(base).chain(more.map(|(i, _)| i)).collect()
+}
+
+// Apply a pre-extracted set of labels to titles' streams: 4 tiers, most certain first — a title
+// the list describes, a PID such a title proved, StreamId, then language-checked ordinal.
 pub(crate) fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle]) {
     use std::collections::HashMap;
 
     let vendor = VendorSlots::of(labels);
-    // Clip id -> PID -> index into `labels`, harvested from the anchor title of each
-    // stream type. Keyed by the clip that carries the stream because a PID is only unique
+    // Clip id -> PID -> index into `labels`, harvested from the titles the list describes.
+    // Keyed by the clip that carries the stream because a PID is only unique
     // within one clip: two unrelated .m2ts files both open their audio at 0x1100.
     let mut pids_by_clip: HashMap<String, HashMap<u16, usize>> = HashMap::new();
-    let mut anchors: [Option<usize>; 2] = [None; 2];
+    let mut tables: [std::collections::HashSet<usize>; 2] = Default::default();
     for stream_type in [StreamLabelType::Audio, StreamLabelType::Subtitle] {
-        let Some(anchor) = find_anchor(&vendor, titles, stream_type) else {
-            continue;
-        };
-        anchors[type_tag(stream_type) as usize] = Some(anchor);
-        let title = &titles[anchor];
-        let clips = mpls_universal::title_clips(title);
-        for (i, (pid, _)) in slots_of(title, stream_type).enumerate() {
-            let Some(pos) = vendor.position(stream_type, slot_number(i + 1)) else {
-                continue;
-            };
-            // A stream whose clip is unknown proves nothing about another title's.
-            if let Some(clips) = &clips {
-                let of_clip = pids_by_clip.entry(clips.clip(pid).to_string());
-                of_clip.or_default().insert(pid, pos);
+        for idx in tables_of(&vendor, titles, stream_type) {
+            tables[type_tag(stream_type) as usize].insert(idx);
+            let title = &titles[idx];
+            let clips = mpls_universal::title_clips(title);
+            for (i, (pid, _)) in slots_of(title, stream_type).enumerate() {
+                let Some(pos) = vendor.position(stream_type, slot_number(i + 1)) else {
+                    continue;
+                };
+                // A stream whose clip is unknown proves nothing about another title's.
+                if let Some(clips) = &clips {
+                    let of_clip = pids_by_clip.entry(clips.clip(pid).to_string());
+                    // The first title, the anchor, wins.
+                    of_clip.or_default().entry(pid).or_insert(pos);
+                }
             }
+            tracing::info!(
+                stream_type = ?stream_type,
+                playlist = ?title.playlist,
+                slots = slots_of(title, stream_type).count(),
+                "label list anchored to a title by its stream-language sequence",
+            );
         }
-        tracing::info!(
-            stream_type = ?stream_type,
-            playlist = ?titles[anchor].playlist,
-            slots = slots_of(&titles[anchor], stream_type).count(),
-            "label list anchored to a title by its stream-language sequence",
-        );
     }
 
     // Labels that name their own stream, indexed by that name. The id was read from the
@@ -703,7 +761,7 @@ pub(crate) fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle]) {
         let resolve = |stream_type: StreamLabelType, nth: usize, pid: u16, lang: &str| {
             let idx = slot_number(nth);
             let clip = clips.as_ref().map(|c| c.clip(pid));
-            if anchors[type_tag(stream_type) as usize] == Some(title_idx)
+            if tables[type_tag(stream_type) as usize].contains(&title_idx)
                 && let Some(l) = vendor.label(stream_type, idx)
             {
                 return Some((l, true));
@@ -734,7 +792,14 @@ pub(crate) fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle]) {
                         resolve(StreamLabelType::Audio, audio_idx, a.pid, &a.language)
                     {
                         // Structured fields — callers translate purpose to UI text.
-                        a.purpose = label.purpose;
+                        // An audio track has no qualifier: descriptive service is its purpose.
+                        a.purpose = if label.purpose == LabelPurpose::Normal
+                            && label.qualifier == LabelQualifier::DescriptiveService
+                        {
+                            LabelPurpose::Descriptive
+                        } else {
+                            label.purpose
+                        };
 
                         // Trust the parser's `codec_hint` ONLY when consistent with the
                         // stream's actual codec (it may be richer, e.g. "Dolby Atmos" on
@@ -769,7 +834,7 @@ pub(crate) fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle]) {
                             };
                         } else if !codec_desc.is_empty() {
                             a.label = codec_desc;
-                        } else if !label.name.is_empty() && label.purpose == LabelPurpose::Normal {
+                        } else if !label.name.is_empty() && a.purpose == LabelPurpose::Normal {
                             // Only fall back to the parser-supplied display
                             // name when there's no purpose to flag — the CLI
                             // handles purpose rendering itself.
