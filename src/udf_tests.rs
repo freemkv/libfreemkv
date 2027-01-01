@@ -4999,3 +4999,15 @@ fn prefetch_ranges_stops_when_the_drive_stops_answering() {
         .expect("read-ahead is optional");
     assert!(src.reads.len() <= 3, "{:?}", src.reads);
 }
+
+#[test]
+fn one_hanging_sector_does_not_end_the_prefetch() {
+    use fixture::{FaultyDisc, MemDisc, timed_out};
+    let mut src = FaultyDisc::new(MemDisc::new(), &[103], timed_out, 0);
+    let mut br = BufferedSectorReader::new(&mut src, 32);
+    br.prefetch_ranges(&[(103, 1), (106, 1), (200, 1), (300, 1)])
+        .expect("read-ahead is optional");
+    for lba in [106, 200, 300] {
+        assert!(br.is_prefetched(lba), "{lba}");
+    }
+}

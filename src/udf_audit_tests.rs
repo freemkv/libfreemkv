@@ -1014,3 +1014,14 @@ fn range_walks_cap_shared_descriptor_chains() {
     assert!(fs.non_stream_ranges(&mut r).is_err());
     assert!(chain_reads(&r) <= cap, "{}", chain_reads(&r));
 }
+
+// UDF 2.50 allows two prevailing Partition Descriptors: numbers do not compare across them.
+#[test]
+fn another_partitions_descriptor_supersedes_nothing() {
+    let mut disc = two_partition_descriptors(
+        partition_descriptor(1, 5, 9_000),
+        partition_descriptor(2, 1, PART_START),
+    );
+    let fs = read_filesystem(&mut disc).expect("mount");
+    assert_eq!(fs.partition_start(), PART_START);
+}
