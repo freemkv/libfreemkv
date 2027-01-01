@@ -1946,3 +1946,17 @@ fn packets_behind_a_header_with_a_damaged_length_are_counted() {
     ];
     assert_eq!(lost(0xBB, &dvd_system_header), 0);
 }
+
+// A padding packet of length 0 ends where its own length field would start the next pack.
+#[test]
+fn a_zero_length_padding_packet_against_a_pack_is_harmless() {
+    let mut data = vec![0, 0, 1, 0xBE];
+    data.extend_from_slice(&[0, 0, 1, 0xBA, 0x44, 0, 4, 0, 4, 1, 0, 0, 3, 0xF8]);
+    data.extend_from_slice(&[0, 0, 1, 0xC0, 0, 5, 0x80, 0, 0, 0x11, 0x22]);
+    let mut d = PsDemuxer::new();
+    assert_eq!(d.feed_at(0, &data).len(), 1);
+    assert_eq!(
+        d.lost_packets().load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+}

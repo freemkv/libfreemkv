@@ -2101,3 +2101,15 @@ fn a_tail_one_word_short_of_a_frame_after_a_gap_is_no_loss() {
         assert_eq!(parser.dropped_frames(), 0, "cut {cut}");
     }
 }
+
+// 44.1 kHz frames differ by a word, so a lost run one word short of a frame is still one.
+#[test]
+fn a_lost_short_frame_at_44100_is_counted() {
+    let long = make_ac3_frame(1, 21);
+    let mut bad = make_ac3_frame(1, 20);
+    bad[..2].fill(0);
+    let mut parser = Ac3Parser::new();
+    parser.parse(&ac3_pes([&long[..], &bad, &long].concat(), Some(90_000)));
+    parser.flush();
+    assert_eq!(parser.dropped_frames(), 1);
+}
