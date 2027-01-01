@@ -39,6 +39,11 @@ fn warn_skipped(report: &FitReport, container: &str) {
     }
 }
 
+// Whether the plan leaves out every track the title has.
+fn all_refused(plan: &FitReport) -> bool {
+    plan.included.is_empty() && !plan.skipped.is_empty()
+}
+
 /// One PES output destination, parsed from its URL.
 pub(crate) enum PesOutput<'u> {
     Mkv(&'u Path),
@@ -185,6 +190,10 @@ impl<'u> PesOutput<'u> {
         match self {
             PesOutput::Mkv(path) => {
                 validate_file_path(path, "mkv")?;
+                // A title whose every track is refused must not cost the file already there.
+                if all_refused(&PesOutput::Mkv(path).fit(title)) {
+                    return Err(Error::MkvInvalid.into());
+                }
                 // Wrap in `WritebackFile` (bounded-cache) so a UHD mux to slow/
                 // network staging avoids dirty-page bursts. BufWriter coalesces
                 // small EBML writes; Linux fallocate(KEEP_SIZE) cuts fragmentation.
@@ -239,6 +248,10 @@ impl<'u> PesOutput<'u> {
             }
             PesOutput::M2ts(path) => {
                 validate_file_path(path, "m2ts")?;
+                // A title whose every track is refused must not cost the file already there.
+                if all_refused(&PesOutput::M2ts(path).fit(title)) {
+                    return Err(Error::MuxEmpty.into());
+                }
                 created(path, || {
                     let (file, id) = writeback_file(path, title.size_bytes, flush)?;
                     let writer = std::io::BufWriter::with_capacity(IO_BUF_SIZE, file);
