@@ -10,8 +10,8 @@ use super::fit::{FitReport, keep_fit};
 use super::network::NetworkStream;
 use super::null::NullStream;
 use super::resolve::{
-    IO_BUF_SIZE, OutputFlush, SinkCaps, StreamUrl, validate_dir_path, validate_file_path,
-    validate_network_addr,
+    IO_BUF_SIZE, OutputFlush, SinkCaps, StreamUrl, parse_url, validate_dir_path,
+    validate_file_path, validate_network_addr,
 };
 use super::stdio::StdioStream;
 use super::videomap::SourceInfo;
@@ -146,8 +146,8 @@ impl<'u> PesOutput<'u> {
         }
     }
 
-    /// Open the sink for `title`; `source` is the input's provenance (only `fvi://` reads
-    /// it) and `flush` the counters a file output shares with the mux.
+    /// Open the sink for `title`; `source` is the input's provenance (`fvi://` records it,
+    /// and no file output may overwrite it) and `flush` the counters a file output shares with the mux.
     pub(crate) fn open(
         self,
         title: &DiscTitle,
@@ -164,6 +164,23 @@ impl<'u> PesOutput<'u> {
         flush: Option<&OutputFlush>,
         default_audio_language: Option<&str>,
     ) -> io::Result<Opened> {
+        let file = match &self {
+            PesOutput::Mkv(p) => Some(("mkv", *p)),
+            PesOutput::Mp4(p) => Some(("mp4", *p)),
+            PesOutput::Mpg(p) => Some(("mpg", *p)),
+            PesOutput::M2ts(p) => Some(("m2ts", *p)),
+            PesOutput::Fvi(p) => Some(("fvi", *p)),
+            PesOutput::Chapters(p) => Some(("chapters", *p)),
+            PesOutput::Json(p) => Some(("json", *p)),
+            _ => None,
+        };
+        if let (Some((scheme, out)), Some(src)) = (file, source)
+            && writes_over_source(out, src)
+        {
+            tracing::error!(target: "mux", "the output would overwrite its own input; nothing was written");
+            let url = format!("{scheme}://{}", out.display());
+            return Err(Error::StreamUrlInvalid { url }.into());
+        }
         let unfiled = |sink: io::Result<Box<dyn PesSink>>| sink.map(|sink| (sink, None));
         match self {
             PesOutput::Mkv(path) => {
@@ -282,6 +299,79 @@ impl<'u> PesOutput<'u> {
             }
         }
     }
+}
+
+// Folders of a disc tree that titles are read from.
+const DISC_FOLDERS: [&str; 8] = [
+    "BDMV",
+    "CERTIFICATE",
+    "AACS",
+    "SCAA",
+    "VIDEO_TS",
+    "AUDIO_TS",
+    "HVDVD_TS",
+    "ADV_OBJ",
+];
+
+// Whether writing `out` would destroy the input. Only an existing regular file can: a device,
+// a pipe and a new file never do.
+fn writes_over_source(out: &Path, source: &SourceInfo) -> bool {
+    let Ok(meta) = std::fs::metadata(out) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let url = parse_url(&source.path);
+    let src = match &url {
+        StreamUrl::Unknown { raw } => Path::new(raw),
+        url => match url.path() {
+            Some(p) => p,
+            None => return false,
+        },
+    };
+    let canonical = out.canonicalize().ok();
+    let same = |other: &Path| same_file(out, &meta, canonical.as_deref(), other);
+    same(src) || (src.is_dir() && in_disc_tree(src, same))
+}
+
+// One file under two names: a symlink, another letter case, a hard link. An id alone is not
+// enough, as some volumes give every file the same one: the length must agree too.
+fn same_file(out: &Path, meta: &std::fs::Metadata, canonical: Option<&Path>, other: &Path) -> bool {
+    use crate::io::artifact_lock::file_identity;
+    let Ok(m) = std::fs::metadata(other) else {
+        return false;
+    };
+    if !m.is_file() {
+        return false;
+    }
+    if let Some(a) = canonical
+        && other.canonicalize().is_ok_and(|b| a == b)
+    {
+        return true;
+    }
+    m.len() == meta.len()
+        && matches!((file_identity(out), file_identity(other)), (Ok(a), Ok(b)) if a == b)
+}
+
+// Whether `same` holds for a file in the disc folders of `root`. A symlinked folder is not
+// entered, as the folder image does not.
+fn in_disc_tree(root: &Path, same: impl Fn(&Path) -> bool) -> bool {
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let top = dir == root;
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+            let name = e.file_name();
+            let disc = || DISC_FOLDERS.iter().any(|d| name.eq_ignore_ascii_case(d));
+            if is_dir && (!top || disc()) {
+                dirs.push(e.path());
+            } else if !is_dir && !top && same(&e.path()) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // Failed sink creation: best-effort unlink after regular-file and identity checks of the

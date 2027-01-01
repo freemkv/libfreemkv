@@ -629,10 +629,10 @@ impl SinkCaps {
 /// Open a PES output stream (consumes PES frames).
 ///
 /// `source` is the provenance of the material being written — the INPUT the caller is muxing
-/// from, not `url`. Only the `fvi://` sink consumes it; every other sink ignores it. `None`
-/// means "no provenance to declare": the header's `source` members then carry their neutral
-/// defaults and the optional ones are omitted, rather than being back-filled with the
-/// destination path — which is exactly the bug this parameter exists to prevent.
+/// from, not `url`. The `fvi://` sink records it, and a file output refuses to overwrite it
+/// ([`Error::StreamUrlInvalid`](crate::error::Error)); every other sink ignores it. `None` means
+/// "no provenance to declare": the `fvi://` header's `source` members then carry their neutral
+/// defaults and the optional ones are omitted, never back-filled with the destination path.
 pub fn output(
     url: &str,
     title: &crate::disc::DiscTitle,
