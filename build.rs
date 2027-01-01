@@ -75,8 +75,8 @@ fn main() {
 
 /// Bake the git short hash into the build as `GIT_SUFFIX` so any muxed MKV or
 /// FVI index is traceable to the exact source revision (e.g. ` (g835cc99)`).
-/// Empty when git or the repo is unavailable (e.g. a source-archive build),
-/// leaving just the package version. Always emitted so `env!("GIT_SUFFIX")`
+/// Empty when git or the crate's own checkout is unavailable (a vendored copy, a source
+/// archive), leaving just the package version. Always emitted so `env!("GIT_SUFFIX")`
 /// resolves on every target.
 fn emit_git_suffix() {
     // Version label for the muxing-app / FVI generator tag. `FREEMKV_BUILD_LABEL`
@@ -91,29 +91,45 @@ fn emit_git_suffix() {
     println!("cargo:rustc-env=FREEMKV_VERSION={version}");
     println!("cargo:rerun-if-env-changed=FREEMKV_BUILD_LABEL");
 
-    let suffix = git_short_hash()
+    let suffix = git(&["rev-parse", "--short=7", "HEAD"])
         .map(|h| format!(" (g{h})"))
         .unwrap_or_default();
     println!("cargo:rustc-env=GIT_SUFFIX={suffix}");
 
     // Re-run when HEAD (or the branch it points at) moves so the stamp stays
     // current without a clean rebuild.
-    println!("cargo:rerun-if-changed=.git/HEAD");
-    if let Ok(head) = std::fs::read_to_string(".git/HEAD")
-        && let Some(ref_path) = head.strip_prefix("ref: ")
+    let branch = git(&["symbolic-ref", "-q", "HEAD"]);
+    for name in ["HEAD", "logs/HEAD", "packed-refs"]
+        .into_iter()
+        .chain(branch.as_deref())
     {
-        println!("cargo:rerun-if-changed=.git/{}", ref_path.trim());
+        if let Some(path) = git(&["rev-parse", "--git-path", name])
+            && std::path::Path::new(&path).exists()
+        {
+            println!("cargo:rerun-if-changed={path}");
+        }
     }
 }
 
-fn git_short_hash() -> Option<String> {
-    let out = std::process::Command::new("git")
-        .args(["rev-parse", "--short=7", "HEAD"])
-        .output()
-        .ok()?;
+// What git says about this crate's own checkout; `None` without one.
+fn git(args: &[&str]) -> Option<String> {
+    // A vendored copy inside another repository is not that repository.
+    if !std::path::Path::new(".git").exists() {
+        return None;
+    }
+    let mut command = std::process::Command::new("git");
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+    ] {
+        command.env_remove(var);
+    }
+    let out = command.args(args).output().ok()?;
     if !out.status.success() {
         return None;
     }
-    let h = String::from_utf8(out.stdout).ok()?.trim().to_string();
-    if h.is_empty() { None } else { Some(h) }
+    let answer = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    (!answer.is_empty()).then_some(answer)
 }
