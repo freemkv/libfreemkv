@@ -1858,7 +1858,7 @@ fn per_pid_pes_cap_is_a_share_of_an_aggregate_ceiling() {
         "sanity: the flood must actually have filled the share, got {high_water}"
     );
 
-    demux.feed(&es_packet_exact(pid, true, &pes_start(b"CCCC")));
+    demux.feed(&es_packet_exact(pid, true, &self::pes_start(b"CCCC")));
     let out = demux.flush();
     assert!(out[0].discontinuity, "the overflow is reported");
 }
