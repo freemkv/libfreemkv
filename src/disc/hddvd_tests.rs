@@ -3571,3 +3571,10 @@ fn a_playlist_with_too_many_attributes_is_refused() {
     let attrs: String = (0..300).map(|i| format!(" a{i}=\"\"")).collect();
     assert!(!xpl_depth_within_limit(&format!("<r{attrs}/>")));
 }
+
+#[test]
+fn equals_signs_in_a_value_are_no_attributes() {
+    let value = "=".repeat(300);
+    assert!(xpl_depth_within_limit(&format!("<r a=\"{value}\"/>")));
+    assert!(xpl_depth_within_limit(SYNTH_XPL));
+}
