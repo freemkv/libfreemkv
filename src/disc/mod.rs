@@ -85,7 +85,7 @@ pub struct Disc {
     /// Whether the scan found protected content: AACS on any source, CSS on an image. A
     /// live scan does not judge CSS, so it is false for a CSS DVD in a drive
     /// ([`Disc::keys_per_title`]); its keys are cracked per title at read time. False with
-    /// `css_error` set: an image whose content could not be sampled.
+    /// `css_error` set to a read error: too little of an image was read to see scrambling.
     pub encrypted: bool,
     /// Why the AACS step fell short: the unit key file could not be read (`aacs` is `None`), or
     /// is blank (`aacs` is `Some`; a key proven on the content still opens the disc), or the
@@ -97,7 +97,8 @@ pub struct Disc {
     pub aacs_error: Option<crate::error::Error>,
     /// Why an image scan has no CSS key. [`Error::CssKeyMissing`](crate::error::Error::CssKeyMissing):
     /// scrambled sectors seen, no key found; every gate refuses the disc with `CssNoDiscKey`.
-    /// A read error: too little of the content could be sampled, each title's own crack decides.
+    /// A read error: too little of the content could be sampled; each title's own crack decides,
+    /// also when scrambled sectors were seen (`encrypted` is then true).
     /// `None` when no key was needed or one was recovered, when a few packs alone are marked
     /// scrambled (taken as damage), and for a live scan.
     pub css_error: Option<crate::error::Error>,
@@ -2702,10 +2703,12 @@ impl Disc {
         // Pre-read the small files the scan parses (AACS, MPLS, CLPI, META, *.bdmv): one
         // command each otherwise.
         let bd = udf_fs.find_dir("/BDMV").is_some();
-        match udf_fs.metadata_sector_ranges_for(&mut buffered, &|p| scan_prefetch_bytes(bd, p)) {
-            Ok(ranges) => buffered.prefetch_ranges(&ranges)?,
-            Err(Error::Halted) => return Err(Error::Halted),
-            Err(_) => {} // prefetch is optional
+        let mut reads = ScanReads::buffered(&mut buffered);
+        let ranges = udf_fs.metadata_sector_ranges_for(&mut reads, &|p| scan_prefetch_bytes(bd, p));
+        // A Stop or a dead drive ends the scan here; otherwise the prefetch is optional.
+        reads.verdict(Ok(()))?;
+        if let Ok(ranges) = ranges {
+            buffered.prefetch_ranges(&ranges)?;
         }
 
         let mut reads = ScanReads::buffered(&mut buffered);
@@ -3040,6 +3043,13 @@ impl Disc {
                         if scan.lost {
                             disc.css_error = scan.read_err;
                         }
+                    }
+                    crate::css::CrackOutcome::ScrambledUncracked
+                        if scan.lost && !scan.locked && scan.read_err.is_some() =>
+                    {
+                        tracing::warn!(target: "freemkv::scan", "image css: scrambled sectors seen, but most of the sample could not be read; each title's own crack decides");
+                        disc.encrypted = true;
+                        disc.css_error = scan.read_err;
                     }
                     crate::css::CrackOutcome::ScrambledUncracked => {
                         // Scrambled image data with no recoverable key — a hard

@@ -251,7 +251,14 @@ pub(crate) fn crack_title_key(
     batch_sectors: u16,
     halt: Option<&crate::halt::Halt>,
 ) -> std::io::Result<crate::decrypt::DecryptKeys> {
-    match crack_key_scan(reader, extents, batch_sectors, halt, MAX_TRIES).outcome {
+    let scan = crack_key_scan(reader, extents, batch_sectors, halt, MAX_TRIES);
+    if scan.lost
+        && scan.outcome.is_scrambled_uncracked()
+        && let Some(e) = &scan.read_err
+    {
+        tracing::warn!(target: "freemkv::css", error_code = e.code(), "css: no key found, but most of the sectors tried could not be read: the title is damaged, not empty");
+    }
+    match scan.outcome {
         CrackOutcome::Cracked(state) => Ok(crate::decrypt::DecryptKeys::Css {
             title_key: state.title_key,
         }),
