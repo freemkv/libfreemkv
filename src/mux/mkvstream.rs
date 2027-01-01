@@ -611,8 +611,8 @@ impl ReadState {
 }
 
 // Most frames buffered before the first video frame builds the muxer: over 20 s of a UHD
-// title's sound (TrueHD is 1200 frames a second). Past it the build is logged, with no
-// measured field order.
+// title's sound (TrueHD is 1200 frames a second). Past it the header is built with a warning,
+// and with nothing measured from the video.
 const MAX_PENDING_FRAMES: usize = 65_536;
 // Companion byte cap: a frame count alone does not bound memory.
 const MAX_PENDING_BYTES: usize = 64 << 20;
@@ -1318,6 +1318,13 @@ impl MkvStream {
             _ => unreachable!("guarded above"),
         };
         if activate_now {
+            if !use_coding {
+                tracing::warn!(
+                    target: "mux",
+                    "no video frame among the first buffered frames; the MKV header is written \
+                     without what the video would have measured"
+                );
+            }
             // The first video keyframe must open a cluster BEFORE replaying
             // audio already buffered while its parser assembled the opening GOP.
             // Replaying the audio first made the muxer drop that entire prefix.
