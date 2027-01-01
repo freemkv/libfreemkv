@@ -739,6 +739,8 @@ pub struct MkvMuxer<W: Write + Seek> {
     pre_key: VecDeque<HeldBlock>,
     /// Without video: the track whose frames open clusters.
     sound_driver: usize,
+    /// Per track: DefaultDuration in ns (0 = none).
+    default_durations: Vec<u64>,
     pre_key_bytes: usize,
     /// Dependent-view units (BlockAdditional) dropped because the track declares no mapping.
     additionals_dropped: u64,
@@ -1847,6 +1849,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                         && t.track_type != ebml::TRACK_TYPE_SUBTITLE
                 })
                 .unwrap_or(0),
+            default_durations: tracks.iter().map(|t| t.default_duration_ns).collect(),
             additionals_dropped: 0,
             origin_lead_ticks: 0,
             subtitle_open_end: TrackMap::new(),
@@ -2541,6 +2544,11 @@ impl<W: Write + Seek> MkvMuxer<W> {
             }
             None => None,
         };
+        // RFC 9559 5.1.3.5.3: a BlockGroup states its duration where the track has a default one.
+        let grouped = discard_padding_ns != 0 || block_additional.is_some();
+        let default_ns = self.default_durations.get(track_idx).copied().unwrap_or(0);
+        let duration_ticks =
+            duration_ticks.or_else(|| (grouped && default_ns > 0).then(|| ns_to_ticks(default_ns)));
         // Offset of the referenced keyframe for a non-keyframe BlockGroup: inside a
         // BlockGroup the SimpleBlock keyframe bit is reserved/0, so keyframe-ness is
         // carried only by presence of a ReferenceBlock (gated to video; falls back to 0).
