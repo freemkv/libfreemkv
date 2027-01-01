@@ -159,6 +159,7 @@ impl Disc {
         // The collision fold depends on the REAL target volume: fold case only
         // where the host would (APFS/NTFS), never on a case-sensitive volume.
         sink.probe_case();
+        let mut room = MAX_PLANNED_EXTENTS;
         plan_tree(
             reader,
             &fs,
@@ -169,6 +170,7 @@ impl Disc {
             &unmapped,
             &mut planned,
             &mut dirs,
+            &mut room,
         )?;
 
         // Free-space pre-check: refuse up front if the tree won't fit, before
@@ -244,6 +246,9 @@ impl Disc {
     }
 }
 
+// Most extents a planned tree holds: many names can share one fragmented File Entry.
+const MAX_PLANNED_EXTENTS: usize = if cfg!(test) { 1024 } else { 1 << 22 };
+
 /// Recursively plan the host tree: collect directories to create and files to
 /// extract, sanitizing each component and detecting host-path collisions.
 /// Preserves every directory, including protection and BD-J identity metadata.
@@ -258,6 +263,7 @@ fn plan_tree(
     unmapped: &[u32],
     files: &mut Vec<PlannedFile>,
     dirs: &mut Vec<PathBuf>,
+    room: &mut usize,
 ) -> Result<()> {
     for entry in &dir.entries {
         if entry.name.is_empty() {
@@ -278,6 +284,7 @@ fn plan_tree(
                 unmapped,
                 files,
                 dirs,
+                room,
             )?;
         } else if unmapped.contains(&entry.meta_lba) {
             files.push(PlannedFile {
@@ -290,13 +297,29 @@ fn plan_tree(
             });
         } else {
             // One read of the File Entry; only an embedded file needs the second.
-            let located = match fs.extents_abs_at(reader, entry.meta_lba) {
+            let mut located = match fs.extents_abs_at(reader, entry.meta_lba) {
                 Ok(extents) => Ok((None, extents)),
                 Err(Error::UdfEmbeddedData) => fs
                     .inline_data_at(reader, entry.meta_lba)
                     .map(|inline| (inline, Vec::new())),
                 Err(e) => Err(e),
             };
+            let mut lost = false;
+            if let Ok((_, extents)) = &located {
+                match room.checked_sub(extents.len()) {
+                    Some(left) => *room = left,
+                    None => {
+                        tracing::warn!(
+                            target: "freemkv::extract",
+                            file = %child_rel.display(),
+                            extents = extents.len(),
+                            "too many extents to plan; file lost whole"
+                        );
+                        located = Ok((None, Vec::new()));
+                        lost = true;
+                    }
+                }
+            }
             match located {
                 Ok((inline, extents)) => files.push(PlannedFile {
                     host_rel: child_rel,
@@ -304,7 +327,7 @@ fn plan_tree(
                     size: entry.size,
                     inline,
                     extents,
-                    unmapped: false,
+                    unmapped: lost,
                 }),
                 // A Stop, a dead bus or a gone source ends the run; it is not a damaged entry.
                 Err(e) if crate::whole_disc::fatal(&e) => return Err(e),

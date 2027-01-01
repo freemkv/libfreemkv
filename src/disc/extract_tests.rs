@@ -2114,6 +2114,7 @@ fn plan_tree_folds_case_only_when_told_the_volume_is_insensitive() {
             &[],
             &mut files,
             &mut dirs,
+            &mut { usize::MAX },
         )
         .map(|()| files.len())
     };
@@ -3308,6 +3309,7 @@ fn planning_reads_a_file_entry_once() {
         &[],
         &mut files,
         &mut dirs,
+        &mut { usize::MAX },
     )
     .unwrap();
     assert_eq!(files.len(), 2);
