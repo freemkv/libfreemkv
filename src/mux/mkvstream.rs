@@ -3065,11 +3065,14 @@ fn dolby_vision_bl(mapping: &[u8]) -> Option<bool> {
     record.get(3).map(|b| b & 1 == 1)
 }
 
-// `A_DTS` covers the whole DTS family. This crate names a DTS-HD track by its generated brand
-// ("DTS-HD Master Audio 5.1", "DTS Express 2.0"), which tells the variants apart; any other
-// name reads as DTS.
-fn dts_codec_from_name(name: &str) -> Codec {
-    // `true`: the secondary DTS-HD track, DTS Express.
+// `A_DTS` is the whole DTS family; this crate names a DTS-HD track by its generated brand, any
+// other name reads as DTS. A regional variant in brackets may come first.
+// The flag marks the secondary track, DTS Express.
+fn dts_codec_from_name(name: &str) -> (Codec, bool) {
+    let name = name
+        .strip_prefix('(')
+        .and_then(|r| r.split_once(") "))
+        .map_or(name, |(_, rest)| rest);
     [
         (Codec::DtsHdMa, false),
         (Codec::DtsHdHr, false),
@@ -3081,7 +3084,7 @@ fn dts_codec_from_name(name: &str) -> Codec {
         name.strip_prefix(&*brand)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
     })
-    .map_or(Codec::Dts, |(c, _)| c)
+    .unwrap_or((Codec::Dts, false))
 }
 
 // H.273 transfer 16 = PQ (HDR10), 18 = HLG. Dolby Vision is told by its BlockAdditionMapping;
@@ -3441,6 +3444,7 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
     // An absent rate is 8000 Hz. Only PCM depends on it: other codecs state theirs in the
     // bitstream, and this crate's writer leaves out a rate it does not know.
     let sr = sr.unwrap_or(if is_pcm { 8000.0 } else { 0.0 });
+    let mut secondary = false;
     let codec = if is_pcm && bit_depth == 0 {
         infer = Some(PcmInfer {
             le: cid == ebml::CODEC_PCM_LE,
@@ -3475,7 +3479,9 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
     } else if cid == ebml::CODEC_TRUEHD {
         Codec::TrueHd
     } else if cid == ebml::CODEC_DTS {
-        dts_codec_from_name(&name)
+        let (codec, express) = dts_codec_from_name(&name);
+        secondary = express;
+        codec
     } else if cid == ebml::CODEC_AAC {
         Codec::Aac
     } else if cid == ebml::CODEC_MP2 {
@@ -3579,7 +3585,7 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
             channels: chs,
             language: lang.as_str().into(),
             sample_rate: srs,
-            secondary: false,
+            secondary,
             purpose: crate::disc::LabelPurpose::Normal,
             label: name.into(),
         })),
