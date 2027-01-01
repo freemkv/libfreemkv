@@ -70,7 +70,7 @@ const MPEG2_L23: [u32; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128
 // limit): Layer I/II never usefully exceed their raw 16-bit stereo PCM (samples x 4); Layer III
 // is header + CRC + side info + max part2_3_length for every granule/channel + reservoir.
 const MAX_FREE_L1_BYTES: usize = 384 * 4;
-const MAX_FREE_L2_BYTES: usize = 1152 * 4;
+pub(super) const MAX_FREE_L2_BYTES: usize = 1152 * 4;
 const MAX_FREE_L3_MPEG1_BYTES: usize = 4 + 2 + 32 + 2 * 2 * 4095 / 8 + 1 + 511;
 const MAX_FREE_L3_MPEG2_BYTES: usize = 4 + 2 + 17 + 2 * 4095 / 8 + 1 + 255;
 
