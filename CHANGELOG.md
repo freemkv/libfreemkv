@@ -61,6 +61,14 @@
 - Stop takes effect at the next read while key samples and forensic segments are read, and when host certificates are collected with no key source.
 - Loose encrypted files, and files whose key is proven while reading, decrypt on all cores.
 - `walk_mkb` returns at most 65,536 records, so a crafted MKB cannot exhaust memory. `ts_packet_total` counts a trailing partial packet, so it is never below `ts_sync_count`.
+- **DVD: a title that starts partway into its program chain is ripped from its real start, with the right length**, and its chapters are the title's own, no longer every program of the chain.
+- **DVD: a title or file whose scrambling starts late is decrypted, or refused if no key is found.** It is never written scrambled. The first packs after a key change are no longer garbled when an earlier false alarm delayed the new key, and a menu is also tried with its title set's key when its first sample could not be read.
+- **Blu-ray: the main title is no longer picked by a branch that depends on the player's region, parental level or language.** Menus that share one object between titles, or call one and return, lead to the right main title.
+- DVD: a navigation "go to line 0" no longer stops the search for the main title.
+- DVD: a damaged part table can no longer give a title parts that are not its own, and the backup copy of the navigation files is used in three more cases of damage.
+- DVD: MPEG-1 video is labelled as MPEG-1; reduced picture sizes are reported in the log.
+- Blu-ray: chapters stay in the right clip when an unreadable play item is dropped. A playlist with a cut stream table is treated as incomplete. A cut chapter table, and tracks stored in a clip that is not read, are reported in the log.
+- 32-bit systems: crafted offsets in disc files can no longer crash the parsers.
 
 ## [1.8.15] — 2026-12-30
 
