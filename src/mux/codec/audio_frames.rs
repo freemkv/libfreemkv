@@ -177,18 +177,11 @@ impl AudioFrames {
                 data = &data[at..];
             }
         }
-        // MPEG audio joined mid-frame whose first header runs past this packet: frame from
-        // it, once it chains, instead of passing the fragment on as a frame.
-        let joined = !self.framed
-            && self.buf.is_empty()
-            && data[0] != 0xff
-            && !self.sync.unframed
-            && (1..data.len()).any(|i| {
-                data[i] == 0xff
-                    && (self.sync.frame_len)(&data[i..]).is_some_and(|n| i + n > data.len())
-            });
-        self.unlocked |= joined;
-        if !joined && !self.framed && self.buf.is_empty() && data[0] != 0xff {
+        let headless = !self.framed && self.buf.is_empty() && data[0] != 0xff;
+        // MPEG audio has no headerless form: these bytes end a frame cut before the start, so
+        // they are skipped and the first frame must chain.
+        self.unlocked |= headless && !self.sync.unframed;
+        if headless && self.sync.unframed {
             self.tally.record_kept();
             let pts_ns = facts.presentation_ns().unwrap_or(self.next_pts);
             self.next_pts = pts_ns;
@@ -765,6 +758,15 @@ impl AudioFrames {
     ) -> Vec<Frame> {
         let frames = self.frame_buffered(min_header, true, header);
         self.settle_run();
+        // Data came, and never a frame or a fault: say so rather than end silently.
+        if self.framed
+            && !self.sync.unframed
+            && self.last_frame.is_none()
+            && self.tally.dropped_frames() == 0
+        {
+            self.tally
+                .record_collateral_drop(self.next_pts, 0, 0, "no-frame");
+        }
         self.clear_buf();
         self.tally.log_summary();
         frames
