@@ -97,6 +97,9 @@ pub struct Ac3Parser {
     core_only: u64,
     /// The part of `core_only` cut by a gap or the end.
     core_only_edge: u64,
+    /// No unit has been closed since the last gap: what fails first may be a false syncword in
+    /// the tail of the frame the gap cut.
+    behind_gap: bool,
     /// Set once a syncframe that EXTENDS an access unit (a dependent substream, or
     /// `substreamid` != 0) has passed its check, attached to an open unit or not. Until then a
     /// trailing LEGACY AC-3 syncframe is emitted in-call; afterwards it is held across the
@@ -135,6 +138,7 @@ impl Ac3Parser {
             tally: super::dropgate::DropTally::new("ac3"),
             core_only: 0,
             core_only_edge: 0,
+            behind_gap: false,
             saw_extension: false,
             held: None,
             head: None,
@@ -246,6 +250,14 @@ impl Ac3Parser {
             self.core_only += 1;
         }
         close_access_unit(&mut self.tally, acc, au, out);
+        if std::mem::take(&mut self.behind_gap)
+            && matches!(
+                au.drop_reason,
+                Some(DropReason::Crc | DropReason::Bsid | DropReason::Size)
+            )
+        {
+            self.tally.excuse_last();
+        }
     }
 
     // Whether a frame that failed its check and claims to extend the open unit does so. Its
@@ -542,6 +554,8 @@ impl Ac3Parser {
         // good unit to measure by, more than any frame holds is at least one.
         let unowned = std::mem::take(&mut self.skipped) + acc.len() - out.keep_from;
         let (lost, dur_ns, bytes) = match self.last_good {
+            // Less than one unit is the frame the gap or the end cut.
+            Some(g) if unowned < g.bytes => (0, g.dur_ns, g.bytes),
             Some(g) => (lost_units(unowned, g.bytes), g.dur_ns, g.bytes),
             None => (i64::from(unowned > MAX_FRAME_BYTES), 0, unowned),
         };
@@ -727,7 +741,9 @@ impl CodecParser for Ac3Parser {
         // B1: packets were lost before this PES. A complete unit still held is emitted; a
         // truncated one is dropped, never joined to post-gap bytes.
         let mut frames = if pes.discontinuity {
-            self.drain_tail()
+            let tail = self.drain_tail();
+            self.behind_gap = true;
+            tail
         } else {
             Vec::new()
         };
