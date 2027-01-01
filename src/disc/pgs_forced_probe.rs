@@ -176,6 +176,15 @@ impl TrackEvidence {
         }
     }
 
+    // The display count as a read of `part` of the `whole` sectors would have it.
+    fn scaled(self, part: u32, whole: u32) -> Self {
+        let displays = u64::from(self.displays) * u64::from(part) / u64::from(whole.max(1));
+        Self {
+            displays: u32::try_from(displays).unwrap_or(u32::MAX),
+            ..self
+        }
+    }
+
     fn facts(&self) -> crate::mux::codec::pgs::ForcedFacts {
         crate::mux::codec::pgs::ForcedFacts {
             displays: self.displays,
@@ -324,12 +333,16 @@ fn plan_probe(
         // The rest includes a PGS PID a previous playlist didn't declare, so it's genuinely
         // probed.
         fresh.extend(pg_pids.iter().copied().filter(|&p| !usable(p)));
-        // A label is judged by the track's share of the busiest one: all are counted over the
-        // same read.
-        if fresh.iter().any(|&p| labelled(p)) {
+        let cover = |pid: u16| known(pid).map_or(0, |hit| hit.covered);
+        let labels = pg_pids.iter().copied().filter(|&p| labelled(p));
+        let level = labels.map(cover).max().unwrap_or(0).min(wanted);
+        // A label is judged by the track's share of the busiest one: every track must be
+        // counted over as much of the extent as the labelled ones.
+        if fresh.iter().any(|&p| labelled(p)) || pg_pids.iter().any(|&p| cover(p) < level) {
             fresh.clear();
             fresh.extend_from_slice(pg_pids);
         }
+        let least = pg_pids.iter().map(|&p| cover(p)).min().unwrap_or(0);
         reread.clear();
         reread.extend(fresh.iter().copied());
         for &pid in pg_pids {
@@ -338,6 +351,9 @@ fn plan_probe(
             };
             slot.merge(if reread.contains(&pid) {
                 hit.evidence.proven()
+            } else if labelled(pid) && hit.covered > least {
+                // A label counted over more than another track is scaled down to it.
+                hit.evidence.scaled(least, hit.covered)
             } else {
                 hit.evidence
             });
@@ -585,6 +601,15 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
         // Sectors of this extent actually fed to the demuxer — the coverage the
         // memo will claim, never more.
         let mut covered: u32 = 0;
+        // A label's count is compared with these: read as far as it was counted.
+        let owed = fresh_pids
+            .iter()
+            .copied()
+            .filter(|&p| labelled(p))
+            .filter_map(|p| cache.get(&(ext.start_lba, ext.sector_count, p)))
+            .map(|k| k.covered)
+            .max()
+            .unwrap_or(0);
         // AACS units are anchored at this extent's start LBA, so gate a decrypt-
         // on-read source relative to it (not disc LBA 0), or the first read of a
         // non-3-aligned clip is rejected. Mirrors the mux read paths.
@@ -688,7 +713,9 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
                 // Per-track early exit: the moment every track is either disproven or
                 // has all the evidence its outcome can use, stop — there is nothing
                 // further to learn from this (huge) clip.
-                if !anything_left_to_learn(&live_evidence(fresh_pids, &evidence, &trackers)) {
+                if covered >= owed
+                    && !anything_left_to_learn(&live_evidence(fresh_pids, &evidence, &trackers))
+                {
                     cut_short = Some(StopReason::Exhausted);
                     break;
                 }
