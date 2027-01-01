@@ -927,6 +927,7 @@ fn aacs_state_debug_is_redacted() {
     let st = AacsState {
         version: 2,
         bus_encryption: true,
+        bus_encryption_flag: Some(true),
         mkb_version: Some(77),
         disc_hash: "0xAA".into(),
         volume_id: [0xD5; 16],
@@ -3295,6 +3296,7 @@ fn aacs_empty() -> AacsState {
     AacsState {
         version: 2,
         bus_encryption: true,
+        bus_encryption_flag: Some(true),
         mkb_version: None,
         disc_hash: String::new(),
         volume_id: [0u8; 16],

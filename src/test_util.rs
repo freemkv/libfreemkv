@@ -78,6 +78,7 @@ pub fn aacs_state() -> AacsStateBuilder {
         state: AacsState {
             version: 1,
             bus_encryption: false,
+            bus_encryption_flag: Some(false),
             mkb_version: None,
             disc_hash: String::new(),
             volume_id: [0u8; 16],
@@ -94,6 +95,13 @@ impl AacsStateBuilder {
     }
     pub fn bus_encryption(mut self, on: bool) -> Self {
         self.state.bus_encryption = on;
+        self.state.bus_encryption_flag = Some(on);
+        self
+    }
+
+    /// The certificate's own flag, where it differs from what `bus_encryption` set.
+    pub fn bus_encryption_flag(mut self, flag: Option<bool>) -> Self {
+        self.state.bus_encryption_flag = flag;
         self
     }
     pub fn mkb_version(mut self, v: Option<u32>) -> Self {

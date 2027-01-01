@@ -25,6 +25,7 @@ fn aacs(version: u8, disc_hash: &str, volume_id: [u8; 16]) -> AacsState {
     AacsState {
         version,
         bus_encryption: true,
+        bus_encryption_flag: Some(true),
         mkb_version: None,
         disc_hash: disc_hash.into(),
         volume_id,

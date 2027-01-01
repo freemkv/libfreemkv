@@ -1125,6 +1125,7 @@ fn aacs_session_disc(title: DiscTitle) -> crate::disc::Disc {
         aacs: Some(crate::disc::AacsState {
             version: crate::aacs::mkb::AACS_MAJOR_UHD,
             bus_encryption: false,
+            bus_encryption_flag: Some(false),
             mkb_version: None,
             disc_hash: "0xabc".into(),
             volume_id: [0u8; 16],

@@ -377,6 +377,7 @@
 - Damaged or crafted DTS, AC-3, AAC, MPEG audio and video streams made of very small packets no longer take excessive time to read.
 - Repeated oversized video parameter sets are warned about once per track.
 - AACS: the scan log says whether the disc asks for bus encryption, whatever opens the drive.
+- AACS: the scan result has the disc's own bus encryption flag (`AacsState::bus_encryption_flag`), or none when its certificate cannot be read.
 
 ## [1.8.15] — 2026-12-30
 

@@ -2113,8 +2113,11 @@ impl DiscTitle {
 pub struct AacsState {
     /// AACS version (1 or 2)
     pub version: u8,
-    /// Whether bus encryption is enabled (always true for AACS 2.0 / UHD)
+    /// Whether the disc is taken as bus-encrypted: its flag, or the safe guess without one.
     pub bus_encryption: bool,
+    /// The bus encryption flag of the disc's content certificate, for display; `None` when no
+    /// certificate could be read.
+    pub bus_encryption_flag: Option<bool>,
     /// MKB version from disc (e.g. 68, 77)
     pub mkb_version: Option<u32>,
     /// Disc hash (SHA1 of Unit_Key_RO.inf) -- hex string with 0x prefix
@@ -2152,6 +2155,7 @@ impl std::fmt::Debug for AacsState {
         f.debug_struct("AacsState")
             .field("version", &self.version)
             .field("bus_encryption", &self.bus_encryption)
+            .field("bus_encryption_flag", &self.bus_encryption_flag)
             .field("mkb_version", &self.mkb_version)
             .field("disc_hash", &self.disc_hash)
             .field("volume_id", &"<redacted>")
