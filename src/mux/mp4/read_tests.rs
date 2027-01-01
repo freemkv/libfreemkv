@@ -2743,7 +2743,7 @@ fn ac3_and_ec3_channels_come_from_dac3_dec3_not_channelcount() {
     let info = parse_stsd(&stsd_with(b"ac-3", &entry)).unwrap();
     assert_eq!(info.channels, 6);
     // dec3: acmod 7, lfeon 1, one dependent substream with chan_loc Lrs/Rrs -> 8.
-    let dec3 = mp4_box(b"dec3", &[0, 0, 0, (7 << 1) | 1, (1 << 1), 0x80]);
+    let dec3 = mp4_box(b"dec3", &[0, 0, 0, (7 << 1) | 1, (1 << 1), 0x02]);
     let entry = audio_entry(2, 0, &dec3);
     let info = parse_stsd(&stsd_with(b"ec-3", &entry)).unwrap();
     assert_eq!(info.channels, 8);
@@ -2872,4 +2872,303 @@ fn colour_codes_map_to_hdr_and_primaries() {
     ] {
         assert_eq!(color_space_from_primaries(code), want, "primaries {code}");
     }
+}
+
+// `audio_trak` with its tables taken from the arguments: `stsz` in table form, 32-bit
+// `stco`, `stsc` triples as given and a 48 kHz `mdhd`.
+fn table_trak(
+    handler: &[u8; 4],
+    stsd: &[u8],
+    sizes: &[u32],
+    chunks: &[u32],
+    stsc: &[(u32, u32, u32)],
+    stts: &[(u32, u32)],
+) -> Vec<u8> {
+    let full = |typ: &[u8; 4], words: &[u32]| {
+        let mut p = vec![0u8; 4];
+        for w in words {
+            p.extend_from_slice(&w.to_be_bytes());
+        }
+        mp4_box(typ, &p)
+    };
+    let mut mdhd = vec![0u8; 24];
+    mdhd[12..16].copy_from_slice(&48_000u32.to_be_bytes());
+    let mut hdlr = vec![0u8; 12];
+    hdlr[8..12].copy_from_slice(handler);
+    let stsz: Vec<u32> = [0, sizes.len() as u32]
+        .into_iter()
+        .chain(sizes.iter().copied())
+        .collect();
+    let stco: Vec<u32> = std::iter::once(chunks.len() as u32)
+        .chain(chunks.iter().copied())
+        .collect();
+    let stsc: Vec<u32> = std::iter::once(stsc.len() as u32)
+        .chain(stsc.iter().flat_map(|&(a, b, c)| [a, b, c]))
+        .collect();
+    let stts: Vec<u32> = std::iter::once(stts.len() as u32)
+        .chain(stts.iter().flat_map(|&(a, b)| [a, b]))
+        .collect();
+    let stbl = [
+        mp4_box(b"stsd", stsd),
+        full(b"stsz", &stsz),
+        full(b"stco", &stco),
+        full(b"stsc", &stsc),
+        full(b"stts", &stts),
+    ]
+    .concat();
+    let mdia = [
+        mp4_box(b"mdhd", &mdhd),
+        mp4_box(b"hdlr", &hdlr),
+        mp4_box(b"minf", &mp4_box(b"stbl", &stbl)),
+    ]
+    .concat();
+    mp4_box(b"trak", &mp4_box(b"mdia", &mdia))
+}
+
+// Append `extra` to a trak's `stbl`, which ends it, and grow every enclosing box.
+fn with_stbl_box(mut trak: Vec<u8>, extra: &[u8]) -> Vec<u8> {
+    for typ in [b"trak", b"mdia", b"minf", b"stbl"] {
+        let at = trak.windows(4).position(|w| w == typ).unwrap() - 4;
+        let size = be32(&trak, at) + extra.len() as u32;
+        trak[at..at + 4].copy_from_slice(&size.to_be_bytes());
+    }
+    trak.extend_from_slice(extra);
+    trak
+}
+
+// Put a version 0 `tkhd` with the given display size in front of a trak's `mdia`.
+fn with_tkhd(trak: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let mut tkhd = vec![0u8; 84];
+    tkhd[76..80].copy_from_slice(&(width << 16).to_be_bytes());
+    tkhd[80..84].copy_from_slice(&(height << 16).to_be_bytes());
+    mp4_box(b"trak", &[&mp4_box(b"tkhd", &tkhd), &trak[8..]].concat())
+}
+
+fn open_moov(traks: &[u8]) -> io::Result<Mp4Reader<std::io::Cursor<Vec<u8>>>> {
+    let moov = mp4_box(b"moov", traks);
+    Mp4Reader::from_reader(std::io::Cursor::new(moov), "t".into())
+}
+
+fn is_mp4_invalid(e: &io::Error) -> bool {
+    e.to_string()
+        .starts_with(&format!("E{}", crate::error::E_MP4_INVALID))
+}
+
+fn alac_trak() -> Vec<u8> {
+    table_trak(
+        b"soun",
+        &stsd_with(b"alac", &audio_entry(2, 0, &[])),
+        &[10],
+        &[0],
+        &[(1, 1, 1)],
+        &[(1, 1000)],
+    )
+}
+
+#[test]
+fn an_unmapped_track_is_listed_as_unknown() {
+    let rd = open_moov(&[alac_trak(), audio_trak(48_000)].concat()).unwrap();
+    let s = &rd.info().streams;
+    assert_eq!(s.len(), 2);
+    // The mapped track keeps the first index and PID wherever it sits in the file.
+    assert!(
+        matches!(&s[0], DiscStream::Audio(a) if a.codec == Codec::Ac3 && a.pid == 0x1100),
+        "{:?}",
+        s[0]
+    );
+    assert!(
+        matches!(&s[1], DiscStream::Audio(a) if a.codec == Codec::Unknown(0)),
+        "{:?}",
+        s[1]
+    );
+}
+
+#[test]
+fn a_track_with_damaged_tables_is_counted() {
+    let rd = open_moov(&[audio_trak(48_000), audio_trak_missing(b"stco")].concat()).unwrap();
+    assert_eq!(rd.info().streams.len(), 1);
+    assert_eq!(rd.errors(), 1);
+    assert_eq!(rd.lost_bytes(), 30);
+}
+
+#[test]
+fn an_stsc_that_steps_back_does_not_rewrite_chunks() {
+    let offsets = sample_offsets(&[10, 10], &[0, 100], &[(1, 1), (5, 1), (1, 2)]);
+    assert_eq!(offsets, vec![0, 100]);
+}
+
+#[test]
+fn a_table_of_small_samples_is_not_cut() {
+    let trak = table_trak(
+        b"soun",
+        &stsd_with(b"ac-3", &audio_entry(2, 0, &[])),
+        &[6; 1000],
+        &[8],
+        &[(1, 1000, 1)],
+        &[(1000, 1536)],
+    );
+    let mut file = mp4_box(b"mdat", &[0; 6000]);
+    file.extend(mp4_box(b"moov", &trak));
+    let rd = Mp4Reader::from_reader(std::io::Cursor::new(file), "small".into()).unwrap();
+    assert_eq!(rd.samples.len(), 1000);
+    assert_eq!(rd.errors(), 0);
+}
+
+#[test]
+fn a_clamped_sample_count_is_counted() {
+    let rd = open_moov(&audio_trak_hostile_count()).unwrap();
+    assert_eq!(rd.errors(), 1);
+}
+
+#[test]
+fn aliased_samples_are_bounded_by_the_file() {
+    const MIB: u32 = 1 << 20;
+    let aliased = table_trak(
+        b"soun",
+        &stsd_with(b"ac-3", &audio_entry(2, 0, &[])),
+        &[MIB; 300],
+        &[8; 300],
+        &[(1, 1, 1)],
+        &[(300, 1536)],
+    );
+    let mut file = mp4_box(b"mdat", &vec![0; MIB as usize]);
+    file.extend(mp4_box(b"moov", &[audio_trak(48_000), aliased].concat()));
+    let rd = Mp4Reader::from_reader(std::io::Cursor::new(file), "alias".into()).unwrap();
+    assert_eq!(rd.info().streams.len(), 1);
+    assert_eq!(rd.samples.len(), 1);
+    assert_eq!(rd.errors(), 1);
+}
+
+#[test]
+fn samples_under_a_second_description_are_counted() {
+    let errors = |second_channels: u16| {
+        let mut stsd = vec![0, 0, 0, 0, 0, 0, 0, 2];
+        stsd.extend(mp4_box(b"ac-3", &audio_entry(2, 0, &[])));
+        stsd.extend(mp4_box(b"ac-3", &audio_entry(second_channels, 0, &[])));
+        let trak = table_trak(
+            b"soun",
+            &stsd,
+            &[10, 10],
+            &[0, 0],
+            &[(1, 1, 1), (2, 1, 2)],
+            &[(2, 1536)],
+        );
+        let rd = open_moov(&trak).unwrap();
+        assert_eq!(rd.samples.len(), 2);
+        rd.errors()
+    };
+    assert_eq!(errors(6), 1);
+    assert_eq!(errors(2), 0);
+}
+
+#[test]
+fn defaulted_timing_is_counted() {
+    let rd = open_moov(&audio_trak(0)).unwrap();
+    assert_eq!(rd.errors(), 1, "mdhd timescale of 0");
+
+    let mut ctts = vec![0u8; 4];
+    for v in [1u32, 1, 0] {
+        ctts.extend_from_slice(&v.to_be_bytes());
+    }
+    let trak = with_stbl_box(audio_trak_missing(b"____"), &mp4_box(b"ctts", &ctts));
+    let rd = open_moov(&trak).unwrap();
+    assert_eq!(rd.errors(), 1, "ctts shorter than the track");
+}
+
+#[test]
+fn a_fragmented_file_opens_but_does_not_read_as_empty() {
+    let traks = [audio_trak_missing(b"stsz"), mp4_box(b"mvex", &[])].concat();
+    let mut rd = open_moov(&traks).expect("stream listing needs no samples");
+    assert_eq!(rd.info().streams.len(), 1);
+    let err = rd.read().unwrap_err();
+    assert!(is_mp4_invalid(&err), "{err}");
+}
+
+// An `mp4a` sample entry whose `esds` states `oti` and, when not empty, `asc`.
+fn mp4a_entry(channels: u16, oti: u8, asc: &[u8]) -> Vec<u8> {
+    let mut esds = vec![0u8, 0, 0, 0, 0x03, 25, 0, 1, 0, 0x04, 17, oti, 0x15];
+    esds.extend_from_slice(&[0u8; 11]);
+    if !asc.is_empty() {
+        esds.extend_from_slice(&[0x05, asc.len() as u8]);
+        esds.extend_from_slice(asc);
+    }
+    audio_entry(channels, 0, &mp4_box(b"esds", &esds))
+}
+
+#[test]
+fn mp4a_object_types_name_their_codec() {
+    for (oti, codec) in [
+        (0xA5, Codec::Ac3),
+        (0xA6, Codec::Ac3Plus),
+        (0xA9, Codec::Dts),
+        (0xAC, Codec::Dts),
+        (0xDD, Codec::Unknown(0)),
+        (0x40, Codec::Aac),
+        (0x67, Codec::Aac),
+    ] {
+        let info = parse_stsd(&stsd_with(b"mp4a", &mp4a_entry(2, oti, &[]))).unwrap();
+        assert_eq!(info.codec, codec, "object type {oti:#04x}");
+    }
+}
+
+#[test]
+fn aac_channels_come_from_the_audio_specific_config() {
+    let channels = |asc: &[u8]| {
+        parse_stsd(&stsd_with(b"mp4a", &mp4a_entry(2, 0x40, asc)))
+            .unwrap()
+            .channels
+    };
+    assert_eq!(channels(&[0x11, 0xB0]), 6);
+    // Mono may be parametric stereo, so the entry's count stands.
+    assert_eq!(channels(&[0x11, 0x88]), 2);
+}
+
+#[test]
+fn a_read_error_in_a_box_header_is_not_mp4_invalid() {
+    struct Denied;
+    impl Read for Denied {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+    }
+    impl Seek for Denied {
+        fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+            Ok(match from {
+                SeekFrom::Start(p) => p,
+                SeekFrom::End(_) => 64,
+                SeekFrom::Current(_) => 0,
+            })
+        }
+    }
+    let err = read_moov(&mut Denied).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+}
+
+#[test]
+fn picture_shape_is_read_from_pasp_tkhd_or_the_coded_size() {
+    let shape = |width: u16, height: u16, children: &[u8], tkhd: Option<(u32, u32)>| {
+        let trak = table_trak(
+            b"vide",
+            &stsd_with(b"avc1", &visual_entry(width, height, children)),
+            &[10],
+            &[0],
+            &[(1, 1, 1)],
+            &[(1, 2002)],
+        );
+        let trak = match tkhd {
+            Some((w, h)) => with_tkhd(&trak, w, h),
+            None => trak,
+        };
+        match &open_moov(&trak).unwrap().info().streams[0] {
+            DiscStream::Video(v) => v.display_aspect,
+            other => panic!("expected video, got {other:?}"),
+        }
+    };
+    let mut pasp = 32u32.to_be_bytes().to_vec();
+    pasp.extend_from_slice(&27u32.to_be_bytes());
+    let pasp = mp4_box(b"pasp", &pasp);
+    assert_eq!(shape(1920, 800, &[], None), Some((12, 5)));
+    assert_eq!(shape(720, 480, &pasp, None), Some((16, 9)));
+    assert_eq!(shape(720, 480, &[], Some((853, 480))), Some((853, 480)));
+    assert_eq!(shape(1920, 1080, &[], None), None);
 }

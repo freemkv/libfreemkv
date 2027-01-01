@@ -1327,3 +1327,191 @@ fn video_cts_rounds_to_nearest_tick() {
         timing.ctts()
     );
 }
+
+// Audio samples at the given millisecond PTS.
+fn at_ms(ms: &[i64]) -> Vec<Sample> {
+    ms.iter()
+        .map(|&ms| Sample {
+            offset: 0,
+            size: 1,
+            pts_ns: ms * 1_000_000,
+            keyframe: true,
+        })
+        .collect()
+}
+
+#[test]
+fn an_audio_backstep_is_paid_back() {
+    let durs = audio_sample_durations(&at_ms(&[0, 32, 64, 34, 66, 98]), 48_000);
+    assert_eq!(durs, vec![1536, 1536, 0, 96, 1536, 1536]);
+}
+
+#[test]
+fn mixed_frame_durations_do_not_drift() {
+    let mut pts = 0i64;
+    let samples: Vec<Sample> = (0..1000)
+        .map(|i| {
+            let s = Sample {
+                offset: 0,
+                size: 1,
+                pts_ns: pts,
+                keyframe: i == 0,
+            };
+            pts += if i % 2 == 0 { 33_366_667 } else { 50_050_000 };
+            s
+        })
+        .collect();
+    let t = VideoTiming::derive(&samples);
+    let secs = t.total_duration() as f64 / t.timescale as f64;
+    assert!((secs - 41.708).abs() < 0.06, "{secs}");
+    let limit = 2 * i64::from(t.sample_dur);
+    assert!(t.ctts().iter().all(|&c| i64::from(c).abs() <= limit));
+}
+
+// The payload of the first box at `path`, one level per element.
+fn box_at<'a>(mut buf: &'a [u8], path: &[&[u8; 4]]) -> Option<&'a [u8]> {
+    for want in path {
+        buf = find_child(buf, want)?;
+    }
+    Some(buf)
+}
+
+// tkhd size, sample-entry size and `pasp` of a one-frame H.264 mux.
+#[allow(clippy::type_complexity)]
+fn muxed_geometry(
+    resolution: Resolution,
+    aspect: Option<(u32, u32)>,
+    codec_private: Vec<u8>,
+) -> ((u32, u32), (u16, u16), Option<(u32, u32)>) {
+    let DiscStream::Video(mut v) = hevc_video() else {
+        unreachable!("hevc_video builds a video stream")
+    };
+    v.codec = Codec::H264;
+    v.resolution = resolution;
+    v.display_aspect = aspect;
+    let t = title(vec![DiscStream::Video(v)], vec![Some(codec_private)]);
+    let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
+    s.write(&frame(0, 0, true, vec![1; 16])).unwrap();
+    s.finish().unwrap();
+    let buf = s.writer.into_inner();
+    let trak = box_at(&buf, &[b"moov", b"trak"]).expect("trak");
+    let be = |b: &[u8], o: usize| u32::from_be_bytes(b[o..o + 4].try_into().unwrap());
+    let tkhd = box_at(trak, &[b"tkhd"]).expect("tkhd");
+    let stsd = box_at(trak, &[b"mdia", b"minf", b"stbl", b"stsd"]).expect("stsd");
+    let entry = box_at(&stsd[8..], &[b"avc1"]).expect("avc1");
+    let be16 = |o: usize| u16::from_be_bytes([entry[o], entry[o + 1]]);
+    (
+        (be(tkhd, 88) >> 16, be(tkhd, 92) >> 16),
+        (be16(24), be16(26)),
+        box_at(&entry[78..], &[b"pasp"]).map(|p| (be(p, 0), be(p, 4))),
+    )
+}
+
+fn avcc_of(width_mbs: u32, height_map_units: u32) -> Vec<u8> {
+    use crate::mux::decode_ts::test_es::{H264Sps, avcc};
+    let sps = H264Sps {
+        width_mbs,
+        height_map_units,
+        ..Default::default()
+    };
+    avcc(&sps.nal())
+}
+
+#[test]
+fn display_aspect_reaches_tkhd_and_pasp() {
+    let cropped = muxed_geometry(Resolution::R1080p, Some((12, 5)), avcc_of(120, 50));
+    assert_eq!(cropped, ((1920, 800), (1920, 800), None));
+    let anamorphic = muxed_geometry(Resolution::R480p, Some((16, 9)), avcc_of(45, 30));
+    assert_eq!(anamorphic, ((853, 480), (720, 480), Some((32, 27))));
+}
+
+#[test]
+fn a_secondary_video_is_never_the_main_video() {
+    let DiscStream::Video(mut vc1) = hevc_video() else {
+        unreachable!("hevc_video builds a video stream")
+    };
+    vc1.codec = Codec::Vc1;
+    let mut pip = vc1.clone();
+    pip.codec = Codec::H264;
+    pip.secondary = true;
+    let t = title(
+        vec![DiscStream::Video(vc1), DiscStream::Video(pip)],
+        vec![None, Some(vec![1, 2, 3, 4])],
+    );
+    let r = fit_report(&t);
+    assert!(r.included.is_empty(), "{:?}", r.included);
+    assert_eq!(
+        r.skipped,
+        vec![
+            (0, SkipReason::UnmappableVideo),
+            (1, SkipReason::SecondaryVideo)
+        ]
+    );
+    let err = match Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t) {
+        Ok(_) => panic!("expected no-video-track error"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string()
+            .starts_with(&format!("E{}", crate::error::E_MP4_NO_VIDEO_TRACK)),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_declared_duration_cannot_ask_for_a_huge_hole() {
+    let mut t = title(vec![hevc_video()], vec![None]);
+    t.duration_secs = 1e12;
+    assert!(estimate_reserve(&t, &[0]) <= 256 << 20);
+}
+
+#[test]
+fn a_failed_finish_is_not_ok_on_retry() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Failing {
+        inner: std::io::Cursor<Vec<u8>>,
+        fail: Arc<AtomicBool>,
+    }
+    impl Write for Failing {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.fail.load(Ordering::Relaxed) {
+                return Err(io::ErrorKind::Other.into());
+            }
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+    impl Seek for Failing {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+    let fail = Arc::new(AtomicBool::new(false));
+    let writer = Failing {
+        inner: std::io::Cursor::new(Vec::new()),
+        fail: fail.clone(),
+    };
+    let t = title(vec![hevc_video()], vec![Some(vec![1, 2, 3])]);
+    let mut s = Mp4Sink::create(writer, &t).unwrap();
+    s.write(&frame(0, 0, true, vec![1, 2, 3])).unwrap();
+    fail.store(true, Ordering::Relaxed);
+    assert!(s.finish().is_err());
+    assert!(s.finish().is_err(), "a retry must not report success");
+}
+
+#[test]
+fn an_extreme_pts_span_does_not_overflow() {
+    let samples: Vec<Sample> = [i64::MIN, i64::MAX]
+        .into_iter()
+        .map(|pts_ns| Sample {
+            offset: 0,
+            size: 1,
+            pts_ns,
+            keyframe: true,
+        })
+        .collect();
+    assert_eq!(VideoTiming::derive(&samples).cts.len(), 2);
+}

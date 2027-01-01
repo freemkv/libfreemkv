@@ -410,3 +410,12 @@ fn chapters_and_json_create_write_readable_files() {
     assert_eq!(v["playlist"], "MAIN");
     assert_eq!(v["chapter_marks"][1]["n"], 2);
 }
+
+#[test]
+fn a_vtt_chapter_name_carries_no_control_characters() {
+    let vtt = chapters_vtt(&[Chapter {
+        time_secs: 0.0,
+        name: "a\u{1b}[2J\u{7}b".into(),
+    }]);
+    assert!(!vtt.chars().any(|c| c.is_control() && c != '\n'), "{vtt:?}");
+}
