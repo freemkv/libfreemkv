@@ -1972,16 +1972,20 @@ fn build(
                 } else {
                     inner.lazy.extend(p.ranges());
                 }
-                inner.arrival.push(ArrivalPiece {
-                    id: p.id(),
-                    // Moved, not cloned: `ps` is consumed and `inner.spans` copied above.
-                    spans: p.piece.spans,
-                    candidate: match p.verdict {
-                        Verdict::Lazy(c) => c,
-                        _ => None,
-                    },
-                    clear: p.verdict == Verdict::Clear,
-                });
+                // An HD DVD has no proof on arrival: its pack decrypt refuses what no key
+                // covers (E7013).
+                if run.format == ContentFormat::BdTs {
+                    inner.arrival.push(ArrivalPiece {
+                        id: p.id(),
+                        // Moved, not cloned: `ps` is consumed and `inner.spans` copied above.
+                        spans: p.piece.spans,
+                        candidate: match p.verdict {
+                            Verdict::Lazy(c) => c,
+                            _ => None,
+                        },
+                        clear: p.verdict == Verdict::Clear,
+                    });
+                }
             }
             Verdict::Missing | Verdict::Ask => {}
         }

@@ -668,13 +668,10 @@ impl KeyRing {
             }
         }
         for (s, e) in merged {
-            let span = (s, e - s, s as u64);
-            i.spans.push(span);
-            i.arrival.push(ArrivalPiece {
-                id: s,
-                spans: vec![span],
-                candidate: None,
-                clear: false,
+            i.add_unproven(evidence::Piece {
+                spans: vec![(s, e - s, s as u64)],
+                titles: Vec::new(),
+                rank: 0,
             });
         }
         i
@@ -706,7 +703,12 @@ impl KeyRing {
             return Ok(self);
         }
         halt.check()?;
-        let files = Self::content_file_list(reader)?;
+        // A set built with no disc knows no capacity: the source's own then.
+        let capacity = match self.0.capacity {
+            0 => reader.capacity_sectors(),
+            n => n,
+        };
+        let files = Self::content_file_list(reader, capacity, false)?;
         halt.check()?;
         if files.is_empty() {
             return Ok(self);
@@ -726,13 +728,18 @@ impl KeyRing {
         Ok(Self(Arc::new(i)))
     }
 
-    // The content files' extents; none when the list is unreadable for damage.
-    fn content_file_list(reader: &mut dyn SectorSource) -> Result<Vec<Vec<(u32, u32)>>> {
-        let files = crate::udf::read_filesystem(reader)
+    // The content files' extents. An unreadable list fails a whole-disc copy (`whole`) with the
+    // read error, as `KeyEvidence` does: an unlisted file would leave as ciphertext. Else none.
+    fn content_file_list(
+        reader: &mut dyn SectorSource,
+        capacity: u32,
+        whole: bool,
+    ) -> Result<Vec<Vec<(u32, u32)>>> {
+        let files = crate::udf::read_filesystem_sized(reader, capacity)
             .and_then(|fs| crate::whole_disc::content_files_in(&fs, reader));
         match files {
             Ok(f) => Ok(f),
-            Err(e) if evidence::fatal_read_of(reader, &e) => Err(e),
+            Err(e) if whole || evidence::fatal_read_of(reader, &e) => Err(e),
             Err(e) => {
                 tracing::warn!(target: "freemkv::keys", error_code = e.code(), "no file list: only the titles' extents are checked for ciphertext");
                 Ok(Vec::new())
@@ -747,8 +754,9 @@ impl KeyRing {
         disc: &Disc,
         reader: &mut dyn SectorSource,
         halt: Option<&Halt>,
+        whole: bool,
     ) -> Result<Self> {
-        let files = Self::content_file_list(reader)?;
+        let files = Self::content_file_list(reader, disc.capacity_sectors, whole)?;
         let all: Vec<usize> = (0..disc.titles.len()).collect();
         let mut i = Inner::empty();
         i.aacs = true;
@@ -851,7 +859,7 @@ impl KeyRing {
                 // A BD file's unit grid runs across its extents (KS-1), which only the
                 // file list gives.
                 let keyless = if disc.content_format == ContentFormat::BdTs {
-                    Some(Self::keyless_for_image(disc, &mut inner, None)?)
+                    Some(Self::keyless_for_image(disc, &mut inner, None, false)?)
                 } else {
                     Self::keyless_for_disc(disc, idx)
                 };
@@ -918,7 +926,7 @@ impl KeyRing {
                 return Err(Self::caller_bug("decrypting reader over a prefetcher"));
             }
             if aacs_unkeyed(disc) {
-                let keyless = Self::keyless_for_image(disc, &mut inner, halt)?;
+                let keyless = Self::keyless_for_image(disc, &mut inner, halt, true)?;
                 return keyless.decrypting(inner, None, StopKind::Image, false);
             }
             // The DVD content map is every VOB's extents (menus too), set by `with_disc_css`:
