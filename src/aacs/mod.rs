@@ -130,6 +130,13 @@ fn name_number<'a>(name: &'a str, prefix: &str, ext: &str) -> Option<&'a str> {
     name.get(prefix.len()..end).filter(|n| !n.is_empty())
 }
 
+// An image holds a lost sector as zeros, and no AACS file starts with 2048 of them.
+pub(crate) fn starts_blank(file: &[u8]) -> bool {
+    file.iter()
+        .take(crate::consts::SECTOR_BYTES)
+        .all(|&b| b == 0)
+}
+
 /// Walk an AACS role's candidate paths, returning the first that reads and is not blank.
 ///
 /// `/AACS/DUPLICATE/` copies every managed file. A missing candidate, a failed read (`DiscRead`,
@@ -147,13 +154,7 @@ where
     for path in candidates {
         let path: &str = path.as_ref();
         match read(path) {
-            // An image holds a lost sector as zeros, and no AACS file starts with 2048 of them.
-            Ok(buf)
-                if buf
-                    .iter()
-                    .take(crate::consts::SECTOR_BYTES)
-                    .all(|&b| b == 0) =>
-            {
+            Ok(buf) if starts_blank(&buf) => {
                 tracing::warn!(target: "freemkv::disc", path, "AACS file starts blank; trying its next copy");
                 blank.get_or_insert(buf);
             }

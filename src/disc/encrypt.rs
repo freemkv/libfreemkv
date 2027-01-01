@@ -262,12 +262,7 @@ pub(super) fn capture(
     ) {
         // Every copy is blank (`read_first` warned): an unreadable certificate, not one that
         // may hide bus encryption.
-        Ok(raw)
-            if raw
-                .iter()
-                .take(crate::consts::SECTOR_BYTES)
-                .all(|&b| b == 0) =>
-        {
+        Ok(raw) if aacs::starts_blank(&raw) => {
             cert_unreadable = true;
             None
         }
