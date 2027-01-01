@@ -3775,7 +3775,8 @@ fn a_run_cut_short_flushes_the_folder_it_published_into() {
             self.0.read_sectors(lba, n, b, r)
         }
     }
-    let ends: [(&str, fn() -> Error); 2] = [
+    type End = (&'static str, fn() -> Error);
+    let ends: [End; 2] = [
         ("cut_stop", || Error::Halted),
         ("cut_error", || Error::WholeDiscKeyMissing),
     ];
