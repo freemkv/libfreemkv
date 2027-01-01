@@ -219,6 +219,7 @@ fn probe_evo_streams(
     // sub_id -> ES sample, ordered so audio tracks surface in sub-id order.
     let mut audio: BTreeMap<u8, Vec<u8>> = BTreeMap::new();
 
+    let mut faults = 0u32;
     let mut remaining = EVO_PROBE_SECTORS;
     let mut buf = vec![0u8; 512 * crate::consts::SECTOR_BYTES];
     'outer: for ext in extents {
@@ -234,7 +235,11 @@ fn probe_evo_streams(
             let n = left.min(remaining).min(512) as u16;
             let chunk = &mut buf[..n as usize * crate::consts::SECTOR_BYTES];
             match reader.read_sectors(lba, n, chunk, false) {
-                Ok(_) => {}
+                Ok(_) => {
+                    for pkt in demux.feed(chunk) {
+                        collect_es(&pkt, &mut video, &mut video_pid, &mut audio);
+                    }
+                }
                 // A Stop or a dead bus surfaces HERE. Swallowing it like other read errors
                 // would report an un-probed clip as probed.
                 Err(e) if fatal_read_of(reader, &e) => return Err(e),
@@ -243,13 +248,17 @@ fn probe_evo_streams(
                         target: "freemkv::disc",
                         lba,
                         code = e.code(),
-                        "evo probe read failed; title keeps the streams found so far"
+                        "evo probe read failed; stepping over it, tracks may be missing"
                     );
-                    break 'outer;
+                    // The bytes on either side are not contiguous: end the open packet.
+                    for pkt in std::mem::replace(&mut demux, PsDemuxer::new()).flush() {
+                        collect_es(&pkt, &mut video, &mut video_pid, &mut audio);
+                    }
+                    faults += 1;
+                    if faults >= MAX_PROBE_FAULTS {
+                        break 'outer;
+                    }
                 }
-            }
-            for pkt in demux.feed(chunk) {
-                collect_es(&pkt, &mut video, &mut video_pid, &mut audio);
             }
             lba += n as u32;
             left -= n as u32;
@@ -442,6 +451,9 @@ const MAX_HDDVD_CLIPS: usize = 512;
 const MAX_XPL_CLIPS_PER_TITLE: usize = 256;
 
 const MAX_XPL_CHAPTERS_PER_TITLE: usize = 1024;
+
+// Unreadable chunks an EVO probe steps over before it gives up: each can cost a drive timeout.
+const MAX_PROBE_FAULTS: u32 = 3;
 
 // Memoized `probe_evo_streams`, keyed on the resolved extent list so repeat probes of the same
 // physical clip (via different names/titles) are one read.
