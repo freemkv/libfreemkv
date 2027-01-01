@@ -582,8 +582,10 @@ fn read_batch_noting<S: SectorSource + ?Sized>(
         return Ok(buf.len() as u64);
     }
     if count <= AACS_UNIT_SECTORS {
-        if read_batch(dec, lba, count, buf)? {
-            return Ok(0);
+        match read_tries(dec, lba, count, buf, READ_RETRIES)? {
+            Tried::Good => return Ok(0),
+            Tried::Undecryptable => *undecryptable = true,
+            Tried::Media => {}
         }
         buf.fill(0);
         return Ok(buf.len() as u64);
@@ -635,6 +637,7 @@ fn read_batch_noting<S: SectorSource + ?Sized>(
 
 // One batch with bounded retries; Ok(false) = hole. Short reads retry; DecryptFailed holes
 // at once (never succeeds). Err = a Stop, a key-set stop, a dead bus or a dead source.
+#[cfg(test)]
 pub(crate) fn read_batch<S: SectorSource + ?Sized>(
     dec: &mut S,
     lba: u32,
