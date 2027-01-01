@@ -81,7 +81,7 @@ freemkv-unlock = { version = "1.8", optional = true }
 zip = { version = "9", default-features = false, features = ["deflate"], optional = true }
 # zlib for Matroska ContentCompression (mkvmerge compresses S_VOBSUB by default); the
 # same backend `zip` already pulls in.
-flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"], optional = true }
+flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"], optional = true }
 base64 = { version = "0.23", optional = true }
 # Safe TCP keepalive setup for `network://` receive (dead-peer detection);
 # `all` provides TcpKeepalive::with_retries.
