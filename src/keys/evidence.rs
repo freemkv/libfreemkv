@@ -303,8 +303,7 @@ pub(crate) fn sorted_ranges(mut v: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
 
 // The pieces of `sel`: each content file the scope touches (on its own unit grid, KS-1),
 // minus sectors an earlier file claimed (an SSIF re-lists m2ts sectors), then title extents
-// no file covers (anchored at the extent start). The merge costs more per file as it goes, so
-// a Stop is checked at each.
+// no file covers (anchored at the extent start). A Stop is checked per file.
 pub(crate) fn pieces(
     disc: &Disc,
     files: &[Vec<(u32, u32)>],
