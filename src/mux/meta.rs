@@ -475,6 +475,12 @@ fn decode_codec_private(b64: &Option<String>) -> Option<Vec<u8>> {
 // The wire track is a u8.
 const MAX_WIRE_TRACKS: usize = 256;
 
+// Serializations `write_header` has made on this thread.
+#[cfg(test)]
+thread_local! {
+    static SERIALIZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Largest metadata JSON accepted.
 pub(super) const MAX_JSON_SIZE: usize = 10 * 1024 * 1024;
 
@@ -533,7 +539,11 @@ pub fn write_header(w: &mut impl Write, meta: &M2tsMeta) -> io::Result<()> {
     // Serializing our own struct effectively cannot fail, but map the
     // error to a numeric crate variant rather than embedding serde's
     // English string into an io::Error (no-English rule).
-    let text = |m: &M2tsMeta| serde_json::to_vec(m).map_err(|_| crate::error::Error::NoMetadata);
+    let text = |m: &M2tsMeta| {
+        #[cfg(test)]
+        SERIALIZED.with(|c| c.set(c.get() + 1));
+        serde_json::to_vec(m).map_err(|_| crate::error::Error::NoMetadata)
+    };
     let mut cut = Cow::Borrowed(meta);
     // The reader refuses more tracks than the wire can address.
     if meta.streams.len() > MAX_WIRE_TRACKS {

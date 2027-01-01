@@ -806,7 +806,7 @@ fn control_characters_in_a_header_are_escaped() {
         },
         crate::disc::Chapter {
             time_secs: 1.0,
-            name: "Français".into(),
+            name: "Français\u{FFFF}".into(),
         },
     ];
     if let Stream::Video(v) = &mut t.streams[0] {
@@ -819,5 +819,35 @@ fn control_characters_in_a_header_are_escaped() {
     for text in [&back.playlist, &back.chapters[0].name, &v.label.to_string()] {
         assert!(!text.chars().any(char::is_control), "{text:?}");
     }
-    assert_eq!(back.chapters[1].name, "Français");
+    assert_eq!(back.chapters[1].name, "Français\\u{ffff}");
+}
+
+// All the init data that cannot fit is given up before the header is serialized again.
+#[test]
+fn oversized_init_data_is_dropped_in_one_pass() {
+    let mut t = video_title(HdrFormat::Sdr, ColorSpace::Bt709);
+    let video = t.streams[0].clone();
+    t.streams = (0..20)
+        .map(|i| {
+            let mut s = video.clone();
+            if let Stream::Video(v) = &mut s {
+                v.pid = 0x1011 + i;
+            }
+            s
+        })
+        .collect();
+    t.codec_privates = vec![Some(vec![0xA5; 1 << 20]); 20];
+    let meta = M2tsMeta::from_title(&t);
+    let mut header = Vec::new();
+    SERIALIZED.with(|c| c.set(0));
+    write_header(&mut header, &meta).unwrap();
+    let serialized = SERIALIZED.with(|c| c.get());
+    assert!(serialized <= 3, "{serialized}");
+    let mut back = read_header(&mut header.as_slice())
+        .unwrap()
+        .expect("header");
+    let kept: Vec<bool> = (back.streams.iter_mut())
+        .map(|s| codec_private_mut(s).is_some())
+        .collect();
+    assert_eq!(kept, (0..20).map(|i| i <= 6).collect::<Vec<_>>());
 }

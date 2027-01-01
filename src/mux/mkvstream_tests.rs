@@ -2288,13 +2288,19 @@ fn the_pending_frame_cap_builds_the_muxer_and_keeps_later_frames() {
         duration_ns: None,
     };
     let n = MAX_PENDING_FRAMES as i64;
-    for i in 0..=n {
-        s.write(&frame(1, i * 1_000_000, true, 0xA0)).unwrap();
-    }
+    let ((), events) = crate::testlog::capture(|| {
+        for i in 0..=n {
+            s.write(&frame(1, i * 1_000_000, true, 0xA0)).unwrap();
+        }
+    });
     assert!(
         matches!(s.mode, Mode::Write(WriteMode::Active(_))),
         "cap builds"
     );
+    let warned = events.iter().filter(|e| {
+        e.level == tracing::Level::WARN && e.message().contains("no video frame among the first")
+    });
+    assert_eq!(warned.count(), 1);
     for i in 0..10 {
         let pts = (n + 1 + i) * 1_000_000;
         s.write(&frame(0, pts, i == 0, 0xB0)).unwrap();
