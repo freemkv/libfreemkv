@@ -154,7 +154,7 @@ fn parse_with_budget(
             }
 
             let running = interpret(&streams, &slot_kinds(&streams), &master_table);
-            if running.is_empty() {
+            if running.labels.is_empty() {
                 tracing::warn!(
                     jar = ?entry_name,
                     streams = streams.len(),
@@ -197,7 +197,7 @@ struct Found {
     titles: Vec<TitleTables>,
     master: MasterEnumTable,
     /// The union of `streams` read as one list.
-    running: Vec<(StreamLabel, Option<i32>)>,
+    running: Interpreted,
     drift: usize,
     lost: usize,
 }
@@ -218,9 +218,7 @@ fn rate(
         |id| super::mpls_universal::playlist_slots(reader, udf, id),
     );
     // A type no title lists keeps the list the whole walk gives.
-    let mut running = found.running;
-    running.retain(|(l, _)| !covered[usize::from(super::type_tag(l.stream_type))]);
-    labels.extend(drop_mixed(running));
+    labels.extend(running_labels(found.running, covered));
     if labels.is_empty() {
         tracing::warn!(
             jar = ?found.jar,
@@ -1633,21 +1631,59 @@ impl MasterEnumTable {
 fn interpret_streams(constructions: &[Construction], master: &MasterEnumTable) -> Vec<StreamLabel> {
     let kinds = slot_kinds(constructions);
     interpret(constructions, &kinds, master)
+        .labels
         .into_iter()
         .map(|(label, _)| label)
         .collect()
 }
 
+// One list of constructions read as streams.
+#[derive(Default)]
+struct Interpreted {
+    /// The labels, numbered in list order, each with the first int its constructor took.
+    labels: Vec<(StreamLabel, Option<i32>)>,
+    /// Per type (audio, subtitle): the first int of every labelled stream, and of each stream
+    /// without a label that states a slot.
+    stated: [Vec<Option<i32>>; 2],
+}
+
+// The highest slot a stream can state: an STN table counts a type's primary and secondary
+// streams in one byte each. A larger first int is no slot.
+const MAX_STN_SLOT: u16 = 2 * 255;
+
+// The STN slot a stream's first int states, if it can be one.
+fn slot_of(n: Option<i32>) -> Option<u16> {
+    u16::try_from(n?)
+        .ok()
+        .filter(|n| (1..=MAX_STN_SLOT).contains(n))
+}
+
+// Whether every stream of a list states a slot and no two the same, in whatever order.
+fn states_slots(stated: &[Option<i32>]) -> bool {
+    let mut seen = HashSet::new();
+    stated
+        .iter()
+        .all(|&n| slot_of(n).is_some_and(|n| seen.insert(n)))
+}
+
+// `label`, moved to the slot its stream states when its list is numbered by slots.
+fn at_slot((mut label, n): (StreamLabel, Option<i32>), stated: bool) -> StreamLabel {
+    if stated && let Some(slot) = slot_of(n) {
+        label.stream_number = slot;
+    }
+    label
+}
+
 // Converts one list of per-construction tuples into StreamLabels numbered in list order
-// (args identified by TYPE not position), each with the first int its constructor took.
+// (args identified by TYPE not position).
 fn interpret<'c>(
     constructions: impl IntoIterator<Item = &'c Construction>,
     slot_kinds: &HashMap<&str, Option<StreamLabelType>>,
     master: &MasterEnumTable,
-) -> Vec<(StreamLabel, Option<i32>)> {
+) -> Interpreted {
     let mut audio_idx: u16 = 0;
     let mut sub_idx: u16 = 0;
-    let mut out = Vec::new();
+    let mut out = Interpreted::default();
 
     for c in constructions {
         let mut lang_ord: Option<u16> = None;
@@ -1685,13 +1721,24 @@ fn interpret<'c>(
         let Some(lang_ord) = lang_ord else {
             // A recognisable stream binding still occupies its STN slot and must
             // advance the counter, or renumbering skews every surviving label.
-            // `saturating_add` is safe here since no label is produced.
-            match slot_kind(c, slot, slot_kinds) {
-                Some(StreamLabelType::Audio) => audio_idx = audio_idx.saturating_add(1),
-                Some(StreamLabelType::Subtitle) => sub_idx = sub_idx.saturating_add(1),
-                // Not a stream binding (`new StringBuilder` and friends in the
-                // same `<clinit>`): no slot, no counter.
-                None => {}
+            let kind = slot_kind(c, slot, slot_kinds).or_else(|| {
+                // A type that builds both lists: `null` for the CodingType says which.
+                let both = slot_kinds.get(c.binding_type.as_str()) == Some(&None);
+                (both && unknown_coding.is_none() && passes_null(c))
+                    .then_some(StreamLabelType::Subtitle)
+            });
+            // None: not a stream binding (`new StringBuilder` and friends): no slot.
+            if let Some(kind) = kind {
+                let index = match kind {
+                    StreamLabelType::Audio => &mut audio_idx,
+                    StreamLabelType::Subtitle => &mut sub_idx,
+                };
+                // Saturating is safe here: no label is produced.
+                *index = index.saturating_add(1);
+                // An int that is no slot (0 on an "off" entry) says nothing of the numbering.
+                if slot_of(stream_idx_hint).is_some() {
+                    out.stated[usize::from(super::type_tag(kind))].push(stream_idx_hint);
+                }
             }
             continue;
         };
@@ -1721,7 +1768,7 @@ fn interpret<'c>(
         let (stream_type, stream_number) = if kind == StreamLabelType::Audio {
             let Some(n) = audio_idx.checked_add(1) else {
                 tracing::warn!(
-                    emitted = out.len(),
+                    emitted = out.labels.len(),
                     "deluxe: audio stream-number space exhausted; truncating labels"
                 );
                 break;
@@ -1731,7 +1778,7 @@ fn interpret<'c>(
         } else {
             let Some(n) = sub_idx.checked_add(1) else {
                 tracing::warn!(
-                    emitted = out.len(),
+                    emitted = out.labels.len(),
                     "deluxe: subtitle stream-number space exhausted; truncating labels"
                 );
                 break;
@@ -1773,7 +1820,8 @@ fn interpret<'c>(
             codec_hint,
             variant,
         };
-        out.push((label, stream_idx_hint));
+        out.stated[usize::from(super::type_tag(stream_type))].push(stream_idx_hint);
+        out.labels.push((label, stream_idx_hint));
     }
 
     out
@@ -1785,8 +1833,8 @@ struct Table {
     labels: Vec<StreamLabel>,
 }
 
-// The stream list `array` holds, numbered by the slots its streams state when they state
-// them; else by position, which needs every element. None for anything but one stream list.
+// The stream list `array` holds, numbered by the slots its streams state when each states its
+// own; else by position, which needs every element. None for anything but one stream list.
 fn table_of(
     array: &[usize],
     streams: &[Construction],
@@ -1794,25 +1842,20 @@ fn table_of(
     master: &MasterEnumTable,
 ) -> Option<Table> {
     let items = array.iter().filter_map(|&i| streams.get(i));
-    let interpreted = interpret(items, slot_kinds, master);
-    let kind = interpreted.first()?.0.stream_type;
-    if interpreted.iter().any(|(l, _)| l.stream_type != kind) {
+    let Interpreted { labels, .. } = interpret(items, slot_kinds, master);
+    let kind = labels.first()?.0.stream_type;
+    if labels.iter().any(|(l, _)| l.stream_type != kind) {
         return None;
     }
-    let slots: Vec<u16> = interpreted
-        .iter()
-        .filter_map(|&(_, n)| u16::try_from(n?).ok().filter(|&n| n > 0))
-        .collect();
-    let stated = slots.len() == interpreted.len() && slots.windows(2).all(|w| w[0] < w[1]);
+    // Labelled streams only: one without a label may repeat a labelled slot.
+    let stated: Vec<Option<i32>> = labels.iter().map(|&(_, n)| n).collect();
+    let stated = states_slots(&stated);
     if !stated && array.iter().any(|&i| i >= streams.len()) {
         return None;
     }
-    let mut labels: Vec<StreamLabel> = interpreted.into_iter().map(|(l, _)| l).collect();
-    if stated {
-        for (label, slot) in labels.iter_mut().zip(slots) {
-            label.stream_number = slot;
-        }
-    }
+    let mut labels: Vec<StreamLabel> = labels.into_iter().map(|l| at_slot(l, stated)).collect();
+    // Two titles may store one list in different orders.
+    labels.sort_by_key(|l| l.stream_number);
     Some(Table { kind, labels })
 }
 
@@ -1952,26 +1995,13 @@ fn title_labels(
     (out, exact, covered)
 }
 
-// The labels of the union of every construction, less each type whose stated slots restart:
-// that is several lists run together, and its numbering names no stream.
-fn drop_mixed(labels: Vec<(StreamLabel, Option<i32>)>) -> Vec<StreamLabel> {
-    let mixed = [StreamLabelType::Audio, StreamLabelType::Subtitle].map(|kind| {
-        let (mut runs, mut long, mut previous) = (0usize, false, 0i32);
-        for (_, n) in labels.iter().filter(|(l, _)| l.stream_type == kind) {
-            let Some(n) = *n else {
-                return false;
-            };
-            if n == 1 {
-                runs += 1;
-            } else if runs > 0 && previous.checked_add(1) == Some(n) {
-                long = true;
-            } else {
-                return false;
-            }
-            previous = n;
-        }
-        runs > 1 && long
-    });
+// The labels of the types no title lists (`covered` has the others), from the union of every
+// construction: by the slot each stream states, else in list order. Several lists run together
+// are left out: their numbering names no stream.
+fn running_labels(running: Interpreted, covered: [bool; 2]) -> Vec<StreamLabel> {
+    let Interpreted { labels, stated } = running;
+    let slots = [0, 1].map(|t: usize| states_slots(&stated[t]));
+    let mixed = [0, 1].map(|t: usize| !covered[t] && !slots[t] && several_lists(&stated[t]));
     if mixed[0] || mixed[1] {
         tracing::warn!(
             audio = mixed[0],
@@ -1981,9 +2011,31 @@ fn drop_mixed(labels: Vec<(StreamLabel, Option<i32>)>) -> Vec<StreamLabel> {
     }
     labels
         .into_iter()
-        .map(|(label, _)| label)
-        .filter(|l| !mixed[usize::from(super::type_tag(l.stream_type))])
+        .filter_map(|l| {
+            let tag = usize::from(super::type_tag(l.0.stream_type));
+            (!covered[tag] && !mixed[tag]).then(|| at_slot(l, slots[tag]))
+        })
         .collect()
+}
+
+// Whether the slots stated are those of several lists: each starts at slot 1 and ascends, with
+// or without gaps. Any other order is not taken for slots.
+fn several_lists(stated: &[Option<i32>]) -> bool {
+    let (mut runs, mut long, mut previous) = (0usize, false, 0i32);
+    for &n in stated {
+        let Some(n) = n else {
+            return false;
+        };
+        if n == 1 {
+            runs += 1;
+        } else if runs > 0 && n > previous {
+            long = true;
+        } else {
+            return false;
+        }
+        previous = n;
+    }
+    runs > 1 && long
 }
 
 // Whether a construction passes `null`, as a subtitle binding may where a CodingType goes.
