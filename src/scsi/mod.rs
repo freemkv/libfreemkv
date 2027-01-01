@@ -580,7 +580,8 @@ pub fn list_drives() -> Vec<DriveInfo> {
 ///
 /// Issues TEST UNIT READY (cheapest SCSI op, no data transfer), re-issued after
 /// a UNIT ATTENTION (up to 4 times), and classifies the sense (derived from
-/// MMC-6 Table F.3). On macOS the answer comes from IOKit and is only `Present`/`Absent`.
+/// MMC-6 Table F.3). On macOS the answer comes from IOKit: `Present`, `Absent`, or `Settling`
+/// while this process holds the drive.
 ///
 /// **No internal recovery.** A wedged target surfaces as `Err(Error::ScsiError)` with `status
 /// == SCSI_STATUS_TRANSPORT_FAILURE` and `sense: None`, no bus/USB reset, no retry. Other

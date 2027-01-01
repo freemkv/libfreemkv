@@ -217,8 +217,6 @@ pub struct MacScsiTransport {
     last_reopen_error: Option<(i32, i32)>,
 }
 
-unsafe impl Send for MacScsiTransport {}
-
 impl MacScsiTransport {
     /// Open `device`; every wait inside the shim's open ends within a slice of `halt`
     /// being cancelled, and a cancelled open is [`Error::Halted`] (stop design §2.9 M2).
@@ -566,7 +564,7 @@ fn cstr_to_str(bytes: &[u8]) -> &str {
     std::str::from_utf8(&bytes[..end]).unwrap_or("")
 }
 
-// Media-presence probe via the IOKit registry only — no exclusive access, no unmount, no SCSI
+// Media-presence probe via IOKit only — no exclusive access, no unmount, no SCSI
 // command (open() force-unmounts the disc; a probe documented as side-effect-free must never do
 // that).
 pub(super) fn disc_presence(path: &Path) -> Result<super::DiscPresence> {
@@ -576,9 +574,9 @@ pub(super) fn disc_presence(path: &Path) -> Result<super::DiscPresence> {
     match unsafe { shim_media_present(bsd_c.as_ptr()) } {
         1 => Ok(super::DiscPresence::Present),
         0 => Ok(super::DiscPresence::Absent),
-        // -1: IOKit itself is unavailable (IOMainPort / matching-dictionary
-        // failure). That is not "no disc" — surface it rather than report a
-        // false negative the caller would act on.
+        // Held exclusively: macOS hides the medium then, so nothing says whether a disc is in.
+        2 => Ok(super::DiscPresence::Settling),
+        // IOKit is unavailable, or the selector names no optical drive (unplugged): not "no disc".
         _ => Err(Error::DeviceNotFound {
             path: bsd_name.to_string(),
         }),

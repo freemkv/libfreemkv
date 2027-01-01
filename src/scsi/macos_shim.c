@@ -456,6 +456,15 @@ static io_service_t find_bdsvc_by_bsd_name(mach_port_t mp, const char *bsd_name)
 // IOMedia upward. Used as fallback when bdsvc_to_bsd_name fails
 // (e.g. disc under exclusive access, no IOMedia child).
 // Chain: IOMedia -> IO*BlockStorageDriver -> IO*Services
+// The optical service an IOMedia hangs under (retained), or 0 for any other disk.
+static io_service_t optical_service_of_media(io_registry_entry_t media) {
+    io_registry_entry_t driver = find_parent_of_class(media, k_optical_drivers);
+    if (!driver) return 0;
+    io_registry_entry_t bdsvc = find_parent_of_class(driver, k_optical_services);
+    IOObjectRelease(driver);
+    return bdsvc;
+}
+
 static io_service_t find_bdsvc_from_iomedia(mach_port_t mp, const char *bsd_name) {
     CFMutableDictionaryRef matching = IOServiceMatching("IOMedia");
     if (!matching) return 0;
@@ -471,15 +480,10 @@ static io_service_t find_bdsvc_from_iomedia(mach_port_t mp, const char *bsd_name
         if (registry_entry_bsd_name(media, name, sizeof(name))
             && strcmp(name, bsd_name) == 0)
         {
-            io_registry_entry_t driver = find_parent_of_class(media, k_optical_drivers);
-            if (driver) {
-                io_registry_entry_t bdsvc = find_parent_of_class(driver, k_optical_services);
-                IOObjectRelease(driver);
-                if (bdsvc) {
-                    result = bdsvc;
-                    IOObjectRelease(media);
-                    break;
-                }
+            result = optical_service_of_media(media);
+            if (result) {
+                IOObjectRelease(media);
+                break;
             }
         }
         IOObjectRelease(media);
@@ -662,9 +666,10 @@ static int obtain_exclusive(SCSITaskDeviceInterface **scsi, int quick,
         *kr_out = (*scsi)->ObtainExclusiveAccess(scsi);
         diagnostic_result("ObtainExclusiveAccess", *kr_out);
         if (*kr_out == kIOReturnSuccess || quick) return 0;
+        if (attempt == attempts) break;
         if (sliced_sleep(SHIM_SETTLE_MS, cancel) == SHIM_CANCELLED) return SHIM_CANCELLED;
     }
-    return 0;
+    return shim_cancelled(cancel) ? SHIM_CANCELLED : 0;
 }
 
 // `quick`: one attempt that waits for nothing (no unmount, no access retry, no claim wait), for
@@ -937,22 +942,29 @@ int shim_execute(const unsigned char *cdb, unsigned char cdb_len,
 // documented media lifecycle (Apple, "Mass Storage Device Driver Programming
 // Guide": Media Objects / media arrival and removal). So the presence of an
 // IOMedia whose "BSD Name" is the requested device IS the presence of a disc.
-//
-// Whether the optical service `svc` has a medium.
+
+// Whether the optical service `svc` has a medium: 1 yes, 0 no, 2 held by this process.
 static int media_result(io_service_t svc) {
     char bsd_name[32] = {0};
-    return bdsvc_to_bsd_name(svc, bsd_name, sizeof(bsd_name)) && bsd_name[0] ? 1 : 0;
+    if (bdsvc_to_bsd_name(svc, bsd_name, sizeof(bsd_name)) && bsd_name[0]) return 1;
+    uint64_t held = __atomic_load_n(&g_held_id, __ATOMIC_ACQUIRE);
+    uint64_t id = 0;
+    if (held && IORegistryEntryGetRegistryEntryID(svc, &id) == KERN_SUCCESS && id == held) return 2;
+    return 0;
 }
 
-// Returns 1 (media present), 0 (no media), or -1 (IOKit unavailable).
+// Returns 1 (media present), 0 (no media), 2 (held by this process, which hides the media),
+// -1 (IOKit unavailable) or -2 (the selector names no optical drive). No unmount, no claim, no
+// SCSI command.
 int shim_media_present(const char *selector) {
     mach_port_t mp;
     if (shim_main_port(&mp) != kIOReturnSuccess) return -1;
 
     uint64_t registry_id = 0;
     if (parse_registry_id_selector(selector, &registry_id)) {
-        io_service_t svc = find_bdsvc_by_registry_id(mp, registry_id);
-        if (!svc) return 0;
+        int failed = 0;
+        io_service_t svc = visit_optical_services(mp, visit_registry_id, &registry_id, &failed);
+        if (!svc) return failed ? -1 : -2;
         int result = media_result(svc);
         IOObjectRelease(svc);
         return result;
@@ -972,7 +984,9 @@ int shim_media_present(const char *selector) {
         if (registry_entry_bsd_name(media, name, sizeof(name))
             && strcmp(name, selector) == 0)
         {
-            found = 1;
+            io_service_t svc = optical_service_of_media(media);
+            found = svc ? 1 : -2;
+            if (svc) IOObjectRelease(svc);
         }
         IOObjectRelease(media);
         if (found) break;
@@ -983,6 +997,11 @@ int shim_media_present(const char *selector) {
         IOObjectRelease(media);
     }
     IOObjectRelease(iter);
+    // The media node is gone while this process holds the drive.
+    if (found == 0 && pthread_mutex_trylock(&g_handle_lock) == 0) {
+        if (g_handle.exclusive && strcmp(g_da_bsd, selector) == 0) found = 2;
+        pthread_mutex_unlock(&g_handle_lock);
+    }
     return found;
 }
 

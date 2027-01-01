@@ -130,6 +130,9 @@ fn cstr_to_str_invalid_utf8_returns_empty_not_panic() {
 fn presence_probe_does_not_open_a_transport() {
     let path = Path::new("/dev/freemkv-no-such-device");
     let _globals = shim_globals();
+    // A transport opened on this path would begin an unmount.
+    let _fake = FakeOptical::on();
+    let unmounts = unsafe { shim_selftest_unmounts() };
     // Snapshot rather than assume `false`: OPEN is a process-global bit any
     // concurrent test's live transport can hold, so compare the delta — it
     // scopes the check to this call, can't flake, still catches a held lock.
@@ -152,6 +155,7 @@ fn presence_probe_does_not_open_a_transport() {
         open_before,
         "the probe must not change the exclusive-transport lock state"
     );
+    assert_eq!(unsafe { shim_selftest_unmounts() }, unmounts);
 }
 
 // Every negative shim_open_exclusive sentinel must map to its own typed
