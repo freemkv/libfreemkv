@@ -97,8 +97,8 @@ pub struct Ac3Parser {
     core_only: u64,
     /// The part of `core_only` cut by a gap or the end.
     core_only_edge: u64,
-    /// No unit has been closed since the last gap: what fails first may be a false syncword in
-    /// the tail of the frame the gap cut.
+    /// No unit has been closed since the start or the last gap: what fails first may be a false
+    /// syncword in the tail of a frame cut there.
     behind_gap: bool,
     /// Set once a syncframe that EXTENDS an access unit (a dependent substream, or
     /// `substreamid` != 0) has passed its check, attached to an open unit or not. Until then a
@@ -138,7 +138,7 @@ impl Ac3Parser {
             tally: super::dropgate::DropTally::new("ac3"),
             core_only: 0,
             core_only_edge: 0,
-            behind_gap: false,
+            behind_gap: true,
             saw_extension: false,
             held: None,
             head: None,
@@ -396,6 +396,25 @@ impl Ac3Parser {
                 Some(g) if failed => g.dur_ns,
                 _ => frame_duration_ns(remaining, bsid) as i64,
             };
+            // In the fragment a gap or the start left: with nothing vouching for the frame it is
+            // not a unit. Its bytes count as skipped, and the timestamp waits for a real frame.
+            let leads = anchors
+                .iter()
+                .flatten()
+                .any(|a| a.at == start && a.skipped == 0);
+            if self.behind_gap && failed && !lands && !leads && pending.is_none() {
+                if self.last_good.is_none() {
+                    self.tally.record_drop(
+                        frame_pts_ns,
+                        0,
+                        frame_end - start,
+                        reason.map_or("", DropReason::as_str),
+                    );
+                }
+                pos = frame_end;
+                scanned_to = pos;
+                continue;
+            }
             if !extends && !undecided {
                 // The first unit starting in this PES's own bytes takes its timestamp, complete
                 // or not, so a genuine PTS jump is followed, not drifted past.
