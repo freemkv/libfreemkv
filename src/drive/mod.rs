@@ -596,13 +596,7 @@ impl Drive {
         let read = is_read_class(cdb);
         if read {
             self.ensure_set_up()?;
-            if let Some(sense) = self.untold_change.take() {
-                return Err(Error::ScsiError {
-                    opcode: cdb[0],
-                    status: crate::scsi::SCSI_STATUS_CHECK_CONDITION,
-                    sense: Some(sense),
-                });
-            }
+            self.tell_change(cdb[0])?;
         }
         let mut r = self.dispatch(cdb, dir, buf, timeout_ms, token.as_ref());
         if read {
@@ -610,6 +604,8 @@ impl Drive {
             // power-on: go on only if it is still set up.
             if self.setup == Setup::Doubtful {
                 self.ensure_set_up()?;
+                // The check of its settings can be what was told of a new disc.
+                self.tell_change(cdb[0])?;
                 r = self.dispatch(cdb, dir, buf, timeout_ms, token.as_ref());
             }
             // Answered with the report of a reset instead of the sectors: ask again, unless they
@@ -622,6 +618,18 @@ impl Drive {
             self.disc_read |= r.is_ok();
         }
         r
+    }
+
+    // A changed disc that an earlier command was told of is the answer to this READ.
+    fn tell_change(&mut self, opcode: u8) -> Result<()> {
+        match self.untold_change.take() {
+            Some(sense) => Err(Error::ScsiError {
+                opcode,
+                status: crate::scsi::SCSI_STATUS_CHECK_CONDITION,
+                sense: Some(sense),
+            }),
+            None => Ok(()),
+        }
     }
 
     // Before sectors are read from a drive that was away: it may have lost its power. For the
@@ -757,6 +765,11 @@ impl Drive {
                 told = true;
                 self.returned = true;
                 self.power_events += 1;
+                tracing::warn!(
+                    target: "freemkv::drive",
+                    phase = "drive_reopened",
+                    "the drive left the bus and was opened again; a disc changed meanwhile may go unnoticed"
+                );
                 // The drive came back as a new device: the old handle reads nothing and pins its
                 // number.
                 #[cfg(target_os = "linux")]
