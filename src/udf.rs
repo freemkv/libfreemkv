@@ -2082,7 +2082,14 @@ impl<S: SectorSource + ?Sized> BufferedSectorReader<'_, S> {
                 &mut self.cache[buf_off..buf_off + batch as usize * SECTOR_BYTES],
                 true,
             ) {
-                Ok(_) => offset += batch as u32,
+                Ok(n) => {
+                    // A short transfer holds only the sectors it states.
+                    let got = ((n / SECTOR_BYTES) as u32).min(batch as u32);
+                    offset += got;
+                    if got < batch as u32 {
+                        break;
+                    }
+                }
                 Err(e) => {
                     halted = matches!(e, crate::error::Error::Halted);
                     break;
@@ -2178,17 +2185,41 @@ impl<S: SectorSource + ?Sized> BufferedSectorReader<'_, S> {
                 break;
             }
             load.hb.tick(load.done.min(load.total), load.total);
-            let batch = (end - lba)
-                .min(self.batch as u32)
-                .min((MAX_PREFETCH_SECTORS - load.cached) as u32) as u16;
+            let left = (MAX_PREFETCH_SECTORS - load.cached) as u32;
+            // `prefetch` may have read these already: copy them, do not ask the drive again.
+            let held = self.window_from(lba, end.min(lba.saturating_add(left)));
+            if !held.is_empty() {
+                let n = (held.len() / SECTOR_BYTES) as u32;
+                data.extend_from_slice(held);
+                load.cached += u64::from(n);
+                load.done += u64::from(n);
+                lba += n;
+                continue;
+            }
+            // Stop a command where the window begins.
+            let to_window = match self.cache_start.checked_sub(lba) {
+                Some(d) if d > 0 && self.cache_sectors > 0 => d,
+                _ => u32::MAX,
+            };
+            let batch = (end - lba).min(self.batch as u32).min(left).min(to_window) as u16;
             let at = data.len();
             data.resize(at + batch as usize * SECTOR_BYTES, 0);
-            if let Err(e) = self.inner.read_sectors(lba, batch, &mut data[at..], true) {
-                data.truncate(at);
-                outcome = match e {
-                    crate::error::Error::Halted => PrefetchEnd::Halted,
-                    _ => PrefetchEnd::Failed(lba, lba + batch as u32),
-                };
+            let got = match self.inner.read_sectors(lba, batch, &mut data[at..], true) {
+                Ok(n) => ((n / SECTOR_BYTES) as u32).min(u32::from(batch)),
+                Err(e) => {
+                    data.truncate(at);
+                    outcome = match e {
+                        crate::error::Error::Halted => PrefetchEnd::Halted,
+                        _ => PrefetchEnd::Failed(lba, lba + batch as u32),
+                    };
+                    break;
+                }
+            };
+            if got < u32::from(batch) {
+                data.truncate(at + got as usize * SECTOR_BYTES);
+                load.cached += u64::from(got);
+                load.done += u64::from(got);
+                outcome = PrefetchEnd::Failed(lba + got, lba + batch as u32);
                 break;
             }
             load.cached += batch as u64;
@@ -2197,6 +2228,17 @@ impl<S: SectorSource + ?Sized> BufferedSectorReader<'_, S> {
         }
         self.push_run(start, data);
         outcome
+    }
+
+    // The sliding window's bytes from `lba` on, short of `end`; empty when it does not hold `lba`.
+    fn window_from(&self, lba: u32, end: u32) -> &[u8] {
+        match lba.checked_sub(self.cache_start) {
+            Some(at) if at < self.cache_sectors => {
+                let n = (self.cache_sectors - at).min(end - lba);
+                &self.cache[at as usize * SECTOR_BYTES..(at + n) as usize * SECTOR_BYTES]
+            }
+            _ => &[],
+        }
     }
 
     fn push_run(&mut self, start: u32, mut data: Vec<u8>) {
@@ -2277,16 +2319,22 @@ impl<S: SectorSource + ?Sized> SectorSource for BufferedSectorReader<'_, S> {
             self.cache_sectors = 0;
             self.cache.resize(block as usize * SECTOR_BYTES, 0);
             match self.inner.read_sectors(lba, block, &mut self.cache, true) {
-                Ok(_) => {
+                Ok(n) if n >= SECTOR_BYTES => {
                     self.cache_start = lba;
-                    self.cache_sectors = block as u32;
+                    self.cache_sectors = ((n / SECTOR_BYTES) as u32).min(block as u32);
                 }
-                Err(_) => {
+                _ => {
                     // By design: a batch read past the last recorded sector fails as a
                     // unit, so retry just the one sector requested — a genuinely bad
-                    // single sector still propagates via `?`.
+                    // single sector still propagates.
                     self.cache.resize(SECTOR_BYTES, 0);
-                    self.inner.read_sectors(lba, 1, &mut self.cache, true)?;
+                    if self.inner.read_sectors(lba, 1, &mut self.cache, true)? < SECTOR_BYTES {
+                        return Err(crate::error::Error::DiscRead {
+                            sector: u64::from(lba),
+                            status: None,
+                            sense: None,
+                        });
+                    }
                     self.cache_start = lba;
                     self.cache_sectors = 1;
                 }
@@ -2325,7 +2373,13 @@ impl<S: SectorSource + ?Sized> SectorSource for BufferedSectorReader<'_, S> {
 /// Read a single 2048-byte sector from the drive.
 /// Uses standard READ(10) — no unlock required.
 fn read_sector(reader: &mut dyn SectorSource, lba: u32, buf: &mut [u8]) -> Result<()> {
-    reader.read_sectors(lba, 1, buf, true)?;
+    if reader.read_sectors(lba, 1, buf, true)? < SECTOR_BYTES {
+        return Err(Error::DiscRead {
+            sector: lba as u64,
+            status: None,
+            sense: None,
+        });
+    }
     Ok(())
 }
 
