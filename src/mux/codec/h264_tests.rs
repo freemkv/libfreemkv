@@ -2431,3 +2431,14 @@ fn an_unusable_first_sps_is_parsed_once() {
     let parsed = SPS_PARSED_BYTES.with(|c| c.get());
     assert!(parsed <= 3 * len, "{parsed} bytes parsed of {len}");
 }
+
+// Data lost between two fields leaves the second on its own: it is judged and flagged.
+#[test]
+fn a_gap_between_two_fields_breaks_the_pair() {
+    let mut pes = field_open_gop(5);
+    pes[1].discontinuity = true;
+    let mut p = H264Parser::new();
+    let f: Vec<Frame> = pes.iter().flat_map(|x| p.parse(x)).collect();
+    let second = f.iter().find(|f| f.pts_ns == 100_000_000).expect("kept");
+    assert!(second.discontinuity);
+}

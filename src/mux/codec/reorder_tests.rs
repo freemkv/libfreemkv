@@ -222,8 +222,12 @@ fn held_frames_do_not_keep_oversized_buffers() {
         f.data = data;
         r.push((i == 0).then_some(0), f);
     }
-    let held: usize = r.cur.iter().map(|p| p.frame.data.capacity()).sum();
-    assert!(held <= MAX_GOP_BYTES, "holding {held} bytes");
+    assert_eq!(r.cur.len(), 20, "no run was cut by the byte cap");
+    assert!(r.held.is_none());
+    for p in &r.cur {
+        let (len, cap) = (p.frame.data.len(), p.frame.data.capacity());
+        assert!(cap <= 2 * len + 4096, "{cap} bytes kept for {len}");
+    }
 }
 
 // GOPs of one I and `len - 1` P pictures, each anchored at its I, flushed at the end.
