@@ -1547,7 +1547,7 @@ impl Drive {
         let max_sectors = self.max_sectors();
         if u32::from(count) <= max_sectors {
             match self.read_one(lba, count, buf, timeout_ms, recovery, fua) {
-                Err(Error::IoError { .. }) if self.max_sectors() < u32::from(count) => {}
+                Err(_) if self.max_sectors() < u32::from(count) => {}
                 r => return r,
             }
         }
@@ -1588,7 +1588,7 @@ impl Drive {
                     total += n;
                     done += chunk;
                 }
-                Err(Error::IoError { .. }) if self.max_sectors() < chunk => {}
+                Err(_) if self.max_sectors() < chunk => {}
                 Err(e) => return Err(e),
             }
         }
