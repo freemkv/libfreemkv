@@ -21,8 +21,11 @@ fn load_vmg(
 // Navigation pack layout: the DSI packet starts at byte 0x400 of the pack, its data after the
 // 6-byte PES header and the 0x01 substream byte; SML_PBI follows the 32-byte DSI_GI.
 const DSI_DATA: usize = 0x407;
+const DSI_NV_PCK_LBN: usize = DSI_DATA + 4;
 const DSI_ILVU_EA: usize = DSI_DATA + 32 + 2;
 const DSI_NEXT_ILVU_SA: usize = DSI_DATA + 32 + 6;
+// SML_PBI's "no next unit": 0xFFFFFFFF by the book, and discs also write 0x7FFFFFFF.
+const NO_NEXT_ILVU: u32 = 0x7FFF_FFFF;
 
 /// Whether `sector` is a navigation pack: a pack header, and the DSI packet at 0x400.
 pub(crate) fn is_nav_pack(sector: &[u8]) -> bool {
@@ -31,8 +34,12 @@ pub(crate) fn is_nav_pack(sector: &[u8]) -> bool {
         && sector[0x400..0x404] == [0, 0, 1, 0xBF]
         && sector[0x406] == 0x01
 }
-// SML_PBI's "no next unit": 0xFFFFFFFF by the book, and discs also write 0x7FFFFFFF.
-const NO_NEXT_ILVU: u32 = 0x7FFF_FFFF;
+
+/// The sector a navigation pack gives as its own, within its title set's VOBs (`nv_pck_lbn`).
+pub(crate) fn nav_pack_lbn(pack: &[u8]) -> Option<u32> {
+    let field = pack.get(DSI_NV_PCK_LBN..)?.first_chunk()?;
+    Some(u32::from_be_bytes(*field))
+}
 
 // Most interleaved units one scan reads, and again adds to its titles.
 const MAX_SCAN_UNITS: usize = 1 << 22;
