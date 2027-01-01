@@ -420,10 +420,13 @@ pub fn read_encrypted_units(
     title: &crate::disc::DiscTitle,
     n: usize,
 ) -> Vec<Vec<u8>> {
-    encrypted_units_in(reader, &title.extents, title.content_format, n)
+    let format = title.content_format;
+    let flagged = |u: &[u8]| crate::aacs::content::aacs_unit_encrypted(u, format);
+    encrypted_units_until(reader, &title.extents, format, n, &[], None, &flagged)
 }
 
-// `read_encrypted_units` over bare extents (the key sampler's main-feature samples).
+// Test helper: the flagged units of bare extents.
+#[cfg(test)]
 pub(crate) fn encrypted_units_in(
     reader: &mut dyn crate::sector::SectorSource,
     extents: &[crate::disc::Extent],
@@ -433,8 +436,8 @@ pub(crate) fn encrypted_units_in(
     encrypted_units_outside(reader, extents, format, n, &[])
 }
 
-// `encrypted_units_in` taking no unit that touches a `skip` range `[start, end)` (FMTS
-// forensic segments: their units carry a forensic key, not the unit key).
+// Test helper: `encrypted_units_in` taking no unit that touches a `skip` range `[start, end)`.
+#[cfg(test)]
 pub(crate) fn encrypted_units_outside(
     reader: &mut dyn crate::sector::SectorSource,
     extents: &[crate::disc::Extent],
@@ -442,10 +445,13 @@ pub(crate) fn encrypted_units_outside(
     n: usize,
     skip: &[(u32, u32)],
 ) -> Vec<Vec<u8>> {
-    encrypted_units_until(reader, extents, format, n, skip, None)
+    let flagged = |u: &[u8]| crate::aacs::content::aacs_unit_encrypted(u, format);
+    encrypted_units_until(reader, extents, format, n, skip, None, &flagged)
 }
 
-// `encrypted_units_outside`, ended by a Stop on `halt` before the next read, with what it has.
+// Up to `n` units of `extents` that `wanted` accepts, none touching a `skip` range `[start, end)`
+// (FMTS segments: their units carry a forensic key). A Stop on `halt` ends it before the next
+// read, with what it has.
 pub(crate) fn encrypted_units_until(
     reader: &mut dyn crate::sector::SectorSource,
     extents: &[crate::disc::Extent],
@@ -453,12 +459,13 @@ pub(crate) fn encrypted_units_until(
     n: usize,
     skip: &[(u32, u32)],
     halt: Option<&crate::halt::Halt>,
+    wanted: &dyn Fn(&[u8]) -> bool,
 ) -> Vec<Vec<u8>> {
-    use crate::aacs::content::{ALIGNED_UNIT_LEN, ALIGNED_UNIT_SECTORS, aacs_unit_encrypted};
+    use crate::aacs::content::{ALIGNED_UNIT_LEN, ALIGNED_UNIT_SECTORS};
     const CHUNK_UNITS: u32 = 15; // 45 sectors/read — under the drive transfer cap
-    // Probe several evenly-spaced points across EACH extent, not just midpoint
-    // forward: a title starting late or landing in a clear nav stretch must still
-    // yield samples — empty samples make `decrypt_with` skip wrong-key validation.
+    // Several evenly spaced points across EACH extent, not the midpoint onward: a title that
+    // starts late or lands in a clear stretch must still yield samples. Without any, key
+    // acquisition probes every stream file instead.
     const PROBES_PER_EXTENT: u32 = 8;
 
     let mut out: Vec<Vec<u8>> = Vec::new();
@@ -524,7 +531,7 @@ pub(crate) fn encrypted_units_until(
                 if skip.iter().any(|&(s, e)| (s as u64) < end && at < e as u64) {
                     continue;
                 }
-                if aacs_unit_encrypted(u, format) {
+                if wanted(u) {
                     out.push(u.to_vec());
                     if out.len() >= n {
                         return out;

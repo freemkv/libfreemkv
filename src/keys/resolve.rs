@@ -1,12 +1,12 @@
 //! [`KeyRing::acquire`] (KU §2.3): pieces, probes, sources, verdicts, over [`KeyEvidence`].
 
-use super::evidence::{KeyEvidence, MainTitle, Piece, Sampler, probe_lbas, sorted_ranges};
+use super::evidence::{
+    KeyEvidence, MainTitle, Piece, Sampler, holds_ciphertext, probe_lbas, sorted_ranges,
+};
 use super::{
     AcquireOptions, ArrivalPiece, ForensicState, Inner, KeyResolution, KeyRing, KeyScope, overlaps,
 };
-use crate::aacs::content::{
-    ALIGNED_UNIT_LEN, aacs_unit_encrypted, decrypt_unit, is_clean, ts_unit_key_opens,
-};
+use crate::aacs::content::{ALIGNED_UNIT_LEN, decrypt_unit, is_clean, ts_unit_key_opens};
 use crate::aacs::hddvd::{
     Cpi, PACK_LEN, PackKind, classify, decrypt_pack_with, needs_key, payload_check,
 };
@@ -133,7 +133,7 @@ impl Probed {
                     self.faults += 1;
                     self.bad = self.bad.or(Some(lba));
                 }
-                Some(u) if !aacs_unit_encrypted(&u, format) => {}
+                Some(u) if !holds_ciphertext(&u, format) => {}
                 Some(u) if u.len() <= *room => {
                     *room -= u.len();
                     self.enc.push(u);

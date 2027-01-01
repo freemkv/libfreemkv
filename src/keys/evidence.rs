@@ -4,7 +4,9 @@
 //! scanned disc through [`KeyEvidence::from_disc`].
 
 use super::KeyScope;
+use crate::aacs::content::{ALIGNED_UNIT_LEN, aacs_unit_encrypted, ts_sync_count};
 use crate::aacs::mkb::{AacsVersion, mkb_type};
+use crate::consts::BD_SOURCE_PACKET_BYTES;
 use crate::ctx::Ctx;
 use crate::disc::{ContentFormat, Disc, DiscFormat, Extent, ScanReads};
 use crate::error::{Error, Result};
@@ -567,6 +569,7 @@ impl<'a> Sampler<'a> {
                     n,
                     segments,
                     Some(halt),
+                    &|u: &[u8]| holds_ciphertext(u, m.format),
                 )
             })
             .unwrap_or_default();
@@ -574,6 +577,32 @@ impl<'a> Sampler<'a> {
         halt.check()?;
         Ok(out)
     }
+}
+
+// Fewest synced packets that show clear TS: a unit that is mostly zero packets shows nothing.
+const MIN_CLEAR_SYNCS: usize = 9;
+
+/// Whether `unit` is clear BD-TS whatever its CPI flag says (KS-2): its packets are synced, half
+/// the non-zero ones at least and no fewer than [`MIN_CLEAR_SYNCS`]. Ciphertext keeps only the
+/// seed's sync (KS-4).
+pub(crate) fn plain_ts(unit: &[u8], format: ContentFormat) -> bool {
+    format == ContentFormat::BdTs
+        && unit.len() == ALIGNED_UNIT_LEN
+        && ts_sync_count(unit) >= MIN_CLEAR_SYNCS
+        && crate::sector::stage::clear_ts(unit)
+}
+
+/// Whether `unit` needs a key: flagged encrypted (KS-5) and not clear TS under a stale flag.
+pub(crate) fn holds_ciphertext(unit: &[u8], format: ContentFormat) -> bool {
+    aacs_unit_encrypted(unit, format) && !plain_ts(unit, format)
+}
+
+// Every packet of `unit` is synced or all zero: no part of it is damaged.
+pub(crate) fn whole_ts(unit: &[u8]) -> bool {
+    let packets = unit.as_chunks::<BD_SOURCE_PACKET_BYTES>().0;
+    packets
+        .iter()
+        .all(|p| p[4] == 0x47 || p.iter().all(|&b| b == 0))
 }
 
 // The units sampled on `p`'s grid (KU §2.3 step 7), at most 32: (the grid's unit count, their

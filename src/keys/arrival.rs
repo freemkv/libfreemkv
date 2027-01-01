@@ -105,7 +105,7 @@ impl Arrival {
         unit.len() == ALIGNED_UNIT_LEN
             && self.span_at(lba).is_some_and(|s| s.3 == piece)
             && !super::evidence::in_segment(&self.segments, lba)
-            && aacs_unit_encrypted(unit, self.format)
+            && super::evidence::holds_ciphertext(unit, self.format)
             && aacs_unit_on_grid(unit, self.format)
     }
 
@@ -124,8 +124,8 @@ impl Arrival {
 
     /// Prove and decrypt the lazy-piece units of `buf`, read at `lba` on the unit grid.
     /// Keyed pieces are left to the key map; segment units are untouched, and so are clear
-    /// units, but for a stale CPI flag, which is cleared when no key is held. Returns how
-    /// many damaged units it blanked (see [`unopened`](Self::unopened)).
+    /// units, but for a stale CPI flag, which is cleared. Returns how many damaged units it
+    /// blanked (see [`unopened`](Self::unopened)).
     pub(crate) fn process(
         &self,
         inner: &mut dyn SectorSource,
@@ -152,12 +152,21 @@ impl Arrival {
             {
                 continue;
             }
-            // No key is held and the unit is clear TS: its flag is stale (KS-5), not ciphertext.
-            if self.base == 0
-                && !self.pieces[span.3].2
-                && crate::sector::stage::clear_ts(&buf[range.clone()])
+            // KS-5: flagged but clear TS is a stale flag, never evidence for or against a key.
+            // With no key held for an unresolved piece a damaged one passes too, as it was read.
+            let unit = &buf[range.clone()];
+            let plain = super::evidence::plain_ts(unit, self.format);
+            let keyless = self.base == 0 && !self.pieces[span.3].2;
+            if (plain && super::evidence::whole_ts(unit))
+                || (keyless && crate::sector::stage::clear_ts(unit))
             {
                 clear_copy_permission_indicator(&mut buf[range], self.format);
+                continue;
+            }
+            // A garbled head over clear TS opens under no key: damage.
+            if plain {
+                buf[range].fill(0);
+                blanked += 1;
                 continue;
             }
             let (id, candidate, _) = self.pieces[span.3];

@@ -603,6 +603,12 @@ fn apply_aacs_map(
         if !aacs::content::aacs_unit_encrypted(chunk, format) {
             return;
         }
+        // KS-5: flagged but whole clear TS is a stale flag: decrypting it would garble it.
+        if crate::keys::evidence::plain_ts(chunk, format) && crate::keys::evidence::whole_ts(chunk)
+        {
+            aacs::content::clear_copy_permission_indicator(chunk, format);
+            return;
+        }
         // Bounds already proven above; index directly. Bus encryption was already
         // removed by the drive's single de-bus point before this buffer arrived —
         // this path only applies the CPS unit key.
