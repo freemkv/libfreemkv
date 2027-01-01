@@ -200,9 +200,14 @@ const UK_LBA: u32 = PART_START + 600;
 const CERT_LBA: u32 = PART_START + 610;
 const MKB_LBA: u32 = PART_START + 620;
 
-// A BD with one 2 h title; `aacs` adds /AACS (Unit_Key_RO.inf, Content000.cer, MKB_RO.inf).
 fn bd_disc(aacs: Option<bool>) -> MemDisc {
-    let bdmv = DirSpec {
+    bd_disc_with(aacs, Vec::new())
+}
+
+// A BD with one 2 h title; `aacs` adds /AACS (Unit_Key_RO.inf, Content000.cer, MKB_RO.inf).
+// `extra` adds directories under /BDMV.
+fn bd_disc_with(aacs: Option<bool>, extra: Vec<DirSpec>) -> MemDisc {
+    let mut bdmv = DirSpec {
         name: "BDMV".into(),
         icb_lba: 22,
         dir_data_lba: 23,
@@ -237,6 +242,7 @@ fn bd_disc(aacs: Option<bool>) -> MemDisc {
             },
         ],
     };
+    bdmv.subdirs.extend(extra);
     let mut subdirs = vec![bdmv];
     if let Some(bee) = aacs {
         subdirs.push(DirSpec {
@@ -1500,4 +1506,61 @@ fn a_hanging_sector_followed_by_a_reset_report_does_not_end_the_scan() {
             "init {init}, unlocked {unlocked}"
         );
     }
+}
+
+#[test]
+fn a_bdmv_tree_on_dvd_media_gets_the_dvd_layer_read() {
+    let mut pfi = vec![0u8; 4 + 2048];
+    pfi[..2].copy_from_slice(&2050u16.to_be_bytes());
+    pfi[6] = 0x31;
+    pfi[8..12].copy_from_slice(&0x30000u32.to_be_bytes());
+    pfi[16..20].copy_from_slice(&(0x30000u32 + 4_999).to_be_bytes());
+    let mut rig = Rig::new(bd_disc(None), |t| {
+        t.profile = 0x002B;
+        t.layer_answer = Some(pfi);
+    });
+    let d = Disc::scan(&mut rig.drive, &ScanOptions::default()).expect("scan");
+    layer_read_cdb(&rig, 0x00);
+    assert_eq!(d.layers, 2);
+}
+
+#[test]
+fn a_stop_after_the_title_scan_ends_an_image_scan() {
+    // Cancels the Stop token when `lba` is read, and still answers the read.
+    struct StopAt(MemDisc, u32, crate::halt::Halt);
+    impl SectorSource for StopAt {
+        fn read_sectors(&mut self, lba: u32, n: u16, buf: &mut [u8], r: bool) -> Result<usize> {
+            if (lba..lba + u32::from(n)).contains(&self.1) {
+                self.2.cancel();
+            }
+            self.0.read_sectors(lba, n, buf, r)
+        }
+    }
+    let xml = b"<x><di:name>Movie</di:name></x>".to_vec();
+    let dl = DirSpec {
+        name: "DL".into(),
+        icb_lba: 52,
+        dir_data_lba: 53,
+        files: vec![file_with("bdmt_eng.xml", 54, 750, xml, false)],
+        subdirs: vec![],
+    };
+    let meta = DirSpec {
+        name: "META".into(),
+        icb_lba: 50,
+        dir_data_lba: 51,
+        files: Vec::new(),
+        subdirs: vec![dl],
+    };
+    let halt = crate::halt::Halt::new();
+    let mut src = StopAt(
+        bd_disc_with(None, vec![meta]),
+        PART_START + 750,
+        halt.clone(),
+    );
+    let got = Disc::scan_image(&mut src, 500_000, &with_halt(&halt));
+    assert!(
+        matches!(got, Err(Error::Halted)),
+        "{:?}",
+        got.map(|d| d.titles.len())
+    );
 }

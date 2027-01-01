@@ -1763,3 +1763,84 @@ fn a_large_read_with_readahead_returns_the_files_bytes() {
     assert!(buf[..big.len()] == big[..]);
     assert!(buf[big.len()..].iter().all(|&b| b == 0));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_opened_is_named_in_the_log() {
+    let (s, _, _) = bdmv_scratch();
+    let mut img = DirImage::open(s.path()).unwrap();
+    let fs = udf::read_filesystem(&mut img).unwrap();
+    let (lba, _) = fs
+        .file_extents(&mut img, "/BDMV/STREAM/00000.m2ts")
+        .unwrap()[0];
+    // A link to itself cannot be opened, whoever runs the test.
+    let p = s.path().join("BDMV/STREAM/00000.m2ts");
+    std::fs::remove_file(&p).unwrap();
+    std::os::unix::fs::symlink(&p, &p).unwrap();
+    let mut buf = vec![0u8; SECTOR];
+    let (got, events) = crate::testlog::capture(|| img.read_sectors(lba, 1, &mut buf, false));
+    assert!(
+        matches!(got, Err(crate::error::Error::IoError { .. })),
+        "{got:?}"
+    );
+    assert!(
+        events.iter().any(|e| e.level == tracing::Level::WARN
+            && e.field("path") == Some("/BDMV/STREAM/00000.m2ts")),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_missing_title_vob_part_leaves_a_hole() {
+    // The longest VOB part, in sectors.
+    const PART: u32 = 524_288;
+    let s = Scratch::new("dvdhole");
+    s.file("VIDEO_TS/VIDEO_TS.IFO", &vec![0u8; SECTOR]);
+    s.file("VIDEO_TS/VTS_01_0.IFO", &vts_ifo(SECTOR, 0, 1));
+    s.file("VIDEO_TS/VTS_01_1.VOB", &pattern(1, 3 * SECTOR));
+    s.file("VIDEO_TS/VTS_01_3.VOB", &pattern(3, SECTOR));
+    s.file("VIDEO_TS/VTS_02_0.IFO", &vts_ifo(SECTOR, 0, 1));
+    s.file("VIDEO_TS/VTS_02_1.VOB", &pattern(5, SECTOR));
+    let mut img = DirImage::open(s.path()).unwrap();
+    let fs = udf::read_filesystem(&mut img).unwrap();
+    let at = |img: &mut DirImage, name: &str| {
+        fs.file_start_lba(img, &format!("/VIDEO_TS/{name}"))
+            .unwrap()
+    };
+    let first = at(&mut img, "VTS_01_1.VOB");
+    assert_eq!(first, at(&mut img, "VTS_01_0.IFO") + 1);
+    let mut buf = vec![0xEEu8; SECTOR];
+    img.read_sectors(first + 3, 1, &mut buf, false).unwrap();
+    assert!(buf.iter().all(|&b| b == 0), "the hole reads as blank");
+    assert_eq!(at(&mut img, "VTS_01_3.VOB"), first + 3 + PART + 1);
+    assert_eq!(
+        at(&mut img, "VTS_02_1.VOB"),
+        at(&mut img, "VTS_02_0.IFO") + 1
+    );
+
+    // A missing first part: nothing may sit where the IFO points.
+    let s = Scratch::new("dvdnofirst");
+    s.file("VIDEO_TS/VIDEO_TS.IFO", &vec![0u8; SECTOR]);
+    s.file("VIDEO_TS/VTS_01_0.IFO", &vts_ifo(SECTOR, 0, 1));
+    s.file("VIDEO_TS/VTS_01_2.VOB", &pattern(2, SECTOR));
+    let mut img = DirImage::open(s.path()).unwrap();
+    let lba = ifo_lba(&mut img);
+    img.read_sectors(lba + 1, 1, &mut buf, false).unwrap();
+    assert!(buf.iter().all(|&b| b == 0), "the hole reads as blank");
+}
+
+#[test]
+fn a_damaged_ifo_places_vobs_by_its_backup() {
+    let s = Scratch::new("dvdbup");
+    s.file("VIDEO_TS/VIDEO_TS.IFO", &vec![0u8; SECTOR]);
+    s.file("VIDEO_TS/VTS_01_0.IFO", &vec![0u8; SECTOR]);
+    s.file("VIDEO_TS/VTS_01_0.BUP", &vts_ifo(SECTOR, 0, 64));
+    s.file("VIDEO_TS/VTS_01_1.VOB", &pattern(1, SECTOR));
+    let mut img = DirImage::open(s.path()).unwrap();
+    let ifo = ifo_lba(&mut img);
+    let fs = udf::read_filesystem(&mut img).unwrap();
+    let vob = fs
+        .file_start_lba(&mut img, "/VIDEO_TS/VTS_01_1.VOB")
+        .unwrap();
+    assert_eq!(vob, ifo + 64);
+}

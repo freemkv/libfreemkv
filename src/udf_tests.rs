@@ -4886,3 +4886,53 @@ fn prefetch_ranges_stops_at_the_cache_cap_when_reading_ranges_alone() {
     assert!(!br.is_prefetched(1_000_008), "past the cap");
     assert!(!br.is_prefetched(2_000_000), "nothing after a full cache");
 }
+
+#[test]
+fn the_metadata_mirror_mounts_a_disc_with_a_bad_metadata_file_entry() {
+    use fixture::{FaultyDisc, PART_START, bad_sector};
+    let (mut disc, meta_start) = build_meta_vol(&conformant_meta_vol());
+    // The map records the mirror's File Entry at offset 44.
+    let mut lvd = [0u8; 2048];
+    disc.read_sectors(34, 1, &mut lvd, false).expect("lvd");
+    lvd[446 + 44..446 + 48].copy_from_slice(&500u32.to_le_bytes());
+    disc.put_bytes(34, &lvd);
+    let mut fe = [0u8; 2048];
+    disc.read_sectors(PART_START + 9, 1, &mut fe, false)
+        .expect("entry");
+    disc.put_bytes(PART_START + 500, &fe);
+    let mut src = FaultyDisc::new(disc, &[PART_START + 9], bad_sector, 0);
+    let fs = read_filesystem(&mut src).expect("mount through the mirror");
+    assert_eq!(fs.metadata_start(), meta_start);
+}
+
+#[test]
+fn a_metadata_file_recorded_as_a_standard_file_entry_mounts() {
+    use fixture::PART_START;
+    let spec = conformant_meta_vol();
+    let (mut disc, meta_start) = build_meta_vol(&spec);
+    let mut fe = [0u8; 2048];
+    fe[0..2].copy_from_slice(&261u16.to_le_bytes());
+    fe[56..64].copy_from_slice(&u64::from(spec.meta_bytes).to_le_bytes());
+    fe[172..176].copy_from_slice(&8u32.to_le_bytes());
+    fe[176..180].copy_from_slice(&spec.meta_bytes.to_le_bytes());
+    fe[180..184].copy_from_slice(&spec.meta_pos.to_le_bytes());
+    disc.put_bytes(PART_START + 9, &fe);
+    let fs = read_filesystem(&mut disc).expect("mount");
+    assert_eq!(fs.metadata_start(), meta_start);
+}
+
+#[test]
+fn prefetch_ranges_does_not_read_the_window_again() {
+    let mut inner = CountReader::new();
+    {
+        let mut br = BufferedSectorReader::new(&mut inner, 4);
+        br.prefetch(100, 8).unwrap();
+        br.prefetch_ranges(&[(96, 20)]).unwrap();
+        let mut buf = [0u8; 2048];
+        for lba in 96u32..116 {
+            br.read_sectors(lba, 1, &mut buf, true).unwrap();
+            assert_eq!(buf, CountReader::expected(lba), "sector {lba}");
+        }
+    }
+    assert_eq!(inner.sectors_read, 20);
+}
