@@ -1445,3 +1445,15 @@ fn a_gap_on_a_pes_without_a_frame_marks_the_next_frame() {
     assert_eq!(f.len(), 2);
     assert!(f[1].discontinuity);
 }
+
+#[test]
+fn a_gop_without_a_timestamp_does_not_set_the_timeline_origin() {
+    // A timed picture before any sequence header, an untimed GOP, then a timed open GOP.
+    let mut pes = vec![
+        pic_pes(Vec::new(), 1, 0, Some(90_000)),
+        pic_pes(seq_gop(true, false), 1, 0, None),
+        pic_pes(Vec::new(), 2, 1, None),
+    ];
+    pes.extend(gop_ibbp(gop_flags(false, false), Some(10 * 90_000)));
+    assert_eq!(run(pes).len(), 9, "the next real PTS is not a join");
+}

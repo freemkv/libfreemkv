@@ -295,3 +295,14 @@ fn anchors_that_do_not_advance_do_not_set_the_duration() {
         assert!(f.iter().all(|x| x.duration_ns == fallback), "{second}");
     }
 }
+
+#[test]
+fn a_gop_of_a_few_pictures_does_not_retime_the_next_one() {
+    // One 59.94 Hz field; 2:3 pulldown gives 24 pictures 60 fields and 3 pictures 7.
+    let f = 16_683_333i64;
+    let out = run_anchored(&[(24, 0), (3, 60 * f), (24, 67 * f), (24, 127 * f)]);
+    for (i, x) in out[27..51].iter().enumerate() {
+        let want = 67 * f + i as i64 * 41_708_333;
+        assert!((x.pts_ns - want).abs() < 1000, "picture {i}: {}", x.pts_ns);
+    }
+}
