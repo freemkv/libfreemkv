@@ -388,7 +388,7 @@ impl WritebackPipeline {
             // still in the page cache and will be flushed by later fsync /
             // kernel writeback. Surface it for diagnosability.
             tracing::warn!(
-                target: "freemkv::io",
+                target: "mux",
                 errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
                 "sync_file_range(WRITE) kickoff failed"
             );
@@ -550,8 +550,8 @@ fn detect_nfs(fd: RawFd) -> bool {
     )
 }
 
-// Runs `op` (`sync_file_range(WAIT_AFTER)`) on a worker thread, waiting up to
-// WAIT_AFTER_TIMEOUT. On timeout the worker is leaked.
+// Runs `op` (`sync_file_range(WAIT_AFTER)`) on a worker thread, waiting up to `timeout`:
+// WAIT_AFTER_TIMEOUT, or less once a hurry is on. On timeout the worker is leaked.
 fn wait_after_with_timeout(
     halt: Option<&Halt>,
     worker_file: Option<File>,
