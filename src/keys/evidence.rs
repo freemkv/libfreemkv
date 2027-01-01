@@ -221,7 +221,7 @@ impl KeyEvidence {
         });
         // A sector of the filesystem that only hangs the drive is damage, as it is to the scan.
         let mut reads = ScanReads::new(reader);
-        let read = ev.read_files(disc, &sel, forensic, &mut reads);
+        let read = ev.read_files(disc, &sel, forensic, &mut reads, &ctx.halt);
         reads.verdict(read)?;
         Ok(ev)
     }
@@ -233,6 +233,7 @@ impl KeyEvidence {
         sel: &[usize],
         forensic: bool,
         reader: &mut dyn SectorSource,
+        halt: &crate::halt::Halt,
     ) -> Result<()> {
         let whole = self.scope == KeyScope::WholeDisc;
         // The filesystem the scan already read, re-read as the scan reads it: batched, with
@@ -262,7 +263,7 @@ impl KeyEvidence {
             None => Vec::new(),
         };
         self.no_stream_files = files.is_empty();
-        self.pieces = pieces(disc, &files, sel, whole);
+        self.pieces = pieces(disc, &files, sel, whole, Some(halt))?;
         // An HD DVD has no forensic layout.
         if self.container.aacs_per_pack() {
             self.hd_extents = HdExtent::of_split_files(&files);
@@ -302,13 +303,15 @@ pub(crate) fn sorted_ranges(mut v: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
 
 // The pieces of `sel`: each content file the scope touches (on its own unit grid, KS-1),
 // minus sectors an earlier file claimed (an SSIF re-lists m2ts sectors), then title extents
-// no file covers (anchored at the extent start).
+// no file covers (anchored at the extent start). The merge costs more per file as it goes, so
+// a Stop is checked at each.
 pub(crate) fn pieces(
     disc: &Disc,
     files: &[Vec<(u32, u32)>],
     sel: &[usize],
     whole: bool,
-) -> Vec<Piece> {
+    halt: Option<&crate::halt::Halt>,
+) -> Result<Vec<Piece>> {
     let title_ranges: Vec<(usize, u32, u32)> = sel
         .iter()
         .flat_map(|&t| {
@@ -341,6 +344,9 @@ pub(crate) fn pieces(
         });
     };
     for file in files {
+        if let Some(h) = halt {
+            h.check()?;
+        }
         let ends: Vec<(u32, u32)> = file
             .iter()
             .map(|&(s, n)| (s, s.saturating_add(n)))
@@ -372,7 +378,7 @@ pub(crate) fn pieces(
         push(spans, &mut out);
     }
     out.sort_by_key(Piece::id);
-    out
+    Ok(out)
 }
 
 // `subtract_ranges(&[(start, count)], claimed)` for a `claimed` that `sorted_ranges` built

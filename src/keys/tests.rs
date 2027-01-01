@@ -1880,7 +1880,7 @@ fn evidence_reads_the_filesystem_in_batched_commands() {
 
     assert_eq!(
         ev.pieces,
-        super::evidence::pieces(&fx.disc, &files, &all, true)
+        super::evidence::pieces(&fx.disc, &files, &all, true, None).expect("pieces")
     );
     let fmts = ev.fmts.as_ref().expect("the forensic layout");
     assert_eq!(fmts.ranges, layout.ranges);
@@ -4326,4 +4326,14 @@ fn keyless_title_read_keeps_the_files_unit_grid_across_extents() {
     let mut r = none.title_reader(&fx.disc, 0, fx.source()).unwrap();
     assert_eq!(read(&mut r, &fx, 0, 0, 40).unwrap(), fx.plain(s, 40));
     assert_eq!(r.blanked_units(), 0);
+}
+
+#[test]
+fn a_stop_ends_the_piece_merge() {
+    let fx = two_units();
+    let halt = crate::halt::Halt::new();
+    halt.cancel();
+    let files = vec![vec![(5000, 3)]];
+    let got = super::evidence::pieces(&fx.disc, &files, &[0], true, Some(&halt));
+    assert!(matches!(got, Err(crate::error::Error::Halted)), "{got:?}");
 }

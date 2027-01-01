@@ -682,7 +682,11 @@ impl KeyRing {
     // `keyless_for_disc` over every content file: an image copy blanks and counts each flagged
     // BD unit and passes clear ones. An HD DVD has no arrival proof: its pack decrypt refuses
     // ciphertext outside the (empty) key map, E7013.
-    fn keyless_for_image(disc: &Disc, reader: &mut dyn SectorSource) -> Result<Self> {
+    fn keyless_for_image(
+        disc: &Disc,
+        reader: &mut dyn SectorSource,
+        halt: Option<&Halt>,
+    ) -> Result<Self> {
         let files = crate::udf::read_filesystem(reader)
             .and_then(|fs| crate::whole_disc::content_files_in(&fs, reader));
         let files = match files {
@@ -701,7 +705,7 @@ impl KeyRing {
         i.format = disc.format;
         i.capacity = disc.capacity_sectors;
         i.content_format = disc.content_format;
-        for p in evidence::pieces(disc, &files, &all, true) {
+        for p in evidence::pieces(disc, &files, &all, true, halt)? {
             i.spans.extend(p.spans.iter().copied());
             if disc.content_format == ContentFormat::BdTs {
                 i.arrival.push(ArrivalPiece {
@@ -803,7 +807,7 @@ impl KeyRing {
                 // A BD file's unit grid runs across its extents (KS-1), which only the
                 // file list gives.
                 let keyless = if disc.content_format == ContentFormat::BdTs {
-                    Some(Self::keyless_for_image(disc, &mut inner)?)
+                    Some(Self::keyless_for_image(disc, &mut inner, None)?)
                 } else {
                     Self::keyless_for_disc(disc, idx)
                 };
@@ -870,7 +874,7 @@ impl KeyRing {
                 return Err(Self::caller_bug("decrypting reader over a prefetcher"));
             }
             if aacs_unkeyed(disc) {
-                let keyless = Self::keyless_for_image(disc, &mut inner)?;
+                let keyless = Self::keyless_for_image(disc, &mut inner, halt)?;
                 return keyless.decrypting(inner, None, StopKind::Image, false);
             }
             // The DVD content map is every VOB's extents (menus too), set by `with_disc_css`:

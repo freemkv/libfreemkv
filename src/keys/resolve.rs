@@ -451,8 +451,9 @@ pub(crate) fn whole_disc_pieces(
     files: &[Vec<(u32, u32)>],
 ) -> Vec<Vec<crate::whole_disc::UnitSpan>> {
     let sel: Vec<usize> = (0..disc.titles.len()).collect();
-    super::evidence::pieces(disc, files, &sel, true)
+    super::evidence::pieces(disc, files, &sel, true, None)
         .into_iter()
+        .flatten()
         .map(|p| p.spans)
         .collect()
 }
