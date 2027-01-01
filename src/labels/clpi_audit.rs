@@ -326,14 +326,14 @@ fn for_each_dir_file(
     let Some(d) = udf.find_dir(dir) else {
         return;
     };
-    let names: Vec<String> = d
+    let mut budget = super::ReadBudget::new();
+    for e in d
         .entries
         .iter()
         .filter(|e| !e.is_dir && e.name.to_ascii_lowercase().ends_with(ext) && want(&e.name))
-        .map(|e| e.name.clone())
-        .collect();
-    for name in names {
-        f(&name, udf.read_file(reader, &format!("{dir}/{name}")).ok());
+    {
+        // Past the budget the rest still count as files that were not read.
+        f(&e.name, budget.read(reader, udf, e).and_then(Result::ok));
     }
 }
 

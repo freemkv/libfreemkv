@@ -67,6 +67,7 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<DiscMetadata>
     let dir = udf.find_dir("/BDMV/META/DL")?;
     let mut out = DiscMetadata::default();
 
+    let mut budget = super::ReadBudget::new();
     for entry in &dir.entries {
         if entry.is_dir {
             continue;
@@ -74,14 +75,19 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<DiscMetadata>
         let Some(lang) = lang_code_from_filename(&entry.name) else {
             continue;
         };
-        // entry.size is attacker-controlled and flows into a Vec::with_capacity
-        // in read_file. Cap well above a real few-KB bdmt XML so a crafted
-        // multi-GB size can't trigger a huge allocation before parsing.
+        // The size is attacker-controlled: real files are a few KB.
         if !bdmt_size_acceptable(entry.size) {
+            tracing::warn!(
+                file = ?entry.name,
+                size = entry.size,
+                "disc title file is too large; skipped"
+            );
             continue;
         }
-        let path = format!("/BDMV/META/DL/{}", entry.name);
-        let bytes = match udf.read_file(reader, &path) {
+        let Some(read) = budget.read(reader, udf, entry) else {
+            break;
+        };
+        let bytes = match read {
             Ok(bytes) => bytes,
             Err(e) => {
                 tracing::warn!(
@@ -132,7 +138,7 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<DiscMetadata>
 
 /// Gate a `bdmt_<lang>.xml` file by its declared (untrusted) UDF size
 /// before reading it. Anything over [`MAX_BDMT_BYTES`] is skipped to
-/// avoid an oversized allocation in `read_file`.
+/// avoid an oversized allocation.
 fn bdmt_size_acceptable(size: u64) -> bool {
     size <= MAX_BDMT_BYTES
 }

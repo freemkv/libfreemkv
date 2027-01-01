@@ -1455,21 +1455,20 @@ fn collect_chapter_summary(reader: &mut dyn SectorSource, udf: &UdfFs) -> Vec<Ch
     let Some(playlist_dir) = udf.find_dir("/BDMV/PLAYLIST") else {
         return Vec::new();
     };
-    let mut names: Vec<String> = playlist_dir
+    let mut files: Vec<&crate::udf::DirEntry> = playlist_dir
         .entries
         .iter()
         .filter(|e| !e.is_dir && e.name.to_ascii_lowercase().ends_with(".mpls"))
-        .map(|e| e.name.clone())
         .collect();
-    names.sort();
+    files.sort_by(|a, b| a.name.cmp(&b.name));
 
     let mut out: Vec<ChapterSummary> = Vec::new();
-    for name in names {
-        let path = format!("/BDMV/PLAYLIST/{}", name);
-        let Ok(data) = udf.read_file(reader, &path) else {
-            continue;
+    let mut budget = ReadBudget::new();
+    for entry in files {
+        let Some(data) = budget.read(reader, udf, entry) else {
+            break;
         };
-        let Ok(playlist) = crate::mpls::parse(&data) else {
+        let Ok(playlist) = data.and_then(|d| crate::mpls::parse(&d)) else {
             continue;
         };
         let chapter_count = playlist
@@ -1483,7 +1482,7 @@ fn collect_chapter_summary(reader: &mut dyn SectorSource, udf: &UdfFs) -> Vec<Ch
         // Not sample-accurate, just enough to identify "the long one" (main movie).
         let duration_secs = playlist.duration_ticks() as f64 / 45000.0;
         out.push(ChapterSummary {
-            playlist: name,
+            playlist: entry.name.clone(),
             chapter_count,
             duration_secs,
         });
@@ -1570,6 +1569,46 @@ fn jar_inventory_from(entries: &[crate::udf::DirEntry]) -> Vec<String> {
 }
 
 // ── Shared helpers ─────────────────────────────────────────────────────────
+
+// Cap on the bytes one label pass reads of a folder's files: a real disc's playlists, clip
+// infos, BD-J objects or title files are a few hundred KB, 64 MiB at the very most.
+const MAX_PASS_READ_BYTES: u64 = 512 * 1024 * 1024;
+// The largest file `UdfFs::read_entry` reads whole; it refuses a larger one unread.
+const MAX_WHOLE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// What one label pass may still read of a folder's files, `None` once that has run out: the
+/// names of a crafted folder can all lead to one large file.
+pub(crate) struct ReadBudget(Option<u64>);
+
+impl ReadBudget {
+    pub(crate) fn new() -> Self {
+        ReadBudget(Some(MAX_PASS_READ_BYTES))
+    }
+
+    /// The file of `entry`, read whole. `None`, logged once, when the budget has run out.
+    pub(crate) fn read(
+        &mut self,
+        reader: &mut dyn SectorSource,
+        udf: &UdfFs,
+        entry: &crate::udf::DirEntry,
+    ) -> Option<crate::error::Result<Vec<u8>>> {
+        let left = self.0?;
+        // A refused file costs its File Entry only, so a damaged size does not end the pass.
+        let whole = entry.size <= MAX_WHOLE_FILE_BYTES;
+        let size = if whole { entry.size } else { 0 };
+        self.0 = left.checked_sub(size + 2048);
+        if self.0.is_none() {
+            tracing::warn!(
+                file = ?entry.name,
+                "labels: read budget spent; the remaining files of this folder are not read"
+            );
+            return None;
+        }
+        // No more than the stated size is read: that is what was charged.
+        let limit = whole.then_some(size as usize);
+        Some(udf.read_entry_limited(reader, entry, limit))
+    }
+}
 
 /// Check if a file exists in any BDMV/JAR subdirectory.
 pub(crate) fn jar_file_exists(udf: &UdfFs, filename: &str) -> bool {

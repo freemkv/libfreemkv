@@ -54,6 +54,7 @@ fn parse_with_budget(
     let mut tried: HashSet<String> = HashSet::new();
     // A jar could not be read: it may have held the list the labels should come from.
     let mut unread = false;
+    let mut reads = super::ReadBudget::new();
     for round in 0..MAX_RATED_JARS {
         let done = tried.clone();
         let skip = |name: &str| done.contains(name);
@@ -190,7 +191,8 @@ fn parse_with_budget(
             },
         )?;
         let jar = found.jar.clone();
-        let Some(mut result) = rate(reader, udf, found, studio.as_deref(), budget) else {
+        let Some(mut result) = rate(reader, udf, &mut reads, found, studio.as_deref(), budget)
+        else {
             continue;
         };
         // A rejected jar showed that the disc has several stream lists: of a later jar only the
@@ -236,6 +238,7 @@ struct Found {
 fn rate(
     reader: &mut dyn SectorSource,
     udf: &UdfFs,
+    reads: &mut super::ReadBudget,
     found: Found,
     studio: Option<&str>,
     budget: u64,
@@ -245,7 +248,7 @@ fn rate(
         &found.arrays,
         &found.titles,
         &found.master,
-        |id| super::mpls_universal::playlist_slots(reader, udf, id),
+        |id| super::mpls_universal::playlist_slots(reader, udf, reads, id),
     );
     // A type no title lists keeps the list the whole walk gives.
     labels.extend(running_labels(found.running, covered));

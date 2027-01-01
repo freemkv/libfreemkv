@@ -39,37 +39,28 @@ pub fn detect(_reader: &mut dyn SectorSource, udf: &UdfFs) -> bool {
 pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> {
     let playlist_dir = udf.find_dir("/BDMV/PLAYLIST")?;
 
-    // Collect mpls filenames first so we don't hold a borrow on udf
-    // while we call udf.read_file (which takes &self).
-    let mpls_names: Vec<String> = playlist_dir
-        .entries
-        .iter()
-        .filter(|e| !e.is_dir && has_mpls_extension(&e.name))
-        .map(|e| e.name.clone())
-        .collect();
-
-    if mpls_names.is_empty() {
-        return None;
-    }
-
     // Labels are built per playlist and each Playlist dropped, so a crafted
     // directory of huge playlists never holds more than one in memory.
     let mut labels: Vec<StreamLabel> = Vec::new();
     let mut seen: HashSet<super::StreamId> = HashSet::new();
-    for name in &mpls_names {
+    let mut budget = super::ReadBudget::new();
+    for entry in playlist_dir
+        .entries
+        .iter()
+        .filter(|e| !e.is_dir && has_mpls_extension(&e.name))
+    {
         if labels.len() >= MAX_MPLS_LABELS {
             break;
         }
         // The scan already parsed most playlists: reuse its STN tables, no second read.
-        if let Some(p) = take_stashed(name) {
+        if let Some(p) = take_stashed(&entry.name) {
             add_stream_labels(p.clips.as_ref(), &p.streams, &mut labels, &mut seen);
             continue;
         }
-        let path = format!("/BDMV/PLAYLIST/{}", name);
-        let Ok(data) = udf.read_file(reader, &path) else {
-            continue;
+        let Some(data) = budget.read(reader, udf, entry) else {
+            break;
         };
-        let Ok(playlist) = crate::mpls::parse(&data) else {
+        let Ok(playlist) = data.and_then(|d| crate::mpls::parse(&d)) else {
             continue;
         };
         add_playlist_labels(&playlist, &mut labels, &mut seen);
@@ -239,19 +230,21 @@ pub(crate) fn stash_playlist(name: &str, playlist: crate::mpls::Playlist) {
 }
 
 /// The STN slots of playlist `{id:05}.mpls` that carry a label type, in table order, each with
-/// the stream it is and that stream's language; None when the disc has no readable one.
+/// the stream it is and that stream's language; None when the disc has no readable one or
+/// `budget` has run out.
 pub(super) fn playlist_slots(
     reader: &mut dyn SectorSource,
     udf: &UdfFs,
+    budget: &mut super::ReadBudget,
     id: u32,
 ) -> Option<Vec<(StreamLabelType, super::StreamId, String)>> {
     let file = format!("{id:05}.mpls");
-    let name = &udf
+    let entry = udf
         .find_dir("/BDMV/PLAYLIST")?
         .entries
         .iter()
-        .find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(&file))?
-        .name;
+        .find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(&file))?;
+    let name = &entry.name;
     // Read, not taken: `parse` still wants the stashed tables.
     let stashed = STASH.with(|s| {
         let stash = s.borrow();
@@ -261,9 +254,8 @@ pub(super) fn playlist_slots(
     if stashed.is_some() {
         return stashed;
     }
-    let path = format!("/BDMV/PLAYLIST/{name}");
-    let parsed = udf
-        .read_file(reader, &path)
+    let parsed = budget
+        .read(reader, udf, entry)?
         .and_then(|data| crate::mpls::parse(&data));
     match parsed {
         Ok(p) => Some(slots_of(StreamClips::of(&p).as_ref(), &p.streams)),

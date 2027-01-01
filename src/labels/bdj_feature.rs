@@ -275,24 +275,23 @@ fn choose_dominant(scored: &[(u16, u64, usize)]) -> Option<u16> {
     }
 }
 
-// The jar ids of every AUTOSTART application across all `.bdjo` files. Empty when
-// any BDJO is unreadable (a partial set would hide jars) — Tier 2 then scans all.
+// The jar ids of every AUTOSTART application across all `.bdjo` files. Empty when any
+// BDJO is unreadable or they are too much to read (a partial set would hide jars) —
+// Tier 2 then scans all.
 fn autostart_jar_ids(reader: &mut dyn SectorSource, udf: &UdfFs) -> HashSet<String> {
     let mut out = HashSet::new();
     let Some(dir) = udf.find_dir("/BDMV/BDJO") else {
         return out;
     };
-    let names: Vec<String> = dir
+    let mut budget = super::ReadBudget::new();
+    for entry in dir
         .entries
         .iter()
         .filter(|e| !e.is_dir && e.name.to_ascii_lowercase().ends_with(".bdjo"))
-        .map(|e| e.name.clone())
-        .collect();
-    for name in names {
-        let path = format!("/BDMV/BDJO/{name}");
-        let Some(apps) = udf
-            .read_file(reader, &path)
-            .ok()
+    {
+        let Some(apps) = budget
+            .read(reader, udf, entry)
+            .and_then(Result::ok)
             .and_then(|data| bdjo::parse(&data))
         else {
             return HashSet::new();
