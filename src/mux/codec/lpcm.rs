@@ -490,6 +490,28 @@ pub(crate) fn correct_title_layout(title: &mut crate::disc::DiscTitle) {
     }
 }
 
+/// 16-bit PCM samples as 24-bit ones (low byte 0).
+pub(crate) fn widen_16(pcm: &[u8]) -> Vec<u8> {
+    pcm.as_chunks::<2>()
+        .0
+        .iter()
+        .flat_map(|w| [w[0], w[1], 0])
+        .collect()
+}
+
+/// Whether the layout in codec_private `cp` is the one `a` declares. A codec_private with
+/// no BD layout byte, and an unknown label, are no mismatch.
+pub(crate) fn matches_track(cp: &[u8], a: &crate::disc::AudioStream) -> bool {
+    let Some(b) = layout_byte(cp) else {
+        return true;
+    };
+    let (Some((channels, _)), Some(rate)) = (bd_layout(b >> 4), bd_rate(b & 0x0F)) else {
+        return false;
+    };
+    let (label, hz) = (usize::from(a.channels.count()), a.sample_rate.hz() as u32);
+    (label == 0 || label == channels) && (hz == 0 || hz == rate)
+}
+
 /// BD LPCM header bytes 2-3 for re-muxing parser output at `depth` to M2TS, or `None`
 /// when BD LPCM can't carry it. Reuses the source layout byte (the parser's
 /// codec_private) when it agrees; else the ffmpeg pcm-blurayenc.c default for the count.

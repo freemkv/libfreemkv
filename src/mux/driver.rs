@@ -48,7 +48,8 @@ pub struct MuxOptions {
     /// Skip past read errors (zero-fill + continue) on the live-drive path
     /// instead of aborting. Applied by the live drive's Read policy.
     pub skip_errors: bool,
-    /// Read batch size in logical (2048-byte) sectors.
+    /// Read batch size in logical (2048-byte) sectors. 0 picks one: the drive's limit for a
+    /// session, else a default for the source.
     pub batch_sectors: u16,
     /// Ciphertext passthrough — skip decryption / CSS self-crack.
     pub raw: bool,
@@ -201,6 +202,21 @@ pub(crate) fn open_pes(
     opts: &MuxOptions,
     ctx: &Ctx,
 ) -> std::io::Result<Box<dyn PesSource>> {
+    // 0 = pick one: an image reads in the image batch, a bare live reader in the optical
+    // default.
+    let default_batch = match &source.origin {
+        Origin::Prescanned { .. } => super::resolve::ISO_MUX_BATCH_SECTORS,
+        Origin::Live { .. } => crate::disc::DEFAULT_BATCH_SECTORS_OPTICAL,
+        _ => 0, // a session asks its device; the others take no batch
+    };
+    let filled = MuxOptions {
+        batch_sectors: match opts.batch_sectors {
+            0 => default_batch,
+            n => n,
+        },
+        ..opts.clone()
+    };
+    let opts = &filled;
     let set = keys.filter(|s| s.is_aacs() && !opts.raw);
     let idx = opts.title_index;
     let input_opts = || InputOptions {
@@ -501,34 +517,80 @@ struct WriteProgress<'a> {
     bytes: &'a AtomicU64,
     total: u64,
     last_call: Option<std::time::Instant>,
-    owed: bool,
+    // The count the last event carried.
+    sent: Option<u64>,
 }
 
 impl WriteProgress<'_> {
     // A frame went to the sink.
     fn tick(&mut self) {
         let now = std::time::Instant::now();
-        match self.last_call {
-            Some(t) if now.duration_since(t) < FLUSH_PROGRESS_EVERY => self.owed = true,
-            _ => {
-                self.last_call = Some(now);
-                self.emit();
-            }
+        let due = self
+            .last_call
+            .is_none_or(|t| now.duration_since(t) >= FLUSH_PROGRESS_EVERY);
+        if due {
+            self.last_call = Some(now);
+            self.emit();
         }
     }
 
+    // The pump or the consumer is done: a count not yet reported goes out.
     fn last_word(&mut self) {
-        if self.owed {
+        let bytes = self.bytes.load(Ordering::Relaxed);
+        if self.sent.is_some_and(|s| s != bytes) {
             self.emit();
         }
     }
 
     fn emit(&mut self) {
-        self.owed = false;
+        let bytes = self.bytes.load(Ordering::Relaxed);
+        self.sent = Some(bytes);
         self.ctx.emit(Event::BytesWritten {
-            bytes: self.bytes.load(Ordering::Relaxed),
+            bytes,
             total: self.total,
         });
+    }
+}
+
+// LPCM tracks whose codec_private was unknown when the header was written (as 24-bit).
+#[derive(Default)]
+struct LateLpcm {
+    waiting: Vec<usize>,
+    widen: Vec<usize>,
+    refused: Vec<usize>,
+}
+
+impl LateLpcm {
+    // False drops the frame: its layout is not the one the track header declares.
+    fn admit(&mut self, stream: &dyn PesSource, title: &DiscTitle, frame: &mut PesFrame) -> bool {
+        use super::codec::lpcm;
+        let track = frame.track;
+        if let Some(pos) = self.waiting.iter().position(|&t| t == track)
+            && let Some(cp) = stream.codec_private(track)
+        {
+            self.waiting.swap_remove(pos);
+            let declared = match title.streams.get(track) {
+                Some(crate::disc::Stream::Audio(a)) => Some(a),
+                _ => None,
+            };
+            if declared.is_some_and(|a| !lpcm::matches_track(&cp, a)) {
+                tracing::warn!(
+                    target: "mux",
+                    track,
+                    "late LPCM layout differs from the track header; track left out"
+                );
+                self.refused.push(track);
+            } else if lpcm::output_depth(Some(&cp)) == 16 {
+                self.widen.push(track);
+            }
+        }
+        if self.refused.contains(&track) {
+            return false;
+        }
+        if self.widen.contains(&track) {
+            frame.data = lpcm::widen_16(&frame.data);
+        }
+        true
     }
 }
 
@@ -580,13 +642,22 @@ fn drive_mux_with(
     // They write their whole file at `output()` and take no frames, so the header gate
     // could false-fail them; the title's TrueHD labels are still completed first.
     if !caps.needs_frames {
+        // The labels are a refinement here: an unreadable stream does not stop the export.
         let done = complete_truehd(
             &mut *stream,
             &mut buffered,
             &mut buffered_bytes,
             &mut out_title.streams,
             halt,
-        )?;
+        )
+        .unwrap_or_else(|e| {
+            tracing::warn!(
+                target: "mux",
+                error = %e,
+                "TrueHD labels could not be checked against the stream; the scanned ones stand"
+            );
+            true
+        });
         if !done {
             return Ok(MuxOutcome::stopped_before_output(
                 stream.errors(),
@@ -715,6 +786,24 @@ fn drive_mux_with(
         .map(|(track, _)| track)
         .collect();
     let late_configs: LateConfigs = Arc::default();
+    // `demux://` and `audio://` write headerless PCM at the source depth, so they are left be.
+    let raw_pcm = matches!(&dest, Ok(PesOutput::Demux(_) | PesOutput::Tracks { .. }));
+    let mut late_lpcm = LateLpcm::default();
+    if !raw_pcm {
+        late_lpcm.waiting = info
+            .streams
+            .iter()
+            .enumerate()
+            .filter(|(track, s)| {
+                matches!(s, crate::disc::Stream::Audio(a) if matches!(a.codec, crate::disc::Codec::Lpcm))
+                    && out_title
+                        .codec_privates
+                        .get(*track)
+                        .is_none_or(Option::is_none)
+            })
+            .map(|(track, _)| track)
+            .collect();
+    }
     let total_bytes = info.size_bytes;
     let num_streams = info.streams.len();
 
@@ -796,7 +885,7 @@ fn drive_mux_with(
         bytes: &bytes,
         total: total_bytes,
         last_call: None,
-        owed: false,
+        sent: None,
     };
     // Buffered header frames first, in order.
     for frame in buffered {
@@ -819,7 +908,10 @@ fn drive_mux_with(
                 break;
             }
             match stream.read() {
-                Ok(Some(frame)) => {
+                Ok(Some(mut frame)) => {
+                    if !late_lpcm.admit(&*stream, &out_title, &mut frame) {
+                        continue;
+                    }
                     // Queued before the frame is sent, so the sink applies it first.
                     if !late_aac.is_empty() {
                         collect_late_configs(&*stream, &mut late_aac, &late_configs);
@@ -836,6 +928,8 @@ fn drive_mux_with(
                 // failure: fall through to the `completed = false` interrupt path,
                 // matching the header pump, finish stage, and highway.
                 Err(e) if crate::error::is_halt(&e) => {
+                    // The title was cut short: the consumer must not finish it as complete.
+                    read_failed.store(true, Ordering::Relaxed);
                     interrupted = true;
                     break;
                 }
@@ -882,7 +976,7 @@ fn drive_mux_with(
     // ── Finish ── Drop the producer, join the consumer; `close()` finalises
     // the container. On halt/wedge this returns an error variant, translated
     // to `completed = false` rather than a hard failure.
-    let (bytes_written, undelivered_streams, finalize_failed) =
+    let (bytes_written, mut undelivered_streams, finalize_failed) =
         match finish_pumped(pipe, halt, send_timed_out, &flush, ctx) {
             Ok(c) => (c.bytes, c.undelivered, false),
             Err(Error::Halted | Error::PipelineJoinTimeout) => {
@@ -890,6 +984,11 @@ fn drive_mux_with(
             }
             Err(e) => return Err(e.into()),
         };
+    // The consumer has written on since the pump's last report.
+    progress.last_word();
+    undelivered_streams.extend(late_lpcm.refused);
+    undelivered_streams.sort_unstable();
+    undelivered_streams.dedup();
     if !undelivered_streams.is_empty() {
         tracing::warn!(
             target: "mux",

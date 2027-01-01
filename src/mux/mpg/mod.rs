@@ -402,12 +402,7 @@ impl<W: Write + Send> MpgSink<W> {
         let cp = self.title.codec_privates.get(self.outs[out].track);
         let wide;
         let data = if crate::mux::codec::lpcm::output_depth(cp.and_then(|c| c.as_deref())) == 16 {
-            wide = data
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .flat_map(|w| [w[0], w[1], 0])
-                .collect::<Vec<u8>>();
+            wide = crate::mux::codec::lpcm::widen_16(data);
             &wide
         } else {
             data
