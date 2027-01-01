@@ -2247,6 +2247,8 @@ pub(crate) struct BufferedSectorReader<'a, S: SectorSource + ?Sized = dyn Sector
     /// buffer per run, sorted by start LBA and disjoint, so a lookup is a binary search
     /// and the cache costs no per-sector allocation.
     prefetched: Vec<PrefetchRun>,
+    /// The last batch that failed, as (start, sectors): inside it sectors are read one by one.
+    failed: Option<(u32, u32)>,
 }
 
 // 2048 bytes/sector → 128 Ki sectors ≈ 256 MiB of permanent prefetch cache.
@@ -2305,6 +2307,7 @@ impl<'a, S: SectorSource + ?Sized> BufferedSectorReader<'a, S> {
             cache_sectors: 0,
             batch,
             prefetched: Vec::new(),
+            failed: None,
         }
     }
 
@@ -2321,6 +2324,18 @@ impl<'a, S: SectorSource + ?Sized> BufferedSectorReader<'a, S> {
 }
 
 impl<S: SectorSource + ?Sized> BufferedSectorReader<'_, S> {
+    // Sectors to ask for at `lba`: a batch, short of the last one that failed; one inside it.
+    fn window_sectors(&self, lba: u32) -> u16 {
+        let Some((at, n)) = self.failed else {
+            return self.batch;
+        };
+        match lba.checked_sub(at) {
+            Some(d) if d < n => 1,
+            Some(_) => self.batch,
+            None => (at - lba).min(u32::from(self.batch)) as u16,
+        }
+    }
+
     /// Pre-read a contiguous range of sectors into the sliding cache.
     /// Used to bulk-load the UDF metadata partition so subsequent reads are instant.
     /// A failed batch ends the prefetch (the reads fall back to the sliding window);
@@ -2366,12 +2381,12 @@ impl<S: SectorSource + ?Sized> BufferedSectorReader<'_, S> {
         Ok(())
     }
 
-    /// Pre-read multiple sector ranges into the permanent prefetch cache (bulk-loads
-    /// AACS/MPLS/CLPI/META before scanning), capped at MAX_PREFETCH_SECTORS to bound RAM
-    /// against a crafted UDF. Ranges at most PREFETCH_GAP_SECTORS apart are read, and kept, as
-    /// one contiguous run. A Stop ends it with `Halted` between (or within) ranges. Any other
-    /// failed command costs the rest of the range it lay in or, where it covered more than one
-    /// range's sectors, has each range it covered read alone.
+    /// Pre-read multiple sector ranges into the permanent prefetch cache, capped at
+    /// MAX_PREFETCH_SECTORS to bound RAM against a crafted UDF. Ranges at most
+    /// PREFETCH_GAP_SECTORS apart are read, and kept, as one contiguous run. A Stop ends it with
+    /// `Halted`. A gone source, or MAX_BUS_FAULTS bus faults in a row, ends it with `Ok`: the
+    /// next read reports it. Any other failed command costs the rest of the range it lay in or,
+    /// where it covered more than one range's sectors, has each range it covered read alone.
     pub(crate) fn prefetch_ranges(&mut self, ranges: &[(u32, u32)]) -> crate::error::Result<()> {
         let mut load = PrefetchLoad {
             cached: self.prefetched.iter().map(|r| r.sectors() as u64).sum(),
@@ -2587,32 +2602,50 @@ impl<S: SectorSource + ?Sized> SectorSource for BufferedSectorReader<'_, S> {
                 buf[..SECTOR_BYTES].copy_from_slice(&self.cache[offset..offset + SECTOR_BYTES]);
                 return Ok(SECTOR_BYTES);
             }
-            let block = self.batch;
+            let block = self.window_sectors(lba);
             // Invalidate before the buffer is touched: a failed read below would
             // otherwise leave the old window pointing at shrunk/overwritten bytes.
             self.cache_sectors = 0;
-            self.cache.resize(block as usize * SECTOR_BYTES, 0);
-            match self.inner.read_sectors(lba, block, &mut self.cache, true) {
-                Ok(n) if n >= SECTOR_BYTES => {
-                    self.cache_start = lba;
-                    self.cache_sectors = ((n / SECTOR_BYTES) as u32).min(block as u32);
-                }
-                _ => {
-                    // By design: a batch read past the last recorded sector fails as a
-                    // unit, so retry just the one sector requested — a genuinely bad
-                    // single sector still propagates.
-                    self.cache.resize(SECTOR_BYTES, 0);
-                    if self.inner.read_sectors(lba, 1, &mut self.cache, true)? < SECTOR_BYTES {
-                        return Err(crate::error::Error::DiscRead {
-                            sector: u64::from(lba),
-                            status: None,
-                            sense: None,
-                        });
+            let mut have = 0;
+            if block > 1 {
+                self.cache.resize(usize::from(block) * SECTOR_BYTES, 0);
+                match self.inner.read_sectors(lba, block, &mut self.cache, true) {
+                    // A Stop or a gone source: no further command.
+                    Err(
+                        e @ (crate::error::Error::Halted | crate::error::Error::SourceTerminated),
+                    ) => return Err(e),
+                    Ok(n) if n >= SECTOR_BYTES => {
+                        have = ((n / SECTOR_BYTES) as u32).min(u32::from(block));
                     }
-                    self.cache_start = lba;
-                    self.cache_sectors = 1;
+                    _ => self.failed = Some((lba, u32::from(block))),
                 }
             }
+            if have == 0 {
+                // A batch past the last recorded sector, or over a bad one, fails as a unit: ask
+                // for the one sector. With no batch tried, a failed read gets its one repeat here.
+                self.cache.resize(SECTOR_BYTES, 0);
+                let mut got = self.inner.read_sectors(lba, 1, &mut self.cache, true);
+                let settled = match &got {
+                    Ok(n) => *n >= SECTOR_BYTES,
+                    Err(e) => matches!(
+                        e,
+                        crate::error::Error::Halted | crate::error::Error::SourceTerminated
+                    ),
+                };
+                if block <= 1 && !settled {
+                    got = self.inner.read_sectors(lba, 1, &mut self.cache, true);
+                }
+                if got? < SECTOR_BYTES {
+                    return Err(crate::error::Error::DiscRead {
+                        sector: u64::from(lba),
+                        status: None,
+                        sense: None,
+                    });
+                }
+                have = 1;
+            }
+            self.cache_start = lba;
+            self.cache_sectors = have;
             buf[..SECTOR_BYTES].copy_from_slice(&self.cache[..SECTOR_BYTES]);
             Ok(SECTOR_BYTES)
         } else {
