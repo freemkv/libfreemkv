@@ -1810,11 +1810,14 @@ fn a_packet_cut_short_at_the_end_is_reported() {
     assert_eq!(cut.len(), 1, "{events:?}");
     assert_eq!(cut[0].field("bytes"), Some("11"));
     assert!(events.iter().any(|e| e.field("packets") == Some("1")));
+    let lost = |d: &PsDemuxer| d.lost_packets().load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(lost(&d), 1);
 
     let mut probe = PsDemuxer::new();
     assert!(probe.feed(&head).is_empty());
     let (_, events) = crate::testlog::capture(|| probe.flush());
     assert!(events.is_empty(), "{events:?}");
+    assert_eq!(lost(&probe), 0);
 }
 
 // A header that waits for bytes that never come takes the packets behind it with it.

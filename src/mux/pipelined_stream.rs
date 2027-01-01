@@ -106,6 +106,8 @@ pub struct PipelinedPesStream {
     video_left_out: bool,
     /// Read errors the Read stage skipped past (zero-filled), when it skips.
     read_loss: Option<std::sync::Arc<crate::sector::read_stage::ReadLoss>>,
+    /// A program stream demuxer's lost packets; the demuxer runs on its own thread.
+    demux_loss: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
 /// The `Codec` of a stream, for configuring its [`AuAssembler`](crate::mux::au_assembly::AuAssembler).
@@ -231,6 +233,7 @@ impl PipelinedPesStream {
             halt: crate::halt::Halt::new(),
             blanked: crate::sector::deferred::Blanked::default(),
             read_loss: None,
+            demux_loss: None,
             video_stream_id: own_video_id,
             own_video_id,
             from_ps: false,
@@ -258,6 +261,15 @@ impl PipelinedPesStream {
     // The decrypting reader's blanked-unit counter, reported as `errors` / `lost_bytes`.
     pub(crate) fn with_blanked(mut self, blanked: crate::sector::deferred::Blanked) -> Self {
         self.blanked = blanked;
+        self
+    }
+
+    // The packets a program stream demuxer lost to damage.
+    pub(crate) fn with_demux_loss(
+        mut self,
+        loss: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    ) -> Self {
+        self.demux_loss = loss;
         self
     }
 
@@ -644,12 +656,14 @@ impl PesSource for PipelinedPesStream {
 
     fn errors(&self) -> u64 {
         // Read errors skipped, blanked units, B1 gate drops, what the parsers lost to damage,
-        // a program stream's video it could not carry, and an HD DVD's main video moves.
+        // a program stream's lost packets and video it could not carry, and HD DVD video moves.
         let dropped: u64 = self.resync.iter().map(|g| g.dropped_total()).sum();
         let parsed: u64 = self.parsers.iter().map(|(_, p)| p.lost_units()).sum();
         let skips = self.read_loss.as_ref().map_or(0, |l| l.skips());
         let left_out = u64::from(self.video_left_out) + self.video_moves;
-        skips + self.blanked.units() + dropped + parsed + left_out
+        let packets =
+            (self.demux_loss.as_ref()).map_or(0, |l| l.load(std::sync::atomic::Ordering::Relaxed));
+        skips + self.blanked.units() + dropped + parsed + left_out + packets
     }
 
     fn lost_bytes(&self) -> u64 {

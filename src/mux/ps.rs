@@ -9,6 +9,8 @@
 //! private stream 1 (AC3, DTS, LPCM, subtitles via sub-stream ID)
 
 use super::codec::startcode::find_start_code;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Pack header start code suffix.
 const PACK_HEADER_ID: u8 = 0xBA;
@@ -608,8 +610,10 @@ pub struct PsDemuxer {
     mpeg1: bool,
     /// The first program stream map (0xBC) seen, for the `mpg://` stream scan.
     psm: Option<Vec<u8>>,
-    /// PES packets dropped because they could not be parsed.
-    malformed: u64,
+    /// PES packets lost to damage: dropped as unparsable, or cut short.
+    malformed: Arc<AtomicU64>,
+    /// The first dropped packet has been logged.
+    malformed_warned: bool,
 }
 
 impl Default for PsDemuxer {
@@ -630,8 +634,14 @@ impl PsDemuxer {
             boundary_bytes_scanned: 0,
             mpeg1: false,
             psm: None,
-            malformed: 0,
+            malformed: Arc::default(),
+            malformed_warned: false,
         }
+    }
+
+    /// The count of PES packets lost to damage, shared with the reader.
+    pub(crate) fn lost_packets(&self) -> Arc<AtomicU64> {
+        self.malformed.clone()
     }
 
     /// The first program stream map seen, start code included.
@@ -674,7 +684,7 @@ impl PsDemuxer {
         {
             let bytes = self.buffer.len() - sc;
             if is_lost_packet(id) {
-                self.malformed += 1;
+                self.malformed.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(target: "mux", stream_id = id, bytes, "ps: the last PES packet is cut short; it is left out");
             } else if matches!(
                 id,
@@ -683,15 +693,16 @@ impl PsDemuxer {
                     | crate::consts::pes_stream_id::PADDING_STREAM
             ) && packet_follows(&self.buffer, sc + 4)
             {
-                self.malformed += 1;
+                self.malformed.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(target: "mux", stream_id = id, bytes, "ps: an unfinished header hides the packets after it; they are left out");
             }
         }
         self.buffer.clear();
         // The buffer the cursor indexes into is gone.
         self.pending_scan = None;
-        if self.malformed > 0 {
-            tracing::warn!(target: "mux", packets = self.malformed, "ps: malformed PES packets were dropped");
+        let malformed = self.malformed.load(Ordering::Relaxed);
+        if malformed > 0 {
+            tracing::warn!(target: "mux", packets = malformed, "ps: malformed PES packets were dropped");
         }
         packets
     }
@@ -851,6 +862,8 @@ impl PsDemuxer {
                                         stream_id = id,
                                         "ps: unbounded PES passed the buffer cap; emitted truncated"
                                     );
+                                    // What is past the cap is lost.
+                                    self.malformed.fetch_add(1, Ordering::Relaxed);
                                     self.pending_scan = None;
                                     buf.len()
                                 } else {
@@ -879,10 +892,10 @@ impl PsDemuxer {
                         }
                         packets.push(pkt);
                     } else if id != crate::consts::pes_stream_id::PADDING_STREAM {
-                        if self.malformed == 0 {
+                        if !std::mem::replace(&mut self.malformed_warned, true) {
                             tracing::warn!(target: "mux", stream_id = id, "ps: malformed PES packet dropped; counted until EOF");
                         }
-                        self.malformed += 1;
+                        self.malformed.fetch_add(1, Ordering::Relaxed);
                     }
                     pos = end;
                 }
