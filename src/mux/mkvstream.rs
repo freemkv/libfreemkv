@@ -1928,7 +1928,14 @@ impl crate::pes::PesSink for MkvStream {
                 }
                 _ => Ok(false),
             },
-            Mode::Write(WriteMode::Active(m)) => m.set_codec_private(track, data),
+            Mode::Write(WriteMode::Active(m)) => {
+                let r = m.set_codec_private(track, data);
+                // The writer may be left inside the header: nothing more may be written.
+                if r.is_err() {
+                    self.mode = Mode::Write(WriteMode::Failed);
+                }
+                r
+            }
             _ => Ok(false),
         }
     }
