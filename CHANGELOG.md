@@ -519,6 +519,16 @@
 - Eject works on a drive that has several reports pending, and the tray is unlocked first.
 - macOS: a drive that is being read is no longer reported as missing, or as another drive, when a newly attached disk gets its old `diskN` name.
 - macOS: after a failed open, a disc ejected from another drive is reported as gone at once.
+- MKV: video stored at another size than its nominal one, such as 1440x1080, is written with its real size and the right display shape.
+- MP4 to MKV: the exact picture size of the MP4 is kept.
+- MKV: sound that plays long before a late first picture is kept (up to 64 MiB or 65,536 frames instead of 4096 frames).
+- MKV input: padding after the end of the file no longer fails the read, and a second file appended to the first is reported in the log.
+- MKV input: one of our own files without a channel count is read as unknown, not as mono.
+- MKV input: a crafted file can no longer keep the reader busy unpacking data it then throws away.
+- MP4: a track whose table of key frames is empty is no longer lost.
+- MP4 input: picture-based subtitle tracks that are not read are now reported.
+- FMKV: titles with more than 256 tracks or very long texts can be read back.
+- FMKV: control characters in names read from a file header are escaped.
 
 ## [1.8.15] — 2026-12-30
 
