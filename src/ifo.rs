@@ -356,10 +356,10 @@ pub struct DvdSubtitleAttr {
 
 // ── Constants ───────────────────────────────────────────────────────────────
 
-const VMG_MAGIC: &[u8; 12] = b"DVDVIDEO-VMG";
+pub(crate) const VMG_MAGIC: &[u8; 12] = b"DVDVIDEO-VMG";
 // VMG_CATEGORY is the u32 at 0x22 (libdvdread vmgi_mat_t); its second byte is the region mask.
 const VMG_REGION_MASK_OFFSET: usize = 0x23;
-const VTS_MAGIC: &[u8; 12] = b"DVDVIDEO-VTS";
+pub(crate) const VTS_MAGIC: &[u8; 12] = b"DVDVIDEO-VTS";
 use crate::consts::SECTOR_BYTES;
 
 // ── Helper: safe binary reads ───────────────────────────────────────────────

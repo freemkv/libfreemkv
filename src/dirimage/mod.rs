@@ -82,9 +82,9 @@ impl std::fmt::Debug for DirImage {
 impl DirImage {
     /// Plan and encode an image over `root`.
     ///
-    /// Every error is decided here, at plan time, where it can name the file
-    /// responsible — the read path is deliberately left with nothing to decide
-    /// except "this file changed underneath me".
+    /// Layout errors are decided here, at plan time, and name the file responsible. A file is
+    /// opened only when it is read: one that cannot be opened fails that read, and the log
+    /// names it.
     pub fn open(root: &Path) -> Result<Self> {
         let plan = layout::plan(root)?;
         let meta = encode::encode(&plan)?;
@@ -95,14 +95,13 @@ impl DirImage {
         let mut files = Vec::with_capacity(nodes.len());
         let mut ranges = Vec::new();
         for (idx, node) in nodes.iter().enumerate() {
-            // Carry plan-time mtime ONLY for files whose CONTENT the plan read (DVD
-            // IFOs, whose 0xC0/0xC4 bytes place every VOB); others depend only on
-            // SIZE, and comparing mtime there false-positives on exFAT/FAT32 + DST.
-            let content_sensitive = node
-                .disc_path
-                .rsplit('.')
-                .next()
-                .is_some_and(|e| e.eq_ignore_ascii_case("IFO"));
+            // Carry plan-time mtime ONLY for files whose CONTENT the plan read (DVD IFOs
+            // and their backups): others depend only on SIZE, where mtime false-positives on
+            // exFAT/FAT32 + DST.
+            let content_sensitive =
+                node.disc_path.rsplit('.').next().is_some_and(|e| {
+                    e.eq_ignore_ascii_case("IFO") || e.eq_ignore_ascii_case("BUP")
+                });
             files.push(FileRef {
                 host: node.host.clone(),
                 disc_path: node.disc_path.clone(),
@@ -184,7 +183,15 @@ impl DirImage {
             std::io::ErrorKind::NotFound => Error::DirImageFileChanged {
                 path: self.files[file].disc_path.clone(),
             },
-            _ => Error::from(e),
+            _ => {
+                tracing::warn!(
+                    target: "freemkv::dirimage",
+                    path = %self.files[file].disc_path.escape_debug(),
+                    error = %e,
+                    "folder file cannot be opened"
+                );
+                Error::from(e)
+            }
         };
         let f = File::open(&self.files[file].host).map_err(changed)?;
         let md = f.metadata().map_err(changed)?;

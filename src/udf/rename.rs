@@ -155,7 +155,7 @@ impl UdfFs {
                     .any(|e| e.name.eq_ignore_ascii_case(rule.to))
             {
                 return Err(Error::DirNameCollision {
-                    host: format!("{}/{}", rule.dir, rule.to),
+                    host: format!("{}/{}", rule.dir.trim_end_matches('/'), rule.to),
                 });
             }
             let (data, spans, icb_lba, inline_owner) =

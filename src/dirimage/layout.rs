@@ -116,7 +116,7 @@ pub(super) struct Layout {
 /// Serialized length of one File Identifier Descriptor, before its 4-byte
 /// alignment padding. Shared with the encoder so the planner's directory size
 /// and the encoder's output cannot drift apart.
-fn fid_len(name: &str, is_parent: bool) -> usize {
+pub(super) fn fid_len(name: &str, is_parent: bool) -> usize {
     let l_fi = if is_parent {
         0
     } else {
@@ -151,7 +151,14 @@ fn walk(dir: &Path, disc_path: &str, depth: u32, entries: &mut usize) -> Result<
     }
     let mut dirs = Vec::new();
     let mut files = Vec::new();
-    let mut names: Vec<String> = Vec::new();
+    let mut names: Vec<(String, String)> = Vec::new();
+    let fanout = || Error::DirImageFanout {
+        path: if disc_path.is_empty() {
+            "/".to_string()
+        } else {
+            disc_path.to_string()
+        },
+    };
 
     let mut read: Vec<_> = std::fs::read_dir(dir)
         .map_err(Error::from)?
@@ -191,7 +198,7 @@ fn walk(dir: &Path, disc_path: &str, depth: u32, entries: &mut usize) -> Result<
         if as_read.is_empty() {
             tracing::warn!(
                 target: "freemkv::dirimage",
-                path = %child_path,
+                path = %child_path.escape_debug(),
                 "name is unrepresentable in UDF after encoding; entry omitted from the image"
             );
             continue;
@@ -202,11 +209,9 @@ fn walk(dir: &Path, disc_path: &str, depth: u32, entries: &mut usize) -> Result<
             // cap alone permits a single directory holding more than that, which
             // would wrap the count.
             if dirs.len() >= MAX_SUBDIRS {
-                return Err(Error::DirImageFanout {
-                    path: disc_path.to_string(),
-                });
+                return Err(fanout());
             }
-            names.push(key);
+            names.push((key, name));
             dirs.push(walk(&entry.path(), &child_path, depth + 1, entries)?);
         } else {
             let meta = match std::fs::metadata(entry.path()) {
@@ -230,13 +235,13 @@ fn walk(dir: &Path, disc_path: &str, depth: u32, entries: &mut usize) -> Result<
                 // MKV at exit 0). Still skipped, not followed, but now SAID.
                 tracing::warn!(
                     target: "freemkv::dirimage",
-                    path = %child_path,
+                    path = %child_path.escape_debug(),
                     kind = if meta.is_dir() { "directory link" } else { "special file" },
                     "entry is not a plain file; omitted from the image"
                 );
                 continue;
             }
-            names.push(key);
+            names.push((key, name.clone()));
             files.push(FileNode {
                 name,
                 disc_path: child_path,
@@ -253,18 +258,16 @@ fn walk(dir: &Path, disc_path: &str, depth: u32, entries: &mut usize) -> Result<
     let dir_len = dir_bytes(&dirs, &files);
     if dir_len.div_ceil(SECTOR) > (crate::udf::MAX_DIR_BYTES as usize) / SECTOR {
         // The UDF reader rejects a larger directory; refuse it here, naming it.
-        return Err(Error::DirImageFanout {
-            path: disc_path.to_string(),
-        });
+        return Err(fanout());
     }
     // `find_dir`/`read_file` match path components case-insensitively, so two
     // entries differing only in case are indistinguishable to every consumer —
     // the second would silently shadow the first. Only on a case-sensitive host.
     names.sort();
     for pair in names.windows(2) {
-        if pair[0] == pair[1] {
+        if pair[0].0 == pair[1].0 {
             return Err(Error::DirNameCollision {
-                host: format!("{disc_path}/{}", pair[0]),
+                host: format!("{}/{}", disc_path.trim_end_matches('/'), pair[1].1),
             });
         }
     }
@@ -365,6 +368,35 @@ fn read_head(path: &Path, disc_path: &str, n: usize) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+// Longest VOB part (the 1 GiB file limit), in sectors.
+const MAX_VOB_SECTORS: u64 = 524_288;
+
+// The head of the file the scanner will take a set's VOB offsets from: the IFO, or its BUP when
+// the IFO is not one. `None` when neither is: the scanner rejects the set too.
+fn placement_head(files: &[FileNode], ifo: usize, group: u32) -> Result<Option<Vec<u8>>> {
+    let magic = if group == 0 {
+        crate::ifo::VMG_MAGIC
+    } else {
+        crate::ifo::VTS_MAGIC
+    };
+    let head = read_head(&files[ifo].host, &files[ifo].disc_path, 0xC8)?;
+    if head.starts_with(magic) {
+        return Ok(Some(head));
+    }
+    let bup = files
+        .iter()
+        .find(|f| classify(&f.name).is_some_and(|c| c.group == group && c.role == Role::Backup))
+        .and_then(|f| read_head(&f.host, &f.disc_path, 0xC8).ok())
+        .filter(|h| h.starts_with(magic));
+    tracing::warn!(
+        target: "freemkv::dirimage",
+        path = %files[ifo].disc_path.escape_debug(),
+        backup = bup.is_some(),
+        "damaged IFO; VOB offsets come from its backup when that is readable"
+    );
+    Ok(bup)
+}
+
 // Placement order and constraints for a `VIDEO_TS` folder. DVD-Video records VOB positions
 // INSIDE the IFOs, as offsets from the IFO's own first sector; placement must reproduce them
 // exactly or fail.
@@ -391,8 +423,47 @@ fn place_video_ts(vts: &mut DirNode, start: u32) -> Result<u32> {
     let mut seen_ifo: std::collections::HashSet<u32> = std::collections::HashSet::new();
 
     let mut cursor = start;
+    // The last title VOB part placed, as `(group, order)`.
+    let mut last_vob: Option<(u32, u32)> = None;
     for &i in &order {
         let class = classify(&vts.files[i].name);
+        // Cell addresses run on across the parts: behind a missing one nothing lies where the
+        // IFO says. A hole those cells cannot reach past reads as zeros, not as another file.
+        if let Some(c) = class
+            && c.role == Role::Continuation
+            && last_vob != Some((c.group, c.order - 1))
+        {
+            let from = match last_vob {
+                Some((g, o)) if g == c.group => o + 1,
+                _ => {
+                    cursor = cursor.max(title_req.get(&c.group).copied().unwrap_or(cursor));
+                    2
+                }
+            };
+            let later: u64 = order
+                .iter()
+                .map(|&j| &vts.files[j])
+                .filter(|f| {
+                    classify(&f.name).is_some_and(|d| {
+                        d.group == c.group && d.role == Role::Continuation && d.order >= c.order
+                    })
+                })
+                .map(|f| f.size.div_ceil(SECTOR as u64))
+                .sum();
+            let hole = u64::from(c.order.saturating_sub(from)) * MAX_VOB_SECTORS + later;
+            cursor =
+                u32::try_from(u64::from(cursor) + hole).map_err(|_| Error::DirImageTooLarge)?;
+            tracing::warn!(
+                target: "freemkv::dirimage",
+                path = %vts.files[i].disc_path.escape_debug(),
+                "the VOB part before this one is missing; its title set reads as blank from there on"
+            );
+        }
+        if let Some(c) = class
+            && matches!(c.role, Role::TitleVob | Role::Continuation)
+        {
+            last_vob = Some((c.group, c.order));
+        }
         let required = match class.map(|c| (c.group, c.role)) {
             Some((g, Role::MenuVob)) => menu_req.get(&g).copied(),
             Some((g, Role::TitleVob)) => title_req.get(&g).copied(),
@@ -417,8 +488,7 @@ fn place_video_ts(vts: &mut DirNode, start: u32) -> Result<u32> {
         if let Some(c) = class
             && c.role == Role::Ifo
         {
-            let head = read_head(&vts.files[i].host, &vts.files[i].disc_path, 0xC8)?;
-            let menu = be_u32(&head, 0xC0).unwrap_or(0);
+            let head = placement_head(&vts.files, i, c.group)?;
             // One group per title set: `VTS_01_0.IFO` and `VTS_1_0.IFO` parse to
             // the same group, and a second insert would overwrite the first's
             // constraint, placing a VOB where the reader's IFO doesn't point.
@@ -427,16 +497,19 @@ fn place_video_ts(vts: &mut DirNode, start: u32) -> Result<u32> {
                     host: vts.files[i].disc_path.clone(),
                 });
             }
-            if menu != 0 {
-                menu_req.insert(c.group, lba.saturating_add(menu));
-            }
-            // Only a VTS IFO carries a title VOBS pointer at 0xC4; in the VMG that
-            // offset is TT_SRPT (a sector offset INSIDE the IFO, not a file
-            // pointer). `ifo.rs::parse_vmg` reads the same field; must not drift.
-            if c.group > 0 {
-                let title = be_u32(&head, 0xC4).unwrap_or(0);
-                if title != 0 {
-                    title_req.insert(c.group, lba.saturating_add(title));
+            if let Some(head) = head {
+                let menu = be_u32(&head, 0xC0).unwrap_or(0);
+                if menu != 0 {
+                    menu_req.insert(c.group, lba.saturating_add(menu));
+                }
+                // Only a VTS IFO carries a title VOBS pointer at 0xC4; in the VMG that
+                // offset is TT_SRPT (a sector offset INSIDE the IFO, not a file
+                // pointer). `ifo.rs::parse_vmg` reads the same field; must not drift.
+                if c.group > 0 {
+                    let title = be_u32(&head, 0xC4).unwrap_or(0);
+                    if title != 0 {
+                        title_req.insert(c.group, lba.saturating_add(title));
+                    }
                 }
             }
         }
@@ -451,10 +524,15 @@ enum Role {
     Ifo,
     /// `VIDEO_TS.VOB` / `VTS_nn_0.VOB` — constrained by the 0xC0 offset.
     MenuVob,
-    /// `VTS_nn_1.VOB` — constrained by the 0xC4 offset. `_2 … _9` follow it
-    /// with no gap by virtue of sorting immediately after.
+    /// `VTS_nn_1.VOB` — constrained by the 0xC4 offset. For `_2 … _9` see
+    /// [`Role::Continuation`].
     TitleVob,
-    /// Backups and continuation VOBs: placed sequentially, no constraint.
+    /// `VTS_nn_2 … _9.VOB`: directly follows the part before it; a missing part leaves a
+    /// hole.
+    Continuation,
+    /// `VIDEO_TS.BUP` / `VTS_nn_0.BUP`: the IFO's copy.
+    Backup,
+    /// Placed after the rest of its set, no constraint.
     Sequential,
 }
 
@@ -473,7 +551,7 @@ fn classify(name: &str) -> Option<Class> {
         let (order, role) = match ext {
             "IFO" => (0, Role::Ifo),
             "VOB" => (1, Role::MenuVob),
-            "BUP" => (2, Role::Sequential),
+            "BUP" => (2, Role::Backup),
             _ => return None,
         };
         return Some(Class {
@@ -494,8 +572,9 @@ fn classify(name: &str) -> Option<Class> {
         // Checked: `n` is parsed verbatim out of a filename, so a folder may
         // legitimately contain `VTS_01_4294967295.VOB`. Wrapping would sort a
         // stray VOB ahead of its own title set's IFO.
+        ("VOB", n @ 2..=9) => (n + 1, Role::Continuation),
         ("VOB", n) => (n.checked_add(1)?, Role::Sequential),
-        ("BUP", 0) => (100, Role::Sequential),
+        ("BUP", 0) => (100, Role::Backup),
         _ => return None,
     };
     Some(Class {

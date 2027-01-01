@@ -462,8 +462,7 @@ fn push_fid(buf: &mut Vec<u8>, name: &str, icb_lba: u32, is_dir: bool, is_parent
     buf.extend_from_slice(&fid);
     buf.extend_from_slice(&name_field);
     let unpadded = buf.len() - start;
-    let padded = unpadded.div_ceil(4) * 4;
-    buf.resize(start + padded, 0);
+    buf.resize(start + super::layout::fid_len(name, is_parent), 0);
     // The tag is written last: its CRC covers the descriptor body, which the
     // padding is not part of (ECMA-167 4/14.4.9 counts padding outside the
     // CRC'd length).
