@@ -1,7 +1,9 @@
+use super::super::hold_mark::HoldMark;
 use super::{
     K_MAX_CDB_SIZE, MacScsiTransport, OPEN, ReopenTarget, SHIM_CANCELLED, SeenDrive, ShimDriveInfo,
     bsd_name_of, cancel_byte, cstr_to_str, disc_presence, drive_info_from_shim, drive_port,
-    drive_serial, map_shim_open_error, seen_drive, shim_open_exclusive, shim_open_quick,
+    drive_serial, hold, map_shim_open_error, reopen_marked, seen_drive, shim_open_exclusive,
+    shim_open_quick,
 };
 use crate::error::Error;
 use crate::halt::{Halt, WAIT_SLICE};
@@ -170,6 +172,15 @@ fn map_shim_open_error_distinguishes_every_sentinel() {
         }
         other => panic!("expected DeviceLocked, got {other:?}"),
     }
+    // The drive went away meanwhile.
+    for kr in [0xE000_02C0, 0xE000_02D7, 0xE000_02D9, 0x1000_0003] {
+        let e = map_shim_open_error(-5, "disk4".into(), kr);
+        assert!(matches!(e, Error::DeviceNotFound { .. }), "{kr:#x}: {e:?}");
+    }
+    let e = map_shim_open_error(-5, "disk4".into(), 0xE000_02C1);
+    assert!(matches!(e, Error::DevicePermission { .. }), "{e:?}");
+    let e = map_shim_open_error(-5, "disk4".into(), 0xE000_02D5);
+    assert!(matches!(e, Error::DeviceLocked { .. }), "{e:?}");
     for rc in [-1, -7, i32::MIN] {
         match map_shim_open_error(rc, "disk4".into(), 0) {
             Error::DeviceNotFound { path } => assert_eq!(path, "disk4"),
@@ -251,6 +262,7 @@ unsafe extern "C" {
     fn shim_selftest_last_timeout_ms() -> u32;
     fn shim_selftest_set_execute(kr: i32, status: u8, count: u64, sense: *const u8);
     fn shim_selftest_set_service_response(sr: u8);
+    fn shim_selftest_set_sg_result(kr: i32);
     fn shim_selftest_fake_optical(on: i32);
     fn shim_selftest_wedge_unmount(on: i32);
     fn shim_selftest_unmounts() -> i32;
@@ -1051,4 +1063,54 @@ fn a_registry_name_is_not_looked_up_by_an_old_disk_name() {
     super::hold().take(Vec::new(), false, t0);
     assert!(names.iter().any(|n| n == "ioreg:44"), "{names:?}");
     assert!(!names.iter().any(|n| n == "disk97"), "{names:?}");
+}
+
+// The shim hides the medium while it opens a drive, so the mark has to be there before it.
+#[test]
+fn a_drive_being_reopened_is_not_reported_empty() {
+    let _globals = shim_globals();
+    let long_ago = Instant::now()
+        .checked_sub(Duration::from_secs(60))
+        .expect("uptime");
+    let ask = || hold().answer("ioreg:7", DiscPresence::Absent, Instant::now());
+    for (rc, after) in [(0, DiscPresence::Settling), (-5, DiscPresence::Absent)] {
+        *hold() = HoldMark::new();
+        hold().take(vec!["ioreg:7".into()], true, long_ago);
+        hold().release(long_ago);
+        let mut during = None;
+        let got = reopen_marked("ioreg:7", || {
+            during = Some(ask());
+            rc
+        });
+        assert_eq!(got, rc);
+        assert_eq!(during, Some(DiscPresence::Settling));
+        assert_eq!(ask(), after);
+    }
+    *hold() = HoldMark::new();
+}
+
+/// A task that did not take its buffer must not be run: it would answer GOOD over nothing.
+#[test]
+fn a_task_without_its_buffer_is_not_sent() {
+    let _globals = FakeDeviceGuard(shim_globals());
+    assert!(
+        !OPEN.swap(true, Ordering::Acquire),
+        "OPEN held outside SHIM_GLOBALS"
+    );
+    assert_eq!(unsafe { shim_selftest_install_fake_device() }, 0);
+    let mut transport = MacScsiTransport {
+        last_progress: None,
+        reopen_target: None,
+        handle_dead: false,
+        reopen_exhausted: false,
+        came_back: false,
+        last_reopen_error: None,
+    };
+    unsafe { shim_selftest_set_sg_result(0xE000_02BD_u32 as i32) };
+    let cdb = [0x55, 0, 0, 0, 0, 0, 0, 0, 4, 0];
+    let r = transport.execute(&cdb, DataDirection::ToDevice, &mut [0u8; 4], 1_000);
+    assert!(
+        matches!(&r, Err(e) if e.is_scsi_transport_failure()),
+        "{r:?}"
+    );
 }

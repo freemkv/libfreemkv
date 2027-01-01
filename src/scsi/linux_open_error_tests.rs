@@ -85,3 +85,14 @@ fn a_renamed_sr_node_leads_to_its_own_sg_node() {
     let resolved = SgIoTransport::resolve_to_sg_in(&sr, sys.path(), dev.path());
     assert_eq!(resolved, dev.path().join("sg4"));
 }
+
+// A command the kernel does not let this user send says nothing about the drive's bus.
+#[test]
+fn a_refused_command_is_a_permission_error() {
+    let p = Path::new("/dev/sr0");
+    let of = |code| SgIoTransport::ioctl_error(std::io::Error::from_raw_os_error(code), p);
+    assert!(matches!(of(libc::EPERM), Error::DevicePermission { .. }));
+    for code in [libc::ENOMEM, libc::EIO, libc::ENODEV] {
+        assert!(matches!(of(code), Error::IoError { .. }), "{code}");
+    }
+}

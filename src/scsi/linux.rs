@@ -622,6 +622,11 @@ impl SgIoTransport {
         job.run(faulted);
     }
 
+    // The error of a failed ioctl(SG_IO).
+    fn ioctl_error(err: std::io::Error, _device: &Path) -> Error {
+        Error::IoError { source: err }
+    }
+
     // Map errno from a failed open(): EACCES -> DevicePermission, ENOENT/ENXIO/
     // ENODEV -> DeviceNotFound, else (EMFILE, EIO, EBUSY) IoError, so the real
     // cause is not reported as an unplug. No English text (app layer localizes).
@@ -952,7 +957,8 @@ impl ScsiTransport for SgIoTransport {
                 }
                 self.schedule_reopen();
             }
-            return Err(Error::IoError { source: errno });
+            let device = whereabouts(&self.whereabouts).path.clone();
+            return Err(Self::ioctl_error(errno, &device));
         }
 
         // Transport-level failure (timeout, bridge wedge, bus error);
@@ -1048,7 +1054,7 @@ pub(super) fn list_drives() -> Vec<super::DriveInfo> {
     let mut out = Vec::new();
     let (names, type_filtered) = enumerate_sg_names(Path::new("/sys/class"), Path::new("/dev"));
     for name in names {
-        let Some(path) = usable_node(Path::new(SG_CLASS), Path::new("/dev"), &name) else {
+        let Some(path) = usable_node(Path::new(SYSFS), Path::new("/dev"), &name) else {
             continue;
         };
 
@@ -1133,8 +1139,8 @@ fn first_usable(nodes: &[PathBuf], can_open: impl Fn(&Path) -> bool) -> Option<&
 
 /// The node to open the drive `name` by: its own, else that of its block device (a user or a
 /// container may be given `/dev/srN` alone). `None` if neither is there.
-fn usable_node(sg_class: &Path, dev: &Path, name: &str) -> Option<String> {
-    let block = display_name(sg_class, name, "");
+fn usable_node(sys: &Path, dev: &Path, name: &str) -> Option<String> {
+    let block = display_name(&sys.join("class/scsi_generic"), name, "");
     let nodes: Vec<PathBuf> = [
         Some(std::ffi::OsStr::new(name)),
         Path::new(&block).file_name(),

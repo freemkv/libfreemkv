@@ -137,6 +137,22 @@ fn map_shim_open_error(rc: i32, path: String, kr: u32) -> Error {
     }
 }
 
+// Opens the held drive again as `node`.
+fn reopen_marked(node: &str, open: impl FnOnce() -> i32) -> i32 {
+    let rc = open();
+    match rc {
+        0 => hold().retake(node),
+        SHIM_CANCELLED => {
+            // As in `open`: hidden from now on, not since the fault.
+            let mut mark = hold();
+            mark.retake(node);
+            mark.release(Instant::now());
+        }
+        _ => {}
+    }
+    rc
+}
+
 // The drives present, as the reopen after a fault compares them; `None` if IOKit cannot say.
 fn seen_drives() -> Option<Vec<SeenDrive>> {
     let (drives, complete) = listed_drives();
@@ -312,15 +328,11 @@ impl MacScsiTransport {
         let mut sel_c = drive.node.as_bytes().to_vec();
         sel_c.push(0);
         let budget_ms = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX);
-        let rc = match halt {
+        let rc = reopen_marked(&drive.node, || match halt {
             Some(h) => unsafe { shim_open_within(sel_c.as_ptr(), cancel_byte(h), budget_ms) },
             None => unsafe { shim_open_quick(sel_c.as_ptr()) },
-        };
+        });
         if rc == SHIM_CANCELLED {
-            // As in `open`: hidden from now on, not since the fault.
-            let mut mark = hold();
-            mark.retake(&drive.node);
-            mark.release(Instant::now());
             return Err(Error::Halted);
         }
         if rc == 0 {
@@ -330,7 +342,6 @@ impl MacScsiTransport {
                 new_selector = %drive.node,
                 "macOS drive reopened after transport fault"
             );
-            hold().retake(&drive.node);
             self.came_back |= target.came_back(&drive);
             target.moved_to(drive);
             self.handle_dead = false;

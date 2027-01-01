@@ -288,9 +288,8 @@ fn the_block_handle_neither_waits_for_a_disc_nor_moves_the_tray() {
 }
 
 // A socket that lingers over unsent data stands in for a node whose last close waits for a
-// wedged drive.
-#[test]
-fn closing_the_block_handle_is_bounded() {
+// wedged drive. The listener must stay alive.
+fn lingering_fd() -> (std::net::TcpListener, i32) {
     use std::io::Write;
     use std::os::fd::{AsRawFd, IntoRawFd};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -315,7 +314,71 @@ fn closing_the_block_handle_is_bounded() {
         )
     };
     assert_eq!(rc, 0, "SO_LINGER");
+    (listener, s.into_raw_fd())
+}
+
+#[test]
+fn closing_the_block_handle_is_bounded() {
+    let (_listener, fd) = lingering_fd();
     let t0 = std::time::Instant::now();
-    close_block_fd(s.into_raw_fd());
+    close_block_fd(fd);
     assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+}
+
+// With too many commands stuck to unlock the tray, the teardown only closes: bounded too.
+#[test]
+fn a_skipped_teardown_close_is_bounded() {
+    let (_listener, fd) = lingering_fd();
+    let t0 = std::time::Instant::now();
+    SgIoTransport::finish(None, false, vec![fd]);
+    assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+}
+
+// How many pages of the first `len` bytes of `fd` are in the page cache.
+fn resident_pages(fd: i32, len: usize) -> usize {
+    // SAFETY: sysconf has no preconditions.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    // SAFETY: a fresh shared read mapping of `len` bytes; nothing else points into it.
+    let map = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    assert_ne!(map, libc::MAP_FAILED, "mmap");
+    let mut in_core = vec![0u8; len.div_ceil(page)];
+    // SAFETY: `in_core` has one byte for each page of the mapping.
+    let rc = unsafe { libc::mincore(map, len, in_core.as_mut_ptr()) };
+    // SAFETY: the mapping made above, not used after.
+    unsafe { libc::munmap(map, len) };
+    assert_eq!(rc, 0, "mincore");
+    in_core.iter().filter(|&&b| b & 1 != 0).count()
+}
+
+// Readahead sends a damaged disc many more reads than were asked for.
+#[test]
+fn the_block_handle_reads_no_neighbours() {
+    use std::io::Write;
+    const LEN: usize = 1 << 20;
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(&vec![0x5A; LEN]).unwrap();
+    file.as_file().sync_all().unwrap();
+    let fd = open_block_ro(file.path().to_str().unwrap());
+    assert!(fd >= 0, "open");
+    // SAFETY: fadvise passes no pointers.
+    let rc = unsafe { libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED) };
+    assert_eq!(rc, 0, "fadvise");
+    if resident_pages(fd, LEN) != 0 {
+        close_block_fd(fd);
+        eprintln!("this file system keeps its pages (tmpfs); nothing to check");
+        return;
+    }
+    assert_eq!(pread_uncached(fd, &mut [0u8; 2048], 0), 2048);
+    let pages = resident_pages(fd, LEN);
+    close_block_fd(fd);
+    assert_eq!(pages, 1);
 }

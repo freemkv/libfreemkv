@@ -2665,8 +2665,8 @@ fn a_drive_that_left_and_kept_its_setup_is_read_on() {
     drop(session(&state, true));
     assert!(state.lock().unwrap().reports_recovered);
     let mut second = session(&state, true);
-    // The last: its own report of the reset first, then that of a new disc.
-    for attentions in [vec![], vec![0x29], vec![0x28, 0x29]] {
+    // The second: its own report of the reset first.
+    for attentions in [vec![], vec![0x29]] {
         let mut drive = state.lock().unwrap();
         (drive.returned, drive.attentions) = (true, attentions);
         drop(drive);
@@ -3273,4 +3273,146 @@ fn a_disc_change_before_a_scan_fails_no_read() {
     d.raise_speed().expect("raise_speed");
     assert!(state.lock().unwrap().attentions.is_empty(), "reported");
     assert_eq!(read_a_sector(&mut d).ok(), Some(2048));
+}
+
+// A disc changed while an unlocked drive was away: the questions that check its settings can be
+// told of it, and the next read still has to give it.
+#[test]
+fn a_disc_changed_while_the_drive_was_away_fails_the_next_read() {
+    let state = SharedDrive::default();
+    drop(session(&state, true));
+    let mut d = session(&state, true);
+    {
+        let mut drive = state.lock().unwrap();
+        (drive.returned, drive.attentions) = (true, vec![0x28, 0x29]);
+    }
+    assert_the_next_read_tells_the_change(&mut d, &state);
+}
+
+// The system notices no swap on a drive it found again: the log says so.
+#[test]
+fn a_drive_that_left_is_logged() {
+    let state = SharedDrive::default();
+    let mut d = session(&state, false);
+    lose_power(&state);
+    let (r, events) = crate::testlog::capture(|| read_a_sector(&mut d));
+    assert!(matches!(r, Ok(2048)), "{r:?}");
+    let warned = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN)
+        .filter(|e| e.field("phase") == Some("drive_reopened"));
+    assert_eq!(warned.count(), 1, "{events:?}");
+}
+
+#[test]
+fn drive_status_without_events_reads_every_not_ready_sense() {
+    fn not_ready(asc: u8, ascq: u8) -> Error {
+        Error::ScsiError {
+            opcode: 0,
+            status: 0x02,
+            sense: Some(crate::scsi::ScsiSense {
+                sense_key: 2,
+                asc,
+                ascq,
+            }),
+        }
+    }
+    fn status(err: fn() -> Error) -> DriveStatus {
+        Drive::from_transport_for_test(Box::new(AlwaysErr { err })).drive_status()
+    }
+    assert_eq!(status(|| not_ready(0x04, 0x02)), DriveStatus::DiscPresent);
+    assert_eq!(status(|| not_ready(0x04, 0x04)), DriveStatus::DiscPresent);
+    assert_eq!(status(|| not_ready(0x30, 0x00)), DriveStatus::DiscPresent);
+    assert_eq!(status(|| not_ready(0x30, 0x03)), DriveStatus::NoDisc);
+    assert_eq!(status(|| not_ready(0x04, 0x01)), DriveStatus::NotReady);
+    assert_eq!(status(|| not_ready(0x3A, 0x02)), DriveStatus::TrayOpen);
+}
+
+// A command the system did not send failed no sector, so it must not read as a bad one.
+#[test]
+fn a_refused_read_is_not_a_bad_sector() {
+    let mut d = Drive::from_transport_for_test(Box::new(AlwaysErr {
+        err: || Error::DeviceLocked {
+            path: String::new(),
+            kr: 5,
+        },
+    }));
+    let r = d.read(7, 1, &mut [0u8; 2048], false);
+    assert!(
+        matches!(&r, Err(e) if e.is_scsi_transport_failure()),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn wait_ready_gives_a_locked_drive_up_early() {
+    let mut d = Drive::from_transport_for_test(Box::new(AlwaysErr {
+        err: || Error::DeviceLocked {
+            path: String::new(),
+            kr: 5,
+        },
+    }));
+    let r = d.wait_ready_with(WaitReadyTiming {
+        poll: Duration::from_millis(1),
+        window: Duration::from_millis(200),
+        dead_bus: Duration::from_millis(1),
+        ceiling: Duration::from_secs(1),
+    });
+    assert!(matches!(r, Err(Error::DeviceLocked { .. })), "{r:?}");
+}
+
+// Every command that does not pass its error on keeps a changed disc for the next read.
+#[test]
+fn a_disc_change_told_to_any_command_fails_the_next_read() {
+    let commands: [(&str, fn(&mut Drive)); 8] = [
+        ("mode_sense_page", |d| {
+            d.mode_sense_page(0x01);
+        }),
+        ("get_config_feature", |d| {
+            d.get_config_feature(0x1F);
+        }),
+        ("report_key_rpc_state", |d| {
+            d.report_key_rpc_state();
+        }),
+        ("read_buffer", |d| {
+            d.read_buffer(1, 0, 16);
+        }),
+        ("read_speed_kbs", |d| {
+            d.read_speed_kbs();
+        }),
+        ("unlock_tray", Drive::unlock_tray),
+        ("drive_status", |d| {
+            d.drive_status();
+        }),
+        ("wait_ready", |d| d.wait_ready().expect("ready")),
+    ];
+    for (name, command) in commands {
+        eprintln!("{name}");
+        let state = SharedDrive::default();
+        let mut d = session(&state, false);
+        d.scale_time_for_test(100);
+        state.lock().unwrap().attentions = vec![0x28];
+        command(&mut d);
+        assert_the_next_read_tells_the_change(&mut d, &state);
+    }
+    // GET EVENT STATUS is answered with the reset, TEST UNIT READY with the new disc.
+    let state = SharedDrive::default();
+    let mut d = session(&state, false);
+    state.lock().unwrap().attentions = vec![0x28, 0x29];
+    d.drive_status();
+    assert_the_next_read_tells_the_change(&mut d, &state);
+}
+
+// A scan takes the bus stage off and reads the disc that is there; what was told before comes
+// back with the stage.
+#[test]
+fn a_scan_reads_past_a_change_told_before_it() {
+    let state = SharedDrive::default();
+    let mut d = session(&state, false);
+    state.lock().unwrap().attentions = vec![0x28];
+    d.set_speed(Drive::SPEED_MAX_KBPS);
+    let wired = d.take_bus_stage();
+    assert_eq!(read_a_sector(&mut d).ok(), Some(2048));
+    d.restore_bus_stage(wired);
+    assert_the_next_read_tells_the_change(&mut d, &state);
 }
