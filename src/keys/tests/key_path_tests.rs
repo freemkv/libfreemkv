@@ -1049,8 +1049,8 @@ fn one_bad_sector_does_not_refuse_a_clear_disc() {
     }
 }
 
-/// A damaged seed (KS-4) on a clear disc is damage, not ciphertext: the disc resolves. An
-/// image copy blanks the unit; a title rip with no key stops at it, E7022.
+/// A damaged seed (KS-4) on a clear disc is damage, not ciphertext: the disc resolves, and a
+/// title rip and an image copy both blank the unit, with or without a key.
 #[test]
 fn a_damaged_seed_does_not_refuse_a_clear_disc() {
     for declared in [1, 2] {
@@ -1069,16 +1069,8 @@ fn a_damaged_seed_does_not_refuse_a_clear_disc() {
 
             let set = resolve(&fx, titles(&[0]), &specs).expect("clear disc");
             let mut r = set.title_reader(&fx.disc, 0, fx.source()).unwrap();
-            if keys.is_empty() {
-                assert_eq!(
-                    read(&mut r, &fx, 0, 0, 3).unwrap(),
-                    fx.plain(fx.unit(0, 0), 3)
-                );
-                assert_eq!(code(read(&mut r, &fx, 0, 3, 1)), E7022);
-            } else {
-                assert_eq!(read(&mut r, &fx, 0, 0, 10).unwrap(), want);
-                assert_eq!(r.blanked_units(), 1);
-            }
+            assert_eq!(read(&mut r, &fx, 0, 0, 10).unwrap(), want);
+            assert_eq!(r.blanked_units(), 1);
         }
     }
 }

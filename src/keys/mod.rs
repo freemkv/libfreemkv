@@ -692,12 +692,7 @@ impl KeyRing {
             return Ok(self);
         }
         halt.check()?;
-        // A set built with no disc knows no capacity: the source's own then.
-        let capacity = match self.0.capacity {
-            0 => reader.capacity_sectors(),
-            n => n,
-        };
-        let files = Self::content_file_list(reader, capacity, false)?;
+        let files = Self::content_file_list(reader, self.0.capacity, false)?;
         halt.check()?;
         if files.is_empty() {
             return Ok(self);
@@ -724,6 +719,11 @@ impl KeyRing {
         capacity: u32,
         whole: bool,
     ) -> Result<Vec<Vec<(u32, u32)>>> {
+        // A set or disc that knows no capacity: the source's own then.
+        let capacity = match capacity {
+            0 => reader.capacity_sectors(),
+            n => n,
+        };
         let files = crate::udf::read_filesystem_sized(reader, capacity)
             .and_then(|fs| crate::whole_disc::content_files_in(&fs, reader));
         match files {

@@ -301,13 +301,13 @@ pub(crate) fn probe_index_phase(
         let mut seg_tried = false;
         for p in 0..batch_units {
             for (phase_off, counter) in [(0usize, &mut even), (1usize, &mut odd)] {
-                if let Some(mut c) = read(seg, p * 2 + phase_off) {
-                    if holds_ciphertext(&c, format) {
-                        seg_tried = true;
-                        decrypt_unit(&mut c, key);
-                        if is_clean(&c, format) {
-                            *counter += 1;
-                        }
+                if let Some(mut c) = read(seg, p * 2 + phase_off)
+                    && holds_ciphertext(&c, format)
+                {
+                    seg_tried = true;
+                    decrypt_unit(&mut c, key);
+                    if is_clean(&c, format) {
+                        *counter += 1;
                     }
                 }
             }
