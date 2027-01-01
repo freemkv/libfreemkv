@@ -93,6 +93,16 @@
 - The last `BytesWritten` event equals the final byte count.
 - A disc with no name keeps the playlist name as its title, and `mp4://` with no path is reported as a missing path.
 - A long forward jump in video timestamps, and streams of an `mpg://` file that start too late to be found, are logged.
+- **Damaged Blu-ray sections no longer join two halves of different frames.** Cut-off frames are dropped and flagged, and complete frames next to a hole are kept. A clock change in a transport stream no longer drops good video.
+- **3D Blu-ray to M2TS keeps the right-eye view**, and a gap no longer drops it for the rest of the title. 3D M2TS files are read as 3D.
+- **DVD: an unreadable navigation pack no longer picks the wrong version of an interleaved scene**, or shifts later audio and video.
+- M2TS output marks the start of every H.264 and HEVC picture, writes VC-1 on its registered stream id, and reports a video track that never reached a keyframe.
+- M2TS input: secondary audio and MPEG-1 video are recognised.
+- MPG input finds video whose first header comes late, is not misled by false audio sync, calls interlaced 1088-line video 1080i, and counts an error when the file's video codec is not supported.
+- MPG output no longer writes a zero-length padding packet or fails on an audio frame that nearly fills its buffer.
+- Streams of empty or tiny frames can no longer use unbounded memory.
+- Malformed program-stream packets, and stream tables with bad checksums, are logged.
+- MKV: players that use the file's index find the per-track bitrate tags.
 
 ## [1.8.15] — 2026-12-30
 
