@@ -146,8 +146,8 @@ pub(crate) fn segments_clear(
 /// Sends one anchor batch to the sources: `Ok(None)` for an empty answer.
 pub(crate) type AskFn<'a> = dyn FnMut(&[Vec<u8>]) -> Result<Option<Vec<[u8; 16]>>> + 'a;
 
-// One request with `batch`. KS-26 (evidence): a non-empty reply to an index-1 batch is the
-// whole set. A failure of the request itself (a Stop) ends the anchor.
+// One request with `batch`; `None` for no answer or an empty one. A failure of the request
+// itself (a Stop) ends the anchor.
 fn whole_set(ask: &mut AskFn, batch: &[Vec<u8>]) -> Result<Option<Vec<[u8; 16]>>> {
     Ok(ask(batch)?.filter(|keys| !keys.is_empty()))
 }
@@ -194,6 +194,7 @@ pub(crate) fn anchor(
                 continue;
             }
             asked[phase] += 1;
+            // KS-26 (evidence): a non-empty reply to an index-1 batch is the whole set.
             if let Some(keys) = whole_set(ask, &batch)? {
                 return Ok(Anchor::Keys(keys));
             }

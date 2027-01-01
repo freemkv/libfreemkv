@@ -385,8 +385,10 @@ pub trait KeySource {
     /// Whether this source's answer depends on the content samples it is sent. `true` (the
     /// default): `KeyRing::acquire` asks it with the main title's samples when the disc declares
     /// one CPS unit, else with those of a piece no held key opens, piece by piece until it has
-    /// answered twice with no key. `false` (a keydb keyed by disc hash): asked once per acquire
-    /// (KU §2.3 step 8).
+    /// answered twice with no key. It is never asked for base keys with fewer than
+    /// [`MIN_SAMPLE_UNITS`] units, so give a keydb as a source of its own, not combined with one
+    /// that needs samples. `false` (a keydb keyed by disc hash): asked once per acquire (KU §2.3
+    /// step 8).
     fn answer_depends_on_samples(&self) -> bool {
         true
     }
