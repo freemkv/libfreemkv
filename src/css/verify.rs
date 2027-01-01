@@ -13,6 +13,7 @@
 //! A wrong key passes one check with at most ~1e-4 (video start code); a pass needs
 //! [`MIN_PASSES`] passing checks and none failing, so false accept is below ~1e-16.
 
+use super::keyless::ENCRYPTED_START;
 use super::{keyless, lfsr, scrambled_at, with_flags_at_0x14};
 
 /// Passing checks a key needs (with no failing one) to verify.
@@ -69,7 +70,6 @@ pub(crate) fn verify_key<'a>(
 // The structure checks on one descrambled pack whose first PES flags byte is at `at`:
 // `Some((passed, true))`, `Some((_, false))` on any failed check, `None` when none applies.
 fn check_pack(s: &[u8; 2048], at: usize) -> Option<(usize, bool)> {
-    const CLEAR: usize = 0x80;
     let stream_id = s[at - 3];
     let pes_end = at + usize::from(u16::from_be_bytes([s[at - 2], s[at - 1]]));
     let payload = at + 3 + usize::from(s[at + 2]);
@@ -83,7 +83,7 @@ fn check_pack(s: &[u8; 2048], at: usize) -> Option<(usize, bool)> {
         ok
     };
     // The packet after this PES (usually padding) must start where the length says.
-    if (CLEAR..=s.len() - 6).contains(&pes_end) {
+    if (ENCRYPTED_START..=s.len() - 6).contains(&pes_end) {
         let next = &s[pes_end..];
         let len = usize::from(u16::from_be_bytes([next[4], next[5]]));
         let ok = next[..3] == [0, 0, 1] && next[3] >= 0xBC && pes_end + 6 + len <= s.len();
@@ -92,7 +92,7 @@ fn check_pack(s: &[u8; 2048], at: usize) -> Option<(usize, bool)> {
         }
     }
     match stream_id {
-        0xBD if payload + 4 <= CLEAR => {
+        0xBD if payload + 4 <= ENCRYPTED_START => {
             let sync: &[u8] = match s[payload] {
                 0x80..=0x87 => &[0x0B, 0x77],
                 0x88..=0x8F => &[0x7F, 0xFE, 0x80, 0x01],
@@ -104,7 +104,7 @@ fn check_pack(s: &[u8; 2048], at: usize) -> Option<(usize, bool)> {
             if !sync.is_empty()
                 && frames != 0
                 && pointer != 0
-                && au >= CLEAR
+                && au >= ENCRYPTED_START
                 && au + sync.len() <= pes_end
                 && !tally(s[au..au + sync.len()] == *sync)
             {
@@ -114,7 +114,7 @@ fn check_pack(s: &[u8; 2048], at: usize) -> Option<(usize, bool)> {
         0xE0..=0xEF => {
             let valid = |code: u8| !matches!(code, 0xB0 | 0xB1 | 0xB6 | 0xB9..=0xFF);
             if s[at] & 0x04 != 0
-                && payload >= CLEAR
+                && payload >= ENCRYPTED_START
                 && payload + 4 <= pes_end
                 && !tally(s[payload..payload + 3] == [0, 0, 1] && valid(s[payload + 3]))
             {
@@ -122,14 +122,14 @@ fn check_pack(s: &[u8; 2048], at: usize) -> Option<(usize, bool)> {
             }
             // Start codes whose value byte is decrypted can fail a key; only one wholly past
             // the clear bytes counts towards it (a clear prefix holds under any key).
-            let from = payload.max(CLEAR - 3);
+            let from = payload.max(ENCRYPTED_START - 3);
             let mut found = false;
             for i in from..pes_end.saturating_sub(3) {
                 if s[i..i + 3] == [0, 0, 1] {
                     if !valid(s[i + 3]) {
                         return Some((0, false));
                     }
-                    found |= i >= CLEAR;
+                    found |= i >= ENCRYPTED_START;
                 }
             }
             if found {

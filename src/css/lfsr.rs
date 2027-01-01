@@ -54,7 +54,7 @@ pub fn descramble_sector(title_key: &[u8; 5], sector: &mut [u8]) {
         o1 = TAB5[o1 as usize] as u32;
 
         // Step LFSR0: its output byte `o0`.
-        let mut o0 = (((((((r0 >> 3) ^ r0) >> 1) ^ r0) >> 8) ^ r0) >> 5) & 0xFF;
+        let mut o0 = super::keyless::lfsr0_output_tap(r0);
         r0 = (r0 << 8) | o0;
         o0 = TAB4[o0 as usize] as u32;
 

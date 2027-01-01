@@ -9,14 +9,15 @@ use super::lfsr::descramble_sector;
 use super::tables::{TAB1, TAB2, TAB3, TAB4, TAB5};
 
 use crate::consts::SECTOR_BYTES;
-const ENCRYPTED_START: usize = 0x80; // byte 128
+pub(super) const ENCRYPTED_START: usize = 0x80; // byte 128
 const SEED_OFFSET: usize = 0x54; // sector seed at bytes 0x54-0x58
 const FLAG_BYTE: usize = 0x14;
 
 /// LFSR0's output tap: the 24-bit register folded down to the byte it feeds
 /// into TAB4. Used both to validate a candidate against the keystream and to
 /// re-derive the byte shifted in during the backward-clocking search.
-fn lfsr0_output_tap(x: u32) -> u32 {
+#[inline]
+pub(super) fn lfsr0_output_tap(x: u32) -> u32 {
     (((((((x >> 3) ^ x) >> 1) ^ x) >> 8) ^ x) >> 5) & 0xff
 }
 
@@ -228,7 +229,9 @@ pub(crate) fn attack_crib(sector: &[u8]) -> Option<[u8; 10]> {
         // Count bytes that repeat with cycle length i, scanning backward from
         // 0x7F. `sec[0x7F - (j % i)] == sec[0x7F - j]`.
         let mut j = i + 1;
-        while j < 0x80 && sector[0x7f - (j % i)] == sector[0x7f - j] {
+        while j < ENCRYPTED_START
+            && sector[ENCRYPTED_START - 1 - (j % i)] == sector[ENCRYPTED_START - 1 - j]
+        {
             if j > best_plen {
                 best_plen = j;
                 best_p = i;
@@ -242,7 +245,7 @@ pub(crate) fn attack_crib(sector: &[u8]) -> Option<[u8; 10]> {
         // Crib starts at `0x80 - cycles*best_p`; bytes at/after 0x80 are
         // predicted by the run repeating with period best_p.
         let cycles = best_plen / best_p;
-        let plain_start = 0x80 - cycles * best_p;
+        let plain_start = ENCRYPTED_START - cycles * best_p;
 
         // Must wrap within the period (not read `&sec[plain_start..+10]`
         // directly), since past 0x80 the raw byte is ciphertext, not plaintext.
