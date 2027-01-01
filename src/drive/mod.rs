@@ -900,7 +900,16 @@ impl Drive {
                         // nothing else spins the unit up, so START UNIT once.
                         Some((crate::scsi::SENSE_KEY_NOT_READY, 0x04, 0x02)) if !start_sent => {
                             start_sent = true;
-                            self.start_unit()?;
+                            match self.start_unit() {
+                                // T5, as for a faulted TUR: silence, then one re-check.
+                                Err(e) if e.is_scsi_transport_failure() => {
+                                    faulted = true;
+                                    tracing::warn!(target: "freemkv::drive", phase = "wait_ready", error = %e, settle_ms = timing.dead_bus.as_millis() as u64, "transport fault on START UNIT: settling with no commands, then one re-check");
+                                    self.pause(timing.dead_bus)?;
+                                    continue;
+                                }
+                                r => r?,
+                            }
                         }
                         _ => {}
                     }
@@ -1811,14 +1820,14 @@ impl Drive {
         Ok(())
     }
 
-    // START STOP UNIT with START=1, LoEj=0 (never ejects). Only Halted propagates;
-    // a rejected START just leaves wait_ready polling.
+    // START STOP UNIT with START=1, LoEj=0 (never ejects). Halted and a transport failure
+    // propagate; a rejected START just leaves wait_ready polling.
     fn start_unit(&mut self) -> Result<()> {
         // SS-6 MMC-6 Table 633: LoEj 0, Start 1 = "Start the disc and make ready for access".
         let start = [SCSI_START_STOP_UNIT, 0, 0, 0, 0x01, 0];
         let mut buf = [0u8; 0];
         match self.exec(&start, crate::scsi::DataDirection::None, &mut buf, 30_000) {
-            Err(Error::Halted) => Err(Error::Halted),
+            Err(e) if matches!(e, Error::Halted) || e.is_scsi_transport_failure() => Err(e),
             Err(e) => {
                 tracing::warn!(target: "freemkv::drive", phase = "wait_ready", error_code = e.code(), "START UNIT rejected");
                 Ok(())
