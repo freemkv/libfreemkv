@@ -306,8 +306,8 @@ impl TrueHdParser {
                 // Zero-length AU (malformed/padding). Draining 4 bytes per header
                 // is O(run_len^2) (PesBuf::drain shifts the tail each call), so
                 // scan the whole zero-header run first and drain it in one call.
-                let headers = self.acc.as_slice().chunks_exact(4);
-                let skip = 4 * headers.take_while(|h| au_words(h) == 0).count();
+                let headers = self.acc.as_slice().as_chunks::<4>().0.iter();
+                let skip = 4 * headers.take_while(|h| au_words(*h) == 0).count();
                 // Framing is not proven here, so the run may end inside a major sync: stop at it.
                 if (self.resync_pending || self.num_substreams.is_none())
                     && !self.tally.is_poisoned()
