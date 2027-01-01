@@ -997,3 +997,29 @@ fn parity_network_fmkv_wire() {
     g.kv("round-trip identical", got == sent);
     g.check();
 }
+
+// One sender per receiver: while the first is being read, the next is refused, not queued.
+#[test]
+fn a_second_sender_is_refused_while_the_first_is_read() {
+    use std::time::{Duration, Instant};
+    for halt in [None, Some(Halt::new())] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let receiver = std::thread::spawn(move || {
+            let _ = NetworkStream::accept_from_with_halt(listener, halt);
+        });
+        let first = TcpStream::connect(addr).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut refused = false;
+        while !refused && Instant::now() < deadline {
+            refused = matches!(
+                TcpStream::connect_timeout(&addr, Duration::from_secs(3)),
+                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(first);
+        receiver.join().unwrap();
+        assert!(refused, "the second sender was queued");
+    }
+}

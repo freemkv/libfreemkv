@@ -72,3 +72,18 @@ fn a_stop_of_the_run_wins_over_the_probes_own_token() {
     let opened = open_source("mkv:///x.mkv", probe, &Ctx::new(halt));
     assert!(matches!(opened, Err(Error::Halted)));
 }
+
+// `sub/..` names the folder itself, so it opens (or fails) exactly as the folder does.
+#[test]
+fn a_folder_named_by_dot_dot_opens_as_its_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(tmp.path().join("sub")).unwrap();
+    let code = |url: String| {
+        open_source(&url, ScanOptions::default(), &Ctx::default())
+            .err()
+            .map(|e| e.code())
+    };
+    let dotted = code(format!("dir://{}/sub/..", tmp.path().display()));
+    assert_eq!(dotted, code(format!("dir://{}", tmp.path().display())));
+    assert_ne!(dotted, Some(crate::error::E_STREAM_URL_INVALID));
+}

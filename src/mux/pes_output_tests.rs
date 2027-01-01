@@ -154,3 +154,13 @@ fn a_track_the_container_cannot_carry_is_logged() {
         .collect();
     assert_eq!(left, ["1", "2"], "{ev:?}");
 }
+
+// A folder sink takes any name of a folder, one without a final component included.
+#[test]
+fn a_folder_sink_named_by_dot_dot_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    let target = dir.path().join("sub/..");
+    let r = PesOutput::Demux(&target).open(&DiscTitle::empty(), None, None);
+    assert!(r.is_ok());
+}

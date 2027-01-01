@@ -1790,3 +1790,51 @@ fn a_lost_first_nav_keeps_contiguous_units() {
     packets.push(video(7 * SECTOR, 1_900));
     assert_eq!(kept(&mut nav, packets), vec![100, 1_000, 1_900]);
 }
+
+// A PES short of its length at the end of the title is lost content and is said so; a
+// probe stops anywhere, so there it is not.
+#[test]
+fn a_packet_cut_short_at_the_end_is_reported() {
+    let head = [
+        0x00, 0x00, 0x01, 0xE0, 0x00, 0x0A, 0x80, 0x00, 0x00, 0xAA, 0xBB,
+    ];
+    let mut d = PsDemuxer::new();
+    assert!(d.feed_at(0, &head).is_empty());
+    let (out, events) = crate::testlog::capture(|| d.flush());
+    assert!(out.is_empty());
+    let cut: Vec<_> = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.message().contains("cut short"))
+        .collect();
+    assert_eq!(cut.len(), 1, "{events:?}");
+    assert_eq!(cut[0].field("bytes"), Some("11"));
+    assert!(events.iter().any(|e| e.field("packets") == Some("1")));
+
+    let mut probe = PsDemuxer::new();
+    assert!(probe.feed(&head).is_empty());
+    let (_, events) = crate::testlog::capture(|| probe.flush());
+    assert!(events.is_empty(), "{events:?}");
+}
+
+// The pack lost where the title leaves a cell out does not keep that cell's time.
+#[test]
+fn a_lost_nav_pack_does_not_keep_a_cut_cells_time() {
+    let mut nav = VobuNav::new(&[
+        crate::disc::Extent {
+            start_lba: 0,
+            sector_count: 6,
+        },
+        crate::disc::Extent {
+            start_lba: 20,
+            sector_count: 3,
+        },
+    ]);
+    let mut packets = Vec::new();
+    packets.extend(nav_pack_ilvu(0, (1, 1), (0, 900), 2, (0, 0, 0)));
+    packets.push(video(SECTOR, 100));
+    packets.extend(nav_pack_ilvu(6, (1, 3), (5_000, 5_900), 2, (0, 0, 0)));
+    packets.push(video(7 * SECTOR, 5_050));
+    assert_eq!(kept(&mut nav, packets), vec![100, 950]);
+    assert_eq!(nav.joins, 1);
+    assert!(nav.take_join());
+}

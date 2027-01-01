@@ -852,3 +852,31 @@ fn an_empty_mp4_input_path_is_refused() {
         Some(crate::error::E_STREAM_URL_MISSING_PATH)
     );
 }
+
+// A header our own writer made opens, however far past the first MiB it runs.
+#[test]
+fn an_m2ts_header_over_one_mib_opens() {
+    use crate::mux::meta::{M2tsMeta, write_header};
+    // Spawns the prefetch producer, a Drive holder.
+    let _serial = crate::sector::prefetched::holder_test_lock();
+    let mut title = aac_audio_title(0x1100);
+    title.chapters = (0..4096u32)
+        .map(|i| crate::disc::Chapter {
+            time_secs: f64::from(i),
+            name: "c".repeat(300),
+        })
+        .collect();
+    let mut file = Vec::new();
+    write_header(&mut file, &M2tsMeta::from_title(&title)).unwrap();
+    assert!(file.len() > 1024 * 1024, "the header outgrows the scan");
+    for _ in 0..32 {
+        file.extend_from_slice(&bdts_data_packet(0x1100, true, &audio_pes(&[0xAA; 16])));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.m2ts");
+    std::fs::write(&path, &file).unwrap();
+    let url = format!("m2ts://{}", path.display());
+    let stream = input(&url, &Default::default(), &crate::ctx::Ctx::default())
+        .unwrap_or_else(|e| panic!("the file opens: {e}"));
+    assert_eq!(stream.info().chapters.len(), 4096);
+}
