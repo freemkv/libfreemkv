@@ -2081,8 +2081,10 @@ fn a_sub_44100_sampling_frequency_is_unknown_not_48k() {
     ] {
         let body = audio_track_body(freq);
         let mut cur = std::io::Cursor::new(body.clone());
-        let parsed = super::parse_track(&mut cur, body.len() as u64)
-            .unwrap_or_else(|e| panic!("track with {freq} Hz must parse: {e}"));
+        let parsed = super::parse_track(&mut cur, body.len() as u64, &mut {
+            super::MAX_CODEC_PRIVATE_TOTAL
+        })
+        .unwrap_or_else(|e| panic!("track with {freq} Hz must parse: {e}"));
         let got = match parsed
             .stream
             .as_ref()

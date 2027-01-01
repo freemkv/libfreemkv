@@ -2061,6 +2061,7 @@ fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Result<MkvHea
     let mut streams: Vec<crate::disc::Stream> = Vec::new();
     let mut codec_privates: Vec<(u16, Vec<u8>)> = Vec::new();
     let mut codec_private_bytes = 0usize;
+    let mut inflate_left = MAX_CODEC_PRIVATE_TOTAL;
     let mut tracks = TrackTable::default();
     let mut declared: Vec<DeclaredTrack> = Vec::new();
     let r = &mut Counted {
@@ -2163,7 +2164,7 @@ fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Result<MkvHea
                     }
                     remaining -= consumed;
                     if cid == ebml::TRACK_ENTRY {
-                        let t = parse_track(r, cs)?;
+                        let t = parse_track(r, cs, &mut inflate_left)?;
                         // TrackNumber is unique (RFC 9559 5.1.4.1.1); the count bounds allocation.
                         if probe_tracks.len() >= MAX_TRACK_ENTRIES
                             || probe_tracks.iter().any(|p| p.number == t.number)
@@ -2971,8 +2972,8 @@ fn iso639_2_from_bcp47(tag: &str) -> String {
     .unwrap_or_else(|| "und".into())
 }
 
-// Decode one TrackEntry body.
-fn parse_track(r: &mut impl Read, size: u64) -> io::Result<ParsedTrack> {
+// Decode one TrackEntry body. `inflate_left` is what the file's tracks may still inflate.
+fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Result<ParsedTrack> {
     let (mut ttype, mut tnum) = (0u64, 0u16);
     /// RFC 9559 §5.1.4.1.13 gives DefaultDuration as nanoseconds per frame with
     /// "range: not 0". A value this large is nonsense for a frame period and
@@ -3089,21 +3090,25 @@ fn parse_track(r: &mut impl Read, size: u64) -> io::Result<ParsedTrack> {
         codec_priv = None;
     }
     // A CodecPrivate that cannot be undone makes the track undecodable, not the file.
-    let codec_priv =
-        match codec_priv.map(|cp| decode_content(&enc.private, cp, MAX_CODEC_PRIVATE as usize)) {
-            Some(Ok((cp, _))) => Some(cp),
-            Some(Err(_)) => {
-                tracing::warn!(
-                    target: "mux",
-                    code = crate::error::E_MKV_SOURCE_INVALID,
-                    track_number = tnum,
-                    "mkv read-back: compressed CodecPrivate could not be inflated; track dropped"
-                );
-                enc.undecodable = true;
-                None
-            }
-            None => None,
-        };
+    let cap = (MAX_CODEC_PRIVATE as usize).min(*inflate_left);
+    let codec_priv = match codec_priv.map(|cp| decode_content(&enc.private, cp, cap)) {
+        Some(Ok((cp, work))) => {
+            *inflate_left = inflate_left.saturating_sub(work);
+            Some(cp)
+        }
+        Some(Err(work)) => {
+            *inflate_left = inflate_left.saturating_sub(work);
+            tracing::warn!(
+                target: "mux",
+                code = crate::error::E_MKV_SOURCE_INVALID,
+                track_number = tnum,
+                "mkv read-back: compressed CodecPrivate could not be inflated; track dropped"
+            );
+            enc.undecodable = true;
+            None
+        }
+        None => None,
+    };
     // The PCM arms bind layout state, so the ladder is chained `if`s; the CodecIDs
     // stay the `ebml::CODEC_*` consts shared with the muxer. Keep each ID in one arm.
     let cid = codec_id.as_str();
