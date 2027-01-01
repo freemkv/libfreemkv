@@ -377,7 +377,7 @@ fn a_second_hidden_vob_gets_a_scan_of_its_own() {
 // Packs of a read that fails are not counted: the read is repeated.
 #[test]
 fn packs_of_a_failed_read_are_counted_once() {
-    use super::tests::{C, sector};
+    use super::tests::{C, found, sector};
     // The last sector of the gap before the first listed VOB, then that VOB's own.
     let at = PART_START + 10_010 - 1;
     let wire = [sector(&C, false).0, sector(&C, false).0].concat();
@@ -386,7 +386,15 @@ fn packs_of_a_failed_read_are_counted_once() {
         title_key: super::tests::A,
     };
     for _ in 0..2 {
-        let r = css.decrypt(at, &mut wire.clone(), &mut other);
+        // The scan meets enough ciphertext to prove it, and no key.
+        let r = css.decrypt_scanning(at, &mut wire.clone(), &mut other, &mut |_| {
+            found(None).map(|mut s| {
+                for _ in 0..4 {
+                    s.marks.add(Verdict::Fail);
+                }
+                s
+            })
+        });
         assert!(matches!(r, Err(Error::WholeDiscKeyMissing)), "{r:?}");
     }
     css.decrypt(at, &mut wire[..2048].to_vec(), &mut other)
