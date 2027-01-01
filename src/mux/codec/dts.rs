@@ -71,6 +71,8 @@ pub struct DtsParser {
     good_dur_ns: Option<i64>,
     /// Access units kept as their lossy core because the extension data was damaged.
     core_only: u64,
+    /// The part of `core_only` cut by a gap or the end.
+    core_only_edge: u64,
     /// Bytes at the front of `acc` already searched and holding no core candidate.
     no_core_below: usize,
     /// What earlier calls searched while waiting for the next core.
@@ -102,6 +104,7 @@ impl DtsParser {
             exss_timing: None,
             good_dur_ns: None,
             core_only: 0,
+            core_only_edge: 0,
             no_core_below: 0,
             boundary: BoundaryScan::default(),
             core_bytes: None,
@@ -756,7 +759,7 @@ impl CodecParser for DtsParser {
     }
 
     fn lost_units(&self) -> u64 {
-        self.tally.lost_units()
+        self.tally.lost_units() + self.core_only - self.core_only_edge
     }
 }
 
@@ -765,6 +768,7 @@ impl DtsParser {
     // a damaged extension size had the parser waiting over later cores.
     fn flush_tail(&mut self) -> Vec<Frame> {
         let mut out = Vec::new();
+        let cut_before = self.core_only;
         while self.acc.as_slice().starts_with(&DTS_CORE_SYNC) {
             // 0 for a header that is not fully buffered; a truncated core is never emitted.
             let core_size = dts_core_frame_size(self.acc.as_slice());
@@ -803,7 +807,14 @@ impl DtsParser {
                 self.stamp_pts(self.front_pts(), 0);
                 self.count_lost(lost, dur_ns, bytes);
             }
+        } else if self.exss_only && !left.is_empty() {
+            // DTS Express: the last extension frame never completed.
+            let bytes = left.len();
+            let pts = self.front_pts();
+            self.tally.record_edge_drop(pts, 0, bytes, "truncated");
         }
+        // Extensions cut here were cut by the gap or the end.
+        self.core_only_edge += self.core_only - cut_before;
         self.clear_acc();
         out
     }
