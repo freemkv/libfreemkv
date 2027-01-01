@@ -92,12 +92,13 @@ fn parse_title_keys_dispatches_by_magic() {
     let ukf = parse_title_keys(&data, AacsVersion::V10).expect("VTKF dispatch");
     assert_eq!(ukf.encrypted_keys.len(), 2);
 
-    // Non-VTKF → parse_unit_key_ro (a 2-byte buffer is not a valid inf, so
-    // this proves it ROUTED to the BD parser rather than parse_vtkf).
-    assert!(
-        parse_title_keys(&[0x00, 0x00], AacsVersion::V10).is_none(),
-        "non-magic input must route to parse_unit_key_ro"
-    );
+    // No VTKF magic → parse_unit_key_ro: one key at the V10 stride, which parse_vtkf rejects.
+    let mut inf = vec![0u8; 96];
+    inf[..4].copy_from_slice(&32u32.to_be_bytes());
+    inf[33] = 1; // Num_of_CPS_Unit
+    inf[80..96].copy_from_slice(&[0xAB; 16]);
+    let ukf = parse_title_keys(&inf, AacsVersion::V10).expect("Unit_Key_RO dispatch");
+    assert_eq!(ukf.encrypted_keys, [(1, [0xAB; 16])]);
 }
 
 /// The whole point of the seam: a parsed VTKF feeds the SHARED VUK→title-key

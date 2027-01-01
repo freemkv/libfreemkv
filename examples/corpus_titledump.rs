@@ -72,11 +72,13 @@ fn dump_one(path: &Path) -> String {
     // pick = titles[0] (post-sort main feature). Also compute the naive
     // "longest video title" as a ground-truth proxy for single-movie discs.
     let pick_pl = disc.titles.first().map(|t| t.playlist_id).unwrap_or(0);
+    // The first of equally long titles, as the selector orders them: `max_by` keeps the last.
     let longest_video_pl = disc
         .titles
         .iter()
         .filter(|t| t.has_probable_video())
-        .max_by(|a, b| a.duration_secs.partial_cmp(&b.duration_secs).unwrap())
+        .rev()
+        .max_by(|a, b| a.duration_secs.total_cmp(&b.duration_secs))
         .map(|t| t.playlist_id);
 
     let mut titles_json = String::from("[");

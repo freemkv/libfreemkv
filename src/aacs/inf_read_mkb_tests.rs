@@ -183,17 +183,20 @@ fn read_mkb_from_drive_rejects_a_pack_declaring_more_than_the_buffer_holds() {
         ) -> crate::error::Result<ScsiResult> {
             let pack = u32::from_be_bytes([cdb[2], cdb[3], cdb[4], cdb[5]]);
             data[3] = 2; // two packs declared
+            let sent;
             if pack == 0 {
+                sent = 4 + self.honest.len();
                 let dl = self.honest.len() + 2;
                 data[0..2].copy_from_slice(&(dl as u16).to_be_bytes());
                 data[4..4 + self.honest.len()].copy_from_slice(&self.honest);
             } else {
+                sent = 60_002;
                 // A length far beyond the 32772-byte response buffer.
                 data[0..2].copy_from_slice(&60_000u16.to_be_bytes());
             }
             Ok(ScsiResult {
                 status: 0,
-                bytes_transferred: 4,
+                bytes_transferred: sent,
                 sense: [0u8; 32],
             })
         }
@@ -223,7 +226,7 @@ fn read_mkb_from_drive_rejects_a_first_pack_declaring_more_than_the_buffer() {
             data[3] = 1;
             Ok(ScsiResult {
                 status: 0,
-                bytes_transferred: 4,
+                bytes_transferred: 60_002,
                 sense: [0u8; 32],
             })
         }

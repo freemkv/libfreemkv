@@ -5,16 +5,13 @@ use std::path::Path;
 use std::time::Instant;
 
 fn main() {
-    let device = std::env::args()
-        .skip(1)
-        .find(|a| !a.starts_with('-'))
-        .unwrap_or_else(|| match libfreemkv::find_drive() {
-            Some(d) => d.device_path().to_string(),
-            None => {
-                eprintln!("No drives found");
-                std::process::exit(1);
-            }
-        });
+    let named = std::env::args().skip(1).find(|a| !a.starts_with('-'));
+    let Some(device) =
+        named.or_else(|| libfreemkv::find_drive().map(|d| d.device_path().to_string()))
+    else {
+        eprintln!("No drives found: nothing to measure");
+        return;
+    };
 
     let mut drive = Drive::open(Path::new(&device)).unwrap_or_else(|e| {
         eprintln!("Cannot open {}: {}", device, e);

@@ -1061,3 +1061,28 @@ fn an_odd_uv_slot_sweeps_every_descent_level_without_arithmetic_overflow() {
         "a key one bit off must not be handed a position"
     );
 }
+
+/// The device-key rung: Km opens the VUK, the Processing Key is only reported.
+#[test]
+fn resolve_candidate_walks_a_device_key_down_to_the_unit_keys() {
+    let p = plant_mkb();
+    let dk = recover_dk_position(&p.mkb, &p.dkey).expect("the planted key applies");
+    let mut inf = vec![0u8; 96];
+    inf[..4].copy_from_slice(&32u32.to_be_bytes());
+    inf[33] = 1; // Num_of_CPS_Unit
+    inf[80..96].copy_from_slice(&[0xAB; 16]);
+    let vid = [0x5A; 16];
+    let r = resolve_candidate(
+        &KeyCandidate::Dk(dk),
+        &p.mkb,
+        &inf,
+        Some(Vid(vid)),
+        AacsVersion::V10,
+    )
+    .expect("derives");
+    let vuk = derive_vuk(&p.mk, &vid);
+    assert!(r.mk == Some(MediaKey(p.mk)));
+    assert!(r.pk == Some(ProcessingKey(aesg3(&p.dkey, 1))));
+    assert!(r.vuk == Some(Vuk(vuk)));
+    assert_eq!(r.unit_keys, [(1, decrypt_unit_key(&vuk, &[0xAB; 16]))]);
+}

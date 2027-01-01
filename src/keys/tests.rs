@@ -1240,6 +1240,9 @@ fn key_set_bound_to_disc_and_debug_redacts_keys_and_vid() {
     other.disc.aacs.as_mut().unwrap().volume_id = [1; 16];
     assert!(!set.is_for(&other.disc.media_id()));
     let mut other = two_units();
+    other.disc.format = DiscFormat::Uhd;
+    assert!(!set.is_for(&other.disc.media_id()));
+    let mut other = two_units();
     other.disc.capacity_sectors += 3;
     assert!(!set.is_for(&other.disc.media_id()));
     caller_bug(|| set.title_reader(&other.disc, 0, fx.source()));
@@ -1277,6 +1280,7 @@ fn stop_during_resolve_builds_no_set() {
         &halt,
     );
     assert!(matches!(r, Err(Error::Halted)));
+    assert_eq!(calls.len(), 0, "no source is asked after a Stop");
 
     let halt = Halt::new();
     let mut online = Spec::online(&[K1, K2], &calls);
@@ -3078,6 +3082,11 @@ fn a_dead_sources_failure_outlives_it_at_the_fmts_anchor() {
         &[Spec::keydb(&[K1], &calls), a, b],
     );
     assert_eq!(code(r), E7028);
+    assert_eq!(
+        calls.of("a").len(),
+        1,
+        "a dead source is not asked at the anchor"
+    );
 }
 
 /// Item 5: a source that itself returns `Halted` (ST-K1b wires the rip's Stop into the
@@ -3241,10 +3250,13 @@ fn whole_disc_reader_does_not_refuse_a_damaged_probe() {
     fx.reencrypt(1, 0, &WRONG);
     let calls = Calls::default();
     let set = resolve(&fx, KeyScope::WholeDisc, &[Spec::keydb(&[K1], &calls)]).unwrap();
-    let r = set
+    let mut w = set
         .whole_disc_reader(&fx.disc, fx.source(), None)
-        .map(|_| ());
-    assert!(r.is_ok(), "{:?} lazy={:?}", r.err(), set.lazy());
+        .expect("a damaged probe refuses no copy");
+    let mut buf = vec![0xAAu8; ALIGNED_UNIT_LEN];
+    w.read_sectors(fx.unit(1, 0), 3, &mut buf, true).unwrap();
+    assert!(buf.iter().all(|&b| b == 0), "the damaged unit is blanked");
+    assert_eq!(w.blanked_units(), 1);
 }
 
 /// With cb76dcc's damage rule (KU §2.4): a unit no held key opens while a held key opens a
