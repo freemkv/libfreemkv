@@ -492,10 +492,8 @@ impl CodecParser for HevcParser {
         let mut inband_vps = Vec::new();
         let mut inband_sps = Vec::new();
         let mut inband_pps = Vec::new();
-        // Pre-sized to input length plus PARAM_REASSERT_HEADROOM: UHD frames are
-        // 150-300 KB and an unsized Vec otherwise reallocs 5-7x per frame; the
-        // headroom also lets the keyframe param-set re-assert splice in without reallocating.
-        // A tiny picture reserves no more than its own size.
+        // Pre-sized so a 150-300 KB UHD frame and the keyframe parameter-set re-assert fit without
+        // a realloc. A tiny picture reserves no more than its own size.
         let headroom = PARAM_REASSERT_HEADROOM.min(data.len());
         let mut frame_data = Vec::with_capacity(data.len() + 64 + headroom);
 

@@ -756,10 +756,9 @@ impl KeyRing {
         Ok(Self(Arc::new(i)))
     }
 
-    // The content files' extents. An unreadable list fails a whole-disc copy (`whole`) with the
-    // read error, as `KeyEvidence` does: an unlisted file would leave as ciphertext. Else none.
-    // With them, for `whole`, the sector of a cut content folder, or with `skip_unread` that of a
-    // file that cannot be located, left out of the list.
+    // The content files' extents. An unreadable list fails a whole-disc copy (`whole`), as
+    // `KeyEvidence` does; else it gives none. With them, for `whole`, the sector of a cut content
+    // folder, or with `skip_unread` that of a file that cannot be located, which is left out.
     fn content_file_list(
         reader: &mut dyn SectorSource,
         halt: Option<&Halt>,

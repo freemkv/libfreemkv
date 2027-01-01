@@ -313,10 +313,8 @@ impl CodecParser for H264Parser {
         // never precede a redefined SPS.
         let mut inband_sps = Vec::new();
         let mut inband_pps = Vec::new();
-        // Pre-sized to input length plus PARAM_REASSERT_HEADROOM so the mux hot
-        // path avoids repeated reallocs and the keyframe param-set re-assert
-        // below can be spliced in front without reallocating (see that site).
-        // A tiny picture reserves no more than its own size.
+        // Pre-sized so the keyframe parameter-set re-assert below splices in front without a
+        // realloc. A tiny picture reserves no more than its own size.
         let headroom = PARAM_REASSERT_HEADROOM.min(pes.data.len());
         let mut frame_data = Vec::with_capacity(pes.data.len() + 64 + headroom);
 
