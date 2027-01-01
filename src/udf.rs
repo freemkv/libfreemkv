@@ -606,6 +606,11 @@ impl UdfFs {
         Ok(merge_ranges(&ranges))
     }
 
+    // Charges `n` continuation blocks to a walk's cap, MAX_TOTAL_DIR_SECTORS.
+    pub(crate) fn charge_aeds(&self, spent: &mut u32, n: usize) -> Result<()> {
+        charge_dir_sectors(spent, n as u32, &self.meta)
+    }
+
     // A directory's FID data is metadata-partition-relative, a file's physical-partition-relative.
     fn data_extents_abs(
         &self,
@@ -995,7 +1000,19 @@ impl UdfFs {
         entry: &DirEntry,
         path: &str,
     ) -> Result<Vec<(u32, u32)>> {
-        let abs = self.extents_abs_at(reader, entry.meta_lba)?;
+        self.entry_extents_noting(reader, entry, path, &mut Vec::new())
+    }
+
+    // [`Self::entry_extents`], also listing the continuation blocks it read in `aeds` (empty on
+    // entry).
+    pub(crate) fn entry_extents_noting(
+        &self,
+        reader: &mut dyn SectorSource,
+        entry: &DirEntry,
+        path: &str,
+        aeds: &mut Vec<u32>,
+    ) -> Result<Vec<(u32, u32)>> {
+        let abs = self.extents_abs_noting(reader, entry.meta_lba, aeds)?;
         // ECMA-167 4/12: space allocated past the information length is the file's tail, not
         // its data. An unrecorded tail is dropped; a size of 0 may be an unread File Entry's.
         let mut at = 0u64;

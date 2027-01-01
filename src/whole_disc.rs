@@ -195,12 +195,22 @@ pub(crate) fn content_files_in(
     let mut files = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut total = 0usize;
+    let mut aed_sectors = 0u32;
     for (path, entry) in found {
         // Entries can share one File Entry: its sectors are one file.
         if !seen.insert(entry.meta_lba) {
             continue;
         }
-        let spans = match fs.entry_extents(reader, entry, &path) {
+        let mut aeds = Vec::new();
+        let read = fs.entry_extents_noting(reader, entry, &path, &mut aeds);
+        if let Err(e) = &read
+            && fatal(e)
+        {
+            return read.map(|_| Vec::new());
+        }
+        // Entries can share one descriptor chain: the walk's reads are capped, not only its list.
+        fs.charge_aeds(&mut aed_sectors, aeds.len())?;
+        let spans = match read {
             Ok(spans) => spans,
             // Data inside the File Entry holds no Aligned Unit, so nothing is encrypted.
             Err(Error::UdfEmbeddedData) => {
