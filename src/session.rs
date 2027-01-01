@@ -20,9 +20,9 @@ use std::sync::Arc;
 ///
 /// libfreemkv builds no key sources itself (the `freemkv_keysources` crate that
 /// implements [`KeySource`] depends on libfreemkv, not the other way round), so
-/// the consumer hands in a way to build its sources. [`KeyRing::acquire`](crate::keys::KeyRing::acquire)
-/// calls it once and keeps nothing; it stays `Send + Sync` without requiring
-/// `KeySource: Send`.
+/// the consumer hands in a way to build its sources.
+/// [`KeyRing::acquire`](crate::keys::KeyRing::acquire) calls it once and keeps
+/// nothing; it stays `Send + Sync` without requiring `KeySource: Send`.
 pub type KeySourceFactory = Arc<dyn Fn() -> Vec<Box<dyn KeySource>> + Send + Sync>;
 
 /// Which optical device a [`DiscSession`] should open.
