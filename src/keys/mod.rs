@@ -543,18 +543,22 @@ impl KeyRing {
             .map(|&(s, n, _)| (s as u64, s as u64 + n as u64))
             .collect();
         spans.sort_unstable();
-        extents.iter().all(|e| {
-            let (mut at, end) = (
-                e.start_lba as u64,
-                e.start_lba as u64 + e.sector_count as u64,
-            );
-            for &(s, t) in &spans {
-                step();
-                if s <= at && at < t {
-                    at = t;
-                }
+        // Touching or overlapping spans become one.
+        spans.dedup_by(|next, held| {
+            let joined = next.0 <= held.1;
+            if joined {
+                held.1 = held.1.max(next.1);
             }
-            at >= end
+            joined
+        });
+        extents.iter().all(|e| {
+            let at = u64::from(e.start_lba);
+            let end = at + u64::from(e.sector_count);
+            let i = spans.partition_point(|s| {
+                step();
+                s.0 <= at
+            });
+            at == end || i.checked_sub(1).is_some_and(|i| end <= spans[i].1)
         })
     }
 
