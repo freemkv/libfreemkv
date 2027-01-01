@@ -300,6 +300,7 @@ impl<W: Write + Seek> Mp4Sink<W> {
                     // is known: a stated aspect, or the bucket's own shape (the same ratio, or
                     // squeezed in width only).
                     let coded = crate::mux::decode_ts::coded_picture_size(v.codec, &cp)
+                        .map(|(w, h)| (w, crate::mux::decode_ts::picture_lines(w, h)))
                         .filter(|&(w, h)| (1..=0xFFFF).contains(&w) && (1..=0xFFFF).contains(&h));
                     let ((w, h), aspect) = match (coded, v.display_aspect) {
                         (Some(size), Some(a)) => (size, Some(a)),
