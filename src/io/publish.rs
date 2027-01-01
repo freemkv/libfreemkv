@@ -234,7 +234,7 @@ fn claim_then_rename(source: &Path, target: &Path, steps: &impl Steps) -> io::Re
         }
         Ok(_) => return Err(busy(Fault::ClaimChanged)),
         // Gone, or swapped for a symlink (O_NOFOLLOW refuses it): the claim changed.
-        Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ELOOP) => {
+        Err(e) if e.kind() == io::ErrorKind::NotFound || crate::io::is_symlink_refusal(&e) => {
             return Err(busy(Fault::ClaimChanged));
         }
         Err(e) => {

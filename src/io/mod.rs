@@ -36,3 +36,11 @@ pub use writeback_file::WritebackFile;
 pub use pipeline::{
     DEFAULT_PIPELINE_DEPTH, Flow, Pipeline, Sink, WRITE_PIPELINE_DEPTH, WRITE_THROUGH_DEPTH,
 };
+
+/// Whether an open with O_NOFOLLOW failed because the path is a symlink: ELOOP, and EMLINK on
+/// FreeBSD.
+#[cfg(unix)]
+pub(crate) fn is_symlink_refusal(e: &std::io::Error) -> bool {
+    let errno = e.raw_os_error();
+    errno == Some(libc::ELOOP) || (cfg!(target_os = "freebsd") && errno == Some(libc::EMLINK))
+}

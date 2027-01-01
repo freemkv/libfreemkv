@@ -23,15 +23,30 @@ const ACCEPT_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 // A slow sender (bad-sector retries) may be silent for minutes, so there is no
 // data-idle limit; a vanished peer is detected by TCP keepalive instead.
 const KEEPALIVE_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "freebsd"
+))]
 const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "freebsd"
+))]
 const KEEPALIVE_RETRIES: u32 = 6;
 
 // Enable keepalive probes so a crashed or unplugged sender fails the read.
 fn enable_keepalive(stream: &TcpStream) -> io::Result<()> {
     let ka = socket2::TcpKeepalive::new().with_time(KEEPALIVE_IDLE);
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "freebsd"
+    ))]
     let ka = ka
         .with_interval(KEEPALIVE_INTERVAL)
         .with_retries(KEEPALIVE_RETRIES);

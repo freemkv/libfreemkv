@@ -66,7 +66,31 @@ fn main() {
         println!("cargo:rustc-link-search=native={out_dir}");
         println!("cargo:rustc-link-lib=static=macos_scsi");
         println!("cargo:rerun-if-changed=src/scsi/macos_shim.c");
+    } else if target == "freebsd" {
+        build_freebsd_shim();
     }
+}
+
+/// Compile the libcam shim with the base system's compiler, against its CAM headers.
+fn build_freebsd_shim() {
+    let out_dir = std::env::var("OUT_DIR").unwrap();
+    let obj = format!("{out_dir}/freebsd_shim.o");
+    let lib = format!("{out_dir}/libfreebsd_scsi.a");
+    let run = |program: &str, args: &[&str]| {
+        let status = std::process::Command::new(program).args(args).status();
+        let ok = status.is_ok_and(|s| s.success());
+        assert!(ok, "{program} failed on src/scsi/freebsd_shim.c");
+    };
+    let source = "src/scsi/freebsd_shim.c";
+    run(
+        "cc",
+        &["-c", source, "-o", &obj, "-fPIC", "-Wall", "-Wextra", "-O2"],
+    );
+    run("ar", &["rcs", &lib, &obj]);
+    println!("cargo:rustc-link-search=native={out_dir}");
+    println!("cargo:rustc-link-lib=static=freebsd_scsi");
+    println!("cargo:rustc-link-lib=cam");
+    println!("cargo:rerun-if-changed={source}");
 }
 
 /// Bake the git short hash into the build as `GIT_SUFFIX` so any muxed MKV or

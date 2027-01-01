@@ -943,7 +943,7 @@ fn mountstats_parser() {
 
 // Real syscalls through the production WritebackFile: written bytes become durable,
 // the progress moves, and sync_all succeeds (LP13h and its macOS/Windows equivalents).
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[cfg(any(unix, windows))]
 fn real_flush_progress() {
     let dir = tempfile::tempdir().unwrap();
     let mut w = WritebackFile::create(&dir.path().join("real.bin")).unwrap();
@@ -967,6 +967,15 @@ fn real_flush_progress() {
 #[test]
 fn linux_real_flush_progress() {
     real_flush_progress();
+}
+
+/// LP13h, FreeBSD equivalent (runs in the FreeBSD VM job).
+#[cfg(target_os = "freebsd")]
+#[test]
+fn freebsd_real_flush_progress() {
+    real_flush_progress();
+    let file = tempfile::tempfile().unwrap();
+    assert_eq!(on_local_mount(&file), Some(true));
 }
 
 /// LP13h, macOS equivalent (runs on qa `release-tests`).

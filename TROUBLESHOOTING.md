@@ -230,6 +230,25 @@ Options:
   sudo udevadm control --reload-rules && sudo udevadm trigger
   ```
 
+On FreeBSD, only root may open the pass-through nodes (`/dev/pass*`), so a normal user gets E1001 for the drive. Being in the `operator` group is not enough: the nodes give the group no access. Allow it with a devfs rule:
+
+1. Add to `/etc/devfs.rules`:
+
+   ```
+   [localrules=10]
+   add path 'pass*' mode 0660 group operator
+   ```
+
+2. Turn the rule on and join the group, then log out and back in:
+
+   ```bash
+   sudo sysrc devfs_system_ruleset=localrules
+   sudo service devfs restart
+   sudo pw groupmod operator -m $USER
+   ```
+
+This covers every `pass` node, hard disks too, so give it only to users you trust with the whole machine. `/dev/cd*` and `/dev/xpt0` need no rule: freemkv does not open them. FreeBSD support is new and not yet tried on a real drive.
+
 ### Spin-Up Delay
 
 Optical drives take 30-60 seconds to spin up and become ready after hot-plug or disc insertion. During this window, SCSI commands may return NOT READY or timeout.

@@ -4,31 +4,56 @@
 //!   - `linux.rs` — SG_IO ioctl
 //!   - `macos.rs` — IOKit SCSITaskDeviceInterface (exclusive access)
 //!   - `windows.rs` — SPTI (SCSI Pass-Through Interface)
+//!   - `freebsd.rs` — CAM pass-through (libcam)
 
 #[cfg(all(
     not(feature = "scsi"),
-    any(target_os = "linux", target_os = "macos", target_os = "windows")
+    any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "freebsd"
+    )
 ))]
 compile_error!("libfreemkv needs its `scsi` feature on this platform");
 
+#[cfg(target_os = "freebsd")]
+mod freebsd;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
+// What `freebsd.rs` decides without the system, so its tests run everywhere.
+#[cfg(any(target_os = "freebsd", test))]
+mod cam;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+mod unix;
 
 // The backend of this system: `open`, `names_of`, `list_drives` and `presence_probe`.
+#[cfg(target_os = "freebsd")]
+use self::freebsd as backend;
 #[cfg(target_os = "linux")]
 use self::linux as backend;
 #[cfg(target_os = "macos")]
 use self::macos as backend;
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "freebsd"
+)))]
 use self::no_backend as backend;
 #[cfg(target_os = "windows")]
 use self::windows as backend;
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "freebsd"
+)))]
 mod no_backend {
     use super::{DriveInfo, Error, Path, PresenceProbe, Result, ScsiTransport};
 
@@ -63,7 +88,7 @@ pub(crate) mod fd_handoff;
 
 // Which drive to reopen after a fault, for the backends whose handle a fault closes. Its tests
 // run everywhere.
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd", test))]
 mod reopen;
 
 #[cfg(any(target_os = "macos", test))]
@@ -105,7 +130,7 @@ pub(crate) const SCSI_PREVENT_ALLOW: u8 = 0x1E;
 pub const AACS_KEY_CLASS: u8 = 0x02;
 
 // Timeout for TEST UNIT READY: cheapest SCSI op, no data transfer, 5s is generous. Used by the
-// Linux and Windows presence probes and by `Drive::wait_ready` on every platform; a macOS
+// Linux, FreeBSD and Windows presence probes and by `Drive::wait_ready` on every platform; a macOS
 // build without `rip` has no user.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) const TUR_TIMEOUT_MS: u32 = 5_000;
@@ -432,7 +457,7 @@ pub(crate) fn reports_medium_change(e: &Error) -> bool {
 
 /// What [`ScsiTransport::prepare`] says, once, after a drive that had left the bus was opened
 /// again: 06/29/00. The drive's own report went to the system, which was there first.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 pub(crate) fn came_back() -> Error {
     Error::ScsiError {
         opcode: 0,
@@ -536,13 +561,13 @@ pub(crate) fn open_with(device: &Path, halt: &crate::halt::Halt) -> Result<Box<d
 #[derive(Debug, Clone)]
 pub struct DriveInfo {
     /// Platform device path: `/dev/sgN`, or `/dev/srN` where there is no sg node or it may not be
-    /// opened (Linux), a stable optical-service `ioreg:<id>` selector (macOS), `\\.\CdRomN`
-    /// (Windows).
+    /// opened (Linux), `/dev/passN`, or `/dev/cdN` where that may not be opened (FreeBSD), a stable
+    /// optical-service `ioreg:<id>` selector (macOS), `\\.\CdRomN` (Windows).
     pub path: String,
     /// The name the OS shows users: a drive letter like `E:` (Windows),
-    /// `/dev/srN` (Linux), `diskN` (macOS, only while a disc is in the drive, mounted or not,
-    /// and no process holds the drive exclusively). Equals [`path`](Self::path) when the OS has
-    /// no name for the drive.
+    /// `/dev/srN` (Linux), `/dev/cdN` (FreeBSD), `diskN` (macOS, only while a disc is in the drive,
+    /// mounted or not, and no process holds the drive exclusively). Equals [`path`](Self::path)
+    /// when the OS has no name for the drive.
     pub display_name: String,
     /// SCSI INQUIRY vendor identifier (e.g. `"HL-DT-ST"`).
     pub vendor: String,
@@ -653,6 +678,13 @@ const IDENTIFY_TIMEOUT_MS: u32 = 5_000;
 // (SPC-4 §6.4.2: firmware revision ends at byte 36).
 const INQUIRY_ALLOC: usize = 96;
 const INQUIRY_MIN_LEN: usize = 36;
+
+// Whether the node name `name` is `<prefix><digits>`.
+#[cfg(any(target_os = "linux", target_os = "freebsd", test))]
+pub(crate) fn is_numbered(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
 
 // Drive-supplied text is untrusted: control characters (bar NUL padding) become `?`
 // so they cannot reach a terminal or log through `Display`.
@@ -820,7 +852,7 @@ pub(crate) fn is_optical_peripheral(inquiry: &[u8]) -> bool {
 
 /// PREVENT ALLOW MEDIUM REMOVAL (1Eh): `Some` of CDB byte 4 bits 1:0 (MMC-6:
 /// bit 1 Persistent, bit 0 Prevent; SPC-4 §6.13), `None` for other commands.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "freebsd")), allow(dead_code))]
 pub(crate) fn prevent_allow_request(cdb: &[u8]) -> Option<u8> {
     match cdb {
         [SCSI_PREVENT_ALLOW, _, _, _, b4, ..] => Some(b4 & 0b11),
@@ -857,7 +889,10 @@ impl DiscPresence {
 /// UNIT ATTENTIONs are re-polled (up to 4), a 28h among them noted as a medium
 /// change; non-NOT-READY sense is `Err`, unless a medium change was noted: then the
 /// answer is `Settling`, so the change is not lost.
-#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "windows", target_os = "freebsd")),
+    allow(dead_code)
+)]
 pub(crate) fn tur_disc_presence(mut tur: impl FnMut() -> Result<()>) -> Result<PresenceProbe> {
     let mut retries = 0;
     let mut medium_changed = false;
