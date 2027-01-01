@@ -132,8 +132,18 @@ fn probe_video(es: &[u8], map_type: Option<u8>) -> Option<Probed> {
     let ext = es
         .windows(5)
         .position(|w| w[..4] == [0, 0, 1, 0xB5] && w[4] >> 4 == 1);
+    // 13818-2 puts an extension after every sequence and picture header; 11172-2 has none.
+    // Judged only once a slice is seen: a cut head does not tell.
+    let mpeg1 = seq.is_some_and(|s| {
+        let codes = || {
+            let es = es[s + 4..].windows(4);
+            es.filter(|w| w[..3] == [0, 0, 1]).map(|w| w[3])
+        };
+        codes().any(|c| (0x01..=0xAF).contains(&c)) && codes().all(|c| c != 0xB5)
+    });
     let codec = match map_type {
         Some(0x01) => Codec::Mpeg1,
+        Some(0x02) if mpeg1 => Codec::Mpeg1,
         Some(0x02) => Codec::Mpeg2,
         // J24: other video stream types await the 2013+ text (F8).
         Some(_) => return None,
@@ -388,6 +398,10 @@ pub(crate) fn scan(head: &[u8]) -> Option<Scan> {
         map.as_ref()
             .and_then(|m| m.subs.iter().find(|s| s.sub_id == sub).copied())
     };
+    // A map type other than MPEG audio (MS-22), unless real frames show the type is wrong.
+    let not_mpa = |ty: Option<u8>, es: &[u8]| {
+        ty.is_some_and(|t| !matches!(t, 0x03 | 0x04)) && !matches!(mpa_sync(es), Some((_, true)))
+    };
     let empty = Vec::new();
     let mut streams: Vec<Stream> = Vec::new();
     let mut video_res = Resolution::Unknown;
@@ -460,11 +474,19 @@ pub(crate) fn scan(head: &[u8]) -> Option<Scan> {
                         crate::disc::MP2_EXTENSION_LABEL.into(),
                     ));
                 } else {
+                    if not_mpa(ty, es) {
+                        tracing::warn!(target: "mux", stream_id = id, stream_type = ty, "mpg: audio stream of an unsupported type; left out");
+                        continue;
+                    }
                     let (codec, ch, rate) = probe_mpeg_audio(es);
                     streams.push(audio(u16::from(id), codec, ch, rate, lang, String::new()));
                 }
             }
             (id @ 0xC0..=0xC7, None) => {
+                if not_mpa(ty, es) {
+                    tracing::warn!(target: "mux", stream_id = id, stream_type = ty, "mpg: audio stream of an unsupported type; left out");
+                    continue;
+                }
                 let (codec, ch, rate) = probe_mpeg_audio(es);
                 streams.push(audio(u16::from(id), codec, ch, rate, lang, String::new()));
             }
