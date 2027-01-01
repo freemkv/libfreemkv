@@ -442,6 +442,7 @@ fn met(key: [u8; 5], tried: u32) -> Result<crate::css::Search> {
     Ok(crate::css::Search {
         key: Some(key),
         looked: true,
+        missed: false,
         tried,
         marks: Default::default(),
     })
