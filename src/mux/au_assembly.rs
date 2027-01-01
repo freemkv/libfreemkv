@@ -353,6 +353,13 @@ impl AuAssembler {
                     self.reset_scan();
                     self.discard_gap_before(self.base);
                     self.note_over_cap(drop, "bytes without an access unit start were discarded");
+                } else if force && self.buf[self.head..].iter().any(|&b| b != 0) {
+                    // Zeros alone are stuffing.
+                    tracing::warn!(target: "mux", bytes = len, "the stream ended without an access unit start; its bytes were discarded");
+                    self.head += len;
+                    self.base += len as u64;
+                    self.reset_scan();
+                    self.drop_marks_before(self.base);
                 }
                 break;
             };
