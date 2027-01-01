@@ -217,3 +217,25 @@ fn a_segment_range_is_one_run_of_sectors() {
     assert_eq!(super::segment_range(&clip(500), &seg(650, 640)), None);
     assert_eq!(super::segment_range(&clip(500), &seg(1270, 1280)), None);
 }
+
+#[test]
+fn segments_are_looked_up_in_the_clips_extents() {
+    use crate::aacs::segment::Segment;
+    let extents: Vec<Extent> = (0..2000)
+        .map(|i| Extent {
+            start_lba: i * 10,
+            sector_count: 3,
+        })
+        .collect();
+    let last = Segment {
+        index: 1,
+        start_spn: 1999 * 32,
+        end_spn: 1999 * 32 + 31,
+    };
+    let segments = vec![last; 2000];
+    crate::keys::STEPS.with(|n| n.set(0));
+    let kept = super::filter_addressable_segments(segments, &extents);
+    let steps = crate::keys::STEPS.with(std::cell::Cell::get);
+    assert_eq!(kept.len(), 2000);
+    assert!(steps > 0 && steps <= 2000 * 16, "{steps} comparisons");
+}

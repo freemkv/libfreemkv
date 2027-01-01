@@ -971,3 +971,53 @@ fn a_unit_found_restores_every_probe() {
     let after = src.reads.iter().filter(|r| r.0 >= 11 * 2000).count();
     assert_eq!(after, 8);
 }
+
+// The second clip's sectors carry their place in its unit grid in byte 0; all else is zero.
+struct SecondClipGrid;
+
+impl crate::sector::SectorSource for SecondClipGrid {
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        _: bool,
+    ) -> crate::error::Result<usize> {
+        let len = usize::from(count) * 2048;
+        buf[..len].fill(0);
+        for (sector, chunk) in (lba..).zip(buf[..len].chunks_mut(2048)) {
+            if sector >= 5000 {
+                chunk[0] = 0xC0 | ((sector - 5000) % 3) as u8;
+            }
+        }
+        Ok(len)
+    }
+}
+
+// KS-1: a clip starts a unit grid of its own, also after one that is not whole units.
+#[test]
+fn samples_start_on_each_clips_own_unit_grid() {
+    let mut title = title_at(1000, 1);
+    title.extents = [(1000, 31), (5000, 90)]
+        .map(|(start_lba, sector_count)| crate::disc::Extent {
+            start_lba,
+            sector_count,
+        })
+        .to_vec();
+    title.clips = [(0, 31 * 2048), (31 * 2048, 121 * 2048)]
+        .map(|span| crate::disc::Clip {
+            marks_on_pes_clock: true,
+            feed_span: Some(span),
+            clip_id: "00001".into(),
+            in_time: 0,
+            out_time: 1,
+            duration_secs: 1.0,
+            source_packets: 0,
+        })
+        .to_vec();
+    let got = read_encrypted_units(&mut SecondClipGrid, &title, 8);
+    assert!(!got.is_empty());
+    for unit in &got {
+        assert_eq!(unit[0], 0xC0, "a unit cut off its clip's grid");
+    }
+}

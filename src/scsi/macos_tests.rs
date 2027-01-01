@@ -1179,3 +1179,19 @@ fn a_held_drive_is_found_by_its_registry_name_first() {
     assert_eq!(found().as_deref(), Some("ioreg:50"));
     *hold() = HoldMark::new();
 }
+
+// A reopened drive has a new registry name, and is still the disk the caller named.
+#[test]
+fn a_held_drive_keeps_its_disk_name_after_a_reopen() {
+    let _globals = shim_globals();
+    let now = std::time::Instant::now();
+    super::hold().take(vec!["ioreg:42".into(), "disk0".into()], true, now);
+    super::hold().release(now);
+    super::hold().retake("ioreg:44");
+    let r = disc_presence(Path::new("/dev/disk0"));
+    *super::hold() = HoldMark::new();
+    assert!(
+        matches!(r, Ok(crate::scsi::DiscPresence::Settling)),
+        "{r:?}"
+    );
+}

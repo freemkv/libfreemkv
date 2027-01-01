@@ -3345,6 +3345,23 @@ fn key_pool_is_capped() {
     assert!(format!("{set:?}").contains("keys_len: 256"), "{set:?}");
 }
 
+/// A disc that declares more CPS units than the pool cap takes that many keys.
+#[test]
+fn a_disc_of_many_cps_units_takes_all_their_keys() {
+    let fx = fixture(&[stream(1, 10, Some(K1))], 300, &[&[0]]);
+    let mut keys: Vec<[u8; 16]> = (0..299u32)
+        .map(|i| {
+            let mut k = [0u8; 16];
+            k[..4].copy_from_slice(&(i + 1).to_be_bytes());
+            k
+        })
+        .collect();
+    keys.push(K1);
+    let calls = Calls::default();
+    let set = resolve(&fx, KeyScope::WholeDisc, &[Spec::keydb(&keys, &calls)]).unwrap();
+    assert_eq!(set.status().keyed, 1);
+}
+
 /// A gone source during probing is reported, not counted as a soft fault.
 #[test]
 fn probe_reports_a_terminated_source() {
@@ -4825,6 +4842,18 @@ fn a_hidden_segment_table_blanks_what_the_unit_key_does_not_open() {
         "units under another key come out blank, the rest plain"
     );
     assert_eq!(w.blanked_units(), 4);
+}
+
+#[test]
+fn keyed_files_of_a_hidden_segment_table_are_not_lazy() {
+    let fx = cut_aacs_folder();
+    let calls = Calls::default();
+    let specs = [Spec::keydb(&[K1, K2], &calls)];
+    let set = resolve(&fx, KeyScope::WholeDisc, &specs).unwrap();
+    let s = set.status();
+    assert!(s.keyed > 0, "{s:?}");
+    assert_eq!((s.clear, s.lazy), (0, 0), "{s:?}");
+    assert!(set.lazy().is_empty());
 }
 
 #[test]
