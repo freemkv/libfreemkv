@@ -122,40 +122,26 @@ fn sample_evo(
         return Ok(SampleHeld::Unlocated);
     }
     let (mut clear, mut blank) = (false, false);
-    let thirds = (1..=SCRAMBLE_SAMPLE_WINDOWS).map(|w| total * w / (SCRAMBLE_SAMPLE_WINDOWS + 1));
-    let first: Vec<u64> = if sampled { thirds.collect() } else { vec![0] };
-    for off in first {
-        match sample_window(reader, &exts, off)? {
-            SampleHeld::Scrambled => return Ok(SampleHeld::Scrambled),
-            SampleHeld::Clear => clear = true,
-            SampleHeld::Blank => blank = true,
-            SampleHeld::Unread | SampleHeld::Unlocated => {}
-        }
-    }
-    // Only blanks call for many more: unreadable windows alone cost a live disc little extra.
-    if sampled && blank && !clear {
-        for w in 0..=SCRAMBLE_BLANK_WINDOWS {
-            let off = total * w / (SCRAMBLE_BLANK_WINDOWS + 1);
+    let spread = |from: u64, n: u64| (from..n).map(move |w| total * w / n);
+    for more in [false, true] {
+        // Only blanks call for many more: unreadable windows alone cost a live disc little extra.
+        let windows = match (more, clear, blank) {
+            (false, ..) if sampled => spread(1, SCRAMBLE_SAMPLE_WINDOWS + 1),
+            (false, ..) => spread(0, 1),
+            (true, false, true) if sampled => spread(0, SCRAMBLE_BLANK_WINDOWS + 1),
+            (true, false, false) if largest => spread(0, SCRAMBLE_UNREAD_WINDOWS),
+            _ => break,
+        };
+        for off in windows {
             match sample_window(reader, &exts, off)? {
                 SampleHeld::Scrambled => return Ok(SampleHeld::Scrambled),
-                SampleHeld::Clear => {
-                    clear = true;
-                    break;
-                }
-                SampleHeld::Blank | SampleHeld::Unread | SampleHeld::Unlocated => {}
-            }
-        }
-    } else if largest && !blank && !clear {
-        for w in 0..SCRAMBLE_UNREAD_WINDOWS {
-            let off = total * w / SCRAMBLE_UNREAD_WINDOWS;
-            match sample_window(reader, &exts, off)? {
-                SampleHeld::Scrambled => return Ok(SampleHeld::Scrambled),
-                SampleHeld::Clear => {
-                    clear = true;
-                    break;
-                }
+                SampleHeld::Clear => clear = true,
                 SampleHeld::Blank => blank = true,
                 SampleHeld::Unread | SampleHeld::Unlocated => {}
+            }
+            // The first windows are all read; further ones only look for content.
+            if more && clear {
+                break;
             }
         }
     }

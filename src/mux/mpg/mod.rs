@@ -130,8 +130,8 @@ pub struct MpgSink<W: Write + Send> {
     timeline: crate::mux::timeline::TimelineContinuity,
     origin_saturated: u64,
     frames: u64,
-    finished: bool,
-    failed: bool,
+    /// Whether `finish()` succeeded, once it ran: a retry must not report success.
+    ended: Option<bool>,
     /// The run's counters, told what damaged timestamps cost at finish.
     flush: Option<crate::io::FlushProgress>,
 }
@@ -366,8 +366,7 @@ impl<W: Write + Send> MpgSink<W> {
             origin_saturated: 0,
             frames: 0,
             flush: None,
-            finished: false,
-            failed: false,
+            ended: None,
         })
     }
 
@@ -746,16 +745,7 @@ impl<W: Write + Send> PesSink for MpgSink<W> {
     }
 
     fn finish(&mut self) -> io::Result<()> {
-        if self.finished {
-            return match self.failed {
-                true => Err(crate::error::Error::StreamClosed.into()),
-                false => Ok(()),
-            };
-        }
-        self.finished = true;
-        let r = self.finish_inner();
-        self.failed = r.is_err();
-        r
+        crate::pes::finish_once(self, |s| &mut s.ended, Self::finish_inner)
     }
 
     fn info(&self) -> &DiscTitle {
@@ -770,7 +760,7 @@ impl<W: Write + Send> PesSink for MpgSink<W> {
             out.push(self.outs[self.video_out].track);
         }
         // Every frame fell outside the clip marks.
-        if self.finished {
+        if self.ended.is_some() {
             let emptied = (self.outs.iter().zip(&self.kept)).filter(|(o, kept)| {
                 !**kept
                     && !matches!(o.kind, OutKind::Private(PrivateKind::Subpicture))
@@ -788,7 +778,7 @@ impl<W: Write + Send> MpgSink<W> {
     // One frame; `owned` is its payload when the caller gave it up (then `frame.data` is
     // empty and is not read), so a kept frame is moved, not cloned.
     fn write_frame(&mut self, frame: &PesFrame, mut owned: Option<Vec<u8>>) -> io::Result<()> {
-        if self.finished {
+        if self.ended.is_some() {
             return Err(crate::error::Error::StreamClosed.into());
         }
         let Some(out) = self.route.get(frame.track).copied().flatten() else {
@@ -868,7 +858,7 @@ impl<W: Write + Send> MpgSink<W> {
             && let Err(e) = m.pump(false)
         {
             // The failed pack's bytes are gone: what follows cannot make the file whole.
-            (self.finished, self.failed) = (true, true);
+            self.ended = Some(false);
             return Err(e);
         }
         Ok(())

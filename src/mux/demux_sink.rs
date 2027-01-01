@@ -1181,9 +1181,8 @@ pub struct DemuxSink {
     /// `None` = no reference seen, so no delay is emitted (see `apply_delays`).
     ref_first_pts_ns: Option<i64>,
     timeline: TimelineContinuity,
-    finished: bool,
-    /// `finish()` ran and failed: a retry must not report success.
-    failed: bool,
+    /// Whether `finish()` succeeded, once it ran: a retry must not report success.
+    ended: Option<bool>,
     /// Frames persisted to a track file (drop gate denominator); filtered-out tracks
     /// are not counted, matching `timeline.dropped_for(persisted_tracks)` in `finish()`.
     frames_mapped: u64,
@@ -1342,8 +1341,7 @@ impl DemuxSink {
             video_tracks,
             ref_first_pts_ns: None,
             timeline: TimelineContinuity::with_clips(&title.clips),
-            finished: false,
-            failed: false,
+            ended: None,
             frames_mapped: 0,
             excluded,
             flush: flush.map(|f| f.progress.clone()),
@@ -1607,7 +1605,7 @@ impl PesSink for DemuxSink {
                 .map(|(i, _)| i),
         );
         // A sound or video track the clip marks emptied; an empty subtitle file is a normal result.
-        if self.finished {
+        if self.ended.is_some() {
             let emptied = |i: usize, t: &TrackOut| {
                 t.kind != TrackKind::Subtitle
                     && t.first_pts_ns.is_none()
@@ -1686,17 +1684,8 @@ impl PesSink for DemuxSink {
     }
 
     fn finish(&mut self) -> io::Result<()> {
-        if self.finished {
-            return match self.failed {
-                true => Err(crate::error::Error::StreamClosed.into()),
-                false => Ok(()),
-            };
-        }
-        self.finished = true;
         // Not re-run on retry: DELAY files would be renamed twice.
-        let r = self.finish_inner();
-        self.failed = r.is_err();
-        r
+        crate::pes::finish_once(self, |s| &mut s.ended, Self::finish_inner)
     }
 
     fn info(&self) -> &DiscTitle {
