@@ -1,6 +1,6 @@
 //! DVD title-key selection for the shared sector decryption stage.
 
-use super::verify::{Verdict, verify_key};
+use super::verify::{Verdict, raw_verdict, verify_key};
 use crate::decrypt::DecryptKeys;
 use crate::disc::Extent;
 use crate::error::{Error, Result};
@@ -234,9 +234,9 @@ impl DiscKeys {
         // Clear sectors belong to the same run: the CSS seam self-gates and
         // keeps its bounded retry cadence until the owner changes.
         for (start, end, owner) in self.runs(lba, buf.len() / 2048) {
-            // A file whose crack saw only clear sectors: a scrambled pack now is keyed from
-            // its own crib, else by a recovered key that verifies on the packs in hand, else
-            // refused rather than passed through scrambled.
+            // A file whose crack saw only clear sectors: a scrambled pack now is keyed from its own
+            // crib, else by a recovered key that verifies on the packs in hand, else left as it is
+            // when it already reads as plain, else refused rather than passed through scrambled.
             if let Some(index) = owner
                 && matches!(self.groups[index].keys, DecryptKeys::None)
             {
@@ -258,22 +258,33 @@ impl DiscKeys {
                                     file = %group.name,
                                     "css: scrambled packs keyed with a verified key from another file"
                                 );
-                                key
+                                Some(key)
                             }
-                            // A later pack of the file may still give its key.
+                            // Clear packs: as they are, and the file is still watched.
+                            None if stray_bits(run) => None,
+                            // Another pack of the file may still give its key: one after this
+                            // one, else one shortly before it.
                             None => {
                                 let first = run
                                     .chunks(2048)
                                     .position(|s| super::scrambled_at(s).is_some())
                                     .unwrap_or(0);
                                 let at = lba.saturating_add((start + first) as u32);
-                                match scan(&super::extents_from(&group.spans, at))? {
-                                    Some(key) => key,
-                                    None => return Err(refuse(group)),
-                                }
+                                let key = match scan(&super::extents_from(&group.spans, at))? {
+                                    Some(key) => Some(key),
+                                    None => scan(&super::extents_before(
+                                        &group.spans,
+                                        at,
+                                        super::MAX_TRIES,
+                                    ))?
+                                    .filter(|k| verify_key(k, run.chunks(2048)) != Verdict::Fail),
+                                };
+                                Some(key.ok_or_else(|| refuse(group))?)
                             }
                         };
-                        self.groups[index].keys = DecryptKeys::Css { title_key };
+                        if let Some(title_key) = title_key {
+                            self.groups[index].keys = DecryptKeys::Css { title_key };
+                        }
                     }
                 }
             }
@@ -285,6 +296,16 @@ impl DiscKeys {
         }
         Ok(())
     }
+}
+
+// Whether every pack marked scrambled in `sectors` already reads as plain: stray bits. One that
+// cannot be judged, or none at all, is no proof, and ciphertext never passes for clear.
+fn stray_bits(sectors: &[u8]) -> bool {
+    let mut marked = sectors
+        .chunks(2048)
+        .filter(|s| super::scrambled_at(s).is_some())
+        .peekable();
+    marked.peek().is_some() && marked.all(|s| raw_verdict([s]) == Verdict::Pass)
 }
 
 // Sample batches spread across a group's spans when verifying a borrowed key.

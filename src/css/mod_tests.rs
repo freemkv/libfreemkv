@@ -1549,3 +1549,22 @@ fn flags_past_the_clear_header_are_not_judged() {
     assert_eq!(scrambled_at(&pack_after(&lead(107), 0xB0).1), Some(0x7F));
     assert_eq!(scrambled_at(&pack_after(&lead(108), 0xB0).1), None);
 }
+
+#[test]
+fn extents_before_keeps_the_last_sectors_in_file_order() {
+    let extent = |start_lba, sector_count| Extent {
+        start_lba,
+        sector_count,
+    };
+    let file = [extent(0, 100), extent(500, 100)];
+    let before = |lba, max| {
+        extents_before(&file, lba, max)
+            .iter()
+            .map(|e| (e.start_lba, e.sector_count))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(before(510, 30), [(80, 20), (500, 10)]);
+    assert_eq!(before(510, 5), [(505, 5)]);
+    assert!(before(0, 30).is_empty());
+    assert!(before(300, 30).is_empty());
+}

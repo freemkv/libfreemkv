@@ -153,6 +153,28 @@ pub(crate) fn extents_from(extents: &[Extent], lba: u32) -> Vec<Extent> {
     rest
 }
 
+// The last `max` sectors of `extents`, in file order, before sector `lba`.
+pub(crate) fn extents_before(extents: &[Extent], lba: u32, max: u32) -> Vec<Extent> {
+    let holds = |e: &Extent| {
+        lba.checked_sub(e.start_lba)
+            .is_some_and(|d| d < e.sector_count)
+    };
+    let Some(i) = extents.iter().position(holds) else {
+        return Vec::new();
+    };
+    let mut out = extents[..=i].to_vec();
+    out[i].sector_count = lba - out[i].start_lba;
+    let mut left = max;
+    for e in out.iter_mut().rev() {
+        let keep = e.sector_count.min(left);
+        e.start_lba = e.start_lba.saturating_add(e.sector_count - keep);
+        e.sector_count = keep;
+        left -= keep;
+    }
+    out.retain(|e| e.sector_count > 0);
+    out
+}
+
 // The key of packs met past a clear sample, scanned for from there on, if found, and whether
 // enough of `extents` could be read to say.
 pub(crate) fn crack_rest(
@@ -359,13 +381,15 @@ fn crack_key_scan(
                         // stray bits at 0x14 must NOT count as scramble evidence,
                         // or an unencrypted title falsely reports E7023.
                         if let Some(at) = scrambled_at(sect) {
-                            saw_scrambled = true;
                             if let Some(key) = crack_pack_at(sect, at) {
                                 return CrackOutcome::Cracked(CssState {
                                     title_key: key,
                                     crack_span,
                                 });
                             }
+                            // Stray bits: a pack that already reads as plain is no evidence.
+                            saw_scrambled = saw_scrambled
+                                || verify::raw_verdict([sect]) != verify::Verdict::Pass;
                         }
                         if tried >= MAX_TRIES {
                             break 'outer;
