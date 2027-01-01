@@ -197,7 +197,7 @@ pub struct KeySetStatus {
     pub origin: Option<&'static str>,
     /// HD DVD: the Title Keys were applied without proof, as no pack could be checked (KU §2.6).
     pub best_effort: bool,
-    /// Key-source requests `resolve` made (retries of one request count once).
+    /// Key-source requests [`KeyRing::acquire`] made (retries of one request count once).
     pub requests: u32,
 }
 
@@ -501,7 +501,7 @@ impl KeyRing {
         self.0.forensic == ForensicState::Pending
     }
 
-    /// Key-source requests `resolve` made.
+    /// Key-source requests [`acquire`](Self::acquire) made.
     pub fn source_requests(&self) -> u32 {
         self.0.requests
     }
