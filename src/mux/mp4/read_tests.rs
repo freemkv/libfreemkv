@@ -3287,3 +3287,127 @@ fn a_video_track_of_unknown_codec_claims_no_resolution() {
     });
     assert_eq!(res, Some(crate::disc::Resolution::Unknown));
 }
+
+#[test]
+fn a_trak_with_an_impossible_size_is_counted() {
+    let mut bad = audio_trak(48_000);
+    bad[0..4].copy_from_slice(&0x7FFF_FFFFu32.to_be_bytes());
+    let rd = open_moov(&[audio_trak(48_000), bad].concat()).unwrap();
+    assert_eq!(rd.info().streams.len(), 1);
+    assert_eq!(rd.errors(), 1);
+}
+
+// A size too large that still fits `moov` takes the following traks with it.
+#[test]
+fn a_trak_that_swallows_the_next_is_counted() {
+    let b = audio_trak(48_000);
+    for short in [0, 20] {
+        let mut a = audio_trak(48_000);
+        let size = (a.len() + b.len() - short) as u32;
+        a[0..4].copy_from_slice(&size.to_be_bytes());
+        let rd = open_moov(&[a, b.clone()].concat()).unwrap();
+        assert_eq!(rd.info().streams.len(), 1, "short by {short}");
+        assert_eq!(rd.errors(), 1, "short by {short}");
+    }
+}
+
+#[test]
+fn a_trak_without_a_readable_hdlr_is_counted() {
+    let mut bad = audio_trak(48_000);
+    let at = bad.windows(4).position(|w| w == b"hdlr").unwrap();
+    bad[at..at + 4].copy_from_slice(b"xdlr");
+    let rd = open_moov(&[audio_trak(48_000), bad].concat()).unwrap();
+    assert_eq!(rd.info().streams.len(), 1);
+    assert_eq!(rd.errors(), 1);
+    assert_eq!(rd.lost_bytes(), 10);
+}
+
+#[test]
+fn a_track_without_a_size_table_is_counted() {
+    let traks = [audio_trak(48_000), audio_trak_missing(b"stsz")].concat();
+    let rd = open_moov(&traks).unwrap();
+    assert_eq!(rd.info().streams.len(), 2);
+    assert_eq!(rd.errors(), 1);
+}
+
+#[test]
+fn a_cut_stss_is_counted_and_keeps_a_sync_sample() {
+    let two_declared_one_held = [[0u8; 4], 2u32.to_be_bytes(), 3u32.to_be_bytes()].concat();
+    for (stss, want) in [
+        (vec![0u8; 4], [true, false, false]),
+        (two_declared_one_held, [true, false, true]),
+    ] {
+        let trak = with_stbl_box(audio_trak_missing(b"____"), &mp4_box(b"stss", &stss));
+        let rd = open_moov(&trak).unwrap();
+        assert_eq!(rd.errors(), 1, "{stss:?}");
+        let keys: Vec<bool> = rd.samples.iter().map(|s| s.keyframe).collect();
+        assert_eq!(keys, want, "{stss:?}");
+    }
+}
+
+#[test]
+fn a_ctts_with_an_impossible_size_is_counted() {
+    let mut bad = 0x7FFF_FFFFu32.to_be_bytes().to_vec();
+    bad.extend_from_slice(b"ctts");
+    bad.extend_from_slice(&[0; 8]);
+    let rd = open_moov(&with_stbl_box(audio_trak_missing(b"____"), &bad)).unwrap();
+    assert_eq!(rd.errors(), 1);
+}
+
+#[test]
+fn a_dropped_track_uses_up_the_sample_budget() {
+    // 600 samples that all alias one 512 KiB run: expanded, then dropped by the byte budget.
+    let mut aliased = table_trak(
+        b"soun",
+        &stsd_with(b"ac-3", &audio_entry(2, 0, &[])),
+        &[],
+        &[8; 600],
+        &[(1, 1, 1)],
+        &[(600, 1536)],
+    );
+    let at = aliased.windows(4).position(|w| w == b"stsz").unwrap();
+    aliased[at + 8..at + 12].copy_from_slice(&524_288u32.to_be_bytes());
+    aliased[at + 12..at + 16].copy_from_slice(&600u32.to_be_bytes());
+    let mut file = mp4_box(b"mdat", &vec![0; 524_288]);
+    file.extend(mp4_box(
+        b"moov",
+        &[aliased, audio_trak_hostile_count()].concat(),
+    ));
+    let len = file.len();
+    let rd = Mp4Reader::from_reader(std::io::Cursor::new(file), "spent".into()).unwrap();
+    assert_eq!(rd.info().streams.len(), 1);
+    assert_eq!(rd.samples.len(), len / 16 - 600);
+}
+
+#[test]
+fn a_file_of_only_tiny_boxes_is_given_up() {
+    let open = |boxes: usize| {
+        let mut file = mp4_box(b"free", &[]).repeat(boxes);
+        file.extend(mp4_box(b"moov", &audio_trak(48_000)));
+        Mp4Reader::from_reader(std::io::Cursor::new(file), "tiny".into()).map(drop)
+    };
+    open(1000).unwrap();
+    assert!(is_mp4_invalid(&open((1 << 16) + 1).unwrap_err()));
+}
+
+#[test]
+fn a_quicktime_esds_inside_wave_is_found() {
+    let asc = [0x12u8, 0x10];
+    let mut esds = vec![0u8, 0, 0, 0, 0x03, 22, 0, 1, 0, 0x04, 17, 0x40, 0x15];
+    esds.extend_from_slice(&[0u8; 11]);
+    esds.extend_from_slice(&[0x05, 2]);
+    esds.extend_from_slice(&asc);
+    let wave = [
+        mp4_box(b"frma", b"mp4a"),
+        mp4_box(b"mp4a", &[0; 4]),
+        mp4_box(b"esds", &esds),
+        mp4_box(&[0; 4], &[]),
+    ]
+    .concat();
+    let mut e = audio_entry(2, 0, &[]);
+    e[8..10].copy_from_slice(&1u16.to_be_bytes());
+    e.extend_from_slice(&[0u8; 16]);
+    e.extend_from_slice(&mp4_box(b"wave", &wave));
+    let info = parse_stsd(&stsd_with(b"mp4a", &e)).expect("mp4a parses");
+    assert_eq!(info.config.as_deref(), Some(&asc[..]));
+}
