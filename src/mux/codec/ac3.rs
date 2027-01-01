@@ -172,8 +172,9 @@ impl Ac3Parser {
         own: Option<(i64, usize)>,
         clock: i64,
     ) -> i64 {
-        // 1/64 of slack: 44.1 kHz frames alternate between two sizes one word apart.
-        let units = |n: usize| unit.map_or(0, |u| ((n + n / 64) / u) as i64);
+        // Slack: 44.1 kHz frames alternate between two sizes one word apart, so at most two
+        // bytes a unit, and never more than 1/64.
+        let units = |n: usize| unit.map_or(0, |u| ((n + (n / 64).min(2 * (n / u + 1))) / u) as i64);
         let lost = units(skipped);
         let pts = match own {
             Some((p, inside)) => p + units(inside) * dur_ns,
