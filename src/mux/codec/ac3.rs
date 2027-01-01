@@ -679,7 +679,7 @@ fn substream_role(data: &[u8], bsid: u8) -> SubstreamRole {
 
 // Whether a fully-buffered (E-)AC-3 frame passes its native CRC-16/ANSI over the bytes after
 // the syncword. `frame` must be exactly syncword..frame_size.
-fn frame_crc_ok(frame: &[u8]) -> bool {
+pub(crate) fn frame_crc_ok(frame: &[u8]) -> bool {
     // Need the syncword (2) plus at least one covered byte; the caller only
     // invokes this on a fully-sized frame, so this is defensive.
     if frame.len() < 4 {

@@ -180,6 +180,23 @@ impl TrueHdParser {
         Ac3Size::Frame(frame_bytes)
     }
 
+    // Whether the bytes at `off` read as a TrueHD unit: a major sync, or a header whose parity
+    // holds against the last one. `None`: not enough bytes to tell.
+    fn truehd_at(&self, off: usize) -> Option<bool> {
+        let buf = self.acc.as_slice().get(off..)?;
+        let s = buf.get(4..8)?;
+        if is_mlp_major_sync(u32::from_be_bytes([s[0], s[1], s[2], s[3]])) {
+            return Some(true);
+        }
+        let Some(nss) = self.num_substreams else {
+            return Some(false);
+        };
+        if buf.len() < 4 + 4 * usize::from(nss) {
+            return None;
+        }
+        Some(mlp_substr_header_size(buf, 4, nss).is_some_and(|n| mlp_parity_ok(buf, 4, n)))
+    }
+
     // Look for a major-sync access unit starting inside the `unit_bytes` declared at the front:
     // real framing never holds one there, so a hit proves the declared length false.
     fn major_sync_inside(&self, unit_bytes: usize) -> SyncInside {
@@ -228,16 +245,27 @@ impl TrueHdParser {
             // frame is accepted only when its end is corroborated by what follows.
             if self.acc.as_slice()[0] == 0x0B && self.acc.as_slice()[1] == 0x77 {
                 match self.ac3_frame_at_head() {
-                    Ac3Size::Unmappable => {
-                        // Permanently unmappable header at the head would stall
-                        // the parser forever; resync by dropping 2 bytes so one
-                        // bad frame costs one frame, not the whole buffer.
-                        self.acc.drain(2);
-                        continue;
-                    }
+                    // Not AC-3: a TrueHD unit may start with these bytes. Otherwise drop
+                    // the two and resync.
+                    Ac3Size::Unmappable => match self.truehd_at(0) {
+                        Some(true) => {}
+                        None if !eos => break,
+                        _ => {
+                            self.acc.drain(2);
+                            continue;
+                        }
+                    },
                     Ac3Size::NeedMore => break, // wait for the rest of the frame
                     Ac3Size::Frame(skip) => {
-                        if ac3_boundary_corroborated(self.acc.as_slice(), skip) {
+                        let buf = self.acc.as_slice();
+                        // A frame with a bad CRC stays AC-3 if a real unit follows it.
+                        let next_ok = buf[skip..].starts_with(&[0x0B, 0x77])
+                            || self.truehd_at(skip) != Some(false);
+                        let ac3 = ac3_boundary_corroborated(buf, skip)
+                            && (super::ac3::frame_crc_ok(&buf[..skip])
+                                || self.truehd_at(0) != Some(true)
+                                || next_ok);
+                        if ac3 {
                             self.acc.drain(skip);
                             continue;
                         }
@@ -489,8 +517,8 @@ fn ac3_boundary_corroborated(buf: &[u8], frame_bytes: usize) -> bool {
 
 /// Decodability verdict for one TrueHD/MLP access unit.
 enum AuCheck {
-    /// Verified undecodable: a major-sync header whose CRC failed, or any AU
-    /// whose substream-directory parity failed. Feeds the poison verdict. Carries the drop reason.
+    /// Verified undecodable: a major-sync CRC that fails once a valid one was seen, a substream
+    /// directory that overruns the unit, or a failed parity. Carries the drop reason.
     Corrupt(&'static str),
     /// A CRC-validated major sync — a safe re-init / resync point. `format_info`
     /// (AU bytes 8..12, present when the AU is long enough) is trustworthy here,
@@ -498,9 +526,8 @@ enum AuCheck {
     ValidMajorSync { format_info: Option<u32> },
     /// A valid (parity-OK) non-major-sync access unit.
     Ok,
-    /// Cannot be judged — a major sync too short to hold/CRC its header, or a
-    /// stream head before any major sync established `num_substreams`. Never
-    /// dropped on its own, and never treated as a clean resync point.
+    /// Cannot be judged: a major sync too short to check, or any unit before the first valid
+    /// major sync (a failed CRC included). Never dropped on its own, and no resync point.
     Unverifiable,
 }
 
