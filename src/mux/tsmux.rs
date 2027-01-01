@@ -64,8 +64,8 @@ const PACKET_STC: u64 = 188 * 8 * 27_000_000 / 128_000_000;
 // PCR at most 100 ms apart (BD-ROM, 13818-1 §2.7.2); a timeline jump past 10 s restarts it.
 const PCR_INTERVAL: u64 = 2_700_000;
 const STC_RESET: u64 = 10 * 27_000_000;
-// PAT/PMT repeat every 100 ms of PTS progress (the ETSI TR 101 290 PSI interval); a PTS
-// this far below the highest seen is a discontinuity and restarts the clock.
+// PAT/PMT repeat at the first frame 100 ms of PTS past the last ones: with reordered video, about
+// once per anchor picture. A PTS this far below the highest seen restarts the schedule.
 const PSI_INTERVAL_TICKS: u64 = 9_000;
 const PSI_RESET_TICKS: u64 = 10 * 90_000;
 // HDMV registration_descriptor (13818-1 §2.6.8): the program's 0x80-0xFF stream_types are
