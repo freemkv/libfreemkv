@@ -188,9 +188,8 @@ fn small_fragmented_clear_dvd_keeps_all_spans() {
 }
 
 #[test]
-fn temporary_candidates_are_released_between_groups() {
-    // 40,000 retained spans + the active group's 20,000 candidates fit.
-    // Keeping the previous group's candidates too would exceed the cap.
+fn two_large_groups_keep_all_their_spans() {
+    // 40,000 spans over two groups fit.
     let (fs, mut disc) = parsed(fragmented_files(2, 100, true));
     let keys = DiscKeys::new(&fs, &mut disc, None).unwrap();
     assert_eq!(keys.groups.len(), 2);

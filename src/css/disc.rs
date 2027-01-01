@@ -57,7 +57,7 @@ impl DiscKeys {
         let mut groups: Vec<Group> = Vec::new();
         let mut pending = Vec::new();
         let mut titles = BTreeMap::new();
-        let mut total_spans = 0;
+        let mut listed = 0usize;
         // ICBs already owned: an alias (any name, any group) adds no second owner.
         let mut seen = BTreeSet::new();
         for ((kind, set), mut files) in files {
@@ -78,45 +78,36 @@ impl DiscKeys {
                     None
                 },
             };
-            let mut crack = Vec::new();
             for entry in files {
                 if !seen.insert(entry.meta_lba) {
                     continue;
                 }
-                let start = group.spans.len();
-                for extent in fs
-                    .extents_abs_at(reader, entry.meta_lba)?
-                    .into_iter()
-                    .filter(|e| e.recorded)
-                {
-                    // Include other groups' retained spans and this group's
-                    // temporary candidates in the existing UDF walk limit.
-                    if total_spans + crack.len() >= MAX_WALK_RANGES {
-                        return Err(budget_error(fs));
-                    }
-                    group.spans.push(Extent {
-                        start_lba: extent.lba,
-                        sector_count: u64::from(extent.len).div_ceil(2048) as u32,
-                    });
-                    total_spans += 1;
+                if halt.is_some_and(|h| h.is_cancelled()) {
+                    return Err(Error::Halted);
                 }
-                if total_spans + crack.len() + (group.spans.len() - start) > MAX_WALK_RANGES {
+                let extents = fs.extents_abs_at(reader, entry.meta_lba)?;
+                // Holes count too: a crafted disc can list nothing else.
+                listed += extents.len();
+                if listed > MAX_WALK_RANGES {
                     return Err(budget_error(fs));
                 }
-                crack.extend_from_slice(&group.spans[start..]);
+                group
+                    .spans
+                    .extend(extents.iter().filter(|e| e.recorded).map(|e| Extent {
+                        start_lba: e.lba,
+                        sector_count: u64::from(e.len).div_ceil(2048) as u32,
+                    }));
             }
             if group.spans.is_empty() {
                 continue;
             }
-            if !crack.is_empty() {
-                group.keys = match key_group(&groups, &group, reader, &crack, halt) {
-                    Err(Error::WholeDiscKeyMissing) => {
-                        pending.push(groups.len());
-                        DecryptKeys::None
-                    }
-                    keys => keys?,
-                };
-            }
+            group.keys = match key_group(&groups, &group, reader, halt) {
+                Err(Error::WholeDiscKeyMissing) => {
+                    pending.push(groups.len());
+                    DecryptKeys::None
+                }
+                keys => keys?,
+            };
             if kind == 0 {
                 titles.insert(set, groups.len());
             }
@@ -308,7 +299,6 @@ fn key_group(
     groups: &[Group],
     group: &Group,
     reader: &mut dyn SectorSource,
-    crack: &[Extent],
     halt: Option<&Halt>,
 ) -> Result<DecryptKeys> {
     let obvious = group
@@ -318,7 +308,7 @@ fn key_group(
         .collect::<Vec<_>>();
     let mut sample = None;
     if let Some(key) = obvious.first() {
-        match sample_scrambled(reader, crack, halt) {
+        match sample_scrambled(reader, &group.spans, halt) {
             Ok(s) if verify_key(key, s.chunks(2048)) == Verdict::Pass => {
                 tracing::info!(
                     target: "freemkv::css",
@@ -335,7 +325,7 @@ fn key_group(
             Err(_) => {}
         }
     }
-    match super::crack_key_outcome(reader, crack, CRACK_BATCH_SECTORS, halt) {
+    match super::crack_key_outcome(reader, &group.spans, CRACK_BATCH_SECTORS, halt) {
         super::CrackOutcome::Cracked(state) => Ok(DecryptKeys::Css {
             title_key: state.title_key,
         }),
@@ -359,7 +349,7 @@ fn key_group(
             let tested: &[[u8; 5]] = if sample.is_some() { &obvious } else { &[] };
             let sample = match sample {
                 Some(s) => s,
-                None => sample_scrambled(reader, crack, halt)?,
+                None => sample_scrambled(reader, &group.spans, halt)?,
             };
             for key in candidates(groups, group, tested) {
                 if verify_key(&key, sample.chunks(2048)) == Verdict::Pass {
