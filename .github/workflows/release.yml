@@ -47,10 +47,9 @@ jobs:
         with:
           toolchain: ${{ steps.msrv.outputs.v }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-      # Cargo.lock is now committed (issue #15), but --locked is still omitted:
-      # the sibling path-patch layout resolves the freemkv crates as path
-      # packages, which --locked can't satisfy.
-      - run: cargo test
+      # Test the committed dependency graph: a stale Cargo.lock fails here instead of being
+      # re-resolved.
+      - run: cargo test --locked
 
   # NOTE: there is no crates.io publish job. libfreemkv is git-tag-only
   # (`package.publish = false` — it git-deps the firmware crate freemkv-unlock,

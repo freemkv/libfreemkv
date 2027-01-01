@@ -1,7 +1,8 @@
 //! Bridges libfreemkv's drive layer to the `freemkv-unlock` crate: one generic
 //! SCSI-transport adapter, identity/host-cert mapping, and the dispatch that
 //! assembles the unlocker list and runs each one's `unlock()` until one claims
-//! the drive. libfreemkv names no individual unlocker — it only calls this bridge.
+//! the drive. The unlockers are named only here: a new one must be added to
+//! `firmware_unlockers` or `disc_unlockers`.
 
 use crate::disc::BusRoute;
 use freemkv_unlock as fu;

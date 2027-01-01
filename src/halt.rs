@@ -269,9 +269,9 @@ impl<T> TimedSend for std::sync::mpsc::SyncSender<T> {
     }
 }
 
-// Retry `attempt` until it stops reporting `Timeout` or `d` passes, sleeping 1 ms and
-// doubling up to WAIT_SLICE: a long-full channel costs ~50 wakeups/s, and freed room is
-// seen within one backoff step. The first attempt is immediate.
+// Retry `attempt` until it stops reporting `Timeout` or `d` passes, sleeping 1 ms and doubling
+// up to WAIT_SLICE. `Halt::send_timeout` calls this once per slice, so there the backoff starts
+// again each slice: about 250 attempts/s on a full channel. The first attempt is immediate.
 fn backoff_poll<T>(
     v: T,
     d: Duration,

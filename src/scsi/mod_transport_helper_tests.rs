@@ -132,7 +132,7 @@ fn unfiltered_sg_node_is_dropped_only_when_definitively_not_a_drive() {
 }
 
 // How a failed open(2) of an unfiltered sg node is classified.
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn unfiltered_open_errno_classification() {
     use NodeProbe::*;

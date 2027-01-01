@@ -948,7 +948,7 @@ pub(crate) enum NodeProbe {
 }
 
 /// [`NodeProbe`] for an sg node whose open(2) failed with `errno`.
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn open_failure_probe(errno: Option<i32>) -> NodeProbe {
     match errno {

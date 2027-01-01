@@ -64,8 +64,8 @@ pub mod scsi;
 pub mod spec;
 
 // ─── Ripping tree (feature = "rip") ─────────────────────────────────────────
-// Drive lifecycle, disc/UDF/MPLS/CLPI parsing, AACS/CSS decrypt, PES/mux, keydb,
-// and the freemkv-unlock seam (plus heavy deps). Gated so `scsi`-only stays lean.
+// Drive lifecycle, disc/UDF/MPLS/CLPI parsing, AACS/CSS decrypt, PES/mux and the
+// freemkv-unlock seam (plus heavy deps). Gated so `scsi`-only stays lean.
 #[cfg(feature = "rip")]
 pub mod aacs;
 #[cfg(feature = "rip")]

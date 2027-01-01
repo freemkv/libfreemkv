@@ -1841,9 +1841,9 @@ impl Drive {
         Ok(())
     }
 
-    /// `DiscSession::finish(Finish::Eject)` (§2.4 row 2): the ALLOW (after a Stop only
-    /// for a tray this Drive locked), then the eject. Both are clean-up CDBs, so a Stop
-    /// never refuses them; the eject is the one START STOP UNIT a Stop still admits.
+    /// `DiscSession::finish(Finish::Eject)` (§2.4 row 2): the ALLOW, whoever locked the tray,
+    /// then the eject. Both are clean-up CDBs, so a Stop never refuses them; the eject is the one
+    /// START STOP UNIT a Stop still admits.
     pub(crate) fn finish_eject(&mut self) -> Result<()> {
         self.unlock_tray();
         // SS-6 MMC-6 Table 633: LoEj 1, Start 0 = "Eject the disc if permitted".
