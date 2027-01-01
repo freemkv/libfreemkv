@@ -168,7 +168,9 @@ impl std::fmt::Debug for ProofCache {
 /// The forensic (AACS 2.1 FMTS) state of a set (KU §5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForensicState {
-    /// No forensic clip in scope.
+    /// No forensic clip in scope, or none that is known: every segment read clear, or damage
+    /// hides the segment table or its clip. The log warns then, and a rip blanks and counts the
+    /// units the unit key does not open.
     None,
     /// The index keys and each index's phase are held.
     Resolved,
@@ -420,7 +422,9 @@ impl KeyRing {
 
     /// A set holding no keys: for a raw copy (`raw_whole_disc_reader`), or a disc with no AACS.
     /// Over an AACS disc's known content a title stops with E7022 at the first encrypted unit, and
-    /// a whole-disc copy of a BD blanks and counts each one; an HD DVD read fails with E7013.
+    /// a whole-disc copy of a BD blanks and counts each one. An HD DVD read fails with E7013; but
+    /// a title of one whose title-key file was not read blanks and counts lone ciphertext packs,
+    /// and ends with E7022 when a read is full of them.
     pub fn none() -> KeyRing {
         KeyRing(Arc::new(Inner::empty()))
     }
@@ -889,9 +893,9 @@ impl KeyRing {
     /// The decrypting reader for title `idx` of `disc` over the raw, random-access `inner`:
     /// keyed pieces through the set's map, the rest proven on arrival. A unit no held key opens
     /// is blanked and counted as damage when a held key opens a unit beside it, or it is the
-    /// first with none readable; else the title stops, E7022. An HD DVD pack no key covers
-    /// fails with E7013. E7013 too if the set is not for `disc`, does not cover the title, or
-    /// `inner` cannot seek; E7026 if the title needs Pending forensic keys.
+    /// first with none readable; else the title stops, E7022. An HD DVD pack no key covers fails
+    /// with E7013 (with no AACS state at all: see [`none`](Self::none)). E7013 too if the set is
+    /// not for `disc` or the title, or `inner` cannot seek; E7026 if forensic keys are Pending.
     pub fn title_reader<S: SectorSource>(
         &self,
         disc: &Disc,
