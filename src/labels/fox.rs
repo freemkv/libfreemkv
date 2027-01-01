@@ -96,13 +96,11 @@ fn labels_from_feature(feature: &str) -> Vec<StreamLabel> {
         (StreamLabelType::Audio, "audio"),
         (StreamLabelType::Subtitle, "subtitle"),
     ] {
-        let (before, mut from) = (labels.len(), 0);
-        while let Some((s, e)) = xml::find_element(feature, tag, from) {
+        let before = labels.len();
+        for el in xml::elements(feature, tag) {
             if labels.len() - before >= MAX_LABELS_PER_TYPE {
                 break;
             }
-            let el = &feature[s..e];
-            from = e;
             let Some(stream_number) = stream_number_from_id(&xml::attr(el, "id")) else {
                 continue;
             };
@@ -121,15 +119,9 @@ fn labels_from_feature(feature: &str) -> Vec<StreamLabel> {
                 ),
             };
             labels.push(StreamLabel {
-                stream_id: None,
-                stream_number,
-                stream_type,
-                language: normalize_language(&language),
-                name: String::new(),
                 purpose,
                 qualifier,
-                codec_hint: String::new(),
-                variant: String::new(),
+                ..StreamLabel::slot(stream_type, stream_number, normalize_language(&language))
             });
         }
     }
@@ -153,10 +145,7 @@ fn select_feature_playlist(text: &str) -> Option<&str> {
     // rank = (nested stream count, durs seconds). None durs sorts as 0 so it
     // never displaces a stream-count-equal sibling that states a longer time.
     let mut best: Option<(&str, (usize, u64))> = None;
-    let mut from = 0;
-    while let Some((s, e)) = xml::find_element(text, "playlist", from) {
-        let element = &text[s..e];
-        from = e;
+    for element in xml::elements(text, "playlist") {
         // `attr` reads the opening tag only: a nested child's attribute is never taken for it.
         let is_feature =
             xml::attr(element, "name").is_some_and(|n| n.eq_ignore_ascii_case("feature"));
@@ -168,7 +157,8 @@ fn select_feature_playlist(text: &str) -> Option<&str> {
         if dur.is_some_and(|d| d < MIN_FEATURE_SECS) {
             continue;
         }
-        let streams = count_elements(element, "audio") + count_elements(element, "subtitle");
+        let count = |tag| xml::elements(element, tag).count();
+        let streams = count("audio") + count("subtitle");
         let rank = (streams, dur.unwrap_or(0));
         // Strictly-better rank displaces; a full tie keeps the first feature.
         // `best.is_none()` so a feature with zero nested streams is still
@@ -178,17 +168,6 @@ fn select_feature_playlist(text: &str) -> Option<&str> {
         }
     }
     best.map(|(el, _)| el)
-}
-
-/// Count `<tag>` elements inside `element`.
-fn count_elements(element: &str, tag: &str) -> usize {
-    let mut n = 0;
-    let mut from = 0;
-    while let Some((_, e)) = xml::find_element(element, tag, from) {
-        n += 1;
-        from = e;
-    }
-    n
 }
 
 // Parse a nested stream `id` into its 1-based STN slot; digits only. `None`

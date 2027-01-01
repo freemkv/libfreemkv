@@ -352,15 +352,8 @@ fn for_each_dir_file(
     want: impl Fn(&str) -> bool,
     mut f: impl FnMut(&str, Option<Vec<u8>>),
 ) {
-    let Some(d) = udf.find_dir(dir) else {
-        return;
-    };
     let mut budget = super::ReadBudget::new();
-    for e in d
-        .entries
-        .iter()
-        .filter(|e| !e.is_dir && e.name.to_ascii_lowercase().ends_with(ext) && want(&e.name))
-    {
+    for e in super::dir_files(udf, dir, ext).filter(|e| want(&e.name)) {
         // Past the budget the rest still count as files that were not read.
         f(&e.name, budget.read(reader, udf, e).and_then(Result::ok));
     }

@@ -147,15 +147,9 @@ fn labels_from_feature(feature: &str) -> Vec<StreamLabel> {
                 }
             };
             labels.push(StreamLabel {
-                stream_id: None,
-                stream_number,
-                stream_type,
-                language: lang.to_string(),
-                name: String::new(),
                 purpose,
                 qualifier,
-                codec_hint: String::new(),
-                variant: String::new(),
+                ..StreamLabel::slot(stream_type, stream_number, lang)
             });
         }
     }
@@ -239,12 +233,7 @@ impl Candidate<'_> {
 /// `_Start_Angle` decoy).
 fn find_feature_playlist(text: &str) -> Option<&str> {
     let (mut exact, mut feature_like, mut all) = (None, None, None);
-    let mut from = 0;
-
-    while let Some((start, end)) = xml::find_element(text, "playlist", from) {
-        let element = &text[start..end];
-        from = end;
-
+    for element in xml::elements(text, "playlist") {
         // Count only non-empty audio slots so a malformed `aud=",,,,,"` can't
         // outscore a legitimate feature.
         let aud = xml::attr(element, "aud")

@@ -7,7 +7,7 @@
 //! labels when the disc matches a recognized authoring tool; this
 //! module is the fallback, always Low confidence.
 
-use super::{LabelPurpose, LabelQualifier, ParseResult, StreamLabel, StreamLabelType};
+use super::{ParseResult, StreamLabel, StreamLabelType};
 use crate::disc::{ClipId, DiscTitle};
 use crate::sector::SectorSource;
 use crate::udf::UdfFs;
@@ -21,12 +21,9 @@ const MAX_MPLS_LABELS: usize = 4096;
 /// True iff `/BDMV/PLAYLIST/` exists and contains at least one
 /// `.mpls` file. Cheap directory walk only — no sector reads.
 pub fn detect(_reader: &mut dyn SectorSource, udf: &UdfFs) -> bool {
-    let Some(dir) = udf.find_dir("/BDMV/PLAYLIST") else {
-        return false;
-    };
-    dir.entries
-        .iter()
-        .any(|e| !e.is_dir && has_mpls_extension(&e.name))
+    super::dir_files(udf, "/BDMV/PLAYLIST", ".mpls")
+        .next()
+        .is_some()
 }
 
 /// Walk every `*.mpls` in `/BDMV/PLAYLIST/`, parse it, and convert
@@ -37,18 +34,12 @@ pub fn detect(_reader: &mut dyn SectorSource, udf: &UdfFs) -> bool {
 /// parsed successfully, or every parsed stream was a type we skip
 /// like IG / DV EL).
 pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> {
-    let playlist_dir = udf.find_dir("/BDMV/PLAYLIST")?;
-
     // Labels are built per playlist and each Playlist dropped, so a crafted
     // directory of huge playlists never holds more than one in memory.
     let mut labels: Vec<StreamLabel> = Vec::new();
     let mut seen: HashSet<super::StreamId> = HashSet::new();
     let mut budget = super::ReadBudget::new();
-    for entry in playlist_dir
-        .entries
-        .iter()
-        .filter(|e| !e.is_dir && has_mpls_extension(&e.name))
-    {
+    for entry in super::dir_files(udf, "/BDMV/PLAYLIST", ".mpls") {
         if labels.len() >= MAX_MPLS_LABELS {
             break;
         }
@@ -318,23 +309,15 @@ fn add_stream_labels(
     // 1-based STN slot within THIS playlist's table, per type — matches how
     // `disc::bluray` counts the same entries. Nothing binds through it (labels
     // bind by id); it's stated truthfully so the label list shows real slots.
-    let mut audio_idx = 0usize;
-    let mut sub_idx = 0usize;
+    let mut slots = [0usize; 2];
 
     for entry in streams {
         let Some(label_type) = label_type_for(entry) else {
             continue;
         };
-        let stream_number = match label_type {
-            StreamLabelType::Audio => {
-                audio_idx += 1;
-                super::slot_number(audio_idx)
-            }
-            StreamLabelType::Subtitle => {
-                sub_idx += 1;
-                super::slot_number(sub_idx)
-            }
-        };
+        let slot = &mut slots[usize::from(super::type_tag(label_type))];
+        *slot += 1;
+        let stream_number = super::slot_number(*slot);
 
         let stream_id = super::StreamId {
             clip_id: clips.clip(entry.pid).to_string(),
@@ -353,14 +336,9 @@ fn add_stream_labels(
 
         labels.push(StreamLabel {
             stream_id: Some(stream_id),
-            stream_number,
-            stream_type: label_type,
-            language,
             name,
-            purpose: LabelPurpose::Normal,
-            qualifier: LabelQualifier::None,
             codec_hint,
-            variant: String::new(),
+            ..StreamLabel::slot(label_type, stream_number, language)
         });
     }
 }
@@ -392,13 +370,6 @@ fn label_type_for(entry: &crate::mpls::StreamEntry) -> Option<StreamLabelType> {
         m::STREAM_CATEGORY_PG_SUBTITLE => Some(StreamLabelType::Subtitle),
         _ => None,
     }
-}
-
-fn has_mpls_extension(name: &str) -> bool {
-    // Case-insensitive ".mpls" suffix (discs use both cases). Compared on a lowercased
-    // copy, never by slicing: UDF names are lossily decoded, so byte n-5 may fall
-    // inside a multi-byte replacement char.
-    name.to_ascii_lowercase().ends_with(".mpls")
 }
 
 // Lowercase and trim the raw 3-char ISO 639-2 code.

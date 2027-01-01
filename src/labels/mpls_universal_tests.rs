@@ -1,4 +1,5 @@
 use super::*;
+use crate::labels::{LabelPurpose, LabelQualifier};
 use crate::mpls::{Playlist, StreamEntry};
 
 fn audio_entry(pid: u16, coding: u8, fmt: u8, rate: u8, lang: &str) -> StreamEntry {
@@ -344,6 +345,7 @@ fn same_pid_in_two_clips_is_two_streams() {
 
 #[test]
 fn has_mpls_extension_handles_short_and_non_ascii_names() {
+    let has_mpls_extension = |name| crate::labels::has_extension(name, ".mpls");
     // Short names: no panic, just false.
     assert!(!has_mpls_extension(""));
     assert!(!has_mpls_extension("a"));

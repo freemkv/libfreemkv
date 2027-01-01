@@ -28,11 +28,16 @@ pub fn detect(_reader: &mut dyn SectorSource, udf: &UdfFs) -> bool {
 /// are present. Returns `None` when neither file is present/parseable or
 /// no labels result.
 pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> {
+    let mut labels_of = |file: &str, parse: fn(&str) -> Vec<StreamLabel>| {
+        let data = super::read_jar_file(reader, udf, file)?;
+        let labels = parse(&super::manifest_text(data, file));
+        (!labels.is_empty()).then_some(labels)
+    };
     // Try language_streams.txt first (richer structured data)
-    let ls_labels = parse_language_streams(reader, udf);
+    let ls_labels = labels_of("language_streams.txt", parse_language_streams_text);
 
     // Try menu_base.prop (stream numbers + key names)
-    let mb_labels = parse_menu_base(reader, udf);
+    let mb_labels = labels_of("menu_base.prop", parse_menu_base_text);
 
     // A manifest the disc ships that gave nothing leaves the other one's labels incomplete.
     let mut lost = false;
@@ -134,19 +139,24 @@ fn prefix_is_commentary(prefix: &str) -> bool {
 
 // ── language_streams.txt parser ────────────────────────────────────────────
 
-fn parse_language_streams(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<Vec<StreamLabel>> {
-    let data = super::read_jar_file(reader, udf, "language_streams.txt")?;
-    let text = super::manifest_text(data, "language_streams.txt");
-    let labels = parse_language_streams_text(&text);
-    if labels.is_empty() {
-        return None;
-    }
-    Some(labels)
-}
+// The stream types of language_streams.txt: what each says of its stream.
+const STREAM_TYPES: &[(&str, StreamLabelType, LabelPurpose, LabelQualifier)] = {
+    use super::{LabelPurpose as P, LabelQualifier as Q, StreamLabelType as T};
+    &[
+        ("audio_production", T::Audio, P::Normal, Q::None),
+        ("audio_commentary", T::Audio, P::Commentary, Q::None),
+        ("audio_ime", T::Audio, P::Ime, Q::None),
+        ("subtitle_production", T::Subtitle, P::Normal, Q::None),
+        ("subtitle_commentary", T::Subtitle, P::Commentary, Q::None),
+        ("subtitle_narrative", T::Subtitle, P::Normal, Q::Forced),
+        ("subtitle_dual", T::Subtitle, P::Normal, Q::None),
+        ("subtitle_bonus", T::Subtitle, P::Normal, Q::None),
+        ("subtitle_ime", T::Subtitle, P::Ime, Q::None),
+        ("subtitle_ime_narrative", T::Subtitle, P::Ime, Q::Forced),
+    ]
+};
 
-// Parses language_streams.txt body into labels. Split from
-// parse_language_streams (I/O + text decode only) so tests below
-// exercise this production code, not a hand-copied duplicate.
+// Parses language_streams.txt body into labels: no I/O, so tests run this production code.
 fn parse_language_streams_text(text: &str) -> Vec<StreamLabel> {
     let mut labels = Vec::new();
     // Rows of an audio or subtitle type not known here: the first such type, and how many.
@@ -162,116 +172,43 @@ fn parse_language_streams_text(text: &str) -> Vec<StreamLabel> {
         }
 
         let parts: Vec<&str> = line.splitn(6, ',').map(str::trim).collect();
-        if parts.len() < 4 {
+        let [_, kind, number, language, rest @ ..] = &parts[..] else {
             continue;
-        }
-
-        let type_str = parts[1];
+        };
         // STN indices are 1-based; apply_labels pre-increments from 0 and
         // never matches a 0, so a 0 here would emit a dead label. Skip it
-        // (matching the `n > 0` guard in parse_menu_base).
-        let stream_num: u16 = match parts[2].parse() {
-            Ok(n) if n > 0 => n,
-            _ => continue,
+        // (matching the `n > 0` guard in parse_menu_base_text).
+        let Some(stream_num) = number.parse().ok().filter(|&n: &u16| n > 0) else {
+            continue;
         };
-        let language = parts[3].to_string();
-        let variant = if parts.len() > 4 {
-            parts[4].to_string()
-        } else {
-            String::new()
-        };
-
-        let (stream_type, purpose, qualifier) = match type_str {
-            "audio_production" => (
-                StreamLabelType::Audio,
-                LabelPurpose::Normal,
-                LabelQualifier::None,
-            ),
-            "audio_commentary" => (
-                StreamLabelType::Audio,
-                LabelPurpose::Commentary,
-                LabelQualifier::None,
-            ),
-            "audio_ime" => (
-                StreamLabelType::Audio,
-                LabelPurpose::Ime,
-                LabelQualifier::None,
-            ),
-            "subtitle_production" => (
-                StreamLabelType::Subtitle,
-                LabelPurpose::Normal,
-                LabelQualifier::None,
-            ),
-            "subtitle_commentary" => (
-                StreamLabelType::Subtitle,
-                LabelPurpose::Commentary,
-                LabelQualifier::None,
-            ),
-            "subtitle_narrative" => (
-                StreamLabelType::Subtitle,
-                LabelPurpose::Normal,
-                LabelQualifier::Forced,
-            ),
-            "subtitle_dual" => (
-                StreamLabelType::Subtitle,
-                LabelPurpose::Normal,
-                LabelQualifier::None,
-            ),
-            "subtitle_bonus" => (
-                StreamLabelType::Subtitle,
-                LabelPurpose::Normal,
-                LabelQualifier::None,
-            ),
-            "subtitle_ime" => (
-                StreamLabelType::Subtitle,
-                LabelPurpose::Ime,
-                LabelQualifier::None,
-            ),
-            "subtitle_ime_narrative" => (
-                StreamLabelType::Subtitle,
-                LabelPurpose::Ime,
-                LabelQualifier::Forced,
-            ),
-            _ => {
-                // Any other kind of row describes no stream a label could go to.
-                if type_str.starts_with("audio_") || type_str.starts_with("subtitle_") {
-                    unknown.get_or_insert((type_str, 0)).1 += 1;
-                }
-                continue;
+        let Some(&(_, stream_type, purpose, qualifier)) =
+            STREAM_TYPES.iter().find(|(name, ..)| name == kind)
+        else {
+            // Any other kind of row describes no stream a label could go to.
+            if kind.starts_with("audio_") || kind.starts_with("subtitle_") {
+                unknown.get_or_insert((*kind, 0)).1 += 1;
             }
+            continue;
         };
-
-        // Classify variant code
-        let mut codec_hint = String::new();
-        let mut variant_code = String::new();
-        let mut final_purpose = purpose;
-
-        if !variant.is_empty() {
-            match variant.as_str() {
-                // Purpose variants
-                "eda" => final_purpose = LabelPurpose::Descriptive,
-                // Dialect variants — pass through raw code from disc
-                "csp" | "cs" | "lsp" | "ls" | "cf" | "pf" | "bp" | "pp" => {
-                    variant_code = variant.clone();
-                }
-                // Everything else: defer to vocab::codec as the single source of
-                // codec-name truth — a known token gets its canonical name,
-                // otherwise it's stored as-is.
-                _ => codec_hint = vocab::codec(&variant).to_string(),
-            }
-        }
-
-        labels.push(StreamLabel {
-            stream_id: None,
-            stream_number: stream_num,
-            stream_type,
-            language,
-            name: String::new(),
-            purpose: final_purpose,
+        let mut label = StreamLabel {
+            purpose,
             qualifier,
-            codec_hint,
-            variant: variant_code,
-        });
+            ..StreamLabel::slot(stream_type, stream_num, *language)
+        };
+        match rest.first().copied().unwrap_or_default() {
+            "" => {}
+            // Purpose variants
+            "eda" => label.purpose = LabelPurpose::Descriptive,
+            // Dialect variants — pass through raw code from disc
+            code @ ("csp" | "cs" | "lsp" | "ls" | "cf" | "pf" | "bp" | "pp") => {
+                label.variant = code.to_string();
+            }
+            // Everything else: defer to vocab::codec as the single source of
+            // codec-name truth — a known token gets its canonical name,
+            // otherwise it's stored as-is.
+            code => label.codec_hint = vocab::codec(code).to_string(),
+        }
+        labels.push(label);
     }
 
     if let Some((first, rows)) = unknown {
@@ -286,16 +223,6 @@ fn parse_language_streams_text(text: &str) -> Vec<StreamLabel> {
 }
 
 // ── menu_base.prop parser ──────────────────────────────────────────────────
-
-fn parse_menu_base(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<Vec<StreamLabel>> {
-    let data = super::read_jar_file(reader, udf, "menu_base.prop")?;
-    let text = super::manifest_text(data, "menu_base.prop");
-    let labels = parse_menu_base_text(&text);
-    if labels.is_empty() {
-        return None;
-    }
-    Some(labels)
-}
 
 // `text` with its `\uXXXX` escapes decoded, as in a Java `.properties` value. Anything that is
 // not a whole escape, or follows another backslash, is kept as written.
@@ -332,8 +259,7 @@ fn decode_unicode_escapes(text: &str) -> String {
     out
 }
 
-// Parses menu_base.prop body into labels. Split from parse_menu_base
-// (I/O + text decode only) so tests exercise real parsing logic.
+// Parses menu_base.prop body into labels: no I/O, so tests exercise real parsing logic.
 // Returns labels sorted by (type, number).
 fn parse_menu_base_text(text: &str) -> Vec<StreamLabel> {
     // Parse key=value, group by prefix
@@ -345,23 +271,18 @@ fn parse_menu_base_text(text: &str) -> Vec<StreamLabel> {
         if line.is_empty() || line.starts_with(['#', '!']) {
             continue;
         }
-        let eq_pos = match line.find('=') {
-            Some(p) => p,
-            None => continue,
+        let Some((full_key, value)) = line.split_once('=') else {
+            continue;
         };
-        let full_key = line[..eq_pos].trim();
-        let value = line[eq_pos + 1..].trim_start();
-
-        if let Some(dot_pos) = full_key.rfind('.') {
-            let prefix = full_key[..dot_pos].to_string();
-            let key = full_key[dot_pos + 1..].to_string();
-            if !entries.contains_key(&prefix) && entries.len() >= MAX_CTRM_LABELS {
-                continue;
-            }
-            let props = entries.entry(prefix).or_default();
-            if props.len() < MAX_PROPS_PER_PREFIX || props.contains_key(&key) {
-                props.insert(key, value.to_string());
-            }
+        let Some((prefix, key)) = full_key.trim().rsplit_once('.') else {
+            continue;
+        };
+        if !entries.contains_key(prefix) && entries.len() >= MAX_CTRM_LABELS {
+            continue;
+        }
+        let props = entries.entry(prefix.to_string()).or_default();
+        if props.len() < MAX_PROPS_PER_PREFIX || props.contains_key(key) {
+            props.insert(key.to_string(), value.trim_start().to_string());
         }
     }
 
@@ -369,28 +290,16 @@ fn parse_menu_base_text(text: &str) -> Vec<StreamLabel> {
 
     for (prefix, props) in &entries {
         // Audio by its class or its `audio_` prefix; the stream number is checked below.
-        let is_audio = props
-            .get("class")
-            .is_some_and(|c| c.contains("AudioButton"))
-            || prefix.starts_with("audio_");
-        let is_subtitle = props
-            .get("class")
-            .is_some_and(|c| c.contains("SubtitleButton"))
-            || prefix.starts_with("subtitle_");
-
-        if !is_audio && !is_subtitle {
-            continue;
-        }
-
-        // Resolve the stream type FIRST: when an entry trips both flags
-        // (e.g. an `audio_` prefix with a class containing
+        // When an entry trips both (e.g. an `audio_` prefix with a class containing
         // "SubtitleButton"), audio wins the type.
-        let stream_type = if is_audio {
+        let class = props.get("class").map_or("", String::as_str);
+        let stream_type = if class.contains("AudioButton") || prefix.starts_with("audio_") {
             StreamLabelType::Audio
-        } else {
+        } else if class.contains("SubtitleButton") || prefix.starts_with("subtitle_") {
             StreamLabelType::Subtitle
+        } else {
+            continue;
         };
-
         // An entry may name both streams of a menu choice: only its own type's number is its
         // slot; the other type's language still tells its language.
         let (nums, langs) = match stream_type {
@@ -421,8 +330,7 @@ fn parse_menu_base_text(text: &str) -> Vec<StreamLabel> {
         };
 
         // Qualifier (SDH/Forced) is a subtitle-only concept. Gate on the
-        // RESOLVED type, not the raw is_subtitle flag, so an entry that
-        // resolved to Audio never carries a subtitle qualifier.
+        // resolved type: an entry that resolved to Audio never carries one.
         let qualifier = if stream_type == StreamLabelType::Subtitle {
             vocab::qualifier(&name)
         } else {
@@ -433,19 +341,13 @@ fn parse_menu_base_text(text: &str) -> Vec<StreamLabel> {
         let language = langs
             .iter()
             .find_map(|k| props.get(*k))
-            .cloned()
-            .unwrap_or_default();
+            .map_or("", String::as_str);
 
         labels.push(StreamLabel {
-            stream_id: None,
-            stream_number: stream_num,
-            stream_type,
-            language,
             name: super::label_text(&name),
             purpose,
             qualifier,
-            codec_hint: String::new(),
-            variant: String::new(),
+            ..StreamLabel::slot(stream_type, stream_num, language)
         });
     }
 

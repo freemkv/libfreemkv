@@ -8,7 +8,7 @@
 //! No external deps beyond `std`. No `unsafe`. No panics on malformed input — every parse fault
 //! is a typed [`Error`].
 
-use crate::bytes::be32;
+use crate::bytes::{be16_at, be32_at};
 
 const CLASS_MAGIC: u32 = 0xCAFEBABE;
 
@@ -491,64 +491,38 @@ fn read_constant_pool(r: &mut Reader<'_>) -> Result<ConstantPool> {
 // Decode JVM "modified UTF-8" (JVMS §4.4.7): like UTF-8 but U+0000 is 0xC0 0x80, and
 // supplementary chars are two 3-byte surrogate halves, combined here into one char.
 fn decode_modified_utf8(bytes: &[u8]) -> std::result::Result<String, ()> {
+    let low6 = |b: u8| u32::from(b & 0x3F);
     let mut out = String::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let b0 = bytes[i];
-        if b0 == 0 {
-            // Spec disallows raw 0x00 in modified UTF-8; reject.
-            return Err(());
-        }
-        if b0 < 0x80 {
-            out.push(b0 as char);
-            i += 1;
-        } else if (b0 & 0xE0) == 0xC0 {
-            // 2-byte sequence
-            if i + 1 >= bytes.len() {
-                return Err(());
-            }
-            let b1 = bytes[i + 1];
-            if (b1 & 0xC0) != 0x80 {
-                return Err(());
-            }
-            let cp = (((b0 & 0x1F) as u32) << 6) | ((b1 & 0x3F) as u32);
-            // Modified UTF-8 special: 0xC0 0x80 → U+0000.
-            if let Some(c) = char::from_u32(cp) {
-                out.push(c);
-            } else {
-                return Err(());
-            }
-            i += 2;
-        } else if (b0 & 0xF0) == 0xE0 {
-            // 3-byte sequence (BMP only in modified UTF-8)
-            if i + 2 >= bytes.len() {
-                return Err(());
-            }
-            let b1 = bytes[i + 1];
-            let b2 = bytes[i + 2];
-            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 {
-                return Err(());
-            }
-            let cp =
-                (((b0 & 0x0F) as u32) << 12) | (((b1 & 0x3F) as u32) << 6) | ((b2 & 0x3F) as u32);
-            i += 3;
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let (cp, len) = match *rest {
+            // A raw 0x00 is not allowed: it falls to the last arm.
+            [b @ 0x01..=0x7F, ..] => (u32::from(b), 1),
+            // U+0000 is 0xC0 0x80.
+            [b0 @ 0xC0..=0xDF, b1 @ 0x80..=0xBF, ..] => ((u32::from(b0 & 0x1F) << 6) | low6(b1), 2),
             // A high surrogate followed by a low one is one supplementary char.
-            if (0xD800..0xDC00).contains(&cp)
-                && let [0xED, b1 @ 0xB0..=0xBF, b2 @ 0x80..=0xBF, ..] = &bytes[i..]
-            {
-                let low = 0xD000 | (((b1 & 0x3F) as u32) << 6) | ((b2 & 0x3F) as u32);
-                if let Some(c) = char::from_u32(0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00)) {
-                    out.push(c);
-                    i += 3;
-                    continue;
-                }
+            [
+                0xED,
+                h1 @ 0xA0..=0xAF,
+                h2 @ 0x80..=0xBF,
+                0xED,
+                l1 @ 0xB0..=0xBF,
+                l2 @ 0x80..=0xBF,
+                ..,
+            ] => {
+                let high = (u32::from(h1 & 0x0F) << 6) | low6(h2);
+                let low = (u32::from(l1 & 0x0F) << 6) | low6(l2);
+                (0x10000 + ((high << 10) | low), 6)
             }
-            // A lone surrogate is invalid in Rust: replacement char, not an error.
-            out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-        } else {
-            // 4-byte or higher: not valid in modified UTF-8.
-            return Err(());
-        }
+            [b0 @ 0xE0..=0xEF, b1 @ 0x80..=0xBF, b2 @ 0x80..=0xBF, ..] => {
+                ((u32::from(b0 & 0x0F) << 12) | (low6(b1) << 6) | low6(b2), 3)
+            }
+            // Cut short, a bad continuation byte, or a lead byte modified UTF-8 does not have.
+            _ => return Err(()),
+        };
+        // A lone surrogate is invalid in Rust: replacement char, not an error.
+        out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+        rest = &rest[len..];
     }
     Ok(out)
 }
@@ -623,11 +597,7 @@ impl Instruction<'_> {
     /// Operand as a big-endian u16 (e.g. ldc_w/new/getstatic cp index,
     /// branch offset for if*/goto).
     pub fn operand_u16(&self) -> Option<u16> {
-        if self.operands.len() >= 2 {
-            Some(u16::from_be_bytes([self.operands[0], self.operands[1]]))
-        } else {
-            None
-        }
+        be16_at(self.operands, 0)
     }
 
     /// For instructions whose operand is a constant-pool index — ldc,
@@ -678,62 +648,45 @@ impl<'a> Iterator for Instructions<'a> {
 /// the variable-length `tableswitch`, `lookupswitch`, and `wide`.
 fn instruction_size(code: &[u8], pc: usize) -> Option<usize> {
     let op = *code.get(pc)?;
-    // Fixed-size opcodes use a precomputed table; the few variable-size
-    // ones get special cases below.
-    if let Some(sz) = FIXED_SIZE[op as usize] {
-        return Some(sz as usize);
-    }
-    match op {
-        TABLESWITCH => {
-            // 1 opcode byte + 0..3 padding bytes (align to 4-byte boundary
-            // from start of method) + 4 default + 4 low + 4 high + 4*(high-low+1)
-            let padded_start = (pc + 1 + 3) & !3;
-            if padded_start + 12 > code.len() {
-                return None;
-            }
-            let default_offset_pos = padded_start;
-            let low = be32(code, default_offset_pos + 4) as i32;
-            let high = be32(code, default_offset_pos + 8) as i32;
-            if high < low {
-                return None;
-            }
-            // `high - low + 1` can overflow i32 for adversarial bytecode, so widen
-            // to i64 before adding; the product/sum below saturate so they can't
-            // overflow usize on a 32-bit target either.
-            let entries = (high as i64 - low as i64 + 1) as u64;
-            let table_bytes = entries.saturating_mul(4);
-            let base = (padded_start - pc + 12) as u64;
-            usize::try_from(base.saturating_add(table_bytes)).ok()
+    Some(match op {
+        // Constants, one-byte loads and stores, array access, stack, math, conversions,
+        // comparisons, returns.
+        NOP..=DCONST_1 | 0x1A..=SALOAD | 0x3B..=LXOR | I2L..=DCMPG | IRETURN..=RETURN => 1,
+        ARRAYLENGTH | ATHROW | MONITORENTER | MONITOREXIT => 1,
+        // Reserved: breakpoint, impdep1, impdep2.
+        0xCA | 0xFE | 0xFF => 1,
+        BIPUSH | LDC | ILOAD..=ALOAD | ISTORE..=ASTORE | RET | NEWARRAY => 2,
+        SIPUSH | LDC_W | LDC2_W | IINC | NEW | ANEWARRAY | CHECKCAST | INSTANCEOF => 3,
+        // Branches with a 2-byte offset (0xA8 is jsr), then field access and the 3-byte invokes.
+        IFEQ..=0xA8 | IFNULL | IFNONNULL | GETSTATIC..=INVOKESTATIC => 3,
+        // 2-byte cp index, 1 byte of dimensions.
+        MULTIANEWARRAY => 4,
+        // 2-byte cp index and two more bytes; 0xC9 is jsr_w.
+        INVOKEINTERFACE | INVOKEDYNAMIC | GOTO_W | 0xC9 => 5,
+        TABLESWITCH | LOOKUPSWITCH => {
+            // 0..3 padding bytes align the operands to 4 from the start of the method. First
+            // comes the default offset (word 0).
+            let start = (pc + 4) & !3;
+            let word = |n: usize| be32_at(code, start + 4 * n).map(|w| i64::from(w as i32));
+            // The words before the table, and in it: `high - low + 1` offsets, or `npairs`
+            // pairs. Both counts come from the disc; neither can overflow an i64.
+            let (head, table) = if op == TABLESWITCH {
+                let (high, low) = (word(2)?, word(1)?);
+                (3, (high >= low).then_some(high - low + 1)?)
+            } else {
+                (2, 2 * word(1)?)
+            };
+            let table = usize::try_from(table).ok()?.checked_mul(4)?;
+            (start - pc + 4 * head).checked_add(table)?
         }
-        LOOKUPSWITCH => {
-            let padded_start = (pc + 1 + 3) & !3;
-            if padded_start + 8 > code.len() {
-                return None;
-            }
-            let npairs = be32(code, padded_start + 4) as i32;
-            if npairs < 0 {
-                return None;
-            }
-            // Saturating product/sum so an attacker-supplied npairs cannot
-            // overflow usize on a 32-bit target.
-            let pair_bytes = (npairs as u64).saturating_mul(8);
-            let base = (padded_start - pc + 8) as u64;
-            usize::try_from(base.saturating_add(pair_bytes)).ok()
-        }
-        WIDE => {
-            // `wide` prefixes one of: iload/lload/fload/dload/aload/
-            // istore/lstore/fstore/dstore/astore/ret  → 4 total bytes
-            // or `iinc`                                → 6 total bytes
-            let next = *code.get(pc + 1)?;
-            match next {
-                IINC => Some(6),
-                ILOAD | LLOAD | FLOAD | DLOAD | ALOAD | ISTORE | LSTORE | FSTORE | DSTORE
-                | ASTORE | RET => Some(4),
-                _ => None,
-            }
-        }
-        _ => None, // unknown opcode → halt iteration
-    }
+        // `wide` prefixes a load, a store or `ret` (4 bytes in all), or `iinc` (6).
+        WIDE => match *code.get(pc + 1)? {
+            IINC => 6,
+            ILOAD..=ALOAD | ISTORE..=ASTORE | RET => 4,
+            _ => return None,
+        },
+        _ => return None, // unknown opcode → halt iteration
+    })
 }
 
 // Opcode table: named opcode constants for the ones we walk in the parser.
@@ -757,9 +710,6 @@ pub const FLOAD: u8 = 0x17;
 pub const DLOAD: u8 = 0x18;
 pub const ALOAD: u8 = 0x19;
 pub const ISTORE: u8 = 0x36;
-pub const LSTORE: u8 = 0x37;
-pub const FSTORE: u8 = 0x38;
-pub const DSTORE: u8 = 0x39;
 pub const ASTORE: u8 = 0x3A;
 pub const IASTORE: u8 = 0x4F;
 pub const AASTORE: u8 = 0x53;
@@ -838,103 +788,6 @@ pub const MONITOREXIT: u8 = 0xC3;
 pub const IFNULL: u8 = 0xC6;
 pub const IFNONNULL: u8 = 0xC7;
 pub const GOTO_W: u8 = 0xC8;
-
-/// Fixed instruction sizes (opcode + operand bytes). `None` means the
-/// opcode is either variable-length (see `instruction_size`) or
-/// unallocated / reserved.
-const FIXED_SIZE: [Option<u8>; 256] = {
-    let mut t = [None; 256];
-    // 0x00..0x0F: constant stack ops
-    let one = Some(1u8);
-    let mut i = 0x00u16;
-    while i <= 0x0F {
-        t[i as usize] = one;
-        i += 1;
-    }
-    t[0x10] = Some(2); // bipush
-    t[0x11] = Some(3); // sipush
-    t[0x12] = Some(2); // ldc
-    t[0x13] = Some(3); // ldc_w
-    t[0x14] = Some(3); // ldc2_w
-    // 0x15..0x19: iload/lload/fload/dload/aload  (each 2 bytes)
-    let two = Some(2u8);
-    let mut i = 0x15u16;
-    while i <= 0x19 {
-        t[i as usize] = two;
-        i += 1;
-    }
-    // 0x1A..0x35: iload_0..aload_3 + iaload..saload (1 byte each)
-    let mut i = 0x1Au16;
-    while i <= 0x35 {
-        t[i as usize] = one;
-        i += 1;
-    }
-    // 0x36..0x3A: istore/lstore/fstore/dstore/astore (2 bytes)
-    let mut i = 0x36u16;
-    while i <= 0x3A {
-        t[i as usize] = two;
-        i += 1;
-    }
-    // 0x3B..0x83: istore_0..astore_3 + array stores + stack + math (1 byte)
-    let mut i = 0x3Bu16;
-    while i <= 0x83 {
-        t[i as usize] = one;
-        i += 1;
-    }
-    t[0x84] = Some(3); // iinc
-    // 0x85..0x98: type conversions + comparisons (1 byte)
-    let mut i = 0x85u16;
-    while i <= 0x98 {
-        t[i as usize] = one;
-        i += 1;
-    }
-    // 0x99..0xA6: ifeq..if_acmpne (3 bytes — 2-byte branch offset)
-    let three = Some(3u8);
-    let mut i = 0x99u16;
-    while i <= 0xA6 {
-        t[i as usize] = three;
-        i += 1;
-    }
-    t[0xA7] = Some(3); // goto
-    t[0xA8] = Some(3); // jsr
-    t[0xA9] = Some(2); // ret
-    // 0xAA, 0xAB: tableswitch / lookupswitch — variable, handled separately
-    // 0xAC..0xB1: returns (1 byte)
-    let mut i = 0xACu16;
-    while i <= 0xB1 {
-        t[i as usize] = one;
-        i += 1;
-    }
-    // 0xB2..0xB8: getstatic/putstatic/getfield/putfield + invokes (3 bytes)
-    let mut i = 0xB2u16;
-    while i <= 0xB8 {
-        t[i as usize] = three;
-        i += 1;
-    }
-    t[0xB9] = Some(5); // invokeinterface: 2-byte cp + 1-byte count + 1-byte 0
-    t[0xBA] = Some(5); // invokedynamic: 2-byte cp + 2 bytes 0
-    t[0xBB] = Some(3); // new
-    t[0xBC] = Some(2); // newarray
-    t[0xBD] = Some(3); // anewarray
-    t[0xBE] = Some(1); // arraylength
-    t[0xBF] = Some(1); // athrow
-    t[0xC0] = Some(3); // checkcast
-    t[0xC1] = Some(3); // instanceof
-    t[0xC2] = Some(1); // monitorenter
-    t[0xC3] = Some(1); // monitorexit
-    // 0xC4: wide — variable, handled separately
-    t[0xC5] = Some(4); // multianewarray: 2-byte cp + 1 byte dimensions
-    t[0xC6] = Some(3); // ifnull
-    t[0xC7] = Some(3); // ifnonnull
-    t[0xC8] = Some(5); // goto_w
-    t[0xC9] = Some(5); // jsr_w
-    // 0xCA: breakpoint (reserved, 1 byte)
-    t[0xCA] = Some(1);
-    // 0xFE / 0xFF: impdep1 / impdep2 (reserved, 1 byte)
-    t[0xFE] = Some(1);
-    t[0xFF] = Some(1);
-    t
-};
 
 #[cfg(test)]
 fn opcode_name(op: u8) -> &'static str {
@@ -1021,12 +874,7 @@ impl<'a> Reader<'a> {
     }
 
     fn u8(&mut self, needed: &'static str) -> Result<u8> {
-        let b = *self
-            .data
-            .get(self.pos)
-            .ok_or(Error::UnexpectedEof { needed })?;
-        self.pos += 1;
-        Ok(b)
+        self.take(needed).map(u8::from_be_bytes)
     }
 
     fn take<const N: usize>(&mut self, needed: &'static str) -> Result<[u8; N]> {
@@ -1056,17 +904,11 @@ impl<'a> Reader<'a> {
         self.u64(needed).map(|v| v as i64)
     }
 
+    // `n` is attacker-supplied (a JVMS u4/u2 length): `pos + n`, which can wrap on a 32-bit
+    // target, is never formed before `n` bytes are known to be there.
     fn slice(&mut self, n: usize, needed: &'static str) -> Result<&'a [u8]> {
-        // `n` is attacker-supplied (a JVMS u4/u2 length), so unlike the fixed-width
-        // readers above, `self.pos + n` can wrap on a 32-bit target and pass a naive
-        // bounds check. checked_add turns an out-of-range length into an EOF error.
-        let Some(end) = self.pos.checked_add(n) else {
-            return Err(Error::UnexpectedEof { needed });
-        };
-        if end > self.data.len() {
-            return Err(Error::UnexpectedEof { needed });
-        }
-        let s = &self.data[self.pos..self.pos + n];
+        let s = self.data.get(self.pos..).and_then(|rest| rest.get(..n));
+        let s = s.ok_or(Error::UnexpectedEof { needed })?;
         self.pos += n;
         Ok(s)
     }

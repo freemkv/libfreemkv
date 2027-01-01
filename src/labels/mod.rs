@@ -82,6 +82,23 @@ pub struct StreamLabel {
     pub variant: String,
 }
 
+impl StreamLabel {
+    // A label for STN slot `stream_number` of one list that states nothing but a language.
+    fn slot(stream_type: StreamLabelType, stream_number: u16, language: impl Into<String>) -> Self {
+        StreamLabel {
+            stream_id: None,
+            stream_number,
+            stream_type,
+            language: language.into(),
+            name: String::new(),
+            purpose: LabelPurpose::Normal,
+            qualifier: LabelQualifier::None,
+            codec_hint: String::new(),
+            variant: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StreamLabelType {
     Audio,
@@ -247,9 +264,13 @@ impl ParseResult {
     /// Convenience for the common "I parsed N labels with full schema
     /// coverage" case.
     pub fn high(labels: Vec<StreamLabel>) -> Self {
+        Self::authored(labels, Confidence::High)
+    }
+
+    fn authored(labels: Vec<StreamLabel>, confidence: Confidence) -> Self {
         ParseResult {
             labels,
-            confidence: Confidence::High,
+            confidence,
             evidence: EvidenceKind::Authored,
             feature_playlist: None,
         }
@@ -257,23 +278,13 @@ impl ParseResult {
 
     /// Convenience for "I matched but had to fall back on some fields".
     pub fn medium(labels: Vec<StreamLabel>) -> Self {
-        ParseResult {
-            labels,
-            confidence: Confidence::Medium,
-            evidence: EvidenceKind::Authored,
-            feature_playlist: None,
-        }
+        Self::authored(labels, Confidence::Medium)
     }
 
     /// Convenience for labels that are a floor or a guess: spec-derived language and codec,
     /// menu-art hints, or a decode that lost sync. A `medium` or `high` result always wins.
     pub fn low(labels: Vec<StreamLabel>) -> Self {
-        ParseResult {
-            labels,
-            confidence: Confidence::Low,
-            evidence: EvidenceKind::Authored,
-            feature_playlist: None,
-        }
+        Self::authored(labels, Confidence::Low)
     }
 
     /// Mark these labels as structure-derived (the gap-fill floor kind).
@@ -333,33 +344,27 @@ fn apply_with_jar_cache(
     titles: &mut [DiscTitle],
 ) -> Option<FeaturePlaylistHint> {
     let (labels, winner_hint) =
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| extract(reader, udf))) {
-            Ok(r) => r,
-            Err(payload) => {
-                tracing::warn!(
-                    panic = %panic_message(payload.as_ref()),
-                    "label extraction panicked; streams left unlabelled"
-                );
-                Default::default()
-            }
-        };
+        or_default_on_panic("label extraction panicked; streams left unlabelled", || {
+            extract(reader, udf)
+        });
     if !labels.is_empty() {
         apply_labels(&labels, titles);
     }
     // The feature hint rides its own pass, independent of whether any parser
     // produced labels (like bdmt): a jar-only disc still yields a hint. Wrapped
     // separately so a menu-walk fault can't lose an already-extracted hint.
-    let hint = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    or_default_on_panic("feature-hint resolution panicked; no hint", || {
         resolve_feature_hint(reader, udf, winner_hint, titles)
-    }))
-    .unwrap_or_else(|payload| {
-        tracing::warn!(
-            panic = %panic_message(payload.as_ref()),
-            "feature-hint resolution panicked; no hint"
-        );
-        None
-    });
-    hint.filter(|h| !h.is_empty())
+    })
+    .filter(|h| !h.is_empty())
+}
+
+// `work`'s result; when it panics, a warning that says `lost` and the empty result.
+fn or_default_on_panic<T: Default>(lost: &str, work: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|payload| {
+        tracing::warn!(panic = %panic_message(payload.as_ref()), "{lost}");
+        T::default()
+    })
 }
 
 // A caught panic's message, control characters escaped (it can carry disc-derived text).
@@ -813,25 +818,20 @@ pub(crate) fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle]) {
                         // Trust the parser's `codec_hint` ONLY when consistent with the
                         // stream's actual codec (it may be richer, e.g. "Dolby Atmos" on
                         // TrueHD); if it CONTRADICTS, derive from the stream itself.
-                        let codec_desc = if label.codec_hint.is_empty() && label.variant.is_empty()
-                        {
+                        let hint = &label.codec_hint;
+                        let codec_desc = if hint.is_empty() && label.variant.is_empty() {
                             // No codec hint — leave for fill_defaults.
                             std::borrow::Cow::Borrowed("")
-                        } else if label.codec_hint.is_empty() {
-                            // Only a variant.
-                            generate_audio_label(&a.codec, channels, a.secondary)
-                        } else if !codec_hint_consistent(&label.codec_hint, &a.codec) {
-                            // Hint contradicts the stream (mis-bound / shuffled):
-                            // derive from the stream itself.
-                            generate_audio_label(&a.codec, channels, a.secondary)
-                        } else if codec_hint_adds_detail(&label.codec_hint) {
+                        } else if codec_hint_adds_detail(hint)
+                            && codec_hint_consistent(hint, &a.codec)
+                        {
                             // Consistent AND richer than the spec codec can express
                             // (e.g. "Dolby Atmos", "DTS:X") — keep the parser's hint.
-                            std::borrow::Cow::Owned(label.codec_hint.clone())
+                            std::borrow::Cow::Owned(hint.clone())
                         } else {
-                            // Consistent but a plain codec/channel restatement —
-                            // normalize to the stream's own marketing descriptor so
-                            // styling is uniform across tracks.
+                            // Only a variant, a hint that contradicts the stream (mis-bound /
+                            // shuffled), or a plain codec/channel restatement: the stream's own
+                            // marketing descriptor, so styling is uniform across tracks.
                             generate_audio_label(&a.codec, channels, a.secondary)
                         };
 
@@ -1210,10 +1210,27 @@ fn run_parser(parse: ParseFn, reader: &mut dyn SectorSource, udf: &UdfFs) -> Opt
     Some(result)
 }
 
+// What the whole registry made of a disc.
+struct RegistryRun {
+    // Every parser whose discriminator matched, in registry order.
+    detected: Vec<&'static str>,
+    // The parser whose labels were taken.
+    selected: Option<(&'static str, Confidence)>,
+    labels: Vec<StreamLabel>,
+    // How many of `labels` the MPLS floor added.
+    gap_fill_added: usize,
+    hint: Option<FeaturePlaylistHint>,
+}
+
 fn extract(
     reader: &mut dyn SectorSource,
     udf: &UdfFs,
 ) -> (Vec<StreamLabel>, Option<FeaturePlaylistHint>) {
+    let run = run_registry(reader, udf);
+    (run.labels, run.hint)
+}
+
+fn run_registry(reader: &mut dyn SectorSource, udf: &UdfFs) -> RegistryRun {
     let mut candidates: Vec<(&'static str, ParseResult)> = Vec::new();
     let mut detected: Vec<&'static str> = Vec::new();
     for (name, detect, parse) in PARSERS {
@@ -1222,57 +1239,52 @@ fn extract(
         }
         tracing::info!(parser = name, "label parser detected");
         detected.push(name);
-        let Some(result) = run_parser(*parse, reader, udf) else {
-            continue;
-        };
-        if result.labels.is_empty()
-            && result
-                .feature_playlist
-                .as_ref()
-                .is_none_or(|h| h.is_empty())
-        {
-            continue;
-        }
-        candidates.push((name, result));
+        candidates.extend(run_parser(*parse, reader, udf).map(|result| (*name, result)));
     }
-    // One tie-break rule, one implementation. `select_result` regression-tests a
-    // past bug where the LAST equal-confidence parser won instead of the first.
     // Array order encodes trust (hand-vetted parsers before generic BD-J ones).
-    let best = select_index(&candidates).map(|i| candidates.remove(i));
-    let (_, evidence, mut labels, feature_playlist) = match best {
-        Some((n, r)) => {
-            tracing::info!(
-                parser = n,
-                confidence = ?r.confidence,
-                label_count = r.labels.len(),
-                "label parser selected",
-            );
-            (n, r.evidence, r.labels, r.feature_playlist)
+    let Some((name, best)) = select_index(&candidates).map(|i| candidates.remove(i)) else {
+        if detected.is_empty() {
+            tracing::info!("no label parser matched");
+        } else {
+            tracing::info!(?detected, "label parsers detected but produced no labels");
         }
-        None => {
-            if detected.is_empty() {
-                tracing::info!("no label parser matched");
-            } else {
-                tracing::info!(?detected, "label parsers detected but produced no labels");
-            }
-            return (Vec::new(), best_hint(&candidates));
-        }
+        return RegistryRun {
+            detected,
+            selected: None,
+            labels: Vec::new(),
+            gap_fill_added: 0,
+            hint: best_hint(&candidates),
+        };
     };
+    let mut labels = best.labels;
+    let authored = labels.len();
+    tracing::info!(
+        parser = name,
+        confidence = ?best.confidence,
+        label_count = authored,
+        "label parser selected",
+    );
 
     // The MPLS floor: framework parsers under-yield on multi-track discs, only
     // shipping editorial labels for "interesting" streams (Atmos, SDH). MPLS
     // names every stream a playlist references (parsed once, in the loop above).
-    if floors_with_mpls(evidence)
+    if floors_with_mpls(best.evidence)
         && let Some(floor) = structural_floor(&candidates)
     {
         merge_mpls_floor(&mut labels, &floor.labels);
     }
 
-    // The feature hint is separate evidence: a parser that lost on labels may still name it.
-    let hint = feature_playlist
-        .filter(|h| !h.is_empty())
-        .or_else(|| best_hint(&candidates));
-    (labels, hint)
+    RegistryRun {
+        detected,
+        selected: Some((name, best.confidence)),
+        gap_fill_added: labels.len() - authored,
+        labels,
+        // The feature hint is separate evidence: a parser that lost on labels may still name it.
+        hint: best
+            .feature_playlist
+            .filter(|h| !h.is_empty())
+            .or_else(|| best_hint(&candidates)),
+    }
 }
 
 // The hint of the most confident candidate that has one, the first on a tie.
@@ -1300,8 +1312,7 @@ fn hint_alone(udf: &UdfFs, hint: Option<FeaturePlaylistHint>) -> Option<ParseRes
 }
 
 /// Whether a chosen parser's labels get the MPLS floor merged in: every
-/// non-structural result (a structural one IS the floor). Shared by `extract()`
-/// and `analyze()` so the two merges cannot drift.
+/// non-structural result (a structural one IS the floor).
 fn floors_with_mpls(evidence: EvidenceKind) -> bool {
     evidence != EvidenceKind::Structural
 }
@@ -1366,15 +1377,8 @@ fn type_tag(t: StreamLabelType) -> u8 {
     }
 }
 
-// Pick the winning parser result: highest Confidence among non-empty results, earliest array
-// position wins ties (matches extract()'s scan).
-fn select_result<'a>(
-    results: &'a [(&'static str, ParseResult)],
-) -> Option<&'a (&'static str, ParseResult)> {
-    select_index(results).map(|i| &results[i])
-}
-
-// The index `select_result` picks, so `extract` can take the winner out instead of cloning it.
+// The winning parser result: highest Confidence among non-empty results, earliest array
+// position wins ties.
 fn select_index(results: &[(&'static str, ParseResult)]) -> Option<usize> {
     results
         .iter()
@@ -1388,9 +1392,8 @@ fn select_index(results: &[(&'static str, ParseResult)]) -> Option<usize> {
 /// labels it emitted, and the inventory of files under `/BDMV/JAR/*/`
 /// that the discriminators looked at. Intended for `freemkv-tools
 /// labels-analyze` and corpus regression tooling, not production code
-/// paths. The matching/parsing logic is identical to [`extract`]; only
-/// the return shape is richer (includes confidence, all detected
-/// parsers, and any parsers that produced empty results).
+/// paths. It is the same registry run as [`apply`]'s; only the return shape
+/// is richer (includes confidence and all detected parsers).
 #[doc(hidden)]
 pub fn analyze(reader: &mut dyn SectorSource, udf: &UdfFs) -> LabelAnalysis {
     jar::with_jar_cache(|| analyze_cached(reader, udf))
@@ -1398,55 +1401,7 @@ pub fn analyze(reader: &mut dyn SectorSource, udf: &UdfFs) -> LabelAnalysis {
 
 fn analyze_cached(reader: &mut dyn SectorSource, udf: &UdfFs) -> LabelAnalysis {
     let inventory = jar_inventory(udf);
-    let mut parsers_detected: Vec<&'static str> = Vec::new();
-    let mut all_results: Vec<(&'static str, ParseResult)> = Vec::new();
-
-    for (name, detect, parse) in PARSERS {
-        if !detect(reader, udf) {
-            continue;
-        }
-        tracing::info!(parser = name, "label parser detected");
-        parsers_detected.push(name);
-        if let Some(r) = run_parser(*parse, reader, udf) {
-            all_results.push((name, r));
-        }
-    }
-
-    // Selection logic mirrors `extract`: highest confidence + non-empty,
-    // with first-in-array-order winning on a confidence tie.
-    let chosen = select_result(&all_results);
-
-    let (parser, confidence, chosen_evidence, mut labels) = match chosen {
-        Some((name, r)) => (
-            Some(*name),
-            Some(r.confidence),
-            Some(r.evidence),
-            r.labels.clone(),
-        ),
-        None => (None, None, None, Vec::new()),
-    };
-
-    // The MPLS floor: same merge as `extract()`. Skipped when MPLS was itself
-    // the chosen parser (its labels ARE the labels).
-    let gap_fill_added = if chosen_evidence.is_some_and(floors_with_mpls) {
-        let before = labels.len();
-        // The registry loop above already parsed MPLS; reuse that result.
-        if let Some(floor) = structural_floor(&all_results) {
-            merge_mpls_floor(&mut labels, &floor.labels);
-        }
-        labels.len().saturating_sub(before)
-    } else {
-        0
-    };
-
-    if parsers_detected.is_empty() {
-        tracing::info!("no label parser matched");
-    } else if parser.is_none() {
-        tracing::info!(
-            detected = ?parsers_detected,
-            "label parsers detected but produced no labels"
-        );
-    }
+    let run = run_registry(reader, udf);
 
     // bdmt runs independently of the parser registry: it's disc-level metadata
     // (localized titles, box-set position), not per-stream labels, so "highest
@@ -1460,13 +1415,13 @@ fn analyze_cached(reader: &mut dyn SectorSource, udf: &UdfFs) -> LabelAnalysis {
     let chapter_summary = collect_chapter_summary(reader, udf);
 
     LabelAnalysis {
-        parser,
-        parsers_detected,
-        confidence,
+        parser: run.selected.map(|(name, _)| name),
+        parsers_detected: run.detected,
+        confidence: run.selected.map(|(_, confidence)| confidence),
         jar_inventory: inventory,
-        labels,
+        labels: run.labels,
         disc_metadata,
-        gap_fill_added,
+        gap_fill_added: run.gap_fill_added,
         chapter_summary,
     }
 }
@@ -1474,14 +1429,7 @@ fn analyze_cached(reader: &mut dyn SectorSource, udf: &UdfFs) -> LabelAnalysis {
 // Scan /BDMV/PLAYLIST/*.mpls for a chapter-count + duration row per playlist, sorted by
 // filename. Unparseable/markless entries silently dropped.
 fn collect_chapter_summary(reader: &mut dyn SectorSource, udf: &UdfFs) -> Vec<ChapterSummary> {
-    let Some(playlist_dir) = udf.find_dir("/BDMV/PLAYLIST") else {
-        return Vec::new();
-    };
-    let mut files: Vec<&crate::udf::DirEntry> = playlist_dir
-        .entries
-        .iter()
-        .filter(|e| !e.is_dir && e.name.to_ascii_lowercase().ends_with(".mpls"))
-        .collect();
+    let mut files: Vec<_> = dir_files(udf, "/BDMV/PLAYLIST", ".mpls").collect();
     files.sort_by(|a, b| a.name.cmp(&b.name));
 
     let mut out: Vec<ChapterSummary> = Vec::new();
@@ -1629,6 +1577,29 @@ impl ReadBudget {
         let limit = whole.then_some(size as usize);
         Some(udf.read_entry_limited(reader, entry, limit))
     }
+}
+
+// Whether `name` ends with `ext` (lower case), in any case: discs use both. Compared on a
+// lowercased copy, never by slicing: UDF names are lossily decoded, so the cut may fall inside
+// a multi-byte replacement char.
+fn has_extension(name: &str, ext: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(ext)
+}
+
+fn is_file(e: &crate::udf::DirEntry, ext: &str) -> bool {
+    !e.is_dir && has_extension(&e.name, ext)
+}
+
+/// The `*<ext>` files directly under `dir`, in directory order; none when there is no such folder.
+pub(crate) fn dir_files<'a>(
+    udf: &'a UdfFs,
+    dir: &str,
+    ext: &'a str,
+) -> impl Iterator<Item = &'a crate::udf::DirEntry> + use<'a> {
+    udf.find_dir(dir)
+        .into_iter()
+        .flat_map(|d| &d.entries)
+        .filter(move |e| is_file(e, ext))
 }
 
 /// Check if a file exists in any BDMV/JAR subdirectory.

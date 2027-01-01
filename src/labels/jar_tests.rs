@@ -242,6 +242,7 @@ fn try_each_resource_reads_non_class_entries_and_skips_classes() {
 
 #[test]
 fn is_jar_matches_files_with_a_case_insensitive_extension() {
+    let is_jar = |e: &crate::udf::DirEntry| crate::labels::is_file(e, ".jar");
     let entry = |name: &str, is_dir| crate::udf::DirEntry {
         name: name.to_string(),
         is_dir,
