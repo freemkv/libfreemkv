@@ -124,6 +124,12 @@ impl SampleRef {
     fn in_file(&self, file_len: u64) -> bool {
         (self.offset.checked_add(u64::from(self.size))).is_some_and(|end| end <= file_len)
     }
+
+    // Whether the sample can be read: whole in a file of `file_len` bytes and under the buffer
+    // cap.
+    fn readable(&self, file_len: u64) -> bool {
+        self.in_file(file_len) && u64::from(self.size) <= MAX_ALLOC_BYTES
+    }
 }
 
 impl TrackTables {
@@ -148,7 +154,12 @@ impl TrackTables {
         let offset = at.offset;
         // `offset`/`size` are untrusted; saturate so a crafted co64 offset near u64::MAX
         // can't overflow-panic (read() leaves it out).
-        at.offset = offset.saturating_add(u64::from(size));
+        // After an impossible size the rest of the chunk has no known place.
+        at.offset = if u64::from(size) > MAX_ALLOC_BYTES {
+            u64::MAX
+        } else {
+            offset.saturating_add(u64::from(size))
+        };
         at.in_chunk += 1;
         if at.in_chunk >= per {
             at.chunk += 1;
@@ -367,7 +378,8 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 }
                 StsdInfo::unknown()
             });
-            let over = config_over || config.as_ref().is_some_and(|c| c.len() > config_left);
+            let over = config_over
+                || (config.as_ref()).is_some_and(|c| c.len() > config_left.min(MAX_CONFIG));
             let config = config.filter(|_| !over);
             config_left -= config.as_ref().map_or(0, Vec::len);
             if over {
@@ -376,6 +388,19 @@ impl<R: Read + Seek> Mp4Reader<R> {
                     code = crate::error::E_MP4_INVALID,
                     track = track_idx,
                     "mp4: codec configuration is too large; it is left out"
+                );
+                damage.hit(0);
+            }
+            if matches!(handler, Some(h) if &h == b"vide")
+                && matches!(codec, Codec::H264 | Codec::Hevc)
+                && config.is_none()
+                && !over
+            {
+                tracing::warn!(
+                    target: "mux",
+                    code = crate::error::E_MP4_INVALID,
+                    track = track_idx,
+                    "mp4: video track has no codec configuration; it may not decode"
                 );
                 damage.hit(0);
             }
@@ -607,16 +632,16 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 edit_ticks: 0,
                 timescale,
             };
-            // Samples past the end of a cut file are counted here and left out by `read`.
+            // Samples that cannot be read are counted here and left out by `read`.
             let mut at = At::default();
             let (mut in_file, mut cut, mut cut_bytes) = (0u64, 0u64, 0u64);
             while let Some(s) = samples.next(&mut at) {
                 let size = u64::from(s.size);
-                if s.in_file(file_len) {
+                if s.readable(file_len) {
                     in_file = in_file.saturating_add(size);
                 } else {
                     cut += 1;
-                    cut_bytes = cut_bytes.saturating_add(size);
+                    cut_bytes = cut_bytes.saturating_add(size.min(file_len));
                 }
             }
             if in_file > bytes_left {
@@ -635,7 +660,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
                     track = track_idx,
                     samples = cut,
                     bytes = cut_bytes,
-                    "mp4: the file ends before these samples; they are left out"
+                    "mp4: samples end past the file or are too large; they are left out"
                 );
                 damage.hit(cut_bytes);
             }
@@ -644,8 +669,9 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 let found = match a.codec {
                     // ISO 11172-3 layer field: `Mp3` from the esds OTI covers Layers I-III.
                     Codec::Mp3 => mpeg_audio_layer(&mut file, file_len, first.offset),
-                    // A `dtsh`/`dtsl` entry does not say which DTS-HD: the first sample does.
-                    Codec::Dts if dts_hd == Some(true) => {
+                    // A `dtsh`, `dtsl` or `mp4a` entry does not say which DTS: the first sample
+                    // does.
+                    Codec::Dts if dts_hd != Some(false) => {
                         dts_hd_variant(&mut file, file_len, first.offset, first.size)
                     }
                     _ => Ok(None),
@@ -750,15 +776,29 @@ impl<R: Read + Seek> Mp4Reader<R> {
             // Edit list (ISO/IEC 14496-12 §8.6.5 `edts` / §8.6.6 `elst`): presentation
             // timeline != media timeline. Ignoring it starts every track at media time
             // 0, silently shifting tracks with an encoder-delay/A-V-offset edit.
-            let edit_offset_ticks = find_box(trak, b"edts")
-                .and_then(|edts| find_box(edts, b"elst"))
-                .map(|elst| {
-                    let entries = parse_elst(elst);
-                    elst_offset_ticks(&entries, movie_timescale, timescale, track_idx)
-                })
-                .unwrap_or(0);
+            let edts = find_box(trak, b"edts");
+            let elst = edts.and_then(|e| find_box(e, b"elst"));
+            let entries = elst.map_or_else(Vec::new, parse_elst);
+            let cut = hides(trak, &[b"edts"])
+                || edts.is_some_and(|e| hides(e, &[b"elst"]))
+                || elst.is_some_and(|b| {
+                    b.len() < 8 || entries.len() < (be32(b, 4) as usize).min(MAX_ELST_ENTRIES)
+                });
+            let unscaled = movie_timescale.is_none()
+                && entries.first().is_some_and(|&(d, t, _)| t < 0 && d > 0);
+            if cut {
+                tracing::warn!(
+                    target: "mux",
+                    track = track_idx,
+                    "mp4: the edit list is cut short; the track may be out of sync"
+                );
+            }
+            // `elst_offset_ticks` says why for an unscaled one.
+            if cut || unscaled {
+                damage.hit(0);
+            }
             samples.sync = sync;
-            samples.edit_ticks = edit_offset_ticks;
+            samples.edit_ticks = elst_offset_ticks(&entries, movie_timescale, timescale, track_idx);
             tracks.push(samples);
 
             // A coded size the resolution does not stand for is carried to a remux.
@@ -864,8 +904,8 @@ impl<R: Read + Seek + Send> PesSource for Mp4Reader<R> {
     fn read(&mut self) -> io::Result<Option<PesFrame>> {
         let s = loop {
             match self.plan.pop(&self.tracks) {
-                Some(s) if s.in_file(self.file_len) => break s,
-                // Past the end of a cut file: counted at open.
+                Some(s) if s.readable(self.file_len) => break s,
+                // Counted at open.
                 Some(_) => {}
                 None if self.unread_fragments => {
                     return Err(crate::error::Error::Mp4Invalid.into());
@@ -873,10 +913,6 @@ impl<R: Read + Seek + Send> PesSource for Mp4Reader<R> {
                 None => return Ok(None),
             }
         };
-        // `s.size` is untrusted: no buffer over the cap is allocated.
-        if u64::from(s.size) > MAX_ALLOC_BYTES {
-            return Err(crate::error::Error::Mp4Invalid.into());
-        }
         self.file.seek(SeekFrom::Start(s.offset))?;
         let mut data = vec![0u8; s.size as usize];
         self.file.read_exact(&mut data)?;
