@@ -660,7 +660,9 @@ impl SgIoTransport {
 
     // The tray unlock at teardown.
     fn unlock_on_drop(fd: i32) {
-        let _ = Self::raw_command(fd, &ALLOW_MEDIUM_REMOVAL, 3_000);
+        if let Err(e) = Self::raw_command(fd, &ALLOW_MEDIUM_REMOVAL, 3_000) {
+            tracing::warn!(target: "freemkv::scsi", phase = "drop_unlock", error = %e, "the tray could not be unlocked; it may stay locked until the drive is power-cycled");
+        }
     }
 
     fn to_c_path(device: &Path) -> Vec<u8> {
@@ -810,7 +812,10 @@ impl ScsiTransport for SgIoTransport {
         // Held from the moment a PREVENT is attempted: its outcome may be unknown.
         let removal = super::prevent_allow_request(cdb);
         match removal {
-            Some(PREVENT) => self.prevent_held = true,
+            Some(PREVENT) => {
+                self.prevent_held = true;
+                self.allow_transport_failed = false;
+            }
             Some(ALLOW) => self.allow_transport_failed = false,
             _ => {}
         }

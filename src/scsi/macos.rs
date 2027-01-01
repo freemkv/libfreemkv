@@ -213,6 +213,8 @@ pub struct MacScsiTransport {
     reopen_exhausted: bool,
     /// The drive left the bus and was found again; `prepare` has not said so yet.
     came_back: bool,
+    /// The shim's result and IOReturn for the last reopen that failed.
+    last_reopen_error: Option<(i32, i32)>,
 }
 
 unsafe impl Send for MacScsiTransport {}
@@ -251,6 +253,7 @@ impl MacScsiTransport {
             handle_dead: false,
             reopen_exhausted: false,
             came_back: false,
+            last_reopen_error: None,
         })
     }
 
@@ -263,6 +266,7 @@ impl MacScsiTransport {
         unsafe { shim_close() };
         self.handle_dead = true;
         self.reopen_exhausted = false;
+        self.last_reopen_error = None;
     }
 
     /// One attempt to find the drive again and reopen it. With a token it is the full open
@@ -299,8 +303,19 @@ impl MacScsiTransport {
             target.moved_to(drive);
             self.handle_dead = false;
             self.reopen_exhausted = false;
+            self.last_reopen_error = None;
             return Ok(true);
         }
+        // SAFETY: a plain read of the static the open above wrote.
+        let kr = unsafe { shim_last_open_kr() };
+        tracing::debug!(
+            target: "freemkv::scsi::macos",
+            selector = %drive.node,
+            rc,
+            kr,
+            "macOS drive found again but not opened"
+        );
+        self.last_reopen_error = Some((rc, kr));
         Ok(false)
     }
 
@@ -329,7 +344,8 @@ impl MacScsiTransport {
             tracing::warn!(
                 target: "freemkv::scsi::macos",
                 elapsed_ms = started.elapsed().as_millis() as u64,
-                "macOS drive did not reappear within reopen budget"
+                last_error = ?self.last_reopen_error,
+                "macOS drive did not reappear, or could not be opened, within the reopen budget"
             );
         }
         self.reopen_exhausted = spent && found.is_none();

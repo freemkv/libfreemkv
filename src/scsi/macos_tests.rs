@@ -215,6 +215,7 @@ fn execute_rejects_an_oversized_cdb_before_the_shim() {
         handle_dead: false,
         reopen_exhausted: false,
         came_back: false,
+        last_reopen_error: None,
     };
     for len in [K_MAX_CDB_SIZE + 1, 256 + 6] {
         let r = transport.execute(&vec![0u8; len], DataDirection::None, &mut [], 1_000);
@@ -612,6 +613,7 @@ fn shim_selftest_timeout_ms_is_passed_through() {
         handle_dead: false,
         reopen_exhausted: false,
         came_back: false,
+        last_reopen_error: None,
     };
     for timeout_ms in [1, 5_000, 10_000, 12_345, 60_000] {
         let r = transport.execute(&[0u8; 6], DataDirection::None, &mut [], timeout_ms);
@@ -666,6 +668,7 @@ fn execute_on_fake(
         handle_dead: false,
         reopen_exhausted: false,
         came_back: false,
+        last_reopen_error: None,
     };
     let r = transport.execute(&[0u8; 6], DataDirection::FromDevice, data, 1_000);
     (transport, r)
@@ -758,6 +761,7 @@ fn shim_selftest_service_delivery_failure_classifies_as_transport_failure() {
             handle_dead: false,
             reopen_exhausted: false,
             came_back: false,
+            last_reopen_error: None,
         };
         let r = transport.execute(
             &[0x3B, 0x02, 0x93, 0, 0, 0, 0, 0, 4, 0],
@@ -847,6 +851,7 @@ fn reopenable_transport() -> MacScsiTransport {
         handle_dead: false,
         reopen_exhausted: false,
         came_back: false,
+        last_reopen_error: None,
     }
 }
 
