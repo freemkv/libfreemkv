@@ -693,6 +693,8 @@ pub struct DemuxSink {
     ref_first_pts_ns: Option<i64>,
     timeline: TimelineContinuity,
     finished: bool,
+    /// `finish()` ran and failed: a retry must not report success.
+    failed: bool,
     /// Frames persisted to a track file (drop gate denominator); filtered-out tracks
     /// are not counted, matching `timeline.dropped_for(persisted_tracks)` in `finish()`.
     frames_mapped: u64,
@@ -791,6 +793,7 @@ impl DemuxSink {
             ref_first_pts_ns: None,
             timeline: TimelineContinuity::with_clips(&title.clips),
             finished: false,
+            failed: false,
             frames_mapped: 0,
             excluded,
         })
@@ -878,6 +881,49 @@ impl DemuxSink {
         Ok(())
     }
 
+    fn finish_inner(&mut self) -> io::Result<()> {
+        // Same as the MKV muxer's finish: surface unexpected drop volume. Count
+        // drops ONLY for persisted tracks (matches the `frames_mapped` denominator;
+        // see its doc for why filtered exports must not fold non-persisted drops in).
+        let persisted_tracks: Vec<usize> = self
+            .tracks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| slot.as_ref().map(|_| i))
+            .collect();
+        let seam_dropped = self.timeline.dropped_for(&persisted_tracks);
+        // Frames arrived and all were dropped: previously finished cleanly as
+        // zero-byte track files. Keyed on frames-offered so a legitimately empty
+        // sink (chapters-only export, absent track class) still writes none.
+        if self.frames_mapped == 0 && seam_dropped > 0 {
+            return Err(crate::error::Error::SinkWroteNothing.into());
+        }
+        if seam_dropped > self.frames_mapped {
+            return Err(crate::error::Error::SeamPlanDroppedMost {
+                dropped: seam_dropped,
+                written: self.frames_mapped,
+            }
+            .into());
+        }
+        if seam_dropped > 0 {
+            tracing::info!(
+                target: "mux",
+                dropped = seam_dropped,
+                "frames outside the playlist's clip marks were dropped at clip joins"
+            );
+        }
+        // Flush each track's codec writer, then the buffered file.
+        for slot in self.tracks.iter_mut() {
+            if let Some(t) = slot.as_mut() {
+                t.writer.finish(&mut t.w)?;
+                t.w.flush()?;
+            }
+        }
+        self.apply_delays()?;
+        self.write_chapters()?;
+        Ok(())
+    }
+
     /// Write the chapter file(s).
     fn write_chapters(&self) -> io::Result<()> {
         if !self.opts.export_chapters || self.title.chapters.is_empty() {
@@ -951,49 +997,16 @@ impl PesSink for DemuxSink {
 
     fn finish(&mut self) -> io::Result<()> {
         if self.finished {
-            return Ok(());
+            return match self.failed {
+                true => Err(crate::error::Error::StreamClosed.into()),
+                false => Ok(()),
+            };
         }
         self.finished = true;
-        // Same as the MKV muxer's finish: surface unexpected drop volume. Count
-        // drops ONLY for persisted tracks (matches the `frames_mapped` denominator;
-        // see its doc for why filtered exports must not fold non-persisted drops in).
-        let persisted_tracks: Vec<usize> = self
-            .tracks
-            .iter()
-            .enumerate()
-            .filter_map(|(i, slot)| slot.as_ref().map(|_| i))
-            .collect();
-        let seam_dropped = self.timeline.dropped_for(&persisted_tracks);
-        // Frames arrived and all were dropped: previously finished cleanly as
-        // zero-byte track files. Keyed on frames-offered so a legitimately empty
-        // sink (chapters-only export, absent track class) still writes none.
-        if self.frames_mapped == 0 && seam_dropped > 0 {
-            return Err(crate::error::Error::SinkWroteNothing.into());
-        }
-        if seam_dropped > self.frames_mapped {
-            return Err(crate::error::Error::SeamPlanDroppedMost {
-                dropped: seam_dropped,
-                written: self.frames_mapped,
-            }
-            .into());
-        }
-        if seam_dropped > 0 {
-            tracing::info!(
-                target: "mux",
-                dropped = seam_dropped,
-                "frames outside the playlist's clip marks were dropped at clip joins"
-            );
-        }
-        // Flush each track's codec writer, then the buffered file.
-        for slot in self.tracks.iter_mut() {
-            if let Some(t) = slot.as_mut() {
-                t.writer.finish(&mut t.w)?;
-                t.w.flush()?;
-            }
-        }
-        self.apply_delays()?;
-        self.write_chapters()?;
-        Ok(())
+        // Not re-run on retry: DELAY files would be renamed twice.
+        let r = self.finish_inner();
+        self.failed = r.is_err();
+        r
     }
 
     fn info(&self) -> &DiscTitle {

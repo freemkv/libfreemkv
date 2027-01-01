@@ -38,9 +38,9 @@ const RESERVE_BUFFER: u64 = 4 << 20; // 4 MiB
 const RESERVE_FLOOR: u64 = 8 << 20; // 8 MiB
 /// Rounding granularity for the reserve.
 const RESERVE_GRAIN: u64 = 4 << 20; // 4 MiB
-/// Largest reserve expressible in a `free` box's 32-bit size field, rounded down
-/// to a whole grain.
-const RESERVE_CAP: u64 = (u32::MAX as u64 / RESERVE_GRAIN) * RESERVE_GRAIN;
+/// Largest reserve: past it `finish()` writes `moov` at the end. Matches the reader's `moov`
+/// cap.
+const RESERVE_CAP: u64 = 256 << 20; // 256 MiB
 
 /// Round up to `RESERVE_GRAIN`, saturating rather than wrapping. `div_ceil` then
 /// multiply overflows for inputs within one grain of `u64::MAX`, which would turn
@@ -93,9 +93,7 @@ fn estimate_reserve(title: &DiscTitle, included: &[usize]) -> u64 {
     let reserve = round_up_grain(est)
         .max(RESERVE_FLOOR)
         .saturating_add(RESERVE_BUFFER);
-    // The hole is a `free` box with a 32-bit size field; a reserve >= u32::MAX
-    // would truncate and leave mdat beyond a box claiming to be far shorter.
-    // Clamp to the largest grain-aligned value the field can hold.
+    // The declared duration is untrusted; RESERVE_CAP bounds the hole it can ask for.
     reserve.min(RESERVE_CAP)
 }
 
@@ -227,6 +225,8 @@ pub struct Mp4Sink<W: Write + Seek> {
     /// Reserved hole size in bytes (`moov` + trailing `free` padding go here).
     reserve: u64,
     finished: bool,
+    /// `finish()` ran and failed: a retry must not report success.
+    failed: bool,
     /// The create-time (pre-mux) plan, kept so [`Self::final_report`] can hand
     /// back a report that matches the FILE rather than the prediction.
     plan: FitReport,
@@ -368,6 +368,7 @@ impl<W: Write + Seek> Mp4Sink<W> {
             hole_start,
             reserve,
             finished: false,
+            failed: false,
             plan: report,
             excluded: super::ps::UnstoredExtensions::new(title, "MP4"),
             timeline: crate::mux::timeline::TimelineContinuity::with_clips(&title.clips),
@@ -423,83 +424,8 @@ impl<W: Write + Seek> Mp4Sink<W> {
         }
         bx(b"moov", &moov)
     }
-}
 
-impl<W: Write + Seek + Send> PesSink for Mp4Sink<W> {
-    fn write(&mut self, frame: &PesFrame) -> io::Result<()> {
-        if self.finished {
-            return Err(crate::error::Error::StreamClosed.into());
-        }
-        if self.excluded.drop_frame(frame.track) {
-            if !self.dropped.iter().any(|&(i, _)| i == frame.track) {
-                self.dropped.push((frame.track, SkipReason::Mp2Extension));
-            }
-            return Ok(());
-        }
-        let Some(slot) = self.route.get(frame.track).copied().flatten() else {
-            return Ok(()); // excluded track (or out of range)
-        };
-        // Derive the audio sample entry opportunistically from whichever frame parses
-        // first; it's only needed at finish(). Dropping unparseable leading frames
-        // here used to lose audio silently — finish() now reports that case loudly.
-        if self.tracks[slot].media == Media::Audio
-            && self.tracks[slot].audio_entry.is_none()
-            && let Some(entry) = audio::dolby_sample_entry(
-                self.tracks[slot].codec,
-                &frame.data,
-                self.tracks[slot].audio_timescale,
-            )
-            .or_else(|| {
-                let t = &self.tracks[slot];
-                audio::mpeg_sample_entry(t.codec, &frame.data, &t.codec_private)
-            })
-        {
-            // A rate the title could not name (e.g. 22.05 kHz MP3) comes from the entry.
-            if self.tracks[slot].audio_timescale == 0 {
-                self.tracks[slot].audio_timescale = audio::entry_sample_rate(&entry).unwrap_or(0);
-            }
-            self.tracks[slot].audio_entry = Some(entry);
-        }
-        // Onto the continuous timeline first; `None` is material outside the clip marks.
-        let is_video = self.tracks[slot].media == Media::Video;
-        let Some(pts_ns) = self.timeline.map_picture(
-            frame.pts,
-            Some(frame.track) == self.ref_video,
-            frame.track,
-            is_video,
-            frame.source.map(|s| s.byte),
-            is_video.then_some(crate::mux::timeline::SeamPic {
-                keyframe: frame.keyframe,
-                coding: frame.coding,
-            }),
-        ) else {
-            return Ok(());
-        };
-        self.frames_mapped += 1;
-        // Nothing decodes before the first video keyframe: it is not stored.
-        if self.tracks[slot].media == Media::Video
-            && !frame.keyframe
-            && self.tracks[slot].samples.is_empty()
-        {
-            return Ok(());
-        }
-        let offset = self.mdat_start + 16 + self.mdat_payload;
-        self.writer.write_all(&frame.data)?;
-        self.mdat_payload += frame.data.len() as u64;
-        self.tracks[slot].samples.push(Sample {
-            offset,
-            size: frame.data.len() as u32,
-            pts_ns,
-            keyframe: frame.keyframe,
-        });
-        Ok(())
-    }
-
-    fn finish(&mut self) -> io::Result<()> {
-        if self.finished {
-            return Ok(());
-        }
-        self.finished = true;
+    fn finish_inner(&mut self) -> io::Result<()> {
         // As the MKV muxer and demux sink: a seam plan that dropped everything, or most
         // of the title, is a failed mux, not a short file at exit 0.
         let seam_dropped = self.timeline.dropped_total();
@@ -588,6 +514,91 @@ impl<W: Write + Seek + Send> PesSink for Mp4Sink<W> {
         }
         self.writer.seek(SeekFrom::End(0))?;
         self.writer.flush()
+    }
+}
+
+impl<W: Write + Seek + Send> PesSink for Mp4Sink<W> {
+    fn write(&mut self, frame: &PesFrame) -> io::Result<()> {
+        if self.finished {
+            return Err(crate::error::Error::StreamClosed.into());
+        }
+        if self.excluded.drop_frame(frame.track) {
+            if !self.dropped.iter().any(|&(i, _)| i == frame.track) {
+                self.dropped.push((frame.track, SkipReason::Mp2Extension));
+            }
+            return Ok(());
+        }
+        let Some(slot) = self.route.get(frame.track).copied().flatten() else {
+            return Ok(()); // excluded track (or out of range)
+        };
+        // Derive the audio sample entry opportunistically from whichever frame parses
+        // first; it's only needed at finish(). Dropping unparseable leading frames
+        // here used to lose audio silently — finish() now reports that case loudly.
+        if self.tracks[slot].media == Media::Audio
+            && self.tracks[slot].audio_entry.is_none()
+            && let Some(entry) = audio::dolby_sample_entry(
+                self.tracks[slot].codec,
+                &frame.data,
+                self.tracks[slot].audio_timescale,
+            )
+            .or_else(|| {
+                let t = &self.tracks[slot];
+                audio::mpeg_sample_entry(t.codec, &frame.data, &t.codec_private)
+            })
+        {
+            // A rate the title could not name (e.g. 22.05 kHz MP3) comes from the entry.
+            if self.tracks[slot].audio_timescale == 0 {
+                self.tracks[slot].audio_timescale = audio::entry_sample_rate(&entry).unwrap_or(0);
+            }
+            self.tracks[slot].audio_entry = Some(entry);
+        }
+        // Onto the continuous timeline first; `None` is material outside the clip marks.
+        let is_video = self.tracks[slot].media == Media::Video;
+        let Some(pts_ns) = self.timeline.map_picture(
+            frame.pts,
+            Some(frame.track) == self.ref_video,
+            frame.track,
+            is_video,
+            frame.source.map(|s| s.byte),
+            is_video.then_some(crate::mux::timeline::SeamPic {
+                keyframe: frame.keyframe,
+                coding: frame.coding,
+            }),
+        ) else {
+            return Ok(());
+        };
+        self.frames_mapped += 1;
+        // Nothing decodes before the first video keyframe: it is not stored.
+        if self.tracks[slot].media == Media::Video
+            && !frame.keyframe
+            && self.tracks[slot].samples.is_empty()
+        {
+            return Ok(());
+        }
+        let offset = self.mdat_start + 16 + self.mdat_payload;
+        self.writer.write_all(&frame.data)?;
+        self.mdat_payload += frame.data.len() as u64;
+        self.tracks[slot].samples.push(Sample {
+            offset,
+            size: frame.data.len() as u32,
+            pts_ns,
+            keyframe: frame.keyframe,
+        });
+        Ok(())
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        if self.finished {
+            return match self.failed {
+                true => Err(crate::error::Error::StreamClosed.into()),
+                false => Ok(()),
+            };
+        }
+        self.finished = true;
+        // Not re-run on retry: the drops would be recorded twice.
+        let r = self.finish_inner();
+        self.failed = r.is_err();
+        r
     }
 
     fn info(&self) -> &DiscTitle {
