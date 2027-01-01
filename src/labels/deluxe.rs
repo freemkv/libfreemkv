@@ -255,7 +255,7 @@ struct Fingerprint {
     prefix: &'static [&'static str],
     expected_count: usize,
     /// Half-width of the accepted count window around `expected_count`.
-    /// The ordered `prefix` is the real discriminator (four-plus exact
+    /// The ordered `prefix` is the real discriminator (three or four exact
     /// display strings in declaration order is not something a non-enum
     /// class reproduces), so the count check only guards against a wildly
     /// different class; the window is per-fingerprint because studios ship
@@ -341,7 +341,7 @@ fn clinit(class: &ClassFile) -> Option<CodeAttribute<'_>> {
 /// [`MAX_CANDIDATE_CLASSES`].
 #[derive(Default)]
 struct CandidatePool {
-    /// Ordered, NOT a HashMap: `identify_master_enums` iterates this to pick a
+    /// Ordered, NOT a HashMap: `identify_master_enums_in` iterates this to pick a
     /// fingerprint's best match, and its tie-break only prefers an exact ldc
     /// count over an inexact one. Two candidates that are both inexact but
     /// within `LDC_COUNT_TOLERANCE` are therefore decided by iteration order —
@@ -387,9 +387,7 @@ impl CandidatePool {
     }
 }
 
-/// Phase A. Walk every `.class` in `archive`, identify the master
-/// enums by `<clinit>` ldc-sequence fingerprint. Returns a vector of
-/// `(label, MasterEnum)` — at most one match per fingerprint label.
+// [`identify_master_enums_in`] over a jar.
 #[cfg(test)]
 fn identify_master_enums(
     archive: &mut jar::Jar,
@@ -433,6 +431,9 @@ impl Classes<'_, '_> {
     }
 }
 
+/// Phase A. Walk every `.class`, identify the master enums by `<clinit>` ldc-sequence
+/// fingerprint. Returns a vector of `(label, MasterEnum)`: at most one match per
+/// fingerprint label.
 fn identify_master_enums_in(
     classes: &mut Classes<'_, '_>,
     budget: &mut u64,
@@ -494,10 +495,6 @@ fn identify_master_enums_in(
             out.push((fp.label, class_name, values));
         }
     }
-    if out.is_empty() {
-        return Vec::new();
-    }
-
     out.into_iter()
         .map(|(label, class_name, values)| {
             let fields = fields_by_class.remove(&class_name).unwrap_or_default();
@@ -1442,7 +1439,13 @@ fn interpret_streams(constructions: &[Construction], master: &MasterEnumTable) -
         };
 
         let (purpose, mut qualifier) = match purpose_ord {
-            Some(o) => deluxe_purpose_to_label(o),
+            Some(o) => match master.value("Purpose", o) {
+                Some(n) if n.eq_ignore_ascii_case("NoForcedDescriptive") => {
+                    (LabelPurpose::Descriptive, LabelQualifier::None)
+                }
+                Some(n) => (vocab::purpose(n), LabelQualifier::None),
+                None => deluxe_purpose_to_label(o),
+            },
             None => (LabelPurpose::Normal, LabelQualifier::None),
         };
         // Some frameworks (Universal) encode SDH/RNIB as a distinct Language
@@ -1578,8 +1581,7 @@ fn coding_type_to_codec_hint(field: &str) -> &str {
     }
 }
 
-// Deluxe Purpose enum ordinal -> (LabelPurpose, LabelQualifier); order is
-// fixed per Phase A's verified output: 0=Normal, 1=Commentary, 2=PiP,
+// Purpose by ordinal, for an enum whose names were not read: 0=Normal, 1=Commentary, 2=PiP,
 // 3=Trivia, 4=Descriptive, 5=Score, 6=NoForced, 7=NoForcedDescriptive.
 fn deluxe_purpose_to_label(ordinal: u16) -> (LabelPurpose, LabelQualifier) {
     match ordinal {
