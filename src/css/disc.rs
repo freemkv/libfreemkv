@@ -8,7 +8,7 @@ use crate::decrypt::DecryptKeys;
 use crate::disc::Extent;
 use crate::error::{Error, Result};
 use crate::halt::Halt;
-use crate::keys::evidence::fatal_read_of;
+use crate::keys::evidence::{fatal_read_of, survivable};
 use crate::sector::SectorSource;
 use crate::udf::{DirEntry, MAX_WALK_RANGES, UdfFs};
 use std::collections::{BTreeMap, BTreeSet};
@@ -172,7 +172,7 @@ impl DiscKeys {
                 // Holes count too: a crafted disc can list nothing else.
                 listed += extents.len();
                 if listed > MAX_WALK_RANGES {
-                    return Err(budget_error(fs));
+                    return Err(Error::unread(fs.metadata_start()));
                 }
                 group
                     .spans
@@ -210,11 +210,8 @@ impl DiscKeys {
             let sample = match sample {
                 Some(s) => s,
                 None => match sample_scrambled(reader, &group.spans, halt) {
-                    Ok(s) => s,
-                    Err(e) if fatal_read_of(reader, &e) || (!cut && packs.is_empty()) => {
-                        return Err(e);
-                    }
-                    Err(_) => Vec::new(),
+                    Err(e) if !cut && packs.is_empty() => return Err(e),
+                    read => survivable(read, reader)?.unwrap_or_default(),
                 },
             };
             let Some(title_key) = first_opening(&groups, group, |k| opens(k, &sample, &packs))
@@ -421,8 +418,7 @@ impl DiscKeys {
             // Taken as scrambled: counted when no key opens them.
             let sealed = marks.scrambled()
                 || group.suspect
-                || css_key(fallback).is_some()
-                || self.groups.iter().any(|g| css_key(&g.keys).is_some());
+                || held_keys(&self.groups, fallback).next().is_some();
             // Another pack of the file may still give its key: one after the first marked one
             // here, else one shortly before it.
             let first = run
@@ -542,10 +538,7 @@ impl DiscKeys {
         let cribbed = found.is_some();
         let mut key = carried.or(found.filter(|k| fits(k, run)));
         if key.is_none() && found.is_none() {
-            key = css_key(fallback)
-                .into_iter()
-                .chain(self.groups.iter().filter_map(|g| css_key(&g.keys)))
-                .find(verifies);
+            key = held_keys(&self.groups, fallback).find(verifies);
         }
         let (mut scanned, mut missed) = (false, false);
         if key.is_none() && found.is_none() && from < end {
@@ -605,8 +598,7 @@ impl DiscKeys {
             // Stray bits on a disc with no sign of CSS are no loss.
             if marks.scrambled()
                 || hidden.proven
-                || css_key(fallback).is_some()
-                || self.groups.iter().any(|g| css_key(&g.keys).is_some())
+                || held_keys(&self.groups, fallback).next().is_some()
             {
                 self.unopened += marks.sealed();
             }
@@ -788,21 +780,18 @@ fn key_group(
     let obvious = group.relative.and_then(|r| css_key(&groups[r].keys));
     let mut sample = None;
     if let Some(key) = obvious {
-        match sample_scrambled(reader, &group.spans, halt) {
-            Ok(s) if verify_key(&key, s.chunks(2048)) == Verdict::Pass => {
-                tracing::info!(
-                    target: "freemkv::css",
-                    file = %group.name,
-                    from = %groups[group.relative.unwrap_or_default()].name,
-                    "css: keyed with its title set's key, verified on its own sectors"
-                );
-                return Ok(Keyed::Key(key));
-            }
-            Ok(s) => sample = Some(s),
-            Err(Error::Halted) => return Err(Error::Halted),
-            Err(e) if fatal_read_of(reader, &e) => return Err(e),
-            // An unreadable sample proves no key: the crack below decides.
-            Err(_) => {}
+        // An unreadable sample proves no key: the crack below decides.
+        let read = sample_scrambled(reader, &group.spans, halt);
+        sample = survivable(read, reader)?;
+        let verifies = |s: &Vec<u8>| verify_key(&key, s.chunks(2048)) == Verdict::Pass;
+        if sample.as_ref().is_some_and(verifies) {
+            tracing::info!(
+                target: "freemkv::css",
+                file = %group.name,
+                from = %groups[group.relative.unwrap_or_default()].name,
+                "css: keyed with its title set's key, verified on its own sectors"
+            );
+            return Ok(Keyed::Key(key));
         }
     }
     // Not divided by `FRUITLESS_COST`: a group given less than `MAX_TRIES` counts as cut short. So
@@ -845,12 +834,10 @@ fn key_group(
     let sample = match sample {
         Some(s) => Some(s),
         None => match sample_scrambled(reader, &group.spans, halt) {
-            Ok(s) => Some(s),
-            Err(e) if fatal_read_of(reader, &e) => return Err(e),
             // Nothing to judge another file's key on.
             Err(e) if !cut && scan.packs.is_empty() => return Err(e),
-            // The packs the crack scan kept judge it.
-            Err(_) => None,
+            // When it cannot be read, the packs the crack scan kept judge it.
+            read => survivable(read, reader)?,
         },
     };
     let judged = sample.as_deref().unwrap_or_default();
@@ -878,6 +865,12 @@ fn css_key(keys: &DecryptKeys) -> Option<[u8; 5]> {
         DecryptKeys::Css { title_key } => Some(*title_key),
         _ => None,
     }
+}
+
+// Every key the disc has given so far: `fallback`, then each group's.
+fn held_keys(groups: &[Group], fallback: &DecryptKeys) -> impl Iterator<Item = [u8; 5]> {
+    let own = groups.iter().filter_map(|g| css_key(&g.keys));
+    css_key(fallback).into_iter().chain(own)
 }
 
 // Keys to test on `group`'s packs: its relative's, then every other group's nearest VTS
@@ -976,15 +969,6 @@ fn sample_scrambled(
     match first_err {
         Some(e) if !read => Err(e),
         _ => Ok(out),
-    }
-}
-
-// The UDF walk limit's refusal, as a metadata read failure.
-fn budget_error(fs: &UdfFs) -> Error {
-    Error::DiscRead {
-        sector: u64::from(fs.metadata_start()),
-        status: None,
-        sense: None,
     }
 }
 

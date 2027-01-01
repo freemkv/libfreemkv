@@ -136,32 +136,34 @@ pub fn crack_key_outcome(
     crack_key_scan(reader, extents, batch_sectors, halt, MAX_TRIES).outcome
 }
 
+// The first extent holding sector `lba`, and how far into it that is.
+fn holding(extents: &[Extent], lba: u32) -> Option<(usize, u32)> {
+    let into = |e: &Extent| {
+        let off = lba.checked_sub(e.start_lba)?;
+        (off < e.sector_count).then_some(off)
+    };
+    let mut offs = extents.iter().map(into).enumerate();
+    offs.find_map(|(i, off)| Some((i, off?)))
+}
+
 // `extents` from sector `lba` on: the one holding it, cut to start there, and those after it.
 pub(crate) fn extents_from(extents: &[Extent], lba: u32) -> Vec<Extent> {
-    let holds = |e: &Extent| {
-        lba.checked_sub(e.start_lba)
-            .is_some_and(|d| d < e.sector_count)
-    };
-    let Some(i) = extents.iter().position(holds) else {
+    let Some((i, off)) = holding(extents, lba) else {
         return Vec::new();
     };
     let mut rest = extents[i..].to_vec();
-    rest[0].sector_count -= lba - rest[0].start_lba;
+    rest[0].sector_count -= off;
     rest[0].start_lba = lba;
     rest
 }
 
 // The last `max` sectors of `extents`, in file order, before sector `lba`.
 pub(crate) fn extents_before(extents: &[Extent], lba: u32, max: u32) -> Vec<Extent> {
-    let holds = |e: &Extent| {
-        lba.checked_sub(e.start_lba)
-            .is_some_and(|d| d < e.sector_count)
-    };
-    let Some(i) = extents.iter().position(holds) else {
+    let Some((i, off)) = holding(extents, lba) else {
         return Vec::new();
     };
     let mut out = extents[..=i].to_vec();
-    out[i].sector_count = lba - out[i].start_lba;
+    out[i].sector_count = off;
     let mut left = max;
     for e in out.iter_mut().rev() {
         let keep = e.sector_count.min(left);
@@ -194,22 +196,20 @@ pub(crate) fn crack_rest(
     halt: Option<&crate::halt::Halt>,
 ) -> crate::error::Result<Search> {
     let scan = crack_key_scan(reader, extents, batch_sectors, halt, MAX_TRIES);
-    let (lost, tried, marks) = (scan.lost, scan.tried, scan.marks);
-    let missed = scan.missed;
-    let (key, looked) = match scan.outcome {
-        CrackOutcome::Cracked(state) => (Some(state.title_key), true),
+    let key = match scan.outcome {
+        CrackOutcome::Cracked(state) => Some(state.title_key),
         CrackOutcome::Halted => return Err(crate::error::Error::Halted),
         CrackOutcome::Unreadable(e) if crate::keys::evidence::fatal_read_of(reader, &e) => {
             return Err(e);
         }
-        _ => (None, !lost),
+        _ => None,
     };
     Ok(Search {
         key,
-        looked,
-        missed,
-        tried,
-        marks,
+        looked: key.is_some() || !scan.lost,
+        missed: scan.missed,
+        tried: scan.tried,
+        marks: scan.marks,
     })
 }
 

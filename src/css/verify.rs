@@ -128,22 +128,22 @@ impl Marks {
     }
 }
 
+// The sectors of `sectors` but for marked packs that already read as plain: those carry stray
+// bits, and no key opens them.
+fn not_plain(sectors: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let sectors = sectors.chunks(2048);
+    sectors.filter(|s| raw_verdict([*s]) != Verdict::Pass)
+}
+
 /// Whether `key` may open the packs marked scrambled among `sectors`: no check speaks against it.
-/// Packs that already read as plain carry stray bits; no key opens those.
 pub(crate) fn fits(key: &[u8; 5], sectors: &[u8]) -> bool {
-    let marked = sectors
-        .chunks(2048)
-        .filter(|s| raw_verdict([*s]) != Verdict::Pass);
-    verify_key(key, marked) != Verdict::Fail
+    verify_key(key, not_plain(sectors)) != Verdict::Fail
 }
 
 /// Whether `key` opens the packs marked scrambled among `sectors`, but for damaged ones: no check
 /// speaks against it, or [`MIN_PASSES`] pass and it fails on fewer packs than it is shown on.
 pub(crate) fn opens_most(key: &[u8; 5], sectors: &[u8]) -> bool {
-    let sealed = sectors
-        .chunks(2048)
-        .filter(|s| raw_verdict([*s]) != Verdict::Pass);
-    let (passes, shown, failed) = tally(key, sealed);
+    let (passes, shown, failed) = tally(key, not_plain(sectors));
     failed == 0 || (passes >= MIN_PASSES && failed < shown)
 }
 
