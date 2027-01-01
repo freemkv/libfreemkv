@@ -305,10 +305,10 @@ impl KeyEvidence {
 }
 
 /// Sectors per batched read of the filesystem: the optical default the scan uses.
-const FS_BATCH_SECTORS: u16 = crate::disc::DEFAULT_BATCH_SECTORS_OPTICAL;
+pub(super) const FS_BATCH_SECTORS: u16 = crate::disc::DEFAULT_BATCH_SECTORS_OPTICAL;
 
 // The UDF tree, then the metadata partition (every directory and File Entry) prefetched.
-fn buffered_filesystem<S: SectorSource + ?Sized>(
+pub(super) fn buffered_filesystem<S: SectorSource + ?Sized>(
     reader: &mut crate::udf::BufferedSectorReader<'_, S>,
     capacity: u32,
 ) -> Result<crate::udf::UdfFs> {

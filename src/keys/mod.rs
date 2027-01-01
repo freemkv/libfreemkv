@@ -751,14 +751,16 @@ impl KeyRing {
             0 => reader.capacity_sectors(),
             n => n,
         };
-        let files = crate::udf::read_filesystem_sized(reader, capacity).and_then(|fs| {
-            let files = crate::whole_disc::content_files_in(&fs, reader)?;
+        let mut buffered =
+            crate::udf::BufferedSectorReader::new(reader, evidence::FS_BATCH_SECTORS);
+        let files = evidence::buffered_filesystem(&mut buffered, capacity).and_then(|fs| {
+            let files = crate::whole_disc::content_files_in(&fs, &mut buffered)?;
             let hidden = crate::whole_disc::hidden_streams(&fs).filter(|_| whole);
             Ok((files, hidden))
         });
         match files {
             Ok(f) => Ok(f),
-            Err(e) if whole || evidence::fatal_read_of(reader, &e) => Err(e),
+            Err(e) if whole || evidence::fatal_read_of(&buffered, &e) => Err(e),
             Err(e) => {
                 tracing::warn!(target: "freemkv::keys", error_code = e.code(), "no file list: only the titles' extents are checked for ciphertext");
                 Ok((Vec::new(), None))
