@@ -6,6 +6,7 @@
 //! clip-name heuristic when no playlist parses.
 
 use super::*;
+use crate::consts::pes_stream_id::PRIVATE_STREAM_1;
 use crate::keys::evidence::fatal_read_of;
 use crate::mux::ps::{PsDemuxer, dvd_audio_pid, hddvd_extended_pid};
 use crate::sector::SectorSource;
@@ -231,9 +232,9 @@ fn sniff_audio_codec(es: &[u8]) -> Option<Codec> {
     has_sync.then_some(Codec::Ac3Plus)
 }
 
-// Demuxes an `.evo` clip head into one Stream per elementary stream (video + DD+ audio), codec
-// sniffed from the ES bytes. Empty vec when nothing is recognized; `Err` for a Stop, a gone
-// source or a dead bus.
+// Samples an `.evo` clip head: its main video (the stream with the most data of a known codec) and
+// each DD+ audio sub-stream, codecs sniffed from the ES bytes; the rest is logged. Empty when
+// nothing is recognized; `Err` for a Stop, a gone source or a dead bus.
 fn probe_evo_streams(
     reader: &mut dyn SectorSource,
     extents: &[Extent],
@@ -264,15 +265,8 @@ fn probe_evo_streams(
             let chunk = &mut buf[..n as usize * crate::consts::SECTOR_BYTES];
             match reader.read_sectors(lba, n, chunk, false) {
                 Ok(_) => {
-                    for pkt in demux.feed(chunk) {
-                        collect_es(&pkt, &mut videos, &mut audio);
-                        note_unlisted(&pkt, &mut unlisted);
-                        if faults > 0
-                            && let Some(v) = video_key(&pkt).and_then(|p| videos.get_mut(&p))
-                        {
-                            resample(v);
-                        }
-                    }
+                    let pkts = demux.feed(chunk);
+                    sample_packets(pkts, &mut videos, &mut audio, &mut unlisted, faults > 0);
                 }
                 // A Stop or a dead bus surfaces HERE. Swallowing it like other read errors
                 // would report an un-probed clip as probed.
@@ -285,15 +279,8 @@ fn probe_evo_streams(
                         "evo probe read failed; stepping over it, tracks may be missing"
                     );
                     // The bytes on either side are not contiguous: end the open packet.
-                    for pkt in std::mem::take(&mut demux).flush() {
-                        collect_es(&pkt, &mut videos, &mut audio);
-                        note_unlisted(&pkt, &mut unlisted);
-                        if faults > 0
-                            && let Some(v) = video_key(&pkt).and_then(|p| videos.get_mut(&p))
-                        {
-                            resample(v);
-                        }
-                    }
+                    let pkts = std::mem::take(&mut demux).flush();
+                    sample_packets(pkts, &mut videos, &mut audio, &mut unlisted, faults > 0);
                     faults += 1;
                     // What follows does not join on to the samples either.
                     for v in videos.values_mut().filter(|v| v.codec.is_none()) {
@@ -312,15 +299,8 @@ fn probe_evo_streams(
             remaining -= n as u32;
         }
     }
-    for pkt in demux.flush() {
-        collect_es(&pkt, &mut videos, &mut audio);
-        note_unlisted(&pkt, &mut unlisted);
-        if faults > 0
-            && let Some(v) = video_key(&pkt).and_then(|p| videos.get_mut(&p))
-        {
-            resample(v);
-        }
-    }
+    let pkts = demux.flush();
+    sample_packets(pkts, &mut videos, &mut audio, &mut unlisted, faults > 0);
 
     for v in videos.values_mut() {
         v.codec = v.codec.or_else(|| sniff_video_codec(&v.es));
@@ -362,7 +342,7 @@ fn probe_evo_streams(
     }
     for (sub, sample) in &audio {
         let Some(codec) = sniff_audio_codec(sample) else {
-            unlisted.insert((0xBD, *sub));
+            unlisted.insert((PRIVATE_STREAM_1, *sub));
             continue;
         };
         let Some(pid) = dvd_audio_pid(*sub) else {
@@ -397,6 +377,29 @@ fn probe_evo_streams(
     Ok(streams)
 }
 
+// The extended stream id, and its VC-1 main and sub video extensions.
+const EXTENDED_STREAM_ID: u8 = 0xFD;
+const VC1_STREAM_ID_EXT: u8 = 0x55;
+const VC1_SUB_VIDEO_EXT: u8 = 0x56;
+
+// Samples each packet. `after_fault`: a read failed before them, so a full sample with no codec
+// header is started again.
+fn sample_packets(
+    pkts: Vec<crate::mux::ps::PsPacket>,
+    videos: &mut BTreeMap<u16, VideoSample>,
+    audio: &mut BTreeMap<u8, Vec<u8>>,
+    unlisted: &mut std::collections::BTreeSet<(u8, u8)>,
+    after_fault: bool,
+) {
+    for pkt in pkts {
+        collect_es(&pkt, videos, audio);
+        note_unlisted(&pkt, unlisted);
+        if after_fault && let Some(v) = video_key(&pkt).and_then(|p| videos.get_mut(&p)) {
+            resample(v);
+        }
+    }
+}
+
 // Records a sub-stream the probe lists no track for: a private_stream_1 audio id outside the DD+
 // ids, or an extended stream that is neither the main nor the sub video (0x55, 0x56).
 fn note_unlisted(
@@ -405,8 +408,8 @@ fn note_unlisted(
 ) {
     let Some(sub) = pkt.sub_stream_id else { return };
     let missed = match pkt.stream_id {
-        0xBD => (0x80..=0xCF).contains(&sub) && !(0xC0..=0xC7).contains(&sub),
-        0xFD => !matches!(sub, 0x55 | 0x56),
+        PRIVATE_STREAM_1 => (0x80..=0xCF).contains(&sub) && !(0xC0..=0xC7).contains(&sub),
+        EXTENDED_STREAM_ID => !matches!(sub, VC1_STREAM_ID_EXT | VC1_SUB_VIDEO_EXT),
         _ => false,
     };
     if missed {
@@ -429,8 +432,6 @@ struct VideoSample {
 // TrueHD rides private_stream_1, never `0xFD`.
 fn video_key(pkt: &crate::mux::ps::PsPacket) -> Option<u16> {
     use crate::consts::pes_stream_id::{VIDEO, VIDEO_MAX};
-    const EXTENDED_STREAM_ID: u8 = 0xFD;
-    const VC1_STREAM_ID_EXT: u8 = 0x55;
     match (pkt.stream_id, pkt.sub_stream_id) {
         (id @ VIDEO..=VIDEO_MAX, _) => Some(u16::from(id)),
         (EXTENDED_STREAM_ID, Some(VC1_STREAM_ID_EXT)) => {
@@ -453,7 +454,7 @@ fn collect_es(
         if video.es.len() < EVO_ES_SAMPLE_CAP {
             video.es.extend_from_slice(&pkt.data);
         }
-    } else if pkt.stream_id == crate::consts::pes_stream_id::PRIVATE_STREAM_1
+    } else if pkt.stream_id == PRIVATE_STREAM_1
         && let Some(sub) = pkt.sub_stream_id
         && (0xC0..=0xC7).contains(&sub)
     {
