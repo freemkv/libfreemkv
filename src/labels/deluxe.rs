@@ -549,7 +549,8 @@ impl Classes<'_, '_> {
         match self {
             #[cfg(test)]
             Classes::Jar(a) => jar::try_class_budgeted(&mut **a, name, budget, f),
-            Classes::Keep(a, _) => jar::try_class_budgeted(&mut **a, name, budget, f),
+            Classes::Keep(_, Some(kept)) => kept.try_class(name, budget, f),
+            Classes::Keep(_, None) => None,
             Classes::Kept(s) => s.try_class(name, budget, f),
         }
     }

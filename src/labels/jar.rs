@@ -705,6 +705,7 @@ pub(crate) fn try_each_class_checked<Z: Read + Seek, R>(
 
 /// Parse the one `.class` entry named `entry_name` (its full jar path) and call `f` on it.
 /// Every other entry is skipped by name, so it is neither inflated nor charged to `budget`.
+#[cfg(test)]
 pub fn try_class_budgeted<Z: Read + Seek, R, F>(
     archive: &mut ZipArchive<Z>,
     entry_name: &str,
@@ -924,7 +925,8 @@ impl ClassSweep {
         );
     }
 
-    /// [`try_class_budgeted`] over the kept sweep.
+    /// Parse the one kept class named `entry_name` and call `f` on it, charged as a fresh read of it
+    /// would be.
     pub(crate) fn try_class<R>(
         &self,
         entry_name: &str,
