@@ -185,16 +185,7 @@ impl TreeSink {
     /// Start the file at host path `rel` (declared `size` bytes): written as `.partial`.
     pub(crate) fn begin(&self, rel: &Path, size: u64) -> Result<TreeFile> {
         let final_path = self.dest.join(rel);
-        let mut partial = with_partial_suffix(&final_path);
-        // The volume may read this name as a file already published (Unicode spelling):
-        // never truncate that one, write under a name no disc file has.
-        let taken = (self.identity)(&partial).is_ok_and(|id| {
-            let done = self.published.lock().unwrap_or_else(|e| e.into_inner());
-            done.contains(&id)
-        });
-        if taken {
-            partial = final_path.with_file_name(format!(".fmkv_{}.partial", unique_probe_token()));
-        }
+        let partial = self.partial_for(&final_path)?;
         let mut writer = crate::io::WritebackFile::create_with_size_hint(&partial, size)
             .map_err(write_failed)?;
         if let Some(h) = &self.halt {
@@ -209,6 +200,27 @@ impl TreeSink {
             unsynced: self.unsynced.clone(),
             sync_dir: self.sync_dir,
         })
+    }
+
+    // Where the file for `final_path` is written. The volume may read `<name>.partial` as a file
+    // already published (Unicode spelling): never empty that one, use a name no disc file has.
+    fn partial_for(&self, final_path: &Path) -> Result<PathBuf> {
+        let partial = with_partial_suffix(final_path);
+        let published = (self.identity)(&partial).ok().filter(|id| {
+            let done = self.published.lock().unwrap_or_else(|e| e.into_inner());
+            done.contains(id)
+        });
+        let Some(id) = published else {
+            return Ok(partial);
+        };
+        let spare = spare_partial(final_path);
+        std::fs::File::create(&spare).map_err(write_failed)?;
+        // Some volumes give every file one id: one the new file shares says nothing.
+        if (self.identity)(&spare).ok() == Some(id) {
+            let _ = std::fs::remove_file(&spare);
+            return Ok(partial);
+        }
+        Ok(spare)
     }
 
     /// Flush the folder of the last published file. Call once every file is published.
@@ -332,6 +344,15 @@ fn discard_partial(partial: &Path, e: &Error) {
     }
 }
 
+// The spare for a file whose `.partial` name is taken: the same in every run, so a later run
+// replaces what a stopped one left. Hashed: the name itself may already be as long as allowed.
+fn spare_partial(final_path: &Path) -> PathBuf {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    final_path.file_name().hash(&mut hash);
+    final_path.with_file_name(format!(".fmkv_{:016x}.partial", hash.finish()))
+}
+
 // What removing the regular file at `path` gives back. A `.partial` can hold more blocks than
 // its length says (a reservation), a network folder may not count blocks at all.
 fn held_bytes(path: &Path) -> u64 {
@@ -413,7 +434,7 @@ pub(crate) fn probe_case_insensitive(
     insensitive
 }
 
-/// A process-unique, lowercase-hex token for the case-probe and spare `.partial` names. No
+/// A process-unique, lowercase-hex token for the case-probe name. No
 /// `rand` dependency: a monotonic counter (distinguishes concurrent same-process
 /// probes) mixed with the pid and a nanosecond clock (distinguishes processes /
 /// runs). Hex digits are case-foldable, which the probe relies on.
