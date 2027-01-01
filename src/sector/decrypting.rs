@@ -67,7 +67,7 @@ pub struct DecryptingSectorSource<S: SectorSource> {
     /// The title's extents, for a scan from a scrambled pack its clear sample did not reach.
     css_rest: Option<(Vec<crate::disc::Extent>, u16, crate::Halt)>,
     /// The rest of the title is scanned for packs nothing could judge while fewer of its
-    /// sectors than this are left: 0 once a scan could read them.
+    /// sectors than this are left: past those the last scan may have tried.
     css_scan_below: u64,
     /// Ends the crack scan `css_titles` may start.
     css_halt: Option<crate::Halt>,
@@ -842,12 +842,8 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
                 let (found, looked) =
                     crate::css::crack_rest(&mut self.inner, &rest, batch, Some(&halt))?;
                 key = found.filter(|k| crate::css::verify::fits(k, buf));
-                // A scan that damage cut short, or whose key does not fit here, is repeated only
-                // past the sectors it may have tried.
-                self.css_scan_below = match looked && found.is_none() {
-                    true => 0,
-                    false => left.saturating_sub(u64::from(crate::css::MAX_TRIES)),
-                };
+                // The next scan waits until the read is past the sectors this one may have tried.
+                self.css_scan_below = left.saturating_sub(u64::from(crate::css::MAX_TRIES));
                 if key.is_none() && raw == Verdict::Inconclusive {
                     if looked {
                         tracing::warn!(target: "freemkv::css", lba, "css: a pack is marked scrambled, but no key opens it and nothing shows it is; passed as it is");
