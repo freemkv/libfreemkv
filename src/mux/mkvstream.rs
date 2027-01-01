@@ -2300,8 +2300,8 @@ impl crate::pes::PesSource for MkvStream {
     }
 
     // Units dropped on read-back: `BlockAdditions` of a known codec (e.g. a 3D dependent view),
-    // Block-less BlockGroups, malformed blocks, blocks of undeclared or undecodable tracks, frames
-    // that do not inflate, a missing end of file. `0` for the write side / sources with none.
+    // Block-less BlockGroups, malformed, undeclared, undecodable or untimed blocks, frames that do
+    // not inflate, a missing end of file. `0` for the write side / sources with none.
     fn errors(&self) -> u64 {
         match self.mode {
             Mode::Read(ref rs) => rs.lost_units,
@@ -2382,8 +2382,8 @@ impl crate::pes::PesSink for MkvStream {
     }
 
     fn undelivered_streams(&self) -> Vec<usize> {
-        // Tracks Matroska has no mapping for, once their packets arrived; and a 3D dependent
-        // view of which nothing was written.
+        // Tracks Matroska has no mapping for, once their packets arrived; a 3D dependent view of
+        // which nothing was written; and sound or video tracks whose every frame was left out.
         let mut out = self.excluded.seen();
         if let Some(m) = &self.mvc
             && m.deps_seen > 0

@@ -310,8 +310,8 @@ impl PesAssembler {
         self.start(None, None, self.pes_source)
     }
 
-    // At the end of the input: the open PES states more bytes than came. One with a hole was
-    // judged (and its loss counted) already, and one of no stated length may just end here.
+    // At the end of the input: the open PES states more bytes than came. One with a hole is left
+    // to `cut_short`, and one of no stated length may just end here.
     fn short_at_end(&self) -> bool {
         self.active && self.hole == 0 && !self.spliced && self.buffer.len() < self.declared_len
     }
