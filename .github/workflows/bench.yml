@@ -1,0 +1,96 @@
+name: Benchmarks
+
+# Runs the benches of two versions in turn on one machine, so a change in speed or memory is
+# measured and not guessed. Started by hand, or by a push to a bench/* branch. Never a gate:
+# a shared runner is noisy, so read the spread over the rounds before believing a difference.
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Version to compare with (a tag, branch or commit)
+        default: v1.8.15
+      rounds:
+        description: Rounds of each version
+        default: '3'
+  push:
+    branches: ['bench/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    # Always GitHub's: our own machines run several jobs at once.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      BASE: ${{ inputs.base || 'v1.8.15' }}
+      ROUNDS: ${{ inputs.rounds || '3' }}
+      # sgio_read needs a drive.
+      BENCHES: decrypt iso_read_path mux_ts_demux mux_mkv_write mux_audio_framers scan
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          path: libfreemkv
+      - uses: freemkv/.github/.github/actions/checkout-siblings@v1
+        with:
+          checkout: freemkv-unlock
+          patch: freemkv-unlock
+          self: libfreemkv
+      - name: Check out the version to compare with
+        run: |
+          set -euo pipefail
+          sha=$(git -C libfreemkv rev-parse --verify --end-of-options "$BASE^{commit}" 2>/dev/null ||
+            git -C libfreemkv rev-parse --verify --end-of-options "origin/$BASE^{commit}")
+          git -C libfreemkv worktree add --detach "$PWD/base" "$sha"
+          # A release builds against the freemkv-unlock release it names, anything else against dev.
+          if ! git -C libfreemkv show-ref --verify --quiet "refs/tags/$BASE"; then
+            mkdir -p base/.cargo && cp libfreemkv/.cargo/config.toml base/.cargo/
+          fi
+      - name: Read the crate's MSRV
+        id: msrv
+        working-directory: libfreemkv
+        run: echo "v=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: ${{ steps.msrv.outputs.v }}
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: |
+            libfreemkv
+            base
+      - name: Build both
+        run: |
+          set -euo pipefail
+          args=(); for b in $BENCHES; do args+=(--bench "$b"); done
+          (cd base && cargo bench --no-run "${args[@]}")
+          (cd libfreemkv && cargo bench --no-run "${args[@]}")
+      - name: Run them in turn
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          lscpu | tee results/machine.txt
+          for round in $(seq "$ROUNDS"); do
+            for b in $BENCHES; do
+              # The order swaps each round, so a machine that slows down favours neither.
+              if [ $((round % 2)) -eq 1 ]; then order="base libfreemkv"; else order="libfreemkv base"; fi
+              for side in $order; do
+                name=new; if [ "$side" = base ]; then name=base; fi
+                echo "== $b, round $round, $name"
+                (cd "$side" && cargo bench --bench "$b") 2>&1 | tee "results/$b-$round-$name.txt"
+              done
+            done
+          done
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmarks-${{ github.run_id }}-${{ github.run_attempt }}
+          path: results
+          if-no-files-found: warn
+          retention-days: 30
