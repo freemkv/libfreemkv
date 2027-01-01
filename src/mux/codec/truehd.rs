@@ -13,21 +13,24 @@
 use super::crc::crc16_mlp;
 use super::dropgate::DropTally;
 use super::{CodecParser, Frame, PesPacket, pts_to_ns};
+use crate::bytes::{be16, be32, le16};
 use crate::mux::timeline::DISCONTINUITY_BACKSTEP_NS;
 
 /// The TrueHD major sync as it sits in the stream.
 pub(crate) const MAJOR_SYNC: [u8; 4] = 0xF872_6FBAu32.to_be_bytes();
 
-// Is `w` an MLP-family major sync (24-bit sig 0xF8726F; last byte 0xBA
-// TrueHD or 0xBB MLP) — a decoder re-init point. Both count as restart.
-fn is_mlp_major_sync(w: u32) -> bool {
-    (w & 0xFFFF_FFFE) == 0xF872_6FBA
+// The sync of an interleaved AC-3 frame.
+const AC3_SYNC: [u8; 2] = [0x0B, 0x77];
+
+// Whether `b` starts with an MLP-family major sync (24-bit sig 0xF8726F; last byte 0xBA TrueHD or
+// 0xBB MLP) — a decoder re-init point. Both count as restart.
+fn is_mlp_major_sync(b: &[u8]) -> bool {
+    matches!(b, [0xF8, 0x72, 0x6F, 0xBA | 0xBB, ..])
 }
 
-// Is `w` specifically the TrueHD major sync (stream type 0xBA)? Must be exact, not the
-// 0xBA/0xBB mask.
-fn is_truehd_major_sync(w: u32) -> bool {
-    w == u32::from_be_bytes(MAJOR_SYNC)
+// The length (in 2-byte words) a unit header declares: its low 12 bits.
+fn au_words(header: &[u8]) -> usize {
+    usize::from(be16(header, 0) & 0xFFF)
 }
 
 // AU duration (ns), 48 kHz family (48/96/192 kHz): 40/48000 = 1/1200 s,
@@ -128,38 +131,24 @@ impl TrueHdParser {
         let mut format_info = None;
         if is_major_sync {
             let ms = &au[4..];
-            let Some(mshdr) = mlp_major_sync_header_size(ms) else {
-                // Too short to hold its own header: no resync point. Against a proven baseline its
-                // length is damaged; before one, nothing can be judged.
-                return if self.num_substreams.is_some() {
-                    AuCheck::Corrupt(DropReason::Length)
-                } else {
-                    AuCheck::Unverifiable
-                };
+            let mshdr = match mlp_major_sync_header_size(ms) {
+                Some(n) if mlp_major_sync_crc_ok(ms, n) => n,
+                // Trusted only against a baseline (num_substreams from a prior clean major sync):
+                // before one, arming drop-forward risks silently dropping the whole track.
+                _ if self.num_substreams.is_none() => return AuCheck::Ok,
+                // Too short to hold its own header: no resync point, its length is damaged.
+                None => return AuCheck::Corrupt(DropReason::Length),
+                Some(_) => return AuCheck::Corrupt(DropReason::MajorSyncCrc),
             };
-            if !mlp_major_sync_crc_ok(ms, mshdr) {
-                // A failing checksum is only trustworthy once a validated baseline
-                // (num_substreams from a prior clean major sync) exists — before
-                // that, arming drop-forward risks silently dropping the whole track.
-                if self.num_substreams.is_some() {
-                    // Real corruption against a proven baseline.
-                    return AuCheck::Corrupt(DropReason::MajorSyncCrc);
-                }
-                return AuCheck::Unverifiable; // no baseline yet — keep, don't nuke the track
-            }
             self.num_substreams = mlp_num_substreams(ms);
             header_size += mshdr;
             // format_info is only trustworthy once the major sync's CRC has
             // validated (above), and only for stream type 0xBA: an MLP (0xBB)
             // major sync's next word isn't the TrueHD layout, so leave it `None` there.
-            if au.len() >= 12
-                && is_truehd_major_sync(u32::from_be_bytes([au[4], au[5], au[6], au[7]]))
-            {
-                format_info = Some(u32::from_be_bytes([au[8], au[9], au[10], au[11]]));
-            }
+            format_info = ms.starts_with(&MAJOR_SYNC).then(|| be32(ms, 4));
         }
         let Some(nss) = self.num_substreams else {
-            return AuCheck::Unverifiable; // no major sync seen yet — can't check parity
+            return AuCheck::Ok; // no major sync seen yet — can't check parity
         };
         let Some(shs) = mlp_substr_header_size(au, header_size, nss) else {
             // Baseline proven by a CRC-validated major sync: an overrunning directory is corruption.
@@ -196,7 +185,7 @@ impl TrueHdParser {
     fn truehd_at(&self, off: usize) -> Option<bool> {
         let buf = self.acc.as_slice().get(off..)?;
         let s = buf.get(4..8)?;
-        if is_mlp_major_sync(u32::from_be_bytes([s[0], s[1], s[2], s[3]])) {
+        if is_mlp_major_sync(s) {
             return Some(true);
         }
         let Some(nss) = self.num_substreams else {
@@ -214,11 +203,12 @@ impl TrueHdParser {
         let buf = self.acc.as_slice();
         for i in 1..unit_bytes.min(buf.len().saturating_sub(4)) {
             let ms = &buf[i + 4..];
-            let seen = ms.len().min(3);
-            if ![0xF8, 0x72, 0x6F].starts_with(&ms[..seen])
-                || (ms.len() >= 4
-                    && !is_mlp_major_sync(u32::from_be_bytes([ms[0], ms[1], ms[2], ms[3]])))
-            {
+            let possible = if ms.len() < 4 {
+                MAJOR_SYNC.starts_with(ms)
+            } else {
+                is_mlp_major_sync(ms)
+            };
+            if !possible {
                 continue;
             }
             match mlp_major_sync_header_size(ms) {
@@ -233,21 +223,13 @@ impl TrueHdParser {
     // A unit dropped while running forward to a major sync; behind a gap it is no loss of its
     // own.
     fn record_resync_drop(&mut self, pts_ns: i64, bytes: usize) {
-        if self.gap_run {
-            self.tally.record_edge_drop(
-                pts_ns,
-                self.au_duration_ns,
-                bytes,
-                DropReason::Resync.as_str(),
-            );
+        let record = if self.gap_run {
+            DropTally::record_edge_drop
         } else {
-            self.tally.record_collateral_drop(
-                pts_ns,
-                self.au_duration_ns,
-                bytes,
-                DropReason::Resync.as_str(),
-            );
-        }
+            DropTally::record_collateral_drop
+        };
+        let (dur_ns, reason) = (self.au_duration_ns, DropReason::Resync.as_str());
+        record(&mut self.tally, pts_ns, dur_ns, bytes, reason);
     }
 
     // `bytes` were discarded, and the cut falls inside a unit: run forward to the next major sync.
@@ -281,7 +263,7 @@ impl TrueHdParser {
             // AC-3 frame (interleaved): starts with sync 0x0B77, which is also a
             // legal TrueHD AU header. To avoid stealing a real TrueHD AU, an AC-3
             // frame is accepted only when its end is corroborated by what follows.
-            if self.acc.as_slice()[0] == 0x0B && self.acc.as_slice()[1] == 0x77 {
+            if self.acc.as_slice().starts_with(&AC3_SYNC) {
                 match self.ac3_frame_at_head() {
                     // Not AC-3: a TrueHD unit may start with these bytes. Otherwise drop
                     // the two and resync.
@@ -296,23 +278,19 @@ impl TrueHdParser {
                     Ac3Size::NeedMore => break, // wait for the rest of the frame
                     Ac3Size::Frame(skip) => {
                         let buf = self.acc.as_slice();
+                        let ac3_next = buf[skip..].starts_with(&AC3_SYNC);
+                        let unit_next = self.truehd_at(skip);
+                        let damaged_or_unit = || {
+                            self.truehd_at(0) == Some(true)
+                                && !super::ac3::frame_crc_ok(&buf[..skip])
+                        };
                         // Too few bytes behind it yet to tell a damaged frame from a unit.
-                        if !eos
-                            && !buf[skip..].starts_with(&[0x0B, 0x77])
-                            && self.truehd_at(skip).is_none()
-                            && self.truehd_at(0) == Some(true)
-                            && !super::ac3::frame_crc_ok(&buf[..skip])
-                        {
+                        if !eos && !ac3_next && unit_next.is_none() && damaged_or_unit() {
                             break;
                         }
                         // A frame with a bad CRC stays AC-3 if a real unit follows it.
-                        let next_ok = buf[skip..].starts_with(&[0x0B, 0x77])
-                            || self.truehd_at(skip) != Some(false);
-                        let ac3 = ac3_boundary_corroborated(buf, skip)
-                            && (next_ok
-                                || self.truehd_at(0) != Some(true)
-                                || super::ac3::frame_crc_ok(&buf[..skip]));
-                        if ac3 {
+                        let next_ok = ac3_next || unit_next != Some(false);
+                        if ac3_boundary_corroborated(buf, skip) && (next_ok || !damaged_or_unit()) {
                             self.acc.drain(skip);
                             continue;
                         }
@@ -323,23 +301,13 @@ impl TrueHdParser {
             }
 
             // TrueHD access unit: lower 12 bits of first 2 bytes = length in words
-            let unit_words = (((self.acc.as_slice()[0] as usize) << 8)
-                | self.acc.as_slice()[1] as usize)
-                & 0xFFF;
+            let unit_words = au_words(self.acc.as_slice());
             if unit_words == 0 {
                 // Zero-length AU (malformed/padding). Draining 4 bytes per header
                 // is O(run_len^2) (PesBuf::drain shifts the tail each call), so
                 // scan the whole zero-header run first and drain it in one call.
-                let mut skip = 4;
-                while skip + 4 <= self.acc.len() {
-                    let w = (((self.acc.as_slice()[skip] as usize) << 8)
-                        | self.acc.as_slice()[skip + 1] as usize)
-                        & 0xFFF;
-                    if w != 0 {
-                        break;
-                    }
-                    skip += 4;
-                }
+                let headers = self.acc.as_slice().chunks_exact(4);
+                let skip = 4 * headers.take_while(|h| au_words(h) == 0).count();
                 // Framing is not proven here, so the run may end inside a major sync: stop at it.
                 if (self.resync_pending || self.num_substreams.is_none())
                     && !self.tally.is_poisoned()
@@ -433,13 +401,7 @@ impl TrueHdParser {
             // Restart-point question: either stream type (0xBA TrueHD, 0xBB MLP)
             // is a decoder re-init point, so both count as major sync here.
             // Decoding format_info with the TrueHD layout is gated on 0xBA alone.
-            let is_major_sync = unit_bytes >= 8
-                && is_mlp_major_sync(u32::from_be_bytes([
-                    self.acc.as_slice()[4],
-                    self.acc.as_slice()[5],
-                    self.acc.as_slice()[6],
-                    self.acc.as_slice()[7],
-                ]));
+            let is_major_sync = unit_bytes >= 8 && is_mlp_major_sync(&self.acc.as_slice()[4..]);
 
             // Decodability gate: MLP/TrueHD decode state persists across AUs, so
             // a corrupt AU is dropped FORWARD to the next validated major sync
@@ -450,13 +412,11 @@ impl TrueHdParser {
             // Read BEFORE the drain below: this unit's source is the packet
             // covering the CURRENT front, not the next unit's.
             let au_src = self.acc.front().source;
-            let mut emit_keyframe: Option<bool> = None; // Some(is_keyframe) => emit
-            let mut drop_reason: Option<DropReason> = None;
-
-            if self.tally.is_poisoned() {
+            // Whether the unit is a keyframe, or why it is dropped.
+            let verdict = if self.tally.is_poisoned() {
                 // Whole track already judged dead — collateral drop (does not
                 // re-feed the poison verdict).
-                drop_reason = Some(DropReason::TrackPoisoned);
+                Err(DropReason::TrackPoisoned)
             } else {
                 match self.au_check(&au, is_major_sync) {
                     AuCheck::ValidMajorSync { format_info } => {
@@ -477,78 +437,59 @@ impl TrueHdParser {
                             pts = if reset { p } else { p.max(self.resync_from) };
                             self.next_pts_ns = pts;
                         }
-                        emit_keyframe = Some(true);
+                        Ok(true)
                     }
-                    AuCheck::Corrupt(r) => {
-                        if self.resync_pending {
-                            // A major sync that is here and fails is damage, not the gap's cut.
-                            if r == DropReason::MajorSyncCrc {
-                                self.gap_run = false;
-                            }
-                            // Part of the current drop-forward run — collateral.
-                            drop_reason = Some(DropReason::Resync);
-                        } else {
-                            // The length itself may be the damage. A major sync whose header is
-                            // not all here decides: look again with more data.
-                            let inside = self.major_sync_inside(unit_bytes);
-                            if matches!(inside, SyncInside::Wait) && !eos {
-                                break;
-                            }
-                            // The trigger: one verified corruption that starts the
-                            // drop-forward. Only this counts toward poison.
-                            drop_reason = Some(r);
-                            self.resync_pending = true;
+                    AuCheck::Corrupt(r) if !self.resync_pending => {
+                        // The length itself may be the damage. A major sync whose header is
+                        // not all here decides: look again with more data.
+                        let inside = self.major_sync_inside(unit_bytes);
+                        if matches!(inside, SyncInside::Wait) && !eos {
+                            break;
+                        }
+                        // The trigger: one verified corruption that starts the
+                        // drop-forward. Only this counts toward poison.
+                        self.resync_pending = true;
+                        self.gap_run = false;
+                        self.resync_from = pts + self.au_duration_ns;
+                        if let SyncInside::At(i) = inside {
+                            step = i;
+                            self.misframed = true;
+                        }
+                        Err(r)
+                    }
+                    // Decode state is invalid until the next validated major sync, so every
+                    // other unit of a drop-forward run is undecodable, parity-OK or not.
+                    check if self.resync_pending => {
+                        // A major sync that is here and fails is damage, not the gap's cut.
+                        if matches!(check, AuCheck::Corrupt(DropReason::MajorSyncCrc)) {
                             self.gap_run = false;
-                            self.resync_from = pts + self.au_duration_ns;
-                            if let SyncInside::At(i) = inside {
-                                step = i;
-                                self.misframed = true;
-                            }
                         }
+                        Err(DropReason::Resync)
                     }
-                    AuCheck::Ok => {
-                        if self.resync_pending {
-                            // Decode state is invalid until the next validated
-                            // major sync, so even a parity-OK AU is undecodable
-                            // here — collateral drop.
-                            drop_reason = Some(DropReason::Resync);
-                        } else {
-                            emit_keyframe = Some(false);
-                        }
-                    }
-                    AuCheck::Unverifiable => {
-                        if self.resync_pending {
-                            // Not a validated major sync — do NOT clear the resync
-                            // on it; keep dropping forward.
-                            drop_reason = Some(DropReason::Resync);
-                        } else {
-                            // Head of stream / too-short AU: keep (never drop what
-                            // we cannot verify).
-                            emit_keyframe = Some(is_major_sync);
-                        }
-                    }
+                    // Never drop what we cannot verify.
+                    _ => Ok(is_major_sync),
                 }
-            }
+            };
 
-            if let Some(keyframe) = emit_keyframe {
-                self.tally.record_kept();
-                frames.push(Frame {
-                    source: au_src,
-                    pts_ns: pts,
-                    keyframe,
-                    data: au,
-                    ..Frame::default()
-                });
-            } else if let Some(reason) = drop_reason {
-                let (dur, bytes, label) = (self.au_duration_ns, au.len(), reason.as_str());
-                match reason {
-                    DropReason::Resync => self.record_resync_drop(pts, bytes),
-                    DropReason::TrackPoisoned => {
-                        self.tally.record_collateral_drop(pts, dur, bytes, label)
-                    }
-                    // Verified against the unit itself: it counts toward poison.
-                    _ => self.tally.record_drop(pts, dur, bytes, label),
+            let (dur, bytes) = (self.au_duration_ns, au.len());
+            match verdict {
+                Ok(keyframe) => {
+                    self.tally.record_kept();
+                    frames.push(Frame {
+                        source: au_src,
+                        pts_ns: pts,
+                        keyframe,
+                        data: au,
+                        ..Frame::default()
+                    });
                 }
+                Err(DropReason::Resync) => self.record_resync_drop(pts, bytes),
+                Err(reason @ DropReason::TrackPoisoned) => {
+                    self.tally
+                        .record_collateral_drop(pts, dur, bytes, reason.as_str());
+                }
+                // Verified against the unit itself: it counts toward poison.
+                Err(reason) => self.tally.record_drop(pts, dur, bytes, reason.as_str()),
             }
             self.acc.drain(step);
             self.zero_run = 0;
@@ -576,23 +517,11 @@ enum SyncInside {
 
 // Secondary validation: is the AC-3 frame's computed end a plausible boundary?
 fn ac3_boundary_corroborated(buf: &[u8], frame_bytes: usize) -> bool {
-    if frame_bytes >= buf.len() {
-        // The AC-3 frame is fully buffered and ends the data — consistent.
-        return true;
-    }
-    let tail = &buf[frame_bytes..];
-    if tail.len() < 2 {
-        // Not enough following bytes to judge; accept (the next call will see
-        // the continuation).
-        return true;
-    }
-    // Another AC-3 sync immediately after?
-    if tail[0] == 0x0B && tail[1] == 0x77 {
-        return true;
-    }
-    // A TrueHD AU header after? Its 12-bit length is only known to be non-zero.
-    let next_words = (((tail[0] as usize) << 8) | tail[1] as usize) & 0xFFF;
-    next_words != 0
+    // With fewer than two bytes behind it there is not enough to judge: accept. Else another AC-3
+    // sync or a TrueHD AU header must follow, whose 12-bit length is only known to be non-zero
+    // (that of an AC-3 sync is too).
+    buf.get(frame_bytes..)
+        .is_none_or(|tail| tail.len() < 2 || au_words(tail) != 0)
 }
 
 /// Why an access unit is dropped.
@@ -637,11 +566,10 @@ enum AuCheck {
     /// (AU bytes 8..12, present when the AU is long enough) is trustworthy here,
     /// so the caller refines the PTS cadence ONLY from this validated path.
     ValidMajorSync { format_info: Option<u32> },
-    /// A valid (parity-OK) non-major-sync access unit.
+    /// A parity-OK non-major-sync access unit, or one that cannot be judged: any unit before the
+    /// first valid major sync (one too short to check or with a failed CRC included). Never
+    /// dropped on its own, and no resync point.
     Ok,
-    /// Cannot be judged: any unit before the first valid major sync (one too short to check or
-    /// with a failed CRC included). Never dropped on its own, and no resync point.
-    Unverifiable,
 }
 
 /// Outcome of sizing the AC-3 frame at the TrueHD buffer head.
@@ -680,9 +608,8 @@ fn mlp_major_sync_crc_ok(ms: &[u8], mshdr: usize) -> bool {
     // checksum16(buf,n) = crc16_2D(buf,n-2) ^ read_le16(buf+n-2), evaluated with
     // n=mshdr-2 against read_le16(buf+mshdr-2). `crc16_mlp` yields bytes in the
     // opposite order to a standard LE CRC, so swap_bytes() before XOR/compare.
-    let checksum = crc16_mlp(&ms[..mshdr - 4]).swap_bytes()
-        ^ u16::from_le_bytes([ms[mshdr - 4], ms[mshdr - 3]]);
-    checksum == u16::from_le_bytes([ms[mshdr - 2], ms[mshdr - 1]])
+    let checksum = crc16_mlp(&ms[..mshdr - 4]).swap_bytes() ^ le16(ms, mshdr - 4);
+    checksum == le16(ms, mshdr - 2)
 }
 
 /// `num_substreams` from a major-sync header: it sits at bit 128 (byte 16, top
@@ -697,20 +624,11 @@ fn mlp_num_substreams(ms: &[u8]) -> Option<u8> {
 /// (entry's top bit) is set. `None` if the directory runs past the AU.
 fn mlp_substr_header_size(au: &[u8], header_size: usize, num_substreams: u8) -> Option<usize> {
     let mut off = header_size;
-    let mut shs = 0;
     for _ in 0..num_substreams {
-        if off + 2 > au.len() {
-            return None;
-        }
-        let extraword = au[off] & 0x80 != 0;
-        shs += 2;
-        off += 2;
-        if extraword {
-            shs += 2;
-            off += 2;
-        }
+        let extraword = au.get(off..off + 2)?[0] & 0x80 != 0;
+        off += if extraword { 4 } else { 2 };
     }
-    Some(shs)
+    Some(off - header_size)
 }
 
 /// MLP/TrueHD AU-header parity check: the XOR of the 4-byte AU header with the
@@ -796,7 +714,7 @@ impl CodecParser for TrueHdParser {
     fn flush(&mut self) -> Vec<Frame> {
         let frames = self.take_units(true);
         // A unit that never completed: cut short, or with a false length over others.
-        if self.acc.len() >= 4 && !self.acc.as_slice().starts_with(&[0x0B, 0x77]) {
+        if self.acc.len() >= 4 && !self.acc.as_slice().starts_with(&AC3_SYNC) {
             self.tally.record_edge_drop(
                 self.next_pts_ns,
                 self.au_duration_ns,
@@ -907,24 +825,15 @@ pub struct TrueHdSyncInfo {
 /// `format_info` and Atmos signal. The stream may interleave AC-3; the scan
 /// advances one byte at a time and matches the sync word anywhere.
 pub fn truehd_sync_info_from_stream(data: &[u8]) -> Option<TrueHdSyncInfo> {
-    let mut p = 0;
-    while p + 8 <= data.len() {
-        let w = u32::from_be_bytes([data[p], data[p + 1], data[p + 2], data[p + 3]]);
-        // 0xBA only: `format_info` (and the num_substreams/Atmos nibble) are the
-        // TrueHD layout, not MLP's.
-        if is_truehd_major_sync(w) {
-            let format_info =
-                u32::from_be_bytes([data[p + 4], data[p + 5], data[p + 6], data[p + 7]]);
-            // None, not a false Atmos, when the AU is cut before num_substreams.
-            let is_atmos = mlp_num_substreams(&data[p..]).map(|n| n >= 4);
-            return Some(TrueHdSyncInfo {
-                format_info,
-                is_atmos,
-            });
-        }
-        p += 1;
-    }
-    None
+    // 0xBA only: `format_info` (and the num_substreams/Atmos nibble) are the
+    // TrueHD layout, not MLP's.
+    let at = data.windows(8).position(|w| w.starts_with(&MAJOR_SYNC))?;
+    let ms = &data[at..];
+    Some(TrueHdSyncInfo {
+        format_info: be32(ms, 4),
+        // None, not a false Atmos, when the AU is cut before num_substreams.
+        is_atmos: mlp_num_substreams(ms).map(|n| n >= 4),
+    })
 }
 
 #[cfg(test)]
