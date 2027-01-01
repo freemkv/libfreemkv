@@ -101,8 +101,8 @@ pub struct UdfFs {
     /// Volume structures the mount read, `(start, sectors)`: anchor, descriptor sequence and
     /// File Set Descriptor. A staged image must hold them to mount again.
     mount_ranges: Vec<(u32, u32)>,
-    /// A folder was damaged or nested too deep: files are missing from the tree.
-    incomplete: bool,
+    /// File Entry blocks of the folders whose list is known to be cut short.
+    incomplete: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -245,7 +245,7 @@ impl UdfFs {
 
     /// Whether a folder's files are missing from the tree (damaged, or nested too deep).
     pub(crate) fn listing_incomplete(&self) -> bool {
-        self.incomplete
+        !self.incomplete.is_empty()
     }
 
     /// Physical partition start sector.
@@ -1419,7 +1419,7 @@ fn mount(reader: &mut dyn SectorSource, read_leaf_sizes: bool, capacity: u32) ->
     // root_lba is detected as a cycle immediately.
     let root_icb_key = ((meta.start() as u64) << 32) | root_lba as u64;
     let mut visited: HashSet<u64> = HashSet::from([root_icb_key]);
-    let mut incomplete = false;
+    let mut incomplete = Vec::new();
     let root = walk_directory(
         reader,
         &mut 0,
@@ -1659,14 +1659,18 @@ fn charge_dir_sectors(dir_sectors: &mut u32, n: u32, meta: &MetaMap) -> Result<(
     Ok(())
 }
 
-// Whether the zero tag at `pos` is damage, not padding: something is recorded after it, or a
-// whole sector from there on is blank, as a rescue leaves one it could not read.
-fn zero_tag_is_damage(fids: &[u8], pos: usize) -> bool {
-    fids[pos..].iter().any(|&b| b != 0)
-        || fids
-            .chunks(SECTOR_BYTES)
-            .skip(pos / SECTOR_BYTES)
-            .any(|c| c.iter().all(|&b| b == 0))
+// Whether the list lost a sector: a rescue leaves it blank. Entries pack without gaps, so a blank
+// sector is padding only past the last entry (`end`), in a length rounded up to whole sectors.
+fn list_lost_a_sector(fids: &[u8], end: usize, at_zero: bool) -> bool {
+    let blank = |b: &[u8]| b.iter().all(|&b| b == 0);
+    if at_zero && fids.get(end..).is_some_and(|rest| !blank(rest)) {
+        return true;
+    }
+    let reached = match fids.len().is_multiple_of(SECTOR_BYTES) {
+        true => end.div_ceil(SECTOR_BYTES).max(1),
+        false => usize::MAX,
+    };
+    fids.chunks(SECTOR_BYTES).take(reached).any(blank)
 }
 
 #[cfg(test)]
@@ -1692,13 +1696,13 @@ fn read_directory(
         budget,
         visited,
         read_leaf_sizes,
-        &mut false,
+        &mut Vec::new(),
     )
 }
 
 // Recursive UDF directory-tree walk (up to MAX_DIR_DEPTH); `budget` caps FIDs visited
 // tree-wide, `dir_sectors` caps sectors read tree-wide, `visited` detects ICB-LBA cycles,
-// `incomplete` is set when a folder's files are left out. The wide arg list is the walk's.
+// `incomplete` gets the File Entry block of each folder whose files are left out.
 #[allow(clippy::too_many_arguments)]
 fn walk_directory(
     reader: &mut dyn SectorSource,
@@ -1710,7 +1714,7 @@ fn walk_directory(
     budget: &mut usize,
     visited: &mut HashSet<u64>,
     read_leaf_sizes: bool,
-    incomplete: &mut bool,
+    incomplete: &mut Vec<u32>,
 ) -> Result<DirEntry> {
     // Read ICB for this directory
     let icb_abs = meta.to_abs(meta_lba)?;
@@ -1889,8 +1893,17 @@ fn walk_directory(
     // Parse File Identifier Descriptors. `dir_data` holds exactly the declared
     // FID bytes (padding truncated above), so its length bounds the walk.
     let dir_end = dir_data.len();
+    // The File Entry's information length ends the list; what its extents hold past it is padding.
+    let info = u64::from_le_bytes([
+        icb[56], icb[57], icb[58], icb[59], icb[60], icb[61], icb[62], icb[63],
+    ]);
+    let declared = match usize::try_from(info).unwrap_or(usize::MAX) {
+        0 => dir_end,
+        n => n.min(dir_end),
+    };
     let mut entries = Vec::new();
     let mut pos = 0;
+    let mut at_zero = false;
 
     // `<=`, not `<`: a header ending exactly at the declared boundary (pos + 38 == dir_end) is
     // fully present. A NAME spilling past `dir_end` is corruption and errors below.
@@ -1898,14 +1911,16 @@ fn walk_directory(
         let fid_tag = u16::from_le_bytes([dir_data[pos], dir_data[pos + 1]]);
         // Zero is trailing padding; anything else inside the declared length is corruption.
         if fid_tag == 0 {
-            if zero_tag_is_damage(&dir_data, pos) {
-                tracing::warn!(target: "freemkv::udf", icb_abs, pos, "directory list breaks off in a blank sector; files after it are missing from every copy and stay encrypted in a whole-disc image");
-            }
+            at_zero = true;
             break;
         }
         if fid_tag != 257 {
+            // Past the information length it is no entry.
+            if pos >= declared {
+                break;
+            }
             tracing::warn!(target: "freemkv::udf", fid_tag, icb_abs, "corrupt directory: bad FID tag");
-            *incomplete = true;
+            incomplete.push(meta_lba);
             // A subdirectory lists empty; the root keeps what parsed before the damage.
             if depth > 0 {
                 entries.clear();
@@ -1937,8 +1952,11 @@ fn walk_directory(
             let name_start = pos + 38 + l_iu;
             let name_end = name_start + l_fi;
             if name_end > dir_end {
+                if pos >= declared {
+                    break;
+                }
                 tracing::warn!(target: "freemkv::udf", icb_abs, "corrupt directory: name overruns FID data");
-                *incomplete = true;
+                incomplete.push(meta_lba);
                 if depth > 0 {
                     entries.clear();
                 }
@@ -2001,7 +2019,7 @@ fn walk_directory(
                             // Unfollowable AD chain: lose only this dir, as Linux/libudfread do.
                             Err(e @ Error::UdfAdChainTooLong) => {
                                 tracing::warn!(target: "freemkv::udf", code = e.code(), icb_lba, "subdirectory listed empty");
-                                *incomplete = true;
+                                incomplete.push(icb_lba);
                                 DirEntry {
                                     name: entry_name,
                                     is_dir: true,
@@ -2017,7 +2035,7 @@ fn walk_directory(
                 } else {
                     if is_dir {
                         tracing::warn!(target: "freemkv::udf", icb_lba, "folder nested too deep: its files are not listed");
-                        *incomplete = true;
+                        incomplete.push(icb_lba);
                     }
                     entries.push(DirEntry {
                         name: entry_name,
@@ -2033,6 +2051,11 @@ fn walk_directory(
         // Advance to next FID (4-byte aligned)
         let fid_len = (38 + l_iu + l_fi + 3) & !3;
         pos += fid_len;
+    }
+
+    if list_lost_a_sector(&dir_data[..declared], pos, at_zero) {
+        tracing::warn!(target: "freemkv::udf", icb_abs, pos, "directory list breaks off in a blank sector; files after it are missing from every copy");
+        incomplete.push(meta_lba);
     }
 
     Ok(DirEntry {
