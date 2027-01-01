@@ -6220,10 +6220,7 @@ fn scan_prefetch_loads_only_the_clpi_header() {
     );
     assert_eq!(scan_prefetch_bytes(true, "/AACS/MKB_RO.inf"), whole);
     assert_eq!(scan_prefetch_bytes(true, "/BDMV/BACKUP/index.bdmv"), None);
-    assert_eq!(
-        scan_prefetch_bytes(false, "/BDMV/CLIPINF/00055.clpi"),
-        whole
-    );
+    assert_eq!(scan_prefetch_bytes(false, "/VIDEO_TS/VIDEO_TS.IFO"), whole);
 }
 
 #[test]

@@ -2307,18 +2307,42 @@ pub(crate) fn scan_prefetch_bytes(bd: bool, path: &str) -> Option<u64> {
 /// BD-J objects, jar archives and the config files the labels read beside them, META XML,
 /// and the AACS files the capture reads first. Not /BDMV/BACKUP, BD-J image assets,
 /// /AACS/DUPLICATE or the other AACS files: a fallback read of one still works, unprefetched.
-/// Any other tree (DVD, HD DVD) keeps every file but its VOB and EVO streams, which are read
-/// in batches past this cache.
+/// On any other tree: a DVD's IFO and BUP files, an HD DVD's VTI, playlists and AACS key
+/// files, and the AACS files above.
 pub(crate) fn scan_parses(bd: bool, path: &str) -> bool {
     let p = path.to_ascii_uppercase();
-    if !bd {
-        return !p.ends_with(".VOB") && !p.ends_with(".EVO");
-    }
+    let aacs = [
+        crate::aacs::PATH_UNIT_KEY_RO,
+        crate::aacs::PATH_UNIT_KEY_RO_DECRYPTED,
+        crate::aacs::PATH_CONTENT_CERT,
+        crate::aacs::PATH_CONTENT_CERT_ALT,
+        crate::aacs::PATH_MKB_RO,
+    ]
+    .iter()
+    .any(|f| f.eq_ignore_ascii_case(path));
     let in_dir = |dir: &str| {
         p.strip_prefix(dir)
             .and_then(|rest| rest.strip_prefix('/'))
             .filter(|name| !name.contains('/'))
     };
+    if !bd {
+        if let Some(name) = in_dir("/VIDEO_TS") {
+            return name.ends_with(".IFO") || name.ends_with(".BUP");
+        }
+        if let Some(name) = in_dir("/HVDVD_TS") {
+            return name.ends_with(".VTI");
+        }
+        if let Some(name) = in_dir("/ADV_OBJ") {
+            return name.starts_with("VPLST") && name.ends_with(".XPL");
+        }
+        // An HD DVD's AACS folder is any root folder (`aacs::find_hddvd_aacs_dir`).
+        let in_root_dir = p.strip_prefix('/').and_then(|r| r.split_once('/'));
+        return aacs
+            || in_root_dir.is_some_and(|(_, name)| {
+                matches!(name, "MKBROM.AACS" | "CONTENT_CERT.AACS")
+                    || (name.starts_with("VTKF") && name.ends_with(".AACS"))
+            });
+    }
     if let Some(name) = in_dir("/BDMV") {
         return matches!(name, "INDEX.BDMV" | "MOVIEOBJECT.BDMV");
     }
@@ -2343,15 +2367,7 @@ pub(crate) fn scan_parses(bd: bool, path: &str) -> bool {
                     .any(|f| f.eq_ignore_ascii_case(name))
         });
     }
-    [
-        crate::aacs::PATH_UNIT_KEY_RO,
-        crate::aacs::PATH_UNIT_KEY_RO_DECRYPTED,
-        crate::aacs::PATH_CONTENT_CERT,
-        crate::aacs::PATH_CONTENT_CERT_ALT,
-        crate::aacs::PATH_MKB_RO,
-    ]
-    .iter()
-    .any(|f| f.eq_ignore_ascii_case(path))
+    aacs
 }
 
 impl Disc {
