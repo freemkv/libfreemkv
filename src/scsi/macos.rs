@@ -79,6 +79,7 @@ const K_SCSI_SERVICE_RESPONSE_LINK_COMMAND_COMPLETE: u8 = 3;
 unsafe extern "C" {
     fn shim_open_exclusive(bsd_name: *const u8, cancel: *const u8) -> i32;
     fn shim_open_quick(bsd_name: *const u8) -> i32;
+    fn shim_open_within(bsd_name: *const u8, cancel: *const u8, budget_ms: u32) -> i32;
     fn shim_close();
     fn shim_last_open_kr() -> i32;
     fn shim_execute(
@@ -298,10 +299,10 @@ impl MacScsiTransport {
     }
 
     /// One attempt to find the drive again and reopen it. With a token it is the full open
-    /// (unmount, exclusive-access retries), every wait ended by a Stop. Without one nothing
-    /// could end those waits, so it is the shim's quick open, which waits for nothing and
-    /// fails while the disc is mounted or another process holds the drive.
-    fn try_reopen_once(&mut self, halt: Option<&Halt>) -> Result<bool> {
+    /// (unmount, exclusive-access retries) within `limit`, every wait ended by a Stop. Without
+    /// one nothing could end those waits, so it is the shim's quick open, which waits for
+    /// nothing and fails while the disc is mounted or another process holds the drive.
+    fn try_reopen_once(&mut self, limit: Duration, halt: Option<&Halt>) -> Result<bool> {
         if let Some(h) = halt {
             h.check()?;
         }
@@ -313,8 +314,9 @@ impl MacScsiTransport {
         };
         let mut sel_c = drive.node.as_bytes().to_vec();
         sel_c.push(0);
+        let budget_ms = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX);
         let rc = match halt {
-            Some(h) => unsafe { shim_open_exclusive(sel_c.as_ptr(), cancel_byte(h)) },
+            Some(h) => unsafe { shim_open_within(sel_c.as_ptr(), cancel_byte(h), budget_ms) },
             None => unsafe { shim_open_quick(sel_c.as_ptr()) },
         };
         if rc == SHIM_CANCELLED {
@@ -366,8 +368,8 @@ impl MacScsiTransport {
         }
         let started = Instant::now();
         let mut spent = self.reopen_exhausted;
-        let found = reopen_within(budget, &mut spent, halt, |_| {
-            Ok(self.try_reopen_once(halt)?.then_some(()))
+        let found = reopen_within(budget, &mut spent, halt, |limit| {
+            Ok(self.try_reopen_once(limit, halt)?.then_some(()))
         })?;
         if spent && !self.reopen_exhausted && found.is_none() {
             tracing::warn!(
@@ -452,7 +454,7 @@ impl ScsiTransport for MacScsiTransport {
         // If a previous fault left the handle closed, try one quick reopen that waits for
         // nothing (raw callers skip `prepare()`; there is no token here) before fast-failing.
         // A drive found here after it left the bus fails this one command: `prepare` says it.
-        if self.handle_dead && (!self.try_reopen_once(None)? || self.came_back) {
+        if self.handle_dead && (!self.try_reopen_once(Duration::ZERO, None)? || self.came_back) {
             return Err(Error::ScsiError {
                 opcode: cdb.first().copied().unwrap_or(0),
                 status: super::SCSI_STATUS_TRANSPORT_FAILURE,

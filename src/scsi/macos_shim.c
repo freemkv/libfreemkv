@@ -91,6 +91,8 @@ extern char **environ;
 #define SHIM_SETTLE_MS 500
 // DiskArbitration claim wait, so a wedged DA can't hang open().
 #define SHIM_DA_CLAIM_MS 5000
+// The least an unmount is given while a deadline has anything left: a mounted disc needs it.
+#define SHIM_UNMOUNT_MIN_MS 3000
 
 void shim_close(void);
 
@@ -108,6 +110,14 @@ static uint64_t shim_slice_ns(uint64_t now_ns, uint64_t end_ns) {
     uint64_t left = end_ns - now_ns;
     uint64_t slice = (uint64_t)SHIM_WAIT_SLICE_MS * NSEC_PER_MSEC;
     return left < slice ? left : slice;
+}
+
+// What is left until `end_ns`, in ms and at most `most`. 0 as `end_ns`: no deadline.
+static uint32_t shim_left_ms(uint64_t end_ns, uint32_t most) {
+    if (!end_ns) return most;
+    uint64_t now = shim_now_ns();
+    uint64_t left = now < end_ns ? (end_ns - now) / NSEC_PER_MSEC : 0;
+    return left < most ? (uint32_t)left : most;
 }
 
 // Sleep `ms`. 0 once slept out, SHIM_CANCELLED on cancel.
@@ -657,10 +667,11 @@ static volatile int g_unmounts;
 static volatile int g_selftest_wedge_unmount;
 
 // Take exclusive access: up to 10 attempts SHIM_SETTLE_MS apart while the unmount is not yet
-// released, or a single one when `quick`. SHIM_CANCELLED on cancel; else 0, with the last
-// attempt's result in `kr_out`.
+// released, or a single one when `quick`; no wait for another goes past `end_ns` (0: none).
+// SHIM_CANCELLED on cancel; else 0, with the last attempt's result in `kr_out`.
 static int obtain_exclusive(SCSITaskDeviceInterface **scsi, int quick,
-                            const volatile uint8_t *cancel, kern_return_t *kr_out) {
+                            const volatile uint8_t *cancel, uint64_t end_ns,
+                            kern_return_t *kr_out) {
     int attempts = quick ? 1 : 10;
     for (int attempt = 1; attempt <= attempts; attempt++) {
         diagnostic("stage=ObtainExclusiveAccess attempt=%d", attempt);
@@ -668,6 +679,7 @@ static int obtain_exclusive(SCSITaskDeviceInterface **scsi, int quick,
         diagnostic_result("ObtainExclusiveAccess", *kr_out);
         if (*kr_out == kIOReturnSuccess || quick) return 0;
         if (attempt == attempts) break;
+        if (shim_left_ms(end_ns, SHIM_SETTLE_MS) < SHIM_SETTLE_MS) break;
         if (sliced_sleep(SHIM_SETTLE_MS, cancel) == SHIM_CANCELLED) return SHIM_CANCELLED;
     }
     return shim_cancelled(cancel) ? SHIM_CANCELLED : 0;
@@ -675,7 +687,8 @@ static int obtain_exclusive(SCSITaskDeviceInterface **scsi, int quick,
 
 // `quick`: one attempt that waits for nothing (no unmount, no access retry, no claim wait), for
 // a caller with no token to stop it. It fails where the disc has been mounted again.
-static int shim_open(const char *selector, const volatile uint8_t *cancel, int quick) {
+static int shim_open(const char *selector, const volatile uint8_t *cancel, int quick,
+                     uint64_t end_ns) {
     kern_return_t kr;
     HRESULT hr;
     SInt32 score = 0;
@@ -742,7 +755,9 @@ static int shim_open(const char *selector, const volatile uint8_t *cancel, int q
     // killed unmount is fine: ObtainExclusiveAccess below is the real gate (-5).
     // No settle sleep after it: a drive not yet released is waited for by the
     // ObtainExclusiveAccess retry loop, so a prompt unmount costs no fixed delay.
-    if (bsd_name[0] && !quick) {
+    uint32_t unmount_ms = shim_left_ms(end_ns, SHIM_DISKUTIL_BUDGET_MS);
+    if (bsd_name[0] && !quick && unmount_ms) {
+        if (unmount_ms < SHIM_UNMOUNT_MIN_MS) unmount_ms = SHIM_UNMOUNT_MIN_MS;
         g_unmounts++;
         char *const argv[] = {
             "diskutil", "unmountDisk", "force", bsd_name, NULL
@@ -753,7 +768,7 @@ static int shim_open(const char *selector, const volatile uint8_t *cancel, int q
         // lands as the unmount ends still stops the open before the drive is claimed.
         int unmount_result = run_and_reap(wedge ? "/bin/sleep" : "/usr/sbin/diskutil",
                                           wedge ? wedged : argv,
-                                          SHIM_DISKUTIL_BUDGET_MS, cancel, NULL);
+                                          unmount_ms, cancel, NULL);
         if (unmount_result == SHIM_CANCELLED || shim_cancelled(cancel)) {
             IOObjectRelease(svc);
             pthread_mutex_unlock(&g_handle_lock);
@@ -804,7 +819,8 @@ static int shim_open(const char *selector, const volatile uint8_t *cancel, int q
         return -4;
     }
 
-    int cancelled = obtain_exclusive(g_handle.scsi, quick, cancel, &kr) == SHIM_CANCELLED;
+    int cancelled =
+        obtain_exclusive(g_handle.scsi, quick, cancel, end_ns, &kr) == SHIM_CANCELLED;
     if (kr != kIOReturnSuccess) {
         g_last_open_kr = (int32_t)kr;
         (*g_handle.scsi)->Release(g_handle.scsi);
@@ -836,7 +852,8 @@ static int shim_open(const char *selector, const volatile uint8_t *cancel, int q
     // NOT held across da_hold's self-locking claim wait (up to 5 s), which would
     // serialize every open behind it.
     // A cancel during the claim wait undoes the whole open; da_release reaps the pending claim.
-    int claimed = bsd_name[0] ? da_hold(bsd_name, quick ? 0 : SHIM_DA_CLAIM_MS, cancel) : 1;
+    uint32_t claim_ms = quick ? 0 : shim_left_ms(end_ns, SHIM_DA_CLAIM_MS);
+    int claimed = bsd_name[0] ? da_hold(bsd_name, claim_ms, cancel) : 1;
     if (claimed == SHIM_CANCELLED) {
         shim_close();
         return SHIM_CANCELLED;
@@ -850,12 +867,18 @@ static int shim_open(const char *selector, const volatile uint8_t *cancel, int q
 }
 
 int shim_open_exclusive(const char *selector, const volatile uint8_t *cancel) {
-    return shim_open(selector, cancel, 0);
+    return shim_open(selector, cancel, 0, 0);
+}
+
+// The full open for a caller that has `budget_ms` left: no wait goes on past it, but that an
+// unmount begun with any time left gets SHIM_UNMOUNT_MIN_MS.
+int shim_open_within(const char *selector, const volatile uint8_t *cancel, uint32_t budget_ms) {
+    return shim_open(selector, cancel, 0, shim_now_ns() + (uint64_t)budget_ms * NSEC_PER_MSEC);
 }
 
 // One attempt at a drive already resolved once, without waiting; see shim_open.
 int shim_open_quick(const char *selector) {
-    return shim_open(selector, NULL, 1);
+    return shim_open(selector, NULL, 1, 0);
 }
 
 void shim_close(void) {
@@ -1256,10 +1279,10 @@ __attribute__((visibility("hidden"))) int shim_selftest_unmounts(void) { return 
 // SHIM_CANCELLED.
 __attribute__((visibility("hidden"))) int shim_selftest_obtain_busy(int quick, unsigned int budget_ms,
         const volatile uint8_t *cancel) {
-    (void)budget_ms;
+    uint64_t end_ns = budget_ms ? shim_now_ns() + (uint64_t)budget_ms * NSEC_PER_MSEC : 0;
     kern_return_t kr = kIOReturnSuccess;
     g_selftest_obtain_attempts = 0;
-    int rc = obtain_exclusive(&g_selftest_device, quick, cancel, &kr);
+    int rc = obtain_exclusive(&g_selftest_device, quick, cancel, end_ns, &kr);
     if (rc == SHIM_CANCELLED) return rc;
     return kr == kIOReturnExclusiveAccess ? g_selftest_obtain_attempts : 0;
 }
