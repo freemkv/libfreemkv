@@ -2081,7 +2081,11 @@ impl<W: Write + Seek> MkvMuxer<W> {
         // Clip-boundary epochs are driven by the PRIMARY video track only (not literal
         // index 0 — M2TS/PMT can list audio first): a Dolby Vision EL's overlapping PTS
         // would false-trigger a reset every GOP, inflating a 1-clip title to ~7h.
-        let drives_epoch = Some(track_idx) == self.primary_video_track;
+        let is_sub = self.track_is_subtitle.get(track_idx).copied();
+        let is_sound = !is_video && !is_sub.unwrap_or(false);
+        let drives_epoch = self
+            .continuity
+            .drives(track_idx, self.primary_video_track, is_sound);
 
         // Map the raw PES PTS onto the continuous timeline FIRST: source PTS jumps
         // backward at a clip boundary, so rebasing avoids non-monotonic timestamps.

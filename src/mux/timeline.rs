@@ -702,7 +702,7 @@ fn unwrap_near(mapped: i64, high: i64, near: i64) -> i64 {
 }
 
 // Global timeline corrector: holds a SeamPlan when usable, else falls back to PTS-jump
-// inference. Only the VIDEO track drives epoch decisions.
+// inference. The main video drives epoch decisions; without video the first sound track does.
 pub(crate) struct TimelineContinuity {
     /// Offset (ns) added to raw PTS for the CURRENT epoch.
     pub(crate) offset_ns: i64,
@@ -745,6 +745,8 @@ pub(crate) struct TimelineContinuity {
     dip_ns: i64,
     // Set by a sink whose clock cannot move back: a forward jump is never taken back.
     pub(crate) forward_only: bool,
+    // Without video: the sound track that drives the epochs, the first one heard.
+    sound: Option<usize>,
 }
 
 /// Most epochs retained for straggler resolution. A title has a handful; this
@@ -768,7 +770,20 @@ impl TimelineContinuity {
             warned_gap: false,
             dip_ns: 0,
             forward_only: false,
+            sound: None,
         }
+    }
+
+    /// Whether `track` drives the epochs: the main video, or without one the first sound
+    /// track that has a frame.
+    pub(crate) fn drives(&mut self, track: usize, video: Option<usize>, is_sound: bool) -> bool {
+        if video.is_some() {
+            return video == Some(track);
+        }
+        if self.sound.is_none() && is_sound {
+            self.sound = Some(track);
+        }
+        self.sound == Some(track)
     }
 
     // Corrector driven by a title's PlayItem marks where they exist, else `Self::new`'s
@@ -1008,6 +1023,11 @@ impl TimelineContinuity {
             // Stills after an intro reach its end time too, and its audio tail looks like a
             // witness: the clock must be where the pictures since can have brought it.
             let late = i64::from(a.seen + 2) * SLOWEST_PICTURE_NS;
+            let late = if self.sound.is_some() {
+                late.max(JUMP_RETURN_NS)
+            } else {
+                late
+            };
             a.kept
                 && !(rebased && above)
                 && at >= a.before.saturating_sub(a.dip)
@@ -1040,7 +1060,8 @@ impl TimelineContinuity {
             seen: 0,
             far,
             dip: self.dip_ns,
-            kept: false,
+            // Sound has no reorder: its return needs no other track as a witness.
+            kept: self.sound.is_some(),
         }
     }
 
@@ -1152,7 +1173,7 @@ impl TimelineContinuity {
                 target: "mux",
                 from_ns = high,
                 to_ns = adj,
-                "video timestamps jump forward more than 10 s; kept as a gap"
+                "timestamps jump forward more than 10 s; kept as a gap"
             );
         }
         let dip = high.saturating_sub(adj);

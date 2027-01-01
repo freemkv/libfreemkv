@@ -384,9 +384,14 @@ impl M2tsStream {
                 self.disc_title.streams.get(frame.track),
                 Some(DiscStream::Video(_))
             );
+            let is_sound = matches!(
+                self.disc_title.streams.get(frame.track),
+                Some(DiscStream::Audio(_))
+            );
+            let drives = self.timeline.drives(frame.track, self.ref_video, is_sound);
             let Some(mapped) = self.timeline.map_picture(
                 frame.pts,
-                Some(frame.track) == self.ref_video,
+                drives,
                 frame.track,
                 is_video,
                 frame.source.map(|s| s.byte),
