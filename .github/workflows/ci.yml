@@ -123,6 +123,40 @@ jobs:
       - run: cargo +stable clippy --all-targets --features keyproof -- -D warnings
         working-directory: libfreemkv
 
+  # The drive code of macOS and Windows: no job above compiles it.
+  lint-macos:
+    needs: resolve-msrv
+    if: needs.resolve-msrv.outputs.bump != 'true'
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_MAC_ARM), ',lint-macos,') && '["self-hosted","native","macOS","ARM64"]' || '"macos-latest"') }}
+    timeout-minutes: 30
+    steps: &lint-os
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: libfreemkv
+      - uses: freemkv/.github/.github/actions/checkout-siblings@v1
+        with:
+          checkout: freemkv-unlock
+          patch: freemkv-unlock
+          self: libfreemkv
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        env:
+          TMPDIR: ${{ runner.temp }}
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: libfreemkv
+      - run: cargo clippy --all-targets -- -D warnings
+        working-directory: libfreemkv
+
+  lint-windows:
+    needs: resolve-msrv
+    if: needs.resolve-msrv.outputs.bump != 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps: *lint-os
+
   test:
     needs: resolve-msrv
     if: needs.resolve-msrv.outputs.bump != 'true'
