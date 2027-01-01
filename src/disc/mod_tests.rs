@@ -187,8 +187,8 @@ fn scan_image_scrambled_css_dvd_is_cracked_and_marked_encrypted() {
     );
 }
 
-// A one-title DVD image whose one VOB sector is `sector`.
-// The title is `sector` four times: fewer marked packs that nothing judges are stray bits.
+// A one-title DVD image whose VOB is `sector` four times: fewer marked packs that nothing judges
+// are stray bits.
 fn dvd_image_with(sector: &[u8]) -> crate::udf::fixture::MemDisc {
     use crate::udf::fixture::*;
     let mut disc = MemDisc::new();
