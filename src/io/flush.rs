@@ -411,15 +411,29 @@ fn retry(mut call: impl FnMut() -> libc::c_int) -> io::Result<()> {
     }
 }
 
-// The first errno a sync of this file returned.
-#[cfg(test)]
+// The first errno a sync of this file returned. The kernel reports a failure once, so a later
+// sync that returns 0 proves nothing: it gets this errno, also if nobody waited for the first.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Default)]
-struct Lost(#[allow(dead_code)] std::sync::atomic::AtomicI32);
+struct Lost(std::sync::atomic::AtomicI32);
 
-#[cfg(test)]
+#[cfg(any(target_os = "linux", test))]
 impl Lost {
     fn check(&self, synced: io::Result<()>) -> io::Result<()> {
-        synced
+        match synced {
+            Ok(()) => match self.0.load(Ordering::Acquire) {
+                0 => Ok(()),
+                errno => Err(io::Error::from_raw_os_error(errno)),
+            },
+            Err(e) => {
+                if let Some(errno) = e.raw_os_error() {
+                    let _ = self
+                        .0
+                        .compare_exchange(0, errno, Ordering::Release, Ordering::Relaxed);
+                }
+                Err(e)
+            }
+        }
     }
 }
 
@@ -468,6 +482,8 @@ mod platform {
         // On NFS: the file's path, to find its mount in /proc/self/mountstats.
         nfs_path: Option<String>,
         network: bool,
+        // Outlives a given-up call, whose result would otherwise be lost.
+        lost: Lost,
     }
 
     impl OsFlushOps {
@@ -485,6 +501,7 @@ mod platform {
                 regular,
                 nfs_path,
                 network: is_network_fd(fd),
+                lost: Lost::default(),
             }
         }
     }
@@ -518,19 +535,20 @@ mod platform {
                 {
                     None
                 }
-                r => Some(r),
+                r => Some(self.lost.check(r)),
             }
         }
 
         // SS-12 XSH fsync(): "shall not return until the system has completed that action".
         fn finish(&self, file: &File) -> io::Result<()> {
             // SAFETY: a valid fd for the call's duration.
-            match retry(|| unsafe { libc::fsync(file.as_raw_fd()) }) {
+            let synced = match retry(|| unsafe { libc::fsync(file.as_raw_fd()) }) {
                 // fsync(2) EINVAL: "fd is bound to a special file … which does not support
                 // synchronization" (the null device): there is nothing to flush.
                 Err(e) if !self.regular && e.raw_os_error() == Some(libc::EINVAL) => Ok(()),
                 r => r,
-            }
+            };
+            self.lost.check(synced)
         }
 
         fn sample(&self) -> Option<u64> {
