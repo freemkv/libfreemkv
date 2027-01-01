@@ -587,8 +587,16 @@ impl UdfFs {
                 ),
                 // Embedded data lives in the File Entry already staged above.
                 Err(Error::UdfEmbeddedData) => {}
+                // The mount lists such a folder empty, and so will a mount of the staged image.
+                Err(Error::UdfAdChainTooLong) if e.is_dir && self.cut_short(e).is_some() => {
+                    tracing::warn!(
+                        target: "freemkv::udf",
+                        icb_lba = e.meta_lba,
+                        "folder's extent list cannot be followed; staged as the mount lists it, empty"
+                    )
+                }
                 // An unread File Entry would stage a tree missing that file's data.
-                Err(e) => return Err(e),
+                Err(err) => return Err(err),
             }
             charge_dir_sectors(&mut aed_sectors, aeds.len() as u32, &self.meta)?;
             ranges.extend(aeds.iter().map(|&a| (a, 1)));
