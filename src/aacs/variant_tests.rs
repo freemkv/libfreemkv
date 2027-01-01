@@ -774,15 +774,18 @@ fn variant_km_for_slot_matches_the_pre_hoist_oracle() {
     let p = plant_variant_mkb();
     let (nonce, m) = variant_mkb_from_records(&p.records, &p.kp);
     assert_eq!(
-        variant_km_for_slot(&m, &p.kp, p.uv, 0),
+        variant_km_for_slot(&m, &new_cipher_for(&p.kp), p.uv, 0),
         variant_km_for_slot_oracle(&m, &nonce, &p.kp, p.uv, 0),
     );
-    assert_eq!(variant_km_for_slot(&m, &p.kp, p.uv, 0), Ok(p.km));
+    assert_eq!(
+        variant_km_for_slot(&m, &new_cipher_for(&p.kp), p.uv, 0),
+        Ok(p.km)
+    );
 
     let mut stranger = p.kp;
     stranger[0] ^= 0x01;
     assert_eq!(
-        variant_km_for_slot(&m, &stranger, p.uv, 0),
+        variant_km_for_slot(&m, &new_cipher_for(&stranger), p.uv, 0),
         variant_km_for_slot_oracle(&m, &nonce, &stranger, p.uv, 0),
     );
 
@@ -791,15 +794,18 @@ fn variant_km_for_slot_matches_the_pre_hoist_oracle() {
     let (wnonce, wm) = variant_mkb_from_records(&w.records, &kp);
     // Decoy slot 0 (must fail identically both ways).
     assert_eq!(
-        variant_km_for_slot(&wm, &kp, 0x0800, 0),
+        variant_km_for_slot(&wm, &new_cipher_for(&kp), 0x0800, 0),
         variant_km_for_slot_oracle(&wm, &wnonce, &kp, 0x0800, 0),
     );
     // Real slot 1 (must succeed identically both ways).
     assert_eq!(
-        variant_km_for_slot(&wm, &kp, 0x0400, 1),
+        variant_km_for_slot(&wm, &new_cipher_for(&kp), 0x0400, 1),
         variant_km_for_slot_oracle(&wm, &wnonce, &kp, 0x0400, 1),
     );
-    assert_eq!(variant_km_for_slot(&wm, &kp, 0x0400, 1), Ok(w.km));
+    assert_eq!(
+        variant_km_for_slot(&wm, &new_cipher_for(&kp), 0x0400, 1),
+        Ok(w.km)
+    );
 }
 
 /// L103 "red first" observable: `AES_G_CALLS` (crypto.rs, test-only) counts calls to

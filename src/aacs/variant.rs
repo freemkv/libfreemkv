@@ -15,7 +15,7 @@
 //! Km      = AES-128D(Kpnew, VKD) XOR uv
 //! ```
 
-use super::crypto::{aes_ecb_decrypt, aes_g};
+use super::crypto::{aes_ecb_decrypt, aes_ecb_decrypt_with_cipher, aes_g, new_cipher_for};
 use super::mkb::*;
 use super::types::DeviceKey;
 
@@ -327,7 +327,7 @@ struct VariantMkb<'a> {
 /// the VUK is a separate [`super::derive::derive_vuk`] step.
 fn variant_km_for_slot(
     m: &VariantMkb<'_>,
-    kp: &[u8; 16],
+    kp: &aes::Aes128,
     uv: u32,
     slot_index: usize,
 ) -> Result<[u8; 16], MediaKeyVariantError> {
@@ -351,7 +351,7 @@ fn variant_km_for_slot(
 /// Shared Kp -> Km chain (Kmp, correction bits, Kpnew, VKD, Km, Verify-Media-Key gate) for one
 /// slot's explicit inputs. `variants_uv` is `VARIANTS[uv]`; `None` means the table is short.
 fn km_from_slot_inputs(
-    kp: &[u8; 16],
+    kp: &aes::Aes128,
     c_block: &[u8; 16],
     uv: u32,
     variants_uv: Option<u16>,
@@ -360,7 +360,7 @@ fn km_from_slot_inputs(
     mk_dv: &[u8; 16],
 ) -> Result<[u8; 16], MediaKeyVariantError> {
     // Kmp = AES-128D(Kp, C) XOR uv (uv into the low 4 bytes).
-    let mut kmp = aes_ecb_decrypt(kp, c_block);
+    let mut kmp = aes_ecb_decrypt_with_cipher(kp, c_block);
     let uv_bytes = uv.to_be_bytes();
     for i in 0..4 {
         kmp[12 + i] ^= uv_bytes[i];
@@ -447,10 +447,11 @@ pub fn derive_media_key_variant(
     // Try `pk` against each slot; return the first verified Km. If none verify,
     // surface a correction-mode error, then a key-independent STRUCTURAL fault (the
     // MKB's tables are short for a slot), over the generic miss.
+    let cipher = new_cipher_for(pk);
     let mut correction: Option<MediaKeyVariantError> = None;
     let mut structural: Option<MediaKeyVariantError> = None;
     for (uv, slot_index) in slots {
-        match variant_km_for_slot(&m, pk, uv, slot_index) {
+        match variant_km_for_slot(&m, &cipher, uv, slot_index) {
             Ok(km) => return Ok(km),
             Err(e @ MediaKeyVariantError::SoftCorrectionRequired)
             | Err(e @ MediaKeyVariantError::OnlineChallengeRequired) => {
@@ -491,7 +492,15 @@ pub fn media_key_variant_from_kp(
 
     let kvn_block = aes_g(kp, &nonce);
     let kvn = u16::from_be_bytes([kvn_block[14], kvn_block[15]]);
-    let km = km_from_slot_inputs(kp, c_block, uv, Some(variants_uv), kvn, vkd_table, &mk_dv)?;
+    let km = km_from_slot_inputs(
+        &new_cipher_for(kp),
+        c_block,
+        uv,
+        Some(variants_uv),
+        kvn,
+        vkd_table,
+        &mk_dv,
+    )?;
 
     let kvu = super::derive::derive_vuk(&km, vid);
     Ok((km, kvu))
