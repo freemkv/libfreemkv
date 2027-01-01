@@ -491,6 +491,16 @@
 - MP4: E-AC-3 audio labelled as AC-3 is written as E-AC-3.
 - MP4: DTS-ES 6.1 tracks state all their channels.
 - MP4: long titles with AAC or MPEG audio keep the index at the front of the file, so playback over a network starts at once.
+- DVD: when the file list is damaged, packs of a missing VOB are no longer descrambled with a key that belongs to another part of the disc; packs no key can be shown to open are left scrambled and counted.
+- DVD: a hidden VOB's key found while looking for another one is kept, and sectors that were never searched are no longer skipped.
+- DVD: one unreadable range in an image file no longer stops the search for CSS keys.
+- DVD: keying a disc with many title sets reads less.
+- Blu-ray: an unreadable AACS file in an image is replaced by its copy in `/AACS/DUPLICATE/`.
+- Blu-ray: a content certificate lost to zeros in an image is treated as unreadable, not as proof that the disc has no bus encryption.
+- AACS: device keys whose tree position does not fit in 16 bits now work.
+- UDF: a disc whose main volume descriptors lost a sector mounts from the reserve copy.
+- Folder sources: a file that cannot be read is named in the log, and a folder with more directory data than the reader accepts is refused when it is opened.
+- `SegmentKeyTable` no longer prints key data in its debug output.
 
 ## [1.8.15] — 2026-12-30
 
