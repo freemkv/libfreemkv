@@ -293,11 +293,14 @@ impl crate::pes::PesSink for M2tsStream {
     }
 
     fn undelivered_streams(&self) -> Vec<usize> {
-        // LPCM/AAC BD-TS can't carry (known from create), and MPEG-2 extension tracks whose
-        // packets arrived.
+        // LPCM/AAC BD-TS can't carry (known from create), MPEG-2 extension tracks whose
+        // packets arrived, and video that never reached a keyframe.
         let mut out: Vec<usize> = (0..self.route.len())
             .filter(|&i| self.route[i].is_none() && !self.excluded.contains(i))
             .chain(self.excluded.seen())
+            .chain((0..self.route.len()).filter(
+                |&i| matches!(&self.route[i], Some((out, _)) if self.muxer.never_armed(*out)),
+            ))
             .collect();
         out.sort_unstable();
         out

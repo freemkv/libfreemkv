@@ -111,6 +111,8 @@ pub struct TsMuxer<W: Write> {
     /// Per-track: a video frame has arrived past the pre-keyframe drop guard, which runs
     /// before the start-up hold (design §2.3 tick-domain rule 1).
     arrival_armed: Vec<bool>,
+    /// Per-track: the guard dropped at least one frame.
+    unkeyed: Vec<bool>,
     /// Per video track: the online DTS deriver, built at its first frame.
     dts: Vec<Option<DtsDeriver>>,
     /// Per track: `Some(base)` for an MVC dependent view, whose deriver follows the base
@@ -154,6 +156,7 @@ impl<W: Write> TsMuxer<W> {
             frame_count: 0,
             annex_b: Vec::new(),
             arrival_armed: vec![false; n],
+            unkeyed: vec![false; n],
             dts: (0..n).map(|_| None).collect(),
             mvc_base: vec![None; n],
             hold: VecDeque::new(),
@@ -425,6 +428,7 @@ impl<W: Write> TsMuxer<W> {
         // Drop non-key video before any keyframe — decoder has no IDR or parameter sets.
         // A dependent view never has a keyframe; the base view's anchors it.
         if is_video && !keyframe && !self.arrival_armed[track] && self.mvc_base[track].is_none() {
+            self.unkeyed[track] = true;
             return Ok(());
         }
         if is_video {
@@ -728,6 +732,11 @@ impl<W: Write> TsMuxer<W> {
         }
 
         Ok(())
+    }
+
+    // Whether output track `out` had frames and never reached a keyframe.
+    pub(crate) fn never_armed(&self, out: usize) -> bool {
+        self.unkeyed[out] && !self.arrival_armed[out]
     }
 
     /// DTS anomalies counted so far, summed over the video tracks (design §2.3).
