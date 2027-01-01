@@ -153,8 +153,18 @@ pub(crate) struct DvdForcedProbeCache {
     repeated: u32,
     warned: bool,
     bad: Vec<BadRun>,
-    // Key searches that could not read, by the sectors they start with, and how often.
-    unkeyed: HashMap<Vec<(u32, u32)>, u8>,
+    searches: KeySearches,
+}
+
+// The key searches of the titles probed so far, by the sectors they start with.
+#[derive(Default)]
+struct KeySearches {
+    // Those that could not read, and how often.
+    failed: HashMap<Vec<(u32, u32)>, u8>,
+    // Those that read and found no key.
+    keyless: std::collections::HashSet<Vec<(u32, u32)>>,
+    // Sectors they tried.
+    tried: u32,
 }
 
 // Disc sectors a probe's read failed in, and how often.
@@ -221,7 +231,7 @@ impl Descrambler {
         reader: &mut dyn SectorSource,
         extents: &[Extent],
         halt: Option<&crate::halt::Halt>,
-        unkeyed: &mut HashMap<Vec<(u32, u32)>, u8>,
+        searches: &mut KeySearches,
     ) -> Result<bool, StopReason> {
         if !crate::css::is_scrambled_pack(sector) {
             return Ok(true);
@@ -229,27 +239,40 @@ impl Descrambler {
         if !self.tried {
             self.tried = true;
             let head = crack_head(extents);
-            if unkeyed
+            if searches
+                .failed
                 .get(&head)
                 .is_some_and(|&n| n >= MAX_EXTENT_FAILURES)
             {
                 return Err(StopReason::ReadFailed);
             }
-            match crate::css::crack_key_outcome(reader, extents, CRACK_BATCH_SECTORS, halt) {
-                crate::css::CrackOutcome::Cracked(state) => self.key = Some(state.title_key),
-                crate::css::CrackOutcome::Halted => return Err(StopReason::Halted),
-                crate::css::CrackOutcome::Unreadable(e) => {
-                    tracing::warn!(
-                        target: "freemkv::scan",
-                        code = e.code(),
-                        "title key not found: the title does not read; forced subtitles not probed"
-                    );
-                    let tries = unkeyed.entry(head).or_default();
-                    *tries = tries.saturating_add(1);
-                    return Err(StopReason::ReadFailed);
+            if !searches.keyless.contains(&head) {
+                let scan = crate::css::crack_key_scan(
+                    reader,
+                    extents,
+                    CRACK_BATCH_SECTORS,
+                    halt,
+                    crate::css::MAX_TRIES,
+                );
+                searches.tried = searches.tried.saturating_add(scan.tried);
+                match scan.outcome {
+                    crate::css::CrackOutcome::Cracked(state) => self.key = Some(state.title_key),
+                    crate::css::CrackOutcome::Halted => return Err(StopReason::Halted),
+                    crate::css::CrackOutcome::Unreadable(e) => {
+                        tracing::warn!(
+                            target: "freemkv::scan",
+                            code = e.code(),
+                            "title key not found: the title does not read; forced subtitles not probed"
+                        );
+                        let tries = searches.failed.entry(head).or_default();
+                        *tries = tries.saturating_add(1);
+                        return Err(StopReason::ReadFailed);
+                    }
+                    crate::css::CrackOutcome::Unencrypted
+                    | crate::css::CrackOutcome::ScrambledUncracked => {
+                        searches.keyless.insert(head);
+                    }
                 }
-                crate::css::CrackOutcome::Unencrypted
-                | crate::css::CrackOutcome::ScrambledUncracked => {}
             }
         }
         Ok(match self.key.as_mut() {
@@ -332,16 +355,21 @@ pub(crate) fn probe_and_set_forced(
         return;
     }
 
+    let before = cache.searches.tried;
     let (evidence, stop, sampled, sectors_read) = read_evidence(
         reader,
         &title.extents,
         &pids,
         halt,
         &mut cache.bad,
-        &mut cache.unkeyed,
+        &mut cache.searches,
     );
     if repeat {
-        cache.repeated = cache.repeated.saturating_add(sectors_read);
+        // A key search is reading too.
+        let searched = cache.searches.tried - before;
+        cache.repeated = cache
+            .repeated
+            .saturating_add(sectors_read.saturating_add(searched));
     }
     cache.seen.extend_from_slice(&cells);
     cache.seen.sort();
@@ -418,7 +446,7 @@ fn read_evidence(
     pids: &[u16],
     halt: Option<&crate::halt::Halt>,
     bad: &mut Vec<BadRun>,
-    unkeyed: &mut HashMap<Vec<(u32, u32)>, u8>,
+    searches: &mut KeySearches,
 ) -> (HashMap<u16, SpuEvidence>, StopReason, bool, u32) {
     let mut evidence: HashMap<u16, SpuEvidence> =
         pids.iter().map(|&p| (p, SpuEvidence::default())).collect();
@@ -466,7 +494,7 @@ fn read_evidence(
                     return (evidence, StopReason::ReadFailed, true, sectors_read);
                 }
                 for sector in buf[..got as usize * SECTOR_BYTES].chunks_mut(SECTOR_BYTES) {
-                    let clear = match css.clear(sector, reader, extents, halt, unkeyed) {
+                    let clear = match css.clear(sector, reader, extents, halt, searches) {
                         Ok(clear) => clear,
                         Err(stop) => return (evidence, stop, true, sectors_read),
                     };

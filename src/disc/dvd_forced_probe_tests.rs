@@ -165,7 +165,7 @@ fn many_small_extents_are_sampled_across_the_title() {
         &[0x20],
         None,
         &mut Vec::new(),
-        &mut HashMap::new(),
+        &mut KeySearches::default(),
     );
     assert!(sampled);
     assert!(read <= PROBE_BUDGET_SECTORS, "read {read}");
