@@ -73,7 +73,8 @@ pub(crate) fn read(drive: &mut Drive, dvd_family: bool, capacity: u32) -> Option
 }
 
 /// Parse a format-00h answer for DVD media (4-byte header, then Table 398).
-/// `capacity` (sectors) bounds the layer break: a break at or past it is bogus.
+/// `capacity` (sectors) bounds the layer break: a break at or past it is bogus. 0 is unknown
+/// and bounds nothing.
 pub fn parse_dvd_pfi(buf: &[u8], capacity: u32) -> Option<LayerMap> {
     if buf.len() < 4 + 16 || u16::from_be_bytes([buf[0], buf[1]]) < 2 + 16 {
         return None;
@@ -109,7 +110,7 @@ pub fn parse_dvd_pfi(buf: &[u8], capacity: u32) -> Option<LayerMap> {
     let layer_break = last_l0
         .checked_sub(start)
         .map(|n| n + 1)
-        .filter(|&b| b < capacity);
+        .filter(|&b| capacity == 0 || b < capacity);
     Some(LayerMap {
         layers,
         layer_break,
