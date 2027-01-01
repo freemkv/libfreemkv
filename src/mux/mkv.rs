@@ -1197,13 +1197,14 @@ const DTS_HOLD_CAP_BYTES: usize = 64 * 1024 * 1024;
 // one timestamp.
 const DTS_HOLD_CAP_FRAMES: usize = 65_536;
 
-// How far ahead a timestamp must jump to be suspected of damage, on a VfW track's pictures
-// and on audio and subtitle blocks: a corrupt one is off by minutes, sparse WVC1 by seconds.
-const TS_JUMP_SECS: i64 = 10;
+// How far ahead a timestamp must jump to be suspected of damage: in a VfW track's pictures, and
+// in the blocks of every track except a PTS-stamped primary video (so a second video track too).
+// A corrupt one is off by minutes, sparse WVC1 by seconds.
+const TS_JUMP_SECS: i64 = super::timeline::FORWARD_JUMP_NS / NS_PER_SEC;
 const NS_PER_SEC: i64 = 1_000_000_000;
 
 // Blocks after which a jump that has not come back is a real gap; damage runs are short.
-const TS_JUMP_BLOCKS: u32 = 32;
+const TS_JUMP_BLOCKS: u32 = super::timeline::JUMP_PICTURES;
 
 /// Finds a damaged timestamp far ahead in one track's decode-order timestamps: they jump
 /// forward by more than [`TS_JUMP_SECS`], then come back to within a second of where the
@@ -1223,7 +1224,9 @@ impl ForwardJump {
         let max = *self.max.get_or_insert(ts);
         self.max = Some(max.max(ts));
         if let Some((before, seen)) = self.jump {
-            if ts.saturating_sub(before).saturating_abs() <= second {
+            if ts.saturating_sub(before).saturating_abs()
+                <= super::timeline::JUMP_RETURN_NS / NS_PER_SEC * second
+            {
                 self.jump = None;
                 self.max = Some(before.max(ts));
                 return Some(before);
