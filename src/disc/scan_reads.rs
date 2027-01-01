@@ -79,6 +79,7 @@ impl<'a> ScanReads<'a> {
 
     fn read(
         &mut self,
+        repeated: bool,
         (lba, count): (u32, u16),
         buf: &mut [u8],
         read: impl Fn(&mut dyn SectorSource, &mut [u8]) -> Result<usize>,
@@ -93,7 +94,6 @@ impl<'a> ScanReads<'a> {
         };
         let mut got = read(&mut *self.inner, buf);
         // One timeout may be a passing one: a read is judged by its second failure.
-        let repeated = count == 1 && self.repeats_singles;
         if !repeated && self.failed_repeats < MAX_FAILED_REPEATS && self.is_bus_fault(&got) {
             let again = read(&mut *self.inner, buf);
             if self.is_bus_fault(&again) {
@@ -153,9 +153,9 @@ impl<'a> ScanReads<'a> {
 pub(super) fn check_answers(source: &mut dyn SectorSource) -> Result<()> {
     let mut sector = [0u8; SECTOR_BYTES];
     let mut reads = ScanReads::new(source);
-    let read = reads.read_sectors_fua(KNOWN_GOOD_LBA, 1, &mut sector, false, true);
-    // An error that does not end the reads (a medium error) is still an answer.
-    reads.verdict(read.map(|_| ()).or(Ok(())))
+    // Only what ends the reads counts: an error that does not (a medium error) is an answer.
+    let _ = reads.read_sectors_fua(KNOWN_GOOD_LBA, 1, &mut sector, false, true);
+    reads.verdict(Ok(()))
 }
 
 impl SectorSource for ScanReads<'_> {
@@ -163,7 +163,8 @@ impl SectorSource for ScanReads<'_> {
         self.inner.capacity_sectors()
     }
     fn read_sectors(&mut self, lba: u32, n: u16, buf: &mut [u8], recovery: bool) -> Result<usize> {
-        self.read((lba, n), buf, |src, buf| {
+        let repeated = n == 1 && self.repeats_singles;
+        self.read(repeated, (lba, n), buf, |src, buf| {
             src.read_sectors(lba, n, buf, recovery)
         })
     }
@@ -175,7 +176,9 @@ impl SectorSource for ScanReads<'_> {
         recovery: bool,
         fua: bool,
     ) -> Result<usize> {
-        self.read((lba, n), buf, |src, buf| {
+        // A FUA read goes past the buffer, which then repeats nothing.
+        let repeated = n == 1 && self.repeats_singles && !fua;
+        self.read(repeated, (lba, n), buf, |src, buf| {
             src.read_sectors_fua(lba, n, buf, recovery, fua)
         })
     }
