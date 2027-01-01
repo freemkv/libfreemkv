@@ -27,7 +27,7 @@ const MAX_TRACKS: usize = 512;
 const MAX_SAMPLE_COUNT: usize = 1 << 24;
 
 // Smallest FILE bytes one indexed sample is assumed to occupy (divisor for `from_reader`'s
-// sample budget).
+// sample budget). Applies to a fixed-size stsz, which states a count without holding a table.
 const MIN_FILE_BYTES_PER_SAMPLE: u64 = 16;
 
 // Ceiling on a single allocation sized from an untrusted MP4 field, since a sparse file can
@@ -95,11 +95,14 @@ impl<R: Read + Seek> Mp4Reader<R> {
         let mut samples: Vec<SampleRef> = Vec::new();
         let mut codec_privates: Vec<Option<Vec<u8>>> = Vec::new();
         let mut track_idx = 0usize;
-        // Global cap on decoded samples across ALL tracks, since many small `trak` boxes
-        // could each stay under the per-track cap yet sum past it. Divided by
-        // MIN_FILE_BYTES_PER_SAMPLE so a crafted `stsz` can't force a ~1 GiB eager alloc.
-        let mut sample_budget = MAX_SAMPLE_COUNT
+        // Global caps across ALL tracks, since many small `trak` boxes could each stay under a
+        // per-track cap yet sum past it. A fixed-size `stsz` is also bounded by file bytes.
+        let mut table_left = MAX_SAMPLE_COUNT;
+        let mut fixed_left = MAX_SAMPLE_COUNT
             .min((file_len / MIN_FILE_BYTES_PER_SAMPLE).min(usize::MAX as u64) as usize);
+        // Bytes the tracks may emit between them: aliased tables could otherwise repeat the
+        // file without limit. Two tracks may share samples, and a tiny file may reuse one.
+        let mut bytes_left = file_len.saturating_mul(2).max(256 << 20);
 
         // Bound the scan at MAX_TRACKS *matches* so a crafted moov packed with tiny
         // (8-byte) trak headers can't force the scan to materialize a Vec far
@@ -204,14 +207,24 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 }
             };
 
-            // Per-sample tables. `stsz` is bounded by the remaining global budget;
-            // `stts`/`ctts` need at most one entry per sample, so they are bounded by
-            // this track's sample count (indices past it are never read).
-            let sizes = find_box(stbl, b"stsz")
-                .map(|b| parse_stsz(b, sample_budget))
-                .or_else(|| find_box(stbl, b"stz2").map(|b| parse_stz2(b, sample_budget)))
-                .unwrap_or_default();
-            let n = sizes.len();
+            // Per-sample tables. Nothing is expanded until every table is known to cover the
+            // track; `stts`/`ctts` need at most one entry per sample.
+            let table = SizeTable::of(stbl);
+            let budget = if table.fixed {
+                fixed_left.min(table_left)
+            } else {
+                table_left
+            };
+            let n = table.declared.min(table.held).min(budget);
+            if n < table.declared {
+                tracing::warn!(
+                    track = track_idx,
+                    declared = table.declared,
+                    kept = n,
+                    "mp4: sample table cut short"
+                );
+                damage.hit(0);
+            }
             if n == 0 {
                 track_idx += 1;
                 title.streams.push(stream);
@@ -246,16 +259,52 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 // emit header bytes as frame data — a valid stbl always has stsc.
                 continue;
             }
-            let offsets = sample_offsets(&sizes, &chunk_offsets, &stsc);
-            if offsets.len() < sizes.len() {
-                // The stsc passed the non-empty guard but does not place every
-                // sample. The unplaced tail has no real offset, so carrying the
-                // track would read frames from arbitrary file bytes.
+            let runs = stsc_runs(&stsc, chunk_offsets.len());
+            let placed = runs_capacity(&runs);
+            if placed < n as u64 {
+                // The unplaced tail has no real offset, so carrying the track would read
+                // frames from arbitrary file bytes.
                 tracing::warn!(
                     track = track_idx,
-                    placed = offsets.len(),
+                    placed,
                     samples = n,
                     "mp4: stsc places fewer samples than stsz declares, dropping track"
+                );
+                damage.hit(declared_bytes(stbl, file_len));
+                continue;
+            }
+            let stts = find_box(stbl, b"stts");
+            let timed = stts.map_or(0, stts_samples);
+            if timed < n as u64 {
+                // `stts` is mandatory and must cover every sample (ISO/IEC 14496-12
+                // §8.6.1); absent or short gives unmapped tail samples dur=0,
+                // collapsing them onto one instant, so refuse both cases.
+                tracing::warn!(
+                    track = track_idx,
+                    durations = timed,
+                    samples = n,
+                    "mp4: stts does not cover every sample, dropping track"
+                );
+                damage.hit(declared_bytes(stbl, file_len));
+                continue;
+            }
+            let sizes = table.parse(n);
+            let offsets = sample_offsets(&sizes, &chunk_offsets, &stsc);
+            // Samples past the end of the file are left out, so a truncated file still reads.
+            let in_file = sizes
+                .iter()
+                .zip(&offsets)
+                .filter(|&(&size, &off)| {
+                    off.checked_add(u64::from(size))
+                        .is_some_and(|end| end <= file_len)
+                })
+                .map(|(&size, _)| u64::from(size))
+                .fold(0u64, u64::saturating_add);
+            if in_file > bytes_left {
+                tracing::warn!(
+                    track = track_idx,
+                    bytes = in_file,
+                    "mp4: samples overlap beyond the file size limit, dropping track"
                 );
                 damage.hit(declared_bytes(stbl, file_len));
                 continue;
@@ -266,26 +315,13 @@ impl<R: Read + Seek> Mp4Reader<R> {
             {
                 a.codec = mpeg_audio_layer(&mut file, file_len, offsets[0]).unwrap_or(a.codec);
             }
-            let durations = find_box(stbl, b"stts")
-                .map(|b| parse_stts(b, n))
-                .unwrap_or_default();
-            if durations.len() < n {
-                // `stts` is mandatory and must cover every sample (ISO/IEC 14496-12
-                // §8.6.1); absent or short gives unmapped tail samples dur=0,
-                // collapsing them onto one instant, so refuse both cases.
-                tracing::warn!(
-                    track = track_idx,
-                    durations = durations.len(),
-                    samples = n,
-                    "mp4: stts does not cover every sample, dropping track"
-                );
-                damage.hit(declared_bytes(stbl, file_len));
-                // Mirrors the stco/stsc guards above: drop rather than emit
-                // degenerate all-zero timing for the unmapped tail.
-                continue;
+            let durations = stts.map(|b| parse_stts(b, n)).unwrap_or_default();
+            // Charge the shared limits only for tracks that survive every drop guard.
+            bytes_left -= in_file;
+            table_left = table_left.saturating_sub(n);
+            if table.fixed {
+                fixed_left = fixed_left.saturating_sub(n);
             }
-            // Charge the shared budget only for tracks that survive every drop guard.
-            sample_budget = sample_budget.saturating_sub(n);
             if let DiscStream::Video(v) = &mut stream {
                 v.frame_rate = frame_rate_from_stts(timescale, &durations);
             }
@@ -394,7 +430,7 @@ fn declared_bytes(stbl: &[u8], file_len: u64) -> u64 {
                     .chunks_exact(4)
                     .take(count as usize)
                     .map(|c| u64::from(be32(c, 0)))
-                    .sum(),
+                    .sum::<u64>(),
                 size => u64::from(size).saturating_mul(u64::from(count)),
             }
         }
@@ -1169,6 +1205,52 @@ fn parse_stz2(b: &[u8], max: usize) -> Vec<u32> {
     out
 }
 
+// The `stsz`/`stz2` of a track, before anything is expanded.
+struct SizeTable<'a> {
+    body: &'a [u8],
+    compact: bool,
+    // One size for every sample: the count is not backed by a table.
+    fixed: bool,
+    declared: usize,
+    held: usize,
+}
+
+impl<'a> SizeTable<'a> {
+    fn of(stbl: &'a [u8]) -> Self {
+        let (body, compact) = match find_box(stbl, b"stsz") {
+            Some(b) => (b, false),
+            None => find_box(stbl, b"stz2").map_or((&[][..], false), |b| (b, true)),
+        };
+        let (fixed, declared, held) = if body.len() < 12 {
+            (false, 0, 0)
+        } else {
+            let declared = be32(body, 8) as usize;
+            let entries = body.len() - 12;
+            match (compact, body[7]) {
+                (false, _) if be32(body, 4) != 0 => (true, declared, usize::MAX),
+                (false, _) => (false, declared, entries / 4),
+                (true, bits @ (4 | 8 | 16)) => (false, declared, entries * 8 / usize::from(bits)),
+                (true, _) => (false, declared, 0),
+            }
+        };
+        Self {
+            body,
+            compact,
+            fixed,
+            declared,
+            held,
+        }
+    }
+
+    fn parse(&self, n: usize) -> Vec<u32> {
+        if self.compact {
+            parse_stz2(self.body, n)
+        } else {
+            parse_stsz(self.body, n)
+        }
+    }
+}
+
 /// stco (32-bit) / co64 (64-bit) → chunk offsets.
 fn parse_stco(b: &[u8], is64: bool) -> Vec<u64> {
     // `< 8` vs `<= 8` is equivalent (same shape as `parse_stsd`, and stsc/stts/ctts/stss
@@ -1223,23 +1305,38 @@ fn parse_stsc(b: &[u8]) -> Vec<(u32, u32)> {
     out
 }
 
+// Chunk runs of `stsc` as (entry, start, end, per), never revisiting a chunk.
+fn stsc_runs(stsc: &[(u32, u32)], n_chunks: usize) -> Vec<(usize, usize, usize, u32)> {
+    let mut runs = Vec::new();
+    let mut done = 0;
+    for (idx, &(first, per)) in stsc.iter().enumerate() {
+        let start = (first.saturating_sub(1) as usize).max(done);
+        let end = stsc
+            .get(idx + 1)
+            .map_or(n_chunks, |&(nf, _)| nf.saturating_sub(1) as usize)
+            .min(n_chunks);
+        if start < end {
+            runs.push((idx, start, end, per));
+            done = end;
+        }
+    }
+    runs
+}
+
+// Samples the runs can place.
+fn runs_capacity(runs: &[(usize, usize, usize, u32)]) -> u64 {
+    runs.iter()
+        .map(|&(_, start, end, per)| ((end - start) as u64).saturating_mul(u64::from(per)))
+        .fold(0, u64::saturating_add)
+}
+
 /// Reconstruct per-sample file offsets from sizes + chunk offsets + stsc.
 fn sample_offsets(sizes: &[u32], chunk_offsets: &[u64], stsc: &[(u32, u32)]) -> Vec<u64> {
     let n_chunks = chunk_offsets.len();
     // Expand stsc → samples_per_chunk for every chunk.
     let mut spc = vec![0u32; n_chunks];
-    for (idx, &(first, per)) in stsc.iter().enumerate() {
-        let start = (first.saturating_sub(1)) as usize;
-        let end = stsc
-            .get(idx + 1)
-            .map(|&(nf, _)| (nf.saturating_sub(1)) as usize)
-            .unwrap_or(n_chunks);
-        let end = end.min(n_chunks);
-        // `<` vs `<=` is equivalent: at `start == end`, `spc[start..end]` is a valid
-        // empty slice and `.fill()` on it does nothing, same as skipping the call.
-        if start < end {
-            spc[start..end].fill(per);
-        }
+    for (_, start, end, per) in stsc_runs(stsc, n_chunks) {
+        spc[start..end].fill(per);
     }
     let mut offsets = Vec::with_capacity(sizes.len());
     let mut sidx = 0usize;
@@ -1260,6 +1357,18 @@ fn sample_offsets(sizes: &[u32], chunk_offsets: &[u64], stsc: &[(u32, u32)]) -> 
     // packing after the last offset would read a frame from arbitrary file bytes.
     // Report the shortfall instead and let the caller drop the track.
     offsets
+}
+
+// Samples the `stts` runs cover, without expanding them.
+fn stts_samples(b: &[u8]) -> u64 {
+    if b.len() < 8 {
+        return 0;
+    }
+    b[8..]
+        .chunks_exact(8)
+        .take(be32(b, 4) as usize)
+        .map(|e| u64::from(be32(e, 0)))
+        .fold(0, u64::saturating_add)
 }
 
 /// stts → per-sample decode durations (expanded from run-length entries). `max`
