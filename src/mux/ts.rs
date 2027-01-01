@@ -914,6 +914,14 @@ fn first_pes_head(pkt: &[u8]) -> Option<(u8, Option<AudioSync>)> {
     Some((id, sync))
 }
 
+// A section failing its CRC_32 is still better than no streams, but never silent.
+fn unchecked_section(section: Option<Vec<u8>>, pid: u16, table_id: u8) -> Option<Vec<u8>> {
+    if section.is_some() {
+        tracing::warn!(target: "mux", pid, table_id, "bd-ts: no PSI section passes its CRC_32; using the first copy");
+    }
+    section
+}
+
 // Reassemble a single PSI section (PAT/PMT) for `target_pid`/`table_id` across TS-packet
 // boundaries. Returns the section bytes (from table_id) or None.
 fn collect_psi_section(data: &[u8], target_pid: u16, table_id: u8) -> Option<Vec<u8>> {
@@ -1016,11 +1024,11 @@ fn collect_psi_section(data: &[u8], target_pid: u16, table_id: u8) -> Option<Vec
                 continue;
             }
             // Incomplete section (truncated input) — stop looking.
-            return fallback;
+            return unchecked_section(fallback, target_pid, table_id);
         }
         offset += BD_SOURCE_PACKET_BYTES;
     }
-    fallback
+    unchecked_section(fallback, target_pid, table_id)
 }
 
 // A long-form PSI section that is current (current_next_indicator 1) and passes its
