@@ -1120,7 +1120,7 @@ pub(crate) struct Decoded {
     /// One per `new X / invokespecial X.<init>` sequence, in bytecode order.
     pub constructions: Vec<Construction>,
     /// Per array, the constructions stored into it, in index order; `usize::MAX` for anything else.
-    /// An element never stored is not shown.
+    /// A gap after the first stored element is one `usize::MAX`; one before it is not shown.
     pub arrays: Vec<Vec<usize>>,
     /// The title wrappers, in bytecode order.
     pub titles: Vec<TitleTables>,
@@ -1162,6 +1162,21 @@ fn decode_binding_in(
         .unwrap_or_default()
 }
 
+// The elements of an array in index order, one `usize::MAX` for each gap after the first. One
+// for a whole gap: a crafted index can be anything.
+fn in_index_order(stored: BTreeMap<u32, usize>) -> Vec<usize> {
+    let mut out = Vec::with_capacity(stored.len());
+    let mut next: Option<u32> = None;
+    for (at, item) in stored {
+        if next.is_some_and(|n| n != at) {
+            out.push(usize::MAX);
+        }
+        out.push(item);
+        next = at.checked_add(1);
+    }
+    out
+}
+
 /// Walk the class's `<clinit>` with the symbolic stack machine.
 pub(crate) fn decode_binding_class(class: &ClassFile, master: &MasterEnumTable) -> Decoded {
     let Some(code) = clinit(class) else {
@@ -1171,11 +1186,7 @@ pub(crate) fn decode_binding_class(class: &ClassFile, master: &MasterEnumTable) 
     ctx.run(&code);
     Decoded {
         constructions: ctx.constructions,
-        arrays: ctx
-            .arrays
-            .into_iter()
-            .map(|a| a.into_values().collect())
-            .collect(),
+        arrays: ctx.arrays.into_iter().map(in_index_order).collect(),
         titles: ctx.titles,
         drift: ctx.drift,
         cut: ctx.cut,
@@ -1992,8 +2003,9 @@ enum Listed {
     Streams(Table),
     /// No element is a labelled stream: some other array.
     Other,
-    /// It holds labelled streams, but of both types or in slots that are not known.
-    Unbound,
+    /// It holds labelled streams, but of both types or in slots that are not known: with the
+    /// type when an element between two of them is missing, so list order is no numbering either.
+    Unbound(Option<StreamLabelType>),
 }
 
 // The stream list `array` holds, numbered by the slots its streams state when each states its
@@ -2010,13 +2022,17 @@ fn table_of(
         return Listed::Other;
     };
     if labels.iter().any(|(l, _)| l.stream_type != kind) {
-        return Listed::Unbound;
+        return Listed::Unbound(None);
     }
     // Labelled streams only: one without a label may repeat a labelled slot.
     let stated: Vec<Option<i32>> = labels.iter().map(|&(_, n)| n).collect();
     let stated = states_slots(&stated);
-    if !stated && array.iter().any(|&i| i >= streams.len()) {
-        return Listed::Unbound;
+    let missing = |i: &usize| *i >= streams.len();
+    if !stated && array.iter().any(missing) {
+        let first = array.iter().position(|i| !missing(i)).unwrap_or(0);
+        let last = array.iter().rposition(|i| !missing(i)).unwrap_or(0);
+        let inner = array[first..=last].iter().any(missing);
+        return Listed::Unbound(inner.then_some(kind));
     }
     let mut labels: Vec<StreamLabel> = labels.into_iter().map(|l| at_slot(l, stated)).collect();
     // Two titles may store one list in different orders.
@@ -2033,9 +2049,9 @@ fn same_label(a: &StreamLabel, b: &StreamLabel) -> bool {
 
 type Slots = Vec<(StreamLabelType, super::StreamId, String)>;
 
-// The labels the title wrappers give: each bound to the stream in its slot of its title's
-// playlist, plus unbound the list every title agrees on. Also whether every list read against a
-// playlist fitted it and each type's had one that did, and which types a title had a list for.
+// The labels the title wrappers give, each bound to its slot of its title's playlist, plus
+// unbound the list every title agrees on. Also whether every list read against a playlist fitted
+// it and each type's had one that did, and which types a title had a list for, usable or not.
 fn title_labels(
     streams: &[Construction],
     arrays: &[Vec<usize>],
@@ -2058,6 +2074,7 @@ fn title_labels(
     let mut exact = true;
     let mut unbound = 0usize;
     let mut used: [Vec<usize>; 2] = Default::default();
+    let mut unplaced = [false; 2];
     let mut bound: BTreeMap<(u8, String, u16), Option<StreamLabel>> = BTreeMap::new();
     // The last playlist asked for, its slots split by type.
     let mut last: Option<(u32, Option<[Slots; 2]>)> = None;
@@ -2080,8 +2097,12 @@ fn title_labels(
             }
             let table = match tables.get(&id) {
                 Some(Listed::Streams(table)) => table,
-                Some(Listed::Unbound) => {
+                Some(Listed::Unbound(kind)) => {
                     unbound += 1;
+                    if let Some(kind) = kind {
+                        unplaced[usize::from(super::type_tag(*kind))] = true;
+                        exact = false;
+                    }
                     continue;
                 }
                 _ => continue,
@@ -2152,7 +2173,7 @@ fn title_labels(
         ids.sort_unstable();
         ids.dedup();
     }
-    let covered = [!used[0].is_empty(), !used[1].is_empty()];
+    let covered = [0, 1].map(|t: usize| unplaced[t] || !used[t].is_empty());
     let has_bound = [0u8, 1].map(|tag| bound.iter().any(|(k, v)| k.0 == tag && v.is_some()));
     let mut out: Vec<StreamLabel> = bound.into_values().flatten().collect();
     for (ids, has_bound) in used.iter().zip(has_bound) {
