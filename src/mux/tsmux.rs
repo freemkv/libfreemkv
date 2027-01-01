@@ -22,6 +22,10 @@ use crate::consts::TS_PAYLOAD_BYTES;
 /// so a PID's stream_id and its NAL handling can never disagree.
 pub(crate) const VIDEO_PID_RANGE: std::ops::RangeInclusive<u16> = 0x1011..=0x101F;
 
+// SMPTE RP 227: VC-1 is carried on extended_stream_id with this stream_id_extension.
+const EXTENDED_STREAM_ID: u8 = 0xFD;
+const VC1_STREAM_ID_EXTENSION: u8 = 0x55;
+
 // Largest PES payload that fits a bounded `PES_packet_length` (u16) on a
 // `0xBD` stream after the 8 PES-header bytes. Frames larger than this split
 // into multiple PES (unbounded `0` length is video-only).
@@ -197,6 +201,9 @@ impl<W: Write> TsMuxer<W> {
     fn stream_id(&self, track: usize) -> u8 {
         use crate::consts::pes_stream_id;
         if is_video_pid(self.pids[track]) {
+            if self.video_codec[track] == Codec::Vc1 {
+                return EXTENDED_STREAM_ID;
+            }
             return pes_stream_id::VIDEO;
         }
         match self.stream_types.as_ref().map(|t| t[track]) {
@@ -941,16 +948,18 @@ fn psi_section(table_id: u8, body: &[u8]) -> Vec<u8> {
 // Build a PES packet header for a BD stream.
 fn build_pes_header(stream_id: u8, times: PesTimes, data_len: usize) -> Vec<u8> {
     use crate::consts::pes_stream_id;
-    // PES_header_data_length: 5 PTS bytes, plus 5 DTS bytes when present.
+    let ext = stream_id == EXTENDED_STREAM_ID;
+    // PES_header_data_length: 5 PTS bytes, plus 5 DTS bytes when present, plus the
+    // 3-byte PES extension naming an extended stream id.
     let header_data_len: usize = match times {
         PesTimes::None => 0,
         PesTimes::Pts { dts: None, .. } => 5,
         PesTimes::Pts { dts: Some(_), .. } => 10,
-    };
+    } + if ext { 3 } else { 0 };
 
     // 3 optional-header bytes + the timestamps + data.
     let pes_data_len = data_len + 3 + header_data_len;
-    let mut header = Vec::with_capacity(19);
+    let mut header = Vec::with_capacity(22);
 
     // Start code: 00 00 01 stream_id
     header.push(0x00);
@@ -960,7 +969,7 @@ fn build_pes_header(stream_id: u8, times: PesTimes, data_len: usize) -> Vec<u8> 
 
     // Unbounded length (0) is spec-legal only for video; `write_frame` splits
     // oversized 0xBD units so a private stream always fits a bounded u16 here.
-    if stream_id == pes_stream_id::VIDEO || pes_data_len > u16::MAX as usize {
+    if stream_id == pes_stream_id::VIDEO || ext || pes_data_len > u16::MAX as usize {
         header.push(0x00);
         header.push(0x00);
     } else {
@@ -979,7 +988,8 @@ fn build_pes_header(stream_id: u8, times: PesTimes, data_len: usize) -> Vec<u8> 
     };
     // "When the PTS_DTS_flags field is set to '11', both the PTS fields and DTS fields
     // shall be present" (h222:3237-3238); '10' = PTS only.
-    header.push(if dts.is_some() { 0xC0 } else { 0x80 });
+    let extension = u8::from(ext); // PES_extension_flag
+    header.push(if dts.is_some() { 0xC0 } else { 0x80 } | extension);
     header.push(header_data_len as u8);
     match dts {
         // '0011' + PTS, then '0001' + DTS (h222 Table 2-17).
@@ -988,6 +998,10 @@ fn build_pes_header(stream_id: u8, times: PesTimes, data_len: usize) -> Vec<u8> 
             push_timestamp(&mut header, 0b0001, dts);
         }
         None => push_timestamp(&mut header, 0b0010, pts),
+    }
+    if ext {
+        // PES_extension_flag_2, then a 1-byte field holding stream_id_extension.
+        header.extend_from_slice(&[0x0F, 0x81, VC1_STREAM_ID_EXTENSION]);
     }
 
     header
