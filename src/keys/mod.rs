@@ -256,6 +256,19 @@ pub(crate) struct Inner {
 }
 
 impl Inner {
+    // A piece no key proved: its spans, and for a Blu-ray its on-arrival proof.
+    fn add_unproven(&mut self, p: evidence::Piece) {
+        self.spans.extend(p.spans.iter().copied());
+        if self.content_format == ContentFormat::BdTs {
+            self.arrival.push(ArrivalPiece {
+                id: p.id(),
+                spans: p.spans,
+                candidate: None,
+                clear: false,
+            });
+        }
+    }
+
     fn empty() -> Self {
         Inner {
             aacs: false,
@@ -679,6 +692,53 @@ impl KeyRing {
         Some(Self(Arc::new(i)))
     }
 
+    // This keyless set of one title, anchored on the grid of each file `title` plays (KS-1),
+    // which its extents do not give. Unchanged when the file list is unreadable for damage; a
+    // Stop or a lost drive is an `Err`.
+    pub(crate) fn on_file_grid(
+        self,
+        title: &crate::disc::DiscTitle,
+        reader: &mut dyn SectorSource,
+        halt: &Halt,
+    ) -> Result<Self> {
+        if self.0.content_format != ContentFormat::BdTs || !reader.random_access() {
+            return Ok(self);
+        }
+        halt.check()?;
+        let files = Self::content_file_list(reader)?;
+        halt.check()?;
+        if files.is_empty() {
+            return Ok(self);
+        }
+        let mut i = Inner::empty();
+        i.aacs = true;
+        i.scope = KeyScope::WholeDisc;
+        i.disc_hash = self.0.disc_hash.clone();
+        i.format = self.0.format;
+        i.capacity = self.0.capacity;
+        i.content_format = self.0.content_format;
+        let titles = std::slice::from_ref(title);
+        for p in evidence::pieces_of(titles, &files, &[0], false, Some(halt))? {
+            i.add_unproven(p);
+        }
+        i.spans.sort_unstable_by_key(|s| s.0);
+        Ok(Self(Arc::new(i)))
+    }
+
+    // The content files' extents; none when the list is unreadable for damage.
+    fn content_file_list(reader: &mut dyn SectorSource) -> Result<Vec<Vec<(u32, u32)>>> {
+        let files = crate::udf::read_filesystem(reader)
+            .and_then(|fs| crate::whole_disc::content_files_in(&fs, reader));
+        match files {
+            Ok(f) => Ok(f),
+            Err(e) if evidence::fatal_read_of(reader, &e) => Err(e),
+            Err(e) => {
+                tracing::warn!(target: "freemkv::keys", error_code = e.code(), "no file list: only the titles' extents are checked for ciphertext");
+                Ok(Vec::new())
+            }
+        }
+    }
+
     // `keyless_for_disc` over every content file: an image copy blanks and counts each flagged
     // BD unit and passes clear ones. An HD DVD has no arrival proof: its pack decrypt refuses
     // ciphertext outside the (empty) key map, E7013.
@@ -687,16 +747,7 @@ impl KeyRing {
         reader: &mut dyn SectorSource,
         halt: Option<&Halt>,
     ) -> Result<Self> {
-        let files = crate::udf::read_filesystem(reader)
-            .and_then(|fs| crate::whole_disc::content_files_in(&fs, reader));
-        let files = match files {
-            Ok(f) => f,
-            Err(e) if evidence::fatal_read_of(reader, &e) => return Err(e),
-            Err(e) => {
-                tracing::warn!(target: "freemkv::keys", error_code = e.code(), "no file list: only the titles' extents are checked for ciphertext");
-                Vec::new()
-            }
-        };
+        let files = Self::content_file_list(reader)?;
         let all: Vec<usize> = (0..disc.titles.len()).collect();
         let mut i = Inner::empty();
         i.aacs = true;
@@ -706,15 +757,7 @@ impl KeyRing {
         i.capacity = disc.capacity_sectors;
         i.content_format = disc.content_format;
         for p in evidence::pieces(disc, &files, &all, true, halt)? {
-            i.spans.extend(p.spans.iter().copied());
-            if disc.content_format == ContentFormat::BdTs {
-                i.arrival.push(ArrivalPiece {
-                    id: p.id(),
-                    spans: p.spans,
-                    candidate: None,
-                    clear: false,
-                });
-            }
+            i.add_unproven(p);
         }
         i.spans.sort_unstable_by_key(|s| s.0);
         if disc.content_format == ContentFormat::MpegPs {

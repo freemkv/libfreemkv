@@ -311,10 +311,21 @@ pub(crate) fn pieces(
     whole: bool,
     halt: Option<&crate::halt::Halt>,
 ) -> Result<Vec<Piece>> {
+    pieces_of(&disc.titles, files, sel, whole, halt)
+}
+
+// `pieces` over a bare title list.
+pub(crate) fn pieces_of(
+    titles: &[crate::disc::DiscTitle],
+    files: &[Vec<(u32, u32)>],
+    sel: &[usize],
+    whole: bool,
+    halt: Option<&crate::halt::Halt>,
+) -> Result<Vec<Piece>> {
     let title_ranges: Vec<(usize, u32, u32)> = sel
         .iter()
         .flat_map(|&t| {
-            disc.titles[t]
+            titles[t]
                 .extents
                 .iter()
                 .filter(|e| e.sector_count > 0)
@@ -330,15 +341,15 @@ pub(crate) fn pieces(
             .iter()
             .map(|&(s, n, _)| (s, s.saturating_add(n)))
             .collect();
-        let titles = touches(&ranges);
-        let rank = titles
+        let touched = touches(&ranges);
+        let rank = touched
             .iter()
-            .map(|&t| disc.titles[t].size_bytes)
+            .map(|&t| titles[t].size_bytes)
             .max()
             .unwrap_or(0);
         out.push(Piece {
             spans,
-            titles,
+            titles: touched,
             rank,
         });
     };

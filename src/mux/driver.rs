@@ -236,13 +236,16 @@ pub(crate) fn open_pes(
         Origin::Prescanned { path, title: t } => {
             let (title, format) = (t.title, t.format);
             let keyless = keyless_ring(&title, format, set, opts);
-            let set = set.or(keyless.as_ref());
             let mut title = title;
             opts.selection
                 .apply(&mut title)
                 .map_err(std::io::Error::from)?;
-            let reader = FileSectorSource::open(&path)?;
-            match set {
+            let mut reader = FileSectorSource::open(&path)?;
+            let keyless = match keyless {
+                Some(k) => Some(k.on_file_grid(&title, &mut reader, &ctx.halt)?),
+                None => None,
+            };
+            match set.or(keyless.as_ref()) {
                 Some(set) => Ok(Box::new(super::resolve::build_iso_pipeline_keyed(
                     reader,
                     title,
@@ -261,9 +264,15 @@ pub(crate) fn open_pes(
                 )?)),
             }
         }
-        Origin::Live { reader, title: t } => {
+        Origin::Live {
+            mut reader,
+            title: t,
+        } => {
             let (title, format) = (t.title, t.format);
-            let keyless = keyless_ring(&title, format, set, opts);
+            let keyless = match keyless_ring(&title, format, set, opts) {
+                Some(k) => Some(k.on_file_grid(&title, &mut *reader, &ctx.halt)?),
+                None => None,
+            };
             match set.or(keyless.as_ref()) {
                 Some(set) => {
                     let title = live_keyed_title(&*reader, title, set, opts)?;
@@ -334,8 +343,8 @@ fn session_pes(
         _ => None,
     };
     let keys = session_mux_keys(disc);
-    let set = set.or(keyless.as_ref());
-    if let Some(set) = set {
+    let given = set;
+    if let Some(set) = given.or(keyless.as_ref()) {
         let scope = crate::keys::KeyScope::Titles(vec![idx]);
         if !set.is_for(&disc.media_id()) || !set.covers(&scope) {
             tracing::error!(target: "freemkv::keys", "key set is not for this session's title");
@@ -353,6 +362,15 @@ fn session_pes(
     if session.staged_reader().is_none() {
         session.stage_drive_as_reader();
     }
+    // Read before the mux takes the reader, so a Stop here leaves the session retryable.
+    let keyless = match keyless {
+        Some(k) => {
+            let reader = session.source_mut().ok_or_else(not_ready)?;
+            Some(k.on_file_grid(&title, reader, &ctx.halt)?)
+        }
+        None => None,
+    };
+    let set = given.or(keyless.as_ref());
     match set {
         Some(set) => {
             // Refuse the selection / the set's gate BEFORE taking the reader, so a refused
