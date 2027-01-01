@@ -2026,3 +2026,35 @@ fn a_lost_dependent_is_reported() {
         e.level == tracing::Level::WARN && e.message().contains("extension substreams")
     }));
 }
+
+// Behind a gap lies the tail of the frame it cut, which may hold a false syncword.
+#[test]
+fn a_false_sync_in_the_tail_behind_a_gap_is_no_loss() {
+    let good = make_ac3_frame(0, 20);
+    let mut tail = vec![0x22u8; 40];
+    tail[10..16].copy_from_slice(&[0x0B, 0x77, 0x01, 0x01, 0x00, 0x40]);
+    let mut behind = ac3_pes([&tail[..], &good, &good].concat(), Some(900_000));
+    behind.discontinuity = true;
+    let (p, frames) = parse_all(vec![ac3_pes(good.clone(), Some(90_000)), behind]);
+    assert_eq!(frames.len(), 3);
+    assert!(frames.iter().all(|f| f.data == good));
+    assert_eq!(p.lost_units(), 0);
+
+    // The next damaged frame is one again.
+    let bad = make_corrupt_ac3_frame(0, 20);
+    let mut behind = ac3_pes([&good[..], &bad, &good].concat(), Some(900_000));
+    behind.discontinuity = true;
+    let (p, _) = parse_all(vec![ac3_pes(good.clone(), Some(90_000)), behind]);
+    assert_eq!(p.lost_units(), 1);
+}
+
+#[test]
+fn a_frame_cut_just_before_its_end_is_no_loss() {
+    let good = make_ac3_frame(0, 20);
+    for short in [1, 2, 300] {
+        let data = [&good[..], &good[..good.len() - short]].concat();
+        let (p, frames) = parse_all(vec![ac3_pes(data, Some(90_000))]);
+        assert_eq!(frames.len(), 1, "{short}");
+        assert_eq!(p.lost_units(), 0, "{short}");
+    }
+}

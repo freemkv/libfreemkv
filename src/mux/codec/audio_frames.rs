@@ -142,6 +142,10 @@ impl AudioFrames {
     pub fn dropped_frames(&self) -> u64 {
         self.tally.dropped_frames()
     }
+    /// Access units lost to damage.
+    pub fn lost_units(&self) -> u64 {
+        self.tally.lost_units()
+    }
     pub fn dropped_duration_ns(&self) -> u64 {
         self.tally.dropped_duration_ns()
     }
@@ -498,6 +502,10 @@ impl AudioFrames {
                     .record_collateral_drop(self.next_pts, 0, 1, "track-poisoned");
             } else {
                 self.tally.record_drop(self.next_pts, 0, 1, "header");
+                // Opened with no clock: in the fragment a gap left behind, no loss of its own.
+                if before.is_none() {
+                    self.tally.excuse_last();
+                }
             }
             self.resync = Some(Resync {
                 skipped: 0,

@@ -175,7 +175,8 @@ pub trait CodecParser: Send {
     }
 
     /// Access units, pictures or display sets this parser left out, or kept only in part,
-    /// because of damage. A unit cut by the start or end of a stream, or by a join, is not one.
+    /// because of damage or because the track cannot carry them. A unit cut by the start or end
+    /// of a stream, or by a join, is not one.
     fn lost_units(&self) -> u64 {
         0
     }

@@ -258,6 +258,15 @@ impl TrueHdParser {
                     Ac3Size::NeedMore => break, // wait for the rest of the frame
                     Ac3Size::Frame(skip) => {
                         let buf = self.acc.as_slice();
+                        // Too few bytes behind it yet to tell a damaged frame from a unit.
+                        if !eos
+                            && !buf[skip..].starts_with(&[0x0B, 0x77])
+                            && self.truehd_at(skip).is_none()
+                            && self.truehd_at(0) == Some(true)
+                            && !super::ac3::frame_crc_ok(&buf[..skip])
+                        {
+                            break;
+                        }
                         // A frame with a bad CRC stays AC-3 if a real unit follows it.
                         let next_ok = buf[skip..].starts_with(&[0x0B, 0x77])
                             || self.truehd_at(skip) != Some(false);
