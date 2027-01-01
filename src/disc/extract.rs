@@ -252,8 +252,9 @@ impl Disc {
         // The files published before a Stop keep their names too.
         if result.halted {
             sink.sync_last_dir_aside();
-        } else {
-            sink.sync_last_dir();
+        } else if !sink.sync_last_dir() {
+            // Nothing more is asked of a folder that may not answer.
+            result.halted = true;
         }
 
         // Only a copy read under the decrypted-name policy renames (never a raw one).
