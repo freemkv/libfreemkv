@@ -132,11 +132,11 @@ fn name_number<'a>(name: &'a str, prefix: &str, ext: &str) -> Option<&'a str> {
 
 /// Walk an AACS role's candidate paths, returning the first that reads and is not blank.
 ///
-/// `/AACS/DUPLICATE/` copies every managed file. A missing candidate (`UdfNotFound`), a failed
-/// read (`DiscRead`) and a copy whose first sector is all zeros, as a lost one is in an image,
-/// move on to the next. With none left the first blank copy is returned, else a remembered
-/// `DiscRead`, else `AacsNoKeys`. Any other error propagates at once, unless a blank copy is in
-/// hand: parse, corruption. A Stop or a dead bus always does.
+/// `/AACS/DUPLICATE/` copies every managed file. A missing candidate, a failed read (`DiscRead`,
+/// or `IoError`: an image's bad range) and a copy whose first sector is all zeros, as a lost one
+/// is in an image, move on to the next. With none left the answer is the `IoError`, else the
+/// first blank copy, else the `DiscRead`, else `AacsNoKeys`. A Stop or a dead bus ends the walk
+/// at once, as does any other error unless a blank copy is in hand.
 pub(crate) fn read_first<S, F>(candidates: &[S], mut read: F) -> crate::error::Result<Vec<u8>>
 where
     S: AsRef<str>,
@@ -158,15 +158,22 @@ where
                 blank.get_or_insert(buf);
             }
             Ok(buf) => return Ok(buf),
+            // An image's bad range, or a dead drive, which fails the next copy as well.
+            Err(e @ crate::error::Error::IoError { .. }) => deferred = Some(e),
+            Err(e) if crate::whole_disc::fatal(&e) => return Err(e),
             // A blank copy is in hand: only a Stop or a dead source is worse than it.
-            Err(e) if blank.is_some() && !crate::whole_disc::fatal(&e) => continue,
-            Err(crate::error::Error::UdfNotFound { .. }) => continue,
+            Err(_) if blank.is_some() => {}
+            Err(crate::error::Error::UdfNotFound { .. }) => {}
             Err(e @ crate::error::Error::DiscRead { .. }) => {
-                deferred = Some(e);
-                continue;
+                if !matches!(deferred, Some(crate::error::Error::IoError { .. })) {
+                    deferred = Some(e);
+                }
             }
             Err(e) => return Err(e),
         }
+    }
+    if let Some(e @ crate::error::Error::IoError { .. }) = deferred {
+        return Err(e);
     }
     if let Some(buf) = blank {
         return Ok(buf);
