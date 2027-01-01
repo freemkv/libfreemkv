@@ -765,18 +765,26 @@ fn probe_folder_encryption(
     // A clear head proves only the head: a clear leader clip can precede encrypted ones.
     let mut seen = std::collections::HashSet::new();
     let mut judged = false;
-    for run in runs_of(main).into_iter().take(MAX_RUNS) {
+    let runs = runs_of(main);
+    let unsampled = runs.len().saturating_sub(MAX_RUNS);
+    let mut unjudged = 0usize;
+    for run in runs.into_iter().take(MAX_RUNS) {
         seen.insert(run);
         match sample_run(reader, run, format, true, halt)? {
             Sample::Encrypted => return Ok(true),
             Sample::Clear => judged = true,
-            Sample::Nothing => {}
+            // A run shorter than a unit holds nothing to judge.
+            Sample::Nothing => unjudged += usize::from(run.1 >= ALIGNED_UNIT_SECTORS),
         }
     }
     if !judged {
         tracing::warn!(target: "freemkv::scan", phase = "folder_verdict",
             "no sampled content of the main title could be judged; the disc is taken as encrypted");
         return Ok(true);
+    }
+    if unjudged > 0 || unsampled > 0 {
+        tracing::warn!(target: "freemkv::scan", phase = "folder_verdict", unjudged, unsampled,
+            "part of the main title could not be judged");
     }
 
     let mut others = 0usize;
