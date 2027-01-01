@@ -587,9 +587,7 @@ impl Playlist {
     }
 }
 
-// Parse one stream entry from the STN table.
-// Returns (StreamEntry, next position) or None. BD `stream_entry()` type
-// codes (`stream_entry_type` field); determine where the PID sits — see `parse_stream_entry`.
+// BD `stream_entry()` type codes; the type decides where the PID sits.
 const STREAM_ENTRY_PLAYITEM_CLIP: u8 = 0x01; // stream in the PlayItem's Clip
 const STREAM_ENTRY_SUBPATH_SUBCLIP: u8 = 0x02; // stream in a SubPath SubClip
 const STREAM_ENTRY_SUBPATH_CLIP: u8 = 0x03; // stream in a SubPath clip
@@ -606,6 +604,7 @@ const STREAM_CATEGORY_SECONDARY_AUDIO: u8 = 5;
 const STREAM_CATEGORY_SECONDARY_VIDEO: u8 = 6;
 const STREAM_CATEGORY_DV_EL: u8 = 7;
 
+// Parse one stream entry from the STN table: the entry and the next position, or `None`.
 fn parse_stream_entry(item: &[u8], pos: usize, stream_type: u8) -> Option<(StreamEntry, usize)> {
     use crate::consts::coding_type as c;
     if pos + 2 > item.len() {
