@@ -1112,3 +1112,21 @@ fn a_position_above_16_bits_is_recovered() {
         Some(p.mk)
     );
 }
+
+#[test]
+fn a_key_recovered_by_descent_opens_its_own_slot_on_another_disc() {
+    let p = plant_mkb_at(0x400, 16);
+    // Another disc's MKB: the same key, one level down at uv 0x200.
+    let pk = calc_pk_from_dk(&p.dkey, 0x200, 0xFFFF_FC00, 0xFFFF_F800);
+    let mut raw = p.mk;
+    for (a, b) in raw[12..16].iter_mut().zip(0x200u32.to_be_bytes()) {
+        *a ^= b;
+    }
+    let first = build_mkb(&[(16, 0x200)], &aes_ecb_encrypt(&pk, &raw), &p.mk_dv);
+    let dk = recover_dk_position(&first, &p.dkey).expect("opens by descent");
+    assert_eq!(dk.uv, 0x400);
+    assert_eq!(
+        derive_media_key_from_dk(&p.mkb, std::slice::from_ref(&dk)),
+        Some(p.mk)
+    );
+}

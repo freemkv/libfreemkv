@@ -1815,3 +1815,106 @@ fn packs_of_a_hidden_vob_left_scrambled_are_counted() {
     assert_eq!(reader.blanked_units(), 1);
     assert_eq!(reader.blanked_bytes(), 2048);
 }
+
+// A title read over the whole 200,000-sector DVD extent of `src`.
+fn dvd_title_reader(src: SparseSource) -> crate::whole_disc::PreparedReader<SparseSource> {
+    crate::whole_disc::prepare_title(
+        src,
+        &[crate::disc::Extent {
+            start_lba: 0,
+            sector_count: 200_000,
+        }],
+        DecryptKeys::None,
+        crate::sector::read_stage::ReadPolicy::Image { batch: 64 },
+        crate::disc::ContentFormat::DvdPs,
+        false,
+        &crate::ctx::Ctx::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn an_unjudged_pack_among_ciphertext_is_blanked() {
+    let key = [0x07, 0x5A, 0xC3, 0x10, 0x88];
+    let (bare, _) = vob_pack(&key, false);
+    let sealed = crate::css::checkable_sectors(&key, 8, 1).0;
+    let mut sectors: std::collections::HashMap<u32, Vec<u8>> = (60_010..)
+        .zip(sealed.chunks(2048).map(<[u8]>::to_vec))
+        .collect();
+    sectors.insert(60_000, bare);
+    let mut reader = dvd_title_reader(SparseSource(sectors));
+    let mut buf = vec![0xAAu8; 2048];
+    reader.read_sectors(60_000, 1, &mut buf, false).unwrap();
+    assert!(buf.iter().all(|&b| b == 0), "no key opens it: blanked");
+    assert_eq!(reader.blanked_units(), 1);
+}
+
+#[test]
+fn a_lone_failing_pack_does_not_end_the_title() {
+    let key = [0x07, 0x5A, 0xC3, 0x10, 0x88];
+    let sealed = crate::css::checkable_sectors(&key, 1, 1).0;
+    let mut reader = dvd_title_reader(SparseSource([(60_000, sealed)].into_iter().collect()));
+    let mut buf = vec![0xAAu8; 2048];
+    reader.read_sectors(60_000, 1, &mut buf, false).unwrap();
+    assert!(buf.iter().all(|&b| b == 0), "no key opens it: blanked");
+    assert_eq!(reader.blanked_units(), 1);
+}
+
+#[test]
+fn a_scan_starts_at_the_first_sector_the_last_one_did_not_try() {
+    let key = [0x07, 0x5A, 0xC3, 0x10, 0x88];
+    let (bare, plain) = vob_pack(&key, false);
+    let (crib, _) = vob_pack(&key, true);
+    let src = SparseSource(
+        [
+            (60_000, bare.clone()),
+            (110_000, bare.clone()),
+            (110_001, crib),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let mut reader = dvd_title_reader(src);
+    let mut buf = vec![0u8; 2048];
+    reader.read_sectors(60_000, 1, &mut buf, false).unwrap();
+    assert!(buf == bare, "no key is in reach: passed as it is");
+    reader.read_sectors(110_000, 1, &mut buf, false).unwrap();
+    assert!(buf == plain, "the next scan finds the key");
+}
+
+// 5000 sectors of zeros; the first read presses Stop.
+struct StopsAtFirstRead {
+    halt: crate::halt::Halt,
+    reads: u32,
+}
+
+impl SectorSource for StopsAtFirstRead {
+    fn capacity_sectors(&self) -> u32 {
+        5000
+    }
+
+    fn read_sectors(&mut self, _: u32, count: u16, buf: &mut [u8], _: bool) -> Result<usize> {
+        self.reads += 1;
+        self.halt.cancel();
+        let bytes = count as usize * 2048;
+        buf[..bytes].fill(0);
+        Ok(bytes)
+    }
+}
+
+#[test]
+fn a_stop_ends_the_search_for_a_loose_files_head() {
+    let halt = crate::halt::Halt::new();
+    let opts = StageOptions {
+        raw: false,
+        keys: None,
+        ctx: crate::ctx::Ctx::new(halt.clone()),
+    };
+    let src = StopsAtFirstRead { halt, reads: 0 };
+    let mut stage = DecryptingSectorSource::new(src, Keying::detect(opts));
+    let mut buf = vec![0u8; 2048];
+    let got = stage.read_sectors(0, 1, &mut buf, false);
+    assert!(matches!(got, Err(crate::error::Error::Halted)), "{got:?}");
+    let reads = stage.inner().reads;
+    assert!(reads <= 2, "{reads} reads after a Stop");
+}

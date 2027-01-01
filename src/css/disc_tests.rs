@@ -1508,3 +1508,22 @@ fn a_scan_cut_short_by_damage_does_not_end_the_copy() {
     let (got, ..) = read(0);
     assert!(matches!(got, Err(Error::WholeDiscKeyMissing)), "{got:?}");
 }
+
+#[test]
+fn a_group_is_scanned_again_right_past_the_last_scan() {
+    let mut css = disc_keys(&[&[(0, 200_000)]]);
+    css.groups[0].keys = DecryptKeys::None;
+    let (wire, _) = sector(&B, false);
+    let calls = std::cell::Cell::new(0);
+    let mut scan = |_: &[Extent]| {
+        calls.set(calls.get() + 1);
+        found(None)
+    };
+    let mut buf = wire.clone();
+    css.decrypt_scanning(60_000, &mut buf, &mut DecryptKeys::None, &mut scan)
+        .unwrap();
+    let first = calls.get();
+    css.decrypt_scanning(110_000, &mut buf, &mut DecryptKeys::None, &mut scan)
+        .unwrap();
+    assert!(calls.get() > first, "the sector was not tried yet");
+}

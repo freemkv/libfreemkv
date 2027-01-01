@@ -72,6 +72,13 @@ fn only_aacs_state_needs_a_key_lookup() {
     let mut dvd = disc(DiscFormat::Dvd);
     dvd.css = Some(css());
     assert!(!dvd.needs_key_lookup());
+    let mut both = disc(DiscFormat::Dvd);
+    both.aacs = Some(aacs(1, "", [0; 16]));
+    both.content_format = ContentFormat::DvdPs;
+    assert!(
+        !both.needs_key_lookup(),
+        "a DVD is CSS whatever AACS folder it carries"
+    );
 }
 
 #[test]

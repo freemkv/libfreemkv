@@ -288,3 +288,43 @@ fn sharing_a_title_is_found_in_one_pass() {
     also.push(6000);
     assert!(piece(also).shares_title(&piece(last)));
 }
+
+// The spans of the one title over `extents`, with no file list.
+fn title_spans(extents: &[(u32, u32)], clips: &[(u64, u64)]) -> Vec<UnitSpan> {
+    let title = crate::disc::DiscTitle {
+        extents: extents
+            .iter()
+            .map(|&(start_lba, sector_count)| Extent {
+                start_lba,
+                sector_count,
+            })
+            .collect(),
+        clips: clips
+            .iter()
+            .map(|&span| crate::disc::Clip {
+                marks_on_pes_clock: true,
+                feed_span: Some(span),
+                clip_id: "00001".into(),
+                in_time: 0,
+                out_time: 1,
+                duration_secs: 1.0,
+                source_packets: 0,
+            })
+            .collect(),
+        ..crate::disc::DiscTitle::empty()
+    };
+    let pieces = pieces_of(&[title], &[], &[0], false, None).unwrap();
+    pieces.into_iter().flat_map(|p| p.spans).collect()
+}
+
+#[test]
+fn title_extents_keep_the_grid_of_the_sectors_before_them() {
+    assert_eq!(
+        title_spans(&[(1000, 4), (2000, 8)], &[]),
+        [(1000, 4, 1000), (2000, 8, 1999)]
+    );
+    assert_eq!(
+        title_spans(&[(1000, 4), (1004, 8)], &[]),
+        [(1000, 12, 1000)]
+    );
+}

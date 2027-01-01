@@ -1611,3 +1611,37 @@ fn a_wrong_segment_key_is_blanked_and_counted_unit_by_unit() {
     }
     assert_eq!(r.blanked_units(), 8);
 }
+
+/// The file list a keyless title rip reads for its unit grid, likewise: a sector that only
+/// hangs the drive leaves the title on its extents, a dead drive ends it.
+#[test]
+fn a_hanging_filesystem_sector_keeps_a_keyless_title_on_its_extents() {
+    use crate::udf::fixture::{AfterFault, BUS_FAULTS, FaultyDisc};
+    let fx = two_units();
+    let grid = |src: &mut dyn SectorSource| {
+        let set = KeyRing::keyless_for_disc(&fx.disc, 0).expect("title 0");
+        set.on_file_grid(&fx.disc.titles[0], src, &Halt::new())
+            .map(|_| ())
+            .map_err(|e| e.code())
+    };
+    let mut src = CountingSource::new(fx.source());
+    let log = src.log();
+    grid(&mut src).unwrap();
+    // Every sector asked for but the anchor (256), which tells a hanging sector from a dead bus.
+    let asked: std::collections::BTreeSet<u32> = log
+        .reads()
+        .iter()
+        .map(|r| r.0)
+        .filter(|&lba| lba != 256)
+        .collect();
+    assert!(!asked.is_empty());
+    for bad in asked {
+        for fault in BUS_FAULTS {
+            let mut src = FaultyDisc::new(fx.source(), &[bad], fault, 0);
+            assert_eq!(grid(&mut src), Ok(()), "sector {bad}");
+
+            let mut src = FaultyDisc::new(fx.source(), &[bad], fault, 0).after(AfterFault::Dead);
+            assert_eq!(grid(&mut src), Err(fault().code()), "sector {bad}");
+        }
+    }
+}

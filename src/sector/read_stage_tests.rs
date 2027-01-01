@@ -1678,3 +1678,51 @@ fn a_control_sector_only_the_cache_serves_ends_nothing() {
     assert_eq!(total, 1000 * 2048);
     assert_eq!(s.lost_bytes, 900 * 2048);
 }
+
+// `RefusedSpan` whose first read of sector 0, and each forced read, blank one unit.
+struct BlankingSpan {
+    inner: RefusedSpan,
+    blanked: crate::sector::deferred::Blanked,
+}
+
+impl SectorSource for BlankingSpan {
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        recovery: bool,
+    ) -> crate::error::Result<usize> {
+        self.read_sectors_fua(lba, count, buf, recovery, false)
+    }
+
+    fn read_sectors_fua(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        recovery: bool,
+        fua: bool,
+    ) -> crate::error::Result<usize> {
+        let n = self.inner.read_sectors(lba, count, buf, recovery)?;
+        if fua || lba == 0 {
+            crate::sector::deferred::count_blanked(&self.blanked, None, lba, 3);
+        }
+        Ok(n)
+    }
+}
+
+#[test]
+fn the_disc_end_probe_counts_no_blanked_unit_again() {
+    let blanked = crate::sector::deferred::Blanked::default();
+    let src = BlankingSpan {
+        inner: RefusedSpan {
+            bad: vec![(100, u64::MAX)],
+        },
+        blanked: blanked.clone(),
+    };
+    let mut s = skipping_live(Box::new(src), &[(0, 0xFFFF_FFF0)]);
+    let ended = (0..1000).any(|_| !s.fill_extents().expect("skipped, not failed"));
+    assert!(ended, "still walking after 1000 fills");
+    assert_eq!(blanked.units(), 1);
+}

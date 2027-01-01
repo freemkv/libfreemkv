@@ -3075,3 +3075,12 @@ fn a_title_without_cells_defers_to_the_bup() {
     let ts = parse_vts(&mut disc, &udf, 1, &[(1, 1)]).expect("vts");
     assert_eq!(ts.titles[0].cells.len(), 3);
 }
+
+#[test]
+fn a_repeated_subpicture_entry_keeps_its_fallback_id() {
+    let ctls = [0x8000_0000, 0x8000_0500, 0x8000_0500, 0x8001_0000];
+    assert_eq!(
+        resolve_subpicture_ids(&ctls, DvdAspect::R16x9),
+        [Some(0x20), Some(0x25), Some(0x25), Some(0x21)]
+    );
+}
