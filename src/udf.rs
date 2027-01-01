@@ -343,12 +343,12 @@ impl UdfFs {
         // `max_bytes == None` => read the whole file; `Some(n)` => return at most n bytes
         // (whole sectors are read, the tail is cut) and skip the anti-DoS caps below.
         let limit = max_bytes.unwrap_or(usize::MAX);
+        let want = usize::try_from(entry.size).unwrap_or(usize::MAX).min(limit);
 
         // Tiny files (notably AACS `*.inf` key files) may store data embedded inline in
         // the ICB (AD type 3), with no out-of-line extents. Honor that before the extent
         // path, which would otherwise misparse embedded bytes as ADs and hard-error.
         if let Some(mut inline) = self.read_inline_data(reader, entry.meta_lba)? {
-            let want = usize::try_from(entry.size).unwrap_or(usize::MAX).min(limit);
             if inline.len() < want {
                 return Err(Error::DiscRead {
                     sector: u64::from(self.meta_to_abs(entry.meta_lba)?),
@@ -381,8 +381,7 @@ impl UdfFs {
         // File DATA lives in the physical partition (partition_start + lba), NOT the
         // metadata partition where ICBs live. Pre-allocate to declared-size/prefix,
         // capped so a bogus entry.size can't force a GiB-scale reservation.
-        let cap_hint = (entry.size as usize)
-            .min(limit)
+        let cap_hint = want
             .min(MAX_FILE_BYTES as usize)
             .next_multiple_of(SECTOR_BYTES);
         let mut data = Vec::with_capacity(cap_hint);
@@ -441,16 +440,15 @@ impl UdfFs {
 
         // Trim to the real file size, or to the requested prefix — whichever is
         // smaller. Extents covering less than that mean a damaged File Entry.
-        let trim_to = (entry.size as usize).min(limit);
-        if data.len() < trim_to {
+        if data.len() < want {
             return Err(Error::DiscRead {
                 sector: self.partition_start as u64,
                 status: None,
                 sense: None,
             });
         }
-        if data.len() > trim_to {
-            data.truncate(trim_to);
+        if data.len() > want {
+            data.truncate(want);
         }
         Ok(data)
     }
@@ -713,36 +711,22 @@ impl UdfFs {
         let mut icb = [0u8; SECTOR_BYTES];
         read_sector(reader, icb_abs, &mut icb)?;
         let tag = u16::from_le_bytes([icb[0], icb[1]]);
-        let (ad_offset, l_ad) = match tag {
-            // Extended File Entry (266) / standard File Entry (261): the
-            // allocation-descriptors field (which, for embedded files, holds
-            // the data itself) begins after the extended attributes.
-            266 => {
-                let l_ea = u32::from_le_bytes([icb[208], icb[209], icb[210], icb[211]]) as usize;
-                let l_ad = u32::from_le_bytes([icb[212], icb[213], icb[214], icb[215]]) as usize;
-                (216 + l_ea, l_ad)
-            }
-            261 => {
-                let l_ea = u32::from_le_bytes([icb[168], icb[169], icb[170], icb[171]]) as usize;
-                let l_ad = u32::from_le_bytes([icb[172], icb[173], icb[174], icb[175]]) as usize;
-                (176 + l_ea, l_ad)
-            }
-            _ => return Ok(None),
-        };
+        if !matches!(tag, 261 | 266) {
+            return Ok(None);
+        }
         // ICB Tag flags: u16 at absolute offset 34, low 3 bits select the AD
         // type. 3 == data embedded inline in the ICB.
         let icb_flags = u16::from_le_bytes([icb[34], icb[35]]);
         if (icb_flags & 0x07) != 3 {
             return Ok(None);
         }
-        if ad_offset > icb.len() || ad_offset + l_ad > icb.len() {
-            return Err(Error::DiscRead {
-                sector: icb_abs as u64,
-                status: None,
-                sense: None,
-            });
-        }
-        Ok(Some(icb[ad_offset..ad_offset + l_ad].to_vec()))
+        // For an embedded file the allocation-descriptor field holds the data itself.
+        let (at, len) = ad_field(&icb, tag).ok_or(Error::DiscRead {
+            sector: icb_abs as u64,
+            status: None,
+            sense: None,
+        })?;
+        Ok(Some(icb[at..at + len].to_vec()))
     }
 
     // Read ALL allocation extents for a file from its ICB, in file order,
@@ -770,44 +754,16 @@ impl UdfFs {
 
         let tag = u16::from_le_bytes([icb[0], icb[1]]);
 
-        // Get allocation descriptor offset and total length based on ICB type
-        let (ad_offset, l_ad) = match tag {
-            // Extended File Entry (UDF 2.50, used by BD-ROM)
-            266 => {
-                let l_ea = u32::from_le_bytes([icb[208], icb[209], icb[210], icb[211]]) as usize;
-                let l_ad = u32::from_le_bytes([icb[212], icb[213], icb[214], icb[215]]) as usize;
-                let ad_offset = 216 + l_ea;
-                if ad_offset + l_ad > icb.len() {
-                    return Err(Error::DiscRead {
-                        sector: icb_abs as u64,
-                        status: None,
-                        sense: None,
-                    });
-                }
-                (ad_offset, l_ad)
-            }
-            // Standard File Entry
-            261 => {
-                let l_ea = u32::from_le_bytes([icb[168], icb[169], icb[170], icb[171]]) as usize;
-                let l_ad = u32::from_le_bytes([icb[172], icb[173], icb[174], icb[175]]) as usize;
-                let ad_offset = 176 + l_ea;
-                if ad_offset + l_ad > icb.len() {
-                    return Err(Error::DiscRead {
-                        sector: icb_abs as u64,
-                        status: None,
-                        sense: None,
-                    });
-                }
-                (ad_offset, l_ad)
-            }
-            _ => {
-                return Err(Error::DiscRead {
-                    sector: icb_abs as u64,
-                    status: None,
-                    sense: None,
-                });
-            }
+        // Extended File Entry (UDF 2.50, used by BD-ROM) or standard File Entry.
+        let bad_entry = || Error::DiscRead {
+            sector: icb_abs as u64,
+            status: None,
+            sense: None,
         };
+        if !matches!(tag, 261 | 266) {
+            return Err(bad_entry());
+        }
+        let (ad_offset, l_ad) = ad_field(&icb, tag).ok_or_else(bad_entry)?;
 
         // AD type lives in ICB Tag flags (low 3 bits) at offset 34: 0=Short(8B),
         // 1=Long(16B), 2=Extended(20B), 3=embedded. Must be honoured — a hardcoded
@@ -1735,12 +1691,12 @@ fn walk_directory(
         266 => {
             let l_ea = u32::from_le_bytes([icb[208], icb[209], icb[210], icb[211]]) as usize;
             let l_ad = u32::from_le_bytes([icb[212], icb[213], icb[214], icb[215]]) as usize;
-            (216 + l_ea, l_ad)
+            (216usize.saturating_add(l_ea), l_ad)
         }
         261 => {
             let l_ea = u32::from_le_bytes([icb[168], icb[169], icb[170], icb[171]]) as usize;
             let l_ad = u32::from_le_bytes([icb[172], icb[173], icb[174], icb[175]]) as usize;
-            (176 + l_ea, l_ad)
+            (176usize.saturating_add(l_ea), l_ad)
         }
         // Only tag 261/266 can be a dir's ICB; any other tag must fail (not
         // return an empty DirEntry, which would hide corruption as a genuinely
@@ -1758,7 +1714,7 @@ fn walk_directory(
     // Decoding it as a length/LBA pair would enumerate an unrelated sector,
     // silently yielding an EMPTY directory instead of an error.
     let (dir_data, ad_len) = if ad_type == 3 {
-        if ad_off > icb.len() || ad_off + l_ad > icb.len() {
+        if ad_off.checked_add(l_ad).is_none_or(|end| end > icb.len()) {
             return Err(Error::DiscRead {
                 sector: icb_abs as u64,
                 status: None,
@@ -1879,6 +1835,11 @@ fn walk_directory(
                     (ad_start, ad_bytes) = read_aed(reader, abs, &mut block, &mut seen_aeds)?;
                 }
                 None => {
+                    // The list ran to the end of its block without a terminator.
+                    if ad_bytes > avail {
+                        tracing::warn!(target: "freemkv::udf", icb_abs, "directory's extent list overruns its sector; its files may be missing");
+                        incomplete.push(meta_lba);
+                    }
                     chain_ended = true;
                     break;
                 }
@@ -2480,7 +2441,11 @@ impl<S: SectorSource + ?Sized> BufferedSectorReader<'_, S> {
     fn prefetched_sector(&self, lba: u32) -> Option<&[u8]> {
         let idx = self.prefetched.partition_point(|r| r.start <= lba);
         let run = self.prefetched.get(idx.checked_sub(1)?)?;
-        let off = (lba - run.start) as usize * SECTOR_BYTES;
+        let at = lba - run.start;
+        if at >= run.sectors() {
+            return None;
+        }
+        let off = at as usize * SECTOR_BYTES;
         run.data.get(off..off + SECTOR_BYTES)
     }
 
@@ -2590,6 +2555,16 @@ fn read_sector(reader: &mut dyn SectorSource, lba: u32, buf: &mut [u8]) -> Resul
         });
     }
     Ok(())
+}
+
+// Where the allocation-descriptor field of a File Entry (261) or Extended File Entry (266)
+// starts, and its length (ECMA-167 4/14.9, 4/14.17). `None` when it overruns the sector.
+fn ad_field(icb: &[u8; SECTOR_BYTES], tag: u16) -> Option<(usize, usize)> {
+    let at = if tag == 266 { 208 } else { 168 };
+    let word = |o: usize| u32::from_le_bytes([icb[o], icb[o + 1], icb[o + 2], icb[o + 3]]) as usize;
+    let start = (at + 8usize).checked_add(word(at))?;
+    let len = word(at + 4);
+    (start.checked_add(len)? <= icb.len()).then_some((start, len))
 }
 
 // Load the continuation block a type-3 AD points at: an Allocation Extent Descriptor

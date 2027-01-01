@@ -335,7 +335,7 @@ impl<S: SectorSource> Read for SectorBytes<S> {
             }
         }
         let at = (self.pos - self.buf_start) as usize;
-        let avail = (self.buf.len() - at).min((self.len - self.pos) as usize);
+        let avail = (self.len - self.pos).min((self.buf.len() - at) as u64) as usize;
         let n = avail.min(out.len());
         out[..n].copy_from_slice(&self.buf[at..at + n]);
         self.pos += n as u64;
