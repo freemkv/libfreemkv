@@ -25,6 +25,9 @@ const NS: i128 = 1_000_000_000;
 // Upper bound on the number of tracks — the per-track PID (`0x1011 + track_idx`) overflows u16
 // past ~61k.
 const MAX_TRACKS: usize = 512;
+/// Codec configuration caps, a track and in all: as the MKV reader's CodecPrivate caps.
+const MAX_CONFIG: usize = 16 << 20;
+const MAX_CONFIG_TOTAL: usize = 32 << 20;
 
 // Upper bound on a track's decoded sample count; caps a crafted box's allocation.
 const MAX_SAMPLE_COUNT: usize = 1 << 24;
@@ -278,6 +281,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
         // Bytes the tracks may emit between them: aliased tables could otherwise repeat the
         // file without limit. Two tracks may share samples, and a tiny file may reuse one.
         let mut bytes_left = file_len.saturating_mul(2).max(256 << 20);
+        let mut config_left = MAX_CONFIG_TOTAL;
 
         // Bound the scan at MAX_TRACKS *matches* so a crafted moov packed with tiny
         // (8-byte) trak headers can't force the scan to materialize a Vec far
@@ -352,6 +356,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 sample_rate: entry_sample_rate,
                 dts_max_rate,
                 dts_hd,
+                config_over,
             } = parse_stsd(stsd).unwrap_or_else(|| {
                 if matches!(handler, Some(h) if &h == b"vide" || &h == b"soun") {
                     tracing::warn!(
@@ -362,6 +367,18 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 }
                 StsdInfo::unknown()
             });
+            let over = config_over || config.as_ref().is_some_and(|c| c.len() > config_left);
+            let config = config.filter(|_| !over);
+            config_left -= config.as_ref().map_or(0, Vec::len);
+            if over {
+                tracing::warn!(
+                    target: "mux",
+                    code = crate::error::E_MP4_INVALID,
+                    track = track_idx,
+                    "mp4: codec configuration is too large; it is left out"
+                );
+                damage.hit(0);
+            }
 
             let resolution = match codec {
                 Codec::Unknown(_) => Resolution::Unknown,
@@ -1242,6 +1259,8 @@ fn display_aspect(
 
 /// Decoded first sample entry of an `stsd` box.
 struct StsdInfo {
+    /// A configuration box was larger than MAX_CONFIG and is left out.
+    config_over: bool,
     codec: Codec,
     width: u16,
     height: u16,
@@ -1267,6 +1286,7 @@ impl StsdInfo {
     // A sample entry this reader does not map: the track is still listed.
     fn unknown() -> Self {
         Self {
+            config_over: false,
             codec: Codec::Unknown(0),
             width: 0,
             height: 0,
@@ -1320,10 +1340,10 @@ fn parse_stsd(b: &[u8]) -> Option<StsdInfo> {
         let width = be16(body, 24);
         let height = be16(body, 26);
         let children = &body[78..];
-        let config = find_box(children, b"hvcC")
-            .or_else(|| find_box(children, b"avcC"))
-            .map(|c| c.to_vec());
+        let found = find_box(children, b"hvcC").or_else(|| find_box(children, b"avcC"));
+        let config = found.filter(|c| c.len() <= MAX_CONFIG).map(<[u8]>::to_vec);
         Some(StsdInfo {
+            config_over: found.is_some_and(|c| c.len() > MAX_CONFIG),
             codec,
             width,
             height,
@@ -1417,6 +1437,7 @@ fn parse_stsd(b: &[u8]) -> Option<StsdInfo> {
             _ => None,
         };
         Some(StsdInfo {
+            config_over: false,
             codec,
             width: 0,
             height: 0,
