@@ -29,6 +29,11 @@ pub(crate) struct DropTally {
     /// or a poisoned track), which must NOT amplify a few real errors into a
     /// false whole-track loss.
     verified_dropped: u64,
+    /// The part of `dropped` cut by a stream end or a gap: no damage of its own.
+    edge: u64,
+    /// The part of `dropped` recorded before any access unit was kept: an edge too, unless
+    /// nothing ever is.
+    early: u64,
     dropped_dur_ns: u64,
     poisoned: bool,
 }
@@ -40,6 +45,8 @@ impl DropTally {
             kept: 0,
             dropped: 0,
             verified_dropped: 0,
+            edge: 0,
+            early: 0,
             dropped_dur_ns: 0,
             poisoned: false,
         }
@@ -56,6 +63,15 @@ impl DropTally {
     /// parsers expose it, and the LPCM parser warns on the first drop by it.
     pub(crate) fn dropped_frames(&self) -> u64 {
         self.dropped
+    }
+
+    /// Access units lost to damage.
+    pub(crate) fn lost_units(&self) -> u64 {
+        if self.kept == 0 {
+            self.dropped
+        } else {
+            self.dropped - self.edge - self.early
+        }
     }
 
     /// Total decoded duration (ns) of dropped AUs — the audio silence introduced.
@@ -105,8 +121,34 @@ impl DropTally {
         self.record_drop_common(pts_ns, dur_ns, bytes, reason);
     }
 
+    // A unit cut by the end of the stream or by a gap: logged and counted as dropped, but no
+    // loss of its own (a clean join or title end looks the same).
+    pub(crate) fn record_edge_drop(
+        &mut self,
+        pts_ns: i64,
+        dur_ns: i64,
+        bytes: usize,
+        reason: &str,
+    ) {
+        // Before the first kept unit the common count already excuses it.
+        if self.kept > 0 {
+            self.edge += 1;
+        }
+        self.record_drop_common(pts_ns, dur_ns, bytes, reason);
+    }
+
+    // Excuse the drop just recorded: it opened in the fragment a gap left behind.
+    pub(crate) fn excuse_last(&mut self) {
+        if self.kept > 0 {
+            self.edge += 1;
+        }
+    }
+
     fn record_drop_common(&mut self, pts_ns: i64, dur_ns: i64, bytes: usize, reason: &str) {
         self.dropped += 1;
+        if self.kept == 0 {
+            self.early += 1;
+        }
         self.dropped_dur_ns += dur_ns.max(0) as u64;
         tracing::debug!(
             target: "mux",

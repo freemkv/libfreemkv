@@ -140,8 +140,7 @@ impl Ac3Parser {
         }
     }
 
-    /// Access units dropped as undecodable so far. Only the tally's end-of-stream summary
-    /// logs it; no mux or CLI consumer reads this accessor.
+    /// Access units dropped as undecodable so far. `lost_units` is what reaches the run result.
     pub fn dropped_frames(&self) -> u64 {
         self.tally.dropped_frames()
     }
@@ -791,6 +790,10 @@ impl CodecParser for Ac3Parser {
 
     fn codec_private(&self) -> Option<Vec<u8>> {
         None
+    }
+
+    fn lost_units(&self) -> u64 {
+        self.tally.lost_units()
     }
 }
 

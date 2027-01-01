@@ -89,7 +89,8 @@ pub struct MuxOutcome {
     /// Total PES frame-payload bytes written to the sink (matches the CLI's
     /// `CountingStream::bytes_written`).
     pub bytes_written: u64,
-    /// Cumulative read-error skip *events* (`PesSource::errors`).
+    /// Cumulative damage events: read errors skipped, blanked units, and frames or units left
+    /// out (`PesSource::errors`).
     pub errors: u64,
     /// Cumulative bytes zero-filled past read errors (`PesSource::lost_bytes`).
     pub lost_bytes: u64,

@@ -364,6 +364,10 @@ impl CodecParser for AdtsParser {
     fn config_changes(&self) -> u64 {
         self.config_changes
     }
+
+    fn lost_units(&self) -> u64 {
+        self.frames.lost_units()
+    }
 }
 
 #[cfg(test)]

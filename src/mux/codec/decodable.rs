@@ -66,6 +66,11 @@ impl DropCount {
         }
     }
 
+    /// Pictures a gap cost.
+    pub(crate) fn lost(&self) -> u64 {
+        self.lost
+    }
+
     /// Report once, at end of stream.
     pub(crate) fn report(&self, codec: &'static str) {
         let (kept, dropped, lost) = (self.kept, self.dropped, self.lost);

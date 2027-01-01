@@ -558,6 +558,10 @@ impl CodecParser for Vc1Parser {
 
         Some(cp)
     }
+
+    fn lost_units(&self) -> u64 {
+        self.decodable.drops.lost()
+    }
 }
 
 // Parse width and height from a VC-1 advanced profile sequence header (00 00 01 0F...). Coded

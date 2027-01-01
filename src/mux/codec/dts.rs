@@ -754,6 +754,10 @@ impl CodecParser for DtsParser {
     fn codec_private(&self) -> Option<Vec<u8>> {
         None
     }
+
+    fn lost_units(&self) -> u64 {
+        self.tally.lost_units()
+    }
 }
 
 impl DtsParser {

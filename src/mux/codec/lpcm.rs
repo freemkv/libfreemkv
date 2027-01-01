@@ -422,6 +422,10 @@ impl CodecParser for LpcmParser {
             None => [DVD_TAG.as_slice(), &[depth]].concat(),
         })
     }
+
+    fn lost_units(&self) -> u64 {
+        self.tally.lost_units()
+    }
 }
 
 /// Tag on the parser's codec_private, so a foreign MKV `A_PCM` CodecPrivate never
