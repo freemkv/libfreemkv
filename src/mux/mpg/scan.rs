@@ -446,7 +446,7 @@ pub(crate) fn scan(head: &[u8]) -> Option<Scan> {
                         }),
                     None => (!matches!(mpa_sync(es), Some((_, true)))
                         && es.windows(2).any(|w| w[0] == 0x7F && w[1] & 0xF0 == 0xF0))
-                    .then(|| Some(0xC0 | (id & 7))),
+                    .then_some(Some(0xC0 | (id & 7))),
                 };
                 if let Some(base) = base {
                     // Paired in a second pass, when every base is known.
