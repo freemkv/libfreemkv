@@ -3452,3 +3452,60 @@ fn unusual_boxes_are_not_damage() {
         assert_eq!(open_moov(&moov).unwrap().errors(), 0, "{what}");
     }
 }
+
+// A `soun` track whose `stsc` holds one entry and declares `count`.
+fn open_with_stsc_count(
+    sizes: &[u32],
+    chunks: &[u32],
+    count: u32,
+) -> Mp4Reader<std::io::Cursor<Vec<u8>>> {
+    let mut trak = table_trak(
+        b"soun",
+        &stsd_with(b"ac-3", &audio_entry(2, 0, &[])),
+        sizes,
+        chunks,
+        &[(1, 2, 1)],
+        &[(sizes.len() as u32, 1536)],
+    );
+    let at = trak.windows(4).position(|w| w == b"stsc").unwrap() + 8;
+    trak[at..at + 4].copy_from_slice(&count.to_be_bytes());
+    open_moov(&trak).unwrap()
+}
+
+// The lost entry can only be the one for a shorter last chunk: every sample keeps its place.
+#[test]
+fn a_cut_stsc_is_counted() {
+    let rd = open_with_stsc_count(&[10; 3], &[0, 20], 2);
+    assert_eq!(rd.errors(), 1);
+    assert_eq!(rd.samples.len(), 3);
+    assert_eq!(open_with_stsc_count(&[10; 3], &[0, 20], 1).errors(), 0);
+}
+
+// The samples run out before the last chunk: only the held run's first chunk is certain.
+#[test]
+fn a_cut_stsc_leaves_out_samples_of_unknown_place() {
+    let rd = open_with_stsc_count(&[10; 7], &[0, 20, 40, 50, 60], 2);
+    assert_eq!(rd.errors(), 1);
+    assert_eq!(rd.samples.len(), 2);
+}
+
+#[test]
+fn a_quicktime_nclc_colr_is_read() {
+    let mut colr = b"nclc".to_vec();
+    for code in [9u16, 16, 9] {
+        colr.extend_from_slice(&code.to_be_bytes());
+    }
+    let cicp = |colr: &[u8]| {
+        let entry = visual_entry(3840, 2160, &mp4_box(b"colr", colr));
+        parse_stsd(&stsd_with(b"hvc1", &entry))
+            .expect("hvc1 parses")
+            .cicp
+    };
+    let got = cicp(&colr).expect("nclc is read");
+    assert_eq!(
+        (got.primaries, got.transfer, got.matrix, got.range),
+        (9, 16, 9, 1)
+    );
+    assert_eq!(hdr_from_cicp(Some(got), false), HdrFormat::Hdr10);
+    assert!(cicp(&colr[..9]).is_none(), "cut short");
+}
