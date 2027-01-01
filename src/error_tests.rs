@@ -115,6 +115,7 @@ fn disc_level_no_key_covers_every_documented_code() {
         Error::AacsKeyFileUnreadable,
         Error::AacsNoHostCert { path: "p".into() },
         Error::AacsNoUsableHostCert,
+        Error::AacsCertVerify,
         Error::AacsHostCertRejected,
         Error::AacsVidUnavailable,
         Error::AacsBusKeyUnavailable,

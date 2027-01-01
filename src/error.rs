@@ -591,6 +591,8 @@ pub enum Error {
     AacsAgidAlloc,
     AacsCertRejected,
     AacsCertRead,
+    /// The drive's own AACS certificate failed the check of its signature or type. No host
+    /// certificate can log in to such a drive.
     AacsCertVerify,
     AacsKeyRead,
     AacsKeyRejected,
@@ -600,8 +602,8 @@ pub enum Error {
     AacsDataKey,
     DecryptFailed,
     CssAuthFailed,
-    /// Host certificate rejected by the drive's revocation list (HRL hit).
-    /// All available host certs failed mutual auth on this drive.
+    /// The drive refused the host certificate of every key source that had a valid one,
+    /// mostly because its revocation list names them.
     AacsHostCertRejected,
     /// Drive cannot be put into raw-read mode and standard AACS cert
     /// auth failed. No path to decryption remains.
@@ -692,20 +694,17 @@ pub enum Error {
     AacsNoHostCert {
         path: String,
     },
-    /// A key source offered host cert(s) for the drive's handshake, but every
-    /// one failed a LOCAL check (stored private key vs cert public key)
-    /// before any drive round-trip — a keydb data problem, not a drive
-    /// rejection. Distinct from [`Error::AacsNoHostCert`] (no cert offered at
-    /// all) and [`Error::AacsHostCertRejected`] (the drive rejected a cert
-    /// it actually saw).
+    /// The key sources offered host certificates, but every one failed a check made before
+    /// any is sent: length, type, AACS LA signature, or a private key that does not match. A
+    /// problem of the key data, not a drive rejection. Distinct from
+    /// [`Error::AacsNoHostCert`] (none offered) and [`Error::AacsHostCertRejected`] (the
+    /// drive refused one it saw).
     AacsNoUsableHostCert,
-    /// A bus-encrypted disc (AACS 2.0 / UHD, Content Certificate bus-encryption bit set) was
-    /// scanned on a live drive, the Volume ID was obtained, but no `read_data_key` (bus key)
-    /// was produced — so the on-disc bytes are still bus-encrypted and would decrypt to
-    /// garbage. The bus key is derivable ONLY from the AACS host-certificate cert-auth
-    /// handshake; a VID-only OEM unlock path is insufficient for such a disc. Surfaced instead
-    /// of silently producing a corrupt rip. NOT raised for AACS 1.0 BD or file-backed (ISO)
-    /// scans, where no bus-key handshake runs.
+    /// A bus-encrypted disc (its Content Certificate says so) was scanned on a live drive
+    /// without getting the bus key, so its sectors would decrypt to garbage. Either the Volume
+    /// ID came without the bus key, which only the host-certificate login gives, or that login
+    /// could not run: the drive gave no session (AGID), or the bus failed under it. Not raised
+    /// for a disc without bus encryption or for an image.
     AacsBusKeyUnavailable,
     /// A live AACS disc's `Unit_Key_RO.inf` is missing or unreadable (both copies).
     /// Recorded in `Disc::aacs_error` (the scan goes on); every key is refused.
@@ -1622,8 +1621,8 @@ pub fn is_halt(e: &std::io::Error) -> bool {
 /// Distinct from a per-title stub ([`is_skippable_title_stub`]). Covers `E_NO_DISC_KEY`,
 /// `E_KEYDB_LOAD`, `E_AACS_NO_KEYS`, `E_CSS_NO_DISC_KEY`, an unreadable key file
 /// (`E_AACS_KEY_FILE_UNREADABLE`), a failed drive handshake (`E_AACS_NO_HOST_CERT`,
-/// `E_AACS_NO_USABLE_HOST_CERT`, `E_AACS_HOST_CERT_REJECTED`, `E_AACS_VID_UNAVAILABLE`,
-/// `E_AACS_BUS_KEY_UNAVAILABLE`) and the key-source failures ([`KEY_SERVICE_FAILURES`]).
+/// `E_AACS_NO_USABLE_HOST_CERT`, `E_AACS_CERT_VERIFY`, `E_AACS_HOST_CERT_REJECTED`,
+/// `E_AACS_VID_UNAVAILABLE`, `E_AACS_BUS_KEY_UNAVAILABLE`) and [`KEY_SERVICE_FAILURES`].
 pub fn is_disc_level_no_key(e: &std::io::Error) -> bool {
     error_code(e).is_some_and(|code| {
         matches!(
@@ -1635,6 +1634,7 @@ pub fn is_disc_level_no_key(e: &std::io::Error) -> bool {
                 | E_AACS_KEY_FILE_UNREADABLE
                 | E_AACS_NO_HOST_CERT
                 | E_AACS_NO_USABLE_HOST_CERT
+                | E_AACS_CERT_VERIFY
                 | E_AACS_HOST_CERT_REJECTED
                 | E_AACS_VID_UNAVAILABLE
                 | E_AACS_BUS_KEY_UNAVAILABLE
