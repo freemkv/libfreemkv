@@ -34,6 +34,8 @@ const ORIGIN_TICKS: i64 = 135_000;
 const WINDOW_TICKS: i64 = 90_000;
 /// The start-up hold cap (design §2.3 "1 s of IR timeline or 64 MiB").
 const HOLD_CAP_TICKS: i64 = 90_000;
+/// 10 s: a time this far from every other is judged alone.
+const FAR_TICKS: i64 = 900_000;
 const HOLD_CAP_BYTES: usize = 64 * 1024 * 1024;
 /// Arrival-domain bias: ticks are held as `tick − first tick + BIAS`, positive for any
 /// source that starts within ~13 h of its first frame, so the deriver never clamps.
@@ -108,6 +110,8 @@ pub struct MpgSink<W: Write + Send> {
     window: Vec<(usize, RelAu)>,
     window_bytes: usize,
     span: Option<(i64, i64)>,
+    /// The highest time but one.
+    second_hi: Option<i64>,
     offset: Option<i64>,
     lpcm: Vec<LpcmState>,
     writer: Option<W>,
@@ -322,6 +326,7 @@ impl<W: Write + Send> MpgSink<W> {
             window: Vec::new(),
             window_bytes: 0,
             span: None,
+            second_hi: None,
             offset: None,
             writer: Some(writer),
             mux: None,
@@ -457,7 +462,7 @@ impl<W: Write + Send> MpgSink<W> {
         if !self.deriver.pending() {
             return Ok(());
         }
-        let newest = self.span.map_or(oldest, |(_, hi)| hi);
+        let newest = self.newest().unwrap_or(oldest);
         let record = size_of::<(i64, usize, Vec<u8>)>();
         let held: usize = (self.pending_video.iter())
             .map(|p| p.2.len().max(record))
@@ -474,11 +479,18 @@ impl<W: Write + Send> MpgSink<W> {
         Ok(())
     }
 
+    // The newest time held, without one frame far ahead of all others.
+    fn newest(&self) -> Option<i64> {
+        let (_, hi) = self.span?;
+        Some(self.second_hi.filter(|s| hi - s > FAR_TICKS).unwrap_or(hi))
+    }
+
     fn maybe_set_origin(&mut self, eof: bool) -> io::Result<()> {
         if self.offset.is_some() {
             return Ok(());
         }
-        let spanned = self.span.is_some_and(|(lo, hi)| hi - lo >= WINDOW_TICKS);
+        let spanned = (self.span.zip(self.newest()))
+            .is_some_and(|((lo, _), newest)| newest - lo >= WINDOW_TICKS);
         // Past the byte cap the origin is set from what is held, however short the span.
         let over_cap = self.window_bytes > HOLD_CAP_BYTES;
         if !eof && !over_cap && (!spanned || self.deriver.pending()) {
@@ -744,6 +756,10 @@ impl<W: Write + Send> MpgSink<W> {
             return Ok(());
         }
         let rel = self.rel(pts_ns);
+        if let Some((_, hi)) = self.span {
+            let below = hi.min(rel);
+            self.second_hi = Some(self.second_hi.map_or(below, |s| s.max(below)));
+        }
         self.span = Some(
             self.span
                 .map_or((rel, rel), |(lo, hi)| (lo.min(rel), hi.max(rel))),
