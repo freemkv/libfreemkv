@@ -558,6 +558,18 @@
 - A blank AACS key block no longer costs up to 124 MiB of extra reads and 64 MiB of memory.
 - Folders: an image opened as `.` is named after its folder, a file that cannot be opened is warned about once, and the entry limit holds over all folder levels.
 - Library: a codec's display name, such as `AC-3`, parses back to the codec.
+- HD DVD: when the first seconds of video carry no timestamp, they are placed right before the first picture that does, not at the start of the title.
+- PCM: when a 16-bit track turns to 24-bit, the lost precision is logged, and the end report shows how many packets were kept.
+- DTS-HD: a damaged extension shortly before a gap or the end is counted as damage.
+- DTS Express: one frame with a damaged size no longer swallows the good frames after it.
+- Dolby Digital: after a gap, or a start in the middle of a frame, the sound is no longer one frame late.
+- AAC and MP2: damage after a gap without timestamps is counted, and crafted timestamps can no longer inflate the count of lost frames.
+- AAC: packets stored before the first frame header are reported in the log.
+- TrueHD: damaged restart points behind a gap are counted as lost, and a crafted stream can no longer exhaust memory.
+- DVD and HD DVD subtitles: a subtitle cut short by damage is left out and counted as lost; before, it was written and could spoil the next one.
+- Blu-ray: a subtitle over the size limit is left out and counted as lost.
+- MPEG-2: a crafted or damaged sequence header can no longer bloat the track header or flood the log.
+- One oversized audio packet no longer keeps its memory until the end of the title.
 
 ## [1.8.15] — 2026-12-30
 
