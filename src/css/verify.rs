@@ -10,8 +10,10 @@
 //!   `data_alignment_indicator` a payload starting at or past 0x80 opens with one.
 //! - **Crib** ([`keyless::attack_crib`]): a match passes; a mismatch is no verdict.
 //!
-//! A wrong key passes one check with at most ~1e-4 (video start code); a pass needs
-//! [`MIN_PASSES`] passing checks and none failing, so false accept is below ~1e-16.
+//! A wrong key passes one check with at most ~1e-4 (video start code), and a pass needs
+//! [`MIN_PASSES`] checks and no failure: ~1e-16 for four packs. A sample of n packs with start
+//! codes alone gives up to about C(n, 4) times that (3e-7 for 500), and an aligned start code
+//! past 0x80 counts twice. A next-packet or audio check in the sample fails a wrong key.
 
 use super::keyless::ENCRYPTED_START;
 use super::{keyless, lfsr, scrambled_at, with_flags_at_0x14};

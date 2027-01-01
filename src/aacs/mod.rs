@@ -161,7 +161,7 @@ where
 
 // The module structure IS the public API — consumers import from the owning module
 // (e.g. `aacs::content::is_clean`). A small set of flat re-exports below is kept
-// for typed key primitives and content-decrypt entry points that downstream crates rely on.
+// for the unit length, the VUK derivation and the typed key primitives downstream crates name.
 pub use content::ALIGNED_UNIT_LEN;
 pub use derive::derive_vuk;
 pub use types::{DeviceKey, HostCert, MediaKey, ProcessingKey, UnitKey, Vid, Vuk};

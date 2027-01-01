@@ -86,13 +86,13 @@ pub fn crack_key(
     crack_key_outcome(reader, extents, batch_sectors, None).into_state()
 }
 
-/// Outcome of a CSS crack scan. Only `Unencrypted` lets a caller go on without a key; every
-/// other non-`Cracked` outcome MUST hard-error.
+/// Outcome of a CSS crack scan. Without a key never pass scrambled sectors on as plain: refuse
+/// the content, or judge each scrambled sector when it is read.
 ///
 /// - `Cracked` — a scrambled sector yielded a title key.
-/// - `Unencrypted`: none of the (at most 50,000) sectors read was scrambled: no proof, keep watching.
-/// - `ScrambledUncracked` — scrambled (or CSS-locked) sectors, no key recovered.
-/// - `Unreadable` — no sector could be read; carries the first read error.
+/// - `Unencrypted`: none of the (at most 50,000) sectors read was scrambled, stray bits aside:
+///   no proof, keep watching. `ScrambledUncracked`: scrambled or CSS-locked, no key recovered.
+/// - `Unreadable`: the source died, or more sectors failed than were read and none was scrambled.
 /// - `Halted` — cancelled by the halt token or a read returning `Halted`.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -219,8 +219,9 @@ pub(crate) fn resolve_dvd_title_key(
     Ok(())
 }
 
-// The SINGLE place every read path (disc, image, loose PS file) cracks a CSS title key: the
-// keys, or `None` for clear content. `halt` lets a Stop interrupt a long scan.
+// The title path's crack (disc, image, loose PS file): the keys, or `None` for clear content.
+// Whole-disc keying (`disc.rs`), the image scan and the forced-subtitle probe judge a
+// `CrackOutcome` themselves. `halt` lets a Stop interrupt a long scan.
 pub(crate) fn crack_title_key(
     reader: &mut dyn SectorSource,
     extents: &[Extent],

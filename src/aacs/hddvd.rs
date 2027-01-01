@@ -12,6 +12,7 @@ use super::crypto::{
     aes_ecb_decrypt_with_cipher, cbc_decrypt_blocks, new_cipher_for, new_decrypt_cipher,
 };
 use crate::consts::SECTOR_BYTES;
+use crate::css::PACK_START;
 
 /// One HD DVD pack: a 2048-byte sector.
 pub(crate) const PACK_LEN: usize = SECTOR_BYTES;
@@ -19,7 +20,6 @@ pub(crate) const PACK_LEN: usize = SECTOR_BYTES;
 pub(crate) const CLEAR_LEN: usize = 128;
 // `[HD]` Table 4-7: Title Key Data (Dtk) is bytes 84..=87 of the pack.
 const DTK_OFF: usize = 84;
-const PACK_START: [u8; 4] = [0x00, 0x00, 0x01, 0xBA];
 const SYSTEM_HEADER: u8 = 0xBB;
 const PRIVATE_STREAM_1: u8 = 0xBD;
 const PADDING: u8 = 0xBE;

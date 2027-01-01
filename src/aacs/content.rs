@@ -183,10 +183,10 @@ fn ts_packet_counts(unit: &[u8]) -> (usize, usize) {
 }
 
 /// Does `unit_key` open this encrypted BD-TS aligned `unit`? One bit, never plaintext.
-/// `true` only for a whole 6144-byte unit flagged encrypted whose plaintext would carry
-/// at least `KEY_PROOF_PACKETS` content packets, all synced: anything else proves nothing
-/// and is `false` (other formats, short or clear units, too little content). A wrong key
-/// passes about once in 10^5 units, so confirm a match on several units.
+/// `true` only for a whole 6144-byte unit flagged encrypted whose plaintext would carry at
+/// least `KEY_PROOF_PACKETS` content packets with their sync byte, whatever the others hold.
+/// Anything else proves nothing and is `false` (other formats, short or clear units, too
+/// little content). A wrong key passes about once in 10^5 units: confirm on several units.
 ///
 /// Behind the `keyproof` feature so the default public API still cannot decrypt AACS: a
 /// key oracle, not a decryptor (KU §2.2; see `keys::public_api_cannot_decrypt_aacs`).
@@ -316,7 +316,7 @@ pub fn ts_packet_total(unit: &[u8]) -> usize {
 fn is_clean_ps(unit: &[u8]) -> bool {
     !any_pack_scrambled(unit)
         && unit.as_chunks::<SECTOR_BYTES>().0.iter().all(|p| {
-            p[..4] == [0x00, 0x00, 0x01, 0xBA] && super::hddvd::payload_check(p) != Some(false)
+            p[..4] == crate::css::PACK_START && super::hddvd::payload_check(p) != Some(false)
         })
 }
 

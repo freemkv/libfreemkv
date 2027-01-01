@@ -145,9 +145,8 @@ fn recover_title_key_from_plain(
 /// `plain` is the expected plaintext at byte 0x80 (≥10 bytes); returns the key only
 /// if it descrambles the sector back to `plain`, guarding a rare spurious LFSR match.
 ///
-/// TEST-ONLY: production cracks via [`crack_title_key`], which derives its own
-/// crib. This helper is used by unit tests and `tests/crypto_tests.rs`; it stays
-/// `pub` (not `#[cfg(test)]`) so that separate integration-test crate can reach it.
+/// Production cracks via [`crack_title_key`], which derives its own crib; only this module's
+/// unit tests call this. It stays `pub` because it is part of the published API.
 #[doc(hidden)]
 pub fn recover_title_key(sector: &[u8], plain: &[u8]) -> Option<[u8; 5]> {
     if sector.len() < SECTOR_BYTES || plain.len() < 10 {

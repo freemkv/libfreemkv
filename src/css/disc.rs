@@ -529,9 +529,8 @@ pub(crate) fn vts_group_of(name: &str) -> Option<String> {
     }
 }
 
-/// True for a title VOB (`VTS_xx_1.VOB`..`_9.VOB`) used in the initial
-/// per-VTS key crack. Menu VOBs can also be scrambled, but are not initial
-/// title-key crack candidates.
+/// True for a title VOB (`VTS_xx_1.VOB`..`_9.VOB`): a title set's VOBs share one CSS key. A menu
+/// VOB (`VTS_xx_0.VOB`) and `VIDEO_TS.VOB` are keyed apart from them (see [`DiscKeys::new`]).
 pub(crate) fn is_title_vob(name: &str) -> bool {
     let up = name.to_ascii_uppercase();
     if !up.ends_with(".VOB") {

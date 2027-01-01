@@ -484,8 +484,9 @@ pub fn derive_media_key_variant(
 /// device-key walk and the on-MKB `VARIANTS[uv]` lookup; the MKB still
 /// supplies the Nonce, VKD table, and Verify-Media-Key value.
 ///
-/// Returns `(Km, Kvu)`. The terminal gate is identical to [`derive_media_key_variant`]: a wrong
-/// input returns [`MediaKeyVariantError::MediaKeyVerifyFailed`].
+/// Returns `(Km, Kvu)`. Any wrong input fails, but not always as `MediaKeyVerifyFailed`: the
+/// correction bits and the VKD index come from unverified values, so it can also be
+/// `SoftCorrectionRequired`, `OnlineChallengeRequired` or `VkdIndexOutOfRange`.
 pub fn media_key_variant_from_kp(
     kp: &[u8; 16],
     c_block: &[u8; 16],
