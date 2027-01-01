@@ -2418,16 +2418,22 @@ impl VideoMeta {
                 self.display_height.unwrap_or(ph),
             )
         };
-        let (bw, bh) = res.pixels()?;
-        if dw == 0 || dh == 0 || u128::from(dw) * u128::from(bh) == u128::from(bw) * u128::from(dh)
-        {
+        // Nothing here crops, so the shape is scaled back to the whole coded picture.
+        let w = u128::from(dw) * u128::from(self.pixel_width) * u128::from(ph);
+        let h = u128::from(dh) * u128::from(self.pixel_height) * u128::from(pw);
+        if w == 0 || h == 0 {
             return None;
         }
-        let (mut a, mut b) = (dw, dh);
+        let (mut a, mut b) = (w, h);
         while b != 0 {
             (a, b) = (b, a % b);
         }
-        Some((u32::try_from(dw / a).ok()?, u32::try_from(dh / a).ok()?))
+        let (w, h) = (u32::try_from(w / a).ok()?, u32::try_from(h / a).ok()?);
+        let (bw, bh) = res.pixels()?;
+        if u64::from(w) * u64::from(bh) == u64::from(bw) * u64::from(h) {
+            return None;
+        }
+        Some((w, h))
     }
 
     // Declared CICP; absent members take their Matroska defaults (2 = unspecified, range 0).
