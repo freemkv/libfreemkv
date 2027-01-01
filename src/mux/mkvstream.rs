@@ -22,18 +22,24 @@ struct MkvHeader {
     /// Furthest end a sized Segment or Cluster declares, in bytes from the start; `None` when
     /// unknown.
     declared_end: Option<u64>,
+    /// End of the sized Segment, and of the sized Cluster being read, in bytes from the start.
+    segment_end: Option<u64>,
+    cluster_end: Option<u64>,
 }
 
 // A reader that counts the bytes it has passed.
 struct Counted<R> {
     inner: R,
     pos: u64,
+    /// A read found the end of the input.
+    ended: bool,
 }
 
 impl<R: Read> Read for Counted<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
         self.pos = self.pos.saturating_add(n as u64);
+        self.ended |= n == 0 && !buf.is_empty();
         Ok(n)
     }
 }
@@ -92,7 +98,7 @@ impl MkvTrackKind {
 /// no cluster, Chapters, Attachments or Tags is touched, so this is cheap
 /// enough to run over a whole library.
 pub fn probe_mkv(mut r: impl Read) -> io::Result<MkvProbe> {
-    Ok(parse_mkv_header(&mut r, false)?.probe)
+    Ok(parse_mkv_header(&mut r, false).map_err(cut_short)?.probe)
 }
 
 /// [`probe_mkv`] plus `last_cue_secs`: follows the SeekHead to the Cues element
@@ -102,14 +108,9 @@ pub fn probe_mkv(mut r: impl Read) -> io::Result<MkvProbe> {
 pub fn probe_mkv_with_cues(r: impl Read + io::Seek) -> io::Result<MkvProbe> {
     let mut r = io::BufReader::new(r);
     r.seek(io::SeekFrom::Start(0))?;
-    // Cut short: a fault of the file, not of the storage.
-    let cut = |e: io::Error| match e.kind() {
-        io::ErrorKind::UnexpectedEof => crate::error::Error::MkvSourceInvalid.into(),
-        _ => e,
-    };
-    let mut probe = parse_mkv_header(&mut r, false).map_err(cut)?.probe;
+    let mut probe = parse_mkv_header(&mut r, false).map_err(cut_short)?.probe;
     r.seek(io::SeekFrom::Start(0))?;
-    let last_cue_ticks = last_cue_ticks(&mut r).map_err(cut)?;
+    let last_cue_ticks = last_cue_ticks(&mut r).map_err(cut_short)?;
     probe.last_cue_secs =
         last_cue_ticks.map(|t| t as f64 * probe.timestamp_scale as f64 / 1_000_000_000.0);
     Ok(probe)
@@ -260,6 +261,14 @@ fn for_each_child<R: Read>(
     Ok(())
 }
 
+// A file that ends inside an element: a fault of the file, not of the storage.
+fn cut_short(e: io::Error) -> io::Error {
+    match e.kind() {
+        io::ErrorKind::UnexpectedEof => crate::error::Error::MkvSourceInvalid.into(),
+        _ => e,
+    }
+}
+
 // Skip `n` bytes on a forward-only reader (no Seek required). A short skip is a TRUNCATED
 // element, reported as `MkvSourceInvalid` (not a silent `Ok`).
 fn skip_bytes(r: &mut impl Read, n: u64) -> io::Result<()> {
@@ -319,6 +328,13 @@ struct ReadState {
     /// Furthest end a sized Segment or Cluster declares, in bytes from the start; `None` when
     /// unknown.
     declared_end: Option<u64>,
+    /// End of the sized Segment, and of the sized Cluster being read, in bytes from the start.
+    segment_end: Option<u64>,
+    cluster_end: Option<u64>,
+    /// The sized element being read.
+    element: Option<Element>,
+    /// A frame was parsed: a source cut before its first one is invalid, not short.
+    delivered: bool,
     /// Current cluster timestamp in TimestampScale *ticks* (not ms). Combined
     /// with each block's relative tick offset and scaled to nanoseconds via
     /// `ts_scale_ns`.
@@ -349,6 +365,16 @@ struct ReadState {
     /// decode-order (see `vfw_pts`); `None` when the file has none, or was written by a
     /// freemkv that stamped VC-1 blocks with PTS.
     vfw_pts: Option<super::vfw_pts::VfwPts>,
+}
+
+// The sized element being read: where its header and its body begin, and where it ends.
+#[derive(Clone, Copy)]
+struct Element {
+    start: u64,
+    body: u64,
+    end: u64,
+    /// Its ID is one a Segment or Cluster holds. Any other may be payload read as a header.
+    known: bool,
 }
 
 // Read-back losses already logged: each kind is warned about once.
@@ -429,6 +455,31 @@ impl ReadState {
         let Some(missing) = end.and_then(|e| e.checked_sub(pos)).filter(|&n| n > 0) else {
             return;
         };
+        self.count_missing(missing);
+    }
+
+    // The input ended inside an element. False when its size or its ID is corrupt: the file
+    // need not be cut.
+    fn count_cut_element(&mut self) -> bool {
+        let Some(el) = self.element.take() else {
+            return false;
+        };
+        let overruns = |end: Option<u64>| end.is_some_and(|end| el.end > end);
+        let in_cluster = self.cluster_end.is_some_and(|end| el.start < end);
+        let bounded = self.segment_end.is_some() || in_cluster;
+        if overruns(self.segment_end)
+            || (in_cluster && overruns(self.cluster_end))
+            || !(bounded || el.known)
+        {
+            return false;
+        }
+        let end = self.declared_end.take().map_or(el.end, |d| d.max(el.end));
+        self.count_missing(end.saturating_sub(el.body));
+        true
+    }
+
+    // Count the part of the title a cut source does not hold.
+    fn count_missing(&mut self, missing: u64) {
         tracing::warn!(
             target: "mux",
             code = crate::error::E_MKV_SOURCE_INVALID,
@@ -1215,7 +1266,9 @@ impl MkvStream {
             probe,
             pos,
             declared_end,
-        } = parse_mkv_header(&mut reader, true)?;
+            segment_end,
+            cluster_end,
+        } = parse_mkv_header(&mut reader, true).map_err(cut_short)?;
         let vfw_pts = vfw_pts_for(&disc_title, &codec_privates, &tracks, &probe);
         let mut stream = Self {
             disc_title,
@@ -1226,8 +1279,13 @@ impl MkvStream {
                 reader: Counted {
                     inner: Box::new(reader) as Box<dyn Read + Send>,
                     pos,
+                    ended: false,
                 },
                 declared_end,
+                segment_end,
+                cluster_end,
+                element: None,
+                delivered: false,
                 cluster_ts_ticks: 0,
                 ts_scale_ns,
                 codec_privates,
@@ -1473,8 +1531,28 @@ fn apply_declared(track: &mut MkvTrack, s: &Stream, d: &DeclaredTrack) {
 }
 
 impl MkvStream {
-    // One parsed frame (PCM samples already converted where the layout is known).
+    // One parsed frame. A source cut short inside an element ends here, counted.
     fn read_parsed(&mut self) -> io::Result<Option<crate::pes::PesFrame>> {
+        let read = self.read_next();
+        if let Mode::Read(rs) = &mut self.mode {
+            match &read {
+                Ok(Some(_)) => rs.delivered = true,
+                Err(e)
+                    if is_truncation(e)
+                        && rs.reader.ended
+                        && rs.delivered
+                        && rs.count_cut_element() =>
+                {
+                    return Ok(None);
+                }
+                _ => {}
+            }
+        }
+        read.map_err(cut_short)
+    }
+
+    // The next frame of the input (PCM samples already converted where the layout is known).
+    fn read_next(&mut self) -> io::Result<Option<crate::pes::PesFrame>> {
         let rs = match self.mode {
             Mode::Read(ref mut rs) => rs,
             Mode::Write(_) => return Err(crate::error::Error::StreamWriteOnly.into()),
@@ -1500,12 +1578,30 @@ impl MkvStream {
                 Err(e) => return Err(e),
             };
 
+            let body = rs.reader.pos;
+            rs.element = (id != ebml::CLUSTER && size != u64::MAX).then(|| Element {
+                start: header_start,
+                body,
+                end: body.saturating_add(size),
+                known: matches!(
+                    id,
+                    ebml::SIMPLE_BLOCK
+                        | ebml::BLOCK_GROUP
+                        | ebml::CLUSTER_TIMESTAMP
+                        | ebml::VOID
+                        | ebml::CUES
+                        | ebml::TAGS
+                        | ebml::CHAPTERS
+                        | ebml::SEEK_HEAD
+                        | ebml::INFO
+                        | ebml::TRACKS
+                ),
+            });
+
             match id {
                 ebml::CLUSTER => {
-                    if size != u64::MAX {
-                        let end = rs.reader.pos.saturating_add(size);
-                        rs.declared_end = rs.declared_end.max(Some(end));
-                    }
+                    rs.cluster_end = (size != u64::MAX).then(|| rs.reader.pos.saturating_add(size));
+                    rs.declared_end = rs.declared_end.max(rs.cluster_end);
                     continue;
                 }
                 ebml::CLUSTER_TIMESTAMP => {
@@ -1959,7 +2055,11 @@ fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Result<MkvHea
     let mut codec_private_bytes = 0usize;
     let mut tracks = TrackTable::default();
     let mut declared: Vec<DeclaredTrack> = Vec::new();
-    let r = &mut Counted { inner: r, pos: 0 };
+    let r = &mut Counted {
+        inner: r,
+        pos: 0,
+        ended: false,
+    };
 
     let (id, size, _) = ebml::read_element_header(r)?;
     if id != ebml::EBML {
@@ -1974,7 +2074,9 @@ fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Result<MkvHea
     if id != ebml::SEGMENT {
         return Err(crate::error::Error::MkvSourceInvalid.into());
     }
-    let mut declared_end = (seg_size != u64::MAX).then(|| r.pos.saturating_add(seg_size));
+    let segment_end = (seg_size != u64::MAX).then(|| r.pos.saturating_add(seg_size));
+    let mut declared_end = segment_end;
+    let mut cluster_end = None;
 
     let mut chapters: Vec<Chapter> = Vec::new();
     let (mut got_info, mut got_tracks) = (false, false);
@@ -2113,6 +2215,7 @@ fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Result<MkvHea
             }
             ebml::CLUSTER => {
                 declared_end = declared_end.max(body_end);
+                cluster_end = body_end;
                 break;
             }
             _ if size != u64::MAX => match skip_bytes(r, size) {
@@ -2179,6 +2282,8 @@ fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Result<MkvHea
         probe,
         pos: r.pos,
         declared_end,
+        segment_end,
+        cluster_end,
     })
 }
 
