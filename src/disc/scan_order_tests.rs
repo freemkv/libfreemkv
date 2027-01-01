@@ -1683,6 +1683,41 @@ fn identify_and_a_failed_rescan_leave_the_bus_stage_wired() {
     ));
 }
 
+// Answers one TEST UNIT READY with a changed disc while set.
+struct ChangeOnTur(AkeMemTransport, Arc<AtomicBool>);
+
+impl crate::scsi::ScsiTransport for ChangeOnTur {
+    fn execute(
+        &mut self,
+        cdb: &[u8],
+        dir: DataDirection,
+        data: &mut [u8],
+        timeout_ms: u32,
+    ) -> Result<ScsiResult> {
+        if cdb[0] == crate::scsi::SCSI_TEST_UNIT_READY && self.1.swap(false, Ordering::SeqCst) {
+            return Err(check(6, 0x28, 0, cdb[0]));
+        }
+        crate::scsi::ScsiTransport::execute(&mut self.0, cdb, dir, data, timeout_ms)
+    }
+}
+
+// An identify tells its caller which disc is in, so a change taken before it is reported.
+#[test]
+fn a_disc_change_told_before_an_identify_fails_no_read_after_it() {
+    let changed = Arc::new(AtomicBool::new(false));
+    let t = ChangeOnTur(ake(bd_disc(None), 0x0040), changed.clone());
+    let mut d = Drive::from_transport_for_test(Box::new(t));
+    let mut buf = [0u8; 2048];
+    d.read(256, 1, &mut buf, false)
+        .expect("a sector of the disc");
+    changed.store(true, Ordering::SeqCst);
+    d.drive_status();
+    assert!(!changed.load(Ordering::SeqCst), "reported");
+    Disc::identify(&mut d).expect("identify");
+    let r = d.read(256, 1, &mut buf, false);
+    assert!(r.is_ok(), "{r:?}");
+}
+
 #[test]
 fn identify_does_not_use_the_last_disc_s_bus_key() {
     let mut fresh = Rig::new(bd_disc(None), |_| {});
