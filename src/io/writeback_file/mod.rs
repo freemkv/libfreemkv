@@ -79,6 +79,8 @@ pub struct WritebackFile {
     halt: Option<Halt>,
     /// A size hint reserved extents past EOF on a local FS; released at `sync_all` or drop.
     hinted: bool,
+    // A final flush failed: the drive may be stalled, so the reservation stays.
+    sync_failed: bool,
 }
 
 impl WritebackFile {
@@ -120,6 +122,7 @@ impl WritebackFile {
             timing,
             halt: None,
             hinted: false,
+            sync_failed: false,
         })
     }
 
@@ -244,7 +247,10 @@ impl WritebackFile {
     // failure only warns.
     fn release_reservation(&mut self) {
         let quiet = self.flusher.as_ref().is_none_or(Flusher::idle);
-        let clean = quiet && self.pipeline.trims_cheaply() && self.check_writeback().is_ok();
+        let clean = quiet
+            && !self.sync_failed
+            && self.pipeline.trims_cheaply()
+            && self.check_writeback().is_ok();
         if !std::mem::take(&mut self.hinted) || !clean {
             return;
         }
@@ -290,6 +296,7 @@ impl WritebackFile {
         let synced = self
             .drain(halt.as_ref())
             .and_then(|()| self.sync_durable(halt.as_ref()));
+        self.sync_failed |= synced.is_err();
         if synced.is_ok() {
             self.pipeline.settle_late(halt.as_ref());
         }
