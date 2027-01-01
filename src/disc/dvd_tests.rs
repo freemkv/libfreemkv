@@ -3651,3 +3651,12 @@ fn scan_dvd_titles_sums_the_kept_cells_when_the_pgc_time_is_short() {
     let t = scan_vts(with_pgc_secs(vts, 0x10), 2);
     assert!((t.duration_secs - 20.0).abs() < 0.01, "{}", t.duration_secs);
 }
+
+#[test]
+fn a_dvd_title_size_saturates() {
+    let e = Extent {
+        start_lba: 0,
+        sector_count: u32::MAX,
+    };
+    assert_eq!(super::extents_bytes(&vec![e; (1 << 21) + 2]), u64::MAX);
+}

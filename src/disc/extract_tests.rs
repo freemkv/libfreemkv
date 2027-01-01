@@ -3592,3 +3592,75 @@ fn a_folder_nested_too_deep_makes_the_copy_incomplete() {
         .expect("extract");
     assert!(!res.complete);
 }
+
+#[test]
+fn a_stop_while_planning_creates_nothing() {
+    // Stops on the second read of the first File Entry: the tree walk's is the first.
+    struct StopsAt {
+        disc: MemDisc,
+        halt: crate::halt::Halt,
+        first: u32,
+        second: u32,
+    }
+    impl SectorSource for StopsAt {
+        fn read_sectors(&mut self, lba: u32, n: u16, buf: &mut [u8], r: bool) -> Result<usize> {
+            if lba == PART_START + 24 {
+                self.first += 1;
+                if self.first == 2 {
+                    self.halt.cancel();
+                }
+            }
+            if lba == PART_START + 25 {
+                self.second += 1;
+            }
+            self.disc.read_sectors(lba, n, buf, r)
+        }
+    }
+    let halt = crate::halt::Halt::new();
+    let mut src = StopsAt {
+        disc: two_clip_disc(),
+        halt: halt.clone(),
+        first: 0,
+        second: 0,
+    };
+    let out = TmpDir::new("stop_planning");
+    let ctx = crate::ctx::Ctx::new(halt);
+    let res = clear_disc()
+        .extract_tree(&mut src, out.path(), &ExtractOptions::default(), &ctx)
+        .expect("extract");
+    assert!(res.halted);
+    assert!(res.files.is_empty());
+    assert_eq!(src.second, 1);
+    assert!(!out.path().join("BDMV").exists());
+}
+
+#[test]
+fn a_missing_tail_is_reported() {
+    let extent = crate::udf::AbsExtent {
+        lba: 100,
+        len: 2048,
+        recorded: true,
+    };
+    let pf = planned(4096, None, vec![extent]);
+    let out = TmpDir::new("tail_report");
+    std::fs::create_dir_all(out.path()).unwrap();
+    let mut disc = MemDisc::new();
+    disc.put(100, [7; 2048]);
+    let mut dec = crate::whole_disc::UnitAligned::new(
+        DecryptingSectorSource::new(disc, DecryptKeys::None),
+        Vec::new(),
+    );
+    let last = std::sync::Arc::new(std::sync::Mutex::new((0, 0, 0)));
+    let tap = last.clone();
+    let ctx = crate::ctx::Ctx::new(crate::halt::Halt::new()).with_events(std::sync::Arc::new(
+        move |e: &crate::event::Event<'_>| {
+            if let crate::event::Event::Pass(p) = e {
+                *tap.lock().unwrap() = (p.work_done, p.work_total, p.bytes_unreadable_total);
+            }
+        },
+    ));
+    let (mut done, mut bad) = (0u64, 0u64);
+    let sink = TreeSink::create(out.path(), true).unwrap();
+    extract_one_file(&mut dec, &sink, &pf, 4096, &mut done, &mut bad, &ctx).unwrap();
+    assert_eq!(*last.lock().unwrap(), (4096, 4096, 2048));
+}

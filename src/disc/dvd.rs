@@ -31,6 +31,11 @@ const MAX_SCAN_UNITS: usize = 1 << 22;
 // A cell's walked units, shared by the titles that name it; `None` for a chain that did not read.
 type UnitChain = Option<std::rc::Rc<[Extent]>>;
 
+// Bytes in `extents`.
+fn extents_bytes(extents: &[Extent]) -> u64 {
+    extents.iter().map(|e| e.sector_count as u64 * 2048).sum()
+}
+
 // An interleaved cell's own units, each unit's nav pack naming the next, clipped to the cell.
 // `room`: units the scan may still read. `Ok(None)` when it is spent or a pack does not read
 // whole or parse: the caller takes the cell's range. `Err` for a Stop or a dead bus.
@@ -327,7 +332,7 @@ impl Disc {
                     }
                 }
 
-                let size_bytes: u64 = extents.iter().map(|e| e.sector_count as u64 * 2048).sum();
+                let size_bytes = extents_bytes(&extents);
 
                 // Build pre-formatted VobSub `.idx` codec_data. The `size:` line carries the
                 // coded video frame (720x480 NTSC / 720x576 PAL) so players place/scale the

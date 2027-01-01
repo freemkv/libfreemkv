@@ -6773,3 +6773,37 @@ fn the_file_read_ahead_takes_a_short_read_for_a_failed_one() {
         "{got:?}"
     );
 }
+
+#[test]
+fn byte_offset_in_title_saturates_the_running_offset() {
+    let title = title_with_extents(0, &vec![(0, u32::MAX); (1 << 21) + 2]);
+    assert_eq!(byte_offset_in_title(u32::MAX, &title), None);
+}
+
+#[test]
+fn a_multichannel_track_of_unknown_layout_outranks_stereo() {
+    use std::cmp::Ordering;
+    const CAP: u64 = 50_000_000_000;
+    let order = |a: Codec, b: Codec| {
+        Disc::canonical_title_order(
+            &title_with_audio(&[(a, AudioChannels::Unknown)]),
+            &title_with_audio(&[(b, AudioChannels::Stereo)]),
+            CAP,
+        )
+    };
+    assert_eq!(order(Codec::DtsHdMa, Codec::DtsHdMa), Ordering::Less);
+    assert_eq!(order(Codec::Ac3Plus, Codec::Ac3), Ordering::Less);
+    assert_eq!(order(Codec::TrueHd, Codec::TrueHd), Ordering::Less);
+    assert_eq!(order(Codec::Ac3, Codec::Ac3), Ordering::Greater);
+}
+
+#[test]
+fn stream_content_ranges_reads_the_metadata_in_batches() {
+    use crate::udf::fixture::{FaultyDisc, timed_out};
+    let names: Vec<String> = (0..60).map(|i| format!("{i:05}.m2ts")).collect();
+    let files: Vec<(&str, u32)> = names.iter().map(String::as_str).zip(40..).collect();
+    let (mem, _) = stream_disc(&files);
+    let mut src = FaultyDisc::new(mem, &[], timed_out, 0);
+    Disc::stream_content_ranges(&mut src).expect("ranges");
+    assert!(src.reads.len() < 60, "{} reads", src.reads.len());
+}
