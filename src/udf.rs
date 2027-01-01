@@ -2232,11 +2232,7 @@ fn read_file_size(reader: &mut dyn SectorSource, meta: &MetaMap, meta_lba: u32) 
 
     let tag = u16::from_le_bytes([icb[0], icb[1]]);
     match tag {
-        // Both File Entry (261) and Extended File Entry (266) have
-        // info_length as a u64 at offset 56
-        261 | 266 => Ok(u64::from_le_bytes([
-            icb[56], icb[57], icb[58], icb[59], icb[60], icb[61], icb[62], icb[63],
-        ])),
+        261 | 266 => Ok(info_length(&icb)),
         // The entry stays listed; its real size is unknown, and every read of it fails.
         _ => {
             tracing::warn!(target: "freemkv::udf", tag, sector = abs, "File Entry unreadable (bad tag); size unknown, listed as 0");
@@ -2358,7 +2354,8 @@ pub(crate) struct BufferedSectorReader<'a, S: SectorSource + ?Sized = dyn Sector
 // 2048 bytes/sector → 128 Ki sectors ≈ 256 MiB of permanent prefetch cache.
 const MAX_PREFETCH_SECTORS: u64 = 128 * 1024;
 
-// What `prefetch_ranges` has cached (counted against MAX_PREFETCH_SECTORS) and read so far.
+// What one prefetch (`prefetch` or `prefetch_ranges`) has cached, counted against
+// MAX_PREFETCH_SECTORS, and read so far.
 struct PrefetchLoad {
     cached: u64,
     done: u64,
@@ -2808,8 +2805,8 @@ impl<S: SectorSource + ?Sized> SectorSource for BufferedSectorReader<'_, S> {
     }
 }
 
-/// Read a single 2048-byte sector from the drive.
-/// Uses standard READ(10) — no unlock required.
+/// Read one 2048-byte sector from `reader` (a drive, an image or a folder); a short read is a
+/// `DiscRead`.
 fn read_sector(reader: &mut dyn SectorSource, lba: u32, buf: &mut [u8]) -> Result<()> {
     if reader.read_sectors(lba, 1, buf, true)? < SECTOR_BYTES {
         return Err(Error::DiscRead {
