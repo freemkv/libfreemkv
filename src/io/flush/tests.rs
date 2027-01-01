@@ -1264,3 +1264,16 @@ fn a_volume_without_a_full_flush_gets_a_plain_one() {
     assert!(full_or_plain(Ok(()), plain).is_ok());
     assert!(!asked.get());
 }
+
+#[test]
+fn the_topmost_of_two_stacked_mounts_is_read() {
+    let stacked = "\
+device nas:/old mounted on /mnt/nas with fstype nfs4 statvers=1.1
+\tbytes:\t0 0 0 0 0 100 0 0
+\t       WRITE: 1 1 0 0 0 0 0 0
+device nas:/new mounted on /mnt/nas with fstype nfs4 statvers=1.1
+\tbytes:\t0 0 0 0 0 500 0 0
+\t       WRITE: 5 5 0 0 0 0 0 0
+";
+    assert_eq!(parse_mountstats(stacked, "/mnt/nas/movie.mkv"), Some(505));
+}

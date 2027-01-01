@@ -1963,6 +1963,10 @@ impl crate::io::FlushOps for SlowChunkOps {
     }
 }
 
+fn default_stall() -> std::time::Duration {
+    crate::io::FlushTiming::default().stall
+}
+
 // The file of `track` again, on slow storage flushing `chunk` bytes at a time, with the counters
 // `open` gave it. Returns its path.
 fn put_on_slow_storage(
@@ -1971,12 +1975,14 @@ fn put_on_slow_storage(
     track: usize,
     chunk: u64,
     flush_secs: u64,
+    stall: std::time::Duration,
 ) -> PathBuf {
     let t = sink.tracks[track].as_mut().unwrap();
     let path = t.path.clone();
     let progress = t.w.get_ref().flush_progress().clone();
     let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
     let timing = crate::io::FlushTiming {
+        stall,
         chunk_min: chunk,
         chunk_max: chunk,
         ..Default::default()
@@ -2003,7 +2009,7 @@ fn a_committed_demux_close_writes_the_tails_after_a_stop() {
     let opts = DemuxOptions::default();
     let mut sink = DemuxSink::open(dir.path(), &title, &opts, Some(&shared)).unwrap();
 
-    let path = put_on_slow_storage(&mut sink, &halt, 0, 1024, 2);
+    let path = put_on_slow_storage(&mut sink, &halt, 0, 1024, 2, default_stall());
     let t = sink.tracks[0].as_mut().unwrap();
     // Leaves the flusher behind, so the buffered tail has to wait for room.
     t.w.write_all(&[7; 4096]).unwrap();
@@ -2048,12 +2054,12 @@ fn a_stop_on_one_slow_track_still_settles_the_others() {
     let opts = DemuxOptions::default();
     let mut sink = DemuxSink::open(dir.path(), &title, &opts, Some(&shared)).unwrap();
 
-    put_on_slow_storage(&mut sink, &halt, 0, 1024, 30);
+    put_on_slow_storage(&mut sink, &halt, 0, 1024, 30, default_stall());
     // Leaves the flusher behind, so the buffered tail has to wait for room.
     let t = sink.tracks[0].as_mut().unwrap();
     t.w.write_all(&[7; 4096]).unwrap();
     // Room to spare, but draining it takes the slow drive's 30 seconds.
-    put_on_slow_storage(&mut sink, &halt, 1, 1 << 20, 30);
+    put_on_slow_storage(&mut sink, &halt, 1, 1 << 20, 30, default_stall());
     sink.write(&PesFrame {
         pts: 600_000_000_000,
         ..plain_frame(vec![7; 100])
@@ -2293,4 +2299,189 @@ fn a_storage_given_up_on_is_left_alone() {
     let xml = |p: PathBuf| p.extension().is_some_and(|x| x == "xml");
     let mut files = std::fs::read_dir(dir.path()).unwrap();
     assert!(!files.any(|f| xml(f.unwrap().path())));
+}
+
+// A sink of `streams` on an output that shares `flush` and `halt` with a mux.
+fn shared_sink(
+    dir: &Path,
+    title: &DiscTitle,
+    flush: &crate::io::FlushProgress,
+    halt: &crate::halt::Halt,
+) -> DemuxSink {
+    let shared = crate::mux::resolve::OutputFlush {
+        progress: flush,
+        halt,
+    };
+    DemuxSink::open(dir, title, &DemuxOptions::default(), Some(&shared)).unwrap()
+}
+
+// A drive that stopped answering is not written to by the sink's drop either.
+#[test]
+fn a_given_up_storage_gets_nothing_from_the_drop() {
+    let title = title_with(
+        vec![
+            video_stream(Codec::Mpeg2),
+            subtitle_stream(Codec::Pgs, "eng"),
+        ],
+        vec![None, None],
+    );
+    let flush = crate::io::FlushProgress::new(crate::halt::Liveness::new());
+    let halt = crate::halt::Halt::new();
+    let dir = tempfile::tempdir().unwrap();
+    let mut sink = shared_sink(dir.path(), &title, &flush, &halt);
+    let stall = std::time::Duration::from_millis(200);
+    put_on_slow_storage(&mut sink, &halt, 0, 1024, 30, stall);
+    sink.write(&plain_frame(vec![7; 100])).unwrap();
+    sink.write(&PesFrame {
+        track: 1,
+        ..sup_frame(1_000_000_000, None, true)
+    })
+    .unwrap();
+
+    let e = sink.finish().expect_err("stalled");
+    assert_eq!(
+        crate::error::error_code(&e),
+        Some(crate::error::E_SYNC_TIMEOUT),
+        "{e}"
+    );
+    drop(sink);
+    assert!(bytes_of(dir.path(), "sup").is_empty());
+}
+
+// The give-up is the storage's, whatever error the failed track returns first.
+#[test]
+fn a_give_up_behind_a_failed_sidecar_stops_the_rest() {
+    let title = title_with(
+        vec![
+            video_stream(Codec::Mpeg2),
+            subtitle_stream(Codec::DvdSub, "eng"),
+            subtitle_stream(Codec::Pgs, "eng"),
+        ],
+        vec![None, None, None],
+    );
+    let flush = crate::io::FlushProgress::new(crate::halt::Liveness::new());
+    let halt = crate::halt::Halt::new();
+    let dir = tempfile::tempdir().unwrap();
+    let mut sink = shared_sink(dir.path(), &title, &flush, &halt);
+    let opts = DemuxOptions::default();
+    let stem = DemuxSink::stem_for(&opts, 1, 0x1200, "eng", Codec::DvdSub);
+    std::fs::create_dir(dir.path().join(format!("{stem}.idx"))).unwrap();
+    let stall = std::time::Duration::from_millis(200);
+    put_on_slow_storage(&mut sink, &halt, 1, 1024, 30, stall);
+    sink.write(&PesFrame {
+        track: 1,
+        ..plain_frame(vec![7; 100])
+    })
+    .unwrap();
+    sink.write(&PesFrame {
+        track: 2,
+        ..sup_frame(1_000_000_000, None, true)
+    })
+    .unwrap();
+
+    assert!(sink.finish().is_err());
+    assert!(bytes_of(dir.path(), "sup").is_empty(), "after finish");
+    drop(sink);
+    assert!(bytes_of(dir.path(), "sup").is_empty(), "after the drop");
+}
+
+#[test]
+fn a_stop_before_finish_waits_for_no_flush() {
+    let title = title_with(
+        vec![
+            video_stream(Codec::Mpeg2),
+            subtitle_stream(Codec::Pgs, "eng"),
+        ],
+        vec![None, None],
+    );
+    let flush = crate::io::FlushProgress::new(crate::halt::Liveness::new());
+    let halt = crate::halt::Halt::new();
+    let dir = tempfile::tempdir().unwrap();
+    let mut sink = shared_sink(dir.path(), &title, &flush, &halt);
+    // Room to spare on both, but a flush takes 30 seconds.
+    put_on_slow_storage(&mut sink, &halt, 0, 1 << 20, 30, default_stall());
+    put_on_slow_storage(&mut sink, &halt, 1, 1 << 20, 30, default_stall());
+    sink.write(&PesFrame {
+        pts: 600_000_000_000,
+        ..plain_frame(vec![7; 100])
+    })
+    .unwrap();
+    sink.write(&PesFrame {
+        track: 1,
+        ..sup_frame(610_000_000_000, None, true)
+    })
+    .unwrap();
+
+    halt.cancel();
+    let started = std::time::Instant::now();
+    let e = sink.finish().expect_err("stopped");
+    let took = started.elapsed();
+    assert_eq!(
+        crate::error::error_code(&e),
+        Some(crate::error::E_HALTED),
+        "{e}"
+    );
+    assert!(took < std::time::Duration::from_secs(15), "{took:?}");
+    assert_eq!(
+        sup_compositions(&bytes_of(dir.path(), "sup")),
+        [(900_000, 1), (1_350_000, 0)]
+    );
+}
+
+// One PGS track on slow storage with 4 KiB of clear sets written: the next write waits.
+fn pgs_track_behind(dir: &Path, halt: &crate::halt::Halt) -> DemuxSink {
+    let title = title_with(vec![subtitle_stream(Codec::Pgs, "eng")], vec![None]);
+    let flush = crate::io::FlushProgress::new(crate::halt::Liveness::new());
+    let mut sink = shared_sink(dir, &title, &flush, halt);
+    put_on_slow_storage(&mut sink, halt, 0, 1024, 30, default_stall());
+    let (lo, hi) = sup_stamp(600_000_000_000);
+    let clear = PgsSupWriter::synthetic_clear_display_set(1920, 1080);
+    let mut sets: Vec<u8> = Vec::new();
+    while sets.len() < 4096 {
+        PgsSupWriter::emit_segments(&clear, lo, hi, &mut sets).unwrap();
+    }
+    sink.tracks[0].as_mut().unwrap().w.write_all(&sets).unwrap();
+    sink
+}
+
+// `finish` after a Stop: `Halted`, with the last set and its clear, times counted from zero.
+fn assert_the_tail_is_kept(mut sink: DemuxSink, dir: &Path) {
+    let e = sink.finish().expect_err("stopped");
+    assert_eq!(
+        crate::error::error_code(&e),
+        Some(crate::error::E_HALTED),
+        "{e}"
+    );
+    let bytes = bytes_of(dir, "sup");
+    let sets = sup_compositions(&bytes);
+    assert_eq!(
+        sets[sets.len().saturating_sub(2)..],
+        [(54_900_000, 1), (55_350_000, 0)]
+    );
+    assert_eq!(bytes[2..6], bytes[6..10], "PTS and DTS agree");
+}
+
+#[test]
+fn a_stop_keeps_the_tail_of_a_track_that_is_behind() {
+    let halt = crate::halt::Halt::new();
+    let dir = tempfile::tempdir().unwrap();
+    let mut sink = pgs_track_behind(dir.path(), &halt);
+    sink.write(&sup_frame(610_000_000_000, None, true)).unwrap();
+    halt.cancel();
+    assert_the_tail_is_kept(sink, dir.path());
+}
+
+// A Stop that finds a write waiting for room ends the wait, not the write.
+#[test]
+fn a_stop_during_a_write_is_not_an_error() {
+    let halt = crate::halt::Halt::new();
+    let dir = tempfile::tempdir().unwrap();
+    let mut sink = pgs_track_behind(dir.path(), &halt);
+    let mut frame = sup_frame(610_000_000_000, None, true);
+    // An object segment larger than the sink's buffer, so the write reaches the file.
+    frame.data.extend_from_slice(&[0x15, 0x20, 0x00]);
+    frame.data.resize(frame.data.len() + 0x2000, 0);
+    halt.cancel();
+    sink.write(&frame).expect("a stop is not a failed write");
+    assert_the_tail_is_kept(sink, dir.path());
 }

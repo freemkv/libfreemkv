@@ -939,3 +939,45 @@ fn a_stopped_file_gives_its_reservation_back_without_waiting() {
     assert!(took < std::time::Duration::from_secs(5), "{took:?}");
     assert!(given_back, "the reservation is kept");
 }
+
+// A write after the give-up could hang, also from a file with room to spare.
+#[test]
+fn a_file_of_a_given_up_output_refuses_writes() {
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (mut stalled, mut other) = two_files_of_one_output(&released);
+    stall_by_writing(&mut stalled);
+    let r = other.write_all(b"x");
+    let len = other.file.metadata().unwrap().len();
+    released.store(true, std::sync::atomic::Ordering::SeqCst);
+    let e = r.expect_err("the storage already gave up");
+    assert_eq!(
+        crate::error::error_code(&e),
+        Some(crate::error::E_SYNC_TIMEOUT)
+    );
+    assert_eq!(len, 0);
+}
+
+// A drive that failed a flush may be stalled: the drop must not truncate on it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_flush_keeps_the_reservation() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static RELEASED: AtomicBool = AtomicBool::new(false);
+    fn refused(_: std::os::unix::io::RawFd, _: u64, _: u64) -> i32 {
+        libc::ENOSYS
+    }
+    let file = tempfile::tempfile().unwrap();
+    let mut w =
+        WritebackFile::with_ops(file, Arc::new(EioFinish), FlushTiming::default(), false).unwrap();
+    w.pipeline
+        .inject_wait(refused, std::time::Duration::from_secs(5));
+    w.hinted = true;
+    w.release = |_| {
+        RELEASED.store(true, Ordering::SeqCst);
+        Ok(())
+    };
+    w.write_all(b"bytes").unwrap();
+    assert!(w.flush().is_err(), "the final flush failed");
+    drop(w);
+    assert!(!RELEASED.load(Ordering::SeqCst), "reservation released");
+}

@@ -83,3 +83,9 @@ fn sequential_and_seeking_writes_keep_the_position() {
         assert!(sector.iter().all(|&b| b == byte), "sector {byte}");
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn the_null_device_ignores_case() {
+    assert!(is_null_device(Path::new("nul")));
+}
