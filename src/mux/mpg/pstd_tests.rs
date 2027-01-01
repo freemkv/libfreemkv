@@ -501,8 +501,8 @@ fn a_long_queue_is_not_walked_for_every_pack() {
 }
 
 // SHA-256 and counters of the stream `the_written_stream_is_pinned` writes.
-const PINNED_SHA256: &str = "";
-const PINNED_COUNTERS: &str = "";
+const PINNED_SHA256: &str = "3717ebb57ea42f9fa338b849434c92d213de7655af9cf838fa3f26c5c42e9853";
+const PINNED_COUNTERS: &str = "PstdCounters { late_aus: 1, pts_gaps: 2, interleave_cap: 1, padding_packs: 0, forced_eof: 1, rebased_gaps: 1 }";
 
 // The scheduler's bookkeeping must not move a byte: mixed streams, an oversize AU, a
 // lagging track, an empty AU and a re-base, pinned as written.
