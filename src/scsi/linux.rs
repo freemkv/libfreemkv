@@ -1278,8 +1278,10 @@ pub(crate) fn close_block_fd(fd: i32) {
 // The range widened to whole pages, as (offset, length): posix_fadvise(2) ignores a request to
 // drop part of a page.
 fn page_range(offset: i64, len: usize, page: usize) -> (i64, i64) {
-    let _ = page;
-    (offset, len as i64)
+    let page = page as i64;
+    let start = offset - offset % page;
+    let end = (offset + len as i64 + page - 1) / page * page;
+    (start, end - start)
 }
 
 /// Drop the page cache for every page the range touches, then `pread` into `buf` at `offset`.
