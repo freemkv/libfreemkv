@@ -1014,25 +1014,21 @@ impl Disc {
             }
         }
 
-        // Feature clips, in authored order, that resolved to extents. If ANY
-        // authored feature part has no truthful read plan, emit no composed
-        // feature at all rather than one silently short that part's bytes.
-        let feature: Vec<String> = if order
+        // The authored feature parts, each once. With any part missing from the disc or
+        // unreadable there is no composed feature: it would be short by that part.
+        let mut feature_set: std::collections::HashSet<String> = Default::default();
+        let mut feature: Vec<String> = order
             .iter()
             .filter(|n| is_feature_clip(n))
-            .any(|n| unusable.contains(&n.to_ascii_lowercase()))
-        {
-            Vec::new()
-        } else {
-            order
-                .iter()
-                .filter(|n| is_feature_clip(n))
-                .filter(|n| clip_extents.contains_key(&n.to_ascii_lowercase()))
-                .cloned()
-                .collect()
-        };
-        let feature_set: std::collections::HashSet<String> =
-            feature.iter().map(|n| n.to_ascii_lowercase()).collect();
+            .map(|n| n.to_ascii_lowercase())
+            .filter(|n| feature_set.insert(n.clone()))
+            .collect();
+        if let Some(gone) = feature.iter().find(|n| !clip_extents.contains_key(*n)) {
+            tracing::warn!(target: "freemkv::disc", clip = ?gone,
+                "authored feature part missing or unusable; feature not composed");
+            feature.clear();
+            feature_set.clear();
+        }
 
         let mut titles = Vec::new();
         let mut next_id = 0u16;
@@ -1049,7 +1045,7 @@ impl Disc {
             let mut size_bytes = 0u64;
             let mut parts = Vec::new();
             for n in &feature {
-                if let Some((orig, size, exts)) = clip_extents.get(&n.to_ascii_lowercase()) {
+                if let Some((orig, size, exts)) = clip_extents.get(n) {
                     extents.extend_from_slice(exts);
                     size_bytes = size_bytes.saturating_add(*size);
                     parts.push(Clip {
