@@ -190,6 +190,8 @@ pub(crate) struct Mux<W: Write> {
     held: Vec<Held>,
     /// Queued AUs by decoding time: how many, and their unsent bytes.
     due: BTreeMap<u64, (usize, u64)>,
+    /// The pack being built, reused.
+    pack: Vec<u8>,
     /// System header + PSM for the first pack (MS-21 §2.7.8); `None` once written.
     first: Option<Vec<u8>>,
     /// Lowest `program_mux_rate` (design §2.4 step 5, R0).
@@ -245,6 +247,7 @@ impl<W: Write> Mux<W> {
             held: buffers.iter().map(|_| Held::default()).collect(),
             buffers,
             due: BTreeMap::new(),
+            pack: Vec::with_capacity(pack::PACK_BYTES),
             first: Some(first),
             r0,
             t: None,
@@ -489,12 +492,20 @@ impl<W: Write> Mux<W> {
         None
     }
 
-    // Build one PES of stream `si` from `plan`; update queue and buffer model. Each AU it
-    // completes is returned as `(decoding time, offset of its last byte, oversize)`.
-    fn emit_pes(&mut self, si: usize, plan: PesPlan, t: u64) -> (Vec<u8>, Vec<(u64, usize, bool)>) {
+    // Append one PES of stream `si` from `plan` to the pack `out`; update queue and buffer model.
+    // Each AU it completes goes to `done` as `(decoding time, offset in the pack of its last
+    // byte, oversize, offset of the PES)`.
+    fn emit_pes(
+        &mut self,
+        si: usize,
+        plan: PesPlan,
+        t: u64,
+        out: &mut Vec<u8>,
+        done_aus: &mut Vec<(u64, usize, bool, usize)>,
+    ) {
         let b = self.streams[si].spec.buffer;
         let buffer_bytes = self.buffers[b].bytes();
-        let mut done_aus = Vec::new();
+        let at = out.len();
         let s = &self.streams[si];
         let mut fields = PesFields::default();
         if let Some((k, _)) = plan.start {
@@ -511,7 +522,11 @@ impl<W: Write> Mux<W> {
         fields.data_alignment =
             matches!(s.spec.payload, Payload::Plain | Payload::WholeAu) && head_sent == 0;
         let hdr_len = s.spec.payload.header_len();
-        let mut out = pack::pes_header(s.spec.stream_id, &fields, hdr_len + plan.len);
+        out.extend_from_slice(&pack::pes_header(
+            s.spec.stream_id,
+            &fields,
+            hdr_len + plan.len,
+        ));
         // The private_stream_1 sub-stream header (MS-14 "user definable"; MS-29 FFmpeg).
         let frames = u8::from(plan.start.is_some());
         let pointer = plan.start.map_or(0u16, |(_, off)| off as u16 + 1);
@@ -578,12 +593,11 @@ impl<W: Write> Mux<W> {
             }
             // Design §2.4 (MPG3-7): the AU plan_pes let past a buffer it cannot fit.
             let oversize = e.bytes > buffer_bytes;
-            done_aus.push((dec27, out.len() - 1, oversize));
+            done_aus.push((dec27, out.len() - 1, oversize, at));
             self.queued_bytes -= queue_cost(&q.au);
             s.queue.pop_front();
         }
         self.streams[si].first_pes_done = true;
-        (out, done_aus)
     }
 
     // Design §2.4 step 5: the lowest rate, rounded up to 50 B/s units, that delivers every
@@ -609,14 +623,18 @@ impl<W: Write> Mux<W> {
     // the first, which must carry the system header and map, MS-21 §2.7.8).
     fn write_pack(&mut self, t: u64, padding_only: bool) -> io::Result<bool> {
         self.remove_decoded(t);
-        let rate = if padding_only { self.r0 } else { self.rate(t) };
+        // Sized once something is to go: planning changes nothing the rate is read from.
+        let mut rate = padding_only.then_some(self.r0);
+        let mut out = std::mem::take(&mut self.pack);
+        out.clear();
+        // The pack header, filled in once the rate is known.
+        out.resize(pack::PACK_HEADER_BYTES, 0);
         let prefix = self.first.take();
-        let mut avail =
-            pack::PACK_BYTES - pack::PACK_HEADER_BYTES - prefix.as_ref().map_or(0, Vec::len);
-        let mut body: Vec<u8> = prefix.clone().unwrap_or_default();
+        out.extend_from_slice(prefix.as_deref().unwrap_or_default());
+        let mut avail = pack::PACK_BYTES - out.len();
         let mut any = false;
         let mut last_pes = None;
-        // AUs completed in this pack: (decoding time, offset in `body`, oversize, PES start).
+        // AUs completed in this pack: (decoding time, offset in the pack, oversize, PES start).
         let mut done_aus: Vec<(u64, usize, bool, usize)> = Vec::new();
         while !padding_only && avail >= 10 {
             let mut best: Option<(u64, usize, PesPlan)> = None;
@@ -632,17 +650,23 @@ impl<W: Write> Mux<W> {
                 }
             }
             let Some((_, si, plan)) = best else { break };
-            let (pes, done) = self.emit_pes(si, plan, t);
-            avail -= pes.len();
-            let at = body.len();
-            done_aus.extend(done.into_iter().map(|(d, o, big)| (d, at + o, big, at)));
+            if rate.is_none() {
+                rate = Some(self.rate(t));
+            }
+            let at = out.len();
+            self.emit_pes(si, plan, t, &mut out, &mut done_aus);
+            avail -= out.len() - at;
             last_pes = Some(at);
-            body.extend_from_slice(&pes);
             any = true;
         }
         if !any && prefix.is_none() && !padding_only {
+            self.pack = out;
             return Ok(false);
         }
+        let rate = match rate {
+            Some(r) => r,
+            None => self.rate(t),
+        };
         // Design §2.3 pack fill: a padding PES for ≥ 7 bytes; 1-6 bytes become PES-header
         // stuffing on the last PES (MS-13 "No more than 32"), keeping the pack header
         // unstuffed like a DVD VOB pack; pack stuffing (MS-3 ≤ 7) only with no PES at all.
@@ -650,11 +674,11 @@ impl<W: Write> Mux<W> {
         let stuffing = match (avail, last_pes) {
             (0, _) => 0,
             (a, _) if a >= pack::MIN_PADDING_PES => {
-                body.extend_from_slice(&pack::padding_pes(a));
+                out.extend_from_slice(&pack::padding_pes(a));
                 0
             }
             (a, Some(at)) => {
-                pack::stuff_pes_header(&mut body, at, a);
+                pack::stuff_pes_header(&mut out, at, a);
                 stuffed = Some((at, a));
                 0
             }
@@ -666,7 +690,7 @@ impl<W: Write> Mux<W> {
             let shift = stuffed
                 .filter(|(at, _)| *at == pes_at)
                 .map_or(0, |(_, n)| n);
-            let pos = pack::PACK_HEADER_BYTES + stuffing + off + shift;
+            let pos = off + stuffing + shift;
             let arrival = t
                 + ((pos - pack::SCR_BASE_LAST_BYTE) as u128 * TICKS_PER_BYTE_UNIT
                     / u128::from(rate)) as u64;
@@ -674,10 +698,14 @@ impl<W: Write> Mux<W> {
                 self.counters.late_aus += 1;
             }
         }
-        let mut p = pack::pack_header(t, rate, stuffing);
-        p.extend_from_slice(&body);
-        debug_assert_eq!(p.len(), pack::PACK_BYTES);
-        self.writer.write_all(&p)?;
+        out.splice(
+            ..pack::PACK_HEADER_BYTES,
+            pack::pack_header(t, rate, stuffing),
+        );
+        debug_assert_eq!(out.len(), pack::PACK_BYTES);
+        let written = self.writer.write_all(&out);
+        self.pack = out;
+        written?;
         self.last_scr = Some(t);
         // MS-4: every byte of this pack enters before any byte of the next; the next
         // pack's 8 bytes before its SCR byte arrive at no less than R0.
