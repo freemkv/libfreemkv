@@ -3713,3 +3713,157 @@ fn a_config_change_mid_track_is_reported() {
     let out = mux_to(ChangingStream(LateAacStream::new()), "null://");
     assert!(out.undelivered_streams.is_empty());
 }
+
+// Storage whose chunk flush outlasts the test.
+struct StuckChunkOps;
+
+impl crate::io::FlushOps for StuckChunkOps {
+    fn chunk(&self, _: &std::fs::File) -> std::io::Result<()> {
+        std::thread::sleep(Duration::from_secs(30));
+        Ok(())
+    }
+    fn range(&self, _: &std::fs::File, _: u64, _: u64) -> Option<std::io::Result<()>> {
+        None
+    }
+    fn finish(&self, _: &std::fs::File) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn sample(&self) -> Option<u64> {
+        None
+    }
+}
+
+// A sink whose `finish` writes its index.
+struct IndexSink {
+    info: DiscTitle,
+    w: crate::io::WritebackFile,
+}
+
+impl crate::pes::PesSink for IndexSink {
+    fn write(&mut self, _frame: &PesFrame) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn finish(&mut self) -> std::io::Result<()> {
+        std::io::Write::write_all(&mut self.w, &[1; 64])
+    }
+
+    fn info(&self) -> &DiscTitle {
+        &self.info
+    }
+}
+
+#[test]
+fn a_stop_that_refuses_the_last_writes_is_reported() {
+    let flush = FlushProgress::new(crate::halt::Liveness::new());
+    let halt = Halt::new();
+    let timing = crate::io::FlushTiming {
+        chunk_min: 1024,
+        chunk_max: 1024,
+        ..Default::default()
+    };
+    let file = tempfile::tempfile().unwrap();
+    let mut w =
+        crate::io::WritebackFile::with_flush_ops(file, Arc::new(StuckChunkOps), timing).unwrap();
+    w.set_flush_progress(flush.clone());
+    w.set_halt(halt.clone());
+    std::io::Write::write_all(&mut w, &[7; 4096]).unwrap();
+    halt.cancel();
+
+    let sink = WriteSink {
+        output: CountingStream::new(Box::new(IndexSink {
+            info: DiscTitle::empty(),
+            w,
+        })),
+        bytes: Arc::default(),
+        late_configs: Arc::default(),
+        complete: Arc::default(),
+        flush,
+    };
+    let (closed, events) = crate::testlog::capture(|| sink.close_stopped());
+    assert!(closed.is_ok());
+    let warned = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.message().contains("last writes"))
+        .count();
+    assert_eq!(warned, 1, "{events:?}");
+}
+
+#[test]
+fn a_late_lpcm_mismatch_is_no_loss_where_lpcm_is_not_carried() {
+    // 0xB1: 7.1 at 48 kHz, on a track declared stereo.
+    let src = LateLpcmStream::new(crate::mux::codec::lpcm::tagged_layout(0xB1, 16));
+    let out = drive_mux(Box::new(src), "null://", &Ctx::default(), None, None).expect("muxes");
+    assert!(out.completed);
+    assert_eq!(out.undelivered_streams, Vec::<usize>::new());
+}
+
+// A sink whose first write waits for the test.
+struct GatedSink {
+    info: DiscTitle,
+    gate: Option<std::sync::mpsc::Receiver<()>>,
+}
+
+impl crate::pes::PesSink for GatedSink {
+    fn write(&mut self, _frame: &PesFrame) -> std::io::Result<()> {
+        if let Some(gate) = self.gate.take() {
+            let _ = gate.recv();
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn info(&self) -> &DiscTitle {
+        &self.info
+    }
+}
+
+// Frames a network peer may send are large: 16 of them queued would fill memory.
+#[test]
+fn the_write_queue_is_bounded_in_bytes() {
+    let mut fs = FakeStream::new(1);
+    for i in 0..20 {
+        // Capacity only, so no memory is touched.
+        let mut data = Vec::with_capacity(64 * 1024 * 1024);
+        data.push(0);
+        fs.frames.push_back(PesFrame {
+            discard_padding_ns: 0,
+            track: 0,
+            pts: i,
+            keyframe: true,
+            data,
+            duration_ns: None,
+            source: None,
+            coding: None,
+        });
+    }
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    fs.read_observer = Some(reads.clone());
+    let (go, gate) = std::sync::mpsc::channel();
+    let sink = GatedSink {
+        info: fs.info.clone(),
+        gate: Some(gate),
+    };
+    // How far the pump gets while the sink takes nothing.
+    let watcher = std::thread::spawn(move || {
+        let (mut last, mut since) = (0, std::time::Instant::now());
+        while last == 0 || since.elapsed() < Duration::from_millis(500) {
+            std::thread::sleep(Duration::from_millis(10));
+            let now = reads.load(Ordering::SeqCst);
+            if now != last {
+                (last, since) = (now, std::time::Instant::now());
+            }
+        }
+        let _ = go.send(());
+        last
+    });
+    TEST_SINK.with(|s| *s.borrow_mut() = Some(Box::new(sink)));
+    let out = drive_mux(Box::new(fs), "null://", &Ctx::default(), None, None);
+    TEST_SINK.with(|s| s.borrow_mut().take());
+    assert!(out.expect("muxes").completed);
+    let read = watcher.join().unwrap();
+    assert!(read <= 10, "{read} frames read past a stuck sink");
+}

@@ -2828,3 +2828,69 @@ fn a_second_palette_is_reported() {
     second.codec_data = Some(other.into());
     assert_eq!(warned(&fx), 1);
 }
+
+#[test]
+fn an_inconsistent_map_is_not_called_a_crc_failure() {
+    let mut m = pack::psm(
+        &[],
+        &[pack::PsmEntry {
+            stream_type: 0x02,
+            stream_id: 0xE0,
+            descriptors: vec![],
+        }],
+    )
+    .unwrap();
+    // program_stream_info_length past the end, under a CRC_32 that is right.
+    m[9] = 0xF0;
+    let n = m.len() - 4;
+    let crc = pack::crc32(&m[..n]);
+    m[n..].copy_from_slice(&crc.to_be_bytes());
+    let ps = scan_pack(&[(0xE0, scan_video())], Some(&m));
+    let (streams, events) = crate::testlog::capture(|| scan::scan_streams(&ps));
+    assert!(streams.is_some());
+    let warned = |text: &str| {
+        events
+            .iter()
+            .any(|e| e.level == tracing::Level::WARN && e.message().contains(text))
+    };
+    assert!(warned("inconsistent"), "{events:?}");
+    assert!(!warned("fails its CRC_32"), "{events:?}");
+}
+
+// A packet the demuxer drops is a loss the source reports.
+#[test]
+fn a_malformed_pes_packet_is_an_error_of_the_source() {
+    let fx = fixture(&Opts {
+        lpcm: false,
+        spu_tracks: 0,
+        ..Opts::default()
+    });
+    let mut out = run(&fx).out;
+    let errors = |bytes: &[u8]| {
+        let path = temp_path("malformed");
+        std::fs::write(&path, bytes).unwrap();
+        // The sector pipeline spawns a prefetcher (a Drive holder).
+        let _g = crate::sector::prefetched::holder_test_lock();
+        let url = format!("mpg://{}", path.display());
+        let mut input =
+            crate::mux::resolve::input(&url, &Default::default(), &crate::ctx::Ctx::default())
+                .unwrap();
+        while input.read().unwrap().is_some() {}
+        let errors = input.errors();
+        let _ = std::fs::remove_file(&path);
+        errors
+    };
+    assert_eq!(errors(&out), 0);
+
+    let audio: Vec<usize> = out
+        .windows(4)
+        .enumerate()
+        .filter(|(_, w)| *w == [0, 0, 1, 0xC0])
+        .map(|(i, _)| i)
+        .collect();
+    let at = audio[audio.len() / 2];
+    // PES_packet_length 20, and a header that claims to be longer than that.
+    out[at + 4..at + 6].copy_from_slice(&20u16.to_be_bytes());
+    out[at + 8] = 0xFF;
+    assert!(errors(&out) > 0);
+}

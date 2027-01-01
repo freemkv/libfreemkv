@@ -1414,3 +1414,43 @@ fn two_cases_of_one_name_have_one_holder_where_the_volume_folds() {
         drop(holder);
     }
 }
+
+// A holder that leaves deletes the sidecar: a lock on that unlinked file excludes nobody.
+#[cfg(unix)]
+#[test]
+fn try_acquire_does_not_keep_a_deleted_sidecar() {
+    let (_dir, out) = artifact();
+    let path = lock_path(&out);
+    let deleted = AtomicBool::new(false);
+    let lock = ArtifactLock::try_acquire_with(&out, &|_| {
+        if !deleted.swap(true, Ordering::SeqCst) {
+            std::fs::remove_file(&path).unwrap();
+        }
+        Ok(true)
+    })
+    .unwrap()
+    .expect("nobody holds it");
+    assert!(path.exists(), "the sidecar is gone");
+    assert_eq!(
+        file_identity(&path).unwrap(),
+        file_identity_of(&lock.file).unwrap()
+    );
+}
+
+#[test]
+fn a_volume_without_locks_keeps_no_new_sidecar() {
+    let (_dir, out) = artifact();
+    let real_ids = |f: &File, p: &Path| (os::file_id(f), os::path_id(p));
+    let take = || {
+        ArtifactLock::acquire_ids(&out, &[], &Halt::new(), WINDOW, &real_ids, &|_| {
+            Err(io::ErrorKind::Unsupported.into())
+        })
+    };
+    assert!(take().is_err());
+    assert!(!lock_path(&out).exists(), "the new sidecar was left");
+
+    // A sidecar that was there already is somebody else's.
+    std::fs::write(lock_path(&out), b"").unwrap();
+    assert!(take().is_err());
+    assert!(lock_path(&out).exists());
+}

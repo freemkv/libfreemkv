@@ -568,3 +568,51 @@ fn the_written_stream_is_pinned() {
         "the written stream moved; actual:\nPINNED_SHA256 = {hash:?}\nPINNED_COUNTERS = {counters:?}"
     );
 }
+
+// Video and one audio track, as in `a_silent_audio_track_is_passed_at_the_interleave_cap`.
+fn two_stream_mux() -> Mux<Vec<u8>> {
+    let video = StreamSpec {
+        stream_id: 0xE0,
+        payload: Payload::Plain,
+        buffer: 0,
+        sparse: false,
+    };
+    let audio = StreamSpec {
+        stream_id: 0xC0,
+        buffer: 1,
+        ..video.clone()
+    };
+    let bufs = vec![
+        BufferSpec {
+            stream_id: 0xE0,
+            scale_1024: true,
+            size: 232,
+        },
+        BufferSpec {
+            stream_id: 0xC0,
+            scale_1024: false,
+            size: 128,
+        },
+    ];
+    Mux::new(Vec::new(), vec![video, audio], bufs, Vec::new(), 25_200)
+}
+
+// 10 min, in 90 kHz ticks.
+const TEN_MIN: u64 = 600 * 90_000;
+
+#[test]
+fn one_far_audio_timestamp_does_not_move_the_clock() {
+    for far in [50..51u64, 50..53] {
+        let mut m = two_stream_mux();
+        for k in 0..200u64 {
+            let pts = TEN_MIN + k * 3_600;
+            let jump = if far.contains(&k) { 3_600 * 90_000 } else { 0 };
+            m.push(0, au(pts, 100, 0));
+            m.push(1, au(pts + jump, 100, 0));
+            m.pump(false).unwrap();
+        }
+        m.finish().unwrap();
+        let c = m.counters();
+        assert_eq!((c.rebased_gaps, c.interleave_cap), (0, 0), "{far:?}");
+    }
+}

@@ -498,3 +498,20 @@ fn a_folder_holds_only_the_partial_once_a_file_is_begun() {
         .collect();
     assert_eq!(names, [std::ffi::OsString::from("a.bin.partial")]);
 }
+
+#[test]
+fn a_disc_entry_named_like_the_claim_file_is_renamed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sink = TreeSink::create(dir.path(), false).unwrap();
+    let rel = sink
+        .claim(Path::new(""), ".FMKV_claim.lock", "/x", true)
+        .unwrap();
+    assert_eq!(rel, Path::new("_.FMKV_claim.lock"));
+    std::fs::create_dir(dir.path().join(&rel)).unwrap();
+
+    // Only the root holds the claim file.
+    let sub = sink
+        .claim(Path::new("sub"), ".fmkv_claim.lock", "/sub/x", false)
+        .unwrap();
+    assert_eq!(sub, Path::new("sub").join(".fmkv_claim.lock"));
+}

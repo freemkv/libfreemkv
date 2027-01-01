@@ -148,6 +148,11 @@ impl ArtifactLock {
     // One attempt, for a caller that does not wait: `None` while somebody holds it. Without
     // `acquire`'s proof that the path still names the locked file.
     pub(crate) fn try_acquire(final_path: &Path) -> Result<Option<ArtifactLock>> {
+        Self::try_acquire_with(final_path, &os::try_lock_exclusive)
+    }
+
+    // `try_acquire` with the lock call as a parameter (tests delete the sidecar under it).
+    fn try_acquire_with(final_path: &Path, lock: &Lock<'_>) -> Result<Option<ArtifactLock>> {
         let failed = |source| Error::IoError { source };
         let path = lock_path(final_path);
         let Some(claim) = Claim::take(&claim_key(&path)) else {
@@ -157,7 +162,7 @@ impl ArtifactLock {
         if let Some(e) = os::foreign(&file, &|f| f.metadata()).map_err(failed)? {
             return Err(failed(e));
         }
-        match os::try_lock_exclusive(&file) {
+        match lock(&file) {
             Ok(true) => Ok(Some(ArtifactLock { file, path, claim })),
             Ok(false) => Ok(None),
             // No locks on this volume, so nobody holds the file: do not leave it behind.
