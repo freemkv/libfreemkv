@@ -44,6 +44,10 @@ jobs:
     needs: verify
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',release-test,') && '["self-hosted","linux-arm","dispatch:ram=4G","dispatch:cpu=4"]' || '"ubuntu-latest"') }}
     timeout-minutes: 45
+    # No debug info: linking the test programs with it takes the runner's memory.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/c-compiler
