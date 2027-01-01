@@ -328,7 +328,7 @@ impl DtsParser {
         if out.len() > kept && lost_ext {
             self.note_core_only(pts);
         }
-        if out.len() > kept && next - emit_end < 4 {
+        if out.len() > kept && next - emit_end < SYNCWORD_BYTES {
             self.core_bytes = Some(core_size);
         }
         self.advance_to(next);
@@ -578,8 +578,8 @@ impl CodecParser for DtsParser {
                 }
                 // No candidate core sync yet — keep at most a 3-byte tail so a
                 // sync split across PES packets can still be found next time.
-                if self.acc.len() > 3 {
-                    let tail = self.acc.len() - 3;
+                if self.acc.len() > SYNCWORD_BYTES - 1 {
+                    let tail = self.acc.len() - (SYNCWORD_BYTES - 1);
                     self.drain_front(tail);
                 }
                 break;
