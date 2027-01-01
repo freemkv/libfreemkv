@@ -7,7 +7,8 @@
 //! its DTS, else its PTS (MS-16).
 
 use super::pack::{self, PesFields};
-use std::collections::VecDeque;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use std::io::{self, Write};
 
 /// 27 MHz ticks per second.
@@ -132,14 +133,35 @@ struct Stream {
     last_dec27: u64,
     last_pts: Option<u64>,
     lagging_counted: bool,
+    /// The partly sent head AU, as its buffer holds it.
+    open: Option<Open>,
 }
 
-struct Entry {
-    stream: usize,
+struct Open {
     id: u64,
     dec27: u64,
     bytes: u64,
-    complete: bool,
+}
+
+/// What one P-STD buffer holds, kept as AUs enter and leave it (MS-16).
+#[derive(Default)]
+struct Held {
+    /// Bytes in the buffer, without AUs whose decoding time has come.
+    fill: u64,
+    /// Complete AUs by decoding time: `(dec27, bytes)`.
+    complete: BinaryHeap<Reverse<(u64, u64)>>,
+    /// AUs completed at or after their decoding time since the last removal.
+    due_now: usize,
+}
+
+// Take one AU out of the count at `dec27`.
+fn undue(due: &mut BTreeMap<u64, (usize, u64)>, dec27: u64) {
+    if let Some(d) = due.get_mut(&dec27) {
+        d.0 = d.0.saturating_sub(1);
+        if d.0 == 0 {
+            due.remove(&dec27);
+        }
+    }
 }
 
 /// Anomalies the scheduler resolved rather than refusing the stream (design §2.4).
@@ -164,7 +186,10 @@ pub(crate) struct Mux<W: Write> {
     writer: W,
     streams: Vec<Stream>,
     buffers: Vec<BufferSpec>,
-    entries: Vec<Entry>,
+    /// One per buffer.
+    held: Vec<Held>,
+    /// Queued AUs by decoding time: how many, and their unsent bytes.
+    due: BTreeMap<u64, (usize, u64)>,
     /// System header + PSM for the first pack (MS-21 §2.7.8); `None` once written.
     first: Option<Vec<u8>>,
     /// Lowest `program_mux_rate` (design §2.4 step 5, R0).
@@ -214,10 +239,12 @@ impl<W: Write> Mux<W> {
                     last_dec27: 0,
                     last_pts: None,
                     lagging_counted: false,
+                    open: None,
                 })
                 .collect(),
+            held: buffers.iter().map(|_| Held::default()).collect(),
             buffers,
-            entries: Vec::new(),
+            due: BTreeMap::new(),
             first: Some(first),
             r0,
             t: None,
@@ -263,6 +290,9 @@ impl<W: Write> Mux<W> {
         self.queued_bytes += queue_cost(&au);
         let id = self.next_id;
         self.next_id += 1;
+        let d = self.due.entry(dec27).or_default();
+        d.0 += 1;
+        d.1 += au.data.len() as u64;
         s.queue.push_back(QAu {
             au,
             id,
@@ -301,23 +331,28 @@ impl<W: Write> Mux<W> {
         self.visits.set(self.visits.get() + _n as u64);
     }
 
-    // Bytes that may still enter buffer `b` at `t`, after removing every complete AU whose
-    // decoding time has come (MS-16).
-    fn room(&self, b: usize, t: u64) -> u64 {
-        self.visit(self.entries.len());
+    // Bytes that may still enter buffer `b`, as of the last `remove_decoded` (MS-16).
+    fn room(&self, b: usize) -> u64 {
+        self.visit(1);
         // MS-16: "0 ≤ Fn(t) ≤ BSn"; an AU leaves Bn at its decoding time.
-        let fill: u64 = self
-            .entries
-            .iter()
-            .filter(|e| self.streams[e.stream].spec.buffer == b && !(e.complete && e.dec27 <= t))
-            .map(|e| e.bytes)
-            .sum();
-        self.buffers[b].bytes().saturating_sub(fill)
+        self.buffers[b].bytes().saturating_sub(self.held[b].fill)
     }
 
+    // Remove every complete AU whose decoding time has come by `t`.
     fn remove_decoded(&mut self, t: u64) {
-        self.visit(self.entries.len());
-        self.entries.retain(|e| !(e.complete && e.dec27 <= t));
+        let mut visited = 0;
+        for h in &mut self.held {
+            visited += 1;
+            h.due_now = 0;
+            while let Some(&Reverse((dec, bytes))) = h.complete.peek()
+                && dec <= t
+            {
+                visited += 1;
+                h.complete.pop();
+                h.fill = h.fill.saturating_sub(bytes);
+            }
+        }
+        self.visit(visited);
     }
 
     // Distance from the chunk start to the first byte of queue item `k` (k ≥ 1).
@@ -364,7 +399,7 @@ impl<W: Write> Mux<W> {
         let hdr = s.spec.payload.header_len();
         let pstd = if s.first_pes_done { 0 } else { 3 };
         let buffer_bytes = self.buffers[s.spec.buffer].bytes();
-        let mut room = self.room(s.spec.buffer, t);
+        let mut room = self.room(s.spec.buffer);
         let unit = |q: &QAu| lpcm_unit(s.spec.payload, q.au.lpcm_bits);
         // Design §2.4 (MPG3-7): an AU larger than its buffer can never pass the overflow
         // test, so it takes the late path rather than deadlocking.
@@ -373,16 +408,11 @@ impl<W: Write> Mux<W> {
         }
         // An AU its per-PES sub-headers push past the buffer: nothing in it can complete, so
         // nothing will ever leave. It takes the late path too.
-        self.visit(self.entries.len());
-        let mut held = self
-            .entries
-            .iter()
-            .filter(|e| self.streams[e.stream].spec.buffer == s.spec.buffer)
-            .peekable();
+        let held = &self.held[s.spec.buffer];
         if head.sent > 0
             && room < pack::PACK_BYTES as u64
-            && held.peek().is_some()
-            && held.all(|e| !e.complete)
+            && held.complete.is_empty()
+            && held.due_now == 0
         {
             room = u64::MAX;
         }
@@ -395,16 +425,8 @@ impl<W: Write> Mux<W> {
             Payload::Plain => (0xC0..=0xDF).contains(&s.spec.stream_id),
             _ => false,
         };
-        // Never more than the bytes queued: the header states the payload length.
-        let mut queued = 0usize;
-        for q in &s.queue {
-            queued += q.au.data.len();
-            if queued >= head.sent + avail {
-                break;
-            }
-        }
-        let queued = queued - head.sent;
-        let room = room.min(queued);
+        // No PES passes its head AU, so none states more than the bytes queued.
+        let room = room.min(head.au.data.len() - head.sent);
         if let Some((k, dist)) = Self::next_commencement(s) {
             let q = &s.queue[k];
             let ts = if q.au.dts.is_some() { 10 } else { 5 };
@@ -469,8 +491,9 @@ impl<W: Write> Mux<W> {
 
     // Build one PES of stream `si` from `plan`; update queue and buffer model. Each AU it
     // completes is returned as `(decoding time, offset of its last byte, oversize)`.
-    fn emit_pes(&mut self, si: usize, plan: PesPlan) -> (Vec<u8>, Vec<(u64, usize, bool)>) {
-        let buffer_bytes = self.buffers[self.streams[si].spec.buffer].bytes();
+    fn emit_pes(&mut self, si: usize, plan: PesPlan, t: u64) -> (Vec<u8>, Vec<(u64, usize, bool)>) {
+        let b = self.streams[si].spec.buffer;
+        let buffer_bytes = self.buffers[b].bytes();
         let mut done_aus = Vec::new();
         let s = &self.streams[si];
         let mut fields = PesFields::default();
@@ -520,7 +543,7 @@ impl<W: Write> Mux<W> {
         let mut left = plan.len;
         let mut hdr_bytes = hdr_len as u64;
         while left > 0 {
-            self.visit(self.entries.len());
+            self.visit(1);
             let s = &mut self.streams[si];
             let Some(q) = s.queue.front_mut() else { break };
             let take = left.min(q.au.data.len() - q.sent);
@@ -530,34 +553,34 @@ impl<W: Write> Mux<W> {
             let (id, dec27, done) = (q.id, q.dec27, q.sent == q.au.data.len());
             let bytes = take as u64 + std::mem::take(&mut hdr_bytes);
             // The AU's bytes in the buffer, sub-headers included.
-            let total = match self
-                .entries
-                .iter_mut()
-                .find(|e| e.stream == si && e.id == id)
-            {
-                Some(e) => {
-                    e.bytes += bytes;
-                    e.complete = done;
-                    e.bytes
-                }
-                None => {
-                    self.entries.push(Entry {
-                        stream: si,
-                        id,
-                        dec27,
-                        bytes,
-                        complete: done,
-                    });
-                    bytes
-                }
-            };
-            if done {
-                // Design §2.4 (MPG3-7): the AU plan_pes let past a buffer it cannot fit.
-                let oversize = total > buffer_bytes;
-                done_aus.push((dec27, out.len() - 1, oversize));
-                self.queued_bytes -= queue_cost(&q.au);
-                s.queue.pop_front();
+            let mut e = s.open.take().filter(|o| o.id == id).unwrap_or(Open {
+                id,
+                dec27,
+                bytes: 0,
+            });
+            e.bytes += bytes;
+            if let Some(d) = self.due.get_mut(&dec27) {
+                d.1 = d.1.saturating_sub(take as u64);
             }
+            let held = &mut self.held[b];
+            held.fill += bytes;
+            if !done {
+                s.open = Some(e);
+                continue;
+            }
+            undue(&mut self.due, dec27);
+            // The buffer's decoding time: a re-base may have moved it apart from the queue's.
+            if e.dec27 <= t {
+                held.fill = held.fill.saturating_sub(e.bytes);
+                held.due_now += 1;
+            } else {
+                held.complete.push(Reverse((e.dec27, e.bytes)));
+            }
+            // Design §2.4 (MPG3-7): the AU plan_pes let past a buffer it cannot fit.
+            let oversize = e.bytes > buffer_bytes;
+            done_aus.push((dec27, out.len() - 1, oversize));
+            self.queued_bytes -= queue_cost(&q.au);
+            s.queue.pop_front();
         }
         self.streams[si].first_pes_done = true;
         (out, done_aus)
@@ -566,18 +589,10 @@ impl<W: Write> Mux<W> {
     // Design §2.4 step 5: the lowest rate, rounded up to 50 B/s units, that delivers every
     // queued AU by its decoding time; `RATE_BOUND` when one is already due.
     fn rate(&self, t: u64) -> u32 {
-        self.visit(self.streams.iter().map(|s| s.queue.len()).sum());
-        let mut due: Vec<(u64, u64)> = self
-            .streams
-            .iter()
-            .flat_map(|s| s.queue.iter())
-            .filter(|q| q.dec27 <= t + LOOKAHEAD27)
-            .map(|q| (q.dec27, (q.au.data.len() - q.sent) as u64))
-            .collect();
-        due.sort_unstable();
         let mut units = u128::from(self.r0);
         let mut bytes = 0u64;
-        for (dec, b) in due {
+        for (&dec, &(_, b)) in self.due.range(..=t + LOOKAHEAD27) {
+            self.visit(1);
             bytes += b;
             if dec <= t {
                 return pack::RATE_BOUND;
@@ -617,7 +632,7 @@ impl<W: Write> Mux<W> {
                 }
             }
             let Some((_, si, plan)) = best else { break };
-            let (pes, done) = self.emit_pes(si, plan);
+            let (pes, done) = self.emit_pes(si, plan, t);
             avail -= pes.len();
             let at = body.len();
             done_aus.extend(done.into_iter().map(|(d, o, big)| (d, at + o, big, at)));
@@ -674,15 +689,12 @@ impl<W: Write> Mux<W> {
     fn wake_time(&self, si: usize, t: u64) -> Option<u64> {
         let s = &self.streams[si];
         let head = s.queue.front()?;
-        self.visit(self.entries.len());
-        let removal = self
-            .entries
-            .iter()
-            .filter(|e| {
-                self.streams[e.stream].spec.buffer == s.spec.buffer && e.complete && e.dec27 > t
-            })
-            .map(|e| e.dec27)
-            .min();
+        self.visit(1);
+        let removal = self.held[s.spec.buffer]
+            .complete
+            .peek()
+            .map(|Reverse((d, _))| *d)
+            .filter(|&d| d > t);
         // Not yet within the 0.95 s lead: wait for it; else (a tail, or an AU waiting for
         // room) only a removal can unblock it.
         let lead = Self::next_commencement(s).map(|(k, _)| s.queue[k].dec27.saturating_sub(LEAD27));
@@ -753,6 +765,7 @@ impl<W: Write> Mux<W> {
                     while s.queue.front().is_some_and(|q| q.au.data.is_empty()) {
                         if let Some(q) = s.queue.pop_front() {
                             self.queued_bytes -= queue_cost(&q.au);
+                            undue(&mut self.due, q.dec27);
                         }
                     }
                 }
@@ -807,9 +820,29 @@ impl<W: Write> Mux<W> {
                 q.au.dts = q.au.dts.map(|d| d.saturating_sub(d90));
             }
         }
-        for e in self.entries.iter_mut().filter(|e| e.dec27 > last + LEAD27) {
-            e.dec27 = e.dec27.saturating_sub(d27);
+        let moved = |d: u64| {
+            if d > last + LEAD27 {
+                d.saturating_sub(d27)
+            } else {
+                d
+            }
+        };
+        for o in self.streams.iter_mut().filter_map(|s| s.open.as_mut()) {
+            o.dec27 = moved(o.dec27);
         }
+        for h in &mut self.held {
+            h.complete = std::mem::take(&mut h.complete)
+                .into_iter()
+                .map(|Reverse((d, b))| Reverse((moved(d), b)))
+                .collect();
+        }
+        let mut due = BTreeMap::new();
+        for (d, (n, b)) in std::mem::take(&mut self.due) {
+            let e: &mut (usize, u64) = due.entry(d.saturating_sub(d27)).or_default();
+            e.0 += n;
+            e.1 += b;
+        }
+        self.due = due;
         self.t = Some(next - d27);
     }
 

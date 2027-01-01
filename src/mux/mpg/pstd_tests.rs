@@ -106,13 +106,8 @@ fn an_over_budget_removal_wait_still_progresses() {
     let d = 100 * HZ27;
     let mut m = video_mux();
     m.first = None;
-    m.entries.push(Entry {
-        stream: 0,
-        id: u64::MAX,
-        dec27: d,
-        bytes: 232 * 1_024,
-        complete: true,
-    });
+    m.held[0].fill = 232 * 1_024;
+    m.held[0].complete.push(Reverse((d, 232 * 1_024)));
     m.last_scr = Some(d - HZ27 * 8 / 10);
     m.t = m.last_scr;
     m.counters.padding_packs = 1 << 20;
