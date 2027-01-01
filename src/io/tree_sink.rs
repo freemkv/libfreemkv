@@ -182,6 +182,11 @@ impl TreeSink {
             std::fs::symlink_metadata(self.dest.join(probe))
                 .is_err_and(|e| e.kind() == io::ErrorKind::InvalidFilename)
         });
+        // The root holds this copy's own claim file while the tree is made.
+        let own = crate::io::artifact_lock::lock_path(Path::new(CLAIM_NAME));
+        let taken =
+            parent.as_os_str().is_empty() && own.as_os_str().eq_ignore_ascii_case(name.as_str());
+        let name = if taken { format!("_{name}") } else { name };
         let rel = parent.join(name);
         self.register(&rel, disc_path)?;
         if !is_dir {
