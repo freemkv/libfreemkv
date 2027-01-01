@@ -9,6 +9,7 @@ use super::decode_ts::{DtsCounters, DtsDeriver};
 use super::hevc::{
     append_length_prefixed_as_annex_b_sized, avcc_to_annex_b, hvcc_to_annex_b, nal_length_size,
 };
+use super::ps::EXTENDED_STREAM_ID;
 use crate::disc::Codec;
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -21,8 +22,7 @@ use crate::consts::TS_PAYLOAD_BYTES;
 /// both consult it. Annex B conversion also needs an H.264/HEVC `video_codec`.
 pub(crate) const VIDEO_PID_RANGE: std::ops::RangeInclusive<u16> = 0x1011..=0x101F;
 
-// SMPTE RP 227: VC-1 is carried on extended_stream_id with this stream_id_extension.
-const EXTENDED_STREAM_ID: u8 = 0xFD;
+// SMPTE RP 227: the stream_id_extension VC-1 has on the extended stream_id.
 pub(super) const VC1_STREAM_ID_EXTENSION: u8 = 0x55;
 
 // Largest PES payload that fits a bounded `PES_packet_length` (u16) on a
@@ -991,7 +991,7 @@ fn build_pes_header(stream_id: u8, times: PesTimes, data_len: usize) -> Vec<u8> 
     header.push(0x01);
     header.push(stream_id);
 
-    // Unbounded length (0) is spec-legal only for video; `write_frame` splits
+    // Unbounded length (0) is spec-legal only for video; `emit` splits
     // oversized 0xBD units so a private stream always fits a bounded u16 here.
     if stream_id == pes_stream_id::VIDEO || ext || pes_data_len > u16::MAX as usize {
         header.push(0x00);

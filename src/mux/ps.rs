@@ -285,6 +285,8 @@ impl VobuNav {
             return;
         }
         let Some((start, end)) = self.pci.take() else {
+            // Kept but untimed: `end` lacks its time, as after a lost pack.
+            self.lost = true;
             return;
         };
         if let Some(prev) = self.end
@@ -671,8 +673,12 @@ impl PsDemuxer {
             if is_lost_packet(id) {
                 self.malformed += 1;
                 tracing::warn!(target: "mux", stream_id = id, bytes, "ps: the last PES packet is cut short; it is left out");
-            } else if matches!(id, SYSTEM_HEADER_ID | PROGRAM_STREAM_MAP_ID)
-                && packet_follows(&self.buffer, sc + 4)
+            } else if matches!(
+                id,
+                SYSTEM_HEADER_ID
+                    | PROGRAM_STREAM_MAP_ID
+                    | crate::consts::pes_stream_id::PADDING_STREAM
+            ) && packet_follows(&self.buffer, sc + 4)
             {
                 self.malformed += 1;
                 tracing::warn!(target: "mux", stream_id = id, bytes, "ps: an unfinished header hides the packets after it; they are left out");

@@ -745,13 +745,19 @@ fn no_pes_extension(stream_id: u8) -> bool {
     )
 }
 
-// `parse_pes_header` of `data` once it holds the fixed header and any flagged PTS/DTS;
-// `None` while more bytes are needed (and what arrived still matches a start code).
+// `parse_pes_header` of `data` once it holds the fixed header, any flagged PTS/DTS and, for the
+// extended stream_id, the whole header; `None` while more bytes are needed (and what arrived
+// still matches a start code).
 fn pes_header_complete(data: &[u8]) -> Option<(Option<i64>, Option<i64>, usize)> {
     let need = match data {
         [_, _, _, id, _, _, _, flags, hdl, ..] if !no_pes_extension(*id) => {
             let (f, hdl) = (flags >> 6, *hdl as usize);
-            9 + if f >= 2 && hdl >= 5 { 5 } else { 0 } + if f == 3 && hdl >= 10 { 5 } else { 0 }
+            if *id == super::ps::EXTENDED_STREAM_ID && flags & 1 != 0 {
+                // The stream_id_extension, behind the PTS/DTS, says what the stream is.
+                9 + hdl
+            } else {
+                9 + if f >= 2 && hdl >= 5 { 5 } else { 0 } + if f == 3 && hdl >= 10 { 5 } else { 0 }
+            }
         }
         _ => 9,
     };
@@ -782,7 +788,7 @@ fn parse_pes_header(data: &[u8]) -> (Option<i64>, Option<i64>, usize) {
     // this function and nothing shrinks `data` since, so no re-check here.
     let pts_dts_flags = (data[7] >> 6) & 0x03;
     let header_data_len = data[8] as usize;
-    // Full, uncapped header length. `pes_header_complete` gathers the first 19 bytes (PTS/DTS)
+    // Full, uncapped header length. `pes_header_complete` gathers the PTS/DTS
     // before parsing; only the *skip* length may extend into later packets.
     let header_len = 9 + header_data_len;
 
