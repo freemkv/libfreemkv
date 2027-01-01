@@ -226,7 +226,7 @@ pub struct LpcmParser {
     declared: Option<(usize, u32)>,
     /// The first packet, held while its layout contradicts the tables.
     held: Option<PesPacket>,
-    /// Something was lost or left out between `held` and now.
+    /// Something was lost or left out next to `held`: its tail is not used.
     held_cut: bool,
     /// Header byte 1 of a DVD track whose own layout is not the declared one.
     dvd_layout: Option<u8>,
@@ -387,6 +387,7 @@ impl CodecParser for LpcmParser {
             && ((c != 0 && c != channels) || (r != 0 && r != rate))
         {
             // Damage or wrong tables: a second packet with the same layout decides.
+            let mut cut = false;
             match self.held.take() {
                 Some(first)
                     if Format::dvd(&first.data).map(Format::channels_rate)
@@ -397,11 +398,14 @@ impl CodecParser for LpcmParser {
                     out.extend(self.parse(pes));
                     return out;
                 }
-                Some(first) => self.drop_held(&first),
+                Some(first) => {
+                    self.drop_held(&first);
+                    cut = true;
+                }
                 None => {}
             }
             self.held = Some(pes.clone());
-            self.held_cut = false;
+            self.held_cut = cut;
             return Vec::new();
         }
         if let Some(first) = self.held.take() {

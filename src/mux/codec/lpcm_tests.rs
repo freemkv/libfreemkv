@@ -899,6 +899,13 @@ fn a_damaged_first_dvd_packet_keeps_the_block_phase() {
     lost.discontinuity = true;
     p.parse(&lost);
     assert_eq!(feed(p.as_mut()), feed(&mut LpcmParser::new_dvd()));
+
+    // Two in a row that disagree: where the blocks stand is not known, so no tail is used.
+    let (_, mut p) = dvd_title_and_parser();
+    p.parse(&make_pes(dvd(0x80, &src[..20]), Some(0)));
+    p.parse(&make_pes(dvd(0x82, &src[..28]), None));
+    assert_eq!(feed(p.as_mut()), feed(&mut LpcmParser::new_dvd()));
+    assert_eq!(p.lost_units(), 2);
 }
 
 // A lone held packet is all there is to say what the layout is.

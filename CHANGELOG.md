@@ -714,6 +714,15 @@
 - PGS subtitles: an oversized subtitle is left out and counted wherever its data starts.
 - Crafted files can no longer use excessive memory or time through tiny keyframes, huge parameter sets, or floods of tiny AC-3 or MP2 frames.
 - The HEVC parser's warnings now appear under the same log target as the other parsers'.
+- DVD and HD DVD: a damaged packet length near the end of the input no longer discards the good packets behind it.
+- Blu-ray: a complete picture, sound or subtitle packet just before lost data is kept instead of dropped with it.
+- DVD and HD DVD: a picture that ends in a split start code no longer takes the next pack header into the video.
+- `mpg://` output: a few sound frames with one damaged early time no longer delay the start of the whole title.
+- DVD LPCM: sound after a dropped damaged packet keeps the right time.
+- DVD LPCM: a damaged first packet no longer turns the sound after it into noise.
+- A `.m2ts` file cut in the middle of a picture no longer passes the broken picture on; the loss is reported and counted.
+- H.264, HEVC and VC-1: when parameter sets cannot all be repeated at a keyframe, none is, rather than an incomplete set.
+- DVD subtitles in `mpg://`: one stray byte in the stored palette no longer loses all the colours.
 
 ## [1.8.15] — 2026-12-30
 
