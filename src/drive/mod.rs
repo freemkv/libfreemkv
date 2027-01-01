@@ -590,7 +590,12 @@ impl Drive {
 
     // The PER bit as the drive has it now; `None` without a readable error-recovery page.
     fn reads_per_on(&mut self) -> Option<bool> {
-        let sense = self.mode_sense_page(MODE_PAGE_ERROR_RECOVERY)?;
+        self.per_in(MODE_PAGE_ERROR_RECOVERY)
+    }
+
+    // The PER bit of the error-recovery page `page` asks for (page control in bits 7-6).
+    fn per_in(&mut self, page: u8) -> Option<bool> {
+        let sense = self.mode_sense_page(page)?;
         let at = error_recovery_flags_at(&sense)?;
         Some(sense[at] & ERP_FLAG_PER != 0)
     }
@@ -1118,11 +1123,16 @@ impl Drive {
             // Ask the drive to REPORT recovered/marginal reads instead of silently
             // committing best-effort data as GOOD (the dirty-disc "passed-clean-but-
             // decodes-with-errors" trap). Best-effort: unsupported drives keep defaults.
+            let mut was_on = None;
             if self.transport_faults == faults_before {
-                self.enable_recovered_error_reporting();
+                was_on = self.select_recovered_error_reporting();
             }
             if self.transport_faults == faults_before {
-                self.per_at_init = self.reads_per_on() == Some(true);
+                // PER on proves nothing later if it is also the drive's default (PC = 10b); no
+                // answer to that keeps the proof.
+                self.per_at_init = self.reads_per_on() == Some(true)
+                    && (was_on == Some(false)
+                        || self.per_in(0x80 | MODE_PAGE_ERROR_RECOVERY) != Some(true));
             }
         }
         // A Stop that landed during one of the best-effort commands still ends this as `Halted`.
@@ -1285,14 +1295,20 @@ impl Drive {
     /// SELECT, simply keeps its default behaviour. Returns whether the page
     /// was successfully written.
     pub fn enable_recovered_error_reporting(&mut self) -> bool {
+        self.select_recovered_error_reporting().is_some()
+    }
+
+    // `Some(whether PER was on before)` once the drive accepted the page.
+    fn select_recovered_error_reporting(&mut self) -> Option<bool> {
         let Some(sense) = self.mode_sense_page(MODE_PAGE_ERROR_RECOVERY) else {
             tracing::debug!(target: "freemkv::drive", "MODE SENSE error-recovery page unavailable; leaving drive defaults");
-            return false;
+            return None;
         };
         let Some(payload) = build_error_recovery_select_payload(&sense) else {
             tracing::debug!(target: "freemkv::drive", "error-recovery page malformed/short; leaving drive defaults");
-            return false;
+            return None;
         };
+        let was_on = sense[error_recovery_flags_at(&sense)?] & ERP_FLAG_PER != 0;
         // MODE SELECT(10): PF=1 (page format), parameter list length = payload.
         let len = payload.len() as u16;
         let cdb = [
@@ -1311,11 +1327,11 @@ impl Drive {
         match self.exec(&cdb, crate::scsi::DataDirection::ToDevice, &mut buf, 5_000) {
             Ok(_) => {
                 tracing::info!(target: "freemkv::drive", phase = "error_recovery", "recovered-error reporting enabled (PER=1) — marginal reads will surface instead of committing silently");
-                true
+                Some(was_on)
             }
             Err(e) => {
                 tracing::debug!(target: "freemkv::drive", error = %e, "MODE SELECT error-recovery page rejected; leaving drive defaults");
-                false
+                None
             }
         }
     }
