@@ -158,6 +158,7 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
     let mut stn_entries = 0usize;
     let mut stn_full = false;
     let mut impossible_pids = 0usize;
+    let mut no_pid = 0usize;
     let mut pos = 10;
     let mut truncated = false;
     let mut dropped = false;
@@ -192,7 +193,11 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
             continue;
         }
 
-        let clip_id = String::from_utf8_lossy(&item[0..5]).to_string();
+        // As UDF names: no control characters, so the name still finds its file.
+        let clip_id: String = String::from_utf8_lossy(&item[0..5])
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
         // After clip_id[0..5] and codec_id[5..9], item[9] is fully reserved;
         // item[10] holds is_multi_angle (bit 4) plus connection_condition in its
         // low nibble. stc_id follows at item[11] and in_time at item[12..16].
@@ -216,6 +221,11 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
         if item.len() >= stn_offset + 16 && !stn_full {
             let dur = out_time.saturating_sub(in_time);
             let (mut parsed, whole) = parse_stn_table(item, stn_offset, &mut subclip);
+            // A padding entry has no coding type either.
+            no_pid += parsed
+                .iter()
+                .filter(|e| e.pid == 0 && e.coding_type != 0)
+                .count();
             dropped |= !whole;
             stn_entries += parsed.len();
             let listed = parsed.len();
@@ -262,6 +272,13 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
             target: "freemkv::mpls",
             dropped = impossible_pids,
             "stream entries naming a PID above 0x1FFE are dropped"
+        );
+    }
+    if no_pid > 0 {
+        tracing::warn!(
+            target: "freemkv::mpls",
+            entries = no_pid,
+            "stream entries that name no PID (unknown type, too short, or PID 0) are not used"
         );
     }
     let (streams, stream_items, primary_play_item) = merge_play_item_stns(item_stns);
@@ -598,11 +615,11 @@ const STREAM_ENTRY_SUBPATH_DV_EL: u8 = 0x04; // SubPath Dolby Vision enhancement
 /// enhancement layer with the SECONDARY_*/DV_EL codes and sets `secondary`.
 pub(crate) const STREAM_CATEGORY_VIDEO: u8 = 1;
 pub(crate) const STREAM_CATEGORY_AUDIO: u8 = 2;
-const STREAM_CATEGORY_PG_SUBTITLE: u8 = 3;
+pub(crate) const STREAM_CATEGORY_PG_SUBTITLE: u8 = 3;
 const STREAM_CATEGORY_IG: u8 = 4;
-const STREAM_CATEGORY_SECONDARY_AUDIO: u8 = 5;
-const STREAM_CATEGORY_SECONDARY_VIDEO: u8 = 6;
-const STREAM_CATEGORY_DV_EL: u8 = 7;
+pub(crate) const STREAM_CATEGORY_SECONDARY_AUDIO: u8 = 5;
+pub(crate) const STREAM_CATEGORY_SECONDARY_VIDEO: u8 = 6;
+pub(crate) const STREAM_CATEGORY_DV_EL: u8 = 7;
 
 // Parse one stream entry from the STN table: the entry and the next position, or `None`.
 fn parse_stream_entry(item: &[u8], pos: usize, stream_type: u8) -> Option<(StreamEntry, usize)> {
