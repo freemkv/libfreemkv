@@ -747,6 +747,7 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
                     // Less than one aligned unit came back: retry the same lba, at most
                     // [`STALL_RETRY_LIMIT`] times.
                     short.clear();
+                    observe(demux.feed(&buf[..n.min(want)]), &mut parsers, &mut trackers);
                     short.extend_from_slice(&buf[..n.min(want)]);
                     stalled += 1;
                     if stalled > STALL_RETRY_LIMIT {
