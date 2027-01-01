@@ -182,6 +182,10 @@ pub(crate) struct VobuNav {
     due: Option<u64>,
     lost: bool,
     vob: Option<u16>,
+    // While an extent's cell is unknown: another program's id and where its next unit starts.
+    other: Option<((u16, u8), Option<u64>)>,
+    // Whether a missing first navigation pack has been reported.
+    first_lost_logged: bool,
 }
 
 // A jump smaller than this (1 ms) is rounding, not a new clock.
@@ -220,6 +224,7 @@ impl VobuNav {
             self.due = Some(end);
             self.extent += 1;
             self.cell = None;
+            self.other = None;
             self.keep = true;
         }
         if ps.is_nav() {
@@ -239,15 +244,18 @@ impl VobuNav {
     }
 
     fn on_dsi(&mut self, dsi: &[u8], sector: u64) {
-        let Some(Dsi { id, vobu_ea }) = parse_dsi(dsi) else {
+        let Some(Dsi { id, vobu_ea, unit }) = parse_dsi(dsi) else {
             return;
         };
         self.lost |= self.due.is_some_and(|due| due != sector);
         self.due = (vobu_ea != 0).then(|| sector + u64::from(vobu_ea) + 1);
-        let cell = *self.cell.get_or_insert(id);
-        self.keep = id == cell;
+        self.keep = match self.cell {
+            Some(cell) => id == cell,
+            None => self.names_cell(id, unit, sector),
+        };
         if !self.keep {
             self.dropped_vobus += 1;
+            self.pci = None;
             return;
         }
         let Some((start, end)) = self.pci.take() else {
@@ -267,6 +275,51 @@ impl VobuNav {
         self.lost = false;
         self.vob = Some(id.0);
     }
+
+    // Whether this pack, the first readable of its extent's cell or not, names the cell. An
+    // extent opens with its own program, so an interleaved unit starting further in, with
+    // something between it and its next unit, is another's.
+    fn names_cell(&mut self, id: (u16, u8), unit: Option<Unit>, sector: u64) -> bool {
+        let first = match self.extent.checked_sub(1) {
+            Some(before) => self.ends.get(before).copied().unwrap_or(0),
+            None => 0,
+        } / crate::consts::SECTOR_BYTES_U64;
+        let next = unit.and_then(|u| u.next(sector));
+        let latch = match self.other {
+            None => {
+                if sector != first && !self.first_lost_logged {
+                    self.first_lost_logged = true;
+                    tracing::warn!(target: "mux", sector, "dvd: a cell's first navigation pack is missing; its program is inferred");
+                }
+                let foreign = sector != first
+                    && unit.is_some_and(|u| {
+                        u.interleaved()
+                            && u.unit_start()
+                            && next.is_some_and(|n| n > sector + u64::from(u.ilvu_ea) + 1)
+                    });
+                if foreign {
+                    self.other = Some((id, next));
+                }
+                !foreign
+            }
+            Some((other, ref mut other_next)) if other == id => {
+                if unit.is_some_and(Unit::unit_start) {
+                    *other_next = next;
+                }
+                false
+            }
+            // Ours if not interleaved, or if this unit ends where the other's next begins.
+            Some((_, other_next)) => unit.is_none_or(|u| {
+                !u.interleaved()
+                    || other_next
+                        .is_none_or(|n| u.unit_start() && sector + u64::from(u.ilvu_ea) + 1 == n)
+            }),
+        };
+        if latch {
+            self.cell = Some(id);
+        }
+        latch
+    }
 }
 
 // The VOBU start and end presentation times a PCI packet gives (90 kHz).
@@ -284,6 +337,34 @@ struct Dsi {
     id: (u16, u8),
     /// Last sector of the VOBU, relative to its pack; 0 when not given.
     vobu_ea: u32,
+    /// Interleave fields, when the payload reaches them.
+    unit: Option<Unit>,
+}
+
+// SML_PBI's interleaving: sectors relative to this pack.
+#[derive(Clone, Copy)]
+struct Unit {
+    category: u16,
+    ilvu_ea: u32,
+    next_ilvu_sa: u32,
+}
+
+impl Unit {
+    fn interleaved(self) -> bool {
+        self.category & 0x4000 != 0
+    }
+
+    // Whether this VOBU is the first of its interleaved unit.
+    fn unit_start(self) -> bool {
+        self.category & 0x2000 != 0
+    }
+
+    // Sector where the program's next unit starts.
+    fn next(self, sector: u64) -> Option<u64> {
+        (1..0x7FFF_FFFF)
+            .contains(&self.next_ilvu_sa)
+            .then(|| sector + u64::from(self.next_ilvu_sa))
+    }
 }
 
 fn parse_dsi(payload: &[u8]) -> Option<Dsi> {
@@ -292,9 +373,23 @@ fn parse_dsi(payload: &[u8]) -> Option<Dsi> {
     if payload.first() != Some(&0x01) || payload.len() < 29 {
         return None;
     }
+    let word = |at: usize| {
+        Some(u32::from_be_bytes(
+            payload.get(at..at + 4)?.try_into().ok()?,
+        ))
+    };
+    // SML_PBI follows at 33: category (2), unit end (4), next unit start (4).
+    let unit = || {
+        Some(Unit {
+            category: u16::from_be_bytes(payload.get(33..35)?.try_into().ok()?),
+            ilvu_ea: word(35)?,
+            next_ilvu_sa: word(39)?,
+        })
+    };
     Some(Dsi {
         id: (u16::from_be_bytes([payload[25], payload[26]]), payload[28]),
-        vobu_ea: u32::from_be_bytes(payload.get(9..13)?.try_into().ok()?),
+        vobu_ea: word(9)?,
+        unit: unit(),
     })
 }
 
