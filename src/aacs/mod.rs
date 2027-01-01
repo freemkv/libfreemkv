@@ -130,24 +130,36 @@ fn name_number<'a>(name: &'a str, prefix: &str, ext: &str) -> Option<&'a str> {
     name.get(prefix.len()..end).filter(|n| !n.is_empty())
 }
 
-/// Walk an AACS role's candidate paths, returning the first that reads.
+/// Walk an AACS role's candidate paths, returning the first that reads and is not blank.
 ///
-/// AACS ships a `/AACS/DUPLICATE/` copy of every managed file so a bad primary
-/// read can fall through to the backup. A missing candidate (`UdfNotFound`) and a
-/// failed read (`DiscRead`, which a sector that hangs the drive is to a scan) move
-/// on to the next. After all candidates are tried, a remembered `DiscRead` propagates
-/// (more informative than `AacsNoKeys`); if every candidate was merely absent, the
-/// result is `AacsNoKeys`. Any other error propagates immediately: parse, corruption,
-/// a Stop, a dead bus.
+/// `/AACS/DUPLICATE/` copies every managed file. A missing candidate (`UdfNotFound`), a failed
+/// read (`DiscRead`) and a copy whose first sector is all zeros, as a lost one is in an image,
+/// move on to the next. With none left the first blank copy is returned, else a remembered
+/// `DiscRead`, else `AacsNoKeys`. Any other error propagates at once, unless a blank copy is in
+/// hand: parse, corruption. A Stop or a dead bus always does.
 pub(crate) fn read_first<S, F>(candidates: &[S], mut read: F) -> crate::error::Result<Vec<u8>>
 where
     S: AsRef<str>,
     F: FnMut(&str) -> crate::error::Result<Vec<u8>>,
 {
     let mut deferred: Option<crate::error::Error> = None;
+    let mut blank: Option<Vec<u8>> = None;
     for path in candidates {
-        match read(path.as_ref()) {
+        let path: &str = path.as_ref();
+        match read(path) {
+            // An image holds a lost sector as zeros, and no AACS file starts with 2048 of them.
+            Ok(buf)
+                if buf
+                    .iter()
+                    .take(crate::consts::SECTOR_BYTES)
+                    .all(|&b| b == 0) =>
+            {
+                tracing::warn!(target: "freemkv::disc", path, "AACS file starts blank; trying its next copy");
+                blank.get_or_insert(buf);
+            }
             Ok(buf) => return Ok(buf),
+            // A blank copy is in hand: only a Stop or a dead source is worse than it.
+            Err(e) if blank.is_some() && !crate::whole_disc::fatal(&e) => continue,
             Err(crate::error::Error::UdfNotFound { .. }) => continue,
             Err(e @ crate::error::Error::DiscRead { .. }) => {
                 deferred = Some(e);
@@ -155,6 +167,9 @@ where
             }
             Err(e) => return Err(e),
         }
+    }
+    if let Some(buf) = blank {
+        return Ok(buf);
     }
     Err(deferred.unwrap_or(crate::error::Error::AacsNoKeys))
 }
