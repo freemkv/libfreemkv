@@ -31,7 +31,7 @@ const PRIVATE_STREAM_1: u8 = crate::consts::pes_stream_id::PRIVATE_STREAM_1;
 const PRIVATE_STREAM_2: u8 = crate::consts::pes_stream_id::PRIVATE_STREAM_2;
 // Extended stream id (0xFD) — H.222.0 escape: real id is the `stream_id_extension` in the PES
 // extension. HD-DVD `.evo` VC-1/HD audio.
-pub(super) const EXTENDED_STREAM_ID: u8 = 0xFD;
+pub(crate) const EXTENDED_STREAM_ID: u8 = 0xFD;
 
 // Hard cap on the demuxer's reassembly buffer, so a corrupt unbounded PES can't drive unbounded
 // allocation.
