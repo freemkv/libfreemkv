@@ -267,6 +267,8 @@ impl AudioFrames {
         let mut consumed = 0;
         // Bytes that may be searched for twin candidates, so crafted input stays linear.
         let mut twin_budget = 4 * self.buf.len() + 64 * 1024;
+        // Bytes that may be walked to place locks, for the same reason.
+        let mut walk_budget = 64 * self.buf.len() + 64 * 1024;
         while self.buf.len() - consumed >= min_header {
             let data = &self.buf.as_slice()[consumed..];
             let sync = data[0] == 0xff && data[1] & self.sync.mask == self.sync.mask;
@@ -286,7 +288,7 @@ impl AudioFrames {
             }
             let mut placed = None;
             if chained && self.resync.is_some() && (self.sync.frame_len)(data).is_some() {
-                let Some(p) = self.place_lock(consumed, eos) else {
+                let Some(p) = self.place_lock(consumed, eos, &mut walk_budget) else {
                     self.hold = true;
                     break;
                 };
@@ -555,7 +557,7 @@ impl AudioFrames {
     // Place the frame locking at `consumed` after a run, or `None` to wait. A PES starting
     // here names it by its PTS; otherwise the next buffered PTS `q` fixes it at q - k frames,
     // k counted by walking headers (I4). With neither, only EOS or a gap may estimate (I3).
-    fn place_lock(&self, consumed: usize, eos: bool) -> Option<Placed> {
+    fn place_lock(&self, consumed: usize, eos: bool, budget: &mut usize) -> Option<Placed> {
         let r = self.resync.as_ref()?;
         let data = &self.buf.as_slice()[consumed..];
         let d_lock = (self.sync.frame_ns)(data).unwrap_or(0) as i64;
@@ -579,14 +581,19 @@ impl AudioFrames {
             // Walk every chain from the lock to q. Unbroken, q places the lock exactly (I4);
             // otherwise it is estimated, leaving a slot for every walked frame and one lost AU
             // per break, and each later chain's lock is placed the same way (I3).
-            (None, Some((q, end))) => {
-                #[cfg(test)]
-                WALKED.with(|c| c.set(c.get() + end));
-                match self.walk_to(data, end) {
-                    (walked, 0) => (q - walked, true),
-                    (walked, breaks) => (self.split(r, q, walked, breaks, d), false),
+            (None, Some((q, end))) => match budget.checked_sub(end) {
+                Some(left) => {
+                    *budget = left;
+                    #[cfg(test)]
+                    WALKED.with(|c| c.set(c.get() + end));
+                    match self.walk_to(data, end) {
+                        (walked, 0) => (q - walked, true),
+                        (walked, breaks) => (self.split(r, q, walked, breaks, d), false),
+                    }
                 }
-            }
+                // Out of budget: estimated, with room for the frame itself before q.
+                None => (self.split(r, q, d_lock, 0, d), false),
+            },
             (None, None) if eos || !adds_slots => (self.estimate(r, d), false),
             (None, None) if data.len() > MAX_HOLD => (self.estimate(r, d), false),
             (None, None) => return None,
