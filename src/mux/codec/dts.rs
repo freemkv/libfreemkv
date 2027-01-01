@@ -53,6 +53,10 @@ pub struct DtsParser {
     exss_only: bool,
     /// Last `(samples, rate)` read from EXSS static fields, for frames that omit them.
     exss_timing: Option<(u64, u64)>,
+    /// Access units kept as their lossy core because the extension data was damaged.
+    core_only: u64,
+    /// Bytes at the front of `acc` already searched and holding no core candidate.
+    no_core_below: usize,
 }
 
 impl Default for DtsParser {
@@ -72,6 +76,8 @@ impl DtsParser {
             core_seen: false,
             exss_only: false,
             exss_timing: None,
+            core_only: 0,
+            no_core_below: 0,
         }
     }
 
@@ -221,9 +227,8 @@ impl DtsParser {
     /// A valid core sync at or before the next EXSS leaves EXSS-only mode for good.
     fn frame_exss(&mut self, out: &mut Vec<Frame>) -> Step {
         let exss = find_sync(self.acc.as_slice(), &DTS_HD_EXT_SYNC);
-        if let Some(q) =
-            first_core_candidate(self.acc.as_slice(), 0).filter(|&q| exss.is_none_or(|p| q <= p))
-        {
+        let core = self.next_core();
+        if let Some(q) = core.filter(|&q| exss.is_none_or(|p| q <= p)) {
             if self.acc.len() - q < CORE_HEADER_MIN_BYTES {
                 return Step::Break; // decide once the core header is buffered
             }
@@ -274,6 +279,53 @@ impl DtsParser {
         #[cfg(test)]
         DRAIN_CALLS.with(|c| c.set(c.get() + 1));
         self.acc.drain(n);
+        self.no_core_below = self.no_core_below.saturating_sub(n);
+    }
+
+    // First core candidate in `acc`, searching only bytes no earlier call ruled out.
+    fn next_core(&mut self) -> Option<usize> {
+        let found = first_core_candidate(self.acc.as_slice(), self.no_core_below);
+        self.no_core_below =
+            found.unwrap_or_else(|| self.acc.len().saturating_sub(SYNCWORD_BYTES - 1));
+        found
+    }
+
+    fn clear_acc(&mut self) {
+        self.acc.clear();
+        self.no_core_below = 0;
+    }
+
+    fn note_core_only(&mut self, pts_ns: i64) {
+        if self.core_only == 0 {
+            tracing::warn!(target: "mux", pts_ns, "dts: damaged extension data; keeping only the lossy core of this access unit");
+        }
+        self.core_only += 1;
+    }
+
+    // Emit `acc[..emit_end]` as one access unit, then drain to `next`, where the next one starts.
+    fn emit_front(&mut self, core_size: usize, emit_end: usize, next: usize, out: &mut Vec<Frame>) {
+        let au = self.acc.as_slice()[..emit_end].to_vec();
+        let lost_ext =
+            emit_end == core_size && is_lost_extension(&self.acc.as_slice()[core_size..next]);
+        let dur_ns = dts_core_duration_ns(&au) as i64;
+        // Advance the clock BEFORE the decodability gate: a dropped AU is a gap, not a shift.
+        let pts = self.stamp_pts(self.front_pts(), dur_ns);
+        // Read BEFORE draining: afterwards the front is the NEXT unit's packet.
+        let src = self.front_source();
+        let kept = out.len();
+        self.emit_or_drop(au, pts, dur_ns, src, out);
+        if lost_ext && out.len() > kept {
+            self.note_core_only(pts);
+        }
+        self.drain_front(next);
+        // The mark over the new front carries the next AU's PTS; `pending_pts` is the fallback.
+        // A drained buffer's offset-0 mark is still the emitted AU's: invalidate it, or a later
+        // PTS-less PES would reuse that stale PTS.
+        self.pending_pts = if self.acc.is_empty() {
+            PTS_UNSET
+        } else {
+            self.front_pts()
+        };
     }
 
     /// PTS for the access unit at the front of the buffer: the facts of the
@@ -290,6 +342,12 @@ impl DtsParser {
     fn front_source(&self) -> Option<crate::pes::SourcePos> {
         self.acc.front().source
     }
+}
+
+// Whether the bytes left out behind a core are extension data: not alignment padding, nor the
+// first bytes of the next core's syncword.
+fn is_lost_extension(skipped: &[u8]) -> bool {
+    skipped.iter().any(|&b| b != 0) && !DTS_CORE_SYNC.starts_with(skipped)
 }
 
 /// Loop control for the EXSS-only helpers; `NotExss` = no EXSS present.
@@ -330,26 +388,25 @@ const PTS_UNSET: i64 = -1;
 
 impl CodecParser for DtsParser {
     fn parse(&mut self, pes: &PesPacket) -> Vec<Frame> {
-        // A PTS-less PES after a gap continues from the pre-gap projection, not 0. Best
-        // effort: the lost span is unknown, so such a PES lands early by the gap's length.
-        let gap_carry = if self.next_pts_ns != PTS_UNSET {
-            self.next_pts_ns
-        } else {
-            self.continuation_base_ns()
-        };
-        // B1: a concealed/lost gap means the buffered DTS AU is TRUNCATED; splicing
-        // post-gap bytes onto it corrupts the framing. Drop the partial AU and its
-        // PTS marks (DTS frames independently resync, unlike TrueHD/MLP).
+        let mut frames = Vec::new();
+        let mut gap_carry = 0;
+        // B1: packets were lost before this PES. A complete unit still held is emitted; a
+        // truncated one is dropped, never joined to post-gap bytes.
         if pes.discontinuity {
-            self.acc.clear();
+            frames = self.flush_tail();
+            // A PTS-less PES after a gap continues from the pre-gap projection, not 0: early by
+            // the gap's length, which is unknown.
+            gap_carry = if self.next_pts_ns != PTS_UNSET {
+                self.next_pts_ns
+            } else {
+                self.continuation_base_ns()
+            };
             self.pending_pts = PTS_UNSET;
-            // A concealed gap is a timeline discontinuity: let the post-gap AU
-            // re-base to its own PES PTS rather than the pre-gap cursor.
             self.next_pts_ns = PTS_UNSET;
             self.last_front_pts = PTS_UNSET;
         }
         if pes.data.is_empty() {
-            return Vec::new();
+            return frames;
         }
         // A PES with no PTS (rare for audio, but legal) must NOT reset the
         // timeline to 0 — continue from the most recent known base.
@@ -372,12 +429,15 @@ impl CodecParser for DtsParser {
         // Mark where THIS PES's bytes begin, with its PTS: the emitted AU takes
         // the PTS of the PES covering its first byte (see `front_pts`), so an AU
         // whose core arrived earlier keeps that timestamp over later extensions.
+        let before = self.acc.len();
         self.acc.push_with(
             &pes.data,
             super::pesbuf::PesFacts::of(pes).with_pts_ns(pts_ns),
         );
-
-        let mut frames = Vec::new();
+        // `PesBuf` dropped its oldest bytes: the offset no longer fits.
+        if self.acc.len() != before + pes.data.len() {
+            self.no_core_below = 0;
+        }
 
         loop {
             if self.exss_only {
@@ -388,7 +448,7 @@ impl CodecParser for DtsParser {
             }
             // Resync to the first candidate core sync; drop leading junk and any run of
             // bogus (implausibly sized) syncs in ONE drain rather than 4 bytes at a time.
-            let Some(start) = first_core_candidate(self.acc.as_slice(), 0) else {
+            let Some(start) = self.next_core() else {
                 if !self.core_seen {
                     match self.probe_exss_only() {
                         Step::Continue => continue,
@@ -435,11 +495,15 @@ impl CodecParser for DtsParser {
                 NextCore::Found { end, ext_clean } => (end, ext_clean),
                 NextCore::NeedMore if self.acc.len() <= MAX_AU_BYTES => break,
                 NextCore::NeedMore => {
-                    // A candidate boundary isn't fully buffered; normally wait, but
-                    // past the AU cap apply the same force-flush as `None` so a
-                    // crafted stream can't grow `buf` without bound.
-                    forced = true;
-                    (self.acc.len(), true)
+                    // Past the AU cap the declared size is not believed: end at the next core in
+                    // the buffer, or without one flush, so crafted input can't grow `acc`.
+                    match scan_for_next_core(self.acc.as_slice(), core_size, false) {
+                        NextCore::Found { end, ext_clean } => (end, ext_clean),
+                        _ => {
+                            forced = true;
+                            (self.acc.len(), false)
+                        }
+                    }
                 }
                 NextCore::None => {
                     // No next core sync yet: trailing extension PES packets may
@@ -449,7 +513,9 @@ impl CodecParser for DtsParser {
                         break;
                     }
                     forced = true;
-                    (self.acc.len(), true)
+                    // Damage behind the core is not passed off as its extension: same rule as EOS.
+                    let end = self.acc.len();
+                    (end, final_au_end(self.acc.as_slice(), core_size) == end)
                 }
             };
 
@@ -457,28 +523,7 @@ impl CodecParser for DtsParser {
             // the clean core ALONE (lossy) and drain past it to the next core; an
             // unsizeable-but-recognized extension is kept in full (lossless).
             let emit_end = if ext_clean { au_end } else { core_size };
-            let au: Vec<u8> = self.acc.as_slice()[..emit_end].to_vec();
-            // The AU's own core PES PTS, stamped monotonically: honored when it
-            // advances past the running clock (UHD, one AU per PES), but never
-            // allowed to collide with the previous AU (DVD, several cores per PES).
-            let dur_ns = dts_core_duration_ns(&au) as i64;
-            // Advance the PTS clock BEFORE the decodability gate, so a dropped AU
-            // still advances the timeline like an emitted one (gap, not shift).
-            // `emit_or_drop` decides whether to actually push it.
-            let au_pts = self.stamp_pts(self.front_pts(), dur_ns);
-            // Read BEFORE draining: after the drain the front is the NEXT
-            // unit's packet, not this one's.
-            let au_src = self.front_source();
-            self.emit_or_drop(au, au_pts, dur_ns, au_src, &mut frames);
-            self.drain_front(au_end);
-            // After draining, the mark over the new front carries the next AU's PTS;
-            // `pending_pts` is the fallback when none survives. A fully drained buffer
-            // has no live front, so its offset-0 mark is the just-emitted AU's — invalidate rather than keep that stale PTS as a fallback for a later PTS-less PES.
-            self.pending_pts = if self.acc.is_empty() {
-                PTS_UNSET
-            } else {
-                self.front_pts()
-            };
+            self.emit_front(core_size, emit_end, au_end, &mut frames);
             if forced {
                 // Safety-valve flush: the next AU's real core PES hasn't arrived,
                 // so invalidate the PTS rather than inherit this non-core PES's.
@@ -490,7 +535,7 @@ impl CodecParser for DtsParser {
         // marks with them. `drain` deliberately keeps the mark covering the new
         // front — correct while bytes remain, stale once none do.
         if self.acc.is_empty() {
-            self.acc.clear();
+            self.clear_acc();
         }
 
         frames
@@ -498,6 +543,9 @@ impl CodecParser for DtsParser {
 
     fn flush(&mut self) -> Vec<Frame> {
         let out = self.flush_tail();
+        if self.core_only > 0 {
+            tracing::warn!(target: "mux", "dts: {} access unit(s) kept as lossy core only: extension data damaged", self.core_only);
+        }
         // Aggregate drop report at end-of-stream (warn-level, always visible).
         self.tally.log_summary();
         out
@@ -509,35 +557,22 @@ impl CodecParser for DtsParser {
 }
 
 impl DtsParser {
-    // Emits the final buffered AU (core + extensions, gated through the decodability check) at
-    // end of stream.
+    // Emits the buffered access units at end of stream or before a gap. Usually one; more when
+    // a damaged extension size had the parser waiting over later cores.
     fn flush_tail(&mut self) -> Vec<Frame> {
-        if find_sync(self.acc.as_slice(), &DTS_CORE_SYNC) != Some(0)
-            || self.acc.len() < CORE_HEADER_MIN_BYTES
-        {
-            self.acc.clear();
-            return Vec::new();
-        }
-        let core_size = dts_core_frame_size(self.acc.as_slice());
-        // `dts_core_frame_size` returns a 14-bit `fsize + 1` (never 0), so the
-        // old `== 0` check was dead; reject a sub-minimum core like `parse()`.
-        if core_size < MIN_CORE_FRAME_BYTES || self.acc.len() < core_size {
-            self.acc.clear();
-            return Vec::new();
-        }
-        // A trailing core sync at EOS opens a NEW access unit that never completed
-        // (a complete next core would have closed this AU during parse()), so it is
-        // truncated — drop it rather than splice onto the final AU; real trailing extensions are kept.
-        let emit_end = final_au_end(self.acc.as_slice(), core_size);
-        // The final AU's PTS is the PES covering the buffer front (its core's
-        // PES). Fall back to pending_pts, clamping the sentinel to 0.
-        let au = self.acc.as_slice()[..emit_end].to_vec();
-        let dur_ns = dts_core_duration_ns(&au) as i64;
-        let pts_ns = self.stamp_pts(self.front_pts(), dur_ns);
-        let src = self.front_source();
-        self.acc.clear();
         let mut out = Vec::new();
-        self.emit_or_drop(au, pts_ns, dur_ns, src, &mut out);
+        while self.acc.as_slice().starts_with(&DTS_CORE_SYNC) {
+            // 0 for a header that is not fully buffered; a truncated core is never emitted.
+            let core_size = dts_core_frame_size(self.acc.as_slice());
+            if core_size < MIN_CORE_FRAME_BYTES || self.acc.len() < core_size {
+                break;
+            }
+            let emit_end = final_au_end(self.acc.as_slice(), core_size);
+            let next =
+                first_core_candidate(self.acc.as_slice(), emit_end).unwrap_or(self.acc.len());
+            self.emit_front(core_size, emit_end, next, &mut out);
+        }
+        self.clear_acc();
         out
     }
 }
@@ -726,18 +761,21 @@ fn next_core_boundary(buf: &[u8], core_size: usize) -> NextCore {
         return NextCore::NeedMore;
     }
     let mut pos = exss_start(buf, core_size);
+    let ext = pos;
     loop {
         if buf.len() < pos + SYNCWORD_BYTES {
             return NextCore::NeedMore; // need a syncword to identify the next chunk
         }
         if buf[pos..].starts_with(&DTS_HD_EXT_SYNC) {
             match exss_frame_size(&buf[pos..]) {
-                Some(sz) if sz >= SYNCWORD_BYTES => {
+                Some(sz) if (SYNCWORD_BYTES..=MAX_AU_BYTES).contains(&sz) => {
                     if buf.len() < pos + sz {
                         return NextCore::NeedMore; // extension not fully buffered
                     }
                     pos += sz; // skip the whole extension substream precisely
                 }
+                // No access unit is that large: the header is damaged, and so is the region.
+                Some(sz) if sz > MAX_AU_BYTES => return scan_for_next_core(buf, ext, false),
                 // A real extension sync we couldn't size (truncated/unsupported):
                 // heuristic fallback, but the region IS recognized, so keep it.
                 _ => return scan_for_next_core(buf, pos, true),
@@ -757,10 +795,9 @@ fn next_core_boundary(buf: &[u8], core_size: usize) -> NextCore {
             }
             return scan_for_next_core(buf, pos, true); // implausible core — recognized sync, keep
         } else {
-            // GARBAGE at the extension boundary — neither a core nor extension
-            // sync, so the extension region is corrupt: mark ext_clean = false so
-            // the caller emits the clean core alone and drops the garbage.
-            return scan_for_next_core(buf, pos, false);
+            // GARBAGE where a declared extension ends: its size may be the damaged part, so
+            // look for the next core from the first extension on, and emit the clean core alone.
+            return scan_for_next_core(buf, ext, false);
         }
     }
 }
