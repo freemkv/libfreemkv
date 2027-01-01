@@ -222,6 +222,14 @@ pub struct LpcmParser {
     depth: Option<u8>,
     /// Channels and rate of the first packet: what the track declares.
     layout: Option<(usize, u32)>,
+    /// Channels and rate the disc's tables give a DVD track; 0 is unknown.
+    declared: Option<(usize, u32)>,
+    /// The first packet, held while its layout contradicts the tables.
+    held: Option<PesPacket>,
+    /// Header byte 1 of a DVD track whose own layout is not the declared one.
+    dvd_layout: Option<u8>,
+    /// The last packet was dropped for its layout.
+    off_layout: bool,
     /// Packets whose channels or rate are not the first's.
     changes: u64,
     /// A format change has been logged.
@@ -230,7 +238,7 @@ pub struct LpcmParser {
     phase_warned: bool,
     /// A lost low byte has been reported.
     cut_warned: bool,
-    /// Packets left out: a reserved header code, or a Blu-ray layout change (never poisoning).
+    /// Packets left out: a reserved header code, or a layout change (never poisoning).
     tally: super::dropgate::DropTally,
 }
 
@@ -251,6 +259,10 @@ impl LpcmParser {
             bd_layout_byte: None,
             depth: None,
             layout: None,
+            declared: None,
+            held: None,
+            dvd_layout: None,
+            off_layout: false,
             changes: 0,
             format_warned: false,
             phase_warned: false,
@@ -259,7 +271,7 @@ impl LpcmParser {
         }
     }
 
-    /// Packets dropped for a reserved or unsupported LPCM header, or a Blu-ray layout change.
+    /// Packets dropped for a reserved or unsupported LPCM header, or a layout change.
     pub fn dropped_frames(&self) -> u64 {
         self.tally.dropped_frames()
     }
@@ -272,6 +284,32 @@ impl LpcmParser {
     /// DVD-PS LPCM parser (3-byte DVD audio header per PES).
     pub fn new_dvd() -> Self {
         Self::with(false)
+    }
+
+    /// DVD-PS parser for track `a`, checked against the layout the disc's tables declare.
+    pub(crate) fn for_dvd_track(a: &crate::disc::AudioStream) -> Self {
+        let mut p = Self::new_dvd();
+        p.declared = Some((usize::from(a.channels.count()), a.sample_rate.hz() as u32));
+        p
+    }
+
+    // The stream's own layout stands, not the tables'.
+    fn latch_own_layout(&mut self, pes: &PesPacket) {
+        let Some(format) = Format::dvd(&pes.data) else {
+            return;
+        };
+        let (channels, rate) = format.channels_rate();
+        tracing::warn!(target: "mux", pid = pes.pid, channels, rate, "lpcm: the disc's tables give another layout than the audio; the audio's own is used");
+        self.layout = Some((channels, rate));
+        self.dvd_layout = Some(pes.data[1]);
+    }
+
+    // The held packet stood alone with its layout: its header is damaged.
+    fn drop_held(&mut self, pes: &PesPacket) {
+        self.changes += 1;
+        let pts = pes.pts.or(pes.dts).map_or(0, pts_to_ns);
+        self.tally
+            .record_collateral_drop(pts, 0, pes.data.len(), "layout-change");
     }
 
     fn predicted_pts(&self) -> i64 {
@@ -330,8 +368,32 @@ impl CodecParser for LpcmParser {
         let (unit, unit_frames) = format.unit();
         let (channels, rate) = format.channels_rate();
         let ob = format.out_bytes();
-        // A BD track declares the first packet's format; a DVD track's channels and rate come
-        // from the disc's tables.
+        if self.layout.is_none()
+            && let Some((c, r)) = self.declared
+            && ((c != 0 && c != channels) || (r != 0 && r != rate))
+        {
+            // Damage or wrong tables: a second packet with the same layout decides.
+            match self.held.take() {
+                Some(first)
+                    if Format::dvd(&first.data).map(Format::channels_rate)
+                        == Some((channels, rate)) =>
+                {
+                    self.latch_own_layout(&first);
+                    let mut out = self.parse(&first);
+                    out.extend(self.parse(pes));
+                    return out;
+                }
+                Some(first) => self.drop_held(&first),
+                None => {}
+            }
+            self.held = Some(pes.clone());
+            return Vec::new();
+        }
+        if let Some(first) = self.held.take() {
+            self.drop_held(&first);
+        }
+        // A BD track declares the first packet's format; a DVD track's come from the disc's
+        // tables, checked against its packets.
         if self.bd {
             self.bd_layout_byte.get_or_insert(pes.data[2]);
         }
@@ -339,13 +401,12 @@ impl CodecParser for LpcmParser {
         let depth = usize::from(*self.depth.get_or_insert(ob as u8 * 8)) / 8;
         let layout_changed = layout != (channels, rate);
         if (layout_changed || depth != ob) && !std::mem::replace(&mut self.format_warned, true) {
-            tracing::warn!(target: "mux", pid = pes.pid, channels, rate, bits = ob * 8, "LPCM format changed mid-stream; the track keeps the first: another depth is converted; on Blu-ray another channel count or rate is dropped");
+            tracing::warn!(target: "mux", pid = pes.pid, channels, rate, bits = ob * 8, "LPCM format changed mid-stream; the track keeps the first: another depth is converted; another channel count or rate is dropped");
         }
         // Channel count or rate only: another depth is converted, not counted.
         self.changes += u64::from(layout_changed);
-        if self.bd && layout_changed {
+        if layout_changed {
             // Samples in another layout would play as noise.
-            self.carry.clear();
             let frames = (pes.data.len() - hdr) / unit * unit_frames;
             let dur_ns = samples_to_ns(frames as u64, rate);
             let pts = pes
@@ -354,9 +415,17 @@ impl CodecParser for LpcmParser {
                 .map_or_else(|| self.predicted_pts(), pts_to_ns);
             self.tally
                 .record_collateral_drop(pts, dur_ns, pes.data.len(), "layout-change");
-            (self.anchor_ns, self.samples_since_anchor) = (pts.saturating_add(dur_ns), 0);
+            let first_off = !std::mem::replace(&mut self.off_layout, true);
+            if first_off && !self.bd {
+                // One damaged header: its payload still holds the track's blocks.
+                self.skip_payload(pes);
+            } else {
+                self.carry.clear();
+                (self.anchor_ns, self.samples_since_anchor) = (pts.saturating_add(dur_ns), 0);
+            }
             return Vec::new();
         }
+        self.off_layout = false;
         let predicted = self.predicted_pts();
         if Some(format) != self.format || pes.discontinuity {
             self.carry.clear();
@@ -418,10 +487,17 @@ impl CodecParser for LpcmParser {
         }]
     }
 
-    // Nothing is buffered that could be played; report the drops.
     fn flush(&mut self) -> Vec<Frame> {
+        // A lone packet has only its own word for its layout.
+        let out = match self.held.take() {
+            Some(first) => {
+                self.latch_own_layout(&first);
+                self.parse(&first)
+            }
+            None => Vec::new(),
+        };
         self.tally.log_summary();
-        Vec::new()
+        out
     }
 
     fn config_changes(&self) -> u64 {
@@ -432,7 +508,7 @@ impl CodecParser for LpcmParser {
         let depth = self.depth?;
         Some(match self.bd_layout_byte {
             Some(b) => tagged_layout(b, depth),
-            None => [DVD_TAG.as_slice(), &[depth]].concat(),
+            None => [DVD_TAG.as_slice(), &[depth], self.dvd_layout.as_slice()].concat(),
         })
     }
 
@@ -447,7 +523,7 @@ impl CodecParser for LpcmParser {
 /// untagged value falls back to the count-default layout.
 const LAYOUT_TAG: &[u8; 4] = b"BDLP";
 
-/// Tag of a DVD LPCM codec_private (depth only; DVD has no layout byte).
+/// Tag of a DVD LPCM codec_private: depth, then header byte 1 if the tables gave another layout.
 const DVD_TAG: &[u8; 4] = b"DVLP";
 
 /// Tagged codec_private for BD layout byte `b` at output `depth` (16 or 24).
@@ -469,15 +545,27 @@ pub(crate) fn output_depth(cp: Option<&[u8]>) -> u8 {
     let d = cp.and_then(|c| match c.strip_prefix(LAYOUT_TAG.as_slice()) {
         Some(&[_, d]) => Some(d),
         _ => match c.strip_prefix(DVD_TAG.as_slice()) {
-            Some(&[d]) => Some(d),
+            Some(&[d] | &[d, _]) => Some(d),
             _ => None,
         },
     });
     if d == Some(16) { 16 } else { 24 }
 }
 
-/// Correct each BD LPCM track's channels/rate (and a default label) from its parser
-/// layout byte: playlists label every multi-channel LPCM "5.1".
+// Channels and rate a codec_private states: outer `None` when it states none, inner `None`
+// when the code is reserved.
+fn stated_layout(cp: &[u8]) -> Option<Option<(usize, u32)>> {
+    if let Some(b) = layout_byte(cp) {
+        return Some(bd_layout(b >> 4).map(|(c, _)| c).zip(bd_rate(b & 0x0F)));
+    }
+    match cp.strip_prefix(DVD_TAG.as_slice()) {
+        Some(&[_, b]) => Some(Format::dvd(&[0, b, 0]).map(Format::channels_rate)),
+        _ => None,
+    }
+}
+
+/// Correct each LPCM track's channels/rate (and a default label) from the layout its parser
+/// states: playlists label every multi-channel LPCM "5.1".
 pub(crate) fn correct_title_layout(title: &mut crate::disc::DiscTitle) {
     use crate::disc::{AudioChannels, SampleRate, Stream};
     for (i, s) in title.streams.iter_mut().enumerate() {
@@ -485,21 +573,21 @@ pub(crate) fn correct_title_layout(title: &mut crate::disc::DiscTitle) {
         if a.codec != crate::disc::Codec::Lpcm {
             continue;
         }
-        let Some(b) = title
+        let Some(Some((count, hz))) = title
             .codec_privates
             .get(i)
             .and_then(|c| c.as_deref())
-            .and_then(layout_byte)
+            .and_then(stated_layout)
         else {
-            continue;
-        };
-        let (Some((count, _)), Some(hz)) = (bd_layout(b >> 4), bd_rate(b & 0x0F)) else {
             continue;
         };
         // AudioChannels has no 3.0 / 7.0 variant: 3ch (3/0, 2/1) reads "2.1", 7ch "6.1".
         let basic = crate::labels::generate_audio_label(&a.codec, &a.channels, a.secondary);
         a.channels = AudioChannels::from_count(count as u8);
-        a.sample_rate = SampleRate::from_hz(hz);
+        let stated_rate = SampleRate::from_hz(hz);
+        if !matches!(stated_rate, SampleRate::Unknown) {
+            a.sample_rate = stated_rate;
+        }
         if a.label == basic {
             a.label = crate::labels::generate_audio_label(&a.codec, &a.channels, a.secondary);
         }
@@ -516,12 +604,12 @@ pub(crate) fn widen_16(pcm: &[u8]) -> Vec<u8> {
 }
 
 /// Whether the layout in codec_private `cp` is the one `a` declares. A codec_private with
-/// no BD layout byte, and an unknown label, are no mismatch.
+/// no layout, and an unknown label, are no mismatch.
 pub(crate) fn matches_track(cp: &[u8], a: &crate::disc::AudioStream) -> bool {
-    let Some(b) = layout_byte(cp) else {
+    let Some(stated) = stated_layout(cp) else {
         return true;
     };
-    let (Some((channels, _)), Some(rate)) = (bd_layout(b >> 4), bd_rate(b & 0x0F)) else {
+    let Some((channels, rate)) = stated else {
         return false;
     };
     let (label, hz) = (usize::from(a.channels.count()), a.sample_rate.hz() as u32);

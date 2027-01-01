@@ -685,6 +685,9 @@ pub(crate) fn build_demux_state(title: &DiscTitle, format: ContentFormat) -> Dem
             crate::disc::Stream::Audio(a) if a.is_mp2_extension() => {
                 super::codec::parser_for_mp2_extension()
             }
+            crate::disc::Stream::Audio(a) if is_ps && codec == crate::disc::Codec::Lpcm => {
+                Box::new(super::codec::lpcm::LpcmParser::for_dvd_track(a))
+            }
             _ => super::codec::parser_for_codec(codec, None, is_ps),
         };
         parsers.push((pid, parser));

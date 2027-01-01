@@ -1090,7 +1090,7 @@ fn drive_mux_with(
             target: "mux",
             track,
             frames,
-            "in-band codec config changed mid-track; those frames do not match the track header (Blu-ray LPCM drops them, other tracks keep the first config)"
+            "in-band codec config changed mid-track; those frames do not match the track header (LPCM drops them, other tracks keep the first config)"
         );
         if carried.contains(&track) {
             undelivered_streams.push(track);

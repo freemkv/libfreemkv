@@ -522,6 +522,19 @@ pub(crate) fn scan(head: &[u8]) -> Option<Scan> {
                         String::new(),
                     ),
                     s if LPCM_IDS.contains(&s) => {
+                        // Two packets in a row with one layout outvote a damaged first header.
+                        let heads: Vec<&[u8]> = packets
+                            .iter()
+                            .filter(|p| {
+                                p.stream_id == pack::PRIVATE_STREAM_1 && p.sub_stream_id == Some(s)
+                            })
+                            .map(|p| &p.data[..])
+                            .filter(|d| d.len() > 3 && d[1] >> 6 != 3)
+                            .collect();
+                        let es = heads
+                            .windows(2)
+                            .find(|w| (w[0][1] ^ w[1][1]) & 0x37 == 0)
+                            .map_or(&es[..], |w| w[0]);
                         let (ch, rate) = probe_lpcm(es);
                         audio(pid, Codec::Lpcm, ch, rate, lang, String::new())
                     }
