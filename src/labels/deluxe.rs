@@ -1941,30 +1941,41 @@ struct Table {
     labels: Vec<StreamLabel>,
 }
 
+// What one stored array is when read as a stream list.
+enum Listed {
+    Streams(Table),
+    /// No element is a labelled stream: some other array.
+    Other,
+    /// It holds labelled streams, but of both types or in slots that are not known.
+    Unbound,
+}
+
 // The stream list `array` holds, numbered by the slots its streams state when each states its
-// own; else by position, which needs every element. None for anything but one stream list.
+// own; else by position, which needs every element.
 fn table_of(
     array: &[usize],
     streams: &[Construction],
     slot_kinds: &HashMap<&str, Option<StreamLabelType>>,
     master: &MasterEnumTable,
-) -> Option<Table> {
+) -> Listed {
     let items = array.iter().filter_map(|&i| streams.get(i));
     let Interpreted { labels, .. } = interpret(items, slot_kinds, master);
-    let kind = labels.first()?.0.stream_type;
+    let Some(kind) = labels.first().map(|(l, _)| l.stream_type) else {
+        return Listed::Other;
+    };
     if labels.iter().any(|(l, _)| l.stream_type != kind) {
-        return None;
+        return Listed::Unbound;
     }
     // Labelled streams only: one without a label may repeat a labelled slot.
     let stated: Vec<Option<i32>> = labels.iter().map(|&(_, n)| n).collect();
     let stated = states_slots(&stated);
     if !stated && array.iter().any(|&i| i >= streams.len()) {
-        return None;
+        return Listed::Unbound;
     }
     let mut labels: Vec<StreamLabel> = labels.into_iter().map(|l| at_slot(l, stated)).collect();
     // Two titles may store one list in different orders.
     labels.sort_by_key(|l| l.stream_number);
-    Some(Table { kind, labels })
+    Listed::Streams(Table { kind, labels })
 }
 
 fn same_label(a: &StreamLabel, b: &StreamLabel) -> bool {
@@ -1987,18 +1998,19 @@ fn title_labels(
     mut slots_of: impl FnMut(u32) -> Option<Slots>,
 ) -> (Vec<StreamLabel>, bool, [bool; 2]) {
     let kinds = slot_kinds(streams);
-    let mut tables: BTreeMap<usize, Option<Table>> = BTreeMap::new();
+    let mut tables: BTreeMap<usize, Listed> = BTreeMap::new();
     for &id in titles.iter().flat_map(|t| &t.arrays) {
         tables.entry(id).or_insert_with(|| {
             arrays
                 .get(id)
-                .and_then(|a| table_of(a, streams, &kinds, master))
+                .map_or(Listed::Other, |a| table_of(a, streams, &kinds, master))
         });
     }
     let mut sorted: Vec<&TitleTables> = titles.iter().collect();
     sorted.sort_by_key(|t| t.playlist);
 
     let mut exact = true;
+    let mut unbound = 0usize;
     let mut used: [Vec<usize>; 2] = Default::default();
     let mut bound: BTreeMap<(u8, String, u16), Option<StreamLabel>> = BTreeMap::new();
     // The last playlist asked for, its slots split by type.
@@ -2020,8 +2032,13 @@ fn title_labels(
             if !done.insert((title.playlist, id)) {
                 continue;
             }
-            let Some(table) = tables.get(&id).and_then(Option::as_ref) else {
-                continue;
+            let table = match tables.get(&id) {
+                Some(Listed::Streams(table)) => table,
+                Some(Listed::Unbound) => {
+                    unbound += 1;
+                    continue;
+                }
+                _ => continue,
             };
             let tag = usize::from(super::type_tag(table.kind));
             used[tag].push(id);
@@ -2075,6 +2092,13 @@ fn title_labels(
         }
     }
 
+    if unbound > 0 {
+        tracing::info!(
+            unbound,
+            "deluxe: a title's array is not one stream list; not bound to its playlist"
+        );
+    }
+
     // Many titles can share one array: compare it once.
     for ids in &mut used {
         ids.sort_unstable();
@@ -2084,9 +2108,10 @@ fn title_labels(
     let has_bound = [0u8, 1].map(|tag| bound.iter().any(|(k, v)| k.0 == tag && v.is_some()));
     let mut out: Vec<StreamLabel> = bound.into_values().flatten().collect();
     for (ids, has_bound) in used.iter().zip(has_bound) {
-        let mut lists = ids
-            .iter()
-            .filter_map(|id| tables.get(id).and_then(Option::as_ref));
+        let mut lists = ids.iter().filter_map(|id| match tables.get(id) {
+            Some(Listed::Streams(t)) => Some(t),
+            _ => None,
+        });
         let Some(first) = lists.next() else {
             continue;
         };
