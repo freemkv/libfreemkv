@@ -29,6 +29,19 @@ fn a_refused_writer_thread_is_an_error_and_leaves_no_image() {
     );
 }
 
+// `write_image` whose parent-directory flush is `sync_dir`.
+fn write_image_with(
+    reader: &mut dyn SectorSource,
+    dest: &Path,
+    total_sectors: u32,
+    ctx: &Ctx,
+    sync_dir: fn(&Path) -> std::io::Result<()>,
+) -> Result<u64> {
+    write_image_to(reader, dest, total_sectors, ctx, |p| {
+        Ok(IsoSink::create(p)?.with_dir_sync(sync_dir))
+    })
+}
+
 /// A source that yields a deterministic byte per sector, so the written
 /// image can be checked positionally rather than just by length.
 struct PatternSource {

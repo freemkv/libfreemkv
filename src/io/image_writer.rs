@@ -35,32 +35,22 @@ pub fn write_image(
     total_sectors: u32,
     ctx: &Ctx,
 ) -> Result<u64> {
-    write_image_with(
-        reader,
-        dest,
-        total_sectors,
-        ctx,
-        crate::io::fsync::dir_checked,
-    )
+    write_image_to(reader, dest, total_sectors, ctx, IsoSink::create)
 }
 
-// `sync_dir` is a seam so tests can make the parent-directory fsync fail.
-fn write_image_with(
+// `create` is a seam so tests can make the parent-directory fsync fail.
+fn write_image_to(
     reader: &mut dyn SectorSource,
     dest: &Path,
     total_sectors: u32,
     ctx: &Ctx,
-    sync_dir: fn(&Path) -> std::io::Result<()>,
+    create: impl FnOnce(&Path) -> Result<IsoSink>,
 ) -> Result<u64> {
     if total_sectors == 0 {
         return Err(Error::EmptyImage);
     }
-    let mut sink = IsoSink::create(dest)?;
+    let mut sink = create(dest)?;
     sink.set_halt(&ctx.halt);
-    #[cfg(test)]
-    let sink = sink.with_dir_sync(sync_dir);
-    #[cfg(not(test))]
-    let _ = sync_dir;
     let ours = sink.handle();
     let r = copy_out(reader, Box::new(sink), total_sectors, ctx);
     // A failed copy leaves no truncated image at the final name; a halt keeps its partial.
