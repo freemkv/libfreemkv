@@ -1269,12 +1269,19 @@ fn packs_that_read_as_plain_cost_no_key_search() {
 
 // The key found further on does not open the packs in hand.
 #[test]
-fn a_late_title_key_that_fails_on_the_packs_in_hand_is_refused() {
+fn a_late_title_key_that_fails_on_the_packs_in_hand_is_kept_for_the_packs_after_them() {
     let (bare, _) = crate::css::checkable_sectors(&B, 4, 1);
-    let mut reader = late_title([bare, sector(&A, true).0].concat());
-    let mut buf = vec![0; 4 * 2048];
-    let r = reader.read_sectors(PAST_SAMPLE, 4, &mut buf, false);
-    assert!(matches!(r, Err(Error::CssKeyMissing)), "{r:?}");
+    let (next, plain) = sector(&A, true);
+    let mut reader = late_title([bare, next].concat());
+    let mut buf = vec![0xAA; 4 * 2048];
+    reader
+        .read_sectors(PAST_SAMPLE, 4, &mut buf, false)
+        .unwrap();
+    assert!(buf.iter().all(|&b| b == 0), "no key opens them: blanked");
+    reader
+        .read_sectors(PAST_SAMPLE + 4, 1, &mut buf[..2048], false)
+        .unwrap();
+    assert!(buf[..2048] == plain);
 }
 
 // Its sample is clear and the disc's scan budget is spent before it: the scrambled packs the
