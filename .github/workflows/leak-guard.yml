@@ -5,8 +5,9 @@ on:
   push:
     branches: [dev]
   pull_request:
+# A push checks only the commits it brings, so no later push may cancel it: a group per commit.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: true
 jobs:
   leak-guard:
