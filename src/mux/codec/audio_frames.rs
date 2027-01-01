@@ -574,8 +574,9 @@ impl AudioFrames {
         }
     }
 
-    // Time of the frames starting in `data[..end]` and the breaks between them: each chain is walked by header; after a break, the next chain starts at the first
-    // header whose frame chains to another (or reaches `end`).
+    // Time of the frames starting in `data[..end]` and the breaks between them. Each chain is
+    // walked by header; after a break the next one starts at the first header whose frame
+    // chains to another (or reaches `end`).
     fn walk_to(&self, data: &[u8], end: usize) -> (i64, i64) {
         let at = |i: usize| data.get(i..).and_then(self.sync.frame_len);
         let key = |i: usize| data.get(i..i + 4).map(self.sync.fixed);
@@ -672,10 +673,6 @@ impl AudioFrames {
         self.sizes.2 += 1;
     }
 
-    pub fn flush(&mut self) -> Vec<Frame> {
-        self.flush_with(0, |_| None)
-    }
-
     // Before a discontinuity clears the buffer: frame what `header` can size with no more
     // data coming (as at EOS), then drop the rest.
     pub fn drain_before_gap(
@@ -700,11 +697,7 @@ impl AudioFrames {
         min_header: usize,
         header: impl FnMut(&[u8]) -> Option<Header>,
     ) -> Vec<Frame> {
-        let frames = if min_header > 0 {
-            self.frame_buffered(min_header, true, header)
-        } else {
-            Vec::new()
-        };
+        let frames = self.frame_buffered(min_header, true, header);
         self.settle_run();
         self.clear_buf();
         self.tally.log_summary();

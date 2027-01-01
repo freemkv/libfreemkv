@@ -658,10 +658,8 @@ pub fn truehd_au_duration_ns(format_info: u32) -> i64 {
     }
 }
 
-/// First TrueHD major sync found in a demuxed elementary-stream chunk: the
-/// `format_info` word plus the Atmos signal. A single scan that the per-field
-/// helpers below share, so the host probes the bitstream once for channels,
-/// sample rate and Atmos.
+/// First TrueHD major sync found in a demuxed elementary-stream chunk: the `format_info`
+/// word plus the Atmos signal, so one scan answers channels, sample rate and Atmos.
 pub struct TrueHdSyncInfo {
     /// The 32-bit word immediately after the 0xF8726FBA sync (channel masks +
     /// rate nibble). Feed to `truehd_channels` / `truehd_sample_rate_hz`.
@@ -696,19 +694,6 @@ pub fn truehd_sync_info_from_stream(data: &[u8]) -> Option<TrueHdSyncInfo> {
         p += 1;
     }
     None
-}
-
-/// Real sample rate (Hz) from the first major sync in a demuxed chunk, or
-/// `None` if no major sync is found or its rate code is not whitelisted.
-pub fn truehd_sample_rate_from_stream(data: &[u8]) -> Option<u32> {
-    truehd_sync_info_from_stream(data).and_then(|s| truehd_sample_rate_hz(s.format_info))
-}
-
-/// Whether the first major sync in a demuxed chunk carries an Atmos substream.
-/// `None` when no major sync is found or the AU is too short to read the
-/// substream count — callers must treat `None` as "not Atmos" (never label).
-pub fn truehd_is_atmos_from_stream(data: &[u8]) -> Option<bool> {
-    truehd_sync_info_from_stream(data).and_then(|s| s.is_atmos)
 }
 
 #[cfg(test)]

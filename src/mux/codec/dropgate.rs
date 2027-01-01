@@ -52,7 +52,7 @@ impl DropTally {
         self.poisoned
     }
 
-    /// Access units dropped as undecodable so far — surfaced to the CLI/mux.
+    /// Access units dropped as undecodable so far. Reported by [`Self::log_summary`] only.
     pub(crate) fn dropped_frames(&self) -> u64 {
         self.dropped
     }

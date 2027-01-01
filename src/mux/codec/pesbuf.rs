@@ -26,9 +26,9 @@ pub(crate) struct PesFacts {
 }
 
 impl PesFacts {
-    // The facts a PES packet carries, read straight off it. Every parser reads
-    // timestamp/source/discontinuity from PesFacts, never PesPacket directly, so they can't be
-    // mixed.
+    // The facts a PES packet carries, read straight off it. A parser that buffers through
+    // `PesBuf` takes a unit's facts from here, so they never mix two packets. Parsers that
+    // read `PesPacket` themselves (all video, some PTS anchors) keep their own derivation.
     pub(crate) fn of(pes: &PesPacket) -> Self {
         Self {
             pts_ns: pes.pts.or(pes.dts).map(pts_to_ns),

@@ -873,6 +873,14 @@ fn channels_in(data: &[u8]) -> Option<u8> {
     truehd_sync_info_from_stream(data).and_then(|s| truehd_channels(s.format_info))
 }
 
+fn rate_in(data: &[u8]) -> Option<u32> {
+    truehd_sync_info_from_stream(data).and_then(|s| truehd_sample_rate_hz(s.format_info))
+}
+
+fn atmos_in(data: &[u8]) -> Option<bool> {
+    truehd_sync_info_from_stream(data).and_then(|s| s.is_atmos)
+}
+
 #[test]
 fn channels_from_stream_rejects_mlp_sync_0xfb() {
     // 0xF8726FBB is the MLP stream type, NOT TrueHD (0xF8726FBA). Its next
@@ -907,13 +915,13 @@ fn mlp_sync_0xfb_yields_no_sample_rate_or_atmos() {
         truehd_sync_info_from_stream(&data).is_none(),
         "no TrueHD sync info from an MLP major sync"
     );
-    assert_eq!(truehd_sample_rate_from_stream(&data), None);
+    assert_eq!(rate_in(&data), None);
     // TrueHD stream type, identical trailing bytes → the rate IS decoded.
     let mut data = vec![0x00];
     data.extend_from_slice(&0xF872_6FBAu32.to_be_bytes());
     data.extend_from_slice(&0x1000_001Fu32.to_be_bytes());
     data.extend_from_slice(&[0x00; 12]);
-    assert_eq!(truehd_sample_rate_from_stream(&data), Some(96000));
+    assert_eq!(rate_in(&data), Some(96000));
 }
 
 #[test]
@@ -1180,13 +1188,13 @@ fn sample_rate_from_stream_scans_major_sync() {
     let mut data = vec![0xAA, 0xBB];
     data.extend_from_slice(&0xF872_6FBAu32.to_be_bytes());
     data.extend_from_slice(&format_info_with(0x1).to_be_bytes());
-    assert_eq!(truehd_sample_rate_from_stream(&data), Some(96000));
+    assert_eq!(rate_in(&data), Some(96000));
 }
 
 #[test]
 fn sample_rate_from_stream_none_without_sync() {
     let data = vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
-    assert_eq!(truehd_sample_rate_from_stream(&data), None);
+    assert_eq!(rate_in(&data), None);
 }
 
 // --- #3 per-AU duration: family-aware, 48 kHz family byte-identical ---
@@ -1279,14 +1287,14 @@ fn major_sync_with_substreams(num_substreams: u8) -> Vec<u8> {
 fn atmos_true_when_four_substreams() {
     // num_substreams = 4 → byte 16 = 0x40 → Atmos object substream present.
     let data = major_sync_with_substreams(4);
-    assert_eq!(truehd_is_atmos_from_stream(&data), Some(true));
+    assert_eq!(atmos_in(&data), Some(true));
 }
 
 #[test]
 fn atmos_false_when_three_substreams() {
     // num_substreams = 3 (plain 7.1 TrueHD) → byte 16 = 0x30 → not Atmos.
     let data = major_sync_with_substreams(3);
-    assert_eq!(truehd_is_atmos_from_stream(&data), Some(false));
+    assert_eq!(atmos_in(&data), Some(false));
 }
 
 #[test]
@@ -1295,13 +1303,13 @@ fn atmos_none_when_au_too_short_for_substream_byte() {
     // never a false Atmos. Sync at offset 0; only format_info follows.
     let mut data = 0xF872_6FBAu32.to_be_bytes().to_vec();
     data.extend_from_slice(&format_info_with(0x0).to_be_bytes()); // 8 bytes total
-    assert_eq!(truehd_is_atmos_from_stream(&data), None);
+    assert_eq!(atmos_in(&data), None);
 }
 
 #[test]
 fn atmos_none_without_major_sync() {
     let data = vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
-    assert_eq!(truehd_is_atmos_from_stream(&data), None);
+    assert_eq!(atmos_in(&data), None);
 }
 
 #[test]
