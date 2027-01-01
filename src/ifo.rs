@@ -370,6 +370,8 @@ pub struct DvdSubtitleAttr {
 pub(crate) const VMG_MAGIC: &[u8; 12] = b"DVDVIDEO-VMG";
 // TT_SRPT's sector, relative to VIDEO_TS.IFO (u32, VMGI_MAT).
 pub(crate) const VMG_TT_SRPT_PTR: usize = 0xC4;
+// The shortest VMGI the parsers read: to the end of the TT_SRPT pointer.
+pub(crate) const VMG_MIN_LEN: usize = VMG_TT_SRPT_PTR + 4;
 // VMG_CATEGORY is the u32 at 0x22 (libdvdread vmgi_mat_t); its second byte is the region mask.
 const VMG_REGION_MASK_OFFSET: usize = 0x23;
 pub(crate) const VTS_MAGIC: &[u8; 12] = b"DVDVIDEO-VTS";
@@ -555,7 +557,7 @@ pub(crate) fn parse_vmg_with(
     }
 
     // Minimum size: need at least through the TT_SRPT pointer at offset 0xC4
-    if vmg_data.len() < 0xC8 {
+    if vmg_data.len() < VMG_MIN_LEN {
         return Err(Error::IfoParse);
     }
 
