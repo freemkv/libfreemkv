@@ -2,8 +2,8 @@
 //! [`super::writeback::WritebackPipeline`] so large sequential writes (sweep, patch, mux) don't
 //! accumulate unbounded dirty pages before a stalling burst-flush. It implements `Write` and
 //! `Seek` so any call site that wrote to a plain `File` can swap in `WritebackFile` unchanged.
-//! Platform-specific preallocation/durable-flush primitives live in per-OS sibling modules,
-//! dispatched via the cfg-gated `mod` decls below.
+//! Platform-specific preallocation lives in per-OS sibling modules, dispatched via the
+//! cfg-gated `mod` decls below; the durable flush is in `crate::io::flush`.
 
 mod flusher;
 #[cfg(target_os = "linux")]
@@ -85,7 +85,6 @@ pub struct WritebackFile {
     // Releases the reservation (a seam: a release can fail halfway).
     release: fn(&File) -> io::Result<()>,
     // A drop that finds the storage busy releases the reservation on the closing thread.
-    #[allow(dead_code)]
     late_release: bool,
 }
 
@@ -186,7 +185,6 @@ impl WritebackFile {
 
     /// Let a drop that must not wait leave the reservation's release to its closing thread. Only
     /// for a file no later run opens in place: the truncate may come after the drop returned.
-    #[cfg(test)]
     pub(crate) fn release_late(&mut self) {
         self.late_release = true;
     }
@@ -296,15 +294,19 @@ impl WritebackFile {
         Ok(w)
     }
 
+    // Whether the release cannot block: nothing in flight, nothing failed.
+    fn trims_now(&self) -> bool {
+        self.flusher.as_ref().is_none_or(Flusher::idle)
+            && !self.sync_failed
+            && self.pipeline.trims_cheaply()
+            && self.check_writeback().is_ok()
+    }
+
     // Release the reservation past EOF; `hinted` is set only off network folders. Skipped
     // once degraded, failed or mid-flush: the setattr could then be a halt-blind wait.
     // A failure only warns, unless it left the file with another length.
     fn release_reservation(&mut self) -> io::Result<()> {
-        let quiet = self.flusher.as_ref().is_none_or(Flusher::idle);
-        let clean = quiet
-            && !self.sync_failed
-            && self.pipeline.trims_cheaply()
-            && self.check_writeback().is_ok();
+        let clean = self.trims_now();
         if !std::mem::take(&mut self.hinted) || !clean {
             return Ok(());
         }
@@ -517,6 +519,12 @@ impl Drop for WritebackFile {
         if let Some(e) = self.pipeline.error() {
             tracing::error!(target: "mux", error = %e, "WritebackFile dropped with a writeback error");
         }
+        // Busy, not failed: the closing thread below releases the reservation instead.
+        let late = self.late_release
+            && self.hinted
+            && !self.trims_now()
+            && !self.sync_failed
+            && self.check_writeback().is_ok();
         // Muxers close via `flush` + drop, never `sync_all`: release the reservation here too.
         if let Err(e) = self.release_reservation() {
             tracing::error!(target: "mux", error = %e, "WritebackFile closed with a wrong length");
@@ -525,9 +533,18 @@ impl Drop for WritebackFile {
             .into_iter()
             .flatten()
             .collect();
-        let ops = self.ops.clone();
-        let close = move || files.into_iter().for_each(|f| ops.close(f));
-        match self.close_may_hang() {
+        let (ops, release) = (self.ops.clone(), self.release);
+        let close = move || {
+            // The wrapped file comes first.
+            if late
+                && let Some(f) = files.first()
+                && let Err(e) = release(f)
+            {
+                tracing::warn!(target: "mux", error = %e, "WritebackFile size-hint reservation kept");
+            }
+            files.into_iter().for_each(|f| ops.close(f));
+        };
+        match late || self.close_may_hang() {
             true => crate::io::bounded::close_aside(close),
             false => close(),
         }
