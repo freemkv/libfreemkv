@@ -5056,7 +5056,8 @@ fn video_source(video: &[(u32, u64)]) -> Vec<u8> {
 #[test]
 fn a_remux_declares_the_sources_coded_size() {
     type Size = (u64, u64);
-    let cases: [(Size, Option<Size>, (u32, u32, u32, u32)); 5] = [
+    type Written = (u32, u32, u32, u32);
+    let cases: [(Size, Option<Size>, Written); 5] = [
         ((1920, 800), None, (1920, 800, 1920, 800)),
         ((1280, 544), None, (1280, 544, 1280, 544)),
         ((1440, 1080), Some((1920, 1080)), (1440, 1080, 1920, 1080)),

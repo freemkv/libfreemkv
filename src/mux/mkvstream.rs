@@ -102,13 +102,14 @@ pub fn probe_mkv(mut r: impl Read) -> io::Result<MkvProbe> {
 pub fn probe_mkv_with_cues(r: impl Read + io::Seek) -> io::Result<MkvProbe> {
     let mut r = io::BufReader::new(r);
     r.seek(io::SeekFrom::Start(0))?;
-    let mut probe = parse_mkv_header(&mut r, false)?.probe;
-    r.seek(io::SeekFrom::Start(0))?;
-    let last_cue_ticks = last_cue_ticks(&mut r).map_err(|e| match e.kind() {
-        // Cut short: a fault of the file, not of the storage.
+    // Cut short: a fault of the file, not of the storage.
+    let cut = |e: io::Error| match e.kind() {
         io::ErrorKind::UnexpectedEof => crate::error::Error::MkvSourceInvalid.into(),
         _ => e,
-    })?;
+    };
+    let mut probe = parse_mkv_header(&mut r, false).map_err(cut)?.probe;
+    r.seek(io::SeekFrom::Start(0))?;
+    let last_cue_ticks = last_cue_ticks(&mut r).map_err(cut)?;
     probe.last_cue_secs =
         last_cue_ticks.map(|t| t as f64 * probe.timestamp_scale as f64 / 1_000_000_000.0);
     Ok(probe)
@@ -336,9 +337,9 @@ struct ReadState {
     /// Block can carry many frames (RFC 9559 §10.3) while `Stream::read` yields
     /// one at a time, so the surplus waits here.
     pending: std::collections::VecDeque<crate::pes::PesFrame>,
-    /// Units dropped on read-back: `BlockAdditions` (a 3D rip's dependent view, which `PesFrame`
-    /// cannot carry), BlockGroups without a Block, malformed or unusable blocks, frames that do not
-    /// inflate, and a missing end of file. Reported by `errors()`.
+    /// Units dropped on read-back: `BlockAdditions` of a track with a known codec (a 3D rip's
+    /// dependent view, which `PesFrame` cannot carry), BlockGroups without a Block, malformed or
+    /// unusable blocks, frames that do not inflate, and a missing end of file. See `errors()`.
     lost_units: u64,
     /// Bytes of the units in `lost_units`. Reported by `lost_bytes()`.
     lost_unit_bytes: u64,
@@ -1779,9 +1780,9 @@ impl crate::pes::PesSource for MkvStream {
         true // MKV has all headers upfront in the EBML header
     }
 
-    // Units dropped on read-back: `BlockAdditions` (e.g. a 3D MVC dependent view), Block-less
-    // BlockGroups, malformed blocks, blocks of undeclared or undecodable tracks, frames that do
-    // not inflate, and a missing end of file. `0` for the write side / sources with none.
+    // Units dropped on read-back: `BlockAdditions` of a known codec (e.g. a 3D dependent view),
+    // Block-less BlockGroups, malformed blocks, blocks of undeclared or undecodable tracks, frames
+    // that do not inflate, a missing end of file. `0` for the write side / sources with none.
     fn errors(&self) -> u64 {
         match self.mode {
             Mode::Read(ref rs) => rs.lost_units,
@@ -2218,13 +2219,12 @@ fn read_chapters_buf(r: &mut impl Read, size: u64) -> io::Result<Vec<u8>> {
 /// (start time + first ChapString, else a 1-based index) from a Chapters
 /// body, skipping hidden and disabled atoms.
 fn parse_chapters(body: &[u8]) -> io::Result<Vec<Chapter>> {
-    let mut editions: Vec<(bool, Vec<Chapter>)> = Vec::new();
-    let mut over = 0u64;
+    let mut editions: Vec<(bool, Vec<Chapter>, u64)> = Vec::new();
     for_each_child(&mut &body[..], body.len() as u64, |r, cid, cs| {
         if cid != ebml::EDITION_ENTRY {
             return skip_bytes(r, cs);
         }
-        let (mut is_default, mut out) = (false, Vec::<Chapter>::new());
+        let (mut is_default, mut out, mut over) = (false, Vec::<Chapter>::new(), 0u64);
         for_each_child(r, cs, |r, cid, cs| match cid {
             ebml::EDITION_FLAG_DEFAULT => {
                 is_default = read_uint_bounded(r, cs)? != 0;
@@ -2270,9 +2270,13 @@ fn parse_chapters(body: &[u8]) -> io::Result<Vec<Chapter>> {
             }
             _ => skip_bytes(r, cs),
         })?;
-        editions.push((is_default, out));
+        editions.push((is_default, out, over));
         Ok(())
     })?;
+    let pick = editions.iter().position(|e| e.0).unwrap_or(0);
+    let Some((_, chapters, over)) = editions.into_iter().nth(pick) else {
+        return Ok(Vec::new());
+    };
     if over > 0 {
         tracing::warn!(
             target: "mux",
@@ -2281,12 +2285,7 @@ fn parse_chapters(body: &[u8]) -> io::Result<Vec<Chapter>> {
             "MKV chapters past the limit are left out"
         );
     }
-    let pick = editions.iter().position(|e| e.0).unwrap_or(0);
-    Ok(editions
-        .into_iter()
-        .nth(pick)
-        .map(|e| e.1)
-        .unwrap_or_default())
+    Ok(chapters)
 }
 
 /// Largest valid 13-bit MPEG-TS PID.
