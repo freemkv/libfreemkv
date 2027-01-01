@@ -351,7 +351,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
             // Entries the box lost start after the last held one. Its run holds to the end only if
             // the samples run out in the last chunk; else only its first chunk is certain.
             let stsc_cut = stsc_box.is_some_and(|b| be32(b, 4) as usize > stsc.len());
-            let n = match runs.last() {
+            let kept = match runs.last() {
                 Some(&(entry, start, end, per))
                     if stsc_cut
                         && entry + 1 == stsc.len()
@@ -362,14 +362,21 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 }
                 _ => n,
             };
-            let sizes = table.parse(n);
-            let offsets = sample_offsets(&sizes, &chunk_offsets, &stsc);
+            let mut sizes = table.parse(n);
             // Charged once expanded, kept or not: a dropped track must not leave every later
             // one the same work.
             table_left = table_left.saturating_sub(n);
             if table.fixed {
                 fixed_left = fixed_left.saturating_sub(n);
             }
+            let left_out = sizes
+                .iter()
+                .skip(kept)
+                .map(|&size| u64::from(size))
+                .fold(0u64, u64::saturating_add);
+            sizes.truncate(kept);
+            let n = kept;
+            let offsets = sample_offsets(&sizes, &chunk_offsets, &stsc);
             // Samples past the end of the file are left out, so a truncated file still reads.
             let in_file = sizes
                 .iter()
@@ -403,7 +410,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
                     kept = n,
                     "mp4: stsc is cut short; samples it does not place are left out"
                 );
-                damage.hit(0);
+                damage.hit(left_out.min(file_len));
             }
             let other = other_description_samples(stsd, stsc_box, &runs).min(n as u64);
             if other != 0 {

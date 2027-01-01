@@ -811,9 +811,10 @@ fn repair_far_pictures(samples: &mut [Sample]) -> usize {
     }
     let (timescale, dur) = detect_rate(samples);
     let median = (i64::from(dur) * NS / i64::from(timescale)).max(1);
-    // With 2- and 3-field pictures in turn the median is the 3-field step.
+    // With 2- and 3-field pictures in turn the median is the 3-field step, and the short one
+    // 2/3 of it. Half of it is another rate, not pulldown.
     let frame = short_step(&good)
-        .filter(|s| (median / 2..median / 4 * 3).contains(s))
+        .filter(|s| (median / 5 * 3..median / 4 * 3).contains(s))
         .unwrap_or(median);
     let repaired = bad.len();
     bad.sort_unstable();

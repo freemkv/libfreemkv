@@ -1269,6 +1269,14 @@ impl DemuxSink {
         for t in self.tracks.iter_mut().flatten() {
             match t.settle(zero, stopped.is_some()) {
                 Err(e) if stopped.is_some() || crate::error::is_halt(&e) => {
+                    // The Stop is what is returned: any other failure is only named here.
+                    if !crate::error::is_halt(&e) {
+                        tracing::warn!(
+                            target: "mux",
+                            error = %e,
+                            "demux sink: a track file could not be finished after the Stop"
+                        );
+                    }
                     stopped.get_or_insert(e);
                     continue;
                 }
@@ -1282,7 +1290,17 @@ impl DemuxSink {
             }
         }
         let named = self.apply_delays().and_then(|()| self.write_chapters());
-        stopped.map_or(named, Err)
+        let Some(stop) = stopped else {
+            return named;
+        };
+        if let Err(e) = named {
+            tracing::warn!(
+                target: "mux",
+                error = %e,
+                "demux sink: delays or chapters could not be written after the Stop"
+            );
+        }
+        Err(stop)
     }
 
     /// Write the chapter file(s).

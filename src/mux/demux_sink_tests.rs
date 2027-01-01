@@ -1944,12 +1944,12 @@ fn ns_to_90k(ns: i64) -> u32 {
     sup_clock(crate::mux::codec::ns_to_ticks(ns))
 }
 
-// Storage whose chunk flush takes two seconds.
-struct SlowChunkOps;
+// Storage whose chunk flush takes this long.
+struct SlowChunkOps(std::time::Duration);
 
 impl crate::io::FlushOps for SlowChunkOps {
     fn chunk(&self, _: &File) -> io::Result<()> {
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        std::thread::sleep(self.0);
         Ok(())
     }
     fn range(&self, _: &File, _: u64, _: u64) -> Option<io::Result<()>> {
@@ -1970,6 +1970,7 @@ fn put_on_slow_storage(
     halt: &crate::halt::Halt,
     track: usize,
     chunk: u64,
+    flush_secs: u64,
 ) -> PathBuf {
     let t = sink.tracks[track].as_mut().unwrap();
     let path = t.path.clone();
@@ -1980,7 +1981,7 @@ fn put_on_slow_storage(
         chunk_max: chunk,
         ..Default::default()
     };
-    let ops = std::sync::Arc::new(SlowChunkOps);
+    let ops = std::sync::Arc::new(SlowChunkOps(std::time::Duration::from_secs(flush_secs)));
     let mut w = WritebackFile::with_flush_ops(file, ops, timing).unwrap();
     w.set_flush_progress(progress);
     w.set_halt(halt.clone());
@@ -2002,7 +2003,7 @@ fn a_committed_demux_close_writes_the_tails_after_a_stop() {
     let opts = DemuxOptions::default();
     let mut sink = DemuxSink::open(dir.path(), &title, &opts, Some(&shared)).unwrap();
 
-    let path = put_on_slow_storage(&mut sink, &halt, 0, 1024);
+    let path = put_on_slow_storage(&mut sink, &halt, 0, 1024, 2);
     let t = sink.tracks[0].as_mut().unwrap();
     // Leaves the flusher behind, so the buffered tail has to wait for room.
     t.w.write_all(&[7; 4096]).unwrap();
@@ -2047,12 +2048,12 @@ fn a_stop_on_one_slow_track_still_settles_the_others() {
     let opts = DemuxOptions::default();
     let mut sink = DemuxSink::open(dir.path(), &title, &opts, Some(&shared)).unwrap();
 
-    put_on_slow_storage(&mut sink, &halt, 0, 1024);
+    put_on_slow_storage(&mut sink, &halt, 0, 1024, 30);
     // Leaves the flusher behind, so the buffered tail has to wait for room.
     let t = sink.tracks[0].as_mut().unwrap();
     t.w.write_all(&[7; 4096]).unwrap();
-    // Room to spare, but draining it takes the slow drive's two seconds.
-    put_on_slow_storage(&mut sink, &halt, 1, 1 << 20);
+    // Room to spare, but draining it takes the slow drive's 30 seconds.
+    put_on_slow_storage(&mut sink, &halt, 1, 1 << 20, 30);
     sink.write(&PesFrame {
         pts: 600_000_000_000,
         ..plain_frame(vec![7; 100])
@@ -2078,7 +2079,7 @@ fn a_stop_on_one_slow_track_still_settles_the_others() {
         [(900_000, 1), (1_350_000, 0)]
     );
     assert!(!bytes_of(dir.path(), "xml").is_empty(), "chapters");
-    assert!(took < std::time::Duration::from_secs(1), "{took:?}");
+    assert!(took < std::time::Duration::from_secs(15), "{took:?}");
 }
 
 #[test]
