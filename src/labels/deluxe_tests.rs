@@ -4295,8 +4295,11 @@ fn a_title_whose_list_cannot_be_read_did_not_agree() {
         arrays: vec![array],
     };
     let titles = [title(800, 0), title(801, 1)];
-    let (labels, _, _) = title_labels(&streams, &arrays, &titles, &lang_enum_master(), |_| None);
+    let (labels, exact, _) =
+        title_labels(&streams, &arrays, &titles, &lang_enum_master(), |_| None);
     assert!(labels.is_empty(), "{labels:?}");
+    // Nor is what remains rated as exact.
+    assert!(!exact);
 }
 
 // A title with no list of a type says nothing against the lists of the others.
@@ -4331,4 +4334,57 @@ fn a_subtitle_list_may_open_with_an_empty_element() {
         title_labels(&streams, &arrays, &titles, &lang_enum_master(), |_| None);
     assert!(!covered[1], "list order still numbers it");
     assert!(labels.is_empty(), "{labels:?}");
+}
+
+// A damaged JAR folder list may hide the jar that holds the real lists.
+#[test]
+fn a_cut_jar_folder_lowers_the_rating() {
+    use crate::sector::SectorSource as _;
+    use crate::udf::fixture::PART_START;
+    let bind = title_class(&[MAIN], &[(800, 0)], false);
+    let playlist = audio_playlist(b"00001", &ENG_FRA_SPA);
+    let (mut disc, _) = bd_disc(&title_jar(bind, false), &[("00800.mpls", playlist)]);
+    // The JAR folder's File Entry states more than its extents hold.
+    let at = PART_START + 30;
+    let mut icb = [0u8; 2048];
+    disc.read_sectors(at, 1, &mut icb, false).expect("icb");
+    icb[56..64].copy_from_slice(&(1u64 << 20).to_le_bytes());
+    disc.put_bytes(at, &icb);
+    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let r = parse(&mut disc, &udf).expect("deluxe labels");
+    assert_eq!(r.confidence, super::super::Confidence::Medium);
+}
+
+// A class name is the disc's own: what is dropped is counted and said once, short.
+#[test]
+fn dropped_classes_are_logged_once() {
+    let purpose = [
+        "Normal",
+        "Commentary",
+        "PiP",
+        "Trivia",
+        "Descriptive",
+        "Score",
+        "NoForced",
+        "NoForcedDescriptive",
+    ];
+    let pad = "a".repeat(60_000);
+    let names: Vec<String> = (0..300).map(|i| format!("c{i}.class")).collect();
+    let entries: Vec<(&str, Vec<u8>)> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let class = class_with_ldc_strings(&format!("{i}{pad}"), &purpose);
+            (n.as_str(), class)
+        })
+        .collect();
+    let mut archive = open_jar(build_zip(&entries));
+    let (_, events) =
+        crate::testlog::capture(|| identify_master_enums(&mut archive, &mut unbounded()));
+    let dropped: Vec<_> = events
+        .iter()
+        .filter(|e| e.message().contains("dropping class"))
+        .collect();
+    assert_eq!(dropped.len(), 1, "{}", dropped.len());
+    assert!(dropped[0].fields.iter().all(|(_, v)| v.len() < 300));
 }

@@ -1616,3 +1616,77 @@ fn entries_that_cannot_be_listed_make_the_listing_incomplete() {
     let first = fs.find_dir("/D1").expect("D1");
     assert!(fs.cut_short(first).is_none(), "the first one is whole");
 }
+
+// A folder File Entry that reads but is none costs that folder, however many a lost block holds.
+#[test]
+fn a_lost_block_of_folder_entries_costs_those_folders_only() {
+    let dir = |name: String, icb_lba: u32, files| DirSpec {
+        name,
+        icb_lba,
+        dir_data_lba: icb_lba + 1,
+        files,
+        subdirs: vec![],
+    };
+    let mut subdirs: Vec<DirSpec> = (0..40u32)
+        .map(|i| dir(format!("D{i:02}"), 200 + 2 * i, Vec::new()))
+        .collect();
+    let list = file_with("00000.mpls", 32, 5000, vec![1u8; 2048], false);
+    subdirs.push(dir("PLAYLIST".into(), 30, vec![list]));
+    let mut root = dir(String::new(), 10, Vec::new());
+    root.subdirs = subdirs;
+    let mut disc = MemDisc::new();
+    build_udf_skeleton(&mut disc, 10);
+    lay_dir(&mut disc, &root);
+    for i in 0..40u32 {
+        disc.put_bytes(PART_START + 200 + 2 * i, &[0u8; 2048]);
+    }
+    let fs = read_filesystem(&mut disc).expect("mount");
+    let playlist = fs.find_dir("/PLAYLIST").expect("listed");
+    assert_eq!(playlist.entries.len(), 1);
+    for i in 0..40u32 {
+        let lost = fs.find_dir(&format!("/D{i:02}")).expect("listed");
+        assert!(fs.cut_short(lost).is_some());
+    }
+}
+
+// The size of a file whose File Entry failed once at the mount is asked again for the ranges.
+#[test]
+fn the_ranges_hold_a_file_whose_size_came_late() {
+    use fixture::bad_sector;
+    let mut disc = MemDisc::new();
+    build_udf_skeleton(&mut disc, 10);
+    let dir = |name: &str, icb_lba: u32, files, subdirs| DirSpec {
+        name: name.into(),
+        icb_lba,
+        dir_data_lba: icb_lba + 1,
+        files,
+        subdirs,
+    };
+    let ifo = file_with("VIDEO_TS.IFO", 30, 500, vec![7u8; 2048], false);
+    let video_ts = dir("VIDEO_TS", 20, vec![ifo], Vec::new());
+    lay_dir(&mut disc, &dir("", 10, Vec::new(), vec![video_ts]));
+    let mut src =
+        FaultyDisc::new(disc, &[PART_START + 30], bad_sector, 0).after(AfterFault::Clears);
+    let fs = read_filesystem(&mut src).expect("mount");
+    let ranges = fs.metadata_sector_ranges(&mut src).expect("ranges");
+    let at = PART_START + 500;
+    assert!(
+        ranges.iter().any(|&(s, n)| (s..s + n).contains(&at)),
+        "{ranges:?}"
+    );
+}
+
+// A file left out of the ranges because its extents cannot be read is said.
+#[test]
+fn a_file_left_out_of_the_ranges_is_said() {
+    use fixture::bad_sector;
+    let fs = fs_of(0, 1, vec![file("F", 5)]);
+    let mut src = FaultyDisc::new(MemDisc::new(), &[5], bad_sector, 0);
+    let (ranges, events) = crate::testlog::capture(|| fs.metadata_sector_ranges(&mut src));
+    ranges.expect("ranges");
+    let warns = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.target == "freemkv::udf")
+        .count();
+    assert_eq!(warns, 1, "{events:?}");
+}

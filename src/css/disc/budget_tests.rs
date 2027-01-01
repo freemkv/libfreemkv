@@ -766,3 +766,25 @@ fn a_scan_for_a_hidden_vob_says_if_it_missed_sectors() {
     assert_eq!(warns.len(), 1, "{events:?}");
     assert_eq!(warns[0].field("missed"), Some("true"), "{events:?}");
 }
+
+// A key from a pack's own crib proves CSS as a scanned one does: later packs left are counted.
+#[test]
+fn a_cribbed_key_proves_css_for_hidden_packs() {
+    use super::tests::{B, C, found, sector};
+    let mut css = hidden_vobs();
+    let (mut first, plain) = sector(&B, true);
+    css.decrypt(PART_START + 50_000, &mut first, &mut DecryptKeys::None)
+        .unwrap();
+    assert!(first == plain);
+    let (wire, _) = sector(&C, false);
+    let mut buf = wire.clone();
+    css.decrypt_scanning(
+        PART_START + 10_012,
+        &mut buf,
+        &mut DecryptKeys::None,
+        &mut |_| found(None),
+    )
+    .unwrap();
+    assert!(buf == wire, "no key may garble it");
+    assert_eq!(css.take_unopened(), 1);
+}

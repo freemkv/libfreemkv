@@ -1895,3 +1895,20 @@ fn damaged_play_items_are_reported_once() {
     let (_, events) = crate::testlog::capture(|| parse(&data).expect("parse"));
     assert_eq!(mpls_warns(&events).len(), 2, "{events:?}");
 }
+
+#[test]
+fn a_play_item_that_ends_before_it_starts_is_reported() {
+    let data = build_mpls(
+        &[(b"00001", 1, 900_000, 450_000)],
+        (0, 0, 0, 0, 0, 0, 0, 0),
+        &[],
+    );
+    let (playlist, events) = crate::testlog::capture(|| parse(&data).expect("parses"));
+    assert!(playlist.truncated);
+    assert_eq!(playlist.play_items.len(), 1);
+    let warns = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN)
+        .count();
+    assert_eq!(warns, 1, "{events:?}");
+}

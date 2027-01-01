@@ -643,3 +643,38 @@ fn zero_padding_at_the_end_is_no_lost_sector() {
     assert!(got.expect("the first") == file);
     assert_eq!(reads, 1);
 }
+
+// The key block starts at the offset in bytes 0..4 and counts its units first (KS-12, KS-14). A
+// copy that lost the sector they lie in ends in zeros, as padding does.
+#[test]
+fn a_key_file_that_lost_its_last_sector_gives_way_to_its_copy() {
+    use crate::error::{Error, Result};
+    let candidates = ["/AACS/Unit_Key_RO.inf", "/AACS/DUPLICATE/Unit_Key_RO.inf"];
+    let mut head = vec![1u8; 2048];
+    head[..4].copy_from_slice(&0x800u32.to_be_bytes());
+    let mut keys = vec![0u8; 2048];
+    keys[..2].copy_from_slice(&1u16.to_be_bytes());
+    keys[48..64].fill(5);
+    let zeros = vec![0u8; 2048];
+    let lost = [head.clone(), zeros.clone()].concat();
+    let whole = [head.clone(), keys.clone()].concat();
+    let read = |first: &[u8], dup: Result<Vec<u8>>| {
+        let mut dup = Some(dup);
+        super::read_first(&candidates, |p| {
+            if p.contains("DUPLICATE") {
+                dup.take().expect("read once")
+            } else {
+                Ok(first.to_vec())
+            }
+        })
+        .expect("a copy")
+    };
+    assert!(read(&lost, Ok(whole.clone())) == whole);
+    // Padding behind a whole key block is no loss: the duplicate is not asked.
+    let padded = [head, keys, zeros.clone(), zeros].concat();
+    assert!(read(&padded, Ok(lost.clone())) == padded);
+    let missing = Error::UdfNotFound {
+        path: String::new(),
+    };
+    assert!(read(&lost, Err(missing)) == lost);
+}
