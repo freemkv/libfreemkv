@@ -19,6 +19,21 @@ pub fn find_start_code(data: &[u8], from: usize) -> Option<usize> {
     memchr::memmem::find(&data[from..], b"\x00\x00\x01").map(|rel| from + rel)
 }
 
+/// Find the next start code at or after `from` whose code byte equals `want`.
+pub(crate) fn find_code(data: &[u8], from: usize, want: u8) -> Option<usize> {
+    let mut pos = from;
+    while let Some(sc) = find_start_code(data, pos) {
+        if sc + 3 >= data.len() {
+            return None;
+        }
+        if data[sc + 3] == want {
+            return Some(sc);
+        }
+        pos = sc + 4;
+    }
+    None
+}
+
 /// Skip past the start code at position `pos`, returning the first byte after
 /// it. Handles both the 3-byte (`00 00 01`) and 4-byte (`00 00 00 01`) forms.
 /// Returns `None` if `pos` does not begin a start code or the buffer is too

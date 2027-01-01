@@ -341,22 +341,14 @@ impl CodecParser for HevcParser {
 
             match nal_type {
                 NAL_VPS => {
-                    self.vps.handle(
-                        "hevc",
-                        nal,
-                        set_usable,
-                        &mut inband_vps,
-                        &mut self.oversized_warned,
-                    );
+                    if (self.vps).handle("hevc", nal, set_usable, &mut self.oversized_warned) {
+                        push_length_prefixed(&mut inband_vps, nal);
+                    }
                 }
                 NAL_SPS => {
-                    self.sps.handle(
-                        "hevc",
-                        nal,
-                        sps_usable,
-                        &mut inband_sps,
-                        &mut self.oversized_warned,
-                    );
+                    if (self.sps).handle("hevc", nal, sps_usable, &mut self.oversized_warned) {
+                        push_length_prefixed(&mut inband_sps, nal);
+                    }
                 }
                 NAL_PPS => {
                     // Store the PPS under its own id so a later slice's
@@ -368,13 +360,9 @@ impl CodecParser for HevcParser {
                     {
                         *slot = hevc_num_extra_slice_header_bits(nal);
                     }
-                    self.pps.handle(
-                        "hevc",
-                        nal,
-                        set_usable,
-                        &mut inband_pps,
-                        &mut self.oversized_warned,
-                    );
+                    if (self.pps).handle("hevc", nal, set_usable, &mut self.oversized_warned) {
+                        push_length_prefixed(&mut inband_pps, nal);
+                    }
                 }
                 // Drop Access Unit Delimiters: Matroska HEVC frame data
                 // omits AUDs (the container delimits access units), so

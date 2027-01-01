@@ -9,7 +9,7 @@
 
 use super::coding::{CodingType, Mpeg2Coding, PictureInfo};
 use super::decodable::{DropCount, WRAP_NS};
-use super::startcode::find_start_code;
+use super::startcode::{find_code, find_start_code};
 use super::{CodecParser, Frame, pts_to_ns};
 use crate::mux::ts::PesPacket;
 
@@ -664,21 +664,6 @@ fn extract_seq_header(au: &[u8]) -> Option<Vec<u8>> {
         tracing::debug!(target: "mux", bytes = end - b3, "MPEG-2: an oversized sequence header is cut for the track header");
     }
     Some(au[b3..end].to_vec())
-}
-
-/// Find the next start code at or after `from` whose code byte equals `want`.
-fn find_code(data: &[u8], from: usize, want: u8) -> Option<usize> {
-    let mut pos = from;
-    while let Some(sc) = find_start_code(data, pos) {
-        if sc + 3 >= data.len() {
-            return None;
-        }
-        if data[sc + 3] == want {
-            return Some(sc);
-        }
-        pos = sc + 4;
-    }
-    None
 }
 
 /// Parse frame rate code from sequence header.

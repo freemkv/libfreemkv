@@ -9,11 +9,8 @@
 
 use super::coding::{CodingType, PictureInfo};
 use super::decodable::{Need, PictureOut};
-use super::startcode::{BitReader, RbspBytes, find_start_code};
-use super::{
-    CodecParser, Frame, MAX_REASSERT_BYTES, PesPacket, ReassertCredit, kept_set, pts_to_ns,
-    warn_oversized_param_set,
-};
+use super::startcode::{BitReader, RbspBytes, find_code, find_start_code};
+use super::{CodecParser, Frame, ParamSet, PesPacket, ReassertCredit, pts_to_ns};
 
 const SC_SEQUENCE_HEADER: u8 = 0x0F;
 const SC_ENTRY_POINT: u8 = 0x0E;
@@ -91,15 +88,13 @@ fn vc1_picture(frame_rbsp: &[u8], seq_header: Option<&[u8]>) -> Option<Vc1Pic> {
 /// The first sequence header BDU (`00 00 01 0F` up to the next start code) in `es`: a
 /// codec private's BITMAPINFOHEADER extra data, or an access unit.
 pub(crate) fn seq_header_in(es: &[u8]) -> Option<&[u8]> {
-    let mut i = 0;
-    while let Some(pos) = find_start_code(es, i) {
-        if es.get(pos + 3) == Some(&SC_SEQUENCE_HEADER) {
-            let end = find_start_code(es, pos + 4).unwrap_or(es.len());
-            return Some(&es[pos..end]);
-        }
-        i = pos + 4;
-    }
-    None
+    let pos = find_code(es, 0, SC_SEQUENCE_HEADER)?;
+    Some(header_unit(es, pos))
+}
+
+// The header unit that starts at `pos`, up to the next start code.
+fn header_unit(es: &[u8], pos: usize) -> &[u8] {
+    &es[pos..find_start_code(es, pos + 4).unwrap_or(es.len())]
 }
 
 /// Whether access unit `au` codes a reference picture: `Some(true)` for I, P, skipped,
@@ -117,8 +112,7 @@ pub(crate) fn au_is_reference(au: &[u8], seq_header: &mut Option<Vec<u8>>) -> Op
     while let Some(pos) = find_start_code(au, i) {
         match au.get(pos + 3) {
             Some(&SC_SEQUENCE_HEADER) => {
-                let end = find_start_code(au, pos + 4).unwrap_or(au.len());
-                *seq_header = Some(au[pos..end].to_vec());
+                *seq_header = Some(header_unit(au, pos).to_vec());
                 bare = false;
             }
             Some(&SC_ENTRY_POINT) => bare = false,
@@ -137,18 +131,10 @@ pub(crate) fn au_is_reference(au: &[u8], seq_header: &mut Option<Vec<u8>>) -> Op
 }
 
 pub struct Vc1Parser {
-    // First-seen seq_header + entry_point seed MKV codecPrivate. A redefined
-    // body must be emitted IN-BAND at each occurrence, and at every keyframe
+    // A redefined header must be emitted IN-BAND at each occurrence, and at every keyframe
     // when it differs from codecPrivate (SMPTE 421M requirement).
-    seq_header: Option<Vec<u8>>,
-    entry_point: Option<Vec<u8>>,
-    // Currently-ACTIVE body of each type, distinct from the fixed codecPrivate
-    // copies above. Strip/emit is decided against `cur_*`, not the first-seen
-    // copy: switching BACK to the first-seen body is still a change to signal.
-    cur_seq_header: Option<Vec<u8>>,
-    cur_entry_point: Option<Vec<u8>>,
-    width: u32,
-    height: u32,
+    seq: ParamSet,
+    entry: ParamSet,
     /// PTS reordering, and which pictures decode from the pictures this output holds.
     pictures: PictureOut,
     /// A gap was seen and no frame has carried its flag yet.
@@ -171,12 +157,8 @@ impl Default for Vc1Parser {
 impl Vc1Parser {
     pub fn new() -> Self {
         Self {
-            seq_header: None,
-            entry_point: None,
-            cur_seq_header: None,
-            cur_entry_point: None,
-            width: 1920,
-            height: 1080,
+            seq: ParamSet::default(),
+            entry: ParamSet::default(),
             pictures: PictureOut::new(true),
             gap: false,
             held_headers: None,
@@ -212,36 +194,13 @@ struct HeldHeaders {
 const MAX_PRIVATE_HEADER: usize = 0xFFFF;
 
 // The part of a header unit CodecPrivate carries.
-fn private_part(unit: &[u8]) -> Vec<u8> {
-    unit[..unit.len().min(MAX_PRIVATE_HEADER)].to_vec()
+fn private_part(unit: &[u8]) -> &[u8] {
+    &unit[..unit.len().min(MAX_PRIVATE_HEADER)]
 }
 
-// Handle a seq_header or entry_point start-code unit (Annex B raw bytes). Strips the first-seen
-// (codecPrivate-seeding) and redundant copies; emits only a genuine change vs the active body.
-fn handle_header(
-    first: &mut Option<Vec<u8>>,
-    cur: &mut Option<Vec<u8>>,
-    unit: &[u8],
-    warned: &mut bool,
-) -> Option<Vec<u8>> {
-    let is_first = first.is_none();
-    if is_first {
-        first.replace(private_part(unit)); // seeds codecPrivate; stripped here
-    }
-    let changed = cur.as_deref() != Some(unit);
-    if changed {
-        *cur = Some(kept_set(unit));
-    }
-    let oversized = unit.len() > MAX_REASSERT_BYTES;
-    if changed && oversized {
-        warn_oversized_param_set("vc1", unit.len(), warned);
-    }
-    // Strip the seeding occurrence and any unit that doesn't change the active header. An
-    // oversized first unit is not re-asserted later, so it goes out once here.
-    if !changed || (is_first && !oversized) {
-        return None;
-    }
-    Some(unit.to_vec())
+// A first sequence header without a resolution gives way to the first that has one.
+fn has_resolution(sh: &[u8]) -> bool {
+    parse_vc1_resolution(sh).is_some()
 }
 
 impl CodecParser for Vc1Parser {
@@ -262,8 +221,8 @@ impl CodecParser for Vc1Parser {
         // Fall back to DTS only if PTS is absent.
         let mut explicit_pts = pes.pts.or(pes.dts).map(pts_to_ns);
         let mut dts = pes.pts.and(pes.dts).map(pts_to_ns);
-        let mut has_seq_header = false;
-        let mut has_entry_point = false;
+        // Whether a sequence or entry-point header is here.
+        let mut opens = false;
         // BROKEN_LINK and CLOSED_ENTRY: the entry-point header's first two bits (§6.2.1).
         let mut entry_flags: Option<(bool, bool)> = None;
         let mut frame_start: Option<usize> = None;
@@ -284,47 +243,20 @@ impl CodecParser for Vc1Parser {
             let sc_type = data[pos + 3];
             match sc_type {
                 SC_SEQUENCE_HEADER => {
-                    let end = find_start_code(data, pos + 4).unwrap_or(data.len());
-                    let sh = &data[pos..end];
-                    // Try to parse resolution from advanced profile sequence header. A first
-                    // header without one gives way to the first that has it.
-                    let res = parse_vc1_resolution(sh);
-                    let first_bad = self
-                        .seq_header
-                        .as_deref()
-                        .is_some_and(|f| parse_vc1_resolution(f).is_none());
-                    if (self.seq_header.is_none() || first_bad)
-                        && let Some((w, h)) = res
-                    {
-                        self.width = w;
-                        self.height = h;
+                    let sh = header_unit(data, pos);
+                    if (self.seq).handle("vc1", sh, has_resolution, &mut self.oversized_warned) {
+                        redefined_seq = Some(sh.to_vec());
                     }
-                    if let Some(v) = handle_header(
-                        &mut self.seq_header,
-                        &mut self.cur_seq_header,
-                        sh,
-                        &mut self.oversized_warned,
-                    ) {
-                        redefined_seq = Some(v);
-                    }
-                    if first_bad && res.is_some() {
-                        self.seq_header = Some(private_part(sh));
-                    }
-                    has_seq_header = true;
+                    opens = true;
                 }
                 SC_ENTRY_POINT => {
-                    let end = find_start_code(data, pos + 4).unwrap_or(data.len());
                     let b = data.get(pos + 4).copied().unwrap_or(0);
                     entry_flags = Some((b & 0x80 != 0, b & 0x40 != 0));
-                    if let Some(v) = handle_header(
-                        &mut self.entry_point,
-                        &mut self.cur_entry_point,
-                        &data[pos..end],
-                        &mut self.oversized_warned,
-                    ) {
-                        redefined_ep = Some(v);
+                    let ep = header_unit(data, pos);
+                    if (self.entry).handle("vc1", ep, |_| true, &mut self.oversized_warned) {
+                        redefined_ep = Some(ep.to_vec());
                     }
-                    has_entry_point = true;
+                    opens = true;
                 }
                 SC_FRAME
                     // Frame data starts at this start code
@@ -336,7 +268,6 @@ impl CodecParser for Vc1Parser {
             i = pos + 4;
         }
 
-        let mut opens = has_seq_header || has_entry_point;
         if frame_start.is_none() && opens {
             // Headers alone are no frame: they belong to the next picture.
             let h = self.held_headers.get_or_insert_default();
@@ -371,8 +302,8 @@ impl CodecParser for Vc1Parser {
         // The in-band prefix in canonical SMPTE 421M order, seq_header (0x0F) then entry_point (0x0E):
         // each header's redefined body if changed, else at a keyframe the active one.
         let [seq, ep] = self.reassert.take_all([
-            (self.cur_seq_header.as_deref()).filter(|_| keyframe && redefined_seq.is_none()),
-            (self.cur_entry_point.as_deref()).filter(|_| keyframe && redefined_ep.is_none()),
+            (self.seq.cur.as_deref()).filter(|_| keyframe && redefined_seq.is_none()),
+            (self.entry.cur.as_deref()).filter(|_| keyframe && redefined_ep.is_none()),
         ]);
         let mut prefix: Vec<u8> = [
             redefined_seq.as_deref().or(seq),
@@ -383,8 +314,8 @@ impl CodecParser for Vc1Parser {
 
         // An entry-point picture opens a segment; a B before the segment's next anchor is
         // leading (with CLOSED_ENTRY 0 it may predict from the anchor before the entry point).
-        let picture = frame_start
-            .and_then(|fs| vc1_picture(data.get(fs + 4..)?, self.cur_seq_header.as_deref()));
+        let picture =
+            frame_start.and_then(|fs| vc1_picture(data.get(fs + 4..)?, self.seq.cur.as_deref()));
         let need = match picture {
             None => Need::Nothing,
             Some(_) if keyframe => {
@@ -445,8 +376,9 @@ impl CodecParser for Vc1Parser {
     fn codec_private(&self) -> Option<Vec<u8>> {
         // MKV V_MS/VFW/FOURCC requires BITMAPINFOHEADER (40 bytes) + extra codec data.
         // The sequence header + entry point go as extra data after the header.
-        let sh = self.seq_header.as_ref()?;
-        let ep = self.entry_point.as_ref()?;
+        let sh = private_part(self.seq.first.as_ref()?);
+        let ep = private_part(self.entry.first.as_ref()?);
+        let (width, height) = parse_vc1_resolution(sh).unwrap_or((1920, 1080));
 
         let extra_len = sh.len() + ep.len();
         let header_size: u32 = 40 + extra_len as u32;
@@ -455,16 +387,13 @@ impl CodecParser for Vc1Parser {
 
         // BITMAPINFOHEADER (40 bytes, little-endian)
         cp.extend_from_slice(&header_size.to_le_bytes()); // biSize
-        cp.extend_from_slice(&self.width.to_le_bytes()); // biWidth
-        cp.extend_from_slice(&self.height.to_le_bytes()); // biHeight
+        cp.extend_from_slice(&width.to_le_bytes()); // biWidth
+        cp.extend_from_slice(&height.to_le_bytes()); // biHeight
         cp.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
         cp.extend_from_slice(&24u16.to_le_bytes()); // biBitCount
         cp.extend_from_slice(b"WVC1"); // biCompression = "WVC1" FOURCC
-        cp.extend_from_slice(&0u32.to_le_bytes()); // biSizeImage
-        cp.extend_from_slice(&0u32.to_le_bytes()); // biXPelsPerMeter
-        cp.extend_from_slice(&0u32.to_le_bytes()); // biYPelsPerMeter
-        cp.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
-        cp.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+        // biSizeImage, biXPelsPerMeter, biYPelsPerMeter, biClrUsed, biClrImportant
+        cp.extend_from_slice(&[0; 20]);
 
         // Extra codec data: sequence header + entry point (Annex B)
         cp.extend_from_slice(sh);

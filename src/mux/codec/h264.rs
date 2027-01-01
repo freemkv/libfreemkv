@@ -185,22 +185,14 @@ impl CodecParser for H264Parser {
                     if self.sps.cur.as_deref() != Some(nal) {
                         self.order_sps = parse_sps_dts_info(nal).or(self.order_sps);
                     }
-                    self.sps.handle(
-                        "h264",
-                        nal,
-                        sps_usable,
-                        &mut inband_sps,
-                        &mut self.oversized_warned,
-                    );
+                    if (self.sps).handle("h264", nal, sps_usable, &mut self.oversized_warned) {
+                        push_length_prefixed(&mut inband_sps, nal);
+                    }
                 }
                 NAL_PPS if !mvc => {
-                    self.pps.handle(
-                        "h264",
-                        nal,
-                        pps_usable,
-                        &mut inband_pps,
-                        &mut self.oversized_warned,
-                    );
+                    if (self.pps).handle("h264", nal, pps_usable, &mut self.oversized_warned) {
+                        push_length_prefixed(&mut inband_pps, nal);
+                    }
                 }
                 // Access unit delimiters: drop. Matroska H.264 frame data omits
                 // AUDs (the container delimits access units), so keeping them

@@ -155,7 +155,8 @@ pub(crate) fn warn_oversized_param_set(codec: &'static str, bytes: usize, warned
     }
 }
 
-/// One kind of parameter set (SPS, PPS, ...) of an H.264 or HEVC stream.
+/// One kind of parameter set of a video stream: an H.264 or HEVC SPS, PPS or VPS, or a VC-1
+/// sequence or entry-point header.
 #[derive(Default)]
 pub(crate) struct ParamSet {
     /// First-seen body: it seeds the MKV codecPrivate, which a player re-applies at every
@@ -168,17 +169,16 @@ pub(crate) struct ParamSet {
 }
 
 impl ParamSet {
-    /// Take in `nal`; it goes to `inband` unless the decoder has it already. Decided against the
-    /// ACTIVE body, not the codecPrivate one, so a switch back to the first-seen body is still
-    /// told to the decoder.
+    /// Take in `nal`; true when it must go in-band, as the decoder does not have it. Decided
+    /// against the ACTIVE body, not the codecPrivate one, so a switch back to the first-seen body
+    /// is still told to the decoder.
     pub(crate) fn handle(
         &mut self,
         codec: &'static str,
         nal: &[u8],
         usable: fn(&[u8]) -> bool,
-        inband: &mut Vec<u8>,
         warned: &mut bool,
-    ) {
+    ) -> bool {
         let is_first = self.first.is_none();
         let changed = self.cur.as_deref() != Some(nal);
         // A first set that cannot be used gives way to the first one that can.
@@ -199,10 +199,7 @@ impl ParamSet {
         // Strip the seeding occurrence (the decoder gets it from codecPrivate) and any NAL that
         // does not change the active set. An oversized first set is not re-asserted later, so it
         // goes out once here.
-        if !changed || (is_first && !oversized) {
-            return;
-        }
-        push_length_prefixed(inband, nal);
+        changed && (!is_first || oversized)
     }
 }
 
