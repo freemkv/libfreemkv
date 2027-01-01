@@ -1523,7 +1523,8 @@ impl Tally {
 // NV_PCK gives (`[HD]` §4.3.4).
 #[derive(Default)]
 struct HdPacks {
-    bufs: Vec<Vec<u8>>,
+    // Each read, with its first sector.
+    bufs: Vec<(u32, Vec<u8>)>,
     // (index in `bufs`, pack in it, its CPI).
     packs: Vec<(usize, usize, Cpi)>,
     // The Title Key numbers the packs name, sorted.
@@ -1606,7 +1607,7 @@ impl HdPacks {
             *cpi = None;
         }
         self.read |= got >= PACK_LEN;
-        self.bufs.push(buf);
+        self.bufs.push((lba, buf));
         Ok(true)
     }
 
@@ -1615,13 +1616,17 @@ impl HdPacks {
     // passes about once in 2^16.
     fn tally(&self, num: u32, key: &[u8; 16]) -> Tally {
         let mut t = Tally::default();
+        let mut bad = std::collections::HashSet::new();
         let cipher = crate::aacs::crypto::new_cipher_for(key);
         for (b, i, c) in self.packs.iter().filter(|p| p.2.title_key_ptr() == num) {
-            let mut plain = self.bufs[*b][i * PACK_LEN..(i + 1) * PACK_LEN].to_vec();
+            let mut plain = self.bufs[*b].1[i * PACK_LEN..(i + 1) * PACK_LEN].to_vec();
             decrypt_pack_with(&mut plain, &cipher, c);
             match payload_check(&plain) {
                 Some(true) => t.opened += 1,
-                Some(false) => t.failed += 1,
+                // Windows may overlap: one damaged pack is one failure.
+                Some(false) => {
+                    t.failed += usize::from(bad.insert(self.bufs[*b].0.saturating_add(*i as u32)));
+                }
                 None => {}
             }
         }
