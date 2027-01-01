@@ -2331,3 +2331,105 @@ fn a_core_split_behind_an_oversized_extension_survives() {
     assert_eq!(frames[0].data, core);
     assert_eq!(frames[1].data, core);
 }
+
+// Writes FSIZE for a core of `n` bytes, as `make_dts_core` does.
+fn declare(core: &mut [u8], n: usize) {
+    let fsize = n - 1;
+    core[5] = (core[5] & 0xFC) | ((fsize >> 12) & 0x03) as u8;
+    core[6] = ((fsize >> 4) & 0xFF) as u8;
+    core[7] = (core[7] & 0x0F) | (((fsize & 0x0F) << 4) as u8);
+}
+
+fn core_declaring(n: usize) -> Vec<u8> {
+    let mut core = make_dts_core(1006);
+    declare(&mut core, n);
+    core
+}
+
+fn lost_sync_core() -> Vec<u8> {
+    let mut core = make_dts_core(1006);
+    core[..4].fill(0);
+    core
+}
+
+fn assert_slots(frames: &[Frame], slots: &[i64]) {
+    let lens: Vec<usize> = frames.iter().map(|f| f.data.len()).collect();
+    assert_eq!(lens, vec![1006; slots.len()]);
+    let pts: Vec<i64> = frames.iter().map(|f| f.pts_ns).collect();
+    let want: Vec<i64> = slots
+        .iter()
+        .map(|k| pts_to_ns(90_000) + k * DTS_CORE_DUR_NS)
+        .collect();
+    assert_eq!(pts, want);
+}
+
+#[test]
+fn a_core_with_a_false_size_gives_way_to_the_ones_inside_it() {
+    let core = make_dts_core(1006);
+    let data = [core.repeat(2), core_declaring(5102), core.repeat(6)].concat();
+    let mut parser = DtsParser::new();
+    let mut frames = parser.parse(&make_pes(data, Some(90_000)));
+    frames.extend(parser.flush());
+    assert_slots(&frames, &[0, 1, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(parser.dropped_frames(), 1);
+    assert_eq!(parser.dropped_duration_ns(), DTS_CORE_DUR_NS as u64);
+}
+
+#[test]
+fn a_false_core_size_at_the_end_keeps_the_cores_behind_it() {
+    let core = make_dts_core(1006);
+    let data = [core.repeat(2), core_declaring(5102), core.repeat(2)].concat();
+    for gap in [false, true] {
+        let mut parser = DtsParser::new();
+        let mut frames = parser.parse(&make_pes(data.clone(), Some(90_000)));
+        frames.extend(if gap {
+            let mut pes = make_pes(Vec::new(), None);
+            pes.discontinuity = true;
+            parser.parse(&pes)
+        } else {
+            parser.flush()
+        });
+        assert_slots(&frames, &[0, 1, 3, 4]);
+        assert_eq!(parser.dropped_frames(), 1, "gap: {gap}");
+    }
+}
+
+#[test]
+fn a_core_with_a_lost_sync_is_counted() {
+    let core = make_dts_core(1006);
+    for bad in [lost_sync_core(), core_declaring(17)] {
+        let data = [core.repeat(2), bad, core.repeat(2)].concat();
+        let ((frames, dropped), events) = crate::testlog::capture(|| {
+            let mut parser = DtsParser::new();
+            let mut frames = parser.parse(&make_pes(data, Some(90_000)));
+            frames.extend(parser.flush());
+            (frames, parser.dropped_frames())
+        });
+        assert_slots(&frames, &[0, 1, 3, 4]);
+        assert_eq!(dropped, 1);
+        assert!(!events.iter().any(|e| e.message().contains("lossy core")));
+    }
+}
+
+#[test]
+fn a_lost_core_keeps_its_own_pes_timestamp() {
+    let core = make_dts_core(1006);
+    let mut parser = DtsParser::new();
+    let mut frames = parser.parse(&make_pes(core.repeat(2), Some(90_000)));
+    let second = [lost_sync_core(), core.repeat(2)].concat();
+    frames.extend(parser.parse(&make_pes(second, Some(180_000))));
+    frames.extend(parser.flush());
+    let pts: Vec<i64> = frames.iter().map(|f| f.pts_ns).collect();
+    let (a, b, d) = (pts_to_ns(90_000), pts_to_ns(180_000), DTS_CORE_DUR_NS);
+    assert_eq!(pts, [a, a + d, b + d, b + 2 * d]);
+}
+
+#[test]
+fn damaged_cores_at_the_end_are_counted() {
+    let data = [make_dts_core(1006).repeat(2), lost_sync_core().repeat(3)].concat();
+    let mut parser = DtsParser::new();
+    let mut frames = parser.parse(&make_pes(data, Some(90_000)));
+    frames.extend(parser.flush());
+    assert_slots(&frames, &[0, 1]);
+    assert_eq!(parser.dropped_frames(), 3);
+}

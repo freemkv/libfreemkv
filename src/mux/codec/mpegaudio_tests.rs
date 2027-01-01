@@ -585,12 +585,13 @@ fn spec_stream_key() {
 }
 
 #[test]
-fn non_sync_packet_passes_through() {
-    // No 11-bit sync → not a validatable frame → keep (conservative).
+fn a_packet_without_sync_is_no_frame() {
+    // MPEG audio has no headerless form: nothing to emit, and the track says so.
     let mut p = MpegAudioParser::new();
     let f = p.parse(&make_pes(vec![0x00, 0x11, 0x22, 0x33, 0x44], Some(0)));
-    assert_eq!(f.len(), 1);
-    assert_eq!(p.dropped_frames(), 0);
+    assert!(f.is_empty());
+    assert!(p.flush().is_empty());
+    assert_eq!(p.dropped_frames(), 1);
 }
 
 #[test]
@@ -825,4 +826,43 @@ fn a_first_header_running_past_the_packet_is_waited_for() {
     assert!(got.iter().all(|g| g.data == f));
     assert_eq!(got[0].pts_ns, 1_000_000_000);
     assert_eq!(got[1].pts_ns, 1_024_000_000);
+}
+
+#[test]
+fn a_false_bitrate_at_the_end_keeps_the_frames_behind_it() {
+    let mut bad = mp3_frame();
+    bad[2] = 0xE0; // 320 kbit/s: declares 1044 bytes
+    let data = [mp3_frame(), mp3_frame(), bad, mp3_frame()].concat();
+    let mut p = MpegAudioParser::new();
+    let mut f = p.parse(&make_pes(data, Some(90_000)));
+    f.extend(p.flush());
+    let lens: Vec<usize> = f.iter().map(|f| f.data.len()).collect();
+    assert_eq!(lens, [MP3_FRAME_BYTES; 3]);
+    assert_eq!(p.dropped_frames(), 1);
+}
+
+#[test]
+fn a_leading_fragment_is_not_a_frame() {
+    let mut p = MpegAudioParser::new();
+    let mut f = p.parse(&make_pes(vec![0x11; 100], Some(90_000)));
+    f.extend(p.parse(&make_pes(mp3_frame().repeat(2), Some(92_351))));
+    f.extend(p.flush());
+    assert_eq!(f.len(), 2);
+    assert!(f.iter().all(|f| f.data == mp3_frame()));
+    assert_eq!(f[0].pts_ns, pts_to_ns(92_351));
+    assert_eq!(p.dropped_frames(), 0);
+}
+
+#[test]
+fn a_split_second_header_does_not_cost_a_frame() {
+    let frame = mp3_frame();
+    let mut first = vec![0x11; 100];
+    first.extend_from_slice(&frame);
+    first.extend_from_slice(&frame[..2]);
+    let mut p = MpegAudioParser::new();
+    let mut f = p.parse(&make_pes(first, Some(90_000)));
+    f.extend(p.parse(&make_pes(frame[2..].to_vec(), None)));
+    f.extend(p.flush());
+    assert_eq!(f.len(), 2);
+    assert!(f.iter().all(|f| f.data == frame));
 }

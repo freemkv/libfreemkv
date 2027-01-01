@@ -1470,3 +1470,59 @@ fn a_poisoned_track_drops_every_later_unit() {
     assert!(frames.is_empty());
     assert_eq!(parser.dropped_frames(), 205);
 }
+
+// A unit of `words` 16-bit words by its length field, 100 bytes long, failing parity.
+fn unit_with_false_length(words: u16) -> Vec<u8> {
+    let mut bad = vec![0x55u8; 100];
+    bad[0] = 0x10 | (words >> 8) as u8;
+    bad[1] = words as u8;
+    bad
+}
+
+#[test]
+fn a_major_sync_cut_by_the_packet_end_is_waited_for() {
+    let ms = valid_major_sync();
+    let first = [&ms[..], &unit_with_false_length(55), &ms[..12]].concat();
+    let second = [&ms[12..], &valid_normal_au()].concat();
+    let mut parser = TrueHdParser::new();
+    let mut frames = parser.parse(&make_pes(first, Some(90_000)));
+    frames.extend(parser.parse(&make_pes(second, None)));
+    assert_eq!(frames.len(), 3);
+    assert_eq!(parser.dropped_frames(), 1);
+}
+
+#[test]
+fn a_false_length_at_the_end_keeps_the_units_behind_it() {
+    let bad = unit_with_false_length(300);
+    let data = [
+        valid_major_sync(),
+        bad,
+        valid_major_sync(),
+        valid_normal_au(),
+    ]
+    .concat();
+    for gap in [false, true] {
+        let mut parser = TrueHdParser::new();
+        let first = parser.parse(&make_pes(data.clone(), Some(90_000)));
+        assert_eq!(first.len(), 1);
+        let tail = if gap {
+            let mut pes = make_pes(Vec::new(), None);
+            pes.discontinuity = true;
+            parser.parse(&pes)
+        } else {
+            parser.flush()
+        };
+        assert_eq!(tail.len(), 2, "gap: {gap}");
+        assert_eq!(tail[0].pts_ns, pts_to_ns(90_000) + 2 * AU_DURATION_NS);
+        assert_eq!(parser.dropped_frames(), 1);
+    }
+}
+
+#[test]
+fn an_unfinished_unit_at_the_end_is_counted() {
+    let data = [valid_major_sync(), unit_with_false_length(300)].concat();
+    let mut parser = TrueHdParser::new();
+    parser.parse(&make_pes(data, Some(90_000)));
+    parser.flush();
+    assert_eq!(parser.dropped_frames(), 1);
+}

@@ -1605,3 +1605,35 @@ fn dyn_cross_copy_sources_follow_the_tables() {
     assert_eq!(sources(0b01, 0b11, 1, true, 3), [0, -1, 3]);
     assert_eq!(sources(0b00, 0b11, 0, true, 2), [-1, 2]);
 }
+
+// A run that restarts at every frame is no run to wait for.
+#[test]
+fn a_changing_mc_header_does_not_extend_the_look() {
+    let a = frame(with_mc(STEREO_256, MC_3_2_LFE));
+    let b = frame(with_mc(STEREO_256, mc(0b01, 0b00, false)));
+    let mut t = ChannelTracker::default();
+    let settled = [a, b].iter().cycle().take(200).find_map(|f| t.observe(f));
+    assert_eq!(settled, Some(2));
+    assert!(t.evidence().0 <= MAX_FRAMES + 1);
+}
+
+#[test]
+fn other_layers_have_no_layer_ii_size() {
+    for s in [
+        Spec {
+            layer: 0b11,
+            ..STEREO_256
+        },
+        Spec {
+            layer: 0b01,
+            ..STEREO_256
+        },
+        Spec {
+            id: 0,
+            ..STEREO_256
+        },
+    ] {
+        let h = head(s).unwrap();
+        assert_eq!((h.bitrate_kbps, h.frame_bytes()), (None, None));
+    }
+}

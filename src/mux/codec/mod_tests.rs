@@ -150,12 +150,17 @@ fn aac_parser_derives_audio_specific_config_from_first_frame() {
 #[test]
 fn audio_codecs_emit_keyframe_frames() {
     // PES = frame audio: every frame is independently decodable → keyframe.
-    // Aac/Mp2/Mp3/Flac go through their dedicated gating parsers (which pass a
-    // non-sync/too-short payload straight through); Opus uses PassthroughParser.
-    for codec in [Codec::Aac, Codec::Mp2, Codec::Mp3, Codec::Flac, Codec::Opus] {
+    // Aac/Flac go through their dedicated gating parsers (which pass a non-sync/too-short
+    // payload straight through); Opus uses PassthroughParser.
+    for codec in [Codec::Aac, Codec::Flac, Codec::Opus] {
         let mut parser = parser_for_codec(codec, None, false);
         let frames = parser.parse(&pes(Some(0), vec![0x01, 0x02]));
         assert_eq!(frames.len(), 1, "{codec:?}");
         assert!(frames[0].keyframe, "{codec:?} should be keyframe");
     }
+    // MPEG audio has no headerless form: its frame is a real one (417 bytes, 44.1 kHz).
+    let mut frame = vec![0xFF, 0xFB, 0x90, 0x00];
+    frame.resize(417, 0xAA);
+    let frames = parser_for_codec(Codec::Mp3, None, false).parse(&pes(Some(0), frame));
+    assert!(frames.len() == 1 && frames[0].keyframe);
 }
