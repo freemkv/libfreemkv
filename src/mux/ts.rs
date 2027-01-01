@@ -229,6 +229,19 @@ impl PesAssembler {
         }
     }
 
+    // The open PES if it is proven whole: it holds the length it declares, or, with none, its last
+    // packet was stuffed. A loss seen now is not in it. The PES left open is for `drop_partial`.
+    fn take_whole(&mut self, ended: bool) -> Option<PesPacket> {
+        let whole = match self.declared_len {
+            0 => ended,
+            n => self.buffer.len() == n,
+        };
+        if !self.active || self.buffer.is_empty() || self.header_remaining > 0 || !whole {
+            return None;
+        }
+        self.start(None, None, None)
+    }
+
     // Drop the open PES (its data has a hole) and flag the next one; resyncs on the next PUSI.
     fn drop_partial(&mut self) {
         self.buffer.clear();
@@ -598,6 +611,8 @@ impl TsDemuxer {
                 // A concealed unit may have dropped packets from any open PES, leaving a
                 // hole mid-access-unit. Drop it like a mid-PES continuity break and flag
                 // pending so the next completed PES resyncs (mirrors the non-PUSI cc_gap path).
+                let ended = a.ended;
+                completed.extend(a.take_whole(ended));
                 a.drop_partial();
             }
             return;
@@ -614,7 +629,10 @@ impl TsDemuxer {
         // transport_error_indicator: the packet is damaged, so its payload and CC are not
         // trusted. Drop the open PES like a continuity break; the next PUSI resyncs.
         if ts[1] & 0x80 != 0 {
-            self.assemblers[idx as usize].drop_partial();
+            let asm = &mut self.assemblers[idx as usize];
+            let ended = asm.ended;
+            completed.extend(asm.take_whole(ended));
+            asm.drop_partial();
             return;
         }
         // adaptation_field_control == 0b00 is reserved (ISO 13818-1) and
@@ -704,6 +722,7 @@ impl TsDemuxer {
         } else {
             // Non-PUSI continuation.
             if gap {
+                completed.extend(asm.take_whole(ended));
                 // Mid-PES hole: splicing this payload would corrupt the ES. Flag
                 // pending (consumed at the next completed PES) and drop the partial.
                 asm.pending_discontinuity = true;
