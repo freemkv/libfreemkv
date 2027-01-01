@@ -171,6 +171,15 @@ fn lba_out_of_range(e: &Error) -> bool {
         .is_some_and(|s| s.is_illegal_request() && s.asc == 0x21 && s.ascq == 0)
 }
 
+// Live: a read the decrypt stage refused, read again in smaller parts up to its end. The drive
+// reads well, so the adaptive batch keeps its size.
+#[derive(Clone, Copy)]
+struct Narrow {
+    extent: usize,
+    end: u32,
+    batch: u16,
+}
+
 /// One title's extent walk under a [`ReadPolicy`]: each [`next`](Self::next) fills a buffer
 /// with the next chunk (today's read batch for the source kind).
 pub struct ExtentWalk {
@@ -193,6 +202,7 @@ pub struct ExtentWalk {
     last_good: Option<(u32, u32, u16)>,
     // Live: the extent whose rest is proven missing and counted: zeros, no reads.
     absent: Option<usize>,
+    narrow: Option<Narrow>,
     // The zero-filled parts of the last `Recover` chunk: (offset in it, bytes).
     holes: Vec<(u64, u64)>,
     // Recover: sectors lost in a row to an image's I/O errors.
@@ -237,6 +247,7 @@ impl ExtentWalk {
             beyond: 0,
             last_good: None,
             absent: None,
+            narrow: None,
             holes: Vec::new(),
             host_lost: 0,
         })
@@ -514,7 +525,12 @@ impl ExtentWalk {
             }
             // Every read buffer starts on a real on-disc unit boundary: AACS decrypts whole
             // units keyed off the buffer's first bytes.
-            let want = remaining.min(self.adaptive.current() as u32);
+            self.narrow = self
+                .narrow
+                .filter(|n| n.extent == self.idx && self.offset < n.end);
+            let current = self.adaptive.current();
+            let cap = self.narrow.map_or(current, |n| n.batch.min(current));
+            let want = remaining.min(u32::from(cap));
             let sectors: u16 = if align <= 1 {
                 want as u16
             } else if remaining < align {
@@ -537,6 +553,9 @@ impl ExtentWalk {
                     if got >= bytes {
                         self.last_good = Some((start, lba, sectors.min(align as u16)));
                     }
+                    if let Some(n) = self.narrow.as_mut() {
+                        n.batch = n.batch.saturating_mul(2);
+                    }
                     self.commit(buf, lba, got.min(bytes), bytes, skip_errors)?;
                     self.advance(sectors as u32, ext_sectors);
                     return Ok(true);
@@ -547,12 +566,23 @@ impl ExtentWalk {
                     if !past {
                         self.beyond = 0;
                     }
-                    self.adaptive.streak_sectors = 0;
+                    if !matches!(e, Error::DecryptFailed) {
+                        self.adaptive.streak_sectors = 0;
+                    }
                     if matches!(e, Error::DecryptFailed) && !self.refused {
                         self.refused = true;
                         tracing::warn!(target: "freemkv::decrypt", lba, sectors, "no held key opens part of this read; the drive read it");
                     }
                     if (sectors as u32) > align {
+                        if matches!(e, Error::DecryptFailed) {
+                            let end = self.offset.saturating_add(u32::from(sectors));
+                            self.narrow = Some(Narrow {
+                                extent: self.idx,
+                                end: self.narrow.map_or(end, |n| n.end.max(end)),
+                                batch: halve_batch_size(sectors),
+                            });
+                            continue;
+                        }
                         // Shrink until the request itself is smaller, then retry at this LBA.
                         let mut shrunk = None;
                         while let Some(ev) = self.adaptive.on_failure() {
