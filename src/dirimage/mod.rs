@@ -154,7 +154,8 @@ impl DirImage {
         })
     }
 
-    /// UDF volume identifier the image declares (the folder's own name).
+    /// UDF volume identifier the image declares: the folder's own name, `FREEMKV` for a
+    /// drive's root.
     pub fn volume_id(&self) -> &str {
         &self.volume_id
     }

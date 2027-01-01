@@ -797,6 +797,11 @@ pub(super) fn plan(root: &Path) -> Result<Layout> {
     let volume_id = root
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
+        // `.` and `..` have no name of their own; a drive's root has none at all.
+        .or_else(|| {
+            let real = root.canonicalize().ok()?;
+            Some(real.file_name()?.to_string_lossy().into_owned())
+        })
         .unwrap_or_else(|| "FREEMKV".to_string());
     // A 32-byte d-string holds 30 ASCII chars, or 15 UTF-16 units once non-ASCII
     // forces CS0 ID 16. Round-trip through the encoder and the reader so `volume_id`
