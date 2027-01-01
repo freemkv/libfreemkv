@@ -493,12 +493,15 @@ impl UdfFs {
     ) -> Result<Vec<(u32, u32)>> {
         let mut ranges = Vec::new();
 
-        // UDF structure: sector 0 through end of metadata partition
-        // Covers AVDP, VDS, partition descriptor, metadata ICB, FSD, all directories
-        // Both ends are disc-controlled: clamp, and cover the metadata start separately.
+        // Sector 0 through the end of the metadata partition: the volume structures and every
+        // directory. Where that is too far, the structures the mount read, then the partition.
+        // Both ends are disc-controlled.
         let meta_end = self.meta.start().saturating_add(self.metadata_sectors);
-        ranges.push((0, meta_end.min(MAX_STRUCT_SECTORS)));
-        if meta_end > MAX_STRUCT_SECTORS {
+        if meta_end <= MAX_STRUCT_SECTORS {
+            ranges.push((0, meta_end));
+        } else {
+            ranges.extend(self.mount_ranges.iter().copied());
+            ranges.extend(self.meta_file_lba.map(|lba| (lba, 1)));
             ranges.push((
                 self.meta.start(),
                 self.metadata_sectors.min(MAX_STRUCT_SECTORS),
