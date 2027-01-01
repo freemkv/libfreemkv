@@ -28,6 +28,9 @@ pub(crate) enum Need {
     ByPts,
     /// Trailing non-anchor picture: needs one anchor.
     Trailing,
+    /// The second field of the pair the last picture opened: kept exactly when that field was,
+    /// and no anchor of its own.
+    SecondField,
 }
 
 // Most leading pictures assumed where only PTS tells a join (no DTS): no stream bounds how
@@ -86,6 +89,8 @@ pub(crate) struct Decodable {
     gap: bool,
     /// The current random-access picture is the one resumed on after a gap.
     after_gap: bool,
+    /// Whether the last picture (or first field) was kept.
+    last_kept: bool,
     /// Pictures kept and left out, reported by the parser at end of stream.
     pub(super) drops: DropCount,
     /// A dropped picture's discontinuity flag, carried to the next emitted frame.
@@ -119,6 +124,7 @@ impl Decodable {
             rap_pts: None,
             gap: false,
             after_gap: false,
+            last_kept: false,
             drops: DropCount::default(),
             carry_discontinuity: false,
             high: None,
@@ -226,7 +232,8 @@ impl Decodable {
         // A flag on the keyframe itself is also how a clip join looks: not counted as loss.
         let before = self.gap;
         self.gap |= frame.discontinuity;
-        if frame.keyframe {
+        // The second field of an I/I pair is the same resume point.
+        if frame.keyframe && need != Need::SecondField {
             self.after_gap = before;
             if std::mem::take(&mut self.gap) {
                 self.held = 0;
@@ -250,9 +257,13 @@ impl Decodable {
                     matches!((pts, self.rap_pts), (Some(p), Some(r)) if self.unwrap(p) < r);
                 self.held >= if leading { self.leading_need() } else { 1 }
             }
+            Need::SecondField => self.last_kept,
         };
         if ok && matches!(need, Need::Rap { .. } | Need::Intra | Need::Anchor) {
             self.held = (self.held + 1).min(2);
+        }
+        if !matches!(need, Need::Nothing | Need::SecondField) {
+            self.last_kept = ok;
         }
         let after_gap = self.gap || self.after_gap;
         self.drops.record(ok, after_gap);

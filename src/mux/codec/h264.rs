@@ -67,8 +67,11 @@ pub struct H264Parser {
     decodable: Decodable,
     /// What each frame held by `reorder` needs, in decode order.
     needs: std::collections::VecDeque<Need>,
-    /// Slice-header layout of the active SPS, read only for `reorder`.
+    /// Slice-header layout of the active SPS, for field pairing and `reorder`.
     order_sps: Option<SpsDtsInfo>,
+    /// `(frame_num, bottom_field_flag, is a reference)` of a field picture still waiting for
+    /// its second field.
+    unpaired_field: Option<(u32, bool, bool)>,
     /// A gap was seen and no frame has carried its flag yet.
     gap: bool,
     /// PTS (ns) of the last frame: a PES without a timestamp repeats it.
@@ -96,6 +99,7 @@ impl H264Parser {
             decodable: Decodable::new(false),
             needs: std::collections::VecDeque::new(),
             order_sps: None,
+            unpaired_field: None,
             gap: false,
             last_pts_ns: None,
         }
@@ -289,6 +293,10 @@ impl CodecParser for H264Parser {
         let mut first_pic_done = false;
         // The first slice's order count, for display reordering.
         let mut order = None;
+        // The first field picture here, as `unpaired_field` holds it, and whether the other
+        // field is here too.
+        let mut field: Option<(u32, bool, bool)> = None;
+        let mut both_fields = false;
         // In-band redefinitions, held aside so they lead the AU in SPS, PPS order:
         // a PPS is parsed against the SPS before it, so a re-asserted PPS must
         // never precede a redefined SPS.
@@ -311,7 +319,7 @@ impl CodecParser for H264Parser {
                 // in-band on any change. In MVC passthrough these fall through to
                 // the default arm so subset SPS/PPS stay in-band (self-contained AU).
                 NAL_SPS if !mvc => {
-                    if self.reorder.is_some() {
+                    if self.cur_sps.as_deref() != Some(nal) {
                         self.order_sps = parse_sps_dts_info(nal).or(self.order_sps);
                     }
                     handle_param_set(
@@ -377,6 +385,18 @@ impl CodecParser for H264Parser {
                         let sps = self.order_sps.as_ref();
                         order = sps.and_then(|s| parse_slice_order(nal, s));
                     }
+                    if is_slice
+                        && !mvc
+                        && !both_fields
+                        && let Some(sps) = self.order_sps.as_ref().filter(|s| !s.frame_mbs_only)
+                        && let Some(s) = parse_slice_field_info(nal, sps)
+                        && let Some(bottom) = s.field
+                    {
+                        match field {
+                            None => field = Some((s.frame_num, bottom, nal[0] & 0x60 != 0)),
+                            Some((_, first, _)) => both_fields = first != bottom,
+                        }
+                    }
                     saw_vcl |= is_slice;
                     push_length_prefixed(&mut frame_data, nal);
                 }
@@ -394,9 +414,27 @@ impl CodecParser for H264Parser {
         if saw_vcl && all_vcl_intra && !mvc {
             keyframe = true;
         }
+        // A second field has its first field's frame_num and the other parity, and is never an
+        // IDR (H.264 §7.4.1.2.4). Lost data between them leaves it on its own, and a
+        // non-reference first field takes no reference second field.
+        let mut second_field = false;
+        if saw_vcl {
+            let first = self.unpaired_field.take();
+            second_field = !self.gap
+                && !idr
+                && !both_fields
+                && matches!(
+                    (first, field),
+                    (Some((n, a, r1)), Some((m, b, r2))) if n == m && a != b && (r1 || !r2)
+                );
+            if !second_field && !both_fields {
+                self.unpaired_field = field;
+            }
+        }
         // A B displayed before its random-access picture is a leading picture; an IDR has none.
         let need = match coding_type {
             _ if mvc || !saw_vcl => Need::Nothing,
+            _ if second_field => Need::SecondField,
             _ if keyframe => Need::Rap {
                 closed: idr,
                 broken: false,
