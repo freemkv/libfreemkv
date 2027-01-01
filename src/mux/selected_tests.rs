@@ -133,3 +133,30 @@ fn an_unknown_pid_refuses() {
         crate::error::Error::SelectionPidUnknown { pid: 9 }
     ));
 }
+
+#[test]
+fn a_pulled_in_base_is_logged_once() {
+    let mp2 = |pid: u16, label: &'static str| {
+        let mut s = audio(pid);
+        if let Stream::Audio(a) = &mut s {
+            a.codec = Codec::Mp2;
+            a.label = label.into();
+        }
+        s
+    };
+    let mut title = DiscTitle::empty();
+    title.streams = vec![mp2(0xC0, ""), mp2(0xD0, crate::disc::MP2_EXTENSION_LABEL)];
+    let sel = StreamSelection {
+        audio: PidFilter::Only(vec![0xD0]),
+        subtitle: PidFilter::All,
+    };
+    let src = Frames(title, Default::default());
+    let (s, events) =
+        crate::testlog::capture(|| SelectedSource::wrap(Box::new(src), &sel).unwrap());
+    assert_eq!(s.info().streams.len(), 2);
+    let logged = events
+        .iter()
+        .filter(|e| e.message().contains("keeping the base too"))
+        .count();
+    assert_eq!(logged, 1);
+}

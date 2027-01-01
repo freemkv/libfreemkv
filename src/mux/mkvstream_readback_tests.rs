@@ -838,3 +838,55 @@ fn a_block_of_an_undeclared_track_is_counted() {
     assert_eq!(drain_all(&mut s).len(), 1);
     assert_eq!((s.errors(), s.lost_bytes()), (1, 5));
 }
+
+#[test]
+fn block_additions_of_a_track_no_output_carries_are_no_loss() {
+    let entries = [
+        entry(1, 2, ebml::CODEC_AC3, &[]),
+        entry(2, 17, "S_TEXT/WEBVTT", &[]),
+        entry(3, 18, "B_BUTTONS", &[]),
+    ];
+    let mut cluster = cluster_of(&[]);
+    for n in 1..=3u8 {
+        let group = [
+            el(ebml::BLOCK, &[0x80 | n, 0x00, 0x00, 0x00, 0xDE]),
+            el(ebml::BLOCK_ADDITIONS, &[0u8; 4]),
+        ]
+        .concat();
+        cluster.extend(el(ebml::BLOCK_GROUP, &group));
+    }
+    let mut s = open(mkv(&entries, &cluster));
+    let (_, events) = crate::testlog::capture(|| drain_all(&mut s));
+    assert_eq!((s.errors(), s.lost_bytes()), (1, 4));
+    let unknown = events_with(&events, "unknown codec");
+    assert_eq!(unknown.len(), 1);
+    assert_eq!(unknown[0].level, tracing::Level::WARN);
+}
+
+// A SimpleBlock of track 1 holding `a` and `b` as a Xiph lace.
+fn xiph_laced(a: &[u8], b: &[u8]) -> Vec<u8> {
+    let mut block = vec![0x81, 0x00, 0x00, 0x82, 0x01];
+    block.resize(block.len() + a.len() / 255, 0xFF);
+    block.push((a.len() % 255) as u8);
+    block.extend_from_slice(a);
+    block.extend_from_slice(b);
+    block
+}
+
+// The frames read and the losses counted from one zlib VobSub lace of `a` and `b`.
+fn read_zlib_lace(a: &[u8], b: &[u8]) -> (usize, u64) {
+    let enc = encodings(&compression(None, &[]));
+    let bytes = mkv(
+        &[entry(1, 17, ebml::CODEC_VOBSUB, &enc)],
+        &cluster_of(&[&xiph_laced(a, b)]),
+    );
+    let mut s = open(bytes);
+    let frames = drain_all(&mut s);
+    (frames.len(), s.errors())
+}
+
+#[test]
+fn a_frame_inflating_past_the_budget_uses_it_up() {
+    let a = zlib(&vec![0u8; MAX_BLOCK_SIZE as usize + 1]);
+    assert_eq!(read_zlib_lace(&a, &zlib(b"good")), (0, 2));
+}

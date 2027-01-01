@@ -1013,6 +1013,7 @@ fn block_additions_dropped_on_read_back_is_counted_not_silent() {
     let mut entry = Vec::new();
     ebml::write_uint(&mut entry, ebml::TRACK_NUMBER, 1).unwrap();
     ebml::write_uint(&mut entry, ebml::TRACK_TYPE, 1).unwrap();
+    ebml::write_string(&mut entry, ebml::CODEC_ID, ebml::CODEC_H264).unwrap();
     let mut tracks = Vec::new();
     ebml::write_id(&mut tracks, ebml::TRACK_ENTRY).unwrap();
     ebml::write_size(&mut tracks, entry.len() as u64).unwrap();
@@ -4486,12 +4487,10 @@ fn probe_with_cues_rejects_a_bad_seekhead_target_and_takes_a_direct_hit() {
     };
     let it = info_and_tracks(&[]);
     let cluster = master(ebml::CLUSTER, &[0u8; 64]);
-    for pos in [0, 1 << 20] {
+    for pos in [0, 1 << 20, u64::MAX] {
         let out = segment(&[&seekhead(pos), &it, &cluster]);
-        assert!(
-            probe_mkv_with_cues(Cursor::new(out)).is_err(),
-            "SeekPosition {pos}"
-        );
+        let e = probe_mkv_with_cues(Cursor::new(out)).unwrap_err();
+        assert!(is_mkv_source_invalid(&e), "SeekPosition {pos}: {e:?}");
     }
     let mut cp = Vec::new();
     ebml::write_uint(&mut cp, ebml::CUE_TIME, 3_000).unwrap();
@@ -4926,23 +4925,27 @@ fn a_requested_default_audio_language_prefers_its_exact_code() {
     }
 }
 
+// A reader that counts the reads asked of it.
+struct CountReads {
+    cur: Cursor<Vec<u8>>,
+    reads: std::rc::Rc<std::cell::Cell<usize>>,
+}
+
+impl io::Read for CountReads {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.reads.set(self.reads.get() + 1);
+        io::Read::read(&mut self.cur, buf)
+    }
+}
+
+impl io::Seek for CountReads {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        io::Seek::seek(&mut self.cur, pos)
+    }
+}
+
 #[test]
 fn the_cue_probe_reads_in_blocks() {
-    struct CountReads {
-        cur: Cursor<Vec<u8>>,
-        reads: std::rc::Rc<std::cell::Cell<usize>>,
-    }
-    impl io::Read for CountReads {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.reads.set(self.reads.get() + 1);
-            io::Read::read(&mut self.cur, buf)
-        }
-    }
-    impl io::Seek for CountReads {
-        fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
-            io::Seek::seek(&mut self.cur, pos)
-        }
-    }
     let mut cues_body = Vec::new();
     for i in 0..2000u64 {
         let mut cp = Vec::new();
@@ -5004,4 +5007,196 @@ fn one_video_tracks() -> Vec<u8> {
     ebml::write_uint(&mut entry, ebml::TRACK_TYPE, 1).unwrap();
     ebml::write_string(&mut entry, ebml::CODEC_ID, ebml::CODEC_H264).unwrap();
     master(ebml::TRACKS, &master(ebml::TRACK_ENTRY, &entry))
+}
+
+// The `is_default` of each audio track a remux of `source` would write.
+fn remuxed_audio_defaults(source: Vec<u8>) -> Vec<bool> {
+    let r = MkvStream::open(Cursor::new(source)).unwrap();
+    let s = MkvStream::create(Box::new(SharedOut::new()), r.info(), None).unwrap();
+    pending_tracks(&s)
+        .iter()
+        .filter(|t| t.track_type == 2)
+        .map(|t| t.is_default)
+        .collect()
+}
+
+#[test]
+fn a_remux_keeps_the_sources_default_audio_track() {
+    let flag = |v: u64| {
+        let mut b = Vec::new();
+        ebml::write_uint(&mut b, ebml::FLAG_DEFAULT, v).unwrap();
+        b
+    };
+    let (off, on) = (flag(0), flag(1));
+    let source = |first: &[u8], second: &[u8]| {
+        mkv_with_tracks(&[
+            (1, 1, ebml::CODEC_H264, &[]),
+            (2, 2, ebml::CODEC_AC3, first),
+            (3, 2, ebml::CODEC_AC3, second),
+        ])
+    };
+    assert_eq!(remuxed_audio_defaults(source(&off, &on)), [false, true]);
+    assert_eq!(remuxed_audio_defaults(source(&off, &off)), [true, false]);
+}
+
+// An H.264 source whose one video track has the Video children `video`.
+fn video_source(video: &[(u32, u64)]) -> Vec<u8> {
+    let mut children = Vec::new();
+    for &(id, v) in video {
+        ebml::write_uint(&mut children, id, v).unwrap();
+    }
+    mkv_with_track_extra(1, ebml::CODEC_H264, &master(ebml::VIDEO, &children))
+}
+
+#[test]
+fn a_remux_declares_the_sources_coded_size() {
+    type Size = (u64, u64);
+    let cases: [(Size, Option<Size>, (u32, u32, u32, u32)); 5] = [
+        ((1920, 800), None, (1920, 800, 1920, 800)),
+        ((1280, 544), None, (1280, 544, 1280, 544)),
+        ((1440, 1080), Some((1920, 1080)), (1440, 1080, 1920, 1080)),
+        ((1920, 1088), None, (1920, 1088, 1920, 1088)),
+        ((720, 576), Some((1024, 576)), (720, 576, 1024, 576)),
+    ];
+    for ((w, h), display, want) in cases {
+        let mut video = vec![(ebml::PIXEL_WIDTH, w), (ebml::PIXEL_HEIGHT, h)];
+        if let Some((dw, dh)) = display {
+            video.extend([(ebml::DISPLAY_WIDTH, dw), (ebml::DISPLAY_HEIGHT, dh)]);
+        }
+        let r = MkvStream::open(Cursor::new(video_source(&video))).unwrap();
+        let s = MkvStream::create(Box::new(SharedOut::new()), r.info(), None).unwrap();
+        let t = &pending_tracks(&s)[0];
+        let got = (
+            t.pixel_width,
+            t.pixel_height,
+            t.display_width,
+            t.display_height,
+        );
+        assert_eq!(got, want, "{w}x{h}");
+    }
+}
+
+// The bytes a remux of a 1080 source with these scan elements writes, one keyframe long.
+fn remux_scan_type(flag_interlaced: u64, field_order: u64) -> Vec<u8> {
+    let source = video_source(&[
+        (ebml::PIXEL_WIDTH, 1920),
+        (ebml::PIXEL_HEIGHT, 1080),
+        (ebml::FLAG_INTERLACED, flag_interlaced),
+        (ebml::FIELD_ORDER, field_order),
+    ]);
+    let r = MkvStream::open(Cursor::new(source)).unwrap();
+    let out = SharedOut::new();
+    let mut s = MkvStream::create(Box::new(out.clone()), r.info(), None).unwrap();
+    s.write(&mvc_frame(0, 0, true, vec![0x65, 0x88])).unwrap();
+    s.finish().unwrap();
+    out.bytes()
+}
+
+#[test]
+fn a_remux_keeps_the_sources_field_order() {
+    for order in [1u64, 6] {
+        let out = remux_scan_type(1, order);
+        assert_eq!(muxed_field_order(&out), Some(order as u8));
+        assert_eq!(muxed_flag_interlaced(&out), Some(1));
+    }
+}
+
+#[test]
+fn probe_with_cues_rejects_a_file_cut_inside_its_cues() {
+    let mut cp = Vec::new();
+    ebml::write_uint(&mut cp, ebml::CUE_TIME, 3_000).unwrap();
+    let cues = master(ebml::CUES, &master(ebml::CUE_POINT, &cp));
+    let mut out = segment(&[&info_and_tracks(&[]), &cues]);
+    out.pop();
+    let e = probe_mkv_with_cues(Cursor::new(out)).unwrap_err();
+    assert!(is_mkv_source_invalid(&e), "{e:?}");
+}
+
+#[test]
+fn a_flood_of_empty_elements_does_not_cost_the_cue_probe_a_read_each() {
+    let out = segment(&[&info_and_tracks(&[]), &[0xEC, 0x80].repeat(20_000)]);
+    let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+    let probe = probe_mkv_with_cues(CountReads {
+        cur: Cursor::new(out),
+        reads: reads.clone(),
+    })
+    .unwrap();
+    assert_eq!(probe.last_cue_secs, None);
+    assert!(reads.get() < 3_000, "{} reads", reads.get());
+}
+
+#[test]
+fn mvc_merge_bounds_the_bytes_of_unpaired_dependents() {
+    let half = MAX_PENDING_BYTES / 2 + 1;
+    let mut m = empty_merge();
+    for pts in [1, 2] {
+        assert!(m.ingest(mvc_frame(2, pts, false, vec![0; half])).is_empty());
+    }
+    assert_eq!(m.dep_by_pts.len(), 1);
+    assert!(m.dep_by_pts.contains_key(&2));
+    assert_eq!(m.orphan_deps, 1);
+}
+
+#[test]
+fn mvc_merge_bounds_the_bytes_of_waiting_base_frames() {
+    let half = MAX_PENDING_BYTES / 2 + 1;
+    let mut m = empty_merge();
+    assert!(m.ingest(mvc_frame(0, 1, true, vec![0; half])).is_empty());
+    let out = m.ingest(mvc_frame(0, 2, false, vec![0; half]));
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].0.pts, 1);
+    assert!(out[0].1.is_none());
+    assert_eq!(m.unpaired, 1);
+    assert_eq!(m.pending_base.len(), 1);
+}
+
+#[test]
+fn a_failed_late_codec_private_fails_the_later_finish() {
+    let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let w = Flaky(SharedOut::new(), fail.clone());
+    let mut title = h264_title();
+    title
+        .streams
+        .push(crate::disc::Stream::Audio(crate::disc::AudioStream {
+            pid: 0x1100,
+            codec: crate::disc::Codec::Aac,
+            channels: crate::disc::AudioChannels::Stereo,
+            language: "eng".into(),
+            sample_rate: crate::disc::SampleRate::S48,
+            secondary: false,
+            purpose: crate::disc::LabelPurpose::Normal,
+            label: Default::default(),
+        }));
+    title.codec_privates.push(None);
+    let mut s = MkvStream::create(Box::new(w), &title, None).unwrap();
+    s.write(&mvc_frame(0, 0, true, vec![0; 16])).unwrap();
+    fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(s.set_codec_private(1, &[0x11, 0x90]).is_err());
+    fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        s.write(&mvc_frame(0, 40_000_000, true, vec![0; 16]))
+            .is_err()
+    );
+    assert!(s.finish().is_err(), "a torn header must not finish as Ok");
+}
+
+#[test]
+fn chapters_past_a_limit_are_reported() {
+    let warnings = |events: &[crate::testlog::CapturedEvent]| {
+        events
+            .iter()
+            .filter(|e| e.level == tracing::Level::WARN && e.message().contains("hapters"))
+            .count()
+    };
+    let (body, events) = crate::testlog::capture(|| {
+        read_chapters_buf(&mut io::repeat(0), MAX_CHAPTERS_BYTES + 1).unwrap()
+    });
+    assert!(body.is_empty());
+    assert_eq!(warnings(&events), 1, "a too large element");
+
+    let atoms = atom(0, "x", &[]).repeat(MAX_CHAPTERS + 1);
+    let edition = el(ebml::EDITION_ENTRY, &atoms);
+    let (chapters, events) = crate::testlog::capture(|| parse_chapters(&edition).unwrap());
+    assert_eq!(chapters.len(), MAX_CHAPTERS);
+    assert_eq!(warnings(&events), 1, "too many marks");
 }
