@@ -294,62 +294,44 @@ pub enum ColorSpace {
 // ─── Display helpers ────────────────────────────────────────────────────────
 
 impl Codec {
+    // Display name, compact identifier and category.
+    fn row(&self) -> (&'static str, &'static str, CodecKind) {
+        use CodecKind::{Audio, Subtitle, Video};
+        match self {
+            Codec::Hevc => ("HEVC", "hevc", Video),
+            Codec::H264 => ("H.264", "h264", Video),
+            Codec::Vc1 => ("VC-1", "vc1", Video),
+            Codec::Mpeg2 => ("MPEG-2", "mpeg2", Video),
+            Codec::Mpeg1 => ("MPEG-1", "mpeg1", Video),
+            Codec::Av1 => ("AV1", "av1", Video),
+            Codec::TrueHd => ("TrueHD", "truehd", Audio),
+            Codec::DtsHdMa => ("DTS-HD MA", "dtshd_ma", Audio),
+            Codec::DtsHdHr => ("DTS-HD HR", "dtshd_hr", Audio),
+            Codec::Dts => ("DTS", "dts", Audio),
+            Codec::Ac3 => ("AC-3", "ac3", Audio),
+            Codec::Ac3Plus => ("EAC-3", "eac3", Audio),
+            Codec::Lpcm => ("LPCM", "lpcm", Audio),
+            Codec::Aac => ("AAC", "aac", Audio),
+            Codec::Mp2 => ("MP2", "mp2", Audio),
+            Codec::Mp3 => ("MP3", "mp3", Audio),
+            Codec::Flac => ("FLAC", "flac", Audio),
+            Codec::Opus => ("Opus", "opus", Audio),
+            Codec::Pgs => ("PGS", "pgs", Subtitle),
+            Codec::DvdSub => ("DVD Subtitle", "dvdsub", Subtitle),
+            Codec::Srt => ("SRT", "srt", Subtitle),
+            Codec::Ssa => ("SSA", "ssa", Subtitle),
+            Codec::Unknown(_) => ("Unknown", "unknown", CodecKind::Unknown),
+        }
+    }
+
     /// Human-readable display name.
     pub fn name(&self) -> &'static str {
-        match self {
-            Codec::Hevc => "HEVC",
-            Codec::H264 => "H.264",
-            Codec::Vc1 => "VC-1",
-            Codec::Mpeg2 => "MPEG-2",
-            Codec::Mpeg1 => "MPEG-1",
-            Codec::Av1 => "AV1",
-            Codec::TrueHd => "TrueHD",
-            Codec::DtsHdMa => "DTS-HD MA",
-            Codec::DtsHdHr => "DTS-HD HR",
-            Codec::Dts => "DTS",
-            Codec::Ac3 => "AC-3",
-            Codec::Ac3Plus => "EAC-3",
-            Codec::Lpcm => "LPCM",
-            Codec::Aac => "AAC",
-            Codec::Mp2 => "MP2",
-            Codec::Mp3 => "MP3",
-            Codec::Flac => "FLAC",
-            Codec::Opus => "Opus",
-            Codec::Pgs => "PGS",
-            Codec::DvdSub => "DVD Subtitle",
-            Codec::Srt => "SRT",
-            Codec::Ssa => "SSA",
-            Codec::Unknown(_) => "Unknown",
-        }
+        self.row().0
     }
 
     /// Compact identifier for serialization (lowercase, no spaces).
     pub fn id(&self) -> &'static str {
-        match self {
-            Codec::Hevc => "hevc",
-            Codec::H264 => "h264",
-            Codec::Vc1 => "vc1",
-            Codec::Mpeg2 => "mpeg2",
-            Codec::Mpeg1 => "mpeg1",
-            Codec::Av1 => "av1",
-            Codec::TrueHd => "truehd",
-            Codec::DtsHdMa => "dtshd_ma",
-            Codec::DtsHdHr => "dtshd_hr",
-            Codec::Dts => "dts",
-            Codec::Ac3 => "ac3",
-            Codec::Ac3Plus => "eac3",
-            Codec::Lpcm => "lpcm",
-            Codec::Aac => "aac",
-            Codec::Mp2 => "mp2",
-            Codec::Mp3 => "mp3",
-            Codec::Flac => "flac",
-            Codec::Opus => "opus",
-            Codec::Pgs => "pgs",
-            Codec::DvdSub => "dvdsub",
-            Codec::Srt => "srt",
-            Codec::Ssa => "ssa",
-            Codec::Unknown(_) => "unknown",
-        }
+        self.row().1
     }
 
     // Every variant but `Unknown`, which `FromStr` falls back to. Add a new one here too: the
@@ -412,25 +394,7 @@ impl Codec {
     /// whether a PMT/STN entry becomes a video, audio, or subtitle
     /// `Stream` without duplicating per-codec knowledge.
     pub fn kind(&self) -> CodecKind {
-        match self {
-            Codec::Hevc | Codec::H264 | Codec::Vc1 | Codec::Mpeg2 | Codec::Mpeg1 | Codec::Av1 => {
-                CodecKind::Video
-            }
-            Codec::TrueHd
-            | Codec::DtsHdMa
-            | Codec::DtsHdHr
-            | Codec::Dts
-            | Codec::Ac3
-            | Codec::Ac3Plus
-            | Codec::Lpcm
-            | Codec::Aac
-            | Codec::Mp2
-            | Codec::Mp3
-            | Codec::Flac
-            | Codec::Opus => CodecKind::Audio,
-            Codec::Pgs | Codec::DvdSub | Codec::Srt | Codec::Ssa => CodecKind::Subtitle,
-            Codec::Unknown(_) => CodecKind::Unknown,
-        }
+        self.row().2
     }
 }
 
@@ -503,14 +467,7 @@ impl Resolution {
 
     /// True if this is an HD (720p+) resolution.
     pub fn is_hd(&self) -> bool {
-        !matches!(
-            self,
-            Resolution::R480i
-                | Resolution::R480p
-                | Resolution::R576i
-                | Resolution::R576p
-                | Resolution::Unknown
-        )
+        !self.is_sd() && *self != Resolution::Unknown
     }
 
     /// True if this is an SD (480/576) resolution.
@@ -776,24 +733,24 @@ impl std::fmt::Display for ColorSpace {
 impl std::str::FromStr for ColorSpace {
     type Err = ();
     fn from_str(s: &str) -> std::result::Result<Self, ()> {
-        for v in ColorSpace::ALL_CS {
-            if v.id() == s {
-                return Ok(*v);
-            }
-        }
-        // Also accept display names (e.g. "BT.2020").
-        for v in ColorSpace::ALL_CS {
-            if v.name() == s {
-                return Ok(*v);
-            }
-        }
-        Ok(ColorSpace::Unknown)
+        let known = by_id_or_name(Self::ALL_CS, s, Self::id, Self::name);
+        Ok(known.unwrap_or(ColorSpace::Unknown))
     }
 }
 
-// ─── FromStr impls ─────────────────────────────────────────────────────────
 // Each `enum_str!` type has one (string, variant) table behind its Display and FromStr. Codec,
 // HdrFormat and ColorSpace write `name()` and `id()` by hand; their FromStr reads those back.
+
+// The variant of `all` whose id is `s`, else the one whose display name is (e.g. "BT.2020").
+fn by_id_or_name<T: Copy>(
+    all: &[T],
+    s: &str,
+    id: fn(&T) -> &'static str,
+    name: fn(&T) -> &'static str,
+) -> Option<T> {
+    let find = |text: fn(&T) -> &'static str| all.iter().copied().find(|v| text(v) == s);
+    find(id).or_else(|| find(name))
+}
 
 macro_rules! enum_str {
     ($name:ident, $default:expr, [ $( ($s:expr, $v:expr) ),* $(,)? ]) => {
@@ -892,38 +849,16 @@ enum_str!(
 impl std::str::FromStr for Codec {
     type Err = ();
     fn from_str(s: &str) -> std::result::Result<Self, ()> {
-        for v in Codec::ALL_CODECS {
-            if v.id() == s {
-                return Ok(*v);
-            }
-        }
-        // Also accept display names
-        for v in Codec::ALL_CODECS {
-            if v.name() == s {
-                return Ok(*v);
-            }
-        }
-        Ok(Codec::Unknown(0))
+        let known = by_id_or_name(Self::ALL_CODECS, s, Self::id, Self::name);
+        Ok(known.unwrap_or(Codec::Unknown(0)))
     }
 }
 
 impl std::str::FromStr for HdrFormat {
     type Err = ();
     fn from_str(s: &str) -> std::result::Result<Self, ()> {
-        for v in HdrFormat::ALL_HDR {
-            if v.id() == s {
-                return Ok(*v);
-            }
-        }
-        // Also accept display names
-        for v in HdrFormat::ALL_HDR {
-            if v.name() == s {
-                return Ok(*v);
-            }
-        }
-        // An unrecognised string is an error, not silently SDR. ("sdr"/"SDR"
-        // already matched above.) Callers that want SDR-on-unknown opt in
-        // explicitly with `.unwrap_or(HdrFormat::Sdr)` (e.g. mux/meta.rs).
-        Err(())
+        // An unrecognised string is an error, not silently SDR. Callers that want SDR-on-unknown
+        // opt in explicitly with `.unwrap_or(HdrFormat::Sdr)` (e.g. mux/meta.rs).
+        by_id_or_name(Self::ALL_HDR, s, Self::id, Self::name).ok_or(())
     }
 }

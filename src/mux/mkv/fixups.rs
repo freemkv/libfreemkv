@@ -269,47 +269,32 @@ pub(super) struct FlagInterlacedFixup {
     pub(super) bff_pics: u64,
 }
 
-/// One `finish()`-time FlagInterlaced correction, resolved from the whole-stream
-/// scan majority.
-pub(super) struct InterlacedRewrite {
-    /// File offset of the 1-byte FlagInterlaced value to overwrite.
-    pub(super) value_offset: u64,
-    /// The corrected scan (`true` = interlaced) the majority resolved to.
-    pub(super) final_interlaced: bool,
-    /// `(offset, len)` of the up-front FieldOrder element, Void'd on a demotion.
-    pub(super) field_order_span: Option<(u64, u64)>,
-    /// Majority field order to write into the span (interlaced, and not already there).
-    pub(super) field_order: Option<u8>,
-    /// FlagInterlaced differs from the value written up-front.
-    pub(super) changed: bool,
+/// Write each `(offset, bytes)` over a fixed-size region reserved up-front, so nothing
+/// shifts, then seek back to `end`. No patches, no seek.
+pub(super) fn patch<W: Write + Seek, B: AsRef<[u8]>>(
+    w: &mut W,
+    end: u64,
+    patches: impl IntoIterator<Item = (u64, B)>,
+) -> io::Result<()> {
+    let mut patched = false;
+    for (at, bytes) in patches {
+        w.seek(std::io::SeekFrom::Start(at))?;
+        w.write_all(bytes.as_ref())?;
+        patched = true;
+    }
+    if patched {
+        w.seek(std::io::SeekFrom::Start(end))?;
+    }
+    Ok(())
 }
 
 impl<W: Write + Seek> MkvMuxer<W> {
-    // fixed-size regions reserved up-front, so nothing shifts. Shared by the
-    // PGS-forced and FlagInterlaced fixups.
-    pub(super) fn patch_bytes(&mut self, patches: &[(u64, Vec<u8>)]) -> io::Result<()> {
-        if patches.is_empty() {
-            return Ok(());
-        }
-        for (off, bytes) in patches {
-            self.writer.seek(std::io::SeekFrom::Start(*off))?;
-            self.writer.write_all(bytes)?;
-        }
-        self.writer.seek(std::io::SeekFrom::Start(self.pos))?;
-        Ok(())
-    }
-
     // Write each closed Cluster's size over its unknown-size placeholder, in file order:
     // the fixed 8-byte VINT a per-cluster `ebml::end_master` back-patch would have written.
     pub(super) fn patch_cluster_sizes(&mut self) -> io::Result<()> {
-        if self.cluster_sizes.is_empty() {
-            return Ok(());
-        }
-        for &(at, size) in &self.cluster_sizes {
-            self.writer.seek(std::io::SeekFrom::Start(at))?;
-            self.writer.write_all(&ebml::fixed_width_vint8(size))?;
-        }
-        self.writer.seek(std::io::SeekFrom::Start(self.pos))?;
+        let sizes = self.cluster_sizes.iter();
+        let sizes = sizes.map(|&(at, size)| (at, ebml::fixed_width_vint8(size)));
+        patch(&mut self.writer, self.pos, sizes)?;
         self.cluster_sizes.clear();
         Ok(())
     }
@@ -317,15 +302,12 @@ impl<W: Write + Seek> MkvMuxer<W> {
     // Write the end of each subtitle block another one ended over the cap it carries, in file
     // order: the 3-byte BlockDuration value.
     pub(super) fn patch_subtitle_ends(&mut self) -> io::Result<()> {
-        if self.subtitle_ends.is_empty() {
-            return Ok(());
-        }
         self.subtitle_ends.sort_unstable();
-        for &(at, ticks) in &self.subtitle_ends {
-            self.writer.seek(std::io::SeekFrom::Start(at))?;
-            self.writer.write_all(&ticks.to_be_bytes()[5..])?;
-        }
-        self.writer.seek(std::io::SeekFrom::Start(self.pos))?;
+        let ends = self.subtitle_ends.iter().map(|&(at, ticks)| {
+            let [.., a, b, c] = ticks.to_be_bytes();
+            (at, [a, b, c])
+        });
+        patch(&mut self.writer, self.pos, ends)?;
         self.subtitle_ends.clear();
         Ok(())
     }
@@ -356,7 +338,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         if let Some(at) = name_layout
             && let Some(text) = layout_text(layout)
         {
-            self.patch_bytes(&[(at, text.into_bytes())])?;
+            patch(&mut self.writer, self.pos, [(at, text)])?;
         }
         self.write_channels(track, actual)
     }
@@ -371,7 +353,6 @@ impl<W: Write + Seek> MkvMuxer<W> {
             return Ok(());
         };
         fixup.written = actual;
-        let offset = fixup.value_offset;
-        self.patch_bytes(&[(offset, vec![actual])])
+        patch(&mut self.writer, self.pos, [(fixup.value_offset, [actual])])
     }
 }

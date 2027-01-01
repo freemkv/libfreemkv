@@ -242,11 +242,7 @@ pub(crate) struct ForcedProbeCache {
     evidence: HashMap<(u32, u32, u16), CachedEvidence>,
     // Extents a read failed in, as (start, sectors).
     failed: HashMap<(u32, u32), FailedExtent>,
-    // Sectors sampled so far: start -> sectors, never touching. A title costs its own cells only.
-    seen: BTreeMap<u32, u32>,
-    // Sectors read for titles that mostly sample those again.
-    repeated: u32,
-    warned: bool,
+    sampled: Sampled,
     // Extents times tracks planned so far.
     pairs: usize,
     pairs_warned: bool,
@@ -259,6 +255,48 @@ const REPEAT_BUDGET_SECTORS: u32 = if cfg!(test) {
 } else {
     64 * PROBE_BUDGET_SECTORS
 };
+
+// What the titles one scan probed have sampled, and what it cost to sample it again.
+#[derive(Default)]
+pub(super) struct Sampled {
+    // Sectors sampled so far: start -> sectors, never touching. A title costs its own cells only.
+    seen: BTreeMap<u32, u32>,
+    // Sectors read for titles that mostly sample those again.
+    repeated: u32,
+    warned: bool,
+}
+
+impl Sampled {
+    // A title's `cells` sorted and merged, and whether most of them were sampled before.
+    pub(super) fn judge(&self, mut cells: Vec<(u32, u32)>) -> (Vec<(u32, u32)>, bool) {
+        cells.sort_unstable();
+        let cells = crate::udf::merge_ranges(&cells);
+        let total: u64 = cells.iter().map(|c| u64::from(c.1)).sum();
+        let repeat = seen_sectors(&self.seen, &cells) * 2 > total;
+        (cells, repeat)
+    }
+
+    // Whether repeats have used up `budget` sectors; the first title refused for it is logged.
+    pub(super) fn spent(&mut self, budget: u32, title: &DiscTitle) -> bool {
+        let spent = self.repeated >= budget;
+        if spent && !std::mem::replace(&mut self.warned, true) {
+            tracing::warn!(
+                target: "freemkv::scan",
+                title = title.playlist_id,
+                "forced-subtitle probe budget spent on sectors sampled before; such titles keep their flags"
+            );
+        }
+        spent
+    }
+
+    // Notes a title that sampled `cells` and read `sectors` for it.
+    pub(super) fn note(&mut self, cells: &[(u32, u32)], repeat: bool, sectors: u32) {
+        if repeat {
+            self.repeated = self.repeated.saturating_add(sectors);
+        }
+        note_seen(&mut self.seen, cells);
+    }
+}
 
 // Sectors of `cells` (sorted and merged) that `seen` holds.
 fn seen_sectors(seen: &BTreeMap<u32, u32>, cells: &[(u32, u32)]) -> u64 {
@@ -516,17 +554,19 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
     halt: Option<&crate::halt::Halt>,
 ) {
     // Each PID once, in order: a repeat would merge its cached display sets twice.
-    let mut listed = HashSet::new();
-    let pg_pids: Vec<u16> = title
-        .streams
-        .iter()
-        .filter_map(|s| match s {
-            Stream::Subtitle(sub) if sub.codec == Codec::Pgs => {
-                listed.insert(sub.pid).then_some(sub.pid)
-            }
-            _ => None,
-        })
-        .collect();
+    let mut pg_pids: Vec<u16> = Vec::new();
+    // The vendor-label flag each track arrived with. Read-only here: it decides whether there
+    // is anything for content evidence to CORRECT, and hence whether reading further can still
+    // change this track's outcome.
+    let mut vendor_forced: HashMap<u16, bool> = HashMap::new();
+    for s in &title.streams {
+        if let Stream::Subtitle(sub) = s
+            && sub.codec == Codec::Pgs
+            && vendor_forced.insert(sub.pid, sub.forced).is_none()
+        {
+            pg_pids.push(sub.pid);
+        }
+    }
     if pg_pids.is_empty() {
         return;
     }
@@ -543,18 +583,6 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
         return;
     }
     cache.pairs += pairs;
-
-    // The vendor-label flag each track arrived with. Read-only here: it decides
-    // whether there is anything for content evidence to CORRECT, and hence
-    // whether reading further can still change this track's outcome.
-    let vendor_forced: HashMap<u16, bool> = title
-        .streams
-        .iter()
-        .filter_map(|s| match s {
-            Stream::Subtitle(sub) if sub.codec == Codec::Pgs => Some((sub.pid, sub.forced)),
-            _ => None,
-        })
-        .collect();
 
     // Each extent's share of the sector budget is proportional to its size,
     // computed over the title's whole extent list (not just uncached ones), so the
@@ -607,44 +635,37 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
     let step = planned.div_ceil(u64::from(PROBE_BUDGET_SECTORS)).max(1) as usize;
     let order = (0..step).flat_map(|s| (s..todo.len()).step_by(step));
 
-    // Compose what is known so far for one track: the evidence carried in from
-    // other extents / the cache, plus what THIS extent's trackers have seen.
-    fn live_evidence(
-        pids: &[u16],
-        evidence: &HashMap<u16, TrackEvidence>,
-        trackers: &HashMap<u16, ForcedTracker>,
-    ) -> Vec<(u16, TrackEvidence)> {
-        pids.iter()
-            .map(|&pid| {
-                let mut e = evidence.get(&pid).copied().unwrap_or_default();
-                if let Some(t) = trackers.get(&pid) {
-                    // Mid-extent, so whatever this extent yields is by definition
-                    // still partial — the strongest claim available is "sampled".
-                    e.merge(tracker_evidence(t, true));
-                }
-                (pid, e)
-            })
-            .collect()
-    }
-
     // Per-track early exit: once a track is disproven with nothing left to
     // correct, it stops asking for budget; when no track is asking, the run stops.
-    let anything_left_to_learn = |live: &[(u16, TrackEvidence)]| -> bool {
+    let anything_left_to_learn = |pids: &[u16],
+                                  evidence: &HashMap<u16, TrackEvidence>,
+                                  trackers: &HashMap<u16, ForcedTracker>|
+     -> bool {
+        // What is known so far: the evidence carried in from other extents / the
+        // cache, plus what THIS extent's trackers have seen.
+        let known = |&pid: &u16| {
+            let mut e = evidence.get(&pid).copied().unwrap_or_default();
+            if let Some(t) = trackers.get(&pid) {
+                // Mid-extent, so whatever this extent yields is by definition
+                // still partial — the strongest claim available is "sampled".
+                e.merge(tracker_evidence(t, true));
+            }
+            (pid, e)
+        };
+        let live: Vec<(u16, TrackEvidence)> = pids.iter().map(known).collect();
         let disc_uses_forced_flag = live.iter().any(|(_, e)| e.forced_seen);
         let busiest = live.iter().map(|(_, e)| e.displays).max().unwrap_or(0);
-        live.iter().any(|(pid, e)| {
+        live.iter().any(|&(pid, e)| {
             // Not yet disproven: the track can still be disproven (one non-forced
             // set) or confirmed forced. Always worth reading.
             if !e.non_forced {
                 return true;
             }
-            // Disproven, and its label already agrees — nothing to correct.
-            if !vendor_forced.get(pid).copied().unwrap_or(false) {
-                return false;
-            }
-            // Disproven but labelled forced: keep reading only while the evidence a
-            // demotion needs (see `demotable`) is still incomplete.
-            !crate::mux::codec::pgs::demotable(e.facts(), disc_uses_forced_flag, busiest)
+            // Disproven, and its label already agrees — nothing to correct. Labelled forced:
+            // keep reading only while the evidence a demotion needs (see `demotable`) is
+            // still incomplete.
+            labelled(pid)
+                && !crate::mux::codec::pgs::demotable(e.facts(), disc_uses_forced_flag, busiest)
         })
     };
 
@@ -657,7 +678,7 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
 
     // What this title will sample, not its whole extents: a thin sample of a clip (a
     // play-all title) does not make a fuller one a repeat.
-    let mut cells: Vec<(u32, u32)> = todo
+    let cells = todo
         .iter()
         .flat_map(|(e, _)| {
             plan_windows(e.sector_count, share(e.sector_count))
@@ -665,18 +686,8 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
                 .filter_map(move |w| Some((e.start_lba.checked_add(w.offset)?, w.len)))
         })
         .collect();
-    cells.sort_unstable();
-    let cells = crate::udf::merge_ranges(&cells);
-    let total: u64 = cells.iter().map(|c| u64::from(c.1)).sum();
-    let repeat = seen_sectors(&cache.seen, &cells) * 2 > total;
-    if repeat && cache.repeated >= REPEAT_BUDGET_SECTORS {
-        if !std::mem::replace(&mut cache.warned, true) {
-            tracing::warn!(
-                target: "freemkv::scan",
-                title = title.playlist_id,
-                "forced-subtitle probe budget spent on repeated clips; such titles keep their labels"
-            );
-        }
+    let (cells, repeat) = cache.sampled.judge(cells);
+    if repeat && cache.sampled.spent(REPEAT_BUDGET_SECTORS, title) {
         apply_verdicts(title, &verdicts(&evidence, false));
         return;
     }
@@ -696,7 +707,7 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
             .map(|&p| (p, ForcedTracker::new()))
             .collect();
         // Nothing on this extent can change any track's outcome — skip it whole.
-        if !anything_left_to_learn(&live_evidence(fresh_pids, &evidence, &trackers)) {
+        if !anything_left_to_learn(fresh_pids, &evidence, &trackers) {
             continue;
         }
         let plan = plan_windows(ext.sector_count, share(ext.sector_count));
@@ -844,9 +855,7 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
                 // Per-track early exit: the moment every track is either disproven or
                 // has all the evidence its outcome can use, stop — there is nothing
                 // further to learn from this (huge) clip.
-                if covered >= owed
-                    && !anything_left_to_learn(&live_evidence(fresh_pids, &evidence, &trackers))
-                {
+                if covered >= owed && !anything_left_to_learn(fresh_pids, &evidence, &trackers) {
                     cut_short = Some(StopReason::Exhausted);
                     break;
                 }
@@ -916,10 +925,7 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
         }
     }
 
-    if repeat {
-        cache.repeated = cache.repeated.saturating_add(sectors_read);
-    }
-    note_seen(&mut cache.seen, &cells);
+    cache.sampled.note(&cells, repeat, sectors_read);
 
     let conclusive = stop.absence_is_conclusive();
     let verdicts = verdicts(&evidence, conclusive);

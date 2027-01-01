@@ -521,6 +521,13 @@ pub const FIELD_ORDER: u32 = 0x9D;
 // FlagInterlaced values: 1 = interlaced, 2 = progressive (0 = undetermined).
 pub const INTERLACED_INTERLACED: u64 = 1;
 pub const INTERLACED_PROGRESSIVE: u64 = 2;
+pub(crate) fn interlaced_flag(interlaced: bool) -> u64 {
+    if interlaced {
+        INTERLACED_INTERLACED
+    } else {
+        INTERLACED_PROGRESSIVE
+    }
+}
 // FieldOrder (RFC 9559 element 0x9D): 1 = TFF, 6 = BFF, 0 = progressive. Written only when
 // measured or declared by the source. 0xFF is our sentinel for "undetermined": the element
 // is left out.

@@ -198,9 +198,7 @@ impl DirImage {
             // A vanished file is a change; name it. With the folder gone, as any other io error,
             // it stays a retryable IoError.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && !self.root_gone() => {
-                return Err(Error::DirImageFileChanged {
-                    path: self.files[file].disc_path.clone(),
-                });
+                return Err(self.changed(file));
             }
             Err(e) => return Err(self.io_failed(file, e, "folder file cannot be opened")),
         };
@@ -213,9 +211,7 @@ impl DirImage {
             _ => false,
         };
         if changed_size || changed_mtime {
-            return Err(Error::DirImageFileChanged {
-                path: self.files[file].disc_path.clone(),
-            });
+            return Err(self.changed(file));
         }
         hint_sequential(&f);
         if self.open.len() >= HANDLE_CACHE {
@@ -258,12 +254,14 @@ impl DirImage {
             Ok(()) => Ok(()),
             // The file shrank while the handle was open. Same verdict as the
             // size check in `handle`, reached the other way.
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                Err(Error::DirImageFileChanged {
-                    path: self.files[file].disc_path.clone(),
-                })
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Err(self.changed(file)),
             Err(e) => Err(self.io_failed(file, e, "folder file cannot be read")),
+        }
+    }
+
+    fn changed(&self, file: usize) -> Error {
+        Error::DirImageFileChanged {
+            path: self.files[file].disc_path.clone(),
         }
     }
 

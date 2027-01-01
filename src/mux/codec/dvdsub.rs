@@ -125,13 +125,11 @@ impl DvdSubParser {
         // never takes the fallback; kept as unwrap_or, never a prod unwrap.
         let pts_ns = facts.presentation_ns().unwrap_or(0);
         Some(Frame {
-            discontinuity: false,
-            coding: None,
             source: facts.source,
             pts_ns,
             keyframe: true,
             data,
-            duration_ns: None,
+            ..Frame::default()
         })
     }
 

@@ -1,6 +1,6 @@
 //! Finishing the file: Cues, Tags and the back-patches that wait for the end.
 
-use super::fixups::{ChannelSource, InterlacedRewrite, Layout};
+use super::fixups::{ChannelSource, Layout, patch};
 use super::{MkvMuxer, TIMESTAMP_SCALE_NS, ebml};
 use crate::mux::decode_ts::DtsCounters;
 use std::io::{self, Seek, Write};
@@ -132,143 +132,102 @@ impl<W: Write + Seek> MkvMuxer<W> {
         // Correct FlagForced for PGS tracks from what the mux saw (in-place rewrite).
         // PROMOTE (0->1) a track whose displays all carry `forced_on_flag`. DEMOTE
         // (1->0) a vendor-labelled track that contradicts it, per [`super::codec::pgs::demotable`].
-        let disc_uses_forced_flag = self
-            .pgs_forced_fixups
-            .values()
-            .any(|f| f.tracker.facts().forced_displays > 0);
-        let busiest = self
-            .pgs_forced_fixups
-            .values()
-            .map(|f| f.tracker.facts().displays)
-            .max()
-            .unwrap_or(0);
-        let rewrites: Vec<(u64, u8)> = self
-            .pgs_forced_fixups
-            .values()
-            .filter_map(|f| {
-                if f.tracker.is_forced() && !f.initial_forced {
-                    return Some((f.value_offset, 1u8));
+        let shown = || self.pgs_forced_fixups.values().map(|f| f.tracker.facts());
+        let disc_uses_forced_flag = shown().any(|facts| facts.forced_displays > 0);
+        let busiest = shown().map(|facts| facts.displays).max().unwrap_or(0);
+        let mut patches: Vec<(u64, Vec<u8>)> = Vec::new();
+        for f in self.pgs_forced_fixups.values() {
+            let facts = f.tracker.facts();
+            if f.tracker.is_forced() {
+                if !f.initial_forced {
+                    patches.push((f.value_offset, vec![1]));
                 }
-                if f.initial_forced
-                    && !f.tracker.is_forced()
-                    && super::codec::pgs::demotable(
-                        f.tracker.facts(),
-                        disc_uses_forced_flag,
-                        busiest,
-                    )
-                {
-                    tracing::info!(
-                        target: "mux",
-                        displays = f.tracker.facts().displays,
-                        forced_displays = f.tracker.facts().forced_displays,
-                        busiest,
-                        "PGS track labelled forced showed no forced display sets on a disc that uses the flag; clearing FlagForced"
-                    );
-                    return Some((f.value_offset, 0u8));
-                }
-                None
-            })
-            .collect();
-        self.patch_bytes(
-            &rewrites
-                .into_iter()
-                .map(|(off, value)| (off, vec![value]))
-                .collect::<Vec<_>>(),
-        )?;
+            } else if f.initial_forced
+                && super::codec::pgs::demotable(facts, disc_uses_forced_flag, busiest)
+            {
+                tracing::info!(
+                    target: "mux",
+                    displays = facts.displays,
+                    forced_displays = facts.forced_displays,
+                    busiest,
+                    "PGS track labelled forced showed no forced display sets on a disc that uses the flag; clearing FlagForced"
+                );
+                patches.push((f.value_offset, vec![0]));
+            }
+        }
 
         // Correct an MPEG-2 track's DefaultDuration from its measured frame period.
-        let rate_patches: Vec<(u64, Vec<u8>)> = self
-            .frame_rate_fixups
-            .values()
-            .filter_map(|f| {
-                f.correction()
-                    .map(|ns| (f.value_offset, ns.to_be_bytes()[8 - f.value_len..].to_vec()))
-            })
-            .collect();
-        self.patch_bytes(&rate_patches)?;
+        for f in self.frame_rate_fixups.values() {
+            if let Some(ns) = f.correction() {
+                let value = &ns.to_be_bytes()[8 - f.value_len..];
+                patches.push((f.value_offset, value.to_vec()));
+            }
+        }
 
         // Correct FlagInterlaced from the WHOLE-stream scan majority: the header
         // value came from only the FIRST coded picture. Rewrite the byte to the
         // dominant scan; on a demotion to progressive, Void the stale FieldOrder.
-        let interlaced_rewrites: Vec<InterlacedRewrite> = self
-            .flag_interlaced_fixups
-            .values()
-            .filter_map(|f| {
-                // No scan signal at all (e.g. H.264/HEVC): keep the provisional value.
-                if f.progressive_pics == 0 && f.interlaced_pics == 0 {
-                    return None;
-                }
-                // Interlaced only on a strict majority — a tie stays progressive so
-                // a mostly-progressive title is not needlessly deinterlaced.
-                let final_interlaced = f.interlaced_pics > f.progressive_pics;
-                // The majority order, when it is not the one in the header. A tie keeps that.
-                let majority = match f.tff_pics.cmp(&f.bff_pics) {
-                    std::cmp::Ordering::Greater => Some(ebml::FIELD_ORDER_TFF),
-                    std::cmp::Ordering::Less => Some(ebml::FIELD_ORDER_BFF),
-                    std::cmp::Ordering::Equal => None,
-                };
-                let field_order =
-                    majority.filter(|&o| final_interlaced && f.initial_field_order != Some(o));
-                if field_order.is_some() && f.initial_field_order.is_some() {
-                    tracing::warn!(
-                        target: "mux",
-                        tff = f.tff_pics,
-                        bff = f.bff_pics,
-                        "FieldOrder corrected from the whole-stream majority; the first coded picture did not represent the title"
-                    );
-                }
-                if final_interlaced == f.initial_interlaced && field_order.is_none() {
-                    return None; // the first picture already matched the majority
-                }
-                Some(InterlacedRewrite {
-                    value_offset: f.value_offset,
-                    final_interlaced,
-                    field_order_span: f.field_order_span,
-                    field_order,
-                    changed: final_interlaced != f.initial_interlaced,
-                })
-            })
-            .collect();
-        let mut interlaced_patches: Vec<(u64, Vec<u8>)> = Vec::new();
-        for rw in &interlaced_rewrites {
-            let value = if rw.final_interlaced {
-                ebml::INTERLACED_INTERLACED
-            } else {
-                ebml::INTERLACED_PROGRESSIVE
-            } as u8;
-            interlaced_patches.push((rw.value_offset, vec![value]));
-            if let (Some(order), Some((fo_off, fo_len))) = (rw.field_order, rw.field_order_span) {
-                let mut el = Vec::new();
-                ebml::write_uint(&mut el, ebml::FIELD_ORDER, u64::from(order))?;
-                if el.len() as u64 == fo_len {
-                    interlaced_patches.push((fo_off, el));
-                }
+        for f in self.flag_interlaced_fixups.values() {
+            // No scan signal at all (e.g. H.264/HEVC): keep the provisional value.
+            if f.progressive_pics == 0 && f.interlaced_pics == 0 {
+                continue;
             }
-            // Demotion to progressive: the up-front FieldOrder element is now
-            // contradictory — overwrite it with a same-length Void so no later
-            // element shifts.
-            if !rw.final_interlaced
-                && let Some((fo_off, fo_len)) = rw.field_order_span
-            {
-                interlaced_patches.push((fo_off, ebml::void_element(fo_len as usize)?));
-            }
-            if rw.changed {
+            // Interlaced only on a strict majority — a tie stays progressive so
+            // a mostly-progressive title is not needlessly deinterlaced.
+            let interlaced = f.interlaced_pics > f.progressive_pics;
+            // The majority order, when it is not the one in the header. A tie keeps that.
+            let majority = match f.tff_pics.cmp(&f.bff_pics) {
+                std::cmp::Ordering::Greater => Some(ebml::FIELD_ORDER_TFF),
+                std::cmp::Ordering::Less => Some(ebml::FIELD_ORDER_BFF),
+                std::cmp::Ordering::Equal => None,
+            };
+            let order = majority.filter(|&o| interlaced && f.initial_field_order != Some(o));
+            if order.is_some() && f.initial_field_order.is_some() {
                 tracing::warn!(
                     target: "mux",
-                    interlaced = rw.final_interlaced,
+                    tff = f.tff_pics,
+                    bff = f.bff_pics,
+                    "FieldOrder corrected from the whole-stream majority; the first coded picture did not represent the title"
+                );
+            }
+            if interlaced == f.initial_interlaced && order.is_none() {
+                continue; // the first picture already matched the majority
+            }
+            patches.push((
+                f.value_offset,
+                vec![ebml::interlaced_flag(interlaced) as u8],
+            ));
+            if let Some((at, len)) = f.field_order_span {
+                if !interlaced {
+                    // Demotion to progressive: the up-front FieldOrder element is now
+                    // contradictory — overwrite it with a same-length Void so no later
+                    // element shifts.
+                    patches.push((at, ebml::void_element(len as usize)?));
+                } else if let Some(order) = order {
+                    let mut el = Vec::new();
+                    ebml::write_uint(&mut el, ebml::FIELD_ORDER, u64::from(order))?;
+                    if el.len() as u64 == len {
+                        patches.push((at, el));
+                    }
+                }
+            }
+            if interlaced != f.initial_interlaced {
+                tracing::warn!(
+                    target: "mux",
+                    interlaced,
                     "FlagInterlaced corrected from the whole-stream scan majority; the first coded picture did not represent the title"
                 );
             }
         }
-        self.patch_bytes(&interlaced_patches)?;
+        patch(&mut self.writer, self.pos, patches)?;
 
         // Cues and Tags are built in memory and written once: a size patched in the file costs
         // two seeks and a flush per element.
         let cues_start = self.writer.stream_position()?;
         let cues_offset = cues_start - self.segment_start;
-        let have_cues = !self.cues.is_empty();
         let mut tail: Vec<u8> = Vec::new();
-        if have_cues {
+        if !self.cues.is_empty() {
+            self.element_offsets.push((ebml::CUES, cues_offset));
             let cues_pos = ebml::start_master_buf(&mut tail, ebml::CUES)?;
             for cue in &self.cues {
                 let cp_pos = ebml::start_master_buf(&mut tail, ebml::CUE_POINT)?;
@@ -288,38 +247,32 @@ impl<W: Write + Seek> MkvMuxer<W> {
         let tags_offset = cues_offset + tail.len() as u64;
         let before_tags = tail.len();
         self.append_bps_tags(&mut tail)?;
-        let have_tags = tail.len() > before_tags;
+        if tail.len() > before_tags {
+            self.element_offsets.push((ebml::TAGS, tags_offset));
+        }
         self.writer.write_all(&tail)?;
 
-        // Back-patch SeekHead SeekPosition values now offsets are known. If no Cues
-        // were written, skip the CUES fixup (else it'd point at whatever now sits at
-        // `cues_offset` — Tags/EOF) and Void the whole entry below instead.
-        for fixup in &self.seek_fixups {
-            if (fixup.target_id == ebml::CUES && !have_cues)
-                || (fixup.target_id == ebml::TAGS && !have_tags)
-            {
-                continue;
-            }
-            let offset = match fixup.target_id {
-                ebml::INFO => self.info_offset,
-                ebml::TRACKS => self.tracks_offset,
-                // The CHAPTERS entry is reserved only with chapters, which set the offset.
-                ebml::CHAPTERS => match self.chapters_offset {
-                    Some(off) => off,
-                    None => return Err(crate::error::Error::MkvUnencodable.into()),
-                },
-                ebml::CUES => cues_offset,
-                ebml::TAGS => tags_offset,
-                // The SeekHead reserves only the targets above.
-                _ => return Err(crate::error::Error::MkvUnencodable.into()),
+        // Back-patch SeekHead SeekPosition values now offsets are known. The entry of an
+        // element that was not written becomes a Void of the same size, so the SeekHead
+        // points at nothing that is not there.
+        for &(target, value_at) in &self.seek_fixups {
+            let found = self.element_offsets.iter().find(|(id, _)| *id == target);
+            let (at, bytes) = match found {
+                Some((_, offset)) => (value_at, offset.to_be_bytes().to_vec()),
+                // The value is the last 8 bytes of its entry.
+                None if matches!(target, ebml::CUES | ebml::TAGS) => (
+                    value_at + 8 - SEEK_ENTRY_LEN as u64,
+                    ebml::void_element(SEEK_ENTRY_LEN)?,
+                ),
+                // The other targets are always written.
+                None => return Err(crate::error::Error::MkvUnencodable.into()),
             };
-            self.writer
-                .seek(std::io::SeekFrom::Start(fixup.value_offset))?;
-            self.writer.write_all(&offset.to_be_bytes())?;
+            self.writer.seek(std::io::SeekFrom::Start(at))?;
+            self.writer.write_all(&bytes)?;
         }
         // Back-patch the DURATION placeholder (source supplied no duration) with
-        // the real runtime from the muxed timeline. The CUES-void and seek-to-end
-        // below re-seek absolutely, so no position restore is needed here.
+        // the real runtime from the muxed timeline. The seek-to-end below re-seeks
+        // absolutely, so no position restore is needed here.
         if let Some(pos) = self.duration_patch_pos {
             if self.runtime_ticks() > 0 {
                 self.writer.seek(std::io::SeekFrom::Start(pos))?;
@@ -334,18 +287,6 @@ impl<W: Write + Seek> MkvMuxer<W> {
             }
         }
 
-        // A Seek entry whose element was not written becomes a Void of the same size, so the
-        // SeekHead points at nothing that is not there.
-        for (written, entry) in [
-            (have_cues, self.cues_seek_entry_pos),
-            (have_tags, self.tags_seek_entry_pos),
-        ] {
-            if !written && let Some(at) = entry {
-                self.writer.seek(std::io::SeekFrom::Start(at))?;
-                self.writer
-                    .write_all(&ebml::void_element(SEEK_ENTRY_LEN)?)?;
-            }
-        }
         self.writer.seek(std::io::SeekFrom::End(0))?;
         // The Segment ends here. RFC 9559 §5.1: an unknown size is for live output, and
         // mkvmerge hangs on it in a file.

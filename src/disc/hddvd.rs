@@ -926,6 +926,9 @@ fn parse_xpl_titles(xpl: &[u8]) -> Vec<XplTitle> {
         .and_then(|n| n.attribute("timeBase").or_else(|| n.attribute("tickBase")))
         .map(parse_frame_rate)
         .unwrap_or(60);
+    let time = |n: &roxmltree::Node, name: &str| {
+        n.attribute(name).and_then(|s| parse_timecode(s, time_base))
+    };
 
     let mut titles = Vec::new();
     for tnode in doc
@@ -943,10 +946,7 @@ fn parse_xpl_titles(xpl: &[u8]) -> Vec<XplTitle> {
                 .or_else(|| tnode.attribute("id"))
                 .unwrap_or(""),
         );
-        let duration_secs = tnode
-            .attribute("titleDuration")
-            .and_then(|s| parse_timecode(s, time_base))
-            .unwrap_or(0.0);
+        let duration_secs = time(&tnode, "titleDuration").unwrap_or(0.0);
 
         let mut clips = Vec::new();
         // False once a clip element is cut by the cap, names no `.evo` or lacks a title time
@@ -970,24 +970,16 @@ fn parse_xpl_titles(xpl: &[u8]) -> Vec<XplTitle> {
                 nameless += 1;
                 continue;
             };
-            let begin = c
-                .attribute("titleTimeBegin")
-                .and_then(|s| parse_timecode(s, time_base));
-            let end = c
-                .attribute("titleTimeEnd")
-                .and_then(|s| parse_timecode(s, time_base));
+            let begin = time(&c, "titleTimeBegin");
+            let end = time(&c, "titleTimeEnd");
             // Without both title times, the end after the begin, the clip's length is a guess.
             complete &= matches!((begin, end), (Some(b), Some(e)) if e > b);
             let begin_secs = begin.unwrap_or(0.0);
-            let end_secs = end.unwrap_or(begin_secs);
-            let clip_begin_secs = c
-                .attribute("clipTimeBegin")
-                .and_then(|s| parse_timecode(s, time_base));
             clips.push(XplClip {
                 evo,
                 begin_secs,
-                end_secs,
-                clip_begin_secs,
+                end_secs: end.unwrap_or(begin_secs),
+                clip_begin_secs: time(&c, "clipTimeBegin"),
             });
         }
         if nameless > 0 || capped {
@@ -1003,10 +995,7 @@ fn parse_xpl_titles(xpl: &[u8]) -> Vec<XplTitle> {
         let chapters = tnode
             .descendants()
             .filter(|n| local(n, "Chapter"))
-            .filter_map(|ch| {
-                ch.attribute("titleTimeBegin")
-                    .and_then(|s| parse_timecode(s, time_base))
-            })
+            .filter_map(|ch| time(&ch, "titleTimeBegin"))
             .take(MAX_XPL_CHAPTERS_PER_TITLE)
             .collect();
 
@@ -1089,20 +1078,59 @@ fn read_adv_obj_xpl(reader: &mut dyn SectorSource, udf_fs: &udf::UdfFs) -> Resul
 // Filters a file's (lba, sectors) list to readable extents. The flag is set when a non-empty
 // extent at lba 0 was dropped, so the plan is short of the declared size.
 fn usable_extents(file_exts: &[(u32, u32)]) -> (Vec<Extent>, bool) {
-    let mut truncated = false;
-    let mut extents = Vec::new();
-    for &(lba, sectors) in file_exts {
-        if sectors > 0 && lba == 0 {
-            truncated = true;
-        }
-        if sectors > 0 && lba > 0 {
-            extents.push(Extent {
-                start_lba: lba,
-                sector_count: sectors,
-            });
-        }
+    let (usable, unusable): (Vec<Extent>, Vec<Extent>) = (file_exts.iter())
+        .filter(|e| e.1 > 0)
+        .map(|&(start_lba, sector_count)| Extent {
+            start_lba,
+            sector_count,
+        })
+        .partition(|e| e.start_lba > 0);
+    (usable, !unusable.is_empty())
+}
+
+// A clip resolved on the disc: its listed name, its bytes and its extents.
+type EvoClip = (String, u64, Vec<Extent>);
+
+// The id of a clip listed as `name`.
+fn evo_id(name: &str) -> ClipId {
+    name.rsplit_once('.').map_or(name, |(base, _)| base).into()
+}
+
+// A clip played from `begin` to `end` seconds.
+fn evo_part(clip_id: ClipId, begin: f64, end: f64, duration_secs: f64) -> Clip {
+    let ticks =
+        |secs: f64| (secs * crate::disc::MPLS_TICKS_PER_SEC).clamp(0.0, u32::MAX as f64) as u32;
+    Clip {
+        feed_span: None,
+        marks_on_pes_clock: false,
+        clip_id,
+        in_time: ticks(begin),
+        out_time: ticks(end),
+        duration_secs,
+        source_packets: 0,
     }
-    (extents, truncated)
+}
+
+// The title that plays `clips` in this order, with one `Clip` each and streams probed from the head.
+// An untimed clip has no exact content segments.
+fn joined_title(
+    reader: &mut dyn SectorSource,
+    probes: &mut EvoProbeCache,
+    clips: &[&EvoClip],
+    halt: Option<&crate::halt::Halt>,
+) -> Result<DiscTitle> {
+    let extents: Vec<Extent> = clips.iter().flat_map(|c| &c.2).copied().collect();
+    Ok(DiscTitle {
+        size_bytes: clips.iter().fold(0, |sum: u64, c| sum.saturating_add(c.1)),
+        clips: (clips.iter())
+            .map(|c| evo_part(evo_id(&c.0), 0.0, 0.0, 0.0))
+            .collect(),
+        // Without them the mux has no track to route packets to.
+        streams: probes.streams(reader, &extents, halt)?,
+        extents,
+        content_format: ContentFormat::MpegPs,
+        ..DiscTitle::empty()
+    })
 }
 
 // Composes DiscTitles from parsed XPL titles: resolves clips to extents,
@@ -1111,7 +1139,7 @@ fn usable_extents(file_exts: &[(u32, u32)]) -> (Vec<Extent>, bool) {
 fn compose_xpl_titles(
     reader: &mut dyn SectorSource,
     xpl_titles: &[XplTitle],
-    clip_extents: &BTreeMap<String, (String, u64, Vec<Extent>)>,
+    clip_extents: &BTreeMap<String, EvoClip>,
     unusable: &std::collections::HashSet<String>,
     halt: Option<&crate::halt::Halt>,
 ) -> Result<Vec<DiscTitle>> {
@@ -1135,76 +1163,38 @@ fn compose_xpl_titles(
                 "playlist title names a clip that is not on the disc; title dropped");
             continue;
         }
-        // Each distinct clip's extents are held once per title.
-        let named: std::collections::HashSet<&str> =
-            t.clips.iter().map(|c| c.evo.as_str()).collect();
-        let held: usize = named
-            .iter()
-            .filter_map(|n| clip_extents.get(*n))
-            .map(|(_, _, exts)| exts.len())
-            .sum();
+        if t.clips.is_empty() {
+            continue;
+        }
+        let evo = |c: &XplClip| &clip_extents[&c.evo];
+        // A crafted clip list can name the same `.evo` any number of times: each distinct clip's
+        // extents and size count once per title, as in bluray.rs.
+        let mut seen_evos: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let distinct: Vec<&EvoClip> = (t.clips.iter())
+            .filter(|c| seen_evos.insert(c.evo.as_str()))
+            .map(evo)
+            .collect();
+        let held: usize = distinct.iter().map(|c| c.2.len()).sum();
         let Some(left) = room.checked_sub(held) else {
             tracing::warn!(target: "freemkv::disc", title = t.number,
                 "title list too large; title dropped");
             continue;
         };
         room = left;
-        let mut extents = Vec::new();
-        let mut size_bytes = 0u64;
-        let mut parts = Vec::new();
-        // The clip's own range, not the title timeline; None if any clip lacks it or the
-        // playlist's clip list for this title was not kept whole.
-        let mut own_range: Option<Vec<Clip>> = t.complete.then(Vec::new);
-        // A crafted clip list can name the same `.evo` any number of times.
-        // Mirrors bluray.rs's `seen_clips.insert(...)` gate: push a clip's
-        // extents/size only the first time its `.evo` key is seen.
-        let mut seen_evos: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        let ticks =
-            |secs: f64| (secs * crate::disc::MPLS_TICKS_PER_SEC).clamp(0.0, u32::MAX as f64) as u32;
-        for c in &t.clips {
-            let Some((orig, size, exts)) = clip_extents.get(&c.evo) else {
-                continue;
-            };
-            if seen_evos.insert(c.evo.as_str()) {
-                extents.extend_from_slice(exts);
-                size_bytes = size_bytes.saturating_add(*size);
-            }
-            let clip_id: ClipId = orig.rsplit_once('.').map(|(b, _)| b).unwrap_or(orig).into();
-            match (own_range.as_mut(), c.clip_begin_secs) {
-                (Some(v), Some(cb)) => v.push(Clip {
-                    feed_span: None,
-                    marks_on_pes_clock: false,
-                    clip_id: clip_id.clone(),
-                    in_time: ticks(cb),
-                    out_time: ticks(cb + (c.end_secs - c.begin_secs).max(0.0)),
-                    duration_secs: 0.0,
-                    source_packets: 0,
-                }),
-                _ => own_range = None,
-            }
-            parts.push(Clip {
-                feed_span: None,
-                marks_on_pes_clock: false,
-                clip_id,
-                in_time: ticks(c.begin_secs),
-                out_time: ticks(c.end_secs),
-                duration_secs: (c.end_secs - c.begin_secs).max(0.0),
-                source_packets: 0,
-            });
-        }
-        if parts.is_empty() {
-            continue;
-        }
-        let streams = probes.streams(reader, &extents, halt)?;
-        let chapters = t
-            .chapters
-            .iter()
-            .enumerate()
-            .map(|(i, &ts)| Chapter {
-                time_secs: ts.max(0.0),
-                name: super::chapter_name(i),
+        let parts: Vec<Clip> = (t.clips.iter())
+            .map(|c| {
+                let secs = (c.end_secs - c.begin_secs).max(0.0);
+                evo_part(evo_id(&evo(c).0), c.begin_secs, c.end_secs, secs)
             })
             .collect();
+        // The clip's own range, not the title timeline; None if any clip lacks it or the
+        // playlist's clip list for this title was not kept whole.
+        let own = t.clips.iter().zip(&parts).map(|(c, part)| {
+            let begin = c.clip_begin_secs?;
+            let end = begin + part.duration_secs;
+            Some(evo_part(part.clip_id.clone(), begin, end, 0.0))
+        });
+        let own_range: Option<Vec<Clip>> = if t.complete { own.collect() } else { None };
         titles.push(DiscTitle {
             selection_evidence: TitleSelectionEvidence {
                 segments: own_range
@@ -1222,13 +1212,9 @@ fn compose_xpl_titles(
             },
             playlist_id: t.number,
             duration_secs: t.duration_secs,
-            size_bytes,
             clips: parts,
-            streams,
-            chapters,
-            extents,
-            content_format: ContentFormat::MpegPs,
-            codec_privates: Vec::new(),
+            chapters: numbered_chapters(t.chapters.iter().copied()),
+            ..joined_title(reader, &mut probes, &distinct, halt)?
         });
     }
     Ok(titles)
@@ -1310,7 +1296,7 @@ impl Disc {
         };
 
         // Resolve each clip's physical extents once, keyed by lower-case name.
-        let mut clip_extents: BTreeMap<String, (String, u64, Vec<Extent>)> = BTreeMap::new();
+        let mut clip_extents: BTreeMap<String, EvoClip> = BTreeMap::new();
         // Clips that EXIST but have no truthful read plan (unrecorded extent,
         // see `UdfFs::file_extents`). Composing around one silently shorts a
         // title's runtime, so any title naming one is dropped instead.
@@ -1320,65 +1306,45 @@ impl Disc {
             if halt.is_some_and(|h| h.is_cancelled()) {
                 return Err(crate::error::Error::Halted);
             }
-            let mut extents = Vec::new();
-            let mut truncated = false;
-            match udf_fs.file_extents(reader, &format!("/HVDVD_TS/{name}")) {
-                Ok(file_exts) => {
-                    (extents, truncated) = usable_extents(&file_exts);
-                }
-                Err(crate::error::Error::UdfUnrecordedExtent { .. }) => {
-                    // Marking unusable drops every title naming this clip;
-                    // silently composing without it would present half a movie
-                    // as a whole one. Named constant, not the old literal 6017.
-                    tracing::warn!(
-                        target: "freemkv::disc",
-                        clip = ?name,
-                        code = crate::error::E_UDF_UNRECORDED_EXTENT,
-                        "clip carries an unrecorded extent; dropping every title that names it"
-                    );
-                    unusable.insert(name.to_ascii_lowercase());
-                }
-                Err(e) if fatal_read_of(reader, &e) => return Err(e),
-                // EVERY other failure (scratched ICB, dead AD chain, embedded
-                // data, ...) means no truthful read plan; used to fall through
-                // a bare `Err(_) => {}`, unmarked and unlogged.
-                Err(e) => {
-                    tracing::warn!(
-                        target: "freemkv::disc",
-                        clip = ?name,
-                        code = e.code(),
-                        "clip extents could not be resolved; dropping every title that names it"
-                    );
-                    unusable.insert(name.to_ascii_lowercase());
-                }
-            }
-            // `Ok` with NO usable extent (empty/filtered AD list) is unusable
-            // too: else a zero-byte `FEATURE_2.EVO` beside a healthy part one
-            // silently composed a whole-runtime title missing half the movie.
-            if extents.is_empty() || truncated || extents.len() > room {
-                if unusable.insert(name.to_ascii_lowercase()) {
+            let (code, what) = match udf_fs.file_extents(reader, &format!("/HVDVD_TS/{name}")) {
+                // `Ok` with NO usable extent (empty/filtered AD list) is unusable
+                // too: else a zero-byte `FEATURE_2.EVO` beside a healthy part one
+                // silently composed a whole-runtime title missing half the movie.
+                Ok(file_exts) => match usable_extents(&file_exts) {
+                    (extents, false) if !extents.is_empty() && extents.len() <= room => {
+                        room -= extents.len();
+                        // A size not read at the mount: what its extents hold, as for Blu-ray
+                        // and DVD.
+                        let size = match *size {
+                            0 => super::dvd::extents_bytes(&extents),
+                            n => n,
+                        };
+                        clip_extents
+                            .insert(name.to_ascii_lowercase(), (name.clone(), size, extents));
+                        continue;
+                    }
                     // Not the neighbouring 6017: an empty AD list is not an
                     // unrecorded extent, and flattening the two would account a
                     // zero-byte file as an authoring hole.
-                    tracing::warn!(
-                        target: "freemkv::disc",
-                        clip = ?name,
-                        code = crate::error::E_UDF_NO_USABLE_EXTENT,
-                        "clip resolved to no usable extent; dropping every title that names it"
-                    );
-                }
-            } else {
-                room -= extents.len();
-                // A size not read at the mount: what its extents hold, as for Blu-ray and DVD.
-                let size = match *size {
-                    0 => extents
-                        .iter()
-                        .map(|e| u64::from(e.sector_count) * 2048)
-                        .sum(),
-                    n => n,
-                };
-                clip_extents.insert(name.to_ascii_lowercase(), (name.clone(), size, extents));
-            }
+                    _ => (
+                        crate::error::E_UDF_NO_USABLE_EXTENT,
+                        "clip resolved to no usable extent",
+                    ),
+                },
+                Err(e) if fatal_read_of(reader, &e) => return Err(e),
+                // EVERY other failure (unrecorded extent, scratched ICB, dead AD chain,
+                // embedded data, ...) means no truthful read plan.
+                Err(e) => (e.code(), "clip extents could not be resolved"),
+            };
+            // Marking unusable drops every title naming this clip; silently composing
+            // without it would present half a movie as a whole one.
+            tracing::warn!(
+                target: "freemkv::disc",
+                clip = ?name,
+                code,
+                "{what}; dropping every title that names it"
+            );
+            unusable.insert(name.to_ascii_lowercase());
         }
 
         // Authoritative composition from `ADV_OBJ/VPLST*.XPL`, if present and
@@ -1414,7 +1380,6 @@ impl Disc {
         }
 
         let mut titles = Vec::new();
-        let mut next_id = 0u16;
         // One memo across the composed feature title and every per-clip title:
         // nothing de-duplicates a FID's ICB LBA, so any number of directory
         // entries can name ONE File Entry and resolve to identical extents.
@@ -1422,42 +1387,15 @@ impl Disc {
 
         // The composed feature title: concatenate its parts' extents in authored
         // order. Streams are probed from the head (the first part). One `Clip` per
-        // part records the composition.
-        if !feature.is_empty() {
-            let mut extents = Vec::new();
-            let mut size_bytes = 0u64;
-            let mut parts = Vec::new();
-            for n in &feature {
-                if let Some((orig, size, exts)) = clip_extents.get(n) {
-                    extents.extend_from_slice(exts);
-                    size_bytes = size_bytes.saturating_add(*size);
-                    parts.push(Clip {
-                        feed_span: None,
-                        marks_on_pes_clock: false,
-                        clip_id: orig.rsplit_once('.').map(|(b, _)| b).unwrap_or(orig).into(),
-                        in_time: 0,
-                        out_time: 0,
-                        duration_secs: 0.0,
-                        source_packets: 0,
-                    });
-                }
-            }
-            let streams = probes.streams(reader, &extents, halt)?;
+        // part records the composition. A title's number is its place in the list.
+        let parts: Vec<&EvoClip> = (feature.iter())
+            .filter_map(|n| clip_extents.get(n))
+            .collect();
+        if !parts.is_empty() {
             titles.push(DiscTitle {
-                // An untimed clip has no exact content segments.
-                selection_evidence: Default::default(),
                 playlist: "FEATURE".to_string(),
-                playlist_id: next_id,
-                duration_secs: 0.0,
-                size_bytes,
-                clips: parts,
-                streams,
-                chapters: Vec::new(),
-                extents,
-                content_format: ContentFormat::MpegPs,
-                codec_privates: Vec::new(),
+                ..joined_title(reader, &mut probes, &parts, halt)?
             });
-            next_id = next_id.saturating_add(1);
         }
 
         // Every remaining clip is its own title (unchanged behaviour). Iterated in
@@ -1470,39 +1408,14 @@ impl Disc {
             if feature_set.contains(&key) {
                 continue;
             }
-            let Some((orig, size, extents)) = clip_extents.get(&key) else {
+            let Some(clip) = clip_extents.get(&key) else {
                 continue;
             };
-            // Probe the clip head for its elementary streams so the mux path
-            // builds a non-empty `pid_to_track` and actually routes packets.
-            let streams = probes.streams(reader, extents, halt)?;
-            let clip_id: ClipId = orig
-                .rsplit_once('.')
-                .map_or(orig.as_str(), |(base, _)| base)
-                .into();
             titles.push(DiscTitle {
-                // An untimed clip has no exact content segments.
-                selection_evidence: Default::default(),
-                playlist: orig.clone(),
-                playlist_id: next_id,
-                duration_secs: 0.0,
-                size_bytes: *size,
-                clips: vec![Clip {
-                    feed_span: None,
-                    marks_on_pes_clock: false,
-                    clip_id,
-                    in_time: 0,
-                    out_time: 0,
-                    duration_secs: 0.0,
-                    source_packets: 0,
-                }],
-                streams,
-                chapters: Vec::new(),
-                extents: extents.clone(),
-                content_format: ContentFormat::MpegPs,
-                codec_privates: Vec::new(),
+                playlist: clip.0.clone(),
+                playlist_id: titles.len() as u16,
+                ..joined_title(reader, &mut probes, &[clip], halt)?
             });
-            next_id = next_id.saturating_add(1);
         }
         Ok(titles)
     }

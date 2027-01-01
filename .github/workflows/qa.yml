@@ -146,7 +146,7 @@ jobs:
           TMPDIR: ${{ runner.temp }}
         with:
           toolchain: ${{ needs.resolve-msrv.outputs.v }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: libfreemkv
       - run: cargo test --release --tests --no-fail-fast
@@ -165,7 +165,7 @@ jobs:
 
   # clippy's output is target-dependent: cfg-gated code only gets linted on the target it
   # compiles for. This job lints x86_64 Linux, also when ci.yml's lint runs on an ARM runner.
-  # The macOS and Windows code is compiled (release-tests, windows-build) but not linted.
+  # ci.yml lints the macOS and Windows code.
   cross-lint:
     needs: resolve-msrv
     if: needs.resolve-msrv.outputs.bump != 'true'
@@ -191,7 +191,7 @@ jobs:
         with:
           toolchain: stable
           components: clippy
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: libfreemkv
       - run: rustup target add x86_64-unknown-linux-gnu
@@ -221,7 +221,7 @@ jobs:
           TMPDIR: ${{ runner.temp }}
         with:
           toolchain: ${{ needs.resolve-msrv.outputs.v }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: libfreemkv
       - run: cargo build --release --tests

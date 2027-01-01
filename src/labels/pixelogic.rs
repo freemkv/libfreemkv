@@ -5,10 +5,7 @@
 //!
 //! Token format: `{lang}_{codec?}_{purpose?}_{region?}_`
 
-use super::{
-    Confidence, EvidenceKind, LabelPurpose, LabelQualifier, ParseResult, StreamLabel,
-    StreamLabelType, text, vocab,
-};
+use super::{LabelPurpose, LabelQualifier, ParseResult, StreamLabel, StreamLabelType, text, vocab};
 use crate::sector::SectorSource;
 use crate::udf::UdfFs;
 
@@ -107,16 +104,10 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
     if labels.is_empty() {
         return None;
     }
-    let confidence = if unknown.is_empty() {
-        Confidence::High
+    Some(if unknown.is_empty() {
+        ParseResult::high(labels)
     } else {
-        Confidence::Medium
-    };
-    Some(ParseResult {
-        labels,
-        confidence,
-        evidence: EvidenceKind::Authored,
-        feature_playlist: None,
+        ParseResult::medium(labels)
     })
 }
 
@@ -330,16 +321,13 @@ fn parse_token(s: &str, unknown: &mut UnknownParts) -> Option<StreamLabel> {
         StreamLabelType::Audio
     };
 
+    // The caller gives it its slot.
     Some(StreamLabel {
-        stream_id: None,
-        stream_number: 0,
-        stream_type,
-        language: lang.to_string(),
-        name: String::new(),
         purpose,
         qualifier,
         codec_hint: codec,
         variant,
+        ..StreamLabel::slot(stream_type, super::NO_STN_SLOT, lang)
     })
 }
 

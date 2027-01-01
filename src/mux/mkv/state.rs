@@ -9,12 +9,6 @@ pub(super) struct CuePoint {
     pub(super) cluster_pos: u64, // relative to Segment start
 }
 
-/// SeekHead entry that needs its 8-byte SeekPosition back-patched after Cues are written.
-pub(super) struct SeekPositionFixup {
-    pub(super) target_id: u32,
-    pub(super) value_offset: u64, // absolute file offset of the 8-byte SeekPosition value
-}
-
 /// Per-track state keyed by muxer track index: one slot per track instead of a hashed
 /// map, since the frame path consults several on every frame. Iterates in track order.
 pub(super) struct TrackMap<V> {

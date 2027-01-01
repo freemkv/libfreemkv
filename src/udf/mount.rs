@@ -1,15 +1,14 @@
 //! Mounting: the anchor, the volume descriptor sequence, the metadata partition and the
 //! File Set Descriptor.
 
-use super::directory::walk_directory;
+use super::directory::Walk;
 use super::extents::MetaMap;
 use super::names::parse_dstring;
 use super::{DirEntry, UdfFs, VDS_FALLBACK_START, VDS_MAX_SECTORS, VDS_MIN_SECTORS, read_sector};
-use crate::bytes::{le32, le64};
+use crate::bytes::{le16, le32, le64};
 use crate::consts::{SECTOR_BYTES, SECTOR_BYTES_U64};
 use crate::error::{Error, Result};
 use crate::sector::SectorSource;
-use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct MetadataMirror {
@@ -63,25 +62,10 @@ pub(super) fn mount(reader: &mut dyn SectorSource, scan: bool, capacity: u32) ->
 impl UdfFs {
     // Reads the root directory and the tree below it. A `scan` reads leaf file sizes too.
     pub(super) fn read_tree(&mut self, reader: &mut dyn SectorSource, scan: bool) -> Result<()> {
-        // Pre-seed visited with the root ICB so that any FID pointing back to it is detected
-        // as a cycle immediately.
-        let root_lba = self.root.meta_lba;
-        let key = ((self.meta.start() as u64) << 32) | root_lba as u64;
-        let mut visited: HashSet<u64> = HashSet::from([key]);
-        let mut incomplete = Vec::new();
-        self.root = walk_directory(
-            reader,
-            &mut 0,
-            &self.meta,
-            root_lba,
-            "",
-            0,
-            &mut 0usize,
-            &mut visited,
-            scan,
-            &mut incomplete,
-        )?;
-        self.incomplete = incomplete;
+        let mut walk = Walk::new(reader, &self.meta, scan);
+        let root = walk.root(self.root.meta_lba)?;
+        self.incomplete = walk.incomplete;
+        self.root = root;
         Ok(())
     }
 }
@@ -149,11 +133,11 @@ pub(super) fn open_volume(
                 break;
             }
 
-            let desc_tag = u16::from_le_bytes([desc[0], desc[1]]);
+            let desc_tag = le16(&desc, 0);
             let seq = le32(&desc, 16);
             // Partition Descriptor: another partition's supersedes nothing.
             if desc_tag == 5 {
-                let number = u16::from_le_bytes([desc[22], desc[23]]);
+                let number = le16(&desc, 22);
                 let start = le32(&desc, 188);
                 parts.retain(|p| p.0 != number || p.1 > seq);
                 if !parts.iter().any(|p| p.0 == number) {
@@ -172,21 +156,16 @@ pub(super) fn open_volume(
                 continue;
             }
             newest[kind] = seq;
-            match desc_tag {
+            if desc_tag == 1 {
                 // Primary Volume Descriptor — volume identifier at offset 24, 32-byte d-string
-                1 => {
-                    volume_id = parse_dstring(&desc[24..56]);
-                }
+                volume_id = parse_dstring(&desc[24..56]);
+            } else {
                 // Logical Volume Descriptor — contains FSD location and partition maps
-                6 => {
-                    num_partition_maps = le32(&desc, 268);
-                    lvd_sector = Some(i);
-                    // Logical Volume Contents Use: FSD long_ad (length @248, block @252).
-                    fsd_block = Some(le32(&desc, 252)).filter(|&b| b != 0);
-                    lvd_partition = (desc[440] == 1 && desc[441] == 6)
-                        .then(|| u16::from_le_bytes([desc[444], desc[445]]));
-                }
-                _ => {}
+                num_partition_maps = le32(&desc, 268);
+                lvd_sector = Some(i);
+                // Logical Volume Contents Use: FSD long_ad (length @248, block @252).
+                fsd_block = Some(le32(&desc, 252)).filter(|&b| b != 0);
+                lvd_partition = (desc[440] == 1 && desc[441] == 6).then(|| le16(&desc, 444));
             }
         }
         // The partition the Logical Volume Descriptor's map names (ECMA-167 3/10.7.2), else the
@@ -213,134 +192,106 @@ pub(super) fn open_volume(
         // No Partition Descriptor in any candidate sequence. A sweep read fault
         // is transient/retryable; "read fine, bytes say no" is a real verdict
         // that `mux::resolve` caches for the whole disc — don't conflate the two.
-        if let Some(e) = sweep_err {
-            return Err(e);
-        }
-        return Err(Error::UdfNotFilesystem);
+        return Err(sweep_err.unwrap_or(Error::UdfNotFilesystem));
     }
 
     // Step 3: the LVD's partition maps. A BD-ROM's (UDF 2.50) Type 2 "*UDF Metadata Partition" map
     // names the block of the Metadata File's File Entry; block 0 of the partition is the fallback.
-    let mut meta_extents: Vec<(u32, u32)> = Vec::new();
+    // Without one (older UDF: a single partition map) the physical partition is used directly.
+    let mut meta = MetaMap::contiguous(partition_start);
     let mut meta_file_entry: Option<u32> = None;
     let mut meta_mirror = None;
-    let metadata_start = if num_partition_maps >= 2 {
+    let mut lvd = [0u8; SECTOR_BYTES];
+    if num_partition_maps >= 2 {
         let lvd_sec = lvd_sector.ok_or_else(|| sweep_err.take().unwrap_or(Error::unread(0u64)))?;
-
         // Read LVD to check partition map type
-        let mut lvd = [0u8; SECTOR_BYTES];
         read_sector(reader, lvd_sec, &mut lvd)?;
-
-        // Parse partition maps starting at offset 440
-        // Map 0 = Type 1 (physical), Map 1 = Type 2 (metadata)
-        let pm1_len = lvd[441] as usize;
-
-        if pm1_len > 0 && 440 + pm1_len < SECTOR_BYTES {
-            let pm2_map = 440 + pm1_len;
-            let pm2_type = lvd[pm2_map]; // Second map type
-
-            if pm2_type == 2 {
-                // UDF 2.50 2.2.10: trust offset 40 only for "*UDF Metadata Partition";
-                // still try block 0 as fallback. Retain the relative mirror locator
-                // even if adding the physical partition start would overflow.
-                if metadata_partition_map(&lvd, pm2_map) {
-                    meta_mirror = Some(MetadataMirror {
-                        location: le32(&lvd, pm2_map + 44),
-                        duplicated: lvd[pm2_map + 58] & 1 != 0,
-                    });
+    }
+    // The partition maps start at offset 440: map 0 = Type 1 (physical), map 1 = Type 2 (metadata).
+    let pm1_len = usize::from(lvd[441]);
+    let pm2_map = 440 + pm1_len;
+    if pm1_len > 0 && lvd.get(pm2_map) == Some(&2) {
+        // UDF 2.50 2.2.10: trust offset 40 only for "*UDF Metadata Partition";
+        // still try block 0 as fallback. Retain the relative mirror locator
+        // even if adding the physical partition start would overflow.
+        if metadata_partition_map(&lvd, pm2_map) {
+            meta_mirror = Some(MetadataMirror {
+                location: le32(&lvd, pm2_map + 44),
+                duplicated: lvd[pm2_map + 58] & 1 != 0,
+            });
+        }
+        let recorded =
+            metadata_file_location(&lvd, pm2_map).and_then(|loc| partition_start.checked_add(loc));
+        let mut meta_icb = [0u8; SECTOR_BYTES];
+        // Track whether ANY candidate was readable: "read fine, not a File
+        // Entry" is deterministic, "could not read either" is transient —
+        // collapsing them risks `mux::resolve` caching a flaky read as `UdfNotFilesystem`.
+        let mut last_err = None;
+        let located = recorded.map(|l| (l, true));
+        let mut fe = None;
+        for (cand, by_map) in located.into_iter().chain([(partition_start, false)]) {
+            match read_sector(reader, cand, &mut meta_icb) {
+                // 261 only where the map points: a plain File Entry may sit at block 0.
+                Ok(()) => match le16(&meta_icb, 0) {
+                    266 => fe = Some(cand),
+                    261 if by_map => fe = Some(cand),
+                    _ => {}
+                },
+                Err(e) => last_err = Some(e),
+            }
+            if fe.is_some() {
+                break;
+            }
+        }
+        // UDF 2.50 2.2.10: the Metadata Mirror File describes the same partition.
+        let mirror = meta_mirror
+            .filter(|m| scan && !matches!(m.location, 0 | u32::MAX))
+            .and_then(|m| partition_start.checked_add(m.location));
+        if fe.is_none()
+            && let Some(lba) = mirror
+        {
+            let mut icb = [0u8; SECTOR_BYTES];
+            match read_sector(reader, lba, &mut icb) {
+                Ok(()) if matches!(le16(&icb, 0), 261 | 266) => {
+                    tracing::warn!(target: "freemkv::udf", lba, "Metadata File Entry unusable; using the metadata mirror");
+                    meta_icb = icb;
+                    fe = Some(lba);
                 }
-                let recorded = metadata_file_location(&lvd, pm2_map)
-                    .and_then(|loc| partition_start.checked_add(loc));
-                let mut meta_icb = [0u8; SECTOR_BYTES];
-                // Track whether ANY candidate was readable: "read fine, not a File
-                // Entry" is deterministic, "could not read either" is transient —
-                // collapsing them risks `mux::resolve` caching a flaky read as `UdfNotFilesystem`.
-                let mut last_err = None;
-                let located = recorded.map(|l| (l, true));
-                let mut fe = None;
-                for (cand, by_map) in located.into_iter().chain([(partition_start, false)]) {
-                    match read_sector(reader, cand, &mut meta_icb) {
-                        // 261 only where the map points: a plain File Entry may sit at block 0.
-                        Ok(()) => match u16::from_le_bytes([meta_icb[0], meta_icb[1]]) {
-                            266 => fe = Some(cand),
-                            261 if by_map => fe = Some(cand),
-                            _ => {}
-                        },
-                        Err(e) => last_err = Some(e),
-                    }
-                    if fe.is_some() {
-                        break;
-                    }
-                }
-                // UDF 2.50 2.2.10: the Metadata Mirror File describes the same partition.
-                let mirror = meta_mirror
-                    .filter(|m| scan && !matches!(m.location, 0 | u32::MAX))
-                    .and_then(|m| partition_start.checked_add(m.location));
-                if fe.is_none()
-                    && let Some(lba) = mirror
-                {
-                    let mut icb = [0u8; SECTOR_BYTES];
-                    match read_sector(reader, lba, &mut icb) {
-                        Ok(()) if matches!(u16::from_le_bytes([icb[0], icb[1]]), 261 | 266) => {
-                            tracing::warn!(target: "freemkv::udf", lba, "Metadata File Entry unusable; using the metadata mirror");
-                            meta_icb = icb;
-                            fe = Some(lba);
-                        }
-                        Err(e) if crate::keys::evidence::fatal_read_of(reader, &e) => {
-                            return Err(e);
-                        }
-                        Ok(()) => {}
-                        Err(e) => mirror_err = Some(e),
-                    }
-                }
-                // The RECORDED candidate can fault while block 0 reads fine as some other
-                // descriptor: without this check the fault is laundered into a verdict.
-                if fe.is_none()
-                    && let Some(e) = last_err
-                {
+                Err(e) if crate::keys::evidence::fatal_read_of(reader, &e) => {
                     return Err(e);
                 }
-
-                if let Some(meta_file_lba) = fe {
-                    let (extents, first_bytes) =
-                        metadata_file_extents(&meta_icb, partition_start, meta_file_lba)?;
-                    metadata_size_bytes = first_bytes;
-                    let start = extents.first().map_or(partition_start, |e| e.0);
-                    meta_extents = extents;
-                    meta_file_entry = Some(meta_file_lba);
-                    start
-                } else if meta_icb.iter().all(|&b| b == 0)
-                    && let Some(start) =
-                        locate_metadata_by_fsd(reader, partition_start, fsd_block.unwrap_or(0))?
-                {
-                    // An all-zero File Entry was never recorded: an image staged by
-                    // 1.8.0-1.8.4 left it out (#75). The partition is found by its FSD.
-                    tracing::warn!(
-                        target: "freemkv::udf",
-                        metadata_start = start,
-                        "Metadata File Entry is unrecorded; metadata partition located by its File Set Descriptor"
-                    );
-                    start
-                } else {
-                    // Fallback: no metadata partition, use physical partition directly
-                    partition_start
-                }
-            } else {
-                partition_start
+                Ok(()) => {}
+                Err(e) => mirror_err = Some(e),
             }
-        } else {
-            partition_start
         }
-    } else {
-        // Single partition map — no metadata partition (older UDF)
-        partition_start
-    };
+        // The RECORDED candidate can fault while block 0 reads fine as some other
+        // descriptor: without this check the fault is laundered into a verdict.
+        if fe.is_none()
+            && let Some(e) = last_err
+        {
+            return Err(e);
+        }
 
-    let meta = if meta_extents.is_empty() {
-        MetaMap::contiguous(metadata_start)
-    } else {
-        MetaMap(meta_extents)
-    };
+        if let Some(meta_file_lba) = fe {
+            let (extents, first_bytes) =
+                decode_metadata_file_extents(&meta_icb, partition_start, meta_file_lba, false)?;
+            metadata_size_bytes = first_bytes;
+            meta = MetaMap(extents);
+            meta_file_entry = fe;
+        } else if meta_icb.iter().all(|&b| b == 0)
+            && let Some(start) =
+                locate_metadata_by_fsd(reader, partition_start, fsd_block.unwrap_or(0))?
+        {
+            // An all-zero File Entry was never recorded: an image staged by
+            // 1.8.0-1.8.4 left it out (#75). The partition is found by its FSD.
+            tracing::warn!(
+                target: "freemkv::udf",
+                metadata_start = start,
+                "Metadata File Entry is unrecorded; metadata partition located by its File Set Descriptor"
+            );
+            meta = MetaMap::contiguous(start);
+        }
+    }
 
     // Step 4: File Set Descriptor at the block the LVD records (ECMA-167 3/10.6.13),
     // falling back to metadata block 0 (the customary location).
@@ -352,7 +303,7 @@ pub(super) fn open_volume(
             .to_abs(cand)
             .and_then(|abs| read_sector(reader, abs, &mut fsd).map(|()| abs))
         {
-            Ok(abs) if u16::from_le_bytes([fsd[0], fsd[1]]) == 256 => {
+            Ok(abs) if le16(&fsd, 0) == 256 => {
                 mount_ranges.push((abs, 1));
                 fsd_found = true;
                 break;
@@ -420,9 +371,7 @@ fn locate_metadata_by_fsd(
             .iter()
             .enumerate()
         {
-            let tag = u16::from_le_bytes([s[0], s[1]]);
-            let location = le32(s, 12);
-            if tag == 256 && location == fsd_block {
+            if le16(s, 0) == 256 && le32(s, 12) == fsd_block {
                 return Ok((lba + i as u32).checked_sub(fsd_block));
             }
         }
@@ -431,18 +380,9 @@ fn locate_metadata_by_fsd(
     Ok(None)
 }
 
-// The Metadata File's recorded extents `(abs_start, sectors)` from its File Entry, plus the
-// first extent's byte length. Only recorded (type 0) ADs can hold metadata blocks.
-fn metadata_file_extents(
-    fe: &[u8; SECTOR_BYTES],
-    partition_start: u32,
-    fe_lba: u32,
-) -> Result<(Vec<(u32, u32)>, u32)> {
-    decode_metadata_file_extents(fe, partition_start, fe_lba, false)
-}
-
-// The read path keeps its historical permissive prefix; write targets require declared
-// AD bounds and full recorded sectors within the file's information length.
+// The Metadata File's extents `(abs_start, sectors)`, never none, and the first one's bytes. Only
+// recorded (type 0) ADs hold metadata. Reading (not `bounded`) keeps its historical permissive
+// prefix; write targets require declared AD bounds and whole sectors within the file's length.
 pub(super) fn decode_metadata_file_extents(
     fe: &[u8; SECTOR_BYTES],
     partition_start: u32,
@@ -450,16 +390,11 @@ pub(super) fn decode_metadata_file_extents(
     bounded: bool,
 ) -> Result<(Vec<(u32, u32)>, u32)> {
     let bad = Error::unread(fe_lba);
-    let ea_at = if bounded {
-        match u16::from_le_bytes([fe[0], fe[1]]) {
-            261 => 168,
-            266 => 208,
-            _ => return Err(bad),
-        }
-    } else if u16::from_le_bytes([fe[0], fe[1]]) == 261 {
-        168
-    } else {
-        208
+    let ea_at = match le16(fe, 0) {
+        261 => 168,
+        266 => 208,
+        _ if bounded => return Err(bad),
+        _ => 208,
     };
     let l_ea = le32(fe, ea_at) as usize;
     let l_ad = le32(fe, ea_at + 4) as usize;
@@ -467,10 +402,10 @@ pub(super) fn decode_metadata_file_extents(
     let ad_size = match ad_type {
         0 => 8,
         1 => 16,
-        2 if !bounded => 20,
         3 => return Err(bad),
-        _ if !bounded => 8,
-        _ => return Err(bad),
+        _ if bounded => return Err(bad),
+        2 => 20,
+        _ => 8,
     };
     let Some(ad_off) = (ea_at + 8usize).checked_add(l_ea) else {
         return Err(bad);
