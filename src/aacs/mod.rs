@@ -98,11 +98,9 @@ pub(crate) fn role_paths(udf: &crate::udf::UdfFs, role: AacsRole) -> Vec<String>
             AacsRole::Mkb => v.push(format!("/{d}/MKBROM.AACS")),
             AacsRole::ContentCert => v.push(format!("/{d}/CONTENT_CERT.AACS")),
             AacsRole::UnitKey => {
-                // Glob VTKF*.AACS (not fixed at VTKF000; Freedom ships VTKF090 + VTKF100).
-                // Callers use the first that reads, so the order decides the title keys and
-                // the disc hash.
-                // A path opens the first file of its name, whatever the case: only that one
-                // counts.
+                // Glob VTKF*.AACS (Freedom ships VTKF090 + VTKF100). Callers use the first that
+                // reads, so the order decides the title keys and the disc hash. A path opens the
+                // first file of its name in any case: only that one counts.
                 let listed = udf.find_dir(&format!("/{d}")).unwrap_or(dir);
                 let mut seen = std::collections::HashSet::new();
                 let (usable, oversized): (Vec<_>, Vec<_>) = listed

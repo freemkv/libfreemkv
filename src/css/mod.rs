@@ -709,7 +709,9 @@ pub(crate) fn descramble_checked(
             judged.push((i, at, plain, *pack));
         }
     }
+    let held = *title_key;
     descramble_region(buf, title_key)?;
+    let now = *title_key;
     let mut sealed = 0;
     for (i, at, plain, raw) in &judged {
         let pack = &mut buf.as_chunks_mut::<2048>().0[*i];
@@ -719,8 +721,17 @@ pub(crate) fn descramble_checked(
         if *plain {
             *pack = *raw;
         } else if !verify::plain_all_the_same(pack, raw, *at) {
-            *pack = if keep { *raw } else { [0; 2048] };
-            sealed += 1;
+            // The key may have changed further on in the buffer: the new one may open it.
+            let mut again = *raw;
+            if now != held {
+                with_flags_at_0x14(&mut again, *at, |s| lfsr::descramble_sector(&now, s));
+            }
+            if now != held && verify::placed(&again, *at) == Some(true) {
+                *pack = again;
+            } else {
+                *pack = if keep { *raw } else { [0; 2048] };
+                sealed += 1;
+            }
         }
     }
     Ok(sealed)

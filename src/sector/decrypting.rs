@@ -1004,8 +1004,8 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
                 tested += 1;
                 match classify(p) {
                     PackKind::Scrambled if !clear => cipher.push(i),
-                    // Never encrypted: it says nothing of the packs around it.
-                    PackKind::Nav(_) => {}
+                    // Never encrypted, or encrypted without a flag: no word on the packs around it.
+                    PackKind::Nav(_) | PackKind::Highlight => {}
                     _ => plain = true,
                 }
             }
