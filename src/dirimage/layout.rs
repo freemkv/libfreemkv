@@ -433,12 +433,10 @@ fn place_video_ts(vts: &mut DirNode, start: u32) -> Result<u32> {
             && c.role == Role::Continuation
             && last_vob != Some((c.group, c.order - 1))
         {
-            let from = match last_vob {
-                Some((g, o)) if g == c.group => o + 1,
-                _ => {
-                    cursor = cursor.max(title_req.get(&c.group).copied().unwrap_or(cursor));
-                    2
-                }
+            // With no first part, the set still starts where its IFO points.
+            let (from, start) = match last_vob {
+                Some((g, o)) if g == c.group => (o + 1, None),
+                _ => (2, title_req.get(&c.group).copied()),
             };
             let later: u64 = order
                 .iter()
@@ -451,12 +449,18 @@ fn place_video_ts(vts: &mut DirNode, start: u32) -> Result<u32> {
                 .map(|f| f.size.div_ceil(SECTOR as u64))
                 .sum();
             let hole = u64::from(c.order.saturating_sub(from)) * MAX_VOB_SECTORS + later;
+            // A damaged offset can point past any image: ignore it rather than refuse the folder.
+            if let Some(start) = start
+                && u64::from(start) + hole <= u64::from(MAX_IMAGE_SECTORS)
+            {
+                cursor = cursor.max(start);
+            }
             cursor =
                 u32::try_from(u64::from(cursor) + hole).map_err(|_| Error::DirImageTooLarge)?;
             tracing::warn!(
                 target: "freemkv::dirimage",
                 path = %vts.files[i].disc_path.escape_debug(),
-                "the VOB part before this one is missing; its title set reads as blank from there on"
+                "VOB parts are not consecutive; the title set reads as blank from there on"
             );
         }
         if let Some(c) = class
@@ -569,10 +573,10 @@ fn classify(name: &str) -> Option<Class> {
         ("IFO", 0) => (0, Role::Ifo),
         ("VOB", 0) => (1, Role::MenuVob),
         ("VOB", 1) => (2, Role::TitleVob),
+        ("VOB", n @ 2..=9) => (n + 1, Role::Continuation),
         // Checked: `n` is parsed verbatim out of a filename, so a folder may
         // legitimately contain `VTS_01_4294967295.VOB`. Wrapping would sort a
         // stray VOB ahead of its own title set's IFO.
-        ("VOB", n @ 2..=9) => (n + 1, Role::Continuation),
         ("VOB", n) => (n.checked_add(1)?, Role::Sequential),
         ("BUP", 0) => (100, Role::Backup),
         _ => return None,

@@ -128,10 +128,9 @@ pub fn raw_whole_disc_reader<S: SectorSource>(reader: S) -> WholeDiscReader<S> {
     )
 }
 
-// Every AACS content file's extents in `fs`, one entry per file (contiguous extents joined):
-// `/BDMV/STREAM` (m2ts before SSIF, which re-lists them) or else HD DVD `/HVDVD_TS/*.EVO`.
-// An unmappable file fails loud: it would otherwise ship as ciphertext. Files sharing one File
-// Entry count once; an embedded one holds no unit and is skipped.
+// Every AACS content file's extents in `fs`, contiguous ones joined: `/BDMV/STREAM` (m2ts before
+// SSIF, which re-lists them) else HD DVD `/HVDVD_TS/*.EVO`. An unmappable file fails loud (it
+// would ship as ciphertext); a shared File Entry counts once, an embedded file is skipped.
 pub(crate) fn content_files_in(
     fs: &crate::udf::UdfFs,
     reader: &mut dyn SectorSource,

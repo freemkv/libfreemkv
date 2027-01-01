@@ -2883,15 +2883,13 @@ impl Disc {
         Self::read_aacs_inputs_from_reader(&mut reader, &udf_fs)
     }
 
-    /// Read a disc's **structure metadata** for diagnostics — `(relative_path,
-    /// bytes)` for each present index file that drives title enumeration and
-    /// main-feature selection: `BDMV/index.bdmv`, `MovieObject.bdmv`,
-    /// `PLAYLIST/*.mpls`, `CLIPINF/*.clpi`, `BDJO/*.bdjo`, `META/DL/*.xml`, DVD
-    /// `VIDEO_TS/*.IFO`. No audio/video essence and no AACS keys are read, so the
-    /// result is safe to share in a bug report (a few hundred KB); missing or unreadable
-    /// files are skipped. Capped at 8192 files / 64 MiB; unsafe disc names are dropped; a
-    /// Stop returns [`Error::Halted`], a lost source its own error. Powers
-    /// `freemkv info … --share` (issue #45).
+    /// Read a disc's **structure metadata** for diagnostics, as `(relative_path, bytes)` of each
+    /// index file that drives title enumeration and main-feature selection: `BDMV/index.bdmv`,
+    /// `MovieObject.bdmv`, `PLAYLIST/*.mpls`, `CLIPINF/*.clpi`, `BDJO/*.bdjo`, `META/DL/*.xml`,
+    /// DVD `VIDEO_TS/*.IFO`. No essence and no AACS keys are read, so the result is safe to share
+    /// in a bug report (a few hundred KB). Missing or unreadable files are skipped; unsafe disc
+    /// names are dropped; capped at 8192 files / 64 MiB. A Stop returns [`Error::Halted`], a lost
+    /// source its own error. Powers `freemkv info … --share` (issue #45).
     pub fn read_structure_files(reader: &mut dyn SectorSource) -> Result<Vec<(String, Vec<u8>)>> {
         // Aggregate caps: a crafted image can list thousands of large files.
         const MAX_FILES: usize = 8192;
@@ -3562,7 +3560,13 @@ impl<'a> FileReadAhead<'a> {
             buf[..2048].copy_from_slice(&data[..]);
             return Ok(2048);
         }
-        self.inner.read_sectors(lba, 1, buf, recovery)?;
+        if self.inner.read_sectors(lba, 1, buf, recovery)? < 2048 {
+            return Err(Error::DiscRead {
+                sector: u64::from(lba),
+                status: None,
+                sense: None,
+            });
+        }
         let mut data = Box::new([0u8; 2048]);
         data.copy_from_slice(&buf[..2048]);
         self.last = Some((lba, data));
@@ -3615,15 +3619,15 @@ impl SectorSource for FileReadAhead<'_> {
             .inner
             .read_sectors(lba, want as u16, &mut self.cache, recovery)
         {
-            Ok(_) => {
+            Ok(n) if n >= want as usize * 2048 => {
                 self.cache_lba = lba;
                 self.cached = want;
                 buf[..2048].copy_from_slice(&self.cache[..2048]);
                 Ok(2048)
             }
             Err(Error::Halted) => Err(Error::Halted),
-            // A bad sector later in the batch must not fail this one: retry it alone.
-            Err(_) => {
+            // A bad sector later in the batch, or a short one, must not fail this one.
+            _ => {
                 self.batching = false;
                 self.read_one(lba, buf, recovery)
             }

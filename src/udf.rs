@@ -542,8 +542,9 @@ impl UdfFs {
                 }
             }
             ranges.push((self.meta_to_abs(e.meta_lba)?, 1));
-            // Entries can share one ICB: read its extents once.
-            if !seen.insert(e.meta_lba) {
+            // Entries can share one ICB: read its extents once. A stream file's visit reads no data,
+            // so it does not stand for a file outside the stream directory.
+            if !seen.insert((e.meta_lba, !e.is_dir && in_stream)) {
                 continue;
             }
             let mut aeds = Vec::new();
@@ -1162,12 +1163,9 @@ fn mount(reader: &mut dyn SectorSource, read_leaf_sizes: bool, capacity: u32) ->
     let (anchor, avdp) = read_anchor(reader, capacity)?;
     let mut mount_ranges = vec![(anchor, 1)];
 
-    // Step 2: find Partition Descriptor (tag 5) / Logical Volume Descriptor (tag
-    // 6) in the Main VDS. ECMA-167 3/10.2.1 defines it via the AVDP's extent_ad
-    // (length [16:20], LBA [20:24]), not a fixed sector 32 — follow the pointer.
-    // Candidates: the recorded main extent, the customary location, then the recorded
-    // reserve. A recorded one is used only if its SHAPE is valid (>=16 sectors, non-zero,
-    // non-wrapping, ECMA-167 3/10.2.1).
+    // Step 2: the Volume Descriptor Sequence (ECMA-167 3/10.2.1): the anchor's main extent, the
+    // customary sector 32, then the anchor's reserve. A recorded extent counts only if its shape
+    // is valid (>= 16 sectors, non-zero, non-wrapping).
     let extent = |at: usize| {
         let len = u32::from_le_bytes([avdp[at], avdp[at + 1], avdp[at + 2], avdp[at + 3]]);
         let lba = u32::from_le_bytes([avdp[at + 4], avdp[at + 5], avdp[at + 6], avdp[at + 7]]);
@@ -1333,12 +1331,14 @@ fn mount(reader: &mut dyn SectorSource, read_leaf_sizes: bool, capacity: u32) ->
                     && let Some(lba) = mirror
                 {
                     let mut icb = [0u8; SECTOR_BYTES];
-                    if read_sector(reader, lba, &mut icb).is_ok()
-                        && matches!(u16::from_le_bytes([icb[0], icb[1]]), 261 | 266)
-                    {
-                        tracing::warn!(target: "freemkv::udf", lba, "Metadata File Entry unusable; using the metadata mirror");
-                        meta_icb = icb;
-                        fe = Some(lba);
+                    match read_sector(reader, lba, &mut icb) {
+                        Ok(()) if matches!(u16::from_le_bytes([icb[0], icb[1]]), 261 | 266) => {
+                            tracing::warn!(target: "freemkv::udf", lba, "Metadata File Entry unusable; using the metadata mirror");
+                            meta_icb = icb;
+                            fe = Some(lba);
+                        }
+                        Err(e) if crate::whole_disc::fatal(&e) => return Err(e),
+                        _ => {}
                     }
                 }
                 // The RECORDED candidate can fault while block 0 reads fine as some other

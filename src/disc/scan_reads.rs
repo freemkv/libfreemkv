@@ -12,7 +12,8 @@ use crate::keys::evidence::fatal_read_of;
 use crate::sector::SectorSource;
 use crate::udf::BufferedSectorReader;
 
-// The UDF anchor (ECMA-167 3/8.4.2.1): every scan has read it to get this far.
+// The usual UDF anchor (ECMA-167 3/8.4.2.1). Any answer, a medium error included, shows the
+// bus works.
 const KNOWN_GOOD_LBA: u32 = 256;
 
 // Reads that failed twice, after which none is repeated: with many hanging sectors every
