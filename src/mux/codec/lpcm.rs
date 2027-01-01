@@ -318,9 +318,13 @@ impl LpcmParser {
             .saturating_add(samples_to_ns(self.samples_since_anchor, rate))
     }
 
-    // A dropped DVD packet still holds sample blocks: keep the tail that opens the next one, so
-    // later packets stay on the block boundary, and let the clock run over the rest.
+    // A dropped packet still sets the clock. A DVD one also holds sample blocks: keep the tail that
+    // opens the next one, so later packets stay on the block boundary.
     fn skip_payload(&mut self, pes: &PesPacket) {
+        let own = pes.pts.or(pes.dts).map(pts_to_ns);
+        if let Some(p) = own {
+            (self.anchor_ns, self.samples_since_anchor) = (p, 0);
+        }
         let Some(format) = self.format.filter(|_| !self.bd) else {
             return;
         };
@@ -328,6 +332,11 @@ impl LpcmParser {
             self.carry.clear();
         }
         let (unit, unit_frames) = format.unit();
+        if own.is_some() && !self.carry.is_empty() {
+            // The carried unit starts before the packet's time.
+            let lead = samples_to_ns(unit_frames as u64, format.channels_rate().1);
+            self.anchor_ns = self.anchor_ns.saturating_sub(lead);
+        }
         self.carry
             .extend_from_slice(&pes.data[DVD_LPCM_HEADER_SIZE..]);
         let whole = self.carry.len() - self.carry.len() % unit;
