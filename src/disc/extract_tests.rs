@@ -3543,7 +3543,7 @@ fn split_file_contents() -> (Vec<u8>, Vec<u8>) {
     (clear, encrypted)
 }
 
-// The straddling unit's tail passes when clear and fails when it is ciphertext.
+// The straddling unit's tail passes when clear and is blanked when it is ciphertext.
 #[test]
 fn keyless_whole_disc_read_passes_a_clear_unit_split_across_extents() {
     let (clear, encrypted) = split_file_contents();

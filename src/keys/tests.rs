@@ -5217,3 +5217,35 @@ fn an_image_copy_blanks_a_unit_split_between_extents() {
     let got = r.read_sectors(300, 1, &mut [0u8; 2048], false);
     assert!(matches!(got, Err(Error::DecryptFailed)), "{got:?}");
 }
+
+// A unit that is clear on the disc is kept though its second part looks flagged.
+#[test]
+fn an_image_copy_keeps_a_clear_unit_split_between_extents() {
+    use crate::udf::fixture::MemDisc;
+    let mut plain = vec![0u8; 4 * ALIGNED_UNIT_LEN];
+    plain
+        .chunks_mut(192)
+        .for_each(|p| (p[0], p[4], p[5]) = (0xC0, 0x47, 9));
+    plain[ALIGNED_UNIT_LEN..2 * ALIGNED_UNIT_LEN]
+        .chunks_mut(192)
+        .for_each(|p| p[0] = 0);
+    // The second part starts here, inside a packet.
+    plain[ALIGNED_UNIT_LEN + 2048] = 0xC0;
+    let mut wire = plain.clone();
+    for (i, unit) in wire.chunks_mut(ALIGNED_UNIT_LEN).enumerate() {
+        assert!(i == 1 || encrypt_unit(unit, &K1));
+    }
+    let mut disc = MemDisc::new();
+    disc.put_bytes(100, &wire[..4 * 2048]);
+    disc.put_bytes(300, &wire[4 * 2048..]);
+    let fx = two_units();
+    let mut set = KeyRing::keyed_for_test(&fx.disc, K1, &[(100, 104), (300, 308)]);
+    Arc::get_mut(&mut set.0).unwrap().spans = vec![(100, 4, 100), (300, 8, 299)];
+
+    let mut r = set.decrypting(disc, None, StopKind::Image, false).unwrap();
+    let (mut a, mut b) = (vec![1u8; 4 * 2048], vec![1u8; 8 * 2048]);
+    assert_eq!(r.read_sectors(100, 4, &mut a, false).unwrap(), a.len());
+    assert_eq!(r.read_sectors(300, 8, &mut b, false).unwrap(), b.len());
+    assert!(masked(&[a, b].concat()) == masked(&plain));
+    assert_eq!(r.blanked_units(), 0);
+}

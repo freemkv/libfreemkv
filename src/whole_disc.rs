@@ -641,7 +641,9 @@ impl<S: SectorSource> SectorSource for UnitAligned<S> {
                 {
                     // The unit's part in this span, read whole so that every read judges it alike.
                     let (from, stop) = (a0.max(s), e.min(a0 + self.unit));
-                    let mut part = vec![0u8; (stop - from) as usize * crate::consts::SECTOR_BYTES];
+                    // Neither zero nor a sync byte, so that bytes not read never pass for clear.
+                    let mut part =
+                        vec![0xFFu8; (stop - from) as usize * crate::consts::SECTOR_BYTES];
                     self.inner.set_unit_base(from as u32);
                     let read = self.inner.read_sectors_fua(
                         from as u32,
@@ -651,8 +653,12 @@ impl<S: SectorSource> SectorSource for UnitAligned<S> {
                         fua,
                     );
                     let (got, lost) = match read {
-                        // Refused for its flag alone: no key is tried on part of a unit.
-                        Err(Error::DecryptFailed) => (part.len(), true),
+                        // Refused for its flag alone: no key is tried on part of a unit. A part
+                        // that starts inside a packet has no flag there: its sync bytes tell.
+                        Err(Error::DecryptFailed) => {
+                            let at = (from - a0) as usize * crate::consts::SECTOR_BYTES;
+                            (part.len(), a0 >= s || !clear_ts_from(&part, at))
+                        }
                         Err(e) => return Err(e),
                         Ok(got) if a0 < s => {
                             let at = (from - a0) as usize * crate::consts::SECTOR_BYTES;
