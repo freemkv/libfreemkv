@@ -840,7 +840,6 @@ impl UdfFs {
         let mut block = icb;
         let mut ad_start = ad_offset;
         let mut ad_bytes = l_ad;
-        const MAX_AD_BLOCKS: usize = 256;
         // Set only when a block ends the chain (no continuation pointer). Running out
         // of hops instead leaves `extents` describing only PART of the file, which is
         // worse than failing — see the error's own documentation.
@@ -1695,6 +1694,9 @@ pub(crate) const MAX_TOTAL_DIR_ENTRIES: usize = 100_000;
 // can each declare a full-size extent.
 pub(crate) const MAX_TOTAL_DIR_SECTORS: u32 = 16_384;
 
+// Blocks of allocation descriptors followed for one file or folder.
+const MAX_AD_BLOCKS: usize = 256;
+
 // Charges `n` sectors to a walk's cap on directory and descriptor sectors.
 fn charge_dir_sectors(dir_sectors: &mut u32, n: u32, meta: &MetaMap) -> Result<()> {
     *dir_sectors = dir_sectors.saturating_add(n);
@@ -1861,7 +1863,6 @@ fn walk_directory(
         let mut block = icb;
         let mut ad_start = ad_off;
         let mut ad_bytes = l_ad;
-        const MAX_AD_BLOCKS: usize = 256;
         'chain: for _ in 0..MAX_AD_BLOCKS {
             let avail = block.len().saturating_sub(ad_start);
             let num = ad_bytes.min(avail) / ad_size;
