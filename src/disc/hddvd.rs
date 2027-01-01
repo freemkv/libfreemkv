@@ -570,6 +570,10 @@ fn evo_from_src(src: &str) -> Option<String> {
 // Max XPL element nesting depth. A real VPLST000.XPL is ~6 deep; 32 gives a
 // 5x margin for extra wrapper layers while staying trivially stack-safe.
 const MAX_XPL_DEPTH: usize = 32;
+// Most attributes on one XPL element, and namespace declarations in the whole file: the parser
+// compares each with all before it. A real playlist has about ten and one.
+const MAX_XPL_ATTRS_PER_TAG: usize = 256;
+const MAX_XPL_NAMESPACES: usize = 256;
 
 // Amplification bounds: cap declared titles/clips/chapters against a crafted playlist turning a
 // small file into huge probe/memory cost.
@@ -632,13 +636,14 @@ impl EvoProbeCache {
     }
 }
 
-// Rejects XML whose nesting exceeds MAX_XPL_DEPTH before it reaches the recursive-descent
-// parser (unbounded nesting can stack-overflow-abort a process, which no Err/catch_unwind can
-// contain).
+// Rejects XML the recursive-descent parser cannot take safely: nesting past MAX_XPL_DEPTH can
+// overflow the stack, which no Err or catch_unwind contains, and its attribute and namespace
+// checks take quadratic time.
 fn xpl_depth_within_limit(text: &str) -> bool {
     let b = text.as_bytes();
     let mut i = 0usize;
     let mut depth = 0usize;
+    let mut namespaces = 0usize;
     // Index just past `needle`, or the end of input when unterminated.
     let after = |from: usize, needle: &[u8]| -> usize {
         b[from..]
@@ -668,6 +673,7 @@ fn xpl_depth_within_limit(text: &str) -> bool {
                 // quoted attribute values, and note whether it self-closes.
                 let mut j = i + 1;
                 let mut quote = 0u8;
+                let mut attrs = 0usize;
                 let mut prev = 0u8;
                 while j < b.len() {
                     let c = b[j];
@@ -679,9 +685,16 @@ fn xpl_depth_within_limit(text: &str) -> bool {
                         quote = c;
                     } else if c == b'>' {
                         break;
+                    } else if c == b'=' {
+                        attrs += 1;
+                    } else if b[j..].starts_with(b"xmlns") {
+                        namespaces += 1;
                     }
                     prev = c;
                     j += 1;
+                }
+                if attrs > MAX_XPL_ATTRS_PER_TAG || namespaces > MAX_XPL_NAMESPACES {
+                    return false;
                 }
                 if prev != b'/' {
                     depth += 1;
@@ -720,7 +733,8 @@ fn arf_resource(bytes: &[u8]) -> Option<&[u8]> {
 
 // Parses the Advanced-Content playlist into its titles, matching elements by
 // LOCAL name (default `HDDVDVideo/Playlist` namespace). Empty for a
-// non-XML/non-playlist blob or one over MAX_XPL_DEPTH (falls back to clip-name).
+// non-XML/non-playlist blob or one over the caps of `xpl_depth_within_limit` (falls back to
+// clip-name).
 fn parse_xpl_titles(xpl: &[u8]) -> Vec<XplTitle> {
     let Some(xpl) = arf_resource(xpl) else {
         tracing::warn!(target: "freemkv::disc", "playlist is an encrypted AACS ARF: not parsed");
@@ -728,7 +742,7 @@ fn parse_xpl_titles(xpl: &[u8]) -> Vec<XplTitle> {
     };
     let text = xml_text(xpl);
     if !xpl_depth_within_limit(&text) {
-        tracing::warn!(target: "freemkv::disc", "playlist nests too deep: not parsed");
+        tracing::warn!(target: "freemkv::disc", "playlist exceeds the nesting, attribute or namespace cap: not parsed");
         return Vec::new();
     }
     let doc = match roxmltree::Document::parse(&text) {
