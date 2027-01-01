@@ -23,9 +23,7 @@ pub(super) const SPU_DELAY_NS: u64 = 1024 * 1_000_000_000 / 90_000;
 // Display time of a VobSub SPU: the delay of its first STP_DSP (0x02) command,
 // walking the SP_DCSQ chain. `None` when the SPU has no stop or is malformed.
 pub(super) fn vobsub_display_ns(spu: &[u8]) -> Option<u64> {
-    let be16 = |at: usize| -> Option<usize> {
-        Some(u16::from_be_bytes([*spu.get(at)?, *spu.get(at + 1)?]) as usize)
-    };
+    let be16 = |at| crate::bytes::be16_at(spu, at).map(usize::from);
     let mut dcsq = be16(2)?;
     // The chain only runs forward, and a DCSQ's commands end where the next one starts: each
     // byte is looked at once, whatever the offsets say.
@@ -127,6 +125,7 @@ impl ForwardJump {
 }
 
 /// Borrowed frame payload passed to `MkvMuxer::write_block`.
+#[derive(Clone, Copy)]
 pub(super) struct BlockRef<'a> {
     pub(super) track_idx: usize,
     pub(super) pts_ns: i64,
@@ -148,6 +147,34 @@ pub(super) struct HeldBlock {
     pub(super) duration_ns: Option<u64>,
     pub(super) block_additional: Option<Vec<u8>>,
     pub(super) discard_padding_ns: i64,
+}
+
+impl BlockRef<'_> {
+    pub(super) fn held(&self) -> HeldBlock {
+        HeldBlock {
+            track_idx: self.track_idx,
+            pts_ns: self.pts_ns,
+            keyframe: self.keyframe,
+            data: self.data.to_vec(),
+            duration_ns: self.duration_ns,
+            block_additional: self.block_additional.map(<[u8]>::to_vec),
+            discard_padding_ns: self.discard_padding_ns,
+        }
+    }
+}
+
+impl HeldBlock {
+    fn block(&self) -> BlockRef<'_> {
+        BlockRef {
+            track_idx: self.track_idx,
+            pts_ns: self.pts_ns,
+            keyframe: self.keyframe,
+            data: &self.data,
+            duration_ns: self.duration_ns,
+            block_additional: self.block_additional.as_deref(),
+            discard_padding_ns: self.discard_padding_ns,
+        }
+    }
 }
 
 /// Nanoseconds to timestamp ticks, at least 1 so a duration never truncates to 0.
@@ -233,15 +260,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         self.dts_hold_bytes = 0;
         self.dts_hold_span = None;
         while let Some(h) = self.dts_hold.pop_front() {
-            self.write_block(BlockRef {
-                track_idx: h.track_idx,
-                pts_ns: h.pts_ns,
-                keyframe: h.keyframe,
-                data: &h.data,
-                duration_ns: h.duration_ns,
-                block_additional: h.block_additional.as_deref(),
-                discard_padding_ns: h.discard_padding_ns,
-            })?;
+            self.write_block(h.block())?;
         }
         Ok(())
     }
@@ -316,15 +335,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         let first = h.pts_ns / TIMESTAMP_SCALE_NS - self.origin_lead_ticks;
         self.base_pts_ticks = Some(if self.lost_opening(first) { 0 } else { first });
         let driver = std::mem::replace(&mut self.sound_driver, h.track_idx);
-        let written = self.write_block(BlockRef {
-            track_idx: h.track_idx,
-            pts_ns: h.pts_ns,
-            keyframe: h.keyframe,
-            data: &h.data,
-            duration_ns: h.duration_ns,
-            block_additional: h.block_additional.as_deref(),
-            discard_padding_ns: h.discard_padding_ns,
-        });
+        let written = self.write_block(h.block());
         self.sound_driver = driver;
         written
     }
@@ -343,7 +354,8 @@ impl<W: Write + Seek> MkvMuxer<W> {
     }
 
     // Write one kept frame's block. On a VfW track the block carries the frame's DTS.
-    pub(super) fn write_block(&mut self, block: BlockRef<'_>) -> io::Result<()> {
+    pub(super) fn write_block(&mut self, mut block: BlockRef<'_>) -> io::Result<()> {
+        block.pts_ns = self.block_time_ns(block.track_idx, block.pts_ns);
         let BlockRef {
             track_idx,
             pts_ns,
@@ -354,7 +366,6 @@ impl<W: Write + Seek> MkvMuxer<W> {
             discard_padding_ns,
         } = block;
         let is_video = self.track_is_video.get(track_idx).copied().unwrap_or(false);
-        let pts_ns = self.block_time_ns(track_idx, pts_ns);
         let raw_ticks = pts_ns / TIMESTAMP_SCALE_NS;
 
         // Without video, hold until the sound track speaks or has kept others waiting.
@@ -364,15 +375,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 self.dropped_pre_cluster += 1;
                 return Ok(());
             }
-            self.hold_before_key(HeldBlock {
-                track_idx,
-                pts_ns,
-                keyframe,
-                data: data.to_vec(),
-                duration_ns,
-                block_additional: block_additional.map(<[u8]>::to_vec),
-                discard_padding_ns,
-            });
+            self.hold_before_key(block.held());
             let sound_key = keyframe && track_idx == self.sound_driver;
             let sub = |t: usize| self.track_is_subtitle.get(t).copied().unwrap_or(false);
             let all = self.track_is_subtitle.iter().all(|&s| s);
@@ -408,15 +411,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                     .is_some_and(|t| self.continuity.dropped_for(&[t]) > 0);
                 if !is_video_key {
                     if cut && !is_video {
-                        self.hold_before_key(HeldBlock {
-                            track_idx,
-                            pts_ns,
-                            keyframe,
-                            data: data.to_vec(),
-                            duration_ns,
-                            block_additional: block_additional.map(<[u8]>::to_vec),
-                            discard_padding_ns,
-                        });
+                        self.hold_before_key(block.held());
                     } else {
                         // No cluster can open yet: that takes a keyframe of the primary video.
                         // Drop and count, so an all-dropped run is an error at finish().
@@ -679,15 +674,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         // nested calls).
         self.pre_key_bytes = 0;
         for h in std::mem::take(&mut self.pre_key) {
-            self.write_block(BlockRef {
-                track_idx: h.track_idx,
-                pts_ns: h.pts_ns,
-                keyframe: h.keyframe,
-                data: &h.data,
-                duration_ns: h.duration_ns,
-                block_additional: h.block_additional.as_deref(),
-                discard_padding_ns: h.discard_padding_ns,
-            })?;
+            self.write_block(h.block())?;
         }
         Ok(())
     }

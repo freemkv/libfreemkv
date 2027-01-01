@@ -756,33 +756,6 @@ fn inquiry_alloc(scsi: &mut dyn ScsiTransport, alloc: usize) -> Result<InquiryRe
     })
 }
 
-/// Send GET CONFIGURATION for feature 0x010C (Firmware Information). Returns
-/// the reply (8-byte header + descriptor) cut to what the drive actually sent.
-pub fn get_config_010c(scsi: &mut dyn ScsiTransport) -> Result<Vec<u8>> {
-    // 8-byte header + 20-byte 010Ch descriptor (MMC-6 §5.3.10).
-    const ALLOC: u8 = 28;
-    let cdb = [
-        SCSI_GET_CONFIGURATION,
-        0x02,
-        0x01,
-        0x0C,
-        0x00,
-        0x00,
-        0x00,
-        0x00,
-        ALLOC,
-        0x00,
-    ];
-    let mut buf = [0u8; ALLOC as usize];
-    let r = scsi.execute(
-        &cdb,
-        DataDirection::FromDevice,
-        &mut buf,
-        IDENTIFY_TIMEOUT_MS,
-    )?;
-    Ok(buf[..gc_reply_len(&buf, r.bytes_transferred)].to_vec())
-}
-
 /// Valid length of a GET CONFIGURATION reply: the transfer count, clamped to the
 /// buffer and to the header's Data Length + 4 (MMC-6 §5.3.1).
 pub(crate) fn gc_reply_len(buf: &[u8], transferred: usize) -> usize {

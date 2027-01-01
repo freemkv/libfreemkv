@@ -14,11 +14,7 @@ impl UdfFs {
         let data_lba = self.read_icb_extent(reader, entry.meta_lba)?.lba;
         self.partition_start
             .checked_add(data_lba)
-            .ok_or(Error::DiscRead {
-                sector: self.partition_start as u64,
-                status: None,
-                sense: None,
-            })
+            .ok_or(Error::unread(self.partition_start))
     }
 
     /// Read a file by path, returning its raw bytes.
@@ -78,11 +74,7 @@ impl UdfFs {
         };
         // A caller that reads the listed size would take the file for an empty one.
         if entry.size == 0 && size > 0 && max_bytes == Some(0) {
-            return Err(Error::DiscRead {
-                sector: u64::from(self.meta_to_abs(entry.meta_lba)?),
-                status: None,
-                sense: None,
-            });
+            return Err(Error::unread(self.meta_to_abs(entry.meta_lba)?));
         }
 
         // `max_bytes == None` => read the whole file; `Some(n)` => return at most n bytes
@@ -95,11 +87,7 @@ impl UdfFs {
         // path, which would otherwise misparse embedded bytes as ADs and hard-error.
         if let Some(mut inline) = self.read_inline_data(reader, entry.meta_lba)? {
             if inline.len() < want {
-                return Err(Error::DiscRead {
-                    sector: u64::from(self.meta_to_abs(entry.meta_lba)?),
-                    status: None,
-                    sense: None,
-                });
+                return Err(Error::unread(self.meta_to_abs(entry.meta_lba)?));
             }
             if inline.len() > want {
                 inline.truncate(want);
@@ -116,11 +104,7 @@ impl UdfFs {
         // off the ICB, so a crafted file could force a GiB allocation. Only for the
         // UNBOUNDED path — a bounded read is already limited by `limit`.
         if max_bytes.is_none() && size > MAX_FILE_BYTES {
-            return Err(Error::DiscRead {
-                sector: self.partition_start as u64,
-                status: None,
-                sense: None,
-            });
+            return Err(Error::unread(self.partition_start));
         }
 
         // File DATA lives in the physical partition (partition_start + lba), NOT the
@@ -139,11 +123,7 @@ impl UdfFs {
                 if data.len() as u64 + data_len as u64 > MAX_FILE_BYTES
                     || data_len as u64 > MAX_FILE_BYTES
                 {
-                    return Err(Error::DiscRead {
-                        sector: self.partition_start as u64,
-                        status: None,
-                        sense: None,
-                    });
+                    return Err(Error::unread(self.partition_start));
                 }
             }
             let sector_count = (data_len as u64).div_ceil(SECTOR_BYTES_U64) as u32;
@@ -162,20 +142,12 @@ impl UdfFs {
             let abs_start = self
                 .partition_start
                 .checked_add(data_lba)
-                .ok_or(Error::DiscRead {
-                    sector: self.partition_start as u64,
-                    status: None,
-                    sense: None,
-                })?;
+                .ok_or(Error::unread(self.partition_start))?;
             for i in 0..sector_count {
                 if data.len() >= want {
                     break 'extents;
                 }
-                let abs = abs_start.checked_add(i).ok_or(Error::DiscRead {
-                    sector: abs_start as u64,
-                    status: None,
-                    sense: None,
-                })?;
+                let abs = abs_start.checked_add(i).ok_or(Error::unread(abs_start))?;
                 // Read straight into the file buffer: no per-sector staging copy.
                 let at = data.len();
                 data.resize(at + SECTOR_BYTES, 0);
@@ -186,11 +158,7 @@ impl UdfFs {
         // Trim to the real file size, or to the requested prefix — whichever is
         // smaller. Extents covering less than that mean a damaged File Entry.
         if data.len() < want {
-            return Err(Error::DiscRead {
-                sector: self.partition_start as u64,
-                status: None,
-                sense: None,
-            });
+            return Err(Error::unread(self.partition_start));
         }
         if data.len() > want {
             data.truncate(want);
@@ -281,11 +249,7 @@ fn span_extents(abs: &[AbsExtent]) -> Result<Vec<(u32, u32)>> {
             e.lba
                 .checked_add(n)
                 .map(|_| (e.lba, n))
-                .ok_or(Error::DiscRead {
-                    sector: e.lba as u64,
-                    status: None,
-                    sense: None,
-                })
+                .ok_or(Error::unread(e.lba))
         })
         .collect()
 }

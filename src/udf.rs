@@ -23,14 +23,13 @@ mod rename;
 #[cfg(test)]
 use buffered::MAX_PREFETCH_SECTORS;
 pub(crate) use buffered::{BufferedSectorReader, MAX_FAILED_REPEATS};
-use directory::fid_list_len;
 pub(crate) use directory::{MAX_DIR_DEPTH, MAX_TOTAL_DIR_ENTRIES, MAX_TOTAL_DIR_SECTORS};
 #[cfg(test)]
 use directory::{read_directory, walk_directory};
 pub(crate) use extents::AbsExtent;
 #[cfg(test)]
 use extents::IcbExtent;
-use extents::{MetaMap, ad_field};
+use extents::MetaMap;
 pub(crate) use mount::{ANCHOR_LBA, has_anchor_tag};
 use mount::{MetadataMirror, decode_metadata_file_extents, mount, open_volume};
 #[cfg(test)]
@@ -315,11 +314,7 @@ pub(crate) fn read_filesystem_buffered<S: SectorSource + ?Sized>(
 /// `DiscRead`.
 fn read_sector(reader: &mut dyn SectorSource, lba: u32, buf: &mut [u8]) -> Result<()> {
     if reader.read_sectors(lba, 1, buf, true)? < SECTOR_BYTES {
-        return Err(Error::DiscRead {
-            sector: lba as u64,
-            status: None,
-            sense: None,
-        });
+        return Err(Error::unread(lba));
     }
     Ok(())
 }

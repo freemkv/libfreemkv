@@ -18,8 +18,9 @@ use super::class_reader::{
     IF_ACMPNE, IF_ICMPEQ, IFEQ, IFLE, IFNONNULL, IFNULL, IINC, ILOAD, INEG, INSTANCEOF,
     INVOKEINTERFACE, INVOKESPECIAL, INVOKESTATIC, INVOKEVIRTUAL, IRETURN, ISHL, ISTORE,
     Instruction, L2D, LALOAD, LCMP, LCONST_0, LCONST_1, LDC, LDC_W, LDC2_W, LLOAD, LLOAD_0,
-    LLOAD_3, LOOKUPSWITCH, LXOR, MONITORENTER, MONITOREXIT, MULTIANEWARRAY, NEW, NEWARRAY, NOP,
-    POP, POP2, PUTFIELD, PUTSTATIC, RETURN, SALOAD, SASTORE, SIPUSH, SWAP, TABLESWITCH, WIDE,
+    LLOAD_3, LOOKUPSWITCH, LXOR, MONITORENTER, MONITOREXIT, MULTIANEWARRAY, MemberRef, NEW,
+    NEWARRAY, NOP, POP, POP2, PUTFIELD, PUTSTATIC, RETURN, SALOAD, SASTORE, SIPUSH, SWAP,
+    TABLESWITCH, WIDE,
 };
 use super::{LabelPurpose, ParseResult, StreamLabel, StreamLabelType, jar, vocab};
 use crate::sector::SectorSource;
@@ -302,18 +303,8 @@ fn rate(
     }
     // With no Purpose enum, a stream's constant from some other enum may well have stated one.
     let unread_purpose = !found.master.by_kind.contains_key("Purpose")
-        && found.streams.iter().any(|c| {
-            let language = |a| {
-                matches!(
-                    a,
-                    &StackVal::EnumRef {
-                        kind: "Language",
-                        ..
-                    }
-                )
-            };
-            c.args.iter().any(language) && c.args.iter().any(|a| matches!(a, StackVal::Unknown))
-        });
+        && (found.streams.iter().map(Construction::facts))
+            .any(|f| f.language.is_some() && f.opaque);
     if unread_purpose {
         tracing::warn!(
             jar = ?found.jar,
@@ -501,6 +492,11 @@ const MAX_DESCRIPTOR_BYTES: usize = 4096;
 
 // JVMS §4.3.3: a method takes at most 255 arguments.
 const MAX_CTOR_ARGS: usize = 255;
+
+// The field or method an instruction names.
+fn member<'p>(pool: &'p ConstantPool, insn: &Instruction<'_>) -> Option<MemberRef<'p>> {
+    pool.member_ref(insn.cp_index()?)
+}
 
 // The class initialiser. A class has one (JVMS §4.6); a crafted second one is not read.
 fn clinit(class: &ClassFile) -> Option<CodeAttribute<'_>> {
@@ -736,10 +732,7 @@ fn clinit_enum_fields(class: &super::class_reader::ClassFile) -> EnumFields {
         if insn.opcode != GETSTATIC && insn.opcode != PUTSTATIC {
             continue;
         }
-        let Some(member) = insn
-            .cp_index()
-            .and_then(|i| class.constant_pool.member_ref(i))
-        else {
+        let Some(member) = member(&class.constant_pool, &insn) else {
             continue;
         };
         // Only the enum's own singleton fields (`Lself;` typed, owned by
@@ -976,10 +969,7 @@ fn lists(
             GETSTATIC | INVOKESPECIAL => {}
             _ => continue,
         }
-        let Some(member) = insn
-            .cp_index()
-            .and_then(|i| class.constant_pool.member_ref(i))
-        else {
+        let Some(member) = member(&class.constant_pool, &insn) else {
             continue;
         };
         if insn.opcode == GETSTATIC {
@@ -1039,10 +1029,7 @@ fn count_master_enum_getstatic(class: &ClassFile, master_enum_classes: &HashSet<
         if insn.opcode != GETSTATIC {
             continue;
         }
-        let Some(idx) = insn.cp_index() else {
-            continue;
-        };
-        let Some(member) = class.constant_pool.member_ref(idx) else {
+        let Some(member) = member(&class.constant_pool, &insn) else {
             continue;
         };
         if member.class_name.len() <= MAX_NAME_BYTES
@@ -1063,6 +1050,53 @@ fn count_master_enum_getstatic(class: &ClassFile, master_enum_classes: &HashSet<
 pub(crate) struct Construction {
     pub binding_type: String,
     pub args: Vec<StackVal>,
+}
+
+// What a construction's arguments state, each told by its TYPE, not its position.
+#[derive(Default)]
+struct Facts<'c> {
+    /// The first Language and the first Purpose constant, by ordinal.
+    language: Option<u16>,
+    purpose: Option<u16>,
+    /// The first int.
+    index: Option<i32>,
+    /// The first CodingType with a known slot, and that slot; else the last one's name alone.
+    coding: Option<&'c str>,
+    slot: Option<CodingSlot>,
+    /// Whether it passes `null`, and a value the walk could not read.
+    null: bool,
+    opaque: bool,
+}
+
+impl Construction {
+    fn facts(&self) -> Facts<'_> {
+        let mut f = Facts::default();
+        for arg in &self.args {
+            match arg {
+                StackVal::EnumRef { kind, ordinal } => match *kind {
+                    "Language" => f.language = f.language.or(Some(*ordinal)),
+                    "Purpose" => f.purpose = f.purpose.or(Some(*ordinal)),
+                    _ => {}
+                },
+                StackVal::CodingType(name) if f.slot.is_none() => {
+                    f.slot = coding_slot(name);
+                    f.coding = Some(name);
+                }
+                StackVal::Int(n) => f.index = f.index.or(Some(*n)),
+                StackVal::Null => f.null = true,
+                StackVal::Unknown => f.opaque = true,
+                _ => {}
+            }
+        }
+        f
+    }
+}
+
+impl Facts<'_> {
+    // `null` where a CodingType goes says "not audio".
+    fn not_audio(&self) -> bool {
+        self.coding.is_none() && self.null
+    }
 }
 
 /// One title wrapper: the playlist it names and the arrays its constructor took.
@@ -1396,19 +1430,12 @@ impl<'a> BindingDecoder<'a> {
             ICONST_3 => self.push(StackVal::Int(3)),
             ICONST_4 => self.push(StackVal::Int(4)),
             ICONST_5 => self.push(StackVal::Int(5)),
-            BIPUSH => {
-                if let Some(b) = insn.operand_u8() {
-                    self.push(StackVal::Int(b as i8 as i32));
-                } else {
-                    self.push(StackVal::Unknown);
-                }
-            }
-            SIPUSH => {
-                if let Some(w) = insn.operand_u16() {
-                    self.push(StackVal::Int(w as i16 as i32));
-                } else {
-                    self.push(StackVal::Unknown);
-                }
+            BIPUSH | SIPUSH => {
+                let n = match insn.opcode {
+                    BIPUSH => insn.operand_u8().map(|b| i32::from(b as i8)),
+                    _ => insn.operand_u16().map(|w| i32::from(w as i16)),
+                };
+                self.push(n.map_or(StackVal::Unknown, StackVal::Int));
             }
             LCONST_0 | LCONST_1 | DCONST_0 | DCONST_1 | LDC2_W => self.push(StackVal::Wide),
             ACONST_NULL => self.push(StackVal::Null),
@@ -1508,8 +1535,7 @@ impl<'a> BindingDecoder<'a> {
             // resolve Z to an ordinal and push an EnumRef. Otherwise
             // push an opaque value so we stay in sync.
             GETSTATIC => {
-                let pool = self.pool;
-                let Some(m) = insn.cp_index().and_then(|i| pool.member_ref(i)) else {
+                let Some(m) = member(self.pool, insn) else {
                     self.lost_sync(insn);
                     self.push(StackVal::Unknown);
                     return;
@@ -1543,9 +1569,8 @@ impl<'a> BindingDecoder<'a> {
                 self.push(val);
             }
             PUTSTATIC => {
-                let pool = self.pool;
                 if let Some(&StackVal::Array(array)) = self.stack.last()
-                    && let Some(m) = insn.cp_index().and_then(|i| pool.member_ref(i))
+                    && let Some(m) = member(self.pool, insn)
                     && m.class_name.len() <= MAX_NAME_BYTES
                     && m.name.len() <= MAX_NAME_BYTES
                 {
@@ -1554,7 +1579,7 @@ impl<'a> BindingDecoder<'a> {
                 self.pop_values(insn, 1);
             }
             GETFIELD => {
-                let Some(m) = insn.cp_index().and_then(|i| self.pool.member_ref(i)) else {
+                let Some(m) = member(self.pool, insn) else {
                     self.lost_sync(insn);
                     return self.op(insn, 1, false);
                 };
@@ -1566,7 +1591,7 @@ impl<'a> BindingDecoder<'a> {
             // object underneath the args is a NewObj of class X (set by an
             // earlier `new X / dup`), emit a Construction.
             INVOKESPECIAL => {
-                let Some(member) = insn.cp_index().and_then(|i| self.pool.member_ref(i)) else {
+                let Some(member) = member(self.pool, insn) else {
                     self.lost_sync(insn);
                     return;
                 };
@@ -1637,7 +1662,7 @@ impl<'a> BindingDecoder<'a> {
             // invokevirtual / invokestatic / invokeinterface — pop
             // args per descriptor (plus the receiver), push the return value.
             INVOKEVIRTUAL | INVOKESTATIC | INVOKEINTERFACE => {
-                let Some(member) = insn.cp_index().and_then(|i| self.pool.member_ref(i)) else {
+                let Some(member) = member(self.pool, insn) else {
                     self.lost_sync(insn);
                     return;
                 };
@@ -1864,83 +1889,45 @@ fn interpret<'c>(
     slot_kinds: &HashMap<&str, Option<StreamLabelType>>,
     master: &MasterEnumTable,
 ) -> Interpreted {
-    let mut audio_idx: u16 = 0;
-    let mut sub_idx: u16 = 0;
     let mut out = Interpreted::default();
 
     for c in constructions {
-        let mut lang_ord: Option<u16> = None;
-        let mut purpose_ord: Option<u16> = None;
-        let mut coding_type: Option<String> = None;
-        let mut slot: Option<CodingSlot> = None;
-        let mut unknown_coding: Option<String> = None;
-        let mut stream_idx_hint: Option<i32> = None;
-        for arg in &c.args {
-            match arg {
-                StackVal::EnumRef { kind, ordinal } => match *kind {
-                    "Language" => lang_ord = lang_ord.or(Some(*ordinal)),
-                    "Purpose" => purpose_ord = purpose_ord.or(Some(*ordinal)),
-                    _ => {}
-                },
-                StackVal::CodingType(name) if slot.is_none() => {
-                    slot = coding_slot(name);
-                    if slot == Some(CodingSlot::Audio) {
-                        coding_type = Some(name.to_string());
-                    } else if slot.is_none() {
-                        unknown_coding = Some(name.to_string());
-                    }
-                }
-                StackVal::Int(n) => {
-                    stream_idx_hint = stream_idx_hint.or(Some(*n));
-                }
-                _ => {}
-            }
-        }
-
-        // Interactive graphics / video: numbered in neither the audio nor the PG list.
-        if slot == Some(CodingSlot::NoSlot) {
-            continue;
-        }
-        let Some(lang_ord) = lang_ord else {
+        let f = c.facts();
+        let siblings = slot_kinds.get(c.binding_type.as_str()).copied();
+        // A CodingType decides the list; without one, the binding type's resolved siblings do.
+        let stated = match f.slot {
+            // Interactive graphics / video: numbered in neither the audio nor the PG list.
+            Some(CodingSlot::NoSlot) => continue,
+            Some(CodingSlot::Audio) => Some(StreamLabelType::Audio),
+            Some(CodingSlot::Subtitle) => Some(StreamLabelType::Subtitle),
+            None => siblings.flatten(),
+        };
+        let Some(lang_ord) = f.language else {
             // A recognisable stream binding still occupies its STN slot and must
             // advance the counter, or renumbering skews every surviving label.
-            let kind = slot_kind(c, slot, slot_kinds).or_else(|| {
-                // A type that builds both lists: `null` for the CodingType says which.
-                let both = slot_kinds.get(c.binding_type.as_str()) == Some(&None);
-                (both && unknown_coding.is_none() && passes_null(c))
-                    .then_some(StreamLabelType::Subtitle)
-            });
+            // A type that builds both lists: `null` for the CodingType says which.
+            let both = siblings == Some(None) && f.not_audio();
             // None: not a stream binding (`new StringBuilder` and friends): no slot.
-            if let Some(kind) = kind {
-                let index = match kind {
-                    StreamLabelType::Audio => &mut audio_idx,
-                    StreamLabelType::Subtitle => &mut sub_idx,
-                };
+            if let Some(kind) = stated.or(both.then_some(StreamLabelType::Subtitle)) {
+                let tag = usize::from(super::type_tag(kind));
                 // Saturating is safe here: no label is produced.
-                *index = index.saturating_add(1);
+                out.taken[tag] = out.taken[tag].saturating_add(1);
                 // An int that is no slot (0 on an "off" entry) says nothing of the numbering.
-                if slot_of(stream_idx_hint).is_some() {
-                    out.stated[usize::from(super::type_tag(kind))].push(stream_idx_hint);
+                if slot_of(f.index).is_some() {
+                    out.stated[tag].push(f.index);
                 }
             }
             continue;
         };
 
-        // A CodingType decides the list. Without one, `null` in its place says "not audio",
-        // and a binding that states neither takes its list from its siblings.
-        let kind = match slot {
-            Some(CodingSlot::Audio) => StreamLabelType::Audio,
-            Some(_) => StreamLabelType::Subtitle,
-            None if unknown_coding.is_none() && passes_null(c) => StreamLabelType::Subtitle,
-            None => slot_kind(c, None, slot_kinds).unwrap_or(StreamLabelType::Subtitle),
+        // A binding whose `null` says "not audio" does not take its list from its siblings.
+        let stream_type = match f.slot {
+            None if f.not_audio() => StreamLabelType::Subtitle,
+            _ => stated.unwrap_or(StreamLabelType::Subtitle),
         };
         // An unrecognised CodingType of an audio list keeps its name as the codec hint.
-        if kind == StreamLabelType::Audio && coding_type.is_none() {
-            coding_type = unknown_coding;
-        }
-
-        let codec_hint = coding_type
-            .as_deref()
+        let codec_hint = (f.coding)
+            .filter(|_| stream_type == StreamLabelType::Audio)
             .map(coding_type_to_codec_hint)
             .map(super::label_text)
             .unwrap_or_default();
@@ -1948,27 +1935,16 @@ fn interpret<'c>(
         // Neither `+= 1` nor `saturating_add` is correct: saturation caused a
         // non-terminating loop in `criterion` and would peg every overflowing
         // stream at the SAME number. Exhausting the 1-based u16 space stops emission.
-        let (stream_type, stream_number) = if kind == StreamLabelType::Audio {
-            let Some(n) = audio_idx.checked_add(1) else {
-                tracing::warn!(
-                    emitted = out.labels.len(),
-                    "deluxe: audio stream-number space exhausted; truncating labels"
-                );
-                break;
-            };
-            audio_idx = n;
-            (StreamLabelType::Audio, audio_idx)
-        } else {
-            let Some(n) = sub_idx.checked_add(1) else {
-                tracing::warn!(
-                    emitted = out.labels.len(),
-                    "deluxe: subtitle stream-number space exhausted; truncating labels"
-                );
-                break;
-            };
-            sub_idx = n;
-            (StreamLabelType::Subtitle, sub_idx)
+        let tag = usize::from(super::type_tag(stream_type));
+        let Some(stream_number) = out.taken[tag].checked_add(1) else {
+            tracing::warn!(
+                emitted = out.labels.len(),
+                ?stream_type,
+                "deluxe: stream-number space exhausted; truncating labels"
+            );
+            break;
         };
+        out.taken[tag] = stream_number;
 
         // Resolve language ordinal → enum value string via master
         // table; then route through vocab::lang for ISO code + variant.
@@ -1979,7 +1955,7 @@ fn interpret<'c>(
             None => (String::new(), String::new()),
         };
 
-        let purpose = match purpose_ord {
+        let purpose = match f.purpose {
             Some(o) => match master.value("Purpose", o) {
                 Some(n) if n.eq_ignore_ascii_case("NoForcedDescriptive") => {
                     LabelPurpose::Descriptive
@@ -2003,11 +1979,9 @@ fn interpret<'c>(
             codec_hint,
             variant,
         };
-        out.stated[usize::from(super::type_tag(stream_type))].push(stream_idx_hint);
-        out.labels.push((label, stream_idx_hint));
+        out.stated[tag].push(f.index);
+        out.labels.push((label, f.index));
     }
-
-    out.taken = [audio_idx, sub_idx];
     out
 }
 
@@ -2337,11 +2311,6 @@ fn several_lists(stated: &[Option<i32>]) -> bool {
     runs > 1 && long
 }
 
-// Whether a construction passes `null`, as a subtitle binding may where a CodingType goes.
-fn passes_null(c: &Construction) -> bool {
-    c.args.iter().any(|a| matches!(a, StackVal::Null))
-}
-
 // Which stream list each binding type enumerates, learned from the constructions that DID
 // resolve a language; a type that resolved as both kinds is left out (no consistent answer).
 // A binding that states neither list counts as subtitles only when no sibling states one.
@@ -2349,32 +2318,19 @@ fn slot_kinds(constructions: &[Construction]) -> HashMap<&str, Option<StreamLabe
     let mut kinds: HashMap<&str, Option<StreamLabelType>> = HashMap::new();
     let mut untyped: Vec<&str> = Vec::new();
     for c in constructions {
-        let mut has_lang = false;
-        let mut slot = None;
-        let mut unknown = false;
-        for arg in &c.args {
-            match arg {
-                StackVal::EnumRef {
-                    kind: "Language", ..
-                } => has_lang = true,
-                StackVal::CodingType(n) if slot.is_none() => {
-                    slot = coding_slot(n);
-                    unknown |= slot.is_none();
-                }
-                _ => {}
-            }
-        }
-        // An unrecognised CodingType name says nothing about the list: not recorded.
-        if !has_lang || slot == Some(CodingSlot::NoSlot) || (slot.is_none() && unknown) {
-            continue;
-        }
-        let kind = match slot {
+        let f = c.facts();
+        let kind = match f.slot {
+            _ if f.language.is_none() => continue,
+            Some(CodingSlot::NoSlot) => continue,
             Some(CodingSlot::Audio) => StreamLabelType::Audio,
-            None if !passes_null(c) => {
+            Some(CodingSlot::Subtitle) => StreamLabelType::Subtitle,
+            // An unrecognised CodingType name says nothing about the list: not recorded.
+            None if f.coding.is_some() => continue,
+            None if f.null => StreamLabelType::Subtitle,
+            None => {
                 untyped.push(c.binding_type.as_str());
                 continue;
             }
-            _ => StreamLabelType::Subtitle,
         };
         kinds
             .entry(c.binding_type.as_str())
@@ -2391,22 +2347,6 @@ fn slot_kinds(constructions: &[Construction]) -> HashMap<&str, Option<StreamLabe
             .or_insert(Some(StreamLabelType::Subtitle));
     }
     kinds
-}
-
-// The stream list an unresolved construction occupies a slot in, or None if
-// not a stream binding. A recognised CodingType arg is decisive; otherwise
-// falls back to what the binding type's resolved siblings showed.
-fn slot_kind(
-    c: &Construction,
-    slot: Option<CodingSlot>,
-    slot_kinds: &HashMap<&str, Option<StreamLabelType>>,
-) -> Option<StreamLabelType> {
-    match slot {
-        Some(CodingSlot::Audio) => Some(StreamLabelType::Audio),
-        Some(CodingSlot::Subtitle) => Some(StreamLabelType::Subtitle),
-        Some(CodingSlot::NoSlot) => None,
-        None => slot_kinds.get(c.binding_type.as_str()).copied().flatten(),
-    }
 }
 
 /// STN list a BD-J `CodingType` stream is numbered in.

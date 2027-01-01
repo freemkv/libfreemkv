@@ -166,7 +166,7 @@ fn fixture(duplicate: bool) -> Disc {
         inner: disc,
         reads: BTreeSet::new(),
         denied: BTreeSet::new(),
-        deny_with: bad_sector,
+        deny_with: Error::unread,
         short: BTreeSet::new(),
     }
 }

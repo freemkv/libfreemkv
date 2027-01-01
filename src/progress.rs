@@ -129,34 +129,6 @@ impl PassProgress {
         }
         (self.work_done as f64 / self.work_total as f64 * 100.0).clamp(0.0, 100.0)
     }
-
-    /// Percentage of the disc that is confirmed clean (0..=100).
-    ///
-    /// Computed from `bytes_good_total / bytes_total_disc`, clamped to
-    /// `0..=100`.
-    pub fn good_pct(&self) -> f64 {
-        if self.bytes_total_disc == 0 {
-            return 100.0;
-        }
-        (self.bytes_good_total as f64 / self.bytes_total_disc as f64 * 100.0).clamp(0.0, 100.0)
-    }
-
-    /// Percentage of the disc that is unreadable (0..=100).
-    pub fn bad_pct(&self) -> f64 {
-        if self.bytes_total_disc == 0 {
-            return 0.0;
-        }
-        (self.bytes_unreadable_total as f64 / self.bytes_total_disc as f64 * 100.0)
-            .clamp(0.0, 100.0)
-    }
-
-    /// Percentage of the disc that is still pending (not yet attempted or needs retry).
-    pub fn pending_pct(&self) -> f64 {
-        if self.bytes_total_disc == 0 {
-            return 0.0;
-        }
-        (self.bytes_pending_total as f64 / self.bytes_total_disc as f64 * 100.0).clamp(0.0, 100.0)
-    }
 }
 
 /// Throttled liveness beacon for long-running loops.
@@ -172,8 +144,6 @@ pub struct Heartbeat {
     interval: std::time::Duration,
     start: std::time::Instant,
     last: std::time::Instant,
-    /// Counter for the CPU-loop fast path (clock read every 256 calls).
-    cpu_counter: u32,
 }
 
 impl Heartbeat {
@@ -193,7 +163,6 @@ impl Heartbeat {
             interval,
             start: now,
             last: now,
-            cpu_counter: 0,
         }
     }
 
@@ -208,17 +177,6 @@ impl Heartbeat {
         self.last = now;
         self.emit(pos, total, now);
         true
-    }
-
-    /// CPU-loop variant: only consults the clock every 256 calls, so the cost
-    /// on a tight pure-CPU inner loop is a single increment + compare most
-    /// iterations. Otherwise identical to [`tick`](Heartbeat::tick).
-    pub fn tick_cpu(&mut self, pos: u64, total: u64) -> bool {
-        self.cpu_counter = self.cpu_counter.wrapping_add(1);
-        if !self.cpu_counter.is_multiple_of(256) {
-            return false;
-        }
-        self.tick(pos, total)
     }
 
     fn emit(&self, pos: u64, total: u64, now: std::time::Instant) {

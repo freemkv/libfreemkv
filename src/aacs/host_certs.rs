@@ -5,15 +5,6 @@
 use crate::error::{Error, Result};
 use crate::halt::Halt;
 
-/// [`collect_host_certs_with_halt`] with no Stop.
-pub fn collect_host_certs(
-    opts: &crate::disc::ScanOptions,
-    mkb: Option<u32>,
-) -> Vec<crate::aacs::types::HostCert> {
-    // With no token there is no Stop to report.
-    collect_host_certs_with_halt(opts, mkb, None).unwrap_or_default()
-}
-
 /// Union the host certificates a scan can offer the drive: the explicit
 /// `DriveCredentials`, then each key source's `host_certs_with_halt(mkb, halt)`. Host certs
 /// are keysource-served, never compiled in. Pass `None` for `mkb`: the

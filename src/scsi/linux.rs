@@ -712,11 +712,7 @@ impl SgIoTransport {
         if hdr.host_status != 0 || driver_status_real != 0 {
             // No SCSI status was delivered: same synthesised sentinel and same
             // `sense: None` that `execute()` reports for a transport wedge.
-            return Err(Error::ScsiError {
-                opcode: cdb[0],
-                status: super::SCSI_STATUS_TRANSPORT_FAILURE,
-                sense: None,
-            });
+            return Err(Error::transport(cdb[0]));
         }
         if hdr.status != 0 {
             return Err(Error::ScsiError {
@@ -920,11 +916,7 @@ impl ScsiTransport for SgIoTransport {
         self.prepare_fd(timeout_ms, None)?;
 
         if data.len() > u32::MAX as usize {
-            return Err(Error::ScsiError {
-                opcode: cdb[0],
-                status: super::SCSI_STATUS_TRANSPORT_FAILURE,
-                sense: None,
-            });
+            return Err(Error::transport(cdb[0]));
         }
 
         let dxfer_direction = match direction {
@@ -997,11 +989,7 @@ impl ScsiTransport for SgIoTransport {
             }
             self.schedule_reopen();
 
-            return Err(Error::ScsiError {
-                opcode: cdb[0],
-                status: super::SCSI_STATUS_TRANSPORT_FAILURE,
-                sense: None,
-            });
+            return Err(Error::transport(cdb[0]));
         }
 
         // SCSI-level failure: non-zero status (typically CHECK CONDITION).

@@ -831,13 +831,7 @@ fn resolve_one_unit(
         samples = samples.len(),
         "one CPS unit declared: every piece keyed by the key that opens the main title"
     );
-    let mut inner = aacs_inner(ev, run);
-    let forensic = match layout {
-        None => None,
-        Some(l) => Some(resolve_forensic(sampler, l, seed, run, ev.container)?),
-    };
-    build(&mut inner, ps, layout, forensic, run, clip);
-    Ok(Some(inner))
+    build(ev, sampler, ps, layout, clip, seed, run).map(Some)
 }
 
 // Whether any piece in scope holds ciphertext, the largest title's looked at first: one unit
@@ -947,9 +941,7 @@ fn resolve_per_unit(
         {
             if all_clear {
                 tracing::info!(target: "freemkv::keys", pieces = ps.len(), "content and forensic segments in the clear: no key source asked");
-                let mut inner = aacs_inner(ev, run);
-                build(&mut inner, ps, None, None, run, Vec::new());
-                return Ok(Some(inner));
+                return build(ev, sampler, ps, None, Vec::new(), seed, run).map(Some);
             }
             // Clear but for damage: no forensic keys to ask for.
             (None, Vec::new())
@@ -1115,13 +1107,7 @@ fn resolve_per_unit(
         pieces = ps.len(),
         "each piece keyed by the key that opens its sampled units"
     );
-    let mut inner = aacs_inner(ev, run);
-    let forensic = match layout {
-        None => None,
-        Some(l) => Some(resolve_forensic(sampler, l, seed, run, ev.container)?),
-    };
-    build(&mut inner, ps, layout, forensic, run, clip);
-    Ok(Some(inner))
+    build(ev, sampler, ps, layout, clip, seed, run).map(Some)
 }
 
 /// The end of both per-piece paths. A whole-disc copy blanks a piece no held key opens (counted
@@ -1217,11 +1203,7 @@ fn unread_error(run: &Run, ps: &[Probed]) -> Option<Error> {
         let units = titles.max().unwrap_or(p.enc.len() + p.faults);
         p.bad.filter(|_| units >= MIN_SAMPLE_UNITS)
     })?;
-    Some(Error::DiscRead {
-        sector: u64::from(lba),
-        status: None,
-        sense: None,
-    })
+    Some(Error::unread(lba))
 }
 
 // The one encryption decision, every AACS format and source (CSS makes it on its scramble
@@ -1257,9 +1239,7 @@ fn decide(
                 ..p
             })
             .collect();
-        let mut inner = aacs_inner(ev, run);
-        build(&mut inner, ps, None, None, run, Vec::new());
-        return Ok(inner);
+        return build(ev, sampler, ps, None, Vec::new(), seed, run);
     }
     if ev.container.aacs_per_pack() {
         resolve_hddvd(ev, scoped, sampler, disc_hash, seed, run)
@@ -1856,14 +1836,7 @@ fn resolve_bd(
     }
     apply_single_unit_rule(run, &mut ps, n_decl, layout.is_some())?;
     refuse_keyless(ev, run, &mut ps, layout.is_some(), disc_hash)?;
-    let mut inner = aacs_inner(ev, run);
-    // Step 6 (continued): forensic keys, reused from the seed or anchored once.
-    let forensic = match layout {
-        None => None,
-        Some(l) => Some(resolve_forensic(sampler, l, seed, run, format)?),
-    };
-    build(&mut inner, ps, layout, forensic, run, clip);
-    Ok(inner)
+    build(ev, sampler, ps, layout, clip, seed, run)
 }
 
 // Step 9.2: this piece's unopened `Enc` units first, topped up from other unopened pieces
@@ -2029,15 +2002,23 @@ fn resolve_forensic(
     }
 }
 
-// Step 14: maps from Keyed pieces (and the forensic ranges); arrival pieces for the rest.
+// The set over the judged `ps`. Step 14: maps from Keyed pieces (and the forensic ranges);
+// arrival pieces for the rest.
 fn build(
-    inner: &mut Inner,
+    ev: &KeyEvidence,
+    sampler: &mut Sampler,
     ps: Vec<Probed>,
     layout: Option<&super::fmts::Layout>,
-    forensic: Option<Forensic>,
-    run: &Run,
     clip: Vec<(u32, u32)>,
-) {
+    seed: Option<&KeyRing>,
+    run: &mut Run,
+) -> Result<Inner> {
+    let mut inner = aacs_inner(ev, run);
+    // Step 6 (continued): forensic keys, reused from the seed or anchored once.
+    let forensic = match layout {
+        None => None,
+        Some(l) => Some(resolve_forensic(sampler, l, seed, run, ev.container)?),
+    };
     let base = run.pool.len();
     let mut ranges: Vec<(u32, u32, usize, Phase)> = Vec::new();
     let mut seg_ranges: Vec<(u32, u32, usize, Phase)> = Vec::new();
@@ -2085,15 +2066,9 @@ fn build(
                     });
                     continue;
                 }
-                let extents: Vec<Extent> = p
-                    .ranges()
-                    .map(|(s, e)| Extent {
-                        start_lba: s,
-                        sector_count: e - s,
-                    })
-                    .collect();
+                let content: Vec<_> = p.ranges().map(|(s, e)| (s, e - s)).collect();
                 // Base content around the forensic segments keeps the piece's own key (K-3).
-                ranges.extend(crate::keys::fmts::fill_gaps(&extents, &cuts, slot));
+                ranges.extend(crate::keys::fmts::fill_gaps(&content, &cuts, slot));
             }
             Verdict::Clear | Verdict::Lazy(_) => {
                 if p.verdict == Verdict::Clear {
@@ -2125,6 +2100,7 @@ fn build(
     ranges.extend(seg_ranges);
     ranges.sort_unstable_by_key(|r| r.0);
     inner.map = Arc::new(AacsKeyMap::from_ranges_phased(ranges));
+    Ok(inner)
 }
 
 #[cfg(test)]

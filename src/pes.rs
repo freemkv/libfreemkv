@@ -6,6 +6,8 @@
 //! source.read()     → PES frame (sectors → decrypt → demux internally)
 //! sink.write(frame) → output file or wire (mux internally)
 
+use crate::bytes::{le32, le64};
+
 // Shared by `serialize`/`deserialize` so the wire format round-trips.
 // Oversized frames are rejected on write rather than hard-erroring
 // mid-stream on read.
@@ -159,20 +161,15 @@ impl PesFrame {
         // a truncated frame, propagated as UnexpectedEof.
         r.read_exact(&mut header[1..])?;
         let track = header[0] as usize;
-        let pts = i64::from_le_bytes([
-            header[1], header[2], header[3], header[4], header[5], header[6], header[7], header[8],
-        ]);
+        let pts = le64(&header, 1) as i64;
         let keyframe = header[9] != 0;
-        let duration_wire = u64::from_le_bytes([
-            header[10], header[11], header[12], header[13], header[14], header[15], header[16],
-            header[17],
-        ]);
+        let duration_wire = le64(&header, 10);
         let duration_ns = if duration_wire == DURATION_NONE_SENTINEL {
             None
         } else {
             Some(duration_wire)
         };
-        let len = u32::from_le_bytes([header[18], header[19], header[20], header[21]]) as usize;
+        let len = le32(&header, 18) as usize;
         let mut discard_padding_ns = 0;
         if padded {
             let mut ext = [0u8; 8];
@@ -343,6 +340,24 @@ pub trait PesSink: Send {
     fn undelivered_streams(&self) -> Vec<usize> {
         Vec::new()
     }
+}
+
+// The body of a `finish()` that must not run twice: `run` the first time, then the same outcome
+// again, a failure as `StreamClosed`. `ended` is where the sink records it.
+pub(crate) fn finish_once<S>(
+    sink: &mut S,
+    ended: fn(&mut S) -> &mut Option<bool>,
+    run: fn(&mut S) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if let Some(ok) = *ended(sink) {
+        return ok
+            .then_some(())
+            .ok_or_else(|| crate::error::Error::StreamClosed.into());
+    }
+    *ended(sink) = Some(true);
+    let r = run(sink);
+    *ended(sink) = Some(r.is_ok());
+    r
 }
 
 /// Wraps any output sink and counts bytes written.

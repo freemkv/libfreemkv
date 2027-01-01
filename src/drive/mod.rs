@@ -743,6 +743,14 @@ impl Drive {
         r.inspect_err(|e| self.keep_change_once_read(e)).ok()
     }
 
+    // What a command reads into `buf`, past the unit attentions that answer it in place of that.
+    fn data_in(&mut self, cdb: &[u8], mut buf: Vec<u8>) -> Option<Vec<u8>> {
+        let dir = crate::scsi::DataDirection::FromDevice;
+        let r = self.past_attentions(|d| d.exec(cdb, dir, &mut buf, 5_000));
+        buf.truncate(self.answered(r)?.bytes_transferred);
+        (!buf.is_empty()).then_some(buf)
+    }
+
     // The PER bit as the drive has it now; `None` without a readable error-recovery page.
     fn reads_per_on(&mut self) -> Option<bool> {
         self.per_in(MODE_PAGE_ERROR_RECOVERY)
@@ -1568,16 +1576,7 @@ impl Drive {
             0x08,
             0x00,
         ];
-        let mut buf = vec![0u8; 8];
-        let dir = crate::scsi::DataDirection::FromDevice;
-        let r = self.past_attentions(|d| d.exec(&cdb, dir, &mut buf, 5_000));
-        let r = self.answered(r)?;
-        let end = r.bytes_transferred.min(buf.len());
-        if end > 0 {
-            Some(buf[..end].to_vec())
-        } else {
-            None
-        }
+        self.data_in(&cdb, vec![0u8; 8])
     }
 
     /// Read MODE SENSE page data.
@@ -1594,16 +1593,7 @@ impl Drive {
             0xFC,
             0x00,
         ];
-        let mut buf = vec![0u8; 252];
-        let dir = crate::scsi::DataDirection::FromDevice;
-        let r = self.past_attentions(|d| d.exec(&cdb, dir, &mut buf, 5_000));
-        let r = self.answered(r)?;
-        let end = r.bytes_transferred.min(buf.len());
-        if end > 0 {
-            Some(buf[..end].to_vec())
-        } else {
-            None
-        }
+        self.data_in(&cdb, vec![0u8; 252])
     }
 
     /// Ask the drive to REPORT recovered/marginal reads instead of silently
@@ -1661,28 +1651,7 @@ impl Drive {
     /// Read vendor-specific READ BUFFER data.
     pub fn read_buffer(&mut self, mode: u8, buffer_id: u8, length: u16) -> Option<Vec<u8>> {
         let cdb = crate::scsi::build_read_buffer(mode, buffer_id, 0, length as u32);
-        let mut buf = vec![0u8; length as usize];
-        let dir = crate::scsi::DataDirection::FromDevice;
-        let r = self.past_attentions(|d| d.exec(&cdb, dir, &mut buf, 5_000));
-        let r = self.answered(r)?;
-        let end = r.bytes_transferred.min(buf.len());
-        if end > 0 {
-            Some(buf[..end].to_vec())
-        } else {
-            None
-        }
-    }
-
-    /// Whether an unlocker unlocked this drive at `init()`.
-    #[deprecated(note = "use unlocked_by().is_some()")]
-    pub fn is_ready(&self) -> bool {
-        self.unlocked_by.is_some()
-    }
-
-    /// Whether an unlocker claims this drive by identity.
-    #[deprecated(note = "use claimed_by().is_some()")]
-    pub fn has_unlocker(&self) -> bool {
-        self.claimed_by().is_some()
+        self.data_in(&cdb, vec![0u8; length as usize])
     }
 
     /// Whether an unlocker claims this drive by identity.
@@ -1754,21 +1723,13 @@ impl Drive {
         // `count * 2048`, and without this an undersized buffer PANICKED out of the
         // public `read`/`read_fua` instead of returning `Err(DiscRead)` like the single-chunk path.
         if buf.len() < count as usize * 2048 {
-            return Err(Error::DiscRead {
-                sector: lba as u64,
-                status: None,
-                sense: None,
-            });
+            return Err(Error::unread(lba));
         }
         // The whole range must be addressable: READ(10) carries a 32-bit LBA, so a
         // request crossing `u32::MAX` has no valid CDB. `lba + done` was unchecked —
         // a debug panic, or in release a wrap to a low LBA read and returned as requested.
         if lba.checked_add(count.saturating_sub(1)).is_none() {
-            return Err(Error::DiscRead {
-                sector: lba as u64,
-                status: None,
-                sense: None,
-            });
+            return Err(Error::unread(lba));
         }
         let mut done: u32 = 0;
         let mut total: usize = 0;
@@ -1852,21 +1813,13 @@ impl Drive {
                     code = crate::error::E_DISC_READ,
                     "READ(10) returned GOOD status with a residual underrun; refusing the short transfer"
                 );
-                Err(Error::DiscRead {
-                    sector: lba as u64,
-                    status: None,
-                    sense: None,
-                })
+                Err(Error::unread(lba))
             }
             Err(Error::Halted) => Err(Error::Halted),
             // No sector failed, so this must not pass for a bad one, which readers may blank.
             Err(e) if is_refused(&e) => {
                 tracing::warn!(target: "freemkv::drive", lba, count, error = %e, "the system refused the READ");
-                Err(Error::ScsiError {
-                    opcode: crate::scsi::SCSI_READ_10,
-                    status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
-                    sense: None,
-                })
+                Err(Error::transport(crate::scsi::SCSI_READ_10))
             }
             Err(e) => {
                 let (status, sense) = extract_scsi_context(&e);

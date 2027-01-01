@@ -183,7 +183,7 @@ impl MkvStream {
         loop {
             let (open, lace) = match &self.mode {
                 Mode::Read(rs) => (
-                    rs.tracks.pcm_infer.iter().any(Option::is_some),
+                    rs.tracks.rows.iter().any(|t| t.pcm_infer.is_some()),
                     rs.pending.iter().map(|f| f.data.len()).sum::<usize>(),
                 ),
                 Mode::Write(_) => (false, 0),
@@ -241,8 +241,8 @@ impl MkvStream {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for (idx, info) in rs.tracks.pcm_infer.iter().enumerate() {
-            let Some(info) = info else { continue };
+        for (idx, row) in rs.tracks.rows.iter().enumerate() {
+            let Some(info) = row.pcm_infer else { continue };
             if only.is_some_and(|t| t != idx) {
                 continue;
             }
@@ -252,7 +252,7 @@ impl MkvStream {
                 .iter()
                 .filter_map(|&i| frames.get(i))
                 .collect();
-            let depth = match pcm_depth_fit(&mine, *info, rs.ts_scale_ns) {
+            let depth = match pcm_depth_fit(&mine, info, rs.ts_scale_ns) {
                 PcmFit::One(w) => Some(w * 8),
                 PcmFit::Both | PcmFit::Unmeasured | PcmFit::Neither
                     if end == ProbeEnd::Reading && mine.len() < PCM_PROBE_FRAMES =>
@@ -285,14 +285,13 @@ impl MkvStream {
             return;
         };
         for &(idx, depth) in decided {
-            let Some(Some(info)) = rs.tracks.pcm_infer.get_mut(idx).map(Option::take) else {
+            let row = rs.tracks.rows.get_mut(idx);
+            let Some(info) = row.and_then(|t| t.pcm_infer.take()) else {
                 continue;
             };
             match depth.map(|d| PcmIn::for_track(info.le, d)) {
                 Some(Ok(layout)) => {
-                    if let Some(slot) = rs.tracks.pcm.get_mut(idx) {
-                        *slot = layout;
-                    }
+                    rs.tracks.rows[idx].pcm = layout;
                     if let Some(layout) = layout {
                         let pending = rs.pending.iter_mut();
                         for f in buffered

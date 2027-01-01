@@ -1148,16 +1148,10 @@ fn track_number_above_u16_is_rejected() {
     // 65535 fits u16 exactly and passes the width guard; it has no PID of its own
     // (0x1100 + 65533 is outside the 13-bit TS PID space).
     assert_eq!(ts_pid_for_track(65535).unwrap(), 0);
+    let mut widest = TrackTable::contiguous(1);
+    widest.rows[0].num = 65535;
     assert_eq!(
-        TrackTable {
-            nums: vec![65535],
-            default_durations: vec![None],
-            timings: vec![Default::default()],
-            pcm: vec![None],
-            pcm_infer: vec![None],
-            ..Default::default()
-        }
-        .index_of(65535),
+        widest.index_of(65535),
         Some(0),
         "65535 is a representable TrackNumber, not an over-width one"
     );
@@ -5734,7 +5728,7 @@ fn a_3d_track_read_back_has_a_plain_avcc() {
 fn stripped_headers_cannot_multiply_a_file() {
     let parse = |prefix: usize, block: Vec<u8>, refused_left: &mut usize| {
         let mut tracks = TrackTable::contiguous(1);
-        tracks.decode[0] = vec![Decode::Prefix(vec![0; prefix])];
+        tracks.rows[0].decode = vec![Decode::Prefix(vec![0; prefix])];
         let (kept, lost) =
             parse_block_counted(block, 0, 1_000_000, &tracks, None, refused_left, &mut false)
                 .unwrap();

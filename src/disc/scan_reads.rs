@@ -154,11 +154,7 @@ impl<'a> ScanReads<'a> {
             error_code = e.code(),
             "the drive hangs on these sectors but answers elsewhere; taking them as damaged"
         );
-        Error::DiscRead {
-            sector: u64::from(lba),
-            status: None,
-            sense: None,
-        }
+        Error::unread(lba)
     }
 }
 

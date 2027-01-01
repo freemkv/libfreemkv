@@ -174,11 +174,7 @@ impl<'a> FileReadAhead<'a> {
             return Ok(SECTOR_BYTES);
         }
         if self.inner.read_sectors(lba, 1, buf, recovery)? < SECTOR_BYTES {
-            return Err(Error::DiscRead {
-                sector: u64::from(lba),
-                status: None,
-                sense: None,
-            });
+            return Err(Error::unread(lba));
         }
         let mut data = Box::new([0u8; SECTOR_BYTES]);
         data.copy_from_slice(&buf[..SECTOR_BYTES]);

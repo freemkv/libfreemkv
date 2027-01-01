@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::consts::pes_stream_id::PRIVATE_STREAM_1;
-use crate::keys::evidence::fatal_read_of;
+use crate::keys::evidence::{fatal_read_of, survivable};
 use crate::mux::ps::{EXTENDED_STREAM_ID, PsDemuxer, dvd_audio_pid, hddvd_extended_pid};
 use crate::sector::SectorSource;
 use crate::udf;
@@ -87,10 +87,9 @@ fn sample_window(
     };
     let n = (u64::from(left) - off).min(u64::from(SCRAMBLE_SAMPLE_SECTORS)) as u32;
     let mut buf = vec![0u8; n as usize * crate::consts::SECTOR_BYTES];
-    let got = match reader.read_sectors(lba + off as u32, n as u16, &mut buf, false) {
-        Ok(got) => got,
-        Err(e) if fatal_read_of(reader, &e) => return Err(e),
-        Err(_) => return Ok(SampleHeld::Unread),
+    let read = reader.read_sectors(lba + off as u32, n as u16, &mut buf, false);
+    let Some(got) = survivable(read, reader)? else {
+        return Ok(SampleHeld::Unread);
     };
     let served = &buf[..got.min(buf.len())];
     let pack_scrambled = |p: &[u8; crate::consts::SECTOR_BYTES]| {
@@ -115,50 +114,34 @@ fn sample_evo(
     sampled: bool,
     largest: bool,
 ) -> Result<SampleHeld> {
-    let exts = match udf_fs.entry_extents(reader, evo, &evo.name) {
-        Ok(exts) => exts,
-        Err(e) if fatal_read_of(reader, &e) => return Err(e),
-        Err(_) => return Ok(SampleHeld::Unlocated),
+    let Some(exts) = survivable(udf_fs.entry_extents(reader, evo, &evo.name), reader)? else {
+        return Ok(SampleHeld::Unlocated);
     };
     let total: u64 = exts.iter().map(|e| u64::from(e.1)).sum();
     if total == 0 {
         return Ok(SampleHeld::Unlocated);
     }
     let (mut clear, mut blank) = (false, false);
-    let thirds = (1..=SCRAMBLE_SAMPLE_WINDOWS).map(|w| total * w / (SCRAMBLE_SAMPLE_WINDOWS + 1));
-    let first: Vec<u64> = if sampled { thirds.collect() } else { vec![0] };
-    for off in first {
-        match sample_window(reader, &exts, off)? {
-            SampleHeld::Scrambled => return Ok(SampleHeld::Scrambled),
-            SampleHeld::Clear => clear = true,
-            SampleHeld::Blank => blank = true,
-            SampleHeld::Unread | SampleHeld::Unlocated => {}
-        }
-    }
-    // Only blanks call for many more: unreadable windows alone cost a live disc little extra.
-    if sampled && blank && !clear {
-        for w in 0..=SCRAMBLE_BLANK_WINDOWS {
-            let off = total * w / (SCRAMBLE_BLANK_WINDOWS + 1);
+    let spread = |from: u64, n: u64| (from..n).map(move |w| total * w / n);
+    for more in [false, true] {
+        // Only blanks call for many more: unreadable windows alone cost a live disc little extra.
+        let windows = match (more, clear, blank) {
+            (false, ..) if sampled => spread(1, SCRAMBLE_SAMPLE_WINDOWS + 1),
+            (false, ..) => spread(0, 1),
+            (true, false, true) if sampled => spread(0, SCRAMBLE_BLANK_WINDOWS + 1),
+            (true, false, false) if largest => spread(0, SCRAMBLE_UNREAD_WINDOWS),
+            _ => break,
+        };
+        for off in windows {
             match sample_window(reader, &exts, off)? {
                 SampleHeld::Scrambled => return Ok(SampleHeld::Scrambled),
-                SampleHeld::Clear => {
-                    clear = true;
-                    break;
-                }
-                SampleHeld::Blank | SampleHeld::Unread | SampleHeld::Unlocated => {}
-            }
-        }
-    } else if largest && !blank && !clear {
-        for w in 0..SCRAMBLE_UNREAD_WINDOWS {
-            let off = total * w / SCRAMBLE_UNREAD_WINDOWS;
-            match sample_window(reader, &exts, off)? {
-                SampleHeld::Scrambled => return Ok(SampleHeld::Scrambled),
-                SampleHeld::Clear => {
-                    clear = true;
-                    break;
-                }
+                SampleHeld::Clear => clear = true,
                 SampleHeld::Blank => blank = true,
                 SampleHeld::Unread | SampleHeld::Unlocated => {}
+            }
+            // The first windows are all read; further ones only look for content.
+            if more && clear {
+                break;
             }
         }
     }
@@ -189,10 +172,9 @@ fn unlisted_packs(
             break;
         }
         // An EVO that cannot be located owns nothing: its packs are looked for too.
-        let extents = match udf_fs.entry_extents(reader, evo, &evo.name) {
-            Ok(extents) => extents,
-            Err(e) if fatal_read_of(reader, &e) => return Err(e),
-            Err(_) => continue,
+        let extents = udf_fs.entry_extents(reader, evo, &evo.name);
+        let Some(extents) = survivable(extents, reader)? else {
+            continue;
         };
         let room = MAX_HDDVD_EXTENTS - owned.len();
         owned.extend(extents.into_iter().take(room));
@@ -268,11 +250,10 @@ pub(crate) fn hddvd_content_scrambled(
     // do not show that the disc is clear. One whose size reads now is sampled as any other.
     let mut late = Vec::new();
     for &evo in evos.iter().filter(|e| e.size == 0) {
-        match udf_fs.file_size_at(reader, evo.meta_lba) {
-            Ok(0) => {}
-            Ok(size) => late.push((size, evo)),
-            Err(e) if fatal_read_of(reader, &e) => return Err(e),
-            Err(_) => {
+        match survivable(udf_fs.file_size_at(reader, evo.meta_lba), reader)? {
+            Some(0) => {}
+            Some(size) => late.push((size, evo)),
+            None => {
                 tracing::warn!(
                     target: "freemkv::disc",
                     file = ?evo.name,
@@ -456,11 +437,7 @@ fn probe_evo_streams(
             // A read that gives no whole sector is a failed one.
             let read = match reader.read_sectors(lba, n, chunk, false) {
                 Ok(got) if got < crate::consts::SECTOR_BYTES => {
-                    Err(crate::error::Error::DiscRead {
-                        sector: u64::from(lba),
-                        status: None,
-                        sense: None,
-                    })
+                    Err(crate::error::Error::unread(lba))
                 }
                 read => read,
             };
