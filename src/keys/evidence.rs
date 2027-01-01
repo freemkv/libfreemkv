@@ -11,6 +11,7 @@ use crate::error::{Error, Result};
 use crate::sector::SectorSource;
 use crate::sector::decrypting::HdExtent;
 use crate::whole_disc::{UNIT, UnitSpan, probe_units, unit_head};
+use std::collections::BTreeMap;
 
 /// The identity a ring is bound to: [`KeyRing::is_for`](super::KeyRing::is_for) compares
 /// it. No key bytes; the Volume ID only as its fingerprint.
@@ -334,7 +335,7 @@ pub(crate) fn pieces_of(
         .collect();
     let index = TitleRangeIndex::new(&title_ranges);
     let touches = |ranges: &[(u32, u32)]| -> Vec<usize> { index.touching(ranges) };
-    let mut claimed: Vec<(u32, u32)> = Vec::new();
+    let mut claimed = Claimed::default();
     let mut out = Vec::new();
     let push = |spans: Vec<UnitSpan>, out: &mut Vec<Piece>| {
         let ranges: Vec<(u32, u32)> = spans
@@ -368,72 +369,72 @@ pub(crate) fn pieces_of(
         let mut off = 0u64;
         for &(lba, n) in file {
             let anchor = (lba as u64).saturating_sub(off % UNIT);
-            for (s, e) in subtract_sorted(lba, n, &claimed) {
+            let end = lba.saturating_add(n);
+            for (s, e) in claimed.free(lba, end) {
                 spans.push((s, e - s, anchor));
             }
+            claimed.add(lba, end);
             off += n as u64;
         }
-        claimed = merge_into_sorted(&claimed, ends);
         if !spans.is_empty() {
             push(spans, &mut out);
         }
     }
     for &(_, s, e) in &title_ranges {
-        let left = subtract_sorted(s, e - s, &claimed);
+        let left = claimed.free(s, e);
         if left.is_empty() {
             continue;
         }
         let spans = left.iter().map(|&(a, b)| (a, b - a, s as u64)).collect();
-        claimed = merge_into_sorted(&claimed, left);
+        for (a, b) in left {
+            claimed.add(a, b);
+        }
         push(spans, &mut out);
     }
     out.sort_by_key(Piece::id);
     Ok(out)
 }
 
-// `subtract_ranges(&[(start, count)], claimed)` for a `claimed` that `sorted_ranges` built
-// (sorted, disjoint, ends increasing): starts at the first range ending past `start` and
-// stops at the first starting at or past the end, instead of walking all of `claimed`.
-fn subtract_sorted(start: u32, count: u32, claimed: &[(u32, u32)]) -> Vec<(u32, u32)> {
-    let end = start.saturating_add(count);
-    let mut out = Vec::new();
-    let mut pos = start;
-    let from = claimed.partition_point(|&(_, ke)| ke <= start);
-    for &(ks, ke) in claimed[from..].iter().take_while(|&&(ks, _)| ks < end) {
-        if ke <= pos {
-            continue;
-        }
-        if ks > pos {
-            out.push((pos, ks));
-        }
-        pos = pos.max(ke);
-    }
-    if pos < end {
-        out.push((pos, end));
-    }
-    out
-}
+// The sectors the pieces so far hold: disjoint ranges, start to end.
+#[derive(Default)]
+struct Claimed(BTreeMap<u32, u32>);
 
-// `sorted_ranges(claimed ++ new)` for an already-sorted `claimed`: `new` is sorted and the
-// two are merged in one linear pass, not re-sorted together for every file.
-fn merge_into_sorted(claimed: &[(u32, u32)], mut new: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
-    new.sort_unstable();
-    let mut out: Vec<(u32, u32)> = Vec::with_capacity(claimed.len() + new.len());
-    let (mut a, mut b) = (claimed.iter().peekable(), new.iter().peekable());
-    loop {
-        let next = match (a.peek(), b.peek()) {
-            (Some(&&x), Some(&&y)) if x <= y => a.next().copied(),
-            (Some(_), Some(_)) | (None, Some(_)) => b.next().copied(),
-            (Some(_), None) => a.next().copied(),
-            (None, None) => break,
-        };
-        let Some((s, e)) = next else { break };
-        match out.last_mut() {
-            Some(last) if s <= last.1 => last.1 = last.1.max(e),
-            _ => out.push((s, e)),
+impl Claimed {
+    // What of `start..end` no piece holds.
+    fn free(&self, start: u32, end: u32) -> Vec<(u32, u32)> {
+        let held = self.0.range(..end).rev().map(|(&s, &e)| (s, e));
+        let mut held: Vec<(u32, u32)> = held.take_while(|&(_, e)| e > start).collect();
+        held.reverse();
+        let mut out = Vec::new();
+        let mut pos = start;
+        for (s, e) in held {
+            if s > pos {
+                out.push((pos, s));
+            }
+            pos = pos.max(e);
         }
+        if pos < end {
+            out.push((pos, end));
+        }
+        out
     }
-    out
+
+    // Hold `start..end` too, joined with the ranges it touches.
+    fn add(&mut self, start: u32, end: u32) {
+        if start >= end {
+            return;
+        }
+        let (mut s, mut e) = (start, end);
+        loop {
+            let last = self.0.range(..=e).next_back().map(|(&a, &b)| (a, b));
+            let Some((a, b)) = last.filter(|&(_, b)| b >= s) else {
+                break;
+            };
+            self.0.remove(&a);
+            (s, e) = (s.min(a), e.max(b));
+        }
+        self.0.insert(s, e);
+    }
 }
 
 // The selected titles' extents, deduplicated and sorted by start, with the largest end per

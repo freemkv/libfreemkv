@@ -95,22 +95,33 @@ fn rand_ranges(state: &mut u64, n: usize, span: u32) -> Vec<(u32, u32)> {
 }
 
 // The pieces walk's indexed helpers give exactly what the linear forms they replace give:
-// subtracting from, and merging into, a `sorted_ranges` set, and the titles a range touches.
+// subtracting from, and adding to, a `sorted_ranges` set, and the titles a range touches.
 #[test]
 fn pieces_index_helpers_match_the_linear_forms() {
     let mut state = 0x2545_F491_4F6C_DD1Du64;
     for _ in 0..300 {
-        let claimed = sorted_ranges(rand_ranges(&mut state, 12, 400));
-        let new = rand_ranges(&mut state, 5, 400);
-        let mut naive = claimed.clone();
-        naive.extend(&new);
-        assert_eq!(merge_into_sorted(&claimed, new), sorted_ranges(naive));
+        let mut held = rand_ranges(&mut state, 12, 400);
+        held.retain(|&(s, e)| e > s);
+        let claimed = sorted_ranges(held);
+        let mut c = Claimed::default();
+        for &(s, e) in &claimed {
+            c.add(s, e);
+        }
         let s = (next_rand(&mut state) % 400) as u32;
         let n = (next_rand(&mut state) % 120) as u32;
         assert_eq!(
-            subtract_sorted(s, n, &claimed),
+            c.free(s, s + n),
             crate::whole_disc::subtract_ranges(&[(s, n)], &claimed)
         );
+        let mut new = rand_ranges(&mut state, 5, 400);
+        new.retain(|&(s, e)| e > s);
+        let mut naive = claimed.clone();
+        naive.extend(&new);
+        for &(s, e) in &new {
+            c.add(s, e);
+        }
+        let got: Vec<(u32, u32)> = c.0.into_iter().collect();
+        assert_eq!(got, sorted_ranges(naive));
         let titles: Vec<(usize, u32, u32)> = rand_ranges(&mut state, 150, 4000)
             .into_iter()
             .filter(|&(s, e)| e > s)
