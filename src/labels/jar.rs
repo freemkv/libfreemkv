@@ -260,23 +260,24 @@ fn open_within<'a, R: Read + Seek + 'a>(
 }
 
 // The whole jar of `entry` in `/BDMV/JAR`: from the active cache, else read (and cached).
+// `Err` holds the error of a failed read, and nothing when the jar was refused.
 fn load_jar(
     reader: &mut dyn SectorSource,
     udf: &UdfFs,
     entry: &crate::udf::DirEntry,
-) -> Option<SharedBytes> {
+) -> std::result::Result<SharedBytes, Option<crate::error::Error>> {
     let path = format!("/BDMV/JAR/{}", entry.name);
     let hit = JAR_CACHE.with(|c| {
         c.borrow()
             .as_ref()
             .and_then(|cache| cache.jars.get(&path).cloned())
     });
-    if hit.is_some() {
-        return hit;
+    if let Some(bytes) = hit {
+        return Ok(bytes);
     }
     // One sector more than the file: its ICB is read too.
     if !charge_read(entry.size.saturating_add(2048)) {
-        return None;
+        return Err(None);
     }
     // No more than the stated size is read or held: that is what both budgets are charged.
     let size = usize::try_from(entry.size).unwrap_or(usize::MAX);
@@ -284,15 +285,30 @@ fn load_jar(
         Ok(bytes) => SharedBytes::from(bytes),
         Err(e) => {
             tracing::warn!(jar = ?entry.name, error_code = e.code(), "jar: cannot be read");
-            return None;
+            return Err(Some(e));
         }
     };
     // Every entry the zip reader loads starts with this signature, wherever the directory is.
-    let headers = memchr::memmem::find_iter(bytes.as_ref(), CDFH_SIG);
-    if headers.take(MAX_JAR_ENTRIES + 1).count() > MAX_JAR_ENTRIES {
-        tracing::warn!(jar = ?entry.name, "jar: too many entries; not opened");
+    let data = bytes.as_ref();
+    let (mut entries, mut extra) = (0usize, 0usize);
+    for at in memchr::memmem::find_iter(data, CDFH_SIG) {
+        entries += 1;
+        if let Some(&[lo, hi]) = data.get(at + 30..at + 32) {
+            extra += usize::from(u16::from_le_bytes([lo, hi]));
+        }
+        if entries > MAX_JAR_ENTRIES || extra > MAX_JAR_EXTRA_BYTES {
+            break;
+        }
+    }
+    let refused = if entries > MAX_JAR_ENTRIES {
+        Some("jar: too many entries; not opened")
+    } else {
+        (extra > MAX_JAR_EXTRA_BYTES).then_some("jar: too many extra fields; not opened")
+    };
+    if let Some(why) = refused {
+        tracing::warn!(jar = ?entry.name, "{why}");
         keep_unopenable(&entry.name);
-        return None;
+        return Err(None);
     }
     JAR_CACHE.with(|c| {
         if let Some(cache) = c.borrow_mut().as_mut() {
@@ -303,7 +319,24 @@ fn load_jar(
             }
         }
     });
-    Some(bytes)
+    Ok(bytes)
+}
+
+// `entry` opened in place: its directory and the entries used are read on demand. With it, where
+// the archive starts.
+fn jar_in_place<'a>(
+    reader: &'a mut dyn SectorSource,
+    udf: &UdfFs,
+    entry: &crate::udf::DirEntry,
+) -> Option<(Box<dyn ReadSeek + 'a>, Option<u64>)> {
+    let extents = udf.extents_abs_at(reader, entry.meta_lba).ok()?;
+    if !extents.iter().all(|e| e.recorded || e.len == 0) {
+        return None;
+    }
+    let extents = extents.iter().map(|e| (e.lba, e.len as u64)).collect();
+    let mut jar = ExtentReader::new(reader, extents, entry.size);
+    let offset = jar.zip_tail_offset()?;
+    Some((Box::new(jar), Some(offset)))
 }
 
 /// Open every top-level `*.jar` in `/BDMV/JAR/` and yield each `(entry_name, jar)` to `f`
@@ -410,18 +443,19 @@ where
         let src: Option<(Box<dyn ReadSeek + '_>, Option<u64>)> = if unopenable(&entry.name) {
             None
         } else if entry.size <= in_memory_max {
-            load_jar(reader, udf, entry)
-                .map(|b| (Box::new(Cursor::new(b)) as Box<dyn ReadSeek>, None))
+            match load_jar(reader, udf, entry) {
+                Ok(b) => Some((Box::new(Cursor::new(b)) as Box<dyn ReadSeek>, None)),
+                // A bad sector costs the entries on it: the rest still open in place.
+                Err(Some(e))
+                    if entry.size > DETECT_IN_MEMORY_JAR_BYTES
+                        && !crate::keys::evidence::fatal_read_of(reader, &e) =>
+                {
+                    jar_in_place(reader, udf, entry)
+                }
+                Err(_) => None,
+            }
         } else {
-            udf.extents_abs_at(reader, entry.meta_lba)
-                .ok()
-                .filter(|x| x.iter().all(|e| e.recorded || e.len == 0))
-                .map(|x| x.iter().map(|e| (e.lba, e.len as u64)).collect())
-                .map(|x| ExtentReader::new(&mut *reader, x, entry.size))
-                .and_then(|mut r| {
-                    let offset = r.zip_tail_offset()?;
-                    Some((Box::new(r) as Box<dyn ReadSeek>, Some(offset)))
-                })
+            jar_in_place(reader, udf, entry)
         };
         // zip 9's offset detection reads the whole file: a jar on disc gets the offset
         // its EOCD already gave, so opening it reads only the central directory.
@@ -472,6 +506,11 @@ const MAX_CENTRAL_DIR_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_OPEN_READ_BYTES: u64 = 2 * MAX_CENTRAL_DIR_BYTES;
 // Cap on the entries of a jar read whole: as many as a zip without ZIP64 can state.
 const MAX_JAR_ENTRIES: usize = u16::MAX as usize;
+// Cap on the extra fields of a jar's directory: the zip reader keeps a value of some 40 bytes
+// for each, and the shortest takes 4. Every entry a jar can have still gets 64 bytes.
+const MAX_JAR_EXTRA_BYTES: usize = 4 << 20;
+// Failed reads one open jar may cost: on a live drive each can be a timeout.
+const MAX_JAR_READ_FAULTS: u8 = 4;
 // ZIP64 end-of-central-directory locator: 20 bytes, directly before the EOCD.
 const ZIP64_LOCATOR_SIG: &[u8; 4] = b"PK\x06\x07";
 
@@ -485,6 +524,8 @@ pub struct ExtentReader<'a> {
     pos: u64,
     buf: Vec<u8>,
     buf_start: u64,
+    // Failed reads of `reader`: past `MAX_JAR_READ_FAULTS` no more is asked of it.
+    faults: u8,
 }
 
 impl<'a> ExtentReader<'a> {
@@ -496,6 +537,7 @@ impl<'a> ExtentReader<'a> {
             pos: 0,
             buf: Vec::new(),
             buf_start: 0,
+            faults: 0,
         }
     }
 
@@ -678,8 +720,16 @@ impl<'a> ExtentReader<'a> {
         if !charge_read(u64::from(count) * 2048) {
             return Err(std::io::ErrorKind::Other.into());
         }
+        // A bad sector costs the entries whose chunk holds it; a jar full of them stops here.
+        if self.faults >= MAX_JAR_READ_FAULTS {
+            return Err(std::io::ErrorKind::Other.into());
+        }
         let mut buf = vec![0u8; count as usize * 2048];
-        if self.reader.read_sectors(start, count, &mut buf, true)? < buf.len() {
+        let got = self
+            .reader
+            .read_sectors(start, count, &mut buf, true)
+            .inspect_err(|_| self.faults += 1)?;
+        if got < buf.len() {
             return Err(std::io::ErrorKind::UnexpectedEof.into());
         }
         buf.truncate((len - first * 2048).min(buf.len() as u64) as usize);
@@ -808,7 +858,7 @@ pub fn any_jar_has_prefix(reader: &mut dyn SectorSource, udf: &UdfFs, prefix: &s
             && e.size > DETECT_IN_MEMORY_JAR_BYTES
             && e.size <= IN_MEMORY_JAR_BYTES)
             .then(|| load_jar(reader, udf, e))
-            .flatten()
+            .and_then(|r| r.ok())
             .and_then(|b| {
                 let jar = open_zip(Cursor::new(b));
                 if jar.is_none() {
