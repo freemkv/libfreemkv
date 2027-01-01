@@ -363,3 +363,9 @@ fn a_scrambled_title_is_descrambled_for_the_probe() {
     let sectors = vec![crib, pack.clone(), pack];
     assert_eq!(probed(&sectors, &[0x20], None), vec![true]);
 }
+
+#[test]
+fn titles_on_their_own_cells_are_all_probed() {
+    let lists: Vec<_> = (0..5).map(|i| vec![(i * 2048, 2048)]).collect();
+    assert_eq!(probe_titles(&lists), (5 * 2048, 0));
+}
