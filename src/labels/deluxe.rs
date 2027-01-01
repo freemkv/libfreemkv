@@ -50,125 +50,138 @@ fn parse_with_budget(
     // Matching below is studio-agnostic, so this is informational only (logged).
     let studio = detect_studio(reader, udf);
 
-    let found = jar::for_each_jar(reader, udf, |entry_name, archive| {
-        if !jar::has_path_prefix(archive, "com/bydeluxe/") {
-            return None;
-        }
-
-        // Phase A — master enums (Language / Purpose / VideoFormat / Region / Studio).
-        // Its sweep is kept: Phases C and D reuse the classes, never re-inflating.
-        let mut kept = None;
-        let enums =
-            identify_master_enums_in(&mut Classes::Keep(&mut *archive, &mut kept), &mut budget);
-        let sweep = kept?;
-        let mut classes = Classes::Kept(&sweep);
-        if enums.is_empty() {
-            tracing::info!(
-                jar = ?entry_name,
-                "deluxe: com/bydeluxe/ present but no master enum fingerprint matched"
-            );
-            return None;
-        }
-        for (label, m) in &enums {
-            tracing::info!(
-                jar = ?entry_name,
-                enum = %label,
-                class = ?m.class_name,
-                count = m.values.len(),
-                "deluxe master enum identified",
-            );
-        }
-
-        // Build a fast-lookup table for Phase D's bytecode decoder.
-        let master_table = MasterEnumTable::from(&enums);
-
-        // Phase C — find ALL binding-class candidates (audio + subtitle often
-        // split across two classes on Deluxe). Each gets its own `<clinit>`
-        // walk; constructions union into a single stream list.
-        let binding_classes = find_binding_classes_in(
-            &mut classes,
-            &master_table.class_name_set(),
-            master_table.language_class(),
-            &mut budget,
-        );
-        if binding_classes.is_empty() {
-            tracing::info!(
-                jar = ?entry_name,
-                "deluxe: no binding class found (no class has enough getstatic refs to master enums)"
-            );
-            return None;
-        }
-        for (name, count) in &binding_classes {
-            tracing::info!(
-                jar = ?entry_name,
-                binding_class = ?name,
-                getstatic_count = count,
-                "deluxe binding class candidate",
-            );
-        }
-
-        // Phase D — decode each binding class's <clinit>.
-        let mut streams: Vec<Construction> = Vec::new();
-        let mut arrays: Vec<Vec<usize>> = Vec::new();
-        let mut titles: Vec<TitleTables> = Vec::new();
-        let mut drift = 0usize;
-        for (name, _) in &binding_classes {
-            // Cross-class union is bounded by the same cap as each walk.
-            let room = MAX_CONSTRUCTIONS.saturating_sub(streams.len());
-            if room == 0 {
-                break;
+    // A jar that decodes may still give no usable label: the walk then goes on with the next one.
+    let mut tried: HashSet<String> = HashSet::new();
+    for round in 0..MAX_RATED_JARS {
+        let found = jar::for_each_jar(reader, udf, |entry_name, archive| {
+            if !tried.insert(entry_name.to_string())
+                || !jar::has_path_prefix(archive, "com/bydeluxe/")
+            {
+                return None;
             }
-            let mut decoded = decode_binding_in(&mut classes, name, &master_table, &mut budget);
-            drift = drift.saturating_add(decoded.drift);
-            // Each walk numbers its own constructions and arrays: move both past the union.
-            let (built, made) = (streams.len(), arrays.len());
-            arrays.extend(decoded.arrays.into_iter().map(|a| {
-                a.into_iter()
-                    .map(|i| i.saturating_add(built))
-                    .collect::<Vec<_>>()
-            }));
-            for mut title in decoded.titles {
-                if titles.len() >= MAX_TITLES {
+
+            // Phase A — master enums (Language / Purpose / VideoFormat / Region / Studio).
+            // Its sweep is kept: Phases C and D reuse the classes, never re-inflating.
+            let mut kept = None;
+            let enums =
+                identify_master_enums_in(&mut Classes::Keep(&mut *archive, &mut kept), &mut budget);
+            let sweep = kept?;
+            let mut classes = Classes::Kept(&sweep);
+            if enums.is_empty() {
+                tracing::info!(
+                    jar = ?entry_name,
+                    "deluxe: com/bydeluxe/ present but no master enum fingerprint matched"
+                );
+                return None;
+            }
+            for (label, m) in &enums {
+                tracing::info!(
+                    jar = ?entry_name,
+                    enum = %label,
+                    class = ?m.class_name,
+                    count = m.values.len(),
+                    "deluxe master enum identified",
+                );
+            }
+
+            // Build a fast-lookup table for Phase D's bytecode decoder.
+            let master_table = MasterEnumTable::from(&enums);
+
+            // Phase C — find ALL binding-class candidates (audio + subtitle often
+            // split across two classes on Deluxe). Each gets its own `<clinit>`
+            // walk; constructions union into a single stream list.
+            let binding_classes = find_binding_classes_in(
+                &mut classes,
+                &master_table.class_name_set(),
+                master_table.language_class(),
+                &mut budget,
+            );
+            if binding_classes.is_empty() {
+                tracing::info!(
+                    jar = ?entry_name,
+                    "deluxe: no binding class found (no class has enough getstatic refs to master enums)"
+                );
+                return None;
+            }
+            for (name, count) in &binding_classes {
+                tracing::info!(
+                    jar = ?entry_name,
+                    binding_class = ?name,
+                    getstatic_count = count,
+                    "deluxe binding class candidate",
+                );
+            }
+
+            // Phase D — decode each binding class's <clinit>.
+            let mut streams: Vec<Construction> = Vec::new();
+            let mut arrays: Vec<Vec<usize>> = Vec::new();
+            let mut titles: Vec<TitleTables> = Vec::new();
+            let mut drift = 0usize;
+            for (name, _) in &binding_classes {
+                // Cross-class union is bounded by the same cap as each walk.
+                let room = MAX_CONSTRUCTIONS.saturating_sub(streams.len());
+                if room == 0 {
                     break;
                 }
-                for id in &mut title.arrays {
-                    *id += made;
+                let mut decoded = decode_binding_in(&mut classes, name, &master_table, &mut budget);
+                drift = drift.saturating_add(decoded.drift);
+                // Each walk numbers its own constructions and arrays: move both past the union.
+                let (built, made) = (streams.len(), arrays.len());
+                arrays.extend(decoded.arrays.into_iter().map(|a| {
+                    a.into_iter()
+                        .map(|i| i.saturating_add(built))
+                        .collect::<Vec<_>>()
+                }));
+                for mut title in decoded.titles {
+                    if titles.len() >= MAX_TITLES {
+                        break;
+                    }
+                    for id in &mut title.arrays {
+                        *id += made;
+                    }
+                    titles.push(title);
                 }
-                titles.push(title);
+                decoded.constructions.truncate(room);
+                streams.extend(decoded.constructions);
             }
-            decoded.constructions.truncate(room);
-            streams.extend(decoded.constructions);
-        }
-        if streams.is_empty() {
-            tracing::info!(
-                jar = ?entry_name,
-                "deluxe: binding classes found but produced 0 decoded streams"
-            );
-            return None;
-        }
+            if streams.is_empty() {
+                tracing::info!(
+                    jar = ?entry_name,
+                    "deluxe: binding classes found but produced 0 decoded streams"
+                );
+                return None;
+            }
 
-        let running = interpret(&streams, &slot_kinds(&streams), &master_table);
-        if running.is_empty() {
-            tracing::warn!(
-                jar = ?entry_name,
-                streams = streams.len(),
+            let running = interpret(&streams, &slot_kinds(&streams), &master_table);
+            if running.is_empty() {
+                tracing::warn!(
+                    jar = ?entry_name,
+                    streams = streams.len(),
+                    drift,
+                    "deluxe: no binding resolved a language; no labels from this jar"
+                );
+                return None;
+            }
+            Some(Found {
+                jar: entry_name.to_string(),
+                streams,
+                arrays,
+                titles,
+                master: master_table,
+                running,
                 drift,
-                "deluxe: no binding resolved a language; no labels from this jar"
-            );
-            return None;
+                lost: sweep.unusable(),
+            })
+        })?;
+        // A rejected jar showed that the disc has several stream lists: a later jar counts only
+        // when one of its lists names a playlist of this disc.
+        if let Some(result) = rate(reader, udf, found, studio.as_deref(), budget)
+            && (round == 0 || result.labels.iter().any(|l| l.stream_id.is_some()))
+        {
+            return Some(result);
         }
-        Some(Found {
-            jar: entry_name.to_string(),
-            streams,
-            arrays,
-            titles,
-            master: master_table,
-            running,
-            drift,
-            lost: sweep.unusable(),
-        })
-    });
-    rate(reader, udf, found?, studio, budget)
+    }
+    None
 }
 
 // What one jar's walk found, before the disc's playlists are read.
@@ -189,7 +202,7 @@ fn rate(
     reader: &mut dyn SectorSource,
     udf: &UdfFs,
     found: Found,
-    studio: Option<String>,
+    studio: Option<&str>,
     budget: u64,
 ) -> Option<ParseResult> {
     let (mut labels, exact, covered) = title_labels(
@@ -264,24 +277,33 @@ fn rate(
     Some(ParseResult::high(labels))
 }
 
+// Bounds on the config.xml files read for the studio, which is only logged: a real one is
+// small.
+const MAX_STUDIO_CONFIGS: usize = 64;
+const MAX_STUDIO_CONFIG_BYTES: u64 = 256 * 1024;
+
 // Reads the studio id from a Deluxe disc's config.xml (`<TitleConfig
 // studio="uni"...>`), scanning numbered /BDMV/JAR/ subdirs. Returns the
 // lowercased studio token, or None if no config.xml names one.
 fn detect_studio(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<String> {
     let dir = udf.find_dir("/BDMV/JAR")?;
-    for entry in &dir.entries {
-        if !entry.is_dir {
-            continue;
-        }
-        let path = format!("/BDMV/JAR/{}/config.xml", entry.name);
-        let Ok(bytes) = udf.read_file(reader, &path) else {
-            continue;
-        };
-        if let Some(studio) = parse_studio_attr(&bytes) {
-            return Some(studio);
-        }
-    }
-    None
+    dir.entries
+        .iter()
+        .filter(|e| e.is_dir)
+        .filter_map(|e| {
+            let config = e
+                .entries
+                .iter()
+                .find(|c| !c.is_dir && c.name.eq_ignore_ascii_case("config.xml"))?;
+            (config.size <= MAX_STUDIO_CONFIG_BYTES).then(|| (&e.name, config.size as usize))
+        })
+        .take(MAX_STUDIO_CONFIGS)
+        .find_map(|(name, size)| {
+            let path = format!("/BDMV/JAR/{name}/config.xml");
+            // No more than the stated size is read, whatever its extents cover.
+            let bytes = udf.read_file_prefix(reader, &path, size).ok()?;
+            parse_studio_attr(&bytes)
+        })
 }
 
 // studio="..." from config.xml via a tolerant tag scan: a WHOLE attribute name in a
@@ -905,6 +927,8 @@ pub(crate) struct TitleTables {
 // Cap on the title wrappers kept, and on the arrays of one: real discs have tens and four.
 const MAX_TITLES: usize = 1024;
 const MAX_TITLE_ARRAYS: usize = 8;
+// Cap on the Deluxe jars whose labels are rated against the playlists: real discs have one or two.
+const MAX_RATED_JARS: usize = 8;
 
 /// Symbolic-stack value during binding `<clinit>` walking.
 #[derive(Debug, Clone)]
