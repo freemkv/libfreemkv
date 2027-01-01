@@ -4492,6 +4492,11 @@ fn probe_with_cues_rejects_a_bad_seekhead_target_and_takes_a_direct_hit() {
         let e = probe_mkv_with_cues(Cursor::new(out)).unwrap_err();
         assert!(is_mkv_source_invalid(&e), "SeekPosition {pos}: {e:?}");
     }
+    // A SeekPosition naming another element is wrong too.
+    let pos = (seekhead(0).len() + it.len()) as u64;
+    let out = segment(&[&seekhead(pos), &it, &cluster]);
+    let e = probe_mkv_with_cues(Cursor::new(out)).unwrap_err();
+    assert!(is_mkv_source_invalid(&e), "{e:?}");
     let mut cp = Vec::new();
     ebml::write_uint(&mut cp, ebml::CUE_TIME, 3_000).unwrap();
     let cues = master(ebml::CUES, &master(ebml::CUE_POINT, &cp));
@@ -5199,4 +5204,22 @@ fn chapters_past_a_limit_are_reported() {
     let (chapters, events) = crate::testlog::capture(|| parse_chapters(&edition).unwrap());
     assert_eq!(chapters.len(), MAX_CHAPTERS);
     assert_eq!(warnings(&events), 1, "too many marks");
+}
+
+#[test]
+fn a_progressive_source_gets_no_field_order() {
+    let out = remux_scan_type(2, 1);
+    assert_eq!(muxed_field_order(&out), None);
+    assert_eq!(muxed_flag_interlaced(&out), Some(2));
+}
+
+#[test]
+fn mvc_merge_keeps_one_base_frame_past_the_byte_limit() {
+    let mut m = empty_merge();
+    let big = vec![0; MAX_PENDING_BYTES + 1];
+    assert!(m.ingest(mvc_frame(0, 1, true, big)).is_empty());
+    assert_eq!(m.pending_base.len(), 1);
+    let out = m.ingest(mvc_frame(2, 1, false, vec![0x74]));
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].1.as_deref(), Some(&[0x74u8][..]));
 }

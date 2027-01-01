@@ -890,3 +890,9 @@ fn a_frame_inflating_past_the_budget_uses_it_up() {
     let a = zlib(&vec![0u8; MAX_BLOCK_SIZE as usize + 1]);
     assert_eq!(read_zlib_lace(&a, &zlib(b"good")), (0, 2));
 }
+
+#[test]
+fn a_corrupt_laced_frame_leaves_the_budget_to_the_next() {
+    let bad = [0x78, 0x9C, 0xFF, 0xFF, 0xFF];
+    assert_eq!(read_zlib_lace(&bad, &zlib(b"good")), (1, 1));
+}
