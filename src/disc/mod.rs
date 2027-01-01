@@ -1082,6 +1082,20 @@ fn file_entry_extents(
     Err(err)
 }
 
+// A stream file whose extents are not known. §3.7 Note: "PC Host shall decrypt bus-encrypted
+// Clip AV stream file"; unlocated, this one cannot be, so image outputs must refuse it.
+fn record_unmapped(out: &mut StreamScan, path: String, icb: u32, err: &Error) {
+    tracing::warn!(
+        target: "freemkv::scan",
+        file = %path,
+        code = err.code(),
+        error = %err,
+        "stream file's File Entry unreadable; its sectors cannot be de-bussed"
+    );
+    let lost = crate::sector::bus_removal::UnmappedStreamFile::new;
+    out.unmapped.push(lost(path, icb, err));
+}
+
 // The whole-disc bus map: every stream file, plus title extents no stream file
 // covers as content of unknown unit alignment (always de-bussed).
 fn bus_map(files: StreamFiles, titles: &[DiscTitle]) -> crate::sector::bus_removal::BusMap {
@@ -2462,7 +2476,9 @@ impl Disc {
         // The op token: the drive's attached token (the `opts.halt` alias or the caller's).
         let op = buffered.inner_mut().token().cloned();
         let rereads = FeRereads::new(op.clone());
-        let streams = Self::bus_stream_files(&mut buffered, &udf_fs, bus_key.is_some(), rereads)?;
+        let mut reads = ScanReads::buffered(&mut buffered);
+        let streams = Self::bus_stream_files(&mut reads, &udf_fs, bus_key.is_some(), rereads);
+        let streams = reads.verdict(streams)?;
 
         tracing::info!(target: "freemkv::scan", "phase: parsing titles/streams");
         let mut reads = ScanReads::buffered(&mut buffered);
@@ -2515,7 +2531,9 @@ impl Disc {
     /// file's extents cannot be read: a map that silently omits one is not this map.
     pub fn stream_content_ranges(reader: &mut dyn SectorSource) -> Result<Vec<(u32, u32)>> {
         let udf_fs = udf::read_filesystem(reader)?;
-        let scan = Self::stream_file_extents(reader, &udf_fs, FeRereads::new(None))?;
+        let mut reads = ScanReads::new(reader);
+        let scan = Self::stream_file_extents(&mut reads, &udf_fs, FeRereads::new(None));
+        let scan = reads.verdict(scan)?;
         crate::sector::bus_removal::unmapped_error(&scan.unmapped)?;
         Ok(crate::sector::bus_removal::BusMap::new(scan.files, &[]).covered_ranges())
     }
@@ -2568,8 +2586,8 @@ impl Disc {
     /// stream files); an unrecorded extent is a `None` hole that keeps file offsets.
     ///
     /// A file whose extents cannot be read is recorded in `unmapped` (its sectors stay
-    /// bus-encrypted, so whole-disc images must refuse it) and the walk goes on; a Stop
-    /// returns [`Error::Halted`]. An embedded file (§3.10.1) holds no Aligned Unit: skipped.
+    /// bus-encrypted, so whole-disc images must refuse it) and the walk goes on; a Stop or
+    /// a lost source ends it. An embedded file (§3.10.1) holds no Aligned Unit: skipped.
     /// Per spec; do not change without a spec citation proving otherwise.
     pub(crate) fn stream_file_extents(
         reader: &mut dyn SectorSource,
@@ -2577,6 +2595,8 @@ impl Disc {
         mut rereads: FeRereads,
     ) -> Result<StreamScan> {
         let mut out = StreamScan::default();
+        let mut seen = std::collections::HashSet::new();
+        let mut total = 0usize;
         let mut stack: Vec<(&udf::DirEntry, String)> = udf_fs
             .find_dir("/BDMV/STREAM")
             .map(|d| (d, "/BDMV/STREAM".to_string()))
@@ -2589,16 +2609,34 @@ impl Disc {
                     stack.push((e, path));
                     continue;
                 }
-                match file_entry_extents(reader, udf_fs, e.meta_lba, &mut rereads) {
-                    Ok(exts) => out.files.push(
-                        exts.iter()
-                            .filter(|x| x.len > 0)
-                            .map(|x| {
-                                let n = (x.len as u64).div_ceil(2048) as u32;
-                                (x.recorded.then_some(x.lba), n)
-                            })
-                            .collect(),
-                    ),
+                // Entries can share one File Entry: read and map it once.
+                if !seen.insert(e.meta_lba) {
+                    continue;
+                }
+                // Past the cap every later file is recorded without a read.
+                let read = if total > udf::MAX_STREAM_EXTENTS {
+                    Err(Error::UdfAdChainTooLong)
+                } else {
+                    file_entry_extents(reader, udf_fs, e.meta_lba, &mut rereads)
+                };
+                match read {
+                    Ok(exts) => {
+                        total += exts.len();
+                        if total > udf::MAX_STREAM_EXTENTS {
+                            let err = Error::UdfAdChainTooLong;
+                            record_unmapped(&mut out, path, e.meta_lba, &err);
+                        } else {
+                            out.files.push(
+                                exts.iter()
+                                    .filter(|x| x.len > 0)
+                                    .map(|x| {
+                                        let n = (x.len as u64).div_ceil(2048) as u32;
+                                        (x.recorded.then_some(x.lba), n)
+                                    })
+                                    .collect(),
+                            );
+                        }
+                    }
                     // §3.10.1: "The total size of an Aligned Unit is 6144 bytes, which is
                     // equal to the size of 3 logical sectors." Embedded data holds none.
                     Err(Error::UdfEmbeddedData) => tracing::debug!(
@@ -2606,21 +2644,9 @@ impl Disc {
                         file = %path,
                         "embedded stream file: no Aligned Unit to de-bus"
                     ),
-                    // An operator Stop, not a disc fault: end the walk, record nothing.
-                    Err(Error::Halted) => return Err(Error::Halted),
-                    // §3.7 Note: "PC Host shall decrypt bus-encrypted Clip AV stream file";
-                    // unlocated, this file cannot be, so image outputs must refuse it.
-                    Err(err) => {
-                        tracing::warn!(
-                            target: "freemkv::scan",
-                            file = %path,
-                            code = err.code(),
-                            error = %err,
-                            "stream file's File Entry unreadable; its sectors cannot be de-bussed"
-                        );
-                        let lost = crate::sector::bus_removal::UnmappedStreamFile::new;
-                        out.unmapped.push(lost(path, e.meta_lba, &err));
-                    }
+                    // A Stop or a lost source, not a disc fault: end the walk, record nothing.
+                    Err(e @ (Error::Halted | Error::SourceTerminated)) => return Err(e),
+                    Err(err) => record_unmapped(&mut out, path, e.meta_lba, &err),
                 }
             }
         }

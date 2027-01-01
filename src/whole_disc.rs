@@ -130,7 +130,8 @@ pub fn raw_whole_disc_reader<S: SectorSource>(reader: S) -> WholeDiscReader<S> {
 
 // Every AACS content file's extents in `fs`, one entry per file (contiguous extents joined):
 // `/BDMV/STREAM` (m2ts before SSIF, which re-lists them) or else HD DVD `/HVDVD_TS/*.EVO`.
-// An unmappable file fails loud: it would otherwise ship as ciphertext.
+// An unmappable file fails loud: it would otherwise ship as ciphertext. Files sharing one File
+// Entry count once; an embedded one holds no unit and is skipped.
 pub(crate) fn content_files_in(
     fs: &crate::udf::UdfFs,
     reader: &mut dyn SectorSource,
@@ -142,7 +143,7 @@ pub(crate) fn content_files_in(
     } else {
         return Ok(Vec::new());
     };
-    let mut paths = Vec::new();
+    let mut found: Vec<(String, &crate::udf::DirEntry)> = Vec::new();
     let mut stack: Vec<_> = fs
         .find_dir(top)
         .map(|d| (top.to_string(), d))
@@ -154,16 +155,39 @@ pub(crate) fn content_files_in(
             if e.is_dir {
                 stack.push((path, e));
             } else if !evo_only || e.name.to_ascii_uppercase().ends_with(".EVO") {
-                paths.push(path);
+                found.push((path, e));
             }
         }
     }
-    paths.sort_by_key(|p| (p.to_ascii_uppercase().contains("/SSIF/"), p.clone()));
-    let mut files = Vec::with_capacity(paths.len());
-    for path in paths {
+    found.sort_by_cached_key(|(p, _)| (p.to_ascii_uppercase().contains("/SSIF/"), p.clone()));
+    let mut files = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0usize;
+    for (path, entry) in found {
+        // Entries can share one File Entry: its sectors are one file.
+        if !seen.insert(entry.meta_lba) {
+            continue;
+        }
+        let spans = match fs.entry_extents(reader, entry, &path) {
+            Ok(spans) => spans,
+            // Data inside the File Entry holds no Aligned Unit, so nothing is encrypted.
+            Err(Error::UdfEmbeddedData) => {
+                tracing::debug!(target: "freemkv::keys", file = %path.escape_debug(), "embedded content file skipped");
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let mut extents: Vec<(u32, u32)> = Vec::new();
-        for (lba, n) in fs.file_extents(reader, &path)? {
+        for (lba, n) in spans {
             push_extent(&mut extents, lba, n);
+        }
+        total += extents.len();
+        if total > crate::udf::MAX_STREAM_EXTENTS {
+            return Err(Error::DiscRead {
+                sector: u64::from(fs.metadata_start()),
+                status: None,
+                sense: None,
+            });
         }
         if !extents.is_empty() {
             files.push(extents);

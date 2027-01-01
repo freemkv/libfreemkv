@@ -46,6 +46,10 @@ const MAX_STRUCT_SECTORS: u32 = 32_768;
 // memory a crafted extent chain shared by many entries can force.
 pub(crate) const MAX_WALK_RANGES: usize = 65_536;
 
+/// Extents a walk keeps over all stream files together. Many File Entries can share one long
+/// allocation-descriptor chain, so a per-file bound does not bound the walk.
+pub(crate) const MAX_STREAM_EXTENTS: usize = 4 * MAX_WALK_RANGES;
+
 // Prefetch ranges at most this far apart (16 KiB) are read as one: passing over a few sectors
 // costs a drive far less than another command, and a scan wants only the first sector of each
 // `.clpi`, which lie back to back.
