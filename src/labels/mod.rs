@@ -581,8 +581,8 @@ fn slots_of(title: &DiscTitle, stream_type: StreamLabelType) -> impl Iterator<It
         })
 }
 
-// Find the title the label list is actually describing, for one stream type: the title whose
-// per-slot language sequence best matches (fewest contradictions, most confirmations).
+// Find the title the label list is actually describing, for one stream type: of the titles whose
+// per-slot languages contradict the list nowhere, the one that confirms the most slots.
 fn find_anchor(
     vendor: &VendorSlots<'_>,
     titles: &[DiscTitle],
