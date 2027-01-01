@@ -996,6 +996,22 @@ impl UdfFs {
         self.read_inline_data(reader, meta_lba)
     }
 
+    // The size the File Entry at `meta_lba` states. `Err` for a bad tag, which the listing
+    // shows as size 0.
+    pub(crate) fn file_size_at(&self, reader: &mut dyn SectorSource, meta_lba: u32) -> Result<u64> {
+        let abs = self.meta_to_abs(meta_lba)?;
+        let mut icb = [0u8; SECTOR_BYTES];
+        read_sector(reader, abs, &mut icb)?;
+        match u16::from_le_bytes([icb[0], icb[1]]) {
+            261 | 266 => Ok(info_length(&icb)),
+            _ => Err(Error::DiscRead {
+                sector: u64::from(abs),
+                status: None,
+                sense: None,
+            }),
+        }
+    }
+
     // Absolute disc extents (absolute_lba, byte_length) for the ICB at meta_lba, keyed by ICB
     // LBA rather than path. Unrecorded extents are kept but flagged.
     pub(crate) fn extents_abs_at(
