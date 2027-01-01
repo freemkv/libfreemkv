@@ -733,12 +733,14 @@ fn pgs_sup_finish_is_idempotent() {
 
 #[test]
 fn pgs_sup_huge_duration_saturates_instead_of_wrapping_into_the_past() {
-    let mut writer = PgsSupWriter::default();
-    let mut bytes = Vec::new();
-    let frame = sup_frame(1_000_000_000, Some(u64::MAX), true);
-    writer.write_frame(&mut bytes, &frame, frame.pts).unwrap();
-    writer.finish(&mut bytes).unwrap();
-    assert_eq!(sup_compositions(&bytes), [(90_000, 1), (u32::MAX, 0)]);
+    let streams = vec![subtitle_stream(Codec::Pgs, "eng")];
+    let frames = [sup_frame(1_000_000_000, Some(u64::MAX), true)];
+    let dir = demux_dir(streams, None, &frames);
+    assert_eq!(
+        sup_compositions(&bytes_of(&dir, "sup")),
+        [(90_000, 1), (u32::MAX, 0)]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1920,5 +1922,18 @@ fn av1_without_temporal_delimiters_is_reported() {
     sink.finish().unwrap();
     assert_eq!(bytes_of(&dir, "obu"), [1, 2, 3]);
     assert_eq!(sink.undelivered_streams(), [0]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// With no video track there is no zero to count from: the source's own times stay.
+#[test]
+fn subtitle_times_without_a_video_track_are_kept() {
+    let streams = vec![subtitle_stream(Codec::Pgs, "eng")];
+    let frames = [sup_frame(610_000_000_000, None, true)];
+    let dir = demux_dir(streams, None, &frames);
+    assert_eq!(
+        sup_compositions(&bytes_of(&dir, "sup")),
+        [(54_900_000, 1), (55_350_000, 0)]
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

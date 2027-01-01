@@ -3411,3 +3411,33 @@ fn a_quicktime_esds_inside_wave_is_found() {
     let info = parse_stsd(&stsd_with(b"mp4a", &e)).expect("mp4a parses");
     assert_eq!(info.config.as_deref(), Some(&asc[..]));
 }
+
+// Odd but legal files lose nothing, so they are not counted as damaged.
+#[test]
+fn unusual_boxes_are_not_damage() {
+    let audio = || audio_trak(48_000);
+    let mut udta = 0x7FFF_FFFFu32.to_be_bytes().to_vec();
+    udta.extend_from_slice(b"udta");
+    udta.extend_from_slice(&[0; 8]);
+    let mut hint = audio();
+    let at = hint.windows(4).position(|w| w == b"soun").unwrap();
+    hint[at..at + 4].copy_from_slice(b"hint");
+    let empty = table_trak(
+        b"soun",
+        &stsd_with(b"ac-3", &audio_entry(2, 0, &[])),
+        &[],
+        &[],
+        &[],
+        &[],
+    );
+    let empty_stss = with_stbl_box(audio(), &mp4_box(b"stss", &[0; 8]));
+    for (what, moov) in [
+        ("cut udta", [audio(), udta].concat()),
+        ("padding", [audio(), vec![0; 4]].concat()),
+        ("hint track", [audio(), hint].concat()),
+        ("empty track", [audio(), empty].concat()),
+        ("empty stss", [audio(), empty_stss].concat()),
+    ] {
+        assert_eq!(open_moov(&moov).unwrap().errors(), 0, "{what}");
+    }
+}
