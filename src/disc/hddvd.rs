@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::keys::evidence::fatal_read_of;
-use crate::mux::ps::{PsDemuxer, dvd_audio_pid};
+use crate::mux::ps::{PsDemuxer, dvd_audio_pid, hddvd_extended_pid};
 use crate::sector::SectorSource;
 use crate::udf;
 use std::collections::BTreeMap;
@@ -176,31 +176,48 @@ fn is_feature_clip(name: &str) -> bool {
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-// Sniffs a video codec from an MPEG-PS video ES sample by start code: MPEG-2 (`B3`), VC-1
-// (`0F`), or H.264 (inferred from an SPS NAL, type 7).
+// Codes in a row, each one up, that only MPEG-2 slices make (`01`..`AF`, one per macroblock row).
+const SLICE_RUN: u32 = 6;
+
+// Sniffs a video codec from an MPEG-PS video ES sample by start code: MPEG-2 (`B3`, or a run of
+// slices), VC-1 (`0F` with another VC-1 code after it; in MPEG-2 `0F` is slice row 15), or H.264
+// (an SPS NAL, type 7).
 fn sniff_video_codec(es: &[u8]) -> Option<Codec> {
     let mut saw_h264_sps = false;
+    let (mut before, mut last): (Option<u8>, Option<u8>) = (None, None);
+    let mut run = 1u32;
     let mut i = 0usize;
     while i + 4 <= es.len() {
-        if es[i] == 0x00 && es[i + 1] == 0x00 && es[i + 2] == 0x01 {
-            let code = es[i + 3];
-            match code {
-                0xB3 => return Some(Codec::Mpeg2),
-                0x0F => return Some(Codec::Vc1),
-                // H.264 SPS: mask off nal_ref_idc (bits 6-5); keep the
-                // forbidden_zero_bit (must be 0) + nal_unit_type (low 5 bits).
-                // 0x07/0x27/0x47/0x67 all decode to a type-7 SPS.
-                _ if (code & 0x9F) == 0x07 => saw_h264_sps = true,
-                _ => {}
-            }
-            // Skip the whole consumed `00 00 01 <code>` marker (4 bytes) so the
-            // code byte isn't re-read as the start of an overlapping start code.
-            i += 4;
-        } else {
+        if es[i..i + 3] != [0x00, 0x00, 0x01] {
             i += 1;
+            continue;
         }
+        let code = es[i + 3];
+        match (last, code) {
+            (_, 0xB3) => return Some(Codec::Mpeg2),
+            (Some(0x0F), 0x0A..=0x0E | 0x1B..=0x1F) => return Some(Codec::Vc1),
+            _ => {}
+        }
+        // H.264 SPS: nal_ref_idc (bits 6-5) masked off, forbidden_zero_bit kept.
+        saw_h264_sps |= (code & 0x9F) == 0x07;
+        // A row may be cut into several slices: an equal code neither adds nor resets.
+        run = match last {
+            Some(l) if l == code => run,
+            Some(l) if code <= 0xAF && l.checked_add(1) == Some(code) => run + 1,
+            _ => 1,
+        };
+        if run >= SLICE_RUN {
+            return Some(Codec::Mpeg2);
+        }
+        (before, last) = (last, Some(code));
+        // Past the whole marker, so its code byte is not read as the start of another.
+        i += 4;
     }
-    saw_h264_sps.then_some(Codec::H264)
+    if saw_h264_sps {
+        return Some(Codec::H264);
+    }
+    // A sequence header that ends the sample; after `0E` or `0F` it is a slice.
+    (last == Some(0x0F) && !matches!(before, Some(0x0E | 0x0F))).then_some(Codec::Vc1)
 }
 
 // Sniffs a `private_stream_1` sub-stream sample for the DD+ (E-AC-3) `0x0B77`
@@ -220,11 +237,9 @@ fn probe_evo_streams(
     halt: Option<&crate::halt::Halt>,
 ) -> Result<Vec<Stream>> {
     let mut demux = PsDemuxer::new();
-    let mut video: Vec<u8> = Vec::new();
-    // Routing PID of the video track, from the first video PES seen: `DVD_VIDEO_PID`
-    // for a plain 0xE0-0xEF stream, or `0xFD00 | stream_id_extension` for HD-DVD
-    // extended-stream-id video. Kept in lockstep with `PsPacket::dvd_pid`.
-    let mut video_pid: Option<u16> = None;
+    // PID -> sample of each video stream; the title lists one, under its own stream_id (or
+    // `0xFD00 | stream_id_extension`), and the mux routes by that PID.
+    let mut videos: BTreeMap<u16, VideoSample> = BTreeMap::new();
     // sub_id -> ES sample, ordered so audio tracks surface in sub-id order.
     let mut audio: BTreeMap<u8, Vec<u8>> = BTreeMap::new();
 
@@ -247,8 +262,13 @@ fn probe_evo_streams(
             match reader.read_sectors(lba, n, chunk, false) {
                 Ok(_) => {
                     for pkt in demux.feed(chunk) {
-                        collect_es(&pkt, &mut video, &mut video_pid, &mut audio);
+                        collect_es(&pkt, &mut videos, &mut audio);
                         note_unlisted(&pkt, &mut unlisted);
+                        if faults > 0
+                            && let Some(v) = video_key(&pkt).and_then(|p| videos.get_mut(&p))
+                        {
+                            resample(v);
+                        }
                     }
                 }
                 // A Stop or a dead bus surfaces HERE. Swallowing it like other read errors
@@ -263,10 +283,22 @@ fn probe_evo_streams(
                     );
                     // The bytes on either side are not contiguous: end the open packet.
                     for pkt in std::mem::take(&mut demux).flush() {
-                        collect_es(&pkt, &mut video, &mut video_pid, &mut audio);
+                        collect_es(&pkt, &mut videos, &mut audio);
                         note_unlisted(&pkt, &mut unlisted);
+                        if faults > 0
+                            && let Some(v) = video_key(&pkt).and_then(|p| videos.get_mut(&p))
+                        {
+                            resample(v);
+                        }
                     }
                     faults += 1;
+                    // What follows does not join on to the samples either.
+                    for v in videos.values_mut().filter(|v| v.codec.is_none()) {
+                        v.codec = sniff_video_codec(&v.es);
+                        if v.codec.is_none() {
+                            v.es.clear();
+                        }
+                    }
                     if faults >= MAX_PROBE_FAULTS {
                         break 'outer;
                     }
@@ -278,15 +310,38 @@ fn probe_evo_streams(
         }
     }
     for pkt in demux.flush() {
-        collect_es(&pkt, &mut video, &mut video_pid, &mut audio);
+        collect_es(&pkt, &mut videos, &mut audio);
         note_unlisted(&pkt, &mut unlisted);
+        if faults > 0
+            && let Some(v) = video_key(&pkt).and_then(|p| videos.get_mut(&p))
+        {
+            resample(v);
+        }
+    }
+
+    for v in videos.values_mut() {
+        v.codec = v.codec.or_else(|| sniff_video_codec(&v.es));
+    }
+    // The main video is the stream with the most data whose codec is known; on a tie, the
+    // lowest id.
+    let main = videos
+        .iter()
+        .filter_map(|(&pid, v)| Some((v.bytes, std::cmp::Reverse(pid), v.codec?)))
+        .max_by_key(|&(bytes, pid, _)| (bytes, pid))
+        .map(|(_, pid, codec)| (pid.0, codec));
+    for &pid in videos
+        .keys()
+        .filter(|&&pid| main.is_none_or(|(m, _)| m != pid))
+    {
+        let [high, low] = pid.to_be_bytes();
+        unlisted.insert(if high == 0 { (low, 0) } else { (high, low) });
     }
 
     let mut streams = Vec::new();
     // Only emit video once the codec is actually identified from the sampled
     // head; guessing would tag a VC-1 (or still-encrypted) clip wrong and feed
     // it the wrong parser. A real clear clip always carries its header early.
-    if let (Some(pid), Some(codec)) = (video_pid, sniff_video_codec(&video)) {
+    if let Some((pid, codec)) = main {
         streams.push(Stream::Video(VideoStream {
             pid,
             codec,
@@ -356,53 +411,65 @@ fn note_unlisted(
     }
 }
 
-/// Accumulate a demuxed PES packet's elementary-stream bytes into the video /
-/// per-audio-sub-id sample buffers (bounded by [`EVO_ES_SAMPLE_CAP`]).
+// What the probe keeps of one video stream.
+#[derive(Default)]
+struct VideoSample {
+    // At most EVO_ES_SAMPLE_CAP bytes and one packet.
+    es: Vec<u8>,
+    // All its bytes in the probe, those past the sample too.
+    bytes: u64,
+    codec: Option<Codec>,
+}
+
+// The PID a video packet's stream is listed under: a plain one's own stream_id, or `0xFD55` for
+// main-video VC-1 on the extended stream id. Ext `0x56`, the VC-1 sub-video, is not sampled;
+// TrueHD rides private_stream_1, never `0xFD`.
+fn video_key(pkt: &crate::mux::ps::PsPacket) -> Option<u16> {
+    use crate::consts::pes_stream_id::{VIDEO, VIDEO_MAX};
+    const EXTENDED_STREAM_ID: u8 = 0xFD;
+    const VC1_STREAM_ID_EXT: u8 = 0x55;
+    match (pkt.stream_id, pkt.sub_stream_id) {
+        (id @ VIDEO..=VIDEO_MAX, _) => Some(u16::from(id)),
+        (EXTENDED_STREAM_ID, Some(VC1_STREAM_ID_EXT)) => {
+            Some(hddvd_extended_pid(VC1_STREAM_ID_EXT))
+        }
+        _ => None,
+    }
+}
+
+/// Accumulate a demuxed PES packet's elementary-stream bytes into its video stream's or its
+/// audio sub-id's sample (each bounded by [`EVO_ES_SAMPLE_CAP`]).
 fn collect_es(
     pkt: &crate::mux::ps::PsPacket,
-    video: &mut Vec<u8>,
-    video_pid: &mut Option<u16>,
+    videos: &mut BTreeMap<u16, VideoSample>,
     audio: &mut BTreeMap<u8, Vec<u8>>,
 ) {
-    use crate::consts::pes_stream_id::{PRIVATE_STREAM_1, VIDEO, VIDEO_MAX};
-    const EXTENDED_STREAM_ID: u8 = 0xFD;
-    // Main-video VC-1 rides extended-stream-id `0xFD` ext `0x55`. Ext `0x56` is the VC-1 sub
-    // video (picture-in-picture), not routed; TrueHD rides private_stream_1, never `0xFD`.
-    const VC1_STREAM_ID_EXT: u8 = 0x55;
-    // Whether this packet is the VC-1 video sub-stream of the 0xFD extended id.
-    let is_vc1_ext =
-        pkt.stream_id == EXTENDED_STREAM_ID && pkt.sub_stream_id == Some(VC1_STREAM_ID_EXT);
-    match pkt.stream_id {
-        // Plain MPEG video (0xE0-0xEF), or the VC-1 sub-stream of the HD-DVD
-        // extended-stream-id (0xFD). Both feed the single video ES sample; the
-        // routing PID comes from `PsPacket::dvd_pid` so it matches the demuxer.
-        VIDEO..=VIDEO_MAX => {
-            if video_pid.is_none() {
-                *video_pid = pkt.dvd_pid();
-            }
-            if video.len() < EVO_ES_SAMPLE_CAP {
-                video.extend_from_slice(&pkt.data);
-            }
+    if let Some(pid) = video_key(pkt) {
+        let video = videos.entry(pid).or_default();
+        video.bytes += pkt.data.len() as u64;
+        if video.es.len() < EVO_ES_SAMPLE_CAP {
+            video.es.extend_from_slice(&pkt.data);
         }
-        EXTENDED_STREAM_ID if is_vc1_ext => {
-            if video_pid.is_none() {
-                *video_pid = pkt.dvd_pid();
-            }
-            if video.len() < EVO_ES_SAMPLE_CAP {
-                video.extend_from_slice(&pkt.data);
-            }
+    } else if pkt.stream_id == crate::consts::pes_stream_id::PRIVATE_STREAM_1
+        && let Some(sub) = pkt.sub_stream_id
+        && (0xC0..=0xC7).contains(&sub)
+    {
+        let slot = audio.entry(sub).or_default();
+        if slot.len() < EVO_ES_SAMPLE_CAP {
+            slot.extend_from_slice(&pkt.data);
         }
-        PRIVATE_STREAM_1 => {
-            if let Some(sub) = pkt.sub_stream_id
-                && (0xC0..=0xC7).contains(&sub)
-            {
-                let slot = audio.entry(sub).or_default();
-                if slot.len() < EVO_ES_SAMPLE_CAP {
-                    slot.extend_from_slice(&pkt.data);
-                }
-            }
-        }
-        _ => {}
+    }
+}
+
+// After a read fault a sample can start mid-GOP: a full one with no codec header is dropped for
+// the next, its last 3 bytes apart, since a start code can span packets.
+fn resample(video: &mut VideoSample) {
+    if video.codec.is_some() || video.es.len() < EVO_ES_SAMPLE_CAP {
+        return;
+    }
+    video.codec = sniff_video_codec(&video.es);
+    if video.codec.is_none() {
+        video.es.drain(..video.es.len() - 3);
     }
 }
 

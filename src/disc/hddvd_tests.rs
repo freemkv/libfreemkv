@@ -770,43 +770,42 @@ fn ps_pkt(stream_id: u8, sub: Option<u8>, data: Vec<u8>) -> crate::mux::ps::PsPa
 fn collect_es_routes_only_vc1_0xfd_to_video() {
     use crate::mux::ps::hddvd_extended_pid;
     // The 0xFD guard: only VC-1 (ext 0x55) is video. An HD-audio 0xFD
-    // sub-stream (e.g. 0x72) arriving FIRST must not stamp video_pid or
-    // pollute the video sample, else the real video track is lost.
-    let mut video = Vec::new();
-    let mut video_pid: Option<u16> = None;
+    // sub-stream (e.g. 0x72) arriving FIRST must not open a video sample,
+    // else the real video track is lost.
+    let mut videos = BTreeMap::new();
     let mut audio = BTreeMap::new();
     // Audio-on-0xFD (ext 0x72) first — must be ignored by the video path.
     collect_es(
         &ps_pkt(0xFD, Some(0x72), vec![0xAA; 32]),
-        &mut video,
-        &mut video_pid,
+        &mut videos,
         &mut audio,
     );
     // The VC-1 sub video (ext 0x56) is not the main video either.
     collect_es(
         &ps_pkt(0xFD, Some(0x56), vec![0xCC; 32]),
-        &mut video,
-        &mut video_pid,
+        &mut videos,
         &mut audio,
     );
     assert!(
-        video.is_empty(),
+        videos.is_empty(),
         "0xFD audio sub-stream not routed to video"
     );
-    assert_eq!(video_pid, None, "0xFD audio did not stamp the video PID");
     // Then the real VC-1 video (ext 0x55).
     collect_es(
         &ps_pkt(0xFD, Some(0x55), vec![0xBB; 32]),
-        &mut video,
-        &mut video_pid,
+        &mut videos,
         &mut audio,
     );
     assert_eq!(
-        video_pid,
-        Some(hddvd_extended_pid(0x55)),
-        "video PID stamped from the VC-1 0xFD sub-stream (0xFD55)"
+        videos.keys().copied().collect::<Vec<u16>>(),
+        [hddvd_extended_pid(0x55)],
+        "the sample is keyed by the VC-1 0xFD sub-stream (0xFD55)"
     );
-    assert_eq!(video.len(), 32, "VC-1 0xFD payload accumulated as video");
+    assert_eq!(
+        videos[&0xFD55].es.len(),
+        32,
+        "VC-1 0xFD payload accumulated as video"
+    );
 }
 
 /// End-to-end: an `.evo` whose video rides the extended-stream-id 0xFD yields
@@ -1413,24 +1412,21 @@ fn evo_es_sample_cap_is_128_kib() {
 #[test]
 fn collect_es_caps_video_sample_at_the_length_cap() {
     use crate::consts::pes_stream_id::VIDEO;
-    let mut video = Vec::new();
-    let mut video_pid: Option<u16> = None;
+    let mut videos = BTreeMap::new();
     let mut audio = BTreeMap::new();
     collect_es(
         &ps_pkt(VIDEO, None, vec![0xAA; EVO_ES_SAMPLE_CAP]),
-        &mut video,
-        &mut video_pid,
+        &mut videos,
         &mut audio,
     );
-    assert_eq!(video.len(), EVO_ES_SAMPLE_CAP);
+    assert_eq!(videos[&0xE0].es.len(), EVO_ES_SAMPLE_CAP);
     collect_es(
         &ps_pkt(VIDEO, None, vec![0xBB; 16]),
-        &mut video,
-        &mut video_pid,
+        &mut videos,
         &mut audio,
     );
     assert_eq!(
-        video.len(),
+        videos[&0xE0].es.len(),
         EVO_ES_SAMPLE_CAP,
         "no further growth once at the cap"
     );
@@ -1440,24 +1436,21 @@ fn collect_es_caps_video_sample_at_the_length_cap() {
 /// cap check; it must behave identically to the plain-video branch.
 #[test]
 fn collect_es_caps_vc1_video_sample_at_the_length_cap() {
-    let mut video = Vec::new();
-    let mut video_pid: Option<u16> = None;
+    let mut videos = BTreeMap::new();
     let mut audio = BTreeMap::new();
     collect_es(
         &ps_pkt(0xFD, Some(0x55), vec![0xAA; EVO_ES_SAMPLE_CAP]),
-        &mut video,
-        &mut video_pid,
+        &mut videos,
         &mut audio,
     );
-    assert_eq!(video.len(), EVO_ES_SAMPLE_CAP);
+    assert_eq!(videos[&0xFD55].es.len(), EVO_ES_SAMPLE_CAP);
     collect_es(
         &ps_pkt(0xFD, Some(0x55), vec![0xBB; 16]),
-        &mut video,
-        &mut video_pid,
+        &mut videos,
         &mut audio,
     );
     assert_eq!(
-        video.len(),
+        videos[&0xFD55].es.len(),
         EVO_ES_SAMPLE_CAP,
         "no further growth once at the cap (VC-1 0xFD branch)"
     );
@@ -1467,20 +1460,17 @@ fn collect_es_caps_vc1_video_sample_at_the_length_cap() {
 #[test]
 fn collect_es_caps_audio_sample_at_the_length_cap() {
     use crate::consts::pes_stream_id::PRIVATE_STREAM_1;
-    let mut video = Vec::new();
-    let mut video_pid: Option<u16> = None;
+    let mut videos = BTreeMap::new();
     let mut audio = BTreeMap::new();
     collect_es(
         &ps_pkt(PRIVATE_STREAM_1, Some(0xC0), vec![0xAA; EVO_ES_SAMPLE_CAP]),
-        &mut video,
-        &mut video_pid,
+        &mut videos,
         &mut audio,
     );
     assert_eq!(audio[&0xC0].len(), EVO_ES_SAMPLE_CAP);
     collect_es(
         &ps_pkt(PRIVATE_STREAM_1, Some(0xC0), vec![0xBB; 16]),
-        &mut video,
-        &mut video_pid,
+        &mut videos,
         &mut audio,
     );
     assert_eq!(
@@ -3315,11 +3305,10 @@ fn streams_before_a_failing_chunk_are_kept() {
 
 #[test]
 fn collect_es_takes_only_dd_plus_sub_streams() {
-    let (mut video, mut video_pid, mut audio) = (Vec::new(), None, BTreeMap::new());
+    let (mut videos, mut audio) = (BTreeMap::new(), BTreeMap::new());
     collect_es(
         &ps_pkt(0xBD, Some(0x80), vec![0x0B, 0x77]),
-        &mut video,
-        &mut video_pid,
+        &mut videos,
         &mut audio,
     );
     assert!(audio.is_empty());

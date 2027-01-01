@@ -18,6 +18,9 @@ use crate::pes::{PesFrame, PesSource};
 use crossbeam_channel::Receiver;
 use std::io;
 
+// Most video bytes on another `stream_id`, with none on the routed one, before it is followed.
+const OTHER_VIDEO_RUN: usize = 1024 * 1024;
+
 /// [`PesSource`] over pre-demuxed `PesPacket` batches from a `DemuxThread`, running codec
 /// parse on the caller's thread.
 pub struct PipelinedPesStream {
@@ -76,8 +79,15 @@ pub struct PipelinedPesStream {
     halt: crate::halt::Halt,
     /// Damaged AACS units the decrypting reader blanked (reported as loss).
     blanked: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// `mpg://` input: the one video `stream_id` routed; other video ids are left out.
+    /// The one video `stream_id` routed, other video ids left out: `mpg://`'s, or an HD DVD
+    /// title's own until the video moves to another.
     video_stream_id: Option<u8>,
+    /// HD DVD: the title's own video `stream_id`. `None` keeps `video_stream_id` fixed.
+    own_video_id: Option<u8>,
+    // Video bytes on each other `stream_id` (0xE0-0xEF) since the routed one last sent any.
+    other_video_run: [usize; 16],
+    /// The title's video PID, which a plain video packet (0xE0-0xEF) is routed to.
+    video_pid: u16,
     // The tracks came from a scan of the head, so one appearing later is left out.
     head_scanned: bool,
     /// Packets of a video `stream_id` other than `video_stream_id`, dropped.
@@ -177,6 +187,15 @@ impl PipelinedPesStream {
         let vobu_nav = (title.content_format == crate::disc::ContentFormat::DvdPs
             && !title.extents.is_empty())
         .then(|| super::ps::VobuNav::new(&title.extents));
+        // An HD DVD clip may carry a sub-video: the title's PID is the main one's stream_id.
+        let own_video = title.streams.iter().find_map(|s| match s {
+            crate::disc::Stream::Video(v) if (0xE0..=0xEF).contains(&v.pid) => Some(v.pid),
+            _ => None,
+        });
+        let own_video_id = own_video
+            .filter(|_| title.content_format == crate::disc::ContentFormat::MpegPs)
+            .map(|pid| pid as u8);
+        let video_pid = own_video.unwrap_or(super::ps::DVD_VIDEO_PID);
         Self {
             title,
             parsers,
@@ -201,7 +220,10 @@ impl PipelinedPesStream {
             halt: crate::halt::Halt::new(),
             blanked: std::sync::Arc::default(),
             read_loss: None,
-            video_stream_id: None,
+            video_stream_id: own_video_id,
+            own_video_id,
+            other_video_run: [0; 16],
+            video_pid,
             head_scanned: false,
             other_video_packets: 0,
             no_video: false,
@@ -214,6 +236,7 @@ impl PipelinedPesStream {
     pub(crate) fn with_video_stream_id(mut self, id: Option<u8>) -> Self {
         self.head_scanned = true;
         self.video_stream_id = id;
+        self.own_video_id = None;
         self.no_video = id.is_none();
         self
     }
@@ -332,6 +355,36 @@ impl PipelinedPesStream {
         }
     }
 
+    // Whether a plain video packet is on the routed `stream_id`, following the video first when
+    // it moved. `mpg://` never follows.
+    fn admit_video(&mut self, stream_id: u8, len: usize) -> bool {
+        let Some(mut id) = self.video_stream_id else {
+            return true;
+        };
+        if self.own_video_id == Some(stream_id) && stream_id != id {
+            tracing::warn!(target: "mux", from = id, to = stream_id, "ps: the main video is back on its own stream_id");
+            self.video_stream_id = Some(stream_id);
+            id = stream_id;
+        }
+        if stream_id == id {
+            self.other_video_run = [0; 16];
+            return true;
+        }
+        let run = &mut self.other_video_run[usize::from(stream_id & 0x0F)];
+        *run = run.saturating_add(len);
+        if self.own_video_id.is_some() && *run > OTHER_VIDEO_RUN {
+            tracing::warn!(target: "mux", from = id, to = stream_id, "ps: the main video moved to another stream_id");
+            self.video_stream_id = Some(stream_id);
+            self.other_video_run = [0; 16];
+            return true;
+        }
+        if self.other_video_packets == 0 {
+            tracing::warn!(target: "mux", stream_id, "ps: a second video stream is left out");
+        }
+        self.other_video_packets += 1;
+        false
+    }
+
     fn consume_ps(&mut self, packets: Vec<super::ps::PsPacket>) {
         for mut ps in packets {
             if let Some(nav) = self.vobu_nav.as_mut()
@@ -342,20 +395,19 @@ impl PipelinedPesStream {
             if self.no_video && (0xE0..=0xEF).contains(&ps.stream_id) {
                 self.video_left_out = true;
             }
-            if let Some(id) = self.video_stream_id
-                && (0xE0..=0xEF).contains(&ps.stream_id)
-                && ps.stream_id != id
+            if (0xE0..=0xEF).contains(&ps.stream_id)
+                && !self.admit_video(ps.stream_id, ps.data.len())
             {
-                if self.other_video_packets == 0 {
-                    tracing::warn!(target: "mux", stream_id = ps.stream_id, "mpg: a second video stream is left out");
-                }
-                self.other_video_packets += 1;
                 continue;
             }
             // Route by the REAL DVD PID (matching `scan_dvd_titles`) not a synthetic
             // track index. The old `(sub_id & 0x1F) + 1` heuristic collided subtitle
             // sub-id 0x20+j with audio track j+1, feeding VobSub PES into the AC-3 parser.
-            let Some(pid) = ps.dvd_pid() else {
+            let routed = ps.dvd_pid().map(|p| match p {
+                super::ps::DVD_VIDEO_PID => self.video_pid,
+                p => p,
+            });
+            let Some(pid) = routed else {
                 if ps.is_nav() {
                     // Expected DVD navigation packet (PCI/DSI) — tally, no WARN.
                     self.dropped_nav_packets += 1;

@@ -56,8 +56,9 @@ pub struct PsPacket {
     pub source: Option<crate::pes::SourcePos>,
 }
 
-/// Canonical DVD video PID. DVD-Video carries a single MPEG-2 video
-/// elementary stream; both the scanner and the muxer use this PID.
+/// Canonical DVD video PID. DVD-Video carries a single MPEG-2 video elementary stream; both
+/// the scanner and the muxer use this PID. An HD DVD title's video PID is its main video's
+/// own `stream_id` (0xE0-0xEF), or `0xFD00 | stream_id_extension`.
 pub const DVD_VIDEO_PID: u16 = 0xE0;
 
 /// Canonical PID for a `private_stream_1` audio stream identified by its
