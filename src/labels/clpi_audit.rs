@@ -145,16 +145,21 @@ impl Side {
 /// Walk `/BDMV/CLIPINF/*.clpi` and `/BDMV/PLAYLIST/*.mpls`, build a `(clip, PID)`-keyed table
 /// of (CLPI fields, MPLS fields), return the merged view. A file that cannot be read or parsed
 /// is logged; a clip whose own `.clpi` is damaged gets no rows, because nothing was compared.
-/// A clip with no `.clpi` at all still shows as MPLS-only.
+/// A clip with no `.clpi` at all still shows as MPLS-only. When a playlist cannot be read whole,
+/// no CLPI-only row is reported: it may name the stream.
 pub fn audit(reader: &mut dyn SectorSource, udf: &UdfFs) -> ClpiVsMplsAudit {
     // MPLS first: each stream under the clip whose STN table lists it.
     let mut mpls = Side::default();
     let mut covered: BTreeSet<String> = BTreeSet::new();
+    // A playlist was not read whole.
+    let mut lost = false;
     for_each_dir_file(reader, udf, "/BDMV/PLAYLIST", ".mpls", |name, data| {
         let Some(pl) = data.and_then(|d| crate::mpls::parse(&d).ok()) else {
             tracing::warn!(file = ?name, "clpi audit: playlist cannot be read, not compared");
+            lost = true;
             return;
         };
+        lost |= pl.truncated;
         let primary = pl.primary_clip_id();
         let mut primary_listed = false;
         for (i, s) in pl.streams.iter().enumerate().filter(|(_, s)| s.pid != 0) {
@@ -204,19 +209,20 @@ pub fn audit(reader: &mut dyn SectorSource, udf: &UdfFs) -> ClpiVsMplsAudit {
     let rows = keys
         .into_iter()
         .filter(|k| !unread.contains(&k.0))
-        // A side that was cut cannot show that the other side's key is missing from it.
-        .filter(|k| !mpls.cut || mpls.by_key.contains_key(*k))
+        // A side that was cut, or a playlist that was not read whole, cannot show that the
+        // other side's key is missing from it.
+        .filter(|k| !(mpls.cut || lost) || mpls.by_key.contains_key(*k))
         .filter(|k| !clpi.cut || clpi.by_key.contains_key(*k))
         .map(|key| {
             let clpi = clpi.by_key.get(key);
             let mpls = mpls.by_key.get(key);
             ClpiVsMplsRow {
-                clip: key.0.clone(),
+                clip: super::label_text(&key.0),
                 pid: key.1,
                 clpi_coding_type: clpi.map(|(c, _)| *c),
-                clpi_language: clpi.map(|(_, l)| l.clone()),
+                clpi_language: clpi.map(|(_, l)| super::label_text(l)),
                 mpls_coding_type: mpls.map(|(c, _)| *c),
-                mpls_language: mpls.map(|(_, l)| l.clone()),
+                mpls_language: mpls.map(|(_, l)| super::label_text(l)),
             }
         })
         .collect();
