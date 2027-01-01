@@ -309,7 +309,7 @@ impl<'u> PesOutput<'u> {
                 validate_file_path(path, "chapters")?;
                 created(path, || {
                     let (file, id) = open_file(path, flush)?;
-                    let sink = super::meta_sink::ChaptersSink::create(file, path, title)?;
+                    let sink = super::meta_sink::MetaSink::chapters(file, path, title)?;
                     Ok((Box::new(sink), id))
                 })
             }
@@ -317,10 +317,7 @@ impl<'u> PesOutput<'u> {
                 validate_file_path(path, "json")?;
                 created(path, || {
                     let (file, id) = open_file(path, flush)?;
-                    Ok((
-                        Box::new(super::meta_sink::JsonSink::create(file, title)?),
-                        id,
-                    ))
+                    Ok((Box::new(super::meta_sink::MetaSink::json(file, title)?), id))
                 })
             }
         }
