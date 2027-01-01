@@ -60,6 +60,8 @@ struct Hidden {
     scans: BTreeMap<u64, (u64, Option<[u8; 5]>)>,
     // The end of the disc: no scan runs past it.
     end: u64,
+    // A scan met ciphertext or a key: the disc has CSS, and marked packs no key opens are lost.
+    proven: bool,
 }
 
 // Where each key begins to open a run's packs, by pack index.
@@ -71,6 +73,7 @@ impl Default for Hidden {
             opened: BTreeMap::new(),
             scans: BTreeMap::new(),
             end: u64::MAX,
+            proven: false,
         }
     }
 }
@@ -562,6 +565,7 @@ impl DiscKeys {
                         start_lba: at,
                         sector_count: (to - from) as u32,
                     }])?;
+                    hidden.proven |= got.marks.proven_cipher() || got.key.is_some();
                     let until = got.key.map_or(to, |_| from + u64::from(got.tried.max(1)));
                     let k = got.key.or(next.and_then(|n| n.1));
                     hidden.scans.insert(from, (until, k));
@@ -599,6 +603,7 @@ impl DiscKeys {
             }
             // Stray bits on a disc with no sign of CSS are no loss.
             if marks.scrambled()
+                || hidden.proven
                 || css_key(fallback).is_some()
                 || self.groups.iter().any(|g| css_key(&g.keys).is_some())
             {
