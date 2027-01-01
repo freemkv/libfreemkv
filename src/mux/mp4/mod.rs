@@ -1140,7 +1140,7 @@ fn build_tkhd(track_id: u32, width: u32, height: u32, duration: u64, audio: bool
     body.extend_from_slice(&duration.to_be_bytes());
     body.extend_from_slice(&[0u8; 8]); // reserved
     body.extend_from_slice(&0u16.to_be_bytes()); // layer
-    body.extend_from_slice(&0u16.to_be_bytes()); // alternate_group
+    body.extend_from_slice(&u16::from(audio).to_be_bytes()); // alternate_group: one for all audio
     body.extend_from_slice(&(if audio { 0x0100u16 } else { 0 }).to_be_bytes()); // volume
     body.extend_from_slice(&[0u8; 2]);
     for v in [0x1_0000u32, 0, 0, 0, 0x1_0000, 0, 0, 0, 0x4000_0000] {
