@@ -742,6 +742,9 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// Per track: DefaultDuration in ns (0 = none).
     default_durations: Vec<u64>,
     pre_key_bytes: usize,
+    // Without video: PTS of the first held keyframe that waits at most 1 s for the sound driver:
+    // sound, or any frame where all tracks are subtitles.
+    waits_since_ns: Option<i64>,
     /// Dependent-view units (BlockAdditional) dropped because the track declares no mapping.
     additionals_dropped: u64,
     /// Ticks the timeline origin sits before the first video keyframe.
@@ -1842,6 +1845,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
             dropped_pre_cluster: 0,
             pre_key: VecDeque::new(),
             pre_key_bytes: 0,
+            waits_since_ns: None,
             sound_driver: tracks
                 .iter()
                 .position(|t| {
@@ -2271,17 +2275,6 @@ impl<W: Write + Seek> MkvMuxer<W> {
         self.primary_video_track.unwrap_or(self.sound_driver)
     }
 
-    // Sound (or any frame where all tracks are subtitles) has waited 1 s for the driving track.
-    fn sound_waits(&self, now_ns: i64) -> bool {
-        let sub = |t: usize| self.track_is_subtitle.get(t).copied().unwrap_or(false);
-        let all = self.track_is_subtitle.iter().all(|&s| s);
-        (self
-            .pre_key
-            .iter()
-            .find(|h| h.keyframe && (all || !sub(h.track_idx))))
-        .is_some_and(|h| now_ns.saturating_sub(h.pts_ns) >= DTS_HOLD_CAP_NS)
-    }
-
     // Without video: open on the earliest held keyframe; the rest follows in arrival order.
     fn open_from_held(&mut self) -> io::Result<()> {
         let first = (self.pre_key.iter().enumerate())
@@ -2355,10 +2348,17 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 discard_padding_ns,
             });
             let sound_key = keyframe && track_idx == self.sound_driver;
+            let sub = |t: usize| self.track_is_subtitle.get(t).copied().unwrap_or(false);
+            let all = self.track_is_subtitle.iter().all(|&s| s);
+            if keyframe && self.waits_since_ns.is_none() && (all || !sub(track_idx)) {
+                self.waits_since_ns = Some(pts_ns);
+            }
+            let waited =
+                (self.waits_since_ns).is_some_and(|t| pts_ns.saturating_sub(t) >= DTS_HOLD_CAP_NS);
             // Half the cap: open rather than lose the oldest.
             let full = self.pre_key_bytes > DTS_HOLD_CAP_BYTES / 2
                 || self.pre_key.len() > DTS_HOLD_CAP_FRAMES / 2;
-            return if sound_key || full || self.sound_waits(pts_ns) {
+            return if sound_key || full || waited {
                 self.open_from_held()
             } else {
                 Ok(())
