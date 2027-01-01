@@ -306,6 +306,8 @@ impl Ac3Parser {
         let lead_cut = std::mem::take(&mut self.lead_cut);
         // Bytes that may be CRC-checked for inner candidates, so crafted input stays linear.
         let mut crc_budget = 4 * data.len() + 64 * 1024;
+        // The same bound for frames that fail: a good one never costs more than its own bytes.
+        let mut failed_budget = crc_budget;
 
         // Resume a held access unit instead of re-deriving it: it starts at 0 of this buffer,
         // and every frame in it was sized and CRC-gated on the call that built it.
@@ -376,9 +378,19 @@ impl Ac3Parser {
                 {
                     self.frames_scanned += 1;
                 }
-                #[cfg(test)]
-                OUTER_CRC_BYTES.with(|c| c.set(c.get() + frame_size));
-                reason = ac3_drop_reason(&self.tally, &data[start..end], bsid);
+                reason = match failed_budget.checked_sub(frame_size) {
+                    // Budget spent: not checked, so not trusted.
+                    None => Some(DropReason::Crc),
+                    Some(left) => {
+                        #[cfg(test)]
+                        OUTER_CRC_BYTES.with(|c| c.set(c.get() + frame_size));
+                        let r = ac3_drop_reason(&self.tally, &data[start..end], bsid);
+                        if r == Some(DropReason::Crc) {
+                            failed_budget = left;
+                        }
+                        r
+                    }
+                };
             }
             let inner = if matches!(reason, Some(DropReason::Crc | DropReason::Bsid))
                 || (!whole && at_eos)
