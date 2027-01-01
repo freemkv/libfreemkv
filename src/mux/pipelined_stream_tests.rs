@@ -3,21 +3,21 @@ use crate::disc::{
     AudioChannels, AudioStream, Codec, ColorSpace, DiscTitle, FrameRate, HdrFormat, LabelPurpose,
     Resolution, SampleRate, VideoStream,
 };
-use crate::mux::demux_thread::{DemuxBatch, DemuxThread};
+use crate::mux::demux_thread::DemuxBatch;
+use crate::mux::demux_thread::tests::spawn_over;
 use crate::mux::ps::PsPacket;
 use crate::mux::ts::PesPacket;
 use crossbeam_channel::{Sender, bounded};
 
-// Real, cleanly-exiting DemuxThread whose own receiver is discarded — it
+// A real, cleanly exiting read thread whose own receiver is discarded — it
 // exists only to satisfy new()'s ownership. Tests drive the SEPARATE
 // demux_rx channel independently to inject any DemuxBatch sequence.
-fn dummy_demux_thread() -> DemuxThread {
+fn dummy_read_thread() -> PrefetchShell {
     let (_pf_tx, pf_rx) = bounded::<std::io::Result<Vec<u8>>>(1);
     let (rec_tx, _rec_rx) = bounded::<Vec<u8>>(2);
     // No TS/PS demuxer; the worker just drains (nothing) and exits Eof.
     let (dt, _own_rx) =
-        DemuxThread::spawn_zero_copy(pf_rx, rec_tx, (), &crate::ctx::Ctx::default(), None, None)
-            .expect("spawn");
+        spawn_over(pf_rx, rec_tx, &crate::ctx::Ctx::default(), None, None).expect("spawn");
     dt
 }
 
@@ -29,7 +29,7 @@ fn make_stream(
     pid_to_track: Vec<(u16, usize)>,
 ) -> (PipelinedPesStream, Sender<DemuxBatch>) {
     let (tx, rx) = bounded::<DemuxBatch>(8);
-    let stream = PipelinedPesStream::new(dummy_demux_thread(), rx, title, parsers, pid_to_track);
+    let stream = PipelinedPesStream::new(dummy_read_thread(), rx, title, parsers, pid_to_track);
     (stream, tx)
 }
 
@@ -229,10 +229,9 @@ fn highway_stop_mid_stream_is_halted_never_eof() {
     let halt = crate::halt::Halt::new();
     let (pf_tx, pf_rx) = bounded::<std::io::Result<Vec<u8>>>(4);
     let (rec_tx, _rec_rx) = bounded::<Vec<u8>>(8);
-    let (dt, rx) = DemuxThread::spawn_zero_copy(
+    let (dt, rx) = spawn_over(
         pf_rx,
         rec_tx,
-        (),
         &crate::ctx::Ctx::new(halt.clone()),
         None,
         None,

@@ -5,9 +5,12 @@
 //! single memchr-backed implementation lives here so every caller gets the
 //! same SIMD-accelerated scan instead of a hand-rolled byte-by-byte loop.
 
+use memchr::memmem::Finder;
+use std::sync::LazyLock;
+
 /// Find the position of the next start code (`00 00 01`) at or after `from`.
 ///
-/// Backed by `memchr::memmem::find` for SIMD-accelerated bytestring search. On
+/// Backed by one prebuilt `memchr::memmem::Finder` for SIMD-accelerated bytestring search. On
 /// AVX2-capable x86_64 this runs several times faster than a byte-by-byte scan;
 /// on a 200 KB UHD HEVC frame the saving is in the hundreds of microseconds per
 /// call. The reported offset is the start of the `00 00 01` triple, so a 4-byte
@@ -16,7 +19,8 @@ pub fn find_start_code(data: &[u8], from: usize) -> Option<usize> {
     if data.len() < from + 3 {
         return None;
     }
-    memchr::memmem::find(&data[from..], b"\x00\x00\x01").map(|rel| from + rel)
+    static CODE: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"\x00\x00\x01"));
+    CODE.find(&data[from..]).map(|rel| from + rel)
 }
 
 /// Find the next start code at or after `from` whose code byte equals `want`.

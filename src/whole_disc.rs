@@ -722,14 +722,7 @@ impl<S: SectorSource> SectorSource for UnitAligned<S> {
             Ok(count as usize * SECTOR_BYTES)
         })()?;
         let patches = self.name_patches.iter();
-        let mut patches = patches
-            .filter(|p| p.lba >= lba && (p.lba as u64) < end)
-            .peekable();
-        if patches.peek().is_some() {
-            // A patch lands on decrypted bytes, so a deferred decrypt of this read runs first.
-            crate::sector::deferred::settle(&mut buf[..got])?;
-        }
-        for patch in patches {
+        for patch in patches.filter(|p| p.lba >= lba && (p.lba as u64) < end) {
             let offset = (patch.lba - lba) as usize * SECTOR_BYTES + patch.offset;
             if offset < got {
                 buf[offset] = patch.value;

@@ -1,21 +1,24 @@
-//! `DemuxThread` — runs the read+decrypt+demux pipeline on a dedicated thread: a TS or a PS
-//! demuxer, whose `PesPacket` or `PsPacket` batches go to the caller over a bounded channel.
-//! Keeps the demuxer off the consumer thread so feed and codec parse pipeline instead of
-//! serialise.
+//! The demux end of the read thread: [`DemuxOut`] runs the TS or the PS demuxer over each batch
+//! where it was read and decrypted, and sends the packets to the caller over a bounded channel,
+//! so reading and codec parse pipeline instead of serialise.
 //!
-//! [`DemuxThread::spawn_zero_copy`] returns a handle plus a
-//! `Receiver<DemuxBatch>`. `Drop::drop` joins the worker, which exits only once
-//! that receiver is gone: drop the receiver FIRST (an owner declares it before
-//! the handle), or a worker blocked on a full channel deadlocks the join.
+//! [`spawn`] returns the thread's handle plus a `Receiver<DemuxBatch>`. Dropping the handle
+//! joins the thread, which exits only once that receiver is gone: drop the receiver FIRST (an
+//! owner declares it before the handle), or a thread blocked on a full channel deadlocks the join.
 
+use crate::error::Error;
+use crate::halt::{Halt, WAIT_SLICE};
+use crate::sector::SectorSource;
+use crate::sector::prefetched::{BatchOut, ByteView, PrefetchShell, send_or_stop, spawn_producer};
+use crate::sector::read_stage::ExtentWalk;
 use crossbeam_channel::{Receiver, Sender, bounded};
-use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
-/// Output channel depth: one batch waits while the consumer (codec parser) works on another
-/// and the demuxer on a third.
-const DEMUX_CHANNEL_DEPTH: usize = 1;
+/// Output channel depth: these wait while the consumer (codec parser) works on another batch and
+/// the read thread on the next.
+const DEMUX_CHANNEL_DEPTH: usize = 2;
 
-/// One demuxed batch flowing from the demux thread to the consumer.
+/// One demuxed batch flowing from the read thread to the consumer.
 pub enum DemuxBatch {
     /// Demuxed transport-stream packets; may be empty (sent so a consumer that is gone is
     /// noticed).
@@ -27,204 +30,160 @@ pub enum DemuxBatch {
     /// Explicit clean-completion sentinel. The worker sends this as its
     /// LAST message when the input is exhausted and no Stop is pending (a Stop
     /// is `Err(Halted)`, never EOF) so the consumer can distinguish a normal end-of-stream
-    /// from a bare channel disconnection. A worker that panics mid-stream
-    /// drops `tx` without sending this, so the consumer sees `RecvError`
-    /// and reports the panic rather than silently truncating output.
+    /// from a bare channel disconnection, which it reports as a panic rather than silently
+    /// truncating output.
     Eof,
 }
 
-/// Spawned demux thread. Drop joins.
-///
-/// This handle, not the thread, holds `producer_shell`: the join handle of the upstream
-/// producer (sector or byte prefetcher), type-erased so either kind fits. It is dropped after
-/// the demux thread is joined, and its own `Drop` joins the producer.
-pub struct DemuxThread {
-    handle: Option<JoinHandle<()>>,
-    #[allow(dead_code)]
-    producer_shell: Option<Box<dyn Send>>,
+/// Read and decrypt the title on one thread, as `walk` and `view` say, and demux it there.
+pub(crate) fn spawn<S: SectorSource + Send + 'static>(
+    reader: S,
+    walk: ExtentWalk,
+    view: Option<ByteView>,
+    ctx: &crate::ctx::Ctx,
+    ts: Option<super::ts::TsDemuxer>,
+    ps: Option<super::ps::PsDemuxer>,
+) -> crate::error::Result<(PrefetchShell, Receiver<DemuxBatch>)> {
+    let (out, rx) = DemuxOut::new(ctx, ts, ps);
+    Ok((spawn_producer(reader, walk, view, &ctx.halt, out)?, rx))
 }
 
-impl DemuxThread {
-    /// Spawn the demux thread. Consumes prefetch channels directly:
-    /// filled buffers arrive via `prefetch_rx`, get fed, then are
-    /// returned to `recycle_tx` for the producer to re-fill.
-    ///
-    /// `producer_shell` is an opaque handle that outlives the demux thread and joins the
-    /// upstream producer on drop: the shell from
-    /// [`crate::sector::PrefetchedSectorSource::into_channels`].
-    pub fn spawn_zero_copy<S: Send + 'static>(
-        prefetch_rx: Receiver<std::io::Result<Vec<u8>>>,
-        recycle_tx: Sender<Vec<u8>>,
-        producer_shell: S,
+/// Demuxes the producer's batches and sends the packets on.
+pub(crate) struct DemuxOut {
+    ts: Option<super::ts::TsDemuxer>,
+    ps: Option<super::ps::PsDemuxer>,
+    tx: Sender<DemuxBatch>,
+    // The one read buffer, filled again once it is demuxed.
+    buf: Vec<u8>,
+    // Bytes fed so far: the source offset of the next batch's first byte, so every PES cut
+    // from it carries its SourcePos.
+    fed: u64,
+    // Liveness heartbeat: a stuck upstream/downstream shows up as the beat going silent.
+    // The total is unknown, so its position is `fed`.
+    hb: crate::progress::Heartbeat,
+    prof: Option<Profile>,
+}
+
+impl DemuxOut {
+    pub(crate) fn new(
         ctx: &crate::ctx::Ctx,
         ts: Option<super::ts::TsDemuxer>,
         ps: Option<super::ps::PsDemuxer>,
-    ) -> crate::error::Result<(Self, Receiver<DemuxBatch>)> {
-        let (tx, rx) = bounded::<DemuxBatch>(DEMUX_CHANNEL_DEPTH);
-        let halt = ctx.halt.clone();
-        let prof = ctx.diag.profile;
-        let mut ts = ts;
-        let mut ps = ps;
-
-        // On `spawn` failure the dropped `move` closure drops `prefetch_rx`/
-        // `recycle_tx`, so the producer disconnects and exits before `producer_shell`
-        // (uncaptured, joins on Drop) is dropped on the Err path — non-blocking.
-        let spawn_result = std::thread::Builder::new()
-            .name("freemkv-demux".into())
-            .spawn(move || {
-                let mut prof_started = std::time::Instant::now();
-                let mut prof_read_ns: u128 = 0;
-                let mut prof_feed_ns: u128 = 0;
-                let mut prof_bytes: u64 = 0;
-                // Liveness heartbeat: a stuck upstream/downstream shows up as the beat
-                // going silent. Total is unknown, so `pos` is cumulative bytes fed.
-                let mut hb = crate::progress::Heartbeat::new("demux_feed");
-                let mut fed_bytes: u64 = 0;
-                loop {
-                    hb.tick(fed_bytes, 0);
-                    // A Stop is `Halted`, never a clean EOF (LP11): a truncated
-                    // title must not finalise as a complete container.
-                    if halt.is_cancelled() {
-                        let _ = tx.send(DemuxBatch::Err(crate::error::Error::Halted.into()));
-                        return;
-                    }
-                    let t0 = if prof {
-                        Some(std::time::Instant::now())
-                    } else {
-                        None
-                    };
-                    let buf = match prefetch_rx.recv() {
-                        Ok(Ok(b)) => b,
-                        Ok(Err(e)) => {
-                            let _ = tx.send(DemuxBatch::Err(e));
-                            return;
-                        }
-                        Err(_) => break, // producer done → EOF
-                    };
-                    let t1 = if prof {
-                        Some(std::time::Instant::now())
-                    } else {
-                        None
-                    };
-                    let n = buf.len();
-                    // Source byte offset of this buffer's first byte, threaded into the
-                    // demuxer so every PES it cuts carries its SourcePos.
-                    let buf_base = fed_bytes;
-                    fed_bytes += n as u64;
-                    if let Some(ref mut d) = ts {
-                        let pkts = d.feed_at(buf_base, &buf);
-                        let t2 = if prof {
-                            Some(std::time::Instant::now())
-                        } else {
-                            None
-                        };
-                        // Recycle before pushing the packets. A closed recycle channel
-                        // means the producer exited; drop the buffer and continue.
-                        let _ = recycle_tx.send(buf);
-                        // Always send, even empty batches: send() is how an early
-                        // consumer disconnect is detected, and skipping empty sends on
-                        // mostly-null extents could hide it for a long time.
-                        if tx.send(DemuxBatch::Ts(pkts)).is_err() {
-                            return;
-                        }
-                        if prof {
-                            prof_read_ns += t1.unwrap().duration_since(t0.unwrap()).as_nanos();
-                            prof_feed_ns += t2.unwrap().duration_since(t1.unwrap()).as_nanos();
-                            prof_bytes += n as u64;
-                            let now = std::time::Instant::now();
-                            if now.duration_since(prof_started) >= std::time::Duration::from_secs(5)
-                            {
-                                let el = now.duration_since(prof_started).as_millis().max(1);
-                                let mbps = prof_bytes as u128 * 1000 / 1_000_000 / el;
-                                tracing::debug!(
-                                    target: "mux",
-                                    "[demux] elapsed={}ms in={}MB/s read={}% feed={}%",
-                                    el,
-                                    mbps,
-                                    prof_read_ns / 10_000 / el,
-                                    prof_feed_ns / 10_000 / el,
-                                );
-                                prof_started = now;
-                                prof_read_ns = 0;
-                                prof_feed_ns = 0;
-                                prof_bytes = 0;
-                            }
-                        }
-                    } else if let Some(ref mut d) = ps {
-                        let pkts = d.feed_at(buf_base, &buf);
-                        let _ = recycle_tx.send(buf);
-                        // Always send (even empty) — same early-disconnect
-                        // detection rationale as the TS branch above.
-                        if tx.send(DemuxBatch::Ps(pkts)).is_err() {
-                            return;
-                        }
-                    } else {
-                        let _ = recycle_tx.send(buf);
-                        // No demuxer (zero-stream title): still send an empty batch to
-                        // detect an early consumer disconnect, or this worker reads
-                        // the whole disc even after the consumer has dropped.
-                        if tx.send(DemuxBatch::Ts(Vec::new())).is_err() {
-                            return;
-                        }
-                    }
-                }
-                // A Stop cut the input: its tail is not the title's end.
-                if halt.is_cancelled() {
-                    let _ = tx.send(DemuxBatch::Err(crate::error::Error::Halted.into()));
-                    return;
-                }
-                // Flush tail packets at EOF.
-                if let Some(ref mut d) = ts {
-                    let tail = d.flush();
-                    if !tail.is_empty() {
-                        let _ = tx.send(DemuxBatch::Ts(tail));
-                    }
-                } else if let Some(ref mut d) = ps {
-                    let tail = d.flush();
-                    if !tail.is_empty() {
-                        let _ = tx.send(DemuxBatch::Ps(tail));
-                    }
-                }
-                // Clean EOF sentinel. A panic during `feed`/`flush` skips this and
-                // drops `tx`, which the consumer reads as an error, not clean EOF. A
-                // halted prefetcher closes its channel too: that close is a Stop.
-                let last = if halt.is_cancelled() {
-                    DemuxBatch::Err(crate::error::Error::Halted.into())
-                } else {
-                    DemuxBatch::Eof
-                };
-                let _ = tx.send(last);
-            });
-
-        let handle = match spawn_result {
-            Ok(h) => h,
-            Err(e) => {
-                // `prefetch_rx`/`recycle_tx` were moved into the (now-dropped)
-                // failed spawn closure, so the producer already sees disconnection.
-                // Dropping producer_shell here joins that already-exiting producer.
-                drop(producer_shell);
-                return Err(crate::error::Error::IoError { source: e });
-            }
+    ) -> (Self, Receiver<DemuxBatch>) {
+        let (tx, rx) = bounded(DEMUX_CHANNEL_DEPTH);
+        let out = DemuxOut {
+            ts,
+            ps,
+            tx,
+            buf: Vec::new(),
+            fed: 0,
+            hb: crate::progress::Heartbeat::new("demux_feed"),
+            prof: ctx.diag.profile.then(Profile::new),
         };
-
-        Ok((
-            Self {
-                handle: Some(handle),
-                producer_shell: Some(Box::new(producer_shell)),
-            },
-            rx,
-        ))
+        (out, rx)
     }
 }
 
-impl Drop for DemuxThread {
-    fn drop(&mut self) {
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+impl BatchOut for DemuxOut {
+    fn buffer(&mut self, _halt: &Halt) -> Option<Vec<u8>> {
+        self.hb.tick(self.fed, 0);
+        if let Some(p) = &mut self.prof {
+            p.lap();
+        }
+        Some(std::mem::take(&mut self.buf))
+    }
+
+    fn batch(&mut self, halt: &Halt, buf: Vec<u8>) -> bool {
+        if let Some(p) = &mut self.prof {
+            let read = p.lap();
+            p.read += read;
+        }
+        let packets = match (&mut self.ts, &mut self.ps) {
+            (Some(d), _) => DemuxBatch::Ts(d.feed_at(self.fed, &buf)),
+            (None, Some(d)) => DemuxBatch::Ps(d.feed_at(self.fed, &buf)),
+            // A title with no stream.
+            (None, None) => DemuxBatch::Ts(Vec::new()),
+        };
+        self.fed += buf.len() as u64;
+        if let Some(p) = &mut self.prof {
+            p.fed(buf.len());
+        }
+        self.buf = buf;
+        // Always sent, even empty: the send is how an early consumer disconnect is detected, and
+        // skipping it on mostly-null extents could hide that for a long time.
+        send_or_stop(halt, &self.tx, packets)
+    }
+
+    fn end(mut self, halt: &Halt, end: std::io::Result<()>) {
+        let sent = match end {
+            // A Stop cut the input: its tail is not the title's end.
+            _ if halt.is_cancelled() => false,
+            Err(e) => send_or_stop(halt, &self.tx, DemuxBatch::Err(e)),
+            // A panic in `flush` drops `tx`, which the consumer reads as an error, not clean EOF.
+            Ok(()) => {
+                let ts = self.ts.as_mut().map(|d| d.flush()).unwrap_or_default();
+                let ps = self.ps.as_mut().map(|d| d.flush()).unwrap_or_default();
+                (ts.is_empty() || send_or_stop(halt, &self.tx, DemuxBatch::Ts(ts)))
+                    && (ps.is_empty() || send_or_stop(halt, &self.tx, DemuxBatch::Ps(ps)))
+                    && send_or_stop(halt, &self.tx, DemuxBatch::Eof)
+            }
+        };
+        // A Stop is `Halted`, never a clean EOF (LP11): a truncated title must not finalise as a
+        // complete container. One slice only: the consumer may have stopped reading.
+        if !sent && halt.is_cancelled() {
+            let halted = DemuxBatch::Err(Error::Halted.into());
+            let _ = Halt::new().send_timeout(&self.tx, halted, WAIT_SLICE);
+        }
+    }
+}
+
+// `ctx.diag.profile`: where the read thread's time goes, logged every 5 s.
+struct Profile {
+    since: Instant,
+    mark: Instant,
+    read: Duration,
+    feed: Duration,
+    bytes: u64,
+}
+
+impl Profile {
+    fn new() -> Self {
+        let now = Instant::now();
+        Profile {
+            since: now,
+            mark: now,
+            read: Duration::ZERO,
+            feed: Duration::ZERO,
+            bytes: 0,
+        }
+    }
+
+    // The time since the last mark.
+    fn lap(&mut self) -> Duration {
+        let last = std::mem::replace(&mut self.mark, Instant::now());
+        self.mark.duration_since(last)
+    }
+
+    fn fed(&mut self, bytes: usize) {
+        let feed = self.lap();
+        self.feed += feed;
+        self.bytes += bytes as u64;
+        let elapsed = self.mark.duration_since(self.since);
+        if elapsed >= Duration::from_secs(5) {
+            let el = elapsed.as_millis().max(1);
+            tracing::debug!(
+                target: "mux",
+                "[demux] elapsed={}ms in={}MB/s read={}% feed={}%",
+                el,
+                u128::from(self.bytes) * 1000 / 1_000_000 / el,
+                self.read.as_nanos() / 10_000 / el,
+                self.feed.as_nanos() / 10_000 / el,
+            );
+            *self = Self::new();
         }
     }
 }
 
 #[cfg(test)]
 #[path = "demux_thread_tests.rs"]
-mod tests;
+pub(crate) mod tests;

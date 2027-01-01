@@ -1,40 +1,38 @@
 //! `PipelinedPesStream` — the read-side of the freemkv mux highway.
 //!
-//! Given a `crate::mux::demux_thread::DemuxThread` and a set of codec
+//! Given the read thread's demuxed batches and a set of codec
 //! parsers, this struct implements [`crate::pes::PesSource`] by running codec
 //! parse on the caller's thread and emitting `PesFrame`s one at a time.
 //!
 //! ```text
-//! Thread A: read + decrypt   (PrefetchedSectorSource)
-//! Thread B: TS or PS demux   (DemuxThread)
-//! Thread C: codec parse      (this struct, on the caller's thread)
+//! Thread A: read + decrypt + TS or PS demux   (demux_thread)
+//! Thread B: codec parse                       (this struct, on the caller's thread)
 //! ```
 
 use super::codec::CodecParser;
-use super::demux_thread::{DemuxBatch, DemuxThread};
+use super::demux_thread::DemuxBatch;
 use super::ts::PesPacket;
 use crate::disc::DiscTitle;
 use crate::pes::{PesFrame, PesSource};
+use crate::sector::prefetched::PrefetchShell;
 use crossbeam_channel::Receiver;
 use std::io;
 
 // Most video bytes on another `stream_id`, with none on the routed one, before it is followed.
 const OTHER_VIDEO_RUN: usize = 1024 * 1024;
 
-/// [`PesSource`] over the demuxed transport or program stream batches of a `DemuxThread`,
+/// [`PesSource`] over the demuxed transport or program stream batches of the read thread,
 /// running codec parse on the caller's thread.
 pub struct PipelinedPesStream {
     title: DiscTitle,
     parsers: Vec<(u16, Box<dyn CodecParser>)>,
     pid_to_track: Vec<(u16, usize)>,
 
-    /// Declared BEFORE `demux_thread`: dropped first, so a worker blocked on a
-    /// full channel exits before `DemuxThread::drop` joins it.
+    /// Declared BEFORE `_read_thread`: dropped first, so a worker blocked on a
+    /// full channel exits before the handle's drop joins it.
     demux_rx: Receiver<DemuxBatch>,
-    /// Kept alive so dropping this stream joins the demux + producer
-    /// workers deterministically. Never poked directly after spawn.
-    #[allow(dead_code)]
-    demux_thread: DemuxThread,
+    /// Dropping this stream joins the read thread.
+    _read_thread: PrefetchShell,
 
     pending_frames: std::collections::VecDeque<PesFrame>,
     /// One PES's parsed frames, reused for every PES (`CodecParser::parse_into`).
@@ -133,6 +131,20 @@ fn au_to_pes(pid: u16, au: super::au_assembly::AssembledAu) -> PesPacket {
     }
 }
 
+// `ctx.diag.skip_parse`: one PES as one frame, past the codec parser.
+fn unparsed_frame(track: usize, pts: Option<i64>, data: Vec<u8>) -> PesFrame {
+    PesFrame {
+        discard_padding_ns: 0,
+        coding: None,
+        source: None,
+        track,
+        pts: pts.map(super::codec::pts_to_ns).unwrap_or(0),
+        keyframe: false,
+        data,
+        duration_ns: None,
+    }
+}
+
 // B1: whether `frame` passes its track's gate; `anchor` marks a resync point the parser
 // does not flag as a keyframe.
 fn gate_admits(
@@ -159,11 +171,11 @@ fn gate_admits(
 }
 
 impl PipelinedPesStream {
-    // Wire up the stream; takes ownership of DemuxThread so cleanup is bounded
+    // Wire up the stream; takes the read thread's handle so cleanup is bounded
     // on drop. pub(crate): external callers go through super::resolve::input /
     // build_iso_pipeline instead.
     pub(crate) fn new(
-        demux_thread: DemuxThread,
+        read_thread: PrefetchShell,
         demux_rx: Receiver<DemuxBatch>,
         title: DiscTitle,
         parsers: Vec<(u16, Box<dyn CodecParser>)>,
@@ -216,7 +228,7 @@ impl PipelinedPesStream {
             parsers,
             pid_to_track,
             demux_rx,
-            demux_thread,
+            _read_thread: read_thread,
             pending_frames: std::collections::VecDeque::new(),
             parsed: Vec::new(),
             eof: false,
@@ -336,48 +348,46 @@ impl PipelinedPesStream {
         }
     }
 
+    fn track_of(&self, pid: u16) -> Option<usize> {
+        let (_, track) = self.pid_to_track.iter().find(|(p, _)| *p == pid)?;
+        Some(*track)
+    }
+
     fn consume_ts(&mut self, packets: Vec<PesPacket>) {
-        let skip_parse = self.skip_parse;
         for pes in packets {
-            if let Some((_, track)) = self
-                .pid_to_track
-                .iter()
-                .find(|(pid, _)| *pid == pes.pid)
-                .copied()
-            {
-                if skip_parse {
-                    // Profiling escape hatch — bypass codec parser.
-                    self.pending_frames.push_back(PesFrame {
-                        discard_padding_ns: 0,
-                        coding: None,
-                        source: None,
-                        track,
-                        pts: pes.pts.map(super::codec::pts_to_ns).unwrap_or(0),
-                        keyframe: false,
-                        data: pes.data,
-                        duration_ns: None,
-                    });
-                } else if let Some((_, parser)) =
-                    self.parsers.iter_mut().find(|(pid, _)| *pid == pes.pid)
-                {
-                    let is_video = self.is_video.get(track).copied().unwrap_or(false);
-                    let pid = pes.pid;
-                    let is_mvc = self.is_mvc.get(track).copied().unwrap_or(false);
-                    let mut parsed = std::mem::take(&mut self.parsed);
-                    parser.parse_into(pes, &mut parsed);
-                    for frame in parsed.drain(..) {
-                        // B1: after a concealed/lost gap, drop forward to the next video
-                        // keyframe so no dangling-reference frame is emitted. Read PER-FRAME
-                        // (post-gap picture); audio/subtitle admit, no-gate track emits as-is.
-                        let gate = self.resync.get_mut(track);
-                        let anchor = is_mvc && super::resync::mvc_anchor(&frame.data);
-                        if gate_admits(gate, track, pid, is_video, anchor, &frame) {
-                            self.pending_frames
-                                .push_back(PesFrame::from_codec_frame(track, frame));
-                        }
-                    }
-                    self.parsed = parsed;
-                }
+            let Some(track) = self.track_of(pes.pid) else {
+                continue;
+            };
+            if self.skip_parse {
+                self.pending_frames
+                    .push_back(unparsed_frame(track, pes.pts, pes.data));
+            } else {
+                self.parse_pes(track, true, pes);
+            }
+        }
+    }
+
+    // Parse one PES and queue its frames, past the B1 gate when `gated`.
+    fn parse_pes(&mut self, track: usize, gated: bool, pes: PesPacket) {
+        let pid = pes.pid;
+        if let Some((_, parser)) = self.parsers.iter_mut().find(|(p, _)| *p == pid) {
+            parser.parse_into(pes, &mut self.parsed);
+            self.queue_parsed(track, pid, gated);
+        }
+    }
+
+    // Queue the frames in `parsed`. B1: after a concealed or lost gap, `gated` drops forward to
+    // the next video keyframe so no dangling-reference frame is emitted. Read PER FRAME (post-gap
+    // picture); audio and subtitles are admitted, and a track with no gate emits as it is.
+    fn queue_parsed(&mut self, track: usize, pid: u16, gated: bool) {
+        let is_video = self.is_video.get(track).copied().unwrap_or(false);
+        let is_mvc = self.is_mvc.get(track).copied().unwrap_or(false);
+        for frame in self.parsed.drain(..) {
+            let gate = self.resync.get_mut(track).filter(|_| gated);
+            let anchor = is_mvc && super::resync::mvc_anchor(&frame.data);
+            if gate_admits(gate, track, pid, is_video, anchor, &frame) {
+                self.pending_frames
+                    .push_back(PesFrame::from_codec_frame(track, frame));
             }
         }
     }
@@ -449,8 +459,7 @@ impl PipelinedPesStream {
                 }
                 continue;
             };
-            let Some((_, track)) = self.pid_to_track.iter().find(|(p, _)| *p == pid).copied()
-            else {
+            let Some(track) = self.track_of(pid) else {
                 if let Some(base) = super::ps::dvd_mpeg_audio_extension_base(pid) {
                     // Counted and reported once at EOF: no extension track was declared.
                     self.mpeg_extension_packets[(base & 0x07) as usize] += 1;
@@ -460,30 +469,22 @@ impl PipelinedPesStream {
                 continue;
             };
             if self.skip_parse {
-                // Profiling escape hatch — bypass codec parser.
-                self.pending_frames.push_back(PesFrame {
-                    discard_padding_ns: 0,
-                    coding: None,
-                    source: None,
-                    track,
-                    pts: ps
-                        .pts
-                        .map(|p| super::codec::pts_to_ns(p as i64))
-                        .unwrap_or(0),
-                    keyframe: false,
-                    data: ps.data,
-                    duration_ns: None,
-                });
+                let pts = ps.pts.map(|p| p as i64);
+                self.pending_frames
+                    .push_back(unparsed_frame(track, pts, ps.data));
                 continue;
             }
             // Carry the PS demuxer's byte-exact source stamp through to the codec parser
             // as the TS path does — provenance must survive the PsPacket → PesPacket seam
             // so the frame's `source` reaches the mux/index (FVI `src`), never rebuilt.
-            let (pts_i64, dts_i64, src) = (
-                ps.pts.map(|p| p as i64),
-                ps.dts.map(|d| d as i64),
-                ps.source,
-            );
+            let mut pes = PesPacket {
+                source: ps.source,
+                pid,
+                pts: ps.pts.map(|p| p as i64),
+                dts: ps.dts.map(|d| d as i64),
+                data: ps.data,
+                discontinuity: false,
+            };
             // A DVD clock join is closed in time, and a video that moved to another stream_id
             // starts anywhere: pictures after either do not predict from the ones before it.
             let is_video = (0xE0..=0xEF).contains(&ps.stream_id);
@@ -499,45 +500,31 @@ impl PipelinedPesStream {
                 .cut_skips
                 .get_mut(track)
                 .is_some_and(|s| std::mem::replace(s, skips) != skips);
-            // Reassemble PS fragments into AU-complete PES (MPEG-2/audio pass through) so the parser
-            // sees what a TS delivers; AU-start PTS/source survive, no assembler → passthrough.
             // A PS gap flag is a DVD join, a moved HD DVD video or the assembler's size cap.
-            let pkts: Vec<PesPacket> = match self.au_asm.get_mut(track) {
-                Some(asm) => asm
-                    .push_owned(ps.data, pts_i64, dts_i64, src, join || cut)
-                    .into_iter()
-                    .map(|au| au_to_pes(pid, au))
-                    .collect(),
-                None => vec![PesPacket {
-                    source: src,
-                    pid,
-                    pts: pts_i64,
-                    dts: dts_i64,
-                    data: ps.data,
-                    discontinuity: join || cut,
-                }],
-            };
-            let pkts = match self.field_merge.get_mut(track).and_then(Option::as_mut) {
-                Some(m) => pkts.into_iter().flat_map(|p| m.push(p)).collect(),
-                None => pkts,
-            };
+            pes.discontinuity = join || cut;
             // Only an HD DVD's video can resume in the middle of a GOP. A DVD join starts on an I
             // picture and keeps all its pictures.
-            let gated = self.own_video_id.is_some();
-            if let Some((_, parser)) = self.parsers.iter_mut().find(|(p, _)| *p == pid) {
-                for pes in pkts {
-                    parser.parse_into(pes, &mut self.parsed);
-                    for frame in self.parsed.drain(..) {
-                        let gate = if gated {
-                            self.resync.get_mut(track)
-                        } else {
-                            None
-                        };
-                        if gate_admits(gate, track, pid, is_video, false, &frame) {
-                            self.pending_frames
-                                .push_back(PesFrame::from_codec_frame(track, frame));
+            let gated = is_video && self.own_video_id.is_some();
+            // Reassemble PS fragments into AU-complete PES, so the parser sees what a TS delivers;
+            // AU-start PTS/source survive. A self-framing codec's fragment is moved on as it is.
+            let aus = match self.au_asm.get_mut(track) {
+                Some(asm) if !asm.is_passthrough() => {
+                    asm.push(&pes.data, pes.pts, pes.dts, pes.source, pes.discontinuity)
+                }
+                _ => {
+                    self.parse_pes(track, gated, pes);
+                    continue;
+                }
+            };
+            for au in aus {
+                let au = au_to_pes(pid, au);
+                match self.field_merge.get_mut(track).and_then(Option::as_mut) {
+                    Some(m) => {
+                        for pes in m.push(au) {
+                            self.parse_pes(track, gated, pes);
                         }
                     }
+                    None => self.parse_pes(track, gated, au),
                 }
             }
         }
@@ -585,41 +572,28 @@ impl PipelinedPesStream {
                     // Drain any AU a parser buffered past the last PES (DTS-HD tail, MPEG-2
                     // final GOP), routing through the SAME B1 gate — flush frames carry their
                     // own `discontinuity`, so a trailing dangling-ref frame must not bypass it.
-                    let pid_to_track = &self.pid_to_track;
-                    let pending = &mut self.pending_frames;
-                    let resync = &mut self.resync;
-                    let is_video = &self.is_video;
-                    let is_mvc = &self.is_mvc;
-                    let au_asm = &mut self.au_asm;
-                    let field_merge = &mut self.field_merge;
-                    for (pid, parser) in self.parsers.iter_mut() {
-                        let Some(&(_, track)) = pid_to_track.iter().find(|(p, _)| p == pid) else {
+                    for i in 0..self.parsers.len() {
+                        let pid = self.parsers[i].0;
+                        let Some(track) = self.track_of(pid) else {
                             continue;
                         };
                         // First the trailing AU(s) the PS assembler buffered past the
                         // final fragment (last AU has no following boundary); THEN drain
                         // the parser's own buffer (MPEG-2 final GOP, DTS-HD tail).
-                        let mut frames = Vec::new();
-                        let tail = au_asm.get_mut(track).map(|a| a.flush()).unwrap_or_default();
-                        let mut tail: Vec<PesPacket> =
-                            tail.into_iter().map(|au| au_to_pes(*pid, au)).collect();
-                        if let Some(m) = field_merge.get_mut(track).and_then(Option::as_mut) {
+                        let tail = self.au_asm.get_mut(track).map(|a| a.flush());
+                        let mut tail: Vec<PesPacket> = (tail.into_iter().flatten())
+                            .map(|au| au_to_pes(pid, au))
+                            .collect();
+                        if let Some(m) = self.field_merge.get_mut(track).and_then(Option::as_mut) {
                             tail = tail.into_iter().flat_map(|p| m.push(p)).collect();
                             tail.extend(m.flush());
                         }
+                        let parser = &mut self.parsers[i].1;
                         for pes in tail {
-                            parser.parse_into(pes, &mut frames);
+                            parser.parse_into(pes, &mut self.parsed);
                         }
-                        parser.flush_into(&mut frames);
-                        for frame in frames {
-                            let gate = if gated { resync.get_mut(track) } else { None };
-                            let video = is_video.get(track).copied().unwrap_or(false);
-                            let anchor = is_mvc.get(track).copied().unwrap_or(false)
-                                && super::resync::mvc_anchor(&frame.data);
-                            if gate_admits(gate, track, *pid, video, anchor, &frame) {
-                                pending.push_back(PesFrame::from_codec_frame(track, frame));
-                            }
-                        }
+                        parser.flush_into(&mut self.parsed);
+                        self.queue_parsed(track, pid, gated);
                     }
                     // A gate still armed at EOF dropped post-gap frames that never
                     // reached a keyframe (e.g. a concealed gap in the final GOP).
@@ -653,6 +627,10 @@ impl PesSource for PipelinedPesStream {
             Err(e) => self.failed = Some((e.kind(), e.to_string())),
         }
         read
+    }
+
+    fn has_buffered(&self) -> bool {
+        self.failed.is_none() && !self.pending_frames.is_empty()
     }
 
     fn info(&self) -> &DiscTitle {

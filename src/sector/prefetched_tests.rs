@@ -973,12 +973,13 @@ fn a_byte_view_is_clipped_to_the_real_length() {
             prefix: Vec::new(),
             len,
         };
-        let (mut pf, _loss) = PrefetchedSectorSource::file_bytes(
+        let mut pf = PrefetchedSectorSource::spawn(
             PatternSource { capacity: 16 },
             extents,
             policy,
+            1,
             &Ctx::default(),
-            view,
+            Some(view),
         )
         .expect("spawn");
         let (got, last) = drain_direct(&mut pf, 2, 16);
@@ -1343,12 +1344,12 @@ fn transport_failure_across_channel_still_classifies() {
     });
 }
 
-// ── Read/decrypt overlap ───────────────────────────────────────────────────────────
+// ── Keyed reads ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-const OVERLAP_KEY: [u8; 16] = [0x6B; 16];
+const UNIT_KEY: [u8; 16] = [0x6B; 16];
 
 // One clear BD-TS unit flagged encrypted, as `(plaintext with CPI cleared, ciphertext)`.
-fn overlap_unit() -> (Vec<u8>, Vec<u8>) {
+fn keyed_unit() -> (Vec<u8>, Vec<u8>) {
     let unit_len = crate::aacs::content::ALIGNED_UNIT_LEN;
     let mut plain: Vec<u8> = (0..unit_len).map(|i| (i % 249) as u8 | 1).collect();
     for p in plain.chunks_mut(crate::consts::BD_SOURCE_PACKET_BYTES) {
@@ -1356,10 +1357,7 @@ fn overlap_unit() -> (Vec<u8>, Vec<u8>) {
         p[4] = 0x47;
     }
     let mut cipher = plain.clone();
-    assert!(crate::aacs::content::encrypt_unit(
-        &mut cipher,
-        &OVERLAP_KEY
-    ));
+    assert!(crate::aacs::content::encrypt_unit(&mut cipher, &UNIT_KEY));
     (crate::aacs::content::cpi_cleared(plain), cipher)
 }
 
@@ -1423,13 +1421,13 @@ impl SectorSource for UnitImage {
 
 // The key set's reader over `img`: each `(start, end)` file in `files` is keyed content,
 // and `[start, content_end)` of the first is content too (an unkeyed tail fails loud).
-fn overlap_reader(
+fn keyed_reader(
     img: UnitImage,
     files: &[(u32, u32)],
     content_end: Option<u32>,
 ) -> crate::whole_disc::UnitAligned<crate::sector::DecryptingSectorSource<UnitImage>> {
     let keys = crate::decrypt::DecryptKeys::Aacs {
-        unit_keys: vec![(0, OVERLAP_KEY)],
+        unit_keys: vec![(0, UNIT_KEY)],
         format: crate::disc::ContentFormat::BdTs,
     };
     let map = crate::decrypt::AacsKeyMap::key_zero_over(files);
@@ -1444,16 +1442,12 @@ fn overlap_reader(
     crate::whole_disc::UnitAligned::new(dec, spans)
 }
 
-fn stage_runs() -> usize {
-    crate::sector::deferred::STAGE_RUNS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-// The decrypt stage's output is byte for byte the serial reader's, across two files on
+// The producer's output is byte for byte the serial reader's, across two files on
 // different unit grids and batch sizes that split them every way.
 #[test]
-fn overlapped_decrypt_is_byte_identical_to_the_serial_read() {
+fn prefetched_decrypt_is_byte_identical_to_the_serial_read() {
     let _serial = serial();
-    let (plain, cipher) = overlap_unit();
+    let (plain, cipher) = keyed_unit();
     let files = [(0u32, 60u32), (61, 151)];
     let extents: Vec<Extent> = files
         .iter()
@@ -1468,8 +1462,7 @@ fn overlapped_decrypt_is_byte_identical_to_the_serial_read() {
             want.extend_from_slice(UnitImage::sector(&plain, &[0, 61], lba));
         }
     }
-    let mut serial_reader =
-        overlap_reader(UnitImage::new(cipher.clone(), vec![0, 61]), &files, None);
+    let mut serial_reader = keyed_reader(UnitImage::new(cipher.clone(), vec![0, 61]), &files, None);
     let mut serial_out = Vec::new();
     for &(s, e) in &files {
         let mut buf = vec![0u8; (e - s) as usize * 2048];
@@ -1480,29 +1473,23 @@ fn overlapped_decrypt_is_byte_identical_to_the_serial_read() {
     }
     assert!(serial_out == want, "the serial reader decrypts");
     for batch in [3u16, 15, 31, 64, 90] {
-        let before = stage_runs();
-        let reader = overlap_reader(UnitImage::new(cipher.clone(), vec![0, 61]), &files, None);
+        let reader = keyed_reader(UnitImage::new(cipher.clone(), vec![0, 61]), &files, None);
         let mut pf =
             PrefetchedSectorSource::new(reader, extents.clone(), batch, &Ctx::default()).unwrap();
         let (got, last) = drain_direct(&mut pf, batch.max(3), 1000);
         assert!(matches!(last, Ok(0)), "batch {batch}: {last:?}");
-        assert!(got == want, "batch {batch}: overlapped output differs");
-        assert!(
-            stage_runs() > before,
-            "batch {batch}: the decrypt stage ran"
-        );
+        assert!(got == want, "batch {batch}: output differs");
     }
 }
 
-// A widened read decrypts at once and leaves the stage no job; it still goes through the
-// stage, so it cannot overtake the batch being decrypted before it.
+// A widened read, off the unit grid, keeps its place among the batches on it.
 #[test]
-fn a_batch_without_deferred_decrypts_keeps_its_place_behind_the_stage() {
+fn a_widened_batch_keeps_its_place() {
     let _serial = serial();
     with_watchdog(Duration::from_secs(30), || {
-        let (plain, cipher) = overlap_unit();
-        let reader = overlap_reader(UnitImage::new(cipher, vec![0]), &[(0, 6000)], None);
-        // 90 sectors on the unit grid (deferred), then 3 off it (widened, no job).
+        let (plain, cipher) = keyed_unit();
+        let reader = keyed_reader(UnitImage::new(cipher, vec![0]), &[(0, 6000)], None);
+        // 90 sectors on the unit grid, then 3 off it (widened).
         let extents: Vec<Extent> = (0..10)
             .flat_map(|k| {
                 let at = |start_lba, sector_count| Extent {
@@ -1517,23 +1504,21 @@ fn a_batch_without_deferred_decrypts_keeps_its_place_behind_the_stage() {
             .flat_map(|e| e.start_lba..e.start_lba + e.sector_count)
             .flat_map(|l| UnitImage::sector(&plain, &[0], l).to_vec())
             .collect();
-        let before = stage_runs();
         let mut pf = PrefetchedSectorSource::new(reader, extents, 90, &Ctx::default()).unwrap();
         let (got, last) = drain_direct(&mut pf, 90, 1000);
         assert!(matches!(last, Ok(0)), "{last:?}");
-        assert_eq!(stage_runs() - before, 10, "only the on-grid reads defer");
-        assert!(got == want, "a batch without jobs left its place");
+        assert!(got == want, "a widened batch left its place");
     });
 }
 
-// A unit decrypt that fails in the stage arrives after every earlier batch, in order, and
+// A unit decrypt that fails arrives after every earlier batch, in order, and
 // ends the stream: no later batch, then the latched dead source.
 #[test]
-fn a_stage_decrypt_failure_arrives_in_order_and_ends_the_stream() {
+fn a_decrypt_failure_arrives_in_order_and_ends_the_stream() {
     let _serial = serial();
     with_watchdog(Duration::from_secs(10), || {
-        let (plain, cipher) = overlap_unit();
-        let reader = overlap_reader(UnitImage::new(cipher, vec![0]), &[(0, 30)], Some(60));
+        let (plain, cipher) = keyed_unit();
+        let reader = keyed_reader(UnitImage::new(cipher, vec![0]), &[(0, 30)], Some(60));
         let extents = vec![Extent {
             start_lba: 0,
             sector_count: 60,
@@ -1557,15 +1542,15 @@ fn a_stage_decrypt_failure_arrives_in_order_and_ends_the_stream() {
     });
 }
 
-// A read error behind deferred batches is reported after them, never before.
+// A read error behind decrypted batches is reported after them, never before.
 #[test]
-fn a_read_error_follows_the_batches_still_decrypting() {
+fn a_read_error_follows_the_batches_before_it() {
     let _serial = serial();
     with_watchdog(Duration::from_secs(10), || {
-        let (plain, cipher) = overlap_unit();
+        let (plain, cipher) = keyed_unit();
         let mut img = UnitImage::new(cipher, vec![0]);
         img.fail_at = Some(33);
-        let reader = overlap_reader(img, &[(0, 60)], None);
+        let reader = keyed_reader(img, &[(0, 60)], None);
         let extents = vec![Extent {
             start_lba: 0,
             sector_count: 60,
@@ -1584,15 +1569,15 @@ fn a_read_error_follows_the_batches_still_decrypting() {
     });
 }
 
-// A reader panic behind a deferred batch: the batch is delivered, then the panic error.
+// A reader panic behind a decrypted batch: the batch is delivered, then the panic error.
 #[test]
-fn a_reader_panic_with_the_stage_running_is_an_error_after_earlier_batches() {
+fn a_reader_panic_is_an_error_after_earlier_batches() {
     let _serial = serial();
     with_watchdog(Duration::from_secs(10), || {
-        let (_, cipher) = overlap_unit();
+        let (_, cipher) = keyed_unit();
         let mut img = UnitImage::new(cipher, vec![0]);
         img.panic_at = Some(31);
-        let reader = overlap_reader(img, &[(0, 60)], None);
+        let reader = keyed_reader(img, &[(0, 60)], None);
         let extents = vec![Extent {
             start_lba: 0,
             sector_count: 60,
@@ -1607,31 +1592,31 @@ fn a_reader_panic_with_the_stage_running_is_an_error_after_earlier_batches() {
     });
 }
 
-// A cancel while the stage and the producer are both blocked ends them within a slice.
+// A cancel while the producer is blocked on a keyed source ends it within a slice.
 #[test]
-fn cancel_during_overlap_ends_producer_and_stage() {
+fn cancel_during_a_keyed_read_ends_the_producer() {
     let _serial = serial();
     let before = crate::halt::live_drive_holders();
-    let (_, cipher) = overlap_unit();
-    let reader = overlap_reader(UnitImage::new(cipher, vec![0]), &[(0, 3_000_000)], None);
+    let (_, cipher) = keyed_unit();
+    let reader = keyed_reader(UnitImage::new(cipher, vec![0]), &[(0, 3_000_000)], None);
     let halt = Halt::new();
     let pf = PrefetchedSectorSource::new(reader, big_extent(), 30, &Ctx::new(halt.clone()))
         .expect("spawn");
-    // Undrained: the channel fills, the stage blocks sending, the producer handing over.
+    // Undrained: the channel fills and the producer waits for a buffer.
     std::thread::sleep(Duration::from_millis(100));
     halt.cancel();
     let ended = holders_settle_to(before, Duration::from_secs(1));
     within(10, move || drop(pf));
-    assert!(ended, "a cancel must end the producer and its stage");
+    assert!(ended, "a cancel must end the producer");
 }
 
-// A consumer that walks away mid-stream releases the producer and its stage.
+// A consumer that walks away mid-stream releases the producer.
 #[test]
-fn consumer_drop_during_overlap_joins_cleanly() {
+fn consumer_drop_during_a_keyed_read_joins_cleanly() {
     let _serial = serial();
     within(10, || {
-        let (_, cipher) = overlap_unit();
-        let reader = overlap_reader(UnitImage::new(cipher, vec![0]), &[(0, 3_000_000)], None);
+        let (_, cipher) = keyed_unit();
+        let reader = keyed_reader(UnitImage::new(cipher, vec![0]), &[(0, 3_000_000)], None);
         let pf =
             PrefetchedSectorSource::new(reader, big_extent(), 30, &Ctx::default()).expect("spawn");
         let (rx, recycle, shell) = pf.into_channels();
@@ -1644,24 +1629,23 @@ fn consumer_drop_during_overlap_joins_cleanly() {
     });
 }
 
-// A live drive's recovering reads judge each decrypt in the read: no stage, ever.
+// A live drive's recovering reads deliver the same plaintext.
 #[test]
-fn live_reads_never_defer_their_decrypt() {
+fn live_reads_deliver_plaintext() {
     let _serial = serial();
     with_watchdog(Duration::from_secs(10), || {
-        let (plain, cipher) = overlap_unit();
-        let reader = overlap_reader(UnitImage::new(cipher, vec![0]), &[(0, 60)], None);
+        let (plain, cipher) = keyed_unit();
+        let reader = keyed_reader(UnitImage::new(cipher, vec![0]), &[(0, 60)], None);
         let extents = vec![Extent {
             start_lba: 0,
             sector_count: 60,
         }];
-        let before = stage_runs();
         let policy = crate::sector::read_stage::ReadPolicy::Live {
             batch: 15,
             skip_errors: false,
         };
-        let (mut pf, _) =
-            PrefetchedSectorSource::with_policy(reader, extents, policy, 3, &Ctx::default())
+        let mut pf =
+            PrefetchedSectorSource::spawn(reader, extents, policy, 3, &Ctx::default(), None)
                 .unwrap();
         let (got, last) = drain_direct(&mut pf, 15, 10);
         assert!(matches!(last, Ok(0)), "{last:?}");
@@ -1669,7 +1653,6 @@ fn live_reads_never_defer_their_decrypt() {
             .flat_map(|l| UnitImage::sector(&plain, &[0], l).to_vec())
             .collect();
         assert!(got == want);
-        assert_eq!(stage_runs(), before, "no deferred decrypt");
     });
 }
 
@@ -1685,8 +1668,8 @@ fn a_byte_view_serves_its_prefix_first() {
         len: 3 * 2048 + 100,
     };
     let source = PatternSource { capacity: 16 };
-    let (mut pf, _loss) =
-        PrefetchedSectorSource::file_bytes(source, extents, policy, &Ctx::default(), view)
+    let mut pf =
+        PrefetchedSectorSource::spawn(source, extents, policy, 1, &Ctx::default(), Some(view))
             .expect("spawn");
     let (got, last) = drain_direct(&mut pf, 2, 16);
     assert!(matches!(last, Ok(0)), "{last:?}");

@@ -1849,6 +1849,7 @@ fn write_sink_carries_undelivered_streams_out_of_the_consumer_thread() {
         bytes: Arc::new(AtomicU64::new(0)),
         late_configs: LateConfigs::default(),
         complete: Arc::new(AtomicBool::new(true)),
+        abandoned: Arc::default(),
         flush: FlushProgress::default(),
     };
     let SinkClose { bytes, undelivered } = sink.close().expect("close succeeds");
@@ -1870,6 +1871,7 @@ fn a_committed_close_is_announced_and_a_stopped_one_is_not() {
         bytes: Arc::new(AtomicU64::new(0)),
         late_configs: LateConfigs::default(),
         complete: Arc::new(AtomicBool::new(true)),
+        abandoned: Arc::default(),
         flush: flush.clone(),
     };
     let (committed, stopped) = (FlushProgress::default(), FlushProgress::default());
@@ -3547,6 +3549,64 @@ fn a_panic_in_the_source_ends_the_output_incomplete() {
     assert_eq!(*log.lock().unwrap(), ["finish_incomplete"]);
 }
 
+// A source that holds its frames in bursts of eleven, as a demuxed batch leaves them.
+struct Bursts(FakeStream);
+
+impl crate::pes::PesSource for Bursts {
+    fn read(&mut self) -> std::io::Result<Option<PesFrame>> {
+        self.0.read()
+    }
+
+    fn has_buffered(&self) -> bool {
+        !self.0.frames.is_empty() && !self.0.reads.is_multiple_of(11)
+    }
+
+    fn info(&self) -> &DiscTitle {
+        &self.0.info
+    }
+
+    fn codec_private(&self, track: usize) -> Option<Vec<u8>> {
+        self.0.codec_private(track)
+    }
+
+    fn headers_ready(&self) -> bool {
+        self.0.headers_ready()
+    }
+}
+
+// The timestamps written, in order.
+struct PtsLog(DiscTitle, Arc<std::sync::Mutex<Vec<i64>>>);
+
+impl crate::pes::PesSink for PtsLog {
+    fn write(&mut self, frame: &PesFrame) -> std::io::Result<()> {
+        self.1.lock().unwrap().push(frame.pts);
+        Ok(())
+    }
+
+    fn finish(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn info(&self) -> &DiscTitle {
+        &self.0
+    }
+}
+
+// Frames sent in groups all arrive, in order, whatever the burst they came in.
+#[test]
+fn grouped_frames_all_arrive_in_order() {
+    for frames in [1, 8, 11, 100] {
+        let stream = FakeStream::new(1).with_frames(frames);
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = PtsLog(stream.info.clone(), log.clone());
+        TEST_SINK.with(|s| *s.borrow_mut() = Some(Box::new(sink)));
+        let out = mux_to(Bursts(stream), "null://");
+        TEST_SINK.with(|s| s.borrow_mut().take());
+        assert!(out.completed);
+        assert_eq!(*log.lock().unwrap(), (0..frames as i64).collect::<Vec<_>>());
+    }
+}
+
 // A frame holds its buffer's capacity, whatever the payload fills of it.
 #[test]
 fn a_buffered_frame_costs_the_memory_it_holds() {
@@ -3778,6 +3838,7 @@ fn a_stop_that_refuses_the_last_writes_is_reported() {
         bytes: Arc::default(),
         late_configs: Arc::default(),
         complete: Arc::default(),
+        abandoned: Arc::default(),
         flush,
     };
     let (closed, events) = crate::testlog::capture(|| sink.close_stopped());

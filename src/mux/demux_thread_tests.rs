@@ -1,7 +1,28 @@
 use super::*;
-use crate::halt::Halt;
-use crossbeam_channel::bounded;
-use std::time::Duration;
+use crate::sector::prefetched::spawn_thread;
+
+/// The read thread over a channel of ready batches instead of a reader. A used buffer goes to
+/// `recycle_tx` when the next one is asked for.
+pub(crate) fn spawn_over(
+    batches: Receiver<std::io::Result<Vec<u8>>>,
+    recycle_tx: Sender<Vec<u8>>,
+    ctx: &crate::ctx::Ctx,
+    ts: Option<super::super::ts::TsDemuxer>,
+    ps: Option<super::super::ps::PsDemuxer>,
+) -> crate::error::Result<(PrefetchShell, Receiver<DemuxBatch>)> {
+    let (out, rx) = DemuxOut::new(ctx, ts, ps);
+    let next = move |buf: &mut Vec<u8>| -> std::io::Result<bool> {
+        if !buf.is_empty() {
+            let _ = recycle_tx.send(std::mem::take(buf));
+        }
+        let Ok(batch) = batches.recv() else {
+            return Ok(false);
+        };
+        *buf = batch?;
+        Ok(true)
+    };
+    Ok((spawn_thread(false, &ctx.halt, out, next)?, rx))
+}
 
 // Build one 192-byte BD-TS packet on `pid` carrying a complete PES
 // (00 00 01 E0 start, hdr_len 0, `payload` as ES), stuffing-padded so
@@ -68,15 +89,7 @@ fn clean_eof_sentinel_sent_after_input_exhausted() {
     let (rc_tx, _rc_rx) = bounded::<Vec<u8>>(4);
     let pid = 0x1011;
     let ts = super::super::ts::TsDemuxer::new(&[pid]);
-    let (_dt, rx) = DemuxThread::spawn_zero_copy(
-        pf_rx,
-        rc_tx,
-        (),
-        &crate::ctx::Ctx::default(),
-        Some(ts),
-        None,
-    )
-    .unwrap();
+    let (_dt, rx) = spawn_over(pf_rx, rc_tx, &crate::ctx::Ctx::default(), Some(ts), None).unwrap();
 
     pf_tx.send(Ok(bdts_pes_packet(pid, &[0xDE, 0xAD]))).unwrap();
     drop(pf_tx); // producer done → EOF
@@ -105,15 +118,7 @@ fn flush_tail_emitted_before_eof() {
     let (rc_tx, _rc_rx) = bounded::<Vec<u8>>(4);
     let pid = 0x1011;
     let ts = super::super::ts::TsDemuxer::new(&[pid]);
-    let (_dt, rx) = DemuxThread::spawn_zero_copy(
-        pf_rx,
-        rc_tx,
-        (),
-        &crate::ctx::Ctx::default(),
-        Some(ts),
-        None,
-    )
-    .unwrap();
+    let (_dt, rx) = spawn_over(pf_rx, rc_tx, &crate::ctx::Ctx::default(), Some(ts), None).unwrap();
 
     pf_tx
         .send(Ok(bdts_pes_packet(pid, &[0x11, 0x22, 0x33])))
@@ -147,10 +152,9 @@ fn halt_cancellation_sends_halted_not_eof() {
             halt.cancel();
         }
         let ts = super::super::ts::TsDemuxer::new(&[0x1011]);
-        let (dt, rx) = DemuxThread::spawn_zero_copy(
+        let (dt, rx) = spawn_over(
             pf_rx,
             rc_tx,
-            (),
             &crate::ctx::Ctx::new(halt.clone()),
             Some(ts),
             None,
@@ -200,15 +204,7 @@ fn ts_pes_source_offsets_advance_across_buffers() {
     let (rc_tx, _rc_rx) = bounded::<Vec<u8>>(4);
     let pid = 0x1011;
     let ts = super::super::ts::TsDemuxer::new(&[pid]);
-    let (_dt, rx) = DemuxThread::spawn_zero_copy(
-        pf_rx,
-        rc_tx,
-        (),
-        &crate::ctx::Ctx::default(),
-        Some(ts),
-        None,
-    )
-    .unwrap();
+    let (_dt, rx) = spawn_over(pf_rx, rc_tx, &crate::ctx::Ctx::default(), Some(ts), None).unwrap();
     pf_tx.send(Ok(bdts_pes_packet(pid, &[0x01]))).unwrap();
     let mut second = bdts_pes_packet(pid, &[0x02]);
     second[7] |= 1; // next CC: a same-CC packet is a duplicate
@@ -235,15 +231,7 @@ fn upstream_error_is_propagated_as_err_terminal() {
     let (pf_tx, pf_rx) = bounded::<std::io::Result<Vec<u8>>>(4);
     let (rc_tx, _rc_rx) = bounded::<Vec<u8>>(4);
     let ts = super::super::ts::TsDemuxer::new(&[0x1011]);
-    let (_dt, rx) = DemuxThread::spawn_zero_copy(
-        pf_rx,
-        rc_tx,
-        (),
-        &crate::ctx::Ctx::default(),
-        Some(ts),
-        None,
-    )
-    .unwrap();
+    let (_dt, rx) = spawn_over(pf_rx, rc_tx, &crate::ctx::Ctx::default(), Some(ts), None).unwrap();
 
     pf_tx.send(Err(std::io::Error::other("boom"))).unwrap();
     drop(pf_tx);
@@ -269,15 +257,7 @@ fn buffers_are_recycled_to_producer() {
     let (rc_tx, rc_rx) = bounded::<Vec<u8>>(4);
     let pid = 0x1011;
     let ts = super::super::ts::TsDemuxer::new(&[pid]);
-    let (_dt, _rx) = DemuxThread::spawn_zero_copy(
-        pf_rx,
-        rc_tx,
-        (),
-        &crate::ctx::Ctx::default(),
-        Some(ts),
-        None,
-    )
-    .unwrap();
+    let (_dt, _rx) = spawn_over(pf_rx, rc_tx, &crate::ctx::Ctx::default(), Some(ts), None).unwrap();
 
     pf_tx.send(Ok(bdts_pes_packet(pid, &[0xAA]))).unwrap();
     let recycled = rc_rx.recv_timeout(Duration::from_secs(5));
@@ -294,15 +274,7 @@ fn ps_path_demuxes_and_eofs() {
     let (pf_tx, pf_rx) = bounded::<std::io::Result<Vec<u8>>>(4);
     let (rc_tx, _rc_rx) = bounded::<Vec<u8>>(4);
     let ps = super::super::ps::PsDemuxer::new();
-    let (_dt, rx) = DemuxThread::spawn_zero_copy(
-        pf_rx,
-        rc_tx,
-        (),
-        &crate::ctx::Ctx::default(),
-        None,
-        Some(ps),
-    )
-    .unwrap();
+    let (_dt, rx) = spawn_over(pf_rx, rc_tx, &crate::ctx::Ctx::default(), None, Some(ps)).unwrap();
 
     // PES (video 0xE0, bounded length 5) + program-end delimiter.
     let mut buf = vec![
@@ -332,15 +304,7 @@ fn ps_tail_without_a_program_end_is_flushed_with_its_source() {
     let (pf_tx, pf_rx) = bounded::<std::io::Result<Vec<u8>>>(4);
     let (rc_tx, _rc_rx) = bounded::<Vec<u8>>(4);
     let ps = super::super::ps::PsDemuxer::new();
-    let (_dt, rx) = DemuxThread::spawn_zero_copy(
-        pf_rx,
-        rc_tx,
-        (),
-        &crate::ctx::Ctx::default(),
-        None,
-        Some(ps),
-    )
-    .unwrap();
+    let (_dt, rx) = spawn_over(pf_rx, rc_tx, &crate::ctx::Ctx::default(), None, Some(ps)).unwrap();
 
     // A bounded PES (11 bytes), then, in the next buffer, an unbounded one.
     let first = vec![
@@ -379,9 +343,7 @@ fn no_demuxer_configured_still_recycles_and_eofs() {
     // and terminate with Eof — also forward an empty batch per buffer for disconnect detection.
     let (pf_tx, pf_rx) = bounded::<std::io::Result<Vec<u8>>>(4);
     let (rc_tx, rc_rx) = bounded::<Vec<u8>>(4);
-    let (_dt, rx) =
-        DemuxThread::spawn_zero_copy(pf_rx, rc_tx, (), &crate::ctx::Ctx::default(), None, None)
-            .unwrap();
+    let (_dt, rx) = spawn_over(pf_rx, rc_tx, &crate::ctx::Ctx::default(), None, None).unwrap();
 
     pf_tx.send(Ok(vec![0u8; 192])).unwrap();
     assert!(
@@ -412,15 +374,7 @@ fn empty_batches_are_forwarded_for_disconnect_detection() {
     let (rc_tx, _rc_rx) = bounded::<Vec<u8>>(4);
     let pid = 0x1011;
     let ts = super::super::ts::TsDemuxer::new(&[pid]);
-    let (_dt, rx) = DemuxThread::spawn_zero_copy(
-        pf_rx,
-        rc_tx,
-        (),
-        &crate::ctx::Ctx::default(),
-        Some(ts),
-        None,
-    )
-    .unwrap();
+    let (_dt, rx) = spawn_over(pf_rx, rc_tx, &crate::ctx::Ctx::default(), Some(ts), None).unwrap();
 
     // A non-PUSI packet on a tracked PID with header_remaining 0 and no
     // active PES: process_packet pushes nothing (asm inactive), so feed
@@ -458,15 +412,7 @@ fn worker_exits_promptly_on_consumer_drop_during_empty_batches() {
     let (pf_tx, pf_rx) = bounded::<std::io::Result<Vec<u8>>>(4);
     let (rc_tx, _rc_rx) = bounded::<Vec<u8>>(4);
     let ts = super::super::ts::TsDemuxer::new(&[tracked_pid]);
-    let (dt, rx) = DemuxThread::spawn_zero_copy(
-        pf_rx,
-        rc_tx,
-        (),
-        &crate::ctx::Ctx::default(),
-        Some(ts),
-        None,
-    )
-    .unwrap();
+    let (dt, rx) = spawn_over(pf_rx, rc_tx, &crate::ctx::Ctx::default(), Some(ts), None).unwrap();
     // An endless producer: it stops only once the worker is gone.
     std::thread::spawn(move || while pf_tx.send(Ok(empty_pkt.clone())).is_ok() {});
     drop(rx);
@@ -486,10 +432,9 @@ fn worker_exits_promptly_on_consumer_drop_during_empty_batches() {
 fn ps_worker_exits_promptly_on_consumer_drop_during_empty_batches() {
     let (pf_tx, pf_rx) = bounded::<std::io::Result<Vec<u8>>>(4);
     let (rc_tx, _rc_rx) = bounded::<Vec<u8>>(4);
-    let (dt, rx) = DemuxThread::spawn_zero_copy(
+    let (dt, rx) = spawn_over(
         pf_rx,
         rc_tx,
-        (),
         &crate::ctx::Ctx::default(),
         None,
         Some(super::super::ps::PsDemuxer::new()),
@@ -517,15 +462,7 @@ fn dropping_a_stream_with_a_blocked_worker_does_not_hang() {
     let (rc_tx, _rc_rx) = bounded::<Vec<u8>>(16);
     let pid = 0x1011;
     let ts = super::super::ts::TsDemuxer::new(&[pid]);
-    let (dt, rx) = DemuxThread::spawn_zero_copy(
-        pf_rx,
-        rc_tx,
-        (),
-        &crate::ctx::Ctx::default(),
-        Some(ts),
-        None,
-    )
-    .unwrap();
+    let (dt, rx) = spawn_over(pf_rx, rc_tx, &crate::ctx::Ctx::default(), Some(ts), None).unwrap();
     for i in 0..8u8 {
         let mut chunk = bdts_pes_packet(pid, &[i]);
         chunk.extend(bdts_pes_packet(pid, &[i, i]));
@@ -565,10 +502,9 @@ fn a_cancel_ends_a_worker_blocked_on_a_full_channel() {
     let pid = 0x1011;
     let ts = super::super::ts::TsDemuxer::new(&[pid]);
     let halt = Halt::new();
-    let (dt, rx) = DemuxThread::spawn_zero_copy(
+    let (dt, rx) = spawn_over(
         pf_rx,
         rc_tx,
-        (),
         &crate::ctx::Ctx::new(halt.clone()),
         Some(ts),
         None,
