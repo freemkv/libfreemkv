@@ -32,7 +32,7 @@ const MIN_FILE_BYTES_PER_SAMPLE: u64 = 16;
 
 // Ceiling on a single allocation sized from an untrusted MP4 field, since a sparse file can
 // inflate `file_len` cheaply.
-const MAX_ALLOC_BYTES: u64 = 256 << 20; // 256 MiB
+pub(super) const MAX_ALLOC_BYTES: u64 = 256 << 20; // 256 MiB
 
 /// One sample's location + timing in the emission plan.
 struct SampleRef {

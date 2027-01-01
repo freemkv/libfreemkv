@@ -41,9 +41,9 @@ const RESERVE_BUFFER: u64 = 4 << 20; // 4 MiB
 const RESERVE_FLOOR: u64 = 8 << 20; // 8 MiB
 /// Rounding granularity for the reserve.
 const RESERVE_GRAIN: u64 = 4 << 20; // 4 MiB
-/// Largest reserve: past it `finish()` writes `moov` at the end. Matches the reader's `moov`
-/// cap.
-const RESERVE_CAP: u64 = 256 << 20; // 256 MiB
+/// Largest reserve: past it `finish()` writes `moov` at the end. The reader takes no larger
+/// `moov`.
+const RESERVE_CAP: u64 = read::MAX_ALLOC_BYTES;
 
 /// Round up to `RESERVE_GRAIN`, saturating rather than wrapping. `div_ceil` then
 /// multiply overflows for inputs within one grain of `u64::MAX`, which would turn
@@ -199,24 +199,26 @@ pub fn fit_report(title: &DiscTitle) -> FitReport {
     FitReport { included, skipped }
 }
 
+// ISO 639-2 "und" in the packed `mdhd` form.
+const LANG_UND: [u8; 2] = [0x55, 0xC4];
+
 /// Pack an ISO 639-2 language ("eng"; a /B code as its /T form) into the 15-bit mdhd form
 /// (bit 15 = 0, three 5-bit values of `char - 0x60`). Falls back to "und".
 fn pack_language(lang: &str) -> [u8; 2] {
     let lang = crate::labels::iso639_b_to_t(lang).unwrap_or(lang);
     let b = lang.as_bytes();
     if b.len() != 3 || !b.iter().all(|c| c.is_ascii_lowercase()) {
-        return [0x55, 0xC4]; // 'und'
+        return LANG_UND;
     }
     let v = (((b[0] - 0x60) as u16) << 10) | (((b[1] - 0x60) as u16) << 5) | ((b[2] - 0x60) as u16);
     v.to_be_bytes()
 }
 
 /// Progressive MP4 sink. Owns a seekable writer so it can seek back to patch the
-/// `mdat` size once all samples are written. The CLI wraps the output file in a
-/// bounded-cache `WritebackFile` (like the MKV muxer) so a UHD-scale mux to slow
-/// / network staging doesn't hit the dirty-page burst pathology; the `mdat` patch
-/// is an ordinary backpatch seek, which `WritebackFile` handles the same way it
-/// handles MKV cluster backpatching.
+/// `mdat` size once all samples are written. For `mp4://` this library passes a buffered,
+/// bounded-cache `WritebackFile` (`pes_output.rs`), so a UHD-scale mux to slow / network
+/// staging doesn't hit the dirty-page burst pathology; the `mdat` patch is an ordinary
+/// backpatch seek, which `WritebackFile` handles as it does MKV cluster backpatching.
 pub struct Mp4Sink<W: Write + Seek> {
     writer: W,
     title: DiscTitle,
@@ -310,7 +312,7 @@ impl<W: Write + Seek> Mp4Sink<W> {
                         height: h,
                         aspect,
                         colr: video_colr(&title.streams[i]),
-                        language: [0x55, 0xC4],
+                        language: LANG_UND,
                         audio_entry: None,
                         audio_timescale: 0,
                         samples: Vec::new(),
