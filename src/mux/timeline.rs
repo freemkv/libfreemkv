@@ -47,6 +47,8 @@ pub(crate) struct SeamPlan {
     // be trusted to identify a clip. If not, provenance is disabled.
     spans_trusted: bool,
     clips: Vec<SeamClip>,
+    // The first clip of each feed span, in feed order.
+    by_byte: Vec<usize>,
     // Frames dropped (per track) for falling outside every clip's marks, or for predicting
     // from a picture that did. Counted so an unexpected volume is visible instead of silent.
     dropped: Vec<u64>,
@@ -91,6 +93,8 @@ struct TrimRefs {
     /// The last keyframe's PTS: a picture displayed before it is leading, and no trailing
     /// picture predicts from a leading one.
     key_ns: Option<i64>,
+    /// A leading reference picture was not kept: later leading pictures go too.
+    lead_broken: bool,
 }
 
 impl TrimRefs {
@@ -100,13 +104,18 @@ impl TrimRefs {
             self.resumed_at = self.broken.then_some(raw_ns);
             self.broken = false;
             self.key_ns = Some(raw_ns);
+            self.lead_broken = false;
         }
         let leading = !pic.keyframe && self.key_ns.is_some_and(|k| raw_ns < k);
-        let keep = placed && !self.broken && !(leading && self.resumed_at.is_some());
+        let keep =
+            placed && !self.broken && !(leading && (self.resumed_at.is_some() || self.lead_broken));
         // Unknown coding may be a reference; an MPEG-2 B-picture never is.
         let referenced = pic.coding.is_none_or(|c| c.may_be_referenced());
         if !keep && !leading && referenced {
             self.broken = true;
+        }
+        if !keep && leading && referenced {
+            self.lead_broken = true;
         }
         keep
     }
@@ -125,23 +134,49 @@ impl SeamPlan {
         let mut spans_trusted = true;
         let mut expect: u64 = 0;
         let mut prev_span: Option<(u64, u64)> = None;
-        for c in clips {
+        let mut by_byte: Vec<usize> = Vec::with_capacity(clips.len());
+        let mut repeats = 0usize;
+        for (i, c) in clips.iter().enumerate() {
             match c.feed_span {
                 Some(sp) if Some(sp) == prev_span => {}
                 Some((s, e)) if s == expect && e > s => {
                     expect = e;
                     prev_span = Some((s, e));
+                    by_byte.push(i);
                 }
-                _ => {
+                Some(sp) => {
+                    // Shown again after other clips: only the same showing of the same bytes.
+                    let first = by_byte
+                        .binary_search_by_key(&Some(sp.0), |&f| clips[f].feed_span.map(|x| x.0))
+                        .ok()
+                        .map(|k| &clips[by_byte[k]]);
+                    if !first.is_some_and(|f| {
+                        f.feed_span == Some(sp)
+                            && f.in_time == c.in_time
+                            && f.out_time == c.out_time
+                    }) {
+                        spans_trusted = false;
+                        break;
+                    }
+                    repeats += 1;
+                }
+                None => {
                     spans_trusted = false;
                     break;
                 }
             }
         }
         if !spans_trusted {
+            by_byte.clear();
             tracing::debug!(
                 target: "freemkv::mux",
                 "clip feed spans do not tile the title's feed; placing by marks instead"
+            );
+        } else if repeats > 0 {
+            tracing::warn!(
+                target: "freemkv::mux",
+                repeats,
+                "a clip shown again later in the playlist is read once; its later showings are gaps"
             );
         }
 
@@ -204,6 +239,7 @@ impl SeamPlan {
         Some(Self {
             spans_trusted,
             clips: out,
+            by_byte,
             cursors: Vec::new(),
             dropped: Vec::new(),
         })
@@ -235,20 +271,11 @@ impl SeamPlan {
     // scan would be ~900 comparisons per frame on a large disc).
     fn clip_at_byte(&self, b: u64) -> Option<usize> {
         let i = self
-            .clips
-            .partition_point(|c| c.feed_span.is_some_and(|(s, _)| s <= b));
-        let cand = i.checked_sub(1)?;
-        // Walk back over any earlier entries sharing this span (a repeated
-        // clip) so the answer is stable and is always the first of them.
-        let (s, e) = self.clips[cand].feed_span?;
-        if b < s || b >= e {
-            return None;
-        }
-        let mut first = cand;
-        while first > 0 && self.clips[first - 1].feed_span == Some((s, e)) {
-            first -= 1;
-        }
-        Some(first)
+            .by_byte
+            .partition_point(|&c| self.clips[c].feed_span.is_some_and(|(s, _)| s <= b));
+        let first = self.by_byte[i.checked_sub(1)?];
+        let (s, e) = self.clips[first].feed_span?;
+        (b >= s && b < e).then_some(first)
     }
 
     // Pick the member of a shared-span run whose marks contain `raw_ns` (several PlayItems can
@@ -373,6 +400,7 @@ impl SeamPlan {
         }
 
         // Bounded by the clip count, so a wild PTS cannot spin here.
+        let mut stepped = false;
         while clip + 1 < self.clips.len() {
             let cur = self.clips[clip];
             let next_in = self.clips[clip + 1].in_ns;
@@ -380,7 +408,8 @@ impl SeamPlan {
             // Must land ON/after next IN or a backward step walks the cursor to the
             // list's end. Reorder tracks (e.g. a DV enhancement layer) require landing
             // ON the mark so a reorder dip isn't misread as a crossing; sparse tracks accept any step.
-            let stepped_back = pos.last_raw_ns.is_some_and(|last| raw_ns < last)
+            let stepped_back = next_in < cur.out_ns
+                && pos.last_raw_ns.is_some_and(|last| raw_ns < last)
                 && if has_reorder {
                     // saturating_abs, not abs: `abs()` panics on i64::MIN, which
                     // saturating_sub can produce exactly, taking down the mux
@@ -391,6 +420,7 @@ impl SeamPlan {
                         && raw_ns <= self.clips[clip + 1].out_ns
                 };
             if past_out || stepped_back {
+                stepped |= stepped_back;
                 clip += 1;
             } else {
                 break;
@@ -429,15 +459,24 @@ impl SeamPlan {
 
         let c = self.clips[clip];
         let placed = raw_ns >= c.in_ns && raw_ns <= c.out_ns && !rewinds(clip);
-        self.cursors[track] = TrackPos {
-            clip,
-            last_raw_ns: Some(raw_ns),
-            last_out_ns: if placed {
-                Some(raw_ns.saturating_add(c.offset_ns))
-            } else {
-                self.cursors[track].last_out_ns
-            },
-            refs: self.cursors[track].refs,
+        let stray = !placed && clip != pos.clip && !stepped;
+        self.cursors[track] = if stray {
+            // A dropped frame that only ran past the marks says nothing about where the track is.
+            TrackPos {
+                last_raw_ns: pos.last_raw_ns.or(Some(raw_ns)),
+                ..pos
+            }
+        } else {
+            TrackPos {
+                clip,
+                last_raw_ns: Some(raw_ns),
+                last_out_ns: if placed {
+                    Some(raw_ns.saturating_add(c.offset_ns))
+                } else {
+                    pos.last_out_ns
+                },
+                refs: pos.refs,
+            }
         };
         if !placed {
             self.dropped[track] = self.dropped[track].saturating_add(1);
