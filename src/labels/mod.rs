@@ -1088,13 +1088,16 @@ pub fn audio_codec_label(
 }
 
 // The generated label, from the static label table: streams naming the same text share one
-// copy. A secondary track gets the same text: callers show it from `AudioStream::secondary`.
+// copy. `secondary` only tells DTS Express (coding type 0xA2) from DTS-HD HR, whose codec it
+// shares; that a track is secondary callers show from `AudioStream::secondary`.
 pub(crate) fn generate_audio_label(
     codec: &crate::disc::Codec,
     channels: &crate::disc::AudioChannels,
-    _secondary: bool,
+    secondary: bool,
 ) -> std::borrow::Cow<'static, str> {
-    static_label(generate_audio_label_inner(codec, channels, false))
+    static_label(generate_audio_label_inner(
+        codec, channels, secondary, false,
+    ))
 }
 
 // Atmos-aware variant of generate_audio_label: folds the object-audio marker into the codec
@@ -1102,14 +1105,15 @@ pub(crate) fn generate_audio_label(
 pub(crate) fn generate_audio_label_atmos(
     codec: &crate::disc::Codec,
     channels: &crate::disc::AudioChannels,
-    _secondary: bool,
+    secondary: bool,
 ) -> std::borrow::Cow<'static, str> {
-    static_label(generate_audio_label_inner(codec, channels, true))
+    static_label(generate_audio_label_inner(codec, channels, secondary, true))
 }
 
 fn generate_audio_label_inner(
     codec: &crate::disc::Codec,
     channels: &crate::disc::AudioChannels,
+    secondary: bool,
     atmos: bool,
 ) -> String {
     use crate::disc::{AudioChannels, Codec};
@@ -1121,6 +1125,7 @@ fn generate_audio_label_inner(
         Codec::Ac3 => "Dolby Digital",
         Codec::Ac3Plus => "Dolby Digital Plus",
         Codec::DtsHdMa => "DTS-HD Master Audio",
+        Codec::DtsHdHr if secondary => "DTS Express",
         Codec::DtsHdHr => "DTS-HD High Resolution",
         Codec::Dts => "DTS",
         Codec::Lpcm => "LPCM",

@@ -2945,16 +2945,22 @@ fn dolby_vision_bl(mapping: &[u8]) -> Option<bool> {
 }
 
 // `A_DTS` covers the whole DTS family. This crate names a DTS-HD track by its generated brand
-// ("DTS-HD Master Audio 5.1"), which tells the variants apart; any other name reads as DTS.
+// ("DTS-HD Master Audio 5.1", "DTS Express 2.0"), which tells the variants apart; any other
+// name reads as DTS.
 fn dts_codec_from_name(name: &str) -> Codec {
-    [Codec::DtsHdMa, Codec::DtsHdHr]
-        .into_iter()
-        .find(|c| {
-            let brand = crate::labels::generate_audio_label(c, &AudioChannels::Unknown, false);
-            name.strip_prefix(&*brand)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
-        })
-        .unwrap_or(Codec::Dts)
+    // `true`: the secondary DTS-HD track, DTS Express.
+    [
+        (Codec::DtsHdMa, false),
+        (Codec::DtsHdHr, false),
+        (Codec::DtsHdHr, true),
+    ]
+    .into_iter()
+    .find(|(c, secondary)| {
+        let brand = crate::labels::generate_audio_label(c, &AudioChannels::Unknown, *secondary);
+        name.strip_prefix(&*brand)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    })
+    .map_or(Codec::Dts, |(c, _)| c)
 }
 
 // H.273 transfer 16 = PQ (HDR10), 18 = HLG. Dolby Vision is told by its BlockAdditionMapping;
