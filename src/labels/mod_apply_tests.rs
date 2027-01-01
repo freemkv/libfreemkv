@@ -684,10 +684,7 @@ fn ordinal_binding_drops_an_audio_label_that_contradicts_the_stream_language() {
 // one-audio clip whose language matches label #1, so it must not anchor.
 #[test]
 fn a_single_stream_title_cannot_anchor_the_label_list() {
-    let labels = vec![
-        sub_label(1, "eng", LabelQualifier::None),
-        sub_label(2, "spa", LabelQualifier::Forced),
-    ];
+    let labels = vec![sub_label(1, "eng", LabelQualifier::Sdh)];
     let titles = vec![title_on_clip(
         "01241.mpls",
         "00294",
@@ -1804,4 +1801,104 @@ fn an_undetermined_language_is_not_a_contradiction() {
     assert!(languages_compatible("eng", "und"));
     assert!(languages_compatible("UND", "fra"));
     assert!(!languages_agree("und", "und"));
+}
+
+// Labels `eng SDH, fra`, a 7000 s feature and a 300 s extra with the same languages.
+#[test]
+fn a_short_extra_with_the_same_languages_is_not_the_feature() {
+    let labels = vec![
+        sub_label(1, "eng", LabelQualifier::Sdh),
+        sub_label(2, "fra", LabelQualifier::None),
+        derived_sub("00001", 0x1200, 1, "eng"),
+        derived_sub("00001", 0x1201, 2, "fra"),
+        derived_sub("00002", 0x1200, 1, "eng"),
+        derived_sub("00002", 0x1201, 2, "fra"),
+    ];
+    let table = || vec![subtitle(0x1200, "eng"), subtitle(0x1201, "fra")];
+    let mut titles = vec![
+        DiscTitle {
+            duration_secs: 7000.0,
+            ..title_on_clip("00800.mpls", "00001", table())
+        },
+        DiscTitle {
+            duration_secs: 300.0,
+            ..title_on_clip("00900.mpls", "00002", table())
+        },
+    ];
+    apply_labels(&labels, &mut titles);
+    assert_eq!(sub_state(&titles[1])[0].2, LabelQualifier::None);
+}
+
+#[test]
+fn a_menu_clip_does_not_take_the_features_single_label() {
+    let labels = vec![
+        sub_label(1, "eng", LabelQualifier::Sdh),
+        derived_sub("00002", 0x1200, 1, "eng"),
+    ];
+    let mut titles = vec![
+        title_on_clip("00800.mpls", "00001", vec![subtitle(0x1200, "spa")]),
+        DiscTitle {
+            duration_secs: 60.0,
+            ..title_on_clip("00900.mpls", "00002", vec![subtitle(0x1200, "eng")])
+        },
+    ];
+    apply_labels(&labels, &mut titles);
+    assert_eq!(sub_state(&titles[1])[0].2, LabelQualifier::None);
+}
+
+// Same languages, another track layout: not another cut of the feature.
+#[test]
+fn a_second_film_with_the_same_languages_keeps_its_own_labels() {
+    let mut labels = commentary_list();
+    labels.extend(audio_floor(&["00001", "00002"], &["eng", "fra", "eng"]));
+    let mut titles = vec![
+        title_on_clip(
+            "00800.mpls",
+            "00001",
+            eng_fra_eng(Codec::Ac3, AudioChannels::Stereo),
+        ),
+        DiscTitle {
+            duration_secs: 7000.0,
+            ..title_on_clip(
+                "00801.mpls",
+                "00002",
+                eng_fra_eng(Codec::DtsHdMa, AudioChannels::Surround51),
+            )
+        },
+    ];
+    apply_labels(&labels, &mut titles);
+    assert_eq!(purposes(&titles[1])[2], LabelPurpose::Normal);
+}
+
+#[test]
+fn featurettes_do_not_take_the_features_single_label_from_one_another() {
+    let clips = ["00001", "00002", "00003", "00004"];
+    let mut labels = vec![sub_label(1, "eng", LabelQualifier::Sdh)];
+    for clip in clips {
+        labels.push(derived_sub(clip, 0x1200, 1, "eng"));
+    }
+    let featurette = |playlist: &str, clip: &str| DiscTitle {
+        duration_secs: 600.0,
+        ..title_on_clip(
+            playlist,
+            clip,
+            vec![
+                subtitle(0x1200, "eng"),
+                subtitle(0x1201, "fra"),
+                subtitle(0x1202, "spa"),
+            ],
+        )
+    };
+    let mut titles = vec![
+        title_on_clip("00800.mpls", "00001", vec![subtitle(0x1200, "eng")]),
+        featurette("00901.mpls", "00002"),
+        featurette("00902.mpls", "00003"),
+        featurette("00903.mpls", "00004"),
+    ];
+    apply_labels(&labels, &mut titles);
+    let labelled = titles
+        .iter()
+        .filter(|t| sub_state(t)[0].2 == LabelQualifier::Sdh)
+        .count();
+    assert!(labelled <= 1, "{labelled} titles labelled");
 }

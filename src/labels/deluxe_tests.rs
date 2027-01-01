@@ -2330,15 +2330,12 @@ fn universal_language_enum_pd_matches_the_language_fingerprint() {
     // wrongly rejected.
     assert_eq!(values.len(), 65);
     assert_eq!(&values[..4], &["English", "French", "Spanish", "Dutch"]);
-    assert!(
-        ldcs_match_prefix(&values, FINGERPRINTS[0].prefix),
-        "pd must match the Language prefix"
-    );
-    assert!(
-        values.len().abs_diff(FINGERPRINTS[0].expected_count) <= FINGERPRINTS[0].count_tolerance,
-        "65 must fall inside the Language count window (regression guard on \
-             the widened tolerance)"
-    );
+    assert!(fp_matches(&FINGERPRINTS[0], &values));
+
+    let mut archive = open_jar(build_zip(&[("pd.class", UNI_PD_CLASS.to_vec())]));
+    let found = identify_master_enums(&mut archive, &mut unbounded());
+    let language = found.iter().find(|(kind, _)| *kind == "Language");
+    assert_eq!(language.map(|(_, m)| m.values.len()), Some(65));
 }
 
 #[test]
@@ -2716,4 +2713,62 @@ fn an_unmapped_language_name_is_not_a_code() {
     let labels = interpret_streams(&[stream_with(1, None)], &master);
     assert_eq!(labels[0].language, "");
     assert_eq!(labels[0].name, "Tamil");
+}
+
+#[test]
+fn a_prefix_match_outside_the_count_window_is_no_enum() {
+    let filler: Vec<String> = (0..96).map(|i| format!("Filler{i}")).collect();
+    let mut values = vec!["Normal", "Commentary", "PiP", "Trivia"];
+    values.extend(filler.iter().map(String::as_str));
+    let decoy = class_with_ldc_strings("Decoy", &values);
+    let mut archive = open_jar(build_zip(&[("Decoy.class", decoy)]));
+    let found = identify_master_enums(&mut archive, &mut unbounded());
+    assert!(found.iter().all(|(kind, _)| *kind != "Purpose"));
+}
+
+#[test]
+fn an_init_on_an_empty_stack_keeps_its_slot() {
+    let pool = build_simple_pool();
+    let master = lang_enum_master();
+    let decoder = decode(&pool, &master, 4, &[INVOKESPECIAL, 0, 12, RETURN]);
+    assert_eq!(decoder.constructions.len(), 1);
+    assert!(decoder.constructions[0].args.is_empty());
+    assert_eq!(decoder.drift, 1);
+}
+
+#[test]
+fn enum_field_names_are_capped() {
+    let pool = ConstantPool::from_entries(vec![
+        CpInfo::Empty,
+        CpInfo::Utf8("<clinit>".into()),
+        CpInfo::Utf8("()V".into()),
+        CpInfo::Utf8("Code".into()),
+        CpInfo::Utf8("self".into()),
+        CpInfo::Class { name_index: 4 },
+        CpInfo::Utf8("a".into()),
+        CpInfo::Utf8("Lself;".into()),
+        CpInfo::NameAndType {
+            name_index: 6,
+            descriptor_index: 7,
+        },
+        CpInfo::Fieldref {
+            class_index: 5,
+            name_and_type_index: 8,
+        },
+    ]);
+    let code = [PUTSTATIC, 0, 9].repeat(5_000);
+    let mut class = class_with_clinit(pool, 1, &code);
+    class.this_class = 5;
+    assert_eq!(
+        clinit_enum_field_names(&class).len(),
+        MAX_CLINIT_LDC_STRINGS
+    );
+}
+
+#[test]
+fn field_names_past_the_pool_cap_are_refused() {
+    let mut pool = CandidatePool::default();
+    pool.bytes = MAX_CANDIDATE_TOTAL_BYTES - 1;
+    assert!(!pool.insert_fields("a", vec!["xy".into()]));
+    assert!(pool.fields.is_empty());
 }

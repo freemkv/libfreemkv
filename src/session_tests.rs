@@ -368,3 +368,29 @@ fn folder_verdict_sees_encryption_behind_a_clear_leader() {
     apply_folder_encryption_verdict(&mut ClearLeader, &mut disc).expect("verdict");
     assert!(disc.encrypted);
 }
+
+// Clear TS on the unit grid of LBA 1000: a sync byte at 4 of every 192-byte source packet.
+struct ClearTs;
+impl SectorSource for ClearTs {
+    fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], _: bool) -> Result<usize> {
+        let len = usize::from(count) * 2048;
+        for (sector, chunk) in (lba..).zip(buf[..len].chunks_mut(2048)) {
+            let in_unit = (sector.saturating_sub(1_000) % 3) as usize * 2048;
+            for (i, b) in chunk.iter_mut().enumerate() {
+                *b = match (in_unit + i) % 192 {
+                    0..4 => 0,
+                    4 => 0x47,
+                    _ => 0xFF,
+                };
+            }
+        }
+        Ok(len)
+    }
+}
+
+#[test]
+fn a_clear_title_split_by_the_folder_image_is_still_cleared() {
+    let mut disc = disc_with_extents(&[(1_000, 524_287), (525_287, 600_000)]);
+    apply_folder_encryption_verdict(&mut ClearTs, &mut disc).expect("verdict");
+    assert!(!disc.encrypted);
+}

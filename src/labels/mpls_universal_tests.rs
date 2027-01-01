@@ -769,3 +769,17 @@ fn combo_rates_are_named() {
         assert_eq!(build_codec_hint(StreamLabelType::Audio, &e), want);
     }
 }
+
+#[test]
+fn the_stash_stops_at_its_entry_cap() {
+    let one = || playlist_with(vec![audio_entry(1, 0x83, 6, 1, "eng")]);
+    for (entries, stashed) in [
+        (MAX_STASHED_ENTRIES, false),
+        (MAX_STASHED_ENTRIES - 1, true),
+    ] {
+        let _scope = stash_scope();
+        STASH.with(|s| s.borrow_mut().as_mut().expect("scope").entries = entries);
+        stash_playlist("00800.mpls", one());
+        assert_eq!(take_stashed("00800.mpls").is_some(), stashed, "{entries}");
+    }
+}

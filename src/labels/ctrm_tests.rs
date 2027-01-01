@@ -673,3 +673,38 @@ fn a_subtitle_entry_reads_its_own_stream_and_language() {
     assert_eq!(labels[0].language, "fra");
     assert_eq!(labels[0].qualifier, LabelQualifier::Forced);
 }
+
+#[test]
+fn parse_merges_both_files_from_the_disc() {
+    let ls: &[u8] = b"1,audio_commentary,2,eng\n";
+    let mb: &[u8] = b"audio_2.streamNumber=2\naudio_2.name=Director\naudio_2.audioLanguage=fra\n";
+    let (mut disc, udf) = jar_disc(&[("language_streams.txt", ls), ("menu_base.prop", mb)]);
+    let got = parse(&mut disc, &udf).expect("labels");
+    assert_eq!(got.labels.len(), 1);
+    let label = &got.labels[0];
+    assert_eq!(label.stream_number, 2);
+    assert_eq!(label.purpose, LabelPurpose::Commentary);
+    assert_eq!(label.language, "eng");
+    assert_eq!(label.name, "Director");
+    assert_eq!(got.confidence, crate::labels::Confidence::High);
+    for (file, body, language) in [
+        ("language_streams.txt", ls, "eng"),
+        ("menu_base.prop", mb, "fra"),
+    ] {
+        let (mut disc, udf) = jar_disc(&[(file, body)]);
+        let got = parse(&mut disc, &udf).expect("labels");
+        assert_eq!(got.labels.len(), 1, "{file}");
+        assert_eq!(got.labels[0].language, language, "{file}");
+    }
+}
+
+#[test]
+fn extra_fields_do_not_change_a_row() {
+    let row = "1,audio_production,2,eng,csp";
+    let long = format!("{row}{}", ",".repeat(10_000));
+    let read = |body: &str| {
+        let (mut disc, udf) = jar_disc(&[("language_streams.txt", body.as_bytes())]);
+        format!("{:?}", parse(&mut disc, &udf).expect("labels").labels)
+    };
+    assert_eq!(read(&long), read(row));
+}

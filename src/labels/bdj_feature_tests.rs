@@ -842,3 +842,27 @@ fn tier2_abstains_when_a_class_is_unreadable() {
     );
     assert_eq!(resolve(&mut disc, &udf, &[]), None);
 }
+
+// A locator naming no playlist on the disc is no candidate.
+#[test]
+fn tier2_ignores_a_locator_that_is_not_on_the_disc() {
+    let class = build_class(&["00800.mpls", "09999.mpls"]);
+    let (mut disc, udf) = build_disc(
+        vec![("00800.mpls", build_mpls(7000, 6))],
+        vec![("00000.jar", build_jar(&[("com/studio/Main.class", class)]))],
+        vec![],
+    );
+    let hint = resolve(&mut disc, &udf, &[]).expect("Tier-2 hint");
+    assert_eq!(hint.playlist_id, Some(800));
+}
+
+#[test]
+fn tier2_skips_a_readable_entry_that_is_no_class() {
+    let (mut disc, udf) = build_disc(
+        vec![("00801.mpls", build_mpls(7000, 6))],
+        vec![("00000.jar", jar_with_junk_class())],
+        vec![],
+    );
+    let hint = resolve(&mut disc, &udf, &[]).expect("Tier-2 hint");
+    assert_eq!(hint.playlist_id, Some(801));
+}

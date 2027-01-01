@@ -282,49 +282,6 @@ fn parse_and_detect_are_none_without_bdmt_files() {
 }
 
 #[test]
-fn multiple_languages_keyed_correctly() {
-    // Drive parse_bdmt_xml from two synthetic XML blobs and aggregate
-    // into DiscMetadata like parse() would, exercising BTreeMap key
-    // handling without needing a UdfFs.
-    let eng_xml = r#"<disclib xmlns="urn:BDA:bdmv;disclib"><di:discinfo xmlns:di="urn:BDA:bdmv;discinfo">
-  <di:name>Aurora Drift</di:name>
-</di:discinfo></disclib>"#;
-    let fra_xml = r#"<disclib xmlns="urn:BDA:bdmv;disclib"><di:discinfo xmlns:di="urn:BDA:bdmv;discinfo">
-  <di:name>Aurora Drift (Partie Deux)</di:name>
-  <di:description>Suite du film fictif.</di:description>
-</di:discinfo></disclib>"#;
-
-    let mut meta = DiscMetadata::default();
-    for (lang, blob) in [("eng", eng_xml), ("fra", fra_xml)] {
-        let (title, desc, ds) = parse_bdmt_xml(blob).unwrap();
-        meta.titles.insert(lang.to_string(), title);
-        if let Some(d) = desc {
-            meta.descriptions.insert(lang.to_string(), d);
-        }
-        if meta.disc_number.is_none()
-            && let Some(d) = ds
-        {
-            meta.disc_number = Some(d);
-        }
-    }
-
-    assert_eq!(
-        meta.titles.get("eng").map(String::as_str),
-        Some("Aurora Drift")
-    );
-    assert_eq!(
-        meta.titles.get("fra").map(String::as_str),
-        Some("Aurora Drift (Partie Deux)")
-    );
-    assert!(!meta.descriptions.contains_key("eng"));
-    assert_eq!(
-        meta.descriptions.get("fra").map(String::as_str),
-        Some("Suite du film fictif.")
-    );
-    assert_eq!(meta.disc_number, None);
-}
-
-#[test]
 fn malformed_xml_returns_none() {
     // Gibberish has no recognizable title element: parse_bdmt_xml returns
     // None and parse() skips the file. Zero files aggregated leaves

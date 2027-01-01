@@ -139,37 +139,39 @@ fn for_each_class_visits_every_class() {
     assert_eq!(count, 1);
 }
 
-// Attacker-controlled size field (0xFFFF_FFFF ≈ 4 GiB) must not
-// trigger a 4 GiB pre-allocation; incremental read completes and
-// the real (small) payload parses fine.
+// The declared size (4 GiB) is not trusted: the real bytes are read and parsed.
 #[test]
-fn forged_huge_uncompressed_size_does_not_preallocate() {
+fn a_forged_huge_uncompressed_size_still_parses() {
     let mut jar = open(build_stored_zip("Evil.class", MINIMAL_CLASS, 0xFFFF_FFFF));
     let mut parsed = false;
     for_each_class_budgeted(&mut jar, &mut unbounded(), |name, _class| {
         assert_eq!(name, "Evil.class");
         parsed = true;
     });
-    // Reached here without OOM/abort, and the real bytes parsed.
     assert!(parsed);
 }
 
 #[test]
-fn read_is_bounded_by_cap() {
-    // Padding past MINIMAL_CLASS is harmless trailing data the parser
-    // ignores; the point is that read_to_end stops at the cap rather
-    // than following a (potentially huge) declared size.
-    let mut payload = MINIMAL_CLASS.to_vec();
-    payload.extend(std::iter::repeat_n(0u8, 4096));
-    let mut jar = open(build_stored_zip(
-        "Padded.class",
-        &payload,
-        // Forge a size far larger than the real payload.
-        0xFFFF_FFFF,
-    ));
-    let mut visited = 0usize;
-    for_each_class_budgeted(&mut jar, &mut unbounded(), |_, _| visited += 1);
-    assert_eq!(visited, 1);
+fn a_class_is_inflated_only_up_to_the_class_cap() {
+    use std::io::Write as _;
+    let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    w.start_file("Big.class", opts).expect("start_file");
+    w.write_all(MINIMAL_CLASS).expect("write");
+    let zeros = vec![0u8; 1 << 20];
+    for _ in 0..65 {
+        w.write_all(&zeros).expect("write");
+    }
+    let mut jar = open(w.finish().expect("finish").into_inner());
+
+    let mut budget = u64::MAX;
+    for_each_class_budgeted(&mut jar, &mut budget, |_, _| {});
+    assert_eq!(u64::MAX - budget, MAX_CLASS_BYTES);
+
+    let mut budget = u64::MAX;
+    let _: Option<()> = try_class_budgeted(&mut jar, "Big.class", &mut budget, |_| None);
+    assert_eq!(u64::MAX - budget, MAX_CLASS_BYTES);
 }
 
 // A Deflated entry far larger than the cap must stop inflating at the cap.
@@ -809,4 +811,44 @@ fn an_entry_that_inflates_to_nothing_is_still_charged() {
         "charged {}",
         (1u64 << 20) - budget
     );
+}
+
+#[test]
+fn a_jar_past_the_cache_cap_is_read_each_time() {
+    use crate::udf::fixture::{DirSpec, MemDisc, build_udf_skeleton, file_with, lay_dir};
+    let jar = build_stored_zip("com/dbp/B.class", MINIMAL_CLASS, MINIMAL_CLASS.len() as u32);
+    let dir = |name: &str, icb, files, subdirs| DirSpec {
+        name: name.to_string(),
+        icb_lba: icb,
+        dir_data_lba: icb + 1,
+        files,
+        subdirs,
+    };
+    let jar_dir = dir(
+        "JAR",
+        30,
+        vec![file_with("00000.jar", 32, 4000, jar, true)],
+        vec![],
+    );
+    let root = dir("", 10, vec![], vec![dir("BDMV", 20, vec![], vec![jar_dir])]);
+    let mut disc = MemDisc::new();
+    build_udf_skeleton(&mut disc, 10);
+    lay_dir(&mut disc, &root);
+    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let visit = |disc: &mut MemDisc| {
+        let mut counting = Counting(disc, 0);
+        let names = for_each_jar(&mut counting, &udf, |_, j| {
+            Some(has_path_prefix(j, "com/dbp/"))
+        });
+        assert_eq!(names, Some(true));
+        counting.1
+    };
+    with_jar_cache(|| {
+        JAR_CACHE.with(|c| {
+            c.borrow_mut().as_mut().expect("cache").bytes = MAX_CACHED_JAR_BYTES;
+        });
+        let first = visit(&mut disc);
+        assert!(first > 0);
+        assert_eq!(visit(&mut disc), first);
+    });
 }

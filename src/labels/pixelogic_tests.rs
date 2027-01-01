@@ -869,3 +869,17 @@ fn a_bare_language_token_takes_its_slot() {
         .expect("commentary");
     assert_eq!(commentary.stream_number, 3);
 }
+
+#[test]
+fn a_second_fpl_section_is_not_read() {
+    let mut acc = UnknownParts::default();
+    let labels = assign_labels(
+        &strs(&["FPL_Main", "eng_MLP_", "FPL_Other", "spa_AC3_", "fra_AC3_"]),
+        &mut acc,
+    );
+    let got: Vec<(&str, u16)> = labels
+        .iter()
+        .map(|l| (l.language.as_str(), l.stream_number))
+        .collect();
+    assert_eq!(got, [("eng", 1)]);
+}

@@ -312,10 +312,13 @@ fn parse_rejects_bad_cp_tag() {
         0x00, 0x02, // cp_count = 2 (one entry)
         99,   // unknown tag
     ];
-    match ClassFile::parse(&buf) {
-        Err(_) => {} // BadCpTag, BadMagic, or any other malformed-input err
-        Ok(_) => panic!("expected error on unknown CP tag"),
-    }
+    // Bytes behind the tag, so that skipping it would not merely run out of input.
+    let mut buf = buf;
+    buf.resize(buf.len() + 32, 0);
+    assert!(matches!(
+        ClassFile::parse(&buf),
+        Err(Error::BadCpTag { tag: 99, .. })
+    ));
 }
 
 #[test]

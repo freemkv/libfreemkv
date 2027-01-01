@@ -393,6 +393,7 @@ fn mpls_streams_are_keyed_by_the_first_play_item_clip_only() {
     let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
     let a = audit(&mut disc, &udf);
     assert_eq!(a.class_counts(), (0, 0, 1, 0), "{:?}", a.rows);
+    assert_eq!(a.rows[0].clip, "00001");
 }
 
 // A covered clip's orphan PID is a real CLPI-only row; a first clip whose STN
