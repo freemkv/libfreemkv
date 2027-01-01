@@ -43,15 +43,11 @@ thread_local! {
 /// CSS decryption state for a DVD title.
 #[derive(Clone)]
 pub struct CssState {
-    /// 5-byte CSS title key (from SCSI auth or the crack fallback).
+    /// 5-byte CSS title key, from the keyless crack.
     pub title_key: [u8; 5],
-    /// LBA half-open span `[start, end)` of the extent set this key was
-    /// cracked from. CSS title keys are per-VTS: a key cracked from one
-    /// VTS does NOT descramble a title living in a different VTS. The mux
-    /// path checks whether the title being opened overlaps this span; if
-    /// not, it re-cracks from that title's own extents. `None` for keys
-    /// of unknown provenance (e.g. test fixtures) — treated as "applies
-    /// everywhere" for backward compatibility.
+    /// LBA half-open span `[start, end)` of the extents this key was cracked from, `None` when
+    /// unknown. Informational: nothing here re-cracks by it. CSS title keys are per VTS, so a
+    /// key from one does not open a title in another.
     pub crack_span: Option<(u32, u32)>,
 }
 
@@ -170,7 +166,7 @@ pub(crate) fn resolve_dvd_title_key(
 }
 
 // The SINGLE place every read path (disc, image, loose PS file) cracks a CSS title key: the
-// keys, or `None` for clear content. `halt` lets /api/stop interrupt a long scan.
+// keys, or `None` for clear content. `halt` lets a Stop interrupt a long scan.
 pub(crate) fn crack_title_key(
     reader: &mut dyn SectorSource,
     extents: &[Extent],
@@ -252,9 +248,7 @@ fn crack_key_scan(
     // MUST be sized to the source — a drive rejects a READ(10) larger than its
     // per-command max, and `Drive::read` does not chunk an over-large batch.
     let batch = (batch_sectors.max(1)) as u32;
-    // Record the LBA span the key is being cracked from so the per-title mux
-    // path can tell whether a later title lives in the same VTS (overlaps the
-    // span → key applies) or a different one (→ re-crack). Half-open [min,max).
+    // Record the LBA span the key is cracked from. Half-open [min,max).
     let crack_span = extents
         .iter()
         .filter(|e| e.sector_count > 0)
