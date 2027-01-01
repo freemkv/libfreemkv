@@ -2766,6 +2766,16 @@ fn units_evicted_from_a_packet_move_its_time() {
         let dur = frames[0].duration_ns.unwrap() as i64;
         assert_eq!(frames[0].pts_ns, 1_000_000_000 + lost * dur, "{extra}");
     }
+    // The packet starts inside a core: its time is that of the next one.
+    let mut parser = DtsParser::new();
+    parser.parse(&make_pes(
+        [&core.repeat(4)[..], &core[..500]].concat(),
+        Some(0),
+    ));
+    let data = [&core[500..], &core.repeat(17 * 1024)].concat();
+    let frames = parser.parse(&make_pes(data, Some(90_000)));
+    let dur = frames[0].duration_ns.unwrap() as i64;
+    assert_eq!(frames[0].pts_ns, 1_000_000_000 + 1024 * dur);
     let mut parser = DtsParser::new();
     let a = parser.parse(&make_pes(core.repeat(4096), Some(0)));
     let b = parser.parse(&make_pes(core.repeat(17 * 1024), None));

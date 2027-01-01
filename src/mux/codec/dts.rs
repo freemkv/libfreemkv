@@ -724,7 +724,9 @@ impl CodecParser for DtsParser {
                 && pts_ns != self.last_front_pts
                 && let (Some(n), Some(dur_ns)) = (self.core_only_bytes(), self.good_dur_ns)
             {
-                let lost = (evicted - held).div_ceil(n) as i64;
+                // The held core's own rest comes first in the packet.
+                let rest = held.next_multiple_of(n) - held;
+                let lost = (evicted - held).saturating_sub(rest).div_ceil(n) as i64;
                 self.last_front_pts = pts_ns;
                 self.next_pts_ns = pts_ns.saturating_add(lost.saturating_mul(dur_ns));
             }

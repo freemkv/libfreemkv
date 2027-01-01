@@ -821,7 +821,7 @@
 - DTS: a crafted end of a stream can no longer keep the program busy.
 - H.264: after a damaged keyframe stored as two fields, pictures that need the lost one are no longer written.
 - HEVC: a damaged time on the keyframe after a lost one no longer costs the pictures up to the next keyframe.
-- MKV: a title without video whose opening is lost keeps its times in step with the chapters. The first subtitle of a subtitle-only file now stands at its time in the title, not at 0.
+- MKV: a title without video whose opening is lost keeps its times in step with the chapters. In a subtitle-only file this also holds when the first subtitle comes more than 3 seconds in; it was written at 0.
 - MP4: DTS tracks with an unusual speaker layout are declared correctly.
 - MP4: DTS 96/24 tracks are declared as 96 kHz.
 - MP4: DTS-HD tracks declare their real average bit rate, not that of the core.
