@@ -364,6 +364,15 @@
 - MKV: a DTS or TrueHD track whose channel count is never found is named in the log.
 - MKV input: a PCM track without a bit depth that starts with a gap is no longer lost, and a file with padding before its main section opens.
 - Crafted MKV files can no longer exhaust memory through seek points, or keep the program busy unpacking track headers.
+- H.264 that mixes field and frame pictures no longer loses the B pictures at the start of an open GOP.
+- MPEG-2: pictures after a gap between the two fields of an I frame are kept when they can be decoded.
+- DTS: a damaged core header no longer shifts the audio after it, and a core with a damaged size is dropped and counted instead of written cut short.
+- DTS: a track with no valid audio is reported instead of ending silently.
+- E-AC-3: a lost or damaged extension substream no longer shifts later audio or adds a false loss.
+- TrueHD: a stream that starts in the middle of an access unit no longer begins with a junk frame that hides the first good ones.
+- AC-3: a very large packet can no longer replace audio waiting to be written.
+- Damaged or crafted DTS, AC-3, AAC, MPEG audio and video streams made of very small packets no longer take excessive time to read.
+- Repeated oversized video parameter sets are warned about once per track.
 
 ## [1.8.15] — 2026-12-30
 
