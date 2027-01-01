@@ -1035,7 +1035,7 @@ impl DemuxSink {
         flush: Option<&super::resolve::OutputFlush>,
     ) -> io::Result<Self> {
         let mut opts = opts.clone();
-        opts.base = crate::labels::clip(&opts.base, BASE_MAX).to_string();
+        opts.base = crate::labels::truncate_str(&opts.base, BASE_MAX).to_string();
         let opts = &opts;
         std::fs::create_dir_all(dir)?;
         let mut tracks: Vec<Option<TrackOut>> = Vec::with_capacity(title.streams.len());

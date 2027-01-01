@@ -1172,7 +1172,7 @@ fn generate_audio_label_inner(
 const MAX_LABEL_TEXT: usize = 256;
 
 // `s` cut to at most `max` bytes, between characters.
-pub(crate) fn clip(s: &str, max: usize) -> &str {
+pub(crate) fn truncate_str(s: &str, max: usize) -> &str {
     let mut end = s.len().min(max);
     while !s.is_char_boundary(end) {
         end -= 1;
@@ -1181,7 +1181,7 @@ pub(crate) fn clip(s: &str, max: usize) -> &str {
 }
 
 fn cut_label(s: &str) -> &str {
-    clip(s, MAX_LABEL_TEXT)
+    truncate_str(s, MAX_LABEL_TEXT)
 }
 
 /// Disc-authored label text, bounded and with control characters escaped: it reaches track

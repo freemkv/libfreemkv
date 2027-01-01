@@ -365,7 +365,7 @@ impl Lang {
 
 impl From<&str> for Lang {
     fn from(s: &str) -> Self {
-        let s = crate::labels::clip(s, Self::CAPACITY);
+        let s = crate::labels::truncate_str(s, Self::CAPACITY);
         let len = s.len();
         let mut bytes = [0u8; Self::CAPACITY];
         bytes[..len].copy_from_slice(s.as_bytes());
