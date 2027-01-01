@@ -2028,6 +2028,12 @@ impl std::str::FromStr for Codec {
                 return Ok(*v);
             }
         }
+        // Also accept display names
+        for v in Codec::ALL_CODECS {
+            if v.name() == s {
+                return Ok(*v);
+            }
+        }
         Ok(Codec::Unknown(0))
     }
 }
