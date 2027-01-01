@@ -568,8 +568,15 @@ fn declared_only_mp2_extension_gives_no_warning_at_finish() {
         format!("audio://{d}/audio"),
     ] {
         let mut sink = crate::mux::resolve::output(&url, &title, None).expect("sink opens");
+        // A base MP2 frame, so the sink has something to finish.
+        sink.write(&PesFrame {
+            track: 0,
+            data: vec![0xFF, 0xFD, 0x84, 0x00],
+            ..ext_frame()
+        })
+        .unwrap();
         let (res, ev) = crate::testlog::capture(|| sink.finish());
-        let _ = res;
+        res.unwrap_or_else(|e| panic!("{url}: {e}"));
         assert_eq!(mp2_extension_warnings(&ev), 0, "{url}: declared only");
         assert!(sink.undelivered_streams().is_empty(), "{url}");
     }
@@ -3280,4 +3287,20 @@ fn an_encrypted_hd_dvd_title_without_keys_is_refused() {
             "{e}"
         );
     }
+}
+
+// `demux://` writes headerless PCM: a late 16-bit track is already right, and stays as it is.
+#[test]
+fn a_late_16_bit_lpcm_track_is_demuxed_unchanged() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = format!("demux://{}", dir.path().display());
+    let src = LateLpcmStream::new(b"DVLP\x10".to_vec());
+    let frames = src.inner.frames.iter().filter(|f| f.track == 1).count();
+    drive_mux(Box::new(src), &url, &Ctx::default(), None, None).expect("demuxes");
+    let pcm = std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .find(|e| e.path().extension().is_some_and(|x| x == "pcm"))
+        .expect("a .pcm file");
+    assert_eq!(std::fs::read(pcm.path()).unwrap(), vec![0x11; 32 * frames]);
 }

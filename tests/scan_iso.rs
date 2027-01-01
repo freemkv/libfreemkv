@@ -17,8 +17,9 @@ const SECTOR_SIZE: usize = 2048;
 fn make_avdp_sector(vds_lba: u32) -> Vec<u8> {
     let mut s = vec![0u8; SECTOR_SIZE];
     s[0..2].copy_from_slice(&2u16.to_le_bytes());
-    s[16..20].copy_from_slice(&vds_lba.to_le_bytes());
-    s[20..24].copy_from_slice(&(6u32 * SECTOR_SIZE as u32).to_le_bytes());
+    // ECMA-167 3/10.2.1: the Main VDS extent_ad is its length (16 sectors), then location.
+    s[16..20].copy_from_slice(&(16u32 * SECTOR_SIZE as u32).to_le_bytes());
+    s[20..24].copy_from_slice(&vds_lba.to_le_bytes());
     s
 }
 

@@ -69,10 +69,9 @@ fn make_avdp_sector(vds_lba: u32) -> Vec<u8> {
     let mut s = vec![0u8; SECTOR_SIZE];
     // Tag ID = 2 (AVDP) at bytes [0..2]
     s[0..2].copy_from_slice(&2u16.to_le_bytes());
-    // Main VDS extent location at bytes [16..20]
-    s[16..20].copy_from_slice(&vds_lba.to_le_bytes());
-    // Main VDS extent length at bytes [20..24] (arbitrary, say 6 sectors)
-    s[20..24].copy_from_slice(&(6u32 * SECTOR_SIZE as u32).to_le_bytes());
+    // ECMA-167 3/10.2.1: the Main VDS extent_ad is its length (16 sectors), then location.
+    s[16..20].copy_from_slice(&(16u32 * SECTOR_SIZE as u32).to_le_bytes());
+    s[20..24].copy_from_slice(&vds_lba.to_le_bytes());
     s
 }
 
@@ -222,10 +221,10 @@ fn read_filesystem_no_avdp() {
 
 #[test]
 fn read_filesystem_bad_avdp_tag() {
-    // Put a sector at 256 with wrong tag_id
-    let mut reader = MockSectorReader::new();
-    let mut bad = vec![0u8; SECTOR_SIZE];
-    bad[0..2].copy_from_slice(&99u16.to_le_bytes()); // tag_id=99, not 2
+    // A whole volume but for the tag_id of sector 256: 99, not 2.
+    let mut reader = minimal_volume(32);
+    let mut bad = make_avdp_sector(32);
+    bad[0..2].copy_from_slice(&99u16.to_le_bytes());
     reader.set_sector(256, bad);
 
     let result = read_filesystem(&mut reader);
@@ -271,22 +270,21 @@ fn read_filesystem_bad_fsd_tag() {
     );
 }
 
-#[test]
-fn read_filesystem_minimal_valid() {
-    // Build a minimal valid UDF image: AVDP -> VDS -> FSD -> empty root dir
+// A minimal valid UDF image: AVDP -> VDS (at `vds`) -> FSD -> empty root dir.
+fn minimal_volume(vds: u32) -> MockSectorReader {
     let mut reader = MockSectorReader::new();
     let partition_start: u32 = 512;
     let root_icb_meta_lba: u32 = 1; // relative to metadata_start
     let root_data_meta_lba: u32 = 2;
 
     // Sector 256: AVDP
-    reader.set_sector(256, make_avdp_sector(32));
+    reader.set_sector(256, make_avdp_sector(vds));
 
-    // VDS at sectors 32..35
-    reader.set_sector(32, make_pvd_sector("MY_DISC"));
-    reader.set_sector(33, make_partition_desc(partition_start));
-    reader.set_sector(34, make_lvd_sector_simple());
-    reader.set_sector(35, make_terminator());
+    // VDS: four sectors from `vds`
+    reader.set_sector(vds, make_pvd_sector("MY_DISC"));
+    reader.set_sector(vds + 1, make_partition_desc(partition_start));
+    reader.set_sector(vds + 2, make_lvd_sector_simple());
+    reader.set_sector(vds + 3, make_terminator());
 
     // FSD at partition_start (since single partition map, metadata_start = partition_start)
     reader.set_sector(partition_start, make_fsd_sector(root_icb_meta_lba));
@@ -302,11 +300,24 @@ fn read_filesystem_minimal_valid() {
 
     // Root directory data: just a parent FID (empty directory)
     reader.set_sector_partial(partition_start + root_data_meta_lba, &parent_fid);
+    reader
+}
 
+#[test]
+fn read_filesystem_minimal_valid() {
+    let mut reader = minimal_volume(32);
     let fs = read_filesystem(&mut reader).expect("should parse minimal UDF");
     assert_eq!(fs.volume_id, "MY_DISC");
     assert!(fs.root.is_dir);
     assert!(fs.root.entries.is_empty(), "root should have no children");
+}
+
+// The Main VDS is where the anchor says, not at the customary sector 32.
+#[test]
+fn read_filesystem_follows_the_anchor() {
+    let mut reader = minimal_volume(64);
+    let fs = read_filesystem(&mut reader).expect("the anchor points at the VDS");
+    assert_eq!(fs.volume_id, "MY_DISC");
 }
 
 #[test]

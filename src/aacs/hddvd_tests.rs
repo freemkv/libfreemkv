@@ -284,3 +284,25 @@ fn a_nav_packs_cpi_must_fit_its_gci_packet() {
     p = walked;
     assert!(nav_cpi(&p, 0).is_some());
 }
+
+/// per spec; do not change without a spec citation — KS-30: the boundary is the fixed 128th
+/// byte, not the end of the PES header.
+#[test]
+fn hddvd_clear_head_is_128_bytes() {
+    use crate::spec::keys::{KS_30_HDDVD_PACK_ENCRYPTION, KS_31_HDDVD_CPI_EVIDENCE};
+    assert!(
+        KS_30_HDDVD_PACK_ENCRYPTION
+            .text
+            .contains("the first 128 bytes are called the Unencrypted Portion")
+    );
+    assert_eq!(
+        KS_31_HDDVD_CPI_EVIDENCE.kind,
+        crate::spec::QuoteKind::Evidence
+    );
+    let plain = audio_pack(5);
+    let mut p = plain.clone();
+    encrypt_pack(&mut p, &KT, &cpi(1, 0));
+    // Byte 20 carries the scrambling flag the encryption sets.
+    assert_eq!(p[21..128], plain[21..128]);
+    assert_ne!(p[128..144], plain[128..144]);
+}

@@ -442,33 +442,50 @@ fn pgs_frame_with_duration_emits_clear_segment() {
         segs.iter().any(|&(t, p)| t == SEG_END && p == clear90),
         "an END segment must terminate the clear display set, got {segs:?}"
     );
+    // The clear composes onto the same 1920x1080 plane.
+    assert_eq!(pcs_at(&out, clear90)[..4], [0x07, 0x80, 0x04, 0x38]);
+    let open = PesFrame {
+        duration_ns: None,
+        ..f
+    };
+    let mut out = Vec::new();
+    let mut w = PgsSupWriter::default();
+    w.write_frame(&mut out, &open, open.pts).unwrap();
+    w.finish(&mut out).unwrap();
+    let cleared = ns_to_90k(open.pts + DEFAULT_PGS_DURATION_NS as i64);
+    assert_eq!(pcs_at(&out, cleared)[..4], [0x07, 0x80, 0x04, 0x38]);
 }
 
 #[test]
 fn pgs_frame_without_duration_emits_no_clear() {
     // No duration → no synthetic clear before the next set or `finish`.
-    let f = PesFrame {
-        discard_padding_ns: 0,
-        coding: None,
-        source: None,
-        track: 0,
-        pts: 0,
-        keyframe: true,
-        data: vec![SEG_PCS, 0x00, 0x02, 0xDE, 0xAD],
-        duration_ns: None,
-    };
     let mut out = Vec::new();
     let mut w = PgsSupWriter::default();
-    w.write_frame(&mut out, &f, 0).unwrap();
-    // Exactly one PG-framed segment (the display), no clear appended.
-    // Output = `.sup` header (10) + the on-wire segment (type+size 3 + 2
-    // payload = 5) → 15 bytes, with no trailing clear.
-    assert_eq!(&out[0..2], &SUP_MAGIC);
-    assert_eq!(
-        out.len(),
-        SUP_HEADER_LEN + PGS_SEG_HEADER_LEN + 2,
-        "only the display segment, no clear"
-    );
+    w.write_frame(&mut out, &sup_frame(0, None, true), 0)
+        .unwrap();
+    let late = 5_000_000_000;
+    w.write_frame(&mut out, &sup_frame(late, None, true), late)
+        .unwrap();
+    assert_eq!(sup_compositions(&out), [(0, 1), (450_000, 1)]);
+    w.finish(&mut out).unwrap();
+    let all = sup_compositions(&out);
+    assert_eq!(all.len(), 3, "one clear at finish: {all:?}");
+    assert_eq!(all[2].1, 0, "it holds no object");
+}
+
+// The payload of the composition segment stamped `pts`.
+fn pcs_at(bytes: &[u8], pts: u32) -> &[u8] {
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let at = u32::from_be_bytes(bytes[pos + 2..pos + 6].try_into().unwrap());
+        let data = &bytes[pos + SUP_HEADER_LEN..];
+        let size = usize::from(u16::from_be_bytes([data[1], data[2]]));
+        if data[0] == SEG_PCS && at == pts {
+            return &data[PGS_SEG_HEADER_LEN..PGS_SEG_HEADER_LEN + size];
+        }
+        pos += SUP_HEADER_LEN + PGS_SEG_HEADER_LEN + size;
+    }
+    panic!("no composition at {pts}");
 }
 
 fn sup_frame(pts: i64, duration_ns: Option<u64>, visible: bool) -> PesFrame {

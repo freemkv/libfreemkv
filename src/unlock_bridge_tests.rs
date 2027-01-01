@@ -78,12 +78,13 @@ fn check_condition_preserves_status_and_sense() {
         sense: Some(crate::scsi::ScsiSense {
             sense_key: 0x05,
             asc: 0x24,
-            ascq: 0x00,
+            ascq: 0x01,
         }),
     });
     assert_eq!(err.status, 0x02);
     let sense = err.sense.expect("sense preserved");
     assert!(fu::scsi::ScsiSense::from_buf(&sense).is_illegal_request());
+    assert_eq!((sense[2], sense[12], sense[13]), (0x05, 0x24, 0x01));
 }
 
 /// A `DiscRead` carrying a real status + sense is a drive answer like any CHECK CONDITION:
@@ -96,12 +97,13 @@ fn disc_read_preserves_status_and_sense() {
         sense: Some(crate::scsi::ScsiSense {
             sense_key: 0x05,
             asc: 0x24,
-            ascq: 0x00,
+            ascq: 0x01,
         }),
     });
     assert_eq!(err.status, 0x02);
     let sense = err.sense.expect("sense preserved");
     assert!(fu::scsi::ScsiSense::from_buf(&sense).is_illegal_request());
+    assert_eq!((sense[2], sense[12], sense[13]), (0x05, 0x24, 0x01));
 }
 
 /// Each host-cert field lands in its own slot: v1 and v2 material never swap.

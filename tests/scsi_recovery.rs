@@ -9,7 +9,9 @@ use std::time::Duration;
 
 #[test]
 #[ignore]
-fn test_drive_read_per_cdb_timeout_bounds_call() {
+/// An upper bound only: the timeout each CDB carries is pinned in
+/// `src/drive/mod_command_tests.rs`.
+fn drive_read_returns_within_its_timeout() {
     let device = "/dev/sg2";
     let device = std::env::var("FREEMKV_TEST_SG_DEVICE").unwrap_or(device.to_string());
     let path = Path::new(&device);

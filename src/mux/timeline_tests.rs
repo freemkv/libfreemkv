@@ -1777,3 +1777,17 @@ fn a_leading_picture_whose_leading_reference_was_trimmed_goes_too() {
     let (kept, _) = place_run(&[(S + 3 * F, true, I), (S - F, false, P), (S + F, false, B)]);
     assert_eq!(kept, [true, false, false]);
 }
+
+// Each clip has its own reorder depth: one stray dip widens one join only.
+#[test]
+fn a_stray_dip_widens_one_join_only() {
+    let mut tc = TimelineContinuity::new();
+    for p in [100 * S, 101 * S, 100 * S + S / 5, 102 * S] {
+        adj_video(&mut tc, p);
+    }
+    for p in [50 * S, 51 * S, 52 * S] {
+        adj_video(&mut tc, p);
+    }
+    let end = tc.high_ns.expect("frontier");
+    assert_eq!(adj_video(&mut tc, 0), end + DISCONTINUITY_GAP_NS);
+}

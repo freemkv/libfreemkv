@@ -144,41 +144,6 @@ fn scan_options_with_credentials() {
 
 // ── detect_format integration tests ───────────────────────────────────────
 
-use libfreemkv::{
-    Codec, ColorSpace, ContentFormat, FrameRate, HdrFormat, Resolution, Stream, VideoStream,
-};
-
-fn title_with_video(
-    codec: Codec,
-    resolution: Resolution,
-    content_format: ContentFormat,
-) -> DiscTitle {
-    DiscTitle {
-        selection_evidence: Default::default(),
-        playlist: "00800.mpls".into(),
-        playlist_id: 800,
-        duration_secs: 7200.0,
-        size_bytes: 0,
-        clips: Vec::new(),
-        streams: vec![Stream::Video(VideoStream {
-            pid: 0x1011,
-            codec,
-            resolution,
-            frame_rate: FrameRate::F23_976,
-            hdr: HdrFormat::Sdr,
-            color_space: ColorSpace::Bt709,
-            display_aspect: None,
-            secondary: false,
-            label: Default::default(),
-            measured_cicp: None,
-        })],
-        chapters: Vec::new(),
-        extents: Vec::new(),
-        content_format,
-        codec_privates: Vec::new(),
-    }
-}
-
 #[test]
 fn disc_title_duration_display_edge_cases() {
     let mut t = DiscTitle::empty();
@@ -202,14 +167,10 @@ fn disc_title_duration_display_edge_cases() {
 
 #[test]
 fn content_format_default_bdts() {
-    let t = title_with_video(Codec::H264, Resolution::R1080p, ContentFormat::BdTs);
-    assert_eq!(t.content_format, ContentFormat::BdTs);
-}
-
-#[test]
-fn content_format_dvd_mpegps() {
-    let t = title_with_video(Codec::Mpeg2, Resolution::R480i, ContentFormat::MpegPs);
-    assert_eq!(t.content_format, ContentFormat::MpegPs);
+    assert_eq!(
+        DiscTitle::empty().content_format,
+        libfreemkv::ContentFormat::BdTs
+    );
 }
 
 // ── UDF helpers for encryption resolution tests ───────────────────────────
@@ -218,8 +179,9 @@ fn content_format_dvd_mpegps() {
 fn make_avdp_sector(vds_lba: u32) -> Vec<u8> {
     let mut s = vec![0u8; SECTOR_SIZE];
     s[0..2].copy_from_slice(&2u16.to_le_bytes());
-    s[16..20].copy_from_slice(&vds_lba.to_le_bytes());
-    s[20..24].copy_from_slice(&(6u32 * SECTOR_SIZE as u32).to_le_bytes());
+    // ECMA-167 3/10.2.1: the Main VDS extent_ad is its length (16 sectors), then location.
+    s[16..20].copy_from_slice(&(16u32 * SECTOR_SIZE as u32).to_le_bytes());
+    s[20..24].copy_from_slice(&vds_lba.to_le_bytes());
     s
 }
 

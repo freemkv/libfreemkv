@@ -349,6 +349,10 @@ fn h264_paff_pairs_come_from_the_slice_header() {
         d.core.open_field.is_none(),
         "a complete pair leaves no field open"
     );
+    let n = d.core.units;
+    d.push(B + 90_000, &field(false, 7, false));
+    d.push(B + 91_800, &field(true, 7, true));
+    assert_eq!(d.core.units, n + 2, "an IDR never closes a pair");
 }
 
 #[test]

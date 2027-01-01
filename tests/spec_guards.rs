@@ -306,17 +306,3 @@ fn hddvd_flag_is_pes_scrambling_control_of_every_pack() {
         "a system header's byte 20"
     );
 }
-
-/// KS-30: the boundary is the fixed 128th byte, not the end of the PES header.
-#[test]
-fn hddvd_clear_head_is_128_bytes() {
-    assert!(
-        KS_30_HDDVD_PACK_ENCRYPTION
-            .text
-            .contains("the first 128 bytes are called the Unencrypted Portion")
-    );
-    assert_eq!(
-        KS_31_HDDVD_CPI_EVIDENCE.kind,
-        libfreemkv::spec::QuoteKind::Evidence
-    );
-}

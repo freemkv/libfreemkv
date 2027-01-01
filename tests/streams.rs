@@ -162,7 +162,7 @@ fn open_input_m2ts_empty_path_errors() {
 }
 
 #[test]
-fn open_output_null_input_errors() {
+fn input_null_is_write_only() {
     let result = libfreemkv::input(
         "null://",
         &libfreemkv::InputOptions::default(),
@@ -285,25 +285,53 @@ fn m2ts_header_write_read() {
 fn m2ts_stream_write_read() {
     let dt = sample_disc_title();
 
-    // Write PES frames through M2tsStream to a Cursor
-    let output = Cursor::new(Vec::new());
-    let mut stream = M2tsStream::create(output, &dt).unwrap();
+    #[derive(Clone, Default)]
+    struct Shared(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl Write for Shared {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 
-    // Write some PES frames
+    // Write PES frames through M2tsStream, keeping the bytes.
+    let output = Shared::default();
+    let mut stream = M2tsStream::create(output.clone(), &dt).unwrap();
+
+    // Track 2 is the AC-3 audio.
     for i in 0..5u8 {
         let frame = libfreemkv::pes::PesFrame {
             discard_padding_ns: 0,
             coding: None,
             source: None,
-            track: 0,
+            track: 2,
             pts: i as i64 * 1_000_000,
-            keyframe: i == 0,
-            data: vec![i; 100],
+            keyframe: true,
+            data: vec![0xA0 + i; 100],
             duration_ns: None,
         };
         PesSink::write(&mut stream, &frame).unwrap();
     }
     PesSink::finish(&mut stream).unwrap();
+
+    // After the metadata header: BD source packets carrying every payload.
+    let bytes = output.0.lock().unwrap().clone();
+    let mut cursor = Cursor::new(bytes.as_slice());
+    libfreemkv::mux::meta::read_header(&mut cursor)
+        .unwrap()
+        .expect("metadata header");
+    let ts = &bytes[cursor.position() as usize..];
+    assert!(!ts.is_empty() && ts.len() % 192 == 0, "{} bytes", ts.len());
+    assert!(ts.chunks(192).all(|p| p[4] == 0x47));
+    for i in 0..5u8 {
+        assert!(
+            ts.windows(100).any(|w| w == [0xA0 + i; 100]),
+            "payload {i} missing"
+        );
+    }
 
     // Verify the info is correct
     let info = PesSink::info(&stream);
@@ -911,6 +939,14 @@ fn mkvstream_e2e_h264_produces_valid_mkv() {
     let tracks_needle = [0x16, 0x54, 0xAE, 0x6B];
     let has_tracks = data.windows(4).any(|w| w == tracks_needle);
     assert!(has_tracks, "output should contain Tracks element");
+
+    // A Cluster, and both frames' slices.
+    let holds = |needle: &[u8]| data.windows(needle.len()).any(|w| w == needle);
+    assert!(holds(&[0x1F, 0x43, 0xB6, 0x75]), "no Cluster");
+    assert!(holds(&[
+        0x65, 0x88, 0x84, 0x00, 0x21, 0xFF, 0xFE, 0xF6, 0xE2
+    ]));
+    assert!(holds(&[0x41, 0x9A, 0x00, 0x10, 0x20]));
 
     // Note: With the PES stream API, codec_privates are populated from the
     // DiscTitle at creation time, not extracted from ES data during write.

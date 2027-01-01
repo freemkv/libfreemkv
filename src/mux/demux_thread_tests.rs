@@ -156,6 +156,11 @@ fn halt_cancellation_sends_halted_not_eof() {
         )
         .unwrap();
         if close_first {
+            // Reach recv() first: the batch shows the worker is past its loop-top check.
+            pf_tx.send(Ok(vec![0u8; 192])).unwrap();
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("first batch");
+            std::thread::sleep(Duration::from_millis(50));
             halt.cancel();
             drop(pf_tx);
             let b = collect_batches(&rx, Duration::from_secs(5));
@@ -457,6 +462,34 @@ fn worker_exits_promptly_on_consumer_drop_during_empty_batches() {
     .unwrap();
     // An endless producer: it stops only once the worker is gone.
     std::thread::spawn(move || while pf_tx.send(Ok(empty_pkt.clone())).is_ok() {});
+    drop(rx);
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(dt); // joins the worker
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("worker must exit after consumer drop during empty batches");
+}
+
+// The same early-disconnect detection on the program-stream branch.
+#[test]
+fn ps_worker_exits_promptly_on_consumer_drop_during_empty_batches() {
+    let (pf_tx, pf_rx) = bounded::<std::io::Result<Vec<u8>>>(4);
+    let (rc_tx, _rc_rx) = bounded::<Vec<u8>>(4);
+    let (dt, rx) = DemuxThread::spawn_zero_copy(
+        pf_rx,
+        rc_tx,
+        (),
+        &crate::ctx::Ctx::default(),
+        None,
+        Some(super::super::ps::PsDemuxer::new()),
+    )
+    .unwrap();
+    // An endless producer: it stops only once the worker is gone.
+    std::thread::spawn(move || while pf_tx.send(Ok(vec![0u8; 2048])).is_ok() {});
     drop(rx);
 
     let (done_tx, done_rx) = std::sync::mpsc::channel();
