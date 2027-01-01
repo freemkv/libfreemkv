@@ -438,21 +438,20 @@ fn identify_master_enums_in(
     classes: &mut Classes<'_, '_>,
     budget: &mut u64,
 ) -> Vec<(&'static str, MasterEnum)> {
-    // First pass: collect every class's <clinit> ldc strings, keyed by the JVM
-    // INTERNAL name (`this_class`), not the zip entry name — binding classes
+    // First pass: collect the `<clinit>` strings of every class that fits a fingerprint, keyed
+    // by the JVM INTERNAL name (`this_class`), not the zip entry name — binding classes
     // reference enum constants as `getstatic <internal>.f`.
     let mut pool = CandidatePool::default();
     classes.for_each(budget, |zip_name, class| {
         let Some(ldcs) = clinit_ldc_strings(class) else {
             return;
         };
-        if ldcs.is_empty() {
+        if !FINGERPRINTS.iter().any(|fp| fp_matches(fp, &ldcs)) {
             return;
         }
         let key = class.this_class_name().unwrap_or(zip_name);
-        let matches_fp = FINGERPRINTS.iter().any(|fp| fp_matches(fp, &ldcs));
         if pool.insert(key, ldcs) {
-            if matches_fp && !pool.insert_fields(key, clinit_enum_field_names(class)) {
+            if !pool.insert_fields(key, clinit_enum_field_names(class)) {
                 tracing::warn!(
                     class = ?key,
                     bytes = pool.bytes,
@@ -461,7 +460,7 @@ fn identify_master_enums_in(
                 );
             }
         } else {
-            tracing::debug!(
+            tracing::warn!(
                 class = ?key,
                 classes = pool.by_class.len(),
                 bytes = pool.bytes,
@@ -554,56 +553,43 @@ fn clinit_enum_field_names(class: &super::class_reader::ClassFile) -> Vec<String
     out
 }
 
-// Walks `<clinit>` collecting every ldc/ldc_w String/Utf8 operand in order;
-// None if no `<clinit>`. Stops at MAX_CLINIT_LDC_STRINGS/MAX_CLINIT_LDC_BYTES
-// (decompressed work, not disc-file size); can't lose a real fingerprint match.
+/// Every ldc/ldc_w String/Utf8 operand of the class's `<clinit>`, in order; None without one.
+/// Stops at MAX_CLINIT_LDC_STRINGS / MAX_CLINIT_LDC_BYTES, which no real enum reaches.
 fn clinit_ldc_strings(class: &super::class_reader::ClassFile) -> Option<Vec<String>> {
-    let mut found = false;
+    let code = clinit(class)?;
     let mut out: Vec<String> = Vec::new();
     let mut out_bytes = 0usize;
-    for m in &class.methods {
-        let Some(name) = class.member_name(m) else {
-            continue;
-        };
-        if name != "<clinit>" {
+    for insn in code.instructions() {
+        if insn.opcode != LDC && insn.opcode != LDC_W {
             continue;
         }
-        found = true;
-        let Some(code) = m.code(&class.constant_pool) else {
+        let Some(idx) = insn.cp_index() else {
             continue;
         };
-        for insn in code.instructions() {
-            if insn.opcode != LDC && insn.opcode != LDC_W {
-                continue;
+        let resolved = match class.constant_pool.get(idx) {
+            Some(CpInfo::String { string_index }) => {
+                class.constant_pool.utf8(*string_index).map(str::to_string)
             }
-            let Some(idx) = insn.cp_index() else {
-                continue;
-            };
-            let resolved = match class.constant_pool.get(idx) {
-                Some(CpInfo::String { string_index }) => {
-                    class.constant_pool.utf8(*string_index).map(str::to_string)
-                }
-                Some(CpInfo::Utf8(s)) => Some(s.clone()),
-                _ => None,
-            };
-            if let Some(s) = resolved {
-                if out.len() >= MAX_CLINIT_LDC_STRINGS
-                    || out_bytes.saturating_add(s.len()) > MAX_CLINIT_LDC_BYTES
-                {
-                    tracing::debug!(
-                        class = ?class.this_class_name().unwrap_or(""),
-                        strings = out.len(),
-                        bytes = out_bytes,
-                        "deluxe: clinit ldc collection hit cap, truncating"
-                    );
-                    return Some(out);
-                }
-                out_bytes += s.len();
-                out.push(s);
+            Some(CpInfo::Utf8(s)) => Some(s.clone()),
+            _ => None,
+        };
+        if let Some(s) = resolved {
+            if out.len() >= MAX_CLINIT_LDC_STRINGS
+                || out_bytes.saturating_add(s.len()) > MAX_CLINIT_LDC_BYTES
+            {
+                tracing::debug!(
+                    class = ?class.this_class_name().unwrap_or(""),
+                    strings = out.len(),
+                    bytes = out_bytes,
+                    "deluxe: clinit ldc collection hit cap, truncating"
+                );
+                break;
             }
+            out_bytes += s.len();
+            out.push(s);
         }
     }
-    if found { Some(out) } else { None }
+    Some(out)
 }
 
 // Whether a class's `<clinit>` ldc strings fit a fingerprint (prefix and count window).
@@ -1273,9 +1259,9 @@ impl MasterEnumTable {
         let mut by_class = HashMap::new();
         let mut by_kind = HashMap::new();
         for (kind, m) in enums {
-            // Binding classes reference constants by obfuscated field name
-            // (`getstatic <enum>.a`), so the resolver keys on captured `putstatic`
-            // field names (`m.fields`); a synthetic test enum falls back to values.
+            // Binding classes use obfuscated field names (`getstatic <enum>.a`), so the resolver
+            // keys on the captured `putstatic` names (`m.fields`). An enum with none captured
+            // (see [`MasterEnum::fields`]) falls back to its values.
             let keys: &[String] = if m.fields.is_empty() {
                 &m.values
             } else {
