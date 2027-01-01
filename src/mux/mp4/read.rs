@@ -112,6 +112,13 @@ impl<R: Read + Seek> Mp4Reader<R> {
         let mut traks = find_boxes_capped(&moov, b"trak", MAX_TRACKS);
         // Mapped tracks first (stable), so an unmapped one never shifts their index or PID.
         traks.sort_by_cached_key(|t| !mapped_entry(t));
+        // A trak with too large a size swallows the ones after it.
+        let swallowed =
+            (traks.iter()).any(|t| find_box(t, b"trak").is_some() || hides(t, &[b"trak"]));
+        if swallowed || hides(&moov, &[b"trak", b"mdia"]) {
+            tracing::warn!("mp4: a damaged box in moov hides the tracks after it");
+            damage.hit(0);
+        }
         for trak in traks {
             // `find_boxes_capped` yields at most MAX_TRACKS matches, so `track_idx`
             // never reaches MAX_TRACKS here (old runtime `break` was dead). Assert the
@@ -212,11 +219,19 @@ impl<R: Read + Seek> Mp4Reader<R> {
                     tracing::warn!(track = track_idx, "mp4: text or subtitle track is not read");
                     continue;
                 }
-                _ => {
+                Some(_) => {
                     tracing::debug!(
                         track = track_idx,
                         "mp4: non-audio/video handler, skipping track"
                     );
+                    continue;
+                }
+                None => {
+                    tracing::warn!(
+                        track = track_idx,
+                        "mp4: mdia has no readable hdlr, dropping track"
+                    );
+                    damage.hit(declared_bytes(stbl, file_len));
                     continue;
                 }
             };
@@ -239,6 +254,17 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 title.streams.push(stream);
                 codec_privates.push(config);
                 continue;
+            }
+            if !table.present {
+                // Without samples in `stts` either, the track is merely empty.
+                let timed = find_box(stbl, b"stts").map_or(0, stts_samples);
+                if timed > 0 || !unread_tail(stbl).is_empty() {
+                    tracing::warn!(
+                        track = track_idx,
+                        "mp4: no readable sample size table; track has no samples"
+                    );
+                    damage.hit(0);
+                }
             }
             let budget = if table.fixed {
                 fixed_left.min(table_left)
@@ -385,7 +411,28 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 );
                 damage.hit(0);
             }
-            let sync = find_box(stbl, b"stss").map(|b| parse_stss(b, n));
+            let stss = find_box(stbl, b"stss");
+            let mut sync = stss.map(|b| parse_stss(b, n));
+            if let (Some(b), Some(set)) = (stss, &mut sync) {
+                let held = b.len().saturating_sub(8) / 4;
+                if b.len() < 8 || held < (be32(b, 4) as usize).min(n) {
+                    tracing::warn!(
+                        track = track_idx,
+                        "mp4: stss is cut short; sync samples are missing"
+                    );
+                    damage.hit(0);
+                    // Decoding starts at the first sample; without one sync sample a sink
+                    // that waits for a keyframe stores nothing.
+                    set.insert(1);
+                }
+            }
+            if hides(stbl, &[b"stss", b"ctts"]) {
+                tracing::warn!(
+                    track = track_idx,
+                    "mp4: a damaged box hides sync or composition times"
+                );
+                damage.hit(0);
+            }
 
             // ticks → ns, saturating: a crafted tiny timescale + huge stts deltas can
             // push the i128 quotient past i64::MAX; wrapping it would silently corrupt
@@ -630,55 +677,54 @@ fn find_box<'a>(payload: &'a [u8], want: &[u8; 4]) -> Option<&'a [u8]> {
 fn find_boxes_capped<'a>(payload: &'a [u8], want: &[u8; 4], cap: usize) -> Vec<&'a [u8]> {
     let mut out = Vec::new();
     let mut pos = 0;
-    while pos + 8 <= payload.len() && out.len() < cap {
-        let size32 = u32::from_be_bytes([
-            payload[pos],
-            payload[pos + 1],
-            payload[pos + 2],
-            payload[pos + 3],
-        ]) as usize;
-        let bt = [
-            payload[pos + 4],
-            payload[pos + 5],
-            payload[pos + 6],
-            payload[pos + 7],
-        ];
-        // ISO/IEC 14496-12 §4.2: size==1 → 64-bit largesize after the type
-        // (16-byte header); size==0 → box runs to the payload end. The child
-        // scan must honour both or a largesize sibling ends the walk early.
-        let (box_size, header_len) = match size32 {
-            1 => {
-                if pos + 16 > payload.len() {
-                    break;
-                }
-                let large = u64::from_be_bytes([
-                    payload[pos + 8],
-                    payload[pos + 9],
-                    payload[pos + 10],
-                    payload[pos + 11],
-                    payload[pos + 12],
-                    payload[pos + 13],
-                    payload[pos + 14],
-                    payload[pos + 15],
-                ]) as usize;
-                (large, 16usize)
-            }
-            0 => (payload.len() - pos, 8usize),
-            n => (n, 8usize),
-        };
-        // checked_add: `box_size` is an attacker-controlled 64-bit largesize cast to
-        // usize; near usize::MAX at nonzero `pos`, plain `pos + box_size` wraps past the
-        // guard (release panic on slice / infinite advance). Compute `end` once, reuse it.
-        let end = match pos.checked_add(box_size) {
-            Some(end) if box_size >= header_len && end <= payload.len() => end,
-            _ => break,
-        };
-        if &bt == want {
-            out.push(&payload[pos + header_len..end]);
+    while out.len() < cap
+        && let Some((kind, body, end)) = child_at(payload, pos)
+    {
+        if &kind == want {
+            out.push(body);
         }
         pos = end;
     }
     out
+}
+
+// The child box at `pos`: its type, its payload and where it ends. `None` at the end, or when
+// its size (ISO/IEC 14496-12 4.2: 1 = 64-bit, 0 = to the end) is below its header or past
+// `payload`. Checked arithmetic: a 64-bit size near the maximum must not wrap.
+fn child_at(payload: &[u8], pos: usize) -> Option<([u8; 4], &[u8], usize)> {
+    let head = payload.get(pos..pos.checked_add(8)?)?;
+    let (size, header) = match be32(head, 0) {
+        1 => {
+            let large = payload.get(pos + 8..pos + 16)?;
+            let large = (u64::from(be32(large, 0)) << 32) | u64::from(be32(large, 4));
+            (usize::try_from(large).ok()?, 16)
+        }
+        0 => (payload.len() - pos, 8),
+        n => (n as usize, 8),
+    };
+    let end = pos.checked_add(size)?;
+    if size < header || end > payload.len() {
+        return None;
+    }
+    let kind = [head[4], head[5], head[6], head[7]];
+    Some((kind, &payload[pos + header..end], end))
+}
+
+// What the walk of `payload` cannot reach: everything from the first child with an impossible
+// size. Fewer than 8 trailing bytes are padding.
+fn unread_tail(payload: &[u8]) -> &[u8] {
+    let mut pos = 0;
+    while let Some((_, _, end)) = child_at(payload, pos) {
+        pos = end;
+    }
+    let tail = &payload[pos..];
+    if tail.len() < 8 { &[] } else { tail }
+}
+
+// Whether the unreachable part of `payload` names one of `kinds`.
+fn hides(payload: &[u8], kinds: &[&[u8; 4]]) -> bool {
+    let tail = unread_tail(payload);
+    (kinds.iter()).any(|k| memchr::memmem::find(tail, k.as_slice()).is_some())
 }
 
 fn be32(b: &[u8], o: usize) -> u32 {
@@ -1360,6 +1406,8 @@ struct SizeTable<'a> {
     compact: bool,
     // One size for every sample: the count is not backed by a table.
     fixed: bool,
+    // A whole `stsz`/`stz2` header was found.
+    present: bool,
     declared: usize,
     held: usize,
 }
@@ -1386,6 +1434,7 @@ impl<'a> SizeTable<'a> {
             body,
             compact,
             fixed,
+            present: body.len() >= 12,
             declared,
             held,
         }
