@@ -250,6 +250,8 @@ fn no_colour_element_measures_nothing() {
     let v = video_with(&dims(1920, 1080), &[]);
     assert_eq!(v.measured_cicp, None);
     assert_eq!(v.hdr, HdrFormat::Sdr);
+    assert_eq!(v.color_space, ColorSpace::Unknown);
+    assert_eq!(crate::mux::mkv::cicp_for_video(&v), (2, 2, 2, 1));
 }
 
 #[test]
@@ -647,19 +649,26 @@ fn events_with<'a>(
 
 #[test]
 fn a_dts_hd_track_is_told_apart_by_its_generated_name() {
-    for (name, want) in [
-        ("DTS-HD Master Audio 5.1", Codec::DtsHdMa),
-        ("DTS-HD Master Audio", Codec::DtsHdMa),
-        ("DTS-HD High Resolution 7.1", Codec::DtsHdHr),
-        ("DTS Express 2.0", Codec::DtsHdHr),
-        ("DTS 5.1", Codec::Dts),
-        ("", Codec::Dts),
-        ("DTS-HD Master Audiophile", Codec::Dts),
+    for (name, want, secondary) in [
+        ("DTS-HD Master Audio 5.1", Codec::DtsHdMa, false),
+        ("DTS-HD Master Audio", Codec::DtsHdMa, false),
+        ("DTS-HD High Resolution 7.1", Codec::DtsHdHr, false),
+        ("DTS Express 2.0", Codec::DtsHdHr, true),
+        ("DTS 5.1", Codec::Dts, false),
+        ("", Codec::Dts, false),
+        ("DTS-HD Master Audiophile", Codec::Dts, false),
+        ("(US) DTS-HD Master Audio 5.1", Codec::DtsHdMa, false),
+        ("(Latin America) DTS Express 2.0", Codec::DtsHdHr, true),
+        ("(US) DTS 5.1", Codec::Dts, false),
+        ("(Commentary)", Codec::Dts, false),
     ] {
         let extra = string(ebml::TRACK_NAME, name);
         let s = open(mkv(&[entry(1, 2, ebml::CODEC_DTS, &extra)], &[]));
         match &s.info().streams[0] {
-            Stream::Audio(a) => assert_eq!(a.codec, want, "{name:?}"),
+            Stream::Audio(a) => {
+                assert_eq!(a.codec, want, "{name:?}");
+                assert_eq!(a.secondary, secondary, "{name:?}");
+            }
             other => panic!("expected audio, got {other:?}"),
         }
     }
@@ -1245,4 +1254,185 @@ fn refused_frames_share_one_budget_per_file() {
     assert_eq!(s.errors(), 6);
     let inflated = INFLATED_BYTES.with(|c| c.get());
     assert!(inflated <= 192 << 20, "{inflated}");
+}
+
+// A cut before the first frame is a damaged file, never an empty title to skip.
+#[test]
+fn a_source_cut_before_its_first_frame_is_invalid() {
+    let (whole, _) = sized_segment(true);
+    let cluster_id = [0x1F, 0x43, 0xB6, 0x75];
+    let at = whole.windows(4).position(|w| w == cluster_id).unwrap();
+    for cut in [at, at + 2] {
+        let mut s = open(whole[..cut].to_vec());
+        let e = s.read().unwrap_err();
+        assert_eq!(
+            crate::error::error_code(&e),
+            Some(crate::error::E_MKV_SOURCE_INVALID),
+            "cut {cut}"
+        );
+        assert!(!crate::error::is_skippable_title_stub(&e));
+        assert_eq!(s.errors(), 1, "cut {cut}");
+        assert!(s.read().unwrap().is_none(), "cut {cut}");
+    }
+    let mut s = open(mkv(&[entry(1, 2, ebml::CODEC_AC3, &[])], &[]));
+    assert!(s.read().unwrap().is_none());
+    assert_eq!(s.errors(), 0);
+}
+
+// A Xiph lace declaring 200 bytes for its first frame, with 4 in all.
+const BAD_LACE: [u8; 10] = [0x81, 0, 0, 0x82, 0x01, 0xC8, 0xAA, 0xBB, 0xCC, 0xDD];
+
+#[test]
+fn a_file_whose_only_block_is_dropped_is_invalid() {
+    let cluster = cluster_of(&[&BAD_LACE]);
+    let mut s = open(mkv(&[entry(1, 2, ebml::CODEC_AC3, &[])], &cluster));
+    let e = s.read().unwrap_err();
+    assert_eq!(
+        crate::error::error_code(&e),
+        Some(crate::error::E_MKV_SOURCE_INVALID)
+    );
+    assert!(s.read().unwrap().is_none());
+    assert_eq!(s.errors(), 1);
+}
+
+#[test]
+fn a_damaged_block_group_costs_only_itself() {
+    let block = el(ebml::BLOCK, &[0x81, 0, 0, 0, 0x42]);
+    let nine = [0u8; 9];
+    let groups = [
+        [block.clone(), el(ebml::BLOCK_DURATION, &nine)].concat(),
+        [block.clone(), el(ebml::DISCARD_PADDING, &nine)].concat(),
+        // A child running past the group, one of unknown size, a zero ID byte.
+        [block.clone(), vec![0xEC, 0x85]].concat(),
+        [block.clone(), vec![0xEC, 0xFF]].concat(),
+        [block, vec![0x00]].concat(),
+        // Only a child header cut off by the group's end.
+        vec![0x9B],
+    ];
+    for (i, body) in groups.iter().enumerate() {
+        let mut cluster = cluster_of(&[&[0x81, 0, 0, 0x80, 0x11]]);
+        cluster.extend(el(ebml::BLOCK_GROUP, body));
+        cluster.extend(el(ebml::SIMPLE_BLOCK, &[0x81, 0, 0, 0x80, 0x22]));
+        let mut s = open(mkv(&[entry(1, 2, ebml::CODEC_AC3, &[])], &cluster));
+        let frames = drain_all(&mut s);
+        let payloads: Vec<&[u8]> = frames.iter().map(|f| f.data.as_slice()).collect();
+        assert_eq!(payloads, [[0x11], [0x22]], "group {i}");
+        let lost = (s.errors(), s.lost_bytes());
+        assert_eq!(lost, (1, body.len() as u64), "group {i}");
+    }
+}
+
+#[test]
+fn a_bad_lace_in_a_block_group_is_counted_once() {
+    let body = [
+        el(ebml::BLOCK, &BAD_LACE),
+        el(ebml::BLOCK_ADDITIONS, &[0; 4]),
+    ]
+    .concat();
+    let mut cluster = cluster_of(&[]);
+    cluster.extend(el(ebml::BLOCK_GROUP, &body));
+    cluster.extend(el(ebml::SIMPLE_BLOCK, &[0x81, 0, 0, 0x80, 0x22]));
+    let mut s = open(mkv(&[entry(1, 2, ebml::CODEC_AC3, &[])], &cluster));
+    let frames = drain_all(&mut s);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].data, [0x22]);
+    assert_eq!((s.errors(), s.lost_bytes()), (1, body.len() as u64));
+}
+
+#[test]
+fn text_that_is_not_utf8_is_left_out_not_fatal() {
+    let mut bytes = el(ebml::EBML, &[]);
+    ebml::write_id(&mut bytes, ebml::SEGMENT).unwrap();
+    ebml::write_unknown_size(&mut bytes).unwrap();
+    bytes.extend(el(ebml::INFO, &el(ebml::TITLE, b"Caf\xE9")));
+    let name = el(ebml::TRACK_NAME, b"Fran\xE7ais");
+    bytes.extend(el(ebml::TRACKS, &entry(1, 2, ebml::CODEC_AC3, &name)));
+    bytes.extend(cluster_of(&[&[0x81, 0, 0, 0x80, 1]]));
+
+    let file = Cursor::new(bytes.clone());
+    let (opened, events) = crate::testlog::capture(|| MkvStream::open(file));
+    let mut s = opened.expect("opens");
+    assert_eq!(events_with(&events, "is not UTF-8").len(), 2);
+    match &s.info().streams[0] {
+        Stream::Audio(a) => assert_eq!(a.label.to_string(), ""),
+        other => panic!("expected audio, got {other:?}"),
+    }
+    let probe = probe_mkv(Cursor::new(bytes)).expect("probes");
+    assert_eq!(probe.title, None);
+    assert_eq!(drain_all(&mut s).len(), 1);
+    assert_eq!(s.errors(), 0);
+}
+
+#[test]
+fn control_characters_in_mkv_text_are_escaped() {
+    let hostile = "\u{1b}]0;x\u{7}";
+    let mut bytes = el(ebml::EBML, &[]);
+    ebml::write_id(&mut bytes, ebml::SEGMENT).unwrap();
+    ebml::write_unknown_size(&mut bytes).unwrap();
+    let info = [
+        string(ebml::TITLE, hostile),
+        string(ebml::MUXING_APP, hostile),
+    ]
+    .concat();
+    bytes.extend(el(ebml::INFO, &info));
+    let tracks = [
+        entry(1, 2, ebml::CODEC_AC3, &string(ebml::TRACK_NAME, hostile)),
+        entry(2, 2, hostile, &[]),
+        entry(3, 2, ebml::CODEC_AC3, &string(ebml::TRACK_NAME, "Français")),
+    ]
+    .concat();
+    bytes.extend(el(ebml::TRACKS, &tracks));
+    let display = el(ebml::CHAPTER_DISPLAY, &string(ebml::CHAP_STRING, hostile));
+    let edition = el(ebml::EDITION_ENTRY, &el(ebml::CHAPTER_ATOM, &display));
+    bytes.extend(el(ebml::CHAPTERS, &edition));
+
+    let s = open(bytes.clone());
+    let info = s.info();
+    let labels: Vec<String> = info
+        .streams
+        .iter()
+        .map(|s| match s {
+            Stream::Audio(a) => a.label.to_string(),
+            other => panic!("expected audio, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(labels[2], "Français");
+    let probe = probe_mkv(Cursor::new(bytes)).expect("probes");
+    let texts = [
+        info.playlist.clone(),
+        info.chapters[0].name.clone(),
+        labels[0].clone(),
+        probe.title.expect("title"),
+        probe.muxing_app.expect("app"),
+        probe.tracks[1].codec_id.clone(),
+    ];
+    for text in &texts {
+        assert!(!text.chars().any(char::is_control), "{text:?}");
+    }
+}
+
+// Frames that inflate far past what they yield are charged for the difference.
+#[test]
+fn frames_that_inflate_for_nothing_share_the_budget() {
+    let list = [
+        encoding(0, 0, &[]),
+        encoding(1, 0, &[]),
+        encoding(2, 0, &[]),
+    ]
+    .concat();
+    let enc = el(CONTENT_ENCODINGS, &list);
+    let mut mid = zlib(b"x");
+    mid.resize(mid.len() + (32 << 20), 0);
+    let mut block = vec![0x81, 0x00, 0x00, 0x80];
+    block.extend(zlib(&zlib(&mid)));
+    let bytes = mkv(
+        &[entry(1, 17, ebml::CODEC_VOBSUB, &enc)],
+        &cluster_of(&[&block[..]; 12]),
+    );
+    let mut s = open(bytes);
+    INFLATED_BYTES.with(|c| c.set(0));
+    drain_all(&mut s);
+    let inflated = INFLATED_BYTES.with(|c| c.get());
+    assert!(inflated <= 192 << 20, "{inflated}");
+    assert_eq!(s.errors(), 8);
 }

@@ -1294,3 +1294,29 @@ fn write_owned_matches_write_for_repacked_audio() {
         assert!(!pes_times(&ts, 0x1100).is_empty());
     }
 }
+
+// WMV3 is VC-1 Simple/Main profile: no start codes, so M2TS cannot carry it.
+#[test]
+fn wmv3_video_is_left_out_and_reported() {
+    for (fourcc, refusal, carried) in [
+        (
+            b"WMV3",
+            Some(crate::mux::fit::SkipReason::UnmappableVideo),
+            1,
+        ),
+        (b"WVC1", None, 2),
+    ] {
+        let mut cp = vec![0u8; 40];
+        cp[16..20].copy_from_slice(fourcc);
+        let mut title = make_title();
+        if let DiscStream::Video(v) = &mut title.streams[0] {
+            v.codec = Codec::Vc1;
+        }
+        title.streams.push(ac3_audio(0x1100));
+        title.codec_privates = vec![Some(cp), None];
+        assert_eq!(fit_refusal(&title, 0), refusal, "{fourcc:?}");
+        let data = [vec![0, 0, 1, 0x0D, 1, 2], vec![0x0B, 0x77, 1, 2]];
+        let (pids, _) = mux_one_frame_each(&title, &data);
+        assert_eq!(pids.len(), carried, "{fourcc:?}");
+    }
+}

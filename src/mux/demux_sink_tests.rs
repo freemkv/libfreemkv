@@ -2547,3 +2547,29 @@ fn chapters_keep_their_times_on_a_source_clock() {
         assert!(file.contains("00:01:02.500"), "{file}");
     }
 }
+
+// WMV3 packets have no start codes, so the file written cannot be split into pictures.
+#[test]
+fn wmv3_without_start_codes_is_reported() {
+    for (fourcc, undelivered) in [(b"WMV3", vec![0usize]), (b"WVC1", vec![])] {
+        let mut cp = vec![0u8; 40];
+        cp[16..20].copy_from_slice(fourcc);
+        let title = title_with(vec![video_stream(Codec::Vc1)], vec![Some(cp)]);
+        let dir = tempdir();
+        let mut sink = DemuxSink::create(&dir, &title, &DemuxOptions::default()).unwrap();
+        sink.write(&PesFrame {
+            discard_padding_ns: 0,
+            coding: None,
+            source: None,
+            track: 0,
+            pts: 0,
+            keyframe: true,
+            data: vec![0, 0, 1, 0x0D, 1, 2],
+            duration_ns: None,
+        })
+        .unwrap();
+        sink.finish().unwrap();
+        assert_eq!(sink.undelivered_streams(), undelivered, "{fourcc:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

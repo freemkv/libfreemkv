@@ -905,3 +905,79 @@ fn a_cut_off_m2ts_header_is_no_metadata() {
         Some(crate::error::E_NO_METADATA)
     );
 }
+
+// Sectors of zeros but for one crib-less pack at LBA 60,000 that no key opens.
+struct SealedPack(Vec<u8>);
+
+impl SectorSource for SealedPack {
+    fn capacity_sectors(&self) -> u32 {
+        200_000
+    }
+
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        _recovery: bool,
+    ) -> crate::error::Result<usize> {
+        let bytes = count as usize * 2048;
+        for (i, sector) in buf[..bytes].chunks_mut(2048).enumerate() {
+            if lba + i as u32 == 60_000 {
+                sector.copy_from_slice(&self.0);
+            } else {
+                sector.fill(0);
+            }
+        }
+        Ok(bytes)
+    }
+}
+
+// The diagnostics-only probe reads the sectors the mux then reads and counts.
+#[test]
+fn the_ac3_probe_does_not_count_what_the_mux_counts() {
+    // Spawns the prefetch producer, a Drive holder.
+    let _serial = crate::sector::prefetched::holder_test_lock();
+    let lost = || {
+        let ctx = crate::ctx::Ctx::default();
+        let policy = crate::sector::read_stage::ReadPolicy::Image { batch: 64 };
+        let sealed = crate::css::checkable_sectors(&[0x07, 0x5A, 0xC3, 0x10, 0x88], 1, 1).0;
+        let whole = [Extent {
+            start_lba: 0,
+            sector_count: 200_000,
+        }];
+        let one = vec![Extent {
+            start_lba: 60_000,
+            sector_count: 1,
+        }];
+        let mut title = aac_audio_title(0xBD80);
+        if let crate::disc::Stream::Audio(a) = &mut title.streams[0] {
+            a.codec = crate::disc::Codec::Ac3;
+        }
+        title.content_format = ContentFormat::DvdPs;
+        title.extents = one.clone();
+        let decrypting = crate::whole_disc::prepare_title(
+            Box::new(SealedPack(sealed)) as Box<dyn SectorSource>,
+            &whole,
+            DecryptKeys::None,
+            policy,
+            ContentFormat::DvdPs,
+            false,
+            &ctx,
+        )
+        .expect("reader builds");
+        let plan = super::IsoPlan {
+            extents: one.clone(),
+            full_extents: one,
+            policy,
+            format: ContentFormat::DvdPs,
+        };
+        let mut stream =
+            super::iso_pipeline_tail(decrypting, plan, title, &ctx).expect("pipeline builds");
+        while stream.read().expect("read").is_some() {}
+        stream.lost_bytes()
+    };
+    assert_eq!(lost(), 2048);
+    let (logged, _) = crate::testlog::capture(lost);
+    assert_eq!(logged, 2048, "with the probe's logging on");
+}
