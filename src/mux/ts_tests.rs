@@ -2564,3 +2564,58 @@ fn a_bounded_pes_intact_across_a_hole_is_kept() {
     assert_eq!(out[0].data.len(), 175 + 184);
     assert!(!out[0].discontinuity);
 }
+
+fn assert_one_video_on_1011(data: &[u8]) {
+    use crate::disc::Stream;
+    let streams = scan_streams(data).expect("the tables are found");
+    assert_eq!(streams.len(), 1);
+    assert!(matches!(&streams[0], Stream::Video(v) if v.pid == 0x1011));
+}
+
+// A private section: table_id 0x40, five bytes of body.
+const FOREIGN_SECTION: [u8; 8] = [0x40, 0x30, 0x05, 0x01, 0x02, 0x03, 0x04, 0x05];
+
+#[test]
+fn a_pmt_behind_another_section_is_found() {
+    let pmt = pmt_section(&[(0x1B, 0x1011)]);
+    let mut body = [0xFFu8; 184];
+    body[0] = 0x00; // pointer_field
+    body[1..9].copy_from_slice(&FOREIGN_SECTION);
+    body[9..9 + pmt.len()].copy_from_slice(&pmt);
+    let mut data = pat_packet(0x0100);
+    data.extend(bdts_packet(body, 0x0100, true));
+    assert_one_video_on_1011(&data);
+}
+
+#[test]
+fn a_pmt_header_split_across_packets_is_found() {
+    let pmt = pmt_section(&[(0x1B, 0x1011)]);
+    let mut head = [0xFFu8; 184];
+    head[0] = 181; // pointer_field: two bytes of the PMT fit
+    head[182..].copy_from_slice(&pmt[..2]);
+    let mut tail = [0xFFu8; 184];
+    tail[..pmt.len() - 2].copy_from_slice(&pmt[2..]);
+    let mut data = pat_packet(0x0100);
+    data.extend(bdts_packet(head, 0x0100, true));
+    data.extend(bdts_packet(tail, 0x0100, false));
+    assert_one_video_on_1011(&data);
+}
+
+// BD-ROM's secondary video PIDs (0x1B00-0x1B1F) beside a primary video.
+#[test]
+fn a_picture_in_picture_video_is_secondary() {
+    let mut data = pat_packet(0x0100);
+    data.extend(pmt_packet(0x0100, &[(0x1B, 0x1011), (0x1B, 0x1B00)]));
+    assert_eq!(secondary_flags(&data), vec![false, true]);
+}
+
+fn secondary_flags(data: &[u8]) -> Vec<bool> {
+    scan_streams(data)
+        .expect("the PMT parses")
+        .iter()
+        .filter_map(|s| match s {
+            crate::disc::Stream::Video(v) => Some(v.secondary),
+            _ => None,
+        })
+        .collect()
+}

@@ -1893,3 +1893,22 @@ fn a_field_pair_gets_a_delimiter_per_picture() {
     let out = h264_es(&[(true, au)]);
     assert_eq!(auds(&out[0]), 2, "{:02X?}", out[0]);
 }
+
+// Empty frames sharing one timestamp add no bytes and no time: the frame count caps them.
+#[test]
+fn the_start_up_hold_is_capped_by_frame_count() {
+    let mut sink = Vec::new();
+    let counters;
+    {
+        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID, AUDIO_PID]);
+        mux.set_video_codec(0, Codec::Mpeg2).unwrap();
+        mux.write_frame(0, 0, true, &mpeg2_es(true, 1, 3, false))
+            .unwrap();
+        for _ in 0..65_537 {
+            mux.write_frame(1, 10_000_000, false, &[]).unwrap();
+        }
+        mux.finish().unwrap();
+        counters = mux.dts_counters();
+    }
+    assert_eq!(counters.hold_overflow, 1, "65,536 frames held: released");
+}
