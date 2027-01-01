@@ -53,6 +53,14 @@ const MAX_CACHED_JAR_BYTES: usize = 128 * 1024 * 1024;
 // Cap on the jar bytes one scan reads from disc: real discs hold far less.
 const MAX_JAR_READ_BYTES: u64 = 1 << 30;
 
+// Cap on what one scan reads from jars to open them, cached ones too: each jar is opened a few
+// times, and the search for its directory can read it twice.
+const MAX_SCAN_OPEN_BYTES: u64 = if cfg!(test) {
+    128 << 20
+} else {
+    8 * MAX_JAR_READ_BYTES
+};
+
 // The package prefixes of the frameworks whose labels are read from jars.
 pub(super) const DBP_PREFIX: &str = "com/dbp/";
 pub(super) const DELUXE_PREFIX: &str = "com/bydeluxe/";
@@ -68,6 +76,10 @@ struct JarCache {
     spent: bool,
     // Per jar already opened: which of `FRAMEWORKS` it holds.
     frameworks: std::collections::HashMap<String, [bool; FRAMEWORKS.len()]>,
+    // Bytes this scan may still read to open jars.
+    opens_left: u64,
+    // Jars that were read whole and could not be opened.
+    unopenable: HashSet<String>,
 }
 
 impl Default for JarCache {
@@ -78,6 +90,8 @@ impl Default for JarCache {
             reads_left: MAX_JAR_READ_BYTES,
             spent: false,
             frameworks: Default::default(),
+            opens_left: MAX_SCAN_OPEN_BYTES,
+            unopenable: Default::default(),
         }
     }
 }
@@ -111,9 +125,53 @@ pub(crate) fn with_jar_cache<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+// What this scan may still read to open jars; no limit outside a scan.
+fn opens_left() -> u64 {
+    JAR_CACHE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .map_or(u64::MAX, |cache| cache.opens_left)
+    })
+}
+
+fn charge_open(n: u64) {
+    JAR_CACHE.with(|c| {
+        if let Some(cache) = c.borrow_mut().as_mut()
+            && cache.opens_left > 0
+        {
+            cache.opens_left = cache.opens_left.saturating_sub(n);
+            if cache.opens_left == 0 {
+                tracing::warn!(
+                    "jar: too much read to open jars; the remaining ones are not searched for labels"
+                );
+            }
+        }
+    })
+}
+
+fn unopenable(name: &str) -> bool {
+    JAR_CACHE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|cache| cache.unopenable.contains(name))
+    })
+}
+
+fn keep_unopenable(name: &str) {
+    JAR_CACHE.with(|c| {
+        if let Some(cache) = c.borrow_mut().as_mut() {
+            cache.unopenable.insert(name.to_string());
+        }
+    })
+}
+
 // Whether the scan's read budget has run out.
 fn read_budget_spent() -> bool {
-    JAR_CACHE.with(|c| c.borrow().as_ref().is_some_and(|cache| cache.spent))
+    JAR_CACHE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|cache| cache.spent || cache.opens_left == 0)
+    })
 }
 
 // Charge `n` bytes of disc reads to the scan's budget; false once it is spent.
@@ -183,7 +241,11 @@ fn open_within<'a, R: Read + Seek + 'a>(
     config: zip::read::Config,
     search: u64,
 ) -> Option<DiscJar<'a>> {
-    let left = Rc::new(Cell::new(Some(search.saturating_add(MAX_OPEN_READ_BYTES))));
+    let cap = search.saturating_add(MAX_OPEN_READ_BYTES).min(opens_left());
+    if cap == 0 {
+        return None;
+    }
+    let left = Rc::new(Cell::new(Some(cap)));
     let source: Box<dyn ReadSeek + 'a> = Box::new(Metered {
         source,
         left: left.clone(),
@@ -192,6 +254,7 @@ fn open_within<'a, R: Read + Seek + 'a>(
     if jar.is_none() && left.get() == Some(0) {
         tracing::warn!("jar: its directory costs too much to read; not opened");
     }
+    charge_open(cap - left.get().unwrap_or(0));
     left.set(None);
     jar
 }
@@ -228,6 +291,7 @@ fn load_jar(
     let headers = memchr::memmem::find_iter(bytes.as_ref(), CDFH_SIG);
     if headers.take(MAX_JAR_ENTRIES + 1).count() > MAX_JAR_ENTRIES {
         tracing::warn!(jar = ?entry.name, "jar: too many entries; not opened");
+        keep_unopenable(&entry.name);
         return None;
     }
     JAR_CACHE.with(|c| {
@@ -343,7 +407,9 @@ where
         .iter()
         .filter(|e| is_jar(e) && !skip(&e.name))
     {
-        let src: Option<(Box<dyn ReadSeek + '_>, Option<u64>)> = if entry.size <= in_memory_max {
+        let src: Option<(Box<dyn ReadSeek + '_>, Option<u64>)> = if unopenable(&entry.name) {
+            None
+        } else if entry.size <= in_memory_max {
             load_jar(reader, udf, entry)
                 .map(|b| (Box::new(Cursor::new(b)) as Box<dyn ReadSeek>, None))
         } else {
@@ -359,6 +425,7 @@ where
         };
         // zip 9's offset detection reads the whole file: a jar on disc gets the offset
         // its EOCD already gave, so opening it reads only the central directory.
+        let whole = matches!(src, Some((_, None)));
         let mut archive = src.and_then(|(s, offset)| match offset {
             Some(at) => {
                 let known = zip::read::Config {
@@ -368,6 +435,10 @@ where
             }
             None => open_zip(s),
         });
+        // A failed in-place open is not recorded: the whole read may still work.
+        if whole && archive.is_none() {
+            keep_unopenable(&entry.name);
+        }
         // Later detectors answer from this, without opening the jar again.
         if let Some(a) = &archive
             && kept_frameworks(&entry.name).is_none()
@@ -733,10 +804,18 @@ pub fn any_jar_has_prefix(reader: &mut dyn SectorSource, udf: &UdfFs, prefix: &s
         .filter(|e| is_jar(e) && unopened.contains(&e.name))
     {
         // One that was opened in place gets a whole read; a smaller one has had it.
-        let whole = (e.size > DETECT_IN_MEMORY_JAR_BYTES && e.size <= IN_MEMORY_JAR_BYTES)
+        let whole = (!unopenable(&e.name)
+            && e.size > DETECT_IN_MEMORY_JAR_BYTES
+            && e.size <= IN_MEMORY_JAR_BYTES)
             .then(|| load_jar(reader, udf, e))
             .flatten()
-            .and_then(|b| open_zip(Cursor::new(b)));
+            .and_then(|b| {
+                let jar = open_zip(Cursor::new(b));
+                if jar.is_none() {
+                    keep_unopenable(&e.name);
+                }
+                jar
+            });
         if let Some(z) = whole {
             keep_frameworks(&e.name, &z);
             if has_path_prefix(&z, prefix) {
