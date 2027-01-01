@@ -1444,10 +1444,14 @@ impl DemuxSink {
             .enumerate()
             .filter_map(|(i, slot)| slot.as_ref().map(|_| i))
             .collect();
-        self.timeline.check_drops(
-            self.timeline.dropped_for(&persisted_tracks),
-            self.frames_mapped,
-        )?;
+        let steady: Vec<usize> = (persisted_tracks.iter().copied())
+            .filter(|&i| {
+                let t = self.tracks[i].as_ref();
+                t.is_some_and(|t| t.kind != TrackKind::Subtitle)
+            })
+            .collect();
+        self.timeline
+            .check_drops_of(&persisted_tracks, &steady, self.frames_mapped)?;
         // The zero of every file of this export, as the audio DELAY takes it.
         let zero = self.ref_first_pts_ns.unwrap_or(0);
         let timed = |t: &TrackOut| t.kind == TrackKind::Subtitle && t.first_pts_ns.is_some();
@@ -1588,6 +1592,19 @@ impl PesSink for DemuxSink {
                 .filter(|(_, t)| t.as_ref().is_some_and(|t| t.writer.unframed()))
                 .map(|(i, _)| i),
         );
+        // A sound track the clip marks emptied; an empty subtitle file is a normal result.
+        if self.finished {
+            let emptied = |i: usize, t: &TrackOut| {
+                t.kind == TrackKind::Audio
+                    && t.first_pts_ns.is_none()
+                    && self.timeline.dropped_for(&[i]) > 0
+            };
+            out.extend(
+                (self.tracks.iter().enumerate())
+                    .filter(|&(i, t)| t.as_ref().is_some_and(|t| emptied(i, t)))
+                    .map(|(i, _)| i),
+            );
+        }
         out.sort_unstable();
         out.dedup();
         out

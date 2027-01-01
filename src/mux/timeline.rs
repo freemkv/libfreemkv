@@ -82,8 +82,8 @@ pub(crate) struct SeamPlan {
     // Frames dropped (per track) for falling outside every clip's marks, or for predicting
     // from a picture that did. Counted so an unexpected volume is visible instead of silent.
     dropped: Vec<u64>,
-    // Per-track position: (clip index, last raw PTS seen). Each track crosses a join on its OWN
-    // frame, since overlap tails arrive after the next clip's video.
+    // Where each track is, and what it has shown so far (see `TrackPos`). Each track crosses a
+    // join on its OWN frame, since overlap tails arrive after the next clip's video.
     cursors: Vec<TrackPos>,
     /// Per clip: the first and last raw PTS kept, over all tracks.
     reached: Vec<Option<(i64, i64)>>,
@@ -355,8 +355,17 @@ impl SeamPlan {
         let reached: i128 = (self.reached.iter().flatten())
             .map(|&(a, b)| i128::from(b.saturating_sub(a)))
             .sum();
-        let covered = self.cursors.iter().map(|c| c.covered_ns).max().unwrap_or(0);
-        promised > 0 && reached * 10 >= promised * 9 && i128::from(covered) * 2 >= promised
+        promised > 0 && reached * 10 >= promised * 9 && self.covers_half(0..self.cursors.len())
+    }
+
+    // Whether one of `tracks` plays through half of what the marks select.
+    fn covers_half(&self, tracks: impl Iterator<Item = usize>) -> bool {
+        let covered = tracks
+            .filter_map(|t| self.cursors.get(t))
+            .map(|c| c.covered_ns)
+            .max()
+            .unwrap_or(0);
+        i128::from(covered) * 2 >= i128::from(self.promised_ns())
     }
 
     // Count pictures whose far time proves damaged because the track comes back to where it left.
@@ -843,6 +852,38 @@ impl TimelineContinuity {
             frames_written = written,
             "frames outside the playlist's clip marks were dropped"
         );
+        self.warn_damaged();
+        Ok(())
+    }
+
+    /// `check_drops` for a sink that writes only `tracks`, `steady` being those that are not
+    /// sparse subtitles. Marks that fit the title are right: a written track with little or
+    /// nothing inside them is short, not misplaced, and that is said.
+    pub(crate) fn check_drops_of(
+        &self,
+        tracks: &[usize],
+        steady: &[usize],
+        written: u64,
+    ) -> std::io::Result<()> {
+        let dropped = self.dropped_for(tracks);
+        let fit = (self.seams.as_ref()).filter(|p| dropped > written && p.marks_fit());
+        if let Some(p) = fit
+            && (written == 0 || (!steady.is_empty() && !p.covers_half(steady.iter().copied())))
+        {
+            tracing::warn!(
+                target: "mux",
+                dropped,
+                frames_written = written,
+                "most frames of the exported tracks lie outside the playlist's clip marks and \
+                 were left out"
+            );
+            self.warn_damaged();
+            return Ok(());
+        }
+        self.check_drops(dropped, written)
+    }
+
+    fn warn_damaged(&self) {
         let damaged = self.seams.as_ref().map_or(0, |p| p.damaged);
         if damaged > 0 {
             tracing::warn!(
@@ -852,7 +893,6 @@ impl TimelineContinuity {
                  from them"
             );
         }
-        Ok(())
     }
 
     // Map a raw PES PTS onto the output timeline, or `None` to drop the frame (only ever
