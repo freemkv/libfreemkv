@@ -33,7 +33,7 @@ pub(crate) const CLIP_START_TOLERANCE_NS: i64 = 250_000_000;
 
 /// MPLS 45 kHz tick → nanoseconds. PlayItem `in_time`/`out_time` are 45 kHz
 /// (`disc::Clip`, and `disc/bluray.rs` divides by 45000.0 for the same reason).
-fn mpls_ticks_to_ns(ticks: u32) -> i64 {
+pub(crate) fn mpls_ticks_to_ns(ticks: u32) -> i64 {
     // Rounded as the PES PTS is, so a picture exactly on a mark compares equal to it.
     crate::mux::codec::pts_to_ns(i64::from(ticks) * 2)
 }

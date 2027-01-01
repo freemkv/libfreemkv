@@ -1274,7 +1274,7 @@ impl MkvStream {
                 // Only marks on the PES clock place the origin (see `TimelineContinuity::with_clips`).
                 let in_ns = (self.disc_title.clips.first())
                     .filter(|c| c.marks_on_pes_clock)
-                    .map(|c| c.in_time as i64 * 1_000_000_000 / 45_000);
+                    .map(|c| super::timeline::mpls_ticks_to_ns(c.in_time));
                 let coding = frame.coding;
                 if let Mode::Write(WriteMode::Pending(p)) = &mut self.mode {
                     p.set_origin(frame.pts, in_ns);
