@@ -280,3 +280,27 @@ fn header_audio_only_title_is_neutral_not_panic() {
     assert_eq!(h.stream.codec, "unknown");
     assert_eq!((h.stream.width, h.stream.height), (0, 0));
 }
+
+// A 1440x1080 stream in the 1080 bucket states its own size and the 16:9 shape.
+#[test]
+fn the_header_states_the_coded_size() {
+    use crate::mux::decode_ts::test_es::{H264Sps, avcc};
+    let mut t = video_title(
+        Codec::H264,
+        Resolution::R1080p,
+        FrameRate::F24,
+        ColorSpace::Bt709,
+    );
+    let sps = H264Sps {
+        width_mbs: 90,
+        height_map_units: 68,
+        ..Default::default()
+    };
+    let cp = avcc(&sps.nal());
+    let (w, h) = crate::mux::decode_ts::coded_picture_size(Codec::H264, &cp).expect("SPS size");
+    assert_eq!(w, 1440);
+    t.codec_privates = vec![Some(cp)];
+    let header = MapHeader::from_title(&t, SourceInfo::default());
+    assert_eq!((header.stream.width, header.stream.height), (w, h));
+    assert_eq!(header.stream.dar, (1920, 1080));
+}

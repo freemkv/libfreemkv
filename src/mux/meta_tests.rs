@@ -738,3 +738,16 @@ fn a_non_finite_chapter_time_does_not_break_the_header() {
     let back = over_the_wire(&t);
     assert_eq!(back.chapters.len(), 1);
 }
+
+// Init data too large for the header is left out, so our own reader still takes it.
+#[test]
+fn an_oversized_codec_private_still_reads_back() {
+    let mut title = video_title(HdrFormat::Sdr, ColorSpace::Bt709);
+    title.codec_privates = vec![Some(vec![0xA5; 8 << 20])];
+    let mut bytes = Vec::new();
+    write_header(&mut bytes, &M2tsMeta::from_title(&title)).unwrap();
+    let back = read_header(&mut bytes.as_slice())
+        .expect("reads back")
+        .expect("a header");
+    assert_eq!(back.codec_privates()[0], None);
+}

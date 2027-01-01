@@ -313,3 +313,99 @@ fn a_reservation_fits_only_with_the_headroom_left() {
     assert!(reservation_fits(size, Some(exact - 1), 1));
     assert!(!reservation_fits(u64::MAX, Some(40 << 30), 0));
 }
+
+// The single-file output `scheme` names, at `path`.
+fn file_output<'a>(scheme: &str, path: &'a Path) -> PesOutput<'a> {
+    match scheme {
+        "mkv" => PesOutput::Mkv(path),
+        "mp4" => PesOutput::Mp4(path),
+        "mpg" => PesOutput::Mpg(path),
+        "m2ts" => PesOutput::M2ts(path),
+        "fvi" => PesOutput::Fvi(path),
+        "chapters" => PesOutput::Chapters(path),
+        "json" => PesOutput::Json(path),
+        other => panic!("not a file output: {other}"),
+    }
+}
+
+// The text outputs are flushed to storage, and say so to the mux.
+#[test]
+fn text_outputs_report_their_flush() {
+    let mut title = DiscTitle::empty();
+    title.streams = vec![mpeg2_video()];
+    title.chapters = vec![crate::disc::Chapter {
+        time_secs: 0.0,
+        name: "1".into(),
+    }];
+    let dir = tempfile::tempdir().unwrap();
+    for scheme in ["fvi", "chapters", "json"] {
+        let path = dir.path().join(format!("t.{scheme}"));
+        let flush = crate::io::FlushProgress::new(crate::halt::Liveness::new());
+        let halt = crate::halt::Halt::new();
+        let shared = OutputFlush {
+            progress: &flush,
+            halt: &halt,
+        };
+        let (mut sink, _) = file_output(scheme, &path)
+            .open(&title, None, Some(&shared))
+            .unwrap();
+        sink.finish().unwrap();
+        assert!(flush.progress().get() > 0, "{scheme}");
+        let len = std::fs::metadata(&path).unwrap().len();
+        assert_eq!(flush.bytes_total(), len, "{scheme}");
+    }
+}
+
+// Opening `out` over the input at `source` is refused and leaves `input` as it was.
+fn assert_refused(scheme: &str, out: &Path, source: &str, input: &Path) {
+    let mut title = DiscTitle::empty();
+    title.streams = vec![mpeg2_video()];
+    let source = SourceInfo {
+        path: source.to_string(),
+        ..Default::default()
+    };
+    let opened = file_output(scheme, out).open(&title, Some(&source), None);
+    let what = format!("{scheme} over {}", out.display());
+    let err = opened.err().unwrap_or_else(|| panic!("{what} opened"));
+    assert_eq!(
+        crate::error::error_code(&err),
+        Some(crate::error::E_STREAM_URL_INVALID),
+        "{what}: {err}"
+    );
+    assert_eq!(std::fs::read(input).unwrap(), b"source bytes", "{what}");
+}
+
+// A mux never truncates its own input, under whatever name the output gives it.
+#[test]
+fn an_output_never_overwrites_its_input() {
+    for scheme in ["mkv", "mp4", "mpg", "m2ts", "fvi", "chapters", "json"] {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("a.bin");
+        std::fs::write(&input, b"source bytes").unwrap();
+        let url = format!("m2ts://{}", input.display());
+        assert_refused(scheme, &input, &url, &input);
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&input, &link).unwrap();
+            assert_refused(scheme, &link, &url, &input);
+        }
+        let hard = dir.path().join("hard");
+        std::fs::hard_link(&input, &hard).unwrap();
+        assert_refused(scheme, &hard, &url, &input);
+        // Only a volume that folds case names the same file this way.
+        let upper = dir.path().join("A.BIN");
+        if std::fs::metadata(&upper).is_ok() {
+            assert_refused(scheme, &upper, &url, &input);
+        }
+
+        let disc = tempfile::tempdir().unwrap();
+        let url = format!("dir://{}", disc.path().display());
+        for inside in ["BDMV/STREAM/00001.m2ts", "SCAA/Unit_Key.inf"] {
+            let file = disc.path().join(inside);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, b"source bytes").unwrap();
+            assert_refused(scheme, &file, &url, &file);
+        }
+    }
+}

@@ -883,3 +883,25 @@ fn an_m2ts_header_over_one_mib_opens() {
         .unwrap_or_else(|e| panic!("the file opens: {e}"));
     assert_eq!(stream.info().chapters.len(), 4096);
 }
+
+// A file cut inside its FMKV header fails with a code, not a bare end of file.
+#[test]
+fn a_cut_off_m2ts_header_is_no_metadata() {
+    use crate::mux::meta::{M2tsMeta, write_header};
+    // Spawns the prefetch producer, a Drive holder.
+    let _serial = crate::sector::prefetched::holder_test_lock();
+    let mut header = Vec::new();
+    write_header(&mut header, &M2tsMeta::from_title(&aac_audio_title(0x1100))).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.m2ts");
+    std::fs::write(&path, &header[..20]).unwrap();
+    let url = format!("m2ts://{}", path.display());
+    let opened = input(&url, &Default::default(), &crate::ctx::Ctx::default());
+    let Err(e) = opened else {
+        panic!("a cut header opens nothing")
+    };
+    assert_eq!(
+        crate::error::error_code(&e),
+        Some(crate::error::E_NO_METADATA)
+    );
+}

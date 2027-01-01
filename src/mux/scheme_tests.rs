@@ -71,3 +71,10 @@ fn a_path_is_named_exactly_by_file_and_folder_targets() {
         assert_eq!(parsed.path().is_some(), named, "{url}");
     }
 }
+
+// `disk://` parses as `disc://`, so its name finds the same facts.
+#[test]
+fn the_disk_alias_is_found_by_name() {
+    assert!(SchemeInfo::by_name("disk").is_some());
+    assert_eq!(SchemeInfo::by_name("disk"), SchemeInfo::by_name("disc"));
+}

@@ -1820,7 +1820,7 @@ fn a_packet_cut_short_at_the_end_is_reported() {
 // A header that waits for bytes that never come takes the packets behind it with it.
 #[test]
 fn packets_behind_an_unfinished_header_at_the_end_are_reported() {
-    for id in [0xBB, 0xBC] {
+    for id in [0xBB, 0xBC, 0xBE] {
         let hidden = [
             0, 0, 1, id, 0xFF, 0xFF, 0xE1, 0xE1, 0, 0, 1, 0xC0, 0, 5, 0x80, 0, 0, 0x11, 0x22,
         ];
@@ -1894,5 +1894,22 @@ fn a_lost_nav_pack_at_an_interleaved_cell_change_leaves_its_gap() {
     packets.extend(nav_pack_ilvu(6, (1, 2), (1_800, 2_700), 2, (0, 0, 0)));
     packets.push(video(7 * SECTOR, 1_850));
     assert_eq!(kept(&mut nav, packets), vec![100, 1_850]);
+    assert_eq!(nav.joins, 0);
+}
+
+// The middle VOBU keeps its DSI but loses its PCI: its time is missing from the clock.
+#[test]
+fn a_lost_pci_leaves_its_gap() {
+    let cell = (1, 1);
+    let mut nav = one_extent(9);
+    let mut packets = Vec::new();
+    packets.extend(nav_pack_ilvu(0, cell, (0, 900), 2, (0, 0, 0)));
+    packets.push(video(SECTOR, 100));
+    let [_, dsi] = nav_pack_ilvu(3, cell, (900, 1_800), 2, (0, 0, 0));
+    packets.push(dsi);
+    packets.push(video(4 * SECTOR, 1_000));
+    packets.extend(nav_pack_ilvu(6, cell, (1_800, 2_700), 2, (0, 0, 0)));
+    packets.push(video(7 * SECTOR, 1_900));
+    assert_eq!(kept(&mut nav, packets), vec![100, 1_000, 1_900]);
     assert_eq!(nav.joins, 0);
 }

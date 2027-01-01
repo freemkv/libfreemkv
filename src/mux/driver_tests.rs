@@ -3563,3 +3563,152 @@ fn a_buffered_frame_costs_the_memory_it_holds() {
     };
     assert!(buffered_cost(&frame) >= 1 << 20);
 }
+
+// An H.264 main video and a secondary one whose frames, and so config, start at 10 s.
+struct LateVideoStream {
+    info: DiscTitle,
+    frames: std::collections::VecDeque<PesFrame>,
+    late_seen: bool,
+}
+
+// The SPS of the secondary video.
+fn late_video_sps() -> Vec<u8> {
+    crate::mux::decode_ts::test_es::H264Sps::default().nal()
+}
+
+impl LateVideoStream {
+    fn new() -> Self {
+        let mut info = LateAacStream::new().info;
+        let crate::disc::Stream::Video(main) = info.streams[0].clone() else {
+            unreachable!()
+        };
+        info.streams[1] = crate::disc::Stream::Video(crate::disc::VideoStream {
+            pid: 0x1B00,
+            secondary: true,
+            ..main
+        });
+        let frame = |track: usize, pts: i64| PesFrame {
+            discard_padding_ns: 0,
+            track,
+            pts,
+            keyframe: true,
+            data: vec![0, 0, 0, 2, 0x65, 0x88],
+            duration_ns: None,
+            source: None,
+            coding: None,
+        };
+        let mut frames = std::collections::VecDeque::new();
+        for i in 0..300i64 {
+            let pts = i * 40_000_000;
+            frames.push_back(frame(0, pts));
+            if pts >= 10_000_000_000 {
+                frames.push_back(frame(1, pts));
+            }
+        }
+        LateVideoStream {
+            info,
+            frames,
+            late_seen: false,
+        }
+    }
+}
+
+impl crate::pes::PesSource for LateVideoStream {
+    fn read(&mut self) -> std::io::Result<Option<PesFrame>> {
+        let f = self.frames.pop_front();
+        self.late_seen |= f.as_ref().is_some_and(|f| f.track == 1);
+        Ok(f)
+    }
+
+    fn info(&self) -> &DiscTitle {
+        &self.info
+    }
+
+    fn codec_private(&self, track: usize) -> Option<Vec<u8>> {
+        use crate::mux::decode_ts::test_es::{H264Sps, avcc};
+        match track {
+            0 => {
+                let main = H264Sps {
+                    width_mbs: 80,
+                    height_map_units: 45,
+                    ..Default::default()
+                };
+                Some(avcc(&main.nal()))
+            }
+            _ => self.late_seen.then(|| avcc(&late_video_sps())),
+        }
+    }
+}
+
+fn mux_to(src: impl PesSource + 'static, url: &str) -> MuxOutcome {
+    drive_mux(Box::new(src), url, &Ctx::default(), None, None).expect("muxes")
+}
+
+// An MKV reserves no room for a video config, so the track it arrives late for is named.
+#[test]
+fn a_late_secondary_video_config_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("mkv://{}", dir.path().join("o.mkv").display());
+    let out = mux_to(LateVideoStream::new(), &url);
+    assert!(out.completed);
+    assert_eq!(out.undelivered_streams, vec![1]);
+    let out = mux_to(LateVideoStream::new(), "null://");
+    assert!(out.undelivered_streams.is_empty());
+}
+
+// BD-TS carries the parameter sets in the stream, so a late config still goes in.
+#[test]
+fn a_late_secondary_video_config_reaches_m2ts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("o.m2ts");
+    let out = mux_to(
+        LateVideoStream::new(),
+        &format!("m2ts://{}", path.display()),
+    );
+    assert!(out.undelivered_streams.is_empty(), "{out:?}");
+    let mut nal = vec![0, 0, 1];
+    nal.extend(late_video_sps());
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(bytes.windows(nal.len()).any(|w| w == nal), "SPS missing");
+}
+
+// The FMKV header is already sent when a late config arrives, so the track is named.
+#[test]
+fn a_late_config_the_sink_refuses_is_reported() {
+    TEST_SINK.with(|s| *s.borrow_mut() = Some(Box::new(LateAacStream::new())));
+    let out = mux_to(LateAacStream::new(), "network://127.0.0.1:9");
+    TEST_SINK.with(|s| s.borrow_mut().take());
+    assert_eq!(out.undelivered_streams, vec![1]);
+}
+
+// `LateAacStream` whose audio changed its in-band config partway through.
+struct ChangingStream(LateAacStream);
+
+impl crate::pes::PesSource for ChangingStream {
+    fn read(&mut self) -> std::io::Result<Option<PesFrame>> {
+        crate::pes::PesSource::read(&mut self.0)
+    }
+
+    fn info(&self) -> &DiscTitle {
+        &self.0.info
+    }
+
+    fn codec_private(&self, track: usize) -> Option<Vec<u8>> {
+        crate::pes::PesSource::codec_private(&self.0, track)
+    }
+
+    fn config_changes(&self) -> Vec<(usize, u64)> {
+        vec![(1, 5)]
+    }
+}
+
+// Frames that do not match the track header make the file less than was planned.
+#[test]
+fn a_config_change_mid_track_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("mkv://{}", dir.path().join("o.mkv").display());
+    let out = mux_to(ChangingStream(LateAacStream::new()), &url);
+    assert_eq!(out.undelivered_streams, vec![1]);
+    let out = mux_to(ChangingStream(LateAacStream::new()), "null://");
+    assert!(out.undelivered_streams.is_empty());
+}

@@ -2707,3 +2707,31 @@ fn an_audio_pes_joined_across_a_hidden_hole_is_dropped() {
     assert_eq!(&out[0].data[..4], b"CCCC");
     assert!(out[0].discontinuity);
 }
+
+// The first payload ends with the PTS and DTS; the extension that says VC-1 follows.
+#[test]
+fn a_vc1_header_split_before_its_extension_is_still_video() {
+    let pid = 0x1011;
+    let mut demux = TsDemuxer::new(&[pid]);
+    let mut pes = vec![0x00, 0x00, 0x01, 0xFD, 0x03, 0xE8, 0x80, 0xC1, 0x0D];
+    pes.extend_from_slice(&[0x31, 0x00, 0x01, 0x00, 0x01]);
+    pes.extend_from_slice(&[0x11, 0x00, 0x01, 0x00, 0x01]);
+    pes.extend_from_slice(&[0x0F, 0x81, 0x55]);
+    pes.extend_from_slice(b"AAAA");
+    // An adaptation field leaves the first packet 19 payload bytes.
+    let head = 19;
+    let mut first = ts_payload_packet(pid, true, 0, &[]);
+    let at = BD_SOURCE_PACKET_BYTES - head;
+    first[7] = 0x30;
+    first[8] = (at - 9) as u8;
+    first[9] = 0x00;
+    first[10..at].fill(0xFF);
+    first[at..].copy_from_slice(&pes[..head]);
+    let mut out = demux.feed(&first);
+    out.extend(demux.feed(&ts_payload_packet(pid, false, 1, &pes[head..])));
+    out.extend(demux.feed(&ts_payload_packet(pid, true, 5, &pes_start(b"CCCC"))));
+    out.extend(demux.flush());
+    assert_eq!(out.len(), 1, "the truncated picture is not emitted");
+    assert_eq!(&out[0].data[..4], b"CCCC");
+    assert!(out[0].discontinuity);
+}

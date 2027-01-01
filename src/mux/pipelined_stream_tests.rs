@@ -1789,3 +1789,28 @@ fn an_hd_dvd_video_that_moves_resumes_at_a_keyframe() {
     // Two pictures dropped by the gate, and the move itself.
     assert_eq!(stream.errors(), 3);
 }
+
+// A DVD keeps every picture, the one its assembler still holds at EOF included.
+#[test]
+fn a_dvd_picture_flushed_at_eof_is_not_gated() {
+    let mut title = video_title(false);
+    title.content_format = crate::disc::ContentFormat::DvdPs;
+    if let Some(crate::disc::Stream::Video(v)) = title.streams.first_mut() {
+        v.pid = crate::mux::ps::DVD_VIDEO_PID;
+        v.codec = Codec::Mpeg2;
+    }
+    let parsers: Vec<(u16, Box<dyn CodecParser>)> =
+        vec![(crate::mux::ps::DVD_VIDEO_PID, Box::new(HeldDanglingParser))];
+    let (mut stream, tx) = make_stream(
+        title,
+        parsers,
+        vec![(crate::mux::ps::DVD_VIDEO_PID, 0usize)],
+    );
+    tx.send(DemuxBatch::Ps(vec![ext_packet(0xE0, vec![0, 0, 1, 0xB3])]))
+        .unwrap();
+    tx.send(DemuxBatch::Eof).unwrap();
+    let frame = stream.read().unwrap().expect("the held picture is kept");
+    assert_eq!(frame.data, b"P");
+    assert!(stream.read().unwrap().is_none());
+    assert_eq!(stream.errors(), 0);
+}

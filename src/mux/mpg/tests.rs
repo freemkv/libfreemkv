@@ -2795,3 +2795,36 @@ fn a_mapped_aac_stream_is_left_out_with_a_warning() {
     let s = scan::scan_streams(&ps).unwrap();
     assert!(s.iter().any(|s| matches!(s, DiscStream::Audio(_))), "{s:?}");
 }
+
+// The file carries one palette: a track with another one is named in the log.
+#[test]
+fn a_second_palette_is_reported() {
+    let two = Opts {
+        spu_tracks: 2,
+        ..Opts::default()
+    };
+    let warned = |fx: &Fx| {
+        let (_, events) = crate::testlog::capture(|| {
+            run(fx);
+        });
+        events
+            .iter()
+            .filter(|e| e.level == tracing::Level::WARN && e.message().contains("one palette"))
+            .count()
+    };
+    assert_eq!(warned(&fixture(&two)), 0, "equal palettes");
+    let mut fx = fixture(&two);
+    let other = crate::mux::codec::dvdsub::format_palette(&[[0, 0x40, 0x80, 0x80]; 16], 720, 576);
+    let second = fx
+        .title
+        .streams
+        .iter_mut()
+        .filter_map(|s| match s {
+            DiscStream::Subtitle(t) => Some(t),
+            _ => None,
+        })
+        .nth(1)
+        .expect("two subtitle tracks");
+    second.codec_data = Some(other.into());
+    assert_eq!(warned(&fx), 1);
+}

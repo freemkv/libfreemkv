@@ -2138,3 +2138,117 @@ fn sub_pack_times_count_from_the_first_picture() {
     assert_eq!(spu, vec![0x11; 3000]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn one_chapter() -> Vec<crate::disc::Chapter> {
+    vec![crate::disc::Chapter {
+        time_secs: 0.0,
+        name: "Opening".into(),
+    }]
+}
+
+// The chapters file and the `.idx` are flushed to storage like the track files.
+#[test]
+fn sidecars_report_their_flush() {
+    let mut chapters_only = title_with(Vec::new(), Vec::new());
+    chapters_only.chapters = one_chapter();
+    let idx_only = title_with(vec![subtitle_stream(Codec::DvdSub, "eng")], vec![None]);
+    for (title, ext) in [(chapters_only, "xml"), (idx_only, "idx")] {
+        let flush = crate::io::FlushProgress::new(crate::halt::Liveness::new());
+        let halt = crate::halt::Halt::new();
+        let shared = crate::mux::resolve::OutputFlush {
+            progress: &flush,
+            halt: &halt,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let opts = DemuxOptions::default();
+        let mut sink = DemuxSink::open(dir.path(), &title, &opts, Some(&shared)).unwrap();
+        sink.finish().unwrap();
+        assert!(!bytes_of(dir.path(), ext).is_empty(), "{ext}");
+        assert!(flush.progress().get() > 0, "{ext}");
+    }
+}
+
+// One file that cannot be finished costs neither the other tracks nor the chapters.
+#[test]
+fn a_failed_track_still_settles_the_others() {
+    let mut title = title_with(
+        vec![
+            video_stream(Codec::Mpeg2),
+            subtitle_stream(Codec::DvdSub, "eng"),
+            subtitle_stream(Codec::Pgs, "eng"),
+        ],
+        vec![None, None, None],
+    );
+    title.chapters = one_chapter();
+    let dir = tempfile::tempdir().unwrap();
+    let opts = DemuxOptions::default();
+    let mut sink = DemuxSink::create(dir.path(), &title, &opts).unwrap();
+    // A folder where the DvdSub `.idx` goes: that write fails.
+    let stem = DemuxSink::stem_for(&opts, 1, 0x1200, "eng", Codec::DvdSub);
+    std::fs::create_dir(dir.path().join(format!("{stem}.idx"))).unwrap();
+
+    sink.write(&PesFrame {
+        pts: 600_000_000_000,
+        ..plain_frame(vec![7; 100])
+    })
+    .unwrap();
+    sink.write(&PesFrame {
+        track: 1,
+        pts: 605_000_000_000,
+        ..plain_frame(vec![7; 100])
+    })
+    .unwrap();
+    sink.write(&PesFrame {
+        track: 2,
+        ..sup_frame(610_000_000_000, None, true)
+    })
+    .unwrap();
+
+    assert!(sink.finish().is_err());
+    assert_eq!(
+        sup_compositions(&bytes_of(dir.path(), "sup")),
+        [(900_000, 1), (1_350_000, 0)]
+    );
+    assert!(!bytes_of(dir.path(), "xml").is_empty(), "chapters");
+}
+
+// An export that cannot start leaves none of the files it had just made.
+#[test]
+fn a_failed_open_leaves_no_new_track_file() {
+    let title = title_with(
+        vec![
+            video_stream(Codec::Mpeg2),
+            subtitle_stream(Codec::Pgs, "eng"),
+        ],
+        vec![None, None],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("track01.sup")).unwrap();
+    let opts = DemuxOptions {
+        naming: Naming::Track,
+        ..Default::default()
+    };
+    assert!(DemuxSink::create(dir.path(), &title, &opts).is_err());
+    assert!(!dir.path().join("track00.m2v").exists());
+}
+
+// The disc's `.idx` header text adds settings, never entries or control characters.
+#[test]
+fn a_codec_private_cannot_add_idx_entries() {
+    let dir = tempdir();
+    let idx = dir.join("s.idx");
+    let private = b"size: 720x576\npalette: 000000, ffffff\nid: en, index: 0\ntimestamp: 00:00:01:000, filepos: 000000000\n\x1b]0;x\x07\n\0";
+    let mut w = VobSubWriter::new(idx.clone(), Some(private), "eng");
+    w.finish(&mut Vec::new()).unwrap();
+    let text = std::fs::read_to_string(&idx).unwrap();
+    let starting = |p: &str| text.lines().filter(|l| l.starts_with(p)).count();
+    assert_eq!(starting("id:"), 1, "{text:?}");
+    assert_eq!(starting("timestamp:"), 0, "{text:?}");
+    assert_eq!(starting("size: 720x576"), 1, "{text:?}");
+    assert_eq!(starting("palette: 000000, ffffff"), 1, "{text:?}");
+    assert!(
+        text.chars().all(|c| c == '\n' || !c.is_control()),
+        "{text:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
