@@ -1041,8 +1041,8 @@ struct FlagInterlacedFixup {
     /// `(offset, len)` of the `FieldOrder` element, or of a same-size Void reserved for it
     /// when no order was known up-front. Void'd on a demotion; filled on a promotion.
     field_order_span: Option<(u64, u64)>,
-    /// A FieldOrder (not the reserve) was written up-front.
-    field_order_written: bool,
+    /// The FieldOrder written up-front, if any (else the span is the reserve).
+    initial_field_order: Option<u8>,
     /// The value written up-front (`true` = interlaced), so `finish()` rewrites
     /// only when the majority actually disagrees.
     initial_interlaced: bool,
@@ -1064,7 +1064,7 @@ struct InterlacedRewrite {
     final_interlaced: bool,
     /// `(offset, len)` of the up-front FieldOrder element, Void'd on a demotion.
     field_order_span: Option<(u64, u64)>,
-    /// Majority field order to write into the reserved span (interlaced, none up-front).
+    /// Majority field order to write into the span (interlaced, and not already there).
     field_order: Option<u8>,
     /// FlagInterlaced differs from the value written up-front.
     changed: bool,
@@ -1555,7 +1555,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                     FlagInterlacedFixup {
                         value_offset: flag_offset,
                         field_order_span,
-                        field_order_written,
+                        initial_field_order: field_order_written.then_some(track.field_order),
                         initial_interlaced: track.interlaced,
                         progressive_pics: 0,
                         interlaced_pics: 0,
@@ -2642,14 +2642,22 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 // Interlaced only on a strict majority — a tie stays progressive so
                 // a mostly-progressive title is not needlessly deinterlaced.
                 let final_interlaced = f.interlaced_pics > f.progressive_pics;
-                // Interlaced with no order written up-front: fill the reserve (strict majority).
-                let field_order = (final_interlaced && !f.field_order_written)
-                    .then(|| match f.tff_pics.cmp(&f.bff_pics) {
-                        std::cmp::Ordering::Greater => Some(ebml::FIELD_ORDER_TFF),
-                        std::cmp::Ordering::Less => Some(ebml::FIELD_ORDER_BFF),
-                        std::cmp::Ordering::Equal => None,
-                    })
-                    .flatten();
+                // The majority order, when it is not the one in the header. A tie keeps that.
+                let majority = match f.tff_pics.cmp(&f.bff_pics) {
+                    std::cmp::Ordering::Greater => Some(ebml::FIELD_ORDER_TFF),
+                    std::cmp::Ordering::Less => Some(ebml::FIELD_ORDER_BFF),
+                    std::cmp::Ordering::Equal => None,
+                };
+                let field_order =
+                    majority.filter(|&o| final_interlaced && f.initial_field_order != Some(o));
+                if field_order.is_some() && f.initial_field_order.is_some() {
+                    tracing::warn!(
+                        target: "mux",
+                        tff = f.tff_pics,
+                        bff = f.bff_pics,
+                        "FieldOrder corrected from the whole-stream majority; the first coded picture did not represent the title"
+                    );
+                }
                 if final_interlaced == f.initial_interlaced && field_order.is_none() {
                     return None; // the first picture already matched the majority
                 }
