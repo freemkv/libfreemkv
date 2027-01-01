@@ -20,7 +20,7 @@ const SYSTEM_HEADER_ID: u8 = crate::consts::pes_stream_id::SYSTEM_HEADER;
 const PROGRAM_END_ID: u8 = 0xB9;
 
 /// program_stream_map start code suffix (MS-27 `1011 1100`).
-const PROGRAM_STREAM_MAP_ID: u8 = 0xBC;
+const PROGRAM_STREAM_MAP_ID: u8 = crate::consts::pes_stream_id::PROGRAM_STREAM_MAP;
 
 /// Private stream 1 (AC3, DTS, LPCM, subtitles).
 const PRIVATE_STREAM_1: u8 = crate::consts::pes_stream_id::PRIVATE_STREAM_1;
@@ -947,9 +947,8 @@ fn find_ps_boundary(data: &[u8], from: usize) -> (Option<usize>, usize) {
 
 /// Check whether a start code byte is a valid PES stream ID that carries payload.
 fn is_pes_stream_id(id: u8) -> bool {
-    // Video: 0xE0-0xEF, MPEG audio: 0xC0-0xDF, private stream 1: 0xBD,
-    // private stream 2: 0xBF, padding: 0xBE, ECM/EMM etc. — plus the HD-DVD
-    // extended-stream-id (0xFD), which carries VC-1 video / HD audio.
+    // 0xBD-0xEF: private streams 1 and 2, padding, MPEG audio and video; plus the extended
+    // stream id (0xFD: HD DVD VC-1 video). ECM/EMM (0xF0/0xF1) are not accepted.
     crate::consts::pes_stream_id::PAYLOAD_RANGE.contains(&id) || id == EXTENDED_STREAM_ID
 }
 

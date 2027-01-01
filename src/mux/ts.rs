@@ -649,6 +649,8 @@ impl TsDemuxer {
         let in_step = hole >= CC_CYCLE && asm.picture && (pusi || asm.declared_len == 0);
         // A gap means packets for this PID were lost. Sticky flag rides to the first
         // post-gap PES so the codec consumer drops forward to the next keyframe (B1).
+        // A jump announced by discontinuity_indicator is a splice: what was open is still cut
+        // short, and its length cannot prove otherwise (the next PES can fill it exactly).
         let gap = same_cc || cc_is_gap(asm.last_cc, cc) || in_step;
         asm.last_cc = Some(cc);
         asm.last_pusi = pusi;
@@ -919,6 +921,82 @@ fn unchecked_section(section: Option<Vec<u8>>, pid: u16, table_id: u8) -> Option
     section
 }
 
+enum PsiStop {
+    // The section does not complete before a gap or the next section start.
+    Broken,
+    // The data ends first.
+    Truncated,
+}
+
+// The section bytes that follow one PUSI packet: its payload, then its continuations'.
+struct PsiUnit<'a> {
+    data: &'a [u8],
+    pid: u16,
+    scan: usize,
+    last_cc: Option<u8>,
+    buf: Vec<u8>,
+    ended: bool,
+}
+
+impl PsiUnit<'_> {
+    // The total size of the section at `at`, once all of it is in `buf`.
+    fn section(&mut self, at: usize) -> Result<usize, PsiStop> {
+        self.fill(at + 3)?;
+        let len = (usize::from(self.buf[at + 1] & 0x0F) << 8) | usize::from(self.buf[at + 2]);
+        let total = 3 + len; // table_id + 2 length bytes + body
+        self.fill(at + total)?;
+        Ok(total)
+    }
+
+    // `cc_is_gap` (§2.4.3.3) as in `process_packet`: a repeated CC is a duplicate, and a
+    // packet with no payload does not count.
+    fn fill(&mut self, need: usize) -> Result<(), PsiStop> {
+        while self.buf.len() < need {
+            if self.ended {
+                return Err(PsiStop::Broken);
+            }
+            let at = self.scan;
+            let Some(pkt) = self.data.get(at..at + BD_SOURCE_PACKET_BYTES) else {
+                return Err(PsiStop::Truncated);
+            };
+            // A stray 0x47 in corrupt payload must not be read as a header.
+            if !is_resync_point(self.data, at) {
+                self.scan += 1;
+                continue;
+            }
+            self.scan += BD_SOURCE_PACKET_BYTES;
+            if ((u16::from(pkt[5] & 0x1F) << 8) | u16::from(pkt[6])) != self.pid {
+                continue;
+            }
+            let Some(base) = ts_payload_base(pkt) else {
+                continue;
+            };
+            let cc = pkt[7] & 0x0F;
+            if cc_is_gap(self.last_cc, cc) {
+                return Err(PsiStop::Broken);
+            }
+            let payload = &pkt[base..];
+            let start = pkt[5] & 0x40 != 0;
+            if self.last_cc.replace(cc) == Some(cc) {
+                // A repeat of the opening packet is a duplicate; another section start is not.
+                if !start || self.buf == payload {
+                    continue;
+                }
+                return Err(PsiStop::Broken);
+            }
+            if start {
+                // The bytes before the pointed-to section are the tail of this one.
+                let end = payload.len().min(1 + usize::from(payload[0]));
+                self.buf.extend_from_slice(&payload[1..end]);
+                self.ended = true;
+            } else {
+                self.buf.extend_from_slice(payload);
+            }
+        }
+        Ok(())
+    }
+}
+
 // Reassemble a single PSI section (PAT/PMT) for `target_pid`/`table_id` across TS-packet
 // boundaries. Returns the section bytes (from table_id) or None.
 fn collect_psi_section(data: &[u8], target_pid: u16, table_id: u8) -> Option<Vec<u8>> {
@@ -943,85 +1021,39 @@ fn collect_psi_section(data: &[u8], target_pid: u16, table_id: u8) -> Option<Vec
                 continue;
             };
             let payload = &data[offset + payload_off..offset + BD_SOURCE_PACKET_BYTES];
-            // pointer_field is the first payload byte; bound the section start to
-            // within this packet's payload — a pointer into the next packet is malformed.
-            let pointer = payload[0] as usize;
-            let sec_start = 1 + pointer;
-            if sec_start + 3 > payload.len() || payload[sec_start] != table_id {
-                offset += BD_SOURCE_PACKET_BYTES;
-                continue;
-            }
-            let section_len =
-                (((payload[sec_start + 1] & 0x0F) as usize) << 8) | payload[sec_start + 2] as usize;
-            let total = 3 + section_len; // table_id + 2 length bytes + body
-            let mut section = Vec::with_capacity(total);
-            section.extend_from_slice(&payload[sec_start..]);
-            if section.len() >= total {
-                section.truncate(total);
-                if psi_section_ok(&section) {
-                    return Some(section);
-                }
-                fallback.get_or_insert(section);
-                offset += BD_SOURCE_PACKET_BYTES;
-                continue;
-            }
-            // Need continuation packets: same PID, no PUSI. Use the canonical `cc_is_gap`
-            // (§2.4.3.3) shared with `process_packet`, not a local test — a prior local
-            // `cc != expected` rejected legal duplicates and miscounted AF-only packets as gaps.
-            let mut last_cc = Some(data[offset + 7] & 0x0F);
-            let mut scan = offset + BD_SOURCE_PACKET_BYTES;
-            let mut desync = false;
-            while scan + BD_SOURCE_PACKET_BYTES <= data.len() && section.len() < total {
-                // Require a corroborated resync point before trusting the header — a
-                // stray 0x47 in corrupt payload could otherwise misread the CC.
-                if !is_resync_point(data, scan) {
-                    scan += 1;
-                    continue;
-                }
-                let cpid = (((data[scan + 5] & 0x1F) as u16) << 8) | data[scan + 6] as u16;
-                let cpusi = data[scan + 5] & 0x40 != 0;
-                if cpid == target_pid && !cpusi {
-                    // `None` = no payload (AF-only or malformed AF): §2.4.3.3 doesn't
-                    // increment the CC for those, so they skip the continuity check.
-                    let Some(cbase) = ts_payload_base(&data[scan..scan + BD_SOURCE_PACKET_BYTES])
-                    else {
-                        scan += BD_SOURCE_PACKET_BYTES;
-                        continue;
-                    };
-                    let cc = data[scan + 7] & 0x0F;
-                    if cc_is_gap(last_cc, cc) {
-                        desync = true;
-                        break;
+            // pointer_field is the first payload byte; a pointer past this packet's payload
+            // is malformed.
+            let mut at = 1 + usize::from(payload[0]);
+            let mut unit = PsiUnit {
+                data,
+                pid: target_pid,
+                scan: offset + BD_SOURCE_PACKET_BYTES,
+                last_cc: Some(data[offset + 7] & 0x0F),
+                buf: payload.to_vec(),
+                ended: false,
+            };
+            // Every section starting in this packet; 0xFF is stuffing to its end.
+            while at < payload.len() && unit.buf[at] != 0xFF {
+                let total = match unit.section(at) {
+                    Ok(total) => total,
+                    Err(PsiStop::Broken) => break,
+                    Err(PsiStop::Truncated) => {
+                        return unchecked_section(fallback, target_pid, table_id);
                     }
-                    // A repeated CC is the spec's duplicate packet: identical
-                    // payload, already collected. Skip it — appending it again
-                    // would corrupt the section it is meant to protect.
-                    let duplicate = last_cc == Some(cc);
-                    last_cc = Some(cc);
-                    if !duplicate {
-                        section
-                            .extend_from_slice(&data[scan + cbase..scan + BD_SOURCE_PACKET_BYTES]);
+                };
+                if unit.buf[at] == table_id {
+                    let section = unit.buf[at..at + total].to_vec();
+                    if psi_section_ok(&section) {
+                        return Some(section);
+                    }
+                    // 12 bytes: the header and CRC of an empty table. Less is stuffing
+                    // read as a section.
+                    if section.len() >= 12 {
+                        fallback.get_or_insert(section);
                     }
                 }
-                scan += BD_SOURCE_PACKET_BYTES;
+                at += total;
             }
-            if desync {
-                // Restart PSI assembly from the next packet after this PUSI;
-                // a later clean copy of the section may still appear.
-                offset += BD_SOURCE_PACKET_BYTES;
-                continue;
-            }
-            if section.len() >= total {
-                section.truncate(total);
-                if psi_section_ok(&section) {
-                    return Some(section);
-                }
-                fallback.get_or_insert(section);
-                offset += BD_SOURCE_PACKET_BYTES;
-                continue;
-            }
-            // Incomplete section (truncated input) — stop looking.
-            return unchecked_section(fallback, target_pid, table_id);
         }
         offset += BD_SOURCE_PACKET_BYTES;
     }
