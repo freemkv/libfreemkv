@@ -811,24 +811,8 @@ impl<W: Write + Send> MpgSink<W> {
             }
         }
         // Design §2.3 EOF: a short input is written, not failed; zero frames is MuxEmpty.
-        let seam_dropped = self.timeline.dropped_total();
-        if self.frames == 0 && seam_dropped > 0 {
-            return Err(crate::error::Error::SinkWroteNothing.into());
-        }
-        if seam_dropped > self.frames {
-            return Err(crate::error::Error::SeamPlanDroppedMost {
-                dropped: seam_dropped,
-                written: self.frames,
-            }
-            .into());
-        }
-        if seam_dropped > 0 {
-            tracing::info!(
-                target: "mux",
-                dropped = seam_dropped,
-                "frames outside the playlist's clip marks were dropped at clip joins"
-            );
-        }
+        self.timeline
+            .check_drops(self.timeline.dropped_total(), self.frames)?;
         if self.frames == 0 {
             return Err(crate::error::Error::MuxEmpty.into());
         }

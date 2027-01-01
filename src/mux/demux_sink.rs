@@ -1377,27 +1377,10 @@ impl DemuxSink {
             .enumerate()
             .filter_map(|(i, slot)| slot.as_ref().map(|_| i))
             .collect();
-        let seam_dropped = self.timeline.dropped_for(&persisted_tracks);
-        // Frames arrived and all were dropped: previously finished cleanly as
-        // zero-byte track files. Keyed on frames-offered so a legitimately empty
-        // sink (chapters-only export, absent track class) still writes none.
-        if self.frames_mapped == 0 && seam_dropped > 0 {
-            return Err(crate::error::Error::SinkWroteNothing.into());
-        }
-        if seam_dropped > self.frames_mapped {
-            return Err(crate::error::Error::SeamPlanDroppedMost {
-                dropped: seam_dropped,
-                written: self.frames_mapped,
-            }
-            .into());
-        }
-        if seam_dropped > 0 {
-            tracing::info!(
-                target: "mux",
-                dropped = seam_dropped,
-                "frames outside the playlist's clip marks were dropped at clip joins"
-            );
-        }
+        self.timeline.check_drops(
+            self.timeline.dropped_for(&persisted_tracks),
+            self.frames_mapped,
+        )?;
         // The zero of every file of this export, as the audio DELAY takes it.
         let zero = self.ref_first_pts_ns.unwrap_or(0);
         let timed = |t: &TrackOut| t.kind == TrackKind::Subtitle && t.first_pts_ns.is_some();

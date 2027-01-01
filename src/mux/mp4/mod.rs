@@ -451,26 +451,8 @@ impl<W: Write + Seek> Mp4Sink<W> {
     }
 
     fn finish_inner(&mut self) -> io::Result<()> {
-        // As the MKV muxer and demux sink: a seam plan that dropped everything, or most
-        // of the title, is a failed mux, not a short file at exit 0.
-        let seam_dropped = self.timeline.dropped_total();
-        if self.frames_mapped == 0 && seam_dropped > 0 {
-            return Err(crate::error::Error::SinkWroteNothing.into());
-        }
-        if seam_dropped > self.frames_mapped {
-            return Err(crate::error::Error::SeamPlanDroppedMost {
-                dropped: seam_dropped,
-                written: self.frames_mapped,
-            }
-            .into());
-        }
-        if seam_dropped > 0 {
-            tracing::info!(
-                target: "mux",
-                dropped = seam_dropped,
-                "frames outside the playlist's clip marks were dropped at clip joins"
-            );
-        }
+        self.timeline
+            .check_drops(self.timeline.dropped_total(), self.frames_mapped)?;
         // Every drop below is recorded in `self.dropped` so `final_report()` cannot
         // keep claiming a track the file doesn't have; a `tracing::warn` alone left
         // the crate's own public report lying about the output.

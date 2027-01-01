@@ -428,26 +428,8 @@ impl M2tsStream {
     }
 
     fn finish_inner(&mut self) -> io::Result<()> {
-        // As the other sinks: a seam plan that dropped everything, or most of the title,
-        // is a failed mux, not a short file.
-        let seam_dropped = self.timeline.dropped_total();
-        if self.frames_mapped == 0 && seam_dropped > 0 {
-            return Err(crate::error::Error::SinkWroteNothing.into());
-        }
-        if seam_dropped > self.frames_mapped {
-            return Err(crate::error::Error::SeamPlanDroppedMost {
-                dropped: seam_dropped,
-                written: self.frames_mapped,
-            }
-            .into());
-        }
-        if seam_dropped > 0 {
-            tracing::info!(
-                target: "mux",
-                dropped = seam_dropped,
-                "frames outside the playlist's clip marks were dropped at clip joins"
-            );
-        }
+        self.timeline
+            .check_drops(self.timeline.dropped_total(), self.frames_mapped)?;
         self.muxer.finish()
     }
 }

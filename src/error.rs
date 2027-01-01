@@ -251,7 +251,8 @@ pub const E_DIR_NAME_TOO_LONG: u16 = 9067;
 /// One directory in the folder holds more subdirectories than a UDF link count
 /// can express (16 bits), or more entries than the reader's directory size cap.
 pub const E_DIR_IMAGE_FANOUT: u16 = 9068;
-/// A title's clip marks excluded more frames than they kept.
+/// A title's clip marks excluded more frames than they kept, and the kept ones do not span what
+/// the marks select.
 pub const E_SEAM_PLAN_DROPPED_MOST: u16 = 9069;
 /// A sink finished having written no frames at all.
 pub const E_SINK_WROTE_NOTHING: u16 = 9070;
@@ -950,11 +951,10 @@ pub enum Error {
     /// A title's PlayItem marks excluded more frames than they kept.
     ///
     /// Placing clips by their marks drops whatever falls outside them, which is
-    /// correct at a join — a disc stores the join twice. Discarding the
-    /// majority of a title is not a join; it means the marks do not describe
-    /// the clock the frames are on. Refused rather than written, because the
-    /// result otherwise looks like a complete file containing seconds of a
-    /// feature.
+    /// correct at a join — a disc stores the join twice. So is dropping most of
+    /// a clip's file when the marks select a small part of it. When the kept
+    /// frames do not span what the marks select, the marks do not describe the
+    /// clock the frames are on: refused, not passed off as a complete file.
     SeamPlanDroppedMost {
         dropped: u64,
         written: u64,

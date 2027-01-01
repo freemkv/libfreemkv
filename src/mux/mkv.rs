@@ -2749,28 +2749,8 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 "3D: the dependent view was dropped because its parameter sets were not found or not usable; the output is base-view (2D) only"
             );
         }
-        // Frames excluded by the playlist's clip marks are dropped on purpose (a join
-        // legitimately discards material a disc stores twice), but the count must not
-        // be write-only — same reasoning as the pre-cluster counter above.
-        let seam_dropped = self.continuity.dropped_total();
-        // Counting isn't bounding: if marks don't line up with the PES clock, the plan
-        // can discard most of a title, and the only other gate (zero-frame check) is a
-        // skippable stub — a title emitting seconds of a feature must not exit 0.
-        if seam_dropped > self.frame_count {
-            return Err(crate::error::Error::SeamPlanDroppedMost {
-                dropped: seam_dropped,
-                written: self.frame_count,
-            }
-            .into());
-        }
-        if seam_dropped > 0 {
-            tracing::info!(
-                target: "mux",
-                dropped = seam_dropped,
-                frames_written = self.frame_count,
-                "frames outside the playlist's clip marks were dropped at clip joins"
-            );
-        }
+        self.continuity
+            .check_drops(self.continuity.dropped_total(), self.frame_count)?;
         // The source declared no duration up-front (DURATION was reserved as a
         // placeholder). Derive the real runtime from the muxed timeline so the
         // Segment declares it — and so the BPS tags below can be computed.

@@ -85,6 +85,10 @@ pub(crate) struct SeamPlan {
     // Per-track position: (clip index, last raw PTS seen). Each track crosses a join on its OWN
     // frame, since overlap tails arrive after the next clip's video.
     cursors: Vec<TrackPos>,
+    /// Per clip: the first and last raw PTS kept, over all tracks.
+    reached: Vec<Option<(i64, i64)>>,
+    /// Pictures whose time proved damaged after the marks dropped them.
+    damaged: u64,
 }
 
 // Consecutive clips that share one feed span.
@@ -108,6 +112,14 @@ struct TrackPos {
     refs: TrimRefs,
     /// The clip on whose OUT mark a kept picture of this track sits.
     out_taken: Option<usize>,
+    /// Highest output PTS kept.
+    high_ns: Option<i64>,
+    /// Output time crossed in steps a playing track makes.
+    covered_ns: i64,
+    /// Last raw PTS inside the marks.
+    inside_ns: Option<i64>,
+    /// Where a far step left from, and the pictures since.
+    away: Option<(i64, u32)>,
 }
 
 /// A video picture as the seam plan sees it: enough to keep its trims decodable.
@@ -290,11 +302,86 @@ impl SeamPlan {
 
         Some(Self {
             spans_trusted,
+            reached: vec![None; out.len()],
             clips: out,
             by_byte,
             cursors: Vec::new(),
             dropped: Vec::new(),
+            damaged: 0,
         })
+    }
+
+    // A frame was kept: evidence that the marks are on the frames' clock.
+    fn note_kept(&mut self, raw_ns: i64, out_ns: i64, track: usize) {
+        let Some(pos) = self.cursors.get_mut(track) else {
+            return;
+        };
+        if let Some(r) = self.reached.get_mut(pos.clip) {
+            *r = Some(r.map_or((raw_ns, raw_ns), |(a, b)| (a.min(raw_ns), b.max(raw_ns))));
+        }
+        let step = pos.high_ns.map_or(0, |h| out_ns.saturating_sub(h));
+        if (1..=DISCONTINUITY_BACKSTEP_NS).contains(&step) {
+            pos.covered_ns = pos.covered_ns.saturating_add(step);
+        }
+        // A far step, either way, restarts the count from there: one damaged time costs two steps.
+        if pos.high_ns.is_none() || step > 0 || step < -DISCONTINUITY_BACKSTEP_NS {
+            pos.high_ns = Some(out_ns);
+        }
+    }
+
+    // Time the marks select, with what several clips select of one feed span counted once.
+    fn promised_ns(&self) -> i64 {
+        let mut marks: Vec<(u64, i64, i64)> = (self.clips.iter().enumerate())
+            .map(|(i, c)| {
+                let span = c.feed_span.filter(|_| self.spans_trusted);
+                (span.map_or(i as u64, |s| s.0), c.in_ns, c.out_ns)
+            })
+            .collect();
+        marks.sort_unstable();
+        let mut sum = 0i64;
+        let mut done: Option<(u64, i64)> = None;
+        for (key, from, to) in marks {
+            let end = done.filter(|d| d.0 == key).map_or(from, |d| d.1);
+            sum = sum.saturating_add(to.saturating_sub(from.max(end)).max(0));
+            done = Some((key, end.max(to)));
+        }
+        sum
+    }
+
+    // Whether the kept frames span 9/10 of what the marks select and one track plays through half
+    // of it. Marks on another clock keep nothing, one end, or a few strays.
+    fn marks_fit(&self) -> bool {
+        let promised = i128::from(self.promised_ns());
+        let reached: i128 = (self.reached.iter().flatten())
+            .map(|&(a, b)| i128::from(b.saturating_sub(a)))
+            .sum();
+        let covered = self.cursors.iter().map(|c| c.covered_ns).max().unwrap_or(0);
+        promised > 0 && reached * 10 >= promised * 9 && i128::from(covered) * 2 >= promised
+    }
+
+    // Count pictures whose far time proves damaged because the track comes back to where it left.
+    fn note_damage(&mut self, raw_ns: i64, track: usize) {
+        let c = self.clips[0];
+        let pos = &mut self.cursors[track];
+        if raw_ns >= c.in_ns && raw_ns <= c.out_ns {
+            if let Some((left, seen)) = pos.away.take()
+                && raw_ns.saturating_sub(left).saturating_abs() <= JUMP_RETURN_NS
+            {
+                self.damaged = self.damaged.saturating_add(u64::from(seen));
+            }
+            pos.inside_ns = Some(raw_ns);
+            return;
+        }
+        match (pos.away, pos.inside_ns) {
+            (Some((_, seen)), _) if seen >= JUMP_PICTURES => {
+                (pos.away, pos.inside_ns) = (None, None);
+            }
+            (Some((left, seen)), _) => pos.away = Some((left, seen + 1)),
+            (None, Some(left)) if raw_ns.saturating_sub(left) > FORWARD_JUMP_NS => {
+                pos.away = Some((left, 1));
+            }
+            _ => {}
+        }
     }
 
     /// How many frames this track has had dropped for falling outside every
@@ -361,6 +448,9 @@ impl SeamPlan {
         pic: SeamPic,
     ) -> Option<i64> {
         let placed = self.place(raw_ns, track, has_reorder, src_byte);
+        if self.clips.len() == 1 && self.spans_trusted && src_byte.is_some() {
+            self.note_damage(raw_ns, track);
+        }
         let keep = self.cursors[track]
             .refs
             .admit(raw_ns, placed.is_some(), pic);
@@ -406,6 +496,10 @@ impl SeamPlan {
                     last_out_ns: None,
                     refs: TrimRefs::default(),
                     out_taken: None,
+                    high_ns: None,
+                    covered_ns: 0,
+                    inside_ns: None,
+                    away: None,
                 },
             );
             self.dropped.resize(track + 1, 0);
@@ -434,8 +528,7 @@ impl SeamPlan {
                 } else {
                     self.cursors[track].last_out_ns
                 },
-                refs: self.cursors[track].refs,
-                out_taken: self.cursors[track].out_taken,
+                ..self.cursors[track]
             };
             if !placed {
                 // Outside its own clip's marks: material the playlist excludes
@@ -553,8 +646,7 @@ impl SeamPlan {
                 } else {
                     pos.last_out_ns
                 },
-                refs: pos.refs,
-                out_taken: pos.out_taken,
+                ..pos
             }
         };
         if !placed {
@@ -716,6 +808,38 @@ impl TimelineContinuity {
         })
     }
 
+    /// The volume gate every sink runs at its end, over the frames it wrote and the `dropped` of
+    /// the same tracks. Dropping more than was kept is normal when the marks select a small part
+    /// of a clip's file; it fails only where the kept frames do not span what the marks select,
+    /// as then the marks are not on the frames' clock.
+    pub(crate) fn check_drops(&self, dropped: u64, written: u64) -> std::io::Result<()> {
+        if dropped == 0 {
+            return Ok(());
+        }
+        if written == 0 {
+            return Err(crate::error::Error::SinkWroteNothing.into());
+        }
+        if dropped > written && !self.seams.as_ref().is_some_and(SeamPlan::marks_fit) {
+            return Err(crate::error::Error::SeamPlanDroppedMost { dropped, written }.into());
+        }
+        tracing::info!(
+            target: "mux",
+            dropped,
+            frames_written = written,
+            "frames outside the playlist's clip marks were dropped"
+        );
+        let damaged = self.seams.as_ref().map_or(0, |p| p.damaged);
+        if damaged > 0 {
+            tracing::warn!(
+                target: "mux",
+                damaged,
+                "pictures with a damaged timestamp were dropped, with the pictures that predict \
+                 from them"
+            );
+        }
+        Ok(())
+    }
+
     // Map a raw PES PTS onto the output timeline, or `None` to drop the frame (only ever
     // happens under a SeamPlan). Sinks call `map_picture`.
     #[cfg(test)]
@@ -750,6 +874,11 @@ impl TimelineContinuity {
                 Some(pic) => plan.place_picture(raw_pts_ns, track, has_reorder, src_byte, pic),
                 None => plan.place(raw_pts_ns, track, has_reorder, src_byte),
             };
+            // Marks alone may put a frame in the wrong clip: no evidence then.
+            let known = plan.clips.len() == 1 || (plan.spans_trusted && src_byte.is_some());
+            if let Some(p) = placed.filter(|_| known) {
+                plan.note_kept(raw_pts_ns, p, track);
+            }
             self.seams = Some(plan);
             if let Some(p) = placed {
                 // Keep the frontier meaningful for anything that reads it, and
