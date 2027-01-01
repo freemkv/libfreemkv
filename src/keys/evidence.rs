@@ -407,6 +407,9 @@ pub(crate) fn pieces_of(
         }
     }
     for &(_, s, e) in &title_ranges {
+        if let Some(h) = halt {
+            h.check()?;
+        }
         let left = claimed.free(s, e);
         if left.is_empty() {
             continue;
@@ -463,66 +466,51 @@ impl Claimed {
     }
 }
 
-// The selected titles' extents, deduplicated and sorted by start, with the largest end per
-// block of 64: a file's touching titles come from a binary search and the blocks that can
-// still overlap, not a scan of every title extent.
+// Each selected title's extents, sorted, overlapping ones joined: whether a title touches a
+// range is one binary search.
 struct TitleRangeIndex {
-    // (start, end, titles playing exactly that range), sorted by (start, end).
-    ranges: Vec<(u32, u32, Vec<usize>)>,
-    block_max_end: Vec<u32>,
+    // (title, its ranges), ascending by title.
+    titles: Vec<(usize, Vec<(u32, u32)>)>,
 }
-
-const TITLE_INDEX_BLOCK: usize = 64;
 
 impl TitleRangeIndex {
     fn new(title_ranges: &[(usize, u32, u32)]) -> Self {
-        let mut sorted: Vec<(u32, u32, usize)> =
-            title_ranges.iter().map(|&(t, s, e)| (s, e, t)).collect();
-        sorted.sort_unstable();
-        let mut ranges: Vec<(u32, u32, Vec<usize>)> = Vec::new();
-        for (s, e, t) in sorted {
-            match ranges.last_mut() {
-                Some(last) if (last.0, last.1) == (s, e) => last.2.push(t),
-                _ => ranges.push((s, e, vec![t])),
-            }
+        let mut by_title: BTreeMap<usize, Vec<(u32, u32)>> = BTreeMap::new();
+        for &(t, s, e) in title_ranges {
+            by_title.entry(t).or_default().push((s, e));
         }
-        let block_max_end = ranges
-            .chunks(TITLE_INDEX_BLOCK)
-            .map(|b| b.iter().map(|r| r.1).max().unwrap_or(0))
-            .collect();
+        for ranges in by_title.values_mut() {
+            ranges.sort_unstable();
+            // Ranges that only touch stay apart: an empty query between them meets neither.
+            ranges.dedup_by(|next, held| {
+                let joined = next.0 < held.1;
+                if joined {
+                    held.1 = held.1.max(next.1);
+                }
+                joined
+            });
+        }
         TitleRangeIndex {
-            ranges,
-            block_max_end,
+            titles: by_title.into_iter().collect(),
         }
     }
 
-    // Sorted, deduplicated titles with an extent overlapping any of `query` (half-open).
+    // Ascending titles with an extent overlapping any of `query` (half-open).
     fn touching(&self, query: &[(u32, u32)]) -> Vec<usize> {
-        let mut t = Vec::new();
-        let mut taken = std::collections::HashSet::new();
-        for &(a, b) in query {
-            let hi = self.ranges.partition_point(|r| r.0 < b);
-            for (blk, &max_end) in self.block_max_end.iter().enumerate() {
-                let lo = blk * TITLE_INDEX_BLOCK;
-                if lo >= hi {
-                    break;
-                }
-                if max_end <= a {
-                    continue;
-                }
-                let block = &self.ranges[lo..hi.min(lo + TITLE_INDEX_BLOCK)];
-                for (i, (s, e, titles)) in block.iter().enumerate() {
-                    super::step();
-                    // Each range gives its titles once, however many extents touch it.
-                    if *s < b && a < *e && taken.insert(lo + i) {
-                        t.extend_from_slice(titles);
-                    }
-                }
-            }
-        }
-        t.sort_unstable();
-        t.dedup();
-        t
+        let meets = |r: &[(u32, u32)], &(a, b): &(u32, u32)| {
+            let i = r.partition_point(|x| {
+                super::step();
+                x.1 <= a
+            });
+            r.get(i).is_some_and(|x| x.0 < b)
+        };
+        let hit = self
+            .titles
+            .iter()
+            .filter(|(_, r)| query.iter().any(|q| meets(r, q)));
+        let mut out: Vec<usize> = hit.map(|&(t, _)| t).collect();
+        out.shrink_to_fit();
+        out
     }
 }
 
