@@ -32,6 +32,21 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
     // Try menu_base.prop (stream numbers + key names)
     let mb_labels = parse_menu_base(reader, udf);
 
+    // A manifest the disc ships that gave nothing leaves the other one's labels incomplete.
+    let mut lost = false;
+    for (file, labels) in [
+        ("language_streams.txt", &ls_labels),
+        ("menu_base.prop", &mb_labels),
+    ] {
+        if labels.is_none() && super::jar_file_exists(udf, file) {
+            tracing::warn!(
+                file,
+                "ctrm: this label manifest gave no labels; the other one is used alone"
+            );
+            lost = true;
+        }
+    }
+
     // If we have both, merge: language_streams for structure, menu_base for names
     let labels = match (ls_labels, mb_labels) {
         (Some(ls), Some(mb)) => merge(ls, mb),
@@ -44,12 +59,16 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
     }
     // High confidence: both language_streams.txt and menu_base.prop
     // are structured key-value formats with documented types.
+    if lost {
+        return Some(ParseResult::medium(labels));
+    }
     Some(ParseResult::high(labels))
 }
 
+// language_streams.txt has the stream types, menu_base the button names, and what only a
+// name says (SDH, a descriptive or score track).
 fn merge(ls: Vec<StreamLabel>, mb: Vec<StreamLabel>) -> Vec<StreamLabel> {
-    // language_streams has better type/purpose data, menu_base has button names
-    // Match by stream number + type, take name from menu_base (first match wins).
+    // Match by stream number + type (first menu_base entry wins).
     let mut mb_first: HashMap<(StreamLabelType, u16), &StreamLabel> = HashMap::new();
     for m in &mb {
         mb_first
@@ -58,11 +77,23 @@ fn merge(ls: Vec<StreamLabel>, mb: Vec<StreamLabel>) -> Vec<StreamLabel> {
     }
     let mut result = ls;
     for label in &mut result {
-        if let Some(mb_match) = mb_first.get(&(label.stream_type, label.stream_number))
-            && label.name.is_empty()
-            && !mb_match.name.is_empty()
+        let Some(m) = mb_first.get(&(label.stream_type, label.stream_number)) else {
+            continue;
+        };
+        if label.name.is_empty() {
+            label.name = m.name.clone();
+        }
+        if !super::languages_compatible(&label.language, &m.language) {
+            continue;
+        }
+        // language_streams.txt states forced and commentary itself; it has no SDH and no score.
+        if m.qualifier == LabelQualifier::Sdh && label.qualifier == LabelQualifier::None {
+            label.qualifier = m.qualifier;
+        }
+        if matches!(m.purpose, LabelPurpose::Descriptive | LabelPurpose::Score)
+            && label.purpose == LabelPurpose::Normal
         {
-            label.name = mb_match.name.clone();
+            label.purpose = m.purpose;
         }
     }
     // Append menu_base-only streams (present in mb but not in ls by
@@ -274,7 +305,7 @@ fn parse_menu_base_text(text: &str) -> Vec<StreamLabel> {
     let mut labels = Vec::new();
 
     for (prefix, props) in &entries {
-        // Audio: has "streamNumber" or "audioStream" and audio-related class
+        // Audio by its class or its `audio_` prefix; the stream number is checked below.
         let is_audio = props
             .get("class")
             .is_some_and(|c| c.contains("AudioButton"))
@@ -297,14 +328,15 @@ fn parse_menu_base_text(text: &str) -> Vec<StreamLabel> {
             StreamLabelType::Subtitle
         };
 
-        // An entry may name both streams of a menu choice: its own type's keys come first.
+        // An entry may name both streams of a menu choice: only its own type's number is its
+        // slot; the other type's language still tells its language.
         let (nums, langs) = match stream_type {
             StreamLabelType::Audio => (
-                ["streamNumber", "audioStream", "subtitleStream"],
+                ["streamNumber", "audioStream"],
                 ["audioLanguage", "subtitleLanguage"],
             ),
             StreamLabelType::Subtitle => (
-                ["streamNumber", "subtitleStream", "audioStream"],
+                ["streamNumber", "subtitleStream"],
                 ["subtitleLanguage", "audioLanguage"],
             ),
         };
