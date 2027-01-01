@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.8.16] — UNRELEASED
+
+### Fixed
+
+- **Linux: a read no longer exceeds what the drive's adapter takes in one command (libfreemkv#43).** The limit is read from the device's queue, by device number, and again when a drive comes back on another node. Many USB adapters take 120 KiB, and a 1 MiB read failed with EINVAL.
+
 ## [1.8.15] — 2026-12-30
 
 ### Added
