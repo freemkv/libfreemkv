@@ -289,6 +289,15 @@
 - A crafted disc can no longer fill the scan's read-ahead with unrelated data, or keep a copy busy re-reading one descriptor chain.
 - 32-bit builds: sizes of 4 GiB and more and crafted UDF offsets are handled correctly.
 - ISO images made from a folder now have directory checksums that follow the UDF standard. By Linux's `udf_verify_fi`, current kernels refused the folders of earlier ones (not confirmed by mounting).
+- Deluxe discs: commentary and other track labels go to the right track of each title. Tracks were numbered across all titles of the disc, so most labels were lost and some could land on the wrong track.
+- Deluxe discs with many audio tracks and few subtitles keep their subtitle labels.
+- An SDH, forced or commentary label of the film no longer goes to a short extra.
+- Warner discs with two menu files keep the SDH mark, and a menu entry without its own stream number no longer labels another track.
+- A disc folder is checked in every title before it is treated as decrypted, and content that cannot be read no longer counts as decrypted. One bad sector at the start no longer stops the scan. One encrypted extra title now makes the whole folder count as encrypted, and a rip without keys of such a folder is then refused (encrypted, no key) unless it is raw.
+- A second scan in one session uses the same key sources as the first.
+- A track labelled only "Canadian" or "Brazilian" shows its codec and channels too (TrueHD and LPCM show the codec only).
+- Disc titles with `&lt;`, `&gt;` or a line break written as XML references are read.
+- Label files that cannot be read are named in the log, and damaged or crafted menus can no longer cause endless reading or fill memory.
 
 ## [1.8.15] — 2026-12-30
 
