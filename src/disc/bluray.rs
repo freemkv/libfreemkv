@@ -445,9 +445,8 @@ impl Disc {
                             2 => ColorSpace::Bt2020,
                             _ => ColorSpace::Unknown,
                         },
-                        // Blu-ray HD/UHD video is square-pixel; display aspect
-                        // equals the pixel grid (16:9). Anamorphic SD-on-BD is
-                        // not special-cased here.
+                        // HD and UHD are square-pixel. SD's aspect is not read here: `None`
+                        // is then "unknown", reported below.
                         display_aspect: None,
                         secondary: s.secondary,
                         // No user-facing English (numeric-code rule): Dolby Vision
@@ -509,6 +508,27 @@ impl Disc {
                 }
             })
             .collect();
+
+        let sd = streams.iter().filter_map(|s| match s {
+            Stream::Video(v)
+                if matches!(
+                    v.resolution,
+                    Resolution::R480i | Resolution::R480p | Resolution::R576i | Resolution::R576p
+                ) =>
+            {
+                Some(v)
+            }
+            _ => None,
+        });
+        for v in sd {
+            tracing::warn!(
+                target: "freemkv::disc",
+                playlist = ?filename,
+                pid = v.pid,
+                secondary = v.secondary,
+                "SD video: display aspect unknown, the coded size will be used"
+            );
+        }
 
         // 3D: add the MVC dependent (right-eye) stream, PID = base PID + 1 (base
         // STN omits it; lives in MPLS STN_table_SS). `is_3d` latches per

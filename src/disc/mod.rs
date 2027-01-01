@@ -593,10 +593,10 @@ pub struct VideoStream {
     pub color_space: ColorSpace,
     /// Intended display aspect ratio as `(num, den)` when the coded pixels are
     /// **anamorphic** (display shape ≠ pixel grid) — e.g. DVD 720x576 shown as
-    /// 16:9 → `Some((16, 9))`. `None` means square pixels: the display aspect
-    /// equals the pixel dimensions (HD/UHD, BD). Consumed by the MKV muxer to
-    /// write DisplayWidth/DisplayHeight; passthrough muxers (TS/M2TS) ignore it
-    /// because the aspect already lives in the elementary stream.
+    /// 16:9 → `Some((16, 9))`. `None` means square pixels for HD/UHD, and unknown for
+    /// Blu-ray SD, whose aspect the playlist does not give; the coded size is then
+    /// used. Consumed by the MKV muxer to write DisplayWidth/DisplayHeight;
+    /// passthrough muxers (TS/M2TS) ignore it: the elementary stream carries it.
     pub display_aspect: Option<(u32, u32)>,
     /// Whether this is a secondary stream (PiP, Dolby Vision EL)
     pub secondary: bool,
