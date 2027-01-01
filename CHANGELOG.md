@@ -411,6 +411,15 @@
 - DVD: a very fragmented VOB set is no longer refused at half the intended limit, and a crafted disc can no longer keep the key search busy for hours.
 - AACS: the scan log says whether the disc asks for bus encryption, whatever opens the drive.
 - AACS: the scan result has the disc's own bus encryption flag (`AacsState::bus_encryption_flag`), or none when its certificate cannot be read.
+- Deluxe discs: commentary, descriptive and SDH marks go to the track the disc states, also when the menu lists tracks out of order or leaves some out.
+- Deluxe discs: several track lists run together are no longer shown as one, and subtitle lists are no longer mixed with a menu's language buttons.
+- Deluxe discs: a label list that no playlist on the disc confirms is no longer rated as certain, and labels that are not used are logged.
+- Criterion discs with a damaged track-number file no longer swap commentary and main tracks of one language.
+- Warner discs: a subtitle keeps its SDH mark when the menu lists the same slot in another language first.
+- DTS Express secondary tracks keep their name, and a plain DTS track is no longer called DTS:X.
+- Disc titles and "disc N of M" are read from UTF-16 disc-library files.
+- The clip audit reports unlisted subtitles of a main clip that it used to hide.
+- Crafted discs can no longer make label reading use excessive time or memory through repeated titles, huge names, or very many jars, playlists or play items.
 
 ## [1.8.15] — 2026-12-30
 
