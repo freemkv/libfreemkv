@@ -989,11 +989,7 @@ impl KeyRing {
         let reader = self.whole_disc_reader_raw_names(disc, inner, halt)?;
         if let Some(sector) = reader.hidden_streams {
             tracing::warn!(target: "freemkv::keys", sector, "damage hides a stream file, or it cannot be located; a decrypted image would leave it encrypted");
-            return Err(Error::DiscRead {
-                sector: sector.into(),
-                status: None,
-                sense: None,
-            });
+            return Err(Error::unread(sector));
         }
         Ok(reader)
     }

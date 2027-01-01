@@ -61,21 +61,13 @@ struct InlineOwner {
 // them, and how many of the bytes are the list.
 type DirectoryBytes = (Vec<u8>, Vec<Span>, u32, Option<InlineOwner>, usize);
 
-fn bad_sector(lba: u32) -> Error {
-    Error::DiscRead {
-        sector: lba as u64,
-        status: None,
-        sense: None,
-    }
-}
-
 fn read_complete_sector(
     reader: &mut dyn SectorSource,
     lba: u32,
     bytes: &mut [u8; SECTOR_BYTES],
 ) -> Result<()> {
     if reader.read_sectors(lba, 1, bytes, true)? != SECTOR_BYTES {
-        return Err(bad_sector(lba));
+        return Err(Error::unread(lba));
     }
     Ok(())
 }
@@ -93,10 +85,10 @@ fn encoded_like(old: &[u8], replacement: &str, lba: u32) -> Result<Vec<u8>> {
                 out.extend_from_slice(&unit.to_be_bytes());
             }
         }
-        _ => return Err(bad_sector(lba)),
+        _ => return Err(Error::unread(lba)),
     }
     if out.len() != old.len() {
-        return Err(bad_sector(lba));
+        return Err(Error::unread(lba));
     }
     Ok(out)
 }
@@ -124,7 +116,7 @@ fn location(spans: &[Span], byte: usize, lba: u32) -> Result<(u32, usize, u32)> 
     let span = spans
         .iter()
         .find(|span| byte >= span.logical && byte < span.logical + span.len)
-        .ok_or_else(|| bad_sector(lba))?;
+        .ok_or_else(|| Error::unread(lba))?;
     Ok((span.lba, span.offset + byte - span.logical, span.meta_lba))
 }
 
@@ -172,7 +164,7 @@ impl UdfFs {
                     break;
                 }
                 if tag != 257 {
-                    return Err(bad_sector(icb_lba));
+                    return Err(Error::unread(icb_lba));
                 }
                 let flags = data[pos + 18];
                 let name_len = data[pos + 19] as usize;
@@ -180,12 +172,12 @@ impl UdfFs {
                 let desc_len = 38usize
                     .checked_add(iu_len)
                     .and_then(|n| n.checked_add(name_len))
-                    .ok_or_else(|| bad_sector(icb_lba))?;
+                    .ok_or_else(|| Error::unread(icb_lba))?;
                 let end = pos
                     .checked_add(desc_len)
-                    .ok_or_else(|| bad_sector(icb_lba))?;
+                    .ok_or_else(|| Error::unread(icb_lba))?;
                 if end > data.len() {
-                    return Err(bad_sector(icb_lba));
+                    return Err(Error::unread(icb_lba));
                 }
                 let name_at = 38 + iu_len;
                 let old = &data[pos + name_at..end];
@@ -200,18 +192,18 @@ impl UdfFs {
                     } else {
                         16usize
                             .checked_add(crc_len)
-                            .ok_or_else(|| bad_sector(icb_lba))?
+                            .ok_or_else(|| Error::unread(icb_lba))?
                     };
                     let aligned_len = (desc_len + 3) & !3;
                     if covered_len < desc_len
                         || covered_len > aligned_len
                         || pos + covered_len > data.len()
                     {
-                        return Err(bad_sector(icb_lba));
+                        return Err(Error::unread(icb_lba));
                     }
                     let mut fid = data[pos..pos + covered_len].to_vec();
                     if !tag_intact(&fid, crc_len) {
-                        return Err(bad_sector(icb_lba));
+                        return Err(Error::unread(icb_lba));
                     }
                     let replacement = encoded_like(old, rule.to, icb_lba)?;
                     fid[name_at..name_at + name_len].copy_from_slice(&replacement);
@@ -238,10 +230,10 @@ impl UdfFs {
                 }
                 pos = pos
                     .checked_add((desc_len + 3) & !3)
-                    .ok_or_else(|| bad_sector(icb_lba))?;
+                    .ok_or_else(|| Error::unread(icb_lba))?;
             }
             if found != 1 {
-                return Err(bad_sector(icb_lba));
+                return Err(Error::unread(icb_lba));
             }
             if all.len() > first_patch
                 && let Some(owner) = inline_owner
@@ -260,7 +252,7 @@ impl UdfFs {
                 || crc_end > SECTOR_BYTES
                 || !tag_intact(&owner.sector, crc_len)
             {
-                return Err(bad_sector(icb_lba));
+                return Err(Error::unread(icb_lba));
             }
             // ECMA-167 permits an omitted CRC. Preserve that policy, as well as
             // shorter declared coverage, rather than repairing/expanding it.
@@ -315,7 +307,7 @@ impl UdfFs {
             let fe_lba = self
                 .partition_start
                 .checked_add(mirror.location)
-                .ok_or_else(|| bad_sector(self.partition_start))?;
+                .ok_or_else(|| Error::unread(self.partition_start))?;
             let mut fe = [0u8; SECTOR_BYTES];
             read_complete_sector(reader, fe_lba, &mut fe)?;
             let (extents, _) =
@@ -343,7 +335,7 @@ impl UdfFs {
                     if lost {
                         fills.push((mirror_lba, Box::new(main)));
                     } else if main != copy {
-                        return Err(bad_sector(mirror_lba));
+                        return Err(Error::unread(mirror_lba));
                     }
                     previous = Some(p.meta_lba);
                 }
@@ -359,7 +351,7 @@ impl UdfFs {
                 && pair[0].offset == pair[1].offset
                 && pair[0].value != pair[1].value
             {
-                return Err(bad_sector(pair[0].lba));
+                return Err(Error::unread(pair[0].lba));
             }
         }
         all.dedup();
@@ -379,9 +371,9 @@ impl UdfFs {
         read_sector(reader, icb_lba, &mut icb)?;
         let tag = u16::from_le_bytes([icb[0], icb[1]]);
         if !matches!(tag, 261 | 266) {
-            return Err(bad_sector(icb_lba));
+            return Err(Error::unread(icb_lba));
         }
-        let (ad_at, ad_len) = super::ad_field(&icb, tag).ok_or_else(|| bad_sector(icb_lba))?;
+        let (ad_at, ad_len) = super::ad_field(&icb, tag).ok_or_else(|| Error::unread(icb_lba))?;
         if icb[34] & 7 == 3 {
             let end = ad_at + ad_len;
             let list = super::fid_list_len(&icb, ad_len);
@@ -408,14 +400,14 @@ impl UdfFs {
         let mut spans = Vec::new();
         for extent in self.read_icb_extents(reader, meta_lba)? {
             if !extent.recorded {
-                return Err(bad_sector(icb_lba));
+                return Err(Error::unread(icb_lba));
             }
             let mut left = extent.len as usize;
             for index in 0..left.div_ceil(SECTOR_BYTES) {
                 let rel = extent
                     .lba
                     .checked_add(index as u32)
-                    .ok_or_else(|| bad_sector(icb_lba))?;
+                    .ok_or_else(|| Error::unread(icb_lba))?;
                 let lba = self.meta_to_abs(rel)?;
                 let mut sector = [0u8; SECTOR_BYTES];
                 read_sector(reader, lba, &mut sector)?;
@@ -430,7 +422,7 @@ impl UdfFs {
                 data.extend_from_slice(&sector[..len]);
                 left -= len;
                 if data.len() > super::MAX_DIR_BYTES as usize {
-                    return Err(bad_sector(icb_lba));
+                    return Err(Error::unread(icb_lba));
                 }
             }
         }

@@ -456,11 +456,7 @@ fn probe_evo_streams(
             // A read that gives no whole sector is a failed one.
             let read = match reader.read_sectors(lba, n, chunk, false) {
                 Ok(got) if got < crate::consts::SECTOR_BYTES => {
-                    Err(crate::error::Error::DiscRead {
-                        sector: u64::from(lba),
-                        status: None,
-                        sense: None,
-                    })
+                    Err(crate::error::Error::unread(lba))
                 }
                 read => read,
             };

@@ -301,11 +301,7 @@ impl SectorSource for DirImage {
         // that cannot exist (an oversized/crafted offset): refuse it, as a real
         // file/ISO source's read_exact does past EOF, not fabricated zeros+success.
         if count > 0 && lba >= self.total_sectors {
-            return Err(Error::DiscRead {
-                sector: lba as u64,
-                status: None,
-                sense: None,
-            });
+            return Err(Error::unread(lba));
         }
         // Walk the request in RUNS (one sequential read per extent, not a seek per sector),
         // writing each sector once. A batch overshooting the end reads its tail past capacity

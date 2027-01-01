@@ -51,15 +51,6 @@ fn has_hole(tbl: &[u8]) -> bool {
         .any(|sector| sector.iter().all(|&b| b == 0))
 }
 
-// Damage where the layout should be, as the read error it stands for.
-fn unread(sector: u32) -> Error {
-    Error::DiscRead {
-        sector: sector.into(),
-        status: None,
-        sense: None,
-    }
-}
-
 /// Read the disc's forensic layout. `Ok(None)`: not FMTS (no or empty segment table).
 /// `FmtsKeyMissing`: a table that reads but does not parse, or no single forensic clip. Any
 /// other error: damage hides the table or the clip.
@@ -74,7 +65,7 @@ pub(crate) fn layout(
     };
     let holed = has_hole(&tbl);
     let damage = |reader: &mut dyn SectorSource| {
-        unread(
+        Error::unread(
             fs.file_start_lba(reader, "/AACS/IndividualSegment.tbl")
                 .unwrap_or(0),
         )
@@ -100,7 +91,7 @@ pub(crate) fn layout(
     }
     let Some(clip) = forensic_clip_extents(fs, reader)? else {
         if let Some(sector) = crate::whole_disc::hidden_streams(fs) {
-            return Err(unread(sector));
+            return Err(Error::unread(sector));
         }
         // No defensible anchor for the segment byte space: refuse rather than guess.
         tracing::warn!(target: "freemkv::keys", "fmts: forensic clip not identifiable");

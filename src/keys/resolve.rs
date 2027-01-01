@@ -1217,11 +1217,7 @@ fn unread_error(run: &Run, ps: &[Probed]) -> Option<Error> {
         let units = titles.max().unwrap_or(p.enc.len() + p.faults);
         p.bad.filter(|_| units >= MIN_SAMPLE_UNITS)
     })?;
-    Some(Error::DiscRead {
-        sector: u64::from(lba),
-        status: None,
-        sense: None,
-    })
+    Some(Error::unread(lba))
 }
 
 // The one encryption decision, every AACS format and source (CSS makes it on its scramble
