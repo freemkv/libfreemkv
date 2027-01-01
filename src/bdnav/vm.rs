@@ -22,7 +22,7 @@ const MAX_CODES: usize = 32;
 
 // BD player power-on register defaults (indices 0..=61); unlisted = 0.
 // Load-bearing: PSR4/5 = 0xffff ("no title/chapter selected"), PSR6/7/8 = 0:
-// these steer dispatcher compares. PSR4 then follows each title jump (see `run`).
+// these steer dispatcher compares. PSR4 then follows each title jump, PSR6 each playlist.
 fn psr_init() -> [u32; 128] {
     let mut p = [0u32; 128];
     let vals: &[(usize, u32)] = &[
@@ -96,8 +96,8 @@ impl<'a> Vm<'a> {
     }
     fn wr(&mut self, val: u32, x: u32) {
         // Per the HDMV nav spec, a store to a PSR-tagged register is refused;
-        // only GPR writes take effect. PSRs change only at power-on and, for PSR4,
-        // on a title jump; never from a nav SET/SWAP operand.
+        // only GPR writes take effect. PSRs change only at power-on, PSR4 on a title jump and
+        // PSR6 on a played playlist; never from a nav SET/SWAP operand.
         if val & PSR_FLAG == 0 {
             self.gpr[(val & 0xfff) as usize] = x;
         }
@@ -183,8 +183,9 @@ fn is_country(v: u32) -> bool {
 
 fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Option<u16> {
     let mut pc = 0usize;
-    // The caller a RESUME returns to: object, command, title number. One level, as in a player.
-    let mut suspended: Option<(usize, usize, u32)> = None;
+    // The caller a RESUME returns to: object, command, title number, playlist. One level, as
+    // in a player.
+    let mut suspended: Option<(usize, usize, u32, u32)> = None;
     let mut steps = 0usize;
     let mut switches = 0usize;
     loop {
@@ -230,7 +231,7 @@ fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Opti
                             return None;
                         }
                         if c.branch_opt == 0x02 {
-                            suspended = Some((obj_id, pc + 1, vm.psr[4]));
+                            suspended = Some((obj_id, pc + 1, vm.psr[4], vm.psr[6]));
                         }
                         obj_id = dst as usize;
                         pc = 0;
@@ -246,8 +247,12 @@ fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Opti
                             Some(PlaybackObj::Hdmv { id_ref })
                                 if (id_ref as usize) < vm.mobjs.len() =>
                             {
-                                suspended =
-                                    (c.branch_opt == 0x03).then_some((obj_id, pc + 1, vm.psr[4]));
+                                suspended = (c.branch_opt == 0x03).then_some((
+                                    obj_id,
+                                    pc + 1,
+                                    vm.psr[4],
+                                    vm.psr[6],
+                                ));
                                 vm.psr[4] = dst;
                                 obj_id = id_ref as usize;
                                 pc = 0;
@@ -259,7 +264,7 @@ fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Opti
                     }
                     // RESUME; with no caller it does nothing.
                     0x04 => {
-                        if let Some((obj, at, title)) = suspended.take() {
+                        if let Some((obj, at, title, playlist)) = suspended.take() {
                             switches += 1;
                             if switches > MAX_SWITCHES {
                                 return None;
@@ -267,6 +272,7 @@ fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Opti
                             obj_id = obj;
                             pc = at;
                             vm.psr[4] = title;
+                            vm.psr[6] = playlist;
                             continue;
                         }
                     }
@@ -277,10 +283,13 @@ fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Opti
                 // id isn't a feature candidate lets autoplay resume at pc + 1.
                 2 if matches!(c.branch_opt, 0x00..=0x02) => {
                     // A playlist id is 16-bit; an operand that doesn't fit is not one.
-                    if let Ok(id) = u16::try_from(dst)
-                        && is_feature(id)
-                    {
-                        return Some(id);
+                    if let Ok(id) = u16::try_from(dst) {
+                        if is_feature(id) {
+                            return Some(id);
+                        }
+                        // Played and over: a player keeps its id in PSR6 (libbluray
+                        // _update_playlist_psrs).
+                        vm.psr[6] = u32::from(id);
                     }
                 }
                 _ => {}
