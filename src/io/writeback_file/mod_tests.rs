@@ -835,3 +835,45 @@ fn a_stall_in_a_write_is_remembered() {
     stall_by_writing(&mut w);
     assert_the_drop_does_not_wait(w, released);
 }
+
+// A timed-out wait of one file is no verdict: another file's flusher still waits.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_slow_wait_of_one_file_does_not_fail_another() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    let shared = FlushProgress::default();
+    let open = |answers: &Arc<AtomicBool>, timing, flusher| {
+        let ops = Arc::new(StuckOps(answers.clone()));
+        let file = tempfile::tempfile().unwrap();
+        let mut w = WritebackFile::with_ops(file, ops, timing, flusher).unwrap();
+        w.set_flush_progress(shared.for_file());
+        w
+    };
+    let mut slow = open(
+        &Arc::new(AtomicBool::new(true)),
+        FlushTiming::default(),
+        false,
+    );
+    slow.pipeline
+        .inject_wait(slow_wait, Duration::from_millis(30));
+    let answers = Arc::new(AtomicBool::new(false));
+    let timing = FlushTiming {
+        stall: Duration::from_secs(30),
+        ..short_stall()
+    };
+    let mut other = open(&answers, timing, true);
+    for _ in 0..3 {
+        other.write_all(&[1u8; 1024]).unwrap();
+    }
+    slow.write_all(b"bytes").unwrap();
+    drop(slow);
+    let later = answers.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        later.store(true, Ordering::SeqCst);
+    });
+    other
+        .write_all(&[1u8; 1024])
+        .expect("the disk is only slow");
+}

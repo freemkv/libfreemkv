@@ -3760,3 +3760,41 @@ fn a_folder_is_flushed_once_not_once_per_file() {
     assert_eq!(res.files.len(), 2);
     assert_eq!(SYNCED.take(), vec![out.path().join("BDMV/STREAM")]);
 }
+
+// A run cut short by a Stop or an error still flushes the folder it published into.
+#[test]
+fn a_run_cut_short_flushes_the_folder_it_published_into() {
+    use std::time::{Duration, Instant};
+    static FLUSHED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    struct EndAt(MemDisc, u32, fn() -> Error);
+    impl SectorSource for EndAt {
+        fn read_sectors(&mut self, lba: u32, n: u16, b: &mut [u8], r: bool) -> Result<usize> {
+            if (lba..lba + u32::from(n)).contains(&self.1) {
+                return Err((self.2)());
+            }
+            self.0.read_sectors(lba, n, b, r)
+        }
+    }
+    let ends: [(&str, fn() -> Error); 2] = [
+        ("cut_stop", || Error::Halted),
+        ("cut_error", || Error::WholeDiscKeyMissing),
+    ];
+    for (name, end) in ends {
+        let out = TmpDir::new(name);
+        // The second clip's data: the first is published by then.
+        let src = EndAt(two_clip_disc(), PART_START + 6000, end);
+        let mut reader = crate::whole_disc::raw_whole_disc_reader(src);
+        let mut sink = TreeSink::create(out.path(), false)
+            .unwrap()
+            .with_dir_sync(|d| FLUSHED.lock().unwrap().push(d.to_path_buf()));
+        let res = clear_disc().extract_into(&mut reader, &mut sink, &crate::ctx::Ctx::default());
+        assert!(!res.is_ok_and(|r| r.complete), "{name}");
+        assert!(out.path().join("BDMV/STREAM/00001.m2ts").exists(), "{name}");
+        let dir = out.path().join("BDMV/STREAM");
+        let t = Instant::now();
+        while !FLUSHED.lock().unwrap().contains(&dir) && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(FLUSHED.lock().unwrap().contains(&dir), "{name}");
+    }
+}
