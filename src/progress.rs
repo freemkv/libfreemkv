@@ -157,12 +157,11 @@ impl PassProgress {
 
 /// Throttled liveness beacon for long-running loops.
 ///
-/// "No silent hangs": every loop that can block for a long time (sector
-/// sweep, CSS crack, UDF prefetch, mux feed, key trials, drive poll) holds a
-/// `Heartbeat` and calls [`tick`](Heartbeat::tick) each iteration. `tick`
-/// emits a `DEBUG` event on target `freemkv::heartbeat` at most once per
-/// interval (default 5s), so a stalled loop is visible in the log as the
-/// absence of a beat.
+/// Loops that can block for a long time (UDF prefetch, demux feed, CSS crack,
+/// `wait_ready`) hold a `Heartbeat` and call [`tick`](Heartbeat::tick) each
+/// iteration. `tick` emits a `DEBUG` event on target `freemkv::heartbeat` at
+/// most once per interval (default 5s), so a stalled loop is visible in the log
+/// as the absence of a beat.
 #[derive(Debug)]
 pub struct Heartbeat {
     phase: &'static str,

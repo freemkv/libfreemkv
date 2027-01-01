@@ -172,9 +172,9 @@ pub(crate) fn probe_image(
 }
 
 impl<'a> Source<'a> {
-    /// A live drive the caller opened and scanned; the session stays the caller's, so it
-    /// still locks, ejects and finishes the tray. Its drive is staged as the reader when the
-    /// mux starts.
+    /// A live drive the caller opened and scanned; the session stays the caller's. Its drive
+    /// is staged as the reader when the mux starts, and the mux takes it: from then on the
+    /// session cannot eject or unlock, and the drive unlocks its tray when the mux is dropped.
     pub fn from_session(session: &'a mut DiscSession) -> Source<'a> {
         Source {
             origin: Origin::Session(session),
@@ -223,7 +223,7 @@ impl<'a> Source<'a> {
     }
 
     /// The drive session `open_source("disc://…")` opened, so the caller can finish it
-    /// (unlock, eject). `None` for every other input.
+    /// (unlock, eject) while no mux has taken its drive. `None` for every other input.
     pub fn into_session(self) -> Option<DiscSession> {
         match self.origin {
             Origin::Drive(s) => Some(*s),
