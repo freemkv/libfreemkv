@@ -44,6 +44,12 @@ pub const SCSI_GET_PERFORMANCE: u8 = 0xAC;
 pub const SCSI_SEND_KEY: u8 = 0xA3;
 pub const SCSI_REPORT_KEY: u8 = 0xA4;
 pub const SCSI_READ_12: u8 = 0xA8;
+#[cfg(feature = "rip")]
+pub(crate) const SCSI_READ_16: u8 = 0x88;
+#[cfg(feature = "rip")]
+pub(crate) const SCSI_READ_CD: u8 = 0xBE;
+#[cfg(feature = "rip")]
+pub(crate) const SCSI_READ_CD_MSF: u8 = 0xB9;
 pub const SCSI_READ_DISC_STRUCTURE: u8 = 0xAD;
 
 /// AACS key class for REPORT KEY / SEND KEY commands.

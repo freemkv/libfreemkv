@@ -25,7 +25,7 @@ mod stop_tests;
 use crate::error::{Error, Result};
 use crate::halt::{Halt, Liveness};
 use crate::identity::DriveId;
-use crate::scsi::ScsiTransport;
+use crate::scsi::{SCSI_TEST_UNIT_READY, ScsiTransport};
 use crate::sector::SectorSource;
 use std::path::Path;
 use std::sync::Arc;
@@ -49,7 +49,6 @@ pub enum DriveStatus {
 }
 
 // SCSI opcodes used in drive control
-const SCSI_TEST_UNIT_READY: u8 = 0x00;
 const SCSI_START_STOP_UNIT: u8 = allow::START_STOP_UNIT;
 /// Idle time the disc sits spun-down during [`Drive::spin_cycle`] before it's
 /// spun back up — long enough for the mechanism's fast-fail wedge state to
@@ -1484,18 +1483,10 @@ impl Drive {
         // FUA is OFF on the bulk path: forcing every READ(10) past the cache disabled
         // readahead on the sequential sweep and collapsed throughput ~10x (UHD → ~2
         // MB/s, DVD → ~0.5 MB/s). Set ONLY per marginal-sector re-read by FuaRetry (#55).
-        let cdb = [
-            crate::scsi::SCSI_READ_10,
-            if fua { 0x08 } else { 0x00 },
-            (lba >> 24) as u8,
-            (lba >> 16) as u8,
-            (lba >> 8) as u8,
-            lba as u8,
-            0x00,
-            (count >> 8) as u8,
-            count as u8,
-            0x00,
-        ];
+        let mut cdb = crate::scsi::build_read10_fua(lba, count);
+        if !fua {
+            cdb[1] = 0;
+        }
 
         match self.exec(
             &cdb,
@@ -2036,9 +2027,10 @@ impl WaitReadyTiming {
 // READ-class opcodes: their data is checked against the token again on completion
 // (§2.2), so a READ that finishes after a Stop is discarded, never returned as good.
 fn is_read_class(cdb: &[u8]) -> bool {
+    use crate::scsi::{SCSI_READ_10, SCSI_READ_12, SCSI_READ_16, SCSI_READ_CD, SCSI_READ_CD_MSF};
     matches!(
         cdb.first(),
-        Some(&(crate::scsi::SCSI_READ_10 | 0xA8 | 0x88 | 0xBE | 0xB9))
+        Some(&(SCSI_READ_10 | SCSI_READ_12 | SCSI_READ_16 | SCSI_READ_CD | SCSI_READ_CD_MSF))
     )
 }
 
