@@ -567,6 +567,10 @@ impl ScsiTransport for MacScsiTransport {
     }
 }
 
+pub(super) fn open(device: &Path, halt: &Halt) -> Result<Box<dyn ScsiTransport>> {
+    Ok(Box::new(MacScsiTransport::open(device, halt)?))
+}
+
 // ── Drive enumeration (registry-based, no exclusive access) ──────────────
 
 pub(super) fn list_drives() -> Vec<super::DriveInfo> {
@@ -639,10 +643,18 @@ fn cstr_to_str(bytes: &[u8]) -> &str {
     std::str::from_utf8(&bytes[..end]).unwrap_or("")
 }
 
+// IOKit reports no medium change.
+pub(super) fn presence_probe(path: &Path) -> Result<super::PresenceProbe> {
+    Ok(super::PresenceProbe {
+        presence: disc_presence(path)?,
+        medium_changed: false,
+    })
+}
+
 // Media-presence probe via IOKit only — no exclusive access, no unmount, no SCSI
 // command (open() force-unmounts the disc; a probe documented as side-effect-free must never do
 // that).
-pub(super) fn disc_presence(path: &Path) -> Result<super::DiscPresence> {
+fn disc_presence(path: &Path) -> Result<super::DiscPresence> {
     let bsd_name = bsd_name_of(path)?;
     // A drive of ours shows no medium, so the registry's disk of that name is another one.
     if !bsd_name.starts_with("ioreg:") && hold().holds(bsd_name) {
