@@ -5,6 +5,7 @@ use crate::error::{Error, Result};
 use crate::keys::evidence::fatal_read_of;
 use crate::sector::SectorSource;
 use crate::udf;
+use freemkv_unlock::{CertRouteFailure, SupplyStopped};
 
 /// Result of SCSI AACS handshake (ECDH authentication).
 /// Only available when scanning from a real drive, not ISO images.
@@ -121,6 +122,7 @@ pub(crate) fn handshake_class_error(e: &Error) -> Option<Error> {
     match e {
         Error::AacsNoHostCert { path } => Some(Error::AacsNoHostCert { path: path.clone() }),
         Error::AacsNoUsableHostCert => Some(Error::AacsNoUsableHostCert),
+        Error::AacsCertVerify => Some(Error::AacsCertVerify),
         Error::AacsHostCertRejected => Some(Error::AacsHostCertRejected),
         Error::AacsVidUnavailable => Some(Error::AacsVidUnavailable),
         Error::AacsBusKeyUnavailable => Some(Error::AacsBusKeyUnavailable),
@@ -379,44 +381,73 @@ pub(super) fn bus_key(cap: &AacsCapture, bus: &BusOutcome) -> Option<[u8; 16]> {
     Some(rdk)
 }
 
-// libfreemkv-side driver for the AACS cert route: owns host-cert collection, dispatches
-// mutual-auth to the freemkv-unlock AACS unlocker.
-struct AacsCertUnlocker<'a> {
-    opts: &'a ScanOptions,
+// The scan's host certificates, one source at a time and only when the cert route asks: the
+// explicit credentials, then each key source in order. A source that fails counts as empty.
+struct ScanCertSupply<'a> {
+    credentials: Option<&'a DriveCredentials>,
+    sources: std::slice::Iter<'a, Box<dyn crate::KeySource>>,
+    halt: Option<crate::halt::Halt>,
+    /// The disc's MKB, for its Host Revocation List.
+    mkb: &'a [u8],
 }
 
-/// Why the AACS cert path produced no Volume ID (a bus fault is [`CertFail::Transport`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CertUnlockFailure {
-    /// No host cert was available from any source (detected before the unlocker runs).
-    NoHostCert,
-    /// The unlocker had certs but none was usable host-side.
-    NoUsableHostCert,
-    /// The drive rejected every offered cert.
-    Rejected,
-    /// Auth succeeded but no Volume ID could be read.
-    VidUnavailable,
-}
-
-/// A failed cert route. A bus fault is recorded as a missing bus key, and ends the scan only if
-/// the drive no longer answers; every other failure is recorded as itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CertFail {
-    Transport,
-    /// A Stop while the host certificates were read.
-    Stopped,
-    Other(CertUnlockFailure),
-}
-
-impl From<freemkv_unlock::UnlockError> for CertFail {
-    fn from(e: freemkv_unlock::UnlockError) -> Self {
-        use freemkv_unlock::UnlockError as U;
-        match e {
-            U::Transport => CertFail::Transport,
-            U::NoUsableHostCert => CertFail::Other(CertUnlockFailure::NoUsableHostCert),
-            U::VidUnavailable => CertFail::Other(CertUnlockFailure::VidUnavailable),
-            U::HandshakeRejected | U::NotApplicable => CertFail::Other(CertUnlockFailure::Rejected),
+impl<'a> ScanCertSupply<'a> {
+    fn new(opts: &'a ScanOptions, mkb: &'a [u8], halt: Option<crate::halt::Halt>) -> Self {
+        Self {
+            credentials: opts.credentials.as_ref(),
+            sources: opts.key_sources.iter(),
+            halt,
+            mkb,
         }
+    }
+
+    fn check_stop(&self) -> std::result::Result<(), SupplyStopped> {
+        match &self.halt {
+            Some(halt) => halt.check().map_err(|_| SupplyStopped),
+            None => Ok(()),
+        }
+    }
+}
+
+impl freemkv_unlock::HostCertSupply for ScanCertSupply<'_> {
+    fn next_source(
+        &mut self,
+    ) -> std::result::Result<Option<Vec<freemkv_unlock::HostCert>>, SupplyStopped> {
+        self.check_stop()?;
+        if let Some(c) = self.credentials.take() {
+            return Ok(Some(crate::unlock_bridge::map_host_certs(&c.host_certs)));
+        }
+        let Some(source) = self.sources.next() else {
+            return Ok(None);
+        };
+        let certs = match source.host_certs_with_halt(None, self.halt.as_ref()) {
+            Ok(certs) => certs,
+            Err(Error::Halted) => return Err(SupplyStopped),
+            Err(e) => {
+                tracing::warn!(
+                    target: "freemkv::disc",
+                    phase = "host_cert_source_failed",
+                    source = source.label(),
+                    error_code = e.code(),
+                    "a key source could not give its host certificates"
+                );
+                Vec::new()
+            }
+        };
+        // A source on the default method has no token to watch.
+        self.check_stop()?;
+        tracing::debug!(
+            target: "freemkv::disc",
+            phase = "host_cert_source",
+            source = source.label(),
+            certs = certs.len(),
+            "asked a key source for host certificates"
+        );
+        Ok(Some(crate::unlock_bridge::map_host_certs(&certs)))
+    }
+
+    fn is_revoked(&self, host_id: &[u8; 6]) -> bool {
+        crate::aacs::mkb::host_is_revoked(self.mkb, host_id)
     }
 }
 
@@ -426,80 +457,38 @@ enum CertRoute {
     FirmwareUnlocked,
 }
 
-impl AacsCertUnlocker<'_> {
-    // Runs the host-cert mutual-auth handshake. Host certs come from the key sources
-    // best-first, with no disc input (no MKB read from the drive or the disc).
-    fn authenticate(
-        &self,
-        session: &mut crate::drive::Drive,
-    ) -> std::result::Result<HandshakeResult, CertFail> {
-        let halt = session.token().cloned();
-        let host_certs =
-            crate::aacs::host_certs::collect_host_certs_with_halt(self.opts, None, halt.as_ref())
-                .map_err(|_| CertFail::Stopped)?;
-        if host_certs.is_empty() {
-            tracing::info!(
-                target: "freemkv::disc",
-                phase = "handshake_no_host_cert",
-                "No AACS host certificate available from any key source, so the host-certificate handshake can't run."
-            );
-            return Err(CertFail::Other(CertUnlockFailure::NoHostCert));
-        }
-
-        // `run_bus` borrows the whole Drive, so hand it a copy of the identity.
-        let drive_id = session.drive_id.clone();
-        let fu_certs = crate::unlock_bridge::map_host_certs(&host_certs);
-        // `matched` is only ever "AACS"/"DVD"/"" on this disc-keyed route, never a drive unlock.
-        let (_matched, unlock_res) = crate::unlock_bridge::run_bus(
-            session,
-            &drive_id,
-            freemkv_unlock::DiscKind::Aacs,
-            &fu_certs,
-        );
-        // `Ok(None)` with certs present = a rejected handshake.
-        let unlocked = match unlock_res {
-            Ok(Some(u)) => u,
-            Ok(None) => return Err(CertFail::Other(CertUnlockFailure::Rejected)),
-            Err(e) => return Err(e.into()),
-        };
-        let Some(volume_id) = unlocked.vid else {
-            return Err(CertFail::Other(CertUnlockFailure::VidUnavailable));
-        };
-        Ok(HandshakeResult {
-            volume_id,
-            read_data_key: unlocked.bus_key,
-            // The generic `Unlocked` contract carries no bus-key error code.
-            read_data_key_err: None,
-            // The cert route never unlocks the drive; a firmware unlock arrives via the OEM VID.
-            drive_unlocked: false,
-        })
-    }
+// Runs the host-certificate handshake over the scan's certificate sources.
+fn authenticate(
+    session: &mut crate::drive::Drive,
+    opts: &ScanOptions,
+    mkb: &[u8],
+) -> std::result::Result<HandshakeResult, CertRouteFailure> {
+    let mut supply = ScanCertSupply::new(opts, mkb, session.token().cloned());
+    let unlocked = crate::unlock_bridge::run_cert_route(session, &mut supply)?;
+    Ok(HandshakeResult {
+        volume_id: unlocked.vid.ok_or(CertRouteFailure::VidUnavailable)?,
+        read_data_key: unlocked.bus_key,
+        // The generic `Unlocked` contract carries no bus-key error code.
+        read_data_key_err: None,
+        // The cert route never unlocks the drive; a firmware unlock arrives via the OEM VID.
+        drive_unlocked: false,
+    })
 }
 
-// Maps a recorded cert-route failure to the handshake-class Error the scan records.
-fn unlock_error_to_error(e: CertUnlockFailure) -> Error {
-    match e {
-        CertUnlockFailure::NoHostCert => Error::AacsNoHostCert {
+// The Error the scan records for a failed cert route. A login that could not start says
+// nothing about the certificates: what is missing is the bus key (E7025).
+fn cert_route_error(failure: CertRouteFailure) -> Error {
+    match failure {
+        CertRouteFailure::NoHostCert => Error::AacsNoHostCert {
             path: "<no host cert>".into(),
         },
-        // Certs were offered but none survived the LOCAL keydb check (dead
-        // pairing) — never reached the drive, so this is not a rejection.
-        CertUnlockFailure::NoUsableHostCert => Error::AacsNoUsableHostCert,
-        CertUnlockFailure::VidUnavailable => Error::AacsVidUnavailable,
-        CertUnlockFailure::Rejected => Error::AacsHostCertRejected,
-    }
-}
-
-/// Map a [`CertUnlockFailure`] to a structured [`crate::aacs::trace::UnlockOutcome`]
-/// for the scan log (no trace records it). Scan has no MKB generation to report.
-fn cert_unlock_outcome(e: CertUnlockFailure) -> crate::aacs::trace::UnlockOutcome {
-    use crate::aacs::trace::UnlockOutcome;
-    match e {
-        CertUnlockFailure::NoHostCert | CertUnlockFailure::NoUsableHostCert => {
-            UnlockOutcome::NoUsableHostCert { mkb: None }
-        }
-        CertUnlockFailure::VidUnavailable => UnlockOutcome::VidUnavailable,
-        CertUnlockFailure::Rejected => UnlockOutcome::HandshakeRejected,
+        CertRouteFailure::NoUsableHostCert => Error::AacsNoUsableHostCert,
+        CertRouteFailure::HostCertRejected => Error::AacsHostCertRejected,
+        CertRouteFailure::DriveCertInvalid => Error::AacsCertVerify,
+        CertRouteFailure::VidUnavailable => Error::AacsVidUnavailable,
+        CertRouteFailure::Stopped => Error::Halted,
+        // `DriveFault`, `Transport`, and a reason this crate does not know.
+        _ => Error::AacsBusKeyUnavailable,
     }
 }
 
@@ -523,10 +512,11 @@ pub(super) fn bus_step_guard<T>(
 pub(super) fn aacs_bus_step(
     session: &mut crate::drive::Drive,
     opts: &ScanOptions,
+    mkb: &[u8],
 ) -> Result<BusOutcome> {
     let t0 = std::time::Instant::now();
     session.begin_session();
-    let r = bus_step_guard(session, |s| Disc::do_handshake_cert(s, opts))?;
+    let r = bus_step_guard(session, |s| Disc::do_handshake_cert(s, opts, mkb))?;
     tracing::info!(
         target: "freemkv::scan",
         phase = "do_handshake",
@@ -537,8 +527,8 @@ pub(super) fn aacs_bus_step(
     match r {
         Ok(CertRoute::Handshake(h)) => Ok(BusOutcome::Handshake(h)),
         Ok(CertRoute::FirmwareUnlocked) => Ok(BusOutcome::FirmwareUnlocked),
-        Err(CertFail::Stopped) => Err(Error::Halted),
-        Err(CertFail::Transport) => {
+        Err(CertRouteFailure::Stopped) => Err(Error::Halted),
+        Err(CertRouteFailure::Transport) => {
             super::scan_reads::check_answers(session)?;
             tracing::warn!(
                 target: "freemkv::disc",
@@ -551,25 +541,26 @@ pub(super) fn aacs_bus_step(
                 crate::unlock_bridge::unlock_transport_error(),
             ))
         }
-        Err(CertFail::Other(f)) => {
+        Err(reason) => {
             tracing::info!(
                 target: "freemkv::disc",
                 phase = "cert_handshake_outcome",
-                outcome = ?cert_unlock_outcome(f),
+                ?reason,
                 "AACS cert handshake produced no VID; a key source may still supply this disc's key."
             );
-            Ok(BusOutcome::Failed(unlock_error_to_error(f)))
+            Ok(BusOutcome::Failed(cert_route_error(reason)))
         }
     }
 }
 
 impl Disc {
     // VID acquisition: the OEM VID stashed at init, else nothing for a firmware-claimed
-    // drive, else the cert route.
+    // drive, else the cert route, the only one that asks the key sources for certificates.
     fn do_handshake_cert(
         session: &mut crate::drive::Drive,
         opts: &ScanOptions,
-    ) -> std::result::Result<CertRoute, CertFail> {
+        mkb: &[u8],
+    ) -> std::result::Result<CertRoute, CertRouteFailure> {
         // OEM VID shortcut: the unlocker matched and unlocked the drive at init, so it
         // serves clear content (credited as `drive_unlocked`); no bus key comes with it.
         if let Some(volume_id) = session.oem_vid() {
@@ -601,9 +592,7 @@ impl Disc {
             phase = "oem_vid_none",
             "No firmware unlocker claimed the drive; running the AACS host-certificate handshake."
         );
-        AacsCertUnlocker { opts }
-            .authenticate(session)
-            .map(CertRoute::Handshake)
+        authenticate(session, opts, mkb).map(CertRoute::Handshake)
     }
 }
 

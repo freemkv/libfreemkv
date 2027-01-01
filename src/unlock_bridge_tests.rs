@@ -58,7 +58,7 @@ fn is_drive_unlocker_credits_only_the_firmware_set() {
             u.name()
         );
     }
-    for (u, _) in disc_unlockers(Vec::new()) {
+    for (u, _) in disc_unlockers() {
         assert!(
             !is_drive_unlocker(u.name()),
             "{} is disc-keyed, not a drive unlock",

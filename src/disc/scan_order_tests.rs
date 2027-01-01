@@ -7,7 +7,8 @@ use crate::udf::fixture::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-// A real AACS1 host keypair (pubkey = d·G on the AACS1 curve); T0 guards it.
+// A real AACS1 host keypair (pubkey = d·G on the AACS1 curve; T0 guards it) in a certificate
+// signed by the synthetic authority.
 fn test_hc() -> crate::aacs::types::HostCert {
     let mut cert = vec![0u8; 92];
     cert[0] = 0x02;
@@ -15,6 +16,7 @@ fn test_hc() -> crate::aacs::types::HostCert {
     cert[4..10].copy_from_slice(&[0xF7, 0xEE, 0x00, 0x00, 0x00, 0x01]);
     cert[12..32].copy_from_slice(&hex20("603c6514caab3f999bdd5790624434741fb875cf"));
     cert[32..52].copy_from_slice(&hex20("1cc0b11e2c894c62ba253f7e268eac2ca9a1f30b"));
+    freemkv_unlock::test_util::sign(&mut cert);
     crate::aacs::types::HostCert {
         private_key: *b"freemkv-test-hc-key!",
         certificate: cert,
@@ -86,6 +88,10 @@ struct AkeMemTransport {
     profile: u16,
     fail_read: Option<ReadFail>,
     fault_on: Option<Pred>,
+    refuse_on: Option<Pred>,
+    // Take the host certificate and answer with a drive certificate of this type and no
+    // valid signature.
+    drive_cert_type: Option<u8>,
     halt_on: Option<HaltOn>,
     halt: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     mkb_pack: Option<Vec<u8>>,
@@ -111,6 +117,9 @@ impl crate::scsi::ScsiTransport for AkeMemTransport {
         if self.fault_on.is_some_and(|p| p(cdb)) {
             return Err(transport_fault(cdb[0]));
         }
+        if self.refuse_on.is_some_and(|p| p(cdb)) {
+            return Err(check(5, 0x24, 0, cdb[0]));
+        }
         data.fill(0);
         match cdb[0] {
             crate::scsi::SCSI_READ_10 => {
@@ -127,7 +136,13 @@ impl crate::scsi::ScsiTransport for AkeMemTransport {
                 data[4..8].copy_from_slice(&2048u32.to_be_bytes());
             }
             0x46 if data.len() >= 8 => data[6..8].copy_from_slice(&self.profile.to_be_bytes()),
-            0xA3 if is_send_host_cert(cdb) => return Err(check(5, 0x6F, 0, 0xA3)),
+            0xA3 if is_send_host_cert(cdb) && self.drive_cert_type.is_none() => {
+                return Err(check(5, 0x6F, 0, 0xA3));
+            }
+            0xA4 if cdb[7] == 0x02 && cdb[10] & 0x3F == 0x01 && data.len() >= 116 => {
+                // 4-byte header, 20-byte nonce, then the certificate.
+                data[24] = self.drive_cert_type.unwrap_or(0);
+            }
             0xAD if cdb[7] == 0x00 => {
                 if let Some(a) = &self.layer_answer {
                     data[..a.len()].copy_from_slice(a);
@@ -290,6 +305,8 @@ impl Rig {
             profile: 0x0040,
             fail_read: None,
             fault_on: None,
+            refuse_on: None,
+            drive_cert_type: None,
             halt_on: None,
             halt: halt.clone(),
             mkb_pack: Some(mkb_gen(70)),
@@ -516,6 +533,46 @@ fn bus_disc_failed_handshake_lists_titles_one_error_refuses_keys() {
         crate::keys::check_decryptable(&d, false, None, &crate::keys::KeyScope::WholeDisc),
         Err(Error::AacsHostCertRejected)
     ));
+}
+
+// Why the login failed is the error the scan records, and the one the key gate repeats.
+#[test]
+fn each_login_failure_is_recorded_as_its_own_error() {
+    use crate::error::{
+        E_AACS_BUS_KEY_UNAVAILABLE, E_AACS_CERT_VERIFY, E_AACS_NO_HOST_CERT,
+        E_AACS_NO_USABLE_HOST_CERT,
+    };
+    let mut unsigned = test_hc();
+    unsigned.certificate[91] ^= 1;
+    let cases: [(Vec<_>, fn(&mut AkeMemTransport), u16, usize); 4] = [
+        (vec![], |_| {}, E_AACS_NO_HOST_CERT, 0),
+        (vec![unsigned], |_| {}, E_AACS_NO_USABLE_HOST_CERT, 0),
+        (
+            vec![test_hc()],
+            |t| t.drive_cert_type = Some(0x01),
+            E_AACS_CERT_VERIFY,
+            1,
+        ),
+        (
+            vec![test_hc()],
+            |t| t.refuse_on = Some(is_aacs_agid_alloc),
+            E_AACS_BUS_KEY_UNAVAILABLE,
+            0,
+        ),
+    ];
+    for (host_certs, drive, want, sent) in cases {
+        let mut rig = Rig::new(bd_disc(Some(true)), drive);
+        let opts = ScanOptions {
+            credentials: Some(crate::DriveCredentials { host_certs }),
+            ..Default::default()
+        };
+        let d = Disc::scan(&mut rig.drive, &opts).expect("scan");
+        assert_eq!(d.aacs_error.as_ref().map(Error::code), Some(want));
+        assert_eq!(rig.count(is_send_host_cert), sent, "E{want}");
+        let gate =
+            crate::keys::check_decryptable(&d, false, None, &crate::keys::KeyScope::WholeDisc);
+        assert_eq!(gate.unwrap_err().code(), want);
+    }
 }
 
 // A transport fault mid-AKE is a failed handshake, as in 1.7 (BU40N field report): the
@@ -898,6 +955,8 @@ fn ake(mem: MemDisc, profile: u16) -> AkeMemTransport {
         profile,
         fail_read: None,
         fault_on: None,
+        refuse_on: None,
+        drive_cert_type: None,
         halt_on: None,
         halt: Arc::default(),
         mkb_pack: Some(mkb_gen(70)),
