@@ -611,15 +611,16 @@ impl CodecParser for DtsParser {
         // Mark where THIS PES's bytes begin, with its PTS: the emitted AU takes
         // the PTS of the PES covering its first byte (see `front_pts`), so an AU
         // whose core arrived earlier keeps that timestamp over later extensions.
-        let before = self.acc.len();
-        self.acc.push_with(
+        let evicted = self.acc.push_with(
             &pes.data,
             super::pesbuf::PesFacts::of(pes).with_pts_ns(pts_ns),
         );
         // `PesBuf` dropped its oldest bytes: the offset no longer fits.
-        if self.acc.len() != before + pes.data.len() {
+        if evicted > 0 {
             self.no_core_below = 0;
             self.boundary = BoundaryScan::default();
+            self.unframed += evicted;
+            tracing::warn!(target: "mux", bytes = evicted, "dts: the buffer limit was reached; the oldest bytes were discarded");
         }
 
         loop {

@@ -101,38 +101,37 @@ impl PesBuf {
         }
     }
 
-    // Append a PES's payload, recording where its bytes begin. A PES with no
-    // payload records nothing, so a zero-length mark can never shadow the
-    // packet that actually carried the byte at a given offset.
-    pub(crate) fn push(&mut self, pes: &PesPacket) {
+    /// Append a PES's payload, recording where its bytes begin. A PES with no payload records
+    /// nothing, so a zero-length mark can never shadow the packet that actually carried the
+    /// byte at a given offset. Returns the oldest bytes discarded to stay under the cap.
+    pub(crate) fn push(&mut self, pes: &PesPacket) -> usize {
         if pes.data.is_empty() {
-            return;
+            return 0;
         }
         self.add_mark(PesFacts::of(pes));
         self.buf.extend_from_slice(&pes.data);
-        self.enforce_cap();
+        self.enforce_cap()
     }
 
     /// Append a payload under facts the caller resolved — for a parser that
     /// carries a timestamp forward across a packet that omitted one. Same
     /// attribution rule; only the timestamp differs from what the packet said.
-    pub(crate) fn push_with(&mut self, data: &[u8], facts: PesFacts) {
+    pub(crate) fn push_with(&mut self, data: &[u8], facts: PesFacts) -> usize {
         if data.is_empty() {
-            return;
+            return 0;
         }
         self.add_mark(facts);
         self.buf.extend_from_slice(data);
-        self.enforce_cap();
+        self.enforce_cap()
     }
 
     /// Enforce [`MAX_BUFFERED_BYTES`] by dropping the oldest bytes when a push
     /// overflows it. `drain` forgets the marks left behind, so the surviving bytes
     /// keep correct attribution and the mark count stays bounded with the bytes.
-    fn enforce_cap(&mut self) {
-        if self.len() > MAX_BUFFERED_BYTES {
-            let overflow = self.len() - MAX_BUFFERED_BYTES;
-            self.drain(overflow);
-        }
+    fn enforce_cap(&mut self) -> usize {
+        let overflow = self.len().saturating_sub(MAX_BUFFERED_BYTES);
+        self.drain(overflow);
+        overflow
     }
 
     fn add_mark(&mut self, facts: PesFacts) {
