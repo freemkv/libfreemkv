@@ -113,6 +113,22 @@ pub struct StreamEntry {
     pub secondary: bool,
 }
 
+// Play items with one kind of defect: how many, and the first.
+#[derive(Default)]
+struct Defects {
+    count: usize,
+    first: usize,
+}
+
+impl Defects {
+    fn note(&mut self, item_idx: usize) {
+        if self.count == 0 {
+            self.first = item_idx;
+        }
+        self.count += 1;
+    }
+}
+
 /// Parse an MPLS file from raw bytes.
 ///
 /// `data` is the raw contents of a `BDMV/PLAYLIST/*.mpls` file. Returns
@@ -162,6 +178,9 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
     let mut pos = 10;
     let mut truncated = false;
     let mut dropped = false;
+    let (mut short, mut cut, mut unreadable) =
+        (Defects::default(), Defects::default(), Defects::default());
+    let mut unreadable_kind = "";
     // Where each listed play item is in `play_items`; `None` for a dropped one.
     let mut kept: Vec<Option<u16>> = Vec::new();
     // PIDs some play item lists as being in a sub-path clip.
@@ -181,12 +200,7 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
 
         let item = &pl[pos + 2..pos + 2 + item_length];
         if item.len() < 20 {
-            tracing::warn!(
-                target: "freemkv::mpls",
-                item_idx,
-                item_length,
-                "play item too short to read; it is dropped from the playlist"
-            );
+            short.note(item_idx);
             dropped = true;
             kept.push(None);
             pos += 2 + item_length;
@@ -220,13 +234,19 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
         // stream-less STN table ending exactly at the item boundary is still read.
         if item.len() >= stn_offset + 16 && !stn_full {
             let dur = out_time.saturating_sub(in_time);
-            let (mut parsed, whole) = parse_stn_table(item, stn_offset, &mut subclip);
+            let (mut parsed, lost) = parse_stn_table(item, stn_offset, &mut subclip);
             // A padding entry has no coding type either.
             no_pid += parsed
                 .iter()
                 .filter(|e| e.pid == 0 && e.coding_type != 0)
                 .count();
-            dropped |= !whole;
+            if let Some(kind) = lost {
+                if unreadable.count == 0 {
+                    unreadable_kind = kind;
+                }
+                unreadable.note(item_idx);
+                dropped = true;
+            }
             stn_entries += parsed.len();
             let listed = parsed.len();
             parsed.retain(|e| e.pid <= MAX_STREAM_PID);
@@ -247,12 +267,7 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
 
         // 32 bytes hold no STN table; more must hold its whole header.
         if item.len() > 32 && item.len() < stn_offset + 16 {
-            tracing::warn!(
-                target: "freemkv::mpls",
-                item_idx,
-                item_length,
-                "play item ends inside its stream table; its streams are dropped"
-            );
+            cut.note(item_idx);
             dropped = true;
         }
 
@@ -267,6 +282,31 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
         pos += 2 + item_length;
     }
 
+    if short.count > 0 {
+        tracing::warn!(
+            target: "freemkv::mpls",
+            items = short.count,
+            first = short.first,
+            "play items too short to read are dropped from the playlist"
+        );
+    }
+    if cut.count > 0 {
+        tracing::warn!(
+            target: "freemkv::mpls",
+            items = cut.count,
+            first = cut.first,
+            "play items end inside their stream table; their streams are dropped"
+        );
+    }
+    if unreadable.count > 0 {
+        tracing::warn!(
+            target: "freemkv::mpls",
+            items = unreadable.count,
+            first = unreadable.first,
+            kind = unreadable_kind,
+            "unreadable STN stream entry; it and the later entries of its play item are dropped"
+        );
+    }
     if impossible_pids > 0 {
         tracing::warn!(
             target: "freemkv::mpls",
@@ -368,21 +408,13 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
     })
 }
 
-// An unreadable stream entry ends its STN category and every one after it.
-fn stn_entry_unreadable(kind: &str) {
-    tracing::warn!(
-        target: "freemkv::mpls",
-        kind,
-        "unreadable STN stream entry; this and the later stream entries are dropped"
-    );
-}
-
-// Parse one PlayItem's STN table starting at `stn_offset`; `false` when an entry cannot be read.
+// Parse one PlayItem's STN table starting at `stn_offset`, and the kind of the entry that cannot
+// be read, if any: it ends the table.
 fn parse_stn_table(
     item: &[u8],
     stn_offset: usize,
     subclip: &mut std::collections::BTreeSet<u16>,
-) -> (Vec<StreamEntry>, bool) {
+) -> (Vec<StreamEntry>, Option<&'static str>) {
     let mut streams = Vec::new();
     // STN header: length(2) + reserved(2) + counts(8) + reserved(4) = 16 bytes
     let n_video = item[stn_offset + 4] as usize;
@@ -402,8 +434,7 @@ fn parse_stn_table(
             streams.push(entry);
             spos = next;
         } else {
-            stn_entry_unreadable("primary video");
-            return (streams, false);
+            return (streams, Some("primary video"));
         }
     }
     for _ in 0..n_audio {
@@ -412,8 +443,7 @@ fn parse_stn_table(
             streams.push(entry);
             spos = next;
         } else {
-            stn_entry_unreadable("primary audio");
-            return (streams, false);
+            return (streams, Some("primary audio"));
         }
     }
     // PG/TextST then PiP PG in one loop, before IG, no ref block.
@@ -425,16 +455,14 @@ fn parse_stn_table(
             streams.push(entry);
             spos = next;
         } else {
-            stn_entry_unreadable("PG subtitle");
-            return (streams, false);
+            return (streams, Some("PG subtitle"));
         }
     }
     for _ in 0..n_ig {
         if let Some((_, next)) = parse_stream_entry(item, spos, STREAM_CATEGORY_IG) {
             spos = next;
         } else {
-            stn_entry_unreadable("IG");
-            return (streams, false);
+            return (streams, Some("IG"));
         }
     }
     for _ in 0..n_sec_audio {
@@ -450,8 +478,7 @@ fn parse_stn_table(
                 spos = next;
             }
         } else {
-            stn_entry_unreadable("secondary audio");
-            return (streams, false);
+            return (streams, Some("secondary audio"));
         }
     }
     for _ in 0..n_sec_video {
@@ -473,8 +500,7 @@ fn parse_stn_table(
                 spos = next;
             }
         } else {
-            stn_entry_unreadable("secondary video");
-            return (streams, false);
+            return (streams, Some("secondary video"));
         }
     }
     for _ in 0..n_dv {
@@ -485,11 +511,10 @@ fn parse_stn_table(
             streams.push(entry);
             spos = next;
         } else {
-            stn_entry_unreadable("Dolby Vision enhancement layer");
-            return (streams, false);
+            return (streams, Some("Dolby Vision enhancement layer"));
         }
     }
-    (streams, true)
+    (streams, None)
 }
 
 // Records the PID of an entry, starting at `pos`, whose stream is in a sub-path clip.
