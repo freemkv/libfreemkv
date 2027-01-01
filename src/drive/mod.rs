@@ -1227,6 +1227,7 @@ impl Drive {
                 Ok(())
             }
             Err(freemkv_unlock::UnlockError::Transport) => {
+                self.unlocked_by = None;
                 // The faulting command and its real error were logged by the unlock adapter.
                 tracing::warn!(
                     target: "freemkv::drive",
