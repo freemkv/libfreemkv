@@ -97,6 +97,8 @@ pub struct Mpeg2Parser {
     untimed: Vec<(Frame, bool)>,
     /// `data` bytes held in `untimed`.
     untimed_bytes: usize,
+    /// Pictures without a timestamp have been reported.
+    untimed_warned: bool,
     /// Top-parity and `temporal_reference` of an unpaired first field picture; the next
     /// opposite-parity field with the same reference is its second field.
     pending_first_field: Option<(bool, i64)>,
@@ -172,6 +174,7 @@ impl Mpeg2Parser {
             last_unrated_pts: None,
             untimed: Vec::new(),
             untimed_bytes: 0,
+            untimed_warned: false,
             pending_first_field: None,
             refs: 0,
             gop_closed: false,
@@ -510,7 +513,11 @@ impl Mpeg2Parser {
     // No clock came for the held pictures: they are placed from time 0.
     fn release_untimed_at_zero(&mut self, out: &mut Vec<Frame>) {
         if !self.untimed.is_empty() {
-            tracing::warn!(target: "mux", "MPEG-2: pictures without any timestamp are placed from time 0");
+            if !std::mem::replace(&mut self.untimed_warned, true) {
+                tracing::warn!(target: "mux", "MPEG-2: pictures without any timestamp are placed from time 0");
+            } else {
+                tracing::debug!(target: "mux", "MPEG-2: pictures without any timestamp are placed from time 0");
+            }
             self.release_untimed(0, out);
         }
     }
