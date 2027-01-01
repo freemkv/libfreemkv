@@ -238,6 +238,11 @@ impl Disc {
             }
         }
 
+        // A Stop waits for nothing more.
+        if !result.halted {
+            sink.sync_last_dir();
+        }
+
         // Only a copy read under the decrypted-name policy renames (never a raw one).
         if !result.halted && reader.decrypted_names() {
             result.names = host_names(&fs, sink.dest(), &mut result.files);

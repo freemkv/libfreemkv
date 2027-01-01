@@ -27,6 +27,8 @@ pub struct TreeSink {
     // Identities of the files this run published: a rename onto one of them is a collision.
     published: Arc<Mutex<HashSet<(u64, u64)>>>,
     halt: Option<Halt>,
+    // The folder of the last published file, its new names not flushed yet.
+    unsynced: Arc<Mutex<Option<PathBuf>>>,
     // The directory flush (a seam so tests can count it).
     sync_dir: fn(&Path),
 }
@@ -49,6 +51,7 @@ impl TreeSink {
             seen: HashMap::new(),
             published: Arc::default(),
             halt: None,
+            unsynced: Arc::default(),
             sync_dir: crate::io::fsync::dir,
         })
     }
@@ -169,8 +172,21 @@ impl TreeSink {
             final_path,
             size,
             published: self.published.clone(),
+            unsynced: self.unsynced.clone(),
             sync_dir: self.sync_dir,
         })
+    }
+
+    /// Flush the folder of the last published file. Call once every file is published.
+    pub(crate) fn sync_last_dir(&self) {
+        let last = self
+            .unsynced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(dir) = last {
+            (self.sync_dir)(&dir);
+        }
     }
 }
 
@@ -181,6 +197,7 @@ pub(crate) struct TreeFile {
     final_path: PathBuf,
     size: u64,
     published: Arc<Mutex<HashSet<(u64, u64)>>>,
+    unsynced: Arc<Mutex<Option<PathBuf>>>,
     sync_dir: fn(&Path),
 }
 
@@ -205,7 +222,8 @@ impl TreeFile {
     }
 
     /// Publish the file: flush, set its exact declared length, sync, rename `.partial` →
-    /// final, sync the directory entry. A file left unfinished (a Stop) stays `.partial`.
+    /// final; the folder itself is flushed after its last file. A file left unfinished (a Stop)
+    /// stays `.partial`.
     pub(crate) fn finish(self) -> Result<()> {
         let TreeFile {
             mut writer,
@@ -213,6 +231,7 @@ impl TreeFile {
             final_path,
             size,
             published,
+            unsynced,
             sync_dir,
         } = self;
         // Exact declared length (an over-read last sector, an under-covered tail). Flush
@@ -236,11 +255,18 @@ impl TreeFile {
             done.insert(id);
         }
         drop(done);
-        // Durably commit the new dirent: on POSIX filesystems a crash right after a rename
-        // can lose the directory entry even though the rename returned. Best effort (a
-        // failure is logged); no-op on Windows.
-        if let Some(dir) = final_path.parent() {
-            sync_dir(dir);
+        // A crash after a rename can lose the new name, so its folder is flushed (best effort,
+        // no-op on Windows): once per folder, when the next file is in another one.
+        let dir = final_path.parent().map(Path::to_path_buf);
+        let left = {
+            let mut last = unsynced.lock().unwrap_or_else(|e| e.into_inner());
+            match *last == dir {
+                true => None,
+                false => std::mem::replace(&mut *last, dir),
+            }
+        };
+        if let Some(left) = left {
+            sync_dir(&left);
         }
         Ok(())
     }
