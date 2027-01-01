@@ -558,9 +558,9 @@ pub struct MkvStream {
     excluded: super::ps::UnstoredExtensions,
 }
 
-// Base frames held awaiting their PTS-matching dependent AU before the oldest
-// flushes unpaired. SSIF interleaves base/dependent per unit so pairing is
-// normally 1-2 frames deep; this only bounds memory if pairing drifts.
+// Base frames held awaiting their PTS-matching dependent AU before the oldest flushes
+// unpaired. SSIF pairing is normally 1-2 frames deep; this, with `MAX_PENDING_BYTES`,
+// only bounds memory if pairing drifts.
 const MVC_PAIR_WINDOW: usize = 32;
 
 /// A base-view frame (track already remapped to the muxer's base track index)
@@ -612,6 +612,16 @@ impl MvcMerge {
         Some(self.stream_to_track.get(track).copied().flatten())
     }
 
+    fn dep_bytes(&self) -> usize {
+        self.dep_by_pts.values().map(Vec::len).sum()
+    }
+
+    fn base_bytes(&self) -> usize {
+        let unit =
+            |pb: &PendingBase| pb.frame.data.len() + pb.additional.as_ref().map_or(0, Vec::len);
+        self.pending_base.iter().map(unit).sum()
+    }
+
     // Ingest one frame; returns `(frame, additional)` pairs ready for the muxer,
     // in emit order. Base frames buffer to pair with their dependent by PTS; the
     // dependent produces no frame of its own (folds into `BlockAdditional`).
@@ -636,7 +646,9 @@ impl MvcMerge {
                 // Bound the orphan map BEFORE inserting: drop a badly-drifted buffer
                 // but keep THIS just-arrived dependent, whose base frame commonly
                 // arrives next — clearing after insert would discard it too.
-                if self.dep_by_pts.len() >= MVC_PAIR_WINDOW * 4 {
+                if self.dep_by_pts.len() >= MVC_PAIR_WINDOW * 4
+                    || self.dep_bytes().saturating_add(frame.data.len()) > MAX_PENDING_BYTES
+                {
                     self.orphan_deps += self.dep_by_pts.len() as u64;
                     self.dep_by_pts.clear();
                 }
@@ -667,7 +679,9 @@ impl MvcMerge {
                 .front()
                 .map(|pb| pb.additional.is_some())
                 .unwrap_or(false);
-            if (front_ready || self.pending_base.len() > MVC_PAIR_WINDOW)
+            let full = self.pending_base.len() > MVC_PAIR_WINDOW
+                || (self.pending_base.len() > 1 && self.base_bytes() > MAX_PENDING_BYTES);
+            if (front_ready || full)
                 && let Some(pb) = self.pending_base.pop_front()
             {
                 if pb.additional.is_some() {
