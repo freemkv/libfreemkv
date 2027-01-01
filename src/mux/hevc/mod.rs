@@ -177,7 +177,8 @@ pub(crate) enum KeyLoss {
     #[default]
     None,
     Waiting,
-    Resumed(i64),
+    // Resumed on a keyframe of this time; `true` while it was the last unit.
+    Resumed(i64, bool),
 }
 
 impl KeyLoss {
@@ -212,18 +213,26 @@ impl KeyLoss {
             );
             *self = match *self {
                 _ if !whole => Self::Waiting,
-                Self::Waiting if !idr => Self::Resumed(pts),
+                Self::Waiting if !idr => Self::Resumed(pts, true),
+                // Directly behind it: the second field of an H.264 I/I pair, the same resume point.
+                Self::Resumed(k, true) if codec == Codec::H264 && !idr => {
+                    Self::Resumed(k.min(pts), false)
+                }
                 _ => Self::None,
             };
             return whole;
         }
-        // HEVC RADL (6, 7) needs only its own keyframe.
-        let radl = matches!((codec, slice), (Codec::Hevc, Some(6 | 7)));
+        if let Self::Resumed(_, first) = self {
+            *first = false;
+        }
         whole
             && match *self {
                 Self::None => true,
                 Self::Waiting => false,
-                Self::Resumed(k) => radl || pts >= k,
+                // HEVC names the pictures that need the lost ones: RASL (8, 9). A damaged time
+                // says nothing.
+                Self::Resumed(..) if codec == Codec::Hevc => !matches!(slice, Some(8 | 9)),
+                Self::Resumed(k, _) => pts >= k,
             }
     }
 }
