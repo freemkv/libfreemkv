@@ -356,8 +356,15 @@ pub(crate) fn scan(head: &[u8]) -> Option<Scan> {
         }
     }
     let map = d.psm().and_then(parse_map);
-    if d.psm().is_some() && map.is_none() {
-        tracing::warn!(target: "mux", "mpg: program stream map fails its CRC_32; using in-band probes only");
+    if let Some(m) = d.psm()
+        && map.is_none()
+    {
+        // A section whose CRC_32 is right leaves a remainder of zero.
+        let why = match pack::crc32(m) {
+            0 => "is inconsistent though its CRC_32 is right",
+            _ => "fails its CRC_32",
+        };
+        tracing::warn!(target: "mux", "mpg: program stream map {why}; using in-band probes only");
     }
     // Track order: the map's entries (0xBD expanded by the FMKV table), then anything seen
     // that it does not name, in id order (design §4 step 3).
