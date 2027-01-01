@@ -4,7 +4,7 @@
 //! acquiring keys and muxing read the same scan. A caller that already holds a scanned
 //! layout (a drive scan reused over a staged image, J14) or an opened session builds the
 //! same `Source` with [`Source::from_image`], [`Source::from_reader`] or
-//! [`Source::from_session`]; [`crate::mux_with_keys`] and [`crate::input`] take it.
+//! [`Source::from_session`]; [`crate::mux_with_keys`] takes it ([`crate::input`] opens a URL).
 
 use std::path::{Path, PathBuf};
 

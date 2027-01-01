@@ -17,26 +17,23 @@
 //! }
 //! ```
 //!
-//! Muxing runs through the PES pipeline. `input()` opens every input URL, a live
-//! `disc://` drive included, and file-backed sources (`iso://`, `m2ts://`) the same
-//! way:
+//! [`mux_url`] muxes any input URL, a live `disc://` drive included, to any output URL:
 //!
 //! ```no_run
 //! # fn run() -> std::io::Result<()> {
-//! let opts = libfreemkv::InputOptions::default();
+//! let opts = libfreemkv::MuxOptions::default();
 //! // One run context: its halt stops every stage, its events hear the progress.
 //! let ctx = libfreemkv::Ctx::default();
-//! let mut input = libfreemkv::input("iso://disc.iso", &opts, &ctx)?;
-//! let title = input.info().clone();
-//! let mut output = libfreemkv::output("mkv://Movie.mkv", &title, None)?;
-//! // Propagate read errors instead of silently stopping on the first one.
-//! while let Some(frame) = input.read()? {
-//!     output.write(&frame)?;
-//! }
-//! output.finish()?;
+//! let done = libfreemkv::mux_url("iso://disc.iso", None, "mkv://Movie.mkv", &opts, &ctx)?;
+//! // Streams the output could not carry are named, never dropped in silence.
+//! assert!(done.completed && done.undelivered_streams.is_empty());
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! A caller that pumps [`input`] to [`output`] itself must hold the frames until
+//! `headers_ready()`, then copy each `codec_private(i)` into `title.codec_privates`
+//! before it opens the output.
 
 /// Single source of truth for every freemkv version surface.
 ///

@@ -2,16 +2,16 @@
 //! PES frames), outputs [`crate::pes::PesSink`] (write PES frames → a format). Every input
 //! scheme opens through [`open_source`] / [`input`], every output through [`output`].
 //!
-//! ```text
-//! let ctx = Ctx::default();
-//! let mut input = input("iso://Disc.iso", &InputOptions::default(), &ctx)?;
-//! let title = input.info().clone();
-//! let mut output = output("mkv://Movie.mkv", &title, None)?;
-//! while let Some(frame) = input.read()? {
-//!     output.write(&frame)?;
-//! }
-//! output.finish()?;
+//! ```no_run
+//! # fn run() -> std::io::Result<()> {
+//! let (opts, ctx) = (libfreemkv::MuxOptions::default(), libfreemkv::Ctx::default());
+//! let done = libfreemkv::mux_url("iso://Disc.iso", None, "mkv://Movie.mkv", &opts, &ctx)?;
+//! assert!(done.completed && done.undelivered_streams.is_empty());
+//! # Ok(())
+//! # }
 //! ```
+//! A caller pumping frames itself holds them until `headers_ready()`, then copies each
+//! `codec_private(i)` into `title.codec_privates` before it opens the output.
 //!
 //! A whole-disc copy (`iso://`, `dir://`) is a block chain: see [`crate::io::open_block_sink`].
 

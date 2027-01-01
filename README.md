@@ -54,16 +54,11 @@ for title in &disc.titles {
     println!("{} - {} streams", title.duration_display(), title.streams.len());
 }
 
-// Stream pipeline: read PES frames from any source, write to any output
-let opts = libfreemkv::InputOptions::default();
+// Mux any source URL to any output URL
+let opts = libfreemkv::MuxOptions::default();
 let ctx = libfreemkv::Ctx::default(); // halt, events, loss counters for the run
-let mut input = libfreemkv::input("iso://Disc.iso", &opts, &ctx)?;
-let title = input.info().clone();
-let mut output = libfreemkv::output("mkv://Movie.mkv", &title, None)?;
-while let Some(frame) = input.read()? {
-    output.write(&frame)?;
-}
-output.finish()?;
+let done = libfreemkv::mux_url("iso://Disc.iso", None, "mkv://Movie.mkv", &opts, &ctx)?;
+assert!(done.completed && done.undelivered_streams.is_empty());
 ```
 
 To open a specific device instead of the first drive, use `Drive::open(Path::new("/dev/sg4"))`.
