@@ -486,25 +486,27 @@ fn a_dropped_picture_passes_its_discontinuity_to_the_next_emitted_frame() {
     assert!(f[1].discontinuity, "P5 is the next emitted frame");
 }
 
+// One field picture as its own PES; `e2` carries picture_structure.
+fn field_pes(head: Vec<u8>, ct: u8, tr: u16, e2: u8, pts: Option<i64>) -> PesPacket {
+    let mut au = head;
+    au.extend_from_slice(&make_picture_header_tr(ct, tr));
+    let mut ext = pic_coding_ext(0, 0, 0, false);
+    ext[6] = e2;
+    au.extend_from_slice(&ext);
+    make_pes(au, pts)
+}
+
 #[test]
 fn a_field_coded_open_gop_drops_both_fields_of_each_leading_b() {
     // I/P field pair = one anchor frame, so the leading B field pairs still lack
     // their forward reference.
-    let field = |head: Vec<u8>, ct: u8, tr: u16, e2: u8, pts: Option<i64>| {
-        let mut au = head;
-        au.extend_from_slice(&make_picture_header_tr(ct, tr));
-        let mut ext = pic_coding_ext(0, 0, 0, false);
-        ext[6] = e2;
-        au.extend_from_slice(&ext);
-        make_pes(au, pts)
-    };
     let f = run(vec![
-        field(seq_gop(false, false), 1, 1, 0x01, Some(90_000)),
-        field(Vec::new(), 2, 1, 0x02, None),
-        field(Vec::new(), 3, 0, 0x01, None),
-        field(Vec::new(), 3, 0, 0x02, None),
-        field(Vec::new(), 2, 2, 0x01, None),
-        field(Vec::new(), 2, 2, 0x02, None),
+        field_pes(seq_gop(false, false), 1, 1, 0x01, Some(90_000)),
+        field_pes(Vec::new(), 2, 1, 0x02, None),
+        field_pes(Vec::new(), 3, 0, 0x01, None),
+        field_pes(Vec::new(), 3, 0, 0x02, None),
+        field_pes(Vec::new(), 2, 2, 0x01, None),
+        field_pes(Vec::new(), 2, 2, 0x02, None),
     ]);
     let types: Vec<_> = f.iter().map(|x| x.coding.unwrap().coding_type()).collect();
     assert_eq!(
@@ -1387,4 +1389,31 @@ fn a_gop_without_a_timestamp_does_not_set_the_timeline_origin() {
     ];
     pes.extend(gop_ibbp(gop_flags(false, false), Some(10 * 90_000)));
     assert_eq!(run(pes).len(), 9, "the next real PTS is not a join");
+}
+
+// An I/I field pair is one resume point: the pictures its second field's GOP cannot
+// decode after a gap are still loss.
+#[test]
+fn leading_pictures_lost_after_a_gap_are_reported_for_an_i_i_field_pair() {
+    let mut pes = gop_ibbp(seq_gop(true, false), Some(90_000));
+    pes[3].discontinuity = true;
+    pes.extend([
+        field_pes(gop_flags(false, false), 1, 1, 0x01, None),
+        field_pes(Vec::new(), 1, 1, 0x02, None),
+        field_pes(Vec::new(), 3, 0, 0x01, None),
+        field_pes(Vec::new(), 3, 0, 0x02, None),
+        field_pes(Vec::new(), 2, 2, 0x01, None),
+        field_pes(Vec::new(), 2, 2, 0x02, None),
+    ]);
+    let mut p = Mpeg2Parser::new();
+    for x in &pes {
+        p.parse(x);
+    }
+    let (_, events) = crate::testlog::capture(|| p.flush());
+    let lost: Vec<_> = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN)
+        .map(|e| e.field("lost"))
+        .collect();
+    assert_eq!(lost, [Some("1")], "a pair counts once");
 }

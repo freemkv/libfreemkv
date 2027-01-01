@@ -493,7 +493,11 @@ fn param_set_only_pes_emits_no_frame() {
     data2.extend_from_slice(&[0x55, 0x66, 0x77]);
     let frames2 = parser.parse(&make_pes(data2, Some(180000)));
     assert_eq!(frames2.len(), 1);
-    assert_eq!(&frames2[0].data[0..4], &[0x00, 0x00, 0x01, SC_FRAME]);
+    assert!(frames2[0].keyframe);
+    assert_eq!(
+        &frames2[0].data[0..4],
+        &[0x00, 0x00, 0x01, SC_SEQUENCE_HEADER]
+    );
 }
 
 // --- empty PES ---
@@ -1231,4 +1235,30 @@ fn ps_reorder_still_drops_undecodable_leading_pictures() {
         .filter_map(|f| f.coding.map(|c| c.coding_type()))
         .collect();
     assert_eq!(types, [CodingType::I, CodingType::P]);
+}
+
+// Headers sent in a PES of their own belong to the next picture: its keyframe mark and
+// the redefined bodies. After lost data only the bodies carry over.
+#[test]
+fn headers_in_their_own_pes_open_the_next_picture() {
+    let seq_b = [0, 0, 1, SC_SEQUENCE_HEADER, 0xC0, 0, 0, 0x10, 0, 0];
+    let ep_b = [0, 0, 1, SC_ENTRY_POINT, 0x40, 0x01];
+    let i = [0, 0, 1, SC_FRAME, 0xC0];
+    let want = [&seq_b[..], &ep_b[..], &i[..]].concat();
+    for gap in [false, true] {
+        let gop = entry_gop(false, true);
+        let mut last = make_pes(i.to_vec(), Some(11_250));
+        last.discontinuity = gap;
+        let pes = [
+            make_pes(gop[0].clone(), Some(0)),
+            make_pes(gop[3].clone(), Some(3750)),
+            make_pes([&seq_b[..], &ep_b[..]].concat(), Some(7500)),
+            last,
+        ];
+        let mut p = Vc1Parser::new();
+        let f: Vec<Frame> = pes.iter().flat_map(|x| p.parse(x)).collect();
+        assert_eq!(f.len(), 3, "gap {gap}");
+        assert_eq!(f[2].data, want, "gap {gap}");
+        assert_eq!(f[2].keyframe, !gap, "gap {gap}");
+    }
 }

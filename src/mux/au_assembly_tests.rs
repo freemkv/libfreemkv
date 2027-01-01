@@ -938,3 +938,28 @@ fn a_merged_second_field_keeps_its_gap_flag() {
     assert!(m.push(pes(second, None, true)).is_empty());
     assert!(m.flush().expect("the merged pair").discontinuity);
 }
+
+#[test]
+fn bytes_without_an_access_unit_start_are_reported_at_the_end() {
+    let warns = |events: &[crate::testlog::CapturedEvent]| {
+        events
+            .iter()
+            .filter(|e| e.level == tracing::Level::WARN)
+            .map(|e| e.field("bytes").map(str::to_string))
+            .collect::<Vec<_>>()
+    };
+    let mut a = AuAssembler::for_codec(Codec::H264);
+    assert!(a.push(&[0xAB; 64], None, None, None, false).is_empty());
+    let (out, events) = crate::testlog::capture(|| a.flush());
+    assert!(out.is_empty());
+    assert_eq!(warns(&events), [Some("64".to_string())]);
+    let (_, events) = crate::testlog::capture(|| a.flush());
+    assert!(warns(&events).is_empty(), "reported once");
+
+    // Control: a stream that opens an access unit.
+    let mut a = AuAssembler::for_codec(Codec::H264);
+    a.push(&[0, 0, 1, 0x09], None, None, None, false);
+    let (out, events) = crate::testlog::capture(|| a.flush());
+    assert_eq!(out.len(), 1);
+    assert!(warns(&events).is_empty());
+}

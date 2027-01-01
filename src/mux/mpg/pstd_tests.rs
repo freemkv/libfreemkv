@@ -461,3 +461,46 @@ fn six_spare_bytes_become_header_stuffing() {
         assert_eq!((out.len() - pack::PROGRAM_END.len()) % pack::PACK_BYTES, 0);
     }
 }
+
+// Many AUs at one decoding time: each is recorded a bounded number of times, never found
+// again by walking the others.
+#[test]
+fn many_tiny_aus_at_one_time_cost_linear_work() {
+    let spec = StreamSpec {
+        stream_id: pack::PRIVATE_STREAM_1,
+        payload: Payload::Frames { sub_id: 0x80 },
+        buffer: 0,
+        sparse: false,
+    };
+    let buf = BufferSpec {
+        stream_id: pack::PRIVATE_STREAM_1,
+        scale_1024: true,
+        size: 8_191,
+    };
+    for n in [2_000u64, 4_000] {
+        let mut m = Mux::new(
+            Vec::new(),
+            vec![spec.clone()],
+            vec![buf],
+            Vec::new(),
+            25_200,
+        );
+        for _ in 0..n {
+            m.push(0, au(900_000, 4, 0));
+        }
+        m.finish().unwrap();
+        let visits = m.visits.get();
+        assert!(visits <= 50 * n, "{visits} records walked for {n} AUs");
+    }
+}
+
+#[test]
+fn a_long_queue_is_not_walked_for_every_pack() {
+    let mut m = video_mux();
+    for i in 0..1_000u64 {
+        m.push(0, au(90_000 + i * 3_600, 3_000, 0));
+    }
+    m.finish().unwrap();
+    let visits = m.visits.get();
+    assert!(visits <= 200 * 1_000, "{visits} records walked");
+}

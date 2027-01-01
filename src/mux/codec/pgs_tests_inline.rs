@@ -801,3 +801,31 @@ fn a_gap_drops_the_held_set_whatever_the_next_pcs() {
         assert!(out.is_empty(), "the cut set must not be written");
     }
 }
+
+// The WARNs `flush` raises after `pes`, as their `dropped` fields.
+fn dropped_at_flush(pes: Vec<PesPacket>) -> Vec<Option<String>> {
+    let mut parser = PgsParser::new();
+    for p in &pes {
+        parser.parse(p);
+    }
+    let (_, events) = crate::testlog::capture(|| parser.flush());
+    events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN)
+        .map(|e| e.field("dropped").map(str::to_string))
+        .collect()
+}
+
+#[test]
+fn a_set_cut_by_a_gap_is_reported() {
+    let one = vec![Some("1".to_string())];
+    let mut cut = make_pes(vec![0x15, 0, 2, 0xAA, 0xBB], None);
+    cut.discontinuity = true;
+    let pcs = make_pes(pcs_bytes(1), Some(90_000));
+    assert_eq!(dropped_at_flush(vec![pcs, cut]), one);
+    assert_eq!(dropped_at_flush(vec![make_pes(pcs_bytes(1), None)]), one);
+    // Control: a complete set.
+    let pcs = make_pes(pcs_bytes(1), Some(90_000));
+    let end = make_pes(vec![SEGMENT_END, 0, 0], Some(90_000));
+    assert!(dropped_at_flush(vec![pcs, end]).is_empty());
+}
