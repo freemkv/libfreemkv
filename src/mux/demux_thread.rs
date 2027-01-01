@@ -179,6 +179,11 @@ impl DemuxThread {
                         }
                     }
                 }
+                // A Stop cut the input: its tail is not the title's end.
+                if halted(halt.as_ref()) {
+                    let _ = tx.send(DemuxBatch::Err(crate::error::Error::Halted.into()));
+                    return;
+                }
                 // Flush tail packets at EOF.
                 if let Some(ref mut d) = ts {
                     let tail = d.flush();

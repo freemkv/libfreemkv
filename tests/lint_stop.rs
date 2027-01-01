@@ -598,11 +598,6 @@ const ALLOW_BASELINE: &[(&str, &str, usize)] = &[
     ("src/mux/mod.rs", r#"allow(dead_code)"#, 2),
     ("src/mux/pipelined_stream.rs", r#"allow(dead_code)"#, 1),
     (
-        "src/mux/resolve.rs",
-        r#"allow(clippy::too_many_arguments)"#,
-        1,
-    ),
-    (
         "src/platform/fs_type/linux.rs",
         r#"allow(clippy::unnecessary_cast)"#,
         2,

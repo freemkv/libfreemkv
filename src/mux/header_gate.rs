@@ -77,8 +77,9 @@ impl HeaderGate {
         self.expired = true;
     }
 
-    /// Primary video always needs its config; AAC (ASC, mandatory for ADTS-stripped
-    /// A_AAC) and LPCM (BD layout byte: playlists say "5.1"; output depth) until the wait expires.
+    /// Primary video always needs its config; picture-in-picture video, AAC (ASC, mandatory for
+    /// ADTS-stripped A_AAC) and LPCM (BD layout byte: playlists say "5.1"; output depth) until
+    /// the wait expires.
     pub(crate) fn ready(
         &self,
         title: &DiscTitle,
@@ -86,7 +87,12 @@ impl HeaderGate {
     ) -> bool {
         title.streams.iter().enumerate().all(|(idx, s)| {
             let needs = match s {
-                Stream::Video(v) => !v.secondary,
+                // A Blu-ray picture-in-picture video is undecodable without its config, but may
+                // start late: a bounded wait.
+                Stream::Video(v) if v.secondary => {
+                    (0x1B00..=0x1B1F).contains(&v.pid) && !self.expired
+                }
+                Stream::Video(_) => true,
                 // Secondary (commentary) AAC is not exempt: without its ASC it is
                 // undecodable too, and the wait is bounded anyway.
                 Stream::Audio(a) => {

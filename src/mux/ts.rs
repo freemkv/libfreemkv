@@ -647,10 +647,9 @@ impl TsDemuxer {
         let hole = std::mem::take(&mut asm.hole);
         // A hole of a whole counter cycle can hide in step.
         let in_step = hole >= CC_CYCLE && asm.picture && (pusi || asm.declared_len == 0);
-        // A gap means packets for this PID were lost. Sticky flag rides to the first
-        // post-gap PES so the codec consumer drops forward to the next keyframe (B1).
-        // A jump announced by discontinuity_indicator is a splice: what was open is still cut
-        // short, and its length cannot prove otherwise (the next PES can fill it exactly).
+        // Packets for this PID were lost: sticky, so at the first post-gap PES the consumer
+        // drops to the next keyframe (B1). So is a jump discontinuity_indicator announces: the
+        // next PES can fill the open one to exactly its length, which then proves nothing.
         let gap = same_cc || cc_is_gap(asm.last_cc, cc) || in_step;
         asm.last_cc = Some(cc);
         asm.last_pusi = pusi;
