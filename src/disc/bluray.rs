@@ -27,6 +27,10 @@ type Resolved = (Option<Extents>, bool, Option<u16>);
 const MAX_CLIP_TRIES: u8 = 8;
 // Title files tried per folder: one per language.
 const MAX_META_FILES: usize = 32;
+// Folders of META looked at, and title files read over all of them: room for three full
+// folders, so the one with the name is reached in any order.
+const MAX_META_FOLDERS: usize = 32;
+const MAX_META_TRIES: usize = 3 * MAX_META_FILES;
 // Most bytes of a disc-title XML file read, and characters of the title kept: a real file is a
 // few KB, and 255 characters bounds a crafted name.
 const MAX_META_BYTES: usize = 1024 * 1024;
@@ -686,10 +690,9 @@ impl Disc {
         udf_fs: &udf::UdfFs,
     ) -> Option<String> {
         let meta_dir = udf_fs.find_dir("/BDMV/META")?;
-        for sub in &meta_dir.entries {
-            if !sub.is_dir {
-                continue;
-            }
+        let mut tries = MAX_META_TRIES;
+        let folders = meta_dir.entries.iter().filter(|e| e.is_dir);
+        for sub in folders.take(MAX_META_FOLDERS) {
             let dl_path = format!("/BDMV/META/{}", sub.name);
             if let Some(dl_dir) = udf_fs.find_dir(&dl_path) {
                 let mut xml_files: Vec<_> = dl_dir
@@ -704,7 +707,8 @@ impl Disc {
 
                 // English first, then the listed order.
                 xml_files.sort_by_key(|e| !e.name.to_lowercase().contains("eng"));
-                for entry in xml_files.into_iter().take(MAX_META_FILES) {
+                for entry in xml_files.into_iter().take(MAX_META_FILES.min(tries)) {
+                    tries -= 1;
                     let path = format!("{}/{}", dl_path, entry.name);
                     let data = match udf_fs.read_file_prefix(reader, &path, MAX_META_BYTES) {
                         Ok(data) => data,
