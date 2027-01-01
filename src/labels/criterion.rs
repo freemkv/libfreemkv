@@ -9,8 +9,9 @@
 //! the map so synthesized and mapped numbers never collide. See
 //! [`assign_stream_numbers`].
 //!
-//! A file that is there but cannot be read, or whose entries map no stream of a type, is a lost
-//! map for that type: only its labels the language check can verify are kept, at Medium.
+//! A file that is there but cannot be read, that a damaged folder list may hide, or whose
+//! entries map no stream of a type, is a lost map for that type: only its labels the language
+//! check can verify are kept, at Medium.
 
 use super::{LabelPurpose, LabelQualifier, ParseResult, StreamLabel, StreamLabelType, xml};
 use crate::sector::SectorSource;
@@ -50,13 +51,18 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
             parse_playback_config(&pc, &mut stream_map);
             lost_maps(&pc, &stream_infos, &stream_map)
         }
-        None => [super::jar_file_exists(udf, "playbackconfig.xml"); 2],
+        None => {
+            // A cut list of its folder may hide the file.
+            let hidden = super::jar_files(udf, "streamproperties.xml")
+                .any(|(dir, _)| udf.cut_short(dir).is_some());
+            [hidden || super::jar_file_exists(udf, "playbackconfig.xml"); 2]
+        }
     };
     if lost[0] || lost[1] {
         tracing::warn!(
             audio = lost[0],
             subtitle = lost[1],
-            "criterion: playbackconfig.xml cannot be read or maps no stream; streams numbered in file order"
+            "criterion: playbackconfig.xml cannot be read, may be hidden by a damaged folder list, or maps no stream; streams numbered in file order"
         );
     }
 
