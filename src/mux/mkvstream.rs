@@ -291,6 +291,8 @@ fn skip_bytes(r: &mut impl Read, n: u64) -> io::Result<()> {
 // size is checked against a cap first (OOM/panic guard).
 
 const MAX_BLOCK_SIZE: u64 = 64 * 1024 * 1024; // largest accepted SIMPLE_BLOCK payload
+// Bytes one file may inflate in frames that are then refused.
+const MAX_REFUSED_INFLATE: usize = if cfg!(test) { 128 << 20 } else { 1 << 30 };
 /// Largest accepted CODEC_PRIVATE payload. hvcC/avcC/setup blobs are a
 /// few KB in practice; 16 MiB is far above any legitimate value.
 const MAX_CODEC_PRIVATE: u64 = 16 * 1024 * 1024;
@@ -350,6 +352,8 @@ struct ReadState {
     cluster_end: Option<u64>,
     /// The sized Segment was read to its end; what follows is not Matroska.
     past_segment: bool,
+    /// A whole element after the Segment was skipped.
+    skipped_past_end: bool,
     /// The sized element being read.
     element: Option<Element>,
     /// A frame that can start an output was parsed: a main video keyframe, or any frame when
@@ -381,6 +385,8 @@ struct ReadState {
     lost_unit_bytes: u64,
     /// Read-back losses already logged.
     warned: WarnedOnce,
+    /// Bytes this file may still inflate in frames that are then refused.
+    refused_left: usize,
     /// PTS rebuild for VC-1 VfW-compatibility tracks, whose block timestamps are
     /// decode-order (see `vfw_pts`); `None` when the file has none, or was written by a
     /// freemkv that stamped VC-1 blocks with PTS.
@@ -426,6 +432,7 @@ struct WarnedOnce {
     inflate: bool,
     unusable: bool,
     unknown_additions: bool,
+    inflate_budget: bool,
 }
 
 // True the first time only.
@@ -548,6 +555,14 @@ impl ReadState {
 
     // Count frames whose ContentEncoding could not be undone (see `parse_block_counted`).
     fn count_undecoded(&mut self, lost: &[u64]) {
+        if self.refused_left == 0 && first_time(&mut self.warned.inflate_budget) {
+            tracing::warn!(
+                target: "mux",
+                code = crate::error::E_MKV_SOURCE_INVALID,
+                "mkv read-back: too much compressed data was refused; further compressed \
+                 frames are not inflated. Counted in lost_bytes/errors"
+            );
+        }
         if !lost.is_empty() && first_time(&mut self.warned.inflate) {
             tracing::warn!(
                 target: "mux",
@@ -1342,6 +1357,7 @@ impl MkvStream {
                 segment_end: segment_end.filter(|&e| pos <= e),
                 cluster_end,
                 past_segment: false,
+                skipped_past_end: false,
                 element: None,
                 delivered: false,
                 cluster_ts_ticks: 0,
@@ -1352,6 +1368,7 @@ impl MkvStream {
                 lost_units: 0,
                 lost_unit_bytes: 0,
                 warned: WarnedOnce::default(),
+                refused_left: MAX_REFUSED_INFLATE,
                 vfw_pts,
             })),
         };
@@ -1677,7 +1694,7 @@ impl MkvStream {
                 // Bytes after the Segment that are no element: the title is complete.
                 Err(e) if past_end && is_truncation(&e) => {
                     // A clean end of input has read nothing.
-                    if rs.reader.pos != header_start {
+                    if rs.reader.pos != header_start || rs.skipped_past_end {
                         rs.end_at_segment();
                     }
                     return Ok(None);
@@ -1692,9 +1709,12 @@ impl MkvStream {
                 Err(e) => return Err(e),
             };
             if past_end {
-                if id == ebml::CLUSTER || is_segment_or_cluster_child(id) {
+                if id == ebml::CLUSTER
+                    || (is_segment_or_cluster_child(id) && !matches!(id, ebml::VOID | ebml::CRC_32))
+                {
                     // More of the title: the Segment's size was too small.
                     rs.segment_end = None;
+                    rs.skipped_past_end = false;
                 } else {
                     // More of the title may follow an element this reader does not know.
                     let skipped = if size == u64::MAX {
@@ -1703,7 +1723,10 @@ impl MkvStream {
                         skip_bytes(&mut rs.reader, size)
                     };
                     match skipped {
-                        Ok(()) => continue,
+                        Ok(()) => {
+                            rs.skipped_past_end |= !matches!(id, ebml::VOID | ebml::CRC_32);
+                            continue;
+                        }
                         Err(e) if is_truncation(&e) => {
                             rs.end_at_segment();
                             return Ok(None);
@@ -1751,6 +1774,7 @@ impl MkvStream {
                         rs.ts_scale_ns,
                         &rs.tracks,
                         None,
+                        &mut rs.refused_left,
                     )?;
                     rs.count_undecoded(&lost);
                     rs.pending.extend(frames);
@@ -1891,6 +1915,7 @@ impl MkvStream {
                             rs.ts_scale_ns,
                             &rs.tracks,
                             dur_ns,
+                            &mut rs.refused_left,
                         )?;
                         rs.count_undecoded(&lost);
                         // Override the flag-bit guess from `parse_block`
@@ -3654,8 +3679,16 @@ fn parse_block(
     tracks: &TrackTable,
     duration_ns: Option<u64>,
 ) -> io::Result<Vec<crate::pes::PesFrame>> {
-    let block = block.to_vec();
-    parse_block_counted(block, cluster_ts_ticks, ts_scale_ns, tracks, duration_ns).map(|(f, _)| f)
+    let mut refused_left = MAX_REFUSED_INFLATE;
+    parse_block_counted(
+        block.to_vec(),
+        cluster_ts_ticks,
+        ts_scale_ns,
+        tracks,
+        duration_ns,
+        &mut refused_left,
+    )
+    .map(|(f, _)| f)
 }
 
 // `parse_block_raw` plus the encoded sizes of frames whose ContentEncoding could not be undone
@@ -3666,6 +3699,7 @@ fn parse_block_counted(
     ts_scale_ns: i64,
     tracks: &TrackTable,
     duration_ns: Option<u64>,
+    refused_left: &mut usize,
 ) -> io::Result<(Vec<crate::pes::PesFrame>, Vec<u64>)> {
     let frames = parse_block_raw(block, cluster_ts_ticks, ts_scale_ns, tracks, duration_ns)?;
     let mut kept = Vec::with_capacity(frames.len());
@@ -3676,6 +3710,11 @@ fn parse_block_counted(
     for mut f in frames {
         if let Some(steps) = tracks.decode.get(f.track).filter(|s| !s.is_empty()) {
             let len = f.data.len() as u64;
+            // Header stripping inflates nothing, so it goes on after the budget is used.
+            if *refused_left == 0 && steps.iter().any(|s| matches!(s, Decode::Zlib)) {
+                lost.push(len);
+                continue;
+            }
             match decode_content(steps, std::mem::take(&mut f.data), budget) {
                 Ok((d, work)) => {
                     budget = budget.saturating_sub(work.max(d.len()));
@@ -3683,6 +3722,7 @@ fn parse_block_counted(
                 }
                 Err(work) => {
                     budget = budget.saturating_sub(work);
+                    *refused_left = refused_left.saturating_sub(work);
                     lost.push(len);
                     continue;
                 }
