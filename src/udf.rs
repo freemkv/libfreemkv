@@ -2624,6 +2624,11 @@ impl<S: SectorSource + ?Sized> BufferedSectorReader<'_, S> {
 
     /// The prefetched bytes of sector `lba`, borrowed from its run.
     fn prefetched_sector(&self, lba: u32) -> Option<&[u8]> {
+        self.prefetched_span(lba, 1)
+    }
+
+    /// The prefetched bytes of `count` sectors from `lba`, when one run holds them all.
+    fn prefetched_span(&self, lba: u32, count: u16) -> Option<&[u8]> {
         let idx = self.prefetched.partition_point(|r| r.start <= lba);
         let run = self.prefetched.get(idx.checked_sub(1)?)?;
         let at = lba - run.start;
@@ -2631,7 +2636,7 @@ impl<S: SectorSource + ?Sized> BufferedSectorReader<'_, S> {
             return None;
         }
         let off = at as usize * SECTOR_BYTES;
-        run.data.get(off..off + SECTOR_BYTES)
+        run.data.get(off..off + usize::from(count) * SECTOR_BYTES)
     }
 
     /// Whether sector `lba` is served from the permanent prefetch cache.
@@ -2719,7 +2724,14 @@ impl<S: SectorSource + ?Sized> SectorSource for BufferedSectorReader<'_, S> {
             buf[..SECTOR_BYTES].copy_from_slice(&self.cache[..SECTOR_BYTES]);
             Ok(SECTOR_BYTES)
         } else {
-            // Multi-sector read — pass through
+            // Served only when one prefetched run holds every sector; else the source reads all.
+            let want = usize::from(count) * SECTOR_BYTES;
+            if let Some(data) = self.prefetched_span(lba, count)
+                && let Some(out) = buf.get_mut(..want)
+            {
+                out.copy_from_slice(data);
+                return Ok(want);
+            }
             self.inner.read_sectors(lba, count, buf, true)
         }
     }
