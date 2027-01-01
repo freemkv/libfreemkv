@@ -50,7 +50,10 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
     })
 }
 
-fn scan_jar(archive: &mut jar::Jar, budget: &mut u64) -> Vec<StreamLabel> {
+fn scan_jar<Z: std::io::Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<Z>,
+    budget: &mut u64,
+) -> Vec<StreamLabel> {
     // BTreeMap keeps the last-written label per stream slot deterministic.
     // The same TextField,Audio1,... string can appear in multiple classes
     // (button-state variants, fallbacks); last write should agree, but wins defensively.

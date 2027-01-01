@@ -66,8 +66,8 @@ thread_local! {
     static JAR_CACHE: RefCell<Option<JarCache>> = const { RefCell::new(None) };
 }
 
-/// Run `f` with a per-scan jar cache: inside it each top-level jar is read from disc and
-/// its central directory parsed once, however many detectors and parsers open it.
+/// Run `f` with a per-scan jar cache: inside it each top-level jar is read from disc once,
+/// however many detectors and parsers open it.
 /// Reentrant: a nested call shares the outer cache. A failed read is not cached.
 pub(crate) fn with_jar_cache<R>(f: impl FnOnce() -> R) -> R {
     struct Reset(bool);
@@ -126,29 +126,22 @@ fn cached_jar(name: &str) -> Option<Jar> {
     })
 }
 
-/// Open every top-level `*.jar` entry in `/BDMV/JAR/` and yield each
-/// `(entry_name, Jar)` to `f`. Returns the first `Some(R)` the callback
-/// produces, or `None` if every jar was visited without a hit.
+/// Open every top-level `*.jar` in `/BDMV/JAR/` and yield each `(entry_name, jar)` to `f`
+/// until it returns `Some`. Large jars are read in place, as [`visit_jars`] does.
 ///
-/// "Top-level" means entries directly under `/BDMV/JAR/`, not nested
-/// under a subdir.
-///
-/// Entries that fail to read from UDF or that aren't valid zips are
-/// silently skipped — same defensive shape as the existing dbp parser.
+/// "Top-level" means entries directly under `/BDMV/JAR/`, not nested under a subdir. A jar
+/// that cannot be read or opened is logged and skipped.
 pub fn for_each_jar<R, F>(reader: &mut dyn SectorSource, udf: &UdfFs, mut f: F) -> Option<R>
 where
-    F: FnMut(&str, &mut Jar) -> Option<R>,
+    F: FnMut(&str, &mut DiscJar<'_>) -> Option<R>,
 {
-    let jar_dir = udf.find_dir("/BDMV/JAR")?;
-    for entry in jar_dir.entries.iter().filter(|e| is_jar(e)) {
-        let Some(mut archive) = load_jar(reader, udf, &entry.name).and_then(|l| l.jar) else {
-            continue;
-        };
-        if let Some(r) = f(&entry.name, &mut archive) {
-            return Some(r);
+    visit_jars(reader, udf, |name, jar| match jar {
+        Some(jar) => f(name, jar),
+        None => {
+            tracing::warn!(jar = ?name, "jar: cannot be read or opened; any labels in it are skipped");
+            None
         }
-    }
-    None
+    })
 }
 
 fn is_jar(e: &crate::udf::DirEntry) -> bool {
@@ -166,9 +159,8 @@ pub type DiscJar<'a> = ZipArchive<Box<dyn ReadSeek + 'a>>;
 // UDF whole-file cap) are opened in place, reading only the directory and entries used.
 const IN_MEMORY_JAR_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Like [`for_each_jar`] but also yields jars that could not be read or opened
-/// (as `None`), so a caller can tell a skipped jar from an absent one. Large jars
-/// are read in place rather than skipped.
+/// Like [`for_each_jar`] but also yields jars that could not be read or opened (as `None`),
+/// so a caller can tell a skipped jar from an absent one.
 pub fn visit_jars<R, F>(reader: &mut dyn SectorSource, udf: &UdfFs, f: F) -> Option<R>
 where
     F: FnMut(&str, Option<&mut DiscJar<'_>>) -> Option<R>,
@@ -485,7 +477,7 @@ const DETECT_IN_MEMORY_JAR_BYTES: u64 = CHUNK_SECTORS * 2048;
 /// with `prefix`: a framework detector that never reads entry data.
 pub fn any_jar_has_prefix(reader: &mut dyn SectorSource, udf: &UdfFs, prefix: &str) -> bool {
     // A jar the in-place open cannot handle (unrecorded extent, ZIP64, odd tail) still
-    // detects through the whole-file read `for_each_jar` uses.
+    // detects through a whole-file read.
     // A jar another detector or parser already loaded is checked from the cache, unread.
     let Some(jar_dir) = udf.find_dir("/BDMV/JAR") else {
         return false;

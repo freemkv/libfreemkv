@@ -377,14 +377,14 @@ fn identify_master_enums(
 /// The `.class` entries a Deluxe phase walks: a jar swept fresh, a jar swept while the
 /// sweep is kept (Phase A), or the kept sweep (Phases C and D), so each class of the
 /// jar is inflated once per parse. Budget charges are the same either way.
-enum Classes<'a> {
+enum Classes<'a, 'r> {
     #[cfg(test)]
     Jar(&'a mut jar::Jar),
-    Keep(&'a mut jar::Jar, &'a mut Option<jar::ClassSweep>),
+    Keep(&'a mut jar::DiscJar<'r>, &'a mut Option<jar::ClassSweep>),
     Kept(&'a jar::ClassSweep),
 }
 
-impl Classes<'_> {
+impl Classes<'_, '_> {
     fn for_each(&mut self, budget: &mut u64, f: impl FnMut(&str, &ClassFile)) {
         match self {
             #[cfg(test)]
@@ -410,7 +410,7 @@ impl Classes<'_> {
 }
 
 fn identify_master_enums_in(
-    classes: &mut Classes<'_>,
+    classes: &mut Classes<'_, '_>,
     budget: &mut u64,
 ) -> Vec<(&'static str, MasterEnum)> {
     // First pass: collect every class's <clinit> ldc strings, keyed by the JVM
@@ -616,7 +616,7 @@ fn find_binding_classes(
 }
 
 fn find_binding_classes_in(
-    classes: &mut Classes<'_>,
+    classes: &mut Classes<'_, '_>,
     master_enum_classes: &HashSet<&str>,
     budget: &mut u64,
 ) -> Vec<(String, usize)> {
@@ -763,7 +763,7 @@ fn decode_binding(
 }
 
 fn decode_binding_in(
-    classes: &mut Classes<'_>,
+    classes: &mut Classes<'_, '_>,
     binding_class_name: &str,
     master: &MasterEnumTable,
     budget: &mut u64,
