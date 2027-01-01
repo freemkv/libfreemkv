@@ -639,10 +639,12 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
     }
 }
 
+type Ranges = Arc<[(u32, u32)]>;
+
 // A loose file: the units on the grid, as content ranges, when a byte slip put others off it
 // (clear TS, passed as read), else `None`; and whether the read ends off it. A partial unit goes
 // by the one before it, `after_slip` at the start.
-fn units_on_grid(lba: u32, buf: &[u8], after_slip: bool) -> (Option<Arc<[(u32, u32)]>>, bool) {
+fn units_on_grid(lba: u32, buf: &[u8], after_slip: bool) -> (Option<Ranges>, bool) {
     use super::stage::{clear_ts, slipped_ts};
     use crate::aacs::content::{ALIGNED_UNIT_LEN, ALIGNED_UNIT_SECTORS};
     let (mut off, mut any, mut on_grid) = (after_slip, false, Vec::new());
