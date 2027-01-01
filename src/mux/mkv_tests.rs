@@ -7028,7 +7028,7 @@ fn every_keyframe_of_a_long_gop_gets_a_cue() {
 fn an_unknown_channel_count_is_said() {
     for (channels, want) in [(0u8, 1usize), (6, 0)] {
         let mut track = make_audio_track();
-        track.codec_id = ebml::CODEC_EAC3;
+        track.codec_id = ebml::CODEC_AAC;
         track.channels = channels;
         let (made, events) = crate::testlog::capture(|| {
             MkvMuxer::new(Cursor::new(Vec::new()), &[track], None, 0.0, &[]).map(|_| ())

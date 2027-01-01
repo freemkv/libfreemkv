@@ -788,8 +788,8 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// at a keyframe on a different track (or at 0, a self-reference, when the
     /// primary had not produced one yet). Indexed by `track_idx`.
     last_video_keyframe_ticks: Vec<Option<i64>>,
-    /// Per AC-3, MP2, DTS and TrueHD track: what its bitstream says about the channel count
-    /// the header states, which an IFO or a playlist may have wrong or not at all.
+    /// Per AC-3, E-AC-3, MP2, DTS and TrueHD track: what its bitstream says about the channel
+    /// count the header states, which an IFO or a playlist may have wrong or not at all.
     /// See [`ChannelFixup`].
     channel_fixups: TrackMap<ChannelFixup>,
     /// Deferred PGS forced-subtitle detection. A PGS subtitle track reserves a
@@ -916,19 +916,20 @@ const CODEC_PRIVATE_RESERVE: usize = 128;
 
 /// Deferred Channels correction: the track header's `Channels` byte is written up-front from
 /// the (unreliable) declared count and rewritten from what the stored stream carries. MP2
-/// settles by its own tracker. AC-3, DTS and TrueHD take the first count read, so a file cut
-/// short has one, and settle in `finish()` on the count of the main content ([`ChannelTally`]).
+/// settles by its own tracker. AC-3, E-AC-3, DTS and TrueHD take the first count read, so a file
+/// cut short has one, and settle in `finish()` on the count of the main content
+/// ([`ChannelTally`]).
 struct ChannelFixup {
     /// Absolute file offset of the 1-byte Channels value in the Tracks element.
     value_offset: u64,
     /// Channel count the IFO or playlist declared; 0 when unknown and the Matroska default
-    /// of 1 was written as a placeholder (AC-3, MP2, DTS and TrueHD).
+    /// of 1 was written as a placeholder (AC-3, E-AC-3, MP2, DTS and TrueHD).
     claimed: u8,
     /// Channel count currently written at `value_offset`.
     written: u8,
     /// An MP2 track's tracker has settled: no more frames to look at.
     settled: bool,
-    /// The counts an AC-3, DTS or TrueHD track's frames stated.
+    /// The counts an AC-3, E-AC-3, DTS or TrueHD track's frames stated.
     tally: ChannelTally,
     /// The core counts of DTS frames whose extension states no total.
     core_tally: ChannelTally,
@@ -1067,6 +1068,8 @@ enum ChannelSource {
     Dts,
     /// TrueHD major sync channel count.
     TrueHd,
+    /// E-AC-3 header channels, with its dependent substreams.
+    Eac3,
 }
 
 /// Deferred PGS forced-subtitle detection state for one PGS subtitle track.
@@ -1702,6 +1705,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                     ebml::CODEC_MP2 => Some(ChannelSource::MpegLayerII(Default::default())),
                     ebml::CODEC_DTS => Some(ChannelSource::Dts),
                     ebml::CODEC_TRUEHD => Some(ChannelSource::TrueHd),
+                    ebml::CODEC_EAC3 => Some(ChannelSource::Eac3),
                     _ => None,
                 };
                 // An unknown count (0) is left out, which Matroska reads as 1, rather than fabricated.
@@ -1734,8 +1738,8 @@ impl<W: Write + Seek> MkvMuxer<W> {
                         );
                     }
                     if channels > 0 {
-                        // Capture the offset of the 1-byte Channels value so an AC-3, MP2, DTS or
-                        // TrueHD track can correct it from its bitstream.
+                        // Capture the offset of the 1-byte Channels value so an AC-3, E-AC-3,
+                        // MP2, DTS or TrueHD track can correct it from its bitstream.
                         ebml::write_id(&mut writer, ebml::CHANNELS)?;
                         ebml::write_size(&mut writer, 1)?;
                         let value_offset = writer.stream_position()?;
@@ -2508,6 +2512,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 ChannelSource::Ac3 => super::codec::ac3::acmod_channels(data).map(|c| (c, 0)),
                 ChannelSource::MpegLayerII(t) => t.observe(data).map(|c| (c, 0)),
                 ChannelSource::Dts => super::codec::dts::au_channels(data).map(|c| (c, 0)),
+                ChannelSource::Eac3 => super::mp4::dolby_channels(data).map(|c| (c, 0)),
                 // Every access unit is looked at but few hold a major sync: find it with the
                 // vectorised search, then parse from there.
                 ChannelSource::TrueHd => {
@@ -2693,7 +2698,10 @@ impl<W: Write + Seek> MkvMuxer<W> {
             .filter_map(|(&i, f)| {
                 let count = match &mut f.source {
                     ChannelSource::MpegLayerII(t) => t.finish().map(|c| (c, 0)),
-                    ChannelSource::Ac3 | ChannelSource::Dts | ChannelSource::TrueHd => {
+                    ChannelSource::Ac3
+                    | ChannelSource::Dts
+                    | ChannelSource::TrueHd
+                    | ChannelSource::Eac3 => {
                         f.tally.main_content(&f.core_tally)
                     }
                 };

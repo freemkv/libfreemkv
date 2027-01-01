@@ -226,6 +226,11 @@ pub(super) fn chan_loc_channels(loc: u16) -> u16 {
     (loc & PAIRS).count_ones() as u16 * 2 + (loc & !PAIRS & 0x1FF).count_ones() as u16
 }
 
+/// Channels of a whole AC-3 or E-AC-3 access unit, dependent substreams included.
+pub(in crate::mux) fn dolby_channels(au: &[u8]) -> Option<u8> {
+    parse_frame_set(au).and_then(|c| u8::try_from(c.channels).ok())
+}
+
 // Describe a whole access unit: the first syncframe plus the dependent substreams after it.
 fn parse_frame_set(frame: &[u8]) -> Option<DolbyConfig> {
     let mut c = parse_dolby(frame)?;
