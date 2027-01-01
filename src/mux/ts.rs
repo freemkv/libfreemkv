@@ -81,6 +81,8 @@ struct PesAssembler {
     declared_len: usize,
     /// The last PES header was a video one (or declared no length, which only video may).
     picture: bool,
+    // The last PES header was a video one.
+    video: bool,
     /// The last packet was stuffed, so the PES ended there.
     ended: bool,
     /// Packets lost since this PID's last packet, whatever their PID.
@@ -145,6 +147,7 @@ impl PesAssembler {
             by_length: false,
             declared_len: 0,
             picture: false,
+            video: false,
             ended: false,
             hole: 0,
             spliced: false,
@@ -263,8 +266,8 @@ impl PesAssembler {
         } else {
             // PES_packet_length counts from the byte after it (offset 6).
             let len = usize::from(u16::from_be_bytes([head[4], head[5]]));
-            self.picture =
-                len == 0 || (0xE0..=0xEF).contains(&head[3]) || is_vc1_head(&head, header_len);
+            self.video = (0xE0..=0xEF).contains(&head[3]) || is_vc1_head(&head, header_len);
+            self.picture = len == 0 || self.video;
             self.declared_len = match len {
                 0 => 0,
                 n => (n + 6).saturating_sub(header_len),
@@ -293,7 +296,10 @@ impl PesAssembler {
     /// Flush remaining data as a PES packet.
     fn flush(&mut self) -> Option<PesPacket> {
         self.head.clear();
-        if self.cut_short(self.hole, self.hole > 0, self.ended) {
+        // Audio without a length can hold whole frames: only a picture is judged by the hole.
+        if (self.video || self.declared_len > 0)
+            && self.cut_short(self.hole, self.hole > 0, self.ended)
+        {
             tracing::warn!(target: "mux", pid = self.pid, have = self.buffer.len(), declared = self.declared_len, "bd-ts: the last PES lost its tail; it is left out");
             self.drop_partial();
             return None;
