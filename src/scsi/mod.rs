@@ -631,8 +631,8 @@ pub fn list_drives() -> Vec<DriveInfo> {
 /// sense (MMC-6 Table F.3). macOS asks IOKit: `Present`, `Absent`, or `Settling` while this
 /// process holds the drive and for some seconds after it let go of one with a disc.
 /// No retry or reset: a wedged drive is `Err(Error::ScsiError)` with status
-/// `SCSI_STATUS_TRANSPORT_FAILURE`, one locked by another program `DeviceLocked`; other sense is
-/// `Err` too, but `Settling` after a medium change in the same call: the next gives the error.
+/// `SCSI_STATUS_TRANSPORT_FAILURE`, one another program holds `DeviceLocked` (Linux: `IoError`,
+/// EBUSY); other sense is `Err` too, but `Settling` after a medium change in the same call.
 pub fn disc_presence(path: &Path) -> Result<DiscPresence> {
     disc_presence_probe(path).map(|p| p.presence)
 }
