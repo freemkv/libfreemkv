@@ -469,3 +469,32 @@ fn a_volume_with_one_id_for_every_file_reuses_the_partial() {
         .collect();
     assert_eq!(names, [std::ffi::OsString::from("b.bin")]);
 }
+
+#[test]
+fn a_replaced_file_needs_room_beside_the_old_one() {
+    let dir = tempfile::tempdir().unwrap();
+    file_of(&dir.path().join("a.bin"), 1024 * 1024);
+    let r = nearly_full(dir.path()).reserve(&[(Path::new("a.bin"), 1024 * 1024)]);
+    assert!(
+        matches!(
+            r,
+            Err(Error::DirInsufficientSpace {
+                required: 1048576,
+                available: 4096
+            })
+        ),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn a_folder_holds_only_the_partial_once_a_file_is_begun() {
+    let dir = tempfile::tempdir().unwrap();
+    let sink = TreeSink::create(dir.path(), false).unwrap();
+    let _f = sink.begin(Path::new("a.bin"), 3).unwrap();
+    let names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, [std::ffi::OsString::from("a.bin.partial")]);
+}
