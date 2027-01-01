@@ -419,3 +419,50 @@ fn lpcm_unit_is_the_packed_byte_size_of_one_unit() {
 fn a_non_lpcm_payload_has_unit_one() {
     assert_eq!(lpcm_unit(Payload::Plain, 24), 1);
 }
+
+#[test]
+fn a_tiny_au_is_charged_its_record() {
+    let mut m = video_mux();
+    m.push(0, au(9_000, 1, 0));
+    assert!(m.queued_bytes >= std::mem::size_of::<QAu>());
+}
+
+// Each PES of a split AU adds its sub-stream header to the buffer model; an AU just under
+// the buffer size must not wedge on them.
+#[test]
+fn an_au_its_sub_headers_overfill_still_drains() {
+    let spec = StreamSpec {
+        stream_id: pack::PRIVATE_STREAM_1,
+        payload: Payload::Frames { sub_id: 0x80 },
+        buffer: 0,
+        sparse: false,
+        av: true,
+    };
+    let buf = BufferSpec {
+        stream_id: pack::PRIVATE_STREAM_1,
+        scale_1024: true,
+        size: 16,
+    };
+    let mut m = Mux::new(Vec::new(), vec![spec], vec![buf], Vec::new(), 25_200);
+    m.push(0, au(9_000, 16_376, 0));
+    m.push(0, au(12_600, 100, 0));
+    m.finish().unwrap();
+    assert!(m.counters().late_aus >= 1);
+}
+
+// A PES_packet_length of 0 is only for video in a transport stream (H.222.0 2.4.3.7), so
+// six spare bytes cannot be a padding packet. The range covers every pack remainder.
+#[test]
+fn six_spare_bytes_become_header_stuffing() {
+    for len in 1..=2_100usize {
+        let mut m = video_mux();
+        m.push(0, au(9_000, len, 0));
+        m.finish().unwrap();
+        let out = m.into_writer();
+        assert!(
+            !out.windows(6).any(|w| w == [0, 0, 1, 0xBE, 0, 0]),
+            "a zero-length padding packet after an AU of {len} bytes"
+        );
+        assert_eq!((out.len() - pack::PROGRAM_END.len()) % pack::PACK_BYTES, 0);
+    }
+}

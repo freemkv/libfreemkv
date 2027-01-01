@@ -2272,41 +2272,28 @@ fn discontinuity_flag_requires_nonzero_af_len() {
     assert!(!out[0].discontinuity);
 }
 
-// Counterpart: a REAL discontinuity_indicator (af_len == 1, flags 0x80)
-// must still be honoured — else the dropped partial gets spliced into the
-// next PES with no discontinuity flag to warn the codec consumer.
+// The discontinuity_indicator alone announces a new time base (H.222.0 2.4.3.5): with the
+// counter in step nothing was lost. With a counter jump it is still a gap.
 #[test]
 fn discontinuity_flag_honours_a_real_af_indicator() {
     let pid = 0x1011;
-    let mut demux = TsDemuxer::new(&[pid]);
-
-    let mut start = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x00, 0x00];
-    start.extend_from_slice(b"AAAA");
-    demux.feed(&ts_payload_packet(pid, true, 0, &start));
-
-    // A genuine AF discontinuity_indicator: af_len == 1, flags == 0x80.
-    // cc is sequential (1), so this is NOT a CC gap — only the AF flag
-    // drives the drop.
-    demux.feed(&ts_af_packet(pid, false, 1, Some(0x80), b"XXXX"));
-
-    // A fresh PUSI (cc == 2, still sequential) starts the next PES. The
-    // dropped partial must not be flushed by it, and the pending
-    // discontinuity must ride onto this new PES.
-    let mut next = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x00, 0x00];
-    next.extend_from_slice(b"CCCC");
-    demux.feed(&ts_payload_packet(pid, true, 2, &next));
-
-    let out = demux.flush();
-    assert_eq!(
-        out.len(),
-        1,
-        "the AF-flagged partial must be dropped, not flushed as its own PES"
-    );
-    assert_eq!(&out[0].data[..4], b"CCCC");
-    assert!(
-        out[0].discontinuity,
-        "a real AF discontinuity_indicator must flag the next completed PES"
-    );
+    for (cc, lost) in [(1u8, false), (7, true)] {
+        let mut demux = TsDemuxer::new(&[pid]);
+        let mut out = demux.feed(&ts_payload_packet(pid, true, 0, &pes_start(b"AAAA")));
+        out.extend(demux.feed(&ts_af_packet(pid, false, cc, Some(0x80), b"XXXX")));
+        out.extend(demux.feed(&ts_payload_packet(pid, true, cc + 1, &pes_start(b"CCCC"))));
+        out.extend(demux.flush());
+        if lost {
+            assert_eq!(out.len(), 1, "the partial is dropped");
+            assert_eq!(&out[0].data[..4], b"CCCC");
+            assert!(out[0].discontinuity);
+        } else {
+            assert_eq!(out.len(), 2, "both PES come out");
+            assert_eq!(&out[0].data[..4], b"AAAA");
+            assert!(out[0].data.windows(4).any(|w| w == b"XXXX"));
+            assert!(!out[0].discontinuity && !out[1].discontinuity);
+        }
+    }
 }
 
 // A PES header can spill across MORE THAN ONE continuation packet (up to
@@ -2425,4 +2412,89 @@ fn pes_buffer_capacity_follows_the_pid_s_recent_pes_sizes() {
     assert!(next.capacity() >= 60_000, "{}", next.capacity());
     assert!(demux.feed(&data[second..]).is_empty());
     assert_eq!(demux.flush()[0].data, out[0].data);
+}
+
+// A blanked stretch of 32 packets is two whole counter cycles: the next packet is in step,
+// yet the open picture lost its middle.
+#[test]
+fn a_hole_of_a_whole_counter_cycle_drops_the_open_frame() {
+    let pid = 0x1011;
+    let mut demux = TsDemuxer::new(&[pid]);
+    let mut data = ts_payload_packet(pid, true, 0, &pes_start(&[b'A'; 175]));
+    data.extend(vec![0u8; 32 * BD_SOURCE_PACKET_BYTES]);
+    data.extend(ts_payload_packet(pid, false, 1, &[b'B'; 184]));
+    data.extend(ts_payload_packet(pid, true, 2, &pes_start(b"CCCC")));
+    let mut out = demux.feed(&data);
+    out.extend(demux.flush());
+    assert_eq!(out.len(), 1, "the holed picture is not emitted");
+    assert_eq!(&out[0].data[..4], b"CCCC");
+    assert!(out[0].discontinuity);
+}
+
+// The tail of a picture is lost: the gap only shows on the next PUSI.
+#[test]
+fn a_pes_short_of_its_length_before_a_gap_is_dropped() {
+    let pid = 0x1011;
+    let mut demux = TsDemuxer::new(&[pid]);
+    let mut start = vec![0x00, 0x00, 0x01, 0xE0, 0x03, 0xE8, 0x80, 0x00, 0x00];
+    start.extend_from_slice(b"AAAA");
+    let mut out = demux.feed(&ts_payload_packet(pid, true, 0, &start));
+    out.extend(demux.feed(&ts_payload_packet(pid, true, 5, &pes_start(b"CCCC"))));
+    out.extend(demux.flush());
+    assert_eq!(out.len(), 1, "the truncated picture is not emitted");
+    assert_eq!(&out[0].data[..4], b"CCCC");
+    assert!(out[0].discontinuity);
+}
+
+#[test]
+fn an_mvc_dependent_view_is_scanned_as_one() {
+    let mut data = pat_packet(0x0100);
+    data.extend(pmt_packet(0x0100, &[(0x1B, 0x1011), (0x20, 0x1012)]));
+    data.extend(pat_packet(0x0100));
+    let streams = scan_streams(&data).expect("streams");
+    let crate::disc::Stream::Video(v) = &streams[1] else {
+        panic!("video expected: {:?}", streams[1]);
+    };
+    assert!(v.is_mvc_dependent() && v.secondary);
+}
+
+#[test]
+fn secondary_audio_types_are_scanned_as_secondary() {
+    let mut data = pat_packet(0x0100);
+    let entries = [(0x81, 0x1100), (0xA1, 0x1A00), (0xA2, 0x1A01)];
+    data.extend(pmt_packet(0x0100, &entries));
+    data.extend(pat_packet(0x0100));
+    let secondary: Vec<bool> = scan_streams(&data)
+        .expect("streams")
+        .iter()
+        .map(|s| matches!(s, crate::disc::Stream::Audio(a) if a.secondary))
+        .collect();
+    assert_eq!(secondary, vec![false, true, true]);
+}
+
+#[test]
+fn mpeg1_video_is_listed() {
+    let mut data = pat_packet(0x0100);
+    data.extend(pmt_packet(0x0100, &[(0x01, 0x1011)]));
+    data.extend(pat_packet(0x0100));
+    let streams = scan_streams(&data).unwrap_or_default();
+    assert!(
+        matches!(&streams[..], [crate::disc::Stream::Video(v)] if v.codec == crate::disc::Codec::Mpeg1),
+        "{streams:?}"
+    );
+}
+
+// `pat_packet` and `pmt_packet` carry a dummy CRC_32, so both sections are fallbacks.
+#[test]
+fn an_unchecked_psi_section_is_reported() {
+    let mut data = pat_packet(0x0100);
+    data.extend(pmt_packet(0x0100, &[(0x1B, 0x1011)]));
+    data.extend(pat_packet(0x0100));
+    let (_, events) = crate::testlog::capture(|| scan_streams(&data));
+    let tables: Vec<&str> = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN)
+        .filter_map(|e| e.field("table_id"))
+        .collect();
+    assert_eq!(tables, vec!["0", "2"]);
 }

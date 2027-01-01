@@ -1354,3 +1354,52 @@ fn dvd_highway_preserves_video_keyframe_and_duration() {
         "video routed to track 0 (cluster/cue open requires track 0)"
     );
 }
+
+// A dependent view never has a keyframe: after a gap it resumes at its next anchor.
+#[test]
+fn a_dependent_view_resyncs_at_its_next_anchor() {
+    let mut title = video_title(true);
+    if let crate::disc::Stream::Video(v) = &mut title.streams[0] {
+        v.codec = Codec::H264;
+        v.pid = 0x1012;
+        v.label = crate::disc::MVC_DEPENDENT_LABEL.into();
+    }
+    let parsers: Vec<(u16, Box<dyn CodecParser>)> = vec![(0x1012, Box::new(KeyframeParser))];
+    let (mut stream, tx) = make_stream(title, parsers, vec![(0x1012, 0usize)]);
+    // A length-prefixed NAL type 20; anchor_pic_flag is bit 2 of its last byte.
+    let au = |anchor: u8| vec![0, 0, 0, 4, 0x14, 0x40, 0x00, anchor];
+    let lost = vec![0, 0, 0, 5, 0x14, 0x40, 0x00, 0x00, 0x11];
+    let anchor = au(0x04);
+    let after = au(0x00);
+    tx.send(DemuxBatch::Ts(vec![
+        ts_pes_disc(0x1012, lost, true),
+        ts_pes_disc(0x1012, anchor.clone(), false),
+        ts_pes_disc(0x1012, after.clone(), false),
+    ]))
+    .unwrap();
+    tx.send(DemuxBatch::Eof).unwrap();
+    let mut out = Vec::new();
+    while let Some(f) = stream.read().unwrap() {
+        out.push(f.data);
+    }
+    assert_eq!(out, vec![anchor, after]);
+}
+
+#[test]
+fn video_a_program_stream_cannot_carry_is_an_error_count() {
+    let parsers: Vec<(u16, Box<dyn CodecParser>)> = vec![(
+        0xBD80,
+        Box::new(CountingParser {
+            per_pes: 1,
+            flush_n: 0,
+            cp: None,
+        }),
+    )];
+    let (stream, tx) = make_stream(DiscTitle::empty(), parsers, vec![(0xBD80, 0usize)]);
+    let mut stream = stream.with_video_stream_id(None);
+    tx.send(DemuxBatch::Ps(vec![ext_packet(0xE0, vec![0, 0, 1, 0x67])]))
+        .unwrap();
+    tx.send(DemuxBatch::Eof).unwrap();
+    while stream.read().unwrap().is_some() {}
+    assert_eq!(stream.errors(), 1);
+}
