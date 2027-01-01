@@ -633,13 +633,13 @@ fn extract_one_file<S: SectorSource>(
                 let n = left.min(buf.len() as u64) as usize;
                 file.write(&buf[..n])?;
                 written = written.saturating_add(n as u64);
+                fr.bytes_good = fr.bytes_good.saturating_add(n as u64);
                 *done_bytes = done_bytes.saturating_add(n as u64);
                 left -= n as u64;
-            }
-            fr.bytes_good = fr.bytes_good.saturating_add(hole_bytes);
-            report(ctx, *done_bytes, *done_unreadable, total_bytes);
-            if ctx.halt.is_cancelled() {
-                return Ok((fr, true));
+                report(ctx, *done_bytes, *done_unreadable, total_bytes);
+                if ctx.halt.is_cancelled() {
+                    return Ok((fr, true));
+                }
             }
             if written >= pf.size {
                 break 'extents;
