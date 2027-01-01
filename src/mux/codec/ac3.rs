@@ -348,8 +348,16 @@ impl Ac3Parser {
             let lands = data
                 .get(end..)
                 .is_some_and(|d| d.is_empty() || d.starts_with(&[0x0B, 0x77]));
-            let extends =
-                says_extends && (!failed || self.expects_extension(pending.as_ref(), lands));
+            // The open unit still lacks a substream the last good one had, and this frame
+            // follows it directly.
+            let short = pending.as_ref().is_some_and(|au| {
+                au.end == start && self.last_good.is_some_and(|g| au.exts < g.exts)
+            });
+            // A damaged frame there is that substream, whatever its header says.
+            let extends = (short && failed && lands)
+                || (says_extends && (!failed || self.expects_extension(pending.as_ref(), lands)));
+            // Cut there, it cannot be checked yet: the unit stays open until it is whole.
+            let undecided = cut && !at_eos && short && !extends;
             // An open unit with fewer substreams than the last good one has lost some: no measure.
             let good = match &pending {
                 Some(au)
@@ -364,7 +372,7 @@ impl Ac3Parser {
                 Some(g) if failed => g.dur_ns,
                 _ => frame_duration_ns(remaining, bsid) as i64,
             };
-            if !extends {
+            if !extends && !undecided {
                 // The first unit starting in this PES's own bytes takes its timestamp, complete
                 // or not, so a genuine PTS jump is followed, not drifted past.
                 let own = anchors
@@ -379,8 +387,11 @@ impl Ac3Parser {
             if cut {
                 // Incomplete: keep for the next PES. A new unit's header settles the one before
                 // it, so that one is not held and this unit keeps the timestamp it was given.
-                ext_ahead = extends;
-                if !extends && let Some(au) = pending.take() {
+                ext_ahead = extends || undecided;
+                if !extends
+                    && !undecided
+                    && let Some(au) = pending.take()
+                {
                     self.close(acc, &au, start > au.end, &mut frames);
                 }
                 break;
