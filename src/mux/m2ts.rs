@@ -318,6 +318,10 @@ impl M2tsStream {
         }
         let route = self.route.get(frame.track).copied();
         let mut pts = frame.pts;
+        let dependent = matches!(
+            self.disc_title.streams.get(frame.track),
+            Some(DiscStream::Video(v)) if v.is_mvc_dependent()
+        );
         if let Some(Some(_)) = route {
             // Onto the continuous timeline first; `None` is material outside the clip marks.
             let is_video = matches!(
@@ -331,7 +335,7 @@ impl M2tsStream {
                 is_video,
                 frame.source.map(|s| s.byte),
                 is_video.then_some(crate::mux::timeline::SeamPic {
-                    keyframe: frame.keyframe,
+                    keyframe: frame.keyframe || (dependent && super::resync::mvc_anchor(data)),
                     coding: frame.coding,
                 }),
             ) else {

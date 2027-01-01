@@ -423,7 +423,8 @@ impl<W: Write> TsMuxer<W> {
         // Arrival rules (design §2.3 rule 1): the drop guard and the origin seed run here,
         // before the hold, so a replay in arrival order reaches the same decisions.
         // Drop non-key video before any keyframe — decoder has no IDR or parameter sets.
-        if is_video && !keyframe && !self.arrival_armed[track] {
+        // A dependent view never has a keyframe; the base view's anchors it.
+        if is_video && !keyframe && !self.arrival_armed[track] && self.mvc_base[track].is_none() {
             return Ok(());
         }
         if is_video {
@@ -623,7 +624,10 @@ impl<W: Write> TsMuxer<W> {
         // A frame that survived the pre-keyframe drop guard above and reached
         // the writer counts as emitted. `finish()` checks this so a zero-frame
         // mux fails loudly instead of producing a header-only "success".
-        self.frame_count += 1;
+        // A dependent view alone is not a video: it does not make the file non-empty.
+        if self.mvc_base[track].is_none() {
+            self.frame_count += 1;
+        }
         Ok(())
     }
 
