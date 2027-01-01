@@ -416,15 +416,17 @@ fn sample_packets(
     }
 }
 
-// Records a sub-stream the probe lists no track for: a private_stream_1 audio id outside the DD+
-// ids, or an extended stream that is neither the main nor the sub video (0x55, 0x56).
+// Records a sub-stream the probe lists no track for: a private_stream_1 sub-picture, or audio
+// id outside the DD+ ids, or an extended stream that is neither the main nor the sub video.
 fn note_unlisted(
     pkt: &crate::mux::ps::PsPacket,
     unlisted: &mut std::collections::BTreeSet<(u8, u8)>,
 ) {
     let Some(sub) = pkt.sub_stream_id else { return };
     let missed = match pkt.stream_id {
-        PRIVATE_STREAM_1 => (0x80..=0xCF).contains(&sub) && !DD_PLUS_SUB_IDS.contains(&sub),
+        PRIVATE_STREAM_1 => {
+            matches!(sub, 0x20..=0x3F | 0x80..=0xCF) && !DD_PLUS_SUB_IDS.contains(&sub)
+        }
         EXTENDED_STREAM_ID => !matches!(sub, VC1_STREAM_ID_EXT | VC1_SUB_VIDEO_EXT),
         _ => false,
     };
