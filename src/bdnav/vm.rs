@@ -288,7 +288,7 @@ fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Opti
             // CMP — skip the next command when the compare is false.
             1 => {
                 let truth = match c.cmp_opt {
-                    0x01 => (dst & !src) == 0, // BC: every dst bit set in src (hdmv_vm.c)
+                    0x01 => (src & !dst) == 0, // BC: every src bit is set in dst (hdmv_vm.c INSN_BC)
                     0x02 => dst == src,
                     0x03 => dst != src,
                     0x04 => dst >= src,
