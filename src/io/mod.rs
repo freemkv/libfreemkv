@@ -27,6 +27,8 @@ pub use artifact_lock::ArtifactLock;
 pub use block_sink::{
     BlockSink, IsoSink, NullBlockSink, is_null_device, null_device, open_block_sink,
 };
+#[cfg(test)]
+pub(crate) use flush::{FlushOps, FlushTiming};
 pub use flush::{FlushProgress, durable_sync_file};
 pub use tree_sink::{TreeSink, open_tree_sink};
 pub use writeback_file::WritebackFile;

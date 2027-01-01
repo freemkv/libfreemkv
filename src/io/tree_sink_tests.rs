@@ -264,3 +264,19 @@ fn a_name_the_volume_takes_is_left_alone() {
     let got = fit_component(name.clone(), char::len_utf16, |_| false);
     assert_eq!(got, name);
 }
+
+// After a Stop the folder is asked for nothing more: a size change there can hang too.
+#[test]
+fn a_stopped_finish_leaves_the_length_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sink = TreeSink::create(dir.path(), false).unwrap();
+    let halt = Halt::new();
+    sink.set_halt(&halt);
+    let mut f = sink.begin(Path::new("a.bin"), 10).unwrap();
+    f.write(b"abc").unwrap();
+    halt.cancel();
+    let r = f.finish();
+    assert!(matches!(r, Err(Error::Halted)), "{r:?}");
+    let partial = dir.path().join("a.bin.partial");
+    assert_eq!(std::fs::metadata(partial).unwrap().len(), 3);
+}

@@ -567,6 +567,79 @@ fn a_release_that_only_failed_is_a_warning() {
     w.sync_all().expect("the file is whole");
 }
 
+// Storage that stops answering: its flushes and its close wait until released.
+struct StuckOps(Arc<std::sync::atomic::AtomicBool>);
+
+impl StuckOps {
+    fn wait(&self) {
+        while !self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+}
+
+impl FlushOps for StuckOps {
+    fn chunk(&self, _: &File) -> io::Result<()> {
+        self.wait();
+        Ok(())
+    }
+    fn range(&self, _: &File, _: u64, _: u64) -> Option<io::Result<()>> {
+        None
+    }
+    fn finish(&self, _: &File) -> io::Result<()> {
+        self.wait();
+        Ok(())
+    }
+    fn close(&self, file: File) {
+        self.wait();
+        drop(file);
+    }
+    fn sample(&self) -> Option<u64> {
+        None
+    }
+}
+
+// `end` meets a stall while a writeback error is latched: the error is what it returns,
+// and the drop still must not wait for the close.
+fn assert_a_hidden_stall_is_remembered(end: fn(&mut WritebackFile) -> io::Result<()>) {
+    const EIO: i32 = 5;
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let timing = FlushTiming {
+        stall: std::time::Duration::from_secs(1),
+        chunk_min: 1024,
+        chunk_max: 1024,
+        ..FlushTiming::default()
+    };
+    let file = tempfile::tempfile().unwrap();
+    let ops = Arc::new(StuckOps(released.clone()));
+    let mut w = WritebackFile::with_flush_ops(file, ops, timing).unwrap();
+    w.write_all(&[1u8; 1024]).unwrap();
+    w.pipeline.inject_error(EIO);
+    let e = end(&mut w).expect_err("the writeback error");
+    assert_eq!(e.raw_os_error(), Some(EIO));
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        released.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let t = std::time::Instant::now();
+    drop(w);
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        t.elapsed()
+    );
+}
+
+#[test]
+fn a_stall_behind_a_writeback_error_in_sync_all_is_remembered() {
+    assert_a_hidden_stall_is_remembered(WritebackFile::sync_all);
+}
+
+#[test]
+fn a_stall_behind_a_writeback_error_in_flush_is_remembered() {
+    assert_a_hidden_stall_is_remembered(|w| w.flush());
+}
+
 // The flush total of an opened file is its length, not the stream position.
 #[test]
 fn an_opened_file_counts_its_length() {

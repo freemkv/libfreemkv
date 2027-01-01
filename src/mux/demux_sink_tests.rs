@@ -1942,3 +1942,71 @@ fn subtitle_times_without_a_video_track_are_kept() {
 fn ns_to_90k(ns: i64) -> u32 {
     sup_clock(crate::mux::codec::ns_to_ticks(ns))
 }
+
+// Storage whose chunk flush takes two seconds.
+struct SlowChunkOps;
+
+impl crate::io::FlushOps for SlowChunkOps {
+    fn chunk(&self, _: &File) -> io::Result<()> {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        Ok(())
+    }
+    fn range(&self, _: &File, _: u64, _: u64) -> Option<io::Result<()>> {
+        None
+    }
+    fn finish(&self, _: &File) -> io::Result<()> {
+        Ok(())
+    }
+    fn sample(&self) -> Option<u64> {
+        None
+    }
+}
+
+// A track file is part of the committed close: a Stop during it keeps the tail.
+#[test]
+fn a_committed_demux_close_writes_the_tails_after_a_stop() {
+    let title = title_with(vec![video_stream(Codec::Mpeg2)], vec![None]);
+    let flush = crate::io::FlushProgress::new(crate::halt::Liveness::new());
+    let halt = crate::halt::Halt::new();
+    let shared = crate::mux::resolve::OutputFlush {
+        progress: &flush,
+        halt: &halt,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let opts = DemuxOptions::default();
+    let mut sink = DemuxSink::open(dir.path(), &title, &opts, Some(&shared)).unwrap();
+
+    // The track's file again, on slow storage, with the counters `open` gave it.
+    let t = sink.tracks[0].as_mut().unwrap();
+    let path = t.path.clone();
+    let progress = t.w.get_ref().flush_progress().clone();
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    let timing = crate::io::FlushTiming {
+        chunk_min: 1024,
+        chunk_max: 1024,
+        ..Default::default()
+    };
+    let ops = std::sync::Arc::new(SlowChunkOps);
+    let mut w = WritebackFile::with_flush_ops(file, ops, timing).unwrap();
+    w.set_flush_progress(progress);
+    w.set_halt(halt.clone());
+    t.w = BufWriter::with_capacity(4096, w);
+    // Leaves the flusher behind, so the buffered tail has to wait for room.
+    t.w.write_all(&[7; 4096]).unwrap();
+    sink.write(&PesFrame {
+        discard_padding_ns: 0,
+        track: 0,
+        pts: 0,
+        keyframe: true,
+        data: vec![7; 100],
+        duration_ns: None,
+        source: None,
+        coding: None,
+    })
+    .unwrap();
+
+    halt.cancel();
+    flush.begin_close();
+    sink.finish().expect("a committed close completes");
+    assert!(std::fs::metadata(&path).unwrap().len() >= 4196);
+}
