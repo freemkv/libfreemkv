@@ -164,9 +164,10 @@ impl Decodable {
     pub(crate) fn joined(&self, pts: Option<i64>, dts: Option<i64>) -> bool {
         if let (Some(d), Some(last)) = (dts, self.last_decode) {
             let p = self.frame_period().unwrap_or(FALLBACK_PERIOD_NS);
-            // A 2:3 pulldown frame decodes 1.5 periods after the one before it.
+            // A 2:3 pulldown frame decodes 1.5 periods after the one before it, an I field
+            // half a period after the P field it pairs with.
             let step = self.unwrap(d).saturating_sub(last);
-            return step < p / 2 || step > p * 7 / 4;
+            return step < p * 3 / 8 || step > p * 7 / 4;
         }
         let (Some(pts), Some(high)) = (pts, self.high) else {
             return false;
@@ -221,7 +222,10 @@ impl Decodable {
     ) -> Option<Frame> {
         let rap = matches!(need, Need::Rap { .. });
         let joined = rap && self.joined(pts, dts);
-        if let Some(p) = pts {
+        // Steps are measured frame to frame: a second field is half a frame after its first.
+        if let Some(p) = pts
+            && need != Need::SecondField
+        {
             self.observe(p, dts, joined);
         }
         if rap && (joined || self.seg_steps >= MIN_SEG_STEPS) {
