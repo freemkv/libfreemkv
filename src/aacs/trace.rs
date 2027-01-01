@@ -131,8 +131,8 @@ pub enum KeyNode {
     DerivedUnitKeys,
 }
 
-/// [`KeyStep::who`] of the single step recorded when no source was consulted because
-/// the disc is bus-blocked (its reason is on `Disc::aacs_error`).
+/// Reserved [`KeyStep::who`] value. Nothing in this crate records a step with it: a bus-blocked
+/// disc shows on `Disc::aacs_error`.
 pub const BUS_BLOCKED: &str = "bus_blocked";
 
 /// The terminal outcome of a source's resolution attempt.
