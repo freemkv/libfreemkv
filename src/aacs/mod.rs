@@ -162,6 +162,37 @@ fn lost_inside(file: &[u8]) -> bool {
     false
 }
 
+// Whether a Unit Key file lost a sector its keys lie in. KS-12: the block starts at the offset
+// in bytes 0..4; KS-14: its first two bytes count the units. Keys lie at +48, 48 bytes apart
+// (more in AACS 2, where a shorter end is assumed).
+fn key_block_lost(path: &str, file: &[u8]) -> bool {
+    const SECTOR: usize = crate::consts::SECTOR_BYTES;
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    if !name.starts_with("unit_key_ro.") {
+        return false;
+    }
+    let Some(&[a, b, c, d]) = file.first_chunk::<4>() else {
+        return false;
+    };
+    let start = u32::from_be_bytes([a, b, c, d]) as usize;
+    let blank = |i: usize| {
+        file.chunks(SECTOR)
+            .nth(i)
+            .is_some_and(|s| s.iter().all(|&b| b == 0))
+    };
+    let Some(&[hi, lo]) = file.get(start..).and_then(|f| f.first_chunk::<2>()) else {
+        return false;
+    };
+    if blank(start / SECTOR) {
+        return true;
+    }
+    let units = usize::from(u16::from_be_bytes([hi, lo]));
+    let Some(last) = units.checked_sub(1).map(|n| start + 48 + 48 * n + 15) else {
+        return false;
+    };
+    (start / SECTOR..=last / SECTOR).any(blank)
+}
+
 // Whether two candidate paths are copies of one file; `.bak` is the renamed `.inf`.
 fn same_file(a: &str, b: &str) -> bool {
     let name = |p: &str| {
@@ -177,7 +208,7 @@ fn same_file(a: &str, b: &str) -> bool {
 ///
 /// `/AACS/DUPLICATE/` copies every managed file. A missing candidate, a `DiscRead`, an `IoError`
 /// and a copy whose first sector is all zeros, as a lost one is in an image, move on to the next.
-/// A copy with such a sector further in gives way only to a whole copy of the same file. With none
+/// A copy with such a sector among its data gives way only to a whole copy of the same file. With none
 /// left: the `IoError` (a bad range, or a dead drive), else the first blank copy, else the
 /// `DiscRead`, else `AacsNoKeys`. A Stop, a gone source or a reported transport failure ends the
 /// walk at once, as does any other error unless a copy is in hand.
@@ -200,8 +231,8 @@ where
                 tracing::warn!(target: "freemkv::disc", path, "AACS file starts blank; trying its next copy");
                 blank.get_or_insert(buf);
             }
-            Ok(buf) if lost_inside(&buf) => {
-                tracing::warn!(target: "freemkv::disc", path, "AACS file holds an all-zero sector before its last data, as a lost one is; a whole copy is preferred");
+            Ok(buf) if lost_inside(&buf) || key_block_lost(path, &buf) => {
+                tracing::warn!(target: "freemkv::disc", path, "AACS file holds an all-zero sector where its data must be, as a lost one is; a whole copy is preferred");
                 holed.get_or_insert((path, buf));
             }
             Ok(buf) => return Ok(buf),
