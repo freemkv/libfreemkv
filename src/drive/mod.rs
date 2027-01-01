@@ -1279,7 +1279,11 @@ impl Drive {
         // A Stop that landed during one of the best-effort commands still ends this as `Halted`.
         let r = r.and_then(|()| self.check_token());
         // A power-on reported by the commands above is newer than the unlock.
-        if r.is_ok() && unlocked_now && (unproven || self.power_events != kept_until) {
+        let lost = unlocked_now && (unproven || self.power_events != kept_until);
+        if r.is_err() && lost {
+            self.setup = Setup::Lost;
+        }
+        if r.is_ok() && lost {
             // #75: no second unlock on a bus that faulted in this run.
             let repeat = may_repeat && self.transport_faults == faults_before;
             tracing::warn!(
