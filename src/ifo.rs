@@ -1140,6 +1140,16 @@ fn dvd_lang_to_iso639_2(raw: &str) -> String {
 
 // ── PGC parser ──────────────────────────────────────────────────────────────
 
+// PGC fields (libdvdread pgc_t): the next PGC's number, and the playback mode (0 = in order).
+const PGC_NEXT_PGCN: usize = 0x9C;
+const PGC_PG_PLAYBACK_MODE: usize = 0xA2;
+
+// Whether the PGC plays its programs in order and links to no next PGC.
+fn unchained_in_order(data: &[u8], pgc_offset: usize) -> Result<bool> {
+    Ok(byte_at(data, pgc_offset + PGC_PG_PLAYBACK_MODE)? == 0
+        && be_u16(data, pgc_offset + PGC_NEXT_PGCN)? == 0)
+}
+
 // 0-based PGC index of title `ttn`'s first part-of-title, from VTS_PTT_SRPT at `ptt_offset`
 // (count, reserved, last byte, u32 offsets to (pgcn, pgn) entries); None if absent/unusable.
 fn ptt_srpt_pgc_index(data: &[u8], ptt_offset: usize, ttn: u8) -> Option<usize> {
@@ -1242,10 +1252,10 @@ fn title_reach(
         let offset = pgcit_offset.checked_add(be_u32(data, entry + 4).ok()? as usize)?;
         let title = parse_pgc(data, offset, 0).ok()?;
         by_part |= command_flow_in_order(data, offset)?;
-        if title.truncated || byte_at(data, offset + 0xA2).ok()? != 0 {
+        if title.truncated || byte_at(data, offset + PGC_PG_PLAYBACK_MODE).ok()? != 0 {
             return None;
         }
-        let to = usize::from(be_u16(data, offset + 0x9C).ok()?).checked_sub(1);
+        let to = usize::from(be_u16(data, offset + PGC_NEXT_PGCN).ok()?).checked_sub(1);
         if let Some(to) = to
             && !pgcs.contains(&to)
         {
@@ -1575,8 +1585,7 @@ pub(crate) fn parse_pgc(data: &[u8], pgc_offset: usize, chapters: u16) -> Result
         ptt_programs: None,
         mapped: false,
         reach: None,
-        sequential: byte_at(data, pgc_offset + 0xA2)? == 0
-            && be_u16(data, pgc_offset + 0x9C)? == 0
+        sequential: unchained_in_order(data, pgc_offset)?
             && command_flow_in_order(data, pgc_offset) == Some(false),
         truncated,
     })
@@ -1591,8 +1600,7 @@ fn parse_title_pgc(
 ) -> Result<DvdTitle> {
     let mut title = parse_pgc(data, pgc_offset, chapters)?;
     if one_pgc_title && !title.sequential {
-        title.sequential = byte_at(data, pgc_offset + 0xA2)? == 0
-            && be_u16(data, pgc_offset + 0x9C)? == 0
+        title.sequential = unchained_in_order(data, pgc_offset)?
             && command_flow_in_order(data, pgc_offset).is_some();
     }
     Ok(title)
