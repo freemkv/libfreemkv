@@ -75,6 +75,8 @@ struct Placed {
     // The timestamp jumped beyond what the run's bytes hold (an unflagged discontinuity).
     jumped: bool,
     bytes: usize,
+    // Clock slots the run took, to be spent from `unpinned`.
+    slots: i64,
 }
 
 /// Frames ADTS or MPEG audio. One verified fault per run (I1) keeps the poison verdict out of
@@ -98,7 +100,8 @@ pub(super) struct AudioFrames {
     unlocked: bool,
     // With no clock since a gap, the latest PES timestamp among bytes skipped so far.
     gap_pts: Option<i64>,
-    // Bytes and runs placed by estimate since the clock was last pinned by a timestamp.
+    // Bytes of the runs placed by estimate since the clock was last pinned by a timestamp, and
+    // the number of those runs less the slots they took.
     unpinned: (usize, i64),
     // A lock waits at the buffer front for the next timestamp (see place_lock).
     hold: bool,
@@ -621,6 +624,7 @@ impl AudioFrames {
                 exact: false,
                 jumped: false,
                 bytes: r.skipped,
+                slots: lost as i64,
             };
         };
         let skip = (stamp - start + d / 2).div_euclid(d);
@@ -634,6 +638,7 @@ impl AudioFrames {
                 exact: false,
                 jumped: true,
                 bytes: r.skipped,
+                slots: lost as i64,
             };
         }
         Placed {
@@ -642,6 +647,7 @@ impl AudioFrames {
             exact,
             jumped: false,
             bytes: r.skipped,
+            slots: skip.max(0),
         }
     }
 
@@ -699,7 +705,7 @@ impl AudioFrames {
         self.unpinned = if p.exact {
             (0, 0)
         } else {
-            (self.unpinned.0 + p.bytes, self.unpinned.1 + 1)
+            (self.unpinned.0 + p.bytes, self.unpinned.1 + 1 - p.slots)
         };
         let d = self.last_frame.map_or(0, |l| l.1);
         let dur = if p.exact { d } else { 0 };
