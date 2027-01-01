@@ -170,8 +170,11 @@ fn load_jar(
     JAR_CACHE.with(|c| {
         if let Some(cache) = c.borrow_mut().as_mut() {
             let entries = loaded.jar.as_ref().map_or(0, |j| j.len());
-            let len =
-                (loaded.bytes.0.len()).saturating_add(entries.saturating_mul(JAR_ENTRY_BYTES));
+            let len = loaded
+                .bytes
+                .0
+                .len()
+                .saturating_add(entries.saturating_mul(JAR_ENTRY_BYTES));
             if cache.bytes.saturating_add(len) <= MAX_CACHED_JAR_BYTES {
                 cache.bytes += len;
                 cache.jars.insert(path, loaded.clone());
