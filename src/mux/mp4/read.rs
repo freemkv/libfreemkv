@@ -364,6 +364,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 cicp,
                 dolby_vision,
                 channels,
+                layout,
                 sample_rate: entry_sample_rate,
                 dts_max_rate,
                 dts_hd,
@@ -435,9 +436,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 Some(h) if &h == b"soun" => DiscStream::Audio(AudioStream {
                     pid: 0x1100 + track_idx as u16,
                     codec,
-                    // `channels` is an untrusted u16; saturate rather than wrap with
-                    // `as u8` (a crafted 256 would alias to 0/Mono).
-                    channels: AudioChannels::from_count(channels.min(u8::MAX as u16) as u8),
+                    channels: audio_layout(channels, layout),
                     language: language.as_deref().unwrap_or("und").into(),
                     sample_rate: SampleRate::from_hz(
                         dts_max_rate
@@ -1312,6 +1311,8 @@ struct StsdInfo {
     /// Video sample entry carries a Dolby Vision `dvcC`/`dvvC` config.
     dolby_vision: bool,
     channels: u16,
+    /// Full-range and LFE channels, where the entry's configuration states them.
+    layout: Option<(u16, u16)>,
     /// Integer sample rate (Hz) from the AudioSampleEntry 16.16 samplerate
     /// field (high 16 bits). `0` when absent/video — the caller then falls
     /// back to the mdhd media timescale.
@@ -1335,6 +1336,7 @@ impl StsdInfo {
             cicp: None,
             dolby_vision: false,
             channels: 0,
+            layout: None,
             sample_rate: 0,
             dts_max_rate: None,
             dts_hd: None,
@@ -1399,6 +1401,7 @@ fn parse_stsd(b: &[u8]) -> Option<StsdInfo> {
             dolby_vision: find_box(children, b"dvcC").is_some()
                 || find_box(children, b"dvvC").is_some(),
             channels: 0,
+            layout: None,
             sample_rate: 0,
             dts_max_rate: None,
             dts_hd: None,
@@ -1450,7 +1453,7 @@ fn parse_stsd(b: &[u8]) -> Option<StsdInfo> {
         };
         // ETSI TS 102 366 F.3/F.5: the entry's ChannelCount is ignored for AC-3/E-AC-3;
         // dac3/dec3 carry the real layout.
-        let channels = match codec {
+        let layout = match codec {
             Codec::Ac3 => find_box(&body[children..], b"dac3").and_then(ac3_channels),
             Codec::Ac3Plus => find_box(&body[children..], b"dec3").and_then(ec3_channels),
             // A mono ASC may be parametric stereo (14496-3 1.6.6), so the entry's count stands.
@@ -1459,10 +1462,15 @@ fn parse_stsd(b: &[u8]) -> Option<StsdInfo> {
                 .filter(|c| c.first().is_some_and(|b| b >> 3 != 29))
                 .and_then(super::audio::aac_config)
                 .map(|(c, _)| c)
-                .filter(|&c| c != 1),
+                .filter(|&c| c != 1)
+                .map(|c| {
+                    // Configurations of six channels and up hold one LFE.
+                    let lfe = u16::from(c >= 6);
+                    (c - lfe, lfe)
+                }),
             _ => None,
-        }
-        .unwrap_or(channels);
+        };
+        let channels = layout.map_or(channels, |(full, lfe)| full + lfe);
         // ISO AudioSampleEntryV1 carries rates above 65535 in `srat`.
         let sample_rate = find_box(&body[children..], b"srat")
             .filter(|b| b.len() >= 8)
@@ -1486,12 +1494,30 @@ fn parse_stsd(b: &[u8]) -> Option<StsdInfo> {
             cicp: None,
             dolby_vision: false,
             channels,
+            layout,
             sample_rate,
             dts_max_rate,
             dts_hd: (codec == Codec::Dts && &fourcc != b"mp4a")
                 .then_some(matches!(&fourcc, b"dtsh" | b"dtsl")),
         })
     }
+}
+
+// The track's layout: by name where the configuration states full-range and LFE channels,
+// else by count.
+fn audio_layout(channels: u16, layout: Option<(u16, u16)>) -> AudioChannels {
+    // `channels` is an untrusted u16; saturate rather than wrap with `as u8`
+    // (a crafted 256 would alias to 0/Mono).
+    let total = AudioChannels::from_count(channels.min(u8::MAX as u16) as u8);
+    layout
+        .and_then(|(f, l)| {
+            Some(AudioChannels::from_layout(
+                f.try_into().ok()?,
+                l.try_into().ok()?,
+            ))
+        })
+        .filter(|c| *c != AudioChannels::Unknown)
+        .unwrap_or(total)
 }
 
 // Sample rate from the entry rate and the mdhd timescale. The entry wins when
@@ -1582,30 +1608,32 @@ fn parse_esds(b: &[u8]) -> Option<(u8, Option<Vec<u8>>)> {
     Some((oti, asc))
 }
 
-/// dac3 → total channel count (full-range + LFE).
-fn ac3_channels(b: &[u8]) -> Option<u16> {
+/// dac3 → (full-range, LFE) channels.
+fn ac3_channels(b: &[u8]) -> Option<(u16, u16)> {
     // fscod(2) bsid(5) bsmod(3) acmod(3) lfeon(1) bit_rate_code(5) reserved(5)
     let b1 = *b.get(1)?;
-    Some(
-        u16::from(super::audio::ACMOD_CHANNELS[usize::from((b1 >> 3) & 7)])
-            + ((b1 >> 2) & 1) as u16,
-    )
+    Some((
+        u16::from(super::audio::ACMOD_CHANNELS[usize::from((b1 >> 3) & 7)]),
+        u16::from((b1 >> 2) & 1),
+    ))
 }
 
-/// dec3 → channel count of the first independent substream plus any dependent
-/// substreams' `chan_loc` (each pair bit adds 2, each single 1, LFE2 1).
-fn ec3_channels(b: &[u8]) -> Option<u16> {
+/// dec3 → (full-range, LFE) channels of the first independent substream plus any dependent
+/// substreams' `chan_loc` (each pair bit adds 2, each single 1, LFE2 one LFE).
+fn ec3_channels(b: &[u8]) -> Option<(u16, u16)> {
     // data_rate(13) num_ind_sub(3), then fscod(2) bsid(5) res(1) asvc(1) bsmod(3)
     // acmod(3) lfeon(1) res(3) num_dep_sub(4) chan_loc-or-res(9 | 1).
     let b3 = *b.get(3)?;
-    let mut n =
-        u16::from(super::audio::ACMOD_CHANNELS[usize::from((b3 >> 1) & 7)]) + (b3 & 1) as u16;
+    let mut full = u16::from(super::audio::ACMOD_CHANNELS[usize::from((b3 >> 1) & 7)]);
+    let mut lfe = u16::from(b3 & 1);
     let b4 = *b.get(4)?;
     if (b4 >> 1) & 0x0F != 0 {
         let loc = ((b4 as u16 & 1) << 8) | *b.get(5)? as u16;
-        n += super::audio::chan_loc_channels(loc);
+        let lfe2 = (loc >> 8) & 1;
+        full += super::audio::chan_loc_channels(loc) - lfe2;
+        lfe += lfe2;
     }
-    Some(n)
+    Some((full, lfe))
 }
 
 /// colr → CICP triple for the colour type `nclx`, or QuickTime's `nclc`, which has no range
