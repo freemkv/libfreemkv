@@ -5038,3 +5038,38 @@ fn a_stop_in_a_batch_is_not_followed_by_another_read() {
     assert!(matches!(got, Err(Error::Halted)), "{got:?}");
     assert_eq!(src.reads, [0]);
 }
+
+#[test]
+fn an_answer_between_bus_faults_starts_their_count_again() {
+    use fixture::{FaultyDisc, MemDisc, timed_out};
+    let mut src = FaultyDisc::new(MemDisc::new(), &[100, 300, 500], timed_out, 0);
+    let mut br = BufferedSectorReader::new(&mut src, 32);
+    br.prefetch_ranges(&[(100, 1), (200, 1), (300, 1), (400, 1), (500, 1), (600, 1)])
+        .expect("read-ahead is optional");
+    for lba in [200, 400, 600] {
+        assert!(br.is_prefetched(lba), "{lba}");
+    }
+}
+
+#[test]
+fn an_empty_answer_for_a_single_sector_is_asked_once_more() {
+    struct EmptyFirst(u32);
+    impl SectorSource for EmptyFirst {
+        fn read_sectors(
+            &mut self,
+            _lba: u32,
+            _count: u16,
+            buf: &mut [u8],
+            _recovery: bool,
+        ) -> Result<usize> {
+            self.0 += 1;
+            Ok(if self.0 == 1 { 0 } else { buf.len() })
+        }
+    }
+    let mut src = EmptyFirst(0);
+    let mut sector = [0u8; 2048];
+    BufferedSectorReader::new(&mut src, 1)
+        .read_sectors(0, 1, &mut sector, true)
+        .expect("second answer");
+    assert_eq!(src.0, 2);
+}

@@ -1693,3 +1693,26 @@ fn the_key_inputs_of_a_disc_without_an_mkb_are_read() {
     assert_eq!(inf, vec![0xAB; 64]);
     assert!(mkb.is_empty());
 }
+
+#[test]
+fn an_hd_dvd_gets_one_dvd_layer_read() {
+    let mut pfi = vec![0u8; 4 + 2048];
+    pfi[..2].copy_from_slice(&2050u16.to_be_bytes());
+    pfi[6] = 0x31;
+    pfi[8..12].copy_from_slice(&0x30000u32.to_be_bytes());
+    pfi[16..20].copy_from_slice(&(0x30000u32 + 4_999).to_be_bytes());
+    let mut rig = Rig::new(hddvd_disc_with(false), |t| {
+        t.profile = 0x0050;
+        t.layer_answer = Some(pfi);
+    });
+    let d = Disc::scan(&mut rig.drive, &ScanOptions::default()).expect("scan");
+    layer_read_cdb(&rig, 0x00);
+    assert_eq!(d.layers, 2);
+}
+
+#[test]
+fn the_key_files_of_a_sound_disc_cost_no_read_capacity() {
+    let mut rig = Rig::new(bd_disc(Some(false)), |_| {});
+    Disc::read_aacs_inputs_from_drive(&mut rig.drive).expect("key files");
+    assert_eq!(rig.count(|c| c[0] == crate::scsi::SCSI_READ_CAPACITY), 0);
+}

@@ -2125,3 +2125,61 @@ fn a_damaged_clip_is_not_read_again_for_every_playlist() {
     }
     assert!(reader.calls <= 2 * first, "{} after {first}", reader.calls);
 }
+
+// Two 1.2 M-sector extents halve the first's budget: its windows move off `bad`.
+#[test]
+fn a_title_whose_windows_miss_the_bad_run_still_gets_its_verdict() {
+    let clip = Extent {
+        start_lba: 0,
+        sector_count: 1_200_000,
+    };
+    let long = plan_windows(clip.sector_count, PROBE_BUDGET_SECTORS);
+    let short = plan_windows(clip.sector_count, PROBE_BUDGET_SECTORS / 2);
+    let bad = long[1].offset + 2_000;
+    assert!(
+        short
+            .iter()
+            .all(|w| !(w.offset..w.offset + w.len).contains(&bad))
+    );
+    let mut reader = BadSector {
+        inner: SyntheticClipReader::new(vec![TrackShape {
+            pid: 0x1200,
+            first_sector: 3,
+            period_sectors: 3_000,
+            count: 400,
+            forced: true,
+        }]),
+        bad,
+        calls: 0,
+    };
+    let mut cache = ForcedProbeCache::new();
+    for _ in 0..2 {
+        let mut title = over_one_extent(0x1200, clip.sector_count);
+        probe_and_set_forced(&mut reader, &mut title, &mut cache, None);
+    }
+    let mut longer = over_one_extent(0x1200, clip.sector_count);
+    longer.extents.push(Extent {
+        start_lba: 2_000_000,
+        sector_count: clip.sector_count,
+    });
+    probe_and_set_forced(&mut reader, &mut longer, &mut cache, None);
+    assert!(forced_flag(&longer, 0x1200));
+}
+
+#[test]
+fn a_track_the_failed_tries_did_not_look_at_is_still_read() {
+    let mut reader = BadSector {
+        inner: SyntheticClipReader::new(Vec::new()),
+        bad: 3_000,
+        calls: 0,
+    };
+    let mut cache = ForcedProbeCache::new();
+    for _ in 0..2 {
+        let mut title = over_one_extent(0x1200, 20_000);
+        probe_and_set_forced(&mut reader, &mut title, &mut cache, None);
+    }
+    let before = reader.calls;
+    let mut other = over_one_extent(0x1201, 20_000);
+    probe_and_set_forced(&mut reader, &mut other, &mut cache, None);
+    assert!(reader.calls > before);
+}

@@ -303,28 +303,27 @@ fn dvd_takes_the_one_encryption_decision() {
     );
 }
 
-// An operator Stop during scan_image's CSS crack must end the scan as Halted —
-// the token in `opts.halt` has to reach the crack, not a hardcoded `None`.
-#[test]
-fn scan_image_css_crack_honours_the_halt_token() {
+// Cancels the token on the first read inside the title's VOB.
+struct StopInVob<'a> {
+    inner: &'a mut crate::udf::fixture::MemDisc,
+    halt: crate::halt::Halt,
+}
+
+impl SectorSource for StopInVob<'_> {
+    fn capacity_sectors(&self) -> u32 {
+        self.inner.capacity_sectors()
+    }
+    fn read_sectors(&mut self, lba: u32, c: u16, b: &mut [u8], r: bool) -> Result<usize> {
+        if lba >= 9010 {
+            self.halt.cancel();
+        }
+        self.inner.read_sectors(lba, c, b, r)
+    }
+}
+
+// A DVD-Video tree holding a VMG and `vts`; the VOB begins at LBA 9000.
+fn css_dvd_disc(vts: Vec<u8>) -> crate::udf::fixture::MemDisc {
     use crate::udf::fixture::*;
-    // Cancels the token on the first read inside the crack extent.
-    struct StopInVob<'a> {
-        inner: &'a mut MemDisc,
-        halt: crate::halt::Halt,
-    }
-    impl SectorSource for StopInVob<'_> {
-        fn capacity_sectors(&self) -> u32 {
-            self.inner.capacity_sectors()
-        }
-        fn read_sectors(&mut self, lba: u32, c: u16, b: &mut [u8], r: bool) -> Result<usize> {
-            if lba >= 9010 {
-                self.halt.cancel();
-            }
-            self.inner.read_sectors(lba, c, b, r)
-        }
-    }
-    let vts = dvd_vts_bytes(1000, 10, 200); // a ~190-sector clear extent
     let mut disc = MemDisc::new();
     let root = DirSpec {
         name: String::new(),
@@ -344,6 +343,16 @@ fn scan_image_css_crack_honours_the_halt_token() {
     };
     build_udf_skeleton(&mut disc, 10);
     lay_dir(&mut disc, &root);
+    disc
+}
+
+// An operator Stop during scan_image's CSS crack must end the scan as Halted —
+// the token in `opts.halt` has to reach the crack, not a hardcoded `None`.
+#[test]
+fn scan_image_css_crack_honours_the_halt_token() {
+    use crate::udf::fixture::*;
+    let vts = dvd_vts_bytes(1000, 10, 200); // a ~190-sector clear extent
+    let mut disc = css_dvd_disc(vts);
     let halt = crate::halt::Halt::new();
     let opts = ScanOptions {
         halt: Some(halt.clone()),
@@ -6010,24 +6019,41 @@ fn read_mkb_content_releases_the_padding_capacity() {
 #[test]
 fn scan_image_stopped_during_forced_probe_is_halted() {
     use crate::udf::fixture::*;
-    let mut disc = MemDisc::new();
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![],
+    let mut vts = dvd_vts_bytes(1000, 10, 200);
+    // One "en" subpicture, carried by SPST_CTL 0.
+    vts[0x254..0x256].copy_from_slice(&1u16.to_be_bytes());
+    vts[0x258..0x25A].copy_from_slice(b"en");
+    let spst = 2 * 2048 + 0x100 + 0x1C;
+    vts[spst..spst + 4].copy_from_slice(&0x8000_0000u32.to_be_bytes());
+    let mut disc = css_dvd_disc(vts);
+
+    // `scan_fs`, so that neither the CSS crack nor the final check can answer for the probe.
+    let mut scan = |probe: bool| {
+        let udf = crate::udf::read_filesystem(&mut disc).expect("udf");
+        let halt = crate::halt::Halt::new();
+        let opts = ScanOptions {
+            halt: Some(halt.clone()),
+            probe_forced_subtitles: probe,
+            ..ScanOptions::default()
+        };
+        let mut src = StopInVob {
+            inner: &mut disc,
+            halt: halt.clone(),
+        };
+        let got = Disc::scan_fs(&mut src, 500_000, &opts, udf);
+        (got, halt.is_cancelled())
     };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let halt = crate::halt::Halt::new();
-    halt.cancel();
-    let opts = ScanOptions {
-        halt: Some(halt),
-        probe_forced_subtitles: true,
-        ..ScanOptions::default()
-    };
-    let err = Disc::scan_image(&mut disc, 1_000, &opts).expect_err("stopped");
+    let (got, cancelled) = scan(false);
+    let titles = got.expect("no probe").titles;
+    assert!(
+        titles[0]
+            .streams
+            .iter()
+            .any(|s| matches!(s, Stream::Subtitle(_)))
+    );
+    assert!(!cancelled, "nothing but the probe reads the VOB");
+    let (got, _) = scan(true);
+    let err = got.expect_err("stopped in the probe");
     assert_eq!(err.code(), Error::Halted.code());
 }
 
