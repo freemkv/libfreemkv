@@ -56,19 +56,15 @@ pub struct StreamId {
 /// A stream label extracted from disc config files.
 #[derive(Debug, Clone)]
 pub struct StreamLabel {
-    /// Which elementary stream this label describes, when its source stated
-    /// it outright.
+    /// Which elementary stream this label describes, when its source stated it.
     ///
-    /// `Some` for MPLS- and CLPI-derived labels, which read the PID from
-    /// the same table the stream itself is built from. `None` for
-    /// vendor-authored labels — a BD-J config blob names slots, not PIDs,
-    /// so those bind through the language-sequence anchor instead. The
-    /// presence of an id IS the provenance marker, so a side table keyed
-    /// by slot is avoided.
+    /// `Some` for MPLS- and CLPI-derived labels, and for Deluxe labels bound to the playlist
+    /// their title wrapper names. `None` for a label that names only an STN slot: it binds
+    /// through the language-sequence anchor or by that slot. This says how a label binds, not
+    /// where it came from: see [`ParseResult::evidence`].
     pub stream_id: Option<StreamId>,
-    /// STN index (1-based). Meaningful only for vendor labels
-    /// (`stream_id: None`), which is all binding ever reads it for; a
-    /// PID-bearing label carries one for display order alone.
+    /// STN index (1-based). Binding reads it only when `stream_id` is `None`; on a label
+    /// with an id it is for display order alone.
     pub stream_number: u16,
     /// Audio or Subtitle
     pub stream_type: StreamLabelType,
@@ -531,9 +527,9 @@ fn languages_agree(a: &str, b: &str) -> bool {
     !a.is_empty() && same_language(a, b)
 }
 
-/// The vendor labels, by the STN slot each names (derived labels bind by StreamId instead,
-/// not by slot). Built once per list: a crafted disc can pair thousands of labels with
-/// thousands of streams in hundreds of titles.
+/// The labels that name an STN slot, by that slot (one with a StreamId binds by it instead).
+/// Built once per list: a crafted disc can pair thousands of labels with thousands of streams
+/// in hundreds of titles.
 struct VendorSlots<'a> {
     labels: &'a [StreamLabel],
     // (type, slot) -> index into `labels`; the first label of a slot counts.
@@ -810,6 +806,15 @@ pub(crate) fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle]) {
                             label.purpose
                         };
 
+                        // TrueHD and LPCM channels are corrected later, but only in a label that is
+                        // nothing else: beside a variant the layout is left out.
+                        let channels = match a.codec {
+                            Codec::TrueHd | Codec::Lpcm if !label.variant.is_empty() => {
+                                &AudioChannels::Unknown
+                            }
+                            _ => &a.channels,
+                        };
+
                         // Trust the parser's `codec_hint` ONLY when consistent with the
                         // stream's actual codec (it may be richer, e.g. "Dolby Atmos" on
                         // TrueHD); if it CONTRADICTS, derive from the stream itself.
@@ -818,17 +823,12 @@ pub(crate) fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle]) {
                             // No codec hint — leave for fill_defaults.
                             std::borrow::Cow::Borrowed("")
                         } else if label.codec_hint.is_empty() {
-                            // Only a variant. TrueHD and LPCM channels are corrected later,
-                            // and this text is not.
-                            let channels = match a.codec {
-                                Codec::TrueHd | Codec::Lpcm => &AudioChannels::Unknown,
-                                _ => &a.channels,
-                            };
+                            // Only a variant.
                             generate_audio_label(&a.codec, channels, a.secondary)
                         } else if !codec_hint_consistent(&label.codec_hint, &a.codec) {
                             // Hint contradicts the stream (mis-bound / shuffled):
                             // derive from the stream itself.
-                            generate_audio_label(&a.codec, &a.channels, a.secondary)
+                            generate_audio_label(&a.codec, channels, a.secondary)
                         } else if codec_hint_adds_detail(&label.codec_hint) {
                             // Consistent AND richer than the spec codec can express
                             // (e.g. "Dolby Atmos", "DTS:X") — keep the parser's hint.
@@ -837,7 +837,7 @@ pub(crate) fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle]) {
                             // Consistent but a plain codec/channel restatement —
                             // normalize to the stream's own marketing descriptor so
                             // styling is uniform across tracks.
-                            generate_audio_label(&a.codec, &a.channels, a.secondary)
+                            generate_audio_label(&a.codec, channels, a.secondary)
                         };
 
                         // a.label only carries codec/variant info. NEVER any
@@ -1307,9 +1307,9 @@ fn merge_mpls_floor(framework: &mut Vec<StreamLabel>, mpls: &[StreamLabel]) {
     sort_labels(framework);
 }
 
-/// Deterministic display order for a merged label list: audios then subtitles,
-/// vendor slots first in slot order, then the PID-named labels by the stream
-/// they name. Ordering is presentation only — nothing binds through it.
+/// Deterministic display order for a merged label list: audios then subtitles; in each, the
+/// labels without a stream id in slot order, then those with one by slot, clip and PID.
+/// Ordering is presentation only: nothing binds through it.
 fn sort_labels(labels: &mut [StreamLabel]) {
     fn key(l: &StreamLabel) -> (u8, bool, u16, Option<(&str, u16)>) {
         let id = l.stream_id.as_ref();
@@ -1510,10 +1510,10 @@ pub struct LabelAnalysis {
     /// to per-stream labels; populated independently from the parser
     /// registry.
     pub disc_metadata: Option<bdmt::DiscMetadata>,
-    /// Number of MPLS-derived floor labels merged on top of the framework parser's output:
-    /// one per `(clip, PID)` a playlist lists. Framework labels name STN slots, not
-    /// streams, so a stream the framework also labelled is counted too. 0 when MPLS itself
-    /// was the chosen parser or gave nothing. Diagnostic for the labels-analyze tool.
+    /// Number of MPLS-derived floor labels merged on top of the framework parser's output: one
+    /// per `(clip, PID)` a playlist lists and no framework label names by its `stream_id`. A
+    /// label that names only an STN slot names no stream, so its stream is counted too. 0 when
+    /// MPLS itself was the chosen parser or gave nothing. Diagnostic for the labels-analyze tool.
     pub gap_fill_added: usize,
     /// Per-playlist chapter summary rows ([`ChapterSummary`]): playlist filename,
     /// chapter count, duration in seconds.
