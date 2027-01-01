@@ -81,6 +81,8 @@ pub struct WritebackFile {
     hinted: bool,
     // A final flush failed: the drive may be stalled, so the reservation stays.
     sync_failed: bool,
+    /// A wait on the storage was given up: closing may hang too.
+    gave_up: bool,
     // Releases the reservation (a seam: a release can fail halfway).
     release: fn(&File) -> io::Result<()>,
 }
@@ -147,6 +149,7 @@ impl WritebackFile {
             halt: None,
             hinted: false,
             sync_failed: false,
+            gave_up: false,
             release: platform::release,
         })
     }
@@ -214,10 +217,19 @@ impl WritebackFile {
     fn before_write(&mut self) -> io::Result<()> {
         self.check_writeback()?;
         self.ensure_flusher();
-        match &self.flusher {
+        let r = match &self.flusher {
             Some(f) => f.wait_room(self.written, self.halt.as_ref()),
             None => Ok(()),
-        }
+        };
+        self.note_gave_up(&r);
+        r
+    }
+
+    // Remember a wait that was given up (a stall, a lost worker, a Stop).
+    fn note_gave_up(&mut self, r: &io::Result<()>) {
+        use crate::error::{E_HALTED, E_SYNC_TIMEOUT, E_SYNC_WORKER_LOST, error_code};
+        let code = r.as_ref().err().and_then(error_code);
+        self.gave_up |= matches!(code, Some(E_SYNC_TIMEOUT | E_SYNC_WORKER_LOST | E_HALTED));
     }
 
     // After `n` bytes were accepted: progress ("writing"), and a chunk for the flusher.
@@ -327,7 +339,7 @@ impl WritebackFile {
         }
         // A latched writeback error outranks fsync's verdict: the failed
         // WAIT_AFTER consumed it, so fsync can return 0 over lost data.
-        match self.pipeline.error() {
+        let r = match self.pipeline.error() {
             Some(e) => Err(e),
             None => {
                 if synced.is_ok() {
@@ -335,7 +347,9 @@ impl WritebackFile {
                 }
                 synced
             }
-        }
+        };
+        self.note_gave_up(&r);
+        r
     }
 
     // The whole-file durable flush, stall-bounded.
@@ -411,7 +425,9 @@ impl Write for WritebackFile {
         if drained.is_ok() {
             self.pipeline.settle_late(None);
         }
-        self.check_writeback().and(drained)
+        let r = self.check_writeback().and(drained);
+        self.note_gave_up(&r);
+        r
     }
 }
 
@@ -456,8 +472,16 @@ impl Drop for WritebackFile {
         }
         // Muxers close via `flush` + drop, never `sync_all`: release the reservation here too.
         self.release_reservation();
-        if let Some(file) = self.file.0.take() {
-            self.ops.close(file);
+        let files: Vec<File> = [self.file.0.take(), self.pipeline.take_handle()]
+            .into_iter()
+            .flatten()
+            .collect();
+        let ops = self.ops.clone();
+        let close = move || files.into_iter().for_each(|f| ops.close(f));
+        // NFS writes dirty data back in close(2): after a Stop or a stall that can hang.
+        match self.gave_up || self.halt.as_ref().is_some_and(Halt::is_cancelled) {
+            true => crate::io::bounded::close_aside(close),
+            false => close(),
         }
     }
 }

@@ -214,6 +214,10 @@ pub(crate) fn durable_sync_file_with(
     ops: Arc<dyn FlushOps>,
     timing: DurableTiming,
 ) -> io::Result<()> {
+    // No clone is made after a Stop: dropping it here would close it on this thread.
+    if halt.is_some_and(Halt::is_cancelled) {
+        return Err(wait_failure(BoundedError::Halted, "final flush"));
+    }
     let len = file.metadata()?.len();
     // An owned clone per worker call: a leaked worker keeps a valid fd, never a reused number.
     let file = Arc::new(file.try_clone()?);

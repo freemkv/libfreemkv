@@ -190,3 +190,30 @@ fn stall_bound_rearms_on_progress_and_expires_without() {
         t.elapsed()
     );
 }
+
+// Stuck closes are left behind only up to a limit: past it the caller closes.
+#[test]
+fn closes_over_the_limit_run_on_the_caller() {
+    static STUCK: AtomicUsize = AtomicUsize::new(0);
+    let gate = Arc::new(AtomicBool::new(false));
+    for _ in 0..MAX_STUCK_CLOSES {
+        let g = gate.clone();
+        close_within(&STUCK, Duration::from_millis(10), move || {
+            while !g.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(2));
+            }
+        });
+    }
+    let ran_on = Arc::new(std::sync::Mutex::new(None));
+    let r = ran_on.clone();
+    close_within(&STUCK, Duration::from_millis(10), move || {
+        *r.lock().unwrap() = Some(thread::current().id());
+    });
+    assert_eq!(*ran_on.lock().unwrap(), Some(thread::current().id()));
+    gate.store(true, Ordering::SeqCst);
+    let t = Instant::now();
+    while STUCK.load(Ordering::SeqCst) != 0 && t.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(STUCK.load(Ordering::SeqCst), 0);
+}

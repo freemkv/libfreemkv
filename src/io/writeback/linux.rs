@@ -160,6 +160,11 @@ impl WritebackPipeline {
         }
     }
 
+    /// The pipeline's own handle, for an owner that closes its files elsewhere.
+    pub(crate) fn take_handle(&mut self) -> Option<File> {
+        self.wait_file.take()
+    }
+
     pub(crate) fn set_flush_progress(&mut self, flush: crate::io::flush::FlushProgress) {
         self.flush = flush;
     }
@@ -231,6 +236,10 @@ impl WritebackPipeline {
     }
 
     fn wait_after(&self, off: u64, len: u64, halt: Option<&Halt>) -> WaitOutcome {
+        // No clone is made after a Stop: dropping it here would close it on this thread.
+        if halt.is_some_and(Halt::is_cancelled) {
+            return WaitOutcome::Halted;
+        }
         let (op, late) = (self.wait_op, self.late.clone());
         let op = move |fd: RawFd, off: u64, len: u64| {
             let errno = op(fd, off, len);

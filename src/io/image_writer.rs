@@ -69,9 +69,11 @@ fn write_image_with(
         // be cut short.
         Err(e @ (Error::SyncTimeout | Error::SyncWorkerLost)) => {
             tracing::warn!(target: "freemkv::io", error = %e, "the output stopped answering; the image is kept and may be incomplete");
+            crate::io::bounded::close_aside(move || drop(ours));
         }
-        Err(e) if !matches!(e, Error::Halted) => remove_incomplete(dest, ours),
-        _ => {}
+        Err(Error::Halted) => crate::io::bounded::close_aside(move || drop(ours)),
+        Err(_) => remove_incomplete(dest, ours),
+        Ok(_) => {}
     }
     r
 }

@@ -15,6 +15,9 @@ impl WritebackPipeline {
     pub(crate) fn new(_file: &File, _start_pos: u64, _chunk_bytes: u64) -> Self {
         Self { wb_errno: None }
     }
+    pub(crate) fn take_handle(&mut self) -> Option<File> {
+        None
+    }
     pub(crate) fn note_progress(&mut self, _pos: u64) {}
     pub(crate) fn handle_seek(&mut self, _new_pos: u64) {}
     pub(crate) fn finalize(&mut self) {}

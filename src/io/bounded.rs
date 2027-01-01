@@ -6,9 +6,9 @@
 //! Escape hatch for syscalls a cooperative [`Halt`] can't interrupt (`sync_file_range`,
 //! `fsync`, `FlushFileBuffers`, NFS writes). The worker thread is leaked on timeout or halt.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::thread;
-#[cfg(any(target_os = "linux", test))]
 use std::time::Duration;
 
 use crate::halt::{Halt, Liveness, Recv, Stall, StallTimer, WAIT_SLICE};
@@ -56,7 +56,6 @@ where
 
 // Runs `op` on a worker thread with a deadline + optional [`Halt`] poll; returns Ok, or Err on
 // Halted/Timeout/WorkerLost (worker leaked).
-#[cfg(any(target_os = "linux", test))]
 pub(crate) fn bounded_syscall<F, R>(
     halt: Option<&Halt>,
     timeout: Duration,
@@ -106,6 +105,47 @@ where
         if timer.poll(progress) == Stall::Expired {
             return Err(BoundedError::Timeout);
         }
+    }
+}
+
+/// How long a close that may hang is waited for; a healthy one takes far less.
+const CLOSE_WAIT: Duration = Duration::from_secs(1);
+/// Closes left running at once. Over it the caller closes the file itself.
+const MAX_STUCK_CLOSES: usize = 8;
+static STUCK_CLOSES: AtomicUsize = AtomicUsize::new(0);
+
+/// Run `close`, for a file on storage that stopped answering or after a Stop: wait
+/// briefly, then leave it to finish on its thread.
+pub(crate) fn close_aside(close: impl FnOnce() + Send + 'static) {
+    close_within(&STUCK_CLOSES, CLOSE_WAIT, close);
+}
+
+// `close_aside` with its counter and wait as parameters.
+fn close_within(
+    stuck: &'static AtomicUsize,
+    wait: Duration,
+    close: impl FnOnce() + Send + 'static,
+) {
+    struct Slot(&'static AtomicUsize);
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    let full = stuck.fetch_add(1, Ordering::Relaxed) >= MAX_STUCK_CLOSES;
+    let slot = Slot(stuck);
+    if full {
+        tracing::warn!(target: "freemkv::io", "too many closes still blocked; closing here");
+        close();
+        return;
+    }
+    // A refused thread drops `close` here, and the files it owns with it.
+    let done = bounded_syscall(None, wait, move || {
+        let _slot = slot;
+        close();
+    });
+    if matches!(done, Err(BoundedError::Timeout)) {
+        tracing::warn!(target: "freemkv::io", "a file is still closing; its storage does not answer");
     }
 }
 
