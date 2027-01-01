@@ -17,9 +17,8 @@ use super::{CodecParser, Frame, PesPacket, pts_to_ns};
 
 const SEGMENT_PCS: u8 = 0x16;
 const SEGMENT_END: u8 = 0x80;
-// Upper bound on a pending display set's bytes (real sets are well under 1 MB).
-// Caps a malformed stream that appends non-PCS segments forever without a PCS,
-// dropping further appends until the next PCS resyncs — mirrors DTS/AC-3 caps.
+// Upper bound on a pending display set's bytes (real sets are well under 1 MB). Past it the
+// rest of the set is dropped up to the next PCS, as for a set whose END is lost.
 const MAX_PGS_PENDING_BYTES: usize = 4 * 1024 * 1024;
 // Fallback on-screen dwell (5 s) for a display set whose real end is unknown (EOS
 // trailing set, no-PTS/truncated arms): a None duration on a DefaultDuration-less
@@ -331,6 +330,12 @@ impl CodecParser for PgsParser {
 
         let is_pcs = pes.data[0] == SEGMENT_PCS;
 
+        // A gap before this PCS cut the held set off from its END; emitting it would be malformed.
+        if is_pcs && pes.discontinuity {
+            self.pending = None;
+            self.scan_offset = 0;
+        }
+
         // A PCS too short for number_of_composition_objects is malformed. Don't
         // let it fall to the non-PCS arm (would pollute the pending set): close
         // any pending set with a fallback and drop the header to resync on next PCS.
@@ -353,11 +358,6 @@ impl CodecParser for PgsParser {
             Some(_) => match pts {
                 Some(start) => {
                     self.skip_to_pcs = false;
-                    // A gap before this PCS cut the held set off from its END;
-                    // closing it would emit a malformed display set.
-                    if pes.discontinuity {
-                        self.pending = None;
-                    }
                     self.scan_offset = 0;
                     out.extend(self.emit_pending(Some(start)));
                     // The set's facts are THIS packet's — the one that opened
@@ -389,12 +389,14 @@ impl CodecParser for PgsParser {
                     return;
                 }
                 if let Some((_, ref mut buf)) = self.pending {
-                    // Bound accumulation: a well-formed display set is small.
-                    // Past the cap, drop further appends (malformed stream);
-                    // the next PCS will take/replace `pending` and resync.
-                    if buf.len() + pes.data.len() <= MAX_PGS_PENDING_BYTES {
-                        buf.extend_from_slice(&pes.data);
+                    if buf.len() + pes.data.len() > MAX_PGS_PENDING_BYTES {
+                        // Splicing later segments over the hole would pass a broken set off as
+                        // whole.
+                        tracing::warn!(target: "mux", bytes = buf.len(), "PGS: display set over its size cap; the rest of it is dropped");
+                        self.skip_to_pcs = true;
+                        return;
                     }
+                    buf.extend_from_slice(&pes.data);
                 } else if let Some(pts_ns) = pts {
                     // A lone non-PCS segment with a real PTS — pass it through.
                     // (A missing PTS falls through to the drop path below: a
