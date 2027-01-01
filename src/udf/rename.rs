@@ -1,10 +1,11 @@
 //! Same-length UDF FID renames for decrypted whole-disc outputs.
 
-use super::directory::fid_list_len;
+use super::directory::{Fid, fid_list_len};
 use super::extents::FileEntry;
 use super::{
     Error, Result, SECTOR_BYTES, SectorSource, UdfFs, descriptor_crc16, parse_udf_name, read_sector,
 };
+use crate::bytes::le16;
 
 /// One path policy: rename the entry `from` (a file or a directory FID) in directory `dir`
 /// (`/` is the root) to `to`. FID name lengths must match so ISO sectors and their layout
@@ -110,8 +111,14 @@ pub(super) fn tag_intact(bytes: &[u8], crc_len: usize) -> bool {
         && bytes[4] == tag_checksum(bytes)
         && (crc_len == 0
             || (bytes.len() >= 16 + crc_len
-                && u16::from_le_bytes([bytes[8], bytes[9]])
-                    == descriptor_crc16(&bytes[16..16 + crc_len])))
+                && le16(bytes, 8) == descriptor_crc16(&bytes[16..16 + crc_len])))
+}
+
+// Gives a changed descriptor its CRC and then its tag checksum.
+fn retag(bytes: &mut [u8], crc_len: usize) {
+    let crc = descriptor_crc16(&bytes[16..16 + crc_len]);
+    bytes[8..10].copy_from_slice(&crc.to_le_bytes());
+    bytes[4] = tag_checksum(bytes);
 }
 
 fn location(spans: &[Span], byte: usize, lba: u32) -> Result<(u32, usize, u32)> {
@@ -160,79 +167,47 @@ impl UdfFs {
             let mut pos = 0;
             let mut found = 0;
             // The mount's own rule for where the list ends.
-            while pos < list && pos + 38 <= data.len() {
-                let tag = u16::from_le_bytes([data[pos], data[pos + 1]]);
-                if tag == 0 {
+            while pos < list && pos + Fid::HEADER <= data.len() {
+                let fid = Fid::at(&data, pos);
+                if fid.tag == 0 {
                     break;
                 }
-                if tag != 257 {
+                if fid.tag != Fid::TAG || fid.name.end > data.len() {
                     return Err(Error::unread(icb_lba));
                 }
-                let flags = data[pos + 18];
-                let name_len = data[pos + 19] as usize;
-                let iu_len = u16::from_le_bytes([data[pos + 36], data[pos + 37]]) as usize;
-                let desc_len = 38usize
-                    .checked_add(iu_len)
-                    .and_then(|n| n.checked_add(name_len))
-                    .ok_or_else(|| Error::unread(icb_lba))?;
-                let end = pos
-                    .checked_add(desc_len)
-                    .ok_or_else(|| Error::unread(icb_lba))?;
-                if end > data.len() {
-                    return Err(Error::unread(icb_lba));
-                }
-                let name_at = 38 + iu_len;
-                let old = &data[pos + name_at..end];
-                // Skip deleted (0x04) and parent (0x08) FIDs; a directory (0x02) renames
-                // like a file, since only its FID's name bytes change.
-                if flags & 0x0c == 0 && parse_udf_name(old).eq_ignore_ascii_case(rule.from) {
+                let old = &data[fid.name.clone()];
+                // A directory (0x02) renames like a file, since only its FID's name bytes change.
+                if !fid.passed_over() && parse_udf_name(old).eq_ignore_ascii_case(rule.from) {
                     found += 1;
-                    let crc_len = u16::from_le_bytes([data[pos + 10], data[pos + 11]]) as usize;
+                    let crc_len = usize::from(le16(&data, pos + 10));
                     // CRC length 0: no CRC to recompute; only the name bytes change.
-                    let covered_len = if crc_len == 0 {
-                        desc_len
-                    } else {
-                        16usize
-                            .checked_add(crc_len)
-                            .ok_or_else(|| Error::unread(icb_lba))?
+                    let covered = match crc_len {
+                        0 => fid.name.end,
+                        n => pos + 16 + n,
                     };
-                    let aligned_len = (desc_len + 3) & !3;
-                    if covered_len < desc_len
-                        || covered_len > aligned_len
-                        || pos + covered_len > data.len()
-                    {
+                    if !(fid.name.end..=fid.next).contains(&covered) || covered > data.len() {
                         return Err(Error::unread(icb_lba));
                     }
-                    let mut fid = data[pos..pos + covered_len].to_vec();
-                    if !tag_intact(&fid, crc_len) {
+                    let mut new = data[pos..covered].to_vec();
+                    if !tag_intact(&new, crc_len) {
                         return Err(Error::unread(icb_lba));
                     }
-                    let replacement = encoded_like(old, rule.to, icb_lba)?;
-                    fid[name_at..name_at + name_len].copy_from_slice(&replacement);
+                    new[fid.name.start - pos..fid.name.end - pos]
+                        .copy_from_slice(&encoded_like(old, rule.to, icb_lba)?);
                     if crc_len != 0 {
-                        let crc = descriptor_crc16(&fid[16..16 + crc_len]);
-                        fid[8..10].copy_from_slice(&crc.to_le_bytes());
-                        fid[4] = tag_checksum(&fid);
+                        retag(&mut new, crc_len);
                     }
-                    for (i, (&before, &after)) in
-                        data[pos..pos + covered_len].iter().zip(&fid).enumerate()
-                    {
-                        if before != after {
+                    for (i, (&before, &value)) in data[pos..covered].iter().zip(&new).enumerate() {
+                        if before != value {
                             let (lba, offset, meta_lba) = location(&spans, pos + i, icb_lba)?;
                             all.push(MetadataBytePatch {
                                 meta_lba,
-                                patch: SectorBytePatch {
-                                    lba,
-                                    offset,
-                                    value: after,
-                                },
+                                patch: SectorBytePatch { lba, offset, value },
                             });
                         }
                     }
                 }
-                pos = pos
-                    .checked_add((desc_len + 3) & !3)
-                    .ok_or_else(|| Error::unread(icb_lba))?;
+                pos = fid.next;
             }
             if found != 1 {
                 return Err(Error::unread(icb_lba));
@@ -248,12 +223,9 @@ impl UdfFs {
         // tag only after every rule, so its CRC includes all child edits.
         for owner in inline_owners {
             let icb_lba = self.meta_to_abs(owner.meta_lba)?;
-            let crc_len = u16::from_le_bytes([owner.sector[10], owner.sector[11]]) as usize;
-            let crc_end = 16 + crc_len;
-            if crc_end > owner.descriptor_end
-                || crc_end > SECTOR_BYTES
-                || !tag_intact(&owner.sector, crc_len)
-            {
+            let crc_len = usize::from(le16(&owner.sector, 10));
+            // `tag_intact` refuses a CRC past the sector.
+            if 16 + crc_len > owner.descriptor_end || !tag_intact(&owner.sector, crc_len) {
                 return Err(Error::unread(icb_lba));
             }
             // ECMA-167 permits an omitted CRC. Preserve that policy, as well as
@@ -265,9 +237,7 @@ impl UdfFs {
             for patch in all.iter().filter(|patch| patch.meta_lba == owner.meta_lba) {
                 final_sector[patch.patch.offset] = patch.patch.value;
             }
-            let crc = descriptor_crc16(&final_sector[16..crc_end]);
-            final_sector[8..10].copy_from_slice(&crc.to_le_bytes());
-            final_sector[4] = tag_checksum(&final_sector);
+            retag(&mut final_sector, crc_len);
             for offset in [4, 8, 9] {
                 if owner.sector[offset] != final_sector[offset] {
                     all.push(MetadataBytePatch {
