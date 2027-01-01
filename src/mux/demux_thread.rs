@@ -40,12 +40,9 @@ fn halted(halt: Option<&Halt>) -> bool {
 
 /// Spawned demux thread. Drop joins.
 ///
-/// In zero-copy mode the thread also owns an opaque
-/// `producer_shell: Option<Box<dyn Send>>` — the join handle of the
-/// upstream producer (sector or byte prefetcher). Dropping the
-/// `DemuxThread` runs the shell's `Drop`, which joins the producer.
-/// `Box<dyn Send>` rather than a concrete type so the same demux
-/// worker can be wired behind either prefetcher kind.
+/// This handle, not the thread, holds `producer_shell`: the join handle of the upstream
+/// producer (sector or byte prefetcher), type-erased so either kind fits. It is dropped after
+/// the demux thread is joined, and its own `Drop` joins the producer.
 pub struct DemuxThread {
     handle: Option<JoinHandle<()>>,
     #[allow(dead_code)]

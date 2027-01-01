@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! Thread A: read + decrypt   (PrefetchedSectorSource)
-//! Thread B: M2TS demux       (DemuxThread)
+//! Thread B: TS or PS demux   (DemuxThread)
 //! Thread C: codec parse      (this struct, on the caller's thread)
 //! ```
 
@@ -51,7 +51,7 @@ pub struct PipelinedPesStream {
     /// DVD: keeps each cell's own VOBUs and joins the VOBs' clocks into one timeline.
     vobu_nav: Option<super::ps::VobuNav>,
     /// Per track, the `VobuNav::skip_joins` its audio or subtitles have been told of.
-    audio_skips: Vec<u64>,
+    cut_skips: Vec<u64>,
     /// Packets of MPEG-2 audio extension streams (`0xD0|n`) with no declared extension track,
     /// reported once at EOF (see `ps::warn_undeclared_extensions`).
     mpeg_extension_packets: [u64; 8],
@@ -180,7 +180,7 @@ impl PipelinedPesStream {
         let resync = (0..title.streams.len())
             .map(|_| super::resync::ResyncGate::new())
             .collect();
-        let audio_skips = vec![0; title.streams.len()];
+        let cut_skips = vec![0; title.streams.len()];
         let au_asm = title
             .streams
             .iter()
@@ -221,7 +221,7 @@ impl PipelinedPesStream {
             skip_parse: false,
             dropped_nav_packets: 0,
             vobu_nav,
-            audio_skips,
+            cut_skips,
             mpeg_extension_packets: [0; 8],
             dropped_ps: Default::default(),
             resync,
@@ -492,7 +492,7 @@ impl PipelinedPesStream {
                 self.title.streams.get(track),
                 Some(crate::disc::Stream::Audio(_) | crate::disc::Stream::Subtitle(_))
             ) && self
-                .audio_skips
+                .cut_skips
                 .get_mut(track)
                 .is_some_and(|s| std::mem::replace(s, skips) != skips);
             // Reassemble PS fragments into AU-complete PES (MPEG-2/audio pass through) so the parser

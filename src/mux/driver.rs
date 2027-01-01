@@ -476,13 +476,13 @@ fn session_mux_keys(disc: &crate::disc::Disc) -> DecryptKeys {
     }
 }
 
-// Join the write consumer after the pump. A send that hit its deadline means the
-// consumer is wedged, so the join gets only the short grace, not JOIN_TIMEOUT.
+// Join the write consumer after the pump. One that died mid-title (its thread unwound) gets only
+// the short grace, not JOIN_TIMEOUT.
 // While it waits, each increase of the output's durable bytes is forwarded (§4.5, LP20).
 fn finish_pumped<I: Send + 'static, R: Send + 'static>(
     pipe: Pipeline<I, R>,
     halt: &Halt,
-    send_timed_out: bool,
+    consumer_died: bool,
     flush: &FlushProgress,
     ctx: &Ctx,
 ) -> Result<R, Error> {
@@ -494,7 +494,7 @@ fn finish_pumped<I: Send + 'static, R: Send + 'static>(
     };
     let timing = crate::io::pipeline::JoinTiming::default();
     let wedged = Halt::new();
-    let halt = if send_timed_out {
+    let halt = if consumer_died {
         wedged.cancel();
         &wedged
     } else {
@@ -936,15 +936,15 @@ fn drive_mux_with(
         consumer_progress,
     )
     .map_err(std::io::Error::from)?;
-    // The op's token, not the wedge token `finish_pumped` may pass (§2.5 `.partial` rule).
+    // The op's token, not the cancelled one `finish_pumped` may pass (§2.5 `.partial` rule).
     pipe.set_op_token(halt);
 
     // ── Frame pump ── No per-frame deadline (T27): a slow-but-alive sink blocks and
     // Stop is the bound; `send_with_halt` re-checks halt every `WAIT_SLICE`.
     let deadline = Duration::MAX;
     let mut interrupted = false;
-    // A send refused with no halt and a healthy consumer ran out its deadline.
-    let mut send_timed_out = false;
+    // A send refused with no Stop and no failed write: the consumer's thread is gone.
+    let mut consumer_died = false;
 
     let mut progress = WriteProgress {
         ctx,
@@ -972,7 +972,7 @@ fn drive_mux_with(
         late.sent(frame.track);
         if pipe.send_with_halt(wrap(frame), halt, deadline).is_err() {
             interrupted = true;
-            send_timed_out = !halt.is_cancelled() && !pipe.consumer_failed();
+            consumer_died = !halt.is_cancelled() && !pipe.consumer_failed();
             break;
         }
         // Feed write-side progress during the drain exactly as the steady-state
@@ -1003,7 +1003,7 @@ fn drive_mux_with(
                         || pipe.send_with_halt(wrap(frame), halt, deadline).is_err()
                     {
                         interrupted = true;
-                        send_timed_out = !halt.is_cancelled() && !pipe.consumer_failed();
+                        consumer_died = !halt.is_cancelled() && !pipe.consumer_failed();
                         break;
                     }
                     progress.tick();
@@ -1061,7 +1061,7 @@ fn drive_mux_with(
     // the container. On halt/wedge this returns an error variant, translated
     // to `completed = false` rather than a hard failure.
     let (bytes_written, mut undelivered_streams, finalize_failed) =
-        match finish_pumped(pipe, halt, send_timed_out, &flush, ctx) {
+        match finish_pumped(pipe, halt, consumer_died, &flush, ctx) {
             Ok(c) => (c.bytes, c.undelivered, false),
             Err(Error::Halted | Error::PipelineJoinTimeout) => {
                 (bytes.load(Ordering::Relaxed), Vec::new(), true)

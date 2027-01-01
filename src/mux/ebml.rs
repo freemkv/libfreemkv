@@ -472,7 +472,7 @@ pub const SEGMENT: u32 = 0x1853_8067;
 // SeekHead
 pub const SEEK_HEAD: u32 = 0x114D_9B74;
 pub const SEEK: u32 = 0x4DBB;
-/// Void — RFC 9559 (Matroska) §EBML global element 0xEC. Used to neutralise a
+/// Void (RFC 8794 11.3.2), an EBML global element. Used to neutralise a
 /// reserved-but-unused region (e.g. the CUES SeekHead entry when no Cues element
 /// is written) so it carries no meaning to a parser.
 pub const VOID: u32 = 0xEC;
