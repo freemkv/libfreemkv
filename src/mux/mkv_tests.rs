@@ -6385,6 +6385,12 @@ fn vc1_blocks_a_tick_apart_do_not_become_the_frame_period_on_read_back() {
 // at these display slots of one frame each, within the marks of one long clip that their
 // byte offsets name (so a timestamp far off its neighbours is kept, not trimmed).
 fn vc1_blocks_at_slots(slots: &[i64]) -> Vec<i64> {
+    vc1_blocks(slots, true, &[])
+}
+
+// `vc1_blocks_at_slots`, with or without the clip's marks. `heard[i]` is the slot of an
+// audio frame written after picture `i`; empty for a title without audio.
+fn vc1_blocks(slots: &[i64], clips: bool, heard: &[i64]) -> Vec<i64> {
     const T: i64 = 41_666_667;
     let clip = crate::disc::Clip {
         marks_on_pes_clock: true,
@@ -6397,9 +6403,15 @@ fn vc1_blocks_at_slots(slots: &[i64]) -> Vec<i64> {
     };
     let shared = Arc::new(Mutex::new(Cursor::new(Vec::new())));
     let writer = SharedWriter(shared.clone());
+    let mut tracks = vec![vc1_track()];
+    if !heard.is_empty() {
+        tracks.push(make_audio_track());
+    }
     let mut muxer =
-        MkvMuxer::new_with_app(writer, &[vc1_track()], &[], None, 0.0, &[], PTS_STAMPED).unwrap();
-    muxer.set_clips(&[clip]);
+        MkvMuxer::new_with_app(writer, &tracks, &[], None, 0.0, &[], PTS_STAMPED).unwrap();
+    if clips {
+        muxer.set_clips(&[clip]);
+    }
     for (i, &slot) in slots.iter().enumerate() {
         // I P B B P B B ...
         let ptype = match i {
@@ -6412,6 +6424,12 @@ fn vc1_blocks_at_slots(slots: &[i64]) -> Vec<i64> {
         muxer
             .write_frame_at(0, pts, i == 0, &vc1_pic(ptype), None, None, byte, None)
             .unwrap();
+        if let Some(&at) = heard.get(i) {
+            let pts = 100_000_000_000 + at * T;
+            muxer
+                .write_frame(1, pts, false, &[0u8; 100], None, None)
+                .unwrap();
+        }
     }
     muxer.finish().unwrap();
     let data = shared.lock().unwrap().clone().into_inner();
@@ -6788,15 +6806,21 @@ fn a_field_order_written_from_the_first_picture_follows_the_majority() {
 
 // The DefaultDuration written for an MPEG-2 track declaring `declared` ns, after `pictures`.
 fn mpeg2_default_duration_after(declared: u64, pictures: &[(i64, bool)]) -> u64 {
+    let timed: Vec<_> = pictures.iter().map(|&(p, key)| (p, key, None)).collect();
+    mpeg2_default_duration_with(declared, &timed)
+}
+
+// The same for `(pts, keyframe, duration)` pictures.
+fn mpeg2_default_duration_with(declared: u64, pictures: &[(i64, bool, Option<u64>)]) -> u64 {
     let shared = Arc::new(Mutex::new(Cursor::new(Vec::new())));
     let mut track = make_video_track();
     track.codec_id = ebml::CODEC_MPEG2;
     track.codec_private = None;
     track.default_duration_ns = declared;
     let mut muxer = MkvMuxer::new(SharedWriter(shared.clone()), &[track], None, 0.0, &[]).unwrap();
-    for &(pts, keyframe) in pictures {
+    for &(pts, keyframe, duration) in pictures {
         muxer
-            .write_frame(0, pts, keyframe, &[0x01, 0x02], None, None)
+            .write_frame(0, pts, keyframe, &[0x01, 0x02], duration, None)
             .unwrap();
     }
     muxer.finish().unwrap();
@@ -6862,4 +6886,187 @@ fn vobsub_chain_walk_is_linear_in_the_unit_size() {
     std::thread::spawn(move || tx.send(vobsub_display_ns(&spu)));
     let got = rx.recv_timeout(std::time::Duration::from_secs(5));
     assert_eq!(got, Ok(None));
+}
+
+#[test]
+fn a_damaged_timestamp_does_not_set_the_duration() {
+    const STEP: i64 = 40_000_000;
+    for damaged in [0usize, 1] {
+        let mut frames = Vec::new();
+        for i in 0..51i64 {
+            for track in [0usize, 1] {
+                let far = i == 20 && track == damaged;
+                let pts = i * STEP + if far { 18_000_000_000_000 } else { 0 };
+                let (key, len) = match track {
+                    0 => (i == 0, 1000),
+                    _ => (false, 100),
+                };
+                frames.push((track, pts, key, vec![0xAB; len]));
+            }
+        }
+        let tracks = [make_video_track(), make_audio_track()];
+        let (data, _) = mux_to_bytes(&tracks, &[], &frames);
+        assert_eq!(find_duration_ticks(&data), Some(20_000.0), "{damaged}");
+        let video_uid = 1u64 | 0x100_0000;
+        let bps = parse_bps_tags(&data);
+        assert!(bps.contains(&(video_uid, 204_000)), "{damaged}: {bps:?}");
+    }
+}
+
+#[test]
+fn a_vc1_picture_five_seconds_ahead_moves_nothing_else() {
+    const T: i64 = 41_666_667;
+    let mut good = vec![1i64];
+    for g in 0..10 {
+        good.extend([3 * g + 4, 3 * g + 2, 3 * g + 3]);
+    }
+    let want = vc1_blocks(&good, false, &good);
+    let mut slots = good.clone();
+    slots[16] += 120;
+    let got = vc1_blocks(&slots, false, &good);
+    assert_eq!(got.len(), want.len());
+    for (i, (a, b)) in got.iter().zip(&want).enumerate().skip(20) {
+        let off = (a - b).abs();
+        assert!(off <= 4 * T + 200_000, "block {i} is {off} ns off: {got:?}");
+    }
+}
+
+// Lost pictures stretch the PTS span; they do not make PAL into film.
+#[test]
+fn lost_pictures_do_not_change_the_declared_rate() {
+    let pictures: Vec<(i64, bool)> = (0..600i64)
+        .filter(|i| i % 25 != 12)
+        .map(|i| (i * 40_000_000, i % 12 == 0))
+        .collect();
+    assert_eq!(
+        mpeg2_default_duration_after(40_000_000, &pictures),
+        40_000_000
+    );
+}
+
+// Film in a 59.94 stream: the period found is a byte longer than the one declared.
+#[test]
+fn a_rate_of_another_byte_length_is_corrected() {
+    let mut pts = 0i64;
+    let pictures: Vec<(i64, bool)> = (0..240u32)
+        .map(|i| {
+            let at = pts;
+            pts += if i.is_multiple_of(2) {
+                33_366_667
+            } else {
+                50_050_000
+            };
+            (at, i.is_multiple_of(12))
+        })
+        .collect();
+    assert_eq!(
+        mpeg2_default_duration_after(16_683_333, &pictures),
+        41_708_333
+    );
+}
+
+#[test]
+fn film_with_lost_pictures_is_still_found() {
+    let mut pts = 0i64;
+    let mut pictures = Vec::new();
+    for i in 0..300u32 {
+        let duration: u64 = if i.is_multiple_of(2) {
+            33_366_666
+        } else {
+            50_049_999
+        };
+        if i % 9 != 4 {
+            pictures.push((pts, i.is_multiple_of(12), Some(duration)));
+        }
+        pts += duration as i64;
+    }
+    assert_eq!(
+        mpeg2_default_duration_with(33_366_666, &pictures),
+        41_708_333
+    );
+}
+
+// A field picture on its own is half a frame: the rate stays the frame rate.
+#[test]
+fn field_pictures_do_not_double_the_declared_rate() {
+    use crate::mux::codec::PictureInfo;
+    use crate::mux::codec::coding::{CodingType, Mpeg2Coding};
+    let field = PictureInfo::mpeg2(
+        CodingType::P,
+        Mpeg2Coding {
+            top_field_first: true,
+            repeat_first_field: false,
+            progressive_frame: false,
+            progressive_sequence: false,
+            frame_picture: false,
+        },
+    );
+    let shared = Arc::new(Mutex::new(Cursor::new(Vec::new())));
+    let mut track = make_video_track();
+    track.codec_id = ebml::CODEC_MPEG2;
+    track.codec_private = None;
+    track.default_duration_ns = 40_000_000;
+    let mut muxer = MkvMuxer::new(SharedWriter(shared.clone()), &[track], None, 0.0, &[]).unwrap();
+    for i in 0..240i64 {
+        muxer
+            .write_frame_at_with_padding(
+                0,
+                i * 20_000_000,
+                i % 24 == 0,
+                &[0x01, 0x02],
+                Some(20_000_000),
+                None,
+                None,
+                Some(field),
+                0,
+            )
+            .unwrap();
+    }
+    muxer.finish().unwrap();
+    let data = shared.lock().unwrap().clone().into_inner();
+    let body = track_entry_child_body(&data, ebml::DEFAULT_DURATION).unwrap();
+    let got = body.iter().fold(0u64, |a, &b| (a << 8) | u64::from(b));
+    assert_eq!(got, 40_000_000);
+}
+
+// A keyframe inside a cluster that a long GOP forced open is a seek point too.
+#[test]
+fn every_keyframe_of_a_long_gop_gets_a_cue() {
+    let frames = frames_for(32.0, 10.43);
+    let tracks = [make_video_track(), make_audio_track()];
+    let (data, _) = mux_to_bytes(&tracks, &[], &frames);
+    let cued: Vec<u64> = parse_cues(&data)
+        .into_iter()
+        .filter(|c| c.1 == 1)
+        .map(|c| c.0)
+        .collect();
+    let keys: Vec<u64> = frames
+        .iter()
+        .filter(|f| f.0 == 0 && f.2)
+        .map(|f| (f.1 / TIMESTAMP_SCALE_NS) as u64)
+        .collect();
+    assert_eq!(keys.len(), 4);
+    for key in keys {
+        assert!(cued.contains(&key), "no cue at {key}: {cued:?}");
+    }
+}
+
+#[test]
+fn an_unknown_channel_count_is_said() {
+    for (channels, want) in [(0u8, 1usize), (6, 0)] {
+        let mut track = make_audio_track();
+        track.codec_id = ebml::CODEC_EAC3;
+        track.channels = channels;
+        let (made, events) = crate::testlog::capture(|| {
+            MkvMuxer::new(Cursor::new(Vec::new()), &[track], None, 0.0, &[]).map(|_| ())
+        });
+        made.unwrap();
+        let said = events
+            .iter()
+            .filter(|e| {
+                e.level == tracing::Level::WARN && e.message().contains("channel count is unknown")
+            })
+            .count();
+        assert_eq!(said, want, "{channels}: {events:?}");
+    }
 }

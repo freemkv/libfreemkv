@@ -1848,3 +1848,223 @@ fn a_trimmed_picture_of_unknown_coding_may_be_referenced() {
             .is_some()
     );
 }
+
+const T: i64 = 40_000_000; // one 25 fps frame (ns)
+const BASE: i64 = 3600 * S;
+
+// An audio clock that comes back was damaged: the track keeps its place.
+#[test]
+fn one_audio_timestamp_far_back_does_not_shift_the_track() {
+    let mut tc = TimelineContinuity::new();
+    for i in 0..100 {
+        adj_video(&mut tc, BASE + i * T);
+        let raw = if i == 40 { 600 * S } else { BASE + i * T };
+        let out = adj_other(&mut tc, raw);
+        if i == 40 {
+            assert!(out >= BASE + 39 * T, "the damaged frame went back to {out}");
+        } else {
+            assert_eq!(out, raw, "audio frame {i}");
+        }
+    }
+}
+
+#[test]
+fn one_subtitle_timestamp_far_back_does_not_shift_the_track() {
+    let mut tc = TimelineContinuity::new();
+    let mut out = Vec::new();
+    for i in 0..800 {
+        adj_video(&mut tc, BASE + i * T);
+        let sub = match i {
+            39 => Some(BASE - 2 * S),
+            69 => Some(600 * S),
+            269 => Some(BASE + 268 * T),
+            769 => Some(BASE + 770 * T),
+            _ => None,
+        };
+        if let Some(raw) = sub {
+            out.push((raw, adj_other(&mut tc, raw)));
+        }
+    }
+    for &(raw, at) in &out[2..] {
+        assert_eq!(at, raw, "{out:?}");
+    }
+}
+
+// Pictures 40..55 stamped `damaged(i)`, each followed by its undamaged audio frame.
+fn run_with_a_damaged_gop(tc: &mut TimelineContinuity, damaged: impl Fn(i64) -> i64) {
+    let mut last = i64::MIN;
+    for i in 0..100 {
+        let hit = (40..55).contains(&i);
+        let raw = if hit { damaged(i) } else { BASE + i * T };
+        let video = adj_video(tc, raw);
+        if !hit {
+            assert_eq!(video, BASE + i * T, "video picture {i}");
+        }
+        assert!(video >= last, "picture {i} stepped back to {video}");
+        last = video;
+        assert_eq!(adj_other(tc, BASE + i * T), BASE + i * T, "audio frame {i}");
+    }
+}
+
+#[test]
+fn a_gop_stamped_far_back_does_not_shift_the_rest() {
+    let mut tc = TimelineContinuity::new();
+    run_with_a_damaged_gop(&mut tc, |i| 600 * S + (i - 40) * T);
+    assert_eq!(tc.offset_ns, 0);
+    assert!(tc.epoch_offsets.is_empty(), "{:?}", tc.epoch_offsets);
+}
+
+#[test]
+fn a_gop_stamped_five_seconds_late_does_not_shift_the_rest() {
+    let mut tc = TimelineContinuity::new();
+    let mut last_audio = Vec::new();
+    for i in 0..100 {
+        let late = if (40..55).contains(&i) { 5 * S } else { 0 };
+        let video = adj_video(&mut tc, BASE + i * T + late);
+        assert_eq!(video, BASE + i * T + late, "video picture {i}");
+        last_audio.push(adj_other(&mut tc, BASE + i * T));
+    }
+    let want: Vec<i64> = (0..100).map(|i| BASE + i * T).collect();
+    assert_eq!(last_audio, want);
+    assert_eq!(tc.offset_ns, 0);
+    assert_eq!(tc.take_damaged_above(), Some(BASE + 39 * T));
+}
+
+#[test]
+fn an_audio_tail_past_its_video_stays_in_its_clip() {
+    let mut tc = TimelineContinuity::new();
+    for i in 0..40 {
+        adj_video(&mut tc, BASE + i * T);
+        adj_other(&mut tc, BASE + i * T);
+    }
+    for k in 0..5 {
+        adj_video(&mut tc, k * T);
+        let raw = BASE + (40 + k) * T;
+        assert_eq!(adj_other(&mut tc, raw), raw, "tail frame {k}");
+    }
+}
+
+#[test]
+fn b_pictures_across_the_pts_wrap_keep_their_place() {
+    const W: i64 = (1i64 << 33) * 100_000 / 9;
+    let mut tc = TimelineContinuity::new();
+    let mut seq: Vec<(bool, i64)> = (0..17).map(|i| (true, W - 20 * T + i * T)).collect();
+    seq.extend([
+        (true, W + T),
+        (false, W - 3 * T),
+        (true, W - 2 * T),
+        (true, W - T),
+        (true, W),
+        (false, W + T),
+        (true, W + 5 * T),
+        (true, W + 2 * T),
+        (false, W - 2 * T),
+    ]);
+    for (n, &(video, t)) in seq.iter().enumerate() {
+        let raw = if t < W { t } else { t - W };
+        let out = if video {
+            adj_video(&mut tc, raw)
+        } else {
+            adj_other(&mut tc, raw)
+        };
+        assert_eq!(out, t, "frame {n}");
+    }
+    assert!(tc.epoch_offsets.is_empty(), "{:?}", tc.epoch_offsets);
+}
+
+// The parser knows a closed GOP's leading pictures need nothing before it.
+#[test]
+fn a_closed_gop_after_a_trimmed_reference_keeps_its_leading_pictures() {
+    use crate::mux::codec::CodecParser;
+    use crate::mux::codec::mpeg2::Mpeg2Parser;
+
+    let clips = marked(&[
+        (0, 450_000, Some((0, 1000))),
+        (4_500_000, 4_950_000, Some((1000, 2000))),
+    ]);
+    let mut plan = SeamPlan::from_clips(&clips).expect("plan");
+    assert!(
+        plan.place_picture(10 * S - F, 0, true, Some(10), pic(true))
+            .is_some()
+    );
+    assert!(
+        plan.place_picture(10 * S + F, 0, true, Some(20), pic(false))
+            .is_none()
+    );
+
+    // A 29.97 sequence header, a closed GOP, then I tr2, B tr0, B tr1, P tr3.
+    let mut es = vec![0x00, 0x00, 0x01, 0xB3, 0x2D, 0x01, 0xE0, 0x24];
+    es.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0x00]);
+    es.extend_from_slice(&[0x00, 0x00, 0x01, 0xB8, 0x00, 0x00, 0x00, 0x40]);
+    for (ct, tr) in [(1u8, 2u8), (3, 0), (3, 1), (2, 3)] {
+        es.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x00, (tr << 6) | (ct << 3), 0, 0]);
+        es.extend_from_slice(&[0x00, 0x00, 0x01, 0xB5, 0x80, 0x00, 0x03, 0x00, 0x80]);
+        es.extend_from_slice(&[0xAA; 32]);
+    }
+    let mut parser = Mpeg2Parser::new();
+    let mut frames = parser.parse(&crate::mux::ts::PesPacket {
+        source: None,
+        pid: 0x1011,
+        pts: Some(9_000_000 + 2 * 3003),
+        dts: None,
+        data: es,
+        discontinuity: false,
+    });
+    frames.extend(parser.flush());
+    assert_eq!(frames.len(), 4);
+    let kept: Vec<bool> = frames
+        .iter()
+        .map(|f| {
+            let p = SeamPic {
+                keyframe: f.keyframe,
+                coding: f.coding,
+            };
+            plan.place_picture(f.pts_ns, 0, true, Some(1500), p)
+                .is_some()
+        })
+        .collect();
+    assert_eq!(kept, [true; 4]);
+}
+
+#[test]
+fn a_picture_on_the_out_mark_does_not_share_the_next_clips_first_time() {
+    let clips = marked(&[
+        (0, 450_000, Some((0, 1000))),
+        (4_500_000, 4_950_000, Some((1000, 2000))),
+    ]);
+    let mut plan = SeamPlan::from_clips(&clips).expect("plan");
+    let out: Vec<i64> = [
+        (10 * S - 3 * F, 1, true),
+        (10 * S, 2, false),
+        (10 * S - F, 3, false),
+        (100 * S, 1001, true),
+    ]
+    .iter()
+    .map(|&(raw, byte, key)| {
+        plan.place_picture(raw, 0, true, Some(byte), pic(key))
+            .expect("kept")
+    })
+    .collect();
+    assert!(out[1] > out[2] && out[3] > out[1], "{out:?}");
+}
+
+#[test]
+fn a_picture_on_an_out_mark_of_any_tick_is_kept() {
+    for k in 0..9u32 {
+        let clips = marked(&[(45_000, 450_000 + k, Some((0, 1_000_000)))]);
+        let mut plan = SeamPlan::from_clips(&clips).expect("one clip");
+        let end = crate::mux::codec::pts_to_ns(2 * (450_000 + i64::from(k)));
+        let b = SeamPic {
+            keyframe: false,
+            coding: Some(crate::mux::codec::PictureInfo::coding_type_only(
+                CodingType::B,
+            )),
+        };
+        for (raw, p) in [(end - 3 * F, pic(true)), (end, pic(false)), (end - F, b)] {
+            assert!(
+                plan.place_picture(raw, 0, true, Some(0), p).is_some(),
+                "k = {k}, raw = {raw}"
+            );
+        }
+    }
+}

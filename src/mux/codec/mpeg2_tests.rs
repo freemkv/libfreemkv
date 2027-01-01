@@ -62,7 +62,7 @@ fn field_pair_second_field_inherits_first_order() {
         }));
     }
     frames.extend(p.flush());
-    assert_eq!(frames.len(), 4);
+    assert_eq!(frames.len(), 2);
     for f in &frames {
         assert_eq!(f.coding.unwrap().field_order(), Some(FieldOrder::Tff));
     }
@@ -89,7 +89,7 @@ fn a_second_top_field_starts_a_new_pair_instead_of_partnering_the_first() {
         frames.extend(p.parse(&make_pes(au, None)));
     }
     frames.extend(p.flush());
-    assert_eq!(frames.len(), 3);
+    assert_eq!(frames.len(), 2);
     for f in &frames {
         assert_eq!(f.coding.unwrap().field_order(), Some(FieldOrder::Tff));
     }
@@ -145,7 +145,7 @@ fn gop_header_resets_stale_lone_field() {
     frames.extend(feed(&mut p, Vec::new(), 2, 0x02));
     frames.extend(feed(&mut p, Vec::new(), 2, 0x01));
     frames.extend(p.flush());
-    assert_eq!(frames.len(), 5);
+    assert_eq!(frames.len(), 3);
     for f in &frames[1..] {
         assert_eq!(f.coding.unwrap().field_order(), Some(FieldOrder::Bff));
     }
@@ -510,10 +510,7 @@ fn a_field_coded_open_gop_drops_both_fields_of_each_leading_b() {
         field_pes(Vec::new(), 2, 2, 0x02, None),
     ]);
     let types: Vec<_> = f.iter().map(|x| x.coding.unwrap().coding_type()).collect();
-    assert_eq!(
-        types,
-        [CodingType::I, CodingType::P, CodingType::P, CodingType::P]
-    );
+    assert_eq!(types, [CodingType::I, CodingType::P]);
 }
 
 #[test]
@@ -1221,9 +1218,9 @@ fn progressive_sequence_rff_durations_via_parser() {
     assert_eq!(f[1].pts_ns as u64, 4 * field);
 }
 
-// Parser-level timing for field pictures: each occupies one field period.
+// Both fields of a pair come out as one frame lasting two field periods.
 #[test]
-fn field_pictures_occupy_one_field_via_parser() {
+fn a_field_pair_is_one_frame_of_two_fields() {
     let mut parser = Mpeg2Parser::new();
     let field = 20_000_000u64; // 25 fps
     let mut au = make_seq_header(720, 576, 3, 3);
@@ -1236,9 +1233,35 @@ fn field_pictures_occupy_one_field_via_parser() {
         au.extend_from_slice(&[0xAA; 8]);
     }
     let f = parse_then_flush(&mut parser, &make_pes(au, Some(0)));
-    assert_eq!(f.len(), 2);
-    assert_eq!(f[0].duration_ns, Some(field));
-    assert_eq!(f[1].duration_ns, Some(field));
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].duration_ns, Some(2 * field));
+    assert_eq!(picture_count(&f[0]), 2);
+}
+
+// Picture start codes in a frame's data.
+fn picture_count(f: &Frame) -> usize {
+    f.data
+        .windows(4)
+        .filter(|w| *w == [0x00, 0x00, 0x01, PICTURE_CODE])
+        .count()
+}
+
+// A field lost between two others leaves both neighbours in their own frames.
+#[test]
+fn a_lost_field_does_not_join_two_frames() {
+    let mut lone = field_pes(Vec::new(), 3, 1, 0x02, None);
+    lone.discontinuity = true;
+    let f = run(vec![
+        field_pes(seq_gop(true, false), 1, 0, 0x01, Some(90_000)),
+        field_pes(Vec::new(), 1, 0, 0x02, None),
+        lone,
+        field_pes(Vec::new(), 2, 2, 0x01, None),
+        field_pes(Vec::new(), 2, 2, 0x02, None),
+    ]);
+    let types: Vec<_> = f.iter().map(|x| x.coding.unwrap().coding_type()).collect();
+    assert_eq!(types, [CodingType::I, CodingType::B, CodingType::P]);
+    let pictures: Vec<_> = f.iter().map(picture_count).collect();
+    assert_eq!(pictures, [2, 1, 2]);
 }
 
 // --- parse_frame_rate: full table + reserved codes ---
