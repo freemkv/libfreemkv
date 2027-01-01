@@ -860,3 +860,24 @@ fn code_attribute_rejects_length_past_its_body() {
         Err(Error::UnexpectedEof { .. })
     ));
 }
+
+// JVMS §4.7.3: code_length must be less than 65536.
+#[test]
+fn code_longer_than_the_jvm_limit_is_rejected() {
+    let pool = ConstantPool::from_entries(vec![CpInfo::Empty, CpInfo::Utf8("Code".into())]);
+    for (len, ok) in [(65_535usize, true), (65_536, false)] {
+        let mut info = vec![0u8; 4]; // max_stack, max_locals
+        info.extend((len as u32).to_be_bytes());
+        info.resize(8 + len, 0);
+        let method = Member {
+            access_flags: 0,
+            name_index: 0,
+            descriptor_index: 0,
+            attributes: vec![Attribute {
+                name_index: 1,
+                info,
+            }],
+        };
+        assert_eq!(method.code(&pool).is_some(), ok, "{len}");
+    }
+}

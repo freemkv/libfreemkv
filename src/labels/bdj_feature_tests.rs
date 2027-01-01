@@ -818,3 +818,27 @@ fn bdjo_with_apps(apps: &[(u8, &str)]) -> Vec<u8> {
     }
     b
 }
+
+// A jar of one junk "class" and one naming 00801, with 00801 on the disc.
+fn jar_with_junk_class() -> Vec<u8> {
+    build_jar(&[
+        ("com/studio/Junk.class", b"JUNKBYTES".to_vec()),
+        ("com/studio/Main.class", build_class(&["00801.mpls"])),
+    ])
+}
+
+#[test]
+fn tier2_abstains_when_a_class_is_unreadable() {
+    let mut jar = jar_with_junk_class();
+    let at = jar
+        .windows(9)
+        .position(|w| w == b"JUNKBYTES")
+        .expect("stored payload");
+    jar[at] ^= 1; // the entry now fails its CRC check
+    let (mut disc, udf) = build_disc(
+        vec![("00801.mpls", build_mpls(7000, 6))],
+        vec![("00000.jar", jar)],
+        vec![],
+    );
+    assert_eq!(resolve(&mut disc, &udf, &[]), None);
+}

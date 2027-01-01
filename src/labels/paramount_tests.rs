@@ -688,3 +688,19 @@ fn playlist_duration_reads_known_attrs() {
     assert_eq!(playlist_duration_secs(r#"<playlist dur="0" />"#), None);
     assert_eq!(playlist_duration_secs(r#"<playlist name="x" />"#), None);
 }
+
+#[test]
+fn a_decimal_duration_is_not_a_long_one() {
+    let doc = r#"
+            <playlist name="_Feature_A" id="00050" aud="eng,fra" duration="45.500"/>
+            <playlist name="_Feature_B" id="00800" aud="eng,fra" duration="7384"/>
+        "#;
+    assert_eq!(hint_id(doc), Some(800));
+}
+
+#[test]
+fn a_clock_or_negative_form_is_not_a_duration() {
+    let stated = crate::labels::stated_duration_secs;
+    assert_eq!(stated(r#"<p d="1:57:48"/>"#, &["d"]), None);
+    assert_eq!(stated(r#"<p d="-1"/>"#, &["d"]), None);
+}

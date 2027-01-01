@@ -409,3 +409,18 @@ fn audio_zero_is_not_retained() {
     collect_textfield("xTextField,Audio1,English,y", &mut a, &mut s);
     assert_eq!(a.len(), 1);
 }
+
+#[test]
+fn a_jar_over_64_mib_is_parsed_in_place() {
+    // `build_jar_bytes` stores, so the archive itself is over 64 MiB.
+    let jar = build_jar_bytes(&[
+        ("assets/bg.png", vec![0u8; 65 * 1024 * 1024]),
+        (
+            "com/dbp/B.class",
+            build_class(&["LTextField,Audio1,English Dolby Atmos,Fontstrip_Composite,296,763"]),
+        ),
+    ]);
+    let (mut disc, udf) = jar_disc(&[("00000.jar", jar)]);
+    let got = parse(&mut disc, &udf).expect("labels");
+    assert_eq!(got.labels.len(), 1);
+}

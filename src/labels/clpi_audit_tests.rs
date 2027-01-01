@@ -592,3 +592,24 @@ fn a_unioned_stream_is_audited_against_the_clip_that_carries_it() {
         ]
     );
 }
+
+// An unreadable clip file compares nothing: it is not evidence of an MPLS-only stream.
+#[test]
+fn a_damaged_clpi_gives_no_rows() {
+    use crate::consts::coding_type as c;
+    let mpls = build_mpls(b"00001", 0x1100, c::TRUEHD, b"eng");
+    let a = audit_one(vec![0; 16], mpls);
+    assert!(a.rows.is_empty(), "{:?}", a.rows);
+}
+
+#[test]
+fn interactive_graphics_are_not_orphans() {
+    use crate::consts::coding_type as c;
+    let clpi = super::super::clpi_orphan_tests::build_clpi(&[
+        (0x1100, c::TRUEHD, "eng"),
+        (0x1400, c::IG, ""),
+    ]);
+    let mpls = build_mpls(b"00001", 0x1100, c::TRUEHD, b"eng");
+    let a = audit_one(clpi, mpls);
+    assert_eq!(a.class_counts(), (0, 0, 1, 0), "{:?}", a.rows);
+}

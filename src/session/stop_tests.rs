@@ -383,3 +383,51 @@ fn stop_during_bring_up_fault_silence_is_halted() {
     assert_eq!(cdbs[0], vec![0u8; 6]);
     assert!(is_allow(&cdbs[1]), "{cdbs:02x?}");
 }
+
+/// Staging a drive for a mux that never takes it leaves it ejectable.
+#[test]
+fn a_staged_drive_can_still_be_ejected() {
+    let (t, fake) = FakeTransport::new();
+    let mut s = DiscSession::from_drive(Drive::from_transport(Box::new(t)));
+    s.stage_drive_as_reader();
+    s.finish(Finish::Eject).expect("eject the staged drive");
+    let cdbs = fake.cdbs();
+    assert!(is_eject(cdbs.last().expect("a CDB")), "{cdbs:02x?}");
+}
+
+#[test]
+fn progress_attached_after_staging_reaches_the_drive() {
+    let (t, _fake) = FakeTransport::new();
+    let t = t.with_image(vec![0u8; 2048 * 4]);
+    let mut s = DiscSession::from_drive(Drive::from_transport(Box::new(t)));
+    s.stage_drive_as_reader();
+    let progress = Liveness::new();
+    s.attach_progress(&progress);
+    let before = progress.get();
+    let mut buf = vec![0u8; 2048];
+    let source = s.source_mut().expect("the staged drive");
+    source.read_sectors(0, 1, &mut buf, false).expect("read");
+    assert!(progress.get() > before);
+}
+
+/// A rescan that fails proves nothing about the disc in the drive: the old one goes.
+#[test]
+fn a_failed_rescan_drops_the_old_disc() {
+    use crate::disc::scan_order_tests::scannable_drive;
+    let (t, _fake) = FakeTransport::new();
+    let mut s = DiscSession::from_drive(Drive::from_transport(Box::new(t)));
+    for scan in [
+        DiscSession::scan as fn(&mut DiscSession, ScanOptions) -> Result<&Disc>,
+        DiscSession::scan_with,
+    ] {
+        s.drive = Some(scannable_drive());
+        assert!(scan(&mut s, ScanOptions::default()).is_ok());
+        s.drive = Some(Drive::from_transport(Box::new(
+            FakeTransport::new()
+                .0
+                .rule(|_| true, crate::test_util::FakeMode::Fault),
+        )));
+        assert!(scan(&mut s, ScanOptions::default()).is_err());
+        assert!(s.disc().is_none());
+    }
+}

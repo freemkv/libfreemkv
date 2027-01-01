@@ -326,3 +326,45 @@ fn stage_drive_as_reader_is_idempotent() {
         "the reader staged by the first call survives a redundant second call"
     );
 }
+
+// Zeros below LBA 9000; from there, units flagged encrypted that show one sync byte each.
+struct ClearLeader;
+impl SectorSource for ClearLeader {
+    fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], _: bool) -> Result<usize> {
+        let len = usize::from(count) * 2048;
+        for (sector, chunk) in (lba..).zip(buf[..len].chunks_mut(2048)) {
+            if sector < 9_000 {
+                chunk.fill(0);
+                continue;
+            }
+            chunk.fill(0xC0);
+            if (sector - 9_000) % 3 == 0 {
+                chunk[4] = 0x47;
+            }
+        }
+        Ok(len)
+    }
+}
+
+// A keyless AACS disc whose one title has these `(start LBA, sectors)` extents.
+fn disc_with_extents(extents: &[(u32, u32)]) -> Disc {
+    let mut title = crate::disc::DiscTitle::empty();
+    title.size_bytes = 1;
+    title.extents = extents
+        .iter()
+        .map(|&(start_lba, sector_count)| crate::disc::Extent {
+            start_lba,
+            sector_count,
+        })
+        .collect();
+    let mut disc = aacs_disc();
+    disc.titles = vec![title];
+    disc
+}
+
+#[test]
+fn folder_verdict_sees_encryption_behind_a_clear_leader() {
+    let mut disc = disc_with_extents(&[(3_000, 60), (9_000, 900)]);
+    apply_folder_encryption_verdict(&mut ClearLeader, &mut disc).expect("verdict");
+    assert!(disc.encrypted);
+}
