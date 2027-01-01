@@ -830,11 +830,7 @@ fn video_timing_derive_subtracts_the_minimum_pts_not_adds_it() {
 /// mutated `/` would survive a `sample_dur == 1` fixture for free.
 #[test]
 fn video_timing_total_duration_multiplies_count_by_sample_duration() {
-    let timing = VideoTiming {
-        timescale: 24_000,
-        sample_dur: 1001,
-        cts: vec![0, 1001, 2002, 3003],
-    };
+    let timing = VideoTiming::new(24_000, 1001, vec![0, 1001, 2002, 3003]);
     assert_eq!(timing.total_duration(), 4 * 1001);
 }
 
@@ -842,11 +838,7 @@ fn video_timing_total_duration_multiplies_count_by_sample_duration() {
 /// not 1, so `*` and `/` disagree.
 #[test]
 fn video_timing_ctts_subtracts_index_times_sample_duration() {
-    let timing = VideoTiming {
-        timescale: 25,
-        sample_dur: 2,
-        cts: vec![0, 4, 2],
-    };
+    let timing = VideoTiming::new(25, 2, vec![0, 4, 2]);
     // [0 - 0*2, 4 - 1*2, 2 - 2*2] = [0, 2, -2].
     assert_eq!(timing.ctts(), vec![0, 2, -2]);
 }

@@ -740,6 +740,10 @@ struct VideoTiming {
     timescale: u32,
     sample_dur: u32,
     cts: Vec<i64>,
+    /// Every frame sits within half a frame of `i * sample_dur`.
+    constant: bool,
+    /// Decode times: `i * sample_dur` at a constant rate, else the PTS in order.
+    dts: Vec<i64>,
 }
 
 impl VideoTiming {
@@ -756,51 +760,43 @@ impl VideoTiming {
                 })
                 .collect()
         };
-        let mut timing = Self {
-            timescale,
-            sample_dur,
-            cts: cts_at(timescale),
-        };
+        let timing = Self::new(timescale, sample_dur, cts_at(timescale));
         // A whole-fps timescale cannot express any other frame duration.
-        if timing.timescale < 1000 && !timing.is_constant_rate() {
-            timing.timescale *= 1000;
-            timing.sample_dur = timing.sample_dur.saturating_mul(1000);
-            timing.cts = cts_at(timing.timescale);
+        if timescale < 1000 && !timing.constant {
+            let fine = timescale * 1000;
+            return Self::new(fine, sample_dur.saturating_mul(1000), cts_at(fine));
         }
         timing
     }
-    fn sorted_cts(&self) -> Vec<i64> {
-        let mut sorted = self.cts.clone();
-        sorted.sort_unstable();
-        sorted
-    }
-    // Every frame sits within half a frame of `i * sample_dur`.
-    fn is_constant_rate(&self) -> bool {
-        let d = i64::from(self.sample_dur);
-        self.sorted_cts().iter().enumerate().all(|(i, &c)| {
+    fn new(timescale: u32, sample_dur: u32, cts: Vec<i64>) -> Self {
+        let d = i64::from(sample_dur);
+        let mut dts = cts.clone();
+        dts.sort_unstable();
+        let constant = dts.iter().enumerate().all(|(i, &c)| {
             let off = c.saturating_sub((i as i64).saturating_mul(d));
             off.saturating_abs().saturating_mul(2) <= d
-        })
-    }
-    // Decode times: `i * sample_dur` at a constant rate, else the PTS in order.
-    fn dts(&self) -> Vec<i64> {
-        if self.is_constant_rate() {
-            let d = i64::from(self.sample_dur);
-            (0..self.cts.len())
-                .map(|i| (i as i64).saturating_mul(d))
-                .collect()
-        } else {
-            self.sorted_cts()
+        });
+        if constant {
+            for (i, t) in dts.iter_mut().enumerate() {
+                *t = (i as i64).saturating_mul(d);
+            }
+        }
+        Self {
+            timescale,
+            sample_dur,
+            cts,
+            constant,
+            dts,
         }
     }
     // Decode durations; the last frame lasts one nominal frame.
     fn durs(&self) -> Vec<u32> {
-        let dts = self.dts();
-        let mut durs: Vec<u32> = dts
+        let mut durs: Vec<u32> = self
+            .dts
             .windows(2)
             .map(|w| w[1].saturating_sub(w[0]).clamp(0, i64::from(u32::MAX)) as u32)
             .collect();
-        if !dts.is_empty() {
+        if !self.dts.is_empty() {
             durs.push(self.sample_dur);
         }
         durs
@@ -817,8 +813,8 @@ impl VideoTiming {
     fn ctts(&self) -> Vec<i32> {
         self.cts
             .iter()
-            .zip(self.dts())
-            .map(|(&c, d)| {
+            .zip(&self.dts)
+            .map(|(&c, &d)| {
                 c.saturating_sub(d)
                     .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
             })
