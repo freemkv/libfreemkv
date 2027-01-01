@@ -3473,3 +3473,45 @@ fn only_titles_sharing_over_half_their_sectors_are_versions() {
         );
     }
 }
+
+// `alternates_vts` with cell 100-129 of titles 1, 2 and 7 interleaved, as a three-unit chain.
+// Returns the disc, its filesystem and the title set's VOB start.
+fn interleaved_alternates() -> (MemDisc, crate::udf::UdfFs, u32) {
+    let (mut vts, at) = alternates_vts();
+    vts[at[0] + 240] = 0x04;
+    vts[at[1] + 240] = 0x04;
+    vts[at[6] + 240 + 24] = 0x04;
+    let mut disc = MemDisc::new();
+    let udf = build_video_ts_fs(
+        &mut disc,
+        &[
+            FileSpec {
+                name: "VIDEO_TS.IFO".into(),
+                icb_lba: 60,
+                data_lba: 5000,
+                contents: eight_titles_vmg(),
+            },
+            FileSpec {
+                name: "VTS_01_0.IFO".into(),
+                icb_lba: 62,
+                data_lba: 6000,
+                contents: vts,
+            },
+        ],
+    );
+    let base = PART_START + 6000 + 100;
+    nav_pack(&mut disc, base + 100, 4, 10);
+    nav_pack(&mut disc, base + 110, 4, 10);
+    nav_pack(&mut disc, base + 120, 4, 0xFFFF_FFFF);
+    (disc, udf, base)
+}
+
+#[test]
+fn an_interleaved_chain_is_read_once_per_scan() {
+    use crate::udf::fixture::{FaultyDisc, bad_sector};
+    let (disc, udf, base) = interleaved_alternates();
+    let mut reader = FaultyDisc::new(disc, &[], bad_sector, 0);
+    Disc::scan_dvd_titles(&mut reader, &udf, None).expect("scan");
+    let reads = reader.reads.iter().filter(|&&lba| lba == base + 100);
+    assert_eq!(reads.count(), 1);
+}

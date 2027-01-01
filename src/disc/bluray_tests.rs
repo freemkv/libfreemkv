@@ -3457,3 +3457,209 @@ fn a_hanging_sector_under_the_labels_or_the_navigation_keeps_the_titles() {
         assert!(matches!(r, Err(Error::Halted)), "{lba}: {r:?}");
     }
 }
+
+// One playlist of `items` one-second play items, all naming clip 00001.
+fn repeated_clip_mpls(items: usize) -> Vec<u8> {
+    let items: Vec<PiSpec> = (0..items)
+        .map(|_| PiSpec {
+            clip_id: *b"00001",
+            in_time: 0,
+            out_time: 45000,
+        })
+        .collect();
+    build_mpls(&items, (0, 0, 0, 0, 0, 0, 0, 0), &[], &[])
+}
+
+#[test]
+fn a_scan_holds_a_bounded_number_of_records() {
+    let mut disc = MemDisc::new();
+    let udf = make_bdmv_fs(&mut disc, &[("00001", 100, 400, 5000)]);
+    let mpls = repeated_clip_mpls(2000);
+    let mut memo = ClipMemo::new(&udf);
+    let mut complete = true;
+    let (mut titles, mut clips) = (0usize, 0usize);
+    for _ in 0..40 {
+        let title = Disc::parse_playlist_memo(
+            &mut disc,
+            &udf,
+            "00001.mpls",
+            &mpls,
+            &mut memo,
+            &mut complete,
+        )
+        .expect("scan");
+        if let Some(t) = title {
+            titles += 1;
+            clips += t.clips.len();
+        }
+    }
+    assert!(titles > 0);
+    assert!(clips * std::mem::size_of::<Clip>() <= 4 << 20, "{clips}");
+    assert!(!complete);
+}
+
+#[test]
+fn a_clip_without_extents_is_logged_and_holds_the_roster() {
+    let mut disc = MemDisc::new();
+    let udf = make_bdmv_fs(
+        &mut disc,
+        &[("00001", 0, 4000, 5000), ("00002", 500, 2000, 9000)],
+    );
+    let pi = |c: &[u8; 5], i: u32| PiSpec {
+        clip_id: *c,
+        in_time: i * 60 * 45000,
+        out_time: (i + 1) * 60 * 45000,
+    };
+    let mpls = build_mpls(
+        &[pi(b"00001", 0), pi(b"00002", 1)],
+        (0, 0, 0, 0, 0, 0, 0, 0),
+        &[],
+        &[],
+    );
+    let mut memo = ClipMemo::new(&udf);
+    let mut complete = true;
+    let (title, events) = crate::testlog::capture(|| {
+        Disc::parse_playlist_memo(
+            &mut disc,
+            &udf,
+            "00001.mpls",
+            &mpls,
+            &mut memo,
+            &mut complete,
+        )
+        .expect("scan")
+    });
+    assert!(title.is_some());
+    assert!(!complete);
+    let code = format!("E{}", crate::error::E_UDF_NO_USABLE_EXTENT);
+    assert!(
+        events.iter().any(|e| e.level == tracing::Level::WARN
+            && e.message() == code
+            && e.field("clip") == Some("\"00001\"")),
+        "{events:?}"
+    );
+}
+
+// Twenty playlists over a clip with one bad sector: it is read at most eight times, and
+// every lost title is still logged.
+#[test]
+fn a_failing_clip_file_is_read_at_most_eight_times() {
+    // The clip's `.clpi` data, then its stream file's ICB.
+    for lba in [PART_START + 6000, PART_START + 100] {
+        let mut disc = MemDisc::new();
+        let udf = make_bdmv_fs(&mut disc, &[("00001", 100, 400, 5000)]);
+        let mut src = FaultyDisc::new(disc, &[lba], bad_sector, 0);
+        let mpls = repeated_clip_mpls(60);
+        let mut memo = ClipMemo::new(&udf);
+        let (_, events) = crate::testlog::capture(|| {
+            for _ in 0..20 {
+                let title = Disc::parse_playlist_memo(
+                    &mut src,
+                    &udf,
+                    "00001.mpls",
+                    &mpls,
+                    &mut memo,
+                    &mut true,
+                )
+                .expect("scan");
+                assert!(title.is_none());
+            }
+        });
+        let reads = src.reads.iter().filter(|&&at| at == lba).count();
+        assert!(reads <= 8, "{lba}: {reads}");
+        let warns = events
+            .iter()
+            .filter(|e| e.level == tracing::Level::WARN && e.field("clip") == Some("\"00001\""));
+        assert_eq!(warns.count(), 20, "{lba}: {events:?}");
+    }
+}
+
+#[test]
+fn sd_video_reports_its_unknown_aspect() {
+    // video_format 1 is 480i, 6 is 1080p.
+    for (format_rate, sd) in [(0x10u8, true), (0x60, false)] {
+        let mut disc = MemDisc::new();
+        let udf = make_bdmv_fs(&mut disc, &[("00001", 100, 400, 5000)]);
+        let mpls = build_mpls(
+            &[PiSpec {
+                clip_id: *b"00001",
+                in_time: 0,
+                out_time: 60 * 45000,
+            }],
+            (1, 0, 0, 0, 0, 0, 0, 0),
+            &[se_raw(0x1011, &[0x1B, format_rate])],
+            &[],
+        );
+        let (title, events) = crate::testlog::capture(|| {
+            Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+                .expect("scan")
+                .expect("title")
+        });
+        assert_eq!(title.video_streams().next().unwrap().display_aspect, None);
+        let warned = events.iter().any(|e| {
+            e.level == tracing::Level::WARN
+                && e.field("pid") == Some("4113")
+                && e.field("secondary") == Some("false")
+        });
+        assert_eq!(warned, sd, "{events:?}");
+    }
+}
+
+#[test]
+fn a_title_full_of_ampersands_decodes_in_linear_time() {
+    let s = "&".repeat(1 << 20);
+    let t = std::time::Instant::now();
+    assert!(xml_text_decode(&s) == s);
+    assert!(t.elapsed().as_secs() < 5);
+}
+
+// `/BDMV/META/DL` holding `files`, the n-th one's data at LBA `50000 + 10n`.
+fn meta_fs(disc: &mut MemDisc, files: &[(&str, &str)]) -> udf::UdfFs {
+    let files: Vec<FileSpec> = files
+        .iter()
+        .enumerate()
+        .map(|(i, (name, di_name))| {
+            let xml = format!("<x><di:name>{di_name}</di:name></x>").into_bytes();
+            file_with(name, 104 + i as u32, 50000 + i as u32 * 10, xml, false)
+        })
+        .collect();
+    let dir = |name: &str, icb_lba: u32, files: Vec<FileSpec>, subdirs: Vec<DirSpec>| DirSpec {
+        name: name.to_string(),
+        icb_lba,
+        dir_data_lba: icb_lba + 1,
+        files,
+        subdirs,
+    };
+    let dl = dir("DL", 30, files, vec![]);
+    let meta = dir("META", 28, Vec::new(), vec![dl]);
+    let bdmv = dir("BDMV", 20, Vec::new(), vec![meta]);
+    let root = dir("", 10, Vec::new(), vec![bdmv]);
+    build_udf_skeleton(disc, 10);
+    lay_dir(disc, &root);
+    udf::read_filesystem(disc).expect("fs")
+}
+
+#[test]
+fn read_meta_title_falls_back_past_an_unusable_english_file() {
+    // A placeholder in the English file.
+    let mut disc = MemDisc::new();
+    let udf = meta_fs(
+        &mut disc,
+        &[("bdmt_eng.xml", "Blu-ray"), ("bdmt_deu.xml", "Der Film")],
+    );
+    assert_eq!(
+        Disc::read_meta_title(&mut disc, &udf).as_deref(),
+        Some("Der Film")
+    );
+    // An unreadable English file.
+    let mut disc = MemDisc::new();
+    let udf = meta_fs(
+        &mut disc,
+        &[("bdmt_eng.xml", "The Film"), ("bdmt_deu.xml", "Der Film")],
+    );
+    let mut src = FaultyDisc::new(disc, &[PART_START + 50000], bad_sector, 0);
+    assert_eq!(
+        Disc::read_meta_title(&mut src, &udf).as_deref(),
+        Some("Der Film")
+    );
+}

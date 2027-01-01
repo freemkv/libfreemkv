@@ -1442,3 +1442,28 @@ fn a_source_that_cannot_give_host_certs_costs_only_its_own() {
     let tags: Vec<u8> = certs.iter().map(|c| c.private_key[0]).collect();
     assert_eq!(tags, [1, 2]);
 }
+
+// A certificate that cannot be read leaves the bus-encryption flag a guess: the log says so.
+#[test]
+fn an_unreadable_cert_is_said_in_the_verdict() {
+    use crate::udf::fixture::{FaultyDisc, bad_sector};
+    let (disc, udf) = disc_with_cert(0x00, false);
+    let mut src = FaultyDisc::new(disc, &[PART_START + 6000], bad_sector, 0);
+    let (_, events) = crate::testlog::capture(|| {
+        let cap = capture(&mut src, &udf, CaptureFrom::Live).expect("capture");
+        resolve_aacs(cap, &BusOutcome::Handshake(hs_with(false, None)))
+    });
+    assert!(
+        events.iter().any(|e| e.level == tracing::Level::WARN
+            && e.field("phase") == Some("aacs_capture")
+            && e.message().contains("not bus-encrypted")),
+        "{events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.field("phase") == Some("aacs_verdict")
+                && e.field("cert_known") == Some("false")),
+        "{events:?}"
+    );
+}

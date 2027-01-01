@@ -191,3 +191,50 @@ fn a_halted_probe_asserts_nothing() {
     halt.cancel();
     assert_eq!(probed(&sectors, &[0x20], Some(&halt)), vec![false]);
 }
+
+// A reader of zeros that counts the sectors it serves.
+#[derive(Default)]
+struct CountingZeros(u32);
+impl SectorSource for CountingZeros {
+    fn read_sectors(
+        &mut self,
+        _lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        _recovery: bool,
+    ) -> crate::error::Result<usize> {
+        self.0 += u32::from(count);
+        let n = usize::from(count) * SECTOR_BYTES;
+        buf[..n].fill(0);
+        Ok(n)
+    }
+}
+
+// Probes one title per extent list with one cache: sectors read, and the warnings.
+fn probe_titles(lists: &[Vec<(u32, u32)>]) -> (u32, usize) {
+    let mut reader = CountingZeros::default();
+    let mut cache = DvdForcedProbeCache::default();
+    let (_, events) = crate::testlog::capture(|| {
+        for list in lists {
+            let extents = list.iter().map(|&(start_lba, sector_count)| Extent {
+                start_lba,
+                sector_count,
+            });
+            let mut title = DiscTitle {
+                content_format: crate::disc::ContentFormat::DvdPs,
+                streams: vec![vobsub(0x20)],
+                extents: extents.collect(),
+                ..DiscTitle::empty()
+            };
+            probe_and_set_forced(&mut reader, &mut title, &mut cache, None);
+        }
+    });
+    let warns = events.iter().filter(|e| e.level == tracing::Level::WARN);
+    (reader.0, warns.count())
+}
+
+#[test]
+fn decoy_titles_do_not_each_cost_a_full_probe() {
+    let lists: Vec<_> = (0..5).map(|i| vec![(0, 2048), (10_000 + i, 1)]).collect();
+    assert_eq!(probe_titles(&lists), (3 * 2049, 1));
+}
