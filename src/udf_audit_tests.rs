@@ -1255,3 +1255,29 @@ fn a_backup_anchor_mounts_an_image_whose_sector_256_fails() {
         read_filesystem(&mut src).unwrap_or_else(|e| panic!("anchor at {at}: {e:?}"));
     }
 }
+
+#[test]
+fn content_files_keep_their_order_when_entries_are_shared() {
+    let ssif = DirEntry {
+        name: "SSIF".into(),
+        is_dir: true,
+        meta_lba: 52,
+        size: 0,
+        entries: vec![file("00001.ssif", 100)],
+    };
+    let fs = stream_fs(vec![file("00002.m2ts", 100), file("00001.m2ts", 101), ssif]);
+    let files = crate::whole_disc::content_files_in(&fs, &mut GenReader::new(1)).expect("files");
+    assert_eq!(files, vec![vec![(101_000, 1)], vec![(100_000, 1)]]);
+}
+
+// A source that states no size is a live drive: its failed read ends the mount.
+#[test]
+fn a_failed_anchor_read_of_a_drive_ends_the_mount() {
+    use fixture::{FaultyDisc, failed_read_call};
+    let mut disc = empty_root_disc();
+    disc.put_bytes(4_999, &anchor(4_999, None, None));
+    let mut src = FaultyDisc::new(disc, &[256], failed_read_call, 0);
+    let got = read_filesystem_sized(&mut src, 5_000).map(|_| ());
+    assert!(matches!(got, Err(Error::IoError { .. })), "{got:?}");
+    assert_eq!(src.reads, [256]);
+}
