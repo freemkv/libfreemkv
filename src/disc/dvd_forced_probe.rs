@@ -74,7 +74,7 @@ pub(crate) fn spu_start(spu: &[u8]) -> Option<SpuStart> {
                 0x05 => 6,
                 0x06 => 4,
                 // CHG_COLCON: a size word counting itself, then its parameters.
-                0x07 => word(pos)?,
+                0x07 => word(pos).filter(|&n| n >= 2)?,
                 CMD_END => break,
                 _ => return None,
             };
