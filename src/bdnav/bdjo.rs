@@ -22,11 +22,11 @@
 pub(crate) struct BdjoApp {
     /// `application_control_code`: 1 = AUTOSTART, 2 = PRESENT.
     pub control_code: u8,
-    /// `base_directory` — the primary jar id (e.g. "00000"), naming
-    /// `/BDMV/JAR/<base_directory>.jar`.
+    /// `base_directory`: the primary jar ("00000" is `/BDMV/JAR/00000.jar`), optionally followed
+    /// by a directory inside it ("00000/app").
     pub base_directory: String,
-    /// `classpath_extension` — additional `;`-separated jar ids on the
-    /// classpath, or empty.
+    /// `classpath_extension`: further `;`-separated classpath entries, or empty. "/00002/dir" is
+    /// a directory in another jar; without the leading "/" it is one in the base jar.
     pub classpath_extension: String,
     /// `initial_class` — the autostart Xlet's fully-qualified class name
     /// (e.g. "com.foxbd.StandardMenuXlet").
@@ -39,23 +39,31 @@ impl BdjoApp {
         self.control_code == AUTOSTART
     }
 
-    /// The jar ids that make up this app's classpath: `base_directory` first,
-    /// then each `;`-separated `classpath_extension` entry. Empty tokens are
-    /// dropped. These name `/BDMV/JAR/<id>.jar`.
+    /// The jars of this app's classpath, `base_directory`'s first, each once: the `<id>` of
+    /// `/BDMV/JAR/<id>.jar`. As libbluray's `BDJClassLoader.translateClassPath`: the first five
+    /// characters of a path name the jar, the rest is a directory in it. Shorter names no jar.
     pub fn jar_ids(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        let base = self.base_directory.trim();
-        if !base.is_empty() {
-            out.push(base.to_string());
-        }
-        for part in self.classpath_extension.split(';') {
-            let part = part.trim();
-            if !part.is_empty() && !out.iter().any(|e| e == part) {
-                out.push(part.to_string());
+        let mut out: Vec<String> = Vec::new();
+        // An entry without a leading "/" is a directory in the base jar: no further jar.
+        let others = self
+            .classpath_extension
+            .split(';')
+            .filter_map(|part| part.trim().strip_prefix('/'));
+        for path in std::iter::once(self.base_directory.trim()).chain(others) {
+            if let Some(id) = jar_of(path)
+                && !out.contains(&id)
+            {
+                out.push(id);
             }
         }
         out
     }
+}
+
+// The jar a classpath names: its first five characters.
+fn jar_of(path: &str) -> Option<String> {
+    let id: String = path.chars().take(5).collect();
+    (id.chars().count() == 5).then_some(id)
 }
 
 const AUTOSTART: u8 = 1;
