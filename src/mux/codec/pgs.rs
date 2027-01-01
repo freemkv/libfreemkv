@@ -18,7 +18,7 @@ use super::{CodecParser, Frame, PesPacket, pts_to_ns};
 const SEGMENT_PCS: u8 = 0x16;
 const SEGMENT_END: u8 = 0x80;
 // Upper bound on a pending display set's bytes (real sets are well under 1 MB). Past it the
-// rest of the set is dropped up to the next PCS, as for a set whose END is lost.
+// set is dropped, and its segments up to the next PCS with it.
 const MAX_PGS_PENDING_BYTES: usize = 4 * 1024 * 1024;
 // Fallback on-screen dwell (5 s) for a display set whose real end is unknown (EOS
 // trailing set, no-PTS/truncated arms): a None duration on a DefaultDuration-less
@@ -406,8 +406,11 @@ impl CodecParser for PgsParser {
                     if buf.len() + pes.data.len() > MAX_PGS_PENDING_BYTES {
                         // Splicing later segments over the hole would pass a broken set off as
                         // whole.
-                        tracing::warn!(target: "mux", bytes = buf.len(), "PGS: display set over its size cap; the rest of it is dropped");
+                        tracing::warn!(target: "mux", bytes = buf.len(), "PGS: display set over its size cap; it is left out");
+                        self.pending = None;
+                        self.scan_offset = 0;
                         self.skip_to_pcs = true;
+                        self.note_drop("over its size cap");
                         return;
                     }
                     buf.extend_from_slice(&pes.data);
@@ -446,7 +449,7 @@ impl CodecParser for PgsParser {
     fn flush(&mut self) -> Vec<Frame> {
         let dropped = self.dropped;
         if dropped > 0 {
-            tracing::warn!(target: "mux", dropped, "PGS: subtitle display sets left out: cut by lost data, cut short, or without a timestamp");
+            tracing::warn!(target: "mux", dropped, "PGS: subtitle display sets left out: cut by lost data, over the size cap, cut short, or without a timestamp");
         }
         // A set whose END never came is only emitted when the next PCS arrives; at
         // EOS there is no follower, so without this it would be silently dropped.

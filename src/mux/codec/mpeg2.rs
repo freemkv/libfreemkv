@@ -25,6 +25,12 @@ const GOP_CODE: u8 = 0xB8;
 /// Picture start code suffix.
 const PICTURE_CODE: u8 = 0x00;
 
+/// Slice start codes are 0x01..=0xAF (ISO/IEC 13818-2 Table 6-1); 0x00 is a picture.
+const LAST_SLICE_CODE: u8 = 0xAF;
+
+// Most bytes of a sequence header with its extensions and user data kept for CodecPrivate.
+const MAX_SEQ_HEADER_BYTES: usize = 64 * 1024;
+
 /// Picture coding type: I-frame.
 const PICTURE_TYPE_I: u8 = 1;
 
@@ -626,21 +632,33 @@ impl CodecParser for Mpeg2Parser {
     }
 }
 
-// Extract the sequence header (+ B5 extensions) as MKV codecPrivate extradata.
+// The sequence header with its extensions and user data, as MKV CodecPrivate. Past the cap it
+// ends before the unit that crosses it.
 fn extract_seq_header(au: &[u8]) -> Option<Vec<u8>> {
     let b3 = find_code(au, 0, SEQ_HEADER_CODE)?;
-    let mut end = au.len();
-    let mut p = b3 + 4;
-    while let Some(sc) = find_start_code(au, p) {
+    let (mut end, mut last) = (au.len(), b3);
+    while let Some(sc) = find_start_code(au, last + 4) {
         if sc + 3 >= au.len() {
             break;
         }
+        // A slice or a picture (0x00), or a GOP header, ends it.
         let c = au[sc + 3];
-        if c == PICTURE_CODE || c == GOP_CODE {
+        if c <= LAST_SLICE_CODE || c == GOP_CODE {
             end = sc;
             break;
         }
-        p = sc + 4;
+        if sc - b3 > MAX_SEQ_HEADER_BYTES {
+            break;
+        }
+        last = sc;
+    }
+    if end - b3 > MAX_SEQ_HEADER_BYTES {
+        end = if last > b3 {
+            last
+        } else {
+            b3 + MAX_SEQ_HEADER_BYTES
+        };
+        tracing::debug!(target: "mux", bytes = end - b3, "MPEG-2: an oversized sequence header is cut for the track header");
     }
     Some(au[b3..end].to_vec())
 }
