@@ -2010,7 +2010,10 @@ fn a_variant_beside_a_codec_hint_states_no_provisional_layout() {
 
 #[test]
 fn a_secondary_dts_express_track_keeps_its_name() {
-    for (secondary, want) in [(true, "DTS Express"), (false, "DTS-HD High Resolution 2.0")] {
+    for (secondary, want) in [
+        (true, "DTS Express 2.0"),
+        (false, "DTS-HD High Resolution 2.0"),
+    ] {
         let mut stream = audio(0x1A00, Codec::DtsHdHr, AudioChannels::Stereo, "eng");
         if let Stream::Audio(a) = &mut stream {
             a.secondary = secondary;

@@ -424,3 +424,30 @@ fn a_jar_over_64_mib_is_parsed_in_place() {
     let got = parse(&mut disc, &udf).expect("labels");
     assert_eq!(got.labels.len(), 1);
 }
+
+#[test]
+fn labels_from_a_partly_read_disc_are_not_high_confidence() {
+    use super::super::Confidence;
+    let class = |n: u8| {
+        let text = format!("LTextField,Audio{n},English,Fontstrip_Composite,296,763");
+        build_class(&[text.as_str()])
+    };
+    let good = build_jar_bytes(&[("com/dbp/A.class", class(1)), ("com/dbp/B.class", class(2))]);
+    let mut damaged = good.clone();
+    // One byte of the second class: its CRC no longer matches.
+    let at = memchr::memmem::rfind(&damaged, b"Audio2").expect("class B");
+    damaged[at] ^= 1;
+    for (jars, count, want) in [
+        (vec![("00000.jar", good.clone())], 2, Confidence::High),
+        (vec![("00000.jar", damaged)], 1, Confidence::Medium),
+        (
+            vec![("00000.jar", b"junk".to_vec()), ("00001.jar", good)],
+            2,
+            Confidence::Medium,
+        ),
+    ] {
+        let (mut disc, udf) = jar_disc(&jars);
+        let r = parse(&mut disc, &udf).expect("labels");
+        assert_eq!((r.labels.len(), r.confidence), (count, want));
+    }
+}
