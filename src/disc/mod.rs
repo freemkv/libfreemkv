@@ -2971,13 +2971,10 @@ impl Disc {
                 &crate::aacs::role_paths(udf_fs, crate::aacs::AacsRole::Mkb),
                 |p| udf_fs.read_file_prefix(reader, p, want),
             )?;
-            // The stream ends inside `buf`, or `buf` is the whole file, or the cap is
-            // reached: done. An unparseable first record (end 0) grows as before.
-            let need = match crate::aacs::mkb::mkb_prefix_end(&buf) {
-                Ok(n) if n > 0 => None,
-                Ok(_) => Some(0),
-                Err(need) => Some(need),
-            };
+            // Done when the walk ended inside `buf`, `buf` is the whole file, or the cap is
+            // reached. A first record that frames nothing ends it too: more bytes do not
+            // change its header.
+            let need = crate::aacs::mkb::mkb_prefix_end(&buf).err();
             let Some(need) = need.filter(|_| buf.len() >= want && want < MAX_BYTES) else {
                 // The prefix buffer is sized for the padded file; release the unused capacity.
                 let mut mkb = crate::aacs::mkb::trim_mkb(buf);
