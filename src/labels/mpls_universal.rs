@@ -238,6 +238,65 @@ pub(crate) fn stash_playlist(name: &str, playlist: crate::mpls::Playlist) {
     });
 }
 
+/// The STN slots of playlist `{id:05}.mpls` that carry a label type, in table order, each with
+/// the stream it is and that stream's language; None when the disc has no readable one.
+pub(super) fn playlist_slots(
+    reader: &mut dyn SectorSource,
+    udf: &UdfFs,
+    id: u32,
+) -> Option<Vec<(StreamLabelType, super::StreamId, String)>> {
+    let file = format!("{id:05}.mpls");
+    let name = &udf
+        .find_dir("/BDMV/PLAYLIST")?
+        .entries
+        .iter()
+        .find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(&file))?
+        .name;
+    // Read, not taken: `parse` still wants the stashed tables.
+    let stashed = STASH.with(|s| {
+        let stash = s.borrow();
+        let p = stash.as_ref()?.by_name.get(name)?;
+        Some(slots_of(p.clips.as_ref(), &p.streams))
+    });
+    if stashed.is_some() {
+        return stashed;
+    }
+    let path = format!("/BDMV/PLAYLIST/{name}");
+    let parsed = udf
+        .read_file(reader, &path)
+        .and_then(|data| crate::mpls::parse(&data));
+    match parsed {
+        Ok(p) => Some(slots_of(StreamClips::of(&p).as_ref(), &p.streams)),
+        Err(e) => {
+            tracing::warn!(file = ?name, error_code = e.code(), "playlist cannot be read");
+            None
+        }
+    }
+}
+
+fn slots_of(
+    clips: Option<&StreamClips>,
+    streams: &[crate::mpls::StreamEntry],
+) -> Vec<(StreamLabelType, super::StreamId, String)> {
+    let Some(clips) = clips else {
+        return Vec::new();
+    };
+    streams
+        .iter()
+        .filter_map(|entry| {
+            let id = super::StreamId {
+                clip_id: clips.clip(entry.pid).to_string(),
+                pid: entry.pid,
+            };
+            Some((
+                label_type_for(entry)?,
+                id,
+                normalize_language(&entry.language),
+            ))
+        })
+        .collect()
+}
+
 fn take_stashed(name: &str) -> Option<PlaylistStreams> {
     STASH.with(|s| s.borrow_mut().as_mut()?.by_name.remove(name))
 }

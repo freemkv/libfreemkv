@@ -5,9 +5,12 @@
 //!
 //! Stream labels are ordinal references into enum classes obfuscated per-disc, so parsing
 //! matches each enum's `<clinit>` shape rather than class names.
+//!
+//! The binding class builds one wrapper per playlist: its first int is the playlist number,
+//! and each stream's first int is its STN slot there. Labels bind to that playlist's streams.
 
 use super::class_reader::{
-    ACONST_NULL, ALOAD, ALOAD_3, ANEWARRAY, ARRAYLENGTH, ASTORE, ASTORE_3, ATHROW, BIPUSH,
+    AASTORE, ACONST_NULL, ALOAD, ALOAD_3, ANEWARRAY, ARRAYLENGTH, ASTORE, ASTORE_3, ATHROW, BIPUSH,
     CHECKCAST, ClassFile, CodeAttribute, ConstantPool, CpInfo, D2L, DALOAD, DCMPG, DCONST_0,
     DCONST_1, DLOAD, DLOAD_0, DLOAD_3, DNEG, DREM, DUP, DUP_X1, DUP_X2, DUP2, DUP2_X1, DUP2_X2,
     F2D, F2L, FLOAD, GETFIELD, GETSTATIC, GOTO, GOTO_W, I2D, I2L, I2S, IADD, IALOAD, IASTORE,
@@ -21,6 +24,7 @@ use super::class_reader::{
 use super::{LabelPurpose, LabelQualifier, ParseResult, StreamLabel, StreamLabelType, jar, vocab};
 use crate::sector::SectorSource;
 use crate::udf::UdfFs;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -46,7 +50,7 @@ fn parse_with_budget(
     // Matching below is studio-agnostic, so this is informational only (logged).
     let studio = detect_studio(reader, udf);
 
-    jar::for_each_jar(reader, udf, |entry_name, archive| {
+    let found = jar::for_each_jar(reader, udf, |entry_name, archive| {
         if !jar::has_path_prefix(archive, "com/bydeluxe/") {
             return None;
         }
@@ -101,6 +105,8 @@ fn parse_with_budget(
 
         // Phase D — decode each binding class's <clinit>.
         let mut streams: Vec<Construction> = Vec::new();
+        let mut arrays: Vec<Vec<usize>> = Vec::new();
+        let mut titles: Vec<TitleTables> = Vec::new();
         let mut drift = 0usize;
         for (name, _) in &binding_classes {
             // Cross-class union is bounded by the same cap as each walk.
@@ -110,6 +116,22 @@ fn parse_with_budget(
             }
             let mut decoded = decode_binding_in(&mut classes, name, &master_table, &mut budget);
             drift = drift.saturating_add(decoded.drift);
+            // Each walk numbers its own constructions and arrays: move both past the union.
+            let (built, made) = (streams.len(), arrays.len());
+            arrays.extend(decoded.arrays.into_iter().map(|a| {
+                a.into_iter()
+                    .map(|i| i.saturating_add(built))
+                    .collect::<Vec<_>>()
+            }));
+            for mut title in decoded.titles {
+                if titles.len() >= MAX_TITLES {
+                    break;
+                }
+                for id in &mut title.arrays {
+                    *id += made;
+                }
+                titles.push(title);
+            }
             decoded.constructions.truncate(room);
             streams.extend(decoded.constructions);
         }
@@ -121,8 +143,8 @@ fn parse_with_budget(
             return None;
         }
 
-        let labels = interpret_streams(&streams, &master_table);
-        if labels.is_empty() {
+        let running = interpret(&streams, &slot_kinds(&streams), &master_table);
+        if running.is_empty() {
             tracing::warn!(
                 jar = ?entry_name,
                 streams = streams.len(),
@@ -131,35 +153,91 @@ fn parse_with_budget(
             );
             return None;
         }
-        tracing::info!(
-            jar = ?entry_name,
-            studio = ?studio,
-            audio = labels.iter().filter(|l| l.stream_type == StreamLabelType::Audio).count(),
-            subtitle = labels.iter().filter(|l| l.stream_type == StreamLabelType::Subtitle).count(),
-            "deluxe emitted labels",
+        Some(Found {
+            jar: entry_name.to_string(),
+            streams,
+            arrays,
+            titles,
+            master: master_table,
+            running,
+            drift,
+            lost: sweep.unusable(),
+        })
+    });
+    rate(reader, udf, found?, studio, budget)
+}
+
+// What one jar's walk found, before the disc's playlists are read.
+struct Found {
+    jar: String,
+    streams: Vec<Construction>,
+    arrays: Vec<Vec<usize>>,
+    titles: Vec<TitleTables>,
+    master: MasterEnumTable,
+    /// The union of `streams` read as one list.
+    running: Vec<(StreamLabel, Option<i32>)>,
+    drift: usize,
+    lost: usize,
+}
+
+// Binds the title lists to their playlists and rates the result.
+fn rate(
+    reader: &mut dyn SectorSource,
+    udf: &UdfFs,
+    found: Found,
+    studio: Option<String>,
+    budget: u64,
+) -> Option<ParseResult> {
+    let (mut labels, exact, covered) = title_labels(
+        &found.streams,
+        &found.arrays,
+        &found.titles,
+        &found.master,
+        |id| super::mpls_universal::playlist_slots(reader, udf, id),
+    );
+    // A type no title lists keeps the list the whole walk gives.
+    let mut running = found.running;
+    running.retain(|(l, _)| !covered[usize::from(super::type_tag(l.stream_type))]);
+    labels.extend(drop_mixed(running));
+    if labels.is_empty() {
+        tracing::warn!(
+            jar = ?found.jar,
+            streams = found.streams.len(),
+            drift = found.drift,
+            "deluxe: no label could be tied to a stream list"
         );
-        // High only when the symbolic walk stayed in sync and no sweep was cut
-        // short: drift can bind a label to the wrong STN slot.
-        if drift > 0 || budget == 0 {
-            tracing::warn!(
-                jar = ?entry_name,
-                drift,
-                budget_spent = budget == 0,
-                "deluxe: bytecode decode was not exact, labels downgraded to low confidence"
-            );
-            return Some(ParseResult::low(labels));
-        }
-        let lost = sweep.unusable();
-        if lost > 0 {
-            tracing::warn!(
-                jar = ?entry_name,
-                lost,
-                "deluxe: unreadable classes, labels may be incomplete"
-            );
-            return Some(ParseResult::medium(labels));
-        }
-        Some(ParseResult::high(labels))
-    })
+        return None;
+    }
+    tracing::info!(
+        jar = ?found.jar,
+        studio = ?studio,
+        audio = labels.iter().filter(|l| l.stream_type == StreamLabelType::Audio).count(),
+        subtitle = labels.iter().filter(|l| l.stream_type == StreamLabelType::Subtitle).count(),
+        "deluxe emitted labels",
+    );
+    // High only when the symbolic walk stayed in sync and no sweep was cut
+    // short: drift can bind a label to the wrong STN slot.
+    if found.drift > 0 || budget == 0 {
+        tracing::warn!(
+            jar = ?found.jar,
+            drift = found.drift,
+            budget_spent = budget == 0,
+            "deluxe: bytecode decode was not exact, labels downgraded to low confidence"
+        );
+        return Some(ParseResult::low(labels));
+    }
+    if found.lost > 0 {
+        tracing::warn!(
+            jar = ?found.jar,
+            lost = found.lost,
+            "deluxe: unreadable classes, labels may be incomplete"
+        );
+        return Some(ParseResult::medium(labels));
+    }
+    if !exact {
+        return Some(ParseResult::medium(labels));
+    }
+    Some(ParseResult::high(labels))
 }
 
 // Reads the studio id from a Deluxe disc's config.xml (`<TitleConfig
@@ -759,6 +837,17 @@ pub(crate) struct Construction {
     pub args: Vec<StackVal>,
 }
 
+/// One title wrapper: the playlist it names and the arrays its constructor took.
+#[derive(Debug, Clone)]
+pub(crate) struct TitleTables {
+    pub playlist: u32,
+    pub arrays: Vec<usize>,
+}
+
+// Cap on the title wrappers kept, and on the arrays of one: real discs have tens and four.
+const MAX_TITLES: usize = 1024;
+const MAX_TITLE_ARRAYS: usize = 8;
+
 /// Symbolic-stack value during binding `<clinit>` walking.
 #[derive(Debug, Clone)]
 pub(crate) enum StackVal {
@@ -775,6 +864,10 @@ pub(crate) enum StackVal {
     /// An uninitialized `new` object — popped by the matching
     /// invokespecial.
     NewObj(Rc<str>),
+    /// An object whose constructor ran: index into the walk's constructions.
+    Built(usize),
+    /// A reference array made here: index into the walk's arrays.
+    Array(usize),
     /// Anything we can't model — stack effect tracked but content
     /// opaque. Lets the walker stay in sync past loads/computed
     /// values it doesn't understand.
@@ -814,6 +907,10 @@ const MAX_CONSTRUCTIONS: usize = 4096;
 pub(crate) struct Decoded {
     /// One per `new X / invokespecial X.<init>` sequence, in bytecode order.
     pub constructions: Vec<Construction>,
+    /// Per array, the constructions stored into it, in order; `usize::MAX` for anything else.
+    pub arrays: Vec<Vec<usize>>,
+    /// The title wrappers, in bytecode order.
+    pub titles: Vec<TitleTables>,
     /// Events where the symbolic stack lost sync with the real one.
     pub drift: usize,
 }
@@ -859,6 +956,8 @@ pub(crate) fn decode_binding_class(class: &ClassFile, master: &MasterEnumTable) 
     ctx.run(&code);
     Decoded {
         constructions: ctx.constructions,
+        arrays: ctx.arrays,
+        titles: ctx.titles,
         drift: ctx.drift,
     }
 }
@@ -873,6 +972,11 @@ struct BindingDecoder<'a> {
     /// in [`run`](Self::run). Zero until then.
     max_stack: usize,
     constructions: Vec<Construction>,
+    /// See [`Decoded::arrays`].
+    arrays: Vec<Vec<usize>>,
+    /// Static fields holding one of `arrays`, by class and field name.
+    statics: HashMap<(&'a str, &'a str), usize>,
+    titles: Vec<TitleTables>,
     /// Count of events where the symbolic stack lost sync (see [`Decoded::drift`]).
     drift: usize,
 }
@@ -885,6 +989,9 @@ impl<'a> BindingDecoder<'a> {
             stack: Vec::new(),
             max_stack: 0,
             constructions: Vec::new(),
+            arrays: Vec::new(),
+            statics: HashMap::new(),
+            titles: Vec::new(),
             drift: 0,
         }
     }
@@ -927,6 +1034,34 @@ impl<'a> BindingDecoder<'a> {
                 },
                 args: Vec::new(),
             });
+        }
+    }
+
+    // A title wrapper was built: keep the playlist it names (its first int) and its arrays.
+    fn title(&mut self, args: &[StackVal]) {
+        if self.titles.len() >= MAX_TITLES {
+            return;
+        }
+        let playlist = args
+            .iter()
+            .find_map(|a| match a {
+                StackVal::Int(n) => Some(*n),
+                _ => None,
+            })
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n <= 99_999);
+        let arrays: Vec<usize> = args
+            .iter()
+            .filter_map(|a| match a {
+                StackVal::Array(array) => Some(*array),
+                _ => None,
+            })
+            .take(MAX_TITLE_ARRAYS)
+            .collect();
+        if let Some(playlist) = playlist
+            && !arrays.is_empty()
+        {
+            self.titles.push(TitleTables { playlist, arrays });
         }
     }
 
@@ -1047,6 +1182,16 @@ impl<'a> BindingDecoder<'a> {
             // Array loads pop (arrayref, index); stores also pop the value.
             LALOAD | DALOAD => self.op(insn, 2, true),
             IALOAD..=SALOAD => self.op(insn, 2, false),
+            AASTORE => {
+                if let [.., StackVal::Array(array), _, value] = self.stack.as_slice() {
+                    let item = match value {
+                        StackVal::Built(i) => *i,
+                        _ => usize::MAX,
+                    };
+                    self.arrays[*array].push(item);
+                }
+                self.pop_values(insn, 3);
+            }
             IASTORE..=SASTORE => self.pop_values(insn, 3),
             // new X — push an uninit-object marker. The matching
             // invokespecial will consume this + the args and emit a
@@ -1096,7 +1241,8 @@ impl<'a> BindingDecoder<'a> {
             // resolve Z to an ordinal and push an EnumRef. Otherwise
             // push an opaque value so we stay in sync.
             GETSTATIC => {
-                let Some(m) = insn.cp_index().and_then(|i| self.pool.member_ref(i)) else {
+                let pool = self.pool;
+                let Some(m) = insn.cp_index().and_then(|i| pool.member_ref(i)) else {
                     self.lost_sync(insn);
                     self.push(StackVal::Unknown);
                     return;
@@ -1109,6 +1255,12 @@ impl<'a> BindingDecoder<'a> {
                     StackVal::Unknown
                 } else if let Some((kind, ordinal)) = self.master.resolve(m.class_name, m.name) {
                     StackVal::EnumRef { kind, ordinal }
+                } else if m.descriptor.starts_with('[')
+                    && m.class_name.len() <= MAX_NAME_BYTES
+                    && m.name.len() <= MAX_NAME_BYTES
+                    && let Some(&array) = self.statics.get(&(m.class_name, m.name))
+                {
+                    StackVal::Array(array)
                 } else {
                     if m.descriptor.starts_with('L') && self.master.names_streams(m.class_name) {
                         self.lost_sync(insn);
@@ -1117,7 +1269,17 @@ impl<'a> BindingDecoder<'a> {
                 };
                 self.push(val);
             }
-            PUTSTATIC => self.pop_values(insn, 1),
+            PUTSTATIC => {
+                let pool = self.pool;
+                if let Some(&StackVal::Array(array)) = self.stack.last()
+                    && let Some(m) = insn.cp_index().and_then(|i| pool.member_ref(i))
+                    && m.class_name.len() <= MAX_NAME_BYTES
+                    && m.name.len() <= MAX_NAME_BYTES
+                {
+                    self.statics.insert((m.class_name, m.name), array);
+                }
+                self.pop_values(insn, 1);
+            }
             GETFIELD => {
                 let Some(m) = insn.cp_index().and_then(|i| self.pool.member_ref(i)) else {
                     self.lost_sync(insn);
@@ -1172,11 +1334,20 @@ impl<'a> BindingDecoder<'a> {
                     Some(StackVal::NewObj(name)) if is_init && *name == *member.class_name => {
                         // Bounded by MAX_CONSTRUCTIONS: an unbounded push here
                         // is ~1 GiB reachable from a crafted `<clinit>`.
-                        if !is_container && self.constructions.len() < MAX_CONSTRUCTIONS {
+                        if is_container {
+                            self.title(&args);
+                        } else if self.constructions.len() < MAX_CONSTRUCTIONS {
+                            let index = self.constructions.len();
                             self.constructions.push(Construction {
                                 binding_type: name.to_string(),
                                 args,
                             });
+                            // The `dup` under the arguments is the object just built.
+                            if let Some(top) = self.stack.last_mut()
+                                && matches!(top, StackVal::NewObj(n) if *n == name)
+                            {
+                                *top = StackVal::Built(index);
+                            }
                         }
                     }
                     // `<clinit>` has no `this`: an `<init>` receiver that is not the
@@ -1210,7 +1381,12 @@ impl<'a> BindingDecoder<'a> {
                 self.push_return(member.descriptor);
             }
             // anewarray / newarray / arraylength / instanceof: pop 1, push a ref or int.
-            ANEWARRAY | NEWARRAY | ARRAYLENGTH | INSTANCEOF => self.op(insn, 1, false),
+            ANEWARRAY => {
+                self.pop_values(insn, 1);
+                self.arrays.push(Vec::new());
+                self.push(StackVal::Array(self.arrays.len() - 1));
+            }
+            NEWARRAY | ARRAYLENGTH | INSTANCEOF => self.op(insn, 1, false),
             MULTIANEWARRAY => {
                 let dims = insn.operands.get(2).copied().unwrap_or(0);
                 self.op(insn, dims as usize, false);
@@ -1349,16 +1525,27 @@ impl MasterEnumTable {
     }
 }
 
-// ── interpret_streams: Constructions → StreamLabels ─────────────────────────
+// ── interpret: Constructions → StreamLabels ─────────────────────────────────
 
-// Converts Phase D's per-construction tuples into StreamLabels (args identified by TYPE not
-// position).
+#[cfg(test)]
 fn interpret_streams(constructions: &[Construction], master: &MasterEnumTable) -> Vec<StreamLabel> {
+    let kinds = slot_kinds(constructions);
+    interpret(constructions, &kinds, master)
+        .into_iter()
+        .map(|(label, _)| label)
+        .collect()
+}
+
+// Converts one list of per-construction tuples into StreamLabels numbered in list order
+// (args identified by TYPE not position), each with the first int its constructor took.
+fn interpret<'c>(
+    constructions: impl IntoIterator<Item = &'c Construction>,
+    slot_kinds: &HashMap<&str, Option<StreamLabelType>>,
+    master: &MasterEnumTable,
+) -> Vec<(StreamLabel, Option<i32>)> {
     let mut audio_idx: u16 = 0;
     let mut sub_idx: u16 = 0;
     let mut out = Vec::new();
-
-    let slot_kinds = slot_kinds(constructions);
 
     for c in constructions {
         let mut lang_ord: Option<u16> = None;
@@ -1397,7 +1584,7 @@ fn interpret_streams(constructions: &[Construction], master: &MasterEnumTable) -
             // A recognisable stream binding still occupies its STN slot and must
             // advance the counter, or renumbering skews every surviving label.
             // `saturating_add` is safe here since no label is produced.
-            match slot_kind(c, slot, &slot_kinds) {
+            match slot_kind(c, slot, slot_kinds) {
                 Some(StreamLabelType::Audio) => audio_idx = audio_idx.saturating_add(1),
                 Some(StreamLabelType::Subtitle) => sub_idx = sub_idx.saturating_add(1),
                 // Not a stream binding (`new StringBuilder` and friends in the
@@ -1413,7 +1600,7 @@ fn interpret_streams(constructions: &[Construction], master: &MasterEnumTable) -
             Some(CodingSlot::Audio) => StreamLabelType::Audio,
             Some(_) => StreamLabelType::Subtitle,
             None if passes_null(c) => StreamLabelType::Subtitle,
-            None => slot_kind(c, None, &slot_kinds).unwrap_or(StreamLabelType::Subtitle),
+            None => slot_kind(c, None, slot_kinds).unwrap_or(StreamLabelType::Subtitle),
         };
         // An unrecognised CodingType of an audio list keeps its name as the codec hint.
         if kind == StreamLabelType::Audio && coding_type.is_none() {
@@ -1477,16 +1664,7 @@ fn interpret_streams(constructions: &[Construction], master: &MasterEnumTable) -
             qualifier = vocab::qualifier(&lang_value);
         }
 
-        if let Some(hint) = stream_idx_hint {
-            tracing::debug!(
-                disc_stream_idx = hint,
-                lang = ?language,
-                binding = ?c.binding_type,
-                "deluxe interpret_streams: disc-authored stream index (not used for stream_number; preserved for diagnostic)"
-            );
-        }
-
-        out.push(StreamLabel {
+        let label = StreamLabel {
             stream_id: None,
             stream_number,
             stream_type,
@@ -1496,10 +1674,208 @@ fn interpret_streams(constructions: &[Construction], master: &MasterEnumTable) -
             qualifier,
             codec_hint,
             variant,
-        });
+        };
+        out.push((label, stream_idx_hint));
     }
 
     out
+}
+
+// One stored array read as a stream list.
+struct Table {
+    kind: StreamLabelType,
+    labels: Vec<StreamLabel>,
+}
+
+// The stream list `array` holds, numbered by the slots its streams state when they state
+// them; else by position, which needs every element. None for anything but one stream list.
+fn table_of(
+    array: &[usize],
+    streams: &[Construction],
+    slot_kinds: &HashMap<&str, Option<StreamLabelType>>,
+    master: &MasterEnumTable,
+) -> Option<Table> {
+    let items = array.iter().filter_map(|&i| streams.get(i));
+    let interpreted = interpret(items, slot_kinds, master);
+    let kind = interpreted.first()?.0.stream_type;
+    if interpreted.iter().any(|(l, _)| l.stream_type != kind) {
+        return None;
+    }
+    let slots: Vec<u16> = interpreted
+        .iter()
+        .filter_map(|&(_, n)| u16::try_from(n?).ok().filter(|&n| n > 0))
+        .collect();
+    let stated = slots.len() == interpreted.len() && slots.windows(2).all(|w| w[0] < w[1]);
+    if !stated && array.iter().any(|&i| i >= streams.len()) {
+        return None;
+    }
+    let mut labels: Vec<StreamLabel> = interpreted.into_iter().map(|(l, _)| l).collect();
+    if stated {
+        for (label, slot) in labels.iter_mut().zip(slots) {
+            label.stream_number = slot;
+        }
+    }
+    Some(Table { kind, labels })
+}
+
+fn same_label(a: &StreamLabel, b: &StreamLabel) -> bool {
+    a.language == b.language
+        && a.purpose == b.purpose
+        && a.qualifier == b.qualifier
+        && a.variant == b.variant
+}
+
+type Slots = Vec<(StreamLabelType, super::StreamId, String)>;
+
+// The labels the title wrappers give: each bound to the stream in its slot of its title's
+// playlist, plus unbound the list every title agrees on. Also whether every list fitted its
+// playlist, and for which types (audio, subtitle) a title had a list.
+fn title_labels(
+    streams: &[Construction],
+    arrays: &[Vec<usize>],
+    titles: &[TitleTables],
+    master: &MasterEnumTable,
+    mut slots_of: impl FnMut(u32) -> Option<Slots>,
+) -> (Vec<StreamLabel>, bool, [bool; 2]) {
+    let kinds = slot_kinds(streams);
+    let mut tables: BTreeMap<usize, Option<Table>> = BTreeMap::new();
+    for &id in titles.iter().flat_map(|t| &t.arrays) {
+        tables.entry(id).or_insert_with(|| {
+            arrays
+                .get(id)
+                .and_then(|a| table_of(a, streams, &kinds, master))
+        });
+    }
+    let mut sorted: Vec<&TitleTables> = titles.iter().collect();
+    sorted.sort_by_key(|t| t.playlist);
+
+    let mut exact = true;
+    let mut used: [Vec<usize>; 2] = Default::default();
+    let mut bound: BTreeMap<(u8, String, u16), Option<StreamLabel>> = BTreeMap::new();
+    // The last playlist asked for, its slots split by type.
+    let mut last: Option<(u32, Option<[Slots; 2]>)> = None;
+    for title in sorted {
+        if last.as_ref().is_none_or(|(id, _)| *id != title.playlist) {
+            let split = slots_of(title.playlist).map(|slots| {
+                let (audio, subtitle): (Slots, Slots) = slots
+                    .into_iter()
+                    .partition(|s| s.0 == StreamLabelType::Audio);
+                [audio, subtitle]
+            });
+            last = Some((title.playlist, split));
+        }
+        let own = last.as_ref().and_then(|(_, split)| split.as_ref());
+        for &id in &title.arrays {
+            let Some(table) = tables.get(&id).and_then(Option::as_ref) else {
+                continue;
+            };
+            let tag = usize::from(super::type_tag(table.kind));
+            used[tag].push(id);
+            let Some(own) = own else {
+                continue;
+            };
+            let own = &own[tag];
+            let slot = |l: &StreamLabel| own.get(usize::from(l.stream_number).checked_sub(1)?);
+            let fits =
+                table.labels.iter().all(|l| {
+                    slot(l).is_some_and(|s| super::languages_compatible(&l.language, &s.2))
+                }) && table
+                    .labels
+                    .iter()
+                    .any(|l| slot(l).is_some_and(|s| super::languages_agree(&l.language, &s.2)));
+            if !fits {
+                exact = false;
+                tracing::debug!(
+                    playlist = title.playlist,
+                    "deluxe: a title's list does not fit its playlist; not bound"
+                );
+                continue;
+            }
+            for label in &table.labels {
+                let Some((_, stream, _)) = slot(label) else {
+                    continue;
+                };
+                let tag = super::type_tag(table.kind);
+                let key = (tag, stream.clip_id.clone(), stream.pid);
+                let full = bound.len() >= MAX_CONSTRUCTIONS;
+                match bound.entry(key) {
+                    Entry::Vacant(e) => {
+                        if !full {
+                            let mut label = label.clone();
+                            label.stream_id = Some(stream.clone());
+                            e.insert(Some(label));
+                        }
+                    }
+                    Entry::Occupied(mut e) => {
+                        if e.get().as_ref().is_some_and(|b| !same_label(b, label)) {
+                            e.insert(None);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let covered = [!used[0].is_empty(), !used[1].is_empty()];
+    let has_bound = [0u8, 1].map(|tag| bound.iter().any(|(k, v)| k.0 == tag && v.is_some()));
+    let mut out: Vec<StreamLabel> = bound.into_values().flatten().collect();
+    for (ids, has_bound) in used.iter().zip(has_bound) {
+        let mut lists = ids
+            .iter()
+            .filter_map(|id| tables.get(id).and_then(Option::as_ref));
+        let Some(first) = lists.next() else {
+            continue;
+        };
+        let unanimous = lists.all(|t| {
+            t.labels.len() == first.labels.len()
+                && t.labels
+                    .iter()
+                    .zip(&first.labels)
+                    .all(|(a, b)| a.stream_number == b.stream_number && same_label(a, b))
+        });
+        if unanimous {
+            out.extend(first.labels.iter().cloned());
+        } else if !has_bound {
+            tracing::warn!(
+                "deluxe: several titles and none names a playlist of this disc; no labels for this type"
+            );
+        }
+    }
+    (out, exact, covered)
+}
+
+// The labels of the union of every construction, less each type whose stated slots restart:
+// that is several lists run together, and its numbering names no stream.
+fn drop_mixed(labels: Vec<(StreamLabel, Option<i32>)>) -> Vec<StreamLabel> {
+    let mixed = [StreamLabelType::Audio, StreamLabelType::Subtitle].map(|kind| {
+        let (mut runs, mut long, mut previous) = (0usize, false, 0i32);
+        for (_, n) in labels.iter().filter(|(l, _)| l.stream_type == kind) {
+            let Some(n) = *n else {
+                return false;
+            };
+            if n == 1 {
+                runs += 1;
+            } else if runs > 0 && previous.checked_add(1) == Some(n) {
+                long = true;
+            } else {
+                return false;
+            }
+            previous = n;
+        }
+        runs > 1 && long
+    });
+    if mixed[0] || mixed[1] {
+        tracing::warn!(
+            audio = mixed[0],
+            subtitle = mixed[1],
+            "deluxe: several stream lists and no title to tell them apart; not labelled"
+        );
+    }
+    labels
+        .into_iter()
+        .map(|(label, _)| label)
+        .filter(|l| !mixed[usize::from(super::type_tag(l.stream_type))])
+        .collect()
 }
 
 // Whether a construction passes `null`, as a subtitle binding may where a CodingType goes.

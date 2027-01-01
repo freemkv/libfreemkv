@@ -761,6 +761,7 @@ pub const FSTORE: u8 = 0x38;
 pub const DSTORE: u8 = 0x39;
 pub const ASTORE: u8 = 0x3A;
 pub const IASTORE: u8 = 0x4F;
+pub const AASTORE: u8 = 0x53;
 pub const SASTORE: u8 = 0x56;
 pub const DCONST_1: u8 = 0x0F;
 pub const POP: u8 = 0x57;
