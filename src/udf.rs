@@ -1863,8 +1863,18 @@ fn charge_dir_sectors(dir_sectors: &mut u32, n: u32, meta: &MetaMap) -> Result<(
     Ok(())
 }
 
-// What one damaged File Entry or folder costs the walk: about 60 end it, as a dying drive's would.
-const DAMAGE_COST: u32 = 256;
+// What one damaged File Entry or folder costs the walk: about 60 end it, as a dying drive's would,
+// or 8 the drive gave no answer for, each of which may be a 60 s timeout.
+fn damage_cost(e: &Error) -> u32 {
+    match e {
+        Error::DiscRead {
+            status: None,
+            sense: None,
+            ..
+        } => 2048,
+        _ => 256,
+    }
+}
 
 // Whether `e` is damage to one sector, which costs one entry of a folder. A Stop, a dead bus, a
 // gone source, a failed call on an image file and a drive that is not ready are not.
@@ -2216,7 +2226,8 @@ fn walk_directory(
                         Ok(size) => size,
                         Err(e)
                             if is_damage(&e)
-                                && charge_dir_sectors(dir_sectors, DAMAGE_COST, meta).is_ok() =>
+                                && charge_dir_sectors(dir_sectors, damage_cost(&e), meta)
+                                    .is_ok() =>
                         {
                             tracing::warn!(target: "freemkv::udf", name = ?entry_name, icb_lba, code = e.code(), "File Entry unreadable; size unknown, listed as 0");
                             unread = true;
@@ -2267,8 +2278,12 @@ fn walk_directory(
                                     || (is_damage(&e)
                                         && *budget <= MAX_TOTAL_DIR_ENTRIES
                                         && *dir_sectors <= MAX_TOTAL_DIR_SECTORS
-                                        && charge_dir_sectors(dir_sectors, DAMAGE_COST, meta)
-                                            .is_ok()) =>
+                                        && charge_dir_sectors(
+                                            dir_sectors,
+                                            damage_cost(&e),
+                                            meta,
+                                        )
+                                        .is_ok()) =>
                             {
                                 tracing::warn!(target: "freemkv::udf", code = e.code(), icb_lba, "subdirectory listed empty");
                                 incomplete.push(icb_lba);

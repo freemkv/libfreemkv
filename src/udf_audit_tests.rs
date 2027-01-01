@@ -1559,6 +1559,32 @@ fn a_walk_survives_one_lost_block_of_file_entries_and_no_failing_drive() {
     assert!(failed < 80, "{failed}");
 }
 
+// Each File Entry the drive gives no answer for may cost a minute: a few end the walk.
+#[test]
+fn a_drive_that_hangs_on_file_entries_ends_the_walk_soon() {
+    fn no_answer() -> Error {
+        Error::DiscRead {
+            sector: 0,
+            status: None,
+            sense: None,
+        }
+    }
+    let mount = |bad: u32| {
+        let at: Vec<u32> = (0..bad).map(|i| PART_START + 100 + i).collect();
+        let mut src = FaultyDisc::new(damaged_stream_disc(40), &at, no_answer, 0);
+        let fs = read_filesystem(&mut src);
+        let mut failed: Vec<u32> = src.reads.clone();
+        failed.retain(|lba| at.contains(lba));
+        failed.sort_unstable();
+        failed.dedup();
+        (fs, failed.len())
+    };
+    assert!(mount(4).0.is_ok());
+    let (fs, failed) = mount(40);
+    assert!(fs.is_err());
+    assert!(failed <= 10, "{failed}");
+}
+
 // Names a folder's list holds but that cannot be listed make the listing incomplete.
 #[test]
 fn entries_that_cannot_be_listed_make_the_listing_incomplete() {
