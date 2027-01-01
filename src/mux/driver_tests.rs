@@ -3929,3 +3929,97 @@ fn a_session_with_an_unreadable_key_file_refuses_ciphertext() {
     let err = r.expect_err("ciphertext muxed");
     assert_eq!(crate::error_code(&err), Some(crate::error::E_NO_DISC_KEY));
 }
+
+// `LateAacStream` whose late track states a codec delay.
+struct DelayedStream {
+    inner: LateAacStream,
+    delay_ns: u64,
+}
+
+impl crate::pes::PesSource for DelayedStream {
+    fn read(&mut self) -> std::io::Result<Option<PesFrame>> {
+        crate::pes::PesSource::read(&mut self.inner)
+    }
+
+    fn info(&self) -> &DiscTitle {
+        &self.inner.info
+    }
+
+    fn track_timing(&self, track: usize) -> crate::pes::TrackTiming {
+        crate::pes::TrackTiming {
+            codec_delay_ns: if track == 1 { self.delay_ns } else { 0 },
+            seek_preroll_ns: 0,
+        }
+    }
+
+    fn codec_private(&self, track: usize) -> Option<Vec<u8>> {
+        crate::pes::PesSource::codec_private(&self.inner, track)
+    }
+}
+
+// `(track, pts)` of each frame a `Recorder` was given.
+type SeenTimes = Arc<std::sync::Mutex<Vec<(usize, i64)>>>;
+
+struct Recorder {
+    info: DiscTitle,
+    seen: SeenTimes,
+}
+
+impl crate::pes::PesSink for Recorder {
+    fn write(&mut self, frame: &PesFrame) -> std::io::Result<()> {
+        self.seen.lock().unwrap().push((frame.track, frame.pts));
+        Ok(())
+    }
+
+    fn finish(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn info(&self) -> &DiscTitle {
+        &self.info
+    }
+}
+
+#[test]
+fn a_codec_delay_comes_off_the_times_of_outputs_without_a_field_for_it() {
+    let first_times = |scheme: &str, delay_ns: u64| {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("{scheme}://{}", dir.path().join("o").display());
+        let src = DelayedStream {
+            inner: LateAacStream::new(),
+            delay_ns,
+        };
+        let seen = SeenTimes::default();
+        let sink = Recorder {
+            info: src.inner.info.clone(),
+            seen: seen.clone(),
+        };
+        TEST_SINK.with(|s| *s.borrow_mut() = Some(Box::new(sink)));
+        mux_to(src, &url);
+        let seen = seen.lock().unwrap();
+        let first = |t: usize| seen.iter().find(|f| f.0 == t).map(|f| f.1);
+        (first(0), first(1))
+    };
+    let late: i64 = 10_000_000_000;
+    assert_eq!(
+        first_times("m2ts", 21_333_333),
+        (Some(0), Some(late - 21_333_333))
+    );
+    assert_eq!(first_times("mkv", 21_333_333), (Some(0), Some(late)));
+    assert_eq!(first_times("m2ts", 2_000_000_000), (Some(0), Some(late)));
+}
+
+// A unit with no whole NAL cannot be framed as Annex B: the output leaves it out and the
+// run counts it.
+#[test]
+fn units_the_output_cannot_frame_are_counted() {
+    for scheme in ["m2ts", "demux"] {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("{scheme}://{}", dir.path().join("o").display());
+        let mut src = LateVideoStream::new();
+        src.frames[5].data = vec![0xFF; 32];
+        let out = mux_to(src, &url);
+        assert!(out.completed, "{scheme}");
+        assert_eq!(out.errors, 1, "{scheme}");
+    }
+}

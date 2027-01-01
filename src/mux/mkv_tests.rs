@@ -7404,3 +7404,26 @@ fn subtitles_beside_a_silent_sound_track_are_written() {
     let starts: Vec<i64> = clusters.iter().zip(&cues).map(|(c, r)| c + r).collect();
     assert_eq!(starts, [0, 50_000]);
 }
+
+// The block times, in 0.1 ms ticks, of one AC-3 track written at `times_ms`.
+fn sound_block_ticks(times_ms: &[i64]) -> Vec<i64> {
+    let shared = Arc::new(Mutex::new(Cursor::new(Vec::new())));
+    let writer = SharedWriter(shared.clone());
+    let mut m = MkvMuxer::new(writer, &[make_audio_track()], None, 0.0, &[]).unwrap();
+    for &ms in times_ms {
+        m.write_frame(0, ms * 1_000_000, true, &[1; 8], None, None)
+            .unwrap();
+    }
+    m.finish().unwrap();
+    let data = shared.lock().unwrap().clone().into_inner();
+    all_block_timestamps(&data).iter().map(|b| b.2).collect()
+}
+
+// Without video the sound itself must open a new epoch where the clock restarts.
+#[test]
+fn sound_alone_goes_on_past_a_clock_reset() {
+    let at = sound_block_ticks(&[9_600_000, 9_601_000, 1_000, 2_000]);
+    assert_eq!(at.len(), 4);
+    assert!(at.windows(2).all(|w| w[1] > w[0]), "{at:?}");
+    assert!(at[3] >= 20_000, "{at:?}");
+}

@@ -51,12 +51,8 @@ fn length_prefixed_converts_to_annex_b() {
 }
 
 #[test]
-fn already_annex_b_passes_through_when_no_lengths_match() {
-    // A buffer < 4 bytes can't parse a length prefix at all →
-    // pass-through path triggers.
-    let raw = [0xAA, 0xBB, 0xCC];
-    let got = length_prefixed_to_annex_b(&raw);
-    assert_eq!(&got[..], &raw[..]);
+fn fewer_bytes_than_a_prefix_give_nothing() {
+    assert!(length_prefixed_to_annex_b(&[0xAA, 0xBB, 0xCC]).is_empty());
 }
 
 #[test]
@@ -304,12 +300,9 @@ fn single_nal_length_prefix() {
 }
 
 #[test]
-fn non_length_prefixed_three_plus_bytes_passes_through() {
-    // 0xFFFFFFFF length with no body: exceeds remaining bytes on the very
-    // first NAL, so parsed_any stays false and the buffer passes through.
+fn a_length_past_the_end_gives_nothing() {
     let raw = [0xFF, 0xFF, 0xFF, 0xFF, 0x11, 0x22];
-    let got = length_prefixed_to_annex_b(&raw);
-    assert_eq!(&got[..], &raw[..], "unparseable → passed through verbatim");
+    assert!(length_prefixed_to_annex_b(&raw).is_empty());
 }
 
 #[test]
@@ -380,19 +373,10 @@ fn two_octet_length_prefixes_convert_instead_of_leaking_raw_bytes() {
     append_length_prefixed_as_annex_b_sized(&mut got, &data, 2);
     assert_eq!(got, want, "2-octet prefixes must be reframed to Annex B");
 
-    // What the 4-octet assumption produced: the raw bytes, verbatim, with no
-    // start code anywhere.
+    // The 4-octet assumption reads a length past the end.
     let mut assumed_four = Vec::new();
     append_length_prefixed_as_annex_b(&mut assumed_four, &data);
-    assert_eq!(
-        assumed_four,
-        data.to_vec(),
-        "the 4-octet assumption leaks the source bytes unconverted"
-    );
-    assert!(
-        !assumed_four.starts_with(&START_CODE),
-        "no start code at all — the video cannot decode"
-    );
+    assert!(assumed_four.is_empty(), "a wrong width finds no NAL");
 }
 
 /// A 1-octet prefix width works the same way, and an out-of-range width
