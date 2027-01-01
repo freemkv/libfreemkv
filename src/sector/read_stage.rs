@@ -276,7 +276,7 @@ impl ExtentWalk {
                 let lost = read_batch_noting(reader, lba, sectors, buf, &mut undecryptable)?;
                 if undecryptable && !self.refused {
                     self.refused = true;
-                    tracing::warn!(target: "freemkv::decrypt", lba, count = sectors, "no held key opens part of this read; its units are tried one by one");
+                    tracing::warn!(target: "freemkv::decrypt", lba, count = sectors, "no held key opens part of this read; each unit that stays closed is zero-filled");
                 }
                 if lost > 0 {
                     self.skip(lba, lost);
