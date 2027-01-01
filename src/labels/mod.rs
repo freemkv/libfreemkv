@@ -58,7 +58,7 @@ pub struct StreamId {
 pub struct StreamLabel {
     /// Which elementary stream this label describes, when its source stated it.
     ///
-    /// `Some` for MPLS- and CLPI-derived labels, and for Deluxe labels bound to the playlist
+    /// `Some` for MPLS-derived labels, and for Deluxe labels bound to the playlist
     /// their title wrapper names. `None` for a label that names only an STN slot: it binds
     /// through the language-sequence anchor or by that slot. This says how a label binds, not
     /// where it came from: see [`ParseResult::evidence`].
@@ -741,9 +741,8 @@ pub(crate) fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle]) {
         }
     }
 
-    // Labels that name their own stream, indexed by that name. The id was read from the
-    // STN / ProgramInfo table of the clip that carries the stream, so equality here is
-    // the same elementary stream by construction.
+    // Labels that name their own stream, indexed by that name. The id was read from the STN
+    // table of a playlist that plays the clip, so equality here is the same elementary stream.
     let by_id: HashMap<(&str, u16), usize> = labels
         .iter()
         .enumerate()
