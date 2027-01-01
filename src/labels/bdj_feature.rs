@@ -96,7 +96,7 @@ fn resolve_with_budget(
 const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 
 // The first embedded manifest in this jar that names a real playlist. Clears `complete` when
-// one that may name the feature cannot be read.
+// one that may name the feature cannot be read or is too large.
 fn tier1_manifest_sweep(
     archive: &mut jar::DiscJar<'_>,
     real: &HashSet<u16>,
@@ -106,21 +106,18 @@ fn tier1_manifest_sweep(
     // Read one byte past the cap so an oversized manifest is recognised and skipped.
     let cap = MAX_MANIFEST_BYTES as u64 + 1;
     jar::try_each_resource_checked(archive, is_manifest_name, cap, budget, |name, bytes| {
-        let Some(bytes) = bytes else {
+        let Some(bytes) = bytes.filter(|b| b.len() <= MAX_MANIFEST_BYTES) else {
             // A manifest by its name may state the feature: Tier 2 must not answer in its
             // place. Any other `.properties` or `.version` says nothing of one.
             let names_feature = manifest_kind(name) != Some(Manifest::Properties);
             if names_feature && *complete {
-                tracing::warn!(entry = ?name, "bdj menu-walk: an embedded manifest cannot be read; the feature is not guessed");
+                tracing::warn!(entry = ?name, "bdj menu-walk: an embedded manifest cannot be read or is too large; the feature is not guessed");
             } else {
-                tracing::debug!(entry = ?name, names_feature, "bdj menu-walk: an embedded manifest cannot be read");
+                tracing::debug!(entry = ?name, names_feature, "bdj menu-walk: an embedded manifest cannot be read or is too large");
             }
             *complete &= !names_feature;
             return None;
         };
-        if bytes.len() > MAX_MANIFEST_BYTES {
-            return None;
-        }
         let text = super::manifest_text(bytes.to_vec(), name);
         let exists = |id: u16| real.contains(&id);
         hint_from_manifest(name, &text, &exists).filter(|h| h.playlist_id.is_some_and(exists))
