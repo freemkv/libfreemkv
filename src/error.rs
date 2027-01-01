@@ -271,14 +271,10 @@ pub const E_MUX_EMPTY: u16 = 9023;
 /// [`is_skippable_title_stub`] treats as a skippable empty nav/menu stub — a
 /// cap-overflow is a real title and must never be silently skipped.
 pub const E_MUX_HEADER_BUFFER_EXCEEDED: u16 = 9051;
-/// An `mkv://` SOURCE Block declared lacing (RFC 9559 §10.3) whose header does
-/// not describe its own payload, so the frame boundaries inside the Block are
-/// unknowable. Deliberately NOT [`E_MKV_INVALID`], which
-/// [`is_skippable_title_stub`] treats as a skippable empty nav/menu stub: a
-/// laced Block belongs to a track with real media in it, and mis-reporting the
-/// rejection as a stub would drop that media from a run that then exits
-/// successfully — the same conflation [`E_MUX_HEADER_BUFFER_EXCEEDED`] exists to
-/// avoid.
+/// An `mkv://` SOURCE Block declared lacing (RFC 9559 §10.3) whose header does not describe
+/// its own payload, so the frame boundaries inside it are unknowable. The reader drops and
+/// counts such a Block and goes on. Kept apart from [`E_MKV_INVALID`], which
+/// [`is_skippable_title_stub`] treats as an empty stub.
 pub const E_MKV_LACING_INVALID: u16 = 9052;
 /// An `mkv://` SOURCE file is malformed or truncated — the EBML/Matroska reader
 /// rejected it (bad element ID or VINT size, an unknown-size element where a

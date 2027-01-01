@@ -1973,43 +1973,37 @@ fn fixed_size_laced_block_splits_evenly() {
 }
 
 /// A lacing header whose declared sizes do not fit in the Block leaves the
-/// frame boundaries unknowable. That MUST be an error, never a pass-through
-/// of the raw payload as one frame.
+/// frame boundaries unknowable: the block is dropped and counted, never passed
+/// on as one frame.
 #[test]
-fn malformed_lacing_header_is_rejected_not_passed_through() {
+fn a_malformed_lace_is_dropped_and_counted() {
     // Xiph, 2 frames, first size declared as 200 but only 4 payload octets
     // follow → the remainder for the last frame underflows.
-    let block = [
+    let xiph: &[u8] = &[
         0x81, 0x00, 0x00, 0x82, // KEY | Xiph lacing
         0x01, // 2 frames
         0xC8, // first frame size = 200
         0xAA, 0xBB, 0xCC, 0xDD,
     ];
-    let specs = [TrackSpec::new(1, 2)];
-    let bytes = mkv_with_tracks_and_cluster(&specs, &cluster_with_simple_block(0, &block));
-    let mut stream = MkvStream::open(Cursor::new(bytes)).unwrap();
-    let e = stream.read().unwrap_err();
-    assert!(
-        has_code(&e, crate::error::E_MKV_LACING_INVALID),
-        "malformed lacing must be rejected"
-    );
-    assert!(
-        !crate::error::is_skippable_title_stub(&e),
-        "a track whose frames cannot be separated is NOT an empty nav stub"
-    );
-
     // Fixed-size lacing whose body does not divide evenly by the frame count.
-    let block = [
+    let fixed: &[u8] = &[
         0x81, 0x00, 0x00, 0x84, // KEY | fixed-size lacing
         0x02, // 3 frames
         0xAA, 0xBB, 0xCC, 0xDD, // 4 octets — not divisible by 3
     ];
-    let bytes = mkv_with_tracks_and_cluster(&specs, &cluster_with_simple_block(0, &block));
-    let mut stream = MkvStream::open(Cursor::new(bytes)).unwrap();
-    assert!(has_code(
-        &stream.read().unwrap_err(),
-        crate::error::E_MKV_LACING_INVALID
-    ));
+    let specs = [TrackSpec::new(1, 2)];
+    for bad in [xiph, fixed] {
+        let mut cluster = cluster_with_simple_block(0, bad);
+        let good = [0x81, 0x00, 0x00, 0x80, 0xEE];
+        ebml::write_binary(&mut cluster, ebml::SIMPLE_BLOCK, &good).unwrap();
+        let bytes = mkv_with_tracks_and_cluster(&specs, &cluster);
+        let mut stream = MkvStream::open(Cursor::new(bytes)).unwrap();
+        let frames = drain(&mut stream);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].data, vec![0xEE]);
+        assert_eq!(stream.errors(), 1);
+        assert_eq!(stream.lost_bytes(), bad.len() as u64);
+    }
 }
 
 /// A laced Block on a track with no DefaultDuration falls back to spreading
