@@ -18,7 +18,7 @@ impl WritebackPipeline {
     pub(crate) fn take_handle(&mut self) -> Option<File> {
         None
     }
-    pub(crate) fn note_progress(&mut self, _pos: u64) {}
+    pub(crate) fn note_progress_with(&mut self, _pos: u64, _halt: Option<&crate::halt::Halt>) {}
     pub(crate) fn handle_seek(&mut self, _new_pos: u64) {}
     pub(crate) fn finalize(&mut self) {}
     pub(crate) fn finalize_with(&mut self, _halt: Option<&crate::halt::Halt>) {}

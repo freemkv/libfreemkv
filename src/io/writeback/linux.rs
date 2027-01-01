@@ -282,8 +282,9 @@ impl WritebackPipeline {
 
     /// Caller advanced the file position to `pos`. If a chunk boundary
     /// was crossed, kick async writeback for the just-completed chunk
-    /// and finalise the previous one.
-    pub(crate) fn note_progress(&mut self, pos: u64) {
+    /// and finalise the previous one. A cancelled `halt` ends the wait; the chunk is then
+    /// left for `finalize`.
+    pub(crate) fn note_progress_with(&mut self, pos: u64, halt: Option<&Halt>) {
         self.pos = pos;
         if pos < self.last_flush_pos.saturating_add(self.chunk_bytes) {
             return;
@@ -309,7 +310,7 @@ impl WritebackPipeline {
                 // Normal local-storage branch with belt-and-braces timeout: if
                 // WAIT_AFTER hangs > WAIT_AFTER_TIMEOUT, mark degraded, log loudly,
                 // and fall through to the skip path on subsequent calls.
-                match self.wait_after(prev_off, prev_len, None) {
+                match self.wait_after(prev_off, prev_len, halt) {
                     WaitOutcome::Done(ms) => {
                         wait_ms = ms;
                         self.flush.add_durable(prev_len);
@@ -327,7 +328,10 @@ impl WritebackPipeline {
                         self.record_wait(wait_ms);
                     }
                     WaitOutcome::Failed(errno) => self.latch_error(errno, prev_off, prev_len),
-                    WaitOutcome::Skipped | WaitOutcome::Halted => {}
+                    WaitOutcome::Skipped => {}
+                    WaitOutcome::Halted => {
+                        self.keep_unwaited(prev_off, prev_off + prev_len, prev_len)
+                    }
                     // No DONTNEED: the pages are not known to be flushed.
                     WaitOutcome::TimedOut => self.degrade(prev_off, prev_len),
                 }
@@ -354,6 +358,11 @@ impl WritebackPipeline {
                 self.degraded,
             );
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_progress(&mut self, pos: u64) {
+        self.note_progress_with(pos, None)
     }
 
     fn kickoff(&self, chunk_off: u64, chunk_len: u64) {

@@ -238,7 +238,8 @@ impl WritebackFile {
     fn after_write(&mut self, n: usize) {
         self.pos += n as u64;
         self.written += n as u64;
-        self.pipeline.note_progress(self.pos);
+        let abort = self.halt.as_ref().filter(|_| !self.flush.is_closing());
+        self.pipeline.note_progress_with(self.pos, abort);
         self.flush.note_total(self.pos);
         self.flush.progress().bump();
         if let Some(f) = &self.flusher {
