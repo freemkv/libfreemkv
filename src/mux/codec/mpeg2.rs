@@ -28,12 +28,6 @@ const PICTURE_CODE: u8 = 0x00;
 /// Picture coding type: I-frame.
 const PICTURE_TYPE_I: u8 = 1;
 
-/// The access-unit reassembly cap now lives in [`crate::mux::au_assembly`] (the
-/// `AuAssembler` owns cross-PES buffering); this mirror exists only so the
-/// force-flush test below can size an over-cap fixture against the same bound.
-#[cfg(test)]
-const MAX_AU_BUFFER: usize = 8 * 1024 * 1024;
-
 /// Cap on frames buffered in one GOP. A DVD GOP is ~15 frames; a run past the cap is
 /// flushed at its next anchor, or at twice the cap without one.
 const MAX_PENDING_FRAMES: usize = 600;

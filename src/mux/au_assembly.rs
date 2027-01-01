@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 /// Safety cap on a single in-progress access unit. A real coded picture is far
 /// below this; a stream that never yields a second AU boundary is force-flushed
 /// at the cap rather than buffering without bound on hostile/corrupt input.
-const MAX_AU_BUFFER: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_AU_BUFFER: usize = 8 * 1024 * 1024;
 
 // Cap on buffered timing/discontinuity marks: zero-length/start-code-free
 // timed fragments grow no buffer bytes, so they never trip the
@@ -167,8 +167,8 @@ pub(crate) struct AuAssembler {
     /// current AU has already been searched for its end without finding one. Each
     /// `push` resumes the boundary search from here instead of rescanning the
     /// whole buffer, so reassembling one AU split across N PES fragments costs
-    /// O(AU bytes) total, not O(AU bytes²/fragment). Reset to 0 whenever `buf[0]`
-    /// moves (an AU drained, or leading bytes dropped).
+    /// O(AU bytes) total, not O(AU bytes²/fragment). Reset to `head` whenever the front of
+    /// the AU moves (an AU drained, or leading bytes dropped).
     scan_pos: usize,
     /// Whether the current AU has already contained a coded frame/picture — the
     /// state the VC-1/MPEG-2 boundary rule carries across a resumed scan (their
@@ -178,7 +178,7 @@ pub(crate) struct AuAssembler {
     /// Pre-sync opener-search cursor: the offset up to which the buffer has been
     /// searched for the FIRST AU opener with none found. Resumes the opener scan
     /// so a long run of junk with no start code (hostile/corrupt input) costs
-    /// O(bytes) total, not O(buffer) per push. Reset when `buf[0]` moves.
+    /// O(bytes) total, not O(buffer) per push. Reset to `head` with `scan_pos`.
     opener_pos: usize,
     /// Test-only: how many times `take_front` fell back to the COPY path. The
     /// handover is the whole point of `take_front`, so "did it actually fire" is a
@@ -596,7 +596,7 @@ impl AuAssembler {
     }
 }
 
-/// Offset of the start code that opens the next AU in `buf` (at or after 0), or
+/// Offset of the start code that opens the next AU in `buf`, at or after `from`, or
 /// `None` if no AU-opening start code is buffered yet.
 fn au_opener_from(mode: Mode, buf: &[u8], from: usize) -> Option<usize> {
     match mode {

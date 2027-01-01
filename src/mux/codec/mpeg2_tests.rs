@@ -1,4 +1,5 @@
 use super::*;
+use crate::mux::au_assembly::MAX_AU_BUFFER;
 use crate::mux::ts::PesPacket;
 
 /// Build a picture coding extension (`00 00 01 B5`, ext-id 1000) carrying the
