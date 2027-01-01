@@ -92,71 +92,47 @@ const MAX_LABELS_PER_TYPE: usize = 512;
 // Stream labels from the selected `<playlist name="feature">` element.
 fn labels_from_feature(feature: &str) -> Vec<StreamLabel> {
     let mut labels = Vec::new();
-
-    // Audio streams.
-    let mut from = 0;
-    while let Some((s, e)) = xml::find_element(feature, "audio", from) {
-        if labels.len() >= MAX_LABELS_PER_TYPE {
-            break;
+    for (stream_type, tag) in [
+        (StreamLabelType::Audio, "audio"),
+        (StreamLabelType::Subtitle, "subtitle"),
+    ] {
+        let (before, mut from) = (labels.len(), 0);
+        while let Some((s, e)) = xml::find_element(feature, tag, from) {
+            if labels.len() - before >= MAX_LABELS_PER_TYPE {
+                break;
+            }
+            let el = &feature[s..e];
+            from = e;
+            let Some(stream_number) = stream_number_from_id(&xml::attr(el, "id")) else {
+                continue;
+            };
+            let Some(language) = xml::attr(el, "lang") else {
+                continue;
+            };
+            let word = |name| {
+                let value = xml::attr(el, name).unwrap_or_default();
+                value.to_ascii_lowercase()
+            };
+            let (purpose, qualifier) = match stream_type {
+                StreamLabelType::Audio => (audio_purpose(&word("type")), LabelQualifier::None),
+                StreamLabelType::Subtitle => (
+                    LabelPurpose::Normal,
+                    subtitle_qualifier(&word("type"), &word("form")),
+                ),
+            };
+            labels.push(StreamLabel {
+                stream_id: None,
+                stream_number,
+                stream_type,
+                language: normalize_language(&language),
+                name: String::new(),
+                purpose,
+                qualifier,
+                codec_hint: String::new(),
+                variant: String::new(),
+            });
         }
-        let el = &feature[s..e];
-        from = e;
-        let Some(stream_number) = stream_number_from_id(&xml::attr(el, "id")) else {
-            continue;
-        };
-        let Some(language) = xml::attr(el, "lang") else {
-            continue;
-        };
-        let ty = xml::attr(el, "type")
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        labels.push(StreamLabel {
-            stream_id: None,
-            stream_number,
-            stream_type: StreamLabelType::Audio,
-            language: normalize_language(&language),
-            name: String::new(),
-            purpose: audio_purpose(&ty),
-            qualifier: LabelQualifier::None,
-            codec_hint: String::new(),
-            variant: String::new(),
-        });
     }
-
-    // Subtitle streams.
-    let mut from = 0;
-    let audio_count = labels.len();
-    while let Some((s, e)) = xml::find_element(feature, "subtitle", from) {
-        if labels.len() - audio_count >= MAX_LABELS_PER_TYPE {
-            break;
-        }
-        let el = &feature[s..e];
-        from = e;
-        let Some(stream_number) = stream_number_from_id(&xml::attr(el, "id")) else {
-            continue;
-        };
-        let Some(language) = xml::attr(el, "lang") else {
-            continue;
-        };
-        let ty = xml::attr(el, "type")
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let form = xml::attr(el, "form")
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        labels.push(StreamLabel {
-            stream_id: None,
-            stream_number,
-            stream_type: StreamLabelType::Subtitle,
-            language: normalize_language(&language),
-            name: String::new(),
-            purpose: LabelPurpose::Normal,
-            qualifier: subtitle_qualifier(&ty, &form),
-            codec_hint: String::new(),
-            variant: String::new(),
-        });
-    }
-
     labels
 }
 
