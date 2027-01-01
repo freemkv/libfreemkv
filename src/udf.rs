@@ -494,12 +494,20 @@ impl UdfFs {
                 self.metadata_sectors.min(MAX_STRUCT_SECTORS),
             ));
         }
-        // A fragmented Metadata File's later extents live elsewhere on disc.
-        ranges.extend(self.meta.0.iter().skip(1).copied());
+        // A fragmented Metadata File's later extents live elsewhere on disc; one cap for all.
+        let mut left = MAX_STRUCT_SECTORS;
+        for &(start, n) in self.meta.0.iter().skip(1) {
+            let n = n.min(left);
+            left -= n;
+            if n > 0 {
+                ranges.push((start, n));
+            }
+        }
 
         // Walk tree, collect ranges for each metadata file
         let mut seen = HashSet::new();
         let mut path = String::new();
+        let mut aed_sectors = 0u32;
         self.collect_file_ranges(
             reader,
             &self.root,
@@ -507,6 +515,7 @@ impl UdfFs {
             wanted,
             &mut ranges,
             &mut seen,
+            &mut aed_sectors,
         )?;
 
         // Merge overlapping/adjacent ranges and sort
@@ -536,6 +545,7 @@ impl UdfFs {
         // (entry, inside /BDMV/STREAM): there only the File Entries are staged.
         let mut stack = vec![(&self.root, false)];
         let mut seen = HashSet::new();
+        let mut aed_sectors = 0u32;
         while let Some((e, in_stream)) = stack.pop() {
             if e.is_dir {
                 // Reversed, so the stack yields them in directory order: File Entries are
@@ -558,11 +568,14 @@ impl UdfFs {
                 {
                     return Err(e);
                 }
+                charge_dir_sectors(&mut aed_sectors, aeds.len() as u32, &self.meta)?;
                 ranges.extend(aeds.iter().map(|&a| (a, 1)));
                 compact_ranges(&mut ranges, self.meta.start())?;
                 continue;
             }
-            match self.data_extents_abs(reader, e, &mut aeds) {
+            let exts = self.data_extents_abs(reader, e, &mut aeds);
+            charge_dir_sectors(&mut aed_sectors, aeds.len() as u32, &self.meta)?;
+            match exts {
                 Ok(exts) => ranges.extend(
                     exts.iter()
                         .filter(|x| x.recorded && x.len > 0)
@@ -603,6 +616,7 @@ impl UdfFs {
     }
 
     // `path` is `entry`'s absolute path ("" for the root), restored on return.
+    #[allow(clippy::too_many_arguments)]
     fn collect_file_ranges(
         &self,
         reader: &mut dyn SectorSource,
@@ -611,18 +625,21 @@ impl UdfFs {
         wanted: &dyn Fn(&str) -> Option<u64>,
         ranges: &mut Vec<(u32, u32)>,
         seen: &mut HashSet<u32>,
+        aed_sectors: &mut u32,
     ) -> Result<()> {
         for child in &entry.entries {
             let at = path.len();
             path.push('/');
             path.push_str(&child.name);
-            let r = self.collect_child_ranges(reader, child, path, wanted, ranges, seen);
+            let r =
+                self.collect_child_ranges(reader, child, path, wanted, ranges, seen, aed_sectors);
             path.truncate(at);
             r?;
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect_child_ranges(
         &self,
         reader: &mut dyn SectorSource,
@@ -631,13 +648,22 @@ impl UdfFs {
         wanted: &dyn Fn(&str) -> Option<u64>,
         ranges: &mut Vec<(u32, u32)>,
         seen: &mut HashSet<u32>,
+        aed_sectors: &mut u32,
     ) -> Result<()> {
         if child.is_dir {
             // Only skip STREAM — those are the multi-GB video files
             if child.name.eq_ignore_ascii_case("STREAM") {
                 return Ok(());
             }
-            return self.collect_file_ranges(reader, child, path, wanted, ranges, seen);
+            return self.collect_file_ranges(
+                reader,
+                child,
+                path,
+                wanted,
+                ranges,
+                seen,
+                aed_sectors,
+            );
         }
         // A file the scan never reads is not prefetched (nor its File Entry read).
         let Some(limit) = wanted(path) else {
@@ -654,12 +680,17 @@ impl UdfFs {
         if !seen.insert(child.meta_lba) {
             return Ok(());
         }
-        match self.read_icb_extents(reader, child.meta_lba) {
-            Err(Error::Halted) => return Err(Error::Halted),
+        let mut aeds = Vec::new();
+        let read = self.read_icb_extents_noting(reader, child.meta_lba, &mut aeds);
+        if matches!(read, Err(Error::Halted)) {
+            return Err(Error::Halted);
+        }
+        charge_dir_sectors(aed_sectors, aeds.len() as u32, &self.meta)?;
+        match read {
             Err(_) => {}
             Ok(extents) => {
-                // File bytes still wanted: each extent, cached or not, uses up its length.
-                let mut left = limit;
+                // Bytes still wanted: each extent, cached or not, uses up its length.
+                let mut left = limit.min(child.size);
                 for ext in extents {
                     if left == 0 {
                         break;
@@ -1636,7 +1667,7 @@ pub(crate) const MAX_TOTAL_DIR_ENTRIES: usize = 100_000;
 // can each declare a full-size extent.
 const MAX_TOTAL_DIR_SECTORS: u32 = 16_384;
 
-// Charges `n` sectors to the tree-wide directory read cap.
+// Charges `n` sectors to a walk's cap on directory and descriptor sectors.
 fn charge_dir_sectors(dir_sectors: &mut u32, n: u32, meta: &MetaMap) -> Result<()> {
     *dir_sectors = dir_sectors.saturating_add(n);
     if *dir_sectors > MAX_TOTAL_DIR_SECTORS {
