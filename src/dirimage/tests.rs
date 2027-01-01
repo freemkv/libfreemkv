@@ -704,8 +704,8 @@ fn a_bd_folder_enumerates_its_title_through_scan_dir() {
 }
 
 /// A folder that kept its `AACS/` directory but whose content is in the clear
-/// must be treated as DECRYPTED. Tree shape claims encryption
-/// (`disc/mod.rs:1992`); the content is the evidence that overrides it.
+/// must be treated as DECRYPTED. Tree shape claims encryption;
+/// the content is the evidence that overrides it.
 #[test]
 fn an_aacs_directory_over_clear_content_is_treated_as_decrypted() {
     let s = playable_bdmv("aacsclear", false);

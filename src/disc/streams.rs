@@ -48,7 +48,7 @@ pub struct VideoStream {
 /// Label marking a video stream as the Blu-ray 3D **MVC dependent (right-eye)
 /// view** — the paired substream of the AVC base view. Set by the BD scan
 /// (`bluray.rs`) and recognised by the mux path (`resolve.rs` builds its parser
-/// in param-set-preserving mode; `mkvstream.rs` folds it into the base track as
+/// in param-set-preserving mode; the MKV writer folds it into the base track as
 /// per-frame `BlockAdditional`). Single source of truth for the contract.
 pub const MVC_DEPENDENT_LABEL: &str = "MVC dependent view (3D right eye)";
 

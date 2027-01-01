@@ -127,32 +127,32 @@ pub(crate) struct Command {
 }
 
 // Command types — `byte0` bits 7-5.
-const TYPE_SPECIAL: u8 = 0;
-const TYPE_LINK_JUMP: u8 = 1;
-const TYPE_SET_SYSTEM: u8 = 2;
-const TYPE_SET_GPRM: u8 = 3;
+pub(crate) const TYPE_SPECIAL: u8 = 0;
+pub(crate) const TYPE_LINK_JUMP: u8 = 1;
+pub(crate) const TYPE_SET_SYSTEM: u8 = 2;
+pub(crate) const TYPE_SET_GPRM: u8 = 3;
 
 // Special (type 0) sub-commands — `byte1` bits 3-0.
-const SP_GOTO: u8 = 1;
-const SP_BREAK: u8 = 2;
+pub(crate) const SP_GOTO: u8 = 1;
+pub(crate) const SP_BREAK: u8 = 2;
 // SetTmpPML: sets SPRM13 (parental level), then gotos like SP_GOTO when cond holds.
-const SP_SET_TMP_PML: u8 = 3;
+pub(crate) const SP_SET_TMP_PML: u8 = 3;
 
 // Jump/Call (type 1, direct=1) sub-commands.
-const JP_EXIT: u8 = 1;
+pub(crate) const JP_EXIT: u8 = 1;
 const JP_JUMP_TT: u8 = 2;
 const JP_JUMP_VTS_TT: u8 = 3;
 const JP_JUMP_VTS_PTT: u8 = 5;
-const JP_JUMP_SS: u8 = 6;
-const JP_CALL_SS: u8 = 8;
+pub(crate) const JP_JUMP_SS: u8 = 6;
+pub(crate) const JP_CALL_SS: u8 = 8;
 
 // Link (type 1, direct=0) sub-commands. NOTE: sub-op 0 is NOP/no-link and 1 is
 // the LinkSub form (the DVD-Video VM link instruction).
-const LK_SUB: u8 = 1;
+pub(crate) const LK_SUB: u8 = 1;
 const LK_PGCN: u8 = 4;
-const LK_PTTN: u8 = 5;
-const LK_PGN: u8 = 6;
-const LK_CN: u8 = 7;
+pub(crate) const LK_PTTN: u8 = 5;
+pub(crate) const LK_PGN: u8 = 6;
+pub(crate) const LK_CN: u8 = 7;
 
 // SetSystem (type 2) op code — `byte0` bits 3-0.
 const SS_SET_GPRMMD: u8 = 3;

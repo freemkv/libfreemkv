@@ -83,8 +83,6 @@ mod title;
 pub(crate) use title::chapter_name;
 pub use title::{Chapter, Clip, DiscTitle, Extent};
 mod truehd;
-#[cfg(test)]
-use truehd::correct_truehd_channels;
 pub(crate) use truehd::correct_truehd_stream;
 #[cfg(test)]
 pub(crate) mod scan_order_tests;

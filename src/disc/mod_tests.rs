@@ -3580,6 +3580,63 @@ fn chapter_name_is_bare_ordinal() {
 }
 
 // ── correct_truehd_channels ──────────────────────────────────────────
+// Corrects a title's TrueHD channels/sample-rate/Atmos by probing the first decrypted
+// major sync. The production path is `correct_truehd_stream`, driven from mux/driver.rs.
+fn correct_truehd_channels(reader: &mut dyn SectorSource, title: &mut DiscTitle) {
+    let pids: Vec<u16> = title
+        .streams
+        .iter()
+        .filter_map(|s| match s {
+            Stream::Audio(a) if matches!(a.codec, Codec::TrueHd) => Some(a.pid),
+            _ => None,
+        })
+        .collect();
+    if pids.is_empty() {
+        return;
+    }
+    let Some(ext) = title.extents.first() else {
+        return;
+    };
+    // Bounded probe: up to 8 MiB from the start of the title — enough for the
+    // first interleaved TrueHD major sync of each stream.
+    const PROBE_SECTORS: u32 = 4096;
+    let n = ext.sector_count.min(PROBE_SECTORS) as u16;
+    if n == 0 {
+        return;
+    }
+    let mut buf = vec![0u8; n as usize * SECTOR_BYTES];
+    // Anchor the AACS unit-alignment gate to the title's start before probing;
+    // otherwise DecryptingSectorSource's absolute `start_lba % 3` gate trips
+    // DecryptFailed and TrueHD channels never get corrected. No-op for CSS/unencrypted.
+    reader.set_unit_base(ext.start_lba);
+    if reader
+        .read_sectors(ext.start_lba, n, &mut buf, true)
+        .is_err()
+    {
+        return;
+    }
+
+    let mut demux = crate::mux::ts::TsDemuxer::new(&pids);
+    let mut payloads: std::collections::HashMap<u16, Vec<u8>> = std::collections::HashMap::new();
+    for pes in demux.feed(&buf).into_iter().chain(demux.flush()) {
+        payloads
+            .entry(pes.pid)
+            .or_default()
+            .extend_from_slice(&pes.data);
+    }
+
+    for s in title.streams.iter_mut() {
+        let Stream::Audio(a) = s else { continue };
+        if !matches!(a.codec, Codec::TrueHd) {
+            continue;
+        }
+        let Some(payload) = payloads.get(&a.pid) else {
+            continue;
+        };
+        correct_truehd_stream(a, payload);
+    }
+}
+
 // Records every read_sectors call and serves a fixed zero-padded
 // buffer, for probing early-return guards and round-trip tests below.
 struct ThdSpyReader {

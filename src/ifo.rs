@@ -8,6 +8,7 @@
 //! to build DiscTitle structs (parallel to MPLS for Blu-ray).
 
 use crate::disc::{Codec, Resolution};
+use crate::dvdnav::vmcmd as vm;
 use crate::error::{Error, Result};
 use crate::keys::evidence::fatal_read_of;
 use crate::sector::SectorSource;
@@ -1891,9 +1892,9 @@ enum Flow {
 // libdvdnav link codes (byte1 low nibble; LinkSub's target in byte7 bits 4-0).
 fn link_flow(code: u8, sub: u8) -> Flow {
     match (code, sub & 0x1F) {
-        (0, _) | (1, 0) => Flow::Stays,
-        (1, 1 | 5) | (6 | 7, _) => Flow::EntersPgc,
-        (5, _) => Flow::EntersPart,
+        (0, _) | (vm::LK_SUB, 0) => Flow::Stays,
+        (vm::LK_SUB, 1 | 5) | (vm::LK_PGN | vm::LK_CN, _) => Flow::EntersPgc,
+        (vm::LK_PTTN, _) => Flow::EntersPart,
         _ => Flow::Leaves,
     }
 }
@@ -1903,14 +1904,16 @@ fn command_flow(raw: &[u8; 8]) -> Flow {
     tests::COMMAND_INSPECTIONS.with(|count| count.set(count.get() + 1));
     let code = raw[1] & 0x0F;
     match (raw[0] >> 5, raw[0] >> 4 & 1) {
-        (0, _) => Flow::Stays,
-        (1, 1) => match code {
-            1 | 6 | 8 => Flow::EndsTitle,
+        (vm::TYPE_SPECIAL, _) => Flow::Stays,
+        (vm::TYPE_LINK_JUMP, 1) => match code {
+            vm::JP_EXIT | vm::JP_JUMP_SS | vm::JP_CALL_SS => Flow::EndsTitle,
             _ => Flow::Leaves,
         },
         // SetNVTMR (set op 2): when the timer runs out, playback goes to another PGC.
-        (2, _) if raw[0] & 0x0F == 2 => Flow::Leaves,
-        (1, _) | (2 | 3, _) => link_flow(code, raw[7]),
+        (vm::TYPE_SET_SYSTEM, _) if raw[0] & 0x0F == 2 => Flow::Leaves,
+        (vm::TYPE_LINK_JUMP | vm::TYPE_SET_SYSTEM | vm::TYPE_SET_GPRM, _) => {
+            link_flow(code, raw[7])
+        }
         _ => Flow::Leaves,
     }
 }
@@ -1982,16 +1985,16 @@ fn may_start_at_first_cell(pre: &[[u8; 8]]) -> bool {
         let conditional = raw[1] & 0x70 != 0;
         let line = usize::from(raw[7]);
         match (raw[0] >> 5, raw[1] & 0x0F) {
-            (0, 2) => return true,
-            (0, 1 | 3) => {
+            (vm::TYPE_SPECIAL, vm::SP_BREAK) => return true,
+            (vm::TYPE_SPECIAL, vm::SP_GOTO | vm::SP_SET_TMP_PML) => {
                 todo.push(line.checked_sub(1).unwrap_or(i + 1));
-                if conditional || raw[1] & 0x0F == 3 {
+                if conditional || raw[1] & 0x0F == vm::SP_SET_TMP_PML {
                     todo.push(i + 1);
                 }
             }
             (_, link) => match command_flow(raw) {
                 Flow::EntersPgc | Flow::EntersPart => {
-                    if matches!((link, raw[7]), (6, 1 | 0x81) | (7, 1)) {
+                    if matches!((link, raw[7]), (vm::LK_PGN, 1 | 0x81) | (vm::LK_CN, 1)) {
                         return true;
                     }
                     if conditional {

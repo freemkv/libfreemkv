@@ -1,7 +1,7 @@
 //! What callers ask of a scanned `Disc`: keys, content ranges, bus route and AACS inputs.
 
 use super::stream_scan::merged_extents;
-use super::{BusRoute, ContentFormat, Disc, DiscFormat, DiscTitle, encrypt};
+use super::{BusRoute, Disc, DiscFormat, DiscTitle, encrypt};
 use crate::error::{Error, Result};
 use crate::sector::SectorSource;
 
@@ -25,14 +25,11 @@ impl Disc {
     /// [`KeyRing`](crate::keys::KeyRing) (KU §2.2), so an AACS disc is `None`; a DVD is CSS,
     /// whatever AACS folder it carries.
     pub(crate) fn decrypt_keys(&self) -> crate::decrypt::DecryptKeys {
-        if self.aacs.is_some() && self.content_format != ContentFormat::DvdPs {
-            crate::decrypt::DecryptKeys::None
-        } else if let Some(ref css) = self.css {
-            crate::decrypt::DecryptKeys::Css {
+        match &self.css {
+            Some(css) if !self.needs_key_lookup() => crate::decrypt::DecryptKeys::Css {
                 title_key: css.title_key,
-            }
-        } else {
-            crate::decrypt::DecryptKeys::None
+            },
+            _ => crate::decrypt::DecryptKeys::None,
         }
     }
 
