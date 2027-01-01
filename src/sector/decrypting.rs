@@ -50,8 +50,8 @@ pub struct DecryptingSectorSource<S: SectorSource> {
     /// The key set's on-arrival proof for pieces `resolve` could not prove up front
     /// (KU §2.4). `None` for every reader not built by a `KeyRing`.
     arrival: Option<Box<crate::keys::Arrival>>,
-    /// What this reader lost so far: encrypted data it blanked, and CSS packs of a whole-disc
-    /// read it left scrambled (see [`blanked_units`](Self::blanked_units)).
+    /// What this reader lost so far: encrypted data it blanked, and CSS packs it left scrambled
+    /// (see [`blanked_units`](Self::blanked_units)).
     blanked: BlankTally,
     /// The run that also hears of each blanked unit (`UnitBlanked`, `Stats`).
     ctx: Option<crate::ctx::Ctx>,
@@ -74,6 +74,8 @@ pub struct DecryptingSectorSource<S: SectorSource> {
     css_cut_below: u64,
     /// What the marked packs of the last of those scans are.
     css_seen: crate::css::verify::Marks,
+    /// The key the last of those scans found, when the packs then in hand did not take it.
+    css_ahead: Option<[u8; 5]>,
     /// Ends the crack scan `css_titles` may start.
     css_halt: Option<crate::Halt>,
     /// An MPEG-PS title read with no key: a read whose packs prove to be ciphertext is
@@ -187,7 +189,7 @@ impl Drop for BlankTally {
     fn drop(&mut self) {
         let n = self.0.units();
         if n > 0 {
-            tracing::warn!(target: "freemkv::decrypt", units = n, "{n} units of 6144 bytes lost: damaged AACS data blanked, or CSS packs left scrambled");
+            tracing::warn!(target: "freemkv::decrypt", units = n, "{n} units of 6144 bytes lost: encrypted data blanked, or CSS packs left scrambled");
         }
     }
 }
@@ -265,6 +267,7 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
             css_scan_below: u64::MAX,
             css_cut_below: u64::MAX,
             css_seen: Default::default(),
+            css_ahead: None,
             css_halt: None,
             watch_aacs: false,
             refused: false,
@@ -429,8 +432,8 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
 
     /// Encrypted data this reader lost so far, in 6144-byte AACS units, rounded up (a pack is a
     /// third of one): AACS data and, in a DVD title read, CSS packs that no key opens, blanked
-    /// (zero-filled); and, in a whole-disc read, CSS packs no key was found for, left scrambled.
-    /// The rip carries on past both.
+    /// (zero-filled) or left as they are where nothing can judge them; and, in a whole-disc read,
+    /// CSS packs no key was found for, left scrambled. The rip carries on past all of them.
     pub fn blanked_units(&self) -> u64 {
         self.blanked.0.units()
     }
@@ -875,7 +878,7 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
                 .chunks(crate::consts::SECTOR_BYTES)
                 .position(|c| crate::css::scrambled_at(c).is_some())
         {
-            use crate::css::verify::Verdict;
+            use crate::css::verify::{Verdict, opens_most};
             let marks = crate::css::verify::Marks::of(buf);
             let raw = marks.verdict();
             let Some((extents, batch, halt)) = self.css_rest.clone() else {
@@ -888,7 +891,8 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
             let mut key = if marks.proven_plain() {
                 None
             } else {
-                crate::css::crack_buffer(buf).flatten()
+                let ahead = self.css_ahead.filter(|k| opens_most(k, buf));
+                crate::css::crack_buffer(buf).flatten().or(ahead)
             };
             let rest = crate::css::extents_from(&extents, lba.saturating_add(i as u32));
             let left: u64 = rest.iter().map(|e| u64::from(e.sector_count)).sum();
@@ -901,7 +905,9 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
             if scan {
                 let got = crate::css::crack_rest(&mut self.inner, &rest, batch, Some(&halt))?;
                 looked = got.looked;
-                key = got.key.filter(|k| crate::css::verify::fits(k, buf));
+                key = got.key.filter(|k| opens_most(k, buf));
+                // A damaged pack must not cost the packs after it their key.
+                self.css_ahead = got.key.filter(|_| key.is_none());
                 // The next scan waits until the read is past the sectors this one may have tried.
                 let below = left.saturating_sub(u64::from(crate::css::MAX_TRIES));
                 self.css_scan_below = below;
@@ -916,17 +922,27 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
                     self.css_rest = None;
                     self.keys = DecryptKeys::Css { title_key };
                 }
-                // The rest of the title is ciphertext and no key opens it.
-                None if raw == Verdict::Fail && looked && self.css_seen.proven_cipher() => {
+                // The rest of the title is ciphertext, and no key found opens these packs.
+                None if raw == Verdict::Fail
+                    && looked
+                    && self.css_seen.proven_cipher()
+                    && (self.css_ahead.is_none() || marks.many_fail()) =>
+                {
                     self.refused = true;
                     return Err(crate::error::Error::CssKeyMissing);
                 }
                 None => {
                     let proven = marks.proven_cipher() || self.css_seen.proven_cipher();
                     let blanked = blank_sealed(buf, proven);
-                    self.count_blanked(lba, blanked);
-                    if scan && blanked > 0 {
-                        tracing::warn!(target: "freemkv::css", lba, blanked, "css: no key opens these scrambled packs; they are blanked and counted as lost");
+                    // Among ciphertext, a pack nothing judges is no stray bit: it counts too.
+                    let lost = if marks.mostly_cipher() || self.css_seen.mostly_cipher() {
+                        marks.sealed()
+                    } else {
+                        blanked
+                    };
+                    self.count_blanked(lba, lost);
+                    if scan && lost > 0 {
+                        tracing::warn!(target: "freemkv::css", lba, blanked, left = lost - blanked, "css: no key opens these scrambled packs; they are counted as lost, and blanked where a check shows they are ciphertext");
                     } else if scan {
                         tracing::warn!(target: "freemkv::css", lba, "css: a pack is marked scrambled, but no key opens it and nothing shows it is; passed as it is");
                     }

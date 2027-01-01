@@ -1850,6 +1850,49 @@ fn an_unjudged_pack_among_ciphertext_is_blanked() {
 }
 
 #[test]
+fn a_damaged_pack_does_not_cost_the_packs_after_it_their_key() {
+    let key = [0x07, 0x5A, 0xC3, 0x10, 0x88];
+    let (bare, plain) = vob_pack(&key, false);
+    let (crib, _) = vob_pack(&key, true);
+    // Under another key: it fails its checks under `key`, as a damaged pack does.
+    let damaged = crate::css::checkable_sectors(&[0x42; 5], 1, 1).0;
+    let src = SparseSource([(60_000, damaged), (60_001, bare), (60_002, crib)].into());
+    let mut reader = dvd_title_reader(src);
+    let mut buf = vec![0xAAu8; 2048];
+    reader.read_sectors(60_000, 1, &mut buf, false).unwrap();
+    assert!(buf.iter().all(|&b| b == 0), "no key opens it: blanked");
+    reader.read_sectors(60_001, 1, &mut buf, false).unwrap();
+    assert!(buf == plain, "the scan already found its key");
+}
+
+#[test]
+fn unjudged_packs_beside_a_failing_one_are_counted() {
+    let key = [0x07, 0x5A, 0xC3, 0x10, 0x88];
+    let (bare, _) = vob_pack(&key, false);
+    let sealed = crate::css::checkable_sectors(&key, 1, 1).0;
+    let pack = |lba| {
+        if lba == 60_000 {
+            sealed.clone()
+        } else {
+            bare.clone()
+        }
+    };
+    let src = SparseSource((60_000..60_004).map(|lba| (lba, pack(lba))).collect());
+    let mut reader = dvd_title_reader(src);
+    let mut buf = vec![0xAAu8; 4 * 2048];
+    reader.read_sectors(60_000, 4, &mut buf, false).unwrap();
+    assert!(
+        buf[..2048].iter().all(|&b| b == 0),
+        "shown to be ciphertext: blanked"
+    );
+    assert!(
+        buf[2048..] == bare.repeat(3)[..],
+        "not proven: left as they are"
+    );
+    assert_eq!(reader.blanked_units(), 2, "four packs");
+}
+
+#[test]
 fn a_lone_failing_pack_does_not_end_the_title() {
     let key = [0x07, 0x5A, 0xC3, 0x10, 0x88];
     let sealed = crate::css::checkable_sectors(&key, 1, 1).0;

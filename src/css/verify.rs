@@ -108,7 +108,17 @@ impl Marks {
     /// Proof of scrambling: at least [`MIN_PASSES`] packs fail a structure check and as good as
     /// none reads as plain.
     pub(crate) fn proven_cipher(&self) -> bool {
-        self.cipher >= MIN_PASSES && self.plain.saturating_mul(1000) <= self.cipher + self.unjudged
+        self.many_fail() && self.mostly_cipher()
+    }
+
+    /// A pack fails a structure check and as good as none reads as plain.
+    pub(crate) fn mostly_cipher(&self) -> bool {
+        self.cipher > 0 && self.plain.saturating_mul(1000) <= self.cipher + self.unjudged
+    }
+
+    /// At least [`MIN_PASSES`] packs fail a structure check.
+    pub(crate) fn many_fail(&self) -> bool {
+        self.cipher >= MIN_PASSES
     }
 
     /// Evidence of scrambling: a pack is ciphertext, or [`MIN_PASSES`] are marked that nothing
@@ -126,6 +136,26 @@ pub(crate) fn fits(key: &[u8; 5], sectors: &[u8]) -> bool {
         .chunks(2048)
         .filter(|s| raw_verdict([*s]) != Verdict::Pass);
     verify_key(key, marked) != Verdict::Fail
+}
+
+/// Whether `key` opens the packs marked scrambled among `sectors`, but for damaged ones: no check
+/// speaks against it, or [`MIN_PASSES`] pass and it fails on fewer packs than it is shown on.
+pub(crate) fn opens_most(key: &[u8; 5], sectors: &[u8]) -> bool {
+    let (mut passes, mut shown, mut failed) = (0, 0, 0);
+    for s in sectors.chunks(2048) {
+        if raw_verdict([s]) == Verdict::Pass {
+            continue;
+        }
+        match passed(key, s) {
+            Some((n, crib)) => {
+                let n = n + usize::from(crib);
+                passes += n;
+                shown += usize::from(n > 0);
+            }
+            None => failed += 1,
+        }
+    }
+    failed == 0 || (passes >= MIN_PASSES && failed < shown)
 }
 
 /// Verify `key` on the scrambled packs among `sectors` (2048-byte chunks; clear ones are

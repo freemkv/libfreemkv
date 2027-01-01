@@ -113,9 +113,9 @@ pub struct LossReport {
     pub read_skips: u64,
     /// Bytes those losses cost (blanked AACS units are not included).
     pub bytes_lost: u64,
-    /// Encrypted data lost, in 6144-byte units: AACS data and, in a DVD title read, CSS packs no
-    /// key opens, blanked to zeros; and CSS packs of a whole-disc read left scrambled for want of
-    /// a key. Single 2048-byte packs (HD DVD, CSS) make a third of a unit each, and the total is
+    /// Encrypted data lost, in 6144-byte units: AACS data and CSS packs no key opens, blanked to
+    /// zeros; and such packs left scrambled, in a whole-disc read or where nothing can judge
+    /// them. Single 2048-byte packs (HD DVD, CSS) make a third of a unit each, and the total is
     /// rounded up.
     pub units_blanked: u64,
     /// Video frames dropped after a gap until the next keyframe.
