@@ -870,7 +870,7 @@ fn a_split_second_header_does_not_cost_a_frame() {
 #[test]
 fn only_a_false_sync_behind_a_gap_is_no_loss() {
     let frame = mp3_frame();
-    let mut false_sync = vec![0x11; 60];
+    let mut false_sync = [0x11u8; 60];
     false_sync[20..24].copy_from_slice(&frame[..4]);
     for (gap, lost) in [(true, 0), (false, 1)] {
         let mut p = MpegAudioParser::new();

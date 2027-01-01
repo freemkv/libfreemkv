@@ -393,6 +393,57 @@ fn parity_sources_loose_m2ts_aacs() {
     g.check();
 }
 
+// Every frame of the loose `.m2ts` `bytes`: track, time, data.
+fn m2ts_frames(tag: &str, bytes: &[u8]) -> Vec<(usize, i64, Vec<u8>)> {
+    let p = std::env::temp_dir().join(format!("fmkv-times-{tag}-{}", std::process::id()));
+    std::fs::write(&p, bytes).unwrap();
+    let mut s = input(
+        &format!("m2ts://{}", p.display()),
+        &keyed(&[KEY]),
+        &crate::ctx::Ctx::default(),
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    while let Some(f) = s.read().unwrap() {
+        out.push((f.track, f.pts, f.data));
+    }
+    let _ = std::fs::remove_file(&p);
+    out
+}
+
+// The damaged unit holds a GOP header: what was read before and after it keeps its own time.
+#[test]
+fn frames_around_a_damaged_unit_keep_their_times() {
+    let _serial = crate::sector::prefetched::holder_test_lock();
+    for (units, bad) in [(UNITS, &[4usize][..]), (6, &[1, 2, 4][..])] {
+        let clip = synthetic_bd_clip(units);
+        let whole = m2ts_frames("whole", &clip);
+        let mut damaged = flagged(&clip, Some(&KEY));
+        for u in bad {
+            let at = u * ALIGNED_UNIT_LEN;
+            crate::test_util::damage_unit_seed(&mut damaged[at..at + ALIGNED_UNIT_LEN]);
+        }
+        let kept = m2ts_frames("damaged", &damaged);
+        let mut seen = 0;
+        for (track, pts, data) in &kept {
+            let times: Vec<i64> = whole
+                .iter()
+                .filter(|w| w.0 == *track && w.2 == *data)
+                .map(|w| w.1)
+                .collect();
+            // A frame the damage cut short is not in the whole clip.
+            if !times.is_empty() {
+                seen += 1;
+                assert!(
+                    times.contains(pts),
+                    "{bad:?}: track {track} at {pts}, not {times:?}"
+                );
+            }
+        }
+        assert!(seen * 2 > kept.len(), "{bad:?}: {seen} of {}", kept.len());
+    }
+}
+
 // The sink's own `.mpg` of the synthetic clip (clear), as a DVD-like program stream.
 pub(crate) fn clear_mpg() -> Vec<u8> {
     let clip = synthetic_bd_clip(UNITS * 2);

@@ -1920,7 +1920,7 @@ fn a_subtitle_cut_by_a_gap_is_an_error() {
 #[test]
 fn a_title_ending_inside_a_truehd_unit_is_not_an_error() {
     use crate::pes::PesSource as _;
-    let mut unit = vec![0x11u8; 16];
+    let mut unit = [0x11u8; 16];
     unit[..4].copy_from_slice(&[0x00, 0x08, 0x00, 0x00]);
     let data = [&unit[..], &unit[..8]].concat();
     let parser = Box::new(crate::mux::codec::truehd::TrueHdParser::new());

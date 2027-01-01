@@ -2031,7 +2031,7 @@ fn a_lost_dependent_is_reported() {
 #[test]
 fn a_false_sync_in_the_tail_behind_a_gap_is_no_loss() {
     let good = make_ac3_frame(0, 20);
-    let mut tail = vec![0x22u8; 40];
+    let mut tail = [0x22u8; 40];
     tail[10..16].copy_from_slice(&[0x0B, 0x77, 0x01, 0x01, 0x00, 0x40]);
     let mut behind = ac3_pes([&tail[..], &good, &good].concat(), Some(900_000));
     behind.discontinuity = true;
