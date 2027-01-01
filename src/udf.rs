@@ -1303,10 +1303,8 @@ fn mount(reader: &mut dyn SectorSource, scan: bool, capacity: u32) -> Result<Udf
         return Err(Error::UdfNotFilesystem);
     }
 
-    // Step 3: Parse partition maps from LVD to find metadata partition
-    // BD-ROM discs (UDF 2.50) use a metadata partition (Type 2 map with "*UDF Metadata Partition")
-    // The Type 2 map names the block of the Metadata File's File Entry; block 0 of the partition
-    // is the fallback.
+    // Step 3: the LVD's partition maps. A BD-ROM's (UDF 2.50) Type 2 "*UDF Metadata Partition" map
+    // names the block of the Metadata File's File Entry; block 0 of the partition is the fallback.
     let mut meta_extents: Vec<(u32, u32)> = Vec::new();
     let mut meta_file_entry: Option<u32> = None;
     let mut meta_mirror = None;
