@@ -409,8 +409,8 @@ pub enum Error {
     UnsupportedPlatform {
         target: String,
     },
-    /// Drive matched a known platform that we haven't implemented yet
-    /// (e.g. Renesas firmware). `platform` is a stable identifier.
+    /// Reserved: nothing returns it. Which drives can be unlocked is decided in `freemkv-unlock`.
+    /// `platform` is a stable identifier.
     PlatformNotImplemented {
         platform: String,
     },
@@ -869,11 +869,7 @@ pub enum Error {
     /// and callers may legitimately treat a short read as a skippable hole. This cannot be
     /// retried or skipped past; every consumer must abort the pass on it.
     SourceTerminated,
-    /// An MPEG-TS packet under construction violated the 188-byte fixed
-    /// size (over-long adaptation field, overflowing payload, or a
-    /// short/mis-assembled packet). Indicates a muxer invariant break,
-    /// not untrusted input — surfaced instead of writing a corrupt
-    /// transport stream.
+    /// Reserved: nothing returns it. The variant and its code stay so the number is not reused.
     M2tsPacketMalformed,
     /// READ CAPACITY transferred fewer than 4 bytes, so there is no capacity to read. A last LBA of
     /// FFFFFFFFh is [`Error::DiscCapacityOverflow`].
@@ -975,7 +971,7 @@ pub enum Error {
         op: &'static str,
     },
     /// `mpg://` target title has no video track a program stream can carry. See
-    /// [`E_MPG_NO_VIDEO_TRACK`]. Declared ahead of the `mpg://` sink that raises it.
+    /// [`E_MPG_NO_VIDEO_TRACK`].
     MpgNoVideoTrack,
     /// `mpg://` end of input left access units unwritten. See [`E_MPG_UNPACKETIZED`].
     MpgUnpacketized,
@@ -1490,8 +1486,7 @@ impl From<Error> for std::io::Error {
             // 9020 DiscCapacityOverflow: disc reported a capacity sentinel
             // we can't represent — treat as bad/invalid device data.
             E_DISC_CAPACITY_OVERFLOW => std::io::ErrorKind::InvalidData,
-            // 9021 M2tsPacketMalformed: a muxer invariant break produced
-            // a non-188-byte packet — treat as invalid data.
+            // 9021 M2tsPacketMalformed: reserved; it stood for a non-188-byte packet.
             E_M2TS_PACKET_MALFORMED => std::io::ErrorKind::InvalidData,
             // 9022 NetworkAddrBlocked: the output host resolved only to
             // invalid (unspecified/multicast/broadcast/reserved) addresses.
