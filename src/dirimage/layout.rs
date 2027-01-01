@@ -168,9 +168,13 @@ fn is_excluded(name: &str) -> bool {
 // Logs the host path an I/O error is about: `IoError` carries none.
 fn io_at(path: &Path) -> impl Fn(std::io::Error) -> Error + '_ {
     move |e| {
-        tracing::warn!(target: "freemkv::dirimage", path = ?path, error = %e, "cannot read from the source folder");
+        log_io(path, &e);
         Error::from(e)
     }
+}
+
+fn log_io(path: &Path, e: &std::io::Error) {
+    tracing::warn!(target: "freemkv::dirimage", path = ?path, error = %e, "cannot read from the source folder");
 }
 
 fn walk(dir: &Path, disc_path: &str, depth: u32, entries: &mut usize) -> Result<DirNode> {
@@ -437,7 +441,7 @@ fn recorded_start(part: &FileNode) -> std::io::Result<Option<u32>> {
     match failed {
         Some(e) if !any => Err(e),
         Some(e) => {
-            let _ = io_at(&part.host)(e); // logs path and cause
+            log_io(&part.host, &e);
             Ok(None)
         }
         None => Ok(None),
@@ -587,7 +591,7 @@ fn place_video_ts(vts: &mut DirNode, start: u32) -> Result<u32> {
                     return Err(io_at(&vts.files[i].host)(e));
                 }
                 Err(e) => {
-                    let _ = io_at(&vts.files[i].host)(e); // logs path and cause
+                    log_io(&vts.files[i].host, &e);
                     None
                 }
             };
