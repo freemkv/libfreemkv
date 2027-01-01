@@ -3002,6 +3002,14 @@ impl Disc {
     /// [`KeyRing`](crate::keys::KeyRing). These files are plaintext UDF metadata — no
     /// AACS handshake or keys are required to read them.
     pub fn read_aacs_inputs_from_drive(drive: &mut Drive) -> Result<(Vec<u8>, Vec<u8>, u8)> {
+        // The wired key may be another disc's, and key files are never bus-encrypted.
+        let wired = drive.take_bus_stage();
+        let inputs = Self::key_inputs_live(drive);
+        drive.restore_bus_stage(wired);
+        inputs
+    }
+
+    fn key_inputs_live(drive: &mut Drive) -> Result<(Vec<u8>, Vec<u8>, u8)> {
         // No READ CAPACITY: the key files do not need the disc size.
         let (mut reader, udf_fs) = Self::open_udf(drive, 0)?;
         let mut reads = ScanReads::buffered(&mut reader);
