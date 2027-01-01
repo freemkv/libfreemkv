@@ -28,6 +28,23 @@ const MAX_FRAME_BYTES: usize = 8192;
 /// AC-3 (legacy) always carries 6 audio blocks × 256 samples = 1536 samples.
 const AC3_SAMPLES_PER_FRAME: u32 = 1536;
 
+// Most syncwords tried inside one failed frame: bounds the CRC work on crafted input.
+const MAX_INNER_SYNCS: usize = 8;
+
+// Header bits a stream keeps from frame to frame: byte 4 without its lowest bit (the 44.1 kHz
+// padding code) and the bsid.
+fn head_key(d: &[u8]) -> [u8; 2] {
+    [d[4] & 0xFE, d[5] & 0xF8]
+}
+
+fn syncframe_size(d: &[u8], bsid: u8) -> usize {
+    if bsid >= 11 {
+        eac3_frame_size(d)
+    } else {
+        ac3_frame_size(d)
+    }
+}
+
 // Hard cap on the carry-over buffer: one worst-case straddling frame set (72 × 8192-byte
 // syncframes, Annex E) plus slack.
 const MAX_AC3_BUF: usize = 1024 * 1024;
@@ -38,9 +55,6 @@ pub struct Ac3Parser {
     /// began in an earlier packet takes THAT packet's source offset, not the
     /// one that happened to complete it.
     acc: super::pesbuf::PesBuf,
-    /// Working copy of `acc` reused across PES (the scanner needs `&mut self.tally` while reading
-    /// it); the per-PES marks snapshot still allocates.
-    scratch: Vec<u8>,
     /// PTS (ns) to stamp on the frame that begins the carry-over `buf` — i.e.
     /// the running per-frame PTS at the point the partial tail was retained.
     /// Used by `flush()` to time the final buffered frame at EOS.
@@ -50,21 +64,21 @@ pub struct Ac3Parser {
     /// the running PTS is advanced across it (see the emit loop) so the drop is a
     /// silence gap, never a shift of the following audio.
     tally: super::dropgate::DropTally,
-    /// Set once a syncframe that EXTENDS an access unit (an E-AC-3 dependent
-    /// substream, or an additional independent substream with `substreamid` != 0)
-    /// has been seen on this track. Until then a trailing LEGACY AC-3 syncframe is
-    /// closed and emitted in-call (a plain AC-3 / DVD track has no substreams at
-    /// all, so holding it back would only add latency); afterwards it is held open
-    /// across the PES boundary because it may be the core of an AC-3-core +
-    /// E-AC-3-dependent frame set whose remaining substreams are in the next PES.
+    /// Set once a syncframe that EXTENDS an access unit (a dependent substream, or
+    /// `substreamid` != 0) has been seen, attached to an open unit or not. Until then a
+    /// trailing LEGACY AC-3 syncframe is emitted in-call; afterwards it is held across the
+    /// PES boundary, as it may be the core of a frame set whose rest is in the next PES.
     saw_extension: bool,
-    /// The access unit held open across the last PES boundary, ALREADY
-    /// scanned. The carry-over begins at its first byte, so without this the
-    /// next call re-scans and re-CRCs every syncframe of it from byte 0 — and
-    /// an access unit that keeps gaining substreams grows to [`MAX_AC3_BUF`]
-    /// (1 MiB) before the resync guard drops it, which on a ~2 KiB DVD PES is
-    /// three orders of magnitude of repeated work per packet.
+    /// The access unit held open across the last PES boundary, ALREADY scanned. The
+    /// carry-over begins at its first byte, so the next call resumes after it instead of
+    /// sizing and CRC-checking it again.
     held: Option<HeldAu>,
+    /// `head_key` of the last good frame that began an access unit.
+    head: Option<[u8; 2]>,
+    /// Size of the last good access unit: what skipped bytes are measured in.
+    au_bytes: Option<usize>,
+    /// Bytes discarded since the last access unit in earlier packets.
+    skipped: usize,
     /// Test-only: syncframes examined (sized + CRC-gated) by
     /// `scan_access_units`. Pins the resume above — the property it exists for
     /// is a WORK bound, which no frame-level assertion can observe.
@@ -81,18 +95,21 @@ impl Default for Ac3Parser {
 impl Ac3Parser {
     pub fn new() -> Self {
         Self {
-            scratch: Vec::new(),
             acc: super::pesbuf::PesBuf::with_capacity(4096),
             flush_pts_ns: 0,
             tally: super::dropgate::DropTally::new("ac3"),
             saw_extension: false,
             held: None,
+            head: None,
+            au_bytes: None,
+            skipped: 0,
             #[cfg(test)]
             frames_scanned: 0,
         }
     }
 
-    /// Access units dropped as undecodable so far — surfaced to the CLI/mux.
+    /// Access units dropped as undecodable so far. Only the tally's end-of-stream summary
+    /// logs it; no mux or CLI consumer reads this accessor.
     pub fn dropped_frames(&self) -> u64 {
         self.tally.dropped_frames()
     }
@@ -100,6 +117,80 @@ impl Ac3Parser {
     /// Total decoded duration (ns) of dropped access units.
     pub fn dropped_duration_ns(&self) -> u64 {
         self.tally.dropped_duration_ns()
+    }
+
+    // A frame that fails its check with no syncword at its end was cut or mis-sized, so a good
+    // one may start inside it: its offset. A candidate must pass its CRC, or, when it runs past
+    // the buffer, look like the stream's own frames.
+    fn resync_inside(&self, data: &[u8], start: usize, frame_size: usize) -> Option<usize> {
+        let end = start + frame_size;
+        if data[end..].starts_with(&[0x0B, 0x77]) {
+            return None;
+        }
+        let key = self.head.unwrap_or_else(|| head_key(&data[start..]));
+        let limit = (end + 1).min(data.len());
+        let mut at = start + 2;
+        for _ in 0..MAX_INNER_SYNCS {
+            at += find_ac3_sync(data.get(at..limit)?)?;
+            let cand = &data[at..];
+            if cand.len() < MIN_FRAME_BYTES {
+                return Some(at);
+            }
+            let bsid = get_bsid(cand);
+            let size = syncframe_size(cand, bsid);
+            let good = (MIN_FRAME_BYTES..=MAX_FRAME_BYTES).contains(&size)
+                && match cand.get(..size) {
+                    Some(f) => bsid <= 16 && frame_crc_ok(f),
+                    None => head_key(cand) == key,
+                };
+            if good {
+                return Some(at);
+            }
+            at += 2;
+        }
+        None
+    }
+
+    // Clock for the unit that starts after `skipped` bytes no unit owns. Whole units' worth of
+    // them were lost: they are counted and take their time. `own` is this PES's timestamp and
+    // the skipped bytes inside it, when the unit is the first to start in the PES.
+    fn clock_at(
+        &mut self,
+        skipped: usize,
+        unit: Option<usize>,
+        dur_ns: i64,
+        own: Option<(i64, usize)>,
+        clock: i64,
+    ) -> i64 {
+        // 1/64 of slack: 44.1 kHz frames alternate between two sizes one word apart.
+        let units = |n: usize| unit.map_or(0, |u| ((n + n / 64) / u) as i64);
+        let lost = units(skipped);
+        let pts = match own {
+            Some((p, inside)) => p + units(inside) * dur_ns,
+            None => clock + lost * dur_ns,
+        };
+        for k in (1..=lost).rev() {
+            self.tally.record_collateral_drop(
+                pts - k * dur_ns,
+                dur_ns,
+                unit.unwrap_or(0),
+                "header",
+            );
+        }
+        pts
+    }
+
+    fn close(
+        &mut self,
+        data: &[u8],
+        au: &PendingAu,
+        marks: &[(usize, super::pesbuf::PesFacts)],
+        out: &mut Vec<Frame>,
+    ) {
+        if au.drop_reason.is_none() {
+            self.au_bytes = Some(au.end - au.start);
+        }
+        close_access_unit(&mut self.tally, data, au, marks, out);
     }
 
     // Scan `data` for (E-)AC-3 syncframes and group them into access units, closing each only
@@ -119,22 +210,19 @@ impl Ac3Parser {
         let mut frame_pts_ns = base_pts_ns;
         let mut anchor = anchor;
         let mut pending: Option<PendingAu> = None;
-        // How far this call has proved there is no further syncframe to
-        // process; carried over so the held access unit's own bytes (and the
-        // junk after them) are not searched again next call.
+        // How far this call has proved there is no further syncframe to process.
         let mut scanned_to = 0usize;
+        // End of the last access unit in `data`, and the bytes skipped since it before `data`.
+        let mut unit_end = 0usize;
+        let mut skipped = self.skipped;
 
-        // Resume a held access unit instead of re-deriving it. `keep_from` was
-        // its first byte, so it starts at 0 of this buffer, and every frame in
-        // it was sized and CRC-gated on the call that built it.
+        // Resume a held access unit instead of re-deriving it: it starts at 0 of this buffer,
+        // and every frame in it was sized and CRC-gated on the call that built it.
         if let Some(h) = held {
-            let mut drop_reason = h.drop_reason;
-            // The one verdict that can have changed since: the track may have
-            // become poisoned while this access unit was held, and a re-scan
-            // would have picked that up.
-            if drop_reason.is_none() && self.tally.is_poisoned() {
-                drop_reason = Some("track-poisoned");
-            }
+            // The one verdict that can have changed since: the track may be poisoned now.
+            let drop_reason = h
+                .drop_reason
+                .or(self.tally.is_poisoned().then_some("track-poisoned"));
             pending = Some(PendingAu {
                 start: 0,
                 end: h.end,
@@ -144,48 +232,54 @@ impl Ac3Parser {
                 bsid: h.bsid,
             });
             frame_pts_ns = base_pts_ns + h.duration_ns as i64;
-            pos = h.scanned_to;
-            scanned_to = h.scanned_to;
+            (pos, scanned_to, unit_end, skipped) = (h.end, h.end, h.end, 0);
         }
 
         while pos < data.len() {
-            let sync = find_ac3_sync(&data[pos..]);
-            let start = match sync {
-                Some(offset) => pos + offset,
-                None => {
-                    // No syncword in `data[pos..]` at all: every byte but the
-                    // last is proved sync-free (a syncword is two bytes and the
-                    // second may still arrive).
-                    scanned_to = data.len().saturating_sub(1).max(pos);
-                    break;
-                }
-            };
-            scanned_to = start;
-
-            let remaining = &data[start..];
-
-            if remaining.len() < MIN_FRAME_BYTES {
-                // Not enough data to determine frame size — keep for next PES
+            let Some(offset) = find_ac3_sync(&data[pos..]) else {
+                // Every byte but the last is proved sync-free (a syncword is two bytes and the
+                // second may still arrive).
+                scanned_to = data.len().saturating_sub(1).max(pos);
                 break;
-            }
-
-            let bsid = get_bsid(remaining);
-            let frame_size = if bsid >= 11 {
-                eac3_frame_size(remaining)
-            } else {
-                ac3_frame_size(remaining)
             };
-
+            let start = pos + offset;
+            scanned_to = start;
+            let remaining = &data[start..];
+            if remaining.len() < MIN_FRAME_BYTES {
+                break; // too short to size: keep for the next PES
+            }
+            let bsid = get_bsid(remaining);
+            let frame_size = syncframe_size(remaining, bsid);
             if !(MIN_FRAME_BYTES..=MAX_FRAME_BYTES).contains(&frame_size) {
-                // Invalid/sub-header frame size (e.g. an E-AC-3 frmsiz of 0/1
-                // sizing to a 2/4-byte fragment) — skip this sync word.
+                // Invalid or sub-header size: skip this syncword. The bytes count as skipped.
                 pos = start + 2;
                 scanned_to = pos;
                 continue;
             }
-
+            let extends = substream_role(remaining, bsid) == SubstreamRole::Extends;
+            if extends {
+                self.saw_extension = true;
+            } else {
+                // The first unit starting in this PES's own bytes takes its timestamp, complete
+                // or not, so a genuine PTS jump is followed, not drifted past.
+                let unit = match &pending {
+                    Some(au) if au.drop_reason.is_none() => Some(au.end - au.start),
+                    _ => self.au_bytes,
+                };
+                let own = anchor
+                    .take_if(|a| start >= a.at)
+                    .map(|a| (a.pts_ns, start - unit_end.max(a.at)));
+                let dur_ns = frame_duration_ns(remaining, bsid) as i64;
+                let lost = skipped + start - unit_end;
+                frame_pts_ns = self.clock_at(lost, unit, dur_ns, own, frame_pts_ns);
+                (skipped, unit_end) = (0, start);
+            }
             if start + frame_size > data.len() {
-                // Incomplete frame — keep for next PES
+                // Incomplete: keep for the next PES. A new unit's header settles the one before
+                // it, so that one is not held and this unit keeps the timestamp it was given.
+                if !extends && let Some(au) = pending.take() {
+                    self.close(data, &au, marks, &mut frames);
+                }
                 break;
             }
 
@@ -198,81 +292,77 @@ impl Ac3Parser {
             // poisons the whole access unit — a dependent substream is useless
             // without its parent and vice versa — so it's dropped as one silence gap.
             let reason = ac3_drop_reason(&self.tally, frame, bsid);
+            let frame_end = match reason {
+                Some("crc" | "bsid") => self.resync_inside(data, start, frame_size),
+                _ => None,
+            }
+            .unwrap_or(start + frame_size);
 
-            if substream_role(remaining, bsid) == SubstreamRole::Extends {
+            if extends {
                 match pending.as_mut() {
-                    // A dependent (or additional independent, substreamid 1..7)
-                    // substream extending the frame set it directly follows; byte
-                    // contiguity is required to keep skipped junk out of the AU.
+                    // Extends the frame set it directly follows; byte contiguity is required
+                    // to keep skipped junk out of the AU.
                     Some(au) if au.end == start => {
-                        au.end = start + frame_size;
-                        if au.drop_reason.is_none() {
-                            au.drop_reason = reason;
-                        }
-                        self.saw_extension = true;
+                        au.end = frame_end;
+                        au.drop_reason = au.drop_reason.or(reason);
+                        unit_end = frame_end;
                     }
-                    // No open access unit: mid-frame-set resync, or a stream whose
-                    // mandatory substreamid-0 substream was never seen. Neither
-                    // decodable alone nor timeable, so skip it with no PTS advance.
+                    // No open access unit: a mid-frame-set resync, or a core that already left.
+                    // Neither decodable alone nor timeable, so skip it with no PTS advance.
                     _ => {
                         tracing::debug!(
                             target: "mux",
                             "ac3: substream with no open access unit (frame set joined mid-set); skipped"
                         );
+                        // Right behind the last unit it belonged to that one: not a lost unit.
+                        if skipped == 0 && start == unit_end {
+                            unit_end = frame_end;
+                        }
                     }
                 }
             } else {
                 if let Some(au) = pending.take() {
-                    close_access_unit(&mut self.tally, data, &au, marks, &mut frames);
+                    self.close(data, &au, marks, &mut frames);
                 }
-                // First AU starting in this PES's own bytes: adopt its timestamp so
-                // a genuine PTS jump is followed, not drifted past.
-                if let Some(a) = &anchor
-                    && start >= a.at
-                {
-                    frame_pts_ns = a.pts_ns;
-                    anchor = None;
+                if reason.is_none() {
+                    self.head = Some(head_key(frame));
                 }
                 let duration_ns = frame_duration_ns(remaining, bsid);
                 pending = Some(PendingAu {
                     start,
-                    end: start + frame_size,
+                    end: frame_end,
                     pts_ns: frame_pts_ns,
                     duration_ns,
                     drop_reason: reason,
                     bsid,
                 });
-                // Only the frame set's `substreamid`-0 independent substream
-                // advances the timeline: every other substream of the set covers
-                // the same time period (Annex E).
+                // Only the `substreamid`-0 independent substream advances the timeline: the
+                // others of the set cover the same time period (Annex E).
                 frame_pts_ns += duration_ns as i64;
+                unit_end = frame_end;
             }
-
-            pos = start + frame_size;
+            pos = frame_end;
             scanned_to = pos;
         }
 
-        // Close or HOLD the trailing access unit: its frame set may still continue
-        // in the next PES, so a growable AU is held and re-scanned next call, but
-        // only once this track has shown a substream extending an AU (E-AC-3).
+        // Close or HOLD the trailing access unit. It is held only on a track that has shown
+        // extending substreams, and only while one can still attach: a substream must follow
+        // it directly, so any byte examined past its end settles it.
         let mut hold_from = None;
         let mut held_out = None;
         if let Some(au) = pending {
-            if !at_eos && (au.bsid >= 11 || self.saw_extension) {
+            let growable = au.bsid >= 11 || self.saw_extension;
+            if !at_eos && growable && scanned_to <= au.end {
                 frame_pts_ns = au.pts_ns;
                 hold_from = Some(au.start);
-                // Everything below `scanned_to` is already searched and CRC-gated;
-                // record it rebased onto the carry-over (starting at `au.start`)
-                // so the next call resumes instead of redoing the work.
                 held_out = Some(HeldAu {
                     end: au.end - au.start,
-                    scanned_to: scanned_to.max(au.end) - au.start,
                     duration_ns: au.duration_ns,
                     drop_reason: au.drop_reason,
                     bsid: au.bsid,
                 });
             } else {
-                close_access_unit(&mut self.tally, data, &au, marks, &mut frames);
+                self.close(data, &au, marks, &mut frames);
             }
         }
 
@@ -294,12 +384,31 @@ impl Ac3Parser {
             None => data.len(),
         };
 
+        // Bounded: the count is a lower bound after a megabyte with no unit in it.
+        self.skipped = match hold_from {
+            Some(_) => 0,
+            None => (skipped + keep_from - unit_end).min(MAX_AC3_BUF),
+        };
+
         ScanOut {
             frames,
             keep_from,
             frame_pts_ns,
             held: held_out,
         }
+    }
+
+    // Emit what the carry-over holds complete (at EOS, or before a gap) and discard the rest: a
+    // partial frame there is never spliced onto later bytes.
+    fn drain_tail(&mut self) -> Vec<Frame> {
+        let acc = std::mem::replace(&mut self.acc, super::pesbuf::PesBuf::with_capacity(4096));
+        let marks = acc.marks_snapshot();
+        let held = self.held.take();
+        let out =
+            self.scan_access_units(acc.as_slice(), self.flush_pts_ns, None, true, &marks, held);
+        self.flush_pts_ns = out.frame_pts_ns;
+        self.skipped = 0;
+        out.frames
     }
 }
 
@@ -326,9 +435,6 @@ struct ScanOut {
 struct HeldAu {
     /// End of the access unit's bytes.
     end: usize,
-    /// How far the scan that built it had searched (`>= end`). Bytes below it
-    /// hold no further syncframe to process.
-    scanned_to: usize,
     /// Duration contributed by the access unit's `substreamid`-0 substream.
     duration_ns: u64,
     /// Decodability verdict reached for it so far.
@@ -441,16 +547,15 @@ fn ac3_drop_reason(
 
 impl CodecParser for Ac3Parser {
     fn parse(&mut self, pes: &PesPacket) -> Vec<Frame> {
-        // B1: a concealed/lost gap means `buf` holds a TRUNCATED frame; appending
-        // post-gap bytes would splice a corrupt frame, so drop the partial and
-        // resync on the next syncword. Handled before the empty-data guard.
-        if pes.discontinuity {
-            self.acc.clear();
-            // The held access unit's bytes went with it.
-            self.held = None;
-        }
+        // B1: packets were lost before this PES. A complete unit still held is emitted; a
+        // truncated one is dropped, never joined to post-gap bytes.
+        let mut frames = if pes.discontinuity {
+            self.drain_tail()
+        } else {
+            Vec::new()
+        };
         if pes.data.is_empty() {
-            return Vec::new();
+            return frames;
         }
 
         // This PES's timestamp applies to the first AU that STARTS in its own bytes;
@@ -462,74 +567,46 @@ impl CodecParser for Ac3Parser {
             pts_ns: pts_to_ns(p),
         });
 
-        // Prepend leftover from the previous PES, then take the scratch buffer out
-        // of `self` so the scanner can borrow `self.tally`; it's put back at the
-        // end, keeping its capacity. There is no early return after this point.
         self.acc.push(pes);
-        let mut buf = std::mem::take(&mut self.scratch);
-        buf.clear();
-        buf.extend_from_slice(self.acc.as_slice());
-        let marks = self.acc.marks_snapshot();
-        let data = &buf;
+        // Out of `self` while the scanner borrows it; put back below. No early return between.
+        let mut acc = std::mem::replace(&mut self.acc, super::pesbuf::PesBuf::with_capacity(0));
+        let marks = acc.marks_snapshot();
         let held = self.held.take();
-        let ScanOut {
-            frames,
-            keep_from,
-            frame_pts_ns,
-            held: still_held,
-        } = self.scan_access_units(data, self.flush_pts_ns, anchor, false, &marks, held);
-
-        if keep_from < data.len() {
-            let tail = &data[keep_from..];
-            if tail.len() > MAX_AC3_BUF {
-                // No frame could be parsed out of a buffer this large — this is
-                // not valid AC-3 here. Drop it and resync on the next PES rather
-                // than grow without bound on pathological input.
-                tracing::debug!(
-                    target: "mux",
-                    "ac3: carry-over buffer exceeded {} bytes without a frame; dropping and resyncing",
-                    MAX_AC3_BUF
-                );
-                self.acc.clear();
-                self.held = None;
-                // Advance the cadence like the other two paths out of this block.
-                // No known input reaches this branch; it must still drop the held
-                // AU and advance, or a stale HeldAu would resume after the resync.
-                self.flush_pts_ns = frame_pts_ns;
-            } else {
-                self.acc.drain(keep_from);
-                self.held = still_held;
-                // Carried bytes, when later completed and emitted, are timed at the
-                // PTS the scanner reached here — the next AU's PTS, or for a HELD
-                // AU, its own PTS, so the hold never shifts it.
-                self.flush_pts_ns = frame_pts_ns;
-            }
+        let out = self.scan_access_units(
+            acc.as_slice(),
+            self.flush_pts_ns,
+            anchor,
+            false,
+            &marks,
+            held,
+        );
+        // Carried bytes are timed at the PTS the scanner reached (a HELD unit at its own), and
+        // the cadence is kept when nothing is carried, for a following PES with no PTS.
+        self.flush_pts_ns = out.frame_pts_ns;
+        let tail = acc.len() - out.keep_from;
+        if tail > MAX_AC3_BUF {
+            // No frame could be parsed out of a buffer this large: this is not valid AC-3
+            // here. Drop it and resync on the next PES rather than grow without bound.
+            tracing::debug!(
+                target: "mux",
+                "ac3: carry-over buffer exceeded {} bytes without a frame; dropping and resyncing",
+                MAX_AC3_BUF
+            );
+            acc.clear();
+            self.skipped = 0;
+        } else if tail == 0 {
+            acc.clear();
         } else {
-            self.acc.clear();
-            self.held = None;
-            // Nothing carried, but keep the cadence so a following PES with no
-            // PTS (no anchor) continues the timeline instead of reusing a stale
-            // value.
-            self.flush_pts_ns = frame_pts_ns;
+            acc.drain(out.keep_from);
+            self.held = out.held;
         }
-
-        // Hand the working buffer back so the next PES reuses its capacity.
-        // `data` borrowed it; that borrow ends here, at its last use.
-        self.scratch = buf;
+        self.acc = acc;
+        frames.extend(out.frames);
         frames
     }
 
     fn flush(&mut self) -> Vec<Frame> {
-        // Drain the carry-over at EOS: an AU (possibly held for a dependent
-        // substream) may sit there with no following PES to close it, else the
-        // last ~32ms of audio is lost. `at_eos` closes it instead of holding.
-        let buf = self.acc.as_slice().to_vec();
-        let marks = self.acc.marks_snapshot();
-        self.acc.clear();
-        let held = self.held.take();
-        let out = self
-            .scan_access_units(&buf, self.flush_pts_ns, None, true, &marks, held)
-            .frames;
+        let out = self.drain_tail();
         // Aggregate drop report at end-of-stream (warn-level, always visible).
         self.tally.log_summary();
         out

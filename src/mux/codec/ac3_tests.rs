@@ -23,62 +23,6 @@ fn finalize_ac3_crc(frame: &mut [u8]) {
     frame[n - 1] = (c & 0xFF) as u8;
 }
 
-// The per-PES working buffer must be REUSED, not reallocated (`parse` runs ~10^5 times per
-// audio track).
-#[test]
-fn the_working_buffer_is_reused_across_packets_not_reallocated() {
-    let mut parser = Ac3Parser::new();
-    let frame = make_ac3_frame(0, 0);
-
-    parser.parse(&PesPacket {
-        source: None,
-        pid: 0x1100,
-        pts: Some(90_000),
-        dts: None,
-        data: frame.clone(),
-        discontinuity: false,
-    });
-    let cap_after_first = parser.scratch.capacity();
-    assert!(
-        cap_after_first > 0,
-        "the buffer must be handed back to the parser, not dropped"
-    );
-
-    // Discriminator: LARGE packet then small. A reused buffer keeps the large
-    // capacity; a fresh `Vec` drops to the small size. Equal-sized packets
-    // can't tell those apart — an earlier to_vec()-per-call bug passed that test.
-    let big = [frame.clone(), frame.clone(), frame.clone(), frame.clone()].concat();
-    parser.parse(&PesPacket {
-        source: None,
-        pid: 0x1100,
-        pts: None,
-        dts: None,
-        data: big.clone(),
-        discontinuity: false,
-    });
-    let cap_after_big = parser.scratch.capacity();
-    assert!(
-        cap_after_big >= big.len(),
-        "the buffer must have grown to hold the large packet"
-    );
-
-    parser.parse(&PesPacket {
-        source: None,
-        pid: 0x1100,
-        pts: None,
-        dts: None,
-        data: frame.clone(),
-        discontinuity: false,
-    });
-    assert_eq!(
-        parser.scratch.capacity(),
-        cap_after_big,
-        "after a small packet the buffer must STILL hold the large \
-             capacity — a fresh allocation per call would have shrunk to the \
-             small packet's size"
-    );
-}
-
 #[test]
 fn parse_empty_pes() {
     let mut parser = Ac3Parser::new();
@@ -1230,7 +1174,8 @@ fn orphan_dependent_substream_is_skipped() {
     let mut parser = Ac3Parser::new();
     let mut data = make_eac3_frame(1, 0, 96); // dependent first — no parent
     data.extend_from_slice(&make_ac3_frame(0, 2)); // legacy AC-3 follows
-    let f = parser.parse(&make_eac3_pes(data));
+    let mut f = parser.parse(&make_eac3_pes(data));
+    f.extend(parser.flush());
     assert_eq!(f.len(), 1, "only the parentable frame is emitted");
     assert_eq!(f[0].data.len(), 160, "the AC-3 frame, not the orphan");
     assert_eq!(
