@@ -134,8 +134,14 @@ impl ProofCache {
         self.lock().get(&piece).copied()
     }
 
+    // A proof only moves forward: a reader that began before another one proved the piece must
+    // not put `Provisional` back.
     pub(crate) fn set(&self, piece: u32, proof: Proof) {
-        self.lock().insert(piece, proof);
+        let mut map = self.lock();
+        let proven = matches!(map.get(&piece), Some(Proof::Proven(_)));
+        if !(proven && matches!(proof, Proof::Provisional(..))) {
+            map.insert(piece, proof);
+        }
     }
 }
 
@@ -890,10 +896,7 @@ impl KeyRing {
             .iter()
             .map(|e| (e.start_lba, e.start_lba.saturating_add(e.sector_count)))
             .collect();
-        let stop = StopKind::Title {
-            disc_hash: disc.aacs_disc_hash(),
-        };
-        self.decrypting(inner, Some(&extents), stop, false)
+        self.decrypting(inner, Some(&extents), self.title_stop(), false)
     }
 
     /// The whole-disc decrypting reader for a decrypted image or folder copy over the raw,
