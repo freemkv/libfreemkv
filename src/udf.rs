@@ -510,15 +510,13 @@ impl UdfFs {
         Ok(merged)
     }
 
-    /// Every sector a scan of this filesystem reads that is NOT Clip AV stream data:
-    /// the volume structures before the partition, the Metadata File, every directory
-    /// and File Entry (stream files' included), and every file's data outside
-    /// `/BDMV/STREAM` (any size).
+    /// Every sector a scan of this filesystem reads that is NOT Clip AV stream data: the volume
+    /// structures, the Metadata File, every directory and File Entry (stream files' included),
+    /// and every file's data outside `/BDMV/STREAM` (any size).
     ///
-    /// AACS BD Pre-recorded Book 0.953 §3.7: "the BEF shall be set to 0b for the sectors
-    /// that do not correspond to Clip AV stream files under \BDMV\STREAM directory." None
-    /// of these is bus-encrypted. A file outside the stream directory whose File Entry cannot be
-    /// read fails the walk: a staged image would silently lack its data.
+    /// AACS BD Pre-recorded Book 0.953 §3.7: "the BEF shall be set to 0b for the sectors that
+    /// do not correspond to Clip AV stream files under \BDMV\STREAM directory." A file outside
+    /// it whose File Entry cannot be read fails the walk: a staged image would lack its data.
     pub(crate) fn non_stream_ranges(
         &self,
         reader: &mut dyn SectorSource,
@@ -1085,9 +1083,7 @@ fn span_extents(abs: &[AbsExtent]) -> Result<Vec<(u32, u32)>> {
         .collect()
 }
 
-/// Read the UDF filesystem from a Blu-ray disc.
-///
-/// Follows the UDF pointer chain:
+/// Read the UDF filesystem from a Blu-ray disc, following the UDF pointer chain:
 /// 1. AVDP (sector 256, else N-256 or N) → VDS location
 /// 2. VDS (main, else reserve) → Partition Descriptor (physical partition start)
 ///    → Logical Volume Descriptor (FSD location + partition maps)
