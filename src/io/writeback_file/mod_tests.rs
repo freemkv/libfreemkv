@@ -824,3 +824,14 @@ fn a_wait_that_timed_out_in_a_write_is_a_stall_at_the_drop() {
     w.write_all(&[1u8; CHUNK]).unwrap();
     assert_the_drop_does_not_wait(w, released);
 }
+
+// A stall met by a write is remembered too: the drop must not close inline.
+#[test]
+fn a_stall_in_a_write_is_remembered() {
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let file = tempfile::tempfile().unwrap();
+    let ops = Arc::new(StuckOps(released.clone()));
+    let mut w = WritebackFile::with_flush_ops(file, ops, short_stall()).unwrap();
+    stall_by_writing(&mut w);
+    assert_the_drop_does_not_wait(w, released);
+}
