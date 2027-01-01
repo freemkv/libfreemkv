@@ -233,6 +233,15 @@ pub fn derive_media_key_and_pk_from_dk(
     dk_walk(&MkbTables::parse(mkb)?, device_keys)
 }
 
+// The device number the walk compares: `node` holds its low 16 bits; above them, under the key's
+// u-mask, a device that holds the key agrees with the key's uv ([C] §3.2.4).
+pub(super) fn device_number(dk: &DeviceKey) -> u32 {
+    let u_mask = 0xFFFF_FFFFu32
+        .checked_shl(u32::from(dk.u_mask_shift))
+        .unwrap_or(0);
+    u32::from(dk.node) | (dk.uv & u_mask & 0xFFFF_0000)
+}
+
 // The subset-difference DK walk over already-located tables.
 fn dk_walk(t: &MkbTables<'_>, device_keys: &[DeviceKey]) -> Option<([u8; 16], [u8; 16])> {
     let (mk_dv, uvs, cvalues) = (&t.mk_dv, t.uvs, t.cvalues);
@@ -241,7 +250,7 @@ fn dk_walk(t: &MkbTables<'_>, device_keys: &[DeviceKey]) -> Option<([u8; 16], [u
     let num_uvs = sd_slots(uvs);
 
     for dk in device_keys {
-        let device_number = dk.node as u32;
+        let device_number = device_number(dk);
 
         // Find applying subset-difference for this device
         for uvs_idx in 0..num_uvs {
@@ -303,8 +312,8 @@ fn dk_walk(t: &MkbTables<'_>, device_keys: &[DeviceKey]) -> Option<([u8; 16], [u
 ///
 /// On the first verifying candidate it pins `(uv, u_mask_shift)` — invariant for
 /// the key across all discs — and resolves a gate-passing `node`. Returns a
-/// [`DeviceKey`] ready to bank and reuse on every future disc via
-/// [`derive_media_key_from_dk`]. `None` if the key does not apply to this MKB.
+/// [`DeviceKey`] ready to bank and reuse on every future disc via [`derive_media_key_from_dk`].
+/// `None` if the key does not apply to this MKB, or no 16-bit `node` passes its gate.
 pub fn recover_dk_position(mkb: &[u8], key: &[u8; 16]) -> Option<DeviceKey> {
     let t = MkbTables::parse(mkb)?;
     let (mk_dv, uvs, cvalues) = (t.mk_dv, t.uvs, t.cvalues);

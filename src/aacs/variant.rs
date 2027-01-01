@@ -139,7 +139,7 @@ pub fn walk_processing_key(
 
     let variant_present = is_variant_mkb(records);
     for dk in device_keys {
-        let device_number = dk.node as u32;
+        let device_number = super::derive::device_number(dk);
 
         for uvs_idx in 0..num_uvs {
             let p_uv = &uvs[1 + 5 * uvs_idx..];
