@@ -4844,9 +4844,10 @@ fn a_damaged_pack_in_two_windows_counts_once() {
 
 // A set over `spans` (`(start, sectors)`), holding nothing else.
 fn ring_over(spans: &[(u32, u32)]) -> KeyRing {
-    let mut i = Inner::empty();
-    i.spans = spans.iter().map(|&(s, n)| (s, n, u64::from(s))).collect();
-    KeyRing(Arc::new(i))
+    KeyRing(Arc::new(Inner {
+        spans: spans.iter().map(|&(s, n)| (s, n, u64::from(s))).collect(),
+        ..Inner::default()
+    }))
 }
 
 #[test]

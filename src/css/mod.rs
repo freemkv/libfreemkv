@@ -61,29 +61,6 @@ impl std::fmt::Debug for CssState {
     }
 }
 
-/// Recover the CSS title key with no keys, by scanning scrambled sectors and
-/// running the known-plaintext attack (see the [`keyless`] module).
-///
-/// Scans a bounded sector budget across `extents` and returns the first sector
-/// that yields a key — no player keys, no disc-key crack. Works on a live
-/// drive and on disc images alike.
-///
-/// This convenience form runs to completion (no cancellation); callers needing a cancel token,
-/// or the three-way [`CrackOutcome`], use [`crack_key_outcome`].
-#[deprecated(
-    since = "1.8.0",
-    note = "collapses Halted/Unreadable to None, hiding a cancellation or a read \
-            error as a plain crack failure; use crack_key_outcome and match on \
-            CrackOutcome instead"
-)]
-pub fn crack_key(
-    reader: &mut dyn SectorSource,
-    extents: &[Extent],
-    batch_sectors: u16,
-) -> Option<CssState> {
-    crack_key_outcome(reader, extents, batch_sectors, None).into_state()
-}
-
 /// Outcome of a CSS crack scan. Without a key never pass scrambled sectors on as plain: refuse
 /// the content, or judge each scrambled sector when it is read.
 ///
@@ -103,8 +80,7 @@ pub enum CrackOutcome {
 }
 
 impl CrackOutcome {
-    /// The cracked `CssState`, if any. `None` for every other outcome. Lets the
-    /// `Option`-returning wrappers stay thin.
+    /// The cracked `CssState`, if any. `None` for every other outcome.
     pub fn into_state(self) -> Option<CssState> {
         match self {
             CrackOutcome::Cracked(s) => Some(s),
@@ -119,9 +95,9 @@ impl CrackOutcome {
     }
 }
 
-/// [`crack_key`] returning the full [`CrackOutcome`] so callers can
-/// distinguish "genuinely unencrypted" from "encrypted but uncrackable" — the
-/// latter must become a hard error, never a silent fall-through to plaintext.
+/// Recovers the CSS title key with no keys: scans a bounded sector budget across `extents`, on a
+/// live drive or an image, and returns the first sector's key the known-plaintext attack gives
+/// (see [`keyless`]). "Encrypted but uncrackable" must become a hard error, never plaintext.
 ///
 /// Takes an optional cooperative-cancellation token: polls `halt` once per
 /// batch (the same cadence sweep/patch use) and emits a `freemkv::heartbeat`
@@ -136,32 +112,34 @@ pub fn crack_key_outcome(
     crack_key_scan(reader, extents, batch_sectors, halt, MAX_TRIES).outcome
 }
 
+// The first extent holding sector `lba`, and how far into it that is.
+fn holding(extents: &[Extent], lba: u32) -> Option<(usize, u32)> {
+    let into = |e: &Extent| {
+        let off = lba.checked_sub(e.start_lba)?;
+        (off < e.sector_count).then_some(off)
+    };
+    let mut offs = extents.iter().map(into).enumerate();
+    offs.find_map(|(i, off)| Some((i, off?)))
+}
+
 // `extents` from sector `lba` on: the one holding it, cut to start there, and those after it.
 pub(crate) fn extents_from(extents: &[Extent], lba: u32) -> Vec<Extent> {
-    let holds = |e: &Extent| {
-        lba.checked_sub(e.start_lba)
-            .is_some_and(|d| d < e.sector_count)
-    };
-    let Some(i) = extents.iter().position(holds) else {
+    let Some((i, off)) = holding(extents, lba) else {
         return Vec::new();
     };
     let mut rest = extents[i..].to_vec();
-    rest[0].sector_count -= lba - rest[0].start_lba;
+    rest[0].sector_count -= off;
     rest[0].start_lba = lba;
     rest
 }
 
 // The last `max` sectors of `extents`, in file order, before sector `lba`.
 pub(crate) fn extents_before(extents: &[Extent], lba: u32, max: u32) -> Vec<Extent> {
-    let holds = |e: &Extent| {
-        lba.checked_sub(e.start_lba)
-            .is_some_and(|d| d < e.sector_count)
-    };
-    let Some(i) = extents.iter().position(holds) else {
+    let Some((i, off)) = holding(extents, lba) else {
         return Vec::new();
     };
     let mut out = extents[..=i].to_vec();
-    out[i].sector_count = lba - out[i].start_lba;
+    out[i].sector_count = off;
     let mut left = max;
     for e in out.iter_mut().rev() {
         let keep = e.sector_count.min(left);
@@ -194,22 +172,20 @@ pub(crate) fn crack_rest(
     halt: Option<&crate::halt::Halt>,
 ) -> crate::error::Result<Search> {
     let scan = crack_key_scan(reader, extents, batch_sectors, halt, MAX_TRIES);
-    let (lost, tried, marks) = (scan.lost, scan.tried, scan.marks);
-    let missed = scan.missed;
-    let (key, looked) = match scan.outcome {
-        CrackOutcome::Cracked(state) => (Some(state.title_key), true),
+    let key = match scan.outcome {
+        CrackOutcome::Cracked(state) => Some(state.title_key),
         CrackOutcome::Halted => return Err(crate::error::Error::Halted),
         CrackOutcome::Unreadable(e) if crate::keys::evidence::fatal_read_of(reader, &e) => {
             return Err(e);
         }
-        _ => (None, !lost),
+        _ => None,
     };
     Ok(Search {
         key,
-        looked,
-        missed,
-        tried,
-        marks,
+        looked: key.is_some() || !scan.lost,
+        missed: scan.missed,
+        tried: scan.tried,
+        marks: scan.marks,
     })
 }
 
@@ -689,12 +665,11 @@ fn rekey(
 }
 
 /// [`descramble_region`], then judged: how many packs a check shows the key did not open. They
-/// are zero-filled, or with `keep` put back scrambled as they were. A pack that was plain under
-/// stray scramble bits is put back too, uncounted. One no check applies to stays descrambled.
+/// are zero-filled. A pack that was plain under stray scramble bits is put back, uncounted. One
+/// no check applies to stays descrambled.
 pub(crate) fn descramble_checked(
     buf: &mut [u8],
     title_key: &mut [u8; 5],
-    keep: bool,
 ) -> crate::error::Result<u64> {
     // The packs a check applies to as read: index, flags offset, whether plain already, bytes.
     let mut judged: Vec<(usize, usize, bool, [u8; 2048])> = Vec::new();
@@ -725,7 +700,7 @@ pub(crate) fn descramble_checked(
             if now != held && verify::placed(&again, *at) == Some(true) {
                 *pack = again;
             } else {
-                *pack = if keep { *raw } else { [0; 2048] };
+                *pack = [0; 2048];
                 sealed += 1;
             }
         }
@@ -891,6 +866,5 @@ pub(crate) fn checkable_sectors(key: &[u8; 5], n: usize, seed: u32) -> (Vec<u8>,
 }
 
 #[cfg(test)]
-#[allow(deprecated)] // this module exercises crack_key itself, deliberately
 #[path = "mod_tests.rs"]
 mod tests;

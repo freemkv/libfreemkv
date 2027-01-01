@@ -2,6 +2,7 @@
 
 use super::selection_partition::Reach;
 use super::*;
+use crate::bytes::{be32, be32_at};
 use crate::ifo;
 use crate::keys::evidence::{fatal_read_of, survivable};
 use crate::sector::SectorSource;
@@ -37,8 +38,7 @@ pub(crate) fn is_nav_pack(sector: &[u8]) -> bool {
 
 /// The sector a navigation pack gives as its own, within its title set's VOBs (`nv_pck_lbn`).
 pub(crate) fn nav_pack_lbn(pack: &[u8]) -> Option<u32> {
-    let field = pack.get(DSI_NV_PCK_LBN..)?.first_chunk()?;
-    Some(u32::from_be_bytes(*field))
+    be32_at(pack, DSI_NV_PCK_LBN)
 }
 
 // Most interleaved units one scan reads, and again adds to its titles.
@@ -49,7 +49,7 @@ const CHAIN_UNREADABLE: &str = "unit chain unreadable";
 const UNITS_SPENT: &str = "scan's unit budget spent";
 
 // Bytes in `extents`, saturating: the lengths are the disc's own claims.
-fn extents_bytes(extents: &[Extent]) -> u64 {
+pub(super) fn extents_bytes(extents: &[Extent]) -> u64 {
     extents.iter().fold(0, |sum: u64, e| {
         sum.saturating_add(u64::from(e.sector_count) * crate::consts::SECTOR_BYTES_U64)
     })
@@ -85,8 +85,7 @@ fn walk_units(
         if survivable(read, reader)?.is_none_or(|n| n < buf.len()) || !is_nav_pack(&buf) {
             return Ok(None);
         }
-        let word = |o: usize| u32::from_be_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
-        let (end_rel, next_rel) = (word(DSI_ILVU_EA), word(DSI_NEXT_ILVU_SA));
+        let (end_rel, next_rel) = (be32(&buf, DSI_ILVU_EA), be32(&buf, DSI_NEXT_ILVU_SA));
         let next = match next_rel {
             0 | NO_NEXT_ILVU.. => None,
             rel => at.checked_add(rel),
@@ -337,13 +336,8 @@ impl Disc {
                             units
                         }
                     };
-                    match chain.and_then(|u| {
-                        if u.len() <= held {
-                            Ok(u)
-                        } else {
-                            Err(UNITS_SPENT)
-                        }
-                    }) {
+                    let fits = |u: &std::rc::Rc<[Extent]>| u.len() <= held;
+                    match chain.and_then(|u| Some(u).filter(fits).ok_or(UNITS_SPENT)) {
                         Ok(units) => {
                             held -= units.len();
                             extents.extend_from_slice(&units);
@@ -438,11 +432,7 @@ impl Disc {
 
                 // The dropped head is angle pieces, which chapter times already leave out (an
                 // angle block plays one angle); marks inside it collapse to one at 0.0.
-                let times: Vec<f64> = dvd_title
-                    .chapter_times
-                    .iter()
-                    .map(|&t| t.max(0.0))
-                    .collect();
+                let times = &dvd_title.chapter_times;
                 let in_head = times.iter().filter(|&&t| t <= 0.0).count();
                 let skipped = in_head.saturating_sub(1);
                 // Disc text names each chapter; names are indexed from before the head was
@@ -451,18 +441,13 @@ impl Disc {
                     .chapter_names
                     .get(&(ts.vts_number, dvd_title.vts_title_num))
                     .and_then(|n| program_names(n, dvd_title));
-                let chapters: Vec<Chapter> = times
-                    .into_iter()
-                    .skip(skipped)
-                    .enumerate()
-                    .map(|(i, time_secs)| Chapter {
-                        time_secs,
-                        name: names
-                            .as_ref()
-                            .and_then(|n| n.get(skipped + i).cloned().flatten())
-                            .unwrap_or_else(|| chapter_name(i)),
-                    })
-                    .collect();
+                let mut chapters = numbered_chapters(times.iter().skip(skipped).copied());
+                let names = names.into_iter().flatten().skip(skipped);
+                for (chapter, name) in chapters.iter_mut().zip(names) {
+                    if let Some(name) = name {
+                        chapter.name = name;
+                    }
+                }
 
                 // Cut short, or a damaged cell: some of its content is missing.
                 let cut = dvd_title.truncated || dvd_title.has_inverted_cell();
@@ -507,12 +492,11 @@ impl Disc {
                     // The dropped head is angle pieces, which the title time already leaves out.
                     duration_secs: dvd_title.duration_secs,
                     size_bytes,
-                    clips: Vec::new(),
                     streams,
                     chapters,
                     extents,
                     content_format: ContentFormat::DvdPs,
-                    codec_privates: Vec::new(),
+                    ..DiscTitle::empty()
                 });
             }
         }

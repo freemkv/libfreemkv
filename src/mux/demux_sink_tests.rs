@@ -18,7 +18,7 @@ fn a_hostile_language_code_cannot_break_the_output_filename() {
     assert!(matches!(opts.naming, Naming::Friendly), "default naming");
 
     for lang in ["\u{0}\u{0}\u{0}", "a/b", "..", "a\nb", "e:s"] {
-        let stem = DemuxSink::stem_for(&opts, 1, 0x1100, lang, Codec::Ac3);
+        let stem = DemuxSink::stem_for(&opts, 1, 0x1100, lang, codec_names(Codec::Ac3).1);
         assert!(
             !stem.chars().any(|c| c.is_control()),
             "control character survived into the filename for {lang:?}: {stem:?}"
@@ -42,7 +42,7 @@ fn an_ordinary_language_code_survives_sanitising() {
         base: "Movie".to_string(),
         ..Default::default()
     };
-    let stem = DemuxSink::stem_for(&opts, 1, 0x1100, "eng", Codec::Ac3);
+    let stem = DemuxSink::stem_for(&opts, 1, 0x1100, "eng", codec_names(Codec::Ac3).1);
     assert!(stem.contains("eng"), "got {stem:?}");
 }
 
@@ -2191,7 +2191,7 @@ fn a_failed_track_still_settles_the_others() {
     let opts = DemuxOptions::default();
     let mut sink = DemuxSink::create(dir.path(), &title, &opts).unwrap();
     // A folder where the DvdSub `.idx` goes: that write fails.
-    let stem = DemuxSink::stem_for(&opts, 1, 0x1200, "eng", Codec::DvdSub);
+    let stem = DemuxSink::stem_for(&opts, 1, 0x1200, "eng", codec_names(Codec::DvdSub).1);
     std::fs::create_dir(dir.path().join(format!("{stem}.idx"))).unwrap();
 
     sink.write(&PesFrame {
@@ -2365,7 +2365,7 @@ fn a_give_up_behind_a_failed_sidecar_stops_the_rest() {
     let dir = tempfile::tempdir().unwrap();
     let mut sink = shared_sink(dir.path(), &title, &flush, &halt);
     let opts = DemuxOptions::default();
-    let stem = DemuxSink::stem_for(&opts, 1, 0x1200, "eng", Codec::DvdSub);
+    let stem = DemuxSink::stem_for(&opts, 1, 0x1200, "eng", codec_names(Codec::DvdSub).1);
     std::fs::create_dir(dir.path().join(format!("{stem}.idx"))).unwrap();
     let stall = std::time::Duration::from_millis(200);
     put_on_slow_storage(&mut sink, &halt, 1, 1024, 30, stall);

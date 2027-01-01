@@ -13,6 +13,7 @@
 //! set, the `.sup` writer after the last one. Holding the set until its end stored it seconds
 //! after its video, and players showed it late.
 
+use super::pesbuf::PesFacts;
 use super::{CodecParser, Frame, PesPacket, pts_to_ns};
 
 const SEGMENT_PCS: u8 = 0x16;
@@ -62,23 +63,11 @@ pub fn display_set_is_forced(frame_data: &[u8]) -> Option<bool> {
 /// This is the SINGLE classification used by both the MKV muxer (accumulating a
 /// track's frames during a rip) and the `info`-time forced probe (feeding the
 /// demuxed display sets), so both reach the identical verdict.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ForcedTracker {
-    has_display: bool,
-    all_forced: bool,
-    displays: u32,
-    forced_displays: u32,
-}
-
-impl Default for ForcedTracker {
-    fn default() -> Self {
-        Self {
-            has_display: false,
-            all_forced: true,
-            displays: 0,
-            forced_displays: 0,
-        }
-    }
+    facts: ForcedFacts,
+    /// A display set without the flag was seen.
+    unforced: bool,
 }
 
 /// The disc-shaped facts about ONE subtitle track that a demotion decision
@@ -145,14 +134,13 @@ impl ForcedTracker {
     /// PCS, other segments) are ignored.
     pub fn observe(&mut self, frame_data: &[u8]) {
         if let Some(forced) = display_set_is_forced(frame_data) {
-            self.has_display = true;
-            self.all_forced &= forced;
+            self.unforced |= !forced;
             // Saturating: the counts drive a shape comparison between tracks, so
             // a pathological stream must pin them, never wrap (and never panic
             // on an overflow in a debug build).
-            self.displays = self.displays.saturating_add(1);
+            self.facts.displays = self.facts.displays.saturating_add(1);
             if forced {
-                self.forced_displays = self.forced_displays.saturating_add(1);
+                self.facts.forced_displays = self.facts.forced_displays.saturating_add(1);
             }
         }
     }
@@ -160,17 +148,14 @@ impl ForcedTracker {
     /// The counts behind the verdict: how many display sets were seen and how
     /// many carried `forced_on_flag`. Feeds [`demotable`].
     pub fn facts(&self) -> ForcedFacts {
-        ForcedFacts {
-            displays: self.displays,
-            forced_displays: self.forced_displays,
-        }
+        self.facts
     }
 
     /// Whether the track has already shown a NON-forced subtitle — i.e. its
     /// verdict is settled at "not forced" and further observation can be skipped
     /// (the early-exit the probe uses to avoid reading the whole clip).
     pub fn settled_not_forced(&self) -> bool {
-        self.has_display && !self.all_forced
+        self.unforced
     }
 
     /// Whether ANY display set was observed. When false the track's forced state
@@ -178,12 +163,12 @@ impl ForcedTracker {
     /// probe should leave any existing (vendor-derived) flag untouched rather
     /// than assert "not forced".
     pub fn observed(&self) -> bool {
-        self.has_display
+        self.facts.displays > 0
     }
 
     /// Final verdict: forced iff it displayed subtitles and every one was forced.
     pub fn is_forced(&self) -> bool {
-        self.has_display && self.all_forced
+        self.observed() && !self.unforced
     }
 }
 
@@ -196,7 +181,7 @@ pub struct PgsParser {
     /// END (or the next PCS, if its END is lost) — so its timestamp and source are
     /// the opening packet's, never the closing packet's. Same rule the other
     /// buffering parsers get from `PesBuf::front`.
-    pending: Option<(super::pesbuf::PesFacts, Vec<u8>)>,
+    pending: Option<(PesFacts, Vec<u8>)>,
     /// How many bytes of `pending`'s data [`Self::is_complete`] has already
     /// walked and confirmed are complete segments (no END found among them).
     /// Lets a pending set that accumulates many small appended PES
@@ -235,9 +220,21 @@ impl PgsParser {
         }
     }
 
+    // The set being built is broken: nothing is kept up to the next timed PCS.
+    fn skip_set(&mut self, why: &'static str) {
+        self.skip_to_pcs = true;
+        self.note_drop(why);
+    }
+
     fn note_drop(&mut self, why: &'static str) {
         self.dropped += 1;
         tracing::debug!(target: "mux", why, "PGS: display set left out");
+    }
+
+    // Forget the pending set; whether there was one.
+    fn discard(&mut self) -> bool {
+        self.scan_offset = 0;
+        self.pending.take().is_some()
     }
 
     fn is_clear(data: &[u8]) -> bool {
@@ -311,13 +308,12 @@ impl PgsParser {
             computed
         };
         Some(Frame {
-            discontinuity: false,
-            coding: None,
             source: facts.source,
             pts_ns: start_pts,
             keyframe: true,
             data,
             duration_ns: Some(duration),
+            ..Frame::default()
         })
     }
 }
@@ -337,112 +333,71 @@ impl CodecParser for PgsParser {
         // always carry a PTS, so a missing one is a malformed-stream path we skip.
         let pts = pes.pts.map(pts_to_ns);
 
-        let is_pcs = pes.data[0] == SEGMENT_PCS;
-
-        // A gap before this PCS cut the held set off from its END; emitting it would be malformed.
-        if is_pcs && pes.discontinuity {
-            if self.pending.take().is_some() {
+        if pes.data[0] == SEGMENT_PCS {
+            // A gap before this PCS cut the held set off from its END; emitting it would be
+            // malformed.
+            if pes.discontinuity && self.discard() {
                 self.note_drop("cut by a gap");
             }
-            self.scan_offset = 0;
-        }
-
-        // A PCS too short for number_of_composition_objects is malformed. Don't
-        // let it fall to the non-PCS arm (would pollute the pending set): close
-        // any pending set with a fallback and drop the header to resync on next PCS.
-        if is_pcs && pes.data.len() <= PCS_NUM_OBJECTS_OFFSET {
-            self.skip_to_pcs = true;
-            self.note_drop("its PCS is cut short");
-            out.extend(self.emit_pending(None));
-            return;
-        }
-
-        let pcs_num_objects = if is_pcs {
-            Some(pes.data[PCS_NUM_OBJECTS_OFFSET])
-        } else {
-            None
-        };
-
-        match pcs_num_objects {
+            // A PCS too short for number_of_composition_objects, or with no PTS, starts no set: in
+            // the pending one its bytes would be pollution, and a 0 sentinel is a wrong start.
+            let unusable = if pes.data.len() <= PCS_NUM_OBJECTS_OFFSET {
+                Some("its PCS is cut short")
+            } else {
+                pts.is_none().then_some("no timestamp")
+            };
+            if let Some(why) = unusable {
+                self.skip_set(why);
+                out.extend(self.emit_pending(None));
+                return;
+            }
             // Every PCS starts a new set, including empty compositions. Keep
             // the clear's following WDS/END with it, rather than emitting orphan
             // packets that lose timing when display sets are merged.
-            Some(_) => match pts {
-                Some(start) => {
-                    self.skip_to_pcs = false;
-                    self.scan_offset = 0;
-                    out.extend(self.emit_pending(Some(start)));
-                    if pes.data.len() > MAX_PGS_PENDING_BYTES {
-                        tracing::warn!(target: "mux", bytes = pes.data.len(), "PGS: display set over its size cap; it is left out");
-                        self.skip_to_pcs = true;
-                        self.note_drop("over its size cap");
-                        return;
-                    }
-                    // The set's facts are THIS packet's — the one that opened
-                    // it. `start` is that packet's PTS by construction.
-                    self.pending = Some((
-                        super::pesbuf::PesFacts::of(&pes),
-                        std::mem::take(&mut pes.data),
-                    ));
+            self.skip_to_pcs = false;
+            out.extend(self.emit_pending(pts));
+            if pes.data.len() > MAX_PGS_PENDING_BYTES {
+                tracing::warn!(target: "mux", bytes = pes.data.len(), "PGS: display set over its size cap; it is left out");
+                self.skip_set("over its size cap");
+                return;
+            }
+            // The set's facts are THIS packet's — the one that opened it.
+            self.pending = Some((PesFacts::of(&pes), std::mem::take(&mut pes.data)));
+        } else {
+            // A gap: drop a truncated set, and skip orphans up to the next PCS.
+            if pes.discontinuity {
+                if self.discard() || !self.skip_to_pcs {
+                    self.note_drop("cut by a gap");
                 }
-                // A PCS with no PTS has an unknown start time. Don't
-                // store it with a 0 sentinel (wrong start, absurd duration).
-                // Flush any prior pending with a fallback and skip this one.
-                None => {
-                    self.skip_to_pcs = true;
-                    self.note_drop("no timestamp");
-                    out.extend(self.emit_pending(None));
-                }
-            },
-            // Non-PCS first segment — either a continuation of the
-            // current display set, or non-standard layout. If we have
-            // a pending display, append; otherwise emit as-is.
-            None => {
-                // A gap: drop a truncated set, and skip orphans up to the next PCS.
-                if pes.discontinuity {
-                    if self.pending.take().is_some() || !self.skip_to_pcs {
-                        self.note_drop("cut by a gap");
-                    }
-                    self.scan_offset = 0;
-                    self.skip_to_pcs = true;
-                }
-                if self.skip_to_pcs {
+                self.skip_to_pcs = true;
+            }
+            if self.skip_to_pcs {
+                return;
+            }
+            if let Some((_, buf)) = &mut self.pending {
+                if buf.len() + pes.data.len() > MAX_PGS_PENDING_BYTES {
+                    // Splicing later segments over the hole would pass a broken set off as
+                    // whole.
+                    tracing::warn!(target: "mux", bytes = buf.len(), "PGS: display set over its size cap; it is left out");
+                    self.discard();
+                    self.skip_set("over its size cap");
                     return;
                 }
-                if let Some((_, ref mut buf)) = self.pending {
-                    if buf.len() + pes.data.len() > MAX_PGS_PENDING_BYTES {
-                        // Splicing later segments over the hole would pass a broken set off as
-                        // whole.
-                        tracing::warn!(target: "mux", bytes = buf.len(), "PGS: display set over its size cap; it is left out");
-                        self.pending = None;
-                        self.scan_offset = 0;
-                        self.skip_to_pcs = true;
-                        self.note_drop("over its size cap");
-                        return;
-                    }
-                    buf.extend_from_slice(&pes.data);
-                } else if let Some(pts_ns) = pts {
-                    // A lone non-PCS segment with a real PTS — pass it through.
-                    // (A missing PTS falls through to the drop path below: a
-                    // bitmap with no timing reference would land at 00:00:00.)
-                    out.push(Frame {
-                        discontinuity: false,
-                        coding: None,
-                        // Emitted straight from THIS packet, so its facts are
-                        // this packet's -- the same rule as a pending set,
-                        // which takes the facts of the packet that opened it.
-                        source: super::pesbuf::PesFacts::of(&pes).source,
-                        pts_ns,
-                        keyframe: true,
-                        data: std::mem::take(&mut pes.data),
-                        duration_ns: Some(DEFAULT_PGS_DURATION_NS),
-                    });
-                } else {
-                    // No pending set AND no PTS: drop it. Emitting at pts_ns=0 would
-                    // place a stray bitmap at 00:00:00.000 with no timing reference
-                    // — same reason the no-PTS PCS arms above avoid the 0 sentinel.
-                    self.note_drop("no timestamp");
-                }
+                buf.extend_from_slice(&pes.data);
+            } else if let Some(pts_ns) = pts {
+                // A lone non-PCS segment with a real PTS — pass it through.
+                // (A missing PTS falls through to the drop path below: a
+                // bitmap with no timing reference would land at 00:00:00.)
+                out.push(Frame {
+                    source: pes.source,
+                    pts_ns,
+                    keyframe: true,
+                    data: std::mem::take(&mut pes.data),
+                    duration_ns: Some(DEFAULT_PGS_DURATION_NS),
+                    ..Frame::default()
+                });
+            } else {
+                self.note_drop("no timestamp");
             }
         }
 

@@ -192,11 +192,7 @@ pub(crate) const AESG3_SEED: [u8; 16] = [
 pub(crate) fn aesg3(key: &[u8; 16], inc: u8) -> [u8; 16] {
     let mut seed = AESG3_SEED;
     seed[15] = seed[15].wrapping_add(inc);
-    let mut out = aes_ecb_decrypt(key, &seed);
-    for i in 0..16 {
-        out[i] ^= seed[i];
-    }
-    out
+    aes_g(key, &seed)
 }
 
 #[cfg(test)]

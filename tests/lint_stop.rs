@@ -613,7 +613,12 @@ const ALLOW_BASELINE: &[(&str, &str, usize)] = &[
     ),
     (
         "src/scsi/mod.rs",
-        r#"cfg_attr(not(any(target_os="linux",target_os="windows")),allow(dead_code))"#,
+        r#"cfg_attr(not(any(target_os="linux",target_os="windows",target_os="freebsd")),allow(dead_code))"#,
+        1,
+    ),
+    (
+        "src/scsi/mod.rs",
+        r#"cfg_attr(not(any(target_os="linux",target_os="freebsd")),allow(dead_code))"#,
         1,
     ),
     (
@@ -624,7 +629,7 @@ const ALLOW_BASELINE: &[(&str, &str, usize)] = &[
     (
         "src/scsi/mod.rs",
         r#"cfg_attr(not(target_os="linux"),allow(dead_code))"#,
-        5,
+        4,
     ),
     (
         "src/scsi/mod.rs",
@@ -637,11 +642,6 @@ const ALLOW_BASELINE: &[(&str, &str, usize)] = &[
         1,
     ),
     ("src/scsi/windows.rs", r#"allow(non_snake_case)"#, 3),
-    (
-        "src/udf/directory.rs",
-        r#"allow(clippy::too_many_arguments)"#,
-        1,
-    ),
 ];
 
 /// §5.8 "`#[allow]` only in `halt.rs` and tests." `#[expect]` and `cfg_attr(.., allow)`

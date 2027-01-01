@@ -538,21 +538,21 @@ mod os {
     use std::path::Path;
 
     // Read-write, always: an NFS client emulates flock as a byte-range lock, which needs
-    // the file open for writing (SS-8). Never through a symlink (ELOOP).
+    // the file open for writing (SS-8). Never through a symlink (`is_symlink_refusal`).
     pub(super) fn open_rw(p: &Path) -> io::Result<File> {
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
         options.open(p)
     }
 
     pub(super) fn open_retryable(e: &io::Error, p: &Path) -> bool {
-        e.raw_os_error() == Some(libc::ELOOP) || not_regular_refusal(e, p)
+        crate::io::is_symlink_refusal(e) || not_regular_refusal(e, p)
     }
 
-    // A socket refuses an open (Linux ENXIO, macOS EOPNOTSUPP), a directory EISDIR; so may a regular file on
-    // FUSE or a network filesystem, which stays an error. Gone before the lstat: a retry.
+    // A socket refuses an open (Linux ENXIO, macOS and FreeBSD EOPNOTSUPP), a directory EISDIR; so
+    // may a regular file on FUSE or a network filesystem, which stays an error. Gone before the
+    // lstat: a retry.
     fn not_regular_refusal(e: &io::Error, p: &Path) -> bool {
         matches!(
             e.raw_os_error(),
@@ -568,7 +568,6 @@ mod os {
             .then(|| io::Error::other("the sidecar is not a lone regular file")))
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn try_lock_exclusive(f: &File) -> io::Result<bool> {
         use std::os::fd::AsRawFd;
         loop {
@@ -586,12 +585,6 @@ mod os {
         }
     }
 
-    // No OS lock is taken on this target, so no exclusion (not a shipped platform).
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    pub(super) fn try_lock_exclusive(_f: &File) -> io::Result<bool> {
-        Ok(true)
-    }
-
     pub(super) fn file_id(f: &File) -> io::Result<(u64, u64)> {
         let m = f.metadata()?;
         Ok((m.dev(), m.ino()))
@@ -602,7 +595,6 @@ mod os {
         Ok((m.dev(), m.ino()))
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn unlock(f: &File) -> io::Result<()> {
         use std::os::fd::AsRawFd;
         loop {
@@ -615,11 +607,6 @@ mod os {
                 return Err(e);
             }
         }
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    pub(super) fn unlock(_f: &File) -> io::Result<()> {
-        Ok(())
     }
 
     // Only a file's lock holder writes it, so reading our fresh token back by path
@@ -661,16 +648,13 @@ mod os {
         use std::io::Read;
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         std::os::unix::fs::OpenOptionsExt::custom_flags(
             &mut options,
             libc::O_NOFOLLOW | libc::O_NONBLOCK,
         );
         let file = match open(&options, p) {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(Vec::new()),
+            Err(e) if crate::io::is_symlink_refusal(&e) => return Ok(Vec::new()),
             // A socket refusing the open holds no token either.
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Err(e) if not_regular_refusal(&e, p) => return Ok(Vec::new()),
             opened => opened?,
         };

@@ -9,7 +9,7 @@
 //! slots, so every kept frame keeps its PTS.
 
 use super::reorder::{PicOrder, SparsePtsReorder};
-use super::{Frame, pts_or_last};
+use super::{Frame, PesPacket, pts_or_last, pts_to_ns};
 use std::collections::VecDeque;
 
 /// What a picture needs from the pictures before it in decode order.
@@ -326,6 +326,8 @@ pub(crate) struct PictureOut {
     needs: VecDeque<Need>,
     /// PTS (ns) of the last frame: a PES without a timestamp repeats it.
     last_pts_ns: Option<i64>,
+    /// A gap was seen and no frame has carried its flag yet.
+    gap: bool,
 }
 
 impl PictureOut {
@@ -336,6 +338,7 @@ impl PictureOut {
             decodable: Decodable::new(strict),
             needs: VecDeque::new(),
             last_pts_ns: None,
+            gap: false,
         }
     }
 
@@ -357,26 +360,42 @@ impl PictureOut {
         self.decodable.joined(pts, dts)
     }
 
-    /// The PTS a frame goes in with. Reordering assigns its own times; without it a missing one
-    /// must not read as 0.
-    pub(crate) fn frame_pts(&mut self, explicit: Option<i64>) -> i64 {
-        if self.reorders() {
-            explicit.unwrap_or(0)
-        } else {
-            pts_or_last(explicit, &mut self.last_pts_ns)
-        }
+    /// A gap was seen and no frame has carried its flag yet.
+    pub(crate) fn gap(&self) -> bool {
+        self.gap
     }
 
-    /// Route a finished frame through the PTS reorderer when enabled, then keep it
-    /// only if it decodes from what this output holds.
+    /// Take in the gap flag of `pes` and give its presentation and decode time (ns); `None` when it
+    /// is empty.
+    ///
+    /// A frame carries its presentation time whatever the output: MKV block timecodes are that, and
+    /// a DTS there would show B-frames in decode order (visible judder) and break PTS-based
+    /// seeking. The DTS stands in only where the PTS is absent.
+    pub(crate) fn begin(&mut self, pes: &PesPacket) -> Option<(Option<i64>, Option<i64>)> {
+        self.gap |= pes.discontinuity;
+        (!pes.data.is_empty()).then(|| {
+            let pts = pes.pts.or(pes.dts).map(pts_to_ns);
+            (pts, pes.pts.and(pes.dts).map(pts_to_ns))
+        })
+    }
+
+    /// Give a finished frame its PTS and the pending gap flag, route it through the PTS reorderer
+    /// when enabled, then keep it only if it decodes from what this output holds.
     pub(crate) fn finish(
         &mut self,
         explicit: Option<i64>,
         dts: Option<i64>,
         order: Option<PicOrder>,
-        frame: Frame,
+        mut frame: Frame,
         need: Need,
     ) -> Vec<Frame> {
+        frame.discontinuity = std::mem::take(&mut self.gap);
+        // Reordering assigns its own times; without it a missing one must not read as 0.
+        frame.pts_ns = if self.reorders() {
+            explicit.unwrap_or(0)
+        } else {
+            pts_or_last(explicit, &mut self.last_pts_ns)
+        };
         match self.reorder.as_mut() {
             Some(r) => {
                 self.needs.push_back(need);

@@ -1,6 +1,15 @@
 use super::*;
 use crate::error::{Error, Result};
 
+// The key a scan with no halt gives, if any.
+fn crack_key(
+    reader: &mut dyn SectorSource,
+    extents: &[Extent],
+    batch_sectors: u16,
+) -> Option<CssState> {
+    crack_key_outcome(reader, extents, batch_sectors, None).into_state()
+}
+
 // A crib mismatch whose re-crack fails keeps the CACHED key and descrambles with it — it
 // does NOT fail the rip (a crib false positive, not a stale key).
 #[test]

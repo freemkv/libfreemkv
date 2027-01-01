@@ -82,10 +82,16 @@ impl PesFrame {
     ///
     /// `duration_ns` is encoded as `u64::MAX` when `None`, or the value when `Some`.
     pub fn serialize(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
-        self.serialize_inner(w, false)
+        self.serialize_ext(w, false)
     }
 
-    fn serialize_inner(&self, w: &mut dyn std::io::Write, padded: bool) -> std::io::Result<()> {
+    /// [`serialize`](Self::serialize) plus, when `padded` (FMKV header v2), an
+    /// 8-byte LE `discard_padding_ns` after the fixed header.
+    pub(crate) fn serialize_ext(
+        &self,
+        w: &mut dyn std::io::Write,
+        padded: bool,
+    ) -> std::io::Result<()> {
         if self.track > 255 {
             return Err(crate::error::Error::PesTrackTooLarge { track: self.track }.into());
         }
@@ -109,14 +115,14 @@ impl PesFrame {
         w.write_all(&self.data)
     }
 
-    /// [`serialize`](Self::serialize) plus, when `padded` (FMKV header v2), an
-    /// 8-byte LE `discard_padding_ns` after the fixed header.
-    pub(crate) fn serialize_ext(
-        &self,
-        w: &mut dyn std::io::Write,
-        padded: bool,
-    ) -> std::io::Result<()> {
-        self.serialize_inner(w, padded)
+    /// Deserialize from bytes. Returns None at a clean end of stream.
+    ///
+    /// A clean EOF is exactly zero bytes available before the next frame.
+    /// A partial header (1-21 bytes, e.g. a crash or short write) is a real
+    /// error (`UnexpectedEof`), not silently treated as EOF — otherwise
+    /// truncated `.pes` data would be accepted as a graceful end.
+    pub fn deserialize(r: &mut dyn std::io::Read) -> std::io::Result<Option<Self>> {
+        Self::deserialize_ext(r, false)
     }
 
     /// [`deserialize`](Self::deserialize) for a stream whose FMKV header says
@@ -125,23 +131,6 @@ impl PesFrame {
         r: &mut dyn std::io::Read,
         padded: bool,
     ) -> std::io::Result<Option<Self>> {
-        if !padded {
-            return Self::deserialize(r);
-        }
-        Self::deserialize_inner(r, true)
-    }
-
-    /// Deserialize from bytes. Returns None at a clean end of stream.
-    ///
-    /// A clean EOF is exactly zero bytes available before the next frame.
-    /// A partial header (1-21 bytes, e.g. a crash or short write) is a real
-    /// error (`UnexpectedEof`), not silently treated as EOF — otherwise
-    /// truncated `.pes` data would be accepted as a graceful end.
-    pub fn deserialize(r: &mut dyn std::io::Read) -> std::io::Result<Option<Self>> {
-        Self::deserialize_inner(r, false)
-    }
-
-    fn deserialize_inner(r: &mut dyn std::io::Read, padded: bool) -> std::io::Result<Option<Self>> {
         // Probe one byte first to distinguish clean EOF from a truncated header.
         // Loop on EINTR so a recoverable interrupted read doesn't fail — symmetric
         // with read_exact's internal retry for the rest of the header and data.
@@ -164,11 +153,7 @@ impl PesFrame {
         let pts = le64(&header, 1) as i64;
         let keyframe = header[9] != 0;
         let duration_wire = le64(&header, 10);
-        let duration_ns = if duration_wire == DURATION_NONE_SENTINEL {
-            None
-        } else {
-            Some(duration_wire)
-        };
+        let duration_ns = (duration_wire != DURATION_NONE_SENTINEL).then_some(duration_wire);
         let len = le32(&header, 18) as usize;
         let mut discard_padding_ns = 0;
         if padded {

@@ -8,7 +8,8 @@
 //! Layouts follow ffmpeg pcm-bluray.c (pad channel, LFE/surround
 //! remap) and pcm-dvd.c (20/24-bit sample groups and blocks).
 
-use super::{CodecParser, Frame, PesPacket, pts_to_ns};
+use super::pesbuf::PesFacts;
+use super::{CodecParser, Frame, PesPacket};
 
 /// BD LPCM header: payload_size(2), channel_assignment|rate, bits|start_flag.
 const BD_LPCM_HEADER_SIZE: usize = 4;
@@ -119,16 +120,10 @@ impl Format {
             Format::Bd {
                 channels, bytes, ..
             } => ((channels + (channels & 1)) * bytes, 1),
-            Format::Dvd {
-                channels: c,
-                bits: 16,
-                ..
-            } => (c * 2, 1),
-            Format::Dvd { channels, bits, .. } => {
-                let (groups, g, frames) = dvd_block(channels);
-                let low = if bits == 24 { g } else { g / 2 };
-                (groups * (g * 2 + low), frames)
-            }
+            Format::Dvd { channels, bits, .. } => (
+                dvd_unit_bytes(channels, bits),
+                dvd_unit_frames(channels, bits),
+            ),
         }
     }
 
@@ -356,7 +351,7 @@ impl LpcmParser {
     // The held packet stood alone with its layout: its header is damaged.
     fn drop_held(&mut self, pes: &PesPacket) {
         self.changes += 1;
-        let pts = pes.pts.or(pes.dts).map_or(0, pts_to_ns);
+        let pts = PesFacts::of(pes).presentation_ns().unwrap_or(0);
         self.tally
             .record_collateral_drop(pts, 0, pes.data.len(), "layout-change");
     }
@@ -370,7 +365,7 @@ impl LpcmParser {
     // A dropped packet still sets the clock. A DVD one also holds sample blocks: keep the tail that
     // opens the next one, so later packets stay on the block boundary.
     fn skip_payload(&mut self, pes: &PesPacket) {
-        let own = pes.pts.or(pes.dts).map(pts_to_ns);
+        let own = PesFacts::of(pes).presentation_ns();
         if let Some(p) = own {
             (self.anchor_ns, self.samples_since_anchor) = (p, 0);
         }
@@ -396,6 +391,8 @@ impl LpcmParser {
 
 impl CodecParser for LpcmParser {
     fn parse(&mut self, pes: &PesPacket) -> Vec<Frame> {
+        let facts = PesFacts::of(pes);
+        let own = facts.presentation_ns();
         let hdr = if self.bd {
             BD_LPCM_HEADER_SIZE
         } else {
@@ -420,7 +417,7 @@ impl CodecParser for LpcmParser {
             if self.tally.dropped_frames() == 0 {
                 tracing::warn!(target: "mux", "lpcm: reserved/unsupported header; dropping packets");
             }
-            let pts = pes.pts.or(pes.dts).map_or(0, pts_to_ns);
+            let pts = own.unwrap_or(0);
             self.tally
                 .record_collateral_drop(pts, 0, pes.data.len(), "reserved-header");
             self.keep_early(pes);
@@ -480,10 +477,7 @@ impl CodecParser for LpcmParser {
             // Samples in another layout would play as noise.
             let frames = (pes.data.len() - hdr) / unit * unit_frames;
             let dur_ns = samples_to_ns(frames as u64, rate);
-            let pts = pes
-                .pts
-                .or(pes.dts)
-                .map_or_else(|| self.predicted_pts(), pts_to_ns);
+            let pts = own.unwrap_or_else(|| self.predicted_pts());
             self.tally
                 .record_collateral_drop(pts, dur_ns, pes.data.len(), "layout-change");
             let first_off = !std::mem::replace(&mut self.off_layout, true);
@@ -509,17 +503,15 @@ impl CodecParser for LpcmParser {
         } else {
             unit_frames
         };
-        if let Some(p) = pes.pts.or(pes.dts).map(pts_to_ns)
+        let lead_ns = samples_to_ns(lead as u64, rate);
+        if let Some(p) = own
             && lead > 0
-            && (p - samples_to_ns(lead as u64, rate) - predicted).abs() > PTS_SLACK_NS
+            && (p - lead_ns - predicted).abs() > PTS_SLACK_NS
             && !std::mem::replace(&mut self.phase_warned, true)
         {
             tracing::warn!(target: "mux", pts_ns = p, "lpcm: audio lost in the middle of a sample block; the samples after it may be misaligned");
         }
-        self.anchor_ns = match pes.pts.or(pes.dts).map(pts_to_ns) {
-            Some(p) => p.saturating_sub(samples_to_ns(lead as u64, rate)),
-            None => predicted,
-        };
+        self.anchor_ns = own.map_or(predicted, |p| p.saturating_sub(lead_ns));
         self.samples_since_anchor = 0;
         let pts_ns = self.anchor_ns;
 
@@ -549,12 +541,11 @@ impl CodecParser for LpcmParser {
         self.tally.record_kept();
         vec![Frame {
             discontinuity: pes.discontinuity,
-            coding: None,
-            source: super::pesbuf::PesFacts::of(pes).source,
+            source: facts.source,
             pts_ns,
             keyframe: true,
             data,
-            duration_ns: None,
+            ..Frame::default()
         }]
     }
 
@@ -697,30 +688,14 @@ pub(crate) fn bd_header(
     depth: u8,
 ) -> Option<[u8; 2]> {
     let bits = if depth == 16 { 1 << 6 } else { 3 << 6 };
-    if let Some(b) = source
-        && bd_layout(b >> 4).map(|(c, _)| c) == Some(usize::from(channels))
-        && bd_rate(b & 0x0F) == Some(rate_hz)
-    {
-        return Some([b, bits]);
-    }
-    let assign = match channels {
-        1 => 1,
-        2 => 3,
-        3 => 4,
-        4 => 6,
-        5 => 8,
-        6 => 9,
-        7 => 10,
-        8 => 11,
-        _ => return None,
+    let fits = |&b: &u8| {
+        bd_layout(b >> 4).map(|(c, _)| c) == Some(usize::from(channels))
+            && bd_rate(b & 0x0F) == Some(rate_hz)
     };
-    let rate = match rate_hz {
-        48_000 => 1,
-        96_000 => 4,
-        192_000 => 5,
-        _ => return None,
-    };
-    Some([(assign << 4) | rate, bits])
+    // The lowest assignment for a count is the encoder's: 3/0 before 2/1, 3/1 before 2/2.
+    let defaults = (1..=11u8).flat_map(|assign| [1u8, 4, 5].map(|rate| (assign << 4) | rate));
+    let b = source.into_iter().chain(defaults).find(fits)?;
+    Some([b, bits])
 }
 
 /// Re-pack WAVE-order PCM (depth from `header`) as BD LPCM PES payloads (header + BD order + pad

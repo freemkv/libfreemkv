@@ -80,7 +80,9 @@ mod text_ids;
 pub(crate) use text_ids::xml_text;
 pub use text_ids::{ClipId, Lang};
 mod title;
-pub(crate) use title::chapter_name;
+#[cfg(test)]
+use title::chapter_name;
+pub(crate) use title::numbered_chapters;
 pub use title::{Chapter, Clip, DiscTitle, Extent};
 mod truehd;
 pub(crate) use truehd::correct_truehd_stream;

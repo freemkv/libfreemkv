@@ -5,19 +5,18 @@
 //! `/HVDVD_TS/*.EVO`), not just the kept titles. Reads follow each file's own 3-sector
 //! unit grid ([`UnitAligned`]).
 
+use crate::consts::SECTOR_BYTES;
 use crate::error::{Error, Result};
 use crate::keys::evidence::{fatal_read_of, joined_ranges};
 use crate::sector::{DecryptingSectorSource, SectorSource};
 
 /// Sectors in one AACS aligned unit (6144 bytes).
-pub(crate) const UNIT: u64 =
-    (crate::aacs::content::ALIGNED_UNIT_LEN / crate::consts::SECTOR_BYTES) as u64;
+pub(crate) const UNIT: u64 = (crate::aacs::content::ALIGNED_UNIT_LEN / SECTOR_BYTES) as u64;
 
 /// Largest scratch a [`UnitAligned`] keeps between reads: one full batch widened by a unit,
 /// which every batch over a file off the batches' grid needs. A larger one is freed.
-const SCRATCH_KEEP_BYTES: usize = (crate::sector::read_stage::READ_BATCH_SECTORS as usize
-    + UNIT as usize)
-    * crate::consts::SECTOR_BYTES;
+const SCRATCH_KEEP_BYTES: usize =
+    (crate::sector::read_stage::READ_BATCH_SECTORS as usize + UNIT as usize) * SECTOR_BYTES;
 
 /// Units probed per unplayed content file: its first unit, then evenly across it.
 const PROBES: u64 = 32;
@@ -407,7 +406,7 @@ pub struct UnitAligned<S> {
 
 // Whether `read`, from a unit head, ends in part of a unit that is flagged and not clear TS.
 fn ends_in_ciphertext(read: &[u8], unit: u64) -> bool {
-    let head = &read[read.len() - read.len() % (unit as usize * crate::consts::SECTOR_BYTES)..];
+    let head = &read[read.len() - read.len() % (unit as usize * SECTOR_BYTES)..];
     crate::aacs::content::aacs_unit_seed_encrypted(head, crate::disc::ContentFormat::BdTs)
         && !clear_ts_from(head, 0)
 }
@@ -454,23 +453,18 @@ impl<S: SectorSource> UnitAligned<S> {
         true
     }
 
-    pub(crate) fn with_unit_size(mut self, unit: u64) -> Self {
+    // As a key set reads: on its grid of `unit` sectors (1: an HD DVD, which has no Aligned
+    // Units to judge), `keyless` when it holds no key, `cut_units` for an image copy.
+    pub(crate) fn for_key_set(
+        mut self,
+        unit: u64,
+        keyless: bool,
+        cut_units: Option<crate::sector::deferred::Tally>,
+    ) -> Self {
         self.unit = unit;
-        self
-    }
-
-    pub(crate) fn with_clear_straddles(mut self, clear_straddles: bool) -> Self {
-        self.clear_straddles = clear_straddles;
-        self
-    }
-
-    pub(crate) fn with_judged_heads(mut self, judge_heads: bool) -> Self {
-        self.judge_heads = judge_heads;
-        self
-    }
-
-    pub(crate) fn with_cut_units(mut self, tally: Option<crate::sector::deferred::Tally>) -> Self {
-        self.cut_units = tally;
+        self.judge_heads = unit != 1;
+        self.clear_straddles = keyless;
+        self.cut_units = cut_units;
         self
     }
 
@@ -586,11 +580,17 @@ impl<S: SectorSource> SectorSource for UnitAligned<S> {
     ) -> Result<usize> {
         // Units blanked by a read that fails later are not counted: it is repeated.
         let hold = crate::sector::deferred::hold();
+        let end = lba as u64 + count as u64;
+        // Fill `dst` from sector `at`, which the unit grid is measured from.
+        let read = |inner: &mut S, at: u64, dst: &mut [u8]| {
+            let sectors = (dst.len() / SECTOR_BYTES) as u16;
+            inner.set_unit_base(at as u32);
+            inner.read_sectors_fua(at as u32, sectors, dst, recovery, fua)
+        };
         let got = (|| -> Result<usize> {
-            let end = lba as u64 + count as u64;
             let mut cur = lba as u64;
             while cur < end {
-                let off = (cur - lba as u64) as usize * crate::consts::SECTOR_BYTES;
+                let off = (cur - lba as u64) as usize * SECTOR_BYTES;
                 let Some((s, n, anchor)) = span_at(&self.spans, cur) else {
                     // Outside every content span: a plain read up to the next span.
                     if let Some(sector) = self.hidden_streams {
@@ -601,15 +601,8 @@ impl<S: SectorSource> SectorSource for UnitAligned<S> {
                         .spans
                         .get(i)
                         .map_or(end, |&(s, _, _)| end.min(s as u64));
-                    let want = (next - cur) as usize * crate::consts::SECTOR_BYTES;
-                    self.inner.set_unit_base(cur as u32);
-                    let got = self.inner.read_sectors_fua(
-                        cur as u32,
-                        (next - cur) as u16,
-                        &mut buf[off..off + want],
-                        recovery,
-                        fua,
-                    )?;
+                    let want = (next - cur) as usize * SECTOR_BYTES;
+                    let got = read(&mut self.inner, cur, &mut buf[off..off + want])?;
                     if got < want {
                         return Ok(off + got);
                     }
@@ -626,40 +619,26 @@ impl<S: SectorSource> SectorSource for UnitAligned<S> {
                     // The unit's part in this span, read whole so that every read judges it alike.
                     let (from, stop) = (a0.max(s), e.min(a0 + self.unit));
                     // Neither zero nor a sync byte, so that bytes not read never pass for clear.
-                    let mut part =
-                        vec![0xFFu8; (stop - from) as usize * crate::consts::SECTOR_BYTES];
-                    self.inner.set_unit_base(from as u32);
-                    let read = self.inner.read_sectors_fua(
-                        from as u32,
-                        (stop - from) as u16,
-                        &mut part,
-                        recovery,
-                        fua,
-                    );
-                    let (got, lost) = match read {
+                    let mut part = vec![0xFFu8; (stop - from) as usize * SECTOR_BYTES];
+                    let at = (from - a0) as usize * SECTOR_BYTES;
+                    let (got, lost) = match read(&mut self.inner, from, &mut part) {
                         // Refused for its flag alone: no key is tried on part of a unit. Its sync
                         // bytes tell.
-                        Err(Error::DecryptFailed) => {
-                            let at = (from - a0) as usize * crate::consts::SECTOR_BYTES;
-                            (part.len(), !clear_ts_from(&part, at))
-                        }
+                        Err(Error::DecryptFailed) => (part.len(), !clear_ts_from(&part, at)),
                         Err(e) => return Err(e),
-                        Ok(got) if a0 < s => {
-                            let at = (from - a0) as usize * crate::consts::SECTOR_BYTES;
-                            (got, !clear_ts_from(&part[..got], at))
-                        }
+                        Ok(got) if a0 < s => (got, !clear_ts_from(&part[..got], at)),
                         Ok(got) => (
                             got,
                             got == part.len() && ends_in_ciphertext(&part, self.unit),
                         ),
                     };
                     let next = end.min(stop);
-                    let skip = (cur - from) as usize * crate::consts::SECTOR_BYTES;
-                    let want = (next - cur) as usize * crate::consts::SECTOR_BYTES;
+                    let skip = (cur - from) as usize * SECTOR_BYTES;
+                    let want = (next - cur) as usize * SECTOR_BYTES;
                     let have = got.saturating_sub(skip).min(want);
                     if lost {
                         part.fill(0);
-                        tally.add(cur as u32, (have / crate::consts::SECTOR_BYTES) as u64);
+                        tally.add(cur as u32, (have / SECTOR_BYTES) as u64);
                         tracing::warn!(target: "freemkv::decrypt", lba = cur, sectors = next - cur, "a unit split between two extents cannot be decrypted; it is zero-filled");
                     }
                     buf[off..off + have].copy_from_slice(&part[skip..skip + have]);
@@ -682,21 +661,14 @@ impl<S: SectorSource> SectorSource for UnitAligned<S> {
                     }
                     // Its sectors in this span, read to be judged whole.
                     let stop = e.min(a0 + self.unit);
-                    let mut tail = vec![0u8; (stop - cur) as usize * crate::consts::SECTOR_BYTES];
-                    self.inner.set_unit_base(cur as u32);
-                    let got = self.inner.read_sectors_fua(
-                        cur as u32,
-                        (stop - cur) as u16,
-                        &mut tail,
-                        recovery,
-                        fua,
-                    )?;
-                    let at = (cur - a0) as usize * crate::consts::SECTOR_BYTES;
+                    let mut tail = vec![0u8; (stop - cur) as usize * SECTOR_BYTES];
+                    let got = read(&mut self.inner, cur, &mut tail)?;
+                    let at = (cur - a0) as usize * SECTOR_BYTES;
                     if !clear_ts_from(&tail[..got], at) {
                         return Err(Error::DecryptFailed);
                     }
                     let next = end.min(stop);
-                    let want = (next - cur) as usize * crate::consts::SECTOR_BYTES;
+                    let want = (next - cur) as usize * SECTOR_BYTES;
                     let have = got.min(want);
                     buf[off..off + have].copy_from_slice(&tail[..have]);
                     if have < want {
@@ -710,33 +682,20 @@ impl<S: SectorSource> SectorSource for UnitAligned<S> {
                     .min(e)
                     .min(a0 + (u16::MAX as u64 / self.unit - 1) * self.unit);
                 let a1 = e.min(a0 + (piece_end - a0).div_ceil(self.unit) * self.unit);
-                let len = (a1 - a0) as usize * crate::consts::SECTOR_BYTES;
-                let want = (piece_end - cur) as usize * crate::consts::SECTOR_BYTES;
-                self.inner.set_unit_base(a0 as u32);
+                let len = (a1 - a0) as usize * SECTOR_BYTES;
+                let want = (piece_end - cur) as usize * SECTOR_BYTES;
                 let have = if a0 == cur && a1 == piece_end {
                     // Already whole units: read in place, no copy.
                     let dst = &mut buf[off..off + len];
-                    let got = self.inner.read_sectors_fua(
-                        a0 as u32,
-                        (a1 - a0) as u16,
-                        dst,
-                        recovery,
-                        fua,
-                    )?;
+                    let got = read(&mut self.inner, a0, dst)?;
                     if self.judge_heads && got == len && ends_in_ciphertext(dst, self.unit) {
                         return Err(Error::DecryptFailed);
                     }
                     got.min(want)
                 } else {
                     self.scratch.resize(len, 0);
-                    let got = self.inner.read_sectors_fua(
-                        a0 as u32,
-                        (a1 - a0) as u16,
-                        &mut self.scratch[..len],
-                        recovery,
-                        fua,
-                    );
-                    let skip = (cur - a0) as usize * crate::consts::SECTOR_BYTES;
+                    let got = read(&mut self.inner, a0, &mut self.scratch[..len]);
+                    let skip = (cur - a0) as usize * SECTOR_BYTES;
                     let have = got
                         .as_ref()
                         .map_or(0, |&g| g.saturating_sub(skip).min(want));
@@ -760,15 +719,13 @@ impl<S: SectorSource> SectorSource for UnitAligned<S> {
                 }
                 cur = piece_end;
             }
-            Ok(count as usize * crate::consts::SECTOR_BYTES)
+            Ok(count as usize * SECTOR_BYTES)
         })()?;
-        for patch in &self.name_patches {
-            if patch.lba >= lba && (patch.lba as u64) < lba as u64 + count as u64 {
-                let offset =
-                    (patch.lba - lba) as usize * crate::consts::SECTOR_BYTES + patch.offset;
-                if offset < got {
-                    buf[offset] = patch.value;
-                }
+        let patches = self.name_patches.iter();
+        for patch in patches.filter(|p| p.lba >= lba && (p.lba as u64) < end) {
+            let offset = (patch.lba - lba) as usize * SECTOR_BYTES + patch.offset;
+            if offset < got {
+                buf[offset] = patch.value;
             }
         }
         hold.commit();

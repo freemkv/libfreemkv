@@ -330,7 +330,7 @@ fn parse_sequence_header() {
         "PES with sequence header should be keyframe"
     );
     // seq_header should be stored internally
-    assert!(parser.seq_header.is_some());
+    assert!(parser.seq.first.is_some());
 }
 
 #[test]
@@ -341,7 +341,7 @@ fn parse_entry_point() {
     let pes = make_pes(data, Some(0));
     parser.parse(&pes);
 
-    assert!(parser.entry_point.is_some());
+    assert!(parser.entry.first.is_some());
 }
 
 // --- codec_private is BITMAPINFOHEADER (40+ bytes) ---
@@ -483,8 +483,8 @@ fn param_set_only_pes_emits_no_frame() {
         "parameter-set-only PES should not emit a frame"
     );
     // But codecPrivate is still captured.
-    assert!(parser.seq_header.is_some());
-    assert!(parser.entry_point.is_some());
+    assert!(parser.seq.first.is_some());
+    assert!(parser.entry.first.is_some());
     assert!(parser.codec_private().is_some());
 
     // A following frame-bearing PES still emits its picture.
@@ -589,13 +589,13 @@ fn advanced_profile_resolution_uses_16bit_offset() {
     data.extend_from_slice(&[0x55, 0x66]);
     parser.parse(&make_pes(data, Some(0)));
 
-    let cp = parser.codec_private();
-    // codec_private needs an entry point too; resolution is in width/height
-    // fields regardless. Read them off the parser via codec_private when
-    // available, else assert the internal fields directly.
-    assert_eq!(parser.width, 1280, "width parsed at the 16-bit offset");
-    assert_eq!(parser.height, 720, "height parsed at the 16-bit offset");
-    let _ = cp;
+    // codec_private needs an entry point too; read the resolution off the header it will use.
+    let first = parser.seq.first.as_deref().unwrap();
+    assert_eq!(
+        parse_vc1_resolution(first),
+        Some((1280, 720)),
+        "width and height parsed at the 16-bit offset"
+    );
 }
 
 // --- codec_private extra data contains seq header + entry point ---
@@ -766,7 +766,7 @@ fn entry_point_without_frame_or_seq_header_emits_no_frame() {
     let data = vec![0x00, 0x00, 0x01, SC_ENTRY_POINT, 0xAA, 0xBB];
     let f = parser.parse(&make_pes(data, Some(0)));
     assert!(f.is_empty(), "entry-point-only PES emits no frame");
-    assert!(parser.entry_point.is_some(), "but entry point captured");
+    assert!(parser.entry.first.is_some(), "but entry point captured");
 }
 
 #[test]
@@ -1332,12 +1332,7 @@ fn a_huge_parameter_set_is_not_kept_whole() {
     au.extend_from_slice(&[0x00, 0x00, 0x01, SC_FRAME, 0xC0]);
     let mut parser = Vc1Parser::new();
     let frames = parser.parse(&make_pes(au, Some(0)));
-    assert!(
-        parser
-            .cur_seq_header
-            .as_ref()
-            .is_some_and(|s| s.len() <= 65_536)
-    );
+    assert!(parser.seq.cur.as_ref().is_some_and(|s| s.len() <= 65_536));
     assert!(
         frames[0].data.len() > 1 << 20,
         "the source's header is written"

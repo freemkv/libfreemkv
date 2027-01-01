@@ -70,6 +70,14 @@ pub(crate) struct SeamClip {
     pub(crate) feed_span: Option<(u64, u64)>,
 }
 
+impl SeamClip {
+    // Where a raw PTS inside the marks belongs on the output timeline.
+    fn place(&self, raw_ns: i64) -> Option<i64> {
+        let inside = raw_ns >= self.in_ns && raw_ns <= self.out_ns;
+        inside.then(|| raw_ns.saturating_add(self.offset_ns))
+    }
+}
+
 // The playlist's own answer to "where does each clip belong on the timeline": a
 // seamless-branching title's PlayItems can overlap or skip in the shared clock.
 pub(crate) struct SeamPlan {
@@ -99,7 +107,7 @@ struct Run {
 }
 
 /// Where one track currently sits in the clip list.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct TrackPos {
     clip: usize,
     last_raw_ns: Option<i64>,
@@ -492,7 +500,7 @@ impl SeamPlan {
     // reference one file). Falls back to the first.
     fn clip_in_run_for(&self, run: Run, raw_ns: i64) -> usize {
         let clips = &self.clips[run.first..run.end];
-        let holds = |c: &SeamClip| raw_ns >= c.in_ns && raw_ns <= c.out_ns;
+        let holds = |c: &SeamClip| c.place(raw_ns).is_some();
         let found = if run.rising {
             let i = clips.partition_point(|c| c.out_ns < raw_ns);
             clips.get(i).is_some_and(holds).then_some(i)
@@ -530,7 +538,7 @@ impl SeamPlan {
             );
         }
         if placed.is_some() && !keep {
-            self.dropped[track] = self.dropped[track].saturating_add(1);
+            self.count_drop(track);
             return None;
         }
         // A picture on the OUT mark would share the next clip's first timestamp.
@@ -552,6 +560,12 @@ impl SeamPlan {
         Some(p)
     }
 
+    // Count a dropped frame of `track`; whether it is the track's first.
+    fn count_drop(&mut self, track: usize) -> bool {
+        self.dropped[track] = self.dropped[track].saturating_add(1);
+        self.dropped[track] == 1
+    }
+
     /// Place a raw PTS for `track`, advancing that track's own clip cursor.
     /// `None` means DROP: the frame lies outside every clip's marks, so the
     /// playlist does not include it.
@@ -563,22 +577,7 @@ impl SeamPlan {
         src_byte: Option<u64>,
     ) -> Option<i64> {
         if self.cursors.len() <= track {
-            self.cursors.resize(
-                track + 1,
-                TrackPos {
-                    clip: 0,
-                    last_raw_ns: None,
-                    last_out_ns: None,
-                    refs: TrimRefs::default(),
-                    out_taken: None,
-                    high_ns: None,
-                    covered_ns: 0,
-                    inside: None,
-                    away: None,
-                    hurt: false,
-                    damaged: 0,
-                },
-            );
+            self.cursors.resize(track + 1, TrackPos::default());
             self.dropped.resize(track + 1, 0);
         }
         let pos = self.cursors[track];
@@ -596,46 +595,35 @@ impl SeamPlan {
             // without it, frames past the first PlayItem's OUT were wrongly dropped.
             let found = self.clip_in_run_for(run, raw_ns);
             let c = self.clips[found];
-            let placed = raw_ns >= c.in_ns && raw_ns <= c.out_ns;
+            let placed = c.place(raw_ns);
             self.cursors[track] = TrackPos {
                 clip: found,
                 last_raw_ns: Some(raw_ns),
-                last_out_ns: if placed {
-                    Some(raw_ns.saturating_add(c.offset_ns))
-                } else {
-                    self.cursors[track].last_out_ns
-                },
-                ..self.cursors[track]
+                last_out_ns: placed.or(pos.last_out_ns),
+                ..pos
             };
-            if !placed {
-                // Outside its own clip's marks: material the playlist excludes
-                // (a clip's file is not trimmed to its marks). Counted, so the
-                // volume gates in the sinks can see it.
-                self.dropped[track] = self.dropped[track].saturating_add(1);
-                // Log only the first drop per track, not per-frame noise; the
-                // provenance path previously logged nothing here, leaving a
-                // volume-gate failure with no clue which frame/clip/marks caused it.
-                if self.dropped[track] == 1 {
-                    tracing::info!(
-                        target: "freemkv::mux",
-                        track,
-                        clip = found,
-                        byte = b,
-                        raw_ns,
-                        in_ns = c.in_ns,
-                        out_ns = c.out_ns,
-                        "frame outside its clip's marks (by provenance); dropping"
-                    );
-                }
-                return None;
+            // Outside its own clip's marks: material the playlist excludes (a clip's file is
+            // not trimmed to its marks). Counted, so the volume gates in the sinks can see it;
+            // the first per track is logged, as a clue to a volume-gate failure.
+            if placed.is_none() && self.count_drop(track) {
+                tracing::info!(
+                    target: "freemkv::mux",
+                    track,
+                    clip = found,
+                    byte = b,
+                    raw_ns,
+                    in_ns = c.in_ns,
+                    out_ns = c.out_ns,
+                    "frame outside its clip's marks (by provenance); dropping"
+                );
             }
-            return Some(raw_ns.saturating_add(c.offset_ns));
+            return placed;
         }
 
         // No byte offset means placing by marks across clips, which isn't expected
         // under a plan (every demuxed source stamps provenance) and can strand a
         // track if the marks don't advance. Log once per track, not silently.
-        if src_byte.is_none() && self.cursors[track].last_raw_ns.is_none() {
+        if src_byte.is_none() && pos.last_raw_ns.is_none() {
             tracing::info!(
                 target: "freemkv::mux",
                 track,
@@ -678,36 +666,23 @@ impl SeamPlan {
         // Invariant enforced directly, not just via heuristics: output must never run
         // backwards (a stale cursor once caused 65s of uncounted rewind). Tolerance is
         // DISCONTINUITY_BACKSTEP_NS (B-frame jitter); a failing candidate is rejected, or dropped.
-        let rewinds = |cand: usize| -> bool {
-            match self.cursors[track].last_out_ns {
-                Some(last) => {
-                    let out = raw_ns.saturating_add(self.clips[cand].offset_ns);
-                    last.saturating_sub(out) > DISCONTINUITY_BACKSTEP_NS
-                }
-                None => false,
-            }
+        let rewinds = |c: &SeamClip| {
+            let out = raw_ns.saturating_add(c.offset_ns);
+            (pos.last_out_ns)
+                .is_some_and(|last| last.saturating_sub(out) > DISCONTINUITY_BACKSTEP_NS)
         };
-        if rewinds(clip) {
-            // Move the cursor only if a later clip actually accepts this frame; leaving
-            // it in place keeps a bad frame recoverable instead of stranding the track.
-            let mut found = None;
-            let mut cand = clip;
-            while cand + 1 < self.clips.len() {
-                cand += 1;
-                let cc = self.clips[cand];
-                if raw_ns >= cc.in_ns && raw_ns <= cc.out_ns && !rewinds(cand) {
-                    found = Some(cand);
-                    break;
-                }
-            }
-            if let Some(c) = found {
-                clip = c;
-            }
+        let accepts = |c: &SeamClip| c.place(raw_ns).filter(|_| !rewinds(c));
+        // Move the cursor only if a later clip actually accepts this frame; leaving
+        // it in place keeps a bad frame recoverable instead of stranding the track.
+        if rewinds(&self.clips[clip])
+            && let Some(n) = (self.clips[clip + 1..].iter()).position(|c| accepts(c).is_some())
+        {
+            clip += 1 + n;
         }
 
         let c = self.clips[clip];
-        let placed = raw_ns >= c.in_ns && raw_ns <= c.out_ns && !rewinds(clip);
-        let stray = !placed && clip != pos.clip && !stepped;
+        let placed = accepts(&c);
+        let stray = placed.is_none() && clip != pos.clip && !stepped;
         self.cursors[track] = if stray {
             // A dropped frame that only ran past the marks says nothing about where the track is.
             TrackPos {
@@ -718,33 +693,25 @@ impl SeamPlan {
             TrackPos {
                 clip,
                 last_raw_ns: Some(raw_ns),
-                last_out_ns: if placed {
-                    Some(raw_ns.saturating_add(c.offset_ns))
-                } else {
-                    pos.last_out_ns
-                },
+                last_out_ns: placed.or(pos.last_out_ns),
                 ..pos
             }
         };
-        if !placed {
-            self.dropped[track] = self.dropped[track].saturating_add(1);
-            // Once per track, and only on the first drop: a join legitimately
-            // drops a handful of frames, so this must not become per-frame
-            // noise on a normal title. The total is available to callers.
-            if self.dropped[track] == 1 {
-                tracing::debug!(
-                    target: "freemkv::mux",
-                    track,
-                    clip,
-                    raw_ns,
-                    in_ns = c.in_ns,
-                    out_ns = c.out_ns,
-                    "frame outside the playlist's clip marks; dropping"
-                );
-            }
-            return None;
+        // Once per track, and only on the first drop: a join legitimately
+        // drops a handful of frames, so this must not become per-frame
+        // noise on a normal title. The total is available to callers.
+        if placed.is_none() && self.count_drop(track) {
+            tracing::debug!(
+                target: "freemkv::mux",
+                track,
+                clip,
+                raw_ns,
+                in_ns = c.in_ns,
+                out_ns = c.out_ns,
+                "frame outside the playlist's clip marks; dropping"
+            );
         }
-        Some(raw_ns.saturating_add(c.offset_ns))
+        placed
     }
 }
 
@@ -780,6 +747,7 @@ fn unwrap_near(mapped: i64, high: i64, near: i64) -> i64 {
 
 // Global timeline corrector: holds a SeamPlan when usable, else falls back to PTS-jump
 // inference. The main video drives epoch decisions; without video the first sound track does.
+#[derive(Default)]
 pub(crate) struct TimelineContinuity {
     /// Offset (ns) added to raw PTS for the CURRENT epoch.
     pub(crate) offset_ns: i64,
@@ -832,23 +800,7 @@ const MAX_EPOCHS: usize = 64;
 
 impl TimelineContinuity {
     pub(crate) fn new() -> Self {
-        Self {
-            epoch_offsets: Vec::new(),
-            last_raw_ns: Vec::new(),
-            provisional: Vec::new(),
-            offset_ns: 0,
-            high_ns: None,
-            seams: None,
-            epoch_seq: 0,
-            run: 0,
-            away: None,
-            left_raw: Vec::new(),
-            damaged_above: None,
-            warned_gap: false,
-            dip_ns: 0,
-            forward_only: false,
-            sound: None,
-        }
+        Self::default()
     }
 
     /// Whether `track` drives the epochs: the main video, or without one the first sound
@@ -994,6 +946,30 @@ impl TimelineContinuity {
         self.map_picture(raw_pts_ns, drives_epoch, track, has_reorder, src_byte, None)
     }
 
+    /// [`Self::map_picture`] for a frame as a sink gets it. `video` is `None` for any other
+    /// track, else whether the picture is an entry point.
+    pub(crate) fn map_frame(
+        &mut self,
+        frame: &crate::pes::PesFrame,
+        drives_epoch: bool,
+        video: Option<bool>,
+    ) -> Option<i64> {
+        let pic = video.map(|keyframe| SeamPic {
+            keyframe,
+            coding: frame.coding,
+        });
+        let src_byte = frame.source.map(|s| s.byte);
+        let has_reorder = video.is_some();
+        self.map_picture(
+            frame.pts,
+            drives_epoch,
+            frame.track,
+            has_reorder,
+            src_byte,
+            pic,
+        )
+    }
+
     // `map`, and for a video picture (`pic`) a seam plan also drops it when it predicts
     // from a picture the marks dropped.
     pub(crate) fn map_picture(
@@ -1005,8 +981,7 @@ impl TimelineContinuity {
         src_byte: Option<u64>,
         pic: Option<SeamPic>,
     ) -> Option<i64> {
-        if let Some(mut plan) = self.seams.take() {
-            // The plan is taken out for the call, so `place` can borrow it mutably beside `self`.
+        if let Some(plan) = &mut self.seams {
             let placed = match pic {
                 Some(pic) => plan.place_picture(raw_pts_ns, track, has_reorder, src_byte, pic),
                 None => plan.place(raw_pts_ns, track, has_reorder, src_byte),
@@ -1016,7 +991,6 @@ impl TimelineContinuity {
             if let Some(p) = placed.filter(|_| known) {
                 plan.note_kept(raw_pts_ns, p, track);
             }
-            self.seams = Some(plan);
             if let Some(p) = placed {
                 // Keep the frontier meaningful for anything that reads it, and
                 // keep `offset_ns` reporting the correction actually applied.

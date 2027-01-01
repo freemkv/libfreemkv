@@ -780,7 +780,7 @@ fn aacskeymap_phase_entry_for() {
     let phased = AacsKeyMap::from_ranges_phased(vec![(100, 200, 3, Phase::Odd)]);
     assert_eq!(phased.entry_for(150), Some((3, Phase::Odd, 100)));
     assert_eq!(phased.entry_for(250), None);
-    assert_eq!(phased.key_idx_for(150), Some(3));
+    assert_eq!(phased.entry_for(150).map(|e| e.0), Some(3));
 }
 
 /// A map with no forensic (Even/Odd) range is the common disc: `read_plan`
@@ -1192,8 +1192,8 @@ fn a_large_mapped_decrypt_recovers_every_unit() {
 fn nested_key_range_keeps_outer_tail_and_phase_anchor() {
     let map =
         AacsKeyMap::from_ranges_phased(vec![(0, 100, 0, Phase::Even), (20, 60, 1, Phase::All)]);
-    assert_eq!(map.key_idx_for(80), Some(0));
-    assert_eq!(map.key_idx_for(40), Some(1));
+    assert_eq!(map.entry_for(80).map(|e| e.0), Some(0));
+    assert_eq!(map.entry_for(40).map(|e| e.0), Some(1));
     assert_eq!(map.entry_for(80), Some((0, Phase::Even, 0)));
     assert_eq!(map.entry_for(10), Some((0, Phase::Even, 0)));
 }
@@ -1211,12 +1211,15 @@ fn every_sector_of_every_input_range_gets_a_key() {
     let map = AacsKeyMap::from_ranges(input.clone());
     for (s, e, _) in input {
         for lba in s..e {
-            assert!(map.key_idx_for(lba).is_some(), "lba {lba} lost its key");
+            assert!(
+                map.entry_for(lba).map(|e| e.0).is_some(),
+                "lba {lba} lost its key"
+            );
         }
     }
-    assert_eq!(map.key_idx_for(60), Some(0));
-    assert_eq!(map.key_idx_for(116), Some(3));
-    assert_eq!(map.key_idx_for(120), None);
+    assert_eq!(map.entry_for(60).map(|e| e.0), Some(0));
+    assert_eq!(map.entry_for(116).map(|e| e.0), Some(3));
+    assert_eq!(map.entry_for(120).map(|e| e.0), None);
 }
 
 #[test]
@@ -1227,9 +1230,9 @@ fn overlapping_key_ranges_are_made_disjoint() {
         r.windows(2).all(|w| w[0].1 <= w[1].0),
         "not disjoint: {r:?}"
     );
-    assert_eq!(map.key_idx_for(10), Some(0));
-    assert_eq!(map.key_idx_for(22), Some(1));
-    assert_eq!(map.key_idx_for(40), Some(2));
+    assert_eq!(map.entry_for(10).map(|e| e.0), Some(0));
+    assert_eq!(map.entry_for(22).map(|e| e.0), Some(1));
+    assert_eq!(map.entry_for(40).map(|e| e.0), Some(2));
     assert_eq!(map.key_indices(), &[0, 1, 2]);
 }
 

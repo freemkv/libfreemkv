@@ -301,17 +301,16 @@ fn idx_text(palette: &[[u8; 3]; 16], res: Resolution) -> Vec<u8> {
 fn audio(
     pid: u16,
     codec: Codec,
-    channels: AudioChannels,
-    rate: SampleRate,
+    (channels, sample_rate): (AudioChannels, SampleRate),
     language: String,
-    label: String,
+    label: &'static str,
 ) -> Stream {
     Stream::Audio(AudioStream {
         pid,
         codec,
         channels,
         language: language.into(),
-        sample_rate: rate,
+        sample_rate,
         secondary: false,
         purpose: LabelPurpose::Normal,
         label: label.into(),
@@ -452,11 +451,12 @@ pub(crate) fn scan(head: &[u8]) -> Option<Scan> {
                     measured_cicp: None,
                 }));
             }
-            (id @ 0xD0..=0xD7, None) => {
+            (id @ (0xC0..=0xC7 | 0xD0..=0xD7), None) => {
                 // With a map, the hierarchy descriptor decides (type 5, MS-23) and names the
                 // base by hierarchy_embedded_layer_index; without one, a confirmed audio frame
                 // is audio, else a 13818-3 ext_syncword 0x7FF is an extension (base 0xC0|n).
                 let base = match &map {
+                    _ if id < 0xD0 => None,
                     Some(m) => hierarchy(desc)
                         .filter(|h| h.0 == pack::HIERARCHY_EXTENSION)
                         .map(|(_, _, embedded)| {
@@ -475,10 +475,9 @@ pub(crate) fn scan(head: &[u8]) -> Option<Scan> {
                     streams.push(audio(
                         u16::from(id),
                         Codec::Mp2,
-                        AudioChannels::Unknown,
-                        SampleRate::Unknown,
+                        (AudioChannels::Unknown, SampleRate::Unknown),
                         String::new(),
-                        crate::disc::MP2_EXTENSION_LABEL.into(),
+                        crate::disc::MP2_EXTENSION_LABEL,
                     ));
                 } else {
                     if not_mpa(ty, es) {
@@ -486,38 +485,17 @@ pub(crate) fn scan(head: &[u8]) -> Option<Scan> {
                         continue;
                     }
                     let (codec, ch, rate) = probe_mpeg_audio(es);
-                    streams.push(audio(u16::from(id), codec, ch, rate, lang, String::new()));
+                    streams.push(audio(u16::from(id), codec, (ch, rate), lang, ""));
                 }
-            }
-            (id @ 0xC0..=0xC7, None) => {
-                if not_mpa(ty, es) {
-                    tracing::warn!(target: "mux", stream_id = id, stream_type = ty, "mpg: audio stream of an unsupported type; left out");
-                    continue;
-                }
-                let (codec, ch, rate) = probe_mpeg_audio(es);
-                streams.push(audio(u16::from(id), codec, ch, rate, lang, String::new()));
             }
             (pack::PRIVATE_STREAM_1, Some(sub)) => {
                 let info = fmkv(sub);
                 let lang = info.map(|i| lang_of(i.lang)).unwrap_or_default();
                 let pid = 0xBD00 | u16::from(sub);
+                let usual = (AudioChannels::Unknown, SampleRate::S48);
                 let s = match sub {
-                    s if AC3_IDS.contains(&s) => audio(
-                        pid,
-                        Codec::Ac3,
-                        AudioChannels::Unknown,
-                        SampleRate::S48,
-                        lang,
-                        String::new(),
-                    ),
-                    s if DTS_IDS.contains(&s) => audio(
-                        pid,
-                        Codec::Dts,
-                        AudioChannels::Unknown,
-                        SampleRate::S48,
-                        lang,
-                        String::new(),
-                    ),
+                    s if AC3_IDS.contains(&s) => audio(pid, Codec::Ac3, usual, lang, ""),
+                    s if DTS_IDS.contains(&s) => audio(pid, Codec::Dts, usual, lang, ""),
                     s if LPCM_IDS.contains(&s) => {
                         // Two packets in a row with one layout outvote a damaged first header.
                         let heads: Vec<&[u8]> = packets
@@ -532,17 +510,9 @@ pub(crate) fn scan(head: &[u8]) -> Option<Scan> {
                             .windows(2)
                             .find(|w| (w[0][1] ^ w[1][1]) & 0x37 == 0)
                             .map_or(&es[..], |w| w[0]);
-                        let (ch, rate) = probe_lpcm(es);
-                        audio(pid, Codec::Lpcm, ch, rate, lang, String::new())
+                        audio(pid, Codec::Lpcm, probe_lpcm(es), lang, "")
                     }
-                    s if EAC3_IDS.contains(&s) => audio(
-                        pid,
-                        Codec::Ac3Plus,
-                        AudioChannels::Unknown,
-                        SampleRate::S48,
-                        lang,
-                        String::new(),
-                    ),
+                    s if EAC3_IDS.contains(&s) => audio(pid, Codec::Ac3Plus, usual, lang, ""),
                     s if SUBPICTURE_IDS.contains(&s) => Stream::Subtitle(SubtitleStream {
                         pid: u16::from(sub),
                         codec: Codec::DvdSub,

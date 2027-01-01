@@ -494,6 +494,21 @@ fn stall_for(network: bool) -> Duration {
     }
 }
 
+// Whether the mount holding `file` is local; `None` if it cannot be asked.
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+fn on_local_mount(file: &File) -> Option<bool> {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: an all-zero `statfs` is a valid value for the call to fill in.
+    let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid fd and a live out-buffer.
+    let known = unsafe { libc::fstatfs(file.as_raw_fd(), &mut fs) } == 0;
+    known.then_some(fs.f_flags & libc::MNT_LOCAL as MountFlags != 0)
+}
+#[cfg(target_os = "macos")]
+type MountFlags = u32;
+#[cfg(target_os = "freebsd")]
+type MountFlags = u64;
+
 // The production primitives for `file`.
 pub(crate) fn os_ops(file: &File) -> Arc<dyn FlushOps> {
     Arc::new(platform::OsFlushOps::for_file(file))
@@ -604,24 +619,15 @@ mod platform {
         network: bool,
     }
 
-    // Whether the mount holding `file` is local; `None` if it cannot be asked.
-    fn local(file: &File) -> Option<bool> {
-        // SAFETY: an all-zero `statfs` is a valid value for the call to fill in.
-        let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid fd and a live out-buffer.
-        let known = unsafe { libc::fstatfs(file.as_raw_fd(), &mut fs) } == 0;
-        known.then_some(fs.f_flags & libc::MNT_LOCAL as u32 != 0)
-    }
-
     // Whether `file` is known to be on a local mount.
     pub(crate) fn is_local(file: &File) -> bool {
-        local(file) == Some(true)
+        on_local_mount(file) == Some(true)
     }
 
     impl OsFlushOps {
         pub(super) fn for_file(file: &File) -> Self {
             Self {
-                network: local(file) == Some(false),
+                network: on_local_mount(file) == Some(false),
             }
         }
     }
@@ -710,7 +716,12 @@ mod platform {
         ok != 0
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "freebsd")]
+    fn on_network(file: &File) -> bool {
+        on_local_mount(file) == Some(false)
+    }
+
+    #[cfg(not(any(windows, target_os = "freebsd")))]
     fn on_network(_file: &File) -> bool {
         false
     }

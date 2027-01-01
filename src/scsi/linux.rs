@@ -13,7 +13,11 @@ use super::fd_handoff::{
     take_recovered_fd,
 };
 use super::reopen::{ReopenTarget, SeenDrive, reopen_budget, reopen_within};
-use super::{DataDirection, ScsiResult, ScsiTransport};
+use super::unix::{
+    ALLOW, ALLOW_MEDIUM_REMOVAL, DROP_UNLOCK_WAIT, PREVENT, dev_nodes, device_is_gone,
+    map_open_error, node_number, run_bounded,
+};
+use super::{DataDirection, ScsiResult, ScsiTransport, is_numbered};
 use crate::error::{Error, Result};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -35,37 +39,11 @@ const SG_RESERVED_BYTES: libc::c_int = 1 << 20;
 /// 16 bytes. Matches `K_MAX_CDB_SIZE` in the macOS and Windows backends.
 const K_MAX_CDB_SIZE: usize = 16;
 
-/// SPC-4 PREVENT ALLOW MEDIUM REMOVAL (0x1E) with PREVENT=0. Sent by `Drop` so
-/// the tray is not left locked; a six-byte group-0 CDB.
-const ALLOW_MEDIUM_REMOVAL: [u8; 6] = [0x1E, 0, 0, 0, 0, 0];
-/// PREVENT field values (CDB byte 4 bits 1:0) tracked for the Drop unlock.
-const ALLOW: u8 = 0b00;
-const PREVENT: u8 = 0b01;
-
 /// Cap on detached fd-recovery threads outstanding at once (process-wide).
 /// A sustained bridge wedge would otherwise spawn a thread per failed ioctl
 /// with no bound; past the cap, recovery runs inline instead of spawning.
 const MAX_RECOVERY_THREADS: usize = 8;
 static RECOVERY_THREADS: AtomicUsize = AtomicUsize::new(0);
-
-/// How long teardown waits for the last ALLOW, so that a process which exits right after it still
-/// sends the command; a wedged drive must not hold the caller longer.
-const DROP_UNLOCK_WAIT: Duration = Duration::from_secs(1);
-
-// Run `job`, then `after`, on a thread of their own. Whether `job` ended within `wait`.
-fn run_bounded(
-    wait: Duration,
-    job: impl FnOnce() + Send + 'static,
-    after: impl FnOnce() + Send + 'static,
-) -> std::io::Result<bool> {
-    let (done, ended) = std::sync::mpsc::channel();
-    std::thread::Builder::new().spawn(move || {
-        job();
-        let _ = done.send(());
-        after();
-    })?;
-    Ok(ended.recv_timeout(wait).is_ok())
-}
 
 #[repr(C)]
 #[allow(non_camel_case_types)]
@@ -126,12 +104,6 @@ fn sg_header(
     hdr.timeout = timeout_ms;
     hdr.flags = SG_FLAG_Q_AT_HEAD;
     hdr
-}
-
-// An ioctl(SG_IO) errno that says the handle's device is gone or was reset: a USB drive that
-// resets often fails the ioctl itself instead of reporting a host_status.
-fn device_is_gone(errno: i32) -> bool {
-    matches!(errno, libc::ENODEV | libc::ENXIO | libc::EIO)
 }
 
 // A device number, and whether it is a block device's.
@@ -568,7 +540,7 @@ impl SgIoTransport {
         let fd = Self::open_fd(&device);
         if fd < 0 {
             let err = std::io::Error::last_os_error();
-            return Err((Self::map_open_error(&err, &device), err.raw_os_error()));
+            return Err((map_open_error(&err, &device), err.raw_os_error()));
         }
         reserve_sg_buffer(fd);
         let max_transfer = detect_transfer_limit(Path::new(SYSFS), device_of(fd));
@@ -659,35 +631,9 @@ impl SgIoTransport {
         }
     }
 
-    // Map errno from a failed open(): EACCES -> DevicePermission, ENOENT/ENXIO/
-    // ENODEV -> DeviceNotFound, else (EMFILE, EIO, EBUSY) IoError, so the real
-    // cause is not reported as an unplug. No English text (app layer localizes).
+    // The error of the open(2) that just failed.
     fn open_error<T>(device: &Path) -> Result<T> {
-        Err(Self::map_open_error(
-            &std::io::Error::last_os_error(),
-            device,
-        ))
-    }
-
-    fn map_open_error(err: &std::io::Error, device: &Path) -> Error {
-        if err.kind() == std::io::ErrorKind::PermissionDenied {
-            Error::DevicePermission {
-                path: device.display().to_string(),
-            }
-        } else if err.kind() == std::io::ErrorKind::NotFound
-            || matches!(err.raw_os_error(), Some(libc::ENXIO | libc::ENODEV))
-        {
-            Error::DeviceNotFound {
-                path: device.display().to_string(),
-            }
-        } else {
-            Error::IoError {
-                source: match err.raw_os_error() {
-                    Some(code) => std::io::Error::from_raw_os_error(code),
-                    None => std::io::Error::new(err.kind(), err.to_string()),
-                },
-            }
-        }
+        Err(map_open_error(&std::io::Error::last_os_error(), device))
     }
 
     /// Send a no-data SCSI command on a bare fd, for callers with no transport
@@ -787,8 +733,7 @@ impl SgIoTransport {
         let is_node = |p: &Path, kind: &str| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .and_then(|n| n.strip_prefix(kind))
-                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                .is_some_and(|n| is_numbered(n, kind))
         };
         // A bare node name (`sr0`, `sg3`) is that node under /dev, as `/dev/sr0` is.
         let device = match device.parent() == Some(Path::new("")) {
@@ -1164,9 +1109,7 @@ fn usable_node(sys: &Path, dev: &Path, name: &str) -> Option<String> {
     .collect();
     if drive.is_some() {
         for prefix in ["sg", "sr"] {
-            let mut names = dev_nodes(dev, prefix);
-            names.sort_by_key(|n| node_number(n));
-            for node in names.into_iter().map(|n| dev.join(n)) {
+            for node in dev_nodes(dev, prefix).into_iter().map(|n| dev.join(n)) {
                 if !nodes.contains(&node) && behind(&node) == drive {
                     nodes.push(node);
                 }
@@ -1219,9 +1162,7 @@ pub(crate) fn enumerate_sg_names(sys_class: &Path, dev: &Path) -> (Vec<String>, 
         std::fs::read_dir(&block_class),
     );
     if sg_entries.is_err() && block_entries.is_err() {
-        let mut names = dev_nodes(dev, "sg");
-        names.sort_by_key(|name| node_number(name));
-        return (names, false);
+        return (dev_nodes(dev, "sg"), false);
     }
     let mut names = Vec::new();
     for entry in sg_entries.into_iter().flatten().flatten() {
@@ -1242,28 +1183,6 @@ pub(crate) fn enumerate_sg_names(sys_class: &Path, dev: &Path) -> (Vec<String>, 
     }
     names.sort_by_key(|name| (name.starts_with("sr"), node_number(name)));
     (names, true)
-}
-
-/// `dev` entries named `<prefix><digits>`.
-fn dev_nodes(dev: &Path, prefix: &str) -> Vec<String> {
-    std::fs::read_dir(dev)
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|e| e.file_name().to_string_lossy().to_string())
-                .filter(|name| {
-                    name.strip_prefix(prefix)
-                        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn node_number(name: &str) -> u32 {
-    name.trim_start_matches(|c: char| c.is_ascii_alphabetic())
-        .parse()
-        .unwrap_or(u32::MAX)
 }
 
 // Request a reserve covering the maximum supported read, so reads can reuse it

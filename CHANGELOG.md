@@ -2,6 +2,10 @@
 
 ## [1.8.16] — UNRELEASED
 
+### Added
+
+- **FreeBSD: optical drives work through CAM (freemkv#144).** Drives are listed, opened by `/dev/cdN` or `/dev/passN`, and found again after they left the bus, and the library builds and passes its tests on FreeBSD 15. New, and not yet tried on a real drive. A normal user needs a devfs rule for `/dev/pass*`; `/dev/xpt0` is not used.
+
 ### Fixed
 
 - **Much less CPU to decrypt.** DVD packs are descrambled eight bytes at a time, and every disc is decrypted on one thread, as sharing the work between cores cost more than it saved. The decrypt thread setting now only speeds up the search for a device key.
@@ -848,9 +852,13 @@
 - A crafted menu jar read in place can no longer use hundreds of MB of memory.
 - A drive that dies at the start of a scan ends it at once, not after a timeout for every file.
 
+### Changed
+
+- **DVD: in a whole-disc copy, packs that no key opens are blanked (zero-filled) and counted as lost, as HD DVD packs already are.** They were counted but left scrambled. The log names the file, the place and the number of packs.
+
 ### Removed
 
-- Functions nothing calls: `scsi::get_config_010c` (`DriveId::from_drive` keeps the reply in `raw_gc_010c`), `PassProgress::{good_pct, bad_pct, pending_pct}` (divide the byte counters by `bytes_total_disc`), `Heartbeat::tick_cpu`, `Disc::capacity_gb` (use `capacity_bytes`), `VideoStream::label_str` and `AudioStream::label_str` (use `label`), `aacs::host_certs::collect_host_certs` (use `collect_host_certs_with_halt`), and the deprecated `Drive::is_ready` (use `unlocked_by().is_some()`) and `Drive::has_unlocker` (use `claimed_by().is_some()`).
+- Functions nothing calls: `scsi::get_config_010c` (`DriveId::from_drive` keeps the reply in `raw_gc_010c`), `PassProgress::{good_pct, bad_pct, pending_pct}` (divide the byte counters by `bytes_total_disc`), `Heartbeat::tick_cpu`, `Disc::capacity_gb` (use `capacity_bytes`), `VideoStream::label_str` and `AudioStream::label_str` (use `label`), `AacsKeyMap::key_idx_for` (use `entry_for`), `aacs::host_certs::collect_host_certs` (use `collect_host_certs_with_halt`), and the deprecated `css::crack_key` (use `crack_key_outcome`), `Drive::is_ready` (use `unlocked_by().is_some()`) and `Drive::has_unlocker` (use `claimed_by().is_some()`).
 
 ## [1.8.15] — 2026-12-30
 

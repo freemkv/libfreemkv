@@ -15,7 +15,7 @@
 //! Km      = AES-128D(Kpnew, VKD) XOR uv
 //! ```
 
-use super::crypto::{aes_ecb_decrypt, aes_ecb_decrypt_with_cipher, aes_g, new_cipher_for};
+use super::crypto::{aes_ecb_decrypt, aes_g, new_cipher_for};
 use super::mkb::*;
 use super::types::DeviceKey;
 
@@ -78,7 +78,7 @@ pub(crate) fn variant_key_data(records: &[MkbRecord]) -> Option<&[u8]> {
 // ── Subset-difference walk that exposes (Kp, uv) ──────────────────────────
 
 // Shared with the classical walk in super::derive to keep the SD tree byte-identical.
-use super::derive::{VERIFY_MAGIC, calc_pk_from_dk, calc_v_mask, sd_slots};
+use super::derive::{VERIFY_MAGIC, decrypt_xor_uv, slots, validate_processing_key};
 
 /// Outcome of a subset-difference walk against an MKB. Carries the
 /// processing key and the matching `uv` slot — both needed as inputs
@@ -135,79 +135,25 @@ pub fn walk_processing_key(
     let cvalues = mkb_find_body(records, REC_MEDIA_KEY_VARIANT_DATA)
         .or_else(|| mkb_find_body(records, REC_MEDIA_KEY_DATA))?;
 
-    let num_uvs = sd_slots(uvs);
+    let cvalues = cvalues.as_chunks::<16>().0;
 
     let variant_present = is_variant_mkb(records);
-    for dk in device_keys {
-        let device_number = super::derive::device_number(dk);
-
-        for uvs_idx in 0..num_uvs {
-            let p_uv = &uvs[1 + 5 * uvs_idx..];
-            // `sd_slots` stops at a revoked marker, so its bits are clear here.
-            let u_mask_shift = uvs[5 * uvs_idx];
-
-            // 0x20..=0x3F pass `sd_slots` but are out of range for a u32
-            // shift; `wrapping_shl` would silently wrap (shift % 32) and match
-            // a wrong uv slot. Disc-controlled byte: skip the slot instead.
-            if u_mask_shift >= 32 {
-                continue;
-            }
-
-            let uv = u32::from_be_bytes([p_uv[0], p_uv[1], p_uv[2], p_uv[3]]);
-            if uv == 0 {
-                continue;
-            }
-
-            let u_mask: u32 = 0xFFFF_FFFFu32.wrapping_shl(u_mask_shift as u32);
-            let v_mask = calc_v_mask(uv);
-
-            if ((device_number & u_mask) == (uv & u_mask))
-                && ((device_number & v_mask) != (uv & v_mask))
-            {
-                // dk.u_mask_shift is a u8 from keydb with no range check; guard
-                // it the same way before the wrapping_shl below.
-                if dk.u_mask_shift >= 32 {
-                    continue;
-                }
-                let dev_key_v_mask = calc_v_mask(dk.uv);
-                let dev_key_u_mask: u32 = 0xFFFF_FFFFu32.wrapping_shl(dk.u_mask_shift as u32);
-
-                if u_mask == dev_key_u_mask && (uv & dev_key_v_mask) == (dk.uv & dev_key_v_mask) {
-                    let pk = calc_pk_from_dk(&dk.key, uv, v_mask, dev_key_v_mask);
-
-                    if uvs_idx >= cvalues.len() / 16 {
-                        continue;
-                    }
-                    let mut cv = [0u8; 16];
-                    cv.copy_from_slice(&cvalues[uvs_idx * 16..(uvs_idx + 1) * 16]);
-
-                    // Validate: AES-D(Kp, cv), XOR uv into low 4 bytes,
-                    // then AES-D(.., mk_dv) must reveal the verify magic.
-                    let mut km_candidate = aes_ecb_decrypt(&pk, &cv);
-                    let uv_bytes = uv.to_be_bytes();
-                    for i in 0..4 {
-                        km_candidate[12 + i] ^= uv_bytes[i];
-                    }
-                    let dec_vd = aes_ecb_decrypt(&km_candidate, &mk_dv);
-                    // On classical MKBs this magic must match. On variant MKBs
-                    // it won't — `km_candidate` is really Kmp, so the magic
-                    // check is moot; the chain enforces semantics downstream.
-                    let classical_ok = dec_vd[..8] == VERIFY_MAGIC;
-                    if !(classical_ok || variant_present) {
-                        continue;
-                    }
-
-                    return Some(ProcessingKeyMatch {
-                        kp: pk,
-                        uv,
-                        cvalue: cv,
-                        cvalue_index: uvs_idx,
-                    });
-                }
-            }
-        }
-    }
-    None
+    device_keys.iter().find_map(|dk| {
+        slots(uvs).find_map(|slot| {
+            let (kp, uv) = (slot.processing_key(dk)?, slot.uv);
+            let cvalue = *cvalues.get(slot.index)?;
+            // On classical MKBs the key must verify. On variant MKBs it won't: what it opens is
+            // really Kmp, so the check is moot; the chain enforces semantics downstream.
+            let covers = variant_present
+                || validate_processing_key(&kp, &cvalue, &uv.to_be_bytes(), &mk_dv).is_some();
+            covers.then_some(ProcessingKeyMatch {
+                kp,
+                uv,
+                cvalue,
+                cvalue_index: slot.index,
+            })
+        })
+    })
 }
 
 // ── Error reporting ───────────────────────────────────────────────────────
@@ -289,17 +235,7 @@ fn variants_for_uv(records: &[MkbRecord], sd_slot_index: usize) -> Option<u16> {
 /// table order — so a bare Processing Key can be tried against each slot.
 fn variant_uv_slots(records: &[MkbRecord]) -> Option<Vec<(u32, usize)>> {
     let uvs = mkb_find_body(records, REC_SUBSET_DIFFERENCE)?;
-    let mut out = Vec::new();
-    for idx in 0..sd_slots(uvs) {
-        // Shifts of 32 and up are out of range and skipped, never wrapped.
-        let u_mask_shift = uvs[5 * idx];
-        let p_uv = &uvs[1 + 5 * idx..];
-        let uv = u32::from_be_bytes([p_uv[0], p_uv[1], p_uv[2], p_uv[3]]);
-        if uv != 0 && u_mask_shift < 32 {
-            out.push((uv, idx));
-        }
-    }
-    Some(out)
+    Some(slots(uvs).map(|s| (s.uv, s.index)).collect())
 }
 
 /// The MKB-derived inputs the variant chain needs for every slot it tries against
@@ -362,11 +298,7 @@ fn km_from_slot_inputs(
     mk_dv: &[u8; 16],
 ) -> Result<[u8; 16], MediaKeyVariantError> {
     // Kmp = AES-128D(Kp, C) XOR uv (uv into the low 4 bytes).
-    let mut kmp = aes_ecb_decrypt_with_cipher(kp, c_block);
-    let uv_bytes = uv.to_be_bytes();
-    for i in 0..4 {
-        kmp[12 + i] ^= uv_bytes[i];
-    }
+    let kmp = decrypt_xor_uv(kp, c_block, uv);
 
     // Bits 0x02 (SoftKCD) / 0x04 (online challenge) need out-of-band data we don't model. Under
     // a key that does not cover this slot, Kmp is random and so are they.
@@ -394,8 +326,8 @@ fn km_from_slot_inputs(
 
     // Km = AES-128D(Kpnew, VKD) XOR uv.
     let mut km = aes_ecb_decrypt(&kpnew, &vkd);
-    for i in 0..4 {
-        km[12 + i] ^= uv_bytes[i];
+    for (k, u) in km[12..].iter_mut().zip(uv.to_be_bytes()) {
+        *k ^= u;
     }
 
     // Authoritative gate: Km must reproduce the MKB's Verify-Media-Key magic.

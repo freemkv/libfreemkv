@@ -17,15 +17,8 @@ use std::path::Path;
 /// `HH:MM:SS.mmm`: a WebVTT cue timestamp, and an OGM chapter time.
 pub(super) fn vtt_time(secs: f64) -> String {
     let total_ms = (secs.max(0.0) * 1000.0).round() as u64;
-    let ms = total_ms % 1000;
-    let total_s = total_ms / 1000;
-    format!(
-        "{:02}:{:02}:{:02}.{:03}",
-        total_s / 3600,
-        (total_s / 60) % 60,
-        total_s % 60,
-        ms
-    )
+    let (h, m, s, ms) = super::demux_sink::clock_parts(total_ms, 1000);
+    format!("{h:02}:{m:02}:{s:02}.{ms:03}")
 }
 
 /// One-line WebVTT cue text: `&`, `<`, `>` escaped (so no `-->`), line breaks collapsed.
@@ -63,11 +56,7 @@ fn chapters_vtt(chapters: &[Chapter]) -> String {
         // No localized prose in the library (see Chapter::name): emit the bare
         // name, or a plain ordinal when unnamed — the app prepends any "Chapter "
         // prefix in the user's language. Matches chapters_xml / chapters_ogm.
-        let name = if c.name.is_empty() {
-            (i + 1).to_string()
-        } else {
-            vtt_text(&c.name)
-        };
+        let name = super::demux_sink::chapter_name(i, c, vtt_text);
         s.push_str(&format!(
             "{}\n{} --> {}\n{}\n\n",
             i + 1,
@@ -89,32 +78,42 @@ pub(crate) fn chapters_content(chapters: &[Chapter], ext: Option<&str>) -> Strin
     }
 }
 
-/// `chapters://` sink: writes the title's chapter markers at construction; the
-/// PES stream is ignored.
-pub struct ChaptersSink {
+/// The `chapters://` and `json://` sink: writes the title's chapter markers or its structured
+/// metadata at construction; the PES stream is ignored.
+pub struct MetaSink {
     title: DiscTitle,
     file: TextFile,
 }
 
-impl ChaptersSink {
+impl MetaSink {
     /// Writes the chapters to `file`, open at `path` (whose extension picks the format).
-    pub(crate) fn create(
+    pub(crate) fn chapters(
         file: impl Into<TextFile>,
         path: &Path,
         title: &DiscTitle,
     ) -> io::Result<Self> {
-        let mut file = file.into();
         let ext = path.extension().and_then(|e| e.to_str());
-        let content = chapters_content(&title.chapters, ext);
-        file.write_all(content.as_bytes())?;
-        Ok(Self {
-            title: title.clone(),
-            file,
-        })
+        Self::create(file.into(), title, &chapters_content(&title.chapters, ext))
+    }
+
+    /// Writes the title's metadata to `file`, its destination.
+    pub(crate) fn json(file: impl Into<TextFile>, title: &DiscTitle) -> io::Result<Self> {
+        // A document that cannot be encoded is an error, not an empty file.
+        // `NoMetadata` (E9008), not `MkvInvalid` — the latter's skippable-stub
+        // ruling would wrongly swallow a real encode failure as an empty nav stub.
+        let doc = serde_json::to_string_pretty(&title_json(title))
+            .map_err(|_| crate::error::Error::NoMetadata)?;
+        Self::create(file.into(), title, &(doc + "\n"))
+    }
+
+    fn create(mut file: TextFile, title: &DiscTitle, text: &str) -> io::Result<Self> {
+        file.write_all(text.as_bytes())?;
+        let title = title.clone();
+        Ok(Self { title, file })
     }
 }
 
-impl PesSink for ChaptersSink {
+impl PesSink for MetaSink {
     fn write(&mut self, _frame: &PesFrame) -> io::Result<()> {
         Ok(()) // whole file written at create()
     }
@@ -237,29 +236,16 @@ fn enrich_streams(doc: &mut serde_json::Value, title: &DiscTitle) {
                 let e = entry(doc, "video", vi, &mut dummy);
                 e["pid"] = json!(v.pid);
                 e["color_space"] = json!(v.color_space.id());
-                e["display_aspect"] = match v.display_aspect {
-                    Some((n, d)) => json!([n, d]),
-                    None => json!(null),
-                };
-                e["measured_cicp"] = match v.measured_cicp {
-                    Some(c) => json!({
-                        "matrix": c.matrix,
-                        "transfer": c.transfer,
-                        "primaries": c.primaries,
-                        "range": c.range,
-                    }),
-                    None => json!(null),
-                };
-                match v.resolution.pixels() {
-                    Some((w, h)) => {
-                        e["width"] = json!(w);
-                        e["height"] = json!(h);
-                    }
-                    None => {
-                        e["width"] = json!(null);
-                        e["height"] = json!(null);
-                    }
-                }
+                e["display_aspect"] = json!(v.display_aspect);
+                e["measured_cicp"] = json!(v.measured_cicp.map(|c| json!({
+                    "matrix": c.matrix,
+                    "transfer": c.transfer,
+                    "primaries": c.primaries,
+                    "range": c.range,
+                })));
+                let pixels = v.resolution.pixels();
+                e["width"] = json!(pixels.map(|p| p.0));
+                e["height"] = json!(pixels.map(|p| p.1));
                 e["interlaced"] = json!(v.resolution.is_interlaced());
                 e["mvc"] = json!(v.is_mvc_dependent());
                 vi += 1;
@@ -270,7 +256,7 @@ fn enrich_streams(doc: &mut serde_json::Value, title: &DiscTitle) {
                 e["secondary"] = json!(a.secondary);
                 // Numeric Hz (null when unknown), not the "48kHz" display form.
                 let hz = a.sample_rate.hz() as u32;
-                e["sample_rate"] = if hz == 0 { json!(null) } else { json!(hz) };
+                e["sample_rate"] = json!((hz != 0).then_some(hz));
                 e["sample_rates"] = json!(sample_rates(a.sample_rate));
                 e["purpose"] = json!(purpose_id(a.purpose));
                 ai += 1;
@@ -283,45 +269,6 @@ fn enrich_streams(doc: &mut serde_json::Value, title: &DiscTitle) {
                 si += 1;
             }
         }
-    }
-}
-
-/// `json://` sink: writes the title's structured metadata at construction; the
-/// PES stream is ignored.
-pub struct JsonSink {
-    title: DiscTitle,
-    file: TextFile,
-}
-
-impl JsonSink {
-    /// Writes the title's metadata to `f`, its destination.
-    pub(crate) fn create(f: impl Into<TextFile>, title: &DiscTitle) -> io::Result<Self> {
-        let mut f = f.into();
-        // A document that cannot be encoded is an error, not an empty file.
-        // `NoMetadata` (E9008), not `MkvInvalid` — the latter's skippable-stub
-        // ruling would wrongly swallow a real encode failure as an empty nav stub.
-        let doc = serde_json::to_string_pretty(&title_json(title))
-            .map_err(|_| crate::error::Error::NoMetadata)?;
-        f.write_all(doc.as_bytes())?;
-        f.write_all(b"\n")?;
-        Ok(Self {
-            title: title.clone(),
-            file: f,
-        })
-    }
-}
-
-impl PesSink for JsonSink {
-    fn write(&mut self, _frame: &PesFrame) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn finish(&mut self) -> io::Result<()> {
-        self.file.flush()
-    }
-
-    fn info(&self) -> &DiscTitle {
-        &self.title
     }
 }
 

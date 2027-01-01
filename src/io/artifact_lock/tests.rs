@@ -186,7 +186,7 @@ fn child_helper() {
         println!("CHILD:{m}");
         io::stdout().flush().unwrap();
     };
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(unix)]
     if mode == "cifs" {
         say("ready");
         cifs_rounds(&out);
@@ -300,7 +300,7 @@ impl Child {
         stdin.write_all(b"go\n").unwrap();
         stdin.flush().unwrap();
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(unix)]
     fn exits_ok(mut self) {
         assert!(self.proc.wait().unwrap().success());
     }
@@ -429,7 +429,7 @@ fn name_derived_ids_cannot_admit_a_waiter_holding_the_deleted_sidecar() {
 
 // SMB/CIFS mandatory byte-range locks: a read by path is refused while any fd holds
 // the exclusive lock, ours or another process's.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 fn read_refused_while_locked(p: &Path, max: u64) -> io::Result<Vec<u8>> {
     if flock_held(p)? {
         return Err(io::Error::from_raw_os_error(libc::EACCES));
@@ -454,7 +454,7 @@ fn flock_held(p: &Path) -> io::Result<bool> {
 }
 
 // Linux keeps flock and fcntl locks apart, so no query sees a flock: a probe takes it.
-#[cfg(target_os = "linux")]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn flock_held(p: &Path) -> io::Result<bool> {
     Ok(!os::try_lock_exclusive(&File::open(p)?)?)
 }
@@ -462,7 +462,7 @@ fn flock_held(p: &Path) -> io::Result<bool> {
 /// Review B1: a waiter holding the deleted sidecar (name-derived ids) whose read-back
 /// is refused by the new holder's lock must not take that refusal as proof.
 #[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 fn a_read_back_refused_by_another_holders_lock_is_not_proof() {
     let names = |f: &File, p: &Path, relock: &Lock<'_>| {
         os::names_with(f, p, &real_write, &read_refused_while_locked, relock)
@@ -471,7 +471,7 @@ fn a_read_back_refused_by_another_holders_lock_is_not_proof() {
 }
 
 // Acquire and briefly hold the sidecar, many times, every read-back refused under a lock.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 fn cifs_rounds(out: &Path) {
     let slow = |p: &Path, max: u64| {
         thread::sleep(Duration::from_millis(5));
@@ -497,7 +497,7 @@ fn cifs_rounds(out: &Path) {
 /// Re-review S2: two processes on the CIFS model, each acquiring through the unlock
 /// window, both keep making progress (no livelock into a spurious E9073).
 #[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 fn two_cifs_acquirers_both_make_progress() {
     if !cross_process() {
         return;
@@ -564,7 +564,7 @@ fn real_read(p: &Path, max: u64) -> io::Result<Vec<u8>> {
 }
 
 #[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 fn a_token_write_refused_for_space_falls_back_to_the_inode_match() {
     for code in [libc::ENOSPC, libc::EDQUOT, libc::EFBIG] {
         let write = |_: &File, _: &[u8]| Err(io::Error::from_raw_os_error(code));
@@ -577,7 +577,7 @@ fn a_token_write_refused_for_space_falls_back_to_the_inode_match() {
 /// Review S1: a stale handle to a replaced sidecar fails the write with these; they
 /// leave the identity unproven, so the acquire retries instead of admitting.
 #[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 fn a_token_write_failing_like_a_stale_handle_retries() {
     let stale = [
         libc::EBADF,
@@ -603,7 +603,7 @@ fn a_token_write_failing_like_a_stale_handle_retries() {
 }
 
 #[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 fn any_other_token_write_error_fails_the_acquire() {
     let write = |_: &File, _: &[u8]| Err(io::Error::from_raw_os_error(libc::EINVAL));
     let (r, calls) = acquire_with_token_io(&write, &real_read);
@@ -617,7 +617,7 @@ fn any_other_token_write_error_fails_the_acquire() {
 /// CIFS refuses the read-back under our own lock: released, the path reads our token,
 /// and the relock admits us on the first attempt, holding the lock.
 #[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 fn a_read_back_refused_only_by_our_own_lock_is_proved_unlocked() {
     let (_dir, out) = artifact();
     let (r, calls) = acquire_at_with_token_io(&out, &real_write, &read_refused_while_locked);
@@ -628,7 +628,7 @@ fn a_read_back_refused_only_by_our_own_lock_is_proved_unlocked() {
 }
 
 // Our fd locked on a deleted sidecar; the recreated one at the path, locked by `other`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 fn orphan_and_new_holder(path: &Path) -> (File, File) {
     let orphan = os::open_rw(path).unwrap();
     assert!(os::try_lock_exclusive(&orphan).unwrap());
@@ -641,7 +641,7 @@ fn orphan_and_new_holder(path: &Path) -> (File, File) {
 /// Review B1, in one process: a refusal that persists with our lock released is the
 /// other holder's, so it is not proof; and every refusal code takes that path.
 #[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 fn a_read_back_refused_by_another_holder_retries() {
     for code in [libc::EACCES, libc::EAGAIN, libc::EBUSY, libc::EPERM] {
         let (_dir, out) = artifact();
@@ -662,7 +662,7 @@ fn a_read_back_refused_by_another_holder_retries() {
 /// deletes, recreates and locks the sidecar inside our unlock window. The relock lands on
 /// the orphan with our token intact; only re-checking the inode match refuses it.
 #[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 fn a_sidecar_replaced_during_the_unlocked_proof_is_not_ours() {
     let (_dir, out) = artifact();
     let path = lock_path(&out);
@@ -698,7 +698,7 @@ fn a_sidecar_replaced_during_the_unlocked_proof_is_not_ours() {
 /// Round-4 tests LOW: a second holder taking the lock is contention (`Retry`); a lock
 /// error is the sidecar's fault (`Fault`, counted toward FAULT_REPEATS).
 #[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 fn the_unlocked_proof_retries_unless_relock_and_token_both_hold() {
     let (_dir, out) = artifact();
     let path = lock_path(&out);
@@ -748,7 +748,7 @@ fn the_unlocked_proof_retries_unless_relock_and_token_both_hold() {
 }
 
 #[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 fn enoent_and_estale_on_the_token_io_still_retry() {
     for code in [libc::ENOENT, libc::ESTALE] {
         let n = std::sync::atomic::AtomicUsize::new(0);
@@ -779,7 +779,7 @@ fn enoent_and_estale_on_the_token_io_still_retry() {
 /// Re-review nit 5: the path read fails like a stale handle (as the write side does), on
 /// the first read or the one made with our lock released: retry, never fail the acquire.
 #[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 fn a_token_read_failing_like_a_stale_handle_retries() {
     for code in [libc::EBADF, libc::ENOTCONN, libc::ETIMEDOUT, libc::EIO] {
         for refusals in [0, 1] {
@@ -802,7 +802,7 @@ fn a_token_read_failing_like_a_stale_handle_retries() {
 /// Re-review nit 5: no ftruncate (FUSE) falls back to the inode match as 1.8.3 did; the
 /// same errno from the write itself still fails the acquire.
 #[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 fn a_token_truncate_unsupported_falls_back_to_the_inode_match() {
     for code in [libc::EINVAL, libc::EOPNOTSUPP, libc::ENOSYS] {
         let write =
@@ -905,7 +905,7 @@ fn artifact_lock_watches_extra_paths() {
 /// SP6 (SS-8, man7 flock(2)): "If a process uses open(2) (or similar) to obtain more
 /// than one file descriptor for the same file, these file descriptors are treated
 /// independently by flock()"; duplicates "refer to the same lock". Per spec.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 #[test]
 fn flock_is_per_open_file_description() {
     use std::os::fd::AsRawFd;
@@ -1009,7 +1009,7 @@ fn persistent_identity_mismatch_times_out_not_spins() {
 
 /// Review minor 3 (§2.5): "`ESTALE` from `fstat`/`stat` … is treated as 'retry'" — on
 /// the open file's own id too; the next attempt then takes the lock.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 #[test]
 fn estale_from_fstat_retries() {
     let (_dir, out) = artifact();
@@ -1129,7 +1129,7 @@ fn a_linked_sidecar_is_never_written() {
 /// Round-3 LOW: token IO failing the same way on every fresh attempt, with no holder
 /// seen, is the sidecar's own fault: `IoError` with that errno, long before T10.
 #[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 fn a_persistent_token_fault_fails_with_its_io_error() {
     let eio = |_: &File, _: &[u8]| Err(io::Error::from_raw_os_error(libc::EIO));
     let timed_out = |_: &Path, _: u64| Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
@@ -1187,7 +1187,7 @@ fn failed_proof_slices_back_off_and_count_until_a_holder() {
 /// Round-3 tests NIT: production write_token marks an ftruncate the filesystem can't do
 /// (EINVAL here, from a read-only fd) as unsupported, so the proof falls back.
 #[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 fn write_token_marks_an_unsupported_truncate() {
     let (_dir, out) = artifact();
     std::fs::write(&out, b"").unwrap();
@@ -1203,7 +1203,7 @@ fn write_token_marks_an_unsupported_truncate() {
 /// Round-4 LOW: an fstat failing on the freshly opened sidecar is an IO fault, as in the
 /// identity check: `IoError` at once, never waited out as a holder until T10.
 #[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 fn a_sidecar_fstat_failure_is_an_io_error_not_a_holder() {
     let (_dir, out) = artifact();
     let ids = |f: &File, p: &Path| (os::file_id(f), os::path_id(p));
@@ -1239,7 +1239,7 @@ fn a_sidecar_fstat_failure_is_an_io_error_not_a_holder() {
 /// Round-4 LOW: a FIFO or symlink renamed over the sidecar after it was locked neither
 /// blocks the token read-back nor passes it.
 #[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 fn a_fifo_or_symlink_over_the_sidecar_never_blocks_the_read_back() {
     use std::os::unix::ffi::OsStrExt;
     type Swap = fn(&Path, &Path);
@@ -1306,7 +1306,7 @@ fn a_holder_wait_resets_the_fault_run() {
 /// Round-5 NIT: a sidecar whose fstat keeps failing gone or stale before any lock is
 /// taken expires as a vanishing sidecar, never as a lock taken but unproven.
 #[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 fn a_sidecar_that_keeps_vanishing_is_not_reported_as_unproven() {
     let (_dir, out) = artifact();
     let ids = |f: &File, p: &Path| (os::file_id(f), os::path_id(p));
@@ -1336,7 +1336,7 @@ fn a_sidecar_that_keeps_vanishing_is_not_reported_as_unproven() {
 /// Round-5 NIT: a Unix-domain socket at the sidecar path (its open fails) holds no token,
 /// as any other non-regular file: a retry, never an IO error.
 #[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 fn a_socket_over_the_sidecar_holds_no_token() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("s.lock");
@@ -1357,7 +1357,7 @@ fn a_socket_over_the_sidecar_holds_no_token() {
 
 /// A directory at the sidecar path is waited out like a holder, never an IO error.
 #[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 fn a_directory_over_the_sidecar_is_waited_out() {
     let (_dir, out) = artifact();
     std::fs::create_dir(lock_path(&out)).unwrap();
@@ -1368,7 +1368,7 @@ fn a_directory_over_the_sidecar_is_waited_out() {
 /// Round-6 LOW/NIT: ENXIO or EOPNOTSUPP from opening a regular sidecar (FUSE, a network
 /// filesystem) stays an error; from a path gone before the lstat it is no token, a retry.
 #[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 fn an_open_refusal_is_no_token_only_for_a_non_regular_file() {
     let (_dir, out) = artifact();
     let path = lock_path(&out);

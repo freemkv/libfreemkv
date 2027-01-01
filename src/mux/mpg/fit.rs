@@ -114,56 +114,42 @@ pub(crate) fn plan(title: &DiscTitle) -> Plan {
     }
     let mut carriage: Vec<Option<Carriage>> = vec![None; n];
     let mut skipped: Vec<(usize, SkipReason)> = Vec::new();
-    let mut used = [false; 256];
-    let mut used_private = [false; 256];
-
+    // The ids taken: MPEG audio's stream ids, and the sub-ids of private_stream_1.
+    let mut used = [[false; 256]; 2];
     // Pass 1: DVD source ids, kept where the IR PID is already the id.
-    for (i, w) in wants.iter().enumerate() {
-        let p = pid(&title.streams[i]);
-        match w {
-            Ok(Want::MpegAudio) if (0xC0..=0xC7).contains(&p) && !used[p as usize] => {
-                used[p as usize] = true;
-                carriage[i] = Some(Carriage::MpegAudio { stream_id: p as u8 });
+    // Pass 2: everything else, lowest free id in track order.
+    for keep_source_ids in [true, false] {
+        for (i, w) in wants.iter().enumerate() {
+            let p = pid(&title.streams[i]);
+            let (used, mut range, source_id) = match w {
+                _ if carriage[i].is_some() => continue,
+                Ok(Want::MpegAudio) => (&mut used[0], 0xC0..=0xC7, p),
+                Ok(Want::Private(k)) if p >> 8 == 0xBD => (&mut used[1], k.range(), p & 0xFF),
+                Ok(Want::Private(k)) => (&mut used[1], k.range(), p),
+                _ => continue,
+            };
+            let free = |&id: &u8| {
+                !used[usize::from(id)] && (!keep_source_ids || u16::from(id) == source_id)
+            };
+            if let Some(id) = range.find(free) {
+                used[usize::from(id)] = true;
+                carriage[i] = Some(match w {
+                    Ok(Want::Private(kind)) => Carriage::Private {
+                        sub_id: id,
+                        kind: *kind,
+                    },
+                    _ => Carriage::MpegAudio { stream_id: id },
+                });
+            } else if !keep_source_ids {
+                skipped.push((i, SkipReason::NoStreamId));
             }
-            Ok(Want::Private(k)) => {
-                let sub = if p >> 8 == 0xBD { p & 0xFF } else { p };
-                if sub <= 0xFF && k.range().contains(&(sub as u8)) && !used_private[sub as usize] {
-                    used_private[sub as usize] = true;
-                    carriage[i] = Some(Carriage::Private {
-                        sub_id: sub as u8,
-                        kind: *k,
-                    });
-                }
-            }
-            _ => {}
         }
     }
-    // Pass 2: everything else, lowest free id in track order.
     for (i, w) in wants.iter().enumerate() {
-        if carriage[i].is_some() {
-            continue;
-        }
         match w {
             Ok(Want::Video { mpeg1 }) => carriage[i] = Some(Carriage::Video { mpeg1: *mpeg1 }),
-            Ok(Want::MpegAudio) => match (0xC0..=0xC7u8).find(|&id| !used[id as usize]) {
-                Some(id) => {
-                    used[id as usize] = true;
-                    carriage[i] = Some(Carriage::MpegAudio { stream_id: id });
-                }
-                None => skipped.push((i, SkipReason::NoStreamId)),
-            },
-            Ok(Want::Private(k)) => match k.range().find(|&id| !used_private[id as usize]) {
-                Some(id) => {
-                    used_private[id as usize] = true;
-                    carriage[i] = Some(Carriage::Private {
-                        sub_id: id,
-                        kind: *k,
-                    });
-                }
-                None => skipped.push((i, SkipReason::NoStreamId)),
-            },
-            Ok(Want::Extension) => {}
             Err(r) => skipped.push((i, *r)),
+            _ => {}
         }
     }
     // Pass 3: extensions bind to their carried base `0xC0|n` (same n, design §3).

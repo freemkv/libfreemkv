@@ -137,6 +137,42 @@ impl MkvTrack {
         }
     }
 
+    // A track of which only the type and codec are known: language `und`, the rest off or 0.
+    fn blank(track_type: u64, codec_id: &'static str) -> Self {
+        Self {
+            track_type,
+            codec_id,
+            language: language_or_und(""),
+            name: String::new(),
+            codec_private: None,
+            is_default: false,
+            is_forced: false,
+            pixel_width: 0,
+            pixel_height: 0,
+            default_duration_ns: 0,
+            display_width: 0,
+            display_height: 0,
+            colour_matrix: 0,
+            colour_transfer: 0,
+            colour_primaries: 0,
+            colour_range: 0,
+            interlaced: false,
+            // FieldOrder is a bitstream property the IFO/MPLS scan can't know, so it
+            // defaults to UNDETERMINED here; `MkvStream` sets the MEASURED value from
+            // the first coded picture. Still UNDETERMINED at mux time = logged, never faked.
+            field_order: ebml::FIELD_ORDER_UNDETERMINED,
+            sample_rate: 0.0,
+            channels: 0,
+            bit_depth: 0,
+            dv_config: None,
+            // HDR10 static metadata is measured from the HEVC SEI at mux time, not known
+            // at construction; the mux stream sets it before the header is written
+            // (same deferred path FieldOrder uses). `None` here -> omitted unless seen.
+            hdr10: None,
+            mvc_params: None,
+        }
+    }
+
     // Video track: language `und`, colour from `cicp_for_video`, and, for a disc's Dolby
     // Vision enhancement layer, a dvcC BlockAdditionMapping.
     fn try_video(v: &VideoStream) -> Option<Self> {
@@ -174,15 +210,12 @@ impl MkvTrack {
             );
         }
         Some(Self {
-            track_type: ebml::TRACK_TYPE_VIDEO,
-            codec_id,
-            language: "und".into(),
             name: v.label.to_string(),
-            codec_private: None,
             is_default: !v.secondary,
-            is_forced: false,
             pixel_width: w,
             pixel_height: h,
+            // DefaultDecodedFieldDuration is not written: with it, Windows Explorer reported half the
+            // frame rate, or "Variable". The elementary stream already signals interlace.
             default_duration_ns,
             display_width,
             display_height,
@@ -191,25 +224,12 @@ impl MkvTrack {
             colour_primaries: primaries,
             colour_range: range,
             interlaced: v.resolution.is_interlaced(),
-            // FieldOrder is a bitstream property the IFO/MPLS scan can't know, so it
-            // defaults to UNDETERMINED here; `MkvStream` sets the MEASURED value from
-            // the first coded picture. Still UNDETERMINED at mux time = logged, never faked.
-            field_order: ebml::FIELD_ORDER_UNDETERMINED,
-            // DefaultDecodedFieldDuration is not written: with it, Windows Explorer reported half the
-            // frame rate, or "Variable". The elementary stream already signals interlace.
-            sample_rate: 0.0,
-            channels: 0,
-            bit_depth: 0,
             // The disc's DV track is its EL + RPU stream beside the HDR10 base track: no BL, and
             // the BL's compatibility id (6, UHD BD HDR10 base), as Dolby TS §7.2.2 gives. A
             // primary DV track's profile is not carried on the stream, so none is claimed.
             dv_config: (v.hdr == HdrFormat::DolbyVision && v.secondary)
                 .then(|| dolby_vision_config(7, dv_level_2160p(num, den), false, 6)),
-            // HDR10 static metadata is measured from the HEVC SEI at mux time, not known
-            // at construction; the mux stream sets it before the header is written
-            // (same deferred path FieldOrder uses). `None` here -> omitted unless seen.
-            hdr10: None,
-            mvc_params: None,
+            ..Self::blank(ebml::TRACK_TYPE_VIDEO, codec_id)
         })
     }
 
@@ -224,32 +244,15 @@ impl MkvTrack {
         let name = a.label.to_string();
 
         Some(Self {
-            track_type: ebml::TRACK_TYPE_AUDIO,
-            codec_id,
             language: language_or_und(&a.language),
             name,
-            codec_private: None,
             is_default: !a.secondary,
-            is_forced: false,
-            pixel_width: 0,
-            pixel_height: 0,
-            default_duration_ns: 0,
-            display_width: 0,
-            display_height: 0,
-            colour_matrix: 0,
-            colour_transfer: 0,
-            colour_primaries: 0,
-            colour_range: 0,
-            interlaced: false,
-            field_order: ebml::FIELD_ORDER_UNDETERMINED,
             sample_rate: sr,
             channels: ch,
             // Matroska requires BitDepth for `A_PCM/INT/*`. 24 unless the parser's
             // codec_private says the source was 16-bit (set by `MkvStream`).
             bit_depth: if a.codec == Codec::Lpcm { 24 } else { 0 },
-            dv_config: None,
-            hdr10: None,
-            mvc_params: None,
+            ..Self::blank(ebml::TRACK_TYPE_AUDIO, codec_id)
         })
     }
 
@@ -258,30 +261,10 @@ impl MkvTrack {
     fn try_subtitle(s: &SubtitleStream) -> Option<Self> {
         let codec_id = codec_id(s.codec, CodecKind::Subtitle)?;
         Some(Self {
-            track_type: ebml::TRACK_TYPE_SUBTITLE,
-            codec_id,
             language: language_or_und(&s.language),
-            name: String::new(),
             codec_private: s.codec_data.as_deref().map(<[u8]>::to_vec),
-            is_default: false,
             is_forced: s.forced,
-            pixel_width: 0,
-            pixel_height: 0,
-            default_duration_ns: 0,
-            display_width: 0,
-            display_height: 0,
-            colour_matrix: 0,
-            colour_transfer: 0,
-            colour_primaries: 0,
-            colour_range: 0,
-            interlaced: false,
-            field_order: ebml::FIELD_ORDER_UNDETERMINED,
-            sample_rate: 0.0,
-            channels: 0,
-            bit_depth: 0,
-            dv_config: None,
-            hdr10: None,
-            mvc_params: None,
+            ..Self::blank(ebml::TRACK_TYPE_SUBTITLE, codec_id)
         })
     }
 }

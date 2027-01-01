@@ -391,20 +391,21 @@ pub(super) fn audio_sample_entry(
     sample_rate: u32,
     config: &[u8],
 ) -> Vec<u8> {
-    let mut e = Vec::new();
-    e.extend_from_slice(&[0u8; 6]); // reserved
-    e.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
-    e.extend_from_slice(&[0u8; 8]); // reserved (version 0)
-    e.extend_from_slice(&channels.to_be_bytes());
-    e.extend_from_slice(&16u16.to_be_bytes()); // samplesize
-    e.extend_from_slice(&0u16.to_be_bytes()); // pre_defined
-    e.extend_from_slice(&0u16.to_be_bytes()); // reserved
     // samplerate is 16.16 fixed point; the integer rate in the high 16 bits. The
     // integer part is only 16 bits, so cap at 65535 — 96/192 kHz (DTS-HD) would
     // otherwise overflow u32 and write a garbage rate (the true rate is in ddts).
-    e.extend_from_slice(&(sample_rate.min(0xFFFF) << 16).to_be_bytes());
-    e.extend_from_slice(config);
-    bx(fourcc, &e)
+    let rate = sample_rate.min(0xFFFF) << 16;
+    let entry = [
+        &[0u8; 6][..],       // reserved
+        &1u16.to_be_bytes(), // data_reference_index
+        &[0u8; 8],           // reserved (version 0)
+        &channels.to_be_bytes(),
+        &16u16.to_be_bytes(), // samplesize
+        &[0u8; 4],            // pre_defined, reserved
+        &rate.to_be_bytes(),
+        config,
+    ];
+    bx(fourcc, &entry.concat())
 }
 
 /// The integer sample rate `audio_sample_entry` wrote into `entry`, if it is long enough.

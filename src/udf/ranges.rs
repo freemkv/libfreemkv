@@ -37,13 +37,18 @@ impl UdfFs {
     fn all_metadata_ranges(&self, reader: &mut dyn SectorSource) -> Result<Vec<(u32, u32)>> {
         let mut ranges = self.metadata_sector_ranges_for(reader, &|_| Some(WHOLE_FILE))?;
         // The structures the mount read may lie anywhere.
-        ranges.extend(self.mount_ranges.iter().copied());
-        ranges.extend(self.meta_file_lba.map(|lba| (lba, 1)));
+        ranges.extend(self.structures());
         if self.metadata_sectors == 0 {
             self.push_tree_ranges(reader, &mut ranges)?;
         }
-        ranges.sort_by_key(|r| r.0);
-        Ok(merge_ranges(&ranges))
+        Ok(sort_and_merge(ranges))
+    }
+
+    // The volume structures the mount read, and the Metadata File's File Entry (#75: without it a
+    // staged image's re-scan finds no metadata partition).
+    fn structures(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        let meta_file = self.meta_file_lba.map(|lba| (lba, 1));
+        self.mount_ranges.iter().copied().chain(meta_file)
     }
 
     // Without a metadata partition the structures, folders and File Entries lie anywhere.
@@ -100,8 +105,7 @@ impl UdfFs {
         if meta_end <= MAX_STRUCT_SECTORS {
             ranges.push((0, meta_end));
         } else {
-            ranges.extend(self.mount_ranges.iter().copied());
-            ranges.extend(self.meta_file_lba.map(|lba| (lba, 1)));
+            ranges.extend(self.structures());
             ranges.push((
                 self.meta.start(),
                 self.metadata_sectors.min(MAX_STRUCT_SECTORS),
@@ -125,11 +129,7 @@ impl UdfFs {
         let mut path = String::new();
         self.collect_file_ranges(reader, &self.root, &mut path, wanted, &mut walk)?;
 
-        // Merge overlapping/adjacent ranges and sort
-        let mut ranges = walk.ranges;
-        ranges.sort_by_key(|r| r.0);
-        let merged = merge_ranges(&ranges);
-        Ok(merged)
+        Ok(sort_and_merge(walk.ranges))
     }
 
     /// Every sector a scan of this filesystem reads that is NOT Clip AV stream data: the volume
@@ -144,9 +144,7 @@ impl UdfFs {
         reader: &mut dyn SectorSource,
     ) -> Result<Vec<(u32, u32)>> {
         let mut ranges = vec![(0, self.partition_start)];
-        ranges.extend(self.mount_ranges.iter().copied());
-        // #75: without it a staged image's re-scan finds no metadata partition.
-        ranges.extend(self.meta_file_lba.map(|lba| (lba, 1)));
+        ranges.extend(self.structures());
         ranges.push((self.meta.start(), self.metadata_sectors.max(1)));
         ranges.extend(self.meta.0.iter().copied().filter(|&(_, n)| n > 0));
         let stream = self.find_dir("/BDMV/STREAM");
@@ -198,8 +196,7 @@ impl UdfFs {
             }
             self.take_aeds(&aeds, &mut aed_sectors, &mut ranges)?;
         }
-        ranges.sort_by_key(|r| r.0);
-        Ok(merge_ranges(&ranges))
+        Ok(sort_and_merge(ranges))
     }
 
     // Charges a File Entry's continuation blocks to a range walk and adds them to `ranges`.
@@ -292,7 +289,7 @@ impl UdfFs {
         if let Err(e @ (Error::Halted | Error::SourceTerminated)) = read {
             return Err(e);
         }
-        charge_dir_sectors(&mut walk.aed_sectors, aeds.len() as u32, &self.meta)?;
+        self.charge_aeds(&mut walk.aed_sectors, aeds.len())?;
         walk.ranges.extend(aeds.iter().map(|&a| (a, 1)));
         match read {
             Err(Error::UdfEmbeddedData) => {}
@@ -364,12 +361,17 @@ fn compact_ranges(ranges: &mut Vec<(u32, u32)>, meta_start: u32) -> Result<()> {
     if ranges.len() <= MAX_WALK_RANGES {
         return Ok(());
     }
-    ranges.sort_by_key(|r| r.0);
-    *ranges = merge_ranges(ranges);
+    *ranges = sort_and_merge(std::mem::take(ranges));
     if ranges.len() > MAX_WALK_RANGES / 2 {
         return Err(Error::unread(meta_start));
     }
     Ok(())
+}
+
+// The disc order of `ranges`, each sector once.
+fn sort_and_merge(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    ranges.sort_by_key(|r| r.0);
+    merge_ranges(&ranges)
 }
 
 /// Merge overlapping or adjacent (start, count) ranges. Caller sorts by start

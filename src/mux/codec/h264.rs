@@ -10,10 +10,12 @@ use super::PARAM_REASSERT_REALLOCS;
 use super::coding::{CodingType, PictureInfo};
 use super::decodable::{Need, PictureOut};
 use super::reorder::PicOrder;
-use super::startcode::{BitReader, find_start_code, skip_start_code};
+use super::startcode::{
+    BitReader, NalIterator, cropped_size, read_vui_period, skip_vui_head, unescape_ebsp,
+};
 use super::{
     CodecParser, Frame, PARAM_REASSERT_HEADROOM, ParamSet, PesPacket, ReassertCredit,
-    lead_with_param_sets, pts_to_ns, push_length_prefixed,
+    lead_with_param_sets, push_length_prefixed, push_u16_prefixed,
 };
 
 /// H.264 NAL unit types we care about.
@@ -61,8 +63,6 @@ pub struct H264Parser {
     unpaired_field: Option<(u32, bool, bool)>,
     /// Whether the last picture, or first field of a pair, was a keyframe.
     last_keyframe: bool,
-    /// A gap was seen and no frame has carried its flag yet.
-    gap: bool,
     reassert: ReassertCredit,
 }
 
@@ -84,7 +84,6 @@ impl H264Parser {
             order_sps: None,
             unpaired_field: None,
             last_keyframe: false,
-            gap: false,
             reassert: ReassertCredit::new(),
         }
     }
@@ -117,26 +116,6 @@ fn unescape_ebsp_prefix(ebsp: &[u8]) -> Vec<u8> {
     unescape_ebsp(ebsp, PREFIX_OCTETS)
 }
 
-// Copy `ebsp` with emulation-prevention bytes removed (cumulative zero-run rule, ITU-T H.264
-// §7.3.1), stopping after `max_octets` output bytes.
-fn unescape_ebsp(ebsp: &[u8], max_octets: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(max_octets.min(ebsp.len()));
-    let mut zeros = 0usize;
-    for &b in ebsp {
-        if out.len() == max_octets {
-            break;
-        }
-        // Drop the escape octet itself, but only in the 00 00 03 position.
-        if zeros >= 2 && b == 0x03 {
-            zeros = 0;
-            continue;
-        }
-        zeros = if b == 0 { zeros + 1 } else { 0 };
-        out.push(b);
-    }
-    out
-}
-
 // Whether a parameter set can seed the avcC.
 fn sps_usable(n: &[u8]) -> bool {
     (4..=0xFFFF).contains(&n.len()) && parse_sps_dts_info(n).is_some()
@@ -148,17 +127,10 @@ fn pps_usable(n: &[u8]) -> bool {
 
 impl CodecParser for H264Parser {
     fn parse(&mut self, pes: &PesPacket) -> Vec<Frame> {
-        self.gap |= pes.discontinuity;
-        if pes.data.is_empty() {
+        let Some((explicit_pts, dts)) = self.pictures.begin(pes) else {
             return Vec::new();
-        }
+        };
         self.reassert.refill(pes.data.len());
-
-        // MKV block timecodes are presentation timestamps (decode order stored,
-        // player reorders). Use PTS not DTS: DTS presents B-frames in decode
-        // order (visible judder) and breaks PTS-based seeking; fall back only if absent.
-        let explicit_pts = pes.pts.or(pes.dts).map(pts_to_ns);
-        let dts = pes.pts.and(pes.dts).map(pts_to_ns);
 
         // Single pass: detect IDR keyframes, seed/strip param sets, and convert
         // Annex B (start-code prefixed) NALUs to length-prefixed NALUs (MKV with
@@ -203,22 +175,14 @@ impl CodecParser for H264Parser {
                     if self.sps.cur.as_deref() != Some(nal) {
                         self.order_sps = parse_sps_dts_info(nal).or(self.order_sps);
                     }
-                    self.sps.handle(
-                        "h264",
-                        nal,
-                        sps_usable,
-                        &mut inband_sps,
-                        &mut self.oversized_warned,
-                    );
+                    if (self.sps).handle("h264", nal, sps_usable, &mut self.oversized_warned) {
+                        push_length_prefixed(&mut inband_sps, nal);
+                    }
                 }
                 NAL_PPS if !mvc => {
-                    self.pps.handle(
-                        "h264",
-                        nal,
-                        pps_usable,
-                        &mut inband_pps,
-                        &mut self.oversized_warned,
-                    );
+                    if (self.pps).handle("h264", nal, pps_usable, &mut self.oversized_warned) {
+                        push_length_prefixed(&mut inband_pps, nal);
+                    }
                 }
                 // Access unit delimiters: drop. Matroska H.264 frame data omits
                 // AUDs (the container delimits access units), so keeping them
@@ -299,7 +263,7 @@ impl CodecParser for H264Parser {
         let mut second_field = false;
         if saw_vcl {
             let first = self.unpaired_field.take();
-            second_field = !self.gap
+            second_field = !self.pictures.gap()
                 && !idr
                 && !both_fields
                 // An I field after a P field is a resume point of its own.
@@ -337,18 +301,14 @@ impl CodecParser for H264Parser {
             &mut self.reassert,
         );
 
-        let pts_ns = self.pictures.frame_pts(explicit_pts);
         let frame = Frame {
             // Coding-type only: H.264 field order is not decoded here, so
             // `field_order()` stays `None` — honestly absent, never guessed.
             coding: coding_type.map(PictureInfo::coding_type_only),
             source: pes.source,
-            pts_ns,
             keyframe,
-            // This PES's gap flag, or that of an earlier one that gave no frame.
-            discontinuity: std::mem::take(&mut self.gap),
             data: frame_data,
-            duration_ns: None,
+            ..Frame::default()
         };
         self.pictures.finish(explicit_pts, dts, order, frame, need)
     }
@@ -384,28 +344,26 @@ impl CodecParser for H264Parser {
             sps[3], // level
             0xFF,   // 6 bits reserved (111111) + 2 bits lengthSizeMinusOne (11 = 3)
             0xE1,   // 3 bits reserved (111) + 5 bits numSPS (1)
-            (sps.len() >> 8) as u8,
-            sps.len() as u8,
         ];
-        record.extend_from_slice(sps);
+        push_u16_prefixed(&mut record, sps);
         record.push(1); // numPPS
-        record.push((pps.len() >> 8) as u8);
-        record.push(pps.len() as u8);
-        record.extend_from_slice(pps);
+        push_u16_prefixed(&mut record, pps);
 
         // ISO 14496-15 §5.3.3.1.2: High-Profile and related chroma/bit-depth
         // profiles get 4 trailing extension bytes (chroma_format_idc, luma/chroma
         // bit depths). Do NOT append for Baseline/Main/Extended: strict parsers reject them.
-        let profile_idc = sps[1];
-        if SPS_CHROMA_PROFILES.contains(&u32::from(profile_idc))
-            && let Some((chroma_fmt, depth_luma, depth_chroma)) = parse_sps_high_profile_ext(sps)
+        let rbsp = unescape_ebsp(&sps[1..], sps.len());
+        if SPS_CHROMA_PROFILES.contains(&u32::from(sps[1]))
+            && let Some(head) = read_sps_head(&mut BitReader::new(&rbsp))
         {
+            // Only the low bits of each value, the width of its avcC field: an out-of-range one
+            // wraps, so a corrupt-but-decodable SPS still yields an avcC.
             // byte 0: 111111xx — reserved(6) + chroma_format_idc(2)
-            record.push(0xFC | (chroma_fmt & 0x03));
+            record.push(0xFC | (head.chroma_format_idc & 0x03) as u8);
             // byte 1: 11111xxx — reserved(5) + bit_depth_luma_minus8(3)
-            record.push(0xF8 | (depth_luma & 0x07));
+            record.push(0xF8 | (head.bit_depth_luma_minus8 & 0x07) as u8);
             // byte 2: 11111xxx — reserved(5) + bit_depth_chroma_minus8(3)
-            record.push(0xF8 | (depth_chroma & 0x07));
+            record.push(0xF8 | (head.bit_depth_chroma_minus8 & 0x07) as u8);
             // byte 3: num_of_sequence_parameter_set_ext (0 = none)
             record.push(0x00);
         }
@@ -418,120 +376,36 @@ impl CodecParser for H264Parser {
     }
 }
 
-// Parse (chroma_format_idc, bit_depth_luma_minus8, bit_depth_chroma_minus8) from a High-Profile
-// SPS NAL (ITU-T H.264 §7.3.2.1.1). Returns None if the SPS is too short/malformed.
-fn parse_sps_high_profile_ext(sps: &[u8]) -> Option<(u8, u8, u8)> {
-    // Strip emulation-prevention bytes (00 00 03 xx -> 00 00 xx), skipping the NAL header.
-    let raw = &sps[1..]; // skip NAL header byte
-    let rbsp: Vec<u8> = unescape_ebsp(raw, raw.len());
-
-    // RBSP layout after stripping the NAL header byte: [0] profile_idc (already
-    // checked by caller), [1] constraint flags, [2] level_idc, [3..]
-    // seq_parameter_set_id ue(v) then High-Profile fields.
-    if rbsp.len() < 4 {
-        return None;
-    }
-
-    // Bit reader over rbsp[3..] (skip profile/flags/level, already known).
-    let mut reader = SpsReader::new(&rbsp[3..]);
-
-    // seq_parameter_set_id — skip
-    reader.read_ue()?;
-
-    // chroma_format_idc
-    let chroma_format_idc = reader.read_ue()?;
-
-    // separate_colour_plane_flag (only when chroma_format_idc == 3)
-    if chroma_format_idc == 3 {
-        reader.read_bits(1)?; // skip separate_colour_plane_flag
-    }
-
-    // bit_depth_luma_minus8
-    let bit_depth_luma_minus8 = reader.read_ue()?;
-    // bit_depth_chroma_minus8
-    let bit_depth_chroma_minus8 = reader.read_ue()?;
-
-    // Keep the low 2 and 3 bits, the widths of the avcC fields. Valid values (0..=6) fit; an
-    // out-of-range one wraps rather than being rejected, so a corrupt-but-decodable SPS still
-    // yields an avcC.
-    Some((
-        (chroma_format_idc & 0x03) as u8,
-        (bit_depth_luma_minus8 & 0x07) as u8,
-        (bit_depth_chroma_minus8 & 0x07) as u8,
-    ))
+/// An SPS up to `bit_depth_chroma_minus8` (H.264 §7.3.2.1.1). Outside [`SPS_CHROMA_PROFILES`]
+/// the chroma fields are not coded and read as 8-bit 4:2:0.
+struct SpsHead {
+    profile_idc: u32,
+    constraint_flags: u32,
+    level_idc: u32,
+    chroma_format_idc: u32,
+    separate_colour_plane: bool,
+    bit_depth_luma_minus8: u32,
+    bit_depth_chroma_minus8: u32,
 }
 
-/// Minimal Exp-Golomb / fixed-width bit reader over a byte slice, for SPS parsing.
-struct SpsReader<'a> {
-    data: &'a [u8],
-    /// Current byte index.
-    byte: usize,
-    /// Number of bits remaining in `data[byte]` (0 means fully consumed, advance).
-    bits_left: u8,
-}
-
-impl<'a> SpsReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self {
-            data,
-            byte: 0,
-            bits_left: if data.is_empty() { 0 } else { 8 },
-        }
+fn read_sps_head(r: &mut BitReader) -> Option<SpsHead> {
+    let mut head = SpsHead {
+        profile_idc: r.read_bits(8)?,
+        constraint_flags: r.read_bits(8)?,
+        level_idc: r.read_bits(8)?,
+        chroma_format_idc: 1,
+        separate_colour_plane: false,
+        bit_depth_luma_minus8: 0,
+        bit_depth_chroma_minus8: 0,
+    };
+    r.read_ue()?; // seq_parameter_set_id
+    if SPS_CHROMA_PROFILES.contains(&head.profile_idc) {
+        head.chroma_format_idc = r.read_ue()?;
+        head.separate_colour_plane = head.chroma_format_idc == 3 && r.read_bit()? == 1;
+        head.bit_depth_luma_minus8 = r.read_ue()?;
+        head.bit_depth_chroma_minus8 = r.read_ue()?;
     }
-
-    /// Read one bit. Returns `None` when the slice is exhausted.
-    fn read_bit(&mut self) -> Option<u8> {
-        if self.bits_left == 0 {
-            self.byte += 1;
-            if self.byte >= self.data.len() {
-                return None;
-            }
-            self.bits_left = 8;
-        }
-        self.bits_left -= 1;
-        Some((self.data[self.byte] >> self.bits_left) & 1)
-    }
-
-    /// Read `n` bits (n ≤ 32) as a u32, MSB first. Returns `None` on
-    /// end-of-data.
-    fn read_bits(&mut self, n: u8) -> Option<u32> {
-        let mut val = 0u32;
-        for _ in 0..n {
-            val = (val << 1) | (self.read_bit()? as u32);
-        }
-        Some(val)
-    }
-
-    /// Read one Exp-Golomb coded unsigned integer ue(v). Leading-zero count
-    /// must not exceed 31 (a 63-bit code would overflow u32). Returns `None`
-    /// on end-of-data or overflow.
-    fn read_ue(&mut self) -> Option<u32> {
-        let mut leading_zeros = 0u8;
-        loop {
-            let bit = self.read_bit()?;
-            if bit == 1 {
-                break;
-            }
-            leading_zeros += 1;
-            if leading_zeros > 31 {
-                return None; // malformed / non-conforming SPS
-            }
-        }
-        if leading_zeros == 0 {
-            return Some(0);
-        }
-        let suffix = self.read_bits(leading_zeros)?;
-        Some((1u32 << leading_zeros) - 1 + suffix)
-    }
-}
-
-impl SpsReader<'_> {
-    /// Read one signed Exp-Golomb integer se(v) (H.264 §9.1.1: code_num k maps to
-    /// `(−1)^(k+1)·Ceil(k÷2)`). `None` on end-of-data or a malformed code.
-    fn read_se(&mut self) -> Option<i64> {
-        let k = self.read_ue()? as i64;
-        Some(if k % 2 == 1 { (k + 1) / 2 } else { -(k / 2) })
-    }
+    Some(head)
 }
 
 /// SPS fields the sink-side DTS deriver ([`crate::mux::decode_ts`]) needs: the
@@ -559,23 +433,14 @@ pub(crate) struct SpsDtsInfo {
 fn parse_slice_order(nal: &[u8], sps: &SpsDtsInfo) -> Option<PicOrder> {
     let bits = sps.poc_lsb_bits?;
     let header = *nal.first()?;
-    let hdr = unescape_ebsp(&nal[1..], 32);
-    let mut r = SpsReader::new(&hdr);
-    for _ in 0..3 {
-        r.read_ue()?; // first_mb_in_slice, slice_type, pic_parameter_set_id
-    }
-    if sps.separate_colour_plane {
-        r.read_bits(2)?; // colour_plane_id
-    }
-    r.read_bits(sps.log2_max_frame_num as u8)?; // frame_num
-    if !sps.frame_mbs_only && r.read_bit()? == 1 {
-        r.read_bit()?; // bottom_field_flag
-    }
+    let hdr = unescape_ebsp(&nal[1..], SLICE_HEADER_OCTETS);
+    let mut r = BitReader::new(&hdr);
+    read_slice_fields(&mut r, sps)?;
     if header & 0x1F == NAL_SLICE_IDR {
         r.read_ue()?; // idr_pic_id
     }
     Some(PicOrder {
-        lsb: r.read_bits(bits as u8)?,
+        lsb: r.read_bits(bits)?,
         bits,
         reference: header & 0x60 != 0,
     })
@@ -603,27 +468,15 @@ pub(crate) fn parse_sps_dts_info(sps_nal: &[u8]) -> Option<SpsDtsInfo> {
     SPS_PARSED_BYTES.with(|c| c.set(c.get() + sps_nal.len()));
     let raw = sps_nal.get(1..)?;
     let rbsp = unescape_ebsp(raw, raw.len());
-    let mut r = SpsReader::new(&rbsp);
-    let profile_idc = r.read_bits(8)?;
-    let constraint_flags = r.read_bits(8)?;
-    let level_idc = r.read_bits(8)?;
+    let mut r = BitReader::new(&rbsp);
+    let head = read_sps_head(&mut r)?;
     // constraint_set3_flag is the 4th flag bit (constraint_set0 is the MSB).
-    let constraint_set3 = constraint_flags & 0x10 != 0;
-    r.read_ue()?; // seq_parameter_set_id
-    let mut separate_colour_plane = false;
-    let mut chroma_format = 1;
-    if SPS_CHROMA_PROFILES.contains(&profile_idc) {
-        let chroma_format_idc = r.read_ue()?;
-        chroma_format = chroma_format_idc;
-        if chroma_format_idc == 3 {
-            separate_colour_plane = r.read_bit()? == 1;
-        }
-        r.read_ue()?; // bit_depth_luma_minus8
-        r.read_ue()?; // bit_depth_chroma_minus8
+    let constraint_set3 = head.constraint_flags & 0x10 != 0;
+    if SPS_CHROMA_PROFILES.contains(&head.profile_idc) {
         r.read_bit()?; // qpprime_y_zero_transform_bypass_flag
         if r.read_bit()? == 1 {
             // seq_scaling_matrix_present_flag: 8 lists, or 12 for 4:4:4.
-            let lists = if chroma_format_idc != 3 { 8 } else { 12 };
+            let lists = if head.chroma_format_idc != 3 { 8 } else { 12 };
             for i in 0..lists {
                 if r.read_bit()? == 1 {
                     skip_scaling_list(&mut r, if i < 6 { 16 } else { 64 })?;
@@ -683,16 +536,16 @@ pub(crate) fn parse_sps_dts_info(sps_nal: &[u8]) -> Option<SpsDtsInfo> {
     let frame_height_mbs = (2 - frame_mbs_only as u32).saturating_mul(height_map_units);
     let reorder = if let Some(n) = vui.max_num_reorder_frames {
         n
-    } else if constraint_set3 && INTRA_PROFILES.contains(&profile_idc) {
+    } else if constraint_set3 && INTRA_PROFILES.contains(&head.profile_idc) {
         0
     } else if pic_order_cnt_type == 2 {
         // POC type 2: output order is decode order.
         0
     } else {
         max_dpb_frames(
-            profile_idc,
+            head.profile_idc,
             constraint_set3,
-            level_idc,
+            head.level_idc,
             width_mbs,
             frame_height_mbs,
         )
@@ -701,46 +554,20 @@ pub(crate) fn parse_sps_dts_info(sps_nal: &[u8]) -> Option<SpsDtsInfo> {
         reorder,
         log2_max_frame_num,
         frame_mbs_only,
-        separate_colour_plane,
+        separate_colour_plane: head.separate_colour_plane,
         poc_lsb_bits,
         frame_period_ticks: vui.frame_period_ticks,
         size: cropped_size(
-            (width_mbs, frame_height_mbs),
+            (u64::from(width_mbs) * 16, u64::from(frame_height_mbs) * 16),
             crop,
-            if separate_colour_plane {
+            if head.separate_colour_plane {
                 0
             } else {
-                chroma_format
+                head.chroma_format_idc
             },
-            frame_mbs_only,
+            if frame_mbs_only { 1 } else { 2 },
         ),
     })
-}
-
-// H.264 7.4.2.1.1: the crop offsets count chroma samples, and field pairs when interlaced.
-fn cropped_size(
-    (width_mbs, height_mbs): (u32, u32),
-    [left, right, top, bottom]: [u32; 4],
-    chroma_array_type: u32,
-    frame_mbs_only: bool,
-) -> Option<(u32, u32)> {
-    let sub_w: u64 = if matches!(chroma_array_type, 1 | 2) {
-        2
-    } else {
-        1
-    };
-    let sub_h: u64 = if chroma_array_type == 1 { 2 } else { 1 };
-    let unit_y = sub_h * (2 - u64::from(frame_mbs_only));
-    let side = |mbs: u32, unit: u64, a: u32, b: u32| {
-        (u64::from(mbs) * 16)
-            .checked_sub(unit * (u64::from(a) + u64::from(b)))
-            .filter(|&v| v != 0)
-            .and_then(|v| u32::try_from(v).ok())
-    };
-    Some((
-        side(width_mbs, sub_w, left, right)?,
-        side(height_mbs, unit_y, top, bottom)?,
-    ))
 }
 
 /// VUI values [`parse_sps_dts_info`] keeps.
@@ -751,7 +578,7 @@ struct Vui {
 }
 
 // scaling_list(sizeOfScalingList) (H.264 §7.3.2.1.1.1): only delta_scale se(v) is coded.
-fn skip_scaling_list(r: &mut SpsReader, size: usize) -> Option<()> {
+fn skip_scaling_list(r: &mut BitReader, size: usize) -> Option<()> {
     let mut last_scale: i64 = 8;
     let mut next_scale: i64 = 8;
     for _ in 0..size {
@@ -767,37 +594,13 @@ fn skip_scaling_list(r: &mut SpsReader, size: usize) -> Option<()> {
 }
 
 // vui_parameters() (H.264 E.1.1 [I]), filling `out` as fields are reached.
-fn parse_vui(r: &mut SpsReader, out: &mut Vui) -> Option<()> {
-    if r.read_bit()? == 1 {
-        // aspect_ratio_info_present_flag: aspect_ratio_idc u(8); 255 = Extended_SAR.
-        if r.read_bits(8)? == 255 {
-            r.read_bits(16)?; // sar_width
-            r.read_bits(16)?; // sar_height
-        }
-    }
-    if r.read_bit()? == 1 {
-        r.read_bit()?; // overscan_info_present_flag → overscan_appropriate_flag
-    }
-    if r.read_bit()? == 1 {
-        // video_signal_type_present_flag: video_format u(3), video_full_range_flag u(1).
-        r.read_bits(4)?;
-        if r.read_bit()? == 1 {
-            r.read_bits(24)?; // colour_primaries, transfer_characteristics, matrix_coefficients
-        }
-    }
-    if r.read_bit()? == 1 {
-        r.read_ue()?; // chroma_sample_loc_type_top_field
-        r.read_ue()?; // chroma_sample_loc_type_bottom_field
-    }
+fn parse_vui(r: &mut BitReader, out: &mut Vui) -> Option<()> {
+    skip_vui_head(r)?;
     if r.read_bit()? == 1 {
         // timing_info_present_flag
-        let num_units_in_tick = r.read_bits(32)? as i64;
-        let time_scale = r.read_bits(32)? as i64;
+        let period = read_vui_period(r, 2)?;
         r.read_bit()?; // fixed_frame_rate_flag
-        if num_units_in_tick > 0 && time_scale > 0 {
-            out.frame_period_ticks =
-                Some((2 * num_units_in_tick * 90_000 + time_scale / 2) / time_scale);
-        }
+        out.frame_period_ticks = period;
     }
     let nal_hrd = r.read_bit()? == 1;
     if nal_hrd {
@@ -826,7 +629,7 @@ fn parse_vui(r: &mut SpsReader, out: &mut Vui) -> Option<()> {
 }
 
 // hrd_parameters() (H.264 E.1.2 [I]), skipped field by field.
-fn skip_hrd_parameters(r: &mut SpsReader) -> Option<()> {
+fn skip_hrd_parameters(r: &mut BitReader) -> Option<()> {
     let cpb_cnt_minus1 = r.read_ue()?;
     if cpb_cnt_minus1 > 31 {
         return None; // cpb_cnt_minus1 is 0..=31
@@ -886,22 +689,26 @@ pub(crate) struct SliceFieldInfo {
     pub field: Option<bool>,
 }
 
+// Everything read of a slice header fits well inside 32 RBSP octets.
+const SLICE_HEADER_OCTETS: usize = 32;
+
 /// Read `first_mb_in_slice`, `frame_num` and `field_pic_flag`/`bottom_field_flag`
 /// from a coded slice NAL (1-byte header included), after emulation prevention is
 /// removed. `sps` supplies the header layout; `None` when the header is cut short.
 pub(crate) fn parse_slice_field_info(nal: &[u8], sps: &SpsDtsInfo) -> Option<SliceFieldInfo> {
-    // Everything read here fits well inside 32 RBSP octets.
-    const HEADER_OCTETS: usize = 32;
-    let raw = nal.get(1..)?;
-    let hdr = unescape_ebsp(raw, HEADER_OCTETS);
-    let mut r = SpsReader::new(&hdr);
+    let hdr = unescape_ebsp(nal.get(1..)?, SLICE_HEADER_OCTETS);
+    read_slice_fields(&mut BitReader::new(&hdr), sps)
+}
+
+// A slice header up to and with bottom_field_flag (H.264 §7.3.3).
+fn read_slice_fields(r: &mut BitReader, sps: &SpsDtsInfo) -> Option<SliceFieldInfo> {
     let first_mb = r.read_ue()?;
     r.read_ue()?; // slice_type
     r.read_ue()?; // pic_parameter_set_id
     if sps.separate_colour_plane {
-        r.read_bits(2)?; // colour_plane_id
+        r.skip_bits(2)?; // colour_plane_id
     }
-    let frame_num = r.read_bits(sps.log2_max_frame_num as u8)?;
+    let frame_num = r.read_bits(sps.log2_max_frame_num)?;
     let field = if !sps.frame_mbs_only && r.read_bit()? == 1 {
         Some(r.read_bit()? == 1) // bottom_field_flag
     } else {
@@ -912,57 +719,6 @@ pub(crate) fn parse_slice_field_info(nal: &[u8], sps: &SpsDtsInfo) -> Option<Sli
         frame_num,
         field,
     })
-}
-
-/// Iterator over NAL units in Annex B byte stream.
-/// Finds start codes (00 00 01 or 00 00 00 01) and yields the data between them.
-struct NalIterator<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> NalIterator<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        // Skip to first start code
-        let pos = find_start_code(data, 0).unwrap_or(data.len());
-        Self { data, pos }
-    }
-}
-
-impl<'a> Iterator for NalIterator<'a> {
-    type Item = &'a [u8];
-
-    fn next(&mut self) -> Option<&'a [u8]> {
-        // Loop (not tail-recursion): a garbled Annex B stream with many adjacent
-        // start codes yields empty NALs back-to-back, and recursing once per one
-        // would overflow the stack. Mirrors the HEVC parser's while-scan.
-        loop {
-            if self.pos >= self.data.len() {
-                return None;
-            }
-
-            // Skip the start code at current position
-            let nal_start = skip_start_code(self.data, self.pos)?;
-
-            // Find next start code (or end of data)
-            let nal_end = find_start_code(self.data, nal_start).unwrap_or(self.data.len());
-
-            // Strip leading zeros of the following start code: lossless since
-            // rbsp_trailing_bits() sets a stop-one bit, so an RBSP's final byte
-            // is never 0x00 — these zeros belong to the next prefix. Mirrors HEVC.
-            let mut end = nal_end;
-            while end > nal_start && self.data[end - 1] == 0x00 {
-                end -= 1;
-            }
-
-            self.pos = nal_end;
-
-            if end > nal_start {
-                return Some(&self.data[nal_start..end]);
-            }
-            // Empty NAL — continue scanning instead of recursing.
-        }
-    }
 }
 
 #[cfg(test)]

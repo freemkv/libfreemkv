@@ -22,7 +22,7 @@ codegen-units = 1
 # `scsi`  — the SCSI passthrough transport layer ONLY (`src/scsi/` + `error`):
 #           ScsiTransport/execute, ScsiResult/ScsiSense, DriveInfo,
 #           list_drives, drive_has_disc, CDB builders, the per-OS backends and
-#           the raw-`cc` macOS shim (built by build.rs). Pulls only `tracing`
+#           the raw-`cc` macOS and FreeBSD shims (built by build.rs). Pulls only `tracing`
 #           (transport instrumentation) plus the always-on `libc` target dep —
 #           none of the ripping dependency tree.
 # `rip`   — the full ripping tree (drive lifecycle, disc/UDF/MPLS/CLPI parsing,
@@ -32,7 +32,7 @@ codegen-units = 1
 # `default = ["rip", "scsi"]` preserves today's full build byte-for-byte;
 # consumers wanting transport only use `default-features = false, features =
 # ["scsi"]`. `rip` implies `scsi` because the ripping tree reads through it.
-# Without `scsi` the crate does not build on Linux, macOS or Windows.
+# Without `scsi` the crate does not build on Linux, macOS, Windows or FreeBSD.
 [features]
 default = ["rip", "scsi"]
 scsi = ["dep:tracing"]
@@ -77,7 +77,7 @@ aes = { version = "0.9", optional = true }
 # Resolved by the git-tag [patch.crates-io] below (re-pinned by
 # release-orchestrate.yml); local dev patches it to ../freemkv-unlock.
 freemkv-unlock = { version = "1.8", optional = true }
-zip = { version = "9", default-features = false, features = ["deflate"], optional = true }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"], optional = true }
 # zlib for Matroska ContentCompression (mkvmerge compresses S_VOBSUB by default); the
 # same backend `zip` already pulls in.
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"], optional = true }
