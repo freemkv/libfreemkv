@@ -70,9 +70,9 @@ pub(crate) fn find_hddvd_aacs_dir(udf: &crate::udf::UdfFs) -> Option<&crate::udf
     dirs.find(|e| !is_bak(e)).or(Some(first))
 }
 
-// Ordered candidate paths for an AACS key role: fixed BD/UHD `/AACS/…` paths
-// first, then discovered HD DVD files (see `find_hddvd_aacs_dir`). UnitKey
-// appends every VTKF*.AACS found: the one of the playlist in use, then the rest by name.
+// Ordered candidate paths for an AACS key role: the fixed BD/UHD `/AACS/…` paths, then the HD DVD
+// files (`find_hddvd_aacs_dir`). UnitKey takes each VTKF*.AACS of at most `MAX_TITLE_KEY_FILE`
+// bytes, once per name: the one of the playlist in use, then the rest by name.
 pub(crate) fn role_paths(udf: &crate::udf::UdfFs, role: AacsRole) -> Vec<String> {
     let mut v: Vec<String> = match role {
         AacsRole::UnitKey => vec![
@@ -101,7 +101,11 @@ pub(crate) fn role_paths(udf: &crate::udf::UdfFs, role: AacsRole) -> Vec<String>
                 // Glob VTKF*.AACS (not fixed at VTKF000; Freedom ships VTKF090 + VTKF100).
                 // Callers use the first that reads, so the order decides the title keys and
                 // the disc hash.
-                let (usable, oversized): (Vec<_>, Vec<_>) = dir
+                // A path opens the first file of its name, whatever the case: only that one
+                // counts.
+                let listed = udf.find_dir(&format!("/{d}")).unwrap_or(dir);
+                let mut seen = std::collections::HashSet::new();
+                let (usable, oversized): (Vec<_>, Vec<_>) = listed
                     .entries
                     .iter()
                     .filter(|e| !e.is_dir)
@@ -109,6 +113,7 @@ pub(crate) fn role_paths(udf: &crate::udf::UdfFs, role: AacsRole) -> Vec<String>
                         let u = e.name.to_ascii_uppercase();
                         u.starts_with("VTKF") && u.ends_with(".AACS")
                     })
+                    .filter(|e| seen.insert(e.name.to_ascii_uppercase()))
                     .partition(|e| e.size <= MAX_TITLE_KEY_FILE);
                 // One line, however many a crafted folder lists.
                 if let Some(e) = oversized.first() {
