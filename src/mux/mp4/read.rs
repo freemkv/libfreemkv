@@ -9,7 +9,7 @@
 //! Scope: progressive MP4 (`moov` + `mdat`); fragmented MP4 (`moof`, samples in
 //! `traf`/`trun`) is out of scope for now.
 
-use crate::bytes::{be16, be32, be64};
+use crate::bytes::{be16, be32, be32_at, be64};
 use crate::disc::{
     AudioChannels, AudioStream, Codec, ColorSpace, DeclaredTrack, DiscTitle, FrameRate, HdrFormat,
     MeasuredCicp, Resolution, SampleRate, Stream as DiscStream, VideoStream,
@@ -19,6 +19,7 @@ use crate::mux::mkvstream::{color_space_from_primaries, hdr_from_transfer};
 use crate::pes::{PesFrame, PesSource};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::fmt::Display;
 use std::io::{self, Read, Seek, SeekFrom};
 
 const NS: i128 = 1_000_000_000;
@@ -265,39 +266,81 @@ pub struct Mp4Reader<R: Read + Seek> {
     unread_fragments: bool,
 }
 
+// What the reader says about one track: each note is logged once, and `hit` counts it too.
+struct Notes<'a> {
+    track: usize,
+    damage: &'a mut Damage,
+}
+
+impl Notes<'_> {
+    fn warn(&self, what: impl Display) {
+        tracing::warn!(target: "mux", track = self.track, "mp4: {what}");
+    }
+
+    fn hit(&mut self, bytes: u64, what: impl Display) {
+        self.warn(what);
+        self.damage.hit(bytes);
+    }
+
+    fn invalid(&mut self, what: &str) {
+        let code = crate::error::E_MP4_INVALID;
+        tracing::warn!(target: "mux", code, track = self.track, "mp4: {what}");
+        self.damage.hit(0);
+    }
+}
+
+// A track left out of the title; `Some` is the damage it counts as, in bytes, and why.
+struct Dropped(Option<(u64, String)>);
+
+fn dropped<T>(bytes: u64, why: impl Into<String>) -> Result<T, Dropped> {
+    Err(Dropped(Some((bytes, why.into()))))
+}
+
+// A listed track: its stream, its codec configuration, and its tables when it has samples.
+type Listed = (DiscStream, Option<Vec<u8>>, Option<TrackTables>);
+
+// What the tracks of one file share.
+struct Shared {
+    file_len: u64,
+    movie_timescale: Option<u32>,
+    // Global caps on samples across ALL tracks, since many small `trak` boxes could each stay
+    // under a per-track cap yet sum past it. A fixed-size `stsz` is also bounded by file bytes.
+    table_left: usize,
+    fixed_left: usize,
+    // Bytes the tracks may emit between them: aliased tables could otherwise repeat the
+    // file without limit. Two tracks may share samples, and a tiny file may reuse one.
+    bytes_left: u64,
+    config_left: usize,
+    damage: Damage,
+    title: DiscTitle,
+}
+
 impl<R: Read + Seek> Mp4Reader<R> {
     /// Index an already-opened seekable MP4 reader.
     pub fn from_reader(mut file: R, name: String) -> io::Result<Self> {
         let file_len = file.seek(SeekFrom::End(0))?;
         file.seek(SeekFrom::Start(0))?;
         let moov = read_moov(&mut file)?;
-        let mut title = DiscTitle::empty();
-        title.playlist = name;
-
-        // Movie timescale (ISO/IEC 14496-12 §8.2.2). An edit list's
-        // `segment_duration` is expressed in it, while its `media_time` is in the
-        // track's own media timescale, so both are needed to place an edit.
-        let movie_timescale = find_box(&moov, b"mvhd")
-            .and_then(mvhd_timescale)
-            .filter(|&t| t != 0);
-
-        let mut damage = Damage::default();
+        let most_fixed = (file_len / MIN_FILE_BYTES_PER_SAMPLE).min(usize::MAX as u64) as usize;
+        let mut shared = Shared {
+            file_len,
+            // Movie timescale (ISO/IEC 14496-12 §8.2.2). An edit list's
+            // `segment_duration` is expressed in it, while its `media_time` is in the
+            // track's own media timescale, so both are needed to place an edit.
+            movie_timescale: find_box(&moov, b"mvhd").and_then(header_timescale),
+            table_left: MAX_SAMPLE_COUNT,
+            fixed_left: MAX_SAMPLE_COUNT.min(most_fixed),
+            bytes_left: file_len.saturating_mul(2).max(256 << 20),
+            config_left: MAX_CONFIG_TOTAL,
+            damage: Damage::default(),
+            title: DiscTitle::empty(),
+        };
+        shared.title.playlist = name;
         let mut tracks: Vec<TrackTables> = Vec::new();
-        let mut codec_privates: Vec<Option<Vec<u8>>> = Vec::new();
-        let mut track_idx = 0usize;
-        // Global caps on samples across ALL tracks, since many small `trak` boxes could each stay
-        // under a per-track cap yet sum past it. A fixed-size `stsz` is also bounded by file bytes.
-        let mut table_left = MAX_SAMPLE_COUNT;
-        let mut fixed_left = MAX_SAMPLE_COUNT
-            .min((file_len / MIN_FILE_BYTES_PER_SAMPLE).min(usize::MAX as u64) as usize);
-        // Bytes the tracks may emit between them: aliased tables could otherwise repeat the
-        // file without limit. Two tracks may share samples, and a tiny file may reuse one.
-        let mut bytes_left = file_len.saturating_mul(2).max(256 << 20);
-        let mut config_left = MAX_CONFIG_TOTAL;
 
         // Bound the scan at MAX_TRACKS *matches* so a crafted moov packed with tiny
         // (8-byte) trak headers can't force the scan to materialize a Vec far
-        // larger than the moov payload before the per-track cap below ever runs.
+        // larger than the moov payload. It also keeps the per-track PID within u16.
         let mut traks = find_boxes_capped(&moov, b"trak", MAX_TRACKS);
         // Mapped tracks first (stable), so an unmapped one never shifts their index or PID.
         traks.sort_by_cached_key(|t| !mapped_entry(t));
@@ -306,572 +349,44 @@ impl<R: Read + Seek> Mp4Reader<R> {
             (traks.iter()).any(|t| find_box(t, b"trak").is_some() || hides(t, &[b"trak"]));
         if swallowed || hides(&moov, &[b"trak", b"mdia"]) {
             tracing::warn!(target: "mux", "mp4: a damaged box in moov hides the tracks after it");
-            damage.hit(0);
+            shared.damage.hit(0);
         }
         for trak in traks {
-            // `find_boxes_capped` yields at most MAX_TRACKS matches, so `track_idx`
-            // never reaches MAX_TRACKS here (old runtime `break` was dead). Assert the
-            // invariant instead so the per-track PID stays within u16 without dead flow.
-            debug_assert!(track_idx < MAX_TRACKS, "trak scan exceeded MAX_TRACKS");
-            let Some(mdia) = find_box(trak, b"mdia") else {
-                tracing::warn!(
-                    target: "mux",
-                    track = track_idx,
-                    "mp4: trak has no mdia, dropping track"
-                );
-                damage.hit(0);
-                continue;
-            };
-            let stated_timescale = find_box(mdia, b"mdhd")
-                .and_then(mdhd_timescale)
-                .filter(|&t| t != 0); // a crafted mdhd timescale of 0 would divide-by-zero below
-            let timescale = stated_timescale.unwrap_or(90_000);
-            let language = find_box(mdia, b"mdhd").and_then(mdhd_language);
-            let handler = find_box(mdia, b"hdlr").and_then(hdlr_type);
-            let Some(minf) = find_box(mdia, b"minf") else {
-                tracing::warn!(
-                    target: "mux",
-                    track = track_idx,
-                    "mp4: mdia has no minf, dropping track"
-                );
-                damage.hit(0);
-                continue;
-            };
-            let Some(stbl) = find_box(minf, b"stbl") else {
-                tracing::warn!(
-                    target: "mux",
-                    track = track_idx,
-                    "mp4: minf has no stbl, dropping track"
-                );
-                damage.hit(0);
-                continue;
-            };
-            let Some(stsd) = find_box(stbl, b"stsd") else {
-                tracing::warn!(
-                    target: "mux",
-                    track = track_idx,
-                    "mp4: stbl has no stsd, dropping track"
-                );
-                damage.hit(declared_bytes(stbl, file_len));
-                continue;
-            };
-
-            let StsdInfo {
-                codec,
-                width,
-                height,
-                pasp,
-                config,
-                cicp,
-                dolby_vision,
-                channels,
-                layout,
-                sample_rate: entry_sample_rate,
-                dts_max_rate,
-                dts_hd,
-                config_over,
-                hidden,
-            } = parse_stsd(stsd).unwrap_or_else(|| {
-                if matches!(handler, Some(h) if &h == b"vide" || &h == b"soun") {
-                    tracing::warn!(
-                        target: "mux",
-                        track = track_idx,
-                        "mp4: sample entry not recognised; track kept as an unknown codec"
-                    );
+            let track = shared.title.streams.len();
+            match shared.track(&mut file, trak, track) {
+                Ok((stream, config, tables)) => {
+                    shared.title.streams.push(stream);
+                    shared.title.codec_privates.push(config);
+                    tracks.extend(tables);
                 }
-                StsdInfo::unknown()
-            });
-            let over = config_over
-                || (config.as_ref()).is_some_and(|c| c.len() > config_left.min(MAX_CONFIG));
-            let config = config.filter(|_| !over);
-            config_left -= config.as_ref().map_or(0, Vec::len);
-            if over {
-                tracing::warn!(
-                    target: "mux",
-                    code = crate::error::E_MP4_INVALID,
-                    track = track_idx,
-                    "mp4: codec configuration is too large; it is left out"
-                );
-                damage.hit(0);
-            }
-            if matches!(handler, Some(h) if &h == b"vide")
-                && matches!(codec, Codec::H264 | Codec::Hevc)
-                && config.is_none()
-                && !over
-            {
-                tracing::warn!(
-                    target: "mux",
-                    code = crate::error::E_MP4_INVALID,
-                    track = track_idx,
-                    "mp4: video track has no codec configuration; it may not decode"
-                );
-                damage.hit(0);
-            }
-            if hidden {
-                tracing::warn!(
-                    target: "mux",
-                    code = crate::error::E_MP4_INVALID,
-                    track = track_idx,
-                    "mp4: a damaged box hides the video track's colour or Dolby Vision data"
-                );
-                damage.hit(0);
-            }
-
-            let resolution = match codec {
-                Codec::Unknown(_) => Resolution::Unknown,
-                _ => Resolution::from_height(height as u32),
-            };
-
-            // Build the stream model for this track.
-            let mut stream = match handler {
-                Some(h) if &h == b"vide" => DiscStream::Video(VideoStream {
-                    pid: 0x1011 + track_idx as u16,
-                    codec,
-                    resolution,
-                    frame_rate: FrameRate::Unknown,
-                    hdr: hdr_from_cicp(cicp, dolby_vision),
-                    color_space: cicp.map_or(ColorSpace::Unknown, |c| {
-                        color_space_from_primaries(c.primaries)
-                    }),
-                    display_aspect: display_aspect(
-                        (width, height),
-                        pasp,
-                        find_box(trak, b"tkhd").and_then(tkhd_size),
-                        resolution,
-                    ),
-                    // An unreadable video track is never the primary one.
-                    secondary: matches!(codec, Codec::Unknown(_)),
-                    label: Default::default(),
-                    measured_cicp: cicp,
-                }),
-                Some(h) if &h == b"soun" => DiscStream::Audio(AudioStream {
-                    pid: 0x1100 + track_idx as u16,
-                    codec,
-                    channels: audio_layout(channels, layout),
-                    language: language.as_deref().unwrap_or("und").into(),
-                    sample_rate: SampleRate::from_hz(
-                        dts_max_rate
-                            .unwrap_or_else(|| audio_rate(entry_sample_rate, timescale, dts_hd)),
-                    ),
-                    secondary: false,
-                    purpose: LabelPurpose::Normal,
-                    label: Default::default(),
-                }),
-                Some(h) if matches!(&h, b"sbtl" | b"subt" | b"text" | b"clcp" | b"subp") => {
-                    tracing::warn!(
-                        target: "mux",
-                        track = track_idx,
-                        "mp4: text or subtitle track is not read"
-                    );
-                    continue;
+                Err(Dropped(Some((bytes, why)))) => {
+                    let damage = &mut shared.damage;
+                    Notes { track, damage }.hit(bytes, format_args!("{why}, dropping track"));
                 }
-                Some(_) => {
-                    tracing::debug!(
-                        target: "mux",
-                        track = track_idx,
-                        "mp4: non-audio/video handler, skipping track"
-                    );
-                    continue;
-                }
-                None => {
-                    tracing::warn!(
-                        target: "mux",
-                        track = track_idx,
-                        "mp4: mdia has no readable hdlr, dropping track"
-                    );
-                    damage.hit(declared_bytes(stbl, file_len));
-                    continue;
-                }
-            };
-
-            if stated_timescale.is_none() {
-                tracing::warn!(
-                    target: "mux",
-                    track = track_idx,
-                    "mp4: track states no media timescale, assuming 90 kHz"
-                );
-                damage.hit(0);
+                Err(Dropped(None)) => {}
             }
-
-            // Per-sample tables. Nothing is expanded until every table is known to cover the
-            // track; `stts`/`ctts` need at most one entry per sample.
-            let table = SizeTable::of(stbl);
-            // One size for every sample is uncompressed audio: listed, not read one PCM frame
-            // at a time.
-            if table.fixed && matches!(codec, Codec::Unknown(_)) {
-                if table.declared > 0 {
-                    tracing::warn!(
-                        target: "mux",
-                        track = track_idx,
-                        "mp4: a track of an unknown codec with samples of one size is not read; \
-                         it is listed without them"
-                    );
-                    title.selection_evidence.declared.push(DeclaredTrack {
-                        pid: crate::mux::m2ts::stream_pid(&stream),
-                        default: false,
-                        pixels: None,
-                        field_order: None,
-                        sample_rate_hz: None,
-                        channels: None,
-                        unread: true,
-                    });
-                }
-                track_idx += 1;
-                title.streams.push(stream);
-                codec_privates.push(config);
-                continue;
-            }
-            if !table.present {
-                // Without samples in `stts` either, the track is merely empty.
-                let timed = find_box(stbl, b"stts").map_or(0, stts_samples);
-                if timed > 0 || !unread_tail(stbl).is_empty() {
-                    tracing::warn!(
-                        target: "mux",
-                        track = track_idx,
-                        "mp4: no readable sample size table; track has no samples"
-                    );
-                    damage.hit(0);
-                }
-            }
-            let budget = if table.fixed {
-                fixed_left.min(table_left)
-            } else if table.compact {
-                table_left.min(
-                    (file_len / MIN_FILE_BYTES_PER_COMPACT_SAMPLE).min(usize::MAX as u64) as usize,
-                )
-            } else {
-                table_left
-            };
-            let n = table.declared.min(table.held).min(budget);
-            if n < table.declared {
-                tracing::warn!(
-                    target: "mux",
-                    track = track_idx,
-                    declared = table.declared,
-                    kept = n,
-                    "mp4: sample table cut short"
-                );
-                damage.hit(0);
-            }
-            if n == 0 {
-                track_idx += 1;
-                title.streams.push(stream);
-                codec_privates.push(config);
-                continue;
-            }
-            let chunks = find_box(stbl, b"stco")
-                .map(|b| ChunkOffsets::new(b, false))
-                .or_else(|| find_box(stbl, b"co64").map(|b| ChunkOffsets::new(b, true)))
-                .filter(|c| c.len() > 0);
-            let Some(chunks) = chunks else {
-                tracing::warn!(
-                    target: "mux",
-                    track = track_idx,
-                    samples = n,
-                    "mp4: stbl has samples but no stco/co64 chunk-offset table, dropping track"
-                );
-                damage.hit(declared_bytes(stbl, file_len));
-                // No chunk-offset table means every sample offset would resolve to file
-                // byte 0 (muxing header bytes as frame data); drop the track instead.
-                continue;
-            };
-            let stsc_box = find_box(stbl, b"stsc");
-            let held = stsc_box.map_or(0, |b| table_entries(b, 12).len() / 12);
-            if held == 0 {
-                tracing::warn!(
-                    target: "mux",
-                    track = track_idx,
-                    samples = n,
-                    "mp4: stbl has samples but no stsc sample-to-chunk map, dropping track"
-                );
-                damage.hit(declared_bytes(stbl, file_len));
-                // No sample-to-chunk map: samples can't be placed against the chunk
-                // offsets (they would pack from byte 0). Drop the track rather than
-                // emit header bytes as frame data — a valid stbl always has stsc.
-                continue;
-            }
-            let runs =
-                stsc_box.map_or_else(Vec::new, |b| stsc_runs(stsc_entries(b), chunks.len(), n));
-            let placed = runs_capacity(&runs);
-            if placed < n as u64 {
-                // The unplaced tail has no real offset, so carrying the track would read
-                // frames from arbitrary file bytes.
-                tracing::warn!(
-                    target: "mux",
-                    track = track_idx,
-                    placed,
-                    samples = n,
-                    "mp4: stsc places fewer samples than stsz declares, dropping track"
-                );
-                damage.hit(declared_bytes(stbl, file_len));
-                continue;
-            }
-            let stts = find_box(stbl, b"stts");
-            let timed = stts.map_or(0, stts_samples);
-            if timed < n as u64 {
-                // `stts` is mandatory and must cover every sample (ISO/IEC 14496-12
-                // §8.6.1); absent or short gives unmapped tail samples dur=0,
-                // collapsing them onto one instant, so refuse both cases.
-                tracing::warn!(
-                    target: "mux",
-                    track = track_idx,
-                    durations = timed,
-                    samples = n,
-                    "mp4: stts does not cover every sample, dropping track"
-                );
-                damage.hit(declared_bytes(stbl, file_len));
-                continue;
-            }
-            // Entries the box lost start after the last held one. Its run holds to the end only if
-            // the samples run out in the last chunk; else only its first chunk is certain.
-            let stsc_cut = stsc_box.is_some_and(|b| be32(b, 4) as usize > held);
-            let kept = match runs.last() {
-                Some(&(entry, start, end, per))
-                    if stsc_cut && entry + 1 == held && placed - n as u64 >= u64::from(per) =>
-                {
-                    let unsure = ((end - start - 1) as u64).saturating_mul(u64::from(per));
-                    placed.saturating_sub(unsure).min(n as u64) as usize
-                }
-                _ => n,
-            };
-            let mut sizes = table.sizes(n);
-            // Charged once walked, kept or not: a dropped track must not leave every later
-            // one the same work.
-            table_left = table_left.saturating_sub(n);
-            if table.fixed {
-                fixed_left = fixed_left.saturating_sub(n);
-            }
-            let left_out = sizes.sum_from(kept, n);
-            if let Sizes::Each(sizes) = &mut sizes {
-                sizes.truncate(kept);
-            }
-            let n = kept;
-            let (used, chunks) = used_chunks(&runs, n, |i| chunks.at(i));
-            let mut samples = TrackTables {
-                track: track_idx,
-                n,
-                sizes,
-                runs: used,
-                chunks,
-                stts: Vec::new(),
-                ctts: Vec::new(),
-                sync: None,
-                edit_ticks: 0,
-                timescale,
-            };
-            // Samples that cannot be read are counted here and left out by `read`.
-            let mut at = At::default();
-            let (mut in_file, mut cut, mut cut_bytes) = (0u64, 0u64, 0u64);
-            while let Some(s) = samples.next(&mut at) {
-                let size = u64::from(s.size);
-                if s.readable(file_len) {
-                    in_file = in_file.saturating_add(size);
-                } else {
-                    cut += 1;
-                    cut_bytes = cut_bytes.saturating_add(size.min(file_len));
-                }
-            }
-            if in_file > bytes_left {
-                tracing::warn!(
-                    target: "mux",
-                    track = track_idx,
-                    bytes = in_file,
-                    "mp4: samples overlap beyond the file size limit, dropping track"
-                );
-                damage.hit(declared_bytes(stbl, file_len));
-                continue;
-            }
-            if cut > 0 {
-                tracing::warn!(
-                    target: "mux",
-                    track = track_idx,
-                    samples = cut,
-                    bytes = cut_bytes,
-                    "mp4: samples end past the file or are too large; they are left out"
-                );
-                damage.hit(cut_bytes);
-            }
-            let first = samples.next(&mut At::default());
-            if let (DiscStream::Audio(a), Some(first)) = (&mut stream, &first) {
-                let found = match a.codec {
-                    // ISO 11172-3 layer field: `Mp3` from the esds OTI covers Layers I-III.
-                    Codec::Mp3 => mpeg_audio_layer(&mut file, file_len, first.offset),
-                    // A `dtsh`, `dtsl` or `mp4a` entry does not say which DTS: the first sample
-                    // does.
-                    Codec::Dts if dts_hd != Some(false) => {
-                        dts_hd_variant(&mut file, file_len, first.offset, first.size)
-                    }
-                    _ => Ok(None),
-                };
-                match found {
-                    Ok(codec) => a.codec = codec.unwrap_or(a.codec),
-                    Err(e) => {
-                        tracing::warn!(
-                            target: "mux",
-                            track = track_idx,
-                            codec = ?a.codec,
-                            error = %e,
-                            "mp4: the first audio sample could not be read; the codec is the \
-                             one its sample entry states"
-                        );
-                        damage.hit(0);
-                    }
-                }
-            }
-            // `stsc` is not empty here, so its header is whole.
-            if stsc_cut {
-                tracing::warn!(
-                    target: "mux",
-                    track = track_idx,
-                    held,
-                    kept = n,
-                    "mp4: stsc is cut short; samples it does not place are left out"
-                );
-                damage.hit(left_out.min(file_len));
-            }
-            let other = other_description_samples(stsd, stsc_box, &runs).min(n as u64);
-            if other != 0 {
-                // Entries differing only in `btrt` or `colr` count too.
-                tracing::warn!(
-                    target: "mux",
-                    track = track_idx,
-                    samples = other,
-                    "mp4: samples use another sample description; the first one's \
-                     configuration is applied"
-                );
-                damage.hit(0);
-            }
-            samples.stts = timing_runs(stts, n, |delta| delta);
-            // The bytes of a kept track only.
-            bytes_left -= in_file;
-            if let DiscStream::Video(v) = &mut stream {
-                v.frame_rate = frame_rate_from_stts(timescale, &samples.stts);
-            }
-            let ticks = (samples.stts.iter()).map(|&(c, d)| u64::from(c) * u64::from(d));
-            let track_secs = ticks.sum::<u64>() as f64 / timescale as f64;
-            title.duration_secs = title.duration_secs.max(track_secs);
-            let ctts_box = find_box(stbl, b"ctts");
-            // Version 0 offsets are unsigned and version 1 signed; the bit-cast reads both.
-            samples.ctts = timing_runs(ctts_box, n, |offset| offset as i32);
-            let offsets = covered(&samples.ctts);
-            if ctts_box.is_some() && offsets < n as u64 {
-                tracing::warn!(
-                    target: "mux",
-                    track = track_idx,
-                    offsets,
-                    samples = n,
-                    "mp4: ctts does not cover every sample, assuming no offset for the rest"
-                );
-                damage.hit(0);
-            }
-            let stss = find_box(stbl, b"stss");
-            let mut sync = stss.map(|b| parse_stss(b, n));
-            if let (Some(b), Some(set)) = (stss, &mut sync) {
-                let held = b.len().saturating_sub(8) / 4;
-                if b.len() < 8 || held < (be32(b, 4) as usize).min(n) {
-                    tracing::warn!(
-                        target: "mux",
-                        track = track_idx,
-                        "mp4: stss is cut short; sync samples are missing"
-                    );
-                    damage.hit(0);
-                    set.insert(1);
-                }
-                // Decoding starts at the first sample; without one sync sample a sink that
-                // waits for a keyframe stores nothing. An empty table is legal, not damage.
-                if set.is_empty() && n > 0 {
-                    tracing::warn!(
-                        target: "mux",
-                        track = track_idx,
-                        "mp4: stss names no sync sample; the first sample is taken as one"
-                    );
-                    if be32(b, 4) != 0 {
-                        damage.hit(0);
-                    }
-                    set.insert(1);
-                }
-            }
-            if hides(stbl, &[b"stss", b"ctts"]) {
-                tracing::warn!(
-                    target: "mux",
-                    track = track_idx,
-                    "mp4: a damaged box hides sync or composition times"
-                );
-                damage.hit(0);
-            }
-
-            // Edit list (ISO/IEC 14496-12 §8.6.5 `edts` / §8.6.6 `elst`): presentation
-            // timeline != media timeline. Ignoring it starts every track at media time
-            // 0, silently shifting tracks with an encoder-delay/A-V-offset edit.
-            let edts = find_box(trak, b"edts");
-            let elst = edts.and_then(|e| find_box(e, b"elst"));
-            let entries = elst.map_or_else(Vec::new, parse_elst);
-            let cut = hides(trak, &[b"edts"])
-                || edts.is_some_and(|e| hides(e, &[b"elst"]))
-                || elst.is_some_and(|b| {
-                    b.len() < 8 || entries.len() < (be32(b, 4) as usize).min(MAX_ELST_ENTRIES)
-                });
-            let unscaled = movie_timescale.is_none()
-                && entries.first().is_some_and(|&(d, t, _)| t < 0 && d > 0);
-            if cut {
-                tracing::warn!(
-                    target: "mux",
-                    track = track_idx,
-                    "mp4: the edit list is cut short; the track may be out of sync"
-                );
-            }
-            // `elst_offset_ticks` says why for an unscaled one.
-            if cut || unscaled {
-                damage.hit(0);
-            }
-            samples.sync = sync;
-            samples.edit_ticks = elst_offset_ticks(&entries, movie_timescale, timescale, track_idx);
-            tracks.push(samples);
-
-            // A coded size the resolution does not stand for is carried to a remux.
-            if let DiscStream::Video(v) = &stream {
-                let (w, h) = (u32::from(width), u32::from(height));
-                let coded = (w, crate::mux::picture::picture_lines(w, h));
-                if width != 0 && height != 0 && v.resolution.pixels() != Some(coded) {
-                    let coded = (w, crate::mux::picture::shown_lines(w, h, v.display_aspect));
-                    title.selection_evidence.declared.push(DeclaredTrack {
-                        pid: v.pid,
-                        default: false,
-                        pixels: Some(coded),
-                        field_order: None,
-                        sample_rate_hz: None,
-                        channels: None,
-                        unread: false,
-                    });
-                }
-            }
-            title.streams.push(stream);
-            codec_privates.push(config);
-            track_idx += 1;
         }
+        let Shared {
+            mut damage, title, ..
+        } = shared;
 
-        let mut unread_fragments = false;
-        if find_box(&moov, b"mvex").is_some() {
-            if tracks.is_empty() {
-                tracing::warn!(
-                    target: "mux",
-                    "mp4: fragmented file; samples in moof boxes are not read"
-                );
-                unread_fragments = true;
-            } else {
-                tracing::warn!(
-                    target: "mux",
-                    "mp4: mvex present; any samples in moof boxes are not read"
-                );
-                damage.hit(0);
-            }
+        let fragments = find_box(&moov, b"mvex").is_some();
+        let unread_fragments = fragments && tracks.is_empty();
+        if fragments {
+            tracing::warn!(
+                target: "mux",
+                tracks = tracks.len(),
+                "mp4: mvex present; any samples in moof boxes are not read"
+            );
+        }
+        if fragments && !unread_fragments {
+            damage.hit(0);
         }
 
         // A file with nothing but unknown codecs is not one this reader can read.
         if !title.streams.iter().any(is_known) {
             return Err(crate::error::Error::Mp4Invalid.into());
         }
-        title.codec_privates = codec_privates;
 
         // Emitted in global decode order so the consumer sees interleaved frames.
         let plan = Plan::new(&tracks);
@@ -885,6 +400,349 @@ impl<R: Read + Seek> Mp4Reader<R> {
             damage,
             unread_fragments,
         })
+    }
+}
+
+impl Shared {
+    // Reads one `trak`, which is stream `track` if it is listed.
+    fn track<R: Read + Seek>(
+        &mut self,
+        file: &mut R,
+        trak: &[u8],
+        track: usize,
+    ) -> Result<Listed, Dropped> {
+        let file_len = self.file_len;
+        let damage = &mut self.damage;
+        let mut notes = Notes { track, damage };
+        let Some(mdia) = find_box(trak, b"mdia") else {
+            return dropped(0, "trak has no mdia");
+        };
+        let mdhd = find_box(mdia, b"mdhd");
+        let stated_timescale = mdhd.and_then(header_timescale);
+        let timescale = stated_timescale.unwrap_or(90_000);
+        let language = mdhd.and_then(mdhd_language);
+        let handler = find_box(mdia, b"hdlr").and_then(hdlr_type);
+        let video = handler == Some(*b"vide");
+        let Some(minf) = find_box(mdia, b"minf") else {
+            return dropped(0, "mdia has no minf");
+        };
+        let Some(stbl) = find_box(minf, b"stbl") else {
+            return dropped(0, "minf has no stbl");
+        };
+        let lost = || declared_bytes(stbl, file_len);
+        let Some(stsd) = find_box(stbl, b"stsd") else {
+            return dropped(lost(), "stbl has no stsd");
+        };
+
+        let info = parse_stsd(stsd).unwrap_or_else(|| {
+            if video || handler == Some(*b"soun") {
+                notes.warn("sample entry not recognised; track kept as an unknown codec");
+            }
+            StsdInfo::unknown()
+        });
+        let (codec, width, height) = (info.codec, info.width, info.height);
+        let over = info.config_over
+            || (info.config.as_ref()).is_some_and(|c| c.len() > self.config_left.min(MAX_CONFIG));
+        let config = info.config.filter(|_| !over);
+        self.config_left -= config.as_ref().map_or(0, Vec::len);
+        if over {
+            notes.invalid("codec configuration is too large; it is left out");
+        } else if video && matches!(codec, Codec::H264 | Codec::Hevc) && config.is_none() {
+            notes.invalid("video track has no codec configuration; it may not decode");
+        }
+        if info.hidden {
+            notes.invalid("a damaged box hides the video track's colour or Dolby Vision data");
+        }
+
+        let resolution = match codec {
+            Codec::Unknown(_) => Resolution::Unknown,
+            _ => Resolution::from_height(height as u32),
+        };
+
+        // Build the stream model for this track.
+        let mut stream = match handler.as_ref() {
+            Some(b"vide") => DiscStream::Video(VideoStream {
+                pid: 0x1011 + track as u16,
+                codec,
+                resolution,
+                frame_rate: FrameRate::Unknown,
+                hdr: hdr_from_cicp(info.cicp, info.dolby_vision),
+                color_space: (info.cicp).map_or(ColorSpace::Unknown, |c| {
+                    color_space_from_primaries(c.primaries)
+                }),
+                display_aspect: display_aspect(
+                    (width, height),
+                    info.pasp,
+                    find_box(trak, b"tkhd").and_then(tkhd_size),
+                    resolution,
+                ),
+                // An unreadable video track is never the primary one.
+                secondary: matches!(codec, Codec::Unknown(_)),
+                label: Default::default(),
+                measured_cicp: info.cicp,
+            }),
+            Some(b"soun") => DiscStream::Audio(AudioStream {
+                pid: 0x1100 + track as u16,
+                codec,
+                channels: audio_layout(info.channels, info.layout),
+                language: language.as_deref().unwrap_or("und").into(),
+                sample_rate: SampleRate::from_hz(
+                    (info.dts_max_rate)
+                        .unwrap_or_else(|| audio_rate(info.sample_rate, timescale, info.dts_hd)),
+                ),
+                secondary: false,
+                purpose: LabelPurpose::Normal,
+                label: Default::default(),
+            }),
+            Some(b"sbtl" | b"subt" | b"text" | b"clcp" | b"subp") => {
+                notes.warn("text or subtitle track is not read");
+                return Err(Dropped(None));
+            }
+            Some(_) => {
+                tracing::debug!(target: "mux", track, "mp4: non-audio/video handler, skipping");
+                return Err(Dropped(None));
+            }
+            None => return dropped(lost(), "mdia has no readable hdlr"),
+        };
+
+        if stated_timescale.is_none() {
+            notes.hit(0, "track states no media timescale, assuming 90 kHz");
+        }
+
+        // Per-sample tables. Nothing is expanded until every table is known to cover the
+        // track; `stts`/`ctts` need at most one entry per sample.
+        let table = SizeTable::of(stbl);
+        // One size for every sample is uncompressed audio: listed, not read one PCM frame
+        // at a time.
+        if table.fixed && matches!(codec, Codec::Unknown(_)) {
+            if table.declared > 0 {
+                notes.warn(
+                    "a track of an unknown codec with samples of one size is not read; it is \
+                     listed without them",
+                );
+                (self.title.selection_evidence.declared).push(DeclaredTrack {
+                    pid: crate::mux::m2ts::stream_pid(&stream),
+                    unread: true,
+                    ..Default::default()
+                });
+            }
+            return Ok((stream, config, None));
+        }
+        let stts = find_box(stbl, b"stts");
+        let timed = stts.map_or(0, stts_samples);
+        // Without samples in `stts` either, the track is merely empty.
+        if !table.present && (timed > 0 || !unread_tail(stbl).is_empty()) {
+            notes.hit(0, "no readable sample size table; track has no samples");
+        }
+        let budget = if table.fixed {
+            self.fixed_left.min(self.table_left)
+        } else if table.compact {
+            let most = file_len / MIN_FILE_BYTES_PER_COMPACT_SAMPLE;
+            self.table_left.min(most.min(usize::MAX as u64) as usize)
+        } else {
+            self.table_left
+        };
+        let n = table.declared.min(table.held).min(budget);
+        if n < table.declared {
+            let declared = table.declared;
+            notes.hit(0, format_args!("sample table cut to {n} of {declared}"));
+        }
+        if n == 0 {
+            return Ok((stream, config, None));
+        }
+        let chunks = find_box(stbl, b"stco")
+            .map(|b| ChunkOffsets::new(b, false))
+            .or_else(|| find_box(stbl, b"co64").map(|b| ChunkOffsets::new(b, true)))
+            .filter(|c| c.len() > 0);
+        let Some(chunks) = chunks else {
+            // No chunk-offset table means every sample offset would resolve to file
+            // byte 0 (muxing header bytes as frame data); drop the track instead.
+            return dropped(lost(), format!("{n} samples but no stco/co64 table"));
+        };
+        // No sample-to-chunk map: samples can't be placed against the chunk
+        // offsets (they would pack from byte 0). Drop the track rather than
+        // emit header bytes as frame data — a valid stbl always has stsc.
+        let stsc = find_box(stbl, b"stsc").unwrap_or_default();
+        let held = table_entries(stsc, 12).len() / 12;
+        if held == 0 {
+            return dropped(lost(), format!("{n} samples but no stsc map"));
+        }
+        let runs = stsc_runs(stsc_entries(stsc), chunks.len(), n);
+        let placed = runs_capacity(&runs);
+        if placed < n as u64 {
+            // The unplaced tail has no real offset, so carrying the track would read
+            // frames from arbitrary file bytes.
+            return dropped(lost(), format!("stsc places {placed} of {n} samples"));
+        }
+        if timed < n as u64 {
+            // `stts` is mandatory and must cover every sample (ISO/IEC 14496-12
+            // §8.6.1); absent or short gives unmapped tail samples dur=0,
+            // collapsing them onto one instant, so refuse both cases.
+            return dropped(lost(), format!("stts times {timed} of {n} samples"));
+        }
+        // Entries the box lost start after the last held one. Its run holds to the end only if
+        // the samples run out in the last chunk; else only its first chunk is certain.
+        let stsc_cut = be32(stsc, 4) as usize > held;
+        let kept = match runs.last() {
+            Some(&(entry, start, end, per))
+                if stsc_cut && entry + 1 == held && placed - n as u64 >= u64::from(per) =>
+            {
+                let unsure = ((end - start - 1) as u64).saturating_mul(u64::from(per));
+                placed.saturating_sub(unsure).min(n as u64) as usize
+            }
+            _ => n,
+        };
+        let mut sizes = table.sizes(n);
+        // Charged once walked, kept or not: a dropped track must not leave every later
+        // one the same work.
+        self.table_left = self.table_left.saturating_sub(n);
+        if table.fixed {
+            self.fixed_left = self.fixed_left.saturating_sub(n);
+        }
+        let left_out = sizes.sum_from(kept, n);
+        if let Sizes::Each(sizes) = &mut sizes {
+            sizes.truncate(kept);
+        }
+        let n = kept;
+        let (used, chunks) = used_chunks(&runs, n, |i| chunks.at(i));
+        let mut samples = TrackTables {
+            track,
+            n,
+            sizes,
+            runs: used,
+            chunks,
+            stts: Vec::new(),
+            ctts: Vec::new(),
+            sync: None,
+            edit_ticks: 0,
+            timescale,
+        };
+        // Samples that cannot be read are counted here and left out by `read`.
+        let mut at = At::default();
+        let (mut in_file, mut cut, mut cut_bytes) = (0u64, 0u64, 0u64);
+        while let Some(s) = samples.next(&mut at) {
+            let size = u64::from(s.size);
+            if s.readable(file_len) {
+                in_file = in_file.saturating_add(size);
+            } else {
+                cut += 1;
+                cut_bytes = cut_bytes.saturating_add(size.min(file_len));
+            }
+        }
+        if in_file > self.bytes_left {
+            let why = format!("samples of {in_file} bytes overlap beyond the file size limit");
+            return dropped(lost(), why);
+        }
+        if cut > 0 {
+            let what = "samples end past the file or are too large; they are left out";
+            notes.hit(cut_bytes, format_args!("{cut} {what} ({cut_bytes} bytes)"));
+        }
+        let first = samples.next(&mut At::default());
+        if let (DiscStream::Audio(a), Some(first)) = (&mut stream, &first) {
+            let found = match a.codec {
+                // ISO 11172-3 layer field: `Mp3` from the esds OTI covers Layers I-III.
+                Codec::Mp3 => mpeg_audio_layer(file, file_len, first.offset),
+                // A `dtsh`, `dtsl` or `mp4a` entry does not say which DTS: the first sample
+                // does.
+                Codec::Dts if info.dts_hd != Some(false) => {
+                    dts_hd_variant(file, file_len, first.offset, first.size)
+                }
+                _ => Ok(None),
+            };
+            match found {
+                Ok(codec) => a.codec = codec.unwrap_or(a.codec),
+                Err(e) => {
+                    let what = "the first audio sample could not be read; the codec is the one its \
+                                sample entry states";
+                    notes.hit(0, format_args!("{what} ({:?}): {e}", a.codec));
+                }
+            }
+        }
+        if stsc_cut {
+            let what = "stsc is cut short; samples it does not place are left out";
+            let bytes = left_out.min(file_len);
+            notes.hit(bytes, format_args!("{what} ({held} entries, {n} kept)"));
+        }
+        let other = other_description_samples(stsd, stsc, &runs).min(n as u64);
+        if other != 0 {
+            // Entries differing only in `btrt` or `colr` count too.
+            let what = "samples use another sample description; the first one's configuration is \
+                        applied";
+            notes.hit(0, format_args!("{other} {what}"));
+        }
+        samples.stts = timing_runs(stts, n, |delta| delta);
+        // The bytes of a kept track only.
+        self.bytes_left -= in_file;
+        if let DiscStream::Video(v) = &mut stream {
+            v.frame_rate = frame_rate_from_stts(timescale, &samples.stts);
+        }
+        let ticks = (samples.stts.iter()).map(|&(c, d)| u64::from(c) * u64::from(d));
+        let track_secs = ticks.sum::<u64>() as f64 / timescale as f64;
+        self.title.duration_secs = self.title.duration_secs.max(track_secs);
+        let ctts_box = find_box(stbl, b"ctts");
+        // Version 0 offsets are unsigned and version 1 signed; the bit-cast reads both.
+        samples.ctts = timing_runs(ctts_box, n, |offset| offset as i32);
+        let offsets = covered(&samples.ctts);
+        if ctts_box.is_some() && offsets < n as u64 {
+            notes.hit(0, format_args!("ctts covers {offsets} of {n} samples"));
+        }
+        if let Some(b) = find_box(stbl, b"stss") {
+            let mut set = parse_stss(b, n);
+            let held = b.len().saturating_sub(8) / 4;
+            if b.len() < 8 || held < (be32(b, 4) as usize).min(n) {
+                notes.hit(0, "stss is cut short; sync samples are missing");
+                set.insert(1);
+            }
+            // Decoding starts at the first sample; without one sync sample a sink that
+            // waits for a keyframe stores nothing. An empty table is legal, not damage.
+            if set.is_empty() && n > 0 {
+                notes.warn("stss names no sync sample; the first sample is taken as one");
+                if be32(b, 4) != 0 {
+                    notes.damage.hit(0);
+                }
+                set.insert(1);
+            }
+            samples.sync = Some(set);
+        }
+        if hides(stbl, &[b"stss", b"ctts"]) {
+            notes.hit(0, "a damaged box hides sync or composition times");
+        }
+
+        // Edit list (ISO/IEC 14496-12 §8.6.5 `edts` / §8.6.6 `elst`): presentation
+        // timeline != media timeline. Ignoring it starts every track at media time
+        // 0, silently shifting tracks with an encoder-delay/A-V-offset edit.
+        let edts = find_box(trak, b"edts");
+        let elst = edts.and_then(|e| find_box(e, b"elst"));
+        let entries = elst.map_or_else(Vec::new, parse_elst);
+        let cut = hides(trak, &[b"edts"])
+            || edts.is_some_and(|e| hides(e, &[b"elst"]))
+            || elst.is_some_and(|b| {
+                b.len() < 8 || entries.len() < (be32(b, 4) as usize).min(MAX_ELST_ENTRIES)
+            });
+        if cut {
+            notes.hit(0, "the edit list is cut short; sync may be off");
+        } else if self.movie_timescale.is_none()
+            && entries.first().is_some_and(|&(d, t, _)| t < 0 && d > 0)
+        {
+            // `elst_offset_ticks` says why.
+            notes.damage.hit(0);
+        }
+        samples.edit_ticks = elst_offset_ticks(&entries, self.movie_timescale, timescale, track);
+
+        // A coded size the resolution does not stand for is carried to a remux.
+        if let DiscStream::Video(v) = &stream {
+            let (w, h) = (u32::from(width), u32::from(height));
+            let coded = (w, crate::mux::picture::picture_lines(w, h));
+            if width != 0 && height != 0 && v.resolution.pixels() != Some(coded) {
+                let shown = (w, crate::mux::picture::shown_lines(w, h, v.display_aspect));
+                (self.title.selection_evidence.declared).push(DeclaredTrack {
+                    pid: v.pid,
+                    pixels: Some(shown),
+                    ..Default::default()
+                });
+            }
+        }
+        Ok((stream, config, Some(samples)))
     }
 }
 
@@ -1097,16 +955,12 @@ fn hides(payload: &[u8], kinds: &[&[u8; 4]]) -> bool {
     (kinds.iter()).any(|k| memchr::memmem::find(tail, k.as_slice()).is_some())
 }
 
-/// mvhd (version 0/1) → movie timescale (ISO/IEC 14496-12 §8.2.2).
-fn mvhd_timescale(b: &[u8]) -> Option<u32> {
-    let version = b.first().copied()?;
-    if version == 1 {
-        // version(1)+flags(3) creation(8) modification(8) timescale(4) ...
-        (b.len() >= 24).then(|| be32(b, 20))
-    } else {
-        // version(1)+flags(3) creation(4) modification(4) timescale(4) ...
-        (b.len() >= 16).then(|| be32(b, 12))
-    }
+/// mvhd or mdhd (version 0/1) → its timescale (ISO/IEC 14496-12 §8.2.2, §8.4.2), `None` for a
+/// crafted 0, which would divide by zero.
+fn header_timescale(b: &[u8]) -> Option<u32> {
+    // version(1)+flags(3) creation modification timescale(4) ..., times of 8 bytes in version 1.
+    let at = if *b.first()? == 1 { 20 } else { 12 };
+    be32_at(b, at).filter(|&t| t != 0)
 }
 
 // Upper bound on parsed `elst` entries: only the leading empty edits and the
@@ -1218,18 +1072,6 @@ fn elst_offset_ticks(
     };
 
     delay_media_ticks.saturating_sub(trim_media_ticks)
-}
-
-/// mdhd (version 0/1) → media timescale.
-fn mdhd_timescale(b: &[u8]) -> Option<u32> {
-    let version = b.first().copied()?;
-    if version == 1 {
-        // version(1)+flags(3) creation(8) modification(8) timescale(4) ...
-        (b.len() >= 24).then(|| be32(b, 20))
-    } else {
-        // creation(4) modification(4) timescale(4) ...
-        (b.len() >= 16).then(|| be32(b, 12))
-    }
 }
 
 /// mdhd language (5-bit packed ISO 639-2) → lowercase 3-letter code.
@@ -1405,11 +1247,7 @@ fn parse_stsd(b: &[u8]) -> Option<StsdInfo> {
                 .find_map(parse_colr),
             dolby_vision: find_box(children, b"dvcC").is_some()
                 || find_box(children, b"dvvC").is_some(),
-            channels: 0,
-            layout: None,
-            sample_rate: 0,
-            dts_max_rate: None,
-            dts_hd: None,
+            ..StsdInfo::unknown()
         })
     } else {
         // AudioSampleEntry (ISO/IEC 14496-12 §12.2.3): 28 bytes then children. Under
@@ -1490,21 +1328,15 @@ fn parse_stsd(b: &[u8]) -> Option<StsdInfo> {
             _ => None,
         };
         Some(StsdInfo {
-            config_over: false,
-            hidden: false,
             codec,
-            width: 0,
-            height: 0,
-            pasp: None,
             config,
-            cicp: None,
-            dolby_vision: false,
             channels,
             layout,
             sample_rate,
             dts_max_rate,
             dts_hd: (codec == Codec::Dts && &fourcc != b"mp4a")
                 .then_some(matches!(&fourcc, b"dtsh" | b"dtsl")),
+            ..StsdInfo::unknown()
         })
     }
 }
@@ -1987,21 +1819,14 @@ fn stsd_entries(stsd: &[u8]) -> Vec<&[u8]> {
 }
 
 // Samples whose `stsc` run names a sample description unlike the first one.
-fn other_description_samples(
-    stsd: &[u8],
-    stsc_box: Option<&[u8]>,
-    runs: &[(usize, usize, usize, u32)],
-) -> u64 {
-    let Some(stsc_box) = stsc_box else {
-        return 0;
-    };
+fn other_description_samples(stsd: &[u8], stsc: &[u8], runs: &[(usize, usize, usize, u32)]) -> u64 {
     let entries = stsd_entries(stsd);
     // Compared once: a run per chunk must not mean a comparison per chunk.
     let other: Vec<bool> = entries.iter().map(|e| Some(e) != entries.first()).collect();
     runs.iter()
         .filter(|&&(entry, ..)| {
             // `stsc_entries` yields only whole 12-byte entries, so the index is in the box.
-            let index = be32(stsc_box, 8 + 12 * entry + 8).max(1) as usize - 1;
+            let index = be32(stsc, 8 + 12 * entry + 8).max(1) as usize - 1;
             index != 0 && other.get(index).copied().unwrap_or(true)
         })
         .map(|&(_, start, end, per)| ((end - start) as u64).saturating_mul(u64::from(per)))
