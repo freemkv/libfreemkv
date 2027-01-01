@@ -4628,7 +4628,7 @@ fn extent_cover_is_exact_and_fast() {
     STEPS.with(|n| n.set(0));
     assert!(ring.covers_extents(&extents));
     let steps = STEPS.with(Cell::get);
-    assert!(steps <= 3000 * 16, "{steps} comparisons");
+    assert!(steps > 0 && steps <= 3000 * 16, "{steps} comparisons");
 }
 
 // The spans of a keyless one-title set put on the file grid over `src`.

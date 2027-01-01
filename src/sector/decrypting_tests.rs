@@ -1918,3 +1918,15 @@ fn a_stop_ends_the_search_for_a_loose_files_head() {
     let reads = stage.inner().reads;
     assert!(reads <= 2, "{reads} reads after a Stop");
 }
+
+#[test]
+fn packs_nothing_judges_stay_as_they_are() {
+    let key = [0x07, 0x5A, 0xC3, 0x10, 0x88];
+    let (bare, _) = vob_pack(&key, false);
+    let src = SparseSource((60_000..60_004).map(|lba| (lba, bare.clone())).collect());
+    let mut reader = dvd_title_reader(src);
+    let mut buf = vec![0u8; 4 * 2048];
+    reader.read_sectors(60_000, 4, &mut buf, false).unwrap();
+    assert!(buf == bare.repeat(4), "nothing shows they are scrambled");
+    assert_eq!(reader.blanked_units(), 0);
+}

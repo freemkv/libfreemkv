@@ -267,7 +267,7 @@ fn nested_title_extents_cost_no_scan_per_file() {
     let sel: Vec<usize> = (0..400).collect();
     let (pieces, steps) = steps_in(|| pieces_of(&titles, &files, &sel, true, None).unwrap());
     assert!(pieces.iter().all(|p| p.titles.len() == 400));
-    assert!(steps <= 100 * 400 * 20, "{steps} comparisons");
+    assert!(steps > 0 && steps <= 100 * 400 * 20, "{steps} comparisons");
 }
 
 #[test]
@@ -281,7 +281,7 @@ fn sharing_a_title_is_found_in_one_pass() {
     let odd = piece((0..3000).map(|i| i * 2 + 1).collect());
     let (shared, steps) = steps_in(|| even.shares_title(&odd));
     assert!(!shared);
-    assert!(steps <= 6000, "{steps} comparisons");
+    assert!(steps > 0 && steps <= 6000, "{steps} comparisons");
     let mut last = odd.titles.clone();
     last.push(6000);
     let mut also = even.titles.clone();
@@ -326,5 +326,13 @@ fn title_extents_keep_the_grid_of_the_sectors_before_them() {
     assert_eq!(
         title_spans(&[(1000, 4), (1004, 8)], &[]),
         [(1000, 12, 1000)]
+    );
+}
+
+#[test]
+fn each_clip_starts_a_grid_of_its_own() {
+    assert_eq!(
+        title_spans(&[(1000, 4), (2000, 8)], &[(0, 8192), (8192, 24576)]),
+        [(1000, 4, 1000), (2000, 8, 2000)]
     );
 }
