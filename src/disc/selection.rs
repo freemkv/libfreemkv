@@ -110,6 +110,10 @@ pub(crate) struct DeclaredTrack {
     pub(crate) pixels: Option<(u32, u32)>,
     /// Matroska FieldOrder of an interlaced video track.
     pub(crate) field_order: Option<u8>,
+    /// Sampling rate (Hz) of an audio track whose `SampleRate` is unknown.
+    pub(crate) sample_rate_hz: Option<u32>,
+    /// Channel count of an audio track whose `AudioChannels` is unknown.
+    pub(crate) channels: Option<u8>,
 }
 
 #[cfg(test)]
