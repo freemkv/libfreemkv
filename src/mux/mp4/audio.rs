@@ -36,6 +36,12 @@ impl<'a> BitReader<'a> {
     fn skip(&mut self, n: usize) {
         self.bit += n;
     }
+    // Skip an optional field: a flag bit, then `n` bits when it is set.
+    fn skip_if_set(&mut self, n: usize) {
+        if self.read(1) == 1 {
+            self.skip(n);
+        }
+    }
     // Read `n` bits (n <= 32). Returns 0 past end of data (callers pre-check len). `|` (not
     // `^`) is intentional here and in the `push` closures below.
     fn read(&mut self, n: usize) -> u32 {
@@ -159,7 +165,7 @@ fn parse_eac3(f: &[u8]) -> Option<DolbyConfig> {
     Some(DolbyConfig {
         fscod,
         bsid,
-        bsmod: 0, // not in the E-AC-3 main header; dec3 default
+        bsmod: eac3_bsmod(f),
         acmod,
         lfeon,
         bit_rate_code: 0,
@@ -218,6 +224,66 @@ fn dependent_chan_loc(f: &[u8]) -> u16 {
     // chanmap flags 5..=12 are chan_loc bits 0..=7; LFE2 (flag 14) is bit 8.
     let loc = (0..8u32).fold(0u32, |a, j| a | (((m >> (10 - j)) & 1) << j));
     (loc | ((m & 2) << 7)) as u16
+}
+
+// `bsmod` of an independent substream, behind the mixing metadata (ETSI TS 102 366 V1.4.1
+// E.1.2.2). 0 (complete main) without the informational metadata, or when the frame ends first.
+fn eac3_bsmod(f: &[u8]) -> u8 {
+    let (strmtyp, acmod, lfeon) = (f[2] >> 6, (f[4] >> 1) & 7, f[4] & 1 == 1);
+    if strmtyp == 1 {
+        return 0;
+    }
+    let blocks = eac3_rate_blocks(f).map_or(6, |(_, b)| b);
+    let programs = if acmod == 0 { 2 } else { 1 };
+    let mut r = BitReader::new(f);
+    r.bit = 45;
+    for _ in 0..programs {
+        r.skip(5); // dialnorm
+        r.skip_if_set(8); // compr
+    }
+    if r.read(1) == 1 {
+        if acmod > 2 {
+            r.skip(2); // dmixmod
+            if acmod & 1 != 0 {
+                r.skip(6); // centre levels
+            }
+            if acmod & 4 != 0 {
+                r.skip(6); // surround levels
+            }
+        }
+        if lfeon {
+            r.skip_if_set(5); // LFE level
+        }
+        if strmtyp == 0 {
+            for _ in 0..programs {
+                r.skip_if_set(6); // pgmscl
+            }
+            r.skip_if_set(6); // extpgmscl
+            match r.read(2) {
+                1 => r.skip(5),
+                2 => r.skip(12),
+                // Sources disagree on this field's length: the default stands.
+                3 => return 0,
+                _ => {}
+            }
+            if acmod < 2 {
+                for _ in 0..programs {
+                    r.skip_if_set(14); // pan
+                }
+            }
+            if r.read(1) == 1 {
+                if blocks == 1 {
+                    r.skip(5);
+                } else {
+                    for _ in 0..blocks {
+                        r.skip_if_set(5);
+                    }
+                }
+            }
+        }
+    }
+    let bsmod = if r.read(1) == 1 { r.read(3) as u8 } else { 0 };
+    if r.bit > f.len() * 8 { 0 } else { bsmod }
 }
 
 /// Channels a `dec3` `chan_loc` adds: each pair bit 2, each single and LFE2 1.
@@ -482,6 +548,27 @@ fn dts_channel_layout(amode: usize, lfe: bool) -> u16 {
     m
 }
 
+// EXT_AUDIO_ID 2 (X96) with EXT_AUDIO set, bits 80-83: the core decodes at twice its rate
+// (ETSI TS 102 114 V1.6.1 Table 5-11).
+fn has_x96(frame: &[u8]) -> bool {
+    (frame.windows(4).position(|w| w == [0x7F, 0xFE, 0x80, 0x01]))
+        .and_then(|at| frame.get(at + 10))
+        .is_some_and(|b| b & 0xF0 == 0x50)
+}
+
+/// Put the measured average rate in the `ddts` of a `dtsh` entry, whose core header names only
+/// the core's. Maximum 0 = unknown (ETSI TS 102 114 V1.6.1 E.2.2.3.2).
+pub(super) fn set_dtsh_rates(entry: &mut [u8], avg: u32) {
+    // 36-byte sample entry, then ddts: size, type, frequency, maxBitrate, avgBitrate.
+    if entry.get(4..8) != Some(&b"dtsh"[..]) || entry.get(40..44) != Some(&b"ddts"[..]) {
+        return;
+    }
+    if let Some(rates) = entry.get_mut(48..56) {
+        rates[..4].fill(0);
+        rates[4..].copy_from_slice(&avg.to_be_bytes());
+    }
+}
+
 /// The `ddts` config box (ETSI TS 102 114 Annex; DTS-in-ISO registration).
 /// Describes the DTS core; whole access units (core + any extension) are passed
 /// through as samples, so a DTS-HD-aware decoder still finds the extension.
@@ -523,7 +610,12 @@ fn ddts_box(c: &DtsConfig, max_rate: u32) -> Vec<u8> {
     push(frame_duration as u128, 2);
     push(stream_construction, 5);
     push(c.lfe as u128, 1);
-    push(c.amode as u128, 6);
+    // CoreLayout; 31 = see ChannelLayout (ETSI TS 102 114 V1.6.1 Table E-3).
+    let layout = match c.amode {
+        0 | 2 | 4..=9 => c.amode as u128,
+        _ => 31,
+    };
+    push(layout, 6);
     // CoreSize is 14 bits; core_size = FSIZE+1 (FSIZE itself 14 bits) maxes at
     // 16384 — one past the field, which `push`'s mask would wrap to 0. Clamp to
     // 16383 (one byte short) rather than 0 (decoder thinks the core is empty).
@@ -596,11 +688,16 @@ pub(super) fn dolby_dts_sample_entry(
             let c = parse_dts(first_frame)?;
             // `dtsc` = DTS core; `dtsh` = DTS-HD (core + extension substreams).
             let fourcc: &[u8; 4] = if c.has_extension { b"dtsh" } else { b"dtsc" };
-            // The core may run at a divisor of the stream rate (48 kHz core in 96 kHz MA).
-            let max_rate = if stream_hz > c.sample_rate && stream_hz.is_multiple_of(c.sample_rate) {
-                stream_hz
+            let core_rate = if c.sample_rate <= 48_000 && has_x96(first_frame) {
+                c.sample_rate * 2
             } else {
                 c.sample_rate
+            };
+            // The core may run at a divisor of the stream rate (48 kHz core in 96 kHz MA).
+            let max_rate = if stream_hz > core_rate && stream_hz.is_multiple_of(core_rate) {
+                stream_hz
+            } else {
+                core_rate
             };
             Some(audio_sample_entry(
                 fourcc,

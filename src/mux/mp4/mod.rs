@@ -201,7 +201,13 @@ pub fn fit_report(title: &DiscTitle) -> FitReport {
                     skipped.push((i, SkipReason::UnmappableAudio));
                 }
             }
-            DiscStream::Subtitle(_) => skipped.push((i, SkipReason::BitmapSubtitle)),
+            DiscStream::Subtitle(s) => skipped.push((
+                i,
+                match s.codec {
+                    Codec::Pgs | Codec::DvdSub => SkipReason::BitmapSubtitle,
+                    _ => SkipReason::UnmappableSubtitle,
+                },
+            )),
         }
     }
     FitReport { included, skipped }
@@ -803,7 +809,12 @@ fn build_audio_trak_full(t: &Track, delay_ns: i64) -> (Vec<u8>, f64) {
 
     // finish() drops any audio track without an entry, so this is Some for every
     // track that reaches here; default only guards a future caller of build_trak_at.
-    let entry = t.audio_entry.clone().unwrap_or_default();
+    let mut entry = t.audio_entry.clone().unwrap_or_default();
+    if media_dur > 0 {
+        let bytes: u128 = t.samples.iter().map(|s| s.size as u128).sum();
+        let avg = bytes * 8 * ts as u128 / media_dur as u128;
+        audio::set_dtsh_rates(&mut entry, avg.min(u32::MAX as u128) as u32);
+    }
     let stbl = build_audio_stbl(entry, &t.samples, &durs);
     let minf = build_minf(audio_smhd(), stbl);
     let mdia = build_mdia(t.language, ts, media_dur, b"soun", "SoundHandler", minf);
