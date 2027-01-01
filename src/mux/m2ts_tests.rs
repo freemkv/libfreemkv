@@ -1396,3 +1396,25 @@ fn aac_too_long_for_adts_is_counted_once() {
         assert_eq!(stream.undelivered_streams(), undelivered, "{sizes:?}");
     }
 }
+
+#[test]
+fn aac_units_left_out_are_handed_to_the_run_once() {
+    let mut title = make_title();
+    title.streams.push(audio(0x1100, Codec::Aac));
+    title.codec_privates.push(Some(vec![0x11, 0x90]));
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let mut stream = M2tsStream::create(SharedSink(shared), &title).unwrap();
+    let flush = crate::io::FlushProgress::default();
+    stream.set_flush(flush.clone());
+    stream
+        .write(&frame(0, 0, true, fake_idr_pes_data()))
+        .unwrap();
+    for (i, n) in [3usize, 9000, 9000].into_iter().enumerate() {
+        let f = frame(1, i as i64 * 21_333_333, true, vec![0x21; n]);
+        stream.write(&f).unwrap();
+    }
+    stream.finish().unwrap();
+    assert_eq!(flush.lost(), 2);
+    let _ = stream.finish();
+    assert_eq!(flush.lost(), 2);
+}

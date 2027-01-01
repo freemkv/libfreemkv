@@ -37,6 +37,8 @@ pub struct FlushProgress {
     progress: Liveness,
     durable: Arc<AtomicU64>,
     total: Arc<AtomicU64>,
+    // Damaged units the output left out.
+    lost: Arc<AtomicU64>,
     closing: Arc<AtomicBool>,
     // A wait on this output's storage was given up: closing any of its files may hang.
     gave_up: Arc<AtomicBool>,
@@ -63,6 +65,7 @@ impl FlushProgress {
     pub(crate) fn for_file(&self) -> Self {
         Self {
             progress: self.progress.clone(),
+            lost: self.lost.clone(),
             closing: self.closing.clone(),
             gave_up: self.gave_up.clone(),
             one_of_many: true,
@@ -87,6 +90,15 @@ impl FlushProgress {
     /// The file's length as written so far.
     pub fn bytes_total(&self) -> u64 {
         self.total.load(Ordering::Relaxed)
+    }
+
+    // `n` damaged units were left out of the output.
+    pub(crate) fn add_lost(&self, n: u64) {
+        self.lost.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub(crate) fn lost(&self) -> u64 {
+        self.lost.load(Ordering::Relaxed)
     }
 
     // `n` more bytes are durable: one unit of progress.

@@ -91,7 +91,7 @@ pub struct MuxOutcome {
     /// `CountingStream::bytes_written`).
     pub bytes_written: u64,
     /// Cumulative damage events: read errors skipped, blanked units, and frames or units left
-    /// out (`PesSource::errors`).
+    /// out by the source (`PesSource::errors`) or, where they cannot be framed, by the output.
     pub errors: u64,
     /// Cumulative bytes zero-filled past read errors (`PesSource::lost_bytes`).
     pub lost_bytes: u64,
@@ -714,7 +714,7 @@ fn drive_mux_with(
             halted: stopped,
             output_opened: true,
             bytes_written: sink.bytes_written(),
-            errors: stream.errors(),
+            errors: stream.errors().saturating_add(flush.lost()),
             lost_bytes: stream.lost_bytes(),
             streams: out_title.streams.len(),
             undelivered_streams: sink.undelivered_streams(),
@@ -1113,7 +1113,7 @@ fn drive_mux_with(
             halted: halt.is_cancelled(),
             output_opened: true,
             bytes_written,
-            errors: stream.errors(),
+            errors: stream.errors().saturating_add(flush.lost()),
             lost_bytes: stream.lost_bytes(),
             streams: num_streams,
             undelivered_streams,
@@ -1132,7 +1132,7 @@ fn drive_mux_with(
         halted: false,
         output_opened: true,
         bytes_written,
-        errors: stream.errors(),
+        errors: stream.errors().saturating_add(flush.lost()),
         lost_bytes: stream.lost_bytes(),
         streams: num_streams,
         undelivered_streams,

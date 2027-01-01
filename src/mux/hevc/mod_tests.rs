@@ -448,3 +448,14 @@ fn hvcc_complete_is_not_truncated() {
     hvcc.extend_from_slice(&[0x20, 0, 1, 0, 2, 0x40, 0x01]);
     assert!(!hvcc_parse(&hvcc).1);
 }
+
+#[test]
+fn cut_tail_counts_only_damage() {
+    let whole = [0, 0, 0, 1, 0x65];
+    assert_eq!(cut_tail(&[], 4), 0);
+    assert_eq!(cut_tail(&whole, 4), 0);
+    assert_eq!(cut_tail(&[&whole[..], &[0, 0]].concat(), 4), 0);
+    let cut = [&whole[..], &[0, 0, 0, 9, 0x65]].concat();
+    assert_eq!(cut_tail(&cut, 4), 5);
+    assert_eq!(cut_tail(&[0xFF; 6], 4), 6);
+}

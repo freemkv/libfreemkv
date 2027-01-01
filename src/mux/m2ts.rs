@@ -142,6 +142,11 @@ pub struct M2tsStream {
     ref_video: Option<usize>,
     /// Frames the timeline placed (the denominator for its drop count).
     frames_mapped: u64,
+    // Per input track: AAC units too long for ADTS, and whether any unit was written.
+    too_long: Vec<u64>,
+    written: Vec<bool>,
+    // The mux's counters, told at finish what was left out.
+    flush: Option<crate::io::FlushProgress>,
 }
 
 impl M2tsStream {
@@ -292,7 +297,14 @@ impl M2tsStream {
             timeline: super::timeline::TimelineContinuity::with_clips(&title.clips),
             ref_video,
             frames_mapped: 0,
+            too_long: vec![0; title.streams.len()],
+            written: vec![false; title.streams.len()],
+            flush: None,
         })
+    }
+
+    pub(crate) fn set_flush(&mut self, flush: crate::io::FlushProgress) {
+        self.flush = Some(flush);
     }
 }
 
@@ -336,11 +348,14 @@ impl crate::pes::PesSink for M2tsStream {
         let mut out: Vec<usize> = (0..self.route.len())
             .filter(|&i| self.route[i].is_none() && !self.excluded.contains(i))
             .chain(self.excluded.seen())
-            .chain((0..self.route.len()).filter(
-                |&i| matches!(&self.route[i], Some((out, _)) if self.muxer.never_armed(*out)),
-            ))
+            .chain((0..self.route.len()).filter(|&i| {
+                matches!(&self.route[i], Some((out, _))
+                    if self.muxer.never_armed(*out) || self.muxer.all_cut(*out))
+            }))
+            .chain((0..self.route.len()).filter(|&i| self.too_long[i] > 0 && !self.written[i]))
             .collect();
         out.sort_unstable();
+        out.dedup();
         out
     }
 }
@@ -406,9 +421,10 @@ impl M2tsStream {
             Some(Some((track, Repack::Adts(header)))) => {
                 let blocks = super::codec::adts::raw_data_blocks(header, frame.duration_ns);
                 let Some(adts) = super::codec::adts::adts_frame(header, data, blocks) else {
-                    tracing::warn!(target: "mux", track, len = data.len(), "AAC access unit too long for ADTS; dropped");
+                    self.too_long[frame.track] += 1;
                     return Ok(());
                 };
+                self.written[frame.track] = true;
                 self.muxer
                     .write_frame_owned(track, pts, frame.keyframe, adts)
             }
@@ -430,7 +446,21 @@ impl M2tsStream {
     fn finish_inner(&mut self) -> io::Result<()> {
         self.timeline
             .check_drops(self.timeline.dropped_total(), self.frames_mapped)?;
-        self.muxer.finish()
+        // The muxer's start-up hold is written here, so its counts are whole only after it.
+        let done = self.muxer.finish();
+        for (track, &units) in self.too_long.iter().enumerate().filter(|&(_, &n)| n > 0) {
+            tracing::warn!(
+                target: "mux",
+                track,
+                units,
+                "AAC access units too long for ADTS; left out"
+            );
+        }
+        // Taken, so a second `finish` adds nothing.
+        if let Some(flush) = self.flush.take() {
+            flush.add_lost(self.too_long.iter().sum::<u64>() + self.muxer.cut_frames());
+        }
+        done
     }
 }
 

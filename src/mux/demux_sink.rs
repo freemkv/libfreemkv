@@ -11,7 +11,8 @@ use crate::io::WritebackFile;
 use crate::mux::codec::adts::{adts_frame, adts_template, raw_data_blocks};
 use crate::mux::codec::pgs::DEFAULT_PGS_DURATION_NS;
 use crate::mux::hevc::{
-    append_length_prefixed_as_annex_b_sized, avcc_to_annex_b, hvcc_to_annex_b, nal_length_size,
+    append_length_prefixed_as_annex_b_sized, avcc_to_annex_b, cut_tail, has_nal, hvcc_to_annex_b,
+    nal_length_size,
 };
 use crate::mux::mpg::pack::{
     MIN_PADDING_PES, PACK_BYTES, PACK_HEADER_BYTES, PRIVATE_STREAM_1, PesFields, pack_header,
@@ -225,6 +226,11 @@ trait EsWriter: Send {
         false
     }
 
+    /// Damaged units left out of the track file.
+    fn lost(&self) -> u64 {
+        0
+    }
+
     /// The mux's flush counters and Stop, for a writer with a file of its own.
     fn set_share(&mut self, _share: Share) {}
 }
@@ -300,6 +306,10 @@ impl EsWriter for AdtsWriter {
     fn unframed(&self) -> bool {
         self.unframed
     }
+
+    fn lost(&self) -> u64 {
+        self.too_long
+    }
 }
 
 /// Packets verbatim, which no decoder can split without the framing `missing` names.
@@ -355,6 +365,9 @@ struct AnnexBWriter {
     length_size: usize,
     /// Reused length-prefixed -> Annex-B buffer, cleared per frame (avoids a per-frame alloc).
     scratch: Vec<u8>,
+    // Damaged access units, and whether any was written.
+    cut: u64,
+    wrote: bool,
 }
 
 impl AnnexBWriter {
@@ -368,6 +381,8 @@ impl AnnexBWriter {
             wrote_params: false,
             length_size: nal_length_size(codec, codec_private),
             scratch: Vec::new(),
+            cut: 0,
+            wrote: false,
         }
     }
 
@@ -409,6 +424,12 @@ impl EsWriter for AnnexBWriter {
         // Reframe via the canonical length-prefixed->Annex-B converter (see
         // `crate::mux::hevc`), which skips zero-length NALs and drops a truncated
         // trailing NAL without panicking. Reuse `self.scratch` to avoid per-frame allocation.
+        if cut_tail(&f.data, self.length_size) > 0 {
+            self.cut += 1;
+            if !has_nal(&f.data, self.length_size) {
+                return Ok(0);
+            }
+        }
         self.scratch.clear();
         self.scratch
             .reserve(self.params.len() + f.data.len() + (f.data.len() / 32) + 4);
@@ -429,7 +450,29 @@ impl EsWriter for AnnexBWriter {
         w.write_all(&scratch)?;
         let n = scratch.len();
         self.scratch = scratch;
+        self.wrote = true;
         Ok(n)
+    }
+
+    // Every unit cut leaves an empty file.
+    fn unframed(&self) -> bool {
+        self.cut > 0 && !self.wrote
+    }
+
+    fn lost(&self) -> u64 {
+        self.cut
+    }
+
+    fn finish(&mut self, _w: &mut dyn Write) -> io::Result<()> {
+        if self.cut > 0 {
+            tracing::warn!(
+                target: "mux",
+                codec = ?self.codec,
+                frames = self.cut,
+                "demux: damaged video access units; what was not a whole NAL was left out"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -1426,6 +1469,9 @@ impl DemuxSink {
                 f.note_total(done);
                 f.durable_at_least(done);
             }
+        }
+        if let Some(f) = &self.flush {
+            f.add_lost(self.tracks.iter().flatten().map(|t| t.writer.lost()).sum());
         }
         if self.gave_up() {
             return Err(failed

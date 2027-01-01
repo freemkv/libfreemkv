@@ -233,7 +233,11 @@ impl<'u> PesOutput<'u> {
                 created(path, || {
                     let (file, id) = writeback_file(path, title.size_bytes, flush)?;
                     let writer = std::io::BufWriter::with_capacity(IO_BUF_SIZE, file);
-                    Ok((Box::new(M2tsStream::create(writer, title)?), id))
+                    let mut sink = M2tsStream::create(writer, title)?;
+                    if let Some(f) = flush {
+                        sink.set_flush(f.progress.clone());
+                    }
+                    Ok((Box::new(sink), id))
                 })
             }
             PesOutput::Network(addr) => {

@@ -7,7 +7,8 @@
 use super::codec::ns_to_ticks;
 use super::decode_ts::{DtsCounters, DtsDeriver};
 use super::hevc::{
-    append_length_prefixed_as_annex_b_sized, avcc_to_annex_b, hvcc_to_annex_b, nal_length_size,
+    append_length_prefixed_as_annex_b_sized, avcc_to_annex_b, cut_tail, has_nal, hvcc_to_annex_b,
+    nal_length_size, prefixed_nals,
 };
 use super::ps::EXTENDED_STREAM_ID;
 use crate::disc::Codec;
@@ -107,6 +108,9 @@ pub struct TsMuxer<W: Write> {
     /// dependent view, which no player shows alone. Zero makes `finish()` return
     /// [`Error::MuxEmpty`](crate::error::Error::MuxEmpty), as `MkvMuxer.frame_count` does.
     frame_count: u64,
+    // Per track: damaged video access units, and whether any frame was written.
+    cut: Vec<u64>,
+    wrote: Vec<bool>,
     /// Reusable Annex-B conversion buffer for NAL video, kept across frames so
     /// the conversion does not allocate (and free) a whole-frame buffer per
     /// coded picture — the same reason `MkvMuxer` keeps its `block_group_buf`.
@@ -165,6 +169,8 @@ impl<W: Write> TsMuxer<W> {
             video_codec: vec![Codec::Hevc; n],
             origin_ticks: None,
             frame_count: 0,
+            cut: vec![0; n],
+            wrote: vec![false; n],
             annex_b: Vec::new(),
             arrival_armed: vec![false; n],
             unkeyed: vec![false; n],
@@ -571,6 +577,19 @@ impl<W: Write> TsMuxer<W> {
         let pid = self.pids[track];
         let is_video = is_video_pid(pid);
         let dts_90k = if is_video { self.next_dts(track) } else { None };
+        let convert = is_video && self.is_nal_video(track);
+        // Prefix width comes from the source's avcC/hvcC, not an assumed 4.
+        let length_size = nal_length_size(
+            self.video_codec[track],
+            self.codec_privates[track].as_deref(),
+        );
+        // A damaged access unit keeps its whole NALs; one with none is left out.
+        if convert && cut_tail(data, length_size) > 0 {
+            self.cut[track] += 1;
+            if !has_nal(data, length_size) {
+                return Ok(());
+            }
+        }
         self.clock_frame(dts_90k.unwrap_or(pts_90k));
         self.write_psi_if_due(pts_90k)?;
 
@@ -578,18 +597,12 @@ impl<W: Write> TsMuxer<W> {
         // codec_private params on the first keyframe only (`params_written` latches even if
         // data is empty, so no later keyframe re-prepends them). Others pass through.
         let mut annex_b = std::mem::take(&mut self.annex_b);
-        let convert = is_video && self.is_nal_video(track);
         if convert {
             annex_b.clear();
             // Size once for the whole frame; the slack covers any prepended
             // parameter sets. `reserve` is a no-op once the buffer has settled at
             // the largest frame's size.
             annex_b.reserve(data.len() + 1024);
-            // Prefix width comes from the source's avcC/hvcC, not an assumed 4.
-            let length_size = nal_length_size(
-                self.video_codec[track],
-                self.codec_privates[track].as_deref(),
-            );
             #[cfg(test)]
             let omit = self.omit_aud;
             #[cfg(not(test))]
@@ -676,6 +689,7 @@ impl<W: Write> TsMuxer<W> {
         };
         self.annex_b = annex_b;
         res?;
+        self.wrote[track] = true;
         // Counts frames that reached the writer: `finish()` fails a zero-frame mux instead
         // of leaving a header-only "success". A dependent view alone does not count.
         if self.mvc_base[track].is_none() {
@@ -788,6 +802,16 @@ impl<W: Write> TsMuxer<W> {
         self.params_written.get(track) == Some(&false)
     }
 
+    // Damaged video access units over all tracks.
+    pub(crate) fn cut_frames(&self) -> u64 {
+        self.cut.iter().sum()
+    }
+
+    // Whether output track `out` lost units to damage and had none written.
+    pub(crate) fn all_cut(&self, out: usize) -> bool {
+        self.cut[out] > 0 && !self.wrote[out]
+    }
+
     // Whether output track `out` had frames and never reached a keyframe.
     pub(crate) fn never_armed(&self, out: usize) -> bool {
         self.unkeyed[out] && !self.arrival_armed[out]
@@ -818,6 +842,14 @@ impl<W: Write> TsMuxer<W> {
             d.finish();
         }
         self.drain_hold()?;
+        for (track, &frames) in self.cut.iter().enumerate().filter(|&(_, &n)| n > 0) {
+            tracing::warn!(
+                target: "mux",
+                track,
+                frames,
+                "bd-ts: damaged video access units; what was not a whole NAL was left out"
+            );
+        }
         let c = self.dts_counters();
         if c != DtsCounters::default() && !self.warned {
             self.warned = true;
@@ -850,25 +882,6 @@ impl<W: Write> TsMuxer<W> {
         }
         self.writer.flush()
     }
-}
-
-// `(offset of the length prefix, NAL)` for each whole non-empty NAL of length-prefixed `data`.
-fn prefixed_nals(data: &[u8], n: usize) -> impl Iterator<Item = (usize, &[u8])> {
-    let mut at = 0;
-    std::iter::from_fn(move || {
-        loop {
-            let len = data
-                .get(at..at + n)?
-                .iter()
-                .fold(0usize, |a, &b| (a << 8) | usize::from(b));
-            let nal = data.get(at + n..(at + n).checked_add(len)?)?;
-            let start = at;
-            at += n + len;
-            if !nal.is_empty() {
-                return Some((start, nal));
-            }
-        }
-    })
 }
 
 // The Annex B access unit delimiter for `data` (H.264 7.4.2.4, H.265 7.4.3.5): any slice
