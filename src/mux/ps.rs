@@ -186,6 +186,12 @@ pub(crate) struct VobuNav {
     other: Option<((u16, u8), Option<u64>)>,
     // Whether a missing first navigation pack has been reported.
     first_lost_logged: bool,
+    // Whether each extent starts away from where the one before it ended.
+    skips: Vec<bool>,
+    // Content was skipped since the last kept VOBU.
+    skipped: bool,
+    // A clock jump after a skip was closed and no video packet has carried it yet.
+    joined: bool,
 }
 
 // A jump smaller than this (1 ms) is rounding, not a new clock.
@@ -202,8 +208,19 @@ impl VobuNav {
                 end
             })
             .collect();
+        let mut next = None;
+        let skips = extents
+            .iter()
+            .map(|e| {
+                let start = u64::from(e.start_lba);
+                let skip = next.is_some_and(|n| n != start);
+                next = Some(start + u64::from(e.sector_count));
+                skip
+            })
+            .collect();
         VobuNav {
             ends,
+            skips,
             keep: true,
             due: Some(0),
             ..Default::default()
@@ -223,6 +240,7 @@ impl VobuNav {
             self.lost |= self.due.is_some_and(|due| due != end);
             self.due = Some(end);
             self.extent += 1;
+            self.skipped |= self.skips.get(self.extent) == Some(&true);
             self.cell = None;
             self.other = None;
             self.keep = true;
@@ -243,6 +261,12 @@ impl VobuNav {
         self.keep
     }
 
+    /// Whether a join over skipped content precedes the video packet now being read; true once
+    /// per join.
+    pub(crate) fn take_join(&mut self) -> bool {
+        std::mem::take(&mut self.joined)
+    }
+
     fn on_dsi(&mut self, dsi: &[u8], sector: u64) {
         let Some(Dsi { id, vobu_ea, unit }) = parse_dsi(dsi) else {
             return;
@@ -256,6 +280,7 @@ impl VobuNav {
         if !self.keep {
             self.dropped_vobus += 1;
             self.pci = None;
+            self.skipped = true;
             return;
         }
         let Some((start, end)) = self.pci.take() else {
@@ -269,8 +294,10 @@ impl VobuNav {
             if !gap {
                 self.shift = prev - start;
                 self.joins += 1;
+                self.joined |= self.skipped;
             }
         }
+        self.skipped = false;
         self.end = Some(end + self.shift);
         self.lost = false;
         self.vob = Some(id.0);
