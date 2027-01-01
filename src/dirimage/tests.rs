@@ -1956,3 +1956,17 @@ fn an_empty_ifo_places_vobs_by_its_backup() {
         .unwrap();
     assert_eq!(vob, vmg + 1 + 64);
 }
+
+#[test]
+fn a_whole_title_set_is_packed_without_a_hole() {
+    let s = two_title_sets("dvdwhole", 9, 8, true);
+    let mut img = DirImage::open(s.path()).unwrap();
+    assert_eq!(past_ifo(&mut img, "VTS_01_0.BUP"), 9);
+}
+
+#[test]
+fn a_wild_set_end_does_not_refuse_a_folder() {
+    let s = two_title_sets("dvdwildend", u32::MAX, 1, true);
+    let mut img = DirImage::open(s.path()).unwrap();
+    assert_eq!(past_ifo(&mut img, "VTS_01_0.BUP"), 2);
+}
