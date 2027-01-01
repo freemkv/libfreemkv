@@ -174,6 +174,27 @@ pub(crate) fn hddvd_content_scrambled(
             "every sampled EVO window is blank: taking the AACS folder's word"
         );
     }
+    // An EVO listed without a size may be the feature with a damaged File Entry: the others then
+    // do not show that the disc is clear.
+    if read_any {
+        let unsized_evos = dir.entries.iter().filter(|e| {
+            !e.is_dir && e.size == 0 && e.name.to_ascii_lowercase().ends_with(HDDVD_CLIP_EXT)
+        });
+        for evo in unsized_evos {
+            match udf_fs.file_size_at(reader, evo.meta_lba) {
+                Ok(_) => {}
+                Err(e) if fatal_read_of(reader, &e) => return Err(e),
+                Err(_) => {
+                    tracing::warn!(
+                        target: "freemkv::disc",
+                        file = ?evo.name,
+                        "an EVO's File Entry cannot be read: taking the AACS folder's word"
+                    );
+                    return Ok(None);
+                }
+            }
+        }
+    }
     Ok(read_any.then_some(false))
 }
 

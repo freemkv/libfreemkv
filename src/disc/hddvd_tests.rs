@@ -3653,6 +3653,41 @@ fn a_damaged_key_folder_does_not_pass_a_scrambled_hd_dvd_as_clear() {
     assert!(!scan(false).encrypted);
 }
 
+// The feature's own File Entry cannot be read: a clear trailer does not make the disc clear.
+#[test]
+fn a_clear_trailer_does_not_speak_for_a_feature_that_cannot_be_read() {
+    let scan = |bad: &[u32], scrambled: bool| {
+        let mut disc = MemDisc::new();
+        let dir = |name: &str, icb_lba: u32, files| DirSpec {
+            name: name.to_string(),
+            icb_lba,
+            dir_data_lba: icb_lba + 1,
+            files,
+            subdirs: vec![],
+        };
+        let evos = vec![
+            file("FEATURE_1.EVO", 100, 5000, 300 * 2048, true),
+            file("TRAILER.EVO", 102, 8000, 300 * 2048, true),
+        ];
+        let keys = file_with("MKBROM.AACS", 101, 6000, vec![1; 2048], true);
+        let root = DirSpec {
+            name: String::new(),
+            icb_lba: 10,
+            dir_data_lba: 11,
+            files: Vec::new(),
+            subdirs: vec![dir("HVDVD_TS", 20, evos), dir("ANY!", 30, vec![keys])],
+        };
+        build_udf_skeleton(&mut disc, 10);
+        lay_dir(&mut disc, &root);
+        put_video_packs(&mut disc, PART_START + 5000, 100, scrambled);
+        put_video_packs(&mut disc, PART_START + 8000, 100, false);
+        let mut src = FaultyDisc::new(disc, bad, bad_sector, 0);
+        Disc::scan_image(&mut src, 500_000, &crate::disc::ScanOptions::default()).expect("scan")
+    };
+    assert!(scan(&[PART_START + 100], true).encrypted);
+    assert!(!scan(&[], false).encrypted);
+}
+
 #[test]
 fn blank_windows_do_not_call_an_hd_dvd_clear() {
     assert_eq!(head_only_verdict(100, true), Some(true));
