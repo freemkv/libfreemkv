@@ -12,8 +12,8 @@
 // no English (numeric semantics only). The navigation executor and IFO/PCI
 // parsing build on top of this.
 
-/// A decoded navigation instruction. Only the variants freemkv's start-point
-/// resolver needs are modelled explicitly; everything else is [`Instr::Other`].
+/// A decoded navigation instruction. The variants the main-title resolver ([`super::nav`]) and
+/// its tests name are modelled; everything else is [`Instr::Other`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Instr {
     Nop,
