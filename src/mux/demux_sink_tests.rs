@@ -2536,3 +2536,14 @@ fn chapters_count_from_the_first_written_picture() {
         assert!(file.contains("00:00:00.000"), "{file}");
     }
 }
+
+// Without a seam plan the first picture is on the source's own clock, which chapters are not.
+#[test]
+fn chapters_keep_their_times_on_a_source_clock() {
+    let mut title = title_with(vec![video_stream(Codec::Mpeg2)], vec![None]);
+    title.chapters = vec![chapter(62.5, "Second")];
+    let (xml, ogm) = exported_chapters(&title, &[600_000_000_000]);
+    for file in [xml, ogm] {
+        assert!(file.contains("00:01:02.500"), "{file}");
+    }
+}
