@@ -2308,7 +2308,16 @@ fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Result<MkvHea
                     }
                     remaining -= consumed;
                     if cid == ebml::TRACK_ENTRY {
-                        let t = parse_track(r, cs, &mut inflate_left)?;
+                        let mut t = parse_track(r, cs, &mut inflate_left)?;
+                        // This crate's writer leaves out a count it does not know, so the
+                        // default of 1 is not meant. Info precedes Tracks in its files.
+                        if t.channels_unstated
+                            && muxing_app.as_deref().is_some_and(is_own_app)
+                            && let Some(crate::disc::Stream::Audio(a)) = &mut t.stream
+                            && a.codec != Codec::Lpcm
+                        {
+                            a.channels = AudioChannels::Unknown;
+                        }
                         // Tracks may recur; its first copy is the one used (RFC 8794 11.1.17).
                         if probe_tracks[..earlier].iter().any(|p| p.number == t.number) {
                             continue;
@@ -2617,6 +2626,8 @@ struct ParsedTrack {
     probe: MkvProbeTrack,
     // What a remux carries on beside the stream itself.
     declared: DeclaredTrack,
+    // A TrackEntry with no Channels element.
+    channels_unstated: bool,
     // ContentEncodings to undo on each frame.
     decode: Vec<Decode>,
     // Encrypted / unsupported compression: carried as no stream, its blocks counted.
@@ -3143,6 +3154,11 @@ fn iso639_2_from_bcp47(tag: &str) -> String {
     .unwrap_or_else(|| "und".into())
 }
 
+// Whether a MuxingApp names this crate's writer, in any release.
+fn is_own_app(app: &str) -> bool {
+    app.trim() == "freemkv" || parse_freemkv_version(app).is_some()
+}
+
 // Decode one TrackEntry body. `inflate_left` is what the file's tracks may still inflate.
 fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Result<ParsedTrack> {
     let (mut ttype, mut tnum) = (0u64, 0u16);
@@ -3159,6 +3175,7 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
     // RFC 9559 5.1.4.1.29.3: Channels defaults to 1.
     let mut sr: Option<f64> = None;
     let (mut ch, mut forced) = (1u8, false);
+    let mut channels_unstated = true;
     let mut bit_depth = 0u64;
     let mut flag_default = true; // RFC 9559: FlagDefault defaults to 1.
     let mut codec_priv: Option<Vec<u8>> = None;
@@ -3237,7 +3254,10 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
                         // Clamp instead of `as u8`: a CHANNELS value that's a multiple of
                         // 256 would truncate to 0 (invalid) on a bare cast; saturate to
                         // u8::MAX so an absurd count degrades to "many", never to 0.
-                        ebml::CHANNELS => ch = read_uint_or(r, as_, 1)?.min(u8::MAX as u64) as u8,
+                        ebml::CHANNELS => {
+                            channels_unstated = false;
+                            ch = read_uint_or(r, as_, 1)?.min(u8::MAX as u64) as u8;
+                        }
                         ebml::BIT_DEPTH => bit_depth = read_uint_bounded(r, as_)?,
                         _ => {
                             skip_bytes(r, as_)?;
@@ -3458,6 +3478,7 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
         pcm,
         pcm_infer: infer,
         probe,
+        channels_unstated,
         declared: DeclaredTrack {
             pid: ts_pid,
             default: flag_default,
