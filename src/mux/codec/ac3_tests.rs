@@ -1968,3 +1968,19 @@ fn mark_work_of_a_held_unit_is_linear() {
     assert_eq!(f[0].data.len(), 4250);
     assert!(work <= 32 * packets, "{work} marks for {packets} packets");
 }
+
+// A unit held for its dependent, then followed by a core alone, is not counted as a loss.
+#[test]
+fn a_core_only_unit_split_across_packets_is_kept() {
+    let i = make_eac3_frame(0, 0, 160);
+    let d = make_eac3_frame(1, 0, 256);
+    let data = [&i[..], &d, &i, &i].concat();
+    let split = data.len() - 60;
+    let (parser, f) = parse_all(vec![
+        ac3_pes(data[..split].to_vec(), Some(90_000)),
+        ac3_pes(data[split..].to_vec(), None),
+    ]);
+    let pts: Vec<i64> = f.iter().map(|f| f.pts_ns).collect();
+    assert_eq!(pts, slot_pts(&[0, 1, 2]));
+    assert_eq!(parser.dropped_frames(), 0);
+}
