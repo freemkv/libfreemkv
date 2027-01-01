@@ -2894,7 +2894,7 @@ impl Disc {
             &crate::aacs::role_paths(udf_fs, crate::aacs::AacsRole::UnitKey),
             |p| udf_fs.read_file(reader, p),
         )?;
-        let mkb = Self::read_mkb_content(reader, udf_fs)?;
+        let mkb = encrypt::mkb_or_empty(reader, udf_fs)?;
         let version = Self::read_aacs_version(reader, udf_fs, &mkb)?;
         Ok((inf, mkb, version))
     }
@@ -2964,6 +2964,7 @@ impl Disc {
     /// `(Unit_Key_RO.inf, MKB, aacs_major_version)`. For callers that resolve a
     /// Unit Key out-of-band: the key reaches a read only through
     /// [`KeyRing`](crate::keys::KeyRing). libfreemkv never makes a network call.
+    /// The MKB is empty when the disc has none or it cannot be read.
     pub fn read_aacs_inputs(iso_path: &std::path::Path) -> Result<(Vec<u8>, Vec<u8>, u8)> {
         // Preserve the underlying open error (E5000) instead of collapsing
         // ENOENT/EPERM into `Error::AacsNoKeys` (E7000): a missing ISO is an

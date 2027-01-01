@@ -199,6 +199,34 @@ pub(super) enum CaptureFrom {
     Live,
 }
 
+// The disc's MKB, or an empty one when there is none or it cannot be read: a lookup by disc hash
+// needs only Unit_Key_RO.inf. `Err` for a Stop or a dead bus.
+pub(super) fn mkb_or_empty(reader: &mut dyn SectorSource, udf_fs: &udf::UdfFs) -> Result<Vec<u8>> {
+    // The bounded MKB reader, not `read_file` (the ~128 MiB padded MKB would fail).
+    let mkb = match Disc::read_mkb_content(reader, udf_fs) {
+        Ok(m) => m,
+        Err(e) if fatal_read_of(reader, &e) => return Err(e),
+        Err(Error::AacsNoKeys) => {
+            tracing::info!(
+                target: "freemkv::disc",
+                phase = "scan_aacs_mkb",
+                "no MKB on the disc; continuing with an empty MKB (disc-hash lookups are unaffected)."
+            );
+            Vec::new()
+        }
+        Err(e) => {
+            tracing::warn!(
+                target: "freemkv::disc",
+                phase = "scan_aacs_mkb",
+                error_code = e.code(),
+                "MKB unreadable at scan; continuing with an empty MKB: only a key found by disc hash can open this disc, and a \"no key\" refusal may be due to this"
+            );
+            Vec::new()
+        }
+    };
+    Ok(mkb)
+}
+
 // Reads the AACS key files (plain READs, no AACS command). `Err` for a Stop or a dead bus only:
 // what a dead bus hides would be taken for a missing file, and the scan would name the wrong
 // bus encryption, key stride or MKB and look complete.
@@ -257,28 +285,7 @@ pub(super) fn capture(
             "content certificate unreadable: taking the disc as not bus-encrypted; if it is, its streams will not decrypt"
         );
     }
-    // The bounded MKB reader, not `read_file` (the ~128 MiB padded MKB would fail).
-    let mkb = match Disc::read_mkb_content(reader, udf_fs) {
-        Ok(m) => m,
-        Err(e) if fatal_read_of(reader, &e) => return Err(e),
-        Err(Error::AacsNoKeys) => {
-            tracing::info!(
-                target: "freemkv::disc",
-                phase = "scan_aacs_mkb",
-                "no MKB on the disc; continuing with an empty MKB (disc-hash lookups are unaffected)."
-            );
-            Vec::new()
-        }
-        Err(e) => {
-            tracing::warn!(
-                target: "freemkv::disc",
-                phase = "scan_aacs_mkb",
-                error_code = e.code(),
-                "MKB unreadable at scan; continuing with an empty MKB: only a key found by disc hash can open this disc, and a \"no key\" refusal may be due to this"
-            );
-            Vec::new()
-        }
-    };
+    let mkb = mkb_or_empty(reader, udf_fs)?;
     let cert_major = cc.as_ref().map(|c| c.version.major());
     let version = stride_version(udf_fs, reader, cert_major, &mkb)?;
     Ok(AacsCapture {
