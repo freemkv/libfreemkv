@@ -946,21 +946,6 @@ fn stored_zip_of(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
 }
 
 #[test]
-fn a_cached_jar_charges_its_directory() {
-    let entries: Vec<(String, Vec<u8>)> =
-        (0..1000).map(|i| (format!("a/{i}"), Vec::new())).collect();
-    let jar = stored_zip_of(&entries);
-    let len = jar.len();
-    let (mut disc, udf) = disc_with_jar(jar);
-    with_jar_cache(|| {
-        let seen: Option<()> = for_each_jar(&mut disc, &udf, |_, _| Some(()));
-        assert!(seen.is_some());
-        let charged = JAR_CACHE.with(|c| c.borrow().as_ref().expect("cache").bytes);
-        assert!(charged >= len + 256_000, "charged {charged} for {len}");
-    });
-}
-
-#[test]
 fn detectors_share_one_read_of_a_large_jar() {
     let jar = stored_zip_of(&[
         ("assets/bg.png".to_string(), vec![0x5A; 100 * 1024]),
@@ -1021,7 +1006,7 @@ fn a_jar_costs_no_more_than_its_stated_size() {
         let held: usize = JAR_CACHE.with(|c| {
             let c = c.borrow();
             let jars = &c.as_ref().expect("cache").jars;
-            jars.values().map(|l| l.bytes.0.capacity()).sum()
+            jars.values().map(|b| b.0.capacity()).sum()
         });
         assert!(
             held <= size.next_multiple_of(2048),
