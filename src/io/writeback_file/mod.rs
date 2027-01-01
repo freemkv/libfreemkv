@@ -405,7 +405,12 @@ impl WritebackFile {
     /// not a container's committed close.
     pub(crate) fn flush_stoppable(&mut self) -> io::Result<()> {
         let halt = self.halt.clone();
-        self.flush_with(halt.as_ref())
+        self.flush_with(halt.as_ref())?;
+        // With no flusher a Stop only ends the waits: the caller must not go on.
+        match halt {
+            Some(h) => h.check().map_err(io::Error::from),
+            None => Ok(()),
+        }
     }
 
     // Everything written handed to the flusher and made durable, if one runs. After a Stop
