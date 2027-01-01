@@ -1992,3 +1992,35 @@ fn a_drive_that_dies_in_the_prefetch_walk_is_asked_no_more() {
     let after = cdbs[second + 1..].iter().filter(|c| is_read10(c)).count();
     assert!(after <= 10, "{after} reads after the drive died");
 }
+
+// A root list cut before the AACS folder: the drive scan and identify look at the content.
+#[test]
+fn a_live_disc_with_a_cut_root_list_is_not_taken_as_clear() {
+    use crate::test_util::{BdFile, encrypted_bd_image, unit_key_ro};
+    let uk_ro = unit_key_ro(crate::aacs::mkb::AacsVersion::V10, &[[0xEE; 16]], &[1]);
+    let disc_of = |key: Option<[u8; 16]>| {
+        let files = [BdFile::new("BDMV/STREAM/00001.m2ts", 999, key)];
+        let img = encrypted_bd_image(&files, &uk_ro);
+        let (start, sectors) = img.files[0];
+        let at = start as usize * 2048;
+        let mut mem = bd_disc(None);
+        mem.put_bytes(
+            PART_START + 5_000,
+            &img.image[at..at + sectors as usize * 2048],
+        );
+        let mut icb = [0u8; 2048];
+        mem.read_sectors(PART_START + 10, 1, &mut icb, false)
+            .expect("root");
+        icb[56..64].copy_from_slice(&(1u64 << 20).to_le_bytes());
+        mem.put_bytes(PART_START + 10, &icb);
+        mem
+    };
+    for (key, encrypted) in [(Some([7; 16]), true), (None, false)] {
+        let mut rig = Rig::new(disc_of(key), |_| {});
+        let id = Disc::identify(&mut rig.drive).expect("identify");
+        assert_eq!(id.encrypted, encrypted, "identify");
+        let mut rig = Rig::new(disc_of(key), |_| {});
+        let disc = Disc::scan(&mut rig.drive, &with_hc()).expect("scan");
+        assert_eq!(disc.encrypted, encrypted, "scan");
+    }
+}

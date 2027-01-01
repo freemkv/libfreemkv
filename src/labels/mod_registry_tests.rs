@@ -205,3 +205,9 @@ fn select_result_skips_empty_and_handles_none() {
     let none: Vec<(&'static str, ParseResult)> = Vec::new();
     assert!(select_result(&none).is_none());
 }
+
+// A name may be huge: its words come one at a time. A collected list knows its length.
+#[test]
+fn name_words_are_not_collected() {
+    assert_eq!(name_words(&"a.".repeat(1000)).size_hint().1, None);
+}

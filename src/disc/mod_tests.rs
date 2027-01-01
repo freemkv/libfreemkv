@@ -7312,3 +7312,35 @@ fn scrambled_packs_in_a_lost_sample_do_not_refuse_the_image() {
     );
     assert!(!disc.css_uncracked());
 }
+
+// A BD clip's units are counted from its first sector: a later extent starts mid-unit.
+#[test]
+fn a_later_extent_is_sampled_on_the_files_unit_grid() {
+    use crate::test_util::{BdFile, encrypted_bd_image, unit_key_ro};
+    use crate::udf::fixture::{DirSpec, MemDisc, PART_START};
+    use crate::udf::fixture::{build_udf_skeleton, file_ads, lay_dir};
+    let uk_ro = unit_key_ro(crate::aacs::mkb::AacsVersion::V10, &[[0xEE; 16]], &[1]);
+    let files = [BdFile::new("BDMV/STREAM/00001.m2ts", 282, Some([7; 16]))];
+    let img = encrypted_bd_image(&files, &uk_ro);
+    let at = img.files[0].0 as usize * 2048;
+    let wire = &img.image[at..at + 282 * 2048];
+    let dir = |name: &str, icb, files, subdirs| DirSpec {
+        name: name.to_string(),
+        icb_lba: icb,
+        dir_data_lba: icb + 1,
+        files,
+        subdirs,
+    };
+    let ads = [(5000, 100 * 2048), (7000, 182 * 2048)];
+    let clip = file_ads("00001.m2ts", 46, &ads, true);
+    let stream = dir("STREAM", 14, vec![clip], vec![]);
+    let bdmv = dir("BDMV", 12, vec![], vec![stream]);
+    let root = dir("", 10, vec![], vec![bdmv]);
+    let mut disc = MemDisc::new();
+    build_udf_skeleton(&mut disc, 10);
+    lay_dir(&mut disc, &root);
+    disc.put_bytes(PART_START + 5000, &wire[..100 * 2048]);
+    disc.put_bytes(PART_START + 7000, &wire[100 * 2048..]);
+    let fs = crate::udf::read_filesystem(&mut disc).expect("fs");
+    assert!(aacs_hidden_content(&mut disc, &fs, None).unwrap());
+}

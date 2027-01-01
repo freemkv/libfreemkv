@@ -1357,23 +1357,34 @@ fn a_jar_beside_a_bad_sector_costs_a_few_failed_reads() {
         .collect();
     entries.push(("assets/bg.png".to_string(), vec![7; 200 * 1024]));
     let jar = stored_zip_of(&entries);
-    let read_around = |sector: u32| {
-        let (disc, udf) = disc_with_jar(jar.clone());
-        let mut disc = FaultyDisc::new(disc, &[PART_START + 4000 + sector], counted, 0);
+    let read_around = |jar: &[u8], sectors: &[u32]| {
+        let (disc, udf) = disc_with_jar(jar.to_vec());
+        let at: Vec<u32> = sectors.iter().map(|s| PART_START + 4000 + s).collect();
+        let mut disc = FaultyDisc::new(disc, &at, counted, 0);
         let mut classes = 0;
         let _: Option<()> = visit_jars(&mut disc, &udf, |_, jar| {
             for_each_class_budgeted(jar?, &mut unbounded(), |_, _| classes += 1);
             None
         });
-        // The whole read, then the jar's own cap.
-        let failed = FAILED.with(|n| n.replace(0));
-        assert!(failed <= 5, "{failed}");
-        classes
+        (classes, FAILED.with(|n| n.replace(0)))
     };
-    assert_eq!(read_around(20), 200);
+    let (classes, failed) = read_around(&jar, &[20]);
+    assert!(failed <= 5, "{failed}");
+    assert_eq!(classes, 200);
     // Under the classes: those on the sector are lost, no more.
-    let classes = read_around(3);
+    let (classes, failed) = read_around(&jar, &[3]);
+    assert!(failed <= 5, "{failed}");
     assert!((100..200).contains(&classes), "{classes}");
+
+    let mut entries: Vec<(String, Vec<u8>)> = (0..2000)
+        .map(|n| (format!("com/dbp/C{n}.class"), MINIMAL_CLASS.to_vec()))
+        .collect();
+    entries.push(("assets/bg.png".to_string(), vec![7; 200 * 1024]));
+    let bad: Vec<u32> = (0..20).map(|n| 2 * n + 1).collect();
+    let (classes, failed) = read_around(&stored_zip_of(&entries), &bad);
+    // The whole read, then the jar's own cap.
+    assert_eq!(failed, 5);
+    assert!(classes > 0, "{classes}");
 }
 
 #[test]

@@ -678,9 +678,16 @@ fn a_key_file_that_lost_its_last_sector_gives_way_to_its_copy() {
         .expect("a copy")
     };
     assert!(read(&lost, Ok(whole.clone())) == whole);
+    // 60 units: the last key lies in the third sector.
+    let mut block = vec![5u8; 4096];
+    block[..2].copy_from_slice(&60u16.to_be_bytes());
+    let many = [head.clone(), block].concat();
+    let mut cut = many.clone();
+    cut[4096..].fill(0);
+    assert!(read(&cut, Ok(many.clone())) == many);
     // Padding behind a whole key block is no loss: the duplicate is not asked.
     let padded = [head, keys, zeros.clone(), zeros].concat();
-    assert!(read(&padded, Ok(lost.clone())) == padded);
+    assert!(read(&padded, Ok(whole.clone())) == padded);
     let missing = Error::UdfNotFound {
         path: String::new(),
     };

@@ -1205,3 +1205,11 @@ fn a_cut_title_is_not_scored_by_its_length() {
     let hint = crate::labels::resolve_feature_hint(&mut disc, &udf, None, &[title]);
     assert_eq!(hint, None);
 }
+
+// A cut playlist that wins is longer still when whole: the hint stands.
+#[test]
+fn a_cut_winner_keeps_its_hint() {
+    let (mut disc, udf) = two_candidates(cut_mpls(7000, 2), build_mpls(600, 2));
+    let hint = resolve(&mut disc, &udf, &[]);
+    assert_eq!(hint.and_then(|h| h.playlist_id), Some(800));
+}

@@ -5302,6 +5302,31 @@ fn a_seed_that_lacks_an_index_key_is_not_enough() {
     assert_eq!(code(got), E7026);
 }
 
+// A seed holding every key the segment table names is enough.
+#[test]
+fn a_seed_with_every_index_key_is_used() {
+    let fx = fmts_fixture();
+    let calls = Calls::default();
+    let mut source = fmts_online(&calls);
+    source.keys = vec![K1, K2];
+    let seed = resolve(&fx, KeyScope::Titles(vec![2]), &[source]).expect("the seed");
+    let opts = AcquireOptions {
+        seed: Some(&seed),
+        ..Default::default()
+    };
+    let set = resolve_with(
+        &fx,
+        &mut fx.source(),
+        KeyScope::Titles(vec![2]),
+        &[Spec::keydb(&[K1, K2], &calls)],
+        opts,
+        &FakeClock::default(),
+    )
+    .expect("the seed is enough");
+    assert_eq!(set.status().forensic, ForensicState::Resolved);
+    assert_eq!(set.0.fmts_keys, [F1, F2]);
+}
+
 // A clear unit whose flag is stale is kept when two extents split it: its sync bytes show it.
 #[test]
 fn an_image_copy_keeps_a_stale_flagged_unit_split_between_extents() {
