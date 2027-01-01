@@ -111,3 +111,12 @@ fn a_failed_open_keeps_what_was_seen_meanwhile() {
     mark.put_back(before);
     assert_eq!(mark.answer("ioreg:8", Absent, t0), Absent);
 }
+
+#[test]
+fn only_the_drive_held_now_is_held() {
+    let t0 = Instant::now();
+    let mut mark = held(true, t0);
+    assert!(mark.holds("disk4") && mark.holds("ioreg:1") && !mark.holds("disk9"));
+    mark.release(t0);
+    assert!(!mark.holds("disk4"));
+}

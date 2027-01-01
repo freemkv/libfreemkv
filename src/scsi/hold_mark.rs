@@ -47,6 +47,11 @@ impl HoldMark {
         self.names.iter().any(|n| n == name)
     }
 
+    /// Whether `name` is the drive this process holds now.
+    pub(crate) fn holds(&self, name: &str) -> bool {
+        self.released.is_none() && self.is_called(name)
+    }
+
     // `diskN` goes to the next disc once its drive is held; a registry name is never reused.
     fn is_same(&self, names: &[String]) -> bool {
         let registry = |n: &&String| n.starts_with("ioreg:");

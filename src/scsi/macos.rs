@@ -595,8 +595,12 @@ pub(super) fn names_of(path: &str) -> Vec<String> {
     let mut names = vec![path.to_string()];
     if let Ok(bsd) = bsd_name_of(Path::new(path)) {
         names.push(bsd.to_string());
-        let ours = hold().names_with(bsd);
-        names.extend(ours.into_iter().filter(|n| n.starts_with("ioreg:")));
+        let mark = hold();
+        let ours = mark.names_with(bsd).into_iter();
+        let ours = ours.filter(|n| n.starts_with("ioreg:"));
+        // A held drive shows no disk, so its `diskN` is another's if it is listed at all.
+        let at = if mark.holds(bsd) { 0 } else { names.len() };
+        drop(names.splice(at..at, ours));
     }
     names
 }
