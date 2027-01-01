@@ -2088,6 +2088,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
             if let Some(last) = self.last_pts_ticks.get_mut(&track_idx) {
                 *last = (*last).min(limit);
             }
+            self.drop_damaged_cues(track_idx, limit);
         }
         // Tally this KEPT picture's measured scan type for the whole-stream
         // FlagInterlaced majority (dropped-by-mark frames must not count). A
@@ -2224,6 +2225,27 @@ impl<W: Write + Seek> MkvMuxer<W> {
         }
     }
 
+    // Timestamps of `track_idx` above `limit` proved damaged: drop their cues. The damage is at
+    // most some tens of blocks old, so only the newest cues are looked at.
+    fn drop_damaged_cues(&mut self, track_idx: usize, limit: i64) {
+        const NEWEST: usize = 1024;
+        let track = track_idx + 1;
+        let from = self.cues.len().saturating_sub(NEWEST);
+        let newest = self.cues.split_off(from);
+        self.cues.extend(
+            newest
+                .into_iter()
+                .filter(|c| c.track != track || c.timestamp_ticks <= limit),
+        );
+        if track_idx == self.primary_video_track.unwrap_or(0) {
+            self.last_key_cue_ticks = self.cues[from..]
+                .iter()
+                .rev()
+                .find(|c| c.track == track)
+                .map(|c| c.timestamp_ticks);
+        }
+    }
+
     // The muxed runtime: the latest block end of any track.
     fn runtime_ticks(&self) -> i64 {
         self.max_block_ticks.iter().copied().max().unwrap_or(0)
@@ -2273,21 +2295,27 @@ impl<W: Write + Seek> MkvMuxer<W> {
         // the `as u64` write; clamp to t=0 instead of corrupting the timeline.
         let pts_ticks = (raw_ticks - base).max(0);
 
-        // Strictly-monotonic timestamps: nudge a truncated/backward tick to prev+1. Video
-        // stamped with PTS is EXEMPT (B-frames step back). Every other track must rise from
-        // its last GOOD timestamp: a damaged one far ahead pins nothing behind it.
+        // Nudge a truncated/backward tick to prev+1, from the last GOOD one. PTS-stamped video
+        // is EXEMPT (B-frames step back). A second video track keeps its timestamps, but its
+        // damage must not set the runtime.
         let is_vfw = matches!(self.vfw_dts.get(track_idx), Some(Some(_)));
         let reordered = is_video && !is_vfw;
         let mut prev = self.last_pts_ticks.get(&track_idx).copied();
-        if !reordered && let Some((_, blocks)) = self.jumps.get_mut(track_idx) {
+        let primary = Some(track_idx) == self.primary_video_track;
+        if !(reordered && primary)
+            && let Some((_, blocks)) = self.jumps.get_mut(track_idx)
+        {
             let second = NS_PER_SEC / TIMESTAMP_SCALE_NS;
             let good = blocks.push(pts_ticks, second);
-            if let (Some(limit), Some(end)) = (good, self.max_block_ticks.get_mut(track_idx)) {
-                *end = (*end).min(limit.max(0));
-            }
             // Without a clear return the block still never waits for one far ahead.
             let near = |p: &i64| p.saturating_sub(pts_ticks) <= TS_JUMP_SECS * second;
             prev = good.or(prev.filter(near));
+            if let Some(limit) = good {
+                if let Some(end) = self.max_block_ticks.get_mut(track_idx) {
+                    *end = (*end).min(limit.max(0));
+                }
+                self.drop_damaged_cues(track_idx, limit.max(0));
+            }
         }
         let pts_ticks = block_ts(reordered, prev, pts_ticks);
 
