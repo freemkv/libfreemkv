@@ -13,6 +13,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 // and properties kept per prefix.
 const MAX_CTRM_LABELS: usize = 4096;
 const MAX_PROPS_PER_PREFIX: usize = 64;
+// Menu entries kept per slot: a real slot has one per language.
+const MAX_ENTRIES_PER_SLOT: usize = 64;
 
 /// Cheap signature check: a CTRM disc ships `menu_base.prop` and/or
 /// `language_streams.txt` inside a `/BDMV/JAR/*` archive.
@@ -68,21 +70,31 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
 // language_streams.txt has the stream types, menu_base the button names, and what only a
 // name says (SDH, a descriptive or score track).
 fn merge(ls: Vec<StreamLabel>, mb: Vec<StreamLabel>) -> Vec<StreamLabel> {
-    // Match by stream number + type (first menu_base entry wins).
-    let mut mb_first: HashMap<(StreamLabelType, u16), &StreamLabel> = HashMap::new();
+    // Match by stream number + type: the first menu_base entry wins, unless it states another
+    // language.
+    let mut mb_at: HashMap<(StreamLabelType, u16), Vec<&StreamLabel>> = HashMap::new();
     for m in &mb {
-        mb_first
-            .entry((m.stream_type, m.stream_number))
-            .or_insert(m);
+        let at = mb_at.entry((m.stream_type, m.stream_number)).or_default();
+        if at.len() < MAX_ENTRIES_PER_SLOT {
+            at.push(m);
+        }
     }
     let mut result = ls;
     for label in &mut result {
-        let Some(m) = mb_first.get(&(label.stream_type, label.stream_number)) else {
+        let entry = mb_at
+            .get(&(label.stream_type, label.stream_number))
+            .and_then(|at| {
+                let first = at.first()?;
+                if super::languages_compatible(&label.language, &first.language) {
+                    return Some(first);
+                }
+                // The first speaks of another language: only one that states this one will do.
+                at.iter()
+                    .find(|m| super::languages_agree(&label.language, &m.language))
+            });
+        let Some(m) = entry else {
             continue;
         };
-        if !super::languages_compatible(&label.language, &m.language) {
-            continue;
-        }
         if label.name.is_empty() {
             label.name = m.name.clone();
         }
