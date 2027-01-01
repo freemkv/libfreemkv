@@ -445,7 +445,8 @@ pub(crate) fn encrypted_units_until(
     // starts late or lands in a clear stretch must still yield samples. Without any, key
     // acquisition probes every stream file instead.
     const PROBES_PER_EXTENT: u32 = 8;
-    // Reads with no wanted unit from the start before each further extent gets one probe.
+    // Reads that succeed with no wanted unit, from the start, before each further extent gets
+    // one probe.
     const THIN_AFTER: u32 = 64;
 
     let mut out: Vec<Vec<u8>> = Vec::new();

@@ -145,7 +145,8 @@ pub(crate) fn slipped_ts(chunk: &[u8]) -> bool {
     (on + off) as usize * 2 >= live
 }
 
-// A BD-TS unit only a key opens: CPI-flagged and not clear TS.
+// A BD-TS unit only a key opens: CPI-flagged and not clear TS, on the packet grid or moved off
+// it by a byte slip.
 fn needs_key(unit: &[u8]) -> bool {
     aacs_unit_seed_encrypted(unit, ContentFormat::BdTs) && !clear_ts(unit) && !slipped_ts(unit)
 }

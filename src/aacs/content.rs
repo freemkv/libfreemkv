@@ -390,7 +390,7 @@ pub fn encrypt_unit(unit: &mut [u8], unit_key: &[u8; 16]) -> bool {
 
 /// Remove bus encryption from an aligned unit (AACS 2.0 / UHD).
 /// Bus encryption uses read_data_key, decrypting bytes 16..2048 of each 2048-byte sector.
-/// Test-only unit-granular form; production de-busses via [`decrypt_bus_in_content`].
+/// Test-only unit-granular form; production de-busses by sector with [`decrypt_bus_sectors`].
 #[cfg(test)]
 pub(crate) fn decrypt_bus(unit: &mut [u8], read_data_key: &[u8; 16]) {
     // One key expansion for the whole unit: `read_data_key` is loop-invariant.

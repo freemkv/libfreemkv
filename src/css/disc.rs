@@ -102,9 +102,9 @@ impl DiscKeys {
         let mut titles = BTreeMap::new();
         let mut listed = 0usize;
         let mut unlisted = fs.listing_incomplete();
-        // Sectors the crack scans of all groups share, in eighths: a scan that finds no key costs
-        // eight times one that does.
-        let mut left = super::MAX_TRIES * 8;
+        // The crack scans of all groups share this: `MAX_TRIES` sectors that find no key, or
+        // `FRUITLESS_COST` times as many that do.
+        let mut left = super::MAX_TRIES * FRUITLESS_COST;
         // ICBs already owned: an alias (any name, any group) adds no second owner.
         let mut seen = BTreeSet::new();
         for ((kind, set), mut files) in files {
@@ -669,8 +669,11 @@ fn open_packs(run: &mut [u8], keys: &[[u8; 5]]) -> Result<Option<(Starts, u64)>>
 // Sample batches spread across a group's spans when verifying a borrowed key.
 const SAMPLE_BATCHES: u32 = 8;
 
-// Sectors a group's crack scan may always read, once earlier groups have spent the disc's
-// `MAX_TRIES`. A key it misses is found when the copy reads the group.
+// What a scan that finds no key costs the shared budget, per sector: a scan that finds one costs 1.
+const FRUITLESS_COST: u32 = 8;
+
+// Sectors a group's crack scan may always read, however little of the shared budget is left.
+// A key it misses is found when the copy reads the group.
 const MIN_SCAN: u32 = 1024;
 
 // Samples kept for the second look at locked groups (1 MiB each); later ones are read again.
@@ -743,11 +746,13 @@ fn key_group(
             Err(_) => {}
         }
     }
+    // Not divided by `FRUITLESS_COST`: a group given less than `MAX_TRIES` counts as cut short. So
+    // a disc's fruitless scans may read almost twice `MAX_TRIES`, and `MIN_SCAN` more per group.
     let budget = (*left).clamp(MIN_SCAN, super::MAX_TRIES);
     let scan = super::crack_key_scan(reader, &group.spans, CRACK_BATCH_SECTORS, halt, budget);
     let cost = match scan.outcome {
         super::CrackOutcome::Cracked(_) => scan.tried,
-        _ => scan.tried.saturating_mul(8),
+        _ => scan.tried.saturating_mul(FRUITLESS_COST),
     };
     *left = left.saturating_sub(cost);
     // It stopped at less than a lone group's budget: what it did not find proves nothing.

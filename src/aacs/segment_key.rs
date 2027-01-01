@@ -15,6 +15,9 @@
 /// Bytes of the fixed file header.
 pub const HEADER_LEN: usize = 8;
 
+// Bytes of the sub-header each record starts with.
+const RECORD_HEADER_LEN: usize = 8;
+
 /// The on-disc segment-key table container. Borrows the file bytes; a record is
 /// looked up by the 16-bit variant selector.
 #[derive(Clone, Copy)]
@@ -98,7 +101,8 @@ impl<'a> SegmentKeyTable<'a> {
     /// sub-header stripped. The internal layout of these bytes is not yet
     /// reversed (see module docs).
     pub fn record_payload(&self, selector: u16) -> Option<&'a [u8]> {
-        self.record(selector).and_then(|r| r.get(HEADER_LEN..))
+        self.record(selector)
+            .and_then(|r| r.get(RECORD_HEADER_LEN..))
     }
 }
 

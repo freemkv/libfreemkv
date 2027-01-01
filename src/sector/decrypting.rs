@@ -38,22 +38,20 @@ pub struct DecryptingSectorSource<S: SectorSource> {
     unit_base: Option<u32>,
     /// Encrypted-content map: every stream file's sorted/merged `(start_lba,
     /// sector_count)` (e.g. [`Disc::stream_content_ranges`](crate::Disc::stream_content_ranges)).
-    /// When `Some`, a unit outside these ranges is clear and passed through
-    /// untouched: never decrypted, verified, or counted as loss. `None` means
-    /// the caller reads only encrypted content, so every unit is content.
+    /// When `Some`, an AACS unit outside these ranges is clear and passed through
+    /// untouched: never decrypted, verified, or counted as loss. `None`: every unit is
+    /// content. A CSS pack goes by its own scramble flag, whatever the ranges.
     content_ranges: Option<Arc<[(u32, u32)]>>,
-    /// Proactive AACS key map (see [`crate::decrypt::AacsKeyMap`]). When set, the
-    /// caller resolved one key per CPS unit / segment UP FRONT, so this read
-    /// decrypts each aligned unit with its MAPPED key and TRUSTS it — no per-unit
-    /// `is_clean` verdict, no key-server storm. `None` is a clear / CSS source
-    /// (CSS self-descrambles in `decrypt_sectors`); an AACS source without a map
-    /// is a bug and fails loud on the first unit (AACS decrypts only via the map).
+    /// The AACS key map (see [`crate::decrypt::AacsKeyMap`]): each aligned unit is decrypted
+    /// with its mapped key. A unit-key range is trusted; forensic units are checked one by one.
+    /// `None` is a clear or CSS source (CSS self-descrambles in `decrypt_sectors`); AACS
+    /// content read without a map fails loud on the first unit.
     key_map: Option<Arc<crate::decrypt::AacsKeyMap>>,
     /// The key set's on-arrival proof for pieces `resolve` could not prove up front
     /// (KU §2.4). `None` for every reader not built by a `KeyRing`.
     arrival: Option<Box<crate::keys::Arrival>>,
-    /// What this reader lost so far: damaged AACS data it blanked, and CSS packs of a hidden VOB
-    /// it left scrambled (see [`blanked_units`](Self::blanked_units)).
+    /// What this reader lost so far: encrypted data it blanked, and CSS packs of a whole-disc
+    /// read it left scrambled (see [`blanked_units`](Self::blanked_units)).
     blanked: BlankTally,
     /// The run that also hears of each blanked unit (`UnitBlanked`, `Stats`).
     ctx: Option<crate::ctx::Ctx>,
@@ -395,11 +393,12 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
         Ok(())
     }
 
-    /// Restrict decrypt to every stream file's extents (e.g.
+    /// Restrict AACS decryption to every stream file's extents (e.g.
     /// [`Disc::stream_content_ranges`](crate::Disc::stream_content_ranges),
     /// not the title-only [`Disc::encrypted_content_ranges`](crate::Disc::encrypted_content_ranges)).
-    /// Units outside pass through untouched, never TS-sync checked. Every reader
-    /// built by `KeyRing::decrypting` sets this; a bare decorator reads everything.
+    /// AACS units outside pass through untouched, never TS-sync checked. A CSS pack is
+    /// descrambled by its own scramble flag, inside the ranges or not. Every reader built by
+    /// `KeyRing::decrypting` sets this; a bare decorator reads everything.
     pub fn with_content_ranges(mut self, ranges: Arc<[(u32, u32)]>) -> Self {
         self.content_ranges = Some(ranges);
         self
@@ -429,8 +428,9 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
     }
 
     /// Encrypted data this reader lost so far, in 6144-byte AACS units, rounded up (a pack is a
-    /// third of one): damaged data blanked (zero-filled), which no key can open, and CSS packs
-    /// of a VOB missing from a damaged file list, left scrambled. The rip carries on past both.
+    /// third of one): AACS data and, in a DVD title read, CSS packs that no key opens, blanked
+    /// (zero-filled); and, in a whole-disc read, CSS packs no key was found for, left scrambled.
+    /// The rip carries on past both.
     pub fn blanked_units(&self) -> u64 {
         self.blanked.0.units()
     }
@@ -568,9 +568,9 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
             proven = arrival.process(&mut self.inner, lba, &mut buf[..n], unit_keys, only)?;
         }
 
-        // Proactive map path (storm-free mux): keys were resolved per unit up front,
-        // so decrypt with the mapped key and trust it (no per-unit `is_clean`). A
-        // resolver gap fails loud; bad TS and units outside content extents pass through.
+        // Map path: keys were resolved up front, so each unit opens with its mapped key; only
+        // forensic units are checked (`apply_aacs_map`). A resolver gap fails loud; units outside
+        // the content extents pass through.
         if let Some(map) = self.key_map.clone()
             && matches!(
                 self.keys,

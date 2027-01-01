@@ -139,11 +139,12 @@ pub(crate) fn starts_blank(file: &[u8]) -> bool {
 
 /// Walk an AACS role's candidate paths, returning the first that reads and is not blank.
 ///
-/// `/AACS/DUPLICATE/` copies every managed file. A missing candidate, a failed read (`DiscRead`,
-/// or `IoError`: an image's bad range) and a copy whose first sector is all zeros, as a lost one
-/// is in an image, move on to the next. With none left the answer is the `IoError`, else the
-/// first blank copy, else the `DiscRead`, else `AacsNoKeys`. A Stop or a dead bus ends the walk
-/// at once, as does any other error unless a blank copy is in hand.
+/// `/AACS/DUPLICATE/` copies every managed file. A missing candidate, a `DiscRead`, an `IoError`
+/// and a copy whose first sector is all zeros, as a lost one is in an image, move on to the next.
+/// With none left the answer is the `IoError` (an image's bad range, or a dead drive, which fails
+/// every copy), else the first blank copy, else the `DiscRead`, else `AacsNoKeys`. A Stop, a gone
+/// source or a transport failure the drive reports ends the walk at once, as does any other
+/// error unless a blank copy is in hand.
 pub(crate) fn read_first<S, F>(candidates: &[S], mut read: F) -> crate::error::Result<Vec<u8>>
 where
     S: AsRef<str>,

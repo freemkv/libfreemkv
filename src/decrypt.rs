@@ -153,9 +153,9 @@ fn fans_out(units: usize, threads: usize) -> bool {
     threads > 1 && units >= PARALLEL_MIN_UNITS
 }
 
-/// Resolved decryption state from disc scanning.
-/// Passed to `decrypt_sectors()` — the caller doesn't need to know
-/// which encryption scheme is in use.
+/// Resolved decryption state. [`decrypt_sectors`] takes it for clear and CSS content alike. AACS
+/// content is read through a [`KeyRing`](crate::keys::KeyRing)'s reader: `decrypt_sectors`
+/// refuses `Aacs` with `DecryptFailed`.
 #[derive(Clone)]
 pub enum DecryptKeys {
     /// No encryption on this disc.
@@ -502,9 +502,9 @@ pub(crate) fn span_in_content_ranges(lba: u32, count: u32, ranges: &[(u32, u32)]
     }
 }
 
-// AACS scheme step: apply `map`'s per-unit keys to `buf`, in-place — no key trial; the one
-// `is_clean` verdict is `Phase::Verify`'s keep-or-restore. An encrypted unit no range
-// covers is refused here.
+// AACS scheme step: apply `map`'s per-unit keys to `buf`, in place. `Phase::All` is trusted; an
+// Even/Odd unit that is not clean is blanked, or the read refused when its key looks wrong;
+// `Verify` keeps or restores. An encrypted unit no range covers is refused.
 fn apply_aacs_map(
     buf: &mut [u8],
     keys: &DecryptKeys,
