@@ -2001,3 +2001,69 @@ fn a_phased_map_gives_each_stretch_to_the_last_starting_range() {
         assert_eq!(map.anchors, anchors, "{ranges:?}");
     }
 }
+
+#[test]
+fn a_mapped_hddvd_read_counts_blanked_units_not_packs() {
+    let kt = [0x61; 16];
+    let (_, mut enc) = hd_buf(9, 2, &kt);
+    let map = AacsKeyMap::from_ranges(vec![(0, 100, 0)]);
+    let n = decrypt_sectors_mapped_in_content(&mut enc, &hd_keys(&[(2, kt)]), 0, &map, None);
+    assert_eq!(n.unwrap(), 1);
+}
+
+// A clear BD-TS unit under a stale CPI flag; `broken` damages one packet's sync.
+fn stale_unit(broken: bool) -> Vec<u8> {
+    let mut unit = vec![0x11u8; crate::aacs::content::ALIGNED_UNIT_LEN];
+    for p in unit.chunks_mut(192) {
+        p[4] = 0x47;
+    }
+    unit[0] |= 0xC0;
+    if broken {
+        unit[5 * 192 + 4] = 0x9D;
+    }
+    unit
+}
+
+fn bd_keys() -> DecryptKeys {
+    DecryptKeys::Aacs {
+        unit_keys: vec![(0, [0x42; 16])],
+        format: crate::disc::ContentFormat::BdTs,
+    }
+}
+
+#[test]
+fn a_damaged_stale_flagged_unit_is_blanked_and_counted() {
+    let mut buf = stale_unit(true);
+    let map = AacsKeyMap::from_ranges(vec![(0, 3, 0)]);
+    let n = decrypt_sectors_mapped_in_content(&mut buf, &bd_keys(), 0, &map, None);
+    assert_eq!(n.unwrap(), 1);
+    assert!(buf.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn damaged_stale_flagged_units_are_no_wrong_key() {
+    let unit = stale_unit(true);
+    let mut buf = unit.repeat(4);
+    let map = AacsKeyMap::from_ranges_phased(vec![(0, 12, 0, Phase::Even)]);
+    let n = decrypt_sectors_mapped_in_content(&mut buf, &bd_keys(), 0, &map, None);
+    assert_eq!(n.unwrap(), 2);
+    for (u, got) in buf.chunks(unit.len()).enumerate() {
+        if u % 2 == 0 {
+            assert!(got.iter().all(|&b| b == 0), "unit {u}");
+        } else {
+            assert!(got == unit, "unit {u}");
+        }
+    }
+}
+
+#[test]
+fn a_hole_in_a_stale_flagged_unit_is_not_decrypted() {
+    let mut buf = stale_unit(false);
+    buf[2048..4096].fill(0);
+    let mut want = buf.clone();
+    want[0] &= 0x3F;
+    let map = AacsKeyMap::from_ranges(vec![(0, 3, 0)]);
+    let n = decrypt_sectors_mapped_in_content(&mut buf, &bd_keys(), 0, &map, None);
+    assert_eq!(n.unwrap(), 0);
+    assert!(buf == want);
+}

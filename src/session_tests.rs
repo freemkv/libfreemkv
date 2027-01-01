@@ -579,3 +579,17 @@ fn a_stop_ends_the_folder_probe() {
     assert!(matches!(got, Err(Error::Halted)), "{got:?}");
     assert_eq!(reader.1, 0);
 }
+
+// A sample point that does not read is passed over, not taken for the end of the title.
+#[test]
+fn an_encrypted_title_behind_a_bad_point_keeps_the_verdict() {
+    let disc = disc_with_titles(&[(1_000, 900), (9_000, 300)]);
+    assert!(verdict(
+        disc,
+        vec![
+            (1_000, 900, Kind::Clear),
+            (9_000, 120, Kind::Unreadable),
+            (9_120, 180, Kind::Encrypted),
+        ]
+    ));
+}

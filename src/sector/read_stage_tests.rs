@@ -1439,3 +1439,24 @@ fn a_lost_drive_keeps_its_own_error() {
         }
     }
 }
+
+// A skip names the first sector that was zero-filled, not the batch's first.
+#[test]
+fn a_recover_skip_names_the_lba_that_failed() {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rec = seen.clone();
+    let ctx = Ctx::default().with_events(std::sync::Arc::new(move |e: &Event<'_>| {
+        if let Event::SectorSkipped { lba } = *e {
+            rec.lock().unwrap().push(lba);
+        }
+    }));
+    let mut reader = RecordingReader {
+        capacity: 60,
+        bad_sector: 40,
+        log: Default::default(),
+    };
+    let mut walk = walk_over(60, ReadPolicy::Recover { batch: 60 }, 3, &ctx);
+    assert!(walk.next(&mut reader, &mut Vec::new()).unwrap());
+    assert_eq!(*seen.lock().unwrap(), vec![39]);
+    assert_eq!(walk.loss().bytes(), 21 * 2048);
+}

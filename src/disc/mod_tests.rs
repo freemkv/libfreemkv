@@ -6827,3 +6827,15 @@ fn mkv_staging_ranges_mount_by_a_backup_anchor() {
     let r = disc.mkv_staging_ranges(&mut src, &[]).expect("scope");
     assert!(covers(&r, 9_999), "the anchor it mounted by");
 }
+
+// KA9: with no captured hash the disc is named by the one derived from Unit_Key_RO.inf.
+#[test]
+fn aacs_disc_hash_is_derived_when_none_was_captured() {
+    let mut disc = make_test_disc(1_000, "UHD");
+    disc.aacs = Some(AacsState {
+        disc_hash: String::new(),
+        uk_ro: vec![1u8; 64].into(),
+        ..aacs_empty()
+    });
+    assert_eq!(disc.aacs_disc_hash().len(), 40);
+}

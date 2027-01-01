@@ -4438,3 +4438,57 @@ fn a_keyed_folder_copy_of_a_cut_stream_folder_is_incomplete_not_refused() {
         .expect("a folder copy finishes");
     assert!(!res.complete);
 }
+
+// A unit blanked by a read that then fails is counted by the read that repeats it, once.
+#[test]
+fn a_unit_blanked_in_a_failed_read_is_counted_once() {
+    let mut fx = two_units();
+    let calls = Calls::default();
+    let set = resolve(&fx, KeyScope::WholeDisc, &[Spec::keydb(&[K1, K2], &calls)]).unwrap();
+    damage_seed(&mut fx, 0, 8);
+    let b = fx.file(1).0;
+    assert!(b > fx.file(0).0);
+    let src = fx.source();
+    src.kill(b + 1, b + 2);
+    let mut w = set.whole_disc_reader(&fx.disc, src, None).unwrap();
+    let from = fx.unit(0, 7);
+    let count = (b + 3 - from) as u16;
+    let mut buf = vec![0u8; usize::from(count) * 2048];
+    let got = w.read_sectors(from, count, &mut buf, false);
+    assert!(matches!(got, Err(Error::DiscRead { .. })), "{got:?}");
+    read(&mut w, &fx, 0, 8, 1).unwrap();
+    assert_eq!(w.blanked_units(), 1);
+}
+
+// KA9: a capture with no hash is named by the one derived from its title-key file.
+#[test]
+fn a_title_stop_names_the_disc_by_its_derived_hash() {
+    let mut fx = fixture(
+        &[stream(1, 10, Some(K1)), stream(2, 10, Some(K2))],
+        2,
+        &[&[0, 1]],
+    );
+    fx.disc.aacs.as_mut().unwrap().disc_hash = String::new();
+    let (b, n) = fx.file(1);
+    let mut src = fx.source();
+    src.kill(b, b + n);
+    let calls = Calls::default();
+    let set = resolve_with(
+        &fx,
+        &mut src,
+        KeyScope::WholeDisc,
+        &[Spec::keydb(&[K1], &calls)],
+        AcquireOptions::default(),
+        &FakeClock::default(),
+    )
+    .unwrap();
+    src.heal();
+    let derived = fx.disc.media_id().disc_hash;
+    let want = crate::hex::strip_hex_prefix(&derived);
+    assert!(!want.is_empty());
+    let mut r = set.title_reader(&fx.disc, 0, src).unwrap();
+    match read(&mut r, &fx, 1, 0, 1) {
+        Err(Error::NoDiscKey { disc_hash }) => assert_eq!(disc_hash, want),
+        other => panic!("expected E7022, got {:?}", other.err()),
+    }
+}

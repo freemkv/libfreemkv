@@ -313,3 +313,20 @@ fn the_dump_marks_other_angles_dropped() {
         assert!(row.contains(want), "{row}");
     }
 }
+
+// The side file is bounded in bytes too: a frame past the bound ends its track's capture.
+#[test]
+fn opening_capture_is_bounded_in_bytes() {
+    let path = std::env::temp_dir().join(format!("fmk-diag-bytes-{}.bin", std::process::id()));
+    let file = std::fs::File::create(&path).unwrap();
+    let mut cap = OpeningCapture {
+        file,
+        counts: vec![0; 2],
+    };
+    cap.record(0, 0, true, &vec![0u8; 33 << 20]);
+    cap.record(1, 0, false, b"y");
+    let len = std::fs::metadata(&path).unwrap().len();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(cap.counts, vec![OPENING_FRAMES_PER_TRACK, 1]);
+    assert_eq!(len, 15);
+}
