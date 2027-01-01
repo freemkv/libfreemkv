@@ -643,8 +643,8 @@ impl<I: Send + 'static, R: Send + 'static> Pipeline<I, R> {
             progress: _,
             op: _,
         } = self;
-        // Explicit drop, although the destructure already drops `tx`
-        // at end-of-scope. Being explicit keeps the intent obvious.
+        // Needed before the join: `tx` is a local now and would live to the end of this
+        // function, and the consumer ends only once the last sender is gone.
         drop(tx);
         match handle.join() {
             Ok(result) => result,

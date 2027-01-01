@@ -35,13 +35,13 @@ impl FolderClaim {
         }
     }
 
-    fn held(&self) -> Option<ArtifactLock> {
+    fn take_lock(&self) -> Option<ArtifactLock> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     // The folder holds files of this copy now: they keep a second one out.
     fn release(&self) {
-        if let Some(lock) = self.held() {
+        if let Some(lock) = self.take_lock() {
             remove_claim(lock);
         }
     }
@@ -50,7 +50,7 @@ impl FolderClaim {
 impl Drop for FolderClaim {
     // After a Stop the folder may not answer: wait only briefly.
     fn drop(&mut self) {
-        if let Some(lock) = self.held() {
+        if let Some(lock) = self.take_lock() {
             crate::io::bounded::close_aside(move || remove_claim(lock));
         }
     }

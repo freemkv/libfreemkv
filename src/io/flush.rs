@@ -310,7 +310,6 @@ pub(crate) fn durable_sync_file_with(
         );
     }
     // The final flush; while it is blocked, a sampled counter (NFS) is progress too.
-    let reported = done;
     let (f, o) = (file.clone(), ops.clone());
     let finished = bounded_syscall_stall(
         halt,
@@ -326,7 +325,7 @@ pub(crate) fn durable_sync_file_with(
         move || o.finish(&f),
     );
     finished.map_err(|e| wait_failure(e, "final flush"))??;
-    if done < len || (len == 0 && reported == 0) {
+    if done < len || len == 0 {
         on_progress(len, len);
     }
     Ok(())
