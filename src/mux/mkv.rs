@@ -740,6 +740,10 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// only on a keyframe from the primary video track). `finish()` fails on `frame_count == 0`
     /// and logs this count; a PARTIAL drop is only logged.
     dropped_pre_cluster: u64,
+    /// Audio and subtitles from between a clip's IN and its first usable keyframe, held until
+    /// that keyframe opens a cluster.
+    pre_key: VecDeque<HeldBlock>,
+    pre_key_bytes: usize,
     /// Dependent-view units (BlockAdditional) dropped because the track declares no mapping.
     additionals_dropped: u64,
     /// Ticks the timeline origin sits before the first video keyframe.
@@ -1839,6 +1843,8 @@ impl<W: Write + Seek> MkvMuxer<W> {
             cues_thinned: false,
             frame_count: 0,
             dropped_pre_cluster: 0,
+            pre_key: VecDeque::new(),
+            pre_key_bytes: 0,
             additionals_dropped: 0,
             origin_lead_ticks: 0,
             subtitle_open_end: TrackMap::new(),
@@ -2255,6 +2261,19 @@ impl<W: Write + Seek> MkvMuxer<W> {
         self.max_block_ticks.iter().copied().max().unwrap_or(0)
     }
 
+    // Holds a block that precedes the first keyframe; past the cap the oldest are dropped.
+    fn hold_before_key(&mut self, held: HeldBlock) {
+        self.pre_key_bytes += held.data.len();
+        self.pre_key.push_back(held);
+        while self.pre_key_bytes > DTS_HOLD_CAP_BYTES || self.pre_key.len() > DTS_HOLD_CAP_FRAMES {
+            let Some(old) = self.pre_key.pop_front() else {
+                break;
+            };
+            self.pre_key_bytes -= old.data.len();
+            self.dropped_pre_cluster += 1;
+        }
+    }
+
     // Write one kept frame's block. On a VfW track the block carries the frame's DTS.
     fn write_block(&mut self, block: BlockRef<'_>) -> io::Result<()> {
         let BlockRef {
@@ -2282,14 +2301,33 @@ impl<W: Write + Seek> MkvMuxer<W> {
         let base = match self.base_pts_ticks {
             Some(b) => b,
             None => {
+                // The marks trimmed pictures ahead of the first usable keyframe: time 0 is
+                // the clip's IN, not that keyframe.
+                let cut = self
+                    .primary_video_track
+                    .is_some_and(|t| self.continuity.dropped_for(&[t]) > 0);
                 if !is_video_key {
-                    // No cluster can open yet: that takes a keyframe on the cluster-driving track
-                    // (the primary video, or track 0 without video). Drop and count, so an
-                    // all-dropped run is an error at finish().
-                    self.dropped_pre_cluster += 1;
+                    if cut && !is_video {
+                        self.hold_before_key(HeldBlock {
+                            track_idx,
+                            pts_ns,
+                            keyframe,
+                            data: data.to_vec(),
+                            duration_ns,
+                            block_additional: block_additional.map(<[u8]>::to_vec),
+                            discard_padding_ns,
+                        });
+                    } else {
+                        // No cluster can open yet: that takes a keyframe on the cluster-driving
+                        // track (the primary video, or track 0 without video). Drop and count,
+                        // so an all-dropped run is an error at finish().
+                        self.dropped_pre_cluster += 1;
+                    }
                     return Ok(());
                 }
-                let base = raw_ticks - self.origin_lead_ticks;
+                let first = raw_ticks - self.origin_lead_ticks;
+                // A VC-1 DTS may lie below 0.
+                let base = if cut { first.min(0) } else { first };
                 self.base_pts_ticks = Some(base);
                 base
             }
@@ -2525,6 +2563,20 @@ impl<W: Write + Seek> MkvMuxer<W> {
             fixup.tracker.observe(data);
         }
 
+        // The first keyframe is out: what waited for it follows (the list is empty in the
+        // nested calls).
+        self.pre_key_bytes = 0;
+        for h in std::mem::take(&mut self.pre_key) {
+            self.write_block(BlockRef {
+                track_idx: h.track_idx,
+                pts_ns: h.pts_ns,
+                keyframe: h.keyframe,
+                data: &h.data,
+                duration_ns: h.duration_ns,
+                block_additional: h.block_additional.as_deref(),
+                discard_padding_ns: h.discard_padding_ns,
+            })?;
+        }
         Ok(())
     }
 
@@ -2649,6 +2701,8 @@ impl<W: Write + Seek> MkvMuxer<W> {
             d.finish();
         }
         self.drain_dts_hold()?;
+        // No keyframe came for these.
+        self.dropped_pre_cluster += self.pre_key.len() as u64;
         self.warn_vfw_dts();
         // Every frame is in: AC-3, DTS and TrueHD settle on their main content's count, an
         // MP2 track shorter than the tracker's look on its base count.
