@@ -83,7 +83,6 @@ fn css_no_key_codes_split_disc_level_from_skippable() {
     assert!(!is_skippable_title_stub(&aacs));
 }
 
-// A stop maps to Interrupted, not the 6xxx InvalidData arm it sits inside.
 #[test]
 fn a_stop_ends_a_std_read_loop() {
     // Stopped on the first call; a retry would find the end of the stream.

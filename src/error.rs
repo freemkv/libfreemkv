@@ -123,9 +123,9 @@ pub const E_KEY_SERVICE_UNAUTHORIZED: u16 = 7029;
 /// The operator action is to back off and retry more slowly; the disc's key may
 /// well exist.
 pub const E_KEY_SERVICE_RATE_LIMITED: u16 = 7030;
-/// A live AACS disc's `Unit_Key_RO.inf` (both copies) is missing or unreadable.
-/// The key file is required, so the live scan stops. NOT [`E_AACS_NO_KEYS`]:
-/// no key lookup was reached, and the fix is the disc, not a key database.
+/// A live AACS disc's `Unit_Key_RO.inf` (both copies) is missing or unreadable. The scan goes
+/// on and records this in `Disc::aacs_error`; every key is then refused. NOT
+/// [`E_AACS_NO_KEYS`]: no key lookup was reached, and the fix is the disc, not a key database.
 pub const E_AACS_KEY_FILE_UNREADABLE: u16 = 7031;
 /// A decrypted whole-disc image (disc/image -> ISO) cannot be made: a stream
 /// file no title plays is encrypted with a key none of the held keys opens.
@@ -379,9 +379,8 @@ pub enum Error {
     DeviceResetFailed {
         path: String,
     },
-    /// Platform-specific SCSI interface couldn't be obtained from the OS
-    /// (macOS: `SCSITaskDeviceInterface` unavailable). The `path` field
-    /// carries the device path; no English commentary on the failure mode.
+    /// Platform-specific SCSI interface unavailable (E1004). No backend of this version returns
+    /// it: a missing macOS `SCSITaskDeviceInterface` is [`Error::IoKitPluginFailed`].
     ScsiInterfaceUnavailable {
         path: String,
     },
@@ -391,8 +390,8 @@ pub enum Error {
         path: String,
         kr: u32,
     },
-    /// macOS IOKit plugin couldn't be created for this device. `kr` is
-    /// the IOReturn code from `IOCreatePlugInInterfaceForService`.
+    /// The macOS IOKit plug-in chain failed: the plug-in, its MMC interface, or its
+    /// `SCSITaskDeviceInterface`. `kr` is the IOReturn or HRESULT of the step that failed.
     IoKitPluginFailed {
         path: String,
         kr: u32,
@@ -1473,9 +1472,9 @@ impl From<Error> for std::io::Error {
             3000..=3999 => std::io::ErrorKind::PermissionDenied,
             4000..=4999 => std::io::ErrorKind::Other,
             5000..=5999 => std::io::ErrorKind::Other,
-            // A stop is an interruption, not invalid data. MUST precede the
-            // 6000..=6999 arm — E_HALTED is 6010 and match arms are ordered.
-            E_HALTED => std::io::ErrorKind::Interrupted,
+            // Never `Interrupted`: std's read_exact, read_to_end and copy retry that for ever,
+            // and a Stop would hang. `is_halt` tells it apart. MUST precede the 6000..=6999 arm.
+            E_HALTED => std::io::ErrorKind::Other,
             6000..=6999 => std::io::ErrorKind::InvalidData,
             7000..=7999 => std::io::ErrorKind::PermissionDenied,
             8000..=8999 => std::io::ErrorKind::Other,
@@ -1544,9 +1543,9 @@ impl From<Error> for std::io::Error {
             // 9027 insufficient space / 9029 write failed: a filesystem-level
             // failure, not bad input.
             E_DIR_INSUFFICIENT_SPACE | E_DIR_WRITE_FAILED => std::io::ErrorKind::Other,
-            // dir:// SOURCE gates (9061-9064, 9066-9068): the folder can't become a
-            // disc image (3D SSIF, bad VIDEO_TS placement, encrypted, unrecognized
-            // tree, too large, name too long, fan-out overflow) — input properties.
+            // dir:// SOURCE gates (9061, 9062, 9064, 9066-9068): the folder can't become a disc
+            // image (3D SSIF, bad VIDEO_TS placement, unrecognized tree, too large, name too
+            // long, fan-out overflow): input properties.
             E_DIR_IMAGE_SSIF_UNSUPPORTED
             | E_DIR_IMAGE_PLACEMENT
             | E_DIR_IMAGE_UNSUPPORTED_TREE
@@ -1621,17 +1620,27 @@ pub fn is_halt(e: &std::io::Error) -> bool {
     error_code(e) == Some(E_HALTED)
 }
 
-/// Whether an [`io::Error`](std::io::Error) is a **disc-level** key failure — the disc as a
-/// whole cannot be decrypted, so EVERY title will fail the same way. Distinct from a per-title
-/// skippable stub ([`is_skippable_title_stub`]). Covers `E_NO_DISC_KEY`, `E_KEYDB_LOAD`,
-/// `E_AACS_NO_KEYS`, `E_CSS_NO_DISC_KEY`, and the key-SOURCE failures ([`KEY_SERVICE_FAILURES`]):
-/// a down, throttled, unauthorized or misconfigured
-/// source fails every title too. A multi-title rip loop should fail fast rather than iterate.
+/// Whether an [`io::Error`](std::io::Error) is a **disc-level** key failure: the disc as a whole
+/// cannot be decrypted, so EVERY title fails the same way and a multi-title loop should stop.
+/// Distinct from a per-title stub ([`is_skippable_title_stub`]). Covers `E_NO_DISC_KEY`,
+/// `E_KEYDB_LOAD`, `E_AACS_NO_KEYS`, `E_CSS_NO_DISC_KEY`, an unreadable key file
+/// (`E_AACS_KEY_FILE_UNREADABLE`), a failed drive handshake (`E_AACS_NO_HOST_CERT`,
+/// `E_AACS_NO_USABLE_HOST_CERT`, `E_AACS_HOST_CERT_REJECTED`, `E_AACS_VID_UNAVAILABLE`,
+/// `E_AACS_BUS_KEY_UNAVAILABLE`) and the key-source failures ([`KEY_SERVICE_FAILURES`]).
 pub fn is_disc_level_no_key(e: &std::io::Error) -> bool {
     error_code(e).is_some_and(|code| {
         matches!(
             code,
-            E_NO_DISC_KEY | E_KEYDB_LOAD | E_AACS_NO_KEYS | E_CSS_NO_DISC_KEY
+            E_NO_DISC_KEY
+                | E_KEYDB_LOAD
+                | E_AACS_NO_KEYS
+                | E_CSS_NO_DISC_KEY
+                | E_AACS_KEY_FILE_UNREADABLE
+                | E_AACS_NO_HOST_CERT
+                | E_AACS_NO_USABLE_HOST_CERT
+                | E_AACS_HOST_CERT_REJECTED
+                | E_AACS_VID_UNAVAILABLE
+                | E_AACS_BUS_KEY_UNAVAILABLE
         ) || is_key_service_failure(code)
     })
 }
@@ -1703,11 +1712,11 @@ impl Error {
         }
     }
 
-    /// True if this is a [`Error::ScsiError`] representing a transport-layer
-    /// failure — kernel timeout, USB bridge wedge, IOKit service error.
-    /// The device never delivered a SCSI status reply, so there is no
-    /// sense data to inspect; retrying typically requires physical
-    /// intervention (replug).
+    /// True if the drive or its bus is gone, rather than a sector unreadable: a
+    /// [`Error::ScsiError`] or [`Error::DiscRead`] with status `0xFF` (no SCSI status: timeout,
+    /// bridge wedge, IOKit failure), any [`Error::IoError`] and [`Error::DeviceNotFound`]. An
+    /// `IoError` from a file counts too, so for a source that is no drive this is no proof of a
+    /// wedged bridge.
     pub fn is_scsi_transport_failure(&self) -> bool {
         matches!(
             self,
