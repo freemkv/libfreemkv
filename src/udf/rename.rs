@@ -1,5 +1,7 @@
 //! Same-length UDF FID renames for decrypted whole-disc outputs.
 
+use super::directory::fid_list_len;
+use super::extents::FileEntry;
 use super::{
     Error, Result, SECTOR_BYTES, SectorSource, UdfFs, descriptor_crc16, parse_udf_name, read_sector,
 };
@@ -366,19 +368,13 @@ impl UdfFs {
         reader: &mut dyn SectorSource,
         meta_lba: u32,
     ) -> Result<DirectoryBytes> {
-        let icb_lba = self.meta_to_abs(meta_lba)?;
-        let mut icb = [0u8; SECTOR_BYTES];
-        read_sector(reader, icb_lba, &mut icb)?;
-        let tag = u16::from_le_bytes([icb[0], icb[1]]);
-        if !matches!(tag, 261 | 266) {
-            return Err(Error::unread(icb_lba));
-        }
-        let (ad_at, ad_len) = super::ad_field(&icb, tag).ok_or_else(|| Error::unread(icb_lba))?;
-        if icb[34] & 7 == 3 {
-            let end = ad_at + ad_len;
-            let list = super::fid_list_len(&icb, ad_len);
+        let entry = FileEntry::read(reader, self.meta_to_abs(meta_lba)?)?;
+        let icb_lba = entry.abs;
+        let field = entry.field()?;
+        if entry.embeds() {
+            let (ad_at, ad_len) = entry.ads();
             return Ok((
-                icb[ad_at..end].to_vec(),
+                field.to_vec(),
                 vec![Span {
                     logical: 0,
                     len: ad_len,
@@ -389,10 +385,10 @@ impl UdfFs {
                 icb_lba,
                 Some(InlineOwner {
                     meta_lba,
-                    sector: icb,
-                    descriptor_end: end,
+                    sector: entry.icb,
+                    descriptor_end: ad_at + ad_len,
                 }),
-                list,
+                fid_list_len(&entry, ad_len),
             ));
         }
 
@@ -426,7 +422,7 @@ impl UdfFs {
                 }
             }
         }
-        let list = super::fid_list_len(&icb, data.len());
+        let list = fid_list_len(&entry, data.len());
         Ok((data, spans, icb_lba, None, list))
     }
 }
