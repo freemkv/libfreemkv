@@ -3352,3 +3352,109 @@ fn the_truehd_probe_bounds_empty_frames() {
         "{n} empty frames read before the output opened"
     );
 }
+
+// A UDF image of one clear audio m2ts of 8 units, and its title whole or cut at 4 sectors.
+fn clear_bd_file(cut: bool) -> (Vec<u8>, DiscTitle) {
+    use crate::test_util::{BdFile, encrypted_bd_image, unit_key_ro};
+    let uk_ro = unit_key_ro(crate::aacs::mkb::AacsVersion::V10, &[[0xEE; 16]], &[1]);
+    let file = BdFile::new("BDMV/STREAM/00001.m2ts", 0, None).with_clip(clear_audio_image(8));
+    let img = encrypted_bd_image(&[file], &uk_ro);
+    let (s, n) = img.files[0];
+    let mut title = clear_title(8);
+    let extents = if cut {
+        vec![(s, 4), (s + 4, n - 4)]
+    } else {
+        vec![(s, n)]
+    };
+    title.extents = extents
+        .into_iter()
+        .map(|(start_lba, sector_count)| crate::disc::Extent {
+            start_lba,
+            sector_count,
+        })
+        .collect();
+    (img.image, title)
+}
+
+// Mux `title` over `reader` with no key set, through the `arm` kind of source.
+fn keyless_mux_of(
+    arm: &str,
+    image: &[u8],
+    reader: Box<dyn SectorSource>,
+    title: DiscTitle,
+) -> std::io::Result<MuxOutcome> {
+    let scanned = ScannedTitle::new(title.clone(), crate::disc::ContentFormat::BdTs);
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("disc.iso");
+    let mut session;
+    let src = match arm {
+        "live" => Source::from_reader(reader, scanned),
+        "iso" => {
+            std::fs::write(&iso, image).unwrap();
+            Source::from_image(&iso, scanned)
+        }
+        _ => {
+            let disc = aacs_session_disc(title);
+            session = DiscSession::from_parts_for_test(Some(disc), Some(reader));
+            Source::from_session(&mut session)
+        }
+    };
+    let ctx = crate::ctx::Ctx::default();
+    mux_with_keys(src, None, "null://", &keyed_opts(), &ctx)
+}
+
+// KS-1/KS-2 [BD]: a keyless mux keeps the file's unit grid across the title's extents.
+#[test]
+fn keyless_mux_keeps_the_files_unit_grid_across_extents() {
+    // A live mux spawns the prefetch producer, a Drive holder.
+    let _serial = crate::sector::prefetched::holder_test_lock();
+    for arm in ["live", "iso", "session"] {
+        let run = |cut| {
+            let (image, title) = clear_bd_file(cut);
+            let reader = Box::new(ImageReader(image.clone()));
+            keyless_mux_of(arm, &image, reader, title).expect("clear content muxes")
+        };
+        let (whole, cut) = (run(false), run(true));
+        assert!(whole.bytes_written > 0, "{arm}");
+        assert_eq!(cut.bytes_written, whole.bytes_written, "{arm}");
+    }
+}
+
+// An image whose anchor sector, the file list's first read, reports a Stop.
+struct StopAtAnchor(ImageReader);
+impl SectorSource for StopAtAnchor {
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        recovery: bool,
+    ) -> crate::error::Result<usize> {
+        if (lba..lba + count as u32).contains(&256) {
+            return Err(Error::Halted);
+        }
+        self.0.read_sectors(lba, count, buf, recovery)
+    }
+    fn capacity_sectors(&self) -> u32 {
+        self.0.capacity_sectors()
+    }
+}
+
+// A Stop while the file list is read ends the mux; damage there leaves it as it was.
+#[test]
+fn keyless_mux_file_list_read_obeys_a_stop_and_survives_damage() {
+    // A live mux spawns the prefetch producer, a Drive holder.
+    let _serial = crate::sector::prefetched::holder_test_lock();
+    for arm in ["live", "session"] {
+        let (image, title) = clear_bd_file(false);
+        let damaged = Box::new(BadSectorImage {
+            data: image.clone(),
+            bad: Some(256),
+        });
+        let out = keyless_mux_of(arm, &image, damaged, title.clone()).expect("damage");
+        assert!(out.bytes_written > 0, "{arm}");
+        let stopped = Box::new(StopAtAnchor(ImageReader(image.clone())));
+        let err = keyless_mux_of(arm, &image, stopped, title).expect_err("a Stop");
+        assert!(crate::error::is_halt(&err), "{arm}: {err}");
+    }
+}

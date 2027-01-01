@@ -3452,12 +3452,45 @@ fn a_raw_copy_never_renames() {
     assert!(!out.path().join("SCAA").exists());
 }
 
-// A keyless whole-disc read of a file split mid-unit (8 sectors at 5000 and 5010): the
-// straddling unit passes when clear and fails when it is ciphertext.
-#[test]
-fn keyless_whole_disc_read_passes_a_clear_unit_split_across_extents() {
-    const A: u32 = 5000;
-    const B: u32 = 5010;
+// A file of 8 sectors split mid-unit at 5000 and 5010: the keyless whole-disc read of the
+// extent at `at`.
+const SPLIT_A: u32 = 5000;
+const SPLIT_B: u32 = 5010;
+
+fn read_split_file(file: &[u8], at: u32) -> Result<Vec<u8>> {
+    let mut disc = MemDisc::new();
+    build_udf_skeleton(&mut disc, 10);
+    let mut stream_fids = Vec::new();
+    push_fid(&mut stream_fids, "", 40, true, true);
+    push_fid(&mut stream_fids, "00001.m2ts", 42, false, false);
+    disc.put(PART_START + 42, build_two_extent_icb(4, SPLIT_A, SPLIT_B));
+    disc.put_bytes(PART_START + SPLIT_A, &file[..4 * SECTOR_BYTES]);
+    disc.put_bytes(
+        PART_START + SPLIT_B,
+        &file[4 * SECTOR_BYTES..8 * SECTOR_BYTES],
+    );
+    disc.put(PART_START + 40, build_dir_icb(41, stream_fids.len() as u32));
+    disc.put_bytes(PART_START + 41, &stream_fids);
+    let mut bdmv_fids = Vec::new();
+    push_fid(&mut bdmv_fids, "", 20, true, true);
+    push_fid(&mut bdmv_fids, "STREAM", 40, true, false);
+    disc.put(PART_START + 20, build_dir_icb(21, bdmv_fids.len() as u32));
+    disc.put_bytes(PART_START + 21, &bdmv_fids);
+    let mut root_fids = Vec::new();
+    push_fid(&mut root_fids, "", 10, true, true);
+    push_fid(&mut root_fids, "BDMV", 20, true, false);
+    disc.put(PART_START + 10, build_dir_icb(11, root_fids.len() as u32));
+    disc.put_bytes(PART_START + 11, &root_fids);
+
+    let none = crate::keys::KeyRing::none();
+    let mut r = none.whole_disc_reader(&aacs_disc(), disc, None).unwrap();
+    let mut buf = vec![0u8; 4 * SECTOR_BYTES];
+    r.read_sectors(PART_START + at, 4, &mut buf, false)
+        .map(|_| buf)
+}
+
+// Three clear units, and the same with the straddling second one encrypted.
+fn split_file_contents() -> (Vec<u8>, Vec<u8>) {
     let clear: Vec<u8> = (1..=3)
         .flat_map(|tag| {
             let mut unit = clear_aacs_unit(tag);
@@ -3465,38 +3498,6 @@ fn keyless_whole_disc_read_passes_a_clear_unit_split_across_extents() {
             unit
         })
         .collect();
-    let read_second = |file: &[u8]| {
-        let mut disc = MemDisc::new();
-        build_udf_skeleton(&mut disc, 10);
-        let mut stream_fids = Vec::new();
-        push_fid(&mut stream_fids, "", 40, true, true);
-        push_fid(&mut stream_fids, "00001.m2ts", 42, false, false);
-        disc.put(PART_START + 42, build_two_extent_icb(4, A, B));
-        disc.put_bytes(PART_START + A, &file[..4 * SECTOR_BYTES]);
-        disc.put_bytes(PART_START + B, &file[4 * SECTOR_BYTES..8 * SECTOR_BYTES]);
-        disc.put(PART_START + 40, build_dir_icb(41, stream_fids.len() as u32));
-        disc.put_bytes(PART_START + 41, &stream_fids);
-        let mut bdmv_fids = Vec::new();
-        push_fid(&mut bdmv_fids, "", 20, true, true);
-        push_fid(&mut bdmv_fids, "STREAM", 40, true, false);
-        disc.put(PART_START + 20, build_dir_icb(21, bdmv_fids.len() as u32));
-        disc.put_bytes(PART_START + 21, &bdmv_fids);
-        let mut root_fids = Vec::new();
-        push_fid(&mut root_fids, "", 10, true, true);
-        push_fid(&mut root_fids, "BDMV", 20, true, false);
-        disc.put(PART_START + 10, build_dir_icb(11, root_fids.len() as u32));
-        disc.put_bytes(PART_START + 11, &root_fids);
-
-        let none = crate::keys::KeyRing::none();
-        let mut r = none.whole_disc_reader(&aacs_disc(), disc, None).unwrap();
-        let mut buf = vec![0u8; 4 * SECTOR_BYTES];
-        r.read_sectors(PART_START + B, 4, &mut buf, false)
-            .map(|_| buf)
-    };
-
-    let got = read_second(&clear).expect("clear content is not a decrypt failure");
-    assert_eq!(got, clear[4 * SECTOR_BYTES..8 * SECTOR_BYTES]);
-
     let mut encrypted = clear.clone();
     let unit = crate::aacs::content::ALIGNED_UNIT_LEN;
     encrypted[unit] |= 0xC0;
@@ -3504,7 +3505,31 @@ fn keyless_whole_disc_read_passes_a_clear_unit_split_across_extents() {
         &mut encrypted[unit..2 * unit],
         &[7; 16]
     ));
-    assert!(matches!(read_second(&encrypted), Err(Error::DecryptFailed)));
+    (clear, encrypted)
+}
+
+// The straddling unit's tail passes when clear and fails when it is ciphertext.
+#[test]
+fn keyless_whole_disc_read_passes_a_clear_unit_split_across_extents() {
+    let (clear, encrypted) = split_file_contents();
+    let got = read_split_file(&clear, SPLIT_B).expect("clear content is not a decrypt failure");
+    assert_eq!(got, clear[4 * SECTOR_BYTES..8 * SECTOR_BYTES]);
+    assert!(matches!(
+        read_split_file(&encrypted, SPLIT_B),
+        Err(Error::DecryptFailed)
+    ));
+}
+
+// So does its head, at the end of the earlier extent.
+#[test]
+fn keyless_whole_disc_read_never_passes_the_ciphertext_head_of_a_split_unit() {
+    let (clear, encrypted) = split_file_contents();
+    let got = read_split_file(&clear, SPLIT_A).expect("clear content is not a decrypt failure");
+    assert_eq!(got, clear[..4 * SECTOR_BYTES]);
+    assert!(matches!(
+        read_split_file(&encrypted, SPLIT_A),
+        Err(Error::DecryptFailed)
+    ));
 }
 
 // A folder whose entries are damaged is listed empty; the copy says it is not whole.
