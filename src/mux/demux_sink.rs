@@ -7,6 +7,7 @@
 //! on-disk ES form (HEVC/H.264 Annex-B, PGS `.sup`, VobSub `.idx`).
 
 use crate::disc::{Chapter, Codec, DiscTitle, Stream as DiscStream};
+use crate::io::WritebackFile;
 use crate::mux::codec::adts::{adts_frame, adts_template, raw_data_blocks};
 use crate::mux::codec::pgs::DEFAULT_PGS_DURATION_NS;
 use crate::mux::hevc::{
@@ -19,7 +20,7 @@ use crate::mux::mpg::pack::{
 use crate::mux::timeline::TimelineContinuity;
 use crate::pes::{PesFrame, PesSink};
 use std::fs::File;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// Filename-naming strategy for the per-track files.
@@ -180,6 +181,14 @@ trait EsWriter: Send {
     /// Write one frame's payload to `w`. Returns the number of bytes written to
     /// the main file.
     fn write_frame(&mut self, w: &mut dyn Write, f: &PesFrame, pts_ns: i64) -> io::Result<usize>;
+
+    /// The export's shared time zero (ns on the timeline), set once before `finish`.
+    fn set_zero(&mut self, _zero_ns: i64) {}
+
+    /// The track file holds `.sup` stamps that `rebase_sup` must settle after `finish`.
+    fn stamped(&self) -> bool {
+        false
+    }
 
     /// Finalize. Default: no-op. The VobSub writer serializes its `.idx` here.
     fn finish(&mut self, _w: &mut dyn Write) -> io::Result<()> {
@@ -448,18 +457,48 @@ const PCS_OBJECT_COUNT_OFFSET: usize = 13;
 /// Byte offset of `width`/`height` within a PCS segment (after type+size).
 const PCS_WIDTH_OFFSET: usize = PGS_SEG_HEADER_LEN; // 3
 
-/// 90 kHz ticks from nanoseconds via the shared round-to-nearest helper (design J16),
-/// clamped to `0..=u32::MAX` for the `.sup` header (≤ 0 ns writes 0).
-fn ns_to_90k(pts_ns: i64) -> u32 {
-    if pts_ns <= 0 {
-        return 0;
+// `.sup` clock value for 90 kHz `ticks`, clamped to the header's 32 bits (before 0 is 0).
+fn sup_clock(ticks: i64) -> u32 {
+    ticks.clamp(0, i64::from(u32::MAX)) as u32
+}
+
+// The header words of a set while the track is written: its absolute 90 kHz time as 64 bits,
+// low half in PTS, high half in DTS. `rebase_sup` turns them into the real clock at finish.
+fn sup_stamp(pts_ns: i64) -> (u32, u32) {
+    let ticks = crate::mux::codec::ns_to_ticks(pts_ns);
+    (ticks as u32, (ticks >> 32) as u32)
+}
+
+/// Rewrite the stamps of a finished `.sup` as PTS and DTS counted from `zero_ns`; a set
+/// before it shows at 0. The file is rewritten front to back, so memory stays constant.
+fn rebase_sup(path: &Path, out: &mut (impl Write + Seek), zero_ns: i64) -> io::Result<()> {
+    const HEAD: usize = SUP_HEADER_LEN + PGS_SEG_HEADER_LEN;
+    let zero = crate::mux::codec::ns_to_ticks(zero_ns);
+    let mut r = io::BufReader::with_capacity(64 << 10, File::open(path)?);
+    let mut left = r.get_ref().metadata()?.len();
+    let mut seg = Vec::new();
+    out.seek(SeekFrom::Start(0))?;
+    while left >= HEAD as u64 {
+        seg.resize(HEAD, 0);
+        r.read_exact(&mut seg)?;
+        let body = usize::from(u16::from_be_bytes([seg[11], seg[12]]));
+        seg.resize(HEAD + body, 0);
+        r.read_exact(&mut seg[HEAD..])?;
+        let lo = u32::from_be_bytes([seg[2], seg[3], seg[4], seg[5]]);
+        let hi = u32::from_be_bytes([seg[6], seg[7], seg[8], seg[9]]);
+        let ticks = (i64::from(hi as i32) << 32) | i64::from(lo);
+        let at = sup_clock(ticks.saturating_sub(zero)).to_be_bytes();
+        seg[2..6].copy_from_slice(&at);
+        seg[6..10].copy_from_slice(&at);
+        out.write_all(&seg)?;
+        left = left.saturating_sub(seg.len() as u64);
     }
-    crate::mux::codec::ns_to_ticks(pts_ns).clamp(0, u32::MAX as i64) as u32
+    out.flush()
 }
 
 impl PgsSupWriter {
     /// Walk the concatenated segments in `data`, emitting each with a `PG`
-    /// header carrying `pts90k`/`dts90k`. Returns `(bytes written, trailing
+    /// header carrying the two header words `pts90k`/`dts90k`. Returns `(bytes written, trailing
     /// bytes of a truncated segment left unwritten)`.
     fn emit_segments(
         data: &[u8],
@@ -534,8 +573,12 @@ impl PgsSupWriter {
 }
 
 impl EsWriter for PgsSupWriter {
+    fn stamped(&self) -> bool {
+        true
+    }
+
     fn write_frame(&mut self, w: &mut dyn Write, f: &PesFrame, pts_ns: i64) -> io::Result<usize> {
-        let pts90 = ns_to_90k(pts_ns);
+        let (lo, hi) = sup_stamp(pts_ns);
         let is_pcs = f.data.first() == Some(&SEG_PCS) && f.data.len() > PCS_OBJECT_COUNT_OFFSET;
         let mut written = 0;
         // An authored clear states the real end, even past a duration the parser capped.
@@ -543,15 +586,15 @@ impl EsWriter for PgsSupWriter {
         if let Some((end, width, height)) = self.pending_clear {
             if (end < pts_ns && !is_clear) || (end == pts_ns && !is_pcs) {
                 let clear = Self::synthetic_clear_display_set(width, height);
-                let pts = ns_to_90k(end);
-                written += Self::emit_segments(&clear, pts, pts, w)?.0;
+                let (lo, hi) = sup_stamp(end);
+                written += Self::emit_segments(&clear, lo, hi, w)?.0;
                 self.pending_clear = None;
             } else if is_pcs {
                 // A real clear/replacement at or before the computed end wins.
                 self.pending_clear = None;
             }
         }
-        let (n, truncated) = Self::emit_segments(&f.data, pts90, pts90, w)?;
+        let (n, truncated) = Self::emit_segments(&f.data, lo, hi, w)?;
         written += n;
         self.truncated_bytes += truncated as u64;
         // A set with a duration (an MKV that only carries those, or a set whose END was lost)
@@ -577,8 +620,8 @@ impl EsWriter for PgsSupWriter {
         let last = self.pending_clear.take().or(self.open_set.take());
         if let Some((end, width, height)) = last {
             let clear = Self::synthetic_clear_display_set(width, height);
-            let pts = ns_to_90k(end);
-            Self::emit_segments(&clear, pts, pts, w)?;
+            let (lo, hi) = sup_stamp(end);
+            Self::emit_segments(&clear, lo, hi, w)?;
         }
         if self.truncated_bytes > 0 {
             tracing::warn!(
@@ -611,6 +654,8 @@ struct VobSubWriter {
     lang2: String,
     entries: Vec<(i64, u64)>,
     pos: u64,
+    // The export's time zero, taken off the `.idx` times.
+    zero_ns: i64,
 }
 
 impl VobSubWriter {
@@ -636,11 +681,16 @@ impl VobSubWriter {
             lang2,
             entries: Vec::new(),
             pos: 0,
+            zero_ns: 0,
         }
     }
 }
 
 impl EsWriter for VobSubWriter {
+    fn set_zero(&mut self, zero_ns: i64) {
+        self.zero_ns = zero_ns;
+    }
+
     fn write_frame(&mut self, w: &mut dyn Write, f: &PesFrame, pts_ns: i64) -> io::Result<usize> {
         if f.data.is_empty() {
             return Ok(0);
@@ -697,7 +747,7 @@ impl EsWriter for VobSubWriter {
         for (pts_ns, filepos) in &self.entries {
             idx.push_str(&format!(
                 "timestamp: {}, filepos: {:09x}\n",
-                fmt_idx_timestamp(*pts_ns),
+                fmt_idx_timestamp(pts_ns.saturating_sub(self.zero_ns)),
                 filepos
             ));
         }
@@ -881,7 +931,7 @@ fn clip(s: &str, max: usize) -> &str {
 struct TrackOut {
     /// Current on-disk path (audio is renamed to embed the delay at finish).
     path: PathBuf,
-    w: BufWriter<File>,
+    w: BufWriter<WritebackFile>,
     kind: TrackKind,
     writer: Box<dyn EsWriter>,
     first_pts_ns: Option<i64>,
@@ -909,11 +959,25 @@ pub struct DemuxSink {
     frames_mapped: u64,
     /// MPEG-2 multichannel extension tracks (no ES file form), reported once packets arrive.
     excluded: super::ps::UnstoredExtensions,
+    /// The mux's flush counters, told each track's bytes at finish.
+    flush: Option<crate::io::FlushProgress>,
 }
 
 impl DemuxSink {
-    /// Create the sink: make `dir`, and open one file per selected track.
-    pub fn create(dir: &Path, title: &DiscTitle, opts: &DemuxOptions) -> io::Result<Self> {
+    // The sink without a mux's flush counters.
+    #[cfg(test)]
+    pub(crate) fn create(dir: &Path, title: &DiscTitle, opts: &DemuxOptions) -> io::Result<Self> {
+        Self::open(dir, title, opts, None)
+    }
+
+    /// Open the sink: make `dir`, and one file per selected track. `flush` is what the
+    /// output shares with the mux.
+    pub(crate) fn open(
+        dir: &Path,
+        title: &DiscTitle,
+        opts: &DemuxOptions,
+        flush: Option<&super::resolve::OutputFlush>,
+    ) -> io::Result<Self> {
         let mut opts = opts.clone();
         opts.base = clip(&opts.base, BASE_MAX).to_string();
         let opts = &opts;
@@ -966,7 +1030,13 @@ impl DemuxSink {
             let ext = extension_for(codec);
             let stem = Self::stem_for(opts, idx, pid, &lang, codec);
             let path = dir.join(format!("{stem}.{ext}"));
-            let file = File::create(&path)?;
+            let mut file = WritebackFile::create(&path)?;
+            if let Some(f) = flush {
+                // Own byte counters: the output's count one file. The progress is shared.
+                let progress = f.progress.progress().clone();
+                file.set_flush_progress(crate::io::FlushProgress::new(progress));
+                file.set_halt(f.halt.clone());
+            }
 
             // VobSub carries a sidecar `.idx`.
             let sidecar = if codec == Codec::DvdSub {
@@ -1006,6 +1076,7 @@ impl DemuxSink {
             failed: false,
             frames_mapped: 0,
             excluded,
+            flush: flush.map(|f| f.progress.clone()),
         })
     }
 
@@ -1122,11 +1193,34 @@ impl DemuxSink {
                 "frames outside the playlist's clip marks were dropped at clip joins"
             );
         }
+        // The zero of every file of this export, as the audio DELAY takes it.
+        let zero = self.ref_first_pts_ns.unwrap_or(0);
+        let timed = |t: &TrackOut| t.kind == TrackKind::Subtitle && t.first_pts_ns.is_some();
+        if self.ref_first_pts_ns.is_none() && self.tracks.iter().flatten().any(timed) {
+            tracing::warn!(
+                target: "mux",
+                "demux sink: no reference video PTS observed; subtitle times are the source's own"
+            );
+        }
+        let pending =
+            |t: &TrackOut| t.w.get_ref().flush_progress().bytes_total() + t.w.buffer().len() as u64;
+        let total: u64 = self.tracks.iter().flatten().map(pending).sum();
+        if let Some(f) = &self.flush {
+            f.note_total(total);
+        }
         // Flush each track's codec writer, then the buffered file.
-        for slot in self.tracks.iter_mut() {
-            if let Some(t) = slot.as_mut() {
-                t.writer.finish(&mut t.w)?;
-                t.w.flush()?;
+        let mut done = 0u64;
+        for t in self.tracks.iter_mut().flatten() {
+            t.writer.set_zero(zero);
+            t.writer.finish(&mut t.w)?;
+            t.w.flush()?;
+            if t.writer.stamped() {
+                rebase_sup(&t.path, &mut t.w, zero)?;
+            }
+            done += t.w.get_ref().flush_progress().bytes_total();
+            if let Some(f) = &self.flush {
+                f.note_total(done);
+                f.durable_at_least(done);
             }
         }
         self.apply_delays()?;

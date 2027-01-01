@@ -231,7 +231,12 @@ impl<'u> PesOutput<'u> {
             // here: this is the default option set, its base seeded from the playlist name.
             PesOutput::Demux(dir) => {
                 validate_dir_path(dir, "demux")?;
-                unfiled(demux_sink_output(dir, title, DemuxOptions::default()))
+                unfiled(demux_sink_output(
+                    dir,
+                    title,
+                    DemuxOptions::default(),
+                    flush,
+                ))
             }
             PesOutput::Tracks { dir, kind, scheme } => {
                 validate_dir_path(dir, scheme)?;
@@ -240,7 +245,7 @@ impl<'u> PesOutput<'u> {
                     export_chapters: false,
                     ..Default::default()
                 };
-                unfiled(demux_sink_output(dir, title, opts))
+                unfiled(demux_sink_output(dir, title, opts, flush))
             }
             // The header's `source` describes the INPUT, from caller-supplied `source`,
             // never `path`, which previously broke reproducibility.
@@ -367,11 +372,12 @@ fn demux_sink_output(
     dir: &Path,
     title: &DiscTitle,
     mut opts: DemuxOptions,
+    flush: Option<&OutputFlush>,
 ) -> io::Result<Box<dyn PesSink>> {
     if !title.playlist.is_empty() {
         opts.base = title.playlist.clone();
     }
-    Ok(Box::new(DemuxSink::create(dir, title, &opts)?))
+    Ok(Box::new(DemuxSink::open(dir, title, &opts, flush)?))
 }
 
 #[cfg(test)]

@@ -1937,3 +1937,8 @@ fn subtitle_times_without_a_video_track_are_kept() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// The `.sup` clock value of a timeline time.
+fn ns_to_90k(ns: i64) -> u32 {
+    sup_clock(crate::mux::codec::ns_to_ticks(ns))
+}
