@@ -367,6 +367,7 @@ fn dvd_carry_is_dropped_on_a_format_change_or_a_discontinuity() {
     let want = all(&fresh.parse(&make_pes(dvd(0x81, &block), Some(90_000))));
     let mut p = seed();
     let got = p.parse(&make_pes(dvd(0x81, &block), Some(90_000)));
+    let want = repack(want, 3, 2); // the track keeps its first, 16-bit, depth
     assert_eq!(all(&got), want, "format change drops the carry");
     assert_eq!(got[0].pts_ns, 1_000_000_000, "and the PTS is not led back");
 }

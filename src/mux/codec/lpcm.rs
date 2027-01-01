@@ -180,6 +180,25 @@ impl Format {
     }
 }
 
+// PCM at `from` bytes per sample re-packed to `to` (2 or 3): the low byte is dropped or zero.
+fn repack(data: Vec<u8>, from: usize, to: usize) -> Vec<u8> {
+    match (from, to) {
+        (3, 2) => data
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|s| [s[0], s[1]])
+            .collect(),
+        (2, 3) => data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|s| [s[0], s[1], 0])
+            .collect(),
+        _ => data,
+    }
+}
+
 fn samples_to_ns(samples: u64, rate: u32) -> i64 {
     if rate == 0 {
         return 0;
@@ -198,11 +217,15 @@ pub struct LpcmParser {
     /// is stamped at the anchor plus the emitted duration — never 0 or a duplicate.
     anchor_ns: i64,
     samples_since_anchor: u64,
-    /// Last BD header byte 2 (channel_assignment|rate), reported as codec_private so
+    /// First BD header byte 2 (channel_assignment|rate), reported as codec_private so
     /// an M2TS re-mux keeps the exact layout (e.g. 2/2 vs 3/1).
     bd_layout_byte: Option<u8>,
     /// Output sample depth of the first packet (16 or 24), reported as codec_private.
     depth: Option<u8>,
+    /// Channels and rate of the first packet: what the track declares.
+    layout: Option<(usize, u32)>,
+    /// Packets in another format than the first.
+    changes: u64,
     /// Packets refused for a reserved header code (counted, never poisoning).
     tally: super::dropgate::DropTally,
 }
@@ -223,6 +246,8 @@ impl LpcmParser {
             samples_since_anchor: 0,
             bd_layout_byte: None,
             depth: None,
+            layout: None,
+            changes: 0,
             tally: super::dropgate::DropTally::new("lpcm"),
         }
     }
@@ -274,18 +299,41 @@ impl CodecParser for LpcmParser {
                 .record_collateral_drop(pts, 0, pes.data.len(), "reserved-header");
             return Vec::new();
         };
-        if self.bd {
-            self.bd_layout_byte = Some(pes.data[2]);
-        }
+        let (unit, unit_frames) = format.unit();
+        let (channels, rate) = format.channels_rate();
         let ob = format.out_bytes();
-        self.depth.get_or_insert(ob as u8 * 8);
+        // A BD track declares the first packet's format; a DVD track's channels and rate come
+        // from the disc's tables.
+        if self.bd {
+            self.bd_layout_byte.get_or_insert(pes.data[2]);
+        }
+        let layout = *self.layout.get_or_insert((channels, rate));
+        let depth = usize::from(*self.depth.get_or_insert(ob as u8 * 8)) / 8;
+        if layout != (channels, rate) || depth != ob {
+            if self.changes == 0 {
+                tracing::warn!(target: "mux", pid = pes.pid, channels, rate, bits = ob * 8, "LPCM format changed mid-stream; the track keeps the first: another depth is converted; on Blu-ray another channel count or rate is dropped");
+            }
+            self.changes += 1;
+        }
+        if self.bd && layout != (channels, rate) {
+            // Samples in another layout would play as noise.
+            self.carry.clear();
+            let frames = (pes.data.len() - hdr) / unit * unit_frames;
+            let dur_ns = samples_to_ns(frames as u64, rate);
+            let pts = pes
+                .pts
+                .or(pes.dts)
+                .map_or_else(|| self.predicted_pts(), pts_to_ns);
+            self.tally
+                .record_collateral_drop(pts, dur_ns, pes.data.len(), "layout-change");
+            (self.anchor_ns, self.samples_since_anchor) = (pts.saturating_add(dur_ns), 0);
+            return Vec::new();
+        }
         let predicted = self.predicted_pts();
         if Some(format) != self.format || pes.discontinuity {
             self.carry.clear();
         }
         self.format = Some(format);
-        let (unit, unit_frames) = format.unit();
-        let (channels, rate) = format.channels_rate();
         // PTS belongs to the first unit STARTING here, so a carried unit starts one earlier.
         // DVD first_access_unit_pointer is ignored (as ffmpeg/VLC): <= 1 audio frame late.
         let lead = if self.carry.is_empty() {
@@ -313,6 +361,7 @@ impl CodecParser for LpcmParser {
             self.carry.clear();
         }
         self.samples_since_anchor = (data.len() / (channels * ob)) as u64;
+        let data = repack(data, ob, depth);
         if data.is_empty() {
             return Vec::new();
         }
@@ -325,6 +374,10 @@ impl CodecParser for LpcmParser {
             data,
             duration_ns: None,
         }]
+    }
+
+    fn config_changes(&self) -> u64 {
+        self.changes
     }
 
     fn codec_private(&self) -> Option<Vec<u8>> {
