@@ -288,6 +288,8 @@ fn with_flags_at_0x14<T>(sector: &mut [u8], at: usize, f: impl FnOnce(&mut [u8])
 thread_local! {
     /// Crack scans run on this thread (test-only: the mpg:// path must scan once).
     pub(crate) static CRACK_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Key searches run on this thread (test-only).
+    pub(crate) static CRIB_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 // The crack scan over `extents`, judging each sector with [`scrambled_at`]. `lost`, set when the
@@ -441,6 +443,8 @@ fn crack_key_scan(
 
 // The title key of one scrambled pack whose flags sit at `at`, when its crib cracks it.
 fn crack_pack_at(sect: &[u8], at: usize) -> Option<[u8; 5]> {
+    #[cfg(test)]
+    CRIB_SEARCHES.with(|n| n.set(n.get() + 1));
     // A stuffed pack's flags sit past 0x14 (m1); a DVD-Video pack's never do.
     if at == 0x14 {
         keyless::crack_title_key(sect)

@@ -306,3 +306,12 @@ fn hddvd_clear_head_is_128_bytes() {
     assert_eq!(p[21..128], plain[21..128]);
     assert_ne!(p[128..144], plain[128..144]);
 }
+
+#[test]
+fn a_packet_without_a_pes_header_is_not_scrambled() {
+    for sid in [0xF0, 0xF1, 0xF2, 0xF8, 0xFF] {
+        let mut v = pack_header();
+        v.extend_from_slice(&[0, 0, 1, sid, 0, 10, 0x90, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(classify(&pad_to_pack(v)), PackKind::Clear, "sid {sid:#x}");
+    }
+}

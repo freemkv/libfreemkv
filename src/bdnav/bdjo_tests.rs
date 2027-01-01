@@ -304,3 +304,14 @@ fn jar_ids_dedups_and_skips_empties() {
     };
     assert_eq!(a.jar_ids(), vec!["00000", "00003"]);
 }
+
+#[test]
+fn jar_ids_follow_the_classpath_rules() {
+    let a = BdjoApp {
+        control_code: 1,
+        base_directory: "00001/app".into(),
+        classpath_extension: "/00002;/00003/lib;dir".into(),
+        initial_class: "X".into(),
+    };
+    assert_eq!(a.jar_ids(), vec!["00001", "00002", "00003"]);
+}

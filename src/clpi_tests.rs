@@ -423,3 +423,10 @@ fn packet_count_from_the_header_matches_a_full_parse() {
     assert!(packet_count(&short[..15]).is_err());
     assert!(packet_count(b"XXXX0200XXXXXXXXXXXX").is_err());
 }
+
+#[test]
+fn program_info_outside_the_file_errs() {
+    let mut data = build_clpi(1000, None);
+    data[12..16].copy_from_slice(&5000u32.to_be_bytes());
+    assert!(matches!(parse(&data), Err(Error::ClpiParse)));
+}

@@ -371,13 +371,23 @@ fn cmp_ops_ge_gt_le_lt_ne() {
     }
 }
 
-// libbluray INSN_BC skips the next command when `dst & ~src` is non-zero:
-// true iff every bit of dst is set in src.
+// libbluray INSN_BC skips the next command when `src & ~dst` is non-zero (commit ea3e318b
+// corrected the reversed rule it had before): true iff every bit of src is set in dst.
 #[test]
-fn cmp_bc_tests_dst_bits_within_src() {
-    assert!(!cmp_picks_true(0x01, 0b1110, 0b0110));
-    assert!(cmp_picks_true(0x01, 0b0100, 0b0110));
-    assert!(cmp_picks_true(0x01, 0b0110, 0b1110));
+fn cmp_bc_tests_src_bits_are_set_in_dst() {
+    for (dst, src, want) in [
+        (0b1110, 0b0110, true),
+        (0b0100, 0b0110, false),
+        (0b0110, 0b1110, false),
+        (0, 2, false),
+        (6, 2, true),
+    ] {
+        assert_eq!(
+            cmp_picks_true(0x01, dst, src),
+            want,
+            "dst {dst:#b} src {src:#b}"
+        );
+    }
 }
 
 #[test]

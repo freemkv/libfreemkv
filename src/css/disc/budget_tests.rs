@@ -138,11 +138,12 @@ fn distinct_icbs_share_a_budget_across_groups() {
 }
 
 #[test]
-fn temporary_crack_candidates_share_the_membership_budget() {
-    // 44,000 retained spans fit alone, and each group's span+candidate pair
-    // fits alone. Previous groups plus the active candidates exceed the cap.
+fn spans_within_the_walk_limit_are_accepted() {
+    // 44,000 spans in two groups.
     let (fs, mut disc) = parsed(fragmented_files(2, 110, true));
-    assert_budget_error(&fs, &mut disc);
+    let keys = DiscKeys::new(&fs, &mut disc, None).unwrap();
+    assert_eq!(keys.groups.len(), 2);
+    assert!(keys.groups.iter().all(|group| group.spans.len() == 22_000));
 }
 
 #[test]
@@ -194,4 +195,148 @@ fn temporary_candidates_are_released_between_groups() {
     let keys = DiscKeys::new(&fs, &mut disc, None).unwrap();
     assert_eq!(keys.groups.len(), 2);
     assert!(keys.groups.iter().all(|group| group.spans.len() == 20_000));
+}
+
+#[test]
+fn holes_count_against_the_walk_limit() {
+    let (fs, mut disc) = parsed_with(fragmented_files(2, 170, false), |disc| {
+        let ads: Vec<_> = (0..200).map(|i| (10_000 + i * 2, 2048)).collect();
+        let mut icb = build_file_icb_ads(&ads, false);
+        for k in 0..ads.len() {
+            icb[219 + k * 8] |= 0x40; // extent type 1: allocated, not recorded
+        }
+        for group in 1..=2u32 {
+            for i in 0..170u32 {
+                disc.inner
+                    .put_bytes(PART_START + 1000 + group * 500 + i, &icb);
+            }
+        }
+    });
+    assert_budget_error(&fs, &mut disc);
+}
+
+#[test]
+fn a_vob_with_a_damaged_file_entry_does_not_refuse_the_others() {
+    let files = vec![
+        file("VTS_01_1.VOB", 100, 10_000, 2048, false),
+        file("VTS_03_0.VOB", 101, 12_000, 2048, false),
+    ];
+    let (fs, mut disc) = parsed_with(files, |disc| {
+        disc.inner.put_bytes(PART_START + 101, &[0; 2048]);
+    });
+    let keys = DiscKeys::new(&fs, &mut disc, None).unwrap();
+    assert_eq!(keys.groups.len(), 1);
+}
+
+// Three title sets of 60,000 sectors each.
+fn three_large_sets() -> (UdfFs, CountingDisc) {
+    let files = (0..3)
+        .map(|i| {
+            file(
+                &format!("VTS_{:02}_1.VOB", i + 1),
+                100 + i,
+                100_000 * (i + 1),
+                60_000 * 2048,
+                false,
+            )
+        })
+        .collect();
+    parsed(files)
+}
+
+fn data_reads(disc: &CountingDisc) -> usize {
+    disc.reads
+        .iter()
+        .filter(|&&at| at >= PART_START + 100_000)
+        .count()
+}
+
+#[test]
+fn clear_title_sets_share_one_scan_budget() {
+    let (fs, mut disc) = three_large_sets();
+    DiscKeys::new(&fs, &mut disc, None).unwrap();
+    let read = data_reads(&disc);
+    assert!(read <= 54_000, "{read} sectors read");
+}
+
+// Every data sector is one crib-less scrambled pack.
+struct AllScrambled {
+    disc: CountingDisc,
+    pack: Vec<u8>,
+}
+
+impl SectorSource for AllScrambled {
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        recovery: bool,
+    ) -> Result<usize> {
+        let n = self.disc.read_sectors(lba, count, buf, recovery)?;
+        for (at, sect) in (lba..).zip(buf[..n].chunks_mut(2048)) {
+            if at >= PART_START + 100_000 {
+                sect.copy_from_slice(&self.pack);
+            }
+        }
+        Ok(n)
+    }
+}
+
+#[test]
+fn uncracked_groups_share_one_scan_budget() {
+    let (fs, disc) = three_large_sets();
+    let pack = crate::css::checkable_sectors(&super::tests::B, 1, 1).0;
+    let mut source = AllScrambled { disc, pack };
+    let r = DiscKeys::new(&fs, &mut source, None);
+    assert!(matches!(r.err(), Some(Error::WholeDiscKeyMissing)));
+    let read = data_reads(&source.disc);
+    assert!(read <= 53_000 + 3 * 2 * 512, "{read} sectors read");
+}
+
+// A file list spanning two sectors, the second lost: the VOBs it names get no group.
+fn hidden_vobs() -> DiscKeys {
+    let files = (1..=45)
+        .map(|n| {
+            file(
+                &format!("VTS_{n:02}_1.VOB"),
+                100 + n,
+                10_000 + n * 10,
+                2048,
+                false,
+            )
+        })
+        .collect();
+    let (fs, mut disc) = parsed_with(files, |disc| {
+        disc.inner.put_bytes(PART_START + 21, &[0; 2048]);
+    });
+    assert!(fs.listing_incomplete());
+    DiscKeys::new(&fs, &mut disc, None).unwrap()
+}
+
+#[test]
+fn packs_of_a_vob_the_list_hides_are_keyed_or_left() {
+    use super::tests::{B, C, sector};
+    let at = PART_START + 50_000;
+
+    let (mut buf, plain) = sector(&B, true);
+    hidden_vobs()
+        .decrypt(at, &mut buf, &mut DecryptKeys::None)
+        .unwrap();
+    assert!(buf == plain, "a pack that cracks is descrambled");
+
+    let mut css = hidden_vobs();
+    let (wire, _) = sector(&C, false);
+    let mut buf = wire.clone();
+    let mut other = DecryptKeys::Css {
+        title_key: super::tests::A,
+    };
+    let (r, events) = crate::testlog::capture(|| css.decrypt(at, &mut buf, &mut other));
+    r.unwrap();
+    assert!(buf == wire, "no key may garble it");
+    let warns = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.target == "freemkv::css")
+        .count();
+    assert_eq!(warns, 1, "{events:?}");
 }
