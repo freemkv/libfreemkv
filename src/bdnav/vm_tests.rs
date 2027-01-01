@@ -15,9 +15,7 @@ fn jump_title(title: u16) -> [u8; 12] {
     cmd((1 << 5) | 1, 0x81, 0, 0, title as u32, 0)
 }
 fn call_object(obj: u16) -> [u8; 12] {
-    // sub_grp=JUMP(1), branch_opt=CALL_OBJECT(0x02), imm dst. For play-path
-    // resolution a Call follows the same target as a Jump (the return
-    // address is not modelled).
+    // sub_grp=JUMP(1), branch_opt=CALL_OBJECT(0x02), imm dst.
     cmd((1 << 5) | 1, 0x82, 0, 0, obj as u32, 0)
 }
 fn call_title(title: u16) -> [u8; 12] {

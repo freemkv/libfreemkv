@@ -141,6 +141,8 @@ pub(crate) fn resolve(
 
 fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Option<u16> {
     let mut pc = 0usize;
+    // The caller a RESUME returns to: object, command, title number. One level, as in a player.
+    let mut suspended: Option<(usize, usize, u32)> = None;
     let mut steps = 0usize;
     let mut switches = 0usize;
     loop {
@@ -180,11 +182,13 @@ fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Opti
                 // JUMP
                 1 => match c.branch_opt {
                     0x00 | 0x02 => {
-                        // JumpObject / CallObject (return address not modelled —
-                        // for feature resolution we only follow the play path).
+                        // JumpObject / CallObject (a call remembers its caller for RESUME).
                         switches += 1;
                         if switches > MAX_SWITCHES || dst as usize >= vm.mobjs.len() {
                             return None;
+                        }
+                        if c.branch_opt == 0x02 {
+                            suspended = Some((obj_id, pc + 1, vm.psr[4]));
                         }
                         obj_id = dst as usize;
                         pc = 0;
@@ -200,6 +204,8 @@ fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Opti
                             Some(PlaybackObj::Hdmv { id_ref })
                                 if (id_ref as usize) < vm.mobjs.len() =>
                             {
+                                suspended =
+                                    (c.branch_opt == 0x03).then_some((obj_id, pc + 1, vm.psr[4]));
                                 vm.psr[4] = dst;
                                 obj_id = id_ref as usize;
                                 pc = 0;
@@ -209,7 +215,20 @@ fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Opti
                             _ => return None,
                         }
                     }
-                    _ => {} // RESUME / other — fall through
+                    // RESUME; with no caller it does nothing.
+                    0x04 => {
+                        if let Some((obj, at, title)) = suspended.take() {
+                            switches += 1;
+                            if switches > MAX_SWITCHES {
+                                return None;
+                            }
+                            obj_id = obj;
+                            pc = at;
+                            vm.psr[4] = title;
+                            continue;
+                        }
+                    }
+                    _ => {} // other: fall through
                 },
                 // PLAY: PlayPL / PlayPL_PI / PlayPL_PM emit a playlist id (the
                 // rest — Terminate / Link — fall through). A logo/pre-roll whose
