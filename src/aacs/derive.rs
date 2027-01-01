@@ -370,19 +370,23 @@ pub fn recover_dk_position(mkb: &[u8], key: &[u8; 16]) -> Option<DeviceKey> {
     found.and_then(|(uv, mask)| resolve_dk_node(mkb, key, uv, mask))
 }
 
-// Resolve a positioned DeviceKey for an orphan `key` at `(uv, u_mask_shift)`:
-// find a `device_number` (node) that passes the walk's subset-difference
-// gate. Any gating node yields the same Media Key — a one-time ≤32-try search.
+// Resolve a positioned DeviceKey for an orphan `key` at `(uv, u_mask_shift)`: find a `node` (the
+// low 16 bits of the device number) that passes the walk's subset-difference gate. Any gating
+// node yields the same Media Key.
 pub(crate) fn resolve_dk_node(
     mkb: &[u8],
     key: &[u8; 16],
     uv: u32,
     u_mask_shift: u8,
 ) -> Option<DeviceKey> {
-    // `u_mask_shift` is disc/keydb-controlled: cap at the 32 real u32 bit positions so
-    // `1u32 << b` can't overflow.
     let t = MkbTables::parse(mkb)?;
-    (0..u_mask_shift.min(32))
+    // [C] §3.2.4: a device holding the key lies outside its v subtree, so a bit above `uv`'s lowest
+    // set one is flipped; a lower one may pass this MKB only, so it comes last. `u_mask_shift` is
+    // untrusted; from bit 16 up `node` stays the same, so 17 tries are all there are.
+    let end = u32::from(u_mask_shift).min(17);
+    let first = (uv.trailing_zeros() + 1).min(16).min(end);
+    (first..end)
+        .chain(0..first)
         .map(|b| DeviceKey {
             key: *key,
             node: ((uv ^ (1u32 << b)) & 0xFFFF) as u16,
