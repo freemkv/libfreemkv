@@ -115,8 +115,9 @@ impl SpuAssembler {
         Some(buf)
     }
 
-    fn gap(&mut self) {
-        self.pending = None;
+    // Drops the open unit at a break in the data; whether there was one.
+    fn gap(&mut self) -> bool {
+        self.pending.take().is_some()
     }
 }
 
@@ -373,7 +374,14 @@ fn read_evidence(
                     };
                     if !clear {
                         observe(demux.flush(), &mut spus, &mut evidence);
-                        spus.values_mut().for_each(SpuAssembler::gap);
+                        // A track that loses its open unit has lost evidence, as the pack's own.
+                        for (pid, asm) in &mut spus {
+                            if asm.gap()
+                                && let Some(e) = evidence.get_mut(pid)
+                            {
+                                e.skipped = true;
+                            }
+                        }
                         if let Some(e) = scrambled_pid(sector).and_then(|p| evidence.get_mut(&p)) {
                             e.skipped = true;
                         }
