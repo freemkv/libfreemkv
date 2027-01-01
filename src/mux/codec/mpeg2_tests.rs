@@ -961,7 +961,11 @@ fn opening_au_keeps_disc_pts_and_opening_seq_header_no_zero_floor() {
         "codec_private is the opening sequence header"
     );
     assert_eq!(cp[4..7], [0x2D, 0x02, 0x40], "576i opening header");
-    assert_eq!(p.frame_rate(), Some((25, 1)), "25 fps opening header");
+    assert_eq!(
+        parse_frame_rate(&cp),
+        Some((25, 1)),
+        "25 fps opening header"
+    );
 
     frames.extend(p.flush());
 
@@ -1311,7 +1315,7 @@ fn picture_coding_type_bits_5_3() {
 }
 
 #[test]
-fn parser_frame_rate_method() {
+fn the_kept_sequence_header_gives_the_frame_rate() {
     let mut parser = Mpeg2Parser::new();
     let mut data = make_seq_header(720, 576, 2, 3);
     data.extend_from_slice(&make_picture_header(PICTURE_TYPE_I));
@@ -1319,7 +1323,10 @@ fn parser_frame_rate_method() {
     let _ = parse_then_flush(&mut parser, &make_pes(data, Some(0)));
 
     assert_eq!(parser.codec_private().unwrap()[4..7], [0x2D, 0x02, 0x40]);
-    assert_eq!(parser.frame_rate(), Some((25, 1))); // frame_rate_code 3 = 25fps
+    assert_eq!(
+        parse_frame_rate(&parser.codec_private().unwrap()),
+        Some((25, 1))
+    ); // frame_rate_code 3 = 25fps
 }
 
 #[test]
