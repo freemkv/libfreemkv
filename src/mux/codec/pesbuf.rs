@@ -63,8 +63,8 @@ thread_local! {
 /// Internal hard cap on buffered bytes — defense-in-depth, mirroring
 /// reorder.rs's `MAX_GOP_BYTES`/`MAX_GOP_FRAMES`. Even a caller that never
 /// drains (a misbehaving or crafted-input codec) cannot grow this buffer
-/// without bound: a push past the cap drops the OLDEST bytes to make room,
-/// through `drain`, so attribution of the surviving bytes stays correct. Real
+/// without bound: a push past the cap first drops the OLDEST bytes, so attribution
+/// of the surviving bytes stays correct. Real
 /// callers cap their own access units far below this (DTS at 64 KiB), so this only ever
 /// fires on pathological input. Bounding the bytes also bounds the mark count, since
 /// every mark is anchored to at least one byte.
@@ -90,6 +90,10 @@ pub(crate) struct PesBuf {
 /// at least half the buffer: each live byte then moves O(1) times, not once per AU.
 const COMPACT_AFTER: usize = 64 * 1024;
 
+/// Capacity kept when the buffer empties or compacts: one oversized packet must not pin its
+/// memory for the rest of the stream.
+const KEEP_CAPACITY: usize = 1024 * 1024;
+
 impl PesBuf {
     pub(crate) fn with_capacity(n: usize) -> Self {
         Self {
@@ -108,9 +112,7 @@ impl PesBuf {
         if pes.data.is_empty() {
             return 0;
         }
-        self.add_mark(PesFacts::of(pes));
-        self.buf.extend_from_slice(&pes.data);
-        self.enforce_cap()
+        self.append(&pes.data, PesFacts::of(pes))
     }
 
     /// Append a payload under facts the caller resolved — for a parser that
@@ -120,18 +122,22 @@ impl PesBuf {
         if data.is_empty() {
             return 0;
         }
-        self.add_mark(facts);
-        self.buf.extend_from_slice(data);
-        self.enforce_cap()
+        self.append(data, facts)
     }
 
-    /// Enforce [`MAX_BUFFERED_BYTES`] by dropping the oldest bytes when a push
-    /// overflows it. `drain` forgets the marks left behind, so the surviving bytes
-    /// keep correct attribution and the mark count stays bounded with the bytes.
-    fn enforce_cap(&mut self) -> usize {
-        let overflow = self.len().saturating_sub(MAX_BUFFERED_BYTES);
-        self.drain(overflow);
-        overflow
+    // Append `data` under `facts`, first dropping the oldest bytes that would pass the cap, so
+    // live bytes never pass it. Returns how many were dropped.
+    fn append(&mut self, data: &[u8], facts: PesFacts) -> usize {
+        let over = (self.len() + data.len()).saturating_sub(MAX_BUFFERED_BYTES);
+        let old = over.min(self.len());
+        self.drain(old);
+        if over > 0 && self.is_empty() {
+            self.marks.clear();
+            self.timed.clear();
+        }
+        self.add_mark(facts);
+        self.buf.extend_from_slice(&data[over - old..]);
+        over
     }
 
     fn add_mark(&mut self, facts: PesFacts) {
@@ -206,9 +212,11 @@ impl PesBuf {
         self.head += n;
         if self.head == self.buf.len() {
             self.buf.clear();
+            self.buf.shrink_to(KEEP_CAPACITY);
             self.head = 0;
         } else if self.head >= COMPACT_AFTER && self.head * 2 >= self.buf.len() {
             self.buf.drain(..self.head);
+            self.buf.shrink_to(KEEP_CAPACITY);
             self.head = 0;
         }
         self.base += n as u64;
@@ -258,6 +266,7 @@ impl PesBuf {
 
     pub(crate) fn clear(&mut self) {
         self.buf.clear();
+        self.buf.shrink_to(KEEP_CAPACITY);
         self.head = 0;
         self.base = 0;
         self.marks.clear();
