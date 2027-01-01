@@ -2468,3 +2468,68 @@ fn a_padded_core_is_not_searched() {
     assert_eq!(got, cores.map(|c| &c[..]));
     assert_eq!(parser.dropped_frames(), 0);
 }
+
+// Work bound: waiting for the next core must not search the whole wait again for each packet.
+#[test]
+fn waiting_for_the_next_core_is_linear() {
+    let data = [make_dts_core(96), vec![0x11; 60_000]].concat();
+    let fed = data.len();
+    let mut parser = DtsParser::new();
+    SCANNED.with(|c| c.set(0));
+    let mut frames = Vec::new();
+    for (i, chunk) in data.chunks(64).enumerate() {
+        let pts = (i == 0).then_some(90_000);
+        frames.extend(parser.parse(&make_pes(chunk.to_vec(), pts)));
+    }
+    frames.extend(parser.flush());
+    let scanned = SCANNED.with(|c| c.get());
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].data.len(), 96);
+    assert!(scanned <= 8 * fed, "{scanned} bytes searched for {fed} fed");
+}
+
+// The block count of a header that fails its check does not time anything.
+#[test]
+fn a_damaged_block_count_does_not_move_the_cores_after_it() {
+    let core = make_dts_core(1006);
+    for mut bad in [make_dts_core(1006), core_declaring(5102)] {
+        bad[5] = (62 << 2) | (bad[5] & 3);
+        let data = [core.repeat(2), bad, core.repeat(2)].concat();
+        let mut parser = DtsParser::new();
+        let mut frames = parser.parse(&make_pes(data, Some(90_000)));
+        frames.extend(parser.flush());
+        assert_slots(&frames, &[0, 1, 3, 4]);
+        assert_eq!(parser.dropped_frames(), 1);
+        assert_eq!(parser.dropped_duration_ns(), DTS_CORE_DUR_NS as u64);
+    }
+}
+
+#[test]
+fn a_core_that_declares_too_few_bytes_is_one_lost_core() {
+    let core = make_dts_core(1006);
+    let mut bad = core_declaring(501);
+    bad[501..].fill(0xA5);
+    let cases: [(Vec<u8>, &[i64]); 2] = [
+        (
+            [core.repeat(2), bad.clone(), core.repeat(2)].concat(),
+            &[0, 1, 3, 4],
+        ),
+        ([core.repeat(2), bad].concat(), &[0, 1]),
+    ];
+    for (data, slots) in cases {
+        let mut parser = DtsParser::new();
+        let mut frames = parser.parse(&make_pes(data, Some(90_000)));
+        frames.extend(parser.flush());
+        assert_slots(&frames, slots);
+        assert_eq!(parser.dropped_frames(), 1);
+    }
+}
+
+#[test]
+fn a_track_with_no_valid_core_is_reported() {
+    let mut parser = DtsParser::new();
+    let mut frames = parser.parse(&make_pes(vec![0x55; 20_000], Some(90_000)));
+    frames.extend(parser.flush());
+    assert!(frames.is_empty());
+    assert_eq!(parser.dropped_frames(), 1);
+}

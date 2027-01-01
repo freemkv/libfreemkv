@@ -189,6 +189,9 @@ pub(crate) struct AuAssembler {
     /// Test-only: bytes moved to reclaim the front of `buf`.
     #[cfg(test)]
     moved: usize,
+    /// Test-only: bytes searched behind gap marks.
+    #[cfg(test)]
+    gap_scanned: usize,
 }
 
 impl AuAssembler {
@@ -224,6 +227,8 @@ impl AuAssembler {
             copy_path_hits: 0,
             #[cfg(test)]
             moved: 0,
+            #[cfg(test)]
+            gap_scanned: 0,
         }
     }
 
@@ -246,6 +251,8 @@ impl AuAssembler {
             copy_path_hits: 0,
             #[cfg(test)]
             moved: 0,
+            #[cfg(test)]
+            gap_scanned: 0,
         }
     }
 
@@ -425,6 +432,10 @@ impl AuAssembler {
                 }
                 self.pending_gap = true;
                 let from = self.head + (o - self.base) as usize;
+                #[cfg(test)]
+                {
+                    self.gap_scanned += end - from;
+                }
                 discontinuity |= self.buf[from..end].iter().any(|&b| b != 0);
             }
             if cut {
