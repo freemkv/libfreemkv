@@ -80,11 +80,14 @@ fn estimate_reserve(title: &DiscTitle, included: &[usize]) -> u64 {
             DiscStream::Audio(a) => {
                 // A DTS core AU is ~512 samples vs 1536 for (E-)AC-3; modelling every
                 // audio track as AC-3 under-reserved DTS tracks 3x and forced fallback.
-                let samples_per_frame = match a.codec {
-                    Codec::Dts | Codec::DtsHdMa | Codec::DtsHdHr => 512.0,
-                    _ => 1536.0,
+                let (rate, samples_per_frame) = match a.codec {
+                    // The frame is counted in core samples, and the core is at most 48 kHz.
+                    Codec::Dts | Codec::DtsHdMa | Codec::DtsHdHr => {
+                        (a.sample_rate.hz().min(48_000.0), 512.0)
+                    }
+                    _ => (a.sample_rate.hz(), 1536.0),
                 };
-                est_samples += dur * (a.sample_rate.hz() / samples_per_frame);
+                est_samples += dur * (rate / samples_per_frame);
             }
             DiscStream::Subtitle(_) => {}
         }

@@ -835,9 +835,9 @@ pub enum SampleRate {
     S176_4,
     /// 192 kHz — highest BD audio (LPCM)
     S192,
-    /// 48/96 kHz combo (secondary audio resampled)
+    /// 48/96 kHz combo: a 48 kHz core and a 96 kHz extension in one stream
     S48_96,
-    /// 48/192 kHz combo (secondary audio resampled)
+    /// 48/192 kHz combo: a 48 kHz core and a 192 kHz extension in one stream
     S48_192,
     /// Unknown sample rate
     Unknown,
@@ -1710,15 +1710,15 @@ impl SampleRate {
         }
     }
 
-    /// Sample rate in Hz (primary rate for combo rates).
+    /// Sample rate in Hz. For a combo, the extension's: the rate the whole stream plays at.
     pub fn hz(&self) -> f64 {
         match self {
             SampleRate::S44_1 => 44100.0,
-            SampleRate::S48 | SampleRate::S48_96 | SampleRate::S48_192 => 48000.0,
+            SampleRate::S48 => 48000.0,
             SampleRate::S88_2 => 88200.0,
-            SampleRate::S96 => 96000.0,
+            SampleRate::S96 | SampleRate::S48_96 => 96000.0,
             SampleRate::S176_4 => 176400.0,
-            SampleRate::S192 => 192000.0,
+            SampleRate::S192 | SampleRate::S48_192 => 192000.0,
             // 0.0, not 48000.0 — see AudioChannels::count. A fabricated rate is
             // indistinguishable from a real one; a zero is not.
             SampleRate::Unknown => 0.0,
