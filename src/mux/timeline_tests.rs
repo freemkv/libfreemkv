@@ -2305,3 +2305,25 @@ fn marks_that_place_nothing_give_no_plan() {
         "an empty clip without spans"
     );
 }
+
+// Marks that trim the file at both ends, the IN mid-GOP, count nothing as damage.
+#[test]
+fn a_trim_at_a_mark_is_never_damage() {
+    let marks = (1_350_000, 2_700_000); // 30 s to 60 s of a file running 0 to 100 s
+    for n in [1u64, 2] {
+        let clips: Vec<Marks> = (0..n)
+            .map(|i| (marks.0, marks.1, Some((i * 500_000, (i + 1) * 500_000))))
+            .collect();
+        let mut tc = TimelineContinuity::with_clips(&marked(&clips));
+        for clip in 0..n {
+            for i in 0..2500u64 {
+                let pic = Some(pic(i % 12 == 0));
+                let byte = Some(clip * 500_000 + i * 100);
+                tc.map_picture(i as i64 * S / 25, true, 0, true, byte, pic);
+            }
+        }
+        assert!(tc.dropped_total() > 0);
+        let cursors = &tc.seams.as_ref().expect("plan").cursors;
+        assert_eq!(cursors.iter().map(|c| c.damaged).sum::<u64>(), 0, "{n}");
+    }
+}

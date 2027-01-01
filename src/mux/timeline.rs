@@ -87,8 +87,6 @@ pub(crate) struct SeamPlan {
     cursors: Vec<TrackPos>,
     /// Per clip: the first and last raw PTS kept, over all tracks.
     reached: Vec<Option<(i64, i64)>>,
-    /// Pictures whose time proved damaged after the marks dropped them.
-    damaged: u64,
 }
 
 // Consecutive clips that share one feed span.
@@ -116,10 +114,14 @@ struct TrackPos {
     high_ns: Option<i64>,
     /// Output time crossed in steps a playing track makes.
     covered_ns: i64,
-    /// Last raw PTS inside the marks.
-    inside_ns: Option<i64>,
+    /// Clip and raw PTS of the last picture that stood in its clip: kept, or lost only to damage.
+    inside: Option<(usize, i64)>,
     /// Where a far step left from, and the pictures since.
     away: Option<(i64, u32)>,
+    /// The references were broken by damage, not by a mark.
+    hurt: bool,
+    /// Pictures lost to damaged timestamps, not reported yet.
+    damaged: u64,
 }
 
 /// A video picture as the seam plan sees it: enough to keep its trims decodable.
@@ -318,7 +320,6 @@ impl SeamPlan {
             by_byte,
             cursors: Vec::new(),
             dropped: Vec::new(),
-            damaged: 0,
         })
     }
 
@@ -381,29 +382,56 @@ impl SeamPlan {
         i128::from(covered) * 2 >= i128::from(self.promised_ns())
     }
 
-    // Count pictures whose far time proves damaged because the track comes back to where it left.
-    fn note_damage(&mut self, raw_ns: i64, track: usize) {
-        let c = self.clips[0];
+    // Whether byte `b` names exactly one clip. Where several share a file, a picture outside
+    // the marks cannot be told from a trim.
+    fn one_clip_at(&self, b: u64) -> bool {
+        self.spans_trusted && self.run_at_byte(b).is_some_and(|r| r.end - r.first == 1)
+    }
+
+    // Count the pictures a damaged timestamp cost. Proof is a far step out of the marks that
+    // comes back to where it left; a trim at a mark never does.
+    fn note_damage(
+        &mut self,
+        raw_ns: i64,
+        track: usize,
+        keyframe: bool,
+        placed: bool,
+        keep: bool,
+        was_broken: bool,
+    ) {
         let pos = &mut self.cursors[track];
-        if raw_ns >= c.in_ns && raw_ns <= c.out_ns {
-            if let Some((left, seen)) = pos.away.take()
-                && raw_ns.saturating_sub(left).saturating_abs() <= JUMP_RETURN_NS
-            {
-                self.damaged = self.damaged.saturating_add(u64::from(seen));
+        let clip = pos.clip;
+        if pos.inside.is_some_and(|(c, _)| c != clip) {
+            (pos.inside, pos.away, pos.hurt) = (None, None, false);
+        }
+        let off = |left: i64| raw_ns.saturating_sub(left).saturating_abs();
+        if !placed {
+            pos.away = match (pos.away, pos.inside) {
+                (Some((left, n)), _) if n < JUMP_PICTURES && off(left) > FORWARD_JUMP_NS => {
+                    Some((left, n + 1))
+                }
+                (None, Some((_, left))) if off(left) > FORWARD_JUMP_NS => Some((left, 1)),
+                _ => None,
+            };
+            if pos.away.is_none() {
+                (pos.inside, pos.hurt) = (None, false);
             }
-            pos.inside_ns = Some(raw_ns);
             return;
         }
-        match (pos.away, pos.inside_ns) {
-            (Some((_, seen)), _) if seen >= JUMP_PICTURES => {
-                (pos.away, pos.inside_ns) = (None, None);
-            }
-            (Some((left, seen)), _) => pos.away = Some((left, seen + 1)),
-            (None, Some(left)) if raw_ns.saturating_sub(left) > FORWARD_JUMP_NS => {
-                pos.away = Some((left, 1));
-            }
-            _ => {}
+        if let Some((left, n)) = pos.away.take()
+            && off(left) <= JUMP_RETURN_NS
+        {
+            pos.damaged = pos.damaged.saturating_add(u64::from(n));
+            pos.hurt |= was_broken;
         }
+        // Damage reaches past the keyframe that ends it only for that one's leading pictures.
+        if keyframe {
+            pos.hurt &= was_broken;
+        }
+        if !keep && pos.hurt {
+            pos.damaged = pos.damaged.saturating_add(1);
+        }
+        pos.inside = (keep || pos.hurt).then_some((clip, raw_ns));
     }
 
     /// How many frames this track has had dropped for falling outside every
@@ -470,12 +498,20 @@ impl SeamPlan {
         pic: SeamPic,
     ) -> Option<i64> {
         let placed = self.place(raw_ns, track, has_reorder, src_byte);
-        if self.clips.len() == 1 && self.spans_trusted && src_byte.is_some() {
-            self.note_damage(raw_ns, track);
-        }
+        let was_broken = self.cursors[track].refs.broken;
         let keep = self.cursors[track]
             .refs
             .admit(raw_ns, placed.is_some(), pic);
+        if src_byte.is_some_and(|b| self.one_clip_at(b)) {
+            self.note_damage(
+                raw_ns,
+                track,
+                pic.keyframe,
+                placed.is_some(),
+                keep,
+                was_broken,
+            );
+        }
         if placed.is_some() && !keep {
             self.dropped[track] = self.dropped[track].saturating_add(1);
             return None;
@@ -520,8 +556,10 @@ impl SeamPlan {
                     out_taken: None,
                     high_ns: None,
                     covered_ns: 0,
-                    inside_ns: None,
+                    inside: None,
                     away: None,
+                    hurt: false,
+                    damaged: 0,
                 },
             );
             self.dropped.resize(track + 1, 0);
@@ -865,7 +903,6 @@ impl TimelineContinuity {
             frames_written = written,
             "frames outside the playlist's clip marks were dropped"
         );
-        self.warn_damaged();
         Ok(())
     }
 
@@ -890,21 +927,36 @@ impl TimelineContinuity {
                 "most frames of the exported tracks lie outside the playlist's clip marks and \
                  were left out"
             );
-            self.warn_damaged();
             return Ok(());
         }
         self.check_drops(dropped, written)
     }
 
-    fn warn_damaged(&self) {
-        let damaged = self.seams.as_ref().map_or(0, |p| p.damaged);
-        if damaged > 0 {
-            tracing::warn!(
-                target: "mux",
-                damaged,
-                "pictures with a damaged timestamp were dropped, with the pictures that predict \
-                 from them"
-            );
+    /// Report the pictures of `tracks` (all when `None`) lost to damaged timestamps, to the log
+    /// and to the run's loss count. Taken: a second call adds nothing.
+    pub(crate) fn report_damaged(
+        &mut self,
+        tracks: Option<&[usize]>,
+        flush: Option<&crate::io::FlushProgress>,
+    ) {
+        let Some(plan) = &mut self.seams else { return };
+        let mut damaged = 0u64;
+        for (t, pos) in plan.cursors.iter_mut().enumerate() {
+            if tracks.is_none_or(|ts| ts.contains(&t)) {
+                damaged = damaged.saturating_add(std::mem::take(&mut pos.damaged));
+            }
+        }
+        if damaged == 0 {
+            return;
+        }
+        tracing::warn!(
+            target: "mux",
+            damaged,
+            "pictures with a damaged timestamp were dropped, with the pictures that predict \
+             from them"
+        );
+        if let Some(f) = flush {
+            f.add_lost(damaged);
         }
     }
 

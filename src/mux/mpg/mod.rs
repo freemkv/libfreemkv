@@ -130,6 +130,8 @@ pub struct MpgSink<W: Write + Send> {
     frames: u64,
     finished: bool,
     failed: bool,
+    /// The run's counters, told what damaged timestamps cost at finish.
+    flush: Option<crate::io::FlushProgress>,
 }
 
 // The offset of the first picture start code (`00 00 01 00`): where a video AU commences
@@ -360,6 +362,7 @@ impl<W: Write + Send> MpgSink<W> {
             timeline,
             origin_saturated: 0,
             frames: 0,
+            flush: None,
             finished: false,
             failed: false,
         })
@@ -857,6 +860,10 @@ impl<W: Write + Send> MpgSink<W> {
         Ok(())
     }
 
+    pub(crate) fn set_flush(&mut self, flush: crate::io::FlushProgress) {
+        self.flush = Some(flush);
+    }
+
     fn finish_inner(&mut self) -> io::Result<()> {
         self.deriver.finish();
         self.drain_video()?;
@@ -869,6 +876,7 @@ impl<W: Write + Send> MpgSink<W> {
             }
         }
         // Design §2.3 EOF: a short input is written, not failed; zero frames is MuxEmpty.
+        self.timeline.report_damaged(None, self.flush.as_ref());
         self.timeline
             .check_drops(self.timeline.dropped_total(), self.frames)?;
         if self.frames == 0 {

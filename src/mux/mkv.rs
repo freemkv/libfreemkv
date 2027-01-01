@@ -725,6 +725,8 @@ pub struct MkvMuxer<W: Write + Seek> {
     track_has_mvc_mapping: Vec<bool>,
     /// Cross-clip timeline-continuity corrector (clip-boundary PTS rebasing).
     continuity: TimelineContinuity,
+    /// The run's counters, told what damaged timestamps cost at finish.
+    flush: Option<crate::io::FlushProgress>,
     cues: Vec<CuePoint>,
     /// Cues were dropped to bound memory; said once.
     cues_thinned: bool,
@@ -1843,6 +1845,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 .position(|t| t.track_type == ebml::TRACK_TYPE_VIDEO),
             track_has_mvc_mapping,
             continuity: TimelineContinuity::new(),
+            flush: None,
             cues: Vec::new(),
             cues_thinned: false,
             frame_count: 0,
@@ -1970,6 +1973,10 @@ impl<W: Write + Seek> MkvMuxer<W> {
     /// inference path.
     pub(crate) fn set_clips(&mut self, clips: &[crate::disc::Clip]) {
         self.continuity = TimelineContinuity::with_clips(clips);
+    }
+
+    pub(crate) fn set_flush(&mut self, flush: crate::io::FlushProgress) {
+        self.flush = Some(flush);
     }
 
     /// Write a single frame. `duration_ns = Some` emits a `BlockGroup` with
@@ -2827,6 +2834,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         for (track, layout) in settled {
             self.settle_channels(track, layout)?;
         }
+        self.continuity.report_damaged(None, self.flush.as_ref());
         // Order matters: a title the seam plan dropped ENTIRELY also has zero frames,
         // and `MkvInvalid` is classified as a skippable empty nav/menu stub — so that
         // case must be decided FIRST, or a real feature silently drops at exit 0.

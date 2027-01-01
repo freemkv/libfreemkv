@@ -1451,6 +1451,8 @@ impl DemuxSink {
             .enumerate()
             .filter_map(|(i, slot)| slot.as_ref().map(|_| i))
             .collect();
+        self.timeline
+            .report_damaged(Some(&persisted_tracks), self.flush.as_ref());
         let steady: Vec<usize> = (persisted_tracks.iter().copied())
             .filter(|&i| {
                 let t = self.tracks[i].as_ref();

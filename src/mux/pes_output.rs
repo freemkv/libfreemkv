@@ -192,15 +192,16 @@ impl<'u> PesOutput<'u> {
                     let (file, id) = writeback_file(path, title.size_bytes, flush)?;
                     let writer: Box<dyn super::WriteSeek + Send> =
                         Box::new(std::io::BufWriter::with_capacity(IO_BUF_SIZE, file));
-                    Ok((
-                        Box::new(MkvStream::create_with_default_audio(
-                            writer,
-                            title,
-                            Some(path),
-                            default_audio_language,
-                        )?),
-                        id,
-                    ))
+                    let mut sink = MkvStream::create_with_default_audio(
+                        writer,
+                        title,
+                        Some(path),
+                        default_audio_language,
+                    )?;
+                    if let Some(f) = flush {
+                        sink.set_flush(f.progress.clone());
+                    }
+                    Ok((Box::new(sink), id))
                 })
             }
             PesOutput::Mp4(path) => {
@@ -213,7 +214,11 @@ impl<'u> PesOutput<'u> {
                 created(path, || {
                     let (file, id) = writeback_file(path, title.size_bytes, flush)?;
                     let writer = std::io::BufWriter::with_capacity(IO_BUF_SIZE, file);
-                    Ok((Box::new(super::mp4::Mp4Sink::create(writer, title)?), id))
+                    let mut sink = super::mp4::Mp4Sink::create(writer, title)?;
+                    if let Some(f) = flush {
+                        sink.set_flush(f.progress.clone());
+                    }
+                    Ok((Box::new(sink), id))
                 })
             }
             PesOutput::Mpg(path) => {
@@ -225,7 +230,11 @@ impl<'u> PesOutput<'u> {
                 created(path, || {
                     let (file, id) = writeback_file(path, title.size_bytes, flush)?;
                     let writer = std::io::BufWriter::with_capacity(IO_BUF_SIZE, file);
-                    Ok((Box::new(super::mpg::MpgSink::create(writer, title)?), id))
+                    let mut sink = super::mpg::MpgSink::create(writer, title)?;
+                    if let Some(f) = flush {
+                        sink.set_flush(f.progress.clone());
+                    }
+                    Ok((Box::new(sink), id))
                 })
             }
             PesOutput::M2ts(path) => {

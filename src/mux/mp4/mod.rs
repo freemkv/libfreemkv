@@ -261,6 +261,8 @@ pub struct Mp4Sink<W: Write + Seek> {
     frames_mapped: u64,
     // Video frames ahead of their track's first keyframe, which nothing can decode.
     dropped_pre_key: u64,
+    /// The run's counters, told what damaged timestamps cost at finish.
+    flush: Option<crate::io::FlushProgress>,
 }
 
 impl<W: Write + Seek> Mp4Sink<W> {
@@ -408,6 +410,7 @@ impl<W: Write + Seek> Mp4Sink<W> {
             ref_video,
             frames_mapped: 0,
             dropped_pre_key: 0,
+            flush: None,
             dropped: Vec::new(),
         })
     }
@@ -459,7 +462,12 @@ impl<W: Write + Seek> Mp4Sink<W> {
         bx(b"moov", &moov)
     }
 
+    pub(crate) fn set_flush(&mut self, flush: crate::io::FlushProgress) {
+        self.flush = Some(flush);
+    }
+
     fn finish_inner(&mut self) -> io::Result<()> {
+        self.timeline.report_damaged(None, self.flush.as_ref());
         self.timeline
             .check_drops(self.timeline.dropped_total(), self.frames_mapped)?;
         if self.dropped_pre_key > 0 {

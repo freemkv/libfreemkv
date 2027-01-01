@@ -449,6 +449,7 @@ impl M2tsStream {
     }
 
     fn finish_inner(&mut self) -> io::Result<()> {
+        self.timeline.report_damaged(None, self.flush.as_ref());
         self.timeline
             .check_drops(self.timeline.dropped_total(), self.frames_mapped)?;
         // The muxer's start-up hold is written here, so its counts are whole only after it.

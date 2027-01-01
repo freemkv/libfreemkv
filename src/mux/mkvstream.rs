@@ -727,6 +727,8 @@ struct PendingMux {
     origin_lead_ns: i64,
     /// Frames dropped for lying before the Blu-ray clip IN.
     dropped_pre_origin: u64,
+    /// Passed on to the muxer once it is built.
+    flush: Option<crate::io::FlushProgress>,
 }
 
 impl PendingMux {
@@ -1204,8 +1206,16 @@ impl MkvStream {
                 buffered_bytes: 0,
                 origin_lead_ns: 0,
                 dropped_pre_origin: 0,
+                flush: None,
             }))),
         })
+    }
+
+    // The run's counters, for the losses the muxer reports at finish.
+    pub(crate) fn set_flush(&mut self, flush: crate::io::FlushProgress) {
+        if let Mode::Write(WriteMode::Pending(p)) = &mut self.mode {
+            p.flush = Some(flush);
+        }
     }
 
     // Build the muxer from the pending state, setting the primary video track's
@@ -1273,6 +1283,9 @@ impl MkvStream {
         }
         // Seam correction from the playlist's marks where the title has them.
         muxer.set_clips(&self.disc_title.clips);
+        if let Some(flush) = pending.flush.take() {
+            muxer.set_flush(flush);
+        }
         muxer.set_origin_lead_ns(pending.origin_lead_ns, pending.dropped_pre_origin);
         if let Some(path) = &pending.opening_capture_path {
             muxer.set_opening_capture(crate::diag::OpeningCapture::new(path, pending.tracks.len()));
