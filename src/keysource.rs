@@ -407,12 +407,14 @@ pub trait KeySource {
     }
 }
 
-/// Read up to `n` ENCRYPTED 6144-byte aligned units from `title`'s body, raw (no decrypt) — the
-/// content samples that populate [`DiscInputs::samples`] for a key server to validate a
-/// candidate against.
-/// Lives in the library, not a key-source crate: carving units is decryption *mechanism*.
-/// "Encrypted" is the AACS CPI (`buf[0] & 0xc0`), NOT the `is_clean` TS-sync heuristic.
-/// A Stop ends sampling early with the partial set; callers must check their own `Halt`.
+/// Read up to `n` ENCRYPTED 6144-byte aligned units from `title`'s body, raw (no decrypt):
+/// the samples for [`DiscInputs::samples`]. "Encrypted" is the container's own flag: the
+/// AACS CPI (`buf[0] & 0xc0`) for BD-TS, any pack flagged scrambled for a program stream
+/// (HD DVD), never a look at the TS sync.
+///
+/// A Stop, a lost drive or a transport failure ends sampling with the units read so far and
+/// no error. A short or empty result is not proof of clear content: check your `Halt` and
+/// the drive.
 pub fn read_encrypted_units(
     reader: &mut dyn crate::sector::SectorSource,
     title: &crate::disc::DiscTitle,
@@ -440,6 +442,18 @@ pub(crate) fn encrypted_units_outside(
     n: usize,
     skip: &[(u32, u32)],
 ) -> Vec<Vec<u8>> {
+    encrypted_units_until(reader, extents, format, n, skip, None)
+}
+
+// `encrypted_units_outside`, ended by a Stop on `halt` before the next read, with what it has.
+pub(crate) fn encrypted_units_until(
+    reader: &mut dyn crate::sector::SectorSource,
+    extents: &[crate::disc::Extent],
+    format: crate::disc::ContentFormat,
+    n: usize,
+    skip: &[(u32, u32)],
+    halt: Option<&crate::halt::Halt>,
+) -> Vec<Vec<u8>> {
     use crate::aacs::content::{ALIGNED_UNIT_LEN, ALIGNED_UNIT_SECTORS, aacs_unit_encrypted};
     const CHUNK_UNITS: u32 = 15; // 45 sectors/read — under the drive transfer cap
     // Probe several evenly-spaced points across EACH extent, not just midpoint
@@ -451,8 +465,19 @@ pub(crate) fn encrypted_units_outside(
     if n == 0 {
         return out;
     }
+    let mut offset = 0u64;
     for ext in extents {
-        let total_units = ext.sector_count / ALIGNED_UNIT_SECTORS;
+        // BD units are whole and run on across a file's extents (KS-1, KS-2): start at the first
+        // one that begins in this extent. Files are whole units too, so clips keep the grid.
+        let lead = match format {
+            crate::disc::ContentFormat::BdTs => {
+                offset.next_multiple_of(ALIGNED_UNIT_SECTORS as u64) - offset
+            }
+            _ => 0,
+        } as u32;
+        offset += ext.sector_count as u64;
+        let start_lba = ext.start_lba.saturating_add(lead);
+        let total_units = ext.sector_count.saturating_sub(lead) / ALIGNED_UNIT_SECTORS;
         if total_units == 0 {
             continue;
         }
@@ -471,11 +496,12 @@ pub(crate) fn encrypted_units_outside(
             next_unit = unit + units_this;
             // Saturate: start_lba comes from attacker-controlled UDF/MPLS extents;
             // near u32::MAX it would otherwise panic (debug) or wrap (release).
-            // An over-capacity LBA fails cleanly via the is_err() skip below.
-            let lba = ext
-                .start_lba
-                .saturating_add(unit.saturating_mul(ALIGNED_UNIT_SECTORS));
+            // An over-capacity LBA fails as a read error, handled below.
+            let lba = start_lba.saturating_add(unit.saturating_mul(ALIGNED_UNIT_SECTORS));
             let count = (units_this * ALIGNED_UNIT_SECTORS) as u16;
+            if halt.is_some_and(|h| h.is_cancelled()) {
+                return out;
+            }
             let mut buf = vec![0u8; count as usize * 2048];
             // `false` = no recovery retries; reader is the raw drive/file (no
             // decrypt decorator). A read error skips only THAT probe — it must not
