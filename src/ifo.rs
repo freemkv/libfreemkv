@@ -904,9 +904,9 @@ pub(crate) fn with_txtdt(mut vmg: Vec<u8>, txtdt: &[u8]) -> Vec<u8> {
 // ── VTS parser ──────────────────────────────────────────────────────────────
 
 /// Parse VTS_XX_0.IFO for one title set, falling back to its VTS_XX_0.BUP copy when the IFO
-/// fails, keeps fewer titles than `titles_info` declares, cuts a title's cells short, or has
-/// titles its part table does not place. `Err` for a Stop or a dead bus under either: what the
-/// copy holds is then unknown.
+/// fails, keeps fewer titles than `titles_info` declares, cuts a title's cells short or has none,
+/// or has titles its part table does not place. `Err` for a Stop or a dead bus under either: what
+/// the copy holds is then unknown.
 ///
 /// `titles_info` is a list of (chapter_count, vts_title_number) from TT_SRPT.
 fn parse_vts(
@@ -918,12 +918,16 @@ fn parse_vts(
     let path = format!("/VIDEO_TS/VTS_{vts_number:02}_0.IFO");
     let mut partial = None;
     let mut err = None;
-    // Titles kept, then titles whose PGC the part table proved, then those with all their cells.
+    // Titles kept, then titles whose PGC the part table proved, then those with all their cells;
+    // a title without any may have a damaged PGC.
     let rank = |ts: &DvdTitleSet| {
         (
             ts.titles.len(),
             ts.titles.iter().filter(|t| t.mapped).count(),
-            ts.titles.iter().filter(|t| !t.truncated).count(),
+            ts.titles
+                .iter()
+                .filter(|t| !t.truncated && !t.cells.is_empty())
+                .count(),
         )
     };
     let want = (titles_info.len(), titles_info.len(), titles_info.len());
@@ -944,6 +948,9 @@ fn parse_vts(
             (Some(ts), _) => {
                 if rank(&ts).1 < ts.titles.len() {
                     tracing::warn!(target: "freemkv::scan", vts = vts_number, "no copy of the part table is usable; titles are matched to PGCs by position");
+                }
+                if ts.titles.iter().any(|t| t.cells.is_empty()) {
+                    tracing::debug!(target: "freemkv::scan", vts = vts_number, "a title has no cells in any copy of the VTS IFO");
                 }
                 Ok(ts)
             }
