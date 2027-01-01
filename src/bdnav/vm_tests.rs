@@ -71,14 +71,14 @@ fn call_object_follows_the_play_path_like_jump_object() {
 
 #[test]
 fn call_title_resolves_through_the_index_like_jump_title() {
-    // CallTitle 1 → titles[0] = HDMV obj 1 (which PlayPLs 42).
-    let d = build(&[&[call_title(1)], &[play_pl(42)]]);
+    // CallTitle 1 → titles[0] = HDMV obj 2 (which PlayPLs 42); obj 1 plays 7.
+    let d = build(&[&[call_title(1)], &[play_pl(7)], &[play_pl(42)]]);
     let mobjs = mobj::parse(&d).unwrap();
     let index = idx(
         PlaybackObj::Hdmv { id_ref: 0 },
-        vec![PlaybackObj::Hdmv { id_ref: 1 }],
+        vec![PlaybackObj::Hdmv { id_ref: 2 }],
     );
-    assert_eq!(resolve(&index, &mobjs, &|id| id == 42), Some(42));
+    assert_eq!(resolve(&index, &mobjs, &|id| id == 7 || id == 42), Some(42));
 }
 
 #[test]
@@ -168,15 +168,15 @@ fn register_fold_and_cmp_skip_reach_playpl() {
 
 #[test]
 fn jumptitle_namespace_differs_from_jumpobject() {
-    // JumpTitle 1 → titles[0] = HDMV obj 1 (which PlayPLs 42). Proves title
-    // numbers resolve through the index, not as object indices.
-    let d = build(&[&[jump_title(1)], &[play_pl(42)]]);
+    // JumpTitle 1 → titles[0] = HDMV obj 2 (which PlayPLs 42); obj 1 plays 7. Proves
+    // title numbers resolve through the index, not as object indices.
+    let d = build(&[&[jump_title(1)], &[play_pl(7)], &[play_pl(42)]]);
     let mobjs = mobj::parse(&d).unwrap();
     let index = idx(
         PlaybackObj::Hdmv { id_ref: 0 },
-        vec![PlaybackObj::Hdmv { id_ref: 1 }],
+        vec![PlaybackObj::Hdmv { id_ref: 2 }],
     );
-    assert_eq!(resolve(&index, &mobjs, &|id| id == 42), Some(42));
+    assert_eq!(resolve(&index, &mobjs, &|id| id == 7 || id == 42), Some(42));
 }
 
 // ADD/MUL saturate at 0xFFFFFFFF (libbluray hdmv_vm.c ADD_u32/MUL_u32,

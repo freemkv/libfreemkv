@@ -586,3 +586,22 @@ fn sets_keyed_late_share_the_scan_budget() {
     let read = data_reads(&source.disc);
     assert!(read <= 420_000, "{read} sectors read");
 }
+
+// One passing check comes by chance: on its own it proves no key.
+#[test]
+fn a_key_passing_one_check_opens_nothing() {
+    use super::tests::{A, B, sector};
+    let at = PART_START + 50_000;
+    let mut css = hidden_vobs();
+    let none = &mut DecryptKeys::None;
+    let (mut first, _) = sector(&B, true);
+    css.decrypt(at, &mut first, none).unwrap();
+    let mut one = sector(&B, false).1;
+    one[0x200..0x204].copy_from_slice(&[0, 0, 1, 1]);
+    crate::css::lfsr::scramble_sector(&B, &mut one);
+    let wire = [checkable(A, 4, 1).0, one, checkable(A, 4, 2).0].concat();
+    let mut buf = wire.clone();
+    css.decrypt(at + 1, &mut buf, none).unwrap();
+    assert!(buf == wire);
+    assert_eq!(css.take_unopened(), 9);
+}

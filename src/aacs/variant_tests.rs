@@ -409,26 +409,10 @@ fn chain_reports_mkb_incomplete_when_nonce_missing() {
 
 #[test]
 fn walk_processing_key_skips_shift_32_to_63_without_panic() {
-    // u_mask_shift in 0x20..=0x3F passes the 0xC0 revoke check but is out
-    // of u32-shift range. Walk must skip the slot without panicking; with
-    // only this bad slot present, result is None.
-    let mut mkb = vec![
-        0x10, 0x00, 0x00, 0x0C, 0x48, 0x14, 0x10, 0x03, 0x00, 0x00, 0x00, 0x4D,
-    ];
-    // 0x04: u_mask_shift=0x20 (32), uv=2.
-    mkb.extend_from_slice(&[0x04, 0x00, 0x00, 0x09]);
-    mkb.extend_from_slice(&[0x20, 0x00, 0x00, 0x00, 0x02]);
-    mkb.extend_from_slice(&[0x05, 0x00, 0x00, 0x14]);
-    mkb.extend_from_slice(&[0xAB; 16]);
-    mkb.extend_from_slice(&[0x86, 0x00, 0x00, 0x14]);
-    mkb.extend_from_slice(&[0xCD; 16]);
-    let recs = walk_mkb(&mkb);
-    let dk = DeviceKey {
-        key: [0x11; 16],
-        node: 4,
-        uv: 2,
-        u_mask_shift: 3,
-    };
+    let (mut recs, dk, _, _) = synthetic_variant_setup(0x00);
+    assert!(walk_processing_key(&recs, &[dk.clone()]).is_some());
+    // 0x23 = 32 + 3: a wrapping shift would take it for the slot's real shift, 3.
+    recs.iter_mut().find(|r| r.rec_type == 0x04).unwrap().body[0] = 0x23;
     assert!(
         walk_processing_key(&recs, &[dk]).is_none(),
         "out-of-range shift must be skipped, yielding no match"
@@ -447,25 +431,17 @@ fn walk_processing_key_rejects_a_device_key_shift_of_32_or_more() {
 
 #[test]
 fn walk_processing_key_skips_uv_zero() {
-    // A uv == 0 slot is skipped (`if uv == 0 { continue }`). With only a
-    // zero-uv slot present, no DK can match → None.
-    let mut mkb = vec![
-        0x10, 0x00, 0x00, 0x0C, 0x48, 0x14, 0x10, 0x03, 0x00, 0x00, 0x00, 0x4D,
-    ];
-    mkb.extend_from_slice(&[0x04, 0x00, 0x00, 0x09]);
-    mkb.extend_from_slice(&[0x03, 0x00, 0x00, 0x00, 0x00]); // uv = 0
-    mkb.extend_from_slice(&[0x05, 0x00, 0x00, 0x14]);
-    mkb.extend_from_slice(&[0xAB; 16]);
-    mkb.extend_from_slice(&[0x86, 0x00, 0x00, 0x14]);
-    mkb.extend_from_slice(&[0xCD; 16]);
-    let recs = walk_mkb(&mkb);
-    let dk = DeviceKey {
-        key: [0x11; 16],
-        node: 4,
-        uv: 2,
-        u_mask_shift: 3,
-    };
-    assert!(walk_processing_key(&recs, &[dk]).is_none());
+    // A zero-uv slot ahead of the real one: it is skipped and the walk goes on.
+    let (mut recs, dk, _, _) = synthetic_variant_setup(0x00);
+    for r in &mut recs {
+        match r.rec_type {
+            0x04 => r.body = vec![3, 0, 0, 0, 0, 3, 0, 0, 0, 2],
+            0x05 => r.body = [&[0xAB; 16][..], &r.body[..]].concat(),
+            _ => {}
+        }
+    }
+    let m = walk_processing_key(&recs, &[dk]).expect("the second slot matches");
+    assert_eq!((m.uv, m.cvalue_index), (2, 1));
 }
 
 #[test]
