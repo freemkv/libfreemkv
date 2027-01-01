@@ -3088,7 +3088,7 @@ impl Disc {
         const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
         let mut buffered = udf::BufferedSectorReader::new(reader, DEFAULT_BATCH_SECTORS_OPTICAL);
-        let udf_fs = udf::read_filesystem(&mut buffered)?;
+        let udf_fs = udf::read_filesystem_buffered(&mut buffered, 0)?;
 
         // `(rel, declared size, ICB)` of the plain-named files in `dir` matching `pred`, sorted.
         // Of case variants keep the first in directory order: the one a read resolves to,
