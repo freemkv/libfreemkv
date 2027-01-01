@@ -2081,15 +2081,9 @@ fn build(
                     });
                     continue;
                 }
-                let extents: Vec<Extent> = p
-                    .ranges()
-                    .map(|(s, e)| Extent {
-                        start_lba: s,
-                        sector_count: e - s,
-                    })
-                    .collect();
+                let content: Vec<_> = p.ranges().map(|(s, e)| (s, e - s)).collect();
                 // Base content around the forensic segments keeps the piece's own key (K-3).
-                ranges.extend(crate::keys::fmts::fill_gaps(&extents, &cuts, slot));
+                ranges.extend(crate::keys::fmts::fill_gaps(&content, &cuts, slot));
             }
             Verdict::Clear | Verdict::Lazy(_) => {
                 if p.verdict == Verdict::Clear {

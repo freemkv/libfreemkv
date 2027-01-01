@@ -6,7 +6,7 @@
 //! unit grid ([`UnitAligned`]).
 
 use crate::error::{Error, Result};
-use crate::keys::evidence::fatal_read_of;
+use crate::keys::evidence::{fatal_read_of, joined_ranges};
 use crate::sector::{DecryptingSectorSource, SectorSource};
 
 /// Sectors in one AACS aligned unit (6144 bytes).
@@ -339,15 +339,17 @@ pub(crate) fn probe_units(units: u64) -> Vec<u64> {
 }
 
 // `content` `(start, count)` ranges minus the sorted, disjoint `[start, end)` `keyed`
-// ranges, as `[start, end)` pieces.
+// ranges, as `[start, end)` pieces. Only the `keyed` ranges a content range meets are read.
 pub(crate) fn subtract_ranges(content: &[(u32, u32)], keyed: &[(u32, u32)]) -> Vec<(u32, u32)> {
     let mut out = Vec::new();
     for &(start, count) in content {
         let end = start.saturating_add(count);
         let mut pos = start;
-        for &(ks, ke) in keyed {
-            if ke <= pos || ks >= end {
-                continue;
+        // Sorted and disjoint, so their ends ascend too.
+        for &(ks, ke) in &keyed[keyed.partition_point(|k| k.1 <= pos)..] {
+            crate::keys::step();
+            if ks >= end {
+                break;
             }
             if ks > pos {
                 out.push((pos, ks));
@@ -363,23 +365,13 @@ pub(crate) fn subtract_ranges(content: &[(u32, u32)], keyed: &[(u32, u32)]) -> V
 
 // Sort + coalesce overlapping/adjacent `(start, count)` ranges (the content gate's
 // binary search needs them sorted and disjoint); empty ranges are dropped.
-pub(crate) fn merge_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
-    ranges.retain(|&(_, count)| count > 0);
-    ranges.sort_unstable();
-    let mut out: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
-    for (start, count) in ranges {
-        let end = start as u64 + count as u64;
-        if let Some(last) = out.last_mut() {
-            let last_end = last.0 as u64 + last.1 as u64;
-            if start as u64 <= last_end {
-                let merged = last_end.max(end) - last.0 as u64;
-                last.1 = u32::try_from(merged).unwrap_or(u32::MAX);
-                continue;
-            }
-        }
-        out.push((start, count));
-    }
-    out
+pub(crate) fn merge_ranges(ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    let held = ranges.into_iter().filter(|&(_, count)| count > 0);
+    let ends = held.map(|(s, n)| (u64::from(s), u64::from(s) + u64::from(n)));
+    joined_ranges::<u64>(ends.collect(), true)
+        .into_iter()
+        .map(|(s, e)| (s as u32, u32::try_from(e - s).unwrap_or(u32::MAX)))
+        .collect()
 }
 
 /// Reads through `inner` on each content file's AACS unit grid: a read touching a span
