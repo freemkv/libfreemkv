@@ -597,3 +597,12 @@ fn each_type_has_its_own_lost_map() {
     assert_eq!(subtitles, ["eng"]);
     assert_eq!(confidence, crate::labels::Confidence::Medium);
 }
+
+#[test]
+fn a_type_the_map_does_not_list_is_numbered_in_file_order() {
+    let sp = two_english_one_french() + ENG_SUBTITLE;
+    let (audio, subtitles, confidence) = languages_of(&sp, MAPPED_SUBTITLE);
+    assert_eq!(audio, ["eng", "eng", "fra"]);
+    assert_eq!(subtitles, ["eng"]);
+    assert_eq!(confidence, crate::labels::Confidence::High);
+}

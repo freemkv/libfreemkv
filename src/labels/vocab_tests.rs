@@ -651,3 +651,13 @@ fn iso639_1_normalizes_input_and_never_guesses() {
     // A three-letter code is not ISO 639-1 input — that is menu_lang's job.
     assert_eq!(iso639_1_to_iso639_2("eng"), None);
 }
+
+// The first needle found wins, so none may be a part of a later one.
+#[test]
+fn no_compound_language_hides_a_longer_one() {
+    for (i, (needle, ..)) in COMPOUND_LANGS.iter().enumerate() {
+        for (longer, ..) in &COMPOUND_LANGS[i + 1..] {
+            assert!(!longer.contains(needle), "{needle:?} hides {longer:?}");
+        }
+    }
+}

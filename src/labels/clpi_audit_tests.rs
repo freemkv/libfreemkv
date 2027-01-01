@@ -826,3 +826,16 @@ fn a_subtitle_only_a_later_item_lists_leaves_an_orphan() {
         a.rows
     );
 }
+
+#[test]
+fn a_replaced_pip_subtitle_is_no_orphan() {
+    let a = audit_pg(&[
+        (b"00001", 7000, &[], &[0x1205]),
+        (b"00002", 20, &[0x1205], &[]),
+    ]);
+    assert!(
+        !a.rows.iter().any(|r| r.clip == "00001" && r.pid == 0x1205),
+        "{:?}",
+        a.rows
+    );
+}

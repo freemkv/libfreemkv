@@ -3784,3 +3784,50 @@ fn a_huge_purpose_value_is_cut() {
     let labels = interpret_streams(&[stream_with(0, Some(0))], &master);
     assert_eq!(labels[0].purpose, LabelPurpose::Normal);
 }
+
+#[test]
+fn a_first_int_that_is_no_slot_keeps_the_list() {
+    let normal = Some("Normal");
+    let table: &[SynStream] = &[
+        (1, "English", normal),
+        (1, "French", normal),
+        (2, "Spanish", normal),
+        (2, "Dutch", normal),
+    ];
+    let bind = title_class(&[table], &[], false);
+    let (mut disc, udf) = bd_disc(&title_jar(bind, true), &[]);
+    let r = parse(&mut disc, &udf).expect("deluxe labels");
+    let numbers: Vec<u16> = r.labels.iter().map(|l| l.stream_number).collect();
+    assert_eq!(numbers, [1, 2, 3, 4]);
+}
+
+#[test]
+fn an_off_entry_does_not_move_the_stated_slots() {
+    let normal = Some("Normal");
+    let titled: &[SynStream] = &[
+        (0, "", normal),
+        (1, "English", normal),
+        (2, "English", Some("Commentary")),
+    ];
+    let bind = title_class(&[titled], &[(800, 0)], false);
+    let playlist = audio_playlist(b"00001", &[(0x1100, "eng"), (0x1101, "eng")]);
+    let (mut disc, udf) = bd_disc(&title_jar(bind, true), &[("00800.mpls", playlist)]);
+    let r = parse(&mut disc, &udf).expect("deluxe labels");
+    let commentary: Vec<(u16, Option<u16>)> = r
+        .labels
+        .iter()
+        .filter(|l| l.purpose == LabelPurpose::Commentary && l.stream_id.is_some())
+        .map(|l| (l.stream_number, l.stream_id.as_ref().map(|i| i.pid)))
+        .collect();
+    assert_eq!(commentary, [(2, Some(0x1101))]);
+
+    let list: &[SynStream] = &[
+        (0, "", normal),
+        (1, "English", normal),
+        (2, "French", normal),
+    ];
+    let bind = title_class(&[list, list], &[], false);
+    let (mut disc, udf) = bd_disc(&title_jar(bind, true), &[]);
+    let r = parse(&mut disc, &udf);
+    assert!(r.is_none(), "{:?}", r.map(|r| r.labels.len()));
+}
