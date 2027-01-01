@@ -27,6 +27,10 @@ type Resolved = (Option<Extents>, bool, Option<u16>);
 const MAX_CLIP_TRIES: u8 = 8;
 // Title files tried per folder: one per language.
 const MAX_META_FILES: usize = 32;
+// Most bytes of a disc-title XML file read, and characters of the title kept: a real file is a
+// few KB, and 255 characters bounds a crafted name.
+const MAX_META_BYTES: usize = 1024 * 1024;
+const MAX_TITLE_CHARS: usize = 255;
 // Most memory the clips, chapters, streams and extents of one scan's titles may take. The most a
 // disc can author (2000 playlists of 999 items) needs about 300 MB; a crafted one asks for 100x.
 const MAX_SCAN_BYTES: usize = if cfg!(test) { 4 << 20 } else { 512 << 20 };
@@ -702,7 +706,7 @@ impl Disc {
                 xml_files.sort_by_key(|e| !e.name.to_lowercase().contains("eng"));
                 for entry in xml_files.into_iter().take(MAX_META_FILES) {
                     let path = format!("{}/{}", dl_path, entry.name);
-                    let data = match udf_fs.read_file(reader, &path) {
+                    let data = match udf_fs.read_file_prefix(reader, &path, MAX_META_BYTES) {
                         Ok(data) => data,
                         // The scan's reads keep a Stop or a dead bus and end with it.
                         Err(e) if fatal_read_of(reader, &e) => return None,
@@ -727,7 +731,7 @@ impl Disc {
                                 xml[s..s + end].trim(),
                             ));
                             if !title.is_empty() && !crate::labels::is_placeholder_title(&title) {
-                                return Some(title);
+                                return Some(title.chars().take(MAX_TITLE_CHARS).collect());
                             }
                         }
                     }
