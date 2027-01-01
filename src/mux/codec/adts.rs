@@ -158,7 +158,8 @@ pub struct AdtsParser {
     frames: AudioFrames,
     config: Option<Vec<u8>>,
     config_changes: u64,
-    unsupported_warned: bool,
+    // Warned of multi-block frames: with a CRC (dropped), without one (stored whole).
+    unsupported_warned: [bool; 2],
     pid: u16,
 }
 
@@ -185,7 +186,7 @@ impl AdtsParser {
             ),
             config: None,
             config_changes: 0,
-            unsupported_warned: false,
+            unsupported_warned: [false; 2],
             pid: 0,
         }
     }
@@ -208,7 +209,7 @@ fn adts_header(
     data: &[u8],
     config: &mut Option<Vec<u8>>,
     changes: &mut u64,
-    warned: &mut bool,
+    warned: &mut [bool; 2],
     pid: u16,
 ) -> Option<Header> {
     if !matches!(adts_verdict(data), AdtsVerdict::Valid) {
@@ -222,13 +223,13 @@ fn adts_header(
     // With a CRC, multi-block frames keep per-block CRC words in the payload, so refuse them.
     // Without one the blocks' bounds are not coded: the frame goes out whole.
     if blocks > 0 && skip == 9 {
-        if config.is_none() && !std::mem::replace(warned, true) {
+        if config.is_none() && !std::mem::replace(&mut warned[0], true) {
             tracing::warn!(target: "mux", pid, "AAC frames with a CRC and several raw data blocks are not supported; they are dropped");
         }
         return None;
     }
     let bytes = adts_frame_len(data)?;
-    if blocks > 0 && data.len() >= bytes && !std::mem::replace(warned, true) {
+    if blocks > 0 && data.len() >= bytes && !std::mem::replace(&mut warned[1], true) {
         tracing::warn!(target: "mux", pid, "AAC frames hold several raw data blocks; each frame is stored whole, as one access unit");
     }
     // The ASC replaces the ADTS header (payload carries no header/CRC).
