@@ -178,10 +178,10 @@ pub(crate) struct VobuNav {
     pub(crate) dropped_vobus: u64,
     pub(crate) joins: u64,
     // Sector where the next navigation pack must be, whether one was missed since the last
-    // kept VOBU, and that VOBU's VOB.
+    // kept VOBU, and that VOBU's VOB, cell and extent.
     due: Option<u64>,
     lost: bool,
-    vob: Option<u16>,
+    last: Option<(u16, u8, usize)>,
     // While an extent's cell is unknown: another program's id and where its next unit starts.
     other: Option<((u16, u8), Option<u64>)>,
     // Whether a missing first navigation pack has been reported.
@@ -289,8 +289,15 @@ impl VobuNav {
         if let Some(prev) = self.end
             && (start + self.shift - prev).abs() > JOIN_SLACK_TICKS
         {
-            // Time missing with a lost pack, on the same VOB clock, is a gap to keep.
-            let gap = self.lost && self.vob == Some(id.0) && start + self.shift > prev;
+            // Time missing with a lost pack, on the same VOB clock, is a gap to keep, unless the
+            // title left cells out there: more cells passed than extents read.
+            let gap = self.lost
+                && self.last.is_some_and(|(vob, cell, extent)| {
+                    vob == id.0
+                        && (!self.skipped
+                            || usize::from(id.1.saturating_sub(cell)) <= self.extent - extent)
+                })
+                && start + self.shift > prev;
             if !gap {
                 self.shift = prev - start;
                 self.joins += 1;
@@ -300,7 +307,7 @@ impl VobuNav {
         self.skipped = false;
         self.end = Some(end + self.shift);
         self.lost = false;
-        self.vob = Some(id.0);
+        self.last = Some((id.0, id.1, self.extent));
     }
 
     // Whether this pack, the first readable of its extent's cell or not, names the cell. An
