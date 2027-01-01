@@ -982,7 +982,7 @@ struct StsdInfo {
     /// Video `pasp` (hSpacing, vSpacing), both non-zero.
     pasp: Option<(u32, u32)>,
     config: Option<Vec<u8>>,
-    /// Video `colr`/`nclx` colour tags, when present.
+    /// Video `colr`/`nclx` or `nclc` colour tags, when present.
     cicp: Option<MeasuredCicp>,
     /// Video sample entry carries a Dolby Vision `dvcC`/`dvvC` config.
     dolby_vision: bool,
@@ -1066,7 +1066,7 @@ fn parse_stsd(b: &[u8]) -> Option<StsdInfo> {
                 .map(|p| (be32(p, 0), be32(p, 4)))
                 .filter(|&(h, v)| h != 0 && v != 0),
             config,
-            cicp: find_box(children, b"colr").and_then(parse_colr_nclx),
+            cicp: find_box(children, b"colr").and_then(parse_colr),
             dolby_vision: find_box(children, b"dvcC").is_some()
                 || find_box(children, b"dvvC").is_some(),
             channels: 0,
@@ -1278,18 +1278,21 @@ fn ec3_channels(b: &[u8]) -> Option<u16> {
     Some(n)
 }
 
-/// colr → CICP triple when the colour type is `nclx`.
-fn parse_colr_nclx(b: &[u8]) -> Option<MeasuredCicp> {
-    // 'nclx'(4) primaries(2) transfer(2) matrix(2) full_range(1 bit)
-    if b.len() < 11 || &b[..4] != b"nclx" {
-        return None;
-    }
+/// colr → CICP triple for the colour type `nclx`, or QuickTime's `nclc`, which has no range
+/// byte (read as limited).
+fn parse_colr(b: &[u8]) -> Option<MeasuredCicp> {
+    // type(4) primaries(2) transfer(2) matrix(2), then in `nclx` full_range(1 bit)
+    let full_range = match b.get(..4)? {
+        b"nclx" => b.get(10)? & 0x80 != 0,
+        b"nclc" if b.len() >= 10 => false,
+        _ => return None,
+    };
     let code = |o| be16(b, o).min(u8::MAX as u16) as u8;
     Some(MeasuredCicp {
         primaries: code(4),
         transfer: code(6),
         matrix: code(8),
-        range: if b[10] & 0x80 != 0 { 2 } else { 1 },
+        range: if full_range { 2 } else { 1 },
     })
 }
 
