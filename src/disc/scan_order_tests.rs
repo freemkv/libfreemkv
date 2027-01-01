@@ -676,9 +676,9 @@ fn dvd_css_bus_auth_precedes_the_first_udf_read() {
     assert!(css < read);
 }
 
-// A DVD carrying /AACS gets no AACS handshake, so its missing key file is recorded.
+// A DVD carrying /AACS is a DVD: no AACS state or error, and no AACS handshake.
 #[test]
-fn dvd_with_aacs_dir_records_missing_key_file_without_aacs_scsi() {
+fn a_dvd_with_an_aacs_folder_scans_as_a_dvd() {
     let mut mem = dvd_disc();
     lay_dir(
         &mut mem,
@@ -708,11 +708,11 @@ fn dvd_with_aacs_dir_records_missing_key_file_without_aacs_scsi() {
     let mut rig = Rig::new(mem, |t| t.profile = 0x0010);
     let d = Disc::scan(&mut rig.drive, &with_hc()).expect("scan");
     assert!(d.aacs.is_none());
-    assert!(
-        matches!(d.aacs_error, Some(Error::AacsNoKeys)),
-        "{:?}",
-        d.aacs_error
-    );
+    assert!(d.aacs_error.is_none(), "{:?}", d.aacs_error);
+    assert!(!d.encrypted && d.keys_per_title());
+    let mut plain = Rig::new(dvd_disc(), |t| t.profile = 0x0010);
+    let plain = Disc::scan(&mut plain.drive, &with_hc()).expect("scan");
+    assert_eq!(d.protection_label(), plain.protection_label());
     let aacs_class =
         |c: &[u8]| (c[0] == 0xAD && c[7] >= 0x80) || (matches!(c[0], 0xA3 | 0xA4) && c[7] == 0x02);
     assert_eq!(rig.count(aacs_class), 0, "{:02x?}", rig.cdbs());
