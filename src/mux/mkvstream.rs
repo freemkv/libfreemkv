@@ -348,6 +348,8 @@ struct ReadState {
     /// End of the sized Segment, and of the sized Cluster being read, in bytes from the start.
     segment_end: Option<u64>,
     cluster_end: Option<u64>,
+    /// The sized Segment was read to its end; what follows is not Matroska.
+    past_segment: bool,
     /// The sized element being read.
     element: Option<Element>,
     /// A frame that can start an output was parsed: a main video keyframe, or any frame when
@@ -515,6 +517,15 @@ impl ReadState {
         let end = self.declared_end.take().map_or(el.end, |d| d.max(el.end));
         self.count_missing(end.saturating_sub(el.body));
         true
+    }
+
+    // The title ends with its Segment; whatever follows is left unread.
+    fn end_at_segment(&mut self) {
+        self.past_segment = true;
+        tracing::warn!(
+            target: "mux",
+            "the MKV source holds bytes after its Segment that are not part of it; not read"
+        );
     }
 
     // Count the part of the title a cut source does not hold.
@@ -1322,8 +1333,10 @@ impl MkvStream {
                     ended: false,
                 },
                 declared_end,
-                segment_end,
+                // A Segment size too small to hold the header is ignored.
+                segment_end: segment_end.filter(|&e| pos <= e),
                 cluster_end,
+                past_segment: false,
                 element: None,
                 delivered: false,
                 cluster_ts_ticks: 0,
@@ -1622,9 +1635,20 @@ impl MkvStream {
         }
 
         loop {
+            if rs.past_segment {
+                return Ok(None);
+            }
             let header_start = rs.reader.pos;
+            // At or past every end the file declares.
+            let past_end =
+                rs.segment_end.is_some() && rs.declared_end.is_some_and(|e| header_start >= e);
             let (id, size, _) = match ebml::read_element_header(&mut rs.reader) {
                 Ok(h) => h,
+                // Bytes after the Segment that are no element: the title is complete.
+                Err(e) if past_end && is_truncation(&e) => {
+                    rs.end_at_segment();
+                    return Ok(None);
+                }
                 // Only a genuine premature/clean EOF ends the stream; any other error
                 // must propagate, or a mid-mux I/O failure (disc/sector/network)
                 // would silently truncate the output with no error signal.
@@ -1634,6 +1658,14 @@ impl MkvStream {
                 }
                 Err(e) => return Err(e),
             };
+            if past_end {
+                if id != ebml::CLUSTER && !is_segment_or_cluster_child(id) {
+                    rs.end_at_segment();
+                    return Ok(None);
+                }
+                // More of the title: the Segment's size was too small.
+                rs.segment_end = None;
+            }
 
             let body = rs.reader.pos;
             rs.element = (id != ebml::CLUSTER && size != u64::MAX).then(|| Element {
