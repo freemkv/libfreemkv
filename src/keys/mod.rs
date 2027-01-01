@@ -1115,9 +1115,6 @@ pub(crate) fn disc_gate(disc: &Disc, raw: bool) -> Result<()> {
         }
         return Err(key_service_or_no_key(disc));
     }
-    if disc.css.is_some() {
-        return Err(Error::CssKeyMissing);
-    }
     // Encrypted with neither state (the title-key file unread): refuse, a key-service
     // failure keeping its own verdict ("retry / fix the token", not "no key").
     // Per-title keys (DVD CSS) are cracked later, so a stray AACS dir there is not refused.
