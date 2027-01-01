@@ -109,6 +109,24 @@ impl ArtifactLock {
         Self::acquire_within(final_path, watch, halt, ARTIFACT_LOCK_WINDOW)
     }
 
+    // One attempt, for a caller that does not wait: `None` while somebody holds it. Without
+    // `acquire`'s proof that the path still names the locked file.
+    pub(crate) fn try_acquire(final_path: &Path) -> Result<Option<ArtifactLock>> {
+        let failed = |source| Error::IoError { source };
+        let path = lock_path(final_path);
+        let Some(claim) = Claim::take(&claim_key(&path)) else {
+            return Ok(None);
+        };
+        let file = os::open_rw(&path).map_err(failed)?;
+        if let Some(e) = os::foreign(&file, &|f| f.metadata()).map_err(failed)? {
+            return Err(failed(e));
+        }
+        match os::try_lock_exclusive(&file).map_err(failed)? {
+            true => Ok(Some(ArtifactLock { file, path, claim })),
+            false => Ok(None),
+        }
+    }
+
     // `acquire` with the T10 window as a parameter, so tests run in milliseconds.
     pub(crate) fn acquire_within(
         final_path: &Path,
