@@ -148,8 +148,9 @@ impl Side {
 /// Walk `/BDMV/CLIPINF/*.clpi` and `/BDMV/PLAYLIST/*.mpls`, build a `(clip, PID)`-keyed table
 /// of (CLPI fields, MPLS fields), return the merged view. A file that cannot be read or parsed
 /// is logged; a clip whose own `.clpi` is damaged gets no rows, because nothing was compared.
-/// A clip with no `.clpi` at all still shows as MPLS-only. When a playlist cannot be read whole,
-/// no CLPI-only row is reported: it may name the stream.
+/// A clip with no `.clpi` at all still shows as MPLS-only, unless the folder's list is damaged.
+/// When a playlist cannot be read whole, or may be missing from a damaged list, no CLPI-only row
+/// is reported: it may name the stream.
 pub fn audit(reader: &mut dyn SectorSource, udf: &UdfFs) -> ClpiVsMplsAudit {
     audit_within(reader, udf, MAX_AUDIT_ENTRIES)
 }
@@ -159,8 +160,8 @@ fn audit_within(reader: &mut dyn SectorSource, udf: &UdfFs, cap: usize) -> ClpiV
     // MPLS first: each stream under the clip whose STN table lists it.
     let mut mpls = Side::default();
     let mut covered: BTreeSet<String> = BTreeSet::new();
-    // A playlist was not read whole.
-    let mut lost = false;
+    // A playlist was not read whole, or may be missing from the folder's list.
+    let mut lost = list_cut(udf, "/BDMV/PLAYLIST");
     // Streams a play item may list although the merged table does not show it: a repeated PID
     // is kept for one clip only, and a second primary video is not kept at all.
     let mut repeated: BTreeSet<(String, u16)> = BTreeSet::new();
@@ -245,6 +246,7 @@ fn audit_within(reader: &mut dyn SectorSource, udf: &UdfFs, cap: usize) -> ClpiV
     let mut clpi = Side::default();
     let mut unread: BTreeSet<String> = BTreeSet::new();
     let needed = |name: &str| named.contains(&name[..name.len() - ".clpi".len()]);
+    let mut listed: BTreeSet<String> = BTreeSet::new();
     for_each_dir_file(
         reader,
         udf,
@@ -253,6 +255,7 @@ fn audit_within(reader: &mut dyn SectorSource, udf: &UdfFs, cap: usize) -> ClpiV
         needed,
         |name, data| {
             let clip_id = &name[..name.len() - ".clpi".len()];
+            listed.insert(clip_id.to_string());
             let Some(clip) = data.and_then(|d| crate::clpi::parse(&d).ok()) else {
                 tracing::warn!(file = ?name, "clpi audit: clip info cannot be read, its clip is not compared");
                 unread.insert(clip_id.to_string());
@@ -267,6 +270,16 @@ fn audit_within(reader: &mut dyn SectorSource, udf: &UdfFs, cap: usize) -> ClpiV
             }
         },
     );
+
+    // A clip whose file a damaged list may hide was not compared.
+    if list_cut(udf, "/BDMV/CLIPINF") {
+        unread.extend(
+            named
+                .iter()
+                .filter(|c| !listed.contains(**c))
+                .map(|c| c.to_string()),
+        );
+    }
 
     let may_be_listed = |k: &(String, u16)| {
         use crate::consts::coding_type as c;
@@ -311,6 +324,22 @@ fn audit_within(reader: &mut dyn SectorSource, udf: &UdfFs, cap: usize) -> ClpiV
         .collect();
 
     ClpiVsMplsAudit { rows }
+}
+
+// Whether files of `dir` may be missing from the tree: its own list is cut short, or it is not
+// listed and the list of `/BDMV` is.
+fn list_cut(udf: &UdfFs, dir: &str) -> bool {
+    let cut = udf
+        .find_dir(dir)
+        .or_else(|| udf.find_dir("/BDMV"))
+        .is_some_and(|d| udf.cut_short(d).is_some());
+    if cut {
+        tracing::warn!(
+            dir,
+            "clpi audit: the folder's list is damaged; what it may hide is not reported"
+        );
+    }
+    cut
 }
 
 // Calls `f(file name, bytes)` for every `*<ext>` file directly under `dir` whose name `want`
