@@ -191,7 +191,7 @@ fn syncframe_bytes(f: &[u8]) -> usize {
         return 0;
     }
     if (f[5] >> 3) & 0x1F >= EAC3_MIN_BSID {
-        ((usize::from(f[2] & 0x07) << 8 | usize::from(f[3])) + 1) * 2
+        (((usize::from(f[2] & 0x07) << 8) | usize::from(f[3])) + 1) * 2
     } else {
         crate::mux::codec::ac3::ac3_frame_size(f)
     }
