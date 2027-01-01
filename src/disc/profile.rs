@@ -103,7 +103,8 @@ pub struct AudioTrack {
     pub commentary: bool,
     /// Editorial purpose flag: descriptive / audio-description track.
     pub descriptive: bool,
-    /// Codec / variant text label; empty when the source stated none.
+    /// Text label: the disc's own, else one a scan generates from the codec and channels
+    /// (`Dolby TrueHD 5.1`), which reads the same; empty when neither gives one.
     pub name: String,
 }
 

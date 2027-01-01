@@ -57,7 +57,7 @@ pub struct Disc {
     pub volume_id: String,
     /// Disc title from META/DL/bdmt_eng.xml (None if disc has no metadata)
     pub meta_title: Option<String>,
-    /// Disc format (BD, UHD, DVD)
+    /// Disc format (UHD, FMTS, Blu-ray, HD DVD, DVD, or Unknown)
     pub format: DiscFormat,
     /// Disc capacity in sectors
     pub capacity_sectors: u32,
@@ -180,9 +180,10 @@ pub enum DiscFormat {
 /// Disc playback region.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DiscRegion {
-    /// Region-free (all UHD discs, some BD/DVD)
+    /// Region-free: every UHD disc, and a DVD whose mask prohibits no region.
     Free,
-    /// Blu-ray regions (A/B/C or combination)
+    /// Blu-ray regions (A/B/C or combination). No scan yields it: a Blu-ray records no region,
+    /// so it is [`DiscRegion::Unknown`].
     BluRay(Vec<BdRegion>),
     /// DVD regions the disc plays in (1-8 or combination); empty when the disc's
     /// region mask prohibits every region.
@@ -700,7 +701,7 @@ impl AudioStream {
 pub struct SubtitleStream {
     /// MPEG-TS packet ID
     pub pid: u16,
-    /// Codec (PGS)
+    /// Codec (PGS on Blu-ray, `DvdSub` on DVD; a file source may carry SRT or SSA)
     pub codec: Codec,
     /// ISO 639-2 language code (e.g. "eng", "fra")
     pub language: Lang,
@@ -2911,7 +2912,7 @@ impl Disc {
             // what `image_crack_extents` returns — never re-sorted here.
             let main_extents = Self::image_crack_extents(&disc.titles).to_vec();
             if !main_extents.is_empty() {
-                // Image reads aren't drive-batch-limited; use a generous batch.
+                // 32 sectors a read: an image needs no drive-sized batch.
                 let mut reads = ScanReads::new(reader);
                 let halt = opts.halt.as_ref();
                 let scan = crate::css::crack_key_scan(
@@ -3062,13 +3063,7 @@ impl Disc {
 
     /// Same as [`Disc::read_aacs_inputs`] but over an extracted disc FOLDER.
     ///
-    /// `dir://` is an image-level source: `dirimage` synthesizes a real UDF
-    /// volume over the folder, so the AACS inputs are read by exactly the same
-    /// reader path an ISO uses. Without this the online key fetch was silently
-    /// unavailable for folders — the CLI's fetch helper matched only `Iso` and
-    /// returned None for a folder, so the same disc that fetched its key fine
-    /// as an ISO failed as an extracted directory. A sink is a sink: any input
-    /// has to work with any output, and that includes the key path.
+    /// `dirimage` builds a UDF volume over the folder, so the files are read exactly as from an ISO.
     pub fn read_aacs_inputs_from_dir(dir: &std::path::Path) -> Result<(Vec<u8>, Vec<u8>, u8)> {
         let mut reader = crate::dirimage::DirImage::open(dir)?;
         let udf_fs = udf::read_filesystem(&mut reader)?;
