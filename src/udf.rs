@@ -237,6 +237,15 @@ impl<'a> FileIndex<'a> {
     }
 }
 
+// What a walk for the prefetch plan has collected so far.
+#[derive(Default)]
+struct RangeWalk {
+    ranges: Vec<(u32, u32)>,
+    // File Entries whose extents were read.
+    seen: HashSet<u32>,
+    aed_sectors: u32,
+}
+
 impl UdfFs {
     /// Test hook: relocate the physical partition (ICBs stay put via the metadata map).
     #[cfg(test)]
@@ -506,20 +515,15 @@ impl UdfFs {
         }
 
         // Walk tree, collect ranges for each metadata file
-        let mut seen = HashSet::new();
+        let mut walk = RangeWalk {
+            ranges,
+            ..Default::default()
+        };
         let mut path = String::new();
-        let mut aed_sectors = 0u32;
-        self.collect_file_ranges(
-            reader,
-            &self.root,
-            &mut path,
-            wanted,
-            &mut ranges,
-            &mut seen,
-            &mut aed_sectors,
-        )?;
+        self.collect_file_ranges(reader, &self.root, &mut path, wanted, &mut walk)?;
 
         // Merge overlapping/adjacent ranges and sort
+        let mut ranges = walk.ranges;
         ranges.sort_by_key(|r| r.0);
         let merged = merge_ranges(&ranges);
         Ok(merged)
@@ -575,7 +579,6 @@ impl UdfFs {
                 continue;
             }
             let exts = self.data_extents_abs(reader, e, &mut aeds);
-            charge_dir_sectors(&mut aed_sectors, aeds.len() as u32, &self.meta)?;
             match exts {
                 Ok(exts) => ranges.extend(
                     exts.iter()
@@ -587,6 +590,7 @@ impl UdfFs {
                 // An unread File Entry would stage a tree missing that file's data.
                 Err(e) => return Err(e),
             }
+            charge_dir_sectors(&mut aed_sectors, aeds.len() as u32, &self.meta)?;
             ranges.extend(aeds.iter().map(|&a| (a, 1)));
             compact_ranges(&mut ranges, self.meta.start())?;
         }
@@ -617,68 +621,53 @@ impl UdfFs {
     }
 
     // `path` is `entry`'s absolute path ("" for the root), restored on return.
-    #[allow(clippy::too_many_arguments)]
     fn collect_file_ranges(
         &self,
         reader: &mut dyn SectorSource,
         entry: &DirEntry,
         path: &mut String,
         wanted: &dyn Fn(&str) -> Option<u64>,
-        ranges: &mut Vec<(u32, u32)>,
-        seen: &mut HashSet<u32>,
-        aed_sectors: &mut u32,
+        walk: &mut RangeWalk,
     ) -> Result<()> {
         for child in &entry.entries {
             let at = path.len();
             path.push('/');
             path.push_str(&child.name);
-            let r =
-                self.collect_child_ranges(reader, child, path, wanted, ranges, seen, aed_sectors);
+            let r = self.collect_child_ranges(reader, child, path, wanted, walk);
             path.truncate(at);
             r?;
         }
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn collect_child_ranges(
         &self,
         reader: &mut dyn SectorSource,
         child: &DirEntry,
         path: &mut String,
         wanted: &dyn Fn(&str) -> Option<u64>,
-        ranges: &mut Vec<(u32, u32)>,
-        seen: &mut HashSet<u32>,
-        aed_sectors: &mut u32,
+        walk: &mut RangeWalk,
     ) -> Result<()> {
         if child.is_dir {
             // Only skip STREAM — those are the multi-GB video files
             if child.name.eq_ignore_ascii_case("STREAM") {
                 return Ok(());
             }
-            return self.collect_file_ranges(
-                reader,
-                child,
-                path,
-                wanted,
-                ranges,
-                seen,
-                aed_sectors,
-            );
+            return self.collect_file_ranges(reader, child, path, wanted, walk);
         }
         // A file the scan never reads is not prefetched (nor its File Entry read).
         let Some(limit) = wanted(path) else {
             return Ok(());
         };
         // Include the ICB sector itself (in metadata partition)
-        ranges.push((self.meta_to_abs(child.meta_lba)?, 1));
+        walk.ranges.push((self.meta_to_abs(child.meta_lba)?, 1));
         // Include file data — skip only truly huge files (MKB_RO.inf = 134MB)
         if child.size.min(limit) > MAX_CACHED_FILE_BYTES {
             return Ok(());
         }
         // Push every extent (a fragmented AACS cert / MPLS / CLPI spans several);
         // entries can share one ICB, so read its extents once.
-        if !seen.insert(child.meta_lba) {
+        if !walk.seen.insert(child.meta_lba) {
             return Ok(());
         }
         let mut aeds = Vec::new();
@@ -686,7 +675,7 @@ impl UdfFs {
         if matches!(read, Err(Error::Halted)) {
             return Err(Error::Halted);
         }
-        charge_dir_sectors(aed_sectors, aeds.len() as u32, &self.meta)?;
+        charge_dir_sectors(&mut walk.aed_sectors, aeds.len() as u32, &self.meta)?;
         match read {
             Err(_) => {}
             Ok(extents) => {
@@ -706,9 +695,9 @@ impl UdfFs {
                         continue;
                     };
                     let sector_count = take.div_ceil(SECTOR_BYTES_U64) as u32;
-                    ranges.push((abs_start, sector_count));
+                    walk.ranges.push((abs_start, sector_count));
                 }
-                compact_ranges(ranges, self.meta.start())?;
+                compact_ranges(&mut walk.ranges, self.meta.start())?;
             }
         }
         Ok(())
@@ -2233,8 +2222,8 @@ struct PrefetchLoad {
     bus_faults: u8,
 }
 
-// A hanging range fails with its command and then alone, so two in one command already make
-// three: the drive is taken to have stopped answering.
+// A hanging range in a joined command fails with it and then alone, so two there already make
+// three; alone in its command it fails once. Three in a row: the drive stopped answering.
 const MAX_BUS_FAULTS: u8 = 3;
 
 // How one prefetched run ended.

@@ -179,7 +179,7 @@ const _: () = assert!(DECRYPTED_NAME_RULES.len() == 1);
 
 /// Whether the ISO at `path` has renamed its root `AACS` folder: `SCAA` and no `AACS` is
 /// `Renamed`, a listed `AACS` is `Kept`, neither is `None` (no AACS folder). An unmountable
-/// image is `Kept { Damaged }` only for an `aacs` disc.
+/// image, or a root list cut short before either name, is `Kept { Damaged }` only if `aacs`.
 /// `Renamed` goes by the main copy. A readable mirror directory sector must agree with it; an
 /// unreadable or blank one has no say, but an unreadable mirror File Entry is
 /// `Kept { Damaged }`. Reports `mirror_sectors_restored: 0`; the writer knows its own count.
