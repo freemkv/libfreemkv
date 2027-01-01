@@ -1798,3 +1798,31 @@ fn a_scan_that_lost_most_of_a_vob_refuses_no_disc() {
     // Read whole, its key is missing.
     assert!(matches!(keys_with(&[]), Err(Error::WholeDiscKeyMissing)));
 }
+
+// A pack opened by its own key shows that the disc has CSS: later packs no key opens are lost.
+#[test]
+fn packs_opened_one_by_one_prove_css() {
+    let mut css = disc_keys(&[&[(10_000, 10)]]);
+    css.groups[0].keys = DecryptKeys::None;
+    css.hidden = Some(Hidden {
+        opened: Default::default(),
+        scans: Default::default(),
+        end: 0,
+        proven: false,
+    });
+    let mut scan = |_: &[Extent]| found(None);
+    let mut run = [
+        sector(&A, true).0,
+        crate::css::checkable_sectors(&C, 1, 2).0,
+    ]
+    .concat();
+    css.decrypt_hidden(100, &mut run, &DecryptKeys::None, &mut scan)
+        .unwrap();
+    assert_eq!(css.take_unopened(), 1);
+    let wire = [sector(&B, false).0, sector(&B, false).0].concat();
+    let mut run = wire.clone();
+    css.decrypt_hidden(20_000, &mut run, &DecryptKeys::None, &mut scan)
+        .unwrap();
+    assert_eq!(css.take_unopened(), 2);
+    assert!(run == wire);
+}

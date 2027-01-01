@@ -1714,3 +1714,28 @@ fn a_drive_that_is_not_ready_ends_the_walk() {
     // A medium error costs the folder alone.
     assert!(mount(|| sense(3, 0x11)).is_ok());
 }
+
+#[test]
+fn a_gone_source_ends_the_range_walk() {
+    let files: Vec<DirEntry> = (0..10)
+        .map(|k| DirEntry {
+            name: format!("F{k}"),
+            is_dir: false,
+            meta_lba: 1000 + k * 100,
+            size: 2048,
+            entries: Vec::new(),
+        })
+        .collect();
+    let fs = fs_of(0, 1, files);
+    let mut src = FaultyDisc::new(MemDisc::new(), &[1000], || Error::SourceTerminated, 0)
+        .after(AfterFault::Dead);
+    let (got, events) = crate::testlog::capture(|| fs.metadata_sector_ranges(&mut src));
+    assert!(matches!(got, Err(Error::SourceTerminated)), "{got:?}");
+    assert_eq!(src.reads.len(), 1);
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.level == tracing::Level::WARN && e.target == "freemkv::udf"),
+        "{events:?}"
+    );
+}

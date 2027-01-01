@@ -606,3 +606,22 @@ fn a_type_the_map_does_not_list_is_numbered_in_file_order() {
     assert_eq!(subtitles, ["eng"]);
     assert_eq!(confidence, crate::labels::Confidence::High);
 }
+
+// A cut folder list may hide `playbackconfig.xml`: the numbers are then lost, not absent.
+#[test]
+fn a_map_hidden_by_a_cut_folder_list_is_a_lost_map() {
+    use crate::sector::SectorSource;
+    use crate::udf::fixture::PART_START;
+    let sp = two_english_one_french();
+    let (mut disc, _) = jar_disc(&[("streamproperties.xml", &sp)]);
+    let mut block = [0u8; 2048];
+    disc.read_sectors(PART_START + 54, 1, &mut block, false)
+        .expect("icb");
+    block[56..64].copy_from_slice(&(1u64 << 20).to_le_bytes());
+    disc.put_bytes(PART_START + 54, &block);
+    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let got = parse(&mut disc, &udf).expect("labels");
+    let languages: Vec<&str> = got.labels.iter().map(|l| l.language.as_str()).collect();
+    assert_eq!(languages, ["fra"]);
+    assert_eq!(got.confidence, crate::labels::Confidence::Medium);
+}

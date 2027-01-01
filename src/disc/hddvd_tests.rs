@@ -3896,3 +3896,41 @@ fn a_clip_listed_without_its_size_is_sized_from_its_extents() {
     let feature = titles.iter().find(|t| t.playlist == "FEATURE_1.EVO");
     assert_eq!(feature.expect("the feature").size_bytes, 300 * 2048);
 }
+
+// Blank windows of a damaged feature do not end the search for its packs.
+#[test]
+fn a_blank_head_does_not_end_the_search_of_a_damaged_feature() {
+    let mut disc = MemDisc::new();
+    let udf = make_hddvd_fs(
+        &mut disc,
+        &[("FEATURE_1.EVO", 3000, 5000), ("TRAILER.EVO", 60, 12000)],
+    );
+    put_video_packs(&mut disc, PART_START + 5600, 32, true);
+    put_video_packs(&mut disc, PART_START + 12000, 60, false);
+    let bad = [PART_START + 6000, PART_START + 7000];
+    let mut src = FaultyDisc::new(disc, &bad, bad_sector, 0);
+    let got = hddvd_content_scrambled(&mut src, &udf, 0).unwrap();
+    assert_eq!(got, Some(true));
+}
+
+// A feature whose File Entry records a hole cannot be located: the extents beside the hole are
+// not counted as another clip's.
+#[test]
+fn a_feature_with_a_hole_is_judged_by_its_own_packs() {
+    let damage = |disc: &mut MemDisc| {
+        let mut icb = [0u8; 2048];
+        disc.read_sectors(PART_START + 100, 1, &mut icb, false)
+            .expect("File Entry");
+        icb[212..216].copy_from_slice(&32u32.to_le_bytes());
+        icb[216..248].fill(0);
+        icb[216..220].copy_from_slice(&(2000u32 * 2048).to_le_bytes());
+        icb[220..224].copy_from_slice(&5000u32.to_le_bytes());
+        icb[232..236].copy_from_slice(&((1u32 << 30) | (1000 * 2048)).to_le_bytes());
+        icb[236..240].copy_from_slice(&7000u32.to_le_bytes());
+        disc.put_bytes(PART_START + 100, &icb);
+        // The unrecorded extent holds nothing.
+        disc.put_bytes(PART_START + 7000, &vec![0; 1000 * 2048]);
+    };
+    assert!(trailer_and_feature(true, damage).encrypted);
+    assert!(!trailer_and_feature(false, damage).encrypted);
+}

@@ -129,3 +129,50 @@ fn resolve_feature_hint_returns_winner_hint_over_menu_walk() {
         "a non-empty winner_hint wins over the menu-walk result"
     );
 }
+
+// A manifest that lists no language still states which playlist is the feature.
+#[test]
+fn a_manifest_without_languages_still_names_the_feature() {
+    let hint_of = |name: &str, xml: &str| {
+        let sub = DirSpec {
+            name: "00000".to_string(),
+            icb_lba: 32,
+            dir_data_lba: 33,
+            files: vec![file_with(name, 34, 4000, xml.as_bytes().to_vec(), true)],
+            subdirs: vec![],
+        };
+        let jar_dir = DirSpec {
+            name: "JAR".to_string(),
+            icb_lba: 30,
+            dir_data_lba: 31,
+            files: Vec::new(),
+            subdirs: vec![sub],
+        };
+        let bdmv = DirSpec {
+            name: "BDMV".to_string(),
+            icb_lba: 20,
+            dir_data_lba: 21,
+            files: Vec::new(),
+            subdirs: vec![jar_dir, playlist_dir()],
+        };
+        let root = DirSpec {
+            name: String::new(),
+            icb_lba: 10,
+            dir_data_lba: 11,
+            files: Vec::new(),
+            subdirs: vec![bdmv],
+        };
+        let mut disc = MemDisc::new();
+        build_udf_skeleton(&mut disc, 10);
+        lay_dir(&mut disc, &root);
+        let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+        apply(&mut disc, &udf, &mut Vec::new()).and_then(|h| h.playlist_id)
+    };
+    let paramount = r#"<playlist name="Feature" id="00800" duration="7000"/>"#;
+    let fox = r#"<dcx><disc><playlist id="00800" name="feature" durs="7628"/></disc></dcx>"#;
+    assert_eq!(hint_of("playlists.xml", paramount), Some(800));
+    assert_eq!(hint_of("dcx.xml", fox), Some(800));
+    // A playlist that is not on the disc is no hint.
+    let absent = paramount.replace("00800", "00222");
+    assert_eq!(hint_of("playlists.xml", &absent), None);
+}

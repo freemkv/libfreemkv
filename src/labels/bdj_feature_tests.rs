@@ -235,6 +235,16 @@ fn build_disc(
     jars: Vec<(&str, Vec<u8>)>,
     bdjos: Vec<(&str, Vec<u8>)>,
 ) -> (MemDisc, crate::udf::UdfFs) {
+    build_disc_with(playlists, jars, bdjos, vec![])
+}
+
+// `build_disc` with the files `loose` in /BDMV/JAR/00000.
+fn build_disc_with(
+    playlists: Vec<(&str, Vec<u8>)>,
+    jars: Vec<(&str, Vec<u8>)>,
+    bdjos: Vec<(&str, Vec<u8>)>,
+    loose: Vec<(&str, Vec<u8>)>,
+) -> (MemDisc, crate::udf::UdfFs) {
     let mut icb = 100u32;
     let mut data = 2000u32;
     let mut next = |sz: u64| {
@@ -261,12 +271,22 @@ fn build_disc(
         files: mk(playlists, &mut next),
         subdirs: vec![],
     };
+    let mut folders = Vec::new();
+    if !loose.is_empty() {
+        folders.push(DirSpec {
+            name: "00000".to_string(),
+            icb_lba: 56,
+            dir_data_lba: 57,
+            files: mk(loose, &mut next),
+            subdirs: vec![],
+        });
+    }
     let jar_dir = DirSpec {
         name: "JAR".to_string(),
         icb_lba: 52,
         dir_data_lba: 53,
         files: mk(jars, &mut next),
-        subdirs: vec![],
+        subdirs: folders,
     };
     let mut subdirs = vec![playlist_dir, jar_dir];
     if !bdjos.is_empty() {
@@ -1101,4 +1121,87 @@ fn the_candidate_playlists_are_read_within_a_budget() {
         "{}",
         data_sectors(&disc)
     );
+}
+
+// 00800 and 00801 of the same shape, a class naming 00801, and `loose` in /BDMV/JAR/00000.
+fn disc_with_loose(loose: Vec<(&str, Vec<u8>)>) -> (MemDisc, crate::udf::UdfFs) {
+    let class = build_class(&["00801.mpls"]);
+    build_disc_with(
+        vec![
+            ("00800.mpls", build_mpls(7000, 6)),
+            ("00801.mpls", build_mpls(9000, 6)),
+        ],
+        vec![(
+            "00000.jar",
+            build_jar(&[("com/studio/MainXlet.class", class)]),
+        )],
+        vec![],
+        loose,
+    )
+}
+
+#[test]
+fn an_unreadable_loose_manifest_is_not_replaced_by_a_guess() {
+    use crate::udf::fixture::{FaultyDisc, bad_sector};
+    let xml = br#"<playlist name="Feature" id="00800" aud="eng" duration="7000"/>"#;
+    let (mut disc, udf) = disc_with_loose(vec![("playlists.xml", xml.to_vec())]);
+    let hint = crate::labels::apply(&mut disc, &udf, &mut Vec::new());
+    assert_eq!(hint.and_then(|h| h.playlist_id), Some(800));
+
+    let at = udf
+        .file_extents(&mut disc, "/BDMV/JAR/00000/playlists.xml")
+        .expect("extents")[0]
+        .0;
+    let mut disc = FaultyDisc::new(disc, &[at], bad_sector, 0);
+    let hint = crate::labels::apply(&mut disc, &udf, &mut Vec::new());
+    assert_eq!(hint.and_then(|h| h.playlist_id), None);
+}
+
+#[test]
+fn a_cut_jar_subfolder_gives_no_guess() {
+    let (mut disc, _) = disc_with_loose(vec![("bg.png", vec![7; 16])]);
+    let udf = cut_list(&mut disc, 56);
+    assert_eq!(resolve(&mut disc, &udf, &[]), None);
+}
+
+// `build_mpls` with a second play item that is cut off.
+fn cut_mpls(secs: u32, n_audio: u8) -> Vec<u8> {
+    let mut mpls = build_mpls(secs, n_audio);
+    mpls[46..48].copy_from_slice(&2u16.to_be_bytes());
+    mpls.extend_from_slice(&[0xFF, 0xFF]);
+    mpls
+}
+
+// 00800 and 00850 as given, and a class naming both.
+fn two_candidates(first: Vec<u8>, second: Vec<u8>) -> (MemDisc, crate::udf::UdfFs) {
+    let class = build_class(&["00800.mpls", "00850.mpls"]);
+    build_disc(
+        vec![("00800.mpls", first), ("00850.mpls", second)],
+        vec![(
+            "00000.jar",
+            build_jar(&[("com/studio/MainXlet.class", class)]),
+        )],
+        vec![],
+    )
+}
+
+#[test]
+fn a_cut_playlist_is_no_runner_up() {
+    let (mut disc, udf) = two_candidates(cut_mpls(10, 2), build_mpls(4200, 2));
+    assert_eq!(resolve(&mut disc, &udf, &[]), None);
+}
+
+#[test]
+fn a_cut_title_is_not_scored_by_its_length() {
+    let cut = cut_mpls(40, 2);
+    let (mut disc, udf) = two_candidates(cut.clone(), build_mpls(4200, 2));
+    let _stash = crate::labels::stash_scope();
+    let parsed = crate::mpls::parse(&cut).expect("what is left of it");
+    crate::labels::stash_playlist("00800.mpls", parsed);
+    let mut title = crate::disc::DiscTitle::empty();
+    title.playlist = "00800.mpls".into();
+    title.playlist_id = 800;
+    title.duration_secs = 40.0;
+    let hint = crate::labels::resolve_feature_hint(&mut disc, &udf, None, &[title]);
+    assert_eq!(hint, None);
 }

@@ -203,18 +203,16 @@ fn role_paths_discovers_hddvd_dir_and_globs_all_vtkf_variants() {
             "/AAC!/VTKF100.AACS".to_string(),
         ]
     );
-    assert_eq!(
-        super::role_paths(&udf, super::AacsRole::Mkb)
-            .last()
-            .unwrap(),
-        "/AAC!/MKBROM.AACS"
-    );
-    assert_eq!(
-        super::role_paths(&udf, super::AacsRole::ContentCert)
-            .last()
-            .unwrap(),
-        "/AAC!/CONTENT_CERT.AACS"
-    );
+    let mkb = super::role_paths(&udf, super::AacsRole::Mkb);
+    assert!(mkb.ends_with(&[
+        "/AAC!/MKBROM.AACS".to_string(),
+        "/AAC!_BAK/MKBROM.AACS".to_string()
+    ]));
+    let cert = super::role_paths(&udf, super::AacsRole::ContentCert);
+    assert!(cert.ends_with(&[
+        "/AAC!/CONTENT_CERT.AACS".to_string(),
+        "/AAC!_BAK/CONTENT_CERT.AACS".to_string()
+    ]));
 }
 
 // "300" HD DVDs keep MKBROM/VTKF/CONTENT_CERT in a plain `/AACS` (mirror `AACS_BAK`):
@@ -257,7 +255,10 @@ fn a_plain_aacs_directory_holding_mkbrom_is_the_hddvd_aacs_directory() {
     let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
     assert_eq!(super::find_hddvd_aacs_dir(&udf).expect("dir").name, "AACS");
     let mkb = super::role_paths(&udf, super::AacsRole::Mkb);
-    assert_eq!(mkb.last().unwrap(), "/AACS/MKBROM.AACS");
+    assert!(mkb.ends_with(&[
+        "/AACS/MKBROM.AACS".to_string(),
+        "/AACS_BAK/MKBROM.AACS".to_string()
+    ]));
     let uk = super::role_paths(&udf, super::AacsRole::UnitKey);
     assert_eq!(uk.last().unwrap(), "/AACS/VTKF000.AACS");
 }
@@ -684,4 +685,116 @@ fn a_key_file_that_lost_its_last_sector_gives_way_to_its_copy() {
         path: String::new(),
     };
     assert!(read(&lost, Err(missing)) == lost);
+}
+
+#[test]
+fn a_damaged_hddvd_key_file_is_read_from_its_mirror() {
+    use crate::error::Error;
+    use crate::udf::fixture::*;
+    let dir = |name: &str, icb: u32, files| DirSpec {
+        name: name.to_string(),
+        icb_lba: icb,
+        dir_data_lba: icb + 1,
+        files,
+        subdirs: vec![],
+    };
+    let keys = |base: u32, vtkf: &str| {
+        vec![
+            file("MKBROM.AACS", base, base * 50, 4096, true),
+            file("CONTENT_CERT.AACS", base + 1, base * 50 + 10, 2048, true),
+            file(vtkf, base + 2, base * 50 + 20, 2048, true),
+        ]
+    };
+    let mut primary = keys(100, "VTKF000.AACS");
+    primary.push(file("VTKF001.AACS", 103, 5030, 2048, true));
+    let root = DirSpec {
+        name: String::new(),
+        icb_lba: 10,
+        dir_data_lba: 11,
+        files: Vec::new(),
+        subdirs: vec![
+            dir("ANY!", 20, primary),
+            dir("any!_bak", 30, keys(110, "vtkf000.aacs")),
+        ],
+    };
+    let mut disc = MemDisc::new();
+    build_udf_skeleton(&mut disc, 10);
+    lay_dir(&mut disc, &root);
+    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+
+    let paths = super::role_paths(&udf, super::AacsRole::UnitKey);
+    assert_eq!(
+        paths[3..],
+        [
+            "/ANY!/VTKF000.AACS",
+            "/any!_bak/VTKF000.AACS",
+            "/ANY!/VTKF001.AACS"
+        ]
+    );
+    for (role, name) in [
+        (super::AacsRole::Mkb, "MKBROM.AACS"),
+        (super::AacsRole::ContentCert, "CONTENT_CERT.AACS"),
+    ] {
+        let paths = super::role_paths(&udf, role);
+        assert!(paths.ends_with(&[format!("/ANY!/{name}"), format!("/any!_bak/{name}")]));
+    }
+    let got = super::read_first(&paths, |p| {
+        if p.starts_with("/AACS/") {
+            Err(Error::UdfNotFound {
+                path: String::new(),
+            })
+        } else if p.starts_with("/ANY!/") {
+            Err(Error::DiscRead {
+                sector: 7,
+                status: None,
+                sense: None,
+            })
+        } else {
+            Ok(vec![7])
+        }
+    });
+    assert_eq!(got.expect("the mirror"), [7]);
+}
+
+#[test]
+fn another_playlists_key_file_is_not_used_silently() {
+    use crate::error::{Error, Result};
+    let read = |candidates: [&str; 2], first: Result<Vec<u8>>| {
+        let mut first = Some(first);
+        let (got, events) = crate::testlog::capture(|| {
+            super::read_first(&candidates, |p| {
+                if p == candidates[0] {
+                    first.take().expect("read once")
+                } else {
+                    Ok(vec![1])
+                }
+            })
+        });
+        assert_eq!(got.expect("the second"), [1]);
+        events
+    };
+    let bad = || {
+        Err(Error::DiscRead {
+            sector: 7,
+            status: None,
+            sense: None,
+        })
+    };
+    let files = ["/AACS/VTKF000.AACS", "/AACS/VTKF001.AACS"];
+    for first in [bad(), Ok(vec![0; 2480])] {
+        let events = read(files, first);
+        assert!(
+            events.iter().any(|e| e.level == tracing::Level::WARN
+                && e.field("lost") == Some(files[0])
+                && e.field("used") == Some(files[1])),
+            "{events:?}"
+        );
+    }
+    // A copy of the same file stands in for nothing else.
+    let copies = ["/AACS/Unit_Key_RO.inf", "/AACS/DUPLICATE/Unit_Key_RO.inf"];
+    let events = read(copies, bad());
+    assert!(
+        events.iter().all(|e| e.field("lost").is_none()),
+        "{events:?}"
+    );
 }
