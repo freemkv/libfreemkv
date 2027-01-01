@@ -35,19 +35,26 @@ pub fn detect(reader: &mut dyn SectorSource, udf: &UdfFs) -> bool {
 pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> {
     // One inflate budget for every jar this parse sweeps.
     let mut budget = jar::PARSE_INFLATE_BUDGET;
-    jar::for_each_jar(reader, udf, |_entry_name, archive| {
-        if !jar::has_path_prefix(archive, "com/dbp/") {
-            return None;
-        }
-        let labels = scan_jar(archive, &mut budget);
-        if labels.is_empty() {
-            None
-        } else {
-            // High confidence: TextField,Audio1,... is a stable anchor
-            // pattern + vocab routes language/purpose/qualifier.
-            Some(ParseResult::high(labels))
-        }
-    })
+    jar::for_each_jar_with(
+        reader,
+        udf,
+        "com/dbp/",
+        &|_| false,
+        |_entry_name, archive| {
+            let archive = archive?;
+            if !jar::has_path_prefix(archive, "com/dbp/") {
+                return None;
+            }
+            let labels = scan_jar(archive, &mut budget);
+            if labels.is_empty() {
+                None
+            } else {
+                // High confidence: TextField,Audio1,... is a stable anchor
+                // pattern + vocab routes language/purpose/qualifier.
+                Some(ParseResult::high(labels))
+            }
+        },
+    )
 }
 
 fn scan_jar<Z: std::io::Read + std::io::Seek>(

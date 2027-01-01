@@ -192,35 +192,41 @@ fn load_jar(
 /// until it returns `Some`. Large jars are read in place, as [`visit_jars`] does.
 ///
 /// "Top-level" means entries directly under `/BDMV/JAR/`, not nested under a subdir. A jar
-/// that cannot be read or opened is logged and skipped.
-pub fn for_each_jar<R, F>(reader: &mut dyn SectorSource, udf: &UdfFs, f: F) -> Option<R>
+/// that cannot be read or opened is skipped.
+#[cfg(test)]
+pub fn for_each_jar<R, F>(reader: &mut dyn SectorSource, udf: &UdfFs, mut f: F) -> Option<R>
 where
     F: FnMut(&str, &mut DiscJar<'_>) -> Option<R>,
 {
-    for_each_jar_except(reader, udf, &|_| false, f)
+    visit_jars(reader, udf, |name, jar| f(name, jar?))
 }
 
-/// [`for_each_jar`] without the jars `skip` names: those are neither read nor opened.
-pub(crate) fn for_each_jar_except<R, F>(
+/// Offers each top-level jar that may hold `prefix` (one of [`FRAMEWORKS`]) to `f` until it
+/// returns `Some`; a jar that cannot be read or opened is logged and offered as `None`. Neither
+/// read nor offered: the jars `skip` names, and those this scan already found without `prefix`.
+pub(super) fn for_each_jar_with<R>(
     reader: &mut dyn SectorSource,
     udf: &UdfFs,
+    prefix: &str,
     skip: &dyn Fn(&str) -> bool,
-    mut f: F,
-) -> Option<R>
-where
-    F: FnMut(&str, &mut DiscJar<'_>) -> Option<R>,
-{
+    mut f: impl FnMut(&str, Option<&mut DiscJar<'_>>) -> Option<R>,
+) -> Option<R> {
+    let which = FRAMEWORKS.iter().position(|&p| p == prefix);
+    let ruled_out = |name: &str| {
+        which
+            .zip(kept_frameworks(name))
+            .is_some_and(|(i, held)| !held[i])
+    };
     visit_jars_skipping(
         reader,
         udf,
         IN_MEMORY_JAR_BYTES,
-        skip,
-        |name, jar| match jar {
-            Some(jar) => f(name, jar),
-            None => {
+        &|name| skip(name) || ruled_out(name),
+        |name, jar| {
+            if jar.is_none() {
                 tracing::warn!(jar = ?name, "jar: cannot be read or opened; any labels in it are skipped");
-                None
             }
+            f(name, jar)
         },
     )
 }
@@ -240,8 +246,9 @@ pub type DiscJar<'a> = ZipArchive<Box<dyn ReadSeek + 'a>>;
 // UDF whole-file cap) are opened in place, reading only the directory and entries used.
 const IN_MEMORY_JAR_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Like [`for_each_jar`] but also yields jars that could not be read or opened (as `None`),
-/// so a caller can tell a skipped jar from an absent one.
+/// Open every top-level `*.jar` in `/BDMV/JAR/` and yield each to `f` until it returns `Some`.
+/// A jar that could not be read or opened comes as `None`, so a caller can tell a skipped jar
+/// from an absent one. Large jars are read in place.
 pub fn visit_jars<R, F>(reader: &mut dyn SectorSource, udf: &UdfFs, f: F) -> Option<R>
 where
     F: FnMut(&str, Option<&mut DiscJar<'_>>) -> Option<R>,
