@@ -461,6 +461,7 @@ pub(crate) fn crack_key_scan(
                                 return Scan {
                                     tried,
                                     marks,
+                                    missed: inspected < tried,
                                     ..Scan::ended(found)
                                 };
                             }
