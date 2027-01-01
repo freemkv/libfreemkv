@@ -547,7 +547,7 @@ impl ScsiTransport for MacScsiTransport {
         }
 
         // START STOP UNIT (MMC-6): LoEj 1 with Start 0 ejects.
-        if opcode == 0x1B && cdb.get(4).is_some_and(|b| b & 0b11 == 0b10) {
+        if opcode == super::SCSI_START_STOP_UNIT && cdb.get(4).is_some_and(|b| b & 0b11 == 0b10) {
             hold().eject();
         }
         // GOOD to these only with a disc in the drive.

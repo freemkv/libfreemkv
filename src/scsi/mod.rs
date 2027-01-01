@@ -54,6 +54,8 @@ pub(crate) const SCSI_READ_CD: u8 = 0xBE;
 #[cfg(feature = "rip")]
 pub(crate) const SCSI_READ_CD_MSF: u8 = 0xB9;
 pub const SCSI_READ_DISC_STRUCTURE: u8 = 0xAD;
+#[cfg(any(feature = "rip", target_os = "macos"))]
+pub(crate) const SCSI_START_STOP_UNIT: u8 = 0x1B;
 
 /// AACS key class for REPORT KEY / SEND KEY commands.
 pub const AACS_KEY_CLASS: u8 = 0x02;
@@ -63,6 +65,11 @@ pub const AACS_KEY_CLASS: u8 = 0x02;
 // build without `rip` has no user.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) const TUR_TIMEOUT_MS: u32 = 5_000;
+
+// How many UNIT ATTENTIONs in a row are asked past: a drive can report a reset and a new disc
+// before it answers.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) const MAX_ATTENTION_RETRIES: u32 = 4;
 
 // Timeout for content READ (READ_10/12) on the ripping fast path
 // (`freemkv_engine::recovery::copy`). 10s, calibrated on an LG BU40N + Initio 1618L bridge.
@@ -934,7 +941,6 @@ impl DiscPresence {
 /// answer is `Settling`, so the change is not lost.
 #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
 pub(crate) fn tur_disc_presence(mut tur: impl FnMut() -> Result<()>) -> Result<PresenceProbe> {
-    const MAX_ATTENTION_RETRIES: u32 = 4;
     let mut retries = 0;
     let mut medium_changed = false;
     loop {
