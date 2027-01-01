@@ -19,7 +19,7 @@ use super::{M2tsStream, MkvStream};
 use crate::disc::DiscTitle;
 use crate::error::Error;
 use crate::pes::PesSink;
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
 
 /// An opened sink and the identity of the file it writes (`None` for a non-file sink, or
@@ -271,7 +271,7 @@ impl<'u> PesOutput<'u> {
             PesOutput::Fvi(path) => {
                 validate_file_path(path, "fvi")?;
                 created(path, || {
-                    let (file, id) = open_file(path)?;
+                    let (file, id) = open_file(path, flush)?;
                     let source = source.cloned().unwrap_or_default();
                     let sink = super::fvi_sink::FviSink::create(file, title, source);
                     Ok((Box::new(sink), id))
@@ -282,7 +282,7 @@ impl<'u> PesOutput<'u> {
             PesOutput::Chapters(path) => {
                 validate_file_path(path, "chapters")?;
                 created(path, || {
-                    let (file, id) = open_file(path)?;
+                    let (file, id) = open_file(path, flush)?;
                     let sink = super::meta_sink::ChaptersSink::create(file, path, title)?;
                     Ok((Box::new(sink), id))
                 })
@@ -290,7 +290,7 @@ impl<'u> PesOutput<'u> {
             PesOutput::Json(path) => {
                 validate_file_path(path, "json")?;
                 created(path, || {
-                    let (file, id) = open_file(path)?;
+                    let (file, id) = open_file(path, flush)?;
                     Ok((
                         Box::new(super::meta_sink::JsonSink::create(file, title)?),
                         id,
@@ -469,11 +469,83 @@ fn writeback_file(
     Ok((w, id))
 }
 
-// A file output created (truncated) at `path`, and its identity from the handle.
-fn open_file(path: &Path) -> io::Result<(std::fs::File, Option<(u64, u64)>)> {
-    let file = std::fs::File::create(path)?;
-    let id = crate::io::artifact_lock::file_identity_of(&file).ok();
-    Ok((file, id))
+// A text output created (truncated) at `path`, sharing `flush`, and its identity.
+fn open_file(
+    path: &Path,
+    flush: Option<&OutputFlush>,
+) -> io::Result<(TextFile, Option<(u64, u64)>)> {
+    let share = flush.map(|f| (f.progress.clone(), f.halt.clone()));
+    TextFile::create(path, share)
+}
+
+/// A small text output: a file through the bounded flush, anything else (a device, a pipe),
+/// which has neither a position nor a flush, as it is.
+pub(crate) enum TextFile {
+    Paced(Box<crate::io::WritebackFile>),
+    Plain(std::fs::File),
+}
+
+impl TextFile {
+    /// Create (truncate) `path`, sharing `flush` and `halt` when given.
+    pub(super) fn create(
+        path: &Path,
+        share: Option<(crate::io::FlushProgress, crate::halt::Halt)>,
+    ) -> io::Result<(Self, Option<(u64, u64)>)> {
+        let file = std::fs::File::create(path)?;
+        let id = crate::io::artifact_lock::file_identity_of(&file).ok();
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
+            return Ok((TextFile::Plain(file), id));
+        }
+        let mut w = crate::io::WritebackFile::new(file)?;
+        if let Some((progress, halt)) = share {
+            w.set_flush_progress(progress);
+            w.set_halt(halt);
+        }
+        Ok((TextFile::Paced(Box::new(w)), id))
+    }
+}
+
+impl From<std::fs::File> for TextFile {
+    fn from(file: std::fs::File) -> Self {
+        TextFile::Plain(file)
+    }
+}
+
+impl io::Write for TextFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            TextFile::Paced(w) => w.write(buf),
+            TextFile::Plain(f) => f.write(buf),
+        }
+    }
+
+    // Bounded, so a storage stall fails it; a Stop ends it unless the close is committed.
+    fn flush(&mut self) -> io::Result<()> {
+        let r = match self {
+            TextFile::Paced(w) if w.flush_progress().is_closing() => w.flush(),
+            TextFile::Paced(w) => w.flush_stoppable(),
+            TextFile::Plain(f) => f.flush(),
+        };
+        match r {
+            Err(e) if no_flush_here(&e) => {
+                tracing::warn!(target: "mux", error = %e, "this volume cannot flush a file; written without");
+                Ok(())
+            }
+            r => r,
+        }
+    }
+}
+
+// The volume has no flush call at all, as opposed to one that failed.
+fn no_flush_here(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    if matches!(
+        e.raw_os_error(),
+        Some(libc::ENOTSUP | libc::ENOSYS | libc::EINVAL)
+    ) {
+        return true;
+    }
+    e.kind() == io::ErrorKind::Unsupported
 }
 
 // A `DemuxSink` over `dir`, its base name seeded from the playlist name.

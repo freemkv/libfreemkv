@@ -6,6 +6,7 @@ use crate::mux::codec::PictureInfo;
 use crate::mux::codec::coding::{CodingType, Mpeg2Coding};
 use crate::mux::videomap::Medium;
 use crate::pes::SourcePos;
+use std::fs::File;
 
 fn fvi_at(path: &std::path::Path, title: &DiscTitle, source: SourceInfo) -> io::Result<FviSink> {
     Ok(FviSink::create(File::create(path)?, title, source))

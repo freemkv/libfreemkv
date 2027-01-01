@@ -7,8 +7,8 @@
 //! ISO/disc scan that builds the title is all they need.
 
 use crate::disc::{Chapter, ContentFormat, DiscTitle, TitleProfile};
+use crate::mux::pes_output::TextFile;
 use crate::pes::{PesFrame, PesSink};
-use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -93,16 +93,23 @@ pub(crate) fn chapters_content(chapters: &[Chapter], ext: Option<&str>) -> Strin
 /// PES stream is ignored.
 pub struct ChaptersSink {
     title: DiscTitle,
+    file: TextFile,
 }
 
 impl ChaptersSink {
     /// Writes the chapters to `file`, open at `path` (whose extension picks the format).
-    pub fn create(mut file: File, path: &Path, title: &DiscTitle) -> io::Result<Self> {
+    pub(crate) fn create(
+        file: impl Into<TextFile>,
+        path: &Path,
+        title: &DiscTitle,
+    ) -> io::Result<Self> {
+        let mut file = file.into();
         let ext = path.extension().and_then(|e| e.to_str());
         let content = chapters_content(&title.chapters, ext);
         file.write_all(content.as_bytes())?;
         Ok(Self {
             title: title.clone(),
+            file,
         })
     }
 }
@@ -112,8 +119,9 @@ impl PesSink for ChaptersSink {
         Ok(()) // whole file written at create()
     }
 
+    // Not at create(): a stalled storage would hang the open and its clean-up.
     fn finish(&mut self) -> io::Result<()> {
-        Ok(())
+        self.file.flush()
     }
 
     fn info(&self) -> &DiscTitle {
@@ -282,11 +290,13 @@ fn enrich_streams(doc: &mut serde_json::Value, title: &DiscTitle) {
 /// PES stream is ignored.
 pub struct JsonSink {
     title: DiscTitle,
+    file: TextFile,
 }
 
 impl JsonSink {
     /// Writes the title's metadata to `f`, its destination.
-    pub fn create(mut f: File, title: &DiscTitle) -> io::Result<Self> {
+    pub(crate) fn create(f: impl Into<TextFile>, title: &DiscTitle) -> io::Result<Self> {
+        let mut f = f.into();
         // A document that cannot be encoded is an error, not an empty file.
         // `NoMetadata` (E9008), not `MkvInvalid` — the latter's skippable-stub
         // ruling would wrongly swallow a real encode failure as an empty nav stub.
@@ -296,6 +306,7 @@ impl JsonSink {
         f.write_all(b"\n")?;
         Ok(Self {
             title: title.clone(),
+            file: f,
         })
     }
 }
@@ -306,7 +317,7 @@ impl PesSink for JsonSink {
     }
 
     fn finish(&mut self) -> io::Result<()> {
-        Ok(())
+        self.file.flush()
     }
 
     fn info(&self) -> &DiscTitle {

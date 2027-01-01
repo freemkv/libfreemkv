@@ -479,3 +479,54 @@ fn a_text_output_to_a_device_still_opens() {
     drop(sink);
     assert!(!reader.join().unwrap().is_empty());
 }
+
+// A Stop ends the wait on a stalled text output; a committed close sits it out.
+#[test]
+fn a_stop_ends_the_flush_of_a_text_output() {
+    struct SlowChunkOps(std::time::Duration);
+    impl crate::io::FlushOps for SlowChunkOps {
+        fn chunk(&self, _: &std::fs::File) -> io::Result<()> {
+            std::thread::sleep(self.0);
+            Ok(())
+        }
+        fn range(&self, _: &std::fs::File, _: u64, _: u64) -> Option<io::Result<()>> {
+            None
+        }
+        fn finish(&self, _: &std::fs::File) -> io::Result<()> {
+            Ok(())
+        }
+        fn sample(&self) -> Option<u64> {
+            None
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let stopped_text = |name: &str, secs: u64, closing: bool| {
+        let file = std::fs::File::create(dir.path().join(name)).unwrap();
+        let timing = crate::io::FlushTiming {
+            chunk_min: 1024,
+            chunk_max: 1024,
+            ..Default::default()
+        };
+        let ops = std::sync::Arc::new(SlowChunkOps(std::time::Duration::from_secs(secs)));
+        let mut w = crate::io::WritebackFile::with_flush_ops(file, ops, timing).unwrap();
+        let flush = crate::io::FlushProgress::new(crate::halt::Liveness::new());
+        let halt = crate::halt::Halt::new();
+        w.set_flush_progress(flush.clone());
+        w.set_halt(halt.clone());
+        let mut text = TextFile::Paced(Box::new(w));
+        text.write_all(&[7; 4096]).unwrap();
+        if closing {
+            flush.begin_close();
+        }
+        halt.cancel();
+        text
+    };
+    let mut stalled = stopped_text("a", 30, false);
+    let started = std::time::Instant::now();
+    let e = stalled.flush().expect_err("stopped");
+    assert!(crate::error::is_halt(&e), "{e}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(15));
+    stopped_text("b", 1, true)
+        .flush()
+        .expect("a committed close");
+}

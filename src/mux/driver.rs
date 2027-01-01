@@ -690,16 +690,32 @@ fn drive_mux_with(
                 stream.lost_bytes(),
             ));
         }
-        let (sink, file) = dest?.open(&out_title, source, None)?;
+        let flush = FlushProgress::new(crate::halt::Liveness::new());
+        let out_flush = super::resolve::OutputFlush {
+            progress: &flush,
+            halt,
+        };
+        let (sink, file) = match dest?.open(&out_title, source, Some(&out_flush)) {
+            Err(e) if crate::error::is_halt(&e) && halt.is_cancelled() => {
+                return Ok(MuxOutcome::stopped_before_output(
+                    stream.errors(),
+                    stream.lost_bytes(),
+                ));
+            }
+            r => r?,
+        };
         let mut sink = CountingStream::new(sink);
         ctx.emit(Event::OutputOpened {
             title: &out_title,
             file,
         });
-        sink.finish()?;
+        let stopped = match sink.finish() {
+            Err(e) if crate::error::is_halt(&e) && halt.is_cancelled() => true,
+            r => r.map(|()| false)?,
+        };
         return Ok(MuxOutcome {
-            completed: true,
-            halted: false,
+            completed: !stopped,
+            halted: stopped,
             output_opened: true,
             bytes_written: sink.bytes_written(),
             errors: stream.errors(),
@@ -1228,7 +1244,10 @@ impl WriteSink {
     fn end_cut_short(self, cause: &str) -> Result<SinkClose, Error> {
         let bytes = self.bytes.clone();
         self.end(false).or_else(|e| {
-            tracing::warn!(target: "mux", error = %e, "ending the output {cause} cut short failed");
+            // A Stop only ends the wait on a text output's flush; its bytes are written.
+            if !matches!(e, Error::Halted) {
+                tracing::warn!(target: "mux", error = %e, "the output was cut short by {cause}, and ending it failed too");
+            }
             Ok(SinkClose {
                 bytes: bytes.load(Ordering::Relaxed),
                 undelivered: Vec::new(),
@@ -1268,7 +1287,7 @@ impl Sink<PesFrame> for WriteSink {
 
     fn close(self) -> Result<SinkClose, Error> {
         match self.complete.load(Ordering::Relaxed) {
-            false => self.end_cut_short("a read failure"),
+            false => self.end_cut_short("a failure before the title's end"),
             // Committed: its last writes and index go through even if a Stop lands now.
             true => {
                 self.flush.begin_close();

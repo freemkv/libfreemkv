@@ -8,12 +8,12 @@
 //! record per picture. The sink is purely additive: it does NOT touch the MKV mux path.
 
 use crate::disc::{DiscTitle, Stream as DiscStream};
+use crate::mux::pes_output::TextFile;
 use crate::mux::videomap::{
     FVI_FORMAT, FVI_GENERATOR, FVI_SECTOR_SIZE, FVI_TIMESCALE, FVI_VERSION, MapHeader,
     PictureRecord, SourceInfo, field_order_label, is_random_access, type_label,
 };
 use crate::pes::{PesFrame, PesSink};
-use std::fs::File;
 use std::io::{self, BufWriter, Write};
 
 /// Write the FVI header row into `w`.
@@ -129,8 +129,8 @@ impl FviSink {
     /// object, which describes the INPUT, never the destination this sink writes. A caller
     /// with no provenance to declare passes `SourceInfo::default()`; the empty members are
     /// then omitted from the header rather than guessed.
-    pub fn create(file: File, title: &DiscTitle, source: SourceInfo) -> Self {
-        Self::with_writer(Box::new(file), title, source)
+    pub(crate) fn create(file: impl Into<TextFile>, title: &DiscTitle, source: SourceInfo) -> Self {
+        Self::with_writer(Box::new(file.into()), title, source)
     }
 
     fn with_writer(w: Box<dyn Write + Send>, title: &DiscTitle, source: SourceInfo) -> Self {
