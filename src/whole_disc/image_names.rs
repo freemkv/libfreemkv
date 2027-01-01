@@ -174,6 +174,9 @@ pub fn plan_image_names(path: &Path, unreadable: &[(u32, u32)]) -> Result<Option
     Ok(Some(ImageNames { sectors, restored }))
 }
 
+// `check_image_names` judges one rule.
+const _: () = assert!(DECRYPTED_NAME_RULES.len() == 1);
+
 /// Whether the ISO at `path` has renamed its root `AACS` folder: `SCAA` and no `AACS` is
 /// `Renamed`, a listed `AACS` is `Kept`, neither is `None` (no AACS folder). An unmountable
 /// image is `Kept { Damaged }` only for an `aacs` disc.
