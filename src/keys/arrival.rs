@@ -190,7 +190,16 @@ impl Arrival {
                         self.cache.set(id, Proof::Provisional(other, at));
                         other
                     } else {
-                        self.unopened(inner, lba, buf, u, &[s], unit_keys)?;
+                        // The unit that made the key provisional is a partner that opened. In
+                        // this batch it is decrypted already, so `unopened` cannot find it.
+                        let end = lba.saturating_add((n_units * UNIT as usize) as u32);
+                        let vouched = (lba..end).contains(&from)
+                            && !self
+                                .held(candidate)
+                                .any(|k| self.opens(&buf[range.clone()], &unit_keys[k].1));
+                        if !vouched {
+                            self.unopened(inner, lba, buf, u, &[s], unit_keys)?;
+                        }
                         buf[range].fill(0);
                         blanked += 1;
                         continue;
