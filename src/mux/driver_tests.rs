@@ -3867,3 +3867,39 @@ fn the_write_queue_is_bounded_in_bytes() {
     let read = watcher.join().unwrap();
     assert!(read <= 10, "{read} frames read past a stuck sink");
 }
+
+// A DVD's content is CSS whatever AACS folder it carries: a live mux needs no key set, and
+// goes on to the (here missing) reader.
+#[test]
+fn a_live_dvd_with_an_aacs_folder_opens_without_a_key_set() {
+    let _serial = crate::sector::prefetched::holder_test_lock();
+    use crate::disc::Extent;
+    use crate::session::DiscSession;
+
+    let mut title = aac_audio_title(0x1100);
+    title.extents = vec![Extent {
+        start_lba: 0,
+        sector_count: 3,
+    }];
+    let mut disc = aacs_session_disc(title);
+    disc.format = crate::DiscFormat::Dvd;
+    disc.content_format = crate::ContentFormat::DvdPs;
+    let mut session = DiscSession::from_parts_for_test(Some(disc), None);
+    let opts = MuxOptions {
+        batch_sectors: 3,
+        ..Default::default()
+    };
+    let err = mux_with_keys(
+        Source::from_session(&mut session),
+        None,
+        "null://",
+        &opts,
+        &crate::ctx::Ctx::default(),
+    )
+    .expect_err("no reader is staged");
+    assert_eq!(
+        crate::error::error_code(&err),
+        Some(crate::error::E_DEVICE_NOT_READY),
+        "got {err}"
+    );
+}

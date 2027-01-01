@@ -210,3 +210,30 @@ fn the_wait_before_a_retry_is_busy() {
     assert_eq!(busy, [true, true, true], "waits of 1, 2 and 4 s");
     assert!(!progress.is_busy(), "no busy span outlives resolve");
 }
+
+#[test]
+fn a_stop_ends_the_evidence_and_the_file_list_at_the_next_read() {
+    let fx = two_units();
+    // The first read presses Stop.
+    let stopping = |halt: &Halt| {
+        let mut src = fx.source();
+        src.halt_after = Some((halt.clone(), Arc::new(Mutex::new(0))));
+        CountingSource::new(src)
+    };
+
+    let halt = Halt::new();
+    let mut src = stopping(&halt);
+    let log = src.log();
+    let ctx = crate::ctx::Ctx::new(halt);
+    let r = KeyEvidence::from_disc(&fx.disc, &mut src, KeyScope::WholeDisc, &ctx);
+    assert!(matches!(r, Err(Error::Halted)), "{:?}", r.err());
+    assert!(log.count() <= 2, "{} reads", log.count());
+
+    let halt = Halt::new();
+    let mut src = stopping(&halt);
+    let log = src.log();
+    let set = KeyRing::keyless_for_disc(&fx.disc, 0).expect("title 0");
+    let r = set.on_file_grid(&fx.disc.titles[0], &mut src, &halt);
+    assert!(matches!(r, Err(Error::Halted)), "{:?}", r.err());
+    assert!(log.count() <= 2, "{} reads", log.count());
+}

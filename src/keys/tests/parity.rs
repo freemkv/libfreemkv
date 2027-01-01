@@ -469,3 +469,41 @@ fn parity_bug1_live_dvd_folder_is_descrambled() {
         assert!(got[..clear.len()] == clear[..], "{vts} is still scrambled");
     }
 }
+
+// Every sector of `fx`'s whole-disc copy under no key set.
+fn copied_sectors(fx: &Fx) -> Vec<u8> {
+    let cap = fx.disc.capacity_sectors;
+    let mut r = KeyRing::none()
+        .whole_disc_reader(&fx.disc, fx.source(), None)
+        .unwrap();
+    let mut out = vec![0u8; cap as usize * 2048];
+    for (i, chunk) in out.chunks_mut(30 * 2048).enumerate() {
+        let sectors = (chunk.len() / 2048) as u16;
+        r.read_sectors(i as u32 * 30, sectors, chunk, false)
+            .unwrap();
+    }
+    out
+}
+
+#[test]
+fn a_dvd_with_an_aacs_folder_is_a_css_disc() {
+    for live in [false, true] {
+        let mut plain = dvd_fx(live).0;
+        plain.disc.content_format = ContentFormat::DvdPs;
+        let mut fx = dvd_fx(live).0;
+        fx.disc.content_format = ContentFormat::DvdPs;
+        let mut other = two_units();
+        fx.disc.aacs = other.disc.aacs.take();
+        check_decryptable(&fx.disc, false, None, &KeyScope::WholeDisc)
+            .expect("CSS needs no key set");
+        let calls = Calls::default();
+        let specs = [Spec::keydb(&[K1], &calls)];
+        let set = resolve(&fx, KeyScope::WholeDisc, &specs).unwrap();
+        assert!(!set.is_aacs(), "live={live}");
+        assert_eq!(calls.len(), 0, "no source is asked");
+        assert!(
+            copied_sectors(&fx) == copied_sectors(&plain),
+            "live={live}: the copy differs from the disc without the folder"
+        );
+    }
+}

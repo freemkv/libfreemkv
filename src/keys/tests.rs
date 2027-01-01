@@ -4806,3 +4806,40 @@ fn a_good_pack_in_two_windows_still_outweighs_a_damaged_one() {
     assert_eq!(set.0.key_nums, [1]);
     assert!(!set.status().best_effort);
 }
+
+#[test]
+fn a_hidden_segment_table_blanks_what_the_unit_key_does_not_open() {
+    let mut fx = cut_aacs_folder();
+    for u in 4..8 {
+        fx.reencrypt(1, u, &K3);
+    }
+    let calls = Calls::default();
+    let specs = [Spec::keydb(&[K1, K2], &calls)];
+    let set = resolve(&fx, KeyScope::WholeDisc, &specs).unwrap();
+    let mut w = set.whole_disc_reader(&fx.disc, fx.source(), None).unwrap();
+    let got = read(&mut w, &fx, 1, 0, 60).unwrap();
+    let mut want = fx.plain(fx.unit(1, 0), 60);
+    want[4 * ALIGNED_UNIT_LEN..8 * ALIGNED_UNIT_LEN].fill(0);
+    assert!(
+        got == want,
+        "units under another key come out blank, the rest plain"
+    );
+    assert_eq!(w.blanked_units(), 4);
+}
+
+#[test]
+fn a_keyless_set_with_no_file_list_keeps_the_title_grid() {
+    let mut title = DiscTitle::empty();
+    title.extents = [(1000, 4), (2000, 8)]
+        .iter()
+        .map(|&(start_lba, sector_count)| Extent {
+            start_lba,
+            sector_count,
+        })
+        .collect();
+    let mut src = MemSource::new(vec![0; 3000 * 2048]);
+    assert_eq!(
+        file_grid_spans(&title, &mut src),
+        [(1000, 4, 1000), (2000, 8, 1999)]
+    );
+}
