@@ -518,6 +518,20 @@ fn walk_root(r: &mut GenReader) -> Result<DirEntry> {
     )
 }
 
+// A chain of 255 Allocation Extent Descriptors from block 2000.
+fn lay_aed_chain(r: &mut GenReader) {
+    for lba in 2000..2255u32 {
+        let mut s = [0u8; 2048];
+        s[0..2].copy_from_slice(&258u16.to_le_bytes());
+        if lba < 2254 {
+            s[20..24].copy_from_slice(&8u32.to_le_bytes());
+            s[24..28].copy_from_slice(&((3u32 << 30) | 2048).to_le_bytes());
+            s[28..32].copy_from_slice(&(lba + 1).to_le_bytes());
+        }
+        r.over.insert(lba, s);
+    }
+}
+
 #[test]
 fn directory_walk_caps_allocation_blocks_across_subdirectories() {
     let fids: Vec<u8> = (0..100u32)
@@ -531,16 +545,7 @@ fn directory_walk_caps_allocation_blocks_across_subdirectories() {
         put_ad(&mut d, 0, (3 << 30) | 2048, 2000);
         r.over.insert(1000 + k, d);
     }
-    for lba in 2000..2255u32 {
-        let mut s = [0u8; 2048];
-        s[0..2].copy_from_slice(&258u16.to_le_bytes());
-        if lba < 2254 {
-            s[20..24].copy_from_slice(&8u32.to_le_bytes());
-            s[24..28].copy_from_slice(&((3u32 << 30) | 2048).to_le_bytes());
-            s[28..32].copy_from_slice(&(lba + 1).to_le_bytes());
-        }
-        r.over.insert(lba, s);
-    }
+    lay_aed_chain(&mut r);
     let res = walk_root(&mut r);
     assert!(res.is_err(), "tree-wide sector budget must trip");
     let aed_reads: usize = (2000..2255u32)
@@ -663,9 +668,16 @@ fn a_short_read_is_an_error_not_zeros() {
 
 // `/BDMV/STREAM` with `n` files; its FID list starts at partition block 31.
 fn damaged_stream_disc(n: u32) -> MemDisc {
+    let names: Vec<String> = (0..n).map(|i| format!("{i:05}.m2ts")).collect();
+    stream_disc(&names)
+}
+
+// `/BDMV/STREAM` holding files of these `names`, in order.
+fn stream_disc(names: &[String]) -> MemDisc {
     use fixture::{DirSpec, lay_dir};
-    let files = (0..n)
-        .map(|i| fixture::file(&format!("{i:05}.m2ts"), 100 + i, 1000 + i, 2048, true))
+    let files = (0u32..)
+        .zip(names)
+        .map(|(i, name)| fixture::file(name, 100 + i, 1000 + i, 2048, true))
         .collect();
     let dir = |name: &str, icb, files, subdirs| DirSpec {
         name: name.into(),
@@ -846,4 +858,159 @@ fn non_stream_ranges_keep_data_a_stream_file_shares_with_another_file() {
     let ranges = fs.non_stream_ranges(&mut r).expect("ranges");
     let covered = ranges.iter().any(|&(s, n)| (s..s + n).contains(&900));
     assert!(covered, "{ranges:?}");
+}
+
+#[test]
+fn a_blank_directory_sector_makes_the_listing_incomplete() {
+    for (files, blank) in [(80, 32), (80, 33), (60, 32)] {
+        let mut disc = damaged_stream_disc(files);
+        disc.put_bytes(PART_START + blank, &[0u8; 2048]);
+        let fs = read_filesystem(&mut disc).expect("mount");
+        assert!(fs.listing_incomplete(), "{files} files, block {blank}");
+    }
+}
+
+#[test]
+fn zero_padding_of_a_directory_list_is_not_damage() {
+    for (files, len) in [(3, 2048u64), (3, 3 * 2048), (78, 4 * 2048)] {
+        let mut disc = damaged_stream_disc(files);
+        disc.put_bytes(PART_START + 30, &fixture::build_file_icb(len, 31, false));
+        assert_eq!(break_off_events(&mut disc), 0, "{files} files, {len} bytes");
+        let fs = read_filesystem(&mut disc).expect("mount");
+        assert!(!fs.listing_incomplete(), "{files} files, {len} bytes");
+    }
+}
+
+// The last entry crosses a sector boundary: the blank sector takes the end of its name, or
+// its name length.
+#[test]
+fn a_cut_last_entry_makes_the_listing_incomplete() {
+    for first in [50, 78] {
+        let mut names = vec![format!("{}.m2ts", "a".repeat(first - 5))];
+        names.extend((0..36).map(|i| format!("{i:05}.m2ts")));
+        names.push("zzzzz.m2ts".to_string());
+        let mut disc = stream_disc(&names);
+        disc.put_bytes(PART_START + 32, &[0u8; 2048]);
+        let fs = read_filesystem(&mut disc).expect("mount");
+        assert!(fs.listing_incomplete(), "first name of {first}");
+    }
+}
+
+#[test]
+fn bytes_past_the_information_length_are_not_damage() {
+    let mut disc = damaged_stream_disc(3);
+    // Parent entry 40 bytes, three files of 52.
+    let mut icb = fixture::build_file_icb(2048, 31, false);
+    icb[56..64].copy_from_slice(&196u64.to_le_bytes());
+    disc.put_bytes(PART_START + 30, &icb);
+    let mut list = [0u8; 2048];
+    disc.read_sectors(PART_START + 31, 1, &mut list, false)
+        .expect("list");
+    list[196..].fill(0xEE);
+    disc.put_bytes(PART_START + 31, &list);
+    let fs = read_filesystem(&mut disc).expect("mount");
+    assert!(!fs.listing_incomplete());
+    let stream = fs.find_dir("/BDMV/STREAM").expect("STREAM");
+    assert_eq!(stream.entries.len(), 3);
+}
+
+#[test]
+fn a_directory_whose_extent_list_overruns_is_incomplete() {
+    let mut disc = MemDisc::new();
+    build_udf_skeleton(&mut disc, 10);
+    let entry = fid("A", 12, false);
+    let mut root = efe(4096);
+    put_ad(&mut root, 0, entry.len() as u32, 11);
+    // Unrecorded extents to the end of the sector, and no terminator.
+    for i in 1..229 {
+        put_ad(&mut root, i, (1 << 30) | 2048, 0);
+    }
+    disc.put_bytes(PART_START + 10, &root);
+    disc.put_bytes(PART_START + 11, &entry);
+    disc.put_bytes(PART_START + 12, &fixture::build_file_icb(2048, 20, false));
+    let fs = read_filesystem(&mut disc).expect("mount");
+    assert_eq!(fs.root.entries.len(), 1);
+    assert!(fs.listing_incomplete());
+}
+
+// A Partition Descriptor of partition `number`, sequence number `seq`.
+fn partition_descriptor(number: u16, seq: u32, start: u32) -> [u8; 2048] {
+    let mut s = [0u8; 2048];
+    s[0..2].copy_from_slice(&5u16.to_le_bytes());
+    s[16..20].copy_from_slice(&seq.to_le_bytes());
+    s[22..24].copy_from_slice(&number.to_le_bytes());
+    s[188..192].copy_from_slice(&start.to_le_bytes());
+    s
+}
+
+// Rewrites the sequence as: `first` at 32, the skeleton's LVD, `second`, a terminator.
+fn two_partition_descriptors(first: [u8; 2048], second: [u8; 2048]) -> MemDisc {
+    let mut disc = empty_root_disc();
+    disc.put_bytes(32, &first);
+    disc.put_bytes(34, &second);
+    let mut td = [0u8; 2048];
+    td[0..2].copy_from_slice(&8u16.to_le_bytes());
+    disc.put_bytes(35, &td);
+    disc
+}
+
+#[test]
+fn a_superseded_partition_descriptor_is_ignored() {
+    let mut disc = two_partition_descriptors(
+        partition_descriptor(0, 5, PART_START),
+        partition_descriptor(0, 1, 9_000),
+    );
+    let fs = read_filesystem(&mut disc).expect("mount");
+    assert_eq!(fs.partition_start(), PART_START);
+}
+
+#[test]
+fn later_metadata_extents_share_one_cap() {
+    let mut fs = fs_of(0, 8, Vec::new());
+    fs.meta = MetaMap(vec![(0, 8), (1_000_000, 500_000), (2_000_000, 500_000)]);
+    let ranges = fs
+        .metadata_sector_ranges(&mut MemDisc::new())
+        .expect("ranges");
+    let total: u64 = ranges.iter().map(|r| u64::from(r.1)).sum();
+    assert!(total <= 2 * u64::from(MAX_STRUCT_SECTORS), "{ranges:?}");
+}
+
+#[test]
+fn a_small_file_does_not_prefetch_a_huge_extent() {
+    let fs = fs_of(0, 1, vec![file("F", 5)]);
+    let mut r = GenReader::new(0);
+    let mut icb = efe(8);
+    put_ad(&mut icb, 0, 0x3FFF_F800, 900);
+    r.over.insert(5, icb);
+    let ranges = fs.metadata_sector_ranges(&mut r).expect("ranges");
+    assert!(ranges.contains(&(900, 1)), "{ranges:?}");
+}
+
+#[test]
+fn range_walks_cap_shared_descriptor_chains() {
+    let files = (0..100).map(|k| file(&format!("F{k}"), 1000 + k)).collect();
+    let fs = fs_of(0, 1, files);
+    let reader = || {
+        let mut r = GenReader::new(0);
+        lay_aed_chain(&mut r);
+        for k in 0..100u32 {
+            let mut d = efe(8);
+            put_ad(&mut d, 0, (3 << 30) | 2048, 2000);
+            r.over.insert(1000 + k, d);
+        }
+        r
+    };
+    let chain_reads = |r: &GenReader| -> usize {
+        (2000..2255u32)
+            .map(|s| r.reads.get(&s).copied().unwrap_or(0))
+            .sum()
+    };
+    let cap = MAX_TOTAL_DIR_SECTORS as usize + 255;
+
+    let mut r = reader();
+    assert!(fs.metadata_sector_ranges(&mut r).is_err());
+    assert!(chain_reads(&r) <= cap, "{}", chain_reads(&r));
+    let mut r = reader();
+    assert!(fs.non_stream_ranges(&mut r).is_err());
+    assert!(chain_reads(&r) <= cap, "{}", chain_reads(&r));
 }

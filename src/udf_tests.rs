@@ -4968,3 +4968,34 @@ fn a_stop_at_the_metadata_mirror_ends_the_mount() {
     let got = read_filesystem(&mut src).map(|_| ());
     assert!(matches!(got, Err(Error::Halted)), "{got:?}");
 }
+
+// A mirror that could not be read is a fault, not proof that the disc is not UDF.
+#[test]
+fn a_mirror_read_fault_is_not_a_verdict() {
+    use fixture::{FaultyDisc, PART_START, bad_sector};
+    let (mut disc, _) = build_meta_vol(&conformant_meta_vol());
+    let mut lvd = [0u8; 2048];
+    disc.read_sectors(34, 1, &mut lvd, false).expect("lvd");
+    lvd[446 + 44..446 + 48].copy_from_slice(&500u32.to_le_bytes());
+    disc.put_bytes(34, &lvd);
+    let mut fe = [0u8; 2048];
+    disc.read_sectors(PART_START + 9, 1, &mut fe, false)
+        .expect("entry");
+    disc.put_bytes(PART_START + 500, &fe);
+    disc.put_bytes(PART_START + 9, &[0xEE; 2048]);
+    disc.put_bytes(PART_START, &[0xEE; 2048]);
+    let mut src = FaultyDisc::new(disc, &[PART_START + 500], bad_sector, 0);
+    let got = read_filesystem(&mut src).map(|_| ());
+    assert!(matches!(got, Err(Error::DiscRead { .. })), "{got:?}");
+}
+
+#[test]
+fn prefetch_ranges_stops_when_the_drive_stops_answering() {
+    use fixture::{AfterFault, FaultyDisc, MemDisc, timed_out};
+    let ranges: Vec<(u32, u32)> = (1..=10).map(|k| (100 * k, 1)).collect();
+    let mut src = FaultyDisc::new(MemDisc::new(), &[100], timed_out, 0).after(AfterFault::Dead);
+    BufferedSectorReader::new(&mut src, 32)
+        .prefetch_ranges(&ranges)
+        .expect("read-ahead is optional");
+    assert!(src.reads.len() <= 3, "{:?}", src.reads);
+}
