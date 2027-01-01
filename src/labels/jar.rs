@@ -218,6 +218,10 @@ thread_local! {
 struct Metered<R> {
     source: R,
     left: Rc<Cell<Option<u64>>>,
+    // Extra field bytes the directory headers read so far state. `None`: not counted.
+    extra: Option<Rc<Cell<usize>>>,
+    // The end of the last read: a header can span two.
+    carry: Vec<u8>,
 }
 
 impl<R: Read> Read for Metered<R> {
@@ -228,15 +232,33 @@ impl<R: Read> Read for Metered<R> {
         if left == 0 {
             return Err(std::io::ErrorKind::Other.into());
         }
+        // It stays over, so a fallback to an earlier end record fails too.
+        let over = |e: &Rc<Cell<usize>>| e.get() > MAX_JAR_EXTRA_BYTES;
+        if self.extra.as_ref().is_some_and(over) {
+            return Err(std::io::ErrorKind::Other.into());
+        }
         let room = usize::try_from(left).map_or(out.len(), |left| left.min(out.len()));
         let n = self.source.read(&mut out[..room])?;
         self.left.set(Some(left.saturating_sub(n as u64)));
+        if let Some(extra) = &self.extra {
+            self.carry.extend_from_slice(&out[..n]);
+            for at in memchr::memmem::find_iter(&self.carry, CDFH_SIG) {
+                if let Some(&[lo, hi]) = self.carry.get(at + 30..at + 32) {
+                    let len = usize::from(u16::from_le_bytes([lo, hi]));
+                    extra.set(extra.get().saturating_add(len));
+                }
+            }
+            // A header counted once cannot be counted again: its 32 bytes no longer fit.
+            let done = self.carry.len().saturating_sub(31);
+            self.carry.drain(..done);
+        }
         Ok(n)
     }
 }
 
 impl<R: Seek> Seek for Metered<R> {
     fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        self.carry.clear();
         self.source.seek(to)
     }
 }
@@ -261,11 +283,18 @@ fn open_within<'a, R: Read + Seek + 'a>(
         return None;
     }
     let left = Rc::new(Cell::new(Some(cap)));
+    // Only the open in place counts here: a jar read whole is checked by `load_jar`.
+    let extra = (search == 0).then(|| Rc::new(Cell::new(0usize)));
     let source: Box<dyn ReadSeek + 'a> = Box::new(Metered {
         source,
         left: left.clone(),
+        extra: extra.clone(),
+        carry: Vec::new(),
     });
     let jar = ZipArchive::with_config(config, source).ok();
+    if jar.is_none() && extra.is_some_and(|e| e.get() > MAX_JAR_EXTRA_BYTES) {
+        tracing::warn!("jar: too many extra fields; not opened");
+    }
     if jar.is_none() && left.get() == Some(0) {
         tracing::warn!("jar: its directory costs too much to read; not opened");
     }
