@@ -1714,6 +1714,13 @@ impl<W: Write + Seek> MkvMuxer<W> {
                     (n, _) => n,
                 };
                 let known_rate = track.sample_rate > 0.0;
+                if channels == 0 {
+                    tracing::warn!(
+                        target: "mux",
+                        track = i + 1,
+                        "audio track's channel count is unknown; Channels is not written and players read it as 1"
+                    );
+                }
                 if known_rate || channels > 0 || track.bit_depth > 0 {
                     let aud_pos = ebml::start_master(&mut writer, ebml::AUDIO)?;
                     if known_rate {
