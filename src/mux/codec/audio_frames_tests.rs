@@ -246,6 +246,13 @@ fn twin_search_charges_free_format_headers() {
 // Work bound: a crafted run of long lengths that end on no sync is searched within a budget.
 #[test]
 fn false_length_search_work_is_bounded() {
+    // A framed-only stream also pays for the searches a free-format header would take.
+    for unframed in [true, false] {
+        search_within_budget(unframed);
+    }
+}
+
+fn search_within_budget(unframed: bool) {
     let mut data = Vec::new();
     // Two 6-byte frames and one header stating 8000 bytes, in 440 stream keys in turn.
     for g in 0..11_200u32 {
@@ -267,7 +274,7 @@ fn false_length_search_work_is_bounded() {
             fixed: |d| u32::from(u16::from_be_bytes([d[2], d[3]])),
             frame_ns: |_| Some(1000),
             min_frame: 6,
-            unframed: true,
+            unframed,
         },
     );
     let pes = PesPacket {
@@ -291,6 +298,6 @@ fn false_length_search_work_is_bounded() {
     assert!(searched > 0, "the fixture must reach the length search");
     assert!(
         searched <= 4 * len + 64 * 1024,
-        "{searched} bytes searched for {len} fed"
+        "{searched} bytes searched for {len} fed, unframed {unframed}"
     );
 }

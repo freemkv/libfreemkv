@@ -526,11 +526,16 @@ impl AudioFrames {
             }
             // Free format (see `coterminal`): sized by a search, here and up to four times
             // behind it.
-            if !self.sync.unframed && d[2] >> 4 == 0 {
+            let free = !self.sync.unframed && d[2] >> 4 == 0;
+            if free {
                 let Some(left) = budget.checked_sub(5 * d.len().min(MAX_FREE_SEARCH)) else {
                     return false;
                 };
                 *budget = left;
+            }
+            #[cfg(test)]
+            if free {
+                LENGTH_BYTES.with(|c| c.set(c.get() + 5 * d.len().min(MAX_FREE_SEARCH)));
             }
             let Some(m) = (self.sync.frame_len)(d) else {
                 continue;
