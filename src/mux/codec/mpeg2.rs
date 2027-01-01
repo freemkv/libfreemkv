@@ -87,9 +87,9 @@ pub struct Mpeg2Parser {
     last_tr: i64,
     /// PTS (ns) of the last picture emitted while no frame rate was known.
     last_unrated_pts: Option<i64>,
-    /// Top-parity of an unpaired first field picture; the next opposite-parity
-    /// field is its second field and inherits the pair's (first field's) order.
-    pending_first_field: Option<bool>,
+    /// Top-parity and `temporal_reference` of an unpaired first field picture; the next
+    /// opposite-parity field with the same reference is its second field.
+    pending_first_field: Option<(bool, i64)>,
     /// Anchor frames (I/P) a decoder holds from this stream's emitted pictures,
     /// saturating at 2. Zero at the stream start, at a join (the timeline origin
     /// moves) and at a `broken_link` GOP; a picture needing more is dropped.
@@ -256,14 +256,15 @@ impl Mpeg2Parser {
         let mut second_field = false;
         if frame_picture {
             self.pending_first_field = None;
-        } else if let Some(first_top) = self.pending_first_field.take()
+        } else if let Some((first_top, first_tr)) = self.pending_first_field.take()
             && first_top != tff
+            && first_tr == tr
         {
             // Second field of a pair: report the first field's order.
             tff = first_top;
             second_field = true;
         } else {
-            self.pending_first_field = Some(tff);
+            self.pending_first_field = Some((tff, tr));
         }
         let info = PictureInfo::mpeg2(
             coding_type_from_raw(raw_coding_type),
@@ -277,6 +278,32 @@ impl Mpeg2Parser {
         )
         .with_closed_gop(gop.is_some_and(|g| g.closed));
         let keyframe = info.keyframe();
+
+        // Both fields of a frame are one access unit. Lost data between them leaves the
+        // second alone.
+        let gap = au.discontinuity || self.headless_gap;
+        if second_field
+            && !gap
+            && let Some(first) = self.gop_buf.last_mut()
+        {
+            self.gop_bytes += data.len();
+            first.frame.data.extend_from_slice(&data);
+            let half = self.frame_duration_ns / 2;
+            first.explicit_pts = first.explicit_pts.or(au.pts.map(|p| p - half));
+            first.info = PictureInfo::mpeg2(
+                first.info.coding_type(),
+                Mpeg2Coding {
+                    top_field_first: tff,
+                    repeat_first_field: false,
+                    progressive_frame: false,
+                    progressive_sequence: false,
+                    frame_picture: true,
+                },
+            )
+            .with_closed_gop(first.info.closed_gop());
+            first.frame.coding = Some(first.info);
+            return;
+        }
 
         // Safety cap on frames and bytes. The next anchor is the clean cut: every picture held
         // displays before it. A run without one is cut at twice the cap.

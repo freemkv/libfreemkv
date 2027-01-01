@@ -55,8 +55,8 @@ pub struct Mpeg2Coding {
     pub progressive_frame: bool,
     /// `progressive_sequence` (sequence extension) in force for this picture.
     pub progressive_sequence: bool,
-    /// True when this access unit codes a whole frame (`picture_structure == 11`);
-    /// false for a single field picture (occupies one field period).
+    /// True when this access unit codes a whole frame: a frame picture, or both fields of a
+    /// pair. False for a field picture on its own (occupies one field period).
     pub frame_picture: bool,
 }
 
