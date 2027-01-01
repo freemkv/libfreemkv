@@ -146,7 +146,8 @@ impl AdaptiveBatch {
     }
 }
 
-// The key set's on-arrival loud stop: E7022 (a title) or E7032 (an image or folder).
+// A stop for want of a key, never a skippable sector: E7022 (an AACS title), E7032 (an image
+// or folder, AACS or CSS), E7023 (a CSS title), E7027 (a CSS disc).
 fn is_key_stop(e: &Error) -> bool {
     matches!(
         e,
