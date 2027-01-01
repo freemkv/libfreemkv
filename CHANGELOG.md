@@ -529,6 +529,19 @@
 - MP4 input: picture-based subtitle tracks that are not read are now reported.
 - FMKV: titles with more than 256 tracks or very long texts can be read back.
 - FMKV: control characters in names read from a file header are escaped.
+- demux: once the output drive has stopped answering, nothing more is written to it, and a Stop no longer waits for a slow drive to flush.
+- demux: a Stop keeps the end and the corrected times of every track file.
+- A Stop that leaves an output without its index or end is now logged.
+- mpg: one damaged audio or subtitle timestamp no longer shifts the rest of the title.
+- mpg: an inconsistent program stream map is no longer reported as a checksum failure.
+- Program streams: packets dropped or cut short by damage now count as errors.
+- Network and stdin sources: very large frames can no longer fill memory when the output is slow.
+- A PCM track the output never carries is no longer reported as lost.
+- Folder copies: a disc file named like the copy's own lock file is renamed instead of failing the copy, and two copies can no longer claim one folder through a deleted lock file.
+- A volume without file locks no longer keeps an empty `.lock` file.
+- A failed flush no longer triggers a truncate on the failing drive.
+- Linux: flush progress is read from the topmost of stacked NFS mounts.
+- Windows: `nul` is recognised as the null device in any case.
 
 ## [1.8.15] — 2026-12-30
 
