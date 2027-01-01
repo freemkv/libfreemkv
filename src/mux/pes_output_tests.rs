@@ -654,3 +654,42 @@ fn a_damaged_time_is_counted_by_every_file_output() {
         assert_eq!(flush.lost(), 6, "{scheme}");
     }
 }
+
+// A title whose every track the container refuses costs nothing either.
+#[test]
+fn a_title_with_only_refused_tracks_leaves_the_existing_file_alone() {
+    use crate::disc::{AudioChannels, AudioStream, Codec, LabelPurpose, SampleRate, Stream};
+    let title = |codec| {
+        let mut t = DiscTitle::empty();
+        t.streams = vec![Stream::Audio(AudioStream {
+            pid: 0x1100,
+            codec,
+            channels: AudioChannels::Stereo,
+            language: "eng".into(),
+            sample_rate: SampleRate::S48,
+            secondary: false,
+            purpose: LabelPurpose::Normal,
+            label: Default::default(),
+        })];
+        t.codec_privates = vec![None];
+        t
+    };
+    let dir = tempfile::tempdir().unwrap();
+    for (name, codec, code) in [
+        ("t.mkv", Codec::Unknown(0), crate::error::E_MKV_INVALID),
+        ("t.m2ts", Codec::Aac, crate::error::E_MUX_EMPTY),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, b"earlier").unwrap();
+        let out = match name {
+            "t.mkv" => PesOutput::Mkv(&path),
+            _ => PesOutput::M2ts(&path),
+        };
+        let Err(err) = out.open(&title(codec), None, None) else {
+            panic!("{name} opened");
+        };
+        let want = format!("E{code}");
+        assert!(err.to_string().starts_with(&want), "{name}: {err}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"earlier", "{name}");
+    }
+}

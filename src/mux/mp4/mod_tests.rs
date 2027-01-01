@@ -2045,3 +2045,63 @@ fn leading_pictures_behind_a_lost_keyframe_are_not_stored() {
     assert_eq!(run(21), (vec![24, 40], 2));
     assert_eq!(run(19), (vec![24, 32, 40], 1));
 }
+
+#[test]
+fn fit_report_tells_text_subtitles_from_bitmap_ones() {
+    let sub = |codec| {
+        let mut s = subtitle();
+        if let DiscStream::Subtitle(s) = &mut s {
+            s.codec = codec;
+        }
+        s
+    };
+    let t = title(
+        vec![
+            hevc_video(),
+            sub(Codec::Srt),
+            sub(Codec::Unknown(0)),
+            sub(Codec::DvdSub),
+            sub(Codec::Pgs),
+        ],
+        vec![Some(vec![1, 2, 3]), None, None, None, None],
+    );
+    let (text, bitmap) = (SkipReason::UnmappableSubtitle, SkipReason::BitmapSubtitle);
+    assert_eq!(
+        fit_report(&t).skipped,
+        vec![(1, text), (2, text), (3, bitmap), (4, bitmap)]
+    );
+}
+
+// The core header names the core's bit rate only; a `dtsh` track declares what it holds.
+#[test]
+fn a_dts_hd_track_declares_its_measured_rate() {
+    let rates = |hd: bool| {
+        let mut au = vec![
+            0x7F, 0xFE, 0x80, 0x01, 0x00, 0x3C, 0x05, 0xF2, 0x77, 0x00, 0x02, 0x00,
+        ];
+        au.resize(96, 0);
+        if hd {
+            au.extend_from_slice(&[0x64, 0x58, 0x20, 0x25]);
+            au.resize(2000, 0);
+        }
+        let t = title(
+            vec![hevc_video(), audio(Codec::DtsHdMa, "eng")],
+            vec![Some(vec![1, 2, 3, 4]), None],
+        );
+        let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
+        s.write(&frame(0, 0, true, nal(800, 0xAB))).unwrap();
+        for i in 0..100i64 {
+            let pts = i * 512 * 1_000_000_000 / 48_000;
+            s.write(&frame(1, pts, true, au.clone())).unwrap();
+        }
+        s.finish().unwrap();
+        let buf = s.writer.into_inner();
+        let at = buf.windows(4).position(|w| w == b"ddts").unwrap();
+        let be = |i: usize| u32::from_be_bytes(buf[i..i + 4].try_into().unwrap());
+        (be(at + 8), be(at + 12))
+    };
+    let (max, avg) = rates(true);
+    assert_eq!(max, 0, "the maximum is unknown");
+    assert!(avg.abs_diff(1_500_000) <= 15_000, "{avg}");
+    assert_eq!(rates(false), (72_000, 72_000));
+}

@@ -1015,3 +1015,60 @@ fn bytes_ahead_of_the_syncword_do_not_trip_the_short_frame_warning() {
             .any(|e| e.message().contains("fewer than six blocks"))
     );
 }
+
+// ETSI TS 102 114 Table E-3 lists CoreLayout for AMODE 0, 2 and 4 to 9 only; 31 points at
+// ChannelLayout.
+#[test]
+fn ddts_core_layout_names_only_listed_arrangements() {
+    for (f7, f8, want) in [
+        (0xF0, 0x77, 31),
+        (0xF0, 0xF7, 31),
+        (0xF3, 0x77, 31),
+        (0xF0, 0xB7, 2),
+        (0xF2, 0x77, 9),
+    ] {
+        let f = [
+            0x7F, 0xFE, 0x80, 0x01, 0x00, 0x3C, 0x05, f7, f8, 0x00, 0x02, 0x00,
+        ];
+        let c = parse_dts(&f).expect("parses");
+        let layout = ddts_tail(&ddts_box(&c, c.sample_rate))[1] >> 2;
+        assert_eq!(layout, want, "AMODE {}", c.amode);
+    }
+}
+
+// An X96 extension inside the core decodes at twice the core's rate.
+#[test]
+fn a_dts_96_24_core_declares_twice_its_rate() {
+    for (b10, rate, duration) in [(0x52, 96_000u32, 1), (0x42, 48_000, 0)] {
+        let f = [
+            0x7F, 0xFE, 0x80, 0x01, 0x00, 0x3C, 0x05, 0xF2, 0x77, 0x00, b10, 0x00,
+        ];
+        let e = dolby_dts_sample_entry(Codec::Dts, &f, 48_000).expect("entry built");
+        let at = e.windows(4).position(|w| w == b"ddts").unwrap();
+        assert_eq!(&e[at + 4..at + 8], &rate.to_be_bytes());
+        assert_eq!(ddts_tail(&e[at - 4..])[0] >> 6, duration);
+        assert_eq!(entry_sample_rate(&e), Some(48_000));
+    }
+}
+
+#[test]
+fn eac3_bsmod_is_read_from_the_informational_metadata() {
+    let bsmod = |f: &[u8]| {
+        let c = parse_dolby(f).expect("parsed");
+        (dec3_payload(&dec3_box(&c))[3] >> 4) & 7
+    };
+    let tail = |t: &[u8]| bsmod(&[&eac3_frame_5_1()[..6], t].concat());
+    let mut f = eac3_frame_5_1();
+    assert_eq!(bsmod(&f), 0, "no informational metadata");
+    f[6] = 0x0A;
+    assert_eq!(bsmod(&f), 2);
+    // Mixing metadata with every optional part absent.
+    assert_eq!(tail(&[0x10, 0x00, 0x00, 0xA0]), 2);
+    // Every optional part present, mixdef 1 and six block flags.
+    let all = [
+        0x20, 0x10, 0x00, 0x20, 0x81, 0x01, 0x06, 0x08, 0x20, 0x82, 0x08, 0x28,
+    ];
+    assert_eq!(tail(&all), 2);
+    // mixdef 3: sources disagree on its length, so the default stands.
+    assert_eq!(tail(&[0x10, 0x00, 0x06, 0x00, 0x00, 0x05, 0x00]), 0);
+}

@@ -2951,3 +2951,35 @@ fn video_wholly_outside_right_marks_is_undelivered() {
     assert_eq!(sink.undelivered_streams(), vec![0]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn an_audio_unit_left_out_is_not_the_delay_reference() {
+    let dir = tempdir();
+    let title = title_with(
+        vec![video_stream(Codec::H264), audio_stream(Codec::Aac, "eng")],
+        vec![None, Some(vec![0x11, 0x90])],
+    );
+    let opts = DemuxOptions {
+        export_chapters: false,
+        delay_mode: DelayMode::Filename,
+        ..Default::default()
+    };
+    let mut sink = DemuxSink::create(&dir, &title, &opts).unwrap();
+    sink.write(&h264_unit([0x65, 0x88])).unwrap();
+    // Too long for an ADTS header, so nothing of it is written.
+    for (pts, data) in [(0, vec![0; 8185]), (21_333_333, vec![1, 2, 3])] {
+        sink.write(&PesFrame {
+            track: 1,
+            pts,
+            ..plain_frame(data)
+        })
+        .unwrap();
+    }
+    sink.finish().unwrap();
+    let names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(names.iter().any(|n| n.contains("DELAY 21ms")), "{names:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

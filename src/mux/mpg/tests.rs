@@ -3020,3 +3020,34 @@ fn a_stray_byte_does_not_lose_the_palette() {
     assert!(idx_palette(&stray).is_some());
     assert_eq!(idx_palette(&stray), idx_palette(&clean));
 }
+
+// A track whose every frame fell outside the clip marks is missing from the file.
+#[test]
+fn a_track_emptied_by_the_marks_is_named() {
+    for (shift, want) in [(100_000 * MS, vec![4usize]), (0, vec![])] {
+        let mut fx = fixture(&Opts {
+            secs: 12,
+            lpcm: false,
+            spu_tracks: 0,
+            ..Opts::default()
+        });
+        fx.title.clips = vec![crate::disc::Clip {
+            marks_on_pes_clock: true,
+            feed_span: None,
+            clip_id: "00001".into(),
+            in_time: 0,
+            out_time: 13 * 45_000,
+            duration_secs: 13.0,
+            source_packets: 0,
+        }];
+        let mut sink = MpgSink::create(Vec::new(), &fx.title).expect("create");
+        for f in &mut fx.frames {
+            if f.track == 4 {
+                f.pts += shift;
+            }
+            sink.write(f).expect("write");
+        }
+        sink.finish().expect("finishes");
+        assert_eq!(sink.undelivered_streams(), want, "shift {shift}");
+    }
+}

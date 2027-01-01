@@ -2751,3 +2751,36 @@ fn bytes_over_the_buffer_limit_are_counted() {
     parser.parse(&make_pes(core.repeat(17 * 1024), Some(90_000)));
     assert!(parser.lost_units() >= 1024, "{}", parser.lost_units());
 }
+
+// When one packet overflows the buffer its own front goes, so the first unit left is later
+// than the packet's time by the units lost. A packet without a time keeps the running one.
+#[test]
+fn units_evicted_from_a_packet_move_its_time() {
+    let core = make_dts_core(1024);
+    for (extra, lost) in [(0, 1024), (100, 1025)] {
+        let mut parser = DtsParser::new();
+        parser.parse(&make_pes(core.repeat(4), Some(0)));
+        let mut data = core.repeat(17 * 1024);
+        data.resize(data.len() + extra, 0);
+        let frames = parser.parse(&make_pes(data, Some(90_000)));
+        let dur = frames[0].duration_ns.unwrap() as i64;
+        assert_eq!(frames[0].pts_ns, 1_000_000_000 + lost * dur, "{extra}");
+    }
+    let mut parser = DtsParser::new();
+    let a = parser.parse(&make_pes(core.repeat(4096), Some(0)));
+    let b = parser.parse(&make_pes(core.repeat(17 * 1024), None));
+    assert!(b[0].pts_ns > a.last().unwrap().pts_ns);
+}
+
+// The last unit of a stream walks no more extension headers than any other.
+#[test]
+fn a_final_unit_with_a_long_extension_chain_keeps_its_core() {
+    for (extensions, want) in [(20, 512), (4, 512 + 256)] {
+        let mut data = make_dts_core(512);
+        data.extend_from_slice(&make_exss(64, None).repeat(extensions));
+        let mut parser = DtsParser::new();
+        let mut frames = parser.parse(&make_pes(data, Some(90_000)));
+        frames.extend(parser.flush());
+        assert_eq!(frames[0].data.len(), want, "{extensions} extensions");
+    }
+}

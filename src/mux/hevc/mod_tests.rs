@@ -459,3 +459,48 @@ fn cut_tail_counts_only_damage() {
     assert_eq!(cut_tail(&cut, 4), 5);
     assert_eq!(cut_tail(&[0xFF; 6], 4), 6);
 }
+
+// A 4-byte length-prefixed unit of one 2-byte NAL.
+fn unit(header: u8) -> [u8; 6] {
+    [0, 0, 0, 2, header, 0x88]
+}
+
+#[test]
+fn the_second_field_of_a_resuming_pair_does_not_end_the_resume() {
+    let lost = [0u8; 64];
+    let i = [0, 0, 0, 2, 0x41, 0x88];
+    let b = [0, 0, 0, 2, 0x01, 0x9A];
+    let run = |steps: &[(&[u8], bool, i64, bool)]| {
+        let mut state = KeyLoss::default();
+        for &(data, key, pts, want) in steps {
+            let got = state.admit(Codec::H264, data, 4, key, pts);
+            assert_eq!(got, want, "unit of time {pts}");
+        }
+    };
+    run(&[
+        (&lost, true, 0, false),
+        (&i, true, 100, true),
+        (&i, true, 120, true),
+        (&b, false, 60, false),
+        (&b, false, 140, true),
+        (&i, true, 400, true),
+        (&b, false, 80, true),
+    ]);
+    // The first field's time is damaged far ahead: the second one's stands.
+    run(&[
+        (&lost, true, 0, false),
+        (&i, true, 60_000, true),
+        (&i, true, 120, true),
+        (&b, false, 140, true),
+    ]);
+}
+
+#[test]
+fn a_damaged_resume_time_does_not_cost_the_hevc_gop() {
+    let mut state = KeyLoss::default();
+    let mut admit = |data: &[u8], key, pts| state.admit(Codec::Hevc, data, 4, key, pts);
+    assert!(!admit(&[0u8; 64], true, 0));
+    assert!(admit(&unit(21 << 1), true, 60_000));
+    assert!(admit(&unit(1 << 1), false, 1_040), "a trailing picture");
+    assert!(!admit(&unit(9 << 1), false, 61_000), "a RASL picture");
+}
