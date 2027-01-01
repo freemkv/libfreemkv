@@ -1177,6 +1177,20 @@ fn a_known_hd_cpi_is_carried_without_a_look_back() {
     assert_eq!(dec.blanked_units(), 7, "encrypted packs without a CPI");
 }
 
+// The blanked tally is in 6144-byte units: seven 2048-byte packs are three, not seven.
+#[test]
+fn hddvd_blanked_packs_are_reported_in_whole_units() {
+    let (_, mut short) = hd_clip(12, &[0]);
+    short[45..47].copy_from_slice(&[0, 8]);
+    let mut dec = hd_reader(short, no_fault());
+    let ctx = crate::ctx::Ctx::default();
+    dec.observe(&ctx);
+    hd_read(&mut dec, 0, 4).unwrap();
+    hd_read(&mut dec, 4, 4).unwrap();
+    assert_eq!(dec.blanked_units(), 3);
+    assert_eq!(ctx.stats.snapshot().units_blanked, 3);
+}
+
 // The look-back goes on past its first 64-sector step, and stops at the first NV_PCK it finds.
 #[test]
 fn the_hd_look_back_goes_past_its_first_step() {

@@ -887,6 +887,7 @@ fn drive_mux_with(
         bytes: bytes.clone(),
         late_configs: late_configs.clone(),
         read_failed: read_failed.clone(),
+        flush: flush.clone(),
     };
     let consumer_progress = flush.progress().clone();
     let pipe = Pipeline::spawn_named_with_progress(
@@ -1192,6 +1193,8 @@ struct WriteSink {
     late_configs: LateConfigs,
     // Set by the driver when the title's read failed: the output is incomplete.
     read_failed: Arc<AtomicBool>,
+    // The output's flush counters: told when a committed close begins.
+    flush: FlushProgress,
 }
 
 impl WriteSink {

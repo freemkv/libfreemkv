@@ -10,7 +10,7 @@
 use std::fs::File;
 use std::os::unix::io::AsRawFd;
 
-use crate::platform::fs_type::{FsType, detect_fd};
+use crate::platform::fs_type::{FsType, detect_fd, is_network_fd};
 
 /// Pre-reserve extents for `size_bytes` of upcoming sequential writes.
 /// Best-effort: a non-zero rc is logged but not propagated, since the
@@ -28,10 +28,30 @@ pub(super) fn preallocate(file: &File, size_bytes: u64) -> bool {
         "WritebackFile fallocate size_hint={size_bytes} rc={rc} ok={}",
         rc == 0
     );
-    rc == 0 && detect_fd(file.as_raw_fd()) == FsType::Local
+    let fd = file.as_raw_fd();
+    releasable(rc, detect_fd(fd), is_network_fd(fd))
+}
+
+// Whether a reservation is to be released at close.
+fn releasable(rc: libc::c_int, kind: FsType, _network: bool) -> bool {
+    rc == 0 && kind == FsType::Local
 }
 
 // Free the blocks reserved past EOF: a truncate to the same length does it.
 pub(super) fn release(file: &File) -> std::io::Result<()> {
     file.set_len(file.metadata()?.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Any local filesystem frees the blocks; a network folder is left alone.
+    #[test]
+    fn a_reservation_is_released_except_on_a_network_folder() {
+        assert!(releasable(0, FsType::Unknown, false));
+        assert!(!releasable(0, FsType::Nfs, true));
+        assert!(!releasable(0, FsType::Unknown, true));
+        assert!(!releasable(-1, FsType::Local, false));
+    }
 }

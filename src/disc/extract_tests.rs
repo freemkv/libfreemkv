@@ -3677,3 +3677,25 @@ fn a_missing_tail_is_reported() {
     extract_one_file(&mut dec, &sink, &pf, 4096, &mut done, &mut bad, &ctx).unwrap();
     assert_eq!(*last.lock().unwrap(), (4096, 4096, 2048));
 }
+
+// A Stop that ends the output's own wait ends the extract as a Stop.
+#[test]
+fn a_stop_while_a_file_is_flushed_ends_the_extract_as_a_stop() {
+    let out = TmpDir::new("stopflush");
+    let mut sink = TreeSink::create(out.path(), true).unwrap();
+    let ctx = crate::ctx::Ctx::default();
+    sink.set_halt(&ctx.halt);
+    ctx.halt.cancel();
+    let pf = planned(3, Some(b"abc".to_vec()), Vec::new());
+    let mut dec = crate::whole_disc::UnitAligned::new(
+        DecryptingSectorSource::new(MemDisc::new(), DecryptKeys::None),
+        Vec::new(),
+    );
+    let (mut done, mut bad) = (0u64, 0u64);
+    let r = extract_one_file(&mut dec, &sink, &pf, 3, &mut done, &mut bad, &ctx);
+    let (fr, halted) = r.expect("a Stop is not a failure");
+    assert!(halted);
+    assert!(!fr.complete);
+    assert!(out.path().join("f.bin.partial").exists());
+    assert!(!out.path().join("f.bin").exists());
+}

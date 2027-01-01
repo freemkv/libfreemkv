@@ -5,6 +5,7 @@
 //! original directories and metadata are preserved. [`open_tree_sink`] opens one from a URL.
 
 use crate::error::{Error, Result};
+use crate::halt::Halt;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -25,6 +26,7 @@ pub struct TreeSink {
     seen: HashMap<String, String>,
     // Identities of the files this run published: a rename onto one of them is a collision.
     published: Arc<Mutex<HashSet<(u64, u64)>>>,
+    halt: Option<Halt>,
 }
 
 impl TreeSink {
@@ -44,12 +46,18 @@ impl TreeSink {
             case_insensitive: false,
             seen: HashMap::new(),
             published: Arc::default(),
+            halt: None,
         })
     }
 
     /// The folder the tree is written into.
     pub fn dest(&self) -> &Path {
         &self.dest
+    }
+
+    /// The token that ends a wait on the folder's storage.
+    pub(crate) fn set_halt(&mut self, halt: &Halt) {
+        self.halt = Some(halt.clone());
     }
 
     // Probe the target volume's case rule; called once the structure is about to be planned.
@@ -73,20 +81,16 @@ impl TreeSink {
         disc_path: &str,
         is_dir: bool,
     ) -> Result<PathBuf> {
-        let mut name = sanitize_component(name);
         // Ask the volume before cutting: some take more than 255 bytes. A file is probed
         // as its `.partial`, under `dest`, since the subfolders may not exist yet.
-        if name.len() > MAX_COMPONENT {
+        let name = fit_component(sanitize_component(name), host_len, |n| {
             let probe = match is_dir {
-                true => name.clone(),
-                false => format!("{name}.partial"),
+                true => n.to_string(),
+                false => format!("{n}.partial"),
             };
-            let refused = std::fs::symlink_metadata(self.dest.join(probe))
-                .is_err_and(|e| e.kind() == io::ErrorKind::InvalidFilename);
-            if refused {
-                name = bound_component(name);
-            }
-        }
+            std::fs::symlink_metadata(self.dest.join(probe))
+                .is_err_and(|e| e.kind() == io::ErrorKind::InvalidFilename)
+        });
         let rel = parent.join(name);
         self.register(&rel, disc_path)?;
         if !is_dir {
@@ -307,26 +311,36 @@ fn host_len(c: char) -> usize {
     }
 }
 
-// Cut a name the volume would refuse, keeping a short extension. Two names cut to one
-// spelling are caught by the collision check.
-fn bound_component(name: String) -> String {
-    let len = |s: &str| s.chars().map(host_len).sum::<usize>();
-    if len(&name) <= MAX_COMPONENT {
-        return name;
+// Cut `name` to the limit, counted in `unit`, keeping a short extension.
+fn bound_component(name: &str, unit: fn(char) -> usize) -> String {
+    let len = |s: &str| s.chars().map(unit).sum::<usize>();
+    if len(name) <= MAX_COMPONENT {
+        return name.to_string();
     }
     let ext = name.rfind('.').map_or("", |i| &name[i..]);
     let ext = if len(ext) <= 16 { ext } else { "" };
     let mut room = MAX_COMPONENT - len(ext);
     let mut stem = String::new();
     for c in name[..name.len() - ext.len()].chars() {
-        if host_len(c) > room {
+        if unit(c) > room {
             break;
         }
-        room -= host_len(c);
+        room -= unit(c);
         stem.push(c);
     }
-    let cut = format!("{}{ext}", stem.trim_end_matches([' ', '.']));
-    tracing::warn!(target: "freemkv::io", from = %name, to = %cut, "disc file name too long for the folder; shortened");
+    format!("{}{ext}", stem.trim_end_matches([' ', '.']))
+}
+
+// Cut `name` if the volume refuses it. Two names cut to one spelling are caught by the
+// collision check.
+fn fit_component(name: String, unit: fn(char) -> usize, refused: impl Fn(&str) -> bool) -> String {
+    if name.len() <= MAX_COMPONENT || !refused(&name) {
+        return name;
+    }
+    let cut = bound_component(&name, unit);
+    if cut != name {
+        tracing::warn!(target: "freemkv::io", from = %name, to = %cut, "disc file name too long for the folder; shortened");
+    }
     cut
 }
 

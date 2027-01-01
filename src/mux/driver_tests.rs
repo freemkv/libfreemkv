@@ -1847,6 +1847,7 @@ fn write_sink_carries_undelivered_streams_out_of_the_consumer_thread() {
         bytes: Arc::new(AtomicU64::new(0)),
         late_configs: LateConfigs::default(),
         read_failed: Arc::default(),
+        flush: FlushProgress::default(),
     };
     let SinkClose { bytes, undelivered } = sink.close().expect("close succeeds");
     assert_eq!(bytes, 0);
@@ -1855,6 +1856,25 @@ fn write_sink_carries_undelivered_streams_out_of_the_consumer_thread() {
         vec![1],
         "the sink's undelivered stream must reach the driver"
     );
+}
+
+// A committed close tells the output's writer; a stopped title's close does not.
+#[test]
+fn a_committed_close_is_announced_and_a_stopped_one_is_not() {
+    let sink = |flush: &FlushProgress| WriteSink {
+        output: CountingStream::new(Box::new(UndeliveringSink {
+            info: DiscTitle::empty(),
+        })),
+        bytes: Arc::new(AtomicU64::new(0)),
+        late_configs: LateConfigs::default(),
+        read_failed: Arc::default(),
+        flush: flush.clone(),
+    };
+    let (committed, stopped) = (FlushProgress::default(), FlushProgress::default());
+    sink(&committed).close().expect("close succeeds");
+    sink(&stopped).close_stopped().expect("close succeeds");
+    assert!(committed.is_closing(), "a committed close is announced");
+    assert!(!stopped.is_closing(), "a stopped close stays interruptible");
 }
 
 // ── Regression A: header-buffer cap fails fast instead of OOM ───────────

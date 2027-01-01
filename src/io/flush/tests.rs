@@ -60,6 +60,8 @@ struct FakeFlushOps {
     pieces: Option<PieceDelay>,
     // Each range call's (offset, length, entry instant).
     ranges: Mutex<Vec<(u64, u64, Instant)>>,
+    close_gate: Gate,
+    closes: AtomicUsize,
 }
 
 impl Default for FakeFlushOps {
@@ -80,6 +82,8 @@ impl Default for FakeFlushOps {
             samples: AtomicUsize::new(0),
             pieces: None,
             ranges: Mutex::new(Vec::new()),
+            close_gate: Gate::open(),
+            closes: AtomicUsize::new(0),
         }
     }
 }
@@ -119,6 +123,11 @@ impl FlushOps for FakeFlushOps {
         std::thread::sleep(self.finish_sleep);
         self.finishes.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+    fn close(&self, file: File) {
+        self.close_gate.pass();
+        drop(file);
+        self.closes.fetch_add(1, Ordering::SeqCst);
     }
     fn sample(&self) -> Option<u64> {
         self.samples.fetch_add(1, Ordering::SeqCst);
@@ -274,6 +283,89 @@ fn flush_stop_interrupts() {
     ops.chunk_gate.release();
     assert!(crate::error::is_halt(&e), "{e}");
     assert!(t.elapsed() < SLACK, "{:?}", t.elapsed());
+}
+
+// Drop `w` while its close is held for 10 s: the drop must not wait for it.
+fn assert_drop_does_not_wait(ops: &Arc<FakeFlushOps>, w: WritebackFile) {
+    let gate = ops.close_gate.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(W * 10);
+        gate.release();
+    });
+    let t = Instant::now();
+    drop(w);
+    assert!(t.elapsed() < W * 5, "{:?}", t.elapsed());
+}
+
+#[test]
+fn a_drop_after_a_stop_does_not_wait_for_a_stuck_close() {
+    let ops = Arc::new(FakeFlushOps {
+        close_gate: Gate::closed(),
+        ..FakeFlushOps::default()
+    });
+    let (_d, mut w, _) = fake_file(&ops, timing(W));
+    let halt = Halt::new();
+    halt.cancel();
+    w.set_halt(halt);
+    w.write_all(b"tail").unwrap();
+    assert_drop_does_not_wait(&ops, w);
+}
+
+#[test]
+fn a_drop_after_a_stalled_flush_does_not_wait_for_a_stuck_close() {
+    let ops = Arc::new(FakeFlushOps {
+        finish_gate: Gate::closed(),
+        close_gate: Gate::closed(),
+        ..FakeFlushOps::default()
+    });
+    let (_d, mut w, _) = fake_file(&ops, timing(W));
+    w.write_all(b"tail").unwrap();
+    let e = w.sync_all().expect_err("the final flush stalls");
+    assert!(is_sync_timeout(&e), "{e}");
+    assert_drop_does_not_wait(&ops, w);
+    ops.finish_gate.release();
+}
+
+// A container's committed close: its last writes are not ended by a Stop.
+#[test]
+fn a_committed_close_writes_on_after_a_stop() {
+    let ops = Arc::new(FakeFlushOps {
+        chunk_sleep: Duration::from_millis(300),
+        ..FakeFlushOps::default()
+    });
+    let (d, mut w, flush) = fake_file(&ops, timing(W * 30));
+    let halt = Halt::new();
+    halt.cancel();
+    w.set_halt(halt);
+    flush.begin_close();
+    for i in 0..6 {
+        w.write_all(&[4u8; K as usize])
+            .unwrap_or_else(|e| panic!("write {i}: {e}"));
+    }
+    w.flush().expect("a committed close completes");
+    let len = std::fs::metadata(d.path().join("out.bin")).unwrap().len();
+    assert_eq!(len, 6 * K);
+}
+
+#[test]
+fn a_committed_close_on_stalled_storage_still_fails() {
+    let ops = Arc::new(FakeFlushOps {
+        chunk_gate: Gate::closed(),
+        ..FakeFlushOps::default()
+    });
+    let (_d, mut w, flush) = fake_file(&ops, timing(W));
+    let halt = Halt::new();
+    halt.cancel();
+    w.set_halt(halt);
+    flush.begin_close();
+    let t = Instant::now();
+    let e = (0..8)
+        .find_map(|_| w.write_all(&[4u8; K as usize]).err())
+        .expect("stalled storage fails a write");
+    let took = t.elapsed();
+    ops.chunk_gate.release();
+    assert!(is_sync_timeout(&e), "{e}");
+    assert!(took < W + SLACK, "{took:?}");
 }
 
 /// LP13d (Linux NFS signal): one flush blocked for 3 × window while the sampled

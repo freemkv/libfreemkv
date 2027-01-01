@@ -673,3 +673,15 @@ fn an_unreadable_head_is_read_once_per_buffer() {
     });
     assert_eq!(calls, 1);
 }
+
+// Both lengths come from the disc: the gaps are found without pairing every range with
+// every span.
+#[test]
+fn many_unknown_ranges_over_many_files_build_quickly() {
+    let files: Vec<_> = (0..20_000u32).map(|i| vec![(Some(2 * i), 1)]).collect();
+    let unknown = vec![(39_998u32, 1u32); 100_000];
+    let t = std::time::Instant::now();
+    let map = BusMap::new(files, &unknown);
+    assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
+    assert_eq!(map.covered_ranges().len(), 20_000);
+}

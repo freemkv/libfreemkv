@@ -515,6 +515,47 @@ fn a_stopped_sync_does_not_wait_for_writeback() {
     assert!(took < std::time::Duration::from_secs(1), "{took:?}");
 }
 
+// A Stop ends a write's wait for writeback; the bytes were already accepted.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stopped_write_does_not_wait_for_writeback() {
+    fn stuck(_: std::os::unix::io::RawFd, _: u64, _: u64) -> i32 {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        0
+    }
+    const CHUNK: usize = 64 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = WritebackFile::create(&dir.path().join("stop.bin")).unwrap();
+    w.pipeline = WritebackPipeline::new(&w.file, 0, CHUNK as u64);
+    w.pipeline
+        .inject_wait(stuck, std::time::Duration::from_secs(30));
+    let halt = Halt::new();
+    w.set_halt(halt.clone());
+    w.write_all(&[1u8; CHUNK]).unwrap();
+    halt.cancel();
+    let t = std::time::Instant::now();
+    w.write_all(&[1u8; CHUNK]).expect("the bytes are accepted");
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(2),
+        "{:?}",
+        t.elapsed()
+    );
+}
+
+// A release that failed after changing the length left a wrong file: the sync fails.
+#[test]
+fn a_release_that_changed_the_length_fails_the_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = WritebackFile::create(&dir.path().join("len.bin")).unwrap();
+    w.hinted = true;
+    w.release = |f| {
+        f.set_len(f.metadata()?.len() + 1)?;
+        Err(io::Error::from_raw_os_error(5))
+    };
+    w.write_all(b"frames").unwrap();
+    assert!(w.sync_all().is_err(), "the file has a wrong length");
+}
+
 // The flush total of an opened file is its length, not the stream position.
 #[test]
 fn an_opened_file_counts_its_length() {

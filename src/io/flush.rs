@@ -9,7 +9,7 @@
 use std::fs::File;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::bounded::{BoundedError, bounded_syscall_stall};
@@ -37,6 +37,7 @@ pub struct FlushProgress {
     progress: Liveness,
     durable: Arc<AtomicU64>,
     total: Arc<AtomicU64>,
+    closing: Arc<AtomicBool>,
 }
 
 impl FlushProgress {
@@ -78,6 +79,15 @@ impl FlushProgress {
         }
     }
 
+    // A committed close began: a Stop no longer ends this file's write waits.
+    pub(crate) fn begin_close(&self) {
+        self.closing.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::Relaxed)
+    }
+
     // The file now reaches `len` bytes.
     pub(crate) fn note_total(&self, len: u64) {
         self.total.fetch_max(len, Ordering::Relaxed);
@@ -93,6 +103,10 @@ pub(crate) trait FlushOps: Send + Sync + 'static {
     fn range(&self, file: &File, off: u64, len: u64) -> Option<io::Result<()>>;
     /// The final flush.
     fn finish(&self, file: &File) -> io::Result<()>;
+    /// Close the file (a seam: a close can hang on a network folder).
+    fn close(&self, file: File) {
+        drop(file)
+    }
     /// A counter that moves while one flush is blocked (Linux NFS `mountstats`).
     fn sample(&self) -> Option<u64>;
     /// How long one flush may go without progress on this file's storage.
