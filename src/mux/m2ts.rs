@@ -70,7 +70,6 @@ fn stream_type(s: &DiscStream) -> u8 {
             C::Aac => STREAM_TYPE_AAC_ADTS,
             // As FFmpeg declares MPEG audio; its readers take 0x03 for either part.
             C::Mp2 | C::Mp3 => STREAM_TYPE_MPEG1_AUDIO,
-            C::Mp3 => 0x03,
             _ => 0x06,
         },
         DiscStream::Subtitle(t) => match t.codec {
