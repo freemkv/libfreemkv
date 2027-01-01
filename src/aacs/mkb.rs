@@ -248,7 +248,7 @@ pub(crate) fn find_record_slice(mkb: &[u8], rec_type_wanted: u8) -> Option<&[u8]
         .map(|(o, _, len)| &mkb[o + 4..o + len])
 }
 
-/// Whether the MKB's Host Revocation List (record 0x21) names `host_id`. `[C]` §3.2.5.1.3:
+/// Whether the MKB's Host Revocation List (record 0x21) names `host_id`. `[C]` §3.2.5.1.2:
 /// a total count, then signature blocks of a count, that many 8-byte entries (range, first
 /// id) and a 40-byte signature. No list, or one that does not hold what its counts claim,
 /// names nobody. The signature is not checked: the answer only orders certificates.
@@ -266,7 +266,7 @@ pub(crate) fn host_is_revoked(mkb: &[u8], host_id: &[u8; 6]) -> bool {
         let Some((entries, rest)) = len.and_then(|len| rest.split_at_checked(len)) else {
             return false;
         };
-        let listed = entries.chunks_exact(ENTRY).any(|entry| {
+        let listed = entries.as_chunks::<ENTRY>().0.iter().any(|entry| {
             let (range, first) = (number(&entry[..2]), number(&entry[2..]));
             (first..=first + range).contains(&host)
         });
