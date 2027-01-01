@@ -1464,3 +1464,25 @@ fn a_damaged_group_with_a_wrong_size_is_an_error() {
         Some(crate::error::E_MKV_SOURCE_INVALID)
     );
 }
+
+// A block that runs past its Cluster has a wrong size: its end is no place to go on from.
+#[test]
+fn a_bad_lace_past_its_cluster_is_an_error() {
+    let good = el(ebml::SIMPLE_BLOCK, &[0x81, 0, 0, 0x80, 0x22]);
+    let next = el(
+        ebml::CLUSTER,
+        &[uint(ebml::CLUSTER_TIMESTAMP, 1000), good.clone()].concat(),
+    );
+    let swallowed = &next[..next.len() - good.len()];
+    let lace = el(ebml::SIMPLE_BLOCK, &[&BAD_LACE[..], swallowed].concat());
+    let inside = lace[..lace.len() - swallowed.len()].to_vec();
+    let body = [uint(ebml::CLUSTER_TIMESTAMP, 0), good, inside].concat();
+    let cluster = [el(ebml::CLUSTER, &body), next].concat();
+    let mut s = open(mkv(&[entry(1, 2, ebml::CODEC_AC3, &[])], &cluster));
+    assert!(s.read().unwrap().is_some());
+    let e = s.read().unwrap_err();
+    assert_eq!(
+        crate::error::error_code(&e),
+        Some(crate::error::E_MKV_LACING_INVALID)
+    );
+}

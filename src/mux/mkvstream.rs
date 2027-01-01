@@ -1829,7 +1829,9 @@ impl MkvStream {
                         None,
                         &mut rs.refused_left,
                     );
-                    if parsed.as_ref().is_err_and(is_bad_lace) {
+                    if parsed.as_ref().is_err_and(is_bad_lace)
+                        && rs.element.is_none_or(|el| !rs.overruns_parent(&el))
+                    {
                         rs.count_unusable(size);
                         rs.damaged = true;
                         rs.recheck = true;
@@ -1915,7 +1917,9 @@ impl MkvStream {
                         dur_ns,
                         &mut rs.refused_left,
                     );
-                    if parsed.as_ref().is_err_and(is_bad_lace) {
+                    if parsed.as_ref().is_err_and(is_bad_lace)
+                        && rs.element.is_none_or(|el| !rs.overruns_parent(&el))
+                    {
                         rs.count_unusable(size);
                         rs.damaged = true;
                         rs.recheck = true;
