@@ -23,5 +23,5 @@ iso-mkv-selection out o.mkv = 21584 bytes sha256:49b2549ba06b4705dcb8b0e4ae6a8e6
 live-mkv refused = E6000
 live-mkv out o.mkv = 514 bytes sha256:ece410917d4286207fd5fb24ce996c74
 live-mkv-raw refused = E6000
-live-mkv-skip outcome = completed=true opened=true bytes=17910 errors=7 lost=6144 streams=3 undelivered=[]
-live-mkv-skip out o.mkv = 19736 bytes sha256:5b85565a05487438e64ffabf52926408
+live-mkv-skip outcome = completed=true opened=true bytes=18234 errors=7 lost=6144 streams=3 undelivered=[]
+live-mkv-skip out o.mkv = 20084 bytes sha256:6ea3b2186f92a8e89a62a74e23e0447d

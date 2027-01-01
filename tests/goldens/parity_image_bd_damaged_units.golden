@@ -15,14 +15,14 @@ extract-raw out BDMV/STREAM/00002.m2ts = 36864 bytes sha256:13f1bdfc43aac09ff1c4
 resolve-title status = KeySetStatus { proven: 2, declared: Some(2), keyed: 2, clear: 0, lazy: 0, forensic: None, origin: Some("keydb"), best_effort: false, requests: 1 }
 title-read = 73728 bytes sha256:5097bdccd3a8ecd9c3cda375a2153ba6
 title-read blanked = 3
-iso-mkv outcome = completed=true opened=true bytes=34310 errors=8 lost=18432 streams=3 undelivered=[]
-iso-mkv out o.mkv = 36813 bytes sha256:a2145d502b10105c5d19229216c5dbae
-iso-m2ts outcome = completed=true opened=true bytes=34310 errors=8 lost=18432 streams=3 undelivered=[]
-iso-m2ts out o.m2ts = 49536 bytes sha256:1f0b70f0c357eb31cdba9b7c511cf955
-iso-null outcome = completed=true opened=true bytes=34310 errors=8 lost=18432 streams=3 undelivered=[]
+iso-mkv outcome = completed=true opened=true bytes=34566 errors=8 lost=18432 streams=3 undelivered=[]
+iso-mkv out o.mkv = 37089 bytes sha256:d845a3f627c0f378a1d71eb638c0f96d
+iso-m2ts outcome = completed=true opened=true bytes=34566 errors=8 lost=18432 streams=3 undelivered=[]
+iso-m2ts out o.m2ts = 49920 bytes sha256:000808401b7cbbefe33bca1d8b6a8373
+iso-null outcome = completed=true opened=true bytes=34566 errors=8 lost=18432 streams=3 undelivered=[]
 iso-mkv-raw refused = E6008
 iso-mkv-selection outcome = completed=true opened=true bytes=26118 errors=8 lost=18432 streams=2 undelivered=[]
 iso-mkv-selection out o.mkv = 27866 bytes sha256:1fbd478a2113ba2f62b831c1b93d452d
-live-mkv outcome = completed=true opened=true bytes=34310 errors=8 lost=18432 streams=3 undelivered=[]
-live-mkv out o.mkv = 36813 bytes sha256:a2145d502b10105c5d19229216c5dbae
+live-mkv outcome = completed=true opened=true bytes=34566 errors=8 lost=18432 streams=3 undelivered=[]
+live-mkv out o.mkv = 37089 bytes sha256:d845a3f627c0f378a1d71eb638c0f96d
 live-mkv-raw refused = E6008
