@@ -421,12 +421,12 @@ impl Disc {
 
                 // The dropped head is angle pieces, which chapter times already leave out (an
                 // angle block plays one angle); marks inside it collapse to one at 0.0.
-                let shifted: Vec<f64> = dvd_title
+                let times: Vec<f64> = dvd_title
                     .chapter_times
                     .iter()
                     .map(|&t| t.max(0.0))
                     .collect();
-                let in_head = shifted.iter().filter(|&&t| t <= 0.0).count();
+                let in_head = times.iter().filter(|&&t| t <= 0.0).count();
                 let skipped = in_head.saturating_sub(1);
                 // Disc text names each chapter; names are indexed from before the head was
                 // dropped.
@@ -434,7 +434,7 @@ impl Disc {
                     .chapter_names
                     .get(&(ts.vts_number, dvd_title.vts_title_num))
                     .and_then(|n| program_names(n, dvd_title));
-                let chapters: Vec<Chapter> = shifted
+                let chapters: Vec<Chapter> = times
                     .into_iter()
                     .skip(skipped)
                     .enumerate()

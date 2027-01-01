@@ -114,9 +114,9 @@ pub(super) struct Layout {
     pub(super) root: DirNode,
 }
 
-/// Serialized length of one File Identifier Descriptor, before its 4-byte
-/// alignment padding. Shared with the encoder so the planner's directory size
-/// and the encoder's output cannot drift apart.
+/// Serialized length of one File Identifier Descriptor, its 4-byte alignment padding included.
+/// Shared with the encoder so the planner's directory size and the encoder's output cannot
+/// drift apart.
 pub(super) fn fid_len(name: &str, is_parent: bool) -> usize {
     let l_fi = if is_parent {
         0
@@ -381,7 +381,8 @@ fn read_head(path: &Path, disc_path: &str, n: usize) -> Result<Vec<u8>> {
 const MAX_VOB_SECTORS: u64 = 524_288;
 
 // The head of the file the scanner will take a set's VOB offsets from: the IFO, or its BUP when
-// the IFO is not one. `None` when neither is: the scanner rejects the set too.
+// the IFO is not one. `None` when neither is, as the scanner rejects the set too; a short IFO with
+// no usable BUP is an error.
 fn placement_head(ifo: &FileNode, bup: Option<&FileNode>, group: u32) -> Result<Option<Vec<u8>>> {
     use std::io::ErrorKind::{NotFound, PermissionDenied};
     let magic = if group == 0 {

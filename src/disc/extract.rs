@@ -1,8 +1,7 @@
 //! `Disc::extract_tree` — decrypted file-tree extraction (`dir://`).
 //!
-//! The filesystem enumeration and decryption are entirely reused:
-//! [`udf::read_filesystem`] yields the recursive [`UdfFs`] tree (BD and DVD
-//! alike), and [`DecryptingSectorSource`](crate::sector::DecryptingSectorSource)
+//! The filesystem enumeration and decryption are entirely reused: `udf::read_filesystem_sized`
+//! yields the recursive [`UdfFs`] tree (BD and DVD alike), and `whole_disc::PreparedReader`
 //! applies AACS / CSS in-place. This module is the focused per-file producer:
 //! tree walk, host-path mapping, sparse-gap handling and file publication.
 //! Decryption, alignment and read recovery belong to the prepared reader and Read stage.
@@ -85,8 +84,9 @@ struct PlannedFile {
     /// ECMA-167 4/14.14.1.1 type-1 extent is allocated but not recorded: it
     /// occupies the file's byte space and its contents are zeros).
     extents: Vec<crate::udf::AbsExtent>,
-    /// A file whose data cannot be located (an unreadable File Entry, or a bus-encrypted
-    /// stream file the reader's bus map could not map): never read or written, only counted lost.
+    /// Lost whole: its data cannot be located (an unreadable File Entry, or a bus-encrypted
+    /// stream file the reader's bus map could not map), or it has more extents than the plan
+    /// may hold. Never read or written, only counted lost.
     unmapped: bool,
 }
 
@@ -315,7 +315,6 @@ fn plan_tree(
         } else if unmapped.contains(&entry.meta_lba) {
             files.push(PlannedFile {
                 host_rel: child_rel,
-
                 size: entry.size,
                 inline: None,
                 extents: Vec::new(),
@@ -349,7 +348,6 @@ fn plan_tree(
             match located {
                 Ok((inline, extents)) => files.push(PlannedFile {
                     host_rel: child_rel,
-
                     size: entry.size,
                     inline,
                     extents,
@@ -367,7 +365,6 @@ fn plan_tree(
                     );
                     files.push(PlannedFile {
                         host_rel: child_rel,
-
                         size: entry.size,
                         inline: None,
                         extents: Vec::new(),
@@ -591,8 +588,7 @@ fn rehome(files: &mut [FileResult], from: &OsString, to: &str) {
     }
 }
 
-// Accounts a file with no locatable data (an unreadable File Entry, or a bus-encrypted stream
-// file that cannot be mapped to de-bus) as lost whole: nothing is written for it on the host.
+// Accounts a file planned as lost whole (`PlannedFile::unmapped`): nothing is written for it.
 fn unmapped_file(
     pf: &PlannedFile,
     total_bytes: u64,
@@ -603,7 +599,7 @@ fn unmapped_file(
     tracing::warn!(
         target: "freemkv::extract",
         file = %pf.host_rel.display(),
-        "file cannot be located on the disc; not extracted"
+        "file lost whole; not extracted"
     );
     *done_bytes = done_bytes.saturating_add(pf.size);
     *done_unreadable = done_unreadable.saturating_add(pf.size);
