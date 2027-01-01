@@ -917,10 +917,8 @@ pub fn truehd_sync_info_from_stream(data: &[u8]) -> Option<TrueHdSyncInfo> {
         if is_truehd_major_sync(w) {
             let format_info =
                 u32::from_be_bytes([data[p + 4], data[p + 5], data[p + 6], data[p + 7]]);
-            // num_substreams is the top nibble of the 17th sync byte (p + 16).
-            // .get() yields None — not a panic and not a false Atmos — when the
-            // AU is truncated before that byte.
-            let is_atmos = data.get(p + 16).map(|&b| (b >> 4) >= 4);
+            // None, not a false Atmos, when the AU is cut before num_substreams.
+            let is_atmos = mlp_num_substreams(&data[p..]).map(|n| n >= 4);
             return Some(TrueHdSyncInfo {
                 format_info,
                 is_atmos,
