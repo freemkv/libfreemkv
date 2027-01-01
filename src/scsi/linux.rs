@@ -24,7 +24,7 @@ const SG_IO: u32 = 0x2285;
 const SG_DXFER_NONE: i32 = -1;
 const SG_DXFER_TO_DEV: i32 = -2;
 const SG_DXFER_FROM_DEV: i32 = -3;
-const SG_FLAG_Q_AT_HEAD: u32 = 0x10;
+const SG_FLAG_Q_AT_HEAD: u32 = 0x20;
 // sg(4): size this fd's reserved buffer, which a command no larger than it reuses.
 const SG_SET_RESERVED_SIZE: u32 = 0x2275;
 /// Upper bound for the reserved buffer and detected read transfer limit.
