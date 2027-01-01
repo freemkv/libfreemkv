@@ -67,7 +67,7 @@ fn resolve_with_budget(
             return Some(Stop::Tier1(hint));
         }
         if is_target && candidates.len() < MAX_CANDIDATES {
-            harvest_candidates(archive, &mut candidates, &mut budget);
+            complete &= harvest_candidates(archive, &mut candidates, &mut budget);
         }
         (budget == 0).then_some(Stop::BudgetSpent)
     });
@@ -306,10 +306,19 @@ fn autostart_jar_ids(reader: &mut dyn SectorSource, udf: &UdfFs) -> HashSet<Stri
     out
 }
 
-// Harvest playlist-id candidates from one jar's `.class` constant pools, stopping
-// at MAX_CANDIDATES or when the inflation budget is spent.
-fn harvest_candidates(archive: &mut jar::DiscJar<'_>, ids: &mut HashSet<u16>, budget: &mut u64) {
-    let _: Option<()> = jar::try_each_class_budgeted(archive, budget, |_class_name, class| {
+// Harvest playlist-id candidates from one jar's `.class` constant pools, stopping at
+// MAX_CANDIDATES or when the inflation budget is spent. False when a class could not be read.
+fn harvest_candidates(
+    archive: &mut jar::DiscJar<'_>,
+    ids: &mut HashSet<u16>,
+    budget: &mut u64,
+) -> bool {
+    let mut complete = true;
+    let _: Option<()> = jar::try_each_class_checked(archive, budget, |_class_name, class| {
+        let Some(class) = class else {
+            complete = false;
+            return None;
+        };
         for (_, cp) in class.constant_pool.iter() {
             if let CpInfo::Utf8(s) = cp {
                 scan_locator_ids(s, ids);
@@ -317,6 +326,7 @@ fn harvest_candidates(archive: &mut jar::DiscJar<'_>, ids: &mut HashSet<u16>, bu
         }
         (ids.len() >= MAX_CANDIDATES).then_some(())
     });
+    complete
 }
 
 // The jar id of a `/BDMV/JAR/*.jar` entry name ("00000.jar" -> "00000").

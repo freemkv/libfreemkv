@@ -524,10 +524,28 @@ pub fn try_each_class_budgeted<Z: Read + Seek, R, F>(
 where
     F: FnMut(&str, &ClassFile) -> Option<R>,
 {
+    try_each_class_checked(archive, budget, |name, class| f(name, class?))
+}
+
+/// [`try_each_class_budgeted`] also offering, as `None`, each class that could not be read,
+/// so a caller can tell a complete sweep from a partial one.
+pub(crate) fn try_each_class_checked<Z: Read + Seek, R>(
+    archive: &mut ZipArchive<Z>,
+    budget: &mut u64,
+    mut f: impl FnMut(&str, Option<&ClassFile>) -> Option<R>,
+) -> Option<R> {
     let is_class = |n: &str| n.ends_with(".class");
-    try_each_entry(archive, is_class, MAX_CLASS_BYTES, budget, |name, bytes| {
-        f(name, &ClassFile::parse(bytes).ok()?)
-    })
+    walk_entries(
+        archive,
+        is_class,
+        MAX_CLASS_BYTES,
+        budget,
+        |_, name, bytes, _| match bytes {
+            None => f(name, None),
+            // Read whole but not a class we parse: skipped, and the sweep is still complete.
+            Some(b) => f(name, Some(&ClassFile::parse(b).ok()?)),
+        },
+    )
 }
 
 /// Parse the one `.class` entry named `entry_name` (its full jar path) and call `f` on it.
@@ -593,8 +611,8 @@ fn try_each_entry<Z: Read + Seek, R>(
     budget: &mut u64,
     mut f: impl FnMut(&str, &[u8]) -> Option<R>,
 ) -> Option<R> {
-    walk_entries(archive, want, cap, budget, |_, name, bytes, read_ok| {
-        if read_ok { f(name, bytes) } else { None }
+    walk_entries(archive, want, cap, budget, |_, name, bytes, _| {
+        f(name, bytes?)
     })
 }
 
@@ -604,48 +622,47 @@ fn budget_spent(had_budget: bool, entry: usize) {
     }
 }
 
-// `try_each_entry`, also offering each charged entry whose read failed (`read_ok` false),
-// with its zip index. One name and one byte buffer are reused across entries.
+// `try_each_entry`, also offering (as `None`) each entry that cannot be opened or read, with its
+// zip index and what it cost. One name and one byte buffer are reused across entries.
 fn walk_entries<Z: Read + Seek, R>(
     archive: &mut ZipArchive<Z>,
     want: impl Fn(&str) -> bool,
     cap: u64,
     budget: &mut u64,
-    mut f: impl FnMut(usize, &str, &[u8], bool) -> Option<R>,
+    mut f: impl FnMut(usize, &str, Option<&[u8]>, u64) -> Option<R>,
 ) -> Option<R> {
     let had_budget = *budget > 0;
     let mut name = String::new();
     let mut bytes = Vec::new();
     for i in 0..archive.len() {
+        name.clear();
+        // A name that is not valid text names no entry a parser looks for.
         match archive.name_for_index(i) {
-            Some(Ok(n)) if want(&n) => {}
+            Some(Ok(n)) if want(&n) => name.push_str(&n),
             _ => continue,
         }
         if *budget == 0 {
             budget_spent(had_budget, i);
             return None;
         }
-        let Ok(entry) = archive.by_index(i) else {
-            continue;
-        };
-        // A name that is not valid text names no entry a parser looks for.
-        let Ok(n) = entry.name() else {
-            continue;
-        };
-        name.clear();
-        name.push_str(&n);
-        drop(n);
         bytes.clear();
-        let read = entry
-            .take(cap.min(budget.saturating_add(1)))
-            .read_to_end(&mut bytes);
-        if bytes.len() as u64 > *budget {
+        let (mut read_ok, mut charge) = (false, 0u64);
+        if let Ok(entry) = archive.by_index(i) {
+            let compressed = entry.compressed_size();
+            read_ok = entry
+                .take(cap.min(budget.saturating_add(1)))
+                .read_to_end(&mut bytes)
+                .is_ok();
+            // Whichever is larger, read or inflated: empty deflate blocks inflate to nothing.
+            charge = compressed.max(bytes.len() as u64);
+        }
+        if charge > *budget {
             *budget = 0;
             budget_spent(had_budget, i);
             return None;
         }
-        *budget -= bytes.len() as u64;
-        if let Some(r) = f(i, &name, &bytes, read.is_ok()) {
+        *budget -= charge;
+        if let Some(r) = f(i, &name, read_ok.then_some(&bytes[..]), charge) {
             return Some(r);
         }
     }
@@ -668,7 +685,8 @@ pub(crate) struct ClassSweep {
 struct SweptClass {
     index: usize,
     name: String,
-    len: u64,
+    // What reading it cost the budget.
+    charge: u64,
     class: KeptClass,
 }
 
@@ -704,12 +722,8 @@ impl ClassSweep {
             is_class,
             MAX_CLASS_BYTES,
             budget,
-            |i, name, bytes, ok| {
-                let class = if ok {
-                    ClassFile::parse(bytes).ok()
-                } else {
-                    None
-                };
+            |i, name, bytes, charge| {
+                let class = bytes.and_then(|b| ClassFile::parse(b).ok());
                 if let Some(c) = &class {
                     f(name, c);
                 }
@@ -719,20 +733,28 @@ impl ClassSweep {
                             room = left;
                             KeptClass::Parsed(c)
                         }
-                        None => KeptClass::Bytes(bytes.into()),
+                        None => KeptClass::Bytes(bytes.unwrap_or_default().into()),
                     },
                     None => KeptClass::Unusable,
                 };
                 entries.push(SweptClass {
                     index: i,
                     name: name.to_string(),
-                    len: bytes.len() as u64,
+                    charge,
                     class,
                 });
                 None
             },
         );
         ClassSweep { entries }
+    }
+
+    /// Classes whose read or parse failed: what they hold is unknown.
+    pub(crate) fn unusable(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| matches!(e.class, KeptClass::Unusable))
+            .count()
     }
 
     /// [`for_each_class_budgeted`] over the kept sweep.
@@ -757,8 +779,8 @@ impl ClassSweep {
         self.replay(budget, |n| n == entry_name, |_, class| f(class))
     }
 
-    // The budget is only ever lower than when the sweep was kept, so a kept size (cut at
-    // that budget + 1) still exceeds this budget exactly when the real entry would.
+    // The budget is only ever lower than when the sweep was kept, so a kept charge (its read cut
+    // at that budget + 1) still exceeds this budget exactly when the real entry would.
     fn replay<R>(
         &self,
         budget: &mut u64,
@@ -767,12 +789,12 @@ impl ClassSweep {
     ) -> Option<R> {
         let had_budget = *budget > 0;
         for e in self.entries.iter().filter(|e| want(&e.name)) {
-            if e.len > *budget || *budget == 0 {
+            if e.charge > *budget || *budget == 0 {
                 *budget = 0;
                 budget_spent(had_budget, e.index);
                 return None;
             }
-            *budget -= e.len;
+            *budget -= e.charge;
             let r = match &e.class {
                 KeptClass::Parsed(c) => f(&e.name, c),
                 KeptClass::Bytes(b) => ClassFile::parse(b).ok().and_then(|c| f(&e.name, &c)),

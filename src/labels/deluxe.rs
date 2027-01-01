@@ -143,6 +143,15 @@ fn parse_with_budget(
             );
             return Some(ParseResult::low(labels));
         }
+        let lost = sweep.unusable();
+        if lost > 0 {
+            tracing::warn!(
+                jar = ?entry_name,
+                lost,
+                "deluxe: unreadable classes, labels may be incomplete"
+            );
+            return Some(ParseResult::medium(labels));
+        }
         Some(ParseResult::high(labels))
     })
 }

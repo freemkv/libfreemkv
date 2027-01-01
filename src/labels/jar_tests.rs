@@ -198,7 +198,7 @@ fn deflated_entry_is_inflated_only_up_to_the_cap() {
         |_, bytes| Some(bytes.len()),
     );
     assert_eq!(got, Some(1000));
-    assert_eq!(budget, u64::MAX - 1000);
+    assert!((1000..8192).contains(&(u64::MAX - budget)));
 }
 
 #[test]
