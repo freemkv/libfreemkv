@@ -260,11 +260,12 @@ impl MacScsiTransport {
 
         let rc = unsafe { shim_open_exclusive(bsd_c.as_ptr(), cancel_byte(halt)) };
         if rc != 0 {
+            // Before the flag: the next open overwrites it.
+            let kr = unsafe { shim_last_open_kr() } as u32;
             *hold() = before;
             // Release the single-instance lock taken by the OPEN.swap above;
             // a failed open must not leave it held or every later open wedges.
             OPEN.store(false, Ordering::Release);
-            let kr = unsafe { shim_last_open_kr() } as u32;
             return Err(map_shim_open_error(rc, bsd_name.to_string(), kr));
         }
 
