@@ -106,7 +106,7 @@ pub fn probe_and_remap<S: SectorSource + ?Sized>(
     if count == 0 {
         return;
     }
-    let mut buf = vec![0u8; count as usize * 2048];
+    let mut buf = vec![0u8; count as usize * crate::consts::SECTOR_BYTES];
     // `recovery=false`: a single best-effort attempt — the probe must never
     // stall the mux or hammer a marginal drive. On any error, log nothing.
     reader.set_unit_base(ext.start_lba);

@@ -28,12 +28,16 @@ const NO_NEXT_ILVU: u32 = 0x7FFF_FFFF;
 
 // Most interleaved units one scan reads, and again adds to its titles.
 const MAX_SCAN_UNITS: usize = 1 << 22;
-// A cell's walked units, shared by the titles that name it; `None` for a chain that did not read.
-type UnitChain = Option<std::rc::Rc<[Extent]>>;
+// A cell's walked units, shared by the titles that name it, or why there are none.
+type UnitChain = std::result::Result<std::rc::Rc<[Extent]>, &'static str>;
+const CHAIN_UNREADABLE: &str = "unit chain unreadable";
+const UNITS_SPENT: &str = "scan's unit budget spent";
 
-// Bytes in `extents`.
+// Bytes in `extents`, saturating: the lengths are the disc's own claims.
 fn extents_bytes(extents: &[Extent]) -> u64 {
-    extents.iter().map(|e| e.sector_count as u64 * 2048).sum()
+    extents.iter().fold(0, |sum: u64, e| {
+        sum.saturating_add(u64::from(e.sector_count) * crate::consts::SECTOR_BYTES_U64)
+    })
 }
 
 // An interleaved cell's own units, each unit's nav pack naming the next, clipped to the cell.
@@ -207,6 +211,7 @@ impl Disc {
                 pid: 0xE0, // DVD video PID (standard MPEG PS video stream)
                 codec: ts.video.codec,
                 resolution: ts.video.resolution,
+                // The frame rate is the standard's; an MKV corrects it from the measured cadence.
                 frame_rate: match ts.video.standard {
                     crate::ifo::TvSystem::Pal => FrameRate::F25,
                     crate::ifo::TvSystem::Ntsc => FrameRate::F29_97,
@@ -230,7 +235,6 @@ impl Disc {
                 // TODO(spec): measured colour/TFF await a CodecParser->title channel.
                 measured_cicp: None,
             });
-            // The frame rate is the standard's; an MKV corrects it from the measured cadence.
 
             for (vts_title_idx, dvd_title) in ts.titles.iter().enumerate() {
                 title_number += 1;
@@ -307,24 +311,34 @@ impl Disc {
                         Some(known) => known.clone(),
                         None => {
                             let units: UnitChain =
-                                walk_units(reader, key.0, cell, halt, &mut room)?
-                                    .map(std::rc::Rc::from);
+                                match walk_units(reader, key.0, cell, halt, &mut room)? {
+                                    Some(units) => Ok(units.into()),
+                                    None if room == 0 => Err(UNITS_SPENT),
+                                    None => Err(CHAIN_UNREADABLE),
+                                };
                             chains.insert(key, units.clone());
                             units
                         }
                     };
-                    match chain.filter(|u| u.len() <= held) {
-                        Some(units) => {
+                    match chain.and_then(|u| {
+                        if u.len() <= held {
+                            Ok(u)
+                        } else {
+                            Err(UNITS_SPENT)
+                        }
+                    }) {
+                        Ok(units) => {
                             held -= units.len();
                             extents.extend_from_slice(&units);
                         }
-                        None => {
+                        Err(cause) => {
                             tracing::warn!(
                                 target: "freemkv::scan",
                                 vts = ts.vts_number,
                                 title = title_number,
                                 first = cell.first_sector,
-                                "dvd: interleaved cell's unit chain unreadable; reading its whole range"
+                                cause,
+                                "dvd: interleaved cell's units not followed; reading its whole range"
                             );
                             extents.push(whole);
                             exact = false;

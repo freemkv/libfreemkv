@@ -1270,9 +1270,11 @@ fn byte_offset_in_title(lba: u32, title: &DiscTitle) -> Option<u64> {
         // debug or wrap to a tiny end LBA in release, hiding the true offset.
         let ext_end = ext.start_lba.saturating_add(ext.sector_count);
         if lba >= ext.start_lba && lba < ext_end {
-            return Some(cumulative + (lba - ext.start_lba) as u64 * SECTOR_BYTES_U64);
+            return Some(
+                cumulative.saturating_add((lba - ext.start_lba) as u64 * SECTOR_BYTES_U64),
+            );
         }
-        cumulative += ext.sector_count as u64 * SECTOR_BYTES_U64;
+        cumulative = cumulative.saturating_add(ext.sector_count as u64 * SECTOR_BYTES_U64);
     }
     None
 }
