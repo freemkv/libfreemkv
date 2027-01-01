@@ -3188,7 +3188,9 @@ impl Disc {
     // does not tell is mounted without.
     fn anchor_capacity(drive: &mut Drive) -> Result<u32> {
         let mut sector = [0u8; SECTOR_BYTES];
-        match drive.read_sectors(crate::udf::ANCHOR_LBA, 1, &mut sector, true) {
+        let mut reads = ScanReads::new(drive);
+        let got = reads.read_sectors(crate::udf::ANCHOR_LBA, 1, &mut sector, true);
+        match reads.verdict(got) {
             Err(Error::Halted) => return Err(Error::Halted),
             Err(e) if crate::whole_disc::fatal(&e) => return Ok(0),
             Ok(n) if n >= sector.len() && crate::udf::has_anchor_tag(&sector) => return Ok(0),

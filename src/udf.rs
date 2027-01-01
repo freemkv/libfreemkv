@@ -1190,9 +1190,14 @@ pub(crate) fn read_filesystem_buffered<S: SectorSource + ?Sized>(
         0 => capacity,
         stated => stated,
     };
-    let mut fs = open_volume(reader, true, capacity)?;
+    // A sector that hangs the drive is damage here as in the rest of a scan.
+    let mut reads = crate::disc::ScanReads::buffered(reader);
+    let fs = open_volume(&mut reads, true, capacity);
+    let mut fs = reads.verdict(fs)?;
     reader.prefetch(fs.metadata_start(), fs.metadata_sectors())?;
-    fs.read_tree(reader, true)?;
+    let mut reads = crate::disc::ScanReads::buffered(reader);
+    let tree = fs.read_tree(&mut reads, true);
+    reads.verdict(tree)?;
     Ok(fs)
 }
 
