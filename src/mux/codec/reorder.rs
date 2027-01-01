@@ -329,7 +329,7 @@ fn order_indices(pend: &[Pending]) -> Option<Vec<i64>> {
 }
 
 // Display index (decode order in and out) via the classic single-anchor-delay reorder: exact
-// for MPEG-2 and VC-1, whose Bs are never references. HEVC program streams use it too.
+// where no B is a reference (VC-1). HEVC always uses it, H.264 when `order_indices` gives none.
 fn display_indices(types: impl Iterator<Item = CodingType>) -> Vec<i64> {
     let types: Vec<CodingType> = types.collect();
     let mut disp = vec![0i64; types.len()];

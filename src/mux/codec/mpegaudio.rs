@@ -9,6 +9,9 @@ use super::audio_frames::{AudioFrames, Header, SyncSpec};
 use super::pts_to_ns;
 use super::{CodecParser, Frame, PesPacket};
 
+// Length of an MPEG audio frame header.
+const MPA_HEADER_BYTES: usize = 4;
+
 /// Decoded validity of a candidate MPEG-audio header.
 enum MpaVerdict {
     /// No 11-bit sync at the packet head — not a frame we can validate.
@@ -243,20 +246,20 @@ impl CodecParser for MpegAudioParser {
             let free_size = &mut self.free_size;
             out = self
                 .frames
-                .drain_before_gap(4, |d| frame_header(d, free_size, true));
+                .drain_before_gap(MPA_HEADER_BYTES, |d| frame_header(d, free_size, true));
             self.free_size = None;
         }
         let free_size = &mut self.free_size;
         out.extend(
             self.frames
-                .parse(pes, 4, |d| frame_header(d, free_size, false)),
+                .parse(pes, MPA_HEADER_BYTES, |d| frame_header(d, free_size, false)),
         );
         out
     }
     fn flush(&mut self) -> Vec<Frame> {
         let free_size = &mut self.free_size;
         self.frames
-            .flush_with(4, |d| frame_header(d, free_size, true))
+            .flush_with(MPA_HEADER_BYTES, |d| frame_header(d, free_size, true))
     }
     fn codec_private(&self) -> Option<Vec<u8>> {
         None

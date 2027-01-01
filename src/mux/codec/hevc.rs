@@ -131,8 +131,8 @@ pub struct HevcParser {
     /// slice's coding type uses the PPS it REFERENCES, not the last-active one. Fixed size:
     /// ids are 0..=63 (H.265 §7.4.3.3); an out-of-range id is ignored.
     pps_num_extra: [Option<u32>; HEVC_MAX_PPS_COUNT],
-    // Splice-aware CRA→BLA rewrite for a non-seamless BD clip boundary (first
-    // CRA_NUT -> BLA_W_LP so NoRaslOutput discards dangling RASL). Armed by the public
+    // Splice-aware CRA→BLA rewrite for a non-seamless BD clip boundary (the next IRAP, if a
+    // CRA_NUT, -> BLA_W_LP so NoRaslOutput discards dangling RASL). Armed by the public
     // `mark_clip_boundary` hook (no in-tree caller); a CRA at a detected join is rewritten too.
     pending_clip_boundary: bool,
     /// An oversized parameter set was reported.
@@ -345,9 +345,9 @@ impl HevcParser {
     }
 
     /// Mark that the NEXT IRAP this parser sees begins a NON-SEAMLESS BD clip
-    /// join (MPLS `connection_condition` 0x01 on a PlayItem after the first). The first
-    /// CRA at/after this point is rewritten CRA_NUT (21) → BLA_W_LP (16) so a linear
-    /// decoder sets NoRaslOutput, and its RASL leading pictures are dropped.
+    /// join (MPLS `connection_condition` 0x01 on a PlayItem after the first). If that IRAP
+    /// is a CRA_NUT (21) it is rewritten to BLA_W_LP (16), so a linear decoder sets
+    /// NoRaslOutput and drops its RASL pictures. Any other IRAP only clears the mark.
     ///
     /// MUST NOT be called for connection_condition 0x05/0x06 (seamless), for the first
     /// PlayItem, or within a single-clip title.
