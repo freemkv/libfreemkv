@@ -64,9 +64,7 @@ fn run_bounded(
         let _ = done.send(());
         after();
     })?;
-    let _ = wait;
-    let _ended = ended;
-    Ok(true)
+    Ok(ended.recv_timeout(wait).is_ok())
 }
 
 #[repr(C)]
@@ -718,7 +716,12 @@ impl SgIoTransport {
             }
         };
         match drop_unlock_plan(unlock, slot) {
-            DropUnlock::Skip => close_all(&owned),
+            DropUnlock::Skip => {
+                if unlock.is_some() {
+                    tracing::warn!(target: "freemkv::scsi", phase = "drop_unlock", "too many commands are stuck to unlock the tray; it may stay locked until the drive is power-cycled");
+                }
+                close_all(&owned);
+            }
             DropUnlock::Detached(fd) => {
                 let fds = owned.clone();
                 let sent = run_bounded(
