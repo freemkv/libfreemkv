@@ -2740,7 +2740,7 @@ const MAX_TS_PID: u32 = 0x1FFF;
 // Most TrackEntry elements accepted from one (untrusted) file, all its Tracks elements together.
 const MAX_TRACK_ENTRIES: usize = 512;
 
-// TrackEntry LanguageBCP47 (RFC 9559 5.1.4.1.21); when present, Language is ignored.
+// TrackEntry LanguageBCP47 (RFC 9559 5.1.4.1.20); when present, Language is ignored.
 const LANGUAGE_BCP47: u32 = 0x22_B59D;
 
 // A stream whose TrackNumber has no PID of its own; `assign_free_pids` gives it one.
@@ -3362,7 +3362,7 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
     const MAX_DEFAULT_DURATION_NS: u64 = 60 * 1_000_000_000;
     let mut default_dur: Option<u64> = None;
     let mut timing = crate::pes::TrackTiming::default();
-    // RFC 9559 5.1.4.1.20: Language defaults to "eng".
+    // RFC 9559 5.1.4.1.19: Language defaults to "eng".
     let (mut codec_id, mut lang, mut name) = (String::new(), String::from("eng"), String::new());
     let mut bcp47: Option<Option<String>> = None;
     let mut stated = false;

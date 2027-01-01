@@ -149,7 +149,8 @@ struct Track {
     aspect: Option<(u32, u32)>,
     colr: Option<(u16, u16, u16, bool)>,
     language: [u8; 2],
-    /// Audio sample entry (`ac-3`/`ec-3` + config), built from the first frame.
+    /// Audio sample entry (`ac-3`, `ec-3`, `dtsc`/`dtsh` or `mp4a`, with its config), built
+    /// from the first frame that parses.
     audio_entry: Option<Vec<u8>>,
     /// Audio media timescale (Hz): the title's rate, or the sample entry's when that is
     /// unknown (0).

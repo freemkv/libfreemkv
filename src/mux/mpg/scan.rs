@@ -343,7 +343,7 @@ fn hierarchy(desc: &[u8]) -> Option<(u8, u8, u8)> {
 
 /// Streams of the program stream in `head`, in map order (else id order), with the
 /// `pid`s the DVD demux routes (`PsPacket::dvd_pid`), and the chosen video `stream_id`.
-/// `None` when `head` holds no pack.
+/// `None` when `head` holds no pack or no stream this crate carries.
 pub(crate) fn scan(head: &[u8]) -> Option<Scan> {
     if !head.windows(4).any(|w| w == [0, 0, 1, 0xBA]) {
         return None;

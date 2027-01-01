@@ -60,7 +60,8 @@ pub(super) struct DolbyConfig {
     pub lfeon: bool,
     /// AC-3 only: `bit_rate_code` (= `frmsizecod >> 1`). Unused for E-AC-3.
     pub bit_rate_code: u8,
-    /// E-AC-3 only: nominal data rate in kbps (for `dec3`). 0 for AC-3.
+    /// Nominal data rate in kbps for `dec3`: E-AC-3, or an AC-3 core with dependent substreams.
+    /// 0 for plain AC-3.
     pub data_rate_kbps: u16,
     pub sample_rate: u32,
     pub channels: u16,

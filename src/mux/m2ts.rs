@@ -148,8 +148,8 @@ impl M2tsStream {
     /// Create for writing PES frames → BD-TS output.
     /// Writes FMKV metadata header, then muxes PES frames into BD transport stream.
     /// Dropped from the output and listed by `undelivered_streams`: LPCM that BD LPCM can't carry
-    /// (e.g. 44.1 kHz DVD), AAC whose config ADTS can't express, MPEG-2 extension tracks, and
-    /// tracks with no free PID.
+    /// (e.g. 44.1 kHz DVD), AAC whose config ADTS can't express, MPEG-2 extension tracks,
+    /// VC-1 Simple/Main (WMV3) video, and tracks with no free PID.
     pub fn create(mut writer: impl Write + Send + 'static, title: &DiscTitle) -> io::Result<Self> {
         let mut out = title.clone();
         // The output is BD-TS (LPCM repacked) whatever the source; the header says so.
@@ -331,8 +331,8 @@ impl crate::pes::PesSink for M2tsStream {
     }
 
     fn undelivered_streams(&self) -> Vec<usize> {
-        // LPCM/AAC BD-TS can't carry (known from create), MPEG-2 extension tracks whose
-        // packets arrived, and video that never reached a keyframe.
+        // LPCM/AAC BD-TS can't carry and VC-1 Simple/Main (known from create), MPEG-2 extension
+        // tracks whose packets arrived, and video that never reached a keyframe.
         let mut out: Vec<usize> = (0..self.route.len())
             .filter(|&i| self.route[i].is_none() && !self.excluded.contains(i))
             .chain(self.excluded.seen())

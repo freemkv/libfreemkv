@@ -1,7 +1,7 @@
-//! `DemuxThread` — runs the read+decrypt+demux pipeline on a
-//! dedicated thread, feeding completed `PesPacket` batches to the
-//! caller via a bounded channel. Splits `ts_demuxer.feed` off the
-//! consumer thread so feed and codec parse pipeline instead of serialise.
+//! `DemuxThread` — runs the read+decrypt+demux pipeline on a dedicated thread: a TS or a PS
+//! demuxer, whose `PesPacket` or `PsPacket` batches go to the caller over a bounded channel.
+//! Keeps the demuxer off the consumer thread so feed and codec parse pipeline instead of
+//! serialise.
 //!
 //! [`DemuxThread::spawn_zero_copy`] returns a handle plus a
 //! `Receiver<DemuxBatch>`. `Drop::drop` joins the worker, which exits only once

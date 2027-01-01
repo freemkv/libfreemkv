@@ -570,7 +570,7 @@ pub const MAX_BLOCK_ADDITION_ID: u32 = 0x55EE;
 
 // Block additions inside a BlockGroup — per-frame side data. For Blu-ray 3D (MVC),
 // dependent (right-eye) NAL units ride as a BlockAdditional under `mvcC` (RFC 9559
-// §5.1.4.1.4; Matroska Codec Specifications §4.1.5).
+// §5.1.4.1.17; Matroska Codec Specifications §4.1.5).
 pub const BLOCK_ADDITIONS: u32 = 0x75A1;
 pub const BLOCK_MORE: u32 = 0xA6;
 pub const BLOCK_ADDITIONAL: u32 = 0xA5;
@@ -583,7 +583,7 @@ pub const BLOCK_ADD_ID: u32 = 0xEE;
 pub const REFERENCE_BLOCK: u32 = 0xFB;
 /// DiscardPadding (RFC 9559 §5.1.3.5.7): signed ns of decoded audio to drop.
 pub const DISCARD_PADDING: u32 = 0x75A2;
-/// CodecDelay / SeekPreRoll (RFC 9559 §5.1.4.1.18/19), TrackEntry children, ns.
+/// CodecDelay / SeekPreRoll (RFC 9559 §5.1.4.1.25/26), TrackEntry children, ns.
 pub const CODEC_DELAY: u32 = 0x56AA;
 pub const SEEK_PRE_ROLL: u32 = 0x56BB;
 
