@@ -257,3 +257,10 @@ fn a_volume_that_counts_bytes_gets_a_name_cut_by_bytes() {
     assert!(got.len() <= 247, "{} bytes", got.len());
     assert!(got.ends_with(".m2ts"), "{got}");
 }
+
+#[test]
+fn a_name_the_volume_takes_is_left_alone() {
+    let name = format!("{}.m2ts", "\u{4E2D}".repeat(100));
+    let got = fit_component(name.clone(), char::len_utf16, |_| false);
+    assert_eq!(got, name);
+}

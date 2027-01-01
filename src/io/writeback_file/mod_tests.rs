@@ -556,6 +556,17 @@ fn a_release_that_changed_the_length_fails_the_sync() {
     assert!(w.sync_all().is_err(), "the file has a wrong length");
 }
 
+// A release that failed and left the length as it was costs only the reservation.
+#[test]
+fn a_release_that_only_failed_is_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = WritebackFile::create(&dir.path().join("kept.bin")).unwrap();
+    w.hinted = true;
+    w.release = |_| Err(io::Error::from_raw_os_error(5));
+    w.write_all(b"frames").unwrap();
+    w.sync_all().expect("the file is whole");
+}
+
 // The flush total of an opened file is its length, not the stream position.
 #[test]
 fn an_opened_file_counts_its_length() {

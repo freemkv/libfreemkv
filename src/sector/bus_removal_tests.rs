@@ -685,3 +685,13 @@ fn many_unknown_ranges_over_many_files_build_quickly() {
     assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
     assert_eq!(map.covered_ranges().len(), 20_000);
 }
+
+// Unknown ranges cover only what no file does, whatever their order or overlap.
+#[test]
+fn unknown_ranges_fill_only_the_gaps() {
+    let files = vec![vec![(Some(100u32), 6u32), (Some(110), 2)]];
+    let map = BusMap::new(files, &[(108, 6), (98, 10), (98, 4), (900, 3)]);
+    assert_eq!(map.covered_ranges(), vec![(98, 16), (900, 3)]);
+    assert!(matches!(map.locate(103), Some(Some(_))));
+    assert!(matches!(map.locate(107), Some(None)));
+}

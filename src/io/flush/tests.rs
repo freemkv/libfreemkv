@@ -368,6 +368,20 @@ fn a_committed_close_on_stalled_storage_still_fails() {
     assert!(took < W + SLACK, "{took:?}");
 }
 
+// A close that answers is finished when the drop returns, Stop or not.
+#[test]
+fn a_healthy_close_is_done_when_the_drop_returns() {
+    let ops = Arc::new(FakeFlushOps::default());
+    let (_d, mut w, _) = fake_file(&ops, timing(W));
+    let halt = Halt::new();
+    halt.cancel();
+    w.set_halt(halt);
+    w.write_all(b"tail").unwrap();
+    drop(w);
+    let closes = ops.closes.load(Ordering::SeqCst);
+    assert!((1..=2).contains(&closes), "{closes}");
+}
+
 /// LP13d (Linux NFS signal): one flush blocked for 3 × window while the sampled
 /// `mountstats` counter rises is progress, not a stall; the flush then succeeds.
 #[test]
