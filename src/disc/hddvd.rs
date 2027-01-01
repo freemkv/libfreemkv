@@ -635,7 +635,7 @@ fn parse_xpl_titles(xpl: &[u8]) -> Vec<XplTitle> {
         tracing::warn!(target: "freemkv::disc", "playlist is an encrypted AACS ARF: not parsed");
         return Vec::new();
     };
-    let text = String::from_utf8_lossy(xpl);
+    let text = xml_text(xpl);
     if !xpl_depth_within_limit(&text) {
         tracing::warn!(target: "freemkv::disc", "playlist nests too deep: not parsed");
         return Vec::new();

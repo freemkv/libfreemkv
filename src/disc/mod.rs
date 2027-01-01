@@ -1243,6 +1243,21 @@ pub fn bytes_bad_in_title(title: &DiscTitle, bad_ranges: &[(u64, u64)]) -> u64 {
     total
 }
 
+// The text of a disc's XML file: UTF-16 when it opens with that byte order mark, else UTF-8.
+// Bytes that decode to nothing become U+FFFD.
+fn xml_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    fn utf16(body: &[u8], unit: fn([u8; 2]) -> u16) -> String {
+        let units: Vec<u16> = body.as_chunks::<2>().0.iter().map(|&c| unit(c)).collect();
+        String::from_utf16_lossy(&units)
+    }
+    match bytes {
+        [0xFF, 0xFE, body @ ..] => Cow::Owned(utf16(body, u16::from_le_bytes)),
+        [0xFE, 0xFF, body @ ..] => Cow::Owned(utf16(body, u16::from_be_bytes)),
+        _ => String::from_utf8_lossy(bytes),
+    }
+}
+
 // Byte offset of `lba` within `title`'s extents (concatenated in order), or
 // `None` if outside every extent — maps a disc LBA into the title's virtual
 // contiguous stream. (Moved from autorip — clients must not re-derive it.)

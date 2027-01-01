@@ -721,7 +721,7 @@ impl Disc {
                             continue;
                         }
                     };
-                    let xml = String::from_utf8_lossy(&data);
+                    let xml = xml_text(&data);
                     if let Some(start) = xml.find("<di:name>") {
                         let s = start + "<di:name>".len();
                         if let Some(end) = xml[s..].find("</di:name>") {
