@@ -809,9 +809,18 @@ pub(crate) fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle]) {
                         // Trust the parser's `codec_hint` ONLY when consistent with the
                         // stream's actual codec (it may be richer, e.g. "Dolby Atmos" on
                         // TrueHD); if it CONTRADICTS, derive from the stream itself.
-                        let codec_desc = if label.codec_hint.is_empty() {
+                        let codec_desc = if label.codec_hint.is_empty() && label.variant.is_empty()
+                        {
                             // No codec hint — leave for fill_defaults.
                             std::borrow::Cow::Borrowed("")
+                        } else if label.codec_hint.is_empty() {
+                            // Only a variant. TrueHD and LPCM channels are corrected later,
+                            // and this text is not.
+                            let channels = match a.codec {
+                                Codec::TrueHd | Codec::Lpcm => &AudioChannels::Unknown,
+                                _ => &a.channels,
+                            };
+                            generate_audio_label(&a.codec, channels, a.secondary)
                         } else if !codec_hint_consistent(&label.codec_hint, &a.codec) {
                             // Hint contradicts the stream (mis-bound / shuffled):
                             // derive from the stream itself.
