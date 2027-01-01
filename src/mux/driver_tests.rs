@@ -1846,7 +1846,7 @@ fn write_sink_carries_undelivered_streams_out_of_the_consumer_thread() {
         })),
         bytes: Arc::new(AtomicU64::new(0)),
         late_configs: LateConfigs::default(),
-        read_failed: Arc::default(),
+        complete: Arc::new(AtomicBool::new(true)),
         flush: FlushProgress::default(),
     };
     let SinkClose { bytes, undelivered } = sink.close().expect("close succeeds");
@@ -1867,7 +1867,7 @@ fn a_committed_close_is_announced_and_a_stopped_one_is_not() {
         })),
         bytes: Arc::new(AtomicU64::new(0)),
         late_configs: LateConfigs::default(),
-        read_failed: Arc::default(),
+        complete: Arc::new(AtomicBool::new(true)),
         flush: flush.clone(),
     };
     let (committed, stopped) = (FlushProgress::default(), FlushProgress::default());

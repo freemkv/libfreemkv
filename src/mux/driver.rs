@@ -881,12 +881,12 @@ fn drive_mux_with(
     // overlaps the next `stream.read()`. `bytes` mirrors the consumer's running
     // written-byte count out to the driving thread for `BytesWritten`.
     let bytes = Arc::new(AtomicU64::new(0));
-    let read_failed = Arc::new(AtomicBool::new(false));
+    let complete = Arc::new(AtomicBool::new(false));
     let sink = WriteSink {
         output: output_stream,
         bytes: bytes.clone(),
         late_configs: late_configs.clone(),
-        read_failed: read_failed.clone(),
+        complete: complete.clone(),
         flush: flush.clone(),
     };
     let consumer_progress = flush.progress().clone();
@@ -950,13 +950,14 @@ fn drive_mux_with(
                     }
                     progress.tick();
                 }
-                Ok(None) => break,
+                Ok(None) => {
+                    complete.store(true, Ordering::Relaxed);
+                    break;
+                }
                 // A halt landing mid-read is a clean operator stop, not a read
                 // failure: fall through to the `completed = false` interrupt path,
                 // matching the header pump, finish stage, and highway.
                 Err(e) if crate::error::is_halt(&e) => {
-                    // The title was cut short: the consumer must not finish it as complete.
-                    read_failed.store(true, Ordering::Relaxed);
                     interrupted = true;
                     break;
                 }
@@ -964,7 +965,6 @@ fn drive_mux_with(
                     // Drain + join the consumer, then report the ROOT cause: a
                     // write failure (e.g. volume full) precedes and explains the
                     // read error, so prefer it — except Halt/join-timeout, not root causes.
-                    read_failed.store(true, Ordering::Relaxed);
                     match pipe.finish_with_halt(Some(halt)) {
                         Err(w @ (Error::Halted | Error::PipelineJoinTimeout)) => {
                             tracing::debug!(
@@ -1191,8 +1191,9 @@ struct WriteSink {
     output: CountingStream,
     bytes: Arc<AtomicU64>,
     late_configs: LateConfigs,
-    // Set by the driver when the title's read failed: the output is incomplete.
-    read_failed: Arc<AtomicBool>,
+    // Set by the driver once the title was read to its end. Unset, the output is incomplete:
+    // a failed or stopped read, or a panic that unwound past the driver.
+    complete: Arc<AtomicBool>,
     // The output's flush counters: told when a committed close begins.
     flush: FlushProgress,
 }
@@ -1256,10 +1257,10 @@ impl Sink<PesFrame> for WriteSink {
     }
 
     fn close(self) -> Result<SinkClose, Error> {
-        match self.read_failed.load(Ordering::Relaxed) {
-            true => self.end_cut_short("a read failure"),
+        match self.complete.load(Ordering::Relaxed) {
+            false => self.end_cut_short("a read failure"),
             // Committed: its last writes and index go through even if a Stop lands now.
-            false => {
+            true => {
                 self.flush.begin_close();
                 self.end(true)
             }
