@@ -35,8 +35,8 @@ const RETRY_CAP: Duration = Duration::from_secs(8);
 const NO_ANSWER_WINDOW: Duration = Duration::from_secs(60);
 /// Encrypted units sent in one per-piece request, at most.
 const SAMPLE_CAP: usize = 32;
-// Most keys taken from one source answer: real discs declare few CPS units; a source cannot
-// flood the pool or starve a later source.
+// Most keys taken from one source answer, unless the disc declares more CPS units: a source
+// cannot flood the pool or starve a later source.
 const MAX_POOL_KEYS: usize = 256;
 // Times one source may answer a base-key request with no new key: one answer speaks for the
 // samples sent, but a disc the source does not know must not cost an upload per piece.
@@ -179,6 +179,8 @@ enum Asked {
 // The state of one `resolve` run.
 struct Run<'a> {
     halt: &'a Halt,
+    // Keys taken from one answer at most.
+    max_keys: usize,
     // The op's progress: busy around each source call (stop design §2.1 item 2).
     progress: Option<&'a Liveness>,
     clock: &'a dyn Clock,
@@ -246,10 +248,10 @@ impl Run<'_> {
 
     // Add keys to the pool (deduplicated): the pool only grows during `resolve`.
     fn add_keys(&mut self, keys: &[[u8; 16]], who: &'static str) {
-        if keys.len() > MAX_POOL_KEYS {
+        if keys.len() > self.max_keys {
             tracing::warn!(target: "freemkv::keys", who, "source answer truncated: extra keys ignored");
         }
-        for k in keys.iter().take(MAX_POOL_KEYS) {
+        for k in keys.iter().take(self.max_keys) {
             if !self.pool.contains(k) {
                 self.pool.push(*k);
                 self.origin.push(who);
@@ -539,6 +541,7 @@ pub(crate) fn acquire(
     let vid_consumer = built.iter().any(|s| s.uses_vid());
     let mut run = Run {
         halt,
+        max_keys: MAX_POOL_KEYS.max(n_decl.unwrap_or(0)),
         progress: opts.liveness,
         clock,
         format: ev.container,
