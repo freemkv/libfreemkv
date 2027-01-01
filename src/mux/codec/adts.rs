@@ -99,7 +99,7 @@ pub(crate) fn adts_template(asc: &[u8]) -> Option<[u8; ADTS_HEADER_BYTES]> {
         }
         o => (o, b1 & 0x04 != 0),
     };
-    if frame_960 || !(1..=4).contains(&object) || rate > 0x0B || !(1..=7).contains(&channels) {
+    if frame_960 || !(1..=4).contains(&object) || rate > 0x0C || !(1..=7).contains(&channels) {
         return None;
     }
     Some([
@@ -219,8 +219,8 @@ fn adts_header(
     let channels = ((data[2] & 1) << 2) | (data[3] >> 6);
     let skip = if data[1] & 1 == 0 { 9 } else { 7 };
     let blocks = data[6] & 3;
-    // A Matroska AAC block is one raw_data_block: with CRC, multi-block frames keep per-block
-    // CRC words in the payload, so refuse them.
+    // With a CRC, multi-block frames keep per-block CRC words in the payload, so refuse them.
+    // Without one the blocks' bounds are not coded: the frame goes out whole.
     if blocks > 0 && skip == 9 {
         if config.is_none() && !std::mem::replace(warned, true) {
             tracing::warn!(target: "mux", pid, "AAC frames with a CRC and several raw data blocks are not supported; they are dropped");
@@ -228,6 +228,9 @@ fn adts_header(
         return None;
     }
     let bytes = adts_frame_len(data)?;
+    if blocks > 0 && data.len() >= bytes && !std::mem::replace(warned, true) {
+        tracing::warn!(target: "mux", pid, "AAC frames hold several raw data blocks; each frame is stored whole, as one access unit");
+    }
     // The ASC replaces the ADTS header (payload carries no header/CRC).
     // CodecPrivate is fixed per track: a later config change keeps the
     // first ASC and is counted.
