@@ -372,6 +372,12 @@ impl CodecParser for PgsParser {
                     self.skip_to_pcs = false;
                     self.scan_offset = 0;
                     out.extend(self.emit_pending(Some(start)));
+                    if pes.data.len() > MAX_PGS_PENDING_BYTES {
+                        tracing::warn!(target: "mux", bytes = pes.data.len(), "PGS: display set over its size cap; it is left out");
+                        self.skip_to_pcs = true;
+                        self.note_drop("over its size cap");
+                        return;
+                    }
                     // The set's facts are THIS packet's — the one that opened
                     // it. `start` is that packet's PTS by construction.
                     self.pending = Some((
