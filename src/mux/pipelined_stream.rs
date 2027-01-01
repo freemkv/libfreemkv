@@ -88,6 +88,9 @@ pub struct PipelinedPesStream {
     other_video_run: [usize; 16],
     /// The video moved to another `stream_id` and its parser has not been told.
     video_moved: bool,
+    /// Times the main video moved to another stream_id: each lost the video before the move
+    /// was believed.
+    video_moves: u64,
     /// The title's video PID, which a plain video packet (0xE0-0xEF) is routed to.
     video_pid: u16,
     // The tracks came from a scan of the head, so one appearing later is left out.
@@ -226,6 +229,7 @@ impl PipelinedPesStream {
             own_video_id,
             other_video_run: [0; 16],
             video_moved: false,
+            video_moves: 0,
             video_pid,
             head_scanned: false,
             other_video_packets: 0,
@@ -374,7 +378,9 @@ impl PipelinedPesStream {
         let run = &mut self.other_video_run[usize::from(stream_id & 0x0F)];
         *run = run.saturating_add(len);
         if self.own_video_id.is_some() && *run > OTHER_VIDEO_RUN {
-            tracing::warn!(target: "mux", from = id, to = stream_id, "ps: the main video moved to another stream_id");
+            let left_out = run.saturating_sub(len);
+            tracing::warn!(target: "mux", from = id, to = stream_id, left_out, "ps: the main video moved to another stream_id");
+            self.video_moves += 1;
             self.video_stream_id = Some(stream_id);
             self.video_moved = true;
             self.other_video_run = [0; 16];
@@ -461,7 +467,7 @@ impl PipelinedPesStream {
             let join = moved || (is_video && self.vobu_nav.as_mut().is_some_and(|n| n.take_join()));
             // Reassemble PS fragments into AU-complete PES (MPEG-2/audio pass through) so the parser
             // sees what a TS delivers; AU-start PTS/source survive, no assembler → passthrough.
-            // A PS gap flag is a DVD join or the assembler's size cap.
+            // A PS gap flag is a DVD join, a moved HD DVD video or the assembler's size cap.
             let pkts: Vec<PesPacket> = match self.au_asm.get_mut(track) {
                 Some(asm) => asm
                     .push_owned(ps.data, pts_i64, dts_i64, src, join)
@@ -481,12 +487,22 @@ impl PipelinedPesStream {
                 Some(m) => pkts.into_iter().flat_map(|p| m.push(p)).collect(),
                 None => pkts,
             };
+            // Only an HD DVD's video can resume in the middle of a GOP. A DVD join starts on an I
+            // picture and keeps all its pictures.
+            let gated = self.own_video_id.is_some();
             if let Some((_, parser)) = self.parsers.iter_mut().find(|(p, _)| *p == pid) {
                 for pes in pkts {
                     parser.parse_into(pes, &mut self.parsed);
                     for frame in self.parsed.drain(..) {
-                        self.pending_frames
-                            .push_back(PesFrame::from_codec_frame(track, frame));
+                        let gate = if gated {
+                            self.resync.get_mut(track)
+                        } else {
+                            None
+                        };
+                        if gate_admits(gate, track, pid, is_video, false, &frame) {
+                            self.pending_frames
+                                .push_back(PesFrame::from_codec_frame(track, frame));
+                        }
                     }
                 }
             }
@@ -607,11 +623,11 @@ impl PesSource for PipelinedPesStream {
     }
 
     fn errors(&self) -> u64 {
-        // Read errors skipped past, blanked units, frames the B1 gates dropped, and a
-        // program stream's video it could not carry.
+        // Read errors skipped past, blanked units, frames the B1 gates dropped, a program
+        // stream's video it could not carry, and the moves of an HD DVD's main video.
         let dropped: u64 = self.resync.iter().map(|g| g.dropped_total()).sum();
         let skips = self.read_loss.as_ref().map_or(0, |l| l.skips());
-        skips + self.blanked.units() + dropped + u64::from(self.video_left_out)
+        skips + self.blanked.units() + dropped + u64::from(self.video_left_out) + self.video_moves
     }
 
     fn lost_bytes(&self) -> u64 {
