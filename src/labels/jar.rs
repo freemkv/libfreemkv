@@ -240,7 +240,8 @@ const EOCD_SEARCH: u64 = 65_535 + 22;
 pub(crate) const MAX_EOCD_PROBES: usize = 4;
 // Central-directory file header signature.
 const CDFH_SIG: &[u8; 4] = b"PK\x01\x02";
-// Cap on the central directory of a jar opened in place: about 200,000 entries.
+// Cap on the central directory of a jar opened in place. With `EOCD_SEARCH` added for the
+// records after it, it bounds the stretch of file the zip reader can load entries from.
 const MAX_CENTRAL_DIR_BYTES: u64 = 16 * 1024 * 1024;
 // ZIP64 end-of-central-directory locator: 20 bytes, directly before the EOCD.
 const ZIP64_LOCATOR_SIG: &[u8; 4] = b"PK\x06\x07";
@@ -282,20 +283,29 @@ impl<'a> ExtentReader<'a> {
     }
 
     // The archive offset from the last EOCD in the tail that passes the consistency checks.
+    // `None` too when the zip reader could settle on a record that did not pass them: it
+    // walks the entry count from a directory's start, whatever size the record states.
     fn find_eocd(&mut self) -> Option<u64> {
         let n = self.size.min(EOCD_SEARCH);
         let tail_start = self.size - n;
         let tail = self.cache_span(tail_start)?;
         let le32 = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
-        let mut probes = 0;
+        // The longest stretch of file a directory may be loaded from.
+        let max_span = MAX_CENTRAL_DIR_BYTES + EOCD_SEARCH;
+        let (mut probes, mut earlier) = (0, 0);
+        let mut found = None;
+        // `(EOCD position, cd_offset)` of the later records passed over.
+        let mut skipped = Vec::new();
         for at in (0..tail.len().saturating_sub(21)).rev() {
             let rec = &tail[at..];
             if &rec[..4] != EOCD_SIG {
                 continue;
             }
-            probes += 1;
-            if probes > MAX_EOCD_PROBES {
-                return None;
+            if found.is_none() {
+                probes += 1;
+                if probes > MAX_EOCD_PROBES {
+                    return None;
+                }
             }
             let eocd = tail_start + at as u64;
             let comment = u16::from_le_bytes([rec[20], rec[21]]) as u64;
@@ -303,31 +313,57 @@ impl<'a> ExtentReader<'a> {
             if eocd + 22 + comment > self.size {
                 continue;
             }
-            let at_offset = cd_offset + cd_size <= eocd;
-            let offset = if at_offset && self.cdfh_at(cd_offset, &tail, tail_start) {
-                0
-            } else if cd_size <= eocd && self.cdfh_at(eocd - cd_size, &tail, tail_start) {
-                match (eocd - cd_size).checked_sub(cd_offset) {
-                    Some(prepended) => prepended,
-                    None => continue,
-                }
-            } else {
-                continue;
-            };
-            // With ZIP64 the zip reader takes the directory's size from a record not checked here.
+            // With ZIP64 the zip reader takes the directory from a record not checked here.
             let zip64 = match at.checked_sub(20) {
                 Some(l) => tail[l..l + 4] == ZIP64_LOCATOR_SIG[..],
                 None => eocd >= 20, // hidden before the tail: cannot be ruled out
             };
-            if zip64 || cd_size > MAX_CENTRAL_DIR_BYTES {
-                tracing::warn!(cd_size, zip64, "jar: central directory not opened in place");
+            if zip64 && (found.is_none() || self.size > max_span) {
+                tracing::warn!("jar: ZIP64 directory not opened in place");
                 return None;
             }
+            // The zip reader falls back to an earlier record when a later one does not parse.
+            if let Some(offset) = found {
+                let start = cd_offset + offset;
+                if start < eocd && self.size - start > max_span {
+                    earlier += 1;
+                    if earlier > MAX_EOCD_PROBES || self.cdfh_at(start, &tail, tail_start) {
+                        return None;
+                    }
+                }
+                continue;
+            }
+            let at_offset = cd_offset + cd_size <= eocd;
+            let offset = if at_offset && self.cdfh_at(cd_offset, &tail, tail_start) {
+                Some(0)
+            } else if cd_size <= eocd && self.cdfh_at(eocd - cd_size, &tail, tail_start) {
+                (eocd - cd_size).checked_sub(cd_offset)
+            } else {
+                None
+            };
+            let Some(offset) = offset else {
+                skipped.push((eocd, cd_offset));
+                continue;
+            };
+            // The zip reader tries the later records first, at this archive offset.
+            for &(later, cd_offset) in &skipped {
+                let start = cd_offset + offset;
+                if start < later && self.cdfh_at(start, &tail, tail_start) {
+                    return None;
+                }
+            }
+            let span = self.size.checked_sub(offset.checked_add(cd_offset)?)?;
+            if span > max_span {
+                tracing::warn!(span, "jar: central directory not opened in place");
+                return None;
+            }
+            found = Some(offset);
+        }
+        if found.is_some() {
             self.buf = tail;
             self.buf_start = tail_start;
-            return Some(offset);
         }
-        None
+        found
     }
 
     // Whether a CDFH signature sits at `off` (from the cached tail when inside it).
@@ -411,7 +447,9 @@ impl<'a> ExtentReader<'a> {
             .and_then(|f| lba.checked_add(f))
             .ok_or(std::io::ErrorKind::InvalidData)?;
         let mut buf = vec![0u8; count as usize * 2048];
-        self.reader.read_sectors(start, count, &mut buf, true)?;
+        if self.reader.read_sectors(start, count, &mut buf, true)? < buf.len() {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
         buf.truncate((len - first * 2048).min(buf.len() as u64) as usize);
         self.buf = buf;
         self.buf_start = base + first * 2048;
