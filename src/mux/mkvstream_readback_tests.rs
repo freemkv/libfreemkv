@@ -1596,3 +1596,18 @@ fn a_stripped_header_that_inflates_is_bounded() {
     assert!(inflated <= 130 << 20, "{inflated}");
     assert!(s.errors() > 0);
 }
+
+// Plain zlib never inflates past what its own bytes can give, however well it compresses.
+#[test]
+fn highly_compressed_frames_are_all_kept() {
+    let enc = encodings(&compression(None, &[]));
+    let mut block = vec![0x81, 0x00, 0x00, 0x80];
+    block.extend(zlib(&vec![0u8; 4 << 20]));
+    let bytes = mkv(
+        &[entry(1, 17, ebml::CODEC_VOBSUB, &enc)],
+        &cluster_of(&[&block[..]; 40]),
+    );
+    let mut s = open(bytes);
+    assert_eq!(count_frames(&mut s), 40);
+    assert_eq!(s.errors(), 0);
+}

@@ -2781,3 +2781,15 @@ fn a_damaged_vobsub_header_keeps_its_good_lines() {
     assert_eq!(warns.count(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// Subtitles are sparse: a few of them inside the marks are no sign of a loss.
+#[test]
+fn sparse_subtitles_inside_right_marks_are_no_alarm() {
+    let (result, _, warns) = export_half_shown(
+        subtitle_stream(Codec::Pgs, "eng"),
+        TrackKind::Subtitle,
+        &subtitle_sets(&[10, 20, 30, 40, 105, 125]),
+    );
+    result.expect("right marks do not fail an export");
+    assert_eq!(warns, 0);
+}
