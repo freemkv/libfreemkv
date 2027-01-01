@@ -64,8 +64,8 @@ pub struct Frame {
     /// Whether this is a keyframe (used for cue points).
     pub keyframe: bool,
     /// This frame is the FIRST coded picture after a concealed/lost gap: its data begins after
-    /// packets the demuxer never received (an undecryptable unit concealed as NULL-TS upstream,
-    /// or a continuity break in a damaged source). Inter-coded video frames carrying this flag
+    /// packets the demuxer never received (a continuity break, a blanked damaged unit, or a
+    /// join). Inter-coded video frames carrying this flag
     /// reference data that is gone, so the consumer's `ResyncGate` arms here and drops forward
     /// to the next keyframe. Default `false`; only ever set on the degraded/conceal path.
     pub discontinuity: bool,
