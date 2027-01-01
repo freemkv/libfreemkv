@@ -722,13 +722,14 @@ fn extract_one_file<S: SectorSource>(
             continue;
         }
         let sectors = (byte_len as u64).div_ceil(SECTOR_BYTES_U64) as u32;
-        let mut walk = dec.walk(
-            vec![crate::disc::Extent {
-                start_lba: abs_lba,
-                sector_count: sectors,
-            }],
-            ctx,
-        )?;
+        let extent = crate::disc::Extent {
+            start_lba: abs_lba,
+            sector_count: sectors,
+        };
+        let mut walk = match dec.walk(vec![extent], ctx) {
+            Ok(walk) => walk,
+            Err(e) => return Err(file.abandon(e)),
+        };
         let loss = walk.loss();
         let mut accounted_loss = 0;
         loop {
@@ -737,7 +738,7 @@ fn extract_one_file<S: SectorSource>(
                 Ok(false) => break,
                 Ok(true) => {}
                 Err(Error::Halted) => return Ok((fr, true)),
-                Err(e) => return Err(e),
+                Err(e) => return Err(file.abandon(e)),
             }
             let want = buf.len();
             let lost = loss.bytes().saturating_sub(accounted_loss);

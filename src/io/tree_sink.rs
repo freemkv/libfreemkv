@@ -367,6 +367,16 @@ impl TreeFile {
         self.publish().inspect_err(|e| discard_partial(&partial, e))
     }
 
+    /// Give the file up after `e` ended its data: the `.partial` goes as for a failed write.
+    pub(crate) fn abandon(self, e: Error) -> Error {
+        let TreeFile {
+            writer, partial, ..
+        } = self;
+        drop(writer);
+        discard_partial(&partial, &e);
+        e
+    }
+
     // The steps of `finish`.
     fn publish(self) -> Result<()> {
         let TreeFile {
