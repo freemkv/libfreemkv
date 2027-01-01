@@ -342,8 +342,14 @@ impl Reopener {
             let mut w = whereabouts(&self.whereabouts);
             (w.target.find(&present)?, w.path.clone())
         };
+        // The node name aside: the open one may be the drive's sr node.
         let is_it = |device: Option<DeviceNo>| {
-            device.and_then(|d| drive_behind(d, sys)).as_ref() == Some(&drive)
+            device
+                .and_then(|d| drive_behind(d, sys))
+                .is_some_and(|mut d| {
+                    d.node.clone_from(&drive.node);
+                    d == drive
+                })
         };
         // In a container the node can have another name than the kernel's: the old path first.
         for path in [old_path.clone(), Path::new("/dev").join(&drive.node)] {
@@ -668,42 +674,53 @@ impl SgIoTransport {
 
     /// Resolve /dev/sr* -> /dev/sg* via sysfs. If already sg, returns as-is.
     /// Falls back to the original path if resolution fails.
+    /// The sg node to open for `device`: links and /dev/sr* are resolved. The sr node itself where
+    /// its sg node is not there, and `device` as given if it is neither.
     fn resolve_to_sg(device: &Path) -> std::path::PathBuf {
         Self::resolve_to_sg_in(device, Path::new(SYSFS), Path::new("/dev"))
     }
 
     fn resolve_to_sg_in(device: &Path, sys: &Path, dev: &Path) -> std::path::PathBuf {
+        let is_node = |p: &Path, kind: &str| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix(kind))
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        };
         // A bare node name (`sr0`, `sg3`) is that node under /dev, as `/dev/sr0` is.
-        let dev_path;
-        let device = if device.parent() == Some(Path::new("")) {
-            dev_path = dev.join(device);
-            dev_path.as_path()
-        } else {
-            device
+        let device = match device.parent() == Some(Path::new("")) {
+            true => dev.join(device),
+            false => device.to_path_buf(),
         };
-        let dev_name = match device.file_name().and_then(|n| n.to_str()) {
-            Some(n) => n,
-            None => return device.to_path_buf(),
+        if is_node(&device, "sg") {
+            return device;
+        }
+        let node = match is_node(&device, "sr") {
+            true => device.clone(),
+            false => std::fs::canonicalize(&device).unwrap_or_else(|_| device.clone()),
         };
-
-        if dev_name.starts_with("sg") {
-            return device.to_path_buf();
+        if is_node(&node, "sg") {
+            return node;
         }
-
-        if dev_name.starts_with("sr") {
-            let sg_dir = sys
-                .join("class/block")
-                .join(dev_name)
-                .join("device/scsi_generic");
-            if let Ok(mut entries) = std::fs::read_dir(&sg_dir)
-                && let Some(Ok(entry)) = entries.next()
-            {
-                let sg_name = entry.file_name();
-                return dev.join(sg_name);
-            }
+        if !is_node(&node, "sr") {
+            return device;
         }
-
-        device.to_path_buf()
+        let sg_dir = sys
+            .join("class/block")
+            .join(node.file_name().unwrap_or_default())
+            .join("device/scsi_generic");
+        std::fs::read_dir(sg_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| dev.join(e.file_name()))
+            .find(|p| {
+                // SAFETY: `to_c_path` gives a NUL-terminated path that outlives the call.
+                unsafe {
+                    libc::access(Self::to_c_path(p).as_ptr().cast(), libc::R_OK | libc::W_OK) == 0
+                }
+            })
+            .unwrap_or(node)
     }
 }
 
@@ -955,9 +972,8 @@ impl ScsiTransport for SgIoTransport {
 /// Stored in `/sys/class/scsi_generic/sgN/device/type` as ASCII decimal.
 const SCSI_TYPE_OPTICAL: &str = "5";
 
-/// Maximum sg index probed in the fallback path when sysfs is unavailable.
-/// Linux assigns `/dev/sgN` sequentially per host adapter; 16 covers any
-/// realistic homelab (typical PERC + USB optical = ≤8 nodes).
+/// The optical drives of this system, with their identity. Without sysfs every `/dev/sgN` is
+/// probed and kept unless it is certainly no optical drive.
 pub(super) fn list_drives() -> Vec<super::DriveInfo> {
     let mut out = Vec::new();
     let (names, type_filtered) = enumerate_sg_names(Path::new("/sys/class"), Path::new("/dev"));
@@ -1024,10 +1040,19 @@ fn pick_identity(live: String, sysfs: &str) -> String {
 
 const SG_CLASS: &str = "/sys/class/scsi_generic";
 
-/// The node to open the drive `name` by. `None` if it is not there.
-fn usable_node(_sg_class: &Path, dev: &Path, name: &str) -> Option<String> {
-    let path = dev.join(name);
-    path.exists().then(|| path.display().to_string())
+/// The node to open the drive `name` by: its own, else that of its block device (a container
+/// may be given `/dev/srN` alone). `None` if neither is there.
+fn usable_node(sg_class: &Path, dev: &Path, name: &str) -> Option<String> {
+    let block = display_name(sg_class, name, "");
+    [
+        Some(std::ffi::OsStr::new(name)),
+        Path::new(&block).file_name(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|n| dev.join(n))
+    .find(|p| p.exists())
+    .map(|p| p.display().to_string())
 }
 
 /// The `/dev/srN` users know for `sgN`, from `<sg_class>/sgN/device/block/`;
