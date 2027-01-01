@@ -1220,11 +1220,13 @@ fn extract(
     udf: &UdfFs,
 ) -> (Vec<StreamLabel>, Option<FeaturePlaylistHint>) {
     let mut candidates: Vec<(&'static str, ParseResult)> = Vec::new();
+    let mut detected: Vec<&'static str> = Vec::new();
     for (name, detect, parse) in PARSERS {
         if !detect(reader, udf) {
             continue;
         }
         tracing::info!(parser = name, "label parser detected");
+        detected.push(name);
         let Some(result) = run_parser(*parse, reader, udf) else {
             continue;
         };
@@ -1248,7 +1250,11 @@ fn extract(
             (n, r.evidence, r.labels, r.feature_playlist)
         }
         None => {
-            tracing::info!("no label parser matched");
+            if detected.is_empty() {
+                tracing::info!("no label parser matched");
+            } else {
+                tracing::info!(?detected, "label parsers detected but produced no labels");
+            }
             return (Vec::new(), None);
         }
     };
