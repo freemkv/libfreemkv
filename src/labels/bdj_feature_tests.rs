@@ -648,7 +648,10 @@ fn mpls_stats_counts_only_audio_streams() {
         vec![],
         vec![],
     );
-    assert_eq!(mpls_stats(&mut disc, &udf, 800), Some((7000, 1)));
+    let files = crate::udf::FileIndex::of(udf.find_dir("/BDMV/PLAYLIST"));
+    let mut budget = super::super::ReadBudget::new();
+    let stats = mpls_stats(&mut disc, &udf, &files, &mut budget, 800);
+    assert_eq!(stats, Some((7000, 1)));
 }
 
 // Only `NNNNN.mpls` names (five digits) are playlists.
