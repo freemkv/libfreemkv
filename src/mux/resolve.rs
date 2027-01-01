@@ -978,6 +978,19 @@ const AACS_UNIT_SECTORS: u16 = crate::aacs::content::ALIGNED_UNIT_SECTORS as u16
 // Sectors per m2ts read: whole AACS units, ~1 MiB (the stage's byte-view refill).
 const M2TS_READ_SECTORS: u16 = 510;
 
+// Read until `head` is full or the input ends; `head` keeps what was read.
+fn fill(r: &mut impl std::io::Read, head: &mut Vec<u8>, from: usize) -> io::Result<()> {
+    let mut filled = from;
+    while filled < head.len() {
+        match r.read(&mut head[filled..])? {
+            0 => break,
+            n => filled += n,
+        }
+    }
+    head.truncate(filled);
+    Ok(())
+}
+
 // Assemble the M2TS file mux pipeline (read -> demux -> parse). Scans the head for an FMKV
 // header or PMT/PAT through the stage's byte view, then hands the stage to the one Read
 // stage and prefetcher, whose chunks follow the head's unconsumed bytes into the demux.
@@ -989,21 +1002,22 @@ fn build_m2ts_pipeline(
     ctx: &crate::ctx::Ctx,
 ) -> io::Result<PipelinedPesStream> {
     use super::meta;
-    use std::io::Read;
 
     const M2TS_SCAN_BYTES: usize = 1024 * 1024;
+    // As meta::read_header accepts.
+    const MAX_HEADER_JSON: usize = 10 * 1024 * 1024;
     let mut head = vec![0u8; M2TS_SCAN_BYTES];
-    let head_len = {
-        let mut filled = 0;
-        while filled < head.len() {
-            match reader.read(&mut head[filled..])? {
-                0 => break,
-                n => filled += n,
-            }
+    fill(&mut reader, &mut head, 0)?;
+    // A long FMKV header (magic, u32 length, JSON, padding) runs past the scan: read its rest.
+    if head.len() == M2TS_SCAN_BYTES && head.starts_with(b"FMKV") {
+        let json = u32::from_be_bytes([head[8], head[9], head[10], head[11]]) as usize;
+        let need = json.saturating_add(12).div_ceil(192).saturating_mul(192);
+        if json <= MAX_HEADER_JSON && need > head.len() {
+            let from = head.len();
+            head.resize(need, 0);
+            fill(&mut reader, &mut head, from)?;
         }
-        filled
-    };
-    head.truncate(head_len);
+    }
 
     // Try FMKV metadata header first; fall back to PMT scan. Only a genuine
     // absence of the FMKV magic (`Ok(None)`) falls through; a corrupt header
