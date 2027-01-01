@@ -417,8 +417,14 @@ fn parse_dts(frame: &[u8]) -> Option<DtsConfig> {
     // no channel count or speaker mask is known for them. Refuse rather than guess: the
     // old `unwrap_or(6)` invented a count the speaker mask could not match.
     let base_ch = *DTS_AMODE_CH.get(amode)?;
-    let channels = base_ch as u16 + lfe as u16;
-    let channel_layout = dts_channel_layout(amode, lfe);
+    let mut channels = base_ch as u16 + lfe as u16;
+    let mut channel_layout = dts_channel_layout(amode, lfe);
+    // EXT_AUDIO_ID 0 (XCh) with EXT_AUDIO set, bits 80-83: a rear centre beside the core.
+    const CS: u16 = 0x0010;
+    if f[10] & 0xF0 == 0x10 && channel_layout & CS == 0 {
+        channels += 1;
+        channel_layout |= CS;
+    }
     // DTS-HD extension substream sync after the core frame. It begins at byte core_size
     // (= fsize + 1): searching inside the compressed core would false-positive, mislabeling
     // dtsc as dtsh.
