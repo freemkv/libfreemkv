@@ -78,7 +78,14 @@ fn walk_units(
         }
         let word = |o: usize| u32::from_be_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
         let (end_rel, next_rel) = (word(DSI_ILVU_EA), word(DSI_NEXT_ILVU_SA));
+        let next = match next_rel {
+            0 | NO_NEXT_ILVU.. => None,
+            rel => at.checked_add(rel),
+        };
+        // Units lie one after another: one that runs into the next ends before it, so no sector
+        // is listed twice.
         let end = at.saturating_add(end_rel).min(cell.last_sector);
+        let end = next.map_or(end, |n| end.min(n - 1));
         let Some(sector_count) = (end - at).checked_add(1).filter(|_| end_rel != 0) else {
             return Ok(None);
         };
@@ -86,10 +93,7 @@ fn walk_units(
             start_lba: lba,
             sector_count,
         });
-        if next_rel >= NO_NEXT_ILVU || next_rel == 0 {
-            break;
-        }
-        let Some(next) = at.checked_add(next_rel) else {
+        let Some(next) = next else {
             break;
         };
         at = next;
