@@ -2571,9 +2571,15 @@ impl Disc {
         // The drive's own layer count (and DVD-family break) overrides the capacity
         // estimate; no answer keeps the estimate.
         if disc.format != DiscFormat::Unknown {
-            // The medium, not the tree: a BDMV tree can sit on a DVD (AVCHD).
-            let dvd_family = dvd || matches!(disc.format, DiscFormat::Dvd | DiscFormat::HdDvd);
-            if let Some(m) = layer_map::read(session, dvd_family, disc.capacity_sectors) {
+            // The medium, not the tree, picks the query: a BDMV tree can sit on a DVD (AVCHD)
+            // and a VIDEO_TS tree on a BD, so a DVD tree on no DVD profile asks BD, then DVD.
+            let sectors = disc.capacity_sectors;
+            let dvd_family = dvd || disc.format == DiscFormat::HdDvd;
+            let mut map = layer_map::read(session, dvd_family, sectors);
+            if map.is_none() && !dvd_family && disc.format == DiscFormat::Dvd {
+                map = layer_map::read(session, true, sectors);
+            }
+            if let Some(m) = map {
                 disc.layers = m.layers;
                 disc.layer_map = Some(m);
             }
