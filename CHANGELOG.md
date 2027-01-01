@@ -431,6 +431,18 @@
 - Blu-ray: a crafted disc can no longer make the disc-title search read without limit.
 - DVD: a damaged cell shared by many titles is tried twice, not once per title, when looking for forced subtitles, and a key search that could not read is tried again instead of being remembered as "not forced".
 - DVD: interleaved units that overlap are cut where the next begins, so a crafted disc cannot list the same sectors over and over.
+- Linux: closing a wedged drive that was opened by its `/dev/srN` node no longer holds the program up.
+- macOS: a drive that is being reopened after a fault is no longer reported as empty.
+- A disc changed while an unlocked drive was off the bus is now noticed at the next read.
+- A disc change that the drive reports to a status or feature query is no longer lost; the next read reports it.
+- The log now says when a drive left the bus and was opened again, and that a disc changed meanwhile may go unnoticed.
+- Linux: in a container that maps drives under other names, each drive is listed with its own device node.
+- Drives without media events: a loaded disc that is not spun up is reported as present, and a cleaning cartridge as no disc.
+- Linux: a command the kernel does not permit is reported as a permission error, not as a lost drive.
+- Windows: a drive that another program has locked is reported as locked, not as a lost drive.
+- macOS: a drive unplugged while it is being opened is reported as not found, not as locked.
+- macOS: a command whose setup fails is no longer sent to the drive.
+- Linux: second tries at damaged sectors make the system read far fewer of the sectors around them.
 
 ## [1.8.15] — 2026-12-30
 
