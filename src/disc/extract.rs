@@ -38,8 +38,8 @@ pub struct FileResult {
     pub path: PathBuf,
     /// Bytes written that decrypted cleanly.
     pub bytes_good: u64,
-    /// Bytes lost — unreadable sectors AND undecryptable units both land here
-    /// (extract fails a bad decrypt loud, so it is zero-filled like a bad sector).
+    /// Bytes lost: unreadable sectors and units that do not decrypt. The read leaves zeros for
+    /// both; they are counted here.
     pub bytes_unreadable: u64,
     /// True when the file was fully written (renamed from `.partial`).
     pub complete: bool,
@@ -236,8 +236,8 @@ impl Disc {
                 }
                 continue;
             }
-            // A unit that fails to decrypt fails the read loud; extract_one_file
-            // zero-fills it into bytes_unreadable, the same bucket as media damage.
+            // Bad sectors and units that do not decrypt arrive as zeros and are only counted. An
+            // error ends the run and abandons the file.
             let extracted = extract_one_file(
                 reader,
                 sink,
