@@ -262,6 +262,22 @@
 - AAC and MP2: a source clock that steps back inside a damaged spot no longer lets a block of noise through.
 - AAC: a crafted stream can no longer slow the program down.
 - MP2 and MP3: a recording that starts in the middle of a frame no longer begins with a block no player can decode, also when the first packet holds no whole frame.
+- Linux: a drive opened as `/dev/sr0` or through a link gets the same second chance on bad sectors as one opened as `/dev/sg0`.
+- Linux: in a container with renamed nodes, a second read of a bad sector can no longer come from another drive.
+- Linux: a forced re-read of a bad sector no longer returns the copy the system had cached.
+- Linux: a drive whose sg node may not be opened is used through its sr node, also after it was unplugged and came back, and a renamed node in a container no longer leads to another drive.
+- Linux: the tray unlock at the end is waited for, and the log says when it could not be sent.
+- A drive that loses its power right after it was unlocked is unlocked once more, or reported as not unlocked.
+- A second `init()` whose unlock fails no longer counts as unlocked, so the disc gets its normal key handshake.
+- A bus fault while the disc type is asked or the speed is set is followed by silence before anything else is sent.
+- A disc swap is still reported when the drive fails right after announcing it.
+- Drive names with control characters in them are shown with `?`.
+- macOS: a loaded disc is no longer reported missing just after the drive was released or while it is being opened.
+- macOS: another disk that gets the name of the disc being read can be mounted.
+- macOS: reopening a drive after a fault keeps to its time limit (an unmount still gets at least 3 s), a failed unmount or claim is logged, and a failed open reports its own error code.
+- Windows: a short reply can no longer contain data of an earlier command, and an adapter limit below 64 KiB is respected.
+- Windows: the per-command log line moved from debug to trace.
+- Errors E9059 and E9069 now print their data after a colon, like all others.
 
 ## [1.8.15] — 2026-12-30
 
