@@ -410,7 +410,7 @@ pub(crate) fn is_windows_reserved(base: &str) -> bool {
 
 /// Available free bytes on the filesystem holding `dir`, or `None` when the
 /// platform doesn't expose it (the free-space gate is then skipped).
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) fn available_space(dir: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let cpath = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
@@ -426,6 +426,18 @@ pub(crate) fn available_space(dir: &Path) -> Option<u64> {
     #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
     let avail = (st.f_bavail as u64).saturating_mul(st.f_frsize as u64);
     Some(avail)
+}
+
+// macOS `statvfs` counts blocks in 32 bits, which wraps on a large volume; `statfs` uses 64.
+#[cfg(target_os = "macos")]
+pub(crate) fn available_space(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: an all-zero `statfs` is a valid value for the call to fill in.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `cpath` is NUL-terminated and outlives the call; `st` is a live out-buffer.
+    let rc = unsafe { libc::statfs(cpath.as_ptr(), &mut st) };
+    (rc == 0).then(|| st.f_bavail.saturating_mul(u64::from(st.f_bsize)))
 }
 
 // Windows has no `statvfs`; queries free space via `GetDiskFreeSpaceExW` (declared directly
