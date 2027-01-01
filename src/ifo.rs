@@ -1012,7 +1012,8 @@ pub(crate) const ASPECT_16X9: u8 = 3;
 // mirroring parse_video_attr's layout. Test-only, for self-documenting fixtures.
 #[cfg(test)]
 pub(crate) fn v_atr_byte(video_format: u8, display_aspect: u8) -> u8 {
-    (video_format << V_ATR_VIDEO_FORMAT_SHIFT) | (display_aspect << V_ATR_ASPECT_SHIFT)
+    // mpeg_version = 1: an MPEG-2 stream's.
+    0x40 | (video_format << V_ATR_VIDEO_FORMAT_SHIFT) | (display_aspect << V_ATR_ASPECT_SHIFT)
 }
 
 /// Parse video attributes from VTS header offset 0x200.
@@ -1038,8 +1039,21 @@ fn parse_video_attr(data: &[u8]) -> Result<DvdVideoAttr> {
         TvSystem::Ntsc => Resolution::R480i,
     };
 
+    // Bits 7-6: mpeg_version, 0 = MPEG-1. Two zero bytes are "unspecified" (libdvdread), and
+    // DVD video is then taken as MPEG-2.
+    let b1 = data.get(0x201).copied().unwrap_or(0);
+    let codec = match b0 >> 6 == 0 && (b0, b1) != (0, 0) {
+        true => Codec::Mpeg1,
+        false => Codec::Mpeg2,
+    };
+    // Sizes 1-3 are narrower or half height, and `Resolution` has no name for them.
+    let picture_size = (b1 >> 2) & V_ATR_FIELD_MASK;
+    if picture_size != 0 {
+        tracing::warn!(target: "freemkv::scan", picture_size, "DVD video is not full size; it is listed as full size");
+    }
+
     Ok(DvdVideoAttr {
-        codec: Codec::Mpeg2,
+        codec,
         resolution,
         aspect,
         standard,

@@ -354,14 +354,14 @@ fn video_attr_pal_16x9_anamorphic() {
 #[test]
 fn video_attr_absolute_bytes_pin_real_layout() {
     // (byte @0x200, expected standard, expected aspect, expected resolution):
-    // PAL 16:9=0x1C, PAL 4:3=0x10, NTSC 16:9=0x0C, NTSC 4:3=0x00. A real disc
-    // also sets mpeg_version=01 in bits 7-6 (|0x40), which the parser must ignore.
+    // PAL 16:9=0x1C, PAL 4:3=0x10, NTSC 16:9=0x0C, NTSC 4:3=0x00. An MPEG-2 disc also sets
+    // mpeg_version=1 in bits 7-6 (|0x40), which must not change these three fields.
     let cases: &[(u8, TvSystem, DvdAspect, Resolution)] = &[
         (0x1C, TvSystem::Pal, DvdAspect::R16x9, Resolution::R576i),
         (0x10, TvSystem::Pal, DvdAspect::R4x3, Resolution::R576i),
         (0x0C, TvSystem::Ntsc, DvdAspect::R16x9, Resolution::R480i),
         (0x00, TvSystem::Ntsc, DvdAspect::R4x3, Resolution::R480i),
-        // mpeg_version=2 (MPEG-2) in bits 7-6 must not perturb the read.
+        // mpeg_version=1 (MPEG-2) in bits 7-6 must not perturb the read.
         (0x5C, TvSystem::Pal, DvdAspect::R16x9, Resolution::R576i),
     ];
     for &(b0, std, aspect, res) in cases {
