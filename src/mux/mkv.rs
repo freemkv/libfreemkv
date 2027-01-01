@@ -2350,8 +2350,10 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 ChannelSource::Dts => super::codec::dts::au_channels(data).map(|c| (c, 0)),
                 // Every access unit is looked at but few hold a major sync: find it with the
                 // vectorised search, then parse from there.
-                ChannelSource::TrueHd => memchr::memmem::find(data, &[0xF8, 0x72, 0x6F, 0xBA])
-                    .and_then(|at| truehd_layout(&data[at..])),
+                ChannelSource::TrueHd => {
+                    memchr::memmem::find(data, &super::codec::truehd::MAJOR_SYNC)
+                        .and_then(|at| truehd_layout(&data[at..]))
+                }
             };
             if let Some(actual) = actual.filter(|&(channels, _)| channels > 0) {
                 if matches!(fixup.source, ChannelSource::MpegLayerII(_)) {

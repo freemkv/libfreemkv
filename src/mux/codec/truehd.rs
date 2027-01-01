@@ -15,6 +15,9 @@ use super::dropgate::DropTally;
 use super::{CodecParser, Frame, PesPacket, pts_to_ns};
 use crate::mux::timeline::DISCONTINUITY_BACKSTEP_NS;
 
+/// The TrueHD major sync as it sits in the stream.
+pub(crate) const MAJOR_SYNC: [u8; 4] = 0xF872_6FBAu32.to_be_bytes();
+
 // Is `w` an MLP-family major sync (24-bit sig 0xF8726F; last byte 0xBA
 // TrueHD or 0xBB MLP) — a decoder re-init point. Both count as restart.
 fn is_mlp_major_sync(w: u32) -> bool {
@@ -24,7 +27,7 @@ fn is_mlp_major_sync(w: u32) -> bool {
 // Is `w` specifically the TrueHD major sync (stream type 0xBA)? Must be exact, not the
 // 0xBA/0xBB mask.
 fn is_truehd_major_sync(w: u32) -> bool {
-    w == 0xF872_6FBA
+    w == u32::from_be_bytes(MAJOR_SYNC)
 }
 
 // AU duration (ns), 48 kHz family (48/96/192 kHz): 40/48000 = 1/1200 s,
