@@ -1853,3 +1853,34 @@ fn a_sub_path_clip_stream_is_reported_once() {
     assert_eq!(warns.len(), 1, "{events:?}");
     assert_eq!(warns[0].field("streams"), Some("1"));
 }
+
+#[test]
+fn a_stream_entry_without_a_pid_is_reported_once() {
+    // An entry of an unknown type names no PID.
+    let se = vec![3, 0x09, 0x12, 0x34, 5, 0x83, 0x61, b'e', b'n', b'g'];
+    let item = || {
+        item_with_counts(
+            b"00001",
+            9000,
+            [0, 1, 0, 0, 0, 0, 0, 0],
+            std::slice::from_ref(&se),
+        )
+    };
+    let data = build_mpls_raw_items(&[item(), item()]);
+    let (pl, events) = crate::testlog::capture(|| parse(&data).expect("parse"));
+    let warns = mpls_warns(&events);
+    assert_eq!(warns.len(), 1, "{events:?}");
+    assert_eq!(warns[0].field("entries"), Some("2"));
+    assert!(!pl.truncated);
+}
+
+#[test]
+fn clip_names_hold_no_control_characters() {
+    let data = build_mpls(
+        &[(b"\x1b[2J1", 1, 0, 9_000_000)],
+        (0, 0, 0, 0, 0, 0, 0, 0),
+        &[],
+    );
+    let pl = parse(&data).expect("parse");
+    assert_eq!(pl.play_items[0].clip_id, "[2J1");
+}

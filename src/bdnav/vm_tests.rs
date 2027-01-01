@@ -489,6 +489,14 @@ fn a_pick_that_depends_on_the_region_abstains() {
 }
 
 #[test]
+fn a_pick_that_depends_on_the_country_abstains() {
+    let d = build(&[&[cmp_psr_eq(19, 0x5553), play_pl(800), play_pl(801)]]);
+    let mobjs = mobj::parse(&d).unwrap();
+    let index = idx(PlaybackObj::Hdmv { id_ref: 0 }, vec![]);
+    assert_eq!(resolve(&index, &mobjs, &|id| id == 800 || id == 801), None);
+}
+
+#[test]
 fn a_pick_that_depends_on_the_language_abstains() {
     let d = build(&[&[cmp_psr_eq(16, 0x65_6e67), play_pl(800), play_pl(801)]]);
     let mobjs = mobj::parse(&d).unwrap();
