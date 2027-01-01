@@ -219,19 +219,14 @@ impl NetworkStream {
     /// Connect to a remote listener for writing.
     /// Sends FMKV metadata header on first write.
     pub fn connect(addr: &str) -> io::Result<Self> {
-        Self::connect_vetted(addr, true)
+        let vetted = allowed_addrs(addr, addr.to_socket_addrs()?)?;
+        Self::over(connect_first(&vetted, None)?)
     }
 
-    // `connect` with a toggle: vet=true (the public path) refuses unspecified/
-    // multicast/broadcast targets; vet=false skips that for in-crate tests.
-    fn connect_vetted(addr: &str, vet: bool) -> io::Result<Self> {
-        let stream = if vet {
-            let vetted = allowed_addrs(addr, addr.to_socket_addrs()?)?;
-            connect_first(&vetted, None)?
-        } else {
-            TcpStream::connect(addr)?
-        };
-        Self::over(stream)
+    // A connection to any address, for tests that listen on one the filter may refuse.
+    #[cfg(test)]
+    fn connect_unvetted(addr: &str) -> io::Result<Self> {
+        Self::over(TcpStream::connect(addr)?)
     }
 
     /// [`connect`](Self::connect) that a Stop interrupts, the name lookup included; it then

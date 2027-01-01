@@ -195,7 +195,7 @@ fn network_pes_roundtrip() {
 
     let addr = addr_rx.recv().unwrap();
     let dt = sample_title();
-    let mut writer = NetworkStream::connect_vetted(&addr.to_string(), false)
+    let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
         .unwrap()
         .meta(&dt);
     let frame = pes::PesFrame {
@@ -278,7 +278,7 @@ fn a_sender_that_fails_mid_title_is_an_error_at_the_receiver() {
     use crate::pes::PesSink as _;
     for incomplete in [false, true] {
         let (addr, handle, accepted) = spawn_ending_reader();
-        let mut writer = NetworkStream::connect_vetted(&addr.to_string(), false)
+        let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
             .unwrap()
             .meta(&sample_title());
         writer.write(&one_frame()).unwrap();
@@ -292,7 +292,7 @@ fn a_sender_that_fails_mid_title_is_an_error_at_the_receiver() {
     }
     // A finished sender still ends cleanly.
     let (addr, handle, _) = spawn_ending_reader();
-    let mut writer = NetworkStream::connect_vetted(&addr.to_string(), false)
+    let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
         .unwrap()
         .meta(&sample_title());
     writer.write(&one_frame()).unwrap();
@@ -309,7 +309,7 @@ fn a_sender_that_fails_mid_title_is_an_error_at_the_receiver() {
 fn finish_incomplete_resets_the_connection_at_once() {
     use crate::pes::PesSink as _;
     let (addr, handle, accepted) = spawn_ending_reader();
-    let mut writer = NetworkStream::connect_vetted(&addr.to_string(), false)
+    let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
         .unwrap()
         .meta(&sample_title());
     writer.write(&one_frame()).unwrap();
@@ -340,7 +340,7 @@ fn track_timing_is_range_and_header_checked() {
     assert!(set_timing(&mut timings, 2, timing, 2).is_err());
 
     let (addr, handle, _) = spawn_ending_reader();
-    let mut writer = NetworkStream::connect_vetted(&addr.to_string(), false)
+    let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
         .unwrap()
         .meta(&sample_title());
     writer.write(&one_frame()).unwrap();
@@ -393,7 +393,7 @@ fn network_zero_frame_finish_still_sends_header() {
 
     let addr = addr_rx.recv().unwrap();
     let dt = sample_title();
-    let mut writer = NetworkStream::connect_vetted(&addr.to_string(), false)
+    let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
         .unwrap()
         .meta(&dt);
     // No write() at all — straight to finish().
@@ -452,7 +452,7 @@ fn write_on_read_side_is_read_only_error() {
     // Sender connects, sends header (zero frames), finishes — so the
     // reader's accept_from() returns. We test the reader's write guard.
     let dt = sample_title();
-    let mut writer = NetworkStream::connect_vetted(&addr.to_string(), false)
+    let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
         .unwrap()
         .meta(&dt);
     pes::PesSink::finish(&mut writer).unwrap();
@@ -479,7 +479,7 @@ fn write_on_read_side_is_read_only_error() {
         err.kind()
     });
     // Drive the accept: connect + send header so accept_from completes.
-    let mut w2 = NetworkStream::connect_vetted(&addr2.to_string(), false)
+    let mut w2 = NetworkStream::connect_unvetted(&addr2.to_string())
         .unwrap()
         .meta(&dt);
     pes::PesSink::finish(&mut w2).unwrap();
@@ -496,7 +496,7 @@ fn read_on_write_side_is_write_only_error() {
     use crate::pes;
     let (addr, handle) = spawn_reader();
     let dt = sample_title();
-    let mut writer = NetworkStream::connect_vetted(&addr.to_string(), false)
+    let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
         .unwrap()
         .meta(&dt);
     let err = pes::PesSource::read(&mut writer).expect_err("write side read must error");
@@ -514,7 +514,7 @@ fn header_written_once_then_all_frames_roundtrip() {
     use crate::pes;
     let (addr, handle) = spawn_reader();
     let dt = sample_title();
-    let mut writer = NetworkStream::connect_vetted(&addr.to_string(), false)
+    let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
         .unwrap()
         .meta(&dt);
     for i in 0..5u8 {
@@ -557,7 +557,7 @@ fn receiver_title_comes_from_sender_header() {
     let mut dt = sample_title();
     dt.playlist = "SenderControlled".into();
     dt.playlist_id = 42;
-    let mut writer = NetworkStream::connect_vetted(&addr.to_string(), false)
+    let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
         .unwrap()
         .meta(&dt);
     pes::PesSink::finish(&mut writer).unwrap();
@@ -635,7 +635,7 @@ fn a_halt_interrupts_a_stalled_read() {
         let _ = ready_tx.send(());
         let _ = tx.send(r.and_then(|mut ns| pes::PesSource::read(&mut ns).map(|_| ())));
     });
-    let mut writer = NetworkStream::connect_vetted(&addr.to_string(), false)
+    let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
         .unwrap()
         .meta(&sample_title());
     if let Mode::Write {
@@ -696,7 +696,7 @@ fn a_receiver_without_a_halt_arms_keepalive() {
             Mode::Write { .. } => false,
         }
     });
-    let mut writer = NetworkStream::connect_vetted(&addr.to_string(), false)
+    let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
         .unwrap()
         .meta(&sample_title());
     if let Mode::Write {
@@ -726,7 +726,7 @@ fn a_halt_aware_receiver_sets_no_read_timeout() {
             Mode::Write { .. } => None,
         }
     });
-    let mut writer = NetworkStream::connect_vetted(&addr.to_string(), false)
+    let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
         .unwrap()
         .meta(&sample_title());
     crate::pes::PesSink::finish(&mut writer).unwrap();
@@ -817,7 +817,7 @@ fn a_halt_aware_receiver_uses_keepalive_not_an_idle_limit() {
             pes::PesSource::read(&mut ns).map(|f| f.map(|f| f.data)),
         )
     });
-    let mut writer = NetworkStream::connect_vetted(&addr.to_string(), false)
+    let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
         .unwrap()
         .meta(&sample_title());
     if let Mode::Write {
@@ -856,7 +856,7 @@ fn the_receiver_exposes_the_header_codec_privates() {
     let mut title = sample_title();
     title.codec_privates = vec![Some(vec![1, 2, 3]), Some(b"OpusHead".to_vec())];
     let (addr, handle) = spawn_codec_private_reader();
-    let mut writer = NetworkStream::connect_vetted(&addr.to_string(), false)
+    let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
         .unwrap()
         .meta(&title);
     pes::PesSink::finish(&mut writer).unwrap();
@@ -918,7 +918,7 @@ fn opus_track_timing_and_padding_survive_network_to_mkv() {
         let f = ns.read().unwrap().unwrap();
         (ns.info().clone(), got, f)
     });
-    let mut w = NetworkStream::connect_vetted(&addr.to_string(), false)
+    let mut w = NetworkStream::connect_unvetted(&addr.to_string())
         .unwrap()
         .meta(&title);
     w.set_track_timing(0, timing).unwrap();
@@ -979,7 +979,7 @@ fn parity_network_fmkv_wire() {
             .unwrap();
         bytes
     });
-    let mut w = NetworkStream::connect_vetted(&addr.to_string(), false)
+    let mut w = NetworkStream::connect_unvetted(&addr.to_string())
         .unwrap()
         .meta(&title);
     for f in &frames {
@@ -1000,7 +1000,7 @@ fn parity_network_fmkv_wire() {
         }
         got
     });
-    let mut w = NetworkStream::connect_vetted(&addr.to_string(), false)
+    let mut w = NetworkStream::connect_unvetted(&addr.to_string())
         .unwrap()
         .meta(&title);
     for f in &frames {

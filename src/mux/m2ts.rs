@@ -8,6 +8,7 @@
 //! write-only.
 
 use super::meta;
+use super::tsmux::{STREAM_TYPE_AAC_ADTS, STREAM_TYPE_MPEG1_AUDIO};
 use crate::disc::{DiscTitle, Stream as DiscStream};
 use std::io::{self, Write};
 
@@ -66,9 +67,10 @@ fn stream_type(s: &DiscStream) -> u8 {
             C::DtsHdHr if a.secondary => c::DTS_HD_SECONDARY,
             C::DtsHdHr => c::DTS_HD_HR,
             C::DtsHdMa => c::DTS_HD_MA,
-            C::Aac => 0x0F,
+            C::Aac => STREAM_TYPE_AAC_ADTS,
             // As FFmpeg declares MPEG audio; its readers take 0x03 for either part.
-            C::Mp2 | C::Mp3 => 0x03,
+            C::Mp2 | C::Mp3 => STREAM_TYPE_MPEG1_AUDIO,
+            C::Mp3 => 0x03,
             _ => 0x06,
         },
         DiscStream::Subtitle(t) => match t.codec {

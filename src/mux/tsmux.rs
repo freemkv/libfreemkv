@@ -25,6 +25,11 @@ pub(crate) const VIDEO_PID_RANGE: std::ops::RangeInclusive<u16> = 0x1011..=0x101
 // SMPTE RP 227: the stream_id_extension VC-1 has on the extended stream_id.
 pub(super) const VC1_STREAM_ID_EXTENSION: u8 = 0x55;
 
+// Audio stream_types whose PES carry an MPEG audio stream_id (13818-1 Table 2-22).
+pub(super) const STREAM_TYPE_MPEG1_AUDIO: u8 = 0x03;
+pub(super) const STREAM_TYPE_MPEG2_AUDIO: u8 = 0x04;
+pub(super) const STREAM_TYPE_AAC_ADTS: u8 = 0x0F;
+
 // Largest PES payload that fits a bounded `PES_packet_length` (u16) on a
 // `0xBD` stream after the 8 PES-header bytes. Frames larger than this split
 // into multiple PES (unbounded `0` length is video-only).
@@ -98,11 +103,9 @@ pub struct TsMuxer<W: Write> {
     /// audio/video offset is preserved. It lies `ORIGIN_HEADROOM_TICKS` (1 s, 90 000 ticks)
     /// before the seeding frame's tick; only a frame earlier than that saturates to 0.
     origin_ticks: Option<i64>,
-    /// Count of PES frames actually emitted (a frame dropped as non-key
-    /// before the first keyframe does NOT count). `finish()` returns
-    /// [`Error::MuxEmpty`](crate::error::Error::MuxEmpty) when this is zero,
-    /// so a header-only `m2ts://` output can't be reported as success —
-    /// mirroring `MkvMuxer.frame_count`.
+    /// PES frames emitted, without those dropped before the first keyframe and those of an MVC
+    /// dependent view, which no player shows alone. Zero makes `finish()` return
+    /// [`Error::MuxEmpty`](crate::error::Error::MuxEmpty), as `MkvMuxer.frame_count` does.
     frame_count: u64,
     /// Reusable Annex-B conversion buffer for NAL video, kept across frames so
     /// the conversion does not allocate (and free) a whole-frame buffer per
@@ -208,7 +211,9 @@ impl<W: Write> TsMuxer<W> {
             return pes_stream_id::VIDEO;
         }
         match self.stream_types.as_ref().map(|t| t[track]) {
-            Some(0x03 | 0x04 | 0x0F) => pes_stream_id::MPEG_AUDIO,
+            Some(STREAM_TYPE_MPEG1_AUDIO | STREAM_TYPE_MPEG2_AUDIO | STREAM_TYPE_AAC_ADTS) => {
+                pes_stream_id::MPEG_AUDIO
+            }
             _ => pes_stream_id::PRIVATE_STREAM_1,
         }
     }
