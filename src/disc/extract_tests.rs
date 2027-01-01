@@ -1777,13 +1777,9 @@ fn two_clip_disc() -> MemDisc {
 fn an_unreadable_file_entry_loses_that_file_not_the_tree() {
     let mut disc = FailAt(two_clip_disc(), PART_START + 24, Some(0x02), 0);
     let out = TmpDir::new("bad_fe");
+    let ctx = crate::ctx::Ctx::default();
     let res = clear_disc()
-        .extract_tree(
-            &mut disc,
-            out.path(),
-            &ExtractOptions::default(),
-            &crate::ctx::Ctx::default(),
-        )
+        .extract_tree(&mut disc, out.path(), &ExtractOptions::default(), &ctx)
         .expect("extract");
     assert_eq!(
         read_out(out.path(), "BDMV/STREAM/00002.m2ts"),
@@ -1791,6 +1787,7 @@ fn an_unreadable_file_entry_loses_that_file_not_the_tree() {
     );
     assert!(read_out(out.path(), "BDMV/STREAM/00001.m2ts").is_none());
     assert_eq!(res.bytes_unreadable, 3 * 2048);
+    assert_eq!(ctx.stats.snapshot().bytes_lost, 3 * 2048);
     assert!(!res.complete && !res.halted);
 }
 
@@ -3230,4 +3227,121 @@ fn an_unreadable_menu_sample_copies_with_holes_beside_its_cracked_title_set() {
     assert_eq!(got.len(), menu.len());
     assert!(got.iter().all(|&b| b == 0));
     assert_eq!(res.bytes_unreadable, menu.len() as u64);
+}
+
+// A hole is written batch by batch: a Stop inside one ends at the batch.
+#[test]
+fn a_stop_inside_a_hole_ends_at_a_batch() {
+    const SECTORS_EACH: u32 = 4000;
+    const HOLE: u32 = 5000;
+    const DATA: u32 = 20_000;
+
+    let mut disc = MemDisc::new();
+    build_udf_skeleton(&mut disc, 10);
+    let mut root_fids = Vec::new();
+    push_fid(&mut root_fids, "", 10, true, true);
+    push_fid(&mut root_fids, "INDEX.BDMV", 42, false, false);
+    disc.put(
+        PART_START + 42,
+        build_hole_then_data_icb(SECTORS_EACH, HOLE, DATA),
+    );
+    disc.put(PART_START + 10, build_dir_icb(11, root_fids.len() as u32));
+    disc.put_bytes(PART_START + 11, &root_fids);
+
+    let out = TmpDir::new("stop_in_hole");
+    let res = clear_disc()
+        .extract_tree(
+            &mut disc,
+            out.path(),
+            &ExtractOptions::default(),
+            &stop_on_first_pass(),
+        )
+        .expect("extract");
+    assert!(res.halted);
+    assert_eq!(
+        res.files[0].bytes_good,
+        u64::from(READ_BATCH_SECTORS) * SECTOR_BYTES as u64
+    );
+    assert!(read_out(out.path(), "INDEX.BDMV").is_none());
+}
+
+#[test]
+fn a_missing_tail_reaches_the_run_stats() {
+    let pf = planned(4096, Some(vec![1; 1000]), Vec::new());
+    let out = TmpDir::new("inline_short_stats");
+    std::fs::create_dir_all(out.path()).unwrap();
+    let mut dec = crate::whole_disc::UnitAligned::new(
+        DecryptingSectorSource::new(MemDisc::new(), DecryptKeys::None),
+        Vec::new(),
+    );
+    let (mut done, mut bad) = (0u64, 0u64);
+    let ctx = crate::ctx::Ctx::default();
+    let sink = TreeSink::create(out.path(), true).unwrap();
+    extract_one_file(&mut dec, &sink, &pf, 4096, &mut done, &mut bad, &ctx).unwrap();
+    assert_eq!(ctx.stats.snapshot().bytes_lost, 3096);
+}
+
+#[test]
+fn planning_reads_a_file_entry_once() {
+    use crate::udf::fixture::{FaultyDisc, bad_sector};
+    let mut disc = FaultyDisc::new(two_clip_disc(), &[], bad_sector, 0);
+    let fs = udf::read_filesystem(&mut disc).unwrap();
+    let entry_reads = |reads: &[u32]| reads.iter().filter(|&&l| l == PART_START + 24).count();
+    let before = entry_reads(&disc.reads);
+    let out = tempfile::tempdir().unwrap();
+    let mut sink = TreeSink::create(out.path(), true).unwrap();
+    let (mut files, mut dirs) = (Vec::new(), Vec::new());
+    plan_tree(
+        &mut disc,
+        &fs,
+        &fs.root,
+        Path::new(""),
+        "",
+        &mut sink,
+        &[],
+        &mut files,
+        &mut dirs,
+    )
+    .unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(entry_reads(&disc.reads) - before, 1);
+}
+
+// Six names on one File Entry of 200 extents: the planned tree holds at most 1024.
+#[test]
+fn a_tree_of_shared_fragmented_files_is_planned_within_a_bound() {
+    let root = DirSpec {
+        name: String::new(),
+        icb_lba: 10,
+        dir_data_lba: 11,
+        files: ["A", "B", "C", "D", "E", "F"]
+            .iter()
+            .map(|n| file(n, 30, 31, b"a".to_vec(), false))
+            .collect(),
+        subdirs: vec![],
+    };
+    let mut disc = build_disc(root);
+    let mut icb = [0u8; 2048];
+    icb[0..2].copy_from_slice(&266u16.to_le_bytes());
+    icb[56..64].copy_from_slice(&(200u64 * 2048).to_le_bytes());
+    icb[212..216].copy_from_slice(&(200u32 * 8).to_le_bytes());
+    for i in 0..200u32 {
+        let at = 216 + i as usize * 8;
+        icb[at..at + 4].copy_from_slice(&2048u32.to_le_bytes());
+        icb[at + 4..at + 8].copy_from_slice(&(5000 + i).to_le_bytes());
+    }
+    disc.put(PART_START + 30, icb);
+
+    let out = TmpDir::new("shared_extents");
+    let res = clear_disc()
+        .extract_tree(
+            &mut disc,
+            out.path(),
+            &ExtractOptions::default(),
+            &crate::ctx::Ctx::default(),
+        )
+        .expect("extract");
+    assert_eq!(res.files.len(), 6);
+    assert_eq!(res.files.iter().filter(|f| f.complete).count(), 5);
+    assert!(!res.complete);
 }

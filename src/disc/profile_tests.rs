@@ -253,12 +253,17 @@ fn encryption_status_and_key_error_surface_numerically() {
     assert!(p.encrypted);
     assert_eq!(p.key_error, Some(aacs_code));
 
-    // AACS takes precedence: with BOTH errors set, the aacs code wins.
+    // With both errors set, the profile gives `protection_failure`'s.
     let mut both = test_disc();
     both.encrypted = true;
     both.aacs_error = Some(crate::error::Error::AacsVidUnavailable);
     both.css_error = Some(crate::error::Error::CssKeyMissing);
-    assert_eq!(both.profile().key_error, Some(aacs_code));
+    let both_code = both.protection_failure().map(|e| u32::from(e.code()));
+    assert_eq!(
+        both_code,
+        Some(u32::from(crate::error::Error::CssKeyMissing.code()))
+    );
+    assert_eq!(both.profile().key_error, both_code);
 
     // A CSS-only failure surfaces the css code.
     let mut css = test_disc();
@@ -284,4 +289,18 @@ fn serde_round_trip() {
     let json = serde_json::to_string(&profile).expect("serialize");
     let back: DiscProfile = serde_json::from_str(&json).expect("deserialize");
     assert_eq!(profile, back, "profile round-trips through serde");
+}
+
+// As the MKV muxer: the default moves off a commentary or descriptive first track.
+#[test]
+fn the_default_audio_skips_a_descriptive_first_track() {
+    let mut t = DiscTitle::empty();
+    t.streams = vec![
+        audio("eng", false, LabelPurpose::Descriptive, ""),
+        audio("eng", false, LabelPurpose::Normal, ""),
+    ];
+    let p = TitleProfile::from_title(&t, 0, true);
+    assert!(!p.audio[0].default && p.audio[1].default);
+    t.streams = vec![audio("eng", false, LabelPurpose::Commentary, "")];
+    assert!(TitleProfile::from_title(&t, 0, true).audio[0].default);
 }

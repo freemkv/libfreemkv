@@ -2950,3 +2950,236 @@ fn one_timeout_under_a_clip_head_loses_no_track() {
         assert_eq!(tracks(sectors, &[PART_START + 5000]), healthy, "{sectors}");
     }
 }
+
+#[test]
+fn xpl_depth_counts_elements_behind_a_comment_that_opens_with_gt() {
+    let block = format!(
+        "{}<!-->{}-->",
+        "<a>".repeat(MAX_XPL_DEPTH),
+        "</a>".repeat(MAX_XPL_DEPTH)
+    );
+    assert!(!xpl_depth_within_limit(&block.repeat(2)));
+}
+
+#[test]
+fn a_playlist_title_naming_an_absent_clip_is_logged() {
+    let xpl_titles = vec![XplTitle {
+        number: 1,
+        name: "T".to_string(),
+        duration_secs: 10.0,
+        clips: vec![xpl_clip("gone.evo", 0.0, None)],
+        chapters: vec![],
+        complete: true,
+    }];
+    let mut disc = MemDisc::new();
+    let set = std::collections::HashSet::new();
+    let (titles, events) = crate::testlog::capture(|| {
+        compose_xpl_titles(&mut disc, &xpl_titles, &two_clip_extents(), &set, None)
+            .expect("compose")
+    });
+    assert!(titles.is_empty());
+    assert!(
+        events
+            .iter()
+            .any(|e| e.level == tracing::Level::WARN && e.field("clip") == Some("\"gone.evo\"")),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn an_unparsed_playlist_is_logged() {
+    for xpl in ["<a><b></a>".to_string(), "<n>".repeat(MAX_XPL_DEPTH + 1)] {
+        let (titles, events) = crate::testlog::capture(|| parse_xpl_titles(xpl.as_bytes()));
+        assert!(titles.is_empty());
+        let warns = events.iter().filter(|e| e.level == tracing::Level::WARN);
+        assert_eq!(warns.count(), 1, "{events:?}");
+    }
+}
+
+#[test]
+fn an_xpl_title_name_loses_its_control_characters() {
+    let xpl = r#"<Playlist><TitleSet><Title titleNumber="1" displayName="A&#x9B;2J">
+        <PrimaryAudioVideoClip src="a.evo"/></Title></TitleSet></Playlist>"#;
+    assert_eq!(parse_xpl_titles(xpl.as_bytes())[0].name, "A2J");
+}
+
+#[test]
+fn the_highest_numbered_playlist_is_used() {
+    let mut disc = MemDisc::new();
+    let files = ["VPLST090.XPL", "VPLST100.XPL", "VPLST.XPL"]
+        .iter()
+        .enumerate()
+        .map(|(i, n)| file_with(n, 40 + i as u32, 4000 + i as u32 * 10, b"x".to_vec(), true))
+        .collect();
+    let root = DirSpec {
+        name: String::new(),
+        icb_lba: 10,
+        dir_data_lba: 11,
+        files: Vec::new(),
+        subdirs: vec![DirSpec {
+            name: "ADV_OBJ".to_string(),
+            icb_lba: 30,
+            dir_data_lba: 31,
+            files,
+            subdirs: vec![],
+        }],
+    };
+    build_udf_skeleton(&mut disc, 10);
+    lay_dir(&mut disc, &root);
+    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    assert_eq!(playlist_name(&udf), Some("VPLST100.XPL"));
+}
+
+// `HVDVD_TS/` holding `evos` (name, sectors, data LBA) and a VTI listing `order`.
+fn make_hddvd_fs_vti(
+    disc: &mut MemDisc,
+    order: &[&str],
+    evos: &[(&str, u32, u32)],
+) -> crate::udf::UdfFs {
+    let mut files: Vec<_> = evos
+        .iter()
+        .enumerate()
+        .map(|(i, (name, sectors, data_lba))| {
+            let size = u64::from(*sectors) * 2048;
+            file(name, 100 + i as u32, *data_lba, size, true)
+        })
+        .collect();
+    files.push(file_with(
+        "HVA00001.VTI",
+        90,
+        4000,
+        synthetic_vti(order),
+        true,
+    ));
+    lay_hddvd_clips(disc, files);
+    crate::udf::read_filesystem(disc).expect("fs")
+}
+
+#[test]
+fn a_feature_part_missing_from_the_disc_is_not_composed_around() {
+    let mut disc = MemDisc::new();
+    let udf = make_hddvd_fs_vti(
+        &mut disc,
+        &["FEATURE_1.EVO", "FEATURE_2.EVO"],
+        &[("FEATURE_1.EVO", 200, 5000)],
+    );
+    let (titles, events) =
+        crate::testlog::capture(|| Disc::scan_hddvd_titles(&mut disc, &udf, None).expect("scan"));
+    assert!(titles.iter().all(|t| t.playlist != "FEATURE"));
+    assert!(titles.iter().any(|t| t.playlist == "FEATURE_1.EVO"));
+    assert!(
+        events.iter().any(
+            |e| e.level == tracing::Level::WARN && e.field("clip") == Some("\"feature_2.evo\"")
+        ),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_feature_part_named_twice_is_used_once() {
+    let mut disc = MemDisc::new();
+    let udf = make_hddvd_fs_vti(
+        &mut disc,
+        &["FEATURE_1.EVO", "FEATURE_1.EVO"],
+        &[("FEATURE_1.EVO", 200, 5000)],
+    );
+    let titles = Disc::scan_hddvd_titles(&mut disc, &udf, None).expect("scan");
+    let feature = titles.iter().find(|t| t.playlist == "FEATURE");
+    let feature = feature.expect("composed feature");
+    assert_eq!(feature.extents.len(), 1);
+    assert_eq!(feature.size_bytes, 200 * 2048);
+}
+
+#[test]
+fn composed_titles_hold_a_bounded_number_of_extents() {
+    let extents: Vec<Extent> = (0..1000)
+        .map(|i| Extent {
+            start_lba: i + 1,
+            sector_count: 1,
+        })
+        .collect();
+    let clip_extents: BTreeMap<String, (String, u64, Vec<Extent>)> = BTreeMap::from([(
+        "a.evo".to_string(),
+        ("A.EVO".to_string(), 1000u64 * 2048, extents),
+    )]);
+    let xpl_titles: Vec<XplTitle> = (0..10)
+        .map(|number| XplTitle {
+            number,
+            name: String::new(),
+            duration_secs: 3.0,
+            clips: vec![xpl_clip("a.evo", 0.0, None)],
+            chapters: vec![],
+            complete: true,
+        })
+        .collect();
+    let mut disc = MemDisc::new();
+    let set = std::collections::HashSet::new();
+    let titles =
+        compose_xpl_titles(&mut disc, &xpl_titles, &clip_extents, &set, None).expect("compose");
+    let held: usize = titles.iter().map(|t| t.extents.len()).sum();
+    assert!(!titles.is_empty());
+    assert!(held <= 4096, "{held}");
+}
+
+#[test]
+fn an_unreadable_chunk_does_not_end_the_evo_probe() {
+    let mut disc = MemDisc::new();
+    disc.put_bytes(100_000 + 512, &synthetic_evo());
+    let mut src = FaultyDisc::new(disc, &[100_000], bad_sector, 0);
+    let ext = [Extent {
+        start_lba: 100_000,
+        sector_count: 1024,
+    }];
+    let streams = probe_evo_streams(&mut src, &ext, None).expect("probe");
+    assert!(
+        streams
+            .iter()
+            .any(|s| matches!(s, Stream::Video(v) if v.codec == Codec::H264)),
+        "{streams:?}"
+    );
+}
+
+#[test]
+fn an_unsupported_audio_stream_is_reported() {
+    let mut evo = synthetic_evo();
+    let end = evo.split_off(evo.len() - 4);
+    evo.extend_from_slice(&pes(0xBD, &[0x88, 1, 0, 0, 0x7F, 0xFE, 0x80, 0x01]));
+    evo.extend_from_slice(&end);
+    let mut disc = MemDisc::new();
+    disc.put_bytes(100_000, &evo);
+    let ext = [Extent {
+        start_lba: 100_000,
+        sector_count: 1,
+    }];
+    let (streams, events) =
+        crate::testlog::capture(|| probe_evo_streams(&mut disc, &ext, None).expect("probe"));
+    assert_eq!(streams.len(), 3, "{streams:?}");
+    assert!(
+        events.iter().any(|e| e.level == tracing::Level::WARN
+            && e.field("streams").is_some_and(|s| s.contains("bd:88"))),
+        "{events:?}"
+    );
+}
+
+// With the largest EVO unread the "clear" answer rests on the small ones: it stands, and
+// the log says so.
+#[test]
+fn a_clear_verdict_without_the_largest_evo_is_logged() {
+    let verdict = |at: &[u32]| {
+        let mut disc = MemDisc::new();
+        let udf = make_hddvd_fs(
+            &mut disc,
+            &[("FEATURE_1.EVO", 300, 5000), ("TRAILER.EVO", 60, 12000)],
+        );
+        let mut src = FaultyDisc::new(disc, at, bad_sector, 0);
+        let (clear, events) =
+            crate::testlog::capture(|| hddvd_content_scrambled(&mut src, &udf).expect("verdict"));
+        let warned = events
+            .iter()
+            .any(|e| e.level == tracing::Level::WARN && e.target == "freemkv::disc");
+        (clear, warned)
+    };
+    assert_eq!(verdict(&[]), (Some(false), false));
+    let windows = [PART_START + 5000 + 100, PART_START + 5000 + 200];
+    assert_eq!(verdict(&windows), (Some(false), true));
+}

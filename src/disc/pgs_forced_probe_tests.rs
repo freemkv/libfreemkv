@@ -1849,3 +1849,52 @@ fn the_evidence_cache_is_bounded() {
     memoise(&mut cache, (0, 1, 0x1200), seen(7), 3);
     assert_eq!(cache[&(0, 1, 0x1200)].evidence.displays, 7);
 }
+
+#[test]
+fn a_promoted_track_calls_itself_forced() {
+    let qualifier_after = |before| {
+        let mut title = pgs_title(0x1200, false);
+        if let Stream::Subtitle(s) = &mut title.streams[0] {
+            s.qualifier = before;
+        }
+        apply_verdicts(&mut title, &HashMap::from([(0x1200u16, true)]));
+        match &title.streams[0] {
+            Stream::Subtitle(s) => (s.forced, s.qualifier),
+            _ => unreachable!(),
+        }
+    };
+    assert_eq!(
+        qualifier_after(LabelQualifier::None),
+        (true, LabelQualifier::Forced)
+    );
+    assert_eq!(
+        qualifier_after(LabelQualifier::Sdh),
+        (true, LabelQualifier::Sdh)
+    );
+}
+
+// 300 extents; the track is forced in the first and not from the 200th on. The read budget
+// must reach the second shape.
+#[test]
+fn a_title_of_many_extents_is_sampled_to_its_end() {
+    let pid = 0x1200u16;
+    // A sample window sits in the middle of its extent: 990 sectors in.
+    let shape = |first_extent: u32, forced| TrackShape {
+        pid,
+        first_sector: first_extent * 3000 + 990,
+        period_sectors: 3000,
+        count: 100,
+        forced,
+    };
+    let mut reader = SyntheticClipReader::new(vec![shape(0, true), shape(200, false)]);
+    let mut title = pgs_title(pid, false);
+    title.extents = (0..300)
+        .map(|i| Extent {
+            start_lba: i * 3000,
+            sector_count: 3000,
+        })
+        .collect();
+    probe_and_set_forced(&mut reader, &mut title, &mut ForcedProbeCache::new(), None);
+    assert!(reader.reads.iter().any(|&(lba, _)| lba >= 200 * 3000));
+    assert!(!forced_flag(&title, pid));
+}
