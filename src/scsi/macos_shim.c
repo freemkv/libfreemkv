@@ -641,6 +641,9 @@ static volatile int32_t g_last_open_kr;
 // Selftest only: an unresolved BSD selector resolves to a stand-in service.
 static volatile int g_selftest_fake_optical;
 
+// Registry ID of the drive this process holds exclusively, 0 for none. Read without the lock.
+static uint64_t g_held_id;
+
 int32_t shim_last_open_kr(void) { return g_last_open_kr; }
 
 // Unmounts begun by shim_open; the selftests check that a quick open begins none.
@@ -753,6 +756,8 @@ static int shim_open(const char *selector, const volatile uint8_t *cancel, int q
         &g_handle.plugin, &score);
     diagnostic_result("IOCreatePlugInInterfaceForService", kr);
     diagnostic("plugin_present=%d score=%d", g_handle.plugin != NULL, (int)score);
+    uint64_t held_id = 0;
+    IORegistryEntryGetRegistryEntryID(svc, &held_id);
     IOObjectRelease(svc);
 
     if (kr != KERN_SUCCESS || !g_handle.plugin) {
@@ -798,6 +803,7 @@ static int shim_open(const char *selector, const volatile uint8_t *cancel, int q
     }
 
     g_handle.exclusive = 1;
+    __atomic_store_n(&g_held_id, held_id, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_handle_lock);
 
     // Claim the disk now that we hold the drive, so DA can't remount it during
@@ -852,6 +858,7 @@ void shim_close(void) {
         g_handle.plugin = NULL;
     }
     g_handle.exclusive = 0;
+    __atomic_store_n(&g_held_id, 0, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_handle_lock);
 }
 
@@ -926,6 +933,12 @@ int shim_execute(const unsigned char *cdb, unsigned char cdb_len,
 // Guide": Media Objects / media arrival and removal). So the presence of an
 // IOMedia whose "BSD Name" is the requested device IS the presence of a disc.
 //
+// Whether the optical service `svc` has a medium.
+static int media_result(io_service_t svc) {
+    char bsd_name[32] = {0};
+    return bdsvc_to_bsd_name(svc, bsd_name, sizeof(bsd_name)) && bsd_name[0] ? 1 : 0;
+}
+
 // Returns 1 (media present), 0 (no media), or -1 (IOKit unavailable).
 int shim_media_present(const char *selector) {
     mach_port_t mp;
@@ -935,10 +948,9 @@ int shim_media_present(const char *selector) {
     if (parse_registry_id_selector(selector, &registry_id)) {
         io_service_t svc = find_bdsvc_by_registry_id(mp, registry_id);
         if (!svc) return 0;
-        char bsd_name[32] = {0};
-        int has_media = bdsvc_to_bsd_name(svc, bsd_name, sizeof(bsd_name));
+        int result = media_result(svc);
         IOObjectRelease(svc);
-        return has_media && bsd_name[0] ? 1 : 0;
+        return result;
     }
 
     CFMutableDictionaryRef matching = IOServiceMatching("IOMedia");
@@ -1210,4 +1222,18 @@ __attribute__((visibility("hidden"))) int shim_selftest_obtain_busy(int quick, c
     int rc = obtain_exclusive(&g_selftest_device, quick, cancel, &kr);
     if (rc == SHIM_CANCELLED) return rc;
     return kr == kIOReturnExclusiveAccess ? g_selftest_obtain_attempts : 0;
+}
+
+// Runs the media question on the registry root, as a drive held by this process when `held`.
+__attribute__((visibility("hidden"))) int shim_selftest_media_of_root(int held) {
+    io_registry_entry_t root = IORegistryGetRootEntry(MACH_PORT_NULL);
+    if (!root) return -1;
+    uint64_t saved = __atomic_load_n(&g_held_id, __ATOMIC_ACQUIRE);
+    uint64_t id = 0;
+    if (held) IORegistryEntryGetRegistryEntryID(root, &id);
+    __atomic_store_n(&g_held_id, id, __ATOMIC_RELEASE);
+    int rc = media_result(root);
+    __atomic_store_n(&g_held_id, saved, __ATOMIC_RELEASE);
+    IOObjectRelease(root);
+    return rc;
 }

@@ -85,10 +85,23 @@ fn css_no_key_codes_split_disc_level_from_skippable() {
 
 // A stop maps to Interrupted, not the 6xxx InvalidData arm it sits inside.
 #[test]
-fn halted_maps_to_interrupted() {
-    let e: std::io::Error = Error::Halted.into();
-    assert_eq!(e.kind(), std::io::ErrorKind::Interrupted);
-    assert!(is_halt(&e));
+fn a_stop_ends_a_std_read_loop() {
+    // Stopped on the first call; a retry would find the end of the stream.
+    struct StopOnce(u32);
+    impl std::io::Read for StopOnce {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            self.0 += 1;
+            if self.0 == 1 {
+                Err(Error::Halted.into())
+            } else {
+                Ok(0)
+            }
+        }
+    }
+    let mut source = StopOnce(0);
+    let e = std::io::Read::read_exact(&mut source, &mut [0; 4]).expect_err("a stop is an error");
+    assert!(is_halt(&e), "{e}");
+    assert_eq!(source.0, 1, "the stop is not retried");
 }
 
 // Every whole-disc key code, and only those, is disc-level.
@@ -100,6 +113,12 @@ fn disc_level_no_key_covers_every_documented_code() {
         Error::KeyServiceUnavailable,
         Error::KeyServiceUnauthorized,
         Error::KeyServiceRateLimited,
+        Error::AacsKeyFileUnreadable,
+        Error::AacsNoHostCert { path: "p".into() },
+        Error::AacsNoUsableHostCert,
+        Error::AacsHostCertRejected,
+        Error::AacsVidUnavailable,
+        Error::AacsBusKeyUnavailable,
     ] {
         let io: std::io::Error = e.into();
         assert!(is_disc_level_no_key(&io), "{io}");

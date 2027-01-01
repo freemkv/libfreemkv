@@ -191,6 +191,21 @@ fn normalize_device_path(path: &str) -> String {
     format!("\\\\.\\{}", path)
 }
 
+// Win32 code of a failed open -> Error.
+fn map_open_error(err: &std::io::Error, path: &str) -> Error {
+    let path = path.to_string();
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        Error::DevicePermission { path }
+    } else {
+        Error::DeviceNotFound { path }
+    }
+}
+
+// The largest transfer for what the adapter reports. 0 = not reported.
+fn transfer_limit(max_length: u32, _max_pages: u32) -> usize {
+    (max_length as usize).max(WINDOWS_MIN_TRANSFER_BYTES)
+}
+
 impl SptiTransport {
     pub fn open(device: &Path) -> Result<Self> {
         let dev_str = device.to_str().ok_or_else(|| Error::DeviceNotFound {
@@ -217,15 +232,7 @@ impl SptiTransport {
             // Map last-os-error → Error variant; don't embed English hints
             // in the path field (the CLI handles localization).
             let err = std::io::Error::last_os_error();
-            return Err(if err.kind() == std::io::ErrorKind::PermissionDenied {
-                Error::DevicePermission {
-                    path: dev_str.to_string(),
-                }
-            } else {
-                Error::DeviceNotFound {
-                    path: dev_str.to_string(),
-                }
-            });
+            return Err(map_open_error(&err, dev_str));
         }
 
         let (max_transfer, alignment_mask) = query_adapter_descriptor(handle);
@@ -253,19 +260,29 @@ pub(super) fn list_drives() -> Vec<super::DriveInfo> {
 
     let mut drives = Vec::new();
     for path in candidate_paths(names, &letters) {
-        match probe(&path) {
-            Ok(Some(mut drive)) => {
-                drive.display_name = display_name(&drive.path, &letters);
-                drives.push(drive);
-            }
-            Ok(None) => tracing::info!(path = %path, "skipping non-optical device"),
-            Err(e) => {
-                tracing::warn!(path = %path, error = %e, "skipping optical device that did not answer")
-            }
-        }
+        let Some(mut drive) = listed(&path, probe(&path)) else {
+            continue;
+        };
+        drive.display_name = display_name(&drive.path, &letters);
+        drives.push(drive);
     }
     drives.sort_by_key(|drive| sort_key(&drive.path, &drive.display_name));
     drives
+}
+
+// The list entry for a probed candidate.
+fn listed(path: &str, probed: Result<Option<super::DriveInfo>>) -> Option<super::DriveInfo> {
+    match probed {
+        Ok(Some(drive)) => Some(drive),
+        Ok(None) => {
+            tracing::info!(path = %path, "skipping non-optical device");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(path = %path, error = %e, "skipping optical device that did not answer");
+            None
+        }
+    }
 }
 
 /// Every `CdRomN` device, plus each optical letter whose `CdRomN` is not among them.
@@ -478,11 +495,12 @@ fn query_adapter_descriptor(handle: isize) -> (usize, u32) {
         && bytes_returned as usize
             >= std::mem::offset_of!(StorageAdapterDescriptor, MaximumTransferLength)
                 + std::mem::size_of::<u32>();
-    let max_transfer = if !max_valid || desc.MaximumTransferLength == 0 {
-        WINDOWS_MIN_TRANSFER_BYTES
+    let max_length = if max_valid {
+        desc.MaximumTransferLength
     } else {
-        (desc.MaximumTransferLength as usize).max(WINDOWS_MIN_TRANSFER_BYTES)
+        0
     };
+    let max_transfer = transfer_limit(max_length, 0);
 
     // AlignmentMask sits at offset 16; only trust it if the reply is long
     // enough. Otherwise assume 0 (no alignment requirement).

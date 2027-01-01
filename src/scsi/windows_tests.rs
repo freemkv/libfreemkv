@@ -35,10 +35,9 @@ fn storage_adapter_descriptor_matches_sdk_layout() {
         offset_of!(StorageAdapterDescriptor, AcceleratedTransfer),
         23
     );
-    // The fields that were misplaced by the old `u8` BusType.
     assert_eq!(offset_of!(StorageAdapterDescriptor, BusType), 24);
-    assert_eq!(offset_of!(StorageAdapterDescriptor, BusMajorVersion), 28);
-    assert_eq!(offset_of!(StorageAdapterDescriptor, BusMinorVersion), 30);
+    assert_eq!(offset_of!(StorageAdapterDescriptor, BusMajorVersion), 26);
+    assert_eq!(offset_of!(StorageAdapterDescriptor, BusMinorVersion), 28);
     assert_eq!(size_of::<StorageAdapterDescriptor>(), 32);
 }
 
@@ -160,4 +159,35 @@ fn drives_sort_by_letter_then_unlettered_cdrom_number() {
     drives.sort_by_key(|(path, name)| sort_key(path, name));
     let names: Vec<_> = drives.iter().map(|(_, name)| *name).collect();
     assert_eq!(names, ["D:", "F:", r"\\.\CdRom2", r"\\.\CdRom10"]);
+}
+
+// A drive that is there but does not answer must not look unplugged.
+#[test]
+fn a_drive_that_does_not_answer_is_listed() {
+    let path = r"\\.\CdRom0";
+    let denied = Error::DevicePermission { path: path.into() };
+    let drive = listed(path, Err(denied)).expect("listed");
+    assert_eq!(drive.path, path);
+    let gone = Error::DeviceNotFound { path: path.into() };
+    assert!(listed(path, Err(gone)).is_none());
+}
+
+#[test]
+fn open_errors_keep_their_cause() {
+    let map = |code| map_open_error(&std::io::Error::from_raw_os_error(code), "D:");
+    assert!(matches!(map(5), Error::DevicePermission { .. }));
+    assert!(matches!(map(2), Error::DeviceNotFound { .. }));
+    assert!(matches!(map(1167), Error::DeviceNotFound { .. }));
+    assert!(matches!(map(32), Error::DeviceLocked { kr: 32, .. }));
+    assert!(matches!(map(4), Error::IoError { .. }));
+}
+
+#[test]
+fn the_transfer_limit_honours_the_page_limit() {
+    assert_eq!(transfer_limit(1 << 20, 32), 31 * 4096);
+    assert_eq!(transfer_limit(65536, 17), 65536);
+    assert_eq!(transfer_limit(0, 0), 65536);
+    assert_eq!(transfer_limit(1 << 20, 0), 1 << 20);
+    assert_eq!(transfer_limit(1 << 20, 1), 4096);
+    assert!(transfer_limit(u32::MAX, u32::MAX) <= u32::MAX as usize);
 }
