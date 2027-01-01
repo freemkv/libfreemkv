@@ -15,9 +15,9 @@ fn clean(program: &str, dir: &Path) -> Command {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_NAME", "t")
-        .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
         .env("GIT_COMMITTER_NAME", "t")
-        .env("GIT_COMMITTER_EMAIL", "t@example.invalid");
+        .env("GIT_COMMITTER_EMAIL", "t@example.com");
     c
 }
 
@@ -63,7 +63,7 @@ fn passes(repo: &Path, bin: &Path, reply: &str, status: u8) -> bool {
         .env("FAKE_REPLY", bin.join("reply"))
         .env("FAKE_STATUS", status.to_string())
         .env("GH_TOKEN", "t")
-        .env("GITHUB_API_URL", "http://api.invalid")
+        .env("GITHUB_API_URL", "http://api.example.com")
         .env("GITHUB_REPOSITORY", "o/r")
         .env("GITHUB_REF_NAME", "dev")
         .env(
