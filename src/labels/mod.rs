@@ -825,6 +825,13 @@ pub(crate) fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle]) {
                         } else if label.codec_hint.is_empty() {
                             // Only a variant.
                             generate_audio_label(&a.codec, channels, a.secondary)
+                        } else if a.secondary
+                            && a.codec == Codec::DtsHdHr
+                            && AsciiFolded(&label.codec_hint).contains("dts express")
+                        {
+                            // Coding type 0xA2, which shares its codec with DTS-HD HR: only the
+                            // hint has the stream's own name.
+                            std::borrow::Cow::Owned(label.codec_hint.clone())
                         } else if !codec_hint_consistent(&label.codec_hint, &a.codec) {
                             // Hint contradicts the stream (mis-bound / shuffled):
                             // derive from the stream itself.
@@ -1031,8 +1038,8 @@ fn codec_hint_consistent(hint: &str, codec: &crate::disc::Codec) -> bool {
     let says_lpcm = h.contains("pcm");
     let says_atmos = h.contains("atmos");
     // DTS:X is an object-audio extension carried on a DTS-HD MA (or HR) core,
-    // as Atmos rides TrueHD/DD+. The spec Codec enum has no DtsX variant, so a
-    // correctly-authored hint must be judged consistent with its carrier.
+    // as Atmos rides TrueHD/DD+. The spec Codec enum has no DtsX variant, so a correctly
+    // authored hint must be judged consistent with its carrier, and with no other DTS stream.
     let says_dtsx = h.contains("dts:x") || h.contains("dts-x") || h.contains("dtsx");
 
     let names_family =
@@ -1056,7 +1063,7 @@ fn codec_hint_consistent(hint: &str, codec: &crate::disc::Codec) -> bool {
         Codec::Ac3 => says_ac3,
         Codec::DtsHdMa => says_dts_ma || says_dtsx,
         Codec::DtsHdHr => says_dts_hr || says_dtsx,
-        Codec::Dts => says_dts,
+        Codec::Dts => says_dts && !says_dtsx,
         Codec::Lpcm => says_lpcm,
         // Unknown / other stream codec — don't second-guess the parser's hint.
         _ => true,
