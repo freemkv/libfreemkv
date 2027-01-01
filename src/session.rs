@@ -664,7 +664,7 @@ fn read_units(
         Err(e) if crate::keys::evidence::fatal_read_of(reader, &e) => Err(e),
         Err(e) => {
             tracing::warn!(target: "freemkv::scan", phase = "folder_verdict", lba,
-                error = %e, "folder content cannot be read here; not sampled");
+                error = %e, "content cannot be read here; not sampled");
             Ok(None)
         }
     }
@@ -709,6 +709,21 @@ fn sample_run(
         }
     }
     Ok(seen)
+}
+
+// What the content of the run `(start sector, sectors)`, on its file's unit grid, shows:
+// ciphertext, clear content, or nothing.
+pub(crate) fn judge_run(
+    reader: &mut dyn SectorSource,
+    run: (u32, u32),
+    format: crate::disc::ContentFormat,
+    halt: Option<&Halt>,
+) -> Result<Option<bool>> {
+    Ok(match sample_run(reader, run, format, true, halt)? {
+        Sample::Encrypted => Some(true),
+        Sample::Clear => Some(false),
+        Sample::Nothing => None,
+    })
 }
 
 // `true` unless the content is shown to be clear: the head of the main title's first extent,
