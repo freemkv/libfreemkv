@@ -383,6 +383,13 @@ pub(crate) fn reports_power_on(e: &Error) -> bool {
         .is_some_and(|s| s.is_unit_attention() && s.asc == ASC_RESET_OCCURRED && s.ascq == 0x01)
 }
 
+/// 06/28, NOT READY TO READY CHANGE, MEDIUM MAY HAVE CHANGED: the disc may be another one.
+#[cfg(feature = "rip")]
+pub(crate) fn reports_medium_change(e: &Error) -> bool {
+    e.scsi_sense()
+        .is_some_and(|s| s.is_unit_attention() && s.asc == ASC_MEDIUM_MAY_HAVE_CHANGED)
+}
+
 /// What [`ScsiTransport::prepare`] says, once, after a drive that had left the bus was opened
 /// again: 06/29/00. The drive's own report went to the system, which was there first.
 #[cfg(any(target_os = "linux", target_os = "macos"))]

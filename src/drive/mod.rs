@@ -117,6 +117,8 @@ pub struct Drive {
     session_events: u32,
     /// A reset the drive reported was logged.
     reset_logged: bool,
+    /// A changed disc, reported to a command that returns no error. The next READ gives it.
+    untold_change: Option<crate::scsi::ScsiSense>,
     /// Commands that failed at the transport through [`Drive::dispatch`]; `init`
     /// compares it across the unlock to leave a just-faulted drive alone (#75).
     transport_faults: u64,
@@ -305,6 +307,7 @@ impl Drive {
             power_events: 0,
             session_events: 0,
             reset_logged: false,
+            untold_change: None,
             transport_faults: 0,
             bus_stage: crate::sector::bus_removal::BusStage::Passthrough,
             bus_gate: None,
@@ -576,6 +579,13 @@ impl Drive {
         let read = is_read_class(cdb);
         if read {
             self.ensure_set_up()?;
+            if let Some(sense) = self.untold_change.take() {
+                return Err(Error::ScsiError {
+                    opcode: cdb[0],
+                    status: crate::scsi::SCSI_STATUS_CHECK_CONDITION,
+                    sense: Some(sense),
+                });
+            }
         }
         let mut r = self.dispatch(cdb, dir, buf, timeout_ms, token.as_ref());
         if read {
@@ -636,6 +646,13 @@ impl Drive {
             }
         }
         Ok(false)
+    }
+
+    // The drive reports a changed disc once: keep it where the command cannot return it.
+    fn keep_change(&mut self, e: &Error) {
+        if crate::scsi::reports_medium_change(e) {
+            self.untold_change = e.scsi_sense().copied();
+        }
     }
 
     // The PER bit as the drive has it now; `None` without a readable error-recovery page.
@@ -1174,6 +1191,8 @@ impl Drive {
         if r.is_err() && was_lost {
             self.setup = Setup::Lost;
         }
+        // A scan follows, and reads the disc that is there now.
+        self.untold_change = None;
         r
     }
 
@@ -1796,6 +1815,8 @@ impl Drive {
     /// SET CD SPEED "use the drive's maximum" sentinel (0xFFFF KB/s per MMC).
     pub const SPEED_MAX_KBPS: u16 = 0xFFFF;
 
+    /// Ask for a read speed. Best-effort: an error is logged. A changed disc reported here is
+    /// given by the next read.
     pub fn set_speed(&mut self, speed_kbs: u16) {
         // SET STREAMING first: DVD and BD drives honour it where they ignore SET CD SPEED.
         let (cdb, mut desc) = crate::scsi::build_set_streaming(speed_kbs);
@@ -1805,6 +1826,7 @@ impl Drive {
             if matches!(e, Error::Halted) {
                 return;
             }
+            self.keep_change(&e);
             tracing::warn!(target: "freemkv::drive", error = %e, "SET STREAMING not accepted");
             // #75: nothing more to a bus that just faulted.
             if e.is_scsi_transport_failure() {
@@ -1818,6 +1840,7 @@ impl Drive {
             if matches!(e, Error::Halted) {
                 return;
             }
+            self.keep_change(&e);
             tracing::warn!(target: "freemkv::drive", error = %e, "SET CD SPEED failed");
         }
     }
@@ -1843,6 +1866,8 @@ impl Drive {
     pub(crate) fn raise_speed(&mut self) -> Result<Option<u32>> {
         let faults_before = self.transport_faults;
         self.set_speed(Self::SPEED_MAX_KBPS);
+        // A scan follows, and reads the disc that is there now.
+        self.untold_change = None;
         let mut kbs = None;
         if self.transport_faults == faults_before {
             kbs = self.read_speed_kbs();
@@ -1855,7 +1880,8 @@ impl Drive {
     }
 
     /// Lock the tray so the disc cannot be ejected during a rip. After a Stop it
-    /// sends nothing and leaves the tray unlocked.
+    /// sends nothing and leaves the tray unlocked. A changed disc reported here is given by the
+    /// next read.
     pub fn lock_tray(&mut self) {
         // SS-5 MMC-6 Table 329: Persistent 0, Prevent 1 = "Prevent State shall be set (Locked)".
         let prevent = [
@@ -1874,6 +1900,7 @@ impl Drive {
         match self.exec(&prevent, crate::scsi::DataDirection::None, &mut buf, 5_000) {
             Err(Error::Halted) => {}
             Err(e) => {
+                self.keep_change(&e);
                 tracing::warn!(target: "freemkv::drive", error = %e, "PREVENT MEDIUM REMOVAL failed")
             }
             Ok(_) => {}
