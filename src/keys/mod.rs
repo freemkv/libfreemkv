@@ -900,7 +900,7 @@ impl KeyRing {
             if !inner.random_access() {
                 return Err(Self::caller_bug("decrypting reader over a prefetcher"));
             }
-            if aacs_unkeyed(disc) {
+            if disc.needs_key_lookup() {
                 // A BD file's unit grid runs across its extents (KS-1), which only the
                 // file list gives.
                 let keyless = if disc.content_format == ContentFormat::BdTs {
@@ -997,7 +997,7 @@ impl KeyRing {
             if !inner.random_access() {
                 return Err(Self::caller_bug("decrypting reader over a prefetcher"));
             }
-            if aacs_unkeyed(disc) {
+            if disc.needs_key_lookup() {
                 let keyless = Self::keyless_for_image(disc, &mut inner, halt, true)?;
                 let mut reader = keyless.decrypting(inner, None, StopKind::Image, false)?;
                 reader.hidden_streams = keyless.0.hidden_streams;
@@ -1100,12 +1100,6 @@ pub fn check_decryptable(
     }
 }
 
-// Whether `disc` holds AACS content that a set with no AACS key would hand out as ciphertext.
-// Not a DVD: its content is CSS, whatever AACS folder it carries.
-fn aacs_unkeyed(disc: &Disc) -> bool {
-    disc.aacs.is_some() && disc.content_format != ContentFormat::DvdPs
-}
-
 /// The disc-wide gate with no AACS set: `Ok` for a clear disc, a cracked CSS disc or any
 /// other DVD, else the typed refusal. `raw` always passes. An AACS disc (`aacs` set) refuses
 /// with the scan's handshake or key-service failure when it recorded one, else `NoDiscKey`.
@@ -1140,9 +1134,9 @@ pub(crate) fn disc_gate(disc: &Disc, raw: bool) -> Result<()> {
         }
         return Err(key_service_or_no_key(disc));
     }
-    // Encrypted with neither state (the title-key file unread): refuse, a key-service
-    // failure keeping its own verdict ("retry / fix the token", not "no key").
-    // Per-title keys (DVD CSS) are cracked later, so a stray AACS dir there is not refused.
+    // Encrypted with neither state (the title-key file unread): refuse, a key-service failure
+    // keeping its own verdict. A scanned DVD returned above; `keys_per_title` passes a `Disc`
+    // built by hand that is a DVD by its format only.
     if disc.encrypted && !disc.keys_per_title() {
         return Err(recorded_key_service_error(disc).unwrap_or_else(|| {
             if disc.aacs_error.is_some() {
