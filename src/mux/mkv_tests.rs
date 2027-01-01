@@ -5593,7 +5593,7 @@ fn chapters_fixup_without_offset_is_an_error() {
     )
     .unwrap();
     m.write_frame(0, 0, true, &[0x65, 1], None, None).unwrap();
-    m.chapters_offset = None;
+    m.element_offsets.retain(|&(id, _)| id != ebml::CHAPTERS);
     let e = m.finish().unwrap_err();
     assert_eq!(
         crate::error::error_code(&e),

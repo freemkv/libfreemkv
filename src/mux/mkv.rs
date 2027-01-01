@@ -45,7 +45,7 @@ use fixups::{
     ChannelFixup, ChannelSource, ChannelTally, FlagInterlacedFixup, FrameRateFixup, PgsForcedFixup,
     is_generated_truehd_name, uint_len,
 };
-use state::{CuePoint, SeekPositionFixup, TrackMap};
+use state::{CuePoint, TrackMap};
 pub use track::MkvTrack;
 pub(crate) use track::{fit_refusal, is_mappable, language_or_und};
 
@@ -159,17 +159,13 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// list is full. Until then the block carries the cap: a seek back here would flush the
     /// write buffer for every subtitle.
     subtitle_ends: Vec<(u64, u64)>,
-    seek_fixups: Vec<SeekPositionFixup>,
-    /// Absolute file offset of the CUES SeekHead entry (a fixed 21-byte Seek
-    /// element). When `finish()` writes no Cues element (zero cue points), this
-    /// entry is overwritten with a Void so the SeekHead carries no pointer to a
-    /// non-existent / wrong element.
-    cues_seek_entry_pos: Option<u64>,
-    /// As `cues_seek_entry_pos`, for the Tags entry (no Tags without a duration).
-    tags_seek_entry_pos: Option<u64>,
-    info_offset: u64,
-    tracks_offset: u64,
-    chapters_offset: Option<u64>,
+    /// Per SeekHead entry: the ID it points at and the absolute file offset of its 8-byte
+    /// SeekPosition value.
+    seek_fixups: Vec<(u32, u64)>,
+    /// `(ID, offset in the Segment)` of each element written that the SeekHead can point
+    /// at. `finish()` voids the entry of one that is missing: Cues without a cue point, Tags
+    /// without a duration.
+    element_offsets: Vec<(u32, u64)>,
     /// Total payload bytes muxed PER TRACK (index = track_idx). Used to emit a
     /// per-track `BPS` statistics tag (bytes*8/duration) at finalize so Windows
     /// shows a bitrate for every track, not just CBR audio.
@@ -256,6 +252,12 @@ const CODEC_PRIVATE_RESERVE: usize = 128;
 // Bytes of a FieldOrder element with a 1-byte value (ID 0x9D, size, value).
 const FIELD_ORDER_LEN: usize = 3;
 
+// Write an element with a 1-byte value that may be corrected later; the value's file offset.
+fn write_byte_at<W: Write + Seek>(w: &mut W, id: u32, value: u8) -> io::Result<u64> {
+    ebml::write_uint(w, id, value.into())?;
+    Ok(w.stream_position()? - 1)
+}
+
 // TimestampScale: nanoseconds per Matroska timestamp tick. 0.1 ms (100_000 ns) avoids
 // collisions the classic 1 ms scale causes for B-frame-reordered video and TrueHD's 0.833 ms
 // AUs.
@@ -330,7 +332,8 @@ impl<W: Write + Seek> MkvMuxer<W> {
 
         // SeekHead with fixed-width SeekPosition placeholders.
         // Order: Info, Tracks, [Chapters], Cues, Tags.
-        let mut seek_fixups: Vec<SeekPositionFixup> = Vec::new();
+        let mut seek_fixups: Vec<(u32, u64)> = Vec::new();
+        let mut element_offsets: Vec<(u32, u64)> = Vec::new();
         let seekhead_pos = ebml::start_master(&mut writer, ebml::SEEK_HEAD)?;
         let mut targets: Vec<u32> = vec![ebml::INFO, ebml::TRACKS];
         if !chapters.is_empty() {
@@ -341,35 +344,18 @@ impl<W: Write + Seek> MkvMuxer<W> {
         let seek_id_be = (ebml::SEEK as u16).to_be_bytes();
         let seek_inner_id_be = (ebml::SEEK_ID as u16).to_be_bytes();
         let seek_pos_id_be = (ebml::SEEK_POSITION as u16).to_be_bytes();
-        // Offset of the CUES Seek entry, so that if no Cues element is written (zero
-        // cue points) it can be overwritten with a Void at finish() instead of a
-        // SeekHead pointer resolving to whatever element happens to land there.
-        let mut cues_seek_entry_pos: Option<u64> = None;
-        let mut tags_seek_entry_pos: Option<u64> = None;
-        for target_id in &targets {
-            let entry_pos = writer.stream_position()?;
-            if *target_id == ebml::CUES {
-                cues_seek_entry_pos = Some(entry_pos);
-            }
-            if *target_id == ebml::TAGS {
-                tags_seek_entry_pos = Some(entry_pos);
-            }
+        for target_id in targets {
             writer.write_all(&[seek_id_be[0], seek_id_be[1], 0x92])?;
             writer.write_all(&[seek_inner_id_be[0], seek_inner_id_be[1], 0x84])?;
             writer.write_all(&target_id.to_be_bytes())?;
             writer.write_all(&[seek_pos_id_be[0], seek_pos_id_be[1], 0x88])?;
-            let value_offset = writer.stream_position()?;
+            seek_fixups.push((target_id, writer.stream_position()?));
             writer.write_all(&[0u8; 8])?;
-            seek_fixups.push(SeekPositionFixup {
-                target_id: *target_id,
-                value_offset,
-            });
         }
         ebml::end_master(&mut writer, seekhead_pos)?;
 
         // Info
-        let info_start = writer.stream_position()?;
-        let info_offset = info_start - segment_start;
+        element_offsets.push((ebml::INFO, writer.stream_position()? - segment_start));
         let info_pos = ebml::start_master(&mut writer, ebml::INFO)?;
         ebml::write_uint(
             &mut writer,
@@ -400,8 +386,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         ebml::end_master(&mut writer, info_pos)?;
 
         // Tracks
-        let tracks_start = writer.stream_position()?;
-        let tracks_offset = tracks_start - segment_start;
+        element_offsets.push((ebml::TRACKS, writer.stream_position()? - segment_start));
         let tracks_pos = ebml::start_master(&mut writer, ebml::TRACKS)?;
         let mut track_uids: Vec<u64> = Vec::with_capacity(tracks.len());
         let mut channel_fixups: TrackMap<ChannelFixup> = TrackMap::new();
@@ -459,13 +444,11 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 ebml::write_uint(&mut writer, ebml::FLAG_DEFAULT, 0)?;
             }
             if track.track_type == ebml::TRACK_TYPE_SUBTITLE && track.codec_id == ebml::CODEC_PGS {
-                // Reserve a 1-byte FlagForced (initial = scan/vendor flag) and record
-                // its offset, so PGS content can promote it to 1 at finish() if the
-                // track proves forced narrative — same patchable-byte idiom as Channels.
-                ebml::write_id(&mut writer, ebml::FLAG_FORCED)?;
-                ebml::write_size(&mut writer, 1)?;
-                let value_offset = writer.stream_position()?;
-                writer.write_all(&[track.is_forced as u8])?;
+                // Record the offset of the FlagForced value (initial = scan/vendor flag), so
+                // PGS content can promote it to 1 at finish() if the track proves forced
+                // narrative.
+                let value_offset =
+                    write_byte_at(&mut writer, ebml::FLAG_FORCED, track.is_forced as u8)?;
                 pgs_forced_fixups.insert(
                     i,
                     PgsForcedFixup {
@@ -542,17 +525,10 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 let vid_pos = ebml::start_master(&mut writer, ebml::VIDEO)?;
                 ebml::write_uint(&mut writer, ebml::PIXEL_WIDTH, track.pixel_width as u64)?;
                 ebml::write_uint(&mut writer, ebml::PIXEL_HEIGHT, track.pixel_height as u64)?;
-                // FlagInterlaced (1=interlaced, 2=progressive) and FieldOrder are
-                // written by hand (id+size+value) so their file offsets can be
-                // captured for the whole-stream majority correction at finish().
-                ebml::write_id(&mut writer, ebml::FLAG_INTERLACED)?;
-                ebml::write_size(&mut writer, 1)?;
-                let flag_offset = writer.stream_position()?;
-                writer.write_all(&[if track.interlaced {
-                    ebml::INTERLACED_INTERLACED as u8
-                } else {
-                    ebml::INTERLACED_PROGRESSIVE as u8
-                }])?;
+                // The file offsets of FlagInterlaced (1=interlaced, 2=progressive) and
+                // FieldOrder are kept for the whole-stream majority correction at finish().
+                let flag = ebml::interlaced_flag(track.interlaced) as u8;
+                let flag_offset = write_byte_at(&mut writer, ebml::FLAG_INTERLACED, flag)?;
                 let field_order_written =
                     track.interlaced && track.field_order != ebml::FIELD_ORDER_UNDETERMINED;
                 let start = writer.stream_position()?;
@@ -697,10 +673,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                     if channels > 0 {
                         // Capture the offset of the 1-byte Channels value so an AC-3, E-AC-3,
                         // MP2, DTS or TrueHD track can correct it from its bitstream.
-                        ebml::write_id(&mut writer, ebml::CHANNELS)?;
-                        ebml::write_size(&mut writer, 1)?;
-                        let value_offset = writer.stream_position()?;
-                        writer.write_all(&[channels])?;
+                        let value_offset = write_byte_at(&mut writer, ebml::CHANNELS, channels)?;
                         if let Some(source) = source {
                             channel_fixups.insert(
                                 i,
@@ -729,10 +702,8 @@ impl<W: Write + Seek> MkvMuxer<W> {
         ebml::end_master(&mut writer, tracks_pos)?;
 
         // Chapters
-        let mut chapters_offset: Option<u64> = None;
         if !chapters.is_empty() {
-            let chapters_start = writer.stream_position()?;
-            chapters_offset = Some(chapters_start - segment_start);
+            element_offsets.push((ebml::CHAPTERS, writer.stream_position()? - segment_start));
             let chapters_pos = ebml::start_master(&mut writer, ebml::CHAPTERS)?;
             let edition_pos = ebml::start_master(&mut writer, ebml::EDITION_ENTRY)?;
             for (i, ch) in chapters.iter().enumerate() {
@@ -801,11 +772,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
             subtitle_open_end: TrackMap::new(),
             subtitle_ends: Vec::new(),
             seek_fixups,
-            cues_seek_entry_pos,
-            tags_seek_entry_pos,
-            info_offset,
-            tracks_offset,
-            chapters_offset,
+            element_offsets,
             track_bytes: vec![0u64; tracks.len()],
             track_uids,
             duration_secs,
