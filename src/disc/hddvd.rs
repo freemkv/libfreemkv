@@ -42,6 +42,9 @@ const VTI_CLIP_ENTRY_STRIDE: usize = 0x140;
 /// `.EVO` tokens (up to the 64 MiB UDF read cap) can't burn CPU/memory.
 const MAX_VTI_HITS: usize = 8192;
 
+// Clip times tick at 45 kHz, as in an MPLS.
+const CLIP_TICKS_PER_SEC: f64 = 45_000.0;
+
 // Windows sampled per EVO, sectors per window, and EVOs sampled when judging whether an
 // HD DVD's content is scrambled.
 const SCRAMBLE_SAMPLE_WINDOWS: u64 = 2;
@@ -950,6 +953,7 @@ fn compose_xpl_titles(
         // Mirrors bluray.rs's `seen_clips.insert(...)` gate: push a clip's
         // extents/size only the first time its `.evo` key is seen.
         let mut seen_evos: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let ticks = |secs: f64| (secs * CLIP_TICKS_PER_SEC).clamp(0.0, u32::MAX as f64) as u32;
         for c in &t.clips {
             let Some((orig, size, exts)) = clip_extents.get(&c.evo) else {
                 continue;
@@ -959,7 +963,6 @@ fn compose_xpl_titles(
                 size_bytes = size_bytes.saturating_add(*size);
             }
             let clip_id: ClipId = orig.rsplit_once('.').map(|(b, _)| b).unwrap_or(orig).into();
-            let ticks = |secs: f64| (secs * 45000.0).clamp(0.0, u32::MAX as f64) as u32;
             match (own_range.as_mut(), c.clip_begin_secs) {
                 (Some(v), Some(cb)) => v.push(Clip {
                     feed_span: None,
@@ -976,8 +979,8 @@ fn compose_xpl_titles(
                 feed_span: None,
                 marks_on_pes_clock: false,
                 clip_id,
-                in_time: (c.begin_secs * 45000.0).clamp(0.0, u32::MAX as f64) as u32,
-                out_time: (c.end_secs * 45000.0).clamp(0.0, u32::MAX as f64) as u32,
+                in_time: ticks(c.begin_secs),
+                out_time: ticks(c.end_secs),
                 duration_secs: (c.end_secs - c.begin_secs).max(0.0),
                 source_packets: 0,
             });
@@ -1025,8 +1028,9 @@ fn compose_xpl_titles(
 }
 
 impl Disc {
-    // Scans HD-DVD titles from HVDVD_TS/.evo clips, joining feature clips via the VTI (or one
-    // title per clip if unparseable). `Err` for a Stop or a dead bus, everything else best-effort.
+    // HD DVD titles from the ADV_OBJ playlist (XPL); without a usable one, from the HVDVD_TS
+    // clips, the feature's joined in the VTI's order, else one title per clip. `Err` for a Stop
+    // or a dead bus, everything else best-effort.
     pub(super) fn scan_hddvd_titles(
         reader: &mut dyn SectorSource,
         udf_fs: &udf::UdfFs,
