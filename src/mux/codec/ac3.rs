@@ -45,6 +45,27 @@ fn head_key(d: &[u8]) -> [u8; 2] {
     [d[4] & 0xFE, d[5] & 0xF8]
 }
 
+/// Why a syncframe, and with it its access unit, is dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropReason {
+    TrackPoisoned,
+    Bsid,
+    Crc,
+    Size,
+}
+
+impl DropReason {
+    /// The label in the drop log.
+    fn as_str(self) -> &'static str {
+        match self {
+            DropReason::TrackPoisoned => "track-poisoned",
+            DropReason::Bsid => "bsid",
+            DropReason::Crc => "crc",
+            DropReason::Size => "size",
+        }
+    }
+}
+
 fn syncframe_size(d: &[u8], bsid: u8) -> usize {
     if bsid >= 11 {
         eac3_frame_size(d)
@@ -248,9 +269,10 @@ impl Ac3Parser {
         // and every frame in it was sized and CRC-gated on the call that built it.
         if let Some(h) = held {
             // The one verdict that can have changed since: the track may be poisoned now.
-            let drop_reason = h
-                .drop_reason
-                .or(self.tally.is_poisoned().then_some("track-poisoned"));
+            let drop_reason = h.drop_reason.or(self
+                .tally
+                .is_poisoned()
+                .then_some(DropReason::TrackPoisoned));
             pending = Some(PendingAu {
                 start: 0,
                 end: h.end,
@@ -300,7 +322,9 @@ impl Ac3Parser {
                 }
                 reason = ac3_drop_reason(&self.tally, &data[start..end], bsid);
             }
-            let inner = if matches!(reason, Some("crc" | "bsid")) || (!whole && at_eos) {
+            let inner = if matches!(reason, Some(DropReason::Crc | DropReason::Bsid))
+                || (!whole && at_eos)
+            {
                 self.resync_inside(data, start, frame_size, &mut crc_budget)
             } else {
                 None
@@ -308,11 +332,14 @@ impl Ac3Parser {
             // A frame that runs past the data is cut, unless a good one starts inside it.
             let cut = !whole && inner.is_none();
             if !whole && inner.is_some() {
-                reason = Some("size");
+                reason = Some(DropReason::Size);
             }
             let frame_end = inner.unwrap_or(end);
             // Role, size and duration are only the header's word until the frame passes.
-            let failed = matches!(reason, Some("crc" | "bsid" | "size"));
+            let failed = matches!(
+                reason,
+                Some(DropReason::Crc | DropReason::Bsid | DropReason::Size)
+            );
             let lands = data
                 .get(end..)
                 .is_some_and(|d| d.is_empty() || d.starts_with(&[0x0B, 0x77]));
@@ -544,7 +571,7 @@ struct HeldAu {
     /// Duration contributed by the access unit's `substreamid`-0 substream.
     duration_ns: u64,
     /// Decodability verdict reached for it so far.
-    drop_reason: Option<&'static str>,
+    drop_reason: Option<DropReason>,
     /// bsid of the substream that opened it.
     bsid: u8,
     /// Substreams that extended it so far.
@@ -563,7 +590,7 @@ struct PendingAu {
     /// substreams cover the same time period and add none.
     duration_ns: u64,
     /// First decodability failure among the access unit's substreams, if any.
-    drop_reason: Option<&'static str>,
+    drop_reason: Option<DropReason>,
     /// bsid of the substream that opened the access unit (< 11 = legacy AC-3 core).
     bsid: u8,
     /// Substreams that extended it so far.
@@ -580,7 +607,12 @@ fn close_access_unit(
 ) {
     let data = acc.as_slice();
     if let Some(reason) = au.drop_reason {
-        tally.record_drop(au.pts_ns, au.duration_ns as i64, au.end - au.start, reason);
+        tally.record_drop(
+            au.pts_ns,
+            au.duration_ns as i64,
+            au.end - au.start,
+            reason.as_str(),
+        );
         return;
     }
     tally.record_kept();
@@ -641,13 +673,13 @@ fn ac3_drop_reason(
     tally: &super::dropgate::DropTally,
     frame: &[u8],
     bsid: u8,
-) -> Option<&'static str> {
+) -> Option<DropReason> {
     if tally.is_poisoned() {
-        Some("track-poisoned")
+        Some(DropReason::TrackPoisoned)
     } else if bsid > 16 {
-        Some("bsid")
+        Some(DropReason::Bsid)
     } else if !frame_crc_ok(frame) {
-        Some("crc")
+        Some(DropReason::Crc)
     } else {
         None
     }

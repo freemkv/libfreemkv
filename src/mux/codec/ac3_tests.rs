@@ -949,7 +949,7 @@ fn bsid_over_16_is_dropped() {
     frame[5] = 17 << 3; // bsid = 17 (> 16)
     assert_eq!(get_bsid(&frame), 17);
     let tally = super::super::dropgate::DropTally::new("ac3");
-    assert_eq!(ac3_drop_reason(&tally, &frame, 17), Some("bsid"));
+    assert_eq!(ac3_drop_reason(&tally, &frame, 17), Some(DropReason::Bsid));
 }
 
 #[test]
@@ -1983,4 +1983,16 @@ fn a_core_only_unit_split_across_packets_is_kept() {
     let pts: Vec<i64> = f.iter().map(|f| f.pts_ns).collect();
     assert_eq!(pts, slot_pts(&[0, 1, 2]));
     assert_eq!(parser.dropped_frames(), 0);
+}
+
+#[test]
+fn drop_reason_labels_are_the_logged_names() {
+    let labels = [
+        DropReason::TrackPoisoned,
+        DropReason::Bsid,
+        DropReason::Crc,
+        DropReason::Size,
+    ]
+    .map(DropReason::as_str);
+    assert_eq!(labels, ["track-poisoned", "bsid", "crc", "size"]);
 }
