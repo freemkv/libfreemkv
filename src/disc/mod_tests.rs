@@ -2802,16 +2802,16 @@ fn read_capacity_stop_before_backoff_prevents_next_attempt() {
     assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
 
-// The key files do not need the disc size: no READ CAPACITY (and no retry budget).
+// Without an anchor at 256 the size is asked once, with no retry budget.
 #[test]
-fn read_aacs_inputs_from_drive_issues_no_read_capacity() {
+fn read_aacs_inputs_from_drive_asks_the_size_at_most_once() {
     let (mut drive, calls) = capacity_fail_drive(|| Error::ScsiError {
         opcode: crate::scsi::SCSI_READ_CAPACITY,
         status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
         sense: None,
     });
     let _ = Disc::read_aacs_inputs_from_drive(&mut drive);
-    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert!(calls.load(std::sync::atomic::Ordering::Relaxed) <= 1);
 }
 
 // In-memory BDMV tree for read_structure_files: `bdmv` files at /BDMV, plus

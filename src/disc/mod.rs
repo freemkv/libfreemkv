@@ -3115,11 +3115,28 @@ impl Disc {
     }
 
     fn key_inputs_live(drive: &mut Drive) -> Result<(Vec<u8>, Vec<u8>, u8)> {
-        // No READ CAPACITY: the key files do not need the disc size.
-        let (mut reader, udf_fs) = Self::open_udf(drive, 0)?;
+        let capacity = Self::anchor_capacity(drive)?;
+        let (mut reader, udf_fs) = Self::open_udf(drive, capacity)?;
         let mut reads = ScanReads::buffered(&mut reader);
         let inputs = Self::read_key_files(&mut reads, &udf_fs);
         reads.verdict(inputs)
+    }
+
+    // The size a mount needs to find a backup anchor; 0, with no READ CAPACITY, when sector 256
+    // holds the anchor or the drive is gone (the mount reports that). Asked once: a drive that
+    // does not tell is mounted without.
+    fn anchor_capacity(drive: &mut Drive) -> Result<u32> {
+        let mut sector = [0u8; crate::consts::SECTOR_BYTES];
+        match drive.read_sectors(256, 1, &mut sector, true) {
+            Err(Error::Halted) => return Err(Error::Halted),
+            Err(e) if crate::whole_disc::fatal(&e) => return Ok(0),
+            Ok(n) if n >= sector.len() && sector[..2] == [2, 0] => return Ok(0),
+            _ => {}
+        }
+        match Self::read_capacity(drive) {
+            Err(Error::Halted) => Err(Error::Halted),
+            got => Ok(got.unwrap_or(0)),
+        }
     }
 
     // Image scan body (no SCSI): capture the AACS files, then `finish`. A missing
