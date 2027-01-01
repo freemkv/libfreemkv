@@ -131,7 +131,7 @@ fn same_owner_retry_cadence_includes_clear_sectors() {
         }
         RECRACK_ATTEMPTS.with(|c| c.set(0));
         css.decrypt(10, &mut buf, &mut keys(A)).unwrap();
-        assert_eq!(RECRACK_ATTEMPTS.with(|c| c.get()), 4);
+        assert_eq!(RECRACK_ATTEMPTS.with(|c| c.get()), 6);
     }
 }
 

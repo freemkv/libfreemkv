@@ -485,6 +485,7 @@ pub fn descramble_sector(state: &CssState, sector: &mut [u8]) {
 
 // How many mismatches a failed re-crack's "false positive" verdict covers before the next retry —
 // bounded so a genuine key change right after a false-positive run is still picked up.
+// A buffer that ends in between tries its last and first open mismatch once more.
 const RECRACK_RETRY_EVERY: u32 = 16;
 
 /// Descramble a whole CSS buffer in place, re-cracking the title key on a VOB region boundary.
@@ -533,6 +534,23 @@ pub fn descramble_region(buf: &mut [u8], title_key: &mut [u8; 5]) -> crate::erro
             Step::Fresh => rekey(buf, &mut later, &mut unproven, title_key),
             Step::Done | Step::Waits => {}
         }
+    }
+    // The buffer ends with packs the cached key missed: one of them may still give the new key.
+    let ends = [unproven.last(), unproven.first()].map(|u| u.map(|&(i, _)| i));
+    for i in ends.into_iter().flatten().take(unproven.len().min(2)) {
+        let Some(&Some((at, _))) = later.get(i) else {
+            continue;
+        };
+        #[cfg(test)]
+        RECRACK_ATTEMPTS.with(|c| c.set(c.get() + 1));
+        if let Some(fresh) = crack_pack_at(&buf[i * 2048..(i + 1) * 2048], usize::from(at)) {
+            *title_key = fresh;
+            rekey(buf, &mut later, &mut unproven, title_key);
+            break;
+        }
+    }
+    if !unproven.is_empty() {
+        tracing::debug!(target: "freemkv::css", packs = unproven.len(), "css: packs the key does not fit yield no other; descrambled with it");
     }
     // Phase 2: the waiting packs are independent, each under its recorded key.
     if !later.is_empty() {

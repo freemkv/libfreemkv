@@ -101,7 +101,8 @@ fn a_run_of_crib_false_positives_recracks_at_a_bounded_rate() {
     let attempts = RECRACK_ATTEMPTS.with(|c| c.get());
     // One attempt on the first mismatch, then one more every
     // RECRACK_RETRY_EVERY sectors thereafter.
-    let expected = (RUN as u32 - 1) / RECRACK_RETRY_EVERY + 1;
+    // And two more when the buffer ends.
+    let expected = (RUN as u32 - 1) / RECRACK_RETRY_EVERY + 1 + 2;
     assert_eq!(
         attempts, expected as usize,
         "expected {expected} re-crack attempts for {RUN} sectors of the same \
