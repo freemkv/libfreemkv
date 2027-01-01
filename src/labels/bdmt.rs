@@ -92,11 +92,21 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<DiscMetadata>
                 continue;
             }
         };
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            tracing::warn!(file = ?entry.name, "disc title file is not UTF-8; skipped");
-            continue;
+        let text = match bytes.as_slice() {
+            // XML's other encoding, told by its byte order mark.
+            [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..] => crate::disc::xml_text(&bytes),
+            _ => match std::str::from_utf8(&bytes) {
+                Ok(text) => std::borrow::Cow::Borrowed(text),
+                Err(_) => {
+                    tracing::warn!(
+                        file = ?entry.name,
+                        "disc title file is neither UTF-8 nor UTF-16; skipped"
+                    );
+                    continue;
+                }
+            },
         };
-        let Some((title, description, disc_set)) = parse_bdmt_xml(text) else {
+        let Some((title, description, disc_set)) = parse_bdmt_xml(&text) else {
             continue;
         };
         out.titles.insert(lang.clone(), title);
