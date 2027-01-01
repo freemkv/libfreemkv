@@ -793,18 +793,23 @@ fn unknown_parts_collapses_a_wall_of_segment_name_collisions() {
     assert_eq!(acc.total, 12);
 }
 
-/// Spec: `is_stream_token` accepts exactly what `parse_token_inner`'s own
-/// entry gate accepts — `{lang3}_{component}…` — so the section's
-/// `Video Stream 1` / `AR_169` entries never consume a stream slot.
+/// Spec: `stream_token` is `parse_token_inner`'s own entry gate, `{lang3}_{components}`,
+/// so the section's `Video Stream 1` / `AR_169` entries never consume a stream slot.
 #[test]
 fn is_stream_token_matches_the_parser_entry_gate() {
-    assert!(is_stream_token("eng_SDH_"));
-    assert!(is_stream_token("fra_CF_"));
-    assert!(is_stream_token("jpn_DUB_"));
-    assert!(!is_stream_token("eng"), "a bare language is not a token");
-    assert!(!is_stream_token("AR_169"), "AR is not a 3-letter language");
-    assert!(!is_stream_token("Video Stream 1"));
-    assert!(!is_stream_token("entry-markEa9"));
+    assert!(stream_token("eng_SDH_").is_some());
+    assert!(stream_token("fra_CF_").is_some());
+    assert!(stream_token("jpn_DUB_").is_some());
+    assert!(
+        stream_token("eng").is_none(),
+        "a bare language is not a token"
+    );
+    assert!(
+        stream_token("AR_169").is_none(),
+        "AR is not a 3-letter language"
+    );
+    assert!(stream_token("Video Stream 1").is_none());
+    assert!(stream_token("entry-markEa9").is_none());
 }
 
 // A notice-clip name (`deu_Warning`) has the token shape: it is recorded as an

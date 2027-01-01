@@ -228,7 +228,7 @@ fn assign_labels(strings: &[String], unknown: &mut UnknownParts) -> Vec<StreamLa
                     });
                 }
             }
-        } else if is_stream_token(s) {
+        } else if stream_token(s).is_some() {
             // Token-shaped but unclassifiable: no label, but the slot is real.
             match domain {
                 StreamLabelType::Audio => {
@@ -260,31 +260,14 @@ fn placeholder_kind(s: &str) -> Option<StreamLabelType> {
     }
 }
 
-// Whether a string has the shape of a pixelogic stream token — `{lang3}_{component}…` — the
-// same gate `parse_token_inner` applies.
-fn is_stream_token(s: &str) -> bool {
-    let clean = s.trim().trim_start_matches('\t').trim_end_matches('_');
-    let mut parts = clean.split('_');
-    let Some(lang) = parts.next() else {
-        return false;
-    };
-    if parts.next().is_none() {
-        return false;
-    }
-    lang.len() == 3 && lang.chars().all(|c| c.is_ascii_lowercase())
+// A stream token `{lang3}_{components}` split at its first `_`; the components may be empty.
+fn stream_token(s: &str) -> Option<(&str, &str)> {
+    let (lang, rest) = s.trim().split_once('_')?;
+    (lang.len() == 3 && lang.bytes().all(|b| b.is_ascii_lowercase())).then_some((lang, rest))
 }
 
 fn parse_token_inner(s: &str, mut unknown: Option<&mut UnknownParts>) -> Option<StreamLabel> {
-    let clean = s.trim().trim_start_matches('\t').trim_end_matches('_');
-    let parts: Vec<&str> = clean.split('_').collect();
-    if parts.len() < 2 {
-        return None;
-    }
-
-    let lang = parts[0];
-    if lang.len() != 3 || !lang.chars().all(|c| c.is_ascii_lowercase()) {
-        return None;
-    }
+    let (lang, rest) = stream_token(s)?;
 
     let mut codec = String::new();
     let mut purpose = LabelPurpose::Normal;
@@ -293,7 +276,7 @@ fn parse_token_inner(s: &str, mut unknown: Option<&mut UnknownParts>) -> Option<
     let mut is_subtitle = false;
     let mut is_audio = false;
 
-    for &raw_part in &parts[1..] {
+    for raw_part in rest.split('_') {
         if raw_part.is_empty() {
             continue;
         }
