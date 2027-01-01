@@ -185,9 +185,15 @@ trait EsWriter: Send {
     /// The export's shared time zero (ns on the timeline), set once before `finish`.
     fn set_zero(&mut self, _zero_ns: i64) {}
 
-    /// The track file holds `.sup` stamps that `rebase_sup` must settle after `finish`.
-    fn stamped(&self) -> bool {
-        false
+    /// After `finish`, with the buffer written out: rewrite the times in the track file at `path`
+    /// as counted from `zero_ns`. Default: the file holds none.
+    fn rebase(
+        &mut self,
+        _path: &Path,
+        _out: &mut BufWriter<WritebackFile>,
+        _zero_ns: i64,
+    ) -> io::Result<()> {
+        Ok(())
     }
 
     /// Finalize. Default: no-op. The VobSub writer serializes its `.idx` here.
@@ -493,7 +499,7 @@ fn rebase_sup(path: &Path, out: &mut (impl Write + Seek), zero_ns: i64) -> io::R
         out.write_all(&seg)?;
         left = left.saturating_sub(seg.len() as u64);
     }
-    out.flush()
+    Ok(())
 }
 
 impl PgsSupWriter {
@@ -573,8 +579,13 @@ impl PgsSupWriter {
 }
 
 impl EsWriter for PgsSupWriter {
-    fn stamped(&self) -> bool {
-        true
+    fn rebase(
+        &mut self,
+        path: &Path,
+        out: &mut BufWriter<WritebackFile>,
+        zero_ns: i64,
+    ) -> io::Result<()> {
+        rebase_sup(path, out, zero_ns)
     }
 
     fn write_frame(&mut self, w: &mut dyn Write, f: &PesFrame, pts_ns: i64) -> io::Result<usize> {
@@ -638,6 +649,8 @@ impl EsWriter for PgsSupWriter {
 const PES_ROOM: usize = PACK_BYTES - PACK_HEADER_BYTES - 9 - 1;
 // Bytes a PTS takes from the first pack of an SPU.
 const PTS_BYTES: usize = 5;
+// Offset of that PTS in the pack: header stuffing comes after it.
+const PTS_OFFSET: usize = PACK_HEADER_BYTES + 9;
 // 25 200 x 50 B/s is the DVD program stream rate (10.08 Mbit/s).
 const DVD_MUX_RATE: u32 = 25_200;
 // DVD sub-picture substream id of the one track a `.sub` holds.
@@ -754,6 +767,43 @@ impl EsWriter for VobSubWriter {
             ));
         }
         std::fs::write(&self.idx_path, idx)
+    }
+
+    // SCR and PTS of every pack, as the `.idx` times: an SPU before the zero is at 0. Front to
+    // back, so memory stays constant.
+    fn rebase(
+        &mut self,
+        path: &Path,
+        out: &mut BufWriter<WritebackFile>,
+        zero_ns: i64,
+    ) -> io::Result<()> {
+        let zero = crate::mux::codec::ns_to_ticks(zero_ns);
+        if zero == 0 || self.entries.is_empty() {
+            return Ok(());
+        }
+        let mut r = io::BufReader::with_capacity(64 << 10, File::open(path)?);
+        let mut pack = [0u8; PACK_BYTES];
+        out.seek(SeekFrom::Start(0))?;
+        for (i, &(pts_ns, at)) in self.entries.iter().enumerate() {
+            let end = self.entries.get(i + 1).map_or(self.pos, |e| e.1);
+            let ticks = crate::mux::codec::ns_to_ticks(pts_ns).saturating_sub(zero);
+            let pts = ticks.max(0) as u64;
+            let scr = pack_header(pts * 300, DVD_MUX_RATE, 0);
+            let fields = PesFields {
+                pts: Some(pts),
+                ..Default::default()
+            };
+            let header = pes_header(PRIVATE_STREAM_1, &fields, 0);
+            for n in 0..(end - at) / PACK_BYTES as u64 {
+                r.read_exact(&mut pack)?;
+                pack[..PACK_HEADER_BYTES].copy_from_slice(&scr);
+                if n == 0 {
+                    pack[PTS_OFFSET..PTS_OFFSET + PTS_BYTES].copy_from_slice(&header[9..]);
+                }
+                out.write_all(&pack)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -937,6 +987,23 @@ struct TrackOut {
     kind: TrackKind,
     writer: Box<dyn EsWriter>,
     first_pts_ns: Option<i64>,
+}
+
+impl TrackOut {
+    // End the file: the codec writer's tail, then its times from `zero_ns`. `stopped`: the bytes
+    // go to the OS only, as `flush` waits for the drive and a Stop does not end that wait.
+    fn settle(&mut self, zero_ns: i64, stopped: bool) -> io::Result<()> {
+        self.writer.set_zero(zero_ns);
+        self.writer.finish(&mut self.w)?;
+        // A seek writes the buffer out, so `rebase` reads the whole file.
+        self.w.stream_position()?;
+        self.writer.rebase(&self.path, &mut self.w, zero_ns)?;
+        if stopped {
+            self.w.stream_position().map(drop)
+        } else {
+            self.w.flush()
+        }
+    }
 }
 
 /// `demux://` sink: one file per selected track + chapters + delay metadata.
@@ -1209,24 +1276,26 @@ impl DemuxSink {
         if let Some(f) = &self.flush {
             f.note_total(total);
         }
-        // Flush each track's codec writer, then the buffered file.
+        // A Stop ends the wait for one slow file; the others are still settled and named.
+        let mut stopped: Option<io::Error> = None;
         let mut done = 0u64;
         for t in self.tracks.iter_mut().flatten() {
-            t.writer.set_zero(zero);
-            t.writer.finish(&mut t.w)?;
-            t.w.flush()?;
-            if t.writer.stamped() {
-                rebase_sup(&t.path, &mut t.w, zero)?;
+            match t.settle(zero, stopped.is_some()) {
+                Err(e) if stopped.is_some() || crate::error::is_halt(&e) => {
+                    stopped.get_or_insert(e);
+                    continue;
+                }
+                r => r?,
             }
             done += t.w.get_ref().flush_progress().bytes_total();
-            if let Some(f) = &self.flush {
+            // After a Stop nothing was waited for, so nothing is known durable.
+            if let Some(f) = self.flush.as_ref().filter(|_| stopped.is_none()) {
                 f.note_total(done);
                 f.durable_at_least(done);
             }
         }
-        self.apply_delays()?;
-        self.write_chapters()?;
-        Ok(())
+        let named = self.apply_delays().and_then(|()| self.write_chapters());
+        stopped.map_or(named, Err)
     }
 
     /// Write the chapter file(s).
