@@ -2565,8 +2565,10 @@ impl Disc {
     /// Fails closed with [`Error::BusStreamUnmapped`], naming them, when any stream
     /// file's extents cannot be read: a map that silently omits one is not this map.
     pub fn stream_content_ranges(reader: &mut dyn SectorSource) -> Result<Vec<(u32, u32)>> {
-        let udf_fs = udf::read_filesystem(reader)?;
-        let mut reads = ScanReads::new(reader);
+        let mut buffered = udf::BufferedSectorReader::new(reader, DEFAULT_BATCH_SECTORS_OPTICAL);
+        let udf_fs = udf::read_filesystem(&mut buffered)?;
+        buffered.prefetch(udf_fs.metadata_start(), udf_fs.metadata_sectors())?;
+        let mut reads = ScanReads::buffered(&mut buffered);
         let scan = Self::stream_file_extents(&mut reads, &udf_fs, FeRereads::new(None));
         let scan = reads.verdict(scan)?;
         crate::sector::bus_removal::unmapped_error(&scan.unmapped)?;

@@ -6609,30 +6609,19 @@ fn stream_file_extents_caps_its_total_extents() {
 
 #[test]
 fn a_drive_lost_in_the_stream_walk_is_a_drive_error() {
-    use crate::udf::fixture::{PART_START, timed_out};
-    // Answers the first read of `lba` (the tree walk's), then nothing from the second on.
-    struct DiesOnSecondRead {
-        inner: crate::udf::fixture::MemDisc,
-        lba: u32,
-        seen: u32,
-    }
-    impl SectorSource for DiesOnSecondRead {
-        fn read_sectors(&mut self, lba: u32, n: u16, buf: &mut [u8], r: bool) -> Result<usize> {
-            if (lba..lba + u32::from(n)).contains(&self.lba) {
-                self.seen += 1;
-            }
-            if self.seen >= 2 {
-                return Err(timed_out());
-            }
-            self.inner.read_sectors(lba, n, buf, r)
-        }
-    }
+    use crate::udf::fixture::{AfterFault, FaultyDisc, PART_START, timed_out};
+    let (inner, udf) = bus_fixture(0x80);
+    let mut src = FaultyDisc::new(inner, &[PART_START + 40], timed_out, 0).after(AfterFault::Dead);
+    let mut reads = ScanReads::new(&mut src);
+    let scan = Disc::stream_file_extents(&mut reads, &udf, no_pause());
+    let got = reads.verdict(scan).map(|s| s.files.len());
+    assert!(
+        matches!(&got, Err(e) if e.is_scsi_transport_failure()),
+        "{got:?}"
+    );
+    // The public function applies the same verdict to a drive that is already gone.
     let (inner, _) = bus_fixture(0x80);
-    let mut src = DiesOnSecondRead {
-        inner,
-        lba: PART_START + 40,
-        seen: 0,
-    };
+    let mut src = FaultyDisc::new(inner, &[PART_START + 40], timed_out, 0).after(AfterFault::Dead);
     let got = Disc::stream_content_ranges(&mut src);
     assert!(
         matches!(&got, Err(e) if e.is_scsi_transport_failure()),
