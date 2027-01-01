@@ -365,7 +365,7 @@ const DTS_XLL_SYNC: [u8; 4] = [0x41, 0xA2, 0x95, 0x47];
 
 /// Which DTS-HD variant an access unit is: lossless with an XLL component, else high
 /// resolution when an extension follows a core. `None` when neither shows.
-pub(super) fn dts_hd_codec(au: &[u8]) -> Option<Codec> {
+pub(in crate::mux) fn dts_hd_codec(au: &[u8]) -> Option<Codec> {
     let core = parse_dts(au);
     let body = match &core {
         Some(c) => au.get(c.core_size as usize..)?,

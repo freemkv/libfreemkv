@@ -19,7 +19,7 @@ use std::io::{self, Seek, SeekFrom, Write};
 mod audio;
 mod boxes;
 mod read;
-pub(in crate::mux) use audio::dolby_channels;
+pub(in crate::mux) use audio::{dolby_channels, dts_hd_codec};
 use boxes::{bx, fullbox};
 pub use read::Mp4Reader;
 

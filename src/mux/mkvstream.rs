@@ -617,6 +617,8 @@ const MAX_PENDING_FRAMES: usize = 65_536;
 const MAX_PENDING_BYTES: usize = 64 << 20;
 // open() read-ahead cap while inferring PCM depths (plus at most one block).
 const PCM_PROBE_BYTES: usize = 64 << 20;
+// open() read-ahead cap while looking for each DTS track's first frame (plus one block).
+const DTS_PROBE_BYTES: usize = 16 << 20;
 
 enum Mode {
     Write(WriteMode),
@@ -1413,7 +1415,43 @@ impl MkvStream {
             })),
         };
         stream.resolve_pcm_depths()?;
+        stream.resolve_dts_variants()?;
         Ok(stream)
+    }
+
+    // `A_DTS` does not say which DTS it is: take it from each such track's first frame.
+    fn resolve_dts_variants(&mut self) -> io::Result<()> {
+        if !matches!(self.mode, Mode::Read(_)) {
+            return Ok(());
+        }
+        let mut open: Vec<bool> = (self.disc_title.streams.iter())
+            .map(|s| matches!(s, crate::disc::Stream::Audio(a) if a.codec == Codec::Dts))
+            .collect();
+        let mut buffered: Vec<crate::pes::PesFrame> = Vec::new();
+        let mut bytes = 0usize;
+        while open.contains(&true)
+            && bytes < DTS_PROBE_BYTES
+            && buffered.len() < PCM_PROBE_MAX_FRAMES
+        {
+            let Some(f) = self.read_parsed()? else { break };
+            bytes = bytes.saturating_add(f.data.len());
+            if !f.data.is_empty()
+                && let Some(slot) = open.get_mut(f.track)
+                && std::mem::replace(slot, false)
+                && let Some(codec) = super::mp4::dts_hd_codec(&f.data)
+                && let Some(crate::disc::Stream::Audio(a)) =
+                    self.disc_title.streams.get_mut(f.track)
+            {
+                a.codec = codec;
+            }
+            buffered.push(f);
+        }
+        if let Mode::Read(rs) = &mut self.mode {
+            for f in buffered.into_iter().rev() {
+                rs.pending.push_front(f);
+            }
+        }
+        Ok(())
     }
 
     // Decide the depth of each PCM track without BitDepth from its first blocks. Read-ahead
@@ -2780,7 +2818,7 @@ struct PcmInfer {
 // Frames of one PCM track a depth probe may buffer before settling on a default.
 const PCM_PROBE_FRAMES: usize = 512;
 // Frames of all tracks a depth probe may buffer (empty blocks cost no payload bytes).
-const PCM_PROBE_MAX_FRAMES: usize = 16 * PCM_PROBE_FRAMES;
+const PCM_PROBE_MAX_FRAMES: usize = 1 << 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProbeEnd {
@@ -3079,8 +3117,8 @@ fn dolby_vision_bl(mapping: &[u8]) -> Option<bool> {
 }
 
 // `A_DTS` is the whole DTS family; this crate names a DTS-HD track by its generated brand, any
-// other name reads as DTS. A regional variant in brackets may come first.
-// The flag marks the secondary track, DTS Express.
+// other name reads as DTS until `resolve_dts_variants` sees a frame. A regional variant in
+// brackets may come first. The flag marks the secondary track, DTS Express.
 fn dts_codec_from_name(name: &str) -> (Codec, bool) {
     let name = name
         .strip_prefix('(')
