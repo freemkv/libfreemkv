@@ -619,6 +619,7 @@ fn aacs_inner(ev: &KeyEvidence, run: &Run) -> Inner {
     inner.aacs = true;
     inner.no_stream_files = ev.no_stream_files;
     inner.hidden_streams = ev.hidden_streams;
+    inner.segments_hidden = ev.segments_hidden;
     inner.pool = run.pool.clone();
     inner
 }
@@ -2031,6 +2032,19 @@ fn build(
                     proven.push(slot);
                 }
                 inner.origin = inner.origin.or(run.origin.get(slot).copied());
+                // The segment table is hidden: a unit this key does not open is a forensic one,
+                // or damage. The proof on arrival checks each, blanks and counts it.
+                if inner.segments_hidden && run.format == ContentFormat::BdTs {
+                    let id = p.id();
+                    inner.proofs.set(id, super::Proof::Proven(slot));
+                    inner.arrival.push(ArrivalPiece {
+                        id,
+                        spans: p.piece.spans,
+                        candidate: Some(slot),
+                        clear: false,
+                    });
+                    continue;
+                }
                 let extents: Vec<Extent> = p
                     .ranges()
                     .map(|(s, e)| Extent {

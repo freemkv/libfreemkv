@@ -149,6 +149,8 @@ pub struct KeyEvidence {
     pub(crate) fmts: Option<super::fmts::Layout>,
     // HD DVD: the extents of the stream files recorded in several places.
     pub(crate) hd_extents: Vec<HdExtent>,
+    // A damaged AACS folder may hide the forensic segment table of an AACS 2.1 disc.
+    pub(crate) segments_hidden: bool,
 }
 
 impl std::fmt::Debug for KeyEvidence {
@@ -207,6 +209,7 @@ impl KeyEvidence {
             container: disc.content_format,
             fmts: None,
             hd_extents: Vec::new(),
+            segments_hidden: false,
         };
         // A DVD is CSS whatever AACS folder it carries: no AACS source is asked.
         let inputs = disc
@@ -300,7 +303,8 @@ impl KeyEvidence {
             {
                 let cut = fs.cut_short(fs.find_dir("/AACS").unwrap_or(&fs.root));
                 if let Some(sector) = cut {
-                    tracing::warn!(target: "freemkv::keys", sector, code = crate::error::E_FMTS_KEY_MISSING, "the damaged AACS folder may hide the forensic segment table: forensic segments, if any, decrypt wrongly");
+                    self.segments_hidden = true;
+                    tracing::warn!(target: "freemkv::keys", sector, code = crate::error::E_FMTS_KEY_MISSING, "the damaged AACS folder may hide the forensic segment table: units the unit key does not open are blanked and counted");
                 }
             }
         }

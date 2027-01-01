@@ -254,6 +254,8 @@ pub(crate) struct Inner {
     pub(crate) no_stream_files: bool,
     // A File Entry of a cut content folder, for a whole-disc set: no decrypted image.
     pub(crate) hidden_streams: Option<u32>,
+    // The forensic segment table may be hidden by damage.
+    pub(crate) segments_hidden: bool,
     pub(crate) arrival: Vec<ArrivalPiece>,
     pub(crate) lazy: Vec<(u32, u32)>,
     pub(crate) proven: Vec<usize>,
@@ -301,6 +303,7 @@ impl Inner {
             hd_extents: Arc::from(Vec::new()),
             no_stream_files: false,
             hidden_streams: None,
+            segments_hidden: false,
             arrival: Vec::new(),
             lazy: Vec::new(),
             proven: Vec::new(),
