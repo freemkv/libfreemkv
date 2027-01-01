@@ -325,7 +325,12 @@ fn run_first_play(cmds: &[[u8; 8]]) -> Option<u8> {
                     return None;
                 }
                 let l = line as usize;
-                if l == 0 || l > cmds.len() {
+                // Line 0 names no line: playback goes on with the next command.
+                if l == 0 {
+                    pc += 1;
+                    continue;
+                }
+                if l > cmds.len() {
                     return None;
                 }
                 pc = l - 1;
