@@ -702,7 +702,7 @@ impl PsDemuxer {
         self.pending_scan = None;
         let malformed = self.malformed.load(Ordering::Relaxed);
         if malformed > 0 {
-            tracing::warn!(target: "mux", packets = malformed, "ps: PES packets were lost or cut short by damage");
+            tracing::warn!(target: "mux", packets = malformed, "ps: PES packets were lost to damage");
         }
         packets
     }

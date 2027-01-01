@@ -1167,6 +1167,7 @@ fn oversized_au_without_boundary_is_force_flushed() {
     frames.extend(parser.flush());
     assert_eq!(frames.len(), 1, "over-cap AU force-flushed, not dropped");
     assert!(frames[0].keyframe);
+    assert_eq!(parser.lost_units(), 1);
 }
 
 // Frame-count cap: a run of pictures with no GOP/sequence boundary is force-flushed
@@ -1181,7 +1182,6 @@ fn gop_frame_cap_flushes_during_parse() {
     }
     let out = parser.parse(&make_pes(data, Some(0)));
     assert_eq!(out.len(), MAX_PENDING_FRAMES, "cap flushed one full run");
-    assert_eq!(parser.lost_units(), 1);
 }
 
 // Byte cap: few-but-huge pictures are force-flushed once the buffered bytes reach
