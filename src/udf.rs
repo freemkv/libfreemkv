@@ -358,10 +358,24 @@ impl UdfFs {
         entry: &DirEntry,
         max_bytes: Option<usize>,
     ) -> Result<Vec<u8>> {
+        // Listed as 0, the size may only be unknown: a damaged File Entry is asked again.
+        let size = match entry.size {
+            0 => self.file_size_at(reader, entry.meta_lba)?,
+            n => n,
+        };
+        // A caller that reads the listed size would take the file for an empty one.
+        if entry.size == 0 && size > 0 && max_bytes == Some(0) {
+            return Err(Error::DiscRead {
+                sector: u64::from(self.meta_to_abs(entry.meta_lba)?),
+                status: None,
+                sense: None,
+            });
+        }
+
         // `max_bytes == None` => read the whole file; `Some(n)` => return at most n bytes
         // (whole sectors are read, the tail is cut) and skip the anti-DoS caps below.
         let limit = max_bytes.unwrap_or(usize::MAX);
-        let want = usize::try_from(entry.size).unwrap_or(usize::MAX).min(limit);
+        let want = usize::try_from(size).unwrap_or(usize::MAX).min(limit);
 
         // Tiny files (notably AACS `*.inf` key files) may store data embedded inline in
         // the ICB (AD type 3), with no out-of-line extents. Honor that before the extent
@@ -388,7 +402,7 @@ impl UdfFs {
         // Reject an oversized declared total before allocating: entry.size is a raw u64
         // off the ICB, so a crafted file could force a GiB allocation. Only for the
         // UNBOUNDED path — a bounded read is already limited by `limit`.
-        if max_bytes.is_none() && entry.size > MAX_FILE_BYTES {
+        if max_bytes.is_none() && size > MAX_FILE_BYTES {
             return Err(Error::DiscRead {
                 sector: self.partition_start as u64,
                 status: None,
@@ -1849,6 +1863,19 @@ fn charge_dir_sectors(dir_sectors: &mut u32, n: u32, meta: &MetaMap) -> Result<(
     Ok(())
 }
 
+// What one damaged File Entry or folder costs the walk: about 60 end it, as a dying drive's would.
+const DAMAGE_COST: u32 = 256;
+
+// Whether `e` is damage to one sector, which costs one entry of a folder. A Stop, a dead bus, a
+// gone source, a failed call on an image file and a drive that is not ready are not.
+fn is_damage(e: &Error) -> bool {
+    matches!(e, Error::DiscRead { .. })
+        && !e.is_scsi_transport_failure()
+        && !e
+            .scsi_sense()
+            .is_some_and(|s| s.is_not_ready() || s.is_unit_attention())
+}
+
 // Whether the list lost a sector: a rescue leaves it blank. Entries pack without gaps, so a blank
 // sector is padding only past the last entry (`end`), in a length rounded up to whole sectors.
 fn list_lost_a_sector(fids: &[u8], end: usize, at_zero: bool, proven: Option<usize>) -> bool {
@@ -1953,9 +1980,8 @@ fn walk_directory(
             let l_ad = u32::from_le_bytes([icb[172], icb[173], icb[174], icb[175]]) as usize;
             (176usize.saturating_add(l_ea), l_ad)
         }
-        // Only tag 261/266 can be a dir's ICB; any other tag must fail (not
-        // return an empty DirEntry, which would hide corruption as a genuinely
-        // empty dir). `read_icb_extents` is equally strict for file ICBs.
+        // Only tag 261/266 can be a dir's ICB; any other tag must fail: the caller lists the
+        // folder empty and marks it incomplete. `read_icb_extents` is equally strict for files.
         _ => {
             return Err(Error::DiscRead {
                 sector: icb_abs as u64,
@@ -2115,6 +2141,8 @@ fn walk_directory(
     let mut pos = 0;
     let mut at_zero = false;
     let mut last: Option<(usize, usize)> = None;
+    // Entries the list names that cannot be listed.
+    let (mut nameless, mut repeated) = (0usize, 0usize);
 
     // The list ends at its information length. `<=`: a header ending exactly at `dir_end` is fully
     // present. A name spilling past `dir_end` is corruption and is handled below.
@@ -2182,18 +2210,32 @@ fn walk_directory(
 
                 // Avoid consuming unrelated leaf FEs before extraction reads them.
                 // Only name planning omits leaf sizes, kept private to `read_name_patches`.
-                // Directory probes and public full-size reads still propagate failures.
+                // A damaged File Entry costs this entry only: a file of unknown size, or an
+                // empty folder.
+                let mut unread = false;
                 let file_size = if read_leaf_sizes || is_dir {
-                    read_file_size(reader, meta, icb_lba)?
+                    match read_file_size(reader, meta, icb_lba) {
+                        Ok(size) => size,
+                        Err(e)
+                            if is_damage(&e)
+                                && charge_dir_sectors(dir_sectors, DAMAGE_COST, meta).is_ok() =>
+                        {
+                            tracing::warn!(target: "freemkv::udf", name = ?entry_name, icb_lba, code = e.code(), "File Entry unreadable; size unknown, listed as 0");
+                            unread = true;
+                            0
+                        }
+                        Err(e) => return Err(e),
+                    }
                 } else {
                     0
                 };
 
-                if is_dir && depth < MAX_DIR_DEPTH {
+                if is_dir && depth < MAX_DIR_DEPTH && !unread {
                     // Cycle guard: skip any ICB LBA we have already opened as
                     // a directory (self-referential or cross-linked dirs).
                     let icb_key = ((meta.start() as u64) << 32) | icb_lba as u64;
                     if visited.contains(&icb_key) {
+                        repeated += 1;
                         // Emit as a leaf so the name is preserved but don't
                         // recurse into the cycle.
                         entries.push(DirEntry {
@@ -2220,8 +2262,16 @@ fn walk_directory(
                             read_leaf_sizes,
                             incomplete,
                         ) {
-                            // Unfollowable AD chain: lose only this dir, as Linux/libudfread do.
-                            Err(e @ Error::UdfAdChainTooLong) => {
+                            // Lose only this folder, as Linux/libudfread do. The tree-wide caps
+                            // still end the walk.
+                            Err(e)
+                                if matches!(e, Error::UdfAdChainTooLong)
+                                    || (is_damage(&e)
+                                        && *budget <= MAX_TOTAL_DIR_ENTRIES
+                                        && *dir_sectors <= MAX_TOTAL_DIR_SECTORS
+                                        && charge_dir_sectors(dir_sectors, DAMAGE_COST, meta)
+                                            .is_ok()) =>
+                            {
                                 tracing::warn!(target: "freemkv::udf", code = e.code(), icb_lba, "subdirectory listed empty");
                                 incomplete.push(icb_lba);
                                 DirEntry {
@@ -2238,7 +2288,9 @@ fn walk_directory(
                     }
                 } else {
                     if is_dir {
-                        tracing::warn!(target: "freemkv::udf", icb_lba, "folder nested too deep: its files are not listed");
+                        if !unread {
+                            tracing::warn!(target: "freemkv::udf", icb_lba, "folder nested too deep: its files are not listed");
+                        }
                         incomplete.push(icb_lba);
                     }
                     entries.push(DirEntry {
@@ -2249,6 +2301,8 @@ fn walk_directory(
                         entries: Vec::new(),
                     });
                 }
+            } else {
+                nameless += 1;
             }
         }
 
@@ -2265,6 +2319,16 @@ fn walk_directory(
         (crc_len > 0 && 16 + crc_len >= len && rename::tag_intact(&dir_data[at..], crc_len))
             .then_some(at)
     });
+
+    // An entry whose header the end of the list cuts off. Zeros, and bytes past the information
+    // length, are padding.
+    let cut = pos < declared
+        && pos + 38 > dir_end
+        && dir_data[pos..declared].starts_with(&257u16.to_le_bytes());
+    if cut || nameless > 0 || repeated > 0 {
+        tracing::warn!(target: "freemkv::udf", icb_abs, cut, nameless, repeated, "directory names files that cannot be listed; they are missing from every copy");
+        incomplete.push(meta_lba);
+    }
 
     if list_lost_a_sector(&dir_data[..declared], pos, at_zero, proven) {
         tracing::warn!(target: "freemkv::udf", icb_abs, pos, "directory list breaks off in a blank sector; files after it are missing from every copy");

@@ -904,7 +904,37 @@ pub struct Extent {
 // Root `AACS/` or the HD DVD dir the key reads use; never `/BDMV/AACS`, which no key reader
 // (nor libaacs) reads and no disc has.
 pub(crate) fn aacs_dir_present(udf_fs: &crate::udf::UdfFs) -> bool {
-    udf_fs.find_dir("/AACS").is_some() || crate::aacs::find_hddvd_aacs_dir(udf_fs).is_some()
+    // A root folder of an HD DVD whose list is damaged may be the one that holds the keys; the
+    // packs then tell a clear disc (`hddvd_content_scrambled`).
+    let hidden = || {
+        udf_fs.find_dir("/HVDVD_TS").is_some()
+            && udf_fs.root.entries.iter().any(|e| {
+                e.is_dir
+                    && !["HVDVD_TS", "ADV_OBJ"]
+                        .iter()
+                        .any(|n| e.name.eq_ignore_ascii_case(n))
+                    && udf_fs.cut_short(e).is_some()
+            })
+    };
+    udf_fs.find_dir("/AACS").is_some()
+        || crate::aacs::find_hddvd_aacs_dir(udf_fs).is_some()
+        || hidden()
+}
+
+// A cut stream folder may hide files no map can name: recorded like one that cannot be placed.
+fn note_hidden_streams(udf_fs: &udf::UdfFs, scan: &mut StreamScan) {
+    // HD DVD has no `/BDMV/STREAM` to map.
+    let hidden = crate::whole_disc::hidden_streams(udf_fs)
+        .filter(|_| udf_fs.find_dir("/BDMV").is_some() || udf_fs.find_dir("/HVDVD_TS").is_none());
+    if let Some(sector) = hidden {
+        let cut = Error::DiscRead {
+            sector: sector.into(),
+            status: None,
+            sense: None,
+        };
+        let lost = crate::sector::bus_removal::UnmappedStreamFile::new;
+        scan.unmapped.push(lost("/BDMV/STREAM".into(), 0, &cut));
+    }
 }
 
 // Title-ranking heuristic thresholds. Each gates a DISTINCT decision — several share a value
@@ -2712,19 +2742,7 @@ impl Disc {
         let mut reads = ScanReads::buffered(&mut buffered);
         let scan = Self::stream_file_extents(&mut reads, &udf_fs, FeRereads::new(None));
         let mut scan = reads.verdict(scan)?;
-        // HD DVD has no `/BDMV/STREAM` to map.
-        let hidden = crate::whole_disc::hidden_streams(&udf_fs).filter(|_| {
-            udf_fs.find_dir("/BDMV").is_some() || udf_fs.find_dir("/HVDVD_TS").is_none()
-        });
-        if let Some(sector) = hidden {
-            let cut = Error::DiscRead {
-                sector: sector.into(),
-                status: None,
-                sense: None,
-            };
-            let lost = crate::sector::bus_removal::UnmappedStreamFile::new;
-            scan.unmapped.push(lost("/BDMV/STREAM".into(), 0, &cut));
-        }
+        note_hidden_streams(&udf_fs, &mut scan);
         crate::sector::bus_removal::unmapped_error(&scan.unmapped)?;
         Ok(crate::sector::bus_removal::BusMap::new(scan.files, &[]).covered_ranges())
     }
@@ -2772,7 +2790,9 @@ impl Disc {
         if !debus {
             return Ok(StreamScan::default());
         }
-        Self::stream_file_extents(reader, udf_fs, rereads)
+        let mut scan = Self::stream_file_extents(reader, udf_fs, rereads)?;
+        note_hidden_streams(udf_fs, &mut scan);
+        Ok(scan)
     }
 
     /// Extents, in file order, of every file under /BDMV/STREAM (the AACS Clip AV
