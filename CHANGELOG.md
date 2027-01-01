@@ -173,6 +173,14 @@
 - MKV: when a late AAC configuration cannot be written, the file is reported as failed instead of finished.
 - Reading an MKV: a crafted compressed block can no longer cost gigabytes of decompression.
 - MKV chapters that are too large or too many to read are reported in the log.
+- **DVD: a decrypted ISO or folder copy no longer stops when the key of a title set other than the main movie can only be taken from a higher-numbered title set or a menu.** As before, a key is used only once it verifies on the set's own sectors.
+- **DVD: a clear disc with stray scramble bits in a few packs can be copied and converted, and so can a loose `.vob` or `.mpg` file**, when each such pack can be shown to read as it is. It was refused as scrambled with no key. A stray pack no longer lets a scrambled one read with it through as clear.
+- DVD: a resumed copy that first meets scrambled data near the end of a title set also looks for the key in the part just before it.
+- DVD: when damage keeps freemkv from looking for a late CSS key, the log says so and the search is repeated after the damaged part.
+- **DVD: a title whose cell list is cut short in the IFO is read from the BUP copy when that one is whole.** The end of the movie was missing.
+- DVD: titles lost from a damaged title table are reported in the log and taken from the BUP copy when it lists more.
+- Blu-ray: a disc that picks its main movie by the player's country is ranked like one that picks by region or language, and unreadable navigation files are named in the log.
+- Blu-ray: playlist stream entries that name no stream are reported in the log, and control characters are removed from clip names.
 
 ## [1.8.15] — 2026-12-30
 
