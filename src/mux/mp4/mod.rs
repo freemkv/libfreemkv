@@ -33,8 +33,8 @@ const MOVIE_TIMESCALE: u32 = 90_000;
 // so sample offsets are fixed up front (no rewrite/offset patch at finish).
 // `moov` size scales with sample count (stsz/co64/ctts/stts/stss per sample).
 
-/// Estimated `moov` bytes per sample (calibrated against real discs; bias high).
-const BYTES_PER_SAMPLE: u64 = 16;
+/// Estimated `moov` bytes per sample: stsz 4, co64 8, and up to 8 of stts or ctts.
+const BYTES_PER_SAMPLE: u64 = 20;
 /// Safety buffer added on top of the rounded estimate.
 const RESERVE_BUFFER: u64 = 4 << 20; // 4 MiB
 /// Floor for the estimate, before `RESERVE_BUFFER` is added (short/unknown-duration titles).
@@ -83,12 +83,17 @@ fn estimate_reserve(title: &DiscTitle, included: &[usize]) -> u64 {
             DiscStream::Audio(a) => {
                 // A DTS core AU is ~512 samples vs 1536 for (E-)AC-3; modelling every
                 // audio track as AC-3 under-reserved DTS tracks 3x and forced fallback.
+                // An unknown rate is 0.0, which would count no samples at all.
+                let hz = match a.sample_rate.hz() {
+                    hz if hz > 0.0 => hz,
+                    _ => 48_000.0,
+                };
                 let (rate, samples_per_frame) = match a.codec {
                     // The frame is counted in core samples, and the core is at most 48 kHz.
-                    Codec::Dts | Codec::DtsHdMa | Codec::DtsHdHr => {
-                        (a.sample_rate.hz().min(48_000.0), 512.0)
-                    }
-                    _ => (a.sample_rate.hz(), 1536.0),
+                    Codec::Dts | Codec::DtsHdMa | Codec::DtsHdHr => (hz.min(48_000.0), 512.0),
+                    Codec::Aac => (hz, 1024.0),
+                    Codec::Mp2 | Codec::Mp3 => (hz, 1152.0),
+                    _ => (hz, 1536.0),
                 };
                 est_samples += dur * (rate / samples_per_frame);
             }
