@@ -1,16 +1,15 @@
-//! `PrefetchedSectorSource` — runs the wrapped read+decrypt in a
-//! dedicated producer thread and surfaces the prepared plaintext
-//! buffers on demand via a bounded channel, so disk+decrypt and
-//! demux run in parallel instead of serialized on one thread.
+//! The producer thread of a title read: `spawn_producer` walks the extent list in order, reads
+//! and decrypts each batch and hands it to a `BatchOut`. The mux's demuxes the batch on this
+//! same thread (`mux::demux_thread`), while it is still in the core's cache.
 //!
-//! The producer thread ([`PrefetchedSectorSource::new`]) walks the extent list in order,
-//! sending batches into a bounded channel; sender drop reads as end-of-stream. `read_sectors`
-//! ignores its `lba`/`count` args.
+//! [`PrefetchedSectorSource`] sends the plaintext batches through a bounded channel instead;
+//! sender drop reads as end-of-stream. Its `read_sectors` ignores its `lba`/`count` args.
 
 use crate::ctx::Ctx;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::halt::{DriveHolder, Halt, Recv, SendOutcome};
 use crate::sector::SectorSource;
+use crate::sector::read_stage::{ExtentWalk, ReadPolicy};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use std::time::Duration;
 
@@ -37,8 +36,6 @@ pub struct PrefetchedSectorSource {
     /// `Vec::new()`-ing one per batch (musl mallocng cross-thread
     /// alloc/free was the dominant cost in the demux thread before).
     recycle_tx: Sender<Vec<u8>>,
-    /// The producer (a Drive holder for a disc or image, §2.5): joined on drop.
-    producer: Option<Producer>,
     /// Total sector count across all extents, computed once at
     /// construction (the sum of each extent's `sector_count`) and
     /// returned by [`capacity_sectors`]. Never updated by reads.
@@ -55,6 +52,9 @@ pub struct PrefetchedSectorSource {
     unmapped: Vec<crate::sector::bus_removal::UnmappedStreamFile>,
     /// The op's token: once cancelled, the closed channel is a stop, not EOF (L096).
     halt: Halt,
+    /// Declared after the channels: they drop first, so a producer blocked on one of them
+    /// ends, and this then joins it.
+    shell: PrefetchShell,
 }
 
 // The producer thread: a Drive holder (§2.5) for a disc or image read, a plain thread for a
@@ -81,13 +81,135 @@ pub(crate) struct ByteView {
     pub(crate) len: u64,
 }
 
-// Hand `item` to the consumer, waiting on a full channel; `false` once the consumer is
-// gone or `halt` is cancelled (observed within a slice), so the producer returns.
-fn send_or_stop(halt: &Halt, tx: &Sender<Batch>, item: Batch) -> bool {
+/// Where the producer thread hands its batches.
+pub(crate) trait BatchOut: Send + 'static {
+    /// The buffer for the next read; `None` ends the producer.
+    fn buffer(&mut self, halt: &Halt) -> Option<Vec<u8>>;
+
+    /// Take the filled buffer, waiting for room; `false` (the consumer is gone, or a Stop)
+    /// ends the producer.
+    fn batch(&mut self, halt: &Halt, buf: Vec<u8>) -> bool;
+
+    /// The last call: the input ended (`Ok`), failed, or was stopped. None comes once the
+    /// consumer is gone.
+    fn end(self, halt: &Halt, end: std::io::Result<()>);
+}
+
+/// Start the producer over `reader`, as `walk` reads it, each batch going to `out`. `view` is a
+/// file's byte view; without one the thread is a Drive holder.
+pub(crate) fn spawn_producer<S: SectorSource + Send + 'static>(
+    mut reader: S,
+    mut walk: ExtentWalk,
+    mut view: Option<ByteView>,
+    halt: &Halt,
+    out: impl BatchOut,
+) -> Result<PrefetchShell> {
+    #[cfg(test)]
+    assert!(
+        view.is_some() || crate::halt::DRIVE_HOLDER_TEST_LOCK.try_lock().is_err(),
+        "a test that spawns a prefetcher (a Drive holder) must hold DRIVE_HOLDER_TEST_LOCK"
+    );
+    let holds_drive = view.is_none();
+    let next = move |buf: &mut Vec<u8>| -> std::io::Result<bool> {
+        let Some(view) = view.as_mut() else {
+            return Ok(walk.next(&mut reader, buf)?);
+        };
+        if !view.prefix.is_empty() {
+            *buf = std::mem::take(&mut view.prefix);
+            return Ok(true);
+        }
+        // A byte view ends at the file's real length.
+        if view.len == 0 || !walk.next(&mut reader, buf)? {
+            return Ok(false);
+        }
+        buf.truncate(view.len.min(buf.len() as u64) as usize);
+        view.len -= buf.len() as u64;
+        Ok(true)
+    };
+    spawn_thread(holds_drive, halt, out, next)
+}
+
+/// The producer thread: `next` fills a buffer (`false`: the input ended) and `out` takes it.
+pub(crate) fn spawn_thread(
+    holds_drive: bool,
+    halt: &Halt,
+    mut out: impl BatchOut,
+    mut next: impl FnMut(&mut Vec<u8>) -> std::io::Result<bool> + Send + 'static,
+) -> Result<PrefetchShell> {
+    let halt = halt.clone();
+    let body = move || {
+        // catch_unwind so a panic (decrypt source, read path, demuxer, events) isn't mistaken
+        // for clean EOF, which would finalize a TRUNCATED mux as success. After one, only the
+        // channel of `out` is used, so this is sound.
+        let run = std::panic::AssertUnwindSafe(|| -> Option<std::io::Result<()>> {
+            while !halt.is_cancelled() {
+                let Some(mut buf) = out.buffer(&halt) else {
+                    break;
+                };
+                match next(&mut buf) {
+                    Ok(true) => {}
+                    Ok(false) => return Some(Ok(())),
+                    Err(e) => return Some(Err(e)),
+                }
+                if !out.batch(&halt, buf) {
+                    break;
+                }
+            }
+            halt.is_cancelled().then(|| Err(Error::Halted.into()))
+        });
+        let end = std::panic::catch_unwind(run)
+            .unwrap_or_else(|_| Some(Err(Error::DemuxThreadPanicked.into())));
+        if let Some(end) = end {
+            out.end(&halt, end);
+        }
+    };
+    let producer = match holds_drive {
+        true => crate::halt::spawn_drive_holder("prefetch", body).map(Producer::Drive),
+        false => std::thread::Builder::new()
+            .name("freemkv-prefetch".into())
+            .spawn(body)
+            .map(Producer::File),
+    }
+    .map_err(|e| Error::IoError { source: e })?;
+    Ok(PrefetchShell {
+        producer: Some(producer),
+    })
+}
+
+/// Hand `item` to the consumer, waiting on a full channel; `false` once the consumer is gone
+/// or `halt` is cancelled (observed within a slice).
+pub(crate) fn send_or_stop<T: Send>(halt: &Halt, tx: &Sender<T>, item: T) -> bool {
     matches!(
         halt.send_timeout(tx, item, Duration::MAX),
         Ok(SendOutcome::Sent)
     )
+}
+
+// A `PrefetchedSectorSource`'s channels: its pool of buffers goes round.
+struct Channels {
+    tx: Sender<Batch>,
+    recycle_rx: Receiver<Vec<u8>>,
+}
+
+impl BatchOut for Channels {
+    // Halt-aware: a cancel does not disconnect the channel. Disconnected: the consumer is gone.
+    fn buffer(&mut self, halt: &Halt) -> Option<Vec<u8>> {
+        match halt.recv_timeout(&self.recycle_rx, Duration::MAX) {
+            Ok(Recv::Item(buf)) => Some(buf),
+            _ => None,
+        }
+    }
+
+    fn batch(&mut self, halt: &Halt, buf: Vec<u8>) -> bool {
+        send_or_stop(halt, &self.tx, Ok(buf))
+    }
+
+    // The end of the input and a Stop send nothing: the channel closes.
+    fn end(self, halt: &Halt, end: std::io::Result<()>) {
+        if let Err(e) = end {
+            send_or_stop(halt, &self.tx, Err(e));
+        }
+    }
 }
 
 impl PrefetchedSectorSource {
@@ -125,153 +247,47 @@ impl PrefetchedSectorSource {
     where
         S: SectorSource + Send + 'static,
     {
-        let policy = crate::sector::read_stage::ReadPolicy::Image {
+        let policy = ReadPolicy::Image {
             batch: batch_sectors,
         };
-        Self::with_policy(reader, extents, policy, unit_align, ctx).map(|(s, _)| s)
-    }
-
-    /// The producer running the Read stage over `extents` under `policy` (an image's fixed
-    /// batches, or a live drive's adaptive, recovering reads), in `unit_align`-sector
-    /// units. Also returns the read loss the stage counts.
-    pub(crate) fn with_policy<S>(
-        reader: S,
-        extents: Vec<crate::disc::Extent>,
-        policy: crate::sector::read_stage::ReadPolicy,
-        unit_align: u16,
-        ctx: &Ctx,
-    ) -> Result<(Self, std::sync::Arc<crate::sector::read_stage::ReadLoss>)>
-    where
-        S: SectorSource + Send + 'static,
-    {
         Self::spawn(reader, extents, policy, unit_align, ctx, None)
     }
 
-    /// The producer over a file's byte view (`m2ts://`): the same Read stage under `policy`
-    /// in single-sector units, its chunks preceded by `view.prefix` and clipped to `view.len`.
-    pub(crate) fn file_bytes<S>(
+    // The producer running the Read stage over `extents` under `policy` (an image's fixed
+    // batches, or a live drive's adaptive, recovering reads), in `unit_align`-sector units.
+    fn spawn<S>(
         reader: S,
         extents: Vec<crate::disc::Extent>,
-        policy: crate::sector::read_stage::ReadPolicy,
-        ctx: &Ctx,
-        view: ByteView,
-    ) -> Result<(Self, std::sync::Arc<crate::sector::read_stage::ReadLoss>)>
-    where
-        S: SectorSource + Send + 'static,
-    {
-        Self::spawn(reader, extents, policy, 1, ctx, Some(view))
-    }
-
-    fn spawn<S>(
-        mut reader: S,
-        extents: Vec<crate::disc::Extent>,
-        policy: crate::sector::read_stage::ReadPolicy,
+        policy: ReadPolicy,
         unit_align: u16,
         ctx: &Ctx,
         view: Option<ByteView>,
-    ) -> Result<(Self, std::sync::Arc<crate::sector::read_stage::ReadLoss>)>
+    ) -> Result<Self>
     where
         S: SectorSource + Send + 'static,
     {
-        let mut walk =
-            crate::sector::read_stage::ExtentWalk::new(extents, policy, unit_align, ctx)?;
-        let loss = walk.loss();
+        let walk = ExtentWalk::new(extents, policy, unit_align, ctx)?;
         let total_sectors = walk.total_sectors();
-        let batch_sectors = policy.batch();
         let unmapped = reader.unmapped_stream_files().to_vec();
         let (tx, rx) = bounded::<Batch>(PREFETCH_CHANNEL_DEPTH);
         // Room for every pool buffer and a byte view's prefix, so a recycle never blocks.
         let (recycle_tx, recycle_rx) = bounded::<Vec<u8>>(PREFETCH_CHANNEL_DEPTH + 2);
-        let batch_bytes = batch_sectors as usize * crate::consts::SECTOR_BYTES;
-        let wait = ctx.halt.clone();
-
         // Seed the recycle pool so the producer has a buffer on the first
         // iteration; otherwise the first recycle_rx.recv() blocks forever.
+        let batch_bytes = policy.batch() as usize * crate::consts::SECTOR_BYTES;
         for _ in 0..(PREFETCH_CHANNEL_DEPTH + 1) {
             let _ = recycle_tx.send(vec![0u8; batch_bytes]);
         }
-
-        #[cfg(test)]
-        assert!(
-            view.is_some() || crate::halt::DRIVE_HOLDER_TEST_LOCK.try_lock().is_err(),
-            "a test that spawns a prefetcher (a Drive holder) must hold DRIVE_HOLDER_TEST_LOCK"
-        );
-        let file_view = view.is_some();
-        let body = move || {
-            // A byte view: what is still to go out after the prefix.
-            let (prefix, mut left) = match view {
-                Some(v) => (v.prefix, Some(v.len)),
-                None => (Vec::new(), None),
-            };
-            // catch_unwind so a panic (decrypt source, read path, events) isn't
-            // mistaken for clean EOF: a dropped `tx` alone would finalize a
-            // TRUNCATED mux as success. Locals are thread-local, so this is sound.
-            let body = std::panic::AssertUnwindSafe(|| {
-                if !prefix.is_empty() && !send_or_stop(&wait, &tx, Ok(prefix)) {
-                    return;
-                }
-                loop {
-                    if wait.is_cancelled() {
-                        return;
-                    }
-                    // Halt-aware: a cancel does not disconnect the channel, so a plain recv()
-                    // would never re-reach the check. Disconnected = the consumer is gone.
-                    let Ok(Recv::Item(mut buf)) = wait.recv_timeout(&recycle_rx, Duration::MAX)
-                    else {
-                        return;
-                    };
-                    match walk.next(&mut reader, &mut buf) {
-                        Ok(true) => {}
-                        // Drop tx — the consumer sees RecvError → EOF.
-                        Ok(false) => return,
-                        Err(e) => {
-                            send_or_stop(&wait, &tx, Err(e.into()));
-                            return;
-                        }
-                    }
-                    // A byte view ends at the file's real length.
-                    let last = left.is_some_and(|l| buf.len() as u64 >= l);
-                    if let Some(l) = left.as_mut() {
-                        buf.truncate((*l).min(buf.len() as u64) as usize);
-                        *l -= buf.len() as u64;
-                    }
-                    if !buf.is_empty() && !send_or_stop(&wait, &tx, Ok(buf)) {
-                        return; // consumer dropped, or stopped
-                    }
-                    if last {
-                        return;
-                    }
-                }
-            });
-            if std::panic::catch_unwind(body).is_err() {
-                // Panicked mid-stream — surface a typed error so the demux
-                // doesn't read the dropped channel as clean EOF and truncate.
-                // Ignore send failure: consumer already gone, nothing to report.
-                let e = crate::error::Error::DemuxThreadPanicked.into();
-                send_or_stop(&wait, &tx, Err(e));
-            }
-        };
-        let producer = match file_view {
-            false => crate::halt::spawn_drive_holder("prefetch", body).map(Producer::Drive),
-            true => std::thread::Builder::new()
-                .name("freemkv-prefetch".into())
-                .spawn(body)
-                .map(Producer::File),
-        }
-        .map_err(|e| crate::error::Error::IoError { source: e })?;
-
-        Ok((
-            Self {
-                rx,
-                recycle_tx,
-                producer: Some(producer),
-                total_sectors,
-                producer_failed: false,
-                unmapped,
-                halt: ctx.halt.clone(),
-            },
-            loss,
-        ))
+        let out = Channels { tx, recycle_rx };
+        Ok(Self {
+            rx,
+            recycle_tx,
+            total_sectors,
+            producer_failed: false,
+            unmapped,
+            halt: ctx.halt.clone(),
+            shell: spawn_producer(reader, walk, view, &ctx.halt, out)?,
+        })
     }
 
     /// Peel off the channels for zero-copy pipeline mode: the caller pulls buffers from the
@@ -281,19 +297,8 @@ impl PrefetchedSectorSource {
     /// Drop both channel ends BEFORE the shell, or the join waits forever on a producer blocked
     /// on them. `let (rx, recycle, shell) = …` drops `shell` first at the end of a scope: end it
     /// with `drop((rx, recycle)); drop(shell);`.
-    pub fn into_channels(mut self) -> (Receiver<Batch>, Sender<Vec<u8>>, PrefetchShell) {
-        // Same dead-channel swap `Drop for PrefetchedSectorSource` uses below: leaves `self`
-        // holding only harmless placeholders, so no `unsafe`/`ManuallyDrop`/`ptr::read`, and
-        // no double-drop (real endpoints already moved out via `mem::replace`/`Option::take`).
-        let (dead_tx, dead_rx) = bounded::<Batch>(0);
-        drop(dead_tx);
-        let rx = std::mem::replace(&mut self.rx, dead_rx);
-        let (dead_send, dead_recv) = bounded::<Vec<u8>>(0);
-        drop(dead_recv);
-        let recycle = std::mem::replace(&mut self.recycle_tx, dead_send);
-        let producer = self.producer.take();
-        // `self` drops here: dead endpoints no-op, `producer` is `None` (no join).
-        (rx, recycle, PrefetchShell { producer })
+    pub fn into_channels(self) -> (Receiver<Batch>, Sender<Vec<u8>>, PrefetchShell) {
+        (self.rx, self.recycle_tx, self.shell)
     }
 }
 
@@ -313,26 +318,6 @@ pub(crate) fn holder_test_lock() -> std::sync::MutexGuard<'static, ()> {
 
 impl Drop for PrefetchShell {
     fn drop(&mut self) {
-        if let Some(h) = self.producer.take() {
-            h.join();
-        }
-    }
-}
-
-impl Drop for PrefetchedSectorSource {
-    fn drop(&mut self) {
-        // Drop endpoints BEFORE joining: siblings drop only after this body
-        // returns, and joining first left a producer blocked forever in
-        // `tx.send`. Swap in disconnected stand-ins to drop the real ones.
-        let (dead_tx, dead_rx) = bounded::<Batch>(0);
-        drop(dead_tx);
-        drop(std::mem::replace(&mut self.rx, dead_rx));
-        let (dead_send, dead_recv) = bounded::<Vec<u8>>(0);
-        drop(dead_recv);
-        drop(std::mem::replace(&mut self.recycle_tx, dead_send));
-        // Now the producer's next `send`/`recv` returns Err and its loop exits;
-        // joining gives a deterministic shutdown — no detached thread can outlive
-        // the source.
         if let Some(h) = self.producer.take() {
             h.join();
         }

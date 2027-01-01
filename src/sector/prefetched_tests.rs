@@ -973,12 +973,13 @@ fn a_byte_view_is_clipped_to_the_real_length() {
             prefix: Vec::new(),
             len,
         };
-        let (mut pf, _loss) = PrefetchedSectorSource::file_bytes(
+        let mut pf = PrefetchedSectorSource::spawn(
             PatternSource { capacity: 16 },
             extents,
             policy,
+            1,
             &Ctx::default(),
-            view,
+            Some(view),
         )
         .expect("spawn");
         let (got, last) = drain_direct(&mut pf, 2, 16);
@@ -1643,8 +1644,8 @@ fn live_reads_deliver_plaintext() {
             batch: 15,
             skip_errors: false,
         };
-        let (mut pf, _) =
-            PrefetchedSectorSource::with_policy(reader, extents, policy, 3, &Ctx::default())
+        let mut pf =
+            PrefetchedSectorSource::spawn(reader, extents, policy, 3, &Ctx::default(), None)
                 .unwrap();
         let (got, last) = drain_direct(&mut pf, 15, 10);
         assert!(matches!(last, Ok(0)), "{last:?}");
@@ -1667,8 +1668,8 @@ fn a_byte_view_serves_its_prefix_first() {
         len: 3 * 2048 + 100,
     };
     let source = PatternSource { capacity: 16 };
-    let (mut pf, _loss) =
-        PrefetchedSectorSource::file_bytes(source, extents, policy, &Ctx::default(), view)
+    let mut pf =
+        PrefetchedSectorSource::spawn(source, extents, policy, 1, &Ctx::default(), Some(view))
             .expect("spawn");
     let (got, last) = drain_direct(&mut pf, 2, 16);
     assert!(matches!(last, Ok(0)), "{last:?}");

@@ -11,6 +11,7 @@ use super::pipelined_stream::PipelinedPesStream;
 use super::stdio::StdioStream;
 use crate::disc::{ContentFormat, DiscTitle};
 use crate::sector::SectorSource;
+use crate::sector::read_stage::ExtentWalk;
 use crate::sector::stage::Stage;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -763,7 +764,7 @@ struct IsoPlan {
 }
 
 /// The ISO title mux over a [`KeyRing`](crate::keys::KeyRing) (KU §3.1): the
-/// set's decrypting reader (its map and on-arrival proof) under the prefetcher, with no
+/// set's decrypting reader (its map and on-arrival proof) under the read thread, with no
 /// resolution here. `title` is an already-scanned title; E7013 if the set does not cover
 /// its extents or the image is not a sector-exact copy of the set's disc.
 pub(crate) fn build_iso_pipeline_keyed<S: SectorSource + Send + 'static>(
@@ -819,7 +820,7 @@ pub(crate) fn build_keyed_pipeline<S: SectorSource + Send + 'static>(
     iso_pipeline_tail(decrypting, plan, title, ctx)
 }
 
-// The shared tail of the ISO title mux: decrypting reader → prefetcher → demux → parse.
+// The shared tail of the ISO title mux: decrypting reader → read thread (demux) → parse.
 fn iso_pipeline_tail(
     mut decrypting: crate::whole_disc::PreparedReader<Box<dyn SectorSource>>,
     plan: IsoPlan,
@@ -859,23 +860,27 @@ fn iso_pipeline_tail(
     decrypting.observe(ctx);
     let blanked = decrypting.blanked_counter();
 
-    let alignment = decrypting.alignment();
-    let (prefetched, read_loss) = crate::sector::PrefetchedSectorSource::with_policy(
-        decrypting, extents, policy, alignment, ctx,
-    )
-    .map_err(|e| -> io::Error { e.into() })?;
-    let (rx, recycle_tx, shell) = prefetched.into_channels();
+    let walk = ExtentWalk::new(extents, policy, decrypting.alignment(), ctx)?;
+    let state = build_demux_state(&title, format);
+    read_and_demux(decrypting, walk, None, title, state, ctx).map(|s| s.with_blanked(blanked))
+}
 
-    let (parsers, pid_to_track, ts, ps) = build_demux_state(&title, format);
+// The tail every read shares: read, decrypt and demux on one thread, parse on the caller's.
+fn read_and_demux<S: SectorSource + Send + 'static>(
+    reader: S,
+    walk: ExtentWalk,
+    view: Option<crate::sector::prefetched::ByteView>,
+    title: DiscTitle,
+    (parsers, pid_to_track, ts, ps): DemuxState,
+    ctx: &crate::ctx::Ctx,
+) -> io::Result<PipelinedPesStream> {
+    let read_loss = walk.loss();
     let demux_loss =
         (ps.as_ref().map(|p| p.lost_packets())).or_else(|| ts.as_ref().map(|t| t.lost_packets()));
-    let (demux_thread, demux_rx) =
-        super::demux_thread::DemuxThread::spawn_zero_copy(rx, recycle_tx, shell, ctx, ts, ps)
-            .map_err(|e| -> io::Error { e.into() })?;
+    let (read_thread, rx) = super::demux_thread::spawn(reader, walk, view, ctx, ts, ps)?;
     Ok(
-        PipelinedPesStream::new(demux_thread, demux_rx, title, parsers, pid_to_track)
+        PipelinedPesStream::new(read_thread, rx, title, parsers, pid_to_track)
             .with_ctx(ctx)
-            .with_blanked(blanked)
             .with_read_loss(read_loss)
             .with_demux_loss(demux_loss),
     )
@@ -1014,7 +1019,7 @@ fn fill(r: &mut impl std::io::Read, head: &mut Vec<u8>, from: usize) -> io::Resu
 
 // Assemble the M2TS file mux pipeline (read -> demux -> parse). Scans the head for an FMKV
 // header or PMT/PAT through the stage's byte view, then hands the stage to the one Read
-// stage and prefetcher, whose chunks follow the head's unconsumed bytes into the demux.
+// stage and its thread, whose chunks follow the head's unconsumed bytes into the demux.
 fn build_m2ts_pipeline(
     mut reader: crate::sector::stage::SectorBytes<
         crate::sector::DecryptingSectorSource<Box<dyn SectorSource>>,
@@ -1090,25 +1095,12 @@ fn build_m2ts_pipeline(
     let policy = crate::sector::read_stage::ReadPolicy::Image {
         batch: M2TS_READ_SECTORS,
     };
-    let (prefetched, read_loss) =
-        crate::sector::PrefetchedSectorSource::file_bytes(stage, extents, policy, ctx, view)
-            .map_err(|e| -> io::Error { e.into() })?;
-    let (rx, recycle_tx, shell) = prefetched.into_channels();
-
-    let (parsers, pid_to_track, mut ts, ps) = build_demux_state(&title, ContentFormat::BdTs);
-    if let Some(t) = &mut ts {
-        t.ends_with_file();
+    let walk = ExtentWalk::new(extents, policy, 1, ctx)?;
+    let mut state = build_demux_state(&title, ContentFormat::BdTs);
+    if let Some(ts) = &mut state.2 {
+        ts.ends_with_file();
     }
-    let demux_loss = ts.as_ref().map(|t| t.lost_packets());
-    let (demux_thread, demux_rx) =
-        super::demux_thread::DemuxThread::spawn_zero_copy(rx, recycle_tx, shell, ctx, ts, ps)
-            .map_err(|e| -> io::Error { e.into() })?;
-    Ok(
-        PipelinedPesStream::new(demux_thread, demux_rx, title, parsers, pid_to_track)
-            .with_ctx(ctx)
-            .with_read_loss(read_loss)
-            .with_demux_loss(demux_loss),
-    )
+    read_and_demux(stage, walk, Some(view), title, state, ctx)
 }
 
 #[cfg(test)]

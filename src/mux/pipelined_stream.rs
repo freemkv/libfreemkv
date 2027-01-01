@@ -1,40 +1,38 @@
 //! `PipelinedPesStream` — the read-side of the freemkv mux highway.
 //!
-//! Given a `crate::mux::demux_thread::DemuxThread` and a set of codec
+//! Given the read thread's demuxed batches and a set of codec
 //! parsers, this struct implements [`crate::pes::PesSource`] by running codec
 //! parse on the caller's thread and emitting `PesFrame`s one at a time.
 //!
 //! ```text
-//! Thread A: read + decrypt   (PrefetchedSectorSource)
-//! Thread B: TS or PS demux   (DemuxThread)
-//! Thread C: codec parse      (this struct, on the caller's thread)
+//! Thread A: read + decrypt + TS or PS demux   (demux_thread)
+//! Thread B: codec parse                       (this struct, on the caller's thread)
 //! ```
 
 use super::codec::CodecParser;
-use super::demux_thread::{DemuxBatch, DemuxThread};
+use super::demux_thread::DemuxBatch;
 use super::ts::PesPacket;
 use crate::disc::DiscTitle;
 use crate::pes::{PesFrame, PesSource};
+use crate::sector::prefetched::PrefetchShell;
 use crossbeam_channel::Receiver;
 use std::io;
 
 // Most video bytes on another `stream_id`, with none on the routed one, before it is followed.
 const OTHER_VIDEO_RUN: usize = 1024 * 1024;
 
-/// [`PesSource`] over the demuxed transport or program stream batches of a `DemuxThread`,
+/// [`PesSource`] over the demuxed transport or program stream batches of the read thread,
 /// running codec parse on the caller's thread.
 pub struct PipelinedPesStream {
     title: DiscTitle,
     parsers: Vec<(u16, Box<dyn CodecParser>)>,
     pid_to_track: Vec<(u16, usize)>,
 
-    /// Declared BEFORE `demux_thread`: dropped first, so a worker blocked on a
-    /// full channel exits before `DemuxThread::drop` joins it.
+    /// Declared BEFORE `_read_thread`: dropped first, so a worker blocked on a
+    /// full channel exits before the handle's drop joins it.
     demux_rx: Receiver<DemuxBatch>,
-    /// Kept alive so dropping this stream joins the demux + producer
-    /// workers deterministically. Never poked directly after spawn.
-    #[allow(dead_code)]
-    demux_thread: DemuxThread,
+    /// Dropping this stream joins the read thread.
+    _read_thread: PrefetchShell,
 
     pending_frames: std::collections::VecDeque<PesFrame>,
     /// One PES's parsed frames, reused for every PES (`CodecParser::parse_into`).
@@ -159,11 +157,11 @@ fn gate_admits(
 }
 
 impl PipelinedPesStream {
-    // Wire up the stream; takes ownership of DemuxThread so cleanup is bounded
+    // Wire up the stream; takes the read thread's handle so cleanup is bounded
     // on drop. pub(crate): external callers go through super::resolve::input /
     // build_iso_pipeline instead.
     pub(crate) fn new(
-        demux_thread: DemuxThread,
+        read_thread: PrefetchShell,
         demux_rx: Receiver<DemuxBatch>,
         title: DiscTitle,
         parsers: Vec<(u16, Box<dyn CodecParser>)>,
@@ -216,7 +214,7 @@ impl PipelinedPesStream {
             parsers,
             pid_to_track,
             demux_rx,
-            demux_thread,
+            _read_thread: read_thread,
             pending_frames: std::collections::VecDeque::new(),
             parsed: Vec::new(),
             eof: false,

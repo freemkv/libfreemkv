@@ -32,7 +32,6 @@ pub(crate) mod au_assembly;
 pub(crate) mod codec;
 pub(crate) mod decode_ts;
 pub(crate) mod demux_sink;
-#[allow(dead_code)]
 pub(crate) mod demux_thread;
 
 // Internal modules — implementation details. Their *types* are re-exported where
