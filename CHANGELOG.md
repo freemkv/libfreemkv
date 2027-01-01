@@ -813,7 +813,7 @@
 - Deluxe labels: titles whose lists disagree, or a damaged jar folder, no longer give a high-confidence label.
 - A damaged block of folder entries costs those folders, not the whole disc.
 - Small files whose entry failed to read once are included in the metadata ranges again.
-- FMTS: reused keys that do not cover the disc's segment table are refused instead of decrypting wrongly.
+- FMTS: reused keys that do not cover the disc's segment table are no longer used; the key sources are asked again.
 - A clear unit with a stale encryption flag, split between two extents, is kept in an image copy.
 - Crafted discs can no longer use excessive time, memory or log space through jars, names or segment tables.
 

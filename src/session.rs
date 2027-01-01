@@ -663,7 +663,7 @@ fn read_units(
         }
         Err(e) if crate::keys::evidence::fatal_read_of(reader, &e) => Err(e),
         Err(e) => {
-            tracing::warn!(target: "freemkv::scan", phase = "folder_verdict", lba,
+            tracing::warn!(target: "freemkv::scan", phase = "content_sample", lba,
                 error = %e, "content cannot be read here; not sampled");
             Ok(None)
         }

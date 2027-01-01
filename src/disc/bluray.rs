@@ -403,10 +403,10 @@ impl Disc {
                     }
                     Err(code) => {
                         let dropped = code == crate::error::E_UDF_NOT_FOUND
-                            && !udf_fs
+                            && udf_fs
                                 .find_dir("/BDMV/CLIPINF")
                                 .or_else(|| udf_fs.find_dir("/BDMV"))
-                                .is_some_and(|d| udf_fs.cut_short(d).is_some());
+                                .is_none_or(|d| udf_fs.cut_short(d).is_none());
                         // The REAL code: DiscRead, UdfNotFound and ClpiParse are different
                         // populations to triage. Once per clip, and for every playlist dropped for
                         // it: later ones only replay the code.

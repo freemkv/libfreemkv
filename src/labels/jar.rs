@@ -526,6 +526,9 @@ pub struct ExtentReader<'a> {
     buf_start: u64,
     // Failed reads of `reader`: past `MAX_JAR_READ_FAULTS` no more is asked of it.
     faults: u8,
+    // Disc sectors of a chunk that failed: read one at a time. A single one is bad itself and is
+    // not asked for again.
+    rough: Option<(u64, u64)>,
 }
 
 impl<'a> ExtentReader<'a> {
@@ -538,6 +541,7 @@ impl<'a> ExtentReader<'a> {
             buf: Vec::new(),
             buf_start: 0,
             faults: 0,
+            rough: None,
         }
     }
 
@@ -696,17 +700,36 @@ impl<'a> ExtentReader<'a> {
         for &(lba, len) in &self.extents {
             if self.pos < base + len {
                 let sec = (self.pos - base) / 2048;
+                let at = u64::from(lba) + sec;
+                if let Some((s, e)) = self.rough.filter(|r| (r.0..r.1).contains(&at)) {
+                    if e - s == 1 {
+                        return Err(std::io::ErrorKind::Other.into());
+                    }
+                    return self.load_one(lba, base, len, sec);
+                }
                 let first = if backward {
                     sec.saturating_sub(CHUNK_SECTORS - 1)
                 } else {
                     sec
                 };
                 let end = (first + CHUNK_SECTORS).min(len.div_ceil(2048));
-                return self.load(lba, base, len, first, end);
+                let got = self.load(lba, base, len, first, end);
+                if got.is_ok() || end - first == 1 {
+                    return got;
+                }
+                self.rough = Some((u64::from(lba) + first, u64::from(lba) + end));
+                return self.load_one(lba, base, len, sec);
             }
             base += len;
         }
         Err(std::io::ErrorKind::UnexpectedEof.into())
+    }
+
+    // The one sector `sec` of the extent at `lba`, beside a chunk that failed.
+    fn load_one(&mut self, lba: u32, base: u64, len: u64, sec: u64) -> std::io::Result<()> {
+        let at = u64::from(lba) + sec;
+        self.load(lba, base, len, sec, sec + 1)
+            .inspect_err(|_| self.rough = Some((at, at + 1)))
     }
 
     // Read sectors [first, end) of the extent at `lba` (file offset `base`, `len`
@@ -717,11 +740,11 @@ impl<'a> ExtentReader<'a> {
             .ok()
             .and_then(|f| lba.checked_add(f))
             .ok_or(std::io::ErrorKind::InvalidData)?;
-        if !charge_read(u64::from(count) * 2048) {
+        // A bad sector costs the entries on it; a jar with several stops here.
+        if self.faults >= MAX_JAR_READ_FAULTS {
             return Err(std::io::ErrorKind::Other.into());
         }
-        // A bad sector costs the entries whose chunk holds it; a jar full of them stops here.
-        if self.faults >= MAX_JAR_READ_FAULTS {
+        if !charge_read(u64::from(count) * 2048) {
             return Err(std::io::ErrorKind::Other.into());
         }
         let mut buf = vec![0u8; count as usize * 2048];
