@@ -3050,3 +3050,93 @@ fn autodetect_names_no_path_for_a_node_that_is_gone() {
         "{e:?}"
     );
 }
+
+// A power-on reported while a scan has the bus key off is still checked when the key goes back.
+#[test]
+fn a_power_on_while_the_bus_key_is_off_is_checked_when_it_goes_back() {
+    let state = SharedDrive::default();
+    let mut d = session(&state, false);
+    d.set_bus_stage(crate::sector::bus_removal::BusStage::AacsHostKey([7; 16]));
+    let wired = d.take_bus_stage();
+    {
+        let mut drive = state.lock().unwrap();
+        (drive.attentions, drive.attention_ascq) = (vec![0x29], 0x01);
+        drive.reports_recovered = false;
+    }
+    d.drive_status();
+    d.restore_bus_stage(wired);
+    assert_reads_as_lost(&mut d, &state);
+}
+
+// A new handshake that then fails does not vouch for the key it never replaced.
+#[test]
+fn a_new_handshake_does_not_vouch_for_the_key_taken_off_before_it() {
+    let state = SharedDrive::default();
+    let mut d = session(&state, false);
+    d.set_bus_stage(crate::sector::bus_removal::BusStage::AacsHostKey([7; 16]));
+    let wired = d.take_bus_stage();
+    lose_power(&state);
+    d.drive_status();
+    d.begin_session();
+    d.restore_bus_stage(wired);
+    assert_reads_as_lost(&mut d, &state);
+}
+
+#[test]
+fn a_power_on_between_the_handshake_and_the_wiring_is_checked() {
+    let state = SharedDrive::default();
+    let mut d = session(&state, false);
+    d.begin_session();
+    {
+        let mut drive = state.lock().unwrap();
+        (drive.attentions, drive.attention_ascq) = (vec![0x29], 0x01);
+        drive.reports_recovered = false;
+    }
+    d.drive_status();
+    let map = crate::sector::bus_removal::BusMap::from_ranges(&[(300, 3)]);
+    crate::disc::Disc::wire_bus_removal(&mut d, Some([7; 16]), map);
+    assert_reads_as_lost(&mut d, &state);
+}
+
+// The transfer limit drops while a command is out, as on a reconnect to a smaller queue, and a
+// command over the new limit is refused.
+struct Shrinks(usize);
+
+impl ScsiTransport for Shrinks {
+    fn max_transfer_bytes(&self) -> usize {
+        self.0
+    }
+
+    fn execute(
+        &mut self,
+        cdb: &[u8],
+        _direction: DataDirection,
+        data: &mut [u8],
+        _timeout_ms: u32,
+    ) -> Result<ScsiResult> {
+        if cdb[0] == crate::scsi::SCSI_READ_10 {
+            self.0 = 8 * 2048;
+            if data.len() > self.0 {
+                return Err(Error::IoError {
+                    source: std::io::Error::from(std::io::ErrorKind::InvalidInput),
+                });
+            }
+        }
+        data.fill(0);
+        Ok(ScsiResult {
+            status: 0,
+            bytes_transferred: data.len(),
+            sense: [0u8; 32],
+        })
+    }
+}
+
+#[test]
+fn a_read_is_split_again_when_the_limit_drops_under_it() {
+    for count in [16u16, 40] {
+        let mut d = Drive::from_transport_for_test(Box::new(Shrinks(16 * 2048)));
+        let mut buf = vec![0u8; usize::from(count) * 2048];
+        let r = d.read(0, count, &mut buf, false);
+        assert!(matches!(r, Ok(n) if n == buf.len()), "{count}: {r:?}");
+    }
+}

@@ -1613,3 +1613,15 @@ fn identify_and_a_failed_rescan_leave_the_bus_stage_wired() {
         BusStage::AacsHostKey(_)
     ));
 }
+
+#[test]
+fn identify_does_not_use_the_last_disc_s_bus_key() {
+    let mut fresh = Rig::new(bd_disc(None), |_| {});
+    let want = Disc::identify(&mut fresh.drive).expect("identify");
+    let mut rig = Rig::new(bd_disc(None), |_| {});
+    let stage = crate::sector::bus_removal::BusStage::from_read_data_key(Some([7; 16]));
+    rig.drive.set_bus_stage(stage);
+    let id = Disc::identify(&mut rig.drive).expect("identify");
+    assert_eq!(id.volume_id, want.volume_id);
+    assert_eq!(id.capacity_sectors, want.capacity_sectors);
+}
