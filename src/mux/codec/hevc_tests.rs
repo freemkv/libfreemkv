@@ -1163,11 +1163,17 @@ fn cra_au(payload: &[u8]) -> Vec<u8> {
     d
 }
 
+/// A parser an hour into a clip: a picture at PTS 0 starts the next one, across a join.
+fn before_a_join() -> HevcParser {
+    let mut p = HevcParser::new();
+    p.parse(&make_pes(cra_au(&[0x01]), Some(90_000 * 3600)));
+    p
+}
+
 /// Every slice NAL of the spliced CRA picture must get the same BLA type.
 #[test]
 fn multi_slice_cra_at_boundary_all_rewritten() {
-    let mut parser = HevcParser::new();
-    parser.mark_clip_boundary();
+    let mut parser = before_a_join();
     let mut au = cra_au(&[0x10, 0x20]);
     au.extend_from_slice(&cra_au(&[0x30, 0x40]));
     let frames = parser.parse(&make_pes(au, Some(0)));
@@ -1178,11 +1184,10 @@ fn multi_slice_cra_at_boundary_all_rewritten() {
     assert_eq!(types, vec![NAL_BLA_W_LP, NAL_BLA_W_LP]);
 }
 
-/// Test 1: a CRA at a MARKED non-seamless boundary is rewritten to BLA_W_LP.
+/// Test 1: a CRA at a non-seamless boundary is rewritten to BLA_W_LP.
 #[test]
-fn cra_at_marked_boundary_rewritten_to_bla() {
-    let mut parser = HevcParser::new();
-    parser.mark_clip_boundary();
+fn cra_at_boundary_rewritten_to_bla() {
+    let mut parser = before_a_join();
     let frames = parser.parse(&make_pes(cra_au(&[0x10, 0x20, 0x30]), Some(0)));
     assert_eq!(frames.len(), 1);
     assert!(frames[0].keyframe, "rewritten BLA is still a keyframe");
@@ -1191,13 +1196,13 @@ fn cra_at_marked_boundary_rewritten_to_bla() {
     assert_eq!(
         nal_type_of(&nals[0]),
         NAL_BLA_W_LP,
-        "marked-boundary CRA must be rewritten to BLA_W_LP (16)"
+        "a boundary CRA must be rewritten to BLA_W_LP (16)"
     );
     // The forbidden_zero_bit + layer-id-high (bit 0) and the rest of byte 0,
     // and all payload bytes, are otherwise untouched.
     assert_eq!(nals[0][0] & 0x81, hevc_nal_header(21)[0] & 0x81);
     assert_eq!(&nals[0][2..], &[0x10, 0x20, 0x30]);
-    // The flag is one-shot: a SECOND CRA (no new marker) is left as CRA.
+    // One join, one rewrite: a SECOND CRA (no new join) is left as CRA.
     let f2 = parser.parse(&make_pes(cra_au(&[0x40]), Some(90000)));
     assert_eq!(
         nal_type_of(&nals_of(&f2[0].data)[0]),
@@ -1344,7 +1349,7 @@ fn cra_without_boundary_unchanged() {
 }
 
 // Regression (UHD Dolby Vision title): must AUTO-DETECT a non-seamless clip boundary from a
-// backward PES-PTS reset, no `mark_clip_boundary` call.
+// backward PES-PTS reset.
 #[test]
 fn cra_at_auto_detected_pts_backstep_rewritten_to_bla() {
     let mut parser = HevcParser::new();
@@ -1441,13 +1446,12 @@ fn cra_splice_detected_at_large_pts_magnitude_not_masked_by_wrap_logic() {
     );
 }
 
-// Non-CRA NALs are never rewritten even when a boundary IS marked.
+// Non-CRA NALs are never rewritten even at a boundary.
 #[test]
 fn non_cra_nals_never_rewritten_at_boundary() {
-    // IDR boundary: marker set, but the first IRAP is an IDR → no rewrite,
-    // and the marker is consumed so a later CRA is untouched.
-    let mut parser = HevcParser::new();
-    parser.mark_clip_boundary();
+    // IDR boundary: the first IRAP is an IDR → no rewrite, and a later CRA is
+    // no longer at the join.
+    let mut parser = before_a_join();
     let mut idr = vec![0x00, 0x00, 0x01];
     idr.extend_from_slice(&hevc_nal_header(19)); // IDR_W_RADL
     idr.extend_from_slice(&[0x10]);
@@ -1455,20 +1459,19 @@ fn non_cra_nals_never_rewritten_at_boundary() {
     assert_eq!(
         nal_type_of(&nals_of(&f[0].data)[0]),
         19,
-        "IDR at a marked boundary must stay IDR"
+        "IDR at a boundary must stay IDR"
     );
-    // Marker was consumed by the IDR: a following CRA is NOT rewritten.
+    // The IDR was the join: a following CRA is NOT rewritten.
     let f2 = parser.parse(&make_pes(cra_au(&[0x20]), Some(90000)));
     assert_eq!(
         nal_type_of(&nals_of(&f2[0].data)[0]),
         NAL_CRA_NUT,
-        "the IDR consumed the boundary marker; later CRA stays CRA"
+        "the IDR was the join; later CRA stays CRA"
     );
 
     // RASL leading pictures (types 8/9) preceding the splice CRA must not be
-    // touched and must not consume the marker — only the CRA itself does.
-    let mut parser = HevcParser::new();
-    parser.mark_clip_boundary();
+    // touched and must not use up the join: the CRA is still rewritten.
+    let mut parser = before_a_join();
     let mut au = vec![0x00, 0x00, 0x01];
     au.extend_from_slice(&hevc_nal_header(8)); // RASL_N
     au.extend_from_slice(&[0xAA]);
@@ -1486,7 +1489,7 @@ fn non_cra_nals_never_rewritten_at_boundary() {
     );
 }
 
-// A stream with NO boundary marker is BYTE-IDENTICAL to pre-feature behaviour (UHD-safety
+// A stream with NO boundary is BYTE-IDENTICAL to pre-feature behaviour (UHD-safety
 // guarantee).
 #[test]
 fn no_boundary_marker_is_byte_identical() {
@@ -1505,7 +1508,7 @@ fn no_boundary_marker_is_byte_identical() {
         d.extend_from_slice(&cra_au(&[0x11, 0x22]));
         d
     };
-    // The rewrite field exists but is never marked: every NAL comes out unchanged, behind
+    // No join is seen: every NAL comes out unchanged, behind
     // its 4-byte length.
     let mut a = HevcParser::new();
     let fa = a.parse(&make_pes(build(), Some(0)));
@@ -1546,23 +1549,21 @@ fn no_boundary_marker_is_byte_identical() {
     );
 }
 
-// A SEAMLESS boundary is expressed by NOT calling `mark_clip_boundary`, so a CRA across a
-// seamless join stays unchanged.
+// A SEAMLESS boundary continues the timeline, so a CRA across it stays unchanged.
 #[test]
 fn seamless_boundary_no_rewrite() {
-    // Simulate two clips joined seamlessly: the caller does NOT mark, so the
+    // Simulate two clips joined seamlessly: the PTS goes on, so the
     // second clip's opening CRA stays a CRA.
     let mut parser = HevcParser::new();
-    // Clip 1 ends with a CRA (no marker — mid-content).
+    // Clip 1 ends with a CRA (mid-content).
     let f1 = parser.parse(&make_pes(cra_au(&[0x01]), Some(0)));
     assert_eq!(nal_type_of(&nals_of(&f1[0].data)[0]), NAL_CRA_NUT);
-    // Seamless join: caller deliberately does NOT call mark_clip_boundary().
     // Clip 2 opens with a CRA → must remain a CRA.
     let f2 = parser.parse(&make_pes(cra_au(&[0x02]), Some(90000)));
     assert_eq!(
         nal_type_of(&nals_of(&f2[0].data)[0]),
         NAL_CRA_NUT,
-        "a seamless join (no marker) must never rewrite the CRA"
+        "a seamless join must never rewrite the CRA"
     );
 }
 
