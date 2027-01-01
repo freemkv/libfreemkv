@@ -787,6 +787,19 @@
 - DVD LPCM: a damaged first packet no longer turns the whole track into noise.
 - Blu-ray: a clip with no data, or with empty marks, no longer stops the title's other clips from being trimmed to their marks and placed exactly; such a title used to be written untrimmed.
 - Crafted DTS and AAC/MPEG audio can no longer cause very large memory use or very slow parsing.
+- Blu-ray: a picture with a damaged early timestamp no longer leaves broken pictures behind it until the next keyframe.
+- MKV: when the start of a Blu-ray title cannot be read, chapters stay in step with the picture and the gap is shown.
+- MKV: sound with a missing or damaged first timestamp no longer makes the file start hours early.
+- M2TS, demux and MP4: a video picture that is zero-filled or too damaged to hold any whole unit is left out and counted, together with the pictures that depend on a lost keyframe.
+- MP4: the damaged end of a video picture is no longer stored as if it were good.
+- demux: a video track left empty by the clip marks is reported.
+- MP4 input: a track that is listed but not read, such as uncompressed (PCM) sound, is reported as not delivered.
+- MP4 input: damage that hides the HDR, colour or Dolby Vision data of a video track is counted.
+- Network: a sender that is killed in the middle of a title no longer looks like a complete one.
+- 3D MKV input: the 2D output no longer claims to be 3D.
+- DVD PCM: a damaged track can no longer use up memory.
+- DTS: sound lost at the buffer limit is counted.
+- MKV input: a crafted file can no longer expand without limit through stripped headers.
 
 ## [1.8.15] — 2026-12-30
 
