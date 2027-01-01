@@ -442,6 +442,9 @@ struct Element {
     known: bool,
 }
 
+// RFC 9559 Appendix A: a deprecated Cluster child.
+const SILENT_TRACKS: u32 = 0x5854;
+
 // An element a Segment or a Cluster holds, `Cluster` itself aside.
 fn is_segment_or_cluster_child(id: u32) -> bool {
     matches!(
@@ -2119,6 +2122,19 @@ impl MkvStream {
                         return Err(crate::error::Error::MkvSourceInvalid.into());
                     }
                     skip_bytes(&mut rs.reader, size)?;
+                    // Legal to skip, so not counted; but a block with a damaged ID looks the same.
+                    if !is_segment_or_cluster_child(id)
+                        && id != SILENT_TRACKS
+                        && first_time(&mut rs.warned.unknown_element)
+                    {
+                        tracing::warn!(
+                            target: "mux",
+                            id = format_args!("{id:#x}"),
+                            bytes = size,
+                            "mkv read-back: an element of unknown ID was skipped; if it was a \
+                             damaged block, its frame is missing. Not counted as a loss"
+                        );
+                    }
                     continue;
                 }
             }
