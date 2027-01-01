@@ -395,6 +395,27 @@ struct Element {
     known: bool,
 }
 
+// An element a Segment or a Cluster holds, `Cluster` itself aside.
+fn is_segment_or_cluster_child(id: u32) -> bool {
+    matches!(
+        id,
+        ebml::SIMPLE_BLOCK
+            | ebml::BLOCK_GROUP
+            | ebml::CLUSTER_TIMESTAMP
+            | ebml::POSITION
+            | ebml::PREV_SIZE
+            | ebml::CRC_32
+            | ebml::VOID
+            | ebml::CUES
+            | ebml::TAGS
+            | ebml::CHAPTERS
+            | ebml::SEEK_HEAD
+            | ebml::INFO
+            | ebml::TRACKS
+            | ebml::ATTACHMENTS
+    )
+}
+
 // Read-back losses already logged: each kind is warned about once.
 #[derive(Default)]
 struct WarnedOnce {
@@ -1619,19 +1640,7 @@ impl MkvStream {
                 start: header_start,
                 body,
                 end: body.saturating_add(size),
-                known: matches!(
-                    id,
-                    ebml::SIMPLE_BLOCK
-                        | ebml::BLOCK_GROUP
-                        | ebml::CLUSTER_TIMESTAMP
-                        | ebml::VOID
-                        | ebml::CUES
-                        | ebml::TAGS
-                        | ebml::CHAPTERS
-                        | ebml::SEEK_HEAD
-                        | ebml::INFO
-                        | ebml::TRACKS
-                ),
+                known: is_segment_or_cluster_child(id),
             });
 
             match id {
