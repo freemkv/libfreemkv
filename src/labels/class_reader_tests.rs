@@ -890,3 +890,43 @@ fn code_longer_than_the_jvm_limit_is_rejected() {
         assert_eq!(method.code(&pool).is_some(), ok, "{len}");
     }
 }
+
+// A class whose pool holds only `Code` (index 1), with one field or method carrying `attributes`.
+fn class_with_member(method: bool, attributes: &[(u16, &[u8])]) -> Vec<u8> {
+    let mut buf = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 0x34, 0, 2, 1, 0, 4];
+    buf.extend_from_slice(b"Code");
+    buf.extend_from_slice(&[0; 8]); // access, this, super, interfaces_count
+    if method {
+        buf.extend_from_slice(&[0, 0]); // fields_count
+    }
+    buf.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]); // count, access, name, descriptor
+    buf.extend_from_slice(&(attributes.len() as u16).to_be_bytes());
+    for (name, info) in attributes {
+        buf.extend_from_slice(&name.to_be_bytes());
+        buf.extend_from_slice(&(info.len() as u32).to_be_bytes());
+        buf.extend_from_slice(info);
+    }
+    if !method {
+        buf.extend_from_slice(&[0, 0]); // methods_count
+    }
+    buf.extend_from_slice(&[0, 0]); // class attributes_count
+    buf
+}
+
+#[test]
+fn attributes_no_label_reads_cost_no_memory() {
+    let (x, none): (&[u8], &[u8]) = (b"x", b"");
+    let (junk, empty) = (vec![(0, x); 65_535], vec![(1, none); 65_535]);
+    for (method, attributes) in [(false, junk), (true, empty)] {
+        let bytes = class_with_member(method, &attributes);
+        let held = ClassFile::parse(&bytes).expect("class").heap_bytes();
+        assert!(held <= bytes.len(), "held {held} for {}", bytes.len());
+    }
+    // max_stack, max_locals, code_length, code.
+    let first: &[u8] = &[0, 0, 0, 0, 0, 0, 0, 1, 0xB1];
+    let second: &[u8] = &[0, 0, 0, 0, 0, 0, 0, 1, 0x00];
+    let bytes = class_with_member(true, &[(0, x), (1, first), (1, second)]);
+    let class = ClassFile::parse(&bytes).expect("class");
+    let code = class.methods[0].code(&class.constant_pool).expect("code");
+    assert_eq!(code.code, [0xB1]);
+}

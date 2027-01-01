@@ -925,3 +925,31 @@ fn tier2_reads_a_jar_named_by_the_classpath() {
     let hint = resolve(&mut disc, &udf, &[]).expect("Tier-2 hint");
     assert_eq!(hint.playlist_id, Some(800));
 }
+
+#[test]
+fn an_unreadable_jar_does_not_spend_the_manifest_budget() {
+    let text = "x".repeat(20_000);
+    let heavy = build_jar(&[("com/studio/Menu.class", build_class(&[text.as_str()]))]);
+    let manifest = build_jar(&[("app.properties", b"feature.playlist.id=00800\n".to_vec())]);
+    let (mut disc, udf) = build_disc(
+        vec![("00800.mpls", build_mpls(7000, 3))],
+        vec![
+            ("00000.jar", b"not a zip".to_vec()),
+            ("00001.jar", heavy),
+            ("00002.jar", manifest),
+        ],
+        vec![],
+    );
+    let hint = resolve_with_budget(&mut disc, &udf, &[], 10_000).expect("Tier-1 hint");
+    assert_eq!(hint.playlist_id, Some(800));
+}
+
+#[test]
+fn the_bdjo_walk_reads_a_bounded_amount() {
+    use super::super::read_budget_tests::{MAX_SECTORS, data_sectors, repeats, twelve};
+    let bdjo = bdjo_with_autostart("00000");
+    let (mut disc, udf) = repeats("BDJO", &twelve(".bdjo"), &bdjo, 64 << 20);
+    // A partial set would hide jars.
+    assert!(autostart_jar_ids(&mut disc, &udf).is_empty());
+    assert!(data_sectors(&disc) <= MAX_SECTORS);
+}

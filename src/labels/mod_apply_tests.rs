@@ -2034,3 +2034,33 @@ fn a_dtsx_hint_does_not_name_a_plain_dts_track() {
     };
     assert_eq!(a.label, "DTS 5.1");
 }
+
+#[test]
+fn a_secondary_dts_express_track_is_named_without_a_framework_hint() {
+    for (secondary, want) in [
+        (true, "DTS Express 2.0"),
+        (false, "DTS-HD High Resolution 2.0"),
+    ] {
+        for labels in [
+            vec![audio_label(1, "eng", "DTS-HD Secondary 2.0", "")],
+            Vec::new(),
+        ] {
+            let mut stream = audio(0x1A00, Codec::DtsHdHr, AudioChannels::Stereo, "eng");
+            if let Stream::Audio(a) = &mut stream {
+                a.secondary = secondary;
+            }
+            let mut titles = vec![title_with(vec![stream])];
+            apply_labels(&labels, &mut titles);
+            fill_defaults(&mut titles);
+            let Stream::Audio(a) = &titles[0].streams[0] else {
+                panic!("expected audio stream");
+            };
+            assert_eq!(
+                a.label,
+                want,
+                "secondary: {secondary}, hints: {}",
+                labels.len()
+            );
+        }
+    }
+}

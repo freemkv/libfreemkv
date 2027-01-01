@@ -565,3 +565,24 @@ fn a_utf16_title_file_is_read() {
         assert_eq!(got.disc_number, Some((1, 2)));
     }
 }
+
+#[test]
+fn an_oversized_title_file_is_reported() {
+    let big = vec![b' '; MAX_BDMT_BYTES as usize + 1];
+    let (mut disc, udf) = disc_with_dl(&[("bdmt_eng.xml", big)], true);
+    let (meta, events) = crate::testlog::capture(|| parse(&mut disc, &udf));
+    assert!(meta.is_none());
+    assert!(events.iter().any(|e| e.level == tracing::Level::WARN
+        && e.field("file").is_some_and(|f| f.contains("bdmt_eng.xml"))));
+}
+
+#[test]
+fn the_title_file_read_is_the_one_that_was_checked() {
+    let xml = |name: &str| format!("<d><di:name>{name}</di:name></d>").into_bytes();
+    let mut big = xml("Too Big");
+    big.resize(MAX_BDMT_BYTES as usize + 1, b' ');
+    let files = [("BDMT_ENG.XML", big), ("bdmt_eng.xml", xml("Title"))];
+    let (mut disc, udf) = disc_with_dl(&files, true);
+    let meta = parse(&mut disc, &udf).expect("titles");
+    assert_eq!(meta.titles["eng"], "Title");
+}
