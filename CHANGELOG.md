@@ -69,6 +69,18 @@
 - DVD: MPEG-1 video is labelled as MPEG-1; reduced picture sizes are reported in the log.
 - Blu-ray: chapters stay in the right clip when an unreadable play item is dropped. A playlist with a cut stream table is treated as incomplete. A cut chapter table, and tracks stored in a clip that is not read, are reported in the log.
 - 32-bit systems: crafted offsets in disc files can no longer crash the parsers.
+- **`demux://` writes AAC as playable ADTS files, and FLAC with its header.** AAC or Opus that cannot be framed is reported.
+- **`demux://` and `sub://` write VobSub `.sub` files as real program streams**, with index positions players accept, and the `.idx` names the correct two-letter language.
+- The audio DELAY value is measured from the first picture shown, not the first one decoded.
+- **MP4 output keeps the picture shape of anamorphic video, and MP4 input reads it.** The shape of an MKV with crop values is no longer applied to the uncropped picture, in MP4 or MKV output.
+- **MP4 output with mixed frame durations no longer drifts**, its length is correct, and audio no longer stays late after a backward timestamp.
+- 7.1 Dolby Digital Plus is described as 7.1 in MP4 output and read as 7.1 from MP4 input.
+- MP4 output never uses a picture-in-picture stream as the main video, and no longer reserves up to 4 GiB for a wrong declared duration.
+- MP4 input lists tracks it cannot map and counts damaged or cut tracks as errors. It names AC-3, E-AC-3 and DTS stored in `mp4a` entries correctly, and takes AAC channel counts from the stream.
+- Fragmented MP4 files fail when they are read, no longer pass as empty.
+- MP4 input no longer cuts tracks made of very small samples, and crafted files cannot cause very slow opens or endless output. A read error is reported as one, not as an invalid file.
+- A failed finish of an MP4 or `demux://` output is no longer reported as success when retried.
+- WebVTT chapter files contain no control characters.
 
 ## [1.8.15] — 2026-12-30
 
