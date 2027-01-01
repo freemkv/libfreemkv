@@ -2068,3 +2068,39 @@ fn a_picture_on_an_out_mark_of_any_tick_is_kept() {
         }
     }
 }
+
+// Stills seconds apart reach the intro's end time too: that is no return from damage.
+#[test]
+fn stills_after_an_intro_are_not_damage() {
+    for audio in [false, true] {
+        let mut tc = TimelineContinuity::new();
+        let mut last = i64::MIN;
+        let intro = (0..500).map(|i| (i * T, 1));
+        let stills = (0..40).map(|k| (k * 5 * S, 10));
+        for (raw, sounds) in intro.chain(stills) {
+            let video = adj_video(&mut tc, raw);
+            assert!(
+                video >= last,
+                "audio {audio}: raw {raw} stepped back to {video}"
+            );
+            last = video;
+            if audio {
+                for j in 0..sounds {
+                    adj_other(&mut tc, raw + j * S / 2);
+                }
+            }
+        }
+        assert_eq!(tc.offset_ns, 19_961_000_000, "audio {audio}");
+    }
+}
+
+#[test]
+fn a_clip_after_held_stills_does_not_land_on_them() {
+    let mut tc = TimelineContinuity::new();
+    for base in [0, 5 * S] {
+        for i in 0..12 {
+            adj_video(&mut tc, base + i * T);
+        }
+    }
+    assert_eq!(adj_video(&mut tc, 0), 5_441_000_000);
+}

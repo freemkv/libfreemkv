@@ -1429,6 +1429,8 @@ fn leading_pictures_lost_after_a_gap_are_reported_for_an_i_i_field_pair() {
         field_pes(Vec::new(), 2, 2, 0x01, None),
         field_pes(Vec::new(), 2, 2, 0x02, None),
     ]);
+    // Data lost between the I fields: the second is a picture of its own.
+    pes[7].discontinuity = true;
     let mut p = Mpeg2Parser::new();
     for x in &pes {
         p.parse(x);
@@ -1439,5 +1441,6 @@ fn leading_pictures_lost_after_a_gap_are_reported_for_an_i_i_field_pair() {
         .filter(|e| e.level == tracing::Level::WARN)
         .map(|e| e.field("lost"))
         .collect();
-    assert_eq!(lost, [Some("1")], "a pair counts once");
+    // The B frame and the P frame, each pair counted once.
+    assert_eq!(lost, [Some("2")], "a pair counts once");
 }
