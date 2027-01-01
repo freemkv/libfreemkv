@@ -181,6 +181,9 @@ struct StreamInfo {
     qualifier: LabelQualifier,
 }
 
+// Cap on stream infos, and on number-map entries, kept per type: far above any real disc.
+const MAX_INFOS_PER_TYPE: usize = 4096;
+
 fn parse_stream_infos(text: &str) -> Vec<StreamInfo> {
     let mut infos = Vec::new();
 
@@ -189,7 +192,16 @@ fn parse_stream_infos(text: &str) -> Vec<StreamInfo> {
         ("SubtitleStreamInfos", StreamLabelType::Subtitle),
     ] {
         let mut from = 0;
+        let mut kept = 0usize;
         while let Some((start, end)) = xml::find_element(text, tag_name, from) {
+            if kept >= MAX_INFOS_PER_TYPE {
+                tracing::warn!(
+                    tag = tag_name,
+                    "criterion: too many stream infos; the rest are not read"
+                );
+                break;
+            }
+            kept += 1;
             let block = &text[start..end];
             let id = xml::text(block, "ID").unwrap_or_default();
             let lang_id = xml::text(block, "LangInfoID").unwrap_or_default();
@@ -245,7 +257,8 @@ fn parse_playback_config(text: &str, map: &mut NumberMap) {
                 // Stream numbers are 1-based per the apply_labels
                 // contract; a mapped 0 is unmatchable and silently
                 // drops the label. Skip it rather than store it.
-                if stream_num != 0 {
+                if stream_num != 0 && (map.len() < MAX_INFOS_PER_TYPE || map.contains_key(&info_id))
+                {
                     map.insert(info_id, stream_num);
                 }
             }
