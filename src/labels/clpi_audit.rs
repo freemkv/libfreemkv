@@ -153,51 +153,64 @@ pub fn audit(reader: &mut dyn SectorSource, udf: &UdfFs) -> ClpiVsMplsAudit {
     let mut covered: BTreeSet<String> = BTreeSet::new();
     // A playlist was not read whole.
     let mut lost = false;
-    for_each_dir_file(reader, udf, "/BDMV/PLAYLIST", ".mpls", |name, data| {
-        let Some(pl) = data.and_then(|d| crate::mpls::parse(&d).ok()) else {
-            tracing::warn!(file = ?name, "clpi audit: playlist cannot be read, not compared");
-            lost = true;
-            return;
-        };
-        lost |= pl.truncated;
-        let primary = pl.primary_clip_id();
-        let mut primary_listed = false;
-        for (i, s) in pl.streams.iter().enumerate().filter(|(_, s)| s.pid != 0) {
-            let Some(clip_id) = pl.stream_clip_id(i) else {
-                continue;
+    let every = |_: &str| true;
+    for_each_dir_file(
+        reader,
+        udf,
+        "/BDMV/PLAYLIST",
+        ".mpls",
+        every,
+        |name, data| {
+            let Some(pl) = data.and_then(|d| crate::mpls::parse(&d).ok()) else {
+                tracing::warn!(file = ?name, "clpi audit: playlist cannot be read, not compared");
+                lost = true;
+                return;
             };
-            primary_listed |= Some(clip_id) == primary;
-            mpls.add(clip_id, s.pid, s.coding_type, &s.language);
-        }
-        // A primary clip is covered only if its STN kept a stream to compare.
-        if let Some(clip_id) = primary.filter(|_| primary_listed) {
-            covered.insert(clip_id.to_string());
-        }
-    });
+            lost |= pl.truncated;
+            let primary = pl.primary_clip_id();
+            let mut primary_listed = false;
+            for (i, s) in pl.streams.iter().enumerate().filter(|(_, s)| s.pid != 0) {
+                let Some(clip_id) = pl.stream_clip_id(i) else {
+                    continue;
+                };
+                primary_listed |= Some(clip_id) == primary;
+                mpls.add(clip_id, s.pid, s.coding_type, &s.language);
+            }
+            // A primary clip is covered only if its STN kept a stream to compare.
+            if let Some(clip_id) = primary.filter(|_| primary_listed) {
+                covered.insert(clip_id.to_string());
+            }
+        },
+    );
 
     // CLPI: the clip id is the file stem. Only clips a playlist names are kept.
     let mut named: BTreeSet<&str> = covered.iter().map(String::as_str).collect();
     named.extend(mpls.by_key.keys().map(|k| k.0.as_str()));
     let mut clpi = Side::default();
     let mut unread: BTreeSet<String> = BTreeSet::new();
-    for_each_dir_file(reader, udf, "/BDMV/CLIPINF", ".clpi", |name, data| {
-        let clip_id = &name[..name.len() - ".clpi".len()];
-        if !named.contains(clip_id) {
-            return;
-        }
-        let Some(clip) = data.and_then(|d| crate::clpi::parse(&d).ok()) else {
-            tracing::warn!(file = ?name, "clpi audit: clip info cannot be read, its clip is not compared");
-            unread.insert(clip_id.to_string());
-            return;
-        };
-        for s in clip.streams {
-            // PID 0 means "no PID in stream entry". `mpls::parse` drops interactive
-            // graphics, so there is nothing to compare them with.
-            if s.pid != 0 && s.coding_type != crate::consts::coding_type::IG {
-                clpi.add(clip_id, s.pid, s.coding_type, &s.language);
+    let needed = |name: &str| named.contains(&name[..name.len() - ".clpi".len()]);
+    for_each_dir_file(
+        reader,
+        udf,
+        "/BDMV/CLIPINF",
+        ".clpi",
+        needed,
+        |name, data| {
+            let clip_id = &name[..name.len() - ".clpi".len()];
+            let Some(clip) = data.and_then(|d| crate::clpi::parse(&d).ok()) else {
+                tracing::warn!(file = ?name, "clpi audit: clip info cannot be read, its clip is not compared");
+                unread.insert(clip_id.to_string());
+                return;
+            };
+            for s in clip.streams {
+                // PID 0 means "no PID in stream entry". `mpls::parse` drops interactive
+                // graphics, so there is nothing to compare them with.
+                if s.pid != 0 && s.coding_type != crate::consts::coding_type::IG {
+                    clpi.add(clip_id, s.pid, s.coding_type, &s.language);
+                }
             }
-        }
-    });
+        },
+    );
 
     // Merge views over auditable clips (those a primary STN describes).
     let mut keys: BTreeSet<&(String, u16)> = clpi
@@ -230,13 +243,14 @@ pub fn audit(reader: &mut dyn SectorSource, udf: &UdfFs) -> ClpiVsMplsAudit {
     ClpiVsMplsAudit { rows }
 }
 
-// Calls `f(file name, bytes)` for every `*<ext>` file directly under `dir`, `None` when it
-// cannot be read. One file is held at a time.
+// Calls `f(file name, bytes)` for every `*<ext>` file directly under `dir` whose name `want`
+// accepts, `None` when it cannot be read. A refused file is not read. One file is held at a time.
 fn for_each_dir_file(
     reader: &mut dyn SectorSource,
     udf: &UdfFs,
     dir: &str,
     ext: &str,
+    want: impl Fn(&str) -> bool,
     mut f: impl FnMut(&str, Option<Vec<u8>>),
 ) {
     let Some(d) = udf.find_dir(dir) else {
@@ -245,7 +259,7 @@ fn for_each_dir_file(
     let names: Vec<String> = d
         .entries
         .iter()
-        .filter(|e| !e.is_dir && e.name.to_ascii_lowercase().ends_with(ext))
+        .filter(|e| !e.is_dir && e.name.to_ascii_lowercase().ends_with(ext) && want(&e.name))
         .map(|e| e.name.clone())
         .collect();
     for name in names {
