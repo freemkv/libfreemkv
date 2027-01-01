@@ -351,7 +351,7 @@ fn a_scan_for_a_hidden_vob_ends_with_the_disc() {
     let mut buf = wire;
     css.decrypt_scanning(at, &mut buf, &mut DecryptKeys::None, &mut |gap| {
         scanned.extend(gap.iter().map(|e| (e.start_lba, e.sector_count)));
-        Ok(None)
+        super::tests::found(None)
     })
     .unwrap();
     assert_eq!(scanned, [(at, 10)]);
@@ -366,7 +366,7 @@ fn a_second_hidden_vob_gets_a_scan_of_its_own() {
     for (lba, key) in [(at, A), (at + 100, B)] {
         let (mut buf, plain) = crate::css::checkable_sectors(&key, 8, 1);
         css.decrypt_scanning(lba, &mut buf, &mut DecryptKeys::None, &mut |_| {
-            Ok(Some(key))
+            super::tests::found(Some(key))
         })
         .unwrap();
         assert!(buf == plain, "the VOB at {lba} stays scrambled");

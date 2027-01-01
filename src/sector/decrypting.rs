@@ -528,7 +528,7 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
             let (inner, halt) = (&mut self.inner, self.css_halt.as_ref());
             let mut scan = |rest: &[crate::disc::Extent]| {
                 let batch = crate::css::disc::CRACK_BATCH_SECTORS;
-                crate::css::crack_rest(&mut *inner, rest, batch, halt).map(|(key, _)| key)
+                crate::css::crack_rest(&mut *inner, rest, batch, halt)
             };
             css.decrypt_scanning(lba, &mut buf[..n], &mut self.keys, &mut scan)?;
             let sealed = css.take_unopened();
@@ -861,8 +861,9 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
                 && (raw == Verdict::Fail
                     || (raw == Verdict::Inconclusive && left < self.css_scan_below))
             {
-                let (found, looked) =
-                    crate::css::crack_rest(&mut self.inner, &rest, batch, Some(&halt))?;
+                let crate::css::Search {
+                    key: found, looked, ..
+                } = crate::css::crack_rest(&mut self.inner, &rest, batch, Some(&halt))?;
                 key = found.filter(|k| crate::css::verify::fits(k, buf));
                 // The next scan waits until the read is past the sectors this one may have tried.
                 self.css_scan_below = left.saturating_sub(u64::from(crate::css::MAX_TRIES));

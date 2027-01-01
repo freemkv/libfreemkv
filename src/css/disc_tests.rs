@@ -4,6 +4,15 @@ use crate::css::{RECRACK_ATTEMPTS, dvd_pack_header, keyless, lfsr};
 pub(super) const A: [u8; 5] = [0x42, 0x13, 0x37, 0xBE, 0xEF];
 pub(super) const B: [u8; 5] = [0x07, 0x5A, 0xC3, 0x10, 0x88];
 
+// A key scan's answer, for the scan closures.
+pub(super) fn found(key: Option<[u8; 5]>) -> Result<Search> {
+    Ok(Search {
+        key,
+        looked: true,
+        tried: 0,
+    })
+}
+
 fn keys(key: [u8; 5]) -> DecryptKeys {
     DecryptKeys::Css { title_key: key }
 }
@@ -995,7 +1004,7 @@ fn a_late_pack_is_keyed_from_the_packs_before_it() {
         let holds = rest
             .iter()
             .any(|e| (e.start_lba..e.start_lba + e.sector_count).contains(&150_000));
-        Ok(holds.then_some(B))
+        found(holds.then_some(B))
     };
     css.decrypt_scanning(190_000, &mut buf, &mut DecryptKeys::None, &mut scan)
         .unwrap();
@@ -1181,7 +1190,9 @@ fn a_scanned_key_that_fails_on_the_packs_in_hand_is_not_used() {
     css.groups[0].keys = DecryptKeys::None;
     let (wire, _) = crate::css::checkable_sectors(&C, 8, 4);
     let mut buf = wire.clone();
-    let r = css.decrypt_scanning(10, &mut buf, &mut DecryptKeys::None, &mut |_| Ok(Some(B)));
+    let r = css.decrypt_scanning(10, &mut buf, &mut DecryptKeys::None, &mut |_| {
+        found(Some(B))
+    });
     assert!(matches!(r, Err(Error::WholeDiscKeyMissing)), "{r:?}");
     assert!(buf == wire);
 }
@@ -1197,7 +1208,7 @@ fn a_lone_unjudged_pack_on_a_clear_disc_is_passed_as_it_is() {
     let (r, events) = crate::testlog::capture(|| -> Result<()> {
         let mut scan = |_: &[Extent]| {
             scans += 1;
-            Ok(None)
+            found(None)
         };
         css.decrypt_scanning(10, &mut buf, &mut DecryptKeys::None, &mut scan)?;
         css.decrypt_scanning(10, &mut buf, &mut DecryptKeys::None, &mut scan)
@@ -1282,8 +1293,10 @@ fn a_stray_pack_does_not_hide_a_files_ciphertext() {
     let (wire, plain) = sector(&B, false);
     let stray = stray_packs()[..2048].to_vec();
     let mut buf = [stray, wire].concat();
-    css.decrypt_scanning(10, &mut buf, &mut DecryptKeys::None, &mut |_| Ok(Some(B)))
-        .unwrap();
+    css.decrypt_scanning(10, &mut buf, &mut DecryptKeys::None, &mut |_| {
+        found(Some(B))
+    })
+    .unwrap();
     assert!(buf[2048..] == plain);
 }
 

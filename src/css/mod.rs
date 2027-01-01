@@ -175,22 +175,31 @@ pub(crate) fn extents_before(extents: &[Extent], lba: u32, max: u32) -> Vec<Exte
     out
 }
 
-// The key of packs met past a clear sample, scanned for from there on, if found, and whether
-// enough of `extents` could be read to say.
+/// What a key scan of some extents gave.
+pub(crate) struct Search {
+    pub(crate) key: Option<[u8; 5]>,
+    /// Enough could be read to say there is no key.
+    pub(crate) looked: bool,
+    /// Sectors tried, up to and with the pack that gave the key.
+    pub(crate) tried: u32,
+}
+
+// The key of packs met past a clear sample, scanned for from there on.
 pub(crate) fn crack_rest(
     reader: &mut dyn SectorSource,
     extents: &[Extent],
     batch_sectors: u16,
     halt: Option<&crate::halt::Halt>,
-) -> crate::error::Result<(Option<[u8; 5]>, bool)> {
+) -> crate::error::Result<Search> {
     let scan = crack_key_scan(reader, extents, batch_sectors, halt, MAX_TRIES);
-    let lost = scan.lost;
-    match scan.outcome {
-        CrackOutcome::Cracked(state) => Ok((Some(state.title_key), true)),
-        CrackOutcome::Halted => Err(crate::error::Error::Halted),
-        CrackOutcome::Unreadable(e) if crate::whole_disc::fatal(&e) => Err(e),
-        _ => Ok((None, !lost)),
-    }
+    let (lost, tried) = (scan.lost, scan.tried);
+    let (key, looked) = match scan.outcome {
+        CrackOutcome::Cracked(state) => (Some(state.title_key), true),
+        CrackOutcome::Halted => return Err(crate::error::Error::Halted),
+        CrackOutcome::Unreadable(e) if crate::whole_disc::fatal(&e) => return Err(e),
+        _ => (None, !lost),
+    };
+    Ok(Search { key, looked, tried })
 }
 
 // A DVD title's key when the caller supplied none: [`crack_title_key`] over its extents. A

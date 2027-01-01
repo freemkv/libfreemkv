@@ -1,5 +1,6 @@
 //! DVD title-key selection for the shared sector decryption stage.
 
+use super::Search;
 use super::verify::{Marks, Verdict, fits, verify_key};
 use crate::decrypt::DecryptKeys;
 use crate::disc::Extent;
@@ -11,7 +12,7 @@ use crate::udf::{DirEntry, MAX_WALK_RANGES, UdfFs};
 use std::collections::{BTreeMap, BTreeSet};
 
 // Looks for the title key of a file, from the extents it is given.
-type KeyScan<'a> = dyn FnMut(&[Extent]) -> Result<Option<[u8; 5]>> + 'a;
+type KeyScan<'a> = dyn FnMut(&[Extent]) -> Result<Search> + 'a;
 
 pub(crate) const CRACK_BATCH_SECTORS: u16 = 64;
 
@@ -292,7 +293,13 @@ impl DiscKeys {
         buf: &mut [u8],
         fallback: &mut DecryptKeys,
     ) -> Result<()> {
-        self.decrypt_scanning(lba, buf, fallback, &mut |_| Ok(None))
+        self.decrypt_scanning(lba, buf, fallback, &mut |_| {
+            Ok(Search {
+                key: None,
+                looked: true,
+                tried: 0,
+            })
+        })
     }
 
     // Decrypts `buf`, read at `lba`, each run under its file's key. `scan` looks for the key
@@ -378,10 +385,10 @@ impl DiscKeys {
                 return Ok(());
             }
             let usable = |k: &[u8; 5]| fits(k, run);
-            key = scan(&rest)?.filter(usable);
+            key = scan(&rest)?.key.filter(usable);
             if key.is_none() {
                 let before = super::extents_before(&group.spans, from, super::MAX_TRIES);
-                key = scan(&before)?.filter(usable);
+                key = scan(&before)?.key.filter(usable);
             }
             if key.is_none() {
                 if refused {
@@ -449,7 +456,7 @@ impl DiscKeys {
                 start_lba: at,
                 sector_count: n,
             }];
-            key = scan(&gap)?.filter(|k| fits(k, run));
+            key = scan(&gap)?.key.filter(|k| fits(k, run));
             // A scan stops at the key it finds, so only a fruitless one rules its sectors out.
             if key.is_none() {
                 hidden.scanned_to = from + u64::from(n);
