@@ -25,6 +25,8 @@ type Resolved = (Option<Extents>, bool, Option<u16>);
 
 // Reads a failing clip file gets in one scan: a marginal sector often reads on a later try.
 const MAX_CLIP_TRIES: u8 = 8;
+// Title files tried per folder: one per language.
+const MAX_META_FILES: usize = 32;
 
 /// Per-scan clip memo: each `.clpi` packet count and each clip's stream extents, keyed by
 /// clip_id, plus the STREAM and STREAM/SSIF directories indexed once by name.
@@ -631,7 +633,7 @@ impl Disc {
             }
             let dl_path = format!("/BDMV/META/{}", sub.name);
             if let Some(dl_dir) = udf_fs.find_dir(&dl_path) {
-                let xml_files: Vec<_> = dl_dir
+                let mut xml_files: Vec<_> = dl_dir
                     .entries
                     .iter()
                     .filter(|e| {
@@ -641,39 +643,36 @@ impl Disc {
                     })
                     .collect();
 
-                let eng = xml_files
-                    .iter()
-                    .find(|e| e.name.to_lowercase().contains("eng"));
-                let target = eng.or_else(|| xml_files.first());
-
-                if let Some(entry) = target {
+                // English first, then the listed order.
+                xml_files.sort_by_key(|e| !e.name.to_lowercase().contains("eng"));
+                for entry in xml_files.into_iter().take(MAX_META_FILES) {
                     let path = format!("{}/{}", dl_path, entry.name);
-                    let data = udf_fs.read_file(reader, &path);
-                    if let Err(e) = &data
-                        && !matches!(e, Error::Halted)
-                    {
-                        // Only the disc's display name is lost; the volume id stands in.
-                        tracing::warn!(
-                            target: "freemkv::scan",
-                            phase = "meta_title",
-                            error_code = e.code(),
-                            "disc title file unreadable"
-                        );
-                    }
-                    if let Ok(data) = data {
-                        let xml = String::from_utf8_lossy(&data);
-                        if let Some(start) = xml.find("<di:name>") {
-                            let s = start + "<di:name>".len();
-                            if let Some(end) = xml[s..].find("</di:name>") {
-                                // Disc-authored text reaches terminals and file names:
-                                // control characters (decoded from `&#27;` too) are dropped.
-                                let title = crate::labels::display_text(&xml_text_decode(
-                                    xml[s..s + end].trim(),
-                                ));
-                                if !title.is_empty() && !crate::labels::is_placeholder_title(&title)
-                                {
-                                    return Some(title);
-                                }
+                    let data = match udf_fs.read_file(reader, &path) {
+                        Ok(data) => data,
+                        // The scan's reads keep a Stop or a dead bus and end with it.
+                        Err(e) if fatal_read_of(reader, &e) => return None,
+                        Err(e) => {
+                            // Only this file's name is lost; the volume id can stand in.
+                            tracing::warn!(
+                                target: "freemkv::scan",
+                                phase = "meta_title",
+                                error_code = e.code(),
+                                "disc title file unreadable"
+                            );
+                            continue;
+                        }
+                    };
+                    let xml = String::from_utf8_lossy(&data);
+                    if let Some(start) = xml.find("<di:name>") {
+                        let s = start + "<di:name>".len();
+                        if let Some(end) = xml[s..].find("</di:name>") {
+                            // Disc-authored text reaches terminals and file names:
+                            // control characters (decoded from `&#27;` too) are dropped.
+                            let title = crate::labels::display_text(&xml_text_decode(
+                                xml[s..s + end].trim(),
+                            ));
+                            if !title.is_empty() && !crate::labels::is_placeholder_title(&title) {
+                                return Some(title);
                             }
                         }
                     }
