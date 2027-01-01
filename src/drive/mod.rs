@@ -1096,7 +1096,8 @@ impl Drive {
             window_ms = timing.window.as_millis() as u64,
             ceiling_hit,
             last_sense = ?last,
-            answers = seen.len(),
+            attempts = attempt,
+            distinct_answers = seen.len(),
             "device never became ready: no progress for the window, or the ceiling was hit"
         );
         Err(Error::DeviceNotReady {
