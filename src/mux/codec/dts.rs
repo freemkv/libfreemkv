@@ -57,6 +57,10 @@ pub struct DtsParser {
     core_only: u64,
     /// Bytes at the front of `acc` already searched and holding no core candidate.
     no_core_below: usize,
+    /// Size of the last kept core that another unit followed directly.
+    core_bytes: Option<usize>,
+    /// An extension substream has been seen: the track is not core-only.
+    has_exss: bool,
 }
 
 impl Default for DtsParser {
@@ -78,6 +82,8 @@ impl DtsParser {
             exss_timing: None,
             core_only: 0,
             no_core_below: 0,
+            core_bytes: None,
+            has_exss: false,
         }
     }
 
@@ -305,8 +311,11 @@ impl DtsParser {
     // Emit `acc[..emit_end]` as one access unit, then drain to `next`, where the next one starts.
     fn emit_front(&mut self, core_size: usize, emit_end: usize, next: usize, out: &mut Vec<Frame>) {
         let au = self.acc.as_slice()[..emit_end].to_vec();
-        let lost_ext =
-            emit_end == core_size && is_lost_extension(&self.acc.as_slice()[core_size..next]);
+        let behind = &self.acc.as_slice()[core_size..next];
+        let has_exss = find_sync(behind, &DTS_HD_EXT_SYNC).is_some();
+        let lost_ext = emit_end == core_size
+            && (has_exss || self.core_only_bytes().is_none())
+            && is_lost_extension(behind);
         let dur_ns = dts_core_duration_ns(&au) as i64;
         // Advance the clock BEFORE the decodability gate: a dropped AU is a gap, not a shift.
         let pts = self.stamp_pts(self.front_pts(), dur_ns);
@@ -314,9 +323,89 @@ impl DtsParser {
         let src = self.front_source();
         let kept = out.len();
         self.emit_or_drop(au, pts, dur_ns, src, out);
-        if lost_ext && out.len() > kept {
+        self.has_exss |= has_exss;
+        self.skip_lost(emit_end, next, dur_ns);
+        if out.len() > kept && lost_ext {
             self.note_core_only(pts);
         }
+        if out.len() > kept && next - emit_end < 4 {
+            self.core_bytes = Some(core_size);
+        }
+        self.advance_to(next);
+    }
+
+    // The core size of a track known to have no extensions: what its lost bytes are measured in.
+    fn core_only_bytes(&self) -> Option<usize> {
+        self.core_bytes.filter(|_| !self.has_exss)
+    }
+
+    // Where a later core starts inside the front core's declared size, which is then false.
+    fn core_inside(&self, core_size: usize, eos: bool) -> Option<usize> {
+        let buf = self.acc.as_slice();
+        if size_vouched(buf, core_size, eos) {
+            return None;
+        }
+        let end = buf.len().min(core_size + CORE_HEADER_MIN_BYTES - 1);
+        first_core_candidate(&buf[..end], SYNCWORD_BYTES).filter(|&q| q < core_size)
+    }
+
+    // On a core-only track a core sync of implausible size is a damaged core, not extension
+    // data of the one before it.
+    fn is_damaged_core_at(&self, at: usize, end: usize) -> bool {
+        end > at
+            && self.core_only_bytes().is_some()
+            && self.acc.as_slice()[at..].starts_with(&DTS_CORE_SYNC)
+    }
+
+    fn count_lost(&mut self, lost: usize, dur_ns: i64, bytes: usize) {
+        for _ in 0..lost {
+            self.tally
+                .record_collateral_drop(self.next_pts_ns, dur_ns, bytes / lost, "header");
+            self.next_pts_ns += dur_ns;
+        }
+    }
+
+    // Count the units lost in `acc[from..next]`, behind the unit just stamped: by the track's
+    // core size, or with extensions by the sets past that unit's own.
+    fn skip_lost(&mut self, from: usize, next: usize, dur_ns: i64) {
+        if from == next {
+            return;
+        }
+        let left = &self.acc.as_slice()[from..next];
+        let bytes = left.len();
+        let core_only = self.core_only_bytes();
+        let lost = match core_only {
+            Some(n) => bytes / n,
+            None => first_exss_count(left).saturating_sub(1),
+        };
+        self.count_lost(lost, dur_ns, bytes);
+        // A later PES's timestamp names the first unit starting in it, which may be a lost one.
+        let mark = self.acc.marks_snapshot().into_iter().rfind(|m| m.0 <= next);
+        if let (Some(n), Some((at, facts))) = (core_only, mark)
+            && let Some(p) = facts
+                .presentation_ns()
+                .filter(|&p| p != self.last_front_pts)
+        {
+            let inside = (next - at.max(from)) / n;
+            if inside > 0 {
+                self.last_front_pts = p;
+                self.next_pts_ns = p + inside as i64 * dur_ns;
+            }
+        }
+    }
+
+    // The front core's declared size is false: it is one lost unit, and `next` starts another.
+    fn drop_false_core(&mut self, next: usize) {
+        let dur_ns = dts_core_duration_ns(self.acc.as_slice()) as i64;
+        let pts = self.stamp_pts(self.front_pts(), dur_ns);
+        let own = self.core_only_bytes().map_or(next, |n| n.min(next));
+        self.tally
+            .record_drop(pts, dur_ns, own, DropReason::FrameSize.as_str());
+        self.skip_lost(own, next, dur_ns);
+        self.advance_to(next);
+    }
+
+    fn advance_to(&mut self, next: usize) {
         self.drain_front(next);
         // The mark over the new front carries the next AU's PTS; `pending_pts` is the fallback.
         // A drained buffer's offset-0 mark is still the emitted AU's: invalidate it, or a later
@@ -342,6 +431,33 @@ impl DtsParser {
     fn front_source(&self) -> Option<crate::pes::SourcePos> {
         self.acc.front().source
     }
+}
+
+// Whether what follows a core vouches for its declared size: a sync where it ends, or at the
+// four-byte boundary behind it. `!eos`: too few bytes to tell count as yes, more are coming.
+fn size_vouched(buf: &[u8], core_size: usize, eos: bool) -> bool {
+    if !eos && buf.len() < core_size.next_multiple_of(4) + SYNCWORD_BYTES {
+        return true;
+    }
+    [exss_start(buf, core_size), core_size.next_multiple_of(4)]
+        .into_iter()
+        .filter_map(|at| buf.get(at..))
+        .any(|t| {
+            [DTS_CORE_SYNC, DTS_HD_EXT_SYNC]
+                .iter()
+                .any(|s| t.starts_with(s) || s.starts_with(t))
+        })
+}
+
+// Extension substreams that open a unit's set (nExtSSIndex 0) in `data`.
+fn first_exss_count(data: &[u8]) -> usize {
+    let (mut n, mut from) = (0, 0);
+    while let Some(rel) = find_sync(&data[from..], &DTS_HD_EXT_SYNC) {
+        let at = from + rel;
+        n += usize::from(data.get(at + 5).is_some_and(|b| b >> 6 == 0));
+        from = at + SYNCWORD_BYTES;
+    }
+    n
 }
 
 // Whether the bytes left out behind a core are extension data: not alignment padding, nor the
@@ -489,6 +605,10 @@ impl CodecParser for DtsParser {
             if self.acc.len() < core_size {
                 break; // core frame not fully buffered yet — wait
             }
+            if let Some(q) = self.core_inside(core_size, false) {
+                self.drop_false_core(q);
+                continue;
+            }
 
             // The AU ends at the next *valid* core sync; extension bytes can contain
             // false syncword matches, so `next_core_boundary` validates decoded size.
@@ -525,6 +645,7 @@ impl CodecParser for DtsParser {
             // When the extension boundary is GARBAGE (`ext_clean == false`), emit
             // the clean core ALONE (lossy) and drain past it to the next core; an
             // unsizeable-but-recognized extension is kept in full (lossless).
+            let ext_clean = ext_clean && !self.is_damaged_core_at(core_size, au_end);
             let emit_end = if ext_clean { au_end } else { core_size };
             self.emit_front(core_size, emit_end, au_end, &mut frames);
             if forced {
@@ -567,13 +688,37 @@ impl DtsParser {
         while self.acc.as_slice().starts_with(&DTS_CORE_SYNC) {
             // 0 for a header that is not fully buffered; a truncated core is never emitted.
             let core_size = dts_core_frame_size(self.acc.as_slice());
-            if core_size < MIN_CORE_FRAME_BYTES || self.acc.len() < core_size {
+            if core_size < MIN_CORE_FRAME_BYTES {
                 break;
             }
-            let emit_end = final_au_end(self.acc.as_slice(), core_size);
+            if let Some(q) = self.core_inside(core_size, true) {
+                self.drop_false_core(q);
+                continue;
+            }
+            if self.acc.len() < core_size {
+                break;
+            }
+            let mut emit_end = final_au_end(self.acc.as_slice(), core_size);
+            if self.is_damaged_core_at(core_size, emit_end) {
+                emit_end = core_size;
+            }
             let next =
                 first_core_candidate(self.acc.as_slice(), emit_end).unwrap_or(self.acc.len());
             self.emit_front(core_size, emit_end, next, &mut out);
+        }
+        // What is left starts with a core that is cut, or whose size is false with no good
+        // core behind it: whole units of it were lost.
+        let left = self.acc.as_slice();
+        if left.starts_with(&DTS_CORE_SYNC) {
+            let bytes = left.len();
+            let dur_ns = dts_core_duration_ns(left) as i64;
+            let lost = self
+                .core_only_bytes()
+                .map_or_else(|| first_exss_count(left), |n| bytes / n);
+            if lost > 0 {
+                self.stamp_pts(self.front_pts(), 0);
+                self.count_lost(lost, dur_ns, bytes);
+            }
         }
         self.clear_acc();
         out
