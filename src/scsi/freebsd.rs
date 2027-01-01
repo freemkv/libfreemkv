@@ -388,7 +388,8 @@ impl ScsiTransport for CamTransport {
                     "ioctl(CAMIOCOMMAND) failed"
                 );
                 // Give the detached handle up, so that later commands can find the drive again.
-                if device_is_gone(errno) {
+                // Once devfs has removed the node, the handle answers ENOTTY.
+                if device_is_gone(errno) || errno == libc::ENOTTY {
                     self.mark_faulted();
                 }
                 return Err(Error::IoError {

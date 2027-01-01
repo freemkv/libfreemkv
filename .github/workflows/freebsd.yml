@@ -51,3 +51,7 @@ jobs:
             cargo test --tests --no-fail-fast
             SCRIPT
             su -l ci -c "sh /tmp/tests.sh '$PWD'"
+            # A virtual CD drive, which only root can make. It fails if the drive does not appear.
+            cd libfreemkv
+            CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_TERM_COLOR=never \
+              cargo test --test freebsd_virtual_drive -- --ignored --test-threads=1 --nocapture
