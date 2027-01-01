@@ -251,7 +251,8 @@ pub(crate) fn merge_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
 /// Reads through `inner` on each content file's AACS unit grid: a read touching a span
 /// is widened to whole units of that span. Sweep batches and patch's single-sector reads
 /// are not unit multiples; `write_image` batches are, but sit on LBA 0's grid, which a file
-/// need not share. A unit whose head lies outside its span fails loud.
+/// need not share. A unit whose head lies outside its span fails loud, unless no key is held
+/// and its sectors there are clear TS.
 pub struct UnitAligned<S> {
     inner: S,
     spans: Vec<UnitSpan>,
@@ -262,6 +263,18 @@ pub struct UnitAligned<S> {
     scratch: Vec<u8>,
     policy: crate::sector::read_stage::ReadPolicy,
     unit: u64,
+    // No key is held: a straddling unit whose sectors are clear TS passes as read.
+    clear_straddles: bool,
+}
+
+// Whether `data`, starting `at` bytes into its Aligned Unit, is clear TS: every source packet
+// starting in it has its sync byte (KS-2), or is all zero.
+fn clear_ts_from(data: &[u8], at: usize) -> bool {
+    const PACKET: usize = crate::consts::BD_SOURCE_PACKET_BYTES;
+    let first = (at.next_multiple_of(PACKET) - at).min(data.len());
+    data[first..]
+        .chunks(PACKET)
+        .all(|p| p.get(4).is_none_or(|&b| b == 0x47) || p.iter().all(|&b| b == 0))
 }
 
 impl<S: SectorSource> UnitAligned<S> {
@@ -273,6 +286,7 @@ impl<S: SectorSource> UnitAligned<S> {
             decrypted_names: false,
             scratch: Vec::new(),
             unit: UNIT,
+            clear_straddles: false,
             policy: crate::sector::read_stage::ReadPolicy::Recover {
                 batch: crate::sector::read_stage::READ_BATCH_SECTORS as u16,
             },
@@ -281,6 +295,11 @@ impl<S: SectorSource> UnitAligned<S> {
 
     pub(crate) fn with_unit_size(mut self, unit: u64) -> Self {
         self.unit = unit;
+        self
+    }
+
+    pub(crate) fn with_clear_straddles(mut self, clear_straddles: bool) -> Self {
+        self.clear_straddles = clear_straddles;
         self
     }
 
@@ -411,7 +430,33 @@ impl<S: SectorSource> SectorSource for UnitAligned<S> {
                 let a0 = anchor + (cur - anchor) / self.unit * self.unit;
                 if a0 < s {
                     // The unit straddles a non-contiguous extent boundary: undecryptable here.
-                    return Err(Error::DecryptFailed);
+                    if !self.clear_straddles {
+                        return Err(Error::DecryptFailed);
+                    }
+                    // Its sectors in this span, read to be judged whole.
+                    let stop = e.min(a0 + self.unit);
+                    let mut tail = vec![0u8; (stop - cur) as usize * crate::consts::SECTOR_BYTES];
+                    self.inner.set_unit_base(cur as u32);
+                    let got = self.inner.read_sectors_fua(
+                        cur as u32,
+                        (stop - cur) as u16,
+                        &mut tail,
+                        recovery,
+                        fua,
+                    )?;
+                    let at = (cur - a0) as usize * crate::consts::SECTOR_BYTES;
+                    if !clear_ts_from(&tail[..got], at) {
+                        return Err(Error::DecryptFailed);
+                    }
+                    let next = end.min(stop);
+                    let want = (next - cur) as usize * crate::consts::SECTOR_BYTES;
+                    let have = got.min(want);
+                    buf[off..off + have].copy_from_slice(&tail[..have]);
+                    if have < want {
+                        return Ok(off + have);
+                    }
+                    cur = next;
+                    continue;
                 }
                 // Capped so the widened read still fits one u16-count request.
                 let piece_end = end

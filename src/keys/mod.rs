@@ -377,7 +377,7 @@ impl KeyRing {
 
     /// A set holding no keys: for a raw copy (`raw_whole_disc_reader`), or a disc with no AACS.
     /// Over an AACS disc's known content a title stops with E7022 at the first encrypted unit, and
-    /// a whole-disc copy blanks and counts each one.
+    /// a whole-disc copy of a BD blanks and counts each one; an HD DVD read fails with E7013.
     pub fn none() -> KeyRing {
         KeyRing(Arc::new(Inner::empty()))
     }
@@ -615,15 +615,14 @@ impl KeyRing {
         let dec = DecryptingSectorSource::new(inner, keying)
             .with_content_ranges(Arc::from(crate::whole_disc::merge_ranges(content)))
             .with_hd_extents(i.hd_extents.clone());
-        Ok(
-            crate::whole_disc::UnitAligned::new(dec, i.spans.clone()).with_unit_size(
-                if self.content_format() == crate::disc::ContentFormat::BdTs {
-                    crate::whole_disc::UNIT
-                } else {
-                    1
-                },
-            ),
-        )
+        let unit = if self.content_format() == crate::disc::ContentFormat::BdTs {
+            crate::whole_disc::UNIT
+        } else {
+            1
+        };
+        Ok(crate::whole_disc::UnitAligned::new(dec, i.spans.clone())
+            .with_unit_size(unit)
+            .with_clear_straddles(i.pool.is_empty()))
     }
 
     // A set holding no key over `title` (KU §3.1: "`keys` must be `Some` for AACS"): every
@@ -787,7 +786,7 @@ impl KeyRing {
         &self,
         disc: &Disc,
         idx: usize,
-        inner: S,
+        mut inner: S,
     ) -> Result<WholeDiscReader<S>> {
         if !self.is_for(&disc.media_id()) {
             return Err(Self::caller_bug("key set is not for this disc"));
@@ -800,10 +799,17 @@ impl KeyRing {
             if !inner.random_access() {
                 return Err(Self::caller_bug("decrypting reader over a prefetcher"));
             }
-            if aacs_unkeyed(disc)
-                && let Some(keyless) = Self::keyless_for_disc(disc, idx)
-            {
-                return keyless.decrypting(inner, None, keyless.title_stop(), false);
+            if aacs_unkeyed(disc) {
+                // A BD file's unit grid runs across its extents (KS-1), which only the
+                // file list gives.
+                let keyless = if disc.content_format == ContentFormat::BdTs {
+                    Some(Self::keyless_for_image(disc, &mut inner)?)
+                } else {
+                    Self::keyless_for_disc(disc, idx)
+                };
+                if let Some(keyless) = keyless {
+                    return keyless.decrypting(inner, None, keyless.title_stop(), false);
+                }
             }
             return crate::whole_disc::prepare_title(
                 inner,
