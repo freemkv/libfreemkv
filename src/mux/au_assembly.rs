@@ -245,26 +245,9 @@ impl AuAssembler {
         }
     }
 
-    // Feed one PES fragment the caller OWNS; return every AU now complete. Passthrough moves
-    // the payload in with no copy; buffering modes copy into `buf` exactly as `push`.
-    pub(crate) fn push_owned(
-        &mut self,
-        data: Vec<u8>,
-        pts: Option<i64>,
-        dts: Option<i64>,
-        source: Option<SourcePos>,
-        discontinuity: bool,
-    ) -> Vec<AssembledAu> {
-        if matches!(self.mode, Mode::Passthrough) {
-            return vec![AssembledAu {
-                data,
-                pts,
-                dts,
-                source,
-                discontinuity,
-            }];
-        }
-        self.push(&data, pts, dts, source, discontinuity)
+    // Each fragment is a unit: nothing is buffered.
+    pub(crate) fn is_passthrough(&self) -> bool {
+        matches!(self.mode, Mode::Passthrough)
     }
 
     /// Feed one PES fragment (borrowed); return every AU that is now complete.
