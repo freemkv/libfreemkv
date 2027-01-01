@@ -66,3 +66,36 @@ fn sampled_ciphertext_stays_within_its_budget() {
     assert_eq!(room, 0);
     assert_eq!(probe(&mut room), (0, 1, None), "nothing kept, not clear");
 }
+
+// The forensic clip's extents come in file order, not in sector order.
+#[test]
+fn a_clip_listed_out_of_order_is_in_scope() {
+    let ev = KeyEvidence {
+        scope: KeyScope::WholeDisc,
+        media: super::super::MediaId {
+            disc_hash: String::new(),
+            capacity: 0,
+            format: crate::disc::DiscFormat::Uhd,
+            vid_fingerprint: None,
+        },
+        aacs: None,
+        pieces: vec![Piece {
+            spans: vec![(100, 30, 100)],
+            titles: vec![0],
+            rank: 0,
+        }],
+        no_stream_files: false,
+        hidden_streams: None,
+        main: None,
+        container: ContentFormat::BdTs,
+        fmts: Some(super::super::fmts::Layout {
+            segments: vec![],
+            clip: vec![ext(500, 30), ext(100, 30)],
+            ranges: vec![],
+            unresolved: false,
+        }),
+        hd_extents: Vec::new(),
+        segments_hidden: false,
+    };
+    assert!(scope_layout(&ev).0.is_some());
+}

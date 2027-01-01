@@ -99,4 +99,16 @@ fn a_bump_needs_a_parent_that_passed() {
         !passes(bumped.path(), bin, &passed, 0),
         "a parent that is a bump"
     );
+    for file in ["code.rs", "Cargo.toml", "Cargo.lock"] {
+        let dir = repo(false);
+        let path = dir.path().join(file);
+        let text = std::fs::read_to_string(&path).expect("read") + "# more\n";
+        std::fs::write(&path, text).expect("write");
+        git(dir.path(), &["add", "."]);
+        git(dir.path(), &["commit", "-q", "--amend", "--no-edit"]);
+        assert!(
+            !passes(dir.path(), bin, &passed, 0),
+            "more than a bump: {file}"
+        );
+    }
 }

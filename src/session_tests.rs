@@ -620,3 +620,20 @@ fn touching_clips_are_sampled_on_their_own_grids() {
     apply_folder_encryption_verdict(&mut Layout(ranges, 0), &mut disc, None).expect("verdict");
     assert!(disc.encrypted);
 }
+
+// Clips of whole units that touch are one run: the title's first sample point is in the first.
+#[test]
+fn a_title_of_whole_unit_clips_is_sampled_as_one_run() {
+    let mut disc = disc_with_extents(&[(1_000, 900)]);
+    let mut other = disc_with_extents(&[(9_000, 300), (9_300, 702)]).titles[0].clone();
+    set_clips(&mut other, &[(0, 300), (300, 1_002)]);
+    disc.titles.push(other);
+    assert!(verdict(
+        disc,
+        vec![
+            (1_000, 900, Kind::Clear),
+            (9_000, 300, Kind::Encrypted),
+            (9_300, 702, Kind::Clear),
+        ]
+    ));
+}

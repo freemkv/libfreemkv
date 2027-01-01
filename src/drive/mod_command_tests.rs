@@ -3533,8 +3533,11 @@ fn an_eject_gets_past_pending_unit_attentions() {
     let state = SharedDrive::default();
     let mut d = session(&state, false);
     for finish in [false, true] {
-        state.lock().unwrap().attentions = vec![0x28, 0x29];
+        // The ALLOW before the eject gives up after its retries; one is left for the eject.
+        let pending = crate::scsi::MAX_ATTENTION_RETRIES as usize + 2;
+        state.lock().unwrap().attentions = vec![0x29; pending];
         let r = if finish { d.finish_eject() } else { d.eject() };
         assert!(r.is_ok(), "finish {finish}: {r:?}");
+        assert!(state.lock().unwrap().attentions.is_empty());
     }
 }

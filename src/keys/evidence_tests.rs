@@ -348,3 +348,21 @@ fn a_range_is_looked_up_in_a_sorted_list() {
     assert_eq!(hits, 0);
     assert!(steps > 0 && steps <= 5000 * 16, "{steps} comparisons");
 }
+
+// The binary search answers over `sorted_ranges` as a scan of the list it was made from does.
+#[test]
+fn overlaps_on_a_sorted_list_answers_as_the_list_itself() {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    for _ in 0..300 {
+        let raw = rand_ranges(&mut state, 12, 400);
+        let sorted = sorted_ranges(raw.clone());
+        let s = (next_rand(&mut state) % 450) as u32;
+        let e = s + 1 + (next_rand(&mut state) % 40) as u32;
+        let want = raw.iter().any(|&(x, y)| x < e && s < y);
+        assert_eq!(
+            super::super::overlaps(&sorted, s, e),
+            want,
+            "[{s}, {e}) in {raw:?}"
+        );
+    }
+}
