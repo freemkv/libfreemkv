@@ -574,13 +574,16 @@ impl DiscKeys {
         }
         let opened = match key {
             Some(title_key) => {
-                let mut keys = DecryptKeys::Css { title_key };
-                crate::decrypt::decrypt_sectors(run, &mut keys, 0)?;
-                // A key changed inside the run holds for certain only on its last pack.
-                let last = css_key(&keys).filter(|k| *k != title_key);
+                // A pack that was plain under stray bits is put back; one the key does not open
+                // stays as read and is counted.
+                let mut last = title_key;
+                let left = super::descramble_checked(run, &mut last, true)?;
                 let mut starts = vec![(0, title_key)];
-                starts.extend(last.map(|k| (run.len() / 2048 - 1, k)));
-                Some((starts, 0))
+                // A key changed inside the run holds for certain only on its last pack.
+                if last != title_key {
+                    starts.push((run.len() / 2048 - 1, last));
+                }
+                Some((starts, left))
             }
             None => {
                 let mut keys: Vec<[u8; 5]> = near.into_iter().chain(found).collect();
