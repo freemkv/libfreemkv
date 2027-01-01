@@ -248,3 +248,16 @@ fn a_pes_length_past_the_pack_is_no_verdict() {
         Verdict::Inconclusive
     );
 }
+
+// A rare pack that reads as plain clears nothing among thousands that nothing judges.
+#[test]
+fn a_rare_plain_pack_does_not_clear_unjudged_ones() {
+    let scrambled = |unjudged: usize| {
+        let mut marks = Marks::default();
+        marks.add(Verdict::Pass);
+        (0..unjudged).for_each(|_| marks.add(Verdict::Inconclusive));
+        marks.scrambled()
+    };
+    assert!(scrambled(5_000));
+    assert!(!scrambled(63));
+}
