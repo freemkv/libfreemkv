@@ -212,9 +212,13 @@ pub(crate) fn stated_duration_secs(element: &str, keys: &[&str]) -> Option<u64> 
         let v = xml::attr(element, k)?;
         let v = v.trim_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'');
         let end = v.bytes().take_while(u8::is_ascii_digit).count();
-        let unit = v[end..].trim();
+        let rest = v[end..].trim();
+        // Decimal seconds: the fraction is dropped.
+        let unit = rest.strip_prefix('.').map_or(rest, |f| {
+            f.trim_start_matches(|c: char| c.is_ascii_digit())
+                .trim_start()
+        });
         let known = unit.is_empty()
-            || unit.starts_with('.')
             || ["s", "sec", "secs", "seconds"]
                 .iter()
                 .any(|u| unit.eq_ignore_ascii_case(u));
