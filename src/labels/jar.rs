@@ -52,8 +52,12 @@ const MAX_CACHED_JAR_BYTES: usize = 128 * 1024 * 1024;
 // Cap on the jar bytes one scan reads from disc: real discs hold far less.
 const MAX_JAR_READ_BYTES: u64 = 1 << 30;
 
-// The package prefixes the framework detectors look for.
-const FRAMEWORKS: [&str; 3] = ["com/dbp/", "com/bydeluxe/", "com/foxbd/"];
+// The package prefixes of the frameworks whose labels are read from jars.
+pub(super) const DBP_PREFIX: &str = "com/dbp/";
+pub(super) const DELUXE_PREFIX: &str = "com/bydeluxe/";
+pub(super) const FOX_PREFIX: &str = "com/foxbd/";
+// What a scan keeps per opened jar: a detector's prefix must be listed here.
+const FRAMEWORKS: [&str; 3] = [DBP_PREFIX, DELUXE_PREFIX, FOX_PREFIX];
 
 struct JarCache {
     jars: std::collections::HashMap<String, SharedBytes>,
@@ -62,7 +66,7 @@ struct JarCache {
     reads_left: u64,
     spent: bool,
     // Per jar already opened: which of `FRAMEWORKS` it holds.
-    frameworks: std::collections::HashMap<String, [bool; 3]>,
+    frameworks: std::collections::HashMap<String, [bool; FRAMEWORKS.len()]>,
 }
 
 impl Default for JarCache {
@@ -211,6 +215,10 @@ pub(super) fn for_each_jar_with<R>(
     skip: &dyn Fn(&str) -> bool,
     mut f: impl FnMut(&str, Option<&mut DiscJar<'_>>) -> Option<R>,
 ) -> Option<R> {
+    debug_assert!(
+        FRAMEWORKS.contains(&prefix),
+        "{prefix} is not in FRAMEWORKS"
+    );
     let which = FRAMEWORKS.iter().position(|&p| p == prefix);
     let ruled_out = |name: &str| {
         which
@@ -611,7 +619,7 @@ pub fn has_path_prefix<Z: Read + Seek>(archive: &ZipArchive<Z>, prefix: &str) ->
 const DETECT_IN_MEMORY_JAR_BYTES: u64 = CHUNK_SECTORS * 2048;
 
 // Which of `FRAMEWORKS` the jar `name` holds, when this scan has opened it.
-fn kept_frameworks(name: &str) -> Option<[bool; 3]> {
+fn kept_frameworks(name: &str) -> Option<[bool; FRAMEWORKS.len()]> {
     JAR_CACHE.with(|c| c.borrow().as_ref()?.frameworks.get(name).copied())
 }
 
@@ -627,6 +635,10 @@ fn keep_frameworks<Z: Read + Seek>(name: &str, archive: &ZipArchive<Z>) {
 /// True if any top-level `/BDMV/JAR/*.jar` has a central-directory entry starting
 /// with `prefix`: a framework detector that never reads entry data.
 pub fn any_jar_has_prefix(reader: &mut dyn SectorSource, udf: &UdfFs, prefix: &str) -> bool {
+    debug_assert!(
+        FRAMEWORKS.contains(&prefix),
+        "{prefix} is not in FRAMEWORKS"
+    );
     // A jar the in-place open cannot handle (unrecorded extent, ZIP64, odd tail) still
     // detects through a whole-file read.
     // A jar another detector or parser already opened is answered from the cache, unread.
