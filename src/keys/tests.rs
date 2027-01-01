@@ -4310,3 +4310,20 @@ fn samples_keep_the_files_unit_grid_across_extents() {
         "a sample is cut mid-unit"
     );
 }
+
+/// KS-1/KS-2 [BD]: a title's clear m2ts keeps the file's unit grid across its extents.
+#[test]
+fn keyless_title_read_keeps_the_files_unit_grid_across_extents() {
+    let mut fx = fixture(&[stream(1, 40, None)], 1, &[&[0]]);
+    let (s, n) = fx.file(0);
+    fx.disc.titles[0].extents = [(s, 4), (s + 4, n - 4)]
+        .map(|(start_lba, sector_count)| Extent {
+            start_lba,
+            sector_count,
+        })
+        .to_vec();
+    let none = KeyRing::none();
+    let mut r = none.title_reader(&fx.disc, 0, fx.source()).unwrap();
+    assert_eq!(read(&mut r, &fx, 0, 0, 40).unwrap(), fx.plain(s, 40));
+    assert_eq!(r.blanked_units(), 0);
+}
