@@ -2893,14 +2893,24 @@ impl Disc {
                 // Image reads aren't drive-batch-limited; use a generous batch.
                 let mut reads = ScanReads::new(reader);
                 let halt = opts.halt.as_ref();
-                let outcome = crate::css::crack_key_outcome(&mut reads, &main_extents, 32, halt);
+                let scan = crate::css::crack_key_scan(
+                    &mut reads,
+                    &main_extents,
+                    32,
+                    halt,
+                    crate::css::MAX_TRIES,
+                );
+                let few = scan.few();
                 // A gone source or a Stop is not a verdict on the content.
                 reads.verdict(Ok(()))?;
-                match outcome {
+                match scan.outcome {
                     crate::css::CrackOutcome::Cracked(state) => {
                         tracing::info!(target: "freemkv::scan", "image css: title key recovered via known-plaintext crack");
                         disc.css = Some(state);
                         disc.encrypted = true;
+                    }
+                    crate::css::CrackOutcome::ScrambledUncracked if few => {
+                        tracing::warn!(target: "freemkv::scan", "image css: a few packs are marked scrambled and yield no key; taken as damage");
                     }
                     crate::css::CrackOutcome::ScrambledUncracked => {
                         // Scrambled image data with no recoverable key — a hard

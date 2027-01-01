@@ -348,6 +348,11 @@ impl Scan {
             marks: Default::default(),
         }
     }
+
+    /// Under [`verify::MIN_PASSES`] packs are damage or stray bits, no reason to refuse a disc.
+    pub(crate) fn few(&self) -> bool {
+        self.marks.scrambled() && self.marks.sealed() < verify::MIN_PASSES as u64 && !self.locked
+    }
 }
 
 // Packs a [`Scan`] keeps (128 KiB).

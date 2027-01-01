@@ -11,9 +11,9 @@
 //! - **Crib** ([`keyless::attack_crib`]): a match passes; a mismatch is no verdict.
 //!
 //! A wrong key passes one check with at most ~1e-4 (video start code), and a pass needs
-//! [`MIN_PASSES`] checks and no failure: ~1e-16 for four packs. A sample of n packs with start
-//! codes alone gives up to about C(n, 4) times that (3e-7 for 500), and an aligned start code
-//! past 0x80 counts twice. A next-packet or audio check in the sample fails a wrong key.
+//! [`MIN_PASSES`] checks and no failure (`verify_most`: few): ~1e-16 for four packs. A sample of
+//! n packs with start codes alone gives up to about C(n, 4) times that (3e-7 for 500), and an
+//! aligned start code past 0x80 counts twice. A next-packet or audio check fails a wrong key.
 
 use super::keyless::ENCRYPTED_START;
 use super::{keyless, lfsr, scrambled_at, with_flags_at_0x14};
@@ -24,9 +24,9 @@ pub(crate) const MIN_PASSES: usize = 4;
 /// A key's verdict over a sample of scrambled packs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Verdict {
-    /// At least [`MIN_PASSES`] checks passed and none failed.
+    /// At least [`MIN_PASSES`] checks passed and none failed (`verify_most`: few did).
     Pass,
-    /// A check failed: the key does not open these packs.
+    /// A check failed (`verify_most`: too many did): the key does not open these packs.
     Fail,
     /// Too little to judge; the key is not used.
     Inconclusive,

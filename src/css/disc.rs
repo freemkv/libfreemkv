@@ -213,7 +213,7 @@ impl DiscKeys {
             };
             let Some(title_key) = first_opening(&groups, group, |k| opens(k, &sample, &packs))
             else {
-                // Not its whole scan: its packs are keyed or refused when read.
+                // No proof that a key is missing: its packs are keyed, counted or refused when read.
                 if cut {
                     continue;
                 }
@@ -781,6 +781,7 @@ fn key_group(
     // a disc's fruitless scans may read almost twice `MAX_TRIES`, and `MIN_SCAN` more per group.
     let budget = (*left).clamp(MIN_SCAN, super::MAX_TRIES);
     let scan = super::crack_key_scan(reader, &group.spans, CRACK_BATCH_SECTORS, halt, budget);
+    let few = scan.few();
     let cost = match scan.outcome {
         super::CrackOutcome::Cracked(_) => scan.tried,
         _ => scan.tried.saturating_mul(FRUITLESS_COST),
@@ -793,13 +794,13 @@ fn key_group(
         super::CrackOutcome::Halted => return Err(Error::Halted),
         super::CrackOutcome::Unreadable(e) if fatal_read_of(reader, &e) => return Err(e),
         // Too little read to prove a key: damage stays a counted hole, and
-        // `decrypt_scanning` still keys or refuses any scrambled pack it reads.
+        // `decrypt_scanning` still keys, counts or refuses any scrambled pack it reads.
         super::CrackOutcome::Unreadable(e) => {
             tracing::warn!(
                 target: "freemkv::css",
                 file = %group.name,
                 code = e.code(),
-                "css: key sample unreadable; scrambled packs are keyed or refused when read"
+                "css: key sample unreadable; scrambled packs are keyed, counted or refused when read"
             );
             if !cut {
                 return Ok(Keyed::Open { suspect: true });
@@ -811,8 +812,6 @@ fn key_group(
         super::CrackOutcome::Unencrypted => false,
         super::CrackOutcome::ScrambledUncracked => true,
     };
-    // Under MIN_PASSES packs in a whole scan are damage or stray bits, no reason to refuse a disc.
-    let few = scan.marks.scrambled() && scan.marks.sealed() < MIN_PASSES as u64 && !scan.locked;
     let cut = cut || few;
     let sample = match sample {
         Some(s) => Some(s),
