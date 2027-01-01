@@ -275,7 +275,8 @@ impl UdfFs {
         self.meta.start()
     }
 
-    /// Metadata partition size in sectors.
+    /// Sectors of the metadata partition's first extent: all of it unless the Metadata File is
+    /// fragmented.
     pub(crate) fn metadata_sectors(&self) -> u32 {
         self.metadata_sectors
     }
