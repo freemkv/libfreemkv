@@ -502,8 +502,9 @@ impl AudioFrames {
                     .record_collateral_drop(self.next_pts, 0, 1, "track-poisoned");
             } else {
                 self.tally.record_drop(self.next_pts, 0, 1, "header");
-                // Opened with no clock: in the fragment a gap left behind, no loss of its own.
-                if before.is_none() {
+                // Opened with no clock before any frame locked: in the fragment a start or a gap
+                // left.
+                if before.is_none() && (self.unlocked || self.last_frame.is_none()) {
                     self.tally.excuse_last();
                 }
             }
