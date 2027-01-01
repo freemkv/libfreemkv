@@ -45,7 +45,8 @@ struct Located {
 /// [`BusMap`] cannot locate its sectors and they pass through still bus-encrypted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnmappedStreamFile {
-    /// Disc path, e.g. `/BDMV/STREAM/00002.m2ts`.
+    /// Disc path, e.g. `/BDMV/STREAM/00002.m2ts`. Past the first 1000 lost files of a disc the
+    /// rest are not named: theirs is the pattern `/BDMV/STREAM/*`.
     pub path: String,
     /// Why the File Entry could not be read, as `E{code}: {detail}`.
     pub cause: String,

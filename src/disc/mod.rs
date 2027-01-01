@@ -1,7 +1,7 @@
-//! Disc structure -- scan titles, streams, and sector ranges from a Blu-ray disc.
+//! Disc structure -- scan titles, streams, and sector ranges from a DVD, Blu-ray, UHD or HD DVD.
 //!
 //! This is the high-level API for disc content. The CLI calls this,
-//! never parses MPLS/CLPI/UDF directly.
+//! never parses IFO/MPLS/CLPI/XPL/UDF directly.
 //!
 //! Usage:
 //!   let disc = Disc::scan(&mut drive, &ScanOptions::default())?;
@@ -2078,7 +2078,7 @@ impl DiscTitle {
         format!("{hrs}h {mins:02}m")
     }
 
-    /// Size in GB
+    /// Size in GiB (1024³ bytes), despite the name.
     pub fn size_gb(&self) -> f64 {
         self.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
     }
@@ -2272,7 +2272,8 @@ pub struct DiscId {
 }
 
 impl DiscId {
-    /// Best available name: meta_title, then formatted volume_id.
+    /// Best available name: meta_title, else the volume_id as it is, not made readable
+    /// (e.g. `SAMPLE_FILM`).
     pub fn name(&self) -> &str {
         self.meta_title.as_deref().unwrap_or(&self.volume_id)
     }
@@ -2393,7 +2394,7 @@ impl Disc {
         Ok((meta_title, format, encrypted))
     }
 
-    /// Disc capacity in GB
+    /// Disc capacity in GiB (1024³ bytes), despite the name.
     pub fn capacity_gb(&self) -> f64 {
         self.capacity_sectors as f64 * SECTOR_BYTES as f64 / (1024.0 * 1024.0 * 1024.0)
     }
@@ -2460,7 +2461,9 @@ impl Disc {
         mut sleep: impl FnMut(&Drive, std::time::Duration) -> Result<()>,
     ) -> Result<u32> {
         let mut backoff = Self::READ_CAPACITY_BACKOFF_START;
-        for attempt in 1..=Self::READ_CAPACITY_ATTEMPTS {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
             match Self::read_capacity(session) {
                 Ok(sectors) => return Ok(sectors),
                 Err(Error::Halted) => return Err(Error::Halted),
@@ -2491,7 +2494,6 @@ impl Disc {
                 }
             }
         }
-        Ok(0)
     }
 
     // Retrying cannot change these: the drive rejects the command, or has no medium.
@@ -2806,8 +2808,8 @@ impl Disc {
         session.set_bus_map(std::sync::Arc::new(map));
     }
 
-    // The extents an image-time CSS crack scans, in the crate's CANONICAL order (main feature's
-    // own extents, playback order) — do not re-derive this inline.
+    // The extents an image-time CSS crack scans: the main feature's own, in playback order.
+    // `titles` is in `main_feature_order`, not the bare `canonical_title_order`; do not sort here.
     fn image_crack_extents(titles: &[DiscTitle]) -> &[Extent] {
         // Prefer the first title with BOTH video and extents (the main feature)
         // so the CSS crack scans the movie, not a streamless decoy. Falls back
@@ -3448,12 +3450,12 @@ impl Disc {
         "has-video",
     ];
 
-    /// Precompute the [`TitleRank`] for every title, in the same index order. Composite
-    /// detection: title `P` is a composite when some OTHER title `Q` has a non-empty clip-id
-    /// set that is a PROPER SUBSET of `P`'s, `Q` has plausible video, `Q` accounts for at least
-    /// half of `P`'s declared size, AND `P` has a WRAPPER shape (issue #45): either `Q` is a
-    /// much shorter cut or `Q` is nearly `P`'s size-equal. Capacity-independent (`capacity` may
-    /// be `0`/unknown).
+    /// The [`TitleRank`] of every title, in the same order. Title `P` is a composite when another
+    /// title `Q` with plausible video has a non-empty clip set that is a proper subset of `P`'s,
+    /// holds at least half `P`'s declared size, and `P` looks like a wrapper (issue #45): `Q` is a
+    /// much shorter cut, or `Q` is nearly `P`'s size and a complete feature itself (two or more
+    /// chapter marks spanning at least half its runtime). The disc's capacity plays no part. With
+    /// too many titles and clips to compare, none is called a composite.
     pub fn rank_titles(
         titles: &[DiscTitle],
         hint: Option<&crate::labels::FeaturePlaylistHint>,
@@ -4013,8 +4015,8 @@ impl Disc {
     /// `{dir}/{volume_id_or_title}-{id}.mapfile`, where `{dir}` is a directory this process
     /// created under the temp dir (owner-only on Unix, unpredictable name, stable for the
     /// process) and `id` differs between discs. For regular files, returns `{path}.mapfile`.
-    /// The null-device directory and the mapfile in it outlive the process; removing them is
-    /// the caller's job.
+    /// The caller removes that directory and mapfile, and makes the directory again (owner-only)
+    /// before a later null-device copy: the path does not change.
     pub fn mapfile_for(&self, path: &std::path::Path) -> std::path::PathBuf {
         if crate::io::is_null_device(path) {
             let name: String = self

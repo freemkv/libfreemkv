@@ -248,7 +248,7 @@ impl DiscSession {
     /// [`Disc::identify`].
     pub fn identify(&mut self) -> Result<DiscId> {
         // Same reachability as `scan`/`acquire_keys`: after `stage_drive_as_reader` or
-        // `into_drive` there is legitimately no usable drive.
+        // `take_reader` there is legitimately no usable drive.
         // A library must not panic from public API, so return typed `DeviceNotReady`.
         let staged = self.staged;
         let drive = self.drive.as_mut().filter(|_| !staged);
@@ -281,7 +281,7 @@ impl DiscSession {
         let took = opts.key_sources.is_empty() && !self.spec.key_sources.is_empty();
         let mut opts = forward_key_material(&mut self.spec, opts);
         let staged = self.staged;
-        // `stage_drive_as_reader` and `into_drive` are public: no usable drive is an error.
+        // `stage_drive_as_reader` and `take_reader` are public: no usable drive is an error.
         let scanned = match self.drive.as_mut().filter(|_| !staged) {
             Some(drive) => {
                 // Whatever is in the drive now, it is not proven to be the disc scanned before.
