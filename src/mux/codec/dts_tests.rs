@@ -2412,6 +2412,22 @@ fn a_core_with_a_lost_sync_is_counted() {
 }
 
 #[test]
+fn a_lost_core_that_is_also_short_is_counted() {
+    let core = make_dts_core(1006);
+    let data = [
+        core.repeat(2),
+        lost_sync_core()[..900].to_vec(),
+        core.repeat(2),
+    ]
+    .concat();
+    let mut parser = DtsParser::new();
+    let mut frames = parser.parse(&make_pes(data, Some(90_000)));
+    frames.extend(parser.flush());
+    assert_slots(&frames, &[0, 1, 3, 4]);
+    assert_eq!(parser.dropped_frames(), 1);
+}
+
+#[test]
 fn a_lost_core_keeps_its_own_pes_timestamp() {
     let core = make_dts_core(1006);
     let mut parser = DtsParser::new();
