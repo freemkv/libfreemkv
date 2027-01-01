@@ -571,13 +571,17 @@ pub(crate) fn parse_vmg_with(
     let mut table = parse_tt_srpt(vmg_data, tt_srpt_offset)?;
     // A table with no title left is the caller's: it takes the whole BUP, navigation too.
     let mut bup = None;
-    if !table.complete
-        && !table.playback.is_empty()
-        && let Some((whole, data, at)) = fuller_bup_table(reader, udf, table.playback.len())?
-    {
-        tracing::warn!(target: "freemkv::scan", "VIDEO_TS.IFO's title table is damaged; using its BUP's");
-        table = whole;
-        bup = Some((data, at));
+    if !table.complete && !table.playback.is_empty() {
+        match fuller_bup_table(reader, udf, &table)? {
+            Some((whole, data, at)) => {
+                tracing::warn!(target: "freemkv::scan", "VIDEO_TS.IFO's title table is damaged; using its BUP's");
+                table = whole;
+                bup = Some((data, at));
+            }
+            None => {
+                tracing::warn!(target: "freemkv::scan", "the title table in use is damaged and VIDEO_TS.BUP's is no better")
+            }
+        }
     }
     let TtSrpt {
         titles: title_set_map,
@@ -668,13 +672,27 @@ pub(crate) struct TtSrpt {
     pub complete: bool,
 }
 
+// The titles of `table` whose title set has an IFO or a BUP on the disc.
+fn present_titles(udf: &UdfFs, table: &TtSrpt) -> usize {
+    let files = crate::udf::FileIndex::of(udf.find_dir("/VIDEO_TS"));
+    let present = |vts: u8| {
+        ["IFO", "BUP"]
+            .iter()
+            .any(|ext| files.get(&format!("VTS_{vts:02}_0.{ext}")).is_some())
+    };
+    (table.titles.iter())
+        .filter(|(vts, _)| present(**vts))
+        .map(|(_, titles)| titles.len())
+        .sum()
+}
+
 // The title table of VIDEO_TS.BUP, with the file and the table's place in it, when it lists more
-// than `listed` titles, or as many and is whole. `Err` for a Stop or a dead bus: what the copy
-// holds is then unknown.
+// titles the disc has than `ifo`, or as many and is whole. `Err` for a Stop or a dead bus: what
+// the copy holds is then unknown.
 fn fuller_bup_table(
     reader: &mut dyn SectorSource,
     udf: &UdfFs,
-    listed: usize,
+    ifo: &TtSrpt,
 ) -> Result<Option<(TtSrpt, Vec<u8>, usize)>> {
     let data = match udf.read_file(reader, "/VIDEO_TS/VIDEO_TS.BUP") {
         Ok(data) => data,
@@ -692,7 +710,10 @@ fn fuller_bup_table(
     };
     Ok(parse_tt_srpt(&data, at)
         .ok()
-        .filter(|t| t.playback.len() > listed || (t.complete && t.playback.len() == listed))
+        .filter(|t| {
+            let (ours, theirs) = (present_titles(udf, ifo), present_titles(udf, t));
+            theirs > ours || (theirs == ours && t.complete && !t.playback.is_empty())
+        })
         .map(|t| (t, data, at)))
 }
 
