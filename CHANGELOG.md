@@ -800,6 +800,22 @@
 - DVD PCM: a damaged track can no longer use up memory.
 - DTS: sound lost at the buffer limit is counted.
 - MKV input: a crafted file can no longer expand without limit through stripped headers.
+- An encrypted disc whose damaged root folder hides its AACS folder is no longer copied as if it were clear.
+- HD DVD: a main feature that is damaged or missing from the file list is now looked for and checked before a disc is called unencrypted.
+- HD DVD: a feature whose size could not be read at first is no longer ranked last.
+- HD DVD: a lost navigation pack no longer makes a correct key look wrong.
+- A Unit Key file that lost its last sector is replaced by the disc's own duplicate.
+- DVD: a badly damaged VOB no longer refuses the whole disc; scrambled packs left in it are counted.
+- DVD: packs left scrambled in VOBs the file list hides are counted in more cases.
+- DVD: a damaged title time is replaced by the sum of its cells, and a bad IFO or BUP is logged with its cause.
+- Blu-ray: every playlist dropped for a missing clip is named in the log, and play items that end before they start are reported.
+- One bad sector in a menu picture no longer loses every track label of the disc.
+- Deluxe labels: titles whose lists disagree, or a damaged jar folder, no longer give a high-confidence label.
+- A damaged block of folder entries costs those folders, not the whole disc.
+- Small files whose entry failed to read once are included in the metadata ranges again.
+- FMTS: reused keys that do not cover the disc's segment table are refused instead of decrypting wrongly.
+- A clear unit with a stale encryption flag, split between two extents, is kept in an image copy.
+- Crafted discs can no longer use excessive time, memory or log space through jars, names or segment tables.
 
 ## [1.8.15] — 2026-12-30
 
