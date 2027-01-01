@@ -23,8 +23,8 @@ use super::videomap::{Medium, SourceInfo};
 pub struct ScannedTitle {
     pub title: crate::disc::DiscTitle,
     pub format: crate::disc::ContentFormat,
-    /// The disc's name (meta title, else volume id), which names the output title; `None`
-    /// keeps the title's own playlist name.
+    /// The disc's name, which names the output title ([`Self::of`] gives the meta title);
+    /// `None` keeps the title's own playlist name.
     pub disc_name: Option<String>,
     pub volume_id: String,
 }

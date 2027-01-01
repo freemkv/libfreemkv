@@ -51,10 +51,9 @@ pub struct PesFrame {
     pub keyframe: bool,
     /// Raw elementary stream data (NAL units, audio samples, etc).
     pub data: Vec<u8>,
-    /// Optional duration in nanoseconds. Carried on the wire (8 bytes
-    /// little-endian, `u64::MAX` as the sentinel for `None`). Set by
-    /// the PGS parser so the MKV muxer can emit `BlockDuration`; also
-    /// preserved across network:// and stdio:// hops.
+    /// Optional duration in nanoseconds, set by any parser that knows it (MPEG-2 pictures, PGS
+    /// display sets): it does not mark a subtitle. The MKV muxer writes `BlockDuration` from it.
+    /// On the PES wire (network://, stdio://) 8 bytes little-endian, `u64::MAX` for `None`.
     pub duration_ns: Option<u64>,
     /// Matroska DiscardPadding in nanoseconds: positive trims the end, negative
     /// trims the beginning. On the PES wire only for FMKV header v2 streams.

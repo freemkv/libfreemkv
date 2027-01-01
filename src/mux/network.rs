@@ -484,8 +484,6 @@ impl Drop for NetworkStream {
     }
 }
 
-// NetworkStream is PES-only — no IOStream/Read/Write byte interface.
-
 #[cfg(test)]
 #[path = "network_tests.rs"]
 mod tests;

@@ -121,7 +121,7 @@ pub struct LossReport {
 pub struct Diag {
     /// Bypass the codec parsers (raw demux throughput profiling).
     pub skip_parse: bool,
-    /// Log per-stage read/feed/parse timings.
+    /// Log the demux worker's read and feed timings every 5 s (transport-stream sources only).
     pub profile: bool,
 }
 

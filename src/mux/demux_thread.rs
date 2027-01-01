@@ -18,8 +18,10 @@ const DEMUX_CHANNEL_DEPTH: usize = 2;
 
 /// One demuxed batch flowing from the demux thread to the consumer.
 pub enum DemuxBatch {
-    /// Successfully demuxed PesPackets — non-empty.
+    /// Demuxed transport-stream packets; may be empty (sent so a consumer that is gone is
+    /// noticed).
     Ts(Vec<super::ts::PesPacket>),
+    /// Demuxed program-stream packets; may be empty, as for `Ts`.
     Ps(Vec<super::ps::PsPacket>),
     /// Underlying reader returned an error. Terminal.
     Err(std::io::Error),

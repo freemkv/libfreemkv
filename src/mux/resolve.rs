@@ -299,23 +299,14 @@ pub(crate) fn validate_network_addr(addr: &str) -> io::Result<()> {
         }
         .into());
     }
-    if !addr.contains(':') {
+    // Split on the LAST ':' so a bracketed IPv6 literal (`[::1]:9000`) splits
+    // at the port colon, not an address colon. Port must be a non-empty u16 —
+    // `host:` and `host:abc` are invalid despite containing ':'.
+    let Some((_host, port)) = addr.rsplit_once(':') else {
         return Err(crate::error::Error::StreamUrlMissingPort {
             addr: addr.to_string(),
         }
         .into());
-    }
-    // Split on the LAST ':' so a bracketed IPv6 literal (`[::1]:9000`) splits
-    // at the port colon, not an address colon. Port must be a non-empty u16 —
-    // `host:` and `host:abc` are invalid despite containing ':'.
-    let port = match addr.rsplit_once(':') {
-        Some((_host, port)) => port,
-        None => {
-            return Err(crate::error::Error::StreamUrlMissingPort {
-                addr: addr.to_string(),
-            }
-            .into());
-        }
     };
     if port.is_empty() || port.parse::<u16>().is_err() {
         return Err(crate::error::Error::StreamUrlInvalid {
@@ -693,7 +684,6 @@ pub(crate) fn build_demux_state(title: &DiscTitle, format: ContentFormat) -> Dem
 /// AACS key set (clear, CSS, or `raw`); an AACS title goes through
 /// [`build_iso_pipeline_keyed`]. `keys` is `DecryptKeys::None` for raw/unencrypted
 /// reads; `raw` skips the per-title CSS crack. Every stage runs under `ctx`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_iso_pipeline<S: SectorSource + Send + 'static>(
     reader: S,
     title: DiscTitle,

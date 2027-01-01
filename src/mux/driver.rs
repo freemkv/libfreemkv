@@ -48,8 +48,9 @@ pub struct MuxOptions {
     /// Skip past read errors (zero-fill + continue) on the live-drive path
     /// instead of aborting. Applied by the live drive's Read policy.
     pub skip_errors: bool,
-    /// Read batch size in logical (2048-byte) sectors. 0 picks one: the drive's limit for a
-    /// session, else a default for the source.
+    /// Read batch size in logical (2048-byte) sectors for a drive session,
+    /// [`Source::from_image`] and [`Source::from_reader`]; `iso://`, `dir://` and container
+    /// inputs use their own. 0 picks one: the drive's limit for a session, else a default.
     pub batch_sectors: u16,
     /// Ciphertext passthrough — skip decryption / CSS self-crack.
     pub raw: bool,
@@ -620,9 +621,7 @@ fn mux_run_completed(interrupted: bool, finalize_failed: bool, halt_cancelled: b
     !(interrupted || finalize_failed || halt_cancelled)
 }
 
-// The reader-agnostic driver body: headers → gate → sink → pump → finish.
-// Split out so it can be unit-tested against a synthetic Stream (the
-// injection seam), independent of which constructor built `stream`.
+// `drive_mux_with` with no source default audio language.
 #[cfg(test)]
 fn drive_mux(
     stream: Box<dyn PesSource>,
@@ -634,6 +633,9 @@ fn drive_mux(
     drive_mux_with(stream, dest_url, ctx, playlist_name, source, None)
 }
 
+// The reader-agnostic driver body: headers → gate → sink → pump → finish.
+// Split out so it can be unit-tested against a synthetic Stream (the
+// injection seam), independent of which constructor built `stream`.
 fn drive_mux_with(
     mut stream: Box<dyn PesSource>,
     dest_url: &str,
@@ -707,9 +709,9 @@ fn drive_mux_with(
         });
     }
 
-    // ── Header pump ── Buffer frames until every video (and AAC) track's
-    // codec_private has resolved; MKV can't write a track header without codec init data.
-    // The loop breaks on EOF/None too, so the gate below re-checks.
+    // ── Header pump ── Buffer frames until every video, AAC and LPCM track's codec_private
+    // has resolved (`headers_ready`, which bounds the audio waits); MKV can't write a track
+    // header without it. The loop breaks on EOF/None too, so the gate below re-checks.
     while !stream.headers_ready() {
         if halt.is_cancelled() {
             return Ok(MuxOutcome::stopped_before_output(
