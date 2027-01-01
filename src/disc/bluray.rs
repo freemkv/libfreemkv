@@ -402,9 +402,15 @@ impl Disc {
                         n
                     }
                     Err(code) => {
+                        let dropped = code == crate::error::E_UDF_NOT_FOUND
+                            && !udf_fs
+                                .find_dir("/BDMV/CLIPINF")
+                                .or_else(|| udf_fs.find_dir("/BDMV"))
+                                .is_some_and(|d| udf_fs.cut_short(d).is_some());
                         // The REAL code: DiscRead, UdfNotFound and ClpiParse are different
-                        // populations to triage. Once per clip: later playlists only replay it.
-                        if known.is_none() {
+                        // populations to triage. Once per clip, and for every playlist dropped for
+                        // it: later ones only replay the code.
+                        if known.is_none() || dropped {
                             tracing::warn!(
                                 target: "freemkv::disc",
                                 playlist = ?filename,
@@ -419,14 +425,8 @@ impl Disc {
                                 "E{}", code
                             );
                         }
-                        if code == crate::error::E_UDF_NOT_FOUND {
-                            let cut = udf_fs
-                                .find_dir("/BDMV/CLIPINF")
-                                .or_else(|| udf_fs.find_dir("/BDMV"))
-                                .is_some_and(|d| udf_fs.cut_short(d).is_some());
-                            if !cut {
-                                return Ok(None);
-                            }
+                        if dropped {
+                            return Ok(None);
                         }
                         0
                     }
