@@ -86,6 +86,8 @@ pub struct PipelinedPesStream {
     own_video_id: Option<u8>,
     // Video bytes on each other `stream_id` (0xE0-0xEF) since the routed one last sent any.
     other_video_run: [usize; 16],
+    /// The video moved to another `stream_id` and its parser has not been told.
+    video_moved: bool,
     /// The title's video PID, which a plain video packet (0xE0-0xEF) is routed to.
     video_pid: u16,
     // The tracks came from a scan of the head, so one appearing later is left out.
@@ -223,6 +225,7 @@ impl PipelinedPesStream {
             video_stream_id: own_video_id,
             own_video_id,
             other_video_run: [0; 16],
+            video_moved: false,
             video_pid,
             head_scanned: false,
             other_video_packets: 0,
@@ -364,6 +367,7 @@ impl PipelinedPesStream {
         if self.own_video_id == Some(stream_id) && stream_id != id {
             tracing::warn!(target: "mux", from = id, to = stream_id, "ps: the main video is back on its own stream_id");
             self.video_stream_id = Some(stream_id);
+            self.video_moved = true;
             id = stream_id;
         }
         if stream_id == id {
@@ -375,6 +379,7 @@ impl PipelinedPesStream {
         if self.own_video_id.is_some() && *run > OTHER_VIDEO_RUN {
             tracing::warn!(target: "mux", from = id, to = stream_id, "ps: the main video moved to another stream_id");
             self.video_stream_id = Some(stream_id);
+            self.video_moved = true;
             self.other_video_run = [0; 16];
             return true;
         }
@@ -452,10 +457,11 @@ impl PipelinedPesStream {
                 ps.dts.map(|d| d as i64),
                 ps.source,
             );
-            // A DVD clock join is closed in time, so the parser must be told: pictures after it
-            // do not predict from the ones before it.
-            let join = (0xE0..=0xEF).contains(&ps.stream_id)
-                && self.vobu_nav.as_mut().is_some_and(|n| n.take_join());
+            // A DVD clock join is closed in time, and a video that moved to another stream_id
+            // starts anywhere: pictures after either do not predict from the ones before it.
+            let is_video = (0xE0..=0xEF).contains(&ps.stream_id);
+            let moved = is_video && std::mem::take(&mut self.video_moved);
+            let join = moved || (is_video && self.vobu_nav.as_mut().is_some_and(|n| n.take_join()));
             // Reassemble PS fragments into AU-complete PES (MPEG-2/audio pass through) so the parser
             // sees what a TS delivers; AU-start PTS/source survive, no assembler → passthrough.
             // A PS gap flag is a DVD join or the assembler's size cap.
