@@ -44,34 +44,35 @@ pub(crate) fn fit_refusal(title: &DiscTitle, i: usize) -> Option<super::fit::Ski
 // PMT stream_type (13818-1 Table 2-34; BD-ROM HDMV types under the HDMV registration);
 // codecs with no TS mapping are PES private data (0x06).
 fn stream_type(s: &DiscStream) -> u8 {
+    use crate::consts::coding_type as c;
     use crate::disc::Codec as C;
     match s {
         DiscStream::Video(v) => match v.codec {
-            C::H264 if v.is_mvc_dependent() => 0x20,
-            C::H264 => 0x1B,
-            C::Hevc => 0x24,
-            C::Vc1 => 0xEA,
-            C::Mpeg2 => 0x02,
+            C::H264 if v.is_mvc_dependent() => c::H264_MVC,
+            C::H264 => c::H264,
+            C::Hevc => c::HEVC,
+            C::Vc1 => c::VC1,
+            C::Mpeg2 => c::MPEG2_VIDEO,
             C::Mpeg1 => 0x01,
             _ => 0x06,
         },
         DiscStream::Audio(a) => match a.codec {
-            C::Lpcm => 0x80,
-            C::Ac3 => 0x81,
-            C::Dts => 0x82,
-            C::TrueHd => 0x83,
-            C::Ac3Plus if a.secondary => 0xA1,
-            C::Ac3Plus => 0x84,
-            C::DtsHdHr if a.secondary => 0xA2,
-            C::DtsHdHr => 0x85,
-            C::DtsHdMa => 0x86,
+            C::Lpcm => c::LPCM,
+            C::Ac3 => c::AC3,
+            C::Dts => c::DTS,
+            C::TrueHd => c::TRUEHD,
+            C::Ac3Plus if a.secondary => c::AC3_PLUS_SECONDARY,
+            C::Ac3Plus => c::AC3_PLUS,
+            C::DtsHdHr if a.secondary => c::DTS_HD_SECONDARY,
+            C::DtsHdHr => c::DTS_HD_HR,
+            C::DtsHdMa => c::DTS_HD_MA,
             C::Aac => 0x0F,
             // As FFmpeg declares MPEG audio; its readers take 0x03 for either part.
             C::Mp2 | C::Mp3 => 0x03,
             _ => 0x06,
         },
         DiscStream::Subtitle(t) => match t.codec {
-            C::Pgs => 0x90,
+            C::Pgs => c::PG,
             _ => 0x06,
         },
     }

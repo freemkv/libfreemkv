@@ -262,19 +262,6 @@ impl Scanner {
     }
 }
 
-// ISO/IEC 13818-2 frame_rate_code → (num, den) frames per second.
-const MPEG2_FRAME_RATES: [(i64, i64); 9] = [
-    (0, 1),
-    (24_000, 1001),
-    (24, 1),
-    (25, 1),
-    (30_000, 1001),
-    (30, 1),
-    (50, 1),
-    (60_000, 1001),
-    (60, 1),
-];
-
 // frame_rate = frame_rate_value × (frame_rate_extension_n + 1) ÷ (frame_rate_extension_d
 // + 1) (ISO/IEC 13818-2 §6.3.5), as one frame period in 90 kHz ticks, rounded.
 fn mpeg2_frame_ticks(num: i64, den: i64, n: i64, d: i64) -> i64 {
@@ -300,10 +287,9 @@ fn scan_mpeg2(es: &[u8], frame_ticks: &mut Option<i64>) -> Scan {
             0xB3 => {
                 reorder = Some(1);
                 if let Some(&b) = es.get(sc + 7) {
-                    let (num, den) = MPEG2_FRAME_RATES
+                    let (num, den) = crate::mux::codec::mpeg2::FRAME_RATES
                         .get((b & 0x0F) as usize)
-                        .copied()
-                        .unwrap_or((0, 1));
+                        .map_or((0, 1), |&(n, d)| (i64::from(n), i64::from(d)));
                     if num > 0 {
                         rate = Some((num, den));
                         *frame_ticks = Some(mpeg2_frame_ticks(num, den, 0, 0));

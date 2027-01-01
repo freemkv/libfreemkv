@@ -36,7 +36,7 @@ const MAX_PENDING_FRAMES: usize = 600;
 const MAX_PENDING_BYTES: usize = 8 * 1024 * 1024;
 
 /// Frame rate table (index from sequence header frame_rate_code).
-const FRAME_RATES: [(u32, u32); 9] = [
+pub(crate) const FRAME_RATES: [(u32, u32); 9] = [
     (0, 1),        // 0: forbidden
     (24000, 1001), // 1: 23.976
     (24, 1),       // 2: 24
