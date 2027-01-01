@@ -69,6 +69,25 @@ impl<S: SectorSource> Masked<S> {
     }
 }
 
+impl<S: SectorSource> Masked<S> {
+    // Fails a read that touches a masked sector.
+    fn refuse(&self, lba: u32, count: u16) -> Result<()> {
+        let end = lba as u64 + count as u64;
+        if let Some(&(s, _)) = self
+            .unreadable
+            .iter()
+            .find(|&&(s, n)| (s as u64) < end && s as u64 + n as u64 > lba as u64)
+        {
+            return Err(Error::DiscRead {
+                sector: s.max(lba) as u64,
+                status: None,
+                sense: None,
+            });
+        }
+        Ok(())
+    }
+}
+
 fn masked(unreadable: &[(u32, u32)], lba: u64) -> bool {
     unreadable
         .iter()
@@ -87,19 +106,28 @@ impl<S: SectorSource> SectorSource for Masked<S> {
         buf: &mut [u8],
         recovery: bool,
     ) -> Result<usize> {
-        let end = lba as u64 + count as u64;
-        if let Some(&(s, _)) = self
-            .unreadable
-            .iter()
-            .find(|&&(s, n)| (s as u64) < end && s as u64 + n as u64 > lba as u64)
-        {
-            return Err(Error::DiscRead {
-                sector: s.max(lba) as u64,
-                status: None,
-                sense: None,
-            });
-        }
+        self.refuse(lba, count)?;
         self.inner.read_sectors(lba, count, buf, recovery)
+    }
+
+    fn read_sectors_fua(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        recovery: bool,
+        fua: bool,
+    ) -> Result<usize> {
+        self.refuse(lba, count)?;
+        self.inner.read_sectors_fua(lba, count, buf, recovery, fua)
+    }
+
+    fn set_speed(&mut self, kbs: u16) {
+        self.inner.set_speed(kbs);
+    }
+
+    fn set_unit_base(&mut self, lba: u32) {
+        self.inner.set_unit_base(lba);
     }
 
     fn unmapped_stream_files(&self) -> &[crate::sector::bus_removal::UnmappedStreamFile] {
