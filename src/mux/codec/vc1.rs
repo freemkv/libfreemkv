@@ -268,6 +268,14 @@ struct HeldHeaders {
     dts: Option<i64>,
 }
 
+/// Most bytes of a header kept for CodecPrivate; a real one is well under 100.
+const MAX_PRIVATE_HEADER: usize = 0xFFFF;
+
+// The part of a header unit CodecPrivate carries.
+fn private_part(unit: &[u8]) -> Vec<u8> {
+    unit[..unit.len().min(MAX_PRIVATE_HEADER)].to_vec()
+}
+
 // Handle a seq_header or entry_point start-code unit (Annex B raw bytes). Strips the first-seen
 // (codecPrivate-seeding) and redundant copies; emits only a genuine change vs the active body.
 fn handle_header(
@@ -278,7 +286,7 @@ fn handle_header(
 ) -> Option<Vec<u8>> {
     let is_first = first.is_none();
     if is_first {
-        first.replace(unit.to_vec()); // seeds codecPrivate; stripped here
+        first.replace(private_part(unit)); // seeds codecPrivate; stripped here
     }
     let changed = cur.as_deref() != Some(unit);
     if changed {
@@ -359,7 +367,7 @@ impl CodecParser for Vc1Parser {
                         redefined_seq = Some(v);
                     }
                     if first_bad && res.is_some() {
-                        self.seq_header = Some(sh.to_vec());
+                        self.seq_header = Some(private_part(sh));
                     }
                     has_seq_header = true;
                 }
