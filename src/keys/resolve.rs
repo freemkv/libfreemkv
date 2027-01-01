@@ -1,12 +1,14 @@
 //! [`KeyRing::acquire`] (KU §2.3): pieces, probes, sources, verdicts, over [`KeyEvidence`].
 
 use super::evidence::{
-    KeyEvidence, MainTitle, Piece, Sampler, holds_ciphertext, probe_lbas, sorted_ranges,
+    KeyEvidence, MainTitle, Piece, Sampler, holds_ciphertext, plain_ts, probe_lbas, sorted_ranges,
 };
 use super::{
     AcquireOptions, ArrivalPiece, ForensicState, Inner, KeyResolution, KeyRing, KeyScope, overlaps,
 };
-use crate::aacs::content::{ALIGNED_UNIT_LEN, decrypt_unit, is_clean, ts_unit_key_opens};
+use crate::aacs::content::{
+    ALIGNED_UNIT_LEN, aacs_unit_on_grid, decrypt_unit, is_clean, ts_unit_key_opens,
+};
 use crate::aacs::hddvd::{
     Cpi, PACK_LEN, PackKind, classify, decrypt_pack_with, needs_key, payload_check,
 };
@@ -88,6 +90,8 @@ struct Probed {
     faults: usize,
     // The first unit that did not read.
     bad: Option<u32>,
+    // Units that read as clear TS: a zero hole is not one.
+    clear: usize,
     verdict: Verdict,
 }
 
@@ -102,6 +106,7 @@ impl Probed {
             enc: Vec::new(),
             faults: 0,
             bad: None,
+            clear: 0,
             verdict: Verdict::Ask,
         }
     }
@@ -133,7 +138,9 @@ impl Probed {
                     self.faults += 1;
                     self.bad = self.bad.or(Some(lba));
                 }
-                Some(u) if !holds_ciphertext(&u, format) => {}
+                Some(u) if !holds_ciphertext(&u, format) => {
+                    self.clear += usize::from(plain_ts(&u, format));
+                }
                 Some(u) if u.len() <= *room => {
                     *room -= u.len();
                     self.enc.push(u);
@@ -146,6 +153,17 @@ impl Probed {
         }
         Ok(())
     }
+
+    // Holds ciphertext a key could open. A flagged unit with no seed sync is a damaged one (KS-4).
+    fn ciphertext(&self, format: ContentFormat) -> bool {
+        self.enc.iter().any(|u| aacs_unit_on_grid(u, format))
+    }
+}
+
+// Content that read clear but for damage: some unit is clear TS and none holds ciphertext a key
+// could open. Nothing here is known to need a key, so nothing is refused for want of one.
+fn reads_clear(ps: &[Probed], format: ContentFormat) -> bool {
+    ps.iter().any(|p| p.clear > 0) && !ps.iter().any(|p| p.ciphertext(format))
 }
 
 // What one request to one source produced.
@@ -785,13 +803,19 @@ fn any_encrypted(
 ) -> Result<bool> {
     let mut order: Vec<&Piece> = ev.pieces.iter().collect();
     order.sort_by_key(|p| (std::cmp::Reverse(p.rank), p.id()));
-    // One unit is held at a time.
-    let mut room = MAX_SAMPLED_BYTES;
     for piece in order {
         let mut p = Probed::new(piece.clone(), segments);
-        p.read_until(1, sampler, ev.container, halt, &mut room)?;
-        if !p.enc.is_empty() {
-            return Ok(true);
+        loop {
+            // One unit is held at a time. A damaged seed says nothing of the rest: read on.
+            let mut room = MAX_SAMPLED_BYTES;
+            p.enc.clear();
+            p.read_until(1, sampler, ev.container, halt, &mut room)?;
+            if p.ciphertext(ev.container) {
+                return Ok(true);
+            }
+            if p.enc.is_empty() {
+                break;
+            }
         }
     }
     Ok(false)
@@ -823,8 +847,8 @@ fn settle(run: &Run, sampler: &mut Sampler, p: &mut Probed, room: &mut usize) ->
 /// opening two of a piece's units (or its only one) keys it; [`settle`] reads no more than that
 /// takes. The main title's samples ask first; a piece no held key opens then asks with its own
 /// units, at most `n_decl` requests that bring keys. Every piece read clear and so do the
-/// forensic segments in scope: content in the clear, no source asked. `None` (a piece with read
-/// errors and no ciphertext found, or an unopened one and no source) leaves it to the probed path.
+/// forensic segments in scope: content in the clear, no source asked. `None` (an unopened piece
+/// and no source asked) leaves it to the probed path.
 fn resolve_per_unit(
     ev: &KeyEvidence,
     sampler: &mut Sampler,
@@ -840,33 +864,53 @@ fn resolve_per_unit(
     let mut ps: Vec<Probed> = Vec::with_capacity(ev.pieces.len());
     for piece in &ev.pieces {
         let mut p = Probed::new(piece.clone(), &segments);
-        p.read_until(1, sampler, ev.container, run.halt, &mut room)?;
-        if p.enc.is_empty() {
-            // Faults with no ciphertext found: not trusted, the probed path decides.
-            if p.faults > 0 {
-                return Ok(None);
+        // A damaged seed says nothing of the rest: read on to a unit a key could open.
+        let mut n = 1;
+        loop {
+            p.read_until(n, sampler, ev.container, run.halt, &mut room)?;
+            if p.ciphertext(ev.container) || p.enc.len() < n {
+                break;
             }
-            p.verdict = Verdict::Clear;
+            n += 1;
+        }
+        if p.enc.is_empty() {
+            // Faults and no ciphertext found: left to the proof on arrival.
+            p.verdict = if p.faults > 0 {
+                Verdict::Lazy(None)
+            } else {
+                Verdict::Clear
+            };
         }
         ps.push(p);
     }
     // The one encryption decision (`in_clear`): pieces and forensic segments in the clear ask
     // no source, forensic keys included.
-    if let Some(l) = layout
-        && ps.iter().all(|p| p.verdict == Verdict::Clear)
-        && super::fmts::segments_clear(sampler.source(), l, ev.container, run.halt)?
-    {
-        tracing::info!(target: "freemkv::keys", pieces = ps.len(), "content and forensic segments in the clear: no key source asked");
-        let mut inner = aacs_inner(run);
-        inner.no_stream_files = ev.no_stream_files;
-        build(&mut inner, ps, None, None, run, Vec::new());
-        return Ok(Some(inner));
-    }
+    let all_clear = ps.iter().all(|p| p.verdict == Verdict::Clear);
+    let (layout, clip) = match layout {
+        Some(l)
+            if (all_clear || reads_clear(&ps, ev.container))
+                && super::fmts::segments_clear(sampler.source(), l, ev.container, run.halt)? =>
+        {
+            if all_clear {
+                tracing::info!(target: "freemkv::keys", pieces = ps.len(), "content and forensic segments in the clear: no key source asked");
+                let mut inner = aacs_inner(run);
+                inner.no_stream_files = ev.no_stream_files;
+                build(&mut inner, ps, None, None, run, Vec::new());
+                return Ok(Some(inner));
+            }
+            // Clear but for damage: no forensic keys to ask for.
+            (None, Vec::new())
+        }
+        l => (l, clip),
+    };
     for p in &mut ps {
         settle(run, sampler, p, &mut room)?;
     }
     // Sample-independent sources (a local keydb) give their whole answer once.
-    if ps.iter().any(|p| p.verdict == Verdict::Ask) {
+    if ps
+        .iter()
+        .any(|p| matches!(p.verdict, Verdict::Ask | Verdict::Lazy(_)))
+    {
         let main = sampler.main_samples(ev.main.as_ref(), MIN_SAMPLE_UNITS, &segments, run.halt)?;
         for i in 0..run.sources.len() {
             if run.sources[i].answer_depends_on_samples() {
@@ -951,7 +995,7 @@ fn resolve_per_unit(
             };
         }
     }
-    refuse_keyless(ev, run, &mut ps, disc_hash)?;
+    refuse_keyless(ev, run, &mut ps, layout.is_some(), disc_hash)?;
     tracing::info!(
         target: "freemkv::keys",
         phase = "per_cps_unit",
@@ -973,13 +1017,21 @@ fn resolve_per_unit(
 /// on arrival) while a held key keys another piece, or may still open one that did not read;
 /// content in the clear is no such piece. What is left without a key refuses before any output:
 /// with the run's first source failure, else with the read error that left no source to ask,
-/// else as a missing key.
+/// else as a missing key. Content that read clear but for damage, with no forensic layout left,
+/// is not refused: what a key would open is still caught on arrival.
 fn refuse_keyless(
     ev: &KeyEvidence,
     run: &mut Run,
     ps: &mut [Probed],
+    forensic: bool,
     disc_hash: &str,
 ) -> Result<()> {
+    if !forensic && reads_clear(ps, ev.container) {
+        for p in ps.iter_mut().filter(|p| p.verdict == Verdict::Missing) {
+            p.verdict = Verdict::Lazy(None);
+        }
+        return Ok(());
+    }
     let whole = ev.scope == KeyScope::WholeDisc;
     let no_key = run.pool.is_empty();
     let usable = !no_key
@@ -1551,6 +1603,14 @@ fn resolve_bd(
         layout,
         clip,
     } = scoped;
+    // Clear but for damage, the forensic segments too: no forensic keys to ask for.
+    let clear = layout.filter(|_| reads_clear(&ps, format));
+    let (layout, clip) = match clear {
+        Some(l) if super::fmts::segments_clear(sampler.source(), l, format, run.halt)? => {
+            (None, Vec::new())
+        }
+        _ => (layout, clip),
+    };
     // Step 8: sample-independent sources, once, with the main title's samples.
     let needs_keys = ps
         .iter()
@@ -1638,8 +1698,8 @@ fn resolve_bd(
             v => v,
         };
     }
-    apply_single_unit_rule(run, &mut ps, n_decl)?;
-    refuse_keyless(ev, run, &mut ps, disc_hash)?;
+    apply_single_unit_rule(run, &mut ps, n_decl, layout.is_some())?;
+    refuse_keyless(ev, run, &mut ps, layout.is_some(), disc_hash)?;
     let mut inner = aacs_inner(run);
     inner.no_stream_files = ev.no_stream_files;
     // Step 6 (continued): forensic keys, reused from the seed or anchored once.
@@ -1678,10 +1738,19 @@ fn borrow_samples(run: &Run, ps: &[Probed], i: usize) -> Vec<Vec<u8>> {
 }
 
 // Step 10: the `n_decl == 1` rule.
-fn apply_single_unit_rule(run: &mut Run, ps: &mut [Probed], n_decl: Option<usize>) -> Result<()> {
+fn apply_single_unit_rule(
+    run: &mut Run,
+    ps: &mut [Probed],
+    n_decl: Option<usize>,
+    forensic: bool,
+) -> Result<()> {
     // KS-14 [BD] §3.9.3: "Num_of_CPS_Unit field (16 bits) indicates the number of CPS Units
     // on the disc" — with one declared, a key proven on one piece keys them all.
     if n_decl != Some(1) {
+        return Ok(());
+    }
+    // A damaged seed on a clear disc is no evidence of a wrong key.
+    if !forensic && reads_clear(ps, run.format) {
         return Ok(());
     }
     if let Some(slot) = ps.iter().find_map(|p| match p.verdict {
