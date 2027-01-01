@@ -304,6 +304,18 @@ fn dvd_takes_the_one_encryption_decision() {
     );
 }
 
+// A clear DVD image with one damaged pack that looks scrambled is not refused as a whole.
+#[test]
+fn one_damaged_pack_does_not_refuse_a_clear_dvd_image() {
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut img = dvd_image_with(&[0u8; 2048]);
+    let (wire, _) = crate::css::checkable_sectors(&[0x42, 0x13, 0x37, 0xBE, 0xEF], 1, 1);
+    img.put_bytes(9011, &wire);
+    let (disc, gate) = dvd_decision(&mut img, &asked);
+    assert!(disc.css.is_none() && disc.css_error.is_none() && !disc.encrypted);
+    assert!(gate.is_ok(), "{gate:?}");
+}
+
 // Cancels the token on the first read inside the title's VOB.
 struct StopInVob<'a> {
     inner: &'a mut crate::udf::fixture::MemDisc,
