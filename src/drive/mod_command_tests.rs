@@ -3260,3 +3260,17 @@ fn a_changed_disc_is_not_read_around_on_the_block_device() {
         "{r:?}"
     );
 }
+
+// A scan follows `init` and `raise_speed`, and reads the disc that is there then.
+#[test]
+fn a_disc_change_before_a_scan_fails_no_read() {
+    let state = SharedDrive::default();
+    let mut d = session(&state, false);
+    state.lock().unwrap().attentions = vec![0x28];
+    d.init().expect("init");
+    assert_eq!(read_a_sector(&mut d).ok(), Some(2048));
+    state.lock().unwrap().attentions = vec![0x28];
+    d.raise_speed().expect("raise_speed");
+    assert!(state.lock().unwrap().attentions.is_empty(), "reported");
+    assert_eq!(read_a_sector(&mut d).ok(), Some(2048));
+}

@@ -1296,12 +1296,6 @@ fn drive_status_leaves_a_faulted_bus_alone() {
     assert_eq!(*log.lock().unwrap(), [SCSI_GET_EVENT_STATUS]);
 }
 
-#[test]
-fn the_block_fallback_uses_the_node_that_was_opened() {
-    let src = include_str!("mod.rs");
-    assert!(!src.contains("open_block_device_for_sg(device)"));
-}
-
 /// #75: a speed command that fails at the transport is the last one sent.
 #[test]
 fn nothing_follows_a_speed_command_that_hit_a_transport_fault() {
@@ -1666,4 +1660,21 @@ fn a_drive_that_is_not_ready_is_not_read_around() {
     }
     let r = read((not_ready, 0x04, 0x3E));
     assert!(matches!(r, Ok(2048)), "{r:?}");
+}
+
+// The path the drive was opened by can name another node by now.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_block_fallback_reads_the_node_the_transport_is_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let (on, opened) = (dir.path().join("sr97"), dir.path().join("sr98"));
+    disc_file(&on, 0xA5);
+    disc_file(&opened, 0x5A);
+    let mut d = unreadable_drive();
+    d.device_path = opened.display().to_string();
+    d.use_block_node(node_of(&on));
+    let mut buf = [0u8; 2048];
+    let r = d.read(100, 1, &mut buf, true);
+    assert!(matches!(r, Ok(2048)), "{r:?}");
+    assert!(buf.iter().all(|&b| b == 0xA5));
 }

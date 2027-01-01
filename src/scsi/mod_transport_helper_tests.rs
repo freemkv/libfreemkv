@@ -319,3 +319,19 @@ fn a_failed_macos_open_reads_its_error_before_it_lets_another_open_in() {
     let release = open.find("OPEN.store(false").expect("releases the flag");
     assert!(read < release);
 }
+
+// `disk4` is the second drive's node, and the first name asked for.
+#[test]
+fn a_drive_is_found_by_its_first_name_first() {
+    let drive = |path: &str, shown: &str| DriveInfo {
+        path: path.into(),
+        display_name: shown.into(),
+        vendor: String::new(),
+        model: String::new(),
+        firmware: String::new(),
+    };
+    let drives = vec![drive("ioreg:1", "disk5"), drive("ioreg:2", "disk4")];
+    let names = ["disk4".to_string(), "ioreg:1".to_string()];
+    let found = drive_named(drives, &names).expect("found");
+    assert_eq!(found.path, "ioreg:2");
+}

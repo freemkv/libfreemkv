@@ -999,11 +999,16 @@ fn shim_selftest_access_retries_end_with_the_budget() {
 }
 
 #[test]
-fn shim_selftest_another_disk_with_the_freed_name_may_be_mounted() {
+fn shim_selftest_only_the_held_disk_is_refused_a_mount() {
     let _globals = shim_globals();
     assert_eq!(
         unsafe { shim_selftest_mount_refused(c"disk0".as_ptr().cast()) },
         0
+    );
+    // No such medium: the name is still the held drive's.
+    assert_eq!(
+        unsafe { shim_selftest_mount_refused(c"disk9999".as_ptr().cast()) },
+        1
     );
 }
 
