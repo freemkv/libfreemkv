@@ -664,6 +664,19 @@
 - Saving to NFS no longer times out early when a mount point has unusual characters in its name.
 - A decrypted folder whose main title could only be partly checked now logs a warning.
 - A stopped rip that leaves extra disk space reserved now logs a warning.
+- DVD: when a cell entry in a title set's IFO is damaged, the title is now taken from the backup copy instead of losing that part of the film without a word.
+- DVD: a disc whose title table is overwritten with garbage is now listed from its backup table.
+- DVD: when a title's chapter list in the IFO cannot be read, the backup copy is now tried, and the log says so when neither reads.
+- DVD: forced-subtitle detection no longer skips episodes because a play-all title over them was sampled first.
+- DVD images: when most of the sampled content cannot be read, the scan now reports the read error even if a few packs look scrambled.
+- Blu-ray: a wrong "forced" subtitle label is now corrected when a later playlist reads the same clip more fully.
+- Blu-ray: menu programs that check which title or playlist called them now lead to the right main title.
+- Blu-ray: one sector that hangs the drive no longer stops an MKV rip while it works out what to read.
+- On a live scan, sectors that hang the drive no longer each cost two timeouts.
+- Crafted discs with huge subtitle, folder or blank-video lists no longer make a scan or its read plan run away.
+- Folder copies: damage past the end of a file is no longer counted as lost bytes, and files with many small unrecorded parts copy much faster.
+- A file whose data on the disc is shorter than its stated size is now reported in the log.
+- The list of metadata sectors now holds everything a copy needs to mount, and a drive that goes away gives an error instead of a short list.
 
 ## [1.8.15] — 2026-12-30
 
