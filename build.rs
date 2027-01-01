@@ -90,7 +90,7 @@ fn build_freebsd_shim() {
     println!("cargo:rustc-link-search=native={out_dir}");
     println!("cargo:rustc-link-lib=static=freebsd_scsi");
     println!("cargo:rustc-link-lib=cam");
-    println!("cargo:rerun-if-changed={source}");
+    println!("cargo:rerun-if-changed=src/scsi/freebsd_shim.c");
 }
 
 /// Bake the git short hash into the build as `GIT_SUFFIX` so any muxed MKV or
