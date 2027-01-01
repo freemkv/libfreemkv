@@ -33,6 +33,10 @@ const LOOKAHEAD27: u64 = HZ27;
 /// Max-interleave cap: a track this far behind the others is treated as sparse.
 const INTERLEAVE_CAP27: u64 = 10 * HZ27;
 const INTERLEAVE_CAP_BYTES: usize = 256 * 1024 * 1024;
+/// Held AUs that prove a jump real.
+const FAR_RUN: usize = 64;
+/// Held bytes that end the wait.
+const FAR_BYTES: usize = 16 * 1024 * 1024;
 /// ES bytes assumed per pack when sizing the rate (2048 less pack and PES headers).
 const EST_PAYLOAD: u64 = 1_990;
 /// 27 MHz ticks per byte at one `program_mux_rate` unit (50 B/s).
@@ -118,6 +122,11 @@ fn queue_cost(au: &Au) -> usize {
     au.data.len().max(std::mem::size_of::<QAu>())
 }
 
+// The AU's decoding time in 27 MHz ticks.
+fn dec27(au: &Au) -> u64 {
+    au.dts.unwrap_or(au.pts).saturating_mul(300)
+}
+
 struct QAu {
     au: Au,
     id: u64,
@@ -135,6 +144,10 @@ struct Stream {
     lagging_counted: bool,
     /// The partly sent head AU, as its buffer holds it.
     open: Option<Open>,
+    /// AUs whose timestamp is far past every stream, held until the next ones tell why.
+    far: Vec<Au>,
+    /// The furthest decoding time of any stream when the first of `far` came.
+    near27: u64,
 }
 
 struct Open {
@@ -201,6 +214,8 @@ pub(crate) struct Mux<W: Write> {
     next_id: u64,
     queued_bytes: usize,
     counters: PstdCounters,
+    /// AUs whose far timestamp the next one of their stream disproved; re-timed.
+    far_aus: u64,
     /// Total 27 MHz shift removed from timestamps by re-basing; applied to later AUs.
     shift27: u64,
     pushed_bytes: u64,
@@ -242,6 +257,8 @@ impl<W: Write> Mux<W> {
                     last_pts: None,
                     lagging_counted: false,
                     open: None,
+                    far: Vec::new(),
+                    near27: 0,
                 })
                 .collect(),
             held: buffers.iter().map(|_| Held::default()).collect(),
@@ -255,6 +272,7 @@ impl<W: Write> Mux<W> {
             next_id: 0,
             queued_bytes: 0,
             counters: PstdCounters::default(),
+            far_aus: 0,
             shift27: 0,
             pushed_bytes: 0,
             forcing: false,
@@ -265,6 +283,10 @@ impl<W: Write> Mux<W> {
 
     pub(crate) fn counters(&self) -> PstdCounters {
         self.counters
+    }
+
+    pub(crate) fn far_aus(&self) -> u64 {
+        self.far_aus
     }
 
     #[cfg(test)]
@@ -278,8 +300,86 @@ impl<W: Write> Mux<W> {
         au.pts = au.pts.saturating_sub(sh90);
         au.dts = au.dts.map(|d| d.saturating_sub(sh90));
         self.pushed_bytes += au.data.len() as u64;
+        let dec = dec27(&au);
+        let started = self.streams.iter().any(|s| s.last_pts.is_some());
+        let lead = self.streams.iter().map(|s| s.last_dec27).max().unwrap_or(0);
         let s = &mut self.streams[si];
-        let dec27 = au.dts.unwrap_or(au.pts).saturating_mul(300);
+        // One damaged audio or subtitle timestamp must not move the clock. Video needs no
+        // hold: the timeline's own step check covers it.
+        if s.spec.stream_id == pack::VIDEO_ID || !started {
+            self.enqueue(si, au);
+        } else if s.far.is_empty() {
+            if dec > lead.saturating_add(INTERLEAVE_CAP27) {
+                s.near27 = lead;
+                s.far.push(au);
+                return;
+            }
+            self.enqueue(si, au);
+        } else {
+            let near = s.near27;
+            let first = s.far.first().map_or(dec, dec27);
+            if dec.saturating_sub(near) < first.saturating_sub(near) / 2 {
+                // The clock came back: the held timestamps were damage.
+                let held = std::mem::take(&mut s.far);
+                self.far_aus += held.len() as u64;
+                for mut h in held {
+                    let at = near
+                        .saturating_add(dec27(&h).saturating_sub(first))
+                        .min(dec);
+                    h.pts = at / 300;
+                    h.dts = None;
+                    self.enqueue(si, h);
+                }
+                self.enqueue(si, au);
+            } else {
+                s.far.push(au);
+                let bytes: usize = s.far.iter().map(|a| a.data.len()).sum();
+                if dec.saturating_sub(first) < LOOKAHEAD27
+                    && s.far.len() < FAR_RUN
+                    && bytes <= FAR_BYTES
+                {
+                    return;
+                }
+                self.release(si);
+            }
+        }
+        self.release_far(false);
+    }
+
+    // Queue a held stream's AUs with the times they came with.
+    fn release(&mut self, si: usize) {
+        for au in std::mem::take(&mut self.streams[si].far) {
+            self.enqueue(si, au);
+        }
+    }
+
+    // Release each held stream another one has caught up with, or every one with `all`.
+    fn release_far(&mut self, all: bool) {
+        loop {
+            let mut released = false;
+            for si in 0..self.streams.len() {
+                let Some(first) = self.streams[si].far.first().map(dec27) else {
+                    continue;
+                };
+                let others = (self.streams.iter().enumerate())
+                    .filter(|(i, _)| *i != si)
+                    .map(|(_, s)| s.last_dec27)
+                    .max()
+                    .unwrap_or(0);
+                if all || first <= others.saturating_add(INTERLEAVE_CAP27) {
+                    self.release(si);
+                    released = true;
+                }
+            }
+            if !released {
+                return;
+            }
+        }
+    }
+
+    fn enqueue(&mut self, si: usize, au: Au) {
+        let dec27 = dec27(&au);
+        let s = &mut self.streams[si];
         // MS-18 / MPG2-11: a gap over 0.7 s is the content's own (a still or slideshow); count it.
         if !s.spec.sparse
             && let Some(prev) = s.last_pts
@@ -690,6 +790,9 @@ impl<W: Write> Mux<W> {
 
     /// Write every pack the lookahead allows; at `eof`, everything.
     pub(crate) fn pump(&mut self, eof: bool) -> io::Result<()> {
+        if eof {
+            self.release_far(true);
+        }
         loop {
             let pending = self.streams.iter().any(|s| !s.queue.is_empty());
             if !pending && self.first.is_none() {
@@ -797,6 +900,11 @@ impl<W: Write> Mux<W> {
         for s in &mut self.streams {
             s.last_dec27 = s.last_dec27.saturating_sub(d27);
             s.last_pts = s.last_pts.map(|p| p.saturating_sub(d90));
+            s.near27 = s.near27.saturating_sub(d27);
+            for au in &mut s.far {
+                au.pts = au.pts.saturating_sub(d90);
+                au.dts = au.dts.map(|d| d.saturating_sub(d90));
+            }
             for q in &mut s.queue {
                 q.dec27 = q.dec27.saturating_sub(d27);
                 q.au.pts = q.au.pts.saturating_sub(d90);
