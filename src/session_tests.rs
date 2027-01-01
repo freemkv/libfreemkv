@@ -367,6 +367,37 @@ fn folder_verdict_sees_encryption_behind_a_clear_leader() {
     assert!(disc.encrypted);
 }
 
+// `ClearLeader`, but each read past LBA 9000 delivers only its first four units.
+struct ShortBody;
+impl SectorSource for ShortBody {
+    fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], r: bool) -> Result<usize> {
+        let count = if lba < 9_000 { count } else { count.min(12) };
+        ClearLeader.read_sectors(lba, count, buf, r)
+    }
+}
+
+#[test]
+fn folder_verdict_judges_only_the_units_a_short_read_delivered() {
+    let mut disc = disc_with_extents(&[(3_000, 60), (9_000, 900)]);
+    apply_folder_encryption_verdict(&mut ShortBody, &mut disc).expect("verdict");
+    assert!(disc.encrypted);
+}
+
+// Transfers nothing and says so.
+struct Nothing;
+impl SectorSource for Nothing {
+    fn read_sectors(&mut self, _: u32, _: u16, _: &mut [u8], _: bool) -> Result<usize> {
+        Ok(0)
+    }
+}
+
+#[test]
+fn folder_verdict_stands_when_no_unit_was_read() {
+    let mut disc = disc_with_extents(&[(3_000, 60), (9_000, 900)]);
+    apply_folder_encryption_verdict(&mut Nothing, &mut disc).expect("verdict");
+    assert!(disc.encrypted);
+}
+
 // Clear TS on the unit grid of LBA 1000: a sync byte at 4 of every 192-byte source packet.
 struct ClearTs;
 impl SectorSource for ClearTs {

@@ -789,6 +789,61 @@ fn an_oversized_central_directory_is_refused() {
     file.extend(eocd(50, 0, u16::MAX));
     file.resize(file.len() + usize::from(u16::MAX), 0);
     assert_eq!(tail_offset(file), None, "a hidden ZIP64 locator");
+
+    // The stated size is small; the entry count is walked from the directory's start.
+    let mut file = vec![0u8; big];
+    file[..4].copy_from_slice(CDFH_SIG);
+    file.extend(eocd(46, 0, 0));
+    assert_eq!(tail_offset(file), None, "an understated directory size");
+
+    // The later record is the zip reader's, whatever size it states.
+    for (size, locator) in [(u32::MAX, true), (u32::MAX - 1, false)] {
+        let mut file = CDFH_SIG.to_vec();
+        file.extend(eocd(4, 0, 0));
+        if locator {
+            file.extend(b"PK\x06\x07");
+            file.extend([0u8; 16]);
+        }
+        file.extend(eocd(size, 0, 0));
+        assert_eq!(tail_offset(file), None, "a later record of size {size:#x}");
+    }
+
+    // The zip reader falls back to an earlier record when the later one does not parse.
+    let mut file = vec![0u8; big];
+    file[..4].copy_from_slice(CDFH_SIG);
+    file.extend(eocd(4, 0, 0));
+    let at = file.len() as u32;
+    file.extend(CDFH_SIG);
+    file.extend(eocd(4, at, 0));
+    assert_eq!(
+        tail_offset(file),
+        None,
+        "an earlier record far from the end"
+    );
+}
+
+// Answers every read one sector short.
+struct Short;
+
+impl SectorSource for Short {
+    fn read_sectors(
+        &mut self,
+        _lba: u32,
+        count: u16,
+        _buf: &mut [u8],
+        _recovery: bool,
+    ) -> crate::error::Result<usize> {
+        Ok(usize::from(count).saturating_sub(1) * 2048)
+    }
+}
+
+#[test]
+fn a_short_read_is_not_file_data() {
+    let mut src = Short;
+    let mut file = ExtentReader::new(&mut src, vec![(0, 4096)], 4096);
+    let mut out = [0u8; 16];
+    let err = std::io::Read::read(&mut file, &mut out).expect_err("short read");
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
 }
 
 #[test]

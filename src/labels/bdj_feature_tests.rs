@@ -319,6 +319,22 @@ fn tier1_resolves_from_embedded_playlists_xml() {
     assert_eq!(hint.playlist_id, Some(800));
 }
 
+#[test]
+fn tier1_reads_a_latin1_manifest() {
+    let xml = b"<playlists>
+            <playlist name=\"Feature\" id=\"00800\" aud=\"eng,fra,spa\" duration=\"7000\" />
+            <playlist name=\"Pr\xE9view\" id=\"00050\" aud=\"eng\" duration=\"120\" />
+        </playlists>";
+    let jar = build_jar(&[("00000/playlists.xml", xml.to_vec())]);
+    let (mut disc, udf) = build_disc(
+        vec![("00800.mpls", build_mpls(7000, 3))],
+        vec![("00000.jar", jar)],
+        vec![],
+    );
+    let hint = resolve(&mut disc, &udf, &[]).expect("Tier-1 hint");
+    assert_eq!(hint.playlist_id, Some(800));
+}
+
 // ── Tier 2 integration ──────────────────────────────────────────────────
 #[test]
 fn tier2_resolves_dominant_mpls_locator() {

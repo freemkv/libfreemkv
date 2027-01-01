@@ -556,7 +556,7 @@ fn from_drive_decodes_only_the_bytes_the_drive_sent() {
 
 #[test]
 fn nul_padding_is_trimmed_from_the_key_and_display() {
-    let mut inquiry = vec![b' '; 96];
+    let mut inquiry = [b' '; 96];
     inquiry[36..43].fill(0);
     let id = DriveId::from_inquiry(&inquiry, "");
     assert!(id.match_key().ends_with('|'), "{:?}", id.match_key());

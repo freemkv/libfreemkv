@@ -2767,8 +2767,10 @@ fn enum_field_names_are_capped() {
 
 #[test]
 fn field_names_past_the_pool_cap_are_refused() {
-    let mut pool = CandidatePool::default();
-    pool.bytes = MAX_CANDIDATE_TOTAL_BYTES - 1;
+    let mut pool = CandidatePool {
+        bytes: MAX_CANDIDATE_TOTAL_BYTES - 1,
+        ..Default::default()
+    };
     assert!(!pool.insert_fields("a", vec!["xy".into()]));
     assert!(pool.fields.is_empty());
 }
