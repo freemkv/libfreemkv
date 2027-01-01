@@ -200,7 +200,7 @@ enum Mode {
         header_written: bool,
         timings: Vec<crate::pes::TrackTiming>,
         padded: bool,
-        // Set once `finish` sent the clean end; otherwise drop resets the connection.
+        // Set once `finish` sent the clean end; until then the socket's close is a reset.
         ended: bool,
     },
     Read {
@@ -264,6 +264,8 @@ impl NetworkStream {
         stream.set_nodelay(true)?;
         // A crashed or unplugged receiver fails the send instead of hanging it.
         arm_keepalive(&stream);
+        // A sender that dies without a word is reset too; `finish` takes this back.
+        let _ = socket2::SockRef::from(&stream).set_linger(Some(std::time::Duration::ZERO));
         Ok(Self {
             disc_title: DiscTitle::empty(),
             mode: Mode::Write {
@@ -457,6 +459,11 @@ impl crate::pes::PesSink for NetworkStream {
             // with NoMetadata.
             ensure_header_written(writer, header_written, &self.disc_title, timings, padded)?;
             writer.flush()?;
+            // The clean end must still deliver what the kernel holds.
+            let sock = socket2::SockRef::from(writer.get_ref());
+            if !matches!(sock.linger(), Ok(None)) {
+                sock.set_linger(None)?;
+            }
             writer.get_ref().shutdown(std::net::Shutdown::Write)?;
             *ended = true;
         }
