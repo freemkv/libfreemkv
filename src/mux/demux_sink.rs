@@ -1154,10 +1154,9 @@ impl PesSink for DemuxSink {
             return Ok(());
         };
         if drives {
-            // Delay reference: recorded here, not in the track's `TrackOut`, so
-            // it survives the `audio://` / `sub://` kind filter dropping the
-            // video output.
-            // The earliest, not the first: leading pictures decode after the one they precede.
+            // Delay reference: kept here, not in `TrackOut`, so the `audio://` kind filter
+            // cannot drop it. Earliest, not first: leading pictures decode after the one
+            // they precede.
             self.ref_first_pts_ns = Some(self.ref_first_pts_ns.map_or(pts, |p| p.min(pts)));
         }
         if let Some(Some(t)) = self.tracks.get_mut(frame.track) {

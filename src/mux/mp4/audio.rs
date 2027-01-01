@@ -543,10 +543,9 @@ pub(super) fn dolby_sample_entry(
         }
         Codec::Ac3Plus => {
             let c = parse_frame_set(first_frame)?;
-            // Describe the syncframe actually found, not the codec the playlist claimed:
-            // a legacy AC-3 bsid (≤10) has no data rate, so an EC3SpecificBox from it
-            // would wrongly declare data_rate=0 (ETSI TS 102 366 F.6.1) — emit ac-3/dac3 instead.
-            // An AC-3 core with a dependent substream is E-AC-3 as a whole.
+            // Describe what was found, not the playlist's codec: a legacy bsid has no data
+            // rate, so it is `ac-3` (ETSI TS 102 366 F.6.1), unless a dependent substream
+            // makes the whole access unit E-AC-3.
             let ec3 = c.bsid >= EAC3_MIN_BSID || c.num_dep_sub > 0;
             let (fourcc, config): (&[u8; 4], Vec<u8>) = if ec3 {
                 (b"ec-3", dec3_box(&c))
