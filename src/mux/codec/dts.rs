@@ -425,12 +425,25 @@ impl DtsParser {
         })
     }
 
-    // On a core-only track a core sync of implausible size is a damaged core, not extension
-    // data of the one before it.
-    fn is_damaged_core_at(&self, at: usize, end: usize) -> bool {
-        end > at
-            && self.core_only_bytes().is_some()
-            && self.acc.as_slice()[at..].starts_with(&DTS_CORE_SYNC)
+    // Where a core sync of implausible size starts a damaged unit of its own before `end`: behind
+    // the front unit's exactly sized extensions, or behind the core of a core-only track.
+    fn damaged_core_at(&self, core_size: usize, end: usize) -> Option<usize> {
+        let buf = self.acc.as_slice();
+        let mut at = exss_start(buf, core_size);
+        for _ in 0..MAX_EXSS_PER_AU {
+            match buf
+                .get(at..)
+                .filter(|t| t.starts_with(&DTS_HD_EXT_SYNC))
+                .and_then(exss_frame_size)
+            {
+                Some(n) if (SYNCWORD_BYTES..=MAX_AU_BYTES).contains(&n) => at += n,
+                _ => break,
+            }
+        }
+        (end > at
+            && (at > core_size || self.core_only_bytes().is_some())
+            && buf.get(at..).is_some_and(|t| t.starts_with(&DTS_CORE_SYNC)))
+        .then_some(at)
     }
 
     fn count_lost(&mut self, lost: usize, dur_ns: i64, bytes: usize) {
@@ -453,6 +466,7 @@ impl DtsParser {
         let lost = match core_only {
             // A damaged core may have lost bytes too: half of one is still a lost core.
             Some(n) => (bytes / n).max(usize::from(bytes >= n.div_ceil(2))),
+            None if left.starts_with(&DTS_CORE_SYNC) => first_exss_count(left).max(1),
             None => first_exss_count(left).saturating_sub(1),
         };
         self.count_lost(lost, dur_ns, bytes);
@@ -773,8 +787,11 @@ impl CodecParser for DtsParser {
             // When the extension boundary is GARBAGE (`ext_clean == false`), emit
             // the clean core ALONE (lossy) and drain past it to the next core; an
             // unsizeable-but-recognized extension is kept in full (lossless).
-            let ext_clean = ext_clean && !self.is_damaged_core_at(core_size, au_end);
-            let emit_end = if ext_clean { au_end } else { core_size };
+            let emit_end = if ext_clean {
+                self.damaged_core_at(core_size, au_end).unwrap_or(au_end)
+            } else {
+                core_size
+            };
             self.emit_front(core_size, emit_end, au_end, &mut frames);
             if forced {
                 // Safety-valve flush: the next AU's real core PES hasn't arrived,
@@ -839,10 +856,8 @@ impl DtsParser {
             if self.acc.len() < core_size {
                 break;
             }
-            let mut emit_end = final_au_end(self.acc.as_slice(), core_size);
-            if self.is_damaged_core_at(core_size, emit_end) {
-                emit_end = core_size;
-            }
+            let au_end = final_au_end(self.acc.as_slice(), core_size);
+            let emit_end = self.damaged_core_at(core_size, au_end).unwrap_or(au_end);
             let next =
                 first_core_candidate(self.acc.as_slice(), emit_end).unwrap_or(self.acc.len());
             if emit_end == core_size && self.is_short_core(core_size, next) {
