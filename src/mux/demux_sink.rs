@@ -1601,10 +1601,10 @@ impl PesSink for DemuxSink {
                 .filter(|(_, t)| t.as_ref().is_some_and(|t| t.writer.unframed()))
                 .map(|(i, _)| i),
         );
-        // A sound track the clip marks emptied; an empty subtitle file is a normal result.
+        // A sound or video track the clip marks emptied; an empty subtitle file is a normal result.
         if self.finished {
             let emptied = |i: usize, t: &TrackOut| {
-                t.kind == TrackKind::Audio
+                t.kind != TrackKind::Subtitle
                     && t.first_pts_ns.is_none()
                     && self.timeline.dropped_for(&[i]) > 0
             };
