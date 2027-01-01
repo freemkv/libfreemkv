@@ -460,6 +460,17 @@ impl<W: Write> TsMuxer<W> {
         self.drain_hold()
     }
 
+    // Timestamps above `limit_ns` proved damaged: the next DTS need not pass them.
+    pub(crate) fn forget_above(&mut self, limit_ns: i64) {
+        let Some(origin) = self.origin_ticks else {
+            return;
+        };
+        let limit = ns_to_ticks(limit_ns).saturating_sub(origin).max(0);
+        for d in self.dts.iter_mut().flatten() {
+            d.forget_above(limit);
+        }
+    }
+
     fn deriver(&mut self, track: usize) -> &mut DtsDeriver {
         let codec = self.video_codec[track];
         let cp = self.codec_privates[track].as_deref();

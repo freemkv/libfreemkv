@@ -339,6 +339,9 @@ impl M2tsStream {
             };
             pts = mapped;
             self.frames_mapped += 1;
+            if let Some(limit) = self.timeline.take_damaged_above() {
+                self.muxer.forget_above(limit);
+            }
         }
         match route {
             // Dropped at create (already warned): nothing to write.

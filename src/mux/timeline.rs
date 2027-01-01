@@ -13,6 +13,14 @@ pub(crate) const DISCONTINUITY_BACKSTEP_NS: i64 = 3_000_000_000;
 /// the new clip lands strictly after the previous timeline high (1 ms).
 pub(crate) const DISCONTINUITY_GAP_NS: i64 = 1_000_000;
 
+// A forward video jump over FORWARD_JUMP_NS that returns within JUMP_RETURN_NS of where it
+// began, within JUMP_PICTURES pictures and after JUMP_MIN_RUN steady ones, was damage
+// (`mkv.rs` `ForwardJump` guards the same shape in the written file).
+const FORWARD_JUMP_NS: i64 = 10_000_000_000;
+const JUMP_RETURN_NS: i64 = 1_000_000_000;
+const JUMP_PICTURES: u32 = 32;
+const JUMP_MIN_RUN: u32 = 8;
+
 // How close a frame's PTS must be to a clip's IN mark to be recognised as that clip's opening
 // frame, vs. the previous clip's overlapping tail.
 pub(crate) const CLIP_START_TOLERANCE_NS: i64 = 250_000_000;
@@ -530,6 +538,16 @@ pub(crate) struct TimelineContinuity {
     /// outliving its epoch and mis-offsetting later passive frames. A monotonic
     /// counter always advances. (Same root as the disc.rs slice-identity finding.)
     epoch_seq: u64,
+    // Video pictures since the epoch opened.
+    run: u32,
+    // An open forward jump: the frontier it left, and the pictures since.
+    jump: Option<(i64, u32)>,
+    // Set when a jump proved damaged: the output timestamp the damaged ones were above.
+    damaged_above: Option<i64>,
+    // A forward gap was reported.
+    warned_gap: bool,
+    // The deepest reorder dip below the frontier in this epoch.
+    dip_ns: i64,
 }
 
 /// Most epochs retained for straggler resolution. A title has a handful; this
@@ -546,6 +564,11 @@ impl TimelineContinuity {
             high_ns: None,
             seams: None,
             epoch_seq: 0,
+            run: 0,
+            jump: None,
+            damaged_above: None,
+            warned_gap: false,
+            dip_ns: 0,
         }
     }
 
@@ -567,6 +590,11 @@ impl TimelineContinuity {
             high_ns: None,
             seams,
             epoch_seq: 0,
+            run: 0,
+            jump: None,
+            damaged_above: None,
+            warned_gap: false,
+            dip_ns: 0,
         }
     }
 
@@ -670,7 +698,8 @@ impl TimelineContinuity {
             if mapped < high.saturating_sub(DISCONTINUITY_BACKSTEP_NS) {
                 let off = high
                     .saturating_sub(mapped)
-                    .saturating_add(DISCONTINUITY_GAP_NS);
+                    .saturating_add(DISCONTINUITY_GAP_NS)
+                    .saturating_add(self.dip_ns);
                 let off = effective.saturating_add(off);
                 self.provisional[track] = Some((current_seq, off));
                 return off;
@@ -691,8 +720,16 @@ impl TimelineContinuity {
         self.epoch_seq = self.epoch_seq.saturating_add(1);
         let bump = high
             .saturating_sub(mapped_now)
-            .saturating_add(DISCONTINUITY_GAP_NS);
+            .saturating_add(DISCONTINUITY_GAP_NS)
+            .saturating_add(self.dip_ns);
         self.offset_ns = self.offset_ns.saturating_add(bump);
+        // Each clip has its own reorder depth; one bad timestamp must not widen every later join.
+        self.dip_ns = 0;
+    }
+
+    // The output timestamp above which emitted video proved damaged, once.
+    pub(crate) fn take_damaged_above(&mut self) -> Option<i64> {
+        self.damaged_above.take()
     }
 
     // The offset of the epoch a straggler actually belongs to: the retained epoch that lands it
@@ -734,22 +771,53 @@ impl TimelineContinuity {
         let Some(high) = self.high_ns else {
             let adj = raw_pts_ns.saturating_add(self.offset_ns);
             self.high_ns = Some(adj);
+            self.run = 1;
             return adj;
         };
         let adj = raw_pts_ns.saturating_add(self.offset_ns);
         if adj < high.saturating_sub(DISCONTINUITY_BACKSTEP_NS) {
+            if let Some((before, _)) = self.jump.take()
+                && adj.saturating_sub(before).saturating_abs() <= JUMP_RETURN_NS
+            {
+                // Back where the jump began: the timestamps above it were damaged.
+                self.high_ns = Some(before.max(adj));
+                self.damaged_above = Some(before);
+                return adj;
+            }
             // Clip-boundary reset: continue past the frontier, saving the previous
             // offset so a lagging tail frame can be remapped (see above). Both `high`
             // and `adj` are untrusted, so `open_epoch` saturates rather than panic.
             self.open_epoch(high, adj);
+            self.run = 1;
             let adj2 = raw_pts_ns.saturating_add(self.offset_ns);
             self.high_ns = Some(high.max(adj2));
-            adj2
-        } else {
-            // Normal progression / sub-threshold B-frame reorder: keep true PTS.
-            self.high_ns = Some(high.max(adj));
-            adj
+            return adj2;
         }
+        // Normal progression / sub-threshold B-frame reorder: keep true PTS.
+        self.jump = match self.jump {
+            Some((before, n)) if n < JUMP_PICTURES => Some((before, n + 1)),
+            Some(_) => None,
+            None if self.run >= JUMP_MIN_RUN && adj > high.saturating_add(FORWARD_JUMP_NS) => {
+                Some((high, 0))
+            }
+            None => None,
+        };
+        if !self.warned_gap && adj > high.saturating_add(FORWARD_JUMP_NS) {
+            self.warned_gap = true;
+            tracing::warn!(
+                target: "mux",
+                from_ns = high,
+                to_ns = adj,
+                "video timestamps jump forward more than 10 s; kept as a gap"
+            );
+        }
+        let dip = high.saturating_sub(adj);
+        if (1..=1_000_000_000).contains(&dip) {
+            self.dip_ns = self.dip_ns.max(dip);
+        }
+        self.run = self.run.saturating_add(1);
+        self.high_ns = Some(high.max(adj));
+        adj
     }
 }
 

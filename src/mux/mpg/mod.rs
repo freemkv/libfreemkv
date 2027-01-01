@@ -723,6 +723,10 @@ impl<W: Write + Send> MpgSink<W> {
         ) else {
             return Ok(());
         };
+        if let Some(limit) = self.timeline.take_damaged_above() {
+            let limit = self.rel(limit);
+            self.deriver.forget_above(limit);
+        }
         // Drop video before the first keyframe: nothing decodes without it (tsmux's guard).
         if is_video && !frame.keyframe && !self.armed {
             return Ok(());
