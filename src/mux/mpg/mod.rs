@@ -108,8 +108,8 @@ pub struct MpgSink<W: Write + Send> {
     deriver: DtsDeriver,
     anchor: Option<i64>,
     armed: bool,
-    /// Video was dropped while waiting for its first keyframe.
-    unkeyed: bool,
+    /// Video frames dropped while waiting for the first keyframe.
+    unkeyed: u64,
     params_prepended: bool,
     pending_video: VecDeque<(i64, usize, Vec<u8>)>,
     window: Vec<(usize, RelAu)>,
@@ -347,7 +347,7 @@ impl<W: Write + Send> MpgSink<W> {
             deriver: DtsDeriver::for_codec(codec, cp),
             anchor: None,
             armed: false,
-            unkeyed: false,
+            unkeyed: 0,
             params_prepended: false,
             pending_video: VecDeque::new(),
             window: Vec::new(),
@@ -763,7 +763,7 @@ impl<W: Write + Send> PesSink for MpgSink<W> {
         // An extension whose base is not carried, once its packets arrived (J23), and video
         // that never reached a keyframe.
         let mut out = self.excluded.seen();
-        if self.unkeyed && !self.armed {
+        if self.unkeyed > 0 && !self.armed {
             out.push(self.outs[self.video_out].track);
         }
         out.sort_unstable();
@@ -803,7 +803,7 @@ impl<W: Write + Send> MpgSink<W> {
         };
         // Drop video before the first keyframe: nothing decodes without it (tsmux's guard).
         if is_video && !frame.keyframe && !self.armed {
-            self.unkeyed = true;
+            self.unkeyed += 1;
             return Ok(());
         }
         let rel = self.rel(pts_ns);
@@ -879,6 +879,13 @@ impl<W: Write + Send> MpgSink<W> {
         self.timeline.report_damaged(None, self.flush.as_ref());
         self.timeline
             .check_drops(self.timeline.dropped_total(), self.frames)?;
+        if self.unkeyed > 0 {
+            tracing::warn!(
+                target: "mux",
+                dropped = self.unkeyed,
+                "mpg: video frames before the first keyframe were left out"
+            );
+        }
         if self.frames == 0 {
             return Err(crate::error::Error::MuxEmpty.into());
         }

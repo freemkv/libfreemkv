@@ -903,6 +903,17 @@ impl<W: Write> TsMuxer<W> {
             );
             self.late_frames = 0;
         }
+        // A track that never armed has its own warning below.
+        for (track, &dropped) in self.unkeyed.iter().enumerate().filter(|&(_, &n)| n > 0) {
+            if self.arrival_armed[track] {
+                tracing::warn!(
+                    target: "mux",
+                    track,
+                    dropped,
+                    "bd-ts: video frames before the first keyframe were left out"
+                );
+            }
+        }
         if self.frame_count == 0 {
             return Err(crate::error::Error::MuxEmpty.into());
         }
