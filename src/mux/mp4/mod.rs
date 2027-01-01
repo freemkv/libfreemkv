@@ -758,16 +758,16 @@ fn build_audio_trak_full(t: &Track, delay_ns: i64) -> (Vec<u8>, f64) {
 
 // ── damaged picture times ────────────────────────────────────────────────────
 
-// A picture over FORWARD_JUMP_NS ahead of all before it, when one of the next JUMP_PICTURES is
-// back within JUMP_RETURN_NS of where it left, had a damaged time. A seam plan does not apply
-// this rule of timeline.rs, so it is applied here.
-
 // Good pictures searched for the slot a damaged one left.
 const SLOT_SEARCH: usize = 128;
 
-// Give each picture with a damaged far-ahead time the display slot the good ones left free,
-// searched from JUMP_RETURN_NS before the jump: a B picture belongs before the frontier.
-// Returns how many.
+/// Give each picture with a damaged far-ahead time the display slot the good ones left free,
+/// searched from JUMP_RETURN_NS before the jump: a B picture belongs before the frontier.
+/// Returns how many.
+///
+/// A picture over FORWARD_JUMP_NS ahead of all before it, when one of the next JUMP_PICTURES is
+/// back within JUMP_RETURN_NS of where it left, had a damaged time. A seam plan does not apply
+/// this rule of timeline.rs, so it is applied here.
 fn repair_far_pictures(samples: &mut [Sample]) -> usize {
     let Some(mut high) = samples.first().map(|s| s.pts_ns) else {
         return 0;
