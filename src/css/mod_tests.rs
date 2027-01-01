@@ -1615,3 +1615,41 @@ fn a_scan_that_finds_a_key_still_says_what_it_missed() {
     assert!(got.key.is_some());
     assert!(got.missed, "the locked sector was never inspected");
 }
+
+#[test]
+fn a_mostly_unread_title_says_so() {
+    struct Head(Vec<u8>);
+    impl SectorSource for Head {
+        fn read_sectors(&mut self, lba: u32, c: u16, b: &mut [u8], _r: bool) -> Result<usize> {
+            let (at, n) = (lba as usize * 2048, usize::from(c) * 2048);
+            let Some(src) = self.0.get(at..at + n) else {
+                return Err(Error::DiscRead {
+                    sector: lba as u64,
+                    status: None,
+                    sense: None,
+                });
+            };
+            b[..n].copy_from_slice(src);
+            Ok(n)
+        }
+    }
+    let mut src = Head(checkable_sectors(&[1, 2, 3, 4, 5], 4, 1).0);
+    let extents = [Extent {
+        start_lba: 0,
+        sector_count: 100,
+    }];
+    let (got, events) =
+        crate::testlog::capture(|| crack_title_key(&mut src, &extents, 1, None).map(|_| ()));
+    let err = got.expect_err("no key");
+    assert!(
+        err.to_string()
+            .contains(&format!("E{}", crate::error::E_CSS_KEY_MISSING)),
+        "{err}"
+    );
+    assert!(
+        events.iter().any(|e| e.level == tracing::Level::WARN
+            && e.target == "freemkv::css"
+            && e.field("error_code").is_some()),
+        "{events:?}"
+    );
+}

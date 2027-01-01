@@ -7083,23 +7083,25 @@ fn a_blank_mkb_is_not_read_past_its_first_prefix() {
     assert!(src.1 <= data_sectors + 4, "read {} sectors", src.1);
 }
 
+// Reads nothing from LBA 9042 on.
+struct LostPast<'a>(&'a mut crate::udf::fixture::MemDisc);
+
+impl SectorSource for LostPast<'_> {
+    fn read_sectors(&mut self, lba: u32, c: u16, b: &mut [u8], r: bool) -> Result<usize> {
+        if lba >= 9042 {
+            return Err(Error::DiscRead {
+                sector: lba as u64,
+                status: None,
+                sense: None,
+            });
+        }
+        self.0.read_sectors(lba, c, b, r)
+    }
+}
+
 // Most of the sample is lost: a few marked packs do not make that a clear disc.
 #[test]
 fn a_few_marked_packs_in_a_lost_sample_report_the_read_error() {
-    use crate::udf::fixture::MemDisc;
-    struct LostPast<'a>(&'a mut MemDisc);
-    impl SectorSource for LostPast<'_> {
-        fn read_sectors(&mut self, lba: u32, c: u16, b: &mut [u8], r: bool) -> Result<usize> {
-            if lba >= 9042 {
-                return Err(Error::DiscRead {
-                    sector: lba as u64,
-                    status: None,
-                    sense: None,
-                });
-            }
-            self.0.read_sectors(lba, c, b, r)
-        }
-    }
     let mut img = css_dvd_disc(dvd_vts_bytes(1000, 10, 200));
     let (wire, _) = crate::css::checkable_sectors(&[0x42, 0x13, 0x37, 0xBE, 0xEF], 1, 1);
     img.put_bytes(9011, &wire);
@@ -7291,4 +7293,22 @@ fn an_undamaged_clear_disc_is_not_sampled() {
             .iter()
             .any(|lba| (start..start + sectors).contains(lba))
     );
+}
+
+// Too little of the sample reads to judge the scrambled packs: no verdict.
+#[test]
+fn scrambled_packs_in_a_lost_sample_do_not_refuse_the_image() {
+    let mut img = css_dvd_disc(dvd_vts_bytes(1000, 10, 200));
+    let (wire, _) = crate::css::checkable_sectors(&[0x42, 0x13, 0x37, 0xBE, 0xEF], 4, 1);
+    img.put_bytes(9011, &wire);
+    let mut src = LostPast(&mut img);
+    let disc =
+        Disc::scan_image(&mut src, 500_000, &ScanOptions::default()).expect("the image scans");
+    assert!(disc.css.is_none() && disc.encrypted);
+    assert!(
+        matches!(disc.css_error, Some(Error::DiscRead { .. })),
+        "{:?}",
+        disc.css_error
+    );
+    assert!(!disc.css_uncracked());
 }

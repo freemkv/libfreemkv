@@ -1940,3 +1940,55 @@ fn a_dvd_with_an_aacs_key_file_is_not_an_aacs_disc() {
     let id = Disc::identify(&mut rig.drive).expect("identify");
     assert!(!id.encrypted);
 }
+
+#[test]
+fn a_drive_that_dies_in_the_prefetch_walk_is_asked_no_more() {
+    // The File Entry of the first IFO.
+    const FE: u32 = PART_START + 500;
+    let files = (1..=38u32)
+        .map(|n| {
+            let icb = 300 + n * 200;
+            file_with(
+                &format!("VTS_{n:02}_0.IFO"),
+                icb,
+                icb + 1,
+                vec![0; 2048],
+                false,
+            )
+        })
+        .collect();
+    let mut mem = dvd_disc();
+    lay_dir(
+        &mut mem,
+        &DirSpec {
+            name: "VIDEO_TS".into(),
+            icb_lba: 20,
+            dir_data_lba: 21,
+            files,
+            subdirs: vec![],
+        },
+    );
+    let mut rig = Rig::new(mem, |t| {
+        t.profile = 0x0010;
+        t.fail_read = Some(Box::new(|lba, n, history| {
+            let earlier = history.iter().filter(|c| touches(c, &[FE])).count();
+            let covers = (lba..lba + u32::from(n)).contains(&FE);
+            (earlier >= 1 && (covers || earlier >= 2)).then(|| transport_fault(0x28))
+        }));
+    });
+    let got = Disc::scan(&mut rig.drive, &ScanOptions::default()).map(|d| d.titles.len());
+    assert!(
+        matches!(&got, Err(e) if e.is_scsi_transport_failure()),
+        "{got:?}"
+    );
+    let cdbs = rig.cdbs();
+    let second = cdbs
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| touches(c, &[FE]))
+        .nth(1)
+        .map(|(i, _)| i)
+        .expect("the walk reads the File Entry again");
+    let after = cdbs[second + 1..].iter().filter(|c| is_read10(c)).count();
+    assert!(after <= 10, "{after} reads after the drive died");
+}

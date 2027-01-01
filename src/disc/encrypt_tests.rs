@@ -1685,3 +1685,43 @@ fn a_blank_unit_key_file_is_recorded() {
         );
     }
 }
+
+// A key file that lost the sector its keys lie in is recorded, though its head reads.
+#[test]
+fn a_unit_key_file_without_its_key_block_is_recorded() {
+    let file = |keys: bool| {
+        let mut f = vec![0u8; 4096];
+        f[..2048].fill(1);
+        f[..4].copy_from_slice(&0x800u32.to_be_bytes());
+        if keys {
+            f[2048..2050].copy_from_slice(&1u16.to_be_bytes());
+            f[2096..2112].fill(5);
+        }
+        f
+    };
+    for keys in [false, true] {
+        let mut disc = MemDisc::new();
+        let udf = build_aacs_fs(
+            &mut disc,
+            &[AacsFile {
+                name: "Unit_Key_RO.inf",
+                icb_lba: 60,
+                data_lba: 5000,
+                contents: file(keys),
+            }],
+        );
+        for from in [CaptureFrom::Image, CaptureFrom::Live] {
+            let cap = capture(&mut disc, &udf, from).expect("capture");
+            let (state, error) = resolve_aacs(cap, &BusOutcome::FileOrIso);
+            assert!(state.is_some());
+            if keys {
+                assert!(error.is_none(), "{error:?}");
+            } else {
+                assert!(
+                    matches!(error, Some(Error::AacsKeyFileUnreadable)),
+                    "{error:?}"
+                );
+            }
+        }
+    }
+}

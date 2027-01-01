@@ -451,3 +451,20 @@ fn labels_from_a_partly_read_disc_are_not_high_confidence() {
         assert_eq!((r.labels.len(), r.confidence), (count, want));
     }
 }
+
+#[test]
+fn a_lost_class_without_labels_is_logged() {
+    let class = build_class(&["LTextField,Audio1,English,Fontstrip_Composite,296,763"]);
+    let mut jar = build_jar_bytes(&[("com/dbp/A.class", class)]);
+    let at = memchr::memmem::find(&jar, b"Audio1").expect("the class");
+    jar[at] ^= 1;
+    let (mut disc, udf) = jar_disc(&[("00000.jar", jar)]);
+    let (got, events) = crate::testlog::capture(|| parse(&mut disc, &udf));
+    assert!(got.is_none());
+    assert!(
+        events
+            .iter()
+            .any(|e| e.level == tracing::Level::WARN && e.message().starts_with("dbp:")),
+        "{events:?}"
+    );
+}

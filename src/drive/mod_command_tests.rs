@@ -3578,3 +3578,132 @@ fn an_informational_query_asks_again_past_an_attention() {
     assert!(d.enable_recovered_error_reporting());
     assert!(state.lock().unwrap().reports_recovered);
 }
+
+type SharedFlag = Arc<Mutex<Option<Arc<AtomicBool>>>>;
+
+// Serves `wire`, except the unit head at LBA 299: it raises `stop`, or fails with `fault`.
+// `rest` is what every other READ gets once the head has failed.
+struct HeadFault {
+    wire: Vec<u8>,
+    fault: fn() -> Error,
+    rest: Option<fn() -> Error>,
+    stop: Option<SharedFlag>,
+    failed: bool,
+}
+
+impl ScsiTransport for HeadFault {
+    fn execute(
+        &mut self,
+        cdb: &[u8],
+        _direction: DataDirection,
+        data: &mut [u8],
+        _timeout_ms: u32,
+    ) -> Result<ScsiResult> {
+        data.fill(0);
+        if cdb[0] == crate::scsi::SCSI_READ_10 {
+            let lba = u32::from_be_bytes([cdb[2], cdb[3], cdb[4], cdb[5]]);
+            if lba == 299 {
+                if let Some(stop) = &self.stop {
+                    if let Some(flag) = stop.lock().unwrap().as_ref() {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                } else {
+                    self.failed = true;
+                    return Err((self.fault)());
+                }
+            } else if self.failed
+                && let Some(rest) = self.rest
+            {
+                return Err(rest());
+            }
+            let n = self.wire.len().min(data.len());
+            data[..n].copy_from_slice(&self.wire[..n]);
+        }
+        Ok(ScsiResult {
+            status: 0,
+            bytes_transferred: data.len(),
+            sense: [0u8; 32],
+        })
+    }
+}
+
+#[test]
+fn a_head_read_that_ends_the_reading_is_not_a_guess() {
+    use crate::sector::SectorSource;
+    fn sense(sense_key: u8, asc: u8) -> Error {
+        Error::ScsiError {
+            opcode: crate::scsi::SCSI_READ_10,
+            status: crate::scsi::SCSI_STATUS_CHECK_CONDITION,
+            sense: Some(crate::scsi::ScsiSense {
+                sense_key,
+                asc,
+                ascq: 0,
+            }),
+        }
+    }
+    fn reset() -> Error {
+        sense(6, 0x29)
+    }
+    fn changed() -> Error {
+        sense(6, 0x28)
+    }
+    fn medium() -> Error {
+        sense(3, 0x11)
+    }
+    fn transport() -> Error {
+        Error::ScsiError {
+            opcode: crate::scsi::SCSI_READ_10,
+            status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+            sense: None,
+        }
+    }
+    let read = |fault: fn() -> Error, rest: Option<fn() -> Error>, stops: bool| {
+        let mut wire = clear_bus_content(1);
+        wire[0] &= !0xC0;
+        let flag: SharedFlag = Arc::default();
+        let mut d = Drive::from_transport_for_test(Box::new(HeadFault {
+            wire,
+            fault,
+            rest,
+            stop: stops.then(|| flag.clone()),
+            failed: false,
+        }));
+        *flag.lock().unwrap() = Some(d.halt_flag());
+        d.set_bus_stage(crate::sector::bus_removal::BusStage::AacsHostKey(
+            [0x19; 16],
+        ));
+        d.set_bus_content_ranges(std::sync::Arc::from(
+            vec![(299u32, 3u32)].into_boxed_slice(),
+        ));
+        let mut got = vec![0u8; 2048];
+        d.read_sectors(300, 1, &mut got, false)
+    };
+
+    let got = read(reset, None, false);
+    assert!(
+        matches!(&got, Err(e) if crate::scsi::reports_reset(e)),
+        "{got:?}"
+    );
+    let got = read(changed, None, false);
+    assert!(
+        matches!(&got, Err(e) if crate::scsi::reports_medium_change(e)),
+        "{got:?}"
+    );
+    let got = read(medium, None, true);
+    assert!(matches!(got, Err(Error::Halted)), "{got:?}");
+    let got = read(transport, Some(transport), false);
+    assert!(
+        matches!(&got, Err(e) if e.is_scsi_transport_failure()),
+        "{got:?}"
+    );
+    let got = read(transport, Some(changed), false);
+    assert!(
+        matches!(&got, Err(e) if crate::scsi::reports_medium_change(e)),
+        "{got:?}"
+    );
+    // A sector that only hangs the drive, and a damaged one, stay a guess.
+    for fault in [transport, medium] {
+        let got = read(fault, None, false);
+        assert!(matches!(got, Ok(2048)), "{got:?}");
+    }
+}

@@ -1382,3 +1382,23 @@ fn a_jar_with_ordinary_extra_fields_opens() {
     let opened = visit_jars(&mut disc, &udf, |_, jar| Some(jar.is_some()));
     assert_eq!(opened, Some(true));
 }
+
+// As a jar read whole: a jar opened in place is refused for its extra fields too.
+#[test]
+fn a_jar_with_huge_extra_fields_is_not_opened_in_place() {
+    let opened = |jar: Vec<u8>| {
+        let (mut disc, udf) = disc_with_jar(jar);
+        crate::testlog::capture(|| {
+            visit_jars_limited(&mut disc, &udf, 0, |_, jar| Some(jar.is_some()))
+        })
+    };
+    let (got, events) = opened(zip_with_extra_fields(70, 65_532));
+    assert_eq!(got, Some(false));
+    assert!(
+        events
+            .iter()
+            .any(|e| e.message().contains("too many extra fields")),
+        "{events:?}"
+    );
+    assert_eq!(opened(zip_with_extra_fields(1000, 36)).0, Some(true));
+}
