@@ -11,10 +11,56 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::io::artifact_lock::file_identity;
+use crate::io::artifact_lock::{ArtifactLock, file_identity};
 
 /// Attempts to delete the case-probe marker before giving up.
 const PROBE_REMOVE_ATTEMPTS: u32 = 3;
+
+// A copy's hold on its folder until it has written something: `.fmkv_claim.lock` in it. The OS
+// lock ends with its process, so a file left by a killed copy keeps nobody out.
+const CLAIM_NAME: &str = ".fmkv_claim";
+
+struct FolderClaim(Mutex<Option<ArtifactLock>>);
+
+impl FolderClaim {
+    // A folder that cannot be locked is not claimed: the first write reports what is wrong.
+    fn take(dest: &Path) -> Result<Self> {
+        match ArtifactLock::try_acquire(&dest.join(CLAIM_NAME)) {
+            Ok(Some(lock)) => Ok(Self(Mutex::new(Some(lock)))),
+            Ok(None) => Err(Error::DirNotEmpty),
+            Err(e) => {
+                tracing::warn!(target: "freemkv::io", error = %e, "the output folder could not be claimed");
+                Ok(Self(Mutex::new(None)))
+            }
+        }
+    }
+
+    fn held(&self) -> Option<ArtifactLock> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    // The folder holds files of this copy now: they keep a second one out.
+    fn release(&self) {
+        if let Some(lock) = self.held() {
+            remove_claim(lock);
+        }
+    }
+}
+
+impl Drop for FolderClaim {
+    // After a Stop the folder may not answer: wait only briefly.
+    fn drop(&mut self) {
+        if let Some(lock) = self.held() {
+            crate::io::bounded::close_aside(move || remove_claim(lock));
+        }
+    }
+}
+
+fn remove_claim(lock: ArtifactLock) {
+    if let Err(e) = lock.delete() {
+        tracing::warn!(target: "freemkv::io", error = %e, "the folder's claim file was not removed");
+    }
+}
 
 /// A decrypted file-tree output (`dir://`).
 pub struct TreeSink {
@@ -36,6 +82,8 @@ pub struct TreeSink {
     free_space: fn(&Path) -> Option<u64>,
     // A file's identity (a seam for tests).
     identity: fn(&Path) -> io::Result<(u64, u64)>,
+    // Keeps a second copy out until this one has written something.
+    claim: FolderClaim,
 }
 
 impl TreeSink {
@@ -43,13 +91,20 @@ impl TreeSink {
     /// ([`Error::DirNotEmpty`]) unless `force`: two discs' trees must not mix.
     pub fn create(dest: &Path, force: bool) -> Result<TreeSink> {
         std::fs::create_dir_all(dest).map_err(write_failed)?;
-        if !force {
+        let claim = if force {
+            FolderClaim(Mutex::new(None))
+        } else {
             // An unlistable folder is not known to be empty: refuse rather than mix trees.
-            let non_empty = dir_is_non_empty(dest).map_err(write_failed)?;
-            if non_empty {
+            if dir_is_non_empty(dest).map_err(write_failed)? {
                 return Err(Error::DirNotEmpty);
             }
-        }
+            let claim = FolderClaim::take(dest)?;
+            // Again under the claim: another copy may have begun since the first look.
+            if dir_is_non_empty(dest).map_err(write_failed)? {
+                return Err(Error::DirNotEmpty);
+            }
+            claim
+        };
         Ok(TreeSink {
             dest: dest.to_path_buf(),
             case_insensitive: false,
@@ -60,6 +115,7 @@ impl TreeSink {
             sync_dir: crate::io::fsync::dir,
             free_space: available_space,
             identity: file_identity,
+            claim,
         })
     }
 
@@ -179,6 +235,9 @@ impl TreeSink {
         for d in dirs {
             std::fs::create_dir_all(self.dest.join(d)).map_err(write_failed)?;
         }
+        if !dirs.is_empty() {
+            self.claim.release();
+        }
         Ok(())
     }
 
@@ -195,6 +254,7 @@ impl TreeSink {
         let mut writer = crate::io::WritebackFile::create_with_size_hint(&partial, size)
             .map_err(write_failed)?;
         writer.release_late();
+        self.claim.release();
         if let Some(h) = &self.halt {
             writer.set_halt(h.clone());
         }
@@ -661,9 +721,15 @@ pub(crate) fn available_space(_dir: &Path) -> Option<u64> {
     None
 }
 
-/// Whether a directory contains any entry; an unlistable one is an error.
+/// Whether a directory contains any entry but a copy's claim file; an unlistable one is an error.
 pub(crate) fn dir_is_non_empty(dir: &Path) -> io::Result<bool> {
-    Ok(std::fs::read_dir(dir)?.next().is_some())
+    let claim = crate::io::artifact_lock::lock_path(Path::new(CLAIM_NAME));
+    for entry in std::fs::read_dir(dir)? {
+        if entry?.file_name() != claim.as_os_str() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
