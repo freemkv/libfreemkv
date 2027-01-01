@@ -13,6 +13,8 @@
 //! (PES `0xC0|n`) are muxed: with `ext_bit_stream_present` set the track holds just the MPEG-1
 //! channels.
 
+use super::mpegaudio::MPEG1_L2 as LAYER_II_KBPS;
+
 /// 11172-3 §2.4.2.3: "The first 32 bits (four bytes) are header information".
 const HEADER_BITS: usize = 32;
 /// 11172-3 §2.4.2.4: "crc_check - a 16 bit parity-check word".
@@ -76,6 +78,7 @@ impl Header {
         if layer == 0 {
             return None; // §2.4.2.3 Layer: "\"00\" reserved"
         }
+        let id = ((h >> 19) & 1) as u8;
         let bitrate_index = (h >> 12) & 0xF;
         let sampling_hz = match (h >> 10) & 0b11 {
             0b00 => 44_100,   // §2.4.2.3: "'00' 44.1 kHz"
@@ -86,10 +89,11 @@ impl Header {
         let bitrate_kbps = match bitrate_index {
             0 => None,         // §2.4.2.3: "The all zero value indicates the 'free format' condition"
             15 => return None, // '1111' is absent from the §2.4.2.3 bitrate table
-            i => Some(LAYER_II_KBPS[i as usize]),
+            // Only Layer II with ID '1' has this table; others get no bitrate, so no size.
+            i => (id == 1 && layer == LAYER_II).then(|| LAYER_II_KBPS[i as usize]),
         };
         let h = Header {
-            id: ((h >> 19) & 1) as u8,
+            id,
             layer,
             protection_bit: ((h >> 16) & 1) as u8,
             bitrate_kbps,
@@ -132,11 +136,6 @@ impl Header {
         Some(144_000 * kbps / self.sampling_hz as usize + usize::from(self.padding))
     }
 }
-
-/// 11172-3 §2.4.2.3 bit_rate_index table, "Layer II" column (index 0 free format, 15 unused).
-const LAYER_II_KBPS: [u32; 15] = [
-    0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384,
-];
 
 /// One Table 3-B.4 quantisation class: bits per codeword and whether 3 samples are grouped.
 #[derive(Clone, Copy)]
@@ -770,7 +769,12 @@ impl ChannelTracker {
             }
             ChannelFrame::NoHeader => self.run = None,
         }
-        if self.frames >= MAX_FRAMES && self.run.is_none() {
+        // Past the bound only the run already under way is followed, not a new one.
+        let done = self
+            .run
+            .as_ref()
+            .is_none_or(|(_, n)| *n == 1 && self.frames > MAX_FRAMES);
+        if self.frames >= MAX_FRAMES && done {
             self.settled = true;
             return self.base;
         }
