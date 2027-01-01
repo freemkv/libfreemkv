@@ -165,6 +165,17 @@ impl TrackEvidence {
         self.sampled &= again.sampled;
     }
 
+    // What holds however little was read: an unflagged set, and a flagged one. Not the count,
+    // which the next read gives.
+    fn proven(self) -> Self {
+        Self {
+            observed: self.non_forced,
+            non_forced: self.non_forced,
+            forced_seen: self.forced_seen,
+            ..Self::default()
+        }
+    }
+
     fn facts(&self) -> crate::mux::codec::pgs::ForcedFacts {
         crate::mux::codec::pgs::ForcedFacts {
             displays: self.displays,
@@ -295,28 +306,41 @@ fn plan_probe(
 ) -> Option<ProbeWork> {
     let mut todo: ProbeWork = Vec::new();
     let mut fresh: Vec<u16> = Vec::new();
+    let mut reread: std::collections::HashSet<u16> = Default::default();
     for ext in extents {
         if halt.is_some_and(|h| h.is_cancelled()) {
             return None;
         }
         let wanted = wanted(ext.sector_count);
         fresh.clear();
+        let known = |pid: u16| cache.get(&(ext.start_lba, ext.sector_count, pid));
+        // An entry that covers at least half of what this run meant to read, or settles the
+        // track outright.
+        let usable = |pid: u16| {
+            known(pid).is_some_and(|hit| {
+                hit.answers(wanted) && (!labelled(pid) || hit.may_clear_a_label(wanted))
+            })
+        };
+        // The rest includes a PGS PID a previous playlist didn't declare, so it's genuinely
+        // probed.
+        fresh.extend(pg_pids.iter().copied().filter(|&p| !usable(p)));
+        // A label is judged by the track's share of the busiest one: all are counted over the
+        // same read.
+        if fresh.iter().any(|&p| labelled(p)) {
+            fresh.clear();
+            fresh.extend_from_slice(pg_pids);
+        }
+        reread.clear();
+        reread.extend(fresh.iter().copied());
         for &pid in pg_pids {
-            match cache.get(&(ext.start_lba, ext.sector_count, pid)) {
-                // The entry covers at least half of what this run meant to read, or
-                // settles the track outright.
-                Some(hit)
-                    if hit.answers(wanted) && (!labelled(pid) || hit.may_clear_a_label(wanted)) =>
-                {
-                    if let Some(slot) = evidence.get_mut(&pid) {
-                        slot.merge(hit.evidence);
-                    }
-                }
-                // No entry, or one whose coverage doesn't support this run's claim —
-                // includes a PGS PID a previous playlist didn't declare, so it's
-                // genuinely probed.
-                _ => fresh.push(pid),
-            }
+            let (Some(hit), Some(slot)) = (known(pid), evidence.get_mut(&pid)) else {
+                continue;
+            };
+            slot.merge(if reread.contains(&pid) {
+                hit.evidence.proven()
+            } else {
+                hit.evidence
+            });
         }
         if fresh.is_empty() {
             continue;
