@@ -760,6 +760,19 @@
 - Video frames before the first keyframe that an MP4 leaves out are reported.
 - A crafted MKV can no longer make the reader inflate data without limit.
 - An oversized audio configuration in an MP4 is left out.
+- A disc with an unreadable sector in one file's or folder's directory record now opens; only that file or folder is missing, and the copy says so.
+- A folder list that names files which cannot be listed is now reported, and the copy is marked incomplete.
+- A source folder that disappears during a copy (an unplugged or unmounted drive) now ends the copy with an error instead of filling the rest with blanks.
+- An AACS key file with a blank sector inside is replaced by its whole duplicate from the same disc.
+- A scratch over a Blu-ray's clip information no longer causes long repeated reads, and each clip is reported once.
+- Deluxe menus: no track labels are given where a gap in the list leaves the track numbers in doubt.
+- DVD copies: scrambled packs in a file the damaged list hides are now counted as lost when the disc is shown to be scrambled.
+- DVD copies: a title set whose sample cannot be read can still use another set's key.
+- Blu-ray Java menus: no main-title guess is made from a damaged folder list.
+- Disk space reserved for an output and not given back is now reported when the file closes.
+- Crafted images with many titles no longer slow down the forced-subtitle check.
+- A whole-disc copy no longer stops for good at an encrypted block that a file's layout splits in two places; the block is blanked, counted and reported.
+- An HD DVD whose key folder cannot be read is no longer taken for an unencrypted disc.
 
 ## [1.8.15] — 2026-12-30
 
