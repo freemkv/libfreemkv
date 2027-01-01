@@ -6618,7 +6618,7 @@ fn a_drive_lost_in_the_stream_walk_is_a_drive_error() {
         matches!(&got, Err(e) if e.is_scsi_transport_failure()),
         "{got:?}"
     );
-    // The public function applies the same verdict to a drive that is already gone.
+    // The public function reports a lost drive as a drive error too.
     let (inner, _) = bus_fixture(0x80);
     let mut src = FaultyDisc::new(inner, &[PART_START + 40], timed_out, 0).after(AfterFault::Dead);
     let got = Disc::stream_content_ranges(&mut src);
