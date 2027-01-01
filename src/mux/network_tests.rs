@@ -112,6 +112,16 @@ fn connect_first_falls_through_a_dead_address() {
     assert!(connect_first(&[dead], None).is_err());
 }
 
+// A Stop during the name lookup: the abandoned connect must not use up the receiver.
+#[test]
+fn a_stopped_connect_tries_no_address() {
+    let live = TcpListener::bind("127.0.0.1:0").unwrap();
+    let halt = Halt::new();
+    halt.cancel();
+    let err = connect_first(&[live.local_addr().unwrap()], Some(&halt)).expect_err("stopped");
+    assert!(crate::error::is_halt(&err), "{err}");
+}
+
 fn sample_title() -> DiscTitle {
     DiscTitle {
         selection_evidence: Default::default(),
