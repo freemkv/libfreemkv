@@ -228,6 +228,8 @@ pub struct LpcmParser {
     format_warned: bool,
     /// A loss inside a sample block has been reported.
     phase_warned: bool,
+    /// A lost low byte has been reported.
+    cut_warned: bool,
     /// Packets left out: a reserved header code, or a Blu-ray layout change (never poisoning).
     tally: super::dropgate::DropTally,
 }
@@ -252,6 +254,7 @@ impl LpcmParser {
             changes: 0,
             format_warned: false,
             phase_warned: false,
+            cut_warned: false,
             tally: super::dropgate::DropTally::new("lpcm"),
         }
     }
@@ -335,7 +338,7 @@ impl CodecParser for LpcmParser {
         if (layout_changed || depth != ob) && !std::mem::replace(&mut self.format_warned, true) {
             tracing::warn!(target: "mux", pid = pes.pid, channels, rate, bits = ob * 8, "LPCM format changed mid-stream; the track keeps the first: another depth is converted; on Blu-ray another channel count or rate is dropped");
         }
-        // Another depth is converted to the track's own: nothing is lost.
+        // Widening loses nothing. Cutting 24 bits to 16 loses the low byte: reported once below.
         self.changes += u64::from(layout_changed);
         if self.bd && layout != (channels, rate) {
             // Samples in another layout would play as noise.
@@ -390,10 +393,16 @@ impl CodecParser for LpcmParser {
             self.carry.clear();
         }
         self.samples_since_anchor = (data.len() / (channels * ob)) as u64;
+        // The track cannot carry the low byte. All zero there, it was 16-bit audio to begin with.
+        if ob > depth && !self.cut_warned && data.as_chunks::<3>().0.iter().any(|s| s[2] != 0) {
+            self.cut_warned = true;
+            tracing::warn!(target: "mux", pid = pes.pid, "LPCM: 24-bit audio on a track that began as 16-bit loses its low byte");
+        }
         let data = repack(data, ob, depth);
         if data.is_empty() {
             return Vec::new();
         }
+        self.tally.record_kept();
         vec![Frame {
             discontinuity: pes.discontinuity,
             coding: None,
@@ -423,8 +432,9 @@ impl CodecParser for LpcmParser {
         })
     }
 
+    // Every dropped packet is a loss: none here is cut by a join or an end.
     fn lost_units(&self) -> u64 {
-        self.tally.lost_units()
+        self.tally.dropped_frames()
     }
 }
 

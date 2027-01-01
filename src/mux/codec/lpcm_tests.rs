@@ -702,7 +702,7 @@ fn a_later_depth_is_converted_to_the_first() {
     p.parse(&make_pes(bd(3, 1, &[1, 2, 3, 4]), Some(0)));
     let got = p.parse(&make_pes(bd(3, 3, &[1, 2, 3, 4, 5, 6]), None));
     assert_eq!(all(&got), [1, 2, 4, 5]);
-    // Nothing is lost, so nothing is counted against the track.
+    // Written whole, so not listed as undelivered.
     assert_eq!(p.config_changes(), 0);
 
     let mut p = LpcmParser::new();
