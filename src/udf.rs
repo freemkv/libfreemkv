@@ -761,10 +761,27 @@ impl UdfFs {
         charge_dir_sectors(&mut walk.aed_sectors, aeds.len() as u32, &self.meta)?;
         walk.ranges.extend(aeds.iter().map(|&a| (a, 1)));
         match read {
-            Err(_) => {}
+            Err(Error::UdfEmbeddedData) => {}
+            Err(e) => tracing::warn!(
+                target: "freemkv::udf",
+                path = ?path,
+                icb_lba = child.meta_lba,
+                code = e.code(),
+                "a file's extents cannot be read; its data is left out of the ranges"
+            ),
             Ok(extents) => {
+                // A size not read at the mount is asked again.
+                let size = match child.size {
+                    0 if !extents.is_empty() => match self.file_size_at(reader, child.meta_lba) {
+                        Ok(n) if n.min(limit) > MAX_CACHED_FILE_BYTES => return Ok(()),
+                        Ok(n) => n,
+                        Err(Error::Halted) => return Err(Error::Halted),
+                        Err(_) => 0,
+                    },
+                    n => n,
+                };
                 // Bytes still wanted: each extent, cached or not, uses up its length.
-                let mut left = limit.min(child.size);
+                let mut left = limit.min(size);
                 for ext in extents {
                     if left == 0 {
                         break;
@@ -1864,7 +1881,8 @@ fn charge_dir_sectors(dir_sectors: &mut u32, n: u32, meta: &MetaMap) -> Result<(
 }
 
 // What one damaged File Entry or folder costs the walk: about 60 end it, as a dying drive's would,
-// or 8 the drive gave no answer for, each of which may be a 60 s timeout.
+// or 8 the drive gave no answer for, each of which may be a 60 s timeout. A folder whose File
+// Entry read but is none costs nothing.
 fn damage_cost(e: &Error) -> u32 {
     match e {
         Error::DiscRead {
@@ -1969,6 +1987,17 @@ fn walk_directory(
     let mut icb = [0u8; SECTOR_BYTES];
     read_sector(reader, icb_abs, &mut icb)?;
 
+    // What was read is no folder's File Entry. Below the root that costs the folder alone (logged
+    // as a broken chain), and not what a drive that gives no answer costs (`damage_cost`).
+    let broken = || match depth {
+        0 => Error::DiscRead {
+            sector: icb_abs as u64,
+            status: None,
+            sense: None,
+        },
+        _ => Error::UdfAdChainTooLong,
+    };
+
     let tag = u16::from_le_bytes([icb[0], icb[1]]);
 
     // ECMA-167 4/14.6.8 ICB Tag flags: Uint16 at offset 34, low 3 bits pick
@@ -1993,11 +2022,7 @@ fn walk_directory(
         // Only tag 261/266 can be a dir's ICB; any other tag must fail: the caller lists the
         // folder empty and marks it incomplete. `read_icb_extents` is equally strict for files.
         _ => {
-            return Err(Error::DiscRead {
-                sector: icb_abs as u64,
-                status: None,
-                sense: None,
-            });
+            return Err(broken());
         }
     };
 
@@ -2006,11 +2031,7 @@ fn walk_directory(
     // silently yielding an EMPTY directory instead of an error.
     let dir_data = if ad_type == 3 {
         if ad_off.checked_add(l_ad).is_none_or(|end| end > icb.len()) {
-            return Err(Error::DiscRead {
-                sector: icb_abs as u64,
-                status: None,
-                sense: None,
-            });
+            return Err(broken());
         }
         icb[ad_off..ad_off + l_ad].to_vec()
     } else {
@@ -2028,11 +2049,7 @@ fn walk_directory(
         // sector: a disc-controlled L_EA large enough to push the first
         // descriptor past the sector end is corruption, not an out-of-bounds read.
         if l_ad > 0 && ad_off.saturating_add(ad_size) > icb.len() {
-            return Err(Error::DiscRead {
-                sector: icb_abs as u64,
-                status: None,
-                sense: None,
-            });
+            return Err(broken());
         }
         let mut dir_data: Vec<u8> = Vec::new();
         let mut sectors_read: u32 = 0;
