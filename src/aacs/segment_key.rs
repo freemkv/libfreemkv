@@ -17,13 +17,25 @@ pub const HEADER_LEN: usize = 8;
 
 /// The on-disc segment-key table container. Borrows the file bytes; a record is
 /// looked up by the 16-bit variant selector.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct SegmentKeyTable<'a> {
     data: &'a [u8],
     /// Number of records (the selector index space, e.g. 65536).
     count: usize,
     /// Bytes per record (e.g. 536).
     record_size: usize,
+}
+
+// The records are key material: only their shape is shown.
+impl std::fmt::Debug for SegmentKeyTable<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SegmentKeyTable")
+            .field("data", &"<redacted>")
+            .field("data_len", &self.data.len())
+            .field("count", &self.count)
+            .field("record_size", &self.record_size)
+            .finish()
+    }
 }
 
 impl<'a> SegmentKeyTable<'a> {
