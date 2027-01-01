@@ -31,6 +31,13 @@ pub(crate) const FULL: SinkCaps = SinkCaps {
     carries_mp2_extensions: true,
 };
 
+// Tracks the plan leaves out are dropped without a trace by the sink: say so once.
+fn warn_skipped(report: &FitReport, container: &str) {
+    for (stream, reason) in &report.skipped {
+        tracing::warn!(target: "mux", stream, reason = ?reason, "{container} cannot carry this track; left out");
+    }
+}
+
 /// One PES output destination, parsed from its URL.
 pub(crate) enum PesOutput<'u> {
     Mkv(&'u Path),
@@ -180,6 +187,9 @@ impl<'u> PesOutput<'u> {
             }
             PesOutput::Mp4(path) => {
                 validate_file_path(path, "mp4")?;
+                // A title this container refuses must not cost the file already there.
+                super::mp4::Mp4Sink::create(io::empty(), title)?;
+                warn_skipped(&super::mp4::fit_report(title), "MP4");
                 // Bounded-cache writeback (like mkv://); the mdat backpatch is an ordinary
                 // seek WritebackFile handles. BufWriter coalesces moov writes.
                 created(path, || {
@@ -190,6 +200,9 @@ impl<'u> PesOutput<'u> {
             }
             PesOutput::Mpg(path) => {
                 validate_file_path(path, "mpg")?;
+                // A title this container refuses must not cost the file already there.
+                super::mpg::MpgSink::create(io::empty(), title)?;
+                warn_skipped(&super::mpg::plan(title).report, "MPG");
                 // Streaming pack writer, no seeks: the bounded-cache writeback as for mkv://.
                 created(path, || {
                     let (file, id) = writeback_file(path, title.size_bytes, flush)?;
