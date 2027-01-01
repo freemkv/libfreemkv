@@ -116,12 +116,17 @@ fn device_at(path: &Path) -> Option<DeviceNo> {
     (kind.is_char_device() || kind.is_block_device()).then(|| (kind.is_block_device(), meta.rdev()))
 }
 
-// The drive sysfs has behind a device number. By number, not by node name: a container can
-// map a node under any name.
-fn drive_behind((block, dev): DeviceNo, sys: &Path) -> Option<SeenDrive> {
+// The sysfs directory of a device number. By number, not by node name: a container can map a
+// node under any name.
+fn sysfs_node((block, dev): DeviceNo, sys: &Path) -> Option<PathBuf> {
     let class = if block { "block" } else { "char" };
     let number = format!("{}:{}", libc::major(dev), libc::minor(dev));
-    let node = std::fs::canonicalize(sys.join("dev").join(class).join(number)).ok()?;
+    std::fs::canonicalize(sys.join("dev").join(class).join(number)).ok()
+}
+
+// The drive sysfs has behind a device number.
+fn drive_behind(device: DeviceNo, sys: &Path) -> Option<SeenDrive> {
+    let node = sysfs_node(device, sys)?;
     seen_drive(node.file_name()?.to_str()?, &node.join("device"))
 }
 
@@ -215,8 +220,6 @@ pub struct SgIoTransport {
     fd: i32,
     /// Where the drive is and what tells it from any other.
     whereabouts: Arc<Mutex<Whereabouts>>,
-    /// The largest transfer the device's queue takes in one command.
-    max_transfer: usize,
     /// Single-slot mailbox a background recovery thread publishes a freshly
     /// opened fd into. Drained by `execute()`, or claimed by `Drop` if the
     /// transport dies first. The protocol — and the memory ordering that makes
@@ -245,6 +248,18 @@ struct Whereabouts {
     target: ReopenTarget,
     /// The drive left the bus and was found again; `prepare` has not said so yet.
     came_back: bool,
+    /// The largest transfer sent in one command: the device queue's limit, at most 1 MiB.
+    max_transfer: usize,
+}
+
+impl Whereabouts {
+    // The drive was found again at `path`, whose queue may take less than the old one did.
+    fn found_at(&mut self, path: PathBuf, max_transfer: usize, drive: SeenDrive) {
+        self.path = path;
+        self.max_transfer = max_transfer;
+        self.came_back |= self.target.came_back(&drive);
+        self.target.moved_to(drive);
+    }
 }
 
 /// What a reopen thread needs of the transport it works for.
@@ -338,10 +353,8 @@ impl Reopener {
                 new = %path.display(),
                 "drive reopened after a transport fault"
             );
-            let mut w = whereabouts(&self.whereabouts);
-            w.path = path;
-            w.came_back |= w.target.came_back(&drive);
-            w.target.moved_to(drive);
+            let max_transfer = detect_transfer_limit(sys, device_of(fd));
+            whereabouts(&self.whereabouts).found_at(path, max_transfer, drive);
             return Some(fd);
         }
         None
@@ -356,30 +369,29 @@ fn whereabouts(shared: &Mutex<Whereabouts>) -> MutexGuard<'_, Whereabouts> {
 /// Conservative fallback when Linux does not expose a queue limit.
 const FALLBACK_TRANSFER_BYTES: usize = 120 * 1024;
 
-/// Resolve the block queue behind an SG or block device and read its limits.
-fn detect_transfer_limit(sys: &Path, device: &Path) -> usize {
-    let Some(name) = device.file_name().and_then(|n| n.to_str()) else {
-        return FALLBACK_TRANSFER_BYTES;
-    };
+/// The largest transfer for `device`: its queue's limit, at most 1 MiB, or the fallback
+/// where sysfs does not say.
+fn detect_transfer_limit(sys: &Path, device: Option<DeviceNo>) -> usize {
+    device
+        .and_then(|device| queue_limit(sys, device))
+        .unwrap_or(FALLBACK_TRANSFER_BYTES)
+        .min(SG_RESERVED_BYTES as usize)
+}
 
-    let block = if name.starts_with("sg") {
-        let dir = sys
-            .join("class/scsi_generic")
-            .join(name)
-            .join("device/block");
-        std::fs::read_dir(dir)
-            .ok()
-            .and_then(|entries| entries.flatten().next())
-            .map(|entry| entry.file_name())
+// The smaller of the two limits of the block queue behind `device`, in bytes. An sg (char)
+// device has its queue under the block device of the same SCSI device.
+fn queue_limit(sys: &Path, device: DeviceNo) -> Option<usize> {
+    let node = sysfs_node(device, sys)?;
+    let (is_block, _) = device;
+    let queue = if is_block {
+        node.join("queue")
     } else {
-        Some(std::ffi::OsString::from(name))
+        let entry = std::fs::read_dir(node.join("device/block"))
+            .ok()?
+            .flatten()
+            .next()?;
+        entry.path().join("queue")
     };
-
-    let Some(block) = block else {
-        return FALLBACK_TRANSFER_BYTES;
-    };
-
-    let queue = sys.join("block").join(block).join("queue");
 
     ["max_hw_sectors_kb", "max_sectors_kb"]
         .iter()
@@ -388,8 +400,6 @@ fn detect_transfer_limit(sys: &Path, device: &Path) -> usize {
         .filter(|&kb| kb >= 2)
         .filter_map(|kb| kb.checked_mul(1024))
         .min()
-        .unwrap_or(FALLBACK_TRANSFER_BYTES)
-        .min(SG_RESERVED_BYTES as usize)
 }
 
 impl SgIoTransport {
@@ -470,14 +480,14 @@ impl SgIoTransport {
             return Err((Self::map_open_error(&err, &device), err.raw_os_error()));
         }
         reserve_sg_buffer(fd);
-        let max_transfer = detect_transfer_limit(Path::new("/sys"), &device);
+        let max_transfer = detect_transfer_limit(Path::new(SYSFS), device_of(fd));
         Ok(SgIoTransport {
-            max_transfer,
             fd,
             whereabouts: Arc::new(Mutex::new(Whereabouts {
                 path: device,
                 target: ReopenTarget::default(),
                 came_back: false,
+                max_transfer,
             })),
             fd_recovery: Arc::new(AtomicI32::new(super::fd_handoff::EMPTY)),
             prevent_held: false,
@@ -721,7 +731,7 @@ impl Drop for SgIoTransport {
 
 impl ScsiTransport for SgIoTransport {
     fn max_transfer_bytes(&self) -> usize {
-        self.max_transfer
+        whereabouts(&self.whereabouts).max_transfer
     }
 
     fn prepare(&mut self, timeout_ms: u32, halt: Option<&crate::halt::Halt>) -> Result<()> {

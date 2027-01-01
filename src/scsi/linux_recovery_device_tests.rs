@@ -199,3 +199,17 @@ fn a_drive_that_came_back_says_so_once() {
     let r = transport.execute(&TUR, DataDirection::None, &mut [], 5_000);
     assert!(matches!(r, Err(Error::IoError { .. })), "{r:?}");
 }
+
+// A drive found again on another node may take smaller transfers there (a USB drive that came
+// back at a lower speed): the limit moves with the node.
+#[test]
+fn a_drive_found_again_brings_its_new_transfer_limit() {
+    let transport = SgIoTransport::open(Path::new("/dev/null")).expect("open /dev/null");
+    let moved = PathBuf::from("/dev/sg9");
+    let drive = SeenDrive::default();
+    for limit in [1 << 20, 64 * 1024] {
+        whereabouts(&transport.whereabouts).found_at(moved.clone(), limit, drive.clone());
+        assert_eq!(transport.max_transfer_bytes(), limit);
+        assert_eq!(whereabouts(&transport.whereabouts).path, moved);
+    }
+}

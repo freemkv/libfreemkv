@@ -1,16 +1,13 @@
 use super::*;
 
-// The reserve covers the largest transfer the transport issues, so no read outgrows it.
+// A node with no queue in sysfs (here a plain file) gets the fallback limit.
 #[test]
-fn the_reserve_covers_the_largest_transfer() {
+fn a_node_without_a_queue_gets_the_fallback_limit() {
     let td = tempfile::tempdir().unwrap();
     let path = td.path().join("node.bin");
     std::fs::write(&path, [0u8; 16]).unwrap();
     let t = SgIoTransport::open(&path).expect("opens");
-    assert!(
-        t.max_transfer_bytes() > 0 && t.max_transfer_bytes() <= SG_RESERVED_BYTES as usize,
-        "transfer limit must be positive and fit within the requested reserve"
-    );
+    assert_eq!(t.max_transfer_bytes(), FALLBACK_TRANSFER_BYTES);
 }
 
 // Only an sg node takes the reserve: anything else refuses it and nothing breaks.
