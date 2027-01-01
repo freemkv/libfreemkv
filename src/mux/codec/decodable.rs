@@ -296,4 +296,28 @@ mod tests {
         d.observe(0, None, false);
         d.observe(i64::MAX - 10, None, false);
     }
+
+    #[test]
+    fn a_picture_without_a_pts_does_not_make_the_next_gop_a_join() {
+        const F: i64 = 40_000_000;
+        let mut d = Decodable::new(false);
+        let mut admit = |need: Need, pts: Option<i64>, dts: Option<i64>| {
+            let frame = Frame {
+                keyframe: matches!(need, Need::Rap { .. }),
+                ..Frame::default()
+            };
+            d.admit(frame, need, pts, dts)
+        };
+        let rap = |closed| Need::Rap {
+            closed,
+            broken: false,
+        };
+        admit(rap(true), Some(F), Some(0));
+        for k in 1..=3 {
+            admit(Need::Anchor, Some((k + 1) * F), Some(k * F));
+        }
+        admit(Need::Anchor, None, None);
+        admit(rap(false), Some(8 * F), Some(5 * F));
+        assert!(admit(Need::Leading, Some(6 * F), None).is_some());
+    }
 }

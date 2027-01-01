@@ -2539,3 +2539,64 @@ fn a_track_with_no_valid_core_is_reported() {
     assert!(frames.is_empty());
     assert_eq!(parser.dropped_frames(), 1);
 }
+
+#[test]
+fn a_pts_less_pes_continues_from_the_newest_timestamp() {
+    let core = make_dts_core(512);
+    let mut parser = DtsParser::new();
+    let mut frames = parser.parse(&make_pes(core[..300].to_vec(), Some(90_000)));
+    let second = [&core[300..], &core[..8]].concat();
+    frames.extend(parser.parse(&make_pes(second, Some(99_000))));
+    let third = [&core[8..], &core, &core].concat();
+    frames.extend(parser.parse(&make_pes(third, None)));
+    frames.extend(parser.flush());
+    let pts: Vec<i64> = frames.iter().map(|f| f.pts_ns).collect();
+    assert_eq!(pts.len(), 4);
+    assert_eq!(pts[2], pts_to_ns(99_000) + DTS_CORE_DUR_NS);
+    assert!(pts.windows(2).all(|w| w[0] < w[1]), "{pts:?}");
+}
+
+#[test]
+fn bytes_over_the_buffer_limit_are_reported() {
+    use super::super::pesbuf::MAX_BUFFERED_BYTES;
+    let (_, events) = crate::testlog::capture(|| {
+        let mut parser = DtsParser::new();
+        let data = vec![0xAB; MAX_BUFFERED_BYTES + 1000];
+        parser.parse(&make_pes(data, Some(90_000)));
+    });
+    assert!(
+        events
+            .iter()
+            .any(|e| e.level == tracing::Level::WARN && e.message().contains("buffer limit"))
+    );
+}
+
+#[test]
+fn a_cut_last_dts_express_frame_is_reported() {
+    let frame = make_exss(64, None);
+    let mut data = [&frame[..], &frame, &frame].concat();
+    data.extend_from_slice(&frame[..40]);
+    let mut parser = DtsParser::new();
+    let mut frames = parser.parse(&make_pes(data, Some(90_000)));
+    frames.extend(parser.flush());
+    assert_eq!(frames.len(), 3);
+    assert_eq!(parser.dropped_frames(), 1);
+}
+
+#[test]
+fn discarded_leading_extensions_are_reported() {
+    let (_, events) = crate::testlog::capture(|| {
+        let mut parser = DtsParser::new();
+        let exss = make_exss(16_000, None);
+        let packet = [&exss[..], &exss, &[0xEE; 8]].concat();
+        for i in 0..3 {
+            parser.parse(&make_pes(packet.clone(), Some(90_000 + i * 900)));
+        }
+        let cores = [make_dts_core(512), make_dts_core(512)].concat();
+        parser.parse(&make_pes(cores, Some(99_000)));
+        parser.flush();
+    });
+    assert!(events.iter().any(|e| {
+        e.level == tracing::Level::WARN && e.message().contains("outside any access unit")
+    }));
+}

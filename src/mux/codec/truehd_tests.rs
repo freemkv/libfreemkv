@@ -1542,3 +1542,41 @@ fn a_partial_unit_before_the_first_major_sync_is_skipped() {
     assert_eq!(frames[0].pts_ns, pts_to_ns(90_000));
     assert_eq!(parser.dropped_frames(), 0);
 }
+
+// `u` finalized with the timing byte that makes its first byte 0x0B.
+fn headed_0b77(mut u: Vec<u8>, finalize: fn(&mut [u8])) -> Vec<u8> {
+    for t in 0..=255 {
+        u[3] = t;
+        finalize(&mut u);
+        if u[0] == 0x0B {
+            break;
+        }
+    }
+    assert_eq!(u[..2], [0x0B, 0x77]);
+    u
+}
+
+// A major sync, then `big`, then a normal unit: all three come out whole.
+fn assert_kept_between_units(big: Vec<u8>) {
+    let data = [valid_major_sync(), big, valid_normal_au()].concat();
+    let mut parser = TrueHdParser::new();
+    let mut frames = parser.parse(&make_pes(data, Some(90_000)));
+    frames.extend(parser.flush());
+    let lens: Vec<usize> = frames.iter().map(|f| f.data.len()).collect();
+    assert_eq!(lens, [200, 5870, 200]);
+    assert_eq!(parser.dropped_frames(), 0);
+}
+
+#[test]
+fn a_major_sync_unit_headed_0b77_is_kept() {
+    let mut u = make_truehd_unit(5870);
+    u[4..8].copy_from_slice(&0xF872_6FBAu32.to_be_bytes());
+    assert_kept_between_units(headed_0b77(u, finalize_major_sync));
+}
+
+#[test]
+fn a_unit_headed_0b77_is_not_cut_at_an_ac3_size() {
+    let mut u = make_truehd_unit(5870);
+    u[4..].fill(0x11);
+    assert_kept_between_units(headed_0b77(u, finalize_normal_parity));
+}

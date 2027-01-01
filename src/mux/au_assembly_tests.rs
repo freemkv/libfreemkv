@@ -982,3 +982,19 @@ fn many_gaps_in_one_unit_are_searched_once() {
     let scanned = a.gap_scanned;
     assert!(scanned <= fed, "{scanned} bytes searched for {fed} fed");
 }
+
+#[test]
+fn a_pts_fragment_opened_among_a_pictures_headers_times_that_picture() {
+    let mut head = bdu(MP2_SEQ, 0xAA, 10);
+    head.extend(bdu(MP2_GOP, 0xBB, 8));
+    let mut frag = bdu(MP2_PICTURE, 0x11, 20);
+    let second = bdu(MP2_PICTURE, 0x22, 20);
+    frag.extend_from_slice(&second[..6]);
+    let mut a = AuAssembler::mpeg2();
+    let mut out = a.push(&head, None, None, None, false);
+    out.extend(a.push(&frag, Some(1000), None, None, false));
+    out.extend(a.push(&second[6..], None, None, None, false));
+    out.extend(a.flush());
+    let pts: Vec<_> = out.iter().map(|au| au.pts).collect();
+    assert_eq!(pts, [Some(1000), None]);
+}

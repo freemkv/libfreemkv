@@ -2551,3 +2551,30 @@ fn an_i_field_paired_with_a_p_field_is_not_a_join() {
     .collect();
     assert_eq!(field_nos(&pes).len(), 9);
 }
+
+// The half-frame step to an I field is no frame period: the next whole frame is not a join.
+#[test]
+fn an_i_field_paired_with_a_p_field_does_not_halve_the_frame_period() {
+    const F: i64 = 3003;
+    const H: i64 = 1501;
+    let (top, bottom) = (Some(false), Some(true));
+    let pes: Vec<PesPacket> = [
+        (0x65, 7, 0, None, F, 0),
+        (0x41, 5, 1, top, 4 * F, F),
+        (0x41, 5, 1, bottom, 4 * F + H, F + H),
+        (0x01, 6, 2, None, 2 * F, 2 * F),
+        (0x01, 6, 2, None, 3 * F, 3 * F),
+        (0x41, 5, 2, top, 7 * F, 4 * F),
+        (0x61, 7, 2, bottom, 7 * F + H, 4 * F + H),
+        (0x01, 6, 3, None, 5 * F, 5 * F),
+        (0x01, 6, 3, None, 6 * F, 6 * F),
+        (0x61, 7, 3, None, 10 * F, 7 * F),
+        (0x01, 6, 4, None, 8 * F, 8 * F),
+        (0x01, 6, 4, None, 9 * F, 9 * F),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (hdr, st, n, field, pts, dts))| paff_pes(i == 0, hdr, st, n, field, pts, dts))
+    .collect();
+    assert_eq!(field_nos(&pes).len(), 12);
+}

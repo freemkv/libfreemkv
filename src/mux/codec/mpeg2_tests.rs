@@ -1460,3 +1460,122 @@ fn a_p_after_an_i_field_resumed_on_is_kept() {
     let types: Vec<_> = f.iter().map(|x| x.coding.unwrap().coding_type()).collect();
     assert_eq!(types, [CodingType::I, CodingType::I, CodingType::P]);
 }
+
+// The pictures of a 15-picture 25 fps GOP in decode order, as (coding type, temporal_reference).
+const GOP15: [(u8, u16); 15] = [
+    (1, 2),
+    (3, 0),
+    (3, 1),
+    (2, 5),
+    (3, 3),
+    (3, 4),
+    (2, 8),
+    (3, 6),
+    (3, 7),
+    (2, 11),
+    (3, 9),
+    (3, 10),
+    (2, 14),
+    (3, 12),
+    (3, 13),
+];
+
+// GOP15 behind `head`, from picture `skip` on; its first picture is timed for display slot
+// `base + tr`.
+fn gop15(head: Vec<u8>, skip: usize, base: i64) -> Vec<PesPacket> {
+    let mut head = Some(head);
+    GOP15[skip..]
+        .iter()
+        .enumerate()
+        .map(|(i, &(ct, tr))| {
+            let pts = (i == 0).then(|| 90_000 + (base + i64::from(tr)) * 3600);
+            pic_pes(head.take().unwrap_or_default(), ct, tr, pts)
+        })
+        .collect()
+}
+
+// The times GOP15's pictures take when its display slot 0 is at `start_ms`.
+fn gop15_ms(start_ms: i64) -> Vec<i64> {
+    GOP15
+        .iter()
+        .map(|&(_, tr)| start_ms + 40 * i64::from(tr))
+        .collect()
+}
+
+#[test]
+fn a_gop_that_lost_its_headers_and_i_picture_does_not_mix_with_the_one_before() {
+    let mut pes = gop15(seq_gop(true, false), 0, 0);
+    pes.extend(gop15(Vec::new(), 1, 15));
+    pes.extend(gop_ibbp(gop_flags(false, false), Some(90_000 + 32 * 3600)));
+    let (f, events) = crate::testlog::capture(|| run(pes));
+    assert_eq!(pts_ms(&f)[..15], gop15_ms(1000)[..]);
+    assert_eq!(f.len(), 19);
+    assert_eq!(pts_ms(&f)[15..], [2280, 2400, 2320, 2360]);
+    let lost: Vec<_> = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.target == "mux")
+        .filter_map(|e| e.field("lost"))
+        .collect();
+    assert_eq!(lost, ["16"], "14 survivors and two leading Bs");
+}
+
+#[test]
+fn a_gop_that_lost_only_its_headers_keeps_every_picture_in_its_slot() {
+    let mut pes = gop15(seq_gop(true, false), 0, 0);
+    pes.extend(gop15(Vec::new(), 0, 15));
+    pes.extend(gop_ibbp(gop_flags(false, false), Some(90_000 + 32 * 3600)));
+    let f = run(pes);
+    assert_eq!(f.len(), 36);
+    assert_eq!(pts_ms(&f)[..15], gop15_ms(1000)[..]);
+    assert_eq!(pts_ms(&f)[15..30], gop15_ms(1600)[..]);
+}
+
+#[test]
+fn a_flagged_picture_of_a_gop_without_its_i_is_not_emitted() {
+    let mut pes = gop15(seq_gop(true, false), 0, 0);
+    let mut survivors = gop15(Vec::new(), 1, 15);
+    survivors[0].discontinuity = true;
+    pes.extend(survivors);
+    pes.extend(gop_ibbp(gop_flags(false, false), Some(90_000 + 32 * 3600)));
+    let f = run(pes);
+    assert_eq!(f.len(), 19);
+    assert!(f[15].keyframe, "nothing is emitted before the next I");
+    assert!(f[15].discontinuity);
+}
+
+#[test]
+fn b_pictures_before_an_i_resumed_on_inside_a_gop_are_dropped() {
+    use CodingType::{B, I, P};
+    for (closed, want) in [(true, vec![I, B, B, I, P]), (false, vec![I, I, P])] {
+        let mut pes = vec![pic_pes(seq_gop(closed, false), 1, 2, Some(90_000))];
+        let rest: [(u8, u16); 9] = [
+            (3, 0),
+            (3, 1),
+            (2, 5),
+            (3, 3),
+            (3, 4),
+            (1, 8),
+            (3, 6),
+            (3, 7),
+            (2, 11),
+        ];
+        pes.extend(rest.map(|(ct, tr)| pic_pes(Vec::new(), ct, tr, None)));
+        pes[3].discontinuity = true;
+        let mut gate = crate::mux::resync::ResyncGate::new();
+        let types: Vec<_> = run(pes)
+            .into_iter()
+            .filter(|f| gate.admit(true, f.discontinuity, f.keyframe))
+            .map(|f| f.coding.unwrap().coding_type())
+            .collect();
+        assert_eq!(types, want, "closed={closed}");
+    }
+}
+
+#[test]
+fn a_first_gop_without_a_timestamp_takes_the_next_gops_clock() {
+    let mut pes = gop_ibbp(seq_gop(true, false), None);
+    pes.extend(gop_ibbp(gop_flags(false, false), Some(90_000 + 8 * 3600)));
+    let f = run(pes);
+    assert_eq!(f.len(), 12);
+    assert_eq!(pts_ms(&f)[..6], [1080, 1000, 1040, 1200, 1120, 1160]);
+}

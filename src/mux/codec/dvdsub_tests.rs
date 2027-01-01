@@ -520,3 +520,45 @@ fn an_emitted_frame_carries_the_packets_source_offset() {
     assert!(!frames.is_empty(), "the segment is emitted");
     assert_eq!(frames[0].source.map(|s| s.byte), Some(7_777));
 }
+
+#[test]
+fn an_hd_dvd_unit_with_a_32_bit_size_is_reassembled() {
+    let mut parser = DvdSubParser::new(None);
+    let head = vec![0, 0, 0, 0, 0, 12, 1, 2];
+    assert!(parser.parse(&make_pes(head, Some(90_000))).is_empty());
+    let f = parser.parse(&make_pes(vec![3, 4, 5, 6], None));
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].data.len(), 12);
+}
+
+#[test]
+fn a_unit_longer_than_it_declares_is_reported() {
+    let (_, events) = crate::testlog::capture(|| {
+        let mut parser = DvdSubParser::new(None);
+        parser.parse(&make_pes(vec![0x00, 0x05, 0xAA, 0xBB], Some(90_000)));
+        parser.parse(&make_pes(vec![0xCC, 0xDD, 0xEE, 0xFF], None));
+        parser.flush();
+    });
+    let warns = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.target == "mux")
+        .count();
+    assert_eq!(warns, 1);
+}
+
+#[test]
+fn truncated_units_warn_once_and_are_counted() {
+    let (_, events) = crate::testlog::capture(|| {
+        let mut parser = DvdSubParser::new(None);
+        for i in 0..50 {
+            parser.parse(&make_pes(vec![0, 9, 1], Some(i * 90_000)));
+        }
+        parser.flush();
+    });
+    let warns: Vec<_> = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.target == "mux")
+        .collect();
+    assert_eq!(warns.len(), 2, "{warns:?}");
+    assert_eq!(warns[1].field("units"), Some("50"));
+}
