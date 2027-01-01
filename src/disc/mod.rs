@@ -3802,13 +3802,10 @@ impl Disc {
         Some(ukf.encrypted_keys.len())
     }
 
-    // The 40-hex AACS disc id (SHA1 of Unit_Key_RO.inf, no 0x prefix), or
-    // empty when uncaptured. Names the disc in an Error::NoDiscKey.
+    // The 40-hex AACS disc id (SHA1 of Unit_Key_RO.inf, no 0x prefix), derived from that file when
+    // none was captured (KA9); empty without either. Names the disc in an Error::NoDiscKey.
     pub(crate) fn aacs_disc_hash(&self) -> String {
-        self.aacs
-            .as_ref()
-            .map(|a| crate::hex::strip_hex_prefix(&a.disc_hash).to_string())
-            .unwrap_or_default()
+        crate::hex::strip_hex_prefix(&self.media_id().disc_hash).to_string()
     }
 
     /// The unlocker matrix for this scanned disc on `drive`: each REGISTERED
