@@ -453,6 +453,22 @@
 - macOS: a finished ISO image is no longer deleted when its folder is on a volume without full-sync support.
 - macOS: two outputs in one program whose names differ only by case no longer write one file on a network share.
 - Linux: a write error is no longer lost where the kernel refuses `sync_file_range`, or when a flush is tried again after it timed out.
+- A mux whose output is its own input file, also through a link or another letter case, is refused (E9002) instead of destroying the input.
+- `undelivered_streams` now names a secondary video track whose decoder configuration came too late for the output, a track whose late configuration the output could not take, and a track whose configuration changed partway through.
+- DVD: a damaged navigation packet no longer pulls the rest of the title earlier in time.
+- DVD: the last picture after a cell join is no longer dropped.
+- Blu-ray VC-1: a picture cut short by a read gap is dropped even when its header spans two packets.
+- `fvi://`, `chapters://`, `json://` and the `demux://` sidecars are flushed to the disk before the mux reports success, and a Stop ends that wait.
+- `demux://`: one file that cannot be finished no longer leaves the other tracks with wrong times or the chapters unwritten.
+- `demux://`: a failed start no longer leaves empty track files behind.
+- `demux://`: text in a VobSub track's header can no longer add entries to the `.idx`.
+- `fvi://` states the coded picture size (for example 1440x1080) for H.264 and HEVC.
+- An `.m2ts` cut off inside its FMKV header fails with an error code.
+- An FMKV header with very large init data stays readable: the largest is left out, with a warning.
+- `mpg://` warns when a subtitle track's palette cannot be carried.
+- Program streams: packets hidden behind a damaged padding packet at the end are reported.
+- `SchemeInfo::by_name` accepts `disk`.
+- The muxing examples in the documentation now produce a playable file.
 
 ## [1.8.15] — 2026-12-30
 
