@@ -825,13 +825,6 @@ pub(crate) fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle]) {
                         } else if label.codec_hint.is_empty() {
                             // Only a variant.
                             generate_audio_label(&a.codec, channels, a.secondary)
-                        } else if a.secondary
-                            && a.codec == Codec::DtsHdHr
-                            && AsciiFolded(&label.codec_hint).contains("dts express")
-                        {
-                            // Coding type 0xA2, which shares its codec with DTS-HD HR: only the
-                            // hint has the stream's own name.
-                            std::borrow::Cow::Owned(label.codec_hint.clone())
                         } else if !codec_hint_consistent(&label.codec_hint, &a.codec) {
                             // Hint contradicts the stream (mis-bound / shuffled):
                             // derive from the stream itself.
@@ -1079,7 +1072,11 @@ fn codec_hint_adds_detail(hint: &str) -> bool {
 }
 
 /// The friendly name of an audio track's codec and channels ("Dolby Digital 5.1", "DTS-HD
-/// Master Audio 7.1"), as the library names a track whose disc gives no label of its own.
+/// Master Audio 7.1"), as the library names a primary track whose disc gives no label of its own.
+///
+/// It is not told whether the track is secondary. A secondary [`Codec::DtsHdHr`] track is DTS
+/// Express and is named so in [`AudioStream::label`](crate::disc::AudioStream::label); here it
+/// gets the name of DTS-HD High Resolution.
 pub fn audio_codec_label(
     codec: &crate::disc::Codec,
     channels: &crate::disc::AudioChannels,
