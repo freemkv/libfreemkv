@@ -12,6 +12,8 @@
 // Pure decode: no I/O, numeric semantics only. The registers and the executor are in
 // `super::nav`.
 
+use crate::bytes::be16;
+
 /// A decoded navigation instruction, as far as the main-title resolver ([`super::nav`]) and its
 /// tests need it. Command types 4-7 are [`Instr::Other`]; unknown special, link and jump
 /// sub-commands are [`Instr::Nop`].
@@ -173,11 +175,6 @@ const MASK_REG: u8 = 0x0F; // 4-bit GPRM index
 const MASK_MENU: u8 = 0x0F; // 4-bit menu id
 const MASK_PTTN: u16 = 0x03FF; // 10-bit part-of-title
 const MASK_PGCN: u16 = 0x7FFF; // 15-bit PGC number
-
-#[inline]
-fn be16(b: &[u8; 8], o: usize) -> u16 {
-    ((b[o] as u16) << 8) | b[o + 1] as u16
-}
 
 // Compare-operand layouts ("if_version"s): op nibble = byte1 bits 6-4, imm
 // flag = byte1 bit 7; offsets differ by family: v1(special/link) lhs=b[3],

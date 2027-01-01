@@ -3,7 +3,7 @@
 //! documented binary format, never executed: every field is bounds-checked and
 //! any malformed input yields `None` (the nav resolver then abstains).
 
-use super::be_u16;
+use crate::bytes::{be16_at, be32_at};
 
 /// One playback/title object in `index.bdmv`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,15 +31,6 @@ const OBJ_LEN: usize = 12;
 /// Sanity cap on the title count (real discs have well under this).
 const MAX_TITLES: usize = 4096;
 
-fn be_u32(d: &[u8], o: usize) -> Option<u32> {
-    Some(u32::from_be_bytes([
-        *d.get(o)?,
-        *d.get(o + 1)?,
-        *d.get(o + 2)?,
-        *d.get(o + 3)?,
-    ]))
-}
-
 /// Parse one 12-byte object starting at `o`. `object_type` is the top two bits
 /// of byte 0; the object body starts at byte 4, and an HDMV `id_ref` is the
 /// big-endian u16 at body offset +2 (object offset +6).
@@ -48,7 +39,7 @@ fn parse_obj(d: &[u8], o: usize) -> Option<PlaybackObj> {
     d.get(o + OBJ_LEN - 1)?; // require the whole 12-byte record
     Some(match (b0 >> 6) & 0x3 {
         1 => PlaybackObj::Hdmv {
-            id_ref: be_u16(d, o + 6)?,
+            id_ref: be16_at(d, o + 6)?,
         },
         2 => PlaybackObj::BdJ,
         _ => PlaybackObj::Unknown,
@@ -61,14 +52,14 @@ pub(crate) fn parse(d: &[u8]) -> Option<Index> {
         return None;
     }
     // version at 4..8 ("0100"/"0200"/"0240"/"0300") is not load-bearing for resolution.
-    let indexes_start = be_u32(d, 8)? as usize;
+    let indexes_start = be32_at(d, 8)? as usize;
     // At indexes_start: u32 index_len, First-Play(12), Top-Menu(12), u16 titles.
     let mut o = indexes_start.checked_add(4)?;
     let first_play = parse_obj(d, o)?;
     o = o.checked_add(OBJ_LEN)?;
     let top_menu = parse_obj(d, o)?;
     o = o.checked_add(OBJ_LEN)?;
-    let num_titles = be_u16(d, o)? as usize;
+    let num_titles = be16_at(d, o)? as usize;
     o = o.checked_add(2)?;
     if num_titles > MAX_TITLES {
         return None;

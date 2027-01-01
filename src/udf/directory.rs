@@ -3,6 +3,7 @@
 use super::extents::{MetaMap, read_aed};
 use super::names::parse_udf_name;
 use super::{DirEntry, MAX_DIR_BYTES, read_sector, rename};
+use crate::bytes::{le32, le64};
 use crate::consts::SECTOR_BYTES;
 use crate::error::{Error, Result};
 use crate::sector::SectorSource;
@@ -107,9 +108,7 @@ pub(super) fn read_directory(
 
 // The File Entry's information length (ECMA-167 4/14.9, 4/14.17).
 pub(super) fn info_length(icb: &[u8; SECTOR_BYTES]) -> u64 {
-    u64::from_le_bytes([
-        icb[56], icb[57], icb[58], icb[59], icb[60], icb[61], icb[62], icb[63],
-    ])
+    le64(icb, 56)
 }
 
 // Bytes of a directory's `have` that are its list: what lies past the information length is
@@ -161,13 +160,13 @@ pub(super) fn walk_directory(
     // at 216 + L_EA. 4/14.9 (261): L_EA at 168, L_AD at 172, field at 176 + L_EA.
     let (ad_off, l_ad) = match tag {
         266 => {
-            let l_ea = u32::from_le_bytes([icb[208], icb[209], icb[210], icb[211]]) as usize;
-            let l_ad = u32::from_le_bytes([icb[212], icb[213], icb[214], icb[215]]) as usize;
+            let l_ea = le32(&icb, 208) as usize;
+            let l_ad = le32(&icb, 212) as usize;
             (216usize.saturating_add(l_ea), l_ad)
         }
         261 => {
-            let l_ea = u32::from_le_bytes([icb[168], icb[169], icb[170], icb[171]]) as usize;
-            let l_ad = u32::from_le_bytes([icb[172], icb[173], icb[174], icb[175]]) as usize;
+            let l_ea = le32(&icb, 168) as usize;
+            let l_ad = le32(&icb, 172) as usize;
             (176usize.saturating_add(l_ea), l_ad)
         }
         // Only tag 261/266 can be a dir's ICB; any other tag must fail: the caller lists the
@@ -219,22 +218,12 @@ pub(super) fn walk_directory(
                 if off + ad_size > block.len() {
                     break;
                 }
-                let raw_len = u32::from_le_bytes([
-                    block[off],
-                    block[off + 1],
-                    block[off + 2],
-                    block[off + 3],
-                ]);
+                let raw_len = le32(&block, off);
                 let extent_type = raw_len >> 30;
                 let data_len = raw_len & 0x3FFF_FFFF;
                 // Extended ADs place the extent LBA after three length fields.
                 let lba_off = if ad_size == 20 { off + 12 } else { off + 4 };
-                let data_lba = u32::from_le_bytes([
-                    block[lba_off],
-                    block[lba_off + 1],
-                    block[lba_off + 2],
-                    block[lba_off + 3],
-                ]);
+                let data_lba = le32(&block, lba_off);
 
                 if extent_type == 3 {
                     // Continuation (ECMA-167 4/14.14.1.1 type 3): the REST of the ADs live
@@ -338,12 +327,7 @@ pub(super) fn walk_directory(
 
         // FID ICB is a long_ad at offset 20: extent_length[20:24],
         // extent_location/LBA[24:28], partition_ref[28:30], implementation_use[30:36].
-        let icb_lba = u32::from_le_bytes([
-            dir_data[pos + 24],
-            dir_data[pos + 25],
-            dir_data[pos + 26],
-            dir_data[pos + 27],
-        ]);
+        let icb_lba = le32(&dir_data, pos + 24);
         let l_iu = u16::from_le_bytes([dir_data[pos + 36], dir_data[pos + 37]]) as usize;
 
         let is_dir = (file_chars & 0x02) != 0;

@@ -9,6 +9,7 @@
 //! Scope: progressive MP4 (`moov` + `mdat`); fragmented MP4 (`moof`, samples in
 //! `traf`/`trun`) is out of scope for now.
 
+use crate::bytes::{be16, be32, be64};
 use crate::disc::{
     AudioChannels, AudioStream, Codec, ColorSpace, DeclaredTrack, DiscTitle, FrameRate, HdrFormat,
     MeasuredCicp, Resolution, SampleRate, Stream as DiscStream, VideoStream,
@@ -995,7 +996,7 @@ fn read_moov<R: Read + Seek>(file: &mut R) -> io::Result<Vec<u8>> {
     for _ in 0..MAX_TOP_BOXES {
         let mut hdr = [0u8; 8];
         file.read_exact(&mut hdr).map_err(header_err)?;
-        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let size32 = be32(&hdr, 0);
         let btype = [hdr[4], hdr[5], hdr[6], hdr[7]];
         // Total box size INCLUDING the header. `size==1` → 64-bit largesize in the
         // next 8 bytes (16-byte header); `size==0` → the box runs to end of file.
@@ -1096,13 +1097,6 @@ fn hides(payload: &[u8], kinds: &[&[u8; 4]]) -> bool {
     (kinds.iter()).any(|k| memchr::memmem::find(tail, k.as_slice()).is_some())
 }
 
-fn be32(b: &[u8], o: usize) -> u32 {
-    u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
-}
-fn be16(b: &[u8], o: usize) -> u16 {
-    u16::from_be_bytes([b[o], b[o + 1]])
-}
-
 /// mvhd (version 0/1) → movie timescale (ISO/IEC 14496-12 §8.2.2).
 fn mvhd_timescale(b: &[u8]) -> Option<u32> {
     let version = b.first().copied()?;
@@ -1142,26 +1136,8 @@ fn parse_elst(b: &[u8]) -> Vec<EditListEntry> {
     for i in 0..n {
         let o = 8 + i * entry_size;
         let (seg, media_time, rate_off) = if version == 1 {
-            let seg = u64::from_be_bytes([
-                b[o],
-                b[o + 1],
-                b[o + 2],
-                b[o + 3],
-                b[o + 4],
-                b[o + 5],
-                b[o + 6],
-                b[o + 7],
-            ]);
-            let mt = i64::from_be_bytes([
-                b[o + 8],
-                b[o + 9],
-                b[o + 10],
-                b[o + 11],
-                b[o + 12],
-                b[o + 13],
-                b[o + 14],
-                b[o + 15],
-            ]);
+            let seg = be64(b, o);
+            let mt = be64(b, o + 8) as i64;
             (seg, mt, 16)
         } else {
             (be32(b, o) as u64, be32(b, o + 4) as i32 as i64, 8)

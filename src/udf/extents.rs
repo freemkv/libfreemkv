@@ -3,6 +3,7 @@
 
 use super::directory::{MAX_AD_BLOCKS, info_length};
 use super::{UdfFs, read_sector};
+use crate::bytes::le32;
 use crate::consts::SECTOR_BYTES;
 use crate::error::{Error, Result};
 use crate::sector::SectorSource;
@@ -203,24 +204,14 @@ impl UdfFs {
                     break;
                 }
 
-                let raw_len = u32::from_le_bytes([
-                    block[off],
-                    block[off + 1],
-                    block[off + 2],
-                    block[off + 3],
-                ]);
+                let raw_len = le32(&block, off);
                 let extent_type = raw_len >> 30;
                 let data_len = raw_len & 0x3FFF_FFFF;
                 // Short and Long ADs carry the extent LBA at off+4. Extended
                 // ADs (20 bytes) place their extent_location lb_addr after
                 // three length fields, at off+12.
                 let lba_off = if ad_size == 20 { off + 12 } else { off + 4 };
-                let data_lba = u32::from_le_bytes([
-                    block[lba_off],
-                    block[lba_off + 1],
-                    block[lba_off + 2],
-                    block[lba_off + 3],
-                ]);
+                let data_lba = le32(&block, lba_off);
 
                 // Any AD whose 30-bit length is 0 ends the list (ECMA-167 4/12), whatever
                 // its type; continuation blocks' trailing zero padding stops here too.
@@ -337,7 +328,7 @@ impl UdfFs {
 // starts, and its length (ECMA-167 4/14.9, 4/14.17). `None` when it overruns the sector.
 pub(super) fn ad_field(icb: &[u8; SECTOR_BYTES], tag: u16) -> Option<(usize, usize)> {
     let at = if tag == 266 { 208 } else { 168 };
-    let word = |o: usize| u32::from_le_bytes([icb[o], icb[o + 1], icb[o + 2], icb[o + 3]]) as usize;
+    let word = |o: usize| le32(icb, o) as usize;
     let start = (at + 8usize).checked_add(word(at))?;
     let len = word(at + 4);
     (start.checked_add(len)? <= icb.len()).then_some((start, len))
@@ -357,7 +348,7 @@ pub(super) fn read_aed(
     }
     seen.push(abs);
     read_sector(reader, abs, block)?;
-    let l_ad = u32::from_le_bytes([block[20], block[21], block[22], block[23]]) as usize;
+    let l_ad = le32(block, 20) as usize;
     if u16::from_le_bytes([block[0], block[1]]) != 258 || l_ad > block.len() - 24 {
         return Err(Error::UdfAdChainTooLong);
     }

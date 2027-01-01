@@ -7,6 +7,7 @@
 //! The parser reads IFO files via UDF and extracts enough information
 //! to build DiscTitle structs (parallel to MPLS for Blu-ray).
 
+use crate::bytes::{be16_at, be32_at};
 use crate::disc::{Codec, Resolution};
 use crate::dvdnav::vmcmd as vm;
 use crate::error::{Error, Result};
@@ -382,20 +383,12 @@ use crate::consts::SECTOR_BYTES;
 
 /// Read a big-endian u16 from `data` at `offset`, with bounds check.
 fn be_u16(data: &[u8], offset: usize) -> Result<u16> {
-    let b = offset
-        .checked_add(2)
-        .and_then(|end| data.get(offset..end))
-        .ok_or(Error::IfoParse)?;
-    Ok(u16::from_be_bytes([b[0], b[1]]))
+    be16_at(data, offset).ok_or(Error::IfoParse)
 }
 
 /// Read a big-endian u32 from `data` at `offset`, with bounds check.
 fn be_u32(data: &[u8], offset: usize) -> Result<u32> {
-    let b = offset
-        .checked_add(4)
-        .and_then(|end| data.get(offset..end))
-        .ok_or(Error::IfoParse)?;
-    Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    be32_at(data, offset).ok_or(Error::IfoParse)
 }
 
 /// Read a single byte with bounds check.
