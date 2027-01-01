@@ -4139,8 +4139,18 @@ fn parse_block_counted(
     for mut f in frames {
         if let Some(steps) = tracks.decode.get(f.track).filter(|s| !s.is_empty()) {
             let len = f.data.len() as u64;
-            // Header stripping inflates nothing, so it goes on after the budget is used.
-            if *refused_left == 0 && steps.iter().any(|s| matches!(s, Decode::Zlib)) {
+            let paid = (len as usize).saturating_mul(MAX_DEFLATE_RATIO);
+            let put_back: usize = (steps.iter())
+                .map(|s| match s {
+                    Decode::Prefix(p) => p.len(),
+                    Decode::Zlib => 0,
+                })
+                .sum();
+            // Stripped headers far larger than the frame they belong to are charged like a zlib bomb.
+            let padded = put_back.saturating_sub(paid);
+            // Plain header stripping goes on after the budget is used.
+            if *refused_left == 0 && (padded > 0 || steps.iter().any(|s| matches!(s, Decode::Zlib)))
+            {
                 lost.push(len);
                 continue;
             }
@@ -4149,16 +4159,15 @@ fn parse_block_counted(
                     budget = budget.saturating_sub(work.max(d.len()));
                     // What the steps inflated beyond the frame they gave was thrown away.
                     let kept = d.len().saturating_mul(steps.len());
-                    let paid = (len as usize).saturating_mul(MAX_DEFLATE_RATIO);
                     // Charged: what was inflated beyond the frame, or beyond what the block's
                     // own bytes can give.
                     let unpaid = work.saturating_sub(kept).max(work.saturating_sub(paid));
-                    *refused_left = refused_left.saturating_sub(unpaid);
+                    *refused_left = refused_left.saturating_sub(unpaid.saturating_add(padded));
                     f.data = d;
                 }
                 Err(work) => {
                     budget = budget.saturating_sub(work);
-                    *refused_left = refused_left.saturating_sub(work);
+                    *refused_left = refused_left.saturating_sub(work.saturating_add(padded));
                     lost.push(len);
                     continue;
                 }
