@@ -172,3 +172,12 @@ fn single_byte_at_min_len_1() {
     let got = extract_ascii_strings(b"A\x00B\x00C", 1);
     assert_eq!(got, vec!["A", "B", "C"]);
 }
+
+#[test]
+fn a_cut_string_list_is_logged() {
+    let data = b"abcd\0".repeat(MAX_STRINGS + 1);
+    let (got, events) = crate::testlog::capture(|| extract_ascii_strings(&data, 4));
+    assert_eq!(got.len(), MAX_STRINGS);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(events[0].field("cap").is_some(), "{events:?}");
+}

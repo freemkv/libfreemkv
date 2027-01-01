@@ -4067,3 +4067,21 @@ fn a_cut_playlist_folder_holds_the_bd_roster() {
     assert_eq!(titles.len(), 4);
     assert_no_roster(&titles);
 }
+
+#[test]
+fn a_disc_title_is_read_in_every_form_the_labels_read() {
+    for body in [
+        "<d><di:title>The Film</di:title></d>",
+        "<d><name>The Film</name></d>",
+        "<d><x:name>The Film</x:name></d>",
+        "<d><di:name xml:lang=\"en\">The Film</di:name></d>",
+    ] {
+        let mut disc = MemDisc::new();
+        let udf = meta_fs_bytes(&mut disc, &[("bdmt_eng.xml", body.as_bytes().to_vec())]);
+        assert_eq!(
+            Disc::read_meta_title(&mut disc, &udf).as_deref(),
+            Some("The Film"),
+            "{body}"
+        );
+    }
+}

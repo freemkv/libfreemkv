@@ -908,3 +908,20 @@ fn the_unknown_parts_report_is_truncated_only_when_one_is_left_out() {
         assert_eq!(told, Some(want), "{distinct}");
     }
 }
+
+#[test]
+fn a_feature_list_behind_many_strings_is_read() {
+    let junk = b"abcd\0".repeat(70_000);
+    let fpl: &[u8] = b"FPL_Main\0Audio Stream 1\0eng_ACOM_\0";
+    let menu: &[u8] = b"SEG_MainFeature\0spa_AC3_\0";
+    for head in [&b""[..], menu] {
+        let blob = [head, junk.as_slice(), fpl].concat();
+        let got = parse_blob(&blob).expect("labels");
+        let labels: Vec<_> = got
+            .labels
+            .iter()
+            .map(|l| (l.language.as_str(), l.stream_number, l.purpose))
+            .collect();
+        assert_eq!(labels, [("eng", 2, LabelPurpose::Commentary)]);
+    }
+}

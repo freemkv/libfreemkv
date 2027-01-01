@@ -862,3 +862,28 @@ fn merge_takes_the_entry_in_the_streams_own_language() {
     assert_eq!(got.labels[0].name, "English SDH");
     assert_eq!(got.labels[0].qualifier, LabelQualifier::Sdh);
 }
+
+#[test]
+fn an_unknown_stream_type_is_reported() {
+    for (second, unknown) in [
+        ("7,subtitle_sdh,2,eng", Some("subtitle_sdh")),
+        // A row of another kind describes no stream.
+        ("3,video_main,1,eng", None),
+    ] {
+        let body = format!("1,audio_production,1,eng\n{second}\n");
+        let (mut disc, udf) = jar_disc(&[("language_streams.txt", body.as_bytes())]);
+        let (got, events) = crate::testlog::capture(|| parse(&mut disc, &udf));
+        let got = got.expect("labels");
+        assert_eq!(got.labels.len(), 1);
+        assert_eq!(got.confidence, crate::labels::Confidence::High);
+        let told: Vec<_> = events
+            .iter()
+            .filter(|e| e.level == tracing::Level::WARN)
+            .filter_map(|e| e.field("first"))
+            .collect();
+        match unknown {
+            Some(kind) => assert!(told.len() == 1 && told[0].contains(kind), "{events:?}"),
+            None => assert!(told.is_empty(), "{events:?}"),
+        }
+    }
+}

@@ -839,3 +839,89 @@ fn a_replaced_pip_subtitle_is_no_orphan() {
         a.rows
     );
 }
+
+// Mounts `disc` again with the list of the folder at `icb` stated longer than it is: cut short.
+fn cut_list(disc: &mut crate::udf::fixture::MemDisc, icb: u32) -> UdfFs {
+    let at = crate::udf::fixture::PART_START + icb;
+    let mut block = [0u8; 2048];
+    disc.read_sectors(at, 1, &mut block, false).expect("icb");
+    block[56..64].copy_from_slice(&(1u64 << 20).to_le_bytes());
+    disc.put_bytes(at, &block);
+    crate::udf::read_filesystem(disc).expect("fs")
+}
+
+#[test]
+fn a_cut_playlist_folder_hides_orphans() {
+    use super::super::clpi_orphan_tests::build_clpi;
+    use crate::consts::coding_type as c;
+    let clpi = build_clpi(&[(0x1100, c::TRUEHD, "eng"), (0x1200, c::PG, "eng")]);
+    let (mut disc, udf) = audit_disc(
+        &[("00001.clpi", clpi)],
+        &[(
+            "00800.mpls",
+            build_mpls(b"00001", 0x1100, c::TRUEHD, b"eng"),
+        )],
+    );
+    let whole = audit(&mut disc, &udf);
+    assert_eq!(whole.class_counts(), (1, 0, 1, 0), "{:?}", whole.rows);
+    let udf = cut_list(&mut disc, 30);
+    let cut = audit(&mut disc, &udf);
+    assert_eq!(cut.class_counts(), (0, 0, 1, 0), "{:?}", cut.rows);
+}
+
+#[test]
+fn a_cut_clip_folder_gives_no_row_for_an_unlisted_clip() {
+    use super::super::clpi_orphan_tests::{build_clpi, build_mpls_items};
+    use crate::consts::coding_type as c;
+    let listed = [(0x1100, c::TRUEHD, "eng"), (0x1101, c::AC3, "fra")];
+    let (mut disc, udf) = audit_disc(
+        &[("00001.clpi", build_clpi(&[(0x1100, c::TRUEHD, "eng")]))],
+        &[
+            ("00800.mpls", build_mpls_items(&[(b"00001", 7000, &listed)])),
+            (
+                "00801.mpls",
+                build_mpls_items(&[(b"00002", 20, &[(0x1100, c::TRUEHD, "eng")])]),
+            ),
+        ],
+    );
+    let whole = audit(&mut disc, &udf);
+    assert_eq!(whole.class_counts(), (0, 2, 1, 0), "{:?}", whole.rows);
+    let udf = cut_list(&mut disc, 24);
+    let cut = audit(&mut disc, &udf);
+    assert_eq!(cut.class_counts(), (0, 1, 1, 0), "{:?}", cut.rows);
+    let only = cut
+        .rows
+        .iter()
+        .find(|r| r.class() == ClpiVsMplsClass::MplsOnly);
+    assert_eq!(
+        only.map(|r| (r.clip.as_str(), r.pid)),
+        Some(("00001", 0x1101))
+    );
+}
+
+#[test]
+fn a_clip_folder_a_damaged_parent_hides_gives_no_rows() {
+    use super::super::clpi_orphan_tests::build_clpi;
+    use crate::consts::coding_type as c;
+    use crate::udf::fixture::PART_START;
+    let (mut disc, _) = audit_disc(
+        &[("00001.clpi", build_clpi(&[(0x1100, c::TRUEHD, "eng")]))],
+        &[(
+            "00800.mpls",
+            build_mpls(b"00001", 0x1100, c::TRUEHD, b"eng"),
+        )],
+    );
+    // `/BDMV`'s list no longer names CLIPINF, and is cut short.
+    let mut block = [0u8; 2048];
+    disc.read_sectors(PART_START + 21, 1, &mut block, false)
+        .expect("list");
+    let at = block
+        .windows(7)
+        .position(|w| w == b"CLIPINF")
+        .expect("name");
+    block[at..at + 7].copy_from_slice(b"CLIPOLD");
+    disc.put_bytes(PART_START + 21, &block);
+    let udf = cut_list(&mut disc, 20);
+    let a = audit(&mut disc, &udf);
+    assert!(a.rows.is_empty(), "{:?}", a.rows);
+}

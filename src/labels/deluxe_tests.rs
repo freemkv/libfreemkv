@@ -3042,6 +3042,21 @@ fn title_class(tables: &[&[SynStream]], titles: &[(u16, usize)], unread_enum: bo
     cp.into_class("com/bydeluxe/Bind", code)
 }
 
+// `class`, a `title_class` of one table, with store `n` of its array at `indexes[n]`.
+fn with_store_indexes(mut class: Vec<u8>, indexes: &[u8]) -> Vec<u8> {
+    let stores: Vec<usize> = class
+        .windows(4)
+        .enumerate()
+        .filter(|(_, w)| w[0] == DUP && w[1] == BIPUSH && w[3] == NEW)
+        .map(|(i, _)| i + 2)
+        .collect();
+    assert_eq!(stores.len(), indexes.len());
+    for (at, &index) in stores.into_iter().zip(indexes) {
+        class[at] = index;
+    }
+    class
+}
+
 // The Language enum and `bind`, plus the Purpose enum when asked.
 fn title_jar(bind: Vec<u8>, purpose: bool) -> Vec<(&'static str, Vec<u8>)> {
     let mut values = vec!["English", "French", "Spanish", "Dutch"];
@@ -4052,4 +4067,20 @@ fn an_unreadable_class_of_a_rejected_jar_is_not_high_confidence() {
     let r = parse(&mut disc, &udf).expect("deluxe labels");
     assert!(bound(&r, "fra").contains(&(2, Some(0x1101))));
     assert_eq!(r.confidence, super::super::Confidence::Medium);
+}
+
+#[test]
+fn an_array_is_read_in_index_order() {
+    let table: &[SynStream] = &[
+        (0, "French", None),
+        (0, "English", None),
+        (0, "Spanish", None),
+    ];
+    let class = title_class(&[table], &[(800, 0)], false);
+    let bind = with_store_indexes(class, &[1, 0, 2]);
+    let playlist = audio_playlist(b"00001", &ENG_FRA_SPA);
+    let (mut disc, udf) = bd_disc(&title_jar(bind, false), &[("00800.mpls", playlist)]);
+    let r = parse(&mut disc, &udf).expect("deluxe labels");
+    assert!(bound(&r, "eng").contains(&(1, Some(0x1100))));
+    assert!(bound(&r, "fra").contains(&(2, Some(0x1101))));
 }

@@ -953,3 +953,59 @@ fn the_bdjo_walk_reads_a_bounded_amount() {
     assert!(autostart_jar_ids(&mut disc, &udf).is_empty());
     assert!(data_sectors(&disc) <= MAX_SECTORS);
 }
+
+// A jar of `manifest` (with one byte of `damage` flipped, so it fails its CRC check) and a class
+// naming 00801.
+fn jar_with_manifest(manifest: (&str, &[u8]), damage: Option<&[u8]>) -> Vec<u8> {
+    let mut jar = build_jar(&[
+        (manifest.0, manifest.1.to_vec()),
+        ("com/studio/MainXlet.class", build_class(&["00801.mpls"])),
+    ]);
+    if let Some(text) = damage {
+        let at = jar
+            .windows(text.len())
+            .position(|w| w == text)
+            .expect("stored payload");
+        jar[at] ^= 1;
+    }
+    jar
+}
+
+#[test]
+fn an_unreadable_manifest_is_not_replaced_by_a_guess() {
+    let dcx: &[u8] = br#"<dcx><disc><playlist id="00800" name="feature" durs="7000">
+        <audio id="01" lang="eng"/><audio id="02" lang="fra"/></playlist></disc></dcx>"#;
+    let props: &[u8] = b"feature.playlist.id=00800\n";
+    let hint_of = |jars: Vec<(&str, Vec<u8>)>| {
+        let (mut disc, udf) = build_disc(
+            vec![
+                ("00800.mpls", build_mpls(7000, 6)),
+                ("00801.mpls", build_mpls(9000, 6)),
+            ],
+            jars,
+            vec![],
+        );
+        resolve(&mut disc, &udf, &[]).and_then(|h| h.playlist_id)
+    };
+
+    let whole = jar_with_manifest(("00000/dcx.xml", dcx), None);
+    assert_eq!(hint_of(vec![("00000.jar", whole)]), Some(800));
+
+    let damaged = jar_with_manifest(("00000/dcx.xml", dcx), Some(&b"durs="[..]));
+    let (got, events) = crate::testlog::capture(|| hint_of(vec![("00000.jar", damaged.clone())]));
+    assert_eq!(got, None);
+    assert!(
+        events.iter().any(|e| e.level == tracing::Level::WARN
+            && e.field("entry").is_some_and(|v| v.contains("dcx.xml"))),
+        "{events:?}"
+    );
+
+    // A readable manifest in a later jar still answers.
+    let good = build_jar(&[("app.properties", props.to_vec())]);
+    let jars = vec![("00000.jar", damaged), ("00001.jar", good)];
+    assert_eq!(hint_of(jars), Some(800));
+
+    // A `.properties` that cannot be read says nothing of a feature.
+    let damaged = jar_with_manifest(("app.properties", props), Some(&b"feature.playlist"[..]));
+    assert_eq!(hint_of(vec![("00000.jar", damaged)]), Some(801));
+}
