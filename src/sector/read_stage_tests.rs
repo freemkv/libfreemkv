@@ -1479,9 +1479,9 @@ fn mark(lba: u32) -> u8 {
     (lba % 251) as u8 + 1
 }
 
-// Every read touching a sector in `bad` (`[start, end)`) is refused as out of range.
+// Every read touching a sector in a `bad` range (`[start, end)`) is refused as out of range.
 struct RefusedSpan {
-    bad: (u64, u64),
+    bad: Vec<(u64, u64)>,
 }
 
 impl SectorSource for RefusedSpan {
@@ -1493,7 +1493,7 @@ impl SectorSource for RefusedSpan {
         _recovery: bool,
     ) -> crate::error::Result<usize> {
         let (at, end) = (u64::from(lba), u64::from(lba) + u64::from(count));
-        if at < self.bad.1 && self.bad.0 < end {
+        if self.bad.iter().any(|b| at < b.1 && b.0 < end) {
             return Err(out_of_range(lba));
         }
         let bytes = usize::from(count) * 2048;
@@ -1533,10 +1533,148 @@ fn skipping_live(src: Box<dyn SectorSource>, extents: &[(u32, u32)]) -> LiveRead
 #[test]
 fn an_extent_past_the_discs_end_ends_the_walk() {
     let src = RefusedSpan {
-        bad: (100, u64::MAX),
+        bad: vec![(100, u64::MAX)],
     };
     let mut s = skipping_live(Box::new(src), &[(0, 0xFFFF_FFF0)]);
     let ended = (0..1000).any(|_| !s.fill_extents().expect("skipped, not failed"));
     assert!(ended, "still walking after 1000 fills");
     assert_eq!(s.lost_bytes, (0xFFFF_FFF0u64 - 100) * 2048);
+}
+
+// Walk `s` to its end within `fills` chunks: the first `keep` bytes delivered, and how many
+// bytes were delivered in all.
+fn drain(s: &mut LiveRead, fills: usize, keep: usize) -> (Vec<u8>, u64) {
+    let (mut head, mut total) = (Vec::new(), 0u64);
+    for _ in 0..fills {
+        if !s.fill_extents().expect("skipped, not failed") {
+            return (head, total);
+        }
+        let take = s.read_buf.len().min(keep - head.len());
+        head.extend_from_slice(&s.read_buf[..take]);
+        total += s.read_buf.len() as u64;
+    }
+    panic!("still walking after {fills} fills");
+}
+
+// Whether every sector `from..to` of `data` is the one read at `lba` onwards.
+fn holds(data: &[u8], from: usize, to: usize, lba: u32) -> bool {
+    data[from * 2048..to * 2048]
+        .chunks(2048)
+        .zip(lba..)
+        .all(|(sector, at)| sector.iter().all(|&b| b == mark(at)))
+}
+
+#[test]
+fn a_run_of_out_of_range_answers_inside_the_disc_is_read_past() {
+    let src = RefusedSpan {
+        bad: vec![(100, 400)],
+    };
+    let mut s = skipping_live(Box::new(src), &[(0, 1000)]);
+    let (data, total) = drain(&mut s, 2000, 1000 * 2048);
+    assert_eq!(total, 1000 * 2048);
+    assert!(holds(&data, 0, 100, 0));
+    assert!(holds(&data, 400, 1000, 400));
+    assert_eq!(s.lost_bytes, 300 * 2048);
+}
+
+// From its first read past sector 100 this drive refuses 500 commands, then reads all.
+struct WedgedDrive {
+    refusals: Option<u32>,
+}
+
+impl SectorSource for WedgedDrive {
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        recovery: bool,
+    ) -> crate::error::Result<usize> {
+        if self.refusals.is_none() && lba + u32::from(count) > 100 {
+            self.refusals = Some(500);
+        }
+        if let Some(left) = self.refusals.as_mut().filter(|n| **n > 0) {
+            *left -= 1;
+            return Err(out_of_range(lba));
+        }
+        RefusedSpan { bad: Vec::new() }.read_sectors(lba, count, buf, recovery)
+    }
+}
+
+#[test]
+fn a_wedged_drive_that_recovers_is_read_on() {
+    let src = WedgedDrive { refusals: None };
+    let mut s = skipping_live(Box::new(src), &[(0, 3000)]);
+    let (data, total) = drain(&mut s, 5000, 3000 * 2048);
+    assert_eq!(total, 3000 * 2048);
+    assert!(holds(&data, 0, 96, 0));
+    let back = (96..3000)
+        .find(|&i| holds(&data, i, i + 1, i as u32))
+        .expect("the drive recovered");
+    assert!(back < 600, "read again from sector {back}");
+    assert!(holds(&data, back, 3000, back as u32));
+}
+
+#[test]
+fn clips_after_a_missing_one_keep_their_place() {
+    let src = RefusedSpan {
+        bad: vec![(600, u64::MAX)],
+    };
+    let mut s = skipping_live(Box::new(src), &[(500, 10_000), (0, 100)]);
+    let (data, total) = drain(&mut s, 20_000, 10_100 * 2048);
+    assert_eq!(total, 10_100 * 2048);
+    assert!(holds(&data, 0, 100, 500));
+    assert!(holds(&data, 10_000, 10_100, 0));
+    assert_eq!(s.lost_bytes, 9_900 * 2048);
+}
+
+#[test]
+fn a_disc_end_past_odd_answers_keeps_what_reads_between() {
+    let src = RefusedSpan {
+        bad: vec![(100, 400), (1000, u64::MAX)],
+    };
+    let mut s = skipping_live(Box::new(src), &[(0, 100_000)]);
+    let (data, _) = drain(&mut s, 200_000, 1000 * 2048);
+    assert!(holds(&data, 400, 1000, 400));
+    assert_eq!(s.lost_bytes, (100_000 - 1000 + 300) * 2048);
+}
+
+// Every read forced past the cache is refused; the others as `RefusedSpan` has them.
+struct NoForcedReads(RefusedSpan);
+
+impl SectorSource for NoForcedReads {
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        recovery: bool,
+    ) -> crate::error::Result<usize> {
+        self.0.read_sectors(lba, count, buf, recovery)
+    }
+
+    fn read_sectors_fua(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        recovery: bool,
+        fua: bool,
+    ) -> crate::error::Result<usize> {
+        if fua {
+            return Err(out_of_range(lba));
+        }
+        self.read_sectors(lba, count, buf, recovery)
+    }
+}
+
+#[test]
+fn a_control_sector_only_the_cache_serves_ends_nothing() {
+    let src = NoForcedReads(RefusedSpan {
+        bad: vec![(100, u64::MAX)],
+    });
+    let mut s = skipping_live(Box::new(src), &[(0, 1000)]);
+    let (_, total) = drain(&mut s, 2000, 0);
+    assert_eq!(total, 1000 * 2048);
+    assert_eq!(s.lost_bytes, 900 * 2048);
 }

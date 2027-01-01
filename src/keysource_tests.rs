@@ -950,3 +950,24 @@ fn a_clear_title_is_sampled_thinly() {
     assert!(out.is_empty());
     assert!(src.reads.len() <= 256, "{} reads", src.reads.len());
 }
+
+#[test]
+fn a_late_encrypted_clip_is_still_sampled() {
+    let mut src = LoggedSource::new();
+    let extents: Vec<_> = (0..40).map(|i| bd_extent(i * 2000, 400)).collect();
+    let skip = [(0, 39 * 2000)];
+    let format = crate::disc::ContentFormat::BdTs;
+    let out = encrypted_units_outside(&mut src, &extents, format, 8, &skip);
+    assert_eq!(out.len(), 8);
+}
+
+#[test]
+fn a_unit_found_restores_every_probe() {
+    let mut src = LoggedSource::new();
+    let extents: Vec<_> = (0..12).map(|i| bd_extent(i * 2000, 400)).collect();
+    let skip = [(0, 10 * 2000)];
+    let format = crate::disc::ContentFormat::BdTs;
+    encrypted_units_outside(&mut src, &extents, format, 1000, &skip);
+    let after = src.reads.iter().filter(|r| r.0 >= 11 * 2000).count();
+    assert_eq!(after, 8);
+}

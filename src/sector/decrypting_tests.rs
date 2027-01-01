@@ -1749,3 +1749,64 @@ fn the_short_tail_of_a_slipped_file_is_not_blanked() {
     assert!(buf == file, "read apart: the file changed");
     assert_eq!(stage.blanked_units(), 0);
 }
+
+#[test]
+fn packs_of_a_hidden_vob_left_scrambled_are_counted() {
+    use crate::udf::fixture::{DirSpec, MemDisc, PART_START, build_udf_skeleton, file, lay_dir};
+    let files = (1..=45)
+        .map(|n| {
+            file(
+                &format!("VTS_{n:02}_1.VOB"),
+                100 + n,
+                10_000 + n * 10,
+                2048,
+                false,
+            )
+        })
+        .collect();
+    let mut disc = MemDisc::new();
+    build_udf_skeleton(&mut disc, 10);
+    lay_dir(
+        &mut disc,
+        &DirSpec {
+            name: String::new(),
+            icb_lba: 10,
+            dir_data_lba: 20,
+            files,
+            subdirs: vec![],
+        },
+    );
+    // The list's second sector is lost: the VOBs it names get no group.
+    disc.put_bytes(PART_START + 21, &[0; 2048]);
+    let at = PART_START + 50_000;
+    let wire = crate::css::checkable_sectors(&[0x13, 0x9D, 0x51, 0x6A, 0x2C], 1, 1).0;
+    disc.put_bytes(at, &wire);
+    let d = crate::Disc {
+        volume_id: String::new(),
+        meta_title: None,
+        format: crate::DiscFormat::Dvd,
+        capacity_sectors: at + 10,
+        capacity_bytes: u64::from(at + 10) * 2048,
+        layers: 1,
+        titles: Vec::new(),
+        region: crate::disc::DiscRegion::Free,
+        aacs: None,
+        css: None,
+        encrypted: true,
+        aacs_error: None,
+        css_error: None,
+        layer_map: None,
+        content_format: crate::ContentFormat::MpegPs,
+    };
+    let keys = DecryptKeys::Css {
+        title_key: [0x42, 0x13, 0x37, 0xBE, 0xEF],
+    };
+    let mut reader = DecryptingSectorSource::new(disc, keys)
+        .with_disc_css(&d, None)
+        .unwrap();
+    let mut buf = vec![0u8; 2048];
+    reader.read_sectors(at, 1, &mut buf, false).unwrap();
+    assert!(buf == wire, "no key may garble it");
+    assert_eq!(reader.blanked_units(), 1);
+    assert_eq!(reader.blanked_bytes(), 2048);
+}

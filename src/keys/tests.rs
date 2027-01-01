@@ -4736,3 +4736,47 @@ fn a_source_with_base_keys_but_no_segment_keys_is_no_missing_entry() {
         "{steps:?}"
     );
 }
+
+#[test]
+fn a_request_that_needs_no_thin_piece_holds_none() {
+    let mut fx = fixture(
+        &[
+            stream(1, 3, Some(K2)),
+            stream(2, 3, Some(K2)),
+            stream(3, 8, Some(K2)),
+        ],
+        2,
+        &[&[0, 1], &[1, 2]],
+    );
+    // The first title is the larger one: its thin piece is looked at first.
+    fx.disc.titles[0].size_bytes = 1 << 30;
+    let calls = Calls::default();
+    resolve(
+        &fx,
+        KeyScope::Titles(vec![0, 1]),
+        &[Spec::online(&[K2], &calls)],
+    )
+    .unwrap();
+    let asked = calls.of("online");
+    assert_eq!(asked.len(), 1);
+    let thin: Vec<Vec<u8>> = (0..3).map(|u| fx.raw(fx.unit(0, u), 1)).collect();
+    assert!(asked[0].units.iter().all(|u| !thin.contains(u)));
+}
+
+#[test]
+fn a_good_pack_in_two_windows_still_outweighs_a_damaged_one() {
+    // Pack 2101 lies in the first two proof windows, pack 1001 in the first only.
+    let packs = hd_windowed_packs(&[], |i| i == 1001 || i == 2101);
+    let mut fx = hddvd_fx(packs, 1, &[(0, 4098, K1)]);
+    let at = (fx.file(0).0 as usize + 1001) * 2048;
+    fx.img.image[at + 1800] ^= 1;
+    let calls = Calls::default();
+    let set = resolve(
+        &fx,
+        KeyScope::Titles(vec![0]),
+        &[Spec::keydb(&[K1], &calls)],
+    )
+    .expect("the key opens more than it fails");
+    assert_eq!(set.0.key_nums, [1]);
+    assert!(!set.status().best_effort);
+}

@@ -399,3 +399,58 @@ fn a_slipped_clear_stream_is_not_refused() {
     stage.read_to_end(&mut out).expect("clear TS is not E7022");
     assert!(out == file, "the stream changed");
 }
+
+// `slipped_ts` one offset at a time: the form it must agree with.
+fn slipped_one_offset_at_a_time(chunk: &[u8]) -> bool {
+    const PKT: usize = BD_SOURCE_PACKET_BYTES;
+    let synced = |from: usize| {
+        chunk
+            .iter()
+            .skip(from + 4)
+            .step_by(PKT)
+            .filter(|&&b| b == 0x47)
+            .count()
+    };
+    let live = chunk
+        .chunks(PKT)
+        .filter(|p| p.iter().any(|&b| b != 0))
+        .count();
+    let on = synced(0);
+    (1..PKT)
+        .map(synced)
+        .any(|off| off >= crate::keys::evidence::MIN_CLEAR_SYNCS && (on + off) * 2 >= live)
+}
+
+#[test]
+fn slipped_ts_matches_the_plain_form() {
+    let mut cases = Vec::new();
+    for len in [0, 3, 5, 191, 193, 2048, 6144] {
+        let clean: Vec<u8> = (0..len + 192)
+            .map(|i| if i % 192 == 4 { 0x47 } else { 0x11 })
+            .collect();
+        for by in 0..192 {
+            let moved = clean[by..by + len].to_vec();
+            // Slipped from its middle on, and with a zero tail.
+            let mut half = clean[..len].to_vec();
+            half[len / 2..].copy_from_slice(&moved[len / 2..]);
+            let mut tail = moved.clone();
+            tail[len * 2 / 3..].fill(0);
+            cases.extend([moved, half, tail]);
+        }
+        let random = noise(len);
+        for every in [2, 8, 64] {
+            let mut dense = random.clone();
+            dense.iter_mut().step_by(every).for_each(|b| *b = 0x47);
+            cases.push(dense);
+        }
+        cases.push(vec![0x47; len]);
+        cases.push(random);
+    }
+    let mut slipped = 0;
+    for case in &cases {
+        let want = slipped_one_offset_at_a_time(case);
+        assert_eq!(slipped_ts(case), want, "{} bytes", case.len());
+        slipped += usize::from(want);
+    }
+    assert!(slipped > 100 && slipped < cases.len(), "{slipped}");
+}
