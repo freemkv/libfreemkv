@@ -588,7 +588,7 @@ impl<'a> Sampler<'a> {
 
 // Fewest synced packets that show clear TS in a unit that is not whole (`whole_ts`): a short tail
 // padded with zero packets is clear too, as ciphertext has no zero packet.
-const MIN_CLEAR_SYNCS: usize = 9;
+pub(crate) const MIN_CLEAR_SYNCS: usize = 9;
 
 /// Whether `unit` is clear BD-TS whatever its CPI flag says (KS-2): its packets are synced, half
 /// the non-zero ones at least and no fewer than [`MIN_CLEAR_SYNCS`] unless all the others are

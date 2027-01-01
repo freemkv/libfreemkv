@@ -127,13 +127,15 @@ impl Arrival {
     /// Prove and decrypt the lazy-piece units of `buf`, read at `lba` on the unit grid.
     /// Keyed pieces are left to the key map; segment units are untouched, and so are clear
     /// units, but for a stale CPI flag, which is cleared. Returns how many damaged units it
-    /// blanked (see [`unopened`](Self::unopened)).
+    /// blanked (see [`unopened`](Self::unopened)). With `only`, units outside those ranges are
+    /// left as they are.
     pub(crate) fn process(
         &self,
         inner: &mut dyn SectorSource,
         lba: u32,
         buf: &mut [u8],
         unit_keys: &[(u32, [u8; 16])],
+        only: Option<&[(u32, u32)]>,
     ) -> Result<usize> {
         if self.spans.is_empty() {
             return Ok(0);
@@ -145,6 +147,9 @@ impl Arrival {
         let mut jobs: Vec<Option<usize>> = vec![None; n_units];
         for (u, job) in jobs.iter_mut().enumerate() {
             let at = lba.saturating_add(u as u32 * UNIT as u32);
+            if only.is_some_and(|r| !crate::decrypt::span_in_content_ranges(at, UNIT as u32, r)) {
+                continue;
+            }
             let Some(span) = self.span_at(at) else {
                 continue;
             };
