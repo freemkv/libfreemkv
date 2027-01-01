@@ -342,6 +342,24 @@ pub trait PesSink: Send {
     }
 }
 
+// The body of a `finish()` that must not run twice: `run` the first time, then the same outcome
+// again, a failure as `StreamClosed`. `ended` is where the sink records it.
+pub(crate) fn finish_once<S>(
+    sink: &mut S,
+    ended: fn(&mut S) -> &mut Option<bool>,
+    run: fn(&mut S) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if let Some(ok) = *ended(sink) {
+        return ok
+            .then_some(())
+            .ok_or_else(|| crate::error::Error::StreamClosed.into());
+    }
+    *ended(sink) = Some(true);
+    let r = run(sink);
+    *ended(sink) = Some(r.is_ok());
+    r
+}
+
 /// Wraps any output sink and counts bytes written.
 ///
 /// The mux driver wraps every sink in it: `MuxOutcome::bytes_written` and

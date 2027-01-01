@@ -248,9 +248,8 @@ pub struct Mp4Sink<W: Write + Seek> {
     hole_start: u64,
     /// Reserved hole size in bytes (`moov` + trailing `free` padding go here).
     reserve: u64,
-    finished: bool,
-    /// `finish()` ran and failed: a retry must not report success.
-    failed: bool,
+    /// Whether `finish()` succeeded, once it ran: a retry must not report success.
+    ended: Option<bool>,
     /// The create-time (pre-mux) plan, kept so [`Self::final_report`] can hand
     /// back a report that matches the FILE rather than the prediction.
     plan: FitReport,
@@ -414,8 +413,7 @@ impl<W: Write + Seek> Mp4Sink<W> {
             mdat_payload: 0,
             hole_start,
             reserve,
-            finished: false,
-            failed: false,
+            ended: None,
             plan: report,
             excluded: super::ps::UnstoredExtensions::new(title, "MP4"),
             timeline: crate::mux::timeline::TimelineContinuity::with_clips(&title.clips),
@@ -591,7 +589,7 @@ impl<W: Write + Seek> Mp4Sink<W> {
 
 impl<W: Write + Seek + Send> PesSink for Mp4Sink<W> {
     fn write(&mut self, frame: &PesFrame) -> io::Result<()> {
-        if self.finished {
+        if self.ended.is_some() {
             return Err(crate::error::Error::StreamClosed.into());
         }
         if self.excluded.drop_frame(frame.track) {
@@ -681,17 +679,8 @@ impl<W: Write + Seek + Send> PesSink for Mp4Sink<W> {
     }
 
     fn finish(&mut self) -> io::Result<()> {
-        if self.finished {
-            return match self.failed {
-                true => Err(crate::error::Error::StreamClosed.into()),
-                false => Ok(()),
-            };
-        }
-        self.finished = true;
         // Not re-run on retry: the drops would be recorded twice.
-        let r = self.finish_inner();
-        self.failed = r.is_err();
-        r
+        crate::pes::finish_once(self, |s| &mut s.ended, Self::finish_inner)
     }
 
     fn info(&self) -> &DiscTitle {
