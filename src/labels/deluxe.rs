@@ -1471,6 +1471,12 @@ impl<'a> BindingDecoder<'a> {
                     self.lost_sync(insn);
                     StackVal::Unknown
                 } else if let Some((kind, ordinal)) = self.master.resolve(m.class_name, m.name) {
+                    // No text for it: the enum's fields and texts do not line up.
+                    if matches!(kind, "Language" | "Purpose")
+                        && self.master.value(kind, ordinal).is_none()
+                    {
+                        self.lost_sync(insn);
+                    }
                     StackVal::EnumRef { kind, ordinal }
                 } else if m.descriptor.starts_with('[')
                     && m.class_name.len() <= MAX_NAME_BYTES
