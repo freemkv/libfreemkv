@@ -1231,3 +1231,45 @@ fn a_late_title_key_that_fails_on_the_packs_in_hand_is_refused() {
     let r = reader.read_sectors(PAST_SAMPLE, 4, &mut buf, false);
     assert!(matches!(r, Err(Error::CssKeyMissing)), "{r:?}");
 }
+
+// Its sample is clear and the disc's scan budget is spent before it: the scrambled packs the
+// sample meets still take the key a later title set cracks.
+#[test]
+fn a_crib_less_set_past_the_budget_takes_another_sets_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let video = dir.path().join("VIDEO_TS");
+    std::fs::create_dir(&video).unwrap();
+    let clear = std::fs::File::create(video.join("VTS_01_1.VOB")).unwrap();
+    clear.set_len(u64::from(PAST_SAMPLE) * 2048).unwrap();
+    drop(clear);
+    let (wire, plain) = crate::css::checkable_sectors(&A, 8, 2);
+    let mut late = vec![0; 2048 * 2048];
+    late[1133 * 2048..1141 * 2048].copy_from_slice(&wire);
+    std::fs::write(video.join("VTS_02_1.VOB"), late).unwrap();
+    std::fs::write(video.join("VTS_03_1.VOB"), title_vob(&A, 1).0).unwrap();
+    let mut image = crate::DirImage::open(dir.path()).unwrap();
+    let fs = crate::udf::read_filesystem(&mut image).unwrap();
+    let lba = fs
+        .file_extents(&mut image, "/VIDEO_TS/VTS_02_1.VOB")
+        .unwrap()[0]
+        .0;
+    let mut css = DiscKeys::new(&fs, &mut image, None).unwrap();
+    let mut buf = vec![0; plain.len()];
+    image.read_sectors(lba + 1133, 8, &mut buf, false).unwrap();
+    css.decrypt(lba + 1133, &mut buf, &mut DecryptKeys::None)
+        .unwrap();
+    assert!(buf == plain);
+}
+
+// The key found further on is for the ciphertext beside the stray bits, which no key opens.
+#[test]
+fn a_stray_pack_does_not_hide_a_files_ciphertext() {
+    let mut css = disc_keys(&[&[(10, 2)]]);
+    css.groups[0].keys = DecryptKeys::None;
+    let (wire, plain) = sector(&B, false);
+    let stray = stray_packs()[..2048].to_vec();
+    let mut buf = [stray, wire].concat();
+    css.decrypt_scanning(10, &mut buf, &mut DecryptKeys::None, &mut |_| Ok(Some(B)))
+        .unwrap();
+    assert!(buf[2048..] == plain);
+}
