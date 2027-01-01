@@ -2388,3 +2388,18 @@ fn a_look_back_does_not_read_a_failed_sector_again() {
     let covering = covering.filter(|&&(l, n)| covers(l, n, 20)).count();
     assert_eq!(covering, 2, "{:?}", dec.inner().reads);
 }
+
+// A marked pack that reads as plain shows stale marks: nothing unjudged is lost after it.
+#[test]
+fn stale_marks_keep_unjudged_packs() {
+    let mut data = hd_av_clip(20, &[0], |i| i == 1 || i == 2).0;
+    for i in 1..20 {
+        data[i * 2048 + 0x14] |= 0x10;
+    }
+    data[2 * 2048 + 1800] ^= 1;
+    let mut dec = keyless_hd_reader(data.clone());
+    hd_read(&mut dec, 0, 2).unwrap();
+    let got = hd_read(&mut dec, 2, 18).unwrap();
+    assert!(packs(&got, 1, 17) == packs(&data, 3, 17));
+    assert_eq!(dec.blanked_bytes(), 2048);
+}
