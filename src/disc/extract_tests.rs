@@ -1362,20 +1362,8 @@ fn a_scrambled_vts_that_cannot_be_cracked_fails_instead_of_borrowing_a_key() {
         lfsr::scramble_sector(&key_1, &mut scrambled);
         (plain, scrambled)
     };
-    // Scrambled — pack header and 0x14 flag set, so the scan SEES ciphertext —
-    // but the cleartext region has no periodic run, so no key is recoverable.
-    let uncrackable = {
-        let mut sect = vec![0u8; 2048];
-        sect[0x00..0x04].copy_from_slice(&[0x00, 0x00, 0x01, 0xBA]);
-        sect[4] = 0x44; // '01': a 13818-1 pack
-        sect[0x14] = 0x10;
-        crate::css::dvd_pack_header(&mut sect, 0xE0);
-        for (i, b) in sect.iter_mut().enumerate().skip(0x59) {
-            // Non-repeating, so no run of any period survives to 0x80.
-            *b = (i as u8).wrapping_mul(37).wrapping_add(11);
-        }
-        sect
-    };
+    // Ciphertext with no periodic run before 0x80, so no key can be recovered.
+    let uncrackable = crate::css::checkable_sectors(&[0x13, 0x9D, 0x51, 0x6A, 0x2C], 4, 1).0;
 
     let root = DirSpec {
         name: String::new(),
@@ -3203,13 +3191,7 @@ impl SectorSource for FirstReadFails {
 // no crib or recovered key opens, is refused rather than written scrambled.
 #[test]
 fn a_scrambled_vob_set_with_no_proven_key_is_still_refused() {
-    let mut pack = vec![0u8; 2048];
-    pack[0x14] = 0x10;
-    crate::css::dvd_pack_header(&mut pack, 0xE0);
-    for (i, b) in pack.iter_mut().enumerate().skip(0x59) {
-        *b = (i as u8).wrapping_mul(37).wrapping_add(11);
-    }
-    assert!(crate::css::scrambled_at(&pack).is_some());
+    let pack = crate::css::checkable_sectors(&[0x13, 0x9D, 0x51, 0x6A, 0x2C], 4, 1).0;
     let (disc, d) = live_dvd(vec![file("VTS_01_1.VOB", 30, 5000, pack, false)]);
     let at = PART_START + 5000;
     let mut src = FirstReadFails {
