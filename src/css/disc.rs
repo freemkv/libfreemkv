@@ -5,6 +5,7 @@ use crate::decrypt::DecryptKeys;
 use crate::disc::Extent;
 use crate::error::{Error, Result};
 use crate::halt::Halt;
+use crate::keys::evidence::fatal_read_of;
 use crate::sector::SectorSource;
 use crate::udf::{DirEntry, MAX_WALK_RANGES, UdfFs};
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,7 +32,34 @@ struct Group {
 
 pub(crate) struct DiscKeys {
     groups: Vec<Group>,
+    // Set when the disc's file list is incomplete: sectors no file owns may be a hidden VOB's.
+    hidden: Option<Hidden>,
+    // Marked packs left scrambled since the last [`DiscKeys::take_unopened`].
+    unopened: u64,
 }
+
+// What is known of the sectors no listed file owns.
+struct Hidden {
+    // The key that last opened such packs, and the end of the gap it opened.
+    key: Option<([u8; 5], u64)>,
+    // A key scan has looked at the sectors below this one.
+    scanned_to: u64,
+    // The end of the disc: no scan runs past it.
+    end: u64,
+}
+
+impl Default for Hidden {
+    fn default() -> Self {
+        Self {
+            key: None,
+            scanned_to: 0,
+            end: u64::MAX,
+        }
+    }
+}
+
+// What a file whose extents cannot be read counts against the walk limit.
+const FAILED_WALK: usize = 64;
 
 impl DiscKeys {
     /// One key group per VOB file set: a VTS's title VOBs (`VTS_xx_1..9`) share one, its menu VOB
@@ -62,6 +90,7 @@ impl DiscKeys {
         let mut pending = Vec::new();
         let mut titles = BTreeMap::new();
         let mut listed = 0usize;
+        let mut unlisted = fs.listing_incomplete();
         // Sectors the crack scans of all groups share.
         let mut left = super::MAX_TRIES;
         // ICBs already owned: an alias (any name, any group) adds no second owner.
@@ -93,7 +122,24 @@ impl DiscKeys {
                 if halt.is_some_and(|h| h.is_cancelled()) {
                     return Err(Error::Halted);
                 }
-                let extents = fs.extents_abs_at(reader, entry.meta_lba)?;
+                let extents = match fs.extents_abs_at(reader, entry.meta_lba) {
+                    Ok(extents) => extents,
+                    Err(e) if fatal_read_of(reader, &e) => return Err(e),
+                    // Its bytes sit in the File Entry itself: no sector to key.
+                    Err(Error::UdfEmbeddedData) => continue,
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "freemkv::css",
+                            file = %entry.name,
+                            code = e.code(),
+                            "css: VOB cannot be located; its sectors are keyed only if a key verifies"
+                        );
+                        unlisted = true;
+                        // A walk that fails may have read its whole chain.
+                        listed += FAILED_WALK;
+                        Vec::new()
+                    }
+                };
                 // Holes count too: a crafted disc can list nothing else.
                 listed += extents.len();
                 if listed > MAX_WALK_RANGES {
@@ -145,7 +191,28 @@ impl DiscKeys {
             );
             groups[i].keys = DecryptKeys::Css { title_key };
         }
-        Ok(Self { groups })
+        if fs.listing_incomplete() {
+            tracing::warn!(target: "freemkv::css", "css: the file list is incomplete; packs of a VOB it hides are keyed only if a key verifies");
+        }
+        Ok(Self {
+            groups,
+            hidden: unlisted.then(Hidden::default),
+            unopened: 0,
+        })
+    }
+
+    // No key scan reads past the disc's last sector; 0 is an unknown capacity.
+    pub(crate) fn end_at(&mut self, sectors: u32) {
+        if sectors != 0
+            && let Some(hidden) = self.hidden.as_mut()
+        {
+            hidden.end = u64::from(sectors);
+        }
+    }
+
+    // Marked packs of hidden VOBs left scrambled since the last call.
+    pub(crate) fn take_unopened(&mut self) -> u64 {
+        std::mem::take(&mut self.unopened)
     }
 
     /// Every VOB file's sectors as sorted, merged `(start_lba, sector_count)` ranges:
@@ -249,6 +316,10 @@ impl DiscKeys {
                     }
                     &mut self.groups[i].keys
                 }
+                None if self.hidden.is_some() => {
+                    self.decrypt_hidden(at, run, fallback, scan)?;
+                    continue;
+                }
                 None => &mut *fallback,
             };
             crate::decrypt::decrypt_sectors(run, keys, 0)?;
@@ -328,6 +399,74 @@ impl DiscKeys {
         if let Some(title_key) = key {
             self.groups[i].keys = DecryptKeys::Css { title_key };
         }
+        Ok(())
+    }
+
+    // `run`, read at `at`, belongs to no listed file of a disc with an incomplete file list. Its
+    // marked packs take a key only when no check speaks against it; else they stay as they are,
+    // still marked scrambled, and counted.
+    fn decrypt_hidden(
+        &mut self,
+        at: u32,
+        run: &mut [u8],
+        fallback: &DecryptKeys,
+        scan: &mut KeyScan<'_>,
+    ) -> Result<()> {
+        let marks = Marks::of(run);
+        if marks.none() || marks.verdict() == Verdict::Pass {
+            return Ok(());
+        }
+        let from = u64::from(at);
+        let (_, next_owner) = self.owner_until(from);
+        let Some(hidden) = self.hidden.as_mut() else {
+            return Ok(());
+        };
+        let end = next_owner.min(hidden.end);
+        let verifies = |k: &[u8; 5]| verify_key(k, run.chunks(2048)) == Verdict::Pass;
+        // Past the gap it opened, a key must verify: not failing there is no evidence.
+        let carried = hidden.key.filter(|(k, until)| {
+            if from < *until {
+                fits(k, run)
+            } else {
+                verifies(k)
+            }
+        });
+        let mut key = carried
+            .map(|(k, _)| k)
+            .or_else(|| super::crack_buffer(run).flatten())
+            .or_else(|| {
+                css_key(fallback)
+                    .into_iter()
+                    .chain(self.groups.iter().filter_map(|g| css_key(&g.keys)))
+                    .find(verifies)
+            });
+        let mut scanned = false;
+        if key.is_none() && from >= hidden.scanned_to && from < end {
+            let n = (end - from).min(u64::from(super::MAX_TRIES)) as u32;
+            let gap = [Extent {
+                start_lba: at,
+                sector_count: n,
+            }];
+            key = scan(&gap)?.filter(|k| fits(k, run));
+            hidden.scanned_to = from + u64::from(n);
+            scanned = true;
+        }
+        let Some(title_key) = key else {
+            if scanned {
+                tracing::warn!(target: "freemkv::css", lba = at, "css: packs of a VOB missing from the file list yield no key; they stay scrambled");
+            }
+            // Stray bits on a disc with no sign of CSS are no loss.
+            if marks.scrambled()
+                || css_key(fallback).is_some()
+                || self.groups.iter().any(|g| css_key(&g.keys).is_some())
+            {
+                self.unopened += marks.sealed();
+            }
+            return Ok(());
+        };
+        let mut keys = DecryptKeys::Css { title_key };
+        crate::decrypt::decrypt_sectors(run, &mut keys, 0)?;
+        hidden.key = css_key(&keys).map(|k| (k, end));
         Ok(())
     }
 }

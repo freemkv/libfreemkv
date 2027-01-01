@@ -47,6 +47,8 @@ fn disc_keys(spans: &[&[(u32, u32)]]) -> DiscKeys {
                 scan_below: u64::MAX,
             })
             .collect(),
+        hidden: None,
+        unopened: 0,
     }
 }
 
