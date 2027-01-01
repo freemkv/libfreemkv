@@ -368,6 +368,9 @@ thread_local! {
 /// this without a clean boundary we resync rather than stall or balloon.
 const MAX_AU_BYTES: usize = 65536;
 
+// Most EXSS headers walked for one unit: nExtSSIndex is 2 bits, so a real one has at most 4.
+const MAX_EXSS_PER_AU: usize = 16;
+
 // Chained core-less EXSS frames needed to enter EXSS-only mode, so the orphan
 // extensions of one or two lost leading cores in a DTS-HD MA/HRA stream can't.
 const EXSS_ONLY_MIN_CHAIN: usize = 3;
@@ -768,6 +771,7 @@ fn next_core_boundary(buf: &[u8], core_size: usize) -> NextCore {
     }
     let mut pos = exss_start(buf, core_size);
     let ext = pos;
+    let mut hops = 0;
     loop {
         if buf.len() < pos + SYNCWORD_BYTES {
             return NextCore::NeedMore; // need a syncword to identify the next chunk
@@ -781,6 +785,11 @@ fn next_core_boundary(buf: &[u8], core_size: usize) -> NextCore {
                         return NextCore::NeedMore; // extension not fully buffered
                     }
                     pos += sz; // skip the whole extension substream precisely
+                    hops += 1;
+                    // Crafted headers can chain far: not walked again for every unit.
+                    if hops > MAX_EXSS_PER_AU {
+                        return scan_for_next_core(buf, ext, false);
+                    }
                 }
                 // No access unit is that large: the header is damaged, and so is the region.
                 Some(sz) if sz > MAX_AU_BYTES => return scan_for_next_core(buf, ext, false),
