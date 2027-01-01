@@ -453,3 +453,42 @@ fn a_keyed_copy_writes_the_plaintext_image() {
     write_image(&mut r, &dest, cap, &Ctx::default()).expect("copy");
     assert!(std::fs::read(&dest).unwrap() == want, "start {start}");
 }
+
+// A Stop that lands after the last batch ends the final flush as a Stop, keeping the file.
+#[test]
+fn a_stop_after_the_last_batch_ends_the_flush_as_stopped() {
+    let td = tempfile::tempdir().unwrap();
+    let dest = td.path().join("stopped.iso");
+    let mut src = PatternSource {
+        sectors: 4,
+        short_after: None,
+    };
+    let halt = crate::halt::Halt::new();
+    let stop = halt.clone();
+    let ctx = Ctx::new(halt).with_events(std::sync::Arc::new(move |e: &Event<'_>| {
+        if matches!(e, Event::BytesWritten { .. }) {
+            stop.cancel();
+        }
+    }));
+    let r = write_image(&mut src, &dest, 4, &ctx);
+    assert!(matches!(r, Err(Error::Halted)), "{r:?}");
+    assert!(dest.exists(), "a Stop keeps the file");
+}
+
+// Cleanup removes the image that was written, not the symlink naming it.
+#[cfg(unix)]
+#[test]
+fn a_failed_copy_removes_the_file_it_wrote_not_the_link() {
+    let td = tempfile::tempdir().unwrap();
+    let real = td.path().join("real.iso");
+    let link = td.path().join("link.iso");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let mut src = PatternSource {
+        sectors: 4096,
+        short_after: Some(2048),
+    };
+    let r = write_image(&mut src, &link, 4096, &Ctx::default());
+    assert!(matches!(r, Err(Error::ShortImageRead { .. })), "{r:?}");
+    assert!(std::fs::symlink_metadata(&link).is_ok(), "the link is gone");
+    assert!(!real.exists(), "the truncated image was left behind");
+}

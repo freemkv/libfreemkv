@@ -419,6 +419,22 @@ mod tests {
         assert_eq!(std::fs::read(dst).unwrap(), b"old");
     }
 
+    // `MoveFileExW` needs the verbatim prefix past MAX_PATH; std adds it for its own calls.
+    #[test]
+    #[cfg(windows)]
+    fn a_path_past_max_path_is_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut deep = dir.path().to_path_buf();
+        for _ in 0..3 {
+            deep.push("x".repeat(90));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let (src, dst) = (deep.join("src"), deep.join("dst"));
+        std::fs::write(&src, b"bytes").unwrap();
+        super::no_replace(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"bytes");
+    }
+
     #[test]
     #[cfg(unix)]
     fn dangling_symlink_is_a_collision() {

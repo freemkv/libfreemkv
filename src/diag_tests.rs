@@ -269,3 +269,47 @@ fn cell_row_shows_raw_byte_and_verdict() {
     assert!(row.contains("keep(feature-body)"), "{row}");
     assert!(!row.contains("keep(plain-feature)"), "{row}");
 }
+
+// The dump gives the DVD lowering's verdict: other angles of a block are dropped.
+#[test]
+fn the_dump_marks_other_angles_dropped() {
+    let cells = [0x00u8, 0x50, 0x90, 0xD0, 0x00]
+        .iter()
+        .zip(0u32..)
+        .map(|(&category, i)| crate::ifo::DvdCell {
+            first_sector: i * 10,
+            last_sector: i * 10 + 9,
+            category,
+            duration_secs: 10.0,
+        })
+        .collect();
+    let title = crate::ifo::DvdTitle {
+        chapters: 1,
+        duration_secs: 50.0,
+        cells,
+        chapter_times: vec![0.0],
+        palette: None,
+        ast_ctl: [0; 8],
+        spst_ctl: [0; 32],
+        vts_title_num: 1,
+        pgcs: 1,
+        ptt_programs: None,
+        sequential: true,
+        truncated: false,
+        mapped: true,
+        reach: None,
+    };
+    let ((), events) = crate::testlog::capture(|| dump_dvd_cells(1, 1, &title));
+    for (idx, want) in ["keep(", "keep(", "DROP(", "DROP(", "keep("]
+        .iter()
+        .enumerate()
+    {
+        let tag = format!("tag=dvd.cell idx={idx} ");
+        let row = events
+            .iter()
+            .map(|e| e.message())
+            .find(|m| m.contains(&tag))
+            .expect("a row per cell");
+        assert!(row.contains(want), "{row}");
+    }
+}

@@ -405,3 +405,57 @@ fn wait_after_timeout_degrades_never_fails() {
     p.finalize();
     assert!(p.error().is_none(), "a timeout is never an error");
 }
+
+// A wait near the 30 s bound must stop the growth: a bigger chunk would not finish inside it.
+#[test]
+fn slow_waits_do_not_grow_the_chunk() {
+    let (_f, mut p) = local_pipeline(32 * 1024 * 1024);
+    for _ in 0..ADAPTIVE_WINDOW {
+        p.record_wait(4000);
+    }
+    assert_eq!(p.chunk_bytes, 32 * 1024 * 1024);
+}
+
+// A timeout in `finalize` degrades like one at a boundary, down to the chunk floor.
+#[test]
+fn a_finalize_timeout_lowers_the_chunk_too() {
+    let (_f, mut p) = local_pipeline(64 * 1024 * 1024);
+    p.wait_op = slow_wait;
+    p.wait_timeout = Duration::from_millis(30);
+    p.note_progress(4096);
+    p.finalize();
+    assert!(p.skip_wait(), "a timed-out WAIT_AFTER degrades");
+    assert_eq!(p.chunk_bytes, CHUNK_BYTES_MIN);
+}
+
+fn late_eio_wait(_fd: RawFd, _off: u64, _len: u64) -> i32 {
+    std::thread::sleep(Duration::from_millis(200));
+    libc::EIO
+}
+
+// A WAIT_AFTER that reports after its caller gave up consumed the file's error state.
+#[test]
+fn a_late_wait_error_is_still_latched() {
+    let (_f, mut p) = local_pipeline(CHUNK_BYTES_MIN);
+    p.wait_op = late_eio_wait;
+    p.wait_timeout = Duration::from_millis(30);
+    p.note_progress(CHUNK_BYTES_MIN);
+    p.note_progress(2 * CHUNK_BYTES_MIN);
+    assert!(p.skip_wait(), "the wait timed out");
+    let end = Instant::now() + Duration::from_secs(5);
+    while p.error().is_none() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(p.error().and_then(|e| e.raw_os_error()), Some(libc::EIO));
+}
+
+// A seek must not forget the tail it leaves: `finalize` waits on it.
+#[test]
+fn finalize_waits_on_a_tail_left_by_a_seek() {
+    let (_f, mut p) = local_pipeline(CHUNK_BYTES_MIN);
+    p.wait_op = failing_wait;
+    p.note_progress(4096);
+    p.handle_seek(0);
+    p.finalize();
+    assert_eq!(p.error().and_then(|e| e.raw_os_error()), Some(libc::EIO));
+}

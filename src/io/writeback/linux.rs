@@ -164,6 +164,13 @@ impl WritebackPipeline {
         self.wb_errno.get_or_insert(errno);
     }
 
+    // Replace the `WAIT_AFTER` syscall and its bound, for tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn inject_wait(&mut self, op: fn(RawFd, u64, u64) -> i32, timeout: Duration) {
+        self.wait_op = op;
+        self.wait_timeout = timeout;
+    }
+
     // Latch possible data loss; an "unsupported call" errno is only a warning.
     fn latch_error(&mut self, errno: i32, off: u64, len: u64) {
         if !is_writeback_errno(errno) {

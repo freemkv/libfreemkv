@@ -818,6 +818,15 @@ fn aacs_read_on_wrong_unit_grid_is_blanked_not_e7013() {
 
 // A file at FILE_LBA of `units` units under one key; `damaged` units have a garbage seed.
 fn damaged_file_source(units: u32, damaged: &[u32]) -> DecryptingSectorSource<MisalignedFile> {
+    damaged_file_source_mapped(units, damaged, units)
+}
+
+// The same, with a key map over the first `mapped` units only.
+fn damaged_file_source_mapped(
+    units: u32,
+    damaged: &[u32],
+    mapped: u32,
+) -> DecryptingSectorSource<MisalignedFile> {
     let key = [0x5Au8; 16];
     let mut data = Vec::new();
     for u in 0..units {
@@ -831,7 +840,7 @@ fn damaged_file_source(units: u32, damaged: &[u32]) -> DecryptingSectorSource<Mi
         unit_keys: vec![(0, key)],
         format: crate::disc::ContentFormat::BdTs,
     };
-    let end = FILE_LBA + units * 3;
+    let end = FILE_LBA + mapped * 3;
     let map = Arc::new(crate::decrypt::AacsKeyMap::from_ranges(vec![(
         FILE_LBA, end, 0,
     )]));
@@ -1483,4 +1492,22 @@ fn an_hd_stretch_stays_in_its_extent() {
     assert!(hd_read(&mut dec, 0, 12).unwrap() == want);
     assert_eq!(dec.blanked_units(), 0);
     assert_eq!(dec.inner().reads, [(0, 12)], "nothing past the extent");
+}
+
+// A read that fails returns no bytes, so nothing in it was blanked.
+#[test]
+fn a_failed_read_counts_no_blanked_unit() {
+    let mut dec = damaged_file_source_mapped(3, &[0], 2);
+    let r = read_units(&mut dec, 0, 3);
+    assert!(matches!(r, Err(crate::error::Error::DecryptFailed)));
+    assert_eq!(dec.blanked_units(), 0);
+}
+
+// A unit that ends one read and starts the next (widened onto the grid) is one unit.
+#[test]
+fn a_damaged_unit_two_adjacent_reads_share_is_counted_once() {
+    let mut dec = damaged_file_source(4, &[1]);
+    read_units(&mut dec, 0, 2).unwrap();
+    read_units(&mut dec, 1, 2).unwrap();
+    assert_eq!(dec.blanked_units(), 1);
 }

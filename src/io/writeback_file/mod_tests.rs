@@ -450,3 +450,113 @@ fn a_local_drive_gets_minutes_to_answer_a_flush() {
     );
     assert!(w.timing.stall * 2 < join, "{:?}", w.timing.stall);
 }
+
+// With no flusher and the only wait timed out, `flush` must still give a verdict.
+#[cfg(target_os = "linux")]
+#[test]
+fn flush_after_a_timed_out_wait_still_gives_a_verdict() {
+    struct EioFinish;
+    impl FlushOps for EioFinish {
+        fn chunk(&self, _: &File) -> io::Result<()> {
+            Ok(())
+        }
+        fn range(&self, _: &File, _: u64, _: u64) -> Option<io::Result<()>> {
+            None
+        }
+        fn finish(&self, _: &File) -> io::Result<()> {
+            Err(io::Error::from_raw_os_error(5))
+        }
+        fn sample(&self) -> Option<u64> {
+            None
+        }
+    }
+    fn stuck(_: std::os::unix::io::RawFd, _: u64, _: u64) -> i32 {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        0
+    }
+    let file = tempfile::tempfile().unwrap();
+    let mut w =
+        WritebackFile::with_ops(file, Arc::new(EioFinish), FlushTiming::default(), false).unwrap();
+    w.pipeline
+        .inject_wait(stuck, std::time::Duration::from_millis(30));
+    w.write_all(b"bytes").unwrap();
+    let e = w
+        .flush()
+        .expect_err("the flush has no verdict to report Ok on");
+    assert_eq!(e.raw_os_error(), Some(5));
+}
+
+// A Stop ends the writeback wait inside `sync_all`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stopped_sync_does_not_wait_for_writeback() {
+    fn stuck(_: std::os::unix::io::RawFd, _: u64, _: u64) -> i32 {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        0
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = WritebackFile::create(&dir.path().join("stop.bin")).unwrap();
+    w.pipeline
+        .inject_wait(stuck, std::time::Duration::from_secs(30));
+    w.write_all(b"bytes").unwrap();
+    let halt = Halt::new();
+    halt.cancel();
+    w.set_halt(halt);
+    let t = std::time::Instant::now();
+    let e = w.sync_all().expect_err("a stopped sync is not Ok");
+    let took = t.elapsed();
+    assert_eq!(
+        crate::error::error_code(&e),
+        Some(crate::error::E_HALTED),
+        "{e}"
+    );
+    assert!(took < std::time::Duration::from_secs(1), "{took:?}");
+}
+
+// The flush total of an opened file is its length, not the stream position.
+#[test]
+fn an_opened_file_counts_its_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("len.bin");
+    std::fs::write(&p, vec![0u8; 4096]).unwrap();
+    let w = WritebackFile::open(&p).unwrap();
+    assert_eq!(w.flush_progress().bytes_total(), 4096);
+}
+
+// A device with no sync operation has nothing to flush.
+#[cfg(unix)]
+#[test]
+fn the_null_device_syncs() {
+    let mut w = WritebackFile::create(crate::io::block_sink::null_device()).unwrap();
+    w.write_all(b"discarded").unwrap();
+    w.sync_all().unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn size_hint_reservation_is_released_after_sync_on_macos() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("hint-trim.bin");
+    let mut w = WritebackFile::create_with_size_hint(&p, 64 * 1024 * 1024).unwrap();
+    w.write_all(b"hello").unwrap();
+    w.sync_all().unwrap();
+    let blocks = std::fs::metadata(&p).unwrap().blocks();
+    assert!(blocks < 1024, "reservation kept: {blocks} 512-byte blocks");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn size_hint_reservation_is_released_on_mux_close_on_macos() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("hint-mux.bin");
+    let f = WritebackFile::create_with_size_hint(&p, 64 * 1024 * 1024).unwrap();
+    let mut w = std::io::BufWriter::with_capacity(64 * 1024, f);
+    w.write_all(&[7u8; 100 * 1024]).unwrap();
+    w.flush().unwrap();
+    drop(w);
+    assert_eq!(std::fs::metadata(&p).unwrap().len(), 100 * 1024);
+    let blocks = std::fs::metadata(&p).unwrap().blocks();
+    assert!(blocks < 4096, "reservation kept: {blocks} 512-byte blocks");
+}
