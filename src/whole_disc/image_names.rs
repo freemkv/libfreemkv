@@ -67,9 +67,7 @@ impl<S: SectorSource> Masked<S> {
             unreadable: super::merge_ranges(unreadable.to_vec()),
         }
     }
-}
 
-impl<S: SectorSource> Masked<S> {
     // Fails a read that touches a masked sector.
     fn refuse(&self, lba: u32, count: u16) -> Result<()> {
         let end = lba as u64 + count as u64;
@@ -197,7 +195,7 @@ pub fn check_image_names(
         };
     };
     let mut src = Masked::new(file, unreadable);
-    let Ok(fs) = crate::udf::read_filesystem_inner(&mut src, false) else {
+    let Ok(fs) = crate::udf::read_filesystem_inner(&mut src) else {
         return if aacs { kept(NamesKept::Damaged) } else { None };
     };
     let rule = DECRYPTED_NAME_RULES[0];

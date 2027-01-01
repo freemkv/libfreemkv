@@ -1094,7 +1094,7 @@ pub(crate) fn read_name_patches(
     reader: &mut dyn SectorSource,
     rules: &[NameRule],
 ) -> Result<Option<NamePlan>> {
-    let fs = match read_filesystem_inner(reader, false) {
+    let fs = match read_filesystem_inner(reader) {
         Ok(fs) => fs,
         Err(Error::UdfNotFilesystem) => return Ok(None),
         Err(e) => return Err(e),
@@ -1102,8 +1102,9 @@ pub(crate) fn read_name_patches(
     fs.name_plan(reader, rules).map(Some)
 }
 
-pub(crate) fn read_filesystem_inner(reader: &mut dyn SectorSource, scan: bool) -> Result<UdfFs> {
-    mount(reader, scan, 0)
+// Mounts to plan renames: no leaf sizes, no recorded backups.
+pub(crate) fn read_filesystem_inner(reader: &mut dyn SectorSource) -> Result<UdfFs> {
+    mount(reader, false, 0)
 }
 
 // The Anchor Volume Descriptor Pointer and its sector. ECMA-167 3/8.4.2.1 records it at two or
@@ -1174,6 +1175,7 @@ fn mount(reader: &mut dyn SectorSource, scan: bool, capacity: u32) -> Result<Udf
     let mut num_partition_maps: u32 = 0;
     let mut lvd_sector: Option<u32> = None;
     let mut fsd_block: Option<u32> = None;
+    let mut lvd_partition: Option<u16> = None;
     let mut volume_id = String::new();
     let mut metadata_size_bytes: u32 = 0;
     // A read fault inside a sweep must not abort before the next candidate is
@@ -1185,8 +1187,9 @@ fn mount(reader: &mut dyn SectorSource, scan: bool, capacity: u32) -> Result<Udf
     for (vds_start, vds_sectors) in candidates {
         mount_ranges.push((vds_start, vds_sectors));
         // The newest sequence number taken of each descriptor (ECMA-167 3/8.4.3).
-        let mut newest = [0u32; 3];
-        let mut part_number = None;
+        let mut newest = [0u32; 2];
+        // Each partition's newest descriptor: (number, sequence, start). UDF 2.50 allows two.
+        let mut parts: Vec<(u16, u32, u32)> = Vec::new();
         for i in vds_start..vds_start.saturating_add(vds_sectors) {
             let mut desc = [0u8; SECTOR_BYTES];
             if let Err(e) = read_sector(reader, i, &mut desc) {
@@ -1195,22 +1198,24 @@ fn mount(reader: &mut dyn SectorSource, scan: bool, capacity: u32) -> Result<Udf
             }
 
             let desc_tag = u16::from_le_bytes([desc[0], desc[1]]);
+            let seq = u32::from_le_bytes([desc[16], desc[17], desc[18], desc[19]]);
+            // Partition Descriptor: another partition's supersedes nothing.
+            if desc_tag == 5 {
+                let number = u16::from_le_bytes([desc[22], desc[23]]);
+                let start = u32::from_le_bytes([desc[188], desc[189], desc[190], desc[191]]);
+                parts.retain(|p| p.0 != number || p.1 > seq);
+                if !parts.iter().any(|p| p.0 == number) {
+                    parts.push((number, seq, start));
+                }
+                continue;
+            }
             let kind = match desc_tag {
                 1 => 0,
-                5 => 1,
-                6 => 2,
+                6 => 1,
                 // Terminating Descriptor — end of VDS
                 8 => break,
                 _ => continue,
             };
-            if desc_tag == 5 {
-                // Another partition's descriptor supersedes nothing (UDF 2.50 allows two).
-                let number = u16::from_le_bytes([desc[22], desc[23]]);
-                if part_number.replace(number) != Some(number) {
-                    newest[1] = 0;
-                }
-            }
-            let seq = u32::from_le_bytes([desc[16], desc[17], desc[18], desc[19]]);
             if seq < newest[kind] {
                 continue;
             }
@@ -1219,11 +1224,6 @@ fn mount(reader: &mut dyn SectorSource, scan: bool, capacity: u32) -> Result<Udf
                 // Primary Volume Descriptor — volume identifier at offset 24, 32-byte d-string
                 1 => {
                     volume_id = parse_dstring(&desc[24..56]);
-                }
-                // Partition Descriptor — tells us where the physical partition starts
-                5 => {
-                    partition_start =
-                        u32::from_le_bytes([desc[188], desc[189], desc[190], desc[191]]);
                 }
                 // Logical Volume Descriptor — contains FSD location and partition maps
                 6 => {
@@ -1235,9 +1235,17 @@ fn mount(reader: &mut dyn SectorSource, scan: bool, capacity: u32) -> Result<Udf
                         desc[252], desc[253], desc[254], desc[255],
                     ]))
                     .filter(|&b| b != 0);
+                    lvd_partition = (desc[440] == 1 && desc[441] == 6)
+                        .then(|| u16::from_le_bytes([desc[444], desc[445]]));
                 }
                 _ => {}
             }
+        }
+        // The partition the Logical Volume Descriptor's map names (ECMA-167 3/10.7.2), else the
+        // last one.
+        let named = parts.iter().find(|p| Some(p.0) == lvd_partition);
+        if let Some(&(_, _, start)) = named.or(parts.last()) {
+            partition_start = start;
         }
         // A fault before the LVD leaves the next candidate to try; the fault is only
         // surfaced below where the disc would otherwise read as not UDF.
