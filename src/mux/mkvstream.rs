@@ -3568,7 +3568,7 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
                 } else {
                     cicp.map_or(HdrFormat::Sdr, |c| hdr_from_transfer(c.transfer))
                 },
-                color_space: cicp.map_or(ColorSpace::Bt709, |c| {
+                color_space: cicp.map_or(ColorSpace::Unknown, |c| {
                     color_space_from_primaries(c.primaries)
                 }),
                 // The shape travels as a ratio; the coded size, where the bucket is not it, as
