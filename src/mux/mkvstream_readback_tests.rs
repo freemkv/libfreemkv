@@ -616,14 +616,14 @@ fn a_block_group_of_a_dropped_track_is_counted_once() {
 }
 
 #[test]
-fn a_cropped_frame_without_display_size_takes_the_cropped_shape() {
+fn a_cropped_square_pixel_frame_declares_no_display_aspect() {
     let video = [
         dims(1920, 1080),
         uint(PIXEL_CROP_TOP, 140),
         uint(PIXEL_CROP_BOTTOM, 140),
     ]
     .concat();
-    assert_eq!(video_with(&video, &[]).display_aspect, Some((12, 5)));
+    assert_eq!(video_with(&video, &[]).display_aspect, None);
 }
 
 fn drain_all(s: &mut MkvStream) -> Vec<crate::pes::PesFrame> {

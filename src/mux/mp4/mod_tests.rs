@@ -1613,3 +1613,10 @@ fn a_moov_larger_than_the_hole_goes_to_the_end() {
     }
     assert_eq!(frames, 3);
 }
+
+#[test]
+fn one_far_backward_audio_pts_does_not_delay_the_track() {
+    let samples = at_ms(&[10_000, 10_032, 10_064, 2_000, 10_128, 10_160]);
+    let durs = audio_sample_durations(&samples, 48_000);
+    assert_eq!(durs, vec![1536, 1536, 0, 390_144, 1536, 1536]);
+}

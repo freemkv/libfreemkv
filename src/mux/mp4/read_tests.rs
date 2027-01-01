@@ -3246,3 +3246,44 @@ fn parse_ctts_caps_hostile_runlength() {
     }
     assert_eq!(parse_ctts(&ctts, 5), vec![33; 5]);
 }
+
+#[test]
+fn a_pcm_track_is_listed_without_indexing_its_frames() {
+    let mut pcm = audio_trak_missing(b"____");
+    let at = pcm.windows(4).position(|w| w == b"ac-3").unwrap();
+    pcm[at..at + 4].copy_from_slice(b"sowt");
+    let rd = open_moov(&[audio_trak(48_000), pcm].concat()).unwrap();
+    assert_eq!(rd.info().streams.len(), 2);
+    assert_eq!(rd.samples.len(), 1);
+    assert_eq!(crate::pes::PesSource::errors(&rd), 0);
+}
+
+#[test]
+fn a_compact_size_table_is_bounded_by_the_file_size() {
+    const N: u32 = 4000;
+    let stsd = stsd_with(b"ac-3", &[]);
+    let mut trak = table_trak(b"soun", &stsd, &[], &[0], &[(1, N, 1)], &[(N, 1000)]);
+    let at = trak.windows(4).position(|w| w == b"stsz").unwrap();
+    trak[at..at + 4].copy_from_slice(b"free");
+    let mut stz2 = vec![0u8; 4];
+    stz2.extend_from_slice(&[0, 0, 0, 4]); // reserved, field_size = 4
+    stz2.extend_from_slice(&N.to_be_bytes());
+    stz2.resize(stz2.len() + N as usize / 2, 0);
+    let trak = with_stbl_box(trak, &mp4_box(b"stz2", &stz2));
+    let file_len = mp4_box(b"moov", &trak).len();
+    let rd = open_moov(&trak).unwrap();
+    assert_eq!(rd.samples.len(), file_len / 4);
+    assert_eq!(crate::pes::PesSource::errors(&rd), 1);
+}
+
+#[test]
+fn a_video_track_of_unknown_codec_claims_no_resolution() {
+    let stsd = stsd_with(b"s263", &[]);
+    let video = table_trak(b"vide", &stsd, &[1], &[0], &[(1, 1, 1)], &[(1, 1000)]);
+    let rd = open_moov(&[audio_trak(48_000), video].concat()).unwrap();
+    let res = rd.info().streams.iter().find_map(|s| match s {
+        crate::disc::Stream::Video(v) => Some(v.resolution),
+        _ => None,
+    });
+    assert_eq!(res, Some(crate::disc::Resolution::Unknown));
+}
