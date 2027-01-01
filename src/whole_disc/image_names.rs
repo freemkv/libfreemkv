@@ -193,6 +193,8 @@ pub fn check_image_names(
                 Err(e) => kept(NamesKept::from_plan_error(&e, unreadable)),
             }
         }
+        // The list is cut short: the folder may be behind the damage.
+        (false, false) if aacs && fs.cut_short(&fs.root).is_some() => kept(NamesKept::Damaged),
         (false, false) => None,
     }
 }

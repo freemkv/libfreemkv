@@ -248,6 +248,13 @@ impl UdfFs {
         !self.incomplete.is_empty()
     }
 
+    /// The File Entry sector of `dir` when its list is known to be cut short.
+    pub(crate) fn cut_short(&self, dir: &DirEntry) -> Option<u32> {
+        self.incomplete
+            .contains(&dir.meta_lba)
+            .then(|| self.meta_to_abs(dir.meta_lba).unwrap_or(0))
+    }
+
     /// Physical partition start sector.
     pub fn partition_start(&self) -> u32 {
         self.partition_start
@@ -1155,9 +1162,13 @@ fn mount(reader: &mut dyn SectorSource, read_leaf_sizes: bool, capacity: u32) ->
     // tried, but it must not vanish either: if no candidate yields a partition,
     // the fault is the honest answer rather than "not a UDF disc".
     let mut sweep_err = None;
+    let mut mirror_err = None;
 
     for (vds_start, vds_sectors) in candidates {
         mount_ranges.push((vds_start, vds_sectors));
+        // The newest sequence number taken of each descriptor (ECMA-167 3/8.4.3).
+        let mut newest = [0u32; 3];
+        let mut part_number = None;
         for i in vds_start..vds_start.saturating_add(vds_sectors) {
             let mut desc = [0u8; SECTOR_BYTES];
             if let Err(e) = read_sector(reader, i, &mut desc) {
@@ -1166,6 +1177,26 @@ fn mount(reader: &mut dyn SectorSource, read_leaf_sizes: bool, capacity: u32) ->
             }
 
             let desc_tag = u16::from_le_bytes([desc[0], desc[1]]);
+            let kind = match desc_tag {
+                1 => 0,
+                5 => 1,
+                6 => 2,
+                // Terminating Descriptor — end of VDS
+                8 => break,
+                _ => continue,
+            };
+            if desc_tag == 5 {
+                // Another partition's descriptor supersedes nothing (UDF 2.50 allows two).
+                let number = u16::from_le_bytes([desc[22], desc[23]]);
+                if part_number.replace(number) != Some(number) {
+                    newest[1] = 0;
+                }
+            }
+            let seq = u32::from_le_bytes([desc[16], desc[17], desc[18], desc[19]]);
+            if seq < newest[kind] {
+                continue;
+            }
+            newest[kind] = seq;
             match desc_tag {
                 // Primary Volume Descriptor — volume identifier at offset 24, 32-byte d-string
                 1 => {
@@ -1187,9 +1218,7 @@ fn mount(reader: &mut dyn SectorSource, read_leaf_sizes: bool, capacity: u32) ->
                     ]))
                     .filter(|&b| b != 0);
                 }
-                // Terminating Descriptor — end of VDS
-                8 => break,
-                _ => continue,
+                _ => {}
             }
         }
         // A fault before the LVD leaves the next candidate to try; the fault is only
@@ -1293,7 +1322,8 @@ fn mount(reader: &mut dyn SectorSource, read_leaf_sizes: bool, capacity: u32) ->
                             fe = Some(lba);
                         }
                         Err(e) if crate::whole_disc::fatal(&e) => return Err(e),
-                        _ => {}
+                        Ok(()) => {}
+                        Err(e) => mirror_err = Some(e),
                     }
                 }
                 // The RECORDED candidate can fault while block 0 reads fine as some other
@@ -1366,7 +1396,8 @@ fn mount(reader: &mut dyn SectorSource, read_leaf_sizes: bool, capacity: u32) ->
     }
     if !fsd_found {
         // A read fault is transient; "read fine, no FSD" is structurally not UDF.
-        return Err(fsd_err.or(sweep_err).unwrap_or(Error::UdfNotFilesystem));
+        let fault = fsd_err.or(mirror_err).or(sweep_err);
+        return Err(fault.unwrap_or(Error::UdfNotFilesystem));
     }
 
     // Root Directory ICB: long_ad at FSD offset 400
@@ -2177,7 +2208,13 @@ struct PrefetchLoad {
     done: u64,
     total: u64,
     hb: crate::progress::Heartbeat,
+    // Commands in a row that failed at the bus.
+    bus_faults: u8,
 }
+
+// A hanging range fails with its command and then alone, so two in one command already make
+// three: the drive is taken to have stopped answering.
+const MAX_BUS_FAULTS: u8 = 3;
 
 // How one prefetched run ended.
 enum PrefetchEnd {
@@ -2185,6 +2222,8 @@ enum PrefetchEnd {
     // The cache is full.
     Full,
     Halted,
+    // The source no longer answers: the next read reports it.
+    Dead,
     // The command over these sectors `[from, to)` failed.
     Failed(u32, u32),
 }
@@ -2289,6 +2328,7 @@ impl<S: SectorSource + ?Sized> BufferedSectorReader<'_, S> {
             done: 0,
             total: ranges.iter().map(|&(_, c)| c as u64).sum(),
             hb: crate::progress::Heartbeat::new("udf_prefetch"),
+            bus_faults: 0,
         };
         let mut result = Ok(());
         let mut next = 0;
@@ -2306,7 +2346,7 @@ impl<S: SectorSource + ?Sized> BufferedSectorReader<'_, S> {
             }
             let (bad, bad_end) = match self.prefetch_run(start, end, &mut load) {
                 PrefetchEnd::Done => continue,
-                PrefetchEnd::Full => break,
+                PrefetchEnd::Full | PrefetchEnd::Dead => break,
                 PrefetchEnd::Halted => {
                     result = Err(crate::error::Error::Halted);
                     break;
@@ -2326,7 +2366,7 @@ impl<S: SectorSource + ?Sized> BufferedSectorReader<'_, S> {
                     match self.prefetch_run(s, e, &mut load) {
                         // A range that fails alone too is left to the sliding window.
                         PrefetchEnd::Done | PrefetchEnd::Failed(..) => {}
-                        PrefetchEnd::Full => break 'ranges,
+                        PrefetchEnd::Full | PrefetchEnd::Dead => break 'ranges,
                         PrefetchEnd::Halted => {
                             result = Err(crate::error::Error::Halted);
                             break 'ranges;
@@ -2378,11 +2418,18 @@ impl<S: SectorSource + ?Sized> BufferedSectorReader<'_, S> {
             let at = data.len();
             data.resize(at + batch as usize * SECTOR_BYTES, 0);
             let got = match self.inner.read_sectors(lba, batch, &mut data[at..], true) {
-                Ok(n) => ((n / SECTOR_BYTES) as u32).min(u32::from(batch)),
+                Ok(n) => {
+                    load.bus_faults = 0;
+                    ((n / SECTOR_BYTES) as u32).min(u32::from(batch))
+                }
                 Err(e) => {
                     data.truncate(at);
+                    let bus = crate::keys::evidence::fatal_read_of(&*self, &e);
+                    load.bus_faults = if bus { load.bus_faults + 1 } else { 0 };
                     outcome = match e {
                         crate::error::Error::Halted => PrefetchEnd::Halted,
+                        crate::error::Error::SourceTerminated => PrefetchEnd::Dead,
+                        _ if load.bus_faults >= MAX_BUS_FAULTS => PrefetchEnd::Dead,
                         _ => PrefetchEnd::Failed(lba, lba + batch as u32),
                     };
                     break;
