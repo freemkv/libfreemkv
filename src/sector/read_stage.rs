@@ -3,10 +3,11 @@
 //! producer runs it for every sector input — a live drive and an image alike — so there is
 //! one read loop and one demux behind it.
 //!
-//! The policy is the transport's (X-1): an image reads fixed batches and stops on the first
-//! error; a live drive shrinks its batch on a failing zone, regrows it after a clean streak,
-//! gives a unit that still fails one full ECC recovery read, then zero-fills and counts it
-//! (`skip_errors`) or fails the read.
+//! The policy is the transport's (X-1). `Image` reads fixed batches and stops on the first
+//! error. `Recover` (whole-disc copies) retries a bounded number of times, narrows to single
+//! units, then zero-fills and counts what stays unread. `Live` shrinks its batch on a failing
+//! zone, regrows it after a clean streak, gives a unit that still fails one full ECC recovery
+//! read, then zero-fills and counts it (`skip_errors`) or fails the read.
 
 use crate::consts::SECTOR_BYTES;
 use crate::ctx::Ctx;
