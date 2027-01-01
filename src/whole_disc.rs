@@ -62,7 +62,16 @@ pub(crate) fn prepare_decrypted_names<S: SectorSource>(
         // Renaming takes no backup structures: an image that mounts only by one keeps its names.
         Ok(None) => match crate::udf::read_filesystem_sized(&mut reader, capacity) {
             Err(e) if fatal(&e) || matches!(e, Error::UdfNotFilesystem) => return Err(e),
-            _ => {
+            // As a damaged primary mount below: copy without the rename.
+            Err(e) => {
+                tracing::warn!(
+                    target: "freemkv::udf",
+                    code = e.code(),
+                    "decrypted-name rename skipped; the filesystem does not mount by its backup structures either"
+                );
+                return Ok(reader);
+            }
+            Ok(_) => {
                 tracing::warn!(
                     target: "freemkv::udf",
                     "decrypted-name rename skipped; the filesystem mounts only by its backup structures"
