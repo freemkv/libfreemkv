@@ -951,7 +951,7 @@ impl UdfFs {
     }
 
     // [`Self::extents_abs_at`], also listing the continuation blocks it read.
-    fn extents_abs_noting(
+    pub(crate) fn extents_abs_noting(
         &self,
         reader: &mut dyn SectorSource,
         meta_lba: u32,
@@ -1685,7 +1685,7 @@ pub(crate) const MAX_TOTAL_DIR_ENTRIES: usize = 100_000;
 // Tree-wide cap on directory sectors read, FID data and allocation-descriptor blocks alike
 // (32 MiB); `sectors_read` below only bounds one directory, and distinct subdirectory ICBs
 // can each declare a full-size extent.
-const MAX_TOTAL_DIR_SECTORS: u32 = 16_384;
+pub(crate) const MAX_TOTAL_DIR_SECTORS: u32 = 16_384;
 
 // Charges `n` sectors to a walk's cap on directory and descriptor sectors.
 fn charge_dir_sectors(dir_sectors: &mut u32, n: u32, meta: &MetaMap) -> Result<()> {

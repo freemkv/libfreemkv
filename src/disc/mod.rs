@@ -1061,9 +1061,17 @@ fn file_entry_extents(
     udf_fs: &udf::UdfFs,
     icb: u32,
     rereads: &mut FeRereads,
+    aed_sectors: &mut u32,
 ) -> Result<Vec<udf::AbsExtent>> {
+    // Each try's continuation blocks are charged to the walk, failed tries too.
+    let mut extents = |r: &mut dyn SectorSource| {
+        let mut aeds = Vec::new();
+        let got = udf_fs.extents_abs_noting(r, icb, &mut aeds);
+        *aed_sectors = aed_sectors.saturating_add(aeds.len() as u32);
+        got
+    };
     let mut first = RecoveryReads::new(reader, false);
-    let mut err = match udf_fs.extents_abs_at(&mut first, icb) {
+    let mut err = match extents(&mut first) {
         Ok(exts) => return Ok(exts),
         Err(e) if !first.read_failed || first.wedged || !rereadable(&e) => return Err(e),
         Err(e) => e,
@@ -1076,7 +1084,7 @@ fn file_entry_extents(
         tracing::info!(target: "freemkv::scan", icb, error = %err, "File Entry read failed; re-reading");
         rereads.pause()?;
         let mut again = RecoveryReads::new(reader, true);
-        match udf_fs.extents_abs_at(&mut again, icb) {
+        match extents(&mut again) {
             Ok(exts) => return Ok(exts),
             Err(e) if !again.read_failed || again.wedged || !rereadable(&e) => return Err(e),
             Err(e) => err = e,
@@ -2691,6 +2699,7 @@ impl Disc {
         let mut out = StreamScan::default();
         let mut seen = std::collections::HashSet::new();
         let mut total = 0usize;
+        let mut aed_sectors = 0u32;
         let mut stack: Vec<(&udf::DirEntry, String)> = udf_fs
             .find_dir("/BDMV/STREAM")
             .map(|d| (d, "/BDMV/STREAM".to_string()))
@@ -2707,11 +2716,13 @@ impl Disc {
                 if !seen.insert(e.meta_lba) {
                     continue;
                 }
-                // Past the cap every later file is recorded without a read.
-                let read = if total > udf::MAX_STREAM_EXTENTS {
+                // Past either cap every later file is recorded without a read.
+                let capped =
+                    total > udf::MAX_STREAM_EXTENTS || aed_sectors > udf::MAX_TOTAL_DIR_SECTORS;
+                let read = if capped {
                     Err(Error::UdfAdChainTooLong)
                 } else {
-                    file_entry_extents(reader, udf_fs, e.meta_lba, &mut rereads)
+                    file_entry_extents(reader, udf_fs, e.meta_lba, &mut rereads, &mut aed_sectors)
                 };
                 match read {
                     Ok(exts) => {
