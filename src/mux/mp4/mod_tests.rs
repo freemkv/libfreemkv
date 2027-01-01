@@ -1739,3 +1739,84 @@ fn a_damaged_picture_time_inside_the_clip_marks_takes_its_free_slot() {
     s.finish().unwrap();
     assert_pictures_in_place(&s.tracks[0].samples, "inside the marks");
 }
+
+// A video keyframe at 100 s, then 400 AC-3 frames from `start_ns`, frame 300 at `bad_ns`.
+fn audio_with_one_bad_time(start_ns: i64, bad_ns: i64) -> Mp4Sink<std::io::Cursor<Vec<u8>>> {
+    let mut t = title(
+        vec![hevc_video(), audio(Codec::Ac3, "eng")],
+        vec![Some(vec![1, 2, 3, 4]), None],
+    );
+    t.clips = vec![crate::disc::Clip {
+        marks_on_pes_clock: true,
+        feed_span: Some((0, 1 << 20)),
+        clip_id: "00000".into(),
+        in_time: 100 * 45_000,
+        out_time: 300 * 45_000,
+        duration_secs: 200.0,
+        source_packets: 0,
+    }];
+    let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
+    let mut key = frame(0, 100_000_000_000, true, vec![0xAB; 8]);
+    key.source = Some(crate::pes::SourcePos::at_byte(0));
+    s.write(&key).unwrap();
+    for n in 0..400u32 {
+        let pts = if n == 300 {
+            bad_ns
+        } else {
+            start_ns + i64::from(n) * 32_000_000
+        };
+        let mut f = frame(1, pts, true, ac3_frame());
+        f.source = Some(crate::pes::SourcePos::at_byte(u64::from(n) + 1));
+        s.write(&f).unwrap();
+    }
+    s
+}
+
+#[test]
+fn one_audio_time_damaged_backward_does_not_delay_the_track() {
+    const S: i64 = 1_000_000_000;
+    for (start, bad) in [(100 * S, 105 * S), (105 * S, 101 * S)] {
+        let mut s = audio_with_one_bad_time(start, bad);
+        s.finish().unwrap();
+        let durs = audio_sample_durations(&s.tracks[1].samples, 48_000);
+        assert_eq!(durs, vec![1536; 400], "{start} {bad}");
+        assert_eq!(start_delays_ns(&s.tracks), vec![0, start - 100 * S]);
+    }
+}
+
+// As `a_damaged_picture_among_pulldown_steps_takes_its_own_slot`, with no step to spare.
+#[test]
+fn a_damaged_picture_in_even_pulldown_takes_its_own_slot() {
+    let field = |n: i64| n * 1_001_000_000_000 / 60_000;
+    let fields: Vec<i64> = (0..120).map(|n| n / 2 * 5 + n % 2 * 2).collect();
+    for damaged in [80, 81] {
+        let mut samples: Vec<Sample> = fields.iter().map(|&n| sample_at(field(n))).collect();
+        samples[damaged].pts_ns += 3_600_000_000_000;
+        repair_far_pictures(&mut samples);
+        let off = samples[damaged].pts_ns - field(fields[damaged]);
+        assert!(off.abs() <= field(1) + 2, "{damaged}: off by {off} ns");
+    }
+}
+
+#[test]
+fn replaced_timestamps_are_reported() {
+    let t = title(vec![hevc_video()], vec![Some(vec![1, 2, 3, 4])]);
+    let mut video = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
+    for n in DECODE_ORDER {
+        let hour = if n == 15 { 3_600_000_000_000 } else { 0 };
+        video
+            .write(&frame(0, n * PICTURE_NS + hour, n == 0, vec![0xAB; 8]))
+            .unwrap();
+    }
+    let audio = audio_with_one_bad_time(100_000_000_000, 105_000_000_000);
+    for (mut sink, stream) in [(video, "0"), (audio, "1")] {
+        let (result, events) = crate::testlog::capture(|| sink.finish());
+        result.unwrap();
+        let reports: Vec<_> = events
+            .iter()
+            .filter(|e| e.level == tracing::Level::WARN && e.field("samples") == Some("1"))
+            .collect();
+        assert_eq!(reports.len(), 1, "stream {stream}: {events:?}");
+        assert_eq!(reports[0].field("stream"), Some(stream));
+    }
+}

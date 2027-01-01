@@ -1745,6 +1745,7 @@ fn pack_payload(pack: &[u8]) -> Vec<u8> {
             out.extend_from_slice(&pack[payload + 1..end]);
         } else {
             assert_eq!(pack[pos + 3], 0xBE, "only padding besides the subtitle");
+            assert!(end > pos + 6, "an empty padding packet");
         }
         pos = end;
     }
@@ -1962,6 +1963,31 @@ impl crate::io::FlushOps for SlowChunkOps {
     }
 }
 
+// The file of `track` again, on slow storage flushing `chunk` bytes at a time, with the counters
+// `open` gave it. Returns its path.
+fn put_on_slow_storage(
+    sink: &mut DemuxSink,
+    halt: &crate::halt::Halt,
+    track: usize,
+    chunk: u64,
+) -> PathBuf {
+    let t = sink.tracks[track].as_mut().unwrap();
+    let path = t.path.clone();
+    let progress = t.w.get_ref().flush_progress().clone();
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    let timing = crate::io::FlushTiming {
+        chunk_min: chunk,
+        chunk_max: chunk,
+        ..Default::default()
+    };
+    let ops = std::sync::Arc::new(SlowChunkOps);
+    let mut w = WritebackFile::with_flush_ops(file, ops, timing).unwrap();
+    w.set_flush_progress(progress);
+    w.set_halt(halt.clone());
+    t.w = BufWriter::with_capacity(4096, w);
+    path
+}
+
 // A track file is part of the committed close: a Stop during it keeps the tail.
 #[test]
 fn a_committed_demux_close_writes_the_tails_after_a_stop() {
@@ -1976,21 +2002,8 @@ fn a_committed_demux_close_writes_the_tails_after_a_stop() {
     let opts = DemuxOptions::default();
     let mut sink = DemuxSink::open(dir.path(), &title, &opts, Some(&shared)).unwrap();
 
-    // The track's file again, on slow storage, with the counters `open` gave it.
+    let path = put_on_slow_storage(&mut sink, &halt, 0, 1024);
     let t = sink.tracks[0].as_mut().unwrap();
-    let path = t.path.clone();
-    let progress = t.w.get_ref().flush_progress().clone();
-    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-    let timing = crate::io::FlushTiming {
-        chunk_min: 1024,
-        chunk_max: 1024,
-        ..Default::default()
-    };
-    let ops = std::sync::Arc::new(SlowChunkOps);
-    let mut w = WritebackFile::with_flush_ops(file, ops, timing).unwrap();
-    w.set_flush_progress(progress);
-    w.set_halt(halt.clone());
-    t.w = BufWriter::with_capacity(4096, w);
     // Leaves the flusher behind, so the buffered tail has to wait for room.
     t.w.write_all(&[7; 4096]).unwrap();
     sink.write(&PesFrame {
@@ -2009,4 +2022,118 @@ fn a_committed_demux_close_writes_the_tails_after_a_stop() {
     flush.begin_close();
     sink.finish().expect("a committed close completes");
     assert!(std::fs::metadata(&path).unwrap().len() >= 4196);
+}
+
+#[test]
+fn a_stop_on_one_slow_track_still_settles_the_others() {
+    let mut title = title_with(
+        vec![
+            video_stream(Codec::Mpeg2),
+            subtitle_stream(Codec::Pgs, "eng"),
+        ],
+        vec![None, None],
+    );
+    title.chapters = vec![crate::disc::Chapter {
+        time_secs: 0.0,
+        name: "Opening".into(),
+    }];
+    let flush = crate::io::FlushProgress::new(crate::halt::Liveness::new());
+    let halt = crate::halt::Halt::new();
+    let shared = crate::mux::resolve::OutputFlush {
+        progress: &flush,
+        halt: &halt,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let opts = DemuxOptions::default();
+    let mut sink = DemuxSink::open(dir.path(), &title, &opts, Some(&shared)).unwrap();
+
+    put_on_slow_storage(&mut sink, &halt, 0, 1024);
+    // Leaves the flusher behind, so the buffered tail has to wait for room.
+    let t = sink.tracks[0].as_mut().unwrap();
+    t.w.write_all(&[7; 4096]).unwrap();
+    // Room to spare, but draining it takes the slow drive's two seconds.
+    put_on_slow_storage(&mut sink, &halt, 1, 1 << 20);
+    sink.write(&PesFrame {
+        pts: 600_000_000_000,
+        ..plain_frame(vec![7; 100])
+    })
+    .unwrap();
+    sink.write(&PesFrame {
+        track: 1,
+        ..sup_frame(610_000_000_000, None, true)
+    })
+    .unwrap();
+
+    halt.cancel();
+    let started = std::time::Instant::now();
+    let e = sink.finish().expect_err("stopped");
+    let took = started.elapsed();
+    assert_eq!(
+        crate::error::error_code(&e),
+        Some(crate::error::E_HALTED),
+        "{e}"
+    );
+    assert_eq!(
+        sup_compositions(&bytes_of(dir.path(), "sup")),
+        [(900_000, 1), (1_350_000, 0)]
+    );
+    assert!(!bytes_of(dir.path(), "xml").is_empty(), "chapters");
+    assert!(took < std::time::Duration::from_secs(1), "{took:?}");
+}
+
+#[test]
+fn every_small_gap_at_the_end_of_a_vobsub_pack_is_filled() {
+    let dir = tempdir();
+    // Gaps 8..=0, in the first pack and in the second.
+    for n in (2011usize..=2019).chain(4035..=4043) {
+        let mut w = VobSubWriter::new(dir.join("g.idx"), None, "eng");
+        let spu: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+        let mut sub = Vec::new();
+        w.write_frame(&mut sub, &plain_frame(spu.clone()), 0)
+            .unwrap();
+        assert_eq!(sub.len() % 2048, 0, "{n}");
+        let got: Vec<u8> = sub.chunks(2048).flat_map(pack_payload).collect();
+        assert_eq!(got, spu, "{n}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// The times inside the `.sub` count from the same zero as the `.idx`.
+#[test]
+fn sub_pack_times_count_from_the_first_picture() {
+    let streams = vec![
+        video_stream(Codec::Mpeg2),
+        subtitle_stream(Codec::DvdSub, "eng"),
+    ];
+    let frames = subtitles_around_video(|pts| PesFrame {
+        pts,
+        ..plain_frame(vec![0x11; 3000])
+    });
+    let dir = demux_dir(streams, None, &frames);
+    let sub = bytes_of(&dir, "sub");
+    assert_eq!(sub.len(), 4 * 2048);
+    let packs: Vec<&[u8]> = sub.chunks(2048).collect();
+    for (i, ticks) in [(0, 0u64), (1, 0), (2, 900_000), (3, 900_000)] {
+        assert_eq!(
+            packs[i][..14],
+            pack_header(ticks * 300, DVD_MUX_RATE, 0)[..],
+            "SCR of pack {i}"
+        );
+        if i % 2 == 0 {
+            let fields = PesFields {
+                pts: Some(ticks),
+                ..Default::default()
+            };
+            assert_eq!(
+                packs[i][23..28],
+                pes_header(PRIVATE_STREAM_1, &fields, 0)[9..14],
+                "PTS of pack {i}"
+            );
+        } else {
+            assert_eq!(packs[i][21] & 0x80, 0, "no PTS in pack {i}");
+        }
+    }
+    let spu = [pack_payload(packs[2]), pack_payload(packs[3])].concat();
+    assert_eq!(spu, vec![0x11; 3000]);
+    let _ = std::fs::remove_dir_all(&dir);
 }
