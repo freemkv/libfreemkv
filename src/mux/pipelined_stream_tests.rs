@@ -1633,6 +1633,22 @@ fn hd_dvd_feed_to(
     packets: Vec<PsPacket>,
     parser: Box<dyn CodecParser>,
 ) -> (Vec<Vec<u8>>, Vec<crate::testlog::CapturedEvent>) {
+    let mut stream = hd_dvd_stream(pid, packets, parser);
+    crate::testlog::capture(|| {
+        let mut out = Vec::new();
+        while let Some(f) = stream.read().unwrap() {
+            out.push(f.data);
+        }
+        out
+    })
+}
+
+// The same title and packets, not yet read.
+fn hd_dvd_stream(
+    pid: u16,
+    packets: Vec<PsPacket>,
+    parser: Box<dyn CodecParser>,
+) -> PipelinedPesStream {
     let mut title = DiscTitle::empty();
     title.content_format = crate::disc::ContentFormat::MpegPs;
     title.streams.push(crate::disc::Stream::Video(VideoStream {
@@ -1647,16 +1663,10 @@ fn hd_dvd_feed_to(
         label: Default::default(),
         measured_cicp: None,
     }));
-    let (mut stream, tx) = make_stream(title, vec![(pid, parser)], vec![(pid, 0usize)]);
+    let (stream, tx) = make_stream(title, vec![(pid, parser)], vec![(pid, 0usize)]);
     tx.send(DemuxBatch::Ps(packets)).unwrap();
     tx.send(DemuxBatch::Eof).unwrap();
-    crate::testlog::capture(|| {
-        let mut out = Vec::new();
-        while let Some(f) = stream.read().unwrap() {
-            out.push(f.data);
-        }
-        out
-    })
+    stream
 }
 
 fn warns_saying(events: &[crate::testlog::CapturedEvent], text: &str) -> usize {
@@ -1731,4 +1741,51 @@ fn an_hd_dvd_video_returns_to_its_own_stream_id_at_once() {
     let (out, events) = hd_dvd_feed(0xE0, packets);
     assert_eq!(out.iter().map(|d| d[0]).collect::<Vec<_>>(), [1, 116, 2, 3]);
     assert_eq!(warns_saying(&events, "back on"), 1, "{events:?}");
+}
+
+// One frame per packet, a keyframe when the packet's second byte is 1.
+struct KeyedParser;
+
+impl CodecParser for KeyedParser {
+    fn parse(&mut self, pes: &PesPacket) -> Vec<super::super::codec::Frame> {
+        vec![super::super::codec::Frame {
+            coding: None,
+            source: None,
+            pts_ns: 0,
+            keyframe: pes.data[1] == 1,
+            discontinuity: pes.discontinuity,
+            data: vec![pes.data[0]],
+            duration_ns: None,
+        }]
+    }
+    fn codec_private(&self) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+// The other id's video starts mid-GOP: it is dropped up to a keyframe, and counted.
+#[test]
+fn an_hd_dvd_video_that_moves_resumes_at_a_keyframe() {
+    let mut packets = vec![ext_packet(0xE0, vec![1, 1])];
+    packets.extend((100..116).map(|i| ext_packet(0xE2, vec![i; 65_536])));
+    for (n, key) in [(116, 0), (117, 0), (118, 1), (119, 0)] {
+        packets.push(ext_packet(0xE2, vec![n, key]));
+    }
+    let mut stream = hd_dvd_stream(0xE0, packets, Box::new(KeyedParser));
+    let (out, events) = crate::testlog::capture(|| {
+        let mut out = Vec::new();
+        while let Some(f) = stream.read().unwrap() {
+            out.push(f.data[0]);
+        }
+        out
+    });
+    assert_eq!(out, [1, 118, 119]);
+    let resynced: Vec<_> = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.message().contains("B1: resynced"))
+        .collect();
+    assert_eq!(resynced.len(), 1, "{events:?}");
+    assert_eq!(resynced[0].field("dropped"), Some("2"));
+    // Two pictures dropped by the gate, and the move itself.
+    assert_eq!(stream.errors(), 3);
 }

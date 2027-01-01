@@ -1816,6 +1816,41 @@ fn a_packet_cut_short_at_the_end_is_reported() {
     assert!(events.is_empty(), "{events:?}");
 }
 
+// A header that waits for bytes that never come takes the packets behind it with it.
+#[test]
+fn packets_behind_an_unfinished_header_at_the_end_are_reported() {
+    for id in [0xBB, 0xBC] {
+        let hidden = [
+            0, 0, 1, id, 0xFF, 0xFF, 0xE1, 0xE1, 0, 0, 1, 0xC0, 0, 5, 0x80, 0, 0, 0x11, 0x22,
+        ];
+        let mut d = PsDemuxer::new();
+        assert!(d.feed_at(0, &hidden).is_empty());
+        let (out, events) = crate::testlog::capture(|| d.flush());
+        assert!(out.is_empty());
+        let warned = events
+            .iter()
+            .filter(|e| {
+                e.level == tracing::Level::WARN && e.message().contains("unfinished header")
+            })
+            .count();
+        assert_eq!(warned, 1, "{events:?}");
+        assert!(events.iter().any(|e| e.field("packets") == Some("1")));
+
+        // A header cut off with nothing behind it, and a probe, are not reported.
+        let mut bare = PsDemuxer::new();
+        assert!(
+            bare.feed_at(0, &[0, 0, 1, id, 0, 32, 0xAA, 0xAA])
+                .is_empty()
+        );
+        let (_, events) = crate::testlog::capture(|| bare.flush());
+        assert!(events.is_empty(), "{events:?}");
+        let mut probe = PsDemuxer::new();
+        assert!(probe.feed(&hidden).is_empty());
+        let (_, events) = crate::testlog::capture(|| probe.flush());
+        assert!(events.is_empty(), "{events:?}");
+    }
+}
+
 // The pack lost where the title leaves a cell out does not keep that cell's time.
 #[test]
 fn a_lost_nav_pack_does_not_keep_a_cut_cells_time() {

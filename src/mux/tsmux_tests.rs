@@ -1913,3 +1913,52 @@ fn the_start_up_hold_is_capped_by_frame_count() {
     }
     assert_eq!(counters.hold_overflow, 1, "65,536 frames held: released");
 }
+
+// Timestamps that proved damaged moved the clock and the PAT/PMT schedule ahead by less
+// than the reset window: both come back with the next frame.
+#[test]
+fn a_clock_moved_by_damaged_timestamps_comes_back() {
+    let mut sink: Vec<u8> = Vec::new();
+    {
+        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
+        mux.set_program(vec![0x24]).unwrap();
+        for i in 0..50i64 {
+            if i == 24 {
+                mux.forget_above(19 * 40_000_000);
+            }
+            let damage = if (20..24).contains(&i) {
+                5_000_000_000
+            } else {
+                0
+            };
+            let nal = fake_hevc_nal(if i == 0 { 19 } else { 1 }, 3_000);
+            mux.write_frame(0, i * 40_000_000 + damage, i == 0, &nal)
+                .unwrap();
+        }
+        mux.finish().unwrap();
+    }
+    let packets = parse_bd_ts(&sink);
+    let returned = packets
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.pusi && p.pid == VIDEO_PID)
+        .nth(23)
+        .map(|(i, _)| i + 1)
+        .expect("24 video PES");
+    let later = &packets[returned..];
+    for p in later.iter().filter(|p| p.pusi && p.pid == VIDEO_PID) {
+        let dts = pes_pts_dts(&p.payload).1 * 300;
+        let ats = u64::from(p.ats);
+        assert!(
+            ats <= dts && dts - ats <= 27_000_000,
+            "ATS {ats} vs DTS {dts}"
+        );
+    }
+    let pcr = later.iter().find(|p| p.pid == PCR_PID).expect("a PCR");
+    assert!(
+        pcr.af.as_deref().unwrap()[0] & 0x80 != 0,
+        "discontinuity_indicator"
+    );
+    let pats = later.iter().filter(|p| p.pid == 0).count();
+    assert!(pats >= 8, "{pats} PATs after the return");
+}
