@@ -191,19 +191,35 @@ fn normalize_device_path(path: &str) -> String {
     format!("\\\\.\\{}", path)
 }
 
-// Win32 code of a failed open -> Error.
+// Win32 code of a failed open -> Error, as on Linux: only a missing device is "not found".
 fn map_open_error(err: &std::io::Error, path: &str) -> Error {
     let path = path.to_string();
+    let code = err.raw_os_error().unwrap_or(0);
+    tracing::debug!(target: "freemkv::scsi", path = %path, code, "CreateFileW failed");
     if err.kind() == std::io::ErrorKind::PermissionDenied {
-        Error::DevicePermission { path }
-    } else {
-        Error::DeviceNotFound { path }
+        return Error::DevicePermission { path };
+    }
+    match code {
+        32 | 33 | 170 => Error::DeviceLocked {
+            path,
+            kr: code as u32,
+        },
+        2 | 3 | 15 | 20 | 55 | 123 | 161 | 433 | 1167 => Error::DeviceNotFound { path },
+        _ => Error::IoError {
+            source: std::io::Error::from_raw_os_error(code),
+        },
     }
 }
 
-// The largest transfer for what the adapter reports. 0 = not reported.
-fn transfer_limit(max_length: u32, _max_pages: u32) -> usize {
-    (max_length as usize).max(WINDOWS_MIN_TRANSFER_BYTES)
+// The largest transfer the adapter takes: its length limit, and what its page limit holds with
+// one page spared for a buffer that starts inside a page. 0 = not reported.
+fn transfer_limit(max_length: u32, max_pages: u32) -> usize {
+    const PAGE: usize = 4096;
+    let by_length = (max_length as usize).max(WINDOWS_MIN_TRANSFER_BYTES);
+    match max_pages {
+        0 => by_length,
+        n => by_length.min((n as usize - 1).max(1).saturating_mul(PAGE)),
+    }
 }
 
 impl SptiTransport {
@@ -270,7 +286,8 @@ pub(super) fn list_drives() -> Vec<super::DriveInfo> {
     drives
 }
 
-// The list entry for a probed candidate.
+// The list entry for a probed candidate. A drive that is there and does not answer is listed
+// without its identity: unlisted, it would read as unplugged.
 fn listed(path: &str, probed: Result<Option<super::DriveInfo>>) -> Option<super::DriveInfo> {
     match probed {
         Ok(Some(drive)) => Some(drive),
@@ -278,9 +295,19 @@ fn listed(path: &str, probed: Result<Option<super::DriveInfo>>) -> Option<super:
             tracing::info!(path = %path, "skipping non-optical device");
             None
         }
-        Err(e) => {
-            tracing::warn!(path = %path, error = %e, "skipping optical device that did not answer");
+        Err(Error::DeviceNotFound { .. }) => {
+            tracing::info!(path = %path, "skipping a device that is gone");
             None
+        }
+        Err(e) => {
+            tracing::warn!(path = %path, error = %e, "the optical drive did not answer; listing it without its identity");
+            Some(super::DriveInfo {
+                display_name: path.to_string(),
+                path: normalize_device_path(path),
+                vendor: String::new(),
+                model: String::new(),
+                firmware: String::new(),
+            })
         }
     }
 }
@@ -500,7 +527,16 @@ fn query_adapter_descriptor(handle: isize) -> (usize, u32) {
     } else {
         0
     };
-    let max_transfer = transfer_limit(max_length, 0);
+    let pages_valid = ok != 0
+        && bytes_returned as usize
+            >= std::mem::offset_of!(StorageAdapterDescriptor, MaximumPhysicalPages)
+                + std::mem::size_of::<u32>();
+    let pages = if pages_valid {
+        desc.MaximumPhysicalPages
+    } else {
+        0
+    };
+    let max_transfer = transfer_limit(max_length, pages);
 
     // AlignmentMask sits at offset 16; only trust it if the reply is long
     // enough. Otherwise assume 0 (no alignment requirement).
@@ -511,7 +547,7 @@ fn query_adapter_descriptor(handle: isize) -> (usize, u32) {
     let alignment_mask = if align_valid { desc.AlignmentMask } else { 0 };
 
     let bus_end =
-        std::mem::offset_of!(StorageAdapterDescriptor, BusType) + std::mem::size_of::<u32>();
+        std::mem::offset_of!(StorageAdapterDescriptor, BusType) + std::mem::size_of::<u8>();
     let bus_valid = ok != 0 && bytes_returned as usize >= bus_end && desc.Size as usize >= bus_end;
     tracing::debug!(
         target: "freemkv::scsi",
@@ -519,6 +555,7 @@ fn query_adapter_descriptor(handle: isize) -> (usize, u32) {
         descriptor_ok = ok != 0,
         bus_type = ?bus_valid.then_some(desc.BusType),
         maximum_transfer_bytes = max_transfer,
+        maximum_physical_pages = pages,
         alignment_mask,
         "Windows storage adapter metadata (bus type is the adapter-reported path, not proof of bridge identity)"
     );

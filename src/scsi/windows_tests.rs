@@ -38,6 +38,8 @@ fn storage_adapter_descriptor_matches_sdk_layout() {
     assert_eq!(offset_of!(StorageAdapterDescriptor, BusType), 24);
     assert_eq!(offset_of!(StorageAdapterDescriptor, BusMajorVersion), 26);
     assert_eq!(offset_of!(StorageAdapterDescriptor, BusMinorVersion), 28);
+    assert_eq!(offset_of!(StorageAdapterDescriptor, SrbType), 30);
+    assert_eq!(offset_of!(StorageAdapterDescriptor, AddressType), 31);
     assert_eq!(size_of::<StorageAdapterDescriptor>(), 32);
 }
 
