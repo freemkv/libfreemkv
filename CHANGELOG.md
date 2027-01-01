@@ -130,6 +130,21 @@
 - A stream with a huge header can no longer make the output thousands of times larger than the input.
 - PGS subtitles: a set cut off by a gap is never written, and a set over the size limit is logged and no longer closed over the missing part.
 - Video index (`fvi://`): each picture of a program stream or MPEG-2 file names the right source position.
+- **A second disc scanned in the same drive session is no longer read with the first disc's bus key**, nor given its Volume ID.
+- **An unlocked drive that reports a power-on is checked before reading goes on**, so bus-encrypted sectors are not taken for good ones. Drives that report recovered errors by default are watched the same way.
+- **With two identical drives in one USB enclosure, a rip can no longer go on with the other drive's disc after a second fault.**
+- **Windows: reads respect the adapter's page limit**, which could make every large read fail. A drive held by another program is reported as in use (E1005), and a drive that cannot be opened is still listed.
+- A Stop pressed while a Blu-ray's Java menus are read ends the scan; it could hang at full CPU. A Stop during drive setup ends it as stopped.
+- A DVD is recognised when the drive's first answer about the disc type fails.
+- Linux: `/dev/cdrom` and other links to a drive work like the drive itself, and a container given only `/dev/sr0` finds its drive.
+- Linux: after a USB drive reconnects, the second try at unreadable sectors works again. A read is split anew when the drive comes back with a smaller transfer limit.
+- macOS: a drive this program is using is no longer reported as empty, an unplugged one is reported as gone, and a hard disk is not taken for a disc. Opening a drive another program holds fails half a second sooner.
+- An empty drive that does not report media events is shown as empty or open, not as loading.
+- After a transport fault on START UNIT or GET EVENT STATUS the drive is left alone, as after other faults.
+- A disc whose key file is unreadable, or whose drive handshake failed, stops an all-titles rip at the first title.
+- The log says when a supported drive could not be unlocked, why a returned drive could not be reopened, and when the tray could not be unlocked.
+- Network folders on the Linux kernel's AFS client are treated as network folders.
+- A build from a vendored copy no longer carries the surrounding repository's commit in its version.
 
 ## [1.8.15] — 2026-12-30
 
