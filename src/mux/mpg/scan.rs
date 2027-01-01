@@ -12,6 +12,9 @@ use crate::mux::codec::mpegaudio::mpa_frame_len;
 use crate::mux::ps::{PsDemuxer, PsPacket};
 use std::collections::{BTreeMap, BTreeSet};
 
+// Sub-ids of E-AC-3 in private_stream_1; this crate never writes them.
+const EAC3_IDS: std::ops::RangeInclusive<u8> = 0xC0..=0xCF;
+
 /// Bytes kept for the probes: each stream's first, for video from its first sequence header.
 const PROBE_BYTES: usize = 64 * 1024;
 
@@ -396,7 +399,7 @@ pub(crate) fn scan(head: &[u8]) -> Option<Scan> {
     rest.sort_by_key(|&(id, sub)| match (id, sub) {
         (0xE0..=0xEF, _) => (0, id, 0),
         (0xC0..=0xDF, _) => (1, id, 0),
-        (_, Some(s @ 0x20..=0x3F)) => (3, id, s),
+        (_, Some(s)) if SUBPICTURE_IDS.contains(&s) => (3, id, s),
         (_, s) => (2, id, s.unwrap_or(0)),
     });
     order.extend(rest);
@@ -522,7 +525,7 @@ pub(crate) fn scan(head: &[u8]) -> Option<Scan> {
                         let (ch, rate) = probe_lpcm(es);
                         audio(pid, Codec::Lpcm, ch, rate, lang, String::new())
                     }
-                    0xC0..=0xCF => audio(
+                    s if EAC3_IDS.contains(&s) => audio(
                         pid,
                         Codec::Ac3Plus,
                         AudioChannels::Unknown,
