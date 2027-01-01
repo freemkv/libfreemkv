@@ -1593,6 +1593,15 @@ pub(crate) fn read_jar_file(
         .find_map(|path| udf.read_file(reader, &path).ok().filter(|d| !d.is_empty()))
 }
 
+/// A manifest's text. One that is not UTF-8 is read as ISO-8859-1, the encoding of Java
+/// `.properties` files: every byte is a character, so no key or language code is lost.
+pub(crate) fn manifest_text(data: Vec<u8>, file: &str) -> String {
+    String::from_utf8(data).unwrap_or_else(|e| {
+        tracing::warn!(file, "label manifest is not UTF-8; read as ISO-8859-1");
+        e.into_bytes().into_iter().map(char::from).collect()
+    })
+}
+
 // ── Registry-level tests ────────────────────────────────────────────────────
 
 #[cfg(test)]

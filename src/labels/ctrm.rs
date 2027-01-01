@@ -93,8 +93,8 @@ fn prefix_is_commentary(prefix: &str) -> bool {
 
 fn parse_language_streams(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<Vec<StreamLabel>> {
     let data = super::read_jar_file(reader, udf, "language_streams.txt")?;
-    let text = std::str::from_utf8(&data).ok()?;
-    let labels = parse_language_streams_text(text);
+    let text = super::manifest_text(data, "language_streams.txt");
+    let labels = parse_language_streams_text(&text);
     if labels.is_empty() {
         return None;
     }
@@ -102,7 +102,7 @@ fn parse_language_streams(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<
 }
 
 // Parses language_streams.txt body into labels. Split from
-// parse_language_streams (I/O + UTF-8 decode only) so tests below
+// parse_language_streams (I/O + text decode only) so tests below
 // exercise this production code, not a hand-copied duplicate.
 fn parse_language_streams_text(text: &str) -> Vec<StreamLabel> {
     let mut labels = Vec::new();
@@ -116,7 +116,7 @@ fn parse_language_streams_text(text: &str) -> Vec<StreamLabel> {
             continue;
         }
 
-        let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+        let parts: Vec<&str> = line.splitn(6, ',').map(str::trim).collect();
         if parts.len() < 4 {
             continue;
         }
@@ -230,8 +230,8 @@ fn parse_language_streams_text(text: &str) -> Vec<StreamLabel> {
 
 fn parse_menu_base(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<Vec<StreamLabel>> {
     let data = super::read_jar_file(reader, udf, "menu_base.prop")?;
-    let text = std::str::from_utf8(&data).ok()?;
-    let labels = parse_menu_base_text(text);
+    let text = super::manifest_text(data, "menu_base.prop");
+    let labels = parse_menu_base_text(&text);
     if labels.is_empty() {
         return None;
     }
@@ -239,7 +239,7 @@ fn parse_menu_base(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<Vec<Str
 }
 
 // Parses menu_base.prop body into labels. Split from parse_menu_base
-// (I/O + UTF-8 decode only) so tests exercise real parsing logic.
+// (I/O + text decode only) so tests exercise real parsing logic.
 // Returns labels sorted by (type, number).
 fn parse_menu_base_text(text: &str) -> Vec<StreamLabel> {
     // Parse key=value, group by prefix
@@ -284,16 +284,6 @@ fn parse_menu_base_text(text: &str) -> Vec<StreamLabel> {
             .is_some_and(|c| c.contains("SubtitleButton"))
             || prefix.starts_with("subtitle_");
 
-        let stream_num_str = props
-            .get("streamNumber")
-            .or_else(|| props.get("audioStream"))
-            .or_else(|| props.get("subtitleStream"));
-
-        let stream_num: u16 = match stream_num_str.and_then(|s| s.parse().ok()) {
-            Some(n) if n > 0 => n,
-            _ => continue,
-        };
-
         if !is_audio && !is_subtitle {
             continue;
         }
@@ -305,6 +295,24 @@ fn parse_menu_base_text(text: &str) -> Vec<StreamLabel> {
             StreamLabelType::Audio
         } else {
             StreamLabelType::Subtitle
+        };
+
+        // An entry may name both streams of a menu choice: its own type's keys come first.
+        let (nums, langs) = match stream_type {
+            StreamLabelType::Audio => (
+                ["streamNumber", "audioStream", "subtitleStream"],
+                ["audioLanguage", "subtitleLanguage"],
+            ),
+            StreamLabelType::Subtitle => (
+                ["streamNumber", "subtitleStream", "audioStream"],
+                ["subtitleLanguage", "audioLanguage"],
+            ),
+        };
+        let stream_num_str = nums.iter().find_map(|k| props.get(*k));
+
+        let stream_num: u16 = match stream_num_str.and_then(|s| s.parse().ok()) {
+            Some(n) if n > 0 => n,
+            _ => continue,
         };
 
         let name = props.get("name").cloned().unwrap_or_default();
@@ -327,9 +335,9 @@ fn parse_menu_base_text(text: &str) -> Vec<StreamLabel> {
         };
 
         // Try to extract language from audioLanguage/subtitleLanguage prop
-        let language = props
-            .get("audioLanguage")
-            .or_else(|| props.get("subtitleLanguage"))
+        let language = langs
+            .iter()
+            .find_map(|k| props.get(*k))
             .cloned()
             .unwrap_or_default();
 

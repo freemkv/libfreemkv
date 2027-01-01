@@ -28,10 +28,10 @@ pub fn detect(_reader: &mut dyn SectorSource, udf: &UdfFs) -> bool {
 
 pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> {
     let data = super::read_jar_file(reader, udf, "playlists.xml")?;
-    let text = std::str::from_utf8(&data).ok()?;
+    let text = String::from_utf8_lossy(&data);
 
     // Find the feature playlist (three tiers, see find_feature_playlist).
-    let feature = find_feature_playlist(text)?;
+    let feature = find_feature_playlist(&text)?;
 
     let labels = labels_from_feature(feature);
 
