@@ -629,6 +629,14 @@
 - DTS Express tracks keep their type, and DTS-HD tracks with a regional label ("(US) DTS-HD Master Audio 5.1") theirs, when an MKV is read back.
 - Writing an FMKV header with many large codec configurations is faster.
 - A crafted MKV can no longer make the reader inflate unlimited data that yields almost nothing.
+- A whole-disc DVD copy no longer stops over a few damaged or stray scrambled packs: they are counted as lost and the copy goes on.
+- A damaged pack no longer costs a DVD file its key, neither its own nor one shared with its title set.
+- A DVD title whose key is found goes on past a damaged stretch instead of ending with E7023.
+- Clear DVD packs with stray scramble bits are no longer garbled after a damaged pack.
+- A whole-disc DVD copy reads less twice while it looks for a key.
+- Blanked units near a gap at the end of a disc are counted once.
+- A disc whose unit key file is blank in every copy now has that recorded as the cause (E7031 in `Disc::aacs_error`).
+- Crafted discs can no longer stall the scan with shared descriptor chains or oversized HD DVD title key files.
 
 ## [1.8.15] — 2026-12-30
 
