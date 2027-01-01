@@ -77,3 +77,12 @@ fn a_drive_let_go_before_another_was_opened_is_not_absent() {
     // The name is B's now.
     assert_eq!(mark.answer("disk4", Absent, t0), Absent);
 }
+
+#[test]
+fn a_disc_the_drive_answered_for_counts() {
+    let t0 = Instant::now();
+    let mut mark = held(false, t0);
+    mark.note_disc();
+    mark.release(t0);
+    assert_eq!(mark.answer("disk4", Absent, t0), Settling);
+}

@@ -83,6 +83,11 @@ impl HoldMark {
         self.released.get_or_insert(now);
     }
 
+    /// The drive answered as only one with a disc does.
+    pub(crate) fn note_disc(&mut self) {
+        self.had_disc = true;
+    }
+
     /// The disc was ejected by a command.
     pub(crate) fn eject(&mut self) {
         self.had_disc = false;

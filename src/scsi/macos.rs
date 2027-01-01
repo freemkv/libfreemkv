@@ -539,6 +539,13 @@ impl ScsiTransport for MacScsiTransport {
         if opcode == 0x1B && cdb.get(4).is_some_and(|b| b & 0b11 == 0b10) {
             hold().eject();
         }
+        // GOOD to these only with a disc in the drive.
+        if matches!(
+            opcode,
+            super::SCSI_TEST_UNIT_READY | super::SCSI_READ_10 | super::SCSI_READ_12
+        ) {
+            hold().note_disc();
+        }
 
         Ok(ScsiResult {
             status: 0,
