@@ -11,6 +11,28 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+// Bytes of the output buffer.
+const WRITE_BUF: usize = 256 * 1024;
+
+// stdout without std's line buffer, which writes once per newline byte of binary data.
+fn raw_stdout() -> Box<dyn Write + Send + Sync> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        if let Ok(fd) = io::stdout().as_fd().try_clone_to_owned() {
+            return Box::new(std::fs::File::from(fd));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsHandle;
+        if let Ok(handle) = io::stdout().as_handle().try_clone_to_owned() {
+            return Box::new(std::fs::File::from(handle));
+        }
+    }
+    Box::new(io::stdout())
+}
+
 // Bytes the stdin thread reads at a time.
 const STDIN_CHUNK: usize = 256 * 1024;
 
@@ -172,14 +194,14 @@ impl StdioStream {
 
     /// Create a stdio stream for writing (stdout).
     pub fn output(title: &DiscTitle) -> Self {
-        Self::from_writer(title, Box::new(io::stdout()))
+        Self::from_writer(title, raw_stdout())
     }
 
     fn from_writer(title: &DiscTitle, writer: Box<dyn Write + Send + Sync>) -> Self {
         Self {
             disc_title: title.clone(),
             reader: None,
-            writer: Some(io::BufWriter::new(writer)),
+            writer: Some(io::BufWriter::with_capacity(WRITE_BUF, writer)),
             header_written: false,
             header_read: false,
             meta_parsed: false,
