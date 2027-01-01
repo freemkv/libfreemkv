@@ -84,10 +84,19 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<DiscMetadata>
             continue;
         }
         let path = format!("/BDMV/META/DL/{}", entry.name);
-        let Ok(bytes) = udf.read_file(reader, &path) else {
-            continue;
+        let bytes = match udf.read_file(reader, &path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                tracing::warn!(
+                    file = ?entry.name,
+                    error_code = e.code(),
+                    "disc title file cannot be read"
+                );
+                continue;
+            }
         };
         let Ok(text) = std::str::from_utf8(&bytes) else {
+            tracing::warn!(file = ?entry.name, "disc title file is not UTF-8; skipped");
             continue;
         };
         let Some((title, description, disc_set)) = parse_bdmt_xml(text) else {
