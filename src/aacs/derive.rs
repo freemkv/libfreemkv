@@ -384,11 +384,11 @@ pub fn recover_dk_position(mkb: &[u8], key: &[u8; 16]) -> Option<DeviceKey> {
             .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, search).ok())
             .collect();
         let own = search();
-        let theirs = helpers.into_iter().filter_map(|h| {
+        let mut theirs = helpers.into_iter().filter_map(|h| {
             h.join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         });
-        theirs.fold(own, Option::or)
+        own.or_else(|| theirs.next())
     });
     found.and_then(|(uv, mask)| resolve_dk_node(mkb, key, uv, mask))
 }
