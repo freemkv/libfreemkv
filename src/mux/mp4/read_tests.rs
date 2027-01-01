@@ -150,7 +150,7 @@ fn sample_offsets_advances_through_distinct_sizes_within_one_chunk() {
 }
 
 #[test]
-fn read_rejects_sample_offset_past_eof() {
+fn a_sample_past_the_end_is_left_out_and_counted() {
     use crate::disc::{
         Codec, DiscTitle, FrameRate, HdrFormat, Resolution, Stream as DiscStreamE, VideoStream,
     };
@@ -190,16 +190,11 @@ fn read_rejects_sample_offset_past_eof() {
         sink.finish().unwrap();
     }
     // Faststart puts `moov` near the front, so a 64 KiB truncation keeps the
-    // parseable moov but drops mdat; read() must reject the resulting
-    // out-of-range sample rather than allocate for it or read past EOF.
+    // parseable moov but drops mdat: the sample is out of range.
     buf.truncate(64 * 1024);
     let mut rd = Mp4Reader::from_reader(Cursor::new(buf), "trunc".into()).unwrap();
-    let err = rd.read().unwrap_err();
-    assert_eq!(
-        err.kind(),
-        std::io::ErrorKind::InvalidData,
-        "a sample offset past EOF must be rejected"
-    );
+    assert_eq!((rd.errors(), rd.lost_bytes()), (1, 700));
+    assert!(rd.read().unwrap().is_none());
 }
 
 // `Stream::read`'s own `s.size as u64 > MAX_ALLOC_BYTES` cap — a separate call site from

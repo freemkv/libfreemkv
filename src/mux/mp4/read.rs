@@ -116,6 +116,13 @@ fn run_value<T: Copy>(runs: &[(u32, T)], at: &mut (usize, u32)) -> Option<T> {
     None
 }
 
+impl SampleRef {
+    // Whether the whole sample lies in a file of `file_len` bytes.
+    fn in_file(&self, file_len: u64) -> bool {
+        (self.offset.checked_add(u64::from(self.size))).is_some_and(|end| end <= file_len)
+    }
+}
+
 impl TrackTables {
     // The sample at `at`, which then moves on.
     fn next(&self, at: &mut At) -> Option<SampleRef> {
@@ -137,7 +144,7 @@ impl TrackTables {
         };
         let offset = at.offset;
         // `offset`/`size` are untrusted; saturate so a crafted co64 offset near u64::MAX
-        // can't overflow-panic (the read() EOF guard rejects it later).
+        // can't overflow-panic (read() leaves it out).
         at.offset = offset.saturating_add(u64::from(size));
         at.in_chunk += 1;
         if at.in_chunk >= per {
@@ -233,8 +240,7 @@ impl Damage {
 /// source) or an in-memory `Cursor` (round-trip tests).
 pub struct Mp4Reader<R: Read + Seek> {
     file: R,
-    /// Total length of the backing file, captured at open — used to reject a
-    /// crafted `stsz` sample size that would over-allocate the per-sample buffer.
+    /// Length of the backing file at open: samples past it are left out.
     file_len: u64,
     title: DiscTitle,
     tracks: Vec<TrackTables>,
@@ -554,13 +560,16 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 edit_ticks: 0,
                 timescale,
             };
-            // Samples past the end of the file are left out, so a truncated file still reads.
+            // Samples past the end of a cut file are counted here and left out by `read`.
             let mut at = At::default();
-            let mut in_file = 0u64;
+            let (mut in_file, mut cut, mut cut_bytes) = (0u64, 0u64, 0u64);
             while let Some(s) = samples.next(&mut at) {
-                let end = s.offset.checked_add(u64::from(s.size));
-                if end.is_some_and(|end| end <= file_len) {
-                    in_file = in_file.saturating_add(u64::from(s.size));
+                let size = u64::from(s.size);
+                if s.in_file(file_len) {
+                    in_file = in_file.saturating_add(size);
+                } else {
+                    cut += 1;
+                    cut_bytes = cut_bytes.saturating_add(size);
                 }
             }
             if in_file > bytes_left {
@@ -571,6 +580,15 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 );
                 damage.hit(declared_bytes(stbl, file_len));
                 continue;
+            }
+            if cut > 0 {
+                tracing::warn!(
+                    track = track_idx,
+                    samples = cut,
+                    bytes = cut_bytes,
+                    "mp4: the file ends before these samples; they are left out"
+                );
+                damage.hit(cut_bytes);
             }
             // ISO 11172-3 layer field: `Mp3` from the esds OTI covers Layers I-III.
             let first = samples.next(&mut At::default());
@@ -772,18 +790,19 @@ fn declared_bytes(stbl: &[u8], file_len: u64) -> u64 {
 
 impl<R: Read + Seek + Send> PesSource for Mp4Reader<R> {
     fn read(&mut self) -> io::Result<Option<PesFrame>> {
-        let Some(s) = self.plan.pop(&self.tracks) else {
-            return if self.unread_fragments {
-                Err(crate::error::Error::Mp4Invalid.into())
-            } else {
-                Ok(None)
-            };
+        let s = loop {
+            match self.plan.pop(&self.tracks) {
+                Some(s) if s.in_file(self.file_len) => break s,
+                // Past the end of a cut file: counted at open.
+                Some(_) => {}
+                None if self.unread_fragments => {
+                    return Err(crate::error::Error::Mp4Invalid.into());
+                }
+                None => return Ok(None),
+            }
         };
-        // `s.size`/`s.offset` come from the untrusted stsz/stco tables; reject a
-        // sample that claims to extend past EOF before allocating its buffer, so a
-        // crafted size can't force a multi-GB allocation the read would then fail.
-        let end = s.offset.checked_add(s.size as u64);
-        if s.size as u64 > MAX_ALLOC_BYTES || end.is_none_or(|e| e > self.file_len) {
+        // `s.size` is untrusted: no buffer over the cap is allocated.
+        if u64::from(s.size) > MAX_ALLOC_BYTES {
             return Err(crate::error::Error::Mp4Invalid.into());
         }
         self.file.seek(SeekFrom::Start(s.offset))?;
