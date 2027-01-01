@@ -1817,7 +1817,16 @@ fn extents_that_need_the_same_tracks_share_one_list() {
     cache.insert((5000, 1, 0x1200), known);
     let mut evidence: HashMap<u16, TrackEvidence> =
         pids.iter().map(|&p| (p, Default::default())).collect();
-    let todo = plan_probe(&extents, &pids, |n| n, &cache, &mut evidence, None).expect("no Stop");
+    let todo = plan_probe(
+        &extents,
+        &pids,
+        |n| n,
+        |_| false,
+        &cache,
+        &mut evidence,
+        None,
+    )
+    .expect("no Stop");
     assert_eq!(todo.len(), 1000);
     assert_eq!(todo[499].1[..], pids[..]);
     assert_eq!(todo[500].1[..], pids[1..]);
@@ -1827,7 +1836,15 @@ fn extents_that_need_the_same_tracks_share_one_list() {
 
     let halt = crate::halt::Halt::new();
     halt.cancel();
-    let stopped = plan_probe(&extents, &pids, |n| n, &cache, &mut evidence, Some(&halt));
+    let stopped = plan_probe(
+        &extents,
+        &pids,
+        |n| n,
+        |_| false,
+        &cache,
+        &mut evidence,
+        Some(&halt),
+    );
     assert!(stopped.is_none());
 }
 

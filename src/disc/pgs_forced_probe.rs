@@ -11,7 +11,7 @@
 use crate::disc::{Codec, DiscTitle, Stream};
 use crate::error::Error;
 use crate::mux::codec::CodecParser;
-use crate::mux::codec::pgs::{ForcedTracker, PgsParser};
+use crate::mux::codec::pgs::{DEMOTE_MIN_DISPLAY_SETS, ForcedTracker, PgsParser};
 use crate::mux::ts::TsDemuxer;
 use crate::sector::SectorSource;
 use std::collections::HashMap;
@@ -155,6 +155,16 @@ impl TrackEvidence {
         self.sampled |= other.sampled;
     }
 
+    // Another read of the same bytes: facts add up, but the display sets may be the same ones,
+    // so the larger count stands rather than the sum.
+    fn overlay(&mut self, again: Self) {
+        self.observed |= again.observed;
+        self.non_forced |= again.non_forced;
+        self.forced_seen |= again.forced_seen;
+        self.displays = self.displays.max(again.displays);
+        self.sampled &= again.sampled;
+    }
+
     fn facts(&self) -> crate::mux::codec::pgs::ForcedFacts {
         crate::mux::codec::pgs::ForcedFacts {
             displays: self.displays,
@@ -181,6 +191,14 @@ impl CachedEvidence {
     // that coverage. So each re-read doubles it, and all of them cost two full reads at most.
     fn answers(&self, wanted: u32) -> bool {
         self.evidence.non_forced
+            || !self.evidence.sampled
+            || self.covered.saturating_mul(2) >= wanted
+    }
+
+    // Whether the entry is enough to clear a wrong forced label, which takes `demotable`'s count
+    // of display sets: a thin one is, only if this run would not see much more.
+    fn may_clear_a_label(&self, wanted: u32) -> bool {
+        self.evidence.displays >= DEMOTE_MIN_DISPLAY_SETS
             || !self.evidence.sampled
             || self.covered.saturating_mul(2) >= wanted
     }
@@ -226,7 +244,7 @@ struct FailedExtent {
 }
 
 // Tries of an extent whose reads fail: one more than the first, as a fault can pass.
-const MAX_EXTENT_FAILURES: u8 = 2;
+pub(super) const MAX_EXTENT_FAILURES: u8 = 2;
 // Most failed extents remembered; past it one is read again.
 const MAX_FAILED_EXTENTS: usize = 1024;
 // Most bad runs remembered per extent.
@@ -249,14 +267,7 @@ fn memoise(
     match cache.entry(key) {
         Entry::Occupied(mut known) => {
             let prev = known.get_mut();
-            prev.evidence.observed |= fresh.evidence.observed;
-            prev.evidence.non_forced |= fresh.evidence.non_forced;
-            prev.evidence.forced_seen |= fresh.evidence.forced_seen;
-            // MAX, not sum: the two reads overlap on the same extent, so adding them would
-            // count the same display sets twice and inflate the count the demotion shape test
-            // reads.
-            prev.evidence.displays = prev.evidence.displays.max(fresh.evidence.displays);
-            prev.evidence.sampled &= fresh.evidence.sampled;
+            prev.evidence.overlay(fresh.evidence);
             prev.covered = prev.covered.max(fresh.covered);
         }
         Entry::Vacant(slot) if !full => {
@@ -277,6 +288,7 @@ fn plan_probe(
     extents: &[crate::disc::Extent],
     pg_pids: &[u16],
     wanted: impl Fn(u32) -> u32,
+    labelled: impl Fn(u16) -> bool,
     cache: &ForcedProbeCache,
     evidence: &mut HashMap<u16, TrackEvidence>,
     halt: Option<&crate::halt::Halt>,
@@ -293,7 +305,9 @@ fn plan_probe(
             match cache.get(&(ext.start_lba, ext.sector_count, pid)) {
                 // The entry covers at least half of what this run meant to read, or
                 // settles the track outright.
-                Some(hit) if hit.answers(wanted) => {
+                Some(hit)
+                    if hit.answers(wanted) && (!labelled(pid) || hit.may_clear_a_label(wanted)) =>
+                {
                     if let Some(slot) = evidence.get_mut(&pid) {
                         slot.merge(hit.evidence);
                     }
@@ -320,7 +334,7 @@ fn plan_probe(
 // verdict: "not forced" is positive evidence (sound however the loop stopped); "forced" is an
 // absence claim.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum StopReason {
+pub(super) enum StopReason {
     /// Every extent was read to its end, or every track had already settled as
     /// not-forced. The observation is as complete as it will ever get.
     Exhausted,
@@ -339,7 +353,7 @@ impl StopReason {
     /// Whether "no non-forced display set was seen" is a meaningful statement
     /// about the track — i.e. whether a `forced` verdict may be asserted and the
     /// result memoised.
-    fn absence_is_conclusive(self) -> bool {
+    pub(super) fn absence_is_conclusive(self) -> bool {
         match self {
             Self::Exhausted | Self::Budget => true,
             Self::Halted | Self::ReadFailed => false,
@@ -364,8 +378,8 @@ fn observe(
     }
 }
 
-// Read the title's PGS streams and set `SubtitleStream::forced` from their
-// content (only PGS; DVD VobSub forced comes from the IFO/vendor path).
+// Read the title's PGS streams and set `SubtitleStream::forced` from their content (PGS only;
+// DVD VobSub has its own probe, `dvd_forced_probe`).
 // Best-effort: never fails, and an inconclusive run is NOT memoised.
 pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
     reader: &mut S,
@@ -424,8 +438,16 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
     // nothing usable for them. A track already answered by the cache is not
     // demuxed again from that extent, so its evidence is counted exactly once.
     let wanted = |sector_count: u32| planned_coverage(sector_count, share(sector_count));
-    let Some(todo) = plan_probe(&title.extents, &pg_pids, wanted, cache, &mut evidence, halt)
-    else {
+    let labelled = |pid: u16| vendor_forced.get(&pid).copied().unwrap_or(false);
+    let Some(todo) = plan_probe(
+        &title.extents,
+        &pg_pids,
+        wanted,
+        labelled,
+        cache,
+        &mut evidence,
+        halt,
+    ) else {
         // Stopped part way: as after a cut-short read, only "not forced" may be said.
         apply_verdicts(title, &verdicts(&evidence, false));
         return;
@@ -697,7 +719,7 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
                 for (&pid, t) in trackers.iter() {
                     let ev = tracker_evidence(t, true);
                     match failed.seen.iter_mut().find(|(p, _)| *p == pid) {
-                        Some(known) => known.1 = ev,
+                        Some(known) => known.1.overlay(ev),
                         None => failed.seen.push((pid, ev)),
                     }
                 }
