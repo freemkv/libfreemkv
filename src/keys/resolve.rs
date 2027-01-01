@@ -741,15 +741,22 @@ fn resolve_one_unit(
     let (layout, clip) = scope_layout(ev);
     // The disc's segments, in scope or not: the main title sampled may hold the clip.
     let segments = layout_segments(ev.fmts.as_ref());
-    let samples = sampler.main_samples(ev.main.as_ref(), MIN_SAMPLE_UNITS, &segments, run.halt)?;
+    // With the segments hidden some samples can be forensic units, and one window can lie in a
+    // segment: take the samples of several windows, and the key that opens the most.
+    let wanted = match ev.segments_hidden {
+        true => SAMPLE_CAP,
+        false => MIN_SAMPLE_UNITS,
+    };
+    let samples = sampler.main_samples(ev.main.as_ref(), wanted, &segments, run.halt)?;
     if samples.is_empty() {
         return Ok(None);
     }
     // Two opened samples prove a key (rule 1), or the one when only one was found.
     let need = samples.len().min(2);
     let opener = |run: &Run| {
-        (0..run.pool.len())
-            .find(|&slot| samples.iter().filter(|u| run.opens(u, slot)).count() >= need)
+        run.best(&samples)
+            .filter(|&(_, n)| n >= need)
+            .map(|(slot, _)| slot)
     };
     let mut slot = opener(run);
     // Sample-independent sources (a local keydb) before those that need the samples.
