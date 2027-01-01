@@ -2018,8 +2018,9 @@ fn a_failed_read_names_the_file_once() {
     );
 }
 
-// A title set whose second VOB part carries `nav` in sector 5, with the first part cut short.
-fn cut_part_set(tag: &str, nav: bool) -> Scratch {
+// A title set whose second VOB part carries `nav` in sector 5, with the first part cut to
+// `first` sectors.
+fn cut_part_set(tag: &str, nav: bool, first: usize) -> Scratch {
     let s = Scratch::new(tag);
     let mut second = pattern(2, 100 * SECTOR);
     if nav {
@@ -2032,7 +2033,7 @@ fn cut_part_set(tag: &str, nav: bool) -> Scratch {
     }
     s.file("VIDEO_TS/VIDEO_TS.IFO", &vec![0u8; SECTOR]);
     s.file("VIDEO_TS/VTS_01_0.IFO", &sized_ifo(1, 201));
-    s.file("VIDEO_TS/VTS_01_1.VOB", &pattern(1, 3 * SECTOR));
+    s.file("VIDEO_TS/VTS_01_1.VOB", &pattern(1, first * SECTOR));
     s.file("VIDEO_TS/VTS_01_2.VOB", &second);
     s.file("VIDEO_TS/VTS_01_0.BUP", &sized_ifo(1, 201));
     s
@@ -2040,7 +2041,7 @@ fn cut_part_set(tag: &str, nav: bool) -> Scratch {
 
 #[test]
 fn a_cut_vob_part_does_not_move_the_next_one() {
-    let s = cut_part_set("dvdcut", true);
+    let s = cut_part_set("dvdcut", true, 3);
     let mut img = DirImage::open(s.path()).unwrap();
     assert_eq!(past_ifo(&mut img, "VTS_01_2.VOB"), 101);
     let mut buf = vec![0xEEu8; SECTOR];
@@ -2050,7 +2051,7 @@ fn a_cut_vob_part_does_not_move_the_next_one() {
     assert_eq!(past_ifo(&mut img, "VTS_01_0.BUP"), 201);
 
     // With no navigation pack the part stays where it was, and the log names it.
-    let s = cut_part_set("dvdcutnonav", false);
+    let s = cut_part_set("dvdcutnonav", false, 3);
     let (img, events) = crate::testlog::capture(|| DirImage::open(s.path()));
     let mut img = img.unwrap();
     assert_eq!(past_ifo(&mut img, "VTS_01_2.VOB"), 4);
@@ -2066,4 +2067,12 @@ fn a_folder_opened_by_a_dot_path_keeps_its_name() {
     s.file("MY_MOVIE/BDMV/index.bdmv", b"INDX0200");
     let img = DirImage::open(&s.path().join("MY_MOVIE/BDMV/..")).unwrap();
     assert_eq!(img.volume_id(), "MY_MOVIE");
+}
+
+// A cut small enough to pass for padding still moves the next part, when its pack says so.
+#[test]
+fn a_part_cut_within_the_padding_does_not_move_the_next_one() {
+    let s = cut_part_set("dvdcutpad", true, 80);
+    let mut img = DirImage::open(s.path()).unwrap();
+    assert_eq!(past_ifo(&mut img, "VTS_01_2.VOB"), 101);
 }

@@ -1,4 +1,4 @@
-use super::fixture::{MemDisc, PART_START, build_udf_skeleton};
+use super::fixture::{DirSpec, MemDisc, PART_START, build_udf_skeleton, file_with, lay_dir};
 use super::*;
 use std::collections::HashMap;
 
@@ -1282,4 +1282,32 @@ fn a_failed_anchor_read_of_a_drive_ends_the_mount() {
     let got = read_filesystem_sized(&mut src, 5_000).map(|_| ());
     assert!(matches!(got, Err(Error::IoError { .. })), "{got:?}");
     assert_eq!(src.reads, [256]);
+}
+
+#[test]
+fn the_metadata_ranges_of_a_plain_partition_mount_on_their_own() {
+    let mut disc = MemDisc::new();
+    build_udf_skeleton(&mut disc, 10);
+    let ifo = file_with("VIDEO_TS.IFO", 30, 500, vec![7u8; 2048], false);
+    let video_ts = DirSpec {
+        name: "VIDEO_TS".into(),
+        icb_lba: 20,
+        dir_data_lba: 21,
+        files: vec![ifo],
+        subdirs: vec![],
+    };
+    let root = DirSpec {
+        name: String::new(),
+        icb_lba: 10,
+        dir_data_lba: 11,
+        files: Vec::new(),
+        subdirs: vec![video_ts],
+    };
+    lay_dir(&mut disc, &root);
+    let fs = read_filesystem(&mut disc).expect("fs");
+    let ranges = fs.metadata_sector_ranges(&mut disc).expect("ranges");
+    let mut scoped = disc.scoped(&ranges);
+    let copy = read_filesystem(&mut scoped).expect("the ranges mount");
+    let data = copy.read_file(&mut scoped, "/VIDEO_TS/VIDEO_TS.IFO");
+    assert_eq!(data.expect("read"), vec![7u8; 2048]);
 }

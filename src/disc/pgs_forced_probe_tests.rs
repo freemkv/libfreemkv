@@ -2322,3 +2322,171 @@ fn the_early_exit_weighs_a_label_against_every_track() {
     probe_and_set_forced(&mut reader, &mut second, &mut cache, None);
     assert!(!forced_flag(&second, LABELLED));
 }
+
+// One flagged set of the labelled track: the disc uses the flag.
+fn flagged_set() -> TrackShape {
+    let mut t = track(LABELLED, 9, 3, 1);
+    t.forced = true;
+    t
+}
+
+#[test]
+fn a_label_is_kept_when_a_new_track_shares_the_clip() {
+    let mut reader = SyntheticClipReader::new(vec![
+        track(LABELLED, 0, 3000, 334),
+        flagged_set(),
+        track(0x1201, 0, 30, 33_334),
+        track(0x1203, 0, 30, 33_334),
+    ]);
+    let mut cache = ForcedProbeCache::new();
+    let mut probe = |reader: &mut SyntheticClipReader, other: u16| {
+        let mut title = labelled_title(LABELLED, &[other], 1);
+        probe_and_set_forced(reader, &mut title, &mut cache, None);
+        forced_flag(&title, LABELLED)
+    };
+    assert!(probe(&mut reader, 0x1201));
+    assert!(probe(&mut reader, 0x1203), "a new track on the clip");
+    let served = reader.served;
+    assert!(probe(&mut reader, 0x1203), "from the cache");
+    assert_eq!(reader.served, served);
+}
+
+#[test]
+fn a_label_is_kept_when_its_extents_were_covered_unevenly() {
+    let mut reader = SyntheticClipReader::new(vec![
+        track(LABELLED, 0, 1800, 2223),
+        flagged_set(),
+        track(0x1201, 0, 30, 33_334),
+        track(0x1203, 0, 300, 13_334),
+    ]);
+    let mut cache = ForcedProbeCache::new();
+    let mut first = labelled_title(LABELLED, &[0x1201], 1);
+    probe_and_set_forced(&mut reader, &mut first, &mut cache, None);
+    assert!(forced_flag(&first, LABELLED));
+    for run in 0..2 {
+        let mut longer = labelled_title(LABELLED, &[0x1203], 4);
+        probe_and_set_forced(&mut reader, &mut longer, &mut cache, None);
+        assert!(forced_flag(&longer, LABELLED), "run {run}");
+    }
+}
+
+#[test]
+fn a_pid_listed_twice_is_counted_once() {
+    let mut cache = ForcedProbeCache::new();
+    let one_set = CachedEvidence {
+        evidence: TrackEvidence {
+            observed: true,
+            forced_seen: true,
+            displays: 1,
+            sampled: true,
+            ..Default::default()
+        },
+        covered: PROBE_BUDGET_SECTORS,
+    };
+    cache.insert((0, 1_200_000, 0x1200), one_set);
+    let mut title = over_one_extent(0x1200, 1_200_000);
+    title.streams.push(subtitle_stream(0x1200, false));
+    title.codec_privates.push(None);
+    let mut reader = EndlessReader { served: 0 };
+    probe_and_set_forced(&mut reader, &mut title, &mut cache, None);
+    for s in &title.streams {
+        assert!(matches!(s, Stream::Subtitle(sub) if !sub.forced), "{s:?}");
+    }
+}
+
+#[test]
+fn a_stalled_read_counts_its_display_sets_once() {
+    // Serves one sector on the first call, whole chunks after; sector 0 holds two sets.
+    struct FirstReadShort {
+        head: Vec<u8>,
+        calls: u32,
+    }
+    impl SectorSource for FirstReadShort {
+        fn read_sectors(
+            &mut self,
+            lba: u32,
+            count: u16,
+            buf: &mut [u8],
+            _recovery: bool,
+        ) -> crate::error::Result<usize> {
+            self.calls += 1;
+            let want = usize::from(count) * SECTOR_BYTES;
+            buf[..want].fill(0);
+            if lba == 0 {
+                buf[..self.head.len()].copy_from_slice(&self.head);
+            }
+            Ok(if self.calls == 1 { SECTOR_BYTES } else { want })
+        }
+        fn capacity_sectors(&self) -> u32 {
+            u32::MAX
+        }
+    }
+    let set = |objects: u8| {
+        let mut d = pcs_display(true);
+        d[PCS_NUM_OBJECTS_OFF] = objects;
+        d[2] = (d.len() - 3) as u8;
+        d.extend_from_slice(&[0x80, 0, 0]);
+        d
+    };
+    let mut head = bd_pes_packet(0x1200, 0, &set(1));
+    head.extend_from_slice(&bd_pes_packet(0x1200, 1, &set(0)));
+    let mut reader = FirstReadShort { head, calls: 0 };
+    let mut title = over_one_extent(0x1200, 1_200_000);
+    probe_and_set_forced(&mut reader, &mut title, &mut ForcedProbeCache::new(), None);
+    assert!(!forced_flag(&title, 0x1200), "one set, not two");
+}
+
+#[test]
+fn the_lists_of_a_plan_are_bounded() {
+    let pids: Vec<u16> = (0x1200..0x1A00).collect();
+    let extents: Vec<Extent> = (0..1500)
+        .map(|i| Extent {
+            start_lba: i * 10,
+            sector_count: 1,
+        })
+        .collect();
+    let mut cache = ForcedProbeCache::new();
+    // Every other extent knows one track of its own, so neighbours need different lists.
+    for i in (0..extents.len()).step_by(2) {
+        let known = CachedEvidence {
+            evidence: TrackEvidence {
+                observed: true,
+                ..Default::default()
+            },
+            covered: 1,
+        };
+        cache.insert((extents[i].start_lba, 1, pids[i]), known);
+    }
+    let mut evidence: HashMap<u16, TrackEvidence> =
+        pids.iter().map(|&p| (p, Default::default())).collect();
+    let todo = plan_probe(
+        &extents,
+        &pids,
+        |n| n,
+        |_| false,
+        &cache,
+        &mut evidence,
+        None,
+    )
+    .expect("no Stop");
+    assert_eq!(todo.len(), extents.len());
+    let lists: HashMap<*const u16, usize> =
+        todo.iter().map(|(_, p)| (p.as_ptr(), p.len())).collect();
+    let held: usize = lists.values().sum();
+    assert!(held <= 1_100_000, "{held}");
+}
+
+#[test]
+fn decoy_titles_over_one_clip_share_a_budget() {
+    let mut reader = EndlessReader { served: 0 };
+    let mut cache = ForcedProbeCache::new();
+    for i in 0..40 {
+        let mut title = pgs_title(0x1200, false);
+        title.extents = vec![Extent {
+            start_lba: 3 * i,
+            sector_count: 20_000,
+        }];
+        probe_and_set_forced(&mut reader, &mut title, &mut cache, None);
+    }
+    assert!(reader.served <= 400_000, "{}", reader.served);
+}

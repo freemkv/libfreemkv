@@ -200,3 +200,20 @@ fn a_read_past_the_buffer_is_repeated_too() {
     assert!(r.is_ok(), "{r:?}");
     assert_eq!(src.reads, [BAD, BAD]);
 }
+
+// The anchor itself can be the sector that hangs: another one says whether the bus works.
+#[test]
+fn a_hanging_anchor_is_not_a_dead_bus() {
+    for fault in BUS_FAULTS {
+        let mut src = faulty(&[KNOWN_GOOD_LBA], fault, 0, AfterFault::SameSectors);
+        let mut reads = ScanReads::new(&mut src);
+        let r = read(&mut reads, KNOWN_GOOD_LBA, 1);
+        assert!(matches!(r, Err(Error::DiscRead { .. })), "{r:?}");
+        assert!(reads.verdict(Ok(())).is_ok());
+
+        let mut src = faulty(&[KNOWN_GOOD_LBA], fault, 0, AfterFault::Dead);
+        let mut reads = ScanReads::new(&mut src);
+        let r = read(&mut reads, KNOWN_GOOD_LBA, 1);
+        assert!(matches!(r, Err(Error::SourceTerminated)), "{r:?}");
+    }
+}

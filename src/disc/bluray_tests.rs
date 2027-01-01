@@ -3861,9 +3861,8 @@ fn the_disc_title_search_is_bounded_over_all_folders() {
     assert!(data.len() <= 96, "{} title files read", data.len());
 }
 
-#[test]
-fn an_empty_ssif_does_not_hide_the_m2ts() {
-    let mut disc = MemDisc::new();
+// An empty `00001.ssif` beside a 1000-sector `00001.m2ts` (ICB at 100).
+fn empty_ssif_bd_fs(disc: &mut MemDisc) -> udf::UdfFs {
     let ssif = DirSpec {
         name: "SSIF".to_string(),
         icb_lba: 26,
@@ -3899,9 +3898,15 @@ fn an_empty_ssif_does_not_hide_the_m2ts() {
         files: Vec::new(),
         subdirs: vec![bdmv],
     };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = udf::read_filesystem(&mut disc).expect("fs");
+    build_udf_skeleton(disc, 10);
+    lay_dir(disc, &root);
+    udf::read_filesystem(disc).expect("fs")
+}
+
+#[test]
+fn an_empty_ssif_does_not_hide_the_m2ts() {
+    let mut disc = MemDisc::new();
+    let udf = empty_ssif_bd_fs(&mut disc);
     let pi = PiSpec {
         clip_id: *b"00001",
         in_time: 0,
@@ -4013,4 +4018,52 @@ fn the_playlists_of_one_scan_are_read_up_to_a_limit() {
     };
     Disc::scan_bluray_titles(&mut src, &udf, None).expect("scan");
     assert!(src.sectors <= 2048, "read {} sectors", src.sectors);
+}
+
+#[test]
+fn an_empty_ssif_does_not_hide_a_failed_m2ts() {
+    let mut disc = MemDisc::new();
+    let udf = empty_ssif_bd_fs(&mut disc);
+    let pi = PiSpec {
+        clip_id: *b"00001",
+        in_time: 0,
+        out_time: 60 * 45000,
+    };
+    let mpls = build_mpls(&[pi], (0, 0, 0, 0, 0, 0, 0, 0), &[], &[]);
+    let mut src = FaultyDisc::new(disc, &[PART_START + 100], bad_sector, 0);
+    let title = Disc::parse_playlist(&mut src, &udf, "00001.mpls", &mpls).expect("scan");
+    assert!(title.is_none(), "{:?}", title.map(|t| t.extents));
+}
+
+#[test]
+fn an_empty_clip_adds_nothing_to_the_title_size() {
+    let mut disc = MemDisc::new();
+    let udf = make_bdmv_fs(&mut disc, &[("00001", 0, 4000, 5000)]);
+    let pi = PiSpec {
+        clip_id: *b"00001",
+        in_time: 0,
+        out_time: 60 * 45000,
+    };
+    let mpls = build_mpls(&[pi], (0, 0, 0, 0, 0, 0, 0, 0), &[], &[]);
+    let title = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+        .expect("scan")
+        .expect("title");
+    assert_eq!(title.size_bytes, 0);
+}
+
+#[test]
+fn a_cut_playlist_folder_holds_the_bd_roster() {
+    let mut disc = MemDisc::new();
+    episodes_bd_fs(&mut disc, &episode_playlists());
+    // The PLAYLIST folder states 52 bytes more than its extents hold.
+    let at = PART_START + 26;
+    let mut icb = [0u8; 2048];
+    disc.read_sectors(at, 1, &mut icb, false).expect("icb");
+    let len = u64::from_le_bytes(icb[56..64].try_into().expect("8 bytes"));
+    icb[56..64].copy_from_slice(&(len + 52).to_le_bytes());
+    disc.put_bytes(at, &icb);
+    let udf = udf::read_filesystem(&mut disc).expect("fs");
+    let titles = Disc::scan_bluray_titles(&mut disc, &udf, None).expect("scan");
+    assert_eq!(titles.len(), 4);
+    assert_no_roster(&titles);
 }

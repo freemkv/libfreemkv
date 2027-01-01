@@ -1859,3 +1859,84 @@ fn a_refused_css_login_is_not_a_bus_route() {
     let d = Disc::scan(&mut rig.drive, &ScanOptions::default()).expect("scan");
     assert!(d.bus_route(&rig.drive).is_none());
 }
+
+// A sector 256 that hangs the drive is damage like any other: the mount goes to the backup.
+#[test]
+fn a_hanging_anchor_mounts_by_the_backup() {
+    let rig = |fail: Option<ReadFail>| {
+        Rig::new(bd_disc_with_a_backup_anchor_only(), |t| t.fail_read = fail)
+    };
+    let d = Disc::scan(&mut rig(hangs_at(&[256])).drive, &with_hc()).expect("scan");
+    assert!(!d.titles.is_empty());
+    let id = Disc::identify(&mut rig(hangs_at(&[256])).drive).expect("identify");
+    assert_eq!(id.format, DiscFormat::BluRay);
+    let (inf, _, _) =
+        Disc::read_aacs_inputs_from_drive(&mut rig(hangs_at(&[256])).drive).expect("key files");
+    assert_eq!(inf, vec![0xAB; 64]);
+
+    let r = Disc::scan(&mut rig(dies_at(&[256])).drive, &with_hc());
+    assert!(
+        matches!(&r, Err(e) if e.is_scsi_transport_failure()),
+        "{:?}",
+        r.map(|d| d.titles.len())
+    );
+}
+
+// `dvd_disc`, with an `AACS` folder holding a certificate and a title key file.
+fn dvd_disc_with_an_aacs_folder() -> MemDisc {
+    let mut mem = dvd_disc();
+    lay_dir(
+        &mut mem,
+        &DirSpec {
+            name: String::new(),
+            icb_lba: 10,
+            dir_data_lba: 11,
+            files: Vec::new(),
+            subdirs: vec![
+                DirSpec {
+                    name: "VIDEO_TS".into(),
+                    icb_lba: 20,
+                    dir_data_lba: 21,
+                    files: Vec::new(),
+                    subdirs: vec![],
+                },
+                DirSpec {
+                    name: "AACS".into(),
+                    icb_lba: 22,
+                    dir_data_lba: 23,
+                    files: vec![
+                        file_with("Content000.cer", 41, 610, cert(true), false),
+                        file_with("Unit_Key_RO.inf", 40, 600, vec![0xAB; 64], false),
+                    ],
+                    subdirs: vec![],
+                },
+            ],
+        },
+    );
+    mem
+}
+
+// A DVD's content is CSS: an AACS folder with a sound key file changes nothing.
+#[test]
+fn a_dvd_with_an_aacs_key_file_is_not_an_aacs_disc() {
+    let live = |mem: MemDisc| {
+        let mut rig = Rig::new(mem, |t| t.profile = 0x0010);
+        Disc::scan(&mut rig.drive, &with_hc()).expect("scan")
+    };
+    let image = |mut mem: MemDisc| {
+        Disc::scan_image(&mut mem, 9_999, &ScanOptions::default()).expect("scan")
+    };
+    for (d, plain) in [
+        (live(dvd_disc_with_an_aacs_folder()), live(dvd_disc())),
+        (image(dvd_disc_with_an_aacs_folder()), image(dvd_disc())),
+    ] {
+        assert!(d.aacs.is_none());
+        assert!(d.aacs_error.is_none(), "{:?}", d.aacs_error);
+        assert_eq!(d.encrypted, plain.encrypted);
+        assert!(d.keys_per_title());
+        assert_eq!(d.protection_label(), plain.protection_label());
+    }
+    let mut rig = Rig::new(dvd_disc_with_an_aacs_folder(), |t| t.profile = 0x0010);
+    let id = Disc::identify(&mut rig.drive).expect("identify");
+    assert!(!id.encrypted);
+}
