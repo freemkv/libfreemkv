@@ -26,12 +26,14 @@ const BATCH_SECTORS: u32 = crate::sector::read_stage::READ_BATCH_SECTORS;
 /// Reads 1536-sector batches from LBA 0, writing each while the next is read; decrypts nothing.
 /// Batches sit on LBA 0's unit grid, not each file's: wrap an AACS decrypting source, or it
 /// fails the first misaligned batch ([`Error::DecryptFailed`]). Each written batch emits a
-/// cumulative `BytesWritten`; a Stop keeps the partial file, any other failure removes it.
+/// cumulative `BytesWritten`; a Stop or an output that stops answering keeps the file, any
+/// other failure removes it.
 ///
 /// # Errors
 ///
-/// - [`Error::Halted`]/[`Error::IoError`], or whatever `read_sectors` returns
-///   (a short read is an error, not zero-filled).
+/// - [`Error::EmptyImage`] for zero sectors, [`Error::ShortImageRead`] for a short read
+///   (never zero-filled), [`Error::Halted`] for a Stop.
+/// - [`Error::IoError`], or whatever `read_sectors` or the flush returns.
 pub fn write_image(
     reader: &mut dyn SectorSource,
     dest: &Path,
@@ -58,17 +60,41 @@ fn write_image_with(
     if total_sectors == 0 {
         return Err(Error::EmptyImage);
     }
-    let sink = IsoSink::create(dest)?;
+    let mut sink = IsoSink::create(dest)?;
+    sink.set_halt(&ctx.halt);
     #[cfg(test)]
     let sink = sink.with_dir_sync(sync_dir);
     #[cfg(not(test))]
     let _ = sync_dir;
+    let ours = sink.handle();
     let r = copy_out(reader, Box::new(sink), total_sectors, ctx);
     // A failed copy leaves no truncated image at the final name; a halt keeps its partial.
-    if matches!(&r, Err(e) if !matches!(e, Error::Halted)) {
-        let _ = std::fs::remove_file(dest);
+    match &r {
+        // The output stopped answering: removing could hang too. The image is kept and may
+        // be cut short.
+        Err(e @ (Error::SyncTimeout | Error::SyncWorkerLost)) => {
+            tracing::warn!(target: "freemkv::io", error = %e, "the output stopped answering; the image is kept and may be incomplete");
+        }
+        Err(e) if !matches!(e, Error::Halted) => remove_incomplete(dest, ours),
+        _ => {}
     }
     r
+}
+
+// Remove a failed copy's image: only the regular file it wrote, through a symlink too.
+fn remove_incomplete(dest: &Path, ours: Option<std::fs::File>) {
+    use crate::io::artifact_lock::{file_identity, file_identity_of};
+    let target = std::fs::canonicalize(dest).unwrap_or_else(|_| dest.to_path_buf());
+    let regular = std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_file());
+    let id = ours.as_ref().and_then(|f| file_identity_of(f).ok());
+    drop(ours);
+    let removed = match regular && id.is_some() && file_identity(&target).ok() == id {
+        true => std::fs::remove_file(&target).is_ok(),
+        false => false,
+    };
+    if !removed {
+        tracing::warn!(target: "freemkv::io", path = %dest.display(), "a failed copy's output was not removed");
+    }
 }
 
 // Sectors `0..total_sectors` of `reader`, in order, into `sink`. A writer thread takes each

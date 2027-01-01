@@ -204,6 +204,11 @@ impl WritebackFile {
         }
     }
 
+    // Another handle to the wrapped file.
+    pub(crate) fn try_clone_file(&self) -> io::Result<File> {
+        self.file.try_clone()
+    }
+
     /// The wrapped file's identity, from its handle (see `file_identity_of`).
     pub(crate) fn identity(&self) -> io::Result<(u64, u64)> {
         crate::io::artifact_lock::file_identity_of(&self.file)

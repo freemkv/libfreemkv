@@ -36,8 +36,8 @@ fn the_null_device_is_recognised() {
 }
 
 // An `IsoSink` output that writes straight through, over `f`.
-fn out(f: File) -> BufWriter<File> {
-    BufWriter::with_capacity(0, f)
+fn out(f: File) -> BufWriter<WritebackFile> {
+    BufWriter::with_capacity(0, WritebackFile::new(f).unwrap())
 }
 
 // A failed write moves the file position: the retry must seek back to its sector.

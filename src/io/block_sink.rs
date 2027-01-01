@@ -5,9 +5,14 @@
 
 use crate::consts::SECTOR_BYTES;
 use crate::error::{Error, Result};
+use crate::halt::Halt;
+use crate::io::WritebackFile;
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+
+// Below write_image's 3 MiB batch, so a batch goes straight through; small writes still collect.
+const ISO_BUFFER: usize = 1024 * 1024;
 
 /// The platform's null device: the path a whole-disc copy to `null://` writes to, so the
 /// copy runs (and its mapfile records the read) with nothing kept. `/dev/null` on Unix,
@@ -46,10 +51,10 @@ pub trait BlockSink: Send {
 /// A sector-exact image file. Sequential writes stream through a buffer; a write at another
 /// sector seeks there first.
 pub struct IsoSink {
-    out: BufWriter<File>,
+    out: BufWriter<WritebackFile>,
     path: PathBuf,
-    // The next sector the file position is at.
-    at: u64,
+    // The sector the file position is at; `None` after a failed write.
+    at: Option<u64>,
     written: u64,
     // The parent-directory fsync (a seam so tests can make it fail).
     sync_dir: fn(&Path) -> std::io::Result<()>,
@@ -58,14 +63,24 @@ pub struct IsoSink {
 impl IsoSink {
     /// Create (truncate) the image at `path`.
     pub fn create(path: &Path) -> Result<IsoSink> {
-        let file = File::create(path).map_err(|source| Error::IoError { source })?;
+        let file = WritebackFile::create(path).map_err(Error::from)?;
         Ok(IsoSink {
-            out: BufWriter::with_capacity(4 * 1024 * 1024, file),
+            out: BufWriter::with_capacity(ISO_BUFFER, file),
             path: path.to_path_buf(),
-            at: 0,
+            at: Some(0),
             written: 0,
             sync_dir: crate::io::fsync::dir_checked,
         })
+    }
+
+    /// The Stop token its writes and final flush observe.
+    pub(crate) fn set_halt(&mut self, halt: &Halt) {
+        self.out.get_mut().set_halt(halt.clone());
+    }
+
+    // Another handle to the image, to identify it after the sink is gone.
+    pub(crate) fn handle(&self) -> Option<File> {
+        self.out.get_ref().try_clone_file().ok()
     }
 
     #[cfg(test)]
@@ -77,34 +92,33 @@ impl IsoSink {
 
 impl BlockSink for IsoSink {
     fn write_at(&mut self, lba: u64, bytes: &[u8]) -> Result<()> {
-        let io = |source| Error::IoError { source };
-        if lba != self.at {
+        if self.at.take() != Some(lba) {
             self.out
                 .seek(SeekFrom::Start(lba * SECTOR_BYTES as u64))
-                .map_err(io)?;
+                .map_err(Error::from)?;
         }
-        self.out.write_all(bytes).map_err(io)?;
-        self.at = lba + (bytes.len() / SECTOR_BYTES) as u64;
+        self.out.write_all(bytes).map_err(Error::from)?;
+        self.at = Some(lba + (bytes.len() / SECTOR_BYTES) as u64);
         self.written += bytes.len() as u64;
         Ok(())
     }
 
     fn finish(self: Box<Self>, how: Finish) -> Result<u64> {
         // `into_inner` (not `flush`) also surfaces buffered-write errors.
-        let file = self.out.into_inner().map_err(|e| Error::IoError {
-            source: e.into_error(),
-        })?;
+        let mut file = self
+            .out
+            .into_inner()
+            .map_err(|e| Error::from(e.into_error()))?;
         if how == Finish::Complete {
             // flush() only pushes bytes into the kernel: a crash or yanked volume could
             // leave a truncated file reported as complete.
-            file.sync_all()
-                .map_err(|source| Error::IoError { source })?;
+            file.sync_all().map_err(Error::from)?;
             // The file was just created: its directory entry needs its own fsync.
             let dir = match self.path.parent() {
                 Some(dir) if !dir.as_os_str().is_empty() => dir,
                 _ => Path::new("."),
             };
-            (self.sync_dir)(dir).map_err(|source| Error::IoError { source })?;
+            (self.sync_dir)(dir).map_err(Error::from)?;
         }
         Ok(self.written)
     }
