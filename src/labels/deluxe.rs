@@ -1111,7 +1111,8 @@ const MAX_CONSTRUCTIONS: usize = 4096;
 pub(crate) struct Decoded {
     /// One per `new X / invokespecial X.<init>` sequence, in bytecode order.
     pub constructions: Vec<Construction>,
-    /// Per array, the constructions stored into it, in order; `usize::MAX` for anything else.
+    /// Per array, the constructions stored into it, in index order; `usize::MAX` for anything else.
+    /// An element never stored is not shown.
     pub arrays: Vec<Vec<usize>>,
     /// The title wrappers, in bytecode order.
     pub titles: Vec<TitleTables>,
@@ -1160,7 +1161,11 @@ pub(crate) fn decode_binding_class(class: &ClassFile, master: &MasterEnumTable) 
     ctx.run(&code);
     Decoded {
         constructions: ctx.constructions,
-        arrays: ctx.arrays,
+        arrays: ctx
+            .arrays
+            .into_iter()
+            .map(|a| a.into_values().collect())
+            .collect(),
         titles: ctx.titles,
         drift: ctx.drift,
     }
@@ -1176,8 +1181,8 @@ struct BindingDecoder<'a> {
     /// in [`run`](Self::run). Zero until then.
     max_stack: usize,
     constructions: Vec<Construction>,
-    /// See [`Decoded::arrays`].
-    arrays: Vec<Vec<usize>>,
+    /// Per array, the construction stored at each index (see [`Decoded::arrays`]).
+    arrays: Vec<BTreeMap<u32, usize>>,
     /// Static fields holding one of `arrays`, by class and field name.
     statics: HashMap<(&'a str, &'a str), usize>,
     titles: Vec<TitleTables>,
@@ -1386,12 +1391,21 @@ impl<'a> BindingDecoder<'a> {
             LALOAD | DALOAD => self.op(insn, 2, true),
             IALOAD..=SALOAD => self.op(insn, 2, false),
             AASTORE => {
-                if let [.., StackVal::Array(array), _, value] = self.stack.as_slice() {
+                if let [.., StackVal::Array(array), index, value] = self.stack.as_slice() {
                     let item = match value {
                         StackVal::Built(i) => *i,
                         _ => usize::MAX,
                     };
-                    self.arrays[*array].push(item);
+                    let stores = &mut self.arrays[*array];
+                    // An index the walk does not know is taken for the one after the highest stored.
+                    let next = stores
+                        .last_key_value()
+                        .map_or(0, |(&at, _)| at.saturating_add(1));
+                    let at = match index {
+                        StackVal::Int(n) => u32::try_from(*n).unwrap_or(next),
+                        _ => next,
+                    };
+                    stores.insert(at, item);
                 }
                 self.pop_values(insn, 3);
             }
@@ -1582,7 +1596,7 @@ impl<'a> BindingDecoder<'a> {
             // anewarray / newarray / arraylength / instanceof: pop 1, push a ref or int.
             ANEWARRAY => {
                 self.pop_values(insn, 1);
-                self.arrays.push(Vec::new());
+                self.arrays.push(BTreeMap::new());
                 self.push(StackVal::Array(self.arrays.len() - 1));
             }
             NEWARRAY | ARRAYLENGTH | INSTANCEOF => self.op(insn, 1, false),
