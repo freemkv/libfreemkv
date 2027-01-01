@@ -74,6 +74,11 @@ impl DropTally {
     }
 
     /// Record an emitted (decodable) access unit.
+    /// Whether no access unit was kept or dropped so far.
+    pub(crate) fn is_untouched(&self) -> bool {
+        self.kept == 0 && self.dropped == 0
+    }
+
     pub(crate) fn record_kept(&mut self) {
         self.kept += 1;
     }
