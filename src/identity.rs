@@ -137,8 +137,8 @@ impl DriveId {
         Ok(id)
     }
 
-    /// Build identity from raw INQUIRY bytes and firmware date string.
-    /// Used by tests and when serial isn't available.
+    /// Build the identity from raw INQUIRY bytes and the firmware date. The serial number and the
+    /// raw 010Ch reply stay empty: `identify` fills them in afterwards.
     pub fn from_inquiry(inquiry: &[u8], firmware_date: &str) -> Self {
         DriveId {
             vendor_id: ascii_field(inquiry, 8, 16),

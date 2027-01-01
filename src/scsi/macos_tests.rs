@@ -1,8 +1,7 @@
 use super::{
     K_MAX_CDB_SIZE, MacScsiTransport, OPEN, ReopenTarget, SHIM_CANCELLED, SeenDrive, ShimDriveInfo,
-    bsd_name_of, cancel_byte, cstr_to_str, device_path_for_selector, disc_presence,
-    drive_info_from_shim, drive_port, drive_serial, map_shim_open_error, seen_drive,
-    shim_open_exclusive, shim_open_quick,
+    bsd_name_of, cancel_byte, cstr_to_str, disc_presence, drive_info_from_shim, drive_port,
+    drive_serial, map_shim_open_error, seen_drive, shim_open_exclusive, shim_open_quick,
 };
 use crate::error::Error;
 use crate::halt::{Halt, WAIT_SLICE};
@@ -29,22 +28,6 @@ fn bsd_name_strips_dev_and_raw_dev_prefixes() {
     );
 }
 
-#[test]
-fn list_path_preserves_registry_selector_and_uses_dev_for_bsd_name() {
-    assert_eq!(device_path_for_selector("disk4"), "/dev/disk4");
-    assert_eq!(device_path_for_selector("disk0"), "/dev/disk0");
-    assert_eq!(
-        device_path_for_selector("ioreg:4294967295"),
-        "ioreg:4294967295"
-    );
-    // Registry IDs are uint64 values and the shim emits the complete
-    // decimal value into its fixed-width selector field.
-    assert_eq!(
-        device_path_for_selector("ioreg:18446744073709551615"),
-        "ioreg:18446744073709551615"
-    );
-}
-
 fn shim_drive(selector: &[u8], vendor: &[u8], model: &[u8], firmware: &[u8]) -> ShimDriveInfo {
     let mut info = ShimDriveInfo {
         device_selector: [0; 32],
@@ -61,10 +44,10 @@ fn shim_drive(selector: &[u8], vendor: &[u8], model: &[u8], firmware: &[u8]) -> 
 }
 
 #[test]
-fn shim_drive_record_maps_bsd_selector_and_identity_fields() {
-    let info = shim_drive(b"disk4", b"HL-DT-ST", b"BD-RE BU40N", b"1.03");
+fn shim_drive_record_maps_the_selector_and_identity_fields() {
+    let info = shim_drive(b"ioreg:4295000001", b"HL-DT-ST", b"BD-RE BU40N", b"1.03");
     let mapped = drive_info_from_shim(&info).expect("non-empty selector");
-    assert_eq!(mapped.path, "/dev/disk4");
+    assert_eq!(mapped.path, "ioreg:4295000001");
     assert_eq!(mapped.vendor, "HL-DT-ST");
     assert_eq!(mapped.model, "BD-RE BU40N");
     assert_eq!(mapped.firmware, "1.03");

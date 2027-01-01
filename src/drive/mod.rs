@@ -4,20 +4,6 @@
 //! optionally unlocks/initializes via the `freemkv-unlock` dispatch
 //! (through `crate::unlock_bridge`), and reads sectors.
 
-pub fn extract_scsi_context(e: &Error) -> (u8, Option<crate::scsi::ScsiSense>) {
-    match e {
-        Error::ScsiError { status, sense, .. } => (*status, *sense),
-        Error::DiscRead { status, sense, .. } => (status.unwrap_or(0), *sense),
-        // A failed `ioctl(SG_IO)` or vanished device is a dead-bus fault, not a
-        // recoverable bad sector — map to SCSI_STATUS_TRANSPORT_FAILURE so sweep /
-        // patch / fill_extents abort the pass instead of zero-filling a wedged device.
-        Error::IoError { .. } | Error::DeviceNotFound { .. } => {
-            (crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE, None)
-        }
-        _ => (0, None),
-    }
-}
-
 pub(crate) mod allow;
 #[cfg(test)]
 mod stop_tests;
@@ -32,6 +18,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub(crate) use allow::CleanupCtx;
+
+/// The SCSI status and sense behind `e`. Status 0 means the error carries no SCSI context; an
+/// I/O error or a missing device counts as a transport failure (`FFh`), never as a bad sector.
+pub fn extract_scsi_context(e: &Error) -> (u8, Option<crate::scsi::ScsiSense>) {
+    match e {
+        Error::ScsiError { status, sense, .. } => (*status, *sense),
+        Error::DiscRead { status, sense, .. } => (status.unwrap_or(0), *sense),
+        // A failed `ioctl(SG_IO)` or vanished device is a dead-bus fault, not a
+        // recoverable bad sector — map to SCSI_STATUS_TRANSPORT_FAILURE so sweep /
+        // patch / fill_extents abort the pass instead of zero-filling a wedged device.
+        Error::IoError { .. } | Error::DeviceNotFound { .. } => {
+            (crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE, None)
+        }
+        _ => (0, None),
+    }
+}
 
 /// Physical state of the drive tray and disc.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -431,7 +433,7 @@ impl Drive {
     // command-builder/response-parser logic can be exercised against a mock.
     #[cfg(test)]
     pub(crate) fn from_transport_for_test(scsi: Box<dyn ScsiTransport>) -> Self {
-        Self::bare(scsi, "test".to_string(), Slot::own())
+        Self::from_transport(scsi)
     }
 
     /// Test fixture (feature `test-util`): a Drive over any transport (e.g.
@@ -1704,7 +1706,7 @@ impl Drive {
                     count,
                     inner_error = %e,
                     scsi_status = status,
-                    "Drive::read checked_exec failed"
+                    "Drive::read failed"
                 );
 
                 // Preserve dead-bus / disconnected-drive faults (E4000/E5000/E1000)

@@ -364,14 +364,10 @@ static io_registry_entry_t find_iomedia_child(io_registry_entry_t parent) {
 
     io_registry_entry_t child;
     while ((child = IOIteratorNext(iter)) != 0) {
-        char cls[128];
-        kr = IOObjectGetClass(child, cls);
-        if (kr == KERN_SUCCESS) {
-            // DVD and CD discs publish IODVDMedia / IOCDMedia, subclasses of IOMedia.
-            if (IOObjectConformsTo(child, kIOMediaClass)) {
-                IOObjectRelease(iter);
-                return child;
-            }
+        // DVD and CD discs publish IODVDMedia / IOCDMedia, subclasses of IOMedia.
+        if (IOObjectConformsTo(child, kIOMediaClass)) {
+            IOObjectRelease(iter);
+            return child;
         }
         IOObjectRelease(child);
     }

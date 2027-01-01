@@ -27,7 +27,7 @@ codegen-units = 1
 #           none of the ripping dependency tree.
 # `rip`   — the full ripping tree (drive lifecycle, disc/UDF/MPLS/CLPI parsing,
 #           AACS/CSS decrypt, PES/mux pipeline, freemkv-unlock seam). All
-#           heavy deps (serde, zip, rayon, roxmltree, crossbeam, memchr,
+#           heavy deps (serde, zip, flate2, rayon, roxmltree, crossbeam, memchr,
 #           sha1, sha2, aes, base64, socket2, rustix, freemkv-unlock, serde_json) live here.
 # `default = ["rip", "scsi"]` preserves today's full build byte-for-byte;
 # consumers wanting transport only use `default-features = false, features =

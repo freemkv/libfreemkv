@@ -248,8 +248,9 @@ impl SptiTransport {
 
 /// Enumerate optical drives on Windows without guessing device numbers: every
 /// `CdRomN` the object manager knows (from `QueryDosDeviceW`, so any N), plus
-/// any optical drive letter whose device is not already listed. Each candidate
-/// must answer INQUIRY as an optical peripheral (type 0x05).
+/// any optical drive letter whose device is not already listed.
+/// A candidate that answers as another kind of device, or is gone, is left out; one that does
+/// not answer is listed without its identity.
 pub(super) fn list_drives() -> Vec<super::DriveInfo> {
     let names = cdrom_device_names();
     let letters: Vec<(char, Option<u32>)> = optical_drive_letters()

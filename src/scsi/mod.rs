@@ -58,9 +58,9 @@ pub const SCSI_READ_DISC_STRUCTURE: u8 = 0xAD;
 /// AACS key class for REPORT KEY / SEND KEY commands.
 pub const AACS_KEY_CLASS: u8 = 0x02;
 
-// Timeout for TEST UNIT READY probes (drive_has_disc): cheapest SCSI op,
-// no data transfer, 5s is generous. Linux/Windows only — macOS answers
-// from the IOKit registry with no SCSI command, so no timeout applies.
+// Timeout for TEST UNIT READY: cheapest SCSI op, no data transfer, 5s is generous. Used by the
+// Linux and Windows presence probes and by `Drive::wait_ready` on every platform; a macOS
+// build without `rip` has no user.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) const TUR_TIMEOUT_MS: u32 = 5_000;
 
@@ -389,7 +389,7 @@ pub(crate) fn reports_power_on(e: &Error) -> bool {
 pub(crate) fn came_back() -> Error {
     Error::ScsiError {
         opcode: 0,
-        status: 0x02,
+        status: SCSI_STATUS_CHECK_CONDITION,
         sense: Some(ScsiSense {
             sense_key: SENSE_KEY_UNIT_ATTENTION,
             asc: ASC_RESET_OCCURRED,
@@ -461,7 +461,7 @@ pub trait ScsiTransport: Send {
     }
 }
 
-// ── Platform-agnostic open / reset ──────────────────────────────────────────
+// ── Platform-agnostic open, listing, presence ───────────────────────────────
 
 /// Open a SCSI transport for the given device path.
 /// Selects the right backend for the current platform.

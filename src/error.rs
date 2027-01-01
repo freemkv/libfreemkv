@@ -55,8 +55,8 @@ pub const E_UDF_UNRECORDED_EXTENT: u16 = 6017;
 pub const E_UDF_EMBEDDED_DATA: u16 = 6018;
 /// A file that EXISTS and whose allocation descriptors resolved without error,
 /// yet yields not one usable extent: an empty AD list, or a list every entry of
-/// which is zero-length or points at LBA 0. Reported by the HD-DVD clip
-/// resolver (`disc::hddvd`).
+/// which is zero-length or points at LBA 0. Reported by the HD DVD and Blu-ray clip
+/// resolvers (`disc::hddvd`, `disc::bluray`).
 ///
 /// It has no [`Error`] variant on purpose: `UdfFs::file_extents` returns `Ok(vec![])` here and
 /// the CALLER detects the condition.
@@ -823,8 +823,8 @@ pub enum Error {
         track: usize,
         tracks: usize,
     },
-    /// The fragmented-MP4 sink cannot emit media — `moof`/`mdat` framing is
-    /// not implemented. Surfaced instead of silently discarding samples.
+    /// Reserved: nothing returns it. There is no fragmented-MP4 sink; the variant and its code
+    /// stay so the number is not reused.
     Fmp4Unimplemented,
     /// A worker thread in the threaded mux pipeline terminated without
     /// sending its terminal sentinel — i.e. it panicked or was dropped
@@ -1320,10 +1320,10 @@ impl std::fmt::Display for Error {
                 write!(f, "E{}: {}", self.code(), path.escape_debug())
             }
             Error::SeamPlanDroppedMost { dropped, written } => {
-                write!(f, "E{} {dropped}/{written}", self.code())
+                write!(f, "E{}: {dropped}/{written}", self.code())
             }
             Error::ShortImageRead { lba, expected, got } => {
-                write!(f, "E{} {lba} {expected} {got}", self.code())
+                write!(f, "E{}: {lba} {expected} {got}", self.code())
             }
             Error::DirImagePlacement { path }
             | Error::DirImageFileChanged { path }
@@ -1484,7 +1484,7 @@ impl From<Error> for std::io::Error {
             E_HEVC_PARAM_PARSE => std::io::ErrorKind::InvalidData,
             // 9011 MuxTrackRange: caller passed a bad track index.
             E_MUX_TRACK_RANGE => std::io::ErrorKind::InvalidInput,
-            // 9012 Fmp4Unimplemented: sink can't emit media yet.
+            // 9012 Fmp4Unimplemented: reserved.
             E_FMP4_UNIMPLEMENTED => std::io::ErrorKind::Unsupported,
             // 9014 PipelineJoinTimeout: consumer drain exceeded deadline.
             E_PIPELINE_JOIN_TIMEOUT => std::io::ErrorKind::TimedOut,

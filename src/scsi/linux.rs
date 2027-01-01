@@ -1057,9 +1057,7 @@ pub(super) fn list_drives() -> Vec<super::DriveInfo> {
         let (sysfs_vendor, sysfs_model, sysfs_firmware) = sysfs_identity(&name);
         let display_name = display_name(std::path::Path::new(SG_CLASS), &name, &path);
 
-        // INQUIRY-only probe — open transport, run INQUIRY, drop. No
-        // identify, no init, no firmware reset preamble's secondary
-        // commands beyond what `SgIoTransport::open` already does.
+        // INQUIRY only: open the transport (which sends the drive nothing), ask, drop.
         let probed = SgIoTransport::open_with_errno(std::path::Path::new(&path))
             .map(|mut t| super::inquiry(&mut t));
         if !type_filtered {

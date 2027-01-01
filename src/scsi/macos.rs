@@ -119,14 +119,6 @@ fn cancel_byte(halt: &Halt) -> *const u8 {
     halt.as_arc().as_ptr().cast_const().cast()
 }
 
-fn device_path_for_selector(selector: &str) -> String {
-    if selector.starts_with("ioreg:") {
-        selector.to_string()
-    } else {
-        format!("/dev/{selector}")
-    }
-}
-
 // Maps a shim_open_exclusive failure sentinel (negative rc, not an IOReturn) to its typed Error
 // variant; `kr` is the IOReturn behind it. Standalone so the mapping can be unit-tested.
 fn map_shim_open_error(rc: i32, path: String, kr: u32) -> Error {
@@ -586,7 +578,7 @@ fn drive_info_from_shim(info: &ShimDriveInfo) -> Option<super::DriveInfo> {
     if selector.is_empty() {
         return None;
     }
-    let path = device_path_for_selector(selector);
+    let path = selector.to_string();
     let bsd_name = cstr_to_str(&info.bsd_name);
     Some(super::DriveInfo {
         display_name: if bsd_name.is_empty() {
