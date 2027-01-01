@@ -19,7 +19,7 @@ pub(super) fn fsync_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
-// libc is only a dependency on Linux/macOS; other POSIX targets tolerate nothing.
+// Only Linux and macOS errnos are listed; other POSIX targets tolerate nothing.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const OPEN_TOLERATED: &[i32] = &[libc::EACCES, libc::EISDIR];
 #[cfg(any(target_os = "linux", target_os = "macos"))]

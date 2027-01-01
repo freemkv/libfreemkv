@@ -487,7 +487,7 @@ mod os {
         }
     }
 
-    // No `libc` on this target: no OS lock, so no exclusion (not a shipped platform).
+    // No OS lock is taken on this target, so no exclusion (not a shipped platform).
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     pub(super) fn try_lock_exclusive(_f: &File) -> io::Result<bool> {
         Ok(true)
