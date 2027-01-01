@@ -556,3 +556,9 @@ fn accumulating_ops_keep_a_registers_taint() {
         assert!(vm.reg_tainted(0), "op {op}");
     }
 }
+
+#[test]
+fn a_title_entry_without_a_title_number_abstains() {
+    let vmgi = build_vmgi(&[h("3002000000010000")], 1, &[(1, 0)]);
+    assert_eq!(resolve_from_vmg(&vmgi), None);
+}

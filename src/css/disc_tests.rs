@@ -804,9 +804,13 @@ impl SectorSource for LateSource {
     }
 }
 
-// A DVD title over `tail`, prepared as a rip prepares it, its sample all clear.
+// A DVD title over `tail`, its sample all clear.
 fn late_title(tail: Vec<u8>) -> impl SectorSource {
-    let src = LateSource { tail };
+    prepared(LateSource { tail })
+}
+
+// A DVD title over the whole of `src`, prepared as a rip prepares it.
+fn prepared<S: SectorSource>(src: S) -> impl SectorSource {
     let extents = spans(&[(0, src.capacity_sectors())]);
     crate::whole_disc::prepare_title(
         src,
@@ -941,4 +945,155 @@ fn stray_scramble_bits_past_the_sample_are_left_alone() {
         .unwrap();
     assert!(buf == plain, "clear packs must pass untouched");
     assert_eq!(crate::css::CRACK_SCANS.with(|n| n.get()), scans);
+}
+
+#[test]
+fn whole_disc_crib_less_title_set_takes_a_later_sets_verified_key() {
+    let (cw, cp) = crate::css::checkable_sectors(&A, 8, 6);
+    let (tw, tp) = title_vob(&A, 1);
+    let (r, ev) = crate::testlog::capture(|| {
+        whole_disc_copy(&[("VTS_01_1.VOB", cw, cp), ("VTS_02_1.VOB", tw, tp)])
+    });
+    r.unwrap();
+    assert!(
+        !ev.iter()
+            .any(|e| e.level == tracing::Level::WARN && e.target == "freemkv::css"),
+        "{ev:?}"
+    );
+}
+
+#[test]
+fn whole_disc_title_set_takes_its_menus_key() {
+    let (cw, cp) = crate::css::checkable_sectors(&A, 8, 6);
+    let (mw, mp) = title_vob(&A, 1);
+    whole_disc_copy(&[("VTS_01_1.VOB", cw, cp), ("VTS_01_0.VOB", mw, mp)]).unwrap();
+}
+
+#[test]
+fn a_late_pack_is_keyed_from_the_packs_before_it() {
+    let mut css = disc_keys(&[&[(0, 200_000)]]);
+    css.groups[0].keys = DecryptKeys::None;
+    let (mut buf, plain) = sector(&B, false);
+    let mut calls = Vec::new();
+    let mut scan = |rest: &[Extent]| {
+        calls.push(
+            rest.iter()
+                .map(|e| (e.start_lba, e.sector_count))
+                .collect::<Vec<_>>(),
+        );
+        let holds = rest
+            .iter()
+            .any(|e| (e.start_lba..e.start_lba + e.sector_count).contains(&150_000));
+        Ok(holds.then_some(B))
+    };
+    css.decrypt_scanning(190_000, &mut buf, &mut DecryptKeys::None, &mut scan)
+        .unwrap();
+    assert!(buf == plain);
+    assert_eq!(calls, [[(190_000, 10_000)], [(140_000, 50_000)]]);
+}
+
+// Clear up to `PAST_SAMPLE`, where one crib-less pack of `B` sits; unreadable from there to
+// `PAST_HOLE`, then `tail`.
+struct HoleSource {
+    tail: Vec<u8>,
+}
+
+const PAST_HOLE: u32 = 110_000;
+
+impl SectorSource for HoleSource {
+    fn capacity_sectors(&self) -> u32 {
+        PAST_HOLE + (self.tail.len() / 2048) as u32
+    }
+
+    fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], _: bool) -> Result<usize> {
+        if lba < PAST_HOLE && lba + u32::from(count) > PAST_SAMPLE + 1 {
+            return Err(disc_read(lba));
+        }
+        for (i, sect) in buf[..usize::from(count) * 2048]
+            .chunks_mut(2048)
+            .enumerate()
+        {
+            sect.fill(0);
+            let at = lba + i as u32;
+            if at == PAST_SAMPLE {
+                sect.copy_from_slice(&sector(&B, false).0);
+            } else if let Some(at) = at.checked_sub(PAST_HOLE) {
+                let at = at as usize * 2048;
+                sect.copy_from_slice(&self.tail[at..at + 2048]);
+            }
+        }
+        Ok(usize::from(count) * 2048)
+    }
+}
+
+#[test]
+fn a_rest_scan_cut_by_damage_is_repeated_past_it() {
+    let (bare, plain) = sector(&B, false);
+    let (crib, _) = sector(&B, true);
+    assert_eq!(
+        crate::css::verify::raw_verdict([bare.as_slice()]),
+        Verdict::Inconclusive
+    );
+    let mut reader = prepared(HoleSource {
+        tail: [bare.clone(), crib].concat(),
+    });
+    let mut buf = vec![0; 2048];
+    reader
+        .read_sectors(PAST_SAMPLE, 1, &mut buf, false)
+        .unwrap();
+    assert!(buf == bare, "nothing opens or condemns the pack");
+    reader.read_sectors(PAST_HOLE, 1, &mut buf, false).unwrap();
+    assert!(buf == plain, "the pack past the damage must be descrambled");
+}
+
+// Four clear packs with stray scramble bits.
+fn stray_packs() -> Vec<u8> {
+    let (_, mut plain) = crate::css::checkable_sectors(&A, 4, 1);
+    for pack in plain.chunks_mut(2048) {
+        pack[0x14] |= 0x10;
+    }
+    plain
+}
+
+#[test]
+fn a_whole_disc_read_leaves_stray_scramble_bits_alone() {
+    let mut css = disc_keys(&[&[(10, 4)]]);
+    css.groups[0].keys = DecryptKeys::None;
+    let mut buf = stray_packs();
+    css.decrypt(10, &mut buf, &mut DecryptKeys::None).unwrap();
+    assert!(buf == stray_packs());
+    assert!(matches!(css.groups[0].keys, DecryptKeys::None));
+}
+
+#[test]
+fn whole_disc_copy_of_a_clear_file_with_stray_bits_in_its_sample() {
+    let stray = stray_packs();
+    whole_disc_copy(&[("VTS_01_1.VOB", stray.clone(), stray)]).unwrap();
+}
+
+// Past the 512 sectors a key is verified on, placed between its first two batches.
+#[test]
+fn whole_disc_copy_of_a_large_clear_file_with_stray_bits_off_the_sample() {
+    let mut vob = vec![0; 1024 * 2048];
+    vob[64 * 2048..68 * 2048].copy_from_slice(&stray_packs());
+    whole_disc_copy(&[("VTS_01_1.VOB", vob.clone(), vob)]).unwrap();
+}
+
+#[test]
+fn stray_bits_are_no_scramble_evidence() {
+    let outcome = |image: Vec<u8>| {
+        let n = (image.len() / 2048) as u32;
+        let mut src = SampleSource::new(0, never);
+        src.image = image;
+        crate::css::crack_key_outcome(&mut src, &spans(&[(0, n)]), CRACK_BATCH_SECTORS, None)
+    };
+    let got = outcome(stray_packs());
+    assert!(
+        matches!(got, crate::css::CrackOutcome::Unencrypted),
+        "{got:?}"
+    );
+    // Ciphertext beside them still counts.
+    let cipher = crate::css::checkable_sectors(&B, 1, 9).0;
+    let got = outcome([stray_packs(), cipher].concat());
+    assert!(got.is_scrambled_uncracked(), "{got:?}");
 }

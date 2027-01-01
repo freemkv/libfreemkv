@@ -2950,3 +2950,68 @@ fn a_reduced_picture_size_is_reported() {
     let warns = events.iter().filter(|e| e.level == tracing::Level::WARN);
     assert_eq!(warns.count(), 1, "{events:?}");
 }
+
+#[test]
+fn a_whole_bup_beats_an_ifo_that_cuts_a_title() {
+    let cells = [0u32, 10, 20].map(|at| (0x00, bcd_secs(10), at, at + 9));
+    let good = build_vts_ifo(
+        0,
+        0,
+        &[build_pgc(bcd_secs(30), &cells, &[1], None)],
+        Some(&[1]),
+    );
+    let entry = 2 * 2048 + 12;
+    let pgc = 2 * 2048 + u32::from_be_bytes(good[entry..entry + 4].try_into().unwrap()) as usize;
+    let mut cut = good.clone();
+    // One whole cell record fits between the moved table and the end of the file.
+    let table = (good.len() - pgc - 24) as u16;
+    cut[pgc + 0xE8..pgc + 0xEA].copy_from_slice(&table.to_be_bytes());
+
+    let parse = |files: Vec<(&str, Vec<u8>)>| {
+        let (mut disc, udf) = video_ts_disc(files);
+        parse_vts(&mut disc, &udf, 1, &[(1, 1)]).expect("vts")
+    };
+    let ts = parse(vec![("VTS_01_0.IFO", cut.clone()), ("VTS_01_0.BUP", good)]);
+    assert_eq!(ts.titles[0].cells.len(), 3);
+    assert!(!ts.titles[0].truncated);
+
+    let ts = parse(vec![("VTS_01_0.IFO", cut.clone())]);
+    assert_eq!(ts.titles[0].cells.len(), 1);
+    assert!(ts.titles[0].truncated);
+
+    let ts = parse(vec![("VTS_01_0.IFO", cut.clone()), ("VTS_01_0.BUP", cut)]);
+    assert_eq!(ts.titles[0].cells.len(), 1);
+}
+
+#[test]
+fn tt_srpt_reports_the_entries_it_drops() {
+    let warns = |entries: &[(u16, u8, u8)]| {
+        let data = tt_srpt_bytes(3, entries);
+        let (_, events) = crate::testlog::capture(|| parse_tt_srpt(&data, 0).unwrap());
+        events
+            .into_iter()
+            .filter(|e| e.level == tracing::Level::WARN && e.target == "freemkv::scan")
+            .collect::<Vec<_>>()
+    };
+    let lost = warns(&[(1, 1, 1), (1, 0, 2), (1, 1, 0)]);
+    assert_eq!(lost.len(), 1, "{lost:?}");
+    assert_eq!(lost[0].field("dropped"), Some("2"));
+    assert!(warns(&[(1, 1, 1), (1, 1, 2), (1, 1, 3)]).is_empty());
+}
+
+// A title set of two titles, and a BUP of the title table that lists both.
+fn disc_with_a_bup_table() -> (MemDisc, UdfFs) {
+    video_ts_disc(vec![
+        ("VTS_01_0.IFO", bup_fixture().1),
+        ("VIDEO_TS.BUP", vmg_at_sector(1, &[(1, 1, 1), (1, 1, 2)])),
+    ])
+}
+
+#[test]
+fn a_title_table_with_lost_entries_defers_to_a_fuller_bup() {
+    let (mut disc, udf) = disc_with_a_bup_table();
+    let vmg = vmg_at_sector(1, &[(1, 1, 1), (1, 0, 2)]);
+    let info = parse_vmg_with(&mut disc, &udf, Some(&vmg)).expect("vmg");
+    assert_eq!(info.title_sets[0].titles.len(), 2);
+    assert!(info.complete);
+}
