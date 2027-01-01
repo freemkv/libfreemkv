@@ -9,6 +9,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::mux::mkv::language_or_und;
+
 use super::{
     AudioStream, Disc, DiscFormat, DiscTitle, LabelPurpose, LabelQualifier, Stream, SubtitleStream,
     VideoStream,
@@ -135,17 +137,6 @@ fn format_id(format: DiscFormat) -> &'static str {
     }
 }
 
-/// `"und"` for an empty language code, else the code unchanged. Mirrors the
-/// muxer's `language_or_und`: the one place a source with no language table has
-/// to fall back to the ISO 639-2 "undetermined" code.
-fn language_or_und(lang: &str) -> String {
-    if lang.is_empty() {
-        "und".to_string()
-    } else {
-        lang.to_string()
-    }
-}
-
 impl VideoTrack {
     fn from_stream(v: &VideoStream, default: bool) -> Self {
         Self {
@@ -258,12 +249,11 @@ impl DiscProfile {
         // (`sort_titles_by_main_feature`), so the main title is index 0 whenever
         // any title exists.
         let main_title = 0;
-        let has_titles = !disc.titles.is_empty();
         let titles = disc
             .titles
             .iter()
             .enumerate()
-            .map(|(i, t)| TitleProfile::from_title(t, i, has_titles && i == main_title))
+            .map(|(i, t)| TitleProfile::from_title(t, i, i == main_title))
             .collect();
         Self {
             format: format_id(disc.format).to_string(),

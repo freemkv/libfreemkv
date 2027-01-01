@@ -338,7 +338,7 @@ fn write_hdr10<W: Write + Seek>(w: &mut W, h: &crate::mux::codec::Hdr10Metadata)
 
 // RFC 9559 §12 Language is ISO 639-2; empty means "no language stated" → `und`. Single decision
 // point so every scanner doesn't repeat the default.
-fn language_or_und(lang: &str) -> String {
+pub(crate) fn language_or_und(lang: &str) -> String {
     if lang.is_empty() {
         "und".to_string()
     } else {
