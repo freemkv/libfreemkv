@@ -987,9 +987,9 @@ fn skip_hrd_parameters(r: &mut SpsReader) -> Option<()> {
     Some(())
 }
 
-// MaxDpbFrames = Min(MaxDpbMbs / (PicWidthInMbs · FrameHeightInMbs), 16) (H.264 A.3.1,
-// Table A-1 [I]). Level 1b is level_idc 11 + constraint_set3 on Baseline/Main/Extended,
-// or level_idc 9. An unknown level infers 16.
+// MaxDpbFrames = Min(MaxDpbMbs / (PicWidthInMbs · FrameHeightInMbs), 16) (H.264 A.3.1 [I]).
+// Level 1b is level_idc 11 + constraint_set3 on Baseline/Main/Extended, or level_idc 9.
+// An unknown level, or one too low for the picture size, infers 16.
 fn max_dpb_frames(profile_idc: u32, set3: bool, level_idc: u32, w_mbs: u32, h_mbs: u32) -> u32 {
     let level_1b =
         level_idc == 9 || (level_idc == 11 && set3 && matches!(profile_idc, 66 | 77 | 88));
@@ -1013,7 +1013,10 @@ fn max_dpb_frames(profile_idc: u32, set3: bool, level_idc: u32, w_mbs: u32, h_mb
     if frame_mbs == 0 {
         return MAX_DPB_FRAMES;
     }
-    (max_dpb_mbs / frame_mbs).min(MAX_DPB_FRAMES)
+    match max_dpb_mbs / frame_mbs {
+        0 => MAX_DPB_FRAMES,
+        n => n.min(MAX_DPB_FRAMES),
+    }
 }
 
 /// First-slice-header fields that decide field pairing (H.264 §7.3.3 \[I\]).
