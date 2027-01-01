@@ -3015,6 +3015,72 @@ fn a_disc_type_is_asked_twice_of_a_faulting_drive_and_then_given_up() {
     assert!(d.read(0, 1, &mut [0u8; 2048], false).is_ok());
 }
 
+// A GET CONFIGURATION that faults every time; a Stop lands as the second one is answered.
+struct StopOnSecondFault {
+    halt: Halt,
+    asked: u32,
+}
+
+impl ScsiTransport for StopOnSecondFault {
+    fn execute(
+        &mut self,
+        cdb: &[u8],
+        _direction: DataDirection,
+        data: &mut [u8],
+        _timeout_ms: u32,
+    ) -> Result<ScsiResult> {
+        if cdb[0] == crate::scsi::SCSI_GET_CONFIGURATION {
+            self.asked += 1;
+            if self.asked == 2 {
+                self.halt.cancel();
+            }
+            return Err(Error::ScsiError {
+                opcode: cdb[0],
+                status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+                sense: None,
+            });
+        }
+        Ok(ScsiResult {
+            status: 0,
+            bytes_transferred: data.len(),
+            sense: [0u8; 32],
+        })
+    }
+}
+
+// The second fault is followed by silence too, which a Stop ends.
+#[test]
+fn a_stop_after_the_second_fault_on_the_disc_type_is_a_stop() {
+    let halt = Halt::new();
+    let t = StopOnSecondFault {
+        halt: halt.clone(),
+        asked: 0,
+    };
+    let mut d = Drive::from_transport_with(Box::new(t), &halt);
+    d.scale_time_for_test(1_000);
+    let r = d.disc_is_dvd();
+    assert!(matches!(r, Err(Error::Halted)), "{r:?}");
+}
+
+#[test]
+fn a_second_init_without_an_unlock_forgets_the_first() {
+    let mut d = session(&SharedDrive::default(), true);
+    d.init().expect("init");
+    assert_eq!(d.unlocked_by(), None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_drive_opened_by_its_sr_node_is_its_own_block_node() {
+    let sys = tempfile::tempdir().unwrap();
+    let block = "class/scsi_generic/sg3/device/block/sr1";
+    std::fs::create_dir_all(sys.path().join(block)).unwrap();
+    let of = |node: &str| block_node_for(Path::new(node), sys.path());
+    assert_eq!(of("/dev/sr0"), Some("/dev/sr0".into()));
+    assert_eq!(of("/dev/sg3"), Some("/dev/sr1".into()));
+    assert_eq!(of("/dev/cdrom"), None);
+}
+
 #[test]
 fn autodetect_reports_why_the_only_drive_did_not_open() {
     let paths = ["/dev/sg0".to_string()];

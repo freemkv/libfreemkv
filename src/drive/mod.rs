@@ -1790,6 +1790,13 @@ impl Drive {
         crate::scsi::parse_get_performance(&buf)
     }
 
+    /// Raise the read speed to the drive's maximum and return the speed it then reports. A bus
+    /// that faults on the way gets its silence (#75) and is asked nothing more: `None`.
+    pub(crate) fn raise_speed(&mut self) -> Result<Option<u32>> {
+        self.set_speed(Self::SPEED_MAX_KBPS);
+        Ok(self.read_speed_kbs())
+    }
+
     /// Lock the tray so the disc cannot be ejected during a rip. After a Stop it
     /// sends nothing and leaves the tray unlocked.
     pub fn lock_tray(&mut self) {
@@ -1938,26 +1945,34 @@ impl Drop for Drive {
     }
 }
 
-// Resolve a `/dev/sg*` path to its `/dev/sr*` block device via sysfs, open for read (no
-// O_DIRECT). None on any error ("no fallback available").
+// The block node of the drive opened as `opened`: an `srN` is one itself, and sysfs names the
+// one behind an `sgN`.
 #[cfg(target_os = "linux")]
-fn open_block_device_for_sg(sg_path: &Path) -> Option<std::os::unix::io::RawFd> {
-    let basename = sg_path.file_name()?.to_str()?;
-    if !basename.starts_with("sg") {
+fn block_node_for(opened: &Path, sys: &Path) -> Option<std::path::PathBuf> {
+    let name = opened.file_name()?.to_str()?;
+    if !name.starts_with("sg") {
         return None;
     }
-    let sysfs_dir = format!("/sys/class/scsi_generic/{}/device/block", basename);
-    let entries = std::fs::read_dir(&sysfs_dir).ok()?;
-    let block_name = entries
-        .flatten()
-        .find_map(|e| e.file_name().into_string().ok())?;
-    let block_path = format!("/dev/{}", block_name);
+    let dir = sys
+        .join("class/scsi_generic")
+        .join(name)
+        .join("device/block");
+    let block = std::fs::read_dir(dir).ok()?.flatten().next()?.file_name();
+    Some(Path::new("/dev").join(block))
+}
 
-    let fd = crate::scsi::linux::open_block_ro(&block_path);
+// Open the block device of the drive at `sg_path` (its sg or sr node) for read, no O_DIRECT.
+// None on any error ("no fallback available").
+#[cfg(target_os = "linux")]
+fn open_block_device_for_sg(sg_path: &Path) -> Option<std::os::unix::io::RawFd> {
+    let block_node = block_node_for(sg_path, Path::new("/sys"))?;
+    let block_path = block_node.to_str()?;
+
+    let fd = crate::scsi::linux::open_block_ro(block_path);
     if fd < 0 {
         tracing::debug!(
             target: "freemkv::drive",
-            sg = basename,
+            sg = %sg_path.display(),
             block_path,
             errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
             "Failed to open block device for fallback; sr0 fallback disabled"
@@ -1966,7 +1981,7 @@ fn open_block_device_for_sg(sg_path: &Path) -> Option<std::os::unix::io::RawFd> 
     } else {
         tracing::info!(
             target: "freemkv::drive",
-            sg = basename,
+            sg = %sg_path.display(),
             block_path,
             fd,
             "Opened /dev/sr* as recovery fallback for failed SCSI reads"

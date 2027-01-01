@@ -1300,7 +1300,7 @@ fn display_carries_each_variants_structured_fields() {
                 dropped: 9,
                 written: 3,
             },
-            " 9/3".into(),
+            ": 9/3".into(),
         ),
         (
             Error::ShortImageRead {
@@ -1308,7 +1308,7 @@ fn display_carries_each_variants_structured_fields() {
                 expected: 4,
                 got: 2,
             },
-            " 5 4 2".into(),
+            ": 5 4 2".into(),
         ),
         (Error::DirWriteFailed { errno: None }, "".into()),
         (Error::DirWriteFailed { errno: Some(28) }, ": 28".into()),

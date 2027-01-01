@@ -68,3 +68,28 @@ fn a_drive_without_its_sg_node_is_opened_by_its_sr_node() {
     let sr = dev.path().join("sr0").display().to_string();
     assert_eq!(usable_node(class.path(), dev.path(), "sg3"), Some(sr));
 }
+
+#[test]
+fn a_node_that_cannot_be_opened_is_passed_over() {
+    let nodes = [PathBuf::from("/dev/sg3"), PathBuf::from("/dev/sr0")];
+    let only_sr = |p: &Path| p.ends_with("sr0");
+    assert_eq!(first_usable(&nodes, only_sr), Some(&nodes[1]));
+    assert_eq!(first_usable(&nodes, |_| false), Some(&nodes[0]));
+    assert_eq!(first_usable(&[], |_| true), None);
+}
+
+#[test]
+fn a_drive_that_came_back_is_tried_by_its_sr_node_too() {
+    let sys = tempfile::tempdir().unwrap();
+    let block = "class/scsi_generic/sg4/device/block/sr1";
+    std::fs::create_dir_all(sys.path().join(block)).unwrap();
+    let paths = |old: &str| reopen_paths(Path::new(old), "sg4", sys.path(), Path::new("/dev"));
+    assert_eq!(
+        paths("/dev/sr0"),
+        ["/dev/sr0", "/dev/sg4", "/dev/sr1"].map(PathBuf::from)
+    );
+    assert_eq!(
+        paths("/dev/sr1"),
+        ["/dev/sr1", "/dev/sg4"].map(PathBuf::from)
+    );
+}

@@ -276,3 +276,40 @@ fn tur_disc_presence_reports_a_medium_change_it_re_polled() {
     );
     assert!(!probe(vec![Ok(())]).medium_changed);
 }
+
+// The drive tells a change once: a probe that saw it and then fails still passes it on.
+#[test]
+fn a_medium_change_outlives_a_failure_in_the_same_probe() {
+    let ua = |asc| tur_err(6, asc, 0);
+    let wedge = Err(Error::ScsiError {
+        opcode: SCSI_TEST_UNIT_READY,
+        status: SCSI_STATUS_TRANSPORT_FAILURE,
+        sense: None,
+    });
+    let cases = [
+        (vec![ua(0x28), wedge], 2),
+        (vec![ua(0x28), tur_err(3, 0x11, 0)], 2),
+        (vec![ua(0x29), ua(0x29), ua(0x29), ua(0x29), ua(0x28)], 5),
+    ];
+    for (replies, turs) in cases {
+        let mut replies = replies.into_iter();
+        let mut calls = 0;
+        let r = tur_disc_presence(|| {
+            calls += 1;
+            replies.next().unwrap_or(Ok(()))
+        });
+        let p = r.expect("the change is passed on");
+        assert!(p.medium_changed, "{p:?}");
+        assert_eq!((p.presence, calls), (DiscPresence::Settling, turs));
+    }
+}
+
+#[test]
+fn a_failed_macos_open_reads_its_error_before_it_lets_another_open_in() {
+    let src = include_str!("macos.rs");
+    let open = &src[src.find("pub fn open(").expect("open")..];
+    let open = &open[..open.find("Ok(MacScsiTransport {").expect("end of open")];
+    let read = open.find("shim_last_open_kr()").expect("reads the error");
+    let release = open.find("OPEN.store(false").expect("releases the flag");
+    assert!(read < release);
+}

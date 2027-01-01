@@ -23,6 +23,9 @@ pub(crate) mod fd_handoff;
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 mod reopen;
 
+#[cfg(any(target_os = "macos", test))]
+mod hold_mark;
+
 use crate::error::{Error, Result};
 use std::path::Path;
 
@@ -977,11 +980,38 @@ pub(crate) fn sanitize_alignment_mask(raw: u32) -> usize {
     (smeared as usize).min(MAX_ALIGNMENT_MASK)
 }
 
+/// Conservative fallback when the adapter MaximumTransferLength query
+/// fails — 64 KiB is universally safe for SPTD on any Windows storage
+/// stack. Also the floor for a reported length; the adapter's page limit may go below it.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const WINDOWS_MIN_TRANSFER_BYTES: usize = 64 * 1024;
+
+// The largest transfer the adapter takes: its length limit, and what its page limit holds with
+// one page spared for a buffer that starts inside a page. 0 = not reported.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn transfer_limit(max_length: u32, max_pages: u32) -> usize {
+    const PAGE: usize = 4096;
+    let by_length = (max_length as usize).max(WINDOWS_MIN_TRANSFER_BYTES);
+    match max_pages {
+        0 => by_length,
+        n => by_length.min((n as usize - 1).max(1).saturating_mul(PAGE)),
+    }
+}
+
 // Round `p` up to satisfy an SPTI AlignmentMask (`(p + mask) & !mask`); mask=0 means no
 // alignment requirement.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn align_up(p: usize, mask: usize) -> usize {
     (p + mask) & !mask
+}
+
+/// Ready a reused SPTI bounce region for a command: the payload to send, else zeros, so that a
+/// short reply cannot hand back bytes of an earlier command.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn prime_bounce(region: &mut [u8], data: &[u8], direction: DataDirection) {
+    if direction == DataDirection::ToDevice {
+        region.copy_from_slice(data);
+    }
 }
 
 /// SPTI TimeOutValue: whole seconds, rounded up, never wrapping; 0 ms is the default timeout.

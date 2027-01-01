@@ -124,3 +124,17 @@ fn raw_response_preserved_full_96_bytes() {
     assert_eq!(r.raw.len(), 96);
     assert_eq!(r.raw[0], 0x05, "peripheral device type byte preserved");
 }
+
+#[test]
+fn control_characters_do_not_reach_the_caller() {
+    let payload = inquiry_payload(b"AC\x07ME", b"\x1b[2JBU40N", b"1\n04");
+    let mut t = ScriptedTransport {
+        payload,
+        last_cdb: vec![],
+    };
+    let r = inquiry(&mut t).unwrap();
+    assert_eq!(r.vendor_id, "AC?ME");
+    assert_eq!(r.model, "?[2JBU40N");
+    assert_eq!(r.firmware, "1?04");
+    assert_eq!(r.raw[16], 0x1B, "the raw reply is kept");
+}

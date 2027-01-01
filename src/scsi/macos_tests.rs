@@ -71,6 +71,14 @@ fn shim_drive_record_maps_bsd_selector_and_identity_fields() {
 }
 
 #[test]
+fn shim_drive_text_has_no_control_characters() {
+    let info = shim_drive(b"ioreg:1", b"AC\x07ME", b"\x1b[2JX", b"1");
+    let mapped = drive_info_from_shim(&info).expect("registry selector");
+    assert_eq!(mapped.vendor, "AC?ME");
+    assert_eq!(mapped.model, "?[2JX");
+}
+
+#[test]
 fn shim_drive_record_keeps_empty_tray_registry_selector() {
     let info = shim_drive(
         b"ioreg:18446744073709551615",
@@ -263,8 +271,9 @@ unsafe extern "C" {
     fn shim_selftest_fake_optical(on: i32);
     fn shim_selftest_wedge_unmount(on: i32);
     fn shim_selftest_unmounts() -> i32;
-    fn shim_selftest_obtain_busy(quick: i32, cancel: *const u8) -> i32;
+    fn shim_selftest_obtain_busy(quick: i32, budget_ms: u32, cancel: *const u8) -> i32;
     fn shim_selftest_media_of_root(held: i32) -> i32;
+    fn shim_selftest_mount_refused(bsd_name: *const u8) -> i32;
 }
 
 #[test]
@@ -291,7 +300,7 @@ fn a_drive_held_exclusively_is_not_reported_empty() {
 fn the_last_attempt_is_not_waited_after() {
     let t0 = Instant::now();
     assert_eq!(
-        unsafe { shim_selftest_obtain_busy(0, std::ptr::null()) },
+        unsafe { shim_selftest_obtain_busy(0, 0, std::ptr::null()) },
         10
     );
     let took = t0.elapsed();
@@ -985,13 +994,32 @@ fn shim_selftest_a_quick_open_begins_no_unmount() {
 fn shim_selftest_a_quick_open_tries_exclusive_access_once() {
     let _globals = shim_globals();
     let t0 = Instant::now();
-    assert_eq!(unsafe { shim_selftest_obtain_busy(1, std::ptr::null()) }, 1);
+    let quick = unsafe { shim_selftest_obtain_busy(1, 0, std::ptr::null()) };
+    assert_eq!(quick, 1);
     assert!(
         t0.elapsed() < Duration::from_millis(450),
         "slept between attempts: {:?}",
         t0.elapsed()
     );
-    let (rc, wake) = cancel_during(|c| unsafe { shim_selftest_obtain_busy(0, c) });
+    let (rc, wake) = cancel_during(|c| unsafe { shim_selftest_obtain_busy(0, 0, c) });
     assert_eq!(rc, SHIM_CANCELLED);
     assert!(wake <= WAKE_BOUND, "retries woke {wake:?} after the cancel");
+}
+
+#[test]
+fn shim_selftest_access_retries_end_with_the_budget() {
+    let _globals = shim_globals();
+    let t0 = Instant::now();
+    let attempts = unsafe { shim_selftest_obtain_busy(0, 1_000, std::ptr::null()) };
+    assert!((1..=2).contains(&attempts), "{attempts} attempts");
+    assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+}
+
+#[test]
+fn shim_selftest_another_disk_with_the_freed_name_may_be_mounted() {
+    let _globals = shim_globals();
+    assert_eq!(
+        unsafe { shim_selftest_mount_refused(c"disk0".as_ptr().cast()) },
+        0
+    );
 }

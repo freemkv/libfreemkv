@@ -236,3 +236,42 @@ fn a_failed_unlock_at_teardown_is_logged() {
         .filter(|e| e.level == tracing::Level::WARN && e.field("phase") == Some("drop_unlock"));
     assert_eq!(warned.count(), 1, "{events:?}");
 }
+
+#[cfg(feature = "rip")]
+#[test]
+fn a_skipped_unlock_at_teardown_is_logged() {
+    use std::os::fd::AsRawFd;
+    let null = std::fs::File::open("/dev/null").unwrap();
+    let warnings = |unlock| {
+        let ((), events) =
+            crate::testlog::capture(|| SgIoTransport::finish(unlock, false, Vec::new()));
+        events
+            .iter()
+            .filter(|e| e.level == tracing::Level::WARN && e.field("phase") == Some("drop_unlock"))
+            .count()
+    };
+    assert_eq!(warnings(Some(null.as_raw_fd())), 1);
+    assert_eq!(warnings(None), 0);
+}
+
+#[test]
+fn teardown_waits_for_the_unlock() {
+    use std::sync::atomic::AtomicBool;
+    let done = Arc::new(AtomicBool::new(false));
+    let set = done.clone();
+    let job = move || {
+        std::thread::sleep(Duration::from_millis(50));
+        set.store(true, Ordering::SeqCst);
+    };
+    let sent = run_bounded(Duration::from_secs(5), job, || {});
+    assert!(matches!(sent, Ok(true)), "{sent:?}");
+    assert!(done.load(Ordering::SeqCst), "returned before the job ended");
+
+    let (go, hold) = std::sync::mpsc::channel::<()>();
+    let job = move || {
+        let _ = hold.recv();
+    };
+    let late = run_bounded(Duration::from_millis(10), job, || {});
+    assert!(matches!(late, Ok(false)), "{late:?}");
+    drop(go);
+}

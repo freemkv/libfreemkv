@@ -7,12 +7,14 @@
 //! Drive enumeration and the media-presence probe use the IOKit registry directly and never
 //! take exclusive access.
 
+use super::hold_mark::HoldMark;
 use super::reopen::{ReopenTarget, SeenDrive, reopen_budget, reopen_within};
 use super::{DataDirection, ScsiResult, ScsiTransport};
 use crate::error::{Error, Result};
 use crate::halt::Halt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 // Native calls run on the operation thread, retaining its diagnostic subscriber.
@@ -38,6 +40,13 @@ const K_MAX_CDB_SIZE: usize = 16;
 // The C shim uses a single global IOKit handle, so only one MacScsiTransport may exist at a
 // time — a second open() would race the shared handle with the first drop().
 static OPEN: AtomicBool = AtomicBool::new(false);
+
+// The drive held or let go last, for `disc_presence`. Never locked across a shim call.
+static HOLD: Mutex<HoldMark> = Mutex::new(HoldMark::new());
+
+fn hold() -> MutexGuard<'static, HoldMark> {
+    HOLD.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 // Serializes the tests that read or take the process-global OPEN bit and shim handle.
 #[cfg(test)]
@@ -176,17 +185,26 @@ fn drive_port(selector: &str) -> String {
 }
 
 // What tells the drive `selector` names from the others present. A drive the listing does not
-// show leaves nothing to find it by again.
-fn capture_reopen_target(selector: &str) -> ReopenTarget {
+// show leaves nothing to find it by again. Also every name it goes by, and whether the system
+// shows a disc in it.
+fn capture_reopen_target(selector: &str) -> (ReopenTarget, Vec<String>, bool) {
     let drives = list_drives();
     let present: Vec<SeenDrive> = drives.iter().map(seen_drive).collect();
     drives
         .iter()
         .zip(&present)
         .find(|(d, seen)| d.path == selector || d.display_name == selector || seen.node == selector)
-        .map_or_else(ReopenTarget::default, |(_, seen)| {
-            ReopenTarget::new(seen.clone(), &present)
-        })
+        .map_or_else(
+            || {
+                let names = vec![selector.to_string()];
+                (ReopenTarget::default(), names, false)
+            },
+            |(d, seen)| {
+                let names = vec![selector.to_string(), d.path.clone(), d.display_name.clone()];
+                let disc_seen = d.display_name != d.path;
+                (ReopenTarget::new(seen.clone(), &present), names, disc_seen)
+            },
+        )
 }
 
 fn delivery_status_name(task_status: u8) -> &'static str {
@@ -222,7 +240,7 @@ impl MacScsiTransport {
     /// being cancelled, and a cancelled open is [`Error::Halted`] (stop design §2.9 M2).
     pub fn open(device: &Path, halt: &Halt) -> Result<Self> {
         let bsd_name = bsd_name_of(device)?;
-        let reopen_target = capture_reopen_target(bsd_name);
+        let (reopen_target, names, disc_seen) = capture_reopen_target(bsd_name);
 
         // Enforce single-instance: the shim's global handle can't back two
         // live transports safely. Bail rather than corrupt shared state.
@@ -233,11 +251,16 @@ impl MacScsiTransport {
             });
         }
 
+        // Before the shim takes the drive, which hides its medium.
+        let before = hold().clone();
+        hold().take(names, disc_seen, Instant::now());
+
         let mut bsd_c = bsd_name.as_bytes().to_vec();
         bsd_c.push(0);
 
         let rc = unsafe { shim_open_exclusive(bsd_c.as_ptr(), cancel_byte(halt)) };
         if rc != 0 {
+            *hold() = before;
             // Release the single-instance lock taken by the OPEN.swap above;
             // a failed open must not leave it held or every later open wedges.
             OPEN.store(false, Ordering::Release);
@@ -262,6 +285,7 @@ impl MacScsiTransport {
         // First of all: who else is there now?
         target.note_present(seen_drives().as_deref());
         unsafe { shim_close() };
+        hold().release(Instant::now());
         self.handle_dead = true;
         self.reopen_exhausted = false;
         self.last_reopen_error = None;
@@ -297,6 +321,7 @@ impl MacScsiTransport {
                 new_selector = %drive.node,
                 "macOS drive reopened after transport fault"
             );
+            hold().retake(&drive.node);
             self.came_back |= target.came_back(&drive);
             target.moved_to(drive);
             self.handle_dead = false;
@@ -354,6 +379,10 @@ impl MacScsiTransport {
 impl Drop for MacScsiTransport {
     fn drop(&mut self) {
         unsafe { shim_close() };
+        // The selftests' fake devices have no target and hold no drive.
+        if self.reopen_target.is_some() {
+            hold().release(Instant::now());
+        }
         OPEN.store(false, Ordering::Release);
     }
 }
@@ -497,6 +526,11 @@ impl ScsiTransport for MacScsiTransport {
             });
         }
 
+        // START STOP UNIT (MMC-6): LoEj 1 with Start 0 ejects.
+        if opcode == 0x1B && cdb.get(4).is_some_and(|b| b & 0b11 == 0b10) {
+            hold().eject();
+        }
+
         Ok(ScsiResult {
             status: 0,
             // Clamp to the buffer length (matches Linux's structural bound)
@@ -571,16 +605,19 @@ pub(super) fn disc_presence(path: &Path) -> Result<super::DiscPresence> {
     let bsd_name = bsd_name_of(path)?;
     let mut bsd_c = bsd_name.as_bytes().to_vec();
     bsd_c.push(0);
-    match unsafe { shim_media_present(bsd_c.as_ptr()) } {
-        1 => Ok(super::DiscPresence::Present),
-        0 => Ok(super::DiscPresence::Absent),
+    let seen = match unsafe { shim_media_present(bsd_c.as_ptr()) } {
+        1 => super::DiscPresence::Present,
+        0 => super::DiscPresence::Absent,
         // Held exclusively: macOS hides the medium then, so nothing says whether a disc is in.
-        2 => Ok(super::DiscPresence::Settling),
+        2 => super::DiscPresence::Settling,
         // IOKit is unavailable, or the selector names no optical drive (unplugged): not "no disc".
-        _ => Err(Error::DeviceNotFound {
-            path: bsd_name.to_string(),
-        }),
-    }
+        _ => {
+            return Err(Error::DeviceNotFound {
+                path: bsd_name.to_string(),
+            });
+        }
+    };
+    Ok(hold().answer(bsd_name, seen, Instant::now()))
 }
 
 #[cfg(test)]
