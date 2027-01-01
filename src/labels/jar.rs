@@ -115,6 +115,11 @@ pub(crate) fn with_jar_cache<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+// Whether the scan's read budget has run out.
+fn read_budget_spent() -> bool {
+    JAR_CACHE.with(|c| c.borrow().as_ref().is_some_and(|cache| cache.spent))
+}
+
 // Charge `n` bytes of disc reads to the scan's budget; false once it is spent.
 fn charge_read(n: u64) -> bool {
     JAR_CACHE.with(|c| {
@@ -153,7 +158,13 @@ fn load_jar(
     if !charge_read(entry.size.saturating_add(2048)) {
         return None;
     }
-    let bytes = SharedBytes::from(udf.read_file(reader, &path).ok()?);
+    let bytes = match udf.read_file(reader, &path) {
+        Ok(bytes) => SharedBytes::from(bytes),
+        Err(e) => {
+            tracing::warn!(jar = ?entry.name, error_code = e.code(), "jar: cannot be read");
+            return None;
+        }
+    };
     let jar = ZipArchive::new(Cursor::new(bytes.clone())).ok();
     let loaded = LoadedJar { bytes, jar };
     JAR_CACHE.with(|c| {
@@ -622,6 +633,20 @@ pub fn any_jar_has_prefix(reader: &mut dyn SectorSource, udf: &UdfFs, prefix: &s
     );
     if hit.is_some() {
         return true;
+    }
+    // Too large for the whole-read fallback: said, unless the budget is why it did not open.
+    for e in jar_dir
+        .entries
+        .iter()
+        .filter(|e| unopened.contains(&e.name))
+    {
+        if e.size > IN_MEMORY_JAR_BYTES && !read_budget_spent() {
+            tracing::warn!(
+                jar = ?e.name,
+                size = e.size,
+                "jar: too large to read whole and cannot be opened in place; not searched"
+            );
+        }
     }
     jar_dir
         .entries
