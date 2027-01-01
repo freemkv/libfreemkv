@@ -2116,6 +2116,10 @@ fn fmts_all_anchors_unreadable_is_pending() {
     assert!(check_decryptable(&fx.disc, true, Some(&set), &KeyScope::WholeDisc).is_ok());
     // Title A never touches the forensic clip.
     assert!(set.title_reader(&fx.disc, 0, fx.source()).is_ok());
+    let gate =
+        |t: usize| check_decryptable(&fx.disc, false, Some(&set), &KeyScope::Titles(vec![t]));
+    assert!(gate(0).is_ok(), "title 0 is outside the forensic clip");
+    assert_eq!(code(gate(1)), E7026);
 }
 
 /// LK15 (i) (KU4-4). KS-25, KS-26 (evidence). Segment units are never part of the on-arrival
@@ -2524,10 +2528,10 @@ fn single_declared_unit_keys_every_piece_with_the_main_titles_key() {
 }
 
 /// KU §2.4 (review item 5): the held keys are tried on U first. A readable unit no held key
-/// opens, alone in its read, stops within the read once one side read (never retried) finds
-/// a readable partner no held key opens either (option A: a lone failure alone is damage).
+/// opens, alone in its read, stops within the read once one side read each way (never retried)
+/// finds only readable partners no held key opens (option A: a lone failure alone is damage).
 #[test]
-fn unopenable_unit_stops_after_one_side_read() {
+fn unopenable_unit_stops_after_one_side_read_each_way() {
     let (fx, set, src) = lazy_b(&[K1]);
     let counted = CountingSource::new(src);
     let log = counted.log();
@@ -2535,7 +2539,7 @@ fn unopenable_unit_stops_after_one_side_read() {
     assert_eq!(code(read(&mut r, &fx, 1, 4, 1)), E7022);
     let reads = log.reads();
     assert_eq!(reads[0], (fx.unit(1, 4), 3), "the requested read first");
-    assert_eq!(reads.len(), 2, "then one side read");
+    assert_eq!(reads.len(), 3, "then one side read each way");
 }
 
 /// KS-14 [BD] §3.9.3: "Num_of_CPS_Unit field (16 bits) indicates the number of CPS Units on
@@ -4104,5 +4108,189 @@ fn a_seeded_hddvd_resolve_reuses_the_seeds_numbered_keys() {
     assert_eq!(
         read(&mut r, &fx, 0, 0, 20).unwrap(),
         fx.plain(fx.file(0).0, 20)
+    );
+}
+
+/// A forensic table with no addressable segment has nothing to disagree with clear content.
+#[test]
+fn fmts_clear_content_with_only_stale_segments_needs_no_key() {
+    let mut fx = fmts_fixture();
+    for f in [0, 1] {
+        let (start, n) = fx.file(f);
+        let span = start as usize * 2048..(start + n) as usize * 2048;
+        let clear = masked(&fx.img.plain[span.clone()]);
+        fx.img.image[span.clone()].copy_from_slice(&clear);
+        fx.img.plain[span].copy_from_slice(&clear);
+    }
+    // Both records move past the 60-unit clip.
+    let at = fx.file(2).0 as usize * 2048 + 8;
+    for rec in [at, at + 16] {
+        fx.img.image[rec + 8..rec + 12].copy_from_slice(&4000u32.to_be_bytes());
+        fx.img.image[rec + 12..rec + 16].copy_from_slice(&4031u32.to_be_bytes());
+    }
+    let calls = Calls::default();
+    let set = resolve(
+        &fx,
+        KeyScope::Titles(vec![0, 1, 2]),
+        &[Spec::keydb(&[K1, K2], &calls), fmts_online(&calls)],
+    )
+    .unwrap();
+    assert_eq!(set.status().forensic, ForensicState::None);
+    assert_eq!(calls.len(), 0);
+    let mut r = set.title_reader(&fx.disc, 1, fx.source()).unwrap();
+    assert_eq!(
+        read(&mut r, &fx, 1, 0, 60).unwrap(),
+        fx.plain(fx.file(1).0, 60)
+    );
+}
+
+/// A Stop ends the main title's sampling before its next read, whatever the source does.
+#[test]
+fn a_stop_ends_main_title_sampling_at_the_next_read() {
+    let fx = fixture(&[stream(1, 90, None)], 1, &[&[0]]);
+    let halt = Halt::new();
+    let ctx = crate::ctx::Ctx::new(halt.clone());
+    let ev = KeyEvidence::from_disc(&fx.disc, &mut fx.source(), KeyScope::WholeDisc, &ctx).unwrap();
+    let mut src = fx.source();
+    src.halt_after = Some((halt, Arc::new(Mutex::new(0))));
+    let mut src = CountingSource::new(src);
+    let log = src.log();
+    let calls = Calls::default();
+    let r = super::resolve::acquire(
+        &ev,
+        &mut Sampler::new(&mut src),
+        &factory(&[Spec::keydb(&[K1], &calls)]),
+        AcquireOptions::default(),
+        &ctx,
+        &FakeClock::default(),
+    );
+    assert!(matches!(r.map(|_| ()), Err(Error::Halted)));
+    assert_eq!(log.count(), 1);
+}
+
+/// A Stop ends a forensic index's phase probe before its next read.
+#[test]
+fn a_stop_ends_a_phase_probe_at_the_next_read() {
+    let fx = fmts_fixture();
+    let mut src = fx.source();
+    let fs = crate::udf::read_filesystem(&mut src).unwrap();
+    let layout = super::fmts::layout(&fs, &mut src).unwrap().expect("FMTS");
+    let halt = Halt::new();
+    src.halt_after = Some((halt.clone(), Arc::new(Mutex::new(0))));
+    let mut src = CountingSource::new(src);
+    let log = src.log();
+    let r = super::fmts::phases(
+        &mut src,
+        &layout,
+        &[F1, F2],
+        ContentFormat::BdTs,
+        Some(&halt),
+    );
+    assert!(matches!(r, Err(Error::Halted)));
+    assert_eq!(log.count(), 1);
+}
+
+/// A set with no AACS key never hands out an AACS disc's ciphertext as decrypted output.
+#[test]
+fn a_keyless_set_never_passes_aacs_ciphertext() {
+    let fx = two_units();
+    let none = KeyRing::none();
+    let mut w = none.whole_disc_reader(&fx.disc, fx.source(), None).unwrap();
+    let mut buf = vec![0xAAu8; ALIGNED_UNIT_LEN];
+    w.read_sectors(fx.unit(0, 0), 3, &mut buf, true).unwrap();
+    assert!(buf.iter().all(|&b| b == 0), "blanked, not ciphertext");
+    assert_eq!(w.blanked_units(), 1);
+    let mut r = none.title_reader(&fx.disc, 0, fx.source()).unwrap();
+    assert_eq!(code(read(&mut r, &fx, 0, 0, 1)), E7022);
+
+    let clear = fixture(&[stream(1, 4, None)], 1, &[&[0]]);
+    let plain = clear.plain(clear.file(0).0, 4);
+    let mut w = none
+        .whole_disc_reader(&clear.disc, clear.source(), None)
+        .unwrap();
+    assert_eq!(read(&mut w, &clear, 0, 0, 4).unwrap(), plain);
+    let mut r = none.title_reader(&clear.disc, 0, clear.source()).unwrap();
+    assert_eq!(read(&mut r, &clear, 0, 0, 4).unwrap(), plain);
+
+    // KS-5: clear TS whose CPI flags were left set is delivered intact.
+    let mut stale = fixture(&[stream(1, 4, None)], 1, &[&[0]]);
+    for u in 0..4 {
+        let at = stale.unit(0, u) as usize * 2048;
+        stale.img.image[at] |= 0xC0;
+    }
+    let mut w = none
+        .whole_disc_reader(&stale.disc, stale.source(), None)
+        .unwrap();
+    assert_eq!(read(&mut w, &stale, 0, 0, 4).unwrap(), plain);
+    let mut r = none.title_reader(&stale.disc, 0, stale.source()).unwrap();
+    assert_eq!(read(&mut r, &stale, 0, 0, 4).unwrap(), plain);
+
+    let hd = media_fx(Media::HdDvd, Some(K1), 1);
+    let mut w = none.whole_disc_reader(&hd.disc, hd.source(), None).unwrap();
+    assert_eq!(code(read(&mut w, &hd, 0, 0, 1)), E7013);
+}
+
+/// A proven piece's units share one key schedule per read.
+#[test]
+fn a_proven_lazy_piece_builds_one_key_schedule_per_read() {
+    use crate::aacs::crypto::UNIT_KEY_SCHEDULES;
+    let (fx, set, src) = lazy_b(&[K1, K2]);
+    let mut r = set.title_reader(&fx.disc, 0, src).unwrap();
+    read(&mut r, &fx, 1, 0, 2).unwrap();
+    assert_eq!(set.proof_cache().get(fx.file(1).0), Some(Proof::Proven(1)));
+    UNIT_KEY_SCHEDULES.with(|c| c.set(0));
+    assert_eq!(
+        read(&mut r, &fx, 1, 2, 8).unwrap(),
+        fx.plain(fx.unit(1, 2), 8)
+    );
+    assert_eq!(UNIT_KEY_SCHEDULES.with(|c| c.get()), 1);
+}
+
+/// A garbled head that kept its flag and sync is blanked and counted after the proof too.
+#[test]
+fn on_arrival_a_garbled_unit_of_a_proven_piece_is_blanked() {
+    let (fx, set, src) = lazy_b_damaged(&[K1, K2], |fx| garble_keeping_sync(fx, 1, 7));
+    let mut r = set.title_reader(&fx.disc, 0, src).unwrap();
+    read(&mut r, &fx, 1, 0, 4).unwrap();
+    assert_eq!(set.proof_cache().get(fx.file(1).0), Some(Proof::Proven(1)));
+    let mut want = fx.plain(fx.unit(1, 7), 3);
+    want[..ALIGNED_UNIT_LEN].fill(0);
+    assert_eq!(read(&mut r, &fx, 1, 7, 3).unwrap(), want);
+    assert_eq!(r.blanked_units(), 1);
+}
+
+/// Damaged units behind do not decide: the units ahead are read before any stop.
+#[test]
+fn on_arrival_damaged_units_behind_leave_the_verdict_to_those_ahead() {
+    let (fx, set, src) = lazy_b_damaged(&[K1, K2], |fx| {
+        garble_keeping_sync(fx, 1, 0);
+        garble_keeping_sync(fx, 1, 1);
+    });
+    let mut r = set.title_reader(&fx.disc, 0, src).unwrap();
+    for u in [0, 1] {
+        let got = read(&mut r, &fx, 1, u, 1).expect("damage, not E7022");
+        assert_eq!(got, vec![0u8; ALIGNED_UNIT_LEN]);
+    }
+    assert_eq!(r.blanked_units(), 2);
+    assert_eq!(
+        read(&mut r, &fx, 1, 2, 1).unwrap(),
+        fx.plain(fx.unit(1, 2), 1)
+    );
+}
+
+/// KS-2 [BD]: an Aligned Unit is 3 sectors of the file, wherever its extents are cut.
+#[test]
+fn samples_keep_the_files_unit_grid_across_extents() {
+    let fx = fixture(&[stream(1, 40, Some(K1))], 1, &[&[0]]);
+    let (s, n) = fx.file(0);
+    let cut = [(s, 4), (s + 4, n - 4)].map(|(start_lba, sector_count)| Extent {
+        start_lba,
+        sector_count,
+    });
+    let got = crate::keysource::encrypted_units_in(&mut fx.source(), &cut, ContentFormat::BdTs, 8);
+    assert_eq!(got.len(), 8);
+    assert!(
+        got.iter().all(|u| opens(u, &K1)),
+        "a sample is cut mid-unit"
     );
 }

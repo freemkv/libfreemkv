@@ -169,8 +169,8 @@ fn clear_unit_is_not_flagged_encrypted() {
 
 #[test]
 fn ts_packet_total_no_off_by_one() {
-    // Max sync count = stride positions visited (offset 4, 196, ...) = len/192,
-    // NOT (len-4)/192+1. For the 6144-byte unit, offsets 4..=5956 → 32 positions.
+    // Max sync count = stride positions visited (offset 4, 196, ...) = ceil((len-4)/192).
+    // For the 6144-byte unit, offsets 4..=5956 → 32 positions.
     let unit = vec![0u8; ALIGNED_UNIT_LEN];
     assert_eq!(ts_packet_total(&unit), 32);
     // Confirm the loop visits exactly that many stride positions.
@@ -1247,12 +1247,16 @@ fn aacs_unit_encrypted_requires_a_whole_aligned_unit() {
 
 #[test]
 fn ts_packet_total_for_various_lengths() {
-    // total = len / 192 (BD-TS packet size). Pin a few lengths.
+    // One per offset 4 + k * 192 below the length.
     assert_eq!(ts_packet_total(&[0u8; 192]), 1);
     assert_eq!(ts_packet_total(&[0u8; 384]), 2);
-    assert_eq!(ts_packet_total(&[0u8; 191]), 0);
+    assert_eq!(ts_packet_total(&[0u8; 191]), 1);
     // 6144 = 32 packets.
     assert_eq!(ts_packet_total(&[0u8; ALIGNED_UNIT_LEN]), 32);
+    assert_eq!(ts_packet_total(&[0u8; 4]), 0);
+    assert_eq!(ts_packet_total(&[0u8; 196]), 1);
+    let sector = [0x47u8; 2048];
+    assert_eq!(ts_sync_count(&sector), ts_packet_total(&sector));
 }
 
 // The decrypt-less BD-TS path `ts_unit_key_opens` returns the same verdict as

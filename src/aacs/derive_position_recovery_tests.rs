@@ -201,13 +201,12 @@ fn resolve_dk_node_rejects_an_unwalkable_position() {
 // guard must bound the search so a hostile disc can never trip the shift.
 #[test]
 fn resolve_dk_node_does_not_shift_past_u32_on_a_huge_u_mask_shift() {
-    // Empty MKB → the inner derive returns None every iteration, so the loop runs
-    // its full range; with u_mask_shift = 200 the unguarded loop panics at b = 32.
-    let dk = resolve_dk_node(&[], &[0u8; 16], 0x0001_2345, 200)
-        .expect("must fall back to the node itself, not panic on the shift");
-    assert_eq!(
-        dk.node, 0x2345,
-        "no gating bit → the fallback is uv's own node"
+    // Every candidate node is tried and none gates; unguarded, the search panics at b = 32.
+    let p = plant_mkb();
+    assert!(resolve_dk_node(&p.mkb, &[0x11; 16], p.uv, 200).is_none());
+    assert!(
+        resolve_dk_node(&[], &[0u8; 16], 0x0001_2345, 200).is_none(),
+        "no tables: no node was gated, so none is returned"
     );
 }
 

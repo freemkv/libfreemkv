@@ -47,3 +47,7 @@ pub fn collect_host_certs_with_halt(
     }
     Ok(host_certs)
 }
+
+#[cfg(test)]
+#[path = "host_certs_tests.rs"]
+mod tests;

@@ -292,3 +292,18 @@ fn lba_maps_to_the_packet_grid() {
     let off = lba_byte_offset(3);
     assert_eq!(off / SOURCE_PACKET_LEN, 32);
 }
+
+#[test]
+fn fmts_key_ranges_saturates_at_the_last_lba() {
+    let extents = [crate::disc::Extent {
+        start_lba: u32::MAX,
+        sector_count: 1,
+    }];
+    let segs = [Segment {
+        index: 1,
+        start_spn: 0,
+        end_spn: 0,
+    }];
+    let got = fmts_key_ranges(&segs, &extents, &|v| v as usize);
+    assert_eq!(got, [(u32::MAX, u32::MAX, 1)]);
+}

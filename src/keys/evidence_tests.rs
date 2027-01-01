@@ -172,3 +172,12 @@ fn a_failed_ioctl_on_a_drive_is_fatal_and_an_image_read_error_is_not() {
     assert!(matches!(sampler.unit(30), Ok(None)));
     assert_eq!(sampler.stats().faults, 1);
 }
+
+#[test]
+fn a_range_touched_by_many_extents_gives_its_titles_once() {
+    let titles: Vec<(usize, u32, u32)> = (0..100).map(|t| (t, 0, 10_000)).collect();
+    let query: Vec<(u32, u32)> = (0..1000).map(|i| (i * 2, i * 2 + 1)).collect();
+    let got = TitleRangeIndex::new(&titles).touching(&query);
+    assert_eq!(got, (0..100).collect::<Vec<_>>());
+    assert!(got.capacity() < 10_000, "{} slots held", got.capacity());
+}
