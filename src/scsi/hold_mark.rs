@@ -67,8 +67,17 @@ impl HoldMark {
 
     /// The presence to report for `name` when the system says `seen`.
     pub(crate) fn answer(&mut self, name: &str, seen: DiscPresence, now: Instant) -> DiscPresence {
-        let _ = (name, now);
-        seen
+        if !self.names.iter().any(|n| n == name) {
+            return seen;
+        }
+        match seen {
+            DiscPresence::Present => {
+                self.seen_again |= self.released.is_some();
+                seen
+            }
+            DiscPresence::Absent if self.hides_disc(now) => DiscPresence::Settling,
+            _ => seen,
+        }
     }
 }
 

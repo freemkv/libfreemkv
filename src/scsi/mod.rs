@@ -583,8 +583,8 @@ pub fn list_drives() -> Vec<DriveInfo> {
 /// Whether the drive at `path` holds a disc ([`DiscPresence`]).
 ///
 /// Issues TEST UNIT READY, re-issued after a UNIT ATTENTION (up to 4 times), and classifies the
-/// sense (MMC-6 Table F.3). On macOS the answer comes from IOKit: `Present`, `Absent`, or
-/// `Settling` while this process holds the drive.
+/// sense (MMC-6 Table F.3). macOS asks IOKit: `Present`, `Absent`, or `Settling` while this
+/// process holds the drive and for some seconds after it let go of one with a disc.
 ///
 /// **No internal recovery**, no retry or reset: a wedged target is `Err(Error::ScsiError)` with
 /// status `SCSI_STATUS_TRANSPORT_FAILURE`. Other non-NOT-READY sense is also `Err`.
