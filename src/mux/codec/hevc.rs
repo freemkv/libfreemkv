@@ -137,6 +137,8 @@ pub struct HevcParser {
     pending_clip_boundary: bool,
     /// Which pictures decode from the pictures this output holds; also detects a join (the
     /// PTS timeline moves at an IRAP).
+    /// An oversized parameter set was reported.
+    oversized_warned: bool,
     decodable: Decodable,
     /// What each frame held by `reorder` needs, in decode order.
     needs: std::collections::VecDeque<Need>,
@@ -220,6 +222,7 @@ impl HevcParser {
             pps_ok: false,
             pps_num_extra: [None; HEVC_MAX_PPS_COUNT],
             pending_clip_boundary: false,
+            oversized_warned: false,
             decodable: Decodable::new(true),
             needs: std::collections::VecDeque::new(),
             gap: false,
@@ -371,6 +374,7 @@ fn handle_param_set(
     nal: &[u8],
     frame_data: &mut Vec<u8>,
     usable: fn(&[u8]) -> bool,
+    warned: &mut bool,
 ) {
     let is_first = first.is_none();
     let changed = cur.as_deref() != Some(nal);
@@ -387,7 +391,7 @@ fn handle_param_set(
     }
     let oversized = nal.len() > MAX_REASSERT_BYTES;
     if changed && oversized {
-        warn_oversized_param_set("hevc", nal.len());
+        warn_oversized_param_set("hevc", nal.len(), warned);
     }
     // Strip the seeding occurrence (the decoder gets it from codecPrivate) and any NAL that
     // does not change the active set. An oversized first set is not re-asserted later, so it
@@ -540,6 +544,7 @@ impl CodecParser for HevcParser {
                                 &data[nal_start..end],
                                 &mut inband_vps,
                                 set_usable,
+                                &mut self.oversized_warned,
                             );
                         }
                         NAL_SPS => {
@@ -550,6 +555,7 @@ impl CodecParser for HevcParser {
                                 &data[nal_start..end],
                                 &mut inband_sps,
                                 sps_usable,
+                                &mut self.oversized_warned,
                             );
                         }
                         NAL_PPS => {
@@ -570,6 +576,7 @@ impl CodecParser for HevcParser {
                                 &data[nal_start..end],
                                 &mut inband_pps,
                                 set_usable,
+                                &mut self.oversized_warned,
                             );
                         }
                         // Drop Access Unit Delimiters: Matroska HEVC frame data

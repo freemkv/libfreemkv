@@ -64,6 +64,8 @@ pub struct H264Parser {
     mvc_passthrough: bool,
     /// Which pictures decode from the pictures this output holds (not the MVC dependent
     /// view, whose access units follow their base picture's fate).
+    /// An oversized parameter set was reported.
+    oversized_warned: bool,
     decodable: Decodable,
     /// What each frame held by `reorder` needs, in decode order.
     needs: std::collections::VecDeque<Need>,
@@ -98,6 +100,7 @@ impl H264Parser {
             pps_ok: false,
             reorder: None,
             mvc_passthrough: false,
+            oversized_warned: false,
             decodable: Decodable::new(false),
             needs: std::collections::VecDeque::new(),
             order_sps: None,
@@ -232,6 +235,7 @@ fn handle_param_set(
     nal: &[u8],
     frame_data: &mut Vec<u8>,
     usable: fn(&[u8]) -> bool,
+    warned: &mut bool,
 ) {
     let is_first = first.is_none();
     let changed = cur.as_deref() != Some(nal);
@@ -248,7 +252,7 @@ fn handle_param_set(
     }
     let oversized = nal.len() > MAX_REASSERT_BYTES;
     if changed && oversized {
-        warn_oversized_param_set("h264", nal.len());
+        warn_oversized_param_set("h264", nal.len(), warned);
     }
     // Strip the seeding occurrence (the decoder gets it from codecPrivate) and any NAL that
     // does not change the active set. An oversized first set is not re-asserted later, so it
@@ -332,6 +336,7 @@ impl CodecParser for H264Parser {
                         nal,
                         &mut inband_sps,
                         sps_usable,
+                        &mut self.oversized_warned,
                     );
                 }
                 NAL_PPS if !mvc => {
@@ -342,6 +347,7 @@ impl CodecParser for H264Parser {
                         nal,
                         &mut inband_pps,
                         pps_usable,
+                        &mut self.oversized_warned,
                     );
                 }
                 // Access unit delimiters: drop. Matroska H.264 frame data omits

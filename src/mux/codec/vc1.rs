@@ -178,6 +178,8 @@ pub struct Vc1Parser {
     last_pts_ns: Option<i64>,
     /// Whether an anchor followed the last entry-point picture: a B before one is leading.
     anchor_since_entry: bool,
+    /// An oversized parameter set was reported.
+    oversized_warned: bool,
 }
 
 impl Default for Vc1Parser {
@@ -202,6 +204,7 @@ impl Vc1Parser {
             held_headers: None,
             last_pts_ns: None,
             anchor_since_entry: false,
+            oversized_warned: false,
         }
     }
 
@@ -270,6 +273,7 @@ fn handle_header(
     first: &mut Option<Vec<u8>>,
     cur: &mut Option<Vec<u8>>,
     unit: &[u8],
+    warned: &mut bool,
 ) -> Option<Vec<u8>> {
     let is_first = first.is_none();
     if is_first {
@@ -281,7 +285,7 @@ fn handle_header(
     }
     let oversized = unit.len() > MAX_REASSERT_BYTES;
     if changed && oversized {
-        warn_oversized_param_set("vc1", unit.len());
+        warn_oversized_param_set("vc1", unit.len(), warned);
     }
     // Strip the seeding occurrence and any unit that doesn't change the active header. An
     // oversized first unit is not re-asserted later, so it goes out once here.
@@ -346,7 +350,12 @@ impl CodecParser for Vc1Parser {
                         self.height = h;
                     }
                     if let Some(v) =
-                        handle_header(&mut self.seq_header, &mut self.cur_seq_header, sh)
+                        handle_header(
+                        &mut self.seq_header,
+                        &mut self.cur_seq_header,
+                        sh,
+                        &mut self.oversized_warned,
+                    )
                     {
                         redefined_seq = Some(v);
                     }
@@ -363,6 +372,7 @@ impl CodecParser for Vc1Parser {
                         &mut self.entry_point,
                         &mut self.cur_entry_point,
                         &data[pos..end],
+                        &mut self.oversized_warned,
                     ) {
                         redefined_ep = Some(v);
                     }
