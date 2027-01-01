@@ -566,7 +566,12 @@ pub(super) fn list_drives() -> Vec<super::DriveInfo> {
 
 // Every name `list_drives` may have for the drive that `path` opens.
 pub(super) fn names_of(path: &str) -> Vec<String> {
-    vec![path.to_string()]
+    let mut names = vec![path.to_string()];
+    if let Ok(bsd) = bsd_name_of(Path::new(path)) {
+        names.push(bsd.to_string());
+        names.extend(hold().names_with(bsd));
+    }
+    names
 }
 
 // `list_drives`, and whether the IOKit registry could be read in full.

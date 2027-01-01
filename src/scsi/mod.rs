@@ -546,7 +546,7 @@ impl DriveInfo {
     }
 }
 
-/// The enumerated [`DriveInfo`] for `path`, which may be a device path or the OS name, so an
+/// The enumerated [`DriveInfo`] for `path`, in any form [`crate::Drive::open`] takes, so an
 /// already-open drive can be shown the same way as in a listing. `None` when no
 /// enumerated drive matches. This re-runs [`list_drives`] (identity and OS-name lookups,
 /// no disc I/O and no exclusive access).

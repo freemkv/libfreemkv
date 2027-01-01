@@ -34,6 +34,15 @@ impl HoldMark {
         }
     }
 
+    /// Every name of the drive that is called `name`; empty if it is none of ours.
+    pub(crate) fn names_with(&self, name: &str) -> Vec<String> {
+        std::iter::once(self)
+            .chain(&self.let_go)
+            .find(|m| m.is_called(name))
+            .map(|m| m.names.clone())
+            .unwrap_or_default()
+    }
+
     fn is_called(&self, name: &str) -> bool {
         self.names.iter().any(|n| n == name)
     }

@@ -1096,7 +1096,13 @@ pub(super) fn list_drives() -> Vec<super::DriveInfo> {
 
 // Every name `list_drives` may have for the drive that `path` opens.
 pub(super) fn names_of(path: &str) -> Vec<String> {
-    vec![path.to_string()]
+    let node = Path::new("/dev").join(path);
+    let mut names = vec![path.to_string(), node.display().to_string()];
+    let sg = SgIoTransport::resolve_to_sg(Path::new(path));
+    names.push(sg.display().to_string());
+    let real = std::fs::canonicalize(&node).ok();
+    names.extend(real.map(|p| p.display().to_string()));
+    names
 }
 
 /// Prefer the live INQUIRY answer over the sysfs-cached one, but fall

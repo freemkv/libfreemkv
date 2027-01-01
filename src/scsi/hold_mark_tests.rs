@@ -86,3 +86,14 @@ fn a_disc_the_drive_answered_for_counts() {
     mark.release(t0);
     assert_eq!(mark.answer("disk4", Absent, t0), Settling);
 }
+
+#[test]
+fn a_drive_of_ours_is_known_by_every_name() {
+    let t0 = Instant::now();
+    let mut mark = held(true, t0);
+    mark.release(t0);
+    mark.take(vec!["ioreg:2".into(), "disk5".into()], false, t0);
+    assert_eq!(mark.names_with("disk5"), ["ioreg:2", "disk5"]);
+    assert_eq!(mark.names_with("ioreg:1"), names());
+    assert!(mark.names_with("disk9").is_empty());
+}

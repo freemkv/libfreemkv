@@ -187,7 +187,9 @@ fn normalize_device_path(path: &str) -> String {
 
 // Every name `list_drives` may have for the drive that `path` opens.
 pub(super) fn names_of(path: &str) -> Vec<String> {
-    vec![path.to_string()]
+    let full = normalize_device_path(path);
+    let short = full.trim_start_matches("\\\\.\\").to_string();
+    vec![path.to_string(), full, short]
 }
 
 // Win32 code of a failed open -> Error, as on Linux: only a missing device is "not found".
