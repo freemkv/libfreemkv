@@ -3,7 +3,7 @@
 //! program stream with MPEG-2 and one AC-3 track, its key cracked as on a disc.
 //!
 //! `cargo bench --bench rip` (`FREEMKV_BENCH_MIB`, `FREEMKV_BENCH_DIR` as in `iso_read_path`).
-//! Each line reports MiB/s, CPU seconds per GiB, peak RSS, and allocations per GiB.
+//! Each line reports MiB/s, CPU seconds per GiB, the most heap held, and allocations per GiB.
 
 use libfreemkv::css::lfsr::descramble_sector;
 use libfreemkv::disc::{
@@ -57,14 +57,15 @@ fn rip(name: &str, image: &Path, title: &DiscTitle, dest: &str) {
         image,
         ScannedTitle::new(title.clone(), title.content_format),
     );
-    common::reset_peak_rss();
     let mut done = None;
     let (mut wall, mut cpu) = Default::default();
-    let (allocs, bytes, ()) = alloc::measure(|| {
-        (wall, cpu) = common::measure(|| {
-            let opts = MuxOptions::default();
-            done = Some(mux_with_keys(source, None, dest, &opts, &Ctx::default()));
-        });
+    let (peak, (allocs, bytes, ())) = alloc::peak(|| {
+        alloc::measure(|| {
+            (wall, cpu) = common::measure(|| {
+                let opts = MuxOptions::default();
+                done = Some(mux_with_keys(source, None, dest, &opts, &Ctx::default()));
+            });
+        })
     });
     let done = done.expect("ran").expect("muxed");
     assert!(done.completed && done.errors == 0, "{name}: {done:?}");
@@ -75,7 +76,8 @@ fn rip(name: &str, image: &Path, title: &DiscTitle, dest: &str) {
     common::report(name, title.size_bytes, wall, cpu);
     let gib = title.size_bytes as f64 / (1u64 << 30) as f64;
     println!(
-        "    per GiB: {:.0} allocations of {:.0} MiB",
+        "    {:.1} MiB held at most; per GiB: {:.0} allocations of {:.0} MiB",
+        peak as f64 / (1u64 << 20) as f64,
         allocs as f64 / gib,
         bytes as f64 / (1u64 << 20) as f64 / gib
     );

@@ -52,11 +52,6 @@ fn rusage() -> libc::rusage {
     }
 }
 
-/// Forget the peak RSS so far, so the next `peak_rss_mib` is of what runs from here (Linux).
-pub fn reset_peak_rss() {
-    let _ = std::fs::write("/proc/self/clear_refs", "5");
-}
-
 /// Wall time and CPU seconds spent in `f`.
 pub fn measure(f: impl FnOnce()) -> (Duration, f64) {
     let cpu0 = cpu_seconds();
