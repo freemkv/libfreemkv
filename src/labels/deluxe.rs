@@ -1404,7 +1404,7 @@ fn interpret_streams(constructions: &[Construction], master: &MasterEnumTable) -
         let codec_hint = coding_type
             .as_deref()
             .map(coding_type_to_codec_hint)
-            .map(neutralise)
+            .map(super::label_text)
             .unwrap_or_default();
 
         // Neither `+= 1` nor `saturating_add` is correct: saturation caused a
@@ -1434,7 +1434,7 @@ fn interpret_streams(constructions: &[Construction], master: &MasterEnumTable) -
 
         // Resolve language ordinal → enum value string via master
         // table; then route through vocab::lang for ISO code + variant.
-        let lang_value = neutralise(master.value("Language", lang_ord).unwrap_or(""));
+        let lang_value = super::label_text(master.value("Language", lang_ord).unwrap_or(""));
         let (language, variant) = match vocab::lang(&lang_value) {
             Some(li) => (li.code.to_string(), li.variant.to_string()),
             None if !lang_value.is_empty() => (lang_value.clone(), String::new()),
@@ -1475,16 +1475,6 @@ fn interpret_streams(constructions: &[Construction], master: &MasterEnumTable) -
     }
 
     out
-}
-
-// Disc-authored text reaches the label list and from there track names and CLI output:
-// control characters are escaped, everything else is kept as authored.
-fn neutralise(s: &str) -> String {
-    if s.chars().any(char::is_control) {
-        s.escape_debug().to_string()
-    } else {
-        s.to_string()
-    }
 }
 
 // Which stream list each binding type enumerates, learned from the constructions that DID

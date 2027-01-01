@@ -1070,6 +1070,46 @@ fn generate_audio_label_inner(
     }
 }
 
+// Longest text kept in one label field, in bytes: a real one is a few words.
+const MAX_LABEL_TEXT: usize = 256;
+
+fn cut_label(s: &str) -> &str {
+    let mut end = s.len().min(MAX_LABEL_TEXT);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Disc-authored label text, bounded and with control characters escaped: it reaches track
+/// names, logs and terminals.
+pub(crate) fn label_text(s: &str) -> String {
+    let s = cut_label(s);
+    if s.chars().any(char::is_control) {
+        cut_label(&s.escape_debug().to_string()).to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+// Run one registry parser and make its text safe to show, whichever parser it is.
+fn run_parser(parse: ParseFn, reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> {
+    let mut result = parse(reader, udf)?;
+    for l in &mut result.labels {
+        for s in [
+            &mut l.language,
+            &mut l.name,
+            &mut l.codec_hint,
+            &mut l.variant,
+        ] {
+            if s.len() > MAX_LABEL_TEXT || s.chars().any(char::is_control) {
+                *s = label_text(s);
+            }
+        }
+    }
+    Some(result)
+}
+
 fn extract(
     reader: &mut dyn SectorSource,
     udf: &UdfFs,
@@ -1080,7 +1120,7 @@ fn extract(
             continue;
         }
         tracing::info!(parser = name, "label parser detected");
-        let Some(result) = parse(reader, udf) else {
+        let Some(result) = run_parser(*parse, reader, udf) else {
             continue;
         };
         if result.labels.is_empty() {
@@ -1225,7 +1265,7 @@ pub fn analyze(reader: &mut dyn SectorSource, udf: &UdfFs) -> LabelAnalysis {
         }
         tracing::info!(parser = name, "label parser detected");
         parsers_detected.push(name);
-        if let Some(r) = parse(reader, udf) {
+        if let Some(r) = run_parser(*parse, reader, udf) {
             all_results.push((name, r));
         }
     }
