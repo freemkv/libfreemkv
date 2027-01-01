@@ -677,6 +677,22 @@
 - Folder copies: damage past the end of a file is no longer counted as lost bytes, and files with many small unrecorded parts copy much faster.
 - A file whose data on the disc is shorter than its stated size is now reported in the log.
 - The list of metadata sectors now holds everything a copy needs to mount, and a drive that goes away gives an error instead of a short list.
+- A title whose playlist shows less than half of its clip files is no longer refused (E9069) after a complete write.
+- Pictures dropped because of a damaged timestamp are reported as damage, not only as playlist trims.
+- A clip that a playlist shows again, which is read only once, now counts as a loss in the result.
+- Overlapping clips: a picture near the next clip's start no longer moves the video to that clip too early.
+- MKV: the channel count of E-AC-3 tracks comes from the audio itself.
+- MKV: the blocks of 3D video state their duration, as the specification asks.
+- MKV without video: sound before the first subtitle, or beside a silent first track, is kept.
+- MKV: a video track of unknown size is reported.
+- MKV input: DTS-HD tracks from other tools are recognised as DTS-HD, and so are left out of `mpg://` and reported.
+- MKV input: a PCM track without a bit depth that starts late is kept in more cases.
+- MKV input: an unreadable language tag gives "und" instead of English.
+- MKV input: the warning about laced blocks without durations appears once per file.
+- MP4: a picture that really has 1088 lines keeps them and its shape.
+- MP4 input: an oversized codec configuration is left out instead of using a lot of memory.
+- MPG: one damaged timestamp at the start no longer closes the start-up window early or puts a long gap before the title.
+- An input file whose name is not valid UTF-8 can no longer be overwritten by its own output.
 
 ## [1.8.15] — 2026-12-30
 
