@@ -146,14 +146,41 @@ pub(crate) fn starts_blank(file: &[u8]) -> bool {
         .all(|&b| b == 0)
 }
 
+// Whether an all-zero sector lies ahead of other data, as one an image lost does. Zeros at the
+// end are padding.
+fn lost_inside(file: &[u8]) -> bool {
+    let mut zero = false;
+    for sector in file.chunks(crate::consts::SECTOR_BYTES) {
+        if sector.iter().any(|&b| b != 0) {
+            if zero {
+                return true;
+            }
+        } else {
+            zero = true;
+        }
+    }
+    false
+}
+
+// Whether two candidate paths are copies of one file; `.bak` is the renamed `.inf`.
+fn same_file(a: &str, b: &str) -> bool {
+    let name = |p: &str| {
+        let n = p.rsplit('/').next().unwrap_or(p).to_ascii_lowercase();
+        n.strip_suffix(".bak")
+            .map(|s| format!("{s}.inf"))
+            .unwrap_or(n)
+    };
+    name(a) == name(b)
+}
+
 /// Walk an AACS role's candidate paths, returning the first that reads and is not blank.
 ///
 /// `/AACS/DUPLICATE/` copies every managed file. A missing candidate, a `DiscRead`, an `IoError`
 /// and a copy whose first sector is all zeros, as a lost one is in an image, move on to the next.
-/// With none left the answer is the `IoError` (an image's bad range, or a dead drive, which fails
-/// every copy), else the first blank copy, else the `DiscRead`, else `AacsNoKeys`. A Stop, a gone
-/// source or a transport failure the drive reports ends the walk at once, as does any other
-/// error unless a blank copy is in hand.
+/// A copy with such a sector further in gives way only to a whole copy of the same file. With none
+/// left: the `IoError` (a bad range, or a dead drive), else the first blank copy, else the
+/// `DiscRead`, else `AacsNoKeys`. A Stop, a gone source or a reported transport failure ends the
+/// walk at once, as does any other error unless a copy is in hand.
 pub(crate) fn read_first<S, F>(candidates: &[S], mut read: F) -> crate::error::Result<Vec<u8>>
 where
     S: AsRef<str>,
@@ -161,19 +188,28 @@ where
 {
     let mut deferred: Option<crate::error::Error> = None;
     let mut blank: Option<Vec<u8>> = None;
+    let mut holed: Option<(&str, Vec<u8>)> = None;
     for path in candidates {
         let path: &str = path.as_ref();
+        // Only a whole copy of the same file is better than one with a lost sector.
+        if holed.as_ref().is_some_and(|(p, _)| !same_file(p, path)) {
+            continue;
+        }
         match read(path) {
             Ok(buf) if starts_blank(&buf) => {
                 tracing::warn!(target: "freemkv::disc", path, "AACS file starts blank; trying its next copy");
                 blank.get_or_insert(buf);
+            }
+            Ok(buf) if lost_inside(&buf) => {
+                tracing::warn!(target: "freemkv::disc", path, "AACS file holds an all-zero sector before its last data, as a lost one is; a whole copy is preferred");
+                holed.get_or_insert((path, buf));
             }
             Ok(buf) => return Ok(buf),
             // An image's bad range, or a dead drive, which fails the next copy as well.
             Err(e @ crate::error::Error::IoError { .. }) => deferred = Some(e),
             Err(e) if crate::whole_disc::fatal(&e) => return Err(e),
             // A blank copy is in hand: only a Stop or a dead source is worse than it.
-            Err(_) if blank.is_some() => {}
+            Err(_) if blank.is_some() || holed.is_some() => {}
             Err(crate::error::Error::UdfNotFound { .. }) => {}
             Err(e @ crate::error::Error::DiscRead { .. }) => {
                 if !matches!(deferred, Some(crate::error::Error::IoError { .. })) {
@@ -182,6 +218,9 @@ where
             }
             Err(e) => return Err(e),
         }
+    }
+    if let Some((_, buf)) = holed {
+        return Ok(buf);
     }
     if let Some(e @ crate::error::Error::IoError { .. }) = deferred {
         return Err(e);
