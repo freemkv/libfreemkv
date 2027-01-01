@@ -443,6 +443,16 @@
 - macOS: a drive unplugged while it is being opened is reported as not found, not as locked.
 - macOS: a command whose setup fails is no longer sent to the drive.
 - Linux: second tries at damaged sectors make the system read far fewer of the sectors around them.
+- Folder copies: a second copy started into the same empty folder is refused instead of mixing two discs.
+- Folder copies: a forced re-run counts the space it gets back from the files it replaces, so it no longer stops with "not enough space" when it would fit.
+- Folder copies work on volumes that do not state their size.
+- Folder copies: a file that fails at the very end (full disk, quota, name clash) no longer leaves its `.partial` behind, and a stopped copy gives back the disk space it had reserved.
+- Folder copies: a temporary file left by a stopped run is reused by the next one.
+- A Stop no longer waits for a destination folder that has stopped answering.
+- Extracting no longer refuses for lack of space because of a file that cannot be copied anyway.
+- macOS: a finished ISO image is no longer deleted when its folder is on a volume without full-sync support.
+- macOS: two outputs in one program whose names differ only by case no longer write one file on a network share.
+- Linux: a write error is no longer lost where the kernel refuses `sync_file_range`, or when a flush is tried again after it timed out.
 
 ## [1.8.15] — 2026-12-30
 
