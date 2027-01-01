@@ -173,24 +173,26 @@ fn drive_behind(device: DeviceNo, sys: &Path) -> Option<SeenDrive> {
     seen_drive(node.file_name()?.to_str()?, &node.join("device"))
 }
 
+// The sysfs directory of the node `name`: an `srN` is a block device, an `sgN` a generic one.
+fn class_dir(sys: &Path, name: &str) -> PathBuf {
+    let class = if name.starts_with("sr") {
+        "block"
+    } else {
+        "scsi_generic"
+    };
+    sys.join("class").join(class).join(name)
+}
+
 // The optical drives sysfs lists now; `None` without sysfs: a bare node says nothing about the
 // drive behind it, and a bridge that just faulted is not sent an INQUIRY.
 fn present_drives(sys: &Path) -> Option<Vec<SeenDrive>> {
-    let class = sys.join("class");
-    let (names, from_sysfs) = enumerate_sg_names(&class, Path::new("/dev"));
+    let (names, from_sysfs) = enumerate_sg_names(&sys.join("class"), Path::new("/dev"));
     if !from_sysfs {
         return None;
     }
     let seen = names
         .iter()
-        .filter_map(|name| {
-            let kind = if name.starts_with("sr") {
-                "block"
-            } else {
-                "scsi_generic"
-            };
-            seen_drive(name, &class.join(kind).join(name).join("device"))
-        })
+        .filter_map(|name| seen_drive(name, &class_dir(sys, name).join("device")))
         .collect();
     Some(seen)
 }
@@ -1064,17 +1066,18 @@ const SCSI_TYPE_OPTICAL: &str = "5";
 /// process.
 pub(super) fn list_drives() -> Vec<super::DriveInfo> {
     let mut out = Vec::new();
-    let (names, type_filtered) = enumerate_sg_names(Path::new("/sys/class"), Path::new("/dev"));
+    let sys = Path::new(SYSFS);
+    let (names, type_filtered) = enumerate_sg_names(&sys.join("class"), Path::new("/dev"));
     for name in names {
-        let Some(path) = usable_node(Path::new(SYSFS), Path::new("/dev"), &name) else {
+        let Some(path) = usable_node(sys, Path::new("/dev"), &name) else {
             continue;
         };
 
         // Read sysfs-cached identity first: the kernel's own INQUIRY at
         // probe time, stashed under `.../sgN/device/`. Survives even when
         // the drive is wedged below the USB bridge and our INQUIRY times out.
-        let (sysfs_vendor, sysfs_model, sysfs_firmware) = sysfs_identity(&name);
-        let display_name = display_name(std::path::Path::new(SG_CLASS), &name, &path);
+        let (sysfs_vendor, sysfs_model, sysfs_firmware) = sysfs_identity(sys, &name);
+        let display_name = display_name(&sys.join("class/scsi_generic"), &name, &path);
 
         // INQUIRY only: open the transport (which sends the drive nothing), ask, drop.
         let probed = SgIoTransport::open_with_errno(std::path::Path::new(&path))
@@ -1135,8 +1138,6 @@ fn pick_identity(live: String, sysfs: &str) -> String {
     }
 }
 
-const SG_CLASS: &str = "/sys/class/scsi_generic";
-
 // Whether this process may open the node for commands.
 fn can_open(node: &Path) -> bool {
     let path = SgIoTransport::to_c_path(node);
@@ -1153,12 +1154,7 @@ fn first_usable(nodes: &[PathBuf], can_open: impl Fn(&Path) -> bool) -> Option<&
 /// container may be given `/dev/srN` alone), else any node of this drive under another name.
 /// `None` if there is none. A node known to be another drive's is never taken.
 fn usable_node(sys: &Path, dev: &Path, name: &str) -> Option<String> {
-    let class = if name.starts_with("sr") {
-        "block"
-    } else {
-        "scsi_generic"
-    };
-    let device = sys.join("class").join(class).join(name).join("device");
+    let device = class_dir(sys, name).join("device");
     let drive = std::fs::canonicalize(device).ok();
     let behind =
         |node: &Path| std::fs::canonicalize(sysfs_node(device_at(node)?, sys)?.join("device")).ok();
@@ -1205,14 +1201,10 @@ fn display_name(sg_class: &std::path::Path, name: &str, path: &str) -> String {
 /// Read the kernel's cached INQUIRY identity strings for `sgN` from
 /// `/sys/class/scsi_generic/sgN/device/{vendor,model,rev}`. Empty strings
 /// when sysfs is unavailable (minimal container, non-Linux filesystem).
-fn sysfs_identity(name: &str) -> (String, String, String) {
-    let class = if name.starts_with("sr") {
-        "block"
-    } else {
-        "scsi_generic"
-    };
+fn sysfs_identity(sys: &Path, name: &str) -> (String, String, String) {
+    let device = class_dir(sys, name).join("device");
     let read = |field: &str| -> String {
-        std::fs::read_to_string(format!("/sys/class/{class}/{name}/device/{field}"))
+        std::fs::read_to_string(device.join(field))
             .map(|s| super::printable(s.trim()))
             .unwrap_or_default()
     };

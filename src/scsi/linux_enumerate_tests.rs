@@ -129,3 +129,15 @@ fn a_node_mapped_under_another_drives_name_is_not_taken() {
     let sr = dev.path().join("sr0").display().to_string();
     assert_eq!(usable_node(s, dev.path(), "sg5"), Some(sr));
 }
+
+#[test]
+fn the_identity_is_read_from_the_node_s_own_class() {
+    let sys = tempfile::tempdir().unwrap();
+    for (node, vendor) in [("class/block/sr0", "A"), ("class/scsi_generic/sg0", "B")] {
+        let device = sys.path().join(node).join("device");
+        std::fs::create_dir_all(&device).unwrap();
+        std::fs::write(device.join("vendor"), vendor).unwrap();
+    }
+    assert_eq!(sysfs_identity(sys.path(), "sr0").0, "A");
+    assert_eq!(sysfs_identity(sys.path(), "sg0").0, "B");
+}
