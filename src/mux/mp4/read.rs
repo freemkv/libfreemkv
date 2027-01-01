@@ -228,7 +228,7 @@ impl Damage {
     }
 }
 
-/// MP4 reader: a `Stream` source that emits a file's samples as PES frames.
+/// MP4 reader: a [`PesSource`] that emits a file's samples as PES frames.
 /// Generic over the backing reader so it works over a `File` (the `mp4://`
 /// source) or an in-memory `Cursor` (round-trip tests).
 pub struct Mp4Reader<R: Read + Seek> {
@@ -382,7 +382,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
                     purpose: LabelPurpose::Normal,
                     label: Default::default(),
                 }),
-                Some(h) if matches!(&h, b"sbtl" | b"subt" | b"text" | b"clcp") => {
+                Some(h) if matches!(&h, b"sbtl" | b"subt" | b"text" | b"clcp" | b"subp") => {
                     tracing::warn!(track = track_idx, "mp4: text or subtitle track is not read");
                     continue;
                 }
@@ -640,8 +640,18 @@ impl<R: Read + Seek> Mp4Reader<R> {
                         "mp4: stss is cut short; sync samples are missing"
                     );
                     damage.hit(0);
-                    // Decoding starts at the first sample; without one sync sample a sink
-                    // that waits for a keyframe stores nothing.
+                    set.insert(1);
+                }
+                // Decoding starts at the first sample; without one sync sample a sink that
+                // waits for a keyframe stores nothing. An empty table is legal, not damage.
+                if set.is_empty() && n > 0 {
+                    tracing::warn!(
+                        track = track_idx,
+                        "mp4: stss names no sync sample; the first sample is taken as one"
+                    );
+                    if be32(b, 4) != 0 {
+                        damage.hit(0);
+                    }
                     set.insert(1);
                 }
             }
@@ -1437,7 +1447,7 @@ fn parse_esds(b: &[u8]) -> Option<(u8, Option<Vec<u8>>)> {
 
 /// dac3 → total channel count (full-range + LFE).
 fn ac3_channels(b: &[u8]) -> Option<u16> {
-    // fscod(2) bsid(5) bsmod(3) acmod(3) lfeon(1) bit_rate_code(5) reserved(2)
+    // fscod(2) bsid(5) bsmod(3) acmod(3) lfeon(1) bit_rate_code(5) reserved(5)
     let b1 = *b.get(1)?;
     Some(
         u16::from(super::audio::ACMOD_CHANNELS[usize::from((b1 >> 3) & 7)])
@@ -1562,18 +1572,14 @@ fn frame_rate_from_stts(timescale: u32, runs: &[(u32, u32)]) -> FrameRate {
     }
 }
 
-/// stsz → per-sample sizes.
+/// stsz → the sizes of a table that lists each sample's.
 fn parse_stsz(b: &[u8], max: usize) -> Vec<u32> {
     if b.len() < 12 {
         return Vec::new();
     }
-    let sample_size = be32(b, 4);
     // `count` is untrusted; clamp to the caller's remaining sample budget so neither
     // a single 0xFFFFFFFF nor many crafted tracks can over-allocate (see from_reader).
     let count = (be32(b, 8) as usize).min(max);
-    if sample_size != 0 {
-        return vec![sample_size; count];
-    }
     // Each entry is 4 bytes; `count` also can't exceed what the box actually holds.
     let mut out = Vec::with_capacity(count.min((b.len() - 12) / 4));
     for i in 0..count {
@@ -1865,7 +1871,8 @@ fn parse_stss(b: &[u8], max: usize) -> std::collections::HashSet<u32> {
             break;
         }
         let v = be32(b, o);
-        if v as usize <= max {
+        // Samples are numbered from 1.
+        if (1..=max).contains(&(v as usize)) {
             set.insert(v);
         }
     }

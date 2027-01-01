@@ -772,19 +772,6 @@ fn moov_tree_carries_the_mandatory_track_header_and_media_boxes() {
 // ── Untrusted-input hardening: a crafted MP4 must never panic or over-allocate.
 
 #[test]
-fn parse_stsz_fixed_size_caps_hostile_count() {
-    // sample_size != 0, count = u32::MAX: a 12-byte box must not allocate ~16 GiB.
-    let mut b = Vec::new();
-    b.extend_from_slice(&[0, 0, 0, 0]); // version+flags
-    b.extend_from_slice(&1u32.to_be_bytes()); // sample_size
-    b.extend_from_slice(&u32::MAX.to_be_bytes()); // count
-    let out = parse_stsz(&b, MAX_SAMPLE_COUNT);
-    assert_eq!(out.len(), MAX_SAMPLE_COUNT);
-    // And a smaller budget (the cumulative multi-track cap) bounds it tighter.
-    assert_eq!(parse_stsz(&b, 100).len(), 100);
-}
-
-#[test]
 fn parse_stsz_table_count_bounded_by_box() {
     // sample_size == 0, count huge, but only two real entries in the buffer.
     let mut b = Vec::new();
