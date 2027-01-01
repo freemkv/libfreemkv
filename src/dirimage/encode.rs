@@ -205,9 +205,8 @@ fn primary_volume(volume_id: &str, lba: u32, seq: u32) -> Box<[u8; SECTOR]> {
     put_dstring(&mut s[24..56], volume_id);
     s[56..58].copy_from_slice(&1u16.to_le_bytes()); // volume sequence number
     s[58..60].copy_from_slice(&1u16.to_le_bytes()); // max volume sequence number
-    // Level 3 (not 2): permits a file to span multiple extents, which a
-    // large VOB/M2TS on a hybrid video disc needs.
-    s[60..62].copy_from_slice(&3u16.to_le_bytes()); // interchange level
+    // UDF 2.2.2.1: level 2 for a volume set of one volume; the maximum stays 3.
+    s[60..62].copy_from_slice(&2u16.to_le_bytes()); // interchange level
     s[62..64].copy_from_slice(&3u16.to_le_bytes()); // max interchange level
     s[64..68].copy_from_slice(&1u32.to_le_bytes()); // character set list
     s[68..72].copy_from_slice(&1u32.to_le_bytes()); // max character set list
@@ -461,18 +460,11 @@ fn push_fid(buf: &mut Vec<u8>, name: &str, icb_lba: u32, is_dir: bool, is_parent
     fid[36..38].copy_from_slice(&0u16.to_le_bytes()); // length of implementation use
     buf.extend_from_slice(&fid);
     buf.extend_from_slice(&name_field);
-    let unpadded = buf.len() - start;
     buf.resize(start + super::layout::fid_len(name, is_parent), 0);
-    // The tag is written last: its CRC covers the descriptor body, which the
-    // padding is not part of (ECMA-167 4/14.4.9 counts padding outside the
-    // CRC'd length).
-    let tag_loc_placeholder = 0;
-    finish_tag(
-        &mut buf[start..start + unpadded],
-        257,
-        tag_loc_placeholder,
-        unpadded,
-    );
+    // The padding is a field of the descriptor (ECMA-167 4/14.4.9), so the checksum covers it.
+    // The tag location is patched later.
+    let len = buf.len() - start;
+    finish_tag(&mut buf[start..], 257, 0, len);
 }
 
 /// Serialize one directory's FID list (parent entry first, then children).
@@ -496,13 +488,13 @@ fn fix_fid_tag_locations(buf: &mut [u8], first_block: u32) {
     while pos + 38 <= buf.len() {
         let l_fi = buf[pos + 19] as usize;
         let l_iu = u16::from_le_bytes([buf[pos + 36], buf[pos + 37]]) as usize;
-        let unpadded = 38 + l_iu + l_fi;
-        if pos + unpadded > buf.len() {
+        let len = (38 + l_iu + l_fi).div_ceil(4) * 4;
+        if pos + len > buf.len() {
             break;
         }
         let block = first_block + (pos / SECTOR) as u32;
-        finish_tag(&mut buf[pos..pos + unpadded], 257, block, unpadded);
-        pos += unpadded.div_ceil(4) * 4;
+        finish_tag(&mut buf[pos..pos + len], 257, block, len);
+        pos += len;
     }
 }
 
