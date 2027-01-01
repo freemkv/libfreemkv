@@ -21,7 +21,7 @@ mod audio;
 mod boxes;
 mod read;
 pub(in crate::mux) use audio::{dolby_channels, dts_hd_codec};
-use boxes::{bx, fullbox};
+use boxes::{bx, counted, fullbox, one_entry};
 pub use read::Mp4Reader;
 
 /// Nanoseconds per second — PTS is carried in ns, media timescales are Hz.
@@ -297,14 +297,26 @@ impl<W: Write + Seek> Mp4Sink<W> {
         for (n, &i) in report.included.iter().enumerate() {
             let track_id = n as u32 + 1;
             route[i] = Some(tracks.len());
+            let codec_private = title.codec_privates.get(i).cloned().flatten();
+            let mut track = Track {
+                media: Media::Audio,
+                track_id,
+                stream_idx: i,
+                codec: Codec::Hevc,
+                codec_private: Vec::new(),
+                width: 0,
+                height: 0,
+                aspect: None,
+                colr: video_colr(&title.streams[i]),
+                language: LANG_UND,
+                audio_entry: None,
+                audio_timescale: 0,
+                samples: Vec::new(),
+            };
             match &title.streams[i] {
                 DiscStream::Video(v) => {
                     video_codec = v.codec;
-                    let cp = title
-                        .codec_privates
-                        .get(i)
-                        .and_then(|c| c.clone())
-                        .ok_or(crate::error::Error::Mp4MissingCodecPrivate)?;
+                    let cp = codec_private.ok_or(crate::error::Error::Mp4MissingCodecPrivate)?;
                     // ISO/IEC 14496-12 §8.3.2/§12.1.3 make width/height mandatory;
                     // writing 0x0 yields a structurally valid file no player can
                     // render, with no error anywhere, so refuse instead.
@@ -337,47 +349,22 @@ impl<W: Write + Seek> Mp4Sink<W> {
                         }
                         (None, _) => ((w, h), None),
                     };
-                    tracks.push(Track {
-                        media: Media::Video,
-                        track_id,
-                        stream_idx: i,
-                        codec: v.codec,
-                        codec_private: cp,
-                        width: w,
-                        height: h,
-                        aspect,
-                        colr: video_colr(&title.streams[i]),
-                        language: LANG_UND,
-                        audio_entry: None,
-                        audio_timescale: 0,
-                        samples: Vec::new(),
-                    });
+                    track.media = Media::Video;
+                    track.codec = v.codec;
+                    track.codec_private = cp;
+                    (track.width, track.height) = (w, h);
+                    track.aspect = aspect;
                 }
                 DiscStream::Audio(a) => {
-                    tracks.push(Track {
-                        media: Media::Audio,
-                        track_id,
-                        stream_idx: i,
-                        codec: a.codec,
-                        // AAC's AudioSpecificConfig; the other codecs describe in-band.
-                        codec_private: title
-                            .codec_privates
-                            .get(i)
-                            .cloned()
-                            .flatten()
-                            .unwrap_or_default(),
-                        width: 0,
-                        height: 0,
-                        aspect: None,
-                        colr: None,
-                        language: pack_language(&a.language),
-                        audio_entry: None,
-                        audio_timescale: a.sample_rate.hz() as u32,
-                        samples: Vec::new(),
-                    });
+                    track.codec = a.codec;
+                    // AAC's AudioSpecificConfig; the other codecs describe in-band.
+                    track.codec_private = codec_private.unwrap_or_default();
+                    track.language = pack_language(&a.language);
+                    track.audio_timescale = a.sample_rate.hz() as u32;
                 }
                 DiscStream::Subtitle(_) => unreachable!("fit_report never includes subtitles"),
             }
+            tracks.push(track);
         }
 
         let ftyp = build_ftyp(video_codec);
@@ -601,29 +588,24 @@ impl<W: Write + Seek + Send> PesSink for Mp4Sink<W> {
         let Some(slot) = self.route.get(frame.track).copied().flatten() else {
             return Ok(()); // excluded track (or out of range)
         };
+        let t = &mut self.tracks[slot];
         // Derive the audio sample entry opportunistically from whichever frame parses
         // first; it's only needed at finish(). Dropping unparseable leading frames
         // here used to lose audio silently — finish() now reports that case loudly.
-        if self.tracks[slot].media == Media::Audio
-            && self.tracks[slot].audio_entry.is_none()
-            && let Some(entry) = audio::dolby_dts_sample_entry(
-                self.tracks[slot].codec,
-                &frame.data,
-                self.tracks[slot].audio_timescale,
-            )
-            .or_else(|| {
-                let t = &self.tracks[slot];
-                audio::mpeg_sample_entry(t.codec, &frame.data, &t.codec_private)
-            })
+        if t.media == Media::Audio
+            && t.audio_entry.is_none()
+            && let Some(entry) =
+                audio::dolby_dts_sample_entry(t.codec, &frame.data, t.audio_timescale)
+                    .or_else(|| audio::mpeg_sample_entry(t.codec, &frame.data, &t.codec_private))
         {
             // A rate the title could not name (e.g. 22.05 kHz MP3) comes from the entry.
-            if self.tracks[slot].audio_timescale == 0 {
-                self.tracks[slot].audio_timescale = audio::entry_sample_rate(&entry).unwrap_or(0);
+            if t.audio_timescale == 0 {
+                t.audio_timescale = audio::entry_sample_rate(&entry).unwrap_or(0);
             }
-            self.tracks[slot].audio_entry = Some(entry);
+            t.audio_entry = Some(entry);
         }
         // Onto the continuous timeline first; `None` is material outside the clip marks.
-        let is_video = self.tracks[slot].media == Media::Video;
+        let is_video = t.media == Media::Video;
         let Some(pts_ns) = self.timeline.map_picture(
             frame.pts,
             Some(frame.track) == self.ref_video,
@@ -639,27 +621,16 @@ impl<W: Write + Seek + Send> PesSink for Mp4Sink<W> {
         };
         self.frames_mapped += 1;
         // Same rule as the Annex B outputs: no whole NAL, or behind a lost keyframe, is left out.
-        let n = is_video.then(|| {
-            let t = &self.tracks[slot];
-            nal_length_size(t.codec, Some(&t.codec_private))
-        });
+        let n = is_video.then(|| nal_length_size(t.codec, Some(&t.codec_private)));
+        let loss = &mut self.key_loss[slot];
         if let Some(n) = n
-            && !self.key_loss[slot].admit(
-                self.tracks[slot].codec,
-                &frame.data,
-                n,
-                frame.keyframe,
-                pts_ns,
-            )
+            && !loss.admit(t.codec, &frame.data, n, frame.keyframe, pts_ns)
         {
             self.damaged_units += 1;
             return Ok(());
         }
         // Nothing decodes before the first video keyframe: it is not stored.
-        if self.tracks[slot].media == Media::Video
-            && !frame.keyframe
-            && self.tracks[slot].samples.is_empty()
-        {
+        if is_video && !frame.keyframe && t.samples.is_empty() {
             self.dropped_pre_key += 1;
             return Ok(());
         }
@@ -669,7 +640,7 @@ impl<W: Write + Seek + Send> PesSink for Mp4Sink<W> {
         let offset = self.mdat_start + 16 + self.mdat_payload;
         self.writer.write_all(data)?;
         self.mdat_payload += data.len() as u64;
-        self.tracks[slot].samples.push(Sample {
+        t.samples.push(Sample {
             offset,
             size: data.len() as u32,
             pts_ns,
@@ -729,10 +700,17 @@ fn build_edts(delay_ns: i64, media_secs: f64) -> Vec<u8> {
 
 /// Build a track's `trak` box and return `(bytes, duration_seconds)`.
 fn build_trak_at(t: &Track, delay_ns: i64) -> (Vec<u8>, f64) {
-    match t.media {
-        Media::Video => build_video_trak_full(t, delay_ns),
-        Media::Audio => build_audio_trak_full(t, delay_ns),
-    }
+    let (mdia, width, height, secs) = match t.media {
+        Media::Video => build_video_mdia(t),
+        Media::Audio => build_audio_mdia(t),
+    };
+    let end = secs + delay_ns.max(0) as f64 / NS as f64;
+    // tkhd.duration is in the MOVIE timescale, not the track's media timescale.
+    let tkhd_dur = (end * MOVIE_TIMESCALE as f64) as u64;
+    let audio = t.media == Media::Audio;
+    let tkhd = build_tkhd(t.track_id, width, height, tkhd_dur, audio);
+    let trak = bx(b"trak", &[tkhd, build_edts(delay_ns, secs), mdia].concat());
+    (trak, end)
 }
 
 /// tkhd display size and `pasp` for a coded `w` x `h` shown at `aspect`.
@@ -760,41 +738,24 @@ fn display_geometry(w: u32, h: u32, aspect: Option<(u32, u32)>) -> (u32, u32, Op
     (width as u32, h, pasp)
 }
 
-fn build_video_trak_full(t: &Track, delay_ns: i64) -> (Vec<u8>, f64) {
+// (`mdia`, displayed width and height, duration in seconds) of a video track.
+fn build_video_mdia(t: &Track) -> (Vec<u8>, u32, u32, f64) {
     let timing = VideoTiming::derive(&t.samples);
-    let media_dur = timing.total_duration();
-    // Presentation, not decode, extent: lost frames leave CTS beyond `media_dur`.
+    // Presentation, not decode, extent: lost frames leave CTS beyond the decode duration.
     let secs = timing.presentation_end() as f64 / timing.timescale as f64;
 
     let (display_width, display_height, pasp) = display_geometry(t.width, t.height, t.aspect);
     let stsd = build_visual_stsd(t.codec, &t.codec_private, t.width, t.height, t.colr, pasp);
     let stbl = build_video_stbl(stsd, &t.samples, &timing);
-    let minf = build_minf(video_vmhd(), stbl);
-    let mdia = build_mdia(
-        t.language,
-        timing.timescale,
-        media_dur,
-        b"vide",
-        "VideoHandler",
-        minf,
-    );
-    // tkhd.duration is in the MOVIE timescale, not `timing.timescale`.
-    let tkhd_dur = ((secs + delay_ns.max(0) as f64 / NS as f64) * MOVIE_TIMESCALE as f64) as u64;
-    let tkhd = build_tkhd(t.track_id, display_width, display_height, tkhd_dur, false);
-    let mut body = tkhd;
-    body.extend_from_slice(&build_edts(delay_ns, secs));
-    body.extend_from_slice(&mdia);
-    (
-        bx(b"trak", &body),
-        secs + delay_ns.max(0) as f64 / NS as f64,
-    )
+    let mdia = build_mdia(t, timing.timescale, timing.total_duration(), stbl);
+    (mdia, display_width, display_height, secs)
 }
 
-fn build_audio_trak_full(t: &Track, delay_ns: i64) -> (Vec<u8>, f64) {
+// As `build_video_mdia`; an audio track has no size.
+fn build_audio_mdia(t: &Track) -> (Vec<u8>, u32, u32, f64) {
     let ts = t.audio_timescale.max(1);
     let durs = audio_sample_durations(&t.samples, ts);
     let media_dur: u64 = durs.iter().map(|&d| d as u64).sum();
-    let secs = media_dur as f64 / ts as f64;
 
     // finish() drops any audio track without an entry, so this is Some for every
     // track that reaches here; default only guards a future caller of build_trak_at.
@@ -805,18 +766,8 @@ fn build_audio_trak_full(t: &Track, delay_ns: i64) -> (Vec<u8>, f64) {
         audio::set_dtsh_rates(&mut entry, avg.min(u32::MAX as u128) as u32);
     }
     let stbl = build_audio_stbl(entry, &t.samples, &durs);
-    let minf = build_minf(audio_smhd(), stbl);
-    let mdia = build_mdia(t.language, ts, media_dur, b"soun", "SoundHandler", minf);
-    // tkhd.duration is in the MOVIE timescale, not the audio media timescale.
-    let tkhd_dur = ((secs + delay_ns.max(0) as f64 / NS as f64) * MOVIE_TIMESCALE as f64) as u64;
-    let tkhd = build_tkhd(t.track_id, 0, 0, tkhd_dur, true);
-    let mut body = tkhd;
-    body.extend_from_slice(&build_edts(delay_ns, secs));
-    body.extend_from_slice(&mdia);
-    (
-        bx(b"trak", &body),
-        secs + delay_ns.max(0) as f64 / NS as f64,
-    )
+    let mdia = build_mdia(t, ts, media_dur, stbl);
+    (mdia, 0, 0, media_dur as f64 / ts as f64)
 }
 
 // ── damaged picture times ────────────────────────────────────────────────────
@@ -1146,122 +1097,80 @@ fn detect_rate(samples: &[Sample]) -> (u32, u32) {
 
 /// `ftyp` — major brand `isom`, compatible brands incl. the codec brand.
 fn build_ftyp(codec: Codec) -> Vec<u8> {
-    let mut body = Vec::new();
-    body.extend_from_slice(b"isom");
-    body.extend_from_slice(&0x200u32.to_be_bytes());
-    body.extend_from_slice(b"isom");
-    body.extend_from_slice(b"iso2");
-    body.extend_from_slice(b"mp41");
-    match codec {
-        Codec::Hevc => body.extend_from_slice(b"hvc1"),
-        Codec::H264 => body.extend_from_slice(b"avc1"),
-        _ => {}
-    }
-    bx(b"ftyp", &body)
+    let brand: &[u8] = match codec {
+        Codec::Hevc => b"hvc1",
+        Codec::H264 => b"avc1",
+        _ => b"",
+    };
+    let version = 0x200u32.to_be_bytes();
+    bx(
+        b"ftyp",
+        &[&b"isom"[..], &version, b"isomiso2mp41", brand].concat(),
+    )
+}
+
+// The unity `matrix` of `mvhd` and `tkhd`.
+fn unity_matrix() -> Vec<u8> {
+    [0x1_0000u32, 0, 0, 0, 0x1_0000, 0, 0, 0, 0x4000_0000]
+        .map(u32::to_be_bytes)
+        .concat()
 }
 
 fn build_mvhd(timescale: u32, duration: u64, next_track_id: u32) -> Vec<u8> {
-    let mut body = Vec::new();
-    body.extend_from_slice(&0u64.to_be_bytes()); // creation_time
-    body.extend_from_slice(&0u64.to_be_bytes()); // modification_time
-    body.extend_from_slice(&timescale.to_be_bytes());
-    body.extend_from_slice(&duration.to_be_bytes());
-    body.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // rate 1.0
-    body.extend_from_slice(&0x0100u16.to_be_bytes()); // volume 1.0
-    body.extend_from_slice(&[0u8; 2]);
-    body.extend_from_slice(&[0u8; 8]);
-    for v in [0x1_0000u32, 0, 0, 0, 0x1_0000, 0, 0, 0, 0x4000_0000] {
-        body.extend_from_slice(&v.to_be_bytes());
-    }
-    body.extend_from_slice(&[0u8; 24]);
-    body.extend_from_slice(&next_track_id.to_be_bytes());
-    fullbox(b"mvhd", 1, 0, &body)
+    let body = [
+        &[0u8; 16][..], // creation_time, modification_time
+        &timescale.to_be_bytes(),
+        &duration.to_be_bytes(),
+        &0x0001_0000u32.to_be_bytes(), // rate 1.0
+        &0x0100u16.to_be_bytes(),      // volume 1.0
+        &[0u8; 10],
+        &unity_matrix(),
+        &[0u8; 24],
+        &next_track_id.to_be_bytes(),
+    ];
+    fullbox(b"mvhd", 1, 0, &body.concat())
 }
 
 fn build_tkhd(track_id: u32, width: u32, height: u32, duration: u64, audio: bool) -> Vec<u8> {
-    let mut body = Vec::new();
-    body.extend_from_slice(&0u64.to_be_bytes()); // creation
-    body.extend_from_slice(&0u64.to_be_bytes()); // modification
-    body.extend_from_slice(&track_id.to_be_bytes());
-    body.extend_from_slice(&[0u8; 4]); // reserved
-    body.extend_from_slice(&duration.to_be_bytes());
-    body.extend_from_slice(&[0u8; 8]); // reserved
-    body.extend_from_slice(&0u16.to_be_bytes()); // layer
-    body.extend_from_slice(&u16::from(audio).to_be_bytes()); // alternate_group: one for all audio
-    body.extend_from_slice(&(if audio { 0x0100u16 } else { 0 }).to_be_bytes()); // volume
-    body.extend_from_slice(&[0u8; 2]);
-    for v in [0x1_0000u32, 0, 0, 0, 0x1_0000, 0, 0, 0, 0x4000_0000] {
-        body.extend_from_slice(&v.to_be_bytes());
-    }
-    body.extend_from_slice(&(width << 16).to_be_bytes());
-    body.extend_from_slice(&(height << 16).to_be_bytes());
-    fullbox(b"tkhd", 1, 0x07, &body)
+    let volume = if audio { 0x0100u16 } else { 0 };
+    let body = [
+        &[0u8; 16][..], // creation, modification
+        &track_id.to_be_bytes(),
+        &[0u8; 4], // reserved
+        &duration.to_be_bytes(),
+        &[0u8; 10],                      // reserved, layer
+        &u16::from(audio).to_be_bytes(), // alternate_group: one for all audio
+        &volume.to_be_bytes(),
+        &[0u8; 2],
+        &unity_matrix(),
+        &(width << 16).to_be_bytes(),
+        &(height << 16).to_be_bytes(),
+    ];
+    fullbox(b"tkhd", 1, 0x07, &body.concat())
 }
 
-fn build_mdia(
-    language: [u8; 2],
-    timescale: u32,
-    duration: u64,
-    handler: &[u8; 4],
-    handler_name: &str,
-    minf: Vec<u8>,
-) -> Vec<u8> {
-    let mut mdhd = Vec::new();
-    mdhd.extend_from_slice(&0u64.to_be_bytes());
-    mdhd.extend_from_slice(&0u64.to_be_bytes());
-    mdhd.extend_from_slice(&timescale.to_be_bytes());
-    mdhd.extend_from_slice(&duration.to_be_bytes());
-    mdhd.extend_from_slice(&language);
-    mdhd.extend_from_slice(&0u16.to_be_bytes());
-    let mdhd = fullbox(b"mdhd", 1, 0, &mdhd);
-
-    let hdlr = build_hdlr(handler, handler_name);
-
-    let mut body = mdhd;
-    body.extend_from_slice(&hdlr);
-    body.extend_from_slice(&minf);
-    bx(b"mdia", &body)
-}
-
-fn build_hdlr(handler: &[u8; 4], name: &str) -> Vec<u8> {
-    let mut body = Vec::new();
-    body.extend_from_slice(&0u32.to_be_bytes());
-    body.extend_from_slice(handler);
-    body.extend_from_slice(&[0u8; 12]);
-    body.extend_from_slice(name.as_bytes());
-    body.push(0);
-    fullbox(b"hdlr", 0, 0, &body)
-}
-
-fn video_vmhd() -> Vec<u8> {
-    let mut vmhd = Vec::new();
-    vmhd.extend_from_slice(&0u16.to_be_bytes()); // graphicsmode
-    vmhd.extend_from_slice(&[0u8; 6]); // opcolor
-    fullbox(b"vmhd", 0, 1, &vmhd)
-}
-
-fn audio_smhd() -> Vec<u8> {
-    let mut smhd = Vec::new();
-    smhd.extend_from_slice(&0u16.to_be_bytes()); // balance
-    smhd.extend_from_slice(&0u16.to_be_bytes()); // reserved
-    fullbox(b"smhd", 0, 0, &smhd)
-}
-
-fn build_minf(header: Vec<u8>, stbl: Vec<u8>) -> Vec<u8> {
-    let dinf = build_dinf();
-    let mut body = header;
-    body.extend_from_slice(&dinf);
-    body.extend_from_slice(&stbl);
-    bx(b"minf", &body)
-}
-
-fn build_dinf() -> Vec<u8> {
-    let url = fullbox(b"url ", 0, 1, &[]);
-    let mut dref = Vec::new();
-    dref.extend_from_slice(&1u32.to_be_bytes());
-    dref.extend_from_slice(&url);
-    let dref = fullbox(b"dref", 0, 0, &dref);
-    bx(b"dinf", &dref)
+fn build_mdia(t: &Track, timescale: u32, duration: u64, stbl: Vec<u8>) -> Vec<u8> {
+    // The media header is all zero: graphicsmode and opcolor, or balance.
+    let (handler, name, header): (_, &[u8], _) = match t.media {
+        Media::Video => (b"vide", b"VideoHandler\0", fullbox(b"vmhd", 0, 1, &[0; 8])),
+        Media::Audio => (b"soun", b"SoundHandler\0", fullbox(b"smhd", 0, 0, &[0; 4])),
+    };
+    let mdhd = [
+        &[0u8; 16][..], // creation_time, modification_time
+        &timescale.to_be_bytes(),
+        &duration.to_be_bytes(),
+        &t.language,
+        &[0u8; 2],
+    ];
+    let hdlr = [&[0u8; 4][..], handler, &[0u8; 12], name];
+    let dref = one_entry(&fullbox(b"url ", 0, 1, &[]));
+    let dinf = bx(b"dinf", &fullbox(b"dref", 0, 0, &dref));
+    let body = [
+        fullbox(b"mdhd", 1, 0, &mdhd.concat()),
+        fullbox(b"hdlr", 0, 0, &hdlr.concat()),
+        bx(b"minf", &[header, dinf, stbl].concat()),
+    ];
+    bx(b"mdia", &body.concat())
 }
 
 // Colour signalling for `colr` (nclx, ISO/IEC 14496-12 §12.1.5). Must use
@@ -1288,122 +1197,61 @@ fn video_colr(stream: &DiscStream) -> Option<(u16, u16, u16, bool)> {
 /// Video `stbl`: sample entry + `stts` + `stss` + `ctts` + `stsc` +
 /// `stsz` + `co64`.
 fn build_video_stbl(stsd: Vec<u8>, samples: &[Sample], timing: &VideoTiming) -> Vec<u8> {
-    let stts = build_stts(&timing.durs());
-
-    let sync: Vec<u32> = samples
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.keyframe)
-        .map(|(i, _)| i as u32 + 1)
-        .collect();
-    let mut stss = Vec::new();
-    stss.extend_from_slice(&(sync.len() as u32).to_be_bytes());
-    for n in &sync {
-        stss.extend_from_slice(&n.to_be_bytes());
-    }
+    let sync = (1u32..).zip(samples).filter(|(_, s)| s.keyframe);
+    let stss = counted(sync.map(|(n, _)| n.to_be_bytes()));
     let stss = fullbox(b"stss", 0, 0, &stss);
-
-    let ctts = build_ctts(&timing.ctts());
-    let stsc = build_stsc();
-    let stsz = build_stsz(samples);
-    let co64 = build_co64(samples);
-
-    let mut body = stsd;
-    body.extend_from_slice(&stts);
-    body.extend_from_slice(&stss);
-    body.extend_from_slice(&ctts);
-    body.extend_from_slice(&stsc);
-    body.extend_from_slice(&stsz);
-    body.extend_from_slice(&co64);
-    bx(b"stbl", &body)
+    let [stsc, stsz, co64] = build_sample_places(samples);
+    let (stts, ctts) = (build_stts(&timing.durs()), build_ctts(&timing.ctts()));
+    bx(
+        b"stbl",
+        &[stsd, stts, stss, ctts, stsc, stsz, co64].concat(),
+    )
 }
 
 /// Audio `stbl`: sample entry + run-length `stts` (per-sample durations) +
 /// `stsc` + `stsz` + `co64`. No `stss` (every audio sample is a sync sample) and
 /// no `ctts` (no reorder).
 fn build_audio_stbl(sample_entry: Vec<u8>, samples: &[Sample], durs: &[u32]) -> Vec<u8> {
-    let mut stsd = Vec::new();
-    stsd.extend_from_slice(&1u32.to_be_bytes());
-    stsd.extend_from_slice(&sample_entry);
-    let stsd = fullbox(b"stsd", 0, 0, &stsd);
+    let stsd = fullbox(b"stsd", 0, 0, &one_entry(&sample_entry));
+    let [stsc, stsz, co64] = build_sample_places(samples);
+    bx(
+        b"stbl",
+        &[stsd, build_stts(durs), stsc, stsz, co64].concat(),
+    )
+}
 
-    let stts = build_stts(durs);
-
-    let stsc = build_stsc();
-    let stsz = build_stsz(samples);
-    let co64 = build_co64(samples);
-
-    let mut body = stsd;
-    body.extend_from_slice(&stts);
-    body.extend_from_slice(&stsc);
-    body.extend_from_slice(&stsz);
-    body.extend_from_slice(&co64);
-    bx(b"stbl", &body)
+// One `stts` / `ctts` row: a run length and its value.
+fn run_row(count: usize, value: u32) -> [u8; 8] {
+    (((count as u64) << 32) | u64::from(value)).to_be_bytes()
 }
 
 /// `stts`: decode durations, run-length coalesced.
 fn build_stts(durs: &[u32]) -> Vec<u8> {
-    let mut runs: Vec<(u32, u32)> = Vec::new();
-    for &d in durs {
-        match runs.last_mut() {
-            Some((count, val)) if *val == d => *count += 1,
-            _ => runs.push((1, d)),
-        }
-    }
-    let mut body = Vec::new();
-    body.extend_from_slice(&(runs.len() as u32).to_be_bytes());
-    for (count, val) in &runs {
-        body.extend_from_slice(&count.to_be_bytes());
-        body.extend_from_slice(&val.to_be_bytes());
-    }
-    fullbox(b"stts", 0, 0, &body)
-}
-
-/// `stsc`: one sample per chunk (offsets listed one-per-sample in `co64`).
-fn build_stsc() -> Vec<u8> {
-    let mut stsc = Vec::new();
-    stsc.extend_from_slice(&1u32.to_be_bytes()); // entry_count
-    stsc.extend_from_slice(&1u32.to_be_bytes()); // first_chunk
-    stsc.extend_from_slice(&1u32.to_be_bytes()); // samples_per_chunk
-    stsc.extend_from_slice(&1u32.to_be_bytes()); // sample_description_index
-    fullbox(b"stsc", 0, 0, &stsc)
-}
-
-fn build_stsz(samples: &[Sample]) -> Vec<u8> {
-    let mut stsz = Vec::new();
-    stsz.extend_from_slice(&0u32.to_be_bytes()); // per-sample sizes
-    stsz.extend_from_slice(&(samples.len() as u32).to_be_bytes());
-    for s in samples {
-        stsz.extend_from_slice(&s.size.to_be_bytes());
-    }
-    fullbox(b"stsz", 0, 0, &stsz)
-}
-
-fn build_co64(samples: &[Sample]) -> Vec<u8> {
-    let mut co64 = Vec::new();
-    co64.extend_from_slice(&(samples.len() as u32).to_be_bytes());
-    for s in samples {
-        co64.extend_from_slice(&s.offset.to_be_bytes());
-    }
-    fullbox(b"co64", 0, 0, &co64)
+    let runs = durs.chunk_by(|a, b| a == b);
+    let rows = counted(runs.map(|r| run_row(r.len(), r[0])));
+    fullbox(b"stts", 0, 0, &rows)
 }
 
 /// `ctts` version 1 (signed composition offsets), run-length coalesced.
 fn build_ctts(offsets: &[i32]) -> Vec<u8> {
-    let mut runs: Vec<(u32, i32)> = Vec::new();
-    for &o in offsets {
-        match runs.last_mut() {
-            Some((count, val)) if *val == o => *count += 1,
-            _ => runs.push((1, o)),
-        }
-    }
-    let mut body = Vec::new();
-    body.extend_from_slice(&(runs.len() as u32).to_be_bytes());
-    for (count, val) in &runs {
-        body.extend_from_slice(&count.to_be_bytes());
-        body.extend_from_slice(&val.to_be_bytes());
-    }
-    fullbox(b"ctts", 1, 0, &body)
+    let runs = offsets.chunk_by(|a, b| a == b);
+    let rows = counted(runs.map(|r| run_row(r.len(), r[0] as u32)));
+    fullbox(b"ctts", 1, 0, &rows)
+}
+
+/// `stsc`, `stsz` and `co64`: one sample per chunk, its size and its offset.
+fn build_sample_places(samples: &[Sample]) -> [Vec<u8>; 3] {
+    // first_chunk, samples_per_chunk, sample_description_index
+    let stsc = one_entry(&[1u32; 3].map(u32::to_be_bytes).concat());
+    let sizes = counted(samples.iter().map(|s| s.size.to_be_bytes()));
+    // A common size of 0: each sample has its own.
+    let stsz = [&[0u8; 4][..], &sizes].concat();
+    let co64 = counted(samples.iter().map(|s| s.offset.to_be_bytes()));
+    [
+        fullbox(b"stsc", 0, 0, &stsc),
+        fullbox(b"stsz", 0, 0, &stsz),
+        fullbox(b"co64", 0, 0, &co64),
+    ]
 }
 
 /// Visual `stsd` with one `hvc1`/`avc1` sample entry carrying the config record
@@ -1420,43 +1268,34 @@ fn build_visual_stsd(
         Codec::Hevc => (b"hvc1", b"hvcC"),
         _ => (b"avc1", b"avcC"),
     };
-
-    let mut entry = Vec::new();
-    entry.extend_from_slice(&[0u8; 6]);
-    entry.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
-    entry.extend_from_slice(&0u16.to_be_bytes()); // pre_defined
-    entry.extend_from_slice(&0u16.to_be_bytes()); // reserved
-    entry.extend_from_slice(&[0u8; 12]); // pre_defined[3]
-    entry.extend_from_slice(&(width as u16).to_be_bytes());
-    entry.extend_from_slice(&(height as u16).to_be_bytes());
-    entry.extend_from_slice(&0x0048_0000u32.to_be_bytes());
-    entry.extend_from_slice(&0x0048_0000u32.to_be_bytes());
-    entry.extend_from_slice(&0u32.to_be_bytes());
-    entry.extend_from_slice(&1u16.to_be_bytes()); // frame_count
-    entry.extend_from_slice(&[0u8; 32]); // compressorname
-    entry.extend_from_slice(&0x0018u16.to_be_bytes()); // depth
-    entry.extend_from_slice(&0xFFFFu16.to_be_bytes());
-    entry.extend_from_slice(&bx(cfg_type, codec_private));
-    if let Some((p, t, m, full)) = colr {
-        let mut c = Vec::new();
-        c.extend_from_slice(b"nclx");
-        c.extend_from_slice(&p.to_be_bytes());
-        c.extend_from_slice(&t.to_be_bytes());
-        c.extend_from_slice(&m.to_be_bytes());
-        c.push(if full { 0x80 } else { 0x00 });
-        entry.extend_from_slice(&bx(b"colr", &c));
-    }
+    let colr = colr.map_or_else(Vec::new, |(p, t, m, full)| {
+        let cicp = [p, t, m].map(u16::to_be_bytes).concat();
+        let range = [if full { 0x80 } else { 0x00 }];
+        bx(b"colr", &[&b"nclx"[..], &cicp, &range].concat())
+    });
     // ISO/IEC 14496-12 12.1.4: hSpacing then vSpacing.
-    if let Some((h, v)) = pasp {
-        let body = [h.to_be_bytes(), v.to_be_bytes()].concat();
-        entry.extend_from_slice(&bx(b"pasp", &body));
-    }
-    let entry = bx(fourcc, &entry);
-
-    let mut stsd = Vec::new();
-    stsd.extend_from_slice(&1u32.to_be_bytes());
-    stsd.extend_from_slice(&entry);
-    fullbox(b"stsd", 0, 0, &stsd)
+    let pasp = pasp.map_or_else(Vec::new, |(h, v)| {
+        bx(b"pasp", &[h.to_be_bytes(), v.to_be_bytes()].concat())
+    });
+    let entry = [
+        &[0u8; 6][..],
+        &1u16.to_be_bytes(), // data_reference_index
+        &[0u8; 16],          // pre_defined, reserved, pre_defined[3]
+        &(width as u16).to_be_bytes(),
+        &(height as u16).to_be_bytes(),
+        &0x0048_0000u32.to_be_bytes(),
+        &0x0048_0000u32.to_be_bytes(),
+        &[0u8; 4],
+        &1u16.to_be_bytes(),      // frame_count
+        &[0u8; 32],               // compressorname
+        &0x0018u16.to_be_bytes(), // depth
+        &0xFFFFu16.to_be_bytes(),
+        &bx(cfg_type, codec_private),
+        &colr,
+        &pasp,
+    ];
+    let entry = bx(fourcc, &entry.concat());
+    fullbox(b"stsd", 0, 0, &one_entry(&entry))
 }
 
 #[cfg(test)]
