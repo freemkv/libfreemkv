@@ -442,7 +442,7 @@ fn bounded_mirror_decoder_uses_fe_and_efe_short_and_long_allocation_fields() {
     }
 }
 
-fn prepare(disc: Disc) -> (Result<crate::whole_disc::PreparedReader<Disc>>, bool) {
+fn prepare<S: SectorSource>(disc: S) -> (Result<crate::whole_disc::PreparedReader<S>>, bool) {
     let (prepared, events) = crate::testlog::capture(|| {
         crate::whole_disc::prepare_decrypted_names(
             crate::whole_disc::raw_whole_disc_reader(disc),
@@ -521,17 +521,9 @@ fn aacs_fid_with_no_crc_is_renamed_and_its_crc_bytes_kept() {
 // A Stop or a dead bus while planning still ends the copy.
 #[test]
 fn halt_and_transport_faults_during_the_rename_still_abort() {
-    fn transport(sector: u32) -> Error {
-        Error::DiscRead {
-            sector: u64::from(sector),
-            status: Some(crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE),
-            sense: None,
-        }
-    }
-    for deny_with in [transport as fn(u32) -> Error, |_| Error::Halted] {
-        let mut disc = fixture(true);
-        disc.denied.insert(ROOT_MIRROR);
-        disc.deny_with = deny_with;
+    use fixture::{AfterFault, FaultyDisc, timed_out};
+    for fault in [timed_out as fn() -> Error, || Error::Halted] {
+        let disc = FaultyDisc::new(fixture(true), &[ROOT_MIRROR], fault, 0).after(AfterFault::Dead);
         let (prepared, warned) = prepare(disc);
         let e = prepared.err().expect("fault must abort");
         assert!(matches!(e, Error::Halted) || e.is_scsi_transport_failure());
