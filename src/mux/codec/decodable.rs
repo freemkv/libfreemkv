@@ -88,9 +88,9 @@ impl Decodable {
     }
 
     fn unwrap(&self, pts: i64) -> i64 {
-        let u = pts + self.wrap;
+        let u = pts.saturating_add(self.wrap);
         match self.high {
-            Some(h) if h - u > WRAP_NS / 2 => u + WRAP_NS,
+            Some(h) if h.saturating_sub(u) > WRAP_NS / 2 => u.saturating_add(WRAP_NS),
             _ => u,
         }
     }
@@ -103,7 +103,7 @@ impl Decodable {
         if let (Some(d), Some(last)) = (dts, self.last_decode) {
             let p = self.period.unwrap_or(FALLBACK_PERIOD_NS);
             // A 2:3 pulldown frame decodes 1.5 periods after the one before it.
-            let step = self.unwrap(d) - last;
+            let step = self.unwrap(d).saturating_sub(last);
             return step < p / 2 || step > p * 7 / 4;
         }
         let (Some(pts), Some(high)) = (pts, self.high) else {
@@ -111,7 +111,7 @@ impl Decodable {
         };
         // A forward move is judged only once a frame period is measured.
         let window = |p: i64| (MAX_LEADING + 1) * p + p / 2;
-        let step = self.unwrap(pts) - high;
+        let step = self.unwrap(pts).saturating_sub(high);
         let forward = self.period.is_some_and(|p| step > window(p));
         let back = if self.strict {
             step < 0
@@ -125,9 +125,9 @@ impl Decodable {
     // the frontier.
     fn observe(&mut self, pts: i64, dts: Option<i64>, joined: bool) {
         let u = self.unwrap(pts);
-        self.wrap = u - pts;
+        self.wrap = u.saturating_sub(pts);
         if let Some(last) = self.last {
-            let d = (u - last).abs();
+            let d = u.saturating_sub(last).saturating_abs();
             if !joined && d >= MIN_PERIOD_NS && self.period.is_none_or(|p| d < p) {
                 self.period = Some(d);
             }

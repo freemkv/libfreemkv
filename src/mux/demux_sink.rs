@@ -555,13 +555,10 @@ fn es_writer_for(
 
 /// Delay in ms = round((audio_first_pts − ref_video_first_pts) / 1e6).
 fn delay_ms(audio_first_pts_ns: i64, ref_video_first_pts_ns: i64) -> i64 {
-    let diff = audio_first_pts_ns - ref_video_first_pts_ns;
-    // Round to nearest ms (ties away from zero).
-    if diff >= 0 {
-        (diff + 500_000) / 1_000_000
-    } else {
-        (diff - 500_000) / 1_000_000
-    }
+    let diff = i128::from(audio_first_pts_ns) - i128::from(ref_video_first_pts_ns);
+    // Round to nearest ms (ties away from zero). The quotient of any two i64 fits.
+    let half = if diff >= 0 { 500_000 } else { -500_000 };
+    ((diff + half) / 1_000_000) as i64
 }
 
 /// `DELAY <signed-int>ms` — matches the conventional case-insensitive

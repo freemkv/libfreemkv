@@ -676,8 +676,7 @@ fn build_audio_trak_full(t: &Track, delay_ns: i64) -> (Vec<u8>, f64) {
 
 // ── timing ───────────────────────────────────────────────────────────────────
 
-/// Video decode timing: constant decode duration (CFR) + per-sample composition
-/// time, so `ctts[i] = CTS[i] − i·d` reproduces the B-frame reorder.
+/// Video timing: composition times plus a decode clock, constant for constant-rate video.
 struct VideoTiming {
     timescale: u32,
     sample_dur: u32,
@@ -688,22 +687,67 @@ impl VideoTiming {
     fn derive(samples: &[Sample]) -> Self {
         let (timescale, sample_dur) = detect_rate(samples);
         let min_pts = samples.iter().map(|s| s.pts_ns).min().unwrap_or(0);
-        let cts = samples
-            .iter()
-            .map(|s| {
-                // Round to nearest tick: truncation lands CFR PTS one tick low.
-                let num = (s.pts_ns - min_pts) as i128 * timescale as i128;
-                ((num + NS as i128 / 2) / NS as i128) as i64
-            })
-            .collect();
-        Self {
+        let cts_at = |timescale: u32| -> Vec<i64> {
+            samples
+                .iter()
+                .map(|s| {
+                    // Round to nearest tick: truncation lands CFR PTS one tick low.
+                    let num = (s.pts_ns as i128 - min_pts as i128) * timescale as i128;
+                    ((num + NS as i128 / 2) / NS as i128) as i64
+                })
+                .collect()
+        };
+        let mut timing = Self {
             timescale,
             sample_dur,
-            cts,
+            cts: cts_at(timescale),
+        };
+        // A whole-fps timescale cannot express any other frame duration.
+        if timing.timescale < 1000 && !timing.is_constant_rate() {
+            timing.timescale *= 1000;
+            timing.sample_dur = timing.sample_dur.saturating_mul(1000);
+            timing.cts = cts_at(timing.timescale);
+        }
+        timing
+    }
+    fn sorted_cts(&self) -> Vec<i64> {
+        let mut sorted = self.cts.clone();
+        sorted.sort_unstable();
+        sorted
+    }
+    // Every frame sits within half a frame of `i * sample_dur`.
+    fn is_constant_rate(&self) -> bool {
+        let d = i64::from(self.sample_dur);
+        self.sorted_cts().iter().enumerate().all(|(i, &c)| {
+            let off = c.saturating_sub((i as i64).saturating_mul(d));
+            off.saturating_abs().saturating_mul(2) <= d
+        })
+    }
+    // Decode times: `i * sample_dur` at a constant rate, else the PTS in order.
+    fn dts(&self) -> Vec<i64> {
+        if self.is_constant_rate() {
+            let d = i64::from(self.sample_dur);
+            (0..self.cts.len())
+                .map(|i| (i as i64).saturating_mul(d))
+                .collect()
+        } else {
+            self.sorted_cts()
         }
     }
+    // Decode durations; the last frame lasts one nominal frame.
+    fn durs(&self) -> Vec<u32> {
+        let dts = self.dts();
+        let mut durs: Vec<u32> = dts
+            .windows(2)
+            .map(|w| w[1].saturating_sub(w[0]).clamp(0, i64::from(u32::MAX)) as u32)
+            .collect();
+        if !dts.is_empty() {
+            durs.push(self.sample_dur);
+        }
+        durs
+    }
     fn total_duration(&self) -> u64 {
-        self.cts.len() as u64 * self.sample_dur as u64
+        self.durs().iter().map(|&d| u64::from(d)).sum()
     }
     // Where the last frame to present ends; past `total_duration` when frames were lost.
     fn presentation_end(&self) -> u64 {
@@ -714,24 +758,36 @@ impl VideoTiming {
     fn ctts(&self) -> Vec<i32> {
         self.cts
             .iter()
-            .enumerate()
-            .map(|(i, &c)| (c - (i as i64 * self.sample_dur as i64)) as i32)
+            .zip(self.dts())
+            .map(|(&c, d)| {
+                c.saturating_sub(d)
+                    .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+            })
             .collect()
     }
 }
 
-/// Per-sample audio decode durations from PTS deltas (audio has no reorder, so
-/// composition == decode). The last sample repeats the previous duration.
+/// Per-sample audio decode durations; a backward PTS step is recovered from the samples
+/// after it. The last sample repeats the last non-zero duration.
 fn audio_sample_durations(samples: &[Sample], timescale: u32) -> Vec<u32> {
     let ticks = |ns: i64| (ns as i128 * timescale as i128 / NS as i128) as i64;
     let mut durs = Vec::with_capacity(samples.len());
+    // Where the next sample starts in the written track.
+    let mut placed = samples.iter().map(|s| ticks(s.pts_ns)).min().unwrap_or(0);
+    // Past the timeline's own 3 s discontinuity limit the overshoot is not paid back.
+    let slack = i64::from(timescale).saturating_mul(3);
     for w in samples.windows(2) {
-        durs.push((ticks(w[1].pts_ns) - ticks(w[0].pts_ns)).max(0) as u32);
+        let next = ticks(w[1].pts_ns);
+        if placed.saturating_sub(next) > slack {
+            placed = next;
+        }
+        let d = next.saturating_sub(placed).clamp(0, i64::from(u32::MAX));
+        placed = placed.saturating_add(d);
+        durs.push(d as u32);
     }
-    if let Some(&last) = durs.last() {
-        durs.push(last);
-    } else if !samples.is_empty() {
-        durs.push(timescale / 30); // single-sample fallback
+    if !samples.is_empty() {
+        let last = durs.iter().rev().copied().find(|&d| d > 0);
+        durs.push(last.unwrap_or(timescale / 30));
     }
     durs
 }
@@ -778,7 +834,7 @@ fn detect_rate(samples: &[Sample]) -> (u32, u32) {
     pts.sort_unstable();
     let mut deltas: Vec<i64> = pts
         .windows(2)
-        .map(|w| w[1] - w[0])
+        .map(|w| w[1].saturating_sub(w[0]))
         .filter(|&d| d > 0)
         .collect();
     if deltas.is_empty() {
@@ -790,7 +846,7 @@ fn detect_rate(samples: &[Sample]) -> (u32, u32) {
     if let Some(r) = nearest_std_rate(fps) {
         return r;
     }
-    let dur = ((median as i128 * 90_000) / NS as i128).max(1) as u32;
+    let dur = ((median as i128 * 90_000) / NS as i128).clamp(1, i128::from(u32::MAX)) as u32;
     (90_000, dur)
 }
 
@@ -937,14 +993,10 @@ fn video_colr(stream: &DiscStream) -> Option<(u16, u16, u16, bool)> {
     ))
 }
 
-/// Video `stbl`: sample entry + `stts`(constant) + `stss` + `ctts` + `stsc` +
+/// Video `stbl`: sample entry + `stts` + `stss` + `ctts` + `stsc` +
 /// `stsz` + `co64`.
 fn build_video_stbl(stsd: Vec<u8>, samples: &[Sample], timing: &VideoTiming) -> Vec<u8> {
-    let mut stts = Vec::new();
-    stts.extend_from_slice(&1u32.to_be_bytes());
-    stts.extend_from_slice(&(samples.len() as u32).to_be_bytes());
-    stts.extend_from_slice(&timing.sample_dur.to_be_bytes());
-    let stts = fullbox(b"stts", 0, 0, &stts);
+    let stts = build_stts(&timing.durs());
 
     let sync: Vec<u32> = samples
         .iter()
@@ -983,21 +1035,7 @@ fn build_audio_stbl(sample_entry: Vec<u8>, samples: &[Sample], durs: &[u32]) -> 
     stsd.extend_from_slice(&sample_entry);
     let stsd = fullbox(b"stsd", 0, 0, &stsd);
 
-    // Run-length coalesce equal consecutive durations.
-    let mut runs: Vec<(u32, u32)> = Vec::new();
-    for &d in durs {
-        match runs.last_mut() {
-            Some((count, val)) if *val == d => *count += 1,
-            _ => runs.push((1, d)),
-        }
-    }
-    let mut stts = Vec::new();
-    stts.extend_from_slice(&(runs.len() as u32).to_be_bytes());
-    for (count, val) in &runs {
-        stts.extend_from_slice(&count.to_be_bytes());
-        stts.extend_from_slice(&val.to_be_bytes());
-    }
-    let stts = fullbox(b"stts", 0, 0, &stts);
+    let stts = build_stts(durs);
 
     let stsc = build_stsc();
     let stsz = build_stsz(samples);
@@ -1009,6 +1047,24 @@ fn build_audio_stbl(sample_entry: Vec<u8>, samples: &[Sample], durs: &[u32]) -> 
     body.extend_from_slice(&stsz);
     body.extend_from_slice(&co64);
     bx(b"stbl", &body)
+}
+
+/// `stts`: decode durations, run-length coalesced.
+fn build_stts(durs: &[u32]) -> Vec<u8> {
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for &d in durs {
+        match runs.last_mut() {
+            Some((count, val)) if *val == d => *count += 1,
+            _ => runs.push((1, d)),
+        }
+    }
+    let mut body = Vec::new();
+    body.extend_from_slice(&(runs.len() as u32).to_be_bytes());
+    for (count, val) in &runs {
+        body.extend_from_slice(&count.to_be_bytes());
+        body.extend_from_slice(&val.to_be_bytes());
+    }
+    fullbox(b"stts", 0, 0, &body)
 }
 
 /// `stsc`: one sample per chunk (offsets listed one-per-sample in `co64`).
