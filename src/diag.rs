@@ -5,8 +5,9 @@
 //! (`disc`, `title`, `bd.clip`, `extent`, `stream`, `decision`, `decision.demoted`, `aacs`,
 //! `dvd.cell`, `dvd.pgc`, `dvd.chap`, `dvd.vobs`, `dvd.vattr`, `dvd.aattr`, `dvd.sattr`,
 //! `dvd.astctl`, `dvd.spstctl`, `dvd.substream`, `dvd.aroute`, `mkv.track`, `mkv.opening.*`,
-//! `mp2.channels`) so a log scraper can filter. Raw bytes are shown as `0xNN` beside their
-//! decode. This module only reads already-parsed scan state.
+//! `mp2.channels`) so a log scraper can filter. A DVD cell's category is shown raw (`0xNN`)
+//! beside its decode; IFO attributes only decoded. This module only reads already-parsed scan
+//! state.
 
 use crate::disc::{ColorSpace, Disc, DiscTitle, FrameRate, HdrFormat, Resolution, Stream};
 use crate::ifo::{CellCategory, DvdTitle};
@@ -153,9 +154,9 @@ pub fn dump_dvd_cells(vts: u8, title_num: u16, title: &DvdTitle) {
     }
 }
 
-/// Emit the IFO `video_attr` / `audio_attr` decode for one DVD title set,
-/// showing the raw bytes next to their decoded meaning. Called from the IFO
-/// scan with the still-parsed `ifo::DvdTitleSet` view.
+/// Emit the decoded IFO `video_attr` / `audio_attr` values for one DVD title set. The raw
+/// bytes are not kept by the parser, so they are not shown. Called from the IFO scan with the
+/// still-parsed `ifo::DvdTitleSet` view.
 pub fn dump_dvd_attrs(ts: &crate::ifo::DvdTitleSet) {
     if !tracing::enabled!(target: DIAG, tracing::Level::DEBUG) {
         return;
@@ -352,11 +353,12 @@ pub(crate) fn dump_mkv_track(track_number: u64, track: &crate::mux::mkv::MkvTrac
 
 // ── Opening-frame capture (first ~N coded frames per track → side file) ──────
 
-// Frames captured PER TRACK before capture goes dormant. ~100 covers a DVD's
-// first few seconds per track while bounding the side file to a few MB.
+// Frames captured PER TRACK before capture goes dormant: a DVD's first few seconds.
 const OPENING_FRAMES_PER_TRACK: usize = 100;
+// Most bytes the side file may hold; a frame past it ends its track's capture.
+const OPENING_BYTES: u64 = 32 * 1024 * 1024;
 
-/// Captures the first `OPENING_FRAMES_PER_TRACK` coded frames of EACH track to
+/// Captures the first `OPENING_FRAMES_PER_TRACK` coded frames of EACH track, 32 MiB in all, to
 /// a side file (`<output>.opening.bin`) and logs a per-frame summary line, so an
 /// opening-GOP / menu / mid-GOP-open issue is diagnosable from a future log +
 /// side file WITHOUT the disc. Gated to `--log-level 3`: constructed only when
@@ -417,7 +419,13 @@ impl OpeningCapture {
         if *count >= OPENING_FRAMES_PER_TRACK || track_idx > usize::from(u8::MAX) {
             return;
         }
-        use std::io::Write;
+        use std::io::{Seek, Write};
+        let used = self.file.stream_position().unwrap_or(u64::MAX);
+        if used.saturating_add(14 + data.len() as u64) > OPENING_BYTES {
+            *count = OPENING_FRAMES_PER_TRACK;
+            tracing::debug!(target: DIAG, "tag=mkv.opening.frame track={track_idx} size={} (size cap reached; capture of this track stopped)", data.len());
+            return;
+        }
         let rec = frame_record(track_idx, pts_ns, keyframe, data);
         if let Err(e) = self.file.write_all(&rec) {
             // A torn record desyncs a len-framed reader: stop capture on every track.
