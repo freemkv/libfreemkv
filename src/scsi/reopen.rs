@@ -18,7 +18,7 @@ use crate::error::Result;
 use crate::halt::Halt;
 use std::time::{Duration, Instant};
 
-// How long the command after a fault waits for the drive to come back, whatever its timeout.
+// The longest a command after a fault waits for the drive; never longer than its own timeout.
 const REOPEN_BUDGET: Duration = Duration::from_secs(8);
 const REOPEN_POLL_INTERVAL: Duration = Duration::from_millis(250);
 // Bound of the one attempt a command makes once a wait for the drive was spent.
@@ -148,7 +148,11 @@ impl ReopenTarget {
     }
 
     /// The drive was reopened as `drive`, which [`find`](Self::find) returned.
-    pub(crate) fn moved_to(&mut self, drive: SeenDrive) {
+    pub(crate) fn moved_to(&mut self, mut drive: SeenDrive) {
+        // A place that two drives share stays unknown: it would name the other one.
+        if self.twin_seen && self.drive.place.is_empty() {
+            drive.place.clear();
+        }
         self.drive = drive;
     }
 
