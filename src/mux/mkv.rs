@@ -729,6 +729,8 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// `finish()` via `frame_count == 0`, not this counter; a PARTIAL drop is normal and is
     /// only logged, not an error — `finish()` is this field's only reader, so keep that log.
     dropped_pre_cluster: u64,
+    /// Dependent-view units (BlockAdditional) dropped because the track declares no mapping.
+    additionals_dropped: u64,
     /// Ticks the timeline origin sits before the first video keyframe.
     origin_lead_ticks: i64,
     /// Per subtitle track: file offset of an open-ended block's 3-byte
@@ -816,9 +818,9 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// start-up window waits for the unit that resolves it.
     dts_hold: VecDeque<HeldBlock>,
     dts_hold_bytes: usize,
-    /// Per track, used on a VfW one: damaged timestamps far ahead in the PTS its deriver
-    /// takes, and in the block timestamps written.
-    vfw_jumps: Vec<(ForwardJump, ForwardJump)>,
+    /// Per track: damaged timestamps far ahead, in the PTS a VfW deriver takes (used on a
+    /// VfW track only) and in the block timestamps written.
+    jumps: Vec<(ForwardJump, ForwardJump)>,
     /// Smallest and largest PTS (ns) in `dts_hold`.
     dts_hold_span: Option<(i64, i64)>,
 }
@@ -1147,7 +1149,7 @@ const DTS_HOLD_CAP_BYTES: usize = 64 * 1024 * 1024;
 // one timestamp.
 const DTS_HOLD_CAP_FRAMES: usize = 65_536;
 
-// How far ahead a VfW timestamp must jump to be suspected of damage: a corrupt one is off by
+// How far ahead a timestamp must jump to be suspected of damage: a corrupt one is off by
 // minutes, while pictures held for seconds (variable-rate WVC1) reorder by seconds.
 const VFW_JUMP_SECS: i64 = 10;
 const NS_PER_SEC: i64 = 1_000_000_000;
@@ -1768,6 +1770,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
             cues: Vec::new(),
             frame_count: 0,
             dropped_pre_cluster: 0,
+            additionals_dropped: 0,
             origin_lead_ticks: 0,
             subtitle_open_end: TrackMap::new(),
             subtitle_ends: Vec::new(),
@@ -1797,7 +1800,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 .collect(),
             dts_hold: VecDeque::new(),
             dts_hold_bytes: 0,
-            vfw_jumps: vec![Default::default(); tracks.len()],
+            jumps: vec![Default::default(); tracks.len()],
             dts_hold_span: None,
         })
     }
@@ -1838,6 +1841,14 @@ impl<W: Write + Seek> MkvMuxer<W> {
         self.writer.seek(std::io::SeekFrom::Start(self.pos))?;
         self.codec_private_reserves.remove(&track);
         Ok(true)
+    }
+
+    /// Whether the track declared the mapping its dependent-view units need.
+    pub(crate) fn has_mvc_mapping(&self, track: usize) -> bool {
+        self.track_has_mvc_mapping
+            .get(track)
+            .copied()
+            .unwrap_or(false)
     }
 
     // The frame path's writer: counts what it writes into `pos`.
@@ -2027,7 +2038,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         // frame in decode order, on the continuous timeline (so a clip join is one clock).
         if let Some(d) = self.vfw_dts.get_mut(track_idx).and_then(Option::as_mut) {
             let ticks = |ns| super::codec::ns_to_ticks(ns) + VFW_DTS_BIAS_90K;
-            let jumps = self.vfw_jumps.get_mut(track_idx);
+            let jumps = self.jumps.get_mut(track_idx);
             if let Some(limit) = jumps.and_then(|(pts, _)| pts.push(pts_ns, NS_PER_SEC)) {
                 d.forget_above(ticks(limit));
             }
@@ -2168,18 +2179,19 @@ impl<W: Write + Seek> MkvMuxer<W> {
         let pts_ticks = (raw_ticks - base).max(0);
 
         // Strictly-monotonic timestamps: nudge a truncated/backward tick to prev+1. Video
-        // stamped with PTS is EXEMPT (B-frames step back); a VfW track holds DTS, which must
-        // rise from the last good one: a damaged timestamp far ahead pins nothing behind it.
+        // stamped with PTS is EXEMPT (B-frames step back). Every other track must rise from
+        // its last GOOD timestamp: a damaged one far ahead pins nothing behind it.
         let is_vfw = matches!(self.vfw_dts.get(track_idx), Some(Some(_)));
+        let reordered = is_video && !is_vfw;
         let mut prev = self.last_pts_ticks.get(&track_idx).copied();
-        if is_vfw && let Some((_, blocks)) = self.vfw_jumps.get_mut(track_idx) {
+        if !reordered && let Some((_, blocks)) = self.jumps.get_mut(track_idx) {
             let second = NS_PER_SEC / TIMESTAMP_SCALE_NS;
             let good = blocks.push(pts_ticks, second);
             // Without a clear return the block still never waits for one far ahead.
             let near = |p: &i64| p.saturating_sub(pts_ticks) <= VFW_JUMP_SECS * second;
             prev = good.or(prev.filter(near));
         }
-        let pts_ticks = block_ts(is_video && !is_vfw, prev, pts_ticks);
+        let pts_ticks = block_ts(reordered, prev, pts_ticks);
 
         let needs_new_cluster = !self.cluster_open
             || (is_video_key && (pts_ticks - self.cluster_ts_ticks) >= CLUSTER_DURATION_TICKS);
@@ -2270,16 +2282,11 @@ impl<W: Write + Seek> MkvMuxer<W> {
         // the matching mvcC mapping; if not (dependent-view params never captured
         // before the header was written), drop it and emit a plain block instead.
         let block_additional = match block_additional {
-            Some(a)
-                if self
-                    .track_has_mvc_mapping
-                    .get(track_idx)
-                    .copied()
-                    .unwrap_or(false) =>
-            {
-                Some(a)
+            Some(a) if self.has_mvc_mapping(track_idx) => Some(a),
+            Some(_) => {
+                self.additionals_dropped += 1;
+                None
             }
-            Some(_) => None,
             None => None,
         };
         // Offset of the referenced keyframe for a non-keyframe BlockGroup: inside a
@@ -2535,6 +2542,13 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 frames_written = self.frame_count,
                 driver_track = self.primary_video_track.unwrap_or(0),
                 "frames were discarded before the first cluster opened (no keyframe on the cluster-driving track had arrived yet); they are absent from the output"
+            );
+        }
+        if self.additionals_dropped > 0 {
+            tracing::warn!(
+                target: "mux",
+                dropped = self.additionals_dropped,
+                "3D: the dependent view was dropped because its parameter sets were not found; the output is base-view (2D) only"
             );
         }
         // Frames excluded by the playlist's clip marks are dropped on purpose (a join
