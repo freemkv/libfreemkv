@@ -657,7 +657,19 @@ impl CodecParser for TrueHdParser {
             self.resync_from = self.next_pts_ns;
         }
 
-        self.acc.push(pes);
+        let evicted = self.acc.push(pes);
+        if evicted > 0 {
+            tracing::warn!(target: "mux", bytes = evicted, "truehd: the buffer limit was reached; the oldest bytes were discarded");
+            self.tally
+                .record_collateral_drop(self.next_pts_ns, 0, evicted, "buffer-limit");
+            // The cut falls inside a unit: run forward to the next major sync.
+            if self.num_substreams.is_some() {
+                self.resync_pending = true;
+                self.gap_run = false;
+                self.misframed = true;
+                self.resync_from = self.next_pts_ns;
+            }
+        }
 
         frames.extend(self.take_units(false));
         frames
