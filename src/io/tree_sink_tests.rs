@@ -335,3 +335,137 @@ fn a_partial_name_the_volume_reads_as_a_published_file_is_not_written() {
     assert_eq!(std::fs::read(dir.path().join("a.bin")).unwrap(), b"one");
     assert_eq!(std::fs::read(dir.path().join("b.bin")).unwrap(), b"two");
 }
+
+// Nothing is written while the disc is planned: the folder is taken all the same.
+#[test]
+fn a_second_copy_cannot_take_a_folder_being_planned() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = TreeSink::create(dir.path(), false).unwrap();
+    assert!(matches!(
+        TreeSink::create(dir.path(), false),
+        Err(Error::DirNotEmpty)
+    ));
+    drop(first);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    assert!(TreeSink::create(dir.path(), false).is_ok());
+}
+
+#[test]
+fn a_claim_left_by_a_killed_copy_does_not_block_the_next() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".fmkv_claim.lock"), b"").unwrap();
+    let sink = TreeSink::create(dir.path(), false);
+    assert!(sink.is_ok());
+    drop(sink);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+// A file at `path` of `len` bytes.
+fn file_of(path: &Path, len: u64) {
+    File::create(path).unwrap().set_len(len).unwrap();
+}
+
+// A forced sink on `dir` whose volume reports 4096 bytes free.
+fn nearly_full(dir: &Path) -> TreeSink {
+    TreeSink::create(dir, true)
+        .unwrap()
+        .with_free_space(|_| Some(4096))
+}
+
+#[test]
+fn a_forced_run_counts_the_space_it_gives_back() {
+    let dir = tempfile::tempdir().unwrap();
+    file_of(&dir.path().join("a.bin.partial"), 1024 * 1024);
+    let r = nearly_full(dir.path()).reserve(&[(Path::new("a.bin"), 1024 * 1024)]);
+    assert!(r.is_ok(), "a leftover partial: {r:?}");
+
+    let dir = tempfile::tempdir().unwrap();
+    file_of(&dir.path().join("a.bin"), 4096);
+    file_of(&dir.path().join("b.bin"), 4096);
+    let files = [(Path::new("a.bin"), 4096), (Path::new("b.bin"), 4096)];
+    let r = nearly_full(dir.path()).reserve(&files);
+    assert!(r.is_ok(), "files replaced in turn: {r:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_volume_that_states_no_size_is_not_full() {
+    assert_eq!(free_bytes(0, 0, 512), None);
+    assert_eq!(free_bytes(10, 0, 512), Some(0));
+    assert_eq!(free_bytes(10, 3, 512), Some(1536));
+}
+
+#[test]
+fn a_failed_final_flush_removes_the_partial() {
+    let dir = tempfile::tempdir().unwrap();
+    let sink = TreeSink::create(dir.path(), false).unwrap();
+    let mut f = tree_file_with(&sink, 3, |_| Err(io::Error::from_raw_os_error(28)));
+    f.write(b"abc").unwrap();
+    let r = f.finish();
+    assert!(matches!(r, Err(Error::DirWriteFailed { .. })), "{r:?}");
+    assert!(!dir.path().join("a.bin.partial").exists());
+}
+
+#[test]
+fn a_collision_removes_the_partial() {
+    let dir = tempfile::tempdir().unwrap();
+    let sink = TreeSink::create(dir.path(), false).unwrap();
+    let mut a = sink.begin(Path::new("a.bin"), 3).unwrap();
+    a.write(b"one").unwrap();
+    a.finish().unwrap();
+    std::fs::hard_link(dir.path().join("a.bin"), dir.path().join("b.bin")).unwrap();
+    let mut b = sink.begin(Path::new("b.bin"), 3).unwrap();
+    b.write(b"two").unwrap();
+    assert!(b.finish().is_err());
+    assert!(!dir.path().join("b.bin.partial").exists());
+    assert_eq!(std::fs::read(dir.path().join("a.bin")).unwrap(), b"one");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_leftover_partial_is_replaced_by_a_new_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let partial = dir.path().join("a.bin.partial");
+    std::fs::write(&partial, b"left").unwrap();
+    // Held open so that its inode number cannot be given to the new file.
+    let _held = File::open(&partial).unwrap();
+    let old = file_identity(&partial).unwrap();
+    let sink = TreeSink::create(dir.path(), true).unwrap();
+    let _f = sink.begin(Path::new("a.bin"), 3).unwrap();
+    assert_ne!(file_identity(&partial).unwrap(), old);
+}
+
+#[test]
+fn a_spare_partial_left_by_a_stop_is_used_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let sink = TreeSink::create(dir.path(), false).unwrap();
+    let mut a = sink.begin(Path::new("a.bin"), 3).unwrap();
+    a.write(b"one").unwrap();
+    a.finish().unwrap();
+    let taken = dir.path().join("b.bin.partial");
+    std::fs::hard_link(dir.path().join("a.bin"), &taken).unwrap();
+    let first = sink.begin(Path::new("b.bin"), 3).unwrap();
+    let spare = first.partial.clone();
+    drop(first);
+    let again = sink.begin(Path::new("b.bin"), 3).unwrap();
+    assert_eq!(again.partial, spare);
+    assert_ne!(spare, taken);
+}
+
+#[test]
+fn a_volume_with_one_id_for_every_file_reuses_the_partial() {
+    let dir = tempfile::tempdir().unwrap();
+    let sink = TreeSink::create(dir.path(), true)
+        .unwrap()
+        .with_identity(|p| std::fs::metadata(p).map(|_| (1, 1)));
+    sink.published.lock().unwrap().insert((1, 1));
+    std::fs::write(dir.path().join("b.bin.partial"), b"stale").unwrap();
+    let mut b = sink.begin(Path::new("b.bin"), 3).unwrap();
+    b.write(b"two").unwrap();
+    b.finish().unwrap();
+    let names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, [std::ffi::OsString::from("b.bin")]);
+}

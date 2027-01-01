@@ -410,6 +410,27 @@ fn retry(mut call: impl FnMut() -> libc::c_int) -> io::Result<()> {
     }
 }
 
+// The first errno a sync of this file returned.
+#[cfg(test)]
+#[derive(Default)]
+struct Lost(#[allow(dead_code)] std::sync::atomic::AtomicI32);
+
+#[cfg(test)]
+impl Lost {
+    fn check(&self, synced: io::Result<()>) -> io::Result<()> {
+        synced
+    }
+}
+
+// The verdict of a full flush, or of `plain` where the filesystem has no full flush.
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+fn full_or_plain(full: io::Result<()>, plain: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    match full {
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::ENODEV)) => plain(),
+        r => r,
+    }
+}
+
 // The stall window of the storage a file is on.
 fn stall_for(network: bool) -> Duration {
     if network {
@@ -564,13 +585,10 @@ mod platform {
         // → fsync.
         fn finish(&self, file: &File) -> io::Result<()> {
             let fd = file.as_raw_fd();
-            // SAFETY: a valid fd for the calls' duration.
-            match retry(|| unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) }) {
-                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::ENODEV)) => {
-                    retry(|| unsafe { libc::fsync(fd) })
-                }
-                r => r,
-            }
+            // SAFETY: a valid fd for the call's duration.
+            let full = retry(|| unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) });
+            // SAFETY: as above.
+            full_or_plain(full, || retry(|| unsafe { libc::fsync(fd) }))
         }
 
         fn sample(&self) -> Option<u64> {

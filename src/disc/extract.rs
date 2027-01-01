@@ -183,7 +183,11 @@ impl Disc {
             .iter()
             .map(|p| p.size)
             .fold(0u64, |a, b| a.saturating_add(b));
-        sink.reserve(required)?;
+        let to_write: Vec<(&Path, u64)> = planned
+            .iter()
+            .map(|p| (p.host_rel.as_path(), p.size))
+            .collect();
+        sink.reserve(&to_write)?;
 
         // Create directories up-front so a leaf write never races a missing
         // parent. The root itself already exists.

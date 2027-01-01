@@ -3743,6 +3743,54 @@ fn a_folder_copy_mounts_by_a_backup_anchor() {
     assert!(res.complete);
 }
 
+// A file lost whole takes no space, whatever size its File Entry states.
+#[test]
+fn a_lost_file_needs_no_free_space() {
+    let mut disc = two_clip_disc_with_first_unmapped();
+    let mut icb = build_file_icb(3 * 2048, 5000, true);
+    icb[56..64].copy_from_slice(&(1u64 << 60).to_le_bytes());
+    disc.0.put(PART_START + 24, icb);
+    let out = TmpDir::new("lost_needs_no_space");
+    let res = clear_disc()
+        .extract_tree(
+            &mut disc,
+            out.path(),
+            &ExtractOptions::default(),
+            &crate::ctx::Ctx::default(),
+        )
+        .expect("extract");
+    assert_eq!(
+        read_out(out.path(), "BDMV/STREAM/00002.m2ts"),
+        Some(vec![0x22; 3 * 2048])
+    );
+    assert_eq!(res.bytes_unreadable, 1 << 60);
+}
+
+// A folder flush that hangs must not hold a Stop.
+#[test]
+fn a_stop_ends_the_wait_for_a_folder_flush() {
+    static HALT: std::sync::OnceLock<crate::halt::Halt> = std::sync::OnceLock::new();
+    let ctx = crate::ctx::Ctx::default();
+    let _ = HALT.set(ctx.halt.clone());
+    let out = TmpDir::new("stop_dir_sync");
+    let mut reader = crate::whole_disc::raw_whole_disc_reader(two_clip_disc());
+    let mut sink = TreeSink::create(out.path(), false)
+        .unwrap()
+        .with_dir_sync(|_| {
+            HALT.get().unwrap().cancel();
+            std::thread::sleep(std::time::Duration::from_secs(4));
+        });
+    let t = std::time::Instant::now();
+    let res = clear_disc()
+        .extract_into(&mut reader, &mut sink, &ctx)
+        .unwrap();
+    let took = t.elapsed();
+    assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+    assert!(res.halted);
+    assert_eq!(res.files.len(), 2);
+    assert!(res.files.iter().all(|f| f.complete));
+}
+
 thread_local! {
     static SYNCED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
 }

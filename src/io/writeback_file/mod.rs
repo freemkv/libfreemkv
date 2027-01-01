@@ -84,6 +84,9 @@ pub struct WritebackFile {
     sync_failed: bool,
     // Releases the reservation (a seam: a release can fail halfway).
     release: fn(&File) -> io::Result<()>,
+    // A drop that finds the storage busy releases the reservation on the closing thread.
+    #[allow(dead_code)]
+    late_release: bool,
 }
 
 // The wrapped file. `None` only once `Drop` has taken it to close it.
@@ -149,6 +152,7 @@ impl WritebackFile {
             hinted: false,
             sync_failed: false,
             release: platform::release,
+            late_release: false,
         })
     }
 
@@ -178,6 +182,13 @@ impl WritebackFile {
     /// This file's flush counters: accepted writes and completed flushes.
     pub fn flush_progress(&self) -> &FlushProgress {
         &self.flush
+    }
+
+    /// Let a drop that must not wait leave the reservation's release to its closing thread. Only
+    /// for a file no later run opens in place: the truncate may come after the drop returned.
+    #[cfg(test)]
+    pub(crate) fn release_late(&mut self) {
+        self.late_release = true;
     }
 
     // Flusher mode over `ops` whatever the OS, with the timing as a parameter.

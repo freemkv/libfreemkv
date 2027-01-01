@@ -453,25 +453,56 @@ fn a_local_drive_gets_minutes_to_answer_a_flush() {
     assert!(w.timing.stall * 2 < join, "{:?}", w.timing.stall);
 }
 
+// A drive whose final flush reports the lost data.
+#[cfg(target_os = "linux")]
+struct EioFinish;
+
+#[cfg(target_os = "linux")]
+impl FlushOps for EioFinish {
+    fn chunk(&self, _: &File) -> io::Result<()> {
+        Ok(())
+    }
+    fn range(&self, _: &File, _: u64, _: u64) -> Option<io::Result<()>> {
+        None
+    }
+    fn finish(&self, _: &File) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(5))
+    }
+    fn sample(&self) -> Option<u64> {
+        None
+    }
+}
+
+// A wait the kernel refused, or whose worker was lost, says nothing about the data.
+#[cfg(target_os = "linux")]
+#[test]
+fn flush_after_a_refused_or_lost_wait_still_gives_a_verdict() {
+    type Wait = fn(std::os::unix::io::RawFd, u64, u64) -> i32;
+    fn refused(_: std::os::unix::io::RawFd, _: u64, _: u64) -> i32 {
+        libc::ENOSYS
+    }
+    fn lost(_: std::os::unix::io::RawFd, _: u64, _: u64) -> i32 {
+        panic!("intentional test panic")
+    }
+    for wait in [refused as Wait, lost] {
+        let file = tempfile::tempfile().unwrap();
+        let mut w =
+            WritebackFile::with_ops(file, Arc::new(EioFinish), FlushTiming::default(), false)
+                .unwrap();
+        w.pipeline
+            .inject_wait(wait, std::time::Duration::from_secs(5));
+        w.write_all(b"bytes").unwrap();
+        let e = w
+            .flush()
+            .expect_err("the flush has no verdict to report Ok on");
+        assert_eq!(e.raw_os_error(), Some(5));
+    }
+}
+
 // With no flusher and the only wait timed out, `flush` must still give a verdict.
 #[cfg(target_os = "linux")]
 #[test]
 fn flush_after_a_timed_out_wait_still_gives_a_verdict() {
-    struct EioFinish;
-    impl FlushOps for EioFinish {
-        fn chunk(&self, _: &File) -> io::Result<()> {
-            Ok(())
-        }
-        fn range(&self, _: &File, _: u64, _: u64) -> Option<io::Result<()>> {
-            None
-        }
-        fn finish(&self, _: &File) -> io::Result<()> {
-            Err(io::Error::from_raw_os_error(5))
-        }
-        fn sample(&self) -> Option<u64> {
-            None
-        }
-    }
     fn stuck(_: std::os::unix::io::RawFd, _: u64, _: u64) -> i32 {
         std::thread::sleep(std::time::Duration::from_secs(2));
         0
@@ -669,7 +700,6 @@ fn an_opened_file_counts_its_length() {
 }
 
 // A device with no sync operation has nothing to flush.
-#[cfg(unix)]
 #[test]
 fn the_null_device_syncs() {
     let mut w = WritebackFile::create(crate::io::block_sink::null_device()).unwrap();
@@ -876,4 +906,36 @@ fn a_slow_wait_of_one_file_does_not_fail_another() {
     other
         .write_all(&[1u8; 1024])
         .expect("the disk is only slow");
+}
+
+// A Stop leaves the flush stuck; the reserved space must still be given back.
+#[test]
+fn a_stopped_file_gives_its_reservation_back_without_waiting() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static GIVEN_BACK: AtomicBool = AtomicBool::new(false);
+    let answers = Arc::new(AtomicBool::new(false));
+    let file = tempfile::tempfile().unwrap();
+    let ops = Arc::new(StuckOps(answers.clone()));
+    let mut w = WritebackFile::with_flush_ops(file, ops, short_stall()).unwrap();
+    w.hinted = true;
+    w.release_late();
+    w.release = |_| {
+        GIVEN_BACK.store(true, Ordering::SeqCst);
+        Ok(())
+    };
+    let halt = Halt::new();
+    w.set_halt(halt.clone());
+    // One chunk, which the stuck flusher holds.
+    w.write_all(&[1u8; 1024]).unwrap();
+    halt.cancel();
+    let t = std::time::Instant::now();
+    drop(w);
+    let took = t.elapsed();
+    while !GIVEN_BACK.load(Ordering::SeqCst) && t.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let given_back = GIVEN_BACK.load(Ordering::SeqCst);
+    answers.store(true, Ordering::SeqCst);
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    assert!(given_back, "the reservation is kept");
 }
