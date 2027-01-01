@@ -224,7 +224,7 @@ impl Mpeg2Parser {
         }
         // closed_gop and broken_link: bits 6 and 5 of the GOP header's fourth byte.
         // A sequence header with no GOP header starts a GOP read as open.
-        let gop = gop_boundary.then(|| {
+        let mut gop = gop_boundary.then(|| {
             let b = gop_header
                 .and_then(|g| data.get(g + 7))
                 .copied()
@@ -250,18 +250,35 @@ impl Mpeg2Parser {
         };
         // A GOP header resets temporal_reference (ISO/IEC 13818-2 §6.3.9). A sequence header
         // does not, but it too starts a new run here.
-        let tr = if gop_boundary {
-            tr
+        let raw_tr = tr;
+        let mut tr = if gop_boundary {
+            raw_tr
         } else {
-            self.last_tr + ((tr - self.last_tr + 512) & 1023) - 512
+            self.last_tr + ((raw_tr - self.last_tr + 512) & 1023) - 512
         };
+        // A GOP whose headers were lost: it must not be sorted into the one before it.
+        let mut lost_start = false;
+        let restart = !gop_boundary
+            && matches!(raw_coding_type, 1..=3)
+            && self.tr_restarts(tr, raw_coding_type == 3);
+        if restart {
+            self.flush_gop(out);
+            tr = raw_tr;
+            // Without its I picture nothing here decodes up to the next one.
+            lost_start = raw_coding_type != PICTURE_TYPE_I;
+            gop = Some(GopFlags {
+                closed: false,
+                broken_link: lost_start,
+            });
+            tracing::debug!(target: "mux", tr, lost_start, "MPEG-2: a GOP without its header");
+        }
         self.last_tr = tr;
         // Decode the picture coding extension ONCE here and fold every per-picture
         // datum into one codec-agnostic `PictureInfo`; `nb_fields()`, `keyframe()`,
         // and `field_order()` all derive from it, so nothing re-parses the stream.
         let (mut tff, rff, progressive_frame, frame_picture) = picture_coding_flags(&data[pic..]);
         // A GOP or sequence header always starts a new pair; drop a stale lone field.
-        if gop_boundary {
+        if gop_boundary || restart {
             self.pending_first_field = None;
         }
         let mut second_field = false;
@@ -338,13 +355,41 @@ impl Mpeg2Parser {
                 keyframe,
                 // Set on the picture a gap cut and on the first one after it; it rides through
                 // GOP buffering to the ResyncGate.
-                discontinuity: au.discontinuity | std::mem::take(&mut self.headless_gap),
+                discontinuity: au.discontinuity
+                    | lost_start
+                    | std::mem::take(&mut self.headless_gap),
                 data,
                 duration_ns: None,
                 coding: Some(info),
                 source: au.source,
             },
         });
+    }
+
+    // Whether a picture with no GOP header restarts temporal_reference (H.262 6.3.9): in one
+    // run no frame repeats one, an anchor displays after every picture decoded before it, and
+    // a B after the anchor before the last.
+    fn tr_restarts(&self, tr: i64, b_picture: bool) -> bool {
+        // Equal to the last picture: the other field of its frame, or a stream that never counts.
+        if self.gop_buf.last().is_none_or(|last| last.tr == tr) {
+            return false;
+        }
+        if !b_picture {
+            return self.gop_buf.iter().any(|bp| bp.tr >= tr);
+        }
+        let mut anchor = None;
+        for bp in self.gop_buf.iter().rev() {
+            if bp.tr == tr {
+                return true;
+            }
+            if bp.info.coding_type() != CodingType::B {
+                match anchor {
+                    Some(a) if a != bp.tr => return tr < bp.tr,
+                    _ => anchor = Some(bp.tr),
+                }
+            }
+        }
+        false
     }
 
     // Adopt a frame period. The fields already shown were timed with the old one, so the
