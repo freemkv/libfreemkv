@@ -415,7 +415,8 @@ impl Mpeg2Parser {
             let before = self.gap;
             self.gap |= bp.frame.discontinuity;
             if bp.frame.keyframe {
-                self.after_gap = before;
+                // The second field of an I/I pair is the same resume point.
+                self.after_gap = before || (bp.second_field && self.after_gap);
                 if std::mem::take(&mut self.gap) {
                     self.refs = 0;
                 }
