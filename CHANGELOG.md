@@ -241,6 +241,17 @@
 - macOS: free space on volumes over 16 TB is read correctly.
 - A drive that disconnects during a live rip is reported as a lost drive, not as a damaged disc.
 - Space reserved for an output file is released on more Linux filesystems, and a file left with a wrong length is reported as an error.
+- H.264 interlaced video stored one field per packet no longer keeps undecodable leading B pictures at a start, a join or after damage.
+- An H.264 stream whose stated level is too low for its picture size now gets correct decode times in M2TS and MPG output.
+- MPEG-2 pictures lost to damage before a field-coded I frame are now reported as loss.
+- An MPG output whose write failed is now reported as failed when it is closed.
+- MPG output now reports a video track that was left out because it never had a keyframe.
+- MPG output is much faster with many small audio frames or a track that ends early; the files are identical.
+- MPEG-1 video in an MPG file is recognised when its stream map says type 2.
+- An audio stream of an unsupported type in an MPG file is left out with a warning instead of being listed as MP2.
+- A crafted H.264 or HEVC stream with a broken first parameter set can no longer stall the program.
+- VC-1 sequence headers sent in their own packet now reach the output with the picture they belong to.
+- Subtitle sets left out because of damage or a missing time, and video with no recognisable pictures, are now reported.
 
 ## [1.8.15] — 2026-12-30
 
