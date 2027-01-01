@@ -259,6 +259,9 @@ impl Drive {
             None => crate::scsi::open(device)?,
         };
         let mut drive = Self::bare(transport, device.to_string_lossy().to_string(), slot);
+        // The node the transport opened, which `device` may only lead to.
+        #[cfg(target_os = "linux")]
+        let opened = block_node.path();
         #[cfg(target_os = "linux")]
         {
             drive.block_node = Some(block_node);
@@ -277,7 +280,7 @@ impl Drive {
         );
         #[cfg(target_os = "linux")]
         {
-            drive.block_dev_fd = open_block_device_for_sg(device);
+            drive.block_dev_fd = open_block_device_for_sg(&opened);
         }
         Ok(drive)
     }
@@ -1999,6 +2002,12 @@ impl Drop for Drive {
 #[cfg(target_os = "linux")]
 fn block_node_for(opened: &Path, sys: &Path) -> Option<std::path::PathBuf> {
     let name = opened.file_name()?.to_str()?;
+    let is_sr = name
+        .strip_prefix("sr")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    if is_sr {
+        return Some(opened.to_path_buf());
+    }
     if !name.starts_with("sg") {
         return None;
     }
