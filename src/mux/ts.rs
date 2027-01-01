@@ -1227,6 +1227,21 @@ pub fn scan_streams(data: &[u8]) -> Option<Vec<crate::disc::Stream>> {
                 }
             }
         }
+        // BD-ROM numbers secondary (picture-in-picture) video 0x1B00-0x1B1F. Alone it is the
+        // only picture, so it stays primary.
+        let pip = 0x1B00..=0x1B1F;
+        let has_primary = streams
+            .iter()
+            .any(|s| matches!(s, Stream::Video(v) if !v.secondary && !pip.contains(&v.pid)));
+        if has_primary {
+            for s in &mut streams {
+                if let Stream::Video(v) = s
+                    && pip.contains(&v.pid)
+                {
+                    v.secondary = true;
+                }
+            }
+        }
     }
 
     if streams.is_empty() {
