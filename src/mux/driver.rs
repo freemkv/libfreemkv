@@ -39,6 +39,9 @@ pub(crate) fn url_medium(parsed: &StreamUrl) -> Medium {
 // Also the most bytes queued for the write side.
 pub(crate) const HEADER_BUFFER_CAP_BYTES: usize = 512 * 1024 * 1024;
 
+// A larger CodecDelay is damage and is not applied.
+const MAX_CODEC_DELAY_NS: u64 = 1_000_000_000;
+
 /// Tuning / behaviour knobs for a mux run.
 ///
 /// `Default` = keep-everything, no-skip, decrypt — the archival default. Added
@@ -758,7 +761,7 @@ fn drive_mux_with(
                         buffered_bytes,
                         cap = HEADER_BUFFER_CAP_BYTES,
                         "header buffer cap exceeded: the title keeps yielding frames but a \
-                         required codec_private (video, AAC or BD LPCM) never resolved; refusing \
+                         required codec_private (video, AAC or LPCM) never resolved; refusing \
                          rather than buffering the whole stream into RAM"
                     );
                     return Err(Error::MuxHeaderBufferExceeded {
@@ -843,6 +846,15 @@ fn drive_mux_with(
     let late_configs: LateConfigs = Arc::default();
     // `demux://` and `audio://` write headerless PCM at the source depth, so they are left be.
     let raw_pcm = matches!(&dest, Ok(PesOutput::Demux(_) | PesOutput::Tracks { .. }));
+    // These have no field for a codec delay.
+    let shifts = matches!(
+        &dest,
+        Ok(PesOutput::Mp4(_)
+            | PesOutput::Mpg(_)
+            | PesOutput::M2ts(_)
+            | PesOutput::Demux(_)
+            | PesOutput::Tracks { .. })
+    );
     let mut late_lpcm = LateLpcm::default();
     if !raw_pcm {
         late_lpcm.waiting = info
@@ -882,6 +894,16 @@ fn drive_mux_with(
     for track in 0..num_streams {
         output_stream.set_track_timing(track, stream.track_timing(track))?;
     }
+    let delays: Vec<i64> = (0..num_streams)
+        .map(|track| {
+            let delay = stream.track_timing(track).codec_delay_ns;
+            if shifts && delay <= MAX_CODEC_DELAY_NS {
+                delay as i64
+            } else {
+                0
+            }
+        })
+        .collect();
     // A sink may refuse a stream at open (m2ts: LPCM BD LPCM can't carry), and a sink with no
     // mapping never writes an MPEG-2 extension track (reported lost only once its packets
     // arrive); the opened title lists only what will be written.
@@ -953,7 +975,11 @@ fn drive_mux_with(
     };
     // Frames are counted by their bytes from here until the consumer drops them.
     let queued = Arc::new(AtomicU64::new(0));
-    let wrap = |frame: PesFrame| {
+    let wrap = |mut frame: PesFrame| {
+        // These outputs have no field for a codec delay: it comes off the timestamps.
+        if let Some(&delay) = delays.get(frame.track) {
+            frame.pts = frame.pts.saturating_sub(delay);
+        }
         let cost = buffered_cost(&frame) as u64;
         queued.fetch_add(cost, Ordering::AcqRel);
         Queued {

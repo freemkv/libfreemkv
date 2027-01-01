@@ -320,8 +320,8 @@ pub trait PesSink: Send {
     fn info(&self) -> &crate::disc::DiscTitle;
 
     /// Set timing before the first frame is written. Carried by `mkv://` and the
-    /// FMKV `network://` / `stdio://` wire; `m2ts://` has no field for it and
-    /// `mp4://` carries no Opus track, so those keep the no-op default.
+    /// FMKV `network://` / `stdio://` wire. The other outputs have no field for it: the mux
+    /// takes the codec delay off their timestamps, and they keep the no-op default.
     fn set_track_timing(&mut self, _track: usize, _timing: TrackTiming) -> std::io::Result<()> {
         Ok(())
     }
