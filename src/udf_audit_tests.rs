@@ -1031,3 +1031,126 @@ fn another_partitions_descriptor_supersedes_nothing() {
     let fs = read_filesystem(&mut disc).expect("mount");
     assert_eq!(fs.partition_start(), PART_START);
 }
+
+#[test]
+fn content_files_cap_shared_descriptor_chains() {
+    let files = (0..100)
+        .map(|k| file(&format!("{k:05}.m2ts"), 1000 + k))
+        .collect();
+    let fs = stream_fs(files);
+    let mut r = GenReader::new(0);
+    lay_aed_chain(&mut r);
+    for k in 0..100u32 {
+        let mut d = efe(8);
+        put_ad(&mut d, 0, (3 << 30) | 2048, 2000);
+        r.over.insert(1000 + k, d);
+    }
+    let got = crate::whole_disc::content_files_in(&fs, &mut r);
+    assert!(got.is_err(), "{:?}", got.map(|f| f.len()));
+    let aed_reads: usize = (2000..2255u32)
+        .map(|s| r.reads.get(&s).copied().unwrap_or(0))
+        .sum();
+    assert!(
+        aed_reads <= MAX_TOTAL_DIR_SECTORS as usize + 255,
+        "{aed_reads}"
+    );
+}
+
+#[test]
+fn non_stream_ranges_go_on_past_a_folder_the_mount_lists_empty() {
+    use fixture::{DirSpec, lay_dir};
+    let dir = |name: &str, icb, subdirs| DirSpec {
+        name: name.into(),
+        icb_lba: icb,
+        dir_data_lba: icb + 1,
+        files: Vec::new(),
+        subdirs,
+    };
+    let jar = dir("JAR", 40, Vec::new());
+    let bdmv = dir("BDMV", 20, vec![jar]);
+    let mut disc = MemDisc::new();
+    build_udf_skeleton(&mut disc, 10);
+    lay_dir(&mut disc, &dir("", 10, vec![bdmv]));
+    // A continuation block that is blank, not a descriptor.
+    let mut icb = fixture::build_file_icb(2048, 900, false);
+    icb[216..220].copy_from_slice(&((3u32 << 30) | 2048).to_le_bytes());
+    disc.put_bytes(PART_START + 40, &icb);
+
+    let fs = read_filesystem(&mut disc).expect("mount");
+    let ranges = fs.non_stream_ranges(&mut disc).expect("ranges");
+    let at = PART_START + 40;
+    assert!(
+        ranges.iter().any(|&(s, n)| at >= s && at - s < n),
+        "{ranges:?}"
+    );
+    let mut staged = disc.scoped(&ranges);
+    let again = read_filesystem(&mut staged).expect("mount of the staged image");
+    assert!(again.find_dir("/BDMV/JAR").expect("JAR").entries.is_empty());
+    assert!(again.listing_incomplete());
+}
+
+#[test]
+fn a_file_past_the_information_length_is_not_listed() {
+    let mut disc = damaged_stream_disc(4);
+    // Parent entry 40 bytes, four files of 52; the list ends after the third.
+    let mut icb = fixture::build_file_icb(248, 31, false);
+    icb[56..64].copy_from_slice(&196u64.to_le_bytes());
+    disc.put_bytes(PART_START + 30, &icb);
+    let fs = read_filesystem(&mut disc).expect("mount");
+    let stream = fs.find_dir("/BDMV/STREAM").expect("STREAM");
+    assert_eq!(stream.entries.len(), 3);
+    assert!(!fs.listing_incomplete());
+}
+
+#[test]
+fn a_directory_shorter_than_its_information_length_is_incomplete() {
+    let mut disc = damaged_stream_disc(3);
+    let mut icb = fixture::build_file_icb(196, 31, false);
+    icb[56..64].copy_from_slice(&4096u64.to_le_bytes());
+    disc.put_bytes(PART_START + 30, &icb);
+    let fs = read_filesystem(&mut disc).expect("mount");
+    let stream = fs.find_dir("/BDMV/STREAM").expect("STREAM");
+    assert_eq!(stream.entries.len(), 3);
+    assert!(fs.listing_incomplete());
+    assert!(crate::whole_disc::hidden_streams(&fs).is_some());
+}
+
+#[test]
+fn a_backup_mount_that_fails_is_reported_as_failed() {
+    use fixture::{FaultyDisc, bad_sector};
+    let mut disc = empty_root_disc();
+    disc.put_bytes(256, &[0u8; 2048]);
+    disc.put_bytes(4_999, &anchor(4_999, None, None));
+    let src = FaultyDisc::new(disc, &[PART_START + 10], bad_sector, 5_000);
+    let reader = crate::whole_disc::raw_whole_disc_reader(src);
+    let (got, events) =
+        crate::testlog::capture(|| crate::whole_disc::prepare_decrypted_names(reader, true, 5_000));
+    assert!(got.is_ok());
+    assert!(
+        events
+            .iter()
+            .any(|e| e.level == tracing::Level::WARN && e.field("code").is_some()),
+        "{events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.message().contains("mounts only by")),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn the_partition_the_logical_volume_names_is_used() {
+    let mut disc = two_partition_descriptors(
+        partition_descriptor(0, 1, PART_START),
+        partition_descriptor(1, 1, 9_000),
+    );
+    let mut lvd = [0u8; 2048];
+    disc.read_sectors(33, 1, &mut lvd, false).expect("lvd");
+    // A type-1 partition map naming partition 0.
+    lvd[440..446].copy_from_slice(&[1, 6, 1, 0, 0, 0]);
+    disc.put_bytes(33, &lvd);
+    let fs = read_filesystem(&mut disc).expect("mount");
+    assert_eq!(fs.partition_start(), PART_START);
+}

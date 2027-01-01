@@ -6827,3 +6827,126 @@ fn mkv_staging_ranges_mount_by_a_backup_anchor() {
     let r = disc.mkv_staging_ranges(&mut src, &[]).expect("scope");
     assert!(covers(&r, 9_999), "the anchor it mounted by");
 }
+
+// The 200 File Entries and their data, mounted and read in batches.
+#[test]
+fn read_structure_files_reads_file_entries_in_batches() {
+    use udf::fixture::file_with;
+    let playlists = (0..200u32)
+        .map(|i| {
+            let name = format!("{i:05}.mpls");
+            file_with(&name, 100 + i, 1000 + i, vec![1; 100], false)
+        })
+        .collect();
+    let mut disc = structure_image(vec![], playlists, vec![], vec![]);
+    let mut src = CountingSource {
+        inner: &mut disc,
+        calls: 0,
+    };
+    let files = Disc::read_structure_files(&mut src).expect("structure");
+    assert_eq!(files.len(), 200);
+    assert!(src.calls < 300, "{}", src.calls);
+}
+
+// A chain of 255 Allocation Extent Descriptors at partition blocks 2000..2255.
+fn lay_chain(disc: &mut udf::fixture::MemDisc) {
+    use udf::fixture::PART_START;
+    for lba in 2000..2255u32 {
+        let mut s = [0u8; 2048];
+        s[0..2].copy_from_slice(&258u16.to_le_bytes());
+        if lba < 2254 {
+            s[20..24].copy_from_slice(&8u32.to_le_bytes());
+            s[24..28].copy_from_slice(&((3u32 << 30) | 2048).to_le_bytes());
+            s[28..32].copy_from_slice(&(lba + 1).to_le_bytes());
+        }
+        disc.put_bytes(PART_START + lba, &s);
+    }
+}
+
+// A File Entry whose one descriptor continues into `lay_chain`'s blocks.
+fn chain_icb(size: u64) -> [u8; 2048] {
+    let mut s = udf::fixture::build_file_icb(size, 2000, false);
+    s[216..220].copy_from_slice(&((3u32 << 30) | 2048).to_le_bytes());
+    s
+}
+
+// A mounted `/BDMV/STREAM` holding `files`.
+fn stream_folder(files: Vec<udf::fixture::FileSpec>) -> (udf::fixture::MemDisc, udf::UdfFs) {
+    use udf::fixture::{DirSpec, MemDisc, build_udf_skeleton, lay_dir};
+    let dir = |name: &str, icb, files, subdirs| DirSpec {
+        name: name.into(),
+        icb_lba: icb,
+        dir_data_lba: icb + 1,
+        files,
+        subdirs,
+    };
+    let stream = dir("STREAM", 30, files, Vec::new());
+    let bdmv = dir("BDMV", 20, Vec::new(), vec![stream]);
+    let mut disc = MemDisc::new();
+    build_udf_skeleton(&mut disc, 10);
+    lay_dir(&mut disc, &dir("", 10, Vec::new(), vec![bdmv]));
+    let fs = udf::read_filesystem(&mut disc).expect("mount");
+    (disc, fs)
+}
+
+#[test]
+fn stream_file_extents_caps_shared_descriptor_chains() {
+    use udf::fixture::{FaultyDisc, PART_START, bad_sector, file};
+    let files = (0..100u32)
+        .map(|i| file(&format!("{i:05}.m2ts"), 200 + i, 1000 + i, 2048, true))
+        .collect();
+    let (mut disc, fs) = stream_folder(files);
+    for i in 0..100u32 {
+        disc.put_bytes(PART_START + 200 + i, &chain_icb(2048));
+    }
+    lay_chain(&mut disc);
+    let mut src = FaultyDisc::new(disc, &[], bad_sector, 0);
+    let scan = Disc::stream_file_extents(&mut src, &fs, no_pause()).expect("scan");
+    let chain = PART_START + 2000..PART_START + 2255;
+    let chain_reads = src.reads.iter().filter(|&l| chain.contains(l)).count();
+    assert!(chain_reads <= 16_384 + 3 * 256, "{chain_reads}");
+    assert!(!scan.unmapped.is_empty());
+}
+
+#[test]
+fn read_structure_files_caps_shared_descriptor_chains() {
+    use udf::fixture::{PART_START, file_with};
+    let playlists = (0..100u32)
+        .map(|i| file_with(&format!("{i:05}.mpls"), 100 + i, 1000, vec![1], false))
+        .collect();
+    let mut disc = structure_image(vec![], playlists, vec![], vec![]);
+    for i in 0..100u32 {
+        disc.put_bytes(PART_START + 100 + i, &chain_icb(1));
+    }
+    lay_chain(&mut disc);
+    let (got, events) = crate::testlog::capture(|| Disc::read_structure_files(&mut disc));
+    got.expect("the bundle is cut, not refused");
+    assert!(
+        events
+            .iter()
+            .any(|e| e.message() == "structure bundle caps reached; files omitted")
+    );
+}
+
+#[test]
+fn unmapped_stream_files_past_the_cap_share_one_name() {
+    use udf::fixture::{PART_START, file};
+    let files = (0..1200u32)
+        .map(|i| file(&format!("{i:05}.m2ts"), 10_000 + i, 50_000, 2048, false))
+        .collect();
+    let (mut disc, fs) = stream_folder(files);
+    for i in 0..1200u32 {
+        disc.put_bytes(PART_START + 10_000 + i, &[0u8; 2048]);
+    }
+    let scan = Disc::stream_file_extents(&mut disc, &fs, no_pause()).expect("scan");
+    assert_eq!(scan.unmapped.len(), 1200);
+    let icbs: std::collections::HashSet<u32> = scan.unmapped.iter().map(|u| u.icb).collect();
+    assert_eq!(icbs.len(), 1200, "every entry is kept for extraction");
+    let named = scan.unmapped.iter().filter(|u| u.path.ends_with(".m2ts"));
+    assert!(named.count() <= 1000);
+    let err = crate::sector::bus_removal::unmapped_error(&scan.unmapped);
+    let Err(Error::BusStreamUnmapped { files }) = err else {
+        panic!("{err:?}");
+    };
+    assert_eq!(files.matches("/BDMV/STREAM/*").count(), 1);
+}

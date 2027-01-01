@@ -389,3 +389,16 @@ fn titles_recut_by_a_sector_share_the_repeat_budget() {
     let lists: Vec<_> = (0..5).map(|i| vec![(i, 2048)]).collect();
     assert_eq!(probe_titles(&lists), (3 * 2048, 1));
 }
+
+#[test]
+fn a_unit_cut_by_another_tracks_undecryptable_pack_counts_as_lost() {
+    // No periodic run ahead of 0x80, so no crib; only the scramble bits are set.
+    let mut lost = sector(0x21, &long_spu(STA_DSP, |i| ((i * 37 + 11) % 251) as u8));
+    lost[0x14] |= 0x30;
+    let sectors = [
+        sector(0x20, &spu(FSTA_DSP)),
+        sector(0x20, &spu(STA_DSP)[..10]),
+        lost,
+    ];
+    assert_eq!(probed(&sectors, &[0x20], None), vec![false]);
+}
