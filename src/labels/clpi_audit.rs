@@ -204,6 +204,10 @@ fn audit_within(reader: &mut dyn SectorSource, udf: &UdfFs, cap: usize) -> ClpiV
                     }
                 }
             }
+            // No CLPI-only row will be reported: what follows only decides those.
+            if mpls.cut || lost {
+                return;
+            }
             let clips: BTreeSet<&str> = pl
                 .play_items
                 .iter()
@@ -211,20 +215,22 @@ fn audit_within(reader: &mut dyn SectorSource, udf: &UdfFs, cap: usize) -> ClpiV
                 .filter(|(i, _)| *i != pl.primary_play_item)
                 .map(|(_, item)| item.clip_id.as_str())
                 .collect();
+            let mut full = false;
             for clip in clips {
                 for s in pl.streams.iter().filter(|s| s.pid != 0) {
                     walked += 1;
-                    if repeated.len() >= cap || walked > MAX_AUDIT_PAIRS {
-                        if !mpls.cut {
-                            tracing::warn!(
-                                "clpi audit: too many play items, orphans are not reported"
-                            );
-                        }
-                        // As for a full table: a key missing from it proves nothing.
-                        mpls.cut = true;
-                        return;
+                    full = repeated.len() >= cap || walked > MAX_AUDIT_PAIRS;
+                    if full {
+                        break;
                     }
                     repeated.insert((clip.to_string(), s.pid));
+                }
+                full |= later.len() >= cap && !later.contains(clip);
+                if full {
+                    tracing::warn!("clpi audit: too many play items, orphans are not reported");
+                    // As for a full table: a key missing from it proves nothing.
+                    mpls.cut = true;
+                    return;
                 }
                 later.insert(clip.to_string());
             }
