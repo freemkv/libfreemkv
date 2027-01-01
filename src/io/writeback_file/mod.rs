@@ -434,6 +434,8 @@ impl WritebackFile {
                 }),
             false => self.drain(abort),
         };
+        // A failed flush leaves the reservation: a truncate on that drive could hang.
+        self.sync_failed |= drained.as_ref().is_err_and(|e| !crate::error::is_halt(e));
         if drained.is_ok() {
             self.pipeline.settle_late(abort);
         }
