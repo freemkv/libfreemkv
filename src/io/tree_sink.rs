@@ -181,14 +181,25 @@ impl TreeSink {
 
     /// Flush the folder of the last published file. Call once every file is published.
     pub(crate) fn sync_last_dir(&self) {
-        let last = self
-            .unsynced
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(dir) = last {
+        if let Some(dir) = self.take_unsynced() {
             (self.sync_dir)(&dir);
         }
+    }
+
+    /// The same when a Stop or an error ended the run: its storage may not answer, so the
+    /// flush is waited for only briefly.
+    pub(crate) fn sync_last_dir_aside(&self) {
+        if let Some(dir) = self.take_unsynced() {
+            let sync_dir = self.sync_dir;
+            crate::io::bounded::close_aside(move || sync_dir(&dir));
+        }
+    }
+
+    fn take_unsynced(&self) -> Option<PathBuf> {
+        self.unsynced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 }
 

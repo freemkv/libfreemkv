@@ -219,7 +219,7 @@ impl Disc {
             }
             // A unit that fails to decrypt fails the read loud; extract_one_file
             // zero-fills it into bytes_unreadable, the same bucket as media damage.
-            let (fr, halted) = extract_one_file(
+            let extracted = extract_one_file(
                 reader,
                 sink,
                 pf,
@@ -227,7 +227,14 @@ impl Disc {
                 &mut done_bytes,
                 &mut done_unreadable,
                 ctx,
-            )?;
+            );
+            let (fr, halted) = match extracted {
+                Ok(r) => r,
+                Err(e) => {
+                    sink.sync_last_dir_aside();
+                    return Err(e);
+                }
+            };
 
             result.bytes_good = result.bytes_good.saturating_add(fr.bytes_good);
             result.bytes_unreadable = result.bytes_unreadable.saturating_add(fr.bytes_unreadable);
@@ -238,8 +245,10 @@ impl Disc {
             }
         }
 
-        // A Stop waits for nothing more.
-        if !result.halted {
+        // The files published before a Stop keep their names too.
+        if result.halted {
+            sink.sync_last_dir_aside();
+        } else {
             sink.sync_last_dir();
         }
 

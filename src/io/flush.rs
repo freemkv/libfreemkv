@@ -40,6 +40,9 @@ pub struct FlushProgress {
     closing: Arc<AtomicBool>,
     // A wait on this output's storage was given up: closing any of its files may hang.
     gave_up: Arc<AtomicBool>,
+    // A writeback wait of one file timed out. No verdict (the drive may only be slow): the
+    // output's files close aside, and no flush fails for it.
+    slow: Arc<AtomicBool>,
 }
 
 impl FlushProgress {
@@ -58,6 +61,7 @@ impl FlushProgress {
             progress: self.progress.clone(),
             closing: self.closing.clone(),
             gave_up: self.gave_up.clone(),
+            slow: self.slow.clone(),
             ..Self::default()
         }
     }
@@ -108,6 +112,16 @@ impl FlushProgress {
 
     pub(crate) fn gave_up(&self) -> bool {
         self.gave_up.load(Ordering::Relaxed)
+    }
+
+    // A writeback wait timed out.
+    pub(crate) fn note_slow(&self) {
+        self.slow.store(true, Ordering::Relaxed);
+    }
+
+    // Whether closing a file of this output may hang.
+    pub(crate) fn close_may_hang(&self) -> bool {
+        self.gave_up() || self.slow.load(Ordering::Relaxed)
     }
 
     // The file now reaches `len` bytes.

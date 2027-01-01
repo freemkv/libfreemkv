@@ -426,7 +426,7 @@ impl WritebackFile {
     // Whether closing may hang: NFS writes dirty data back in close(2), and a Stop or a
     // stall on any file of this output says the storage may not answer.
     fn close_may_hang(&self) -> bool {
-        self.flush.gave_up() || self.halt.as_ref().is_some_and(Halt::is_cancelled)
+        self.flush.close_may_hang() || self.halt.as_ref().is_some_and(Halt::is_cancelled)
     }
 
     fn check_writeback(&self) -> io::Result<()> {
@@ -501,7 +501,7 @@ impl Drop for WritebackFile {
         self.pipeline.finalize();
         // A wait of this file timed out, now or in a write: the close could hang the same way.
         if self.pipeline.degraded() {
-            self.flush.note_gave_up();
+            self.flush.note_slow();
         }
         if let Some(e) = self.pipeline.error() {
             tracing::error!(target: "mux", error = %e, "WritebackFile dropped with a writeback error");

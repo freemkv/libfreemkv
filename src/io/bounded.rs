@@ -131,9 +131,10 @@ fn close_within(
     }
     let full = stuck.fetch_add(1, Ordering::Relaxed) >= MAX_STUCK_CLOSES;
     let slot = Slot(stuck);
-    // Never closed here: that could hang. Many stuck closes must not cost a full wait each.
+    // On its own thread even past the limit: a close here could hang. Many stuck closes must
+    // not cost a full wait each.
     let wait = if full { wait / 10 } else { wait };
-    // A refused thread drops `close` here, and the files it owns with it.
+    // Only a refused thread drops `close` here, and the files it owns with it.
     let done = bounded_syscall(None, wait, move || {
         let _slot = slot;
         close();
