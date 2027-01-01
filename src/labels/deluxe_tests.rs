@@ -3441,14 +3441,41 @@ fn a_jar_without_usable_labels_does_not_hide_the_next_one() {
     let second = title_jar(title_class(&[MAIN], &[(800, 0)], false), false);
     let (mut disc, udf) = bd_disc_jars(&[&first[..], &second[..]], &playlists);
     let r = parse(&mut disc, &udf).expect("deluxe labels");
-    // The bound label, then the one list every title of that jar agrees on.
-    assert_eq!(bound(&r, "fra"), [(2, Some(0x1101)), (2, None)]);
+    assert_eq!(bound(&r, "fra"), [(2, Some(0x1101))]);
 
     // A later jar tied to no playlist of this disc is not taken.
     let second = title_jar(title_class(&[MAIN], &[(900, 0)], false), false);
     let (mut disc, udf) = bd_disc_jars(&[&first[..], &second[..]], &playlists);
     let r = parse(&mut disc, &udf);
     assert!(r.is_none(), "{:?}", r.map(|r| r.labels.len()));
+}
+
+#[test]
+fn a_later_jar_labels_only_the_playlists_it_names() {
+    use crate::disc::Codec;
+    let first = title_jar(
+        title_class(&[MENU, MAIN], &[(20, 0), (21, 1)], false),
+        false,
+    );
+    let extra: &[SynStream] = &[(1, "English", Some("Commentary"))];
+    // Two titles: a binding class needs four enum reads.
+    let second = title_jar(title_class(&[extra], &[(900, 0), (901, 0)], false), true);
+    let (mut disc, udf) = bd_disc_jars(
+        &[&first[..], &second[..]],
+        &[
+            ("00800.mpls", audio_playlist(b"00001", &ENG_FRA_SPA)),
+            ("00900.mpls", audio_playlist(b"00002", &[(0x1100, "eng")])),
+        ],
+    );
+    let feature = ENG_FRA_SPA.map(|(pid, lang)| (pid, Codec::Ac3, lang));
+    let mut titles = vec![
+        bd_title(800, "00001", &feature),
+        bd_title(900, "00002", &[(0x1100, Codec::Ac3, "eng")]),
+    ];
+    super::super::apply(&mut disc, &udf, &mut titles);
+    let n = LabelPurpose::Normal;
+    assert_eq!(audio_purposes(&titles[0]), [n, n, n]);
+    assert_eq!(audio_purposes(&titles[1]), [LabelPurpose::Commentary]);
 }
 
 // `/BDMV/JAR/<n>/config.xml`, each of `body`, for `n` below `dirs`; data at `5000 + n`.

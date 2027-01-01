@@ -713,3 +713,28 @@ fn a_clip_no_row_needs_is_not_read() {
     assert!(!disc.reads.contains(&(PART_START + 8100)));
     assert!(disc.reads.contains(&(PART_START + 8000)));
 }
+
+#[test]
+fn a_video_a_later_play_item_may_list_is_no_orphan() {
+    use super::super::clpi_orphan_tests::{build_clpi, build_mpls_items};
+    use crate::consts::coding_type as c;
+    let one = [(0x1100, c::TRUEHD, "eng")];
+    let (mut disc, udf) = audit_disc(
+        &[
+            ("00001.clpi", build_clpi(&one)),
+            (
+                "00002.clpi",
+                build_clpi(&[(0x1100, c::TRUEHD, "eng"), (0x1012, c::H264, "")]),
+            ),
+        ],
+        &[
+            ("00001.mpls", build_mpls_items(&[(b"00002", 20, &one)])),
+            (
+                "00800.mpls",
+                build_mpls_items(&[(b"00001", 7000, &one), (b"00002", 20, &one)]),
+            ),
+        ],
+    );
+    let a = audit(&mut disc, &udf);
+    assert_eq!(a.class_counts(), (0, 0, 2, 0), "{:?}", a.rows);
+}
