@@ -972,3 +972,20 @@ fn ac3_dsurmod_and_mono_mix_fields_are_handled() {
     // acmod 1 has no cmixlev: lfeon follows it directly.
     assert_eq!(parse(0b001_1_0000), (1, true, 2));
 }
+
+#[test]
+fn e_ac3_labelled_as_ac3_is_written_as_ec3() {
+    let e = dolby_dts_sample_entry(Codec::Ac3, &eac3_frame_5_1(), 48_000).expect("entry built");
+    assert_eq!(&e[4..8], b"ec-3");
+    assert!(e.windows(4).any(|w| w == b"dec3"));
+}
+
+// DTS-ES: the XCh extension adds a rear centre to the core.
+#[test]
+fn a_dts_es_rear_centre_is_declared() {
+    use crate::mux::codec::dts::tests::dts_au;
+    let es = parse_dts(&dts_au(9, 1, true, None)).expect("parsed");
+    assert_eq!((es.channels, es.channel_layout & 0x0010), (7, 0x0010));
+    let core = parse_dts(&dts_au(9, 1, false, None)).expect("parsed");
+    assert_eq!((core.channels, core.channel_layout & 0x0010), (6, 0));
+}

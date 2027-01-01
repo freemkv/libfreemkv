@@ -4644,9 +4644,10 @@ fn dts_channels_unreadable_frame_keeps_the_declared_or_default_count() {
     // Unknown count: the placeholder is the Matroska default, as omitting it was.
     assert_eq!(channels_written(ebml::CODEC_DTS, 0, &[0u8; 16]), Some(1));
     assert_eq!(channels_written(ebml::CODEC_DTS, 6, &[0u8; 16]), Some(6));
-    // AC-3 with an unknown count still omits the element.
+    // AC-3 states its count too: acmod 2 is stereo.
     let ac3 = [0x0B, 0x77, 0x00, 0x00, 0x00, 8 << 3, 0x40, 0x00];
-    assert_eq!(channels_written(ebml::CODEC_AC3, 0, &ac3), None);
+    assert_eq!(channels_written(ebml::CODEC_AC3, 0, &ac3), Some(2));
+    assert_eq!(channels_written(ebml::CODEC_AC3, 0, &[0u8; 16]), Some(1));
 }
 
 #[test]
@@ -7160,4 +7161,41 @@ fn a_flood_of_open_ended_subtitles_is_held_in_bounded_memory() {
     assert!(held <= 1 << 16, "{held} subtitle ends");
     assert_eq!(muxer.pos, muxer.writer.position());
     muxer.finish().unwrap();
+}
+
+// The IN mark trims the pictures ahead of the first usable keyframe: time 0 is still the
+// clip's IN, and the sound from there on is kept.
+#[test]
+fn audio_between_the_in_mark_and_the_first_keyframe_keeps_its_time() {
+    let clip = crate::disc::Clip {
+        marks_on_pes_clock: true,
+        feed_span: None,
+        clip_id: "00000".into(),
+        in_time: 100 * 45_000,
+        out_time: 200 * 45_000,
+        duration_secs: 100.0,
+        source_packets: 0,
+    };
+    let tracks = [make_video_track(), make_audio_track()];
+    let shared = Arc::new(Mutex::new(Cursor::new(Vec::new())));
+    let writer = SharedWriter(shared.clone());
+    let mut muxer = MkvMuxer::new(writer, &tracks, None, 0.0, &[]).unwrap();
+    muxer.set_clips(&[clip]);
+    for (track, ms, key) in [
+        (0, 99_500, true),
+        (0, 100_100, false),
+        (1, 100_000, true),
+        (1, 100_200, true),
+        (0, 100_500, true),
+        (1, 100_400, true),
+        (1, 100_600, true),
+    ] {
+        muxer
+            .write_frame(track, ms * 1_000_000, key, &[0x01; 16], None, None)
+            .unwrap();
+    }
+    muxer.finish().unwrap();
+    let data = shared.lock().unwrap().clone().into_inner();
+    let times: Vec<i64> = all_block_timestamps(&data).iter().map(|b| b.2).collect();
+    assert_eq!(times, [5000, 0, 2000, 4000, 6000]);
 }

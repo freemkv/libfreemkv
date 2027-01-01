@@ -5337,3 +5337,38 @@ fn a_skip_past_eof_in_a_file_without_sizes_is_counted() {
     assert!(stream.read().unwrap().is_none());
     assert_eq!((stream.errors(), stream.lost_bytes()), (1, 1 << 20));
 }
+
+// SamplingFrequency defaults to 8000 Hz (RFC 9559 5.1.4.1.29.1); only PCM depends on it.
+#[test]
+fn pcm_without_a_rate_is_read_at_8000_hz() {
+    let file = |codec_id: &str| {
+        let mut entry = Vec::new();
+        ebml::write_uint(&mut entry, ebml::TRACK_NUMBER, 1).unwrap();
+        ebml::write_uint(&mut entry, ebml::TRACK_TYPE, 2).unwrap();
+        ebml::write_string(&mut entry, ebml::CODEC_ID, codec_id).unwrap();
+        ebml::write_binary(&mut entry, ebml::AUDIO, &[]).unwrap();
+        let mut tracks = Vec::new();
+        ebml::write_binary(&mut tracks, ebml::TRACK_ENTRY, &entry).unwrap();
+        let mut out = Vec::new();
+        ebml::write_id(&mut out, ebml::EBML).unwrap();
+        ebml::write_size(&mut out, 0).unwrap();
+        ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
+        ebml::write_unknown_size(&mut out).unwrap();
+        ebml::write_binary(&mut out, ebml::TRACKS, &tracks).unwrap();
+        // 100 ms of 16-bit mono at 8000 Hz per block.
+        let mut block = vec![0x81, 0, 0, 0x80];
+        block.resize(4 + 1600, 0);
+        for i in 0..10u64 {
+            out.extend(cluster_with_simple_block(i * 100, &block));
+        }
+        out
+    };
+
+    let s = MkvStream::open(Cursor::new(file(ebml::CODEC_PCM_LE))).unwrap();
+    assert_eq!(stream_codec(&s.info().streams[0]), Codec::Lpcm);
+    let declared = &s.info().selection_evidence.declared[0];
+    assert_eq!(declared.sample_rate_hz, Some(8000));
+
+    let s = MkvStream::open(Cursor::new(file(ebml::CODEC_AC3))).unwrap();
+    assert_eq!(s.info().selection_evidence.declared[0].sample_rate_hz, None);
+}

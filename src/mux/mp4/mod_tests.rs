@@ -488,7 +488,7 @@ fn reserve_rounds_to_4mb_plus_buffer() {
     assert_eq!(round_up_grain(4 << 20), 4 << 20);
     assert_eq!(round_up_grain((4 << 20) + 1), 8 << 20);
     // A 2 hr feature, 24 fps video + one AC-3 track: ~173k + ~225k samples
-    // × 16 B ≈ 6.4 MB → round to 8 MB → +4 MB buffer = 12 MB (floor also 8+4).
+    // × 20 B ≈ 8.0 MB → round to 8 MB → +4 MB buffer = 12 MB (floor also 8+4).
     let mut t = title(vec![hevc_video(), audio(Codec::Ac3, "eng")], vec![]);
     t.duration_secs = 7200.0;
     let r = estimate_reserve(&t, &[0, 1]);
@@ -501,9 +501,9 @@ fn reserve_rounds_to_4mb_plus_buffer() {
         "≈12-16 MB for a 2h feature, got {r}"
     );
 
-    // The case above is dominated by the floor+buffer (per-sample term ~6.4 MB
+    // The case above is dominated by the floor+buffer (per-sample term ~8.0 MB
     // is under the floor), so BYTES_PER_SAMPLE=0 stays green there. Pin a case
-    // (2h HEVC + 8 AC-3 tracks) where per-sample dominates: ~30.1 MiB → 36 MiB.
+    // (2h HEVC + 8 AC-3 tracks) where per-sample dominates: ~37.6 MiB → 44 MiB.
     let mut streams = vec![hevc_video()];
     streams.extend((0..8).map(|_| audio(Codec::Ac3, "eng")));
     let mut t = title(streams, vec![]);
@@ -512,8 +512,8 @@ fn reserve_rounds_to_4mb_plus_buffer() {
     let r = estimate_reserve(&t, &included);
     assert_eq!(
         r,
-        36 << 20,
-        "per-sample term must dominate: 1.97M samples × 16 B → 32 MiB + 4 MiB buffer"
+        44 << 20,
+        "per-sample term must dominate: 1.97M samples × 20 B → 40 MiB + 4 MiB buffer"
     );
     assert!(
         r > RESERVE_FLOOR + RESERVE_BUFFER,
@@ -717,10 +717,10 @@ fn reserve_floor_is_8_mebibytes() {
 #[test]
 fn estimate_reserve_uses_the_streams_own_fps_not_the_24fps_fallback() {
     let mut t = title(vec![hevc_video()], vec![]);
-    t.duration_secs = 76_500.0;
+    t.duration_secs = 78_700.0;
     let r = estimate_reserve(&t, &[0]);
     assert_eq!(
-        r, 33_554_432,
+        r, 41_943_040,
         "23.976 fps must be used verbatim, not rounded up to a flat 24.0"
     );
 }
@@ -735,13 +735,13 @@ fn estimate_reserve_unknown_frame_rate_falls_back_to_24fps_not_zero() {
     };
     vc1.frame_rate = FrameRate::Unknown;
     let mut t = title(vec![DiscStream::Video(vc1)], vec![]);
-    t.duration_secs = 76_500.0;
+    t.duration_secs = 78_700.0;
     let r = estimate_reserve(&t, &[0]);
     // Same duration, taking the 24.0 fallback: lands in a DIFFERENT grain
-    // than the 23.976 fps case above (37_748_736 vs 33_554_432), and far
+    // than the 23.976 fps case above (46_137_344 vs 41_943_040), and far
     // above the floor+buffer a 0-fps collapse would produce (12_582_912).
     assert_eq!(
-        r, 37_748_736,
+        r, 46_137_344,
         "an unknown frame rate must estimate as if it were 24 fps, not 0"
     );
 }
@@ -757,7 +757,7 @@ fn estimate_reserve_models_dts_at_512_samples_per_frame_not_1536() {
     };
     let r_dts = estimate_reserve(&t_dts, &[0]);
     assert_eq!(
-        r_dts, 155_189_248,
+        r_dts, 192_937_984,
         "a DTS track must be modelled at 512 samples/frame"
     );
 
@@ -768,7 +768,7 @@ fn estimate_reserve_models_dts_at_512_samples_per_frame_not_1536() {
     };
     let r_ac3 = estimate_reserve(&t_ac3, &[0]);
     assert_eq!(
-        r_ac3, 54_525_952,
+        r_ac3, 67_108_864,
         "an AC-3 track (the `_` arm) is modelled at 1536 samples/frame"
     );
     assert_ne!(
@@ -1853,4 +1853,28 @@ fn a_damaged_picture_after_a_part_at_double_rate_takes_its_own_slot() {
     samples[120].pts_ns += 3_600_000_000_000;
     repair_far_pictures(&mut samples);
     assert_eq!(samples[120].pts_ns, at(120));
+}
+
+#[test]
+fn a_picture_smaller_than_its_bucket_states_its_own_size() {
+    let small = muxed_geometry(Resolution::R1080p, None, avcc_of(80, 45));
+    assert_eq!(small, ((1280, 720), (1280, 720), None));
+    // 1440x1088: 1080 lines, squeezed in width.
+    let squeezed = muxed_geometry(Resolution::R1080p, None, avcc_of(90, 68));
+    assert_eq!(squeezed, ((1920, 1080), (1440, 1080), Some((4, 3))));
+}
+
+// AAC frames are 1024 samples: counting them as 1536 left the hole too small for `moov`.
+#[test]
+fn estimate_reserve_holds_the_tables_of_a_long_aac_title() {
+    let mut t = title(
+        vec![
+            hevc_video(),
+            audio(Codec::Aac, "eng"),
+            audio(Codec::Aac, "eng"),
+        ],
+        vec![],
+    );
+    t.duration_secs = 10_800.0;
+    assert_eq!(estimate_reserve(&t, &[0, 1, 2]), 33_554_432);
 }

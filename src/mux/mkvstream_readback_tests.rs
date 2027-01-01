@@ -1064,3 +1064,95 @@ fn a_cut_inside_the_first_picture_is_an_error() {
         Some(crate::error::E_MKV_SOURCE_INVALID)
     );
 }
+
+#[test]
+fn an_empty_element_takes_its_default() {
+    let extra = [
+        el(ebml::FLAG_DEFAULT, &[]),
+        el(ebml::AUDIO, &el(ebml::CHANNELS, &[])),
+        el(ebml::LANGUAGE, &[]),
+    ]
+    .concat();
+    let s = open(mkv(&[entry(1, 2, ebml::CODEC_AC3, &extra)], &[]));
+    assert!(s.info().selection_evidence.declared[0].default);
+    match &s.info().streams[0] {
+        Stream::Audio(a) => {
+            assert_eq!(a.channels, crate::disc::AudioChannels::Mono);
+            assert_eq!(a.language.to_string(), "eng");
+        }
+        other => panic!("expected audio, got {other:?}"),
+    }
+
+    let atom = el(ebml::CHAPTER_ATOM, &el(ebml::CHAPTER_FLAG_ENABLED, &[]));
+    let chapters = parse_chapters(&el(ebml::EDITION_ENTRY, &atom)).unwrap();
+    assert_eq!(chapters.len(), 1);
+}
+
+// Tracks may be written again later in the Segment (RFC 9559 5.1.4).
+#[test]
+fn a_repeated_tracks_element_is_read_once() {
+    let tracks = el(ebml::TRACKS, &entry(1, 2, ebml::CODEC_AC3, &[]));
+    let mut bytes = el(ebml::EBML, &[]);
+    ebml::write_id(&mut bytes, ebml::SEGMENT).unwrap();
+    ebml::write_unknown_size(&mut bytes).unwrap();
+    bytes.extend(el(ebml::INFO, &[]));
+    bytes.extend_from_slice(&tracks);
+    bytes.extend_from_slice(&tracks);
+    bytes.extend(one_block_cluster(1, &[1]));
+    let mut s = open(bytes);
+    assert_eq!(s.info().streams.len(), 1);
+    assert_eq!(drain_all(&mut s).len(), 1);
+}
+
+#[test]
+fn bytes_after_a_sized_segment_are_not_read() {
+    let id3 = [&b"TAG"[..], &[b' '; 125]].concat();
+    for sized_cluster in [true, false] {
+        let (whole, _) = sized_segment(sized_cluster);
+        for tail in [&[0u8; 16][..], &id3, &[0x1A]] {
+            let mut s = open([&whole[..], tail].concat());
+            assert_eq!(drain_all(&mut s).len(), 2, "{sized_cluster} {tail:?}");
+            assert_eq!(s.errors(), 0, "{sized_cluster} {tail:?}");
+            assert!(s.read().unwrap().is_none());
+        }
+    }
+
+    // A Cluster past the end: the Segment's size was too small, and it is still the title.
+    let (mut whole, _) = sized_segment(true);
+    let block = el(ebml::SIMPLE_BLOCK, &[0x81, 0, 0, 0x80, 9]);
+    let body = [uint(ebml::CLUSTER_TIMESTAMP, 0), block].concat();
+    whole.extend(el(ebml::CLUSTER, &body));
+    assert_eq!(drain_all(&mut open(whole)).len(), 3);
+
+    // An earlier Cluster declaring more than the file holds is still a cut.
+    let second = el(ebml::CLUSTER, &body);
+    let mut overlong = Vec::new();
+    ebml::write_id(&mut overlong, ebml::CLUSTER).unwrap();
+    ebml::write_size(&mut overlong, (body.len() + second.len() + 100) as u64).unwrap();
+    overlong.extend_from_slice(&body);
+    let segment = [
+        el(ebml::INFO, &[]),
+        el(ebml::TRACKS, &entry(1, 2, ebml::CODEC_AC3, &[])),
+        overlong,
+        second,
+    ]
+    .concat();
+    let mut s = open([el(ebml::EBML, &[]), el(ebml::SEGMENT, &segment)].concat());
+    assert_eq!(drain_all(&mut s).len(), 2);
+    assert_eq!((s.errors(), s.lost_bytes()), (1, 100));
+}
+
+// CRC-32, Position, PrevSize and Attachments are legal where a cut can fall.
+#[test]
+fn a_cut_inside_any_legal_child_is_counted() {
+    let block: &[u8] = &[0x81, 0, 0, 0x80, 1];
+    for id in [0xBF, 0xA7, 0xAB, 0x1941_A469] {
+        let mut cluster = cluster_of(&[block]);
+        ebml::write_id(&mut cluster, id).unwrap();
+        ebml::write_size(&mut cluster, 1 << 20).unwrap();
+        let mut s = open(mkv(&[entry(1, 2, ebml::CODEC_AC3, &[])], &cluster));
+        assert!(s.read().unwrap().is_some());
+        assert!(s.read().expect("a cut, not bad data").is_none(), "{id:#x}");
+        assert_eq!(s.errors(), 1, "{id:#x}");
+    }
+}

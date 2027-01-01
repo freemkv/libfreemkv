@@ -3517,3 +3517,70 @@ fn a_quicktime_nclc_colr_is_read() {
     assert_eq!(hdr_from_cicp(Some(got), false), HdrFormat::Hdr10);
     assert!(cicp(&colr[..9]).is_none(), "cut short");
 }
+
+// An ICC profile and CICP codes may both be present, in either order.
+#[test]
+fn an_icc_colr_does_not_hide_the_nclx_one() {
+    let mut nclx = b"nclx".to_vec();
+    for code in [9u16, 16, 9] {
+        nclx.extend_from_slice(&code.to_be_bytes());
+    }
+    nclx.push(0);
+    let children = [mp4_box(b"colr", b"prof\0\0\0\0"), mp4_box(b"colr", &nclx)].concat();
+    let entry = visual_entry(3840, 2160, &children);
+    let info = parse_stsd(&stsd_with(b"hvc1", &entry)).expect("hvc1 parses");
+    let got = info.cicp.expect("the nclx box is read");
+    assert_eq!((got.primaries, got.transfer, got.matrix), (9, 16, 9));
+}
+
+#[test]
+fn a_dts_hd_track_is_told_apart_from_its_first_sample() {
+    let core = {
+        let mut c = vec![
+            0x7F, 0xFE, 0x80, 0x01, 0x00, 0x3C, 0x05, 0xF2, 0x77, 0x00, 0x02, 0x00,
+        ];
+        c.resize(96, 0);
+        c
+    };
+    let exss = [0x64, 0x58, 0x20, 0x25];
+    let xll = [0x41, 0xA2, 0x95, 0x47];
+    let join = |parts: &[&[u8]]| parts.concat();
+    // A real DTS-HD MA 5.1 header pair (the dts_tests `ma51` stream).
+    let hex = |s: &str| -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    };
+    let mut real_ma = hex("7ffe8001fc3c3ff275e2053b80098c63");
+    real_ma.resize(1024, 0);
+    real_ma.extend(hex(
+        "645820250003e00af80080800dc1a05f0169e0080400de00000000200000519f41a2954700c2ee03",
+    ));
+
+    let codec = |fourcc: &[u8; 4], au: &[u8]| {
+        let trak = table_trak(
+            b"soun",
+            &stsd_with(fourcc, &audio_entry(6, 0, &[])),
+            &[au.len() as u32],
+            &[8],
+            &[(1, 1, 1)],
+            &[(1, 512)],
+        );
+        let mut file = mp4_box(b"mdat", au);
+        file.extend(mp4_box(b"moov", &trak));
+        let rd = Mp4Reader::from_reader(std::io::Cursor::new(file), "dts".into()).unwrap();
+        match &rd.info().streams[0] {
+            DiscStream::Audio(a) => a.codec,
+            other => panic!("expected audio, got {other:?}"),
+        }
+    };
+    let ma = join(&[&core, &exss, &[0; 8], &xll]);
+    assert_eq!(codec(b"dtsh", &ma), Codec::DtsHdMa);
+    assert_eq!(codec(b"dtsh", &real_ma), Codec::DtsHdMa);
+    let hr = join(&[&core, &exss, &[0; 16]]);
+    assert_eq!(codec(b"dtsh", &hr), Codec::DtsHdHr);
+    assert_eq!(codec(b"dtsl", &join(&[&exss, &xll])), Codec::DtsHdMa);
+    assert_eq!(codec(b"dtsh", &core), Codec::Dts);
+    assert_eq!(codec(b"dtsc", &ma), Codec::Dts);
+}
