@@ -209,3 +209,17 @@ fn probe_index_phase_over_blank_units_is_no_wrong_key() {
     });
     assert_eq!(got, super::IndexProbe::ReadFault);
 }
+
+// Units whose seed is damaged open under no key: they are no evidence about this one.
+#[test]
+fn probe_index_phase_over_damaged_seeds_is_no_wrong_key() {
+    let segs = vec![a_segment(1)];
+    let key = [0x11u8; 16];
+    let mut unit = encrypted_clean_unit(&key);
+    crate::test_util::damage_unit_seed(&mut unit);
+    let got =
+        super::probe_index_phase(&segs, 1, 8, 16, ContentFormat::BdTs, &key, |_seg, _unit| {
+            Some(unit.clone())
+        });
+    assert_eq!(got, super::IndexProbe::ReadFault);
+}

@@ -3903,3 +3903,29 @@ fn a_live_dvd_with_an_aacs_folder_opens_without_a_key_set() {
         "got {err}"
     );
 }
+
+// A session over an AACS disc whose title-key file was not read: encrypted, no AACS state.
+#[test]
+fn a_session_with_an_unreadable_key_file_refuses_ciphertext() {
+    let _serial = crate::sector::prefetched::holder_test_lock();
+    let key = [0x5A; 16];
+    let (_, title, _) = keyed_live(key);
+    let mut disc = aacs_session_disc(title);
+    disc.capacity_sectors = 16;
+    disc.aacs = None;
+    disc.aacs_error = Some(crate::error::Error::AacsKeyFileUnreadable);
+    let reader = Box::new(AacsUnitReader {
+        unit: encrypted_audio_unit(&key),
+        capacity: 16,
+    });
+    let mut session = crate::session::DiscSession::from_parts_for_test(Some(disc), Some(reader));
+    let r = mux_with_keys(
+        Source::from_session(&mut session),
+        None,
+        "null://",
+        &keyed_opts(),
+        &crate::ctx::Ctx::default(),
+    );
+    let err = r.expect_err("ciphertext muxed");
+    assert_eq!(crate::error_code(&err), Some(crate::error::E_NO_DISC_KEY));
+}

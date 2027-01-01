@@ -2434,6 +2434,8 @@ struct DriveState {
     reads: u32,
     /// The last PREVENT ALLOW it carried out locked the tray.
     locked: bool,
+    /// It carried out a SET STREAMING.
+    fast: bool,
 }
 
 fn attention(opcode: u8, asc: u8) -> Error {
@@ -2501,6 +2503,7 @@ impl ScsiTransport for ResettableDrive {
             }
             SCSI_MODE_SELECT => drive.reports_recovered = data[FLAGS] & ERP_FLAG_PER != 0,
             crate::scsi::SCSI_READ_10 => drive.reads += 1,
+            crate::scsi::SCSI_SET_STREAMING => drive.fast = true,
             SCSI_PREVENT_ALLOW_MEDIUM_REMOVAL => drive.locked = cdb[4] & 1 != 0,
             _ => {}
         }
@@ -3291,6 +3294,19 @@ fn a_disc_change_before_a_scan_fails_no_read() {
     d.raise_speed().expect("raise_speed");
     assert!(state.lock().unwrap().attentions.is_empty(), "reported");
     assert_eq!(read_a_sector(&mut d).ok(), Some(2048));
+}
+
+// A pending attention answers a command in place of running it.
+#[test]
+fn a_pending_attention_does_not_cost_the_read_speed() {
+    let state = SharedDrive::default();
+    let mut d = session(&state, false);
+    {
+        let mut drive = state.lock().unwrap();
+        (drive.fast, drive.attentions) = (false, vec![0x28]);
+    }
+    d.raise_speed().expect("raise_speed");
+    assert!(state.lock().unwrap().fast, "SET STREAMING never ran");
 }
 
 // A disc changed while an unlocked drive was away: the questions that check its settings can be

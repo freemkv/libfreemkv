@@ -1835,17 +1835,7 @@ fn fmts_fixture_keyed(key: Option<[u8; 16]>, declared: usize) -> Fx {
     let mut fx = fixture(&files, declared, &[&[0], &[1], &[0, 1]]);
     fx.disc.format = DiscFormat::Fmts;
     let segs = [(1u16, 0u32, 16u32), (2, 20, 36)];
-    let mut tbl = Vec::new();
-    tbl.extend_from_slice(&0x0100_0000u32.to_be_bytes());
-    tbl.extend_from_slice(&(segs.len() as u16).to_be_bytes());
-    tbl.extend_from_slice(&16u16.to_be_bytes());
-    for &(index, a, b) in &segs {
-        tbl.extend_from_slice(&0x0100_0000u32.to_be_bytes());
-        tbl.extend_from_slice(&index.to_be_bytes());
-        tbl.extend_from_slice(&1u16.to_be_bytes());
-        tbl.extend_from_slice(&(a * 32).to_be_bytes());
-        tbl.extend_from_slice(&(b * 32 - 1).to_be_bytes());
-    }
+    let tbl = segment_table(&segs);
     let at = fx.file(2).0 as usize * 2048;
     fx.img.image[at..at + tbl.len()].copy_from_slice(&tbl);
     for &(index, a, b) in &segs {
@@ -1855,6 +1845,161 @@ fn fmts_fixture_keyed(key: Option<[u8; 16]>, declared: usize) -> Fx {
         }
     }
     fx
+}
+
+// An `IndividualSegment.tbl` of `(index, first unit, end unit)` records.
+fn segment_table(segs: &[(u16, u32, u32)]) -> Vec<u8> {
+    let mut tbl = Vec::new();
+    tbl.extend_from_slice(&0x0100_0000u32.to_be_bytes());
+    tbl.extend_from_slice(&(segs.len() as u16).to_be_bytes());
+    tbl.extend_from_slice(&16u16.to_be_bytes());
+    for &(index, a, b) in segs {
+        tbl.extend_from_slice(&0x0100_0000u32.to_be_bytes());
+        tbl.extend_from_slice(&index.to_be_bytes());
+        tbl.extend_from_slice(&1u16.to_be_bytes());
+        tbl.extend_from_slice(&(a * 32).to_be_bytes());
+        tbl.extend_from_slice(&(b * 32 - 1).to_be_bytes());
+    }
+    tbl
+}
+
+// The FMTS disc whose forensic units are only the first eight of the clip.
+fn short_forensic_disc() -> Fx {
+    let mut fx = fmts_fixture_keyed(None, 1);
+    for u in (8..16).chain(20..36) {
+        fx.reencrypt(1, u, &K2);
+    }
+    fx
+}
+
+// With the segment table of `fx` unread through `src`, title 2 still rips: the forensic units
+// the unit key does not open are blanked and counted.
+fn assert_a_hidden_table_blanks_forensic_units(fx: &Fx, src: &mut Faulty) {
+    let calls = Calls::default();
+    let set = resolve_with(
+        fx,
+        src,
+        KeyScope::Titles(vec![2]),
+        &[Spec::keydb(&[K2], &calls)],
+        AcquireOptions::default(),
+        &FakeClock::default(),
+    )
+    .unwrap();
+    let mut r = set.title_reader(&fx.disc, 2, fx.source()).unwrap();
+    let got = read(&mut r, fx, 1, 0, 60).unwrap();
+    let mut want = fx.plain(fx.file(1).0, 60);
+    want[..8 * ALIGNED_UNIT_LEN].fill(0);
+    assert!(
+        got == want,
+        "the forensic units come out blank, the rest plain"
+    );
+    assert_eq!(r.blanked_units(), 8);
+}
+
+#[test]
+fn an_unreadable_segment_table_is_a_hidden_one() {
+    let fx = short_forensic_disc();
+    let mut src = fx.source();
+    let table = fx.file(2).0;
+    src.kill(table, table + 1);
+    assert_a_hidden_table_blanks_forensic_units(&fx, &mut src);
+}
+
+#[test]
+fn a_blank_segment_table_is_a_hidden_one() {
+    let mut fx = short_forensic_disc();
+    let at = fx.file(2).0 as usize * 2048;
+    fx.img.image[at..at + 2048].fill(0);
+    let mut src = fx.source();
+    assert_a_hidden_table_blanks_forensic_units(&fx, &mut src);
+}
+
+// The FMTS disc with a two-sector segment table: index 1 over units 0..16 in the first
+// sector, the index-2 segment over units 20..36 in the second, records past the clip between.
+fn two_sector_table_disc() -> Fx {
+    let files = [
+        stream(1, 10, None),
+        BdFile::new("BDMV/STREAM/00002.fmts", 180, Some(K2)),
+        BdFile::new("AACS/IndividualSegment.tbl", 2, None),
+    ];
+    let mut fx = fixture(&files, 1, &[&[0], &[1], &[0, 1]]);
+    fx.disc.format = DiscFormat::Fmts;
+    let mut segs = vec![(1u16, 0u32, 16u32)];
+    segs.extend(std::iter::repeat_n((2, 1000, 1001), 127));
+    segs.push((2, 20, 36));
+    let tbl = segment_table(&segs);
+    let at = fx.file(2).0 as usize * 2048;
+    fx.img.image[at..at + tbl.len()].copy_from_slice(&tbl);
+    for (a, b, key) in [(0, 16, F1), (20, 36, F2)] {
+        for u in a..b {
+            fx.reencrypt(1, u, if (u - a) % 2 == 0 { &key } else { &ALT });
+        }
+    }
+    fx
+}
+
+#[test]
+fn a_hole_in_the_segment_table_costs_only_the_segments_it_hides() {
+    let mut fx = two_sector_table_disc();
+    let calls = Calls::default();
+    let specs = [fmts_online(&calls)];
+    let sound = resolve(&fx, KeyScope::Titles(vec![2]), &specs).unwrap();
+    let mut r = sound.title_reader(&fx.disc, 2, fx.source()).unwrap();
+    let mut want = read(&mut r, &fx, 1, 0, 60).unwrap();
+    want[20 * ALIGNED_UNIT_LEN..36 * ALIGNED_UNIT_LEN].fill(0);
+
+    let at = (fx.file(2).0 as usize + 1) * 2048;
+    fx.img.image[at..at + 2048].fill(0);
+    for seed in [None, Some(&sound)] {
+        let opts = AcquireOptions {
+            seed,
+            ..Default::default()
+        };
+        let set = resolve_with(
+            &fx,
+            &mut fx.source(),
+            KeyScope::Titles(vec![2]),
+            &specs,
+            opts,
+            &FakeClock::default(),
+        )
+        .unwrap();
+        let mut r = set.title_reader(&fx.disc, 2, fx.source()).unwrap();
+        let got = read(&mut r, &fx, 1, 0, 60).unwrap();
+        assert!(got == want, "seeded: {}", seed.is_some());
+        assert_eq!(r.blanked_units(), 16, "seeded: {}", seed.is_some());
+    }
+}
+
+#[test]
+fn a_cut_stream_folder_that_hides_the_forensic_clip_refuses_no_ordinary_title() {
+    let mut files: Vec<BdFile> = std::iter::once(stream(1, 10, Some(K1)))
+        .chain(
+            (2..=80)
+                .filter(|&n| n != 60)
+                .map(|n| stream(n, 1, Some(K1))),
+        )
+        .collect();
+    files.push(BdFile::new("BDMV/STREAM/00060.fmts", 1, Some(K2)));
+    files.push(BdFile::new("AACS/IndividualSegment.tbl", 1, None));
+    let mut fx = fixture(&files, 1, &[&[0]]);
+    fx.disc.format = DiscFormat::Fmts;
+    let tbl = segment_table(&[(1, 0, 1)]);
+    let at = fx.file(files.len() - 1).0 as usize * 2048;
+    fx.img.image[at..at + tbl.len()].copy_from_slice(&tbl);
+    cut_folder(&mut fx, "/BDMV/STREAM");
+    let fs = crate::udf::read_filesystem(&mut fx.source()).unwrap();
+    let listed = &fs.find_dir("/BDMV/STREAM").unwrap().entries;
+    assert!(!listed.iter().any(|e| e.name.ends_with(".fmts")));
+
+    let calls = Calls::default();
+    let specs = [Spec::keydb(&[K1], &calls)];
+    let set = resolve(&fx, KeyScope::Titles(vec![0]), &specs).unwrap();
+    let mut r = set.title_reader(&fx.disc, 0, fx.source()).unwrap();
+    assert_eq!(
+        read(&mut r, &fx, 0, 0, 10).unwrap(),
+        fx.plain(fx.file(0).0, 10)
+    );
 }
 
 /// Key evidence reads the filesystem as the scan does, batched with the metadata partition
@@ -4388,15 +4533,20 @@ fn cut_stream_folder(declared: usize) -> Fx {
         .chain((2..=80).map(|n| stream(n, 1, Some(K1))))
         .collect();
     let mut fx = fixture(&files, declared, &[&[0]]);
+    cut_folder(&mut fx, "/BDMV/STREAM");
+    fx
+}
+
+// Blank the second sector of the file list of the folder at `path`, so the list is cut short.
+fn cut_folder(fx: &mut Fx, path: &str) {
     let mut src = fx.source();
     let fs = crate::udf::read_filesystem(&mut src).unwrap();
-    let dir = fs.find_dir("/BDMV/STREAM").unwrap();
+    let dir = fs.find_dir(path).unwrap();
     let first = fs.extents_abs_at(&mut src, dir.meta_lba).unwrap()[0].lba;
     let at = (fs.metadata_start() + first - fs.partition_start() + 1) as usize * 2048;
     fx.img.image[at..at + 2048].fill(0);
     let fs = crate::udf::read_filesystem(&mut fx.source()).unwrap();
-    assert!(fs.cut_short(fs.find_dir("/BDMV/STREAM").unwrap()).is_some());
-    fx
+    assert!(fs.cut_short(fs.find_dir(path).unwrap()).is_some());
 }
 
 // Both decrypted-image readers of `set` refuse `fx` with a read error.
@@ -4872,4 +5022,54 @@ fn a_keyless_set_with_no_file_list_keeps_the_title_grid() {
         file_grid_spans(&title, &mut src),
         [(1000, 4, 1000), (2000, 8, 1999)]
     );
+}
+
+// An AACS disc whose title-key file was not read: encrypted, with no AACS state.
+fn lose_the_key_file(fx: &mut Fx) {
+    fx.disc.aacs = None;
+    fx.disc.aacs_error = Some(Error::AacsKeyFileUnreadable);
+}
+
+#[test]
+fn an_unreadable_key_file_never_passes_ciphertext() {
+    let mut fx = two_units();
+    lose_the_key_file(&mut fx);
+    let none = KeyRing::none();
+    let mut r = none.title_reader(&fx.disc, 0, fx.source()).unwrap();
+    assert_eq!(code(read(&mut r, &fx, 0, 0, 1)), E7022);
+    let mut w = none.whole_disc_reader(&fx.disc, fx.source(), None).unwrap();
+    let got = read(&mut w, &fx, 0, 0, 1).unwrap();
+    assert!(got.iter().all(|&b| b == 0), "ciphertext passed on");
+    assert_eq!(w.blanked_units(), 1);
+}
+
+#[test]
+fn an_unreadable_key_file_refuses_hddvd_ciphertext_in_a_copy() {
+    let mut fx = media_fx(Media::HdDvd, Some(K1), 1);
+    lose_the_key_file(&mut fx);
+    let none = KeyRing::none();
+    let mut w = none.whole_disc_reader(&fx.disc, fx.source(), None).unwrap();
+    assert_eq!(code(read(&mut w, &fx, 0, 0, MEDIA_UNITS)), E7013);
+}
+
+/// A source that failed on the base content outlives a forensic set that is short, or that
+/// opens neither parity: the refusal is its failure (E7028), not E7026.
+#[test]
+fn a_dead_sources_failure_outlives_an_unusable_forensic_set() {
+    let fx = fmts_fixture();
+    for fmts in [vec![F1], vec![WRONG, WRONG]] {
+        let calls = Calls::default();
+        let mut a = Spec::online(&[K2], &calls);
+        a.who = "a";
+        a.fails = Some(|| Error::KeyServiceUnavailable);
+        let mut b = Spec::online(&[K2], &calls);
+        b.who = "b";
+        b.fmts = fmts;
+        let r = resolve(
+            &fx,
+            KeyScope::Titles(vec![0, 1, 2]),
+            &[Spec::keydb(&[K1], &calls), a, b],
+        );
+        assert_eq!(code(r), E7028);
+    }
 }
