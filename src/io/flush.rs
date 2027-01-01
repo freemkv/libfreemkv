@@ -426,7 +426,14 @@ impl Lost {
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 fn full_or_plain(full: io::Result<()>, plain: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     match full {
-        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::ENODEV)) => plain(),
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::ENOTSUP | libc::ENODEV | libc::ENOTTY)
+            ) =>
+        {
+            plain()
+        }
         r => r,
     }
 }
@@ -581,8 +588,8 @@ mod platform {
         }
 
         // SS-14 fcntl(2) F_FULLFSYNC: "Does the same thing as fsync(2) then asks the drive to
-        // flush all buffered data"; only some filesystems implement it, so ENOTSUP or ENODEV
-        // → fsync.
+        // flush all buffered data"; only some filesystems implement it, so ENOTSUP, ENODEV or
+        // ENOTTY → fsync.
         fn finish(&self, file: &File) -> io::Result<()> {
             let fd = file.as_raw_fd();
             // SAFETY: a valid fd for the call's duration.
