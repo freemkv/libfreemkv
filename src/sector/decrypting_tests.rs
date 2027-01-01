@@ -1622,3 +1622,130 @@ fn a_slipped_unit_that_looks_flagged_is_no_missing_key() {
     got.expect("clear TS needs no key");
     assert!(buf == file, "the file changed");
 }
+
+// A 200,000-sector source of zeros, but for the sectors set.
+struct SparseSource(std::collections::HashMap<u32, Vec<u8>>);
+
+impl SectorSource for SparseSource {
+    fn capacity_sectors(&self) -> u32 {
+        200_000
+    }
+
+    fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], _: bool) -> Result<usize> {
+        let bytes = count as usize * 2048;
+        for (i, sector) in buf[..bytes].chunks_mut(2048).enumerate() {
+            match self.0.get(&(lba + i as u32)) {
+                Some(pack) => sector.copy_from_slice(pack),
+                None => sector.fill(0),
+            }
+        }
+        Ok(bytes)
+    }
+}
+
+// A DVD video pack scrambled under `key`, as `(wire, plain)`; only with `crib` can the key
+// be cracked from it.
+fn vob_pack(key: &[u8; 5], crib: bool) -> (Vec<u8>, Vec<u8>) {
+    let mut plain = vec![0u8; 2048];
+    crate::css::dvd_pack_header(&mut plain, 0xE0);
+    plain[0x54..0x59].copy_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55]);
+    for (i, byte) in plain.iter_mut().enumerate().skip(0x59) {
+        *byte = if crib { (i % 4) as u8 } else { (i % 251) as u8 };
+    }
+    let mut wire = plain.clone();
+    crate::css::lfsr::scramble_sector(key, &mut wire);
+    assert!(crate::css::scrambled_at(&wire).is_some());
+    assert_eq!(crate::css::keyless::crack_title_key(&wire).is_some(), crib);
+    (wire, plain)
+}
+
+#[test]
+fn a_scan_that_found_no_key_is_repeated_past_what_it_tried() {
+    let key = [0x07, 0x5A, 0xC3, 0x10, 0x88];
+    let (bare, plain) = vob_pack(&key, false);
+    let (crib, _) = vob_pack(&key, true);
+    let src = SparseSource(
+        [
+            (60_000, bare.clone()),
+            (150_000, bare.clone()),
+            (150_001, crib),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let mut reader = crate::whole_disc::prepare_title(
+        src,
+        &[crate::disc::Extent {
+            start_lba: 0,
+            sector_count: 200_000,
+        }],
+        DecryptKeys::None,
+        crate::sector::read_stage::ReadPolicy::Image { batch: 64 },
+        crate::disc::ContentFormat::DvdPs,
+        false,
+        &crate::ctx::Ctx::default(),
+    )
+    .unwrap();
+    let mut buf = vec![0u8; 2048];
+    reader.read_sectors(60_000, 1, &mut buf, false).unwrap();
+    assert!(buf == bare, "no key is in reach: passed as it is");
+    reader.read_sectors(150_000, 1, &mut buf, false).unwrap();
+    assert!(buf == plain, "the next scan finds the key");
+}
+
+#[test]
+fn a_slip_inside_a_stale_flagged_unit_keeps_its_payload() {
+    use crate::aacs::content::ALIGNED_UNIT_LEN;
+    const PKT: usize = crate::consts::BD_SOURCE_PACKET_BYTES;
+    let mut file = vec![0xFFu8; 40 * ALIGNED_UNIT_LEN];
+    for p in file.chunks_mut(PKT) {
+        p[0] = 0xD1;
+        p[4] = 0x47;
+    }
+    let at = 5 * ALIGNED_UNIT_LEN + 20 * PKT + 50;
+    file.splice(at..at, [0xFF; 3]);
+    file.truncate(40 * ALIGNED_UNIT_LEN);
+    let (got, buf, _) = read_whole_loose(&file);
+    got.unwrap();
+    // The stale flag goes where a header is in place: units 0..5 whole, and unit 5 up to the
+    // slip.
+    let mut want = file.clone();
+    for p in want[..5 * ALIGNED_UNIT_LEN + 21 * PKT].chunks_mut(PKT) {
+        p[0] &= 0x3F;
+    }
+    let changed = (0..want.len()).find(|&i| buf[i] != want[i]);
+    assert_eq!(changed, None, "first byte that differs");
+}
+
+#[test]
+fn the_short_tail_of_a_slipped_file_is_not_blanked() {
+    use crate::aacs::content::ALIGNED_UNIT_LEN;
+    let mut file = vec![0xFFu8; 40 * ALIGNED_UNIT_LEN];
+    for p in file.chunks_mut(crate::consts::BD_SOURCE_PACKET_BYTES) {
+        p[0] = 0x11;
+        p[4] = 0x47;
+    }
+    let at = 12 * ALIGNED_UNIT_LEN + 50;
+    file.splice(at..at, [0xFF; 100]);
+    file.resize(121 * 2048, 0);
+
+    let (got, buf, blanked) = read_whole_loose(&file);
+    got.unwrap();
+    assert!(buf == file, "read whole: the file changed");
+    assert_eq!(blanked, 0);
+
+    // The tail in a read of its own, after one that ended off the grid.
+    let opts = StageOptions {
+        raw: false,
+        keys: None,
+        ctx: Default::default(),
+    };
+    let src = crate::test_util::MemSource::new(file.clone());
+    let mut stage = DecryptingSectorSource::new(src, Keying::detect(opts));
+    let mut buf = vec![0u8; file.len()];
+    let (head, tail) = buf.split_at_mut(120 * 2048);
+    stage.read_sectors(0, 120, head, false).unwrap();
+    stage.read_sectors(120, 1, tail, false).unwrap();
+    assert!(buf == file, "read apart: the file changed");
+    assert_eq!(stage.blanked_units(), 0);
+}

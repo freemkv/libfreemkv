@@ -939,3 +939,14 @@ fn read_encrypted_units_samples_past_an_images_bad_range() {
     let got = read_encrypted_units(&mut src, &title_at(1000, 600), 3);
     assert_eq!(got.len(), 3, "later probes are still sampled");
 }
+
+#[test]
+fn a_clear_title_is_sampled_thinly() {
+    let mut src = LoggedSource::new();
+    let extents: Vec<_> = (0..200).map(|i| bd_extent(i * 2000, 400)).collect();
+    let format = crate::disc::ContentFormat::BdTs;
+    let none = |_: &[u8]| false;
+    let out = encrypted_units_until(&mut src, &extents, format, 8, &[], None, &none);
+    assert!(out.is_empty());
+    assert!(src.reads.len() <= 256, "{} reads", src.reads.len());
+}

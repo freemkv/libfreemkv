@@ -76,7 +76,12 @@ impl Piece {
     // Whether one title plays both: only then may one lend the other samples (SG23), or one
     // answer cover both (KS-10).
     pub(crate) fn shares_title(&self, other: &Piece) -> bool {
-        self.titles.iter().any(|t| other.titles.contains(t))
+        self.titles.iter().any(|t| {
+            other.titles.iter().any(|o| {
+                super::step();
+                o == t
+            })
+        })
     }
 
     // Unit heads on the piece's grid, as (first head, unit count) per span. A unit that
@@ -507,6 +512,7 @@ impl TitleRangeIndex {
                 }
                 let block = &self.ranges[lo..hi.min(lo + TITLE_INDEX_BLOCK)];
                 for (i, (s, e, titles)) in block.iter().enumerate() {
+                    super::step();
                     // Each range gives its titles once, however many extents touch it.
                     if *s < b && a < *e && taken.insert(lo + i) {
                         t.extend_from_slice(titles);

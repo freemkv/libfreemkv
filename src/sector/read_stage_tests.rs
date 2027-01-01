@@ -1460,3 +1460,83 @@ fn a_recover_skip_names_the_lba_that_failed() {
     assert_eq!(*seen.lock().unwrap(), vec![39]);
     assert_eq!(walk.loss().bytes(), 21 * 2048);
 }
+
+// ILLEGAL REQUEST, LOGICAL BLOCK ADDRESS OUT OF RANGE.
+fn out_of_range(lba: u32) -> Error {
+    Error::DiscRead {
+        sector: u64::from(lba),
+        status: Some(crate::scsi::SCSI_STATUS_CHECK_CONDITION),
+        sense: Some(crate::scsi::ScsiSense {
+            sense_key: 5,
+            asc: 0x21,
+            ascq: 0,
+        }),
+    }
+}
+
+// Each sector's fill byte, never zero.
+fn mark(lba: u32) -> u8 {
+    (lba % 251) as u8 + 1
+}
+
+// Every read touching a sector in `bad` (`[start, end)`) is refused as out of range.
+struct RefusedSpan {
+    bad: (u64, u64),
+}
+
+impl SectorSource for RefusedSpan {
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        _recovery: bool,
+    ) -> crate::error::Result<usize> {
+        let (at, end) = (u64::from(lba), u64::from(lba) + u64::from(count));
+        if at < self.bad.1 && self.bad.0 < end {
+            return Err(out_of_range(lba));
+        }
+        let bytes = usize::from(count) * 2048;
+        for (i, sector) in buf[..bytes].chunks_mut(2048).enumerate() {
+            sector.fill(mark(lba.wrapping_add(i as u32)));
+        }
+        Ok(bytes)
+    }
+}
+
+// A `skip_errors` live walk over `src` for `extents` (`(start, sectors)`).
+fn skipping_live(src: Box<dyn SectorSource>, extents: &[(u32, u32)]) -> LiveRead {
+    let title = DiscTitle {
+        extents: extents
+            .iter()
+            .map(|&(start_lba, sector_count)| crate::disc::Extent {
+                start_lba,
+                sector_count,
+            })
+            .collect(),
+        ..DiscTitle::empty()
+    };
+    let mut s = LiveRead::new(
+        src,
+        title,
+        crate::decrypt::DecryptKeys::None,
+        32,
+        ContentFormat::BdTs,
+        false,
+        &Ctx::default(),
+    )
+    .expect("stream");
+    s.skip_errors = true;
+    s
+}
+
+#[test]
+fn an_extent_past_the_discs_end_ends_the_walk() {
+    let src = RefusedSpan {
+        bad: (100, u64::MAX),
+    };
+    let mut s = skipping_live(Box::new(src), &[(0, 0xFFFF_FFF0)]);
+    let ended = (0..1000).any(|_| !s.fill_extents().expect("skipped, not failed"));
+    assert!(ended, "still walking after 1000 fills");
+    assert_eq!(s.lost_bytes, (0xFFFF_FFF0u64 - 100) * 2048);
+}

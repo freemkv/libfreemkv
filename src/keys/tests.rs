@@ -4510,3 +4510,229 @@ fn a_title_stop_names_the_disc_by_its_derived_hash() {
         other => panic!("expected E7022, got {:?}", other.err()),
     }
 }
+
+#[test]
+fn a_thin_piece_still_lends_its_units() {
+    for declared in [2, 0] {
+        let fx = fixture(
+            &[
+                stream(1, 3, Some(K2)),
+                stream(2, 3, Some(K2)),
+                stream(3, 3, Some(K2)),
+            ],
+            declared,
+            &[&[0, 1], &[1, 2]],
+        );
+        let calls = Calls::default();
+        let set = resolve(
+            &fx,
+            KeyScope::Titles(vec![0, 1]),
+            &[Spec::online(&[K2], &calls)],
+        )
+        .unwrap_or_else(|e| panic!("{declared} declared: refused: {e}"));
+        let asked = calls.of("online");
+        assert_eq!(asked.len(), 1, "{declared} declared");
+        assert!(asked[0].samples >= 8, "{declared} declared");
+        assert!(set.status().keyed >= 2, "{declared} declared");
+    }
+}
+
+// An HD DVD feature of 4098 packs with an NV_PCK every 100 and at each of `navs`: `audio`
+// packs can be checked against a key, the video packs cannot.
+fn hd_windowed_packs(navs: &[(usize, u16)], audio: impl Fn(usize) -> bool) -> Vec<u8> {
+    use crate::aacs::hddvd::tests::{audio_pack, cpi, nav_pack, video_pack};
+    (0..4098usize)
+        .flat_map(|i| match navs.iter().find(|n| n.0 == i) {
+            Some(&(_, ptr)) => nav_pack(&cpi(ptr, i as u32 + 1)),
+            None if i % 100 == 0 => nav_pack(&cpi(1, i as u32 + 1)),
+            None if audio(i) => audio_pack(i as u8 | 1),
+            None => video_pack(i as u8),
+        })
+        .collect()
+}
+
+#[test]
+fn a_damaged_pack_in_two_windows_counts_once() {
+    // Title Key 2's one checkable pack, 2101, lies in the first two proof windows.
+    let packs = hd_windowed_packs(&[(2100, 2), (2110, 1)], |i| {
+        i == 2101 || (i % 3 == 1 && !(2100..2110).contains(&i))
+    });
+    let mut fx = hddvd_fx(
+        packs,
+        2,
+        &[(0, 2100, K1), (2100, 2110, K2), (2110, 4098, K1)],
+    );
+    let at = (fx.file(0).0 as usize + 2101) * 2048;
+    fx.img.image[at + 1800] ^= 1;
+    let calls = Calls::default();
+    let set = resolve(
+        &fx,
+        KeyScope::Titles(vec![0]),
+        &[Spec::keydb(&[K1, K2], &calls)],
+    )
+    .expect("one damaged pack does not refuse the disc");
+    assert_eq!(set.0.key_nums, [1, 2]);
+    assert!(!set.status().best_effort);
+}
+
+// A set over `spans` (`(start, sectors)`), holding nothing else.
+fn ring_over(spans: &[(u32, u32)]) -> KeyRing {
+    let mut i = Inner::empty();
+    i.spans = spans.iter().map(|&(s, n)| (s, n, u64::from(s))).collect();
+    KeyRing(Arc::new(i))
+}
+
+#[test]
+fn extent_cover_is_exact_and_fast() {
+    let ext = |start_lba: u32, sector_count: u32| Extent {
+        start_lba,
+        sector_count,
+    };
+    let ring = ring_over(&[(0, 10), (20, 10), (30, 10), (38, 10)]);
+    assert!(!ring.covers_extents(&[ext(5, 20)]), "a gap");
+    assert!(ring.covers_extents(&[ext(22, 15)]), "adjacent spans");
+    assert!(ring.covers_extents(&[ext(32, 14)]), "overlapping spans");
+    assert!(ring.covers_extents(&[ext(500, 0)]), "an empty extent");
+    let top = ring_over(&[(u32::MAX - 10, 20)]);
+    assert!(top.covers_extents(&[ext(u32::MAX - 10, 20)]));
+
+    let spans: Vec<(u32, u32)> = (0..3000).map(|i| (i * 10, 5)).collect();
+    let extents: Vec<Extent> = spans.iter().map(|&(s, n)| ext(s, n)).collect();
+    let ring = ring_over(&spans);
+    STEPS.with(|n| n.set(0));
+    assert!(ring.covers_extents(&extents));
+    let steps = STEPS.with(Cell::get);
+    assert!(steps <= 3000 * 16, "{steps} comparisons");
+}
+
+// The spans of a keyless one-title set put on the file grid over `src`.
+fn file_grid_spans(title: &DiscTitle, src: &mut dyn SectorSource) -> Vec<UnitSpan> {
+    let set = KeyRing::keyless_for(title, ContentFormat::BdTs);
+    let set = set.on_file_grid(title, src, &Halt::new()).unwrap();
+    set.0.spans.clone()
+}
+
+#[test]
+fn a_keyless_sets_file_list_is_read_in_batched_commands() {
+    let files: Vec<BdFile> = (1..=40).map(|n| stream(n, 1, Some(K1))).collect();
+    let fx = fixture(&files, 1, &[&[0]]);
+    let mut direct = CountingSource::new(fx.source());
+    let direct_log = direct.log();
+    let capacity = direct.capacity_sectors();
+    let fs = crate::udf::read_filesystem_sized(&mut direct, capacity).unwrap();
+    crate::whole_disc::content_files_in(&fs, &mut direct).unwrap();
+
+    let title = &fx.disc.titles[0];
+    let mut counted = CountingSource::new(fx.source());
+    let log = counted.log();
+    let spans = file_grid_spans(title, &mut counted);
+    assert_eq!(spans, file_grid_spans(title, &mut fx.source()));
+    assert!(
+        log.count() * 3 <= direct_log.count(),
+        "{} commands for the file list, the direct walk {}",
+        log.count(),
+        direct_log.count()
+    );
+}
+
+#[test]
+fn no_main_samples_are_read_when_only_a_service_is_asked() {
+    let fx = fixture(
+        &[stream(1, 90, Some(K1)), stream(2, 90, Some(K2))],
+        2,
+        &[&[0], &[1]],
+    );
+    let ctx = crate::ctx::Ctx::new(Halt::new());
+    let scope = KeyScope::Titles(vec![0, 1]);
+    let ev = KeyEvidence::from_disc(&fx.disc, &mut fx.source(), scope, &ctx).unwrap();
+    let mut src = CountingSource::new(fx.source());
+    let log = src.log();
+    let calls = Calls::default();
+    let f = factory(&[Spec::online(&[K1, K2], &calls)]);
+    super::resolve::acquire(
+        &ev,
+        &mut Sampler::new(&mut src),
+        &f,
+        AcquireOptions::default(),
+        &ctx,
+        &FakeClock::default(),
+    )
+    .unwrap();
+    // A main-title sample read is 15 units in one command.
+    let reads = log.reads();
+    assert!(reads.iter().all(|&(_, n)| n != 45), "{reads:?}");
+}
+
+// The FMTS disc with an `/AACS` list long enough that its second sector, blank here, hides
+// the segment table.
+fn cut_aacs_folder() -> Fx {
+    let mut files = vec![
+        stream(1, 10, Some(K1)),
+        BdFile::new("BDMV/STREAM/00002.fmts", 180, Some(K2)),
+        BdFile::new("AACS/IndividualSegment.tbl", 1, None),
+    ];
+    files.extend((0..80).map(|n| BdFile::new(format!("AACS/A_PAD_{n:03}.BIN"), 1, None)));
+    let mut fx = fixture(&files, 2, &[&[0], &[1], &[0, 1]]);
+    fx.disc.format = DiscFormat::Fmts;
+    let mut src = fx.source();
+    let fs = crate::udf::read_filesystem(&mut src).unwrap();
+    let dir = fs.find_dir("/AACS").unwrap();
+    let first = fs.extents_abs_at(&mut src, dir.meta_lba).unwrap()[0].lba;
+    let at = (fs.metadata_start() + first - fs.partition_start() + 1) as usize * 2048;
+    fx.img.image[at..at + 2048].fill(0);
+    let fs = crate::udf::read_filesystem(&mut fx.source()).unwrap();
+    assert!(fs.cut_short(fs.find_dir("/AACS").unwrap()).is_some());
+    fx
+}
+
+#[test]
+fn a_cut_aacs_folder_that_hides_the_segment_table_is_reported() {
+    let fx = cut_aacs_folder();
+    let ctx = crate::ctx::Ctx::new(Halt::new());
+    let (ev, events) = crate::testlog::capture(|| {
+        KeyEvidence::from_disc(&fx.disc, &mut fx.source(), KeyScope::WholeDisc, &ctx)
+    });
+    assert!(ev.unwrap().fmts.is_none(), "the table is hidden");
+    let warns: Vec<_> = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.target == "freemkv::keys")
+        .collect();
+    assert_eq!(warns.len(), 1, "{events:?}");
+    assert!(
+        warns[0].fields.iter().any(|f| f.0 == "sector"),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_source_with_base_keys_but_no_segment_keys_is_no_missing_entry() {
+    use crate::aacs::trace::KeyNode;
+    let fx = fmts_fixture();
+    let calls = Calls::default();
+    let trace = Mutex::new(ResolutionTrace::default());
+    let opts = AcquireOptions {
+        trace: Some(&trace),
+        ..Default::default()
+    };
+    let r = resolve_with(
+        &fx,
+        &mut fx.source(),
+        KeyScope::Titles(vec![2]),
+        &[Spec::keydb(&[K1, K2], &calls)],
+        opts,
+        &FakeClock::default(),
+    );
+    assert_eq!(code(r), E7026);
+    let trace = trace.lock().unwrap();
+    let steps = &trace.keys;
+    assert!(steps[0].path.contains(&KeyNode::FoundUnitKeys), "{steps:?}");
+    assert_eq!(
+        steps.last().unwrap().path,
+        [KeyNode::MatchedDisc, KeyNode::NoDerivableKey],
+        "{steps:?}"
+    );
+    assert!(
+        steps.iter().all(|k| !k.path.contains(&KeyNode::NoEntry)),
+        "{steps:?}"
+    );
+}

@@ -29,6 +29,18 @@ pub use evidence::{KeyEvidence, MediaId, Piece, Sampler};
 #[cfg(test)]
 pub(crate) use resolve::whole_disc_pieces;
 
+// Range comparisons made on this thread.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn step() {
+    #[cfg(test)]
+    STEPS.with(|n| n.set(n.get() + 1));
+}
+
 use crate::aacs::trace::ResolutionTrace;
 use crate::ctx::Ctx;
 use crate::decrypt::{AacsKeyMap, DecryptKeys};
@@ -537,6 +549,7 @@ impl KeyRing {
                 e.start_lba as u64 + e.sector_count as u64,
             );
             for &(s, t) in &spans {
+                step();
                 if s <= at && at < t {
                     at = t;
                 }

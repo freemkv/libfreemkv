@@ -226,3 +226,65 @@ fn many_titles_over_many_files_keep_a_bounded_piece_list() {
             .all(|p| p.rank == 2999 && !p.titles.is_empty())
     );
 }
+
+fn steps_in<T>(f: impl FnOnce() -> T) -> (T, u64) {
+    crate::keys::STEPS.with(|n| n.set(0));
+    let out = f();
+    (out, crate::keys::STEPS.with(std::cell::Cell::get))
+}
+
+#[test]
+fn a_piece_holds_one_slot_per_title() {
+    let titles = [crate::disc::DiscTitle {
+        extents: (0..5000)
+            .map(|i| Extent {
+                start_lba: 0,
+                sector_count: 3 + i,
+            })
+            .collect(),
+        ..crate::disc::DiscTitle::empty()
+    }];
+    let pieces = pieces_of(&titles, &[vec![(0, 3)]], &[0], true, None).unwrap();
+    assert_eq!(pieces[0].titles, [0]);
+    let slots = pieces[0].titles.capacity();
+    assert!(slots <= 8, "{slots} slots held");
+}
+
+#[test]
+fn nested_title_extents_cost_no_scan_per_file() {
+    let titles: Vec<crate::disc::DiscTitle> = (0..400u32)
+        .map(|t| crate::disc::DiscTitle {
+            extents: (0..500)
+                .map(|i| Extent {
+                    start_lba: i,
+                    sector_count: 1_000_000 - t - i,
+                })
+                .collect(),
+            ..crate::disc::DiscTitle::empty()
+        })
+        .collect();
+    let files: Vec<Vec<(u32, u32)>> = (0..100).map(|i| vec![(1000 + i * 3, 3)]).collect();
+    let sel: Vec<usize> = (0..400).collect();
+    let (pieces, steps) = steps_in(|| pieces_of(&titles, &files, &sel, true, None).unwrap());
+    assert!(pieces.iter().all(|p| p.titles.len() == 400));
+    assert!(steps <= 100 * 400 * 20, "{steps} comparisons");
+}
+
+#[test]
+fn sharing_a_title_is_found_in_one_pass() {
+    let piece = |titles: Vec<usize>| Piece {
+        spans: Vec::new(),
+        titles,
+        rank: 0,
+    };
+    let even = piece((0..3000).map(|i| i * 2).collect());
+    let odd = piece((0..3000).map(|i| i * 2 + 1).collect());
+    let (shared, steps) = steps_in(|| even.shares_title(&odd));
+    assert!(!shared);
+    assert!(steps <= 6000, "{steps} comparisons");
+    let mut last = odd.titles.clone();
+    last.push(6000);
+    let mut also = even.titles.clone();
+    also.push(6000);
+    assert!(piece(also).shares_title(&piece(last)));
+}
