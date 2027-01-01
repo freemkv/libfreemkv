@@ -38,6 +38,9 @@ const MAX_TITLE_CHARS: usize = 255;
 // Most memory the clips, chapters, streams and extents of one scan's titles may take. The most a
 // disc can author (2000 playlists of 999 items) needs about 300 MB; a crafted one asks for 100x.
 const MAX_SCAN_BYTES: usize = if cfg!(test) { 4 << 20 } else { 512 << 20 };
+// Most playlist bytes one scan reads: many names can point at one large file. A disc's own
+// playlists are a few MB in all.
+const MAX_PLAYLIST_BYTES: u64 = if cfg!(test) { 4 << 20 } else { 512 << 20 };
 
 /// Per-scan clip memo: each `.clpi` packet count and each clip's stream extents, keyed by
 /// clip_id, plus the STREAM and STREAM/SSIF directories indexed once by name.
@@ -157,6 +160,8 @@ impl Disc {
         // Cleared when a playlist that should be a title is lost or cut: any roster over
         // the rest is unproven.
         let mut complete = true;
+        let mut room = MAX_PLAYLIST_BYTES;
+        let mut omitted = 0usize;
         if let Some(playlist_dir) = udf_fs.find_dir("/BDMV/PLAYLIST") {
             // The entry a path lookup of each name finds (the first of that name).
             let by_name = udf::FileIndex::of(Some(playlist_dir));
@@ -169,6 +174,20 @@ impl Disc {
                     && entry.name.as_bytes()[entry.name.len() - 5..].eq_ignore_ascii_case(b".mpls")
                 {
                     let file = by_name.get(&entry.name).unwrap_or(entry);
+                    // At least a sector each: an empty playlist costs a read too. One over
+                    // the cap is refused by `read_entry` unread.
+                    let sector = crate::consts::SECTOR_BYTES as u64;
+                    let cost = if file.size > udf::MAX_FILE_BYTES {
+                        sector
+                    } else {
+                        file.size.max(sector)
+                    };
+                    let Some(left) = room.checked_sub(cost) else {
+                        complete = false;
+                        omitted += 1;
+                        continue;
+                    };
+                    room = left;
                     let mpls_data = match udf_fs.read_entry(reader, file) {
                         Ok(data) => data,
                         // Not this playlist's fault: a title dropped for it would leave a
@@ -199,6 +218,13 @@ impl Disc {
                     }
                 }
             }
+        }
+        if omitted > 0 {
+            tracing::warn!(
+                target: "freemkv::disc",
+                omitted,
+                "playlists exceed what one scan reads; the rest are not listed"
+            );
         }
         // Polled again AFTER the loop: a cancel raised during the final
         // iteration's reads has nothing left to poll, so without this the

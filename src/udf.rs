@@ -32,7 +32,7 @@ pub(crate) fn descriptor_crc16(data: &[u8]) -> u16 {
 
 // Cap on a single unbounded metadata file read (`read_file`); bounds the allocation a crafted
 // ICB info_length/extent length can force.
-const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 // Cap on a single directory's on-disc data, well above any legitimate BD-ROM
 // directory, so a corrupt 30-bit allocation length can't force a huge alloc.
