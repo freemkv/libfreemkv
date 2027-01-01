@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn parse_token_basic_audio() {
-    let l = parse_token_inner("eng_MLP_", None).unwrap();
+    let l = parse_token("eng_MLP_", &mut UnknownParts::default()).unwrap();
     assert_eq!(l.stream_type, StreamLabelType::Audio);
     assert_eq!(l.language, "eng");
     assert_eq!(l.codec_hint, "TrueHD");
@@ -11,7 +11,7 @@ fn parse_token_basic_audio() {
 
 #[test]
 fn parse_token_basic_subtitle_sdh() {
-    let l = parse_token_inner("eng_SDH_", None).unwrap();
+    let l = parse_token("eng_SDH_", &mut UnknownParts::default()).unwrap();
     assert_eq!(l.stream_type, StreamLabelType::Subtitle);
     assert_eq!(l.language, "eng");
     assert_eq!(l.qualifier, LabelQualifier::Sdh);
@@ -19,20 +19,20 @@ fn parse_token_basic_subtitle_sdh() {
 
 #[test]
 fn parse_token_commentary() {
-    let l = parse_token_inner("eng_MLP_ACOM_", None).unwrap();
+    let l = parse_token("eng_MLP_ACOM_", &mut UnknownParts::default()).unwrap();
     assert_eq!(l.stream_type, StreamLabelType::Audio);
     assert_eq!(l.purpose, LabelPurpose::Commentary);
 }
 
 #[test]
 fn parse_token_descriptive() {
-    let l = parse_token_inner("eng_AC3_ADES_", None).unwrap();
+    let l = parse_token("eng_AC3_ADES_", &mut UnknownParts::default()).unwrap();
     assert_eq!(l.purpose, LabelPurpose::Descriptive);
 }
 
 #[test]
 fn parse_token_with_region() {
-    let l = parse_token_inner("eng_MLP_US_", None).unwrap();
+    let l = parse_token("eng_MLP_US_", &mut UnknownParts::default()).unwrap();
     assert_eq!(l.language, "eng");
     assert_eq!(l.variant, "US");
 }
@@ -42,7 +42,7 @@ fn parse_token_unknown_component_does_not_kill_stream() {
     // Regression: pre-refactor, an unrecognized token part returned
     // None for the whole stream, silently dropping it. New
     // behavior: skip the unknown part, surface what we know.
-    let l = parse_token_inner("eng_MLP_FUTUREFLAG_FOR_", None).unwrap();
+    let l = parse_token("eng_MLP_FUTUREFLAG_FOR_", &mut UnknownParts::default()).unwrap();
     assert_eq!(l.stream_type, StreamLabelType::Audio);
     assert_eq!(l.language, "eng");
     assert_eq!(l.codec_hint, "TrueHD");
@@ -54,13 +54,13 @@ fn parse_token_no_audio_or_subtitle_signal_returns_none() {
     // A token that has only a language and an unknown part with
     // no audio/subtitle classifier should still return None —
     // there's no way to file it as a stream.
-    assert!(parse_token_inner("eng_UNKNOWN_", None).is_none());
+    assert!(parse_token("eng_UNKNOWN_", &mut UnknownParts::default()).is_none());
 }
 
 #[test]
 fn parse_token_rejects_non_lang_prefix() {
-    assert!(parse_token_inner("XX_MLP_", None).is_none());
-    assert!(parse_token_inner("ENG_MLP_", None).is_none()); // uppercase not accepted as ISO 639-2
+    assert!(parse_token("XX_MLP_", &mut UnknownParts::default()).is_none());
+    assert!(parse_token("ENG_MLP_", &mut UnknownParts::default()).is_none()); // uppercase not accepted as ISO 639-2
 }
 
 #[test]
@@ -68,7 +68,7 @@ fn parse_token_dual_type_with_codec_prefers_audio() {
     // `eng_MLP_SDH_` sets the audio codec (MLP) and the subtitle SDH
     // qualifier. Policy: a codec hint wins -> Audio, and codec_hint is
     // preserved rather than discarded.
-    let l = parse_token_inner("eng_MLP_SDH_", None).unwrap();
+    let l = parse_token("eng_MLP_SDH_", &mut UnknownParts::default()).unwrap();
     assert_eq!(l.stream_type, StreamLabelType::Audio);
     assert_eq!(l.codec_hint, "TrueHD");
     assert_eq!(l.qualifier, LabelQualifier::Sdh);
@@ -78,7 +78,7 @@ fn parse_token_dual_type_with_codec_prefers_audio() {
 fn parse_token_solo_forced_is_subtitle() {
     // A token whose only non-language component is FOR must survive as
     // a forced subtitle rather than being dropped.
-    let l = parse_token_inner("eng_FOR_", None).unwrap();
+    let l = parse_token("eng_FOR_", &mut UnknownParts::default()).unwrap();
     assert_eq!(l.stream_type, StreamLabelType::Subtitle);
     assert_eq!(l.language, "eng");
     assert_eq!(l.qualifier, LabelQualifier::Forced);
@@ -95,7 +95,7 @@ fn a_full_subtitle_token_is_never_forced_without_its_own_forced_component() {
         "eng_STRI_",
         "eng_SCOM_",
     ] {
-        let l = parse_token_inner(token, None)
+        let l = parse_token(token, &mut UnknownParts::default())
             .unwrap_or_else(|| panic!("{token} must classify as a subtitle"));
         assert_eq!(l.stream_type, StreamLabelType::Subtitle);
         assert_ne!(
@@ -131,21 +131,21 @@ fn parse_token_components_are_case_insensitive() {
     // Regression for the case-sensitive gate: a lowercase codec/qualifier component must
     // classify identically to uppercase, not fall through to the unknown branch and drop
     // the stream. The ISO 639-2 lang prefix is still required lowercase.
-    let l = parse_token_inner("eng_mlp_", None).unwrap();
+    let l = parse_token("eng_mlp_", &mut UnknownParts::default()).unwrap();
     assert_eq!(l.stream_type, StreamLabelType::Audio);
     assert_eq!(l.codec_hint, "TrueHD");
 
-    let l = parse_token_inner("eng_ac3_acom_", None).unwrap();
+    let l = parse_token("eng_ac3_acom_", &mut UnknownParts::default()).unwrap();
     assert_eq!(l.stream_type, StreamLabelType::Audio);
     assert_eq!(l.purpose, LabelPurpose::Commentary);
     assert_eq!(l.codec_hint, "Dolby Digital");
 
-    let l = parse_token_inner("eng_sdh_", None).unwrap();
+    let l = parse_token("eng_sdh_", &mut UnknownParts::default()).unwrap();
     assert_eq!(l.stream_type, StreamLabelType::Subtitle);
     assert_eq!(l.qualifier, LabelQualifier::Sdh);
 
     // Mixed-case region token still recognized as a variant.
-    let l = parse_token_inner("eng_MLP_us_", None).unwrap();
+    let l = parse_token("eng_MLP_us_", &mut UnknownParts::default()).unwrap();
     assert_eq!(l.variant, "US");
 }
 
@@ -291,7 +291,7 @@ fn assign_labels_falls_back_to_seg_without_fpl() {
 /// Mutation: remove "DDL" from AUDIO_CODECS → DDL falls to unknown branch.
 #[test]
 fn parse_token_ddl_maps_to_dolby_digital_plus() {
-    let l = parse_token_inner("eng_DDL_", None).unwrap();
+    let l = parse_token("eng_DDL_", &mut UnknownParts::default()).unwrap();
     assert_eq!(l.stream_type, StreamLabelType::Audio);
     assert_eq!(l.codec_hint, "Dolby Digital Plus");
 }
@@ -300,7 +300,7 @@ fn parse_token_ddl_maps_to_dolby_digital_plus() {
 /// Mutation: remove "WAV" from AUDIO_CODECS → WAV falls to unknown branch.
 #[test]
 fn parse_token_wav_maps_to_pcm() {
-    let l = parse_token_inner("eng_WAV_", None).unwrap();
+    let l = parse_token("eng_WAV_", &mut UnknownParts::default()).unwrap();
     assert_eq!(l.stream_type, StreamLabelType::Audio);
     assert_eq!(l.codec_hint, "PCM");
 }
@@ -309,7 +309,7 @@ fn parse_token_wav_maps_to_pcm() {
 /// Mutation: remove "SDLG" arm → is_subtitle stays false → None.
 #[test]
 fn parse_token_sdlg_is_subtitle() {
-    let l = parse_token_inner("eng_SDLG_", None).unwrap();
+    let l = parse_token("eng_SDLG_", &mut UnknownParts::default()).unwrap();
     assert_eq!(l.stream_type, StreamLabelType::Subtitle);
     assert_eq!(l.language, "eng");
 }
@@ -318,7 +318,7 @@ fn parse_token_sdlg_is_subtitle() {
 /// Mutation: remove "SCOM" arm → is_subtitle stays false → None.
 #[test]
 fn parse_token_scom_is_subtitle_commentary() {
-    let l = parse_token_inner("eng_SCOM_", None).unwrap();
+    let l = parse_token("eng_SCOM_", &mut UnknownParts::default()).unwrap();
     assert_eq!(l.stream_type, StreamLabelType::Subtitle);
     assert_eq!(l.purpose, LabelPurpose::Commentary);
 }
@@ -327,7 +327,7 @@ fn parse_token_scom_is_subtitle_commentary() {
 /// Mutation: remove "STRI" arm → None.
 #[test]
 fn parse_token_stri_is_subtitle() {
-    let l = parse_token_inner("fra_STRI_", None).unwrap();
+    let l = parse_token("fra_STRI_", &mut UnknownParts::default()).unwrap();
     assert_eq!(l.stream_type, StreamLabelType::Subtitle);
 }
 
@@ -335,7 +335,7 @@ fn parse_token_stri_is_subtitle() {
 /// Mutation: remove "ADLG" → is_audio stays false → None.
 #[test]
 fn parse_token_adlg_is_audio() {
-    let l = parse_token_inner("eng_ADLG_", None).unwrap();
+    let l = parse_token("eng_ADLG_", &mut UnknownParts::default()).unwrap();
     assert_eq!(l.stream_type, StreamLabelType::Audio);
 }
 
@@ -343,7 +343,7 @@ fn parse_token_adlg_is_audio() {
 /// Mutation: remove "ATRI" → is_audio stays false → None.
 #[test]
 fn parse_token_atri_is_audio() {
-    let l = parse_token_inner("eng_ATRI_", None).unwrap();
+    let l = parse_token("eng_ATRI_", &mut UnknownParts::default()).unwrap();
     assert_eq!(l.stream_type, StreamLabelType::Audio);
 }
 
@@ -351,7 +351,7 @@ fn parse_token_atri_is_audio() {
 /// Mutation: remove "TXT" arm → None.
 #[test]
 fn parse_token_txt_is_subtitle() {
-    let l = parse_token_inner("eng_TXT_", None).unwrap();
+    let l = parse_token("eng_TXT_", &mut UnknownParts::default()).unwrap();
     assert_eq!(l.stream_type, StreamLabelType::Subtitle);
 }
 
@@ -359,7 +359,7 @@ fn parse_token_txt_is_subtitle() {
 /// Mutation: change `starts_with("PGSTREAM")` to exact match → PGSTREAM1 fails.
 #[test]
 fn parse_token_pgstream_prefix_is_subtitle() {
-    let l = parse_token_inner("eng_PGSTREAM1_", None).unwrap();
+    let l = parse_token("eng_PGSTREAM1_", &mut UnknownParts::default()).unwrap();
     assert_eq!(l.stream_type, StreamLabelType::Subtitle);
 }
 
@@ -369,7 +369,7 @@ fn parse_token_pgstream_prefix_is_subtitle() {
 fn parse_token_all_regions_recognized() {
     for region in REGIONS {
         let token = format!("eng_MLP_{}_", region);
-        let l = parse_token_inner(&token, None)
+        let l = parse_token(&token, &mut UnknownParts::default())
             .unwrap_or_else(|| panic!("region {region} should parse"));
         assert_eq!(l.variant, *region, "region {} should be in variant", region);
     }
@@ -379,21 +379,21 @@ fn parse_token_all_regions_recognized() {
 /// Mutation: allow length > 3 → "engl_MLP_" parsed as a stream.
 #[test]
 fn parse_token_rejects_four_char_lang() {
-    assert!(parse_token_inner("engl_MLP_", None).is_none());
+    assert!(parse_token("engl_MLP_", &mut UnknownParts::default()).is_none());
 }
 
 /// Spec: lang must be exactly 3 lowercase ASCII letters.
 /// Mutation: allow length < 3 → "en_MLP_" parsed.
 #[test]
 fn parse_token_rejects_two_char_lang() {
-    assert!(parse_token_inner("en_MLP_", None).is_none());
+    assert!(parse_token("en_MLP_", &mut UnknownParts::default()).is_none());
 }
 
 // Spec: an explicit codec token (`AC3`) wins the Audio/Subtitle tiebreak
 // over a bare `SDH` signal. Mutation: flip the tie-break to Subtitle.
 #[test]
 fn parse_token_codec_always_wins_type_tiebreak() {
-    let l = parse_token_inner("eng_AC3_SDH_", None).unwrap();
+    let l = parse_token("eng_AC3_SDH_", &mut UnknownParts::default()).unwrap();
     assert_eq!(l.stream_type, StreamLabelType::Audio);
     assert_eq!(l.codec_hint, "Dolby Digital");
 }
@@ -404,7 +404,7 @@ fn parse_token_codec_always_wins_type_tiebreak() {
 #[test]
 fn parse_token_unknown_is_recorded_by_name() {
     let mut acc = UnknownParts::default();
-    let _ = parse_token_inner("eng_MLP_FUTURETOKEN_", Some(&mut acc));
+    let _ = parse_token("eng_MLP_FUTURETOKEN_", &mut acc);
     assert!(!acc.is_empty(), "unknown component must be recorded");
     assert!(
         acc.seen.contains("FUTURETOKEN"),
@@ -419,7 +419,7 @@ fn parse_token_unknown_is_recorded_by_name() {
 #[test]
 fn parse_token_all_known_records_nothing() {
     let mut acc = UnknownParts::default();
-    let _ = parse_token_inner("eng_MLP_ACOM_US_", Some(&mut acc));
+    let _ = parse_token("eng_MLP_ACOM_US_", &mut acc);
     assert!(acc.is_empty(), "all-known token must record nothing");
 }
 
@@ -688,13 +688,15 @@ fn assign_labels_unclassifiable_token_still_occupies_a_slot() {
 // branch and the whole stream is silently dropped.
 #[test]
 fn parse_token_dub_is_a_forced_narrative_subtitle() {
-    let l = parse_token_inner("jpn_DUB_", None).expect("DUB must classify as a subtitle");
+    let l = parse_token("jpn_DUB_", &mut UnknownParts::default())
+        .expect("DUB must classify as a subtitle");
     assert_eq!(l.stream_type, StreamLabelType::Subtitle);
     assert_eq!(l.language, "jpn");
     assert_eq!(l.qualifier, LabelQualifier::Forced);
     assert_eq!(l.purpose, LabelPurpose::Normal);
     // Case-insensitive like every other component.
-    let l = parse_token_inner("jpn_dub_", None).expect("lowercase DUB must classify too");
+    let l = parse_token("jpn_dub_", &mut UnknownParts::default())
+        .expect("lowercase DUB must classify too");
     assert_eq!(l.qualifier, LabelQualifier::Forced);
 }
 
@@ -703,7 +705,7 @@ fn parse_token_dub_is_a_forced_narrative_subtitle() {
 #[test]
 fn parse_token_dub_is_not_reported_as_uncatalogued() {
     let mut acc = UnknownParts::default();
-    let _ = parse_token_inner("jpn_DUB_", Some(&mut acc));
+    let _ = parse_token("jpn_DUB_", &mut acc);
     assert!(acc.is_empty(), "DUB is catalogued, got {:?}", acc.seen);
 }
 
@@ -793,7 +795,7 @@ fn unknown_parts_collapses_a_wall_of_segment_name_collisions() {
     assert_eq!(acc.total, 12);
 }
 
-/// Spec: `stream_token` is `parse_token_inner`'s own entry gate, `{lang3}_{components}`,
+/// Spec: `stream_token` is `parse_token`'s own entry gate, `{lang3}_{components}`,
 /// so the section's `Video Stream 1` / `AR_169` entries never consume a stream slot.
 #[test]
 fn is_stream_token_matches_the_parser_entry_gate() {
@@ -817,7 +819,7 @@ fn is_stream_token_matches_the_parser_entry_gate() {
 #[test]
 fn notice_clip_token_is_recorded_unlabelled_and_takes_a_slot() {
     let mut acc = UnknownParts::default();
-    assert!(parse_token_inner("deu_Warning", Some(&mut acc)).is_none());
+    assert!(parse_token("deu_Warning", &mut acc).is_none());
     assert_eq!(acc.seen.iter().collect::<Vec<_>>(), ["WARNING"]);
 
     let mut acc = UnknownParts::default();

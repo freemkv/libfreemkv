@@ -1653,7 +1653,7 @@ mod gap_fill_tests;
 #[path = "mod_apply_tests.rs"]
 mod apply_tests;
 
-// ── fill_gaps_from_mpls: no-op-when-nothing-added hardening ────────────────
+// ── merge_mpls_floor and label sorting ────────────────────────────────────
 
 #[cfg(test)]
 #[path = "mod_fill_gaps_sort_tests.rs"]

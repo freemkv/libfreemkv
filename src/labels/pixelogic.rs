@@ -202,7 +202,7 @@ fn assign_labels(strings: &[String], unknown: &mut UnknownParts) -> Vec<StreamLa
             continue;
         }
 
-        if let Some(label) = parse_token_inner(s, Some(&mut *unknown)) {
+        if let Some(label) = parse_token(s, unknown) {
             domain = label.stream_type;
             match label.stream_type {
                 StreamLabelType::Audio => {
@@ -266,7 +266,7 @@ fn stream_token(s: &str) -> Option<(&str, &str)> {
     (lang.len() == 3 && lang.bytes().all(|b| b.is_ascii_lowercase())).then_some((lang, rest))
 }
 
-fn parse_token_inner(s: &str, mut unknown: Option<&mut UnknownParts>) -> Option<StreamLabel> {
+fn parse_token(s: &str, unknown: &mut UnknownParts) -> Option<StreamLabel> {
     let (lang, rest) = stream_token(s)?;
 
     let mut codec = String::new();
@@ -327,9 +327,7 @@ fn parse_token_inner(s: &str, mut unknown: Option<&mut UnknownParts>) -> Option<
             // whole stream record (pre-refactor `return None` dropped streams over one
             // uncatalogued token). Recorded so the parse downgrades to Medium confidence.
             tracing::debug!(part = ?part, "pixelogic: unrecognized token component, skipping");
-            if let Some(acc) = unknown.as_deref_mut() {
-                acc.record(part);
-            }
+            unknown.record(part);
         }
     }
 

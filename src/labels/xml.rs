@@ -99,12 +99,9 @@ pub fn attr(element: &str, name: &str) -> Option<String> {
 /// handled — the first close encountered wins (this matches the
 /// prior behavior in criterion.rs).
 pub fn text(xml: &str, tag: &str) -> Option<String> {
-    let (_open_end, body_start) = find_open_tag(xml, tag, 0)?;
-    // For self-closing tags, body_start is past `/>` with no content. Detect via
-    // a *byte* comparison: slicing `&xml[..]` two bytes back can land inside a
-    // multi-byte UTF-8 char and panic on untrusted XML; byte indexing never does.
-    let b = xml.as_bytes();
-    if body_start >= 2 && b[body_start - 2] == b'/' && b[body_start - 1] == b'>' {
+    let (start, _) = find_element(xml, tag, 0)?;
+    let (body_start, self_closing) = open_tag_end(xml.as_bytes(), start + 1)?;
+    if self_closing {
         return Some(String::new());
     }
     // Find the matching close tag. Case-insensitive + namespace-aware.
@@ -134,39 +131,8 @@ pub fn find_element(xml: &str, tag: &str, from: usize) -> Option<(usize, usize)>
             i += 1;
             continue;
         }
-        // Found an open tag at offset i. Walk to find the closing `>`
-        // of the open tag itself.
-        let mut j = after_lt;
-        // Skip past the tag name (and optional namespace prefix).
-        while j < bytes.len() && (is_name_char(bytes[j]) || bytes[j] == b':') {
-            j += 1;
-        }
-        // Walk attributes — track quoting state.
-        let mut self_closing = false;
-        while j < bytes.len() {
-            match bytes[j] {
-                b'>' => {
-                    j += 1;
-                    break;
-                }
-                b'/' if j + 1 < bytes.len() && bytes[j + 1] == b'>' => {
-                    self_closing = true;
-                    j += 2;
-                    break;
-                }
-                b'"' | b'\'' => {
-                    let q = bytes[j];
-                    j += 1;
-                    while j < bytes.len() && bytes[j] != q {
-                        j += 1;
-                    }
-                    if j < bytes.len() {
-                        j += 1;
-                    }
-                }
-                _ => j += 1,
-            }
-        }
+        // Found an open tag at offset i.
+        let (j, self_closing) = open_tag_end(bytes, after_lt)?;
         if self_closing {
             return Some((i, j));
         }
@@ -228,21 +194,14 @@ fn find_close_tag(xml: &str, tag: &str, from: usize) -> Option<usize> {
     None
 }
 
-/// Find the open tag of `<tag>` in `xml` starting at `from`. Returns
-/// `(after_open_lt, after_open_gt)` — the offsets are: just past
-/// the `<` of the open tag, and just past the `>` of the open tag.
-fn find_open_tag(xml: &str, tag: &str, from: usize) -> Option<(usize, usize)> {
-    let bytes = xml.as_bytes();
-    let (elem_start, _) = find_element(xml, tag, from)?;
-    let after_lt = elem_start + 1;
-    // Find the `>` that ends the open tag (handling quoted attrs).
-    let mut j = after_lt;
+// The end of the open tag whose `<` is just before `from`: one past its `>`, and whether it
+// closes itself. Quoted attribute values are opaque. None when it never ends.
+fn open_tag_end(bytes: &[u8], from: usize) -> Option<(usize, bool)> {
+    let mut j = from;
     while j < bytes.len() {
         match bytes[j] {
-            b'>' => return Some((after_lt, j + 1)),
-            b'/' if j + 1 < bytes.len() && bytes[j + 1] == b'>' => {
-                return Some((after_lt, j + 2));
-            }
+            b'>' => return Some((j + 1, false)),
+            b'/' if j + 1 < bytes.len() && bytes[j + 1] == b'>' => return Some((j + 2, true)),
             b'"' | b'\'' => {
                 let q = bytes[j];
                 j += 1;
