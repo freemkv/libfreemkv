@@ -3,8 +3,8 @@
 //! Blu-ray discs use UDF 2.50 with metadata partitions. The read sequence
 //! follows pointers through the disc structure: AVDP → VDS → Metadata
 //! Partition → File Set Descriptor → Root Directory ICB → Directory data
-//! → BDMV/PLAYLIST/*.mpls, BDMV/CLIPINF/*.clpi. Each step reads one or two
-//! sectors; no bulk reads needed.
+//! → BDMV/PLAYLIST/*.mpls, BDMV/CLIPINF/*.clpi. Each mount step reads a few
+//! sectors; [`BufferedSectorReader`] batches and prefetches ranges for a scan.
 
 use crate::consts::{SECTOR_BYTES, SECTOR_BYTES_U64};
 use crate::error::{Error, Result};
@@ -1302,7 +1302,8 @@ fn mount(reader: &mut dyn SectorSource, scan: bool, capacity: u32) -> Result<Udf
 
     // Step 3: Parse partition maps from LVD to find metadata partition
     // BD-ROM discs (UDF 2.50) use a metadata partition (Type 2 map with "*UDF Metadata Partition")
-    // The metadata file is stored at lba=0 of the physical partition
+    // The Type 2 map names the block of the Metadata File's File Entry; block 0 of the partition
+    // is the fallback.
     let mut meta_extents: Vec<(u32, u32)> = Vec::new();
     let mut meta_file_entry: Option<u32> = None;
     let mut meta_mirror = None;
