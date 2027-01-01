@@ -930,3 +930,72 @@ fn an_image_tries_every_held_key_after_a_stray_first_unit() {
     );
     assert_eq!(w.blanked_units(), 0);
 }
+
+// ── Blanked counts ──────────────────────────────────────────────────────────
+
+// An HD DVD keyed under K1 whose NV_PCK at pack 10 is then lost: the CPI of pack 0 no
+// longer opens the audio packs after it, and packs 11..=19 are blanked.
+fn hddvd_lost_nav_fx() -> (Fx, KeyRing) {
+    let mut fx = hddvd_fx(&[(1, K1, 60)], &[&[0]]);
+    let calls = Calls::default();
+    let set = resolve(&fx, KeyScope::WholeDisc, &[Spec::keydb(&[K1], &calls)]).unwrap();
+    let at = (fx.file(0).0 as usize + 10) * 2048;
+    fx.img.image[at..at + 2048].fill(0);
+    (fx, set)
+}
+
+#[test]
+fn hddvd_extract_counts_the_bytes_of_blanked_packs() {
+    let (fx, set) = hddvd_lost_nav_fx();
+    let mut src = fx.source();
+    let dest = tempfile::tempdir().unwrap();
+    let opts = crate::disc::ExtractOptions {
+        keys: Some(&set),
+        ..Default::default()
+    };
+    let res = fx
+        .disc
+        .extract_tree(&mut src, dest.path(), &opts, &crate::ctx::Ctx::default())
+        .unwrap();
+    let evo = res
+        .files
+        .iter()
+        .find(|f| f.path.ends_with("FEATURE0.EVO"))
+        .expect("the feature is extracted");
+    assert_eq!(evo.bytes_unreadable, 9 * 2048);
+}
+
+#[test]
+fn hddvd_mux_counts_the_bytes_of_blanked_packs() {
+    use crate::pes::PesSource;
+    let (fx, set) = hddvd_lost_nav_fx();
+    let _serial = crate::sector::prefetched::holder_test_lock();
+    let policy = crate::sector::read_stage::ReadPolicy::Image { batch: 30 };
+    let mut stream = crate::mux::resolve::build_keyed_pipeline(
+        fx.source(),
+        fx.disc.titles[0].clone(),
+        &set,
+        policy,
+        &crate::ctx::Ctx::default(),
+    )
+    .unwrap();
+    while stream.read().expect("damage never fails the mux").is_some() {}
+    assert_eq!(stream.lost_bytes(), 9 * 2048);
+}
+
+// Reads widen to whole units, so two of them can both cover one unit: it is lost once.
+#[test]
+fn a_unit_split_between_two_reads_is_counted_once_when_no_key_opens_it() {
+    let files = [stream(1, 10, Some(K1)), stream(2, 64, Some(K2))];
+    let fx = fixture(&files, 2, &[&[0], &[1]]);
+    let calls = Calls::default();
+    let set = resolve(&fx, KeyScope::WholeDisc, &[Spec::keydb(&[K1], &calls)]).unwrap();
+    let mut w = set.whole_disc_reader(&fx.disc, fx.source(), None).unwrap();
+    let at = fx.unit(1, 0);
+    for (lba, sectors) in [(at, 4u16), (at + 4, 5)] {
+        let mut buf = vec![0xAAu8; usize::from(sectors) * 2048];
+        w.read_sectors(lba, sectors, &mut buf, true).unwrap();
+        assert!(buf.iter().all(|&b| b == 0), "the read at {lba} is blanked");
+    }
+    assert_eq!(w.blanked_units(), 3);
+}

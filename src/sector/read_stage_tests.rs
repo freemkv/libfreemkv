@@ -1375,3 +1375,67 @@ fn a_refused_read_of_one_unit_is_warned_too() {
         .count();
     assert_eq!(warned, 1, "{events:?}");
 }
+
+// A source whose every read fails with the error it builds.
+struct LostDrive(fn() -> Error);
+
+impl crate::sector::SectorSource for LostDrive {
+    fn read_sectors(&mut self, _: u32, _: u16, _: &mut [u8], _: bool) -> Result<usize> {
+        Err((self.0)())
+    }
+    fn capacity_sectors(&self) -> u32 {
+        64
+    }
+}
+
+// A lost drive is a drive error, not a damaged disc, whatever `skip_errors` says.
+#[test]
+fn a_lost_drive_keeps_its_own_error() {
+    use crate::error::{E_DEVICE_NOT_FOUND, E_SCSI_ERROR, error_code};
+    let cases: [(fn() -> Error, u16); 3] = [
+        (
+            || Error::DeviceNotFound {
+                path: "/dev/sg0".into(),
+            },
+            E_DEVICE_NOT_FOUND,
+        ),
+        (
+            || Error::ScsiError {
+                opcode: 0x28,
+                status: 0xFF,
+                sense: None,
+            },
+            E_SCSI_ERROR,
+        ),
+        (
+            || Error::IoError {
+                source: std::io::Error::from_raw_os_error(19),
+            },
+            E_SCSI_ERROR,
+        ),
+    ];
+    for (fail, want) in cases {
+        for skip in [false, true] {
+            let mut s = LiveRead::new(
+                Box::new(LostDrive(fail)),
+                synthetic_title(64),
+                crate::decrypt::DecryptKeys::None,
+                8,
+                ContentFormat::BdTs,
+                false,
+                &Ctx::default(),
+            )
+            .unwrap();
+            s.skip_errors = skip;
+            let e = loop {
+                match s.fill_extents() {
+                    Ok(true) => {}
+                    Ok(false) => panic!("the lost drive read as the end of the title"),
+                    Err(e) => break e,
+                }
+            };
+            assert_eq!(error_code(&e), Some(want), "skip={skip}: {e}");
+            assert_eq!((s.errors, s.lost_bytes), (0, 0), "skip={skip}: {e}");
+        }
+    }
+}

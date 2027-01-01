@@ -2,6 +2,7 @@ use super::*;
 use crate::io::flush::{FlushOps, FlushTiming};
 use std::fs::File;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[test]
 fn a_dir_url_opens_a_tree_sink_and_other_schemes_do_not() {
@@ -159,4 +160,100 @@ fn a_target_sharing_the_partials_identity_is_not_a_collision() {
     sink.published.lock().unwrap().insert(own);
     let r = f.finish();
     assert!(r.is_ok(), "{r:?}");
+}
+
+// A `FlushOps` whose chunk flush takes this long.
+struct SlowChunkOps(Duration);
+
+impl FlushOps for SlowChunkOps {
+    fn chunk(&self, _: &File) -> io::Result<()> {
+        std::thread::sleep(self.0);
+        Ok(())
+    }
+    fn range(&self, _: &File, _: u64, _: u64) -> Option<io::Result<()>> {
+        None
+    }
+    fn finish(&self, _: &File) -> io::Result<()> {
+        Ok(())
+    }
+    fn sample(&self) -> Option<u64> {
+        None
+    }
+}
+
+// `a.bin` of `sink`, its chunk flush taking `chunk`.
+fn slow_tree_file(sink: &TreeSink, chunk: Duration, timing: FlushTiming) -> TreeFile {
+    let mut f = sink.begin(Path::new("a.bin"), 3).unwrap();
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&f.partial)
+        .unwrap();
+    let ops = Arc::new(SlowChunkOps(chunk));
+    f.writer = crate::io::WritebackFile::with_flush_ops(file, ops, timing).unwrap();
+    f
+}
+
+#[test]
+fn a_stop_ends_the_flush_of_a_finished_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let sink = TreeSink::create(dir.path(), false).unwrap();
+    let timing = FlushTiming {
+        stall: Duration::from_secs(4),
+        chunk_min: 1,
+        ..FlushTiming::default()
+    };
+    let mut f = slow_tree_file(&sink, Duration::from_secs(6), timing);
+    let halt = Halt::new();
+    f.writer.set_halt(halt.clone());
+    f.write(b"abc").unwrap();
+    let stop = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        halt.cancel();
+    });
+    let t = Instant::now();
+    let r = f.finish();
+    let took = t.elapsed();
+    stop.join().unwrap();
+    assert!(matches!(r, Err(Error::Halted)), "{r:?}");
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert!(dir.path().join("a.bin.partial").exists());
+}
+
+#[test]
+fn a_sinks_token_reaches_its_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sink = TreeSink::create(dir.path(), false).unwrap();
+    let halt = Halt::new();
+    halt.cancel();
+    sink.set_halt(&halt);
+    let mut f = sink.begin(Path::new("a.bin"), 3).unwrap();
+    f.write(b"abc").unwrap();
+    let r = f.finish();
+    assert!(matches!(r, Err(Error::Halted)), "{r:?}");
+}
+
+// A stalled folder is not asked to remove the file: that could hang too.
+#[test]
+fn a_stalled_write_keeps_the_partial() {
+    let dir = tempfile::tempdir().unwrap();
+    let sink = TreeSink::create(dir.path(), false).unwrap();
+    let timing = FlushTiming {
+        stall: Duration::from_millis(200),
+        chunk_min: 1024,
+        chunk_max: 1024,
+        ..FlushTiming::default()
+    };
+    let mut f = slow_tree_file(&sink, Duration::from_secs(3), timing);
+    let r = (0..8).find_map(|_| f.write(&[0u8; 1024]).err());
+    assert!(matches!(r, Some(Error::SyncTimeout)), "{r:?}");
+    assert!(f.partial.exists(), "the unfinished file is kept");
+}
+
+// An NFS or SMB folder counts bytes where the host counts UTF-16 units.
+#[test]
+fn a_volume_that_counts_bytes_gets_a_name_cut_by_bytes() {
+    let name = format!("{}.m2ts", "\u{4E2D}".repeat(100));
+    let got = fit_component(name, char::len_utf16, |n| n.len() + ".partial".len() > 255);
+    assert!(got.len() <= 247, "{} bytes", got.len());
+    assert!(got.ends_with(".m2ts"), "{got}");
 }

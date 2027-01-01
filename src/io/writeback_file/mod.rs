@@ -54,7 +54,7 @@ fn writeback_chunk_bytes() -> u64 {
 /// A `File` for large sequential writes: it starts writeback as it goes, so dirty pages stay
 /// bounded and [`sync_all`](Self::sync_all) is short. Implements `Write` and `Seek`.
 pub struct WritebackFile {
-    file: File,
+    file: Handle,
     pipeline: WritebackPipeline,
     pos: u64,
     /// Count of position-moving seeks (for the finalize summary). The MKV muxer
@@ -81,6 +81,30 @@ pub struct WritebackFile {
     hinted: bool,
     // A final flush failed: the drive may be stalled, so the reservation stays.
     sync_failed: bool,
+    // Releases the reservation (a seam: a release can fail halfway).
+    release: fn(&File) -> io::Result<()>,
+}
+
+// The wrapped file. `None` only once `Drop` has taken it to close it.
+struct Handle(Option<File>);
+
+impl std::ops::Deref for Handle {
+    type Target = File;
+    fn deref(&self) -> &File {
+        match &self.0 {
+            Some(f) => f,
+            None => unreachable!("taken only by Drop"),
+        }
+    }
+}
+
+impl std::ops::DerefMut for Handle {
+    fn deref_mut(&mut self) -> &mut File {
+        match &mut self.0 {
+            Some(f) => f,
+            None => unreachable!("taken only by Drop"),
+        }
+    }
 }
 
 impl WritebackFile {
@@ -108,7 +132,7 @@ impl WritebackFile {
         flush.note_total(pos.max(meta.as_ref().map_or(0, |m| m.len())));
         let flushable = meta.is_ok_and(|m| m.is_file());
         Ok(Self {
-            file,
+            file: Handle(Some(file)),
             pipeline,
             pos,
             seek_count: 0,
@@ -123,6 +147,7 @@ impl WritebackFile {
             halt: None,
             hinted: false,
             sync_failed: false,
+            release: platform::release,
         })
     }
 
@@ -254,7 +279,7 @@ impl WritebackFile {
         if !std::mem::take(&mut self.hinted) || !clean {
             return;
         }
-        if let Err(e) = platform::release(&self.file) {
+        if let Err(e) = (self.release)(&self.file) {
             tracing::warn!(target: "mux", error = %e, "WritebackFile size-hint reservation kept");
         }
     }
@@ -431,6 +456,9 @@ impl Drop for WritebackFile {
         }
         // Muxers close via `flush` + drop, never `sync_all`: release the reservation here too.
         self.release_reservation();
+        if let Some(file) = self.file.0.take() {
+            self.ops.close(file);
+        }
     }
 }
 
