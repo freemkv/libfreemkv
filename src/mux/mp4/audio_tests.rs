@@ -990,6 +990,7 @@ fn a_dts_es_rear_centre_is_declared() {
     assert_eq!((core.channels, core.channel_layout & 0x0010), (6, 0));
 }
 
+#[test]
 fn eac3_frames_of_fewer_than_six_blocks_are_reported() {
     let mut f = eac3_frame_5_1();
     f[4] = 0x0F; // numblkscod 0: one block; acmod 7, lfeon
