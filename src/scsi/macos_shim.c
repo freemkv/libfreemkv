@@ -1019,6 +1019,13 @@ int shim_media_present(const char *selector) {
         return result;
     }
 
+    // First: a held drive's media node is gone, and its name goes to the next disk attached.
+    if (pthread_mutex_trylock(&g_handle_lock) == 0) {
+        int ours = g_handle.exclusive && g_da_bsd[0] && strcmp(g_da_bsd, selector) == 0;
+        pthread_mutex_unlock(&g_handle_lock);
+        if (ours) return 2;
+    }
+
     CFMutableDictionaryRef matching = IOServiceMatching("IOMedia");
     if (!matching) return -1;
 
@@ -1046,11 +1053,6 @@ int shim_media_present(const char *selector) {
         IOObjectRelease(media);
     }
     IOObjectRelease(iter);
-    // The media node is gone while this process holds the drive.
-    if (found == 0 && pthread_mutex_trylock(&g_handle_lock) == 0) {
-        if (g_handle.exclusive && strcmp(g_da_bsd, selector) == 0) found = 2;
-        pthread_mutex_unlock(&g_handle_lock);
-    }
     return found;
 }
 
