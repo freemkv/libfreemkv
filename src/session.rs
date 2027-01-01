@@ -247,9 +247,9 @@ impl DiscSession {
     /// Fast disc identification — name/format only, no playlist parse. Wraps
     /// [`Disc::identify`].
     pub fn identify(&mut self) -> Result<DiscId> {
-        // Same reachability as `scan`/`acquire_keys`: after `stage_drive_as_reader` or
-        // `take_reader` there is legitimately no usable drive.
-        // A library must not panic from public API, so return typed `DeviceNotReady`.
+        // As for `scan`: after `stage_drive_as_reader` or `take_reader` no drive is left to
+        // identify with (`acquire_keys` still reads through a staged one). A library must not
+        // panic from public API, so return typed `DeviceNotReady`.
         let staged = self.staged;
         let drive = self.drive.as_mut().filter(|_| !staged);
         let drive = drive.ok_or_else(|| Error::DeviceNotReady {
