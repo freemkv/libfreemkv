@@ -1519,9 +1519,22 @@ fn apply_coding_to_track(
     }
 }
 
-// Carry on what the source container declares of a video track: the coded size its resolution
-// bucket only approximates, and its field order.
+// Carry on what the source container declares and the stream's own fields cannot hold: a
+// video track's coded size and field order, an audio track's unusual rate and channel count.
 fn apply_declared(track: &mut MkvTrack, s: &Stream, d: &DeclaredTrack) {
+    if matches!(s, Stream::Audio(_)) {
+        if track.sample_rate <= 0.0
+            && let Some(hz) = d.sample_rate_hz
+        {
+            track.sample_rate = f64::from(hz);
+        }
+        if track.channels == 0
+            && let Some(n) = d.channels
+        {
+            track.channels = n;
+        }
+        return;
+    }
     let Stream::Video(v) = s else { return };
     if let (Some((w, h)), Some(bucket)) = (d.pixels, v.resolution.pixels()) {
         // No display aspect means the bucket's own shape (see `VideoMeta::display_aspect`).
@@ -2985,7 +2998,7 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
     let (mut codec_id, mut lang, mut name) = (String::new(), String::from("eng"), String::new());
     let mut bcp47: Option<String> = None;
     let mut video = VideoMeta::default();
-    // RFC 9559 5.1.4.1.28.3: Channels defaults to 1.
+    // RFC 9559 5.1.4.1.29.3: Channels defaults to 1 (5.1.4.1.29.1: the rate, to 8000 Hz).
     let (mut sr, mut ch, mut forced) = (0.0f64, 1u8, false);
     let mut bit_depth = 0u64;
     let mut flag_default = true; // RFC 9559: FlagDefault defaults to 1.
@@ -3182,6 +3195,13 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
         .into_iter()
         .find(|&hz| (sr - f64::from(hz)).abs() <= f64::from(hz) * 1e-3)
         .map_or(SampleRate::Unknown, SampleRate::from_hz);
+    let audio = ttype == ebml::TRACK_TYPE_AUDIO;
+    let sample_rate_hz =
+        (audio && srs == SampleRate::Unknown && (1.0..=f64::from(u32::MAX)).contains(&sr))
+            .then(|| sr.round() as u32);
+    // 255 stands for "255 or more".
+    let channels =
+        (audio && chs == AudioChannels::Unknown && (1..u8::MAX).contains(&ch)).then_some(ch);
 
     // Map MKV track numbers to BD-TS PIDs, computed in u32 so `0x1100 + (tnum - 2)`
     // can't wrap u16 (a 13-bit PID tops out at 0x1FFF). Only carried track types need one:
@@ -3276,6 +3296,8 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
             default: flag_default,
             pixels,
             field_order,
+            sample_rate_hz,
+            channels,
         },
         decode: enc.frames,
         undecodable: enc.undecodable,
