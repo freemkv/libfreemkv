@@ -218,6 +218,7 @@ fn stream_read_allows_a_sample_of_exactly_max_alloc_bytes() {
         }],
         cursor: 0,
         damage: Damage::default(),
+        unread_fragments: false,
     };
     let frame = rd
         .read()
@@ -250,6 +251,7 @@ fn stream_read_rejects_a_sample_one_byte_over_max_alloc_bytes() {
         }],
         cursor: 0,
         damage: Damage::default(),
+        unread_fragments: false,
     };
     let err = rd.read().unwrap_err();
     assert_eq!(

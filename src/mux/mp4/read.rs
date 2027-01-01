@@ -73,6 +73,8 @@ pub struct Mp4Reader<R: Read + Seek> {
     samples: Vec<SampleRef>,
     cursor: usize,
     damage: Damage,
+    // A fragmented file with no samples in `moov`: `read` errors rather than end cleanly.
+    unread_fragments: bool,
 }
 
 impl<R: Read + Seek> Mp4Reader<R> {
@@ -120,10 +122,10 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 damage.hit(0);
                 continue;
             };
-            let timescale = find_box(mdia, b"mdhd")
+            let stated_timescale = find_box(mdia, b"mdhd")
                 .and_then(mdhd_timescale)
-                .filter(|&t| t != 0) // a crafted mdhd timescale of 0 would divide-by-zero below
-                .unwrap_or(90_000);
+                .filter(|&t| t != 0); // a crafted mdhd timescale of 0 would divide-by-zero below
+            let timescale = stated_timescale.unwrap_or(90_000);
             let language = find_box(mdia, b"mdhd").and_then(mdhd_language);
             let handler = find_box(mdia, b"hdlr").and_then(hdlr_type);
             let Some(minf) = find_box(mdia, b"minf") else {
@@ -206,6 +208,14 @@ impl<R: Read + Seek> Mp4Reader<R> {
                     continue;
                 }
             };
+
+            if stated_timescale.is_none() {
+                tracing::warn!(
+                    track = track_idx,
+                    "mp4: track states no media timescale, assuming 90 kHz"
+                );
+                damage.hit(0);
+            }
 
             // Per-sample tables. Nothing is expanded until every table is known to cover the
             // track; `stts`/`ctts` need at most one entry per sample.
@@ -315,6 +325,18 @@ impl<R: Read + Seek> Mp4Reader<R> {
             {
                 a.codec = mpeg_audio_layer(&mut file, file_len, offsets[0]).unwrap_or(a.codec);
             }
+            let other =
+                other_description_samples(stsd, find_box(stbl, b"stsc"), &runs).min(n as u64);
+            if other != 0 {
+                // Entries differing only in `btrt` or `colr` count too.
+                tracing::warn!(
+                    track = track_idx,
+                    samples = other,
+                    "mp4: samples use another sample description; the first one's \
+                     configuration is applied"
+                );
+                damage.hit(0);
+            }
             let durations = stts.map(|b| parse_stts(b, n)).unwrap_or_default();
             // Charge the shared limits only for tracks that survive every drop guard.
             bytes_left -= in_file;
@@ -328,9 +350,17 @@ impl<R: Read + Seek> Mp4Reader<R> {
             let track_secs =
                 durations.iter().map(|&d| d as u64).sum::<u64>() as f64 / timescale as f64;
             title.duration_secs = title.duration_secs.max(track_secs);
-            let ctts = find_box(stbl, b"ctts")
-                .map(|b| parse_ctts(b, n))
-                .unwrap_or_default();
+            let ctts_box = find_box(stbl, b"ctts");
+            let ctts = ctts_box.map(|b| parse_ctts(b, n)).unwrap_or_default();
+            if ctts_box.is_some() && ctts.len() < n {
+                tracing::warn!(
+                    track = track_idx,
+                    offsets = ctts.len(),
+                    samples = n,
+                    "mp4: ctts does not cover every sample, assuming no offset for the rest"
+                );
+                damage.hit(0);
+            }
             let sync = find_box(stbl, b"stss").map(parse_stss);
 
             // ticks → ns, saturating: a crafted tiny timescale + huge stts deltas can
@@ -380,6 +410,17 @@ impl<R: Read + Seek> Mp4Reader<R> {
             track_idx += 1;
         }
 
+        let mut unread_fragments = false;
+        if find_box(&moov, b"mvex").is_some() {
+            if samples.is_empty() {
+                tracing::warn!("mp4: fragmented file; samples in moof boxes are not read");
+                unread_fragments = true;
+            } else {
+                tracing::warn!("mp4: mvex present; any samples in moof boxes are not read");
+                damage.hit(0);
+            }
+        }
+
         // A file with nothing but unknown codecs is not one this reader can read.
         if !title.streams.iter().any(is_known) {
             return Err(crate::error::Error::Mp4Invalid.into());
@@ -397,6 +438,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
             samples,
             cursor: 0,
             damage,
+            unread_fragments,
         })
     }
 }
@@ -443,7 +485,11 @@ fn declared_bytes(stbl: &[u8], file_len: u64) -> u64 {
 impl<R: Read + Seek + Send> PesSource for Mp4Reader<R> {
     fn read(&mut self) -> io::Result<Option<PesFrame>> {
         let Some(s) = self.samples.get(self.cursor) else {
-            return Ok(None);
+            return if self.unread_fragments {
+                Err(crate::error::Error::Mp4Invalid.into())
+            } else {
+                Ok(None)
+            };
         };
         self.cursor += 1;
         // `s.size`/`s.offset` come from the untrusted stsz/stco tables; reject a
@@ -1368,6 +1414,43 @@ fn stts_samples(b: &[u8]) -> u64 {
         .chunks_exact(8)
         .take(be32(b, 4) as usize)
         .map(|e| u64::from(be32(e, 0)))
+        .fold(0, u64::saturating_add)
+}
+
+// Whole sample-entry boxes of an `stsd`, at most 64.
+fn stsd_entries(stsd: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut pos = 8;
+    while out.len() < 64 && pos + 8 <= stsd.len() {
+        let size = be32(stsd, pos) as usize;
+        if size < 8 || size > stsd.len() - pos {
+            break;
+        }
+        out.push(&stsd[pos..pos + size]);
+        pos += size;
+    }
+    out
+}
+
+// Samples whose `stsc` run names a sample description unlike the first one.
+fn other_description_samples(
+    stsd: &[u8],
+    stsc_box: Option<&[u8]>,
+    runs: &[(usize, usize, usize, u32)],
+) -> u64 {
+    let Some(stsc_box) = stsc_box else {
+        return 0;
+    };
+    let entries = stsd_entries(stsd);
+    // Compared once: a run per chunk must not mean a comparison per chunk.
+    let other: Vec<bool> = entries.iter().map(|e| Some(e) != entries.first()).collect();
+    runs.iter()
+        .filter(|&&(entry, ..)| {
+            // `parse_stsc` yields only whole 12-byte entries, so the index is in the box.
+            let index = be32(stsc_box, 8 + 12 * entry + 8).max(1) as usize - 1;
+            index != 0 && other.get(index).copied().unwrap_or(true)
+        })
+        .map(|&(_, start, end, per)| ((end - start) as u64).saturating_mul(u64::from(per)))
         .fold(0, u64::saturating_add)
 }
 
