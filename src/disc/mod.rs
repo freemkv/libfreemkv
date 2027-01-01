@@ -2457,8 +2457,7 @@ impl Disc {
     ) -> Result<(udf::BufferedSectorReader<'_, Drive>, udf::UdfFs)> {
         let batch = detect_max_batch_sectors(session.device_path());
         let mut buffered = udf::BufferedSectorReader::new(session, batch);
-        let udf_fs = udf::read_filesystem_sized(&mut buffered, capacity)?;
-        buffered.prefetch(udf_fs.metadata_start(), udf_fs.metadata_sectors())?;
+        let udf_fs = udf::read_filesystem_buffered(&mut buffered, capacity)?;
         Ok((buffered, udf_fs))
     }
 
@@ -2701,8 +2700,7 @@ impl Disc {
     /// file's extents cannot be read: a map that silently omits one is not this map.
     pub fn stream_content_ranges(reader: &mut dyn SectorSource) -> Result<Vec<(u32, u32)>> {
         let mut buffered = udf::BufferedSectorReader::new(reader, DEFAULT_BATCH_SECTORS_OPTICAL);
-        let udf_fs = udf::read_filesystem(&mut buffered)?;
-        buffered.prefetch(udf_fs.metadata_start(), udf_fs.metadata_sectors())?;
+        let udf_fs = udf::read_filesystem_buffered(&mut buffered, 0)?;
         let mut reads = ScanReads::buffered(&mut buffered);
         let scan = Self::stream_file_extents(&mut reads, &udf_fs, FeRereads::new(None));
         let scan = reads.verdict(scan)?;
@@ -2725,8 +2723,7 @@ impl Disc {
         titles: &[usize],
     ) -> Result<Vec<(u32, u32)>> {
         let mut buffered = udf::BufferedSectorReader::new(reader, DEFAULT_BATCH_SECTORS_OPTICAL);
-        let udf_fs = udf::read_filesystem_sized(&mut buffered, self.capacity_sectors)?;
-        buffered.prefetch(udf_fs.metadata_start(), udf_fs.metadata_sectors())?;
+        let udf_fs = udf::read_filesystem_buffered(&mut buffered, self.capacity_sectors)?;
         let mut ranges = udf_fs.non_stream_ranges(&mut buffered)?;
         for &i in titles {
             let t = self.titles.get(i).ok_or(Error::DiscTitleRange {

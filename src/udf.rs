@@ -1175,6 +1175,55 @@ fn read_anchor(reader: &mut dyn SectorSource, capacity: u32) -> Result<(u32, [u8
 // Mounts the volume. A `scan` reads leaf file sizes and takes the recorded backups; a mount for
 // renaming does neither. A backup anchor needs the source's size, so `capacity` 0 tries none.
 fn mount(reader: &mut dyn SectorSource, scan: bool, capacity: u32) -> Result<UdfFs> {
+    let mut fs = open_volume(reader, scan, capacity)?;
+    fs.read_tree(reader, scan)?;
+    Ok(fs)
+}
+
+/// [`read_filesystem_sized`] over a buffered reader, which then holds the metadata partition: it
+/// is loaded before the tree is walked, so no sector of it is read twice.
+pub(crate) fn read_filesystem_buffered<S: SectorSource + ?Sized>(
+    reader: &mut BufferedSectorReader<'_, S>,
+    capacity: u32,
+) -> Result<UdfFs> {
+    let capacity = match reader.capacity_sectors() {
+        0 => capacity,
+        stated => stated,
+    };
+    let mut fs = open_volume(reader, true, capacity)?;
+    reader.prefetch(fs.metadata_start(), fs.metadata_sectors())?;
+    fs.read_tree(reader, true)?;
+    Ok(fs)
+}
+
+impl UdfFs {
+    // Reads the root directory and the tree below it. A `scan` reads leaf file sizes too.
+    fn read_tree(&mut self, reader: &mut dyn SectorSource, scan: bool) -> Result<()> {
+        // Pre-seed visited with the root ICB so that any FID pointing back to it is detected
+        // as a cycle immediately.
+        let root_lba = self.root.meta_lba;
+        let key = ((self.meta.start() as u64) << 32) | root_lba as u64;
+        let mut visited: HashSet<u64> = HashSet::from([key]);
+        let mut incomplete = Vec::new();
+        self.root = walk_directory(
+            reader,
+            &mut 0,
+            &self.meta,
+            root_lba,
+            "",
+            0,
+            &mut 0usize,
+            &mut visited,
+            scan,
+            &mut incomplete,
+        )?;
+        self.incomplete = incomplete;
+        Ok(())
+    }
+}
+
+// The mount up to the tree: the volume structures and the root directory's ICB.
+fn open_volume(reader: &mut dyn SectorSource, scan: bool, capacity: u32) -> Result<UdfFs> {
     // Step 1: Anchor Volume Descriptor Pointer
     let (anchor, avdp) = read_anchor(reader, capacity)?;
     let mut mount_ranges = vec![(anchor, 1)];
@@ -1469,25 +1518,13 @@ fn mount(reader: &mut dyn SectorSource, scan: bool, capacity: u32) -> Result<Udf
     // long_ad = extent_length(4) + extent_location: lba(4) + part_ref(2) + impl_use(6)
     let root_lba = u32::from_le_bytes([fsd[404], fsd[405], fsd[406], fsd[407]]);
 
-    // Step 5: Read root directory and build file tree.
-    // Pre-seed visited with the root ICB so that any FID pointing back to
-    // root_lba is detected as a cycle immediately.
-    let root_icb_key = ((meta.start() as u64) << 32) | root_lba as u64;
-    let mut visited: HashSet<u64> = HashSet::from([root_icb_key]);
-    let mut incomplete = Vec::new();
-    let root = walk_directory(
-        reader,
-        &mut 0,
-        &meta,
-        root_lba,
-        "",
-        0,
-        &mut 0usize,
-        &mut visited,
-        scan,
-        &mut incomplete,
-    )?;
-
+    let root = DirEntry {
+        name: String::new(),
+        is_dir: true,
+        meta_lba: root_lba,
+        size: 0,
+        entries: Vec::new(),
+    };
     let metadata_sectors = (metadata_size_bytes as u64).div_ceil(SECTOR_BYTES_U64) as u32;
 
     Ok(UdfFs {
@@ -1499,7 +1536,7 @@ fn mount(reader: &mut dyn SectorSource, scan: bool, capacity: u32) -> Result<Udf
         meta_file_lba: meta_file_entry,
         meta_mirror,
         mount_ranges,
-        incomplete,
+        incomplete: Vec::new(),
     })
 }
 
@@ -2275,6 +2312,8 @@ struct PrefetchLoad {
     hb: crate::progress::Heartbeat,
     // Commands in a row that failed at the bus.
     bus_faults: u8,
+    // Runs held before this load: sorted and disjoint.
+    known: usize,
 }
 
 // A hanging range in a joined command fails with it and then alone, so two there already make
@@ -2354,49 +2393,33 @@ impl<S: SectorSource + ?Sized> BufferedSectorReader<'_, S> {
         }
     }
 
-    /// Pre-read a contiguous range of sectors into the sliding cache.
+    /// Pre-read a contiguous range of sectors into the permanent cache.
     /// Used to bulk-load the UDF metadata partition so subsequent reads are instant.
     /// A failed batch ends the prefetch (the reads fall back to the sliding window);
     /// a Stop is returned, so the scan never reads on past it (§2.8).
     pub(crate) fn prefetch(&mut self, start_lba: u32, count: u32) -> crate::error::Result<()> {
-        let count = count.min(MAX_PREFETCH_RUN_SECTORS);
-        // Clamp to u32 LBA space: `start_lba` is an unconstrained disc Uint32, so a
-        // partition near the top overflowed `start_lba + offset` below (debug panic;
-        // release wrap filled the cache with the wrong region). Unaddressable anyway.
-        let count = count.min(u32::MAX - start_lba);
-        let total = count as usize * SECTOR_BYTES;
-        self.cache.resize(total, 0);
-        let mut offset = 0u32;
-        let mut halted = false;
-        while offset < count {
-            let batch = (count - offset).min(self.batch as u32) as u16;
-            let buf_off = offset as usize * SECTOR_BYTES;
-            match self.inner.read_sectors(
-                start_lba + offset,
-                batch,
-                &mut self.cache[buf_off..buf_off + batch as usize * SECTOR_BYTES],
-                true,
-            ) {
-                Ok(n) => {
-                    // A short transfer holds only the sectors it states.
-                    let got = ((n / SECTOR_BYTES) as u32).min(batch as u32);
-                    offset += got;
-                    if got < batch as u32 {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    halted = matches!(e, crate::error::Error::Halted);
-                    break;
-                }
-            }
+        // `start_lba` is an unconstrained disc Uint32: the end stays in LBA space.
+        let end = clamped_end(start_lba, count.min(MAX_PREFETCH_RUN_SECTORS));
+        let mut load = self.prefetch_load(u64::from(end - start_lba));
+        let outcome = self.prefetch_run(start_lba, end, &mut load);
+        self.prefetched.sort_unstable_by_key(|r| r.start);
+        self.merge_overlapping_runs();
+        match outcome {
+            PrefetchEnd::Halted => Err(crate::error::Error::Halted),
+            _ => Ok(()),
         }
-        self.cache_start = start_lba;
-        self.cache_sectors = offset;
-        if halted {
-            return Err(crate::error::Error::Halted);
+    }
+
+    // The state of a load of `total` sectors into the permanent cache.
+    fn prefetch_load(&self, total: u64) -> PrefetchLoad {
+        PrefetchLoad {
+            cached: self.prefetched.iter().map(|r| r.sectors() as u64).sum(),
+            done: 0,
+            total,
+            hb: crate::progress::Heartbeat::new("udf_prefetch"),
+            bus_faults: 0,
+            known: self.prefetched.len(),
         }
-        Ok(())
     }
 
     /// Pre-read multiple sector ranges into the permanent prefetch cache, capped at
@@ -2406,13 +2429,7 @@ impl<S: SectorSource + ?Sized> BufferedSectorReader<'_, S> {
     /// next read reports it. Any other failed command costs the rest of the range it lay in or,
     /// where it covered more than one range's sectors, has each range it covered read alone.
     pub(crate) fn prefetch_ranges(&mut self, ranges: &[(u32, u32)]) -> crate::error::Result<()> {
-        let mut load = PrefetchLoad {
-            cached: self.prefetched.iter().map(|r| r.sectors() as u64).sum(),
-            done: 0,
-            total: ranges.iter().map(|&(_, c)| c as u64).sum(),
-            hb: crate::progress::Heartbeat::new("udf_prefetch"),
-            bus_faults: 0,
-        };
+        let mut load = self.prefetch_load(ranges.iter().map(|&(_, c)| c as u64).sum());
         let mut result = Ok(());
         let mut next = 0;
         'ranges: while let Some(&(start, count)) = ranges.get(next) {
@@ -2482,22 +2499,39 @@ impl<S: SectorSource + ?Sized> BufferedSectorReader<'_, S> {
             }
             load.hb.tick(load.done.min(load.total), load.total);
             let left = (MAX_PREFETCH_SECTORS - load.cached) as u32;
-            // `prefetch` may have read these already: copy them, do not ask the drive again.
-            let held = self.window_from(lba, end.min(lba.saturating_add(left)));
+            // Sectors already here are copied, not asked of the drive again.
+            let window = self.window_from(lba, end.min(lba.saturating_add(left)));
+            let in_window = !window.is_empty();
+            let held = if in_window {
+                window
+            } else {
+                self.run_from(load.known, lba, end)
+            };
             if !held.is_empty() {
                 let n = (held.len() / SECTOR_BYTES) as u32;
                 data.extend_from_slice(held);
-                load.cached += u64::from(n);
+                // A held run's sectors are counted already, and the merge drops one copy.
+                if in_window {
+                    load.cached += u64::from(n);
+                }
                 load.done += u64::from(n);
                 lba += n;
                 continue;
             }
-            // Stop a command where the window begins.
+            // Stop a command where the window or a held run begins.
+            let runs = &self.prefetched[..load.known];
+            let to_run = runs
+                .get(runs.partition_point(|r| r.start <= lba))
+                .map_or(u32::MAX, |r| r.start - lba);
             let to_window = match self.cache_start.checked_sub(lba) {
                 Some(d) if d > 0 && self.cache_sectors > 0 => d,
                 _ => u32::MAX,
             };
-            let batch = (end - lba).min(self.batch as u32).min(left).min(to_window) as u16;
+            let batch = (end - lba)
+                .min(self.batch as u32)
+                .min(left)
+                .min(to_window)
+                .min(to_run) as u16;
             let at = data.len();
             data.resize(at + batch as usize * SECTOR_BYTES, 0);
             let got = match self.inner.read_sectors(lba, batch, &mut data[at..], true) {
@@ -2542,6 +2576,24 @@ impl<S: SectorSource + ?Sized> BufferedSectorReader<'_, S> {
             }
             _ => &[],
         }
+    }
+
+    // The bytes of the first `known` runs from `lba` on, short of `end`; empty when none holds it.
+    fn run_from(&self, known: usize, lba: u32, end: u32) -> &[u8] {
+        let runs = &self.prefetched[..known];
+        let Some(run) = runs
+            .partition_point(|r| r.start <= lba)
+            .checked_sub(1)
+            .map(|i| &runs[i])
+        else {
+            return &[];
+        };
+        let at = lba - run.start;
+        if at >= run.sectors() {
+            return &[];
+        }
+        let n = (run.sectors() - at).min(end - lba);
+        &run.data[at as usize * SECTOR_BYTES..(at + n) as usize * SECTOR_BYTES]
     }
 
     fn push_run(&mut self, start: u32, mut data: Vec<u8>) {

@@ -2143,12 +2143,9 @@ fn prefetch_huge_count_is_capped() {
     let mut br = BufferedSectorReader::new(&mut inner, 32);
     // Pass a count that would allocate ~512 MiB if uncapped (262144 sectors).
     br.prefetch(0, 262_144).unwrap();
-    // The cache must be no larger than the cap: 8192 sectors × 2048 bytes.
-    assert!(
-        br.cache.len() <= 8192 * 2048,
-        "prefetch cache exceeded cap: {} bytes",
-        br.cache.len()
-    );
+    // The cache must be no larger than the cap: 8192 sectors.
+    let held: u32 = br.prefetched.iter().map(|r| r.sectors()).sum();
+    assert!(held <= 8192, "prefetch cache exceeded cap: {held} sectors");
 }
 
 // prefetch's start_lba + offset must not overflow past u32::MAX for a disc-declared
@@ -2163,10 +2160,10 @@ fn prefetch_near_u32_max_does_not_overflow() {
     // Nothing read (MapReader serves no sector here), but crucially the
     // walk must never form an LBA above u32::MAX.
     assert!(
-        br.cache_start.checked_add(br.cache_sectors).is_some(),
-        "cache window must stay inside the u32 LBA space: {} + {}",
-        br.cache_start,
-        br.cache_sectors
+        br.prefetched
+            .iter()
+            .all(|r| r.start.checked_add(r.sectors()).is_some()),
+        "cached runs must stay inside the u32 LBA space"
     );
 }
 
