@@ -1589,3 +1589,27 @@ fn a_disc_type_the_drive_never_tells_does_not_end_the_scan() {
     let disc = Disc::scan(&mut rig.drive, &with_hc()).expect("scan");
     assert!(!disc.titles.is_empty());
 }
+
+#[test]
+fn identify_and_a_failed_rescan_leave_the_bus_stage_wired() {
+    use crate::sector::bus_removal::BusStage;
+    let mut rig = Rig::new(bd_disc(None), |_| {});
+    let wired = || BusStage::from_read_data_key(Some([7; 16]));
+    rig.drive.set_bus_stage(wired());
+    Disc::identify(&mut rig.drive).expect("identify");
+    assert!(matches!(
+        rig.drive.take_bus_stage().0,
+        BusStage::AacsHostKey(_)
+    ));
+
+    rig.drive.set_bus_stage(wired());
+    let halt = crate::halt::Halt::new();
+    halt.cancel();
+    let mut opts = with_hc();
+    opts.halt = Some(halt);
+    assert!(Disc::scan(&mut rig.drive, &opts).is_err());
+    assert!(matches!(
+        rig.drive.take_bus_stage().0,
+        BusStage::AacsHostKey(_)
+    ));
+}

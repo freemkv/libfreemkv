@@ -2413,7 +2413,15 @@ impl Disc {
     /// `opts.halt` is the scan's op token unless the drive has one attached (§2.2).
     pub fn scan(session: &mut Drive, opts: &ScanOptions) -> Result<Self> {
         let mut session = session.alias(opts.halt.as_ref());
-        let disc = Self::scan_live(&mut session, opts)?;
+        // The wired key may be another disc's. A scan that fails leaves it as it was.
+        let wired = session.take_bus_stage();
+        let disc = match Self::scan_live(&mut session, opts) {
+            Ok(disc) => disc,
+            Err(e) => {
+                session.restore_bus_stage(wired);
+                return Err(e);
+            }
+        };
         // LS6: a Stop after the last CDB still ends the scan; no `Disc` is returned.
         session.check_token()?;
         Ok(disc)

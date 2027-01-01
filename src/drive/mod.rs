@@ -147,6 +147,12 @@ pub struct Drive {
     time_scale: u32,
 }
 
+/// A Drive's bus stage and the map that gates it.
+pub(crate) type BusWiring = (
+    crate::sector::bus_removal::BusStage,
+    Option<crate::sector::bus_removal::BusGate>,
+);
+
 /// Whether the unlock or AACS session a Drive counts on is still in force in the drive. It ends
 /// with the drive's power, and sectors read without it can be bus-encrypted and look good.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -326,6 +332,20 @@ impl Drive {
         if self.returned && self.setup == Setup::InPlace && self.has_session() {
             self.setup = Setup::Doubtful;
         }
+    }
+
+    /// Take the bus stage and map off: metadata is never bus-encrypted, and the wired ones may
+    /// be another disc's.
+    pub(crate) fn take_bus_stage(&mut self) -> BusWiring {
+        let passthrough = crate::sector::bus_removal::BusStage::Passthrough;
+        let stage = std::mem::replace(&mut self.bus_stage, passthrough);
+        (stage, self.bus_gate.take())
+    }
+
+    /// Put back what [`take_bus_stage`](Self::take_bus_stage) took.
+    pub(crate) fn restore_bus_stage(&mut self, (stage, gate): BusWiring) {
+        self.set_bus_stage(stage);
+        self.bus_gate = gate;
     }
 
     /// An AACS handshake begins: what happened to the drive before does not touch its session.
