@@ -89,6 +89,7 @@ impl DiscKeys {
         collect(&fs.root, &mut files);
         let mut groups: Vec<Group> = Vec::new();
         let mut pending = Vec::new();
+        let mut kept = 0;
         let mut titles = BTreeMap::new();
         let mut listed = 0usize;
         let mut unlisted = fs.listing_incomplete();
@@ -160,9 +161,16 @@ impl DiscKeys {
             match key_group(&groups, &group, reader, halt, &mut left)? {
                 Keyed::Key(title_key) => group.keys = DecryptKeys::Css { title_key },
                 Keyed::Open { suspect } => group.suspect = suspect,
-                Keyed::Locked { packs, proven, cut } => {
+                Keyed::Locked {
+                    packs,
+                    proven,
+                    cut,
+                    sample,
+                } => {
                     group.suspect = proven;
-                    pending.push((groups.len(), packs, cut));
+                    let sample = sample.filter(|_| kept < KEPT_SAMPLES);
+                    kept += usize::from(sample.is_some());
+                    pending.push((groups.len(), packs, cut, sample));
                 }
             }
             if kind == 0 {
@@ -171,12 +179,15 @@ impl DiscKeys {
             groups.push(group);
         }
         // Every key of the disc is known now, the later groups' too.
-        for (i, packs, cut) in pending {
+        for (i, packs, cut, sample) in pending {
             let group = &groups[i];
-            let sample = match sample_scrambled(reader, &group.spans, halt) {
-                Ok(s) => s,
-                Err(e) if !cut || fatal_read_of(reader, &e) => return Err(e),
-                Err(_) => Vec::new(),
+            let sample = match sample {
+                Some(s) => s,
+                None => match sample_scrambled(reader, &group.spans, halt) {
+                    Ok(s) => s,
+                    Err(e) if !cut || fatal_read_of(reader, &e) => return Err(e),
+                    Err(_) => Vec::new(),
+                },
             };
             let Some(title_key) = first_opening(&groups, group, |k| opens(k, &sample, &packs))
             else {
@@ -491,6 +502,9 @@ const SAMPLE_BATCHES: u32 = 8;
 // `MAX_TRIES`. A key it misses is found when the copy reads the group.
 const MIN_SCAN: u32 = 1024;
 
+// Samples kept for the second look at locked groups (1 MiB each); later ones are read again.
+const KEPT_SAMPLES: usize = 16;
+
 // The first recovered key, in `candidates` order, that `opens` packs of `group`.
 fn first_opening(
     groups: &[Group],
@@ -523,6 +537,8 @@ enum Keyed {
         packs: Vec<u8>,
         proven: bool,
         cut: bool,
+        // Its sample, unless that could not be read.
+        sample: Option<Vec<u8>>,
     },
 }
 
@@ -589,17 +605,18 @@ fn key_group(
         super::CrackOutcome::ScrambledUncracked => true,
     };
     let sample = match sample {
-        Some(s) => s,
+        Some(s) => Some(s),
         None => match sample_scrambled(reader, &group.spans, halt) {
-            Ok(s) => s,
+            Ok(s) => Some(s),
             Err(e) if !cut || fatal_read_of(reader, &e) => return Err(e),
-            Err(_) => Vec::new(),
+            Err(_) => None,
         },
     };
-    if !proven && sample.is_empty() && scan.packs.is_empty() {
+    let judged = sample.as_deref().unwrap_or_default();
+    if !proven && judged.is_empty() && scan.packs.is_empty() {
         return Ok(Keyed::Open { suspect: false });
     }
-    if let Some(key) = first_opening(groups, group, |k| opens(k, &sample, &scan.packs)) {
+    if let Some(key) = first_opening(groups, group, |k| opens(k, judged, &scan.packs)) {
         tracing::info!(
             target: "freemkv::css",
             file = %group.name,
@@ -611,6 +628,7 @@ fn key_group(
         packs: scan.packs,
         proven,
         cut,
+        sample,
     })
 }
 
