@@ -66,7 +66,8 @@ pub struct ExtractResult {
 
 impl ExtractResult {
     /// Total bytes lost. A non-zero value means the extraction is holed; the CLI
-    /// exits non-zero so a script can re-run through the `iso://` multipass path.
+    /// exits non-zero so a script can re-run through the `iso://` multipass path. A file lost
+    /// whole whose size is unknown adds none: `complete` is false then.
     pub fn bytes_lost(&self) -> u64 {
         self.bytes_unreadable
     }
@@ -667,9 +668,8 @@ fn unmapped_file(
     );
     *done_bytes = done_bytes.saturating_add(pf.size);
     *done_unreadable = done_unreadable.saturating_add(pf.size);
-    if pf.size > 0 {
-        ctx.stats.add_skip(pf.size);
-    }
+    // A file of unknown size (its File Entry is damaged) is a loss of no known bytes.
+    ctx.stats.add_skip(pf.size);
     report(ctx, *done_bytes, *done_unreadable, total_bytes);
     let fr = FileResult {
         path: pf.host_rel.clone(),
@@ -777,6 +777,7 @@ fn extract_one_file<S: SectorSource>(
             Ok(walk) => walk,
             Err(e) => return Err(file.abandon(e)),
         };
+        walk.wanted = pf.size - written;
         let loss = walk.loss();
         let mut accounted_loss = 0;
         loop {
@@ -798,12 +799,7 @@ fn extract_one_file<S: SectorSource>(
             {
                 // Unreadable ranges were zero-filled by the extent walk; record the
                 // holes and keep going (no abort).
-                // Past the file's end the walk's zeros are not the file's loss.
-                let lost = if usable < want {
-                    walk.lost_before(usable as u64)
-                } else {
-                    lost.min(usable as u64)
-                };
+                let lost = lost.min(usable as u64);
                 if stopped(file.write(&buf[..usable]))? {
                     return Ok((fr, true));
                 }
