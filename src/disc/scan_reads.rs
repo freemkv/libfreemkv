@@ -29,6 +29,8 @@ pub(crate) struct ScanReads<'a> {
     failed_repeats: u8,
     /// `inner` itself reads a failed single sector a second time.
     repeats_singles: bool,
+    /// Ends the reading at the next read once cancelled.
+    halt: Option<crate::halt::Halt>,
 }
 
 impl<'a> ScanReads<'a> {
@@ -38,6 +40,7 @@ impl<'a> ScanReads<'a> {
             ended: None,
             failed_repeats: 0,
             repeats_singles: false,
+            halt: None,
         }
     }
 
@@ -51,6 +54,12 @@ impl<'a> ScanReads<'a> {
             repeats_singles: true,
             ..Self::new(inner)
         }
+    }
+
+    /// The same reads, ended by a Stop on `halt` too: an image answers no Stop itself.
+    pub(crate) fn with_halt(mut self, halt: Option<&crate::halt::Halt>) -> Self {
+        self.halt = halt.cloned();
+        self
     }
 
     /// `result` of the work done over these reads, or the error that ended them: a step may
@@ -84,6 +93,9 @@ impl<'a> ScanReads<'a> {
         buf: &mut [u8],
         read: impl Fn(&mut dyn SectorSource, &mut [u8]) -> Result<usize>,
     ) -> Result<usize> {
+        if self.ended.is_none() && self.halt.as_ref().is_some_and(|h| h.is_cancelled()) {
+            return Err(self.end(Error::Halted));
+        }
         if let Some(e) = self.refusal() {
             return Err(e);
         }
