@@ -386,8 +386,14 @@ struct ReadState {
     delivered: bool,
     /// Current cluster timestamp in TimestampScale *ticks* (not ms). Combined
     /// with each block's relative tick offset and scaled to nanoseconds via
-    /// `ts_scale_ns`.
-    cluster_ts_ticks: i64,
+    /// `ts_scale_ns`. `None` until this Cluster states it.
+    cluster_ts_ticks: Option<i64>,
+    /// A Cluster has stated its time.
+    timed: bool,
+    /// Blocks ahead of their Cluster's Timestamp, each with its size.
+    untimed: Vec<(u64, Vec<crate::pes::PesFrame>)>,
+    /// Frames and payload bytes in `untimed`.
+    untimed_load: (usize, usize),
     /// TimestampScale in nanoseconds per tick (Matroska INFO/TimestampScale,
     /// default 1_000_000 = 1 ms). Foreign MKVs may use a different scale; the
     /// frame PTS must honour it, not assume milliseconds.
@@ -467,6 +473,8 @@ struct WarnedOnce {
     unknown_additions: bool,
     inflate_budget: bool,
     laced: bool,
+    untimed: bool,
+    unknown_element: bool,
 }
 
 // True the first time only.
@@ -582,6 +590,47 @@ impl ReadState {
              Counted in lost_bytes/errors"
         );
         self.count_lost(missing);
+    }
+
+    // Queue a block's frames, or hold them until their Cluster states its time.
+    fn deliver(&mut self, bytes: u64, frames: Vec<crate::pes::PesFrame>) {
+        if frames.is_empty() {
+            return;
+        }
+        self.recheck = false;
+        // Before any Cluster stated a time there is none to inherit: count from 0.
+        if self.cluster_ts_ticks.is_some() || !self.timed {
+            self.pending.extend(frames);
+            return;
+        }
+        self.untimed_load.0 += frames.len();
+        self.untimed_load.1 += frames.iter().map(|f| f.data.len()).sum::<usize>();
+        self.untimed.push((bytes, frames));
+        if self.untimed_load.0 > MAX_PENDING_FRAMES || self.untimed_load.1 > MAX_PENDING_BYTES {
+            self.lose_untimed();
+        }
+    }
+
+    // The Cluster's time will not come: its blocks have no known time and are lost.
+    fn lose_untimed(&mut self) {
+        let held = std::mem::take(&mut self.untimed);
+        self.untimed_load = (0, 0);
+        if held.is_empty() {
+            return;
+        }
+        if first_time(&mut self.warned.untimed) {
+            tracing::warn!(
+                target: "mux",
+                code = crate::error::E_MKV_SOURCE_INVALID,
+                blocks = held.len(),
+                "mkv read-back: a Cluster states no time; its blocks are left out. Counted in \
+                 lost_bytes/errors"
+            );
+        }
+        for (bytes, _) in held {
+            self.count_lost(bytes);
+        }
+        self.damaged = true;
     }
 
     // Count one lost unit in errors()/lost_bytes().
@@ -1404,7 +1453,10 @@ impl MkvStream {
                 skipped_past_end: false,
                 element: None,
                 delivered: false,
-                cluster_ts_ticks: 0,
+                cluster_ts_ticks: None,
+                timed: false,
+                untimed: Vec::new(),
+                untimed_load: (0, 0),
                 ts_scale_ns,
                 codec_privates,
                 tracks,
@@ -1756,6 +1808,10 @@ impl MkvStream {
         }
         let read = self.read_next();
         if let Mode::Read(rs) = &mut self.mode {
+            // The end or a fault: no Timestamp comes for what still waits.
+            if !matches!(read, Ok(Some(_))) && !read.as_ref().is_err_and(crate::error::is_halt) {
+                rs.lose_untimed();
+            }
             rs.parsed |= matches!(read, Ok(Some(_)));
             match &read {
                 Ok(Some(f)) if !rs.delivered => {
@@ -1865,6 +1921,8 @@ impl MkvStream {
             match id {
                 ebml::CLUSTER => {
                     rs.recheck = false;
+                    rs.lose_untimed();
+                    rs.cluster_ts_ticks = None;
                     rs.cluster_end = (size != u64::MAX).then(|| rs.reader.pos.saturating_add(size));
                     rs.declared_end = rs.declared_end.max(rs.cluster_end);
                     continue;
@@ -1877,7 +1935,19 @@ impl MkvStream {
                     if raw > i64::MAX as u64 {
                         return Err(crate::error::Error::MkvSourceInvalid.into());
                     }
-                    rs.cluster_ts_ticks = raw as i64;
+                    let ticks = raw as i64;
+                    (rs.cluster_ts_ticks, rs.timed) = (Some(ticks), true);
+                    let base = ticks.saturating_mul(rs.ts_scale_ns);
+                    rs.untimed_load = (0, 0);
+                    for (_, frames) in std::mem::take(&mut rs.untimed) {
+                        rs.pending.extend(frames.into_iter().map(|mut f| {
+                            f.pts = f.pts.saturating_add(base);
+                            f
+                        }));
+                    }
+                    if let Some(frame) = rs.pending.pop_front() {
+                        return Ok(Some(frame));
+                    }
                     continue;
                 }
                 ebml::SIMPLE_BLOCK => {
@@ -1889,7 +1959,7 @@ impl MkvStream {
                     }
                     let parsed = parse_block_counted(
                         block,
-                        rs.cluster_ts_ticks,
+                        rs.cluster_ts_ticks.unwrap_or(0),
                         rs.ts_scale_ns,
                         &rs.tracks,
                         None,
@@ -1906,9 +1976,8 @@ impl MkvStream {
                     }
                     let (frames, lost) = parsed?;
                     rs.count_undecoded(&lost);
-                    rs.pending.extend(frames);
+                    rs.deliver(size, frames);
                     if let Some(frame) = rs.pending.pop_front() {
-                        rs.recheck = false;
                         return Ok(Some(frame));
                     }
                     continue;
@@ -1978,7 +2047,7 @@ impl MkvStream {
                         duration_ticks.map(|ticks| ticks.saturating_mul(rs.ts_scale_ns as u64));
                     let parsed = parse_block_counted(
                         block,
-                        rs.cluster_ts_ticks,
+                        rs.cluster_ts_ticks.unwrap_or(0),
                         rs.ts_scale_ns,
                         &rs.tracks,
                         dur_ns,
@@ -2027,18 +2096,17 @@ impl MkvStream {
                     // (meaningful for SimpleBlock only) with the
                     // BlockGroup's authoritative signal.
                     let last = frames.len().saturating_sub(1);
-                    rs.pending
-                        .extend(frames.into_iter().enumerate().map(|(i, mut f)| {
-                            if (discard_padding_ns > 0 && i == last)
-                                || (discard_padding_ns < 0 && i == 0)
-                            {
-                                f.discard_padding_ns = discard_padding_ns;
-                            }
-                            f.keyframe = !has_reference;
-                            f
-                        }));
+                    let frames = frames.into_iter().enumerate().map(|(i, mut f)| {
+                        if (discard_padding_ns > 0 && i == last)
+                            || (discard_padding_ns < 0 && i == 0)
+                        {
+                            f.discard_padding_ns = discard_padding_ns;
+                        }
+                        f.keyframe = !has_reference;
+                        f
+                    });
+                    rs.deliver(size, frames.collect());
                     if let Some(frame) = rs.pending.pop_front() {
-                        rs.recheck = false;
                         return Ok(Some(frame));
                     }
                     continue;
@@ -2086,7 +2154,24 @@ impl MkvStream {
             if let Some(frame) = self.vfw_pts().and_then(super::vfw_pts::VfwPts::pop) {
                 return Ok(Some(frame));
             }
-            let next = self.read_parsed()?;
+            let next = match self.read_parsed() {
+                Ok(next) => next,
+                // The frames read ahead of a fault go out first; a Stop ends at once.
+                Err(e) if !crate::error::is_halt(&e) => {
+                    let waiting = self.vfw_pts().and_then(|v| {
+                        v.finish();
+                        v.pop()
+                    });
+                    let Some(frame) = waiting else {
+                        return Err(e);
+                    };
+                    if let Mode::Read(rs) = &mut self.mode {
+                        rs.held_fault = Some(e);
+                    }
+                    return Ok(Some(frame));
+                }
+                Err(e) => return Err(e),
+            };
             let Some(v) = self.vfw_pts() else {
                 return Ok(next);
             };
