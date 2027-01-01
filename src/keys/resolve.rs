@@ -1931,9 +1931,8 @@ fn resolve_forensic(
             tracing::warn!(target: "freemkv::keys", why, "fmts: forensic keys pending");
             return Ok(Forensic::Pending);
         }
-        super::fmts::Anchor::Missing(failure) => {
-            let failure = failure.or(run.first_failure.take());
-            return Err(failure.unwrap_or(Error::FmtsKeyMissing));
+        super::fmts::Anchor::Missing => {
+            return Err(run.first_failure.take().unwrap_or(Error::FmtsKeyMissing));
         }
     };
     // Every segment must map to a held index key; a hole would fall to the base key.
