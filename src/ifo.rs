@@ -205,8 +205,8 @@ impl DvdTitle {
     /// Some PGCs open with leading cells that are not part of the movie, identified by a
     /// cell-category flagged as a *secondary* piece of an angle/interleave block
     /// ([`CellCategory::is_secondary_block_piece`]). Returns the index of the first
-    /// plain-feature cell; cells before it are dropped from the feature extents. Conservative:
-    /// only ever skips a prefix, never past the last cell or to zero cells.
+    /// other cell: a plain one, or the first cell of an angle block. Conservative: only ever skips
+    /// a prefix, never past the last cell or to zero cells.
     pub fn feature_start_cell(&self) -> usize {
         leading_secondary_cells(&self.cells)
     }
@@ -357,6 +357,8 @@ pub struct DvdSubtitleAttr {
 // ── Constants ───────────────────────────────────────────────────────────────
 
 pub(crate) const VMG_MAGIC: &[u8; 12] = b"DVDVIDEO-VMG";
+// TT_SRPT's sector, relative to VIDEO_TS.IFO (u32, VMGI_MAT).
+pub(crate) const VMG_TT_SRPT_PTR: usize = 0xC4;
 // VMG_CATEGORY is the u32 at 0x22 (libdvdread vmgi_mat_t); its second byte is the region mask.
 const VMG_REGION_MASK_OFFSET: usize = 0x23;
 pub(crate) const VTS_MAGIC: &[u8; 12] = b"DVDVIDEO-VTS";
@@ -475,10 +477,9 @@ pub fn bcd_to_frames(bcd: &[u8]) -> Option<(u64, DvdRate)> {
 /// See [`bcd_to_frames`] for the layout and for why the timecode must be
 /// converted through a frame count rather than read as literal seconds.
 ///
-/// Returns 0.0 for invalid BCD digits rather than erroring, since some
-/// authoring tools produce malformed time fields. When the rate flag is
-/// unspecified the nominal rate is unknowable, so this falls back to reading
-/// H:M:S as literal seconds and ignoring the frame field.
+/// A byte with an invalid BCD digit counts as 0 and the other fields still count, since some
+/// authoring tools write malformed times; only an input under 4 bytes is 0.0 as a whole. Without
+/// a valid rate flag H:M:S is read as literal seconds and the frame field is ignored.
 pub fn bcd_to_secs(bcd: &[u8]) -> f64 {
     match bcd_to_frames(bcd) {
         Some((frames, rate)) => rate.frames_to_secs(frames),
@@ -543,7 +544,7 @@ pub(crate) fn parse_vmg_with(
 
     // The TT_SRPT pointer is at 0xC4 per the DVD-Video VMGI spec.
     // (An informal '62-65' / 0x3E note seen elsewhere is wrong — do not use it.)
-    let tt_srpt_sector = be_u32(vmg_data, 0xC4)?;
+    let tt_srpt_sector = be_u32(vmg_data, VMG_TT_SRPT_PTR)?;
 
     // Read TT_SRPT — it's at the given sector offset relative to the start of VIDEO_TS.IFO.
     // In the IFO file data we already have, sector offsets are relative to the IFO start.
@@ -551,8 +552,7 @@ pub(crate) fn parse_vmg_with(
         .checked_mul(SECTOR_BYTES)
         .ok_or(Error::IfoParse)?;
 
-    // TT_SRPT may be beyond what we read; if so, it's embedded in the file data
-    // (IFO files are typically small, a few sectors). Check bounds.
+    // The whole file was read, so a TT_SRPT past its end does not exist.
     if tt_srpt_offset + 8 > vmg_data.len() {
         return Err(Error::IfoParse);
     }
@@ -1532,7 +1532,7 @@ fn program_first_cell(data: &[u8], pgc: usize, pgn: usize) -> Option<usize> {
 
 /// Parse a single PGC (Program Chain) to extract duration and cells.
 pub(crate) fn parse_pgc(data: &[u8], pgc_offset: usize, chapters: u16) -> Result<DvdTitle> {
-    // PGC needs at least 0xE8 bytes for the cell playback info offset
+    // A PGC needs 0xEA bytes: its last fixed field is the u16 cell playback offset at 0xE8.
     if pgc_offset
         .checked_add(0xEA)
         .is_none_or(|end| end > data.len())

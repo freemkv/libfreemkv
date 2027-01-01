@@ -17,11 +17,8 @@ use crate::udf::UdfFs;
 // ── VMGI management-table byte offsets into VIDEO_TS.IFO (DVD-Video spec) ─────
 // The VMGI_MAT header carries these fixed offsets: per-disc values live at
 // disc-constant offsets.
-const VMGI_MAGIC: &[u8; 12] = b"DVDVIDEO-VMG";
 /// u32 **byte** offset (from the start of VIDEO_TS.IFO) of the First-Play PGC.
 const VMGI_FP_PGC_PTR: usize = 0x84;
-/// u32 **sector** offset (from the start of VIDEO_TS.IFO) of TT_SRPT.
-const VMGI_TT_SRPT_PTR: usize = 0xC4;
 
 /// Within a PGC, the command-table pointer is a u16 at `PGC + 0xE4` giving the
 /// command table's byte offset relative to the PGC start (DVD-Video PGC layout;
@@ -60,10 +57,7 @@ const SET_AND: u8 = 9;
 const SET_OR: u8 = 10;
 const SET_XOR: u8 = 11;
 
-/// Maximum TT_SRPT entries honoured — the DVD-Video 99-title format maximum
-/// (the on-disc count is an untrusted u16). Shared with the IFO parser so the
-/// two can never diverge.
-use crate::ifo::MAX_TT_SRPT_TITLES;
+use crate::ifo::{MAX_TT_SRPT_TITLES, VMG_MAGIC, VMG_TT_SRPT_PTR};
 
 /// The title the First-Play navigation selects, in VMG coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,8 +245,9 @@ fn fp_pre_commands(vmg: &[u8]) -> Option<Vec<[u8; 8]>> {
 /// Parse TT_SRPT into a per-title `(vtsn, vts_ttn)` list indexed by 1-based VMG
 /// title number. This is the mapping `JumpTT` needs: a title number → the VTS
 /// title-set coordinates that identify the corresponding scanned title.
+/// Not `ifo::parse_tt_srpt`, which drops entries: a `JumpTT` names one by its place in the table.
 fn tt_srpt_titles(vmg: &[u8]) -> Option<Vec<(u8, u8)>> {
-    let sector = u32_at(vmg, VMGI_TT_SRPT_PTR)? as usize;
+    let sector = u32_at(vmg, VMG_TT_SRPT_PTR)? as usize;
     let base = sector.checked_mul(SECTOR_BYTES)?;
     let n = (u16_at(vmg, base)? as usize).min(MAX_TT_SRPT_TITLES);
     let entries = base.checked_add(8)?;
@@ -400,7 +395,7 @@ fn run_first_play(cmds: &[[u8; 8]]) -> Option<u8> {
 /// Pure and total: any malformed/hostile input returns `None`, never panics.
 /// This is the harness entry point.
 pub fn resolve_from_vmg(vmg: &[u8]) -> Option<ResolvedTitle> {
-    if vmg.len() < 0xC8 || &vmg[0..12] != VMGI_MAGIC {
+    if vmg.len() < 0xC8 || &vmg[0..12] != VMG_MAGIC {
         return None;
     }
     let cmds = fp_pre_commands(vmg)?;
@@ -410,8 +405,8 @@ pub fn resolve_from_vmg(vmg: &[u8]) -> Option<ResolvedTitle> {
     }
     let titles = tt_srpt_titles(vmg)?;
     let (vtsn, vts_ttn) = titles.get((ttn as usize) - 1).copied()?;
-    if vtsn == 0 {
-        return None; // invalid TT_SRPT entry
+    if vtsn == 0 || vts_ttn == 0 {
+        return None; // invalid TT_SRPT entry, as in ifo::parse_tt_srpt
     }
     Some(ResolvedTitle {
         title: ttn,

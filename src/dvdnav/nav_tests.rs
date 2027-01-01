@@ -10,9 +10,9 @@ fn build_vmgi(pre: &[[u8; 8]], tt_srpt_sector: u32, titles: &[(u8, u8)]) -> Vec<
     let cmd_tbl_rel: u16 = 0x100;
 
     let mut v = vec![0u8; 0x800];
-    v[0..12].copy_from_slice(VMGI_MAGIC);
+    v[0..12].copy_from_slice(VMG_MAGIC);
     v[VMGI_FP_PGC_PTR..VMGI_FP_PGC_PTR + 4].copy_from_slice(&fp_pgc_off.to_be_bytes());
-    v[VMGI_TT_SRPT_PTR..VMGI_TT_SRPT_PTR + 4].copy_from_slice(&tt_srpt_sector.to_be_bytes());
+    v[VMG_TT_SRPT_PTR..VMG_TT_SRPT_PTR + 4].copy_from_slice(&tt_srpt_sector.to_be_bytes());
 
     // FP_PGC: command-table pointer at +0xE4.
     let pgc = fp_pgc_off as usize;
@@ -494,7 +494,7 @@ fn bad_magic_abstains() {
 fn truncated_and_short_inputs_never_panic() {
     // Below the header minimum, and a valid header truncated at every length.
     assert_eq!(resolve_from_vmg(&[]), None);
-    assert_eq!(resolve_from_vmg(VMGI_MAGIC), None);
+    assert_eq!(resolve_from_vmg(VMG_MAGIC), None);
     let full = build_vmgi(&[h("3002000000010000")], 1, &[(2, 1)]);
     for len in 0..full.len() {
         let _ = resolve_from_vmg(&full[..len]);
@@ -506,7 +506,7 @@ fn truncated_and_short_inputs_never_panic() {
 #[test]
 fn overflowing_tt_srpt_sector_abstains() {
     let mut vmgi = build_vmgi(&[h("3002000000010000")], 1, &[(2, 1)]);
-    vmgi[VMGI_TT_SRPT_PTR..VMGI_TT_SRPT_PTR + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+    vmgi[VMG_TT_SRPT_PTR..VMG_TT_SRPT_PTR + 4].copy_from_slice(&u32::MAX.to_be_bytes());
     assert_eq!(resolve_from_vmg(&vmgi), None);
 }
 
