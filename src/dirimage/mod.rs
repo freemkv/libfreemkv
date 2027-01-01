@@ -50,7 +50,7 @@ struct FileRef {
     /// Host mtime at plan time — see `layout::FileNode::mtime` for why size
     /// alone is not enough.
     mtime: Option<std::time::SystemTime>,
-    /// A failed read of it has been warned about.
+    /// A failed open or read of it has been warned about.
     warned: bool,
 }
 
@@ -184,22 +184,16 @@ impl DirImage {
             return Ok(&mut self.open[0].1);
         }
         // A vanished file is a change; name it. Other io errors stay retryable IoError.
-        let changed = |e: std::io::Error| match e.kind() {
-            std::io::ErrorKind::NotFound => Error::DirImageFileChanged {
-                path: self.files[file].disc_path.clone(),
-            },
-            _ => {
-                tracing::warn!(
-                    target: "freemkv::dirimage",
-                    path = %self.files[file].disc_path.escape_debug(),
-                    error = %e,
-                    "folder file cannot be opened"
-                );
-                Error::from(e)
+        let opened = File::open(&self.files[file].host).and_then(|f| Ok((f.metadata()?, f)));
+        let (md, f) = match opened {
+            Ok(opened) => opened,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::DirImageFileChanged {
+                    path: self.files[file].disc_path.clone(),
+                });
             }
+            Err(e) => return Err(self.io_failed(file, e, "folder file cannot be opened")),
         };
-        let f = File::open(&self.files[file].host).map_err(changed)?;
-        let md = f.metadata().map_err(changed)?;
         // Size AND mtime: size alone is content-blind, and VOB placement depends on
         // IFO bytes 0xC0/0xC4 — an IFO rewritten in place keeps its sector-aligned
         // length, so size alone would miss it. mtime only compared if both present.
@@ -259,18 +253,21 @@ impl DirImage {
                     path: self.files[file].disc_path.clone(),
                 })
             }
-            Err(e) => {
-                let f = &mut self.files[file];
-                let seen = std::mem::replace(&mut f.warned, true);
-                let path = f.disc_path.escape_debug();
-                if seen {
-                    tracing::debug!(target: "freemkv::dirimage", path = %path, error = %e, "folder file cannot be read");
-                } else {
-                    tracing::warn!(target: "freemkv::dirimage", path = %path, error = %e, "folder file cannot be read");
-                }
-                Err(Error::from(e))
-            }
+            Err(e) => Err(self.io_failed(file, e, "folder file cannot be read")),
         }
+    }
+
+    // The error for a failed host call on `file`: a warning the first time, then debug.
+    fn io_failed(&mut self, file: usize, e: std::io::Error, what: &'static str) -> Error {
+        let f = &mut self.files[file];
+        let seen = std::mem::replace(&mut f.warned, true);
+        let path = f.disc_path.escape_debug();
+        if seen {
+            tracing::debug!(target: "freemkv::dirimage", path = %path, error = %e, "{what}");
+        } else {
+            tracing::warn!(target: "freemkv::dirimage", path = %path, error = %e, "{what}");
+        }
+        Error::from(e)
     }
 }
 
