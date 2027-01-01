@@ -373,6 +373,25 @@
 - AC-3: a very large packet can no longer replace audio waiting to be written.
 - Damaged or crafted DTS, AC-3, AAC, MPEG audio and video streams made of very small packets no longer take excessive time to read.
 - Repeated oversized video parameter sets are warned about once per track.
+- Blu-ray menus: a bit test in the disc's navigation program was evaluated backwards, which could pick the wrong main title. It now follows the corrected rule.
+- Blu-ray Java menus: jars named by an application's classpath are now found when looking for the main title.
+- A Blu-ray index with only a First Play or Top Menu entry and no numbered titles is read.
+- DVD: when the title table of `VIDEO_TS.IFO` is damaged and its backup is used, chapter names and the First-Play title come from the backup too.
+- DVD: a backup title table that is whole is used even when it lists no more titles than the damaged one.
+- DVD: a title whose cells are missing from the IFO is read from the BUP.
+- A damaged clip information file is reported by the clip audit, not treated as having no streams.
+- A damaged playlist logs each kind of defect once, not once per play item.
+- AACS: an image with a blank `Unit_Key_RO.inf` or MKB now uses the intact copy in `/AACS/DUPLICATE`.
+- AACS: recovering a device key's position uses the configured number of threads and no longer fails when threads cannot be started.
+- AACS 2.1: trying a processing key against an MKB is faster.
+- **DVD: a title or copy of an unencrypted disc is no longer refused because of a few stray scramble bits.** They are passed as they are and logged.
+- DVD whole-disc copy: a menu or title set whose scrambled sectors are few is keyed with the right key of the disc, not refused.
+- **DVD: a key found elsewhere in a file is used only if it fits the sectors in hand**, so they are no longer turned into garbage.
+- DVD: when the title key changes near the end of a read, the sectors after the change are decrypted with the new key.
+- DVD whole-disc copy: one VOB with a damaged file entry no longer stops the copy of all others.
+- DVD whole-disc copy: sectors of a VOB that a damaged folder hides are decrypted when a key fits, else left scrambled and reported. They were decrypted with a wrong key or passed without a word.
+- DVD whole-disc copy of a clear disc starts sooner: the search for keys reads about 100 MB in all, not per title set.
+- DVD: a very fragmented VOB set is no longer refused at half the intended limit, and a crafted disc can no longer keep the key search busy for hours.
 
 ## [1.8.15] — 2026-12-30
 
