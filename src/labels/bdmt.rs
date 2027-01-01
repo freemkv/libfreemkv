@@ -27,6 +27,7 @@ fn cap_text(mut s: String) -> String {
             end -= 1;
         }
         s.truncate(end);
+        s.shrink_to_fit();
     }
     s
 }
@@ -200,7 +201,7 @@ fn decode_entities(s: &str) -> String {
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
-        let decoded = rest.find(';').filter(|&e| e <= 10).and_then(|e| {
+        let decoded = rest.bytes().take(11).position(|b| b == b';').and_then(|e| {
             let c = match &rest[1..e] {
                 "amp" => '&',
                 "lt" => '<',
@@ -233,11 +234,21 @@ fn decode_entities(s: &str) -> String {
     out
 }
 
-/// Disc-authored text as shown and put in file names: control characters (an escape
-/// sequence, a raw newline) dropped, then trimmed.
+/// Disc-authored text as shown and put in file names: a line break or tab becomes a space,
+/// other control characters (an escape sequence) are dropped.
 pub(crate) fn display_text(s: &str) -> String {
-    let kept: String = s.chars().filter(|c| !c.is_control()).collect();
-    kept.trim().to_string()
+    let mut out = String::new();
+    for piece in s.split(['\n', '\r', '\t', '\x0b', '\x0c']) {
+        let kept: String = piece.chars().filter(|c| !c.is_control()).collect();
+        let kept = kept.trim();
+        if !kept.is_empty() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(kept);
+        }
+    }
+    out
 }
 
 /// True for the generic `Blu-ray` some discs (Warner's non-English bdmt files) put where
