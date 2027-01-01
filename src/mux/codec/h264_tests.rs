@@ -2001,6 +2001,7 @@ fn dts_info_scaling_matrix_list_sizes_and_count() {
         frame_mbs_only: true,
         separate_colour_plane: false,
         frame_period_ticks: None,
+        size: Some((16, 16)),
     };
     // Lists 5 (16 entries) and 6 (64 entries): a mis-sized list shifts every later field.
     assert_eq!(info_of(100, 40, &lists(&[5, 6], 8, None)), Some(want(0)));

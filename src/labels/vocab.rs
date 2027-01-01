@@ -398,6 +398,15 @@ pub fn iso639_1_to_iso639_2(code: &str) -> Option<&'static str> {
         .map(|(_, three)| *three)
 }
 
+/// The ISO 639-1 code for an ISO 639-2/T `code`, or `None` when it has none.
+pub(crate) fn iso639_2_to_iso639_1(code: &str) -> Option<&'static str> {
+    let c = code.trim().to_ascii_lowercase();
+    ISO_639_1_TO_2
+        .iter()
+        .find(|(_, three)| *three == c)
+        .map(|(two, _)| *two)
+}
+
 // ── Purpose ──────────────────────────────────────────────────────────────────
 
 /// Classify a free-form English label string into a [`LabelPurpose`].

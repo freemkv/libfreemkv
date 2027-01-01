@@ -749,6 +749,7 @@ impl CodecParser for HevcParser {
                 temporal_id_nesting_flag: 0,
                 max_num_reorder_pics: None,
                 picture_period_ticks: None,
+                size: None,
             }
         });
         // chromaFormat (6 reserved bits set + 2-bit chroma_format_idc)
@@ -813,6 +814,8 @@ struct SpsChroma {
     /// VUI `num_units_in_tick ÷ time_scale` (one picture period) in 90 kHz ticks, when
     /// `vui_timing_info_present_flag` is set.
     picture_period_ticks: Option<i64>,
+    /// Picture size in luma samples after the conformance window; `None` when empty.
+    size: Option<(u32, u32)>,
 }
 
 /// Reorder depth R of an HEVC SPS NAL (2-byte header included):
@@ -937,6 +940,35 @@ fn parse_content_light_level(p: &[u8]) -> Option<ContentLightLevel> {
     })
 }
 
+// H.265 7.4.3.2.1: the window offsets count chroma samples.
+fn conformance_size(
+    (width, height): (u32, u32),
+    [left, right, top, bottom]: [u32; 4],
+    chroma_format_idc: u8,
+) -> Option<(u32, u32)> {
+    let sub_w: u64 = if matches!(chroma_format_idc, 1 | 2) {
+        2
+    } else {
+        1
+    };
+    let sub_h: u64 = if chroma_format_idc == 1 { 2 } else { 1 };
+    let side = |pic: u32, unit: u64, a: u32, b: u32| {
+        u64::from(pic)
+            .checked_sub(unit * (u64::from(a) + u64::from(b)))
+            .filter(|&v| v != 0)
+            .and_then(|v| u32::try_from(v).ok())
+    };
+    Some((
+        side(width, sub_w, left, right)?,
+        side(height, sub_h, top, bottom)?,
+    ))
+}
+
+/// Cropped luma size of an HEVC SPS NAL (2-byte header included).
+pub(crate) fn parse_sps_size(sps: &[u8]) -> Option<(u32, u32)> {
+    parse_sps_chroma(sps)?.size
+}
+
 // Parses chroma_format_idc and bit depths from a stored SPS NAL. Handles
 // emulation-prevention and sub-layer profile_tier_level. `None` if too short
 // or malformed (caller falls back to the 8-bit 4:2:0 default).
@@ -967,14 +999,14 @@ fn parse_sps_chroma(sps: &[u8]) -> Option<SpsChroma> {
         r.skip_bits(1)?;
     }
     // pic_width_in_luma_samples ue(v), pic_height_in_luma_samples ue(v)
-    r.read_ue()?;
-    r.read_ue()?;
-    // conformance_window_flag u(1) + 4× ue(v) if set
+    let pic_width = r.read_ue()?;
+    let pic_height = r.read_ue()?;
+    // conformance_window_flag u(1) + 4× ue(v) if set: left, right, top, bottom
+    let mut window = [0u32; 4];
     if r.read_bit()? == 1 {
-        r.read_ue()?;
-        r.read_ue()?;
-        r.read_ue()?;
-        r.read_ue()?;
+        for offset in &mut window {
+            *offset = r.read_ue()?;
+        }
     }
     // bit_depth_luma_minus8 ue(v), bit_depth_chroma_minus8 ue(v)
     let bit_depth_luma_minus8 = u8::try_from(r.read_ue()?).ok().filter(|&d| d <= 8)?;
@@ -997,6 +1029,7 @@ fn parse_sps_chroma(sps: &[u8]) -> Option<SpsChroma> {
         temporal_id_nesting_flag: temporal_id_nesting_flag as u8,
         max_num_reorder_pics,
         picture_period_ticks,
+        size: conformance_size((pic_width, pic_height), window, chroma_format_idc),
     })
 }
 

@@ -583,6 +583,8 @@ pub(crate) struct SpsDtsInfo {
     /// The nominal frame period, two VUI clock ticks (`2·num_units_in_tick ÷
     /// time_scale`), in 90 kHz ticks when `timing_info_present_flag` is set.
     pub frame_period_ticks: Option<i64>,
+    /// Cropped picture size in luma samples; `None` when the crop leaves nothing.
+    pub size: Option<(u32, u32)>,
 }
 
 // Profiles whose SPS carries chroma_format_idc, bit depths and scaling lists (H.264 §7.3.2.1.1).
@@ -613,8 +615,10 @@ pub(crate) fn parse_sps_dts_info(sps_nal: &[u8]) -> Option<SpsDtsInfo> {
     let constraint_set3 = constraint_flags & 0x10 != 0;
     r.read_ue()?; // seq_parameter_set_id
     let mut separate_colour_plane = false;
+    let mut chroma_format = 1;
     if SPS_CHROMA_PROFILES.contains(&profile_idc) {
         let chroma_format_idc = r.read_ue()?;
+        chroma_format = chroma_format_idc;
         if chroma_format_idc == 3 {
             separate_colour_plane = r.read_bit()? == 1;
         }
@@ -663,10 +667,12 @@ pub(crate) fn parse_sps_dts_info(sps_nal: &[u8]) -> Option<SpsDtsInfo> {
         r.read_bit()?; // mb_adaptive_frame_field_flag
     }
     r.read_bit()?; // direct_8x8_inference_flag
+    // left, right, top, bottom
+    let mut crop = [0u32; 4];
     if r.read_bit()? == 1 {
         // frame_cropping_flag: four ue(v) offsets.
-        for _ in 0..4 {
-            r.read_ue()?;
+        for offset in &mut crop {
+            *offset = r.read_ue()?;
         }
     }
     let vui_present = r.read_bit()? == 1;
@@ -699,7 +705,43 @@ pub(crate) fn parse_sps_dts_info(sps_nal: &[u8]) -> Option<SpsDtsInfo> {
         frame_mbs_only,
         separate_colour_plane,
         frame_period_ticks: vui.frame_period_ticks,
+        size: cropped_size(
+            (width_mbs, frame_height_mbs),
+            crop,
+            if separate_colour_plane {
+                0
+            } else {
+                chroma_format
+            },
+            frame_mbs_only,
+        ),
     })
+}
+
+// H.264 7.4.2.1.1: the crop offsets count chroma samples, and field pairs when interlaced.
+fn cropped_size(
+    (width_mbs, height_mbs): (u32, u32),
+    [left, right, top, bottom]: [u32; 4],
+    chroma_array_type: u32,
+    frame_mbs_only: bool,
+) -> Option<(u32, u32)> {
+    let sub_w: u64 = if matches!(chroma_array_type, 1 | 2) {
+        2
+    } else {
+        1
+    };
+    let sub_h: u64 = if chroma_array_type == 1 { 2 } else { 1 };
+    let unit_y = sub_h * (2 - u64::from(frame_mbs_only));
+    let side = |mbs: u32, unit: u64, a: u32, b: u32| {
+        (u64::from(mbs) * 16)
+            .checked_sub(unit * (u64::from(a) + u64::from(b)))
+            .filter(|&v| v != 0)
+            .and_then(|v| u32::try_from(v).ok())
+    };
+    Some((
+        side(width_mbs, sub_w, left, right)?,
+        side(height_mbs, unit_y, top, bottom)?,
+    ))
 }
 
 /// VUI values [`parse_sps_dts_info`] keeps.

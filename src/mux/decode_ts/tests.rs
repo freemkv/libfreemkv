@@ -887,3 +887,22 @@ fn the_start_up_window_resolves_only_when_unit_r_arrives() {
     assert!(!d.pending());
     assert_eq!(d.pop(), Some(Some(B - 2 * F)));
 }
+
+#[test]
+fn coded_picture_size_reads_the_first_sps() {
+    let sps = H264Sps {
+        height_map_units: 50,
+        ..Default::default()
+    };
+    assert_eq!(
+        coded_picture_size(Codec::H264, &avcc(&sps.nal())),
+        Some((1920, 800))
+    );
+    let sps = hevc_sps(0, &[(1, 0, 0)]);
+    let mut hvcc = vec![0u8; 22];
+    hvcc.extend_from_slice(&[1, 0x21, 0, 1]);
+    hvcc.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+    hvcc.extend_from_slice(&sps);
+    assert_eq!(coded_picture_size(Codec::Hevc, &hvcc), Some((1920, 1080)));
+    assert_eq!(coded_picture_size(Codec::Vc1, &hvcc), None);
+}

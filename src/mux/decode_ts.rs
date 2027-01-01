@@ -517,6 +517,24 @@ impl<'a> Iterator for AnnexB<'a> {
     }
 }
 
+/// Cropped luma size from the first SPS of an avcC/hvcC record.
+pub(crate) fn coded_picture_size(codec: Codec, record: &[u8]) -> Option<(u32, u32)> {
+    match codec {
+        Codec::H264 => {
+            let es = crate::mux::hevc::avcc_to_annex_b(record)?;
+            let sps = AnnexB::new(&es).find(|n| n.first().is_some_and(|b| b & 0x1F == 7))?;
+            h264::parse_sps_dts_info(sps)?.size
+        }
+        Codec::Hevc => {
+            let es = crate::mux::hevc::hvcc_to_annex_b(record)?;
+            let sps =
+                AnnexB::new(&es).find(|n| n.first().is_some_and(|b| (b >> 1) & 0x3F == 33))?;
+            hevc::parse_sps_size(sps)
+        }
+        _ => None,
+    }
+}
+
 /// One pushed IR frame awaiting `pop`.
 #[derive(Debug)]
 struct Entry {
