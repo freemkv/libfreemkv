@@ -378,29 +378,12 @@ impl UdfFs {
         let mut icb = [0u8; SECTOR_BYTES];
         read_sector(reader, icb_lba, &mut icb)?;
         let tag = u16::from_le_bytes([icb[0], icb[1]]);
-        let ea_at = match tag {
-            261 => 168,
-            266 => 208,
-            _ => return Err(bad_sector(icb_lba)),
-        };
-        let ea = u32::from_le_bytes([icb[ea_at], icb[ea_at + 1], icb[ea_at + 2], icb[ea_at + 3]])
-            as usize;
-        let ad_len = u32::from_le_bytes([
-            icb[ea_at + 4],
-            icb[ea_at + 5],
-            icb[ea_at + 6],
-            icb[ea_at + 7],
-        ]) as usize;
-        let ad_at = (ea_at + 8usize)
-            .checked_add(ea)
-            .ok_or_else(|| bad_sector(icb_lba))?;
+        if !matches!(tag, 261 | 266) {
+            return Err(bad_sector(icb_lba));
+        }
+        let (ad_at, ad_len) = super::ad_field(&icb, tag).ok_or_else(|| bad_sector(icb_lba))?;
         if icb[34] & 7 == 3 {
-            let end = ad_at
-                .checked_add(ad_len)
-                .ok_or_else(|| bad_sector(icb_lba))?;
-            if end > SECTOR_BYTES {
-                return Err(bad_sector(icb_lba));
-            }
+            let end = ad_at + ad_len;
             let list = super::fid_list_len(&icb, ad_len);
             return Ok((
                 icb[ad_at..end].to_vec(),
