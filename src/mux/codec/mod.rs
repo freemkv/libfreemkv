@@ -218,6 +218,13 @@ pub(crate) fn push_length_prefixed(out: &mut Vec<u8>, nal: &[u8]) {
     out.extend_from_slice(nal);
 }
 
+/// Append a parameter set to an avcC / hvcC record: a 16-bit big-endian length, then the body
+/// (at most 0xFFFF bytes, which the callers check).
+pub(crate) fn push_u16_prefixed(out: &mut Vec<u8>, nal: &[u8]) {
+    out.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+    out.extend_from_slice(nal);
+}
+
 /// Bytes reserved at the front of every assembled access unit so [`lead_with_param_sets`] can
 /// splice in without reallocating: the sets are typically well under 1 KiB on BD/UHD streams.
 /// Oversized sets just reallocate once.

@@ -10,10 +10,12 @@ use super::PARAM_REASSERT_REALLOCS;
 use super::coding::{CodingType, PictureInfo};
 use super::decodable::{Need, PictureOut};
 use super::reorder::PicOrder;
-use super::startcode::{BitReader, find_start_code, skip_start_code, unescape_ebsp};
+use super::startcode::{
+    BitReader, NalIterator, cropped_size, read_vui_period, skip_vui_head, unescape_ebsp,
+};
 use super::{
     CodecParser, Frame, PARAM_REASSERT_HEADROOM, ParamSet, PesPacket, ReassertCredit,
-    lead_with_param_sets, pts_to_ns, push_length_prefixed,
+    lead_with_param_sets, pts_to_ns, push_length_prefixed, push_u16_prefixed,
 };
 
 /// H.264 NAL unit types we care about.
@@ -364,28 +366,26 @@ impl CodecParser for H264Parser {
             sps[3], // level
             0xFF,   // 6 bits reserved (111111) + 2 bits lengthSizeMinusOne (11 = 3)
             0xE1,   // 3 bits reserved (111) + 5 bits numSPS (1)
-            (sps.len() >> 8) as u8,
-            sps.len() as u8,
         ];
-        record.extend_from_slice(sps);
+        push_u16_prefixed(&mut record, sps);
         record.push(1); // numPPS
-        record.push((pps.len() >> 8) as u8);
-        record.push(pps.len() as u8);
-        record.extend_from_slice(pps);
+        push_u16_prefixed(&mut record, pps);
 
         // ISO 14496-15 §5.3.3.1.2: High-Profile and related chroma/bit-depth
         // profiles get 4 trailing extension bytes (chroma_format_idc, luma/chroma
         // bit depths). Do NOT append for Baseline/Main/Extended: strict parsers reject them.
-        let profile_idc = sps[1];
-        if SPS_CHROMA_PROFILES.contains(&u32::from(profile_idc))
-            && let Some((chroma_fmt, depth_luma, depth_chroma)) = parse_sps_high_profile_ext(sps)
+        let rbsp = unescape_ebsp(&sps[1..], sps.len());
+        if SPS_CHROMA_PROFILES.contains(&u32::from(sps[1]))
+            && let Some(head) = read_sps_head(&mut BitReader::new(&rbsp))
         {
+            // Only the low bits of each value, the width of its avcC field: an out-of-range one
+            // wraps, so a corrupt-but-decodable SPS still yields an avcC.
             // byte 0: 111111xx — reserved(6) + chroma_format_idc(2)
-            record.push(0xFC | (chroma_fmt & 0x03));
+            record.push(0xFC | (head.chroma_format_idc & 0x03) as u8);
             // byte 1: 11111xxx — reserved(5) + bit_depth_luma_minus8(3)
-            record.push(0xF8 | (depth_luma & 0x07));
+            record.push(0xF8 | (head.bit_depth_luma_minus8 & 0x07) as u8);
             // byte 2: 11111xxx — reserved(5) + bit_depth_chroma_minus8(3)
-            record.push(0xF8 | (depth_chroma & 0x07));
+            record.push(0xF8 | (head.bit_depth_chroma_minus8 & 0x07) as u8);
             // byte 3: num_of_sequence_parameter_set_ext (0 = none)
             record.push(0x00);
         }
@@ -398,47 +398,36 @@ impl CodecParser for H264Parser {
     }
 }
 
-// Parse (chroma_format_idc, bit_depth_luma_minus8, bit_depth_chroma_minus8) from a High-Profile
-// SPS NAL (ITU-T H.264 §7.3.2.1.1). Returns None if the SPS is too short/malformed.
-fn parse_sps_high_profile_ext(sps: &[u8]) -> Option<(u8, u8, u8)> {
-    // Strip emulation-prevention bytes (00 00 03 xx -> 00 00 xx), skipping the NAL header.
-    let raw = &sps[1..]; // skip NAL header byte
-    let rbsp: Vec<u8> = unescape_ebsp(raw, raw.len());
+/// An SPS up to `bit_depth_chroma_minus8` (H.264 §7.3.2.1.1). Outside [`SPS_CHROMA_PROFILES`]
+/// the chroma fields are not coded and read as 8-bit 4:2:0.
+struct SpsHead {
+    profile_idc: u32,
+    constraint_flags: u32,
+    level_idc: u32,
+    chroma_format_idc: u32,
+    separate_colour_plane: bool,
+    bit_depth_luma_minus8: u32,
+    bit_depth_chroma_minus8: u32,
+}
 
-    // RBSP layout after stripping the NAL header byte: [0] profile_idc (already
-    // checked by caller), [1] constraint flags, [2] level_idc, [3..]
-    // seq_parameter_set_id ue(v) then High-Profile fields.
-    if rbsp.len() < 4 {
-        return None;
+fn read_sps_head(r: &mut BitReader) -> Option<SpsHead> {
+    let mut head = SpsHead {
+        profile_idc: r.read_bits(8)?,
+        constraint_flags: r.read_bits(8)?,
+        level_idc: r.read_bits(8)?,
+        chroma_format_idc: 1,
+        separate_colour_plane: false,
+        bit_depth_luma_minus8: 0,
+        bit_depth_chroma_minus8: 0,
+    };
+    r.read_ue()?; // seq_parameter_set_id
+    if SPS_CHROMA_PROFILES.contains(&head.profile_idc) {
+        head.chroma_format_idc = r.read_ue()?;
+        head.separate_colour_plane = head.chroma_format_idc == 3 && r.read_bit()? == 1;
+        head.bit_depth_luma_minus8 = r.read_ue()?;
+        head.bit_depth_chroma_minus8 = r.read_ue()?;
     }
-
-    // Bit reader over rbsp[3..] (skip profile/flags/level, already known).
-    let mut reader = BitReader::new(&rbsp[3..]);
-
-    // seq_parameter_set_id — skip
-    reader.read_ue()?;
-
-    // chroma_format_idc
-    let chroma_format_idc = reader.read_ue()?;
-
-    // separate_colour_plane_flag (only when chroma_format_idc == 3)
-    if chroma_format_idc == 3 {
-        reader.read_bits(1)?; // skip separate_colour_plane_flag
-    }
-
-    // bit_depth_luma_minus8
-    let bit_depth_luma_minus8 = reader.read_ue()?;
-    // bit_depth_chroma_minus8
-    let bit_depth_chroma_minus8 = reader.read_ue()?;
-
-    // Keep the low 2 and 3 bits, the widths of the avcC fields. Valid values (0..=6) fit; an
-    // out-of-range one wraps rather than being rejected, so a corrupt-but-decodable SPS still
-    // yields an avcC.
-    Some((
-        (chroma_format_idc & 0x03) as u8,
-        (bit_depth_luma_minus8 & 0x07) as u8,
-        (bit_depth_chroma_minus8 & 0x07) as u8,
-    ))
+    Some(head)
 }
 
 /// SPS fields the sink-side DTS deriver ([`crate::mux::decode_ts`]) needs: the
@@ -502,26 +491,14 @@ pub(crate) fn parse_sps_dts_info(sps_nal: &[u8]) -> Option<SpsDtsInfo> {
     let raw = sps_nal.get(1..)?;
     let rbsp = unescape_ebsp(raw, raw.len());
     let mut r = BitReader::new(&rbsp);
-    let profile_idc = r.read_bits(8)?;
-    let constraint_flags = r.read_bits(8)?;
-    let level_idc = r.read_bits(8)?;
+    let head = read_sps_head(&mut r)?;
     // constraint_set3_flag is the 4th flag bit (constraint_set0 is the MSB).
-    let constraint_set3 = constraint_flags & 0x10 != 0;
-    r.read_ue()?; // seq_parameter_set_id
-    let mut separate_colour_plane = false;
-    let mut chroma_format = 1;
-    if SPS_CHROMA_PROFILES.contains(&profile_idc) {
-        let chroma_format_idc = r.read_ue()?;
-        chroma_format = chroma_format_idc;
-        if chroma_format_idc == 3 {
-            separate_colour_plane = r.read_bit()? == 1;
-        }
-        r.read_ue()?; // bit_depth_luma_minus8
-        r.read_ue()?; // bit_depth_chroma_minus8
+    let constraint_set3 = head.constraint_flags & 0x10 != 0;
+    if SPS_CHROMA_PROFILES.contains(&head.profile_idc) {
         r.read_bit()?; // qpprime_y_zero_transform_bypass_flag
         if r.read_bit()? == 1 {
             // seq_scaling_matrix_present_flag: 8 lists, or 12 for 4:4:4.
-            let lists = if chroma_format_idc != 3 { 8 } else { 12 };
+            let lists = if head.chroma_format_idc != 3 { 8 } else { 12 };
             for i in 0..lists {
                 if r.read_bit()? == 1 {
                     skip_scaling_list(&mut r, if i < 6 { 16 } else { 64 })?;
@@ -581,16 +558,16 @@ pub(crate) fn parse_sps_dts_info(sps_nal: &[u8]) -> Option<SpsDtsInfo> {
     let frame_height_mbs = (2 - frame_mbs_only as u32).saturating_mul(height_map_units);
     let reorder = if let Some(n) = vui.max_num_reorder_frames {
         n
-    } else if constraint_set3 && INTRA_PROFILES.contains(&profile_idc) {
+    } else if constraint_set3 && INTRA_PROFILES.contains(&head.profile_idc) {
         0
     } else if pic_order_cnt_type == 2 {
         // POC type 2: output order is decode order.
         0
     } else {
         max_dpb_frames(
-            profile_idc,
+            head.profile_idc,
             constraint_set3,
-            level_idc,
+            head.level_idc,
             width_mbs,
             frame_height_mbs,
         )
@@ -599,46 +576,20 @@ pub(crate) fn parse_sps_dts_info(sps_nal: &[u8]) -> Option<SpsDtsInfo> {
         reorder,
         log2_max_frame_num,
         frame_mbs_only,
-        separate_colour_plane,
+        separate_colour_plane: head.separate_colour_plane,
         poc_lsb_bits,
         frame_period_ticks: vui.frame_period_ticks,
         size: cropped_size(
-            (width_mbs, frame_height_mbs),
+            (u64::from(width_mbs) * 16, u64::from(frame_height_mbs) * 16),
             crop,
-            if separate_colour_plane {
+            if head.separate_colour_plane {
                 0
             } else {
-                chroma_format
+                head.chroma_format_idc
             },
-            frame_mbs_only,
+            if frame_mbs_only { 1 } else { 2 },
         ),
     })
-}
-
-// H.264 7.4.2.1.1: the crop offsets count chroma samples, and field pairs when interlaced.
-fn cropped_size(
-    (width_mbs, height_mbs): (u32, u32),
-    [left, right, top, bottom]: [u32; 4],
-    chroma_array_type: u32,
-    frame_mbs_only: bool,
-) -> Option<(u32, u32)> {
-    let sub_w: u64 = if matches!(chroma_array_type, 1 | 2) {
-        2
-    } else {
-        1
-    };
-    let sub_h: u64 = if chroma_array_type == 1 { 2 } else { 1 };
-    let unit_y = sub_h * (2 - u64::from(frame_mbs_only));
-    let side = |mbs: u32, unit: u64, a: u32, b: u32| {
-        (u64::from(mbs) * 16)
-            .checked_sub(unit * (u64::from(a) + u64::from(b)))
-            .filter(|&v| v != 0)
-            .and_then(|v| u32::try_from(v).ok())
-    };
-    Some((
-        side(width_mbs, sub_w, left, right)?,
-        side(height_mbs, unit_y, top, bottom)?,
-    ))
 }
 
 /// VUI values [`parse_sps_dts_info`] keeps.
@@ -666,36 +617,12 @@ fn skip_scaling_list(r: &mut BitReader, size: usize) -> Option<()> {
 
 // vui_parameters() (H.264 E.1.1 [I]), filling `out` as fields are reached.
 fn parse_vui(r: &mut BitReader, out: &mut Vui) -> Option<()> {
-    if r.read_bit()? == 1 {
-        // aspect_ratio_info_present_flag: aspect_ratio_idc u(8); 255 = Extended_SAR.
-        if r.read_bits(8)? == 255 {
-            r.read_bits(16)?; // sar_width
-            r.read_bits(16)?; // sar_height
-        }
-    }
-    if r.read_bit()? == 1 {
-        r.read_bit()?; // overscan_info_present_flag → overscan_appropriate_flag
-    }
-    if r.read_bit()? == 1 {
-        // video_signal_type_present_flag: video_format u(3), video_full_range_flag u(1).
-        r.read_bits(4)?;
-        if r.read_bit()? == 1 {
-            r.read_bits(24)?; // colour_primaries, transfer_characteristics, matrix_coefficients
-        }
-    }
-    if r.read_bit()? == 1 {
-        r.read_ue()?; // chroma_sample_loc_type_top_field
-        r.read_ue()?; // chroma_sample_loc_type_bottom_field
-    }
+    skip_vui_head(r)?;
     if r.read_bit()? == 1 {
         // timing_info_present_flag
-        let num_units_in_tick = r.read_bits(32)? as i64;
-        let time_scale = r.read_bits(32)? as i64;
+        let period = read_vui_period(r, 2)?;
         r.read_bit()?; // fixed_frame_rate_flag
-        if num_units_in_tick > 0 && time_scale > 0 {
-            out.frame_period_ticks =
-                Some((2 * num_units_in_tick * 90_000 + time_scale / 2) / time_scale);
-        }
+        out.frame_period_ticks = period;
     }
     let nal_hrd = r.read_bit()? == 1;
     if nal_hrd {
@@ -814,57 +741,6 @@ fn read_slice_fields(r: &mut BitReader, sps: &SpsDtsInfo) -> Option<SliceFieldIn
         frame_num,
         field,
     })
-}
-
-/// Iterator over NAL units in Annex B byte stream.
-/// Finds start codes (00 00 01 or 00 00 00 01) and yields the data between them.
-struct NalIterator<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> NalIterator<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        // Skip to first start code
-        let pos = find_start_code(data, 0).unwrap_or(data.len());
-        Self { data, pos }
-    }
-}
-
-impl<'a> Iterator for NalIterator<'a> {
-    type Item = &'a [u8];
-
-    fn next(&mut self) -> Option<&'a [u8]> {
-        // Loop (not tail-recursion): a garbled Annex B stream with many adjacent
-        // start codes yields empty NALs back-to-back, and recursing once per one
-        // would overflow the stack. Mirrors the HEVC parser's while-scan.
-        loop {
-            if self.pos >= self.data.len() {
-                return None;
-            }
-
-            // Skip the start code at current position
-            let nal_start = skip_start_code(self.data, self.pos)?;
-
-            // Find next start code (or end of data)
-            let nal_end = find_start_code(self.data, nal_start).unwrap_or(self.data.len());
-
-            // Strip leading zeros of the following start code: lossless since
-            // rbsp_trailing_bits() sets a stop-one bit, so an RBSP's final byte
-            // is never 0x00 — these zeros belong to the next prefix. Mirrors HEVC.
-            let mut end = nal_end;
-            while end > nal_start && self.data[end - 1] == 0x00 {
-                end -= 1;
-            }
-
-            self.pos = nal_end;
-
-            if end > nal_start {
-                return Some(&self.data[nal_start..end]);
-            }
-            // Empty NAL — continue scanning instead of recursing.
-        }
-    }
 }
 
 #[cfg(test)]

@@ -6,13 +6,16 @@
 
 #[cfg(test)]
 use super::PARAM_REASSERT_REALLOCS;
-use super::coding::{CodingType, PictureInfo};
+use super::coding::{CodingType, Hdr10Metadata, PictureInfo};
 use super::decodable::{Need, PictureOut};
-use super::startcode::{BitReader, RbspBytes, find_start_code, skip_start_code, unescape_ebsp};
+use super::startcode::{
+    BitReader, NalIterator, RbspBytes, cropped_size, read_vui_period, skip_vui_head, unescape_ebsp,
+};
 use super::{
     CodecParser, Frame, PARAM_REASSERT_HEADROOM, ParamSet, PesPacket, ReassertCredit,
-    lead_with_param_sets, pts_to_ns, push_length_prefixed,
+    lead_with_param_sets, pts_to_ns, push_length_prefixed, push_u16_prefixed,
 };
+use crate::bytes::{be16, be32};
 
 // HEVC NAL unit types
 const NAL_VPS: u8 = 32;
@@ -131,21 +134,8 @@ pub struct HevcParser {
     // HDR10 static metadata from prefix/suffix SEI: mastering display (137) and
     // content light level (144), captured independently and sticky (first wins).
     // `hdr10()` needs the mastering SEI; content light is optional (some UHD discs omit it).
-    sei_mastering: Option<MasteringDisplay>,
+    sei_mastering: Option<Hdr10Metadata>,
     sei_content_light: Option<ContentLightLevel>,
-}
-
-/// Mastering Display Colour Volume payload (Rec. ITU-T H.265 D.2.28),
-/// payloadType 137. Raw SEI integer values — chromaticity in 0.00002 units,
-/// luminance in 0.0001 cd/m² units. SEI primary order is c=0 G, c=1 B, c=2 R.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct MasteringDisplay {
-    display_primaries_x: [u16; 3],
-    display_primaries_y: [u16; 3],
-    white_point_x: u16,
-    white_point_y: u16,
-    max_display_mastering_luminance: u32,
-    min_display_mastering_luminance: u32,
 }
 
 /// Content Light Level Information payload (Rec. ITU-T H.265 D.2.35),
@@ -200,18 +190,12 @@ impl HevcParser {
 
     // Mastering-display SEI as Hdr10Metadata, with content light when that SEI was seen too.
     // `None` until the mastering SEI arrives; a missing content-light SEI is never zero-filled.
-    fn hdr10(&self) -> Option<crate::mux::codec::Hdr10Metadata> {
-        let m = self.sei_mastering?;
-        let c = self.sei_content_light;
-        Some(crate::mux::codec::Hdr10Metadata {
-            display_primaries_x: m.display_primaries_x,
-            display_primaries_y: m.display_primaries_y,
-            white_point_x: m.white_point_x,
-            white_point_y: m.white_point_y,
-            max_display_mastering_luminance: m.max_display_mastering_luminance,
-            min_display_mastering_luminance: m.min_display_mastering_luminance,
-            max_content_light_level: c.map(|c| c.max_content_light_level),
-            max_pic_average_light_level: c.map(|c| c.max_pic_average_light_level),
+    fn hdr10(&self) -> Option<Hdr10Metadata> {
+        let light = self.sei_content_light;
+        Some(Hdr10Metadata {
+            max_content_light_level: light.map(|c| c.max_content_light_level),
+            max_pic_average_light_level: light.map(|c| c.max_pic_average_light_level),
+            ..self.sei_mastering?
         })
     }
 
@@ -285,27 +269,18 @@ const LENGTH_PREFIX_SIZE: usize = 4;
 /// downstream demuxer would report as "Invalid NAL unit size (N>M)", and such an access unit
 /// must be dropped rather than emitted.
 fn length_prefix_tiles(data: &[u8]) -> bool {
-    let mut pos = 0usize;
-    while pos < data.len() {
-        // The full length field must be present.
-        if pos + LENGTH_PREFIX_SIZE > data.len() {
+    let mut rest = data;
+    while let Some((len, tail)) = rest.split_first_chunk::<LENGTH_PREFIX_SIZE>() {
+        let len = u32::from_be_bytes(*len) as usize;
+        // A zero-length record is a structurally invalid (empty) NALU, and the declared body
+        // must fit within the remaining buffer.
+        let Some((_, next)) = tail.split_at_checked(len).filter(|_| len != 0) else {
             return false;
-        }
-        let len =
-            u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
-        // A zero-length record is a structurally invalid (empty) NALU.
-        if len == 0 {
-            return false;
-        }
-        pos += LENGTH_PREFIX_SIZE;
-        // The declared body must fit within the remaining buffer.
-        match pos.checked_add(len) {
-            Some(end) if end <= data.len() => pos = end,
-            _ => return false,
-        }
+        };
+        rest = next;
     }
     // Exact tiling: the walk must land precisely on the buffer end.
-    pos == data.len()
+    rest.is_empty()
 }
 
 impl CodecParser for HevcParser {
@@ -345,117 +320,94 @@ impl CodecParser for HevcParser {
         let mut frame_data = Vec::with_capacity(data.len() + 64 + headroom);
 
         // Single-pass NAL scan: extract params, detect keyframes, build length-prefixed output
-        let mut pos = 0;
-        while let Some(sc_pos) = find_start_code(data, pos) {
-            if let Some(nal_start) = skip_start_code(data, sc_pos) {
-                let next = find_start_code(data, nal_start).unwrap_or(data.len());
-                // Strip leading zeros of the following start code: lossless
-                // since rbsp_trailing_bits() sets a stop-one bit, so an RBSP's
-                // final byte is never 0x00 — these zeros belong to the next prefix.
-                let mut end = next;
-                while end > nal_start && data[end - 1] == 0x00 {
-                    end -= 1;
+        for nal in NalIterator::new(data) {
+            // HEVC NAL header: 2 bytes. Type is bits 1-6 of first byte.
+            let nal_type = (nal[0] >> 1) & 0x3F;
+
+            // Measure coding type from the first coded slice (VCL NAL
+            // 0..=31), only once the active PPS is known so the bit
+            // offset to `slice_type` is exact; else decline (`None`), never guess.
+            if nal_type <= NAL_VCL_MAX && !keyframe {
+                vcl_type.get_or_insert(nal_type);
+            }
+            if coding_type.is_none() && nal_type <= NAL_VCL_MAX {
+                // Resolve num_extra from the PPS the slice REFERENCES (by
+                // its slice_pic_parameter_set_id), not the last-active PPS.
+                let pps_num_extra = &self.pps_num_extra;
+                coding_type = hevc_first_slice_coding_type(nal, nal_type, |pps_id| {
+                    *pps_num_extra.get(usize::try_from(pps_id).ok()?)?
+                });
+            }
+
+            match nal_type {
+                NAL_VPS => {
+                    self.vps.handle(
+                        "hevc",
+                        nal,
+                        set_usable,
+                        &mut inband_vps,
+                        &mut self.oversized_warned,
+                    );
                 }
-
-                // Skip empty NALs: when the trailing-zero strip reduces `end`
-                // back to `nal_start` (e.g. adjacent start codes, or a zero-filled
-                // bad sector), emitting a 0-length NALU would be structurally invalid.
-                if nal_start < data.len() && end > nal_start {
-                    // HEVC NAL header: 2 bytes. Type is bits 1-6 of first byte.
-                    let nal_type = (data[nal_start] >> 1) & 0x3F;
-
-                    // Measure coding type from the first coded slice (VCL NAL
-                    // 0..=31), only once the active PPS is known so the bit
-                    // offset to `slice_type` is exact; else decline (`None`), never guess.
-                    if nal_type <= NAL_VCL_MAX && !keyframe {
-                        vcl_type.get_or_insert(nal_type);
+                NAL_SPS => {
+                    self.sps.handle(
+                        "hevc",
+                        nal,
+                        sps_usable,
+                        &mut inband_sps,
+                        &mut self.oversized_warned,
+                    );
+                }
+                NAL_PPS => {
+                    // Store the PPS under its own id so a later slice's
+                    // coding type resolves num_extra from the PPS it
+                    // references, not merely the last-active one.
+                    if let Some(slot) = hevc_pps_id(nal)
+                        .and_then(|id| usize::try_from(id).ok())
+                        .and_then(|id| self.pps_num_extra.get_mut(id))
+                    {
+                        *slot = hevc_num_extra_slice_header_bits(nal);
                     }
-                    if coding_type.is_none() && nal_type <= NAL_VCL_MAX {
-                        // Resolve num_extra from the PPS the slice REFERENCES (by
-                        // its slice_pic_parameter_set_id), not the last-active PPS.
-                        let pps_num_extra = &self.pps_num_extra;
-                        coding_type = hevc_first_slice_coding_type(
-                            &data[nal_start..end],
-                            nal_type,
-                            |pps_id| *pps_num_extra.get(usize::try_from(pps_id).ok()?)?,
-                        );
-                    }
-
-                    match nal_type {
-                        NAL_VPS => {
-                            self.vps.handle(
-                                "hevc",
-                                &data[nal_start..end],
-                                set_usable,
-                                &mut inband_vps,
-                                &mut self.oversized_warned,
-                            );
-                        }
-                        NAL_SPS => {
-                            self.sps.handle(
-                                "hevc",
-                                &data[nal_start..end],
-                                sps_usable,
-                                &mut inband_sps,
-                                &mut self.oversized_warned,
-                            );
-                        }
-                        NAL_PPS => {
-                            // Store the PPS under its own id so a later slice's
-                            // coding type resolves num_extra from the PPS it
-                            // references, not merely the last-active one.
-                            let pps = &data[nal_start..end];
-                            if let Some(slot) = hevc_pps_id(pps)
-                                .and_then(|id| usize::try_from(id).ok())
-                                .and_then(|id| self.pps_num_extra.get_mut(id))
-                            {
-                                *slot = hevc_num_extra_slice_header_bits(pps);
-                            }
-                            self.pps.handle(
-                                "hevc",
-                                pps,
-                                set_usable,
-                                &mut inband_pps,
-                                &mut self.oversized_warned,
-                            );
-                        }
-                        // Drop Access Unit Delimiters: Matroska HEVC frame data
-                        // omits AUDs (the container delimits access units), so
-                        // carrying them in-band is redundant. H.264 does the same.
-                        NAL_AUD => {}
-                        t if (NAL_BLA_W_LP..=NAL_RSV_IRAP_VCL23).contains(&t) => {
-                            keyframe = true;
-                            vcl_type = Some(t);
-                            // Splice-aware CRA→BLA: a CRA at a join becomes BLA_W_LP so
-                            // NoRaslOutput drops its RASL. Only a CRA is rewritten.
-                            if joined && t == NAL_CRA_NUT {
-                                bla_au = true;
-                                // Rewrite EVERY CRA slice of this picture (7.4.2.4.4:
-                                // one type per picture). NAL type is bits 1-6 of
-                                // byte 0: byte = (byte & 0x81) | (type << 1).
-                                let mut rewritten = data[nal_start..end].to_vec();
-                                rewritten[0] = (rewritten[0] & 0x81) | (NAL_BLA_W_LP << 1);
-                                push_length_prefixed(&mut frame_data, &rewritten);
-                            } else {
-                                push_length_prefixed(&mut frame_data, &data[nal_start..end]);
-                            }
-                        }
-                        NAL_SEI_PREFIX | NAL_SEI_SUFFIX => {
-                            // Observe HDR10 static metadata (mastering display /
-                            // content light level) but pass the SEI through
-                            // unchanged — scanning is non-destructive.
-                            self.scan_sei(&data[nal_start..end]);
-                            push_length_prefixed(&mut frame_data, &data[nal_start..end]);
-                        }
-                        _ => {
-                            // All other NAL types (slices, DV RPU, etc.) pass through
-                            push_length_prefixed(&mut frame_data, &data[nal_start..end]);
-                        }
+                    self.pps.handle(
+                        "hevc",
+                        nal,
+                        set_usable,
+                        &mut inband_pps,
+                        &mut self.oversized_warned,
+                    );
+                }
+                // Drop Access Unit Delimiters: Matroska HEVC frame data
+                // omits AUDs (the container delimits access units), so
+                // carrying them in-band is redundant. H.264 does the same.
+                NAL_AUD => {}
+                t if (NAL_BLA_W_LP..=NAL_RSV_IRAP_VCL23).contains(&t) => {
+                    keyframe = true;
+                    vcl_type = Some(t);
+                    // Splice-aware CRA→BLA: a CRA at a join becomes BLA_W_LP so
+                    // NoRaslOutput drops its RASL. Only a CRA is rewritten.
+                    if joined && t == NAL_CRA_NUT {
+                        bla_au = true;
+                        // Rewrite EVERY CRA slice of this picture (7.4.2.4.4:
+                        // one type per picture). NAL type is bits 1-6 of
+                        // byte 0: byte = (byte & 0x81) | (type << 1).
+                        let mut rewritten = nal.to_vec();
+                        rewritten[0] = (rewritten[0] & 0x81) | (NAL_BLA_W_LP << 1);
+                        push_length_prefixed(&mut frame_data, &rewritten);
+                    } else {
+                        push_length_prefixed(&mut frame_data, nal);
                     }
                 }
-                pos = next;
-            } else {
-                break;
+                NAL_SEI_PREFIX | NAL_SEI_SUFFIX => {
+                    // Observe HDR10 static metadata (mastering display /
+                    // content light level) but pass the SEI through
+                    // unchanged — scanning is non-destructive.
+                    self.scan_sei(nal);
+                    push_length_prefixed(&mut frame_data, nal);
+                }
+                _ => {
+                    // All other NAL types (slices, DV RPU, etc.) pass through
+                    push_length_prefixed(&mut frame_data, nal);
+                }
             }
         }
 
@@ -570,30 +522,17 @@ impl CodecParser for HevcParser {
         // Build a conforming HEVCDecoderConfigurationRecord: fixed header
         // (configurationVersion, profile_tier_level fields, parallelism, parsed
         // chroma/bit depths) followed by numOfArrays length-prefixed NAL arrays.
-        let mut record = Vec::new();
+        let mut record = vec![1]; // configurationVersion
 
         // The stored SPS NAL is [2-byte NAL header][SPS RBSP]. profile_tier_level
         // fields must be read off the emulation-prevention-STRIPPED RBSP — a
         // `00 00 03` in the first ~15 bytes would shift byte indices and corrupt the PTL.
-        let ptl: Vec<u8> = if sps.len() > 2 {
-            strip_emulation_prevention(&sps[2..])
-        } else {
-            Vec::new()
-        };
-        let ptl_at = |i: usize| -> u8 { ptl.get(i).copied().unwrap_or(0) };
-        record.push(1); // configurationVersion
-        // general_profile_space + general_tier_flag + general_profile_idc
-        record.push(ptl_at(1));
-        // general_profile_compatibility_flags (4 bytes) — RBSP bytes 2..6
-        for i in 2..6 {
-            record.push(ptl_at(i));
-        }
-        // general_constraint_indicator_flags (6 bytes) — RBSP bytes 6..12
-        for i in 6..12 {
-            record.push(ptl_at(i));
-        }
-        // general_level_idc — RBSP byte 12
-        record.push(ptl_at(12));
+        let mut ptl = strip_emulation_prevention(sps.get(2..).unwrap_or_default());
+        ptl.resize(13, 0); // a cut-short SPS reads as zeros
+        // RBSP bytes 1..13: general_profile_space + general_tier_flag + general_profile_idc (1),
+        // general_profile_compatibility_flags (4), general_constraint_indicator_flags (6),
+        // general_level_idc (1)
+        record.extend_from_slice(&ptl[1..]);
         // min_spatial_segmentation_idc (4 + 12 bits)
         record.extend_from_slice(&[0xF0, 0x00]);
         // parallelismType (6 + 2 bits)
@@ -608,13 +547,7 @@ impl CodecParser for HevcParser {
             );
             SpsChroma {
                 chroma_format_idc: 1,
-                bit_depth_luma_minus8: 0,
-                bit_depth_chroma_minus8: 0,
-                max_sub_layers_minus1: 0,
-                temporal_id_nesting_flag: 0,
-                max_num_reorder_pics: None,
-                picture_period_ticks: None,
-                size: None,
+                ..SpsChroma::default()
             }
         });
         // chromaFormat (6 reserved bits set + 2-bit chroma_format_idc)
@@ -634,28 +567,12 @@ impl CodecParser for HevcParser {
         // numOfArrays
         record.push(3); // VPS, SPS, PPS
 
-        // VPS array
         // Each array: array_completeness (bit 7) = 0, since param sets are also re-asserted
         // in-band, a reserved 0 bit, then the 6-bit NAL type.
-        record.push(NAL_VPS);
-        record.extend_from_slice(&[0, 1]); // numNalus = 1
-        record.push((vps.len() >> 8) as u8);
-        record.push(vps.len() as u8);
-        record.extend_from_slice(vps);
-
-        // SPS array
-        record.push(NAL_SPS);
-        record.extend_from_slice(&[0, 1]);
-        record.push((sps.len() >> 8) as u8);
-        record.push(sps.len() as u8);
-        record.extend_from_slice(sps);
-
-        // PPS array
-        record.push(NAL_PPS);
-        record.extend_from_slice(&[0, 1]);
-        record.push((pps.len() >> 8) as u8);
-        record.push(pps.len() as u8);
-        record.extend_from_slice(pps);
+        for (nal_type, set) in [(NAL_VPS, vps), (NAL_SPS, sps), (NAL_PPS, pps)] {
+            record.extend_from_slice(&[nal_type, 0, 1]); // numNalus = 1
+            push_u16_prefixed(&mut record, set);
+        }
 
         Some(record)
     }
@@ -668,6 +585,7 @@ impl CodecParser for HevcParser {
 /// What this crate reads from an HEVC SPS: chroma format and bit depths for the hvcC fixed
 /// header (without them 10-bit UHD is declared 8-bit 4:2:0), and the picture size, reorder
 /// depth and VUI picture period for [`parse_sps_size`] and [`parse_sps_dts`].
+#[derive(Default)]
 struct SpsChroma {
     /// chroma_format_idc: 0 mono, 1 4:2:0, 2 4:2:2, 3 4:4:4.
     chroma_format_idc: u8,
@@ -730,21 +648,22 @@ fn read_sei_ff_value(rbsp: &mut impl Iterator<Item = u8>) -> Option<u32> {
     }
 }
 
-// Parse the 24-byte big-endian Mastering Display Colour Volume SEI (H.265 D.2.28).
-// Return None for a truncated payload.
-fn parse_mastering_display(p: &[u8]) -> Option<MasteringDisplay> {
+// Parse the 24-byte big-endian Mastering Display Colour Volume SEI (H.265 D.2.28): chromaticity in
+// 0.00002 units (c=0 G, c=1 B, c=2 R), luminance in 0.0001 cd/m². The content light is another
+// SEI's. None for a truncated payload.
+fn parse_mastering_display(p: &[u8]) -> Option<Hdr10Metadata> {
     if p.len() < 24 {
         return None;
     }
-    let u16_at = |off: usize| u16::from_be_bytes([p[off], p[off + 1]]);
-    let u32_at = |off: usize| u32::from_be_bytes([p[off], p[off + 1], p[off + 2], p[off + 3]]);
-    Some(MasteringDisplay {
-        display_primaries_x: [u16_at(0), u16_at(4), u16_at(8)],
-        display_primaries_y: [u16_at(2), u16_at(6), u16_at(10)],
-        white_point_x: u16_at(12),
-        white_point_y: u16_at(14),
-        max_display_mastering_luminance: u32_at(16),
-        min_display_mastering_luminance: u32_at(20),
+    Some(Hdr10Metadata {
+        display_primaries_x: [be16(p, 0), be16(p, 4), be16(p, 8)],
+        display_primaries_y: [be16(p, 2), be16(p, 6), be16(p, 10)],
+        white_point_x: be16(p, 12),
+        white_point_y: be16(p, 14),
+        max_display_mastering_luminance: be32(p, 16),
+        min_display_mastering_luminance: be32(p, 20),
+        max_content_light_level: None,
+        max_pic_average_light_level: None,
     })
 }
 
@@ -756,33 +675,9 @@ fn parse_content_light_level(p: &[u8]) -> Option<ContentLightLevel> {
         return None;
     }
     Some(ContentLightLevel {
-        max_content_light_level: u16::from_be_bytes([p[0], p[1]]),
-        max_pic_average_light_level: u16::from_be_bytes([p[2], p[3]]),
+        max_content_light_level: be16(p, 0),
+        max_pic_average_light_level: be16(p, 2),
     })
-}
-
-// H.265 7.4.3.2.1: the window offsets count chroma samples.
-fn conformance_size(
-    (width, height): (u32, u32),
-    [left, right, top, bottom]: [u32; 4],
-    chroma_format_idc: u8,
-) -> Option<(u32, u32)> {
-    let sub_w: u64 = if matches!(chroma_format_idc, 1 | 2) {
-        2
-    } else {
-        1
-    };
-    let sub_h: u64 = if chroma_format_idc == 1 { 2 } else { 1 };
-    let side = |pic: u32, unit: u64, a: u32, b: u32| {
-        u64::from(pic)
-            .checked_sub(unit * (u64::from(a) + u64::from(b)))
-            .filter(|&v| v != 0)
-            .and_then(|v| u32::try_from(v).ok())
-    };
-    Some((
-        side(width, sub_w, left, right)?,
-        side(height, sub_h, top, bottom)?,
-    ))
 }
 
 /// Cropped luma size of an HEVC SPS NAL (2-byte header included).
@@ -850,7 +745,12 @@ fn parse_sps_chroma(sps: &[u8]) -> Option<SpsChroma> {
         temporal_id_nesting_flag: temporal_id_nesting_flag as u8,
         max_num_reorder_pics,
         picture_period_ticks,
-        size: conformance_size((pic_width, pic_height), window, chroma_format_idc),
+        size: cropped_size(
+            (u64::from(pic_width), u64::from(pic_height)),
+            window,
+            u32::from(chroma_format_idc),
+            1,
+        ),
     })
 }
 
@@ -920,23 +820,7 @@ fn parse_sps_vui_timing(r: &mut BitReader, poc_lsb_bits: u32) -> Option<i64> {
     if r.read_bit()? == 0 {
         return None; // vui_parameters_present_flag
     }
-    if r.read_bit()? == 1 && r.read_bits(8)? == 255 {
-        r.skip_bits(32)?; // aspect_ratio_idc = Extended_SAR: sar_width, sar_height
-    }
-    if r.read_bit()? == 1 {
-        r.skip_bits(1)?; // overscan_appropriate_flag
-    }
-    if r.read_bit()? == 1 {
-        // video_format u(3), video_full_range_flag u(1), colour_description_present_flag
-        r.skip_bits(4)?;
-        if r.read_bit()? == 1 {
-            r.skip_bits(24)?;
-        }
-    }
-    if r.read_bit()? == 1 {
-        r.read_ue()?; // chroma_sample_loc_type_top_field
-        r.read_ue()?; // chroma_sample_loc_type_bottom_field
-    }
+    skip_vui_head(r)?;
     // neutral_chroma_indication_flag, field_seq_flag, frame_field_info_present_flag
     r.skip_bits(3)?;
     if r.read_bit()? == 1 {
@@ -947,10 +831,7 @@ fn parse_sps_vui_timing(r: &mut BitReader, poc_lsb_bits: u32) -> Option<i64> {
     if r.read_bit()? == 0 {
         return None; // vui_timing_info_present_flag
     }
-    let num_units_in_tick = r.read_bits(32)? as i64;
-    let time_scale = r.read_bits(32)? as i64;
-    (num_units_in_tick > 0 && time_scale > 0)
-        .then(|| (num_units_in_tick * 90_000 + time_scale / 2) / time_scale)
+    read_vui_period(r, 1)?
 }
 
 // scaling_list_data() (H.265 §7.3.4): only its length matters here.

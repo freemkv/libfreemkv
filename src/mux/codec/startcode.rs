@@ -1,4 +1,4 @@
-//! Shared MPEG/Annex-B start-code scanning helpers.
+//! Shared MPEG/Annex-B start-code scanning helpers, and the bitstream readers over them.
 //!
 //! H.264, HEVC, MPEG-2 and the MPEG-2 Program Stream demuxer all locate the
 //! 3-byte `00 00 01` start-code prefix to delimit NAL units / PES units. A
@@ -140,6 +140,117 @@ pub(crate) fn unescape_ebsp(ebsp: &[u8], max: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(max.min(ebsp.len()));
     out.extend(RbspBytes::new(ebsp).take(max));
     out
+}
+
+/// Iterator over NAL units in Annex B byte stream.
+/// Finds start codes (00 00 01 or 00 00 00 01) and yields the data between them.
+pub(crate) struct NalIterator<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> NalIterator<'a> {
+    pub fn new(data: &'a [u8]) -> Self {
+        // Skip to first start code
+        let pos = find_start_code(data, 0).unwrap_or(data.len());
+        Self { data, pos }
+    }
+}
+
+impl<'a> Iterator for NalIterator<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        // Loop (not tail-recursion): a garbled Annex B stream with many adjacent
+        // start codes yields empty NALs back-to-back, and recursing once per one
+        // would overflow the stack.
+        loop {
+            if self.pos >= self.data.len() {
+                return None;
+            }
+
+            // Skip the start code at current position
+            let nal_start = skip_start_code(self.data, self.pos)?;
+
+            // Find next start code (or end of data)
+            let nal_end = find_start_code(self.data, nal_start).unwrap_or(self.data.len());
+
+            // Strip leading zeros of the following start code: lossless since
+            // rbsp_trailing_bits() sets a stop-one bit, so an RBSP's final byte
+            // is never 0x00 — these zeros belong to the next prefix.
+            let mut end = nal_end;
+            while end > nal_start && self.data[end - 1] == 0x00 {
+                end -= 1;
+            }
+
+            self.pos = nal_end;
+
+            if end > nal_start {
+                return Some(&self.data[nal_start..end]);
+            }
+            // Empty NAL (adjacent start codes, a zero-filled bad sector): a 0-length NALU would be
+            // structurally invalid, so scan on instead of recursing.
+        }
+    }
+}
+
+/// Skip the head of `vui_parameters()`, which H.264 (E.1.1) and H.265 (E.2.1) share: from
+/// `aspect_ratio_info_present_flag` to `chroma_sample_loc_type_bottom_field`.
+pub(crate) fn skip_vui_head(r: &mut BitReader) -> Option<()> {
+    if r.read_bit()? == 1 && r.read_bits(8)? == 255 {
+        r.skip_bits(32)?; // aspect_ratio_idc = Extended_SAR: sar_width, sar_height
+    }
+    if r.read_bit()? == 1 {
+        r.skip_bits(1)?; // overscan_appropriate_flag
+    }
+    if r.read_bit()? == 1 {
+        // video_format u(3), video_full_range_flag u(1), colour_description_present_flag
+        r.skip_bits(4)?;
+        if r.read_bit()? == 1 {
+            r.skip_bits(24)?; // colour_primaries, transfer_characteristics, matrix_coefficients
+        }
+    }
+    if r.read_bit()? == 1 {
+        r.read_ue()?; // chroma_sample_loc_type_top_field
+        r.read_ue()?; // chroma_sample_loc_type_bottom_field
+    }
+    Some(())
+}
+
+/// Read the VUI's `num_units_in_tick` and `time_scale`: the period of one picture of
+/// `ticks_per_picture` clock ticks, in 90 kHz ticks (rounded). The inner `None` is a zero field.
+pub(crate) fn read_vui_period(r: &mut BitReader, ticks_per_picture: i64) -> Option<Option<i64>> {
+    let num_units_in_tick = r.read_bits(32)? as i64;
+    let time_scale = r.read_bits(32)? as i64;
+    Some(
+        (num_units_in_tick > 0 && time_scale > 0).then(|| {
+            (ticks_per_picture * num_units_in_tick * 90_000 + time_scale / 2) / time_scale
+        }),
+    )
+}
+
+/// Picture size less the `[left, right, top, bottom]` window, whose offsets count chroma samples
+/// (H.264 7.4.2.1.1, H.265 7.4.3.2.1) and, in height, `fields` lines each. `None` when empty.
+pub(crate) fn cropped_size(
+    (width, height): (u64, u64),
+    [left, right, top, bottom]: [u32; 4],
+    chroma_array_type: u32,
+    fields: u64,
+) -> Option<(u32, u32)> {
+    let (sub_w, sub_h) = match chroma_array_type {
+        1 => (2, 2),
+        2 => (2, 1),
+        _ => (1, 1),
+    };
+    let side = |pic: u64, unit: u64, a: u32, b: u32| {
+        pic.checked_sub(unit * (u64::from(a) + u64::from(b)))
+            .filter(|&v| v != 0)
+            .and_then(|v| u32::try_from(v).ok())
+    };
+    Some((
+        side(width, sub_w, left, right)?,
+        side(height, sub_h * fields, top, bottom)?,
+    ))
 }
 
 #[cfg(test)]
