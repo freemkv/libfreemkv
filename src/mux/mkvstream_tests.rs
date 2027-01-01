@@ -4663,9 +4663,10 @@ fn malformed_chapters_still_open_and_mux() {
         ebml::CHAPTERS,
         &el(ebml::EDITION_ENTRY, &el(ebml::CHAPTER_ATOM, &a2)),
     );
-    for c in [ch, ch2] {
+    // A name that is not UTF-8 leaves the chapter its number; an oversized one drops the element.
+    for (c, names) in [(ch, vec!["1"]), (ch2, vec![])] {
         let bytes = synthetic_mkv("V_MPEG2", &c, &[]);
-        assert!(chapter_names(&c).is_empty());
+        assert_eq!(chapter_names(&c), names);
         assert!(probe_mkv(Cursor::new(bytes.clone())).is_ok());
         let mut s = MkvStream::open(Cursor::new(bytes)).unwrap();
         assert!(crate::pes::PesSource::read(&mut s).unwrap().is_none());

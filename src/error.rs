@@ -279,7 +279,7 @@ pub const E_MKV_LACING_INVALID: u16 = 9052;
 /// An `mkv://` SOURCE file is malformed or truncated — the EBML/Matroska reader
 /// rejected it (bad element ID or VINT size, an unknown-size element where a
 /// finite one is required, a child overrunning its parent, a truncated element
-/// body, a non-UTF-8 string element, an element size above the parser's
+/// body, a non-UTF-8 CodecID, an element size above the parser's
 /// allocation caps, an out-of-range TimestampScale / cluster timestamp / track
 /// number).
 ///

@@ -335,6 +335,29 @@ fn read_string_bounded(r: &mut impl Read, size: u64) -> io::Result<String> {
     ebml::read_string_val(r, checked_size(size, MAX_STRING_LEN)?)
 }
 
+// Text for people: control characters are escaped, and text that is not UTF-8 is `None`. Only a
+// size over the cap or a cut file is an error.
+fn read_text(r: &mut impl Read, size: u64) -> io::Result<Option<String>> {
+    let buf = ebml::read_binary_val(r, checked_size(size, MAX_STRING_LEN)?)?;
+    // The value ends at the first NUL (RFC 8794 13).
+    let text = buf.split(|&b| b == 0).next().unwrap_or_default();
+    let text = std::str::from_utf8(text).ok();
+    Ok(text.map(|s| super::demux_sink::escape_controls(s, &[])))
+}
+
+// `read_text` for a header element; text left out is logged.
+fn read_header_text(r: &mut impl Read, size: u64) -> io::Result<Option<String>> {
+    let text = read_text(r, size)?;
+    if text.is_none() {
+        tracing::warn!(
+            target: "mux",
+            code = crate::error::E_MKV_SOURCE_INVALID,
+            "an MKV header text is not UTF-8; left out"
+        );
+    }
+    Ok(text)
+}
+
 /// Read a bounded EBML float element (4- or 8-byte), reusing the same
 /// `checked_size` cap as the uint/string readers instead of a raw `as usize`
 /// truncation of an untrusted element size.
@@ -2296,11 +2319,13 @@ fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Result<MkvHea
                         ebml::TIMESTAMP_SCALE => ts_scale = read_uint_or(r, cs, 1_000_000)?,
                         ebml::DURATION => duration_ticks = Some(read_float_bounded(r, cs)?),
                         ebml::TITLE => {
-                            title = read_string_bounded(r, cs)?;
-                            title_seen = true;
+                            if let Some(t) = read_header_text(r, cs)? {
+                                title = t;
+                                title_seen = true;
+                            }
                         }
-                        ebml::MUXING_APP => muxing_app = Some(read_string_bounded(r, cs)?),
-                        ebml::WRITING_APP => writing_app = Some(read_string_bounded(r, cs)?),
+                        ebml::MUXING_APP => muxing_app = read_header_text(r, cs)?,
+                        ebml::WRITING_APP => writing_app = read_header_text(r, cs)?,
                         _ => {
                             skip_bytes(r, cs)?;
                         }
@@ -2576,6 +2601,7 @@ fn read_chapters_buf(r: &mut impl Read, size: u64) -> io::Result<Vec<u8>> {
 fn parse_chapters(body: &[u8]) -> io::Result<Vec<Chapter>> {
     // Only the edition to be read is held.
     let mut best: Option<(bool, Vec<Chapter>, u64)> = None;
+    let mut unnamed = 0u64;
     for_each_child(&mut &body[..], body.len() as u64, |r, cid, cs| {
         if cid != ebml::EDITION_ENTRY {
             return skip_bytes(r, cs);
@@ -2604,7 +2630,8 @@ fn parse_chapters(body: &[u8]) -> io::Result<Vec<Chapter>> {
                     }
                     ebml::CHAPTER_DISPLAY => for_each_child(r, cs, |r, cid, cs| {
                         if cid == ebml::CHAP_STRING && name.is_none() {
-                            name = Some(read_string_bounded(r, cs)?);
+                            name = read_text(r, cs)?;
+                            unnamed += u64::from(name.is_none());
                             Ok(())
                         } else {
                             skip_bytes(r, cs)
@@ -2632,6 +2659,13 @@ fn parse_chapters(body: &[u8]) -> io::Result<Vec<Chapter>> {
         }
         Ok(())
     })?;
+    if unnamed > 0 {
+        tracing::warn!(
+            target: "mux",
+            unnamed,
+            "MKV chapter names that are not UTF-8 are left out"
+        );
+    }
     let Some((_, chapters, over)) = best else {
         return Ok(Vec::new());
     };
@@ -3314,9 +3348,11 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
                 )?)
             }
             // An empty one keeps the default.
-            ebml::LANGUAGE if cs > 0 => lang = read_string_bounded(r, cs)?,
-            LANGUAGE_BCP47 => bcp47 = Some(read_string_bounded(r, cs)?),
-            ebml::TRACK_NAME => name = read_string_bounded(r, cs)?,
+            ebml::LANGUAGE if cs > 0 => {
+                lang = read_header_text(r, cs)?.unwrap_or_else(|| "und".into());
+            }
+            LANGUAGE_BCP47 => bcp47 = read_header_text(r, cs)?,
+            ebml::TRACK_NAME => name = read_header_text(r, cs)?.unwrap_or_default(),
             ebml::FLAG_FORCED => forced = read_uint_bounded(r, cs)? != 0,
             ebml::FLAG_DEFAULT => flag_default = read_uint_or(r, cs, 1)? != 0,
             ebml::VIDEO => video = parse_video(r, cs)?,
@@ -3494,7 +3530,7 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
     let probe = MkvProbeTrack {
         number: tnum,
         kind: MkvTrackKind::from_track_type(ttype),
-        codec_id,
+        codec_id: super::demux_sink::escape_controls(&codec_id, &[]),
         language: lang.clone(),
     };
     let cicp = video.cicp();
