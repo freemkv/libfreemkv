@@ -1393,7 +1393,7 @@ fn s0a_tick(p: i64, seed: i64) -> u64 {
 /// Overwrite a PES header's PTS, keeping its prefix nibble.
 fn set_pts(pes: &mut [u8], pts: u64) {
     let mut v = Vec::new();
-    push_timestamp(&mut v, pes[9] >> 4, pts);
+    crate::mux::mpg::pack::push_timestamp(&mut v, pes[9] >> 4, pts);
     pes[9..14].copy_from_slice(&v);
 }
 

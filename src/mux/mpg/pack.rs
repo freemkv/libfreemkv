@@ -227,8 +227,8 @@ pub(crate) struct PesFields {
     pub data_alignment: bool,
 }
 
-// A 33-bit timestamp with its 4-bit prefix and marker bits (MS-10).
-fn push_timestamp(h: &mut Vec<u8>, prefix: u8, ts: u64) {
+// A 33-bit timestamp with its 4-bit prefix and marker bits (MS-10, h222 Table 2-17).
+pub(crate) fn push_timestamp(h: &mut Vec<u8>, prefix: u8, ts: u64) {
     let ts = ts & 0x1_FFFF_FFFF;
     h.push((prefix << 4) | 0x01 | (((ts >> 29) & 0x0E) as u8));
     h.push((ts >> 22) as u8);
@@ -240,14 +240,36 @@ fn push_timestamp(h: &mut Vec<u8>, prefix: u8, ts: u64) {
 /// Header bytes a PES with `fields` takes before its payload.
 #[cfg(test)]
 pub(crate) fn pes_header_len(fields: &PesFields) -> usize {
-    9 + ts_bytes(fields) + if fields.pstd.is_some() { 3 } else { 0 }
+    9 + ts_bytes(fields.pts, fields.dts) + if fields.pstd.is_some() { 3 } else { 0 }
 }
 
-fn ts_bytes(f: &PesFields) -> usize {
-    match (f.pts, f.dts) {
+/// Bytes the timestamps of a PES header take.
+pub(crate) fn ts_bytes(pts: Option<u64>, dts: Option<u64>) -> usize {
+    match (pts, dts) {
         (None, _) => 0,
         (Some(_), None) => 5,
         (Some(_), Some(_)) => 10,
+    }
+}
+
+/// The part of a PES header from PTS_DTS_flags through the timestamps (MS-10): "When the
+/// PTS_DTS_flags field is set to '11', both the PTS fields and DTS fields shall be present"
+/// (h222:3237-3238); '10' = PTS only. `ext`: a 3-byte PES extension follows.
+pub(crate) fn push_times(h: &mut Vec<u8>, pts: Option<u64>, dts: Option<u64>, ext: bool) {
+    let pts_dts = match (pts, dts) {
+        (None, _) => 0x00,
+        (Some(_), None) => 0x80,
+        (Some(_), Some(_)) => 0xC0,
+    };
+    h.push(pts_dts | u8::from(ext)); // PES_extension_flag
+    h.push((ts_bytes(pts, dts) + if ext { 3 } else { 0 }) as u8);
+    match (pts, dts) {
+        (Some(p), None) => push_timestamp(h, 0b0010, p),
+        (Some(p), Some(d)) => {
+            push_timestamp(h, 0b0011, p);
+            push_timestamp(h, 0b0001, d);
+        }
+        (None, _) => {}
     }
 }
 
@@ -256,8 +278,7 @@ fn ts_bytes(f: &PesFields) -> usize {
 pub(crate) fn pes_header(stream_id: u8, fields: &PesFields, payload_len: usize) -> Vec<u8> {
     // MS-10 header and timestamps, MS-11 extension, MS-12 a bounded length.
     let ext = if fields.pstd.is_some() { 3 } else { 0 };
-    let hdl = ts_bytes(fields) + ext;
-    let length = 3 + hdl + payload_len;
+    let length = 3 + ts_bytes(fields.pts, fields.dts) + ext + payload_len;
     debug_assert!(
         length <= usize::from(u16::MAX),
         "a PES always fits one pack"
@@ -266,21 +287,7 @@ pub(crate) fn pes_header(stream_id: u8, fields: &PesFields, payload_len: usize) 
     h.extend_from_slice(&(length as u16).to_be_bytes());
     // '10', scrambling 00, priority 0, data_alignment_indicator, copyright 0, original 1.
     h.push(0x81 | (u8::from(fields.data_alignment) << 2));
-    let pts_dts = match (fields.pts, fields.dts) {
-        (None, _) => 0x00,
-        (Some(_), None) => 0x80,
-        (Some(_), Some(_)) => 0xC0,
-    };
-    h.push(pts_dts | if ext > 0 { 0x01 } else { 0x00 });
-    h.push(hdl as u8);
-    match (fields.pts, fields.dts) {
-        (Some(p), None) => push_timestamp(&mut h, 0b0010, p),
-        (Some(p), Some(d)) => {
-            push_timestamp(&mut h, 0b0011, p);
-            push_timestamp(&mut h, 0b0001, d);
-        }
-        (None, _) => {}
-    }
+    push_times(&mut h, fields.pts, fields.dts, ext > 0);
     if let Some((scale, size)) = fields.pstd {
         // PES_extension: only P-STD_buffer_flag set; reserved '111'.
         h.push(0x1E);
