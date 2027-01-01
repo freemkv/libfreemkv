@@ -105,3 +105,64 @@ fn stop_reaches_a_dir_pipeline_blocked_in_a_read() {
         "the blocked read ends Halted"
     );
 }
+
+// An MKV with an AC-3 track, a button track the reader does not carry, and 10 MiB of
+// blocks on `track`: more than the reader buffers at once.
+fn undelivered_mkv(track: u8) -> Vec<u8> {
+    use crate::mux::ebml;
+    let entry = |number: u64, kind: u64, codec: &str| {
+        let mut body = Vec::new();
+        ebml::write_uint(&mut body, ebml::TRACK_NUMBER, number).unwrap();
+        ebml::write_uint(&mut body, ebml::TRACK_TYPE, kind).unwrap();
+        ebml::write_string(&mut body, ebml::CODEC_ID, codec).unwrap();
+        let mut out = Vec::new();
+        ebml::write_binary(&mut out, ebml::TRACK_ENTRY, &body).unwrap();
+        out
+    };
+    let tracks = [entry(1, 2, ebml::CODEC_AC3), entry(2, 18, "B_BUTTONS")].concat();
+    let mut out = Vec::new();
+    ebml::write_id(&mut out, ebml::EBML).unwrap();
+    ebml::write_size(&mut out, 0).unwrap();
+    ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
+    ebml::write_unknown_size(&mut out).unwrap();
+    ebml::write_binary(&mut out, ebml::INFO, &[]).unwrap();
+    ebml::write_binary(&mut out, ebml::TRACKS, &tracks).unwrap();
+    ebml::write_id(&mut out, ebml::CLUSTER).unwrap();
+    ebml::write_unknown_size(&mut out).unwrap();
+    let mut block = vec![0x80 | track, 0, 0, 0x80];
+    block.resize(4 + 64 * 1024, 0);
+    for _ in 0..160 {
+        ebml::write_binary(&mut out, ebml::SIMPLE_BLOCK, &block).unwrap();
+    }
+    out
+}
+
+// A `mkv://` read that finds nothing to deliver still ends on a Stop.
+#[test]
+fn a_stop_ends_a_long_run_of_undelivered_mkv_blocks() {
+    let deselected = InputOptions {
+        selection: crate::StreamSelection {
+            audio: crate::PidFilter::Only(Vec::new()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for (case, track, opts) in [(0, 2, InputOptions::default()), (1, 1, deselected)] {
+        let path = std::env::temp_dir().join(format!(
+            "freemkv_stop_mkv_{}_{case}.mkv",
+            std::process::id()
+        ));
+        std::fs::write(&path, undelivered_mkv(track)).unwrap();
+        let ctx = crate::ctx::Ctx::default();
+        let url = format!("mkv://{}", path.display());
+        let mut s = super::open_stream_url(&url, &opts, &ctx).unwrap();
+        ctx.halt.cancel();
+        let read = s.read();
+        drop(s);
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            crate::error::is_halt(&read.expect_err("stopped")),
+            "case {case}"
+        );
+    }
+}
