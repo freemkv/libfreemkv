@@ -90,7 +90,7 @@ fn resolve_with_budget(
 
 // ── Tier 1 ───────────────────────────────────────────────────────────────────
 
-// Cap on bytes decoded from a single embedded manifest as UTF-8. Manifests are
+// Cap on bytes decoded from a single embedded manifest. Manifests are
 // small; a hostile jar entry can't force an unbounded scan.
 const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 
@@ -106,9 +106,9 @@ fn tier1_manifest_sweep(
         if bytes.len() > MAX_MANIFEST_BYTES {
             return None;
         }
-        let text = std::str::from_utf8(bytes).ok()?;
+        let text = super::manifest_text(bytes.to_vec(), name);
         let exists = |id: u16| real.contains(&id);
-        hint_from_manifest(name, text, &exists).filter(|h| h.playlist_id.is_some_and(exists))
+        hint_from_manifest(name, &text, &exists).filter(|h| h.playlist_id.is_some_and(exists))
     })
 }
 
