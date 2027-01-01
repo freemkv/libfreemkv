@@ -37,10 +37,6 @@ use crate::udf::UdfFs;
 pub use bdmt::DiscMetadata;
 pub(crate) use bdmt::{display_text, is_placeholder_title};
 
-// Re-exported via crate::disc — the public API surfaces these next to
-// AudioStream/SubtitleStream so callers can map purpose/qualifier to display
-// text in their own locale.
-
 /// The one elementary stream a label describes, named the way the disc names
 /// it: a PID inside a clip. A PID is only unique within one clip — two
 /// unrelated `.m2ts` files both open their first audio at 0x1100 — so the clip
@@ -123,14 +119,12 @@ type DetectFn = fn(&mut dyn SectorSource, &UdfFs) -> bool;
 type ParseFn = fn(&mut dyn SectorSource, &UdfFs) -> Option<ParseResult>;
 
 /// Per-parser claim of how reliable its output is. Used by the
-/// registry to pick between parsers when more than one matches (e.g.
-/// a disc that has both `bluray_project.bin` and `playlists.xml`).
+/// registry to pick between parsers when more than one matches.
 ///
-/// `High`: full schema extracted, no fallback or guessing. `Medium`:
-/// matched but degraded (missing fields, undecoded sub-table). `Low`:
-/// universal MPLS fallback — spec-mandated language + base codec with
-/// no editorial labels. Registry prefers `High > Medium > Low`; ties
-/// fall to array order.
+/// `High`: full schema extracted, no fallback or guessing. `Medium`: matched but degraded
+/// (missing fields, undecoded sub-table). `Low`: the MPLS floor, menu-art language hints,
+/// or a Deluxe decode that lost sync. Registry prefers `High > Medium > Low`; ties fall to
+/// array order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Confidence {
     Low,
@@ -211,12 +205,20 @@ fn digits(s: &str) -> String {
     s.chars().filter(|c| c.is_ascii_digit()).collect()
 }
 
-// A manifest element's stated running time: the first of `keys` whose digits
-// parse to a non-zero number of seconds.
+// A manifest element's stated running time: the first of `keys` holding a non-zero number of
+// seconds, whole or decimal, with an optional `s`/`sec` unit. Any other form is not a time.
 pub(crate) fn stated_duration_secs(element: &str, keys: &[&str]) -> Option<u64> {
     keys.iter().find_map(|k| {
         let v = xml::attr(element, k)?;
-        digits(&v).parse::<u64>().ok().filter(|&d| d > 0)
+        let v = v.trim_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'');
+        let end = v.bytes().take_while(u8::is_ascii_digit).count();
+        let unit = v[end..].trim();
+        let known = unit.is_empty()
+            || unit.starts_with('.')
+            || ["s", "sec", "secs", "seconds"]
+                .iter()
+                .any(|u| unit.eq_ignore_ascii_case(u));
+        v[..end].parse().ok().filter(|&d: &u64| known && d > 0)
     })
 }
 
@@ -267,9 +269,8 @@ impl ParseResult {
         }
     }
 
-    /// Convenience for the universal MPLS fallback: spec-derived
-    /// stream language + codec, but no editorial labels (commentary,
-    /// SDH, etc.). Framework parsers always win over `low`.
+    /// Convenience for labels that are a floor or a guess: spec-derived language and codec,
+    /// menu-art hints, or a decode that lost sync. A `medium` or `high` result always wins.
     pub fn low(labels: Vec<StreamLabel>) -> Self {
         ParseResult {
             labels,
@@ -1062,15 +1063,14 @@ pub fn audio_codec_label(
     generate_audio_label(codec, channels, false).into_owned()
 }
 
-// The generated label, shared from the static label table (no allocation per stream).
+// The generated label, from the static label table: streams naming the same text share one
+// copy. A secondary track gets the same text: callers show it from `AudioStream::secondary`.
 pub(crate) fn generate_audio_label(
     codec: &crate::disc::Codec,
     channels: &crate::disc::AudioChannels,
-    secondary: bool,
+    _secondary: bool,
 ) -> std::borrow::Cow<'static, str> {
-    static_label(generate_audio_label_inner(
-        codec, channels, secondary, false,
-    ))
+    static_label(generate_audio_label_inner(codec, channels, false))
 }
 
 // Atmos-aware variant of generate_audio_label: folds the object-audio marker into the codec
@@ -1078,15 +1078,14 @@ pub(crate) fn generate_audio_label(
 pub(crate) fn generate_audio_label_atmos(
     codec: &crate::disc::Codec,
     channels: &crate::disc::AudioChannels,
-    secondary: bool,
+    _secondary: bool,
 ) -> std::borrow::Cow<'static, str> {
-    static_label(generate_audio_label_inner(codec, channels, secondary, true))
+    static_label(generate_audio_label_inner(codec, channels, true))
 }
 
 fn generate_audio_label_inner(
     codec: &crate::disc::Codec,
     channels: &crate::disc::AudioChannels,
-    _secondary: bool,
     atmos: bool,
 ) -> String {
     use crate::disc::{AudioChannels, Codec};
@@ -1232,7 +1231,16 @@ fn extract(
         merge_mpls_floor(&mut labels, &floor.labels);
     }
 
-    (labels, feature_playlist)
+    // The feature hint is separate evidence: a parser that lost on labels may still name it.
+    let hint = feature_playlist.filter(|h| !h.is_empty()).or_else(|| {
+        candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, r))| r.feature_playlist.as_ref().is_some_and(|h| !h.is_empty()))
+            .max_by_key(|(i, (_, r))| (r.confidence, std::cmp::Reverse(*i)))
+            .and_then(|(_, (_, r))| r.feature_playlist.clone())
+    });
+    (labels, hint)
 }
 
 /// Whether a chosen parser's labels get the MPLS floor merged in: every
@@ -1271,7 +1279,7 @@ fn merge_mpls_floor(framework: &mut Vec<StreamLabel>, mpls: &[StreamLabel]) {
     }
     tracing::info!(
         gap_fill_added = added.len(),
-        "MPLS floor merged: streams the framework parser named no label for"
+        "MPLS floor merged: one label per playlist stream"
     );
     framework.extend(added);
     sort_labels(framework);
@@ -1281,17 +1289,16 @@ fn merge_mpls_floor(framework: &mut Vec<StreamLabel>, mpls: &[StreamLabel]) {
 /// vendor slots first in slot order, then the PID-named labels by the stream
 /// they name. Ordering is presentation only — nothing binds through it.
 fn sort_labels(labels: &mut [StreamLabel]) {
-    labels.sort_by(|a, b| {
-        let key = |l: &StreamLabel| {
-            (
-                type_tag(l.stream_type),
-                l.stream_id.is_some(),
-                l.stream_number,
-                l.stream_id.as_ref().map(|i| (i.clip_id.clone(), i.pid)),
-            )
-        };
-        key(a).cmp(&key(b))
-    });
+    fn key(l: &StreamLabel) -> (u8, bool, u16, Option<(&str, u16)>) {
+        let id = l.stream_id.as_ref();
+        (
+            type_tag(l.stream_type),
+            id.is_some(),
+            l.stream_number,
+            id.map(|i| (i.clip_id.as_str(), i.pid)),
+        )
+    }
+    labels.sort_by(|a, b| key(a).cmp(&key(b)));
 }
 
 /// Stable sort key for `StreamLabelType`. Audio < Subtitle so the
@@ -1477,11 +1484,10 @@ pub struct LabelAnalysis {
     /// to per-stream labels; populated independently from the parser
     /// registry.
     pub disc_metadata: Option<bdmt::DiscMetadata>,
-    /// Number of MPLS-derived floor labels merged on top of the framework
-    /// parser's output — one per playlist-referenced stream the framework
-    /// named no label for. 0 means the framework already named every one, or
-    /// MPLS itself was the chosen parser. Diagnostic for the labels-analyze
-    /// tool.
+    /// Number of MPLS-derived floor labels merged on top of the framework parser's output:
+    /// one per `(clip, PID)` a playlist lists. Framework labels name STN slots, not
+    /// streams, so a stream the framework also labelled is counted too. 0 when MPLS itself
+    /// was the chosen parser or gave nothing. Diagnostic for the labels-analyze tool.
     pub gap_fill_added: usize,
     /// Per-playlist chapter summary rows ([`ChapterSummary`]): playlist filename,
     /// chapter count, duration in seconds.
