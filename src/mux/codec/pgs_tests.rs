@@ -402,14 +402,15 @@ fn malformed_next_pcs_does_not_give_an_incomplete_clear_a_visible_duration() {
 fn pending_clear_memory_is_bounded_and_next_pcs_resynchronizes() {
     let mut parser = PgsParser::new();
     parser.parse(&packet(pcs(0, false, 0), Some(90_000)));
-    // A corrupt clear that keeps appending WDS-like bytes must remain bounded.
+    // A corrupt clear that keeps appending WDS-like bytes is left out at the cap.
     for _ in 0..20 {
         parser.parse(&packet(vec![0x17; 256 * 1024], None));
     }
-    assert!(parser.pending.as_ref().unwrap().1.len() <= MAX_PGS_PENDING_BYTES);
+    assert!(parser.pending.is_none());
+    assert_eq!(parser.dropped, 1);
     let frames = parser.parse(&packet(clear(1), Some(180_000)));
-    assert_eq!(frames.len(), 2);
-    assert_eq!(frames[1].data, clear(1));
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].data, clear(1));
     assert!(parser.pending.is_none());
 }
 

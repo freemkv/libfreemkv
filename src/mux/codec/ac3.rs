@@ -117,6 +117,8 @@ pub struct Ac3Parser {
     anchor: Option<PtsAnchor>,
     /// Bytes discarded since the last access unit in earlier packets.
     skipped: usize,
+    /// The cut frame kept at the front of `acc` began its PES.
+    lead_cut: bool,
     /// Test-only: syncframes examined (sized + CRC-gated) by
     /// `scan_access_units`. Pins the resume above — the property it exists for
     /// is a WORK bound, which no frame-level assertion can observe.
@@ -145,6 +147,7 @@ impl Ac3Parser {
             last_good: None,
             anchor: None,
             skipped: 0,
+            lead_cut: false,
             #[cfg(test)]
             frames_scanned: 0,
         }
@@ -291,6 +294,7 @@ impl Ac3Parser {
         // End of the last access unit in `data`, and the bytes skipped since it before `data`.
         let mut unit_end = 0usize;
         let mut skipped = self.skipped;
+        let lead_cut = std::mem::take(&mut self.lead_cut);
         // Bytes that may be CRC-checked for inner candidates, so crafted input stays linear.
         let mut crc_budget = 4 * data.len() + 64 * 1024;
 
@@ -398,10 +402,11 @@ impl Ac3Parser {
             };
             // In the fragment a gap or the start left: with nothing vouching for the frame it is
             // not a unit. Its bytes count as skipped, and the timestamp waits for a real frame.
-            let leads = anchors
-                .iter()
-                .flatten()
-                .any(|a| a.at == start && a.skipped == 0);
+            let leads = (lead_cut && start == 0)
+                || anchors
+                    .iter()
+                    .flatten()
+                    .any(|a| a.at == start && a.skipped == 0);
             if self.behind_gap && failed && !lands && !leads && pending.is_none() {
                 if self.last_good.is_none() {
                     self.tally.record_drop(
@@ -428,6 +433,7 @@ impl Ac3Parser {
                 (skipped, unit_end) = (0, start);
             }
             if cut {
+                self.lead_cut = leads && !at_eos;
                 // Incomplete: keep for the next PES. A new unit's header settles the one before
                 // it, so that one is not held and this unit keeps the timestamp it was given.
                 ext_ahead = extends || undecided;
@@ -576,7 +582,11 @@ impl Ac3Parser {
             // Less than one unit is the frame the gap or the end cut.
             Some(g) if unowned < g.bytes => (0, g.dur_ns, g.bytes),
             Some(g) => (lost_units(unowned, g.bytes), g.dur_ns, g.bytes),
-            None => (i64::from(unowned > MAX_FRAME_BYTES), 0, unowned),
+            None => (
+                i64::from(unowned > MAX_FRAME_BYTES && self.tally.is_untouched()),
+                0,
+                unowned,
+            ),
         };
         for _ in 0..lost {
             self.tally
@@ -820,6 +830,7 @@ impl CodecParser for Ac3Parser {
             }
             acc.clear();
             self.skipped = 0;
+            self.lead_cut = false;
             self.anchor = None;
         } else if tail == 0 {
             acc.clear();

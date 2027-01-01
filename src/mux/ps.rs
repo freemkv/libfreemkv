@@ -195,7 +195,7 @@ pub(crate) struct VobuNav {
     skipped: bool,
     // A clock jump after a skip was closed and no video packet has carried it yet.
     joined: bool,
-    // Joins over skipped content so far; each audio track reads the change.
+    // Joins over skipped content so far; each audio and subtitle track reads the change.
     pub(crate) skip_joins: u64,
 }
 

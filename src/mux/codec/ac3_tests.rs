@@ -2062,6 +2062,19 @@ fn a_frame_cut_just_before_its_end_is_no_loss() {
 }
 
 #[test]
+fn a_damaged_first_frame_running_past_its_packet_keeps_its_slot() {
+    let good = make_ac3_frame(0, 20);
+    let mut bad = good.clone();
+    bad[4] = 36; // declares 2560 bytes
+    let (_, f) = parse_all(vec![
+        ac3_pes([&bad[..], &good, &good].concat(), Some(90_000)),
+        ac3_pes(good.repeat(2), None),
+    ]);
+    let pts: Vec<i64> = f.iter().map(|f| f.pts_ns).collect();
+    assert_eq!(pts, slot_pts(&[1, 2, 3, 4]));
+}
+
+#[test]
 fn a_false_sync_before_the_first_frame_does_not_delay_it() {
     let good = make_ac3_frame(0, 20);
     let mut tail = [0x22u8; 40];
