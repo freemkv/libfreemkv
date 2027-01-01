@@ -176,6 +176,10 @@ harness = false
 name = "mux_audio_framers"
 harness = false
 
+[[bench]]
+name = "mux_video_parsers"
+harness = false
+
 # Synthetic-tree scan timing and allocation counts (no drive needed).
 [[bench]]
 name = "scan"
