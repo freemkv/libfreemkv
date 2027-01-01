@@ -593,6 +593,15 @@
 - `demux://`: chapter times of a Blu-ray title match the exported video when its first picture is not at the start of the title.
 - MP4 output: audio tracks are marked as alternatives of one another.
 - MP4 output: 1080- and 2160-line video stored as 1088 or 2176 lines is declared with its real height also when the source states a display shape.
+- Blu-ray and M2TS: a last picture cut off by damage at the end of the title is left out instead of written broken.
+- Blu-ray and M2TS: a complete picture just before a damaged spot is no longer dropped when it ends with two filler bytes.
+- DVD and HD DVD subtitles: a subtitle with a damaged length is left out and counted instead of written cut off, and one whose length field is split across packets is kept.
+- MPEG-2: a frame-rate change before the first timestamp no longer makes the picture times step back.
+- Dolby Digital: a damaged spot one or two bytes into a frame no longer delays the next frame by 32 ms or counts an extra loss (48 and 32 kHz).
+- MLP audio: a header bit that only TrueHD uses no longer makes good MLP units look damaged or hides damaged ones.
+- MPG, VOB and EVO: packets hidden behind a header with a damaged length are counted and logged.
+- Video data given up because no picture start was found, or because a picture passed the size limit, now counts as an error.
+- A crafted MPEG-2 stream with millions of tiny pictures in one packet can no longer exhaust memory.
 
 ## [1.8.15] — 2026-12-30
 
