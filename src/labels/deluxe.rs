@@ -1795,7 +1795,10 @@ fn title_labels(
                 continue;
             };
             let own = &own[tag];
-            let slot = |l: &StreamLabel| own.get(usize::from(l.stream_number).checked_sub(1)?);
+            let slot = |l: &StreamLabel| {
+                let index = usize::from(l.stream_number).checked_sub(1);
+                index.and_then(|i| own.get(i))
+            };
             let fits =
                 table.labels.iter().all(|l| {
                     slot(l).is_some_and(|s| super::languages_compatible(&l.language, &s.2))
