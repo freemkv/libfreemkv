@@ -204,18 +204,27 @@ fn a_segment_range_is_one_run_of_sectors() {
         end_spn,
     };
     // Packets 630..=650: bytes 120960..124992, sectors 59, 60 and 61; 60 is the second extent's.
-    assert_eq!(super::segment_range(&clip(500), &seg(630, 650)), None);
     assert_eq!(
-        super::segment_range(&clip(160), &seg(630, 650)),
+        super::segment_range(&super::ClipMap::new(&clip(500)), &seg(630, 650)),
+        None
+    );
+    assert_eq!(
+        super::segment_range(&super::ClipMap::new(&clip(160)), &seg(630, 650)),
         Some((159, 162))
     );
     assert_eq!(
-        super::segment_range(&clip(500), &seg(640, 671)),
+        super::segment_range(&super::ClipMap::new(&clip(500)), &seg(640, 671)),
         Some((500, 503)),
         "one whole unit"
     );
-    assert_eq!(super::segment_range(&clip(500), &seg(650, 640)), None);
-    assert_eq!(super::segment_range(&clip(500), &seg(1270, 1280)), None);
+    assert_eq!(
+        super::segment_range(&super::ClipMap::new(&clip(500)), &seg(650, 640)),
+        None
+    );
+    assert_eq!(
+        super::segment_range(&super::ClipMap::new(&clip(500)), &seg(1270, 1280)),
+        None
+    );
 }
 
 #[test]

@@ -66,8 +66,9 @@ pub(crate) fn layout(
     }
     let mut ranges = Vec::with_capacity(segments.len());
     let mut unresolved = false;
+    let map = ClipMap::new(&clip);
     for seg in &segments {
-        match segment_range(&clip, seg) {
+        match segment_range(&map, seg) {
             Some((a, b)) => ranges.push((a, b, seg.index)),
             None => unresolved = true,
         }
@@ -80,15 +81,48 @@ pub(crate) fn layout(
     }))
 }
 
+// The clip's extents with the clip byte each ends at: `clip_byte_to_lba` without the walk.
+struct ClipMap<'a> {
+    extents: &'a [Extent],
+    ends: Vec<u64>,
+}
+
+impl<'a> ClipMap<'a> {
+    fn new(extents: &'a [Extent]) -> Self {
+        let mut end = 0u64;
+        let ends = extents
+            .iter()
+            .map(|e| {
+                end += u64::from(e.sector_count) * SECTOR_BYTES_U64;
+                end
+            })
+            .collect();
+        ClipMap { extents, ends }
+    }
+
+    fn lba(&self, byte: u64) -> Option<u32> {
+        let i = self.ends.partition_point(|&end| {
+            super::step();
+            end <= byte
+        });
+        let e = self.extents.get(i)?;
+        let start = i.checked_sub(1).map_or(0, |p| self.ends[p]);
+        Some(
+            e.start_lba
+                .saturating_add(((byte - start) / SECTOR_BYTES_U64) as u32),
+        )
+    }
+}
+
 // The `[start, end)` sectors `seg` touches, or `None` when they are not one run of the clip.
-fn segment_range(clip: &[Extent], seg: &Segment) -> Option<(u32, u32)> {
+fn segment_range(clip: &ClipMap, seg: &Segment) -> Option<(u32, u32)> {
     if seg.start_spn > seg.end_spn {
         return None;
     }
     let first = seg.start_spn as u64 * SPN_BYTES;
     let last = (seg.end_spn as u64 + 1) * SPN_BYTES - 1;
-    let a = clip_byte_to_lba(clip, first)?;
-    let b = clip_byte_to_lba(clip, last)?;
+    let a = clip.lba(first)?;
+    let b = clip.lba(last)?;
     // Counted in the clip's sectors: a segment need not start on one.
     let run = last / SECTOR_BYTES_U64 - first / SECTOR_BYTES_U64;
     (u64::from(b.checked_sub(a)?) == run).then_some((a, b.saturating_add(1)))
@@ -399,14 +433,10 @@ pub(crate) fn filter_addressable_segments(
     segments: Vec<crate::aacs::segment::Segment>,
     extents: &[crate::disc::Extent],
 ) -> Vec<crate::aacs::segment::Segment> {
+    let map = ClipMap::new(extents);
     segments
         .into_iter()
-        .filter(|s| {
-            #[cfg(test)]
-            extents.iter().for_each(|_| super::step());
-            crate::aacs::segment::clip_byte_to_lba(extents, s.start_spn as u64 * SPN_BYTES)
-                .is_some()
-        })
+        .filter(|s| map.lba(s.start_spn as u64 * SPN_BYTES).is_some())
         .collect()
 }
 
