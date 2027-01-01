@@ -113,7 +113,13 @@ fn metadata_ranges_clamp_a_hostile_metadata_size() {
 
 #[test]
 fn range_walks_fail_instead_of_collecting_unbounded_extents() {
-    let files: Vec<DirEntry> = (1..=400).map(|i| file(&format!("F{i}"), i)).collect();
+    // Each file declares the length its 228 one-sector extents hold.
+    let files: Vec<DirEntry> = (1..=400)
+        .map(|i| DirEntry {
+            size: 228 * 2048,
+            ..file(&format!("F{i}"), i)
+        })
+        .collect();
     let fs = fs_of(0, 1, files);
     let a = fs.metadata_sector_ranges(&mut GenReader::new(228));
     assert!(a.is_err(), "collect_file_ranges must cap its list");
