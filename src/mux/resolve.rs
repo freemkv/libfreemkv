@@ -374,8 +374,8 @@ impl std::fmt::Debug for InputOptions {
 /// Open a PES input stream (produces PES frames) for the run `ctx`: [`open_source`] then the
 /// PES stream of `opts.title_index`. Every input scheme opens here, `disc://` included (the
 /// drive is brought up and scanned with default [`crate::disc::ScanOptions`]). Its halt
-/// reaches the scan, crack, reads and demux and the network and stdin receives (`mkv://`,
-/// `mp4://` read inline); image and PS reads report `BytesRead`; stats count loss.
+/// reaches the scan, crack, reads and demux and the network and stdin receives (`mkv://`
+/// and `mp4://` check it at each file read); image and PS reads report `BytesRead`; stats count loss.
 ///
 /// [`open_source`]: super::source::open_source
 pub fn input(
@@ -417,6 +417,25 @@ pub(crate) fn open_stream_url(
     super::selected::SelectedSource::wrap(source, &opts.selection).map_err(io::Error::from)
 }
 
+// A file read inline by its container reader: every read first looks for the run's Stop.
+struct StopRead<R> {
+    inner: R,
+    halt: crate::halt::Halt,
+}
+
+impl<R: io::Read> io::Read for StopRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.halt.check()?;
+        self.inner.read(buf)
+    }
+}
+
+impl<R: io::Seek> io::Seek for StopRead<R> {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
 // The container or stream input `url`, all of its tracks.
 fn open_container(
     url: &str,
@@ -441,7 +460,11 @@ fn open_container(
         }
         StreamUrl::Mkv { ref path } => {
             validate_file_path(path, "mkv")?;
-            let staged = Stage::eager(std::fs::File::open(path)?, opts.raw)?;
+            let file = StopRead {
+                inner: std::fs::File::open(path)?,
+                halt: ctx.halt.clone(),
+            };
+            let staged = Stage::eager(file, opts.raw)?;
             let reader = std::io::BufReader::with_capacity(IO_BUF_SIZE, staged);
             Ok(Box::new(MkvStream::open(reader)?))
         }
@@ -468,7 +491,11 @@ fn open_container(
                 .and_then(|s| s.to_str())
                 .unwrap_or("mp4")
                 .to_string();
-            let staged = Stage::eager(std::fs::File::open(path)?, opts.raw)?;
+            let file = StopRead {
+                inner: std::fs::File::open(path)?,
+                halt: ctx.halt.clone(),
+            };
+            let staged = Stage::eager(file, opts.raw)?;
             Ok(Box::new(super::mp4::Mp4Reader::from_reader(staged, name)?))
         }
         StreamUrl::Mpg { ref path } => {

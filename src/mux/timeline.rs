@@ -22,6 +22,8 @@ pub(crate) const JUMP_PICTURES: u32 = 32;
 const JUMP_MIN_RUN: u32 = 8;
 // The longest a picture lasts in moving video: how far a damaged run can carry the clock.
 const SLOWEST_PICTURE_NS: i64 = 100_000_000;
+// The largest step back that counts as picture reorder when its depth is measured.
+const MAX_REORDER_DIP_NS: i64 = 1_000_000_000;
 // One turn of the 33-bit, 90 kHz PTS, in ns.
 const PTS_WRAP_NS: i64 = (1i64 << 33) * 100_000 / 9;
 
@@ -82,13 +84,8 @@ struct Run {
 struct TrackPos {
     clip: usize,
     last_raw_ns: Option<i64>,
-    /// The last OUTPUT timestamp emitted for this track.
-    ///
-    /// The placement rules are heuristics over marks; this is the invariant
-    /// they exist to serve — a track's output must never run backwards. Three
-    /// successive audit rounds found a different hole in the heuristics, each
-    /// silently losing content or rewinding, so the invariant is now checked
-    /// directly rather than inferred from which rule happened to fire.
+    /// The last OUTPUT timestamp emitted for this track. The placement rules are heuristics
+    /// over marks; this checks what they are for: a track's output never runs backwards.
     last_out_ns: Option<i64>,
     /// What this video track's trims took from the pictures after them.
     refs: TrimRefs,
@@ -727,10 +724,8 @@ impl TimelineContinuity {
         src_byte: Option<u64>,
         pic: Option<SeamPic>,
     ) -> Option<i64> {
-        if self.seams.is_some() {
-            // Take the plan out for the call so `place` can borrow `self`
-            // mutably without fighting the borrow checker over the whole struct.
-            let mut plan = self.seams.take().expect("checked is_some");
+        if let Some(mut plan) = self.seams.take() {
+            // The plan is taken out for the call, so `place` can borrow it mutably beside `self`.
             let placed = match pic {
                 Some(pic) => plan.place_picture(raw_pts_ns, track, has_reorder, src_byte, pic),
                 None => plan.place(raw_pts_ns, track, has_reorder, src_byte),
@@ -1012,7 +1007,7 @@ impl TimelineContinuity {
             );
         }
         let dip = high.saturating_sub(adj);
-        if (1..=1_000_000_000).contains(&dip) {
+        if (1..=MAX_REORDER_DIP_NS).contains(&dip) {
             self.dip_ns = self.dip_ns.max(dip);
         }
         self.run = self.run.saturating_add(1);
