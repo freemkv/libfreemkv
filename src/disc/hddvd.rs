@@ -44,9 +44,6 @@ const VTI_CLIP_ENTRY_STRIDE: usize = 0x140;
 /// `.EVO` tokens (up to the 64 MiB UDF read cap) can't burn CPU/memory.
 const MAX_VTI_HITS: usize = 8192;
 
-// Clip times tick at 45 kHz, as in an MPLS.
-const CLIP_TICKS_PER_SEC: f64 = 45_000.0;
-
 // Windows sampled per EVO, sectors per window, and EVOs sampled when judging whether an
 // HD DVD's content is scrambled.
 const SCRAMBLE_SAMPLE_WINDOWS: u64 = 2;
@@ -993,7 +990,8 @@ fn compose_xpl_titles(
         // Mirrors bluray.rs's `seen_clips.insert(...)` gate: push a clip's
         // extents/size only the first time its `.evo` key is seen.
         let mut seen_evos: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        let ticks = |secs: f64| (secs * CLIP_TICKS_PER_SEC).clamp(0.0, u32::MAX as f64) as u32;
+        let ticks =
+            |secs: f64| (secs * crate::disc::MPLS_TICKS_PER_SEC).clamp(0.0, u32::MAX as f64) as u32;
         for c in &t.clips {
             let Some((orig, size, exts)) = clip_extents.get(&c.evo) else {
                 continue;
