@@ -190,6 +190,18 @@
 - Transport streams: a Blu-ray picture-in-picture video is marked secondary. Writing an MKV header waits up to 5 seconds of the source for that video's decoder configuration.
 - M2TS output: memory stays bounded when a stream sends very many empty frames at the start.
 - M2TS output: its warnings now appear under the `mux` log target.
+- demux:// and sub://: subtitle files now start at the first picture, like the video and the audio delay; subtitles from .m2ts files and DVD episodes no longer come out late.
+- demux://, video://, audio://, sub://: writing to slow or network folders no longer builds up gigabytes of unwritten data, and a slow finish is no longer mistaken for a hang.
+- demux://: very long disc or file titles are shortened in file names instead of failing the export.
+- demux://: H.264/HEVC files put the access unit delimiter before the parameter sets.
+- demux://: an AV1 track is now reported as not delivered in a playable form.
+- mp4:// output: one damaged audio or video timestamp no longer shifts the rest of the track or adds an hour to the file.
+- mp4:// output: audio timing is rounded, not cut, which keeps the index small.
+- mp4:// output: audio languages are written with the codes players expect (fra, deu).
+- mp4:// input: damaged files that lose a track, its samples or its keyframe list are now reported as damaged.
+- mp4:// input: AAC sound in QuickTime .mov files is read with its settings.
+- mp4:// input: crafted files can no longer stall the open.
+- chapters:// (.vtt): chapters less than a millisecond apart are no longer lost.
 
 ## [1.8.15] — 2026-12-30
 
