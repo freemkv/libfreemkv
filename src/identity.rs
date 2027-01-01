@@ -8,7 +8,7 @@
 //!   MMC-6 §5.3.10 — Feature 010Ch (Firmware Information)
 
 use crate::error::Result;
-use crate::scsi::{DataDirection, ScsiTransport, gc_feature_descriptor, gc_reply_len};
+use crate::scsi::{DataDirection, ScsiTransport, gc_feature_descriptor, gc_reply_len, printable};
 
 /// Drive identity from standard SCSI commands.
 ///
@@ -194,14 +194,6 @@ fn trimmed(s: &str) -> &str {
 fn gc_text(field: &[u8]) -> String {
     let text = String::from_utf8_lossy(field);
     printable(trimmed(&text))
-}
-
-// Drive-supplied text is untrusted: control characters (bar NUL padding) become `?`
-// so they cannot reach a terminal or log through `Display`.
-fn printable(s: &str) -> String {
-    s.chars()
-        .map(|c| if c.is_control() && c != '\0' { '?' } else { c })
-        .collect()
 }
 
 /// Extract an ASCII string field from raw SCSI data.

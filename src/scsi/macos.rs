@@ -587,9 +587,9 @@ fn drive_info_from_shim(info: &ShimDriveInfo) -> Option<super::DriveInfo> {
             bsd_name.to_string()
         },
         path,
-        vendor: cstr_to_str(&info.vendor).to_string(),
-        model: cstr_to_str(&info.model).to_string(),
-        firmware: cstr_to_str(&info.firmware).to_string(),
+        vendor: super::printable(cstr_to_str(&info.vendor)),
+        model: super::printable(cstr_to_str(&info.model)),
+        firmware: super::printable(cstr_to_str(&info.firmware)),
     })
 }
 

@@ -1163,7 +1163,7 @@ fn sysfs_identity(name: &str) -> (String, String, String) {
     };
     let read = |field: &str| -> String {
         std::fs::read_to_string(format!("/sys/class/{class}/{name}/device/{field}"))
-            .map(|s| s.trim().to_string())
+            .map(|s| super::printable(s.trim()))
             .unwrap_or_default()
     };
     (read("vendor"), read("model"), read("rev"))

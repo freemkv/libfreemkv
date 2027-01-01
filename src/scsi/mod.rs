@@ -660,6 +660,14 @@ const IDENTIFY_TIMEOUT_MS: u32 = 5_000;
 const INQUIRY_ALLOC: usize = 96;
 const INQUIRY_MIN_LEN: usize = 36;
 
+// Drive-supplied text is untrusted: control characters (bar NUL padding) become `?`
+// so they cannot reach a terminal or log through `Display`.
+pub(crate) fn printable(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() && c != '\0' { '?' } else { c })
+        .collect()
+}
+
 /// Send INQUIRY and parse standard response fields. A reply shorter than the identity
 /// fields is an error, never a blank identity.
 pub fn inquiry(scsi: &mut dyn ScsiTransport) -> Result<InquiryResult> {
@@ -688,9 +696,9 @@ fn inquiry_alloc(scsi: &mut dyn ScsiTransport, alloc: usize) -> Result<InquiryRe
     }
 
     Ok(InquiryResult {
-        vendor_id: String::from_utf8_lossy(&buf[8..16]).trim().to_string(),
-        model: String::from_utf8_lossy(&buf[16..32]).trim().to_string(),
-        firmware: String::from_utf8_lossy(&buf[32..36]).trim().to_string(),
+        vendor_id: printable(String::from_utf8_lossy(&buf[8..16]).trim()),
+        model: printable(String::from_utf8_lossy(&buf[16..32]).trim()),
+        firmware: printable(String::from_utf8_lossy(&buf[32..36]).trim()),
         raw: buf.to_vec(),
     })
 }
