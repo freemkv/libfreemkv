@@ -313,6 +313,14 @@
 - Folder copies with many small files flush each folder once instead of once per file.
 - Folder copies: when two disc files map to one name, the log names both.
 - Demux to a network share that stops answering ends with the real error (E9056), however many tracks are written, instead of waiting ten minutes.
+- DVD subtitles (`demux://`, `sub://`): a subtitle that left exactly 6 bytes free in its last pack no longer gets an invalid padding packet.
+- DVD subtitles (`demux://`, `sub://`): the times inside the `.sub` now agree with the `.idx`.
+- `demux://`: after a Stop on a slow drive, the other tracks' subtitle times, `.idx` files, DELAY names and chapters are still completed.
+- **MP4: one damaged audio timestamp that jumps back no longer delays the rest of the track.**
+- MP4: in video with 3:2 pulldown, a picture with a damaged timestamp returns to its own place.
+- MP4: replaced damaged timestamps are reported in the log.
+- Reading an MP4 whose sample-to-chunk table is cut short counts the damage and leaves out samples whose place is unknown.
+- Reading a QuickTime file (`nclc` colour) keeps its HDR and colour information.
 
 ## [1.8.15] — 2026-12-30
 
