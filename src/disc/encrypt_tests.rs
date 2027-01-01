@@ -1661,3 +1661,27 @@ fn a_blank_content_cert_is_no_certificate() {
     assert!(st.bus_encryption_flag.is_none());
     assert!(!st.bus_encryption);
 }
+
+// A key file blank in every copy names no disc: the scan records that as the cause.
+#[test]
+fn a_blank_unit_key_file_is_recorded() {
+    let mut disc = MemDisc::new();
+    let udf = build_aacs_fs(
+        &mut disc,
+        &[AacsFile {
+            name: "Unit_Key_RO.inf",
+            icb_lba: 60,
+            data_lba: 5000,
+            contents: vec![0; 4096],
+        }],
+    );
+    for from in [CaptureFrom::Image, CaptureFrom::Live] {
+        let cap = capture(&mut disc, &udf, from).expect("capture");
+        let (state, error) = resolve_aacs(cap, &BusOutcome::FileOrIso);
+        assert!(state.is_some());
+        assert!(
+            matches!(error, Some(Error::AacsKeyFileUnreadable)),
+            "{error:?}"
+        );
+    }
+}

@@ -672,3 +672,41 @@ fn a_run_read_backwards_keeps_the_key_behind_it() {
         assert!(buf == plain, "sector {lba}");
     }
 }
+
+// 120 VOBs whose File Entries all continue into one chain of 200 descriptor blocks.
+#[test]
+fn shared_descriptor_chains_count_against_a_limit() {
+    let files = (0..120)
+        .map(|i| {
+            file(
+                &format!("VTS_01_alias{i:04}_1.VOB"),
+                1000 + i,
+                10_000,
+                2048,
+                false,
+            )
+        })
+        .collect();
+    let (fs, mut disc) = parsed_with(files, |disc| {
+        let next = (3u32 << 30) | 2048;
+        let mut icb = build_file_icb_ads(&[(9000, 2048)], false);
+        icb[216..220].copy_from_slice(&next.to_le_bytes());
+        for i in 0..120u32 {
+            disc.inner.put_bytes(PART_START + 1000 + i, &icb);
+        }
+        for i in 0..200u32 {
+            let mut aed = [0u8; 2048];
+            aed[..2].copy_from_slice(&258u16.to_le_bytes());
+            aed[20..24].copy_from_slice(&8u32.to_le_bytes());
+            let (len, lba) = if i < 199 {
+                (next, 9001 + i)
+            } else {
+                (2048, 10_000)
+            };
+            aed[24..28].copy_from_slice(&len.to_le_bytes());
+            aed[28..32].copy_from_slice(&lba.to_le_bytes());
+            disc.inner.put_bytes(PART_START + 9000 + i, &aed);
+        }
+    });
+    assert_budget_error(&fs, &mut disc);
+}

@@ -1528,3 +1528,130 @@ fn a_group_is_scanned_again_right_past_the_last_scan() {
         .unwrap();
     assert!(calls.get() > first, "the sector was not tried yet");
 }
+
+#[test]
+fn a_damaged_pack_does_not_cost_its_file_the_scanned_key() {
+    let mut css = disc_keys(&[&[(10, 8)]]);
+    css.groups[0].keys = DecryptKeys::None;
+    let (mut buf, plain) = crate::css::checkable_sectors(&B, 8, 1);
+    buf[..2048].copy_from_slice(&crate::css::checkable_sectors(&C, 1, 2).0);
+    css.decrypt_scanning(10, &mut buf, &mut DecryptKeys::None, &mut |_| {
+        found(Some(B))
+    })
+    .unwrap();
+    assert_eq!(css_key(&css.groups[0].keys), Some(B));
+    assert!(buf[2048..] == plain[2048..]);
+}
+
+// The scan's key does not open the damaged pack in hand, but opens the next one.
+#[test]
+fn a_key_met_past_a_damaged_pack_is_kept() {
+    let mut css = disc_keys(&[&[(10, 2)]]);
+    css.groups[0].keys = DecryptKeys::None;
+    let wire = crate::css::checkable_sectors(&C, 1, 1).0;
+    let mut buf = wire.clone();
+    let mut scans = 0;
+    let mut scan = |_: &[Extent]| {
+        scans += 1;
+        found(Some(B))
+    };
+    css.decrypt_scanning(10, &mut buf, &mut DecryptKeys::None, &mut scan)
+        .unwrap();
+    assert!(buf == wire);
+    assert_eq!(css.take_unopened(), 1);
+    let (mut next, plain) = sector(&B, false);
+    css.decrypt_scanning(11, &mut next, &mut DecryptKeys::None, &mut scan)
+        .unwrap();
+    assert!(next == plain);
+    assert_eq!(scans, 2);
+}
+
+#[test]
+fn a_lone_damaged_pack_in_a_clear_file_does_not_refuse_the_disc() {
+    let mut vob = vec![0; 1024 * 2048];
+    vob[64 * 2048..65 * 2048].copy_from_slice(&crate::css::checkable_sectors(&C, 1, 1).0);
+    whole_disc_copy(&[("VTS_01_1.VOB", vob.clone(), vob)]).unwrap();
+}
+
+#[test]
+fn a_cut_short_scan_is_repeated_right_past_it() {
+    let mut css = disc_keys(&[&[(0, 200_000)]]);
+    css.groups[0].keys = DecryptKeys::None;
+    let wire = crate::css::checkable_sectors(&C, 1, 1).0;
+    let calls = std::cell::Cell::new(0);
+    let mut scan = |_: &[Extent]| {
+        calls.set(calls.get() + 1);
+        found(None).map(|s| Search { looked: false, ..s })
+    };
+    css.decrypt_scanning(60_000, &mut wire.clone(), &mut DecryptKeys::None, &mut scan)
+        .unwrap();
+    let first = calls.get();
+    css.decrypt_scanning(
+        110_000,
+        &mut wire.clone(),
+        &mut DecryptKeys::None,
+        &mut scan,
+    )
+    .unwrap();
+    assert!(calls.get() > first, "the sector was not tried yet");
+}
+
+// A later scan reads back only over sectors the last one did not read.
+#[test]
+fn a_scan_does_not_read_back_over_the_last_one() {
+    let mut css = disc_keys(&[&[(0, 200_000)]]);
+    css.groups[0].keys = DecryptKeys::None;
+    let (wire, _) = sector(&B, false);
+    let mut calls = Vec::new();
+    let mut scan = |rest: &[Extent]| {
+        calls.push(
+            rest.iter()
+                .map(|e| (e.start_lba, e.sector_count))
+                .collect::<Vec<_>>(),
+        );
+        found(None)
+    };
+    for at in [60_000, 110_000] {
+        css.decrypt_scanning(at, &mut wire.clone(), &mut DecryptKeys::None, &mut scan)
+            .unwrap();
+    }
+    assert_eq!(
+        calls,
+        vec![
+            vec![(60_000, 140_000)],
+            vec![(10_000, 50_000)],
+            vec![(110_000, 90_000)],
+            vec![]
+        ]
+    );
+}
+
+#[test]
+fn a_bad_pack_in_a_menu_does_not_cost_it_the_title_sets_key() {
+    let other = crate::css::checkable_sectors(&C, 1, 3).0;
+    let stray = stray_packs()[2048..4096].to_vec();
+    for bad in [other, stray] {
+        let mut menu = crate::css::checkable_sectors(&A, 20, 2).0;
+        menu[5 * 2048..6 * 2048].copy_from_slice(&bad);
+        let css =
+            disc_keys_of(&[("VTS_01_1.VOB", title_vob(&A, 1).0), ("VTS_01_0.VOB", menu)]).unwrap();
+        assert_eq!(css_key(&css.groups[1].keys), Some(A));
+    }
+}
+
+#[test]
+fn the_pass_through_warning_says_if_the_search_was_whole() {
+    let mut reader = prepared(HoleSource {
+        tail: vec![0; 2048],
+    });
+    let mut buf = vec![0; 2048];
+    let (r, events) =
+        crate::testlog::capture(|| reader.read_sectors(PAST_SAMPLE, 1, &mut buf, false));
+    r.unwrap();
+    assert!(
+        events.iter().any(|e| e.level == tracing::Level::WARN
+            && e.target == "freemkv::css"
+            && e.field("looked") == Some("false")),
+        "{events:?}"
+    );
+}

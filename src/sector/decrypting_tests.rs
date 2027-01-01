@@ -1973,3 +1973,43 @@ fn packs_nothing_judges_stay_as_they_are() {
     assert!(buf == bare.repeat(4), "nothing shows they are scrambled");
     assert_eq!(reader.blanked_units(), 0);
 }
+
+// Stray bits on a clear pack give the key found further on nothing to open.
+#[test]
+fn a_clear_pack_with_stray_bits_does_not_take_the_key_ahead() {
+    let key = [0x07, 0x5A, 0xC3, 0x10, 0x88];
+    let damaged = crate::css::checkable_sectors(&[0x42; 5], 1, 1).0;
+    let mut stray = crate::css::checkable_sectors(&key, 1, 1).1;
+    stray[0x14] |= 0x10;
+    let (crib, _) = vob_pack(&key, true);
+    let src = SparseSource([(60_000, damaged), (61_000, stray.clone()), (90_000, crib)].into());
+    let mut reader = dvd_title_reader(src);
+    let mut buf = vec![0xAAu8; 2048];
+    reader.read_sectors(60_000, 1, &mut buf, false).unwrap();
+    reader.read_sectors(61_000, 1, &mut buf, false).unwrap();
+    assert!(buf == stray, "a clear pack must not be descrambled");
+    assert_eq!(reader.blanked_units(), 1);
+}
+
+#[test]
+fn a_damaged_read_does_not_end_a_title_whose_key_is_found() {
+    let key = [0x07, 0x5A, 0xC3, 0x10, 0x88];
+    let damaged = crate::css::checkable_sectors(&[0x42; 5], 5, 1).0;
+    let (bare, plain) = vob_pack(&key, false);
+    let (crib, _) = vob_pack(&key, true);
+    let mut sectors: std::collections::HashMap<u32, Vec<u8>> = (60_000..)
+        .zip(damaged.chunks(2048).map(<[u8]>::to_vec))
+        .collect();
+    sectors.insert(60_005, bare.clone());
+    sectors.insert(60_006, bare);
+    sectors.insert(60_007, crib);
+    let mut reader = dvd_title_reader(SparseSource(sectors));
+    let mut buf = vec![0xAAu8; 6 * 2048];
+    reader.read_sectors(60_000, 6, &mut buf, false).unwrap();
+    assert!(buf.iter().all(|&b| b == 0), "no key opens them: blanked");
+    assert_eq!(reader.blanked_bytes(), 6 * 2048);
+    reader
+        .read_sectors(60_006, 1, &mut buf[..2048], false)
+        .unwrap();
+    assert!(buf[..2048] == plain, "the key found opens the packs after");
+}
