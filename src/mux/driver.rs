@@ -173,6 +173,14 @@ pub fn mux_url(
     mux_with_keys(source, keys, dest_url, opts, ctx)
 }
 
+// `ctx.halt` ended the run before any frame of `stream` reached a sink.
+fn stopped_early(stream: &dyn PesSource) -> std::io::Result<MuxOutcome> {
+    Ok(MuxOutcome::stopped_before_output(
+        stream.errors(),
+        stream.lost_bytes(),
+    ))
+}
+
 // A failed open: the stopped outcome when it is a Stop, the error otherwise.
 fn open_failed(e: Error, ctx: &Ctx) -> std::io::Result<MuxOutcome> {
     match e {
@@ -692,10 +700,7 @@ fn drive_mux_with(
                 Ok(true)
             })?;
         if !done {
-            return Ok(MuxOutcome::stopped_before_output(
-                stream.errors(),
-                stream.lost_bytes(),
-            ));
+            return stopped_early(&*stream);
         }
         let flush = FlushProgress::new(crate::halt::Liveness::new());
         let out_flush = super::resolve::OutputFlush {
@@ -704,10 +709,7 @@ fn drive_mux_with(
         };
         let (sink, file) = match dest?.open(&out_title, source, Some(&out_flush)) {
             Err(e) if crate::error::is_halt(&e) && halt.is_cancelled() => {
-                return Ok(MuxOutcome::stopped_before_output(
-                    stream.errors(),
-                    stream.lost_bytes(),
-                ));
+                return stopped_early(&*stream);
             }
             r => r?,
         };
@@ -738,10 +740,7 @@ fn drive_mux_with(
     let mut buffered_bytes: usize = 0;
     while !stream.headers_ready() {
         if halt.is_cancelled() {
-            return Ok(MuxOutcome::stopped_before_output(
-                stream.errors(),
-                stream.lost_bytes(),
-            ));
+            return stopped_early(&*stream);
         }
         let read = match stream.read() {
             Ok(r) => r,
@@ -749,10 +748,7 @@ fn drive_mux_with(
             // (reads dominate wall-clock, so a stop usually lands here). Not a
             // failure — yield `completed = false` so stop-preserves-staging runs.
             Err(e) if crate::error::is_halt(&e) => {
-                return Ok(MuxOutcome::stopped_before_output(
-                    stream.errors(),
-                    stream.lost_bytes(),
-                ));
+                return stopped_early(&*stream);
             }
             Err(e) => return Err(e),
         };
@@ -786,10 +782,7 @@ fn drive_mux_with(
     // highway path a halt can end the stream as `Ok(None)`, and that EOF also
     // releases the in-band config wait, so a ready gate does not mean the pump finished.
     if halt.is_cancelled() {
-        return Ok(MuxOutcome::stopped_before_output(
-            stream.errors(),
-            stream.lost_bytes(),
-        ));
+        return stopped_early(&*stream);
     }
     // The pump can break on EOF without headers resolving. Finalising then would
     // write a track header with no CODEC_PRIVATE — a structurally-invalid MKV the
@@ -804,10 +797,7 @@ fn drive_mux_with(
     out_title.streams = info.streams.clone();
     let done = complete_truehd(&mut *stream, &mut buffered, &mut out_title.streams, halt)?;
     if !done {
-        return Ok(MuxOutcome::stopped_before_output(
-            stream.errors(),
-            stream.lost_bytes(),
-        ));
+        return stopped_early(&*stream);
     }
     out_title.size_bytes = info.size_bytes;
     out_title.codec_privates = (0..info.streams.len())
@@ -905,10 +895,7 @@ fn drive_mux_with(
     let opened = open_output(dest, &out_title, source, out_flush, default_audio_language);
     let (mut output_stream, file) = match opened {
         Err(e) if crate::error::is_halt(&e) && halt.is_cancelled() => {
-            return Ok(MuxOutcome::stopped_before_output(
-                stream.errors(),
-                stream.lost_bytes(),
-            ));
+            return stopped_early(&*stream);
         }
         r => r?,
     };
@@ -1170,29 +1157,19 @@ fn drive_mux_with(
         );
     }
 
-    if !mux_run_completed(interrupted, finalize_failed, halt.is_cancelled()) {
-        return Ok(MuxOutcome {
-            completed: false,
-            halted: halt.is_cancelled(),
-            output_opened: true,
-            bytes_written,
-            errors: stream.errors().saturating_add(flush.lost()),
-            lost_bytes: stream.lost_bytes(),
-            streams: num_streams,
-            undelivered_streams,
-        });
-    }
+    let halted = halt.is_cancelled();
+    let completed = mux_run_completed(interrupted, finalize_failed, halted);
 
     // ── Zero-output / NoStreams gate ── A natural drain that wrote no streams
     // or not a single payload byte is the empty/undecryptable-input silent
     // failure — refuse to report it complete.
-    if num_streams == 0 || bytes_written == 0 {
+    if completed && (num_streams == 0 || bytes_written == 0) {
         return Err(Error::NoStreams.into());
     }
 
     Ok(MuxOutcome {
-        completed: true,
-        halted: false,
+        completed,
+        halted,
         output_opened: true,
         bytes_written,
         errors: stream.errors().saturating_add(flush.lost()),
