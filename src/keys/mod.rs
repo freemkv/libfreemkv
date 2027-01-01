@@ -348,11 +348,13 @@ fn norm_hash(h: &str) -> String {
     crate::hex::strip_hex_prefix(h).to_ascii_lowercase()
 }
 
-pub(super) fn overlaps(a: &[(u32, u32)], s: u32, e: u32) -> bool {
-    a.iter().any(|&(x, y)| {
+// Whether `[s, e)` meets a range of `sorted`, a list `evidence::sorted_ranges` gave.
+pub(super) fn overlaps(sorted: &[(u32, u32)], s: u32, e: u32) -> bool {
+    let i = sorted.partition_point(|r| {
         step();
-        x < e && s < y
-    })
+        r.1 <= s
+    });
+    sorted.get(i).is_some_and(|r| r.0 < e)
 }
 
 // `SHA-256("freemkv-vid-fp-v1" ‖ VID)`, the only form of a VID that may be written.

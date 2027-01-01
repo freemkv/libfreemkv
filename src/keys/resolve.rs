@@ -704,10 +704,12 @@ fn scope_layout(ev: &KeyEvidence) -> (Option<&super::fmts::Layout>, Vec<(u32, u3
     let layout = ev.fmts.as_ref();
     let clip: Vec<(u32, u32)> = layout
         .map(|l| {
-            l.clip
-                .iter()
-                .map(|e| (e.start_lba, e.start_lba.saturating_add(e.sector_count)))
-                .collect()
+            sorted_ranges(
+                l.clip
+                    .iter()
+                    .map(|e| (e.start_lba, e.start_lba.saturating_add(e.sector_count)))
+                    .collect(),
+            )
         })
         .unwrap_or_default();
     let layout = layout.filter(|_| {
@@ -1379,11 +1381,12 @@ fn hddvd_samples(
 // The main title, when a piece in scope holds any of it.
 fn main_in_scope(ev: &KeyEvidence) -> Option<&MainTitle> {
     ev.main.as_ref().filter(|m| {
-        let ranges: Vec<(u32, u32)> = m
-            .extents
-            .iter()
-            .map(|e| (e.start_lba, e.start_lba.saturating_add(e.sector_count)))
-            .collect();
+        let ranges = sorted_ranges(
+            m.extents
+                .iter()
+                .map(|e| (e.start_lba, e.start_lba.saturating_add(e.sector_count)))
+                .collect(),
+        );
         ev.pieces
             .iter()
             .any(|p| p.ranges().any(|(s, e)| overlaps(&ranges, s, e)))
@@ -1732,10 +1735,12 @@ fn resolve_bd(
         .any(|p| p.units > 0 && (!p.enc.is_empty() || p.faults > 0));
     if needs_keys {
         let main = ev.main.as_ref().map(|t| {
-            t.extents
-                .iter()
-                .map(|e| (e.start_lba, e.start_lba.saturating_add(e.sector_count)))
-                .collect::<Vec<_>>()
+            sorted_ranges(
+                t.extents
+                    .iter()
+                    .map(|e| (e.start_lba, e.start_lba.saturating_add(e.sector_count)))
+                    .collect(),
+            )
         });
         let samples: Vec<Vec<u8>> = ps
             .iter()
