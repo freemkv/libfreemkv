@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 // drive, short enough that a disc taken out meanwhile is soon reported.
 const RELEASE_SETTLE: Duration = Duration::from_secs(10);
 
-/// The drive this process holds or held last.
+/// The drive this process holds or held last, and those it let go of shortly before.
 #[derive(Clone, Debug)]
 pub(crate) struct HoldMark {
     /// Every name it can be asked for by: the registry selector and `diskN`.
@@ -19,6 +19,8 @@ pub(crate) struct HoldMark {
     released: Option<Instant>,
     /// The medium was published again after the release: from then on the system knows.
     seen_again: bool,
+    /// Drives let go before this one whose disc may still be hidden.
+    let_go: Vec<HoldMark>,
 }
 
 impl HoldMark {
@@ -28,7 +30,22 @@ impl HoldMark {
             had_disc: false,
             released: None,
             seen_again: false,
+            let_go: Vec::new(),
         }
+    }
+
+    fn is_called(&self, name: &str) -> bool {
+        self.names.iter().any(|n| n == name)
+    }
+
+    // `diskN` goes to the next disc once its drive is held; a registry name is never reused.
+    fn is_same(&self, names: &[String]) -> bool {
+        let registry = |n: &&String| n.starts_with("ioreg:");
+        let both = names.iter().any(|n| registry(&n)) && self.names.iter().any(|n| registry(&n));
+        names
+            .iter()
+            .filter(|n| !both || registry(n))
+            .any(|n| self.is_called(n))
     }
 
     fn hides_disc(&self, now: Instant) -> bool {
@@ -38,11 +55,17 @@ impl HoldMark {
 
     /// The drive is being opened under `names`; `disc_seen`: the system showed a disc in it.
     pub(crate) fn take(&mut self, names: Vec<String>, disc_seen: bool, now: Instant) {
-        let same = names.iter().any(|n| self.names.contains(n));
-        let had_disc = disc_seen || (same && self.hides_disc(now));
+        let mut let_go = std::mem::take(&mut self.let_go);
+        let_go.push(std::mem::replace(self, Self::new()));
+        let had_disc = disc_seen
+            || let_go
+                .iter()
+                .any(|m| m.is_same(&names) && m.hides_disc(now));
+        let_go.retain(|m| m.released.is_some() && !m.is_same(&names) && m.hides_disc(now));
         *self = Self {
             names,
             had_disc,
+            let_go,
             ..Self::new()
         };
     }
@@ -51,7 +74,7 @@ impl HoldMark {
     pub(crate) fn retake(&mut self, name: &str) {
         self.released = None;
         self.seen_again = false;
-        if !self.names.iter().any(|n| n == name) {
+        if !self.is_called(name) {
             self.names.push(name.to_string());
         }
     }
@@ -67,8 +90,9 @@ impl HoldMark {
 
     /// The presence to report for `name` when the system says `seen`.
     pub(crate) fn answer(&mut self, name: &str, seen: DiscPresence, now: Instant) -> DiscPresence {
-        if !self.names.iter().any(|n| n == name) {
-            return seen;
+        if !self.is_called(name) {
+            let earlier = self.let_go.iter_mut().find(|m| m.is_called(name));
+            return earlier.map_or(seen, |m| m.answer(name, seen, now));
         }
         match seen {
             DiscPresence::Present => {
