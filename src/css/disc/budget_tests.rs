@@ -719,3 +719,23 @@ fn shared_descriptor_chains_count_against_a_limit() {
     });
     assert_budget_error(&fs, &mut disc);
 }
+
+#[test]
+fn a_scan_for_a_hidden_vob_says_if_it_missed_sectors() {
+    let (wire, _) = super::tests::sector(&super::tests::C, false);
+    let at = PART_START + 50_000;
+    let mut css = hidden_vobs();
+    let mut buf = wire;
+    let (r, events) = crate::testlog::capture(|| {
+        css.decrypt_scanning(at, &mut buf, &mut DecryptKeys::None, &mut |_| {
+            super::tests::found(None).map(|s| Search { missed: true, ..s })
+        })
+    });
+    r.unwrap();
+    let warns: Vec<_> = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.target == "freemkv::css")
+        .collect();
+    assert_eq!(warns.len(), 1, "{events:?}");
+    assert_eq!(warns[0].field("missed"), Some("true"), "{events:?}");
+}

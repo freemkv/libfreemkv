@@ -2013,3 +2013,200 @@ fn a_damaged_read_does_not_end_a_title_whose_key_is_found() {
         .unwrap();
     assert!(buf[..2048] == plain, "the key found opens the packs after");
 }
+
+#[test]
+fn packs_a_dvd_titles_key_does_not_open_are_blanked_and_counted() {
+    let key = [0x07, 0x5A, 0xC3, 0x10, 0x88];
+    let (crib, crib_plain) = vob_pack(&key, true);
+    let (bare, bare_plain) = vob_pack(&key, false);
+    let foreign = crate::css::checkable_sectors(&[0x42; 5], 2, 1).0;
+    let src = SparseSource(
+        [
+            (60_000, crib),
+            (60_001, foreign[..2048].to_vec()),
+            (60_002, bare),
+            (61_000, foreign[2048..].to_vec()),
+        ]
+        .into(),
+    );
+    let mut reader = dvd_title_reader(src);
+    let mut buf = vec![0xAAu8; 3 * 2048];
+    reader.read_sectors(60_000, 3, &mut buf, false).unwrap();
+    let want = [crib_plain, vec![0u8; 2048], bare_plain].concat();
+    assert!(buf == want, "the foreign video pack is blanked");
+    assert_eq!(reader.blanked_bytes(), 2048);
+    let mut buf = vec![0xAAu8; 2048];
+    reader.read_sectors(61_000, 1, &mut buf, false).unwrap();
+    assert!(
+        buf.iter().all(|&b| b == 0),
+        "the foreign audio pack is blanked"
+    );
+    assert_eq!(reader.blanked_bytes(), 4096);
+}
+
+#[test]
+fn a_dvd_titles_key_leaves_clear_and_odd_packs_alone() {
+    use crate::css::checkable_sectors;
+    use crate::css::lfsr::scramble_sector;
+    let key = [0x07, 0x5A, 0xC3, 0x10, 0x88];
+    let (crib, crib_plain) = vob_pack(&key, true);
+    // Clear, under stray scramble bits.
+    let mut stray = checkable_sectors(&key, 1, 1).1;
+    stray[0x14] |= 0x10;
+    let odd = checkable_sectors(&key, 2, 3).1;
+    // An AC-3 pack whose first-access-unit pointer is wrong.
+    let mut pointer = odd[2048..].to_vec();
+    pointer[0x1A] = 0xE0;
+    // A video pack with zeros where the packet after its PES should start.
+    let mut tail = odd[..2048].to_vec();
+    tail[0x700..].fill(0);
+    // A DTS pack whose only sync word lies in the clear bytes, ahead of where the pointer says.
+    let mut dts = checkable_sectors(&key, 2, 5).1[2048..].to_vec();
+    dts[0x17] = 0x88;
+    dts[0x40..0x44].copy_from_slice(&[0x7F, 0xFE, 0x80, 0x01]);
+    dts[0x300..0x302].copy_from_slice(&[0x55, 0x55]);
+    let scrambled = |plain: &[u8]| {
+        let mut wire = plain.to_vec();
+        scramble_sector(&key, &mut wire);
+        wire
+    };
+    let foreign = vob_pack(&[0x42; 5], false).0;
+    let src = SparseSource(
+        [
+            (60_000, crib),
+            (60_001, stray.clone()),
+            (60_002, scrambled(&pointer)),
+            (60_003, scrambled(&tail)),
+            (60_004, scrambled(&dts)),
+            (60_005, foreign),
+        ]
+        .into(),
+    );
+    let mut reader = dvd_title_reader(src);
+    let mut buf = vec![0xAAu8; 6 * 2048];
+    reader.read_sectors(60_000, 6, &mut buf, false).unwrap();
+    assert!(packs(&buf, 0, 1) == crib_plain);
+    assert!(
+        packs(&buf, 1, 1) == stray,
+        "a clear pack passes as it was read"
+    );
+    assert!(packs(&buf, 2, 1) == pointer, "wrong pointer");
+    assert!(packs(&buf, 3, 1) == tail, "zero tail");
+    assert!(packs(&buf, 4, 1) == dts, "sync word ahead of the pointer");
+    assert!(
+        packs(&buf, 5, 1).iter().any(|&b| b != 0),
+        "nothing judges it"
+    );
+    assert_eq!(reader.blanked_bytes(), 0);
+}
+
+#[test]
+fn a_damaged_nv_pck_counts_as_a_hole() {
+    type Damage = fn(&mut [u8]);
+    let damages: [Damage; 3] = [|p| p.fill(0xA5), |p| p[0] ^= 0xFF, |p| p[14] ^= 1];
+    for damage in damages {
+        let (plain, mut enc) = hd_av_clip(30, &[0, 10, 20], |i| matches!(i, 13 | 16));
+        damage(&mut enc[10 * 2048..11 * 2048]);
+        let mut want = plain;
+        want[10 * 2048..11 * 2048].copy_from_slice(packs(&enc, 10, 1));
+        want[11 * 2048..20 * 2048].fill(0);
+        let mut dec = hd_reader(enc.clone(), no_fault());
+        assert!(hd_read(&mut dec, 0, 30).unwrap() == want);
+        assert_eq!(dec.blanked_bytes(), 9 * 2048);
+        let mut dec = hd_reader(enc, no_fault());
+        let got = hd_read(&mut dec, 12, 6).unwrap();
+        assert!(got.iter().all(|&b| b == 0), "found by the look-back");
+        assert_eq!(dec.blanked_bytes(), 6 * 2048);
+    }
+}
+
+#[test]
+fn hd_packs_kept_without_a_verdict_are_named_in_the_log() {
+    let (_, enc) = hd_clip_judged_ahead();
+    let fault: HdFault = Box::new(|lba, n, _| covers(lba, n, 18).then(|| bad_sector(18)));
+    let mut dec = hd_reader(enc, fault);
+    let (r, events) = crate::testlog::capture(|| hd_read(&mut dec, 12, 6));
+    r.expect("damage never fails the read");
+    let warns = events
+        .iter()
+        .filter(|e| {
+            e.level == tracing::Level::WARN
+                && e.target == "freemkv::decrypt"
+                && e.field("failed").is_some()
+        })
+        .count();
+    assert_eq!(warns, 1, "{events:?}");
+    assert_eq!(dec.blanked_units(), 0);
+}
+
+#[test]
+fn a_loose_hd_dvd_file_without_a_key_is_no_css_file() {
+    let opts = StageOptions {
+        raw: false,
+        keys: None,
+        ctx: Default::default(),
+    };
+    let src = crate::test_util::MemSource::new(hd_clip(64, &[0]).1);
+    let mut stage = DecryptingSectorSource::new(src, Keying::detect(opts));
+    let mut buf = vec![0u8; 2048];
+    for _ in 0..2 {
+        let e = stage.read_sectors(0, 1, &mut buf, false).unwrap_err();
+        assert_eq!(e.code(), crate::error::E_NO_DISC_KEY);
+    }
+    // Too few packs for the crack to judge.
+    let (got, _) = read_loose(hd_av_clip(4, &[0], |_| false).1, 1);
+    assert_eq!(got.unwrap_err().code(), crate::error::E_NO_DISC_KEY);
+}
+
+// An MPEG-PS title read with no key.
+fn keyless_hd_reader(data: Vec<u8>) -> DecryptingSectorSource<HdSource> {
+    let src = HdSource {
+        data,
+        fault: no_fault(),
+        reads: Vec::new(),
+    };
+    let mut dec = DecryptingSectorSource::new(src, DecryptKeys::None);
+    dec.refuse_aacs_packs();
+    dec
+}
+
+#[test]
+fn ciphertext_read_a_sector_at_a_time_is_refused_without_a_key() {
+    let mut dec = keyless_hd_reader(hd_clip(9, &[0]).1);
+    for lba in 1..4 {
+        let got = hd_read(&mut dec, lba, 1).unwrap();
+        assert!(got.iter().all(|&b| b == 0), "sector {lba} is blanked");
+    }
+    assert_eq!(dec.blanked_bytes(), 3 * 2048);
+    let e = hd_read(&mut dec, 4, 1).unwrap_err();
+    assert_eq!(e.code(), crate::error::E_NO_DISC_KEY);
+}
+
+// An NV_PCK is never encrypted, so it does not break a run of ciphertext.
+#[test]
+fn a_navigation_pack_does_not_restart_the_run_of_ciphertext() {
+    let mut dec = keyless_hd_reader(hd_clip(9, &[0, 3, 6]).1);
+    for lba in [1, 2, 3, 4] {
+        hd_read(&mut dec, lba, 1).unwrap();
+    }
+    assert_eq!(dec.blanked_bytes(), 3 * 2048);
+    let e = hd_read(&mut dec, 5, 1).unwrap_err();
+    assert_eq!(e.code(), crate::error::E_NO_DISC_KEY);
+}
+
+#[test]
+fn lone_bad_packs_of_a_clear_hd_title_are_blanked_not_refused() {
+    let (plain, enc) = hd_clip(10, &[0]);
+    let mut data = plain.clone();
+    let mut want = plain;
+    for i in [2, 4, 6, 8] {
+        data[i * 2048..(i + 1) * 2048].copy_from_slice(packs(&enc, i, 1));
+        want[i * 2048..(i + 1) * 2048].fill(0);
+    }
+    let mut dec = keyless_hd_reader(data);
+    for lba in 0..10 {
+        let got = hd_read(&mut dec, lba, 1).unwrap();
+        assert!(got == packs(&want, lba as usize, 1), "sector {lba}");
+    }
+    assert_eq!(dec.blanked_bytes(), 4 * 2048);
+}
