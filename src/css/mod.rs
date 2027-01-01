@@ -296,7 +296,10 @@ pub(crate) fn scrambled_at(sector: &[u8]) -> Option<usize> {
             sid if has_pes_header(sid) => {
                 let at = p + 6;
                 // CSS leaves bytes before 0x80 clear; a header past them cannot be read.
-                return (at < 0x80 && h[6] >> 6 == 0b10 && (h[6] >> 4) & 0x03 != 0).then_some(at);
+                return (at < keyless::ENCRYPTED_START
+                    && h[6] >> 6 == 0b10
+                    && (h[6] >> 4) & 0x03 != 0)
+                    .then_some(at);
             }
             0xBB..=0xFF => p += 6 + usize::from(u16::from_be_bytes([h[4], h[5]])),
             _ => return None,
@@ -685,7 +688,7 @@ fn rekey(
         with_flags_at_0x14(&mut copy, usize::from(at), |s| {
             lfsr::descramble_sector(fresh, s)
         });
-        if copy[0x80..0x80 + 10] == crib {
+        if copy[verify::CRIB_WINDOW] == crib {
             from.get_or_insert(i);
         } else {
             missed.push(i);
@@ -771,7 +774,7 @@ fn descramble_cribbed(
     let mut original = [0u8; 2048];
     original.copy_from_slice(chunk);
     lfsr::descramble_sector(title_key, chunk);
-    if chunk[0x80..0x80 + 10] == crib[..] {
+    if chunk[verify::CRIB_WINDOW] == crib[..] {
         *mismatches_since_attempt = 0; // validated: cached key still matches
         return Step::Proven;
     }
