@@ -167,6 +167,8 @@ impl SeamPlan {
                         break;
                     }
                     repeats += 1;
+                    // What follows is not a run of the span shown before the repeat.
+                    prev_span = None;
                 }
                 None => {
                     spans_trusted = false;
