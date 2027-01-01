@@ -27,7 +27,9 @@ pub fn null_device() -> &'static Path {
 
 /// Whether `path` is the platform's null device (see [`null_device`]).
 pub fn is_null_device(path: &Path) -> bool {
-    path == null_device() || path.as_os_str() == "/dev/null"
+    path == null_device()
+        || path.as_os_str() == "/dev/null"
+        || (cfg!(windows) && path.as_os_str().eq_ignore_ascii_case("NUL"))
 }
 
 /// How a block sink ends.
