@@ -637,10 +637,24 @@ fn probe_scope<'e>(ev: &'e KeyEvidence, sampler: &mut Sampler, halt: &Halt) -> R
     let mut room = MAX_SAMPLED_BYTES;
     let t0 = std::time::Instant::now();
     let before = sampler.stats();
-    for p in &mut ps {
+    // HD DVD: no piece is judged by its probes (`resolve_hddvd`), so one request's samples are
+    // enough, from the largest pieces first.
+    let per_pack = ev.container.aacs_per_pack();
+    let mut order: Vec<usize> = (0..ps.len()).collect();
+    if per_pack {
+        order.sort_by_key(|&i| (std::cmp::Reverse(ps[i].piece.rank), ps[i].id()));
+    }
+    let mut held = 0;
+    for i in order {
+        let p = &mut ps[i];
+        let want = match per_pack {
+            true => MIN_SAMPLE_UNITS.saturating_sub(held),
+            false => usize::MAX,
+        };
         let tp = std::time::Instant::now();
         let reads_before = sampler.stats().reads;
-        p.read_until(usize::MAX, sampler, ev.container, halt, &mut room)?;
+        p.read_until(want, sampler, ev.container, halt, &mut room)?;
+        held += p.enc.len();
         tracing::debug!(
             target: "freemkv::keys",
             phase = "probe_piece",
@@ -1238,6 +1252,11 @@ fn resolve_hddvd(
     if !keys.complete() {
         let samples = hddvd_samples(ev, &scoped.ps, sampler, run.halt)?;
         for i in 0..run.sources.len() {
+            // Too few units can match a key by chance (`MIN_SAMPLE_UNITS`): such a source
+            // is not asked.
+            if samples.len() < MIN_SAMPLE_UNITS && run.sources[i].answer_depends_on_samples() {
+                continue;
+            }
             let Asked::Keys(k, idx) = run.ask(i, &samples, false)? else {
                 continue;
             };
@@ -1255,7 +1274,9 @@ fn resolve_hddvd(
         return Err(match run.first_failure.take() {
             Some(failure) => failure,
             None if keys.wrong && !keys.held.iter().any(|k| k.proven) => Error::DecryptFailed,
-            None => missing_error(&ev.scope, disc_hash),
+            None => {
+                unread_error(run, &scoped.ps).unwrap_or_else(|| missing_error(&ev.scope, disc_hash))
+            }
         });
     }
     let proven: Vec<usize> = (0..keys.held.len())
