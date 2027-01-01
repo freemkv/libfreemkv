@@ -34,7 +34,7 @@ pub(crate) struct HeaderGate {
 impl HeaderGate {
     /// Account for a frame handed to the caller.
     pub(crate) fn observe(&mut self, frame: &PesFrame) {
-        self.account(frame.track, frame.pts, frame.data.len());
+        self.account(frame.track, frame.pts, super::driver::buffered_cost(frame));
     }
 
     // Per track, elapsed time sums plausible forward PTS steps past the highest

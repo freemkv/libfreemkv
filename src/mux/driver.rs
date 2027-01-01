@@ -1108,10 +1108,10 @@ const TRUEHD_PROBE_BYTES: usize = 8 * 1024 * 1024;
 // Bytes of one TrueHD track kept for the major-sync parse.
 const TRUEHD_PROBE_TRACK_BYTES: usize = 1024 * 1024;
 
-// What a buffered frame costs: its payload, and never less than its record, so empty frames
-// cannot queue without bound.
-fn buffered_cost(f: &PesFrame) -> usize {
-    f.data.len().max(std::mem::size_of::<PesFrame>())
+// What a buffered frame costs: the memory its payload holds, and never less than its record,
+// so empty frames cannot queue without bound.
+pub(crate) fn buffered_cost(f: &PesFrame) -> usize {
+    f.data.capacity().max(std::mem::size_of::<PesFrame>())
 }
 
 /// Header completion (BUG-6): a playlist labels a 7.1/Atmos TrueHD track 5.1, so read on into
@@ -1130,7 +1130,8 @@ fn complete_truehd(
         .filter(|&i| matches!(&streams[i], Track::Audio(a) if matches!(a.codec, Codec::TrueHd)))
         .collect();
     let mut payload: std::collections::HashMap<usize, Vec<u8>> = Default::default();
-    let start = *buffered_bytes;
+    // Title bytes read here, by payload: the budget is how far to look, not memory.
+    let mut probed = 0usize;
     let mut seen = 0;
     while !pending.is_empty() {
         while seen < buffered.len() && !pending.is_empty() {
@@ -1152,7 +1153,7 @@ fn complete_truehd(
                 pending.remove(pos);
             }
         }
-        if pending.is_empty() || *buffered_bytes - start > TRUEHD_PROBE_BYTES {
+        if pending.is_empty() || probed > TRUEHD_PROBE_BYTES {
             break;
         }
         if halt.is_cancelled() {
@@ -1161,6 +1162,7 @@ fn complete_truehd(
         match stream.read() {
             Ok(Some(f)) => {
                 *buffered_bytes = buffered_bytes.saturating_add(buffered_cost(&f));
+                probed = probed.saturating_add(f.data.len().max(std::mem::size_of::<PesFrame>()));
                 buffered.push(f);
             }
             Ok(None) => break,
