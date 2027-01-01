@@ -67,7 +67,7 @@ pub struct KeySpec {
     /// Forwarded to [`ScanOptions::credentials`] at scan time.
     pub credentials: Option<DriveCredentials>,
     /// Consumer-built key-source layer; the handshake collects host certs
-    /// across these. Moved into [`ScanOptions::key_sources`] at scan time.
+    /// across these. Lent to [`ScanOptions::key_sources`] for each scan and handed back after it.
     pub key_sources: Vec<Box<dyn KeySource>>,
 }
 
@@ -115,8 +115,8 @@ fn forward_key_material(spec: &mut KeySpec, mut opts: ScanOptions) -> ScanOption
     opts
 }
 
-// A failed scan hands back the sources `forward_key_material` moved, so a retry on the
-// same session still has them.
+// Hands back the sources `forward_key_material` moved, so the next scan on the same session
+// still has them.
 fn restore_key_sources(spec: &mut KeySpec, opts: &mut ScanOptions, took: bool) {
     if took {
         spec.key_sources = std::mem::take(&mut opts.key_sources);
@@ -296,13 +296,8 @@ impl DiscSession {
             Some(h) => h.check().map(|()| d),
             None => Ok(d),
         });
-        match scanned {
-            Ok(d) => Ok(&*self.disc.insert(d)),
-            Err(e) => {
-                restore_key_sources(&mut self.spec, &mut opts, took);
-                Err(e)
-            }
-        }
+        restore_key_sources(&mut self.spec, &mut opts, took);
+        scanned.map(|d| &*self.disc.insert(d))
     }
 
     /// End the session on the handle it holds (stop design §2.5), never re-opening the
