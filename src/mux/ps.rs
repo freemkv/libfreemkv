@@ -568,6 +568,8 @@ pub struct PsDemuxer {
     mpeg1: bool,
     /// The first program stream map (0xBC) seen, for the `mpg://` stream scan.
     psm: Option<Vec<u8>>,
+    /// PES packets dropped because they could not be parsed.
+    malformed: u64,
 }
 
 impl Default for PsDemuxer {
@@ -588,6 +590,7 @@ impl PsDemuxer {
             boundary_bytes_scanned: 0,
             mpeg1: false,
             psm: None,
+            malformed: 0,
         }
     }
 
@@ -626,6 +629,9 @@ impl PsDemuxer {
         self.buffer.clear();
         // The buffer the cursor indexes into is gone.
         self.pending_scan = None;
+        if self.malformed > 0 {
+            tracing::warn!(target: "mux", packets = self.malformed, "ps: malformed PES packets were dropped");
+        }
         packets
     }
 
@@ -811,6 +817,11 @@ impl PsDemuxer {
                                 Some(crate::pes::SourcePos::at_byte(self.buffer_base + sc as u64));
                         }
                         packets.push(pkt);
+                    } else if id != crate::consts::pes_stream_id::PADDING_STREAM {
+                        if self.malformed == 0 {
+                            tracing::warn!(target: "mux", stream_id = id, "ps: malformed PES packet dropped; counted until EOF");
+                        }
+                        self.malformed += 1;
                     }
                     pos = end;
                 }
