@@ -1012,3 +1012,35 @@ fn codec_private_bombs_share_one_budget() {
     let s = open(mkv(&entries, &[]));
     assert!(s.info().streams.is_empty());
 }
+
+// A size that overruns the Segment is corrupt, not a sign of a cut file.
+#[test]
+fn a_corrupt_size_in_a_whole_file_is_an_error() {
+    let (mut bytes, _) = sized_segment(true);
+    let void = el(ebml::VOID, &[0; 5]);
+    let at = bytes.windows(void.len()).position(|w| w == void).unwrap();
+    bytes[at + 1] = 0xFE;
+    let mut s = open(bytes);
+    assert!(s.read().unwrap().is_some());
+    let e = s.read().unwrap_err();
+    assert_eq!(
+        crate::error::error_code(&e),
+        Some(crate::error::E_MKV_SOURCE_INVALID)
+    );
+}
+
+// With no sizes around it, an unknown ID may be payload read as a header.
+#[test]
+fn an_unknown_element_past_eof_in_a_file_without_sizes_is_an_error() {
+    let block: &[u8] = &[0x81, 0, 0, 0x80, 1];
+    let mut cluster = cluster_of(&[block]);
+    ebml::write_id(&mut cluster, 0x4242).unwrap();
+    ebml::write_size(&mut cluster, 1 << 20).unwrap();
+    let mut s = open(mkv(&[entry(1, 2, ebml::CODEC_AC3, &[])], &cluster));
+    assert!(s.read().unwrap().is_some());
+    let e = s.read().unwrap_err();
+    assert_eq!(
+        crate::error::error_code(&e),
+        Some(crate::error::E_MKV_SOURCE_INVALID)
+    );
+}
