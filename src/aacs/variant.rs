@@ -3,8 +3,8 @@
 //! On AACS 2.1 the Media Key derivation gains a second stage on top of the classical
 //! subset-difference walk: the walk yields a Media Key Precursor (Kmp), combined with disc VKD
 //! and a per-licensee KCD constant to produce the Media Key. Entry point:
-//! [`derive_media_key_variant`] (`Kp -> Km`); `Kp` comes from [`walk_processing_key`]. No
-//! `0x2d`/`0x2f`/`0x0c` records falls back to [`super::derive`].
+//! [`derive_media_key_variant`] (`Kp -> Km`); `Kp` comes from [`walk_processing_key`]. An MKB
+//! with neither a `0x2d` nor a `0x2f` record falls back to [`super::derive`].
 //!
 //! ```text
 //! Kmp     = AES-128D(Kp, C) XOR uv
