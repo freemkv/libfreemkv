@@ -9,7 +9,7 @@
 //! access units that span two PES packets are emitted complete, never split.
 
 use super::crc::crc16_ansi;
-use super::pesbuf::PesBuf;
+use super::pesbuf::{MAX_BUFFERED_BYTES, PesBuf};
 use super::{CodecParser, Frame, PesPacket, pts_to_ns};
 
 // Sample rates by fscod (0=48kHz, 1=44.1kHz, 2=32kHz). fscod=3 is reserved in AC-3 / signals
@@ -698,19 +698,28 @@ impl CodecParser for Ac3Parser {
             return frames;
         }
 
+        // `PesBuf` would evict its oldest bytes, a held unit among them: emit that one first.
+        if self.acc.len() + pes.data.len() > MAX_BUFFERED_BYTES {
+            frames.extend(self.drain_tail());
+        }
         // This PES's timestamp applies to the first AU that STARTS in its own bytes;
         // later AUs advance by the previous one's duration (avoiding A/V drift). A
         // PES with no PTS must NOT reset the timeline: `flush_pts_ns` just continues.
         let carry_len = self.acc.len();
+        self.acc.push(pes);
+        let evicted = carry_len + pes.data.len() - self.acc.len();
+        if evicted > 0 {
+            tracing::warn!(target: "mux", bytes = evicted, "ac3: a packet larger than the buffer; its first bytes are lost");
+            self.skipped += evicted;
+        }
         let own = pes.pts.map(|p| PtsAnchor {
             at: carry_len,
             until: usize::MAX,
-            skipped: 0,
+            skipped: evicted,
             pts_ns: pts_to_ns(p),
         });
         let anchors = [self.anchor.take(), own];
 
-        self.acc.push(pes);
         // Out of `self` while the scanner borrows it; put back below. No early return between.
         let mut acc = std::mem::replace(&mut self.acc, PesBuf::with_capacity(0));
         let held = self.held.take();

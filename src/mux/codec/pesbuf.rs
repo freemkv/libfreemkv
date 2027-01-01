@@ -67,7 +67,7 @@ thread_local! {
 /// through `drain`, so attribution of the surviving bytes stays correct. Real callers cap their own access units far below this (DTS at 64
 /// KiB), so this only ever fires on pathological input. Bounding the bytes also
 /// bounds the mark count, since every mark is anchored to at least one byte.
-const MAX_BUFFERED_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_BUFFERED_BYTES: usize = 16 * 1024 * 1024;
 
 /// Bytes accumulated across PES packets, each byte attributable to the packet
 /// that carried it.
