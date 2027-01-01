@@ -12,6 +12,10 @@ use crate::mux::codec::pgs::DEFAULT_PGS_DURATION_NS;
 use crate::mux::hevc::{
     append_length_prefixed_as_annex_b_sized, avcc_to_annex_b, hvcc_to_annex_b, nal_length_size,
 };
+use crate::mux::mpg::pack::{
+    PACK_BYTES, PACK_HEADER_BYTES, PRIVATE_STREAM_1, PesFields, pack_header, padding_pes,
+    pes_header, stuff_pes_header,
+};
 use crate::mux::timeline::TimelineContinuity;
 use crate::pes::{PesFrame, PesSink};
 use std::fs::File;
@@ -175,12 +179,6 @@ pub(crate) fn codec_label(codec: Codec) -> &'static str {
 trait EsWriter: Send {
     /// Write one frame's payload to `w`. Returns the number of bytes written to
     /// the main file.
-    ///
-    /// Nothing in production reads this count: the sole caller discards it with
-    /// `?`, and `VobSubWriter` tracks `.idx` fileposes from its own `pos` field.
-    /// This previously claimed the VobSub writer depended on the return value,
-    /// which would have a maintainer believe a wrong count shows up as broken
-    /// `.idx` output. It does not.
     fn write_frame(&mut self, w: &mut dyn Write, f: &PesFrame, pts_ns: i64) -> io::Result<usize>;
 
     /// Finalize. Default: no-op. The VobSub writer serializes its `.idx` here.
@@ -564,8 +562,18 @@ impl EsWriter for PgsSupWriter {
     }
 }
 
-/// VobSub writer: appends raw SPUs to the `.sub` and records `(pts, filepos)`
-/// for the `.idx` sidecar emitted at finish.
+// Payload room of one pack: the pack header, 9-byte PES header and substream id taken out.
+const PES_ROOM: usize = PACK_BYTES - PACK_HEADER_BYTES - 9 - 1;
+// Bytes a PTS takes from the first pack of an SPU.
+const PTS_BYTES: usize = 5;
+// 25 200 x 50 B/s is the DVD program stream rate (10.08 Mbit/s).
+const DVD_MUX_RATE: u32 = 25_200;
+// DVD sub-picture substream id of the one track a `.sub` holds.
+const SPU_SUBSTREAM: u8 = 0x20;
+
+/// VobSub writer: each SPU as 2048-byte program stream packs (private_stream_1, sub-stream
+/// 0x20) in the `.sub`, and `(pts, filepos)` of its first pack for the `.idx` written at
+/// finish.
 struct VobSubWriter {
     idx_path: PathBuf,
     /// Pre-formatted `.idx` palette header line bytes, if available.
@@ -583,10 +591,16 @@ impl VobSubWriter {
         let palette_line = codec_private
             .and_then(|b| std::str::from_utf8(b).ok())
             .map(|s| s.trim_end().to_string());
-        // VobSub `id:` lines use a 2-letter code; stream languages are ISO
-        // 639-2 (3-letter). Take the leading two chars — the convention
-        // downstream muxers read to assign a track language.
-        let lang2: String = lang.chars().take(2).collect();
+        // The `id:` line takes an ISO 639-1 code; a language without one is left empty.
+        let t = crate::labels::iso639_b_to_t(lang).unwrap_or(lang);
+        let lang2 = crate::labels::vocab::iso639_2_to_iso639_1(t)
+            .or_else(|| {
+                crate::labels::vocab::iso639_1_to_iso639_2(lang)
+                    .is_some()
+                    .then_some(lang)
+            })
+            .unwrap_or("")
+            .to_ascii_lowercase();
         Self {
             idx_path,
             palette_line,
@@ -599,9 +613,39 @@ impl VobSubWriter {
 
 impl EsWriter for VobSubWriter {
     fn write_frame(&mut self, w: &mut dyn Write, f: &PesFrame, pts_ns: i64) -> io::Result<usize> {
+        if f.data.is_empty() {
+            return Ok(0);
+        }
         self.entries.push((pts_ns, self.pos));
-        w.write_all(&f.data)?;
-        self.pos += f.data.len() as u64;
+        let pts = crate::mux::codec::ns_to_ticks(pts_ns.max(0)) as u64;
+        let mut rest = f.data.as_slice();
+        let mut first = true;
+        while !rest.is_empty() {
+            let fields = PesFields {
+                pts: first.then_some(pts),
+                ..Default::default()
+            };
+            let room = if first {
+                PES_ROOM - PTS_BYTES
+            } else {
+                PES_ROOM
+            };
+            let (chunk, tail) = rest.split_at(rest.len().min(room));
+            let mut pack = pack_header(pts * 300, DVD_MUX_RATE, 0);
+            pack.extend(pes_header(PRIVATE_STREAM_1, &fields, 1 + chunk.len()));
+            pack.push(SPU_SUBSTREAM);
+            pack.extend_from_slice(chunk);
+            // Fill the pack: too small a gap for a padding packet is header stuffing.
+            match PACK_BYTES - pack.len() {
+                0 => {}
+                gap @ 1..=5 => stuff_pes_header(&mut pack, PACK_HEADER_BYTES, gap),
+                gap => pack.extend(padding_pes(gap)),
+            }
+            w.write_all(&pack)?;
+            self.pos += PACK_BYTES as u64;
+            rest = tail;
+            first = false;
+        }
         Ok(f.data.len())
     }
 
