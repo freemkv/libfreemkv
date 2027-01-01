@@ -652,8 +652,8 @@ fn table(t: &DiscTitle) -> impl Iterator<Item = (&str, Option<(Codec, AudioChann
     })
 }
 
-// The titles the label list describes, for one stream type: the anchor (else the longest title
-// with such a stream, if it agrees), then each title with the very same stream table that runs
+// The titles the label list describes, for one stream type: the anchor, else the longest title
+// with such a stream, if it agrees; then each title with the very same stream table that runs
 // half as long or shares a clip: another cut, an episode. Languages alone do not prove that.
 fn tables_of(
     vendor: &VendorSlots<'_>,
@@ -671,20 +671,24 @@ fn tables_of(
     let Some(longest) = longest.filter(|_| !vendor.by_slot.is_empty()) else {
         return Vec::new();
     };
-    let base = match find_anchor(vendor, titles, stream_type) {
-        // An anchor this short is an extra: it says nothing about other titles.
-        Some(a) if titles[a].duration_secs < titles[longest].duration_secs / 2.0 => return vec![a],
-        Some(a) => a,
-        None => {
-            let t = &titles[longest];
-            let extent = vendor.extent[type_tag(stream_type) as usize];
-            let agrees = slots_of(t, stream_type).count() >= extent
-                && anchor_score(vendor, t, stream_type).is_some_and(|s| s.any > 0);
-            if !agrees {
-                return Vec::new();
-            }
-            longest
+    let extent = vendor.extent[type_tag(stream_type) as usize];
+    // How many of the title's streams confirm the list; none for a table too short for it.
+    let confirms = |i: usize| {
+        let t = &titles[i];
+        if slots_of(t, stream_type).count() < extent {
+            0
+        } else {
+            anchor_score(vendor, t, stream_type).map_or(0, |s| s.any)
         }
+    };
+    let fits = confirms(longest);
+    // A title this short is an extra, unless it proves more of the list than the longest one
+    // (a menu loop can outlast the feature). It says nothing about other titles.
+    let base = match find_anchor(vendor, titles, stream_type) {
+        Some(a) if titles[a].duration_secs >= titles[longest].duration_secs / 2.0 => a,
+        Some(a) if confirms(a) >= MIN_ANCHOR_STREAMS && confirms(a) > fits => return vec![a],
+        _ if fits > 0 => longest,
+        _ => return Vec::new(),
     };
     let half = titles[base].duration_secs / 2.0;
     let clips: std::collections::HashSet<&str> = titles[base]
