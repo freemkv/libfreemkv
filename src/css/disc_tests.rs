@@ -1581,10 +1581,11 @@ fn a_key_met_past_a_damaged_pack_is_kept() {
 }
 
 #[test]
-fn a_lone_damaged_pack_in_a_clear_file_does_not_refuse_the_disc() {
-    let mut vob = vec![0; 1024 * 2048];
+fn a_lone_sealed_pack_in_a_clear_file_is_blanked_and_does_not_refuse_the_disc() {
+    let blank = vec![0; 1024 * 2048];
+    let mut vob = blank.clone();
     vob[64 * 2048..65 * 2048].copy_from_slice(&crate::css::checkable_sectors(&C, 1, 1).0);
-    whole_disc_copy(&[("VTS_01_1.VOB", vob.clone(), vob)]).unwrap();
+    whole_disc_copy(&[("VTS_01_1.VOB", vob, blank)]).unwrap();
 }
 
 // Sectors a scan could not read are read again by the scan back from a later pack.
