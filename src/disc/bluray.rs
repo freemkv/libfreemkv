@@ -164,6 +164,10 @@ impl Disc {
         let mut room = MAX_PLAYLIST_BYTES;
         let mut omitted = 0usize;
         if let Some(playlist_dir) = udf_fs.find_dir("/BDMV/PLAYLIST") {
+            // A playlist missing from a damaged list could compete with any roster.
+            if udf_fs.cut_short(playlist_dir).is_some() {
+                complete = false;
+            }
             // The entry a path lookup of each name finds (the first of that name).
             let by_name = udf::FileIndex::of(Some(playlist_dir));
             for entry in &playlist_dir.entries {
