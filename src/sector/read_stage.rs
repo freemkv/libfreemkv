@@ -33,7 +33,8 @@ pub enum ReadPolicy {
     Recover { batch: u16 },
     /// A live drive: adaptive batches from `batch` down, one ECC recovery read for a unit
     /// that still fails, then a zero-filled, counted unit (`skip_errors`) or a `DiscRead`.
-    /// A lost drive keeps its own error.
+    /// A lost drive keeps its own error. The rest of an extent proven to lie past the disc's
+    /// end is skipped and counted at once.
     Live { batch: u16, skip_errors: bool },
 }
 
@@ -156,6 +157,18 @@ fn is_key_stop(e: &Error) -> bool {
     )
 }
 
+// Sectors skipped in a row as past the disc's end before that is put to the proof.
+const PAST_END_SECTORS: u32 = 2 * ECC_BLOCK_SECTORS as u32;
+// The volume recognition sequence starts here on every UDF or ISO 9660 disc.
+const VRS_LBA: u32 = 16;
+
+// The drive's answer for an address past the end of the disc (SPC-4: ILLEGAL REQUEST, LOGICAL
+// BLOCK ADDRESS OUT OF RANGE). A bad drive may give it for a good sector.
+fn lba_out_of_range(e: &Error) -> bool {
+    e.scsi_sense()
+        .is_some_and(|s| s.is_illegal_request() && s.asc == 0x21 && s.ascq == 0)
+}
+
 /// One title's extent walk under a [`ReadPolicy`]: each [`next`](Self::next) fills a buffer
 /// with the next chunk (today's read batch for the source kind).
 pub struct ExtentWalk {
@@ -172,6 +185,12 @@ pub struct ExtentWalk {
     refused: bool,
     short_warned: bool,
     ctx: Ctx,
+    // Live: sectors skipped in a row as past the disc's end.
+    beyond: u32,
+    // Live: the last unit that read whole, as (unit base, lba, sectors).
+    last_good: Option<(u32, u32, u16)>,
+    // Live: the extent whose rest is proven missing and counted: zeros, no reads.
+    absent: Option<usize>,
 }
 
 impl ExtentWalk {
@@ -209,6 +228,9 @@ impl ExtentWalk {
             refused: false,
             short_warned: false,
             ctx: ctx.clone(),
+            beyond: 0,
+            last_good: None,
+            absent: None,
         })
     }
 
@@ -439,6 +461,15 @@ impl ExtentWalk {
         skip_errors: bool,
     ) -> Result<bool> {
         let align = self.unit_align;
+        if self.absent == Some(self.idx) {
+            self.ctx.halt.check()?;
+            let n = remaining.min(u32::from(self.adaptive.preferred).max(1));
+            buf.clear();
+            buf.resize(n as usize * SECTOR_BYTES, 0);
+            self.advance(n, ext_sectors);
+            return Ok(true);
+        }
+        let start = self.extents.get(self.idx).map_or(lba, |e| e.start_lba);
         // Shrink on failure, grow on success; one attempt per size, no retry loops. Stop
         // is checked every iteration: a bad zone can spend minutes here.
         loop {
@@ -466,12 +497,20 @@ impl ExtentWalk {
                     if let Some(ev) = self.adaptive.on_success(sectors) {
                         self.ctx.emit(ev);
                     }
+                    self.beyond = 0;
+                    if got >= bytes {
+                        self.last_good = Some((start, lba, sectors.min(align as u16)));
+                    }
                     self.commit(buf, lba, got.min(bytes), bytes, skip_errors)?;
                     self.advance(sectors as u32, ext_sectors);
                     return Ok(true);
                 }
                 Err(e) => {
                     let e = self.soft(lba, e)?;
+                    let past = lba_out_of_range(&e);
+                    if !past {
+                        self.beyond = 0;
+                    }
                     self.adaptive.streak_sectors = 0;
                     if matches!(e, Error::DecryptFailed) && !self.refused {
                         self.refused = true;
@@ -514,6 +553,10 @@ impl ExtentWalk {
                             if let Some(ev) = self.adaptive.on_success(sectors) {
                                 self.ctx.emit(ev);
                             }
+                            self.beyond = 0;
+                            if got >= bytes {
+                                self.last_good = Some((start, lba, sectors.min(align as u16)));
+                            }
                             self.commit(buf, lba, got.min(bytes), bytes, skip_errors)?;
                             self.advance(sectors as u32, ext_sectors);
                             return Ok(true);
@@ -530,12 +573,84 @@ impl ExtentWalk {
                             // the cursor AACS-aligned.
                             buf[..bytes].fill(0);
                             self.skip(lba, bytes as u64);
+                            let next = self.offset.saturating_add(sectors as u32);
                             self.advance(sectors as u32, ext_sectors);
+                            if !(past && lba_out_of_range(&rec)) {
+                                self.beyond = 0;
+                                return Ok(true);
+                            }
+                            self.beyond = self.beyond.saturating_add(sectors as u32);
+                            if self.beyond < PAST_END_SECTORS || next >= ext_sectors {
+                                return Ok(true);
+                            }
+                            if !self.past_end(reader, start, next, ext_sectors)? {
+                                self.beyond = 0;
+                                return Ok(true);
+                            }
+                            // `beyond` is kept: a later extent out there is proven at once.
+                            let left = ext_sectors - next;
+                            let at = start.saturating_add(next);
+                            tracing::warn!(target: "freemkv::io", lba = at, sectors = left, "the disc ends before this extent does; the rest of it is skipped");
+                            self.skip(at, u64::from(left) * crate::consts::SECTOR_BYTES_U64);
+                            // Later extents keep their place in the feed: a clip is known by
+                            // its bytes there.
+                            if self.extents[self.idx + 1..]
+                                .iter()
+                                .all(|e| e.sector_count == 0)
+                            {
+                                self.advance(left, ext_sectors);
+                            } else {
+                                self.absent = Some(self.idx);
+                            }
                             return Ok(true);
                         }
                     }
                 }
             }
+        }
+    }
+
+    // Whether the disc ends before `from` sectors into the extent at `start`: units at doubling
+    // distances up to its last all answer so, while a sector that did read still reads. Any
+    // other answer is no proof. `next` sets the unit base again.
+    fn past_end(
+        &self,
+        reader: &mut dyn SectorSource,
+        start: u32,
+        from: u32,
+        ext_sectors: u32,
+    ) -> Result<bool> {
+        let align = self.unit_align;
+        let mut unit = vec![0u8; align as usize * SECTOR_BYTES];
+        let last = (ext_sectors - 1) / align * align;
+        let (mut at, mut step) = (from, align);
+        // An address past `u32` is no sector at all.
+        while let Some(lba) = start.checked_add(at) {
+            self.ctx.halt.check()?;
+            let n = align.min(ext_sectors - at);
+            let dst = &mut unit[..n as usize * SECTOR_BYTES];
+            match reader.read_sectors(lba, n as u16, dst, false) {
+                Err(e) if lba_out_of_range(&e) => {}
+                Err(e) if self.stopped(&e) => return Err(Error::Halted),
+                _ => return Ok(false),
+            }
+            if at >= last {
+                break;
+            }
+            at = at.saturating_add(step).min(last);
+            step = step.saturating_mul(2);
+        }
+        self.ctx.halt.check()?;
+        let (base, lba, n) = self.last_good.unwrap_or((VRS_LBA, VRS_LBA, 1));
+        reader.set_unit_base(base);
+        // Past the drive's cache, which may still hold what it read last.
+        let dst = &mut unit[..usize::from(n) * SECTOR_BYTES];
+        match reader.read_sectors_fua(lba, n, dst, false, true) {
+            Ok(got) => Ok(got > 0),
+            // The drive read it.
+            Err(Error::DecryptFailed) => Ok(true),
+            Err(e) if self.stopped(&e) => Err(Error::Halted),
+            Err(_) => Ok(false),
         }
     }
 }
