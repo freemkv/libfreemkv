@@ -42,6 +42,18 @@
 - Folder copies: names too long for the target are shortened, and two names the volume treats as one stop the copy instead of overwriting a file.
 - Damaged units are no longer counted twice, and unreadable data is no longer counted as read.
 - Writing to the null device ends without a sync error.
+- **HD DVD: a disc with several playlists uses the highest-numbered one**, as a player does, and the title key file that belongs to it. The disc's key hash can change for such a disc.
+- **HD DVD: a feature with a missing part is no longer offered as if it were whole**, and a part named twice is used once.
+- **HD DVD: one bad spot at the start of a clip no longer costs the title all its tracks.**
+- HD DVD: tracks, titles and playlists freemkv cannot use are reported in the log instead of missing silently, and so is a "not encrypted" verdict that rests on the small clips alone. Control characters are removed from title names.
+- **Crafted Blu-ray, HD DVD and DVD images can no longer crash a scan, exhaust memory during a scan or an extract, or hang the disc-title reading.**
+- Blu-ray: the disc title falls back to another language when the English one is missing or unreadable.
+- Blu-ray: SD video whose shape is unknown, and clips with no data, are reported in the log. A damaged clip file is no longer read again for every playlist that names it.
+- Blu-ray: forced subtitles found from the picture data are labelled forced everywhere, and long multi-part titles are checked to the end.
+- DVD: scans of multi-angle and branching discs read each interleaved cell once, and forced-subtitle checks no longer re-read the disc for every decoy title.
+- An unreadable content certificate is named in the log as a possible cause of failed decryption.
+- Extract: lost files and missing ends count in the run's totals, and Stop works while a gap is being filled.
+- Disc profile: the default audio track matches the one the MKV gets, and the key error matches the disc's own.
 
 ## [1.8.15] — 2026-12-30
 
