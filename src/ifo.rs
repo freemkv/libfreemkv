@@ -127,9 +127,9 @@ pub struct DvdCell {
     /// non-feature leading cells (interleaved angle sub-blocks) and the
     /// diagnostic dump can show why a cell was kept or dropped.
     pub category: u8,
-    /// Per-cell playback duration in seconds (BCD time at `cell_playback + 4`).
-    /// Used by the diagnostic dump and the conservative leading-cell filter
-    /// (a short leading scene-index cell vs the multi-minute feature).
+    /// Per-cell playback duration in seconds (BCD time at `cell_playback + 4`). It gives the
+    /// title's time where its PGC gives none, and is logged for dropped leading cells and in the
+    /// diagnostic dump. The leading-cell filter reads only `category`.
     pub duration_secs: f64,
 }
 
@@ -319,7 +319,7 @@ pub(crate) fn resolve_subpicture_ids(ctls: &[u32], aspect: DvdAspect) -> Vec<Opt
         }
     }
     let mut claimed: u32 = 0;
-    let mut seen_ctls: Vec<u32> = Vec::new();
+    let mut seen: Vec<(u32, u8)> = Vec::new();
     let mut out = Vec::with_capacity(ctls.len());
     for &ctl in ctls {
         if !present(ctl) {
@@ -327,19 +327,19 @@ pub(crate) fn resolve_subpicture_ids(ctls: &[u32], aspect: DvdAspect) -> Vec<Opt
             continue;
         }
         let wide = field(ctl, 16);
-        let duplicate_ctl = seen_ctls.contains(&ctl);
-        if !duplicate_ctl {
-            seen_ctls.push(ctl);
-        }
-        let chosen = if wide == 0 && !duplicate_ctl && (claimed & 1) != 0 {
-            [8u32, 0, 24]
+        let repeated = seen.iter().find(|s| s.0 == ctl).map(|s| s.1);
+        let chosen = match repeated {
+            Some(id) => id,
+            None if wide == 0 && (claimed & 1) != 0 => [8u32, 0, 24]
                 .into_iter()
                 .map(|sh| field(ctl, sh))
                 .find(|&n| n != 0 && ((reserved_wide | claimed) & (1u32 << n)) == 0)
-                .unwrap_or(0)
-        } else {
-            wide
+                .unwrap_or(0),
+            None => wide,
         };
+        if repeated.is_none() {
+            seen.push((ctl, chosen));
+        }
         claimed |= 1u32 << chosen;
         out.push(Some(0x20 | chosen));
     }
@@ -638,6 +638,12 @@ pub(crate) fn parse_vmg_with(
 // re-parsing PGCs.
 pub(crate) const MAX_TT_SRPT_TITLES: usize = 99;
 
+// TT_SRPT: an 8-byte header, then 12-byte entries with the VTS number and the title's number in it.
+pub(crate) const TT_SRPT_HEADER_LEN: usize = 8;
+pub(crate) const TT_SRPT_ENTRY_LEN: usize = 12;
+pub(crate) const TT_SRPT_VTSN: usize = 6;
+pub(crate) const TT_SRPT_VTS_TTN: usize = 7;
+
 /// The VMG title table, in one walk.
 pub(crate) struct TtSrpt {
     /// Per title set, each title's (chapter_count, vts_title_number).
@@ -693,24 +699,23 @@ pub(crate) fn parse_tt_srpt(vmg_data: &[u8], tt_srpt_offset: usize) -> Result<Tt
     }
     let num_titles = num_titles.min(MAX_TT_SRPT_TITLES);
 
-    // Title entries are 12 bytes each, starting at tt_srpt_offset + 8.
-    let entries_start = tt_srpt_offset + 8;
+    let entries_start = tt_srpt_offset + TT_SRPT_HEADER_LEN;
     let mut title_set_map: std::collections::BTreeMap<u8, Vec<(u16, u8)>> =
         std::collections::BTreeMap::new();
     let mut playback = std::collections::BTreeMap::new();
     let mut dropped = 0usize;
 
     for i in 0..num_titles {
-        let base = entries_start + i * 12;
-        if base + 12 > vmg_data.len() {
+        let base = entries_start + i * TT_SRPT_ENTRY_LEN;
+        if base + TT_SRPT_ENTRY_LEN > vmg_data.len() {
             complete = false;
             dropped += num_titles - i;
             break; // truncated — parse what we can
         }
 
         let num_chapters = be_u16(vmg_data, base + 2)?;
-        let vts_number = byte_at(vmg_data, base + 6)?;
-        let vts_title_num = byte_at(vmg_data, base + 7)?;
+        let vts_number = byte_at(vmg_data, base + TT_SRPT_VTSN)?;
+        let vts_title_num = byte_at(vmg_data, base + TT_SRPT_VTS_TTN)?;
 
         // Both numbers are 1-based; a 0 title number would alias title 1's PGC.
         if vts_number == 0 || vts_title_num == 0 {
@@ -781,10 +786,12 @@ fn parse_txtdt_chapter_names(
         .enumerate()
         .take(declared.min(MAX_TT_SRPT_TITLES))
     {
-        let e = tt_srpt_offset + 8 + i * 12;
-        let (Ok(chapters), Ok(vts), Ok(ttn)) =
-            (be_u16(vmg, e + 2), byte_at(vmg, e + 6), byte_at(vmg, e + 7))
-        else {
+        let e = tt_srpt_offset + TT_SRPT_HEADER_LEN + i * TT_SRPT_ENTRY_LEN;
+        let (Ok(chapters), Ok(vts), Ok(ttn)) = (
+            be_u16(vmg, e + 2),
+            byte_at(vmg, e + TT_SRPT_VTSN),
+            byte_at(vmg, e + TT_SRPT_VTS_TTN),
+        ) else {
             break;
         };
         if names.len() != usize::from(chapters) {

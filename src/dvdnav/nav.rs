@@ -11,7 +11,10 @@
 
 use super::vmcmd::{self, Compare, Instr};
 use crate::consts::SECTOR_BYTES;
-use crate::ifo::{MAX_TT_SRPT_TITLES, PGC_CMD_TBL_PTR, VMG_MAGIC, VMG_TT_SRPT_PTR};
+use crate::ifo::{
+    MAX_TT_SRPT_TITLES, PGC_CMD_TBL_PTR, TT_SRPT_ENTRY_LEN, TT_SRPT_HEADER_LEN, TT_SRPT_VTS_TTN,
+    TT_SRPT_VTSN, VMG_MAGIC, VMG_TT_SRPT_PTR,
+};
 use crate::sector::SectorSource;
 use crate::udf::UdfFs;
 
@@ -244,15 +247,14 @@ fn tt_srpt_titles(vmg: &[u8]) -> Option<Vec<(u8, u8)>> {
     let sector = u32_at(vmg, VMG_TT_SRPT_PTR)? as usize;
     let base = sector.checked_mul(SECTOR_BYTES)?;
     let n = (u16_at(vmg, base)? as usize).min(MAX_TT_SRPT_TITLES);
-    let entries = base.checked_add(8)?;
+    let entries = base.checked_add(TT_SRPT_HEADER_LEN)?;
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
-        // Title entries are 12 bytes: VTSN at +6, VTS_TTN at +7.
-        let e = entries.checked_add(i.checked_mul(12)?)?;
-        if e.checked_add(12)? > vmg.len() {
+        let e = entries.checked_add(i.checked_mul(TT_SRPT_ENTRY_LEN)?)?;
+        if e.checked_add(TT_SRPT_ENTRY_LEN)? > vmg.len() {
             break; // truncated — map what parsed
         }
-        out.push((vmg[e + 6], vmg[e + 7]));
+        out.push((vmg[e + TT_SRPT_VTSN], vmg[e + TT_SRPT_VTS_TTN]));
     }
     Some(out)
 }
