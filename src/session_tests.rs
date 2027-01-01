@@ -336,7 +336,8 @@ impl SectorSource for ClearLeader {
                 continue;
             }
             chunk.fill(0xC0);
-            if (sector - 9_000) % 3 == 0 {
+            let in_unit = (sector - 9_000) % 3;
+            if in_unit == 0 {
                 chunk[4] = 0x47;
             }
         }
