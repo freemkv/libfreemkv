@@ -2284,7 +2284,8 @@ pub struct DiscId {
     /// Disc capacity in sectors
     pub capacity_sectors: u32,
     /// Whether the disc is AACS-encrypted: it has an AACS directory and, on HD DVD, its packs
-    /// are not proven clear (a decrypted rip keeps the directory)
+    /// are not proven clear (a decrypted rip keeps the directory). Never for a DVD, whose
+    /// content is CSS.
     pub encrypted: bool,
     /// Number of layers (1-3), estimated from capacity ([`DiscFormat::layers`])
     pub layers: u8,
@@ -2427,7 +2428,8 @@ impl Disc {
         // and a BD tree with no readable MKB is BluRay here even when the full scan finds UHD
         // titles.
         let format = Self::detect_disc_format(reader, udf_fs, &[])?;
-        let encrypted = aacs_dir_present(udf_fs)
+        let encrypted = format != DiscFormat::Dvd
+            && aacs_dir_present(udf_fs)
             && (format != DiscFormat::HdDvd
                 || hddvd::hddvd_content_scrambled(reader, udf_fs)? != Some(false));
         Ok((meta_title, format, encrypted))
@@ -3237,6 +3239,11 @@ impl Disc {
     ) -> Result<Self> {
         let t0 = std::time::Instant::now();
         tracing::info!(target: "freemkv::scan", phase = "finish", "begin");
+        // A DVD's content is CSS, whatever AACS folder it carries.
+        let dvd_tree = udf_fs.find_dir("/BDMV").is_none()
+            && udf_fs.find_dir("/HVDVD_TS").is_none()
+            && udf_fs.find_dir("/VIDEO_TS").is_some();
+        let aacs = aacs.filter(|_| !dvd_tree);
         let mut encrypted = aacs.is_some();
         // Lookup-free: the state carries the disc's AACS inputs but no key; the caller
         // resolves one into a `KeyRing`.
