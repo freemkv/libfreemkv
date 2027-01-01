@@ -140,6 +140,9 @@ pub struct TsMuxer<W: Write> {
     pcr_discontinuity: bool,
     /// Frames whose packets arrived after their DTS (input interleave beyond `STC_LEAD`).
     late_frames: u64,
+    /// Write no access unit delimiter, as the pinned historic digests did.
+    #[cfg(test)]
+    omit_aud: bool,
 }
 
 impl<W: Write> TsMuxer<W> {
@@ -170,6 +173,8 @@ impl<W: Write> TsMuxer<W> {
             last_pcr: None,
             pcr_discontinuity: false,
             late_frames: 0,
+            #[cfg(test)]
+            omit_aud: false,
         }
     }
 
@@ -555,6 +560,24 @@ impl<W: Write> TsMuxer<W> {
             // parameter sets. `reserve` is a no-op once the buffer has settled at
             // the largest frame's size.
             annex_b.reserve(data.len() + 1024);
+            // Prefix width comes from the source's avcC/hvcC, not an assumed 4.
+            let length_size = nal_length_size(
+                self.video_codec[track],
+                self.codec_privates[track].as_deref(),
+            );
+            #[cfg(test)]
+            let omit = self.omit_aud;
+            #[cfg(not(test))]
+            let omit = false;
+            // An MVC dependent view opens with NAL type 24, not a delimiter.
+            let delimiter = if omit || self.mvc_base[track].is_some() {
+                None
+            } else {
+                aud(self.video_codec[track], data, length_size)
+            };
+            if let Some(d) = &delimiter {
+                annex_b.extend_from_slice(d);
+            }
             if keyframe && !self.params_written[track] {
                 if let Some(ref cp) = self.codec_privates[track] {
                     // avcC/hvcC are different box layouts; parsing one with the other's
@@ -581,12 +604,14 @@ impl<W: Write> TsMuxer<W> {
                 self.params_written[track] = true;
             }
             // Write straight into the destination (avoids ~124 GB of memcpy at UHD frame
-            // rates). Prefix width comes from the source's avcC/hvcC, not an assumed 4.
-            let length_size = nal_length_size(
-                self.video_codec[track],
-                self.codec_privates[track].as_deref(),
-            );
-            append_length_prefixed_as_annex_b_sized(&mut annex_b, data, length_size);
+            // rates).
+            match &delimiter {
+                Some(d) => {
+                    let codec = self.video_codec[track];
+                    append_access_unit(&mut annex_b, codec, data, length_size, d);
+                }
+                None => append_length_prefixed_as_annex_b_sized(&mut annex_b, data, length_size),
+            }
         } else if is_video {
             self.params_written[track] = true;
         }
@@ -792,6 +817,94 @@ impl<W: Write> TsMuxer<W> {
             }
         }
         self.writer.flush()
+    }
+}
+
+// `(offset of the length prefix, NAL)` for each whole non-empty NAL of length-prefixed `data`.
+fn prefixed_nals(data: &[u8], n: usize) -> impl Iterator<Item = (usize, &[u8])> {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        loop {
+            let len = data
+                .get(at..at + n)?
+                .iter()
+                .fold(0usize, |a, &b| (a << 8) | usize::from(b));
+            let nal = data.get(at + n..(at + n).checked_add(len)?)?;
+            let start = at;
+            at += n + len;
+            if !nal.is_empty() {
+                return Some((start, nal));
+            }
+        }
+    })
+}
+
+// The Annex B access unit delimiter for `data` (H.264 7.4.2.4, H.265 7.4.3.5): any slice
+// type, and for HEVC the temporal id of the first picture NAL.
+fn aud(codec: Codec, data: &[u8], n: usize) -> Option<Vec<u8>> {
+    prefixed_nals(data, n).next()?;
+    if codec == Codec::H264 {
+        return Some(vec![0, 0, 0, 1, 0x09, 0xF0]);
+    }
+    let tid = prefixed_nals(data, n)
+        .find(|(_, nal)| nal.len() >= 2 && (nal[0] >> 1) & 0x3F < 32)
+        .map_or(1, |(_, nal)| nal[1] & 7)
+        .max(1);
+    Some(vec![0, 0, 0, 1, 0x46, tid, 0x50])
+}
+
+// Where the second picture of an H.264 access unit (a field pair) starts: a later slice
+// with first_mb_in_slice 0, or the non-VCL NALs that lead it.
+fn second_picture_at(data: &[u8], n: usize) -> Option<usize> {
+    let mut seen_slice = false;
+    let mut lead = None;
+    for (at, nal) in prefixed_nals(data, n) {
+        match nal[0] & 0x1F {
+            1 | 5 => {
+                let first = nal.get(1).is_some_and(|b| b & 0x80 != 0);
+                if first && seen_slice {
+                    return Some(lead.unwrap_or(at));
+                }
+                if !first {
+                    lead = None;
+                }
+                seen_slice = true;
+            }
+            6..=9 | 14..=18 if seen_slice => {
+                lead.get_or_insert(at);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+// Append `data` as Annex B after its delimiter `aud`: a source delimiter at its head is
+// dropped, and an H.264 field pair gets one ahead of its second picture.
+fn append_access_unit(out: &mut Vec<u8>, codec: Codec, data: &[u8], n: usize, aud: &[u8]) {
+    let h264 = codec == Codec::H264;
+    let is_aud = |nal: &[u8]| {
+        if h264 {
+            nal[0] & 0x1F == 9
+        } else {
+            (nal[0] >> 1) & 0x3F == 35
+        }
+    };
+    let start = prefixed_nals(data, n)
+        .next()
+        .filter(|(_, nal)| is_aud(nal))
+        .map_or(0, |(at, nal)| at + n + nal.len());
+    let second = h264
+        .then(|| second_picture_at(data, n))
+        .flatten()
+        .filter(|&at| at > start && data.get(at + n).is_some_and(|b| b & 0x1F != 9));
+    match second {
+        Some(at) => {
+            append_length_prefixed_as_annex_b_sized(out, &data[start..at], n);
+            out.extend_from_slice(aud);
+            append_length_prefixed_as_annex_b_sized(out, &data[at..], n);
+        }
+        None => append_length_prefixed_as_annex_b_sized(out, &data[start..], n),
     }
 }
 

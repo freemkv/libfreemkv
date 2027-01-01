@@ -467,7 +467,7 @@ fn avcc_nal_length_size_drives_the_annex_b_conversion() {
         mux.finish().unwrap();
     }
     let out = reassemble_es(&parse_bd_ts(&sink), VIDEO_PID);
-    let mut want = vec![0, 0, 0, 1];
+    let mut want = vec![0, 0, 0, 1, 0x09, 0xF0, 0, 0, 0, 1];
     want.extend_from_slice(a);
     want.extend_from_slice(&[0, 0, 0, 1]);
     want.extend_from_slice(b);
@@ -487,13 +487,14 @@ fn nal_video_es_is_converted_to_annex_b_by_default() {
     }
     let packets = parse_bd_ts(&sink);
     let out = reassemble_es(&packets, VIDEO_PID);
+    assert_eq!(&out[..7], &[0, 0, 0, 1, 0x46, 0x02, 0x50], "the delimiter");
     assert_eq!(
-        &out[..4],
+        &out[7..11],
         &[0x00, 0x00, 0x00, 0x01],
         "the default path replaces the length prefix with an Annex-B start code"
     );
     assert_eq!(
-        &out[4..10],
+        &out[11..17],
         &es[4..10],
         "the NAL body itself is carried unchanged"
     );
@@ -1243,6 +1244,7 @@ fn mux_golden(sps: &H264Sps, frames: &[(usize, i64, bool, Vec<u8>)]) -> Vec<u8> 
     let mut sink = Vec::new();
     {
         let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID, AUDIO_PID]);
+        mux.omit_aud = true;
         mux.set_video_codec(0, Codec::H264).unwrap();
         mux.set_codec_private(0, es::avcc(&sps.nal())).unwrap();
         for (t, pts, key, data) in frames {
@@ -1278,6 +1280,7 @@ fn golden_c() -> Vec<u8> {
     let mut sink = Vec::new();
     {
         let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID, AUDIO_PID]);
+        mux.omit_aud = true;
         for (i, d) in [0i64, 3, 1, 2, 6, 4, 5].into_iter().enumerate() {
             let nal = fake_hevc_nal(if i == 0 { 19 } else { 1 }, 200 + i);
             mux.write_frame(0, pts_to_ns(VIDEO_TICK0 + d * VIDEO_STEP), i == 0, &nal)
@@ -1861,6 +1864,13 @@ fn each_hevc_access_unit_opens_with_a_delimiter() {
     }
     let out = pes_payloads(&parse_bd_ts(&sink), VIDEO_PID);
     assert_eq!(&out[0][..7], &[0, 0, 0, 1, 0x46, 0x02, 0x50]);
+}
+
+#[test]
+fn a_source_delimiter_is_not_doubled() {
+    let au = es::length_prefixed(&[vec![0x09, 0xF0], vec![0x65, 0x88, 0x84]]);
+    let out = h264_es(&[(true, au)]);
+    assert_eq!(auds(&out[0]), 1, "{:02X?}", out[0]);
 }
 
 #[test]
