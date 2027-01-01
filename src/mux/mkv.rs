@@ -672,7 +672,7 @@ impl<W: Write> Write for Tally<'_, W> {
     }
 }
 
-/// MKV muxer. Call write_frame() for each frame, then finish() at the end.
+/// MKV muxer. Call `write_frame_at_with_padding` for each frame, then `finish` at the end.
 pub struct MkvMuxer<W: Write + Seek> {
     writer: W,
     segment_start: u64,
@@ -884,7 +884,7 @@ impl FrameRateFixup {
     }
 }
 
-// Fewest kept frames whose PTS span is taken as a measured frame period.
+// Fewest kept frames from which a frame period is measured, by durations or by PTS span.
 const FRAME_RATE_MIN_FRAMES: u64 = 120;
 
 // The standard frame period (ns) within 0.5% of `measured`, if any. A rate and its 1000/1001
@@ -906,7 +906,8 @@ fn standard_frame_period_ns(measured: f64, declared_ns: u64) -> Option<u64> {
         .map(|(_, ns)| ns)
 }
 
-// Bytes of the shortest big-endian encoding `ebml::write_uint` gives `v`.
+// Bytes `v` needs in big-endian, at least 1. (`ebml::write_uint` uses 8 for any value over
+// 32 bits.)
 fn uint_len(v: u64) -> usize {
     (8 - (v.leading_zeros() / 8) as usize).max(1)
 }
@@ -1211,7 +1212,7 @@ const TS_JUMP_BLOCKS: u32 = 32;
 struct ForwardJump {
     /// Largest timestamp taken as good so far.
     max: Option<i64>,
-    /// An open jump: the largest timestamp before it, and the pictures seen since.
+    /// An open jump: the largest timestamp before it, and the blocks seen since.
     jump: Option<(i64, u32)>,
 }
 
@@ -2659,6 +2660,14 @@ impl<W: Write + Seek> MkvMuxer<W> {
                         f.tally.main_content(&f.core_tally)
                     }
                 };
+                // Only DTS and TrueHD are written with an unknown count.
+                if count.is_none() && f.claimed == 0 {
+                    tracing::warn!(
+                        target: "mux",
+                        track = i + 1,
+                        "audio track's channel count is unknown and its frames state none; Channels says 1"
+                    );
+                }
                 Some((i, count?))
             })
             .collect();
