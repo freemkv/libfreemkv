@@ -1572,11 +1572,7 @@ impl<'a> BindingDecoder<'a> {
                 if member.descriptor.len() > MAX_DESCRIPTOR_BYTES {
                     self.lost_sync(insn);
                     self.stack.clear();
-                    if member.name == "<init>" {
-                        self.placeholder(member.class_name, false);
-                    } else {
-                        self.push(StackVal::Unknown);
-                    }
+                    self.push(StackVal::Unknown);
                     return;
                 }
                 let receiver = usize::from(insn.opcode != INVOKESTATIC);
