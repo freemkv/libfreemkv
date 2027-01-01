@@ -676,8 +676,8 @@ fn an_unobserved_track_is_never_demotable() {
 #[test]
 fn display_counts_saturate_instead_of_wrapping() {
     let mut t = ForcedTracker::new();
-    t.displays = u32::MAX;
-    t.forced_displays = u32::MAX;
+    t.facts.displays = u32::MAX;
+    t.facts.forced_displays = u32::MAX;
     let mut pcs = vec![0u8; 18];
     pcs[0] = SEGMENT_PCS;
     pcs[PCS_NUM_OBJECTS_OFFSET] = 1;
