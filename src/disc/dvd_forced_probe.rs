@@ -3,8 +3,10 @@
 //! The DVD counterpart of [`super::pgs_forced_probe`]: a subpicture unit (SPU) whose display
 //! control sequence opens with FSTA_DSP (0x00, "Forced Start Display") is shown even with
 //! subtitles off. A track is forced iff EVERY sampled displayed SPU is forced and at least one
-//! was seen. Reads are bounded by the same budget and sample windows as the PGS probe, and the
-//! probe only ever SETS `forced`: the IFO code extension 9 is an equal signal it never clears.
+//! was seen. The sample is bounded by the same budget and windows as the PGS probe. A scrambled
+//! title also costs a key search of up to [`crate::css::MAX_TRIES`] sectors, counted only
+//! against the repeated-cells budget. The probe only ever SETS `forced`: the IFO code
+//! extension 9 is an equal signal it never clears.
 
 use super::pgs_forced_probe::{
     MAX_EXTENT_FAILURES, PROBE_BUDGET_SECTORS, PROMOTE_MIN_DISPLAY_SETS, StopReason, plan_windows,
