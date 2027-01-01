@@ -16,9 +16,9 @@ pub(crate) const DISCONTINUITY_GAP_NS: i64 = 1_000_000;
 // A video step that comes back to where it began within JUMP_PICTURES pictures was damage. Over
 // FORWARD_JUMP_NS ahead (after JUMP_MIN_RUN steady pictures) a return within JUMP_RETURN_NS
 // proves it; any shorter or backward step needs a witness.
-const FORWARD_JUMP_NS: i64 = 10_000_000_000;
-const JUMP_RETURN_NS: i64 = 1_000_000_000;
-const JUMP_PICTURES: u32 = 32;
+pub(crate) const FORWARD_JUMP_NS: i64 = 10_000_000_000;
+pub(crate) const JUMP_RETURN_NS: i64 = 1_000_000_000;
+pub(crate) const JUMP_PICTURES: u32 = 32;
 const JUMP_MIN_RUN: u32 = 8;
 // The longest a picture lasts in moving video: how far a damaged run can carry the clock.
 const SLOWEST_PICTURE_NS: i64 = 100_000_000;

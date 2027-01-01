@@ -10,6 +10,9 @@
 
 use super::fit::{FitReport, SkipReason};
 use crate::disc::{Codec, DiscTitle, Stream as DiscStream};
+use crate::mux::timeline::{
+    DISCONTINUITY_BACKSTEP_NS, FORWARD_JUMP_NS, JUMP_PICTURES, JUMP_RETURN_NS,
+};
 use crate::pes::{PesFrame, PesSink};
 use std::io::{self, Seek, SeekFrom, Write};
 
@@ -742,17 +745,15 @@ fn build_audio_trak_full(t: &Track, delay_ns: i64) -> (Vec<u8>, f64) {
 
 // ── damaged picture times ────────────────────────────────────────────────────
 
-// A picture over FAR_NS ahead of all before it, when one of the next FAR_PICTURES is back
-// within BACK_NS of where it left, had a damaged time (`timeline.rs` has the same rule, but
-// a seam plan does not apply it).
-const FAR_NS: i64 = 10 * NS;
-const BACK_NS: i64 = NS;
-const FAR_PICTURES: usize = 32;
+// A picture over FORWARD_JUMP_NS ahead of all before it, when one of the next JUMP_PICTURES is
+// back within JUMP_RETURN_NS of where it left, had a damaged time. A seam plan does not apply
+// this rule of timeline.rs, so it is applied here.
+
 // Good pictures searched for the slot a damaged one left.
 const SLOT_SEARCH: usize = 128;
 
 // Give each picture with a damaged far-ahead time the display slot the good ones left free,
-// searched from BACK_NS before the jump: a B picture belongs before the frontier.
+// searched from JUMP_RETURN_NS before the jump: a B picture belongs before the frontier.
 fn repair_far_pictures(samples: &mut [Sample]) {
     let Some(mut high) = samples.first().map(|s| s.pts_ns) else {
         return;
@@ -762,15 +763,16 @@ fn repair_far_pictures(samples: &mut [Sample]) {
     let mut i = 1;
     while i < samples.len() {
         let p = samples[i].pts_ns;
-        if p > high.saturating_add(FAR_NS) {
-            let end = samples.len().min(i + 1 + FAR_PICTURES);
-            let back = (i + 1..end)
-                .find(|&j| samples[j].pts_ns.saturating_sub(high).saturating_abs() <= BACK_NS);
+        if p > high.saturating_add(FORWARD_JUMP_NS) {
+            let end = samples.len().min(i + 1 + JUMP_PICTURES as usize);
+            let back = (i + 1..end).find(|&j| {
+                samples[j].pts_ns.saturating_sub(high).saturating_abs() <= JUMP_RETURN_NS
+            });
             // After a real gap with B pictures across it the film goes on from the far time;
             // after damage it goes on from where it left.
             let goes_on = |back: usize| {
-                let last = samples.len().min(back + 1 + FAR_PICTURES) - 1;
-                samples[last].pts_ns > high.saturating_add(FAR_NS)
+                let last = samples.len().min(back + 1 + JUMP_PICTURES as usize) - 1;
+                samples[last].pts_ns > high.saturating_add(FORWARD_JUMP_NS)
             };
             if let Some(back) = back.filter(|&b| !goes_on(b)) {
                 bad.extend((i..back).map(|j| (high, samples[j].pts_ns, j)));
@@ -798,7 +800,7 @@ fn repair_far_pictures(samples: &mut [Sample]) {
     bad.sort_unstable();
     let mut last = i64::MIN;
     for (high, _, i) in bad {
-        let from = high.saturating_sub(BACK_NS).max(last);
+        let from = high.saturating_sub(JUMP_RETURN_NS).max(last);
         let k = good.partition_point(|&p| p <= from);
         // `good` is never empty: the first sample is never bad.
         let mut before = good[k.saturating_sub(1)].max(last);
@@ -941,8 +943,8 @@ fn audio_sample_durations(samples: &[Sample], timescale: u32) -> Vec<u32> {
     let ticks =
         |ns: i64| (ns as i128 * timescale as i128 + NS as i128 / 2).div_euclid(NS as i128) as i64;
     let mut durs = Vec::with_capacity(samples.len());
-    // Past the timeline's own 3 s discontinuity limit the overshoot is not paid back.
-    let slack = i64::from(timescale).saturating_mul(3);
+    // Past the timeline's own discontinuity limit the overshoot is not paid back.
+    let slack = ticks(DISCONTINUITY_BACKSTEP_NS);
     let mut at: Vec<i64> = samples.iter().map(|s| ticks(s.pts_ns)).collect();
     repair_forward_jumps(&mut at, slack);
     // Where the next sample starts in the written track.
