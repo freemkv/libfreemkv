@@ -173,6 +173,12 @@ pub trait CodecParser: Send {
     fn config_changes(&self) -> u64 {
         0
     }
+
+    /// Access units, pictures or display sets this parser left out, or kept only in part,
+    /// because of damage. A unit cut by the start or end of a stream, or by a join, is not one.
+    fn lost_units(&self) -> u64 {
+        0
+    }
 }
 
 /// `parse` for a parser whose real work is its owned `parse_into`: on a copy of `pes`.

@@ -193,6 +193,8 @@ pub(crate) struct VobuNav {
     skipped: bool,
     // A clock jump after a skip was closed and no video packet has carried it yet.
     joined: bool,
+    // Joins over skipped content so far; each audio track reads the change.
+    pub(crate) skip_joins: u64,
 }
 
 // A jump smaller than this (1 ms) is rounding, not a new clock.
@@ -305,6 +307,7 @@ impl VobuNav {
                 self.shift = prev - start;
                 self.joins += 1;
                 self.joined |= self.skipped;
+                self.skip_joins += u64::from(self.skipped);
             }
         }
         self.skipped = false;

@@ -570,6 +570,10 @@ impl CodecParser for H264Parser {
 
         Some(record)
     }
+
+    fn lost_units(&self) -> u64 {
+        self.decodable.drops.lost()
+    }
 }
 
 // Parse (chroma_format_idc, bit_depth_luma_minus8, bit_depth_chroma_minus8) from a High-Profile

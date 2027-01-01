@@ -444,7 +444,7 @@ impl CodecParser for PgsParser {
     }
 
     fn flush(&mut self) -> Vec<Frame> {
-        let dropped = std::mem::take(&mut self.dropped);
+        let dropped = self.dropped;
         if dropped > 0 {
             tracing::warn!(target: "mux", dropped, "PGS: subtitle display sets left out: cut by lost data, cut short, or without a timestamp");
         }
@@ -455,6 +455,10 @@ impl CodecParser for PgsParser {
 
     fn codec_private(&self) -> Option<Vec<u8>> {
         None
+    }
+
+    fn lost_units(&self) -> u64 {
+        self.dropped
     }
 }
 

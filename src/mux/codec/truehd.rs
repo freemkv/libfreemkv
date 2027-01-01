@@ -73,6 +73,8 @@ pub struct TrueHdParser {
     misframed: bool,
     /// The clock when the current drop-forward began: the lock is never before it.
     resync_from: i64,
+    /// The current drop-forward began at a gap, not at a corrupt unit.
+    gap_run: bool,
     /// Test-only: how many `PesBuf::drain` calls the zero-length-AU-header path
     /// made. Pins a WORK bound (one drain per contiguous zero-word run, not one
     /// per 4-byte word), which no frame-level assertion can observe.
@@ -97,6 +99,7 @@ impl TrueHdParser {
             resync_pending: false,
             misframed: false,
             resync_from: 0,
+            gap_run: false,
             #[cfg(test)]
             zero_run_drains: 0,
         }
@@ -199,6 +202,18 @@ impl TrueHdParser {
         SyncInside::No
     }
 
+    // A unit dropped while running forward to a major sync; behind a gap it is no loss of its
+    // own.
+    fn record_resync_drop(&mut self, pts_ns: i64, bytes: usize) {
+        if self.gap_run {
+            self.tally
+                .record_edge_drop(pts_ns, self.au_duration_ns, bytes, "resync");
+        } else {
+            self.tally
+                .record_collateral_drop(pts_ns, self.au_duration_ns, bytes, "resync");
+        }
+    }
+
     // Emit or drop every unit at the buffer front. `eos`: no more data is coming for it.
     fn take_units(&mut self, eos: bool) -> Vec<Frame> {
         let mut frames = Vec::new();
@@ -264,12 +279,7 @@ impl TrueHdParser {
             if self.resync_pending && !self.tally.is_poisoned() {
                 match self.major_sync_inside(unit_bytes) {
                     SyncInside::At(i) => {
-                        self.tally.record_collateral_drop(
-                            self.next_pts_ns,
-                            self.au_duration_ns,
-                            i,
-                            "resync",
-                        );
+                        self.record_resync_drop(self.next_pts_ns, i);
                         self.next_pts_ns += self.au_duration_ns;
                         self.acc.drain(i);
                         self.misframed = true;
@@ -291,6 +301,7 @@ impl TrueHdParser {
                     self.next_pts_ns += self.au_duration_ns;
                     self.resync_from = self.next_pts_ns;
                     self.resync_pending = true;
+                    self.gap_run = false;
                     self.misframed = true;
                     self.acc.drain(i);
                     continue;
@@ -378,6 +389,7 @@ impl TrueHdParser {
                             // drop-forward. Only this counts toward poison.
                             drop_reason = Some((r, true));
                             self.resync_pending = true;
+                            self.gap_run = false;
                             self.resync_from = pts + self.au_duration_ns;
                             if let SyncInside::At(i) = inside {
                                 step = i;
@@ -424,6 +436,8 @@ impl TrueHdParser {
                 if verified {
                     self.tally
                         .record_drop(pts, self.au_duration_ns, au.len(), reason);
+                } else if reason == "resync" {
+                    self.record_resync_drop(pts, au.len());
                 } else {
                     self.tally
                         .record_collateral_drop(pts, self.au_duration_ns, au.len(), reason);
@@ -585,6 +599,7 @@ impl CodecParser for TrueHdParser {
             // next CRC-valid major sync, only once a baseline exists (see au_check).
             if self.num_substreams.is_some() {
                 self.resync_pending = true;
+                self.gap_run = true;
             }
         }
         if pes.data.is_empty() {
@@ -625,7 +640,7 @@ impl CodecParser for TrueHdParser {
         let frames = self.take_units(true);
         // A unit that never completed: cut short, or with a false length over others.
         if self.acc.len() >= 4 && !self.acc.as_slice().starts_with(&[0x0B, 0x77]) {
-            self.tally.record_collateral_drop(
+            self.tally.record_edge_drop(
                 self.next_pts_ns,
                 self.au_duration_ns,
                 self.acc.len(),
@@ -639,6 +654,10 @@ impl CodecParser for TrueHdParser {
 
     fn codec_private(&self) -> Option<Vec<u8>> {
         None
+    }
+
+    fn lost_units(&self) -> u64 {
+        self.tally.lost_units()
     }
 }
 

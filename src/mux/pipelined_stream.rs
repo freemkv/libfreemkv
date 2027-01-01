@@ -50,6 +50,8 @@ pub struct PipelinedPesStream {
     dropped_nav_packets: u64,
     /// DVD: keeps each cell's own VOBUs and joins the VOBs' clocks into one timeline.
     vobu_nav: Option<super::ps::VobuNav>,
+    /// Per track, the `VobuNav::skip_joins` its audio has been told of.
+    audio_skips: Vec<u64>,
     /// Packets of MPEG-2 audio extension streams (`0xD0|n`) with no declared extension track,
     /// reported once at EOF (see `ps::warn_undeclared_extensions`).
     mpeg_extension_packets: [u64; 8],
@@ -176,6 +178,7 @@ impl PipelinedPesStream {
         let resync = (0..title.streams.len())
             .map(|_| super::resync::ResyncGate::new())
             .collect();
+        let audio_skips = vec![0; title.streams.len()];
         let au_asm = title
             .streams
             .iter()
@@ -216,6 +219,7 @@ impl PipelinedPesStream {
             skip_parse: false,
             dropped_nav_packets: 0,
             vobu_nav,
+            audio_skips,
             mpeg_extension_packets: [0; 8],
             dropped_ps: Default::default(),
             resync,
@@ -469,12 +473,21 @@ impl PipelinedPesStream {
             let is_video = (0xE0..=0xEF).contains(&ps.stream_id);
             let moved = is_video && std::mem::take(&mut self.video_moved);
             let join = moved || (is_video && self.vobu_nav.as_mut().is_some_and(|n| n.take_join()));
+            // An audio frame cut where the title leaves cells out is not spliced onto the next.
+            let skips = self.vobu_nav.as_ref().map_or(0, |n| n.skip_joins);
+            let cut = matches!(
+                self.title.streams.get(track),
+                Some(crate::disc::Stream::Audio(_))
+            ) && self
+                .audio_skips
+                .get_mut(track)
+                .is_some_and(|s| std::mem::replace(s, skips) != skips);
             // Reassemble PS fragments into AU-complete PES (MPEG-2/audio pass through) so the parser
             // sees what a TS delivers; AU-start PTS/source survive, no assembler → passthrough.
             // A PS gap flag is a DVD join, a moved HD DVD video or the assembler's size cap.
             let pkts: Vec<PesPacket> = match self.au_asm.get_mut(track) {
                 Some(asm) => asm
-                    .push_owned(ps.data, pts_i64, dts_i64, src, join)
+                    .push_owned(ps.data, pts_i64, dts_i64, src, join || cut)
                     .into_iter()
                     .map(|au| au_to_pes(pid, au))
                     .collect(),
@@ -484,7 +497,7 @@ impl PipelinedPesStream {
                     pts: pts_i64,
                     dts: dts_i64,
                     data: ps.data,
-                    discontinuity: join,
+                    discontinuity: join || cut,
                 }],
             };
             let pkts = match self.field_merge.get_mut(track).and_then(Option::as_mut) {
@@ -630,11 +643,13 @@ impl PesSource for PipelinedPesStream {
     }
 
     fn errors(&self) -> u64 {
-        // Read errors skipped past, blanked units, frames the B1 gates dropped, a program
-        // stream's video it could not carry, and the moves of an HD DVD's main video.
+        // Read errors skipped, blanked units, B1 gate drops, what the parsers lost to damage,
+        // a program stream's video it could not carry, and an HD DVD's main video moves.
         let dropped: u64 = self.resync.iter().map(|g| g.dropped_total()).sum();
+        let parsed: u64 = self.parsers.iter().map(|(_, p)| p.lost_units()).sum();
         let skips = self.read_loss.as_ref().map_or(0, |l| l.skips());
-        skips + self.blanked.units() + dropped + u64::from(self.video_left_out) + self.video_moves
+        let left_out = u64::from(self.video_left_out) + self.video_moves;
+        skips + self.blanked.units() + dropped + parsed + left_out
     }
 
     fn lost_bytes(&self) -> u64 {

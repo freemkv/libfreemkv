@@ -620,6 +620,10 @@ impl CodecParser for Mpeg2Parser {
     fn codec_private(&self) -> Option<Vec<u8>> {
         self.seq_header.clone()
     }
+
+    fn lost_units(&self) -> u64 {
+        self.drops.lost()
+    }
 }
 
 // Extract the sequence header (+ B5 extensions) as MKV codecPrivate extradata.

@@ -852,6 +852,10 @@ impl CodecParser for HevcParser {
 
         Some(record)
     }
+
+    fn lost_units(&self) -> u64 {
+        self.decodable.drops.lost()
+    }
 }
 
 /// What this crate reads from an HEVC SPS: chroma format and bit depths for the hvcC fixed

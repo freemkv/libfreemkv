@@ -261,6 +261,10 @@ impl CodecParser for MpegAudioParser {
     fn codec_private(&self) -> Option<Vec<u8>> {
         None
     }
+
+    fn lost_units(&self) -> u64 {
+        self.frames.lost_units()
+    }
 }
 
 #[cfg(test)]
