@@ -4127,8 +4127,7 @@ fn locate_ranges_zero_bps_stays_zero_not_infinite() {
 }
 
 // NOTE: the `>`-to-`>=` mutant seeding bps is EQUIVALENT (re-checked).
-// ── Codec::name/Display: linear lookup keyed by `==` against
-// ALL_CODECS; a non-first entry catches a mutated `==`->`!=`.
+// ── Codec::name/Display ──
 #[test]
 fn codec_name_lookup_and_unknown_fallback() {
     assert_eq!(Codec::Hevc.name(), "HEVC");

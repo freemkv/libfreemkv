@@ -2,11 +2,11 @@
 //! survives sorting and copying individual titles.
 
 /// Membership in a verified authored standalone-program roster for Episodes mode.
-/// Producer: the play-all partition (the longest title's segments exactly concatenate
-/// other titles'), on DVD and Blu-ray, not navigation code. This is not a semantic TV
-/// classification: movie chapter titles can have the same structure. The caller must
-/// choose Episodes from user intent or TV metadata. `Unknown` means no roster was
-/// proven: Episodes must hold for review, not guess.
+/// Producer: the play-all partition (the longest title plays other titles' clips one after
+/// the other, in order; on Blu-ray an out-point may differ by up to one second), on DVD and
+/// Blu-ray, not navigation code. This is not a semantic TV classification: movie chapter
+/// titles can have the same structure. The caller must choose Episodes from user intent or
+/// TV metadata. `Unknown` means no roster was proven: Episodes must hold for review, not guess.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EpisodeEvidence {

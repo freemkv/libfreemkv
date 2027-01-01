@@ -73,7 +73,7 @@ pub struct Disc {
     /// spec), and [`DiscRegion::Unknown`] for Blu-ray and HD DVD, whose region check is
     /// the disc's own program code rather than a static field.
     pub region: DiscRegion,
-    /// AACS state -- None if disc is unencrypted or keys unavailable
+    /// AACS state; None without AACS, or when its unit key file could not be read
     pub aacs: Option<AacsState>,
     /// CSS key state from an image scan; `None` for a clear disc and for every live scan,
     /// whose keys are cracked per title at read time
@@ -83,10 +83,11 @@ pub struct Disc {
     /// ([`Disc::keys_per_title`]); its keys are cracked per title at read time. False with
     /// `css_error` set: an image whose content could not be sampled.
     pub encrypted: bool,
-    /// AACS resolution error when `encrypted` is true and `aacs` is None.
-    /// Lets callers distinguish "no KEYDB found", "KEYDB failed to parse",
-    /// "disc hash not in KEYDB", etc. None when AACS resolution wasn't
-    /// attempted (unencrypted disc) or succeeded.
+    /// Why the AACS step fell short: the unit key file could not be read (`aacs` is `None`),
+    /// or the drive handshake gave no usable volume id or bus key (`aacs` is `Some`, and reads
+    /// that need it are refused). A missing disc key is never recorded here: the scan looks
+    /// none up, [`KeyRing::acquire`](crate::keys::KeyRing::acquire) does. `None` when nothing
+    /// failed or the disc has no AACS.
     pub aacs_error: Option<crate::error::Error>,
     /// Why an image scan has no CSS key. [`Error::CssKeyMissing`](crate::error::Error::CssKeyMissing):
     /// scrambled sectors seen, no key found; every gate refuses the disc with `CssNoDiscKey`.
@@ -912,6 +913,9 @@ const FEATURE_PAYLOAD_MIN_SIZE_FRAC: f64 = 0.10;
 /// Composite/wrapper gate: candidate wrapper Q must be at least this fraction of
 /// the outer title P's byte size to count as a plausible wrapper.
 const WRAPPER_MIN_SIZE_FRAC: f64 = 0.5;
+/// Composite scan: most title pairs times clips one ranking may compare. Past it no title is
+/// called a composite, since a crafted title list could stall the scan.
+const COMPOSITE_SCAN_MAX_WORK: usize = 50_000_000;
 /// Seamless-branch guard (issue #45): Q is a wrapper if it is a much SHORTER cut,
 /// i.e. its duration is below this fraction of P's duration.
 const SEAMLESS_SHORTER_CUT_DURATION_FRAC: f64 = 0.85;
@@ -1399,47 +1403,85 @@ pub fn locate_ranges(raw: &[(u64, u64)], title: &DiscTitle) -> crate::progress::
 impl Codec {
     /// Human-readable display name.
     pub fn name(&self) -> &'static str {
-        for (_, name, v) in Self::ALL_CODECS {
-            if v == self {
-                return name;
-            }
+        match self {
+            Codec::Hevc => "HEVC",
+            Codec::H264 => "H.264",
+            Codec::Vc1 => "VC-1",
+            Codec::Mpeg2 => "MPEG-2",
+            Codec::Mpeg1 => "MPEG-1",
+            Codec::Av1 => "AV1",
+            Codec::TrueHd => "TrueHD",
+            Codec::DtsHdMa => "DTS-HD MA",
+            Codec::DtsHdHr => "DTS-HD HR",
+            Codec::Dts => "DTS",
+            Codec::Ac3 => "AC-3",
+            Codec::Ac3Plus => "EAC-3",
+            Codec::Lpcm => "LPCM",
+            Codec::Aac => "AAC",
+            Codec::Mp2 => "MP2",
+            Codec::Mp3 => "MP3",
+            Codec::Flac => "FLAC",
+            Codec::Opus => "Opus",
+            Codec::Pgs => "PGS",
+            Codec::DvdSub => "DVD Subtitle",
+            Codec::Srt => "SRT",
+            Codec::Ssa => "SSA",
+            Codec::Unknown(_) => "Unknown",
         }
-        "Unknown"
     }
 
     /// Compact identifier for serialization (lowercase, no spaces).
     pub fn id(&self) -> &'static str {
-        for (id, _, v) in Self::ALL_CODECS {
-            if v == self {
-                return id;
-            }
+        match self {
+            Codec::Hevc => "hevc",
+            Codec::H264 => "h264",
+            Codec::Vc1 => "vc1",
+            Codec::Mpeg2 => "mpeg2",
+            Codec::Mpeg1 => "mpeg1",
+            Codec::Av1 => "av1",
+            Codec::TrueHd => "truehd",
+            Codec::DtsHdMa => "dtshd_ma",
+            Codec::DtsHdHr => "dtshd_hr",
+            Codec::Dts => "dts",
+            Codec::Ac3 => "ac3",
+            Codec::Ac3Plus => "eac3",
+            Codec::Lpcm => "lpcm",
+            Codec::Aac => "aac",
+            Codec::Mp2 => "mp2",
+            Codec::Mp3 => "mp3",
+            Codec::Flac => "flac",
+            Codec::Opus => "opus",
+            Codec::Pgs => "pgs",
+            Codec::DvdSub => "dvdsub",
+            Codec::Srt => "srt",
+            Codec::Ssa => "ssa",
+            Codec::Unknown(_) => "unknown",
         }
-        "unknown"
     }
 
-    const ALL_CODECS: &[(&'static str, &'static str, Codec)] = &[
-        ("hevc", "HEVC", Codec::Hevc),
-        ("h264", "H.264", Codec::H264),
-        ("vc1", "VC-1", Codec::Vc1),
-        ("mpeg2", "MPEG-2", Codec::Mpeg2),
-        ("mpeg1", "MPEG-1", Codec::Mpeg1),
-        ("av1", "AV1", Codec::Av1),
-        ("truehd", "TrueHD", Codec::TrueHd),
-        ("dtshd_ma", "DTS-HD MA", Codec::DtsHdMa),
-        ("dtshd_hr", "DTS-HD HR", Codec::DtsHdHr),
-        ("dts", "DTS", Codec::Dts),
-        ("ac3", "AC-3", Codec::Ac3),
-        ("eac3", "EAC-3", Codec::Ac3Plus),
-        ("lpcm", "LPCM", Codec::Lpcm),
-        ("aac", "AAC", Codec::Aac),
-        ("mp2", "MP2", Codec::Mp2),
-        ("mp3", "MP3", Codec::Mp3),
-        ("flac", "FLAC", Codec::Flac),
-        ("opus", "Opus", Codec::Opus),
-        ("pgs", "PGS", Codec::Pgs),
-        ("dvdsub", "DVD Subtitle", Codec::DvdSub),
-        ("srt", "SRT", Codec::Srt),
-        ("ssa", "SSA", Codec::Ssa),
+    const ALL_CODECS: &[Codec] = &[
+        Codec::Hevc,
+        Codec::H264,
+        Codec::Vc1,
+        Codec::Mpeg2,
+        Codec::Mpeg1,
+        Codec::Av1,
+        Codec::TrueHd,
+        Codec::DtsHdMa,
+        Codec::DtsHdHr,
+        Codec::Dts,
+        Codec::Ac3,
+        Codec::Ac3Plus,
+        Codec::Lpcm,
+        Codec::Aac,
+        Codec::Mp2,
+        Codec::Mp3,
+        Codec::Flac,
+        Codec::Opus,
+        Codec::Pgs,
+        Codec::DvdSub,
+        Codec::Srt,
+        Codec::Ssa,
     ];
 
     pub(crate) fn from_coding_type(ct: u8) -> Self {
@@ -1769,22 +1811,23 @@ impl HdrFormat {
         }
     }
 
-    const ALL_HDR: &[(&'static str, HdrFormat)] = &[
-        ("sdr", HdrFormat::Sdr),
-        ("hdr10", HdrFormat::Hdr10),
-        ("hdr10+", HdrFormat::Hdr10Plus),
-        ("dv", HdrFormat::DolbyVision),
-        ("hlg", HdrFormat::Hlg),
+    const ALL_HDR: &[HdrFormat] = &[
+        HdrFormat::Sdr,
+        HdrFormat::Hdr10,
+        HdrFormat::Hdr10Plus,
+        HdrFormat::DolbyVision,
+        HdrFormat::Hlg,
     ];
 
     /// Compact identifier for serialization.
     pub fn id(&self) -> &'static str {
-        for (id, v) in Self::ALL_HDR {
-            if v == self {
-                return id;
-            }
+        match self {
+            HdrFormat::Sdr => "sdr",
+            HdrFormat::Hdr10 => "hdr10",
+            HdrFormat::Hdr10Plus => "hdr10+",
+            HdrFormat::DolbyVision => "dv",
+            HdrFormat::Hlg => "hlg",
         }
-        "sdr"
     }
 }
 
@@ -1805,22 +1848,23 @@ impl ColorSpace {
         }
     }
 
-    const ALL_CS: &[(&'static str, ColorSpace)] = &[
-        ("bt709", ColorSpace::Bt709),
-        ("bt2020", ColorSpace::Bt2020),
-        ("bt470bg", ColorSpace::Bt470bg),
-        ("smpte170m", ColorSpace::Smpte170m),
-        ("unknown", ColorSpace::Unknown),
+    const ALL_CS: &[ColorSpace] = &[
+        ColorSpace::Bt709,
+        ColorSpace::Bt2020,
+        ColorSpace::Bt470bg,
+        ColorSpace::Smpte170m,
+        ColorSpace::Unknown,
     ];
 
     /// Compact identifier for serialization (round-trips via `FromStr`).
     pub fn id(&self) -> &'static str {
-        for (id, v) in Self::ALL_CS {
-            if v == self {
-                return id;
-            }
+        match self {
+            ColorSpace::Bt709 => "bt709",
+            ColorSpace::Bt2020 => "bt2020",
+            ColorSpace::Bt470bg => "bt470bg",
+            ColorSpace::Smpte170m => "smpte170m",
+            ColorSpace::Unknown => "unknown",
         }
-        "unknown"
     }
 }
 
@@ -1833,14 +1877,14 @@ impl std::fmt::Display for ColorSpace {
 impl std::str::FromStr for ColorSpace {
     type Err = ();
     fn from_str(s: &str) -> std::result::Result<Self, ()> {
-        for (id, v) in ColorSpace::ALL_CS {
-            if *id == s {
+        for v in ColorSpace::ALL_CS {
+            if v.id() == s {
                 return Ok(*v);
             }
         }
         // Also accept display names (e.g. "BT.2020").
-        for (_id, v) in ColorSpace::ALL_CS {
-            if ColorSpace::name(v) == s {
+        for v in ColorSpace::ALL_CS {
+            if v.name() == s {
                 return Ok(*v);
             }
         }
@@ -1848,9 +1892,9 @@ impl std::str::FromStr for ColorSpace {
     }
 }
 
-// ─── FromStr impls — single source of truth via ALL_* arrays ───────────────
-// Each enum defines a const array of (str, variant) pairs; Display, FromStr,
-// and id() all derive from this one table, so no string appears twice.
+// ─── FromStr impls ─────────────────────────────────────────────────────────
+// Each `enum_str!` type has one (string, variant) table behind its Display and FromStr. Codec,
+// HdrFormat and ColorSpace write `name()` and `id()` by hand; their FromStr reads those back.
 
 macro_rules! enum_str {
     ($name:ident, $default:expr, [ $( ($s:expr, $v:expr) ),* $(,)? ]) => {
@@ -1949,8 +1993,8 @@ enum_str!(
 impl std::str::FromStr for Codec {
     type Err = ();
     fn from_str(s: &str) -> std::result::Result<Self, ()> {
-        for (id, _, v) in Codec::ALL_CODECS {
-            if *id == s {
+        for v in Codec::ALL_CODECS {
+            if v.id() == s {
                 return Ok(*v);
             }
         }
@@ -1961,14 +2005,14 @@ impl std::str::FromStr for Codec {
 impl std::str::FromStr for HdrFormat {
     type Err = ();
     fn from_str(s: &str) -> std::result::Result<Self, ()> {
-        for (id, v) in HdrFormat::ALL_HDR {
-            if *id == s {
+        for v in HdrFormat::ALL_HDR {
+            if v.id() == s {
                 return Ok(*v);
             }
         }
         // Also accept display names
-        for (_id, v) in HdrFormat::ALL_HDR {
-            if HdrFormat::name(v) == s {
+        for v in HdrFormat::ALL_HDR {
+            if v.name() == s {
                 return Ok(*v);
             }
         }
@@ -2159,7 +2203,7 @@ pub struct ScanOptions {
     /// certs into `credentials` may leave it empty too. The library still
     /// resolves NO keys from these at scan time; they are consulted only for
     /// their host certs here (key *resolution* stays out-of-band via
-    /// `KeyRing::resolve`).
+    /// `KeyRing::acquire`).
     pub key_sources: Vec<Box<dyn crate::KeySource>>,
     /// Optional cooperative-cancellation token. When set, long scan-time
     /// loops (notably an image's CSS known-plaintext crack, up to 50_000 sectors) poll it
@@ -2748,7 +2792,8 @@ impl Disc {
     }
 
     /// Scan a disc image (ISO or any SectorSource). No SCSI, no handshake.
-    /// AACS resolution uses KEYDB VUK lookup only.
+    /// The AACS key files are captured, but no key is looked up:
+    /// [`KeyRing::acquire`](crate::keys::KeyRing::acquire) does that.
     pub fn scan_image(
         reader: &mut dyn SectorSource,
         capacity: u32,
@@ -3066,8 +3111,8 @@ impl Disc {
         opts: &ScanOptions,
         halt: Option<&crate::halt::Halt>,
     ) -> Result<Self> {
-        let scan_with_t0 = std::time::Instant::now();
-        tracing::info!(target: "freemkv::scan", phase = "scan_with", "begin");
+        let t0 = std::time::Instant::now();
+        tracing::info!(target: "freemkv::scan", phase = "finish", "begin");
         let mut encrypted = aacs.is_some();
         // Lookup-free: the state carries the disc's AACS inputs but no key; the caller
         // resolves one into a `KeyRing`.
@@ -3187,10 +3232,10 @@ impl Disc {
 
         tracing::info!(
             target: "freemkv::scan",
-            phase = "scan_with",
+            phase = "finish",
             titles = titles.len(),
             encrypted,
-            elapsed_ms = scan_with_t0.elapsed().as_millis() as u64,
+            elapsed_ms = t0.elapsed().as_millis() as u64,
             "end"
         );
         // The model lives as long as the session: drop the growth slack of push-built Vecs.
@@ -3370,7 +3415,7 @@ impl Disc {
             .len()
             .saturating_mul(titles.len())
             .saturating_mul(max_clips.max(1))
-            <= 50_000_000;
+            <= COMPOSITE_SCAN_MAX_WORK;
         titles
             .iter()
             .enumerate()
@@ -3446,7 +3491,7 @@ impl Disc {
 
     /// Sort `titles` so `titles[0]` is the main feature: precompute the global
     /// [`TitleRank`]s, then order by [`Self::main_feature_order`]. Used by
-    /// `scan_with` (after labels, so the authoring hint is available) and by the
+    /// the scan (after labels, so the authoring hint is available) and by the
     /// selection tests.
     pub fn sort_titles_by_main_feature(
         titles: &mut Vec<DiscTitle>,
