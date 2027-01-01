@@ -579,7 +579,7 @@ pub(crate) fn parse_vmg_with(
                 bup = Some((data, at));
             }
             None => {
-                tracing::warn!(target: "freemkv::scan", "the title table in use is damaged and VIDEO_TS.BUP's is no better")
+                tracing::warn!(target: "freemkv::scan", "the title table in use is damaged and VIDEO_TS.BUP gives no better one")
             }
         }
     }
@@ -697,7 +697,10 @@ fn fuller_bup_table(
     let data = match udf.read_file(reader, "/VIDEO_TS/VIDEO_TS.BUP") {
         Ok(data) => data,
         Err(e) if fatal_read_of(reader, &e) => return Err(e),
-        Err(_) => return Ok(None),
+        Err(e) => {
+            tracing::warn!(target: "freemkv::scan", code = e.code(), "VIDEO_TS.BUP cannot be read");
+            return Ok(None);
+        }
     };
     if data.get(..12) != Some(&VMG_MAGIC[..]) {
         return Ok(None);
