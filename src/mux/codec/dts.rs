@@ -630,6 +630,8 @@ thread_local! {
 /// A DTS-HD MA frame is at most a few tens of KB; if the buffer grows past
 /// this without a clean boundary we resync rather than stall or balloon.
 const MAX_AU_BYTES: usize = 65536;
+// Access units one call may return, as for TrueHD and AC-3.
+const MAX_UNITS_PER_CALL: usize = 65_536;
 
 // Most EXSS headers walked for one unit: nExtSSIndex is 2 bits, so a real one has at most 4.
 const MAX_EXSS_PER_AU: usize = 16;
@@ -714,6 +716,10 @@ impl CodecParser for DtsParser {
         }
 
         loop {
+            // The rest stays buffered (bounded by PesBuf) for the next call.
+            if frames.len() >= MAX_UNITS_PER_CALL {
+                break;
+            }
             if self.exss_only {
                 match self.frame_exss(false, &mut frames) {
                     Step::Continue => continue,
@@ -871,8 +877,11 @@ impl DtsParser {
     fn flush_tail(&mut self) -> Vec<Frame> {
         self.settle_stray();
         let mut out = Vec::new();
-        while self.exss_only && matches!(self.frame_exss(true, &mut out), Step::Continue) {}
-        while self.acc.as_slice().starts_with(&DTS_CORE_SYNC) {
+        while out.len() < MAX_UNITS_PER_CALL
+            && self.exss_only
+            && matches!(self.frame_exss(true, &mut out), Step::Continue)
+        {}
+        while out.len() < MAX_UNITS_PER_CALL && self.acc.as_slice().starts_with(&DTS_CORE_SYNC) {
             // 0 for a header that is not fully buffered; a truncated core is never emitted.
             let core_size = dts_core_frame_size(self.acc.as_slice());
             if core_size < MIN_CORE_FRAME_BYTES {
@@ -900,6 +909,15 @@ impl DtsParser {
             if last {
                 self.core_only_edge += self.core_only - before;
             }
+        }
+        if out.len() >= MAX_UNITS_PER_CALL && !self.acc.is_empty() {
+            let bytes = self.acc.len();
+            tracing::warn!(target: "mux", bytes, "dts: too many access units at once; the rest is discarded");
+            let pts = self.front_pts();
+            self.tally
+                .record_collateral_drop(pts, 0, bytes, "unit-limit");
+            self.clear_acc();
+            return out;
         }
         // What is left starts with a core that is cut, or whose size is false with no good
         // core behind it: whole units of it were lost.
