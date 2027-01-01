@@ -193,6 +193,8 @@ pub struct ExtentWalk {
     last_good: Option<(u32, u32, u16)>,
     // Live: the extent whose rest is proven missing and counted: zeros, no reads.
     absent: Option<usize>,
+    // The zero-filled parts of the last `Recover` chunk: (offset in it, bytes).
+    holes: Vec<(u64, u64)>,
 }
 
 impl ExtentWalk {
@@ -233,12 +235,19 @@ impl ExtentWalk {
             beyond: 0,
             last_good: None,
             absent: None,
+            holes: Vec::new(),
         })
     }
 
     /// The loss this walk counts, for the stream that reports it.
     pub fn loss(&self) -> Arc<ReadLoss> {
         self.loss.clone()
+    }
+
+    /// Zero-filled bytes among the first `end` of the last [`ReadPolicy::Recover`] chunk.
+    pub(crate) fn lost_before(&self, end: u64) -> u64 {
+        let cut = |&(at, n): &(u64, u64)| at.saturating_add(n).min(end).saturating_sub(at);
+        self.holes.iter().map(cut).sum()
     }
 
     /// Total sectors across the extents (advisory; clamped to `u32`).
@@ -299,6 +308,10 @@ impl ExtentWalk {
                 let mut holes = Vec::new();
                 let lost =
                     read_batch_noting(reader, lba, sectors, buf, &mut undecryptable, &mut holes)?;
+                self.holes.clear();
+                let offset = |at: u32| u64::from(at.saturating_sub(lba)) * SECTOR_BYTES as u64;
+                self.holes
+                    .extend(holes.iter().map(|&(at, n)| (offset(at), n)));
                 if undecryptable && !self.refused {
                     self.refused = true;
                     tracing::warn!(target: "freemkv::decrypt", lba, count = sectors, "no held key opens part of this read; each unit that stays closed is zero-filled");

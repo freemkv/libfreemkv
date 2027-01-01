@@ -753,7 +753,12 @@ fn extract_one_file<S: SectorSource>(
             {
                 // Unreadable ranges were zero-filled by the extent walk; record the
                 // holes and keep going (no abort).
-                let lost = lost.min(usable as u64);
+                // Past the file's end the walk's zeros are not the file's loss.
+                let lost = if usable < want {
+                    walk.lost_before(usable as u64)
+                } else {
+                    lost.min(usable as u64)
+                };
                 if stopped(file.write(&buf[..usable]))? {
                     return Ok((fr, true));
                 }
