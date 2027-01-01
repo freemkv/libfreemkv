@@ -660,6 +660,10 @@ fn cstr_to_str(bytes: &[u8]) -> &str {
 // that).
 pub(super) fn disc_presence(path: &Path) -> Result<super::DiscPresence> {
     let bsd_name = bsd_name_of(path)?;
+    // A drive of ours shows no medium, so the registry's disk of that name is another one.
+    if !bsd_name.starts_with("ioreg:") && hold().holds(bsd_name) {
+        return Ok(super::DiscPresence::Settling);
+    }
     let mut bsd_c = bsd_name.as_bytes().to_vec();
     bsd_c.push(0);
     let seen = match unsafe { shim_media_present(bsd_c.as_ptr()) } {
