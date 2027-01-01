@@ -593,16 +593,24 @@ pub(crate) fn apply_folder_encryption_verdict(
     Ok(())
 }
 
-// Runs of sectors the extents cover, longest first. Extents that touch are one run: the folder
-// image splits a file at a length that is not a multiple of a unit.
-fn runs_of(extents: &[crate::disc::Extent]) -> Vec<(u32, u32)> {
+// Runs of sectors the title's extents cover, longest first. Extents that touch are one run: the
+// folder image splits a file at a length that is not a multiple of a unit. But a clip that would
+// start inside a unit of the run begins its own: each clip has its own unit grid.
+fn runs_of(title: &crate::disc::DiscTitle) -> Vec<(u32, u32)> {
+    use crate::aacs::content::ALIGNED_UNIT_SECTORS;
+    use crate::keys::evidence::{by_clip, clip_starts};
     let mut runs: Vec<(u32, u32)> = Vec::new();
-    for e in extents {
-        match runs.last_mut() {
-            Some((start, n)) if start.checked_add(*n) == Some(e.start_lba) => {
-                *n = n.saturating_add(e.sector_count);
+    for clip in by_clip(&title.extents, &clip_starts(&title.clips)) {
+        for (i, e) in clip.iter().enumerate() {
+            match runs.last_mut() {
+                Some((start, n))
+                    if start.checked_add(*n) == Some(e.start_lba)
+                        && (i > 0 || n.is_multiple_of(ALIGNED_UNIT_SECTORS)) =>
+                {
+                    *n = n.saturating_add(e.sector_count);
+                }
+                _ => runs.push((e.start_lba, e.sector_count)),
             }
-            _ => runs.push((e.start_lba, e.sector_count)),
         }
     }
     runs.sort_by_key(|&(start, n)| (std::cmp::Reverse(n), start));
@@ -757,7 +765,7 @@ fn probe_folder_encryption(
     // A clear head proves only the head: a clear leader clip can precede encrypted ones.
     let mut seen = std::collections::HashSet::new();
     let mut judged = false;
-    for run in runs_of(&main.extents).into_iter().take(MAX_RUNS) {
+    for run in runs_of(main).into_iter().take(MAX_RUNS) {
         seen.insert(run);
         match sample_run(reader, run, format, true, halt)? {
             Sample::Encrypted => return Ok(true),
@@ -773,7 +781,7 @@ fn probe_folder_encryption(
 
     let mut others = 0usize;
     for title in &disc.titles {
-        let Some(&run) = runs_of(&title.extents).first() else {
+        let Some(&run) = runs_of(title).first() else {
             continue;
         };
         if !seen.insert(run) {
