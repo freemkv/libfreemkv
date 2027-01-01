@@ -27,19 +27,26 @@ pub(crate) fn aac_adts_template(cp: Option<&[u8]>) -> Option<[u8; 7]> {
     cp.and_then(super::codec::adts::adts_template)
 }
 
-// The pre-mux plan's reason `m2ts://` leaves stream `i` of `title` out: an AAC or LPCM
-// track `create` cannot re-frame (the same predicates it applies).
+// The pre-mux plan's reason `m2ts://` leaves stream `i` of `title` out: an AAC or LPCM track
+// `create` cannot re-frame, or VC-1 with no start codes (the same predicates it applies).
 pub(crate) fn fit_refusal(title: &DiscTitle, i: usize) -> Option<super::fit::SkipReason> {
-    let DiscStream::Audio(a) = title.streams.get(i)? else {
-        return None;
-    };
     let cp = title.codec_privates.get(i).and_then(|c| c.as_deref());
-    let carried = match a.codec {
-        crate::disc::Codec::Aac => aac_adts_template(cp).is_some(),
-        crate::disc::Codec::Lpcm => lpcm_bd_header(a, cp).is_some(),
-        _ => true,
-    };
-    (!carried).then_some(super::fit::SkipReason::UnmappableAudio)
+    match title.streams.get(i)? {
+        DiscStream::Video(v)
+            if v.codec == crate::disc::Codec::Vc1 && super::mkvstream::vfw_is_wmv3(cp) =>
+        {
+            Some(super::fit::SkipReason::UnmappableVideo)
+        }
+        DiscStream::Audio(a) => {
+            let carried = match a.codec {
+                crate::disc::Codec::Aac => aac_adts_template(cp).is_some(),
+                crate::disc::Codec::Lpcm => lpcm_bd_header(a, cp).is_some(),
+                _ => true,
+            };
+            (!carried).then_some(super::fit::SkipReason::UnmappableAudio)
+        }
+        _ => None,
+    }
 }
 
 // PMT stream_type (13818-1 Table 2-34; BD-ROM HDMV types under the HDMV registration);
@@ -201,6 +208,18 @@ impl M2tsStream {
                     let depth = super::codec::lpcm::output_depth(cp.as_deref());
                     cp = Some(super::codec::lpcm::tagged_layout(h[0], depth));
                     Repack::Lpcm(h)
+                }
+                DiscStream::Video(v)
+                    if v.codec == crate::disc::Codec::Vc1
+                        && super::mkvstream::vfw_is_wmv3(cp.as_deref()) =>
+                {
+                    tracing::warn!(
+                        target: "mux",
+                        track = i,
+                        "WMV3 video has no start codes or sequence header; track omitted from M2TS"
+                    );
+                    route.push(None);
+                    continue;
                 }
                 _ => Repack::Verbatim,
             };

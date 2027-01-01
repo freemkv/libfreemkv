@@ -3233,6 +3233,16 @@ fn vfw_fourcc_is_foreign(codec_private: Option<&[u8]>) -> bool {
     }
 }
 
+// WMV3 is VC-1 Simple/Main profile: no start codes and no sequence header (SMPTE 421M), so only
+// a container that carries the BITMAPINFOHEADER can hold it. A private with a header is not it.
+pub(super) fn vfw_is_wmv3(codec_private: Option<&[u8]>) -> bool {
+    codec_private.is_some_and(|cp| {
+        cp.get(16..20)
+            .is_some_and(|f| f.eq_ignore_ascii_case(b"WMV3"))
+            && super::codec::vc1::seq_header_in(cp).is_none()
+    })
+}
+
 // Undo `steps` on one payload; no step's result may exceed `cap` bytes (zlib bomb guard).
 // Either outcome carries the bytes inflated on the way: the work it cost.
 fn decode_content(

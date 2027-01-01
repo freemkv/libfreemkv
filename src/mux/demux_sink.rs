@@ -902,6 +902,10 @@ fn es_writer_for(
             missing: "AV1 temporal delimiters",
             warned: false,
         }),
+        (Codec::Vc1, _) if super::mkvstream::vfw_is_wmv3(codec_private) => Box::new(RawWriter {
+            missing: "VC-1 start codes and a sequence header",
+            warned: false,
+        }),
         (Codec::Flac, _) => match codec_private.filter(|c| c.starts_with(b"fLaC")) {
             Some(header) => Box::new(PrefixedWriter {
                 prefix: header.to_vec(),
