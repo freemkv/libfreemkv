@@ -189,10 +189,9 @@ fn video_gate_is_never_expired() {
     assert!(!g.ready(&t, |_| None));
 }
 
-#[test]
-fn secondary_video_never_gates() {
+fn two_video_title(second_pid: u16) -> DiscTitle {
     let mut t = DiscTitle::empty();
-    for (pid, secondary) in [(0x1011, false), (0x1012, true)] {
+    for (pid, secondary) in [(0x1011, false), (second_pid, true)] {
         t.streams.push(Stream::Video(crate::disc::VideoStream {
             pid,
             codec: Codec::Hevc,
@@ -206,8 +205,25 @@ fn secondary_video_never_gates() {
             measured_cicp: None,
         }));
     }
+    t
+}
+
+#[test]
+fn an_enhancement_layer_never_gates() {
+    let t = two_video_title(0x1012);
     let g = HeaderGate::default();
-    // Only the primary's config is awaited; the PiP / DV-EL track has none.
+    // Only the primary's config is awaited; the DV-EL track has none.
+    assert!(g.ready(&t, |i| (i == 0).then(|| vec![1])));
+    assert!(!g.ready(&t, |i| (i == 1).then(|| vec![1])));
+}
+
+#[test]
+fn a_picture_in_picture_config_is_waited_for_until_expiry() {
+    let t = two_video_title(0x1B00);
+    let mut g = HeaderGate::default();
+    assert!(!g.ready(&t, |i| (i == 0).then(|| vec![1])));
+    assert!(g.ready(&t, |_| Some(vec![1])));
+    g.expire();
     assert!(g.ready(&t, |i| (i == 0).then(|| vec![1])));
     assert!(!g.ready(&t, |i| (i == 1).then(|| vec![1])));
 }
