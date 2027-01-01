@@ -14,6 +14,25 @@ struct MkvHeader {
     ts_scale_ns: i64,
     tracks: TrackTable,
     probe: MkvProbe,
+    /// Bytes read so far.
+    pos: u64,
+    /// Furthest end a sized Segment or Cluster declares, in bytes from the start; `None` when
+    /// unknown.
+    declared_end: Option<u64>,
+}
+
+// A reader that counts the bytes it has passed.
+struct Counted<R> {
+    inner: R,
+    pos: u64,
+}
+
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.pos = self.pos.saturating_add(n as u64);
+        Ok(n)
+    }
 }
 
 /// What a Matroska file declares about itself, read by [`probe_mkv`] from the
@@ -282,7 +301,10 @@ use std::borrow::Cow;
 use std::io::{self, Read};
 
 struct ReadState {
-    reader: Box<dyn Read + Send>,
+    reader: Counted<Box<dyn Read + Send>>,
+    /// Furthest end a sized Segment or Cluster declares, in bytes from the start; `None` when
+    /// unknown.
+    declared_end: Option<u64>,
     /// Current cluster timestamp in TimestampScale *ticks* (not ms). Combined
     /// with each block's relative tick offset and scaled to nanoseconds via
     /// `ts_scale_ns`.
@@ -301,17 +323,32 @@ struct ReadState {
     /// Block can carry many frames (RFC 9559 §10.3) while `Stream::read` yields
     /// one at a time, so the surplus waits here.
     pending: std::collections::VecDeque<crate::pes::PesFrame>,
-    /// Number of `BlockAdditions` subtrees skipped on read-back (see
-    /// `MkvStream`'s `Stream::lost_bytes`). Each one is a per-frame side payload — for a
-    /// Blu-ray 3D rip written by this crate, one MVC dependent-view (right-eye)
-    /// access unit — that the PES frame model cannot carry, so it is dropped.
+    /// Units dropped on read-back: `BlockAdditions` (a 3D rip's dependent view, which `PesFrame`
+    /// cannot carry), BlockGroups without a Block, malformed or unusable blocks, frames that do not
+    /// inflate, and a missing end of file. Reported by `errors()`.
     additions_dropped: u64,
-    /// Cumulative `BlockAdditional` payload bytes dropped on read-back.
+    /// Bytes of the units in `additions_dropped`. Reported by `lost_bytes()`.
     additions_dropped_bytes: u64,
+    /// Read-back losses already logged.
+    warned: WarnedOnce,
     /// PTS rebuild for VC-1 VfW-compatibility tracks, whose block timestamps are
     /// decode-order (see `vfw_pts`); `None` when the file has none, or was written by a
     /// freemkv that stamped VC-1 blocks with PTS.
     vfw_pts: Option<super::vfw_pts::VfwPts>,
+}
+
+// Read-back losses already logged: each kind is warned about once.
+#[derive(Default)]
+struct WarnedOnce {
+    additions: bool,
+    blockless: bool,
+    inflate: bool,
+    unusable: bool,
+}
+
+// True the first time only.
+fn first_time(flag: &mut bool) -> bool {
+    !std::mem::replace(flag, true)
 }
 
 // The last freemkv release that stamped VC-1 (`V_MS/VFW/FOURCC`) blocks with PTS; later
@@ -354,7 +391,40 @@ fn vfw_pts_for(
 }
 
 impl ReadState {
-    // Count one dropped unit (a block of an undecodable track) in errors()/lost_bytes().
+    // Count a block that is malformed, or of a track that is undeclared or was dropped.
+    fn count_unusable(&mut self, bytes: u64) {
+        if first_time(&mut self.warned.unusable) {
+            tracing::warn!(
+                target: "mux",
+                code = crate::error::E_MKV_SOURCE_INVALID,
+                bytes,
+                "mkv read-back: a block is malformed, or its track is undeclared or was \
+                 dropped; counted in lost_bytes/errors"
+            );
+        }
+        self.count_lost(bytes);
+    }
+
+    // At end of input: whether it came before the end the file declares, or inside an element
+    // header begun at `header_start`. Counted once, as one loss of the bytes known missing.
+    fn count_truncation(&mut self, header_start: u64) {
+        let pos = self.reader.pos;
+        let partial = (pos != header_start).then(|| pos.saturating_add(1));
+        let end = self.declared_end.take().max(partial);
+        let Some(missing) = end.and_then(|e| e.checked_sub(pos)).filter(|&n| n > 0) else {
+            return;
+        };
+        tracing::warn!(
+            target: "mux",
+            code = crate::error::E_MKV_SOURCE_INVALID,
+            missing,
+            "the MKV source ends before its declared end; the rest of the title is missing. \
+             Counted in lost_bytes/errors"
+        );
+        self.count_lost(missing);
+    }
+
+    // Count one lost unit in errors()/lost_bytes().
     fn count_lost(&mut self, bytes: u64) {
         self.additions_dropped = self.additions_dropped.saturating_add(1);
         self.additions_dropped_bytes = self.additions_dropped_bytes.saturating_add(bytes);
@@ -362,7 +432,7 @@ impl ReadState {
 
     // Count frames whose ContentEncoding could not be undone (see `parse_block_counted`).
     fn count_undecoded(&mut self, lost: &[u64]) {
-        if !lost.is_empty() && self.additions_dropped == 0 {
+        if !lost.is_empty() && first_time(&mut self.warned.inflate) {
             tracing::warn!(
                 target: "mux",
                 code = crate::error::E_MKV_SOURCE_INVALID,
@@ -1077,6 +1147,8 @@ impl MkvStream {
             ts_scale_ns,
             tracks,
             probe,
+            pos,
+            declared_end,
         } = parse_mkv_header(&mut reader, true)?;
         let vfw_pts = vfw_pts_for(&disc_title, &codec_privates, &tracks, &probe);
         let mut stream = Self {
@@ -1085,7 +1157,11 @@ impl MkvStream {
             remap: None,
             excluded: Default::default(),
             mode: Mode::Read(Box::new(ReadState {
-                reader: Box::new(reader),
+                reader: Counted {
+                    inner: Box::new(reader) as Box<dyn Read + Send>,
+                    pos,
+                },
+                declared_end,
                 cluster_ts_ticks: 0,
                 ts_scale_ns,
                 codec_privates,
@@ -1093,6 +1169,7 @@ impl MkvStream {
                 pending: std::collections::VecDeque::new(),
                 additions_dropped: 0,
                 additions_dropped_bytes: 0,
+                warned: WarnedOnce::default(),
                 vfw_pts,
             })),
         };
@@ -1323,17 +1400,27 @@ impl MkvStream {
         }
 
         loop {
+            let header_start = rs.reader.pos;
             let (id, size, _) = match ebml::read_element_header(&mut rs.reader) {
                 Ok(h) => h,
                 // Only a genuine premature/clean EOF ends the stream; any other error
                 // must propagate, or a mid-mux I/O failure (disc/sector/network)
                 // would silently truncate the output with no error signal.
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    rs.count_truncation(header_start);
+                    return Ok(None);
+                }
                 Err(e) => return Err(e),
             };
 
             match id {
-                ebml::CLUSTER => continue,
+                ebml::CLUSTER => {
+                    if size != u64::MAX {
+                        let end = rs.reader.pos.saturating_add(size);
+                        rs.declared_end = rs.declared_end.max(Some(end));
+                    }
+                    continue;
+                }
                 ebml::CLUSTER_TIMESTAMP => {
                     let raw = read_uint_bounded(&mut rs.reader, size)?;
                     // Untrusted u64: a value above i64::MAX would cast to a large
@@ -1348,12 +1435,12 @@ impl MkvStream {
                 ebml::SIMPLE_BLOCK => {
                     let block =
                         ebml::read_binary_val(&mut rs.reader, checked_size(size, MAX_BLOCK_SIZE)?)?;
-                    if rs.tracks.is_undecodable(&block) || block_is_malformed(&block) {
-                        rs.count_lost(size);
+                    if rs.tracks.is_lost(&block) || block_is_malformed(&block) {
+                        rs.count_unusable(size);
                         continue;
                     }
                     let (frames, lost) = parse_block_counted(
-                        &block,
+                        block,
                         rs.cluster_ts_ticks,
                         rs.ts_scale_ns,
                         &rs.tracks,
@@ -1434,7 +1521,7 @@ impl MkvStream {
                     }
                     if block.is_none() {
                         // Block is mandatory (RFC 9559); count the unit as lost, never silent.
-                        if rs.additions_dropped == 0 {
+                        if first_time(&mut rs.warned.blockless) {
                             tracing::warn!(
                                 target: "mux",
                                 bytes = size,
@@ -1442,21 +1529,19 @@ impl MkvStream {
                                  counted in lost_bytes/errors."
                             );
                         }
-                        rs.additions_dropped = rs.additions_dropped.saturating_add(1);
-                        rs.additions_dropped_bytes =
-                            rs.additions_dropped_bytes.saturating_add(size);
+                        rs.count_lost(size);
                     }
                     if block
                         .as_ref()
-                        .is_some_and(|b| rs.tracks.is_undecodable(b) || block_is_malformed(b))
+                        .is_some_and(|b| rs.tracks.is_lost(b) || block_is_malformed(b))
                     {
-                        rs.count_lost(size);
+                        rs.count_unusable(size);
                         continue;
                     }
                     if block.is_some() && additions.0 > 0 {
                         // Carries the MVC dependent-view AU for 3D titles; `PesFrame` has no
                         // side-payload field, so a 3D re-mux becomes 2D. Never silent: counted.
-                        if rs.additions_dropped == 0 {
+                        if first_time(&mut rs.warned.additions) {
                             tracing::warn!(
                                 target: "mux",
                                 bytes = additions.1,
@@ -1477,7 +1562,7 @@ impl MkvStream {
                         let dur_ns =
                             duration_ms.map(|ticks| ticks.saturating_mul(rs.ts_scale_ns as u64));
                         let (frames, lost) = parse_block_counted(
-                            &block,
+                            block,
                             rs.cluster_ts_ticks,
                             rs.ts_scale_ns,
                             &rs.tracks,
@@ -1750,6 +1835,7 @@ fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Result<MkvHea
     let mut codec_privates: Vec<(u16, Vec<u8>)> = Vec::new();
     let mut codec_private_bytes = 0usize;
     let mut tracks = TrackTable::default();
+    let r = &mut Counted { inner: r, pos: 0 };
 
     let (id, size, _) = ebml::read_element_header(r)?;
     if id != ebml::EBML {
@@ -1760,10 +1846,11 @@ fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Result<MkvHea
     }
     skip_bytes(r, size)?;
 
-    let (id, _, _) = ebml::read_element_header(r)?;
+    let (id, seg_size, _) = ebml::read_element_header(r)?;
     if id != ebml::SEGMENT {
         return Err(crate::error::Error::MkvSourceInvalid.into());
     }
+    let mut declared_end = (seg_size != u64::MAX).then(|| r.pos.saturating_add(seg_size));
 
     let mut chapters: Vec<Chapter> = Vec::new();
     let (mut got_info, mut got_tracks) = (false, false);
@@ -1772,11 +1859,19 @@ fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Result<MkvHea
         if !want_chapters && got_info && got_tracks {
             break;
         }
+        let before = r.pos;
         let (id, size, _) = match ebml::read_element_header(r) {
             Ok(h) => h,
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                // Cut inside an element header: at least one byte more was meant to follow.
+                if r.pos != before {
+                    declared_end = declared_end.max(Some(r.pos.saturating_add(1)));
+                }
+                break;
+            }
             Err(e) => return Err(e),
         };
+        let body_end = (size != u64::MAX).then(|| r.pos.saturating_add(size));
 
         match id {
             ebml::INFO => {
@@ -1845,6 +1940,7 @@ fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Result<MkvHea
                             return Err(crate::error::Error::MkvSourceInvalid.into());
                         }
                         probe_tracks.push(t.probe);
+                        // A track of a type not carried is remembered; its blocks are no loss.
                         if let Some(s) = t.stream {
                             // Record the TrackNumber alongside the stream it maps
                             // to, in the SAME order, so block routing never has to
@@ -1858,9 +1954,8 @@ fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Result<MkvHea
                                 t.pcm_infer,
                                 t.decode,
                             );
-                        }
-                        if t.undecodable {
-                            tracks.undecodable.push(t.number);
+                        } else if !t.undecodable {
+                            tracks.ignored.push(t.number);
                         }
                         if let Some(cp) = t.codec_private {
                             codec_private_bytes = codec_private_bytes.saturating_add(cp.len());
@@ -1884,21 +1979,37 @@ fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Result<MkvHea
                             tracing::warn!(target: "mux", error = %e, "ignoring malformed MKV Chapters element")
                         }
                     },
-                    Err(e) if is_truncation(&e) => break,
+                    Err(e) if is_truncation(&e) => {
+                        declared_end = declared_end.max(body_end);
+                        break;
+                    }
                     Err(e) => return Err(e),
                 }
             }
-            ebml::CLUSTER => break,
+            ebml::CLUSTER => {
+                declared_end = declared_end.max(body_end);
+                break;
+            }
             _ if size != u64::MAX => match skip_bytes(r, size) {
                 Ok(()) => {}
                 // Truncated Attachments/Tags before the first Cluster: stop scanning.
-                Err(e) if want_chapters && is_truncation(&e) => break,
+                Err(e) if want_chapters && is_truncation(&e) => {
+                    declared_end = declared_end.max(body_end);
+                    break;
+                }
                 Err(e) => return Err(e),
             },
             _ => break,
         }
     }
 
+    if !got_tracks {
+        tracing::warn!(
+            target: "mux",
+            code = crate::error::E_MKV_SOURCE_INVALID,
+            "the MKV source ends or starts its clusters before any Tracks element; it has no streams"
+        );
+    }
     assign_free_pids(&mut streams);
 
     // Clamp the (untrusted) scale to a positive i64 for the tick→ns multiply on
@@ -1935,6 +2046,8 @@ fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Result<MkvHea
         ts_scale_ns,
         tracks,
         probe,
+        pos: r.pos,
+        declared_end,
     })
 }
 
@@ -2863,8 +2976,8 @@ struct TrackTable {
     pcm_infer: Vec<Option<PcmInfer>>,
     /// ContentEncodings undone on each frame, per stream index.
     decode: Vec<Vec<Decode>>,
-    /// TrackNumbers dropped as undecodable; their blocks are counted as lost.
-    undecodable: Vec<u16>,
+    /// Declared TrackNumbers of a type this reader does not carry; their blocks are skipped.
+    ignored: Vec<u16>,
 }
 
 impl TrackTable {
@@ -2895,10 +3008,12 @@ impl TrackTable {
         self.nums.iter().position(|&n| n == num)
     }
 
-    /// Whether a (Simple)Block belongs to a track dropped as undecodable.
-    fn is_undecodable(&self, block: &[u8]) -> bool {
+    /// Whether a (Simple)Block is content this reader loses: its track was dropped as
+    /// undecodable, or its number is one no TrackEntry declares.
+    fn is_lost(&self, block: &[u8]) -> bool {
         let (num, _) = block_vint(block);
-        u16::try_from(num).is_ok_and(|n| n != 0 && self.undecodable.contains(&n))
+        let ignored = u16::try_from(num).is_ok_and(|n| self.ignored.contains(&n));
+        num != 0 && self.index_of(num).is_none() && !ignored
     }
 
     /// TrackNumber of a stream index (the inverse of `index_of`).
@@ -2917,7 +3032,7 @@ impl TrackTable {
             pcm: vec![None; n],
             pcm_infer: vec![None; n],
             decode: vec![Vec::new(); n],
-            undecodable: Vec::new(),
+            ignored: Vec::new(),
         }
     }
 }
@@ -3050,13 +3165,14 @@ fn parse_block(
     tracks: &TrackTable,
     duration_ns: Option<u64>,
 ) -> io::Result<Vec<crate::pes::PesFrame>> {
+    let block = block.to_vec();
     parse_block_counted(block, cluster_ts_ticks, ts_scale_ns, tracks, duration_ns).map(|(f, _)| f)
 }
 
 // `parse_block` plus the encoded sizes of frames whose ContentEncoding could not be undone
 // (corrupt zlib, past the size cap): those frames are dropped, never passed on raw.
 fn parse_block_counted(
-    block: &[u8],
+    block: Vec<u8>,
     cluster_ts_ticks: i64,
     ts_scale_ns: i64,
     tracks: &TrackTable,
@@ -3091,7 +3207,7 @@ fn parse_block_counted(
 }
 
 fn parse_block_raw(
-    block: &[u8],
+    block: Vec<u8>,
     cluster_ts_ticks: i64,
     ts_scale_ns: i64,
     tracks: &TrackTable,
@@ -3100,7 +3216,7 @@ fn parse_block_raw(
     if block.len() < 4 {
         return Ok(Vec::new());
     }
-    let (track, vl) = block_vint(block);
+    let (track, vl) = block_vint(&block);
     if vl + 3 > block.len() {
         return Ok(Vec::new());
     }
@@ -3114,7 +3230,6 @@ fn parse_block_raw(
     let rel_ts = i16::from_be_bytes([block[vl], block[vl + 1]]);
     let flags = block[vl + 2];
     let keyframe = flags & 0x80 != 0;
-    let body = &block[vl + 3..];
     // saturating_add: a hostile CLUSTER_TIMESTAMP near i64::MAX plus a positive
     // rel_ts would overflow (panic in debug, wrap in release) — done before the
     // saturating_mul below so the sum is fully bounded on adversarial input.
@@ -3132,6 +3247,9 @@ fn parse_block_raw(
 
     let lacing = (flags & LACING_MASK) >> 1;
     if lacing == LACING_NONE {
+        // The block's own buffer becomes the frame: only its header is taken off.
+        let mut data = block;
+        data.drain(..vl + 3);
         return Ok(vec![crate::pes::PesFrame {
             discard_padding_ns: 0,
             coding: None,
@@ -3139,10 +3257,11 @@ fn parse_block_raw(
             track: track_idx,
             pts: base_pts,
             keyframe,
-            data: body.to_vec(),
+            data,
             duration_ns,
         }]);
     }
+    let body = &block[vl + 3..];
 
     let Some(laced) = split_lacing(lacing, body) else {
         tracing::warn!(
