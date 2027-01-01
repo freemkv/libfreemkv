@@ -5650,7 +5650,9 @@ fn dir_extract_marks_the_unmapped_stream_file_lost_and_extracts_the_rest() {
     let (clear, wire) = m2ts2_clear_and_wire(&rdk);
     let (mut mem, _) = bus_fixture_with(Some(bee_cert()), wire);
     break_m2ts1_ads(&mut mem);
-    let (mut d, disc) = live_bus_scan(mem, Some(rdk)).expect("scan");
+    let (mut d, mut disc) = live_bus_scan(mem, Some(rdk)).expect("scan");
+    // Only the bus layer is under test: the fixture has no title keys, and its bytes are no TS.
+    disc.encrypted = false;
     let dest = tempfile::tempdir().unwrap();
     let res = disc
         .extract_tree(
@@ -5681,6 +5683,34 @@ fn dir_extract_marks_the_unmapped_stream_file_lost_and_extracts_the_rest() {
         (0, 3 * 2048)
     );
     assert_eq!(res.bytes_lost(), 3 * 2048, "existing damage accounting");
+    assert!(!res.complete && !res.halted);
+}
+
+/// A disc whose key file did not read, with a stream file that cannot be located: the folder
+/// copy goes on, that file is lost, and the ciphertext of the others is blanked and counted.
+#[test]
+fn an_unlocated_stream_file_costs_only_itself_when_the_key_file_did_not_read() {
+    let rdk = [0x6Du8; 16];
+    let (clear, wire) = m2ts2_clear_and_wire(&rdk);
+    let (mut mem, _) = bus_fixture_with(Some(bee_cert()), wire);
+    break_m2ts1_ads(&mut mem);
+    let (mut d, disc) = live_bus_scan(mem, Some(rdk)).expect("scan");
+    assert!(disc.encrypted && disc.aacs.is_none());
+    let dest = tempfile::tempdir().unwrap();
+    let ctx = crate::ctx::Ctx::default();
+    let res = disc
+        .extract_tree(&mut d, dest.path(), &ExtractOptions::default(), &ctx)
+        .expect("one lost file ends no copy");
+    let stream = dest.path().join("BDMV/STREAM");
+    assert!(dest.path().join("BDMV/index.bdmv").is_file());
+    assert!(!stream.join("00001.m2ts").exists());
+    let second = std::fs::read(stream.join("00002.m2ts")).unwrap();
+    assert_eq!(
+        second,
+        vec![0u8; clear.len()],
+        "no key: blank, not ciphertext"
+    );
+    assert_eq!(res.bytes_lost(), (3 + 6) * 2048);
     assert!(!res.complete && !res.halted);
 }
 
