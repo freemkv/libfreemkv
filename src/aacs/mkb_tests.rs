@@ -324,3 +324,9 @@ fn prefix_end_finds_the_end_marker_or_names_the_bytes_still_needed() {
     assert_eq!(mkb_prefix_end(&[0x04, 0, 0, 2]), Ok(0));
     assert_eq!(mkb_prefix_end(&[]), Err(4));
 }
+
+#[test]
+fn walk_mkb_bounds_the_records_of_a_crafted_mkb() {
+    let mkb = [0x01, 0x00, 0x00, 0x04].repeat(70_000);
+    assert_eq!(walk_mkb(&mkb).len(), 65_536);
+}
