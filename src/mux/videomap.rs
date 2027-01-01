@@ -307,7 +307,7 @@ pub fn field_order_label(coding: Option<PictureInfo>) -> Option<&'static str> {
 /// For EVERY codec the frame's own `keyframe` flag IS the random-access signal: IDR/IRAP for
 /// HEVC/H.264, the I-picture flag for MPEG-2/VC-1 — authored by each codec's parser through the
 /// highway. `key` is the parser-flagged decode-restart point (an intra picture), not the
-/// stricter open-GOP clean-RAP precision. (`PictureInfo` carries no GOP closure.)
+/// stricter clean random-access point: GOP closure (`PictureInfo::closed_gop`) is not looked at.
 pub fn is_random_access(keyframe: bool) -> bool {
     keyframe
 }
