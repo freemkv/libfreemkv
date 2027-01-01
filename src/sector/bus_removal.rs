@@ -66,7 +66,7 @@ impl UnmappedStreamFile {
 
 /// Refuse a whole-disc image (`iso://`, sweep, patch) read through `reader`
 /// when its bus map could not locate a bus-encrypted stream file: those sectors
-/// would be written still bus-encrypted as if plaintext. Names every such file.
+/// would be written still bus-encrypted as if plaintext. Names those files.
 ///
 /// AACS BD Pre-recorded Book 0.953 §3.7 Note: "PC Host shall decrypt bus-encrypted
 /// Clip AV stream file and hand it over to the application." An unlocated file cannot be.
@@ -75,7 +75,11 @@ pub fn ensure_image_debussable(reader: &dyn SectorSource) -> Result<()> {
     unmapped_error(reader.unmapped_stream_files())
 }
 
-/// `Err(`[`Error::BusStreamUnmapped`]`)` naming every file in `unmapped` as `path (cause)`,
+// Unmapped stream files named and logged one by one; no disc has so many. The rest are kept too,
+// under one shared name.
+pub(crate) const MAX_NAMED_UNMAPPED: usize = 1000;
+
+/// `Err(`[`Error::BusStreamUnmapped`]`)` naming the files in `unmapped` as `path (cause)`,
 /// or `Ok` when empty.
 pub(crate) fn unmapped_error(unmapped: &[UnmappedStreamFile]) -> Result<()> {
     if unmapped.is_empty() {
@@ -83,6 +87,7 @@ pub(crate) fn unmapped_error(unmapped: &[UnmappedStreamFile]) -> Result<()> {
     }
     let files: Vec<String> = unmapped
         .iter()
+        .take(MAX_NAMED_UNMAPPED + 1) // past the named ones all share one name
         .map(|u| format!("{} ({})", u.path, u.cause))
         .collect();
     Err(Error::BusStreamUnmapped {

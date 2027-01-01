@@ -1096,13 +1096,30 @@ fn file_entry_extents(
 // A stream file whose extents are not known. §3.7 Note: "PC Host shall decrypt bus-encrypted
 // Clip AV stream file"; unlocated, this one cannot be, so image outputs must refuse it.
 fn record_unmapped(out: &mut StreamScan, path: String, icb: u32, err: &Error) {
-    tracing::warn!(
-        target: "freemkv::scan",
-        file = %path,
-        code = err.code(),
-        error = %err,
-        "stream file's File Entry unreadable; its sectors cannot be de-bussed"
-    );
+    use crate::sector::bus_removal::MAX_NAMED_UNMAPPED;
+    // Every entry is kept, as extraction goes by its File Entry; name and log are bounded.
+    let path = match out.unmapped.len() {
+        n if n < MAX_NAMED_UNMAPPED => {
+            tracing::warn!(
+                target: "freemkv::scan",
+                file = %path,
+                code = err.code(),
+                error = %err,
+                "stream file's File Entry unreadable; its sectors cannot be de-bussed"
+            );
+            path
+        }
+        n => {
+            if n == MAX_NAMED_UNMAPPED {
+                tracing::warn!(
+                    target: "freemkv::scan",
+                    named = n,
+                    "more stream files cannot be de-bussed; not named one by one"
+                );
+            }
+            "/BDMV/STREAM/*".to_string()
+        }
+    };
     let lost = crate::sector::bus_removal::UnmappedStreamFile::new;
     out.unmapped.push(lost(path, icb, err));
 }
