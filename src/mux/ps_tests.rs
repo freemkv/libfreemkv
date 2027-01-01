@@ -1662,3 +1662,81 @@ fn feed_splits_yield_the_same_packets_as_one_buffer() {
         assert!(split == whole, "step {step}");
     }
 }
+
+// `nav_pack` with the DSI fields that place a VOBU: its end, and for an interleaved unit
+// its category, the unit's end and the start of the program's next unit (all relative).
+fn nav_pack_ilvu(
+    sector: u64,
+    cell: (u16, u8),
+    (start, end): (u32, u32),
+    vobu_ea: u32,
+    (category, ilvu_ea, next): (u16, u32, u32),
+) -> [PsPacket; 2] {
+    let [pci, mut dsi] = nav_pack(sector * SECTOR, cell, start, end);
+    dsi.data.resize(43, 0);
+    dsi.data[9..13].copy_from_slice(&vobu_ea.to_be_bytes());
+    dsi.data[33..35].copy_from_slice(&category.to_be_bytes());
+    dsi.data[35..39].copy_from_slice(&ilvu_ea.to_be_bytes());
+    dsi.data[39..43].copy_from_slice(&next.to_be_bytes());
+    [pci, dsi]
+}
+
+// An interleaved unit (bit 14) that opens at this VOBU (bit 13).
+const UNIT_START: u16 = 0x6000;
+
+fn one_extent(sectors: u32) -> VobuNav {
+    VobuNav::new(&[crate::disc::Extent {
+        start_lba: 0,
+        sector_count: sectors,
+    }])
+}
+
+#[test]
+fn a_lost_first_nav_does_not_latch_the_other_program() {
+    let (a, b) = ((1, 1), (2, 1));
+    let mut nav = one_extent(20);
+    // A's first navigation pack is unreadable; its video follows.
+    let mut packets = vec![video(SECTOR, 100)];
+    packets.extend(nav_pack_ilvu(3, b, (0, 900), 0, (UNIT_START, 2, 6)));
+    packets.push(video(4 * SECTOR, 200));
+    packets.extend(nav_pack_ilvu(6, a, (900, 1800), 0, (UNIT_START, 2, 6)));
+    packets.push(video(7 * SECTOR, 300));
+    packets.extend(nav_pack_ilvu(9, b, (900, 1800), 0, (UNIT_START, 2, 6)));
+    packets.push(video(10 * SECTOR, 400));
+    assert_eq!(kept(&mut nav, packets), vec![100, 300]);
+}
+
+// The middle VOBU's navigation pack is unreadable: the third one's start is missing time
+// on the same clock, not a new clock.
+#[test]
+fn a_lost_nav_pack_leaves_its_gap() {
+    let cell = (1, 1);
+    let mut nav = one_extent(9);
+    let mut packets = Vec::new();
+    packets.extend(nav_pack_ilvu(0, cell, (0, 900), 2, (0, 0, 0)));
+    packets.push(video(SECTOR, 100));
+    packets.push(video(4 * SECTOR, 1_000));
+    packets.extend(nav_pack_ilvu(6, cell, (1_800, 2_700), 2, (0, 0, 0)));
+    packets.push(video(7 * SECTOR, 1_900));
+    assert_eq!(kept(&mut nav, packets), vec![100, 1_000, 1_900]);
+    assert_eq!(nav.joins, 0);
+}
+
+#[test]
+fn malformed_pes_packets_are_counted() {
+    // PES_header_data_length 32 in a packet 4 bytes long.
+    let bad = [0x00, 0x00, 0x01, 0xC0, 0x00, 0x04, 0x80, 0x00, 0x20, 0xAA];
+    let data = [bad, bad].concat();
+    let (_, events) = crate::testlog::capture(|| {
+        let mut d = PsDemuxer::new();
+        let mut out = d.feed(&data);
+        out.extend(d.flush());
+        out
+    });
+    let first = events
+        .iter()
+        .filter(|e| e.message().contains("counted until EOF"))
+        .count();
+    assert_eq!(first, 1);
+    assert!(events.iter().any(|e| e.field("packets") == Some("2")));
+}

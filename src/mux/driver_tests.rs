@@ -3331,3 +3331,24 @@ fn a_metadata_export_reports_a_lost_source() {
         Some(crate::error::E_SOURCE_TERMINATED)
     );
 }
+
+// A frame costs its record even when it carries no payload, so the probe still ends.
+#[test]
+fn the_truehd_probe_bounds_empty_frames() {
+    let mut s = unsynced_truehd_stream(200_000, 0);
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    s.read_observer = Some(reads.clone());
+    let at_open = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+    let (seen, counter) = (at_open.clone(), reads.clone());
+    let ctx = Ctx::default().with_events(Arc::new(move |e: &Event<'_>| {
+        if let Event::OutputOpened { .. } = e {
+            seen.store(counter.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+    }));
+    drive_mux(Box::new(s), "null://", &ctx, None, None).unwrap();
+    let n = at_open.load(Ordering::SeqCst);
+    assert!(
+        n < 200_000,
+        "{n} empty frames read before the output opened"
+    );
+}

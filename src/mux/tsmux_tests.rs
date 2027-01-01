@@ -1801,3 +1801,72 @@ fn psi_repeats_exactly_when_100ms_of_pts_have_passed() {
     assert_eq!(pats(99_000_000), 1, "99 ms later is not due");
     assert_eq!(pats(100_000_000), 2, "exactly 9000 ticks later is due");
 }
+
+// The ES of each PES on `pid`, in order.
+fn pes_payloads(packets: &[TsPacket], pid: u16) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for p in packets.iter().filter(|p| p.pid == pid) {
+        if p.pusi {
+            out.push(p.payload[9 + p.payload[8] as usize..].to_vec());
+        } else if let Some(last) = out.last_mut() {
+            last.extend_from_slice(&p.payload);
+        }
+    }
+    out
+}
+
+fn h264_es(frames: &[(bool, Vec<u8>)]) -> Vec<Vec<u8>> {
+    let sps = es::sps_with_reorder(0);
+    let mut sink = Vec::new();
+    {
+        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
+        mux.set_video_codec(0, Codec::H264).unwrap();
+        mux.set_codec_private(0, es::avcc(&sps.nal())).unwrap();
+        for (i, (key, data)) in frames.iter().enumerate() {
+            mux.write_frame(0, i as i64 * 40_000_000, *key, data)
+                .unwrap();
+        }
+        mux.finish().unwrap();
+    }
+    pes_payloads(&parse_bd_ts(&sink), VIDEO_PID)
+}
+
+fn auds(es: &[u8]) -> usize {
+    es.windows(5).filter(|w| *w == [0, 0, 0, 1, 0x09]).count()
+}
+
+#[test]
+fn each_h264_access_unit_opens_with_a_delimiter() {
+    let sps = es::sps_with_reorder(0);
+    let idr = es::length_prefixed(&[es::h264_slice(&sps, true, 0, 0, None)]);
+    let next = es::length_prefixed(&[es::h264_slice(&sps, false, 0, 1, None)]);
+    let out = h264_es(&[(true, idr), (false, next)]);
+    assert_eq!(out.len(), 2);
+    for pes in &out {
+        assert_eq!(&pes[..6], &[0, 0, 0, 1, 0x09, 0xF0]);
+    }
+    assert_eq!(&out[0][6..10], &[0, 0, 0, 1]);
+    assert_eq!(out[0][10] & 0x1F, 7, "the SPS follows the delimiter");
+}
+
+#[test]
+fn each_hevc_access_unit_opens_with_a_delimiter() {
+    // A TRAIL_R slice with temporal_id_plus1 2.
+    let au = es::length_prefixed(&[vec![0x02, 0x02, 0xAA, 0xBB]]);
+    let mut sink = Vec::new();
+    {
+        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
+        mux.write_frame(0, 0, true, &au).unwrap();
+        mux.finish().unwrap();
+    }
+    let out = pes_payloads(&parse_bd_ts(&sink), VIDEO_PID);
+    assert_eq!(&out[0][..7], &[0, 0, 0, 1, 0x46, 0x02, 0x50]);
+}
+
+#[test]
+fn a_field_pair_gets_a_delimiter_per_picture() {
+    // Two slices with first_mb_in_slice 0: the two fields of one access unit.
+    let au = es::length_prefixed(&[vec![0x41, 0x80, 0x11], vec![0x41, 0x80, 0x22]]);
+    let out = h264_es(&[(true, au)]);
+    assert_eq!(auds(&out[0]), 2, "{:02X?}", out[0]);
+}

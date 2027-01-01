@@ -114,3 +114,16 @@ fn a_map_with_overrunning_lengths_is_refused() {
     let info = usize::from(u16::from_be_bytes([ok[8], ok[9]]));
     refuse(12 + info + 3, 0xF0);
 }
+
+// A stream starting mid-frame: the first sync-looking bytes are not a frame header.
+#[test]
+fn a_false_sync_ahead_of_real_frames_is_ignored() {
+    let mut es = vec![0xFF, 0xFB, 0x00];
+    es.resize(32, 0x11);
+    for _ in 0..3 {
+        let mut frame = vec![0xFF, 0xFD, 0xC4, 0x00];
+        frame.resize(768, 0);
+        es.extend(frame);
+    }
+    assert_eq!(probe_mpeg_audio(&es).0, Codec::Mp2);
+}

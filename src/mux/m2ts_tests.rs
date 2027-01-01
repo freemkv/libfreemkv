@@ -663,10 +663,7 @@ fn mvc_dependent_dts(dependent_first: bool) {
         let pts = 1_000_000_000 + d * 41_666_667;
         let base_au = es::length_prefixed(&[es::h264_slice(&sps, i == 0, 0, i as u32, None)]);
         let dep_au = es::length_prefixed(&[vec![0x14, 0x80, i as u8], vec![0x74, 0x11]]);
-        let (b, dep) = (
-            frame(0, pts, i == 0, base_au),
-            frame(1, pts, i == 0, dep_au),
-        );
+        let (b, dep) = (frame(0, pts, i == 0, base_au), frame(1, pts, false, dep_au));
         for f in if dependent_first { [dep, b] } else { [b, dep] } {
             stream.write(&f).unwrap();
         }
@@ -1135,4 +1132,107 @@ fn write_owned_is_byte_identical_to_write() {
     let (_, ts) = ts_after_header(&borrowed);
     assert_eq!(pes_times(&ts, VIDEO_PID).len(), 96);
     assert!(mux_frames(&title, &frames, true) == borrowed);
+}
+
+// A trimmed dependent picture has no keyframe to restart at: its next anchor does.
+#[test]
+fn a_trimmed_dependent_view_resumes_at_its_next_anchor() {
+    use crate::mux::decode_ts::test_es as es;
+    let sps = es::sps_with_reorder(0);
+    let mut title = make_title();
+    let DiscStream::Video(base) = title.streams[0].clone() else {
+        unreachable!()
+    };
+    title.streams[0] = DiscStream::Video(VideoStream {
+        codec: Codec::H264,
+        ..base.clone()
+    });
+    title.streams.push(DiscStream::Video(VideoStream {
+        pid: VIDEO_PID + 1,
+        codec: Codec::H264,
+        secondary: true,
+        label: std::borrow::Cow::Borrowed(crate::disc::MVC_DEPENDENT_LABEL),
+        ..base
+    }));
+    title.streams.push(ac3_audio(0x1100));
+    title.codec_privates = vec![Some(es::avcc(&sps.nal())), None, None];
+    // Marks 1 s to 10 s on the 45 kHz clock.
+    title.clips = vec![crate::disc::Clip {
+        marks_on_pes_clock: true,
+        feed_span: None,
+        clip_id: "00001".into(),
+        in_time: 45_000,
+        out_time: 450_000,
+        duration_secs: 9.0,
+        source_packets: 0,
+    }];
+    let base_au = |idr, i| es::length_prefixed(&[es::h264_slice(&sps, idr, 0, i, None)]);
+    let dep_au = |b1, b3| es::length_prefixed(&[vec![0x14, b1, 0x00, b3, 0x11]]);
+    let mut frames = vec![
+        frame(0, 500_000_000, true, base_au(true, 0)),
+        frame(1, 500_000_000, false, dep_au(0x40, 0x00)),
+    ];
+    for i in 0..4u32 {
+        let pts = 1_500_000_000 + i64::from(i) * 40_000_000;
+        let anchor = if i == 0 { 0x04 } else { 0x00 };
+        frames.push(frame(0, pts, i == 0, base_au(i == 0, i)));
+        frames.push(frame(1, pts, false, dep_au(0x40, anchor)));
+    }
+    for i in 0..16i64 {
+        let ac3 = vec![0x0B, 0x77, i as u8, 0x10, 0x40, 0x00, 0xAA];
+        frames.push(frame(2, 1_500_000_000 + i * 32_000_000, true, ac3));
+    }
+    let buf = mux_frames(&title, &frames, false);
+    let (_, ts) = ts_after_header(&buf);
+    assert_eq!(pes_times(&ts, VIDEO_PID).len(), 4);
+    assert_eq!(pes_times(&ts, VIDEO_PID + 1).len(), 4);
+}
+
+#[test]
+fn video_without_a_keyframe_is_reported_undelivered() {
+    let mut title = make_title();
+    title.streams.push(ac3_audio(0x1100));
+    title.codec_privates.push(None);
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let mut stream = M2tsStream::create(SharedSink(shared), &title).unwrap();
+    stream
+        .write(&frame(0, 0, false, fake_idr_pes_data()))
+        .unwrap();
+    let ac3 = vec![0x0B, 0x77, 0x00, 0x10, 0x40, 0x00, 0xAA];
+    stream.write(&frame(1, 0, true, ac3)).unwrap();
+    stream.finish().unwrap();
+    assert_eq!(stream.undelivered_streams(), vec![0]);
+}
+
+// SMPTE RP 227: VC-1 travels on stream_id 0xFD with stream_id_extension 0x55.
+#[test]
+fn vc1_is_written_on_the_extended_stream_id() {
+    let mut title = make_title();
+    if let DiscStream::Video(v) = &mut title.streams[0] {
+        v.codec = Codec::Vc1;
+    }
+    title.codec_privates = vec![None];
+    let es: Vec<u8> = vec![0x00, 0x00, 0x01, 0x0F, 0x12, 0x34, 0x56, 0x78];
+    let buf = mux_frames(&title, &[frame(0, 0, true, es.clone())], false);
+    let (_, ts) = ts_after_header(&buf);
+    let packet = ts
+        .as_chunks::<192>()
+        .0
+        .iter()
+        .find(|p| (((p[5] & 0x1F) as u16) << 8 | p[6] as u16) == VIDEO_PID && p[5] & 0x40 != 0)
+        .expect("a video PES");
+    let body = if packet[7] & 0x20 != 0 {
+        &packet[9 + packet[8] as usize..]
+    } else {
+        &packet[8..]
+    };
+    assert_eq!(body[3], 0xFD);
+    assert_eq!(body[7] & 1, 1, "PES_extension_flag");
+    let header = 9 + body[8] as usize;
+    assert_eq!(&body[header - 3..header], &[0x0F, 0x81, 0x55]);
+    let mut demux = crate::mux::ts::TsDemuxer::new(&[VIDEO_PID]);
+    let mut out = demux.feed(&ts);
+    out.extend(demux.flush());
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].data, es);
 }

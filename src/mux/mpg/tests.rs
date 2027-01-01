@@ -2595,3 +2595,58 @@ fn a_damaged_forward_jump_does_not_strand_the_rest() {
     tail.sort_unstable();
     assert!(tail.windows(2).all(|w| w[1] - w[0] == 3_600), "{tail:?}");
 }
+
+#[test]
+fn the_origin_window_charges_tiny_frames() {
+    let fx = fixture(&Opts {
+        lpcm: false,
+        spu_tracks: 0,
+        ..Opts::default()
+    });
+    let mut sink = MpgSink::create(Vec::new(), &fx.title).unwrap();
+    let f = PesFrame {
+        track: 1,
+        pts: VIDEO_START_NS,
+        keyframe: true,
+        data: vec![0x55],
+        duration_ns: None,
+        discard_padding_ns: 0,
+        source: None,
+        coding: None,
+    };
+    for _ in 0..1000 {
+        sink.write(&f).unwrap();
+    }
+    assert!(sink.window_bytes >= 1000 * std::mem::size_of::<(usize, RelAu)>());
+}
+
+// A file cut mid-GOP: the first sequence header lies past the first 64 KiB of the video.
+#[test]
+fn a_late_sequence_header_is_found() {
+    let streams = scan::scan_streams(&clear_ps_with_lead(false, 0, 100_000).0).unwrap_or_default();
+    assert!(
+        streams.iter().any(
+            |s| matches!(s, DiscStream::Video(v) if v.resolution != crate::disc::Resolution::Unknown)
+        ),
+        "{streams:?}"
+    );
+}
+
+// One header nothing confirms does not make an extension stream audio.
+#[test]
+fn a_false_sync_does_not_hide_an_extension() {
+    let ps = scan_pack(
+        &[
+            (0xE0, scan_video()),
+            (0xC0, vec![0xFF, 0xFD, 0xC4, 0x00, 0, 0]),
+            (0xD0, vec![0xFF, 0xFD, 0xC4, 0x00, 0x7F, 0xF1, 0x23, 0x45]),
+        ],
+        None,
+    );
+    let s = scan::scan_streams(&ps).unwrap();
+    assert!(
+        matches!(&s[2], DiscStream::Audio(a) if a.is_mp2_extension()),
+        "{:?}",
+        s[2]
+    );
+}
