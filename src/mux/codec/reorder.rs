@@ -23,6 +23,9 @@ const MAX_GOP_FRAMES: usize = 600;
 // can't over-allocate either.
 const MAX_GOP_BYTES: usize = 64 * 1024 * 1024;
 
+// A frame lasts 8..=125 ms (120 to 8 fps); anything else is a clock jump or a lost stretch.
+const FRAME_DUR_NS: std::ops::RangeInclusive<i64> = 8_000_000..=125_000_000;
+
 /// One buffered coded picture awaiting its GOP's completion.
 struct Pending {
     /// Explicit PES PTS (ns) for this AU, or `None` when the source omitted it.
@@ -57,8 +60,11 @@ pub(crate) struct SparsePtsReorder {
     /// The previously-completed GOP, held one step so its duration can be
     /// calibrated from the next GOP's anchor before it is emitted.
     held: Option<Gop>,
-    /// Self-calibrated per-frame display duration (ns); 0 until two anchors seen.
+    /// Per-frame display duration (ns), measured from the anchors of each pair of GOPs; 0 until
+    /// known.
     dur_ns: i64,
+    /// A longer duration measured once, waiting for the next pair to repeat it.
+    longer: Option<i64>,
     /// Display time (ns) at which the next emitted GOP should begin, when its own
     /// anchor is absent. Advanced by each emitted GOP.
     next_start_ns: i64,
@@ -71,13 +77,14 @@ impl SparsePtsReorder {
             cur_bytes: 0,
             held: None,
             dur_ns: 0,
+            longer: None,
             next_start_ns: 0,
         }
     }
 
     /// Feed one parsed frame with its explicit PES PTS (or `None`). Returns any
     /// frames whose display PTS is now finalized (emitted in decode order).
-    pub(crate) fn push(&mut self, explicit: Option<i64>, frame: Frame) -> Vec<Frame> {
+    pub(crate) fn push(&mut self, explicit: Option<i64>, mut frame: Frame) -> Vec<Frame> {
         let ctype = frame
             .coding
             .map(|c| c.coding_type())
@@ -90,7 +97,11 @@ impl SparsePtsReorder {
         if (frame.keyframe || over_cap) && !self.cur.is_empty() {
             out = self.complete_current_gop();
         }
-        self.cur_bytes += frame.data.len();
+        // The cap counts what is held: a frame may keep the capacity of the PES it came from.
+        if frame.data.capacity() > 2 * frame.data.len() + 4096 {
+            frame.data.shrink_to_fit();
+        }
+        self.cur_bytes += frame.data.capacity();
         self.cur.push(Pending {
             explicit,
             ctype,
@@ -135,16 +146,14 @@ impl SparsePtsReorder {
                 // Calibrate a per-frame duration from the two anchors' spacing over
                 // their display-slot distance. Approximate, but each GOP re-locks
                 // its own origin, so this only sets intra-GOP spacing.
-                if self.dur_ns == 0
-                    && let (Some((p_held, d_held)), Some((p_next, d_next))) =
-                        (held.anchor, gop.anchor)
+                if let (Some((p_held, d_held)), Some((p_next, d_next))) = (held.anchor, gop.anchor)
                 {
                     // Slots between the anchors: the held GOP's frames after its
                     // anchor plus the next anchor's own display offset.
                     let span = p_next - p_held;
                     let slots = held.count - d_held + d_next;
-                    if span > 0 && slots > 0 {
-                        self.dur_ns = (span / slots).max(1);
+                    if slots > 0 {
+                        self.adopt_duration(span / slots);
                     }
                 }
                 out = self.emit_gop(held);
@@ -155,8 +164,37 @@ impl SparsePtsReorder {
         out
     }
 
+    // Take a plausible frame duration that differs by over 5% from the one in use: rounding
+    // must not move the timeline from GOP to GOP.
+    fn adopt_duration(&mut self, measured: i64) {
+        let differs = |from: i64| (measured - from).abs() > from / 20;
+        if !FRAME_DUR_NS.contains(&measured) || (self.dur_ns != 0 && !differs(self.dur_ns)) {
+            self.longer = None;
+            return;
+        }
+        // Lost pictures lengthen a measurement: a longer one must be seen twice.
+        if self.dur_ns != 0 && measured > self.dur_ns && self.longer.is_none_or(differs) {
+            self.longer = Some(measured);
+            return;
+        }
+        self.longer = None;
+        self.dur_ns = measured;
+    }
+
     /// Assign each frame in `gop` its display PTS and return them in decode order.
     fn emit_gop(&mut self, gop: Gop) -> Vec<Frame> {
+        // No second GOP to measure against: use the timestamps inside this one.
+        if self.dur_ns == 0 {
+            let stamped = || {
+                let slots = gop.pend.iter().zip(&gop.dispidx);
+                slots.filter_map(|(p, &d)| Some((d, p.explicit?)))
+            };
+            if let (Some((d0, t0)), Some((d1, t1))) = (stamped().min(), stamped().max())
+                && d1 > d0
+            {
+                self.adopt_duration((t1 - t0) / (d1 - d0));
+            }
+        }
         let dur = if self.dur_ns > 0 {
             self.dur_ns
         } else {
