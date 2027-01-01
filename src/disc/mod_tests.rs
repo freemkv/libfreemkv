@@ -7283,7 +7283,7 @@ fn an_undamaged_clear_disc_is_not_sampled() {
     let udf_fs = udf::read_filesystem(&mut img.source()).expect("fs");
     assert!(udf_fs.find_dir("/AACS").is_none());
     let mut src = FaultyDisc::new(img.source(), &[], bad_sector, 0);
-    let (_, _, encrypted) = Disc::identify_files(&mut src, &udf_fs).expect("identify");
+    let (_, _, encrypted) = Disc::identify_files(&mut src, &udf_fs, 0).expect("identify");
     assert!(!encrypted);
     let (start, sectors) = img.files[0];
     assert!(

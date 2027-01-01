@@ -2516,7 +2516,7 @@ impl Disc {
         let (capacity, mut buffered, udf_fs) = Self::read_udf(session)?;
 
         let mut reads = ScanReads::buffered(&mut buffered);
-        let read = Self::identify_files(&mut reads, &udf_fs);
+        let read = Self::identify_files(&mut reads, &udf_fs, capacity);
         let (meta_title, format, encrypted) = reads.verdict(read)?;
         let layers = format.layers(capacity);
 
@@ -2534,6 +2534,7 @@ impl Disc {
     fn identify_files(
         reader: &mut dyn SectorSource,
         udf_fs: &udf::UdfFs,
+        capacity: u32,
     ) -> Result<(Option<String>, DiscFormat, bool)> {
         let meta_title = Self::read_meta_title(reader, udf_fs);
         // The full scan's detector, with no titles to go by: the MKB decides BD, UHD or FMTS,
@@ -2543,7 +2544,7 @@ impl Disc {
         let encrypted = format != DiscFormat::Dvd
             && aacs_present(reader, udf_fs, None)?
             && (format != DiscFormat::HdDvd
-                || hddvd::hddvd_content_scrambled(reader, udf_fs)? != Some(false));
+                || hddvd::hddvd_content_scrambled(reader, udf_fs, capacity)? != Some(false));
         Ok((meta_title, format, encrypted))
     }
 
@@ -3390,7 +3391,9 @@ impl Disc {
             )
         } else if udf_fs.find_dir("/HVDVD_TS").is_some() {
             // An AACS directory over EVOs whose packs are all unscrambled is a decrypted rip.
-            if encrypted && hddvd::hddvd_content_scrambled(reader, &udf_fs)? == Some(false) {
+            if encrypted
+                && hddvd::hddvd_content_scrambled(reader, &udf_fs, capacity)? == Some(false)
+            {
                 tracing::info!(
                     target: "freemkv::scan",
                     "HD DVD carries an AACS directory but its EVO packs are clear: not encrypted"

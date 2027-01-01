@@ -3175,8 +3175,9 @@ fn a_clear_verdict_without_the_largest_evo_is_logged() {
         put_video_packs(&mut disc, PART_START + 5000, 300, false);
         put_video_packs(&mut disc, PART_START + 12000, 60, false);
         let mut src = FaultyDisc::new(disc, at, bad_sector, 0);
-        let (clear, events) =
-            crate::testlog::capture(|| hddvd_content_scrambled(&mut src, &udf).expect("verdict"));
+        let (clear, events) = crate::testlog::capture(|| {
+            hddvd_content_scrambled(&mut src, &udf, 0).expect("verdict")
+        });
         let warned = events
             .iter()
             .any(|e| e.level == tracing::Level::WARN && e.target == "freemkv::disc");
@@ -3621,7 +3622,7 @@ fn head_only_verdict(count: u32, scrambled: bool) -> Option<bool> {
     let mut disc = MemDisc::new();
     let udf = make_hddvd_fs(&mut disc, &[("FEATURE_1.EVO", 300, 5000)]);
     put_video_packs(&mut disc, PART_START + 5000, count, scrambled);
-    hddvd_content_scrambled(&mut disc, &udf).expect("verdict")
+    hddvd_content_scrambled(&mut disc, &udf, 0).expect("verdict")
 }
 
 // A root folder whose File Entry cannot be read may hold the keys: scrambled packs then keep the
@@ -3715,7 +3716,7 @@ fn the_other_evos_are_tried_when_the_largest_are_blank() {
         ],
     );
     put_video_packs(&mut disc, PART_START + 12000, 10, true);
-    let got = hddvd_content_scrambled(&mut disc, &udf).expect("verdict");
+    let got = hddvd_content_scrambled(&mut disc, &udf, 0).expect("verdict");
     assert_eq!(got, Some(true));
 }
 
@@ -3743,7 +3744,7 @@ fn blank_evos_are_tried_only_up_to_the_clip_cap() {
     lay_hddvd_clips(&mut disc, specs);
     let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
     let mut src = FaultyDisc::new(disc, &[], bad_sector, 0);
-    assert_eq!(hddvd_content_scrambled(&mut src, &udf).unwrap(), None);
+    assert_eq!(hddvd_content_scrambled(&mut src, &udf, 0).unwrap(), None);
     let mut data: Vec<u32> = src.reads.clone();
     data.retain(|&lba| lba >= PART_START + DATA);
     data.sort_unstable();

@@ -52,14 +52,22 @@ const SCRAMBLE_SAMPLE_EVOS: usize = 3;
 // More windows of an EVO tried when those sampled first hold only zeros: its head, then each
 // 17th of it.
 const SCRAMBLE_BLANK_WINDOWS: u64 = 16;
+// Windows of the largest EVO tried when those sampled first did not read.
+const SCRAMBLE_UNREAD_WINDOWS: u64 = 5;
+// The gaps between EVOs sampled, and the shortest worth it.
+const SCRAMBLE_SAMPLE_GAPS: usize = 3;
+const SCRAMBLE_MIN_GAP: u32 = 45;
 
 // What one sample window of an EVO held.
+#[derive(Clone, Copy, PartialEq)]
 enum SampleHeld {
     Scrambled,
     Clear,
     // Zeros, or nothing served: lost sectors of an image say nothing about the packs.
     Blank,
     Unread,
+    // The EVO's extents could not be read.
+    Unlocated,
 }
 
 // Reads the window at sector `off` of the file that `exts` lays out.
@@ -98,104 +106,212 @@ fn sample_window(
     })
 }
 
+// What the sample windows of one EVO held: its head alone unless `sampled`. The `largest` gets
+// further windows when none of its first ones read.
+fn sample_evo(
+    reader: &mut dyn SectorSource,
+    udf_fs: &udf::UdfFs,
+    evo: &udf::DirEntry,
+    sampled: bool,
+    largest: bool,
+) -> Result<SampleHeld> {
+    let exts = match udf_fs.entry_extents(reader, evo, &evo.name) {
+        Ok(exts) => exts,
+        Err(e) if fatal_read_of(reader, &e) => return Err(e),
+        Err(_) => return Ok(SampleHeld::Unlocated),
+    };
+    let total: u64 = exts.iter().map(|e| u64::from(e.1)).sum();
+    if total == 0 {
+        return Ok(SampleHeld::Unlocated);
+    }
+    let (mut clear, mut blank) = (false, false);
+    let thirds = (1..=SCRAMBLE_SAMPLE_WINDOWS).map(|w| total * w / (SCRAMBLE_SAMPLE_WINDOWS + 1));
+    let first: Vec<u64> = if sampled { thirds.collect() } else { vec![0] };
+    for off in first {
+        match sample_window(reader, &exts, off)? {
+            SampleHeld::Scrambled => return Ok(SampleHeld::Scrambled),
+            SampleHeld::Clear => clear = true,
+            SampleHeld::Blank => blank = true,
+            SampleHeld::Unread | SampleHeld::Unlocated => {}
+        }
+    }
+    // Only blanks call for many more: unreadable windows alone cost a live disc little extra.
+    if sampled && blank && !clear {
+        for w in 0..=SCRAMBLE_BLANK_WINDOWS {
+            let off = total * w / (SCRAMBLE_BLANK_WINDOWS + 1);
+            match sample_window(reader, &exts, off)? {
+                SampleHeld::Scrambled => return Ok(SampleHeld::Scrambled),
+                SampleHeld::Clear => {
+                    clear = true;
+                    break;
+                }
+                SampleHeld::Blank | SampleHeld::Unread | SampleHeld::Unlocated => {}
+            }
+        }
+    } else if largest && !blank && !clear {
+        for w in 0..SCRAMBLE_UNREAD_WINDOWS {
+            let off = total * w / SCRAMBLE_UNREAD_WINDOWS;
+            match sample_window(reader, &exts, off)? {
+                SampleHeld::Scrambled => return Ok(SampleHeld::Scrambled),
+                SampleHeld::Clear => {
+                    clear = true;
+                    break;
+                }
+                SampleHeld::Blank => {
+                    blank = true;
+                    break;
+                }
+                SampleHeld::Unread | SampleHeld::Unlocated => {}
+            }
+        }
+    }
+    Ok(if clear {
+        SampleHeld::Clear
+    } else if blank {
+        SampleHeld::Blank
+    } else {
+        SampleHeld::Unread
+    })
+}
+
+// Scrambled packs in the sectors no EVO of `evos` owns, where a feature the list lost or cannot
+// place lies: the longest gaps are sampled. `None`: nothing there held content.
+fn unlisted_packs(
+    reader: &mut dyn SectorSource,
+    udf_fs: &udf::UdfFs,
+    evos: &[&udf::DirEntry],
+    capacity: u32,
+) -> Result<Option<bool>> {
+    let start = udf_fs.partition_start();
+    if capacity <= start {
+        return Ok(None);
+    }
+    let mut owned: Vec<(u32, u32)> = Vec::new();
+    for evo in evos.iter().take(MAX_HDDVD_CLIPS) {
+        if owned.len() >= MAX_HDDVD_EXTENTS {
+            break;
+        }
+        let extents = match udf_fs.extents_abs_at(reader, evo.meta_lba) {
+            Ok(extents) => extents,
+            Err(e) if fatal_read_of(reader, &e) => return Err(e),
+            Err(_) => continue,
+        };
+        let room = MAX_HDDVD_EXTENTS - owned.len();
+        let recorded = extents.iter().filter(|e| e.recorded).take(room);
+        owned.extend(recorded.map(|e| (e.lba, e.len.div_ceil(2048))));
+    }
+    let keyed: Vec<(u32, u32)> = crate::whole_disc::merge_ranges(owned)
+        .into_iter()
+        .map(|(s, n)| (s, s.saturating_add(n)))
+        .collect();
+    let mut gaps = crate::whole_disc::subtract_ranges(&[(start, capacity - start)], &keyed);
+    gaps.retain(|&(s, e)| e - s >= SCRAMBLE_MIN_GAP);
+    gaps.sort_by_key(|&(s, e)| std::cmp::Reverse(e - s));
+    let mut seen = None;
+    for &(s, e) in gaps.iter().take(SCRAMBLE_SAMPLE_GAPS) {
+        match crate::session::judge_run(reader, (s, e - s), ContentFormat::MpegPs, None)? {
+            Some(true) => return Ok(Some(true)),
+            Some(false) => seen = Some(false),
+            None => {}
+        }
+    }
+    Ok(seen)
+}
+
 /// Whether an HD DVD's EVOs are AACS-scrambled, judged per pack (`[HD]` §4.3.2:
 /// `PES_scrambling_control` is `01` on an encrypted pack). A rip keeps a renamed AACS
 /// directory (`ANY!`, `AAC!`) over clear EVOs, so the directory alone proves nothing.
-/// Samples windows of the largest EVOs; `None` when no window held data. `Err` for a Stop or
-/// a dead bus: the samples left would be a verdict on the wrong evidence.
+/// Samples windows of the largest EVOs; `None` when no window held data. `capacity` 0 is
+/// unknown. `Err` for a Stop or a dead bus: the samples left would judge the wrong evidence.
 pub(crate) fn hddvd_content_scrambled(
     reader: &mut dyn SectorSource,
     udf_fs: &udf::UdfFs,
+    capacity: u32,
 ) -> Result<Option<bool>> {
     let Some(dir) = udf_fs.find_dir("/HVDVD_TS") else {
         return Ok(None);
     };
-    let mut evos: Vec<(&str, u64)> = dir
+    let mut evos: Vec<&udf::DirEntry> = dir
         .entries
         .iter()
         .filter(|e| !e.is_dir && e.name.to_ascii_lowercase().ends_with(HDDVD_CLIP_EXT))
-        .map(|e| (e.name.as_str(), e.size))
         .collect();
-    evos.sort_by_key(|e| std::cmp::Reverse(e.1));
+    evos.sort_by_key(|e| std::cmp::Reverse(e.size));
     let mut read_any = false;
-    let mut read_largest = false;
     let mut blank = false;
-    for (rank, (name, _)) in evos.into_iter().enumerate() {
+    // The largest EVO's listed size, and what its windows held.
+    let mut top = (0u64, SampleHeld::Unlocated);
+    for (rank, evo) in evos.iter().enumerate() {
         let sampled = rank < SCRAMBLE_SAMPLE_EVOS;
         // Past the largest, EVOs are tried by their head, only while all held blanks, and no more
         // of them than a scan resolves.
         if !sampled && (read_any || !blank || rank >= MAX_HDDVD_CLIPS) {
             break;
         }
-        let exts = match udf_fs.file_extents(reader, &format!("/HVDVD_TS/{name}")) {
-            Ok(exts) => exts,
-            Err(e) if fatal_read_of(reader, &e) => return Err(e),
-            Err(_) => continue,
-        };
-        let total: u64 = exts.iter().map(|e| u64::from(e.1)).sum();
-        let (mut held, mut blank_here) = (false, false);
-        let thirds =
-            (1..=SCRAMBLE_SAMPLE_WINDOWS).map(|w| total * w / (SCRAMBLE_SAMPLE_WINDOWS + 1));
-        let first: Vec<u64> = if sampled { thirds.collect() } else { vec![0] };
-        for off in first {
-            match sample_window(reader, &exts, off)? {
-                SampleHeld::Scrambled => return Ok(Some(true)),
-                SampleHeld::Clear => held = true,
-                SampleHeld::Blank => blank_here = true,
-                SampleHeld::Unread => {}
-            }
+        let held = sample_evo(reader, udf_fs, evo, sampled, rank == 0)?;
+        if held == SampleHeld::Scrambled {
+            return Ok(Some(true));
         }
-        // Only blanks call for more: unreadable windows alone cost a live disc no extra time.
-        if sampled && blank_here && !held {
-            for w in 0..=SCRAMBLE_BLANK_WINDOWS {
-                let off = total * w / (SCRAMBLE_BLANK_WINDOWS + 1);
-                match sample_window(reader, &exts, off)? {
-                    SampleHeld::Scrambled => return Ok(Some(true)),
-                    SampleHeld::Clear => {
-                        held = true;
-                        break;
-                    }
-                    SampleHeld::Blank | SampleHeld::Unread => {}
-                }
-            }
+        read_any |= held == SampleHeld::Clear;
+        blank |= held == SampleHeld::Blank;
+        if rank == 0 {
+            top = (evo.size, held);
         }
-        read_any |= held;
-        read_largest |= held && rank == 0;
-        blank |= blank_here;
     }
-    if read_any && !read_largest {
-        tracing::warn!(
-            target: "freemkv::disc",
-            "taking the EVOs as clear, but no window of the largest one held data"
-        );
-    } else if !read_any && blank {
-        tracing::warn!(
-            target: "freemkv::disc",
-            "every sampled EVO window is blank: taking the AACS folder's word"
-        );
+    if !read_any {
+        if blank {
+            tracing::warn!(
+                target: "freemkv::disc",
+                "every sampled EVO window is blank: taking the AACS folder's word"
+            );
+        }
+        return Ok(None);
     }
     // An EVO listed without a size may be the feature with a damaged File Entry: the others then
-    // do not show that the disc is clear.
-    if read_any {
-        let unsized_evos = dir.entries.iter().filter(|e| {
-            !e.is_dir && e.size == 0 && e.name.to_ascii_lowercase().ends_with(HDDVD_CLIP_EXT)
-        });
-        for evo in unsized_evos {
-            match udf_fs.file_size_at(reader, evo.meta_lba) {
-                Ok(_) => {}
-                Err(e) if fatal_read_of(reader, &e) => return Err(e),
-                Err(_) => {
-                    tracing::warn!(
-                        target: "freemkv::disc",
-                        file = ?evo.name,
-                        "an EVO's File Entry cannot be read: taking the AACS folder's word"
-                    );
-                    return Ok(None);
-                }
+    // do not show that the disc is clear. One whose size reads now is sampled as any other.
+    let mut late = Vec::new();
+    for &evo in evos.iter().filter(|e| e.size == 0) {
+        match udf_fs.file_size_at(reader, evo.meta_lba) {
+            Ok(0) => {}
+            Ok(size) => late.push((size, evo)),
+            Err(e) if fatal_read_of(reader, &e) => return Err(e),
+            Err(_) => {
+                tracing::warn!(
+                    target: "freemkv::disc",
+                    file = ?evo.name,
+                    "an EVO's File Entry cannot be read: taking the AACS folder's word"
+                );
+                return Ok(None);
             }
         }
     }
-    Ok(read_any.then_some(false))
+    late.sort_by_key(|l| std::cmp::Reverse(l.0));
+    for (size, evo) in late.into_iter().take(SCRAMBLE_SAMPLE_EVOS) {
+        let held = sample_evo(reader, udf_fs, evo, true, size > top.0)?;
+        if held == SampleHeld::Scrambled {
+            return Ok(Some(true));
+        }
+        if size > top.0 {
+            top = (size, held);
+        }
+    }
+    if (top.1 == SampleHeld::Unlocated || udf_fs.cut_short(dir).is_some())
+        && unlisted_packs(reader, udf_fs, &evos, capacity)? == Some(true)
+    {
+        return Ok(Some(true));
+    }
+    match top.1 {
+        SampleHeld::Unread => tracing::warn!(
+            target: "freemkv::disc",
+            "no window of the largest EVO can be read; the smaller ones speak for it"
+        ),
+        SampleHeld::Blank | SampleHeld::Unlocated => tracing::warn!(
+            target: "freemkv::disc",
+            "taking the EVOs as clear, but no window of the largest one held data"
+        ),
+        SampleHeld::Clear | SampleHeld::Scrambled => {}
+    }
+    Ok(Some(false))
 }
 
 // Parses the ADVANCED-VTS VTI clip-name table (authored order): collects every NUL-terminated
