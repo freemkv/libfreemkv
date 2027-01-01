@@ -373,7 +373,7 @@ impl UdfFs {
 
 // Where the allocation-descriptor field of a File Entry (261) or Extended File Entry (266)
 // starts, and its length (ECMA-167 4/14.9, 4/14.17). `None` when it overruns the sector.
-fn ad_field(icb: &[u8; SECTOR_BYTES], tag: u16) -> Option<(usize, usize)> {
+pub(super) fn ad_field(icb: &[u8; SECTOR_BYTES], tag: u16) -> Option<(usize, usize)> {
     let at = if tag == 266 { 208 } else { 168 };
     let word = |o: usize| u32::from_le_bytes([icb[o], icb[o + 1], icb[o + 2], icb[o + 3]]) as usize;
     let start = (at + 8usize).checked_add(word(at))?;
@@ -384,7 +384,7 @@ fn ad_field(icb: &[u8; SECTOR_BYTES], tag: u16) -> Option<(usize, usize)> {
 // Load the continuation block a type-3 AD points at: an Allocation Extent Descriptor
 // (ECMA-167 4/14.5, tag 258, L_AD @20, ADs from 24). Returns (ad_start, ad_bytes).
 // A revisited, non-AED or overrunning block is an unfollowable chain (UdfAdChainTooLong).
-fn read_aed(
+pub(super) fn read_aed(
     reader: &mut dyn SectorSource,
     abs: u32,
     block: &mut [u8; SECTOR_BYTES],
