@@ -988,7 +988,7 @@ impl Drive {
         let moved = Liveness::new();
         let mut stall = crate::halt::StallTimer::new(timing.window, &moved);
         let mut seen: Vec<Option<(u8, u8, u8)>> = Vec::new();
-        let mut last: Option<(u8, u8, u8)> = None;
+        let mut last: Option<(u8, u8, u8)>;
         let mut best: Option<u16> = None;
         // The last TUR failed at the transport (cleared by any drive answer).
         let mut faulted = false;
