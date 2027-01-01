@@ -3542,3 +3542,11 @@ fn a_dead_bus_in_a_unit_chain_ends_the_scan() {
         );
     }
 }
+
+#[test]
+fn a_unit_walk_stops_when_the_scan_has_no_room() {
+    let mut disc = three_unit_chain();
+    let mut room = 2;
+    let walk = super::walk_units(&mut disc, 0, &icell(100, 159), None, &mut room);
+    assert!(matches!(walk, Ok(None)));
+}
