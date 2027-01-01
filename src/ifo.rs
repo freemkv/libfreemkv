@@ -212,6 +212,15 @@ impl DvdTitle {
     pub fn feature_start_cell(&self) -> usize {
         leading_secondary_cells(&self.cells)
     }
+
+    // Every cell is there, and none ends before it starts: such an entry is damaged.
+    fn whole(&self) -> bool {
+        !self.truncated && !self.cells.is_empty() && !self.has_inverted_cell()
+    }
+
+    fn has_inverted_cell(&self) -> bool {
+        self.cells.iter().any(|c| c.last_sector < c.first_sector)
+    }
 }
 
 /// DVD TV system, from VTS_V_ATR `video_format` (byte 0 bits 5-4).
@@ -582,6 +591,9 @@ pub(crate) fn parse_vmg_with(
     for (&vts_number, titles_info) in &title_set_map {
         match parse_vts(reader, udf, vts_number, titles_info) {
             Ok(ts) => {
+                if ts.titles.iter().any(DvdTitle::has_inverted_cell) {
+                    tracing::warn!(target: "freemkv::scan", vts = vts_number, "a cell ends before it starts in every usable copy; its content is missing from the title");
+                }
                 complete &= ts.titles.len() >= titles_info.len();
                 title_sets.push(ts)
             }
@@ -911,9 +923,9 @@ pub(crate) fn with_txtdt(mut vmg: Vec<u8>, txtdt: &[u8]) -> Vec<u8> {
 // ── VTS parser ──────────────────────────────────────────────────────────────
 
 /// Parse VTS_XX_0.IFO for one title set, falling back to its VTS_XX_0.BUP copy when the IFO
-/// fails, keeps fewer titles than `titles_info` declares, cuts a title's cells short or has none,
-/// or has titles its part table does not place. `Err` for a Stop or a dead bus under either: what
-/// the copy holds is then unknown.
+/// fails, keeps fewer titles than `titles_info` declares, has a title with no cells or with cut or
+/// damaged ones, or has titles its part table does not place or whose part list does not read.
+/// `Err` for a Stop or a dead bus under either: what the copy holds is then unknown.
 ///
 /// `titles_info` is a list of (chapter_count, vts_title_number) from TT_SRPT.
 fn parse_vts(
@@ -925,19 +937,18 @@ fn parse_vts(
     let path = format!("/VIDEO_TS/VTS_{vts_number:02}_0.IFO");
     let mut partial = None;
     let mut err = None;
-    // Titles kept, then titles whose PGC the part table proved, then those with all their cells;
-    // a title without any may have a damaged PGC.
+    // Titles kept, then those whose PGC the part table proved, then those with all their cells (a
+    // title without any may have a damaged PGC), then those whose part list reads.
     let rank = |ts: &DvdTitleSet| {
         (
             ts.titles.len(),
             ts.titles.iter().filter(|t| t.mapped).count(),
-            ts.titles
-                .iter()
-                .filter(|t| !t.truncated && !t.cells.is_empty())
-                .count(),
+            ts.titles.iter().filter(|t| t.whole()).count(),
+            ts.titles.iter().filter(|t| t.pgcs > 0).count(),
         )
     };
-    let want = (titles_info.len(), titles_info.len(), titles_info.len());
+    let all = titles_info.len();
+    let want = (all, all, all, all);
     match parse_vts_file(reader, udf, &path, &path, vts_number, titles_info) {
         Ok(ts) if rank(&ts) >= want => return Ok(ts),
         Ok(ts) => partial = Some(ts),
@@ -955,6 +966,8 @@ fn parse_vts(
             (Some(ts), _) => {
                 if rank(&ts).1 < ts.titles.len() {
                     tracing::warn!(target: "freemkv::scan", vts = vts_number, "no copy of the part table is usable; titles are matched to PGCs by position");
+                } else if ts.titles.iter().any(|t| t.pgcs == 0) {
+                    tracing::warn!(target: "freemkv::scan", vts = vts_number, "no copy of a title's part list is readable; it may start early or miss later parts");
                 }
                 if ts.titles.iter().any(|t| t.cells.is_empty()) {
                     tracing::debug!(target: "freemkv::scan", vts = vts_number, "a title has no cells in any copy of the VTS IFO");
