@@ -61,6 +61,8 @@ pub struct DtsParser {
     fed: bool,
     /// Bytes discarded outside any access unit.
     unframed: usize,
+    /// Access units lost to the buffer limit, by the track's core size; at least one each time.
+    evicted: u64,
     /// Bytes discarded since the last core of a core-only track.
     stray: usize,
     /// No core since the last gap: what is discarded is the fragment it left.
@@ -103,6 +105,7 @@ impl DtsParser {
             tally: super::dropgate::DropTally::new("dts"),
             fed: false,
             unframed: 0,
+            evicted: 0,
             stray: 0,
             behind_gap: false,
             core_seen: false,
@@ -712,6 +715,8 @@ impl CodecParser for DtsParser {
             self.no_core_below = 0;
             self.boundary = BoundaryScan::default();
             self.unframed += evicted;
+            let units = self.core_only_bytes().map_or(1, |n| (evicted / n).max(1));
+            self.evicted += units as u64;
             tracing::warn!(target: "mux", bytes = evicted, "dts: the buffer limit was reached; the oldest bytes were discarded");
         }
 
@@ -867,7 +872,7 @@ impl CodecParser for DtsParser {
     }
 
     fn lost_units(&self) -> u64 {
-        self.tally.lost_units() + self.core_only - self.core_only_edge
+        self.tally.lost_units() + self.core_only - self.core_only_edge + self.evicted
     }
 }
 

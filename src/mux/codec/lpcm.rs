@@ -443,6 +443,8 @@ impl CodecParser for LpcmParser {
                 }
                 self.drop_held(&first);
                 self.held_cut = true;
+                // Nothing ahead of the next held packet can place a block now.
+                self.early.clear();
             }
             self.keep_early(pes);
             self.held = self.early.len().checked_sub(1);
