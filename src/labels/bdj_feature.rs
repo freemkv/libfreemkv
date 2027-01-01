@@ -176,29 +176,24 @@ fn props_hint(text: &str, exists: &dyn Fn(u16) -> bool) -> Option<FeaturePlaylis
             return None;
         }
         let (key, val) = line.split_once('=')?;
-        let words = super::name_words(key);
-        let has = |set: &[&str]| words.iter().any(|w| set.contains(&w.as_str()));
-        let identity_only = words.iter().all(|w| {
-            matches!(
-                w.as_str(),
-                "feature"
-                    | "main"
-                    | "movie"
-                    | "title"
-                    | "disc"
-                    | "playlist"
-                    | "pl"
-                    | "id"
-                    | "mpls"
-                    | "file"
-            )
-        });
-        if !(identity_only && has(&["feature"])) {
+        let is = |w: &str, set: &[&str]| set.iter().any(|x| w.eq_ignore_ascii_case(x));
+        let (mut identity_only, mut feature, mut playlist) = (true, false, false);
+        for w in super::name_words(key) {
+            identity_only &= is(
+                w,
+                &[
+                    "feature", "main", "movie", "title", "disc", "playlist", "pl", "id", "mpls",
+                    "file",
+                ],
+            );
+            feature |= is(w, &["feature"]);
+            playlist |= is(w, &["playlist", "pl", "mpls"]);
+        }
+        if !(identity_only && feature) {
             return None;
         }
         let (id, locator) = playlist_number(val)?;
-        (exists(id) && (locator || has(&["playlist", "pl", "mpls"])))
-            .then(|| FeaturePlaylistHint::for_playlist(id))
+        (exists(id) && (locator || playlist)).then(|| FeaturePlaylistHint::for_playlist(id))
     })
 }
 

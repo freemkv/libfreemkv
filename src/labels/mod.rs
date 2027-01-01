@@ -174,26 +174,22 @@ impl FeaturePlaylistHint {
     }
 }
 
-// Lower-cased words of an identifier: letter runs, also split at camelCase
-// boundaries (`MainFeature_A` → main, feature, a).
-pub(crate) fn name_words(s: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    for part in s.split(|c: char| !c.is_ascii_alphabetic()) {
-        let mut word = String::new();
-        // The boundary test reads the source char: `word` holds it lower-cased.
-        let mut prev_lower = false;
-        for c in part.chars() {
-            if c.is_ascii_uppercase() && prev_lower {
-                words.push(std::mem::take(&mut word));
-            }
-            prev_lower = c.is_ascii_lowercase();
-            word.push(c.to_ascii_lowercase());
-        }
-        if !word.is_empty() {
-            words.push(word);
-        }
-    }
-    words
+// Words of an identifier, in its own case: letter runs, also split at camelCase boundaries
+// (`MainFeature_A` → Main, Feature, A).
+pub(crate) fn name_words(s: &str) -> impl Iterator<Item = &str> {
+    s.split(|c: char| !c.is_ascii_alphabetic())
+        .flat_map(|part| {
+            let mut rest = part;
+            std::iter::from_fn(move || {
+                let b = rest.as_bytes();
+                let end = (1..b.len())
+                    .find(|&i| b[i].is_ascii_uppercase() && b[i - 1].is_ascii_lowercase())
+                    .unwrap_or(b.len());
+                let (word, tail) = rest.split_at(end);
+                rest = tail;
+                (!word.is_empty()).then_some(word)
+            })
+        })
 }
 
 // The ASCII digits of `s`, in order (tolerates stray quotes/spaces/units).

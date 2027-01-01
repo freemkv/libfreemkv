@@ -2,11 +2,14 @@ use super::*;
 
 #[test]
 fn name_words_splits_camel_case_but_not_all_caps() {
-    assert_eq!(name_words("MAIN_FEATURE"), ["main", "feature"]);
-    assert_eq!(name_words("FEATURE_A"), ["feature", "a"]);
-    assert_eq!(name_words("Feature_TRAILER"), ["feature", "trailer"]);
-    assert_eq!(name_words("MainFeature_A"), ["main", "feature", "a"]);
-    assert_eq!(name_words("FeatureHD"), ["feature", "hd"]);
+    fn words(s: &str) -> Vec<&str> {
+        name_words(s).collect()
+    }
+    assert_eq!(words("MAIN_FEATURE"), ["MAIN", "FEATURE"]);
+    assert_eq!(words("FEATURE_A"), ["FEATURE", "A"]);
+    assert_eq!(words("Feature_TRAILER"), ["Feature", "TRAILER"]);
+    assert_eq!(words("MainFeature_A"), ["Main", "Feature", "A"]);
+    assert_eq!(words("FeatureHD"), ["Feature", "HD"]);
 }
 
 fn dir_entry(name: &str, is_dir: bool, entries: Vec<crate::udf::DirEntry>) -> crate::udf::DirEntry {

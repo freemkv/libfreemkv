@@ -743,3 +743,12 @@ fn an_exact_name_tie_without_durations_goes_to_the_most_audio() {
         "#;
     assert_eq!(hint_id(doc), Some(801));
 }
+
+// A name is the disc's own and may be huge: its words are read one at a time.
+#[test]
+fn a_very_long_name_is_judged_by_its_words() {
+    let mut name = "a.".repeat(1 << 20);
+    assert!(!names_feature(&name));
+    name.push_str("feature");
+    assert!(names_feature(&name));
+}

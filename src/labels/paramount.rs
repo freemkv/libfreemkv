@@ -236,8 +236,12 @@ fn names_feature(name: &str) -> bool {
         "recap",
         "sneak",
     ];
-    let words = super::name_words(name);
-    words.iter().any(|w| w == "feature") && !words.iter().any(|w| EXTRAS.contains(&w.as_str()))
+    let (mut feature, mut extra) = (false, false);
+    for w in super::name_words(name) {
+        feature |= w.eq_ignore_ascii_case("feature");
+        extra |= EXTRAS.iter().any(|x| w.eq_ignore_ascii_case(x));
+    }
+    feature && !extra
 }
 
 // A feature-selection candidate: the element text, its non-empty audio-slot
