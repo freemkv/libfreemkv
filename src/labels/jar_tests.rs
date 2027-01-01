@@ -1197,3 +1197,14 @@ fn opening_a_crafted_jar_in_place_is_bounded_too() {
             .any(|e| e.message().contains("costs too much"))
     );
 }
+
+#[test]
+fn an_open_jar_is_read_without_the_opening_limit() {
+    let zip = stored_zip_of(&[("a".to_string(), vec![0x5A; 1 << 20])]);
+    let mut jar = open_zip(Cursor::new(zip)).expect("jar");
+    for _ in 0..40 {
+        let mut entry = jar.by_index(0).expect("entry");
+        let n = std::io::copy(&mut entry, &mut std::io::sink()).expect("read");
+        assert_eq!(n, 1 << 20);
+    }
+}
