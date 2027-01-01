@@ -1032,6 +1032,7 @@ fn psi_section_ok(section: &[u8]) -> bool {
 /// Scan BD-TS data for streams by parsing PAT and PMT tables.
 /// Returns None if no valid program is found.
 pub fn scan_streams(data: &[u8]) -> Option<Vec<crate::disc::Stream>> {
+    use crate::consts::coding_type as c;
     use crate::disc::*;
 
     // Pass 1: find PMT PID from PAT (table_id 0x00 on PID 0).
@@ -1079,11 +1080,18 @@ pub fn scan_streams(data: &[u8]) -> Option<Vec<crate::disc::Stream>> {
             ((((pmt[10] & 0x0F) as usize) << 8) | pmt[11] as usize).min(end.saturating_sub(12));
         let mut pos = 12 + prog_info_len;
         let mut heads = None;
+        let mut has_base = false;
+        let mut mvc_pids: Vec<u16> = Vec::new();
 
         while pos + 5 <= end {
             let stream_type = pmt[pos];
             let es_pid = (((pmt[pos + 1] & 0x1F) as u16) << 8) | pmt[pos + 2] as u16;
             let es_info_len = (((pmt[pos + 3] & 0x0F) as usize) << 8) | pmt[pos + 4] as usize;
+            match stream_type {
+                c::H264 => has_base = true,
+                c::H264_MVC => mvc_pids.push(es_pid),
+                _ => {}
+            }
 
             // PMTs may also carry ISO/IEC 13818-1 audio stream types that are
             // absent from Blu-ray's STN table. Keep that distinction local to TS.
@@ -1095,6 +1103,7 @@ pub fn scan_streams(data: &[u8]) -> Option<Vec<crate::disc::Stream>> {
                     .flatten()
             };
             let codec = match stream_type {
+                0x01 => Codec::Mpeg1,
                 // MPEG-1/2 audio covers Layers I-III; only the ES says which.
                 0x03 | 0x04 if head().and_then(|h| h.1) == Some(AudioSync::Layer(3)) => Codec::Mp3,
                 0x03 | 0x04 => Codec::Mp2,
@@ -1118,6 +1127,7 @@ pub fn scan_streams(data: &[u8]) -> Option<Vec<crate::disc::Stream>> {
                     let resolution = match codec {
                         Codec::Hevc => Resolution::R2160p,
                         Codec::Mpeg2 => Resolution::R1080i,
+                        Codec::Mpeg1 => Resolution::Unknown,
                         _ => Resolution::R1080p,
                     };
                     Some(Stream::Video(VideoStream {
@@ -1140,7 +1150,8 @@ pub fn scan_streams(data: &[u8]) -> Option<Vec<crate::disc::Stream>> {
                     channels: AudioChannels::Surround51,
                     language: "und".into(),
                     sample_rate: SampleRate::S48,
-                    secondary: false,
+                    // BD-ROM's secondary audio stream types.
+                    secondary: matches!(stream_type, c::AC3_PLUS_SECONDARY | c::DTS_HD_SECONDARY),
                     purpose: crate::disc::LabelPurpose::Normal,
                     label: Default::default(),
                 })),
@@ -1167,6 +1178,17 @@ pub fn scan_streams(data: &[u8]) -> Option<Vec<crate::disc::Stream>> {
                 streams.push(s);
             }
             pos += 5 + es_info_len;
+        }
+        // stream_type 0x20 beside an H.264 base is its MVC dependent view.
+        if has_base {
+            for s in &mut streams {
+                if let Stream::Video(v) = s
+                    && mvc_pids.contains(&v.pid)
+                {
+                    v.secondary = true;
+                    v.label = MVC_DEPENDENT_LABEL.into();
+                }
+            }
         }
     }
 
