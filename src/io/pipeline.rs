@@ -514,6 +514,11 @@ impl<I: Send + 'static, R: Send + 'static> Pipeline<I, R> {
         self.failed.load(Ordering::Acquire)
     }
 
+    // The consumer failed or its thread ended: nothing more will be taken.
+    pub(crate) fn consumer_gone(&self) -> bool {
+        self.consumer_failed() || self.handle.is_finished()
+    }
+
     /// Push one item. Blocks if the channel is full — that's the
     /// back-pressure the whole primitive exists to provide. Returns
     /// the item back if the consumer thread is gone (panicked or

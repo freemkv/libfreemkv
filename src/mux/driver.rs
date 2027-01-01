@@ -14,7 +14,7 @@ use crate::decrypt::DecryptKeys;
 use crate::disc::DiscTitle;
 use crate::error::Error;
 use crate::event::Event;
-use crate::halt::Halt;
+use crate::halt::{Halt, WAIT_SLICE};
 use crate::io::FlushProgress;
 use crate::io::pipeline::{Flow, Pipeline, Sink, WRITE_PIPELINE_DEPTH};
 use crate::pes::{CountingStream, PesFrame, PesSink, PesSource};
@@ -36,6 +36,7 @@ pub(crate) fn url_medium(parsed: &StreamUrl) -> Medium {
 
 // Ceiling on bytes buffered while waiting for `headers_ready()`, so a damaged title whose
 // `codec_private` never resolves fails fast instead of OOM-killing the process.
+// Also the most bytes queued for the write side.
 pub(crate) const HEADER_BUFFER_CAP_BYTES: usize = 512 * 1024 * 1024;
 
 /// Tuning / behaviour knobs for a mux run.
@@ -949,10 +950,24 @@ fn drive_mux_with(
         last_call: None,
         sent: None,
     };
-    // Buffered header frames first, in order.
+    // Frames are counted by their bytes from here until the consumer drops them.
+    let queued = Arc::new(AtomicU64::new(0));
+    let wrap = |frame: PesFrame| {
+        let cost = buffered_cost(&frame) as u64;
+        queued.fetch_add(cost, Ordering::AcqRel);
+        Queued {
+            frame,
+            _held: HeldBytes {
+                queued: queued.clone(),
+                cost,
+            },
+        }
+    };
+
+    // Buffered header frames first, in order. They are in memory already: no wait for room.
     for frame in buffered {
         late.sent(frame.track);
-        if pipe.send_with_halt(frame, halt, deadline).is_err() {
+        if pipe.send_with_halt(wrap(frame), halt, deadline).is_err() {
             interrupted = true;
             send_timed_out = !halt.is_cancelled() && !pipe.consumer_failed();
             break;
@@ -980,7 +995,10 @@ fn drive_mux_with(
                         collect_late_configs(&*stream, &mut late.waiting, &late_configs);
                     }
                     late.sent(frame.track);
-                    if pipe.send_with_halt(frame, halt, deadline).is_err() {
+                    let cost = buffered_cost(&frame) as u64;
+                    if !wait_for_bytes(&pipe, &queued, cost, halt)
+                        || pipe.send_with_halt(wrap(frame), halt, deadline).is_err()
+                    {
                         interrupted = true;
                         send_timed_out = !halt.is_cancelled() && !pipe.consumer_failed();
                         break;
@@ -1249,6 +1267,46 @@ fn open_output(
     dest?.open_with_default_audio(title, source, Some(&flush), default_audio_language)
 }
 
+// A frame on its way to the write consumer. Its bytes count as queued until it is dropped,
+// whether it was written, or discarded by a consumer that failed.
+struct Queued {
+    frame: PesFrame,
+    _held: HeldBytes,
+}
+
+struct HeldBytes {
+    queued: Arc<AtomicU64>,
+    cost: u64,
+}
+
+impl Drop for HeldBytes {
+    fn drop(&mut self) {
+        self.queued.fetch_sub(self.cost, Ordering::AcqRel);
+    }
+}
+
+// Wait until `cost` more bytes fit the queue; a frame always goes into an empty one.
+// False on a Stop.
+fn wait_for_bytes<R: Send + 'static>(
+    pipe: &Pipeline<Queued, R>,
+    queued: &AtomicU64,
+    cost: u64,
+    halt: &Halt,
+) -> bool {
+    loop {
+        let now = queued.load(Ordering::Acquire);
+        if now == 0
+            || now.saturating_add(cost) <= HEADER_BUFFER_CAP_BYTES as u64
+            || pipe.consumer_gone()
+        {
+            return true;
+        }
+        if halt.wait(WAIT_SLICE).is_err() {
+            return false;
+        }
+    }
+}
+
 // What the write consumer hands back once the container is finalised.
 struct SinkClose {
     bytes: u64,
@@ -1329,10 +1387,12 @@ impl WriteSink {
     }
 }
 
-impl Sink<PesFrame> for WriteSink {
+impl Sink<Queued> for WriteSink {
     type Output = SinkClose;
 
-    fn apply(&mut self, frame: PesFrame) -> Result<Flow, Error> {
+    fn apply(&mut self, queued: Queued) -> Result<Flow, Error> {
+        // `_held` keeps the bytes counted until the write has returned.
+        let Queued { frame, _held } = queued;
         self.apply_late_configs()?;
         self.output.write_owned(frame).map_err(Error::from)?;
         self.bytes
