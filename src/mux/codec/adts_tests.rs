@@ -2320,3 +2320,18 @@ fn discontinuity_drops_partial_frame_and_reanchors() {
     assert_eq!(frames[0].source, fresh.source);
     assert!(frames[0].discontinuity);
 }
+
+// A source clock that restarts, far back or behind a flagged gap, is followed.
+#[test]
+fn a_clock_restart_is_followed() {
+    for (first, then, flagged) in [(270_000_000, 0, false), (1_080_000, 900_000, true)] {
+        let mut seed = 211;
+        let mut p = AdtsParser::new();
+        p.parse(&make_pes(frame48(&mut seed, 300), Some(first)));
+        let two = [frame48(&mut seed, 300), frame48(&mut seed, 300)].concat();
+        let mut pes = make_pes(two, Some(then));
+        pes.discontinuity = flagged;
+        let f = p.parse(&pes);
+        assert_eq!(pts(&f), [pts_to_ns(then), pts_to_ns(then) + D48]);
+    }
+}

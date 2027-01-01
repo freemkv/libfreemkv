@@ -1424,10 +1424,10 @@ fn a_held_access_unit_is_not_rescanned_from_its_first_frame_every_packet() {
     );
 }
 
-// A concealed gap must drop the HELD access unit, not just the byte buffer: its offsets
-// describe the pre-gap bytes and must not be applied to the unrelated post-gap ones.
+// A gap ends the HELD access unit: it is emitted whole, and its offsets are never applied
+// to post-gap bytes.
 #[test]
-fn a_discontinuity_drops_the_held_access_unit_with_its_bytes() {
+fn a_discontinuity_ends_the_held_access_unit() {
     let mut parser = Ac3Parser::new();
 
     // Open an access unit and extend it, so a HeldAu exists describing
@@ -1451,19 +1451,13 @@ fn a_discontinuity_drops_the_held_access_unit_with_its_bytes() {
     // held unit's bytes, so a stale HeldAu indexes past its end.
     let mut gap = make_eac3_pes(eac3_substream_frame(0, 0));
     gap.discontinuity = true;
-    let _ = parser.parse(&gap);
+    let pre = parser.parse(&gap);
+    let lens: Vec<usize> = pre.iter().map(|f| f.data.len()).collect();
+    assert_eq!(lens, [9 * 256], "the held unit comes out at the gap");
 
-    // Whatever comes out, nothing may carry pre-gap bytes: the truncated
-    // unit was dropped, so the only access unit that can be emitted is the
-    // one opened after the gap.
     let out = parser.flush();
-    let total: usize = out.iter().map(|f| f.data.len()).sum();
-    assert!(
-        total <= 256,
-        "a post-gap access unit must not be spliced onto the 9 frames held \
-             before the gap; got {total} bytes across {} frame(s)",
-        out.len()
-    );
+    let lens: Vec<usize> = out.iter().map(|f| f.data.len()).collect();
+    assert_eq!(lens, [256], "no post-gap byte joins a pre-gap one");
 }
 
 // An access unit that keeps gaining substreams past MAX_AC3_BUF is dropped WITH its held
@@ -1626,4 +1620,121 @@ fn an_access_unit_in_a_later_pes_adopts_its_pts_over_the_cadence() {
     let f2 = parser.parse(&pes(180_000));
     assert_eq!(f2.len(), 1);
     assert_eq!(f2[0].pts_ns, pts_to_ns(180_000));
+}
+
+fn ac3_pes(data: Vec<u8>, pts: Option<i64>) -> PesPacket {
+    PesPacket {
+        pts,
+        ..make_eac3_pes(data)
+    }
+}
+
+fn parse_all(packets: Vec<PesPacket>) -> (Ac3Parser, Vec<Frame>) {
+    let mut parser = Ac3Parser::new();
+    let mut frames = Vec::new();
+    for p in packets {
+        frames.extend(parser.parse(&p));
+    }
+    frames.extend(parser.flush());
+    (parser, frames)
+}
+
+// A dependent substream in the PES after its core still joins it.
+#[test]
+fn a_dependent_in_the_next_pes_joins_its_core() {
+    let core = || make_ac3_frame(0, 2);
+    let dep = || make_eac3_frame(1, 0, 96);
+    let (_, f) = parse_all(vec![
+        ac3_pes(core(), Some(90_000)),
+        ac3_pes(dep(), Some(90_000)),
+        ac3_pes(core(), Some(92_880)),
+        ac3_pes(dep(), Some(92_880)),
+        ac3_pes(core(), Some(95_760)),
+    ]);
+    let lens: Vec<usize> = f.iter().map(|f| f.data.len()).collect();
+    assert_eq!(lens, [160, 256, 160]);
+    let pts: Vec<i64> = f.iter().map(|f| f.pts_ns).collect();
+    assert_eq!(
+        pts,
+        [pts_to_ns(90_000), pts_to_ns(92_880), pts_to_ns(95_760)]
+    );
+}
+
+// A frame cut short fails its CRC; the good frame starting inside its declared size survives.
+#[test]
+fn a_cut_frame_does_not_swallow_the_next_one() {
+    let k = make_ac3_frame(0, 30); // 1792 bytes
+    let (m, m2) = (k.clone(), k.clone());
+    let mut second = vec![0x55u8; 300];
+    second.extend_from_slice(&m[..1715]);
+    let mut third = m[1715..].to_vec();
+    third.extend_from_slice(&m2);
+    let (parser, f) = parse_all(vec![
+        ac3_pes(k[..1000].to_vec(), Some(90_000)),
+        ac3_pes(second, Some(95_760)),
+        ac3_pes(third, Some(98_640)),
+    ]);
+    let lens: Vec<usize> = f.iter().map(|f| f.data.len()).collect();
+    assert_eq!(lens, [1792, 1792]);
+    let pts: Vec<i64> = f.iter().map(|f| f.pts_ns).collect();
+    assert_eq!(pts, [pts_to_ns(95_760), pts_to_ns(98_640)]);
+    assert_eq!(parser.dropped_frames(), 1);
+}
+
+#[test]
+fn a_straddling_first_frame_takes_its_pes_pts() {
+    let frame = make_ac3_frame(0, 2);
+    let (_, f) = parse_all(vec![
+        ac3_pes(frame[..80].to_vec(), Some(90_000)),
+        ac3_pes(frame[80..].to_vec(), None),
+    ]);
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].pts_ns, 1_000_000_000);
+}
+
+#[test]
+fn a_straddling_unit_after_a_held_one_takes_its_pes_pts() {
+    let frame = make_eac3_frame(0, 0, 160);
+    let (_, f) = parse_all(vec![
+        ac3_pes(frame.clone(), Some(90_000)),
+        ac3_pes(frame[..80].to_vec(), Some(180_000)),
+        ac3_pes(frame[80..].to_vec(), None),
+    ]);
+    let pts: Vec<i64> = f.iter().map(|f| f.pts_ns).collect();
+    assert_eq!(pts, [pts_to_ns(90_000), pts_to_ns(180_000)]);
+}
+
+// A frame whose header is damaged leaves a counted silence of its length.
+#[test]
+fn a_damaged_header_costs_one_counted_slot() {
+    let good = || make_ac3_frame(0, 2);
+    let mut bad_size = good();
+    bad_size[4] = 0xC0;
+    let mut bad_sync = good();
+    bad_sync[..2].copy_from_slice(&[0, 0]);
+    let base = pts_to_ns(90_000);
+    for bad in [&bad_size, &bad_sync] {
+        let data = [good(), bad.clone(), good()].concat();
+        let (parser, f) = parse_all(vec![ac3_pes(data, Some(90_000))]);
+        let pts: Vec<i64> = f.iter().map(|f| f.pts_ns).collect();
+        assert_eq!(pts, [base, base + 64_000_000]);
+        assert_eq!(parser.dropped_frames(), 1);
+        assert_eq!(parser.dropped_duration_ns(), 32_000_000);
+    }
+    // The PES timestamp belongs to the lost frame: the survivor follows one slot later.
+    let (parser, f) = parse_all(vec![
+        ac3_pes(good(), Some(90_000)),
+        ac3_pes([bad_size, good()].concat(), Some(92_880)),
+    ]);
+    assert_eq!(f.len(), 2);
+    assert_eq!(f[1].pts_ns, pts_to_ns(92_880) + 32_000_000);
+    assert_eq!(parser.dropped_frames(), 1);
+}
+
+#[test]
+fn junk_after_a_held_unit_closes_it() {
+    let mut data = make_eac3_frame(0, 0, 160);
+    data.extend_from_slice(&[0u8; 300]);
+    let mut parser = Ac3Parser::new();
+    assert_eq!(parser.parse(&ac3_pes(data, Some(90_000))).len(), 1);
 }

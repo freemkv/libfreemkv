@@ -809,3 +809,20 @@ fn measured_drop_duration_is_reported_by_the_parser() {
     assert!(p.dropped_frames() >= 1);
     assert!(p.dropped_duration_ns() > 0, "the timestamp gap is measured");
 }
+
+// A stream joined mid-frame, whose first header runs past the packet, waits for that frame.
+#[test]
+fn a_first_header_running_past_the_packet_is_waited_for() {
+    let mut f = mpa(3, 2, 14, 1, 0, 0);
+    f.resize(1152, 0);
+    let mut first = vec![0x11u8; 900];
+    first.extend_from_slice(&f[..1110]);
+    let second = [&f[1110..], &f[..]].concat();
+    let mut p = MpegAudioParser::new();
+    assert!(p.parse(&make_pes(first, Some(90_000))).is_empty());
+    let got = p.parse(&make_pes(second, Some(92_160)));
+    assert_eq!(got.len(), 2);
+    assert!(got.iter().all(|g| g.data == f));
+    assert_eq!(got[0].pts_ns, 1_000_000_000);
+    assert_eq!(got[1].pts_ns, 1_024_000_000);
+}

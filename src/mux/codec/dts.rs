@@ -616,11 +616,20 @@ fn first_core_candidate(buf: &[u8], from: usize) -> Option<usize> {
     None
 }
 
+// Test-only count of bytes `find_sync` searched, pinning the resync work bound.
+#[cfg(test)]
+thread_local! {
+    static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn find_sync(data: &[u8], pattern: &[u8; 4]) -> Option<usize> {
     if data.len() < 4 {
         return None;
     }
-    (0..=data.len() - 4).find(|&i| data[i..i + 4] == *pattern)
+    let found = (0..=data.len() - 4).find(|&i| data[i..i + 4] == *pattern);
+    #[cfg(test)]
+    SCANNED.with(|c| c.set(c.get() + found.map_or(data.len(), |i| i + 1)));
+    found
 }
 
 /// Result of scanning for the next valid core sync that closes an access unit.
