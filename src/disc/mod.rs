@@ -1353,8 +1353,8 @@ fn range_chapter(lba: u32, title: &DiscTitle) -> (Option<u32>, Option<f64>) {
 /// rendered drilldown ([`crate::progress::LocatedProgress`]) a client draws.
 /// `raw` is the mapfile's `(byte_pos, byte_len)` set for whichever statuses
 /// the caller cares about (the live "Maybe" set, or terminal `Unreadable`).
-/// Sorted largest-movie-time first and capped at 50; `truncated` reports the
-/// overflow. `bps` (title bytes/sec) is derived from the title so callers
+/// Sorted by movie time inside the title, then by size, and capped at 50; `truncated`
+/// reports the overflow. `bps` (title bytes/sec) is derived from the title so callers
 /// don't thread it. Single place range→chapter/time annotation happens.
 pub fn locate_ranges(raw: &[(u64, u64)], title: &DiscTitle) -> crate::progress::LocatedProgress {
     use crate::consts::MILLIS_PER_SEC;
@@ -1366,18 +1366,43 @@ pub fn locate_ranges(raw: &[(u64, u64)], title: &DiscTitle) -> crate::progress::
         0.0
     };
     let num_ranges = raw.len() as u32;
-    let mut ranges: Vec<LocatedRange> = raw
+    let ms = |bytes: u64| {
+        if bps > 0.0 {
+            bytes as f64 * MILLIS_PER_SEC / bps
+        } else {
+            0.0
+        }
+    };
+    // Movie time is what of a range lies in the title: menus and extras have none. A title
+    // with no extents cannot say, so a range counts whole there.
+    let unmapped = title.extents.is_empty();
+    let mut sized: Vec<(u64, u64, u64)> = raw
         .iter()
-        .map(|(pos, size)| {
+        .map(|&(pos, size)| {
+            let inside = if unmapped {
+                size
+            } else {
+                bytes_bad_in_title(title, &[(pos, size)])
+            };
+            (inside, pos, size)
+        })
+        .collect();
+    let inside = if unmapped {
+        0
+    } else {
+        sized.iter().fold(0u64, |sum, r| sum.saturating_add(r.0))
+    };
+    sized.sort_by(|a, b| (b.0, b.2).cmp(&(a.0, a.2)));
+    let largest_gap_ms = sized.first().map_or(0.0, |r| ms(r.0));
+    let truncated = sized.len().saturating_sub(MAX_LOCATED) as u32;
+    sized.truncate(MAX_LOCATED);
+    let ranges: Vec<LocatedRange> = sized
+        .iter()
+        .map(|&(bytes, pos, size)| {
             let lba = pos / SECTOR_BYTES_U64;
             let count = (size / SECTOR_BYTES_U64) as u32;
-            let duration_ms = if bps > 0.0 {
-                (*size as f64) / bps * MILLIS_PER_SEC
-            } else {
-                0.0
-            };
             // A range that starts outside the title is placed where it first enters it.
-            let end = pos.saturating_add(*size).div_ceil(SECTOR_BYTES_U64);
+            let end = pos.saturating_add(size).div_ceil(SECTOR_BYTES_U64);
             let first = u32::try_from(lba).ok();
             let at = first
                 .filter(|&l| byte_offset_in_title(l, title).is_some())
@@ -1392,32 +1417,17 @@ pub fn locate_ranges(raw: &[(u64, u64)], title: &DiscTitle) -> crate::progress::
             LocatedRange {
                 lba,
                 count,
-                duration_ms,
+                duration_ms: ms(bytes),
                 chapter,
                 time_offset_secs,
             }
         })
         .collect();
-    ranges.sort_by(|a, b| {
-        b.duration_ms
-            .partial_cmp(&a.duration_ms)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    let largest_gap_ms = ranges.first().map(|r| r.duration_ms).unwrap_or(0.0);
-    let truncated = ranges.len().saturating_sub(MAX_LOCATED) as u32;
-    ranges.truncate(MAX_LOCATED);
-    // At-risk movie time = duration of the ranges that intersect the title
-    // extents (the others are menus/extras → no movie impact).
-    let main_at_risk_ms = if bps > 0.0 {
-        bytes_bad_in_title(title, raw) as f64 * MILLIS_PER_SEC / bps
-    } else {
-        0.0
-    };
     LocatedProgress {
         ranges,
         num_ranges,
         truncated,
-        main_at_risk_ms,
+        main_at_risk_ms: ms(inside),
         largest_gap_ms,
     }
 }

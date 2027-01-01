@@ -44,8 +44,9 @@ pub struct LocatedRange {
     pub lba: u64,
     /// Length of the range in sectors.
     pub count: u32,
-    /// Movie time this range spans, in milliseconds (range bytes ÷ title
-    /// bytes/sec). Used to sort the drilldown and size the "largest gap".
+    /// Movie time this range spans, in milliseconds (its bytes inside the title ÷ title
+    /// bytes/sec); 0 for a range outside the title, the whole range for a title without
+    /// extents. Used to sort the drilldown and size the "largest gap".
     pub duration_ms: f64,
     /// 1-based chapter the range falls in, if it lands inside the title.
     pub chapter: Option<u32>,
