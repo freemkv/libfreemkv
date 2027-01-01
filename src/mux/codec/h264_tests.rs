@@ -1756,22 +1756,21 @@ fn avcc_main_profile_no_extension_bytes() {
     );
 }
 
-// `SpsReader::read_bits` shifts each new bit into the low end
+// `BitReader::read_bits` shifts each new bit into the low end
 // (`val << 1 | bit`); pins the direction against a `<<` -> `>>` typo.
 #[test]
 fn sps_reader_read_bits_builds_value_msb_first() {
     // 0b1011_0000 read 4 bits MSB-first -> 0b1011 = 11.
-    let mut r = super::SpsReader::new(&[0b1011_0000]);
+    let mut r = super::BitReader::new(&[0b1011_0000]);
     assert_eq!(r.read_bits(4), Some(0b1011));
 }
 
-// `SpsReader::read_ue`'s truncation guard is `leading_zeros > 31`: the
-// longest legal code must decode, not abort. Mirrors `BitReader` in
-// `startcode.rs`; kept separate since `SpsReader` is unshared.
+// `BitReader::read_ue`'s truncation guard is `leading_zeros > 31`: the
+// longest legal code must decode, not abort.
 #[test]
 fn sps_reader_read_ue_thirty_one_leading_zeros_is_still_valid() {
     let data = [0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00];
-    let mut r = super::SpsReader::new(&data);
+    let mut r = super::BitReader::new(&data);
     assert_eq!(r.read_ue(), Some(u32::MAX >> 1));
 }
 
@@ -1872,14 +1871,14 @@ fn info_of(profile: u8, level: u8, bits: &str) -> Option<SpsDtsInfo> {
 fn sps_reader_signed_exp_golomb() {
     for (k, want) in [(0, 0), (1, 1), (2, -1), (3, 2), (4, -2), (5, 3), (6, -3)] {
         let bytes = bits_to_bytes(&ue_bits(k));
-        let mut r = SpsReader::new(&bytes);
+        let mut r = BitReader::new(&bytes);
         assert_eq!(r.read_se(), Some(want), "code_num {k}");
     }
 }
 
 #[test]
 fn sps_reader_reads_msb_first_across_bytes() {
-    let mut r = SpsReader::new(&[0xA5, 0x0F]);
+    let mut r = BitReader::new(&[0xA5, 0x0F]);
     assert_eq!(r.read_bits(4), Some(0xA));
     assert_eq!(r.read_bits(8), Some(0x50));
     assert_eq!(r.read_bits(4), Some(0xF));
@@ -1891,7 +1890,7 @@ fn scaling_list_stops_at_a_zero_next_scale() {
     // delta -8 from 8 makes next_scale 0: the other entries are not coded.
     let bits = format!("{}1", se_bits(-8));
     let bytes = bits_to_bytes(&bits);
-    let mut r = SpsReader::new(&bytes);
+    let mut r = BitReader::new(&bytes);
     skip_scaling_list(&mut r, 3).unwrap();
     assert_eq!(
         r.read_bit(),
@@ -1901,13 +1900,13 @@ fn scaling_list_stops_at_a_zero_next_scale() {
     // +1 then -9 returns next_scale to 0 on the second entry.
     let bits = format!("{}{}1", se_bits(1), se_bits(-9));
     let bytes = bits_to_bytes(&bits);
-    let mut r = SpsReader::new(&bytes);
+    let mut r = BitReader::new(&bytes);
     skip_scaling_list(&mut r, 3).unwrap();
     assert_eq!(r.read_bit(), Some(1));
     // Non-zero deltas read every entry.
     let bits = format!("{}0", "1".repeat(4));
     let bytes = bits_to_bytes(&bits);
-    let mut r = SpsReader::new(&bytes);
+    let mut r = BitReader::new(&bytes);
     skip_scaling_list(&mut r, 4).unwrap();
     assert_eq!(r.read_bit(), Some(0));
 }
