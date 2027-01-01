@@ -103,6 +103,8 @@ pub struct MpgSink<W: Write + Send> {
     title: DiscTitle,
     route: Vec<Option<usize>>,
     outs: Vec<Out>,
+    // Per output track: a frame was written.
+    kept: Vec<bool>,
     buffers: Vec<BufferSpec>,
     video_out: usize,
     deriver: DtsDeriver,
@@ -341,6 +343,7 @@ impl<W: Write + Send> MpgSink<W> {
                 })
                 .collect(),
             route,
+            kept: vec![false; outs.len()],
             outs,
             buffers,
             video_out,
@@ -766,7 +769,17 @@ impl<W: Write + Send> PesSink for MpgSink<W> {
         if self.unkeyed > 0 && !self.armed {
             out.push(self.outs[self.video_out].track);
         }
+        // Every frame fell outside the clip marks.
+        if self.finished {
+            let emptied = (self.outs.iter().zip(&self.kept)).filter(|(o, kept)| {
+                !**kept
+                    && !matches!(o.kind, OutKind::Private(PrivateKind::Subpicture))
+                    && self.timeline.dropped_for(&[o.track]) > 0
+            });
+            out.extend(emptied.map(|(o, _)| o.track));
+        }
         out.sort_unstable();
+        out.dedup();
         out
     }
 }
@@ -810,6 +823,7 @@ impl<W: Write + Send> MpgSink<W> {
         note_time(&mut self.low, (rel, out), |a, b| a < b);
         note_time(&mut self.high, (rel, out), |a, b| a > b);
         self.frames += 1;
+        self.kept[out] = true;
         if is_video {
             self.armed = true;
             let mut data = owned.take().unwrap_or_else(|| frame.data.clone());
