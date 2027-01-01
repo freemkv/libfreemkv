@@ -321,9 +321,9 @@ fn keyless_ring(
         .then(|| crate::keys::KeyRing::keyless_for(title, format))
 }
 
-// A live mux off a drive session: the set's readers when keyed; else the session's own
-// CSS/clear keys, and a keyless set for an AACS disc, its key file read or not (HD DVD
-// refuses up front).
+// A live mux off a drive session: the set's readers when keyed; else the session's own CSS/clear
+// keys, and a keyless set for an AACS disc, its key file read or not. An HD DVD refuses up front,
+// or at its first encrypted pack when its key file was not read.
 fn session_pes(
     session: &mut DiscSession,
     set: Option<&crate::keys::KeyRing>,
