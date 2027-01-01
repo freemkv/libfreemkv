@@ -606,10 +606,13 @@ pub(crate) fn acquire(
     })
 }
 
-// A fresh `Inner` for an AACS set, filled by the caller with the disc identity.
-fn aacs_inner(run: &Run) -> Inner {
+// A fresh `Inner` for an AACS set with the evidence's facts, filled by the caller with the disc
+// identity.
+fn aacs_inner(ev: &KeyEvidence, run: &Run) -> Inner {
     let mut inner = Inner::empty();
     inner.aacs = true;
+    inner.no_stream_files = ev.no_stream_files;
+    inner.hidden_streams = ev.hidden_streams;
     inner.pool = run.pool.clone();
     inner
 }
@@ -783,9 +786,7 @@ fn resolve_one_unit(
         samples = samples.len(),
         "one CPS unit declared: every piece keyed by the key that opens the main title"
     );
-    let mut inner = aacs_inner(run);
-    inner.no_stream_files = ev.no_stream_files;
-    inner.hidden_streams = ev.hidden_streams;
+    let mut inner = aacs_inner(ev, run);
     let forensic = match layout {
         None => None,
         Some(l) => Some(resolve_forensic(sampler, l, seed, run, ev.container)?),
@@ -901,9 +902,7 @@ fn resolve_per_unit(
         {
             if all_clear {
                 tracing::info!(target: "freemkv::keys", pieces = ps.len(), "content and forensic segments in the clear: no key source asked");
-                let mut inner = aacs_inner(run);
-                inner.no_stream_files = ev.no_stream_files;
-                inner.hidden_streams = ev.hidden_streams;
+                let mut inner = aacs_inner(ev, run);
                 build(&mut inner, ps, None, None, run, Vec::new());
                 return Ok(Some(inner));
             }
@@ -1059,9 +1058,7 @@ fn resolve_per_unit(
         pieces = ps.len(),
         "each piece keyed by the key that opens its sampled units"
     );
-    let mut inner = aacs_inner(run);
-    inner.no_stream_files = ev.no_stream_files;
-    inner.hidden_streams = ev.hidden_streams;
+    let mut inner = aacs_inner(ev, run);
     let forensic = match layout {
         None => None,
         Some(l) => Some(resolve_forensic(sampler, l, seed, run, ev.container)?),
@@ -1182,9 +1179,7 @@ fn decide(
                 ..p
             })
             .collect();
-        let mut inner = aacs_inner(run);
-        inner.no_stream_files = ev.no_stream_files;
-        inner.hidden_streams = ev.hidden_streams;
+        let mut inner = aacs_inner(ev, run);
         build(&mut inner, ps, None, None, run, Vec::new());
         return Ok(inner);
     }
@@ -1271,9 +1266,7 @@ fn resolve_hddvd(
     if proven.is_empty() {
         tracing::warn!(target: "freemkv::keys", who = origin, "no decrypted HD DVD pack could be checked: keys applied unproven");
     }
-    let mut inner = aacs_inner(run);
-    inner.no_stream_files = ev.no_stream_files;
-    inner.hidden_streams = ev.hidden_streams;
+    let mut inner = aacs_inner(ev, run);
     inner.best_effort = proven.is_empty();
     inner.pool = keys.held.iter().map(|k| k.key).collect();
     inner.key_nums = keys.held.iter().map(|k| k.num).collect();
@@ -1759,9 +1752,7 @@ fn resolve_bd(
     }
     apply_single_unit_rule(run, &mut ps, n_decl, layout.is_some())?;
     refuse_keyless(ev, run, &mut ps, layout.is_some(), disc_hash)?;
-    let mut inner = aacs_inner(run);
-    inner.no_stream_files = ev.no_stream_files;
-    inner.hidden_streams = ev.hidden_streams;
+    let mut inner = aacs_inner(ev, run);
     // Step 6 (continued): forensic keys, reused from the seed or anchored once.
     let forensic = match layout {
         None => None,
