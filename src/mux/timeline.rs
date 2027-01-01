@@ -146,11 +146,24 @@ struct TrimRefs {
     key_ns: Option<i64>,
     /// A leading reference picture was not kept: later leading pictures go too.
     lead_broken: bool,
+    /// A lost reference whose time names no side of the keyframe.
+    unsided: bool,
 }
 
 impl TrimRefs {
     // Decide a picture (decode order) the marks `placed`; true keeps it.
     fn admit(&mut self, raw_ns: i64, placed: bool, pic: SeamPic) -> bool {
+        let leading = !pic.keyframe && self.key_ns.is_some_and(|k| raw_ns < k);
+        let behind = self.key_ns.map_or(0, |k| k.saturating_sub(raw_ns));
+        let sideless = leading && !placed && behind > DISCONTINUITY_BACKSTEP_NS;
+        // The next picture names the side; after the last leading picture that errs towards dropping.
+        if !sideless && std::mem::take(&mut self.unsided) {
+            if leading {
+                self.lead_broken = true;
+            } else {
+                self.broken = true;
+            }
+        }
         if pic.keyframe {
             let closed = pic.coding.is_some_and(|c| c.closed_gop());
             self.resumed_at = (self.broken && !closed).then_some(raw_ns);
@@ -158,16 +171,18 @@ impl TrimRefs {
             self.key_ns = Some(raw_ns);
             self.lead_broken = false;
         }
-        let leading = !pic.keyframe && self.key_ns.is_some_and(|k| raw_ns < k);
         let keep =
             placed && !self.broken && !(leading && (self.resumed_at.is_some() || self.lead_broken));
         // Unknown coding may be a reference; an MPEG-2 B-picture never is.
         let referenced = pic.coding.is_none_or(|c| c.may_be_referenced());
-        if !keep && !leading && referenced {
-            self.broken = true;
-        }
-        if !keep && leading && referenced {
-            self.lead_broken = true;
+        if !keep && referenced {
+            if sideless {
+                self.unsided = true;
+            } else if leading {
+                self.lead_broken = true;
+            } else {
+                self.broken = true;
+            }
         }
         keep
     }
@@ -500,7 +515,7 @@ impl SeamPlan {
         let placed = self.place(raw_ns, track, has_reorder, src_byte);
         // A lost leading reference costs the leading pictures behind it, up to the next keyframe.
         let refs = &self.cursors[track].refs;
-        let was_broken = refs.broken || (refs.lead_broken && !pic.keyframe);
+        let was_broken = refs.broken || refs.unsided || (refs.lead_broken && !pic.keyframe);
         let keep = self.cursors[track]
             .refs
             .admit(raw_ns, placed.is_some(), pic);
