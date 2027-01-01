@@ -77,7 +77,8 @@ pub struct WritebackFile {
     ops: Arc<dyn FlushOps>,
     timing: FlushTiming,
     halt: Option<Halt>,
-    /// A size hint reserved extents past EOF on a local FS; released at `sync_all` or drop.
+    /// A size hint reserved extents past EOF, and not on a network folder; released at
+    /// `sync_all` or drop.
     hinted: bool,
     // A final flush failed: the drive may be stalled, so the reservation stays.
     sync_failed: bool,
@@ -282,21 +283,30 @@ impl WritebackFile {
         Ok(w)
     }
 
-    // Release the reservation past EOF; `hinted` is set only on a detected local FS. Skipped
-    // once degraded, failed or mid-flush: the setattr could then be a halt-blind wait. A
-    // failure only warns.
-    fn release_reservation(&mut self) {
+    // Release the reservation past EOF; `hinted` is set only off network folders. Skipped
+    // once degraded, failed or mid-flush: the setattr could then be a halt-blind wait.
+    // A failure only warns, unless it left the file with another length.
+    fn release_reservation(&mut self) -> io::Result<()> {
         let quiet = self.flusher.as_ref().is_none_or(Flusher::idle);
         let clean = quiet
             && !self.sync_failed
             && self.pipeline.trims_cheaply()
             && self.check_writeback().is_ok();
         if !std::mem::take(&mut self.hinted) || !clean {
-            return;
+            return Ok(());
         }
-        if let Err(e) = (self.release)(&self.file) {
-            tracing::warn!(target: "mux", error = %e, "WritebackFile size-hint reservation kept");
+        let before = self.file.metadata().map(|m| m.len());
+        let Err(e) = (self.release)(&self.file) else {
+            return Ok(());
+        };
+        let after = self.file.metadata().map(|m| m.len());
+        if let (Ok(a), Ok(b)) = (&before, &after)
+            && a != b
+        {
+            return Err(e);
         }
+        tracing::warn!(target: "mux", error = %e, "WritebackFile size-hint reservation kept");
+        Ok(())
     }
 
     /// Set the file's length; call before [`sync_all`](Self::sync_all), which makes it durable.
@@ -344,12 +354,7 @@ impl WritebackFile {
         // WAIT_AFTER consumed it, so fsync can return 0 over lost data.
         let r = match self.pipeline.error() {
             Some(e) => Err(e),
-            None => {
-                if synced.is_ok() {
-                    self.release_reservation();
-                }
-                synced
-            }
+            None => synced.and_then(|()| self.release_reservation()),
         };
         self.note_gave_up(&r);
         r
@@ -474,7 +479,9 @@ impl Drop for WritebackFile {
             tracing::error!(target: "mux", error = %e, "WritebackFile dropped with a writeback error");
         }
         // Muxers close via `flush` + drop, never `sync_all`: release the reservation here too.
-        self.release_reservation();
+        if let Err(e) = self.release_reservation() {
+            tracing::error!(target: "mux", error = %e, "WritebackFile closed with a wrong length");
+        }
         let files: Vec<File> = [self.file.0.take(), self.pipeline.take_handle()]
             .into_iter()
             .flatten()

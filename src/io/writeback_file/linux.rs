@@ -15,7 +15,7 @@ use crate::platform::fs_type::{FsType, detect_fd, is_network_fd};
 /// Pre-reserve extents for `size_bytes` of upcoming sequential writes.
 /// Best-effort: a non-zero rc is logged but not propagated, since the
 /// caller would just continue with the unreserved file anyway. True if extents were
-/// reserved on a detected local filesystem, where releasing them at close is cheap.
+/// reserved anywhere but on a network folder.
 pub(super) fn preallocate(file: &File, size_bytes: u64) -> bool {
     // FALLOC_FL_KEEP_SIZE keeps the reported file size at 0 (writes grow it normally)
     // while pre-reserving extents. Clamp to `off_t` range; an unchecked `as i64`
@@ -32,9 +32,10 @@ pub(super) fn preallocate(file: &File, size_bytes: u64) -> bool {
     releasable(rc, detect_fd(fd), is_network_fd(fd))
 }
 
-// Whether a reservation is to be released at close.
-fn releasable(rc: libc::c_int, kind: FsType, _network: bool) -> bool {
-    rc == 0 && kind == FsType::Local
+// Whether a reservation is to be released at close: not on a network folder, where the
+// truncate is a flush nobody can interrupt.
+fn releasable(rc: libc::c_int, kind: FsType, network: bool) -> bool {
+    rc == 0 && kind != FsType::Nfs && !network
 }
 
 // Free the blocks reserved past EOF: a truncate to the same length does it.
