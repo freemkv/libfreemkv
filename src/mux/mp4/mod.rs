@@ -492,8 +492,19 @@ impl<W: Write + Seek> Mp4Sink<W> {
         if self.tracks.is_empty() {
             return Err(crate::error::Error::MuxEmpty.into());
         }
-        if let Some(t) = self.tracks.iter_mut().find(|t| t.media == Media::Video) {
-            repair_far_pictures(&mut t.samples);
+        for t in &mut self.tracks {
+            let repaired = match t.media {
+                Media::Video => repair_far_pictures(&mut t.samples),
+                Media::Audio => repair_audio_times(&mut t.samples),
+            };
+            if repaired > 0 {
+                tracing::warn!(
+                    target: "mux",
+                    stream = t.stream_idx,
+                    samples = repaired,
+                    "mp4: damaged timestamps were replaced from the ones around them"
+                );
+            }
         }
         // Patch the mdat 64-bit largesize: header (16) + payload.
         let mdat_total = 16 + self.mdat_payload;
@@ -754,9 +765,10 @@ const SLOT_SEARCH: usize = 128;
 
 // Give each picture with a damaged far-ahead time the display slot the good ones left free,
 // searched from JUMP_RETURN_NS before the jump: a B picture belongs before the frontier.
-fn repair_far_pictures(samples: &mut [Sample]) {
+// Returns how many.
+fn repair_far_pictures(samples: &mut [Sample]) -> usize {
     let Some(mut high) = samples.first().map(|s| s.pts_ns) else {
-        return;
+        return 0;
     };
     // (the frontier it left, its damaged time, sample index)
     let mut bad: Vec<(i64, i64, usize)> = Vec::new();
@@ -784,7 +796,7 @@ fn repair_far_pictures(samples: &mut [Sample]) {
         i += 1;
     }
     if bad.is_empty() {
-        return;
+        return 0;
     }
     let skip: std::collections::HashSet<usize> = bad.iter().map(|b| b.2).collect();
     let mut good: Vec<i64> = (samples.iter().enumerate())
@@ -797,6 +809,7 @@ fn repair_far_pictures(samples: &mut [Sample]) {
     }
     let (timescale, dur) = detect_rate(samples);
     let frame = (i64::from(dur) * NS / i64::from(timescale)).max(1);
+    let repaired = bad.len();
     bad.sort_unstable();
     let mut last = i64::MIN;
     for (high, _, i) in bad {
@@ -818,6 +831,7 @@ fn repair_far_pictures(samples: &mut [Sample]) {
         samples[i].pts_ns = slot;
         last = slot;
     }
+    repaired
 }
 
 // ── timing ───────────────────────────────────────────────────────────────────
@@ -909,32 +923,43 @@ impl VideoTiming {
     }
 }
 
-// Samples within which a damaged forward jump must come back; later it is a real gap.
+// Samples within which a damaged jump must come back; later it is a real gap or step.
 const AUDIO_JUMP_SAMPLES: usize = 64;
 
-// Times that jump ahead by more than `slack` and return within `slack` of where they left
-// were damaged: those samples are spread evenly between their good neighbours.
-fn repair_forward_jumps(at: &mut [i64], slack: i64) {
-    let Some(&first) = at.first() else {
-        return;
+// Times over DISCONTINUITY_BACKSTEP_NS from the one before, when one of the next
+// AUDIO_JUMP_SAMPLES is back within it, were damaged: they are spread evenly between their
+// good neighbours. Returns how many.
+fn repair_audio_times(samples: &mut [Sample]) -> usize {
+    const LIMIT: i64 = DISCONTINUITY_BACKSTEP_NS;
+    let Some(mut good) = samples.first().map(|s| s.pts_ns) else {
+        return 0;
     };
-    let mut good = first;
+    let mut repaired = 0;
     let mut i = 1;
-    while i < at.len() {
-        if at[i].saturating_sub(good) > slack {
-            let end = at.len().min(i + 1 + AUDIO_JUMP_SAMPLES);
-            let back = (i + 1..end).find(|&j| at[j].saturating_sub(good).saturating_abs() <= slack);
+    while i < samples.len() {
+        let off = samples[i].pts_ns.saturating_sub(good);
+        if off.saturating_abs() > LIMIT {
+            let end = samples.len().min(i + 1 + AUDIO_JUMP_SAMPLES);
+            // A real step back climbs to where it left sample by sample; damage ends in a jump.
+            let back = (i + 1..end).find(|&j| {
+                let (p, before) = (samples[j].pts_ns, samples[j - 1].pts_ns);
+                p.saturating_sub(good).saturating_abs() <= LIMIT
+                    && (off > 0 || p.saturating_sub(before).saturating_abs() > LIMIT)
+            });
             if let Some(back) = back {
-                let step = at[back].saturating_sub(good).max(0) / (back - i + 1) as i64;
-                for (k, t) in at[i..back].iter_mut().enumerate() {
-                    *t = good.saturating_add(step.saturating_mul(k as i64 + 1));
+                let span = samples[back].pts_ns.saturating_sub(good).max(0);
+                let step = span / (back - i + 1) as i64;
+                for (k, s) in samples[i..back].iter_mut().enumerate() {
+                    s.pts_ns = good.saturating_add(step.saturating_mul(k as i64 + 1));
                 }
+                repaired += back - i;
                 i = back;
             }
         }
-        good = at[i];
+        good = samples[i].pts_ns;
         i += 1;
     }
+    repaired
 }
 
 /// Per-sample audio decode durations; a backward PTS step is recovered from the samples
@@ -945,8 +970,7 @@ fn audio_sample_durations(samples: &[Sample], timescale: u32) -> Vec<u32> {
     let mut durs = Vec::with_capacity(samples.len());
     // Past the timeline's own discontinuity limit the overshoot is not paid back.
     let slack = ticks(DISCONTINUITY_BACKSTEP_NS);
-    let mut at: Vec<i64> = samples.iter().map(|s| ticks(s.pts_ns)).collect();
-    repair_forward_jumps(&mut at, slack);
+    let at: Vec<i64> = samples.iter().map(|s| ticks(s.pts_ns)).collect();
     // Where the next sample starts in the written track.
     let start = at.iter().copied().min().unwrap_or(0);
     let first = at.first().copied().unwrap_or(0);

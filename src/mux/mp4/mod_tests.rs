@@ -1338,6 +1338,22 @@ fn at_ms(ms: &[i64]) -> Vec<Sample> {
         .collect()
 }
 
+// Their durations after the damaged times are repaired.
+fn repaired_durs(ms: &[i64]) -> Vec<u32> {
+    let mut samples = at_ms(ms);
+    repair_audio_times(&mut samples);
+    audio_sample_durations(&samples, 48_000)
+}
+
+#[test]
+fn a_real_audio_step_back_is_not_repaired() {
+    let times: Vec<i64> = (0..10)
+        .map(|n| 5_000 + n * 32)
+        .chain((0..80).map(|n| 1_000 + n * 32))
+        .collect();
+    assert_eq!(repair_audio_times(&mut at_ms(&times)), 0);
+}
+
 #[test]
 fn an_audio_backstep_is_paid_back() {
     let durs = audio_sample_durations(&at_ms(&[0, 32, 64, 34, 66, 98]), 48_000);
@@ -1517,8 +1533,7 @@ fn an_extreme_pts_span_does_not_overflow() {
 // A forward outlier far past the 3 s limit must not swallow the durations after it.
 #[test]
 fn an_absurd_audio_pts_does_not_collapse_what_follows() {
-    let samples = at_ms(&[0, 32, 64, 3_600_096, 128, 160, 192]);
-    let durs = audio_sample_durations(&samples, 48_000);
+    let durs = repaired_durs(&[0, 32, 64, 3_600_096, 128, 160, 192]);
     assert_eq!(durs[4..], [1536, 1536, 1536]);
 }
 
@@ -1608,9 +1623,11 @@ fn a_moov_larger_than_the_hole_goes_to_the_end() {
 
 #[test]
 fn one_far_backward_audio_pts_does_not_delay_the_track() {
-    let samples = at_ms(&[10_000, 10_032, 10_064, 2_000, 10_128, 10_160]);
-    let durs = audio_sample_durations(&samples, 48_000);
-    assert_eq!(durs, vec![1536, 1536, 0, 390_144, 1536, 1536]);
+    let durs = repaired_durs(&[10_000, 10_032, 10_064, 2_000, 10_128, 10_160]);
+    assert_eq!(durs, [1536; 6]);
+    // Two damaged times in a row, first back and then ahead.
+    let durs = repaired_durs(&[100_000, 100_032, 10_000, 190_096, 100_128, 100_160]);
+    assert_eq!(durs, [1536; 6]);
 }
 
 #[test]
@@ -1619,7 +1636,7 @@ fn a_damaged_audio_time_far_ahead_adds_no_time() {
         [0, 32, 64, 3_600_096, 128, 160, 192],
         [0, 32, 64, 3_600_096, 3_600_128, 160, 192],
     ] {
-        let durs = audio_sample_durations(&at_ms(&times), 48_000);
+        let durs = repaired_durs(&times);
         assert_eq!(durs, [1536; 7], "{times:?}");
     }
 }
