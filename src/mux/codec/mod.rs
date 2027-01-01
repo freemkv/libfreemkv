@@ -96,9 +96,14 @@ pub struct Frame {
 /// repeating a multi-MiB one would multiply a hostile stream thousands of times.
 pub(crate) const MAX_REASSERT_BYTES: usize = 4 * 1024;
 
-/// Warn that a parameter set is too large to repeat at keyframes.
-pub(crate) fn warn_oversized_param_set(codec: &'static str, bytes: usize) {
-    tracing::warn!(target: "mux", codec, bytes, "oversized parameter set: written once, not repeated at keyframes");
+/// Report a parameter set too large to repeat at keyframes: a warning the first time, debug
+/// after that, so a hostile stream cannot flood the log.
+pub(crate) fn warn_oversized_param_set(codec: &'static str, bytes: usize, warned: &mut bool) {
+    if std::mem::replace(warned, true) {
+        tracing::debug!(target: "mux", codec, bytes, "oversized parameter set: written once, not repeated at keyframes");
+    } else {
+        tracing::warn!(target: "mux", codec, bytes, "oversized parameter set: written once, not repeated at keyframes");
+    }
 }
 
 /// The PTS of a frame: its own, else the last one again. Time 0 would read as a jump back to
