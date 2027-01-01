@@ -19,8 +19,8 @@ const MAX_STEPS: usize = 1_000_000;
 const MAX_SWITCHES: usize = 1024;
 
 // BD player power-on register defaults (indices 0..=61); unlisted = 0.
-// Load-bearing: PSR4/5 = 0xffff ("no title/chapter selected"), PSR6/7/8 = 0 —
-// these steer dispatcher compares; rest set for fidelity with real player.
+// Load-bearing: PSR4/5 = 0xffff ("no title/chapter selected"), PSR6/7/8 = 0:
+// these steer dispatcher compares. PSR4 then follows each title jump (see `run`).
 fn psr_init() -> [u32; 128] {
     let mut p = [0u32; 128];
     let vals: &[(usize, u32)] = &[
@@ -94,8 +94,8 @@ impl<'a> Vm<'a> {
     }
     fn wr(&mut self, val: u32, x: u32) {
         // Per the HDMV nav spec, a store to a PSR-tagged register is refused;
-        // only GPR writes take effect. PSR values come only from power-on init,
-        // never from a nav SET/SWAP operand.
+        // only GPR writes take effect. PSRs change only at power-on and, for PSR4,
+        // on a title jump; never from a nav SET/SWAP operand.
         if val & PSR_FLAG == 0 {
             self.gpr[(val & 0xfff) as usize] = x;
         }
@@ -200,6 +200,7 @@ fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Opti
                             Some(PlaybackObj::Hdmv { id_ref })
                                 if (id_ref as usize) < vm.mobjs.len() =>
                             {
+                                vm.psr[4] = dst;
                                 obj_id = id_ref as usize;
                                 pc = 0;
                                 continue;
