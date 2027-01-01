@@ -103,6 +103,10 @@ fn metadata_ranges_clamp_a_hostile_metadata_size() {
         ranges.iter().all(|r| r.1 <= MAX_STRUCT_SECTORS),
         "no range may exceed the structure cap: {ranges:?}"
     );
+    assert!(
+        ranges.contains(&(1_000_000, MAX_STRUCT_SECTORS)),
+        "the metadata start is covered: {ranges:?}"
+    );
 }
 
 #[test]
@@ -254,10 +258,13 @@ fn a_corrupt_fid_tag_in_a_subdirectory_lists_it_empty() {
     s[..f.len()].copy_from_slice(&f);
     r.over.insert(6, s);
     let mut d = efe(8);
-    put_ad(&mut d, 0, 64, 7);
+    put_ad(&mut d, 0, 128, 7);
     r.over.insert(1000, d);
+    // One good entry, then the corrupt tag: the entry already parsed goes too.
     let mut bad = [0u8; 2048];
-    bad[0..2].copy_from_slice(&266u16.to_le_bytes());
+    let good = fid("DAB", 1001, false);
+    bad[..good.len()].copy_from_slice(&good);
+    bad[good.len()..good.len() + 2].copy_from_slice(&266u16.to_le_bytes());
     r.over.insert(7, bad);
     let root = read_directory(
         &mut r,
@@ -424,6 +431,7 @@ fn cs0_names_carry_no_control_characters() {
         parse_udf_name(&[8, b'a', 0x1B, b'[', b'2', b'J', b'b']),
         "a[2Jb"
     );
+    assert_eq!(parse_udf_name(&[8, b'a', 0x7F, 0x9B, b'b']), "ab");
 }
 
 #[test]
@@ -450,14 +458,14 @@ fn non_stream_ranges_map_directory_data_through_the_metadata_partition() {
     let mut dir = file("D", 5);
     dir.is_dir = true;
     let mut fs = fs_of(100, 1, vec![dir]);
-    fs.partition_start = 5000;
+    fs.partition_start = 50;
     let ranges = fs.non_stream_ranges(&mut r).expect("ranges");
     let covers = |lba: u32| ranges.iter().any(|&(s, n)| (s..s + n).contains(&lba));
     assert!(
         covers(103),
         "directory data sits at metadata block 3: {ranges:?}"
     );
-    assert!(!covers(5003), "not at partition_start + 3: {ranges:?}");
+    assert!(!covers(53), "not at partition_start + 3: {ranges:?}");
 }
 
 #[test]
@@ -754,4 +762,62 @@ fn the_reserve_descriptor_sequence_is_used() {
     }
     let fs = read_filesystem(&mut FaultyDisc::new(disc, &[32], bad_sector, 0)).expect("mount");
     assert_eq!(fs.partition_start, PART_START);
+}
+
+#[test]
+fn a_bounded_prefix_of_a_file_past_the_size_cap_reads() {
+    let mut r = GenReader::new(0);
+    let mut icb = efe(8);
+    put_ad(&mut icb, 0, 134_217_728, 10);
+    r.over.insert(5, icb);
+    let mut f = file("F", 5);
+    f.size = 134_217_728;
+    let fs = fs_of(0, 1, vec![f]);
+    let got = fs.read_file_prefix(&mut r, "/F", 64).expect("prefix");
+    assert_eq!(got.len(), 64);
+    let mut read: Vec<u32> = r.reads.keys().copied().collect();
+    read.sort_unstable();
+    assert_eq!(read, [5, 10]);
+}
+
+#[test]
+fn read_file_rejects_oversized_info_length() {
+    // A small extent under a huge info_length is refused before any data is read.
+    let mut r = GenReader::new(0);
+    let mut icb = efe(8);
+    put_ad(&mut icb, 0, 2048, 10);
+    r.over.insert(5, icb);
+    let mut f = file("F", 5);
+    f.size = MAX_FILE_BYTES + 1;
+    let fs = fs_of(0, 1, vec![f]);
+    let got = fs.read_file(&mut r, "/F");
+    assert!(matches!(got, Err(Error::DiscRead { .. })), "{got:?}");
+    assert!(!r.reads.contains_key(&10));
+}
+
+#[test]
+fn a_name_overrun_in_a_subdirectory_lists_it_empty() {
+    let mut r = GenReader::new(0);
+    lay_root(&mut r, &fid("DAB", 1000, true));
+    let mut d = efe(8);
+    put_ad(&mut d, 0, 128, 7);
+    r.over.insert(1000, d);
+    let mut data = [0u8; 2048];
+    let good = fid("DAB", 1001, false);
+    data[..good.len()].copy_from_slice(&good);
+    let mut bad = fid("OVERRUN", 1002, false);
+    bad[36..38].copy_from_slice(&60_000u16.to_le_bytes());
+    data[good.len()..good.len() + bad.len()].copy_from_slice(&bad);
+    r.over.insert(7, data);
+    let root = walk_root(&mut r).expect("a damaged subdirectory must not fail the walk");
+    assert!(root.entries[0].entries.is_empty());
+}
+
+#[test]
+fn content_files_in_keeps_what_a_damaged_directory_still_lists() {
+    let mut disc = damaged_stream_disc(80);
+    disc.put_bytes(PART_START + 32, &[0u8; 2048]);
+    let fs = read_filesystem(&mut disc).expect("mount");
+    let files = crate::whole_disc::content_files_in(&fs, &mut disc).expect("content files");
+    assert!(!files.is_empty() && files.len() < 80, "{}", files.len());
 }

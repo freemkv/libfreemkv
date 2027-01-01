@@ -1390,21 +1390,26 @@ fn a_file_removed_after_planning_names_the_file() {
 fn synthesized_unique_ids_avoid_the_reserved_range() {
     let (s, _, _) = bdmv_scratch();
     let plan = layout::plan(s.path()).unwrap();
-    fn check(d: &layout::DirNode, is_root: bool) {
+    fn check(d: &layout::DirNode, is_root: bool, ids: &mut Vec<u64>) {
+        ids.push(d.unique_id);
         if is_root {
             assert_eq!(d.unique_id, 0);
         } else {
             assert!(d.unique_id >= 16, "dir uid {}", d.unique_id);
         }
         for f in &d.files {
+            ids.push(f.unique_id);
             assert!(f.unique_id >= 16, "file uid {}", f.unique_id);
         }
         for s in &d.dirs {
-            check(s, false);
+            check(s, false, ids);
         }
     }
-    check(&plan.root, true);
-    assert!(plan.next_unique_id >= 16);
+    let mut ids = Vec::new();
+    check(&plan.root, true, &mut ids);
+    let distinct: std::collections::HashSet<u64> = ids.iter().copied().collect();
+    assert_eq!(distinct.len(), ids.len(), "{ids:?}");
+    assert!(ids.iter().all(|&id| id < plan.next_unique_id), "{ids:?}");
 }
 
 /// A non-ASCII folder name must read back from the UDF exactly as `volume_id()` reports it.
@@ -1417,6 +1422,12 @@ fn a_non_ascii_volume_id_matches_what_the_reader_sees() {
     let mut img = DirImage::open(&base.path().join(name)).unwrap();
     let fs = udf::read_filesystem(&mut img).unwrap();
     assert_eq!(fs.volume_id, img.volume_id());
+    assert!(!fs.volume_id.is_empty() && name.starts_with(&fs.volume_id));
+
+    base.file("MY_DISC/BDMV/index.bdmv", &pattern(1, 16));
+    let mut img = DirImage::open(&base.path().join("MY_DISC")).unwrap();
+    let fs = udf::read_filesystem(&mut img).unwrap();
+    assert_eq!(fs.volume_id, "MY_DISC");
 }
 
 /// A folder name with an emoji and a trailing space INSIDE the 15-unit cut still matches the reader.
@@ -1432,6 +1443,7 @@ fn a_volume_id_cut_inside_emoji_or_space_matches_the_reader() {
         let mut img = DirImage::open(&base.path().join(name)).unwrap();
         let fs = udf::read_filesystem(&mut img).unwrap();
         assert_eq!(fs.volume_id, img.volume_id(), "{name}");
+        assert!(!fs.volume_id.is_empty() && name.starts_with(&fs.volume_id));
     }
 }
 
@@ -1501,6 +1513,7 @@ fn duplicate_group_ifos_are_refused() {
 fn vmg_menu_vob_lands_at_the_ifo_0xc0_offset() {
     let s = Scratch::new("dvdvmg");
     let mut vmg = vec![0u8; SECTOR];
+    vmg[0..12].copy_from_slice(b"DVDVIDEO-VMG");
     vmg[0xC0..0xC4].copy_from_slice(&5u32.to_be_bytes());
     s.file("VIDEO_TS/VIDEO_TS.IFO", &vmg);
     s.file("VIDEO_TS/VIDEO_TS.VOB", &pattern(4, SECTOR));
@@ -1730,10 +1743,14 @@ fn a_read_writes_every_sector_whatever_the_buffer_held() {
 fn a_read_that_would_wrap_the_lba_space_zero_fills_its_rest() {
     let (s, _, _) = bdmv_scratch();
     let mut img = DirImage::open(s.path()).unwrap();
+    // A wrapped read would reach the volume recognition sequence at sector 16.
+    let mut vrs = vec![0u8; SECTOR];
+    img.read_sectors(16, 1, &mut vrs, false).unwrap();
+    assert!(vrs.iter().any(|&b| b != 0));
     img.total_sectors = u32::MAX;
-    let mut buf = vec![0xEEu8; 4 * SECTOR];
+    let mut buf = vec![0xEEu8; 20 * SECTOR];
     assert_eq!(
-        img.read_sectors(u32::MAX - 1, 4, &mut buf, false).unwrap(),
+        img.read_sectors(u32::MAX - 1, 20, &mut buf, false).unwrap(),
         buf.len()
     );
     assert!(buf.iter().all(|&b| b == 0));

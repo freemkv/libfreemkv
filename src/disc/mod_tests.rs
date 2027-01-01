@@ -920,11 +920,10 @@ fn byte_offset_in_title_saturates_the_extent_end() {
     );
 }
 
-/// `AacsState` (public via `Disc.aacs`) and `Key` (the key-transport enum)
-/// must never print raw key bytes on `{:?}`. Sentinel 213 (0xD5); non-secret
-/// fields below are not 213.
+/// `AacsState` (public via `Disc.aacs`) must not print its Volume ID or key-file bytes on
+/// `{:?}`. Sentinel 213 (0xD5); the other fields are not 213.
 #[test]
-fn aacs_state_and_key_debug_are_redacted() {
+fn aacs_state_debug_is_redacted() {
     let st = AacsState {
         version: 2,
         bus_encryption: true,
@@ -937,6 +936,10 @@ fn aacs_state_and_key_debug_are_redacted() {
     let d = format!("{st:?}");
     assert!(!d.contains("213"), "AacsState leaked key bytes: {d}");
     assert!(d.contains("redacted"), "AacsState missing marker: {d}");
+    assert!(
+        !d.contains("[1, 2, 3]") && !d.contains("[4, 5, 6]"),
+        "AacsState printed a key file: {d}"
+    );
 }
 
 // ── encrypted-content map (`merged_extents` core) ────────────────────────
@@ -2351,7 +2354,7 @@ fn authoring_hint_not_honoured_for_short_branch() {
         filename: None,
     };
     let feature = bd_title("00001.mpls", 1, 8038.4, 76_000_000_000, &["00001"]);
-    let branch = bd_title("00250.mpls", 250, 561.0, 5_000_000_000, &["00250"]);
+    let branch = bd_title("00250.mpls", 250, 561.0, 9_000_000_000, &["00250"]);
     let capacity = 100_000_000_000u64;
 
     let mut titles = vec![branch, feature];
@@ -2360,6 +2363,34 @@ fn authoring_hint_not_honoured_for_short_branch() {
         titles[0].playlist_id, 1,
         "a hint at a 9-minute branch must not beat the 2h13m feature"
     );
+}
+
+// A hint needs a real share of the feature's payload, however long the branch runs.
+#[test]
+fn authoring_hint_not_honoured_for_a_tiny_payload() {
+    let hint = crate::labels::FeaturePlaylistHint {
+        playlist_id: Some(250),
+        filename: None,
+    };
+    let honoured = |size: u64| {
+        let feature = bd_title("00001.mpls", 1, 8038.4, 76_000_000_000, &["00001"]);
+        let branch = bd_title("00250.mpls", 250, 5_000.0, size, &["00250"]);
+        Disc::rank_titles(&[branch, feature], Some(&hint), None)[0].authoring
+    };
+    assert!(!honoured(5_000_000_000));
+    assert!(honoured(9_000_000_000));
+}
+
+// A trailer reusing one of the feature's clips is too small to make the feature a wrapper.
+#[test]
+fn a_small_subset_trailer_does_not_make_the_feature_composite() {
+    let feature = bd_title("00001.mpls", 1, 7320.0, 57_200_000_000, &["00001", "00002"]);
+    let trailer = bd_title("00002.mpls", 2, 120.0, 5_000_000_000, &["00001"]);
+    let ranks = Disc::rank_titles(&[feature.clone(), trailer.clone()], None, None);
+    assert!(!ranks[0].composite);
+    let mut titles = vec![trailer, feature];
+    Disc::sort_titles_by_main_feature(&mut titles, 100_000_000_000, None, None);
+    assert_eq!(titles[0].playlist_id, 1);
 }
 
 /// Audit T6: a REAL feature whose first PlayItem is a non-video bumper
@@ -2445,21 +2476,6 @@ fn video_only_title_is_probable_video() {
     assert!(t.video_streams().next().is_some());
     assert!(t.streams.iter().all(|s| !matches!(s, Stream::Audio(_))));
     assert!(t.has_probable_video());
-}
-
-#[test]
-fn content_format_default_bdts() {
-    let t = title_with_video(Codec::H264, Resolution::R1080p);
-    assert_eq!(t.content_format, ContentFormat::BdTs);
-}
-
-#[test]
-fn content_format_dvd_mpegps() {
-    let t = DiscTitle {
-        content_format: ContentFormat::MpegPs,
-        ..title_with_video(Codec::Mpeg2, Resolution::R480i)
-    };
-    assert_eq!(t.content_format, ContentFormat::MpegPs);
 }
 
 #[test]
@@ -2917,18 +2933,28 @@ fn read_structure_files_read_ahead_stays_inside_the_file() {
     );
 }
 
-// The read-ahead forwards the caller's recovery flag instead of forcing it on.
+// The read-ahead forwards the caller's recovery flag, batched or one sector at a time.
 #[test]
 fn file_read_ahead_forwards_recovery_flag() {
     use udf::fixture::{PART_START, file_with};
     struct Flags<'a> {
         inner: &'a mut udf::fixture::MemDisc,
-        forced: bool,
+        seen: Vec<(u16, bool)>,
+        fail_batches: bool,
     }
     impl SectorSource for Flags<'_> {
         fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], r: bool) -> Result<usize> {
             // Only file data; the ICB lookup is udf's own read.
-            self.forced |= r && lba >= udf::fixture::PART_START + 1000;
+            if lba >= PART_START + 1000 {
+                self.seen.push((count, r));
+                if self.fail_batches && count > 1 {
+                    return Err(Error::DiscRead {
+                        sector: lba as u64,
+                        status: None,
+                        sense: None,
+                    });
+                }
+            }
             self.inner.read_sectors(lba, count, buf, r)
         }
     }
@@ -2940,17 +2966,25 @@ fn file_read_ahead_forwards_recovery_flag() {
     );
     let fs = udf::read_filesystem(&mut disc).expect("fs");
     let icb = fs.find_dir("/BDMV/CLIPINF").expect("dir").entries[0].meta_lba;
-    let mut src = Flags {
-        inner: &mut disc,
-        forced: false,
-    };
-    let mut ra = FileReadAhead::new(&mut src, &fs, icb).expect("extents");
-    let mut buf = [0u8; 2048];
-    ra.read_sectors(PART_START + 1000, 1, &mut buf, false)
-        .expect("read");
-    drop(ra);
-    assert!(!src.forced, "recovery was forced on");
-    assert_eq!(buf[0], 5);
+    for (recovery, fail_batches) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut src = Flags {
+            inner: &mut disc,
+            seen: Vec::new(),
+            fail_batches,
+        };
+        let mut ra = FileReadAhead::new(&mut src, &fs, icb).expect("extents");
+        let mut buf = [0u8; 2048];
+        ra.read_sectors(PART_START + 1000, 1, &mut buf, recovery)
+            .expect("read");
+        drop(ra);
+        let want = if fail_batches {
+            vec![(3, recovery), (1, recovery)]
+        } else {
+            vec![(3, recovery)]
+        };
+        assert_eq!(src.seen, want);
+        assert_eq!(buf[0], 5);
+    }
 }
 
 // An ICB-embedded (AD type 3) structure file is bundled like any other.

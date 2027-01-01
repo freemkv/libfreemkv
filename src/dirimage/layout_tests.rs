@@ -311,3 +311,44 @@ fn omitted_names_are_escaped_in_the_log() {
         .expect("the omitted link is warned about");
     assert!(!path.contains('\u{1b}'), "{path:?}");
 }
+
+#[test]
+fn host_artefacts_are_left_out_of_the_plan() {
+    let dir = std::env::temp_dir().join(format!("fmkv-artefacts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("BDMV/PLAYLIST")).unwrap();
+    std::fs::create_dir_all(dir.join("BDMV/STREAM")).unwrap();
+    for name in [
+        "BDMV/index.bdmv",
+        "BDMV/.DS_Store",
+        "BDMV/PLAYLIST/._00000.mpls",
+        "BDMV/STREAM/00000.m2ts.partial",
+        "BDMV/STREAM/00000.m2ts",
+    ] {
+        std::fs::write(dir.join(name), b"x").unwrap();
+    }
+    let planned = plan(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    let planned = planned.expect("plan");
+    let mut files = Vec::new();
+    flatten(&planned.root, &mut files);
+    let paths: Vec<&str> = files.iter().map(|f| f.disc_path.as_str()).collect();
+    assert_eq!(paths, ["/BDMV/index.bdmv", "/BDMV/STREAM/00000.m2ts"]);
+}
+
+#[test]
+fn two_names_that_differ_only_by_case_are_refused() {
+    let dir = std::env::temp_dir().join(format!("fmkv-case-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let stream = dir.join("BDMV/STREAM");
+    std::fs::create_dir_all(&stream).unwrap();
+    // The leading space keeps both on a case-insensitive host; the reader trims it.
+    std::fs::write(stream.join(" a.M2TS"), b"a").unwrap();
+    std::fs::write(stream.join("A.M2TS"), b"b").unwrap();
+    let got = plan(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        matches!(got, Err(Error::DirNameCollision { .. })),
+        "{got:?}"
+    );
+}

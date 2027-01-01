@@ -234,6 +234,7 @@ fn shared_mirror_data_does_not_open_or_patch_its_file_entry() {
     disc.denied.insert(MIRROR_FE);
     disc.reads.clear();
     let patches = fs.name_patches(&mut disc, RULES).unwrap();
+    assert!(!patches.is_empty());
     assert!(patches.iter().all(|p| p.lba == MAIN_TARGET));
     assert!(!disc.reads.contains(&MIRROR_FE));
 }

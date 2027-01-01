@@ -179,7 +179,7 @@ fn parse_playlist_drops_under_30_seconds() {
         &[],
         &[],
     );
-    let udf = make_min_fs(&mut disc);
+    let udf = make_bdmv_fs(&mut disc, &[("00001", 100, 400, 5000)]);
     assert!(
         Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
             .expect("scan")
@@ -208,6 +208,7 @@ fn parse_playlist_keeps_exactly_30_seconds() {
         .expect("scan")
         .expect("30s playlist must be kept");
     assert!((t.duration_secs - 30.0).abs() < 1e-6);
+    assert_eq!(t.content_format, ContentFormat::BdTs);
 }
 
 /// Garbage that isn't an MPLS must yield None (parse error path), not
@@ -1353,6 +1354,10 @@ fn parse_playlist_maps_format_rate_nibbles_and_secondary_video() {
     let videos: Vec<_> = t.video_streams().collect();
     let audio = t.audio_streams().next().expect("audio");
     assert_eq!(videos.len(), 3, "primary, secondary and EL video kept");
+    assert_eq!(
+        videos.iter().map(|v| v.secondary).collect::<Vec<_>>(),
+        [false, true, true]
+    );
     assert_eq!(videos[0].resolution, Resolution::R1080p);
     assert_eq!(videos[0].frame_rate, FrameRate::F25);
     assert_eq!(audio.channels, AudioChannels::Surround51);

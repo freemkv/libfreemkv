@@ -176,7 +176,7 @@ fn file_start_lba_skips_a_leading_unrecorded_extent() {
     assert_eq!(
         lba,
         PART_START + DATA_LBA,
-        "must report the first RECORDED extent; reporting the hole's LBA \\
+        "must report the first RECORDED extent; reporting the hole's LBA \
              ({}) would rebase every VTS VOB extent onto unrelated sectors",
         PART_START + HOLE_LBA
     );
@@ -732,19 +732,6 @@ fn read_file_rejects_cumulative_extents_over_cap() {
     // entry.size declared small so the entry.size cap passes; the
     // cumulative extent total is what must trip the guard.
     let fs = fs_with_file(10, 2048);
-    let err = fs.read_file(&mut reader, "/F").unwrap_err();
-    assert!(matches!(err, Error::DiscRead { .. }));
-}
-
-#[test]
-fn read_file_rejects_oversized_info_length() {
-    // Small extent but a crafted huge info_length (entry.size) must also
-    // be rejected before truncate could be reached.
-    let icb = build_efe_icb(0, 2048, 100);
-    let mut reader = MemReader::new();
-    reader.put(10, icb);
-
-    let fs = fs_with_file(10, MAX_FILE_BYTES + 1);
     let err = fs.read_file(&mut reader, "/F").unwrap_err();
     assert!(matches!(err, Error::DiscRead { .. }));
 }
@@ -3126,6 +3113,11 @@ fn read_filesystem_ignores_an_anchor_whose_main_vds_extent_starts_at_block_zero(
     avdp[16..20].copy_from_slice(&(VDS_MIN_SECTORS * 2048).to_le_bytes());
     avdp[20..24].copy_from_slice(&0u32.to_le_bytes());
     disc.put_bytes(256, &avdp);
+    // A decoy Partition Descriptor where sweeping from block 0 would find it.
+    let mut decoy = vec![0u8; 2048];
+    decoy[0..2].copy_from_slice(&5u16.to_le_bytes());
+    decoy[188..192].copy_from_slice(&9_000u32.to_le_bytes());
+    disc.put_bytes(5, &decoy);
 
     let fs = super::read_filesystem(&mut disc)
         .expect("an anchor pointing its VDS at block 0 must fall back, not fail the mount");
@@ -4935,4 +4927,20 @@ fn prefetch_ranges_does_not_read_the_window_again() {
         }
     }
     assert_eq!(inner.sectors_read, 20);
+}
+
+#[test]
+fn a_stop_during_the_contiguous_prefetch_is_halted() {
+    struct HaltOver(CountReader, u32);
+    impl SectorSource for HaltOver {
+        fn read_sectors(&mut self, lba: u32, n: u16, buf: &mut [u8], r: bool) -> Result<usize> {
+            if (lba..lba + u32::from(n)).contains(&self.1) {
+                return Err(Error::Halted);
+            }
+            self.0.read_sectors(lba, n, buf, r)
+        }
+    }
+    let mut inner = HaltOver(CountReader::new(), 103);
+    let mut br = BufferedSectorReader::new(&mut inner, 3);
+    assert!(matches!(br.prefetch(100, 8), Err(Error::Halted)));
 }
