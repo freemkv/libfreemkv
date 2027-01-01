@@ -68,6 +68,8 @@ pub struct DirImage {
     total_sectors: u32,
     volume_id: String,
     data_bytes: u64,
+    /// The folder itself: a file that is missing while this is gone is no change of that file.
+    root: PathBuf,
 }
 
 impl std::fmt::Debug for DirImage {
@@ -151,7 +153,14 @@ impl DirImage {
             total_sectors: plan.total_sectors,
             volume_id: plan.volume_id,
             data_bytes,
+            root: root.to_path_buf(),
         })
+    }
+
+    // Whether the whole folder is gone, as after an unmount. Its mount point may stay, empty; a
+    // planned folder never is.
+    fn root_gone(&self) -> bool {
+        std::fs::read_dir(&self.root).map_or(true, |mut entries| entries.next().is_none())
     }
 
     /// UDF volume identifier the image declares: the folder's own name, `FREEMKV` for a
@@ -183,11 +192,12 @@ impl DirImage {
             self.open.insert(0, entry);
             return Ok(&mut self.open[0].1);
         }
-        // A vanished file is a change; name it. Other io errors stay retryable IoError.
         let opened = File::open(&self.files[file].host).and_then(|f| Ok((f.metadata()?, f)));
         let (md, f) = match opened {
             Ok(opened) => opened,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // A vanished file is a change; name it. With the folder gone, as any other io error,
+            // it stays a retryable IoError.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !self.root_gone() => {
                 return Err(Error::DirImageFileChanged {
                     path: self.files[file].disc_path.clone(),
                 });
