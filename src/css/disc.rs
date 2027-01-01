@@ -23,6 +23,8 @@ struct Group {
     vts: u8,
     // The group whose key is the obvious one to test first: a menu's title set.
     relative: Option<usize>,
+    // Its sample did not settle whether it is scrambled: a marked pack no key opens is refused.
+    suspect: bool,
 }
 
 pub(crate) struct DiscKeys {
@@ -58,6 +60,8 @@ impl DiscKeys {
         let mut pending = Vec::new();
         let mut titles = BTreeMap::new();
         let mut listed = 0usize;
+        // Sectors the crack scans of all groups share.
+        let mut left = super::MAX_TRIES;
         // ICBs already owned: an alias (any name, any group) adds no second owner.
         let mut seen = BTreeSet::new();
         for ((kind, set), mut files) in files {
@@ -77,6 +81,7 @@ impl DiscKeys {
                 } else {
                     None
                 },
+                suspect: false,
             };
             for entry in files {
                 if !seen.insert(entry.meta_lba) {
@@ -101,26 +106,33 @@ impl DiscKeys {
             if group.spans.is_empty() {
                 continue;
             }
-            group.keys = match key_group(&groups, &group, reader, halt) {
-                Err(Error::WholeDiscKeyMissing) => {
-                    pending.push(groups.len());
-                    DecryptKeys::None
+            match key_group(&groups, &group, reader, halt, &mut left)? {
+                Keyed::Key(title_key) => group.keys = DecryptKeys::Css { title_key },
+                Keyed::Open { suspect } => group.suspect = suspect,
+                Keyed::Locked { packs, proven, cut } => {
+                    group.suspect = proven;
+                    pending.push((groups.len(), packs, cut));
                 }
-                keys => keys?,
-            };
+            }
             if kind == 0 {
                 titles.insert(set, groups.len());
             }
             groups.push(group);
         }
         // Every key of the disc is known now, the later groups' too.
-        for i in pending {
+        for (i, packs, cut) in pending {
             let group = &groups[i];
-            let sample = sample_scrambled(reader, &group.spans, halt)?;
-            let Some(title_key) = candidates(&groups, group, &[])
-                .into_iter()
-                .find(|k| verify_key(k, sample.chunks(2048)) == Verdict::Pass)
+            let sample = match sample_scrambled(reader, &group.spans, halt) {
+                Ok(s) => s,
+                Err(e) if !cut || crate::whole_disc::fatal(&e) => return Err(e),
+                Err(_) => Vec::new(),
+            };
+            let Some(title_key) = first_opening(&groups, group, |k| opens(k, &sample, &packs))
             else {
+                // Not its whole scan: its packs are keyed or refused when read.
+                if cut {
+                    continue;
+                }
                 return Err(refuse(group));
             };
             tracing::info!(
@@ -239,9 +251,9 @@ impl DiscKeys {
                     }
                     Some(None) => {
                         let group = &self.groups[index];
-                        let found = candidates(&self.groups, group, &[])
-                            .into_iter()
-                            .find(|k| verify_key(k, run.chunks(2048)) == Verdict::Pass);
+                        let found = first_opening(&self.groups, group, |k| {
+                            verify_key(k, run.chunks(2048)) == Verdict::Pass
+                        });
                         let title_key = match found {
                             Some(key) => {
                                 tracing::info!(
@@ -292,31 +304,67 @@ impl DiscKeys {
 // Sample batches spread across a group's spans when verifying a borrowed key.
 const SAMPLE_BATCHES: u32 = 8;
 
-// A group's key: its obvious key if it verifies, its own crack, else another recovered key
-// that verifies (see `DiscKeys::new`). `WholeDiscKeyMissing`: none of the keys so far; `new`
-// tries the later ones.
+// Sectors a group's crack scan may always read, once earlier groups have spent the disc's
+// `MAX_TRIES`. A key it misses is found when the copy reads the group.
+const MIN_SCAN: u32 = 1024;
+
+// The first recovered key, in `candidates` order, that `opens` packs of `group`.
+fn first_opening(
+    groups: &[Group],
+    group: &Group,
+    opens: impl FnMut(&[u8; 5]) -> bool,
+) -> Option<[u8; 5]> {
+    candidates(groups, group).into_iter().find(opens)
+}
+
+// Whether `key` opens a group: judged on the sample spread over it, else on the packs its crack
+// scan met. A failed check on the sample rules the key out.
+fn opens(key: &[u8; 5], sample: &[u8], packs: &[u8]) -> bool {
+    match verify_key(key, sample.chunks(2048)) {
+        Verdict::Pass => true,
+        Verdict::Fail => false,
+        Verdict::Inconclusive => verify_key(key, packs.chunks(2048)) == Verdict::Pass,
+    }
+}
+
+// What is known of a group's key before the copy reads it.
+enum Keyed {
+    Key([u8; 5]),
+    // None yet: clear so far or, when `suspect`, not settled. Judged as it is read.
+    Open {
+        suspect: bool,
+    },
+    // None of the keys so far opens it; some of its packs. `proven`: its scan saw scrambling.
+    // `cut`: the scan stopped short, so no key for it is no refusal.
+    Locked {
+        packs: Vec<u8>,
+        proven: bool,
+        cut: bool,
+    },
+}
+
+// A group's key: its obvious key if it verifies, its own crack, else another recovered key that
+// opens it (`DiscKeys::new` tries the later ones on a `Locked` group). `left` is the disc's scan
+// budget.
 fn key_group(
     groups: &[Group],
     group: &Group,
     reader: &mut dyn SectorSource,
     halt: Option<&Halt>,
-) -> Result<DecryptKeys> {
-    let obvious = group
-        .relative
-        .and_then(|r| css_key(&groups[r].keys))
-        .into_iter()
-        .collect::<Vec<_>>();
+    left: &mut u32,
+) -> Result<Keyed> {
+    let obvious = group.relative.and_then(|r| css_key(&groups[r].keys));
     let mut sample = None;
-    if let Some(key) = obvious.first() {
+    if let Some(key) = obvious {
         match sample_scrambled(reader, &group.spans, halt) {
-            Ok(s) if verify_key(key, s.chunks(2048)) == Verdict::Pass => {
+            Ok(s) if verify_key(&key, s.chunks(2048)) == Verdict::Pass => {
                 tracing::info!(
                     target: "freemkv::css",
                     file = %group.name,
                     from = %groups[group.relative.unwrap_or_default()].name,
                     "css: keyed with its title set's key, verified on its own sectors"
                 );
-                return Ok(DecryptKeys::Css { title_key: *key });
+                return Ok(Keyed::Key(key));
             }
             Ok(s) => sample = Some(s),
             Err(Error::Halted) => return Err(Error::Halted),
@@ -325,16 +373,17 @@ fn key_group(
             Err(_) => {}
         }
     }
-    match super::crack_key_outcome(reader, &group.spans, CRACK_BATCH_SECTORS, halt) {
-        super::CrackOutcome::Cracked(state) => Ok(DecryptKeys::Css {
-            title_key: state.title_key,
-        }),
-        // Clear so far: a scrambled sector read later is keyed then (see `decrypt_scanning`).
-        super::CrackOutcome::Unencrypted => Ok(DecryptKeys::None),
-        super::CrackOutcome::Halted => Err(Error::Halted),
-        super::CrackOutcome::Unreadable(e) if crate::whole_disc::fatal(&e) => Err(e),
-        // Too little read to prove a key: degrade like a clear verdict; damage stays a
-        // counted hole, and `decrypt_scanning` still keys or refuses any scrambled pack it reads.
+    let budget = (*left).max(MIN_SCAN);
+    let scan = super::crack_key_scan(reader, &group.spans, CRACK_BATCH_SECTORS, halt, budget);
+    *left = left.saturating_sub(scan.tried);
+    // It stopped at less than a lone group's budget: what it did not find proves nothing.
+    let cut = budget < super::MAX_TRIES && scan.tried >= budget;
+    let proven = match scan.outcome {
+        super::CrackOutcome::Cracked(state) => return Ok(Keyed::Key(state.title_key)),
+        super::CrackOutcome::Halted => return Err(Error::Halted),
+        super::CrackOutcome::Unreadable(e) if crate::whole_disc::fatal(&e) => return Err(e),
+        // Too little read to prove a key: damage stays a counted hole, and
+        // `decrypt_scanning` still keys or refuses any scrambled pack it reads.
         super::CrackOutcome::Unreadable(e) => {
             tracing::warn!(
                 target: "freemkv::css",
@@ -342,28 +391,37 @@ fn key_group(
                 code = e.code(),
                 "css: key sample unreadable; scrambled packs are keyed or refused when read"
             );
-            Ok(DecryptKeys::None)
+            return Ok(Keyed::Open { suspect: true });
         }
-        super::CrackOutcome::ScrambledUncracked => {
-            // Without a first sample the obvious key was never tried.
-            let tested: &[[u8; 5]] = if sample.is_some() { &obvious } else { &[] };
-            let sample = match sample {
-                Some(s) => s,
-                None => sample_scrambled(reader, &group.spans, halt)?,
-            };
-            for key in candidates(groups, group, tested) {
-                if verify_key(&key, sample.chunks(2048)) == Verdict::Pass {
-                    tracing::info!(
-                        target: "freemkv::css",
-                        file = %group.name,
-                        "css: no key cracked; keyed with another file's key, verified on its own sectors"
-                    );
-                    return Ok(DecryptKeys::Css { title_key: key });
-                }
-            }
-            Err(Error::WholeDiscKeyMissing)
-        }
+        // Clear so far: a scrambled sector read later is keyed then (see `decrypt_scanning`).
+        super::CrackOutcome::Unencrypted if !cut => return Ok(Keyed::Open { suspect: false }),
+        super::CrackOutcome::Unencrypted => false,
+        super::CrackOutcome::ScrambledUncracked => true,
+    };
+    let sample = match sample {
+        Some(s) => s,
+        None => match sample_scrambled(reader, &group.spans, halt) {
+            Ok(s) => s,
+            Err(e) if !cut || crate::whole_disc::fatal(&e) => return Err(e),
+            Err(_) => Vec::new(),
+        },
+    };
+    if !proven && sample.is_empty() && scan.packs.is_empty() {
+        return Ok(Keyed::Open { suspect: false });
     }
+    if let Some(key) = first_opening(groups, group, |k| opens(k, &sample, &scan.packs)) {
+        tracing::info!(
+            target: "freemkv::css",
+            file = %group.name,
+            "css: no key cracked; keyed with another file's key, verified on its own sectors"
+        );
+        return Ok(Keyed::Key(key));
+    }
+    Ok(Keyed::Locked {
+        packs: scan.packs,
+        proven,
+        cut,
+    })
 }
 
 fn css_key(keys: &DecryptKeys) -> Option<[u8; 5]> {
@@ -374,8 +432,8 @@ fn css_key(keys: &DecryptKeys) -> Option<[u8; 5]> {
 }
 
 // Keys to test on `group`'s packs: its relative's, then every other group's nearest VTS
-// first, once each, leaving out `tested`.
-fn candidates(groups: &[Group], group: &Group, tested: &[[u8; 5]]) -> Vec<[u8; 5]> {
+// first, once each.
+fn candidates(groups: &[Group], group: &Group) -> Vec<[u8; 5]> {
     let mut order: Vec<usize> = (0..groups.len()).collect();
     order.sort_by_key(|&i| {
         (
@@ -387,7 +445,7 @@ fn candidates(groups: &[Group], group: &Group, tested: &[[u8; 5]]) -> Vec<[u8; 5
     });
     let mut out: Vec<[u8; 5]> = Vec::new();
     for key in order.into_iter().filter_map(|i| css_key(&groups[i].keys)) {
-        if !tested.contains(&key) && !out.contains(&key) {
+        if !out.contains(&key) {
             out.push(key);
         }
     }

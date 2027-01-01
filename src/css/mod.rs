@@ -135,7 +135,7 @@ pub fn crack_key_outcome(
     batch_sectors: u16,
     halt: Option<&crate::halt::Halt>,
 ) -> CrackOutcome {
-    crack_key_scan(reader, extents, batch_sectors, halt).outcome
+    crack_key_scan(reader, extents, batch_sectors, halt, MAX_TRIES).outcome
 }
 
 // `extents` from sector `lba` on: the one holding it, cut to start there, and those after it.
@@ -183,7 +183,7 @@ pub(crate) fn crack_rest(
     batch_sectors: u16,
     halt: Option<&crate::halt::Halt>,
 ) -> crate::error::Result<(Option<[u8; 5]>, bool)> {
-    let scan = crack_key_scan(reader, extents, batch_sectors, halt);
+    let scan = crack_key_scan(reader, extents, batch_sectors, halt, MAX_TRIES);
     let lost = scan.lost;
     match scan.outcome {
         CrackOutcome::Cracked(state) => Ok((Some(state.title_key), true)),
@@ -229,7 +229,7 @@ pub(crate) fn crack_title_key(
     batch_sectors: u16,
     halt: Option<&crate::halt::Halt>,
 ) -> std::io::Result<crate::decrypt::DecryptKeys> {
-    match crack_key_scan(reader, extents, batch_sectors, halt).outcome {
+    match crack_key_scan(reader, extents, batch_sectors, halt, MAX_TRIES).outcome {
         CrackOutcome::Cracked(state) => Ok(crate::decrypt::DecryptKeys::Css {
             title_key: state.title_key,
         }),
@@ -300,6 +300,10 @@ pub(crate) struct Scan {
     pub(crate) outcome: CrackOutcome,
     /// Nothing was read, or more sectors failed to read than were read.
     pub(crate) lost: bool,
+    /// Sectors tried without a key; 0 for a scan that ended early.
+    pub(crate) tried: u32,
+    /// The first marked packs that do not read as plain, to verify a key on.
+    pub(crate) packs: Vec<u8>,
 }
 
 impl Scan {
@@ -308,16 +312,23 @@ impl Scan {
         Self {
             outcome,
             lost: false,
+            tried: 0,
+            packs: Vec::new(),
         }
     }
 }
 
-// The crack scan over `extents`, judging each sector with [`scrambled_at`].
+// Packs a [`Scan`] keeps (128 KiB).
+const SCAN_PACKS: usize = 64;
+
+// The crack scan over `extents`, at most `budget` sectors of them, judging each sector with
+// [`scrambled_at`].
 pub(crate) fn crack_key_scan(
     reader: &mut dyn SectorSource,
     extents: &[Extent],
     batch_sectors: u16,
     halt: Option<&crate::halt::Halt>,
+    budget: u32,
 ) -> Scan {
     #[cfg(test)]
     CRACK_SCANS.with(|n| n.set(n.get() + 1));
@@ -337,6 +348,7 @@ pub(crate) fn crack_key_scan(
     // What the marked packs that yield no key are: scramble evidence with the budget
     // exhausted is a HARD failure, not "unencrypted". See `CrackOutcome::ScrambledUncracked`.
     let mut marks = verify::Marks::default();
+    let mut packs = Vec::new();
     // Sense `05/6F/03` is positive proof of CSS encryption. Consecutive locked
     // reads mean the (global) bus-auth gate is shut, so the scan early-bails;
     // this resets on any readable batch, so an open-gate title never trips it.
@@ -350,7 +362,7 @@ pub(crate) fn crack_key_scan(
 
     'outer: for (extent_idx, ext) in extents.iter().enumerate() {
         let mut i = 0u32;
-        while i < ext.sector_count && tried < MAX_TRIES {
+        while i < ext.sector_count && tried < budget {
             // Cooperative cancellation — poll once per batch, the same cadence
             // sweep/patch use, so a Stop / watchdog can interrupt the scan.
             if halt.is_some_and(|h| h.is_cancelled()) {
@@ -361,7 +373,7 @@ pub(crate) fn crack_key_scan(
             // Liveness beacon: a long scan over a damaged disc stays visible.
             // The heartbeat is time-throttled; only when it actually beats do
             // we emit the crack-specific context (tried/lba/extent_idx).
-            if hb.tick(tried as u64, MAX_TRIES as u64) {
+            if hb.tick(tried as u64, u64::from(budget)) {
                 tracing::debug!(
                     target: "freemkv::heartbeat",
                     phase = "css_crack",
@@ -408,9 +420,13 @@ pub(crate) fn crack_key_scan(
                                 }));
                             }
                             // Stray bits: a pack that already reads as plain is no evidence.
-                            marks.add(verify::raw_verdict([sect]));
+                            let verdict = verify::raw_verdict([sect]);
+                            marks.add(verdict);
+                            if verdict != verify::Verdict::Pass && packs.len() < SCAN_PACKS * 2048 {
+                                packs.extend_from_slice(sect);
+                            }
                         }
-                        if tried >= MAX_TRIES {
+                        if tried >= budget {
                             break 'outer;
                         }
                     }
@@ -455,7 +471,12 @@ pub(crate) fn crack_key_scan(
     } else {
         CrackOutcome::Unencrypted
     };
-    Scan { outcome, lost }
+    Scan {
+        outcome,
+        lost,
+        tried,
+        packs,
+    }
 }
 
 // The title key of one scrambled pack whose flags sit at `at`, when its crib cracks it.
