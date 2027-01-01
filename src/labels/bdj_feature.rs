@@ -63,7 +63,7 @@ fn resolve_with_budget(
             complete &= !is_target; // an unreadable target hides candidates
             return None;
         };
-        if let Some(hint) = tier1_manifest_sweep(archive, &real, &mut budget) {
+        if let Some(hint) = tier1_manifest_sweep(archive, &real, &mut budget, &mut complete) {
             return Some(Stop::Tier1(hint));
         }
         // After an unreadable jar or class Tier 2 abstains: nothing more is harvested for it.
@@ -95,15 +95,25 @@ fn resolve_with_budget(
 // small; a hostile jar entry can't force an unbounded scan.
 const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 
-// The first embedded manifest in this jar that names a real playlist.
+// The first embedded manifest in this jar that names a real playlist. Clears `complete` when
+// one that may name the feature cannot be read.
 fn tier1_manifest_sweep(
     archive: &mut jar::DiscJar<'_>,
     real: &HashSet<u16>,
     budget: &mut u64,
+    complete: &mut bool,
 ) -> Option<FeaturePlaylistHint> {
     // Read one byte past the cap so an oversized manifest is recognised and skipped.
     let cap = MAX_MANIFEST_BYTES as u64 + 1;
-    jar::try_each_resource(archive, is_manifest_name, cap, budget, |name, bytes| {
+    jar::try_each_resource_checked(archive, is_manifest_name, cap, budget, |name, bytes| {
+        let Some(bytes) = bytes else {
+            // A manifest by its name may state the feature: Tier 2 must not answer in its
+            // place. Any other `.properties` or `.version` says nothing of one.
+            let names_feature = manifest_kind(name) != Some(Manifest::Properties);
+            tracing::warn!(entry = ?name, names_feature, "bdj menu-walk: an embedded manifest cannot be read");
+            *complete &= !names_feature;
+            return None;
+        };
         if bytes.len() > MAX_MANIFEST_BYTES {
             return None;
         }

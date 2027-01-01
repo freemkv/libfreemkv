@@ -824,31 +824,42 @@ pub fn for_each_class_budgeted<Z: Read + Seek, F>(
     });
 }
 
-/// Iterate the NON-`.class`, non-directory entries whose name satisfies `want`
-/// (checked BEFORE anything is inflated), reading at most `cap` bytes of each
-/// and charging them to `budget`. Returns the first `Some(R)` from `f`.
-///
-/// This is the Tier-1 menu-walk sweep: newer discs embed the same
-/// `dcx.xml`/`playlists.xml` manifests INSIDE a jar rather than as loose
-/// `/BDMV/JAR/<id>/` files. Unreadable entries are silently ignored.
+/// Offers each non-`.class`, non-directory entry whose name satisfies `want` (checked before
+/// anything is inflated) to `f` until it returns `Some`, reading at most `cap` bytes of each and
+/// charging them to `budget`. An entry that could not be read comes as `None`.
+pub(crate) fn try_each_resource_checked<Z: Read + Seek, R>(
+    archive: &mut ZipArchive<Z>,
+    want: impl Fn(&str) -> bool,
+    cap: u64,
+    budget: &mut u64,
+    mut f: impl FnMut(&str, Option<&[u8]>) -> Option<R>,
+) -> Option<R> {
+    let is_resource =
+        |n: &str| !n.ends_with('/') && !n.to_ascii_lowercase().ends_with(".class") && want(n);
+    walk_entries(archive, is_resource, cap, budget, |_, name, bytes, _| {
+        f(name, bytes)
+    })
+}
+
+/// [`try_each_resource_checked`] without the entries that could not be read.
+#[cfg(test)]
 pub fn try_each_resource<Z: Read + Seek, R, F>(
     archive: &mut ZipArchive<Z>,
     want: impl Fn(&str) -> bool,
     cap: u64,
     budget: &mut u64,
-    f: F,
+    mut f: F,
 ) -> Option<R>
 where
     F: FnMut(&str, &[u8]) -> Option<R>,
 {
-    let is_resource =
-        |n: &str| !n.ends_with('/') && !n.to_ascii_lowercase().ends_with(".class") && want(n);
-    try_each_entry(archive, is_resource, cap, budget, f)
+    try_each_resource_checked(archive, want, cap, budget, |name, bytes| f(name, bytes?))
 }
 
 // Filter by central-directory name, then inflate at most `cap` bytes (declared size is
 // untrusted). An entry the budget cannot cover is not offered and stops the walk (logged
 // once, by the walk that ran it out); one that exactly fits is complete.
+#[cfg(test)]
 fn try_each_entry<Z: Read + Seek, R>(
     archive: &mut ZipArchive<Z>,
     want: impl Fn(&str) -> bool,
@@ -867,8 +878,8 @@ fn budget_spent(had_budget: bool, entry: usize) {
     }
 }
 
-// `try_each_entry`, also offering (as `None`) each entry that cannot be opened or read, with its
-// zip index and what it cost. One name and one byte buffer are reused across entries.
+// Offers each entry `want` names, as `None` when it cannot be opened or read, with its zip
+// index and what it cost. One name and one byte buffer are reused across entries.
 fn walk_entries<Z: Read + Seek, R>(
     archive: &mut ZipArchive<Z>,
     want: impl Fn(&str) -> bool,
