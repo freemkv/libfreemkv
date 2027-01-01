@@ -331,9 +331,9 @@ pub trait PesSink: Send {
     /// `info().streams` indices this sink planned to carry but could not put in the finished
     /// container, or wrote unplayable, valid after [`finish`](Self::finish): `mp4://` audio
     /// with no usable description, `m2ts://` LPCM or AAC that BD-TS cannot carry, `demux://`
-    /// AAC or Opus it cannot frame, and an MPEG-2 multichannel extension track whose packets
-    /// arrived (every sink with no mapping for it). Tracks the plan already left out are in
-    /// [`crate::fit_report`], not here.
+    /// AAC or Opus it cannot frame, video that never reached a keyframe (`m2ts://`, `mpg://`),
+    /// and an MPEG-2 multichannel extension track whose packets arrived (every sink with no
+    /// mapping for it). Tracks the plan already left out are in [`crate::fit_report`], not here.
     fn undelivered_streams(&self) -> Vec<usize> {
         Vec::new()
     }

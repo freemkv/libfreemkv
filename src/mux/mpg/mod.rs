@@ -101,6 +101,8 @@ pub struct MpgSink<W: Write + Send> {
     deriver: DtsDeriver,
     anchor: Option<i64>,
     armed: bool,
+    /// Video was dropped while waiting for its first keyframe.
+    unkeyed: bool,
     params_prepended: bool,
     pending_video: VecDeque<(i64, usize, Vec<u8>)>,
     window: Vec<(usize, RelAu)>,
@@ -314,6 +316,7 @@ impl<W: Write + Send> MpgSink<W> {
             deriver: DtsDeriver::for_codec(codec, cp),
             anchor: None,
             armed: false,
+            unkeyed: false,
             params_prepended: false,
             pending_video: VecDeque::new(),
             window: Vec::new(),
@@ -687,8 +690,14 @@ impl<W: Write + Send> PesSink for MpgSink<W> {
     }
 
     fn undelivered_streams(&self) -> Vec<usize> {
-        // An extension whose base is not carried, once its packets arrived (J23).
-        self.excluded.seen()
+        // An extension whose base is not carried, once its packets arrived (J23), and video
+        // that never reached a keyframe.
+        let mut out = self.excluded.seen();
+        if self.unkeyed && !self.armed {
+            out.push(self.outs[self.video_out].track);
+        }
+        out.sort_unstable();
+        out
     }
 }
 
@@ -724,6 +733,7 @@ impl<W: Write + Send> MpgSink<W> {
         };
         // Drop video before the first keyframe: nothing decodes without it (tsmux's guard).
         if is_video && !frame.keyframe && !self.armed {
+            self.unkeyed = true;
             return Ok(());
         }
         let rel = self.rel(pts_ns);
