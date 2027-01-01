@@ -418,7 +418,8 @@ fn mpls_stats(reader: &mut dyn SectorSource, udf: &UdfFs, id: u16) -> Option<(u6
         .iter()
         .filter(|s| s.stream_type == crate::mpls::STREAM_CATEGORY_AUDIO)
         .count();
-    Some((pl.duration_ticks() / 45_000, audio))
+    let secs = pl.duration_ticks() as f64 / crate::disc::MPLS_TICKS_PER_SEC;
+    Some((secs as u64, audio))
 }
 
 #[cfg(test)]

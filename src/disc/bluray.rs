@@ -12,7 +12,7 @@ use crate::udf;
 const CLIP_STREAM_EXTS: [&str; 3] = ["m2ts", "fmts", "ssif"];
 
 // MPLS/CLPI timestamps tick at 45 kHz; playlists shorter than this are menus/stubs.
-const MPLS_TICKS_PER_SEC: f64 = 45000.0;
+pub(crate) const MPLS_TICKS_PER_SEC: f64 = 45000.0;
 const MIN_TITLE_SECS: f64 = 30.0;
 // How far a play-all piece's out-point may sit from the standalone episode's and still be
 // it: one second, about a GOP, where authoring trims an episode at a play-all join.

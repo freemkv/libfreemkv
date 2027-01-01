@@ -1480,7 +1480,7 @@ fn collect_chapter_summary(reader: &mut dyn SectorSource, udf: &UdfFs) -> Vec<Ch
             continue;
         }
         // Not sample-accurate, just enough to identify "the long one" (main movie).
-        let duration_secs = playlist.duration_ticks() as f64 / 45000.0;
+        let duration_secs = playlist.duration_ticks() as f64 / crate::disc::MPLS_TICKS_PER_SEC;
         out.push(ChapterSummary {
             playlist: entry.name.clone(),
             chapter_count,
