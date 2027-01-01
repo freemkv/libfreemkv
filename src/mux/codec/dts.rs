@@ -61,6 +61,10 @@ pub struct DtsParser {
     fed: bool,
     /// Bytes discarded outside any access unit.
     unframed: usize,
+    /// Bytes discarded since the last core of a core-only track.
+    stray: usize,
+    /// No core since the last gap: what is discarded is the fragment it left.
+    behind_gap: bool,
     /// A core sync has been framed, so extension-only PES are DTS-HD extensions.
     core_seen: bool,
     /// Core-less DTS Express (EXSS only): frames are chained EXSS substreams.
@@ -99,6 +103,8 @@ impl DtsParser {
             tally: super::dropgate::DropTally::new("dts"),
             fed: false,
             unframed: 0,
+            stray: 0,
+            behind_gap: false,
             core_seen: false,
             exss_only: false,
             exss_timing: None,
@@ -446,6 +452,25 @@ impl DtsParser {
         .then_some(at)
     }
 
+    fn note_stray(&mut self, bytes: usize) {
+        self.unframed += bytes;
+        if self.core_only_bytes().is_some() && !self.behind_gap {
+            self.stray += bytes;
+        }
+    }
+
+    // Count the whole units the discarded bytes held.
+    fn settle_stray(&mut self) {
+        let bytes = std::mem::take(&mut self.stray);
+        let (Some(n), Some(dur_ns)) = (self.core_only_bytes(), self.good_dur_ns) else {
+            return;
+        };
+        let lost = bytes / n;
+        if lost > 0 && self.next_pts_ns != PTS_UNSET {
+            self.count_lost(lost, dur_ns, bytes);
+        }
+    }
+
     fn count_lost(&mut self, lost: usize, dur_ns: i64, bytes: usize) {
         for _ in 0..lost {
             self.tally
@@ -635,6 +660,7 @@ impl CodecParser for DtsParser {
         // truncated one is dropped, never joined to post-gap bytes.
         if pes.discontinuity {
             frames = self.flush_tail();
+            self.behind_gap = true;
             // A PTS-less PES after a gap continues from the pre-gap projection, not 0: early by
             // the gap's length, which is unknown.
             gap_carry = if self.next_pts_ns != PTS_UNSET {
@@ -708,14 +734,14 @@ impl CodecParser for DtsParser {
                 // sync split across PES packets can still be found next time.
                 if self.acc.len() > SYNCWORD_BYTES - 1 {
                     let tail = self.acc.len() - (SYNCWORD_BYTES - 1);
-                    self.unframed += tail;
+                    self.note_stray(tail);
                     self.drain_front(tail);
                 }
                 break;
             };
             self.core_seen = true;
             if start > 0 {
-                self.unframed += start;
+                self.note_stray(start);
                 self.drain_front(start);
                 // The sync `find_sync` located at offset `start` is now at
                 // offset 0 by construction, so a re-scan would be a redundant
@@ -726,6 +752,8 @@ impl CodecParser for DtsParser {
                     "drain_front(start) must leave the core sync at offset 0"
                 );
             }
+            self.settle_stray();
+            self.behind_gap = false;
 
             // Need the core header to size the core frame.
             if self.acc.len() < CORE_HEADER_MIN_BYTES {
@@ -841,6 +869,7 @@ impl DtsParser {
     // Emits the buffered access units at end of stream or before a gap. Usually one; more when
     // a damaged extension size had the parser waiting over later cores.
     fn flush_tail(&mut self) -> Vec<Frame> {
+        self.settle_stray();
         let mut out = Vec::new();
         while self.exss_only && matches!(self.frame_exss(true, &mut out), Step::Continue) {}
         while self.acc.as_slice().starts_with(&DTS_CORE_SYNC) {
