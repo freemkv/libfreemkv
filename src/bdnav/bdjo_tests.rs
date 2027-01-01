@@ -153,7 +153,7 @@ fn parses_apps_with_cache_items_playlists_profiles_names_and_params() {
                 AppSpec {
                     control_code: 1,
                     base_dir: "00000",
-                    classpath_extension: "00001",
+                    classpath_extension: "/00001",
                     initial_class: "com.studio.MainXlet",
                 },
             ],
@@ -201,7 +201,7 @@ fn app_strings_drop_trailing_nul_padding() {
     let apps = parse(&bytes).expect("parses");
     assert_eq!(apps[0].base_directory, "0000");
     assert_eq!(apps[0].initial_class, "a.B");
-    assert_eq!(apps[0].jar_ids(), vec!["0000"]);
+    assert!(apps[0].jar_ids().is_empty());
 }
 
 #[test]
@@ -209,7 +209,7 @@ fn parses_autostart_app_fqcn_and_jar_ids() {
     let bytes = build_bdjo(&[AppSpec {
         control_code: 1,
         base_dir: "00000",
-        classpath_extension: "00001;00002",
+        classpath_extension: "/00001;/00002",
         initial_class: "com.foxbd.StandardMenuXlet",
     }]);
     let apps = parse(&bytes).expect("parses");
@@ -299,7 +299,7 @@ fn jar_ids_dedups_and_skips_empties() {
     let a = BdjoApp {
         control_code: 1,
         base_directory: "00000".into(),
-        classpath_extension: "00000;;00003; ".into(),
+        classpath_extension: "/00000;;/00003; ".into(),
         initial_class: "X".into(),
     };
     assert_eq!(a.jar_ids(), vec!["00000", "00003"]);
