@@ -7052,3 +7052,63 @@ fn a_blank_mkb_is_not_read_past_its_first_prefix() {
     let data_sectors = (4 * 1024 * 1024 / 2048) as u64;
     assert!(src.1 <= data_sectors + 4, "read {} sectors", src.1);
 }
+
+// Most of the sample is lost: a few marked packs do not make that a clear disc.
+#[test]
+fn a_few_marked_packs_in_a_lost_sample_report_the_read_error() {
+    use crate::udf::fixture::MemDisc;
+    struct LostPast<'a>(&'a mut MemDisc);
+    impl SectorSource for LostPast<'_> {
+        fn read_sectors(&mut self, lba: u32, c: u16, b: &mut [u8], r: bool) -> Result<usize> {
+            if lba >= 9042 {
+                return Err(Error::DiscRead {
+                    sector: lba as u64,
+                    status: None,
+                    sense: None,
+                });
+            }
+            self.0.read_sectors(lba, c, b, r)
+        }
+    }
+    let mut img = css_dvd_disc(dvd_vts_bytes(1000, 10, 200));
+    let (wire, _) = crate::css::checkable_sectors(&[0x42, 0x13, 0x37, 0xBE, 0xEF], 1, 1);
+    img.put_bytes(9011, &wire);
+    let mut src = LostPast(&mut img);
+    let disc =
+        Disc::scan_image(&mut src, 500_000, &ScanOptions::default()).expect("the image scans");
+    assert!(disc.css.is_none() && !disc.encrypted);
+    assert!(
+        matches!(disc.css_error, Some(Error::DiscRead { .. })),
+        "{:?}",
+        disc.css_error
+    );
+}
+
+// `bus_fixture` with 00001.m2ts's descriptors continuing in a block of their own, at
+// partition block 900.
+fn stream_file_with_a_continuation_block() -> crate::udf::fixture::MemDisc {
+    use crate::udf::fixture::PART_START;
+    let (mut mem, _) = bus_fixture(0x80);
+    let mut icb = [0u8; 2048];
+    mem.read_sectors(PART_START + 40, 1, &mut icb, false)
+        .expect("read");
+    icb[216..220].copy_from_slice(&((3u32 << 30) | 2048).to_le_bytes());
+    icb[220..224].copy_from_slice(&900u32.to_le_bytes());
+    mem.put_bytes(PART_START + 40, &icb);
+    mem
+}
+
+#[test]
+fn a_hanging_descriptor_block_of_a_stream_file_does_not_end_the_staging() {
+    use crate::udf::fixture::{FaultyDisc, PART_START, timed_out};
+    let mem = stream_file_with_a_continuation_block();
+    let mut src = FaultyDisc::new(mem, &[PART_START + 900], timed_out, 0);
+    let ranges = make_test_disc(10_000, "UHD")
+        .mkv_staging_ranges(&mut src, &[])
+        .expect("the drive answers elsewhere");
+    let index = PART_START + 500;
+    assert!(
+        ranges.iter().any(|&(s, n)| (s..s + n).contains(&index)),
+        "{ranges:?}"
+    );
+}

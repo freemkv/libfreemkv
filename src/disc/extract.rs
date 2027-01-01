@@ -702,6 +702,8 @@ fn extract_one_file<S: SectorSource>(
             // Full-size zeros: the walk leaves `buf` at its last read's length.
             buf.clear();
             buf.resize(READ_BATCH_SECTORS as usize * SECTOR_BYTES, 0);
+            #[cfg(test)]
+            tests::HOLE_ZEROED.with(|n| n.set(n.get() + buf.len() as u64));
             while left > 0 {
                 let n = left.min(buf.len() as u64) as usize;
                 if stopped(file.write(&buf[..n]))? {

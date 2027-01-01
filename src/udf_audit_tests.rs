@@ -1,4 +1,7 @@
-use super::fixture::{DirSpec, MemDisc, PART_START, build_udf_skeleton, file_with, lay_dir};
+use super::fixture::{
+    AfterFault, DirSpec, FaultyDisc, MemDisc, PART_START, build_udf_skeleton, file_with, lay_dir,
+    timed_out,
+};
 use super::*;
 use std::collections::HashMap;
 
@@ -1310,4 +1313,110 @@ fn the_metadata_ranges_of_a_plain_partition_mount_on_their_own() {
     let copy = read_filesystem(&mut scoped).expect("the ranges mount");
     let data = copy.read_file(&mut scoped, "/VIDEO_TS/VIDEO_TS.IFO");
     assert_eq!(data.expect("read"), vec![7u8; 2048]);
+}
+
+#[test]
+fn the_ranges_hold_a_file_s_continuation_blocks() {
+    let mut disc = MemDisc::new();
+    build_udf_skeleton(&mut disc, 10);
+    let ifo = file_with("VIDEO_TS.IFO", 30, 500, vec![7u8; 2048], false);
+    let video_ts = DirSpec {
+        name: "VIDEO_TS".into(),
+        icb_lba: 20,
+        dir_data_lba: 21,
+        files: vec![ifo],
+        subdirs: vec![],
+    };
+    let root = DirSpec {
+        name: String::new(),
+        icb_lba: 10,
+        dir_data_lba: 11,
+        files: Vec::new(),
+        subdirs: vec![video_ts],
+    };
+    lay_dir(&mut disc, &root);
+    // The file's descriptors continue in a block of their own.
+    let mut icb = [0u8; 2048];
+    disc.read_sectors(PART_START + 30, 1, &mut icb, false)
+        .expect("read");
+    icb[216..220].copy_from_slice(&((3u32 << 30) | 2048).to_le_bytes());
+    icb[220..224].copy_from_slice(&900u32.to_le_bytes());
+    disc.put_bytes(PART_START + 30, &icb);
+    let mut aed = [0u8; 2048];
+    aed[0..2].copy_from_slice(&258u16.to_le_bytes());
+    aed[20..24].copy_from_slice(&8u32.to_le_bytes());
+    aed[24..28].copy_from_slice(&2048u32.to_le_bytes());
+    aed[28..32].copy_from_slice(&500u32.to_le_bytes());
+    disc.put_bytes(PART_START + 900, &aed);
+
+    let fs = read_filesystem(&mut disc).expect("fs");
+    let ranges = fs.metadata_sector_ranges(&mut disc).expect("ranges");
+    let mut scoped = disc.scoped(&ranges);
+    let copy = read_filesystem(&mut scoped).expect("the ranges mount");
+    let data = copy.read_file(&mut scoped, "/VIDEO_TS/VIDEO_TS.IFO");
+    assert_eq!(data.expect("read"), vec![7u8; 2048]);
+}
+
+#[test]
+fn a_folder_list_no_mount_reads_is_left_out_of_the_ranges() {
+    let fs = fs_of(
+        0,
+        0,
+        vec![DirEntry {
+            name: "D".into(),
+            is_dir: true,
+            meta_lba: 7,
+            size: 0,
+            entries: vec![],
+        }],
+    );
+    let mut r = GenReader::new(0);
+    let mut icb = efe(8);
+    put_ad(&mut icb, 0, 0x3FFF_F800, 900);
+    r.over.insert(7, icb);
+    let public = fs.metadata_sector_ranges(&mut r).expect("ranges");
+    let staged = fs.non_stream_ranges(&mut r).expect("staging ranges");
+    for ranges in [public, staged] {
+        let total: u64 = ranges.iter().map(|r| u64::from(r.1)).sum();
+        assert!(total < 1_000, "{ranges:?}");
+    }
+}
+
+#[test]
+fn the_ranges_hold_what_the_mount_read_outside_the_partition() {
+    let mut fs = fs_of(300, 100, Vec::new());
+    fs.mount_ranges = vec![(9_743, 1)];
+    fs.meta_file_lba = Some(9_000);
+    let ranges = fs
+        .metadata_sector_ranges(&mut MemDisc::new())
+        .expect("ranges");
+    assert!(ranges.contains(&(9_743, 1)), "{ranges:?}");
+    assert!(ranges.contains(&(9_000, 1)), "{ranges:?}");
+}
+
+#[test]
+fn a_dead_drive_gives_no_metadata_ranges() {
+    let fs = fs_of(0, 1, vec![file("F", 5)]);
+    let mut r = FaultyDisc::new(GenReader::new(1), &[5], timed_out, 0).after(AfterFault::Dead);
+    let got = fs.metadata_sector_ranges(&mut r);
+    assert!(
+        matches!(&got, Err(e) if e.is_scsi_transport_failure()),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn extents_shorter_than_the_file_are_reported() {
+    let mut f = file("00001.m2ts", 100);
+    f.size = 1_000_000;
+    let fs = fs_of(0, 1, Vec::new());
+    let mut r = GenReader::new(1);
+    let (got, events) = crate::testlog::capture(|| fs.entry_extents(&mut r, &f, "/x"));
+    assert_eq!(got.expect("extents").len(), 1);
+    assert!(
+        events
+            .iter()
+            .any(|e| e.level == tracing::Level::WARN && e.target == "freemkv::udf"),
+        "{events:?}"
+    );
 }

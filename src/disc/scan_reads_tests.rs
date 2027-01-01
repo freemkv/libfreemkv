@@ -217,3 +217,39 @@ fn a_hanging_anchor_is_not_a_dead_bus() {
         assert!(matches!(r, Err(Error::SourceTerminated)), "{r:?}");
     }
 }
+
+// With many hanging sectors the buffered reader's repeats end too.
+#[test]
+fn hanging_single_sectors_are_not_all_repeated_by_the_buffered_reader() {
+    let at: Vec<u32> = (BAD..BAD + 50).collect();
+    let mut src = faulty(&at, timed_out, 0, AfterFault::SameSectors);
+    let mut buffered = BufferedSectorReader::new(&mut src, 60);
+    let mut reads = ScanReads::buffered(&mut buffered);
+    for lba in BAD..BAD + 50 {
+        let r = read(&mut reads, lba, 1);
+        assert!(matches!(r, Err(Error::DiscRead { .. })), "{r:?}");
+    }
+    let hung = src
+        .reads
+        .iter()
+        .filter(|&&l| (BAD..BAD + 50).contains(&l))
+        .count();
+    // One is the failed batch.
+    assert!(hung <= 50 + 1 + usize::from(MAX_FAILED_REPEATS), "{hung}");
+}
+
+#[test]
+fn each_step_over_the_buffered_reader_has_its_own_repeats() {
+    let at: Vec<u32> = (BAD..BAD + 5).collect();
+    let mut src = faulty(&at, timed_out, 0, AfterFault::SameSectors);
+    let mut buffered = BufferedSectorReader::new(&mut src, 60);
+    for step in [BAD..BAD + 4, BAD + 4..BAD + 5] {
+        let mut reads = ScanReads::buffered(&mut buffered);
+        for lba in step {
+            let r = read(&mut reads, lba, 1);
+            assert!(matches!(r, Err(Error::DiscRead { .. })), "{r:?}");
+        }
+    }
+    let sent = |lba: u32| src.reads.iter().filter(|&&l| l == lba).count();
+    assert_eq!((sent(BAD + 3), sent(BAD + 4)), (1, 2));
+}

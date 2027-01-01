@@ -3912,3 +3912,79 @@ fn a_hanging_mirror_sector_does_not_end_the_extract() {
     assert!(res.complete);
     assert_eq!(res.names, renamed());
 }
+
+// The last unit is lost, and the file ends part way into it.
+#[test]
+fn loss_past_the_file_s_end_is_not_counted() {
+    let mut m = MemDisc::new();
+    for i in 0..11u32 {
+        m.put(96 + i, [i as u8 + 1; 2048]);
+    }
+    m.bad.insert(106);
+    let len = 20_580u32;
+    let pf = planned(
+        u64::from(len),
+        None,
+        vec![crate::udf::AbsExtent {
+            lba: 96,
+            len,
+            recorded: true,
+        }],
+    );
+    let out = TmpDir::new("loss_past_end");
+    std::fs::create_dir_all(out.path()).unwrap();
+    let mut dec = crate::whole_disc::UnitAligned::new(
+        DecryptingSectorSource::new(m, DecryptKeys::None),
+        Vec::new(),
+    );
+    let (mut done, mut bad) = (0u64, 0u64);
+    let (fr, _) = extract_one_file(
+        &mut dec,
+        &TreeSink::create(out.path(), true).unwrap(),
+        &pf,
+        u64::from(len),
+        &mut done,
+        &mut bad,
+        &crate::ctx::Ctx::default(),
+    )
+    .unwrap();
+    assert_eq!(fr.bytes_unreadable, 2148);
+    assert_eq!(fr.bytes_good, 18_432);
+    assert_eq!(bad, 2148);
+}
+
+thread_local! {
+    // Buffer bytes cleared for unrecorded extents; per test thread.
+    pub(super) static HOLE_ZEROED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn a_small_hole_clears_no_more_than_it_writes() {
+    let extents = (0..100)
+        .map(|i| crate::udf::AbsExtent {
+            lba: 100 + i,
+            len: 2048,
+            recorded: false,
+        })
+        .collect();
+    let pf = planned(204_800, None, extents);
+    let out = TmpDir::new("small_holes");
+    std::fs::create_dir_all(out.path()).unwrap();
+    let mut dec = crate::whole_disc::UnitAligned::new(
+        DecryptingSectorSource::new(MemDisc::new(), DecryptKeys::None),
+        Vec::new(),
+    );
+    let (mut done, mut bad) = (0u64, 0u64);
+    let before = HOLE_ZEROED.with(std::cell::Cell::get);
+    extract_one_file(
+        &mut dec,
+        &TreeSink::create(out.path(), true).unwrap(),
+        &pf,
+        204_800,
+        &mut done,
+        &mut bad,
+        &crate::ctx::Ctx::default(),
+    )
+    .unwrap();
+    assert!(HOLE_ZEROED.with(std::cell::Cell::get) - before <= 204_800);
+}
