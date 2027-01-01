@@ -35,6 +35,7 @@ pub enum ReadPolicy {
     Recover { batch: u16 },
     /// A live drive: adaptive batches from `batch` down, one ECC recovery read for a unit
     /// that still fails, then a zero-filled, counted unit (`skip_errors`) or a `DiscRead`.
+    /// A lost drive keeps its own error.
     Live { batch: u16, skip_errors: bool },
 }
 
@@ -371,10 +372,18 @@ impl ExtentWalk {
         if self.stopped(&e) {
             return Err(Error::Halted);
         }
-        // A transport failure (status 0xFF: bridge crash/disconnect) is NOT a skippable bad
-        // sector: every later read fails too, so skipping marches the disc producing nothing.
+        // A transport failure (a crashed bridge, an unplugged drive) is not a bad sector: every
+        // later read fails too. It keeps its own error.
         if e.is_scsi_transport_failure() {
-            return Err(Self::disc_read(lba, Some(&e)));
+            return Err(match e {
+                // A bare OS error loses its code on the way out and reads as a failed write.
+                Error::IoError { .. } => Error::ScsiError {
+                    opcode: crate::scsi::SCSI_READ_10,
+                    status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+                    sense: None,
+                },
+                e => e,
+            });
         }
         // The read SOURCE is gone, not bad media: skipping would zero-fill the rest.
         if e.is_source_terminated() {
