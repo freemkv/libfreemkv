@@ -1633,6 +1633,11 @@ impl HdPacks {
         };
         let b = self.bufs.len();
         for (i, pack) in buf[..got].as_chunks::<PACK_LEN>().0.iter().enumerate() {
+            // A lost sector may have been the next NV_PCK: what follows names no key until one comes.
+            if crate::aacs::hddvd::is_hole(pack) {
+                *cpi = None;
+                continue;
+            }
             let kind = classify(pack);
             if let PackKind::Nav(c) = kind {
                 *cpi = c;
@@ -1970,7 +1975,10 @@ fn resolve_forensic(
     if layout.unresolved {
         return Err(Error::FmtsKeyMissing);
     }
-    if let Some(s) = seed.filter(|s| s.0.forensic == ForensicState::Resolved) {
+    let covers = |s: &KeyRing| {
+        (layout.ranges.iter()).all(|&(_, _, i)| i > 0 && usize::from(i) <= s.0.fmts_keys.len())
+    };
+    if let Some(s) = seed.filter(|s| s.0.forensic == ForensicState::Resolved && covers(s)) {
         return Ok(Forensic::Resolved(
             s.0.fmts_keys.clone(),
             s.0.fmts_phases.clone(),
@@ -2052,6 +2060,8 @@ fn build(
             }
         }
     }
+    // Sorted and merged once: every piece's gaps are filled around the same cuts.
+    let cuts = crate::keys::fmts::gap_cuts(&seg_ranges);
     let mut proven = Vec::new();
     for p in ps {
         inner.spans.extend(p.piece.spans.iter().copied());
@@ -2083,11 +2093,7 @@ fn build(
                     })
                     .collect();
                 // Base content around the forensic segments keeps the piece's own key (K-3).
-                ranges.extend(crate::keys::fmts::fill_base_key_gaps(
-                    &extents,
-                    &seg_ranges,
-                    slot,
-                ));
+                ranges.extend(crate::keys::fmts::fill_gaps(&extents, &cuts, slot));
             }
             Verdict::Clear | Verdict::Lazy(_) => {
                 if p.verdict == Verdict::Clear {

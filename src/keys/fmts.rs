@@ -489,25 +489,43 @@ pub(crate) fn filter_addressable_segments(
         .collect()
 }
 
+// The forensic ranges as the cuts [`fill_gaps`] takes: sorted, overlapping or touching ones
+// merged.
+pub(crate) fn gap_cuts(
+    forensic_ranges: &[(u32, u32, usize, crate::decrypt::Phase)],
+) -> Vec<(u32, u32)> {
+    let mut all: Vec<(u32, u32)> = forensic_ranges
+        .iter()
+        .map(|&(s, e, _, _)| (s, e))
+        .filter(|&(s, e)| s < e)
+        .collect();
+    all.sort_unstable();
+    let mut cuts: Vec<(u32, u32)> = Vec::with_capacity(all.len());
+    for (s, e) in all {
+        match cuts.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => cuts.push((s, e)),
+        }
+    }
+    cuts
+}
+
 // Back-fill LBA gaps NOT covered by forensic segment ranges with the base Unit Key, so the map
 // is a COMPLETE positive list over the title's content extents.
-pub(crate) fn fill_base_key_gaps(
+pub(crate) fn fill_gaps(
     extents: &[crate::disc::Extent],
-    forensic_ranges: &[(u32, u32, usize, crate::decrypt::Phase)],
+    cuts: &[(u32, u32)],
     base_idx: usize,
 ) -> Vec<(u32, u32, usize, crate::decrypt::Phase)> {
-    let cuts: Vec<(u32, u32)> = {
-        let mut c: Vec<(u32, u32)> = forensic_ranges.iter().map(|&(s, e, _, _)| (s, e)).collect();
-        c.sort_unstable();
-        c
-    };
     let mut fills = Vec::new();
     for ext in extents {
         let end = ext.start_lba.saturating_add(ext.sector_count);
         let mut cur = ext.start_lba;
-        for &(cs, ce) in &cuts {
-            if ce <= cur || cs >= end {
-                continue; // cut outside this extent
+        // Disjoint and sorted, so their ends ascend too.
+        for &(cs, ce) in &cuts[cuts.partition_point(|c| c.1 <= cur)..] {
+            super::step();
+            if cs >= end {
+                break;
             }
             if cs > cur {
                 fills.push((cur, cs, base_idx, crate::decrypt::Phase::All));
@@ -519,6 +537,15 @@ pub(crate) fn fill_base_key_gaps(
         }
     }
     fills
+}
+
+#[cfg(test)]
+pub(crate) fn fill_base_key_gaps(
+    extents: &[crate::disc::Extent],
+    forensic_ranges: &[(u32, u32, usize, crate::decrypt::Phase)],
+    base_idx: usize,
+) -> Vec<(u32, u32, usize, crate::decrypt::Phase)> {
+    fill_gaps(extents, &gap_cuts(forensic_ranges), base_idx)
 }
 
 #[cfg(test)]
