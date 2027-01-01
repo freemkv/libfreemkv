@@ -408,11 +408,17 @@ impl Reopener {
 // The nodes a drive that came back may be opened by: the old path first, as a container can have
 // its own name for it, then the kernel's sg node and the sr node behind it.
 fn reopen_paths(old: &Path, node: &str, sys: &Path, dev: &Path) -> Vec<PathBuf> {
-    let _ = sys;
+    let block = display_name(&sys.join("class/scsi_generic"), node, "");
     let mut paths = vec![old.to_path_buf()];
-    let kernel = dev.join(node);
-    if !paths.contains(&kernel) {
-        paths.push(kernel);
+    for name in [
+        Some(std::ffi::OsStr::new(node)),
+        Path::new(&block).file_name(),
+    ] {
+        if let Some(path) = name.map(|n| dev.join(n))
+            && !paths.contains(&path)
+        {
+            paths.push(path);
+        }
     }
     paths
 }
@@ -780,21 +786,28 @@ impl SgIoTransport {
         if !is_node(&node, "sr") {
             return device;
         }
-        let sg_dir = sys
-            .join("class/block")
-            .join(node.file_name().unwrap_or_default())
-            .join("device/scsi_generic");
-        std::fs::read_dir(sg_dir)
+        // By number where the node is a device: a container can map one under any name.
+        let drive = match device_at(&node) {
+            Some(number) => sysfs_node(number, sys),
+            None => Some(
+                sys.join("class/block")
+                    .join(node.file_name().unwrap_or_default()),
+            ),
+        };
+        let Some(drive) = drive else {
+            return node;
+        };
+        // The sg node by that name must be the same drive's too.
+        let is_its_sg = |p: &Path| match device_at(p) {
+            Some(number) => sysfs_node(number, sys).is_some_and(|n| n.file_name() == p.file_name()),
+            None => true,
+        };
+        std::fs::read_dir(drive.join("device/scsi_generic"))
             .into_iter()
             .flatten()
             .flatten()
             .map(|e| dev.join(e.file_name()))
-            .find(|p| {
-                // SAFETY: `to_c_path` gives a NUL-terminated path that outlives the call.
-                unsafe {
-                    libc::access(Self::to_c_path(p).as_ptr().cast(), libc::R_OK | libc::W_OK) == 0
-                }
-            })
+            .find(|p| is_its_sg(p) && can_open(p))
             .unwrap_or(node)
     }
 }
@@ -1101,12 +1114,12 @@ fn can_open(node: &Path) -> bool {
 }
 
 // The first node that can be opened, else the first: a drive that refuses us is still listed.
-fn first_usable(nodes: &[PathBuf], _can_open: impl Fn(&Path) -> bool) -> Option<&PathBuf> {
-    nodes.first()
+fn first_usable(nodes: &[PathBuf], can_open: impl Fn(&Path) -> bool) -> Option<&PathBuf> {
+    nodes.iter().find(|n| can_open(n)).or(nodes.first())
 }
 
-/// The node to open the drive `name` by: its own, else that of its block device (a container
-/// may be given `/dev/srN` alone). `None` if neither is there.
+/// The node to open the drive `name` by: its own, else that of its block device (a user or a
+/// container may be given `/dev/srN` alone). `None` if neither is there.
 fn usable_node(sg_class: &Path, dev: &Path, name: &str) -> Option<String> {
     let block = display_name(sg_class, name, "");
     let nodes: Vec<PathBuf> = [

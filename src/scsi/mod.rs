@@ -511,8 +511,9 @@ pub(crate) fn open_with(device: &Path, halt: &crate::halt::Halt) -> Result<Box<d
 /// no firmware reset, no init.
 #[derive(Debug, Clone)]
 pub struct DriveInfo {
-    /// Platform device path: `/dev/sgN`, or `/dev/srN` where there is no sg node (Linux), a
-    /// stable optical-service `ioreg:<id>` selector (macOS), `\\.\CdRomN` (Windows).
+    /// Platform device path: `/dev/sgN`, or `/dev/srN` where there is no sg node or it may not be
+    /// opened (Linux), a stable optical-service `ioreg:<id>` selector (macOS), `\\.\CdRomN`
+    /// (Windows).
     pub path: String,
     /// The name the OS shows users: a drive letter like `E:` (Windows),
     /// `/dev/srN` (Linux), `diskN` (macOS, only while a disc is mounted).
