@@ -1,6 +1,6 @@
-//! POSIX directory-fsync. Active on unix and any non-Windows fallback target
-//! (BSD, illumos, …) — all share the same `File::open(dir).sync_all()`
-//! semantics. The Windows no-op lives in the sibling `windows` module.
+//! POSIX directory-fsync. Active on unix and any non-Windows fallback target (BSD, illumos, …):
+//! all open the folder and flush it like a file. The Windows no-op lives in the sibling
+//! `windows` module.
 
 use std::io;
 use std::path::Path;
@@ -13,7 +13,8 @@ pub(super) fn fsync_dir(dir: &Path) -> io::Result<()> {
         Err(e) if has_errno(&e, OPEN_TOLERATED) => return Ok(()),
         Err(e) => return Err(e),
     };
-    match f.sync_all() {
+    // As for a file: where the volume has no full flush (macOS `F_FULLFSYNC`), a plain one.
+    match crate::io::flush::os_ops(&f).finish(&f) {
         Err(e) if !has_errno(&e, SYNC_TOLERATED) => Err(e),
         _ => Ok(()),
     }
