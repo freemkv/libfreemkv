@@ -202,49 +202,22 @@ pub(super) fn write_hdr10<W: Write + Seek>(
     let lum = |v: u32| -> f64 { v as f64 * HDR10_LUMINANCE_UNIT };
 
     let mm_pos = ebml::start_master(w, ebml::MASTERING_METADATA)?;
-    // SEI index 2 = Red, 0 = Green, 1 = Blue.
-    ebml::write_float(
-        w,
-        ebml::PRIMARY_R_CHROMATICITY_X,
-        chroma(h.display_primaries_x[2]),
-    )?;
-    ebml::write_float(
-        w,
-        ebml::PRIMARY_R_CHROMATICITY_Y,
-        chroma(h.display_primaries_y[2]),
-    )?;
-    ebml::write_float(
-        w,
-        ebml::PRIMARY_G_CHROMATICITY_X,
-        chroma(h.display_primaries_x[0]),
-    )?;
-    ebml::write_float(
-        w,
-        ebml::PRIMARY_G_CHROMATICITY_Y,
-        chroma(h.display_primaries_y[0]),
-    )?;
-    ebml::write_float(
-        w,
-        ebml::PRIMARY_B_CHROMATICITY_X,
-        chroma(h.display_primaries_x[1]),
-    )?;
-    ebml::write_float(
-        w,
-        ebml::PRIMARY_B_CHROMATICITY_Y,
-        chroma(h.display_primaries_y[1]),
-    )?;
-    ebml::write_float(w, ebml::WHITE_POINT_CHROMATICITY_X, chroma(h.white_point_x))?;
-    ebml::write_float(w, ebml::WHITE_POINT_CHROMATICITY_Y, chroma(h.white_point_y))?;
-    ebml::write_float(
-        w,
-        ebml::LUMINANCE_MAX,
-        lum(h.max_display_mastering_luminance),
-    )?;
-    ebml::write_float(
-        w,
-        ebml::LUMINANCE_MIN,
-        lum(h.min_display_mastering_luminance),
-    )?;
+    let (x, y) = (h.display_primaries_x, h.display_primaries_y);
+    for (id, value) in [
+        // SEI index 2 = Red, 0 = Green, 1 = Blue.
+        (ebml::PRIMARY_R_CHROMATICITY_X, chroma(x[2])),
+        (ebml::PRIMARY_R_CHROMATICITY_Y, chroma(y[2])),
+        (ebml::PRIMARY_G_CHROMATICITY_X, chroma(x[0])),
+        (ebml::PRIMARY_G_CHROMATICITY_Y, chroma(y[0])),
+        (ebml::PRIMARY_B_CHROMATICITY_X, chroma(x[1])),
+        (ebml::PRIMARY_B_CHROMATICITY_Y, chroma(y[1])),
+        (ebml::WHITE_POINT_CHROMATICITY_X, chroma(h.white_point_x)),
+        (ebml::WHITE_POINT_CHROMATICITY_Y, chroma(h.white_point_y)),
+        (ebml::LUMINANCE_MAX, lum(h.max_display_mastering_luminance)),
+        (ebml::LUMINANCE_MIN, lum(h.min_display_mastering_luminance)),
+    ] {
+        ebml::write_float(w, id, value)?;
+    }
     ebml::end_master(w, mm_pos)?;
 
     // Optional, independent Colour children (RFC 9559): absent SEI → element omitted.
