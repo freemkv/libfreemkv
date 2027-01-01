@@ -3,6 +3,7 @@
 
 use crate::disc::{Codec, DiscTitle, Stream};
 use crate::mux::fit::{FitReport, SkipReason};
+use std::ops::RangeInclusive;
 
 /// How one carried track is packetized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,6 +18,12 @@ pub(crate) enum Carriage {
     Private { sub_id: u8, kind: PrivateKind },
 }
 
+/// The DVD private_stream_1 sub-id ranges (design §2.2 table).
+pub(crate) const AC3_IDS: RangeInclusive<u8> = 0x80..=0x87;
+pub(crate) const DTS_IDS: RangeInclusive<u8> = 0x88..=0x8F;
+pub(crate) const LPCM_IDS: RangeInclusive<u8> = 0xA0..=0xA7;
+pub(crate) const SUBPICTURE_IDS: RangeInclusive<u8> = 0x20..=0x3F;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PrivateKind {
     Ac3,
@@ -26,13 +33,12 @@ pub(crate) enum PrivateKind {
 }
 
 impl PrivateKind {
-    /// The DVD sub-id range (design §2.2 table).
-    fn range(self) -> std::ops::RangeInclusive<u8> {
+    fn range(self) -> RangeInclusive<u8> {
         match self {
-            PrivateKind::Ac3 => 0x80..=0x87,
-            PrivateKind::Dts => 0x88..=0x8F,
-            PrivateKind::Lpcm { .. } => 0xA0..=0xA7,
-            PrivateKind::Subpicture => 0x20..=0x3F,
+            PrivateKind::Ac3 => AC3_IDS,
+            PrivateKind::Dts => DTS_IDS,
+            PrivateKind::Lpcm { .. } => LPCM_IDS,
+            PrivateKind::Subpicture => SUBPICTURE_IDS,
         }
     }
 }

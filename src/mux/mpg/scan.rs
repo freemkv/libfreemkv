@@ -2,6 +2,7 @@
 //! present (track order, stream types, ISO 639, the 13818-3 hierarchy, the FMKV tag-0xFA
 //! table and palette), and in-band probes in every case.
 
+use super::fit::{AC3_IDS, DTS_IDS, LPCM_IDS, SUBPICTURE_IDS};
 use super::pack;
 use crate::disc::{
     AudioChannels, AudioStream, Codec, ColorSpace, FrameRate, HdrFormat, LabelPurpose,
@@ -448,7 +449,7 @@ pub(crate) fn scan(head: &[u8]) -> Option<Scan> {
                 let lang = info.map(|i| lang_of(i.lang)).unwrap_or_default();
                 let pid = 0xBD00 | u16::from(sub);
                 let s = match sub {
-                    0x80..=0x87 => audio(
+                    s if AC3_IDS.contains(&s) => audio(
                         pid,
                         Codec::Ac3,
                         AudioChannels::Unknown,
@@ -456,7 +457,7 @@ pub(crate) fn scan(head: &[u8]) -> Option<Scan> {
                         lang,
                         String::new(),
                     ),
-                    0x88..=0x8F => audio(
+                    s if DTS_IDS.contains(&s) => audio(
                         pid,
                         Codec::Dts,
                         AudioChannels::Unknown,
@@ -464,7 +465,7 @@ pub(crate) fn scan(head: &[u8]) -> Option<Scan> {
                         lang,
                         String::new(),
                     ),
-                    0xA0..=0xA7 => {
+                    s if LPCM_IDS.contains(&s) => {
                         let (ch, rate) = probe_lpcm(es);
                         audio(pid, Codec::Lpcm, ch, rate, lang, String::new())
                     }
@@ -476,7 +477,7 @@ pub(crate) fn scan(head: &[u8]) -> Option<Scan> {
                         lang,
                         String::new(),
                     ),
-                    0x20..=0x3F => Stream::Subtitle(SubtitleStream {
+                    s if SUBPICTURE_IDS.contains(&s) => Stream::Subtitle(SubtitleStream {
                         pid: u16::from(sub),
                         codec: Codec::DvdSub,
                         language: lang.into(),
