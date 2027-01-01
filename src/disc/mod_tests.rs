@@ -277,7 +277,12 @@ fn dvd_takes_the_one_encryption_decision() {
     let mut locked = clear;
     locked[0x14] |= 0x10;
     crate::css::lfsr::scramble_sector(&title_key, &mut locked);
-    let (disc, gate) = dvd_decision(&mut dvd_image_with(&locked), &asked);
+    // Fewer marked packs that nothing judges are stray bits.
+    let mut image = dvd_image_with(&locked);
+    for i in 1..4 {
+        image.put_bytes(9010 + i, &locked);
+    }
+    let (disc, gate) = dvd_decision(&mut image, &asked);
     assert!(disc.encrypted && disc.css.is_none());
     assert!(matches!(gate, Err(Error::CssNoDiscKey)), "{gate:?}");
 
