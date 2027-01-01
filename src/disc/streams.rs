@@ -364,7 +364,7 @@ impl Codec {
 
     // Every variant but `Unknown`, which `FromStr` falls back to. Add a new one here too: the
     // compiler does not check this list.
-    const ALL_CODECS: &[Codec] = &[
+    pub(super) const ALL_CODECS: &[Codec] = &[
         Codec::Hevc,
         Codec::H264,
         Codec::Vc1,

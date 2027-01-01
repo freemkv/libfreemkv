@@ -7,8 +7,6 @@ use super::mkv::{MkvMuxer, MkvTrack};
 use super::{WriteSeek, ebml};
 use crate::disc::*;
 use std::borrow::Cow;
-#[cfg(test)]
-use std::io::Seek as _;
 use std::io::{self, Read};
 
 mod block;
