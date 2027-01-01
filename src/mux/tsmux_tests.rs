@@ -2143,6 +2143,25 @@ fn pictures_behind_a_later_lost_keyframe_are_left_out() {
     }
 }
 
+// Whole parameter sets ahead of a cut slice do not make a keyframe.
+#[test]
+fn a_keyframe_whose_slice_is_cut_behind_its_parameter_sets_is_lost() {
+    let p = es::length_prefixed(&[vec![0x41, 0x9A, 0x11]]);
+    let idr = es::length_prefixed(&[vec![0x65, 0x88, 0x80]]);
+    let mut bad = es::length_prefixed(&[es::sps_with_reorder(0).nal(), vec![0x68, 0xEE]]);
+    bad.extend_from_slice(&[0, 0, 0, 9, 0x65, 0x88]);
+    let (out, cut) = h264_frames(&[
+        (true, &idr),
+        (false, &p),
+        (true, &bad),
+        (false, &p),
+        (true, &idr),
+    ]);
+    assert_eq!((out.len(), cut), (3, 2));
+    let (out, cut) = h264_frames(&[(true, &bad), (false, &p), (true, &idr), (false, &p)]);
+    assert_eq!((out.len(), cut), (2, 2));
+}
+
 #[test]
 fn a_zero_filled_first_keyframe_does_not_arm_the_track() {
     let p = es::length_prefixed(&[vec![0x41, 0x9A, 0x11]]);
@@ -2157,7 +2176,7 @@ fn a_zero_filled_first_keyframe_does_not_arm_the_track() {
 fn leading_pictures_behind_a_lost_keyframe_are_left_out() {
     let p = es::length_prefixed(&[vec![0x41, 0x9A, 0x11]]);
     let idr = es::length_prefixed(&[vec![0x65, 0x88, 0x80]]);
-    let zeros = vec![0; 64];
+    let zeros = [0u8; 64];
     let run = |key: &[u8]| {
         let sps = es::sps_with_reorder(0);
         let mut sink = Vec::new();

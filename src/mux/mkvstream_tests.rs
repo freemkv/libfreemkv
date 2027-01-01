@@ -5700,15 +5700,21 @@ fn a_stray_early_sound_frame_does_not_move_the_file() {
     assert_eq!(pts_of(&run(100_000_000), 0), vec![HOUR]);
 }
 
-// The dependent view is not read, so its record is not handed on either.
+// A dependent view in BlockAdditions is not read, so its record is not handed on either. One in
+// the Blocks themselves is.
 #[test]
 fn a_3d_track_read_back_has_a_plain_avcc() {
     let avcc = vec![
         1, 0x64, 0x00, 0x29, 0xFF, 0xE1, 0, 2, 0x67, 0x64, 1, 0, 1, 0x68,
     ];
-    let read = |private: &[u8]| {
+    let read = |private: &[u8], mapped: bool| {
         let mut extra = Vec::new();
         ebml::write_binary(&mut extra, ebml::CODEC_PRIVATE, private).unwrap();
+        if mapped {
+            let map = ebml::start_master_buf(&mut extra, ebml::BLOCK_ADDITION_MAPPING).unwrap();
+            ebml::write_uint(&mut extra, ebml::BLOCK_ADD_ID_TYPE, 0x6D76_6343).unwrap();
+            ebml::end_master_buf(&mut extra, map).unwrap();
+        }
         let bytes = mkv_with_track_extra(ebml::TRACK_TYPE_VIDEO, ebml::CODEC_H264, &extra);
         MkvStream::open(Cursor::new(bytes))
             .unwrap()
@@ -5718,8 +5724,9 @@ fn a_3d_track_read_back_has_a_plain_avcc() {
     mvc.extend_from_slice(&[0, 0, 0, 11]);
     mvc.extend_from_slice(b"mvcC");
     mvc.extend_from_slice(&[1; 7]);
-    assert_eq!(read(&mvc), Some(avcc.clone()));
-    assert_eq!(read(&avcc), Some(avcc));
+    assert_eq!(read(&mvc, true), Some(avcc.clone()));
+    assert_eq!(read(&avcc, true), Some(avcc));
+    assert_eq!(read(&mvc, false), Some(mvc));
 }
 
 // Stripped headers are put back on every laced frame; empty frames must not multiply the file.
