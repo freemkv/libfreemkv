@@ -1951,3 +1951,38 @@ fn a_variant_without_a_hint_keeps_the_codec() {
         assert_eq!(a.label, want);
     }
 }
+
+// A menu loop of one track that outlasts the feature.
+#[test]
+fn a_long_loop_does_not_take_the_features_labels() {
+    let mut labels = vec![
+        audio_label(1, "eng", "", ""),
+        audio_label(2, "fra", "", ""),
+        audio_label(3, "spa", "", ""),
+        audio_label(4, "eng", "", ""),
+    ];
+    labels[3].purpose = LabelPurpose::Commentary;
+    let track = |pid, language| audio(pid, Codec::Ac3, AudioChannels::Stereo, language);
+    let mut titles = vec![
+        DiscTitle {
+            duration_secs: 14404.0,
+            ..title_on_clip("00900.mpls", "00002", vec![track(0x1100, "eng")])
+        },
+        DiscTitle {
+            duration_secs: 6454.0,
+            ..title_on_clip(
+                "00800.mpls",
+                "00001",
+                vec![
+                    track(0x1100, "eng"),
+                    track(0x1101, "fra"),
+                    track(0x1102, "spa"),
+                    track(0x1103, "eng"),
+                ],
+            )
+        },
+    ];
+    apply_labels(&labels, &mut titles);
+    assert_eq!(purposes(&titles[1])[3], LabelPurpose::Commentary);
+    assert_eq!(purposes(&titles[0]), [LabelPurpose::Normal]);
+}

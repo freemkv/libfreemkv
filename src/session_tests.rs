@@ -537,3 +537,34 @@ fn an_encrypted_second_title_keeps_the_verdict() {
         vec![(1_000, 900, Kind::Clear), (9_000, 300, Kind::Encrypted)]
     ));
 }
+
+#[test]
+fn an_unreadable_extra_does_not_ask_for_keys() {
+    let disc = disc_with_titles(&[(1_000, 900), (9_000, 300)]);
+    assert!(!verdict(
+        disc,
+        vec![(1_000, 900, Kind::Clear), (9_000, 300, Kind::Unreadable)]
+    ));
+}
+
+#[test]
+fn hundreds_of_titles_cost_a_bounded_number_of_reads() {
+    let titles: Vec<(u32, u32)> = (0..600).map(|i| (3_000 + i * 300, 300)).collect();
+    let mut disc = disc_with_titles(&titles);
+    let mut reader = Layout(vec![(3_000, 600 * 300, Kind::Clear)], 0);
+    apply_folder_encryption_verdict(&mut reader, &mut disc).expect("verdict");
+    assert!(!disc.encrypted);
+    assert!(reader.1 <= 8 + 4 + 600, "{} reads", reader.1);
+}
+
+// Extents that touch are one run: on its own the second starts one sector off the unit grid.
+#[test]
+fn a_split_title_is_sampled_on_its_unit_grid() {
+    let mut disc = disc_with_extents(&[(1_000, 524_287), (525_287, 600_000)]);
+    let ranges = vec![
+        (1_000, 524_286, Kind::Clear),
+        (525_286, 600_001, Kind::Encrypted),
+    ];
+    apply_folder_encryption_verdict(&mut Layout(ranges, 0), &mut disc).expect("verdict");
+    assert!(disc.encrypted);
+}

@@ -3211,3 +3211,80 @@ fn a_missing_purpose_enum_is_not_high_confidence() {
         assert_eq!(r.confidence, want, "unread enum: {unread_enum}");
     }
 }
+
+#[test]
+fn one_table_without_a_playlist_keeps_its_slots() {
+    let bind = title_class(&[MAIN], &[(800, 0)], false);
+    let (mut disc, udf) = bd_disc(&title_jar(bind, false), &[]);
+    let r = parse(&mut disc, &udf).expect("deluxe labels");
+    for (language, slot) in [("eng", 1), ("fra", 2), ("spa", 3)] {
+        assert_eq!(bound(&r, language), [(slot, None)], "{language}");
+    }
+}
+
+// Four `new Sub(slot, language)` bindings that hang on no title.
+fn subtitle_class() -> Vec<u8> {
+    let mut cp = Cp::new();
+    let sub = cp.class("com/bydeluxe/Sub").to_be_bytes();
+    let descriptor = "(ILcom/bydeluxe/Lang;)V";
+    let init = cp.member(true, "com/bydeluxe/Sub", "<init>", descriptor);
+    let mut code = Vec::new();
+    for (slot, language) in (1u8..).zip(["English", "French", "Spanish", "Dutch"]) {
+        code.push(NEW);
+        code.extend(sub);
+        code.extend([DUP, BIPUSH, slot, GETSTATIC]);
+        code.extend(cp.language(language));
+        code.push(INVOKESPECIAL);
+        code.extend(init);
+        code.push(POP);
+    }
+    cp.into_class("com/bydeluxe/Subs", code)
+}
+
+#[test]
+fn a_list_outside_the_titles_is_kept() {
+    let mut jar = title_jar(title_class(&[MAIN], &[(800, 0)], false), false);
+    jar.push(("com/bydeluxe/Subs.class", subtitle_class()));
+    let (mut disc, udf) = bd_disc(&jar, &[]);
+    let r = parse(&mut disc, &udf).expect("deluxe labels");
+    let subtitles: Vec<u16> = r
+        .labels
+        .iter()
+        .filter(|l| l.stream_type == StreamLabelType::Subtitle)
+        .map(|l| l.stream_number)
+        .collect();
+    assert_eq!(subtitles, [1, 2, 3, 4]);
+}
+
+#[test]
+fn another_cut_on_another_clip_keeps_the_labels() {
+    use crate::disc::Codec;
+    let table: &[SynStream] = &[
+        (1, "English", Some("Normal")),
+        (2, "French", Some("Normal")),
+        (3, "English", Some("Commentary")),
+    ];
+    let streams = [(0x1100, "eng"), (0x1101, "fra"), (0x1102, "eng")];
+    let (mut disc, udf) = bd_disc(
+        &title_jar(title_class(&[table], &[(800, 0)], false), true),
+        &[
+            ("00800.mpls", audio_playlist(b"00001", &streams)),
+            ("00801.mpls", audio_playlist(b"00002", &streams)),
+        ],
+    );
+    let audio = streams.map(|(pid, lang)| (pid, Codec::Ac3, lang));
+    let mut titles = vec![
+        bd_title(800, "00001", &audio),
+        bd_title(801, "00002", &audio),
+    ];
+    super::super::apply(&mut disc, &udf, &mut titles);
+    let n = LabelPurpose::Normal;
+    for title in &titles {
+        assert_eq!(
+            audio_purposes(title),
+            [n, n, LabelPurpose::Commentary],
+            "{}",
+            title.playlist
+        );
+    }
+}

@@ -760,3 +760,14 @@ fn a_label_manifest_read_error_is_logged() {
         "{events:?}"
     );
 }
+
+// The stream list states commentary itself: a button name's prefix does not add it.
+#[test]
+fn a_commentary_toggle_does_not_turn_the_main_track_into_commentary() {
+    let ls: &[u8] = b"1,audio_production,1,eng\n";
+    let mb: &[u8] = b"audio_commentary_off.streamNumber=1\n";
+    let (mut disc, udf) = jar_disc(&[("language_streams.txt", ls), ("menu_base.prop", mb)]);
+    let got = parse(&mut disc, &udf).expect("labels");
+    assert_eq!(got.labels.len(), 1);
+    assert_eq!(got.labels[0].purpose, LabelPurpose::Normal);
+}
