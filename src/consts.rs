@@ -125,10 +125,9 @@ pub mod pes_stream_id {
     /// Highest video stream_id — the `1110 xxxx` video range tops out at 0xEF.
     pub const VIDEO_MAX: u8 = 0xEF;
 
-    /// Inclusive range of every PES `stream_id` that carries demuxable payload:
-    /// [`PRIVATE_STREAM_1`] (0xBD) through [`VIDEO_MAX`] (0xEF) — i.e. private
-    /// stream 1/2, padding, MPEG audio (0xC0-0xDF) and video (0xE0-0xEF). The
-    /// pack (0xBA), system-header (0xBB) and program-end (0xB9) codes sit below
-    /// this range and are deliberately excluded: they're structural, not ES.
+    /// Inclusive range of the PES `stream_id`s from [`PRIVATE_STREAM_1`] (0xBD) through
+    /// [`VIDEO_MAX`] (0xEF). It includes [`PADDING_STREAM`] and [`PRIVATE_STREAM_2`], which
+    /// carry no elementary stream: test for those first. Pack (0xBA), system-header (0xBB)
+    /// and program-end (0xB9) codes are below it.
     pub const PAYLOAD_RANGE: core::ops::RangeInclusive<u8> = PRIVATE_STREAM_1..=VIDEO_MAX;
 }

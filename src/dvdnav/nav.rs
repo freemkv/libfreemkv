@@ -143,9 +143,8 @@ impl Vm {
         self.gprm_tainted[(reg & 0x0F) as usize] = true;
     }
 
-    /// Read a register operand. Per the VM command model, indices `< 16` are
-    /// GPRMs and `>= 128` are SPRMs (0-23 after the `0x80` bias); anything out
-    /// of range reads as 0 rather than panicking.
+    /// Read a register operand. `>= 128` names SPRM `idx - 128` (0 past SPRM 23); anything
+    /// below is a GPRM by its low four bits, so 16..=127 alias GPRMs too.
     fn reg(&self, idx: u8) -> u16 {
         if idx >= 128 {
             self.sprm.get((idx - 128) as usize).copied().unwrap_or(0)
@@ -364,7 +363,7 @@ fn run_first_play(cmds: &[[u8; 8]]) -> Option<u8> {
                 if tainted {
                     vm.taint_gprm(reg);
                 } else {
-                    vm.set(reg, 1, immediate, imm, src);
+                    vm.set(reg, SET_MOV, immediate, imm, src);
                 }
             }
 

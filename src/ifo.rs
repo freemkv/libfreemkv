@@ -1348,7 +1348,7 @@ pub(crate) fn parse_pgcit(
 
     let mut titles = Vec::new();
     // Every `continue` below drops a title the user will never see and must not
-    // be silent: `parse_vmg` warns per skipped title SET, but this was the
+    // be silent: `parse_vmg_with` warns per skipped title SET, but this was the
     // remaining place a disc could quietly report fewer titles than it has.
     let mut skipped = 0usize;
 

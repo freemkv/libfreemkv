@@ -30,7 +30,7 @@ pub(crate) struct ClpiStream {
     /// PID of the stream in the MPEG-TS (matches MPLS).
     pub pid: u16,
     /// BD stream coding type byte (0x80 LPCM, 0x83 TrueHD, 0x86 DTS-HD MA,
-    /// 0x90 PG, etc.). See `labels::mpls_universal::coding_type_to_codec_hint`.
+    /// 0x90 PG, etc.). See `labels::mpls_universal::build_codec_hint`.
     pub coding_type: u8,
     /// ISO 639-2 3-char language code. Empty for video streams.
     pub language: String,
@@ -84,7 +84,7 @@ pub fn parse(data: &[u8]) -> Result<ClipInfo> {
     })
 }
 
-// Parse the ProgramInfo section: per-stream (pid, coding_type, language, codec sub-fields).
+// Parse the ProgramInfo section: per-stream (pid, coding_type, language).
 // On a structural mismatch, returns the fully validated entries parsed so far.
 fn parse_program_info(data: &[u8]) -> Vec<ClpiStream> {
     use crate::consts::coding_type as c;
