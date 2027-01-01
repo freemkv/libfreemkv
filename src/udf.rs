@@ -175,14 +175,14 @@ impl MetaMap {
 /// the space is allocated, not where readable data lives. Dropping a type-1
 /// descriptor would slide later extents' data down, corrupting the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IcbExtent {
+struct IcbExtent {
     /// Partition-relative LBA of the extent.
-    pub lba: u32,
+    lba: u32,
     /// Declared length of the extent in bytes.
-    pub len: u32,
+    len: u32,
     /// `false` for an ECMA-167 4/14.14.1.1 type-1 (allocated, not recorded)
     /// extent, whose bytes are logically zeros and must not be read off media.
-    pub recorded: bool,
+    recorded: bool,
 }
 
 // [`IcbExtent`] with the partition offset applied to an absolute disc LBA.
