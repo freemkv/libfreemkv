@@ -456,6 +456,7 @@ impl TitleRangeIndex {
     // Sorted, deduplicated titles with an extent overlapping any of `query` (half-open).
     fn touching(&self, query: &[(u32, u32)]) -> Vec<usize> {
         let mut t = Vec::new();
+        let mut taken = std::collections::HashSet::new();
         for &(a, b) in query {
             let hi = self.ranges.partition_point(|r| r.0 < b);
             for (blk, &max_end) in self.block_max_end.iter().enumerate() {
@@ -467,8 +468,9 @@ impl TitleRangeIndex {
                     continue;
                 }
                 let block = &self.ranges[lo..hi.min(lo + TITLE_INDEX_BLOCK)];
-                for (s, e, titles) in block {
-                    if *s < b && a < *e {
+                for (i, (s, e, titles)) in block.iter().enumerate() {
+                    // Each range gives its titles once, however many extents touch it.
+                    if *s < b && a < *e && taken.insert(lo + i) {
                         t.extend_from_slice(titles);
                     }
                 }
