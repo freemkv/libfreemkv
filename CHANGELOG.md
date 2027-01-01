@@ -202,6 +202,16 @@
 - mp4:// input: AAC sound in QuickTime .mov files is read with its settings.
 - mp4:// input: crafted files can no longer stall the open.
 - chapters:// (.vtt): chapters less than a millisecond apart are no longer lost.
+- A decrypted Blu-ray that keeps its AACS folder and its encryption flags now rips without a key, and its video is no longer blanked or garbled.
+- A clear disc that keeps its AACS folder is no longer refused because of one unreadable or damaged sector.
+- A title is no longer refused because a clear clip in it holds one damaged unit.
+- A file with only a few encrypted units among clear ones, under a key nobody holds, no longer refuses the title up front: a title rip stops with E7022 at that unit, and an image copy blanks and counts it.
+- One unreadable sector no longer makes key lookup read every stream file again, and each answer from a key source costs fewer reads.
+- Key lookup on a disc with very many small files is faster and can be stopped.
+- FMTS discs: a title outside the forensic clip finds its key, and blank areas in an image no longer end in "forensic key missing".
+- HD DVD: encrypted content with no key always fails with E7013 and is never blanked as damage. On an HD DVD read as clear, one stray scrambled pack now stops the read with E7013.
+- A keyless whole-disc copy fails with the read error when the file list cannot be read, instead of copying encrypted files as they are.
+- Damaged units right after the first decrypted unit of a file are blanked and counted instead of stopping the rip.
 
 ## [1.8.15] — 2026-12-30
 
