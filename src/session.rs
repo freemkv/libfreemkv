@@ -661,8 +661,8 @@ fn read_units(
     }
 }
 
-// Sample points across one run. `all` looks at every point for an encrypted stretch; without
-// it the first clear or unreadable point ends the run.
+// Sample points across one run. `all` looks at every point for an encrypted stretch; without it
+// the first clear point ends the run. An unreadable point is passed over.
 fn sample_run(
     reader: &mut dyn SectorSource,
     (start, sectors): (u32, u32),
@@ -686,10 +686,7 @@ fn sample_run(
             break;
         };
         let Some(buf) = read_units(reader, lba, n, halt)? else {
-            if all {
-                continue;
-            }
-            break;
+            continue;
         };
         match judge(&buf, format) {
             Sample::Encrypted => return Ok(Sample::Encrypted),
