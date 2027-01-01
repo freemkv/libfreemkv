@@ -713,7 +713,7 @@ fn drive_mux_with(
         };
         match read {
             Some(frame) => {
-                buffered_bytes = buffered_bytes.saturating_add(frame.data.len());
+                buffered_bytes = buffered_bytes.saturating_add(buffered_cost(&frame));
                 buffered.push(frame);
                 // Bounded header buffer: a title whose codec_private never resolves
                 // would otherwise buffer the whole stream into RAM until OOM. NOT
@@ -1078,6 +1078,12 @@ const TRUEHD_PROBE_BYTES: usize = 8 * 1024 * 1024;
 // Bytes of one TrueHD track kept for the major-sync parse.
 const TRUEHD_PROBE_TRACK_BYTES: usize = 1024 * 1024;
 
+// What a buffered frame costs: its payload, and never less than its record, so empty frames
+// cannot queue without bound.
+fn buffered_cost(f: &PesFrame) -> usize {
+    f.data.len().max(std::mem::size_of::<PesFrame>())
+}
+
 /// Header completion (BUG-6): a playlist labels a 7.1/Atmos TrueHD track 5.1, so read on into
 /// `buffered` until each TrueHD track shows a major sync (at most `TRUEHD_PROBE_BYTES`) and
 /// label it from that. `Ok(false)` when a Stop ended the read. A title that opens with a
@@ -1124,7 +1130,7 @@ fn complete_truehd(
         }
         match stream.read() {
             Ok(Some(f)) => {
-                *buffered_bytes = buffered_bytes.saturating_add(f.data.len());
+                *buffered_bytes = buffered_bytes.saturating_add(buffered_cost(&f));
                 buffered.push(f);
             }
             Ok(None) => break,

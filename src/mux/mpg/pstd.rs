@@ -112,6 +112,11 @@ pub(crate) struct Au {
     pub lpcm_bits: u8,
 }
 
+// A queued AU costs at least its record, so empty AUs cannot queue without bound.
+fn queue_cost(au: &Au) -> usize {
+    au.data.len().max(std::mem::size_of::<QAu>())
+}
+
 struct QAu {
     au: Au,
     id: u64,
@@ -251,7 +256,7 @@ impl<W: Write> Mux<W> {
         s.last_pts = Some(au.pts);
         s.active = true;
         s.last_dec27 = s.last_dec27.max(dec27);
-        self.queued_bytes += au.data.len();
+        self.queued_bytes += queue_cost(&au);
         let id = self.next_id;
         self.next_id += 1;
         s.queue.push_back(QAu {
@@ -364,7 +369,14 @@ impl<W: Write> Mux<W> {
             _ => false,
         };
         // Never more than the bytes queued: the header states the payload length.
-        let queued = s.queue.iter().map(|q| q.au.data.len()).sum::<usize>() - head.sent;
+        let mut queued = 0usize;
+        for q in &s.queue {
+            queued += q.au.data.len();
+            if queued >= head.sent + avail {
+                break;
+            }
+        }
+        let queued = queued - head.sent;
         let room = room.min(queued);
         if let Some((k, dist)) = Self::next_commencement(s) {
             let q = &s.queue[k];
@@ -510,7 +522,7 @@ impl<W: Write> Mux<W> {
                 // Design §2.4 (MPG3-7): the AU plan_pes let past a buffer it cannot fit.
                 let oversize = (q.au.data.len() + hdr_len) as u64 > buffer_bytes;
                 done_aus.push((dec27, out.len() - 1, oversize));
-                self.queued_bytes -= q.au.data.len();
+                self.queued_bytes -= queue_cost(&q.au);
                 s.queue.pop_front();
             }
         }
@@ -704,7 +716,9 @@ impl<W: Write> Mux<W> {
                 );
                 for s in &mut self.streams {
                     while s.queue.front().is_some_and(|q| q.au.data.is_empty()) {
-                        s.queue.pop_front();
+                        if let Some(q) = s.queue.pop_front() {
+                            self.queued_bytes -= queue_cost(&q.au);
+                        }
                     }
                 }
                 continue;

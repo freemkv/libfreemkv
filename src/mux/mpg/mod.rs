@@ -349,7 +349,7 @@ impl<W: Write + Send> MpgSink<W> {
     // An AU resolved in the arrival domain: into the origin window, or on to the mux.
     fn accept(&mut self, out: usize, au: RelAu) -> io::Result<()> {
         let Some(offset) = self.offset else {
-            self.window_bytes += au.data.len();
+            self.window_bytes += au.data.len().max(size_of::<(usize, RelAu)>());
             self.window.push((out, au));
             return Ok(());
         };
@@ -455,7 +455,10 @@ impl<W: Write + Send> MpgSink<W> {
             return Ok(());
         }
         let newest = self.span.map_or(oldest, |(_, hi)| hi);
-        let held: usize = self.pending_video.iter().map(|p| p.2.len()).sum::<usize>()
+        let record = size_of::<(i64, usize, Vec<u8>)>();
+        let held: usize = (self.pending_video.iter())
+            .map(|p| p.2.len().max(record))
+            .sum::<usize>()
             + if self.offset.is_none() {
                 self.window_bytes
             } else {
