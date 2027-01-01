@@ -6,7 +6,7 @@
 //! tree walk, host-path mapping, sparse-gap handling and file publication.
 //! Decryption, alignment and read recovery belong to the prepared reader and Read stage.
 
-use super::Disc;
+use super::{Disc, ScanReads};
 use crate::error::{Error, Result};
 use crate::io::tree_sink::TreeSink;
 use crate::sector::SectorSource;
@@ -138,7 +138,19 @@ impl Disc {
         reader.hidden_streams = None;
 
         // ── Phase 1: read the FS structure + all file extents (raw) ──────
-        let fs = udf::read_filesystem_sized(reader, self.capacity_sectors)?;
+        let mut reads = ScanReads::new(reader).with_halt(Some(&ctx.halt));
+        let mounted = udf::read_filesystem_sized(&mut reads, self.capacity_sectors);
+        let fs = match reads.verdict(mounted) {
+            Ok(fs) => fs,
+            // Stopped before anything was written.
+            Err(Error::Halted) => {
+                return Ok(ExtractResult {
+                    halted: true,
+                    ..Default::default()
+                });
+            }
+            Err(e) => return Err(e),
+        };
         let unmapped: Vec<u32> = reader
             .unmapped_stream_files()
             .iter()
@@ -150,8 +162,9 @@ impl Disc {
         // where the host would (APFS/NTFS), never on a case-sensitive volume.
         sink.probe_case();
         let mut room = MAX_PLANNED_EXTENTS;
+        let mut reads = ScanReads::new(reader).with_halt(Some(&ctx.halt));
         let planned_all = plan_tree(
-            reader,
+            &mut reads,
             &fs,
             &fs.root,
             Path::new(""),
@@ -162,8 +175,8 @@ impl Disc {
             &mut dirs,
             &mut room,
             &ctx.halt,
-        )
-        .and_then(|()| ctx.halt.check());
+        );
+        let planned_all = reads.verdict(planned_all).and_then(|()| ctx.halt.check());
         match planned_all {
             Ok(()) => {}
             // Stopped before anything was written.
@@ -203,8 +216,9 @@ impl Disc {
                 result.halted = true;
                 break;
             }
-            // §3.7 Note: "PC Host shall decrypt bus-encrypted Clip AV stream file"; this one
-            // cannot be located to de-bus, so it is lost whole rather than written still encrypted.
+            // Lost whole: an unreadable File Entry, too many extents, or a bus-encrypted stream
+            // the bus map lacks (§3.7 Note: "PC Host shall decrypt bus-encrypted Clip AV stream
+            // file"), which would be written still encrypted.
             if pf.unmapped {
                 let (fr, halted) =
                     unmapped_file(pf, total_bytes, &mut done_bytes, &mut done_unreadable, ctx);
