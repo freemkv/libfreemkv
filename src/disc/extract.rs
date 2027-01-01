@@ -135,8 +135,9 @@ impl Disc {
         ctx: &crate::ctx::Ctx,
     ) -> Result<ExtractResult> {
         sink.set_halt(&ctx.halt);
-        // A folder holds listed files only: an unlisted stream is missing, not ciphertext.
-        reader.hidden_streams = None;
+        // A folder holds listed files only, so its filesystem reads are not refused. A stream
+        // file the reader has no place for is lost whole below: it would pass as ciphertext.
+        let hidden = reader.hidden_streams.take().is_some();
 
         // ── Phase 1: read the FS structure + all file extents (raw) ──────
         let mut reads = ScanReads::new(reader).with_halt(Some(&ctx.halt));
@@ -188,6 +189,16 @@ impl Disc {
                 });
             }
             Err(e) => return Err(e),
+        }
+
+        if hidden {
+            for pf in &mut planned {
+                if !pf.unmapped && is_stream_file(&pf.host_rel) && !placed(pf, reader) {
+                    tracing::warn!(target: "freemkv::extract", file = %pf.host_rel.display(), "stream file was not located when the disc was read for its keys; file lost whole");
+                    pf.unmapped = true;
+                    pf.extents = Vec::new();
+                }
+            }
         }
 
         // Free-space pre-check: refuse up front if the tree won't fit, before
@@ -404,6 +415,30 @@ fn plan_tree(
         }
     }
     Ok(())
+}
+
+// Whether `rel` is a file of AACS content: in `BDMV/STREAM`, or an EVO in `HVDVD_TS`.
+fn is_stream_file(rel: &Path) -> bool {
+    let mut parts = rel.iter().map(|c| c.to_string_lossy().to_ascii_uppercase());
+    match parts.next().as_deref() {
+        Some("BDMV") => parts.next().as_deref() == Some("STREAM"),
+        Some("HVDVD_TS") => parts.next_back().is_some_and(|n| n.ends_with(".EVO")),
+        _ => false,
+    }
+}
+
+// Whether all that is read of `pf` lies in the content the reader was built over.
+fn placed<S: SectorSource>(
+    pf: &PlannedFile,
+    reader: &crate::whole_disc::PreparedReader<S>,
+) -> bool {
+    let mut at = 0u64;
+    pf.extents.iter().all(|e| {
+        let left = pf.size.saturating_sub(at);
+        at = at.saturating_add(u64::from(e.len).next_multiple_of(SECTOR_BYTES_U64));
+        let read = u64::from(e.len).min(left).div_ceil(SECTOR_BYTES_U64);
+        !e.recorded || reader.covers(e.lba, read)
+    })
 }
 
 // The root folder names at `dest`. A read view `fs` that could not rename (mirror needs
