@@ -290,6 +290,15 @@ impl KeyEvidence {
                 Some(fs) => super::fmts::layout(fs, &mut buffered)?,
                 None => None,
             };
+            if forensic
+                && self.fmts.is_none()
+                && let Some(fs) = &fs
+            {
+                let cut = fs.cut_short(fs.find_dir("/AACS").unwrap_or(&fs.root));
+                if let Some(sector) = cut {
+                    tracing::warn!(target: "freemkv::keys", sector, code = crate::error::E_FMTS_KEY_MISSING, "the damaged AACS folder may hide the forensic segment table: forensic segments, if any, decrypt wrongly");
+                }
+            }
         }
         Ok(())
     }
