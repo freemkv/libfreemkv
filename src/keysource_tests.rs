@@ -1,6 +1,29 @@
 use super::*;
 use crate::aacs::types::UnitKey;
 
+// Test helper: the flagged units of bare extents.
+fn encrypted_units_in(
+    reader: &mut dyn crate::sector::SectorSource,
+    extents: &[crate::disc::Extent],
+    format: crate::disc::ContentFormat,
+    n: usize,
+) -> Vec<Vec<u8>> {
+    encrypted_units_outside(reader, extents, format, n, &[])
+}
+
+// Test helper: `encrypted_units_in` taking no unit that touches a `skip` range `[start, end)`.
+// Takes every flagged unit; the sampler itself asks for `holds_ciphertext`.
+fn encrypted_units_outside(
+    reader: &mut dyn crate::sector::SectorSource,
+    extents: &[crate::disc::Extent],
+    format: crate::disc::ContentFormat,
+    n: usize,
+    skip: &[(u32, u32)],
+) -> Vec<Vec<u8>> {
+    let flagged = |u: &[u8]| crate::aacs::content::aacs_unit_encrypted(u, format);
+    encrypted_units_until(reader, extents, format, n, skip, None, &flagged)
+}
+
 fn units(n: usize) -> Vec<Vec<u8>> {
     (0..n).map(|i| vec![i as u8; 4]).collect()
 }
