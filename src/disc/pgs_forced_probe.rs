@@ -363,12 +363,27 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
     // nothing usable for them. A track already answered by the cache is not
     // demuxed again from that extent, so its evidence is counted exactly once.
     let wanted = |sector_count: u32| planned_coverage(sector_count, share(sector_count));
-    let Some(todo) = plan_probe(&title.extents, &pg_pids, wanted, cache, &mut evidence, halt)
-    else {
+    let Some(todo) = plan_probe(
+        &title.extents,
+        &pg_pids,
+        &wanted,
+        cache,
+        &mut evidence,
+        halt,
+    ) else {
         // Stopped part way: as after a cut-short read, only "not forced" may be said.
         apply_verdicts(title, &verdicts(&evidence, false));
         return;
     };
+
+    // More extents than the budget reaches: take every step-th first, so the sample spans the
+    // title instead of its head.
+    let planned: u64 = todo
+        .iter()
+        .map(|(e, _)| u64::from(wanted(e.sector_count)))
+        .sum();
+    let step = planned.div_ceil(u64::from(PROBE_BUDGET_SECTORS)).max(1) as usize;
+    let order = (0..step).flat_map(|s| (s..todo.len()).step_by(step));
 
     // Compose what is known so far for one track: the evidence carried in from
     // other extents / the cache, plus what THIS extent's trackers have seen.
@@ -424,7 +439,7 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
     // flow: every exit below names its reason, and the reason decides what may be
     // asserted from what was observed.
     let mut stop = StopReason::Exhausted;
-    'outer: for (ext, fresh_pids) in &todo {
+    'outer: for (ext, fresh_pids) in order.map(|i| &todo[i]) {
         // Trackers are per-extent, for tracks this extent still owes evidence for;
         // an already-answered track isn't demuxed again, so no observation is
         // double-counted and no budget is spent on tracks with nothing left to say.
