@@ -297,7 +297,7 @@ fn the_header_states_the_coded_size() {
         ..Default::default()
     };
     let cp = avcc(&sps.nal());
-    let (w, h) = crate::mux::decode_ts::coded_picture_size(Codec::H264, &cp).expect("SPS size");
+    let (w, h) = crate::mux::picture::coded_picture_size(Codec::H264, &cp).expect("SPS size");
     assert_eq!(w, 1440);
     t.codec_privates = vec![Some(cp)];
     let header = MapHeader::from_title(&t, SourceInfo::default());
