@@ -148,13 +148,20 @@ pub(crate) fn resolve(
         run(&mut vm, start, is_feature).is_some_and(|id| id != pick)
     };
     let (mut langs, mut countries): (Vec<u32>, Vec<u32>) = Default::default();
-    for c in mobjs.iter().flat_map(|o| &o.cmds).filter(|c| c.imm_op2) {
+    // A compare may hold its code in either operand.
+    let codes_in = mobjs.iter().flat_map(|o| &o.cmds).flat_map(|c| {
+        [
+            (c.imm_op1 && c.grp == 1).then_some(c.dst),
+            c.imm_op2.then_some(c.src),
+        ]
+    });
+    for v in codes_in.flatten() {
         for (codes, fits) in [
-            (&mut langs, is_language(c.src)),
-            (&mut countries, is_country(c.src)),
+            (&mut langs, is_language(v)),
+            (&mut countries, is_country(v)),
         ] {
-            if fits && codes.len() < MAX_CODES && !codes.contains(&c.src) {
-                codes.push(c.src);
+            if fits && codes.len() < MAX_CODES && !codes.contains(&v) {
+                codes.push(v);
             }
         }
     }
