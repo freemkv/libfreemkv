@@ -541,9 +541,7 @@ impl UdfFs {
                     "folder's extent list cannot be read; left out of the ranges"
                 ),
             }
-            charge_dir_sectors(&mut aed_sectors, aeds.len() as u32, &self.meta)?;
-            ranges.extend(aeds.iter().map(|&a| (a, 1)));
-            compact_ranges(ranges, self.meta.start())?;
+            self.take_aeds(&aeds, &mut aed_sectors, ranges)?;
         }
         Ok(())
     }
@@ -642,19 +640,13 @@ impl UdfFs {
                 {
                     return Err(e);
                 }
-                charge_dir_sectors(&mut aed_sectors, aeds.len() as u32, &self.meta)?;
-                ranges.extend(aeds.iter().map(|&a| (a, 1)));
-                compact_ranges(&mut ranges, self.meta.start())?;
+                self.take_aeds(&aeds, &mut aed_sectors, &mut ranges)?;
                 continue;
             }
             let exts = self.data_extents_abs(reader, e, &mut aeds);
             match exts {
                 Ok(exts) if e.is_dir => ranges.extend(folder_ranges(e.meta_lba, &exts)),
-                Ok(exts) => ranges.extend(
-                    exts.iter()
-                        .filter(|x| x.recorded && x.len > 0)
-                        .map(|x| (x.lba, (x.len as u64).div_ceil(SECTOR_BYTES_U64) as u32)),
-                ),
+                Ok(exts) => ranges.extend(recorded_ranges(&exts)),
                 // Embedded data lives in the File Entry already staged above.
                 Err(Error::UdfEmbeddedData) => {}
                 // The mount lists such a folder empty, and so will a mount of the staged image.
@@ -668,12 +660,17 @@ impl UdfFs {
                 // An unread File Entry would stage a tree missing that file's data.
                 Err(err) => return Err(err),
             }
-            charge_dir_sectors(&mut aed_sectors, aeds.len() as u32, &self.meta)?;
-            ranges.extend(aeds.iter().map(|&a| (a, 1)));
-            compact_ranges(&mut ranges, self.meta.start())?;
+            self.take_aeds(&aeds, &mut aed_sectors, &mut ranges)?;
         }
         ranges.sort_by_key(|r| r.0);
         Ok(merge_ranges(&ranges))
+    }
+
+    // Charges a File Entry's continuation blocks to a range walk and adds them to `ranges`.
+    fn take_aeds(&self, aeds: &[u32], spent: &mut u32, ranges: &mut Vec<(u32, u32)>) -> Result<()> {
+        self.charge_aeds(spent, aeds.len())?;
+        ranges.extend(aeds.iter().map(|&a| (a, 1)));
+        compact_ranges(ranges, self.meta.start())
     }
 
     // Charges `n` continuation blocks to a walk's cap, MAX_TOTAL_DIR_SECTORS.
@@ -1182,14 +1179,17 @@ impl UdfFs {
     }
 }
 
+// The sector ranges of the extents that hold recorded data.
+fn recorded_ranges(exts: &[AbsExtent]) -> impl Iterator<Item = (u32, u32)> {
+    exts.iter()
+        .filter(|x| x.recorded && x.len > 0)
+        .map(|x| (x.lba, u64::from(x.len).div_ceil(SECTOR_BYTES_U64) as u32))
+}
+
 // A folder's recorded extents as sector ranges. Empty when they hold more than a mount reads of
 // one folder (MAX_DIR_BYTES): no mount reads them, and the length is the disc's own claim.
 fn folder_ranges(icb_lba: u32, exts: &[AbsExtent]) -> Vec<(u32, u32)> {
-    let ranges: Vec<(u32, u32)> = exts
-        .iter()
-        .filter(|x| x.recorded && x.len > 0)
-        .map(|x| (x.lba, u64::from(x.len).div_ceil(SECTOR_BYTES_U64) as u32))
-        .collect();
+    let ranges: Vec<(u32, u32)> = recorded_ranges(exts).collect();
     let sectors: u64 = ranges.iter().map(|r| u64::from(r.1)).sum();
     if sectors > u64::from(MAX_DIR_BYTES) / SECTOR_BYTES_U64 {
         tracing::warn!(target: "freemkv::udf", icb_lba, sectors, "folder's list is longer than a mount reads; left out of the ranges");
