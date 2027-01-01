@@ -442,6 +442,7 @@ fn names_read_but_not_yet_planned_count_against_the_cap() {
 }
 
 // A short set's continuation part is placed by its own pack: a failed read of it is not a guess.
+#[cfg(unix)]
 #[test]
 fn a_part_that_fails_to_read_is_reported() {
     let tmp = tempfile::tempdir().unwrap();

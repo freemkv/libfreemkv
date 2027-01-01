@@ -2512,3 +2512,23 @@ fn a_play_all_title_does_not_spend_the_repeat_budget() {
         assert!(forced_flag(&episode, 0x1200), "clip {i}");
     }
 }
+
+// Every track of a label's title is counted over equal coverage, whatever was read before.
+#[test]
+fn a_wrong_label_is_cleared_in_every_title_over_an_unevenly_read_clip() {
+    let mut own = track(0x1203, 6, 300, 3333);
+    own.forced = true;
+    let mut reader = SyntheticClipReader::new(vec![
+        track(LABELLED, 0, 300, 3333),
+        track(0x1201, 3, 300, 3333),
+        own,
+    ]);
+    let mut cache = ForcedProbeCache::new();
+    let mut first = labelled_title(LABELLED, &[0x1201], 1);
+    probe_and_set_forced(&mut reader, &mut first, &mut cache, None);
+    for run in 0..2 {
+        let mut longer = labelled_title(LABELLED, &[0x1201, 0x1203], 5);
+        probe_and_set_forced(&mut reader, &mut longer, &mut cache, None);
+        assert!(!forced_flag(&longer, LABELLED), "run {run}");
+    }
+}

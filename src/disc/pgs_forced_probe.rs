@@ -336,6 +336,7 @@ fn plan_probe(
     let mut reread: HashSet<u16> = HashSet::new();
     let all: Rc<[u16]> = Rc::from(pg_pids);
     let mut own = 0usize;
+    let any_label = pg_pids.iter().any(|&p| labelled(p));
     for ext in extents {
         if halt.is_some_and(|h| h.is_cancelled()) {
             return None;
@@ -386,9 +387,15 @@ fn plan_probe(
             };
             slot.merge(if reread.contains(&pid) {
                 hit.evidence.proven()
-            } else if labelled(pid) && hit.covered > least {
-                // A label counted over more than another track is scaled down to it.
-                hit.evidence.scaled(least, hit.covered)
+            } else if any_label && hit.covered > least {
+                // A label is judged over equal coverage: all counts are scaled down to the
+                // least-read track's. A promotion keeps the sets it needs.
+                let mut e = hit.evidence.scaled(least, hit.covered);
+                if !labelled(pid) {
+                    let floor = hit.evidence.displays.min(PROMOTE_MIN_DISPLAY_SETS);
+                    e.displays = e.displays.max(floor);
+                }
+                e
             } else {
                 hit.evidence
             });

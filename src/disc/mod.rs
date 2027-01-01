@@ -3186,15 +3186,14 @@ impl Disc {
     }
 
     // The size a mount needs to find a backup anchor; 0, with no READ CAPACITY, when sector 256
-    // holds the anchor or the drive is gone (the mount reports that). Asked once: a drive that
-    // does not tell is mounted without.
+    // holds the anchor. `Err` for a Stop or a dead drive. Asked once: a drive that does not
+    // tell is mounted without.
     fn anchor_capacity(drive: &mut Drive) -> Result<u32> {
         let mut sector = [0u8; SECTOR_BYTES];
         let mut reads = ScanReads::new(drive);
         let got = reads.read_sectors(crate::udf::ANCHOR_LBA, 1, &mut sector, true);
         match reads.verdict(got) {
-            Err(Error::Halted) => return Err(Error::Halted),
-            Err(e) if crate::whole_disc::fatal(&e) => return Ok(0),
+            Err(e) if crate::whole_disc::fatal(&e) => return Err(e),
             Ok(n) if n >= sector.len() && crate::udf::has_anchor_tag(&sector) => return Ok(0),
             _ => {}
         }
