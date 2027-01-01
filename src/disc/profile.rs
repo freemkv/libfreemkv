@@ -4,7 +4,8 @@
 //! Every source (DVD/BD/UHD/HD-DVD) normalizes into the same [`Disc`] /
 //! [`DiscTitle`] / [`Stream`] shapes; this module hoists those into a flat,
 //! serde-friendly surface (`profile.titles[i].subtitles[j].forced`, etc.) with
-//! every field always populated — no per-format conditionals, no bare `Option`.
+//! every field always populated — no per-format conditionals, and no bare `Option` but
+//! [`DiscProfile::key_error`].
 
 use serde::{Deserialize, Serialize};
 
@@ -29,15 +30,15 @@ pub struct DiscProfile {
     pub main_title: usize,
     /// Every title, in the scan's main-feature order.
     pub titles: Vec<TitleProfile>,
-    /// Whether the source disc is encrypted (AACS or CSS). A clear disc and a
-    /// disc whose key resolution FAILED would otherwise serialize identically;
-    /// this and [`Self::key_error`] disambiguate them.
+    /// Whether the source disc is encrypted (AACS or CSS). A clear disc and one that could
+    /// not be sampled both read `false`; [`Self::key_error`] tells them apart.
     #[serde(default)]
     pub encrypted: bool,
-    /// Numeric code of the key-resolution failure, or `None` when keys resolved (or the disc
-    /// is unencrypted): [`Disc::protection_failure`]'s, the CSS code before the AACS one.
-    /// Numeric per the project's no-English error convention (see
-    /// [`crate::error::Error::code`]).
+    /// Numeric code of the protection failure the scan recorded
+    /// ([`Disc::protection_failure`]: the CSS one before the AACS one), or `None`. `None` does
+    /// not mean a key is held: a scan looks none up. Can be set with `encrypted` false, for an
+    /// image whose content could not be sampled. Numeric per the no-English error convention
+    /// (see [`crate::error::Error::code`]).
     #[serde(default)]
     pub key_error: Option<u32>,
 }

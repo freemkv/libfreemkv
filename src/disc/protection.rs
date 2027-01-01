@@ -8,7 +8,7 @@ use crate::error::Error;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProtectionLabel {
-    /// Not encrypted.
+    /// Not encrypted, or nothing sampled showed encryption: see [`Disc::protection_failure`].
     Clear,
     /// CSS: a cracked key, or a CSS disc whose crack failed.
     Css,
@@ -47,8 +47,8 @@ impl Disc {
         self.format == DiscFormat::Dvd && self.aacs.is_none()
     }
 
-    /// The disc's protection for display. CSS wins whenever any CSS signal is
-    /// present, so a failed-crack DVD is never labelled AACS.
+    /// The disc's protection for display. On an encrypted disc CSS wins whenever any CSS
+    /// signal is present, so a failed-crack DVD is never labelled AACS.
     pub fn protection_label(&self) -> ProtectionLabel {
         if !self.encrypted {
             return ProtectionLabel::Clear;
