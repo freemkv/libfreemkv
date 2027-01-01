@@ -462,6 +462,7 @@ struct WarnedOnce {
     unusable: bool,
     unknown_additions: bool,
     inflate_budget: bool,
+    laced: bool,
 }
 
 // True the first time only.
@@ -1866,6 +1867,7 @@ impl MkvStream {
                         &rs.tracks,
                         None,
                         &mut rs.refused_left,
+                        &mut rs.warned.laced,
                     );
                     if parsed.as_ref().is_err_and(is_bad_lace)
                         && rs.element.is_none_or(|el| !rs.overruns_parent(&el))
@@ -1954,6 +1956,7 @@ impl MkvStream {
                         &rs.tracks,
                         dur_ns,
                         &mut rs.refused_left,
+                        &mut rs.warned.laced,
                     );
                     if parsed.as_ref().is_err_and(is_bad_lace)
                         && rs.element.is_none_or(|el| !rs.overruns_parent(&el))
@@ -3361,7 +3364,8 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
     let mut timing = crate::pes::TrackTiming::default();
     // RFC 9559 5.1.4.1.20: Language defaults to "eng".
     let (mut codec_id, mut lang, mut name) = (String::new(), String::from("eng"), String::new());
-    let mut bcp47: Option<String> = None;
+    let mut bcp47: Option<Option<String>> = None;
+    let mut stated = false;
     let mut video = VideoMeta::default();
     // RFC 9559 5.1.4.1.29.3: Channels defaults to 1.
     let mut sr: Option<f64> = None;
@@ -3414,8 +3418,9 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
             // An empty one keeps the default.
             ebml::LANGUAGE if cs > 0 => {
                 lang = read_header_text(r, cs)?.unwrap_or_else(|| "und".into());
+                stated = true;
             }
-            LANGUAGE_BCP47 => bcp47 = read_header_text(r, cs)?,
+            LANGUAGE_BCP47 => bcp47 = Some(read_header_text(r, cs)?),
             ebml::TRACK_NAME => name = read_header_text(r, cs)?.unwrap_or_default(),
             ebml::FLAG_FORCED => forced = read_uint_bounded(r, cs)? != 0,
             ebml::FLAG_DEFAULT => flag_default = read_uint_or(r, cs, 1)? != 0,
@@ -3464,8 +3469,11 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
         }
     }
 
-    if let Some(tag) = bcp47 {
-        lang = iso639_2_from_bcp47(&tag);
+    match bcp47 {
+        Some(Some(tag)) => lang = iso639_2_from_bcp47(&tag),
+        // A tag was given but cannot be read: not the "eng" of a track without one.
+        Some(None) if !stated => lang = "und".into(),
+        _ => {}
     }
     if enc.undecodable {
         tracing::warn!(
@@ -3902,6 +3910,7 @@ fn parse_block(
         tracks,
         duration_ns,
         &mut refused_left,
+        &mut false,
     )
     .map(|(f, _)| f)
 }
@@ -3915,8 +3924,16 @@ fn parse_block_counted(
     tracks: &TrackTable,
     duration_ns: Option<u64>,
     refused_left: &mut usize,
+    warned: &mut bool,
 ) -> io::Result<(Vec<crate::pes::PesFrame>, Vec<u64>)> {
-    let frames = parse_block_raw(block, cluster_ts_ticks, ts_scale_ns, tracks, duration_ns)?;
+    let frames = parse_block_raw(
+        block,
+        cluster_ts_ticks,
+        ts_scale_ns,
+        tracks,
+        duration_ns,
+        warned,
+    )?;
     let mut kept = Vec::with_capacity(frames.len());
     let mut lost = Vec::new();
     // One decoded-size budget for the whole block: a laced block's frames share it, so
@@ -3962,6 +3979,7 @@ fn parse_block_raw(
     ts_scale_ns: i64,
     tracks: &TrackTable,
     duration_ns: Option<u64>,
+    warned: &mut bool,
 ) -> io::Result<Vec<crate::pes::PesFrame>> {
     if block.len() < 4 {
         return Ok(Vec::new());
@@ -4037,7 +4055,7 @@ fn parse_block_raw(
         .copied()
         .flatten()
         .or_else(|| duration_ns.map(|d| d / count));
-    if per_frame_ns.is_none() && laced.len() > 1 {
+    if per_frame_ns.is_none() && laced.len() > 1 && first_time(warned) {
         tracing::warn!(
             target: "mux",
             track_number = track,
