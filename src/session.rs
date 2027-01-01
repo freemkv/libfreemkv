@@ -610,7 +610,10 @@ fn probe_folder_encryption(reader: &mut dyn SectorSource, disc: &Disc) -> Result
             break;
         }
         debug_assert!(is_unit_aligned(lba, base));
-        reader.read_sectors(lba, UNIT_SECTORS as u16, &mut unit, false)?;
+        // A short transfer leaves the buffer unjudgeable.
+        if reader.read_sectors(lba, UNIT_SECTORS as u16, &mut unit, false)? < unit.len() {
+            continue;
+        }
         sampled += 1;
         if aacs_unit_needs_decrypt(&unit, disc.content_format) {
             return Ok(true);
@@ -674,19 +677,25 @@ fn probe_title_body(
             };
             let mut buf = vec![0u8; n as usize * ALIGNED_UNIT_LEN];
             let count = (n * ALIGNED_UNIT_SECTORS) as u16;
-            if let Err(e) = reader.read_sectors(lba, count, &mut buf, false) {
-                if crate::keys::evidence::fatal_read_of(reader, &e) {
-                    return Err(e);
+            let got = match reader.read_sectors(lba, count, &mut buf, false) {
+                Ok(got) => got,
+                Err(e) => {
+                    if crate::keys::evidence::fatal_read_of(reader, &e) {
+                        return Err(e);
+                    }
+                    tracing::warn!(target: "freemkv::scan", phase = "folder_verdict", lba,
+                        error = %e, "folder content cannot be read here; not sampled");
+                    continue;
                 }
-                tracing::warn!(target: "freemkv::scan", phase = "folder_verdict", lba, error = %e,
-                    "folder content cannot be read here; not sampled");
-                continue;
-            }
+            };
+            // Only the whole units the read delivered are evidence.
+            let read = (got / ALIGNED_UNIT_LEN).min(n as usize);
             let encrypted = buf
                 .chunks_exact(ALIGNED_UNIT_LEN)
+                .take(read)
                 .filter(|u| aacs_unit_on_grid(u, format) && aacs_unit_needs_decrypt(u, format))
                 .count();
-            if encrypted * 2 > n as usize {
+            if encrypted * 2 > read {
                 return Ok(true);
             }
         }
