@@ -980,28 +980,27 @@ fn parse_vts(
         Err(e) => err = Some(e),
     }
     let bup = format!("/VIDEO_TS/VTS_{vts_number:02}_0.BUP");
-    match parse_vts_file(reader, udf, &bup, &path, vts_number, titles_info) {
+    let used = match parse_vts_file(reader, udf, &bup, &path, vts_number, titles_info) {
         Ok(ts) if partial.as_ref().is_none_or(|p| rank(&ts) > rank(p)) => {
             tracing::warn!(target: "freemkv::scan", vts = vts_number, "VTS IFO bad; using BUP");
-            Ok(ts)
+            ts
         }
-        Err(e) if fatal_read_of(reader, &e) => Err(e),
+        Err(e) if fatal_read_of(reader, &e) => return Err(e),
         _ => match (partial, err) {
-            (Some(ts), _) => {
-                if rank(&ts).1 < ts.titles.len() {
-                    tracing::warn!(target: "freemkv::scan", vts = vts_number, "no copy of the part table is usable; titles are matched to PGCs by position");
-                } else if ts.titles.iter().any(|t| t.pgcs == 0) {
-                    tracing::warn!(target: "freemkv::scan", vts = vts_number, "no copy of a title's part list is readable; it may start early or miss later parts");
-                }
-                if ts.titles.iter().any(|t| t.cells.is_empty()) {
-                    tracing::debug!(target: "freemkv::scan", vts = vts_number, "a title has no cells in any copy of the VTS IFO");
-                }
-                Ok(ts)
-            }
-            (None, Some(e)) => Err(e),
-            (None, None) => Err(Error::IfoParse),
+            (Some(ts), _) => ts,
+            (None, Some(e)) => return Err(e),
+            (None, None) => return Err(Error::IfoParse),
         },
+    };
+    if rank(&used).1 < used.titles.len() {
+        tracing::warn!(target: "freemkv::scan", vts = vts_number, "the part table in use does not place every title; the rest are matched to PGCs by position");
+    } else if used.titles.iter().any(|t| t.pgcs == 0) {
+        tracing::warn!(target: "freemkv::scan", vts = vts_number, "a title's part list in use is unreadable; it may start early or miss later parts");
     }
+    if used.titles.iter().any(|t| t.cells.is_empty()) {
+        tracing::debug!(target: "freemkv::scan", vts = vts_number, "a title has no cells in the copy of the VTS IFO in use");
+    }
+    Ok(used)
 }
 
 // Parses the IFO bytes at `src` (IFO or BUP). Cell sectors are relative to the IFO's LBA, so
