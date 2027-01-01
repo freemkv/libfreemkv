@@ -58,6 +58,7 @@ pub fn attr(element: &str, name: &str) -> Option<String> {
     }
     None
 }
+
 /// Extract the trimmed text content of the first occurrence of
 /// `<tag>...</tag>` in `xml`. Returns `None` if the tag isn't found
 /// or its opening tag is malformed.
@@ -108,6 +109,7 @@ pub fn find_element(xml: &str, tag: &str, from: usize) -> Option<(usize, usize)>
     let len = bytes[close..].iter().position(|&b| b == b'>')? + 1;
     Some((start, close + len))
 }
+
 // ── Internal helpers ───────────────────────────────────────────────────────
 
 // True if `bytes[start..]` opens a tag named `tag` (optional `ns:` prefix,
@@ -125,6 +127,7 @@ fn matches_tag_name_at(bytes: &[u8], start: usize, tag: &str) -> bool {
         && name[..tag.len()].eq_ignore_ascii_case(tag)
         && matches!(name[tag.len()], b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r')
 }
+
 /// Find the offset of the next `</tag>` (or `</ns:tag>`) in `xml`
 /// starting at `from`. Case-insensitive; returns the offset of the
 /// `<`. None if not found.
@@ -163,6 +166,7 @@ fn skip_ws(bytes: &[u8], from: usize) -> usize {
     let text = bytes[from..].iter().position(|b| !is_ws(b));
     text.map_or(bytes.len(), |len| from + len)
 }
+
 /// True if `c` can be part of an XML name token (rough). We accept
 /// alphanumerics, `_`, `-`, `.`.
 fn is_name_char(c: u8) -> bool {

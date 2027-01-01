@@ -167,7 +167,13 @@ fn feature_playlist_hint_matches_on_id_or_filename() {
     assert!(!h.is_empty());
 }
 
-// select_result must pick highest confidence, first-in-array on a tie (regression: old
+fn select_result<'a>(
+    results: &'a [(&'static str, ParseResult)],
+) -> Option<&'a (&'static str, ParseResult)> {
+    select_index(results).map(|i| &results[i])
+}
+
+// The selection must pick highest confidence, first-in-array on a tie (regression: old
 // analyze() no-op picked the LAST).
 #[test]
 fn select_result_first_wins_on_tie() {

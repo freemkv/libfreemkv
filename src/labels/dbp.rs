@@ -156,6 +156,7 @@ fn collect_textfield(
         retain_label(map, n, label);
     }
 }
+
 fn make_label(num: u16, label: String, stream_type: StreamLabelType) -> StreamLabel {
     let lang_info = vocab::lang(&label);
     StreamLabel {
