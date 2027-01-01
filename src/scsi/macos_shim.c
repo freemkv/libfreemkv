@@ -157,6 +157,9 @@ static int run_and_reap(const char *path, char *const argv[], uint32_t budget_ms
         // there are no processes that wish to report status." r < 0 (ECHILD): already gone.
         pid_t r = waitpid(pid, &status, WNOHANG);
         if (r < 0 && errno == EINTR) continue;
+        if (r == pid && !(WIFEXITED(status) && WEXITSTATUS(status) == 0)) {
+            diagnostic("stage=%s wait_status=0x%x", path, (unsigned)status);
+        }
         if (r == pid || r < 0) return 0;
         if (shim_cancelled(cancel)) { outcome = SHIM_CANCELLED; break; }
         uint64_t now = shim_now_ns();
@@ -748,13 +751,17 @@ static int shim_open(const char *selector, const volatile uint8_t *cancel, int q
         int wedge = g_selftest_wedge_unmount;
         // On cancel run_and_reap has killed and reaped diskutil (§2.9 M2); a cancel that
         // lands as the unmount ends still stops the open before the drive is claimed.
-        if (run_and_reap(wedge ? "/bin/sleep" : "/usr/sbin/diskutil", wedge ? wedged : argv,
-                         SHIM_DISKUTIL_BUDGET_MS, cancel, NULL)
-                == SHIM_CANCELLED
-            || shim_cancelled(cancel)) {
+        int unmount_result = run_and_reap(wedge ? "/bin/sleep" : "/usr/sbin/diskutil",
+                                          wedge ? wedged : argv,
+                                          SHIM_DISKUTIL_BUDGET_MS, cancel, NULL);
+        if (unmount_result == SHIM_CANCELLED || shim_cancelled(cancel)) {
             IOObjectRelease(svc);
             pthread_mutex_unlock(&g_handle_lock);
             return SHIM_CANCELLED;
+        }
+        if (unmount_result != 0) {
+            diagnostic("stage=unmount result=%d (1: killed at its time limit, -1: not started)",
+                       unmount_result);
         }
     }
 
@@ -829,9 +836,14 @@ static int shim_open(const char *selector, const volatile uint8_t *cancel, int q
     // NOT held across da_hold's self-locking claim wait (up to 5 s), which would
     // serialize every open behind it.
     // A cancel during the claim wait undoes the whole open; da_release reaps the pending claim.
-    if (bsd_name[0] && da_hold(bsd_name, quick ? 0 : SHIM_DA_CLAIM_MS, cancel) == SHIM_CANCELLED) {
+    int claimed = bsd_name[0] ? da_hold(bsd_name, quick ? 0 : SHIM_DA_CLAIM_MS, cancel) : 1;
+    if (claimed == SHIM_CANCELLED) {
         shim_close();
         return SHIM_CANCELLED;
+    }
+    // A quick open does not wait for the answer.
+    if (!claimed && !quick) {
+        diagnostic("stage=DADiskClaim result=not_claimed; the system may mount the disc again");
     }
 
     return 0;

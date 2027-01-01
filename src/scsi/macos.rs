@@ -26,7 +26,12 @@ extern "C" fn freemkv_macos_diagnostic(message: *const std::ffi::c_char) {
     // Never unwind through the C ABI, including if a subscriber panics.
     let _ = std::panic::catch_unwind(|| {
         let message = unsafe { std::ffi::CStr::from_ptr(message) }.to_string_lossy();
-        tracing::debug!(target: "freemkv::scsi::macos", %message, "macOS transport");
+        // The text has device names in it: escaped, so none can forge a line or drive a terminal.
+        tracing::debug!(
+            target: "freemkv::scsi::macos",
+            message = %message.escape_debug(),
+            "macOS transport"
+        );
     });
 }
 
