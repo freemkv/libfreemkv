@@ -479,14 +479,14 @@ pub fn derive_media_key_variant(
         .unwrap_or(MediaKeyVariantError::ProcessingKeyUnavailable))
 }
 
-/// Run the variant chain from a caller-supplied Processing Key and EXPLICIT
-/// per-slot inputs (`0x0c` C block, `uv`, `VARIANTS[uv]`) — bypasses the
-/// device-key walk and the on-MKB `VARIANTS[uv]` lookup; the MKB still
-/// supplies the Nonce, VKD table, and Verify-Media-Key value.
+/// Run the variant chain from a caller-supplied Processing Key and explicit per-slot inputs
+/// (`0x0c` C block, `uv`, `VARIANTS[uv]`), without the device-key walk. The MKB still supplies
+/// the Nonce, VKD table and Verify-Media-Key value.
 ///
-/// Returns `(Km, Kvu)`. Any wrong input fails, but not always as `MediaKeyVerifyFailed`: the
-/// correction bits and the VKD index come from unverified values, so it can also be
-/// `SoftCorrectionRequired`, `OnlineChallengeRequired` or `VkdIndexOutOfRange`.
+/// Returns `(Km, Kvu)`. A wrong `kp`, C block, `uv` or `VARIANTS` value fails, but not always as
+/// `MediaKeyVerifyFailed`: also as `SoftCorrectionRequired`, `OnlineChallengeRequired` or
+/// `VkdIndexOutOfRange`, which are read from unverified values. `vid` is not checked: a wrong
+/// Volume ID returns `Ok` with a wrong `Kvu`.
 pub fn media_key_variant_from_kp(
     kp: &[u8; 16],
     c_block: &[u8; 16],
