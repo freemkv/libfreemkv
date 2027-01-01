@@ -2848,6 +2848,14 @@ fn bd_disc(
     jar: &[(&str, Vec<u8>)],
     playlists: &[(&str, Vec<u8>)],
 ) -> (crate::udf::fixture::MemDisc, crate::udf::UdfFs) {
+    bd_disc_jars(&[jar], playlists)
+}
+
+// As `bd_disc`, with jar `n` of `jars` as `/BDMV/JAR/<n>.jar`.
+fn bd_disc_jars(
+    jars: &[&[(&str, Vec<u8>)]],
+    playlists: &[(&str, Vec<u8>)],
+) -> (crate::udf::fixture::MemDisc, crate::udf::UdfFs) {
     use crate::udf::fixture::{DirSpec, MemDisc, build_udf_skeleton, file_with, lay_dir};
     let dir = |name: &str, icb, files, subdirs| DirSpec {
         name: name.to_string(),
@@ -2856,8 +2864,14 @@ fn bd_disc(
         files,
         subdirs,
     };
-    let jar = file_with("00000.jar", 32, 4000, build_zip(jar), true);
-    let jar_dir = dir("JAR", 30, vec![jar], vec![]);
+    let files = (0u32..)
+        .zip(jars)
+        .map(|(n, jar)| {
+            let name = format!("{n:05}.jar");
+            file_with(&name, 32 + n, 4000 + n * 200, build_zip(jar), true)
+        })
+        .collect();
+    let jar_dir = dir("JAR", 30, files, vec![]);
     let lists = (0u32..)
         .zip(playlists)
         .map(|(n, (name, body))| file_with(name, 60 + n, 3000 + n * 4, body.clone(), true))
@@ -3292,4 +3306,192 @@ fn another_cut_on_another_clip_keeps_the_labels() {
             title.playlist
         );
     }
+}
+
+// A class that reads 12 Language and one CodingType constant, and builds a `Screen` from a
+// VideoFormat constant; beside it the VideoFormat enum. `subs` holds the subtitle list.
+fn screen_jar(subs: Vec<u8>) -> Vec<(&'static str, Vec<u8>)> {
+    let coding = "org/bluray/ti/CodingType";
+    let mut cp = Cp::new();
+    let slot = cp.class("com/bydeluxe/Slot").to_be_bytes();
+    let screen = cp.class("com/bydeluxe/Screen").to_be_bytes();
+    let descriptor = "(ILcom/bydeluxe/Lang;Lorg/bluray/ti/CodingType;)V";
+    let init = cp.member(true, "com/bydeluxe/Slot", "<init>", descriptor);
+    let ac3 = cp.member(
+        false,
+        coding,
+        "DOLBY_AC3_AUDIO",
+        "Lorg/bluray/ti/CodingType;",
+    );
+    let english = cp.language("English");
+    let hd = cp.member(false, "com/bydeluxe/Video", "HD", "Lcom/bydeluxe/Video;");
+    let screen_init = cp.member(
+        true,
+        "com/bydeluxe/Screen",
+        "<init>",
+        "(Lcom/bydeluxe/Video;)V",
+    );
+    let mut code = Vec::new();
+    for n in 1u8..=12 {
+        code.push(NEW);
+        code.extend(slot);
+        code.extend([DUP, BIPUSH, n, GETSTATIC]);
+        code.extend(english);
+        code.push(GETSTATIC);
+        code.extend(ac3);
+        code.push(INVOKESPECIAL);
+        code.extend(init);
+        code.push(POP);
+    }
+    code.push(NEW);
+    code.extend(screen);
+    code.extend([DUP, GETSTATIC]);
+    code.extend(hd);
+    code.push(INVOKESPECIAL);
+    code.extend(screen_init);
+    code.push(POP);
+    let mut jar = title_jar(cp.into_class("com/bydeluxe/Bind", code), false);
+    jar.push(("com/bydeluxe/Subs.class", subs));
+    let formats = ["HD", "HDR10 Plus", "HD Dolby", "SDR", "V4", "V5", "V6"];
+    jar.push((
+        "com/bydeluxe/Video.class",
+        class_with_ldc_strings("com/bydeluxe/Video", &formats),
+    ));
+    jar
+}
+
+fn subtitle_numbers(r: &ParseResult) -> Vec<u16> {
+    r.labels
+        .iter()
+        .filter(|l| l.stream_type == StreamLabelType::Subtitle)
+        .map(|l| l.stream_number)
+        .collect()
+}
+
+#[test]
+fn a_video_format_object_does_not_hide_the_subtitle_class() {
+    let (mut disc, udf) = bd_disc(&screen_jar(subtitle_class()), &[]);
+    let r = parse(&mut disc, &udf).expect("deluxe labels");
+    assert_eq!(subtitle_numbers(&r), [1, 2, 3, 4]);
+}
+
+#[test]
+fn the_rescued_subtitle_class_is_the_one_that_lists_subtitles() {
+    let master: HashSet<&str> = ["LanguageEnum", "PurposeEnum"].into_iter().collect();
+    let coding = "org/bluray/ti/CodingType";
+    let row = [("LanguageEnum", "a"), ("PurposeEnum", "a")];
+    let mut audio = Vec::new();
+    for _ in 0..15 {
+        audio.extend(row);
+        audio.push((coding, "DOLBY_AC3_AUDIO"));
+    }
+    let menu = vec![("LanguageEnum", "a"); 10];
+    let mut subs = row.repeat(3);
+    subs.push((coding, "PRESENTATION_GRAPHICS"));
+    let mut archive = open_jar(build_zip(&[
+        ("Audio.class", class_with_refs("Audio", &audio)),
+        ("Menu.class", class_with_refs("Menu", &menu)),
+        ("Subs.class", class_with_refs("Subs", &subs)),
+    ]));
+    let found = find_binding_classes(&mut archive, &master, &mut unbounded());
+    let names: Vec<&str> = found.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["Audio.class", "Subs.class"]);
+}
+
+#[test]
+fn a_constructor_descriptor_is_read_once_per_class() {
+    let mut cp = Cp::new();
+    let english = cp.language("English");
+    let init = cp.member(true, "X", "<init>", "(LA;LB;)V");
+    let mut code = Vec::new();
+    for _ in 0..4 {
+        code.push(GETSTATIC);
+        code.extend(english);
+        code.push(POP);
+    }
+    for _ in 0..1000 {
+        code.push(INVOKESPECIAL);
+        code.extend(init);
+    }
+    let mut archive = open_jar(build_zip(&[("Bind.class", cp.into_class("Bind", code))]));
+    let master: HashSet<&str> = ["com/bydeluxe/Lang"].into_iter().collect();
+    DESCRIPTORS_READ.with(|n| n.set(0));
+    let found = find_binding_classes(&mut archive, &master, &mut unbounded());
+    assert_eq!(found.len(), 1);
+    assert_eq!(DESCRIPTORS_READ.with(|n| n.get()), 1);
+}
+
+#[test]
+fn a_null_beside_an_unknown_coding_type_does_not_make_a_subtitle() {
+    let dts = || StackVal::CodingType("DTS_AUDIO".into());
+    let mut unknown = np(1, StackVal::CodingType("FUTURE_CODEC_X".into()));
+    unknown.args.push(StackVal::Null);
+    let audio = StreamLabelType::Audio;
+    assert_eq!(
+        types_and_numbers(&[np(0, dts()), unknown, np(2, dts())]),
+        [(audio, 1), (audio, 2), (audio, 3)]
+    );
+}
+
+#[test]
+fn a_jar_without_usable_labels_does_not_hide_the_next_one() {
+    let first = title_jar(
+        title_class(&[MENU, MAIN], &[(20, 0), (21, 1)], false),
+        false,
+    );
+    let playlists = [("00800.mpls", audio_playlist(b"00001", &ENG_FRA_SPA))];
+
+    let second = title_jar(title_class(&[MAIN], &[(800, 0)], false), false);
+    let (mut disc, udf) = bd_disc_jars(&[&first[..], &second[..]], &playlists);
+    let r = parse(&mut disc, &udf).expect("deluxe labels");
+    // The bound label, then the one list every title of that jar agrees on.
+    assert_eq!(bound(&r, "fra"), [(2, Some(0x1101)), (2, None)]);
+
+    // A later jar tied to no playlist of this disc is not taken.
+    let second = title_jar(title_class(&[MAIN], &[(900, 0)], false), false);
+    let (mut disc, udf) = bd_disc_jars(&[&first[..], &second[..]], &playlists);
+    let r = parse(&mut disc, &udf);
+    assert!(r.is_none(), "{:?}", r.map(|r| r.labels.len()));
+}
+
+// `/BDMV/JAR/<n>/config.xml`, each of `body`, for `n` below `dirs`; data at `5000 + n`.
+fn config_disc(dirs: u32, body: &[u8]) -> (crate::udf::fixture::MemDisc, crate::udf::UdfFs) {
+    use crate::udf::fixture::{DirSpec, MemDisc, build_udf_skeleton, file_with, lay_dir};
+    let dir = |name: &str, icb, files, subdirs| DirSpec {
+        name: name.to_string(),
+        icb_lba: icb,
+        dir_data_lba: icb + 1,
+        files,
+        subdirs,
+    };
+    let subdirs = (0..dirs)
+        .map(|n| {
+            let config = file_with("config.xml", 102 + 4 * n, 5000 + n, body.to_vec(), true);
+            dir(&format!("{n:05}"), 100 + 4 * n, vec![config], vec![])
+        })
+        .collect();
+    let jar_dir = dir("JAR", 30, vec![], subdirs);
+    let bdmv = dir("BDMV", 20, vec![], vec![jar_dir]);
+    let root = dir("", 10, vec![], vec![bdmv]);
+    let mut disc = MemDisc::new();
+    build_udf_skeleton(&mut disc, 10);
+    lay_dir(&mut disc, &root);
+    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    (disc, udf)
+}
+
+#[test]
+fn the_studio_search_reads_a_bounded_number_of_small_files() {
+    use crate::udf::fixture::{FaultyDisc, PART_START, bad_sector};
+    let (disc, udf) = config_disc(100, b"<TitleConfig>");
+    let mut disc = FaultyDisc::new(disc, &[], bad_sector, 0);
+    assert_eq!(detect_studio(&mut disc, &udf), None);
+    let data = PART_START + 5000..PART_START + 5100;
+    let read = disc.reads.iter().filter(|&lba| data.contains(lba)).count();
+    assert_eq!(read, 64);
+
+    let (disc, udf) = config_disc(1, &[b' '; 300 * 1024]);
+    let mut disc = FaultyDisc::new(disc, &[], bad_sector, 0);
+    assert_eq!(detect_studio(&mut disc, &udf), None);
+    assert!(!disc.reads.contains(&(PART_START + 5000)));
 }

@@ -778,6 +778,12 @@ fn find_binding_classes_in(
         .collect()
 }
 
+// How many constructor descriptors `lists` has read on this thread.
+#[cfg(test)]
+thread_local! {
+    static DESCRIPTORS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 // What this class's `<clinit>` states it lists: how many audio `CodingType`s it reads, and
 // whether it lists subtitles (a subtitle `CodingType`, or a constructor taking a master enum
 // and no `CodingType`).
@@ -809,6 +815,8 @@ fn lists(class: &ClassFile, master_enum_classes: &HashSet<&str>) -> (usize, bool
             && !member.descriptor.contains('[')
             && !member.descriptor.contains(BD_CODING_TYPE_CLASS)
         {
+            #[cfg(test)]
+            DESCRIPTORS_READ.with(|n| n.set(n.get() + 1));
             // Each `L<class>;` parameter of the descriptor.
             subtitles |= member.descriptor.split(';').any(|part| {
                 part.split_once('L')

@@ -678,7 +678,8 @@ fn a_subtitle_entry_reads_its_own_stream_and_language() {
 fn parse_merges_both_files_from_the_disc() {
     let ls: &[u8] = b"1,audio_commentary,2,eng\n";
     let mb: &[u8] = b"audio_2.streamNumber=2\naudio_2.name=Director\naudio_2.audioLanguage=fra\n";
-    let (mut disc, udf) = jar_disc(&[("language_streams.txt", ls), ("menu_base.prop", mb)]);
+    let same: &[u8] = b"audio_2.streamNumber=2\naudio_2.name=Director\naudio_2.audioLanguage=eng\n";
+    let (mut disc, udf) = jar_disc(&[("language_streams.txt", ls), ("menu_base.prop", same)]);
     let got = parse(&mut disc, &udf).expect("labels");
     assert_eq!(got.labels.len(), 1);
     let label = &got.labels[0];
@@ -770,4 +771,48 @@ fn a_commentary_toggle_does_not_turn_the_main_track_into_commentary() {
     let got = parse(&mut disc, &udf).expect("labels");
     assert_eq!(got.labels.len(), 1);
     assert_eq!(got.labels[0].purpose, LabelPurpose::Normal);
+}
+
+#[test]
+fn menu_base_bang_lines_are_comments() {
+    let labels = parse_props(
+        "!subtitle_3.class=SubtitleButton\n!subtitle_3.streamNumber=1\n!subtitle_3.subtitleLanguage=fra\n\
+         subtitle_1.streamNumber=1\nsubtitle_1.subtitleLanguage=eng\n",
+    );
+    let languages: Vec<&str> = labels.iter().map(|l| l.language.as_str()).collect();
+    assert_eq!(languages, ["eng"]);
+}
+
+#[test]
+fn merge_takes_no_name_from_another_language() {
+    let ls: &[u8] = b"1,audio_production,2,eng\n";
+    let mb: &[u8] = b"audio_2.streamNumber=2\naudio_2.name=Francais\naudio_2.audioLanguage=fra\n";
+    let (mut disc, udf) = jar_disc(&[("language_streams.txt", ls), ("menu_base.prop", mb)]);
+    let got = parse(&mut disc, &udf).expect("labels");
+    assert_eq!(got.labels.len(), 1);
+    assert_eq!(got.labels[0].language, "eng");
+    assert_eq!(got.labels[0].name, "");
+}
+
+#[test]
+fn a_button_name_is_bounded_before_the_merge() {
+    let name = "x".repeat(1 << 20);
+    let labels = parse_props(&format!("audio_1.streamNumber=1\naudio_1.name={name}\n"));
+    let len = labels[0].name.len();
+    assert!(len <= 256, "{len}");
+}
+
+#[test]
+fn a_unicode_escape_in_a_name_is_decoded() {
+    for (value, want) in [
+        (r"Fran\u00e7ais", "Fran\u{e7}ais"),
+        (r"\ud83d\ude00", "\u{1F600}"),
+        (r"a\u00e", r"a\u00e"),
+        (r"a\users", r"a\users"),
+        (r"\ud83d", r"\ud83d"),
+        (r"a\\u00e7", r"a\\u00e7"),
+    ] {
+        let labels = parse_props(&format!("audio_1.streamNumber=1\naudio_1.name={value}\n"));
+        assert_eq!(labels[0].name, want, "{value}");
+    }
 }
