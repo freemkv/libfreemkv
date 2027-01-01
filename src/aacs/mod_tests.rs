@@ -437,7 +437,7 @@ fn hddvd_unit_key_paths(vtkf: &[&str], vplst: &[&str]) -> Vec<String> {
 }
 
 // `[HD]` §3.4: "There is a name convention: VPLST%%%.XPL shall be accompanied by
-// VTKF%%%.AACS". The titles come from the first playlist listed, so its keys come first.
+// VTKF%%%.AACS". The titles come from the highest-numbered playlist, so its keys come first.
 #[test]
 fn the_title_key_file_of_the_playlist_in_use_is_tried_first() {
     let two = ["VTKF100.AACS", "VTKF090.AACS"];
@@ -445,7 +445,7 @@ fn the_title_key_file_of_the_playlist_in_use_is_tried_first() {
     let cases: [(&[&str], [&str; 2]); 6] = [
         (&["VPLST100.XPL"], [p100, p090]),
         (&["vplst100.xpl", "VPLST090.XPL"], [p100, p090]),
-        (&["VPLST090.XPL", "VPLST100.XPL"], [p090, p100]),
+        (&["VPLST090.XPL", "VPLST100.XPL"], [p100, p090]),
         // No playlist, or none with a file of its number: sorted by name, as ever.
         (&[], [p090, p100]),
         (&["VPLST000.XPL"], [p090, p100]),

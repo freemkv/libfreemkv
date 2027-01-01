@@ -698,13 +698,27 @@ fn read_xpl_capped(
     Ok((bytes.len() <= MAX_XPL_BYTES).then_some(bytes))
 }
 
-/// The name of the Advanced-Content playlist the titles are composed from: the first
-/// `ADV_OBJ/VPLST*.XPL` listed. Its number names its Title Key File too (`aacs::role_paths`).
+/// The name of the Advanced-Content playlist the titles are composed from: the
+/// `ADV_OBJ/VPLST<n>.XPL` of the highest number, the first listed of equals (the startup
+/// sequence in US 2007/0098359, Fig. 50 step 3-4; `DISCID.DAT` only adds persistent
+/// storage to the search). Its number names its Title Key File too (`aacs::role_paths`).
 pub(crate) fn playlist_name(udf_fs: &udf::UdfFs) -> Option<&str> {
-    udf_fs.find_dir("/ADV_OBJ")?.entries.iter().find_map(|e| {
+    let mut best: Option<(Option<u32>, &str)> = None;
+    for e in &udf_fs.find_dir("/ADV_OBJ")?.entries {
         let lower = e.name.to_ascii_lowercase();
-        (!e.is_dir && lower.starts_with("vplst") && lower.ends_with(".xpl")).then_some(&*e.name)
-    })
+        let Some(n) = lower
+            .strip_prefix("vplst")
+            .and_then(|r| r.strip_suffix(".xpl"))
+        else {
+            continue;
+        };
+        // `None < Some(_)`: an unnumbered name is used only when no numbered one exists.
+        let n = n.parse::<u32>().ok();
+        if !e.is_dir && best.is_none_or(|(b, _)| n > b) {
+            best = Some((n, e.name.as_str()));
+        }
+    }
+    best.map(|(_, name)| name)
 }
 
 /// Read the Advanced-Content playlist `ADV_OBJ/VPLST*.XPL`, if present. `Err` only on
