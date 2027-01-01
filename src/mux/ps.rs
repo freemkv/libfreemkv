@@ -29,7 +29,7 @@ const PRIVATE_STREAM_1: u8 = crate::consts::pes_stream_id::PRIVATE_STREAM_1;
 const PRIVATE_STREAM_2: u8 = crate::consts::pes_stream_id::PRIVATE_STREAM_2;
 // Extended stream id (0xFD) — H.222.0 escape: real id is the `stream_id_extension` in the PES
 // extension. HD-DVD `.evo` VC-1/HD audio.
-const EXTENDED_STREAM_ID: u8 = 0xFD;
+pub(super) const EXTENDED_STREAM_ID: u8 = 0xFD;
 
 // Hard cap on the demuxer's reassembly buffer, so a corrupt unbounded PES can't drive unbounded
 // allocation.
@@ -979,7 +979,7 @@ fn packet_follows(buf: &[u8], from: usize) -> bool {
 // For an extended-stream-id (0xFD) PES, walk the optional PES-header fields to
 // the PES extension and read the 7-bit stream_id_extension — the real stream
 // id. `data` starts at the start code; fields are bounds-checked against `header_end`.
-fn parse_stream_id_extension(data: &[u8], flags2: u8, header_end: usize) -> Option<u8> {
+pub(super) fn parse_stream_id_extension(data: &[u8], flags2: u8, header_end: usize) -> Option<u8> {
     let get = |p: usize| -> Option<u8> {
         if p < header_end {
             data.get(p).copied()

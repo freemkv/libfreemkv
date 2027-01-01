@@ -260,7 +260,8 @@ impl PesAssembler {
         } else {
             // PES_packet_length counts from the byte after it (offset 6).
             let len = usize::from(u16::from_be_bytes([head[4], head[5]]));
-            self.picture = len == 0 || (0xE0..=0xEF).contains(&head[3]);
+            self.picture =
+                len == 0 || (0xE0..=0xEF).contains(&head[3]) || is_vc1_head(&head, header_len);
             self.declared_len = match len {
                 0 => 0,
                 n => (n + 6).saturating_sub(header_len),
@@ -794,6 +795,15 @@ fn parse_pes_header(data: &[u8]) -> (Option<i64>, Option<i64>, usize) {
     }
 
     (pts, dts, header_len)
+}
+
+// A PES of VC-1 video: the extended stream_id with VC-1's extension. Dolby TrueHD and DTS-HD
+// audio use the same stream_id with other extensions.
+fn is_vc1_head(head: &[u8], header_len: usize) -> bool {
+    use super::ps::{EXTENDED_STREAM_ID, parse_stream_id_extension};
+    head[3] == EXTENDED_STREAM_ID
+        && parse_stream_id_extension(head, head[7], header_len)
+            == Some(super::tsmux::VC1_STREAM_ID_EXTENSION)
 }
 
 /// Parse a 5-byte PTS/DTS timestamp (33 bits in 90kHz).

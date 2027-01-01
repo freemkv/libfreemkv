@@ -23,7 +23,7 @@ pub(crate) const VIDEO_PID_RANGE: std::ops::RangeInclusive<u16> = 0x1011..=0x101
 
 // SMPTE RP 227: VC-1 is carried on extended_stream_id with this stream_id_extension.
 const EXTENDED_STREAM_ID: u8 = 0xFD;
-const VC1_STREAM_ID_EXTENSION: u8 = 0x55;
+pub(super) const VC1_STREAM_ID_EXTENSION: u8 = 0x55;
 
 // Largest PES payload that fits a bounded `PES_packet_length` (u16) on a
 // `0xBD` stream after the 8 PES-header bytes. Frames larger than this split
