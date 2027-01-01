@@ -317,11 +317,13 @@ fn key_group(
             Ok(DecryptKeys::None)
         }
         super::CrackOutcome::ScrambledUncracked => {
+            // Without a first sample the obvious key was never tried.
+            let tested: &[[u8; 5]] = if sample.is_some() { &obvious } else { &[] };
             let sample = match sample {
                 Some(s) => s,
                 None => sample_scrambled(reader, crack, halt)?,
             };
-            for key in candidates(groups, group, &obvious) {
+            for key in candidates(groups, group, tested) {
                 if verify_key(&key, sample.chunks(2048)) == Verdict::Pass {
                     tracing::info!(
                         target: "freemkv::css",
