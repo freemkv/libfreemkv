@@ -10,9 +10,10 @@
 use super::class_reader::ClassFile;
 use crate::sector::SectorSource;
 use crate::udf::UdfFs;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::rc::Rc;
 use std::sync::Arc;
 use zip::ZipArchive;
 
@@ -140,10 +141,58 @@ thread_local! {
     static ZIPS_PARSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn open_zip<R: Read + Seek>(source: R) -> Option<ZipArchive<R>> {
+// A jar's bytes. While `left` holds a number, that many may still be read.
+struct Metered<R> {
+    source: R,
+    left: Rc<Cell<Option<u64>>>,
+}
+
+impl<R: Read> Read for Metered<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let Some(left) = self.left.get() else {
+            return self.source.read(out);
+        };
+        if left == 0 {
+            return Err(std::io::ErrorKind::Other.into());
+        }
+        let n = self.source.read(out)?;
+        self.left.set(Some(left.saturating_sub(n as u64)));
+        Ok(n)
+    }
+}
+
+impl<R: Seek> Seek for Metered<R> {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        self.source.seek(to)
+    }
+}
+
+fn open_zip<'a, R: Read + Seek + 'a>(mut source: R) -> Option<DiscJar<'a>> {
     #[cfg(test)]
     ZIPS_PARSED.with(|n| n.set(n.get() + 1));
-    ZipArchive::new(source).ok()
+    // To find the directory the zip reader searches the file once for each of two signatures.
+    let len = source.seek(SeekFrom::End(0)).ok()?;
+    open_within(source, zip::read::Config::default(), len.saturating_mul(2))
+}
+
+// Opens a jar, reading at most `search` bytes and `MAX_OPEN_READ_BYTES`. Once open, its entries
+// are read without this limit.
+fn open_within<'a, R: Read + Seek + 'a>(
+    source: R,
+    config: zip::read::Config,
+    search: u64,
+) -> Option<DiscJar<'a>> {
+    let left = Rc::new(Cell::new(Some(search.saturating_add(MAX_OPEN_READ_BYTES))));
+    let source: Box<dyn ReadSeek + 'a> = Box::new(Metered {
+        source,
+        left: left.clone(),
+    });
+    let jar = ZipArchive::with_config(config, source).ok();
+    if jar.is_none() && left.get() == Some(0) {
+        tracing::warn!("jar: its directory costs too much to read; not opened");
+    }
+    left.set(None);
+    jar
 }
 
 // The whole jar of `entry` in `/BDMV/JAR`: from the active cache, else read (and cached).
@@ -314,7 +363,7 @@ where
                 let known = zip::read::Config {
                     archive_offset: zip::read::ArchiveOffset::Known(at),
                 };
-                ZipArchive::with_config(known, s).ok()
+                open_within(s, known, 0)
             }
             None => open_zip(s),
         });
@@ -345,6 +394,10 @@ const CDFH_SIG: &[u8; 4] = b"PK\x01\x02";
 // Cap on the central directory of a jar opened in place. With `EOCD_SEARCH` added for the
 // records after it, it bounds the stretch of file the zip reader can load entries from.
 const MAX_CENTRAL_DIR_BYTES: u64 = 16 * 1024 * 1024;
+// What the zip reader may read to open a jar, past its search for the directory: twice the largest
+// directory. It falls back from each end record that fails to the one before, and keeps the
+// entries of each.
+const MAX_OPEN_READ_BYTES: u64 = 2 * MAX_CENTRAL_DIR_BYTES;
 // Cap on the entries of a jar read whole: as many as a zip without ZIP64 can state.
 const MAX_JAR_ENTRIES: usize = u16::MAX as usize;
 // ZIP64 end-of-central-directory locator: 20 bytes, directly before the EOCD.
