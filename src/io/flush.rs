@@ -96,8 +96,8 @@ impl FlushProgress {
 
 /// The flush primitives, per OS; a seam so tests run a flush in milliseconds.
 pub(crate) trait FlushOps: Send + Sync + 'static {
-    /// Make the data written so far durable: the in-write chunk flush, and the whole-file
-    /// piece where there is no range sync.
+    /// Make the data written so far durable: the flusher's in-write chunk flush. The durable
+    /// flush never calls it; with no range sync that is `finish` alone.
     fn chunk(&self, file: &File) -> io::Result<()>;
     /// Sync `[off, off + len)` (Linux local); `None` where there is no range sync.
     fn range(&self, file: &File, off: u64, len: u64) -> Option<io::Result<()>>;

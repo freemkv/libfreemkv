@@ -302,8 +302,15 @@ fn busy(fault: Fault) -> io::Error {
 
 fn normalize(error: io::Error) -> io::Error {
     #[cfg(windows)]
-    if matches!(error.raw_os_error(), Some(1 | 50)) {
-        return io::Error::new(io::ErrorKind::Unsupported, error);
+    {
+        const ERROR_INVALID_FUNCTION: i32 = 1;
+        const ERROR_NOT_SUPPORTED: i32 = 50;
+        if matches!(
+            error.raw_os_error(),
+            Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED)
+        ) {
+            return io::Error::new(io::ErrorKind::Unsupported, error);
+        }
     }
     #[cfg(unix)]
     if error.raw_os_error().is_some_and(|code| {

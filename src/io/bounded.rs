@@ -24,12 +24,9 @@ pub(crate) enum BoundedError {
     /// The deadline (or stall window) elapsed before the syscall returned.
     /// Same leak semantics as `Halted`.
     Timeout,
-    /// The worker thread panicked, the OS rejected the thread spawn,
-    /// or its sender disconnected before sending a result. Treat as a
-    /// benign no-op (callers usually log and continue) rather than a
-    /// hard error — by definition no syscall observably ran to
-    /// completion in this case. In the spawn-failure case no thread is
-    /// leaked.
+    /// The worker panicked or the OS refused its thread: nothing is known to have completed.
+    /// A WAIT_AFTER then counts nothing; a durable flush fails with `SyncWorkerLost`. A refused
+    /// spawn leaks no thread.
     WorkerLost,
 }
 
