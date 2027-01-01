@@ -876,7 +876,8 @@ fn iso_pipeline_tail(
     let (rx, recycle_tx, shell) = prefetched.into_channels();
 
     let (parsers, pid_to_track, ts, ps) = build_demux_state(&title, format);
-    let demux_loss = ps.as_ref().map(|p| p.lost_packets());
+    let demux_loss =
+        (ps.as_ref().map(|p| p.lost_packets())).or_else(|| ts.as_ref().map(|t| t.lost_packets()));
     let (demux_thread, demux_rx) =
         super::demux_thread::DemuxThread::spawn_zero_copy(rx, recycle_tx, shell, ctx, ts, ps)
             .map_err(|e| -> io::Error { e.into() })?;
@@ -1101,13 +1102,15 @@ fn build_m2ts_pipeline(
     let (rx, recycle_tx, shell) = prefetched.into_channels();
 
     let (parsers, pid_to_track, ts, ps) = build_demux_state(&title, ContentFormat::BdTs);
+    let demux_loss = ts.as_ref().map(|t| t.lost_packets());
     let (demux_thread, demux_rx) =
         super::demux_thread::DemuxThread::spawn_zero_copy(rx, recycle_tx, shell, ctx, ts, ps)
             .map_err(|e| -> io::Error { e.into() })?;
     Ok(
         PipelinedPesStream::new(demux_thread, demux_rx, title, parsers, pid_to_track)
             .with_ctx(ctx)
-            .with_read_loss(read_loss),
+            .with_read_loss(read_loss)
+            .with_demux_loss(demux_loss),
     )
 }
 

@@ -108,7 +108,7 @@ pub struct PipelinedPesStream {
     video_left_out: bool,
     /// Read errors the Read stage skipped past (zero-filled), when it skips.
     read_loss: Option<std::sync::Arc<crate::sector::read_stage::ReadLoss>>,
-    /// A program stream demuxer's lost packets; the demuxer runs on its own thread.
+    /// The demuxer's lost packets; the demuxer runs on its own thread.
     demux_loss: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
@@ -268,7 +268,7 @@ impl PipelinedPesStream {
         self
     }
 
-    // The packets a program stream demuxer lost to damage.
+    // The packets the demuxer lost to damage.
     pub(crate) fn with_demux_loss(
         mut self,
         loss: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
@@ -661,7 +661,7 @@ impl PesSource for PipelinedPesStream {
 
     fn errors(&self) -> u64 {
         // Read errors, blanked units, B1 gate drops, what the parsers and the access-unit assembler
-        // lost, a program stream's lost packets and uncarried video, HD DVD video moves, and
+        // lost, the demuxer's lost packets, uncarried video, HD DVD video moves, and
         // playlist showings of a clip that is read only once.
         let dropped: u64 = self.resync.iter().map(|g| g.dropped_total()).sum();
         let parsed: u64 = self.parsers.iter().map(|(_, p)| p.lost_units()).sum();

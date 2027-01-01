@@ -9,6 +9,10 @@
 use crate::consts::BD_SOURCE_PACKET_BYTES;
 
 use crate::consts::TS_PACKET_BYTES;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 /// TS sync byte.
 const SYNC_BYTE: u8 = 0x47;
@@ -79,7 +83,7 @@ struct PesAssembler {
     by_length: bool,
     /// ES bytes the open PES declares; 0 = unbounded.
     declared_len: usize,
-    /// The last PES header was a video one (or declared no length, which only video may).
+    /// The last PES header was a video one or declared no length: a hole can have cut it.
     picture: bool,
     // The last PES header was a video one.
     video: bool,
@@ -309,7 +313,7 @@ impl PesAssembler {
     /// Flush remaining data as a PES packet.
     fn flush(&mut self) -> Option<PesPacket> {
         self.head.clear();
-        // Audio without a length can hold whole frames: only a picture is judged by the hole.
+        // A non-video PES of no stated length can hold whole frames: the hole does not judge it.
         if (self.video || self.declared_len > 0)
             && self.cut_short(self.hole, self.hole > 0, self.ended)
         {
@@ -389,6 +393,8 @@ pub struct TsDemuxer {
     sync_lost_logged: bool,
     /// Bytes stepped over without a sync byte since the last packet.
     skipped: usize,
+    /// 1 once the input proved cut at its end, shared with the reader.
+    lost: Arc<AtomicU64>,
 }
 
 impl TsDemuxer {
@@ -420,7 +426,14 @@ impl TsDemuxer {
             has_base: false,
             sync_lost_logged: false,
             skipped: 0,
+            lost: Arc::default(),
         }
+    }
+
+    /// The count of losses at a cut end, shared with the reader. Losses before it are the read
+    /// stage's to count.
+    pub(crate) fn lost_packets(&self) -> Arc<AtomicU64> {
+        self.lost.clone()
     }
 
     /// Pass each PES of `pid` on with its last packet when it declares its length. For a
@@ -759,6 +772,23 @@ impl TsDemuxer {
 
     /// Flush all assemblers, returning any remaining PES packets.
     pub fn flush(&mut self) -> Vec<PesPacket> {
+        // The mux (`feed_at`) reads to the end, so an input that ends inside a packet lost that
+        // one. Left-over bytes without a sync byte are padding. A probe (`feed`) stops anywhere.
+        let cut = self.has_base && self.remainder.get(4) == Some(&SYNC_BYTE);
+        if cut {
+            self.skipped += self.remainder.len();
+        }
+        self.remainder.clear();
+        let mut headless = false;
+        for a in &self.assemblers {
+            if self.has_base && (!a.head.is_empty() || a.header_remaining > 0) {
+                headless = true;
+                tracing::warn!(target: "mux", pid = a.pid, "bd-ts: the last PES was cut in its header; it is left out");
+            }
+        }
+        if cut || headless {
+            self.lost.fetch_add(1, Ordering::Relaxed);
+        }
         self.spread_hole();
         let mut completed = Vec::new();
         for asm in &mut self.assemblers {
