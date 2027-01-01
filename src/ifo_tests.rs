@@ -3176,3 +3176,40 @@ fn a_part_list_does_not_outweigh_missing_cells() {
     let ts = parse_vts(&mut disc, &udf, 1, &[(2, 1)]).expect("vts");
     assert_eq!(ts.titles[0].cells.len(), 1);
 }
+
+// A BUP that wins but is itself damaged is still reported.
+#[test]
+fn a_damaged_bup_in_use_is_reported() {
+    let two = vec![
+        build_pgc(bcd_secs(11), &[(0x00, bcd_secs(11), 0, 9)], &[], None),
+        build_pgc(bcd_secs(22), &[(0x00, bcd_secs(22), 50, 59)], &[], None),
+    ];
+    let mut wiped = build_vts_ifo(0, 0, &two, Some(&[2, 1]));
+    wiped[3 * 2048..4 * 2048].fill(0);
+    let partial = build_vts_ifo(0, 0, &two, Some(&[1]));
+    let (mut disc, udf) = video_ts_disc(vec![("VTS_01_0.IFO", wiped), ("VTS_01_0.BUP", partial)]);
+    let (ts, events) = crate::testlog::capture(|| parse_vts(&mut disc, &udf, 1, &[(1, 1), (1, 2)]));
+    ts.expect("vts");
+    let warned = |text: &str| {
+        events
+            .iter()
+            .any(|e| e.level == tracing::Level::WARN && e.message().contains(text))
+    };
+    assert!(warned("using BUP"), "{events:?}");
+    assert!(warned("by position"), "{events:?}");
+}
+
+// The read error of VIDEO_TS.BUP is reported with its code.
+#[test]
+fn an_unreadable_title_table_copy_is_reported() {
+    let (mut disc, udf) = video_ts_disc(vec![("VTS_01_0.IFO", bup_fixture().1)]);
+    let vmg = vmg_at_sector(1, &[(1, 1, 1), (1, 0, 2)]);
+    let (info, events) = crate::testlog::capture(|| parse_vmg_with(&mut disc, &udf, Some(&vmg)));
+    info.expect("the title sets still read");
+    assert!(
+        events.iter().any(|e| e.level == tracing::Level::WARN
+            && e.field("code").is_some()
+            && e.message().contains("VIDEO_TS.BUP")),
+        "{events:?}"
+    );
+}

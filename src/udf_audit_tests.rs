@@ -1428,3 +1428,63 @@ fn a_hanging_entry_of_a_live_drive_leaves_the_ranges_ok() {
     let got = fs.metadata_sector_ranges(&mut r);
     assert!(got.is_ok(), "{got:?}");
 }
+
+// A last entry crossing into the next sector may hold nothing but zeros there. Its CRC proves
+// those are its own bytes; a blank sector anywhere else is still a lost one.
+#[test]
+fn a_last_entry_ending_in_zeros_is_not_a_lost_sector() {
+    let first: Vec<u8> = (0..7u32)
+        .flat_map(|i| fid(&"x".repeat(241), 1000 + i, false))
+        .collect();
+    assert_eq!(first.len(), 1960);
+    // The last entry, its name ending in `tail`, with a CRC of `crc_len` bytes and a checksum.
+    let last = |tail: [u8; 2], crc_len: u16| {
+        let mut f = fid(&"y".repeat(50), 1007, false);
+        f[38] = 16;
+        for pair in f[39..87].chunks_mut(2) {
+            pair.copy_from_slice(&[0, b'a']);
+        }
+        f[87..89].copy_from_slice(&tail);
+        f[10..12].copy_from_slice(&crc_len.to_le_bytes());
+        let crc = descriptor_crc16(&f[16..89]);
+        f[8..10].copy_from_slice(&crc.to_le_bytes());
+        f[4] = 0;
+        f[4] = f[..16].iter().fold(0u8, |sum, &b| sum.wrapping_add(b));
+        f
+    };
+    let walk = |list: &[u8], blank: bool| {
+        let mut r = GenReader::new(0);
+        lay_root(&mut r, list);
+        if blank {
+            r.over.insert(7, [0u8; 2048]);
+        }
+        let mut incomplete = Vec::new();
+        let root = walk_directory(
+            &mut r,
+            &mut 0,
+            &MetaMap::contiguous(0),
+            5,
+            "",
+            0,
+            &mut 0,
+            &mut HashSet::new(),
+            false,
+            &mut incomplete,
+        )
+        .expect("walk");
+        (root.entries.len(), incomplete)
+    };
+    let with = |tail: Vec<u8>| [first.clone(), tail].concat();
+
+    let whole = with(last([0x4E, 0x00], 73));
+    assert_eq!(whole.len(), 2052);
+    assert_eq!(walk(&whole, false), (8, Vec::new()));
+
+    // No CRC vouches for the zeros.
+    assert_eq!(walk(&with(last([0x4E, 0x00], 0)), false).1, [5]);
+    // The second sector held a name byte, and is lost.
+    assert_eq!(walk(&with(last([0x4E, 0x01], 73)), true).1, [5]);
+    // The second sector held more entries, and is lost.
+    let more = [whole, fid("z", 1008, false)].concat();
+    assert_eq!(walk(&more, true).1, [5]);
+}

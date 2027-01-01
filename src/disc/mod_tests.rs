@@ -7151,3 +7151,45 @@ fn a_drive_that_dies_at_a_stream_file_s_descriptor_block_ends_the_staging() {
     let got = make_test_disc(10_000, "UHD").mkv_staging_ranges(&mut src, &[]);
     assert!(got.is_err(), "{got:?}");
 }
+
+// The movie time needs no chapters.
+#[test]
+fn a_bad_range_in_a_title_without_chapters_has_a_time() {
+    let t = DiscTitle {
+        chapters: vec![],
+        ..title_for_range_chapter()
+    };
+    assert_eq!(range_chapter(1_060, &t), (None, Some(60.0)));
+    assert_eq!(range_chapter(5_000, &t), (None, None));
+}
+
+// A sector that hangs the drive under the BDMV folder is damage, not a lost drive.
+#[test]
+fn a_hanging_sector_under_the_structure_mount_is_damage() {
+    use udf::fixture::{FaultyDisc, PART_START, timed_out};
+    let disc = structure_image(vec![], vec![], vec![], vec![]);
+    let mut src = FaultyDisc::new(disc, &[PART_START + 20], timed_out, 0);
+    let got = Disc::read_structure_files(&mut src);
+    assert!(
+        matches!(&got, Err(e) if !e.is_scsi_transport_failure()),
+        "{got:?}"
+    );
+}
+
+// A stream folder whose list is cut short names no lost file: the map is still refused.
+#[test]
+fn stream_content_ranges_fails_closed_when_the_folder_is_cut_short() {
+    use crate::udf::fixture::PART_START;
+    let (mut mem, _) = bus_fixture(0x80);
+    let mut icb = [0u8; 2048];
+    mem.read_sectors(PART_START + 30, 1, &mut icb, false)
+        .expect("read");
+    icb[56..64].copy_from_slice(&(1u64 << 20).to_le_bytes());
+    mem.put_bytes(PART_START + 30, &icb);
+    match Disc::stream_content_ranges(&mut mem) {
+        Err(e @ Error::BusStreamUnmapped { .. }) => {
+            assert!(e.to_string().contains("/BDMV/STREAM ("), "{e}");
+        }
+        other => panic!("a file may be missing from the map: {other:?}"),
+    }
+}

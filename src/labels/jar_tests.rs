@@ -1208,3 +1208,63 @@ fn an_open_jar_is_read_without_the_opening_limit() {
         assert_eq!(n, 1 << 20);
     }
 }
+
+#[test]
+fn a_jar_that_does_not_open_is_tried_once_per_scan() {
+    let (mut disc, udf) = disc_with_jar(vec![0u8; 4096]);
+    with_jar_cache(|| {
+        ZIPS_PARSED.with(|n| n.set(0));
+        for prefix in FRAMEWORKS {
+            assert!(!any_jar_has_prefix(&mut disc, &udf, prefix));
+        }
+        assert_eq!(ZIPS_PARSED.with(|n| n.get()), 1);
+    });
+}
+
+// Eight jars that each cost the whole per-open cap: the scan stops opening them.
+#[test]
+fn opening_jars_is_bounded_per_scan() {
+    use crate::udf::fixture::{DirSpec, MemDisc, build_udf_skeleton, file_with, lay_dir};
+    let dir = |name: &str, icb, files, subdirs| DirSpec {
+        name: name.to_string(),
+        icb_lba: icb,
+        dir_data_lba: icb + 1,
+        files,
+        subdirs,
+    };
+    let jar = jar_of_failing_records(2500, 800);
+    let files = (0..8u32)
+        .map(|n| {
+            let name = format!("{n:05}.jar");
+            file_with(&name, 40 + n, 4000 + 100 * n, jar.clone(), true)
+        })
+        .collect();
+    let jar_dir = dir("JAR", 30, files, vec![]);
+    let root = dir("", 10, vec![], vec![dir("BDMV", 20, vec![], vec![jar_dir])]);
+    let mut disc = MemDisc::new();
+    build_udf_skeleton(&mut disc, 10);
+    lay_dir(&mut disc, &root);
+    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let (hit, events) = crate::testlog::capture(|| {
+        with_jar_cache(|| any_jar_has_prefix(&mut disc, &udf, DBP_PREFIX))
+    });
+    assert!(!hit);
+    let costly = events
+        .iter()
+        .filter(|e| e.message().contains("costs too much"))
+        .count();
+    assert!(costly <= 5, "{costly}");
+}
+
+// A jar a parser claimed and found nothing in is not "no parser matched".
+#[test]
+fn a_detected_jar_without_labels_is_reported_as_detected() {
+    let len = MINIMAL_CLASS.len() as u32;
+    let jar = build_stored_zip("com/dbp/B.class", MINIMAL_CLASS, len);
+    let (mut disc, udf) = disc_with_jar(jar);
+    let ((labels, _), events) = crate::testlog::capture(|| super::super::extract(&mut disc, &udf));
+    assert!(labels.is_empty());
+    let logged = |text: &str| events.iter().any(|e| e.message().contains(text));
+    assert!(logged("produced no labels"), "{events:?}");
+    assert!(!logged("no label parser matched"), "{events:?}");
+}
