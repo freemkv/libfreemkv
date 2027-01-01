@@ -119,15 +119,9 @@ fn labels_from_feature(feature: &str) -> Vec<StreamLabel> {
                 ),
             };
             labels.push(StreamLabel {
-                stream_id: None,
-                stream_number,
-                stream_type,
-                language: normalize_language(&language),
-                name: String::new(),
                 purpose,
                 qualifier,
-                codec_hint: String::new(),
-                variant: String::new(),
+                ..StreamLabel::slot(stream_type, stream_number, normalize_language(&language))
             });
         }
     }

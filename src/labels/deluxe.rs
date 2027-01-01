@@ -1969,15 +1969,12 @@ fn interpret<'c>(
         let qualifier = vocab::qualifier(&lang_value);
 
         let label = StreamLabel {
-            stream_id: None,
-            stream_number,
-            stream_type,
-            language,
             name: lang_value,
             purpose,
             qualifier,
             codec_hint,
             variant,
+            ..StreamLabel::slot(stream_type, stream_number, language)
         };
         out.stated[tag].push(f.index);
         out.labels.push((label, f.index));

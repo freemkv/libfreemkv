@@ -74,15 +74,10 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
             continue; // dropped: contradictory stream-number map
         }
         labels.push(StreamLabel {
-            stream_id: None,
-            stream_number: stream_num,
-            stream_type: info.stream_type,
-            language: info.language.clone(),
-            name: String::new(),
             purpose: info.purpose,
             qualifier: info.qualifier,
-            codec_hint: String::new(),
             variant: info.variant.clone(),
+            ..StreamLabel::slot(info.stream_type, stream_num, &info.language)
         });
     }
 
@@ -143,73 +138,45 @@ fn assign_stream_numbers(infos: &[StreamInfo], stream_map: &NumberMap) -> Option
     /// counters can step off the end of the `u16` domain without wrapping.
     const NUMBER_SPACE_END: u32 = u16::MAX as u32 + 1;
 
-    // Numbers already claimed by the map, per type. A map value of 0 is NOT a
-    // claim (apply_labels binds 1-based numbers, so 0 is unmatchable); treat it
-    // as unmapped so the stream gets a real number instead of colliding with 1.
-    let mut taken_audio: HashSet<u16> = HashSet::new();
-    let mut taken_sub: HashSet<u16> = HashSet::new();
+    // The number the map gives a stream. A 0 is NOT a claim (apply_labels binds 1-based
+    // numbers, so 0 is unmatchable): the stream is unmapped and gets a real number.
+    let mapped = |info: &StreamInfo| {
+        let map = &stream_map[usize::from(super::type_tag(info.stream_type))];
+        map.get(&info.id).copied().filter(|&n| n != 0)
+    };
+    // Per type: the numbers claimed by the map, and those of them already given out.
+    let (mut claimed, mut used) = <([HashSet<u16>; 2], [HashSet<u16>; 2])>::default();
     for info in infos {
-        if let Some(&n) = stream_map[usize::from(super::type_tag(info.stream_type))].get(&info.id) {
-            if n == 0 {
-                continue;
-            }
-            match info.stream_type {
-                StreamLabelType::Audio => taken_audio.insert(n),
-                StreamLabelType::Subtitle => taken_sub.insert(n),
-            };
-        }
+        claimed[usize::from(super::type_tag(info.stream_type))].extend(mapped(info));
     }
 
-    let mut audio_idx: u32 = 1;
-    let mut sub_idx: u32 = 1;
-    // Numbers already EMITTED per type. A duplicate map claim yields NO_STN_SLOT (dropped).
-    let mut used_audio: HashSet<u16> = HashSet::new();
-    let mut used_sub: HashSet<u16> = HashSet::new();
-    let mut out = Vec::with_capacity(infos.len());
-    for info in infos {
-        let (idx, taken, used) = match info.stream_type {
-            StreamLabelType::Audio => (&mut audio_idx, &taken_audio, &mut used_audio),
-            StreamLabelType::Subtitle => (&mut sub_idx, &taken_sub, &mut used_sub),
-        };
-        // A map value of 0 is unmatchable (apply_labels is 1-based); treat it as
-        // unmapped. A mapped number already claimed by an earlier stream of the
-        // same type is contradictory and is dropped (NO_STN_SLOT).
-        let mapped = stream_map[usize::from(super::type_tag(info.stream_type))]
-            .get(&info.id)
-            .copied()
-            .filter(|&n| n != 0);
-        let n = match mapped {
-            Some(n) if !used.contains(&n) => n,
+    // Per type, the lowest number not yet tried for an unmapped stream.
+    let mut next = [1u32; 2];
+    let number = |info: &StreamInfo| {
+        let t = usize::from(super::type_tag(info.stream_type));
+        if let Some(n) = mapped(info) {
             // Contradictory map (a second stream claims a used number): drop it.
-            Some(_) => {
-                out.push(super::NO_STN_SLOT);
-                continue;
-            }
-            None => {
-                // Advance past any number already claimed via the map or already emitted.
-                while *idx < NUMBER_SPACE_END
-                    && (taken.contains(&(*idx as u16)) || used.contains(&(*idx as u16)))
-                {
-                    *idx += 1;
-                }
-                if *idx >= NUMBER_SPACE_END {
-                    // Backstop: a number past the space would wrap to 0 or repeat another stream's.
-                    tracing::warn!(
-                        streams = infos.len(),
-                        "criterion: 1-based u16 stream-number space exhausted; \
-                         refusing to synthesize a colliding stream number"
-                    );
-                    return None;
-                }
-                let n = *idx as u16;
-                *idx += 1;
+            return Some(if used[t].insert(n) {
                 n
-            }
+            } else {
+                super::NO_STN_SLOT
+            });
+        }
+        // `next` only rises and skips every claim, so no number is given out twice.
+        let free = (next[t]..NUMBER_SPACE_END).find(|&n| !claimed[t].contains(&(n as u16)));
+        let Some(n) = free else {
+            // Backstop: a number past the space would wrap to 0 or repeat another stream's.
+            tracing::warn!(
+                streams = infos.len(),
+                "criterion: 1-based u16 stream-number space exhausted; \
+                 refusing to synthesize a colliding stream number"
+            );
+            return None;
         };
-        used.insert(n);
-        out.push(n);
-    }
-    Some(out)
+        next[t] = n + 1;
+        Some(n as u16)
+    };
+    infos.iter().map(number).collect()
 }
 
 struct StreamInfo {
@@ -244,12 +211,8 @@ fn parse_stream_infos(text: &str) -> Vec<StreamInfo> {
             let content = xml::text(block, "Content").unwrap_or_default();
             let qualifier_str = xml::text(block, "Qualifier").unwrap_or_default();
 
-            let (language, variant) = if lang_id.contains('_') {
-                let parts: Vec<&str> = lang_id.splitn(2, '_').collect();
-                (parts[0].to_lowercase(), parts[1].to_string())
-            } else {
-                (lang_id.to_lowercase(), String::new())
-            };
+            let (language, variant) = lang_id.split_once('_').unwrap_or((lang_id.as_str(), ""));
+            let (language, variant) = (language.to_lowercase(), variant.to_string());
 
             let purpose = if content.eq_ignore_ascii_case("COMMENTARY") {
                 LabelPurpose::Commentary

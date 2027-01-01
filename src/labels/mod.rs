@@ -82,6 +82,23 @@ pub struct StreamLabel {
     pub variant: String,
 }
 
+impl StreamLabel {
+    // A label for STN slot `stream_number` of one list that states nothing but a language.
+    fn slot(stream_type: StreamLabelType, stream_number: u16, language: impl Into<String>) -> Self {
+        StreamLabel {
+            stream_id: None,
+            stream_number,
+            stream_type,
+            language: language.into(),
+            name: String::new(),
+            purpose: LabelPurpose::Normal,
+            qualifier: LabelQualifier::None,
+            codec_hint: String::new(),
+            variant: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StreamLabelType {
     Audio,
@@ -247,9 +264,13 @@ impl ParseResult {
     /// Convenience for the common "I parsed N labels with full schema
     /// coverage" case.
     pub fn high(labels: Vec<StreamLabel>) -> Self {
+        Self::authored(labels, Confidence::High)
+    }
+
+    fn authored(labels: Vec<StreamLabel>, confidence: Confidence) -> Self {
         ParseResult {
             labels,
-            confidence: Confidence::High,
+            confidence,
             evidence: EvidenceKind::Authored,
             feature_playlist: None,
         }
@@ -257,23 +278,13 @@ impl ParseResult {
 
     /// Convenience for "I matched but had to fall back on some fields".
     pub fn medium(labels: Vec<StreamLabel>) -> Self {
-        ParseResult {
-            labels,
-            confidence: Confidence::Medium,
-            evidence: EvidenceKind::Authored,
-            feature_playlist: None,
-        }
+        Self::authored(labels, Confidence::Medium)
     }
 
     /// Convenience for labels that are a floor or a guess: spec-derived language and codec,
     /// menu-art hints, or a decode that lost sync. A `medium` or `high` result always wins.
     pub fn low(labels: Vec<StreamLabel>) -> Self {
-        ParseResult {
-            labels,
-            confidence: Confidence::Low,
-            evidence: EvidenceKind::Authored,
-            feature_playlist: None,
-        }
+        Self::authored(labels, Confidence::Low)
     }
 
     /// Mark these labels as structure-derived (the gap-fill floor kind).

@@ -7,7 +7,7 @@
 //! labels when the disc matches a recognized authoring tool; this
 //! module is the fallback, always Low confidence.
 
-use super::{LabelPurpose, LabelQualifier, ParseResult, StreamLabel, StreamLabelType};
+use super::{ParseResult, StreamLabel, StreamLabelType};
 use crate::disc::{ClipId, DiscTitle};
 use crate::sector::SectorSource;
 use crate::udf::UdfFs;
@@ -309,23 +309,15 @@ fn add_stream_labels(
     // 1-based STN slot within THIS playlist's table, per type — matches how
     // `disc::bluray` counts the same entries. Nothing binds through it (labels
     // bind by id); it's stated truthfully so the label list shows real slots.
-    let mut audio_idx = 0usize;
-    let mut sub_idx = 0usize;
+    let mut slots = [0usize; 2];
 
     for entry in streams {
         let Some(label_type) = label_type_for(entry) else {
             continue;
         };
-        let stream_number = match label_type {
-            StreamLabelType::Audio => {
-                audio_idx += 1;
-                super::slot_number(audio_idx)
-            }
-            StreamLabelType::Subtitle => {
-                sub_idx += 1;
-                super::slot_number(sub_idx)
-            }
-        };
+        let slot = &mut slots[usize::from(super::type_tag(label_type))];
+        *slot += 1;
+        let stream_number = super::slot_number(*slot);
 
         let stream_id = super::StreamId {
             clip_id: clips.clip(entry.pid).to_string(),
@@ -344,14 +336,9 @@ fn add_stream_labels(
 
         labels.push(StreamLabel {
             stream_id: Some(stream_id),
-            stream_number,
-            stream_type: label_type,
-            language,
             name,
-            purpose: LabelPurpose::Normal,
-            qualifier: LabelQualifier::None,
             codec_hint,
-            variant: String::new(),
+            ..StreamLabel::slot(label_type, stream_number, language)
         });
     }
 }

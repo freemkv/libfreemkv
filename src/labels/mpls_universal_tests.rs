@@ -1,4 +1,5 @@
 use super::*;
+use crate::labels::{LabelPurpose, LabelQualifier};
 use crate::mpls::{Playlist, StreamEntry};
 
 fn audio_entry(pid: u16, coding: u8, fmt: u8, rate: u8, lang: &str) -> StreamEntry {
