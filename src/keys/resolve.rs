@@ -726,7 +726,8 @@ fn scope_layout(ev: &KeyEvidence) -> (Option<&super::fmts::Layout>, Vec<(u32, u3
 /// seeks on a many-clip disc). FMTS segment units are never samples; the segments are keyed
 /// by their forensic set.
 /// `None` (no ciphertext found, too little to ask with, or held keys that do not open it)
-/// falls back to the probed path. Sources asked, no key held, ciphertext in scope: refused here.
+/// falls back to the probed path. No source left to ask, no key held, ciphertext in scope:
+/// refused here.
 fn resolve_one_unit(
     ev: &KeyEvidence,
     sampler: &mut Sampler,
@@ -773,11 +774,11 @@ fn resolve_one_unit(
         tried.push(i);
     }
     let Some(slot) = slot else {
-        // Sources asked, no key held: with one declared unit nothing in scope can be keyed, so
-        // refuse now rather than probe every piece. Not while a source is still unasked (the
-        // probed path may find it samples), nor when no piece in scope is encrypted.
+        // Sources asked, or none there, and no key held: with one declared unit nothing in scope can
+        // be keyed, so refuse now, not after probing every piece. Not while a source is still unasked
+        // (the probed path may find it samples), nor when no piece in scope is encrypted.
         if !thin
-            && !tried.is_empty()
+            && (!tried.is_empty() || run.sources.is_empty())
             && run.pool.is_empty()
             && any_encrypted(ev, sampler, &segments, run.halt)?
         {
@@ -881,7 +882,7 @@ fn settle(
 /// takes. The main title's samples ask first; a piece no held key opens then asks with its own
 /// units, at most `n_decl` requests that bring keys. Every piece read clear and so do the
 /// forensic segments in scope: content in the clear, no source asked. `None` (an unopened piece
-/// and no source asked) leaves it to the probed path.
+/// and no source asked, though there is a source or a seed's key) leaves it to the probed path.
 fn resolve_per_unit(
     ev: &KeyEvidence,
     sampler: &mut Sampler,
@@ -1076,6 +1077,10 @@ fn resolve_per_unit(
             // One unit of several opens: the reader decides from the units it reads.
             Some((slot, _)) => Verdict::Lazy(Some(slot)),
             None if thin[i] || damage => Verdict::Lazy(None),
+            // No source and no key: the probed path could only refuse the same way.
+            None if run.sources.is_empty() && run.pool.is_empty() && p.ciphertext(ev.container) => {
+                return Err(missing_error(&ev.scope, disc_hash));
+            }
             // No source to ask, only a seed's keys: the probed path decides.
             None if !asked => return Ok(None),
             None => Verdict::Missing,
