@@ -9,7 +9,7 @@
 
 use super::coding::{CodingType, PictureInfo};
 use super::decodable::{Need, PictureOut};
-use super::startcode::{BitReader, find_start_code};
+use super::startcode::{BitReader, RbspBytes, find_start_code};
 use super::{
     CodecParser, Frame, MAX_REASSERT_BYTES, PesPacket, ReassertCredit, kept_set, pts_to_ns,
     warn_oversized_param_set,
@@ -32,22 +32,8 @@ fn vc1_adv_seq_bits(sh: &[u8], n: usize) -> Option<u64> {
     if sh.len() <= 4 || (sh[4] >> 6) & 0x03 != 3 {
         return None;
     }
-    let mut bits: u64 = 0;
-    let mut got = 0;
-    let mut zeros = 0u8;
-    for &b in &sh[4..] {
-        if zeros >= 2 && b == 0x03 {
-            zeros = 0; // drop the emulation-prevention byte
-            continue;
-        }
-        bits = (bits << 8) | b as u64;
-        got += 1;
-        if got == n {
-            return Some(bits);
-        }
-        zeros = if b == 0x00 { zeros + 1 } else { 0 };
-    }
-    None
+    let mut rbsp = RbspBytes::new(&sh[4..]);
+    (0..n).try_fold(0u64, |bits, _| Some((bits << 8) | u64::from(rbsp.next()?)))
 }
 
 /// What an advanced-profile picture predicts from, for decodability: the PTYPE VLC, or for an

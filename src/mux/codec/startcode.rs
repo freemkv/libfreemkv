@@ -77,9 +77,8 @@ impl<'a> BitReader<'a> {
 
     /// Skip `n` bits; `None` if that would run past the end.
     pub fn skip_bits(&mut self, n: u32) -> Option<()> {
-        for _ in 0..n {
-            self.read_bit()?;
-        }
+        let end = self.data.len() * 8;
+        self.bit = (self.bit.checked_add(n as usize)).filter(|&bit| bit <= end)?;
         Some(())
     }
 
@@ -96,12 +95,51 @@ impl<'a> BitReader<'a> {
                 return None;
             }
         }
-        let mut info = 0u32;
-        for _ in 0..leading_zeros {
-            info = (info << 1) | self.read_bit()?;
-        }
-        Some((1u32 << leading_zeros) - 1 + info)
+        Some((1u32 << leading_zeros) - 1 + self.read_bits(leading_zeros)?)
     }
+
+    /// Read a signed Exp-Golomb code `se(v)` (H.264 §9.1.1 / HEVC §9.2): code_num k maps to
+    /// `(−1)^(k+1)·Ceil(k÷2)`.
+    pub fn read_se(&mut self) -> Option<i64> {
+        let k = self.read_ue()? as i64;
+        Some(if k % 2 == 1 { (k + 1) / 2 } else { -(k / 2) })
+    }
+}
+
+/// RBSP bytes of an EBSP: emulation-prevention bytes dropped (an 0x03 behind two or more
+/// zeros, ITU-T H.264 §7.3.1, H.265 and SMPTE 421M alike), yielded without copying.
+pub(crate) struct RbspBytes<'a> {
+    src: std::slice::Iter<'a, u8>,
+    zeros: usize,
+}
+
+impl<'a> RbspBytes<'a> {
+    pub fn new(ebsp: &'a [u8]) -> Self {
+        Self {
+            src: ebsp.iter(),
+            zeros: 0,
+        }
+    }
+}
+
+impl Iterator for RbspBytes<'_> {
+    type Item = u8;
+    fn next(&mut self) -> Option<u8> {
+        let mut b = *self.src.next()?;
+        if self.zeros >= 2 && b == 0x03 {
+            self.zeros = 0;
+            b = *self.src.next()?;
+        }
+        self.zeros = if b == 0 { self.zeros + 1 } else { 0 };
+        Some(b)
+    }
+}
+
+/// The first `max` RBSP bytes of `ebsp`.
+pub(crate) fn unescape_ebsp(ebsp: &[u8], max: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(max.min(ebsp.len()));
+    out.extend(RbspBytes::new(ebsp).take(max));
+    out
 }
 
 #[cfg(test)]

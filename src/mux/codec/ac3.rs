@@ -10,6 +10,7 @@
 
 use super::crc::crc16_ansi;
 use super::pesbuf::{MAX_BUFFERED_BYTES, PesBuf};
+use super::startcode::BitReader;
 use super::{CodecParser, Frame, PesPacket, pts_to_ns};
 
 // Sample rates by fscod (0=48kHz, 1=44.1kHz, 2=32kHz). fscod=3 is reserved in AC-3 / signals
@@ -973,33 +974,23 @@ pub(crate) fn acmod_channels(data: &[u8]) -> Option<u8> {
     if bsid >= 11 {
         return None;
     }
-    // Bit cursor over `data`, MSB-first, starting at byte 6 bit 7 (= bit 48).
-    let mut bit = 6 * 8;
-    let read = |n: usize, bit: &mut usize| -> u32 {
-        let mut v = 0u32;
-        for _ in 0..n {
-            let byte = data[*bit / 8];
-            let shift = 7 - (*bit % 8);
-            v = (v << 1) | ((byte >> shift) & 1) as u32;
-            *bit += 1;
-        }
-        v
-    };
-    let acmod = read(3, &mut bit) as usize;
+    // acmod (byte 6) and what follows it, MSB-first.
+    let mut r = BitReader::new(&data[6..]);
+    let acmod = r.read_bits(3)? as usize;
     // cmixlev: present when acmod has a centre channel AND is not the 1/0
     // (centre-only) mode — i.e. acmod & 0x1 != 0 && acmod != 0x1.
     if (acmod & 0x1) != 0 && acmod != 0x1 {
-        let _cmixlev = read(2, &mut bit);
+        r.skip_bits(2)?;
     }
     // surmixlev: present when acmod has a surround channel (acmod & 0x4).
     if (acmod & 0x4) != 0 {
-        let _surmixlev = read(2, &mut bit);
+        r.skip_bits(2)?;
     }
     // dsurmod: present only for the 2/0 (stereo) mode.
     if acmod == 0x2 {
-        let _dsurmod = read(2, &mut bit);
+        r.skip_bits(2)?;
     }
-    let lfeon = read(1, &mut bit);
+    let lfeon = r.read_bit()?;
     Some(ACMOD_CHANNELS[acmod] + lfeon as u8)
 }
 

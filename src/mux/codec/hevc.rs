@@ -8,7 +8,7 @@
 use super::PARAM_REASSERT_REALLOCS;
 use super::coding::{CodingType, PictureInfo};
 use super::decodable::{Need, PictureOut};
-use super::startcode::{BitReader, find_start_code, skip_start_code};
+use super::startcode::{BitReader, RbspBytes, find_start_code, skip_start_code, unescape_ebsp};
 use super::{
     CodecParser, Frame, PARAM_REASSERT_HEADROOM, ParamSet, PesPacket, ReassertCredit,
     lead_with_param_sets, pts_to_ns, push_length_prefixed,
@@ -710,61 +710,11 @@ thread_local! {
     static SEI_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Strip HEVC/H.264 emulation-prevention bytes (00 00 03 → 00 00) from a NAL
-/// RBSP so a bit reader sees the true coded values.
-fn strip_emulation_prevention(rbsp: &[u8]) -> Vec<u8> {
+/// RBSP of a whole NAL payload, so a bit reader sees the true coded values.
+fn strip_emulation_prevention(ebsp: &[u8]) -> Vec<u8> {
     #[cfg(test)]
     RBSP_COPIES.with(|c| c.set(c.get() + 1));
-    let mut out = Vec::with_capacity(rbsp.len());
-    let mut zeros = 0usize;
-    for &b in rbsp {
-        if zeros >= 2 && b == 0x03 {
-            // Drop the emulation-prevention byte; reset the run.
-            zeros = 0;
-            continue;
-        }
-        out.push(b);
-        if b == 0x00 {
-            zeros += 1;
-        } else {
-            zeros = 0;
-        }
-    }
-    out
-}
-
-// RBSP bytes of an EBSP with emulation-prevention bytes dropped, yielded without copying.
-// Same rule as `strip_emulation_prevention`.
-struct RbspBytes<'a> {
-    src: &'a [u8],
-    pos: usize,
-    zeros: usize,
-}
-
-impl<'a> RbspBytes<'a> {
-    fn new(src: &'a [u8]) -> Self {
-        Self {
-            src,
-            pos: 0,
-            zeros: 0,
-        }
-    }
-}
-
-impl Iterator for RbspBytes<'_> {
-    type Item = u8;
-    fn next(&mut self) -> Option<u8> {
-        loop {
-            let b = *self.src.get(self.pos)?;
-            self.pos += 1;
-            if self.zeros >= 2 && b == 0x03 {
-                self.zeros = 0;
-                continue;
-            }
-            self.zeros = if b == 0x00 { self.zeros + 1 } else { 0 };
-            return Some(b);
-        }
-    }
+    unescape_ebsp(ebsp, ebsp.len())
 }
 
 // Reads an SEI payloadType/payloadSize value (H.265 D.2 ff-extension coding:
@@ -927,12 +877,6 @@ fn parse_sps_ordering_tail(r: &mut BitReader, max_sub_layers_minus1: u32) -> Opt
     Some((reorder, poc_lsb_bits))
 }
 
-// se(v) over the shared bit reader (H.265 §9.2): code_num k → (−1)^(k+1)·Ceil(k÷2).
-fn read_se(r: &mut BitReader) -> Option<i64> {
-    let k = r.read_ue()? as i64;
-    Some(if k % 2 == 1 { (k + 1) / 2 } else { -(k / 2) })
-}
-
 // H.265 §7.3.2.2 from log2_min_luma_coding_block_size_minus3 to the VUI's
 // vui_timing_info (E.2.1), walking scaling_list_data, PCM, st_ref_pic_set and the
 // long-term set. Returns num_units_in_tick ÷ time_scale in 90 kHz ticks (rounded).
@@ -1019,10 +963,10 @@ fn skip_scaling_list_data(r: &mut BitReader) -> Option<()> {
             } else {
                 let coefs = 64.min(1u32 << (4 + (size_id << 1)));
                 if size_id > 1 {
-                    read_se(r)?; // scaling_list_dc_coef_minus8
+                    r.read_se()?; // scaling_list_dc_coef_minus8
                 }
                 for _ in 0..coefs {
-                    read_se(r)?; // scaling_list_delta_coef
+                    r.read_se()?; // scaling_list_delta_coef
                 }
             }
         }
