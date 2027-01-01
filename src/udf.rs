@@ -208,8 +208,8 @@ pub struct DirEntry {
     /// Block within the metadata partition. Not `metadata_start() + meta_lba` when the
     /// Metadata File is fragmented: later extents live elsewhere on disc.
     pub meta_lba: u32,
-    /// File: its size in bytes (ICB information length). Folder whose entries were read: the length
-    /// of its entry list; one listed without its entries carries its information length.
+    /// File: its size in bytes (ICB information length). Folder: likewise; one whose entries were
+    /// read and that states none, or more than it holds, has the length of its list.
     pub size: u64,
     /// Child entries (if directory)
     pub entries: Vec<DirEntry>,
@@ -1828,7 +1828,7 @@ fn walk_directory(
     // EMBEDDED (AD type 3): FIDs are the descriptor field itself, not an extent.
     // Decoding it as a length/LBA pair would enumerate an unrelated sector,
     // silently yielding an EMPTY directory instead of an error.
-    let (dir_data, ad_len) = if ad_type == 3 {
+    let dir_data = if ad_type == 3 {
         if ad_off.checked_add(l_ad).is_none_or(|end| end > icb.len()) {
             return Err(Error::DiscRead {
                 sector: icb_abs as u64,
@@ -1836,7 +1836,7 @@ fn walk_directory(
                 sense: None,
             });
         }
-        (icb[ad_off..ad_off + l_ad].to_vec(), l_ad as u32)
+        icb[ad_off..ad_off + l_ad].to_vec()
     } else {
         // Out-of-line: the FID list may span several ADs (only type 0 holds FIDs). Gather
         // every recorded extent into one buffer, following type-3 continuations.
@@ -1859,8 +1859,6 @@ fn walk_directory(
             });
         }
         let mut dir_data: Vec<u8> = Vec::new();
-        // Declared FID-list byte length (sum of the recorded extents' lengths).
-        let mut total_len: u32 = 0;
         let mut sectors_read: u32 = 0;
         let mut seen_aeds: Vec<u32> = Vec::new();
         let mut chain_ended = false;
@@ -1939,7 +1937,6 @@ fn walk_directory(
                 }
                 // Drop the sector padding so the next extent's FIDs follow directly.
                 dir_data.truncate(base + data_len as usize);
-                total_len = total_len.saturating_add(data_len);
             }
 
             match next_block {
@@ -1962,7 +1959,7 @@ fn walk_directory(
         if !chain_ended {
             return Err(Error::UdfAdChainTooLong);
         }
-        (dir_data, total_len)
+        dir_data
     };
 
     // Parse File Identifier Descriptors. `dir_data` holds exactly the declared
@@ -2128,7 +2125,7 @@ fn walk_directory(
         name: name.to_string(),
         is_dir: true,
         meta_lba,
-        size: ad_len as u64,
+        size: declared as u64,
         entries,
     })
 }
