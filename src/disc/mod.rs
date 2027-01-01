@@ -1330,7 +1330,19 @@ pub fn locate_ranges(raw: &[(u64, u64)], title: &DiscTitle) -> crate::progress::
             } else {
                 0.0
             };
-            let (chapter, time_offset_secs) = range_chapter(lba as u32, title);
+            // A range that starts outside the title is placed where it first enters it.
+            let end = pos.saturating_add(*size).div_ceil(SECTOR_BYTES_U64);
+            let first = u32::try_from(lba).ok();
+            let at = first
+                .filter(|&l| byte_offset_in_title(l, title).is_some())
+                .or_else(|| {
+                    title.extents.iter().find_map(|e| {
+                        let from = u64::from(e.start_lba).max(lba);
+                        let to = (u64::from(e.start_lba) + u64::from(e.sector_count)).min(end);
+                        (from < to).then(|| u32::try_from(from).ok()).flatten()
+                    })
+                });
+            let (chapter, time_offset_secs) = at.map_or((None, None), |l| range_chapter(l, title));
             LocatedRange {
                 lba,
                 count,
@@ -1554,14 +1566,16 @@ impl Resolution {
         )
     }
 
-    /// Parse from pixel height (e.g. from MKV track).
+    /// Parse from pixel height, displayed or coded (e.g. from an MKV track or a sequence
+    /// header).
     pub fn from_height(h: u32) -> Self {
         match h {
             0..=480 => Resolution::R480p,
             481..=576 => Resolution::R576p,
             577..=720 => Resolution::R720p,
-            721..=1080 => Resolution::R1080p,
-            1081..=2160 => Resolution::R2160p,
+            // Coded heights are whole macroblocks: 1080 lines are coded as 1088, 2160 as 2176.
+            721..=1088 => Resolution::R1080p,
+            1089..=2176 => Resolution::R2160p,
             _ => Resolution::R4320p,
         }
     }
@@ -2192,12 +2206,13 @@ pub(crate) fn scan_prefetch_bytes(bd: bool, path: &str) -> Option<u64> {
 /// BD-J objects, jar archives and the config files the labels read beside them, META XML,
 /// and the AACS files the capture reads first. Not /BDMV/BACKUP, BD-J image assets,
 /// /AACS/DUPLICATE or the other AACS files: a fallback read of one still works, unprefetched.
-/// Any other tree (DVD, HD DVD) keeps every file.
+/// Any other tree (DVD, HD DVD) keeps every file but its VOB and EVO streams, which are read
+/// in batches past this cache.
 pub(crate) fn scan_parses(bd: bool, path: &str) -> bool {
-    if !bd {
-        return true;
-    }
     let p = path.to_ascii_uppercase();
+    if !bd {
+        return !p.ends_with(".VOB") && !p.ends_with(".EVO");
+    }
     let in_dir = |dir: &str| {
         p.strip_prefix(dir)
             .and_then(|rest| rest.strip_prefix('/'))
@@ -2871,9 +2886,10 @@ impl Disc {
     /// main-feature selection: `BDMV/index.bdmv`, `MovieObject.bdmv`,
     /// `PLAYLIST/*.mpls`, `CLIPINF/*.clpi`, `BDJO/*.bdjo`, `META/DL/*.xml`, DVD
     /// `VIDEO_TS/*.IFO`. No audio/video essence and no AACS keys are read, so the
-    /// result is safe to share in a bug report (a few hundred KB); missing files
-    /// are skipped. Capped at 8192 files / 64 MiB; unsafe disc names are dropped; a
-    /// Stop returns [`Error::Halted`]. Powers `freemkv info … --share` (issue #45).
+    /// result is safe to share in a bug report (a few hundred KB); missing or unreadable
+    /// files are skipped. Capped at 8192 files / 64 MiB; unsafe disc names are dropped; a
+    /// Stop returns [`Error::Halted`], a lost source its own error. Powers
+    /// `freemkv info … --share` (issue #45).
     pub fn read_structure_files(reader: &mut dyn SectorSource) -> Result<Vec<(String, Vec<u8>)>> {
         // Aggregate caps: a crafted image can list thousands of large files.
         const MAX_FILES: usize = 8192;
@@ -2924,8 +2940,11 @@ impl Disc {
         let mut total: u64 = 0;
         let mut omitted: usize = 0;
         let wanted_count = wanted.len();
+        let mut reads = ScanReads::new(reader);
+        let mut failed = 0usize;
+        let mut failed_bytes = 0u64;
         for (i, (rel, size, icb)) in wanted.into_iter().enumerate() {
-            if out.len() >= MAX_FILES {
+            if out.len() + failed >= MAX_FILES || failed_bytes > MAX_BYTES {
                 omitted += wanted_count - i;
                 break;
             }
@@ -2934,7 +2953,7 @@ impl Disc {
                 continue;
             }
             // Bounded by the declared size, so a lying ICB cannot exceed the budget.
-            let read = FileReadAhead::new(reader, &udf_fs, icb).and_then(|mut ra| {
+            let read = FileReadAhead::new(&mut reads, &udf_fs, icb).and_then(|mut ra| {
                 udf_fs.read_file_prefix(&mut ra, &format!("/{rel}"), size as usize)
             });
             match read {
@@ -2942,8 +2961,12 @@ impl Disc {
                     total += bytes.len() as u64;
                     out.push((rel, bytes));
                 }
-                Err(Error::Halted) => return Err(Error::Halted),
+                // Nothing more can be read; the verdict below says why.
+                Err(Error::Halted | Error::SourceTerminated) => break,
                 Err(e) => {
+                    // A failed file cost its declared size in reads.
+                    failed += 1;
+                    failed_bytes = failed_bytes.saturating_add(size);
                     tracing::warn!(target: "freemkv::scan", file = %rel, code = e.code(), "structure file unreadable; skipped");
                 }
             }
@@ -2951,7 +2974,7 @@ impl Disc {
         if omitted > 0 {
             tracing::warn!(target: "freemkv::scan", omitted, files = out.len(), bytes = total, "structure bundle caps reached; files omitted");
         }
-        Ok(out)
+        reads.verdict(Ok(out))
     }
 
     /// Same as [`Disc::read_aacs_inputs`] but reads from a live drive. The
@@ -3803,11 +3826,12 @@ const NULL_MAPFILE_NAME_MAX_CHARS: usize = 128;
 impl Disc {
     /// Path to the mapfile for a given output path.
     ///
-    /// For the null device ([`crate::io::null_device`]), returns `{dir}/{volume_id_or_title}.mapfile`
-    /// where `{dir}` is a directory this process created under the temp dir
-    /// (owner-only on Unix, unpredictable name, stable for the process). For
-    /// regular files, returns `{path}.mapfile`. The null-device directory and the mapfile in it
-    /// outlive the process; removing them is the caller's job.
+    /// For the null device ([`crate::io::null_device`]), returns
+    /// `{dir}/{volume_id_or_title}-{id}.mapfile`, where `{dir}` is a directory this process
+    /// created under the temp dir (owner-only on Unix, unpredictable name, stable for the
+    /// process) and `id` differs between discs. For regular files, returns `{path}.mapfile`.
+    /// The null-device directory and the mapfile in it outlive the process; removing them is
+    /// the caller's job.
     pub fn mapfile_for(&self, path: &std::path::Path) -> std::path::PathBuf {
         if crate::io::is_null_device(path) {
             let name: String = self
@@ -3824,10 +3848,22 @@ impl Disc {
                     }
                 })
                 .collect();
-            null_mapfile_dir().join(format!("{name}.mapfile"))
+            null_mapfile_dir().join(format!("{name}-{:016x}.mapfile", self.null_mapfile_id()))
         } else {
             mapfile_path_for(path)
         }
+    }
+
+    // Tells discs apart whose sanitised names are equal. The suffix it gives also keeps the
+    // name off Windows' reserved device names (`CON.mapfile` is the console).
+    fn null_mapfile_id(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        self.volume_id.hash(&mut h);
+        self.meta_title.hash(&mut h);
+        self.capacity_sectors.hash(&mut h);
+        self.intrinsic_id().hash(&mut h);
+        h.finish()
     }
 }
 
@@ -3904,7 +3940,14 @@ pub fn detect_max_batch_sectors(device_path: &str) -> u16 {
         return DEFAULT_BATCH_SECTORS_OPTICAL;
     }
 
-    let dev_name = device_path.rsplit('/').next().unwrap_or("");
+    // sysfs knows the node by its real name; /dev/cdrom and by-id paths are links to it.
+    let real = std::fs::canonicalize(device_path);
+    let real = real
+        .as_deref()
+        .ok()
+        .and_then(|p| p.to_str())
+        .unwrap_or(device_path);
+    let dev_name = real.rsplit('/').next().unwrap_or("");
     if dev_name.is_empty() {
         return DEFAULT_BATCH_SECTORS_OPTICAL;
     }
@@ -3912,7 +3955,7 @@ pub fn detect_max_batch_sectors(device_path: &str) -> u16 {
     // Check whether THIS device (not any device on the host) is optical: read
     // the SCSI type of the target node only (0x05 = CD/DVD). A previous version
     // scanned every scsi_device entry, misclassifying a block device as optical.
-    let is_optical = {
+    let optical = {
         // For an sg node the type lives at scsi_generic/<sg>/device/type;
         // for a block node (sr0/sdX) at /sys/block/<name>/device/type.
         let type_path = if dev_name.starts_with("sg") {
@@ -3922,41 +3965,43 @@ pub fn detect_max_batch_sectors(device_path: &str) -> u16 {
         };
         std::fs::read_to_string(&type_path)
             .ok()
-            .map(|c| c.trim().parse::<u32>() == Ok(5))
-            .unwrap_or(false)
+            .and_then(|c| c.trim().parse::<u32>().ok())
+            .map(|t| t == 5)
     };
 
-    if is_optical {
-        // For sg devices, find the corresponding block device name
-        let block_name = if dev_name.starts_with("sg") {
-            let block_dir = format!("/sys/class/scsi_generic/{dev_name}/device/block");
-            std::fs::read_dir(&block_dir)
-                .ok()
-                .and_then(|mut entries| entries.next())
-                .and_then(|e| e.ok())
-                .map(|e| e.file_name().to_string_lossy().to_string())
-        } else {
-            Some(dev_name.to_string())
-        };
+    // Only a node known to be something else gets the block default: an unknown one may be a
+    // renamed optical drive, which that size would swamp.
+    if optical == Some(false) {
+        return DEFAULT_BATCH_SECTORS_BLOCK;
+    }
 
-        if let Some(bname) = block_name {
-            let sysfs_path = format!("/sys/block/{bname}/queue/max_hw_sectors_kb");
-            if let Ok(content) = std::fs::read_to_string(&sysfs_path)
-                && let Ok(kb) = content.trim().parse::<u32>()
-            {
-                // Convert KB to sectors (1 sector = 2 KB = 2048 bytes)
-                let sectors = (kb / 2).min(u16::MAX as u32) as u16;
-                // Align down to 3 (one aligned unit)
-                let aligned = (sectors / 3) * 3;
-                if aligned >= MIN_BATCH_SECTORS {
-                    return aligned.min(MAX_BATCH_SECTORS);
-                }
+    // For sg devices, find the corresponding block device name
+    let block_name = if dev_name.starts_with("sg") {
+        let block_dir = format!("/sys/class/scsi_generic/{dev_name}/device/block");
+        std::fs::read_dir(&block_dir)
+            .ok()
+            .and_then(|mut entries| entries.next())
+            .and_then(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+    } else {
+        Some(dev_name.to_string())
+    };
+
+    if let Some(bname) = block_name {
+        let sysfs_path = format!("/sys/block/{bname}/queue/max_hw_sectors_kb");
+        if let Ok(content) = std::fs::read_to_string(&sysfs_path)
+            && let Ok(kb) = content.trim().parse::<u32>()
+        {
+            // Convert KB to sectors (1 sector = 2 KB = 2048 bytes)
+            let sectors = (kb / 2).min(u16::MAX as u32) as u16;
+            // Align down to 3 (one aligned unit)
+            let aligned = (sectors / 3) * 3;
+            if aligned >= MIN_BATCH_SECTORS {
+                return aligned.min(MAX_BATCH_SECTORS);
             }
         }
-        DEFAULT_BATCH_SECTORS_OPTICAL
-    } else {
-        DEFAULT_BATCH_SECTORS_BLOCK
     }
+    DEFAULT_BATCH_SECTORS_OPTICAL
 }
 
 #[cfg(test)]
