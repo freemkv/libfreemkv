@@ -957,7 +957,7 @@ fn lists(
             continue;
         };
         if insn.opcode == GETSTATIC {
-            spoken |= member.class_name == language;
+            spoken |= member.class_name.len() <= MAX_NAME_BYTES && member.class_name == language;
             if member.class_name == BD_CODING_TYPE_CLASS {
                 coded = true;
                 if member.name.len() <= MAX_NAME_BYTES {
