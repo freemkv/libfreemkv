@@ -310,9 +310,22 @@ impl PesAssembler {
         self.start(None, None, self.pes_source)
     }
 
-    /// Flush remaining data as a PES packet.
-    fn flush(&mut self) -> Option<PesPacket> {
+    // At the end of the input: the open PES states more bytes than came. One with a hole was
+    // judged (and its loss counted) already, and one of no stated length may just end here.
+    fn short_at_end(&self) -> bool {
+        self.active && self.hole == 0 && !self.spliced && self.buffer.len() < self.declared_len
+    }
+
+    /// Flush remaining data as a PES packet. `short`: it is cut by the end of a file.
+    fn flush(&mut self, short: bool) -> Option<PesPacket> {
         self.head.clear();
+        if short {
+            tracing::warn!(target: "mux", pid = self.pid, have = self.buffer.len(), declared = self.declared_len, kept = !self.video, "bd-ts: the last PES lost its tail");
+            if self.video {
+                self.drop_partial();
+                return None;
+            }
+        }
         // A non-video PES of no stated length can hold whole frames: the hole does not judge it.
         if (self.video || self.declared_len > 0)
             && self.cut_short(self.hole, self.hole > 0, self.ended)
@@ -393,8 +406,11 @@ pub struct TsDemuxer {
     sync_lost_logged: bool,
     /// Bytes stepped over without a sync byte since the last packet.
     skipped: usize,
-    /// 1 once the input proved cut at its end, shared with the reader.
+    /// 1 once the input proved cut at its end (in a packet, a PES header or a PES of stated
+    /// length), shared with the reader.
     lost: Arc<AtomicU64>,
+    /// The input is one whole file, so its end is no clip's or title's end.
+    file_end: bool,
 }
 
 impl TsDemuxer {
@@ -427,6 +443,7 @@ impl TsDemuxer {
             sync_lost_logged: false,
             skipped: 0,
             lost: Arc::default(),
+            file_end: false,
         }
     }
 
@@ -771,8 +788,9 @@ impl TsDemuxer {
     }
 
     /// The input is one whole file, so its end is no clip's or title's end.
-    #[cfg(test)]
-    pub(crate) fn ends_with_file(&mut self) {}
+    pub(crate) fn ends_with_file(&mut self) {
+        self.file_end = true;
+    }
 
     /// Flush all assemblers, returning any remaining PES packets.
     pub fn flush(&mut self) -> Vec<PesPacket> {
@@ -783,6 +801,9 @@ impl TsDemuxer {
             self.skipped += self.remainder.len();
         }
         self.remainder.clear();
+        self.spread_hole();
+        let judge = self.has_base && self.file_end;
+        let short = judge && self.assemblers.iter().any(PesAssembler::short_at_end);
         let mut headless = false;
         for a in &self.assemblers {
             if self.has_base && (!a.head.is_empty() || a.header_remaining > 0) {
@@ -790,13 +811,12 @@ impl TsDemuxer {
                 tracing::warn!(target: "mux", pid = a.pid, "bd-ts: the last PES was cut in its header; it is left out");
             }
         }
-        if cut || headless {
+        if cut || headless || short {
             self.lost.fetch_add(1, Ordering::Relaxed);
         }
-        self.spread_hole();
         let mut completed = Vec::new();
         for asm in &mut self.assemblers {
-            if let Some(pkt) = asm.flush() {
+            if let Some(pkt) = asm.flush(judge && asm.short_at_end()) {
                 completed.push(pkt);
             }
         }

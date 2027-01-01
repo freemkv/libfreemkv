@@ -1101,7 +1101,10 @@ fn build_m2ts_pipeline(
             .map_err(|e| -> io::Error { e.into() })?;
     let (rx, recycle_tx, shell) = prefetched.into_channels();
 
-    let (parsers, pid_to_track, ts, ps) = build_demux_state(&title, ContentFormat::BdTs);
+    let (parsers, pid_to_track, mut ts, ps) = build_demux_state(&title, ContentFormat::BdTs);
+    if let Some(t) = &mut ts {
+        t.ends_with_file();
+    }
     let demux_loss = ts.as_ref().map(|t| t.lost_packets());
     let (demux_thread, demux_rx) =
         super::demux_thread::DemuxThread::spawn_zero_copy(rx, recycle_tx, shell, ctx, ts, ps)
