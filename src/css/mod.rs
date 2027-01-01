@@ -61,29 +61,6 @@ impl std::fmt::Debug for CssState {
     }
 }
 
-/// Recover the CSS title key with no keys, by scanning scrambled sectors and
-/// running the known-plaintext attack (see the [`keyless`] module).
-///
-/// Scans a bounded sector budget across `extents` and returns the first sector
-/// that yields a key — no player keys, no disc-key crack. Works on a live
-/// drive and on disc images alike.
-///
-/// This convenience form runs to completion (no cancellation); callers needing a cancel token,
-/// or the three-way [`CrackOutcome`], use [`crack_key_outcome`].
-#[deprecated(
-    since = "1.8.0",
-    note = "collapses Halted/Unreadable to None, hiding a cancellation or a read \
-            error as a plain crack failure; use crack_key_outcome and match on \
-            CrackOutcome instead"
-)]
-pub fn crack_key(
-    reader: &mut dyn SectorSource,
-    extents: &[Extent],
-    batch_sectors: u16,
-) -> Option<CssState> {
-    crack_key_outcome(reader, extents, batch_sectors, None).into_state()
-}
-
 /// Outcome of a CSS crack scan. Without a key never pass scrambled sectors on as plain: refuse
 /// the content, or judge each scrambled sector when it is read.
 ///
@@ -103,8 +80,7 @@ pub enum CrackOutcome {
 }
 
 impl CrackOutcome {
-    /// The cracked `CssState`, if any. `None` for every other outcome. Lets the
-    /// `Option`-returning wrappers stay thin.
+    /// The cracked `CssState`, if any. `None` for every other outcome.
     pub fn into_state(self) -> Option<CssState> {
         match self {
             CrackOutcome::Cracked(s) => Some(s),
@@ -119,9 +95,9 @@ impl CrackOutcome {
     }
 }
 
-/// [`crack_key`] returning the full [`CrackOutcome`] so callers can
-/// distinguish "genuinely unencrypted" from "encrypted but uncrackable" — the
-/// latter must become a hard error, never a silent fall-through to plaintext.
+/// Recovers the CSS title key with no keys: scans a bounded sector budget across `extents`, on a
+/// live drive or an image, and returns the first sector's key the known-plaintext attack gives
+/// (see [`keyless`]). "Encrypted but uncrackable" must become a hard error, never plaintext.
 ///
 /// Takes an optional cooperative-cancellation token: polls `halt` once per
 /// batch (the same cadence sweep/patch use) and emits a `freemkv::heartbeat`
@@ -891,6 +867,5 @@ pub(crate) fn checkable_sectors(key: &[u8; 5], n: usize, seed: u32) -> (Vec<u8>,
 }
 
 #[cfg(test)]
-#[allow(deprecated)] // this module exercises crack_key itself, deliberately
 #[path = "mod_tests.rs"]
 mod tests;

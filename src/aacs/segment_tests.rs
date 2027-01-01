@@ -51,19 +51,23 @@ fn fmts_key_ranges_maps_segments_to_lba_by_index() {
 
     // The ranges drive a positive AacsKeyMap: an LBA in no range has no key.
     let map = crate::decrypt::AacsKeyMap::from_ranges(ranges);
-    assert_eq!(map.key_idx_for(500), None, "outside any segment → no key");
     assert_eq!(
-        map.key_idx_for(1012),
+        map.entry_for(500).map(|e| e.0),
+        None,
+        "outside any segment → no key"
+    );
+    assert_eq!(
+        map.entry_for(1012).map(|e| e.0),
         Some(5),
         "inside index-5 segment → key 5"
     );
     assert_eq!(
-        map.key_idx_for(1940),
+        map.entry_for(1940).map(|e| e.0),
         Some(7),
         "inside index-7 segment → key 7"
     );
     assert_eq!(
-        map.key_idx_for(1019),
+        map.entry_for(1019).map(|e| e.0),
         None,
         "segment end is exclusive → no key"
     );

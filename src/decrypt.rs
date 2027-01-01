@@ -258,12 +258,6 @@ impl AacsKeyMap {
             .then(|| (idx, ph, self.anchors.get(i).copied().unwrap_or(start)))
     }
 
-    /// The unit-key index for the aligned unit at `lba`, or `None` when no range
-    /// covers it (pass through). See [`entry_for`](Self::entry_for) for the phase.
-    pub fn key_idx_for(&self, lba: u32) -> Option<usize> {
-        self.entry_for(lba).map(|(idx, _, _)| idx)
-    }
-
     /// The `[start_lba, end_lba) → (key_idx, phase)` ranges (sorted, disjoint).
     pub fn ranges(&self) -> &[(u32, u32, usize, Phase)] {
         &self.ranges
