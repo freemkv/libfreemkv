@@ -1,11 +1,11 @@
-//! BD-J jar utilities — common scaffolding for parsers that read
+//! BD-J jar utilities: common scaffolding for parsers that read
 //! `/BDMV/JAR/*.jar`.
 //!
 //! Composes with [`class_reader`](super::class_reader) for structured
-//! `.class` access. Used by `dbp` (string-pool scan via constant pool)
-//! and `deluxe` (bytecode pattern matching) — those parsers express
-//! "open every top-level jar, look at every .class inside" without
-//! repeating the zip-archive boilerplate.
+//! `.class` access. Used by `dbp` (string-pool scan via constant pool),
+//! `deluxe` (bytecode pattern matching), `fox` (framework detection only)
+//! and `bdj_feature` (embedded manifests and playlist locators), so none
+//! of them repeats the zip-archive boilerplate.
 
 use super::class_reader::ClassFile;
 use crate::sector::SectorSource;
@@ -693,13 +693,11 @@ pub fn any_jar_has_prefix(reader: &mut dyn SectorSource, udf: &UdfFs, prefix: &s
         FRAMEWORKS.contains(&prefix),
         "{prefix} is not in FRAMEWORKS"
     );
-    // A jar the in-place open cannot handle (unrecorded extent, ZIP64, odd tail) still
-    // detects through a whole-file read.
-    // A jar another detector or parser already opened is answered from the cache, unread.
     let Some(jar_dir) = udf.find_dir("/BDMV/JAR") else {
         return false;
     };
     let which = FRAMEWORKS.iter().position(|&f| f == prefix);
+    // A jar another detector or parser already opened is answered from the cache, unread.
     let mut cached: HashSet<&str> = HashSet::new();
     for e in jar_dir.entries.iter().filter(|e| is_jar(e)) {
         let known = which.zip(kept_frameworks(&e.name)).map(|(i, held)| held[i]);
@@ -727,6 +725,8 @@ pub fn any_jar_has_prefix(reader: &mut dyn SectorSource, udf: &UdfFs, prefix: &s
     if hit.is_some() {
         return true;
     }
+    // A jar the in-place open cannot handle (unrecorded extent, ZIP64, odd tail) still
+    // detects through a whole-file read.
     for e in jar_dir
         .entries
         .iter()
