@@ -2044,6 +2044,23 @@ fn packs_a_dvd_titles_key_does_not_open_are_blanked_and_counted() {
     assert_eq!(reader.blanked_bytes(), 4096);
 }
 
+// The key changes inside one read: the pack ahead of the one that shows it opens too.
+#[test]
+fn a_pack_ahead_of_a_key_change_opens_with_the_new_key() {
+    let (old, new) = ([0x07, 0x5A, 0xC3, 0x10, 0x88], [0x42; 5]);
+    let (first, _) = vob_pack(&old, true);
+    let (ahead, ahead_plain) = crate::css::checkable_sectors(&new, 1, 1);
+    let (crib, crib_plain) = vob_pack(&new, true);
+    let src = SparseSource([(60_000, first), (61_000, ahead), (61_001, crib)].into());
+    let mut reader = dvd_title_reader(src);
+    let mut buf = vec![0xAAu8; 2048];
+    reader.read_sectors(60_000, 1, &mut buf, false).unwrap();
+    let mut buf = vec![0xAAu8; 2 * 2048];
+    reader.read_sectors(61_000, 2, &mut buf, false).unwrap();
+    assert!(buf == [ahead_plain, crib_plain].concat());
+    assert_eq!(reader.blanked_bytes(), 0);
+}
+
 #[test]
 fn a_dvd_titles_key_leaves_clear_and_odd_packs_alone() {
     use crate::css::checkable_sectors;
