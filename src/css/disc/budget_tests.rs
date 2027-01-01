@@ -333,9 +333,26 @@ fn packs_of_a_vob_the_list_hides_are_keyed_or_left() {
     let (r, events) = crate::testlog::capture(|| css.decrypt(at, &mut buf, &mut other));
     r.unwrap();
     assert!(buf == wire, "no key may garble it");
+    assert_eq!(css.take_unopened(), 1);
     let warns = events
         .iter()
         .filter(|e| e.level == tracing::Level::WARN && e.target == "freemkv::css")
         .count();
     assert_eq!(warns, 1, "{events:?}");
+}
+
+#[test]
+fn a_scan_for_a_hidden_vob_ends_with_the_disc() {
+    let (wire, _) = super::tests::sector(&super::tests::C, false);
+    let at = PART_START + 50_000;
+    let mut css = hidden_vobs();
+    css.end_at(at + 10);
+    let mut scanned = Vec::new();
+    let mut buf = wire;
+    css.decrypt_scanning(at, &mut buf, &mut DecryptKeys::None, &mut |gap| {
+        scanned.extend(gap.iter().map(|e| (e.start_lba, e.sector_count)));
+        Ok(None)
+    })
+    .unwrap();
+    assert_eq!(scanned, [(at, 10)]);
 }

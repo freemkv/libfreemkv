@@ -86,6 +86,11 @@ impl Marks {
         self.plain + self.cipher + self.unjudged == 0
     }
 
+    /// Marked packs that do not read as plain.
+    pub(crate) fn sealed(&self) -> u64 {
+        (self.cipher + self.unjudged) as u64
+    }
+
     /// `Pass` only when every marked pack reads as plain, `Fail` when any is ciphertext.
     pub(crate) fn verdict(&self) -> Verdict {
         match (self.cipher, self.unjudged, self.plain) {
