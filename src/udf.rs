@@ -94,6 +94,9 @@ pub struct UdfFs {
     meta_file_lba: Option<u32>,
     /// Declared physical-partition mirror locator; opened only for a duplicated rename.
     meta_mirror: Option<MetadataMirror>,
+    /// Volume structures the mount read, `(start, sectors)`: anchor, descriptor sequence and
+    /// File Set Descriptor. A staged image must hold them to mount again.
+    mount_ranges: Vec<(u32, u32)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -509,6 +512,7 @@ impl UdfFs {
         reader: &mut dyn SectorSource,
     ) -> Result<Vec<(u32, u32)>> {
         let mut ranges = vec![(0, self.partition_start)];
+        ranges.extend(self.mount_ranges.iter().copied());
         // #75: without it a staged image's re-scan finds no metadata partition.
         ranges.extend(self.meta_file_lba.map(|lba| (lba, 1)));
         ranges.push((self.meta.start(), self.metadata_sectors.max(1)));
@@ -519,19 +523,30 @@ impl UdfFs {
         let mut seen = HashSet::new();
         while let Some((e, in_stream)) = stack.pop() {
             if e.is_dir {
-                for c in &e.entries {
+                // Reversed, so the stack yields them in directory order: File Entries are
+                // then read forwards, as a buffered reader serves them.
+                for c in e.entries.iter().rev() {
                     stack.push((c, in_stream || stream.is_some_and(|s| std::ptr::eq(s, c))));
                 }
             }
             ranges.push((self.meta_to_abs(e.meta_lba)?, 1));
-            if !e.is_dir && in_stream {
-                continue;
-            }
             // Entries can share one ICB: read its extents once.
             if !seen.insert(e.meta_lba) {
                 continue;
             }
-            match self.data_extents_abs(reader, e) {
+            let mut aeds = Vec::new();
+            if !e.is_dir && in_stream {
+                // Only its descriptors are staged; an unmappable stream file is no obstacle.
+                if let Err(e) = self.extents_abs_noting(reader, e.meta_lba, &mut aeds)
+                    && crate::whole_disc::fatal(&e)
+                {
+                    return Err(e);
+                }
+                ranges.extend(aeds.iter().map(|&a| (a, 1)));
+                compact_ranges(&mut ranges, self.meta.start())?;
+                continue;
+            }
+            match self.data_extents_abs(reader, e, &mut aeds) {
                 Ok(exts) => ranges.extend(
                     exts.iter()
                         .filter(|x| x.recorded && x.len > 0)
@@ -542,6 +557,7 @@ impl UdfFs {
                 // An unread File Entry would stage a tree missing that file's data.
                 Err(e) => return Err(e),
             }
+            ranges.extend(aeds.iter().map(|&a| (a, 1)));
             compact_ranges(&mut ranges, self.meta.start())?;
         }
         ranges.sort_by_key(|r| r.0);
@@ -553,11 +569,12 @@ impl UdfFs {
         &self,
         reader: &mut dyn SectorSource,
         e: &DirEntry,
+        aeds: &mut Vec<u32>,
     ) -> Result<Vec<AbsExtent>> {
         if !e.is_dir {
-            return self.extents_abs_at(reader, e.meta_lba);
+            return self.extents_abs_noting(reader, e.meta_lba, aeds);
         }
-        self.read_icb_extents(reader, e.meta_lba)?
+        self.read_icb_extents_noting(reader, e.meta_lba, aeds)?
             .into_iter()
             .map(|x| {
                 Ok(AbsExtent {
@@ -725,6 +742,17 @@ impl UdfFs {
         reader: &mut dyn SectorSource,
         meta_lba: u32,
     ) -> Result<Vec<IcbExtent>> {
+        self.read_icb_extents_noting(reader, meta_lba, &mut Vec::new())
+    }
+
+    // [`Self::read_icb_extents`], also listing the continuation blocks it read in `seen_aeds`,
+    // which must come in empty: it is the chain's loop guard.
+    fn read_icb_extents_noting(
+        &self,
+        reader: &mut dyn SectorSource,
+        meta_lba: u32,
+        seen_aeds: &mut Vec<u32>,
+    ) -> Result<Vec<IcbExtent>> {
         let icb_abs = self.meta_to_abs(meta_lba)?;
         let mut icb = [0u8; SECTOR_BYTES];
         read_sector(reader, icb_abs, &mut icb)?;
@@ -809,7 +837,6 @@ impl UdfFs {
         // of hops instead leaves `extents` describing only PART of the file, which is
         // worse than failing — see the error's own documentation.
         let mut chain_ended = false;
-        let mut seen_aeds: Vec<u32> = Vec::new();
 
         for _ in 0..MAX_AD_BLOCKS {
             let num_descriptors = ad_bytes / ad_size;
@@ -876,7 +903,7 @@ impl UdfFs {
             match next_block {
                 Some(cont_lba) => {
                     let abs = self.meta_to_abs(cont_lba)?;
-                    (ad_start, ad_bytes) = read_aed(reader, abs, &mut block, &mut seen_aeds)?;
+                    (ad_start, ad_bytes) = read_aed(reader, abs, &mut block, seen_aeds)?;
                 }
                 None => {
                     chain_ended = true;
@@ -912,7 +939,17 @@ impl UdfFs {
         reader: &mut dyn SectorSource,
         meta_lba: u32,
     ) -> Result<Vec<AbsExtent>> {
-        let alloc = self.read_icb_extents(reader, meta_lba)?;
+        self.extents_abs_noting(reader, meta_lba, &mut Vec::new())
+    }
+
+    // [`Self::extents_abs_at`], also listing the continuation blocks it read.
+    fn extents_abs_noting(
+        &self,
+        reader: &mut dyn SectorSource,
+        meta_lba: u32,
+        aeds: &mut Vec<u32>,
+    ) -> Result<Vec<AbsExtent>> {
+        let alloc = self.read_icb_extents_noting(reader, meta_lba, aeds)?;
         let mut out = Vec::with_capacity(alloc.len());
         for ext in alloc {
             let abs = self
@@ -1027,14 +1064,20 @@ fn span_extents(abs: &[AbsExtent]) -> Result<Vec<(u32, u32)>> {
 /// Read the UDF filesystem from a Blu-ray disc.
 ///
 /// Follows the UDF pointer chain:
-/// 1. AVDP (sector 256) → VDS location
-/// 2. VDS → Partition Descriptor (physical partition start)
+/// 1. AVDP (sector 256, else N-256 or N) → VDS location
+/// 2. VDS (main, else reserve) → Partition Descriptor (physical partition start)
 ///    → Logical Volume Descriptor (FSD location + partition maps)
-/// 3. Metadata partition file → metadata content location
+/// 3. Metadata partition file (else its mirror) → metadata content location
 /// 4. FSD → root directory ICB
 /// 5. Root directory → file tree
 pub fn read_filesystem(reader: &mut dyn SectorSource) -> Result<UdfFs> {
-    read_filesystem_inner(reader, true)
+    let capacity = reader.capacity_sectors();
+    read_filesystem_sized(reader, capacity)
+}
+
+/// [`read_filesystem`] of a source whose size the caller knows (a live drive states 0).
+pub(crate) fn read_filesystem_sized(reader: &mut dyn SectorSource, capacity: u32) -> Result<UdfFs> {
+    mount(reader, true, capacity)
 }
 
 /// Discover name edits without reading leaf File Entries for unused sizes.
@@ -1056,40 +1099,74 @@ pub(crate) fn read_filesystem_inner(
     reader: &mut dyn SectorSource,
     read_leaf_sizes: bool,
 ) -> Result<UdfFs> {
-    // Step 1: Anchor Volume Descriptor Pointer at sector 256
-    // ECMA-167 §10.2 — always at sector 256
-    let mut avdp = [0u8; SECTOR_BYTES];
-    read_sector(reader, 256, &mut avdp)?;
+    mount(reader, read_leaf_sizes, 0)
+}
 
-    let tag_id = u16::from_le_bytes([avdp[0], avdp[1]]);
-    if tag_id != 2 {
-        // Sector 256 read fine but carries no Anchor Volume Descriptor Pointer:
-        // this is deterministically not a UDF disc, not a transient read fault.
-        return Err(Error::UdfNotFilesystem);
+// The Anchor Volume Descriptor Pointer and its sector. ECMA-167 3/8.4.2.1 records it at two or
+// more of 256, N-256 and N (N the last sector): the others are tried when 256 has none.
+fn read_anchor(reader: &mut dyn SectorSource, capacity: u32) -> Result<(u32, [u8; SECTOR_BYTES])> {
+    let mut avdp = [0u8; SECTOR_BYTES];
+    let first = match read_sector(reader, 256, &mut avdp) {
+        Ok(()) if avdp[..2] == [2, 0] => return Ok((256, avdp)),
+        // Read fine, no anchor: not a UDF disc unless a backup says otherwise.
+        Ok(()) => Error::UdfNotFilesystem,
+        Err(e) if crate::whole_disc::fatal(&e) => return Err(e),
+        Err(e) => e,
+    };
+    let last = capacity.saturating_sub(1);
+    for lba in [last.saturating_sub(256), last] {
+        // A backup names its own sector; file data at the end of a non-UDF image does not.
+        if lba <= 256 {
+            continue;
+        }
+        match read_sector(reader, lba, &mut avdp) {
+            Ok(()) => {}
+            Err(e) if crate::whole_disc::fatal(&e) => return Err(e),
+            Err(_) => continue,
+        }
+        if avdp[..2] == [2, 0] && avdp[12..16] == lba.to_le_bytes() {
+            tracing::warn!(target: "freemkv::udf", lba, code = first.code(), "anchor at sector 256 unusable; using a backup anchor");
+            return Ok((lba, avdp));
+        }
     }
+    Err(first)
+}
+
+// Mounts the volume. `read_leaf_sizes` is a scan; only a scan takes the recorded backups.
+// A backup anchor needs the source's size, so `capacity` 0 tries none.
+fn mount(reader: &mut dyn SectorSource, read_leaf_sizes: bool, capacity: u32) -> Result<UdfFs> {
+    // Step 1: Anchor Volume Descriptor Pointer
+    let (anchor, avdp) = read_anchor(reader, capacity)?;
+    let mut mount_ranges = vec![(anchor, 1)];
 
     // Step 2: find Partition Descriptor (tag 5) / Logical Volume Descriptor (tag
     // 6) in the Main VDS. ECMA-167 3/10.2.1 defines it via the AVDP's extent_ad
     // (length [16:20], LBA [20:24]), not a fixed sector 32 — follow the pointer.
-    let vds_len_bytes = u32::from_le_bytes([avdp[16], avdp[17], avdp[18], avdp[19]]);
-    let vds_lba = u32::from_le_bytes([avdp[20], avdp[21], avdp[22], avdp[23]]);
-    // Candidates: recorded extent then customary location. Recorded is used only
-    // if SHAPE is valid (>=16 sectors, non-zero, non-wrapping, ECMA-167 3/10.2.1);
-    // fallback also retried on OUTCOME if recorded yields no Partition Descriptor.
-    let recorded = match vds_len_bytes.div_ceil(SECTOR_BYTES as u32) {
-        n if n >= VDS_MIN_SECTORS && vds_lba > 0 && vds_lba.checked_add(n).is_some() => {
-            Some((vds_lba, n.min(VDS_MAX_SECTORS)))
+    // Candidates: the recorded main extent, the customary location, then the recorded
+    // reserve. A recorded one is used only if its SHAPE is valid (>=16 sectors, non-zero,
+    // non-wrapping, ECMA-167 3/10.2.1).
+    let extent = |at: usize| {
+        let len = u32::from_le_bytes([avdp[at], avdp[at + 1], avdp[at + 2], avdp[at + 3]]);
+        let lba = u32::from_le_bytes([avdp[at + 4], avdp[at + 5], avdp[at + 6], avdp[at + 7]]);
+        match len.div_ceil(SECTOR_BYTES as u32) {
+            n if n >= VDS_MIN_SECTORS && lba > 0 && lba.checked_add(n).is_some() => {
+                Some((lba, n.min(VDS_MAX_SECTORS)))
+            }
+            _ => None,
         }
-        _ => None,
     };
+    let recorded = extent(16);
+    let reserve = extent(24).filter(|_| read_leaf_sizes);
     let fallback = (VDS_FALLBACK_START, VDS_MAX_SECTORS);
-    let mut candidates = Vec::with_capacity(2);
+    let mut candidates = Vec::with_capacity(3);
     candidates.extend(recorded);
     // Compare the whole extent, not just its start: an anchor can record the
     // customary LBA but declare a narrower window than the fallback's. Matching
     // on start alone would drop the WIDER sweep, missing anything past it.
-    if recorded != Some(fallback) {
-        candidates.push(fallback);
+    for next in [Some(fallback), reserve].into_iter().flatten() {
+        if !candidates.contains(&next) {
+            candidates.push(next);
+        }
     }
 
     let mut partition_start: u32 = 0;
@@ -1104,6 +1181,7 @@ pub(crate) fn read_filesystem_inner(
     let mut sweep_err = None;
 
     for (vds_start, vds_sectors) in candidates {
+        mount_ranges.push((vds_start, vds_sectors));
         for i in vds_start..vds_start.saturating_add(vds_sectors) {
             let mut desc = [0u8; SECTOR_BYTES];
             if let Err(e) = read_sector(reader, i, &mut desc) {
@@ -1141,6 +1219,10 @@ pub(crate) fn read_filesystem_inner(
         // A fault before the LVD leaves the next candidate to try; the fault is only
         // surfaced below where the disc would otherwise read as not UDF.
         if partition_start != 0 && (lvd_sector.is_some() || sweep_err.is_none()) {
+            let candidate = Some((vds_start, vds_sectors));
+            if candidate == reserve && candidate != recorded {
+                tracing::warn!(target: "freemkv::udf", lba = vds_start, "main volume descriptor sequence unusable; using the reserve");
+            }
             break;
         }
     }
@@ -1199,35 +1281,52 @@ pub(crate) fn read_filesystem_inner(
                 }
                 let recorded = metadata_file_location(&lvd, pm2_map)
                     .and_then(|loc| partition_start.checked_add(loc));
-                let mut meta_file_lba = partition_start;
                 let mut meta_icb = [0u8; SECTOR_BYTES];
-                let mut meta_tag = 0u16;
                 // Track whether ANY candidate was readable: "read fine, not a File
                 // Entry" is deterministic, "could not read either" is transient —
                 // collapsing them risks `mux::resolve` caching a flaky read as `UdfNotFilesystem`.
                 let mut last_err = None;
-                for cand in recorded.into_iter().chain(std::iter::once(partition_start)) {
+                let located = recorded.map(|l| (l, true));
+                let mut fe = None;
+                for (cand, by_map) in located.into_iter().chain([(partition_start, false)]) {
                     match read_sector(reader, cand, &mut meta_icb) {
-                        Ok(()) => {
-                            meta_tag = u16::from_le_bytes([meta_icb[0], meta_icb[1]]);
-                            meta_file_lba = cand;
-                            if meta_tag == 266 {
-                                break;
-                            }
-                        }
+                        // 261 only where the map points: a plain File Entry may sit at block 0.
+                        Ok(()) => match u16::from_le_bytes([meta_icb[0], meta_icb[1]]) {
+                            266 => fe = Some(cand),
+                            261 if by_map => fe = Some(cand),
+                            _ => {}
+                        },
                         Err(e) => last_err = Some(e),
                     }
+                    if fe.is_some() {
+                        break;
+                    }
                 }
-                // Not `meta_tag == 0`: the RECORDED candidate can fault while block 0
-                // reads fine as some other descriptor, leaving meta_tag non-zero and
-                // not 266 — without this check the fault is laundered into a verdict.
-                if meta_tag != 266
+                // UDF 2.50 2.2.10: the Metadata Mirror File describes the same partition.
+                let mirror = meta_mirror
+                    .filter(|m| read_leaf_sizes && !matches!(m.location, 0 | u32::MAX))
+                    .and_then(|m| partition_start.checked_add(m.location));
+                if fe.is_none()
+                    && let Some(lba) = mirror
+                {
+                    let mut icb = [0u8; SECTOR_BYTES];
+                    if read_sector(reader, lba, &mut icb).is_ok()
+                        && matches!(u16::from_le_bytes([icb[0], icb[1]]), 261 | 266)
+                    {
+                        tracing::warn!(target: "freemkv::udf", lba, "Metadata File Entry unusable; using the metadata mirror");
+                        meta_icb = icb;
+                        fe = Some(lba);
+                    }
+                }
+                // The RECORDED candidate can fault while block 0 reads fine as some other
+                // descriptor: without this check the fault is laundered into a verdict.
+                if fe.is_none()
                     && let Some(e) = last_err
                 {
                     return Err(e);
                 }
 
-                if meta_tag == 266 {
+                if let Some(meta_file_lba) = fe {
                     let (extents, first_bytes) =
                         metadata_file_extents(&meta_icb, partition_start, meta_file_lba)?;
                     metadata_size_bytes = first_bytes;
@@ -1276,13 +1375,14 @@ pub(crate) fn read_filesystem_inner(
     for cand in fsd_block.into_iter().chain(std::iter::once(0)) {
         match meta
             .to_abs(cand)
-            .and_then(|abs| read_sector(reader, abs, &mut fsd))
+            .and_then(|abs| read_sector(reader, abs, &mut fsd).map(|()| abs))
         {
-            Ok(()) if u16::from_le_bytes([fsd[0], fsd[1]]) == 256 => {
+            Ok(abs) if u16::from_le_bytes([fsd[0], fsd[1]]) == 256 => {
+                mount_ranges.push((abs, 1));
                 fsd_found = true;
                 break;
             }
-            Ok(()) => {}
+            Ok(_) => {}
             Err(e) => fsd_err = Some(e),
         }
     }
@@ -1322,6 +1422,7 @@ pub(crate) fn read_filesystem_inner(
         metadata_sectors,
         meta_file_lba: meta_file_entry,
         meta_mirror,
+        mount_ranges,
     })
 }
 
@@ -1392,6 +1493,8 @@ fn decode_metadata_file_extents(
             266 => 208,
             _ => return Err(bad),
         }
+    } else if u16::from_le_bytes([fe[0], fe[1]]) == 261 {
+        168
     } else {
         208
     };

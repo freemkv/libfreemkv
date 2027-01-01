@@ -90,6 +90,7 @@ fn fs_of(meta_start: u32, metadata_sectors: u32, entries: Vec<DirEntry>) -> UdfF
         metadata_sectors,
         meta_file_lba: None,
         meta_mirror: None,
+        mount_ranges: Vec::new(),
     }
 }
 

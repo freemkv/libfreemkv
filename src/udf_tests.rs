@@ -283,6 +283,7 @@ fn fs_with(part_start: u32, meta_start: u32, root: DirEntry) -> UdfFs {
         metadata_sectors: 0,
         meta_file_lba: None,
         meta_mirror: None,
+        mount_ranges: Vec::new(),
     }
 }
 
@@ -681,6 +682,7 @@ fn fs_with_file(meta_lba: u32, size: u64) -> UdfFs {
         metadata_sectors: 0,
         meta_file_lba: None,
         meta_mirror: None,
+        mount_ranges: Vec::new(),
     }
 }
 
@@ -1983,6 +1985,7 @@ fn metadata_sector_ranges_covers_the_structure_and_each_small_files_extents() {
         metadata_sectors: 4,
         meta_file_lba: None,
         meta_mirror: None,
+        mount_ranges: Vec::new(),
     };
 
     let mut reader = MapReader::new();
@@ -2055,6 +2058,7 @@ fn metadata_sector_ranges_leave_out_the_files_wanted_refuses() {
         metadata_sectors: 4,
         meta_file_lba: None,
         meta_mirror: None,
+        mount_ranges: Vec::new(),
     };
     struct Reads(MapReader, Vec<u32>);
     impl SectorSource for Reads {
@@ -2104,6 +2108,7 @@ fn metadata_sector_ranges_honour_a_head_byte_limit() {
         metadata_sectors: 4,
         meta_file_lba: None,
         meta_mirror: None,
+        mount_ranges: Vec::new(),
     };
     let mut reader = MapReader::new();
     reader.put(

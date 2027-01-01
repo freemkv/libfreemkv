@@ -2276,15 +2276,19 @@ impl Disc {
         // is a subset — 288 sectors short on a real BD, truncating the backup anchor).
         // Its sporadic failures are ridden out by `read_capacity_retrying` (0 on hard fail).
         let capacity = Self::read_capacity_retrying(session)?;
-        let (buffered, udf_fs) = Self::open_udf(session)?;
+        let (buffered, udf_fs) = Self::open_udf(session, capacity)?;
         Ok((capacity, buffered, udf_fs))
     }
 
     // UDF filesystem + metadata-prefetched reader, without the READ CAPACITY step.
-    fn open_udf(session: &mut Drive) -> Result<(udf::BufferedSectorReader<'_, Drive>, udf::UdfFs)> {
+    // `capacity` 0 (unknown) tries no backup anchor.
+    fn open_udf(
+        session: &mut Drive,
+        capacity: u32,
+    ) -> Result<(udf::BufferedSectorReader<'_, Drive>, udf::UdfFs)> {
         let batch = detect_max_batch_sectors(session.device_path());
         let mut buffered = udf::BufferedSectorReader::new(session, batch);
-        let udf_fs = udf::read_filesystem(&mut buffered)?;
+        let udf_fs = udf::read_filesystem_sized(&mut buffered, capacity)?;
         buffered.prefetch(udf_fs.metadata_start(), udf_fs.metadata_sectors())?;
         Ok((buffered, udf_fs))
     }
@@ -2530,8 +2534,10 @@ impl Disc {
         reader: &mut dyn SectorSource,
         titles: &[usize],
     ) -> Result<Vec<(u32, u32)>> {
-        let udf_fs = udf::read_filesystem(reader)?;
-        let mut ranges = udf_fs.non_stream_ranges(reader)?;
+        let mut buffered = udf::BufferedSectorReader::new(reader, DEFAULT_BATCH_SECTORS_OPTICAL);
+        let udf_fs = udf::read_filesystem(&mut buffered)?;
+        buffered.prefetch(udf_fs.metadata_start(), udf_fs.metadata_sectors())?;
+        let mut ranges = udf_fs.non_stream_ranges(&mut buffered)?;
         for &i in titles {
             let t = self.titles.get(i).ok_or(Error::DiscTitleRange {
                 index: i,
@@ -2909,7 +2915,7 @@ impl Disc {
     /// AACS handshake or keys are required to read them.
     pub fn read_aacs_inputs_from_drive(drive: &mut Drive) -> Result<(Vec<u8>, Vec<u8>, u8)> {
         // No READ CAPACITY: the key files do not need the disc size.
-        let (mut reader, udf_fs) = Self::open_udf(drive)?;
+        let (mut reader, udf_fs) = Self::open_udf(drive, 0)?;
         let mut reads = ScanReads::buffered(&mut reader);
         let inputs = Self::read_key_files(&mut reads, &udf_fs);
         reads.verdict(inputs)
