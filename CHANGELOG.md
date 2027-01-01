@@ -491,6 +491,18 @@
 - MP4: E-AC-3 audio labelled as AC-3 is written as E-AC-3.
 - MP4: DTS-ES 6.1 tracks state all their channels.
 - MP4: long titles with AAC or MPEG audio keep the index at the front of the file, so playback over a network starts at once.
+- MPEG-2: when a damaged disc loses a GOP header, the pictures before and after it keep their own times and order, and pictures that cannot be decoded are left out and counted.
+- MPEG-2: after a gap, B-pictures that depend on a lost picture are no longer kept.
+- MPEG-2 and HD DVD video: a first GOP without a timestamp is placed from the next one's clock, not at zero.
+- MPEG-2: a timestamp in a packet that starts among a picture's headers goes to that picture.
+- H.264, HEVC and VC-1: leading pictures are no longer dropped after a picture without a timestamp, or in H.264 after a P/I field pair.
+- TrueHD: audio units whose header looks like an AC-3 sync are no longer cut or discarded.
+- DTS: packets without a timestamp no longer send the audio back in time.
+- HD DVD: subtitles larger than one packet are reassembled.
+- AAC: 7350 Hz tracks can be written as ADTS.
+- Audio, subtitle and video units lost to damage now count in the run's error total, so a damaged rip is no longer reported as clean.
+- New warnings for lost E-AC-3 extensions, cut DTS Express frames, full buffers, odd subtitle sizes, AAC frames with several blocks, and short E-AC-3 frames in MP4; repeated subtitle warnings are now limited.
+- VC-1: a damaged header can no longer fill the track header with megabytes of data.
 
 ## [1.8.15] — 2026-12-30
 
