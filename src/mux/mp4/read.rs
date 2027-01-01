@@ -322,6 +322,12 @@ impl<R: Read + Seek> Mp4Reader<R> {
             }
             let sizes = table.parse(n);
             let offsets = sample_offsets(&sizes, &chunk_offsets, &stsc);
+            // Charged once expanded, kept or not: a dropped track must not leave every later
+            // one the same work.
+            table_left = table_left.saturating_sub(n);
+            if table.fixed {
+                fixed_left = fixed_left.saturating_sub(n);
+            }
             // Samples past the end of the file are left out, so a truncated file still reads.
             let in_file = sizes
                 .iter()
@@ -360,12 +366,8 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 damage.hit(0);
             }
             let durations = stts.map(|b| parse_stts(b, n)).unwrap_or_default();
-            // Charge the shared limits only for tracks that survive every drop guard.
+            // The bytes of a kept track only.
             bytes_left -= in_file;
-            table_left = table_left.saturating_sub(n);
-            if table.fixed {
-                fixed_left = fixed_left.saturating_sub(n);
-            }
             if let DiscStream::Video(v) = &mut stream {
                 v.frame_rate = frame_rate_from_stts(timescale, &durations);
             }
@@ -383,7 +385,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
                 );
                 damage.hit(0);
             }
-            let sync = find_box(stbl, b"stss").map(parse_stss);
+            let sync = find_box(stbl, b"stss").map(|b| parse_stss(b, n));
 
             // ticks → ns, saturating: a crafted tiny timescale + huge stts deltas can
             // push the i128 quotient past i64::MAX; wrapping it would silently corrupt
@@ -1612,20 +1614,24 @@ fn parse_ctts(b: &[u8], max: usize) -> Vec<i32> {
     out
 }
 
-/// stss → set of 1-based sync sample numbers.
-fn parse_stss(b: &[u8]) -> std::collections::HashSet<u32> {
+/// stss → set of 1-based sync sample numbers, at most `max` of them (numbers rise, so a
+/// track has no more than its samples).
+fn parse_stss(b: &[u8], max: usize) -> std::collections::HashSet<u32> {
     let mut set = std::collections::HashSet::new();
     // `< 8` vs `<= 8`: equivalent, see the proof at `parse_stco`.
     if b.len() < 8 {
         return set;
     }
-    let count = be32(b, 4) as usize;
+    let count = (be32(b, 4) as usize).min(max);
     for i in 0..count {
         let o = 8 + i * 4;
         if o + 4 > b.len() {
             break;
         }
-        set.insert(be32(b, o));
+        let v = be32(b, o);
+        if v as usize <= max {
+            set.insert(v);
+        }
     }
     set
 }

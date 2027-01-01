@@ -67,7 +67,7 @@ fn parse_stss_reads_two_distinct_entries_from_their_own_offsets() {
     b.extend_from_slice(&100u32.to_be_bytes());
     b.extend_from_slice(&200u32.to_be_bytes());
     assert_eq!(b.len(), 16, "sized to fit exactly 2 entries, no slack");
-    let set = parse_stss(&b);
+    let set = parse_stss(&b, MAX_SAMPLE_COUNT);
     assert_eq!(
         set,
         [100u32, 200u32].into_iter().collect(),
@@ -84,12 +84,20 @@ fn parse_stss_count_lie_is_bounded_by_the_box_not_trusted() {
     b.extend_from_slice(&100u32.to_be_bytes()); // only 2 real entries
     b.extend_from_slice(&200u32.to_be_bytes());
     assert_eq!(b.len(), 16, "room for exactly 2 real entries, not 3");
-    let set = parse_stss(&b);
+    let set = parse_stss(&b, MAX_SAMPLE_COUNT);
     assert_eq!(
         set,
         [100u32, 200u32].into_iter().collect(),
         "only the entries the box actually holds, no panic on the lie"
     );
+}
+
+// A track has no more sync samples than samples, and none past its last one.
+#[test]
+fn parse_stss_keeps_only_numbers_the_track_has() {
+    let words = [0u32, 4, 1, 2, 9, 3];
+    let b: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+    assert_eq!(parse_stss(&b, 3), [1u32, 2].into_iter().collect());
 }
 
 #[test]
@@ -865,7 +873,10 @@ fn table_parsers_reject_every_length_up_to_the_header_size() {
             parse_ctts(&b, MAX_SAMPLE_COUNT).is_empty(),
             "parse_ctts len={len}"
         );
-        assert!(parse_stss(&b).is_empty(), "parse_stss len={len}");
+        assert!(
+            parse_stss(&b, MAX_SAMPLE_COUNT).is_empty(),
+            "parse_stss len={len}"
+        );
     }
 }
 
