@@ -436,24 +436,43 @@ impl Drive {
     /// by the bus map. `Passthrough` is a no-op, so the raw
     /// `read`/`read_fua` used by internal callers stay bus-encrypted while
     /// `SectorSource` readers above see plaintext content.
-    fn remove_bus_encryption(&mut self, lba: u32, data: &mut [u8]) {
+    fn remove_bus_encryption(&mut self, lba: u32, data: &mut [u8]) -> Result<()> {
         let crate::sector::bus_removal::BusStage::AacsHostKey(rdk) = self.bus_stage.clone() else {
-            return;
+            return Ok(());
         };
         let mut gate = self.bus_gate.take();
-        // Head fetch is fast-timeout (never recovery): a failure caches as encrypted.
+        let mut ended = None;
+        // Fast timeout, never recovery. A damaged head is taken as encrypted; a Stop, a lost drive
+        // or a report of the drive ends the read.
         crate::sector::bus_removal::debus_read(gate.as_mut(), data, &rdk, lba, &mut |h| {
+            if ended.is_some() {
+                return None;
+            }
             let mut s = [0u8; 2048];
             match self.read_fua(h, 1, &mut s, false, false) {
                 Ok(n) if n >= 2048 => Some(s[0]),
                 Ok(_) => None,
                 Err(e) => {
-                    self.keep_change(&e);
+                    if matches!(e, Error::Halted) || self.is_report(&e) {
+                        ended = Some(e);
+                    } else if e.is_scsi_transport_failure() {
+                        // A sector that only hangs the drive is damage: does the data's own
+                        // sector still read?
+                        let mut probe = [0u8; 2048];
+                        if let Err(gone) = self.read_fua(lba, 1, &mut probe, false, true)
+                            && (matches!(gone, Error::Halted)
+                                || gone.is_scsi_transport_failure()
+                                || self.is_report(&gone))
+                        {
+                            ended = Some(gone);
+                        }
+                    }
                     None
                 }
             }
         });
         self.bus_gate = gate;
+        ended.map_or(Ok(()), Err)
     }
 
     // Test-only constructor: build a `Drive` over an arbitrary `ScsiTransport`
@@ -2269,7 +2288,7 @@ impl SectorSource for Drive {
         recovery: bool,
     ) -> Result<usize> {
         let n = self.read(lba, count, buf, recovery)?;
-        self.remove_bus_encryption(lba, &mut buf[..n]);
+        self.remove_bus_encryption(lba, &mut buf[..n])?;
         Ok(n)
     }
 
@@ -2282,7 +2301,7 @@ impl SectorSource for Drive {
         fua: bool,
     ) -> Result<usize> {
         let n = self.read_fua(lba, count, buf, recovery, fua)?;
-        self.remove_bus_encryption(lba, &mut buf[..n]);
+        self.remove_bus_encryption(lba, &mut buf[..n])?;
         Ok(n)
     }
 
