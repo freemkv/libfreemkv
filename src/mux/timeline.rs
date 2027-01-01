@@ -25,7 +25,7 @@ const SLOWEST_PICTURE_NS: i64 = 100_000_000;
 // The largest step back that counts as picture reorder when its depth is measured.
 const MAX_REORDER_DIP_NS: i64 = 1_000_000_000;
 // One turn of the 33-bit, 90 kHz PTS, in ns.
-const PTS_WRAP_NS: i64 = (1i64 << 33) * 100_000 / 9;
+pub(crate) const PTS_WRAP_NS: i64 = (1i64 << 33) * 100_000 / 9;
 
 // How close a frame's PTS must be to a clip's IN mark to be recognised as that clip's opening
 // frame, vs. the previous clip's overlapping tail.

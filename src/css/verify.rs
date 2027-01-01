@@ -20,6 +20,10 @@ use super::{keyless, lfsr, scrambled_at, with_flags_at_0x14};
 
 /// Passing checks a key needs (with no failing one) to verify.
 pub(crate) const MIN_PASSES: usize = 4;
+/// Where a pack's crib lies: the first ten encrypted bytes.
+pub(crate) const CRIB_WINDOW: std::ops::Range<usize> = ENCRYPTED_START..ENCRYPTED_START + 10;
+// `verify_most` takes a key that fails on under one in this many of the packs it is shown on.
+const FAILED_SHARE: usize = 4;
 
 /// A key's verdict over a sample of scrambled packs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,7 +168,7 @@ fn tally<'a>(key: &[u8; 5], sectors: impl IntoIterator<Item = &'a [u8]>) -> (usi
 /// packs as it is shown on. Packs that read as plain count: the key would garble them.
 pub(crate) fn verify_most(key: &[u8; 5], sectors: &[u8]) -> Verdict {
     let (passes, shown, failed) = tally(key, sectors.chunks(2048));
-    if passes >= MIN_PASSES && failed * MIN_PASSES < shown {
+    if passes >= MIN_PASSES && failed * FAILED_SHARE < shown {
         Verdict::Pass
     } else if failed > 0 {
         Verdict::Fail
@@ -209,7 +213,7 @@ pub(crate) fn passed(key: &[u8; 5], sector: &[u8]) -> Option<(usize, bool)> {
         lfsr::descramble_sector(key, c);
         crib
     });
-    let shows = crib.is_some_and(|crib| copy[0x80..0x8A] == crib);
+    let shows = crib.is_some_and(|crib| copy[CRIB_WINDOW] == crib);
     match check_pack(&copy, at) {
         Some((n, true)) => Some((n, shows)),
         Some((_, false)) => None,
@@ -336,7 +340,7 @@ pub(crate) fn plain_all_the_same(pack: &[u8; 2048], raw: &[u8; 2048], at: usize)
     };
     let mut copy = *raw;
     let crib = with_flags_at_0x14(&mut copy, at, |c| keyless::attack_crib(c));
-    crib.is_some_and(|crib| pack[0x80..0x8A] == crib)
+    crib.is_some_and(|crib| pack[CRIB_WINDOW] == crib)
         || pack[from.min(pes_end)..pes_end].windows(4).any(sign)
 }
 

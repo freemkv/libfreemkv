@@ -123,7 +123,7 @@ pub(crate) struct Decodable {
 }
 
 // 2^33 90 kHz ticks in ns: the PTS wrap.
-pub(super) const WRAP_NS: i64 = (1i64 << 33) * 100_000 / 9;
+pub(super) const WRAP_NS: i64 = crate::mux::timeline::PTS_WRAP_NS;
 
 impl Decodable {
     pub(crate) fn new(strict: bool) -> Self {

@@ -10,6 +10,9 @@
 /// Upper bound on returned strings, so a hostile blob of tiny runs cannot amplify into memory.
 const MAX_STRINGS: usize = 65_536;
 
+/// Printable ASCII, the bytes a run is made of.
+pub(super) const PRINTABLE: std::ops::RangeInclusive<u8> = 0x20..=0x7E;
+
 /// Walk `data`, emit every maximal run of printable-ASCII bytes
 /// (`0x20..=0x7E`) whose length is at least `min_len`.
 ///
@@ -28,7 +31,7 @@ pub fn extract_ascii_strings(data: &[u8], min_len: usize) -> Vec<String> {
             );
             return out;
         }
-        if (0x20..=0x7E).contains(&b) {
+        if PRINTABLE.contains(&b) {
             current.push(b as char);
         } else if !current.is_empty() && current.len() >= min_len {
             out.push(std::mem::take(&mut current));

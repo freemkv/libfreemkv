@@ -1696,7 +1696,7 @@ fn a_stop_during_a_failed_block_read_is_a_stop() {
 #[test]
 fn a_drive_that_never_gets_ready_is_logged_with_its_answer() {
     let t = Script::new(|_, _| Err(not_ready(0x04, 0x03)));
-    let mut d = Drive::from_transport_for_test(Box::new(t));
+    let mut d = Drive::from_transport(Box::new(t));
     let (r, events) = crate::testlog::capture(|| d.wait_ready_with(timing(MS(50), MS(100))));
     assert!(matches!(r, Err(Error::DeviceNotReady { .. })), "{r:?}");
     let gave_up = events

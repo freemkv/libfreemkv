@@ -10,7 +10,8 @@
 //! equal signal it never clears.
 
 use super::pgs_forced_probe::{
-    MAX_EXTENT_FAILURES, PROBE_BUDGET_SECTORS, PROMOTE_MIN_DISPLAY_SETS, StopReason, plan_windows,
+    MAX_EXTENT_FAILURES, PROBE_BUDGET_SECTORS, PROMOTE_MIN_DISPLAY_SETS, SampleWindow, StopReason,
+    plan_windows,
 };
 use crate::consts::SECTOR_BYTES;
 use crate::disc::{Codec, DiscTitle, Extent, LabelQualifier, Stream};
@@ -319,11 +320,10 @@ pub(crate) fn probe_and_set_forced(
         return;
     }
     // A run that failed too often and lies whole in this title's plan would fail it again.
-    let title_sectors: u64 = key.iter().map(|c| u64::from(c.1)).sum();
-    let title_sectors = u32::try_from(title_sectors).unwrap_or(u32::MAX);
     // What this title will sample, not its whole extents: a thin sample of a play-all does not
     // make an episode's own a repeat.
-    let mut cells: Vec<(u32, u32)> = plan_windows(title_sectors, PROBE_BUDGET_SECTORS)
+    let mut cells: Vec<(u32, u32)> = sample_plan(&title.extents)
+        .1
         .iter()
         .flat_map(|w| title_runs(&title.extents, w.offset, w.len))
         .map(|(_, lba, n)| (lba, n))
@@ -443,6 +443,13 @@ fn title_runs(extents: &[Extent], offset: u32, len: u32) -> Vec<(u32, u32, u32)>
     runs
 }
 
+// The title's length in sectors, and the windows of it a probe samples.
+fn sample_plan(extents: &[Extent]) -> (u32, Vec<SampleWindow>) {
+    let total: u64 = extents.iter().map(|e| u64::from(e.sector_count)).sum();
+    let total = u32::try_from(total).unwrap_or(u32::MAX);
+    (total, plan_windows(total, PROBE_BUDGET_SECTORS))
+}
+
 // Sample the title for the tracks in `pids`: (evidence, why reading stopped, whether it was a
 // sample, sectors read). Windows span the title end to end, so thousands of small extents are
 // sampled across its length rather than read from the head until the budget runs out.
@@ -456,15 +463,13 @@ fn read_evidence(
 ) -> (HashMap<u16, SpuEvidence>, StopReason, bool, u32) {
     let mut evidence: HashMap<u16, SpuEvidence> =
         pids.iter().map(|&p| (p, SpuEvidence::default())).collect();
-    let total: u64 = extents.iter().map(|e| u64::from(e.sector_count)).sum();
-    let total = u32::try_from(total).unwrap_or(u32::MAX);
+    let (total, plan) = sample_plan(extents);
     // Once every track has shown a non-forced SPU or lost a pack, no verdict can change.
     let settled = |ev: &HashMap<u16, SpuEvidence>| ev.values().all(|e| e.non_forced || e.skipped);
 
     let mut buf = vec![0u8; CHUNK_SECTORS as usize * SECTOR_BYTES];
     let mut css = Descrambler::default();
     let mut sectors_read: u32 = 0;
-    let plan = plan_windows(total, PROBE_BUDGET_SECTORS);
     let sampled = !matches!(plan.as_slice(), [w] if w.offset == 0 && w.len == total);
     for window in &plan {
         // Demux and reassembly state are per window: windows are discontiguous. The runs of

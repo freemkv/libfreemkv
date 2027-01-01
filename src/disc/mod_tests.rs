@@ -1538,7 +1538,7 @@ fn identify_with_aacs_dirs(has_aacs: bool, has_bdmv_aacs: bool) -> DiscId {
     let mut mem = MemDisc::new();
     build_udf_skeleton(&mut mem, 10);
     lay_dir(&mut mem, &root);
-    let mut drive = crate::drive::Drive::from_transport_for_test(Box::new(MemDiscDrive {
+    let mut drive = crate::drive::Drive::from_transport(Box::new(MemDiscDrive {
         mem,
         last_lba: 99_999,
     }));
@@ -2620,7 +2620,7 @@ fn read_capacity_retrying_rides_out_a_transient_failure() {
 
     // Fails on the first two attempts, succeeds on the third: the retry
     // yields the hardware value, not the swallowed 0. (last_lba + 1.)
-    let mut drive = crate::drive::Drive::from_transport_for_test(Box::new(FlakyCapacity {
+    let mut drive = crate::drive::Drive::from_transport(Box::new(FlakyCapacity {
         calls: 0,
         fail_first: 2,
         last_lba: 9_997_279,
@@ -2654,7 +2654,7 @@ fn read_capacity_retrying_gives_up_as_zero_and_that_blocks_imaging() {
         }
     }
 
-    let mut drive = crate::drive::Drive::from_transport_for_test(Box::new(AlwaysEmpty));
+    let mut drive = crate::drive::Drive::from_transport(Box::new(AlwaysEmpty));
     let capacity = Disc::read_capacity_retrying(&mut drive).expect("not halted");
     assert_eq!(
         capacity, 0,
@@ -2717,7 +2717,7 @@ fn capacity_fail_drive(
     err: fn() -> Error,
 ) -> (Drive, std::sync::Arc<std::sync::atomic::AtomicU32>) {
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let drive = Drive::from_transport_for_test(Box::new(CountingCapacityFail {
+    let drive = Drive::from_transport(Box::new(CountingCapacityFail {
         calls: calls.clone(),
         err,
     }));
@@ -5497,7 +5497,7 @@ fn scan_wires_handshake_key_and_stream_map_onto_the_drive() {
         cert[0] = 0x10;
         cert[1] = bee;
         let (mem, _) = bus_fixture_with(Some(cert), wire.clone());
-        let mut d = Drive::from_transport_for_test(Box::new(MemTransport(mem)));
+        let mut d = Drive::from_transport(Box::new(MemTransport(mem)));
         let (capacity, mut buffered, udf) = Disc::read_udf(&mut d).expect("udf");
         let from = encrypt::CaptureFrom::Live;
         let cap = encrypt::capture(&mut buffered, &udf, from).expect("capture");
@@ -5530,7 +5530,7 @@ fn live_bus_scan(
     mem: crate::udf::fixture::MemDisc,
     rdk: Option<[u8; 16]>,
 ) -> Result<(Drive, Disc)> {
-    let mut d = Drive::from_transport_for_test(Box::new(MemTransport(mem)));
+    let mut d = Drive::from_transport(Box::new(MemTransport(mem)));
     let (capacity, mut buffered, udf) = Disc::read_udf(&mut d)?;
     let cap = encrypt::capture(&mut buffered, &udf, encrypt::CaptureFrom::Live)?;
     let bus = encrypt::BusOutcome::Handshake(encrypt::HandshakeResult {
@@ -6174,7 +6174,7 @@ fn read_capacity_rejects_a_short_transfer_instead_of_reporting_one_sector() {
         }
     }
 
-    let mut drive = crate::drive::Drive::from_transport_for_test(Box::new(EmptyDataPhase));
+    let mut drive = crate::drive::Drive::from_transport(Box::new(EmptyDataPhase));
     assert!(matches!(
         Disc::read_capacity(&mut drive),
         Err(crate::error::Error::DiscCapacityMalformed)

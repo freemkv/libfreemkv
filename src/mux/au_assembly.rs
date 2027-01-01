@@ -408,7 +408,7 @@ impl AuAssembler {
             let (mut pts, mut dts) = (None, None);
             // An MPEG-2 access unit commences, for its PTS, at its picture start code.
             let opens = match self.mode {
-                Mode::Mpeg2 => find_marker(&self.buf[..end], self.head, &[0x00])
+                Mode::Mpeg2 => find_marker(&self.buf[..end], self.head, &[MP2_PICTURE])
                     .map_or(self.base, |p| self.base + (p - self.head) as u64),
                 _ => self.base,
             };

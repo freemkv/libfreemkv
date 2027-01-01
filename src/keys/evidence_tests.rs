@@ -170,7 +170,7 @@ fn a_failed_ioctl_on_a_drive_is_fatal_and_an_image_read_error_is_not() {
             })
         }
     }
-    let mut drive = crate::drive::Drive::from_transport_for_test(Box::new(DeadIoctl));
+    let mut drive = crate::drive::Drive::from_transport(Box::new(DeadIoctl));
     let r = read_unit(&mut drive, 30);
     assert!(matches!(r, Err(Error::IoError { .. })), "{r:?}");
     assert_eq!(drive.capacity_sectors(), 0, "what marks a drive as one");

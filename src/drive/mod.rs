@@ -475,14 +475,6 @@ impl Drive {
         ended.map_or(Ok(()), Err)
     }
 
-    // Test-only constructor: build a `Drive` over an arbitrary `ScsiTransport`
-    // (no profile, no platform driver, no block-device fallback) so
-    // command-builder/response-parser logic can be exercised against a mock.
-    #[cfg(test)]
-    pub(crate) fn from_transport_for_test(scsi: Box<dyn ScsiTransport>) -> Self {
-        Self::from_transport(scsi)
-    }
-
     /// Test fixture (feature `test-util`): a Drive over any transport (e.g.
     /// [`crate::test_util::FakeTransport`]) with its own token and a blank identity.
     #[cfg(any(test, feature = "test-util"))]

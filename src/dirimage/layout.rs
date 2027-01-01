@@ -168,9 +168,13 @@ fn is_excluded(name: &str) -> bool {
 // Logs the host path an I/O error is about: `IoError` carries none.
 fn io_at(path: &Path) -> impl Fn(std::io::Error) -> Error + '_ {
     move |e| {
-        tracing::warn!(target: "freemkv::dirimage", path = ?path, error = %e, "cannot read from the source folder");
+        log_io(path, &e);
         Error::from(e)
     }
+}
+
+fn log_io(path: &Path, e: &std::io::Error) {
+    tracing::warn!(target: "freemkv::dirimage", path = ?path, error = %e, "cannot read from the source folder");
 }
 
 fn walk(dir: &Path, disc_path: &str, depth: u32, entries: &mut usize) -> Result<DirNode> {
@@ -410,7 +414,7 @@ const NAV_SEARCH_SECTORS: usize = 1024;
 
 // The sector a part says it starts at, from its first readable navigation pack. `Err` only
 // when the file does not open or nothing of its head could be read.
-fn part_start(part: &FileNode) -> std::io::Result<Option<u32>> {
+fn recorded_start(part: &FileNode) -> std::io::Result<Option<u32>> {
     use std::io::{Read, Seek, SeekFrom};
     const STEP: usize = 32;
     let mut f = std::fs::File::open(&part.host)?;
@@ -437,7 +441,7 @@ fn part_start(part: &FileNode) -> std::io::Result<Option<u32>> {
     match failed {
         Some(e) if !any => Err(e),
         Some(e) => {
-            let _ = io_at(&part.host)(e); // logs path and cause
+            log_io(&part.host, &e);
             Ok(None)
         }
         None => Ok(None),
@@ -580,14 +584,14 @@ fn place_video_ts(vts: &mut DirNode, start: u32) -> Result<u32> {
             let short = u64::from(cursor) + later[i] + u64::from(BUP_PAD_SECTORS) < u64::from(end);
             // The set may be short: a part before this one may be cut. Its first pack says
             // where it belongs.
-            let start = match part_start(&vts.files[i]) {
+            let start = match recorded_start(&vts.files[i]) {
                 Ok(start) => start,
                 // Placement is never guessed; the caller may try again.
                 Err(e) if short && !matches!(e.kind(), NotFound | PermissionDenied) => {
                     return Err(io_at(&vts.files[i].host)(e));
                 }
                 Err(e) => {
-                    let _ = io_at(&vts.files[i].host)(e); // logs path and cause
+                    log_io(&vts.files[i].host, &e);
                     None
                 }
             };

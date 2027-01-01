@@ -578,7 +578,7 @@ fn test_drive() -> crate::drive::Drive {
             })
         }
     }
-    crate::drive::Drive::from_transport_for_test(Box::new(Ok0))
+    crate::drive::Drive::from_transport(Box::new(Ok0))
 }
 
 #[cfg(all(debug_assertions, feature = "rip"))]

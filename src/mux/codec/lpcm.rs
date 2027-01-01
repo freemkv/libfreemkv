@@ -12,6 +12,8 @@ use super::{CodecParser, Frame, PesPacket, pts_to_ns};
 
 /// BD LPCM header: payload_size(2), channel_assignment|rate, bits|start_flag.
 const BD_LPCM_HEADER_SIZE: usize = 4;
+/// DVD LPCM sample rates (Hz) by the header's 2-bit code.
+pub(crate) const DVD_RATES: [u32; 4] = [48_000, 96_000, 44_100, 32_000];
 /// DVD LPCM audio header: emphasis|frame#, quant|rate|channels-1, dynamic range.
 const DVD_LPCM_HEADER_SIZE: usize = 3;
 /// A DVD PTS names an audio frame up to 1/600 s into the packet; a larger step is lost audio.
@@ -102,7 +104,7 @@ impl Format {
             2 => 24,
             _ => return None,
         };
-        let rate = [48_000, 96_000, 44_100, 32_000][usize::from((h[1] >> 4) & 3)];
+        let rate = DVD_RATES[usize::from((h[1] >> 4) & 3)];
         let channels = 1 + usize::from(h[1] & 7);
         Some(Format::Dvd {
             channels,
@@ -773,6 +775,17 @@ pub(crate) fn dvd_bits_needed(ir: &[u8]) -> u8 {
 /// Sample frames in one DVD LPCM packing unit (a 20/24-bit block, or one 16-bit frame).
 pub(crate) fn dvd_unit_frames(channels: usize, bits: u8) -> usize {
     if bits == 16 { 1 } else { dvd_block(channels).2 }
+}
+
+/// Bytes of one such unit: 2 a sample, plus its low bits (a byte at 24-bit, a nibble at 20).
+pub(crate) fn dvd_unit_bytes(channels: usize, bits: u8) -> usize {
+    let samples = dvd_unit_frames(channels, bits) * channels;
+    samples * 2
+        + match bits {
+            24 => samples,
+            20 => samples / 2,
+            _ => 0,
+        }
 }
 
 /// DVD LPCM bytes for 24-bit IR PCM `ir` (a whole number of units) at `bits`.

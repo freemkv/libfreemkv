@@ -8,7 +8,6 @@
 //! that receiver is gone: drop the receiver FIRST (an owner declares it before
 //! the handle), or a worker blocked on a full channel deadlocks the join.
 
-use crate::halt::Halt;
 use crossbeam_channel::{Receiver, Sender, bounded};
 use std::thread::JoinHandle;
 
@@ -32,10 +31,6 @@ pub enum DemuxBatch {
     /// drops `tx` without sending this, so the consumer sees `RecvError`
     /// and reports the panic rather than silently truncating output.
     Eof,
-}
-
-fn halted(halt: Option<&Halt>) -> bool {
-    halt.is_some_and(Halt::is_cancelled)
 }
 
 /// Spawned demux thread. Drop joins.
@@ -66,7 +61,7 @@ impl DemuxThread {
         ps: Option<super::ps::PsDemuxer>,
     ) -> crate::error::Result<(Self, Receiver<DemuxBatch>)> {
         let (tx, rx) = bounded::<DemuxBatch>(DEMUX_CHANNEL_DEPTH);
-        let halt = Some(ctx.halt.clone());
+        let halt = ctx.halt.clone();
         let prof = ctx.diag.profile;
         let mut ts = ts;
         let mut ps = ps;
@@ -78,7 +73,6 @@ impl DemuxThread {
             .name("freemkv-demux".into())
             .spawn(move || {
                 let mut prof_started = std::time::Instant::now();
-                let mut prof_last_dump = prof_started;
                 let mut prof_read_ns: u128 = 0;
                 let mut prof_feed_ns: u128 = 0;
                 let mut prof_bytes: u64 = 0;
@@ -90,7 +84,7 @@ impl DemuxThread {
                     hb.tick(fed_bytes, 0);
                     // A Stop is `Halted`, never a clean EOF (LP11): a truncated
                     // title must not finalise as a complete container.
-                    if halted(halt.as_ref()) {
+                    if halt.is_cancelled() {
                         let _ = tx.send(DemuxBatch::Err(crate::error::Error::Halted.into()));
                         return;
                     }
@@ -138,8 +132,7 @@ impl DemuxThread {
                             prof_feed_ns += t2.unwrap().duration_since(t1.unwrap()).as_nanos();
                             prof_bytes += n as u64;
                             let now = std::time::Instant::now();
-                            if now.duration_since(prof_last_dump)
-                                >= std::time::Duration::from_secs(5)
+                            if now.duration_since(prof_started) >= std::time::Duration::from_secs(5)
                             {
                                 let el = now.duration_since(prof_started).as_millis().max(1);
                                 let mbps = prof_bytes as u128 * 1000 / 1_000_000 / el;
@@ -151,7 +144,6 @@ impl DemuxThread {
                                     prof_read_ns / 10_000 / el,
                                     prof_feed_ns / 10_000 / el,
                                 );
-                                prof_last_dump = now;
                                 prof_started = now;
                                 prof_read_ns = 0;
                                 prof_feed_ns = 0;
@@ -177,7 +169,7 @@ impl DemuxThread {
                     }
                 }
                 // A Stop cut the input: its tail is not the title's end.
-                if halted(halt.as_ref()) {
+                if halt.is_cancelled() {
                     let _ = tx.send(DemuxBatch::Err(crate::error::Error::Halted.into()));
                     return;
                 }
@@ -196,7 +188,7 @@ impl DemuxThread {
                 // Clean EOF sentinel. A panic during `feed`/`flush` skips this and
                 // drops `tx`, which the consumer reads as an error, not clean EOF. A
                 // halted prefetcher closes its channel too: that close is a Stop.
-                let last = if halted(halt.as_ref()) {
+                let last = if halt.is_cancelled() {
                     DemuxBatch::Err(crate::error::Error::Halted.into())
                 } else {
                     DemuxBatch::Eof

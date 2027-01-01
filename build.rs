@@ -45,10 +45,6 @@ fn main() {
                 "src/scsi/macos_shim.c",
                 "-o",
                 &obj,
-                "-framework",
-                "IOKit",
-                "-framework",
-                "CoreFoundation",
                 "-Wall",
                 "-O2",
             ])
