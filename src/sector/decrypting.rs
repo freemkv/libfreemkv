@@ -62,7 +62,8 @@ pub struct DecryptingSectorSource<S: SectorSource> {
     /// Loose BD-TS: a CPI-flagged unit that is clean TS is clear (its flag is stale).
     stale_cpi: bool,
     /// A PS the crack left keyless: a scrambled pack is keyed, refused (E7023) when it is proven
-    /// ciphertext, else passed as it is. A loose file is refused without a key search.
+    /// ciphertext, else passed as it is. In a loose file no key is searched for: clear packs with
+    /// stray bits pass, anything else is refused.
     watch_css: bool,
     /// The title's extents, for a scan from a scrambled pack its clear sample did not reach.
     css_rest: Option<(Vec<crate::disc::Extent>, u16, crate::Halt)>,
@@ -509,6 +510,14 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
         // A decrypt deferred beneath this reader runs first: every judgement below needs plaintext.
         super::deferred::settle(&mut buf[..n])?;
         self.judge_detected(lba, &mut buf[..n])?;
+        // A loose file has no content ranges of its own, so none are overridden.
+        let on_grid = if self.stale_cpi {
+            units_on_grid(lba, &buf[..n])
+        } else {
+            None
+        };
+        let content = on_grid.clone().or(content);
+        let content_ref = content.as_deref();
         if let Some(css) = self.css_titles.as_mut() {
             let (inner, halt) = (&mut self.inner, self.css_halt.as_ref());
             let mut scan = |rest: &[crate::disc::Extent]| {
@@ -532,7 +541,8 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
         if let (Some(arrival), DecryptKeys::Aacs { unit_keys, .. }) =
             (self.arrival.as_deref(), &self.keys)
         {
-            proven = arrival.process(&mut self.inner, lba, &mut buf[..n], unit_keys)?;
+            let only = on_grid.as_deref();
+            proven = arrival.process(&mut self.inner, lba, &mut buf[..n], unit_keys, only)?;
         }
 
         // Proactive map path (storm-free mux): keys were resolved per unit up front,
@@ -619,6 +629,23 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
     }
 }
 
+// The units of a loose file's read at `lba` that are on the grid, as content ranges, when a byte
+// slip put others off it: those are clear TS and pass as read. `None`: none is off it.
+fn units_on_grid(lba: u32, buf: &[u8]) -> Option<Arc<[(u32, u32)]>> {
+    use super::stage::{clear_ts, slipped_ts};
+    use crate::aacs::content::{ALIGNED_UNIT_LEN, ALIGNED_UNIT_SECTORS};
+    let slipped = |u: &[u8]| !clear_ts(u) && slipped_ts(u);
+    if !buf.chunks(ALIGNED_UNIT_LEN).any(slipped) {
+        return None;
+    }
+    let units = buf.chunks(ALIGNED_UNIT_LEN).enumerate();
+    let units = units.filter(|(_, u)| !slipped(u)).map(|(i, _)| {
+        let at = lba.saturating_add(i as u32 * ALIGNED_UNIT_SECTORS);
+        (at, ALIGNED_UNIT_SECTORS)
+    });
+    Some(units.collect())
+}
+
 // Whether the first and the last whole unit of `buf` hold data.
 fn edges_live(buf: &[u8]) -> (bool, bool) {
     let ul = crate::aacs::content::ALIGNED_UNIT_LEN;
@@ -635,7 +662,6 @@ fn edges_live(buf: &[u8]) -> (bool, bool) {
 // a zero-filled bad-read start hides nothing. Blank sectors are skipped up to the crack budget.
 fn detect_head(inner: &mut impl SectorSource, cap: u32) -> Result<Vec<u8>> {
     use super::stage::HEAD_SECTORS;
-    const BLANK_BUDGET: u32 = 50_000;
     const UNIT: u32 = crate::aacs::content::ALIGNED_UNIT_SECTORS;
     let mut at = 0;
     loop {
@@ -652,7 +678,7 @@ fn detect_head(inner: &mut impl SectorSource, cap: u32) -> Result<Vec<u8>> {
                 false => read_head_at(inner, start, cap),
             };
         }
-        if head.len() < full || at + HEAD_SECTORS >= BLANK_BUDGET {
+        if head.len() < full || at + HEAD_SECTORS >= crate::css::MAX_TRIES {
             return Ok(head);
         }
         at += HEAD_SECTORS;
@@ -768,16 +794,14 @@ fn read_head_at(inner: &mut impl SectorSource, lba: u32, cap: u32) -> Result<Vec
 impl<S: SectorSource> DecryptingSectorSource<S> {
     // The content-detected stage's per-read rules, before any key sees the bytes: a stale CPI
     // flag on clear TS is cleared (KS-5: "00₂ if the data is not encrypted"). In a keyless PS a
-    // scrambled pack is keyed, refused when proven ciphertext (a loose file: always), else passed.
+    // scrambled pack is keyed, refused when proven ciphertext (a loose file: unless proven clear).
     fn judge_detected(&mut self, lba: u32, buf: &mut [u8]) -> Result<()> {
         use crate::aacs::content::{ALIGNED_UNIT_LEN, aacs_unit_seed_encrypted};
         if self.stale_cpi {
             let ts = crate::disc::ContentFormat::BdTs;
             for unit in buf.chunks_mut(ALIGNED_UNIT_LEN) {
                 if aacs_unit_seed_encrypted(unit, ts) && super::stage::clear_ts(unit) {
-                    for p in unit.chunks_mut(crate::consts::BD_SOURCE_PACKET_BYTES) {
-                        p[0] &= 0x3F;
-                    }
+                    crate::aacs::content::clear_copy_permission_indicator(unit, ts);
                 }
             }
         }

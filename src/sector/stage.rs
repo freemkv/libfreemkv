@@ -117,9 +117,32 @@ pub(crate) fn clear_ts(chunk: &[u8]) -> bool {
     seed[4] == 0x47 && synced * 2 >= n
 }
 
+/// Clear TS that a byte slip moved off the packet grid: at one other offset at least
+/// `MIN_CLEAR_SYNCS` packets are synced, and with those on the grid they are half the non-zero
+/// ones. Ciphertext passes this less often than once in 1e12 units.
+pub(crate) fn slipped_ts(chunk: &[u8]) -> bool {
+    const PKT: usize = BD_SOURCE_PACKET_BYTES;
+    let synced = |from: usize| {
+        chunk
+            .iter()
+            .skip(from + 4)
+            .step_by(PKT)
+            .filter(|&&b| b == 0x47)
+            .count()
+    };
+    let live = chunk
+        .chunks(PKT)
+        .filter(|p| p.iter().any(|&b| b != 0))
+        .count();
+    let on = synced(0);
+    (1..PKT)
+        .map(synced)
+        .any(|off| off >= crate::keys::evidence::MIN_CLEAR_SYNCS && (on + off) * 2 >= live)
+}
+
 // A BD-TS unit only a key opens: CPI-flagged and not clear TS.
 fn needs_key(unit: &[u8]) -> bool {
-    aacs_unit_seed_encrypted(unit, ContentFormat::BdTs) && !clear_ts(unit)
+    aacs_unit_seed_encrypted(unit, ContentFormat::BdTs) && !clear_ts(unit) && !slipped_ts(unit)
 }
 
 // `head` filled up to `max` bytes from `r`, fewer only at EOF; bytes read before an error stay.

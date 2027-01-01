@@ -81,17 +81,17 @@ pub fn aacs_unit_seed_encrypted(unit: &[u8], format: crate::disc::ContentFormat)
     }
 }
 
-/// Clear the Copy_permission_indicator of every source packet of a unit freemkv has
-/// DECRYPTED, so the flag is true of the bytes written (KU design §5.4, K-13). `BdTs`
+/// Clear the Copy_permission_indicator of every source packet of a unit (or a clear file's
+/// partial last one) that is now plaintext, so the flag is true of the bytes (KU §5.4). `BdTs`
 /// only; HD DVD (`MpegPs`) is excluded (§2.6). Never called on a unit left as ciphertext.
 pub(crate) fn clear_copy_permission_indicator(unit: &mut [u8], format: crate::disc::ContentFormat) {
-    if format != crate::disc::ContentFormat::BdTs || unit.len() < ALIGNED_UNIT_LEN {
+    if format != crate::disc::ContentFormat::BdTs {
         return;
     }
     // KS-5 [BD] §3.10.2: "shall be set to 11₂ if the data is encrypted, or … 00₂ if the data
     // is not encrypted"; KS-6: CPI is the top 2 of TP_extra_header's 32 bits (ATS kept).
     // KS-22 libaacs `_verify_ts` (corroboration): "buf[i] &= ~0xc0;" per 192-byte packet.
-    for packet in unit[..ALIGNED_UNIT_LEN].chunks_mut(BD_SOURCE_PACKET_BYTES) {
+    for packet in unit.chunks_mut(BD_SOURCE_PACKET_BYTES) {
         packet[0] &= 0x3F;
     }
 }
