@@ -854,7 +854,15 @@ fn video_before_the_first_keyframe_is_dropped() {
     for f in &fx.frames {
         sink.write(f).unwrap();
     }
-    sink.finish().unwrap();
+    let (finished, events) = crate::testlog::capture(|| sink.finish());
+    finished.unwrap();
+    let dropped: Vec<_> = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN)
+        .filter(|e| e.message().contains("before the first keyframe"))
+        .map(|e| e.field("dropped"))
+        .collect();
+    assert_eq!(dropped, [Some("1")]);
     let out = sink.mux.take().unwrap().into_writer();
     let parsed = replay::parse(&out).unwrap();
     let want: Vec<u8> = fx.input[&0]

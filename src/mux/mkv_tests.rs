@@ -7441,3 +7441,46 @@ fn one_damaged_sound_time_does_not_shift_the_rest() {
     let at = sound_block_ticks(&times);
     assert_eq!(at[at.len() - 2..], [205_000, 215_000], "{at:?}");
 }
+
+// A BlockGroup without a ReferenceBlock says the frame decodes alone.
+#[test]
+fn a_dependent_sound_unit_in_a_block_group_is_no_entry_point() {
+    let shared = Arc::new(Mutex::new(Cursor::new(Vec::new())));
+    let tracks = [
+        make_video_track(),
+        make_audio_track(),
+        pgs_subtitle_track(0x1200, false),
+    ];
+    let mut muxer = MkvMuxer::new(SharedWriter(shared.clone()), &tracks, None, 0.0, &[]).unwrap();
+    muxer
+        .write_frame(0, 0, true, &[0xAA; 16], None, None)
+        .unwrap();
+    let dur = Some(833_333u64);
+    muxer
+        .write_frame(1, 0, true, &[0xBB; 8], dur, None)
+        .unwrap();
+    muxer
+        .write_frame(1, 1_000_000, false, &[0xCC; 8], dur, None)
+        .unwrap();
+    muxer
+        .write_frame(
+            2,
+            1_000_000,
+            false,
+            &[0x80, 0, 0],
+            Some(1_000_000_000),
+            None,
+        )
+        .unwrap();
+    muxer.finish().unwrap();
+    let data = shared.lock().unwrap().clone().into_inner();
+    let references = |track: u64| -> Vec<Option<i64>> {
+        all_block_groups(&data)
+            .iter()
+            .filter(|g| g.track == track)
+            .map(|g| g.reference)
+            .collect()
+    };
+    assert_eq!(references(2), [None, Some(0)], "sound");
+    assert_eq!(references(3), [None], "subtitle");
+}

@@ -770,6 +770,10 @@ impl TsDemuxer {
         completed.extend(asm.take_complete());
     }
 
+    /// The input is one whole file, so its end is no clip's or title's end.
+    #[cfg(test)]
+    pub(crate) fn ends_with_file(&mut self) {}
+
     /// Flush all assemblers, returning any remaining PES packets.
     pub fn flush(&mut self) -> Vec<PesPacket> {
         // The mux (`feed_at`) reads to the end, so an input that ends inside a packet lost that

@@ -545,3 +545,112 @@ fn an_input_with_a_non_utf8_name_is_not_overwritten() {
     let url = format!("m2ts://{}", input.display());
     assert_refused("json", &hard, &url, &input);
 }
+
+// An hvcC with 1-byte NAL lengths and one VPS.
+fn hvcc() -> Vec<u8> {
+    let marker = [0x40, 0x01, 0x0C, 0x01];
+    let mut hvcc = vec![0u8; 22];
+    hvcc.extend_from_slice(&[1, 32, 0, 1, 0, marker.len() as u8]);
+    hvcc.extend_from_slice(&marker);
+    hvcc
+}
+
+// One whole IDR NAL, as `hvcc` frames it.
+fn hevc_picture() -> Vec<u8> {
+    let mut data = vec![0, 0, 0, 202, 19 << 1, 0x01];
+    data.extend(0..200u8);
+    data
+}
+
+// Picture `i` of MPEG-2 video in GOPs of 12, display order being decode order.
+fn mpeg2_picture(i: u64) -> Vec<u8> {
+    let k = (i % 12) as u8;
+    let coding = if k == 0 { 1 } else { 2 };
+    let mut data = Vec::new();
+    if k == 0 {
+        // 13818-2 sequence header (720x576, 25 fps), its extension and a closed GOP header.
+        let bits: u64 = (720 << 52)
+            | (576 << 40)
+            | (2 << 36)
+            | (3 << 32)
+            | (0x3FFFF << 14)
+            | (1 << 13)
+            | (112 << 3);
+        data.extend_from_slice(&[0, 0, 1, 0xB3]);
+        data.extend_from_slice(&bits.to_be_bytes());
+        data.extend_from_slice(&[0, 0, 1, 0xB5, 0x14, 0x82, 0, 1, 0, 0]);
+        data.extend_from_slice(&[0, 0, 1, 0xB8, 0x00, 0x08, 0x00, 0x40]);
+    }
+    let mut pic = crate::mux::decode_ts::test_es::mpeg2_pic(coding, 3);
+    // temporal_reference: the display index in the GOP.
+    pic[4] = k >> 2;
+    pic[5] = ((k & 3) << 6) | (coding << 3);
+    data.extend(pic);
+    data.resize(600, 0x55);
+    data
+}
+
+// A clip of 250 pictures 40 ms apart under marks of 0 to 100 s; picture 126 is an hour ahead.
+#[test]
+fn a_damaged_time_is_counted_by_every_file_output() {
+    use crate::disc::{ColorSpace, FrameRate, HdrFormat, Resolution};
+    let hevc = crate::disc::Stream::Video(crate::disc::VideoStream {
+        pid: 0x1011,
+        codec: crate::disc::Codec::Hevc,
+        resolution: Resolution::R1080p,
+        frame_rate: FrameRate::F24,
+        hdr: HdrFormat::Sdr,
+        color_space: ColorSpace::Bt709,
+        display_aspect: None,
+        secondary: false,
+        label: Default::default(),
+        measured_cicp: None,
+    });
+    let dir = tempfile::tempdir().unwrap();
+    for scheme in ["mkv", "mp4", "mpg", "demux"] {
+        let mpg = scheme == "mpg";
+        let mut title = DiscTitle::empty();
+        title.streams = vec![if mpg { mpeg2_video() } else { hevc.clone() }];
+        title.codec_privates = vec![(!mpg).then(hvcc)];
+        title.clips = vec![crate::disc::Clip {
+            clip_id: "00001".into(),
+            in_time: 0,
+            out_time: 4_500_000,
+            duration_secs: 100.0,
+            source_packets: 0,
+            feed_span: Some((0, 1_000_000)),
+            marks_on_pes_clock: true,
+        }];
+        let path = dir.path().join(format!("t.{scheme}"));
+        let out = match scheme {
+            "mkv" => PesOutput::Mkv(&path),
+            "mp4" => PesOutput::Mp4(&path),
+            "mpg" => PesOutput::Mpg(&path),
+            _ => PesOutput::Demux(&path),
+        };
+        let flush = crate::io::FlushProgress::new(crate::halt::Liveness::new());
+        let halt = crate::halt::Halt::new();
+        let shared = OutputFlush {
+            progress: &flush,
+            halt: &halt,
+        };
+        let (mut sink, _) = out.open(&title, None, Some(&shared)).unwrap();
+        for i in 0..250u64 {
+            let mut f = keyframe(
+                0,
+                if mpg {
+                    mpeg2_picture(i)
+                } else {
+                    hevc_picture()
+                },
+            );
+            let hour = i64::from(i == 126) * 3_600_000_000_000;
+            f.pts = i as i64 * 40_000_000 + hour;
+            f.keyframe = i % 12 == 0;
+            f.source = Some(crate::pes::SourcePos::at_byte(i * 100));
+            sink.write(&f).unwrap();
+        }
+        sink.finish().unwrap();
+        assert_eq!(flush.lost(), 6, "{scheme}");
+    }
+}

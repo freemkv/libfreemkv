@@ -2034,3 +2034,75 @@ fn a_truncated_record_is_not_warned_about_at_every_keyframe() {
     assert!(once > 0);
     assert_eq!(warns(3), once);
 }
+
+// A keyframe with no whole NAL is left out, so what follows it waits for the next one.
+#[test]
+fn a_keyframe_that_is_left_out_does_not_arm_the_track() {
+    let bad = vec![0, 0, 0, 9, 0x65, 0x88];
+    let p = es::length_prefixed(&[vec![0x41, 0x9A, 0x11]]);
+    let idr = es::length_prefixed(&[vec![0x65, 0x88, 0x80]]);
+    let sps = es::sps_with_reorder(0);
+    let mut sink = Vec::new();
+    let cut = {
+        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
+        mux.set_video_codec(0, Codec::H264).unwrap();
+        mux.set_codec_private(0, es::avcc(&sps.nal())).unwrap();
+        let frames = [
+            (true, &bad),
+            (false, &p),
+            (false, &p),
+            (true, &idr),
+            (false, &p),
+        ];
+        for (i, (key, data)) in frames.into_iter().enumerate() {
+            mux.write_frame(0, i as i64 * 40_000_000, key, data)
+                .unwrap();
+        }
+        mux.finish().unwrap();
+        mux.cut_frames()
+    };
+    let out = pes_payloads(&parse_bd_ts(&sink), VIDEO_PID);
+    assert_eq!(out.len(), 2);
+    assert!(
+        out[0].windows(5).any(|w| w == [0, 0, 0, 1, 0x67]),
+        "the first picture written carries the SPS"
+    );
+    assert_eq!(cut, 3, "the keyframe and the two pictures behind it");
+
+    // A track that never arms is still named, and holds no video.
+    let mut sink = Vec::new();
+    {
+        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID, AUDIO_PID]);
+        mux.set_video_codec(0, Codec::H264).unwrap();
+        for (i, (key, data)) in [(true, &bad), (false, &p), (false, &p)]
+            .into_iter()
+            .enumerate()
+        {
+            mux.write_frame(0, i as i64 * 40_000_000, key, data)
+                .unwrap();
+        }
+        mux.write_frame(1, 0, true, &[0x0B, 0x77, 0x00, 0x00])
+            .unwrap();
+        mux.finish().unwrap();
+        assert!(mux.all_cut(0));
+    }
+    assert!(pes_payloads(&parse_bd_ts(&sink), VIDEO_PID).is_empty());
+}
+
+#[test]
+fn video_frames_ahead_of_the_keyframe_are_logged() {
+    let mut sink = Vec::new();
+    let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
+    mux.write_frame(0, 0, false, &fake_hevc_nal(1, 80)).unwrap();
+    mux.write_frame(0, 40_000_000, true, &fake_hevc_nal(19, 80))
+        .unwrap();
+    let (finished, events) = crate::testlog::capture(|| mux.finish());
+    finished.unwrap();
+    let dropped: Vec<_> = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN)
+        .filter(|e| e.message().contains("before the first keyframe"))
+        .map(|e| e.field("dropped"))
+        .collect();
+    assert_eq!(dropped, [Some("1")]);
+}

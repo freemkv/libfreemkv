@@ -3869,3 +3869,22 @@ fn an_oversized_audio_configuration_is_left_out() {
     assert_eq!(open(MAX_CONFIG + 1), (1, false, 1));
     assert_eq!(open(64), (1, true, 0));
 }
+
+// The dac3 acmod and lfeon say which channels there are, not only how many.
+#[test]
+fn a_dac3_layout_without_an_lfe_is_not_named_2_1() {
+    use crate::disc::AudioChannels;
+    for (acmod, lfe, want, count) in [
+        (3u8, 0u8, AudioChannels::Surround30, 3),
+        (3, 1, AudioChannels::Surround31, 4),
+        (2, 1, AudioChannels::Stereo21, 3),
+        (7, 1, AudioChannels::Surround51, 6),
+    ] {
+        let dac3 = mp4_box(b"dac3", &[0x10, (acmod << 3) | (lfe << 2), 0]);
+        let entry = audio_entry(2, 0, &dac3);
+        let a = read_audio(audio_moov(48_000, b"ac-3", &entry));
+        assert_eq!(a.channels, want, "acmod {acmod} lfeon {lfe}");
+        let info = parse_stsd(&stsd_with(b"ac-3", &entry)).unwrap();
+        assert_eq!(info.channels, count);
+    }
+}

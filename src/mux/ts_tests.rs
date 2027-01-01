@@ -2895,3 +2895,42 @@ fn a_pes_cut_in_its_header_at_the_end_is_reported() {
         .count();
     assert_eq!(warned, 1);
 }
+
+// A file ends where its last PES should: one short of its stated length was cut. A disc
+// title's end is no such proof.
+#[test]
+fn a_pes_short_of_its_stated_length_at_the_end_is_counted() {
+    for (id, declared, file, want) in [
+        (0xE0u8, 1000u16, true, (0usize, 1u64)),
+        (0xE0, 178, true, (1, 0)),
+        (0xE0, 0, true, (1, 0)),
+        (0xBD, 1000, true, (1, 1)),
+        (0xE0, 1000, false, (1, 0)),
+        (0xBD, 1000, false, (1, 0)),
+    ] {
+        let len = declared.to_be_bytes();
+        let mut pes = vec![0, 0, 1, id, len[0], len[1], 0x80, 0, 0];
+        pes.extend_from_slice(&[0x5A; 175]);
+        let pid = 0x1011;
+        let mut demux = TsDemuxer::new(&[pid]);
+        if file {
+            demux.ends_with_file();
+        }
+        let mut out = demux.feed_at(0, &ts_payload_packet(pid, true, 0, &pes));
+        out.extend(demux.flush());
+        let lost = demux
+            .lost_packets()
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!((out.len(), lost), want, "id {id:#x}, {declared}, {file}");
+    }
+    // A probe stops anywhere.
+    let mut pes = vec![0, 0, 1, 0xE0, 0x03, 0xE8, 0x80, 0, 0];
+    pes.extend_from_slice(&[0x5A; 175]);
+    let mut demux = TsDemuxer::new(&[0x1011]);
+    demux.ends_with_file();
+    let mut out = demux.feed(&ts_payload_packet(0x1011, true, 0, &pes));
+    out.extend(demux.flush());
+    let lost = demux.lost_packets();
+    assert_eq!(out.len(), 1);
+    assert_eq!(lost.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
