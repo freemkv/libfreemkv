@@ -408,6 +408,8 @@ pub struct UnitAligned<S> {
     judge_heads: bool,
     // A File Entry of a cut content folder: sectors outside `spans` may be unlisted ciphertext.
     pub(crate) hidden_streams: Option<u32>,
+    // Sectors in a row an image lost to I/O errors, over all walks.
+    pub(crate) host_lost: u32,
 }
 
 // Whether `read`, from a unit head, ends in part of a unit that is flagged and not clear TS.
@@ -439,6 +441,7 @@ impl<S: SectorSource> UnitAligned<S> {
             clear_straddles: false,
             judge_heads: false,
             hidden_streams: None,
+            host_lost: 0,
             policy: crate::sector::read_stage::ReadPolicy::Recover {
                 batch: crate::sector::read_stage::READ_BATCH_SECTORS as u16,
             },
@@ -487,7 +490,14 @@ impl<S: SectorSource> UnitAligned<S> {
         extents: Vec<crate::disc::Extent>,
         ctx: &crate::ctx::Ctx,
     ) -> Result<crate::sector::read_stage::ExtentWalk> {
-        crate::sector::read_stage::ExtentWalk::new(extents, self.policy, self.alignment(), ctx)
+        let mut walk = crate::sector::read_stage::ExtentWalk::new(
+            extents,
+            self.policy,
+            self.alignment(),
+            ctx,
+        )?;
+        walk.host_lost = self.host_lost;
+        Ok(walk)
     }
 
     /// Where a block of sectors `[start, end)` should end so consecutive blocks tile each

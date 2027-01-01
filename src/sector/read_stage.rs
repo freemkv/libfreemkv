@@ -195,6 +195,8 @@ pub struct ExtentWalk {
     absent: Option<usize>,
     // The zero-filled parts of the last `Recover` chunk: (offset in it, bytes).
     holes: Vec<(u64, u64)>,
+    // Recover: sectors lost in a row to an image's I/O errors.
+    pub(crate) host_lost: u32,
 }
 
 impl ExtentWalk {
@@ -236,6 +238,7 @@ impl ExtentWalk {
             last_good: None,
             absent: None,
             holes: Vec::new(),
+            host_lost: 0,
         })
     }
 
@@ -306,8 +309,26 @@ impl ExtentWalk {
                 buf.resize(bytes, 0);
                 let mut undecryptable = false;
                 let mut holes = Vec::new();
-                let lost =
-                    read_batch_noting(reader, lba, sectors, buf, &mut undecryptable, &mut holes)?;
+                let mut host = None;
+                let lost = read_batch_noting(
+                    reader,
+                    lba,
+                    sectors,
+                    buf,
+                    &mut undecryptable,
+                    &mut holes,
+                    &mut host,
+                )?;
+                // One bad range costs itself; this much of them is a source that is gone.
+                match host {
+                    Some(e) if lost == bytes as u64 => {
+                        self.host_lost = self.host_lost.saturating_add(sectors);
+                        if self.host_lost >= GONE_SECTORS {
+                            return Err(e);
+                        }
+                    }
+                    _ => self.host_lost = 0,
+                }
                 self.holes.clear();
                 let offset = |at: u32| u64::from(at.saturating_sub(lba)) * SECTOR_BYTES as u64;
                 self.holes
@@ -686,6 +707,8 @@ pub(crate) const READ_BATCH_SECTORS: u32 = 1536; // 3 MiB, multiple of 3
 pub(crate) const READ_RETRIES: u32 = 3;
 /// Failed unit reads (one attempt each) per batch after which the rest is zero-filled unread.
 pub(crate) const MAX_FAILED_UNIT_READS: u32 = 4;
+// Sectors in a row (64 MiB) an image may lose to I/O errors before its disk counts as gone.
+const GONE_SECTORS: u32 = if cfg!(test) { 3072 } else { 32_768 };
 /// Drive error granularity: a BD ECC cluster (32 sectors), also a whole number of DVD
 /// ECC blocks (16). After a bad unit, reading resumes past this boundary.
 pub(crate) const ECC_BLOCK_SECTORS: u64 = 32;
@@ -708,7 +731,7 @@ pub(crate) fn read_batch_narrowed<S: SectorSource + ?Sized>(
     count: u32,
     buf: &mut [u8],
 ) -> Result<u64> {
-    read_batch_noting(dec, lba, count, buf, &mut false, &mut Vec::new())
+    read_batch_noting(dec, lba, count, buf, &mut false, &mut Vec::new(), &mut None)
 }
 
 // Note a zero-filled hole, joined to the one before it when they touch.
@@ -729,6 +752,7 @@ fn read_batch_noting<S: SectorSource + ?Sized>(
     buf: &mut [u8],
     undecryptable: &mut bool,
     holes: &mut Vec<(u32, u64)>,
+    host: &mut Option<Error>,
 ) -> Result<u64> {
     if count > 0 && lba.checked_add(count - 1).is_none() {
         buf.fill(0);
@@ -736,7 +760,7 @@ fn read_batch_noting<S: SectorSource + ?Sized>(
         return Ok(buf.len() as u64);
     }
     if count <= AACS_UNIT_SECTORS {
-        match read_tries(dec, lba, count, buf, READ_RETRIES)? {
+        match read_tries(dec, lba, count, buf, READ_RETRIES, host)? {
             Tried::Good => return Ok(0),
             Tried::Undecryptable => *undecryptable = true,
             Tried::Media => {}
@@ -745,7 +769,7 @@ fn read_batch_noting<S: SectorSource + ?Sized>(
         note_hole(holes, lba, buf.len() as u64);
         return Ok(buf.len() as u64);
     }
-    match read_tries(dec, lba, count, buf, 1)? {
+    match read_tries(dec, lba, count, buf, 1, host)? {
         Tried::Good => return Ok(0),
         Tried::Undecryptable => *undecryptable = true,
         Tried::Media => {}
@@ -756,7 +780,7 @@ fn read_batch_noting<S: SectorSource + ?Sized>(
     while off < count {
         let n = AACS_UNIT_SECTORS.min(count - off);
         let unit = &mut buf[off as usize * SECTOR_BYTES..(off + n) as usize * SECTOR_BYTES];
-        let tried = read_tries(dec, lba + off, n, unit, 0)?;
+        let tried = read_tries(dec, lba + off, n, unit, 0, host)?;
         if tried == Tried::Good {
             off += n;
             continue;
@@ -804,7 +828,7 @@ pub(crate) fn read_batch<S: SectorSource + ?Sized>(
     count: u32,
     buf: &mut [u8],
 ) -> Result<bool> {
-    Ok(read_tries(dec, lba, count, buf, READ_RETRIES)? == Tried::Good)
+    Ok(read_tries(dec, lba, count, buf, READ_RETRIES, &mut None)? == Tried::Good)
 }
 
 #[derive(PartialEq)]
@@ -817,13 +841,15 @@ pub(crate) enum Tried {
 }
 
 // One read with up to `retries` retries; a short read retries, an undecryptable one does
-// not. `Err` = a Stop, a key-set stop, a dead bus or a dead source.
+// not. `Err` = a Stop, a key-set stop, a dead bus or a dead source. `host`: an image's last I/O
+// error.
 pub(crate) fn read_tries<S: SectorSource + ?Sized>(
     dec: &mut S,
     lba: u32,
     count: u32,
     buf: &mut [u8],
     retries: u32,
+    host: &mut Option<Error>,
 ) -> Result<Tried> {
     let mut attempt = 0;
     loop {
@@ -835,6 +861,14 @@ pub(crate) fn read_tries<S: SectorSource + ?Sized>(
             Err(Error::Halted) => return Err(Error::Halted),
             // The key set's loud stop (KU §2.4): never a hole, the run stops `.partial`.
             Err(e) if is_key_stop(&e) => return Err(e),
+            // An image's failed read is one bad range (a drive states no capacity); the walk tells
+            // it from a source that is gone.
+            Err(e @ Error::IoError { .. }) if dec.capacity_sectors() != 0 => {
+                *host = Some(e);
+                if last {
+                    return Ok(Tried::Media);
+                }
+            }
             // A dead bus or gone source is not a hole: zero-filling the rest of the tree
             // would finalize every remaining file as complete (the Read stage's rule too).
             Err(e) if e.is_scsi_transport_failure() || e.is_source_terminated() => return Err(e),

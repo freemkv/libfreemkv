@@ -743,6 +743,7 @@ fn extract_one_file<S: SectorSource>(
                 Err(Error::Halted) => return Ok((fr, true)),
                 Err(e) => return Err(file.abandon(e)),
             }
+            dec.host_lost = walk.host_lost;
             let want = buf.len();
             let lost = loss.bytes().saturating_sub(accounted_loss);
             accounted_loss = loss.bytes();
