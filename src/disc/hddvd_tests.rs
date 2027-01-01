@@ -3404,7 +3404,8 @@ fn the_video_with_the_most_data_is_the_main_one() {
 
 #[test]
 fn a_utf16_playlist_reads_as_its_utf8_twin() {
-    let orders: [([u8; 2], fn(u16) -> [u8; 2]); 2] = [
+    type Unit = fn(u16) -> [u8; 2];
+    let orders: [([u8; 2], Unit); 2] = [
         ([0xFF, 0xFE], u16::to_le_bytes),
         ([0xFE, 0xFF], u16::to_be_bytes),
     ];

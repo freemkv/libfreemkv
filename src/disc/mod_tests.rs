@@ -6618,14 +6618,27 @@ fn a_drive_lost_in_the_stream_walk_is_a_drive_error() {
         matches!(&got, Err(e) if e.is_scsi_transport_failure()),
         "{got:?}"
     );
-    // The public function reports a lost drive as a drive error too.
-    let (inner, _) = bus_fixture(0x80);
-    let mut src = FaultyDisc::new(inner, &[PART_START + 40], timed_out, 0).after(AfterFault::Dead);
+    // The public function reports a drive lost in its own walk as a drive error too.
+    struct DiesOnSecondRead(crate::udf::fixture::MemDisc, u32);
+    impl SectorSource for DiesOnSecondRead {
+        fn read_sectors(&mut self, lba: u32, n: u16, buf: &mut [u8], r: bool) -> Result<usize> {
+            if (lba..lba + u32::from(n)).contains(&(PART_START + 40)) {
+                self.1 += 1;
+            }
+            if self.1 >= 2 {
+                return Err(timed_out());
+            }
+            self.0.read_sectors(lba, n, buf, r)
+        }
+    }
+    let (inner, _) = stream_disc(&[("00001.m2ts", 40), ("00002.m2ts", 300)]);
+    let mut src = DiesOnSecondRead(inner, 0);
     let got = Disc::stream_content_ranges(&mut src);
     assert!(
         matches!(&got, Err(e) if e.is_scsi_transport_failure()),
         "{got:?}"
     );
+    assert!(src.1 >= 2, "the walk was reached");
 }
 
 #[test]

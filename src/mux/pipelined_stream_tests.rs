@@ -1594,11 +1594,44 @@ fn a_dvd_clock_join_drops_the_leading_b_pictures_of_an_open_gop() {
     assert_eq!(dvd_join_types([(0, 4), (100, 4)], 6006), [I, P, I, B, B, P]);
 }
 
+// One frame per packet, which says whether the packet came marked as a break.
+struct BreakParser;
+
+impl CodecParser for BreakParser {
+    fn parse(&mut self, pes: &PesPacket) -> Vec<super::super::codec::Frame> {
+        vec![super::super::codec::Frame {
+            coding: None,
+            source: None,
+            pts_ns: 0,
+            keyframe: true,
+            discontinuity: false,
+            data: vec![pes.data[0], u8::from(pes.discontinuity)],
+            duration_ns: None,
+        }]
+    }
+    fn codec_private(&self) -> Option<Vec<u8>> {
+        None
+    }
+}
+
 // An HD DVD title whose video PID is `pid`, fed `packets`: the video payloads that come out.
 // MPEG-2, which needs no access-unit assembly, so each packet is one frame.
 fn hd_dvd_feed(
     pid: u16,
     packets: Vec<PsPacket>,
+) -> (Vec<Vec<u8>>, Vec<crate::testlog::CapturedEvent>) {
+    let parser = CountingParser {
+        per_pes: 1,
+        flush_n: 0,
+        cp: None,
+    };
+    hd_dvd_feed_to(pid, packets, Box::new(parser))
+}
+
+fn hd_dvd_feed_to(
+    pid: u16,
+    packets: Vec<PsPacket>,
+    parser: Box<dyn CodecParser>,
 ) -> (Vec<Vec<u8>>, Vec<crate::testlog::CapturedEvent>) {
     let mut title = DiscTitle::empty();
     title.content_format = crate::disc::ContentFormat::MpegPs;
@@ -1614,15 +1647,7 @@ fn hd_dvd_feed(
         label: Default::default(),
         measured_cicp: None,
     }));
-    let parsers: Vec<(u16, Box<dyn CodecParser>)> = vec![(
-        pid,
-        Box::new(CountingParser {
-            per_pes: 1,
-            flush_n: 0,
-            cp: None,
-        }),
-    )];
-    let (mut stream, tx) = make_stream(title, parsers, vec![(pid, 0usize)]);
+    let (mut stream, tx) = make_stream(title, vec![(pid, parser)], vec![(pid, 0usize)]);
     tx.send(DemuxBatch::Ps(packets)).unwrap();
     tx.send(DemuxBatch::Eof).unwrap();
     crate::testlog::capture(|| {
@@ -1683,6 +1708,17 @@ fn an_hd_dvd_video_that_changes_stream_id_is_followed() {
     let (out, events) = hd_dvd_feed(0xE0, packets);
     assert_eq!(out.iter().map(|d| d[0]).collect::<Vec<_>>(), [1, 116, 117]);
     assert_eq!(warns_saying(&events, "moved"), 1, "{events:?}");
+}
+
+// What the other id sends does not continue the pictures before it.
+#[test]
+fn an_hd_dvd_video_that_changes_stream_id_is_a_break() {
+    let mut packets = vec![ext_packet(0xE0, vec![1])];
+    packets.extend((100..118).map(|i| ext_packet(0xE2, vec![i; 65_536])));
+    packets.push(ext_packet(0xE0, vec![2]));
+    packets.push(ext_packet(0xE0, vec![3]));
+    let (out, _) = hd_dvd_feed_to(0xE0, packets, Box::new(BreakParser));
+    assert_eq!(out, [[1, 0], [116, 1], [117, 0], [2, 1], [3, 0]]);
 }
 
 #[test]
