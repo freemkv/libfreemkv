@@ -11,9 +11,8 @@
 
 use super::{CodecParser, Frame, PesPacket, pts_to_ns};
 
-/// Upper bound on a single reassembled SPU. The SPU_size field is 16 bits, so a
-/// well-formed unit is at most 0xFFFF bytes; cap accumulation here to bound
-/// memory if the field is corrupt or the stream never completes a unit.
+/// The largest DVD unit (its SPU_size is 16 bits), and the least any unit may buffer. An
+/// HD DVD unit may be larger, up to `MAX_HD_SPU_BYTES` (see `cap`).
 const MAX_SPU_BYTES: usize = 0xFFFF;
 
 /// Upper bound on an HD DVD unit, whose size field is 32 bits: above an uncompressed 8-bit
@@ -143,7 +142,7 @@ impl CodecParser for DvdSubParser {
             }
         };
 
-        // Start of a new SPU. The first 2 bytes are the big-endian total size.
+        // Start of a new SPU: it opens with its total size (see `declared_size`).
         // `pts` is always real here — the no-PTS arm above always returns.
         let pts_ns = pts_to_ns(pts);
         // The size includes its own field, so a malformed or missing one passes the packet
