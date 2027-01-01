@@ -154,8 +154,9 @@ pub enum ForensicState {
     None,
     /// The index keys and each index's phase are held.
     Resolved,
-    /// No index-1 anchor was read. When its reads faulted, the keys are asked for once more from
-    /// the recovered image (KU §5.4); a table with no addressable index-1 segment stays pending.
+    /// No index-1 anchor batch read as ciphertext: its reads faulted, or it lies in a hole an
+    /// image copy filled. The keys are asked for once more from the recovered image (KU §5.4); a
+    /// table with no addressable index-1 segment stays pending.
     Pending,
 }
 
@@ -166,7 +167,7 @@ pub struct KeySetStatus {
     pub proven: usize,
     /// `Num_of_CPS_Unit` of the disc's title-key file (KS-14); `None` if unparseable.
     pub declared: Option<usize>,
-    /// Pieces keyed by a proven key.
+    /// Pieces keyed by a held key: a proven one, or with `best_effort` an unproven one.
     pub keyed: usize,
     /// Pieces whose every probe read clear.
     pub clear: usize,

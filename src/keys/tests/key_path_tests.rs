@@ -877,7 +877,7 @@ fn a_source_without_the_forensic_set_is_asked_a_few_times() {
         asked += 1;
         Ok(None)
     });
-    assert!(matches!(r, Ok(crate::keys::fmts::Anchor::Missing(None))));
+    assert!(matches!(r, Ok(crate::keys::fmts::Anchor::Missing)));
     assert_eq!(asked, 4, "two segments, both phases");
 }
 

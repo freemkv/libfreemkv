@@ -101,9 +101,8 @@ pub(crate) enum Anchor {
     /// No anchor batch could be asked with: every index-1 read faulted or held no ciphertext,
     /// or no index-1 segment is addressable.
     Pending,
-    /// Anchors were read and asked with, and no source had the set; the first source
-    /// failure, if any.
-    Missing(Option<Error>),
+    /// Anchors were read and asked with, and no source had the set.
+    Missing,
 }
 
 // Aligned unit `index` of `seg`: clip byte `start_spn * 192 + index * 6144`. `None`: a bad
@@ -122,9 +121,9 @@ fn read_unit(
 }
 
 /// Whether the forensic segments read in the clear: the first unit of each of up to
-/// [`MAX_ANCHOR_ATTEMPTS`] segments is readable and unflagged. `false` when a segment has no
-/// sector range or its unit does not read. A table with no addressable segment has nothing to
-/// disagree.
+/// [`MAX_ANCHOR_ATTEMPTS`] segments is readable and needs no key (unflagged, or clear TS under a
+/// stale CPI flag). `false` when a segment has no sector range or its unit does not read. A table
+/// with no addressable segment has nothing to disagree.
 pub(crate) fn segments_clear(
     reader: &mut dyn SectorSource,
     layout: &Layout,
@@ -147,6 +146,12 @@ pub(crate) fn segments_clear(
 /// Sends one anchor batch to the sources: `Ok(None)` for an empty answer.
 pub(crate) type AskFn<'a> = dyn FnMut(&[Vec<u8>]) -> Result<Option<Vec<[u8; 16]>>> + 'a;
 
+// One request with `batch`. KS-26 (evidence): a non-empty reply to an index-1 batch is the
+// whole set. A failure of the request itself (a Stop) ends the anchor.
+fn whole_set(ask: &mut AskFn, batch: &[Vec<u8>]) -> Result<Option<Vec<[u8; 16]>>> {
+    Ok(ask(batch)?.filter(|keys| !keys.is_empty()))
+}
+
 /// Anchor the forensic set from one index-1 batch per phase (KU §5.1; evidence KS-26: the
 /// decode server "returns the whole set only for an index-1 anchor"). `ask` sends one batch
 /// and returns `Ok(None)` for an empty answer.
@@ -157,7 +162,8 @@ pub(crate) fn anchor(
     ask: &mut AskFn,
 ) -> Result<Anchor> {
     let mut asked = [0usize; 2];
-    let mut failure: Option<Error> = None;
+    // Batches a filled hole thinned, per phase: (units with ciphertext, the batch).
+    let mut spare: [Vec<(usize, Vec<Vec<u8>>)>; 2] = [Vec::new(), Vec::new()];
     let anchors = layout.segments.iter().filter(|s| s.index == 1);
     for seg in anchors.take(MAX_ANCHOR_ATTEMPTS) {
         for phase in [0usize, 1] {
@@ -174,25 +180,39 @@ pub(crate) fn anchor(
                     None => break,
                 }
             }
-            // A batch with no ciphertext (a hole an image copy filled) is no anchor.
-            let sound = |u: &Vec<u8>| holds_ciphertext(u, ContentFormat::BdTs);
-            if batch.len() < BATCH_UNITS || !batch.iter().any(sound) {
+            // Zero units (a hole an image copy filled) are no samples: a batch that holds some
+            // is asked with only after the whole ones.
+            let sound = batch
+                .iter()
+                .filter(|u| holds_ciphertext(u, ContentFormat::BdTs))
+                .count();
+            if batch.len() < BATCH_UNITS || sound == 0 {
+                continue;
+            }
+            if sound < BATCH_UNITS {
+                spare[phase].push((sound, batch));
                 continue;
             }
             asked[phase] += 1;
-            match ask(&batch) {
-                // KS-26 (evidence): a non-empty reply to an index-1 batch is the whole set.
-                Ok(Some(keys)) if !keys.is_empty() => return Ok(Anchor::Keys(keys)),
-                Ok(_) => {}
-                Err(Error::Halted) => return Err(Error::Halted),
-                Err(e) => {
-                    failure.get_or_insert(e);
-                }
+            if let Some(keys) = whole_set(ask, &batch)? {
+                return Ok(Anchor::Keys(keys));
+            }
+        }
+    }
+    for (phase, mut thin) in spare.into_iter().enumerate() {
+        thin.sort_by_key(|s| std::cmp::Reverse(s.0));
+        for (_, batch) in thin {
+            if asked[phase] >= MAX_PHASE_REQUESTS {
+                break;
+            }
+            asked[phase] += 1;
+            if let Some(keys) = whole_set(ask, &batch)? {
+                return Ok(Anchor::Keys(keys));
             }
         }
     }
     Ok(if asked != [0; 2] {
-        Anchor::Missing(failure)
+        Anchor::Missing
     } else {
         Anchor::Pending
     })
