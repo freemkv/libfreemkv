@@ -214,8 +214,8 @@ pub(crate) struct Mux<W: Write> {
 struct PesPlan {
     /// ES bytes (after any sub-stream header).
     len: usize,
-    /// `Some((queue index, offset of its first byte in the payload))` when an AU commences.
-    start: Option<(usize, usize)>,
+    /// The head AU commences in this PES, which then starts at the AU's first unsent byte.
+    start: bool,
 }
 
 impl<W: Write> Mux<W> {
@@ -358,43 +358,6 @@ impl<W: Write> Mux<W> {
         self.visit(visited);
     }
 
-    // Distance from the chunk start to the first byte of queue item `k` (k ≥ 1).
-    fn first_byte(s: &Stream, k: usize) -> Option<usize> {
-        let head = s.queue.front()?;
-        s.queue.get(k)?;
-        (k >= 1).then(|| {
-            head.au.data.len() - head.sent
-                + s.queue
-                    .iter()
-                    .skip(1)
-                    .take(k - 1)
-                    .map(|q| q.au.data.len())
-                    .sum::<usize>()
-        })
-    }
-
-    // Distance from the chunk start to the commencement byte of queue item `k`.
-    fn commencement(s: &Stream, k: usize) -> Option<usize> {
-        let head = s.queue.front()?;
-        let q = s.queue.get(k)?;
-        let before = if k == 0 { 0 } else { Self::first_byte(s, k)? };
-        let own = if k == 0 {
-            q.au.mark.checked_sub(head.sent)?
-        } else {
-            q.au.mark
-        };
-        Some(before + own)
-    }
-
-    // The next AU to commence in stream `s`'s chunk: queue index and distance.
-    fn next_commencement(s: &Stream) -> Option<(usize, usize)> {
-        let head = s.queue.front()?;
-        if head.sent <= head.au.mark {
-            return Some((0, head.au.mark - head.sent));
-        }
-        Self::commencement(s, 1).map(|d| (1, d))
-    }
-
     // Plan one PES of stream `si` in `avail` pack bytes at `t` (design §2.3 "PES packing").
     fn plan_pes(&self, si: usize, avail: usize, t: u64) -> Option<PesPlan> {
         let s = &self.streams[si];
@@ -430,55 +393,45 @@ impl<W: Write> Mux<W> {
         };
         // No PES passes its head AU, so none states more than the bytes queued.
         let room = room.min(head.au.data.len() - head.sent);
-        if let Some((k, dist)) = Self::next_commencement(s) {
-            let q = &s.queue[k];
-            let ts = if q.au.dts.is_some() { 10 } else { 5 };
+        if head.sent <= head.au.mark {
+            let dist = head.au.mark - head.sent;
+            let ts = if head.au.dts.is_some() { 10 } else { 5 };
             // A PES that carries a PTS starts at its AU's first byte, as a DVD encoder
             // writes it: PS readers give a PES's PTS to the AU holding its first byte.
-            let at_au = k == 0 && head.sent <= head.au.mark;
-            let lead_ok = self.forcing || q.dec27.saturating_sub(t) <= LEAD27;
+            let lead_ok = self.forcing || head.dec27.saturating_sub(t) <= LEAD27;
             let fresh = pack::PACK_BYTES - pack::PACK_HEADER_BYTES - (9 + pstd + ts + hdr);
-            if at_au && lead_ok && dist >= fresh {
+            if lead_ok && dist >= fresh {
                 // B1: no PES reaches the commencement byte (MS-15), so the bytes before it
                 // go first without a PTS; the PES holding it carries the PTS.
                 let cap = avail.checked_sub(9 + pstd + hdr)?;
                 let len = cap.min(dist).min(room);
-                return (len > 0).then_some(PesPlan { len, start: None });
+                return (len > 0).then_some(PesPlan { len, start: false });
             }
             if let Some(cap) = avail.checked_sub(9 + pstd + ts + hdr)
-                && at_au
                 && lead_ok
                 && dist < cap
             {
-                // At most one AU commences per PES: stop before the next AU's first byte.
-                let until_next = Self::first_byte(s, k + 1).unwrap_or(usize::MAX);
-                let mut len = cap.min(until_next).min(room);
-                if whole && k == 0 && head.sent == 0 {
+                // `room` ends at this AU's last byte, so at most one AU commences per PES.
+                let mut len = cap.min(room);
+                if whole && head.sent == 0 {
                     // Wait for a fresh pack when one could hold the whole AU; a larger AU
                     // (BD AC-3 at 640 kbit/s) spans PES.
-                    if q.au.data.len() <= cap && q.au.data.len() <= room {
-                        len = q.au.data.len();
-                    } else if q.au.data.len() <= fresh && !self.forcing {
+                    if head.au.data.len() <= cap && head.au.data.len() <= room {
+                        len = head.au.data.len();
+                    } else if head.au.data.len() <= fresh && !self.forcing {
                         len = 0;
                     }
                 }
-                len = round_down(len, unit(q).max(1));
+                len = round_down(len, unit(head).max(1));
                 if len > dist {
-                    let first_byte = if k == 0 { 0 } else { dist - q.au.mark };
-                    return Some(PesPlan {
-                        len,
-                        start: Some((k, first_byte)),
-                    });
+                    return Some(PesPlan { len, start: true });
                 }
             }
         }
         // A tail with no commencement (for the extension, only an AU too big for one pack).
         if head.sent > 0 {
             let cap = avail.checked_sub(9 + pstd + hdr)?;
-            let mut len = cap.min(head.au.data.len() - head.sent).min(room);
-            if let Some(next) = Self::first_byte(s, 1) {
-                len = len.min(next);
-            }
+            let mut len = cap.min(room);
             // D1: bytes before the commencement byte go without a PTS; the PES holding
             // the mark carries the PTS (MS-15).
             if head.sent <= head.au.mark {
@@ -486,7 +439,7 @@ impl<W: Write> Mux<W> {
             }
             len = round_down(len, unit(head).max(1));
             if len > 0 {
-                return Some(PesPlan { len, start: None });
+                return Some(PesPlan { len, start: false });
             }
         }
         None
@@ -508,10 +461,12 @@ impl<W: Write> Mux<W> {
         let at = out.len();
         let s = &self.streams[si];
         let mut fields = PesFields::default();
-        if let Some((k, _)) = plan.start {
+        if plan.start
+            && let Some(q) = s.queue.front()
+        {
             // MS-15/MS-19: the PTS names the AU commencing here; DTS only where it differs.
-            fields.pts = Some(s.queue[k].au.pts);
-            fields.dts = s.queue[k].au.dts;
+            fields.pts = Some(q.au.pts);
+            fields.dts = q.au.dts;
         }
         if !s.first_pes_done {
             // MS-21 §2.7.7: P-STD fields in the first PES of each stream (and sub-stream).
@@ -528,8 +483,8 @@ impl<W: Write> Mux<W> {
             hdr_len + plan.len,
         ));
         // The private_stream_1 sub-stream header (MS-14 "user definable"; MS-29 FFmpeg).
-        let frames = u8::from(plan.start.is_some());
-        let pointer = plan.start.map_or(0u16, |(_, off)| off as u16 + 1);
+        let frames = u8::from(plan.start);
+        let pointer = u16::from(plan.start);
         match s.spec.payload {
             Payload::Plain | Payload::WholeAu => {}
             Payload::Frames { sub_id } => {
@@ -548,7 +503,7 @@ impl<W: Write> Mux<W> {
                 out.push(sub_id);
                 out.push(frames);
                 // The pointer counts the 3 LPCM header bytes too (MS-29: `avio_wb16(ctx->pb, 4)`).
-                let pointer = plan.start.map_or(0u16, |(_, off)| off as u16 + 4);
+                let pointer = if plan.start { 4u16 } else { 0 };
                 out.extend_from_slice(&pointer.to_be_bytes());
                 out.extend_from_slice(&lpcm);
             }
@@ -725,9 +680,9 @@ impl<W: Write> Mux<W> {
             .filter(|&d| d > t);
         // Not yet within the 0.95 s lead: wait for it; else (a tail, or an AU waiting for
         // room) only a removal can unblock it.
-        let lead = Self::next_commencement(s).map(|(k, _)| s.queue[k].dec27.saturating_sub(LEAD27));
+        let lead = (head.sent <= head.au.mark).then(|| head.dec27.saturating_sub(LEAD27));
         let w = match lead {
-            Some(l) if head.sent <= head.au.mark && l > t => Some(l),
+            Some(l) if l > t => Some(l),
             _ => removal,
         };
         w.map(|w| w.max(t + 1))
