@@ -20,9 +20,11 @@ use crate::halt::{Halt, Halted, Joined, Liveness, SendOutcome, Stall, StallTimer
 /// `PipelineJoinTimeout`. A stall window, not a total (HR1).
 pub const JOIN_TIMEOUT_SECS: u64 = 600;
 
-// Grace after a halt or a join stall (T8, D2): a RUNNING consumer gets this long, then a
-// CLOSING one waits in windows of it that re-arm on each progress bump.
+// Grace after a halt or a join stall (T8, D2): a RUNNING consumer gets this long. A CLOSING
+// one waits in windows that re-arm on each progress bump (see `finish_with_grace`).
 const FINISH_GRACE_SECS: u64 = 5;
+// Longest silence of a healthy close: WAIT_AFTER's bound, twice a slow chunk.
+const CLOSING_STALL: Duration = Duration::from_secs(30);
 
 // The join's stall window (T7) and grace (T8): a parameter so tests run in ms.
 #[derive(Debug, Clone, Copy)]
@@ -90,14 +92,15 @@ fn join_result<R>(r: thread::Result<Result<R, Error>>) -> Result<R, Error> {
     r.unwrap_or_else(|payload| Err(consumer_panicked(payload)))
 }
 
-// The grace (T8, D2): wait `grace` for the consumer; then abandon a RUNNING one, but wait
-// for a CLOSING one while its `progress` moves, `grace` re-arming on each bump (a committed
-// close is never abandoned for being slow). Only a CLOSING stall leaks it.
+// The grace (T8, D2): wait `grace` for the consumer; then abandon a RUNNING one, but wait for a
+// CLOSING one while its `progress` moves, `closing` re-arming on each bump: one flush call can be
+// silent for a while. Only a CLOSING stall leaks it.
 fn finish_with_grace<R: Send + 'static>(
     handle: thread::JoinHandle<Result<R, Error>>,
     state: &Arc<AtomicU8>,
     progress: &Liveness,
     grace: Duration,
+    closing: Duration,
     leak_err: Error,
     on_poll: &mut dyn FnMut(),
 ) -> Result<R, Error> {
@@ -138,7 +141,7 @@ fn finish_with_grace<R: Send + 'static>(
         "pipeline consumer had already committed to finalising the output; \
          waiting for it while it makes progress"
     );
-    let mut timer = StallTimer::new(grace, progress);
+    let mut timer = StallTimer::new(closing, progress);
     loop {
         handle = match join_within(handle, WAIT_SLICE, None) {
             Joined::Done(r) => return join_result(r),
@@ -685,14 +688,16 @@ impl<I: Send + 'static, R: Send + 'static> Pipeline<I, R> {
                 Joined::Done(r) => return join_result(r),
                 Joined::Halted(h) => {
                     let (g, e) = (timing.grace, Error::Halted);
-                    return finish_with_grace(h, &state, &progress, g, e, on_poll);
+                    let closing = timing.join_window.min(CLOSING_STALL).max(g);
+                    return finish_with_grace(h, &state, &progress, g, closing, e, on_poll);
                 }
                 Joined::Pending(h) => h,
             };
             on_poll();
             if timer.poll(&progress) == Stall::Expired {
+                // It already waited a whole join window.
                 let (g, e) = (timing.grace, Error::PipelineJoinTimeout);
-                return finish_with_grace(handle, &state, &progress, g, e, on_poll);
+                return finish_with_grace(handle, &state, &progress, g, g, e, on_poll);
             }
         }
     }
