@@ -850,17 +850,20 @@ fn an_over_cap_set_cut_by_a_gap_is_counted_once() {
 
 #[test]
 fn an_opening_packet_over_the_cap_is_left_out() {
-    let mut big = pcs_bytes(1);
-    big.resize(MAX_PGS_PENDING_BYTES + 1, 0);
-    let mut parser = PgsParser::new();
-    let mut frames = parser.parse(&make_pes(pcs_bytes(1), Some(0)));
-    frames.extend(parser.parse(&make_pes(big, Some(90_000))));
-    let next = vec![0x15, 0x00, 0x02, 0xAA, 0xBB];
-    frames.extend(parser.parse(&make_pes(next, Some(90_000))));
-    frames.extend(parser.parse(&make_pes(pcs_bytes(1), Some(180_000))));
-    frames.extend(parser.flush());
-    assert_eq!(frames.len(), 2);
-    assert!(frames.iter().all(|f| f.data == pcs_bytes(1)));
-    assert_eq!(frames[0].duration_ns, Some(1_000_000_000));
-    assert_eq!(parser.lost_units(), 1);
+    for next in [None, Some(vec![0x15, 0x00, 0x02, 0xAA, 0xBB])] {
+        let mut big = pcs_bytes(1);
+        big.resize(MAX_PGS_PENDING_BYTES + 1, 0);
+        let mut parser = PgsParser::new();
+        let mut frames = parser.parse(&make_pes(pcs_bytes(1), Some(0)));
+        frames.extend(parser.parse(&make_pes(big, Some(90_000))));
+        if let Some(next) = next {
+            frames.extend(parser.parse(&make_pes(next, Some(90_000))));
+        }
+        frames.extend(parser.parse(&make_pes(pcs_bytes(1), Some(180_000))));
+        frames.extend(parser.flush());
+        assert_eq!(frames.len(), 2);
+        assert!(frames.iter().all(|f| f.data == pcs_bytes(1)));
+        assert_eq!(frames[0].duration_ns, Some(1_000_000_000));
+        assert_eq!(parser.lost_units(), 1);
+    }
 }
