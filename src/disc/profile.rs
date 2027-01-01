@@ -92,7 +92,8 @@ pub struct AudioTrack {
     pub codec: String,
     /// Channel layout label (e.g. `"stereo"`, `"5.1"`, `"unknown"`).
     pub channels: String,
-    /// Whether this is the title's default audio track (first non-secondary).
+    /// Whether this is the title's default audio track (the first normal main track, else the
+    /// first main one).
     pub default: bool,
     /// Editorial purpose flag: commentary track.
     pub commentary: bool,
@@ -195,12 +196,18 @@ impl TitleProfile {
         let mut video = Vec::new();
         let mut audio = Vec::new();
         let mut subtitles = Vec::new();
-        // "First non-secondary is the default; keep only the first" — the same
-        // rule the Matroska path applies (`is_default = !secondary`, then only
-        // the first video and first audio survive as default).
+        // "First non-secondary is the default; keep only the first": the same rule the
+        // Matroska path applies to video.
         let mut video_default_taken = false;
-        let mut audio_default_taken = false;
-        for s in &title.streams {
+        // The Matroska rule: the first normal main track is the default, else the first main track.
+        let main = |normal_only: bool| {
+            title.streams.iter().position(|s| {
+                matches!(s, Stream::Audio(a)
+                    if !a.secondary && (!normal_only || a.purpose == LabelPurpose::Normal))
+            })
+        };
+        let default_audio = main(true).or_else(|| main(false));
+        for (at, s) in title.streams.iter().enumerate() {
             match s {
                 Stream::Video(v) => {
                     let default = !v.secondary && !video_default_taken;
@@ -208,8 +215,7 @@ impl TitleProfile {
                     video.push(VideoTrack::from_stream(v, default));
                 }
                 Stream::Audio(a) => {
-                    let default = !a.secondary && !audio_default_taken;
-                    audio_default_taken |= default;
+                    let default = default_audio == Some(at);
                     audio.push(AudioTrack::from_stream(a, default));
                 }
                 Stream::Subtitle(t) => subtitles.push(SubtitleTrack::from_stream(t)),
