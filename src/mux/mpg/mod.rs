@@ -772,8 +772,12 @@ impl<W: Write + Send> MpgSink<W> {
         }
         self.release_over_cap()?;
         self.maybe_set_origin(false)?;
-        if let Some(m) = self.mux.as_mut() {
-            m.pump(false)?;
+        if let Some(m) = self.mux.as_mut()
+            && let Err(e) = m.pump(false)
+        {
+            // The failed pack's bytes are gone: what follows cannot make the file whole.
+            (self.finished, self.failed) = (true, true);
+            return Err(e);
         }
         Ok(())
     }
