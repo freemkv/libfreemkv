@@ -1231,7 +1231,10 @@ fn parse_stsd(b: &[u8]) -> Option<StsdInfo> {
                 .map(|p| (be32(p, 0), be32(p, 4)))
                 .filter(|&(h, v)| h != 0 && v != 0),
             config,
-            cicp: find_box(children, b"colr").and_then(parse_colr),
+            // An ICC profile may sit beside the CICP codes, in either order.
+            cicp: find_boxes_capped(children, b"colr", 16)
+                .into_iter()
+                .find_map(parse_colr),
             dolby_vision: find_box(children, b"dvcC").is_some()
                 || find_box(children, b"dvvC").is_some(),
             channels: 0,
