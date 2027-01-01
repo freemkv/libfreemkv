@@ -10,7 +10,8 @@ use super::coding::{CodingType, PictureInfo};
 use super::decodable::{Decodable, Need};
 use super::startcode::{BitReader, find_start_code};
 use super::{
-    CodecParser, Frame, MAX_REASSERT_BYTES, PesPacket, pts_to_ns, warn_oversized_param_set,
+    CodecParser, Frame, MAX_REASSERT_BYTES, PesPacket, pts_or_last, pts_to_ns,
+    warn_oversized_param_set,
 };
 
 const SC_SEQUENCE_HEADER: u8 = 0x0F;
@@ -169,6 +170,10 @@ pub struct Vc1Parser {
     decodable: Decodable,
     /// What each frame held by `reorder` needs, in decode order.
     needs: std::collections::VecDeque<Need>,
+    /// A gap was seen and no frame has carried its flag yet.
+    gap: bool,
+    /// PTS (ns) of the last frame: a PES without a timestamp repeats it.
+    last_pts_ns: Option<i64>,
     /// Whether an anchor followed the last entry-point picture: a B before one is leading.
     anchor_since_entry: bool,
 }
@@ -191,6 +196,8 @@ impl Vc1Parser {
             reorder: None,
             decodable: Decodable::new(true),
             needs: std::collections::VecDeque::new(),
+            gap: false,
+            last_pts_ns: None,
             anchor_since_entry: false,
         }
     }
@@ -276,6 +283,7 @@ impl CodecParser for Vc1Parser {
 
     // A frame with no header prefix keeps the PES payload rather than copying it.
     fn parse_into(&mut self, mut pes: PesPacket, out: &mut Vec<Frame>) {
+        self.gap |= pes.discontinuity;
         if pes.data.is_empty() {
             return;
         }
@@ -285,7 +293,6 @@ impl CodecParser for Vc1Parser {
         // Fall back to DTS only if PTS is absent.
         let explicit_pts = pes.pts.or(pes.dts).map(pts_to_ns);
         let dts = pes.pts.and(pes.dts).map(pts_to_ns);
-        let ts_ns = explicit_pts.unwrap_or(0);
         let mut has_seq_header = false;
         let mut has_entry_point = false;
         // BROKEN_LINK and CLOSED_ENTRY: the entry-point header's first two bits (§6.2.1).
@@ -439,6 +446,12 @@ impl CodecParser for Vc1Parser {
             None => std::mem::take(&mut pes.data),
         };
 
+        // Reordering assigns its own times; without it a missing one must not read as 0.
+        let ts_ns = if self.reorder.is_some() {
+            explicit_pts.unwrap_or(0)
+        } else {
+            pts_or_last(explicit_pts, &mut self.last_pts_ns)
+        };
         let frame = Frame {
             // Coding type only: VC-1 field order is not decoded, so field_order() stays None.
             coding: picture.map(|p| PictureInfo::coding_type_only(p.coding_type())),
@@ -447,7 +460,7 @@ impl CodecParser for Vc1Parser {
             keyframe,
             // One frame per PES (BD-TS aligns frames to PES), so the gap signal
             // maps straight onto this frame.
-            discontinuity: pes.discontinuity,
+            discontinuity: std::mem::take(&mut self.gap),
             data: frame_data,
             duration_ns: None,
         };

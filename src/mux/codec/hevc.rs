@@ -8,7 +8,8 @@ use super::coding::{CodingType, PictureInfo};
 use super::decodable::{Decodable, Need};
 use super::startcode::{BitReader, find_start_code, skip_start_code};
 use super::{
-    CodecParser, Frame, MAX_REASSERT_BYTES, PesPacket, pts_to_ns, warn_oversized_param_set,
+    CodecParser, Frame, MAX_REASSERT_BYTES, PesPacket, pts_or_last, pts_to_ns,
+    warn_oversized_param_set,
 };
 
 // HEVC NAL unit types
@@ -135,6 +136,10 @@ pub struct HevcParser {
     decodable: Decodable,
     /// What each frame held by `reorder` needs, in decode order.
     needs: std::collections::VecDeque<Need>,
+    /// A gap was seen and no frame has carried its flag yet.
+    gap: bool,
+    /// PTS (ns) of the last frame: a PES without a timestamp repeats it.
+    last_pts_ns: Option<i64>,
     // HDR10 static metadata from prefix/suffix SEI: mastering display (137) and
     // content light level (144), captured independently and sticky (first wins).
     // `hdr10()` needs the mastering SEI; content light is optional (some UHD discs omit it).
@@ -210,6 +215,8 @@ impl HevcParser {
             pending_clip_boundary: false,
             decodable: Decodable::new(true),
             needs: std::collections::VecDeque::new(),
+            gap: false,
+            last_pts_ns: None,
             sei_mastering: None,
             sei_content_light: None,
             reorder: None,
@@ -443,6 +450,7 @@ fn length_prefix_tiles(data: &[u8]) -> bool {
 
 impl CodecParser for HevcParser {
     fn parse(&mut self, pes: &PesPacket) -> Vec<Frame> {
+        self.gap |= pes.discontinuity;
         if pes.data.is_empty() {
             return Vec::new();
         }
@@ -452,7 +460,6 @@ impl CodecParser for HevcParser {
         // order (visible judder) and breaks PTS-based seeking; fall back only if absent.
         let explicit_pts = pes.pts.or(pes.dts).map(pts_to_ns);
         let dts = pes.pts.and(pes.dts).map(pts_to_ns);
-        let pts_ns = explicit_pts.unwrap_or(0);
 
         // A join (mpls connection_condition isn't plumbed through the mux pipeline): an
         // IRAP whose PTS does not continue the timeline. Its RASL reference another clip.
@@ -682,6 +689,12 @@ impl CodecParser for HevcParser {
         // the mastering SEI is seen (at the first IRAP), riding the deferred-muxer path (reads it
         // from the first coded picture before the track header). `None` for SDR tracks.
         let hdr10 = self.hdr10();
+        // Reordering assigns its own times; without it a missing one must not read as 0.
+        let pts_ns = if self.reorder.is_some() {
+            explicit_pts.unwrap_or(0)
+        } else {
+            pts_or_last(explicit_pts, &mut self.last_pts_ns)
+        };
         let frame = Frame {
             // Coding-type only: HEVC field order (pic_struct, from a pic_timing
             // SEI) is not decoded here, so field_order() stays None — honestly
@@ -694,7 +707,7 @@ impl CodecParser for HevcParser {
             keyframe,
             // One access unit per PES (BD-TS aligns AUs to PES), so the gap
             // signal maps straight onto this frame.
-            discontinuity: pes.discontinuity,
+            discontinuity: std::mem::take(&mut self.gap),
             data: frame_data,
             duration_ns: None,
         };

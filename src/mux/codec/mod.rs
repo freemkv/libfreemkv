@@ -101,6 +101,17 @@ pub(crate) fn warn_oversized_param_set(codec: &'static str, bytes: usize) {
     tracing::warn!(target: "mux", codec, bytes, "oversized parameter set: written once, not repeated at keyframes");
 }
 
+/// The PTS of a frame: its own, else the last one again. Time 0 would read as a jump back to
+/// the start of the title. 0 only before any timestamp was seen.
+pub(crate) fn pts_or_last(explicit: Option<i64>, last: &mut Option<i64>) -> i64 {
+    if explicit.is_none() && last.is_some() {
+        tracing::debug!(target: "mux", "a frame without a timestamp repeats the last one");
+    }
+    let pts = explicit.or(*last);
+    *last = pts;
+    pts.unwrap_or(0)
+}
+
 /// Convert 90kHz PTS to nanoseconds (round to nearest).
 pub fn pts_to_ns(pts: i64) -> i64 {
     // pts * 1_000_000_000 / 90_000 = pts * 100_000 / 9
@@ -175,6 +186,8 @@ pub(crate) fn parse_cloned(parser: &mut impl CodecParser, pes: &PesPacket) -> Ve
 /// form of this parser — see `parser_for_codec`.
 pub struct PassthroughParser {
     keyframe: bool,
+    /// PTS (ns) of the last frame: a PES without a timestamp repeats it.
+    last_pts_ns: Option<i64>,
 }
 
 impl PassthroughParser {
@@ -184,6 +197,7 @@ impl PassthroughParser {
     pub fn new(always_keyframe: bool) -> Self {
         Self {
             keyframe: always_keyframe,
+            last_pts_ns: None,
         }
     }
 }
@@ -194,7 +208,7 @@ impl CodecParser for PassthroughParser {
     }
 
     fn parse_into(&mut self, pes: PesPacket, out: &mut Vec<Frame>) {
-        let pts_ns = pes.pts.or(pes.dts).map(pts_to_ns).unwrap_or(0);
+        let pts_ns = pts_or_last(pes.pts.or(pes.dts).map(pts_to_ns), &mut self.last_pts_ns);
         // Passthrough emits exactly one frame per PES with no cross-PES buffering,
         // so the PES's discontinuity maps directly onto this frame. (Buffering
         // parsers must instead defer the flag to the next emitted frame.)

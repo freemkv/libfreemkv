@@ -123,6 +123,8 @@ pub struct Mpeg2Parser {
     gap: bool,
     /// The current I-picture is the one resumed on after a gap.
     after_gap: bool,
+    /// The gap flag of an access unit that held no picture.
+    headless_gap: bool,
     /// Pictures kept and left out, reported at end of stream.
     drops: DropCount,
 }
@@ -182,6 +184,7 @@ impl Mpeg2Parser {
             carry_discontinuity: false,
             gap: false,
             after_gap: false,
+            headless_gap: false,
             drops: DropCount::default(),
         }
     }
@@ -213,6 +216,7 @@ impl Mpeg2Parser {
         // An access unit must contain a coded picture; a fragment that assembled
         // without one (only headers, or truncated at EOF) yields nothing.
         let Some(pic) = find_code(&data, 0, PICTURE_CODE) else {
+            self.headless_gap |= au.discontinuity;
             return;
         };
         let end = data.len();
@@ -326,7 +330,7 @@ impl Mpeg2Parser {
                 // The assembler attributes the concealed-gap flag to the AU whose
                 // own bytes begin after the gap — the first post-gap picture — so
                 // it rides through GOP buffering/reorder to the ResyncGate.
-                discontinuity: au.discontinuity,
+                discontinuity: au.discontinuity | std::mem::take(&mut self.headless_gap),
                 data,
                 duration_ns: None,
                 coding: Some(info),
@@ -490,13 +494,14 @@ impl Mpeg2Parser {
 
 impl CodecParser for Mpeg2Parser {
     fn parse(&mut self, pes: &PesPacket) -> Vec<Frame> {
-        if pes.data.is_empty() {
+        if pes.data.is_empty() && !pes.discontinuity {
             return Vec::new();
         }
         // Feed the fragment to the assembler, which reframes on picture boundaries.
         // MKV block timecodes are presentation timestamps; prefer PTS (DTS shows
         // B-frames in decode order — judder/broken seeking), DTS only as fallback.
         let pts = pes.pts.or(pes.dts).map(pts_to_ns);
+        let pts = pts.filter(|_| !pes.data.is_empty());
         let aus = self
             .au_asm
             .push(&pes.data, pts, None, pes.source, pes.discontinuity);

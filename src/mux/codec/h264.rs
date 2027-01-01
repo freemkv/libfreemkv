@@ -9,7 +9,8 @@ use super::coding::{CodingType, PictureInfo};
 use super::decodable::{Decodable, Need};
 use super::startcode::{BitReader, find_start_code, skip_start_code};
 use super::{
-    CodecParser, Frame, MAX_REASSERT_BYTES, PesPacket, pts_to_ns, warn_oversized_param_set,
+    CodecParser, Frame, MAX_REASSERT_BYTES, PesPacket, pts_or_last, pts_to_ns,
+    warn_oversized_param_set,
 };
 
 /// H.264 NAL unit types we care about.
@@ -62,6 +63,10 @@ pub struct H264Parser {
     decodable: Decodable,
     /// What each frame held by `reorder` needs, in decode order.
     needs: std::collections::VecDeque<Need>,
+    /// A gap was seen and no frame has carried its flag yet.
+    gap: bool,
+    /// PTS (ns) of the last frame: a PES without a timestamp repeats it.
+    last_pts_ns: Option<i64>,
 }
 
 impl Default for H264Parser {
@@ -82,6 +87,8 @@ impl H264Parser {
             mvc_passthrough: false,
             decodable: Decodable::new(false),
             needs: std::collections::VecDeque::new(),
+            gap: false,
+            last_pts_ns: None,
         }
     }
 
@@ -247,6 +254,7 @@ fn reassert_active(prefix: &mut Vec<u8>, cur: &Option<Vec<u8>>, emitted: bool) {
 
 impl CodecParser for H264Parser {
     fn parse(&mut self, pes: &PesPacket) -> Vec<Frame> {
+        self.gap |= pes.discontinuity;
         if pes.data.is_empty() {
             return Vec::new();
         }
@@ -256,7 +264,6 @@ impl CodecParser for H264Parser {
         // order (visible judder) and breaks PTS-based seeking; fall back only if absent.
         let explicit_pts = pes.pts.or(pes.dts).map(pts_to_ns);
         let dts = pes.pts.and(pes.dts).map(pts_to_ns);
-        let pts_ns = explicit_pts.unwrap_or(0);
 
         // Single pass: detect IDR keyframes, seed/strip param sets, and convert
         // Annex B (start-code prefixed) NALUs to length-prefixed NALUs (MKV with
@@ -404,6 +411,12 @@ impl CodecParser for H264Parser {
             }
         }
 
+        // Reordering assigns its own times; without it a missing one must not read as 0.
+        let pts_ns = if self.reorder.is_some() {
+            explicit_pts.unwrap_or(0)
+        } else {
+            pts_or_last(explicit_pts, &mut self.last_pts_ns)
+        };
         let frame = Frame {
             // Coding-type only: H.264 field order is not decoded here, so
             // `field_order()` stays `None` — honestly absent, never guessed.
@@ -413,7 +426,7 @@ impl CodecParser for H264Parser {
             keyframe,
             // One access unit per PES (BD-TS aligns AUs to PES), so the gap
             // signal maps straight onto this frame.
-            discontinuity: pes.discontinuity,
+            discontinuity: std::mem::take(&mut self.gap),
             data: frame_data,
             duration_ns: None,
         };
