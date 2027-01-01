@@ -359,6 +359,20 @@ impl<W: Write> Mux<W> {
         if head.au.data.len() as u64 + hdr as u64 > buffer_bytes {
             room = u64::MAX;
         }
+        // An AU its per-PES sub-headers push past the buffer: nothing in it can complete, so
+        // nothing will ever leave. It takes the late path too.
+        let mut held = self
+            .entries
+            .iter()
+            .filter(|e| self.streams[e.stream].spec.buffer == s.spec.buffer)
+            .peekable();
+        if head.sent > 0
+            && room < pack::PACK_BYTES as u64
+            && held.peek().is_some()
+            && held.all(|e| !e.complete)
+        {
+            room = u64::MAX;
+        }
         let room = usize::try_from(room.saturating_sub(hdr as u64)).unwrap_or(usize::MAX);
         // Audio AUs go whole into one PES when a pack can hold them: PS readers time a
         // frame by the PES its first byte is in, some only once it completes there (the
@@ -501,7 +515,8 @@ impl<W: Write> Mux<W> {
             left -= take;
             let (id, dec27, done) = (q.id, q.dec27, q.sent == q.au.data.len());
             let bytes = take as u64 + std::mem::take(&mut hdr_bytes);
-            match self
+            // The AU's bytes in the buffer, sub-headers included.
+            let total = match self
                 .entries
                 .iter_mut()
                 .find(|e| e.stream == si && e.id == id)
@@ -509,18 +524,22 @@ impl<W: Write> Mux<W> {
                 Some(e) => {
                     e.bytes += bytes;
                     e.complete = done;
+                    e.bytes
                 }
-                None => self.entries.push(Entry {
-                    stream: si,
-                    id,
-                    dec27,
-                    bytes,
-                    complete: done,
-                }),
-            }
+                None => {
+                    self.entries.push(Entry {
+                        stream: si,
+                        id,
+                        dec27,
+                        bytes,
+                        complete: done,
+                    });
+                    bytes
+                }
+            };
             if done {
                 // Design §2.4 (MPG3-7): the AU plan_pes let past a buffer it cannot fit.
-                let oversize = (q.au.data.len() + hdr_len) as u64 > buffer_bytes;
+                let oversize = total > buffer_bytes;
                 done_aus.push((dec27, out.len() - 1, oversize));
                 self.queued_bytes -= queue_cost(&q.au);
                 s.queue.pop_front();
