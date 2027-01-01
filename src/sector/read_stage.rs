@@ -5,9 +5,10 @@
 //!
 //! The policy is the transport's (X-1). `Image` reads fixed batches and stops on the first
 //! error. `Recover` (whole-disc copies) retries a bounded number of times, narrows to single
-//! units, then zero-fills and counts what stays unread. `Live` shrinks its batch on a failing
-//! zone, regrows it after a clean streak, gives a unit that still fails one full ECC recovery
-//! read, then zero-fills and counts it (`skip_errors`) or fails the read.
+//! units, then zero-fills and counts what stays unread, until an image has lost 64 MiB in a row
+//! to I/O errors. `Live` shrinks its batch on a failing zone, regrows it after a clean streak,
+//! gives a unit that still fails one full ECC recovery read, then zero-fills and counts it
+//! (`skip_errors`) or fails the read.
 
 use crate::consts::SECTOR_BYTES;
 use crate::ctx::Ctx;
@@ -30,7 +31,8 @@ pub enum ReadPolicy {
     /// An image or file: `batch`-sector reads in whole decrypt units (an extent tail shorter
     /// than one unit is one read); any read error ends the run.
     Image { batch: u16 },
-    /// Bounded retry and unit recovery, with unreadable bytes zero-filled and counted.
+    /// Bounded retry and unit recovery, with unreadable bytes zero-filled and counted. An image
+    /// that loses 64 MiB in a row to I/O errors is gone: the read ends with that error.
     Recover { batch: u16 },
     /// A live drive: adaptive batches from `batch` down, one ECC recovery read for a unit
     /// that still fails, then a zero-filled, counted unit (`skip_errors`) or a `DiscRead`.
