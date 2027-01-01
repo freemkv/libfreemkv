@@ -188,6 +188,7 @@ fn scan_image_scrambled_css_dvd_is_cracked_and_marked_encrypted() {
 }
 
 // A one-title DVD image whose one VOB sector is `sector`.
+// The title is `sector` four times: fewer marked packs that nothing judges are stray bits.
 fn dvd_image_with(sector: &[u8]) -> crate::udf::fixture::MemDisc {
     use crate::udf::fixture::*;
     let mut disc = MemDisc::new();
@@ -202,14 +203,14 @@ fn dvd_image_with(sector: &[u8]) -> crate::udf::fixture::MemDisc {
             dir_data_lba: 51,
             files: vec![
                 file_with("VIDEO_TS.IFO", 60, 5000, dvd_vmg_bytes(), true),
-                file_with("VTS_01_0.IFO", 62, 6000, dvd_vts_bytes(1000, 10, 10), true),
+                file_with("VTS_01_0.IFO", 62, 6000, dvd_vts_bytes(1000, 10, 13), true),
             ],
             subdirs: vec![],
         }],
     };
     build_udf_skeleton(&mut disc, 10);
     lay_dir(&mut disc, &root);
-    disc.put_bytes(9010, sector);
+    disc.put_bytes(9010, &sector.repeat(4));
     disc
 }
 
@@ -277,12 +278,7 @@ fn dvd_takes_the_one_encryption_decision() {
     let mut locked = clear;
     locked[0x14] |= 0x10;
     crate::css::lfsr::scramble_sector(&title_key, &mut locked);
-    // Fewer marked packs that nothing judges are stray bits.
-    let mut image = dvd_image_with(&locked);
-    for i in 1..4 {
-        image.put_bytes(9010 + i, &locked);
-    }
-    let (disc, gate) = dvd_decision(&mut image, &asked);
+    let (disc, gate) = dvd_decision(&mut dvd_image_with(&locked), &asked);
     assert!(disc.encrypted && disc.css.is_none());
     assert!(matches!(gate, Err(Error::CssNoDiscKey)), "{gate:?}");
 
