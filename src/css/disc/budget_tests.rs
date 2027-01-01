@@ -393,3 +393,196 @@ fn packs_of_a_failed_read_are_counted_once() {
         .unwrap();
     assert_eq!(css.take_unopened(), 1);
 }
+
+// A key is carried within the gap it opened, never back into an earlier one.
+#[test]
+fn a_hidden_key_does_not_open_an_earlier_gap() {
+    use super::tests::{A, B, C, sector};
+    let mut css = hidden_vobs();
+    let mut other = DecryptKeys::Css { title_key: A };
+    let (mut first, _) = sector(&B, true);
+    css.decrypt(PART_START + 50_000, &mut first, &mut other)
+        .unwrap();
+    let (wire, _) = sector(&C, false);
+    let mut buf = wire.clone();
+    css.decrypt(PART_START + 10_012, &mut buf, &mut other)
+        .unwrap();
+    assert!(buf == wire, "a key of another gap may not garble it");
+    assert_eq!(css.take_unopened(), 1);
+}
+
+#[test]
+fn a_scan_rules_out_only_the_sectors_it_read() {
+    use super::tests::{C, sector};
+    let (wire, _) = sector(&C, false);
+    let (hi, lo) = (PART_START + 50_000, PART_START + 10_012);
+    let mut css = hidden_vobs();
+    let mut scanned = Vec::new();
+    for at in [hi, hi - 3, lo] {
+        let mut buf = wire.clone();
+        css.decrypt_scanning(at, &mut buf, &mut DecryptKeys::None, &mut |gap| {
+            scanned.extend(gap.iter().map(|e| (e.start_lba, e.sector_count)));
+            super::tests::found(None)
+        })
+        .unwrap();
+    }
+    assert_eq!(scanned, [(hi, 50_000), (hi - 3, 3), (lo, 8)]);
+}
+
+// A scan's answer: `key`, met at the `tried`th sector.
+fn met(key: [u8; 5], tried: u32) -> Result<crate::css::Search> {
+    Ok(crate::css::Search {
+        key: Some(key),
+        looked: true,
+        tried,
+    })
+}
+
+#[test]
+fn a_key_a_scan_finds_further_on_is_kept() {
+    use super::tests::{A, B, C};
+    let at = PART_START + 50_000;
+    let mut css = hidden_vobs();
+    let mut scans = 0;
+    let mut read = |lba: u32, key: [u8; 5], seed: u32| {
+        let (wire, plain) = crate::css::checkable_sectors(&key, 8, seed);
+        let mut buf = wire.clone();
+        css.decrypt_scanning(lba, &mut buf, &mut DecryptKeys::None, &mut |_| {
+            scans += 1;
+            if scans == 1 { met(B, 150) } else { met(C, 8) }
+        })
+        .unwrap();
+        (buf == wire, buf == plain, css.take_unopened(), scans)
+    };
+    assert_eq!(read(at, A, 1), (true, false, 8, 1));
+    assert_eq!(read(at + 100, B, 2), (false, true, 0, 1));
+    assert_eq!(read(at + 200, C, 3), (false, true, 0, 2));
+}
+
+#[test]
+fn a_key_ahead_is_looked_for_once() {
+    use super::tests::{B, C};
+    let mut css = hidden_vobs();
+    let mut scans = 0;
+    for i in 0..20u32 {
+        let key = if i % 2 == 0 { C } else { B };
+        let (mut buf, plain) = crate::css::checkable_sectors(&key, 8, i + 1);
+        let at = PART_START + 50_000 + i * 100;
+        css.decrypt_scanning(at, &mut buf, &mut DecryptKeys::None, &mut |_| {
+            scans += 1;
+            met(B, 5_000)
+        })
+        .unwrap();
+        assert!(
+            key != B || buf == plain,
+            "the B run at {at} stays scrambled"
+        );
+    }
+    assert_eq!(scans, 1);
+}
+
+#[test]
+fn a_re_read_takes_the_key_of_its_place() {
+    use super::tests::{A, B, sector};
+    let at = PART_START + 50_000;
+    let mut css = hidden_vobs();
+    for (lba, key) in [(at, A), (at + 100, B)] {
+        let (mut buf, _) = sector(&key, true);
+        css.decrypt(lba, &mut buf, &mut DecryptKeys::None).unwrap();
+    }
+    let (mut buf, plain) = sector(&A, false);
+    css.decrypt(at + 1, &mut buf, &mut DecryptKeys::None)
+        .unwrap();
+    assert!(buf == plain);
+}
+
+// `n` checkable packs under `key`, as `(wire, plain)`.
+fn checkable(key: [u8; 5], n: usize, seed: u32) -> (Vec<u8>, Vec<u8>) {
+    crate::css::checkable_sectors(&key, n, seed)
+}
+
+#[test]
+fn a_run_over_two_hidden_vobs_opens_each_with_its_own_key() {
+    use super::tests::{A, B, sector};
+    let at = PART_START + 50_000;
+    let none = &mut DecryptKeys::None;
+    let mut css = hidden_vobs();
+    let (mut first, _) = sector(&A, true);
+    css.decrypt(at, &mut first, none).unwrap();
+    let parts = [
+        checkable(A, 4, 1),
+        sector(&A, false),
+        checkable(A, 2, 2),
+        sector(&A, false),
+        sector(&B, true),
+        checkable(B, 4, 3),
+    ];
+    let wire: Vec<u8> = parts.iter().flat_map(|p| p.0.clone()).collect();
+    let plain: Vec<u8> = parts.iter().flat_map(|p| p.1.clone()).collect();
+    let mut buf = wire.clone();
+    css.decrypt(at + 1, &mut buf, none).unwrap();
+    // Pack 7 is at the border: nothing says which key it is under.
+    let border = 7 * 2048..8 * 2048;
+    assert!(buf[..border.start] == plain[..border.start]);
+    assert!(buf[border.clone()] == wire[border.clone()]);
+    assert!(buf[border.end..] == plain[border.end..]);
+    assert_eq!(css.take_unopened(), 1);
+
+    let (a, b) = (checkable(A, 4, 1), sector(&B, true));
+    let mut buf = [a.0.clone(), b.0].concat();
+    let mut css = hidden_vobs();
+    css.decrypt(at, &mut buf, none).unwrap();
+    assert!(buf[..a.0.len()] == a.0, "no proof of a key for these");
+    assert!(buf[a.0.len()..] == b.1);
+    assert_eq!(css.take_unopened(), 4);
+}
+
+// One pack, cribbed, at one sector of the data area; the rest is the disc.
+struct OnePack {
+    disc: CountingDisc,
+    at: u32,
+    pack: Vec<u8>,
+}
+
+impl SectorSource for OnePack {
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        recovery: bool,
+    ) -> Result<usize> {
+        let n = self.disc.read_sectors(lba, count, buf, recovery)?;
+        for (at, sect) in (lba..).zip(buf[..n].chunks_mut(2048)) {
+            if at == self.at {
+                sect.copy_from_slice(&self.pack);
+            }
+        }
+        Ok(n)
+    }
+}
+
+// A scan that finds its key late costs the shared budget too.
+#[test]
+fn sets_keyed_late_share_the_scan_budget() {
+    let files = (1..=16)
+        .map(|i| {
+            file(
+                &format!("VTS_{i:02}_1.VOB"),
+                100 + i,
+                100_000,
+                60_000 * 2048,
+                false,
+            )
+        })
+        .collect();
+    let (fs, disc) = parsed(files);
+    let mut source = OnePack {
+        disc,
+        at: PART_START + 149_000,
+        pack: super::tests::sector(&super::tests::A, true).0,
+    };
+    DiscKeys::new(&fs, &mut source, None).unwrap();
+    let read = data_reads(&source.disc);
+    assert!(read <= 420_000, "{read} sectors read");
+}

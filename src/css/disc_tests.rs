@@ -491,6 +491,7 @@ struct SampleSource {
     image: Vec<u8>,
     reads: Vec<(u32, u16)>,
     fail: fn(u32) -> Option<Error>,
+    capacity: u32,
 }
 
 impl SampleSource {
@@ -500,11 +501,16 @@ impl SampleSource {
             image: wire.repeat(n),
             reads: Vec::new(),
             fail,
+            capacity: 0,
         }
     }
 }
 
 impl SectorSource for SampleSource {
+    fn capacity_sectors(&self) -> u32 {
+        self.capacity
+    }
+
     fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], _: bool) -> Result<usize> {
         self.reads.push((lba, count));
         if let Some(e) = (self.fail)(lba) {
@@ -1340,4 +1346,163 @@ fn a_set_past_the_budget_with_a_damaged_start_takes_a_later_sets_key() {
     };
     let css = DiscKeys::new(&fs, &mut src, None).unwrap();
     assert_eq!(css_key(&css.groups[1].keys), Some(A));
+}
+
+// A failed read of an image file.
+fn io_error() -> Error {
+    Error::IoError {
+        source: std::io::ErrorKind::Other.into(),
+    }
+}
+
+// In an image an `IoError` is one bad range; from a drive, which states no capacity, it ends
+// the scan.
+#[test]
+fn a_bad_range_in_an_image_does_not_end_the_key_scan() {
+    let run = |capacity: u32| {
+        let mut src = SampleSource::new(200, |lba| (lba == 0).then(io_error));
+        src.image[100 * 2048..101 * 2048].copy_from_slice(&sector(&A, true).0);
+        src.capacity = capacity;
+        let mut lone = group(1, None);
+        lone.spans = spans(&[(0, 200)]);
+        let mut left = crate::css::MAX_TRIES;
+        let got = key_group(&[], &lone, &mut src, None, &mut left);
+        (got, src.reads.len())
+    };
+    let (got, _) = run(200);
+    assert!(
+        matches!(got, Ok(Keyed::Key(k)) if k == A),
+        "{:?}",
+        got.err()
+    );
+    let (got, reads) = run(0);
+    assert!(matches!(got, Err(Error::IoError { .. })));
+    assert_eq!(reads, 1);
+}
+
+#[test]
+fn an_unreadable_image_range_gives_no_rest_key() {
+    let mut src = SampleSource::new(200, |_| Some(io_error()));
+    src.capacity = 200;
+    let got = crate::css::crack_rest(&mut src, &spans(&[(0, 200)]), 64, None);
+    assert!(
+        matches!(
+            got,
+            Ok(Search {
+                key: None,
+                looked: false,
+                ..
+            })
+        ),
+        "{:?}",
+        got.err()
+    );
+}
+
+// Logs each read as `(lba, count)`.
+struct ReadLog {
+    image: crate::DirImage,
+    reads: Vec<(u32, u16)>,
+}
+
+impl SectorSource for ReadLog {
+    fn capacity_sectors(&self) -> u32 {
+        self.image.capacity_sectors()
+    }
+
+    fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], r: bool) -> Result<usize> {
+        self.reads.push((lba, count));
+        self.image.read_sectors(lba, count, buf, r)
+    }
+}
+
+// A set no key is cracked from is sampled once, for its own look and the later one.
+#[test]
+fn a_locked_sets_sample_is_read_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let video = dir.path().join("VIDEO_TS");
+    std::fs::create_dir(&video).unwrap();
+    let locked = crate::css::checkable_sectors(&A, 8, 5).0;
+    std::fs::write(video.join("VTS_01_1.VOB"), locked).unwrap();
+    std::fs::write(video.join("VTS_02_1.VOB"), title_vob(&A, 1).0).unwrap();
+    let mut src = ReadLog {
+        image: crate::DirImage::open(dir.path()).unwrap(),
+        reads: Vec::new(),
+    };
+    let fs = crate::udf::read_filesystem(&mut src).unwrap();
+    let lba = fs.file_extents(&mut src, "/VIDEO_TS/VTS_01_1.VOB").unwrap()[0].0;
+    src.reads.clear();
+    let css = DiscKeys::new(&fs, &mut src, None).unwrap();
+    assert_eq!(css_key(&css.groups[0].keys), Some(A));
+    let covering = src
+        .reads
+        .iter()
+        .filter(|&&(at, n)| at <= lba && lba < at + u32::from(n))
+        .count();
+    assert_eq!(
+        covering, 2,
+        "the crack scan and one sample: {:?}",
+        src.reads
+    );
+}
+
+// Damage that cuts a key scan short proves no key missing: the packs stay as they are,
+// counted. A scan that can read enough still refuses.
+#[test]
+fn a_scan_cut_short_by_damage_does_not_end_the_copy() {
+    use std::io::{Seek, SeekFrom, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let video = dir.path().join("VIDEO_TS");
+    std::fs::create_dir(&video).unwrap();
+    let wire = crate::css::checkable_sectors(&C, 8, 1).0;
+    let past = u64::from(PAST_SAMPLE) * 2048;
+    let mut vob = std::fs::File::create(video.join("VTS_01_1.VOB")).unwrap();
+    vob.set_len(past + (8 + 5_000) * 2048).unwrap();
+    vob.seek(SeekFrom::Start(past)).unwrap();
+    vob.write_all(&wire).unwrap();
+    drop(vob);
+
+    let read = |damaged: u32| {
+        let mut image = crate::DirImage::open(dir.path()).unwrap();
+        let fs = crate::udf::read_filesystem(&mut image).unwrap();
+        let lba = fs
+            .file_extents(&mut image, "/VIDEO_TS/VTS_01_1.VOB")
+            .unwrap()[0]
+            .0;
+        let capacity = image.capacity_sectors();
+        let disc = crate::Disc {
+            volume_id: String::new(),
+            meta_title: None,
+            format: crate::DiscFormat::Dvd,
+            capacity_sectors: capacity,
+            capacity_bytes: u64::from(capacity) * 2048,
+            layers: 1,
+            titles: Vec::new(),
+            region: crate::disc::DiscRegion::Free,
+            aacs: None,
+            css: None,
+            encrypted: true,
+            aacs_error: None,
+            css_error: None,
+            layer_map: None,
+            content_format: crate::ContentFormat::MpegPs,
+        };
+        let bad = lba + PAST_SAMPLE + 8;
+        let src = BadStart {
+            image,
+            bad: bad..bad + damaged,
+        };
+        let mut reader = crate::sector::DecryptingSectorSource::new(src, DecryptKeys::None)
+            .with_disc_css(&disc, None)
+            .unwrap();
+        let mut buf = vec![0; 8 * 2048];
+        let got = reader.read_sectors(lba + PAST_SAMPLE, 8, &mut buf, false);
+        (got, buf, reader.blanked_bytes())
+    };
+    let (got, buf, lost) = read(5_000);
+    assert!(got.is_ok(), "{got:?}");
+    assert!(buf == wire);
+    assert_eq!(lost, 8 * 2048);
+    let (got, ..) = read(0);
+    assert!(matches!(got, Err(Error::WholeDiscKeyMissing)), "{got:?}");
 }

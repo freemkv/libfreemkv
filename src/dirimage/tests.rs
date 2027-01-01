@@ -1970,3 +1970,44 @@ fn a_wild_set_end_does_not_refuse_a_folder() {
     let mut img = DirImage::open(s.path()).unwrap();
     assert_eq!(past_ifo(&mut img, "VTS_01_0.BUP"), 2);
 }
+
+// A file that opens and then fails to read is named in the log, once as a warning.
+#[test]
+fn a_failed_read_names_the_file_once() {
+    let (s, _, _) = bdmv_scratch();
+    let mut img = DirImage::open(s.path()).unwrap();
+    let fs = udf::read_filesystem(&mut img).unwrap();
+    let (lba, sectors) = fs
+        .file_extents(&mut img, "/BDMV/STREAM/00000.m2ts")
+        .unwrap()[0];
+    let idx = img
+        .files
+        .iter()
+        .position(|f| f.disc_path.ends_with("00000.m2ts"))
+        .unwrap();
+    // A write-only handle in the cache: every read through it fails.
+    let handle = std::fs::OpenOptions::new()
+        .write(true)
+        .open(s.path().join("BDMV/STREAM/00000.m2ts"))
+        .unwrap();
+    img.open.insert(0, (idx, handle));
+
+    let mut buf = vec![0u8; sectors as usize * SECTOR];
+    let (got, events) = crate::testlog::capture(|| {
+        [(); 2].map(|()| img.read_sectors(lba, sectors as u16, &mut buf, false))
+    });
+    for r in got {
+        assert!(matches!(r, Err(Error::IoError { .. })), "{r:?}");
+    }
+    let warns: Vec<_> = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.target == "freemkv::dirimage")
+        .collect();
+    assert_eq!(warns.len(), 1, "{events:?}");
+    assert!(
+        warns[0]
+            .field("path")
+            .is_some_and(|p| p.ends_with("00000.m2ts")),
+        "{events:?}"
+    );
+}

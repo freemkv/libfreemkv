@@ -514,3 +514,39 @@ fn read_first_passes_a_blank_primary_over_for_the_duplicate() {
     );
     assert_eq!(read(|| Err(Error::DecryptFailed)), [0; 4096]);
 }
+
+// An image's bad range over the primary leaves the duplicate to read.
+#[test]
+fn read_first_passes_a_bad_range_over_for_the_duplicate() {
+    use crate::udf::fixture::failed_read_call;
+    let candidates = ["/AACS/Unit_Key_RO.inf", "/AACS/DUPLICATE/Unit_Key_RO.inf"];
+    let got = super::read_first(&candidates, |p| {
+        if p.contains("DUPLICATE") {
+            Ok(vec![0xAA])
+        } else {
+            Err(failed_read_call())
+        }
+    });
+    assert!(matches!(&got, Ok(b) if b == &[0xAA]), "{got:?}");
+    let got = super::read_first(&candidates, |_| Err(failed_read_call()));
+    assert!(
+        matches!(got, Err(crate::error::Error::IoError { .. })),
+        "{got:?}"
+    );
+}
+
+// A dead bus reported on a read ends the walk like any other.
+#[test]
+fn read_first_ends_at_once_on_a_dead_bus_read() {
+    let mut tried = 0;
+    let got = super::read_first(&["primary", "duplicate"], |_| {
+        tried += 1;
+        Err(crate::error::Error::DiscRead {
+            sector: 1,
+            status: Some(crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE),
+            sense: None,
+        })
+    });
+    assert!(got.is_err());
+    assert_eq!(tried, 1);
+}

@@ -186,6 +186,7 @@ fn build_content_cert(cert_type: u8, bus_encryption: bool) -> Vec<u8> {
     let mut v = vec![0u8; 20];
     v[0] = cert_type;
     v[1] = if bus_encryption { 0x80 } else { 0x00 };
+    v[14] = 0xA0; // cc_id: no real certificate is all zeros
     v
 }
 
@@ -1632,4 +1633,30 @@ fn a_certificate_on_the_disc_s_revocation_list_is_passed_over() {
         assert!(matches!(r, Err(CertRouteFailure::HostCertRejected)));
         assert_eq!(*sent.lock().unwrap(), [&want.certificate[..]]);
     }
+}
+
+// A certificate lost to zeros in every copy says nothing about bus encryption.
+#[test]
+fn a_blank_content_cert_is_no_certificate() {
+    let mut disc = MemDisc::new();
+    let udf = build_aacs_fs(
+        &mut disc,
+        &[
+            AacsFile {
+                name: "Unit_Key_RO.inf",
+                icb_lba: 60,
+                data_lba: 5000,
+                contents: vec![0xAB; 32],
+            },
+            AacsFile {
+                name: "Content000.cer",
+                icb_lba: 62,
+                data_lba: 6000,
+                contents: vec![0u8; 20],
+            },
+        ],
+    );
+    let st = vid_only(&udf, &mut disc, &BusOutcome::FileOrIso).expect("state");
+    assert!(st.bus_encryption_flag.is_none());
+    assert!(!st.bus_encryption);
 }

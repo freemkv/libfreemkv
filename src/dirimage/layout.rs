@@ -138,6 +138,17 @@ fn dir_bytes(dirs: &[DirNode], files: &[FileNode]) -> usize {
     n
 }
 
+// Metadata is materialized up front and held for the image's life, so bound its
+// size here rather than at OOM. Count the FULL footprint — File Entries AND each
+// directory's FID-list sectors (a wide, shallow tree's dir data can dwarf them).
+fn check_footprint(tree: &DirNode) -> Result<()> {
+    let meta_bytes = metadata_block_count(tree).saturating_mul(SECTOR as u64);
+    if meta_bytes > MAX_META_BYTES {
+        return Err(Error::DirImageTooLarge);
+    }
+    Ok(())
+}
+
 // ── Phase 1: walk ───────────────────────────────────────────────────────────
 
 // Whether a host directory entry belongs in the synthesized image (Finder's `.DS_Store`/`._*`,
@@ -771,13 +782,7 @@ pub(super) fn plan(root: &Path) -> Result<Layout> {
     if total_sectors > MAX_IMAGE_SECTORS {
         return Err(Error::DirImageTooLarge);
     }
-    // Metadata is materialized up front and held for the image's life, so bound its
-    // size here rather than at OOM. Count the FULL footprint — File Entries AND each
-    // directory's FID-list sectors (a wide, shallow tree's dir data can dwarf them).
-    let meta_bytes = metadata_block_count(&tree).saturating_mul(SECTOR as u64);
-    if meta_bytes > MAX_META_BYTES {
-        return Err(Error::DirImageTooLarge);
-    }
+    check_footprint(&tree)?;
 
     let volume_id = root
         .file_name()

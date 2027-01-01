@@ -27,8 +27,12 @@ struct Planted {
 }
 
 // Build the fixture by inverting the AACS relations. uv/u_mask_shift are chosen so a gating
-// device node exists; uv stays under 0x10000 since DeviceKey::node is u16.
+// device node exists.
 fn plant_mkb() -> Planted {
+    plant_mkb_at(0x0000_0400, 12)
+}
+
+fn plant_mkb_at(uv: u32, u_mask_shift: u8) -> Planted {
     let dkey: [u8; 16] = [
         0x0F, 0x1E, 0x2D, 0x3C, 0x4B, 0x5A, 0x69, 0x78, 0x87, 0x96, 0xA5, 0xB4, 0xC3, 0xD2, 0xE1,
         0xF0,
@@ -37,9 +41,6 @@ fn plant_mkb() -> Planted {
         0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE,
         0xAF,
     ];
-    let uv: u32 = 0x0000_0400;
-    let u_mask_shift: u8 = 12;
-
     // The Processing Key a device sitting AT the slot produces: [C] §3.2.4
     // makes it the AES-G3(.,1) of its own node, with no descent.
     let pk = aesg3(&dkey, 1);
@@ -1098,4 +1099,16 @@ fn a_small_mkb_is_searched_on_the_calling_thread() {
     KEY_EXPANSIONS.with(|c| c.set(0));
     assert!(recover_dk_position(&mkb, &[0xFF; 16]).is_none());
     assert!(KEY_EXPANSIONS.with(|c| c.get()) >= 8);
+}
+
+// A slot under a uv above 0xFFFF: the device number has bits `node` does not hold.
+#[test]
+fn a_position_above_16_bits_is_recovered() {
+    let p = plant_mkb_at(0x0080_0400, 23);
+    let recovered = recover_dk_position(&p.mkb, &p.dkey).expect("the planted key applies");
+    assert_eq!(recovered.uv, p.uv);
+    assert_eq!(
+        derive_media_key_from_dk(&p.mkb, std::slice::from_ref(&recovered)),
+        Some(p.mk)
+    );
 }

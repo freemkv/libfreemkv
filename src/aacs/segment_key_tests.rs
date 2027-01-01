@@ -56,3 +56,13 @@ fn rejects_size_mismatch_and_truncation() {
     data.truncate(data.len() - 1); // body no longer matches header
     assert!(SegmentKeyTable::parse(&data).is_none());
 }
+
+#[test]
+fn debug_output_hides_the_records() {
+    let mut data = build(4, 32);
+    data[HEADER_LEN + 8..HEADER_LEN + 32].fill(0xD5);
+    let table = SegmentKeyTable::parse(&data).expect("parse");
+    let shown = format!("{table:?}");
+    assert!(shown.contains("redacted"), "{shown}");
+    assert!(!shown.contains("213"), "{shown}");
+}

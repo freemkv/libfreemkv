@@ -395,3 +395,33 @@ fn an_unreadable_folder_is_named_in_the_log() {
         "{events:?}"
     );
 }
+
+// An empty directory called `name` holding `dirs`.
+fn dir_node(name: &str, dirs: Vec<DirNode>) -> DirNode {
+    DirNode {
+        name: name.into(),
+        icb_lba: 0,
+        parent_icb_lba: 0,
+        data_lba: 0,
+        data_bytes: 0,
+        unique_id: 0,
+        dirs,
+        files: Vec::new(),
+    }
+}
+
+// The reader stops at its own count of directory sectors, well inside the byte limit on
+// metadata.
+#[test]
+fn more_directory_sectors_than_the_reader_takes_are_refused() {
+    let long = "a".repeat(250);
+    let wide = || {
+        let leaves = (0..2_940).map(|_| dir_node(&long, Vec::new())).collect();
+        dir_node("d", leaves)
+    };
+    let root = dir_node("", (0..5).map(|_| wide()).collect());
+    assert_eq!(metadata_block_count(&root), 31_509);
+    let got = check_footprint(&root);
+    assert!(matches!(got, Err(Error::DirImageTooLarge)), "{got:?}");
+    assert!(check_footprint(&dir_node("", vec![wide()])).is_ok());
+}

@@ -1154,3 +1154,43 @@ fn the_partition_the_logical_volume_names_is_used() {
     let fs = read_filesystem(&mut disc).expect("mount");
     assert_eq!(fs.partition_start(), PART_START);
 }
+
+// The main sequence lost its Logical Volume Descriptor; the reserve, which names the file set
+// off block 0, still has it.
+#[test]
+fn a_lost_volume_descriptor_is_read_from_the_reserve() {
+    let mut disc = empty_root_disc();
+    disc.put_bytes(256, &anchor(256, Some(32), Some(1_000)));
+    let mut sequence = vec![0u8; 3 * 2048];
+    disc.read_sectors(32, 3, &mut sequence, false).unwrap();
+    sequence[2048 + 252..2048 + 256].copy_from_slice(&5u32.to_le_bytes());
+    disc.put_bytes(1_000, &sequence);
+    disc.put_bytes(33, &[0; 2048]);
+    let mut file_set = [0u8; 2048];
+    disc.read_sectors(PART_START, 1, &mut file_set, false)
+        .unwrap();
+    disc.put_bytes(PART_START + 5, &file_set);
+    disc.put_bytes(PART_START, &[0; 2048]);
+    let fs = read_filesystem(&mut disc).expect("the reserve sequence mounts");
+    assert_eq!(fs.partition_start(), PART_START);
+}
+
+// With no copy of it anywhere the partition is still mounted.
+#[test]
+fn a_volume_with_no_logical_volume_descriptor_still_mounts() {
+    let mut disc = empty_root_disc();
+    disc.put_bytes(33, &[0; 2048]);
+    let fs = read_filesystem(&mut disc).expect("mounts on the partition alone");
+    assert_eq!(fs.partition_start(), PART_START);
+}
+
+#[test]
+fn a_folders_size_is_its_information_length() {
+    let mut disc = empty_root_disc();
+    // A 2,048-byte extent holding a 40-byte list: the parent entry alone.
+    let mut icb = super::fixture::build_file_icb(40, 11, false);
+    icb[216..220].copy_from_slice(&2048u32.to_le_bytes());
+    disc.put_bytes(PART_START + 10, &icb);
+    let fs = read_filesystem(&mut disc).expect("fs");
+    assert_eq!(fs.root.size, 40);
+}
