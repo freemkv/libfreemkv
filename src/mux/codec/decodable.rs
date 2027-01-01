@@ -196,3 +196,16 @@ impl Decodable {
         if self.rap_closed { 1 } else { 2 }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extreme_timestamps_do_not_overflow() {
+        let mut d = Decodable::new(false);
+        d.observe(i64::MAX - 10, None, false);
+        d.observe(0, None, false);
+        d.observe(i64::MAX - 10, None, false);
+    }
+}

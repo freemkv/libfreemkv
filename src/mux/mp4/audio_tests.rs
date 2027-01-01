@@ -897,3 +897,61 @@ fn reserved_sample_rate_codes_are_refused() {
     f[8] = 0x43; // SFREQ 0 is invalid
     assert!(parse_dts(&f).is_none());
 }
+
+// A dependent substream of 128 bytes carrying `chanmap` Lrs/Rrs: strmtyp=1, acmod 7,
+// no LFE, bsid 16, dialnorm 0, compre 0, chanmape 1.
+#[allow(clippy::unusual_byte_groupings)]
+fn dependent_frame_lrs_rrs() -> Vec<u8> {
+    let mut f = vec![
+        0x0B,
+        0x77,
+        0x40,
+        0x3F,
+        0b00_11_111_0,
+        0b10000_000,
+        0b0001_0000,
+        0x20,
+    ];
+    f.resize(128, 0);
+    f
+}
+
+// (fourcc, channelcount, dec3 payload) of the entry built for one access unit.
+fn ddplus_entry(au: &[u8]) -> ([u8; 4], u16, Option<Vec<u8>>) {
+    let e = dolby_sample_entry(Codec::Ac3Plus, au, 0).expect("entry built");
+    let dec3 = e.windows(4).position(|w| w == b"dec3").map(|i| {
+        let size = u32::from_be_bytes([e[i - 4], e[i - 3], e[i - 2], e[i - 1]]) as usize;
+        e[i + 4..i - 4 + size].to_vec()
+    });
+    (
+        [e[4], e[5], e[6], e[7]],
+        u16::from_be_bytes([e[24], e[25]]),
+        dec3,
+    )
+}
+
+#[test]
+fn a_dependent_substream_is_declared_in_dec3() {
+    let mut au = eac3_frame_5_1();
+    au.resize(128, 0);
+    au.extend(dependent_frame_lrs_rrs());
+    let (fourcc, channels, dec3) = ddplus_entry(&au);
+    assert_eq!(&fourcc, b"ec-3");
+    assert_eq!(channels, 8);
+    let b = dec3.expect("dec3 present");
+    assert_eq!(b.len(), 6);
+    assert_eq!((b[4] >> 1) & 15, 1, "num_dep_sub");
+    assert_eq!(b[5], 0x02, "chan_loc Lrs/Rrs");
+    assert_eq!(u16::from_be_bytes([b[0], b[1]]) >> 3, 64, "data_rate");
+}
+
+#[test]
+fn an_ac3_core_with_a_dependent_is_ec3() {
+    let mut au = ac3_frame_5_1();
+    let size = crate::mux::codec::ac3::ac3_frame_size(&au);
+    au.resize(size, 0);
+    au.extend(dependent_frame_lrs_rrs());
+    let (fourcc, channels, _) = ddplus_entry(&au);
+    assert_eq!(&fourcc, b"ec-3");
+    assert_eq!(channels, 8);
+}

@@ -809,8 +809,8 @@ fn vobsub_idx_synthesis() {
         "missing id: line, got:\n{idx_text}"
     );
     assert!(idx_text.contains("timestamp: 00:00:00:000, filepos: 000000000"));
-    // Second SPU at 1s, filepos = 10.
-    assert!(idx_text.contains("timestamp: 00:00:01:000, filepos: 00000000a"));
+    // Second SPU at 1s, in the second 2048-byte pack.
+    assert!(idx_text.contains("timestamp: 00:00:01:000, filepos: 000000800"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1571,4 +1571,191 @@ fn idx_timestamps_split_into_hours_minutes_seconds_and_millis() {
     assert_eq!(fmt_idx_timestamp(59_999 * 1_000_000), "00:00:59:999");
     assert_eq!(fmt_idx_timestamp(3_600_000 * 1_000_000), "01:00:00:000");
     assert_eq!(fmt_idx_timestamp(-5), "00:00:00:000");
+}
+
+// Create a one-audio-track demux with no delay tag, run `feed`, finish, and return the
+// track file's bytes and the sink's undelivered list.
+fn demux_one_audio(
+    codec: Codec,
+    codec_private: Option<Vec<u8>>,
+    feed: impl FnOnce(&mut DemuxSink),
+) -> (Vec<u8>, Vec<usize>) {
+    let dir = tempdir();
+    let title = title_with(vec![audio_stream(codec, "eng")], vec![codec_private]);
+    let opts = DemuxOptions {
+        delay_mode: DelayMode::None,
+        ..Default::default()
+    };
+    let mut sink = DemuxSink::create(&dir, &title, &opts).unwrap();
+    feed(&mut sink);
+    sink.finish().unwrap();
+    let path = std::fs::read_dir(&dir)
+        .unwrap()
+        .next()
+        .expect("one track file")
+        .unwrap()
+        .path();
+    let bytes = std::fs::read(path).unwrap();
+    let undelivered = sink.undelivered_streams();
+    let _ = std::fs::remove_dir_all(&dir);
+    (bytes, undelivered)
+}
+
+const ADTS_123: [u8; 10] = [0xFF, 0xF1, 0x4C, 0x80, 0x01, 0x5F, 0xFC, 0x01, 0x02, 0x03];
+
+#[test]
+fn aac_is_written_as_adts() {
+    let (bytes, _) = demux_one_audio(Codec::Aac, Some(vec![0x11, 0x90]), |s| {
+        s.write(&plain_frame(vec![1, 2, 3])).unwrap();
+    });
+    assert_eq!(bytes, ADTS_123);
+}
+
+#[test]
+fn aac_config_that_arrives_late_frames_the_track() {
+    let (bytes, _) = demux_one_audio(Codec::Aac, None, |s| {
+        assert!(PesSink::set_codec_private(s, 0, &[0x11, 0x90]).unwrap());
+        s.write(&plain_frame(vec![1, 2, 3])).unwrap();
+    });
+    assert_eq!(bytes, ADTS_123);
+}
+
+#[test]
+fn aac_or_opus_without_a_container_is_reported() {
+    for codec in [Codec::Aac, Codec::Opus] {
+        let (bytes, undelivered) = demux_one_audio(codec, None, |s| {
+            s.write(&plain_frame(vec![1, 2, 3])).unwrap();
+        });
+        assert_eq!(bytes, vec![1, 2, 3], "{codec:?}");
+        assert_eq!(undelivered, vec![0], "{codec:?}");
+    }
+}
+
+#[test]
+fn flac_header_is_written_once() {
+    let header = b"fLaC\x80\0\0\0".to_vec();
+    let (bytes, _) = demux_one_audio(Codec::Flac, Some(header.clone()), |s| {
+        s.write(&plain_frame(vec![1, 2])).unwrap();
+        s.write(&plain_frame(vec![3, 4])).unwrap();
+    });
+    assert_eq!(bytes, [header, vec![1, 2, 3, 4]].concat());
+}
+
+#[test]
+fn delay_reference_is_the_earliest_presented_picture() {
+    let dir = tempdir();
+    let title = title_with(
+        vec![video_stream(Codec::Mpeg2), audio_stream(Codec::Ac3, "eng")],
+        vec![None, None],
+    );
+    let mut sink = DemuxSink::create(&dir, &title, &DemuxOptions::default()).unwrap();
+    for (track, pts) in [(0, 66_666_667), (0, 0), (0, 33_333_333), (1, 0)] {
+        let mut f = plain_frame(vec![0, 0, 1, 0xB3]);
+        f.track = track;
+        f.pts = pts;
+        sink.write(&f).unwrap();
+    }
+    sink.finish().unwrap();
+    let names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        names.iter().any(|n| n.contains("DELAY 0ms")),
+        "got {names:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_failed_finish_is_not_ok_on_retry() {
+    let dir = tempdir();
+    let mut title = title_with(vec![], vec![]);
+    title.chapters = vec![crate::disc::Chapter {
+        time_secs: 0.0,
+        name: "1".into(),
+    }];
+    let mut sink = DemuxSink::create(&dir, &title, &DemuxOptions::default()).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(sink.finish().is_err());
+    assert!(sink.finish().is_err(), "a retry must not report success");
+}
+
+#[test]
+fn delay_of_extreme_timestamps() {
+    assert_eq!(delay_ms(i64::MAX, -1), 9_223_372_036_855);
+}
+
+#[test]
+fn idx_language_is_the_iso_639_1_code() {
+    let dir = tempdir();
+    for (lang, want) in [
+        ("eng", "en"),
+        ("spa", "es"),
+        ("swe", "sv"),
+        ("jpn", "ja"),
+        ("ger", "de"),
+        ("deu", "de"),
+        ("est", "et"),
+        ("und", ""),
+        ("", ""),
+    ] {
+        let idx = dir.join(format!("{lang}.idx"));
+        let mut w = VobSubWriter::new(idx.clone(), None, lang);
+        w.finish(&mut Vec::new()).unwrap();
+        let text = std::fs::read_to_string(&idx).unwrap();
+        assert!(
+            text.contains(&format!("id: {want}, index: 0\n")),
+            "{lang:?}: {text}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// The private_stream_1 payloads of one 2048-byte pack, without the substream id byte.
+fn pack_payload(pack: &[u8]) -> Vec<u8> {
+    assert_eq!(&pack[..4], &[0, 0, 1, 0xBA]);
+    let mut out = Vec::new();
+    let mut pos = 14 + usize::from(pack[13] & 7);
+    while pos < pack.len() {
+        assert_eq!(&pack[pos..pos + 3], &[0, 0, 1]);
+        let end = pos + 6 + usize::from(u16::from_be_bytes([pack[pos + 4], pack[pos + 5]]));
+        if pack[pos + 3] == 0xBD {
+            let payload = pos + 9 + usize::from(pack[pos + 8]);
+            assert_eq!(pack[payload], 0x20, "substream id");
+            out.extend_from_slice(&pack[payload + 1..end]);
+        } else {
+            assert_eq!(pack[pos + 3], 0xBE, "only padding besides the subtitle");
+        }
+        pos = end;
+    }
+    out
+}
+
+#[test]
+fn vobsub_sub_is_a_program_stream() {
+    let dir = tempdir();
+    let idx = dir.join("s.idx");
+    let mut w = VobSubWriter::new(idx.clone(), None, "eng");
+    // 3000 bytes need two packs; 2017 leaves a gap too small for a padding packet.
+    let spus: Vec<Vec<u8>> = [3000usize, 100, 2017]
+        .iter()
+        .map(|&n| (0..n).map(|i| (i % 251) as u8).collect())
+        .collect();
+    let mut sub = Vec::new();
+    for spu in &spus {
+        w.write_frame(&mut sub, &plain_frame(spu.clone()), 0)
+            .unwrap();
+    }
+    w.finish(&mut sub).unwrap();
+    assert_eq!(sub.len(), 4 * 2048);
+    let packs: Vec<Vec<u8>> = sub.chunks(2048).map(pack_payload).collect();
+    assert_eq!([&packs[0][..], &packs[1][..]].concat(), spus[0]);
+    assert_eq!(packs[2], spus[1]);
+    assert_eq!(packs[3], spus[2]);
+    let text = std::fs::read_to_string(&idx).unwrap();
+    for filepos in ["000000000", "000001000", "000001800"] {
+        assert!(text.contains(&format!("filepos: {filepos}")), "{text}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
