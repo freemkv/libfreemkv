@@ -163,6 +163,16 @@
 - The disc can be ejected or unlocked after a mux was refused, and progress keeps moving when it is attached late.
 - A drive that stops answering during identification is sent nothing more and the log says so. Drive names no longer contain NUL characters.
 - Label diagnostics: damaged clip files, unreadable jars and lost classes are reported instead of skipped silently, and codec hints no longer claim 5.1 where the disc does not say so.
+- **MKV to MKV keeps the picture size.** A 1920x800 or 1280x544 video was declared as 1920x1080 or 720x576.
+- **MKV to MKV keeps the default audio track of the source** instead of always flagging the first one, which could be a commentary.
+- MKV to MKV keeps the field order of interlaced video.
+- Checking a cut-short or unfinished MKV reports a damaged source (E9053) instead of a bare end-of-file error.
+- Checking a crafted MKV with millions of empty elements no longer takes for ever.
+- 3D: a crafted file whose two views never pair can no longer exhaust memory.
+- Reading an MKV no longer counts extra data of tracks that are left out anyway as a loss.
+- MKV: when a late AAC configuration cannot be written, the file is reported as failed instead of finished.
+- Reading an MKV: a crafted compressed block can no longer cost gigabytes of decompression.
+- MKV chapters that are too large or too many to read are reported in the log.
 
 ## [1.8.15] — 2026-12-30
 
